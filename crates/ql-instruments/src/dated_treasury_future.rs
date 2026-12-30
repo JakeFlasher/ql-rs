@@ -185,109 +185,105 @@ impl DatedTreasuryFuture {
             .and_then(|r| r.discount_factor(1.))
             .map_err(DatedBondForwardError::from)
             .map_err(ProjectedBondForwardError::from)?;
-        let common = CashflowDiscount::new(common_discount, common_clock, report_date)?;
-        let mut rows = Vec::new();
-        for (b, m) in self.issues.iter().zip(markets) {
-            let mut source = PerHundred {
-                bond: &b.bond,
-                face: b.bond.outstanding_face(self.spot)?,
-            };
-            let repo = CashflowDiscount::new(m.repo, m.repo_clock, self.spot)?;
-            let spot_accrued_100 = b.bond.accrued_per_100(self.spot)?;
-            let strike_clean = finite(quote_100 * b.conversion_factor)?;
-            let strike = BondForwardQuote::Nominal(DatedBondPrice::Clean(strike_clean));
-            for &date in &b.delivery_dates {
-                let f = ProjectedBondForward::try_new(self.spot, date, None)
-                    .map_err(ProjectedBondForwardError::from)?;
-                let v = match m.spot {
-                    TreasurySpot::Quote(q) => f.price_from_spot_quote(
-                        &mut source,
-                        BondForwardSide::Short,
-                        strike,
-                        BondForwardQuote::Nominal(q),
-                        m.repo,
-                        m.repo_clock,
-                        m.income,
-                        m.income_clock,
-                        Some(self.spot),
-                    )?,
-                    TreasurySpot::Curve(c, dc) => f.price_multi_curve(
-                        &mut source,
-                        BondForwardSide::Short,
-                        strike,
-                        c,
-                        dc,
-                        m.repo,
-                        m.repo_clock,
-                        m.income,
-                        m.income_clock,
-                        Some(self.spot),
-                    )?,
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let common = CashflowDiscount::new(common_discount, common_clock, report_date)?;
+            let mut rows = Vec::new();
+            for (b, m) in self.issues.iter().zip(markets) {
+                let mut source = PerHundred {
+                    bond: &b.bond,
+                    face: b.bond.outstanding_face(self.spot)?,
                 };
-                let spot_clean_100 = match m.spot {
-                    TreasurySpot::Quote(DatedBondPrice::Clean(q)) => q,
-                    _ => finite(v.spot_value - spot_accrued_100)?,
-                };
-                let delivery_accrued_100 = b.bond.accrued_per_100(date)?;
-                let gross_basis_100 = finite(spot_clean_100 - strike_clean)?;
-                // Use the short forward's cash residual: subtracting two rounded
-                // clean prices can erase a small but real retained payment.
-                let net_basis_100 = finite(-v.npv / repo.at(date)?)?;
-                let lot = |p: T| {
-                    if (self.contract_face / 100.).is_normal() {
-                        p * (self.contract_face / 100.)
-                    } else {
-                        (p / 100.) * self.contract_face
-                    }
-                };
-                let seller_delivery_cash = finite(lot(-net_basis_100))?;
-                let spot = match m.spot {
-                    TreasurySpot::Quote(q) => BondForwardQuote::Nominal(q),
-                    TreasurySpot::Curve(..) => BondForwardQuote::BookedCash(v.spot_value),
-                };
-                rows.push(TreasuryDeliveryRow {
-                    bond_id: b.bond_id,
-                    delivery_date: date,
-                    conversion_factor: b.conversion_factor,
-                    spot_clean_100,
-                    spot_accrued_100,
-                    delivery_accrued_100,
-                    retained_income_100: v.spot_income,
-                    forward_clean_100: v.fair_strike,
-                    adjusted_quote_100: finite(v.fair_strike / b.conversion_factor)?,
-                    gross_basis_100,
-                    net_basis_100,
-                    carry_100: finite(gross_basis_100 - net_basis_100)?,
-                    invoice_cash: finite(lot(strike_clean + delivery_accrued_100))?,
-                    seller_delivery_cash,
-                    seller_surplus_pv: finite(seller_delivery_cash * common.at(date)?)?,
-                    implied_repo: optional_repo(f.implied_repo_rate(
-                        &mut source,
-                        spot,
-                        strike,
-                        repo_day_count.clone(),
-                        repo_compounding,
-                    ))?,
-                    implied_repo_with_income: optional_repo(f.implied_yield_with_income(
-                        &mut source,
-                        spot,
-                        strike,
-                        m.income,
-                        m.income_clock,
-                        repo_day_count.clone(),
-                        repo_compounding,
-                    ))?,
-                });
+                let repo = CashflowDiscount::new(m.repo, m.repo_clock, self.spot)?;
+                let spot_accrued_100 = b.bond.accrued_per_100(self.spot)?;
+                let strike_clean = finite(quote_100 * b.conversion_factor)?;
+                let strike = BondForwardQuote::Nominal(DatedBondPrice::Clean(strike_clean));
+                for &date in &b.delivery_dates {
+                    let f = ProjectedBondForward::try_new(self.spot, date, None)
+                        .map_err(ProjectedBondForwardError::from)?;
+                    let report = f
+                        .report_date(
+                            m.repo.reference_date(),
+                            m.income.reference_date(),
+                            Some(self.spot),
+                        )
+                        .map_err(ProjectedBondForwardError::from)?;
+                    let cash = match m.spot {
+                        TreasurySpot::Quote(q) => {
+                            f.quoted_cash(&mut source, BondForwardQuote::Nominal(q), strike, false)?
+                        }
+                        TreasurySpot::Curve(c, dc) => f.curve_cash(&mut source, strike, c, dc)?,
+                    };
+                    let v = f
+                        .price_marked(
+                            BondForwardSide::Short,
+                            &cash,
+                            m.repo,
+                            m.repo_clock,
+                            m.income,
+                            m.income_clock,
+                            report,
+                        )
+                        .map_err(ProjectedBondForwardError::from)?;
+                    let spot_clean_100 = match m.spot {
+                        TreasurySpot::Quote(DatedBondPrice::Clean(q)) => q,
+                        _ => finite(v.spot_value - spot_accrued_100)?,
+                    };
+                    let delivery_accrued_100 = b.bond.accrued_per_100(date)?;
+                    let gross_basis_100 = finite(spot_clean_100 - strike_clean)?;
+                    // Use the short forward's cash residual: subtracting two rounded
+                    // clean prices can erase a small but real retained payment.
+                    let net_basis_100 = finite(-v.npv / repo.at(date)?)?;
+                    let lot = |p: T| {
+                        if (self.contract_face / 100.).is_normal() {
+                            p * (self.contract_face / 100.)
+                        } else {
+                            (p / 100.) * self.contract_face
+                        }
+                    };
+                    let seller_delivery_cash = finite(lot(-net_basis_100))?;
+                    rows.push(TreasuryDeliveryRow {
+                        bond_id: b.bond_id,
+                        delivery_date: date,
+                        conversion_factor: b.conversion_factor,
+                        spot_clean_100,
+                        spot_accrued_100,
+                        delivery_accrued_100,
+                        retained_income_100: v.spot_income,
+                        forward_clean_100: v.fair_strike,
+                        adjusted_quote_100: finite(v.fair_strike / b.conversion_factor)?,
+                        gross_basis_100,
+                        net_basis_100,
+                        carry_100: finite(gross_basis_100 - net_basis_100)?,
+                        invoice_cash: finite(lot(strike_clean + delivery_accrued_100))?,
+                        seller_delivery_cash,
+                        seller_surplus_pv: finite(seller_delivery_cash * common.at(date)?)?,
+                        implied_repo: optional_repo(|| {
+                            f.marked_repo(&cash, repo_day_count.clone(), repo_compounding)
+                        })?,
+                        implied_repo_with_income: optional_repo(|| {
+                            f.marked_yield(
+                                &cash,
+                                v.spot_income,
+                                repo_day_count.clone(),
+                                repo_compounding,
+                            )
+                        })?,
+                    });
+                }
             }
-        }
-        let fair_rows = maximizing(rows.iter().map(|r| Some(-r.adjusted_quote_100.val())));
-        Ok(TreasuryDeliveryAnalysis {
-            fair_quote_100: rows[fair_rows[0]].adjusted_quote_100.val(),
-            fair_rows,
-            min_net_basis_rows: maximizing(rows.iter().map(|r| Some(-r.net_basis_100.val()))),
-            best_seller_pv_rows: maximizing(rows.iter().map(|r| Some(r.seller_surplus_pv.val()))),
-            max_implied_repo_rows: maximizing(rows.iter().map(|r| r.implied_repo.map(|x| x.val()))),
-            rows,
+            let fair_rows = maximizing(rows.iter().map(|r| Some(-r.adjusted_quote_100.val())));
+            Ok(TreasuryDeliveryAnalysis {
+                fair_quote_100: rows[fair_rows[0]].adjusted_quote_100.val(),
+                fair_rows,
+                min_net_basis_rows: maximizing(rows.iter().map(|r| Some(-r.net_basis_100.val()))),
+                best_seller_pv_rows: maximizing(
+                    rows.iter().map(|r| Some(r.seller_surplus_pv.val())),
+                ),
+                max_implied_repo_rows: maximizing(
+                    rows.iter().map(|r| r.implied_repo.map(|x| x.val())),
+                ),
+                rows,
+            })
         })
     }
 }
@@ -298,19 +294,19 @@ fn finite<T: Real>(x: T) -> Result<T, TreasuryFutureError> {
         .ok_or(TreasuryFutureError::NonFinite)
 }
 fn optional_repo<T: Real>(
-    r: Result<T, ProjectedBondForwardError<DatedFixedBondError>>,
+    solve: impl FnOnce() -> Result<T, DatedBondForwardError>,
 ) -> Result<Option<T>, TreasuryFutureError> {
-    match r {
+    match ql_ad::TapeScope::rollback_on_err(solve) {
         Ok(x) => Ok(Some(finite(x)?)),
-        Err(ProjectedBondForwardError::Forward(
+        Err(
             DatedBondForwardError::InvalidRepoTarget
             | DatedBondForwardError::NoImpliedRepoRate
             | DatedBondForwardError::Rate(
                 InterestRateError::InvalidFactor | InterestRateError::NonFinite,
             )
             | DatedBondForwardError::NonFinite,
-        )) => Ok(None),
-        Err(e) => Err(e.into()),
+        ) => Ok(None),
+        Err(e) => Err(ProjectedBondForwardError::from(e).into()),
     }
 }
 fn maximizing(values: impl Iterator<Item = Option<f64>>) -> Vec<usize> {
@@ -364,16 +360,7 @@ impl<T: Real> BondIncomeSource<T> for PerHundred<'_> {
         self.bond.accrued_per_100(d).map(T::from_f64)
     }
     fn amount_at(&mut self, i: usize) -> Result<T, Self::Error> {
-        let coupons = self.bond.fixed_coupons();
-        let amount = if let Some(c) = coupons.get(i) {
-            c.interest(c.accrual_start, c.accrual_end)?
-        } else {
-            self.bond
-                .principal_payments()
-                .get(i - coupons.len())
-                .ok_or(DatedFixedBondError::InvalidDates)?
-                .amount
-        };
+        let amount = <&DatedFixedBond as BondIncomeSource<f64>>::amount_at(&mut self.bond, i)?;
         Ok(T::from_f64(self.points(amount)))
     }
     fn cash_at(&mut self, i: usize) -> Result<BondIncomeMark<T>, Self::Error> {

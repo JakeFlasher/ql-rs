@@ -558,3 +558,372 @@ fn continuous_dated_shout_converges_from_bermudan_and_respects_bounds_and_divide
         );
     }
 }
+
+#[test]
+fn the_forward_gap_survives_a_lock_and_a_flat_variance_interval() {
+    // All four forward levels round to 10^16. The gain at the middle date
+    // is 0.04, versus 0.02 at maturity, each over 100 standard deviations.
+    let g = cfg(81, 60);
+    let dates = [day(90), day(180), day(270), day(360)];
+    for is_call in [true, false] {
+        let sign = if is_call { 1. } else { -1. };
+        let rates = [-2e-18, -4e-18, -3e-18, -2e-18].map(|x| x * sign);
+        for variance in [[2.5e-41, 5e-41, 7.5e-41, 1e-40], [1e-40; 4]] {
+            let m = DatedEquityMarket {
+                risk_free: EquityDiscountCurve::from_log_discounts(
+                    day(0),
+                    Act365Fixed,
+                    dates.into_iter().zip(rates).collect(),
+                )
+                .unwrap(),
+                carry: EquityDiscountCurve::from_log_discounts(
+                    day(0),
+                    Act365Fixed,
+                    vec![(day(360), 0.)],
+                )
+                .unwrap(),
+                variance: EquityVarianceCurve::new(
+                    day(0),
+                    Act365Fixed,
+                    dates.into_iter().zip(variance).collect(),
+                )
+                .unwrap(),
+            };
+            let o = DatedEquityOption {
+                spot: 1e16,
+                strike: 1e16,
+                maturity: day(360),
+                is_call,
+                ..opt(&dates[1..2], &[])
+            };
+            let terminal = price(&m, &o, Locked(0.), Ex, &g).unwrap();
+            close(terminal.price, 0.02, 1e-15);
+            let fixed = price(&m, &o, Available, Ex, &g).unwrap();
+            close(fixed.price, 0.04, 1e-14);
+            close(fixed.delta, sign, 1e-13);
+            close(fixed.gamma, 0., 1e-15);
+            if variance[0] == variance[3] {
+                let several = DatedEquityOption {
+                    exercise: EquityExercise::Bermudan(&dates),
+                    ..o
+                };
+                assert_eq!(price(&m, &several, Available, Ex, &g).unwrap(), fixed);
+            }
+        }
+    }
+}
+
+#[test]
+fn two_date_shout_converges_to_the_gaussian_limit_through_sub_ulp_moves() {
+    let g = cfg(801, 480);
+    let dates = [day(90), day(180)];
+    // Brownian increments at 1/4, 1/2, 1. Integrate the maximum of the
+    // first lock and the conditional second claim, split at x=0.2482578794.
+    // The first transition's Gaussian score gives delta and gamma.
+    for is_call in [true, false] {
+        for sd in [1e-10, 1e-20] {
+            let m = market(360, 0., 0., sd * sd);
+            let o = DatedEquityOption {
+                strike: 100.,
+                maturity: day(360),
+                is_call,
+                ..opt(&dates, &[])
+            };
+            let out = price(&m, &o, Available, Ex, &g).unwrap();
+            close(out.price / (o.spot * sd), 0.4927926855615279, 8e-5);
+            close(out.delta.abs(), 0.6559237836394458, 8e-5);
+            close(out.gamma * o.spot * sd, 0.5342317358333665, 1.5e-4);
+        }
+    }
+}
+
+#[test]
+fn single_shout_preserves_representable_cash_beyond_the_normal_density_range() {
+    // At 41 standard deviations the Gaussian density rounds to zero.
+    // 90-digit independent controls integrate only the unexercised side
+    // of the reset. The exercised side is a vanilla and an asset binary.
+    let mut m = market(360, 0., 0., 0.04);
+    let dates = [day(270)];
+    m.variance = EquityVarianceCurve::new(
+        day(0),
+        Act365Fixed,
+        vec![(dates[0], 0.0399999999), (day(360), 0.04)],
+    )
+    .unwrap();
+    let g = cfg(81, 60);
+    for (is_call, strike, expected) in [
+        (true, 3.6409503073323587e283, 2.69079859544825e-88),
+        (false, 2.7465356997214206e276, 7.390344944041572e-92),
+    ] {
+        let o = DatedEquityOption {
+            spot: 1e280,
+            strike,
+            is_call,
+            maturity: day(360),
+            ..opt(&dates, &[])
+        };
+        let early = price(&m, &o, Available, Ex, &g).unwrap();
+        let plain = price(&m, &o, Locked(0.), Ex, &g).unwrap();
+        assert!(early.price > plain.price);
+        close(early.price / expected, 1., 2e-10);
+    }
+}
+
+#[test]
+fn deep_itm_bermudan_keeps_the_common_affine_cash_out_of_curvature() {
+    let m = market(360, 0., 0., 0.01);
+    let dates = [day(90), day(180)];
+    let o = DatedEquityOption {
+        spot: 1.,
+        strike: 1.5,
+        is_call: false,
+        maturity: day(360),
+        ..opt(&dates, &[])
+    };
+    let g = cfg(201, 180);
+    let early = price(&m, &o, Available, Ex, &g).unwrap();
+    let opening = price(
+        &m,
+        &DatedEquityOption {
+            exercise: EquityExercise::Bermudan(&dates[..1]),
+            ..o
+        },
+        Available,
+        Ex,
+        &g,
+    )
+    .unwrap();
+    // The full continuation is convex and must be worth at least the
+    // opening lock. Here moving the boundary costs less than one ulp.
+    close(early.price, opening.price, 1e-12);
+    close(early.delta, opening.delta, 1e-11);
+    assert!(early.gamma >= 0. && early.gamma < 1e-9);
+}
+
+#[test]
+fn positive_carry_keeps_the_cum_terminal_claim_in_the_dated_mesh() {
+    // Maturity dominates every available lock by many standard deviations.
+    // Cum settlement cancels the last reserve, leaving only the earlier 5.
+    let m = market(360, -0.10, 0., 1e-20);
+    let dates = [day(90), day(180)];
+    let cash = [(day(180), 5.), (day(360), 10.)];
+    let o = DatedEquityOption {
+        maturity: day(360),
+        strike: 75.,
+        maturity_cash: Cum,
+        ..opt(&dates, &cash)
+    };
+    let expected = 100. - 5. * (-0.05_f64).exp() - 75. * (-0.10_f64).exp();
+    for nx in [200, 201] {
+        let v = price(&m, &o, Available, Ex, &cfg(nx, 180)).unwrap();
+        close(v.price, expected, 4e-14);
+        close(v.delta, 1., 3e-15);
+        assert_eq!(v.gamma, 0.);
+    }
+}
+
+#[test]
+fn tiny_post_variance_gives_the_conditional_curvature_and_kink_mass() {
+    // No dividend or carry. At the single right, gamma is terminal
+    // vanilla gamma times the conditional inactive probability, plus
+    // the jump in lock slope weighted by the density at the strike.
+    let mut m = market(360, 0., 0., 0.04);
+    let dates = [day(270)];
+    let v = 0.04_f64;
+    let pre = v.next_down();
+    let post = (v - pre).sqrt();
+    m.variance =
+        EquityVarianceCurve::new(day(0), Act365Fixed, vec![(dates[0], pre), (day(360), v)])
+            .unwrap();
+    let g = cfg(81, 60);
+    for (spot, strike) in [(1., 1.), (1e-200, 3.640950307332358e-197)] {
+        let o = DatedEquityOption {
+            spot,
+            strike,
+            maturity: day(360),
+            ..opt(&dates, &[])
+        };
+        let single = price(&m, &o, Available, Ex, &g).unwrap();
+        let plain = price(&m, &o, Locked(0.), Ex, &g).unwrap();
+        let s = pre.sqrt();
+        let k = (strike / spot).ln();
+        let conditional = ql_math::norm_cdf(k * post / (s * v.sqrt()));
+        let z = k / s + s * 0.5;
+        let jump = ql_math::norm_cdf(0.5 * post) * ((strike / spot) / s);
+        let density_per_spot = (-0.5 * z * z - spot.ln()).exp() / std::f64::consts::TAU.sqrt();
+        let expected = plain.gamma * conditional + jump * density_per_spot;
+        close(single.gamma / expected, 1., 1e-10);
+    }
+}
+
+#[test]
+fn single_shout_preserves_tail_risk_across_the_early_variance_split() {
+    // At very small spot and strike, the first two outputs underflow,
+    // but terminal gamma and the conditional inactive probability remain
+    // representable. Independent conditional normal decomposition.
+    let m = market(360, 0., 0., 0.04);
+    let dates = [day(90)];
+    let o = DatedEquityOption {
+        spot: 1e-240,
+        strike: 2.7465356997214205e-244,
+        is_call: false,
+        maturity: day(360),
+        ..opt(&dates, &[])
+    };
+    let g = cfg(81, 60);
+    let out = price(&m, &o, Available, Ex, &g).unwrap();
+    let plain = price(&m, &o, Locked(0.), Ex, &g).unwrap();
+    // The omitted first exercise has more than 80-sigma moneyness.
+    assert!(plain.gamma > 0.);
+    close(out.gamma / plain.gamma, 1., 1e-10);
+}
+
+#[test]
+fn changing_cash_units_preserves_values_and_inverse_gamma_units() {
+    let dates = [day(90), day(180)];
+    let g = cfg(81, 60);
+    for (variance, exercise) in [
+        (0.04, EquityExercise::Bermudan(&dates[..1])),
+        (0.04, EquityExercise::Bermudan(&dates)),
+        (0.04, EquityExercise::American { from: day(0) }),
+        (100., EquityExercise::Bermudan(&dates[..1])),
+    ] {
+        let m = market(360, 0., 0., variance);
+        let quote = |spot| {
+            price(
+                &m,
+                &DatedEquityOption {
+                    spot,
+                    strike: spot,
+                    maturity: day(360),
+                    exercise,
+                    ..opt(&[], &[])
+                },
+                Available,
+                Ex,
+                &g,
+            )
+            .unwrap()
+        };
+        let base = quote(1.);
+        let high = if variance > 1. { 1e307 } else { 1e308 };
+        for s in [1e-300, high] {
+            let got = quote(s);
+            close(got.price / s, base.price, 1e-13);
+            close(got.delta, base.delta, 1e-12);
+            close(got.gamma * s, base.gamma, 1e-10);
+        }
+    }
+}
+
+#[test]
+fn active_cash_free_reset_at_today_has_zero_gamma() {
+    // At a strict in-the-money opening, the lock plus its proportional
+    // Black claim is affine in spot. This also holds with nonzero carry.
+    let dates = [day(0)];
+    let g = cfg(81, 60);
+    for spot in [1., 1e-200] {
+        for is_call in [true, false] {
+            let o = DatedEquityOption {
+                spot,
+                strike: spot * if is_call { 0.75 } else { 1.25 },
+                is_call,
+                ..opt(&dates, &[])
+            };
+            for (r, v) in [(-0.05, 0.04), (-1e-18, 1e-36)] {
+                let v = price(&market(365, r, 0., v), &o, Available, Ex, &g).unwrap();
+                assert_eq!(v.gamma, 0.);
+            }
+        }
+    }
+}
+
+#[test]
+fn wide_distribution_preserves_the_two_date_put_and_call_bounds() {
+    // Independent split-normal quadrature under cash (put) and share
+    // (call) measures. The put never pays above K. The stopped stock
+    // and terminal stock each have mean S, bounding the call by 2S.
+    let m = market(360, 0., 0., 50.);
+    let dates = [day(90), day(180)];
+    let g = cfg(401, 360);
+    for (is_call, p, d, gamma) in [
+        (
+            true,
+            198.15964057301974,
+            1.988939678797552,
+            4.482115714375664e-5,
+        ),
+        (
+            false,
+            99.97483077098286,
+            -0.0001529618662858631,
+            6.923638892431966e-7,
+        ),
+    ] {
+        let o = DatedEquityOption {
+            is_call,
+            maturity: day(360),
+            strike: 100.,
+            ..opt(&dates, &[])
+        };
+        let out = price(&m, &o, Available, Ex, &g).unwrap();
+        close(out.price, p, 0.003);
+        close(out.delta, d, 2e-5);
+        close(out.gamma, gamma, 2e-7);
+        let one = DatedEquityOption {
+            exercise: EquityExercise::Bermudan(&dates[..1]),
+            ..o
+        };
+        let limit = market(360, 0., 0., 1000.);
+        let v = price(&limit, &one, Available, Ex, &g).unwrap();
+        close(v.price, if is_call { 200. } else { 100. }, 1e-10);
+        close(v.delta, if is_call { 2. } else { 0. }, 1e-12);
+    }
+}
+
+#[test]
+fn a_zero_cash_bracket_still_has_to_bound_the_spot_risk() {
+    let mut m = market(360, 0., 0., 0.04);
+    let dates = [day(90), day(180)];
+    let g = cfg(201, 180);
+    for (is_call, strike) in [
+        (true, 1.484131591025766e-238),
+        (false, 2.7465356997214205e-244),
+    ] {
+        let o = DatedEquityOption {
+            spot: 1e-240,
+            strike,
+            is_call,
+            maturity: day(360),
+            ..opt(&dates, &[])
+        };
+        let plain = price(&m, &o, Locked(0.), Ex, &g).unwrap();
+        let v = price(&m, &o, Available, Ex, &g).unwrap();
+        // Both early strikes are much farther out than the terminal one.
+        // At this currency scale only delta and gamma can be material.
+        assert_eq!(v.price, 0.);
+        if plain.delta != 0. {
+            close(v.delta / plain.delta, 1., 1e-9);
+        }
+        assert!(plain.gamma > 0.);
+        close(v.gamma / plain.gamma, 1., 1e-9);
+    }
+    // When almost all the variance has elapsed the earlier lock can
+    // contribute material gamma. A zero width in cash cannot certify it.
+    m.variance = EquityVarianceCurve::new(
+        day(0),
+        Act365Fixed,
+        vec![(dates[0], 0.0398), (dates[1], 0.0399), (day(360), 0.04)],
+    )
+    .unwrap();
+    let o = DatedEquityOption {
+        spot: 1e-240,
+        strike: 3.6409503073323585e-237,
+        maturity: day(360),
+        ..opt(&dates, &[])
+    };
+    assert!(matches!(
+        price(&m, &o, Available, Ex, &g),
+        Err(ql_pde::PdeError::SolverFailed(_))
+    ));
+}

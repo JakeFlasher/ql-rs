@@ -9,9 +9,10 @@
 
 mod double_boundary;
 
-use ql_ad::{Real, ift_lift_1d};
-use ql_instruments::OptionType;
+use ql_ad::{Real, try_ift_lift_1d};
+use ql_instruments::{OptionType, deterministic_american_price};
 use ql_math::quadrature::gauss_legendre;
+use ql_math::scaled_math::{frexp, mul_ratio, scalbn};
 use ql_vol::black_scholes_price;
 use thiserror::Error;
 
@@ -201,6 +202,24 @@ impl QdFpScheme {
                 }
             }
         };
+        // Each sweep visits all collocation points, including the terminal node.
+        if resolved
+            .n
+            .saturating_add(1)
+            .checked_mul(resolved.m)
+            .is_none()
+        {
+            return Err(QdAmericanError::InvalidInput(
+                "collocation scheme too large",
+            ));
+        }
+        for rule in [resolved.fp_quad, resolved.price_quad] {
+            if let QdQuadratureKind::Legendre(order) = rule
+                && std::alloc::Layout::array::<f64>(order).is_err()
+            {
+                return Err(QdAmericanError::InvalidInput("quadrature order too large"));
+            }
+        }
         Ok(resolved)
     }
 }
@@ -231,9 +250,9 @@ enum BoundaryRepresentation<T: Real> {
         weights: Vec<f64>,
         q_values: Vec<T>,
     },
-    /// Call boundary obtained via McDonald--Schroeder symmetry `B_C(tau) = scale / B_P_dual(tau)`.
+    /// Call boundary obtained via McDonald--Schroeder symmetry `B_C(tau) = K K_dual / B_P_dual(tau)`.
     CallSymmetry {
-        scale: T,
+        scale: (T, T),
         dual_xmax: T,
         expiry: T,
         nodes: Vec<f64>,
@@ -242,9 +261,9 @@ enum BoundaryRepresentation<T: Real> {
     },
     /// Coupled double-boundary put `[B_l(tau), B_u(tau)]` for `q < r < 0`.
     PutDoubleBoundary(double_boundary::DoubleBoundaryPutRepr<T>),
-    /// Coupled double-boundary call `[scale / B_u_dual(tau), scale / B_l_dual(tau)]` for `r < q < 0`.
+    /// Coupled double-boundary call `[K K_dual / B_u_dual(tau), K K_dual / B_l_dual(tau)]` for `r < q < 0`.
     CallDoubleBoundarySymmetry {
-        scale: T,
+        scale: (T, T),
         dual: double_boundary::DoubleBoundaryPutRepr<T>,
     },
 }
@@ -296,7 +315,7 @@ impl<T: Real> QdExerciseBoundary<T> {
                 if bp.val() <= 0.0 {
                     T::from_f64(f64::INFINITY)
                 } else {
-                    *scale / bp
+                    mul_ratio(scale.0, scale.1, bp)
                 }
             }
             BoundaryRepresentation::PutDoubleBoundary(repr) => match repr.boundary_pair_at_tau(tau)
@@ -306,7 +325,9 @@ impl<T: Real> QdExerciseBoundary<T> {
             },
             BoundaryRepresentation::CallDoubleBoundarySymmetry { scale, dual } => {
                 match dual.boundary_pair_at_tau(tau) {
-                    Some((_, bu_dual)) if bu_dual.val() > 0.0 => *scale / bu_dual,
+                    Some((_, bu_dual)) if bu_dual.val() > 0.0 => {
+                        mul_ratio(scale.0, scale.1, bu_dual)
+                    }
                     _ => T::from_f64(f64::INFINITY),
                 }
             }
@@ -346,7 +367,10 @@ impl<T: Real> QdExerciseBoundary<T> {
                 if bl_dual.val() <= 0.0 || bu_dual.val() <= 0.0 {
                     None
                 } else {
-                    Some((*scale / bu_dual, *scale / bl_dual))
+                    Some((
+                        mul_ratio(scale.0, scale.1, bu_dual),
+                        mul_ratio(scale.0, scale.1, bl_dual),
+                    ))
                 }
             }
             _ => None,
@@ -384,7 +408,7 @@ impl<T: Real> QdExerciseBoundary<T> {
                 if dual.strike.val() <= 0.0 {
                     return None;
                 }
-                let ratio = *scale / dual.strike;
+                let ratio = mul_ratio(scale.0, scale.1, dual.strike);
                 let lower = dual
                     .log_bu_nodes
                     .iter()
@@ -409,16 +433,6 @@ pub struct QdAmericanResult<T: Real = f64> {
     pub european_price: T,
     pub early_exercise_premium: T,
     pub boundary: QdExerciseBoundary<T>,
-}
-
-#[inline]
-fn close_ql(x: f64, y: f64) -> bool {
-    let diff = (x - y).abs();
-    if x == 0.0 || y == 0.0 {
-        diff < 42.0 * f64::EPSILON * f64::EPSILON
-    } else {
-        diff <= 42.0 * f64::EPSILON * x.abs().min(y.abs())
-    }
 }
 
 #[inline]
@@ -567,382 +581,188 @@ fn eval_put_chebyshev_boundary<T: Real>(
     xmax * (-smooth_nonneg_sqrt(q)).exp()
 }
 
-/// Smooth `r / (1 - exp(-r * tau))` without cancellation near `r * tau = 0`.
-#[inline]
-fn smooth_ddr<T: Real>(rate: T, tau: T) -> T {
-    let x = rate * tau;
-    let e = if x.val().abs() <= 1e-3 {
-        let mut acc = T::one();
-        for k in (2..=18).rev() {
-            acc = T::one() - x * acc / (k as f64);
-        }
-        acc
-    } else {
-        -(-x).exp_m1() / x
-    };
-    T::one() / (tau * e)
+// The same QD+ equation determines the scalar root, its implicit
+// derivatives and each branch in a negative-rate double boundary.
+struct QdPlusEquation<T> {
+    strike: T,
+    rate: T,
+    div: T,
+    tau: T,
+    width: T,
+    rate_move: T,
+    div_move: T,
+    dr: T,
+    dq: T,
+    alpha: T,
+    beta: T,
 }
 
-struct QdPlusEvalF64 {
-    tau: f64,
-    k: f64,
-    sigma2: f64,
-    v: f64,
-    r: f64,
-    q: f64,
-    dr: f64,
-    dq: f64,
-    alpha: f64,
-    beta: f64,
-    lambda: f64,
-    x_min: f64,
-    x_max: f64,
-    evaluations: core::cell::Cell<usize>,
-}
-
-impl QdPlusEvalF64 {
-    fn new(s: f64, k: f64, r: f64, q: f64, sigma: f64, tau: f64, x_max: f64) -> Self {
-        let sigma2 = sigma * sigma;
-        let v = sigma * tau.sqrt();
-        let dr = (-r * tau).exp();
-        let dq = (-q * tau).exp();
-        let rt = r * tau;
-        let ddr = if rt.abs() > 1e-5 {
-            r / (-(-rt).exp_m1())
+impl<T: Real> QdPlusEquation<T> {
+    fn new(strike: T, rate: T, div: T, vol: T, tau: T, sign: f64) -> Self {
+        let sigma2 = vol * vol;
+        let width = vol * tau.sqrt();
+        let (dr, dq) = ((-rate * tau).exp(), (-div * tau).exp());
+        let rate_move = (-rate * tau).exp_m1();
+        let div_move = (-div * tau).exp_m1();
+        let ddr = T::one() / (tau * ql_math::ou_moments::decay_ratio(rate * tau));
+        let g = (rate - div) * 2. / sigma2 - 1.;
+        let disc = (g * g + ddr * 8. / sigma2).sqrt() * sign;
+        let lambda = if g.val() * sign > 0. {
+            ddr * 4. / (sigma2 * (disc + g))
         } else {
-            1.0 / (tau * (1.0 - 0.5 * rt * (1.0 - rt / 3.0 * (1.0 - 0.25 * rt))))
+            (disc - g) * 0.5
         };
-        let omega = 2.0 * (r - q) / sigma2;
-        let om1 = omega - 1.0;
-        let disc = (om1 * om1 + 8.0 * ddr / sigma2).sqrt();
-        let lambda = 0.5 * (-om1 - disc);
-        let lambda_prime = 2.0 * ddr * ddr / (sigma2 * disc);
-        let denom = 2.0 * lambda + om1;
-        let alpha = 2.0 * dr / (sigma2 * denom);
-        let beta = alpha * (ddr + lambda_prime / denom) - lambda;
-        let x_min = f64::EPSILON * 1e4 * (0.5 * (k + s)).min(x_max);
+        // 2 lambda + g = signed discriminant. Store alpha without its
+        // discount, since it cancels in the coefficient of theta.
+        let alpha = T::from_f64(2.) / (sigma2 * disc);
+        let beta = alpha * dr * (ddr - ddr * ddr * alpha / disc) - lambda;
         Self {
+            strike,
+            rate,
+            div,
             tau,
-            k,
-            sigma2,
-            v,
-            r,
-            q,
+            width,
+            rate_move,
+            div_move,
             dr,
             dq,
             alpha,
             beta,
-            lambda,
-            x_min,
-            x_max,
-            evaluations: core::cell::Cell::new(0),
         }
     }
 
-    #[inline]
-    fn terms(&self, raw_s: f64) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64) {
-        let s = raw_s.max(f64::EPSILON);
-        let dp = (s * self.dq / (self.k * self.dr)).ln() / self.v + 0.5 * self.v;
-        let dm = dp - self.v;
-        let phi_neg_dp = (-dp).norm_cdf();
-        let phi_neg_dm = (-dm).norm_cdf();
-        let pdf_dp = dp.norm_pdf();
-        let npv = self.dr * self.k * phi_neg_dm - s * self.dq * phi_neg_dp;
-        let theta = self.r * self.k * self.dr * phi_neg_dm
-            - self.q * s * self.dq * phi_neg_dp
-            - self.sigma2 * s / (2.0 * self.v) * self.dq * pdf_dp;
-        let charm = -self.dq
-            * (pdf_dp * ((self.r - self.q) / self.v - dm / (2.0 * self.tau)) + self.q * phi_neg_dp);
-        (s, dp, dm, phi_neg_dp, phi_neg_dm, pdf_dp, npv, theta, charm)
+    fn evaluate(&self, spot: T) -> (T, T, f64) {
+        let (r, q, t, k, v) = (self.rate, self.div, self.tau, self.strike, self.width);
+        let (dr, dq) = (self.dr, self.dq);
+        let dp = (ql_math::scaled_math::log_ratio(spot, k) + (r - q) * t) / v + v * 0.5;
+        let dm = dp - v;
+        let tails = |x: T| {
+            if x.val() > 0. {
+                let p = (-x).norm_cdf();
+                (T::one() - p, p)
+            } else {
+                let p = x.norm_cdf();
+                (p, T::one() - p)
+            }
+        };
+        let (cp, p) = tails(dp);
+        let (cm, qm) = tails(dm);
+        let phi = dp.norm_pdf();
+        // K-S-P_E vanishes near expiry. Compute the discounted tail
+        // increments before subtracting cash, including when a CDF is one.
+        let a = cp - self.div_move * p;
+        let interval = if v.val() < 0.01 {
+            ql_math::normal_cdf_increment(dm, v)
+        } else if dm.val() > 0. {
+            qm - p
+        } else {
+            cp - cm
+        };
+        let diff =
+            (k - spot) * cm - spot * interval - k * self.rate_move * qm + spot * self.div_move * p;
+        let theta = r * k * dr * qm - q * spot * dq * p - (v / t) * 0.5 * spot * dq * phi;
+        let residual = a * spot - self.beta * diff + self.alpha * theta;
+        let charm = -dq * (phi * ((r - q) / v - dm / (t * 2.)) + q * p);
+        let slope = (self.beta + 1.) * a + dq / v * phi + self.alpha * charm;
+
+        let (s, r, q, t, v) = (spot.val(), r.val(), q.val(), t.val(), v.val());
+        let gamma = phi.val() * dq.val() / (v * s);
+        let colour = gamma * (q + (r - q) * dp.val() / v + (1. - dp.val() * dm.val()) / (2. * t));
+        let curvature = gamma * (1. - dp.val() / v + self.beta.val()) + self.alpha.val() * colour;
+        (residual, slope, curvature)
     }
 
-    fn value(&self, raw_s: f64) -> f64 {
-        self.evaluations.set(self.evaluations.get() + 1);
-        let (s, _, _, phi_neg_dp, _, _, npv, theta, _) = self.terms(raw_s);
-        let diff = self.k - s - npv;
-        let _ = self.lambda;
-        // Algebraically identical to QuantLib's (1 - dq*Phi(-dp))*S + (lambda + c0)*(K - S - npv),
-        // without the removable 0/0 division when K - S == npv.
-        (1.0 - self.dq * phi_neg_dp) * s - self.beta * diff + self.alpha * theta / self.dr
-    }
-
-    fn derivative(&self, raw_s: f64) -> f64 {
-        let (_, _, _, phi_neg_dp, _, pdf_dp, _, _, charm) = self.terms(raw_s);
-        let one_minus_delta = 1.0 - self.dq * phi_neg_dp;
-        one_minus_delta
-            + self.dq / self.v * pdf_dp
-            + self.beta * one_minus_delta
-            + self.alpha / self.dr * charm
-    }
-
-    fn second_derivative(&self, raw_s: f64) -> f64 {
-        let (s, dp, dm, _, _, pdf_dp, _, _, _) = self.terms(raw_s);
-        let gamma = pdf_dp * self.dq / (self.v * s);
-        let colour =
-            gamma * (self.q + (self.r - self.q) * dp / self.v + (1.0 - dp * dm) / (2.0 * self.tau));
-        self.dq * (pdf_dp / (s * self.v) - pdf_dp * dp / (s * self.v * self.v))
-            + self.beta * gamma
-            + self.alpha / self.dr * colour
+    fn lift(&self, root: f64) -> Result<T, QdAmericanError> {
+        let (value, slope, curvature) = self.evaluate(T::from_f64(root));
+        // Preserve the scalar solver's exact root in the active result.
+        let error = QdAmericanError::NumericalFailure("invalid QD+ boundary sensitivity");
+        let mut x =
+            try_ift_lift_1d(root, |_| value - value.val(), slope, curvature).map_err(|_| error)?;
+        // The analytic lift supplies two orders. Each additional tangent
+        // needs one correction with the full boundary equation.
+        for _ in 2..T::derivative_order() {
+            let r = self.evaluate(x).0;
+            x -= (r - r.val()) / slope.val();
+            if !x.all_lanes_finite() {
+                return Err(error);
+            }
+        }
+        Ok(x)
     }
 }
 
-fn bracket_qd_plus(
-    eval: &QdPlusEvalF64,
-    s: f64,
-    max_iter: usize,
-    guess_opt: Option<f64>,
-) -> (f64, f64, f64, f64, f64) {
-    let x_min = eval.x_min;
-    let fx_min = eval.value(x_min);
-    let mut x_max = (0.5 * (eval.x_max + s)).max(eval.x_max);
-    let mut fx_max = eval.value(x_max);
-    while fx_max * fx_min > 0.0 && eval.evaluations.get() < max_iter {
-        x_max *= 2.0;
-        fx_max = eval.value(x_max);
-    }
-    let mut guess = guess_opt.unwrap_or(0.5 * (x_max + s));
-    if guess >= x_max {
-        guess = f64::from_bits(x_max.to_bits() - 1);
-    } else if guess <= x_min {
-        guess = f64::from_bits(x_min.to_bits() + 1);
-    }
-    (x_min, fx_min, x_max, fx_max, guess)
-}
-
-fn solve_brent_qd(
-    eval: &QdPlusEvalF64,
+// Reuse the initial bracket evaluations. This also keeps evaluation
+// counts independent of repeated endpoint requests from the solver.
+fn solve_bracketed_qd(
+    mut eval: impl FnMut(f64) -> (f64, f64, f64),
+    (a, upper): (f64, f64),
+    spot: f64,
     eps: f64,
-    s: f64,
-    max_iter: usize,
-    guess_opt: Option<f64>,
+    iterations: usize,
+    method: QdSolverType,
 ) -> Result<f64, QdAmericanError> {
-    let acc = eps.max(f64::EPSILON);
-    let (mut a, mut fa, mut b, mut fb, _) = bracket_qd_plus(eval, s, max_iter, guess_opt);
-    if close_ql(fa, 0.0) {
-        return Ok(a);
-    }
-    if close_ql(fb, 0.0) {
-        return Ok(b);
-    }
-    if fa * fb > 0.0 {
-        return Err(QdAmericanError::NumericalFailure(
-            "unable to bracket QD+ exercise boundary root",
-        ));
-    }
-    let mut c = b;
-    let mut fc = fb;
-    let mut d = b - a;
-    let mut e = d;
-    while eval.evaluations.get() <= max_iter + 4 {
-        if (fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0) {
-            c = a;
-            fc = fa;
-            d = b - a;
-            e = d;
-        }
-        if fc.abs() < fb.abs() {
-            a = b;
-            b = c;
-            c = a;
-            fa = fb;
-            fb = fc;
-            fc = fa;
-        }
-        let tol1 = 2.0 * f64::EPSILON * b.abs() + 0.5 * acc;
-        let xm = 0.5 * (c - b);
-        if xm.abs() <= tol1 || close_ql(fb, 0.0) {
-            return Ok(b);
-        }
-        if e.abs() >= tol1 && fa.abs() > fb.abs() {
-            let s_rat = fb / fa;
-            let (mut p, mut q) = if (a - c).abs() <= f64::EPSILON {
-                (2.0 * xm * s_rat, 1.0 - s_rat)
-            } else {
-                let q0 = fa / fc;
-                let r0 = fb / fc;
-                (
-                    s_rat * (2.0 * xm * q0 * (q0 - r0) - (b - a) * (r0 - 1.0)),
-                    (q0 - 1.0) * (r0 - 1.0) * (s_rat - 1.0),
-                )
-            };
-            if p > 0.0 {
-                q = -q;
-            }
-            p = p.abs();
-            let min1 = 3.0 * xm * q - (tol1 * q).abs();
-            let min2 = (e * q).abs();
-            if 2.0 * p < min1.min(min2) {
-                e = d;
-                d = p / q;
-            } else {
-                d = xm;
-                e = d;
-            }
-        } else {
-            d = xm;
-            e = d;
-        }
-        a = b;
-        fa = fb;
-        if d.abs() > tol1 {
-            b += d;
-        } else {
-            b += tol1.copysign(xm);
-        }
-        fb = eval.value(b);
-    }
-    Ok(b)
-}
-
-fn solve_newton_safe_qd(
-    eval: &QdPlusEvalF64,
-    acc: f64,
-    mut root: f64,
-    x_min: f64,
-    fx_min: f64,
-    x_max: f64,
-    max_iter: usize,
-) -> Result<f64, QdAmericanError> {
-    let (mut xl, mut xh) = if fx_min < 0.0 {
-        (x_min, x_max)
-    } else {
-        (x_max, x_min)
-    };
-    let mut dxold = (x_max - x_min).abs();
-    let mut dx = dxold;
-    let mut f = eval.value(root);
-    let mut df = eval.derivative(root);
-    while eval.evaluations.get() <= max_iter + 4 {
-        if (((root - xh) * df - f) * ((root - xl) * df - f) > 0.0)
-            || (2.0 * f).abs() > (dxold * df).abs()
+    let left = eval(a);
+    let mut b = upper.midpoint(spot).max(upper);
+    let mut right = eval(b);
+    for _ in 2..iterations {
+        if !left.0.is_finite()
+            || !right.0.is_finite()
+            || left.0 == 0.
+            || right.0 == 0.
+            || left.0.is_sign_positive() != right.0.is_sign_positive()
         {
-            dxold = dx;
-            dx = 0.5 * (xh - xl);
-            root = xl + dx;
-            if close_ql(xl, root) {
-                return Ok(root);
-            }
-        } else {
-            dxold = dx;
-            dx = f / df;
-            let temp = root;
-            root -= dx;
-            if close_ql(temp, root) {
-                return Ok(root);
-            }
+            break;
         }
-        if dx.abs() < acc {
-            return Ok(root);
-        }
-        f = eval.value(root);
-        if close_ql(f, 0.0) {
-            return Ok(root);
-        }
-        df = eval.derivative(root);
-        if f < 0.0 {
-            xl = root;
-        } else {
-            xh = root;
-        }
+        b *= 2.;
+        right = eval(b);
     }
-    Ok(root)
+    let mut f = |x| {
+        if x == a {
+            left
+        } else if x == b {
+            right
+        } else {
+            eval(x)
+        }
+    };
+    let tol = eps.max(f64::EPSILON);
+    let root = match method {
+        QdSolverType::Newton => ql_math::newton_safe_solve_with_guess(
+            |x| {
+                let (fx, df, _) = f(x);
+                (fx, df)
+            },
+            a,
+            b,
+            b.midpoint(spot).min(b.next_down()).max(a),
+            tol,
+            iterations,
+        ),
+        QdSolverType::Ridder => ql_math::ridder_solve(|x| f(x).0, a, b, tol, iterations),
+        _ => ql_math::brent_solve(|x| f(x).0, a, b, tol, iterations),
+    };
+    root.map_err(|_| QdAmericanError::NumericalFailure("QD+ exercise boundary did not converge"))
 }
 
-fn solve_newton_qd(
-    eval: &QdPlusEvalF64,
-    eps: f64,
-    s: f64,
-    max_iter: usize,
-    guess_opt: Option<f64>,
-) -> Result<f64, QdAmericanError> {
-    let acc = eps.max(f64::EPSILON);
-    let (x_min, fx_min, x_max, fx_max, mut root) = bracket_qd_plus(eval, s, max_iter, guess_opt);
-    if close_ql(fx_min, 0.0) {
-        return Ok(x_min);
+// A power of two preserves nearby strikes exactly. Keep absolute root
+// tolerances in the units of the usual K ≈ 100 examples, even for penny
+// quotes, and keep both the unit and its reciprocal representable.
+fn qd_cash_unit(strike: f64) -> f64 {
+    if strike == 0. {
+        return 1.;
     }
-    if close_ql(fx_max, 0.0) {
-        return Ok(x_max);
-    }
-    if fx_min * fx_max > 0.0 {
-        return Err(QdAmericanError::NumericalFailure(
-            "unable to bracket QD+ root for Newton solver",
-        ));
-    }
-    let mut froot = eval.value(root);
-    let mut dfroot = eval.derivative(root);
-    while eval.evaluations.get() <= max_iter + 4 {
-        let dx = froot / dfroot;
-        let root_old = root;
-        root -= dx;
-        if !root.is_finite() || root < x_min || root > x_max {
-            return solve_newton_safe_qd(eval, acc, root_old, x_min, fx_min, x_max, max_iter);
-        }
-        if dx.abs() < acc {
-            let _ = eval.value(root);
-            return Ok(root);
-        }
-        froot = eval.value(root);
-        dfroot = eval.derivative(root);
-    }
-    Ok(root)
+    scalbn(1., (frexp(strike).1 - 7).max(-1022))
 }
 
-fn solve_ridder_qd(
-    eval: &QdPlusEvalF64,
-    eps: f64,
-    s: f64,
-    max_iter: usize,
-    guess_opt: Option<f64>,
-) -> Result<f64, QdAmericanError> {
-    let acc = (eps / 100.0).max(f64::EPSILON);
-    let (mut x_min, mut fx_min, mut x_max, mut fx_max, _) =
-        bracket_qd_plus(eval, s, max_iter, guess_opt);
-    if close_ql(fx_min, 0.0) {
-        return Ok(x_min);
+// The residual contains both tau and 1/tau squared. Work in maturity
+// units if either is small enough to be compared with machine epsilon.
+fn qd_time_unit(expiry: f64) -> f64 {
+    let edge = f64::EPSILON.sqrt();
+    if expiry > 0. && !(edge..=1. / edge).contains(&expiry) {
+        expiry.max(f64::MIN_POSITIVE)
+    } else {
+        1.
     }
-    if close_ql(fx_max, 0.0) {
-        return Ok(x_max);
-    }
-    if fx_min * fx_max > 0.0 {
-        return Err(QdAmericanError::NumericalFailure(
-            "unable to bracket QD+ root for Ridder solver",
-        ));
-    }
-    let mut root = f64::MIN_POSITIVE;
-    while eval.evaluations.get() <= max_iter + 4 {
-        let x_mid = 0.5 * (x_min + x_max);
-        let fx_mid = eval.value(x_mid);
-        let disc = (fx_mid * fx_mid - fx_min * fx_max).max(0.0).sqrt();
-        if close_ql(disc, 0.0) {
-            return Ok(x_mid);
-        }
-        let sign = if fx_min >= fx_max { 1.0 } else { -1.0 };
-        let next_root = x_mid + (x_mid - x_min) * (sign * fx_mid / disc);
-        if (next_root - root).abs() <= acc {
-            return Ok(next_root);
-        }
-        root = next_root;
-        let froot = eval.value(root);
-        if close_ql(froot, 0.0) {
-            return Ok(root);
-        }
-        if fx_mid.copysign(froot) != fx_mid {
-            x_min = x_mid;
-            fx_min = fx_mid;
-            x_max = root;
-            fx_max = froot;
-        } else if fx_min.copysign(froot) != fx_min {
-            x_max = root;
-            fx_max = froot;
-        } else {
-            x_min = root;
-            fx_min = froot;
-        }
-        if (x_max - x_min).abs() <= acc {
-            return Ok(root);
-        }
-    }
-    Ok(root)
 }
 
 /// Evaluates the QD+ put early-exercise boundary $B_P(\tau)$ at a single time-to-expiry $\tau$,
@@ -973,117 +793,76 @@ pub fn qd_plus_put_exercise_boundary_at_tau(
                 "non-finite or negative parameters in qd_plus_put_exercise_boundary_at_tau",
             ));
         }
-        let x_max = qd_put_x_max(strike, rate, div_yield)?;
+        let clock = qd_time_unit(tau);
+        let (rate, div_yield, vol, tau) = (
+            rate * clock,
+            div_yield * clock,
+            vol * clock.sqrt(),
+            tau / clock,
+        );
         if rate < 0.0 && div_yield < rate {
             return double_boundary::qd_plus_double_boundary_upper_at_tau(
                 strike, rate, div_yield, vol, tau, config.eps,
             );
         }
-        if tau < f64::EPSILON || x_max == 0.0 || strike == 0.0 || vol == 0.0 {
-            return Ok((0, x_max));
+        let unit = qd_cash_unit(strike);
+        // The boundary lies below strike. A distant spot is only a solver seed.
+        let spot = spot.min(strike) / unit;
+        let strike = strike / unit;
+        let x_max = qd_put_x_max(strike, rate, div_yield)?;
+        if tau == 0.0 || x_max == 0.0 || vol == 0.0 {
+            return Ok((0, x_max * unit));
         }
-        let eval = QdPlusEvalF64::new(spot, strike, rate, div_yield, vol, tau, x_max);
-        let max_iter = config.effective_max_iter();
-        let root = match config.solver_type {
-            QdSolverType::Brent => solve_brent_qd(&eval, config.eps, spot, max_iter, None)?,
-            QdSolverType::Newton => solve_newton_qd(&eval, config.eps, spot, max_iter, None)?,
-            QdSolverType::Ridder => solve_ridder_qd(&eval, config.eps, spot, max_iter, None)?,
-            QdSolverType::Halley | QdSolverType::SuperHalley => {
-                let mut x = eval.x_max;
-                let mut fx;
-                let mut converged;
-                loop {
-                    let x_old = x;
-                    fx = eval.value(x);
-                    let f_prime = eval.derivative(x);
-                    let lf = fx * eval.second_derivative(x) / (f_prime * f_prime);
-                    let step = if config.solver_type == QdSolverType::Halley {
-                        1.0 / (1.0 - 0.5 * lf) * fx / f_prime
-                    } else {
-                        (1.0 + 0.5 * lf / (1.0 - lf)) * fx / f_prime
-                    };
-                    if step.is_finite() {
-                        x = eval.x_min.max(x - step);
-                    } else {
-                        converged = false;
-                        break;
-                    }
-                    converged = (x - x_old).abs() < 0.5 * config.eps;
-                    if converged || eval.evaluations.get() >= max_iter {
-                        break;
-                    }
-                }
-                if !converged && !close_ql(fx.abs(), 0.0) {
-                    x = solve_brent_qd(&eval, config.eps, spot, 10 * max_iter, Some(x))?;
-                }
-                x
-            }
+        let equation = QdPlusEquation::new(strike, rate, div_yield, vol, tau, -1.);
+        let mut evaluations = 0;
+        let mut eval = |s| {
+            evaluations += 1;
+            equation.evaluate(s)
         };
-        Ok((eval.evaluations.get(), root))
+        let x_min = f64::EPSILON * 1e4 * strike.midpoint(spot).min(x_max);
+        let max_iter = config.effective_max_iter();
+        let solve = |eval, method, iterations| {
+            solve_bracketed_qd(eval, (x_min, x_max), spot, config.eps, iterations, method)
+        };
+        let root = match config.solver_type {
+            QdSolverType::Halley | QdSolverType::SuperHalley => {
+                let mut x = x_max;
+                let mut result = None;
+                for _ in 0..max_iter {
+                    let (fx, df, d2) = eval(x);
+                    if fx == 0. {
+                        result = Some(x);
+                        break;
+                    }
+                    let lf = fx * d2 / (df * df);
+                    let step = if config.solver_type == QdSolverType::Halley {
+                        1. / (1. - 0.5 * lf) * fx / df
+                    } else {
+                        (1. + 0.5 * lf / (1. - lf)) * fx / df
+                    };
+                    let next = x - step;
+                    if !next.is_finite() || next < x_min {
+                        break;
+                    }
+                    if (next - x).abs() <= 0.5 * config.eps {
+                        result = Some(next);
+                        break;
+                    }
+                    x = next;
+                }
+                match result {
+                    Some(x) => x,
+                    None => solve(eval, QdSolverType::Brent, max_iter.saturating_mul(10))?,
+                }
+            }
+            method => solve(eval, method, max_iter)?,
+        };
+        let boundary = root * unit;
+        if !boundary.is_finite() || boundary < 0. {
+            return Err(QdAmericanError::NumericalFailure("invalid QD+ boundary"));
+        }
+        Ok((evaluations, boundary))
     })
-}
-
-/// Lifts a converged `f64` QD+ boundary root `root` at time-to-expiry `tau` into `T: Real`
-/// via the implicit function theorem (`ift_lift_1d`), preserving 1st and 2nd AD derivatives.
-fn lift_qd_plus_root<T: Real>(root: f64, strike: T, rate: T, div_yield: T, vol: T, tau: T) -> T {
-    if ![strike, rate, div_yield, vol, tau]
-        .iter()
-        .any(|x| x.has_nonzero_derivative_lanes())
-    {
-        return T::from_f64(root);
-    }
-    let sigma2 = vol * vol;
-    let v = vol * tau.sqrt();
-    let dr = (-rate * tau).exp();
-    let dq = (-div_yield * tau).exp();
-    let ddr = smooth_ddr(rate, tau);
-    let omega = (rate - div_yield) * 2.0 / sigma2;
-    let om1 = omega - 1.0;
-    let disc = (om1 * om1 + ddr * 8.0 / sigma2).sqrt();
-    let lambda = (-om1 - disc) * 0.5;
-    let lambda_prime = ddr * ddr * 2.0 / (sigma2 * disc);
-    let denom = lambda * 2.0 + om1;
-    let alpha = dr * 2.0 / (sigma2 * denom);
-    let beta = alpha * (ddr + lambda_prime / denom) - lambda;
-
-    let residual = |s: T| {
-        let dp = (s * dq / (strike * dr)).ln() / v + v * 0.5;
-        let dm = dp - v;
-        let phi_neg_dp = (-dp).norm_cdf();
-        let phi_neg_dm = (-dm).norm_cdf();
-        let pdf_dp = dp.norm_pdf();
-        let npv = dr * strike * phi_neg_dm - s * dq * phi_neg_dp;
-        let theta = rate * strike * dr * phi_neg_dm
-            - div_yield * s * dq * phi_neg_dp
-            - sigma2 * s / (v * 2.0) * dq * pdf_dp;
-        (T::one() - dq * phi_neg_dp) * s - beta * (strike - s - npv) + alpha * theta / dr
-    };
-
-    let s0 = T::from_f64(root);
-    let dp0 = (s0 * dq / (strike * dr)).ln() / v + v * 0.5;
-    let dm0 = dp0 - v;
-    let phi_neg_dp0 = (-dp0).norm_cdf();
-    let pdf_dp0 = dp0.norm_pdf();
-    let charm0 =
-        -dq * (pdf_dp0 * ((rate - div_yield) / v - dm0 / (tau * 2.0)) + div_yield * phi_neg_dp0);
-    let one_minus_delta = T::one() - dq * phi_neg_dp0;
-    let fx = one_minus_delta + dq / v * pdf_dp0 + beta * one_minus_delta + alpha / dr * charm0;
-
-    let eval_f64 = QdPlusEvalF64::new(
-        root,
-        strike.val(),
-        rate.val(),
-        div_yield.val(),
-        vol.val(),
-        tau.val(),
-        root.max(strike.val()),
-    );
-    let fxx = eval_f64.second_derivative(root);
-    if fx.val().abs() > 1e-14 && fxx.is_finite() {
-        ift_lift_1d(root, residual, fx, fxx)
-    } else {
-        T::from_f64(root)
-    }
 }
 
 /// Double-exponential (tanh-sinh) quadrature over $u \in [0, 1]$ with endpoint-offset
@@ -1209,7 +988,14 @@ fn build_qd_plus_chebyshev<T: Real>(
                 tau.val(),
                 config,
             )?;
-            let b_tau = lift_qd_plus_root(root_f64, strike, rate, div_yield, vol, tau);
+            let b_tau = if [strike, rate, div_yield, vol, tau]
+                .iter()
+                .any(Real::has_nonzero_derivative_lanes)
+            {
+                QdPlusEquation::new(strike, rate, div_yield, vol, tau, -1.).lift(root_f64)?
+            } else {
+                T::from_f64(root_f64)
+            };
             let ln_ratio = (b_tau / xmax).ln();
             boundary_nodes.push(b_tau);
             q_values.push(ln_ratio * ln_ratio);
@@ -1569,33 +1355,6 @@ fn fp_eq_b<T: Real>(
     (n_num, d_den, fv, n_deriv, d_deriv)
 }
 
-fn deterministic_put_value_and_boundary<T: Real>(
-    spot: T,
-    strike: T,
-    rate: T,
-    div_yield: T,
-    expiry: T,
-) -> (T, T) {
-    let intrinsic =
-        |t: T| (strike * (-rate * t).exp() - spot * (-div_yield * t).exp()).max_val(T::zero());
-    let npv0 = intrinsic(T::zero());
-    let npv_t = intrinsic(expiry);
-    let mut best = npv0.max_val(npv_t);
-    let r = rate.val();
-    let q = div_yield.val();
-    if !close_enough_ql(r, q) && r * q > 0.0 && strike.val() > 0.0 && spot.val() > 0.0 {
-        let ratio = (rate * strike) / (div_yield * spot);
-        if ratio.val() > 0.0 {
-            let extrem_t = ratio.ln() / (rate - div_yield);
-            if extrem_t.val() > 0.0 && extrem_t.val() < expiry.val() {
-                best = best.max_val(intrinsic(extrem_t));
-            }
-        }
-    }
-    let xmax = qd_put_x_max(strike, rate, div_yield).unwrap_or(strike);
-    (best, xmax)
-}
-
 fn validate_spec<T: Real>(spec: &QdAmericanSpec<T>) -> Result<(), QdAmericanError> {
     let inputs = [
         spec.spot,
@@ -1649,8 +1408,62 @@ fn price_put_core<T: Real>(
     expiry: T,
     core: &EngineCore,
 ) -> Result<PutCoreOutput<T>, QdAmericanError> {
+    let cash = qd_cash_unit(strike.val());
+    let clock = qd_time_unit(expiry.val());
+    if cash == 1. && clock == 1. {
+        return solve_put(spot, strike, rate, div_yield, vol, expiry, core);
+    }
+    let mut out = solve_put(
+        spot / cash,
+        strike / cash,
+        rate * clock,
+        div_yield * clock,
+        vol * clock.sqrt(),
+        expiry / clock,
+        core,
+    )?;
+    let (cash, clock) = (T::from_f64(cash), T::from_f64(clock));
+    out.price *= cash;
+    out.euro *= cash;
+    out.xmax *= cash;
+    for b in &mut out.boundary_nodes {
+        *b *= cash;
+    }
+    for tau in &mut out.tau_nodes {
+        *tau *= clock;
+    }
+    // q and both log boundary curves are dimensionless.
+    match &mut out.repr {
+        BoundaryRepresentation::NeverOptimal => (),
+        BoundaryRepresentation::Constant(c) => *c *= cash,
+        BoundaryRepresentation::PutChebyshev {
+            xmax, expiry: t, ..
+        } => {
+            *xmax *= cash;
+            *t = expiry;
+        }
+        BoundaryRepresentation::PutDoubleBoundary(r) => {
+            r.strike = strike;
+            r.lower_terminal *= cash;
+            r.effective_horizon *= clock;
+            r.critical_horizon = r.critical_horizon.map(|t| t * clock);
+        }
+        _ => unreachable!("put solver produced a call boundary"),
+    }
+    Ok(out)
+}
+
+fn solve_put<T: Real>(
+    spot: T,
+    strike: T,
+    rate: T,
+    div_yield: T,
+    vol: T,
+    expiry: T,
+    core: &EngineCore,
+) -> Result<PutCoreOutput<T>, QdAmericanError> {
     let intrinsic = (strike - spot).max_val(T::zero());
-    if close_ql(expiry.val(), 0.0) {
+    if expiry.val() == 0.0 {
         let xmax = qd_put_x_max(strike, rate, div_yield)?;
         return Ok(PutCoreOutput {
             price: intrinsic,
@@ -1663,15 +1476,17 @@ fn price_put_core<T: Real>(
         });
     }
 
-    let euro = if close_ql(strike.val(), 0.0) {
+    let zero_spot = spot.val() == 0.0;
+    let euro = if strike.val() == 0.0 {
         T::zero()
-    } else if close_ql(spot.val(), 0.0) {
-        strike * (-rate * expiry).exp()
+    } else if zero_spot {
+        // Keep the limiting right delta and its dividend sensitivity.
+        strike * (-rate * expiry).exp() - spot * (-div_yield * expiry).exp()
     } else {
         black_scholes_price(spot, strike, vol, expiry, rate, div_yield, false).max_val(T::zero())
     };
 
-    if close_ql(strike.val(), 0.0) {
+    if strike.val() == 0.0 {
         return Ok(PutCoreOutput {
             price: T::zero(),
             euro: T::zero(),
@@ -1696,24 +1511,11 @@ fn price_put_core<T: Real>(
         });
     }
 
-    if close_ql(spot.val(), 0.0) {
-        let price = strike.max_val(strike * (-rate * expiry).exp());
+    if vol.val() == 0.0 {
         let xmax = qd_put_x_max(strike, rate, div_yield)?;
-        return Ok(PutCoreOutput {
-            price,
-            euro,
-            repr: BoundaryRepresentation::Constant(xmax),
-            nodes: vec![-1.0, 1.0],
-            tau_nodes: vec![T::zero(), expiry],
-            boundary_nodes: vec![xmax, xmax],
-            xmax,
-        });
-    }
-
-    if close_ql(vol.val(), 0.0) {
-        let (det_val, xmax) =
-            deterministic_put_value_and_boundary(spot, strike, rate, div_yield, expiry);
-        let price = det_val.max_val(intrinsic);
+        let price = intrinsic.max_val(deterministic_american_price(
+            spot, strike, rate, div_yield, expiry, false,
+        ));
         return Ok(PutCoreOutput {
             price,
             euro,
@@ -1731,70 +1533,14 @@ fn price_put_core<T: Real>(
         );
     }
 
-    match *core {
-        EngineCore::QdPlus(cfg) => {
-            let PutChebyshevInit {
-                xmax,
-                nodes,
-                weights,
-                tau_nodes,
-                boundary_nodes,
-                q_values,
-            } = build_qd_plus_chebyshev(spot, strike, rate, div_yield, vol, expiry, cfg)?;
-            let add_on = integrate_add_on(
-                expiry,
-                spot,
-                strike,
-                rate,
-                div_yield,
-                vol,
-                xmax,
-                &nodes,
-                &weights,
-                &q_values,
-                QdQuadratureKind::TanhSinh(cfg.eps),
-            );
-            if !q_values.iter().all(Real::all_lanes_finite)
-                || !boundary_nodes.iter().all(Real::all_lanes_finite)
-                || !add_on.all_lanes_finite()
-            {
-                return Err(QdAmericanError::NumericalFailure(
-                    "non-finite QD+ exercise boundary or early-exercise add-on",
-                ));
-            }
-            if add_on.val() <= -10.0 * cfg.eps {
-                return Err(QdAmericanError::NumericalFailure(
-                    "negative QD+ early-exercise add-on value",
-                ));
-            }
-            let eep = if add_on.val() > 0.0 {
-                add_on
-            } else {
-                T::zero()
-            };
-            let price = (euro + eep).max_val(intrinsic);
-            if !price.all_lanes_finite() {
-                return Err(QdAmericanError::NumericalFailure(
-                    "non-finite QD+ American option price",
-                ));
-            }
-            let repr = BoundaryRepresentation::PutChebyshev {
-                xmax,
-                expiry,
-                nodes: nodes.clone(),
-                weights,
-                q_values,
-            };
-            Ok(PutCoreOutput {
-                price,
-                euro,
-                repr,
-                nodes,
-                tau_nodes,
-                boundary_nodes,
-                xmax,
-            })
-        }
+    // Exercise boundaries depend on the strike and model, even at zero spot.
+    // Use the at-the-money solver seed there and skip the singular pricing integral.
+    let seed = if zero_spot { strike } else { spot };
+    let (boundary, price_quad) = match *core {
+        EngineCore::QdPlus(cfg) => (
+            build_qd_plus_chebyshev(seed, strike, rate, div_yield, vol, expiry, cfg)?,
+            QdQuadratureKind::TanhSinh(cfg.eps),
+        ),
         EngineCore::QdFp(scheme, fp_eq) => {
             let init_cfg = QdPlusConfig {
                 interpolation_points: scheme.n + 1,
@@ -1809,7 +1555,7 @@ fn price_put_core<T: Real>(
                 tau_nodes,
                 mut q_values,
                 ..
-            } = build_qd_plus_chebyshev(spot, strike, rate, div_yield, vol, expiry, init_cfg)?;
+            } = build_qd_plus_chebyshev(seed, strike, rate, div_yield, vol, expiry, init_cfg)?;
             let use_eq_a = match fp_eq {
                 QdFpEquation::FpA => true,
                 QdFpEquation::FpB => false,
@@ -2000,65 +1746,81 @@ fn price_put_core<T: Real>(
                 boundary_nodes.push(xmax * (-smooth_nonneg_sqrt(q)).exp());
             }
 
-            let add_on = integrate_add_on(
-                expiry,
-                spot,
-                strike,
-                rate,
-                div_yield,
-                vol,
-                xmax,
-                &nodes,
-                &weights,
-                &q_values,
+            (
+                PutChebyshevInit {
+                    xmax,
+                    nodes,
+                    weights,
+                    tau_nodes,
+                    boundary_nodes,
+                    q_values,
+                },
                 scheme.price_quad,
-            );
-            let price_eps = match scheme.price_quad {
-                QdQuadratureKind::TanhSinh(eps) => eps,
-                QdQuadratureKind::Legendre(_) => 1e-6,
-            };
-            if !q_values.iter().all(Real::all_lanes_finite)
-                || !boundary_nodes.iter().all(Real::all_lanes_finite)
-                || !add_on.all_lanes_finite()
-            {
-                return Err(QdAmericanError::NumericalFailure(
-                    "non-finite QD-FP exercise boundary or early-exercise add-on",
-                ));
-            }
-            if add_on.val() < -10.0 * price_eps {
-                return Err(QdAmericanError::NumericalFailure(
-                    "negative QD-FP early-exercise add-on value",
-                ));
-            }
-            let eep = if add_on.val() > 0.0 {
-                add_on
-            } else {
-                T::zero()
-            };
-            let price = (euro + eep).max_val(intrinsic);
-            if !price.all_lanes_finite() {
-                return Err(QdAmericanError::NumericalFailure(
-                    "non-finite QD-FP American option price",
-                ));
-            }
-            let repr = BoundaryRepresentation::PutChebyshev {
-                xmax,
-                expiry,
-                nodes: nodes.clone(),
-                weights,
-                q_values,
-            };
-            Ok(PutCoreOutput {
-                price,
-                euro,
-                repr,
-                nodes,
-                tau_nodes,
-                boundary_nodes,
-                xmax,
-            })
+            )
         }
+    };
+    let PutChebyshevInit {
+        xmax,
+        nodes,
+        weights,
+        tau_nodes,
+        boundary_nodes,
+        q_values,
+    } = boundary;
+    if !q_values.iter().all(Real::all_lanes_finite)
+        || !boundary_nodes.iter().all(Real::all_lanes_finite)
+    {
+        return Err(QdAmericanError::NumericalFailure(
+            "non-finite QD exercise boundary",
+        ));
     }
+    let price = if zero_spot {
+        intrinsic
+    } else {
+        let add_on = integrate_add_on(
+            expiry, spot, strike, rate, div_yield, vol, xmax, &nodes, &weights, &q_values,
+            price_quad,
+        );
+        let tolerance = match price_quad {
+            QdQuadratureKind::TanhSinh(eps) => 10.0 * eps,
+            QdQuadratureKind::Legendre(_) => 1e-5,
+        };
+        if !add_on.all_lanes_finite()
+            || add_on.val() < -tolerance
+            || (matches!(core, EngineCore::QdPlus(_)) && add_on.val() == -tolerance)
+        {
+            return Err(QdAmericanError::NumericalFailure(
+                "invalid QD early-exercise add-on",
+            ));
+        }
+        let eep = if add_on.val() > 0.0 {
+            add_on
+        } else {
+            T::zero()
+        };
+        (euro + eep).max_val(intrinsic)
+    };
+    if !price.all_lanes_finite() || !euro.all_lanes_finite() {
+        return Err(QdAmericanError::NumericalFailure(
+            "non-finite QD American put price",
+        ));
+    }
+    let repr = BoundaryRepresentation::PutChebyshev {
+        xmax,
+        expiry,
+        nodes: nodes.clone(),
+        weights,
+        q_values,
+    };
+    Ok(PutCoreOutput {
+        price,
+        euro,
+        repr,
+        nodes,
+        tau_nodes,
+        boundary_nodes,
+        xmax,
+    })
 }
 
 fn dispatch_qd_american<T: Real>(
@@ -2077,6 +1839,12 @@ fn dispatch_qd_american<T: Real>(
             core,
         )?;
         let eep = (out.price - out.euro).max_val(T::zero());
+        if !out.price.all_lanes_finite() || !out.euro.all_lanes_finite() || !eep.all_lanes_finite()
+        {
+            return Err(QdAmericanError::NumericalFailure(
+                "non-finite QD American put price",
+            ));
+        }
         return Ok(QdAmericanResult {
             price: out.price,
             european_price: out.euro,
@@ -2094,17 +1862,24 @@ fn dispatch_qd_american<T: Real>(
     }
 
     // Call via McDonald--Schroeder put-call symmetry: C(S, K, r, q) = P(K, S, q, r).
+    // At S=0 the call is worthless, but a zero dual strike cannot describe its
+    // exercise boundary. Solve at strike K and rescale by K² via homogeneity.
+    let zero_spot = spec.spot.val() == 0.0;
+    let (dual_spot, dual_strike) = if zero_spot {
+        (T::zero(), spec.strike)
+    } else {
+        (spec.strike, spec.spot)
+    };
     let PutCoreOutput {
         price: dual_price,
         repr: dual_repr,
         nodes,
         tau_nodes,
         boundary_nodes: dual_bnodes,
-        xmax: dual_xmax,
         ..
     } = price_put_core(
-        spec.strike,
-        spec.spot,
+        dual_spot,
+        dual_strike,
         spec.div_yield,
         spec.rate,
         spec.vol,
@@ -2112,12 +1887,13 @@ fn dispatch_qd_american<T: Real>(
         core,
     )?;
     let call_intrinsic = (spec.spot - spec.strike).max_val(T::zero());
-    let euro_call = if close_ql(spec.expiry.val(), 0.0) {
+    let euro_call = if spec.expiry.val() == 0.0 {
         call_intrinsic
-    } else if close_ql(spec.spot.val(), 0.0) {
+    } else if zero_spot {
         T::zero()
-    } else if close_ql(spec.strike.val(), 0.0) {
+    } else if spec.strike.val() == 0.0 {
         spec.spot * (-spec.div_yield * spec.expiry).exp()
+            - spec.strike * (-spec.rate * spec.expiry).exp()
     } else {
         black_scholes_price(
             spec.spot,
@@ -2130,7 +1906,11 @@ fn dispatch_qd_american<T: Real>(
         )
         .max_val(T::zero())
     };
-    let price = dual_price.max_val(call_intrinsic);
+    let price = if zero_spot {
+        T::zero()
+    } else {
+        dual_price.max_val(call_intrinsic)
+    };
     let eep = (price - euro_call).max_val(T::zero());
     if !price.all_lanes_finite() || !euro_call.all_lanes_finite() || !eep.all_lanes_finite() {
         return Err(QdAmericanError::NumericalFailure(
@@ -2138,7 +1918,14 @@ fn dispatch_qd_american<T: Real>(
         ));
     }
 
-    let scale = spec.strike * spec.spot;
+    let scale = (spec.strike, dual_strike);
+    let invert = |boundary: T| {
+        if boundary.val() <= 0.0 {
+            T::from_f64(f64::INFINITY)
+        } else {
+            mul_ratio(scale.0, scale.1, boundary)
+        }
+    };
     let (call_term, call_bnodes, call_repr) = match dual_repr {
         BoundaryRepresentation::NeverOptimal => (
             T::from_f64(f64::INFINITY),
@@ -2146,19 +1933,10 @@ fn dispatch_qd_american<T: Real>(
             BoundaryRepresentation::NeverOptimal,
         ),
         BoundaryRepresentation::Constant(c) => {
-            let bc = if close_ql(spec.strike.val(), 0.0) {
+            let bc = if spec.strike.val() == 0.0 {
                 T::zero()
-            } else if c.val() <= 0.0 {
-                T::from_f64(f64::INFINITY)
-            } else if close_ql(spec.spot.val(), 0.0) {
-                let dual_k = qd_put_x_max(spec.strike, spec.div_yield, spec.rate)?;
-                if dual_k.val() <= 0.0 {
-                    T::from_f64(f64::INFINITY)
-                } else {
-                    spec.strike * spec.strike / dual_k
-                }
             } else {
-                scale / c
+                invert(c)
             };
             (
                 bc,
@@ -2173,21 +1951,8 @@ fn dispatch_qd_american<T: Real>(
             weights,
             q_values,
         } => {
-            let term = if dxmax.val() <= 0.0 {
-                T::from_f64(f64::INFINITY)
-            } else {
-                scale / dxmax
-            };
-            let bnodes = dual_bnodes
-                .into_iter()
-                .map(|bp| {
-                    if bp.val() <= 0.0 {
-                        T::from_f64(f64::INFINITY)
-                    } else {
-                        scale / bp
-                    }
-                })
-                .collect();
+            let term = invert(dxmax);
+            let bnodes = dual_bnodes.into_iter().map(invert).collect();
             let repr = BoundaryRepresentation::CallSymmetry {
                 scale,
                 dual_xmax: dxmax,
@@ -2196,7 +1961,6 @@ fn dispatch_qd_american<T: Real>(
                 weights,
                 q_values,
             };
-            let _ = dual_xmax;
             (term, bnodes, repr)
         }
         BoundaryRepresentation::CallSymmetry { .. }
@@ -2204,23 +1968,9 @@ fn dispatch_qd_american<T: Real>(
             unreachable!("dual put never produces call symmetry")
         }
         BoundaryRepresentation::PutDoubleBoundary(dual) => {
-            let term = if dual.strike.val() <= 0.0 {
-                T::from_f64(f64::INFINITY)
-            } else {
-                scale / dual.strike
-            };
-            let bnodes = dual_bnodes
-                .into_iter()
-                .map(|bp| {
-                    if bp.val() <= 0.0 {
-                        T::from_f64(f64::INFINITY)
-                    } else {
-                        scale / bp
-                    }
-                })
-                .collect();
+            let term = invert(dual.strike);
+            let bnodes = dual_bnodes.into_iter().map(invert).collect();
             let repr = BoundaryRepresentation::CallDoubleBoundarySymmetry { scale, dual };
-            let _ = dual_xmax;
             (term, bnodes, repr)
         }
     };
@@ -2241,6 +1991,12 @@ fn dispatch_qd_american<T: Real>(
     })
 }
 
+fn validate_mesh<T: Real>(nodes: usize) -> Result<(), QdAmericanError> {
+    std::alloc::Layout::array::<(f64, T)>(nodes)
+        .map(|_| ())
+        .map_err(|_| QdAmericanError::InvalidInput("Chebyshev grid too large"))
+}
+
 /// Prices a vanilla American call or put using Li (2009) / QuantLib `QdPlusAmericanEngine`,
 /// returning both the option value and the Chebyshev-interpolated early-exercise boundary.
 pub fn price_qd_plus_american<T: Real>(
@@ -2249,6 +2005,7 @@ pub fn price_qd_plus_american<T: Real>(
 ) -> Result<QdAmericanResult<T>, QdAmericanError> {
     ql_ad::TapeScope::rollback_on_err(|| {
         config.validate()?;
+        validate_mesh::<T>(config.interpolation_points)?;
         dispatch_qd_american(spec, &EngineCore::QdPlus(config))
     })
 }
@@ -2263,6 +2020,7 @@ pub fn price_qd_fp_american<T: Real>(
 ) -> Result<QdAmericanResult<T>, QdAmericanError> {
     ql_ad::TapeScope::rollback_on_err(|| {
         let resolved = scheme.resolve()?;
+        validate_mesh::<T>(resolved.n.saturating_add(1))?;
         dispatch_qd_american(spec, &EngineCore::QdFp(resolved, fp_equation))
     })
 }

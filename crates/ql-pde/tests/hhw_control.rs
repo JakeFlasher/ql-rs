@@ -137,6 +137,58 @@ fn cash_and_american_target_use_european_no_cash_control() {
 }
 
 #[test]
+fn controlled_prices_and_greeks_respect_immediate_exercise() {
+    let (r, q) = (flat(0.10), flat(0.));
+    let m = HhwDynamics {
+        v0: 0.01,
+        theta: 0.01,
+        vol_of_vol: 0.,
+        rho_sv: 0.,
+        rho_sr: 0.,
+        ..market(0.)
+    };
+    let g = HhwFdConfig {
+        nx: 31,
+        nv: 9,
+        nr: 7,
+        nt: 12,
+        damping_steps: 2,
+    };
+    let o = HhwOption {
+        strike: 170.,
+        expiry: 3.,
+        exercise: HhwExercise::American { from: 0. },
+        ..option()
+    };
+    let put = price_hhw_controlled_option(&m, &g, &o, &r, &q).unwrap();
+    let bermudan = HhwOption {
+        exercise: HhwExercise::Bermudan(&[0.]),
+        ..o
+    };
+    let strip = price_hhw_controlled_strip(&m, &g, &bermudan, &[170., 170.], &r, &q).unwrap();
+    // The control corrects continuation. The exercise payoff remains K - S.
+    for v in [put, strip[0], strip[1]] {
+        close(v.price, 70., 1e-12);
+        close(v.price, v.raw.price + v.correction, 1e-12);
+        let g = v.greeks;
+        assert_eq!((g.delta, g.gamma, g.dv0, g.vega), (-1., 0., 0., 0.));
+        close(g.delta, v.raw.delta + g.delta_correction, 1e-12);
+        close(g.gamma, v.raw.gamma + g.gamma_correction, 1e-12);
+        close(g.dv0, g.raw_dv0 + g.dv0_correction, 1e-12);
+    }
+    let later = HhwOption {
+        exercise: HhwExercise::Bermudan(&[1.]),
+        ..o
+    };
+    assert!(
+        price_hhw_controlled_option(&m, &g, &later, &r, &q)
+            .unwrap()
+            .price
+            < 70.
+    );
+}
+
+#[test]
 fn controlled_greeks_recover_heston_reference_and_improve_hhw_greeks() {
     use ql_models::{CosHestonEngine, HestonParams};
 
@@ -315,7 +367,7 @@ fn controlled_greeks_handle_zero_expiry_and_degenerate_vol_of_vol() {
         }
     }
 
-    // 2. Degenerate vol_of_vol == 0 with v0 == theta (nv == 1) and v0 != theta (nv >= 3).
+    // 2. Deterministic variance, both constant and mean-reverting.
     let t = 1.5_f64;
     let dr = (-0.04 * t).exp();
     let dq = (-0.01 * t).exp();

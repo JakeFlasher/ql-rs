@@ -1,6 +1,6 @@
 //! Dated interbank and overnight observations. Forecast time is measured by the
 //! forwarding curve's clock; the simple deposit accrues on the index's clock.
-use crate::YieldTermStructure;
+use crate::curves::{YieldTermStructure, curve_time};
 use ql_ad::{Real, TapeScope};
 use ql_time::{
     BitsetCalendar, BusinessDayConvention as Bdc, Date, DayCounter, Period, TimeError, Weekday,
@@ -424,9 +424,27 @@ impl RateIndex {
         TapeScope::rollback_on_err(|| {
             let o = self.resolve(fixing)?;
             let growth = forecast_log_growth(o.value_date, o.maturity_date, curve, curve_clock)?;
+            self.fixing_from_log_growth(growth, o.year_fraction)
+        })
+    }
+
+    /// Convert a deposit's log discount ratio to the index quotation.
+    /// The fraction is on the index clock, including Business/252 for CDI.
+    pub fn fixing_from_log_growth<T: Real>(
+        &self,
+        growth: T,
+        year_fraction: f64,
+    ) -> Result<T, RateIndexError> {
+        TapeScope::rollback_on_err(|| {
+            if !year_fraction.is_finite() || year_fraction <= 0. {
+                return Err(RateIndexError::InvalidAccrual);
+            }
+            if !growth.all_lanes_finite() {
+                return Err(RateIndexError::InvalidProjection);
+            }
             let rate = match self.kind {
-                IndexKind::Standard | IndexKind::Bma => growth.exp_m1() / o.year_fraction,
-                IndexKind::ExponentialAnnual => (growth / o.year_fraction).exp_m1(),
+                IndexKind::Standard | IndexKind::Bma => growth.exp_m1() / year_fraction,
+                IndexKind::ExponentialAnnual => (growth / year_fraction).exp_m1(),
             };
             rate.all_lanes_finite()
                 .then_some(rate)
@@ -464,8 +482,8 @@ pub fn forecast_log_growth<T: Real>(
 ) -> Result<T, RateIndexError> {
     TapeScope::rollback_on_err(|| {
         let origin = curve.reference_date();
-        let a = curve_clock.year_fraction(origin, start, None, None);
-        let b = curve_clock.year_fraction(origin, end, None, None);
+        let a = curve_time(curve_clock, origin, start);
+        let b = curve_time(curve_clock, origin, end);
         if start < origin
             || end < start
             || !a.is_finite()
@@ -479,11 +497,7 @@ pub fn forecast_log_growth<T: Real>(
         if !d0.all_lanes_finite() || !d1.all_lanes_finite() || d0.val() <= 0. || d1.val() <= 0. {
             return Err(RateIndexError::InvalidProjection);
         }
-        let g = if (d0.val() - d1.val()).abs() <= 0.5 * d1.val() {
-            ((d0 - d1) / d1).ln_1p()
-        } else {
-            d0.ln() - d1.ln()
-        };
+        let g = crate::log_discount_ratio(curve, a, d0, b, d1);
         g.all_lanes_finite()
             .then_some(g)
             .ok_or(RateIndexError::InvalidProjection)

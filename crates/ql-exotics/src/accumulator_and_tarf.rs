@@ -14,12 +14,13 @@
 use ql_ad::{Real, TapeScope};
 use ql_instruments::{DatedEquityMarket, DatedEquityMarketError};
 use ql_math::quadrature::{GaussLegendreRule, gauss_legendre};
-use ql_math::sample_moments::AntitheticStats;
+use ql_math::sample_moments::{AntitheticMean, AntitheticStats, OrderedSum};
+use ql_math::scaled_math::{forward_gap, log_ratio, mul_ratio};
 use ql_math::{GaussianQuadratureRule, MathError, PhiloxRng, probabilist_gauss_hermite};
+use ql_mc::spot_from_log_return;
 use ql_time::Date;
 use thiserror::Error;
 
-const ZERO_VAR_TOL: f64 = 1e-30;
 const Z_CUTOFF: f64 = 8.5;
 const MAX_GL_PANEL: f64 = 4.5;
 
@@ -79,55 +80,204 @@ fn zero_mc<T: Real>(price: T) -> Result<ExoticMcValuation<T>> {
     })
 }
 #[inline]
-fn check_grid(ns: usize, nu: usize, qp: usize, nstd: f64) -> Result<()> {
-    (ns >= 16 && nu >= 8 && qp >= 8 && nstd.is_finite() && nstd >= 4.0)
+fn check_grid<T: Real>(ns: usize, nu: usize, qp: usize, nstd: f64) -> Result<()> {
+    let fits = ns
+        .checked_mul(nu)
+        .is_some_and(|n| std::alloc::Layout::array::<T>(n).is_ok());
+    (ns >= 16 && nu >= 8 && qp >= 8 && nstd.is_finite() && nstd >= 4.0 && fits)
         .then_some(())
         .ok_or_else(|| inv("invalid grid config"))
 }
 
-#[inline]
-fn snap_bounds<T: Real>(
-    s0v: f64,
-    bun: &Bundle<T>,
-    f_lo: f64,
-    f_hi: f64,
-    nstd: f64,
-    sig: f64,
-) -> (f64, f64) {
-    let spn = nstd * sig.max(0.15);
-    let lo = (s0v + bun.min_mu - spn).min(f_lo - 2.0 * sig) - 0.25;
-    let hi = (s0v + bun.max_mu + spn).max(f_hi + 2.0 * sig) + 0.25;
-    ((lo * 2.0).floor() * 0.5, (hi * 2.0).ceil() * 0.5)
+// A fixed mesh in absolute log spot loses small motions twice, first at
+// log(S) + dx and then when all moves fall into the same spline cell.
+#[derive(Clone, Copy)]
+struct SpotGrid<T> {
+    base: Option<T>,
+    start: T,
+    radius: f64,
 }
 
+impl<T: Real> SpotGrid<T> {
+    fn new(spot: T, bun: &Bundle<T>, nstd: f64) -> Self {
+        let reach = bun.min_mu.abs().max(bun.max_mu.abs()) + nstd * bun.total_var.sqrt();
+        if reach > 0. && reach < 1. {
+            Self {
+                base: Some(spot),
+                start: T::zero(),
+                radius: 2f64.powf(reach.log2().ceil()),
+            }
+        } else {
+            Self {
+                base: None,
+                start: spot.ln(),
+                radius: 0.,
+            }
+        }
+    }
+
+    fn coordinate(self, level: T) -> T {
+        self.base
+            .map_or_else(|| level.ln(), |s| log_ratio(level, s))
+    }
+
+    fn fixing(self, x: T) -> FixingPrice<T> {
+        self.base
+            .map_or_else(|| x.exp().into(), |s| FixingPrice::from(s).advance(x))
+    }
+
+    fn transition(self, spot: T, r: usize, x: T, step: Step<T>) -> Transition<T> {
+        if r == 0 {
+            Transition {
+                start: T::zero(),
+                spot: Some(spot),
+                step,
+            }
+        } else {
+            Transition {
+                start: x,
+                spot: self.base,
+                step,
+            }
+        }
+    }
+
+    fn bounds(self, bun: &Bundle<T>, lo: f64, hi: f64, nstd: f64) -> (f64, f64) {
+        if self.base.is_some() {
+            return (-self.radius, self.radius);
+        }
+        let sigma = bun.total_var.sqrt();
+        let spn = nstd * sigma.max(0.15);
+        let ylo = (self.start.val() + bun.min_mu - spn).min(lo - 2. * sigma) - 0.25;
+        let yhi = (self.start.val() + bun.max_mu + spn).max(hi + 2. * sigma) + 0.25;
+        ((ylo * 2.).floor() * 0.5, (yhi * 2.).ceil() * 0.5)
+    }
+}
+
+// Retain a run of small returns so an at-the-money gap or barrier side
+// remains observable even when the absolute price rounds back to its start.
+#[derive(Clone, Copy)]
+pub(super) struct FixingPrice<T> {
+    level: T,
+    small_move: Option<(T, T)>,
+}
+
+impl<T: Real> From<T> for FixingPrice<T> {
+    fn from(level: T) -> Self {
+        Self {
+            level,
+            small_move: None,
+        }
+    }
+}
+
+impl<T: Real> FixingPrice<T> {
+    pub(super) fn advance(self, step: T) -> Self {
+        if step.val().abs() < 1e-8 {
+            let (origin, change) = self
+                .small_move
+                .map_or((self.level, step), |(s, c)| (s, c + step));
+            Self {
+                level: spot_from_log_return(origin, change),
+                small_move: Some((origin, change)),
+            }
+        } else {
+            spot_from_log_return(self.level, step).into()
+        }
+    }
+
+    fn gap(self, strike: T) -> T {
+        match self.small_move {
+            Some((s, change)) => forward_gap(s, strike, change, self.level),
+            None => self.level - strike,
+        }
+    }
+
+    // Around par compare each performance and barrier relative to one.
+    // The returned shift applies to every trigger on the observation.
+    pub(super) fn performances(
+        levels: &[Self],
+        out: &mut [T],
+        reference: impl Fn(usize) -> f64,
+    ) -> f64 {
+        let mut min = f64::INFINITY;
+        let mut small = false;
+        for (i, (price, r)) in levels.iter().zip(out.iter_mut()).enumerate() {
+            let base = reference(i);
+            *r = if base == 1. {
+                price.level
+            } else {
+                price.level / base
+            };
+            min = min.min(r.val());
+            small |= price.small_move.is_some();
+        }
+        if small && (min - 1.).abs() < 1e-8 {
+            for (i, (price, r)) in levels.iter().zip(out.iter_mut()).enumerate() {
+                let base = reference(i);
+                *r = price.gap(T::from_f64(base)) / base;
+            }
+            1.
+        } else {
+            0.
+        }
+    }
+
+    fn event(self, barrier: T, up: bool, eps: f64) -> T {
+        if eps <= 0. {
+            let gap = self.gap(barrier).val();
+            let hit = if up { gap >= 0. } else { gap <= 0. };
+            return T::from_f64(hit as u8 as f64);
+        }
+        let diff = self.gap(barrier) / barrier;
+        (if up { diff } else { -diff }).smooth_heaviside_c2(T::zero(), eps)
+    }
+
+    fn in_range(self, lower: T, upper: T, eps: f64) -> T {
+        if lower.val() == 0. {
+            return self.event(upper, false, eps);
+        }
+        if eps <= 0. {
+            return self.event(lower, true, 0.) * self.event(upper, false, 0.);
+        }
+        let lo = self.gap(lower) / lower;
+        let hi = self.gap(upper) / upper;
+        if lo.val() >= eps {
+            return (-hi).smooth_heaviside_c2(T::zero(), eps);
+        }
+        if hi.val() <= -eps {
+            return lo.smooth_heaviside_c2(T::zero(), eps);
+        }
+        // Both thresholds use one relative perturbation. Integrate the C2
+        // beta(3,3) density between them without subtracting nearly equal CDFs.
+        let width = (self.level / lower) * ((upper - lower) / upper) * (0.5 / eps);
+        let edge = if hi.val() + lo.val() <= 0. { hi } else { -lo };
+        let mid = (edge + eps) / eps * 0.5 + width * 0.5;
+        let z = mid * (T::one() - mid);
+        let h2 = width * width * 0.25;
+        width * 30. * (z * z + h2 * (T::from_f64(1. / 3.) - z * 2. + h2 * 0.2))
+    }
+}
+
+/// Integral of survival up to `u` and its remaining mass. Evaluate the
+/// smaller tail directly so both the last coupon and its slope survive.
 #[inline]
-fn smooth_ge<T: Real>(x: T, thr: T, eps: f64) -> T {
-    if eps <= 0.0 {
-        T::from_f64((x.val() >= thr.val()) as u8 as f64)
+fn smooth_cap_int<T: Real>(u: T, eps: f64) -> (T, T) {
+    debug_assert!(eps > 0.);
+    let d = u - 1.;
+    if d.val() <= -eps {
+        return (u, -d);
+    }
+    if d.val() >= eps {
+        return (T::one(), T::zero());
+    }
+    let t = (if d.val() < 0. { d } else { -d } + eps) / eps * 0.5;
+    let tail = t * t * t * t * (t * (t * 2. - 6.) + 5.) * eps;
+    if d.val() < 0. {
+        (u - tail, tail - d)
     } else {
-        x.smooth_heaviside_c2(thr, eps)
+        (T::one() - tail, tail)
     }
-}
-
-/// Exact antiderivative $\Psi(u) = \int_0^u (1 - H_2(s; 1, \epsilon))\,ds$ ($C^3$-smooth for $\epsilon > 0$).
-#[inline]
-fn smooth_cap_int<T: Real>(u: T, eps: f64) -> T {
-    if eps <= 0.0 {
-        return u.min_val(T::one());
-    }
-    let uv = u.val();
-    if uv <= 1.0 - eps {
-        return u;
-    }
-    if uv >= 1.0 + eps {
-        return T::one();
-    }
-    let v = (u - T::one()) / eps;
-    let v2 = v * v;
-    let v4 = v2 * v2;
-    let p = T::from_f64(27.0 / 32.0) + v * 0.5 - v2 * (15.0 / 32.0) + v4 * (5.0 / 32.0)
-        - (v4 * v2) * (1.0 / 32.0);
-    T::from_f64(1.0 - eps) + p * eps
 }
 
 #[inline]
@@ -157,23 +307,117 @@ fn intersect_iv<T: Real>((a1, b1): LogIv<T>, (a2, b2): LogIv<T>) -> Option<LogIv
     (!a.zip(b).is_some_and(|(av, bv)| bv.val() <= av.val())).then_some((a, b))
 }
 
-#[inline]
-fn lognormal_lin<T: Real>(mean: T, sig: T, (a, b): LogIv<T>, c1: T, c0: T) -> T {
-    if a.zip(b).is_some_and(|(av, bv)| bv.val() <= av.val()) {
-        return T::zero();
+fn shift_interval<T: Real>((lo, hi): LogIv<T>, dx: T) -> LogIv<T> {
+    (lo.map(|x| x + dx), hi.map(|x| x + dx))
+}
+
+fn strike_gap<T: Real>(strike: T, log_moneyness: T) -> T {
+    if log_moneyness.val().abs() < 0.125 {
+        strike * log_moneyness.exp_m1()
+    } else {
+        spot_from_log_return(strike, log_moneyness) - strike
     }
-    if sig.val() <= ZERO_VAR_TOL {
-        let ok = a.is_none_or(|v| mean.val() >= v.val()) && b.is_none_or(|v| mean.val() <= v.val());
-        return if ok { c1 * mean.exp() + c0 } else { T::zero() };
+}
+
+#[derive(Clone, Copy)]
+struct Transition<T: Real> {
+    start: T,
+    spot: Option<T>,
+    step: Step<T>,
+}
+
+impl<T: Real> Transition<T> {
+    // Analytic intervals are in log(S/K). A small cap or nearby barrier
+    // remains distinct even when adding it to an absolute log strike loses it.
+    fn mean(self, strike: T) -> T {
+        self.spot.map_or_else(
+            || self.start - strike.ln(),
+            |s| log_ratio(s, strike) + self.start,
+        ) + self.step.mu
     }
-    let (inv_s, sh) = (T::one() / sig, sig * sig);
-    let prob = cdf_diff(a.map(|v| (v - mean) * inv_s), b.map(|v| (v - mean) * inv_s));
-    let se = (mean + sh * 0.5).exp()
-        * cdf_diff(
-            a.map(|v| (v - mean - sh) * inv_s),
-            b.map(|v| (v - mean - sh) * inv_s),
+
+    fn probability(self, (a, b): LogIv<T>, strike: T) -> T {
+        let mean = self.mean(strike);
+        let z = |v: T| (v - mean) / self.step.sigma;
+        if let (Some(a), Some(b)) = (a, b) {
+            let width = (b - a) / self.step.sigma;
+            if width.val() * (1. + z(a).val().abs()) < 0.01 {
+                return ql_math::normal_cdf_increment(z(a), width);
+            }
+        }
+        cdf_diff(a.map(z), b.map(z))
+    }
+
+    // A distant exercise tail can be the entire value at the par strike.
+    // Test its distance under both the cash and asset measures.
+    fn distant_tail(self, iv: LogIv<T>, strike: T) -> bool {
+        let w = 4. * self.step.sigma.val();
+        let m = self.start.val()
+            + self
+                .spot
+                .map_or_else(|| -strike.val().ln(), |x| log_ratio(x.val(), strike.val()))
+            + self.step.mu.val();
+        match iv {
+            (Some(h), None) => h.val() > w + (m + self.step.var.val()).max(0.),
+            (None, Some(h)) => h.val() < m.min(0.) - w,
+            _ => false,
+        }
+    }
+
+    // Split a two-slope payoff into its forward and one OTM option.
+    fn two_slopes(self, strike: T, left: T, right: T) -> T {
+        let spot = self.spot.unwrap_or_else(T::one);
+        let growth = self.start + self.step.growth;
+        let f = spot_from_log_return(spot, growth);
+        let gap = forward_gap(spot, strike, growth, f);
+        let call = gap.val() < 0.;
+        let option = ql_vol::black76_price_with_difference(
+            f,
+            strike,
+            gap,
+            self.step.sigma,
+            T::one(),
+            T::one(),
+            call,
         );
-    c1 * se + c0 * prob
+        (if call { left } else { right }) * gap + (right - left) * option
+    }
+
+    // E[slope (S - K) 1{log(S/K) in (a,b)}]. The shifted normal mass
+    // differs by O(sigma), which can disappear in direct subtraction.
+    fn linear(self, (a, b): LogIv<T>, slope: T, strike: T) -> T {
+        let sig = self.step.sigma;
+        let mean = self.mean(strike);
+        let z = |v: T| (v - mean) / sig;
+        let (lo, hi) = (a.map(z), b.map(z));
+        if let (Some(a), Some(b)) = (a, b) {
+            let width = b - a;
+            let dz = width / sig;
+            // Integrate the small payoff across a narrow corridor directly.
+            if width.val() < 0.1 && dz.val() * (1. + z(a).val().abs()) < 0.1 {
+                let rule = gauss_legendre(8);
+                let (xs, ws) = (rule.nodes(), rule.weights());
+                let integral = xs.iter().zip(ws).fold(T::zero(), |sum, (&x, &w)| {
+                    let y = a + width * ((x + 1.) * 0.5);
+                    sum + (strike_gap(strike, y) * z(y).norm_pdf()) * (w * 0.5)
+                });
+                return slope * (dz * integral);
+            }
+        }
+        let prob = cdf_diff(lo, hi);
+        if sig.val() < 1e-5 && mean.val().abs() < 0.125 {
+            let shift = |v: T| ql_math::normal_cdf_increment(v, -sig);
+            let extra = hi.map_or_else(T::zero, shift) - lo.map_or_else(T::zero, shift);
+            let gap = (mean + self.step.var * 0.5).exp_m1();
+            return slope * ((gap * (prob + extra) + extra) * strike);
+        }
+        let f = spot_from_log_return(
+            self.spot.unwrap_or_else(T::one),
+            self.start + self.step.growth,
+        );
+        let se = f * cdf_diff(lo.map(|l| l - sig), hi.map(|h| h - sig));
+        slope * (se - strike * prob)
+    }
 }
 
 fn validate_hist<T: Real>(fixings: &[(Date, T)]) -> Result<Vec<(Date, T)>> {
@@ -200,6 +444,33 @@ fn resolve_spot<T: Real>(hist: &[(Date, T)], fd: Date, as_of: Date, spot: T) -> 
     }
 }
 
+// Before the first random fixing, grid interpolation can blur exact barrier
+// and redemption ties. Replay that prefix in cash units. MC keeps all future
+// steps so the normal assigned to each date and the smoothing stay unchanged.
+fn replay_spots<'a, T: Real>(
+    as_of: Date,
+    spot: T,
+    hfix: &[(Date, T)],
+    projection: Option<&'a DatedEquityMarket<T>>,
+) -> Result<impl FnMut(Date) -> Result<Option<FixingPrice<T>>> + 'a> {
+    let hist = validate_hist(hfix)?;
+    let (mut from, mut projected) = (as_of, FixingPrice::from(spot));
+    Ok(move |fd| {
+        if fd <= as_of {
+            return resolve_spot(&hist, fd, as_of, spot).map(|s| Some(s.into()));
+        }
+        let Some(m) = projection else { return Ok(None) };
+        let var = TapeScope::probe(|| m.variance.variance_increment(from, fd).map(|v| v.val()))?;
+        if var > 0. {
+            return Ok(None);
+        }
+        projected = projected.advance(build_step(from, fd, m)?.mu);
+        check_out(projected.level)?;
+        from = fd;
+        Ok(Some(projected))
+    })
+}
+
 fn validate_dates(dates: impl Iterator<Item = (Date, Date)>) -> Result<()> {
     let mut prev: Option<(Date, Date)> = None;
     for (fd, sd) in dates {
@@ -215,6 +486,7 @@ fn validate_dates(dates: impl Iterator<Item = (Date, Date)>) -> Result<()> {
 #[derive(Clone, Copy)]
 struct Step<T: Real> {
     df_step: T,
+    growth: T,
     mu: T,
     var: T,
     sigma: T,
@@ -224,13 +496,14 @@ fn build_step<T: Real>(d0: Date, d1: Date, m: &DatedEquityMarket<T>) -> Result<S
     let lr = m.risk_free.log_discount_change(d0, d1)?;
     let lq = m.carry.log_discount_change(d0, d1)?;
     let var = m.variance.variance_increment(d0, d1)?;
-    let sigma = if var.val() <= ZERO_VAR_TOL {
+    let sigma = if var.val() <= 0. {
         T::zero()
     } else {
         var.sqrt()
     };
     Ok(Step {
         df_step: lr.exp(),
+        growth: lq - lr,
         mu: lq - lr - var * 0.5,
         var,
         sigma,
@@ -247,6 +520,45 @@ struct Bundle<T: Real> {
     total_var: f64,
     min_mu: f64,
     max_mu: f64,
+    max_asset_mu: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Observation<T> {
+    index: usize,
+    shift: T,
+    df: T,
+}
+
+impl<T: Real> Bundle<T> {
+    // Replay has removed the deterministic prefix. Each random move and
+    // all subsequent zero-variance observations share one integration axis.
+    fn blocks(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let mut end = self.steps.len();
+        (0..end)
+            .rev()
+            .filter(|&i| self.steps[i].sigma.val() > 0.)
+            .map(move |i| i..std::mem::replace(&mut end, i))
+    }
+
+    fn single_move(&self) -> bool {
+        self.steps[1..].iter().all(|s| s.sigma.val() == 0.)
+    }
+
+    fn observations(
+        &self,
+        block: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = Observation<T>> + '_ {
+        let first = block.start;
+        let (mut shift, mut df) = (T::zero(), T::one());
+        block.map(move |index| {
+            if index > first {
+                shift += self.steps[index].growth;
+                df *= self.steps[index].df_step;
+            }
+            Observation { index, shift, df }
+        })
+    }
 }
 
 fn build_bundle<T: Real>(
@@ -263,6 +575,9 @@ fn build_bundle<T: Real>(
         cm += st.mu.val();
         b.min_mu = b.min_mu.min(cm);
         b.max_mu = b.max_mu.max(cm);
+        // Under the asset measure, the log-return mean shifts by its
+        // accumulated variance. A rare knockout can remove most of E[S].
+        b.max_asset_mu = b.max_asset_mu.max(cm + b.total_var);
         b.steps.push(st);
         b.df_pay.push(m.risk_free.relative_discount(fd, sd)?);
         b.df_pay_0.push(m.risk_free.relative_discount(as_of, sd)?);
@@ -283,11 +598,10 @@ fn strip_pv<T: Real, F>(
     m: &DatedEquityMarket<T>,
     items: &[F],
     dates: impl Fn(&F) -> (Date, Date),
-    spot_pay: impl Fn(&F, T) -> T,
-    fwd_pay: impl Fn(&F, T, T) -> T,
+    spot_pay: impl Fn(&F, FixingPrice<T>) -> T,
+    fwd_pay: impl Fn(&F, Transition<T>) -> T,
 ) -> Result<T> {
-    let ln_s = spot.ln();
-    let mut total = T::zero();
+    let mut total = OrderedSum::<T>::default();
     for it in items {
         let (fd, sd) = dates(it);
         if sd < as_of {
@@ -297,14 +611,25 @@ fn strip_pv<T: Real, F>(
             continue;
         }
         let pay = if fd <= as_of {
-            spot_pay(it, resolve_spot(hist, fd, as_of, spot)?)
+            spot_pay(it, resolve_spot(hist, fd, as_of, spot)?.into())
         } else {
             let st = build_step(as_of, fd, m)?;
-            fwd_pay(it, ln_s + st.mu, st.sigma)
+            if st.sigma.val() == 0. {
+                spot_pay(it, FixingPrice::from(spot).advance(st.mu))
+            } else {
+                fwd_pay(
+                    it,
+                    Transition {
+                        start: T::zero(),
+                        spot: Some(spot),
+                        step: st,
+                    },
+                )
+            }
         };
-        total += m.risk_free.relative_discount(as_of, sd)? * pay;
+        total.add(m.risk_free.relative_discount(as_of, sd)? * pay);
     }
-    Ok(total)
+    Ok(total.value())
 }
 
 struct Quad {
@@ -328,11 +653,7 @@ impl Quad {
         split: Option<T>,
         mut f: impl FnMut(T) -> T,
     ) -> T {
-        if sig.val() <= ZERO_VAR_TOL {
-            let ok =
-                a.is_none_or(|v| mean.val() >= v.val()) && b.is_none_or(|v| mean.val() <= v.val());
-            return if ok { f(mean) } else { T::zero() };
-        }
+        debug_assert!(sig.val() > 0.);
         let inv_s = T::one() / sig;
         let zl = a.map(|v| (v - mean) * inv_s);
         let zh = b.map(|v| (v - mean) * inv_s);
@@ -385,6 +706,7 @@ impl Quad {
 }
 
 struct Spline1D {
+    scale: f64,
     offs: Vec<f64>,
     h: Vec<f64>,
     cp: Vec<f64>,
@@ -393,7 +715,9 @@ struct Spline1D {
 
 impl Spline1D {
     fn new(offs: Vec<f64>) -> Self {
-        let h: Vec<f64> = offs.windows(2).map(|w| w[1] - w[0]).collect();
+        // Compute curvatures in units of the grid width on a small mesh.
+        let scale = offs[offs.len() - 1].min(1.);
+        let h: Vec<_> = offs.windows(2).map(|w| (w[1] - w[0]) / scale).collect();
         let m = offs.len().saturating_sub(2);
         let mut cp = vec![0.0; m];
         let mut id = vec![0.0; m];
@@ -404,7 +728,13 @@ impl Spline1D {
                 cp[k] = h[k + 1] * id[k];
             }
         }
-        Self { offs, h, cp, id }
+        Self {
+            scale,
+            offs,
+            h,
+            cp,
+            id,
+        }
     }
 
     fn solve_m<T: Real>(&self, v: &[T], out: &mut [T]) {
@@ -442,15 +772,14 @@ impl Spline1D {
             .partition_point(|&o| o <= sv)
             .saturating_sub(1)
             .min(last - 1);
-        let b = (s - T::from_f64(self.offs[i])) / self.h[i];
+        let b = (s - T::from_f64(self.offs[i])) / (self.h[i] * self.scale);
         let a = T::one() - b;
         let c = self.h[i] * self.h[i] / 6.0;
         (i, [a, b, (a * a * a - a) * c, (b * b * b - b) * c])
     }
 
     #[inline]
-    fn eval_fn<T: Real>(&self, org: T, y: T, exp: bool, vm: impl Fn(usize) -> (T, T)) -> T {
-        let s = y - org;
+    fn eval_fn<T: Real>(&self, s: T, stretch: T, exp: bool, vm: impl Fn(usize) -> (T, T)) -> T {
         let l = self.offs.len() - 1;
         let sv = s.val();
         if sv <= self.offs[0] || sv >= self.offs[l] {
@@ -467,7 +796,7 @@ impl Spline1D {
                 let (vp, mp) = vm(l - 1);
                 (vb - vp) / self.h[l - 1] + mp * (self.h[l - 1] / 6.0)
             };
-            return vb + sl * (dy.exp() - T::one());
+            return vb + sl * ((dy * stretch).exp_m1() / self.scale / stretch);
         }
         let (i, w) = self.weights(s);
         let ((v0, m0), (v1, m1)) = (vm(i), vm(i + 1));
@@ -475,8 +804,8 @@ impl Spline1D {
     }
 
     #[inline]
-    fn eval<T: Real>(&self, org: T, vals: &[T], m: &[T], y: T, exp: bool) -> T {
-        self.eval_fn(org, y, exp, |i| (vals[i], m[i]))
+    fn eval<T: Real>(&self, org: T, stretch: T, vals: &[T], m: &[T], y: T, exp: bool) -> T {
+        self.eval_fn((y - org) / stretch, stretch, exp, |i| (vals[i], m[i]))
     }
 }
 
@@ -523,7 +852,7 @@ impl<'a, T: Real> Bicubic2D<'a, T> {
             let k = i * nu + m;
             wu[0] * a[k] + wu[1] * a[k + 1] + wu[2] * d[k] + wu[3] * d[k + 1]
         };
-        self.yg.eval_fn(self.yo, y, true, |i| {
+        self.yg.eval_fn(y - self.yo, T::one(), true, |i| {
             (r(&self.vals, &self.mu, i), r(&self.my, &self.myu, i))
         })
     }
@@ -531,7 +860,7 @@ impl<'a, T: Real> Bicubic2D<'a, T> {
     #[inline]
     fn eval_u(&self, y: T, m: usize) -> T {
         let nu = self.ug.offs.len();
-        self.yg.eval_fn(self.yo, y, true, |i| {
+        self.yg.eval_fn(y - self.yo, T::one(), true, |i| {
             (self.vals[i * nu + m], self.my[i * nu + m])
         })
     }
@@ -568,27 +897,28 @@ fn run_mc<T: Real>(
     let (np, seed, anti) = cfg;
     let anti = anti && np > 1;
     let (rng, ng) = (PhiloxRng::new(seed), if anti { np.div_ceil(2) } else { np });
-    let (mut z, mut sum) = (vec![0.0; dim], T::zero());
+    let mut z = vec![0.0; dim];
+    let mut sum = AntitheticMean::new(anti);
     let mut stats = AntitheticStats::new(anti);
     let numerical = |_| AccumulatorTarfError::Numerical;
     for g in 0..ng {
         for (step, ch) in z.chunks_mut(4).enumerate() {
             ch.copy_from_slice(&rng.normal4(g as u64, step as u32)[..ch.len()]);
         }
-        let mut payoff = sim(&z, 1.0);
-        stats.push(payoff.val()).map_err(numerical)?;
+        let mut observe = |sign| -> Result<()> {
+            let payoff = sim(&z, sign);
+            stats.push(payoff.val()).map_err(numerical)?;
+            sum.push(payoff);
+            Ok(())
+        };
+        observe(1.)?;
         if anti && g < np / 2 {
-            let other = sim(&z, -1.0);
-            stats.push(other.val()).map_err(numerical)?;
-            payoff += other;
+            observe(-1.)?;
         }
-        // Keep the paired AD sum in pair units, including a half-weight singleton.
-        sum += if anti { payoff * 0.5 } else { payoff };
     }
-    let weight = if anti { 0.5 } else { 1.0 };
     let (_, std_error) = stats.finish().map_err(numerical)?;
     Ok(ExoticMcValuation {
-        price: check_out(sum / (np as f64 * weight))?,
+        price: check_out(sum.finish().map_err(numerical)?)?,
         std_error,
         num_paths: np,
     })
@@ -669,8 +999,8 @@ impl<T: Real> AccumulatorFixing<T> {
         self
     }
     #[inline]
-    fn payoff(&self, kind: AccumulatorKind, spot: T) -> T {
-        let s = (spot - self.strike) * kind.sign();
+    fn payoff(&self, kind: AccumulatorKind, spot: FixingPrice<T>) -> T {
+        let s = spot.gap(self.strike) * kind.sign();
         self.base_qty * s.max_val(T::zero()) - self.geared_qty * (-s).max_val(T::zero())
     }
 }
@@ -722,7 +1052,17 @@ pub struct DatedAccumulator<T: Real = f64> {
     pub ko_settlement_timing: KnockOutSettlementTiming,
 }
 
-type AccState<T> = (usize, bool, T, T, bool);
+// Keep the low part when settling a partially accrued period into another
+// cash sum. A subsequent fixing can cancel the principal.
+fn settle<T: Real>(pv: &mut OrderedSum<T>, cash: OrderedSum<T>, df: T) {
+    let (principal, low) = cash.split_value();
+    pv.add(principal * df);
+    if low.val() != 0. || low.has_nonzero_derivative_lanes() {
+        pv.add(low * df);
+    }
+}
+
+type AccState<T> = (usize, bool, OrderedSum<T>, OrderedSum<T>, bool);
 
 impl<T: Real> DatedAccumulator<T> {
     pub fn new(
@@ -802,23 +1142,40 @@ impl<T: Real> DatedAccumulator<T> {
     fn bar_on(&self, i: usize) -> bool {
         self.knock_out_barrier.is_some() && i >= self.guaranteed_fixings
     }
+
+    fn knocked_out(&self, i: usize, spot: FixingPrice<T>) -> bool {
+        i >= self.guaranteed_fixings
+            && self.knock_out_barrier.is_some_and(|h| {
+                spot.event(h, self.kind == AccumulatorKind::Accumulator, 0.)
+                    .val()
+                    != 0.
+            })
+    }
+
     #[inline]
     fn p_end(&self, i: usize) -> bool {
         i + 1 == self.fixings.len()
             || self.fixings[i + 1].settlement_date > self.fixings[i].settlement_date
     }
 
-    fn exp_pay(&self, fix: &AccumulatorFixing<T>, mean: T, sig: T, iv: LogIv<T>) -> T {
-        let k = fix.strike.ln();
+    fn exp_pay(&self, fix: &AccumulatorFixing<T>, law: Transition<T>, iv: LogIv<T>) -> T {
+        let k = T::zero();
         let sgn = self.kind.sign();
         let (ql, qh) = match self.kind {
             AccumulatorKind::Accumulator => (fix.geared_qty, fix.base_qty),
             AccumulatorKind::Decumulator => (fix.base_qty, fix.geared_qty),
         };
+        if iv.0.is_none() && iv.1.is_none() {
+            return law.two_slopes(fix.strike, ql, qh) * sgn;
+        }
+        if law.distant_tail((iv.1, iv.0), fix.strike) {
+            let piece = if iv.0.is_none() { qh } else { ql };
+            return (law.two_slopes(fix.strike, ql, qh)
+                - law.linear((iv.1, iv.0), piece, fix.strike))
+                * sgn;
+        }
         let leg = |sub: Option<LogIv<T>>, q: T| {
-            sub.map_or(T::zero(), |s| {
-                lognormal_lin(mean, sig, s, q * sgn, -q * sgn * fix.strike)
-            })
+            sub.map_or(T::zero(), |s| law.linear(s, q * sgn, fix.strike))
         };
         leg(intersect_iv(iv, (None, Some(k))), ql) + leg(intersect_iv(iv, (Some(k), None)), qh)
     }
@@ -839,7 +1196,7 @@ impl<T: Real> DatedAccumulator<T> {
             &self.fixings[i..],
             |f| (f.fixing_date, f.settlement_date),
             |f, x| f.payoff(self.kind, x),
-            |f, mu, sg| self.exp_pay(f, mu, sg, (None, None)),
+            |f, law| self.exp_pay(f, law, (None, None)),
         )
     }
 
@@ -849,52 +1206,45 @@ impl<T: Real> DatedAccumulator<T> {
         spot: T,
         hfix: &[(Date, T)],
         m: &DatedEquityMarket<T>,
+        project: bool,
     ) -> Result<AccState<T>> {
-        let hist = validate_hist(hfix)?;
-        let (mut fpv, mut acc, mut has, mut first) =
-            (T::zero(), T::zero(), false, self.fixings.len());
-        let up = self.kind == AccumulatorKind::Accumulator;
+        let mut next_spot = replay_spots(as_of, spot, hfix, project.then_some(m))?;
+        let (mut fpv, mut acc, mut has, mut first) = (
+            OrderedSum::default(),
+            OrderedSum::default(),
+            false,
+            self.fixings.len(),
+        );
         let df = |d: Date| m.risk_free.relative_discount(as_of, d);
         for (j, fix) in self.fixings.iter().enumerate() {
-            if fix.fixing_date > as_of {
+            let Some(sf) = next_spot(fix.fixing_date)? else {
                 first = j;
                 break;
-            }
-            let sf = resolve_spot(&hist, fix.fixing_date, as_of, spot)?;
-            let hit = self.bar_on(j)
-                && self.knock_out_barrier.is_some_and(|h| {
-                    if up {
-                        sf.val() >= h.val()
-                    } else {
-                        sf.val() <= h.val()
-                    }
-                });
-            if hit {
+            };
+            if self.knocked_out(j, sf) {
                 match self.ko_settlement_timing {
                     KnockOutSettlementTiming::PeriodEnd if fix.settlement_date >= as_of && has => {
-                        fpv += acc * df(fix.settlement_date)?;
+                        settle(&mut fpv, acc, df(fix.settlement_date)?);
                     }
                     KnockOutSettlementTiming::ImmediateAtKnockOut { include_ko_fixing }
                         if fix.ko_settlement_date >= as_of && (has || include_ko_fixing) =>
                     {
-                        let tot = if include_ko_fixing {
-                            acc + fix.payoff(self.kind, sf)
-                        } else {
-                            acc
-                        };
-                        fpv += tot * df(fix.ko_settlement_date)?;
+                        if include_ko_fixing {
+                            acc.add(fix.payoff(self.kind, sf));
+                        }
+                        settle(&mut fpv, acc, df(fix.ko_settlement_date)?);
                     }
                     _ => {}
                 }
-                return Ok((self.fixings.len(), true, fpv, T::zero(), false));
+                return Ok((self.fixings.len(), true, fpv, OrderedSum::default(), false));
             }
-            acc += fix.payoff(self.kind, sf);
+            acc.add(fix.payoff(self.kind, sf));
             has = true;
             if self.p_end(j) {
                 if fix.settlement_date >= as_of {
-                    fpv += acc * df(fix.settlement_date)?;
+                    settle(&mut fpv, acc, df(fix.settlement_date)?);
                 }
-                (acc, has) = (T::zero(), false);
+                (acc, has) = (OrderedSum::default(), false);
             }
         }
         let open = has
@@ -904,49 +1254,134 @@ impl<T: Real> DatedAccumulator<T> {
         if open && self.ko_settlement_timing == KnockOutSettlementTiming::PeriodEnd {
             let sd = self.fixings[first - 1].settlement_date;
             if sd >= as_of {
-                fpv += acc * df(sd)?;
+                settle(&mut fpv, acc, df(sd)?);
             }
-            return Ok((first, false, fpv, T::zero(), false));
+            return Ok((first, false, fpv, OrderedSum::default(), false));
         }
-        Ok((first, false, fpv, if open { acc } else { T::zero() }, open))
+        Ok((
+            first,
+            false,
+            fpv,
+            if open { acc } else { OrderedSum::default() },
+            open,
+        ))
     }
 
     fn sim(&self, spot: T, st: &AccState<T>, bun: &Bundle<T>, z: &[f64], sz: f64, eps: f64) -> T {
-        let (mut s, mut alive, mut pv, mut acc) = (spot, T::one(), st.2, st.3);
+        let (mut s, mut alive, mut pv, mut acc) = (FixingPrice::from(spot), T::one(), st.2, st.3);
         let up = self.kind == AccumulatorKind::Accumulator;
         for (r, &step) in bun.steps.iter().enumerate() {
             let idx = st.0 + r;
             let fix = &self.fixings[idx];
-            s *= (step.mu + step.sigma * (sz * z[r])).exp();
-            let pi = fix.payoff(self.kind, s);
-            let p_ko = if !self.bar_on(idx) {
-                T::zero()
-            } else {
+            s = s.advance(step.mu + step.sigma * (sz * z[r]));
+            let (p_ko, survival) = if self.bar_on(idx) {
                 let h = self.knock_out_barrier.unwrap();
-                if up {
-                    smooth_ge(s / h, T::one(), eps)
+                let hit = s.event(h, up, eps);
+                let survival = if eps > 0. && hit.val() > 0.5 {
+                    s.event(h, !up, eps)
                 } else {
-                    smooth_ge(T::one(), s / h, eps)
-                }
+                    T::one() - hit
+                };
+                (hit, survival)
+            } else {
+                (T::zero(), T::one())
             };
-            let surv_w = alive * (T::one() - p_ko);
-            match self.ko_settlement_timing {
-                KnockOutSettlementTiming::PeriodEnd => pv += surv_w * bun.df_pay_0[r] * pi,
-                KnockOutSettlementTiming::ImmediateAtKnockOut { include_ko_fixing } => {
-                    pv += p_ko * acc * bun.df_ko_0[r];
+            if survival.val() == 0. && !survival.has_nonzero_derivative_lanes() {
+                if let KnockOutSettlementTiming::ImmediateAtKnockOut { include_ko_fixing } =
+                    self.ko_settlement_timing
+                {
+                    settle(&mut pv, acc, bun.df_ko_0[r]);
                     if include_ko_fixing {
-                        pv += (alive * p_ko) * bun.df_ko_0[r] * pi;
+                        pv.add(alive * bun.df_ko_0[r] * fix.payoff(self.kind, s));
                     }
-                    acc = (T::one() - p_ko) * acc + surv_w * pi;
+                }
+                break;
+            }
+            let pi = fix.payoff(self.kind, s);
+            let surv_w = alive * survival;
+            match self.ko_settlement_timing {
+                KnockOutSettlementTiming::PeriodEnd => pv.add(surv_w * bun.df_pay_0[r] * pi),
+                KnockOutSettlementTiming::ImmediateAtKnockOut { include_ko_fixing } => {
+                    settle(&mut pv, acc, p_ko * bun.df_ko_0[r]);
+                    if include_ko_fixing {
+                        pv.add((alive * p_ko) * bun.df_ko_0[r] * pi);
+                    }
+                    if survival.val() != 1. || survival.has_nonzero_derivative_lanes() {
+                        let prior = std::mem::take(&mut acc);
+                        settle(&mut acc, prior, survival);
+                    }
+                    acc.add(surv_w * pi);
                     if self.p_end(idx) {
-                        pv += acc * bun.df_pay_0[r];
-                        acc = T::zero();
+                        settle(&mut pv, acc, bun.df_pay_0[r]);
+                        acc = OrderedSum::default();
                     }
                 }
             }
             alive = surv_w;
         }
-        pv * self.position.sign()
+        pv.value() * self.position.sign()
+    }
+
+    // Work in log(S_first / barrier). Intersect survival regions before
+    // integration to avoid fitting a spline across a digital jump. The second
+    // result discounts any outstanding cash from the preceding observations.
+    fn expected_block(
+        &self,
+        first: usize,
+        rows: &[Observation<T>],
+        b: &Bundle<T>,
+        law: Transition<T>,
+        has_open: bool,
+        continuation: impl FnOnce(LogIv<T>, &[Observation<T>], bool) -> (T, T),
+    ) -> (T, T) {
+        let barrier = self.knock_out_barrier.unwrap();
+        let up = self.kind == AccumulatorKind::Accumulator;
+        let mut period = 0;
+        let (mut pv, mut open) = (OrderedSum::default(), OrderedSum::default());
+        let mut live = (None, None);
+        for (i, &Observation { index, shift, df }) in rows.iter().enumerate() {
+            let mut pay = |iv: LogIv<T>, end: usize, discount: T| {
+                if has_open && period == 0 {
+                    open.add(discount * law.probability(iv, barrier));
+                }
+                let mut cash = OrderedSum::default();
+                for row in &rows[period..end] {
+                    let fix = &self.fixings[first + row.index];
+                    let observation = Transition {
+                        start: law.start + row.shift,
+                        ..law
+                    };
+                    let offset = log_ratio(barrier, fix.strike) + row.shift;
+                    cash.add(self.exp_pay(fix, observation, shift_interval(iv, offset)));
+                }
+                settle(&mut pv, cash, discount);
+            };
+            if self.bar_on(first + index) {
+                let below = (None, Some(-shift));
+                let above = (Some(-shift), None);
+                let (survive, ko) = if up { (below, above) } else { (above, below) };
+                if let KnockOutSettlementTiming::ImmediateAtKnockOut { include_ko_fixing } =
+                    self.ko_settlement_timing
+                    && let Some(iv) = intersect_iv(live, ko)
+                {
+                    pay(iv, i + usize::from(include_ko_fixing), df * b.df_ko[index]);
+                }
+                live = intersect_iv(live, survive).unwrap();
+            }
+            if self.p_end(first + index)
+                || self.ko_settlement_timing == KnockOutSettlementTiming::PeriodEnd
+            {
+                pay(live, i + 1, df * b.df_pay[index]);
+                period = i + 1;
+            }
+        }
+        let (rest, ob) = continuation(live, &rows[period..], has_open && period == 0);
+        pv.add(rest);
+        open.add(ob);
+        (
+            law.step.df_step * pv.value(),
+            law.step.df_step * open.value(),
+        )
     }
 
     /// Exact closed-form strip valuation ignoring the knock-out barrier.
@@ -965,7 +1400,7 @@ impl<T: Real> DatedAccumulator<T> {
         })
     }
 
-    /// Exact 1D Markov log-spot cubic-spline + Gauss–Hermite / Gauss–Legendre backward induction.
+    /// 1D Markov log-spot cubic-spline + Gauss–Hermite / Gauss–Legendre backward induction.
     pub fn price_markov_grid(
         &self,
         as_of: Date,
@@ -978,44 +1413,55 @@ impl<T: Real> DatedAccumulator<T> {
             let c = config;
             self.validate()?;
             req(&[spot], true, "spot must be > 0")?;
-            check_grid(c.num_spot_nodes, 8, c.quad_points, c.num_std_devs)?;
-            let st = self.replay(as_of, spot, historical_fixings, market)?;
-            let (first, ko, fixed_pv, open_acc, has_open) = st;
+            check_grid::<T>(c.num_spot_nodes, 8, c.quad_points, c.num_std_devs)?;
+            let st = self.replay(as_of, spot, historical_fixings, market, true)?;
+            let (first, ko, mut fixed_pv, open_acc, has_open) = st;
             if ko || first >= self.fixings.len() {
-                return check_out(fixed_pv * self.position.sign());
+                return check_out(fixed_pv.value() * self.position.sign());
             }
+            let mut finish = |(cash, open_df)| {
+                if has_open {
+                    settle(&mut fixed_pv, open_acc, open_df);
+                }
+                fixed_pv.add(cash);
+                check_out(fixed_pv.value() * self.position.sign())
+            };
             let rem = self.fixings.len() - first;
             let dates = self.fixings[first..]
                 .iter()
                 .map(|f| (f.fixing_date, f.settlement_date, Some(f.ko_settlement_date)));
             let bun = build_bundle(as_of, dates, market)?;
             let has_bar = (first..self.fixings.len()).any(|j| self.bar_on(j));
-            if has_bar && bun.total_var <= ZERO_VAR_TOL {
-                return check_out(self.sim(spot, &st, &bun, &vec![0.0; rem], 0.0, 0.0));
-            }
-            let ln_s0 = spot.ln();
+            let axis = SpotGrid::new(spot, &bun, c.num_std_devs);
+            let ln_s0 = axis.start;
             let sig_t = bun.total_var.sqrt();
             let up = self.kind == AccumulatorKind::Accumulator;
             let s0v = ln_s0.val();
-            let ln_h = self.knock_out_barrier.map(|h| h.ln());
+            let ln_h = self.knock_out_barrier.map(|h| axis.coordinate(h));
+            if has_bar && bun.single_move() {
+                let law = axis.transition(spot, 0, ln_s0, bun.steps[0]);
+                let rows: Vec<_> = bun.observations(0..rem).collect();
+                return finish(self.expected_block(
+                    first,
+                    &rows,
+                    &bun,
+                    law,
+                    has_open,
+                    |_, _, _| (T::zero(), T::zero()),
+                ));
+            }
             let far = ln_h.is_none_or(|lh| {
                 if up {
-                    lh.val() > s0v + bun.max_mu + Z_CUTOFF * sig_t
+                    lh.val() > s0v + bun.max_asset_mu + Z_CUTOFF * sig_t
                 } else {
                     lh.val() < s0v + bun.min_mu - Z_CUTOFF * sig_t
                 }
             });
             if !has_bar || far {
-                let open_pv = if has_open {
-                    open_acc
-                        * market
-                            .risk_free
-                            .relative_discount(as_of, self.fixings[first].settlement_date)?
-                } else {
-                    T::zero()
-                };
-                let rest = self.strip(as_of, spot, &[], first, market)?;
-                return check_out((fixed_pv + open_pv + rest) * self.position.sign());
+                return finish((
+                    self.strip(as_of, spot, &[], first, market)?,
+                    bun.df_pay_0[0],
+                ));
             }
             let ln_h = ln_h.unwrap();
             let hv = ln_h.val();
@@ -1024,86 +1470,105 @@ impl<T: Real> DatedAccumulator<T> {
                 (lo.min(lk), hi.max(lk))
             });
             let (qr, ns) = (Quad::new(c.quad_points)?, c.num_spot_nodes);
-            let (ylo, yhi) = snap_bounds(s0v, &bun, f_lo, f_hi, c.num_std_devs, sig_t);
+            let (ylo, yhi) = axis.bounds(&bun, f_lo, f_hi, c.num_std_devs);
             let fg = Spline1D::new(clustered_offs(ns, yhi - ylo, 1.0, false));
             let fo = T::from_f64(ylo);
-            let w_ko = ((if up { hv - ylo } else { yhi - hv }).max(2.0 * sig_t) * 2.0).ceil() * 0.5;
-            let kg = Spline1D::new(clustered_offs(ns, w_ko, 1.35, up));
-            let ko = if up { ln_h - T::from_f64(w_ko) } else { ln_h };
-            let g_for = |i| if self.bar_on(i) { (&kg, ko) } else { (&fg, fo) };
-            let (imm, inc_ko) = match self.ko_settlement_timing {
-                KnockOutSettlementTiming::PeriodEnd => (false, false),
-                KnockOutSettlementTiming::ImmediateAtKnockOut { include_ko_fixing } => {
-                    (true, include_ko_fixing)
+            // The relative grid follows the active barrier or the volatility
+            // floor. Express its physical width as a stretch of the primal
+            // spline so generation, interpolation and extrapolation agree.
+            let span = if up {
+                ln_h - ylo
+            } else {
+                T::from_f64(yhi) - ln_h
+            };
+            let width = if axis.base.is_none() {
+                T::from_f64((span.val().max(2. * sig_t) * 2.).ceil() * 0.5)
+            } else if span.val() >= 2. * sig_t {
+                span
+            } else {
+                bun.steps
+                    .iter()
+                    .filter(|s| s.var.val() > 0.)
+                    .fold(T::zero(), |sum, s| sum + s.var)
+                    .sqrt()
+                    * 2.
+            };
+            let stretch = width / width.val();
+            let kg = Spline1D::new(clustered_offs(ns, width.val(), 1.35, up));
+            let ko = if up { ln_h - width } else { ln_h };
+            let g_for = |i| {
+                if self.bar_on(i) {
+                    (&kg, ko, stretch)
+                } else {
+                    (&fg, fo, T::one())
                 }
             };
+            let imm = matches!(
+                self.ko_settlement_timing,
+                KnockOutSettlementTiming::ImmediateAtKnockOut { .. }
+            );
             let [mut cv, mut cm, mut bv, mut bm, mut nc, mut nb] =
                 core::array::from_fn(|_| vec![T::zero(); ns]);
-            let mut bc = Some(bun.df_pay[rem - 1]);
 
-            for r in (0..rem).rev() {
-                let ir = first + r;
-                let (gr, org) = g_for(ir);
-                if r + 1 < rem {
+            let mut rows = Vec::new();
+            for block in bun.blocks() {
+                let (r, end) = (block.start, block.end - 1);
+                let step = bun.steps[r];
+                rows.clear();
+                rows.extend(bun.observations(block));
+                let last = rows.last().unwrap();
+                let (gr, org, scale) = g_for(first + end);
+                if end + 1 < rem {
                     gr.solve_m(&cv, &mut cm);
                 }
-                if bc.is_none() {
+                if imm && !self.p_end(first + end) {
                     gr.solve_m(&bv, &mut bm);
                 }
-                let same_p = r > 0
-                    && self.fixings[ir].settlement_date == self.fixings[ir - 1].settlement_date;
-                let need_b = imm && if r == 0 { has_open } else { same_p };
-                let (act, last) = (self.bar_on(ir), r + 1 == rem);
-                let (s_iv, k_iv) = match (act, up) {
-                    (false, _) => ((None, None), (None, None)),
-                    (true, true) => ((None, Some(ln_h)), (Some(ln_h), None)),
-                    (true, false) => ((Some(ln_h), None), (None, Some(ln_h))),
-                };
-                let (fix, step, df_ko) = (&self.fixings[ir], bun.steps[r], bun.df_ko[r]);
-                let ec = |y| gr.eval(org, &cv, &cm, y, true);
-                let eb_fn = |y| gr.eval(org, &bv, &bm, y, false);
-                let eval = |x: T| -> (T, T) {
-                    let (mean, sig) = (x + step.mu, step.sigma);
-                    let mut ev = if act && inc_ko {
-                        df_ko * self.exp_pay(fix, mean, sig, k_iv)
+                let need_b = imm
+                    && if r == 0 {
+                        has_open
                     } else {
-                        T::zero()
+                        !self.p_end(first + r - 1)
                     };
-                    if let Some(b_c) = bc {
-                        ev += b_c * self.exp_pay(fix, mean, sig, s_iv);
-                        if !last {
-                            ev += qr.exp(mean, sig, s_iv, None, ec);
+                let eval = |x: T| {
+                    let law = axis.transition(spot, r, x, step);
+                    self.expected_block(first, &rows, &bun, law, need_b, |live, pending, open| {
+                        if end + 1 == rem {
+                            return (T::zero(), T::zero());
                         }
-                    } else {
-                        ev += qr.exp(mean, sig, s_iv, Some(fix.strike.ln()), |y| {
-                            let p = fix.payoff(self.kind, y.exp()) * eb_fn(y);
-                            if last { p } else { p + ec(y) }
-                        });
-                    }
-                    let eb = if !need_b {
-                        T::zero()
-                    } else {
-                        let kb = if act {
-                            lognormal_lin(mean, sig, k_iv, T::zero(), df_ko)
+                        let (mean, sig) = (x + step.mu, step.sigma);
+                        let iv = shift_interval(live, ln_h);
+                        let ec = |y| gr.eval(org, scale, &cv, &cm, y + last.shift, true);
+                        let eb = |y| gr.eval(org, scale, &bv, &bm, y + last.shift, false);
+                        let mut ev = T::zero();
+                        // Cash in this period settles on a later knockout or at
+                        // period end. Keep the continuation discount inside E[ ].
+                        if pending.is_empty() {
+                            ev = qr.exp(mean, sig, iv, None, ec);
+                        }
+                        for (i, row) in pending.iter().enumerate() {
+                            let fix = &self.fixings[first + row.index];
+                            let split = axis.coordinate(fix.strike) - row.shift;
+                            ev += qr.exp(mean, sig, iv, Some(split), |y| {
+                                let cash =
+                                    fix.payoff(self.kind, axis.fixing(y + row.shift)) * eb(y);
+                                if i == 0 { cash + ec(y) } else { cash }
+                            });
+                        }
+                        let ob = if open {
+                            qr.exp(mean, sig, iv, None, eb)
                         } else {
                             T::zero()
                         };
-                        let sb = match bc {
-                            Some(b_c) => lognormal_lin(mean, sig, s_iv, T::zero(), b_c),
-                            None => qr.exp(mean, sig, s_iv, None, eb_fn),
-                        };
-                        kb + sb
-                    };
-                    (step.df_step * ev, step.df_step * eb)
+                        (last.df * ev, last.df * ob)
+                    })
                 };
                 if r == 0 {
-                    let (pv_f, ob) = eval(ln_s0);
-                    let extra = if need_b { open_acc * ob } else { T::zero() };
-                    return check_out((fixed_pv + pv_f + extra) * self.position.sign());
+                    return finish(eval(ln_s0));
                 }
-                let (gp, op) = g_for(ir - 1);
+                let (gp, op, scale) = g_for(first + r - 1);
                 for i in 0..ns {
-                    let (ev, eb) = eval(op + T::from_f64(gp.offs[i]));
+                    let (ev, eb) = eval(op + scale * gp.offs[i]);
                     nc[i] = ev;
                     if need_b {
                         nb[i] = eb;
@@ -1112,9 +1577,6 @@ impl<T: Real> DatedAccumulator<T> {
                 std::mem::swap(&mut cv, &mut nc);
                 if need_b {
                     std::mem::swap(&mut bv, &mut nb);
-                    bc = None;
-                } else {
-                    bc = Some(bun.df_pay[r - 1]);
                 }
             }
             unreachable!()
@@ -1135,9 +1597,9 @@ impl<T: Real> DatedAccumulator<T> {
             self.validate()?;
             req(&[spot], true, "spot must be > 0")?;
             check_mc(c.num_paths, &[c.barrier_smoothing_eps])?;
-            let st = self.replay(as_of, spot, historical_fixings, market)?;
+            let st = self.replay(as_of, spot, historical_fixings, market, false)?;
             if st.1 || st.0 >= self.fixings.len() {
-                return zero_mc(st.2 * self.position.sign());
+                return zero_mc(st.2.value() * self.position.sign());
             }
             let dates = self.fixings[st.0..]
                 .iter()
@@ -1201,6 +1663,8 @@ pub enum TarfPeriodBarrier<T: Real = f64> {
     DownsideKnockIn {
         level: T,
     },
+    /// Both endpoints are included. Positive smoothing uses one relative
+    /// perturbation of both barriers, so a collapsing interval has zero mass.
     Range {
         lower: T,
         upper: T,
@@ -1244,37 +1708,70 @@ impl<T: Real> TarfFixing<T> {
     }
 
     #[inline]
-    fn raw_payoff(&self, dir: TarfDirection, spot: T, eps: f64) -> T {
-        let s = (spot - self.strike) * dir.sign();
-        let up = self.notional * self.upside_leverage * s.max_val(T::zero());
-        let dn = self.notional * self.downside_leverage * (-s).max_val(T::zero());
-        match self.barrier {
-            TarfPeriodBarrier::None => up - dn,
+    fn raw_payoff(&self, dir: TarfDirection, spot: FixingPrice<T>, eps: f64) -> T {
+        let s = spot.gap(self.strike) * dir.sign();
+        let (up, dn) = match self.barrier {
+            TarfPeriodBarrier::None => (T::one(), T::one()),
             TarfPeriodBarrier::DownsideKnockIn { level } => {
-                let ki = if dir == TarfDirection::Buy {
-                    smooth_ge(T::one(), spot / level, eps)
-                } else {
-                    smooth_ge(spot / level, T::one(), eps)
-                };
-                up - dn * ki
+                (T::one(), spot.event(level, dir == TarfDirection::Sell, eps))
             }
             TarfPeriodBarrier::Range { lower, upper } => {
-                let lo = if lower.val() <= 0.0 {
-                    T::one()
-                } else {
-                    smooth_ge(spot / lower, T::one(), eps)
-                };
-                (up - dn) * lo * smooth_ge(T::one(), spot / upper, eps)
+                let w = spot.in_range(lower, upper, eps);
+                (w, w)
             }
+        };
+        self.cash(self.upside_leverage, s.max_val(T::zero()), up)
+            - self.cash(self.downside_leverage, (-s).max_val(T::zero()), dn)
+    }
+
+    #[inline]
+    fn cash(&self, lev: T, gap: T, weight: T) -> T {
+        if weight.val() == 0. && !weight.has_nonzero_derivative_lanes() {
+            return T::zero();
+        }
+        let scale = self.notional.val() * lev.val();
+        if (scale.is_normal() || lev.val() == 0.) && (scale * gap.val()).is_finite() {
+            self.notional * lev * gap * weight
+        } else {
+            // A finite coupon can have an unrepresentable intermediate scale.
+            T::sum_products(&[(
+                ql_ad::ScaledJetCoeff::from_f64(1.),
+                [self.notional, lev, gap, weight],
+            )])
         }
     }
 
+    // Centre a corridor on its nearest edge when the strike is outside.
+    // Even adjacent quotes then have distinct log coordinates.
+    fn anchor(&self) -> T {
+        match self.barrier {
+            TarfPeriodBarrier::Range { lower, .. } if self.strike.val() < lower.val() => lower,
+            TarfPeriodBarrier::Range { upper, .. } if self.strike.val() > upper.val() => upper,
+            _ => self.strike,
+        }
+    }
+
+    fn leg(&self, law: Transition<T>, iv: LogIv<T>, leverage: T) -> T {
+        let anchor = self.anchor();
+        let mut gap = law.linear(iv, T::one(), anchor);
+        if anchor.val() != self.strike.val() {
+            gap += (anchor - self.strike) * law.probability(iv, anchor);
+        }
+        self.cash(leverage, gap, T::one())
+    }
+
     fn log_ivs(&self, dir: TarfDirection) -> (Option<LogIv<T>>, Option<LogIv<T>>) {
-        let (k, buy) = (self.strike.ln(), dir == TarfDirection::Buy);
+        let anchor = self.anchor();
+        let k = if anchor.val() == self.strike.val() {
+            T::zero()
+        } else {
+            log_ratio(self.strike, anchor)
+        };
+        let buy = dir == TarfDirection::Buy;
         let (lo, hi) = match self.barrier {
             TarfPeriodBarrier::None => (Some((None, Some(k))), Some((Some(k), None))),
             TarfPeriodBarrier::DownsideKnockIn { level } => {
-                let b = level.ln();
+                let b = log_ratio(level, self.strike);
                 return if buy {
                     (Some((None, Some(b))), Some((Some(k), None)))
                 } else {
@@ -1282,7 +1779,10 @@ impl<T: Real> TarfFixing<T> {
                 };
             }
             TarfPeriodBarrier::Range { lower, upper } => {
-                let r = ((lower.val() > 0.0).then(|| lower.ln()), Some(upper.ln()));
+                let r = (
+                    (lower.val() > 0.0).then(|| log_ratio(lower, anchor)),
+                    Some(log_ratio(upper, anchor)),
+                );
                 (
                     intersect_iv(r, (None, Some(k))),
                     intersect_iv(r, (Some(k), None)),
@@ -1292,10 +1792,10 @@ impl<T: Real> TarfFixing<T> {
         if buy { (lo, hi) } else { (hi, lo) }
     }
 
-    fn bounds_gain(&self, dir: TarfDirection, s_hi: f64) -> (f64, f64, f64) {
+    fn bounds_gain(&self, dir: TarfDirection, spot: f64, upper_move: f64) -> (f64, f64, f64) {
         let k = self.strike.val();
         let sc = self.notional.val() * self.upside_leverage.val();
-        let (mut lo, mut hi, mut top, mut bot) = (k.ln(), k.ln(), s_hi, 0.0);
+        let (mut lo, mut hi, mut top, mut bot) = (k.ln(), k.ln(), f64::INFINITY, 0.0);
         match self.barrier {
             TarfPeriodBarrier::None => {}
             TarfPeriodBarrier::DownsideKnockIn { level } => {
@@ -1303,17 +1803,29 @@ impl<T: Real> TarfFixing<T> {
                 (lo, hi) = (lo.min(b), hi.max(b));
             }
             TarfPeriodBarrier::Range { lower, upper } => {
-                (bot, top) = (lower.val().max(0.0), top.min(upper.val()));
+                (bot, top) = (lower.val().max(0.0), upper.val());
                 lo = if bot > 0.0 { lo.min(bot.ln()) } else { lo };
                 hi = hi.max(upper.val().ln());
             }
         }
         let span = if dir == TarfDirection::Buy {
-            top - k
+            forward_gap(spot, k, upper_move, spot_from_log_return(spot, upper_move)).min(top - k)
         } else {
             k - bot
         };
-        (lo, hi, sc * span.max(0.0))
+        let gain = if sc.is_normal() {
+            sc * span.max(0.)
+        } else {
+            f64::sum_products(&[(
+                ql_ad::ScaledJetCoeff::from_f64(1.),
+                [
+                    self.notional.val(),
+                    self.upside_leverage.val(),
+                    span.max(0.),
+                ],
+            )])
+        };
+        (lo, hi, gain)
     }
 }
 
@@ -1368,26 +1880,203 @@ pub struct DatedTarf<T: Real = f64> {
     pub cap_mode: TargetRedemptionCapMode,
 }
 
-type TarfState<T> = (usize, bool, T, T);
+#[derive(Clone, Copy)]
+struct TarfState<T: Real> {
+    first: usize,
+    accrued: OrderedSum<T>,
+    pv: OrderedSum<T>,
+}
+
+impl<T: Real> TarfState<T> {
+    fn room(&self, target: T) -> T {
+        let (sum, low) = self.accrued.split_value();
+        (target - sum) - low
+    }
+}
 
 fn split_cap<T: Real>(
     dir: TarfDirection,
     uiv: LogIv<T>,
-    k: T,
-    sc: T,
+    fix: &TarfFixing<T>,
     rem: T,
 ) -> (Option<LogIv<T>>, Option<LogIv<T>>) {
-    if sc.val() <= 0.0 {
+    if fix.upside_leverage.val() == 0. {
         return (Some(uiv), None);
     }
     let buy = dir == TarfDirection::Buy;
-    let s_cap = if buy { k + rem / sc } else { k - rem / sc };
-    if !buy && s_cap.val() <= 0.0 {
+    let k = fix.strike;
+    let anchor = fix.anchor();
+    let change = if (fix.notional.val() * fix.upside_leverage.val()).is_normal() {
+        rem / (fix.notional * fix.upside_leverage)
+    } else {
+        rem / fix.notional / fix.upside_leverage
+    };
+    if !buy && change.val() >= k.val() {
         return (Some(uiv), None);
     }
-    let y = Some(s_cap.ln());
+    let gap = (k - anchor) + change * dir.sign();
+    let y = Some(if gap.val().abs() <= 0.5 * anchor.val() {
+        (gap / anchor).ln_1p()
+    } else if change.val() > k.val() {
+        log_ratio(change, anchor) + (k / change).ln_1p()
+    } else if buy {
+        log_ratio(k, anchor) + (change / k).ln_1p()
+    } else {
+        log_ratio(k - change, anchor)
+    });
     let (lo, hi) = (intersect_iv(uiv, (None, y)), intersect_iv(uiv, (y, None)));
     if buy { (lo, hi) } else { (hi, lo) }
+}
+
+// Within a block every observation is a deterministic multiple of the
+// first. Split only at gain boundaries. A loss never consumes the cap.
+struct ProjectedCoupon<T: Real> {
+    fixing: TarfFixing<T>,
+    shift: T,
+    anchor: T,
+    gain: Option<LogIv<T>>,
+    loss: Option<LogIv<T>>,
+    forward: T,
+    gap: T,
+    df: T,
+}
+
+struct TarfBlock<T: Real> {
+    coupons: Vec<ProjectedCoupon<T>>,
+    cuts: Vec<T>,
+    direction: TarfDirection,
+    mode: TargetRedemptionCapMode,
+    reference: T,
+    discount: T,
+}
+
+impl<T: Real> TarfBlock<T> {
+    fn new(
+        trade: &DatedTarf<T>,
+        first: usize,
+        b: &Bundle<T>,
+        block: std::ops::Range<usize>,
+    ) -> Self {
+        let reference = trade.fixings[first + block.start].anchor();
+        let mut cuts = Vec::new();
+        let mut coupons = Vec::with_capacity(block.len());
+        let mut discount = T::one();
+        for Observation { index, shift, df } in b.observations(block) {
+            let fixing = trade.fixings[first + index];
+            let anchor = log_ratio(fixing.anchor(), reference) - shift;
+            let (loss, gain) = fixing.log_ivs(trade.direction);
+            let gain = gain.map(|iv| {
+                let bounds = shift_interval(iv, anchor);
+                cuts.extend([bounds.0, bounds.1].into_iter().flatten());
+                bounds
+            });
+            let forward = spot_from_log_return(reference, shift);
+            coupons.push(ProjectedCoupon {
+                fixing,
+                shift,
+                anchor,
+                loss,
+                gain,
+                forward,
+                gap: forward_gap(reference, fixing.strike, shift, forward),
+                df: df * b.df_pay[index],
+            });
+            discount = df;
+        }
+        cuts.sort_by(|x, y| x.val().total_cmp(&y.val()));
+        cuts.dedup_by(|a, b| a.val() == b.val());
+        Self {
+            coupons,
+            cuts,
+            direction: trade.direction,
+            mode: trade.cap_mode,
+            reference,
+            discount,
+        }
+    }
+
+    fn expected(
+        &self,
+        basis: Transition<T>,
+        room: T,
+        mut continuation: impl FnMut(LogIv<T>, T, T) -> T,
+    ) -> T {
+        let buy = self.direction == TarfDirection::Buy;
+        let sgn = self.direction.sign();
+        let mut pv = OrderedSum::default();
+        let mut left = None;
+        'cell: for right in self.cuts.iter().copied().map(Some).chain([None]) {
+            let mut live = (left, right);
+            left = right;
+            // Accrued gain = intercept + exposure * (exp(log_return) - 1).
+            let mut intercept = T::zero();
+            let mut exposure = T::zero();
+            for c in &self.coupons {
+                let fix = c.fixing;
+                let law = Transition {
+                    start: basis.start + c.shift,
+                    ..basis
+                };
+                if c.gain.is_none_or(|iv| intersect_iv(live, iv).is_none()) {
+                    if let Some(iv) = c
+                        .loss
+                        .and_then(|iv| intersect_iv(iv, shift_interval(live, -c.anchor)))
+                    {
+                        let scale = fix.downside_leverage * sgn;
+                        pv.add(c.df * fix.leg(law, iv, scale));
+                    }
+                    continue;
+                }
+                let scale = fix.upside_leverage * sgn;
+                let pay = |iv| c.df * fix.leg(law, shift_interval(iv, -c.anchor), scale);
+                let next = intercept + fix.cash(scale, c.gap, T::one());
+                let slope = exposure + fix.cash(scale, c.forward, T::one());
+                let (survive, ko) = if self.coupons.len() == 1 {
+                    split_cap(self.direction, live, &fix, room)
+                } else if slope.val() == 0. {
+                    (Some(live), None)
+                } else {
+                    let x = (room - next) / slope;
+                    if x.val() <= -1. {
+                        if buy {
+                            (None, Some(live))
+                        } else {
+                            (Some(live), None)
+                        }
+                    } else {
+                        let bound = Some(x.ln_1p());
+                        let low = intersect_iv(live, (None, bound));
+                        let high = intersect_iv(live, (bound, None));
+                        if buy { (low, high) } else { (high, low) }
+                    }
+                };
+                if let Some(iv) = ko {
+                    let cf = match self.mode {
+                        TargetRedemptionCapMode::KnockOutNoFinalPay => T::zero(),
+                        TargetRedemptionCapMode::FullFinalCoupon => pay(iv),
+                        TargetRedemptionCapMode::ExactCap => {
+                            let mut remaining =
+                                (room - intercept) * basis.probability(iv, self.reference);
+                            if exposure.val() != 0. || exposure.has_nonzero_derivative_lanes() {
+                                let change = basis.linear(iv, T::one(), self.reference);
+                                remaining -= mul_ratio(exposure, change, self.reference);
+                            }
+                            c.df * remaining
+                        }
+                    };
+                    pv.add(cf);
+                }
+                let Some(keep) = survive else {
+                    continue 'cell;
+                };
+                pv.add(pay(keep));
+                live = keep;
+                (intercept, exposure) = (next, slope);
+            }
+            pv.add(continuation(live, intercept, exposure));
+        }
+        basis.step.df_step * pv.value()
+    }
 }
 
 impl<T: Real> DatedTarf<T> {
@@ -1481,16 +2170,44 @@ impl<T: Real> DatedTarf<T> {
         })
     }
 
-    fn exp_uncapped(&self, fix: &TarfFixing<T>, mean: T, sig: T) -> T {
+    fn exp_uncapped(&self, fix: &TarfFixing<T>, law: Transition<T>) -> T {
+        if matches!(fix.barrier, TarfPeriodBarrier::None) {
+            let (mut left, mut right) = (fix.downside_leverage, fix.upside_leverage);
+            if self.direction == TarfDirection::Sell {
+                std::mem::swap(&mut left, &mut right);
+            }
+            return law.two_slopes(fix.strike, left, right) * fix.notional * self.direction.sign();
+        }
         let (dn_iv, up_iv) = fix.log_ivs(self.direction);
         let sgn = self.direction.sign();
         let leg = |iv: Option<LogIv<T>>, lev: T| {
             iv.map_or(T::zero(), |s| {
-                let c1 = fix.notional * lev * sgn;
-                lognormal_lin(mean, sig, s, c1, -c1 * fix.strike)
+                let c1 = lev * sgn;
+                fix.leg(law, s, c1)
             })
         };
         leg(dn_iv, fix.downside_leverage) + leg(up_iv, fix.upside_leverage)
+    }
+
+    fn cashflow(&self, payoff: T, remaining: T, redeemed: bool) -> T {
+        match (redeemed, self.cap_mode) {
+            (true, TargetRedemptionCapMode::ExactCap) => remaining,
+            (true, TargetRedemptionCapMode::KnockOutNoFinalPay) => T::zero(),
+            _ => payoff,
+        }
+    }
+
+    fn credit(&self, state: &mut TarfState<T>, payoff: T) -> (T, bool) {
+        let room = state.room(self.target_cap);
+        // An overflowing positive total already determines redemption.
+        if (state.accrued.split_value().0.val() + payoff.val()) == f64::INFINITY {
+            return (self.cashflow(payoff, room, true), true);
+        }
+        state.accrued.add(payoff.max_val(T::zero()));
+        // Compare before rounding the cumulative gain back onto the target.
+        let (sum, low) = state.accrued.split_value();
+        let redeemed = self.target_cap.val() - sum.val() <= low.val();
+        (self.cashflow(payoff, room, redeemed), redeemed)
     }
 
     fn strip(
@@ -1509,7 +2226,7 @@ impl<T: Real> DatedTarf<T> {
             &self.fixings[i..],
             |f| (f.fixing_date, f.settlement_date),
             |f, x| f.raw_payoff(self.direction, x, 0.0),
-            |f, mu, sg| self.exp_uncapped(f, mu, sg),
+            |f, law| self.exp_uncapped(f, law),
         )
     }
 
@@ -1519,77 +2236,100 @@ impl<T: Real> DatedTarf<T> {
         spot: T,
         hfix: &[(Date, T)],
         m: &DatedEquityMarket<T>,
+        project: bool,
     ) -> Result<TarfState<T>> {
-        let hist = validate_hist(hfix)?;
-        let mut acc = self.initial_accrued_gain;
-        if acc.val() >= self.target_cap.val() {
-            return Ok((self.fixings.len(), true, acc, T::zero()));
+        let mut next_spot = replay_spots(as_of, spot, hfix, project.then_some(m))?;
+        let mut state = TarfState {
+            first: self.fixings.len(),
+            accrued: OrderedSum::default(),
+            pv: OrderedSum::default(),
+        };
+        state.accrued.add(self.initial_accrued_gain);
+        if self.initial_accrued_gain.val() >= self.target_cap.val() {
+            return Ok(state);
         }
-        let (mut pv, mut first) = (T::zero(), self.fixings.len());
         let df = |d: Date| m.risk_free.relative_discount(as_of, d);
         for (j, fix) in self.fixings.iter().enumerate() {
-            if fix.fixing_date > as_of {
-                first = j;
+            let Some(sf) = next_spot(fix.fixing_date)? else {
+                state.first = j;
+                break;
+            };
+            let pi = fix.raw_payoff(self.direction, sf, 0.0);
+            let (cf, redeemed) = self.credit(&mut state, pi);
+            if fix.settlement_date >= as_of {
+                state.pv.add(cf * df(fix.settlement_date)?);
+            }
+            if redeemed {
                 break;
             }
-            let sf = resolve_spot(&hist, fix.fixing_date, as_of, spot)?;
-            let pi = fix.raw_payoff(self.direction, sf, 0.0);
-            let gain = pi.max_val(T::zero());
-            let rem = self.target_cap - acc;
-            if gain.val() >= rem.val() {
-                let cf = match self.cap_mode {
-                    TargetRedemptionCapMode::ExactCap => rem,
-                    TargetRedemptionCapMode::FullFinalCoupon => pi,
-                    TargetRedemptionCapMode::KnockOutNoFinalPay => T::zero(),
-                };
-                if fix.settlement_date >= as_of {
-                    pv += cf * df(fix.settlement_date)?;
-                }
-                return Ok((self.fixings.len(), true, self.target_cap, pv));
-            }
-            if fix.settlement_date >= as_of {
-                pv += pi * df(fix.settlement_date)?;
-            }
-            acc += gain;
         }
-        Ok((first, false, acc, pv))
+        Ok(state)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn sim(
         &self,
         spot: T,
-        st: &TarfState<T>,
+        mut st: TarfState<T>,
         bun: &Bundle<T>,
         z: &[f64],
         sz: f64,
         t_eps: f64,
         b_eps: f64,
     ) -> T {
-        let span = self.target_cap - st.2;
-        let inv_s = T::one() / span;
-        let (mut s, mut pv, mut up, mut ap, mut pp) = (spot, st.3, T::zero(), T::one(), T::zero());
+        let span = st.room(self.target_cap);
+        let inv_s = (t_eps > 0. && span.val().is_normal()).then(|| T::one() / span);
+        let (mut s, mut up, mut ap) = (FixingPrice::from(spot), T::zero(), T::one());
+        let mut previous = (T::zero(), T::one());
         for (r, &step) in bun.steps.iter().enumerate() {
-            let fix = &self.fixings[st.0 + r];
-            s *= (step.mu + step.sigma * (sz * z[r])).exp();
+            let fix = &self.fixings[st.first + r];
+            s = s.advance(step.mu + step.sigma * (sz * z[r]));
             let pi = fix.raw_payoff(self.direction, s, b_eps);
-            let un = up + pi.max_val(T::zero()) * inv_s;
-            let an = T::one() - smooth_ge(un, T::one(), t_eps);
+            if t_eps == 0. {
+                // Compare in cash units. Scaling by the inverse cap can turn
+                // an exact redemption into a continuation through roundoff.
+                let (cf, redeemed) = self.credit(&mut st, pi);
+                st.pv.add(bun.df_pay_0[r] * cf);
+                if redeemed {
+                    break;
+                }
+                continue;
+            }
+            let gain = pi.max_val(T::zero());
+            let du = inv_s.map_or_else(|| gain / span, |inv| gain * inv);
+            let un = up + du;
+            let an = T::one().smooth_heaviside_c2(un, t_eps);
+            let stopped = an.val() == 0. && !an.has_nonzero_derivative_lanes();
+            if stopped && self.cap_mode == TargetRedemptionCapMode::KnockOutNoFinalPay {
+                break;
+            }
             let cf = match self.cap_mode {
                 TargetRedemptionCapMode::ExactCap => {
-                    let pn = smooth_cap_int(un, t_eps);
-                    let p = span * (pn - pp) + ap * pi.min_val(T::zero());
-                    pp = pn;
-                    p
+                    let next = smooth_cap_int(un, t_eps);
+                    let due = if un.val() <= 1. - t_eps {
+                        gain
+                    } else if du.val() <= f64::EPSILON.sqrt() * t_eps {
+                        // A small final coupon can vanish in a difference of antiderivatives.
+                        gain * T::one().smooth_heaviside_c2(up + du * 0.5, t_eps)
+                    } else if up.val() > 0.5 {
+                        span * (previous.1 - next.1)
+                    } else {
+                        span * (next.0 - previous.0)
+                    };
+                    previous = next;
+                    due + ap * pi.min_val(T::zero())
                 }
                 TargetRedemptionCapMode::FullFinalCoupon => ap * pi,
                 TargetRedemptionCapMode::KnockOutNoFinalPay => an * pi,
             };
-            pv += bun.df_pay_0[r] * cf;
+            st.pv.add(bun.df_pay_0[r] * cf);
+            if stopped {
+                break;
+            }
             up = un;
             ap = an;
         }
-        pv * self.position.sign()
+        st.pv.value() * self.position.sign()
     }
 
     /// Exact closed-form strip valuation ignoring the target cap ($T_{\text{cap}} \to \infty$).
@@ -1621,45 +2361,70 @@ impl<T: Real> DatedTarf<T> {
             let c = config;
             self.validate()?;
             req(&[spot], true, "spot must be > 0")?;
-            check_grid(
+            check_grid::<T>(
                 c.num_spot_nodes,
                 c.num_accrual_nodes,
                 c.quad_points,
                 c.num_std_devs,
             )?;
-            let st = self.replay(as_of, spot, historical_fixings, market)?;
-            let (first, redeemed, acc0, unsettled_pv) = st;
-            if redeemed || first >= self.fixings.len() {
-                return check_out(unsettled_pv * self.position.sign());
+            let st = self.replay(as_of, spot, historical_fixings, market, true)?;
+            let first = st.first;
+            let finish = |cash| {
+                let mut total = st.pv;
+                total.add(cash);
+                check_out(total.value() * self.position.sign())
+            };
+            if first >= self.fixings.len() {
+                return finish(T::zero());
             }
             let rem = self.fixings.len() - first;
             let dates = self.fixings[first..]
                 .iter()
                 .map(|f| (f.fixing_date, f.settlement_date, None));
             let bun = build_bundle(as_of, dates, market)?;
-            if bun.total_var <= ZERO_VAR_TOL {
-                return check_out(self.sim(spot, &st, &bun, &vec![0.0; rem], 0.0, 0.0, 0.0));
-            }
-            let ln_s0 = spot.ln();
+            let axis = SpotGrid::new(spot, &bun, c.num_std_devs);
+            let ln_s0 = axis.start;
             let sig_t = bun.total_var.sqrt();
-            let cap_span = self.target_cap - acc0;
-            let s0v = ln_s0.val();
-            let s_hi = (s0v + bun.max_mu + Z_CUTOFF * sig_t).exp();
+            let cap_span = st.room(self.target_cap);
+            if bun.single_move() {
+                let law = axis.transition(spot, 0, ln_s0, bun.steps[0]);
+                if rem == 1 {
+                    let fix = &self.fixings[first];
+                    let ko = fix
+                        .log_ivs(self.direction)
+                        .1
+                        .and_then(|iv| split_cap(self.direction, iv, fix, cap_span).1);
+                    let full = self.cap_mode == TargetRedemptionCapMode::FullFinalCoupon;
+                    if full || ko.is_none_or(|iv| law.distant_tail(iv, fix.anchor())) {
+                        let mut cash = self.exp_uncapped(fix, law);
+                        if !full && let Some(iv) = ko {
+                            cash -= fix.leg(law, iv, fix.upside_leverage * self.direction.sign());
+                            if self.cap_mode == TargetRedemptionCapMode::ExactCap {
+                                cash += cap_span * law.probability(iv, fix.anchor());
+                            }
+                        }
+                        return finish(bun.df_pay_0[0] * cash);
+                    }
+                }
+                let block = TarfBlock::new(self, first, &bun, 0..rem);
+                let pv = block.expected(law, cap_span, |_, _, _| T::zero());
+                return finish(pv);
+            }
+            let upper_move = bun.max_asset_mu + Z_CUTOFF * sig_t;
             let (f_lo, f_hi, max_gain) = self.fixings[first..].iter().fold(
                 (f64::INFINITY, f64::NEG_INFINITY, 0.0),
                 |(lo, hi, mg), f| {
-                    let (fl, fh, g) = f.bounds_gain(self.direction, s_hi);
+                    let (fl, fh, g) = f.bounds_gain(self.direction, spot.val(), upper_move);
                     (lo.min(fl), hi.max(fh), mg + g)
                 },
             );
             if max_gain < cap_span.val() {
-                let pv = unsettled_pv + self.strip(as_of, spot, &[], first, market)?;
-                return check_out(pv * self.position.sign());
+                return finish(self.strip(as_of, spot, &[], first, market)?);
             }
 
             let qr = Quad::new(c.quad_points)?;
             let (ny, nu) = (c.num_spot_nodes, c.num_accrual_nodes);
-            let (ylo, yhi) = snap_bounds(s0v, &bun, f_lo, f_hi, c.num_std_devs, sig_t);
+            let (ylo, yhi) = axis.bounds(&bun, f_lo, f_hi, c.num_std_devs);
             let yg = Spline1D::new(clustered_offs(ny, yhi - ylo, 1.0, false));
             let yo = T::from_f64(ylo);
             let mut uo: Vec<f64> = (0..nu)
@@ -1667,71 +2432,39 @@ impl<T: Real> DatedTarf<T> {
                 .collect();
             (uo[0], uo[nu - 1]) = (0.0, 1.0);
             let ug = Spline1D::new(uo);
-            let nbuf = if rem > 1 { ny * nu } else { 0 };
+            let nbuf = ny * nu;
             let [mut cont, mut next] = core::array::from_fn(|_| vec![T::zero(); nbuf]);
-            let (inv_span, sgn) = (T::one() / cap_span, self.direction.sign());
-
-            for r in (0..rem).rev() {
-                let (fix, step, df_p) = (&self.fixings[first + r], bun.steps[r], bun.df_pay[r]);
+            let inv_span = cap_span.val().is_normal().then(|| T::one() / cap_span);
+            let fraction = |cash: T| inv_span.map_or_else(|| cash / cap_span, |inv| cash * inv);
+            for range in bun.blocks() {
+                let (r, end) = (range.start, range.end);
+                let step = bun.steps[r];
+                let block = TarfBlock::new(self, first, &bun, range);
                 let sp =
-                    (r + 1 < rem).then(|| Bicubic2D::new(&yg, &ug, yo, std::mem::take(&mut cont)));
-                let (dn_iv, up_iv) = fix.log_ivs(self.direction);
-                let up_sc = fix.notional * fix.upside_leverage;
+                    (end < rem).then(|| Bicubic2D::new(&yg, &ug, yo, std::mem::take(&mut cont)));
+                let last = axis.coordinate(block.reference) + block.coupons.last().unwrap().shift;
                 let eval = |x: T, u_m: f64, k: usize| -> T {
-                    let (mean, sig) = (x + step.mu, step.sigma);
+                    let law = axis.transition(spot, r, x, step);
                     let rem_cap = cap_span * (1.0 - u_m);
-                    let lin = |iv: LogIv<T>, lev: T| {
-                        let c1 = fix.notional * lev * sgn;
-                        df_p * lognormal_lin(mean, sig, iv, c1, -c1 * fix.strike)
-                    };
-                    let mut ev = dn_iv.map_or(T::zero(), |iv| lin(iv, fix.downside_leverage));
-                    let (surv_up, ko_up) = up_iv.map_or((None, None), |uiv| {
-                        split_cap(self.direction, uiv, fix.strike, up_sc, rem_cap)
-                    });
-                    if let Some(iv) = surv_up {
-                        ev += lin(iv, fix.upside_leverage);
-                    }
-                    if let Some(iv) = ko_up {
-                        ev += match self.cap_mode {
-                            TargetRedemptionCapMode::KnockOutNoFinalPay => T::zero(),
-                            TargetRedemptionCapMode::ExactCap => {
-                                df_p * lognormal_lin(mean, sig, iv, T::zero(), rem_cap)
-                            }
-                            TargetRedemptionCapMode::FullFinalCoupon => {
-                                lin(iv, fix.upside_leverage)
-                            }
-                        };
-                    }
-                    if let Some(s2d) = &sp {
-                        let mut fix_u =
-                            |iv: LogIv<T>| ev += qr.exp(mean, sig, iv, None, |y| s2d.eval_u(y, k));
-                        match up_iv {
-                            None => fix_u((None, None)),
-                            Some((ua, ub)) => {
-                                if let Some(a) = ua {
-                                    fix_u((None, Some(a)));
+                    block.expected(law, rem_cap, |live, intercept, exposure| {
+                        let Some(s2d) = &sp else { return T::zero() };
+                        let mean = law.mean(block.reference);
+                        let unchanged = [intercept, exposure]
+                            .iter()
+                            .all(|v| v.val() == 0. && !v.has_nonzero_derivative_lanes());
+                        block.discount
+                            * qr.exp(mean, step.sigma, live, None, |y| {
+                                if unchanged {
+                                    s2d.eval_u(last + y, k)
+                                } else {
+                                    let cash = intercept + exposure * y.exp_m1();
+                                    s2d.eval(last + y, T::from_f64(u_m) + fraction(cash))
                                 }
-                                if let Some(b) = ub {
-                                    fix_u((Some(b), None));
-                                }
-                            }
-                        }
-                        if let Some(iv) = surv_up {
-                            if up_sc.val() <= 0.0 {
-                                fix_u(iv);
-                            } else {
-                                let ub = T::from_f64(u_m);
-                                ev += qr.exp(mean, sig, iv, None, |y| {
-                                    let g = up_sc * ((y.exp() - fix.strike) * sgn);
-                                    s2d.eval(y, ub + g * inv_span)
-                                });
-                            }
-                        }
-                    }
-                    step.df_step * ev
+                            })
+                    })
                 };
                 if r == 0 {
-                    return check_out((unsettled_pv + eval(ln_s0, 0.0, 0)) * self.position.sign());
+                    return finish(eval(ln_s0, 0.0, 0));
                 }
                 for i in 0..ny {
                     let x = yo + T::from_f64(yg.offs[i]);
@@ -1765,11 +2498,11 @@ impl<T: Real> DatedTarf<T> {
                 c.num_paths,
                 &[c.target_smoothing_eps, c.barrier_smoothing_eps],
             )?;
-            let st = self.replay(as_of, spot, historical_fixings, market)?;
-            if st.1 || st.0 >= self.fixings.len() {
-                return zero_mc(st.3 * self.position.sign());
+            let st = self.replay(as_of, spot, historical_fixings, market, false)?;
+            if st.first >= self.fixings.len() {
+                return zero_mc(st.pv.value() * self.position.sign());
             }
-            let dates = self.fixings[st.0..]
+            let dates = self.fixings[st.first..]
                 .iter()
                 .map(|f| (f.fixing_date, f.settlement_date, None));
             let bun = build_bundle(as_of, dates, market)?;
@@ -1777,7 +2510,7 @@ impl<T: Real> DatedTarf<T> {
             run_mc(bun.steps.len(), mc, |z, s| {
                 self.sim(
                     spot,
-                    &st,
+                    st,
                     &bun,
                     z,
                     s,

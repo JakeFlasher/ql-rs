@@ -17,6 +17,7 @@ pub enum OptionletSurfaceError {
 }
 
 type Fit<I> = fn(Vec<f64>, Vec<f64>) -> Result<I, InterpolationError>;
+type TimeSection<I> = fn(&[f64], &[I], f64, f64) -> Result<f64, OptionletSurfaceError>;
 
 /// An immutable rectangular grid. Each row is an annual volatility smile.
 #[derive(Debug, Clone)]
@@ -27,7 +28,7 @@ pub struct DatedAnnualVolSurface<I> {
     times: Vec<f64>,
     strikes: Vec<f64>,
     smiles: Vec<I>,
-    fit: Fit<I>,
+    section: TimeSection<I>,
 }
 /// Market flat cap/floor volatilities by option tenor date and strike.
 pub type CapTermVolSurface = DatedAnnualVolSurface<NaturalCubicSpline<f64>>;
@@ -42,6 +43,7 @@ impl<I: Interpolator1D<f64>> DatedAnnualVolSurface<I> {
         strikes: Vec<f64>,
         rows: Vec<Vec<f64>>,
         fit: Fit<I>,
+        section: TimeSection<I>,
     ) -> Result<Self, OptionletSurfaceError> {
         if dates.len() < 2
             || dates[0] <= reference
@@ -79,7 +81,7 @@ impl<I: Interpolator1D<f64>> DatedAnnualVolSurface<I> {
             times,
             strikes,
             smiles,
-            fit,
+            section,
         })
     }
     pub fn reference_date(&self) -> Date {
@@ -131,16 +133,25 @@ impl<I: Interpolator1D<f64>> DatedAnnualVolSurface<I> {
         {
             return Err(OptionletSurfaceError::OutOfRange);
         }
-        let section = self.smiles.iter().map(|smile| smile.eval(strike)).collect();
-        let vol = (self.fit)(self.times.clone(), section)
-            .map_err(|_| OptionletSurfaceError::InvalidVolatility)?
-            .eval(t);
-        if vol.is_finite() && vol >= 0. {
-            Ok(vol)
-        } else {
-            Err(OptionletSurfaceError::InvalidVolatility)
-        }
+        (self.section)(&self.times, &self.smiles, t, strike)
     }
+}
+
+fn checked_volatility(vol: f64) -> Result<f64, OptionletSurfaceError> {
+    (vol.is_finite() && vol >= 0.)
+        .then_some(vol)
+        .ok_or(OptionletSurfaceError::InvalidVolatility)
+}
+
+pub(crate) fn linear_section(
+    times: &[f64],
+    smiles: &[LinearInterpolator<f64>],
+    t: f64,
+    k: f64,
+) -> Result<f64, OptionletSurfaceError> {
+    checked_volatility(LinearInterpolator::eval_with(times, t, |i| {
+        smiles[i].eval(k)
+    }))
 }
 
 impl CapTermVolSurface {
@@ -158,6 +169,18 @@ impl CapTermVolSurface {
             strikes,
             rows,
             NaturalCubicSpline::try_new,
+            |times, smiles, t, k| {
+                // At a quoted expiry only this smile contributes. Other rows
+                // may not admit a finite extrapolation to the same strike.
+                let i = times.partition_point(|&time| time < t);
+                if times.get(i) == Some(&t) {
+                    return checked_volatility(smiles[i].eval(k));
+                }
+                let column = smiles.iter().map(|smile| smile.eval(k)).collect();
+                let section = NaturalCubicSpline::try_new(times.to_vec(), column)
+                    .map_err(|_| OptionletSurfaceError::InvalidVolatility)?;
+                checked_volatility(section.eval(t))
+            },
         )
     }
     /// Tenors advance from the volatility reference date, not the first swap spot date.
@@ -188,6 +211,10 @@ impl CapTermVolSurface {
 }
 
 impl StrippedOptionletSurface {
+    pub(crate) fn rows(&self) -> &[LinearInterpolator<f64>] {
+        &self.smiles
+    }
+
     pub fn new(
         reference: Date,
         clock: DayCounter,
@@ -202,6 +229,7 @@ impl StrippedOptionletSurface {
             strikes,
             rows,
             LinearInterpolator::try_new,
+            linear_section,
         )
     }
 }

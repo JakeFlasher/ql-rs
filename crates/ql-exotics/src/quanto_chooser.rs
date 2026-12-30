@@ -1,11 +1,9 @@
 //! Simple chooser and quanto Black--Scholes analytics.
 
-use ql_ad::Real;
-use ql_ad::ift_lift_1d;
+use crate::{DecisionVanilla, EquityDecisionError, EquityDecisionLaw};
+use ql_ad::{Real, TapeScope};
 use ql_instruments::OptionType;
-use ql_math::norm_cdf;
-use ql_math::{bivariate_normal_cdf, brent_solve};
-use ql_vol::black_scholes_price;
+use ql_vol::{black_scholes_price, black76_price_with_difference};
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ComplexChooserSpec<T: Real> {
@@ -34,14 +32,30 @@ pub fn price_simple_chooser<T: Real>(
     expiry: T,
     chooser_time: T,
 ) -> T {
+    black_scholes_price(spot, strike, vol, expiry, rate, dividend, true)
+        + chooser_put(spot, strike, rate, dividend, vol, expiry, chooser_time)
+}
+
+fn chooser_put<T: Real>(
+    spot: T,
+    strike: T,
+    rate: T,
+    dividend: T,
+    vol: T,
+    expiry: T,
+    chooser_time: T,
+) -> T {
     let tc = chooser_time
         .max_val(T::zero())
         .min_val(expiry.max_val(T::zero()));
-    let rem = expiry - tc;
-    let adjusted_strike = strike * (-(rate - dividend) * rem).exp();
-    black_scholes_price(spot, strike, vol, expiry, rate, dividend, true)
-        + (-(dividend) * rem).exp()
-            * black_scholes_price(spot, adjusted_strike, vol, tc, rate, dividend, false)
+    // The discounted strike and prepaid spot both run to final maturity.
+    // Only the uncertainty stops on the choice date.
+    let effective = if tc.val() > 0. {
+        vol * (tc.sqrt() / expiry.sqrt())
+    } else {
+        T::zero()
+    };
+    black_scholes_price(spot, strike, effective, expiry, rate, dividend, false)
 }
 
 /// Quanto European option.  Under the domestic measure the foreign asset's
@@ -59,14 +73,28 @@ pub fn price_quanto_option<T: Real>(
     correlation: T,
     is_call: bool,
 ) -> T {
-    let effective_div = domestic_rate - foreign_rate + correlation * vol_asset * fx_vol;
-    black_scholes_price(
-        spot,
+    let carry = foreign_rate - correlation * vol_asset * fx_vol;
+    let growth = carry * expiry;
+    let funding = domestic_rate * expiry;
+    if !(spot.val() * growth.val().exp()).is_normal() || !(-funding.val()).exp().is_normal() {
+        return black_scholes_price(
+            spot,
+            strike,
+            vol_asset,
+            expiry,
+            domestic_rate,
+            domestic_rate - carry,
+            is_call,
+        );
+    }
+    let (forward, gap) = crate::forward_and_gap(spot, strike, growth);
+    black76_price_with_difference(
+        forward,
         strike,
+        gap,
         vol_asset,
         expiry,
-        domestic_rate,
-        effective_div,
+        (-funding).exp(),
         is_call,
     )
 }
@@ -84,76 +112,38 @@ pub fn price_complex_chooser<T: Real>(s: &ComplexChooserSpec<T>) -> T {
             false,
         ));
     }
-    let call_tau = (s.call_expiry - tc).max_val(T::from_f64(1e-12));
-    let put_tau = (s.put_expiry - tc).max_val(T::from_f64(1e-12));
-    let sqrt_call_tau = call_tau.sqrt();
-    let sqrt_put_tau = put_tau.sqrt();
-    let df_q_call_tau = (-s.div_yield * call_tau).exp();
-    let df_q_put_tau = (-s.div_yield * put_tau).exp();
-    let drift = s.rate - s.div_yield + s.vol * s.vol * 0.5;
-    let sqrt_call_exp = s.call_expiry.sqrt();
-    let sqrt_put_exp = s.put_expiry.sqrt();
-    let residual_f64 = |x: f64| {
-        black_scholes_price(
-            x,
-            s.strike_call.val(),
-            s.vol.val(),
-            call_tau.val(),
-            s.rate.val(),
-            s.div_yield.val(),
-            true,
-        )
-        .val()
-            - black_scholes_price(
-                x,
-                s.strike_put.val(),
-                s.vol.val(),
-                put_tau.val(),
-                s.rate.val(),
-                s.div_yield.val(),
-                false,
-            )
-            .val()
-    };
-    let residual = |x: T| {
-        black_scholes_price(x, s.strike_call, s.vol, call_tau, s.rate, s.div_yield, true)
-            - black_scholes_price(x, s.strike_put, s.vol, put_tau, s.rate, s.div_yield, false)
-    };
-    // The discounted strike sum bounds the spot where the call overtakes the put.
-    let upper = (s.strike_call.val() * (-s.rate.val() * call_tau.val()).exp()
-        + s.strike_put.val() * (-s.rate.val() * put_tau.val()).exp())
-        / df_q_call_tau.val();
-    let Ok(fraction) = brent_solve(|w| residual_f64(w * upper), 0., 1., 1e-14, 200) else {
-        return T::from_f64(f64::NAN);
-    };
-    let root = fraction * upper;
-    let root_t = T::from_f64(root);
-    let d1c = ((root_t / s.strike_call).ln() + drift * call_tau) / (s.vol * sqrt_call_tau);
-    let d1p = ((root_t / s.strike_put).ln() + drift * put_tau) / (s.vol * sqrt_put_tau);
-    let fx = df_q_call_tau * d1c.norm_cdf() + df_q_put_tau * (-d1p).norm_cdf();
-    let fxx = df_q_call_tau.val() * d1c.val().norm_pdf()
-        / (root * s.vol.val() * sqrt_call_tau.val())
-        - df_q_put_tau.val() * d1p.val().norm_pdf() / (root * s.vol.val() * sqrt_put_tau.val());
-    let i_star = if fx.val().abs() > 1e-14 {
-        ift_lift_1d(root, residual, fx, fxx)
-    } else {
-        T::from_f64(root)
-    };
-    let st = s.vol * tc.sqrt();
-    let d1 = ((s.spot / i_star).ln() + drift * tc) / st;
-    let d2 = d1 - st;
-    let yc = ((s.spot / s.strike_call).ln() + drift * s.call_expiry) / (s.vol * sqrt_call_exp);
-    let yp = ((s.spot / s.strike_put).ln() + drift * s.put_expiry) / (s.vol * sqrt_put_exp);
-    let r1 = (tc / s.call_expiry).sqrt();
-    let r2 = (tc / s.put_expiry).sqrt();
-    s.spot * (-s.div_yield * s.call_expiry).exp() * bivariate_normal_cdf(d1, yc, r1)
-        - s.strike_call
-            * (-s.rate * s.call_expiry).exp()
-            * bivariate_normal_cdf(d2, yc - s.vol * sqrt_call_exp, r1)
-        - s.spot * (-s.div_yield * s.put_expiry).exp() * bivariate_normal_cdf(-d1, -yp, r2)
-        + s.strike_put
-            * (-s.rate * s.put_expiry).exp()
-            * bivariate_normal_cdf(-d2, -yp + s.vol * sqrt_put_exp, r2)
+    TapeScope::rollback_on_err(|| {
+        let branch = |is_call, strike, expiry: T| {
+            let rem = expiry - tc;
+            DecisionVanilla {
+                is_call,
+                forward: s.spot * ((s.rate - s.div_yield) * expiry).exp(),
+                strike,
+                discount: (-s.rate * rem).exp(),
+                stddev: if rem.val() == 0. {
+                    T::zero()
+                } else {
+                    s.vol * rem.sqrt()
+                },
+            }
+        };
+        let call = branch(true, s.strike_call, s.call_expiry);
+        let put = if s.call_expiry.same_value_and_risk(&s.put_expiry) {
+            DecisionVanilla {
+                is_call: false,
+                strike: s.strike_put,
+                ..call
+            }
+        } else {
+            branch(false, s.strike_put, s.put_expiry)
+        };
+        let law = EquityDecisionLaw::Chooser { call, put };
+        let mark = law.expectation(s.vol * tc.sqrt())?.value * (-s.rate * tc).exp();
+        mark.all_lanes_finite()
+            .then_some(mark)
+            .ok_or(EquityDecisionError::Numerical)
+    })
+    .unwrap_or_else(|_| T::from_f64(f64::NAN))
 }
 
 /// Convenience alias accepting an instrument option type.
@@ -208,33 +198,15 @@ pub struct RubinsteinChooserOptionReport<T: Real = f64> {
 pub fn evaluate_rubinstein_simple_chooser_option<T: Real>(
     spec: &RubinsteinChooserOptionSpec<T>,
 ) -> RubinsteinChooserOptionReport<T> {
-    let s = spec.spot_price.max_val(T::from_f64(1e-4));
-    let k = spec.strike_price.max_val(T::from_f64(1e-4));
+    let s = spec.spot_price;
+    let k = spec.strike_price;
     let r = spec.risk_free_rate;
     let q = spec.dividend_yield;
-    let v = spec.volatility.max_val(T::from_f64(1e-4));
-    let tc = spec.choice_date_tc.max_val(T::from_f64(0.01));
-    let t = spec.final_maturity_t.max_val(tc + T::from_f64(0.01));
-
-    // Standard Black-Scholes call and put for maturity T:
-    let std_t = v * t.sqrt();
-    let ln_s_k = (s / k).ln();
-    let d1 = (ln_s_k + (r - q + T::from_f64(0.5) * v * v) * t) / std_t;
-    let d2 = d1 - std_t;
-    let df_q_t = (-q * t).exp();
-    let df_r_t = (-r * t).exp();
-    let s_df_q = s * df_q_t;
-    let k_df_r = k * df_r_t;
-    let call_t = s_df_q * norm_cdf(d1) - k_df_r * norm_cdf(d2);
-    let put_t = k_df_r * norm_cdf(-d2) - s_df_q * norm_cdf(-d1);
-
-    // By Rubinstein (1991) put-call parity at choice date T_c:
-    // max(C(S_Tc, K, T-Tc), P(S_Tc, K, T-Tc)) = C(S_Tc, K, T-Tc) + e^{-q(T-Tc)} max(0, K e^{-(r-q)(T-Tc)} - S_Tc)
-    let std_tc = v * tc.sqrt();
-    let y1 = (ln_s_k + (r - q) * t + T::from_f64(0.5) * v * v * tc) / std_tc;
-    let y2 = y1 - std_tc;
-    let put_tc = k_df_r * norm_cdf(-y2) - s_df_q * norm_cdf(-y1);
-
+    let v = spec.volatility;
+    let t = spec.final_maturity_t;
+    let call_t = black_scholes_price(s, k, v, t, r, q, true);
+    let put_t = black_scholes_price(s, k, v, t, r, q, false);
+    let put_tc = chooser_put(s, k, r, q, v, t, spec.choice_date_tc);
     let chooser = call_t + put_tc;
     let straddle = call_t + put_t;
     let max_cp = if call_t > put_t { call_t } else { put_t };

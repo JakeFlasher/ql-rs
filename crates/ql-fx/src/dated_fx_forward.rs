@@ -1,16 +1,17 @@
 //! Dated FX outright forwards, two-leg FX swaps with spot-settlement entitlement,
 //! and piecewise log-linear FX swap curve bootstrap helpers with exact 1st- and
-//! 2nd-order (`Dual` / `Dual2`) IFT sensitivities.
+//! 2nd-order (`Dual` / `Dual2`) sensitivities.
 
-use crate::{Currency, CurrencyError, Money, XccyLeg};
-use ql_ad::{Dual, Dual2, Real, TapeScope, try_ift_lift_1d};
+use crate::dated_xccy::net_principal;
+use crate::{Currency, CurrencyError, Money, XccyLeg, fx_forward_rate, fx_swap_points};
+use ql_ad::{Real, TapeScope};
 use ql_curves::{
     BootstrapError, CashflowDiscount, CurveError, DatedCashflowError, DiscountCurve,
-    DiscountCurveSlice, FrozenDiscount, SingleCurveHelper, SingleCurveJet2Evaluator,
-    SwapValuationDates, YieldTermStructure, bootstrap_piecewise_curve_helpers,
+    DiscountCurveSlice, FrozenDiscount, SingleCurveHelper, SwapValuationDates, YieldTermStructure,
+    bootstrap_piecewise_curve_helpers, curve_time,
 };
 use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Period, TimeError};
-use std::{any::Any, sync::Arc};
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Errors produced by [`DatedFxForward`], [`DatedFxSwapHelper`], and [`bootstrap_dated_fx_swap_curve`].
@@ -76,6 +77,8 @@ pub struct DatedFxForward<T: Real = f64> {
     maturity_date: Date,
     pay_source_currency: bool,
     near_leg: Option<DatedFxSwapNearLeg<T>>,
+    // The nominal ratio can round away both the spread and its quote risk.
+    quoted_points: Option<T>,
 }
 
 impl<T: Real> DatedFxForward<T> {
@@ -112,6 +115,7 @@ impl<T: Real> DatedFxForward<T> {
             maturity_date,
             pay_source_currency,
             near_leg: None,
+            quoted_points: None,
         })
     }
 
@@ -180,7 +184,7 @@ impl<T: Real> DatedFxForward<T> {
                 source_nominal,
                 target_nominal: source_nominal * near_rate,
             };
-            Self::fx_swap_from_nominals(
+            let mut out = Self::fx_swap_from_nominals(
                 near,
                 source_nominal,
                 source_currency,
@@ -188,7 +192,17 @@ impl<T: Real> DatedFxForward<T> {
                 target_currency,
                 maturity_date,
                 pay_source_currency_at_maturity,
-            )
+            )?;
+            let n = source_nominal.val();
+            let recovered = out.target_nominal.val() / n - near.target_nominal.val() / n;
+            if recovered != fwd_points.val()
+                || [source_nominal, near_rate, fwd_points]
+                    .iter()
+                    .any(Real::has_nonzero_derivative_lanes)
+            {
+                out.quoted_points = Some(fwd_points);
+            }
+            Ok(out)
         })
     }
 
@@ -269,12 +283,15 @@ impl<T: Real> DatedFxForward<T> {
         self.target_nominal / self.source_nominal
     }
 
-    /// Contracted swap forward points (`far_rate - near_rate`) when a near leg is present.
+    /// Contracted swap points, taken directly from the quote for [`Self::fx_swap`].
+    /// For explicit nominals these equal the far rate less the near rate.
     #[inline]
     pub fn contracted_forward_points(&self) -> Option<T> {
-        self.near_leg
-            .as_ref()
-            .map(|near| self.contracted_forward_rate() - near.target_nominal / near.source_nominal)
+        self.quoted_points.or_else(|| {
+            self.near_leg.map(|near| {
+                self.contracted_forward_rate() - near.target_nominal / near.source_nominal
+            })
+        })
     }
 
     /// Whether the far maturity leg is no longer entitled under `dates`.
@@ -325,8 +342,8 @@ impl<T: Real> DatedFxForward<T> {
             )?;
 
             let fx_npv = market.forward_fx(dates.npv_date)?;
-            let fair_forward_rate = market.forward_fx(self.maturity_date)?;
-            let fair_forward_points = fair_forward_rate - market.spot_fx;
+            let (fair_forward_rate, fair_forward_points) =
+                market.forward_and_points(self.maturity_date)?;
 
             let near_leg_entitled = self
                 .near_leg
@@ -341,41 +358,88 @@ impl<T: Real> DatedFxForward<T> {
                 _ => fair_forward_points,
             };
 
-            let mut source_leg_pv = T::zero();
-            let mut target_leg_pv = T::zero();
-            let pay_sign = if self.pay_source_currency { 1.0 } else { -1.0 };
-            let mut apply_leg = |date: Date,
-                                 src_nom: T,
-                                 tgt_nom: T,
-                                 sign: f64|
-             -> Result<(), DatedFxForwardError> {
-                source_leg_pv += src_nom * base_disc.at(date)? * sign;
-                target_leg_pv -= tgt_nom * quote_disc.at(date)? * sign;
-                Ok(())
+            let pay_sign = if self.pay_source_currency { 1. } else { -1. };
+            let (near_source, near_target) =
+                if let Some(near) = self.near_leg.filter(|_| near_leg_entitled) {
+                    let t = near.settlement_date;
+                    (
+                        Some((t, near.source_nominal, base_disc.at(t)?)),
+                        Some((t, near.target_nominal, quote_disc.at(t)?)),
+                    )
+                } else {
+                    (None, None)
+                };
+            let (far_source, far_target) = if far_leg_entitled {
+                let t = self.maturity_date;
+                (
+                    Some((t, self.source_nominal, base_disc.at(t)?)),
+                    Some((t, self.target_nominal, quote_disc.at(t)?)),
+                )
+            } else {
+                (None, None)
             };
-
-            if let Some(near) = &self.near_leg
-                && near_leg_entitled
+            let source_leg_pv = net_principal(
+                market.base_discount,
+                market.base_discount_clock,
+                near_source,
+                far_source,
+            ) * (-pay_sign);
+            let quote_net =
+                |a, b| net_principal(market.quote_discount, market.quote_discount_clock, a, b);
+            // Net the two principals at the same rate and add the quoted
+            // points as their own cashflow when the outright loses precision.
+            let (far_target, held_points) = match (self.near_leg, self.quoted_points, far_target) {
+                (Some(near), Some(points), Some((t, _, p)))
+                    if points.val().abs() * self.source_nominal.val()
+                        <= 0.5 * near.target_nominal.val() =>
+                {
+                    (Some((t, near.target_nominal, p)), points)
+                }
+                _ => (far_target, T::zero()),
+            };
+            let target_leg_pv = (quote_net(near_target, far_target)
+                + far_target
+                    .map_or_else(T::zero, |(_, _, p)| self.source_nominal * held_points * p))
+                * pay_sign;
+            // Discount each excess over spot before including its forward
+            // points. This preserves a PV smaller than an ulp of principal.
+            let (npv_target_currency, npv_source_currency) = if let Some((t, amount, p)) =
+                far_target
+                && fair_forward_points.val().abs() <= 0.5 * market.spot_fx.val()
+                && fair_swap_points.val().abs() <= 0.5 * market.spot_fx.val()
+                && (self.source_nominal.val() * market.spot_fx.val()).is_finite()
+                && near_source.is_none_or(|(_, b, _)| (b.val() * market.spot_fx.val()).is_finite())
             {
-                apply_leg(
-                    near.settlement_date,
-                    near.source_nominal,
-                    near.target_nominal,
-                    pay_sign,
-                )?;
-            }
-
-            if far_leg_entitled {
-                apply_leg(
-                    self.maturity_date,
-                    self.source_nominal,
-                    self.target_nominal,
-                    -pay_sign,
-                )?;
-            }
-
-            let npv_source_currency = source_leg_pv + target_leg_pv / fx_npv;
-            let npv_target_currency = source_leg_pv * fx_npv + target_leg_pv;
+                let near_margin = near_target
+                    .zip(near_source)
+                    .map(|((date, q, d), (_, b, _))| (date, q - b * market.spot_fx, d));
+                let margin = quote_net(
+                    near_margin,
+                    Some((t, amount - self.source_nominal * market.spot_fx, p)),
+                );
+                // F(far) / F(near) = 1 + fair_swap_points / spot.
+                let near_carry = near_target.zip(near_source).map_or_else(
+                    T::zero,
+                    |((date, _, d), (_, b, _))| {
+                        if date == market.spot_date {
+                            return T::zero();
+                        }
+                        let pts = (fair_forward_points - fair_swap_points)
+                            / (T::one() + fair_swap_points / market.spot_fx);
+                        b * pts * d
+                    },
+                );
+                let marked = (margin
+                    + near_carry
+                    + self.source_nominal * (held_points - fair_forward_points) * p)
+                    * pay_sign;
+                (marked, marked / fx_npv)
+            } else {
+                (
+                    source_leg_pv * fx_npv + target_leg_pv,
+                    source_leg_pv + target_leg_pv / fx_npv,
+                )
+            };
             let npv = if reporting_currency == self.source_currency {
                 npv_source_currency
             } else {
@@ -440,6 +504,49 @@ pub struct DatedFxForwardMarket<'a, T: Real = f64> {
     pub spot_date: Date,
 }
 
+// Keep the quoted rates separate until the common funding carry has
+// cancelled. Distinct curve nodes retain their observed discount levels.
+pub(crate) fn flat_span<T: Real>(
+    curve: &(impl YieldTermStructure<T> + ?Sized),
+    clock: &DayCounter,
+    start: Date,
+    end: Date,
+) -> Option<(T, f64)> {
+    let rate = curve.flat_zero_rate()?;
+    let span = if clock.is_linear_in_days() {
+        clock.year_fraction(start, end, None, None)
+    } else {
+        let time = |d| curve_time(clock, curve.reference_date(), d);
+        time(end) - time(start)
+    };
+    Some((rate, span))
+}
+
+pub(crate) fn flat_carry<T: Real>(
+    quote_span: Option<(T, f64)>,
+    base_span: Option<(T, f64)>,
+) -> Option<T> {
+    let (rq, tq) = quote_span?;
+    let (rb, tb) = base_span?;
+    Some((rq - rb) * tb + rq * (tq - tb))
+}
+
+fn dated_points<T: Real>(
+    spot: T,
+    quote: T,
+    base: T,
+    quote_span: Option<(T, f64)>,
+    base_span: Option<(T, f64)>,
+) -> T {
+    if (quote.val() - base.val()).abs() <= 0.5 * quote.val()
+        && let Some(carry) = flat_carry(quote_span, base_span)
+    {
+        spot * carry.exp_m1()
+    } else {
+        fx_swap_points(spot, quote, base)
+    }
+}
+
 impl<T: Real> DatedFxForwardMarket<'_, T> {
     fn origin_date(&self) -> Result<Date, DatedFxForwardError> {
         if !self.spot_fx.all_lanes_finite() || self.spot_fx.val() <= 0.0 {
@@ -467,34 +574,56 @@ impl<T: Real> DatedFxForwardMarket<'_, T> {
         Ok(origin)
     }
 
-    fn discount_ratio(&self, start: Date, end: Date) -> Result<T, DatedFxForwardError> {
+    fn discounts(&self, start: Date, end: Date) -> Result<(T, T), DatedFxForwardError> {
         let d_base =
             CashflowDiscount::new(self.base_discount, self.base_discount_clock, start)?.at(end)?;
         let d_quote = CashflowDiscount::new(self.quote_discount, self.quote_discount_clock, start)?
             .at(end)?;
-        Ok(d_base / d_quote)
+        Ok((d_quote, d_base))
+    }
+
+    fn forward_discounts(&self, date: Date) -> Result<(T, T), DatedFxForwardError> {
+        if date < self.origin_date()? {
+            return Err(DatedFxForwardError::InvalidMarket(
+                "forward_fx date must not precede discount curve reference dates",
+            ));
+        }
+        if date == self.spot_date {
+            Ok((T::one(), T::one()))
+        } else {
+            self.discounts(self.spot_date, date)
+        }
+    }
+
+    fn points(&self, start: Date, end: Date, q: T, b: T) -> Result<T, DatedFxForwardError> {
+        ensure_finite(dated_points(
+            self.spot_fx,
+            q,
+            b,
+            flat_span(self.quote_discount, self.quote_discount_clock, start, end),
+            flat_span(self.base_discount, self.base_discount_clock, start, end),
+        ))
+    }
+
+    fn forward_and_points(&self, date: Date) -> Result<(T, T), DatedFxForwardError> {
+        let (q, b) = self.forward_discounts(date)?;
+        let forward = positive_real(fx_forward_rate(self.spot_fx, q, b))?;
+        let points = self.points(self.spot_date, date, q, b)?;
+        Ok((forward, points))
     }
 
     /// Covered-interest-parity outright forward FX rate for delivery on `date`:
     /// `F(d) = S(t_spot) * (D_base(d) / D_base(t_spot)) / (D_quote(d) / D_quote(t_spot))`.
     pub fn forward_fx(&self, date: Date) -> Result<T, DatedFxForwardError> {
         TapeScope::rollback_on_err(|| {
-            let origin = self.origin_date()?;
-            if date < origin {
-                return Err(DatedFxForwardError::InvalidMarket(
-                    "forward_fx date must not precede discount curve reference dates",
-                ));
-            }
-            if date == self.spot_date {
-                return Ok(self.spot_fx);
-            }
-            positive_real(self.spot_fx * self.discount_ratio(self.spot_date, date)?)
+            let (q, b) = self.forward_discounts(date)?;
+            positive_real(fx_forward_rate(self.spot_fx, q, b))
         })
     }
 
     /// Fair FX forward points relative to `spot_date` (`F(maturity_date) - S(spot_date)`).
     pub fn forward_points(&self, maturity_date: Date) -> Result<T, DatedFxForwardError> {
-        TapeScope::rollback_on_err(|| ensure_finite(self.forward_fx(maturity_date)? - self.spot_fx))
+        TapeScope::rollback_on_err(|| Ok(self.forward_and_points(maturity_date)?.1))
     }
 
     /// Fair FX swap points across `[start_date, maturity_date]` (matching C++ QuantLib
@@ -512,9 +641,8 @@ impl<T: Real> DatedFxForwardMarket<'_, T> {
                     "swap_points requires origin <= start_date < maturity_date",
                 ));
             }
-            ensure_finite(
-                self.spot_fx * (self.discount_ratio(start_date, maturity_date)? - T::one()),
-            )
+            let (q, b) = self.discounts(start_date, maturity_date)?;
+            self.points(start_date, maturity_date, q, b)
         })
     }
 }
@@ -780,11 +908,8 @@ impl DatedFxSwapHelper {
                 "start_date precedes collateral_curve reference_date",
             ));
         }
-        if !spot_fx.is_finite()
-            || spot_fx <= 0.0
-            || !fwd_points.is_finite()
-            || spot_fx + fwd_points <= 0.0
-        {
+        let outright = spot_fx + fwd_points;
+        if !spot_fx.is_finite() || spot_fx <= 0.0 || !outright.is_finite() || outright <= 0.0 {
             return Err(DatedFxForwardError::InvalidMarket(
                 "spot_fx and outright forward (spot_fx + fwd_points) must be finite and strictly positive",
             ));
@@ -911,14 +1036,30 @@ impl DatedFxSwapHelper {
                     .at(self.maturity_date)?;
             let trial_inv: T = CashflowDiscount::new(trial, &self.trial_clock, self.start_date)?
                 .at(self.maturity_date)?;
-            // Note: coll_inv = D_coll(maturity) / D_coll(start) = 1 / collRatio,
-            //       trial_inv = D_trial(maturity) / D_trial(start) = 1 / ratio.
-            let ratio_over_coll = match self.collateral_leg {
-                XccyLeg::Base => coll_inv / trial_inv,
-                XccyLeg::Quote => trial_inv / coll_inv,
+            let collateral = flat_span(
+                self.collateral_curve.as_ref(),
+                &self.collateral_clock,
+                self.start_date,
+                self.maturity_date,
+            )
+            .map(|(r, t)| (T::from_f64(r), t));
+            let projection = flat_span(
+                trial,
+                &self.trial_clock,
+                self.start_date,
+                self.maturity_date,
+            );
+            let (quote, base, q_span, b_span) = match self.collateral_leg {
+                XccyLeg::Base => (trial_inv, coll_inv, projection, collateral),
+                XccyLeg::Quote => (coll_inv, trial_inv, collateral, projection),
             };
-            let implied: T = T::from_f64(self.spot_fx) * (ratio_over_coll - T::one());
-            ensure_finite(implied)
+            ensure_finite(dated_points(
+                T::from_f64(self.spot_fx),
+                quote,
+                base,
+                q_span,
+                b_span,
+            ))
         })
     }
 
@@ -932,94 +1073,11 @@ impl DatedFxSwapHelper {
     }
 }
 
-impl SingleCurveHelper for DatedFxSwapHelper {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn pillar_time(&self, reference_date: Date) -> f64 {
-        self.trial_clock
-            .year_fraction(reference_date, self.maturity_date, None, None)
-    }
-
-    fn quote_value(&self) -> f64 {
-        self.fwd_points
-    }
-
-    fn residual_curve(&self, curve: &DiscountCurve<f64>) -> f64 {
-        self.residual(curve).unwrap_or(f64::NAN)
-    }
-
-    fn residual_curve_dual(&self, curve: &DiscountCurve<Dual<1>>) -> Dual<1> {
-        self.residual(curve)
-            .unwrap_or_else(|_| Dual::from_value(f64::NAN))
-    }
-
-    fn residual_curve_jet2(
-        &self,
-        curve: &DiscountCurve<Dual2<2>>,
-        quote: Dual2<2>,
-    ) -> Option<Dual2<2>> {
-        let out = match self.implied_quote(curve) {
-            Ok(imp) => {
-                let diff = imp - quote;
-                if diff.all_lanes_finite() {
-                    diff
-                } else {
-                    Dual2::from_value(f64::NAN)
-                }
-            }
-            Err(_) => Dual2::from_value(f64::NAN),
-        };
-        Some(out)
-    }
-
-    fn boxed_jet2_evaluator(&self) -> Option<SingleCurveJet2Evaluator> {
-        let this = self.clone();
-        Some(Arc::new(move |curve, quote| {
-            <Self as SingleCurveHelper>::residual_curve_jet2(&this, curve, quote)
-                .unwrap_or_else(|| Dual2::from_value(f64::NAN))
-        }))
-    }
-
-    fn residual_yts(&self, curve: &dyn YieldTermStructure<f64>) -> Option<f64> {
-        Some(self.residual(&curve).unwrap_or(f64::NAN))
-    }
-
-    fn residual_yts_dual(&self, curve: &dyn YieldTermStructure<Dual<1>>) -> Option<Dual<1>> {
-        Some(
-            self.residual(&curve)
-                .unwrap_or_else(|_| Dual::from_value(f64::NAN)),
-        )
-    }
-
-    fn residual_yts_jet2(
-        &self,
-        curve: &dyn YieldTermStructure<Dual2<2>>,
-        quote: Dual2<2>,
-    ) -> Option<Dual2<2>> {
-        let out = match self.implied_quote(&curve) {
-            Ok(imp) => {
-                let diff = imp - quote;
-                if diff.all_lanes_finite() {
-                    diff
-                } else {
-                    Dual2::from_value(f64::NAN)
-                }
-            }
-            Err(_) => Dual2::from_value(f64::NAN),
-        };
-        Some(out)
-    }
-
-    fn boxed_yts_jet2_evaluator(&self) -> Option<ql_curves::SingleCurveYtsJet2Evaluator> {
-        let this = self.clone();
-        Some(Arc::new(move |curve, quote| {
-            <Self as SingleCurveHelper>::residual_yts_jet2(&this, curve, quote)
-                .unwrap_or_else(|| Dual2::from_value(f64::NAN))
-        }))
-    }
-}
+ql_curves::impl_single_curve_helper!(DatedFxSwapHelper, |h| (
+    &h.trial_clock,
+    h.maturity_date,
+    h.fwd_points
+));
 
 /// Bootstrap a slice of [`DatedFxSwapHelper`]s via `ql_curves::bootstrap_piecewise_curve_helpers`.
 pub fn bootstrap_dated_fx_swap_helpers(
@@ -1056,7 +1114,7 @@ pub struct FxSwapBootstrapSpec<'a, T: Real = f64> {
 
 /// Bootstrap piecewise log-linear discount factors of the unknown currency funding curve from
 /// a known collateral/base curve, `spot_fx` on `spot_date`, and [`DatedFxSwapQuote`]s
-/// (`F = S + fwd_points`), propagating exact 1st- and 2nd-order (`Dual` / `Dual2`) IFT sensitivities
+/// (`F = S + fwd_points`), propagating exact 1st- and 2nd-order (`Dual` / `Dual2`) sensitivities
 /// with respect to `spot_fx`, `fwd_points`, and `collateral_curve` discount rates.
 pub fn bootstrap_dated_fx_swap_curve<T: Real>(
     spec: &FxSwapBootstrapSpec<'_, T>,
@@ -1080,13 +1138,10 @@ pub fn bootstrap_dated_fx_swap_curve<T: Real>(
                 "spot_date must not precede reference_date or collateral_curve reference_date",
             ));
         }
-        // Validate collateral curve at spot_date.
-        let _ = curve_df(spec.collateral_curve, spec.collateral_clock, spec.spot_date)?;
-
-        let n = quotes.len();
-        let mut times = Vec::with_capacity(n);
-        let mut start_times = Vec::with_capacity(n);
-        let mut coll_ratios = Vec::with_capacity(n);
+        let collateral_df = |d| curve_df(spec.collateral_curve, spec.collateral_clock, d);
+        let spot_df = collateral_df(spec.spot_date)?;
+        let mut times = Vec::with_capacity(quotes.len());
+        let mut pillars: Vec<T> = Vec::with_capacity(quotes.len());
 
         for (idx, q) in quotes.iter().enumerate() {
             let start_date = q.start_date.unwrap_or(spec.spot_date);
@@ -1119,12 +1174,8 @@ pub fn bootstrap_dated_fx_swap_curve<T: Real>(
                     "implied outright forward rate (spot_fx + fwd_points) must be strictly positive",
                 ));
             }
-            let t_start =
-                spec.target_clock
-                    .year_fraction(spec.reference_date, start_date, None, None);
-            let t_end = spec
-                .target_clock
-                .year_fraction(spec.reference_date, end_date, None, None);
+            let t_start = curve_time(spec.target_clock, spec.reference_date, start_date);
+            let t_end = curve_time(spec.target_clock, spec.reference_date, end_date);
             if !t_start.is_finite()
                 || !t_end.is_finite()
                 || t_start < 0.0
@@ -1141,201 +1192,59 @@ pub fn bootstrap_dated_fx_swap_curve<T: Real>(
                 ));
             }
 
-            let c_start = curve_df(spec.collateral_curve, spec.collateral_clock, start_date)?;
-            let c_end = curve_df(spec.collateral_curve, spec.collateral_clock, end_date)?;
-            let coll_ratio = positive_real(c_start / c_end)?;
-
-            start_times.push(t_start);
-            times.push(t_end);
-            coll_ratios.push(coll_ratio);
-        }
-
-        let spot_0 = spec.spot_fx.val();
-        let mut pillars_f64: Vec<f64> = Vec::with_capacity(n);
-        let mut pillars_t: Vec<T> = Vec::with_capacity(n);
-
-        for k in 0..n {
-            let t_start = start_times[k];
-            let t_k = times[k];
-            let pts_k = quotes[k].fwd_points;
-            let pts_0 = pts_k.val();
-            let fwd_0 = spot_0 + pts_0;
-            let coll_ratio_k = coll_ratios[k];
-            let coll_ratio_0 = coll_ratio_k.val();
-
-            // Time-interpolation exponent alpha_k in trial_ratio(d_k) = A_k * d_k^(-alpha_k), alpha_k in (0, 1].
-            let (alpha_k, log_a0) = if t_start <= 0.0 {
-                (1.0, 0.0)
-            } else if k == 0 {
-                let w = t_start / t_k;
-                (1.0 - w, 0.0)
-            } else if t_start <= times[k - 1] {
-                let d_start_0 =
-                    DiscountCurveSlice::new(spec.reference_date, &times[..k], &pillars_f64[..k])
-                        .discount_factor(t_start);
-                (1.0, d_start_0.ln())
+            let c_start = if start_date == spec.spot_date {
+                spot_df
             } else {
-                let w = (t_start - times[k - 1]) / (t_k - times[k - 1]);
-                let alpha = 1.0 - w;
-                (alpha, alpha * pillars_f64[k - 1].ln())
+                collateral_df(start_date)?
             };
-
-            let target_trial_ratio = match spec.collateral_leg {
-                XccyLeg::Base => coll_ratio_0 * (fwd_0 / spot_0),
-                XccyLeg::Quote => coll_ratio_0 * (spot_0 / fwd_0),
+            let c_end = collateral_df(end_date)?;
+            // Covered interest parity fixes log(D_end / D_start) directly.
+            // Use the points even when adding them to spot rounds back to spot.
+            let log_forward = if q.fwd_points.val().abs() <= 0.5 * spec.spot_fx.val() {
+                (q.fwd_points / spec.spot_fx).ln_1p()
+            } else {
+                outright.ln() - spec.spot_fx.ln()
             };
-            let u_guess = (log_a0 - target_trial_ratio.ln()) / alpha_k;
-            if !u_guess.is_finite() {
-                return Err(DatedFxForwardError::Bootstrap(
-                    "non-finite initial log-discount guess".into(),
-                ));
-            }
-
-            let mut trial_f64 = pillars_f64.clone();
-            trial_f64.push(1.0);
-            let primal_res_log = |u: f64| -> f64 {
-                let d = u.exp();
-                if !d.is_finite() || d <= 0.0 {
-                    return f64::NAN;
-                }
-                trial_f64[k] = d;
-                let d_start =
-                    DiscountCurveSlice::new(spec.reference_date, &times[..=k], &trial_f64[..=k])
-                        .discount_factor(t_start);
-                let trial_ratio = d_start / d;
-                fx_swap_points_residual(
-                    spot_0,
-                    trial_ratio,
-                    coll_ratio_0,
-                    pts_0,
-                    spec.collateral_leg,
+            let coll_time = |date| {
+                curve_time(
+                    spec.collateral_clock,
+                    spec.collateral_curve.reference_date(),
+                    date,
                 )
             };
+            let log_collateral = -ql_curves::log_discount_ratio(
+                spec.collateral_curve,
+                coll_time(start_date),
+                c_start,
+                coll_time(end_date),
+                c_end,
+            );
+            let log_ratio = match spec.collateral_leg {
+                XccyLeg::Base => log_collateral - log_forward,
+                XccyLeg::Quote => log_collateral + log_forward,
+            };
 
-            let u_star = solve_log_pillar(u_guess, primal_res_log, fwd_0)?;
-            let d_star = u_star.exp();
-            if !d_star.is_finite() || d_star <= 0.0 {
+            // If start is beyond the last pillar, the forward interval covers
+            // only a fraction of the new log-linear segment.
+            let previous = times.last().copied().unwrap_or(0.);
+            let (anchor, scale) = if t_start >= previous {
+                let left = pillars.last().copied().unwrap_or_else(T::one);
+                (left, (t_end - previous) / (t_end - t_start))
+            } else {
+                let known = DiscountCurveSlice::new(spec.reference_date, &times, &pillars);
+                (known.discount_factor(t_start), 1.)
+            };
+            let discount = (anchor.ln() + log_ratio * scale).exp();
+            if !discount.val().is_finite() || discount.val() <= 0. {
                 return Err(DatedFxForwardError::Bootstrap(
                     "calibrated pillar discount factor out of representable positive range".into(),
                 ));
             }
-
-            // Evaluate slope f_x in `T` (retaining mixed parameter partials f_{xy}) and curvature f_xx in `f64`
-            // at d_star, then perform a single-evaluation 2nd-order IFT lift via `try_ift_lift_1d`.
-            let mut trial_nodes_at_star = pillars_t.clone();
-            let d_star_t = T::from_f64(d_star);
-            trial_nodes_at_star.push(d_star_t);
-            let d_start_at_star = DiscountCurveSlice::new(
-                spec.reference_date,
-                &times[..=k],
-                &trial_nodes_at_star[..=k],
-            )
-            .discount_factor(t_start);
-            let trial_ratio_at_star = d_start_at_star / d_star_t;
-
-            let (f_x, f_xx) = match spec.collateral_leg {
-                XccyLeg::Base => {
-                    let term = spec.spot_fx * (trial_ratio_at_star / coll_ratio_k);
-                    let fx = -T::from_f64(alpha_k / d_star) * term;
-                    let fxx = alpha_k * (alpha_k + 1.0) * term.val() / (d_star * d_star);
-                    (fx, fxx)
-                }
-                XccyLeg::Quote => {
-                    let term = spec.spot_fx * (coll_ratio_k / trial_ratio_at_star);
-                    let fx = T::from_f64(alpha_k / d_star) * term;
-                    let fxx = alpha_k * (alpha_k - 1.0) * term.val() / (d_star * d_star);
-                    (fx, fxx)
-                }
-            };
-
-            let prior_pillars = &pillars_t;
-            let times_prefix = &times[..=k];
-            let d_lifted = try_ift_lift_1d(
-                d_star,
-                |d_var| {
-                    let mut nodes = Vec::with_capacity(k + 1);
-                    nodes.extend_from_slice(prior_pillars);
-                    nodes.push(d_var);
-                    let d_start =
-                        DiscountCurveSlice::new(spec.reference_date, times_prefix, &nodes)
-                            .discount_factor(t_start);
-                    fx_swap_points_residual(
-                        spec.spot_fx,
-                        d_start / d_var,
-                        coll_ratio_k,
-                        pts_k,
-                        spec.collateral_leg,
-                    )
-                },
-                f_x,
-                f_xx,
-            )
-            .map_err(|e| DatedFxForwardError::Bootstrap(e.to_string()))?;
-
-            if !d_lifted.all_lanes_finite() || d_lifted.val() <= 0.0 {
-                return Err(DatedFxForwardError::InvalidValue);
-            }
-
-            pillars_f64.push(d_lifted.val());
-            pillars_t.push(d_lifted);
+            times.push(t_end);
+            pillars.push(positive_real(discount)?);
         }
-
-        Ok(DiscountCurve::try_new(
-            spec.reference_date,
-            times,
-            pillars_t,
-        )?)
+        Ok(DiscountCurve::try_new(spec.reference_date, times, pillars)?)
     })
-}
-
-fn solve_log_pillar(
-    u_guess: f64,
-    mut f: impl FnMut(f64) -> f64,
-    scale_hint: f64,
-) -> Result<f64, DatedFxForwardError> {
-    let f_guess = f(u_guess);
-    let scale = scale_hint.abs().max(1.0);
-    if f_guess.is_finite() && f_guess.abs() <= 4.0 * f64::EPSILON * scale {
-        return Ok(u_guess);
-    }
-    let min_u = -700.0_f64;
-    let max_u = 700.0_f64;
-    let mut width = 1e-4_f64;
-    let mut bracket = None;
-    for _ in 0..28 {
-        let lo = (u_guess - width).max(min_u);
-        let hi = (u_guess + width).min(max_u);
-        let flo = f(lo);
-        let fhi = f(hi);
-        if flo == 0.0 {
-            return Ok(lo);
-        }
-        if fhi == 0.0 {
-            return Ok(hi);
-        }
-        if flo.is_finite() && fhi.is_finite() && flo.is_sign_positive() != fhi.is_sign_positive() {
-            bracket = Some((lo, hi));
-            break;
-        }
-        width *= 2.0;
-        if lo == min_u && hi == max_u {
-            break;
-        }
-    }
-    let Some((lo, hi)) = bracket else {
-        return Err(DatedFxForwardError::Bootstrap(
-            "failed to bracket positive FX swap discount factor".into(),
-        ));
-    };
-    let root = ql_math::brent_solve(&mut f, lo, hi, 2e-15, 256)
-        .map_err(|e| DatedFxForwardError::Bootstrap(e.to_string()))?;
-    let res = f(root);
-    if !res.is_finite() || res.abs() > 1e-10 * scale {
-        return Err(DatedFxForwardError::Bootstrap(
-            "FX swap bootstrap residual exceeds tolerance".into(),
-        ));
-    }
-    Ok(root)
 }
 
 fn curve_df<T: Real>(
@@ -1348,28 +1257,13 @@ fn curve_df<T: Real>(
             "date precedes curve reference_date",
         ));
     }
-    let t = clock.year_fraction(curve.reference_date(), date, None, None);
+    let t = curve_time(clock, curve.reference_date(), date);
     if !t.is_finite() || t < 0.0 {
         return Err(DatedFxForwardError::InvalidMarket(
             "invalid curve year fraction",
         ));
     }
     positive_real(curve.discount_factor(t))
-}
-
-#[inline]
-fn fx_swap_points_residual<T: Real>(
-    spot: T,
-    trial_ratio: T,
-    coll_ratio: T,
-    fwd_points: T,
-    collateral_leg: XccyLeg,
-) -> T {
-    let ratio_over_coll = match collateral_leg {
-        XccyLeg::Base => trial_ratio / coll_ratio,
-        XccyLeg::Quote => coll_ratio / trial_ratio,
-    };
-    spot * (ratio_over_coll - T::one()) - fwd_points
 }
 
 #[inline]

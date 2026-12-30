@@ -1638,6 +1638,25 @@ fn w15_trust_distribution_requires_registered_beneficiary_and_conserves_cash() {
         .beneficiary_claim_ids
         .insert("trust-debt".into());
     trust_payment(&beneficiary_claim, "trust-debt").unwrap();
+
+    // A real claim can have the same ID as the cash-return entry.
+    let id = "trust-return:lot-1";
+    game.initial.claims = beneficiary_claim.initial.claims;
+    game.initial.claims[0].claim_id = id.into();
+    game.initial.trust_lots[0].beneficiary_claim_ids = BTreeSet::from([id.into()]);
+    game.nodes[1].stages.push(stage(
+        "administrator",
+        "rank",
+        W15K3bActionV15::PayRank {
+            claim_id: id.into(),
+            fen: 10,
+        },
+    ));
+    let paid = solve_w15_k3b_game_v15(&game).unwrap();
+    assert_eq!(
+        paid.values_fen[&actor("beneficiary")],
+        values[&actor("beneficiary")]
+    );
 }
 
 #[test]
@@ -2229,6 +2248,311 @@ mod v14_receipt_roundtrip {
     }
 }
 
+fn secured_claim(id: &str, cap: u128, received: u128) -> W15K3bClaimV15 {
+    let mut row = ordinary_claim(id, id, 100);
+    row.priority = W15K3bPriorityV15::Secured;
+    row.collateral_fen = ExactRatio::integer(cap);
+    row.security_receipts_fen = ExactRatio::integer(received);
+    row.estate_receipts_fen = ExactRatio::integer(received);
+    row.cash_satisfied_fen = ExactRatio::integer(received);
+    row.remaining_fen = ExactRatio::integer(100 - received);
+    row
+}
+
+fn ranked_estate(claims: Vec<W15K3bClaimV15>, cash: u128) -> W15K3bConfigV15 {
+    registered_config(W15K3bStateV15 {
+        claims,
+        domain_cash_fen: BTreeMap::from([(W15K3bDomainV15::ParentEstate("parent".into()), cash)]),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn w15_redeem_remaining_pledge_only_then_pay_ordinary_deficiency() {
+    use W15K3bActionV15 as A;
+    use W15K3bNodeKindV15 as N;
+    for prior in [0, 20] {
+        let mut cfg = ranked_estate(vec![secured_claim("a", 30, prior)], 100 - prior);
+        let redeem = |fen| {
+            step(
+                &cfg,
+                N::PledgeRedemption,
+                9,
+                "a",
+                A::RedeemPledge {
+                    claim_id: "a".into(),
+                    fen,
+                },
+            )
+        };
+        for wrong in [29 - prior, 31 - prior] {
+            assert!(redeem(wrong).is_err());
+        }
+        let redeemed = redeem(30 - prior).unwrap();
+        assert_eq!(
+            redeemed.claims[0].security_receipts_fen,
+            ExactRatio::integer(30)
+        );
+        assert_eq!(redeemed.claims[0].priority, W15K3bPriorityV15::Ordinary);
+        assert!(redeemed.released_pledges.contains("a"));
+        cfg.initial = redeemed;
+        let paid = step(
+            &cfg,
+            N::Ordinary,
+            10,
+            "administrator",
+            A::PayRank {
+                claim_id: "a".into(),
+                fen: 70,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            paid.claims[0].security_receipts_fen,
+            ExactRatio::integer(30)
+        );
+        assert_eq!(paid.claims[0].estate_receipts_fen, ExactRatio::integer(100));
+        assert_eq!(paid.claims[0].remaining_fen, ExactRatio::integer(0));
+    }
+}
+
+#[test]
+fn w15_secured_rank_caps_and_deficiency_cutoffs_use_outstanding_security() {
+    let mut stale = ranked_estate(vec![secured_claim("a", 30, 20)], 10);
+    stale.initial.claims[0].security_receipts_fen = ExactRatio::integer(29);
+    assert!(ccb::validate_w15_k3b(&stale, &stale.initial).is_err());
+    use W15K3bActionV15 as A;
+    use W15K3bNodeKindV15 as N;
+    for prior in [0, 20] {
+        let cap = 30 - prior;
+        let total = cap + 50;
+        for cash in [
+            1,
+            cap - 1,
+            cap,
+            cap + 1,
+            49,
+            50,
+            51,
+            total - 1,
+            total,
+            total + 1,
+        ] {
+            let cfg = ranked_estate(
+                vec![secured_claim("a", 30, prior), secured_claim("b", 50, 0)],
+                cash,
+            );
+            let budget = cash.min(total);
+            // Two rows round to nearest. The one-fen tie goes to the first ID.
+            let a = (budget * cap + total / 2) / total;
+            let b = budget - a;
+            let (id, fen) = if a > 0 { ("a", a) } else { ("b", b) };
+            let out = step(
+                &cfg,
+                N::Secured,
+                9,
+                "administrator",
+                A::PayRank {
+                    claim_id: id.into(),
+                    fen,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                audit_w15_conservation(&cfg.initial, &out)
+                    .unwrap()
+                    .0
+                    .numerator,
+                0
+            );
+            for (row, paid, limit) in [(&out.claims[0], prior + a, 30), (&out.claims[1], b, 50)] {
+                assert_eq!(row.security_receipts_fen, ExactRatio::integer(paid));
+                assert_eq!(row.remaining_fen, ExactRatio::integer(100 - paid));
+                assert_eq!(row.priority == W15K3bPriorityV15::Ordinary, paid == limit);
+            }
+        }
+    }
+}
+
+#[test]
+fn w15_specific_rank_nodes_cannot_bypass_the_settlement_or_terminal_clock() {
+    use W15K3bActionV15 as A;
+    use W15K3bNodeKindV15 as N;
+    use W15K3bPriorityV15 as P;
+    for (kind, priority) in [
+        (N::Waterfall, P::Ordinary),
+        (N::BankruptcyExpense, P::BankruptcyExpense),
+        (N::Secured, P::Secured),
+        (N::Employee, P::Employee),
+        (N::TaxSocial, P::TaxSocial),
+        (N::Ordinary, P::Ordinary),
+        (N::EquityResidual, P::EquityResidual),
+    ] {
+        let mut row = secured_claim("a", 100, 0);
+        row.priority = priority;
+        let mut cfg = ranked_estate(vec![row], 100);
+        let pay = |cfg: &W15K3bConfigV15, day| {
+            step(
+                cfg,
+                kind,
+                day,
+                "administrator",
+                A::PayRank {
+                    claim_id: "a".into(),
+                    fen: 100,
+                },
+            )
+        };
+        assert!(pay(&cfg, 6).is_err(), "{kind:?}");
+        pay(&cfg, 9).unwrap();
+        cfg.initial = step(&cfg, N::Terminal, 8, "administrator", A::Finish).unwrap();
+        assert!(pay(&cfg, 9).is_err(), "{kind:?}");
+    }
+}
+
+#[test]
+fn w15_vote_excludes_retired_claims_and_retains_exact_two_thirds() {
+    use W15K3bActionV15 as A;
+    use W15K3bNodeKindV15 as N;
+    use W15K3bPriorityV15 as P;
+    let vote = |class, admitted_fen| A::Vote {
+        plan_id: "p".into(),
+        class,
+        attends: true,
+        yes: true,
+        admitted_fen,
+    };
+    let mut retired = ordinary_claim("gone", "gone", 100);
+    retired.discharged_fen = ExactRatio::integer(100);
+    retired.remaining_fen = ExactRatio::integer(0);
+    let cfg = ranked_estate(vec![retired, ordinary_claim("live", "live", 100)], 100);
+    assert!(
+        step(
+            &cfg,
+            N::PlanVote,
+            7,
+            "gone",
+            vote(P::Ordinary, ExactRatio::integer(100))
+        )
+        .is_err()
+    );
+    let mut stale = cfg.clone();
+    stale.initial.plan_ballots.insert(
+        ("p".into(), P::Ordinary, actor("gone")),
+        (true, true, ExactRatio::integer(100)),
+    );
+    assert!(
+        step(
+            &stale,
+            N::CourtConfirmation,
+            8,
+            "court",
+            A::ConfirmPlan {
+                plan_id: "p".into()
+            },
+        )
+        .is_err()
+    );
+
+    let n = 10u128.pow(27) + 1;
+    let d = 10u128.pow(26) + 3;
+    let mut cfg = ranked_estate(
+        vec![ordinary_claim("a", "a", 1), ordinary_claim("b", "b", 1)],
+        0,
+    );
+    for (row, v) in cfg.initial.claims.iter_mut().zip([2 * n, n]) {
+        let unit = ExactRatio::new(v, d).unwrap();
+        row.admitted_fen = unit.clone();
+        row.estate_participation_basis_fen = unit.clone();
+        row.remaining_fen = unit;
+    }
+    cfg.initial = step(
+        &cfg,
+        N::PlanVote,
+        7,
+        "a",
+        vote(P::Ordinary, ExactRatio::new(2 * n, d).unwrap()),
+    )
+    .unwrap();
+    step(
+        &cfg,
+        N::CourtConfirmation,
+        8,
+        "court",
+        A::ConfirmPlan {
+            plan_id: "p".into(),
+        },
+    )
+    .unwrap();
+
+    let mut cfg = ranked_estate(vec![secured_claim("a", 30, 0)], 100);
+    cfg.initial = step(
+        &cfg,
+        N::PlanVote,
+        7,
+        "a",
+        vote(P::Secured, ExactRatio::integer(100)),
+    )
+    .unwrap();
+    cfg.initial = step(
+        &cfg,
+        N::CourtConfirmation,
+        8,
+        "court",
+        A::ConfirmPlan {
+            plan_id: "p".into(),
+        },
+    )
+    .unwrap();
+    let out = step(
+        &cfg,
+        N::Secured,
+        9,
+        "administrator",
+        A::PayRank {
+            claim_id: "a".into(),
+            fen: 30,
+        },
+    )
+    .unwrap();
+    assert_eq!(out.claims[0].priority, P::Ordinary);
+    assert_eq!(out.plan_ballots, cfg.initial.plan_ballots);
+}
+
+#[test]
+fn w15_consolidation_selects_only_the_effective_order_for_the_evidence() {
+    let mut cfg = ranked_estate(vec![], 0);
+    configure_consolidation(&mut cfg);
+    let mut stale = cfg.consolidation_orders["order"].clone();
+    stale.effective = false;
+    stale.order_id = "earlier".into();
+    cfg.consolidation_orders
+        .insert(stale.order_id.clone(), stale);
+    let choose = |config: &W15K3bConfigV15| {
+        step(
+            config,
+            W15K3bNodeKindV15::Acceptance,
+            2,
+            "court",
+            W15K3bActionV15::ChooseConsolidate {
+                evidence_id: "consolidation-proof".into(),
+            },
+        )
+    };
+    assert_eq!(
+        choose(&cfg)
+            .unwrap()
+            .active_consolidation_order_id
+            .as_deref(),
+        Some("order")
+    );
+    cfg.consolidation_orders
+        .get_mut("earlier")
+        .unwrap()
+        .effective = true;
+    assert!(choose(&cfg).is_err());
+}
+
 #[test]
 fn w16_separate_estate_priority_does_not_block_subsidiary() {
     let mut senior = ordinary_claim("employee", "worker", 1);
@@ -2389,6 +2713,14 @@ fn w16_consolidation_eliminates_both_internal_debts_and_pools_only_estates() {
     )
     .unwrap();
     assert_eq!(paid.claims[2].remaining_fen, ExactRatio::integer(0));
+    for outside in [
+        W15K3bDomainV15::SubsidiaryEstate("other".into()),
+        W15K3bDomainV15::ParentEstate("trust-account-1".into()),
+    ] {
+        let mut bad = selected.clone();
+        bad.domain_cash_fen = BTreeMap::from([(outside, 100)]);
+        assert!(ccb::validate_w15_k3b(&cfg, &bad).is_err());
+    }
 }
 #[test]
 fn w16_trust_metric_cannot_hide_a_transfer_in_global_cash() {
@@ -2433,4 +2765,89 @@ fn w16_legacy_deviation_report_compares_full_certificate_content() {
     let mut other = report.clone();
     other.certificate.epsilon_equilibrium = None;
     assert_ne!(report, other);
+}
+
+#[test]
+fn w15_recourse_uses_the_same_session_and_rank_as_estate_distribution() {
+    use W15K3bActionV15 as A;
+    use W15K3bNodeKindV15 as N;
+    let mut cfg = authorization_fixture();
+    cfg.initial.claims.pop(); // no senior pledge
+    cfg.initial.guarantees[0].paid_fen = ExactRatio::integer(20);
+    cfg.initial
+        .domain_cash_fen
+        .insert(W15K3bDomainV15::ParentEstate("parent".into()), 15);
+    let exercise = |cfg: &W15K3bConfigV15, day, fen| {
+        step(
+            cfg,
+            N::Claims,
+            day,
+            "guarantor",
+            A::ExerciseRecourse {
+                recourse_claim_id: "recourse".into(),
+                fen,
+            },
+        )
+    };
+    let rank = |cfg: &W15K3bConfigV15, id: &str, fen| {
+        step(
+            cfg,
+            N::Waterfall,
+            9,
+            "administrator",
+            A::PayRank {
+                claim_id: id.into(),
+                fen,
+            },
+        )
+    };
+    let perform = |cfg: &W15K3bConfigV15| {
+        step(
+            cfg,
+            N::Performance,
+            9,
+            "administrator",
+            A::Perform {
+                obligation_id: "recourse".into(),
+                fen: 15,
+            },
+        )
+    };
+    // A noncash proof may be heard on Saturday. Substitution cannot precede
+    // the original creditor even when the administrator posts the payment.
+    step(
+        &cfg,
+        N::Claims,
+        6,
+        "beneficiary",
+        A::ProveGuarantee {
+            claim_id: "principal".into(),
+            fen: ExactRatio::integer(20),
+        },
+    )
+    .unwrap();
+    assert!(exercise(&cfg, 9, 10).is_err());
+    assert!(perform(&cfg).is_err());
+    let mut separate = cfg.clone();
+    separate.initial.claims[1].debtor = W15K3bDomainV15::SubsidiaryEstate("subsidiary".into());
+    assert!(rank(&separate, "recourse", 10).is_err());
+    assert!(rank(&separate, "ordinary", 5).is_err());
+
+    let principal = &mut cfg.initial.claims[1];
+    principal.remaining_fen = ExactRatio::integer(0);
+    principal.cash_satisfied_fen = ExactRatio::integer(100);
+    principal.estate_receipts_fen = ExactRatio::integer(100);
+    assert!(exercise(&cfg, 6, 10).is_err());
+    assert!(exercise(&cfg, 9, 0).is_err());
+    assert!(exercise(&cfg, 9, 15).is_err());
+    // Claims of 10 and 20 share the available 15 in the same proportion.
+    let paid = exercise(&cfg, 9, 10).unwrap();
+    assert_eq!(paid, rank(&cfg, "ordinary", 5).unwrap());
+    assert_eq!(paid, rank(&cfg, "recourse", 10).unwrap());
+    assert_eq!(paid.claims[0].remaining_fen, ExactRatio::integer(5));
+    assert_eq!(paid.claims[2].remaining_fen, ExactRatio::integer(10));
+    // An approved installment keeps its contractual amount.
+    let installment = perform(&cfg).unwrap();
+    assert_eq!(installment.claims[0].remaining_fen, ExactRatio::integer(10));
+    assert_eq!(installment.claims[2].remaining_fen, ExactRatio::integer(5));
 }

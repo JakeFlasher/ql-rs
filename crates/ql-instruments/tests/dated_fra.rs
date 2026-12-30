@@ -58,7 +58,7 @@ fn par_and_indexed_same_maturity_diverge_only_when_fixing_is_known() {
             )
             .unwrap();
         near(long.val, expected, 3e-9);
-        assert_eq!(short, -long);
+        assert_eq!(short.into_parts(), (-long).into_parts());
         near(long.d[1], -long.val * (3. / 365.), 1e-9);
         if fra == &indexed {
             assert_eq!(long.d[0], 0.);
@@ -127,12 +127,14 @@ fn settlement_eligibility_and_accrual_pole() {
         ..m
     };
     let t = 92. / 360.;
-    near(
-        fra.npv(FraSide::Long, 1e6, 0.032, &m, &f, &Dc::Act365Fixed, true)
-            .unwrap(),
-        1e6 * (0.021 - 0.032) * t / (1. + 0.021 * t),
-        1e-11,
-    );
+    for dc in [Dc::Act365Fixed, Dc::Act360IncludeLast] {
+        near(
+            fra.npv(FraSide::Long, 1e6, 0.032, &m, &f, &dc, true)
+                .unwrap(),
+            1e6 * (0.021 - 0.032) * t / (1. + 0.021 * t),
+            1e-11,
+        );
+    }
     let illegal = IndexFixings::try_new(&idx, vec![(fra.fixing_date(), -5.)]).unwrap();
     assert!(
         fra.settlement_amount(
@@ -267,4 +269,125 @@ fn july_libor_uses_two_accrual_spans_and_the_actual_projection_pillar() {
         3773.58192237115,
         2e-9,
     );
+}
+
+#[test]
+fn the_advance_payment_preserves_a_small_gap_to_a_known_fixing() {
+    let index = Arc::new(RateIndex::euribor(Period::Months(3)).unwrap());
+    let today = d(6, 17);
+    let fra = DatedFra::indexed(index.clone(), today).unwrap();
+    let t = fra.accrual_fraction();
+    for (forward, strike, n) in [
+        (-2.5_f64, (-2.5_f64).next_up(), 1e15),
+        (0., f64::from_bits(1), 1e300),
+        (0., -f64::from_bits(1), 1e300),
+    ] {
+        let history = IndexFixings::try_new(&index, vec![(fra.fixing_date(), forward)]).unwrap();
+        let f = FlatForwardCurve::new(today, Dual::<1>::from_value(0.));
+        let market = IndexMarket {
+            as_of: today,
+            history: &history,
+            policy: Default::default(),
+            forward: &f,
+            curve_clock: &Dc::Act365Fixed,
+        };
+        let cash = fra
+            .settlement_amount(FraSide::Long, n, Dual::variable(strike, 0), &market)
+            .unwrap();
+        let growth = forward.mul_add(t, 1.);
+        near(cash.val / (n * (forward - strike) * t / growth), 1., 3e-15);
+        near(cash.d[0] / (-n * t / growth), 1., 3e-15);
+    }
+}
+
+#[test]
+fn advancing_settlement_and_discounting_can_offset_each_other() {
+    let index = Arc::new(RateIndex::euribor(Period::Months(3)).unwrap());
+    let today = d(3, 18);
+    let value = d(6, 17);
+    let fra = DatedFra::par(index.clone(), value, d(9, 17)).unwrap();
+    let history = IndexFixings::empty(&index);
+    let curve = FlatForwardCurve::new(today, -160.);
+    let discount = FlatForwardCurve::new(today, 160.);
+    let market = IndexMarket {
+        as_of: today,
+        history: &history,
+        policy: Default::default(),
+        forward: &curve,
+        curve_clock: &Dc::Act365Fixed,
+    };
+    let n = 1e300;
+    let t0 = Dc::Act365Fixed.year_fraction(today, value, None, None);
+    let t1 = Dc::Act365Fixed.year_fraction(value, fra.maturity_date(), None, None);
+    assert!(
+        fra.settlement_amount(FraSide::Long, n, 0., &market)
+            .is_err()
+    );
+    let pv = fra
+        .npv(
+            FraSide::Long,
+            n,
+            0.,
+            &market,
+            &discount,
+            &Dc::Act365Fixed,
+            false,
+        )
+        .unwrap();
+    near(pv / n, (-160. * t0).exp() - (160. * (t1 - t0)).exp(), 2e-14);
+}
+
+#[test]
+fn the_exponential_deposit_limit_retains_cash_and_rate_curvature() {
+    use ql_ad::Dual2;
+    use ql_time::{BitsetCalendar, BusinessDayConvention};
+    let index = Arc::new(
+        RateIndex::ibor(
+            "annual",
+            Period::Years(1),
+            Arc::new(BitsetCalendar::null_calendar()),
+            0,
+            BusinessDayConvention::Unadjusted,
+            false,
+            Dc::Act365Fixed,
+        )
+        .unwrap(),
+    );
+    let today = Date::from_ymd(2021, 1, 1).unwrap();
+    let fra = DatedFra::par(index.clone(), today, Date::from_ymd(2022, 1, 1).unwrap()).unwrap();
+    let history = IndexFixings::empty(&index);
+    // 1 - (1 + K) exp(20) evaluated with 75 decimal places on the exact
+    // binary strike one step above the rounded deposit rate.
+    let fwd = FlatForwardCurve::new(today, -20.);
+    let market = IndexMarket {
+        as_of: today,
+        history: &history,
+        policy: Default::default(),
+        forward: &fwd,
+        curve_clock: &Dc::Act365Fixed,
+    };
+    let k = (-20_f64).exp_m1().next_up();
+    near(
+        fra.settlement_amount(FraSide::Long, 1., k, &market)
+            .unwrap(),
+        -3.383_017_704_682_724e-8,
+        1e-21,
+    );
+    for (r, n) in [(40., 1e20), (-705., 1e-100)] {
+        let fwd = FlatForwardCurve::new(today, Dual2::<1>::variable(r, 0));
+        let market = IndexMarket {
+            as_of: today,
+            history: &history,
+            policy: Default::default(),
+            forward: &fwd,
+            curve_clock: &Dc::Act365Fixed,
+        };
+        let cash = fra
+            .settlement_amount(FraSide::Long, n, Dual2::from_value(0.), &market)
+            .unwrap();
+        let delta = (n.ln() - r).exp();
+        near(cash.val / (n - delta), 1., 1e-13);
+        near(cash.d1[0] / delta, 1., 1e-13);
+        near(cash.d2[0][0] / (-delta), 1., 1e-13);
+    }
 }

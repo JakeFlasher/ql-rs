@@ -1,36 +1,15 @@
 use crate::quadrature::gauss_legendre;
 use crate::swaption::{BermudanSwaption, EuropeanSwaption, SwaptionSettlement};
 use ql_ad::Real;
-use ql_curves::YieldTermStructure;
+use ql_curves::{YieldTermStructure, discount_growth, log_discount_ratio};
 use ql_math::brent_solve;
+use ql_math::ou_moments::{
+    b_difference_parts, exponential_b, exponential_difference_square, exponential_moments,
+    integrate_loadings, integrated_b_product, mean_reverting_weights, projected_std_dev,
+};
 pub(crate) use ql_math::ou_moments::{decay_ratio, integrated_decay_square};
-use ql_math::ou_moments::{exponential_b, integrated_b_product};
-
-#[inline]
-fn g2_quotient_primal(a: f64, b: f64) -> f64 {
-    if b.is_normal() && (1.0 / b).is_normal() {
-        let p = a * (1.0 / b);
-        if a == 0.0 || p.is_normal() {
-            return p;
-        }
-    }
-    a / b
-}
-
-// Match reciprocal/multiply primals without forming reciprocal derivative lanes.
-#[inline]
-fn quotient<T: Real>(numerator: T, denominator: T) -> T {
-    let target = g2_quotient_primal(numerator.val(), denominator.val());
-    with_primal(numerator / denominator, target)
-}
-
-fn with_primal<T: Real>(q: T, target: f64) -> T {
-    if q.val().to_bits() == target.to_bits() || !target.is_finite() || !q.val().is_finite() {
-        q
-    } else {
-        q + (target - q.val())
-    }
-}
+use ql_math::scaled_math::hypot;
+use ql_vol::gaussian_exposure::{CashSum, GaussianTerm, gaussian_exposure_pair};
 
 const Z_GH9: [f64; 9] = [
     -4.512745863399783,
@@ -79,6 +58,7 @@ pub struct BrigoMercurioG2TwistSwaptionReport<T: Real = f64> {
     pub terminal_factor_correlation: T,
     pub corr_xy_expiry: T,
     pub zero_rate_2y_10y_correlation: T,
+    /// Correlation between zero yields at the first and last supplied tenor.
     pub yield_twist_correlation: T,
     pub critical_y_star_at_mean: T,
 }
@@ -90,220 +70,160 @@ pub fn price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
         .expect("valid G2 swaption inputs and converged critical root")
 }
 
-/// Checked G2 swaption with an analytical bracket for each critical factor.
+/// Physical swaption under the expiry measure. Dates must increase strictly.
+/// An initial date equal to expiry marks the swap start and pays no coupon.
+/// Signed fixed coupons are permitted if redemption including the last coupon
+/// stays positive. The critical factor is reported at the expiry-mean X.
+/// Undefined correlations (zero variance) are reported as zero.
 pub fn try_price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
     s: &BrigoMercurioG2TwistSwaptionSpec<T>,
 ) -> Result<BrigoMercurioG2TwistSwaptionReport<T>, &'static str> {
     ql_ad::TapeScope::rollback_on_err(|| {
-        if [
-            s.a,
-            s.sigma,
-            s.b,
-            s.eta,
-            s.rho,
-            s.flat_zero_rate,
-            s.option_expiry,
-            s.fixed_strike,
-            s.notional,
-        ]
-        .iter()
-        .any(|x| !x.all_lanes_finite())
-            || s.a.val() < 0.0
-            || s.b.val() < 0.0
-            || s.option_expiry.val() < 0.0
-            || s.swap_payment_times.is_empty()
-            || s.swap_payment_times
+        let (a, b, sig, eta, rho) = (s.a, s.b, s.sigma, s.eta, s.rho);
+        let (t, r, k) = (s.option_expiry, s.flat_zero_rate, s.fixed_strike);
+        let dates = &s.swap_payment_times;
+        if [a, b, sig, eta, rho, t, r, k, s.notional]
+            .iter()
+            .any(|x| !x.all_lanes_finite())
+            || [a, b, sig, eta, t].iter().any(|x| x.val() < 0.)
+            || rho.val().abs() > 1.
+            || dates.is_empty()
+            || dates
                 .iter()
-                .any(|t| !t.all_lanes_finite() || t.val() < s.option_expiry.val())
-            || s.swap_payment_times
-                .windows(2)
-                .any(|w| w[1].val() <= w[0].val())
+                .any(|x| !x.all_lanes_finite() || x.val() < t.val())
+            || dates.windows(2).any(|w| w[1].val() <= w[0].val())
         {
             return Err("invalid G2 swaption inputs");
         }
-        let a = s.a;
-        let b = s.b;
-        let sig = s.sigma.abs().max_val(T::from_f64(1e-8));
-        let eta = s.eta.abs().max_val(T::from_f64(1e-8));
-        let rho = s
-            .rho
-            .max_val(T::from_f64(-0.999))
-            .min_val(T::from_f64(0.999));
-        let t0 = s.option_expiry.max_val(T::from_f64(1e-6));
-        let b_fn = |k: T, dt: T| G2PlusPlus::<T>::phi1(k * dt) * dt;
-        let v_fn = |u: T| {
-            let product =
-                |x: T, y: T| G2PlusPlus::<T>::integrated_b_product(x * u, y * u, 1.0) * u * u * u;
-            sig * sig * product(a, a)
-                + eta * eta * product(b, b)
-                + rho * sig * eta * product(a, b) * 2.0
-        };
-        let sx = (sig * sig * b_fn(a * 2.0, t0))
-            .max_val(T::from_f64(1e-16))
-            .sqrt();
-        let sy = (eta * eta * b_fn(b * 2.0, t0))
-            .max_val(T::from_f64(1e-16))
-            .sqrt();
-        let cxy = rho * sig * eta * b_fn(a + b, t0);
-        let rxy = quotient(cxy, (sx * sy).max_val(T::from_f64(1e-16)))
-            .max_val(T::from_f64(-0.999))
-            .min_val(T::from_f64(0.999));
-        let s1mr2 = (T::one() - rxy * rxy).max_val(T::from_f64(1e-12)).sqrt();
-        let ba = b_fn(a, t0);
-        let bb = b_fn(b, t0);
-        let difference = |x: T, y: T| G2PlusPlus::<T>::b_difference(x * t0, y * t0, 1.0) * t0 * t0;
-        let mux = -(sig * sig * ba * ba * 0.5 + rho * sig * eta * difference(a, b));
-        let muy = -(eta * eta * bb * bb * 0.5 + rho * sig * eta * difference(b, a));
-        let p0_t0 = (-s.flat_zero_rate * t0).exp();
-        let n = s.swap_payment_times.len();
-        let mut c_vec = Vec::with_capacity(n);
-        let mut a_vec = Vec::with_capacity(n);
-        let mut ba_vec = Vec::with_capacity(n);
-        let mut bb_vec = Vec::with_capacity(n);
-        let mut swap_pv = p0_t0;
-        let mut prev_t = t0;
-        let v_t0 = v_fn(t0);
-        for (i, &ti) in s.swap_payment_times.iter().enumerate() {
-            let dt = (ti - prev_t).max_val(T::from_f64(1e-6));
-            prev_t = ti;
-            let tau = (ti - t0).max_val(T::from_f64(1e-6));
-            let p0_ti = (-s.flat_zero_rate * ti).exp();
-            let ci = if i + 1 == n {
-                T::one() + s.fixed_strike * dt
-            } else {
-                s.fixed_strike * dt
-            };
-            swap_pv -= ci * p0_ti;
-            let ai =
-                quotient(p0_ti, p0_t0) * (T::from_f64(0.5) * (v_fn(tau) - v_fn(ti) + v_t0)).exp();
-            c_vec.push(ci);
-            a_vec.push(ai);
-            ba_vec.push(b_fn(a, tau));
-            bb_vec.push(b_fn(b, tau));
-        }
-        if bb_vec
-            .iter()
-            .any(|b| !b.all_lanes_finite() || b.val() <= 0.0)
-        {
-            return Err("invalid G2 bond loadings");
-        }
-        let b_min = bb_vec.iter().map(|b| b.val()).fold(f64::INFINITY, f64::min);
-        let solve_y_star = |xq: T| -> Result<(T, Vec<T>), &'static str> {
-            let ca_ba_x: Vec<T> = (0..n)
-                .map(|i| c_vec[i] * a_vec[i] * (-ba_vec[i] * xq).exp())
-                .collect();
-            if ca_ba_x
-                .iter()
-                .any(|c| !c.all_lanes_finite() || c.val() < 0.0)
-            {
-                return Err("negative or non-finite G2 cashflows");
-            }
-            let s0: f64 = ca_ba_x.iter().map(|c| c.val()).sum();
-            if !s0.is_finite() || s0 <= 0.0 {
-                return Err("invalid G2 critical-root scale");
-            }
-            let (lower, upper) = if s0 >= 1.0 {
-                (0.0, s0.ln() / b_min + 1.0)
-            } else {
-                // A single cashflow reaches one at ln(c_i)/b_i. The largest
-                // such root is a lower bound for the full positive sum.
-                let lower = ca_ba_x
-                    .iter()
-                    .zip(&bb_vec)
-                    .filter(|(c, _)| c.val() > 0.0)
-                    .map(|(c, b)| c.val().ln() / b.val())
-                    .fold(f64::NEG_INFINITY, f64::max);
-                (lower - 1.0, 0.0)
-            };
-            let f_scalar = |yv: f64| {
-                if yv == 0.0 {
-                    return s0 - 1.0;
-                }
-                ca_ba_x
-                    .iter()
-                    .zip(&bb_vec)
-                    .filter(|(c, _)| c.val() > 0.0)
-                    .map(|(c, b)| (c.val().ln() - b.val() * yv).exp())
-                    .sum::<f64>()
-                    - 1.0
-            };
-            let root = brent_solve(f_scalar, lower, upper, 1e-12, 128)
-                .map_err(|_| "G2 critical root did not converge")?;
-            let residual_and_slope = |y: T| {
-                let mut residual = -T::one();
-                let mut slope = T::zero();
-                for i in 0..n {
-                    let term = ca_ba_x[i] * (-bb_vec[i] * y).exp();
-                    residual += term;
-                    slope -= bb_vec[i] * term;
-                }
-                (residual, slope)
-            };
-            let mut y = T::from_f64(root);
-            for _ in 0..3 {
-                let (residual, slope) = residual_and_slope(y);
-                if !residual.all_lanes_finite() || !slope.all_lanes_finite() || slope.val() >= 0.0 {
-                    return Err("invalid G2 critical-root slope");
-                }
-                y -= quotient(residual, slope);
-            }
-            let (residual, _) = residual_and_slope(y);
-            if !y.all_lanes_finite() || !residual.all_lanes_finite() || residual.val().abs() > 1e-11
-            {
-                return Err("G2 critical-root residual exceeds tolerance");
-            }
-            Ok((y, ca_ba_x))
-        };
-        let (y_star_mean, _) = solve_y_star(mux)?;
-        let sy_s1mr2 = sy * s1mr2;
-        let h2_shift: Vec<T> = bb_vec.iter().map(|&bb| bb * sy_s1mr2).collect();
-        let kappa_base: Vec<T> = bb_vec
-            .iter()
-            .map(|&bb| muy - T::from_f64(0.5) * (T::one() - rxy * rxy) * sy * sy * bb)
-            .collect();
-        let mut payer = T::zero();
-        let mut receiver = T::zero();
-        for q in 0..9 {
-            let xq = mux + sx * T::from_f64(Z_GH9[q]);
-            let (yq, ca_ba_x) = solve_y_star(xq)?;
-            let h1 = quotient(yq - muy, sy_s1mr2) - quotient(rxy * T::from_f64(Z_GH9[q]), s1mr2);
-            let mut sum_pay = (-h1).norm_cdf();
-            let mut sum_rec = -h1.norm_cdf();
-            for i in 0..n {
-                let h2 = h1 + h2_shift[i];
-                let kappa_i = -bb_vec[i] * (kappa_base[i] + rxy * sy * T::from_f64(Z_GH9[q]));
-                let coef = ca_ba_x[i] * kappa_i.exp();
-                sum_pay -= coef * (-h2).norm_cdf();
-                sum_rec += coef * h2.norm_cdf();
-            }
-            payer += T::from_f64(W_GH9[q]) * sum_pay;
-            receiver += T::from_f64(W_GH9[q]) * sum_rec;
-        }
-        payer *= s.notional * p0_t0;
-        receiver *= s.notional * p0_t0;
-        let underlying = s.notional * swap_pv;
-        let t_first = s.swap_payment_times[0];
-        let t_first_safe = t_first.max_val(T::from_f64(1e-6));
-        let t_last = s.swap_payment_times[n - 1];
-        let t_last_safe = t_last.max_val(T::from_f64(1e-6));
-        let ts = quotient(b_fn(a, t_first), t_first_safe);
-        let tl = quotient(b_fn(a, t_last), t_last_safe);
-        let us = quotient(b_fn(b, t_first), t_first_safe);
-        let ul = quotient(b_fn(b, t_last), t_last_safe);
-        let (xs, xl, ys, yl) = (ts * sx, tl * sx, us * sy, ul * sy);
-        let vs = xs * xs + ys * ys + T::from_f64(2.0) * ts * us * cxy;
-        let vl = xl * xl + yl * yl + T::from_f64(2.0) * tl * ul * cxy;
-        let cv = xs * xl + ys * yl + (ts * ul + tl * us) * cxy;
-        let ycorr = if cv.val() > 0.0
-            && (vs.val().max(0.0).sqrt() * vl.val().max(0.0).sqrt()) > 1e-12
-            && (sx * sy).val() > 1e-16
-            && rxy.val().abs() < 0.999
-        {
-            // Cancellation-free Lagrange identity: vs * vl - cv^2 = (1 - rxy^2) * (xs*yl - xl*ys)^2.
-            let u = quotient(s1mr2 * (xs * yl - xl * ys), cv);
-            quotient(T::one(), (T::one() + u * u).sqrt())
+        let payments = &dates[usize::from(dates[0].val() == t.val())..];
+        let &last = payments.last().ok_or("missing G2 payment after expiry")?;
+        let n = payments.len();
+        let root_t = t.sqrt();
+        let pair = OuPair::new(a * t, b * t, rho, T::one());
+        let avg = |u| pair.average_loadings(a, b, sig, eta, rho, u);
+        let sx_unit = decay_ratio(a * t * 2.).sqrt();
+        let sy_unit = pair.y;
+        let sx = sig * root_t * sx_unit;
+        let sy = eta * root_t * sy_unit;
+        let rxy = if sx.val() == 0. || sy.val() == 0. {
+            T::zero()
         } else {
-            quotient(cv, (vs.sqrt() * vl.sqrt()).max_val(T::from_f64(1e-12)))
+            (rho * decay_ratio((a + b) * t) / sx_unit / sy_unit)
+                .max_val(-T::one())
+                .min_val(T::one())
+        };
+        let corr = |u, v| {
+            if t.val() == 0. {
+                return T::zero();
+            }
+            let (mut x, mut y) = avg(u);
+            let (mut w, mut z) = avg(v);
+            for (p, q) in [(&mut x, &mut y), (&mut w, &mut z)] {
+                let peak = p.val().abs().max(q.val().abs());
+                if peak == 0. {
+                    return T::zero();
+                }
+                if !(1e-50..=1e50).contains(&peak) {
+                    *p = *p / peak;
+                    *q = *q / peak;
+                }
+            }
+            // Lagrange's identity retains curvature for nearly parallel yields.
+            let dot = x * w + y * z;
+            let det = x * z - y * w;
+            if dot.val().abs() > det.val().abs() {
+                let u = det / dot;
+                T::from_f64(dot.val().signum()) / (T::one() + u * u).sqrt()
+            } else {
+                dot / hypot(dot, det)
+            }
+        };
+        let fixed_corr = corr(T::from_f64(2.), T::from_f64(10.));
+        let twist_corr = corr(dates[0], last);
+        let b_fn = |tau| decay_ratio(b * tau) * tau;
+        let muy = -(eta * eta * b_fn(t) * b_fn(t) * 0.5
+            + rho * sig * eta * exponential_b(b * t, a * t, 1.) * t * t);
+        let mut gap = CashSum::new(-(-r * (last - t)).exp_m1());
+        let mut bonds = Vec::with_capacity(n);
+        let mut cash = Vec::with_capacity(n);
+        let mut bb = Vec::with_capacity(n);
+        let mut previous = t;
+        for (i, &u) in payments.iter().enumerate() {
+            let dt = u - previous;
+            previous = u;
+            let tau = u - t;
+            let df = (-r * tau).exp();
+            let coupon = k * dt;
+            gap.add(-coupon * df);
+            let amount = if i + 1 == n {
+                let redemption = k.mul_add(dt, T::one());
+                if redemption.val() <= 0. {
+                    return Err("nonpositive G2 redemption");
+                }
+                redemption
+            } else {
+                coupon
+            };
+            let (x, y) = avg(tau);
+            let (x, y) = (x * tau * root_t, y * tau * root_t);
+            let loading = b_fn(tau);
+            if loading.val() <= 0. || !loading.all_lanes_finite() {
+                return Err("invalid G2 bond loading");
+            }
+            bonds.push((amount * df, x, y));
+            let correction = (x * x + y * y) * 0.5;
+            if n == 1 {
+                let log_amount = if coupon.val().abs() < 0.5 {
+                    coupon.ln_1p()
+                } else {
+                    amount.ln()
+                };
+                cash.push(log_amount - r * tau - correction);
+            } else {
+                cash.push(amount * (-r * tau - correction).exp());
+            }
+            bb.push(loading);
+        }
+        let root = if n == 1 {
+            cash[0] / bb[0]
+        } else if k.val() < 0. {
+            // Divide by the last exponential and reflect y. All loadings and
+            // coefficients in the new sum are positive, so the root is unique.
+            let redemption = cash[n - 1];
+            for i in (1..n).rev() {
+                cash[i] = -cash[i - 1];
+                bb[i] = (-b * (payments[i - 1] - t)).exp() * b_fn(last - payments[i - 1]);
+            }
+            cash[0] = T::one();
+            bb[0] = b_fn(last - t);
+            -G2PlusPlus::swaption_boundary(redemption, &cash, &bb)
+                .ok_or("G2 critical root did not converge")?
+        } else {
+            G2PlusPlus::swaption_boundary(T::one(), &cash, &bb)
+                .ok_or("G2 critical root did not converge")?
+        };
+        let y_star = muy + root;
+        let gap = gap.value();
+        let scale = s.notional * (-r * t).exp();
+        let underlying = gap * scale;
+        let (payer, receiver) = if let &[(strike, x, y)] = bonds.as_slice() {
+            let width = hypot(x, y);
+            let price = |call| {
+                ql_vol::black76_price_with_difference(
+                    T::one(),
+                    strike,
+                    gap,
+                    width,
+                    T::one(),
+                    scale,
+                    call,
+                )
+            };
+            (price(true), price(false))
+        } else {
+            let (p, q) =
+                physical_swaption_pair(&mut bonds, T::one(), gap, Z_GH9.into_iter().zip(W_GH9))?;
+            (p * scale, q * scale)
         };
         let parity_error = (payer - receiver - underlying).abs();
         if [
@@ -313,8 +233,10 @@ pub fn try_price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
             sx,
             sy,
             rxy,
-            ycorr,
+            fixed_corr,
+            twist_corr,
             parity_error,
+            y_star,
         ]
         .iter()
         .any(|x| !x.all_lanes_finite())
@@ -326,15 +248,139 @@ pub fn try_price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
             sigma_y_expiry: sy,
             terminal_factor_correlation: rxy,
             corr_xy_expiry: rxy,
-            zero_rate_2y_10y_correlation: ycorr,
-            yield_twist_correlation: ycorr,
+            zero_rate_2y_10y_correlation: fixed_corr,
+            yield_twist_correlation: twist_corr,
             payer_swaption_pv: payer,
             receiver_swaption_pv: receiver,
             underlying_swap_pv: underlying,
             payer_receiver_parity_error: parity_error,
-            critical_y_star_at_mean: y_star_mean,
+            critical_y_star_at_mean: y_star,
         })
     })
+}
+
+// Rotate the terminal bond onto the analytically integrated axis. The other
+// normal then only moves the intermediate coupons, even at |rho| = 1.
+fn physical_swaption_pair<T: Real>(
+    bonds: &mut [(T, T, T)],
+    start: T,
+    gap: T,
+    rule: impl IntoIterator<Item = (f64, f64)>,
+) -> Result<(T, T), &'static str> {
+    let (_, x, y) = bonds[bonds.len() - 1];
+    let norm = hypot(x, y);
+    if norm.val() > 0. {
+        let (c, s) = (x / norm, y / norm);
+        for (_, x, y) in bonds.iter_mut() {
+            (*x, *y) = (*x * s - *y * c, *x * c + *y * s);
+        }
+    }
+    let mut terms = Vec::with_capacity(bonds.len() + 1);
+    terms.push(GaussianTerm {
+        pv: start,
+        vol: T::zero(),
+    });
+    let mut value = T::zero();
+    let mut mass = 0.;
+    for (z, w) in rule {
+        mass += w;
+        terms.truncate(1);
+        for &(cash, x, y) in bonds.iter() {
+            let pv = -cash * (-x * (x * 0.5 + z)).exp();
+            terms.push(GaussianTerm { pv, vol: y });
+        }
+        let (payer, receiver) =
+            gaussian_exposure_pair(&terms).map_err(|_| "G2 conditional integration failed")?;
+        value += if gap.val() > 0. {
+            receiver * w
+        } else {
+            payer * w
+        };
+    }
+    let value = value / mass;
+    Ok(if gap.val() > 0. {
+        (value + gap, value)
+    } else {
+        (value, value - gap)
+    })
+}
+
+// For independent normals X,Y, the two OU increments per unit volatility
+// are x X + (rho + shift) y Y and y Y. Retain the regression shift
+// separately to resolve both nearly equal speeds and opposing volatilities.
+#[derive(Clone, Copy)]
+pub(super) struct OuPair<T> {
+    pub(super) x: T,
+    pub(super) y: T,
+    pub(super) shift: T,
+}
+impl<T: Real> OuPair<T> {
+    pub(super) fn new(a: T, b: T, rho: T, t: T) -> Self {
+        let da = decay_ratio(a * (t * 2.));
+        let db = decay_ratio(b * (t * 2.));
+        let m = (a + b) * t;
+        let d = (b - a) * t;
+        let (shift, residual) = if rho.val().abs() > 0.9 && d.val().abs() <= 0.25 && m.val() <= 80.
+        {
+            // Integrate the squared difference divided by d² as
+            // exp(-m u) * 2(cosh(d u)-1)/d². Project out exp(-b t u).
+            let norm = exponential_difference_square(m, d);
+            let d2 = d * d;
+            let cross = exponential_b(m, d, 1.);
+            let orth = norm - cross * cross / db;
+            (
+                rho * d * cross / db,
+                (T::one() - rho) * (T::one() + rho) * da + rho * rho * d2 * orth,
+            )
+        } else if rho.val().abs() > 0.9 && a.val().min(b.val()) * t.val() > 35. {
+            // The omitted exponential terms are below exp(-70).
+            let r = (b - a) / (a + b);
+            (
+                rho * r,
+                da * ((T::one() - rho) * (T::one() + rho) + rho * rho * r * r),
+            )
+        } else {
+            let cross = rho * decay_ratio(m);
+            let slope = cross / db;
+            (slope - rho, da - cross * slope)
+        };
+        Self {
+            x: (t * residual).sqrt(),
+            y: (t * db).sqrt(),
+            shift,
+        }
+    }
+
+    pub(super) fn average_loadings(
+        &self,
+        a: T,
+        b: T,
+        sigma: T,
+        eta: T,
+        rho: T,
+        remaining: T,
+    ) -> (T, T) {
+        let (ax, common) = Self::centered_loadings(a, b, sigma, eta, rho, remaining);
+        let x = ax * self.x;
+        let y = (common + ax * self.shift) * self.y;
+        (x, y)
+    }
+
+    // Loadings on the first state less rho times the second, and the second.
+    pub(super) fn centered_loadings(a: T, b: T, sigma: T, eta: T, rho: T, remaining: T) -> (T, T) {
+        let wa = decay_ratio(a * remaining);
+        let wb = decay_ratio(b * remaining);
+        let ax = wa * sigma;
+        let by = wb * eta;
+        let common = if rho.val() < -0.9 && ((b.val() - a.val()) * remaining.val()).abs() <= 0.25 {
+            let d = (b - a) * remaining;
+            let diff = (eta - sigma) * wa - eta * d * exponential_b(a * remaining, d, 1.);
+            diff + ax * (T::one() + rho)
+        } else {
+            by + ax * rho
+        };
+        (ax, common)
+    }
 }
 
 /// Two correlated Gaussian short-rate factors with a deterministic shift
@@ -348,50 +394,16 @@ pub struct G2PlusPlus<T: Real> {
     pub rho: T,
 }
 impl<T: Real> G2PlusPlus<T> {
-    fn phi1(z: T) -> T {
-        with_primal(decay_ratio(z), decay_ratio(z.val()))
-    }
     pub fn b_fn(z: T, tau: f64) -> T {
-        Self::phi1(z * tau) * tau
+        decay_ratio(z * tau) * tau
     }
 
     pub(crate) fn integrated_b_product(a: T, b: T, t: f64) -> T {
-        with_primal(
-            integrated_b_product(a, b, t),
-            integrated_b_product(a.val(), b.val(), t),
-        )
+        integrated_b_product(a, b, t)
     }
 
     pub(crate) fn b_difference(z: T, other: T, t: f64) -> T {
-        with_primal(
-            exponential_b(z, other, t),
-            exponential_b(z.val(), other.val(), t),
-        )
-    }
-
-    // Beyond 40 mean-reversion times the loadings have reached their limits.
-    fn integrate_loadings(&self, t: f64, mut add: impl FnMut(f64, f64)) {
-        let stop = if self.a.val() > 0. {
-            t.min(40. / self.a.val())
-        } else {
-            t
-        };
-        let rule = gauss_legendre(32);
-        for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
-            add((1. + node) * 0.5 * stop, weight * 0.5 * stop);
-        }
-        if stop < t {
-            add(t, t - stop);
-        }
-    }
-
-    fn standard_deviation(p: T, residual: T) -> T {
-        let vol = (p * p + residual).sqrt();
-        if p.val() == 0. || vol.val() == 0. {
-            vol
-        } else {
-            p.abs() + quotient(residual, vol + p.abs())
-        }
+        exponential_b(z, other, t)
     }
 
     // Return the variance as parallel² + residual. Keeping the main loading
@@ -408,40 +420,14 @@ impl<T: Real> G2PlusPlus<T> {
             return (T::zero(), total);
         }
         let m = self.ordered_factors();
-        let gap = m.b - m.a;
-        // Express the difference as (sigma-eta) A + eta (b-a) D, where
-        // A is the first loading and D its divided difference, regular at a=b.
-        let (mut aa, mut ad, mut dd) = (T::zero(), T::zero(), T::zero());
-        m.integrate_loadings(t, |u, weight| {
-            let (delay, tenor) = exposure(u);
-            let a = Self::b_fn(m.a, tenor);
-            let d = Self::b_difference(m.a, gap, tenor)
-                + Self::b_fn(gap, delay) * Self::b_fn(m.b, tenor);
-            let w = (-m.a * (2. * delay)).exp() * weight;
-            aa += a * a * w;
-            ad += a * d * w;
-            dd += d * d * w;
-        });
-
-        // Project onto the larger component. The perpendicular component
-        // is quadratic in the smaller coefficient, including at a tie.
-        let (mut x, mut y) = (m.sigma - m.eta, m.eta * gap);
-        if x.val().abs() * aa.val().sqrt() < y.val().abs() * dd.val().sqrt() {
-            std::mem::swap(&mut x, &mut y);
-            std::mem::swap(&mut aa, &mut dd);
-        }
-        let length = aa.sqrt();
-        let projection = quotient(ad, length);
-        let parallel = x * length + y * projection;
-        let residual = y * y * (dd - projection * projection).max_val(T::zero())
-            + (T::one() + self.rho) * cross * 2.;
-        (parallel, residual)
+        let (_, parallel, residual) = b_difference_parts(m.a, m.b, m.sigma, m.eta, t, exposure);
+        (parallel, residual + (T::one() + self.rho) * cross * 2.)
     }
 
     pub fn v_fn(&self, t: f64) -> T {
         let diagonal = |k: T| {
             let z = k * t;
-            with_primal(integrated_decay_square(z), integrated_decay_square(z.val())) * (t * t * t)
+            integrated_decay_square(z) * (t * t * t)
         };
         let sum =
             self.sigma * self.sigma * diagonal(self.a) + self.eta * self.eta * diagonal(self.b);
@@ -450,8 +436,7 @@ impl<T: Real> G2PlusPlus<T> {
         p * p + r
     }
     pub fn a_factor<C: YieldTermStructure<T> + ?Sized>(&self, curve: &C, t: f64, big_t: f64) -> T {
-        quotient(curve.discount_factor(big_t), curve.discount_factor(t))
-            * (T::from_f64(0.5) * (self.v_fn(big_t - t) - self.v_fn(big_t) + self.v_fn(t))).exp()
+        self.discount_bond(curve, t, big_t, T::zero(), T::zero())
     }
     pub fn discount_bond<C: YieldTermStructure<T> + ?Sized>(
         &self,
@@ -462,8 +447,14 @@ impl<T: Real> G2PlusPlus<T> {
         y: T,
     ) -> T {
         let tau = big_t - t;
-        self.a_factor(curve, t, big_t)
-            * (-Self::b_fn(self.a, tau) * x - Self::b_fn(self.b, tau) * y).exp()
+        if tau == 0. {
+            return T::one();
+        }
+        let p_u = curve.discount_factor(big_t);
+        let p_t = curve.discount_factor(t);
+        let adjustment = (self.v_fn(tau) - self.v_fn(big_t) + self.v_fn(t)) * 0.5;
+        let exponent = adjustment - Self::b_fn(self.a, tau) * x - Self::b_fn(self.b, tau) * y;
+        crate::sv_cheyette::affine_bond_value(p_t, p_u, exponent)
     }
     pub fn sigma_p(&self, expiry: f64, maturity: f64) -> T {
         self.bond_ratio_vol(expiry, expiry, maturity)
@@ -476,13 +467,26 @@ impl<T: Real> G2PlusPlus<T> {
         let loading = |k: T| (-k * (start - expiry)).exp() * Self::b_fn(k, maturity - start);
         let x = self.sigma * loading(self.a);
         let y = self.eta * loading(self.b);
+        let peak = x.val().abs().max(y.val().abs());
+        if peak > 0. && !(1e-100..=1e100).contains(&peak) {
+            let pair = OuPair::new(self.a, self.b, self.rho, T::from_f64(expiry));
+            let (lx, ly) = pair.average_loadings(
+                self.a,
+                self.b,
+                self.sigma * (-self.a * (start - expiry)).exp(),
+                self.eta * (-self.b * (start - expiry)).exp(),
+                self.rho,
+                T::from_f64(maturity - start),
+            );
+            return hypot(lx, ly) * (maturity - start).abs();
+        }
         let va = Self::b_fn(self.a * 2.0, expiry);
         let vb = Self::b_fn(self.b * 2.0, expiry);
         let cross = Self::b_fn(self.a + self.b, expiry);
         let (p, r) = self.variance_parts(expiry, x * x * va + y * y * vb, x * y * cross, |u| {
             (start - expiry + u, maturity - start)
         });
-        Self::standard_deviation(p, r)
+        projected_std_dev(p, r)
     }
     pub fn discount_bond_option<C: YieldTermStructure<T>>(
         &self,
@@ -495,7 +499,14 @@ impl<T: Real> G2PlusPlus<T> {
         let p0 = curve.discount_factor(maturity);
         let pe = curve.discount_factor(expiry);
         let sp = self.sigma_p(expiry, maturity);
-        bond_option(p0, pe * strike, sp, is_call)
+        let gap = if (p0.val() - pe.val()).abs() <= f64::EPSILON.sqrt() * pe.val()
+            && (1. - strike).abs() < 0.5
+        {
+            (discount_growth(curve, maturity, p0, expiry, pe) + (1. - strike)) * pe
+        } else {
+            p0 - pe * strike
+        };
+        ql_vol::black76_with_difference(p0, pe * strike, gap, sp, T::one(), is_call)
     }
     pub fn swaption_price<C: YieldTermStructure<T>>(
         &self,
@@ -509,8 +520,9 @@ impl<T: Real> G2PlusPlus<T> {
     /// European swaption with deterministic forward/OIS basis ratios. A single
     /// coupon is priced as an exchange option on two bonds.
     /// The outer normal integral uses at least 24 Legendre nodes on six
-    /// standard deviations either side of zero. Without a unique exercise
-    /// boundary the inner positive-part integral uses at least 64 nodes.
+    /// standard deviations either side of zero. Physical settlement integrates
+    /// all exercise regions analytically along the terminal-bond axis. Cash
+    /// settlement uses at least 64 inner nodes without a unique boundary.
     ///
     /// Equal mean reversions reduce to one OU factor at every correlation.
     /// The reduction retains first derivatives away from exact cancellation.
@@ -529,17 +541,103 @@ impl<T: Real> G2PlusPlus<T> {
         let n_payments = swap.swap_times.len() - 1;
         let t_exp = swap.expiry;
         let ratios = forward_basis(ois_discount, ibor_forward, &swap.swap_times);
-        if let &[start, maturity] = swap.swap_times.as_slice() {
-            let model = self.ordered_factors();
+        let start = swap.swap_times[0];
+        let maturity = swap.swap_times[n_payments];
+        let physical = swap.settlement == SwaptionSettlement::Physical;
+        let model = self.ordered_factors();
+        let initial = ois_discount.discount_factor(start) * ratios[0];
+        // At tiny yields two quoted discount factors may both round to one.
+        let growth = |lo, hi| {
+            discount_growth(
+                ibor_forward,
+                lo,
+                ibor_forward.discount_factor(lo),
+                hi,
+                ibor_forward.discount_factor(hi),
+            )
+        };
+        if n_payments == 1
+            || (physical
+                && swap.strike == 0.
+                && ratios[1..]
+                    .iter()
+                    .all(|r| r.val() == 1. && !r.has_nonzero_derivative_lanes()))
+        {
+            let end = ois_discount.discount_factor(maturity);
+            let dcf = maturity - start;
+            let redemption = swap.strike.mul_add(dcf, 1.);
+            let cash = end * redemption;
+            let gap = if (initial.val() - end.val()).abs() <= f64::EPSILON.sqrt() * end.val() {
+                end * (growth(start, maturity) - swap.strike * dcf)
+            } else {
+                initial - cash
+            };
+            let vol = model.bond_ratio_vol(t_exp, start, maturity);
             return one_coupon_option(
-                ois_discount.discount_factor(start),
-                ois_discount.discount_factor(maturity),
+                initial,
+                cash,
+                gap,
                 ratios[0],
-                1. + swap.strike * (maturity - start),
-                model.bond_ratio_vol(t_exp, start, maturity),
+                vol,
                 swap.is_payer,
                 swap.settlement,
             ) * swap.notional;
+        }
+        let coupons: Vec<_> = swap
+            .swap_times
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| {
+                let tau = w[1] - w[0];
+                if i + 1 == n_payments {
+                    T::from_f64(swap.strike.mul_add(tau, 1.))
+                } else {
+                    T::one() - ratios[i + 1] + swap.strike * tau
+                }
+            })
+            .collect();
+        let n = n_quad.max(24);
+        if physical {
+            // Under the start-bond measure the start leg is constant. Bond
+            // ratios use incremental loadings, including for a deferred start.
+            let pair = OuPair::new(model.a, model.b, model.rho, T::from_f64(t_exp));
+            let (sigma, eta) = (
+                model.sigma * (-model.a * (start - t_exp)).exp(),
+                model.eta * (-model.b * (start - t_exp)).exp(),
+            );
+            let mut bonds = Vec::with_capacity(n_payments);
+            let mut gap = CashSum::new(initial);
+            for (&ti, &coupon) in swap.swap_times[1..].iter().zip(&coupons) {
+                let tau = ti - start;
+                let flow = ois_discount.discount_factor(ti) * coupon;
+                let (x, y) = pair.average_loadings(
+                    model.a,
+                    model.b,
+                    sigma,
+                    eta,
+                    model.rho,
+                    T::from_f64(tau),
+                );
+                bonds.push((flow, x * tau, y * tau));
+                gap.add(-flow);
+            }
+            let gap = gap.value();
+            if t_exp == 0.
+                || bonds
+                    .iter()
+                    .all(|&(_, x, y)| x.val() == 0. && y.val() == 0.)
+            {
+                return (if swap.is_payer { gap } else { -gap }).max_val(T::zero()) * swap.notional;
+            }
+            let rule = gauss_legendre(n);
+            let nodes = rule.nodes().iter().zip(rule.weights()).map(|(&x, &w)| {
+                let z = x * 6.;
+                (z, w * z.norm_pdf())
+            });
+            return match physical_swaption_pair(&mut bonds, initial, gap, nodes) {
+                Ok((p, q)) => (if swap.is_payer { p } else { q }) * swap.notional,
+                Err(_) => T::from_f64(f64::NAN),
+            };
         }
         let model = self.swaption_factors();
         let sign = if swap.is_payer { 1.0 } else { -1.0 };
@@ -580,24 +678,11 @@ impl<T: Real> G2PlusPlus<T> {
                 (x.val() - x0.val()) * dx.val() + (y.val() - y0.val()) * dy.val() > 0.
             })
         {
-            let (c, s) = (quotient(dx, length), quotient(dy, length));
+            let (c, s) = (dx / length, dy / length);
             for (_, x, y) in &mut bonds {
                 (*x, *y) = (*x * s - *y * c, *x * c + *y * s);
             }
         }
-        let coupons: Vec<_> = swap
-            .swap_times
-            .windows(2)
-            .enumerate()
-            .map(|(i, w)| {
-                let paid = T::from_f64(1. + swap.strike * (w[1] - w[0]));
-                if i + 1 == n_payments {
-                    paid
-                } else {
-                    paid - ratios[i + 1]
-                }
-            })
-            .collect();
         let relative: Vec<_> = bonds[1..].iter().map(|&(_, _, b)| b - bonds[0].2).collect();
         // A negative coupon adds to the start leg. The ratio of the two
         // positive legs is monotone if their factor loadings do not overlap.
@@ -611,7 +696,6 @@ impl<T: Real> G2PlusPlus<T> {
             }
         }
         let monotone = ratios[0].val() > 0. && end_min.is_finite() && start_max < end_min;
-        let n = n_quad.max(24);
         let rule = gauss_legendre(n);
         let mut fallback_rule = None;
         let mut lambda = vec![T::zero(); n_payments];
@@ -631,16 +715,7 @@ impl<T: Real> G2PlusPlus<T> {
             } else {
                 None
             };
-            let value = if let Some(h) = boundary
-                && swap.settlement == SwaptionSettlement::Physical
-            {
-                let moment = |b: T| (b * b * 0.5).exp() * (-(h + b) * sign).norm_cdf();
-                let mut value = start * moment(bonds[0].2);
-                for (&cash, &(_, _, b)) in lambda.iter().zip(&bonds[1..]) {
-                    value -= cash * moment(b);
-                }
-                value * sign
-            } else {
+            let value = {
                 // Cash settlement depends on the state at exercise. Retain the
                 // moving integration limit when differentiating the payoff.
                 let cap = T::from_f64(6.);
@@ -709,7 +784,7 @@ impl<T: Real> G2PlusPlus<T> {
             if !residual.all_lanes_finite() || !slope.all_lanes_finite() || slope.val() <= 0.0 {
                 return None;
             }
-            y -= quotient(residual, slope);
+            y -= residual / slope;
         }
         let (residual, _) = residual_and_slope(y);
         (y.all_lanes_finite()
@@ -719,31 +794,21 @@ impl<T: Real> G2PlusPlus<T> {
     }
 }
 
-// A scalar and its AD variants divide differently. Use the same Black
-// primal at the exercise decision to keep the chosen branch identical.
-fn bond_option<T: Real>(asset: T, cash: T, vol: T, call: bool) -> T {
-    use ql_vol::black76_undiscounted as black;
-    with_primal(
-        black(asset, cash, vol, T::one(), call),
-        black(asset.val(), cash.val(), vol.val(), 1., call),
-    )
-}
-
 // A single floating coupon and its fixed leg exchange two bonds.
 // The par-yield annuity differs from the physical one by the basis ratio.
 fn one_coupon_option<T: Real>(
-    start: T,
-    end: T,
+    asset: T,
+    cash: T,
+    gap: T,
     basis: T,
-    redemption: f64,
     vol: T,
     payer: bool,
     settlement: SwaptionSettlement,
 ) -> T {
-    let v = bond_option(start * basis, end * redemption, vol, payer);
+    let v = ql_vol::black76_with_difference(asset, cash, gap, vol, T::one(), payer);
     match settlement {
         SwaptionSettlement::Physical => v,
-        SwaptionSettlement::CashParYield => quotient(v, basis),
+        SwaptionSettlement::CashParYield => v / basis,
     }
 }
 
@@ -755,19 +820,26 @@ fn forward_basis<T: Real>(
     times
         .windows(2)
         .map(|w| {
-            let d = quotient(
+            let (d0, d1) = (
                 ois_discount.discount_factor(w[0]),
                 ois_discount.discount_factor(w[1]),
             );
-            let f = quotient(
+            let (f0, f1) = (
                 ibor_forward.discount_factor(w[0]),
                 ibor_forward.discount_factor(w[1]),
             );
+            if !(d0.val() / d1.val()).is_normal() || !(f0.val() / f1.val()).is_normal() {
+                return (log_discount_ratio(ibor_forward, w[0], f0, w[1], f1)
+                    - log_discount_ratio(ois_discount, w[0], d0, w[1], d1))
+                .exp();
+            }
+            let d = d0 / d1;
+            let f = f0 / f1;
             // Exact unit primal and zero forward jets for a shared curve.
             if f.val() < 0.5 * d.val() {
-                quotient(f, d)
+                f / d
             } else {
-                T::one() + quotient(f - d, d)
+                T::one() + (f - d) / d
             }
         })
         .collect()
@@ -795,12 +867,12 @@ fn payer_swap_value<T: Real>(
     if settlement == SwaptionSettlement::Physical {
         return floating - annuity * strike;
     }
-    let rate = quotient(floating, annuity);
+    let rate = floating / annuity;
     let mut discount = start;
     let mut cash_annuity = T::zero();
     for w in times.windows(2) {
         let tau = w[1] - w[0];
-        discount = quotient(discount, T::one() + rate * tau);
+        discount /= T::one() + rate * tau;
         cash_annuity += discount * tau;
     }
     cash_annuity * (rate - strike)
@@ -856,7 +928,7 @@ impl<T: Real> G2PlusPlus<T> {
             model.a
         } else {
             let weight = model.eta * (model.eta + model.rho * model.sigma);
-            model.a + quotient((model.b - model.a) * weight, variance)
+            model.a + (model.b - model.a) * weight / variance
         };
         Self {
             a: reversion,
@@ -875,7 +947,7 @@ impl<T: Real> G2PlusPlus<T> {
         let syx = if sx.val() == 0. {
             T::zero()
         } else {
-            quotient(self.rho * Self::b_fn(self.a + self.b, t), sx)
+            self.rho * Self::b_fn(self.a + self.b, t) / sx
         };
         let residual = (sy - syx) * (sy + syx);
         let orth = if residual.val() > 1e-5 * sy.val() * sy.val() {
@@ -885,14 +957,14 @@ impl<T: Real> G2PlusPlus<T> {
             // Brownian driver. Center B(b-a,u) before squaring its loading.
             let gap = self.b - self.a;
             let twice = self.a * 2.;
-            let mean = quotient(Self::b_difference(twice, gap, t), Self::b_fn(twice, t));
+            let mean = Self::b_difference(twice, gap, t) / Self::b_fn(twice, t);
             let mut variance = T::zero();
-            self.integrate_loadings(t, |u, w| {
+            integrate_loadings(self.a.val(), t, |u, w| {
                 let d = Self::b_fn(gap, u) - mean;
                 variance += d * d * (-twice * u).exp() * w;
             });
             let parallel = self.rho * gap * variance.sqrt();
-            Self::standard_deviation(
+            projected_std_dev(
                 parallel,
                 sy * sy * (T::one() - self.rho) * (T::one() + self.rho),
             )
@@ -907,10 +979,10 @@ impl<T: Real> G2PlusPlus<T> {
     }
 
     pub fn sigma_x(&self, t: f64) -> T {
-        (self.sigma * self.sigma * Self::b_fn(self.a * 2.0, t)).sqrt()
+        self.sigma.abs() * Self::b_fn(self.a * 2.0, t).sqrt()
     }
     pub fn sigma_y(&self, t: f64) -> T {
-        (self.eta * self.eta * Self::b_fn(self.b * 2.0, t)).sqrt()
+        self.eta.abs() * Self::b_fn(self.b * 2.0, t).sqrt()
     }
 }
 
@@ -931,8 +1003,8 @@ impl<T: Real> GaussianState<T> {
         let y = by * self.syy;
         let length = (x * x + y * y).sqrt();
         if length.val() > 0. {
-            self.c = quotient(x, length);
-            self.s = quotient(y, length);
+            self.c = x / length;
+            self.s = y / length;
         }
         self
     }
@@ -944,11 +1016,11 @@ impl<T: Real> GaussianState<T> {
     }
 
     fn coordinates(&self, x: T, y: T) -> (T, T) {
-        let z = quotient(x, self.sx);
+        let z = x / self.sx;
         let u = if self.syy.val() == 0. {
             T::zero()
         } else {
-            quotient(y - self.syx * z, self.syy)
+            (y - self.syx * z) / self.syy
         };
         (z * self.c + u * self.s, u * self.c - z * self.s)
     }
@@ -1003,7 +1075,7 @@ fn positive_integral<T: Real>(row: &[T], mut project: impl FnMut(usize, T, T)) -
             ),
             // A linear crossing remains identifiable at a multiple cubic root.
             Err(_) => {
-                let h = quotient(a, a - b);
+                let h = a / (a - b);
                 (a * h * 0.5, a * h * h * (1. / 6.))
             }
         };
@@ -1181,7 +1253,7 @@ impl G2ppBermudanSwaptionEngine {
                 .iter()
                 .map(|&u| {
                     let (bx, by) = loadings(u);
-                    let mean = quotient(ois_discount.discount_factor(u), terminal_df);
+                    let mean = ois_discount.discount_factor(u) / terminal_df;
                     state.bond(mean, bx, by)
                 })
                 .collect();
@@ -1239,11 +1311,13 @@ impl G2ppBermudanSwaptionEngine {
                     expectation(x, y)
                 } else if let Some(vol) = final_vol {
                     let i = remaining.len() - 2;
+                    let asset = bond(i) * remaining_basis[i];
+                    let cash = T::from_f64(bermudan.strike.mul_add(terminal - remaining[i], 1.));
                     one_coupon_option(
-                        bond(i),
-                        T::one(),
+                        asset,
+                        cash,
+                        asset - cash,
                         remaining_basis[i],
-                        1. + bermudan.strike * (terminal - remaining[i]),
                         vol,
                         bermudan.is_payer,
                         bermudan.settlement,
@@ -1294,7 +1368,7 @@ impl G2ppBermudanSwaptionEngine {
                 if total.val() > 0. {
                     let from_hold = pv + terminal_df * take;
                     let from_exercise = immediate + terminal_df * wait;
-                    pv = from_hold + (from_exercise - from_hold) * quotient(take, total);
+                    pv = from_hold + (from_exercise - from_hold) * (take / total);
                 }
                 pv = pv.max_val(floor);
             }
@@ -1332,80 +1406,91 @@ pub struct FongVasicekStochVolShortRateReport<T: Real = f64> {
     pub vasicek_constant_vol_bond_price: T,
     pub stochastic_vol_convexity_premium_bps: T,
 }
+/// Fong–Vasicek (1991) under the pricing measure with instantaneous correlation
+/// rho. The bond is exp(A − B r + C v), so its variance duration is −C.
+/// The continuously compounded yield at zero maturity is the short rate.
+/// The fixed-step approximation assumes a finite exponential moment.
 pub fn price_fong_vasicek_stochastic_vol_bond<T: Real>(
     s: &FongVasicekStochVolShortRateSpec<T>,
 ) -> FongVasicekStochVolShortRateReport<T> {
     let t = s.maturity_tau;
-    let a = s.rate_mean_reversion_alpha;
-    let at = a * t;
-    let b = G2PlusPlus::<T>::phi1(at) * t;
+    let at = s.rate_mean_reversion_alpha * t;
+    let gt = s.vol_mean_reversion_gamma * t;
+    let xi = s.vol_of_vol_xi * t * t;
     let vbar = s.long_run_variance_v_bar.max_val(T::zero());
-    // The two variance terms in the Vasicek intercept have a removable
-    // singularity at a=0.  Evaluate their joint series there instead of
-    // manufacturing a 1e-12 denominator (which also destroys AD lanes).
-    let vbar_term = if at.val().abs() < 1e-3 {
-        let at2 = at * at;
-        let at3 = at2 * at;
-        let at4 = at3 * at;
-        vbar * t
-            * t
-            * t
-            * (T::from_f64(1.0 / 6.0) - at * 0.125 + T::from_f64(7.0 / 120.0) * at2
-                - at3 * (1.0 / 48.0)
-                + T::from_f64(31.0 / 5040.0) * at4)
-    } else {
-        // This is algebraically equal to the two closed-form variance terms
-        // in `avas`, but keeps the original sign and all AD lanes.
-        quotient(-vbar * (b - t), T::from_f64(2.0) * a * a)
-            - quotient(vbar * b * b, T::from_f64(4.0) * a)
+    let v0 = s.initial_variance_v0;
+    let (initial, drift) = mean_reverting_weights(at);
+    let b = initial * t;
+    let mean_rate = initial * s.initial_short_rate_r0 + drift * s.long_run_rate_r_bar;
+    let gaussian = integrated_decay_square(at) * 0.5;
+
+    // In units of maturity, c=C/t³ satisfies
+    // c' = b²/2 − gamma*t*c + N, N=xi*c*(xi*c/2 − rho*b).
+    // Exponential RK4 integrates the linear decay exactly, including stiff
+    // variance reversion. The weights integrate a quadratic forcing per step.
+    const STEPS: usize = 64;
+    const H: f64 = 1. / STEPS as f64;
+    let x = gt * H;
+    let half = (-x * 0.5).exp();
+    let q = decay_ratio(x * 0.5) * (0.5 * H);
+    let [m0, m1, m2, ..] = exponential_moments(x);
+    let w0 = (m2 * 2. - m1) * H;
+    let wh = (m1 - m2) * (2. * H);
+    let w1 = (m0 - m1 * 3. + m2 * 2.) * H;
+    let loading = |u: f64| decay_ratio(at * u) * u;
+    let forcing = |b: T, c: T| {
+        let z = xi * c;
+        let n = z * (z * 0.5 - s.correlation_rho * b);
+        (b * b * 0.5 + n, n)
     };
-    let avas = (b - t) * s.long_run_rate_r_bar + vbar_term;
-    let pconst = (avas - b * s.initial_short_rate_r0).exp();
-    let dt = t * (1.0 / 64.0);
-    let half_dt = dt * 0.5;
-    let dt_over_6 = dt * (1.0 / 6.0);
     let mut c = T::zero();
-    let mut av = T::zero();
-    let deriv = |u: T, cc: T, _aa: T| -> (T, T) {
-        let bu = G2PlusPlus::<T>::phi1(a * u) * u;
-        let dc = -T::from_f64(0.5) * bu * bu
-            - (s.vol_mean_reversion_gamma - s.correlation_rho * s.vol_of_vol_xi * bu) * cc
-            + T::from_f64(0.5) * s.vol_of_vol_xi * s.vol_of_vol_xi * cc * cc;
-        let da = -a * s.long_run_rate_r_bar * bu
-            + vbar * bu * bu
-            + s.vol_mean_reversion_gamma * vbar * cc;
-        (dc, da)
-    };
-    let mut u = T::zero();
-    for _ in 0..64 {
-        let (k1c, k1a) = deriv(u, c, av);
-        let (k2c, k2a) = deriv(u + half_dt, c + half_dt * k1c, av + half_dt * k1a);
-        let (k3c, k3a) = deriv(u + half_dt, c + half_dt * k2c, av + half_dt * k2a);
-        let (k4c, k4a) = deriv(u + dt, c + dt * k3c, av + dt * k3a);
-        c += dt_over_6 * (k1c + T::from_f64(2.0) * k2c + T::from_f64(2.0) * k3c + k4c);
-        av += dt_over_6 * (k1a + T::from_f64(2.0) * k2a + T::from_f64(2.0) * k3a + k4a);
-        u += dt;
+    let mut nonlinear = T::zero();
+    let mut integral = T::zero();
+    let mut b0 = T::zero();
+    for i in 0..STEPS {
+        let bh = loading((i as f64 + 0.5) * H);
+        let b1 = loading((i + 1) as f64 * H);
+        let (f1, n1) = forcing(b0, c);
+        let c2 = half * c + q * f1;
+        let (f2, n2) = forcing(bh, c2);
+        let c3 = half * c + q * f2;
+        let (f3, n3) = forcing(bh, c3);
+        let c4 = half * c2 + q * (f3 * 2. - f1);
+        let (f4, n4) = forcing(b1, c4);
+        integral += (c + (c2 + c3) * 2. + c4) * (H / 6.);
+        nonlinear += (n1 + (n2 + n3) * 2. + n4) * (H / 6.);
+        c = half * half * c + w0 * f1 + wh * (f2 + f3) + w1 * f4;
+        b0 = b1;
     }
-    let p = (av - b * s.initial_short_rate_r0 + c * s.initial_variance_v0).exp();
-    let y = quotient(-p.ln(), t.max_val(T::from_f64(1e-12)));
-    let prem = quotient(
-        quotient(p, pconst).ln() * T::from_f64(1e4),
-        t.max_val(T::from_f64(1e-12)),
-    );
+    // c(1) + gamma*t*integral(c) = Gaussian contribution + integral(N).
+    // Recover the larger term by subtraction so zero reversions are exact.
+    let target = if gt.val() < 0.5 {
+        let target = gt * integral;
+        c = gaussian + nonlinear - target;
+        target
+    } else {
+        gaussian + nonlinear - c
+    };
+    let y = mean_rate - (v0 * c + vbar * target) * t * t;
+    let premium = ((v0 - vbar) * c + vbar * nonlinear) * t * t;
+    let c = c * t * t * t;
     FongVasicekStochVolShortRateReport {
-        zero_coupon_bond_price: p,
+        zero_coupon_bond_price: (-y * t).exp(),
         continuously_compounded_yield: y,
         riccati_rate_loading_b: b,
         riccati_variance_loading_c: c,
-        riccati_intercept_a: av,
+        riccati_intercept_a: (vbar * target * t * t - drift * s.long_run_rate_r_bar) * t,
         rate_duration_dr: b,
         volatility_duration_dv: -c,
-        vasicek_constant_vol_bond_price: pconst,
-        stochastic_vol_convexity_premium_bps: prem,
+        vasicek_constant_vol_bond_price: ((vbar * gaussian * t * t - mean_rate) * t).exp(),
+        stochastic_vol_convexity_premium_bps: premium * 1e4,
     }
 }
 
-/// Hunt--Kennedy--Pelsser terminal-measure Markov-functional range-accrual engine.
+/// Nine-node approximation inspired by Hunt, Kennedy and Pelsser (2000).
+/// The smile tilt preserves each forward mean. The backward step mixes the
+/// current node with the unconditional grid mean. This approximates dependence
+/// and does not calibrate a full terminal-bond numeraire from digital prices.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HuntKennedyMarkovFunctionalSpec<T: Real = f64> {
     pub fixing_times: Vec<T>,
@@ -1429,7 +1514,12 @@ pub struct HuntKennedyMarkovFunctionalReport<T: Real = f64> {
     pub embedded_bermudan_call_value: T,
 }
 fn hk_smooth_pos<T: Real>(x: T) -> T {
-    T::from_f64(0.5) * (x + (x * x + T::from_f64(1e-12)).sqrt())
+    let r = hypot(x, T::from_f64(1e-6));
+    if x.val() < 0. {
+        T::from_f64(0.5e-12) / (r - x)
+    } else {
+        x * 0.5 + r * 0.5
+    }
 }
 pub fn evaluate_hunt_kennedy_markov_functional_range_accrual<T: Real>(
     s: &HuntKennedyMarkovFunctionalSpec<T>,
@@ -1450,38 +1540,45 @@ pub fn evaluate_hunt_kennedy_markov_functional_range_accrual<T: Real>(
     for i in 0..n {
         let f = s.initial_forwards[i];
         let vol = s.market_caplet_vols[i].abs();
-        let ti = s.fixing_times[i].max_val(T::from_f64(1e-10));
+        let ti = s.fixing_times[i].max_val(T::zero());
         let tprev = if i == 0 {
             T::zero()
         } else {
             s.fixing_times[i - 1]
         };
-        let dt = (ti - tprev).max_val(T::from_f64(1e-8));
+        let dt = (ti - tprev).max_val(T::zero());
         dts.push(dt);
         let scale = (-mean_rev_abs * ti).exp();
         let vol_sqrt_ti_scale = vol * ti.sqrt() * scale;
-        let mut rates = [T::zero(); 9];
-        for k in 0..9 {
-            let zi = Z_GH9[k];
-            rates[k] = f
-                * (vol_sqrt_ti_scale * T::from_f64(zi)
-                    + eta * T::from_f64(zi * zi - 1.0) * T::from_f64(0.5))
-                .exp();
-        }
+        let mut rates = Z_GH9.map(|z| vol_sqrt_ti_scale * z + eta * (0.5 * (z * z - 1.)));
+        // Normalize the shape, then multiply by the forward. This also
+        // defines the smooth zero-forward limit.
+        let peak = rates
+            .iter()
+            .map(|r| r.val())
+            .fold(f64::NEG_INFINITY, f64::max);
         let mut norm = T::zero();
-        for k in 0..9 {
-            norm += T::from_f64(W_GH9[k]) * rates[k];
+        for (rate, w) in rates.iter_mut().zip(W_GH9) {
+            *rate = (*rate - peak).exp();
+            norm += *rate * w;
         }
-        let f_over_norm = quotient(f, norm);
+        let logistic = |x: T| {
+            let tail = if x.val() < 0. { x.exp() } else { (-x).exp() };
+            if x.val() < 0. {
+                tail / (T::one() + tail)
+            } else {
+                T::one() / (T::one() + tail)
+            }
+        };
         let mut conserved = T::zero();
         let mut p = T::zero();
         let mut cap = T::zero();
         let mut fracs = [T::zero(); 9];
         for k in 0..9 {
-            let l = rates[k] * f_over_norm;
+            let l = f * (rates[k] / norm);
             conserved += T::from_f64(W_GH9[k]) * l;
-            let in_low = T::one() / (T::one() + (-(l - s.range_lower) * T::from_f64(80.0)).exp());
-            let in_high = T::one() / (T::one() + ((l - s.range_upper) * T::from_f64(80.0)).exp());
+            let in_low = logistic((l - s.range_lower) * 80.);
+            let in_high = logistic((s.range_upper - l) * 80.);
             let frac_k = in_low * in_high;
             fracs[k] = frac_k;
             p += T::from_f64(W_GH9[k]) * frac_k;
@@ -1490,21 +1587,33 @@ pub fn evaluate_hunt_kennedy_markov_functional_range_accrual<T: Real>(
         max_err = max_err.max_val((conserved - f).abs());
         fractions.push(p);
         node_fracs.push(fracs);
-        dfs[i + 1] = quotient(dfs[i], T::one() + f.max_val(T::from_f64(-0.99)) * dt);
+        let gross = f.mul_add(dt, T::one());
+        dfs[i + 1] = dfs[i]
+            / if gross.val() > 0. {
+                gross
+            } else {
+                T::one() + f.max_val(T::from_f64(-0.99)) * dt
+            };
         caplets.push(dfs[i + 1] * dt * cap);
     }
     let mut noncall = T::zero();
     for i in 0..n {
         noncall += dfs[i + 1] * s.accrual_coupon_rate * dts[i] * fractions[i];
     }
-    let mut next = [T::zero(); 9];
-    for i in (0..n).rev() {
+    // The final coupon has no remaining continuation to call.
+    let mut next = if n > 0 {
+        let amount = dfs[n] * dts[n - 1] * s.accrual_coupon_rate;
+        node_fracs[n - 1].map(|p| amount * p)
+    } else {
+        [T::zero(); 9]
+    };
+    for i in (0..n.saturating_sub(1)).rev() {
         let dt = dts[i];
         let mut avg = T::zero();
         for k in 0..9 {
             avg += T::from_f64(W_GH9[k]) * next[k];
         }
-        let rho = (-(s.mean_reversion.abs()) * dt).exp();
+        let rho = (-mean_rev_abs * dts[i + 1]).exp();
         let mut cur = [T::zero(); 9];
         let base_coupon = dfs[i + 1] * dt * s.accrual_coupon_rate;
         let base_strike = dfs[i + 1] * dt * s.call_strike_spread.max_val(T::zero());
@@ -1520,7 +1629,11 @@ pub fn evaluate_hunt_kennedy_markov_functional_range_accrual<T: Real>(
     for k in 0..9 {
         callable += T::from_f64(W_GH9[k]) * next[k];
     }
-    callable = callable.min_val(noncall).max_val(T::zero());
+    callable = if n < 2 {
+        noncall
+    } else {
+        callable.min_val(noncall).max_val(T::zero())
+    };
     HuntKennedyMarkovFunctionalReport {
         numeraire_calibration_max_error: max_err,
         terminal_bond_discount_factor: dfs[n],

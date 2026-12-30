@@ -1,15 +1,16 @@
 //! Continuous exercise window for the terminal cash floor.
-use super::{Escrow, Res, ShoutState, dated_rights};
+use super::{
+    Escrow, Hull, Jet, Line, Lock, Res, ShoutState, Stage, Terminal, Wide, bad, checked,
+    dated_rights, density, forward, w,
+};
 use crate::{
     DatedEquityMarket, DatedEquityOption, EquityExercise, EquitySpotSide, HhwFdConfig, HhwFdValue,
-    PdeError,
+    PdeError, SinhGrid1D,
+    fd_models_ext::{build_aligned_time_steps, lagrange_1d_jet},
+    fokker_planck_and_slv::TridiagOp1D,
 };
+use ql_math::scaled_math::{scaled_exp, scaled_exp_m1, scaled_ln};
 use ql_time::Date;
-
-use super::{Hull, Jet, Line, Terminal, Wide, bad, checked, forward, lagrange_1d_jet, w};
-use crate::{SinhGrid1D, fokker_planck_and_slv::TridiagOp1D};
-use ql_math::scaled_math::{scaled_exp, scaled_exp_m1};
-use ql_time::DayCounter;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShoutWindow {
@@ -61,6 +62,21 @@ struct Quote {
     anchor: Wide,
 } // S(t;U)=K + anchor + p(U−U0)
 impl Quote {
+    fn cash(anchor: Wide) -> Self {
+        Self {
+            proportional: false,
+            p: Wide::ZERO,
+            anchor,
+        }
+    }
+    fn terminal(term: Terminal, initial: Wide) -> Self {
+        Self {
+            proportional: false,
+            p: w(term.w),
+            anchor: (initial - term.k) * term.w,
+        }
+    }
+
     // When the reset strike is pU, the signed lock and its remaining Black
     // option are one affine attainable claim (including its volatility risk).
     fn guarantee(self, term: Terminal, u: Wide, post: f64) -> Self {
@@ -100,29 +116,12 @@ fn clock(
 ) -> Res<Vec<Knot>> {
     use EquitySpotSide::{Cum, Ex};
     let (a, t, b) = (o.valuation, o.maturity, win.through);
-    let mut ds = vec![a, from.max(a), b];
+    let mut ds = crate::dated_equity_fd::market_dates(m, a, b)?;
+    ds.push(from.max(a));
     ds.extend(book.cash.iter().map(|(d, _)| *d).filter(|d| *d <= b));
-    for dates in [
-        m.risk_free.knot_dates(),
-        m.carry.knot_dates(),
-        m.variance.knot_dates(),
-    ] {
-        ds.extend(dates.iter().copied().filter(|d| a < *d && *d < b));
-    }
-    // A nonuniform curve clock is specified only at calendar dates. Between
-    // adjacent days interpolate its log factors and variance linearly.
-    if [m.risk_free.clock(), m.carry.clock(), m.variance.clock()]
-        .iter()
-        .any(|dc| !matches!(dc, DayCounter::Act360 | DayCounter::Act365Fixed))
-    {
-        if i64::from(b.days()) - i64::from(a.days()) > 1_000_000 {
-            return Err(PdeError::InvalidGrid);
-        }
-        ds.extend((a.days()..b.days()).map(Date::from_days));
-    }
     ds.sort_unstable();
     ds.dedup();
-    let today_ex = o.today == Ex && o.dividends.iter().any(|&(d, c)| d == a && c > 0.);
+    let today_ex = crate::dated_equity_fd::ex_dividend_snapshot(o);
     let (mut paid, mut j) = (Wide::ZERO, 0);
     let mut knots = Vec::with_capacity(ds.len());
     for d in ds {
@@ -201,53 +200,36 @@ struct Mesh {
     beta: f64,
     bound: f64,
     lower: f64,
-    // Optional affine lower claim guaranteed by the terminal fixing or by
-    // locking at the window close. Store its value at U0, not a rounded intercept.
-    base: Option<Quote>,
     max_slope: f64,
 }
-fn expected_wide(line: Line, u: Wide, pre: f64) -> Wide {
-    let uf = u.to_f64();
-    if line.m == 0. {
-        return if line.c.hi > 0. { line.c } else { Wide::ZERO };
+impl Mesh {
+    // When the relative standard deviation exceeds one, subtracting a
+    // signed lock can turn a bounded put into an unbounded stock claim.
+    // Roll broad puts in cash and broad calls in shares. Removing only
+    // guaranteed constant cash keeps the share payoff bounded near zero.
+    fn base(self, term: Terminal, signed: impl FnOnce() -> Quote, cash: Wide) -> Option<Quote> {
+        if self.beta == self.sd && term.w > 0. {
+            Some(Quote::cash(cash))
+        } else if self.beta == 0. && self.sd * self.sd < std::f64::consts::LN_2 {
+            Some(signed())
+        } else {
+            None
+        }
     }
-    if line.m > 0. {
-        if line.c.hi >= 0. {
-            return line.c + u * line.m;
-        }
-        if pre == 0. {
-            let v = line.c + u * line.m;
-            return if v.hi > 0. { v } else { Wide::ZERO };
-        }
-        let k = -line.c / w(line.m);
-        let sd = pre.sqrt();
-        let d1 = ql_math::scaled_math::scaled_ln(u / k).to_f64() / sd + 0.5 * sd;
-        if (u - k).hi <= 0. && -d1 >= 8. {
-            u * line.m
-                * Wide::from_log_product(1. / std::f64::consts::TAU.sqrt(), -0.5 * d1 * d1)
-                * ql_math::scaled_normal_mills_drop(-d1, sd)
-        } else {
-            w(Hull::new(vec![line]).expected(uf, sd).p)
-        }
+}
+fn expected_wide(line: Line, u: Wide, pre: f64) -> Wide {
+    if pre == 0. || line.m.hi * line.c.hi >= 0. {
+        let v = line.at(u);
+        return if v.hi > 0. { v } else { Wide::ZERO };
+    }
+    let k = -line.c / line.m;
+    let sd = pre.sqrt();
+    let d1 = scaled_ln(u / k).to_f64() / sd + 0.5 * sd;
+    let z = if line.m.hi > 0. { -d1 } else { d1 - sd };
+    if z >= 8. {
+        u * line.m * line.m.hi.signum() * density(d1) * ql_math::scaled_normal_mills_drop(z, sd)
     } else {
-        if line.c.hi <= 0. {
-            return Wide::ZERO;
-        }
-        if pre == 0. {
-            let v = line.c + u * line.m;
-            return if v.hi > 0. { v } else { Wide::ZERO };
-        }
-        let k = line.c / w(-line.m);
-        let sd = pre.sqrt();
-        let d1 = ql_math::scaled_math::scaled_ln(u / k).to_f64() / sd + 0.5 * sd;
-        let d2 = d1 - sd;
-        if (u - k).hi > 0. && d2 >= 8. {
-            u * (-line.m)
-                * Wide::from_log_product(1. / std::f64::consts::TAU.sqrt(), -0.5 * d1 * d1)
-                * ql_math::scaled_normal_mills_drop(d2, sd)
-        } else {
-            w(Hull::new(vec![line]).expected(uf, sd).p)
-        }
+        w(Hull::new(vec![line]).expected(u, sd).p)
     }
 }
 fn geometry(book: &Escrow, knots: &[Knot]) -> Res<Mesh> {
@@ -268,7 +250,7 @@ fn geometry(book: &Escrow, knots: &[Knot]) -> Res<Mesh> {
                 0.
             };
         }
-        mmax = mmax.max(line.m.abs());
+        mmax = mmax.max(line.m.to_f64().abs());
         cmax = cmax.max(line.c.to_f64().abs());
     };
     offer(term.intrinsic(), book.total);
@@ -276,7 +258,7 @@ fn geometry(book: &Escrow, knots: &[Knot]) -> Res<Mesh> {
         if let Some(q) = k.event {
             offer(
                 Line {
-                    m: q.p.to_f64() * term.w,
+                    m: q.p * term.w,
                     c: (q.anchor - q.p * book.initial) * term.w,
                 },
                 k.pre,
@@ -290,43 +272,25 @@ fn geometry(book: &Escrow, knots: &[Knot]) -> Res<Mesh> {
     }
     let beta = if term.w * target > 3. && (lower_wide - gross * 2e-4).hi < 0. {
         target
+    } else if term.w > 0.
+        && book.cash.is_empty()
+        && knots.last().unwrap().pre >= std::f64::consts::LN_2
+    {
+        // A cash-free call is bounded in shares even for a broad distribution.
+        sd
     } else {
         0.
     };
     if !beta.is_finite() || beta.abs() > 90. {
         return Err(bad());
     }
-    let mut pad = 7.5;
-    while (gross * Wide::from_log_product(4., ql_math::normal_log_cdf(-pad)) / lower_wide).to_f64()
-        > 1e-10
-    {
-        pad += 1.;
-        if pad > 90. {
-            return Err(bad());
-        }
-    }
-    let mut base = Quote {
-        proportional: false,
-        p: w(term.w),
-        anchor: (book.initial - term.k) * term.w,
-    };
-    if sd < 1e-4
-        && let Some(q) = knots.last().unwrap().event
-    {
-        let q = q.guarantee(term, book.initial, knots.last().unwrap().remaining.sqrt());
-        if (q.anchor - base.anchor).hi > 0. {
-            base = q;
-        }
-    }
-    let base =
-        (sd < 1e-4 && base.anchor.hi > 0. && base.anchor.to_f64() > 32. * (u * sd)).then_some(base);
+    let pad = super::tail_pad(gross, lower_wide, 1e-10)?;
     Ok(Mesh {
         anchor: book.initial,
         sd,
         beta,
         bound: pad + beta.abs().max((sd - beta).abs()),
         lower,
-        base,
         max_slope: mmax + 1.,
     })
 }
@@ -335,15 +299,29 @@ struct Axis {
     mesh: Mesh,
     term: Terminal,
     grid: SinhGrid1D,
+    unit: i64,
+    // An attainable affine lower claim, stored by value at U0 and slope.
+    base: Option<Quote>,
     du: Vec<Wide>,
     spot: Vec<Wide>,
     weight: Vec<Wide>,
 }
 impl Axis {
-    fn new(m: &Mesh, term: Terminal, n: usize) -> Res<Self> {
+    fn new(m: &Mesh, term: Terminal, n: usize, focus: f64) -> Res<Self> {
         // Centre exactly at the quoted initial state. Work in units of one
         // pre-close standard deviation, even if stock moves round to zero.
-        let grid = SinhGrid1D::new(n, -m.bound, m.bound, 0., 2.);
+        let step = (m.bound / focus).asinh() / (n - 1) as f64;
+        let grid = SinhGrid1D::from_nodes(
+            (0..n)
+                .map(|i| focus * ((2. * i as f64 - (n - 1) as f64) * step).sinh())
+                .collect(),
+        );
+        let high = if m.beta == m.sd {
+            m.anchor
+        } else {
+            m.anchor * scaled_exp(w((m.bound + (m.beta - 0.5 * m.sd).max(0.)) * m.sd))
+        };
+        let unit = super::cash_unit(high).max(super::cash_unit(term.k));
         let du = grid
             .nodes
             .iter()
@@ -352,7 +330,7 @@ impl Axis {
         let weight = grid
             .nodes
             .iter()
-            .map(|&z| scaled_exp(w(-m.beta * z)))
+            .map(|&z| scaled_exp(w(-m.beta * z)).scale_exp2(-unit))
             .collect();
         let spot = grid
             .nodes
@@ -363,9 +341,41 @@ impl Axis {
             mesh: *m,
             term,
             grid,
+            unit,
+            base: m
+                .base(term, || Quote::terminal(term, m.anchor), -term.k)
+                .filter(|q| q.anchor.hi > 0.),
             du,
             spot,
             weight,
+        })
+    }
+    fn read(&self, value: &[f64]) -> Res<Jet> {
+        let mesh = self.mesh;
+        let local = |i: usize| {
+            let rel = [value[i - 1] - value[i], 0., value[i + 1] - value[i]];
+            let (offset, d, g) = lagrange_1d_jet(&self.grid.nodes[i - 1..=i + 1], &rel, 0.);
+            (value[i] + offset, d, g)
+        };
+        let (p, d, g) = local(value.len() / 2);
+        // Average both neighbouring stencils when there is no central
+        // grid point, eliminating the first-order bias in curvature.
+        let (p, d, g) = if value.len().is_multiple_of(2) {
+            let (pl, dl, gl) = local(value.len() / 2 - 1);
+            (pl.midpoint(p), dl.midpoint(d), gl.midpoint(g))
+        } else {
+            (p, d, g)
+        };
+        let b = mesh.beta;
+        let sd = mesh.sd;
+        let x = mesh.anchor;
+        let [p, d, g] = [p, d, g].map(|v| w(v).scale_exp2(self.unit));
+        let delta = (p * b + d) / sd / x;
+        let gamma = (g + d * (2. * b - sd) + p * b * (b - sd)) / sd / sd / x / x;
+        Ok(Jet {
+            p: checked(self.base.map_or(p, |q| q.anchor + p).to_f64())?,
+            d: checked(self.base.map_or(delta, |q| q.p + delta).to_f64())?,
+            g: checked(gamma.to_f64())?,
         })
     }
     // From this event backwards its signed affine lock is a feasible lower
@@ -374,18 +384,14 @@ impl Axis {
     // large cum-dividend intrinsic paid at maturity.
     fn admit(&mut self, v: f64, post: f64, q: Quote, data: &mut [f64]) -> Res<()> {
         let m = self.mesh;
-        if m.sd >= 1e-4 {
+        let Some(new) = m.base(
+            self.term,
+            || q.guarantee(self.term, m.anchor, post),
+            q.anchor - q.p * m.anchor,
+        ) else {
             return Ok(());
-        }
-        let new = q.guarantee(self.term, m.anchor, post);
-        if new.anchor.hi <= 0. || new.anchor.to_f64() <= 32. * (m.anchor.to_f64() * m.sd) {
-            return Ok(());
-        }
-        let old = m.base.unwrap_or(Quote {
-            proportional: false,
-            p: Wide::ZERO,
-            anchor: Wide::ZERO,
-        });
+        };
+        let old = self.base.unwrap_or_else(|| Quote::cash(Wide::ZERO));
         if (new.anchor - old.anchor).hi <= 0. {
             return Ok(());
         }
@@ -397,7 +403,7 @@ impl Axis {
             let change = (new.anchor - old.anchor) + (new.p - old.p) * (self.du[i] * growth + du0);
             *p = checked((w(*p) - change * self.weight[i] * wt).to_f64())?;
         }
-        self.mesh.base = Some(new);
+        self.base = Some(new);
         Ok(())
     }
     fn obstacle(&self, v: f64, post: f64, q: Quote, out: &mut [f64], closing: bool) -> Res<()> {
@@ -409,7 +415,7 @@ impl Axis {
         let move0 = m.anchor * scaled_exp_m1(w(z));
         let growth = scaled_exp(w(z));
         let tilt = scaled_exp(w(-0.5 * m.beta * m.beta * (v / m.sd / m.sd)));
-        let proportional = m
+        let proportional = self
             .base
             .and_then(|_| q.proportional.then(|| q.guarantee(term, m.anchor, post)));
         let intercept = q.anchor - q.p * m.anchor;
@@ -428,15 +434,39 @@ impl Axis {
                 continue;
             }
             let amount = if gap.hi > 0. { gap } else { Wide::ZERO };
-            if u.hi <= 0. || !u.to_f64().is_finite() {
+            let unit = super::cash_unit(u)
+                .max(super::cash_unit(amount))
+                .max(super::cash_unit(term.k));
+            let scaled_u = u.scale_exp2(-unit);
+            if scaled_u.hi <= 0. || !scaled_u.to_f64().is_finite() {
                 return Err(bad());
             }
-            let cash = if let (Some(b), Some(t)) = (m.base, proportional)
+            let price = |t: Terminal, lock: Wide| {
+                w(t.scaled(unit).value(scaled_u, lock.scale_exp2(-unit), post)).scale_exp2(unit)
+            };
+            let cash = if let Some(b) = self.base
+                && term.w > 0.
+                && b.p.is_zero()
+            {
+                // Subtract guaranteed cash before evaluating the residual
+                // in the far-left tail of the share measure.
+                let residual = if gap.hi > 0. {
+                    (intercept - b.anchor) + q.p * u
+                } else {
+                    -b.anchor
+                };
+                let t = Terminal {
+                    k: term.k + b.anchor,
+                    ..term
+                };
+                let v = price(t, residual);
+                if v.hi > 0. { v } else { Wide::ZERO }
+            } else if let (Some(b), Some(t)) = (self.base, proportional)
                 && gap.hi > 0.
             {
                 let v = (t.anchor - b.anchor) + (t.p - b.p) * du;
                 if v.hi > 0. { v } else { Wide::ZERO }
-            } else if let Some(b) = m.base {
+            } else if let Some(b) = self.base {
                 let base = b.anchor + b.p * du;
                 let locked = if gap.hi > 0. {
                     (q.anchor * term.w - b.anchor) + (q.p * term.w - b.p) * du
@@ -447,23 +477,23 @@ impl Axis {
                 let reset = term.k + amount * term.w;
                 let d = (terminal - locked).to_f64() * term.w;
                 let tv = if post == 0. || reset.hi <= 0. {
-                    0.
+                    Wide::ZERO
                 } else {
                     let otm = Terminal {
                         w: if d <= 0. { 1. } else { -1. },
                         k: reset,
                     };
-                    otm.value(u, Wide::ZERO, post)
+                    price(otm, Wide::ZERO)
                 };
                 // Any negative obstacle is dominated by the guaranteed base.
                 let v = (if (terminal - locked).hi > 0. {
                     terminal
                 } else {
                     locked
-                }) + w(tv);
+                }) + tv;
                 if v.hi > 0. { v } else { Wide::ZERO }
             } else {
-                w(term.value(u, amount, post))
+                price(term, amount)
             };
             *pay = checked((cash * self.weight[i] * tilt).to_f64())?;
         }
@@ -592,7 +622,10 @@ impl Policy {
 fn affine_window(book: &Escrow, ks: &[Knot], start: Date) -> Option<Jet> {
     use super::remote::{ETA, score_ok, small};
     let op = ks.iter().find(|k| k.date == start)?;
-    if book.cash.iter().any(|(d, _)| *d >= start)
+    // A terminal cum dividend cancels from the reset strike when its
+    // reserve is unchanged throughout the window.
+    if !(book.reserve(book.index(start, EquitySpotSide::Cum)) - w(book.terminal_cash)).is_zero()
+        || book.terminal_cash > 0. && !(op.ex.p - w(1.)).is_zero()
         || ks.iter().filter(|k| k.date >= start).any(|k| k.carry != 0.)
     {
         return None;
@@ -612,21 +645,23 @@ fn affine_window(book: &Escrow, ks: &[Knot], start: Date) -> Option<Jet> {
         d: (p * wsign + w(beta)).to_f64(),
         g: 0.,
     };
+    if k.hi <= 0. {
+        return Some(j);
+    }
     if op.pre == 0. {
         // Under share measure z=U0/U, E[z−1−ln(z)] = E[elapsed variance]/2
         // at bounded stops. With a=K/U0, the only upside to delaying the
         // signed lock, [−w(p−a z)]+, is ≤ a p/|p−a| · (z−1−ln z).
         // If variance decay costs strictly more, immediate lock is actually
         // optimal on an open neighbourhood (and gamma is exactly zero).
-        let logp = ql_math::scaled_math::scaled_ln(p).to_f64();
+        let logp = scaled_ln(p).to_f64();
         let twice_decay = |v: f64| {
             if v == 0. {
                 return if logp == 0. { f64::INFINITY } else { 0. };
             }
             let sd = v.sqrt();
             let d1 = -logp / sd + 0.5 * sd;
-            (Wide::from_log_product(1. / std::f64::consts::TAU.sqrt(), -0.5 * d1 * d1) / sd)
-                .to_f64()
+            (density(d1) / sd).to_f64()
         };
         // φ(d1)/√v has no interior minimum.
         if (k * p / itm).to_f64() * (1. + 16. * f64::EPSILON)
@@ -639,7 +674,7 @@ fn affine_window(book: &Escrow, ks: &[Knot], start: Date) -> Option<Jet> {
     let s = op.pre.sqrt();
     let t = close.pre.sqrt();
     let cap = |shift: f64| {
-        let d1 = (ql_math::scaled_math::scaled_ln(p * u / k).to_f64() + shift) / t + 0.5 * t;
+        let d1 = (scaled_ln(p * u / k).to_f64() + shift) / t + 0.5 * t;
         let (amount, z) = if wsign > 0. {
             (k, t - d1)
         } else {
@@ -720,7 +755,7 @@ fn certified_zero_in_f64(
         if (k_min - book.initial).hi <= 0. {
             return false;
         }
-        let b = ql_math::scaled_math::scaled_ln(k_min / book.initial).to_f64();
+        let b = scaled_ln(k_min / book.initial).to_f64();
         if !b.is_finite() || b <= 2. * h {
             return false;
         }
@@ -782,7 +817,7 @@ fn certified_zero_in_f64(
         if (book.initial - k_max).hi <= 0. {
             return false;
         }
-        let b = ql_math::scaled_math::scaled_ln(book.initial / k_max).to_f64();
+        let b = scaled_ln(book.initial / k_max).to_f64();
         if !b.is_finite() || b <= 2. * h {
             return false;
         }
@@ -834,12 +869,8 @@ fn solve(
             cfg,
         );
     }
-    if cfg.nx < 15
-        || cfg.nt < 2
-        || cfg.nx > 1_000_000
-        || cfg.nt > 1_000_000
-        || cfg.nt.max(knots.len()) > 250_000_000 / cfg.nx
-    {
+    super::check_grid(cfg)?;
+    if cfg.nt.max(knots.len()) > 250_000_000 / cfg.nx {
         return Err(PdeError::InvalidGrid);
     }
     // A put with nonpositive strike or residual strike with no positive lock,
@@ -875,7 +906,9 @@ fn solve(
             "American shout spatial risks unresolved; refine the mesh",
         ));
     }
-    if mesh.beta != 0. || (mesh.sd < 1e-6 && v.p > 1e3 * mesh.sd * mesh.anchor.to_f64()) {
+    if mesh.beta != 0. && mesh.beta != mesh.sd
+        || (mesh.sd < 1e-6 && v.p > 1e3 * mesh.sd * mesh.anchor.to_f64())
+    {
         let coarse = HhwFdConfig {
             nx: (cfg.nx / 2) | 1,
             nt: cfg.nt.div_ceil(2),
@@ -906,7 +939,7 @@ fn compute(
     from: Date,
     cfg: &HhwFdConfig,
 ) -> Res<(Jet, usize)> {
-    let mut axis = Axis::new(mesh, book.term, cfg.nx)?;
+    let mut axis = Axis::new(mesh, book.term, cfg.nx, 2.)?;
     let mut policy = Policy::new(&axis.grid)?;
     let last = *knots.last().unwrap();
     let mut value = vec![0.; cfg.nx];
@@ -914,6 +947,7 @@ fn compute(
     let close = last.event.ok_or(PdeError::InvalidParameters(
         "window closes before observed spot",
     ))?;
+    axis.admit(last.pre, last.remaining.sqrt(), close, &mut value)?;
     axis.obstacle(last.pre, last.remaining.sqrt(), close, &mut value, true)?;
     let duration = (i64::from(last.date.days()) - i64::from(o.valuation.days())) as f64;
     let mut count = 0;
@@ -969,45 +1003,86 @@ fn compute(
             }
         }
     }
-    let mid = axis
-        .grid
-        .nodes
-        .partition_point(|z| *z < 0.)
-        .clamp(1, value.len() - 2);
-    let rel = [value[mid - 1] - value[mid], 0., value[mid + 1] - value[mid]];
-    let (offset, d, g) = lagrange_1d_jet(&axis.grid.nodes[mid - 1..=mid + 1], &rel, 0.);
-    let p = value[mid] + offset;
-    let b = mesh.beta;
-    let sd = mesh.sd;
-    let x = mesh.anchor;
-    let delta = ((w(p) * b + w(d)) / sd / x).to_f64();
-    let gamma = ((w(g) + w(d) * (2. * b - sd) + w(p) * b * (b - sd)) / sd / sd / x / x).to_f64();
-    let v = Jet {
-        p: checked(axis.mesh.base.map_or(p, |b| (b.anchor + w(p)).to_f64()))?,
-        d: checked(axis.mesh.base.map_or(delta, |b| (b.p + w(delta)).to_f64()))?,
-        g: checked(gamma)?,
-    };
-    if let Some(q) = knots[0].event {
-        let l = q.anchor * book.term.w;
-        let m = q.p.to_f64() * book.term.w;
-        let (l, left, right) = if l.hi < 0. {
-            (Wide::ZERO, 0., 0.)
-        } else if l.is_zero() {
-            (Wide::ZERO, m.min(0.), m.max(0.))
-        } else {
-            (l, m, m)
-        };
-        let immediate = book.term.observed(x, l, left, right, book.total.sqrt());
-        let central = axis
-            .grid
-            .nodes
-            .partition_point(|z| *z < 0.)
-            .min(cfg.nx - 2)
-            .max(1);
-        let exercised = (central - 1..=central + 1).all(|i| obs[i] > 0. && value[i] == obs[i]);
+    let v = axis.read(&value)?;
+    if let (Some(q), Some(side)) = (knots[0].event, knots[0].side) {
+        let mut lock = Lock::default();
+        let line = book.lock_line(o.strike, book.index(o.valuation, side), q.p);
+        lock.offer(q.anchor * book.term.w, line);
+        let immediate = book.term.observed(mesh.anchor, lock, book.total.sqrt());
+        let exercised =
+            ((cfg.nx - 1) / 2 - 1..=cfg.nx / 2 + 1).all(|i| obs[i] > 0. && value[i] == obs[i]);
         if exercised || immediate.p > v.p {
             return Ok((immediate, count));
         }
     }
     Ok((v, count))
+}
+
+// Discrete exercise uses the same normalized heat equation as continuous
+// exercise. Between contractual dates there is no obstacle.
+pub(super) fn bermudan_grid(
+    initial: Wide,
+    term: Terminal,
+    market: &DatedEquityMarket,
+    asof: Date,
+    stages: &[Stage],
+    cfg: &HhwFdConfig,
+    bound: f64,
+) -> Res<(Jet, usize, usize)> {
+    let pre = stages.last().unwrap().pre;
+    let sd = pre.sqrt();
+    let mesh = Mesh {
+        anchor: initial,
+        sd,
+        beta: if pre >= std::f64::consts::LN_2 && term.w > 0. {
+            sd
+        } else {
+            0.
+        },
+        bound,
+        lower: 0.,
+        max_slope: 0.,
+    };
+    let mut axis = Axis::new(&mesh, term, cfg.nx, 0.35)?;
+    let mut policy = Policy::new(&axis.grid)?;
+    let mut values = vec![0.; cfg.nx];
+    let mut obstacle = values.clone();
+    let mut count = 0;
+    for (j, stage) in stages.iter().enumerate().rev() {
+        let post = stage.post.sqrt();
+        let closing = j + 1 == stages.len();
+        for &(_, line) in &stage.h.0 {
+            if line.m.is_zero() && stage.h.0.len() > 1 {
+                continue;
+            }
+            let q = Quote {
+                p: line.m * term.w,
+                anchor: line.at(initial) * term.w,
+                proportional: (line.c * term.w + term.k).is_zero(),
+            };
+            axis.admit(stage.pre, post, q, &mut values)?;
+            axis.obstacle(stage.pre, post, q, &mut obstacle, closing)?;
+            for (p, g) in values.iter_mut().zip(&obstacle) {
+                *p = p.max(*g);
+            }
+        }
+        let to = if j == 0 { asof } else { stages[j - 1].date };
+        let fraction = market.variance.variance_increment(to, stage.date)? / pre;
+        if fraction > 0. {
+            let n = (cfg.nt as f64 * fraction).ceil().max(1.) as usize;
+            if n > 1_000_001 {
+                return Err(PdeError::InvalidGrid);
+            }
+            for (hi, lo, damp) in build_aligned_time_steps(1., n, &[], cfg.damping_steps) {
+                policy.step(
+                    &mut values,
+                    (hi - lo) * fraction,
+                    None,
+                    if damp { 1. } else { 0.5 },
+                )?;
+                count += 1;
+            }
+        }
+    }
+    Ok((axis.read(&values)?, cfg.nx, count))
 }

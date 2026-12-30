@@ -60,6 +60,149 @@ fn sample_ois_history<T: Real>(
 }
 
 #[test]
+fn pending_trs_cash_uses_only_economically_active_fixings() {
+    type D = Dual<1>;
+    let day = |n| d(2025, 1, n);
+    let dc = DayCounter::Act360;
+    let calendar = Arc::new(BitsetCalendar::weekend_only());
+    let curve = FlatForwardCurve::new(day(7), D::zero());
+    let bond =
+        DatedBondTerms::try_new(vec![], day(6), 100., dc.clone(), Compounding::Continuous).unwrap();
+    let empty = BTreeMap::new();
+    let friday = BTreeMap::from([(day(3), D::from_value(0.03))]);
+    let evaluate = |start, rate, gearing, price_pay, history: &BTreeMap<Date, D>| {
+        let leg = BondTrsFundingLeg::from_valuation_schedule(
+            &[start, day(6)],
+            &[day(8)],
+            rate,
+            D::from_value(0.018),
+            gearing,
+            dc.clone(),
+            BondTrsFundingNotional::Fixed(D::from_value(100.)),
+        )
+        .unwrap();
+        DatedBondTrs::try_new(
+            bond.clone(),
+            calendar.clone(),
+            D::from_value(100.),
+            Some(BondTrsPriceQuote::Dirty(D::from_value(100.))),
+            BondTrsPriceConvention::Dirty,
+            vec![start, day(6)],
+            vec![price_pay],
+            false,
+            true,
+            leg,
+        )
+        .unwrap()
+        .price(&BondTrsMarket {
+            bond_discount_curve: &curve,
+            bond_curve_dc: &dc,
+            bond_income_curve: None,
+            funding_discount_curve: &curve,
+            funding_discount_dc: &dc,
+            funding_projection_curve: None,
+            credit: BondCreditParams::default_free(),
+            fx: None,
+            historical_bond_prices: &empty,
+            historical_funding_fixings: history,
+        })
+    };
+    let ibor = |g, pay, hist: &BTreeMap<Date, D>| {
+        evaluate(day(3), BondTrsFundingRate::FloatingIbor, g, pay, hist)
+    };
+    let spread = ibor(D::zero(), day(6), &empty).unwrap();
+    close(spread.net_npv.val, -0.015, 1e-14, "spread only");
+    let deferred = ibor(D::zero(), day(8), &empty).unwrap();
+    assert_eq!(deferred.price_return_npv.val, -100.);
+    assert_eq!(deferred.bond_cashflows_npv.val, 0.);
+    assert_eq!(
+        ibor(D::variable(0., 0), day(6), &empty).unwrap_err(),
+        DatedBondTrsRepoError::MissingRateFixing(day(3))
+    );
+    let risk = ibor(D::variable(0., 0), day(6), &friday).unwrap();
+    close(risk.net_npv.d[0], -0.025, 1e-14, "gearing delta");
+    // Saturday to Monday uses Friday's overnight index for two calendar days.
+    let overnight = BondTrsFundingRate::FloatingOis {
+        calendar: calendar.clone(),
+        overnight_dc: dc.clone(),
+    };
+    let funding = evaluate(day(4), overnight.clone(), D::one(), day(6), &friday).unwrap();
+    close(
+        funding.net_npv.val,
+        -100. * 0.048 * 2. / 360.,
+        1e-13,
+        "weekend OIS",
+    );
+    let saturday = BTreeMap::from([(day(4), D::from_value(0.03))]);
+    assert_eq!(
+        evaluate(day(4), overnight, D::one(), day(6), &saturday).unwrap_err(),
+        DatedBondTrsRepoError::MissingRateFixing(day(3))
+    );
+}
+
+#[test]
+fn repo_weekend_stub_projects_the_whole_overnight_reset() {
+    let friday = d(2025, 1, 3);
+    let saturday = friday.add_days(1);
+    let monday = friday.add_days(3);
+    let dc = DayCounter::Act360;
+    let curve = FlatForwardCurve::new(friday, 0.06);
+    let bond =
+        DatedBondTerms::try_new(vec![], monday, 100., dc.clone(), Compounding::Continuous).unwrap();
+    let market = BondRepoMarket {
+        bond_discount_curve: &curve,
+        bond_curve_dc: &dc,
+        repo_discount_curve: &curve,
+        repo_curve_dc: &dc,
+        ois_discount_curve: None,
+        floating_projection_curve: None,
+        historical_rate_fixings: &BTreeMap::new(),
+    };
+    let repo = DatedBondRepo::try_new(
+        bond,
+        saturday,
+        monday,
+        1.,
+        RepoPurchaseCash::Explicit(100.),
+        BondRepoRate::Floating {
+            index: BondRepoFloatingIndex::Overnight {
+                calendar: Arc::new(BitsetCalendar::weekend_only()),
+                overnight_dc: dc.clone(),
+            },
+            spread: 0.,
+            gearing: 1.,
+        },
+        dc.clone(),
+        true,
+    )
+    .unwrap();
+    let value = repo.price_discounting(&market).unwrap();
+    let reset = (0.06_f64 * 3. / 360.).exp_m1() * 360. / 3.;
+    close(
+        value.effective_repo_rate,
+        reset,
+        1e-13,
+        "projected Friday reset",
+    );
+    let fixed = repo
+        .with_repo_rate(BondRepoRate::Floating {
+            index: BondRepoFloatingIndex::Ibor {
+                fixing_date: friday.add_days(-1),
+            },
+            spread: 0.018,
+            gearing: 0.,
+        })
+        .unwrap();
+    assert_eq!(
+        fixed
+            .price_discounting(&market)
+            .unwrap()
+            .effective_repo_rate,
+        0.018
+    );
+}
+
+#[test]
 fn trs_zero_arbitrage_domestic_funding_replication() {
     let as_of = d(2026, 2, 18);
     let end_1p = d(2027, 2, 18);
@@ -241,6 +384,38 @@ fn trs_zero_arbitrage_domestic_funding_replication() {
         0.0,
         1e-12,
         "multi-period fair spread == 0",
+    );
+    // A TRS pass-through can still be outstanding after the bond has redeemed.
+    let maturity = trs_mp.bond().redemption_date();
+    let rolled_curve = FlatForwardCurve::new(maturity.add_days(1), 0.);
+    let rolled = BondTrsMarket {
+        bond_discount_curve: &rolled_curve,
+        funding_discount_curve: &rolled_curve,
+        credit: BondCreditParams::default_free(),
+        fx: None,
+        ..market
+    };
+    assert!(matches!(
+        trs_mp.price(&rolled),
+        Err(DatedBondTrsRepoError::InvalidDates)
+    ));
+    let last_coupon = trs_mp.bond().coupons().last().unwrap().coupon_per_100;
+    let delayed = trs_mp
+        .clone()
+        .with_bond_cashflow_payment_lag_days(2)
+        .unwrap()
+        .price(&rolled)
+        .unwrap();
+    close(
+        delayed.net_npv,
+        100. + last_coupon,
+        1e-13,
+        "lagged maturity cash",
+    );
+    assert_eq!(delayed.spot_bond_dirty_price, 0.);
+    assert_eq!(
+        (delayed.price_return_npv, delayed.funding_leg_npv),
+        (0., 0.)
     );
 
     // 3. Delayed bond cashflows (paid at period TRS payment date) strictly reduce bond cashflow PV
@@ -2047,4 +2222,363 @@ fn repo_to_maturity_excludes_redemption_from_manufactured_coupons() {
     .price_discounting(&mkt)
     .unwrap();
     assert!(v_rt.net_npv.abs() < 1e-9);
+}
+
+#[test]
+fn matched_security_and_cash_principal_preserve_signed_small_repo_interest() {
+    type J = Dual2<1>;
+    let a = Date::EPOCH;
+    let dc = DayCounter::Act365Fixed;
+    let curve = FlatForwardCurve::new(a, J::from_value(0.));
+    let m = BondRepoMarket {
+        bond_discount_curve: &curve,
+        bond_curve_dc: &dc,
+        repo_discount_curve: &curve,
+        repo_curve_dc: &dc,
+        ois_discount_curve: None,
+        floating_projection_curve: None,
+        historical_rate_fixings: &BTreeMap::new(),
+    };
+    let terms = DatedBondTerms::try_new(
+        vec![],
+        a.add_days(730),
+        100.,
+        dc.clone(),
+        Compounding::Continuous,
+    )
+    .unwrap();
+    for start in [a, a.add_days(1)] {
+        for pays in [true, false] {
+            let sign = if pays { -1. } else { 1. };
+            for (cmp, gamma) in [
+                (Compounding::Simple, 0.),
+                (Compounding::Continuous, 1.),
+                (Compounding::Compounded(Frequency::Semiannual), 0.5),
+            ] {
+                let loan = DatedBondRepo::try_new(
+                    terms.clone(),
+                    start,
+                    start.add_days(365),
+                    J::from_value(1e16),
+                    RepoPurchaseCash::Explicit(J::from_value(1e18)),
+                    BondRepoRate::Fixed(J::variable(1e-18, 0)),
+                    dc.clone(),
+                    pays,
+                )
+                .unwrap()
+                .with_compounding(cmp)
+                .unwrap();
+                let mark = loan.price_discounting(&m).unwrap();
+                close(
+                    mark.net_npv.val,
+                    sign,
+                    1e-14,
+                    "net one unit of repo interest",
+                );
+                close(mark.net_npv.d1[0] / 1e18, sign, 1e-14, "interest delta");
+                close(
+                    mark.net_npv.d2[0][0] / 1e18,
+                    sign * gamma,
+                    1e-14,
+                    "interest gamma",
+                );
+                assert_eq!(mark.implied_repo_rate.unwrap().val, 0.);
+            }
+        }
+    }
+}
+
+#[test]
+fn repo_and_trs_keep_small_published_overnight_fixings() {
+    let a = d(2025, 1, 6);
+    let today = a.add_days(1);
+    let end = a.add_days(2);
+    let curve = FlatForwardCurve::new(today, 0.);
+    let dc = DayCounter::Act360;
+    let calendar = Arc::new(BitsetCalendar::null_calendar());
+    let history = BTreeMap::from([(a, 3.6e-16)]);
+    let t = DatedBondTerms::try_new(
+        vec![],
+        a.add_days(365),
+        100.,
+        dc.clone(),
+        Compounding::Continuous,
+    )
+    .unwrap();
+    let m = BondRepoMarket {
+        bond_discount_curve: &curve,
+        bond_curve_dc: &dc,
+        repo_discount_curve: &curve,
+        repo_curve_dc: &dc,
+        ois_discount_curve: None,
+        floating_projection_curve: None,
+        historical_rate_fixings: &history,
+    };
+    let loan = DatedBondRepo::try_new(
+        t.clone(),
+        a,
+        end,
+        1e16,
+        RepoPurchaseCash::Explicit(1e18),
+        BondRepoRate::Floating {
+            index: BondRepoFloatingIndex::Overnight {
+                calendar: calendar.clone(),
+                overnight_dc: dc.clone(),
+            },
+            spread: 0.,
+            gearing: 1.,
+        },
+        dc.clone(),
+        false,
+    )
+    .unwrap();
+    let accrued = loan.price_accrual(&m).unwrap();
+    close(
+        accrued.cash_leg_accrual,
+        1.,
+        1e-14,
+        "published one-day carry",
+    );
+    close(accrued.net_npv, 1., 1e-14, "accrued net");
+    let mark = loan.price_discounting(&m).unwrap();
+    close(
+        mark.net_npv,
+        1.,
+        1e-14,
+        "one published day plus a flat forward",
+    );
+
+    let funding = BondTrsFundingLeg::from_valuation_schedule(
+        &[a, end],
+        &[end],
+        BondTrsFundingRate::FloatingOis {
+            calendar: calendar.clone(),
+            overnight_dc: dc.clone(),
+        },
+        0.,
+        1.,
+        dc.clone(),
+        BondTrsFundingNotional::Fixed(1e18),
+    )
+    .unwrap();
+    let trs = DatedBondTrs::try_new(
+        t,
+        calendar,
+        100.,
+        Some(BondTrsPriceQuote::Dirty(100.)),
+        BondTrsPriceConvention::Dirty,
+        vec![a, end],
+        vec![end],
+        false,
+        false,
+        funding,
+    )
+    .unwrap();
+    let mark = trs
+        .price(&BondTrsMarket {
+            bond_discount_curve: &curve,
+            bond_curve_dc: &dc,
+            bond_income_curve: None,
+            funding_discount_curve: &curve,
+            funding_discount_dc: &dc,
+            funding_projection_curve: None,
+            credit: BondCreditParams::default_free(),
+            fx: None,
+            historical_bond_prices: &BTreeMap::new(),
+            historical_funding_fixings: &history,
+        })
+        .unwrap();
+    close(
+        mark.net_npv,
+        -1.,
+        1e-14,
+        "pay funding on one historical day",
+    );
+}
+
+#[test]
+fn repo_splits_retained_income_before_matching_collateral_against_purchase() {
+    let a = Date::EPOCH;
+    let dc = DayCounter::Act365Fixed;
+    let curve = FlatForwardCurve::new(a, 0.);
+    let m = BondRepoMarket {
+        bond_discount_curve: &curve,
+        bond_curve_dc: &dc,
+        repo_discount_curve: &curve,
+        repo_curve_dc: &dc,
+        ois_discount_curve: None,
+        floating_projection_curve: None,
+        historical_rate_fixings: &BTreeMap::new(),
+    };
+    // A very large pre-delivery coupon leaves the entire principal deliverable.
+    let start = a.add_days(20);
+    let end = a.add_days(100);
+    let t = DatedBondTerms::try_from_schedule(
+        &[(a, start, start, 1e20), (start, end, end, 0.01)],
+        a.add_days(365),
+        100.,
+        dc.clone(),
+        Compounding::Continuous,
+    )
+    .unwrap();
+    let loan = DatedBondRepo::try_new(
+        t,
+        start,
+        end,
+        1.,
+        RepoPurchaseCash::Explicit(100.01),
+        BondRepoRate::Fixed(0.),
+        dc.clone(),
+        false,
+    )
+    .unwrap();
+    let v = loan.price_discounting(&m).unwrap();
+    assert_eq!(v.manufactured_coupons_pv, 0.01);
+    assert_eq!(v.forward_bond_dirty_price, 100.);
+    assert_eq!(v.security_leg_npv, 0.);
+    assert_eq!(v.net_npv, 0.);
+    let retained = loan
+        .with_pass_through_coupons(false)
+        .price_discounting(&m)
+        .unwrap();
+    assert_eq!(retained.manufactured_coupons_pv, 0.);
+    assert_eq!(retained.net_npv, 0.01);
+}
+
+#[test]
+fn a_rising_survival_grid_would_give_negative_recovery() {
+    let c = BondCreditCurve::SurvivalProbabilities {
+        reference_date: Date::EPOCH,
+        times: vec![1., 2.],
+        survival_probs: vec![0.9_f64, 0.9_f64.next_up()],
+        day_counter: DayCounter::Act365Fixed,
+    };
+    assert_eq!(c.validate(), Err(DatedBondTrsRepoError::InvalidCreditCurve));
+}
+
+#[test]
+fn repo_and_trs_project_small_signed_forwards_on_the_curve_clock() {
+    type J = Dual2<1>;
+    let a = Date::EPOCH;
+    let (start, end) = (a.add_days(10), a.add_days(375));
+    let dc = DayCounter::Act365Fixed;
+    let alpha = 365. / 360.;
+    let cash = J::from_value(1e18);
+    let bond = DatedBondTerms::try_new(
+        vec![],
+        a.add_days(730),
+        100.,
+        dc.clone(),
+        Compounding::Continuous,
+    )
+    .unwrap();
+    let calendar = Arc::new(BitsetCalendar::null_calendar());
+    let zero = FlatForwardCurve::new(a, J::zero());
+    for r in [-1e-18, 1e-18] {
+        let rate = J::variable(r, 0);
+        let curve = FlatForwardCurve::new(a, rate);
+        let m = BondRepoMarket {
+            bond_discount_curve: &zero,
+            bond_curve_dc: &dc,
+            repo_discount_curve: &curve,
+            repo_curve_dc: &dc,
+            ois_discount_curve: Some((&curve, &dc)),
+            floating_projection_curve: None,
+            historical_rate_fixings: &BTreeMap::new(),
+        };
+        for index in [
+            None,
+            Some(BondRepoFloatingIndex::Ibor { fixing_date: start }),
+            Some(BondRepoFloatingIndex::Overnight {
+                calendar: calendar.clone(),
+                overnight_dc: dc.clone(),
+            }),
+        ] {
+            let quote = index.map_or(BondRepoRate::Fixed(rate.exp_m1() / alpha), |index| {
+                BondRepoRate::Floating {
+                    index,
+                    spread: J::zero(),
+                    gearing: J::one(),
+                }
+            });
+            let mark = DatedBondRepo::try_new(
+                bond.clone(),
+                start,
+                end,
+                J::from_value(1e16),
+                RepoPurchaseCash::Explicit(cash),
+                quote,
+                DayCounter::Act360,
+                false,
+            )
+            .unwrap()
+            .price_discounting(&m)
+            .unwrap();
+            let implied = mark.implied_repo_rate.unwrap();
+            close(mark.net_npv.val, 0., 1e-14, "matched cash");
+            for q in [implied, mark.effective_repo_rate] {
+                close(q.val / r * alpha, 1., 1e-14, "Act/360 simple rate");
+                close(q.d1[0] * alpha, 1., 1e-14, "rate delta");
+                close(q.d2[0][0] * alpha, 1., 1e-14, "rate gamma");
+            }
+            close(
+                mark.specialness_spread_over_ois.unwrap().val,
+                0.,
+                1e-32,
+                "matched OIS",
+            );
+        }
+        for kind in [
+            BondTrsFundingRate::FloatingIbor,
+            BondTrsFundingRate::FloatingOis {
+                calendar: calendar.clone(),
+                overnight_dc: dc.clone(),
+            },
+        ] {
+            let leg = BondTrsFundingLeg::from_valuation_schedule(
+                &[start, end],
+                &[end],
+                kind,
+                J::zero(),
+                J::one(),
+                DayCounter::Act360,
+                BondTrsFundingNotional::Fixed(cash),
+            )
+            .unwrap();
+            let mark = DatedBondTrs::try_new(
+                bond.clone(),
+                calendar.clone(),
+                J::from_value(100.),
+                Some(BondTrsPriceQuote::Dirty(J::from_value(100.))),
+                BondTrsPriceConvention::Dirty,
+                vec![start, end],
+                vec![end],
+                false,
+                false,
+                leg,
+            )
+            .unwrap()
+            .price(&BondTrsMarket {
+                bond_discount_curve: &zero,
+                bond_curve_dc: &dc,
+                bond_income_curve: None,
+                funding_discount_curve: &zero,
+                funding_discount_dc: &dc,
+                funding_projection_curve: Some((&curve, &dc)),
+                credit: BondCreditParams::default_free(),
+                fx: None,
+                historical_bond_prices: &BTreeMap::new(),
+                historical_funding_fixings: &BTreeMap::new(),
+            })
+            .unwrap();
+            close(mark.net_npv.val, -r * cash.val, 1e-14, "projected funding");
+            close(mark.net_npv.d1[0] / cash.val, -1., 1e-14, "funding delta");
+            close(
+                mark.net_npv.d2[0][0] / cash.val,
+                -1.,
+                1e-14,
+                "funding gamma",
+            );
+        }
+    }
 }

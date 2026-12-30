@@ -70,7 +70,10 @@ fn fuzzy_union_preserves_a_true_operand_and_skips_the_dead_divisor() {
         let reference = evaluate_dsl_generic(&prog, 1., None, &duals, &[], &[])
             .unwrap()
             .domestic_total;
-        assert_eq!(script.eval_path_generic(&duals).unwrap(), reference);
+        assert_eq!(
+            script.eval_path_generic(&duals).unwrap().into_parts(),
+            reference.into_parts()
+        );
         assert_eq!(script.eval_path(&path).unwrap(), reference.val());
         let (pv, grad) = script.eval_path_aad(&path).unwrap();
         assert_eq!(pv, reference.val());
@@ -180,6 +183,141 @@ fn compiled_layout_mismatches_return_errors_across_evaluators() {
         assert!(ssa.eval_f64x8_aad(&slices).is_err());
         assert!(ssa.eval_soa_aad(&slices).is_err());
         assert!(evaluate_compiled_dsl_path(&fuzzy, &[1., 2.], &[], &[]).is_err());
+    }
+}
+
+#[test]
+fn interval_cash_and_folded_branches_keep_event_and_block_subtotals() {
+    let env = ScriptDomainEnv::single_asset(1., 1.).unwrap();
+    for (script, path) in [
+        (
+            "event 0.5 { pay(-1e20,1); } event 1 { pay(1e20,1); pay(1,1); }",
+            &[1., 1.][..],
+        ),
+        (
+            "event 1 { pay(-1e20,1); if spot()>0 { pay(1e20,1); pay(1,1); } }",
+            &[1.][..],
+        ),
+        (
+            "event 1 { pay(-1e20,1); if spot()<0 {} else { pay(1e20,1); pay(1,1); } }",
+            &[1.][..],
+        ),
+        (
+            "event 1 { if spot()>0 { pay(1e20,1); pay(1,1); } pay(-1e20,1); }",
+            &[1.][..],
+        ),
+        (
+            "event 1 { if spot()<0 {} else { pay(1e20,1); pay(1,1); } pay(-1e20,1); }",
+            &[1.][..],
+        ),
+    ] {
+        let p = parse_script_dsl(script).unwrap();
+        let folded = fold_constant_conditions(&p, &env).unwrap();
+        let evaluate = |p| {
+            evaluate_dsl_generic(p, 0., None, path, &[], &[])
+                .unwrap()
+                .domestic_total
+        };
+        // The inner subtotal rounds to 1e20 before the offsetting payment.
+        let value = evaluate(&p);
+        assert_eq!(value, 0.);
+        assert_eq!(evaluate(&folded.program), value);
+        assert!(folded.report.undiscounted_payoff_bounds[0].contains(value));
+    }
+}
+
+#[test]
+fn compiled_evaluators_recheck_the_observation_schedule_before_pricing() {
+    let p = parse_script_dsl("event 1 { pay(spot(),1); } event 2 { pay(spot(),2); }").unwrap();
+    let mut fuzzy = compile_dsl_fuzzy(&p, 0., HistoricalFixings::default()).unwrap();
+    let mut ssa = lower_to_compiled_multi_asset(&p, &ScriptLoweringConfig::default()).unwrap();
+    for bad in [0.5, 1., f64::NAN] {
+        fuzzy.program.events[1].time = bad;
+        ssa.event_times[1] = bad;
+        let calls = std::cell::Cell::new(0);
+        let quote = evaluate_compiled_dsl_path_with_df(&fuzzy, &[3., 4.], &[], |_, _| {
+            calls.set(calls.get() + 1);
+            Ok(1.)
+        });
+        assert!(quote.is_err() && calls.get() == 0);
+        assert!(ssa.eval_path(&[3., 4.]).is_err());
+        assert!(ssa.eval_f64x8_aad(&[&[3.; 8], &[4.; 8]]).is_err());
+    }
+    ssa.event_times.pop();
+    assert!(ssa.eval_path(&[3., 4.]).is_err());
+}
+
+#[test]
+fn cashflow_settlement_is_distinct_from_a_synthetic_discount_time() {
+    let mut p = parse_script_dsl("event 1 { pay(spot(),0); }").unwrap();
+    assert!(!p.requires_batch_regression());
+    // Probes can expose state at an event with a unit discount factor.
+    let compiled = compile_dsl_fuzzy(&p, 0., HistoricalFixings::default()).unwrap();
+    evaluate_compiled_dsl_path_with_df(&compiled, &[1.], &[], |_, time| {
+        assert_eq!(time, 0.);
+        Ok(1.)
+    })
+    .unwrap();
+    let event = &mut p.events[0];
+    let cutoff = 1.0_f64 - 2e-12;
+    for (time, valid) in [
+        (0., false),
+        (cutoff.next_down(), false),
+        (cutoff, true),
+        (1., true),
+        (2., true),
+        (f64::NAN, false),
+    ] {
+        let DslStmt::Pay { discount_time, .. } = &mut event.statements[0] else {
+            unreachable!()
+        };
+        *discount_time = time;
+        assert_eq!(event.validate_payment_times().is_ok(), valid);
+    }
+}
+
+#[test]
+fn domain_requirements_skip_seasoned_constants_and_report_first_live_asset() {
+    let p = parse_script_dsl(
+        "event 1 { if hist(8,-1,1)>0 {pay(2,1);} else { exercise(1,1 | spot(4),spot(6)); } }",
+    )
+    .unwrap();
+    let env = ScriptDomainEnv::single_asset(0., 1.).unwrap();
+    assert_eq!(
+        analyze_script_domains(&p, &env).unwrap_err(),
+        ScriptDomainError::MissingAssetDomain {
+            asset: 4,
+            available: 1
+        }
+    );
+}
+
+#[test]
+fn single_path_evaluation_rejects_batch_operations_before_requesting_discounts() {
+    for body in ["exercise(1, 1 | 1);", "pay(ln(E(spot() | 1)), 1);"] {
+        let src = format!("event 1 {{ if spot() > 0 {{ pay(5, 1); }} else {{ {body} }} }}");
+        let prog = parse_script_dsl(&src).unwrap();
+        assert!(prog.requires_batch_regression());
+        let compiled = compile_dsl_fuzzy(&prog, 0., HistoricalFixings::default()).unwrap();
+        assert!(
+            evaluate_compiled_dsl_path_with_df(&compiled, &[1.], &[], |_, _| panic!(
+                "unreachable discount"
+            ))
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn single_path_discounts_must_be_positive_and_finite_even_on_zero_cash() {
+    for stmt in ["pay(0, 1);", "autocall(spot(), 4, 0, 5, 1);"] {
+        let prog = parse_script_dsl(&format!("event 1 {{ {stmt} }}")).unwrap();
+        let compiled = compile_dsl_fuzzy(&prog, 0., HistoricalFixings::default()).unwrap();
+        for df in [0., -1., f64::NAN] {
+            assert!(
+                evaluate_compiled_dsl_path_with_df(&compiled, &[1.], &[], |_, _| Ok(df)).is_err()
+            );
+        }
     }
 }
 
@@ -1190,6 +1328,69 @@ fn rounded_barrier_selects_the_same_cashflow_in_scalar_simd_and_tail_lanes() {
 }
 
 #[test]
+fn division_at_hard_thresholds_preserves_the_primal_branch_in_dual_evaluation() {
+    for (condition, x, expected, slope) in [
+        ("spot()/10 > 0.15", 1.5, 7., 0.),
+        ("spot()/10 >= 0.15", 1.5, 1.5, 1.),
+        (
+            "barrier(spot(), 0, 0.055) > 0",
+            -0.055_f64.next_down(),
+            -0.055_f64.next_down(),
+            1.,
+        ),
+    ] {
+        let src =
+            format!("event 1 {{ if {condition} {{ pay(spot(), 1); }} else {{ pay(7, 1); }} }}");
+        let program = parse_script_dsl(&src).unwrap();
+        let script =
+            lower_to_compiled_multi_asset(&program, &ScriptLoweringConfig::default()).unwrap();
+        assert_eq!(script.eval_path(&[x]).unwrap(), expected);
+        assert_eq!(script.eval_f64x8(&[&[x; 9]]).unwrap(), [expected; 9]);
+        let first = script
+            .eval_path_generic(&[Dual::<1>::variable(x, 0)])
+            .unwrap();
+        let second = script
+            .eval_path_generic(&[Dual2::<1>::variable(x, 0)])
+            .unwrap();
+        assert_eq!((first.val, first.d[0]), (expected, slope));
+        assert_eq!((second.val, second.d1[0]), (expected, slope));
+    }
+}
+
+#[test]
+fn smooth_barrier_retains_tiny_positive_values_and_curvature_in_the_band() {
+    let compile = |source| {
+        lower_to_compiled_multi_asset(
+            &parse_script_dsl(source).unwrap(),
+            &ScriptLoweringConfig::default(),
+        )
+        .unwrap()
+    };
+    let gate = compile("event 1 { if barrier(spot(), 100, 1) > 0 { pay(1,1); } }");
+    let xs = [99., 99.0000001, 99.000001, 99.00001];
+    assert_eq!(gate.eval_f64x8(&[&xs]).unwrap(), [0., 1., 1., 1.]);
+    for &x in &xs[1..] {
+        assert_eq!(gate.eval_path(&[x]).unwrap(), 1.);
+    }
+
+    let smooth = compile("event 1 { pay(barrier(spot(), 100, 0.01), 1); }");
+    // Evaluate the beta(3,3) integral and derivatives at 95 digits on
+    // the binary inputs. Rounding u first loses digits of 1-|u|.
+    for (x, expected, gamma) in [
+        (99.99000001, 1.250000118923755e-18, 0.07499990862846063),
+        (100.00999999, 1., -0.07499990862846063),
+    ] {
+        let jet = smooth
+            .eval_path_generic(&[Dual2::<1>::variable(x, 0)])
+            .unwrap();
+        assert!((jet.val / expected - 1.).abs() < 1e-14);
+        assert!((jet.d1[0] / 3.749998362846718e-10 - 1.).abs() < 1e-14);
+        assert!((jet.d2[0][0] / gamma - 1.).abs() < 1e-14);
+        assert_eq!(jet.val, smooth.eval_f64x8(&[&[x]]).unwrap()[0]);
+    }
+}
+
+#[test]
 fn smooth_step_bounds_and_barrier_clamping_near_unit_boundary() {
     let zero = IntervalBounds::point(0.0).unwrap();
 
@@ -2039,4 +2240,406 @@ fn transcendentals_ln_exp_sqrt_abs_and_amc_syntax_roundtrip_domains_and_aad() {
     let sc_shi = iv_sub.hi * 2.0_f64.powi(64);
     assert!(sc_slo.mul_add(sc_slo, -sc_sx) <= 0.0);
     assert!(sc_shi.mul_add(sc_shi, -sc_sx) >= 0.0);
+}
+
+#[test]
+fn nearby_observations_do_not_alias_an_exact_historical_reference() {
+    let event = "event 1 { pay(0,1); } event 1.000000000001 { pay(hist(0,1.000000000001,999),2); }";
+    let p = assert_round_trip(event);
+    let path = [Dual::<2>::variable(2., 0), Dual::variable(7., 1)];
+    let v = evaluate_dsl_generic(&p, 0., None, &path, &[], &[])
+        .unwrap()
+        .domestic_total;
+    assert_eq!((v.val, v.d), (7., [0., 1.]));
+    let cfg = ScriptLoweringConfig::default();
+    let ssa = lower_to_compiled_multi_asset(&p, &cfg).unwrap();
+    assert_eq!(ssa.eval_path_aad(&[2., 7.]).unwrap(), (7., vec![0., 1.]));
+    let bad = assert_round_trip(
+        "event 1 { pay(hist(0,1.000000000001,999),1); } event 1.000000000001 { pay(0,2); }",
+    );
+    let env = ScriptDomainEnv::single_asset(1., 10.).unwrap();
+    assert!(analyze_script_domains(&bad, &env).is_err());
+    assert!(lower_to_compiled_multi_asset(&bad, &cfg).is_err());
+    assert!(compile_dsl_fuzzy(&bad, 0., HistoricalFixings::default()).is_err());
+}
+
+#[test]
+fn fuzzy_assignments_preserve_identical_values_and_independent_slopes_at_a_hard_decision() {
+    for rhs in ["spot(1)", "spot(2)"] {
+        let p = assert_round_trip(&format!(
+            "var x=0; event 1 {{ if spot(0)>0 {{ x=spot(1); }} else {{ x={rhs}; }} pay(x+barrier(x,0.1,0)+0*spot(2),1); }}"
+        ));
+        let ssa = lower_to_compiled_multi_asset(&p, &ScriptLoweringConfig::new(1., 0.)).unwrap();
+        let xs = [-0.999, -0.98, -0.5, -0.25, 0., 0.25, 0.5, 0.99, 0.999];
+        let (pvs, grads) = ssa.eval_f64x8_aad(&[&xs, &[0.1; 9], &[0.1; 9]]).unwrap();
+        for (idx, &x) in xs.iter().enumerate() {
+            let path = [x, 0.1, 0.1];
+            let ds = std::array::from_fn::<_, 3, _>(|i| Dual::<3>::variable(path[i], i));
+            let direct = evaluate_dsl_generic(&p, 1., None, &ds, &[], &[])
+                .unwrap()
+                .domestic_total;
+            let (pv, grad) = ssa.eval_path_aad(&path).unwrap();
+            assert_eq!(direct.val, 1.1);
+            assert_eq!(pv, 1.1);
+            assert_eq!(pvs[idx], pv);
+            let t = (x + 1.) * 0.5;
+            let w = if rhs == "spot(1)" {
+                1.
+            } else {
+                t * t * t * (10. + t * (-15. + 6. * t))
+            };
+            for (j, expected) in [0., w, 1. - w].into_iter().enumerate() {
+                assert!((direct.d[j] - expected).abs() < 2e-15);
+                assert!((grad[j] - expected).abs() < 2e-15);
+                assert!((grads[j][idx] - expected).abs() < 2e-15);
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_autocall_survival_scales_cash_before_applying_the_discount_factor() {
+    for cash in ["pay(1.5e308,1)", "autocall(2,1,0,1.5e308,1)"] {
+        let p = assert_round_trip(&format!("event 1 {{ autocall(1,1,1,0,1); {cash}; }}"));
+        let rate = -2_f64.ln();
+        let direct = evaluate_dsl_generic(&p, 0., None, &[1.], &[rate], &[])
+            .unwrap()
+            .domestic_total;
+        assert_eq!(direct, 1.5e308);
+        let ssa = lower_to_compiled_multi_asset(&p, &ScriptLoweringConfig::new(0., rate)).unwrap();
+        assert_eq!(ssa.eval_path(&[1.]).unwrap(), direct);
+        assert_eq!(ssa.eval_f64x8(&[&[1.; 9]]).unwrap(), [direct; 9]);
+    }
+}
+
+#[test]
+fn call_delimiters_and_eof_report_the_first_unexpected_token() {
+    for call in ["pay({),1)", "exercise({),1)", "pay(E(1 | {),1)"] {
+        let source = format!("event 1 {{ {call}; }}");
+        let err = parse_script_dsl(&source).unwrap_err();
+        assert_eq!(err.span().column, source.rfind('{').unwrap() + 1);
+        assert!(matches!(err, ScriptParseError::UnexpectedToken { .. }));
+    }
+    for newline in ["\r", "\n", "\r\n"] {
+        let err = parse_script_dsl(&format!("event{newline}# £")).unwrap_err();
+        assert_eq!(err.span(), ScriptSpan { line: 2, column: 4 });
+    }
+    assert_round_trip("var x=2; event +1 { exercise(E(x | 1, spot()), 1 | x, E(1 | x)); }");
+}
+
+#[test]
+fn domain_folding_checks_structure_even_in_unreachable_branches() {
+    let env = ScriptDomainEnv::single_asset(1., 2.).unwrap();
+    let cfg = ScriptLoweringConfig::default();
+    for expr in ["fixing(0,1)", "hist(0,2,17)"] {
+        let p = assert_round_trip(&format!(
+            "event 1 {{ if spot()>0 {{ pay(1,1); }} else {{ pay({expr},1); }} }} event 2 {{}}"
+        ));
+        assert!(matches!(
+            lower_to_compiled_multi_asset(&p, &cfg),
+            Err(ScriptDomainError::InvalidFixingReference { .. })
+        ));
+        assert!(matches!(
+            fold_constant_conditions(&p, &env),
+            Err(ScriptDomainError::InvalidFixingReference { .. })
+        ));
+    }
+    let mut p = assert_round_trip(
+        "event 1 { if spot()>0 { pay(1,1); } else { pay(ln(-1),1); } } event 2 {}",
+    );
+    assert_eq!(
+        fold_constant_conditions(&p, &env)
+            .unwrap()
+            .eliminated_branches,
+        1
+    );
+    p.events[1].time = 1.;
+    assert!(matches!(
+        analyze_script_domains(&p, &env),
+        Err(ScriptDomainError::InvalidEvaluationInput(_))
+    ));
+}
+
+#[test]
+fn fuzzy_survival_and_negation_preserve_the_cash_and_slope_on_both_edges() {
+    for stmt in [
+        "if spot()>0 {} else { pay(1e18,1); }",
+        "if not (spot()>0 and spot()>-2) { pay(1e18,1); }",
+        "if spot()>0 or spot()>2 {} else { pay(1e18,1); }",
+        "if spot()<0 { pay(1e18,1); }",
+        "autocall(spot(),0,1,0,1); pay(1e18,1);",
+    ] {
+        let p = assert_round_trip(&format!("event 1 {{ {stmt} }}"));
+        let ssa = lower_to_compiled_multi_asset(&p, &ScriptLoweringConfig::new(1., 0.)).unwrap();
+        let xs = [
+            0.999999, 0.99999, 0.95, 0.5, 0., -0.7, -0.99999, 1., 0.999999,
+        ];
+        let (pvs, grads) = ssa.eval_f64x8_aad(&[&xs]).unwrap();
+        for (i, &x) in xs.iter().enumerate() {
+            let t = (1. - x) * 0.5;
+            let pv = 1e18 * t.powi(3) * (10. + t * (-15. + 6. * t));
+            let grad = -15e18 * ((1. - x) * (1. + x) / 4.).powi(2);
+            let d = [Dual::<1>::variable(x, 0)];
+            let direct = evaluate_dsl_generic(&p, 1., None, &d, &[], &[])
+                .unwrap()
+                .domestic_total;
+            let fwd = ssa.eval_path_generic(&d).unwrap();
+            let (v, g) = ssa.eval_path_aad(&[x]).unwrap();
+            for (value, delta) in [
+                (direct.val, direct.d[0]),
+                (fwd.val, fwd.d[0]),
+                (v, g[0]),
+                (pvs[i], grads[0][i]),
+            ] {
+                assert!(
+                    (value - pv).abs() <= 4e-15 * pv,
+                    "{stmt} {x} {value} vs {pv}"
+                );
+                assert!(
+                    (delta - grad).abs() <= 4e-15 * grad.abs(),
+                    "{stmt} {x} {delta} vs {grad}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn absolute_value_uses_the_same_kink_derivative_in_all_evaluators() {
+    let prog = parse_script_dsl("event 1 { pay(abs(spot()),1); }").unwrap();
+    let script = lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::default()).unwrap();
+    let x = [-1., 0., 1., -0., 1., -2., 1., 1., 0.];
+    let (pv, grads) = script.eval_f64x8_aad(&[&x]).unwrap();
+    for (i, &s) in x.iter().enumerate() {
+        let d = if s < 0. { -1. } else { 1. };
+        let fwd = script
+            .eval_path_generic(&[Dual2::<1>::variable(s, 0)])
+            .unwrap();
+        let guard = TapeScope::guard();
+        let arg = TapeScope::with_active(|t| t.input(s));
+        let out = script.eval_path_generic(&[arg]).unwrap();
+        let reverse = guard.stop().unwrap().gradient_from(out);
+        assert_eq!(reverse.gradient(arg), d);
+        assert_eq!(fwd.d1, [d]);
+        assert_eq!(script.eval_path_aad(&[s]).unwrap(), (s.abs(), vec![d]));
+        assert_eq!((pv[i], grads[0][i]), (s.abs(), d));
+    }
+}
+
+#[test]
+fn validation_rejects_nonfinite_historical_observations_only_if_referenced() {
+    let p = parse_script_dsl("event 1 { pay(fixing(0,0),1); }").unwrap();
+    for invalid in [f64::NAN, f64::INFINITY] {
+        let h = HistoricalFixings::new(vec![vec![invalid]]);
+        assert!(p.validate_fuzzy(0., &h).is_err());
+        assert!(compile_dsl_fuzzy(&p, 0., h).is_err());
+        let h = HistoricalFixings::new(vec![vec![4., invalid]]);
+        assert_eq!(
+            evaluate_dsl_generic(&p, 0., Some(&h), &[1.], &[], &[])
+                .unwrap()
+                .domestic_total,
+            4.
+        );
+    }
+}
+
+#[test]
+fn fuzzy_comparison_accepts_opposite_finite_values_without_masking_failed_arithmetic() {
+    for hw in [1., f64::MAX] {
+        let cfg = ScriptLoweringConfig::new(hw, 0.);
+        let p = parse_script_dsl("event 1 { if spot(0)>spot(1) { pay(3,1); }}").unwrap();
+        let s = lower_to_compiled_multi_asset(&p, &cfg).unwrap();
+        for (x, y, want) in [(1e308, -1e308, 3.), (-1e308, 1e308, 0.)] {
+            let path = [x, y];
+            assert_eq!(s.eval_path_aad(&path).unwrap(), (want, vec![0.; 2]));
+            assert_eq!(
+                s.eval_f64x8_aad(&[&[x; 9], &[y; 9]]).unwrap(),
+                (vec![want; 9], vec![vec![0.; 9]; 2])
+            );
+        }
+        let p = parse_script_dsl("event 1 { if spot(0)-spot(1)>0 { pay(3,1); }}").unwrap();
+        assert!(
+            lower_to_compiled_multi_asset(&p, &cfg)
+                .unwrap()
+                .eval_path(&[1e308, -1e308])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn reverse_square_root_matches_the_generic_zero_slope_at_zero() {
+    let p = parse_script_dsl("event 1 { pay(sqrt(spot()),1); }").unwrap();
+    let s = lower_to_compiled_multi_asset(&p, &ScriptLoweringConfig::default()).unwrap();
+    let xs = [-0., 0., 1., 4., 0., 0., 0., 1., 0.];
+    let (pvs, grads) = s.eval_f64x8_aad(&[&xs]).unwrap();
+    for (i, &x) in xs.iter().enumerate() {
+        let v = s.eval_path_generic(&[Dual::<1>::variable(x, 0)]).unwrap();
+        assert_eq!(s.eval_path_aad(&[x]).unwrap(), (v.val, v.d.to_vec()));
+        assert_eq!((pvs[i], grads[0][i]), (v.val, v.d[0]));
+    }
+    assert!(s.eval_path_aad(&[-1.]).is_err());
+    assert!(s.eval_f64x8_aad(&[&[-1.]]).is_err());
+}
+
+#[test]
+fn fractional_barrier_edge_matches_in_generic_scalar_and_packed_risk() {
+    let source = parse_script_dsl("event 1 { pay(barrier(spot(), 0, 0.1),1); }").unwrap();
+    let script = lower_to_compiled_multi_asset(&source, &ScriptLoweringConfig::default()).unwrap();
+    let width = 0.1_f64;
+    let x = -width.next_down();
+    let t = (width + x) / width * 0.5;
+    let v = t * t * t * (10. + t * (-15. + 6. * t));
+    let g = 15. * (t * (1. - t)).powi(2) / width;
+    let dual = script
+        .eval_path_generic(&[Dual2::<1>::variable(x, 0)])
+        .unwrap();
+    let (a, b) = script.eval_path_aad(&[x]).unwrap();
+    let (pv, risks) = script.eval_f64x8_aad(&[&[x; 9]]).unwrap();
+    for (got, ref_value) in [
+        (dual.val, v),
+        (dual.d1[0], g),
+        (a, v),
+        (b[0], g),
+        (pv[0], v),
+        (risks[0][0], g),
+        (risks[0][8], g),
+    ] {
+        assert!(
+            (got / ref_value - 1.).abs() < 1e-14,
+            "{got:e} vs {ref_value:e}"
+        );
+    }
+}
+
+#[test]
+fn branch_refinement_covers_rounded_preimages() {
+    // At the predecessor of one, the rounded sum is two. A real-number
+    // inverse would discard that spot and fold away the payment of 100.
+    for (guard, bound, x, lo, hi) in [
+        ("spot()+1 >= 2", ">= 1", 1_f64.next_down(), 0., 2.),
+        ("1-spot() >= 1", "<= 0", 1e-18, -1., 1.),
+        ("sqrt(spot()) <= 1", "<= 1", 1_f64.next_up(), 0., 2.),
+        ("exp(spot()) >= 1", ">= -1e-18", -1e-17, -1., 1.),
+        ("spot()*0.5 >= 0", ">= 0", -f64::from_bits(1), -1., 1.),
+        ("spot()/(-2) >= 0", "<= 0", f64::from_bits(1), -1., 1.),
+    ] {
+        let p = assert_round_trip(&format!(
+            "event 1 {{ if {guard} {{ if spot() {bound} {{ pay(1,1); }} else {{ pay(100,1); }} }} }}"
+        ));
+        let env = ScriptDomainEnv::single_asset(lo, hi).unwrap();
+        let folded = fold_constant_conditions(&p, &env).unwrap();
+        for program in [&p, &folded.program] {
+            let path =
+                lower_to_compiled_multi_asset(program, &ScriptLoweringConfig::default()).unwrap();
+            assert_eq!(path.eval_path(&[x]).unwrap(), 100., "{guard} at {x}");
+        }
+        assert!(folded.report.undiscounted_payoff_bounds[0].contains(100.));
+    }
+}
+
+#[test]
+fn variable_scales_guard_divisions_and_keep_exact_branches_folded() {
+    let env = ScriptDomainEnv::single_asset(-2., 2.).unwrap();
+    for guard in ["spot()*v >= 2", "v*spot() >= 2", "spot()/(-v) <= -0.5"] {
+        let p = assert_round_trip(&format!(
+            "var v=2; event 1 {{ if {guard} {{ pay(1/spot(),1); if spot() < 1 {{ pay(100,1); }} }} }}"
+        ));
+        let folded = fold_constant_conditions(&p, &env).unwrap();
+        assert_eq!(folded.eliminated_branches, 1, "{guard}");
+        assert_eq!(
+            folded.report.undiscounted_payoff_bounds[0],
+            IntervalBounds::new(0., 1.).unwrap()
+        );
+    }
+}
+
+#[test]
+fn supplied_fixings_require_no_live_domain_and_keep_event_stride() {
+    let p = assert_round_trip("event 1 { pay(spot(),1); } event 2 { pay(spot()+fixing(2,0),2); }");
+    let env = ScriptDomainEnv::single_asset(1., 2.).unwrap();
+    assert!(matches!(
+        analyze_script_domains(&p, &env),
+        Err(ScriptDomainError::MissingAssetDomain { asset: 2, .. })
+    ));
+    let history = HistoricalFixings::new(vec![vec![], vec![], vec![7.]]);
+    let report = analyze_script_domains(&p, &env.with_historical(history.clone())).unwrap();
+    assert_eq!(
+        report.undiscounted_payoff_bounds[0],
+        IntervalBounds::new(9., 11.).unwrap()
+    );
+    let cfg = ScriptLoweringConfig::default().with_historical(history.clone());
+    let ssa = lower_to_compiled_multi_asset(&p, &cfg).unwrap();
+    let path = [1., 20., 30., 2., 40., 50.];
+    assert_eq!(ssa.num_spot_slots(), path.len());
+    assert_eq!(ssa.eval_path(&path).unwrap(), 10.);
+    assert_eq!(
+        evaluate_dsl_generic(&p, 0., Some(&history), &path, &[], &[])
+            .unwrap()
+            .domestic_total,
+        10.
+    );
+}
+
+#[test]
+fn same_payment_on_autocall_and_survival_cancels_the_advance() {
+    // At the same date the two equal dyadic cashflows have unit combined weight.
+    let p = parse_script_dsl(
+        "event 0 { pay(-9007199254740992,0); }
+         event 1 { autocall(spot(),0,1,9007199254740992,1); pay(9007199254740992,1); }",
+    )
+    .unwrap();
+    let script = lower_to_compiled_multi_asset(&p, &ScriptLoweringConfig::default()).unwrap();
+    let spots = [
+        -0.493,
+        -0.489,
+        -0.048,
+        0.,
+        0.4,
+        0.45,
+        0.49,
+        0.5,
+        0.5_f64.next_up(),
+    ];
+    let (pvs, grads) = script.eval_f64x8_aad(&[&[0.; 9], &spots]).unwrap();
+    for (i, &spot) in spots.iter().enumerate() {
+        let path = [0., spot];
+        assert_eq!(
+            evaluate_dsl_generic(&p, 0., None, &path, &[], &[])
+                .unwrap()
+                .domestic_total,
+            0.
+        );
+        assert_eq!(script.eval_path_aad(&path).unwrap(), (0., vec![0., 0.]));
+        assert_eq!((pvs[i], grads[1][i]), (0., 0.));
+    }
+}
+
+#[test]
+fn nested_saturated_logic_keeps_the_following_cash_decision() {
+    // At a zero margin, the live operand contributes exactly 1/2.
+    for condition in [
+        "(spot(0)>0 or spot(1)>0) and spot(2)>=0",
+        "(spot(0)>0 and spot(1)<0) or spot(2)>=0",
+    ] {
+        let p = parse_script_dsl(&format!(
+            "var a; event 1 {{ if {condition} {{ a=1; }} pay(100*barrier(a,0.5,0),1); }}"
+        ))
+        .unwrap();
+        let s = lower_to_compiled_multi_asset(&p, &ScriptLoweringConfig::new(1., 0.)).unwrap();
+        let xs = [-0.493, -0.489, 0.042, 0.21, 0.33, 0., 0.4, -0.493, -0.492];
+        let (values, grads) = s.eval_f64x8_aad(&[&xs, &[2.; 9], &[0.; 9]]).unwrap();
+        for (i, &x) in xs.iter().enumerate() {
+            let path = [x, 2., 0.];
+            assert_eq!(
+                evaluate_dsl_generic(&p, 1., None, &path, &[], &[])
+                    .unwrap()
+                    .domestic_total,
+                100.
+            );
+            assert_eq!(s.eval_path(&path).unwrap(), 100.);
+            assert_eq!(values[i], 100.);
+            assert!(grads.iter().all(|row| row[i] == 0.));
+        }
+    }
 }

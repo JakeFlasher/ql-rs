@@ -1089,6 +1089,31 @@ fn adi_3d_vs_lsmc_parity_constant_and_mtm_xccy_bermudan_swaptions() {
 // =============================================================================
 
 #[test]
+fn nested_3f_fx_step_risk_matches_the_rate_free_variance_strip() {
+    use ql_ad::Jet1;
+    type J = Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let x = J::variable(Dual2::variable(0.20, 0));
+    let y = c(0.22);
+    let fit = calibrate_3f_xccy_fx_vols(&FxVolCalibrationInput {
+        maturities: vec![1., 2.],
+        atm_implied_vols: vec![x, y],
+        a_dom: c(0.),
+        a_for: c(0.),
+        sigma_dom: PiecewiseVolSchedule::constant(c(0.)),
+        sigma_for: PiecewiseVolSchedule::constant(c(0.)),
+        rho_dom_for: c(0.),
+        rho_dom_fx: c(0.),
+        rho_for_fx: c(0.),
+    })
+    .unwrap();
+    let expected = [x, (y * y * 2. - x * x).sqrt()];
+    for (got, want) in fit.sigma_fx_schedule.values.iter().zip(expected) {
+        assert!((got.dv.d2[0][0] - want.dv.d2[0][0]).abs() < 1e-11);
+    }
+}
+
+#[test]
 fn calibration_3f_fx_step_vol_recovery_calendar_arb_and_ift_ad() {
     let maturities = vec![1.0, 2.0, 3.0, 5.0, 7.0];
     let true_step_vols = vec![0.105, 0.115, 0.125, 0.110, 0.120];
@@ -1752,7 +1777,7 @@ fn ad_dual_dual2_tapevar_lsmc_frozen_policy_danskin_sensitivities() {
 
     // (A) Constant-Notional XCCY Bermudan Swaption LSMC (final notional exchange => strong sensitivity
     // across spot FX, domestic/foreign rates, all 3 vols, and all 3 correlations).
-    let eval_lsmc = |p: &[f64; 9]| -> f64 {
+    let eval_lsmc = |p: &[f64; 9], cfg: &LsmcConfig| -> f64 {
         let cd = FlatForwardCurve::new(today, p[1]);
         let cf = FlatForwardCurve::new(today, p[2]);
         let curves = XccyMarketCurves::single_foreign_curve(&cd, &cf);
@@ -1784,7 +1809,7 @@ fn ad_dual_dual2_tapevar_lsmc_frozen_policy_danskin_sensitivities() {
             false,
             true,
         );
-        try_price_xccy_bermudan_swaption_lsmc(&model, &curves, &spec, &lsmc_cfg)
+        try_price_xccy_bermudan_swaption_lsmc(&model, &curves, &spec, cfg)
             .unwrap()
             .npv
     };
@@ -1904,18 +1929,41 @@ fn ad_dual_dual2_tapevar_lsmc_frozen_policy_danskin_sensitivities() {
     let rep_adi_d1 =
         try_price_xccy_bermudan_swaption_adi_3d(&model_d1, &curves_d1, &spec_d1, &adi_ref_cfg)
             .unwrap();
+    // At a ±0.03 correlation bump, switching exercise dates creates large
+    // noise relative to these small Greeks. Use four times as many pairs for
+    // the retrained comparison and check local derivatives on the original paths.
+    let correlation_cfg = LsmcConfig {
+        stage1_paths: 4 * lsmc_cfg.stage1_paths,
+        stage2_paths: 4 * lsmc_cfg.stage2_paths,
+        ..lsmc_cfg
+    };
+    let correlation_ad =
+        try_price_xccy_bermudan_swaption_lsmc(&model_d1, &curves_d1, &spec_d1, &correlation_cfg)
+            .unwrap();
     let bumps = [5e-3, 1e-3, 1e-3, 5e-4, 5e-4, 3e-3, 3e-2, 3e-2, 3e-2];
     for j in 0..9 {
-        let mut pp = p0;
-        let mut pm = p0;
-        pp[j] += bumps[j];
-        pm[j] -= bumps[j];
-        let fd = (eval_lsmc(&pp) - eval_lsmc(&pm)) / (2.0 * bumps[j]);
+        let central = |h: f64, cfg| {
+            let mut pp = p0;
+            let mut pm = p0;
+            pp[j] += h;
+            pm[j] -= h;
+            (eval_lsmc(&pp, cfg) - eval_lsmc(&pm, cfg)) / (2.0 * h)
+        };
         let ad = rep_d1.npv.d[j];
+        let (coarse_ad, fd) = if j >= 6 {
+            let local = central(3e-7, &lsmc_cfg);
+            assert!(
+                (ad - local).abs() < 2e-6 * (1. + ad.abs()),
+                "local LSMC correlation risk {j}: dual={ad}, fd={local}"
+            );
+            (correlation_ad.npv.d[j], central(bumps[j], &correlation_cfg))
+        } else {
+            (ad, central(bumps[j], &lsmc_cfg))
+        };
         let adi_ad = rep_adi_d1.npv.d[j];
         assert!(
-            (ad - fd).abs() < 1e-1 * (1.0 + fd.abs()) + 500.0,
-            "LSMC Danskin Dual vs FD at param {j}: dual={ad}, fd={fd}, adi={adi_ad}"
+            (coarse_ad - fd).abs() < 1e-1 * (1.0 + fd.abs()) + 500.0,
+            "LSMC Danskin Dual vs FD at param {j}: dual={coarse_ad}, fd={fd}, adi={adi_ad}"
         );
         assert!(
             (ad - adi_ad).abs() < 6e-2 * (1.0 + adi_ad.abs()) + 500.0,

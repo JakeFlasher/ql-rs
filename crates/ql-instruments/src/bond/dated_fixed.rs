@@ -1,9 +1,10 @@
 //! Settlement-aware fixed coupon and redemption prices. Prices are per 100
 //! outstanding face; the discounted cash amount is in currency units.
 
-use crate::cashflow_analytics::solve_cashflow_rate;
+use crate::cashflow_analytics::{solve_cashflow_rate, try_lift_cashflow_rate};
+use crate::overnight_coupon::scaled_cash;
 use crate::{YieldCashflow, YieldCashflowError, YieldCouponDates, try_cashflows_npv_at_yield};
-use ql_ad::{Dual2, Real, try_ift_lift_1d};
+use ql_ad::{Dual2, Real};
 use ql_curves::{Compounding, InterestRate, InterestRateError};
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
@@ -34,7 +35,7 @@ impl DatedFixedCoupon {
         // The equivalent simple rate retains small coupon interest that would
         // be lost on subtracting one from a rounded compound factor.
         let simple = self.rate.equivalent_rate(Compounding::Simple, t)?.rate();
-        finite(self.notional * (simple * t))
+        finite(scaled_cash(simple, t, self.notional))
     }
 }
 
@@ -172,6 +173,9 @@ impl DatedFixedBond {
         })
     }
 
+    pub fn issue_date(&self) -> Date {
+        self.issue_date
+    }
     pub fn fixed_coupons(&self) -> &[DatedFixedCoupon] {
         &self.coupons
     }
@@ -245,12 +249,39 @@ impl DatedFixedBond {
                 };
             }
         }
-        finite((total / face) * 100.0)
+        finite(ql_math::scaled_math::mul_ratio(100., total, face))
+    }
+
+    // Work in points for quote and inverse calculations. A raw cash
+    // derivative can overflow even with finite price and duration.
+    pub(crate) fn remaining_flows<T: Real>(
+        &self,
+        settlement: Date,
+        per_100_face: Option<f64>,
+    ) -> Vec<YieldCashflow<T>> {
+        let start = self.flows.partition_point(|p| p.payment_date <= settlement);
+        self.flows[start..]
+            .iter()
+            .map(|f| YieldCashflow {
+                payment_date: f.payment_date,
+                coupon: f.coupon,
+                // A detached coupon still ends its yield interval. Its
+                // earlier notional need not fit in units of remaining face.
+                amount: if f.is_ex_coupon(settlement) {
+                    T::zero()
+                } else {
+                    T::from_f64(per_100_face.map_or(f.amount, |face| {
+                        ql_math::scaled_math::mul_ratio(f.amount, 100., face)
+                    }))
+                },
+            })
+            .collect()
     }
 
     fn yield_jet(
         &self,
         settlement: Date,
+        face: f64,
         rate: &InterestRate<f64>,
     ) -> Result<Dual2<1>, DatedFixedBondError> {
         let y = InterestRate::try_new(
@@ -258,15 +289,7 @@ impl DatedFixedBond {
             rate.day_counter().clone(),
             rate.compounding(),
         )?;
-        let start = self.flows.partition_point(|p| p.payment_date <= settlement);
-        let flows: Vec<_> = self.flows[start..]
-            .iter()
-            .map(|f| YieldCashflow {
-                payment_date: f.payment_date,
-                coupon: f.coupon,
-                amount: Dual2::from_value(f.amount),
-            })
-            .collect();
+        let flows = self.remaining_flows(settlement, Some(face));
         Ok(try_cashflows_npv_at_yield(
             &flows, &y, settlement, settlement, false,
         )?)
@@ -279,18 +302,17 @@ impl DatedFixedBond {
     ) -> Result<DatedBondValuation, DatedFixedBondError> {
         let face = self.outstanding_face(settlement)?;
         let accrued = self.accrued_per_100(settlement)?;
-        let npv = self.yield_jet(settlement, rate)?;
-        if npv.val == 0.0 {
+        let dirty = self.yield_jet(settlement, face, rate)?;
+        if dirty.val == 0.0 {
             return Err(DatedFixedBondError::ZeroPrice);
         }
-        let dirty = finite((npv.val / face) * 100.0)?;
         Ok(DatedBondValuation {
-            currency_npv: npv.val,
-            dirty_per_100: dirty,
-            clean_per_100: finite(dirty - accrued)?,
+            currency_npv: finite(ql_math::scaled_math::mul_ratio(dirty.val, face, 100.))?,
+            dirty_per_100: dirty.val,
+            clean_per_100: finite(dirty.val - accrued)?,
             accrued_per_100: accrued,
-            modified_duration: finite(-npv.d1[0] / npv.val)?,
-            convexity: finite(npv.d2[0][0] / npv.val)?,
+            modified_duration: finite(-dirty.d1[0] / dirty.val)?,
+            convexity: finite(dirty.d2[0][0] / dirty.val)?,
         })
     }
 
@@ -314,20 +336,14 @@ impl DatedFixedBond {
             if !dirty.all_lanes_finite() || dirty.val() <= 0.0 {
                 return Err(InvalidYieldTarget);
             }
-            let first = self.flows.partition_point(|p| p.payment_date <= settlement);
-            let flows = &self.flows[first..];
-            if flows.iter().any(|p| {
-                p.amount < 0.0
-                    && p.coupon
-                        .and_then(|c| c.ex_coupon_date)
-                        .is_none_or(|d| settlement < d)
-            }) {
+            if self.entitled_cashflows(settlement)?.any(|p| p.amount < 0.) {
                 return Err(InvalidYieldTarget);
             }
+            let flows = self.remaining_flows::<f64>(settlement, Some(face));
             let residual = |r: f64| -> Result<f64, DatedFixedBondError> {
                 let y = InterestRate::try_new(r, dc.clone(), comp)?;
-                let pv = try_cashflows_npv_at_yield(flows, &y, settlement, settlement, false)?;
-                finite((pv / face) * 100.0 - dirty.val())
+                let pv = try_cashflows_npv_at_yield(&flows, &y, settlement, settlement, false)?;
+                finite(pv - dirty.val())
             };
             let at_zero = residual(0.0)?;
             let repricing_tol = 1e-11 * dirty.val();
@@ -339,23 +355,28 @@ impl DatedFixedBond {
                 residual,
             )?;
             let y = InterestRate::try_new(root, dc, comp)?;
-            let jet = self.yield_jet(settlement, &y)?;
-            let pr = (jet.val / face) * 100.;
-            let d1 = (jet.d1[0] / face) * 100.;
-            let d2 = (jet.d2[0][0] / face) * 100.;
+            let jet = self.yield_jet(settlement, face, &y)?;
+            let (pr, d1, d2) = (jet.val, jet.d1[0], jet.d2[0][0]);
             if !(d1 < 0.0 && d1.is_finite() && d2.is_finite())
                 || (pr - dirty.val()).abs() > repricing_tol
             {
                 return Err(NoYield);
             }
             // Residual is centered only after independently checking price in quote units.
-            try_ift_lift_1d(
+            try_lift_cashflow_rate(
                 root,
-                |_| T::from_f64(dirty.val()) - dirty,
+                || T::from_f64(dirty.val()) - dirty,
                 T::from_f64(d1),
                 d2,
+                |r| {
+                    let flows = self.remaining_flows(settlement, Some(face));
+                    let rate = InterestRate::try_new(r, y.day_counter().clone(), comp)?;
+                    let pv =
+                        try_cashflows_npv_at_yield(&flows, &rate, settlement, settlement, false)?;
+                    Ok(pv - dirty)
+                },
+                |_| NoYield,
             )
-            .map_err(|_| NoYield)
         })
     }
 }

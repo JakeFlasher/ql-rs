@@ -1,6 +1,6 @@
 use super::EnergyError;
 use crate::CommodityFuturesCurve;
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::TodayFixing;
 use ql_time::{Date, DayCounter};
 
@@ -16,7 +16,7 @@ pub enum EnergyUnit {
     KilowattHour,
 }
 impl EnergyUnit {
-    // Exact integer scales in microlitres (0), 100-nanograms (1), and centijoules (2).
+    // Exact integer scales in nanolitres (0), 100-nanograms (1), and centijoules (2).
     pub(super) fn scale(self) -> (u8, f64) {
         match self {
             Self::Barrel => (0, 158_987_294_928.),
@@ -208,11 +208,13 @@ impl<T: Real> EnergyForwardCurve<T> for DatedLogFutures<'_, T> {
         &self.index
     }
     fn forward_price(&self, date: Date) -> Result<T, EnergyError> {
-        let t = self.clock.year_fraction(self.reference, date, None, None);
+        let t = ql_curves::curve_time(&self.clock, self.reference, date);
         if date < self.reference || !t.is_finite() || t < 0. {
             return Err(EnergyError::CurveRange(date));
         }
-        EnergyPriceDomain::StrictlyPositive.check(self.curve.futures_price(T::from_f64(t)))
+        TapeScope::rollback_on_err(|| {
+            EnergyPriceDomain::StrictlyPositive.check(self.curve.futures_price(T::from_f64(t)))
+        })
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,7 +1,7 @@
 //! Put redemption defense, liquidity backstops, conditional put window accrual, declaration vs secondary sale, revocation squeezes, mandatory put cancellation float ratchets, and five-day execution freeze windows.
 
-use crate::analytics::common::all_finite;
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use crate::analytics::CbAnalyticsContext;
+use crate::analytics::common::{all_finite, cash_products, validated_bridge};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -29,8 +29,7 @@ impl CbPutRedemptionDefenseLiquiditySpec {
         issuer_unused_credit_facility_million_cny: f64,
         put_exercise_price_sensitivity: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             cb_market_dirty_price_100: bridge.effective_dirty_price_per_100,
             put_clean_price_100,
@@ -104,8 +103,8 @@ pub fn evaluate_cb_put_redemption_defense_and_liquidity_stress(
             0.0
         };
     let expected_put_cash_outflow_million_cny = spec.outstanding_cb_principal_million_cny
-        * (put_dirty_execution_price_100 / 100.0)
-        * estimated_put_tender_participation_ratio;
+        * estimated_put_tender_participation_ratio
+        * (put_dirty_execution_price_100 / 100.0);
     let total_available_liquidity_million_cny =
         spec.issuer_unrestricted_cash_million_cny + spec.issuer_unused_credit_facility_million_cny;
     let unrestricted_cash_put_coverage_ratio = if expected_put_cash_outflow_million_cny > 0.0 {
@@ -122,17 +121,8 @@ pub fn evaluate_cb_put_redemption_defense_and_liquidity_stress(
         (expected_put_cash_outflow_million_cny - total_available_liquidity_million_cny).max(0.0);
     let required_parity_uplift_to_disarm_put_100 =
         (spec.put_trigger_parity_threshold_100 - spec.conversion_parity_100).max(0.0);
-    let forced_reset_defense_urgency_score = if !is_put_parity_breached {
-        0.0
-    } else {
-        (0.60 * estimated_put_tender_participation_ratio
-            + 0.40
-                * (1.0
-                    - (spec.issuer_unrestricted_cash_million_cny
-                        / expected_put_cash_outflow_million_cny.max(1e-9))
-                    .clamp(0.0, 1.0)))
-        .clamp(0.0, 1.0)
-    };
+    let forced_reset_defense_urgency_score = 0.60 * estimated_put_tender_participation_ratio
+        + 0.40 * (1.0 - unrestricted_cash_put_coverage_ratio.min(1.0));
     let report = CbPutRedemptionDefenseLiquidityReport {
         put_dirty_execution_price_100,
         put_in_the_money_spread_100,
@@ -225,15 +215,15 @@ pub fn evaluate_cb_put_declaration_vs_secondary_sale_net_proceeds(
         * (spec.put_cash_settlement_lag_days as f64 / 365.0);
     let net_present_put_exercise_proceeds_yuan =
         after_tax_put_payout_yuan - settlement_lag_funding_cost_yuan;
-    let net_secondary_market_sale_proceeds_yuan = spec.secondary_market_bid_price_yuan
-        * (1.0 - spec.secondary_sale_commission_and_slippage_bps / 10_000.0);
-    let put_exercise_minus_secondary_sale_edge_bps = 10_000.0
-        * (net_present_put_exercise_proceeds_yuan - net_secondary_market_sale_proceeds_yuan)
-        / spec.secondary_market_bid_price_yuan;
-    let no_arbitrage_put_floor_bid_price_yuan = net_present_put_exercise_proceeds_yuan
-        / (1.0 - spec.secondary_sale_commission_and_slippage_bps / 10_000.0);
-    let is_formal_put_declaration_preferable =
-        net_present_put_exercise_proceeds_yuan > net_secondary_market_sale_proceeds_yuan + 1e-9;
+    let net_fraction = 1. - spec.secondary_sale_commission_and_slippage_bps / 10_000.;
+    let net_secondary_market_sale_proceeds_yuan =
+        spec.secondary_market_bid_price_yuan * net_fraction;
+    let no_arbitrage_put_floor_bid_price_yuan =
+        net_present_put_exercise_proceeds_yuan / net_fraction;
+    let bid_gap = no_arbitrage_put_floor_bid_price_yuan - spec.secondary_market_bid_price_yuan;
+    let put_exercise_minus_secondary_sale_edge_bps =
+        10_000. * bid_gap * net_fraction / spec.secondary_market_bid_price_yuan;
+    let is_formal_put_declaration_preferable = bid_gap > 0.;
 
     let report = CbPutDeclarationVsSecondarySaleReport {
         gross_put_exercise_payout_yuan,
@@ -287,7 +277,7 @@ impl CbConditionalPutWindowAndAccrualGameSpec {
         consecutive_days_below_70pct_trigger: usize,
         credit_discount_rate_annual: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         Ok(Self {
             market_cb_price_yuan: bridge.effective_dirty_price_per_100.clamp(60.0, 150.0),
             stock_price_yuan: ctx.market.spot.clamp(1.0, 1_000.0),
@@ -310,12 +300,17 @@ pub struct CbConditionalPutWindowAndAccrualGameReport {
     pub is_inside_final_two_accrual_years_put_window: bool,
     pub put_trigger_stock_price_yuan: f64,
     pub contractual_put_exercise_price_with_accrued_yuan: f64,
+    /// Waiting time capped at maturity, even when no further exercise is possible.
     pub effective_years_until_put_exercisable: f64,
+    /// Put-only protection. Zero when no right can vest by maturity.
     pub discounted_put_protection_floor_yuan: f64,
     pub downside_cushion_to_put_floor_yuan: f64,
     pub issuer_annual_put_quota_exhausted_flag: bool,
 }
 
+/// Apply the supplied close counter and a 242-session year. The projected
+/// exercise amount uses today's accrued interest and excludes settlement lag.
+/// The annual quota renews only if another interest year remains.
 pub fn evaluate_cb_conditional_put_window_accrual_and_issuer_defense(
     spec: &CbConditionalPutWindowAndAccrualGameSpec,
 ) -> Result<CbConditionalPutWindowAndAccrualGameReport, crate::errors::CcbError> {
@@ -350,22 +345,27 @@ pub fn evaluate_cb_conditional_put_window_accrual_and_issuer_defense(
         * (1.0
             + spec.current_accrual_year_coupon_rate
                 * spec.elapsed_fraction_of_current_accrual_year);
-    let remaining_counting_years =
-        (30usize.saturating_sub(spec.consecutive_days_below_70pct_trigger) as f64) / 242.0;
-    let effective_years_until_put_exercisable = (if !is_inside_final_two_accrual_years_put_window {
-        (spec.remaining_years_to_maturity - 2.0) + (30.0 / 242.0)
-    } else if spec.has_already_exercised_or_triggered_in_current_year {
-        (1.0 - spec.elapsed_fraction_of_current_accrual_year) + (30.0 / 242.0)
-    } else {
-        remaining_counting_years
-    })
-    .min(spec.remaining_years_to_maturity);
-    let discounted_put_protection_floor_yuan = contractual_put_exercise_price_with_accrued_yuan
-        * (-spec.credit_discount_rate_annual * effective_years_until_put_exercisable).exp();
-    let downside_cushion_to_put_floor_yuan =
-        discounted_put_protection_floor_yuan - spec.market_cb_price_yuan;
     let issuer_annual_put_quota_exhausted_flag = is_inside_final_two_accrual_years_put_window
         && spec.has_already_exercised_or_triggered_in_current_year;
+    let wait = if !is_inside_final_two_accrual_years_put_window {
+        (spec.remaining_years_to_maturity - 2.0) + (30.0 / 242.0)
+    } else if issuer_annual_put_quota_exhausted_flag {
+        (1.0 - spec.elapsed_fraction_of_current_accrual_year) + (30.0 / 242.0)
+    } else {
+        (30 - spec.consecutive_days_below_70pct_trigger) as f64 / 242.0
+    };
+    let effective_years_until_put_exercisable = wait.min(spec.remaining_years_to_maturity);
+    let used_final_right =
+        issuer_annual_put_quota_exhausted_flag && spec.remaining_years_to_maturity <= 1.;
+    let discounted_put_protection_floor_yuan =
+        if used_final_right || wait > spec.remaining_years_to_maturity {
+            0.
+        } else {
+            contractual_put_exercise_price_with_accrued_yuan
+                * (-spec.credit_discount_rate_annual * wait).exp()
+        };
+    let downside_cushion_to_put_floor_yuan =
+        discounted_put_protection_floor_yuan - spec.market_cb_price_yuan;
     let report = CbConditionalPutWindowAndAccrualGameReport {
         is_inside_final_two_accrual_years_put_window,
         put_trigger_stock_price_yuan,
@@ -407,8 +407,7 @@ impl CbPutLiquidityBackstopCoverageSpec {
     /// bank credit and operating cash flow are illustrative scenario defaults;
     /// the contract's per-unit principal is not an issuer-wide balance sheet.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             outstanding_cb_par_billion_yuan: 1.0,
             put_trigger_price_per_note_yuan: 103.0,
@@ -484,7 +483,7 @@ pub fn evaluate_cb_put_liquidity_backstop_and_credit_coverage(
     let total_liquidity_buffer_billion_yuan =
         deployable_internal_cash_billion_yuan + effective_bank_credit_backstop_billion_yuan;
     let put_liquidity_coverage_ratio =
-        total_liquidity_buffer_billion_yuan / expected_put_repayment_outflow_billion_yuan.max(1e-6);
+        total_liquidity_buffer_billion_yuan / expected_put_repayment_outflow_billion_yuan;
     let is_put_fully_covered_without_distress = put_liquidity_coverage_ratio >= 1.10;
     let report = CbPutLiquidityBackstopCoverageReport {
         put_exercise_arbitrage_spread_yuan,
@@ -536,8 +535,7 @@ impl CbPutDeclarationAndResidualSqueezeSpec {
         realized_put_execution_fraction: f64,
         small_float_scarcity_elasticity: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             pre_put_outstanding_par_million_yuan: ctx
                 .contract
@@ -571,6 +569,8 @@ pub struct CbPutDeclarationAndResidualSqueezeReport {
     pub float_contraction_multiplier: f64,
     pub post_put_scarcity_premium_uplift_per_100: f64,
     pub expected_post_put_secondary_price_per_100: f64,
+    /// Strict outstanding-par screen only. Actual trading suspension
+    /// depends on the venue notice, dates and redemption exceptions.
     pub breaches_thirty_million_delisting_floor: bool,
     pub enters_post_put_mini_float_squeeze_regime: bool,
 }
@@ -610,8 +610,9 @@ pub fn evaluate_cb_put_declaration_revocation_and_residual_squeeze(
         * (spec.declaration_window_trading_days as f64 / 242.0).sqrt();
     let put_cancelled_par_million_yuan =
         spec.pre_put_outstanding_par_million_yuan * spec.realized_put_execution_fraction;
+    let par = spec.pre_put_outstanding_par_million_yuan;
     let surviving_residual_par_million_yuan =
-        spec.pre_put_outstanding_par_million_yuan * (1.0 - spec.realized_put_execution_fraction);
+        cash_products([[par, 1.], [-par, spec.realized_put_execution_fraction]]);
     let float_contraction_multiplier =
         spec.pre_put_outstanding_par_million_yuan / surviving_residual_par_million_yuan.max(1.0);
     let breaches_thirty_million_delisting_floor = surviving_residual_par_million_yuan < 30.0;
@@ -814,8 +815,7 @@ pub struct CbPutExecutionFiveTradingDayDeclarationAndFreezeWindowReport {
 
 impl CbPutExecutionFiveTradingDayDeclarationAndFreezeWindowSpec {
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let pre_declaration_cb_dirty_price_per_100 =
             bridge.effective_dirty_price_per_100.clamp(70.0, 200.0);
         let intraday_rebound_parity_per_100 = (bridge.parity_per_100 * 1.06).clamp(30.0, 250.0);
@@ -841,7 +841,9 @@ impl CbPutExecutionFiveTradingDayDeclarationAndFreezeWindowSpec {
 }
 
 /// Apply the supplied 242-day funding convention and compare immediate exits.
-/// The payout includes the handling fee; a tie with the put retains the put.
+/// The payout deducts the handling fee. A tie with the put retains the put.
+/// The exit code ranks available alternatives before instructions are sent.
+/// The venue resolves simultaneous submissions separately.
 pub fn evaluate_cb_put_execution_five_trading_day_declaration_and_freeze_window(
     spec: &CbPutExecutionFiveTradingDayDeclarationAndFreezeWindowSpec,
 ) -> Result<CbPutExecutionFiveTradingDayDeclarationAndFreezeWindowReport, crate::errors::CcbError> {

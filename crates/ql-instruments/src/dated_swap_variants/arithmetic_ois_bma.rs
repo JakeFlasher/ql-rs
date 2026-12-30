@@ -3,6 +3,9 @@
 //! `ql/cashflows/averagebmacoupon.cpp`, `ql/instruments/bmaswap.cpp`).
 
 use super::DatedSwapVariantError;
+use crate::dated_ois::{latest_ois_date, resolve_overnight_leg};
+use crate::dated_swap_helper::{discounted_accrual, net_coupon_cash};
+use crate::overnight_coupon::{contiguous_deposits, scaled_cash};
 use crate::{
     IborCoupon, IborCouponConvention, IndexMarket, OvernightAveraging, OvernightConvention,
     OvernightCoupon, SwapPayment, SwapType, SwapValuationDates,
@@ -25,8 +28,8 @@ use std::sync::Arc;
 pub struct KatsumiTakadaConvexity<T: Real = f64> {
     pub mean_reversion: T,
     pub volatility: T,
-    /// If `true`, uses Katsumi–Takada's telescopic log-discount approximation (`byApprox = true`);
-    /// if `false`, applies the exact Hull–White payment-delay factor per daily overnight reset.
+    /// Use the Katsumi–Takada log-discount approximation for complete forecast deposits.
+    /// Partial deposits or `false` use the Hull–White adjustment per overnight reset.
     pub telescopic_approximation: bool,
 }
 
@@ -110,43 +113,37 @@ fn arithmetic_coupon_index_rate<T: Real, C: YieldTermStructure<T> + ?Sized>(
     if coupon.index() != market.history.index() {
         return Err(RateIndexError::WrongHistory.into());
     }
-    if let Some(c) = convexity {
-        c.validate()?;
-    }
-    let resets = coupon.resets();
-    let n = resets.len();
     let index = coupon.index();
-
-    // Consume the historical prefix matching QuantLib's ArithmeticAveragedOvernightIndexedCouponPricer.
-    let mut i = 0;
+    let mut forecast = coupon.resets();
     let mut accumulated = T::zero();
-    while i < n {
-        let obs = resets[i].observation;
-        if let Some(h) =
-            index.historical_fixing(obs.fixing_date, market.as_of, market.policy, market.history)?
-        {
-            accumulated += T::from_f64(h * resets[i].weight);
-            i += 1;
-        } else {
+    // Arithmetic resets have increasing fixing and publication dates and no lockout.
+    while let Some((r, tail)) = forecast.split_first() {
+        let Some(h) = index.historical_fixing(
+            r.observation.fixing_date,
+            market.as_of,
+            market.policy,
+            market.history,
+        )?
+        else {
             break;
-        }
+        };
+        accumulated += T::from_f64(h * r.weight);
+        forecast = tail;
     }
 
-    if i < n {
+    if !forecast.is_empty() {
         let ref_date = market.forward.reference_date();
-        let te_date = resets[n - 1].observation.maturity_date;
-        let te = market
-            .curve_clock
-            .year_fraction(ref_date, te_date, None, None);
+        let te_date = coupon.latest_observation_maturity();
+        let time = |date| ql_curves::curve_time(market.curve_clock, ref_date, date);
+        let te = time(te_date);
         if te_date < ref_date || !te.is_finite() || te < 0.0 {
             return Err(RateIndexError::InvalidProjection.into());
         }
 
-        if let Some(kt) = convexity.filter(|c| c.telescopic_approximation) {
-            let ts_date = resets[i].observation.value_date;
-            let ts = market
-                .curve_clock
-                .year_fraction(ref_date, ts_date, None, None);
+        if let Some(kt) = convexity.filter(|c| c.telescopic_approximation)
+            && let Some((ts_date, _)) = contiguous_deposits(forecast)
+        {
+            let ts = time(ts_date);
             if ts_date < ref_date || !ts.is_finite() || ts < 0.0 {
                 return Err(RateIndexError::InvalidProjection.into());
             }
@@ -156,43 +153,27 @@ fn arithmetic_coupon_index_rate<T: Real, C: YieldTermStructure<T> + ?Sized>(
                 - kt_conv_adj1(kt.mean_reversion, kt.volatility, ts, te)
                 - kt_conv_adj2(kt.mean_reversion, kt.volatility, ts, te);
         } else {
-            let mut last_rate: Option<(Date, T)> = None;
-            while i < n {
-                let r = &resets[i];
+            for r in forecast {
                 let obs = r.observation;
-                let f = if let Some(h) = index.historical_fixing(
-                    obs.fixing_date,
-                    market.as_of,
-                    market.policy,
-                    market.history,
-                )? {
-                    T::from_f64(h)
-                } else if let Some((_, prev)) = last_rate.filter(|(d, _)| *d == obs.fixing_date) {
-                    prev
-                } else {
-                    index.forecast_fixing(obs.fixing_date, market.forward, market.curve_clock)?
-                };
-                last_rate = Some((obs.fixing_date, f));
+                let f =
+                    index.forecast_fixing(obs.fixing_date, market.forward, market.curve_clock)?;
 
                 if let Some(kt) = convexity {
-                    let t1 = market
-                        .curve_clock
-                        .year_fraction(ref_date, obs.value_date, None, None);
-                    let t2 =
-                        market
-                            .curve_clock
-                            .year_fraction(ref_date, obs.maturity_date, None, None);
+                    let t1 = time(obs.value_date);
+                    let t2 = time(obs.maturity_date);
                     if obs.value_date < ref_date || !t1.is_finite() || !t2.is_finite() {
                         return Err(RateIndexError::InvalidProjection.into());
                     }
                     let log_adj =
                         hw_reset_log_convexity(kt.mean_reversion, kt.volatility, t1, t2, te);
-                    let conv_adj = log_adj.exp();
-                    accumulated += conv_adj.mul_add(f * r.weight, log_adj.exp_m1());
+                    // The factor adjusts a full deposit. Accrue only the part held.
+                    let share = r.weight / obs.year_fraction;
+                    accumulated += log_adj
+                        .exp()
+                        .mul_add(f * r.weight, log_adj.exp_m1() * share);
                 } else {
                     accumulated += f * r.weight;
                 }
-                i += 1;
             }
         }
     }
@@ -248,42 +229,19 @@ impl DatedArithmeticAverageOis {
             terms
                 .fixed_payment
                 .fixed_accruals(fixed, terms.fixed_tenor, &terms.fixed_clock)?;
-        let on_refs = overnight.floating_coupon_reference_periods(
+        let coupons = resolve_overnight_leg::<DatedSwapVariantError>(
+            overnight,
             terms.overnight_tenor,
-            terms.overnight_payment.convention,
+            &terms.overnight_clock,
+            terms.overnight_payment,
+            terms.index,
+            OvernightConvention {
+                averaging: OvernightAveraging::Arithmetic,
+                ..Default::default()
+            },
         )?;
-        let convention = OvernightConvention {
-            averaging: OvernightAveraging::Arithmetic,
-            lookback_days: None,
-            lockout_days: 0,
-            observation_shift: false,
-            daily_spread: false,
-        };
-        let mut latest = fixed_flows
-            .iter()
-            .map(|p| p.payment_date)
-            .chain(fixed.dates().last().copied())
-            .chain(overnight.dates().last().copied())
-            .max()
-            .ok_or(DatedSwapVariantError::InvalidTerms)?;
-
-        let mut coupons = Vec::with_capacity(on_refs.len());
-        for (w, reference) in overnight.dates().windows(2).zip(on_refs) {
-            let pay = terms.overnight_payment.pay(w[1])?;
-            let c = OvernightCoupon::resolve_with_periods(
-                Arc::clone(&terms.index),
-                w[0],
-                w[1],
-                pay,
-                terms.overnight_clock.clone(),
-                convention,
-                Some(reference),
-                None,
-            )?;
-            latest = latest.max(pay).max(c.latest_observation_maturity());
-            coupons.push(c);
-        }
-
+        let latest =
+            latest_ois_date(&fixed_flows, &coupons).ok_or(DatedSwapVariantError::InvalidTerms)?;
         Ok(Self {
             side: terms.side,
             notional: terms.notional,
@@ -370,11 +328,9 @@ impl DatedArithmeticAverageOis {
         let mut overnight_annuity = T::zero();
         let mut on_base = T::zero();
         for c in &self.overnight {
-            if dates.entitled(c.payment_date())
-                && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
-            {
+            if dates.entitled_coupon(c.payment_date(), c.ex_coupon_date()) {
                 let df = disc.at(c.payment_date())?;
-                let pv01 = df * c.accrual_fraction() * self.notional;
+                let pv01 = discounted_accrual(df, c.accrual_fraction(), self.notional);
                 if gearing.val() != 0.0 || gearing.has_nonzero_derivative_lanes() {
                     let avg_rate = arithmetic_coupon_index_rate(c, market, convexity)?;
                     on_base += (gearing * avg_rate) * pv01;
@@ -389,7 +345,10 @@ impl DatedArithmeticAverageOis {
         } else {
             -1.0
         };
-        let npv = (overnight_cash - fixed_cash) * sign;
+        let npv = net_coupon_cash(
+            (on_base, spread, overnight_annuity),
+            (T::zero(), fixed_rate, fixed_annuity),
+        ) * sign;
         let fair_fixed_rate = (fixed_annuity.val() > 0.0).then(|| overnight_cash / fixed_annuity);
         let fair_overnight_spread =
             (overnight_annuity.val() > 0.0).then(|| (fixed_cash - on_base) / overnight_annuity);
@@ -473,24 +432,6 @@ impl DatedArithmeticOisRateHelper {
         })
     }
 
-    /// Discount cashflows on an exogenous curve and clock instead of the trial curve.
-    pub fn with_discount_curve(
-        mut self,
-        curve: Arc<dyn YieldTermStructure<f64>>,
-        clock: DayCounter,
-    ) -> Result<Self, DatedSwapVariantError> {
-        if !self
-            .swap
-            .fixed
-            .iter()
-            .any(|p| p.payment_date > curve.reference_date())
-        {
-            return Err(DatedSwapVariantError::InvalidTerms);
-        }
-        self.discount = Some((curve, clock));
-        Ok(self)
-    }
-
     pub fn with_convexity(
         mut self,
         convexity: Option<KatsumiTakadaConvexity<f64>>,
@@ -502,93 +443,17 @@ impl DatedArithmeticOisRateHelper {
         Ok(self)
     }
 
-    pub fn with_quote(mut self, quote: f64) -> Result<Self, DatedSwapVariantError> {
-        if !quote.is_finite() {
-            return Err(DatedSwapVariantError::InvalidValue);
-        }
-        self.quote = quote;
-        Ok(self)
-    }
-
-    pub fn swap(&self) -> &DatedArithmeticAverageOis {
-        &self.swap
-    }
-
-    pub fn as_of(&self) -> Date {
-        self.as_of
-    }
-
-    pub fn quote(&self) -> f64 {
-        self.quote
-    }
-
-    pub fn latest_relevant_date(&self) -> Date {
-        self.swap.latest_relevant_date()
-    }
-
-    pub fn implied_quote<T: Real>(
-        &self,
-        trial: &impl YieldTermStructure<T>,
-    ) -> Result<T, DatedSwapVariantError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            let market = IndexMarket {
-                as_of: self.as_of,
-                history: &self.history,
-                policy: self.policy,
-                forward: trial,
-                curve_clock: &self.projection_clock,
-            };
-            let external;
-            let (discount, dc): (&dyn YieldTermStructure<T>, &DayCounter) = match &self.discount {
-                Some((curve, clock)) => {
-                    external = FrozenDiscount(curve.as_ref());
-                    (&external, clock)
-                }
-                None => (trial, &self.projection_clock),
-            };
-            let settlement = self.as_of.max(discount.reference_date());
-            let npv_date = self
-                .swap
-                .fixed
-                .iter()
-                .map(|p| p.payment_date)
-                .find(|&pay| pay > settlement)
-                .ok_or(DatedSwapVariantError::InvalidTerms)?;
-            let kt = self.convexity.map(|c| KatsumiTakadaConvexity {
-                mean_reversion: T::from_f64(c.mean_reversion),
-                volatility: T::from_f64(c.volatility),
-                telescopic_approximation: c.telescopic_approximation,
-            });
-            self.swap
-                .price(
-                    &market,
-                    discount,
-                    dc,
-                    SwapValuationDates {
-                        npv_date,
-                        ..SwapValuationDates::at(settlement)
-                    },
-                    T::zero(),
-                    T::one(),
-                    T::from_f64(self.spread),
-                    kt,
-                )?
-                .fair_fixed_rate
-                .ok_or(DatedSwapVariantError::InvalidTerms)
-        })
-    }
-
-    pub fn residual<T: Real>(
-        &self,
-        curve: &impl YieldTermStructure<T>,
-    ) -> Result<T, DatedSwapVariantError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            let x = self.implied_quote(curve)? - self.quote;
-            x.all_lanes_finite()
-                .then_some(x)
-                .ok_or(DatedSwapVariantError::InvalidValue)
-        })
-    }
+    crate::dated_swap_helper::fixed_quote_methods!(
+        DatedArithmeticAverageOis,
+        DatedSwapVariantError,
+        price,
+        |h, T| T::from_f64(h.spread),
+        h.convexity.map(|c| KatsumiTakadaConvexity {
+            mean_reversion: T::from_f64(c.mean_reversion),
+            volatility: T::from_f64(c.volatility),
+            telescopic_approximation: c.telescopic_approximation,
+        }),
+    );
 }
 
 crate::dated_swap_helper::impl_single_curve_helper!(
@@ -632,6 +497,36 @@ pub struct AverageBmaCoupon {
     fixing_dates: Vec<Date>,
     resets: Vec<BmaReset>,
     latest_maturity: Date,
+}
+
+pub(super) fn bma_average<T: Real, C: YieldTermStructure<T> + ?Sized>(
+    index: &BmaIndex,
+    market: &IndexMarket<'_, C>,
+    total_days: i32,
+    resets: impl ExactSizeIterator<Item = (Date, i32)>,
+) -> Result<T, DatedSwapVariantError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if index.as_rate_index() != market.history.index() {
+            return Err(RateIndexError::WrongHistory.into());
+        }
+        let mut terms = Vec::with_capacity(resets.len());
+        for (date, days) in resets {
+            let rate = index.fixing(
+                date,
+                market.as_of,
+                market.policy,
+                market.history,
+                market.forward,
+                market.curve_clock,
+            )?;
+            let weight = ql_ad::ScaledJetCoeff::from_f64(f64::from(days)) / f64::from(total_days);
+            terms.push((weight, [rate]));
+        }
+        let avg = T::sum_products(&terms);
+        avg.all_lanes_finite()
+            .then_some(avg)
+            .ok_or(DatedSwapVariantError::InvalidValue)
+    })
 }
 
 impl AverageBmaCoupon {
@@ -700,7 +595,8 @@ impl AverageBmaCoupon {
             if w[0] >= end || value_date >= end {
                 break;
             }
-            if w[1] < start || next_value_date <= start {
+            // A fixing before a holiday start can take effect only after that holiday.
+            if next_value_date <= start {
                 continue;
             }
             let d2 = next_value_date.min(end);
@@ -781,27 +677,12 @@ impl AverageBmaCoupon {
         &self,
         market: &IndexMarket<'_, C>,
     ) -> Result<T, DatedSwapVariantError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            if self.index.as_rate_index() != market.history.index() {
-                return Err(RateIndexError::WrongHistory.into());
-            }
-            let mut weighted_sum = T::zero();
-            for r in &self.resets {
-                let f = self.index.fixing(
-                    r.fixing_date,
-                    market.as_of,
-                    market.policy,
-                    market.history,
-                    market.forward,
-                    market.curve_clock,
-                )?;
-                weighted_sum += f * (r.days as f64);
-            }
-            let avg = weighted_sum / (self.total_days as f64);
-            avg.all_lanes_finite()
-                .then_some(avg)
-                .ok_or(DatedSwapVariantError::InvalidValue)
-        })
+        bma_average(
+            &self.index,
+            market,
+            self.total_days,
+            self.resets.iter().map(|r| (r.fixing_date, r.days)),
+        )
     }
 
     pub fn value<T: Real, C: YieldTermStructure<T> + ?Sized>(
@@ -821,7 +702,7 @@ impl AverageBmaCoupon {
             }
             let average_bma_rate = self.average_rate(market)?;
             let rate = gearing.mul_add(average_bma_rate, spread);
-            let amount = rate * self.accrual * notional;
+            let amount = scaled_cash(rate, self.accrual, notional);
             if !rate.all_lanes_finite() || !amount.all_lanes_finite() {
                 return Err(DatedSwapVariantError::InvalidValue);
             }
@@ -842,7 +723,7 @@ impl AverageBmaCoupon {
         spread: T,
     ) -> Result<T, DatedSwapVariantError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            let Some(fraction) = crate::dated_swap_helper::ex_coupon_accrual_fraction(
+            let Some(fraction) = ql_curves::ex_coupon_accrual_fraction(
                 date,
                 self.start,
                 self.end,
@@ -851,15 +732,18 @@ impl AverageBmaCoupon {
                 &self.coupon_dc,
                 self.reference,
             )
-            .map_err(|()| DatedSwapVariantError::InvalidTerms)?
+            .map_err(|_| DatedSwapVariantError::InvalidTerms)?
             else {
                 return Ok(T::zero());
             };
-            let val = self.value(market, notional, gearing, spread)?;
-            let out = val.rate * fraction * notional;
-            out.all_lanes_finite()
-                .then_some(out)
-                .ok_or(DatedSwapVariantError::InvalidValue)
+            super::accrued_cash(
+                fraction,
+                notional,
+                gearing,
+                spread,
+                self.index.as_rate_index() == market.history.index(),
+                || Ok(gearing.mul_add(self.average_rate(market)?, spread)),
+            )
         })
     }
 }
@@ -945,10 +829,6 @@ impl DatedBmaSwap {
         }
         let bma_refs = bma_schedule
             .floating_coupon_reference_periods(terms.bma_tenor, terms.bma_payment.convention)?;
-        let fund_refs = funding_schedule.floating_coupon_reference_periods(
-            terms.funding_tenor,
-            terms.funding_payment.convention,
-        )?;
         let mut latest = bma_schedule
             .dates()
             .last()
@@ -973,44 +853,26 @@ impl DatedBmaSwap {
             bma_leg.push(c);
         }
 
-        let is_on = terms.funding_index.is_overnight();
-        let mut funding_leg = Vec::with_capacity(fund_refs.len());
-        for (w, rr) in funding_schedule.dates().windows(2).zip(fund_refs) {
-            let pay = terms.funding_payment.pay(w[1])?;
-            if is_on {
-                let c = OvernightCoupon::resolve_with_periods(
-                    Arc::clone(&terms.funding_index),
-                    w[0],
-                    w[1],
-                    pay,
-                    terms.funding_clock.clone(),
-                    terms.overnight_convention,
-                    Some(rr),
-                    None,
-                )?;
-                latest = latest.max(pay).max(c.latest_observation_maturity());
-                funding_leg.push(BmaFundingCoupon::Overnight(c));
-            } else {
-                let c = IborCoupon::resolve(
-                    Arc::clone(&terms.funding_index),
-                    w[0],
-                    w[1],
-                    pay,
-                    terms.funding_clock.clone(),
-                    Some(rr),
-                    terms.ibor_convention,
-                )?;
-                latest = latest.max(pay).max(c.fixing_end_date());
-                funding_leg.push(BmaFundingCoupon::Ibor(c));
-            }
-        }
+        let daily_funding_spread =
+            terms.funding_index.is_overnight() && terms.overnight_convention.daily_spread;
+        let (funding_leg, funding_latest) =
+            crate::dated_swap_helper::resolve_funding_leg::<_, DatedSwapVariantError>(
+                funding_schedule,
+                terms.funding_tenor,
+                terms.funding_index,
+                &terms.funding_clock,
+                terms.funding_payment,
+                (terms.ibor_convention, BmaFundingCoupon::Ibor),
+                (terms.overnight_convention, BmaFundingCoupon::Overnight),
+            )?;
+        latest = latest.max(funding_latest);
 
         Ok(Self {
             side: terms.side,
             notional: terms.notional,
             bma_leg,
             funding_leg,
-            daily_funding_spread: is_on && terms.overnight_convention.daily_spread,
+            daily_funding_spread,
             latest,
         })
     }
@@ -1113,8 +975,8 @@ impl DatedBmaSwap {
         funding_gearing: T,
         funding_spread: T,
     ) -> Result<DatedBmaSwapValue<T>, DatedSwapVariantError> {
-        if !dates.valid(bma_market.as_of, discount.reference_date())
-            || !dates.valid(funding_market.as_of, discount.reference_date())
+        if bma_market.as_of != funding_market.as_of
+            || !dates.valid(bma_market.as_of, discount.reference_date())
             || ![bma_gearing, bma_spread, funding_gearing, funding_spread]
                 .iter()
                 .all(|v| v.all_lanes_finite())
@@ -1127,9 +989,7 @@ impl DatedBmaSwap {
         let mut bma_pure = T::zero();
         let mut bma_evaluated = false;
         for c in &self.bma_leg {
-            if dates.entitled(c.payment_date())
-                && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
-            {
+            if dates.entitled_coupon(c.payment_date(), c.ex_coupon_date()) {
                 let df = disc.at(c.payment_date())?;
                 let pv01 = df * c.accrual_fraction() * self.notional;
                 bma_annuity += pv01;
@@ -1144,9 +1004,7 @@ impl DatedBmaSwap {
         let mut funding_pure = T::zero();
         let mut funding_cash = T::zero();
         for c in &self.funding_leg {
-            if dates.entitled(c.payment_date())
-                && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
-            {
+            if dates.entitled_coupon(c.payment_date(), c.ex_coupon_date()) {
                 let df = disc.at(c.payment_date())?;
                 let pv01 = df * c.accrual_fraction() * self.notional;
                 funding_annuity += pv01;
@@ -1180,16 +1038,32 @@ impl DatedBmaSwap {
         };
         let bma_leg_npv = bma_cash * (-sign);
         let funding_leg_npv = funding_cash * sign;
-        let npv = (funding_cash - bma_cash) * sign;
-
+        let bma = (bma_gearing * bma_pure, bma_spread, bma_annuity);
+        let funding = if self.daily_funding_spread
+            || (funding_spread.val() == 0. && !funding_spread.has_nonzero_derivative_lanes())
+        {
+            (funding_cash, T::zero(), T::zero())
+        } else {
+            (
+                funding_gearing * funding_pure,
+                funding_spread,
+                funding_annuity,
+            )
+        };
+        let npv = net_coupon_cash(funding, bma) * sign;
         let fair_bma_fraction = (bma_evaluated && bma_pure.val() != 0.0)
-            .then(|| (funding_cash - bma_spread * bma_annuity) / bma_pure);
+            .then(|| net_coupon_cash(funding, (T::zero(), bma_spread, bma_annuity)) / bma_pure);
         let fair_bma_spread = (bma_annuity.val() > 0.0)
-            .then(|| (funding_cash - bma_gearing * bma_pure) / bma_annuity);
-        let fair_funding_fraction = (!self.daily_funding_spread && funding_pure.val() != 0.0)
-            .then(|| (bma_cash - funding_spread * funding_annuity) / funding_pure);
-        let fair_funding_spread = (!self.daily_funding_spread && funding_annuity.val() > 0.0)
-            .then(|| (bma_cash - funding_gearing * funding_pure) / funding_annuity);
+            .then(|| net_coupon_cash(funding, (bma.0, T::zero(), T::zero())) / bma_annuity);
+        let fair_funding_fraction =
+            (!self.daily_funding_spread && funding_pure.val() != 0.0).then(|| {
+                net_coupon_cash(bma, (T::zero(), funding_spread, funding_annuity)) / funding_pure
+            });
+        let fair_funding_spread =
+            (!self.daily_funding_spread && funding_annuity.val() > 0.0).then(|| {
+                net_coupon_cash(bma, (funding_gearing * funding_pure, T::zero(), T::zero()))
+                    / funding_annuity
+            });
 
         if ![
             npv,
@@ -1358,11 +1232,7 @@ impl DatedBmaSwapRateHelper {
         let mut min_active_value: Option<Date> = None;
         let mut last_active_maturity: Option<Date> = None;
         for coupon in &self.swap.bma_leg {
-            if dates.entitled(coupon.payment_date())
-                && coupon
-                    .ex_coupon_date()
-                    .is_none_or(|ex| ex > dates.settlement)
-            {
+            if dates.entitled_coupon(coupon.payment_date(), coupon.ex_coupon_date()) {
                 for r in coupon.resets() {
                     if coupon
                         .index()

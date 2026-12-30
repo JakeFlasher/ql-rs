@@ -6,6 +6,7 @@
 //! are reported separately because their credit/market treatment follows the
 //! equivalent traditional asset under SCO60.
 
+use crate::large_exposures::cash_sum;
 use ql_ad::Real;
 use thiserror::Error;
 
@@ -30,7 +31,8 @@ pub enum CryptoassetGroup {
     Group2b,
 }
 
-/// One already-classified cryptoasset position or netting-set line.
+/// One already-classified cryptoasset. Aggregate long and short amounts by
+/// cryptoasset first. Supply delta equivalents for derivative limit exposures.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CryptoassetExposure<T: Real = f64> {
     pub group: CryptoassetGroup,
@@ -38,7 +40,8 @@ pub struct CryptoassetExposure<T: Real = f64> {
     pub long_exposure: T,
     /// Aggregate short position in reporting currency.
     pub short_exposure: T,
-    /// Adjusted notional used by the Group 2a SA-CCR add-on proxy; ignored otherwise.
+    /// Group 2a aggregate adjusted notional before the maturity factor.
+    /// For options supply the magnitude after supervisory delta adjustment.
     pub adjusted_notional: T,
     /// Replacement cost used by the Group 2a SA-CCR add-on proxy; ignored otherwise.
     pub replacement_cost: T,
@@ -55,7 +58,8 @@ pub struct CryptoassetSpec<T: Real = f64> {
     pub exposures: Vec<CryptoassetExposure<T>>,
     /// SCO60.98 crypto supervisory factor (32%).
     pub group2a_supervisory_factor: T,
-    /// SCO60.98 supervisory option volatility (120%).
+    /// SCO60.98 supervisory volatility (120%) for calculating option delta
+    /// upstream. This metadata is validated but never applied a second time.
     pub group2a_option_volatility: T,
     /// SA-CCR alpha multiplier.
     pub sa_ccr_alpha: T,
@@ -113,8 +117,12 @@ pub struct CryptoassetReport<T: Real = f64> {
     pub group2_hard_limit_breached: bool,
     pub group2a_pfe_add_on: T,
     pub group2a_ead: T,
+    /// Group 2a RWA before the portfolio limit adjustment.
     pub group2a_rwa: T,
+    /// Gross Group 2a excess after allocating the soft limit to Group 2b first.
+    /// This diagnostic is independent of the SCO60.118 interpolation.
     pub group2a_soft_limit_excess: T,
+    /// Signed change in RWA from applying the SCO60.118 interpolation.
     pub group2a_soft_limit_excess_rwa: T,
     pub group2b_rwa: T,
     pub total_rwa: T,
@@ -137,11 +145,25 @@ fn nonnegative<T: Real>(x: T, name: &'static str) -> Result<(), CryptoassetError
     }
 }
 
+// Round the statutory 1% and 2% thresholds once in cash. Keep the
+// derivative of the supplied ratio and leave nonstandard quotes unchanged.
+fn cash_limit<T: Real>(capital: T, ratio: T, standard: f64) -> T {
+    let amount = capital * ratio;
+    if ratio.val() == standard {
+        amount + (capital.val() / standard.recip() - amount.val())
+    } else {
+        amount
+    }
+}
+
 /// Evaluate SCO60 Group 1/2 treatment and portfolio exposure limits.
 ///
-/// Group 2a uses the SCO60.98 32% supervisory factor and 120% supervisory
-/// option volatility in a transparent SA-CCR-style PFE proxy.  This is not a
-/// replacement for a full netting-set SA-CCR implementation.
+/// The Group 2a proxy applies the 32% supervisory factor to caller-supplied
+/// delta-adjusted notionals. It treats each line as an independent add-on.
+/// SCO60.118 interpolates between the pre-limit RWA and the Group 2b treatment
+/// of the reported gross exposures, including the upper endpoint. The compact
+/// input does not distinguish leveraged underlying amounts or supervisory add-ons.
+/// Breach tests compare the unrounded sum of all Group 2 lines to the cash limits.
 pub fn try_evaluate_cryptoasset_exposures<T: Real>(
     spec: &CryptoassetSpec<T>,
 ) -> Result<CryptoassetReport<T>, CryptoassetError> {
@@ -216,7 +238,6 @@ pub fn try_evaluate_cryptoasset_exposures<T: Real>(
                     }
                     group2a_exposure += gross;
                     let pfe = spec.group2a_supervisory_factor
-                        * spec.group2a_option_volatility
                         * exposure.adjusted_notional
                         * exposure.maturity_factor;
                     let ead = spec.sa_ccr_alpha * (exposure.replacement_cost + pfe);
@@ -230,20 +251,68 @@ pub fn try_evaluate_cryptoasset_exposures<T: Real>(
                 }
             }
         }
-        let group2_exposure = group2a_exposure + group2b_exposure;
-        let soft_limit = spec.tier1_capital * spec.group2_soft_limit;
-        let hard_limit = spec.tier1_capital * spec.group2_hard_limit;
-        // SCO60.118 applies Group 2b treatment to exposure above the 1%
-        // threshold until the breach is restored. Allocate the threshold first
-        // to Group 2b exposure, then apply the incremental 1250% uplift to the
-        // remaining Group 2a excess. This is an aggregate proxy; callers should
-        // aggregate each cryptoasset before supplying exposure lines.
-        let group2a_allowance = (soft_limit - group2b_exposure).max_val(T::zero());
-        let group2a_soft_limit_excess = (group2a_exposure - group2a_allowance).max_val(T::zero());
-        let group2a_soft_limit_excess_rwa =
-            (T::from_f64(GROUP2B_RISK_WEIGHT) - spec.group2a_risk_weight).max_val(T::zero())
-                * group2a_soft_limit_excess;
-        let total_rwa = group2a_rwa + group2b_rwa + group2a_soft_limit_excess_rwa;
+        let mut group2_exposure = group2a_exposure + group2b_exposure;
+        let soft_limit = cash_limit(
+            spec.tier1_capital,
+            spec.group2_soft_limit,
+            GROUP2_SOFT_LIMIT,
+        );
+        let hard_limit = cash_limit(
+            spec.tier1_capital,
+            spec.group2_hard_limit,
+            GROUP2_HARD_LIMIT,
+        );
+        // A sum of n nonnegative amounts has relative error of order nε.
+        // Recompute close comparisons before cancellation costs half the
+        // precision. Only the exact sign of the excess decides a breach.
+        let relative = spec.exposures.len() as f64 * f64::EPSILON.sqrt();
+        let near = |x: T, limit: T| (x.val() - limit.val()).abs() <= relative * limit.val();
+        let (soft_gap, hard_breach, group2a_soft_limit_excess) =
+            if near(group2_exposure, soft_limit)
+                || near(group2_exposure, hard_limit)
+                || near(group2b_exposure, soft_limit)
+            {
+                let lines = |group| {
+                    spec.exposures
+                        .iter()
+                        .filter(move |e| e.group == group)
+                        .map(|e| e.long_exposure.max_val(e.short_exposure))
+                };
+                let a = lines(CryptoassetGroup::Group2a);
+                let b = lines(CryptoassetGroup::Group2b);
+                let gross = a.clone().chain(b.clone());
+                group2a_exposure = cash_sum(a);
+                group2b_exposure = cash_sum(b.clone());
+                group2_exposure = cash_sum(gross.clone());
+                let gap = cash_sum(gross.clone().chain([-soft_limit]));
+                let hard = cash_sum(gross.map(|x| x.val()).chain([-hard_limit.val()])) > 0.;
+                let excess = if cash_sum(b.map(|x| x.val()).chain([-soft_limit.val()])) > 0. {
+                    group2a_exposure
+                } else {
+                    gap.max_val(T::zero())
+                };
+                (gap, hard, excess)
+            } else {
+                let allowance = (soft_limit - group2b_exposure).max_val(T::zero());
+                (
+                    group2_exposure - soft_limit,
+                    group2_exposure.val() > hard_limit.val(),
+                    (group2a_exposure - allowance).max_val(T::zero()),
+                )
+            };
+        let soft_breach = soft_gap.val() > 0.;
+        let share = if hard_breach {
+            T::one()
+        } else if soft_breach {
+            soft_gap / (hard_limit - soft_limit)
+        } else {
+            T::zero()
+        };
+        // SCO60.118 footnote 19. Group 2b RWA is common to both endpoints.
+        // Weight the endpoints directly to avoid subtracting the full pre-limit charge.
+        let converted = group2a_exposure * share * GROUP2B_RISK_WEIGHT;
+        let group2a_soft_limit_excess_rwa = converted - group2a_rwa * share;
+        let total_rwa = group2b_rwa + (group2a_rwa * (T::one() - share) + converted);
         let report = CryptoassetReport {
             group1a_exposure,
             group1b_exposure,
@@ -252,8 +321,8 @@ pub fn try_evaluate_cryptoasset_exposures<T: Real>(
             group2_exposure,
             group2_soft_limit: soft_limit,
             group2_hard_limit: hard_limit,
-            group2_soft_limit_breached: group2_exposure > soft_limit,
-            group2_hard_limit_breached: group2_exposure > hard_limit,
+            group2_soft_limit_breached: soft_breach,
+            group2_hard_limit_breached: hard_breach,
             group2a_pfe_add_on,
             group2a_ead,
             group2a_rwa,

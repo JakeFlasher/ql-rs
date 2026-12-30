@@ -62,26 +62,13 @@ const SERIES: [[[f64; N]; 5]; 2] = {
     tab
 };
 
-/// B(u,T) = e^(−κr)·B_right + (1−e^(−κr))/κ, r time remaining in
-/// this segment. The centered log noise has squared loading
-/// (1−σB/2)^2 + (1−ρ)σB. Integrate both terms with the actual CIR mean.
-pub(super) fn accumulate<T: Real>(
-    terms: &mut Vec<Term<T>>,
-    s: Segment<T>,
-    b: T,
-    right_y: T,
-    level: W,
-) {
-    let Segment { h, p, m, .. } = s;
+fn weights<T: Real>(x: T) -> [[(W, T); 5]; 2] {
     let one = T::one();
     let unit = w(1.);
-    let x = p.kappa * h;
-    let rate = p.kappa - p.sigma_v * 0.5;
-    let (weights, delta, d_beta, scale, theta_factor, theta_scale) = if x.val() <= 2. {
-        let table = std::array::from_fn(|j: usize| {
+    if x.val() <= 2. {
+        std::array::from_fn(|j: usize| {
             std::array::from_fn(|i: usize| (unit, lift_maclaurin(x, &SERIES[j][i])))
-        });
-        (table, rate, one, w(h), p.kappa, level * h)
+        })
     } else {
         let (u, e) = damping(x);
         let f = decay_ratio(x);
@@ -111,7 +98,61 @@ pub(super) fn accumulate<T: Real>(
                 sum_products(&[(unit, [one]), (w(-2.), [f]), (u, [e])]),
             ),
         ];
-        ([fe, ft], rate / p.kappa, one / p.kappa, unit, one, level)
+        [fe, ft]
+    }
+}
+
+/// Variance of the integral with a possible deferred observation start.
+/// On an unobserved slab only the exposure to the future, e^(−κr)·B_right,
+/// is present. Integrate ξ² E[V] B² for the same two mean components.
+pub(crate) fn integrated_variance_terms<T: Real>(
+    terms: &mut Vec<(W, [T; 7])>,
+    p: crate::PtdHestonPiece<T>,
+    m: T,
+    h: f64,
+    b: T,
+    on: bool,
+) {
+    let one = T::one();
+    let x = p.kappa * h;
+    let [initial, inflow] = weights(x);
+    let (scale, d, k, theta_scale) = if x.val() <= 2. {
+        (w(h), one, p.kappa, w(h) * h)
+    } else {
+        (w(1.), one / p.kappa, one, w(h))
+    };
+    let xi = p.sigma_v;
+    for (lev, k, scl, ws) in [(m, one, w(h), initial), (p.theta, k, theta_scale, inflow)] {
+        let [(n0, c0), (n1, c1), (n2, c2), ..] = ws;
+        terms.push((scl * n0, [lev, k, c0, xi, xi, b, b]));
+        if on {
+            terms.extend([
+                (scl * n1 * scale * 2., [lev, k, c1, xi, xi, b, d]),
+                (scl * n2 * scale * scale, [lev, k, c2, xi, xi, d, d]),
+            ]);
+        }
+    }
+}
+
+/// B(u,T) = e^(−κr)·B_right + (1−e^(−κr))/κ, r time remaining in
+/// this segment. The centered log noise has squared loading
+/// (1−σB/2)^2 + (1−ρ)σB. Integrate both terms with the actual CIR mean.
+pub(super) fn accumulate<T: Real>(
+    terms: &mut Vec<Term<T>>,
+    s: Segment<T>,
+    b: T,
+    right_y: T,
+    level: W,
+) {
+    let Segment { h, p, m, .. } = s;
+    let one = T::one();
+    let x = p.kappa * h;
+    let rate = p.kappa - p.sigma_v * 0.5;
+    let weights = weights(x);
+    let (delta, d_beta, scale, theta_factor, theta_scale) = if x.val() <= 2. {
+        (rate, one, w(h), p.kappa, level * h)
+    } else {
+        (rate / p.kappa, one / p.kappa, w(1.), one, level)
     };
     for (lev, k, scl, ws) in [
         (m, one, w(h), weights[0]),

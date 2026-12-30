@@ -1,7 +1,9 @@
 //! Overnight-vs-overnight basis swaps and overnight-indexed funding margin helpers.
 
 use super::{
-    BasisQuoteLeg, DatedBasisSwapError, build_leg_schedule_with_tenor, spot_and_termination,
+    BasisMarket, BasisQuoteLeg, DatedBasisSwapError, basis_helper_methods, basis_value,
+    build_leg_schedule_with_tenor, eval_overnight_basis_leg, resolve_overnight_leg,
+    spot_and_termination,
 };
 use crate::{
     IndexMarket, OvernightAveraging, OvernightConvention, OvernightCoupon, SwapPayment, SwapType,
@@ -55,92 +57,9 @@ pub struct DatedOvernightBasisSwap {
     notional: f64,
     base_leg: Vec<OvernightCoupon>,
     other_leg: Vec<OvernightCoupon>,
-    base_daily_spread: bool,
-    other_daily_spread: bool,
     maturity: Date,
     last_payment: Date,
     latest: Date,
-}
-
-struct OvernightBasisLegEval<T: Real> {
-    annuity: T,
-    cash: T,
-    without_spread: T,
-    daily_periods: Vec<(T, crate::DailySpreadAccrual<T>)>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_overnight_basis_leg<
-    T: Real,
-    F: YieldTermStructure<T> + ?Sized,
-    D: YieldTermStructure<T> + ?Sized,
->(
-    coupons: &[OvernightCoupon],
-    notional: f64,
-    daily_spread: bool,
-    mkt: &IndexMarket<'_, F>,
-    disc: &CashflowDiscount<'_, T, D>,
-    dates: SwapValuationDates,
-    gearing: T,
-    spread: T,
-) -> Result<OvernightBasisLegEval<T>, DatedBasisSwapError> {
-    let mut annuity = T::zero();
-    let mut cash = T::zero();
-    let mut without_spread = T::zero();
-    let mut daily_periods = Vec::new();
-    for c in coupons {
-        if dates.entitled(c.payment_date())
-            && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
-        {
-            let df = disc.at(c.payment_date())?;
-            let pv01 = df * (c.accrual_fraction() * notional);
-            annuity += pv01;
-            if gearing.val() != 0.0 || gearing.has_nonzero_derivative_lanes() {
-                let val = c.value(mkt, notional, gearing, spread)?;
-                cash += val.amount * df;
-                if !daily_spread {
-                    let geared_index = gearing * val.effective_index_rate;
-                    without_spread += geared_index * pv01;
-                } else if gearing.val() != 0.0 {
-                    daily_periods.push((df, c.daily_spread_accrual(mkt)?));
-                }
-            } else if !daily_spread {
-                cash += spread * pv01;
-            }
-        }
-    }
-    Ok(OvernightBasisLegEval {
-        annuity,
-        cash,
-        without_spread,
-        daily_periods,
-    })
-}
-
-fn resolve_overnight_leg(
-    schedule: &Schedule,
-    tenor: Period,
-    clock: &DayCounter,
-    payment: SwapPayment<'_>,
-    index: Arc<RateIndex>,
-    convention: OvernightConvention,
-) -> Result<Vec<OvernightCoupon>, DatedBasisSwapError> {
-    let refs = schedule.floating_coupon_reference_periods(tenor, payment.convention)?;
-    let mut coupons = Vec::with_capacity(refs.len());
-    for (w, reference) in schedule.dates().windows(2).zip(refs) {
-        let pay = payment.pay(w[1])?;
-        coupons.push(OvernightCoupon::resolve_with_periods(
-            index.clone(),
-            w[0],
-            w[1],
-            pay,
-            clock.clone(),
-            convention,
-            Some(reference),
-            None,
-        )?);
-    }
-    Ok(coupons)
 }
 
 impl DatedOvernightBasisSwap {
@@ -156,7 +75,7 @@ impl DatedOvernightBasisSwap {
         {
             return Err(DatedBasisSwapError::InvalidTerms);
         }
-        let base_leg = resolve_overnight_leg(
+        let base_leg = resolve_overnight_leg::<DatedBasisSwapError>(
             base_schedule,
             terms.base_tenor,
             &terms.base_clock,
@@ -164,7 +83,7 @@ impl DatedOvernightBasisSwap {
             terms.base_index,
             terms.base_convention,
         )?;
-        let other_leg = resolve_overnight_leg(
+        let other_leg = resolve_overnight_leg::<DatedBasisSwapError>(
             other_schedule,
             terms.other_tenor,
             &terms.other_clock,
@@ -194,8 +113,6 @@ impl DatedOvernightBasisSwap {
             notional: terms.notional,
             base_leg,
             other_leg,
-            base_daily_spread: terms.base_convention.daily_spread,
-            other_daily_spread: terms.other_convention.daily_spread,
             maturity,
             last_payment,
             latest,
@@ -272,9 +189,8 @@ impl DatedOvernightBasisSwap {
         other_spread: T,
     ) -> Result<DatedOvernightBasisSwapValue<T>, DatedBasisSwapError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            if !dates.valid(base_market.as_of, discount.reference_date())
-                || !dates.valid(other_market.as_of, discount.reference_date())
-                || base_market.as_of != other_market.as_of
+            if base_market.as_of != other_market.as_of
+                || !dates.valid(base_market.as_of, discount.reference_date())
                 || ![base_gearing, base_spread, other_gearing, other_spread]
                     .iter()
                     .all(|v| v.all_lanes_finite())
@@ -282,90 +198,40 @@ impl DatedOvernightBasisSwap {
                 return Err(DatedBasisSwapError::InvalidTerms);
             }
             let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
-
-            let OvernightBasisLegEval {
-                annuity: base_annuity,
-                cash: base_cash,
-                without_spread: base_no_spread,
-                daily_periods: base_daily,
-            } = eval_overnight_basis_leg(
+            let base = eval_overnight_basis_leg(
                 &self.base_leg,
                 self.notional,
-                self.base_daily_spread,
                 base_market,
                 &disc,
                 dates,
                 base_gearing,
                 base_spread,
             )?;
-            let OvernightBasisLegEval {
-                annuity: other_annuity,
-                cash: other_cash,
-                without_spread: other_no_spread,
-                daily_periods: other_daily,
-            } = eval_overnight_basis_leg(
+            let other = eval_overnight_basis_leg(
                 &self.other_leg,
                 self.notional,
-                self.other_daily_spread,
                 other_market,
                 &disc,
                 dates,
                 other_gearing,
                 other_spread,
             )?;
-
-            let sign = if self.side == SwapType::Payer {
-                1.0
-            } else {
-                -1.0
-            };
-            let base_leg_npv = base_cash * (-sign);
-            let other_leg_npv = other_cash * sign;
-            let npv = (other_cash - base_cash) * sign;
-
-            let fair_base_spread = if !self.base_daily_spread {
-                (base_annuity.val() > 0.0).then(|| (other_cash - base_no_spread) / base_annuity)
-            } else if !base_daily.is_empty() && base_gearing.val() != 0.0 {
-                crate::implied_daily_spread(
-                    &base_daily,
-                    other_cash / (base_gearing * self.notional),
-                )?
-            } else {
-                None
-            };
-            let fair_other_spread = if !self.other_daily_spread {
-                (other_annuity.val() > 0.0).then(|| (base_cash - other_no_spread) / other_annuity)
-            } else if !other_daily.is_empty() && other_gearing.val() != 0.0 {
-                crate::implied_daily_spread(
-                    &other_daily,
-                    base_cash / (other_gearing * self.notional),
-                )?
-            } else {
-                None
-            };
-
-            if ![
-                npv,
-                base_leg_npv,
-                other_leg_npv,
-                base_annuity,
-                other_annuity,
-            ]
-            .iter()
-            .all(|v| v.all_lanes_finite())
-                || fair_base_spread.is_some_and(|v| !v.all_lanes_finite())
-                || fair_other_spread.is_some_and(|v| !v.all_lanes_finite())
-            {
-                return Err(DatedBasisSwapError::InvalidValue);
-            }
+            let (npv, base, other) = basis_value(
+                self.side,
+                self.notional,
+                base,
+                base_gearing,
+                other,
+                other_gearing,
+            )?;
             Ok(DatedOvernightBasisSwapValue {
                 npv,
-                base_leg_npv,
-                other_leg_npv,
-                base_annuity,
-                other_annuity,
-                fair_base_spread,
-                fair_other_spread,
+                base_leg_npv: base.npv,
+                other_leg_npv: other.npv,
+                base_annuity: base.annuity,
+                other_annuity: other.annuity,
+                fair_base_spread: base.fair_spread,
+                fair_other_spread: other.fair_spread,
             })
         })
     }
@@ -398,13 +264,8 @@ pub enum OvernightBasisTarget {
 #[derive(Clone)]
 pub struct DatedOvernightBasisSwapRateHelper {
     swap: DatedOvernightBasisSwap,
-    as_of: Date,
-    base_history: IndexFixings,
-    other_history: IndexFixings,
-    policy: FixingPolicy,
-    target: OvernightBasisTarget,
+    market: BasisMarket,
     trial_clock: DayCounter,
-    discount: Option<(Arc<dyn YieldTermStructure<f64>>, DayCounter)>,
     basis_leg: BasisQuoteLeg,
     pillar_date: Date,
     quote: f64,
@@ -422,36 +283,40 @@ impl DatedOvernightBasisSwapRateHelper {
         trial_clock: DayCounter,
         quote: f64,
     ) -> Result<Self, DatedBasisSwapError> {
-        if !quote.is_finite() {
-            return Err(DatedBasisSwapError::InvalidValue);
-        }
-        if swap.base_leg[0].index() != base_history.index()
-            || swap.other_leg[0].index() != other_history.index()
-        {
-            return Err(RateIndexError::WrongHistory.into());
-        }
-        if swap.last_payment_date() <= as_of {
-            return Err(DatedBasisSwapError::InvalidTerms);
-        }
-        let pillar_date = match &target {
-            OvernightBasisTarget::DiscountCurve { .. } => {
-                swap.last_payment_date().max(swap.maturity_date())
-            }
-            _ => swap.latest_relevant_date(),
+        let (base, other, discount) = match target {
+            OvernightBasisTarget::BaseLeg {
+                other_forward,
+                other_clock,
+            } => (None, Some((other_forward, other_clock)), None),
+            OvernightBasisTarget::OtherLeg {
+                base_forward,
+                base_clock,
+            } => (Some((base_forward, base_clock)), None, None),
+            OvernightBasisTarget::DiscountCurve {
+                base_forward,
+                base_clock,
+                other_forward,
+                other_clock,
+            } => (
+                Some((base_forward, base_clock)),
+                Some((other_forward, other_clock)),
+                None,
+            ),
         };
-        Ok(Self {
+        Self::from_market(
             swap,
-            as_of,
-            base_history,
-            other_history,
-            policy,
-            target,
+            BasisMarket {
+                as_of,
+                policy,
+                base_history,
+                other_history,
+                base,
+                other,
+                discount,
+            },
             trial_clock,
-            discount: None,
-            basis_leg: BasisQuoteLeg::Base,
-            pillar_date,
             quote,
-        })
+        )
     }
 
     /// Construct a spot-starting helper matching `QuantLib::OvernightOvernightBasisSwapRateHelper`.
@@ -536,153 +401,18 @@ impl DatedOvernightBasisSwapRateHelper {
         curve: Arc<dyn YieldTermStructure<f64>>,
         clock: DayCounter,
     ) -> Result<Self, DatedBasisSwapError> {
-        if matches!(self.target, OvernightBasisTarget::DiscountCurve { .. })
-            || self.swap.last_payment_date() <= curve.reference_date()
-        {
-            return Err(DatedBasisSwapError::InvalidTerms);
-        }
-        self.discount = Some((curve, clock));
+        self.market
+            .set_discount((curve, clock), self.swap.last_payment_date())?;
         Ok(self)
     }
 
-    pub fn with_basis_leg(mut self, basis_leg: BasisQuoteLeg) -> Self {
-        self.basis_leg = basis_leg;
-        self
-    }
-
-    pub fn with_pillar_date(mut self, pillar_date: Date) -> Result<Self, DatedBasisSwapError> {
-        if pillar_date <= self.as_of {
-            return Err(DatedBasisSwapError::InvalidTerms);
-        }
-        self.pillar_date = pillar_date;
-        Ok(self)
-    }
-
-    pub fn with_quote(mut self, quote: f64) -> Result<Self, DatedBasisSwapError> {
-        if !quote.is_finite() {
-            return Err(DatedBasisSwapError::InvalidValue);
-        }
-        self.quote = quote;
-        Ok(self)
-    }
-
-    pub fn swap(&self) -> &DatedOvernightBasisSwap {
-        &self.swap
-    }
-    pub fn as_of(&self) -> Date {
-        self.as_of
-    }
-    pub fn quote(&self) -> f64 {
-        self.quote
-    }
-    pub fn pillar_date(&self) -> Date {
-        self.pillar_date
-    }
-    pub fn latest_relevant_date(&self) -> Date {
-        self.swap.latest_relevant_date()
-    }
-
-    pub fn implied_quote<T: Real>(
-        &self,
-        trial: &impl YieldTermStructure<T>,
-    ) -> Result<T, DatedBasisSwapError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            let f_base;
-            let f_other;
-            let f_disc;
-            let (base_fwd, base_dc, other_fwd, other_dc): (
-                &dyn YieldTermStructure<T>,
-                &DayCounter,
-                &dyn YieldTermStructure<T>,
-                &DayCounter,
-            ) = match &self.target {
-                OvernightBasisTarget::OtherLeg {
-                    base_forward,
-                    base_clock,
-                } => {
-                    f_base = FrozenDiscount(base_forward.as_ref());
-                    (&f_base, base_clock, trial, &self.trial_clock)
-                }
-                OvernightBasisTarget::BaseLeg {
-                    other_forward,
-                    other_clock,
-                } => {
-                    f_other = FrozenDiscount(other_forward.as_ref());
-                    (trial, &self.trial_clock, &f_other, other_clock)
-                }
-                OvernightBasisTarget::DiscountCurve {
-                    base_forward,
-                    base_clock,
-                    other_forward,
-                    other_clock,
-                } => {
-                    f_base = FrozenDiscount(base_forward.as_ref());
-                    f_other = FrozenDiscount(other_forward.as_ref());
-                    (&f_base, base_clock, &f_other, other_clock)
-                }
-            };
-            let (disc, disc_dc): (&dyn YieldTermStructure<T>, &DayCounter) = match &self.discount {
-                Some((curve, clock)) => {
-                    f_disc = FrozenDiscount(curve.as_ref());
-                    (&f_disc, clock)
-                }
-                None => (trial, &self.trial_clock),
-            };
-            let settlement = self.as_of.max(disc.reference_date());
-            let npv_date = self
-                .swap
-                .base_leg
-                .iter()
-                .map(|c| c.payment_date())
-                .chain(self.swap.other_leg.iter().map(|c| c.payment_date()))
-                .filter(|&d| d > settlement)
-                .min()
-                .ok_or(DatedBasisSwapError::InvalidTerms)?;
-            let base_mkt = IndexMarket {
-                as_of: self.as_of,
-                history: &self.base_history,
-                policy: self.policy,
-                forward: base_fwd,
-                curve_clock: base_dc,
-            };
-            let other_mkt = IndexMarket {
-                as_of: self.as_of,
-                history: &self.other_history,
-                policy: self.policy,
-                forward: other_fwd,
-                curve_clock: other_dc,
-            };
-            let val = self.swap.price(
-                &base_mkt,
-                &other_mkt,
-                disc,
-                disc_dc,
-                SwapValuationDates {
-                    npv_date,
-                    ..SwapValuationDates::at(settlement)
-                },
-                T::zero(),
-                T::zero(),
-            )?;
-            match self.basis_leg {
-                BasisQuoteLeg::Base => val.fair_base_spread,
-                BasisQuoteLeg::Other => val.fair_other_spread,
-            }
-            .ok_or(DatedBasisSwapError::InvalidTerms)
-        })
-    }
-
-    pub fn residual<T: Real>(
-        &self,
-        curve: &impl YieldTermStructure<T>,
-    ) -> Result<T, DatedBasisSwapError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            let x = self.implied_quote(curve)? - self.quote;
-            x.all_lanes_finite()
-                .then_some(x)
-                .ok_or(DatedBasisSwapError::InvalidValue)
-        })
-    }
+    basis_helper_methods!(
+        DatedOvernightBasisSwap,
+        base_leg,
+        other_leg,
+        fair_base_spread,
+        fair_other_spread
+    );
 }
 
 crate::dated_swap_helper::impl_single_curve_helper!(
@@ -726,7 +456,6 @@ pub struct DatedOvernightIndexedFundingSwap {
     initial_payment_date: Date,
     final_payment_date: Date,
     overnight_leg: Vec<OvernightCoupon>,
-    daily_spread: bool,
     latest: Date,
 }
 
@@ -743,7 +472,7 @@ impl DatedOvernightIndexedFundingSwap {
         if !notional.is_finite() || notional <= 0.0 || !overnight_index.is_overnight() {
             return Err(DatedBasisSwapError::InvalidTerms);
         }
-        let overnight_leg = resolve_overnight_leg(
+        let overnight_leg = resolve_overnight_leg::<DatedBasisSwapError>(
             schedule,
             payment_tenor,
             &payment_clock,
@@ -767,7 +496,6 @@ impl DatedOvernightIndexedFundingSwap {
             maturity_date,
             initial_payment_date,
             final_payment_date,
-            daily_spread: overnight_convention.daily_spread,
             overnight_leg,
             latest,
         })
@@ -813,52 +541,44 @@ impl DatedOvernightIndexedFundingSwap {
             }
             let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
 
-            let mut exchange_leg_npv = T::zero();
-            if dates.entitled(self.initial_payment_date) {
-                exchange_leg_npv += disc.at(self.initial_payment_date)? * self.notional;
-            }
-            if dates.entitled(self.final_payment_date) {
-                exchange_leg_npv -= disc.at(self.final_payment_date)? * self.notional;
-            }
-
-            let mut overnight_annuity = T::zero();
-            let mut overnight_cash = T::zero();
-            let mut overnight_without_margin = T::zero();
-            let mut daily_periods = Vec::new();
-            for c in &self.overnight_leg {
-                if dates.entitled(c.payment_date())
-                    && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
-                {
-                    let df = disc.at(c.payment_date())?;
-                    let pv01 = df * (c.accrual_fraction() * self.notional);
-                    overnight_annuity += pv01;
-                    if gearing.val() != 0.0 || gearing.has_nonzero_derivative_lanes() {
-                        let val = c.value(market, self.notional, gearing, margin)?;
-                        overnight_cash += val.amount * df;
-                        if !self.daily_spread {
-                            overnight_without_margin += (gearing * val.effective_index_rate) * pv01;
-                        } else if gearing.val() != 0.0 {
-                            daily_periods.push((df, c.daily_spread_accrual(market)?));
-                        }
-                    } else if !self.daily_spread {
-                        overnight_cash += margin * pv01;
-                    }
+            let exchange_leg_npv = if dates.entitled(self.initial_payment_date) {
+                let initial = disc.at(self.initial_payment_date)?;
+                let repayment = disc.at(self.final_payment_date)?;
+                if (initial.val() - repayment.val()).abs() <= 1e-8 * repayment.val() {
+                    // Preserve the exchange difference even when both principal
+                    // discounts round to one.
+                    let growth = ql_curves::forecast_log_growth(
+                        self.initial_payment_date,
+                        self.final_payment_date,
+                        discount,
+                        discount_clock,
+                    )?;
+                    growth.exp_m1() * repayment * self.notional
+                } else if (initial.val().max(repayment.val()) * self.notional).is_finite() {
+                    initial * self.notional - repayment * self.notional
+                } else {
+                    (initial - repayment) * self.notional
                 }
-            }
-
-            let overnight_leg_npv = -overnight_cash;
-            let npv = exchange_leg_npv + overnight_leg_npv;
-            let fair_margin = if !self.daily_spread {
-                (overnight_annuity.val() > 0.0)
-                    .then(|| (exchange_leg_npv - overnight_without_margin) / overnight_annuity)
-            } else if !daily_periods.is_empty() && gearing.val() != 0.0 {
-                crate::implied_daily_spread(
-                    &daily_periods,
-                    exchange_leg_npv / (gearing * self.notional),
-                )?
+            } else if dates.entitled(self.final_payment_date) {
+                -disc.at(self.final_payment_date)? * self.notional
             } else {
-                None
+                T::zero()
             };
+
+            let leg = eval_overnight_basis_leg(
+                &self.overnight_leg,
+                self.notional,
+                market,
+                &disc,
+                dates,
+                gearing,
+                margin,
+            )?;
+            let overnight_annuity = leg.annuity;
+            let overnight_leg_npv = -leg.cash;
+            let principal = (exchange_leg_npv, T::zero(), T::zero());
+            let npv = crate::dated_swap_helper::net_coupon_cash(principal, leg.components());
+            let fair_margin = leg.fair_spread(principal, gearing, self.notional)?;
 
             if ![npv, overnight_leg_npv, exchange_leg_npv, overnight_annuity]
                 .iter()

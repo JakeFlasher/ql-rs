@@ -3,15 +3,17 @@
 //! and exact `Dual2<2>` second-order quote Hessians.
 
 use crate::bootstrap::{
-    BootstrapError, CurveJets, CurveLayout, EquilibratedIft, HoldingHessian, IrsSwapInstrument,
-    SingleCurveHelper, swap_periods,
+    BootstrapError, CalibratedSystemSnapshot, CurveJets, CurveLayout, EquilibratedIft,
+    HoldingHessian, IrsSwapInstrument, SingleCurveHelper, SnapshotRisk, aligned_basis_legs,
+    directional_residual, project_floating_coupon, swap_periods,
 };
-use crate::curves::{DiscountCurve, YieldTermStructure};
+use crate::curves::{DiscountCurve, YieldTermStructure, curve_time};
 use nalgebra::{DMatrix, DVector};
 use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real, TapeScope, TapeVar};
+use ql_math::sample_moments::OrderedSum;
 use ql_time::{Date, DayCounter, Frequency};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Retained exact second-order evaluator for one instrument row over `[DiscountCurve<Dual2<2>>]`
 /// and live market quote `Dual2<2>`.
@@ -38,42 +40,7 @@ pub trait MultiCurveHelper: Send + Sync {
     /// Defaults to positive-DF relative central differences when a custom helper
     /// implements only [`Self::residual_curves`].
     fn residual_curves_dual(&self, curves: &[DiscountCurve<Dual<1>>]) -> Dual<1> {
-        let mut primal = Vec::with_capacity(curves.len());
-        for c in curves {
-            let Ok(pc) = DiscountCurve::try_new(
-                c.reference_date,
-                c.times.clone(),
-                c.discounts.iter().map(|x| x.val).collect(),
-            ) else {
-                return Dual {
-                    val: f64::NAN,
-                    d: [f64::NAN],
-                };
-            };
-            primal.push(pc);
-        }
-        let value = self.residual_curves(&primal);
-        let mut tangent = 0.0;
-        for c_idx in 0..curves.len() {
-            for i in 0..curves[c_idx].discounts.len() {
-                let d0 = curves[c_idx].discounts[i].d[0];
-                if d0 != 0.0 {
-                    let x = curves[c_idx].discounts[i].val;
-                    let lo = (x * (1.0 - 1e-6)).min(x.next_down()).max(f64::from_bits(1));
-                    let hi = (x * (1.0 + 1e-6)).max(x.next_up()).min(f64::MAX);
-                    primal[c_idx].discounts[i] = lo;
-                    let minus = self.residual_curves(&primal);
-                    primal[c_idx].discounts[i] = hi;
-                    let plus = self.residual_curves(&primal);
-                    primal[c_idx].discounts[i] = x;
-                    tangent += d0 * ((plus - minus) / (hi - lo));
-                }
-            }
-        }
-        Dual {
-            val: value,
-            d: [tangent],
-        }
+        directional_residual(curves, |cs| self.residual_curves(cs))
     }
 
     /// Direct derivative $\partial F_r / \partial q_r$ used when [`Self::residual_curves_jet2`]
@@ -97,98 +64,44 @@ pub trait MultiCurveHelper: Send + Sync {
     }
 }
 
-impl<H: MultiCurveHelper + ?Sized> MultiCurveHelper for &H {
-    fn curve_index(&self) -> usize {
-        (**self).curve_index()
-    }
-    fn pillar_time(&self, reference_date: Date) -> f64 {
-        (**self).pillar_time(reference_date)
-    }
-    fn quote_value(&self) -> f64 {
-        (**self).quote_value()
-    }
-    fn residual_curves(&self, curves: &[DiscountCurve<f64>]) -> f64 {
-        (**self).residual_curves(curves)
-    }
-    fn residual_curves_dual(&self, curves: &[DiscountCurve<Dual<1>>]) -> Dual<1> {
-        (**self).residual_curves_dual(curves)
-    }
-    fn quote_derivative(&self, curves: &[DiscountCurve<f64>]) -> f64 {
-        (**self).quote_derivative(curves)
-    }
-    fn residual_curves_jet2(
-        &self,
-        curves: &[DiscountCurve<Dual2<2>>],
-        quote: Dual2<2>,
-    ) -> Option<Dual2<2>> {
-        (**self).residual_curves_jet2(curves, quote)
-    }
-    fn boxed_multicurve_jet2(&self) -> Option<MultiCurveJet2Evaluator> {
-        (**self).boxed_multicurve_jet2()
-    }
+macro_rules! impl_forwarding_multi_curve_helper {
+    ($($wrapper:ty),+) => {
+        $(
+            impl<H: MultiCurveHelper + ?Sized> MultiCurveHelper for $wrapper {
+                fn curve_index(&self) -> usize {
+                    (**self).curve_index()
+                }
+                fn pillar_time(&self, reference_date: Date) -> f64 {
+                    (**self).pillar_time(reference_date)
+                }
+                fn quote_value(&self) -> f64 {
+                    (**self).quote_value()
+                }
+                fn residual_curves(&self, curves: &[DiscountCurve<f64>]) -> f64 {
+                    (**self).residual_curves(curves)
+                }
+                fn residual_curves_dual(&self, curves: &[DiscountCurve<Dual<1>>]) -> Dual<1> {
+                    (**self).residual_curves_dual(curves)
+                }
+                fn quote_derivative(&self, curves: &[DiscountCurve<f64>]) -> f64 {
+                    (**self).quote_derivative(curves)
+                }
+                fn residual_curves_jet2(
+                    &self,
+                    curves: &[DiscountCurve<Dual2<2>>],
+                    quote: Dual2<2>,
+                ) -> Option<Dual2<2>> {
+                    (**self).residual_curves_jet2(curves, quote)
+                }
+                fn boxed_multicurve_jet2(&self) -> Option<MultiCurveJet2Evaluator> {
+                    (**self).boxed_multicurve_jet2()
+                }
+            }
+        )+
+    };
 }
 
-impl<H: MultiCurveHelper + ?Sized> MultiCurveHelper for Arc<H> {
-    fn curve_index(&self) -> usize {
-        (**self).curve_index()
-    }
-    fn pillar_time(&self, reference_date: Date) -> f64 {
-        (**self).pillar_time(reference_date)
-    }
-    fn quote_value(&self) -> f64 {
-        (**self).quote_value()
-    }
-    fn residual_curves(&self, curves: &[DiscountCurve<f64>]) -> f64 {
-        (**self).residual_curves(curves)
-    }
-    fn residual_curves_dual(&self, curves: &[DiscountCurve<Dual<1>>]) -> Dual<1> {
-        (**self).residual_curves_dual(curves)
-    }
-    fn quote_derivative(&self, curves: &[DiscountCurve<f64>]) -> f64 {
-        (**self).quote_derivative(curves)
-    }
-    fn residual_curves_jet2(
-        &self,
-        curves: &[DiscountCurve<Dual2<2>>],
-        quote: Dual2<2>,
-    ) -> Option<Dual2<2>> {
-        (**self).residual_curves_jet2(curves, quote)
-    }
-    fn boxed_multicurve_jet2(&self) -> Option<MultiCurveJet2Evaluator> {
-        (**self).boxed_multicurve_jet2()
-    }
-}
-
-impl<H: MultiCurveHelper + ?Sized> MultiCurveHelper for Box<H> {
-    fn curve_index(&self) -> usize {
-        (**self).curve_index()
-    }
-    fn pillar_time(&self, reference_date: Date) -> f64 {
-        (**self).pillar_time(reference_date)
-    }
-    fn quote_value(&self) -> f64 {
-        (**self).quote_value()
-    }
-    fn residual_curves(&self, curves: &[DiscountCurve<f64>]) -> f64 {
-        (**self).residual_curves(curves)
-    }
-    fn residual_curves_dual(&self, curves: &[DiscountCurve<Dual<1>>]) -> Dual<1> {
-        (**self).residual_curves_dual(curves)
-    }
-    fn quote_derivative(&self, curves: &[DiscountCurve<f64>]) -> f64 {
-        (**self).quote_derivative(curves)
-    }
-    fn residual_curves_jet2(
-        &self,
-        curves: &[DiscountCurve<Dual2<2>>],
-        quote: Dual2<2>,
-    ) -> Option<Dual2<2>> {
-        (**self).residual_curves_jet2(curves, quote)
-    }
-    fn boxed_multicurve_jet2(&self) -> Option<MultiCurveJet2Evaluator> {
-        (**self).boxed_multicurve_jet2()
-    }
-}
+impl_forwarding_multi_curve_helper!(&H, Arc<H>, Box<H>);
 
 // ============================================================================
 // Ergonomic Adapters
@@ -311,29 +224,29 @@ fn floating_leg_pv<T: Real>(
     leg_dc: &DayCounter,
     mut annuity: Option<&mut T>,
 ) -> T {
-    let mut pv = T::zero();
-    let rescale = leg_dc != curve_dc;
+    let mut pv = OrderedSum::default();
     for (prev, next) in periods {
-        let t1 = curve_dc.year_fraction(projection.reference_date(), prev, None, None);
-        let t2 = curve_dc.year_fraction(projection.reference_date(), next, None, None);
-        let t_pay = curve_dc.year_fraction(discount.reference_date(), next, None, None);
-        let p = discount.discount_factor(t_pay);
-        let mut amount = projection.discount_factor(t1) / projection.discount_factor(t2) - T::one();
-        let tau = leg_dc.year_fraction(prev, next, None, None);
-        if rescale {
-            let tau_curve = curve_dc.year_fraction(prev, next, None, None).max(1e-14);
-            amount = amount * (tau / tau_curve);
+        if next <= discount.reference_date() {
+            continue;
         }
-        pv += amount * p;
+        let Some((amount, tau)) = project_floating_coupon(projection, prev, next, leg_dc, curve_dc)
+        else {
+            return T::from_f64(f64::NAN);
+        };
+        let t_pay = curve_time(curve_dc, discount.reference_date(), next);
+        let p = discount.discount_factor(t_pay);
+        pv.add(amount * p);
         if let Some(a) = annuity.as_deref_mut() {
             *a += p * tau;
         }
     }
-    pv
+    pv.value()
 }
 
 /// Fixed-vs-floating interest-rate swap helper projecting floating coupons on `proj_idx`
-/// and discounting both legs on `disc_idx`.
+/// and discounting both legs on `disc_idx`. Payments on or before the discount
+/// reference date are settled. Without historical fixings, a crossing coupon
+/// uses its remaining index period to project the full accrual.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiscountedIrsMultiHelper {
     pub proj_idx: usize,
@@ -373,8 +286,8 @@ impl DiscountedIrsMultiHelper {
         self
     }
 
-    /// Specify the day counter used to convert dates into curve time coordinates
-    /// when different from `swap.day_counter`.
+    /// Change the curve time coordinates. Both accrual clocks default to
+    /// `swap.day_counter` unless the floating leg is specified separately.
     pub fn with_curve_day_counter(mut self, day_counter: DayCounter) -> Self {
         self.curve_day_counter = Some(day_counter);
         self
@@ -392,12 +305,18 @@ impl DiscountedIrsMultiHelper {
             .as_ref()
             .unwrap_or(&self.swap.day_counter);
         let float_freq = self.float_frequency.unwrap_or(self.swap.frequency);
-        let float_dc = self.float_day_counter.as_ref().unwrap_or(curve_dc);
+        let float_dc = self
+            .float_day_counter
+            .as_ref()
+            .unwrap_or(&self.swap.day_counter);
 
         let mut fixed_ann = T::zero();
         for (prev, next) in swap_periods(self.swap.start, self.swap.end, self.swap.frequency) {
+            if next <= disc.reference_date() {
+                continue;
+            }
             let tau = self.swap.day_counter.year_fraction(prev, next, None, None);
-            let t_pay = curve_dc.year_fraction(disc.reference_date(), next, None, None);
+            let t_pay = curve_time(curve_dc, disc.reference_date(), next);
             fixed_ann += disc.discount_factor(t_pay) * tau;
         }
         let floating_pv = floating_leg_pv(
@@ -430,7 +349,7 @@ impl MultiCurveHelper for DiscountedIrsMultiHelper {
             .curve_day_counter
             .as_ref()
             .unwrap_or(&self.swap.day_counter);
-        dc.year_fraction(reference_date, self.swap.end, None, None)
+        curve_time(dc, reference_date, self.swap.end)
     }
 
     fn quote_value(&self) -> f64 {
@@ -521,12 +440,26 @@ impl TenorBasisMultiHelper {
     }
 
     /// Fair spread on leg 2 (`curve_b`) equating `PV(leg_a) == PV(leg_b + spread)`.
+    /// Only payments after the discount reference participate. Each leg
+    /// projects its own remaining reset period without historical fixings.
     pub fn par_spread<T: Real>(
         &self,
         ca: &DiscountCurve<T>,
         cb: &DiscountCurve<T>,
         disc: &DiscountCurve<T>,
     ) -> T {
+        if self.freq_a == self.freq_b {
+            let (cash, annuity) = aligned_basis_legs(
+                swap_periods(self.start, self.end, self.freq_a),
+                ca,
+                cb,
+                disc,
+                &self.curve_day_counter,
+                &self.day_counter_a,
+                &self.day_counter_b,
+            );
+            return cash / annuity;
+        }
         let pv_a = floating_leg_pv(
             swap_periods(self.start, self.end, self.freq_a),
             ca,
@@ -565,8 +498,7 @@ impl MultiCurveHelper for TenorBasisMultiHelper {
     }
 
     fn pillar_time(&self, reference_date: Date) -> f64 {
-        self.curve_day_counter
-            .year_fraction(reference_date, self.end, None, None)
+        curve_time(&self.curve_day_counter, reference_date, self.end)
     }
 
     fn quote_value(&self) -> f64 {
@@ -738,46 +670,15 @@ impl MultiCurveHelper for FnMultiCurveHelper {
         if let Some(f) = &self.eval_dual {
             f(curves, Dual::from_value(self.quote))
         } else {
-            let mut primal = Vec::with_capacity(curves.len());
-            for c in curves {
-                let Ok(pc) = DiscountCurve::try_new(
-                    c.reference_date,
-                    c.times.clone(),
-                    c.discounts.iter().map(|x| x.val).collect(),
-                ) else {
-                    return Dual {
-                        val: f64::NAN,
-                        d: [f64::NAN],
-                    };
-                };
-                primal.push(pc);
-            }
-            let value = self.residual_curves(&primal);
-            let mut tangent = 0.0;
-            for c_idx in 0..curves.len() {
-                for i in 0..curves[c_idx].discounts.len() {
-                    let d0 = curves[c_idx].discounts[i].d[0];
-                    if d0 != 0.0 {
-                        let x = curves[c_idx].discounts[i].val;
-                        let lo = (x * (1.0 - 1e-6)).min(x.next_down()).max(f64::from_bits(1));
-                        let hi = (x * (1.0 + 1e-6)).max(x.next_up()).min(f64::MAX);
-                        primal[c_idx].discounts[i] = lo;
-                        let minus = self.residual_curves(&primal);
-                        primal[c_idx].discounts[i] = hi;
-                        let plus = self.residual_curves(&primal);
-                        primal[c_idx].discounts[i] = x;
-                        tangent += d0 * ((plus - minus) / (hi - lo));
-                    }
-                }
-            }
-            Dual {
-                val: value,
-                d: [tangent],
-            }
+            directional_residual(curves, |cs| self.residual_curves(cs))
         }
     }
 
     fn quote_derivative(&self, curves: &[DiscountCurve<f64>]) -> f64 {
+        if let Some(eval) = &self.eval_dual {
+            let nodes: Vec<_> = curves.iter().map(DiscountCurve::frozen).collect();
+            return eval(&nodes, Dual::variable(self.quote, 0)).d[0];
+        }
         let h = 1e-7 * self.quote.abs().max(1.0);
         let plus = (self.eval_f64)(curves, self.quote + h);
         let minus = (self.eval_f64)(curves, self.quote - h);
@@ -859,7 +760,8 @@ pub struct GlobalBootstrapOptions {
     pub max_iterations: usize,
     /// Armijo backtracking sufficient-decrease constant `c1` in `(0, 0.5)` (default `1e-4`).
     pub armijo_c1: f64,
-    /// Optional positive residual weights `w_r` of length `helpers.len()`.
+    /// Optional positive residual multipliers `w_r` of length `helpers.len()`.
+    /// The least-squares objective uses `sum((w_r * residual_r)^2)` plus the smoothness penalty.
     pub instrument_weights: Vec<f64>,
     /// Optional extra pillar times per curve (`len == num_curves`) beyond helper pillars.
     pub additional_pillar_times: Vec<Vec<f64>>,
@@ -944,21 +846,23 @@ impl std::fmt::Debug for RetainedMultiRowJet2 {
 impl std::panic::RefUnwindSafe for RetainedMultiRowJet2 {}
 impl std::panic::UnwindSafe for RetainedMultiRowJet2 {}
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct MultiCurveSnapshot {
-    parameters: Vec<f64>,
-    quotes: Vec<f64>,
+    calibration: CalibratedSystemSnapshot,
+    checked_jacobian: OnceLock<Result<DMatrix<f64>, BootstrapError>>,
     curve_pillar_offsets: Vec<usize>,
-    curve_refs: Vec<Date>,
-    curve_times: Vec<Vec<f64>>,
-    curve_discounts: Vec<Vec<f64>>,
     is_exact_square: bool,
-    j_theta: DMatrix<f64>,
-    j_q: DMatrix<f64>,
 }
 
 /// Calibrated N-curve simultaneous/cyclic discount-curve system with analytical
 /// first-order cross-curve Jacobians and exact `Dual2<2>` second-order quote Hessians.
+/// For least squares, nonzero residuals also contribute to the first-order
+/// Jacobian. Rows without second-order AD approximate this contribution by
+/// central differences of the helper's pillar and quote derivatives.
+/// Least-squares convergence requires a small relative discount correction
+/// and a positive, identifiable loss Hessian before publishing quote risk.
+/// Checked risk methods reject a changed snapshot. Infallible risk methods
+/// return NaNs with their calibrated dimensions until the snapshot is restored.
 #[derive(Debug, Clone)]
 pub struct MultiCurveSystem {
     pub parameters: Vec<f64>,
@@ -970,15 +874,36 @@ pub struct MultiCurveSystem {
     pub iterations: usize,
     pub is_exact_square: bool,
     row_jets: Vec<Option<RetainedMultiRowJet2>>,
-    snapshot: Option<MultiCurveSnapshot>,
+    snapshot: Arc<MultiCurveSnapshot>,
+}
+
+// Exact roots are independent of positive weights. For least squares, normalize the
+// validated weights and the penalty together. Supply both in the same units (residual
+// multipliers here, objective coefficients in the composite spline solver).
+pub(crate) fn normalized_curve_weights(
+    weights: &[f64],
+    rows: usize,
+    penalty: f64,
+    exact: bool,
+) -> Option<(Vec<f64>, f64)> {
+    if weights.is_empty() || exact {
+        return Some((vec![1.; rows], penalty));
+    }
+    let scale = weights.iter().copied().fold(0., f64::max);
+    let weights: Vec<_> = weights.iter().map(|w| w / scale).collect();
+    let normalized = penalty / scale;
+    if weights.contains(&0.) || !normalized.is_finite() || (penalty > 0. && normalized == 0.) {
+        return None;
+    }
+    Some((weights, normalized))
 }
 
 fn build_smoothness_penalty(
     curve_times: &[Vec<f64>],
     offsets: &[usize],
-    weight: f64,
+    w_sqrt: f64,
 ) -> DMatrix<f64> {
-    if weight <= 0.0 {
+    if w_sqrt <= 0.0 {
         return DMatrix::zeros(0, *offsets.last().unwrap_or(&0));
     }
     let n_total = *offsets.last().unwrap_or(&0);
@@ -987,7 +912,6 @@ fn build_smoothness_penalty(
         .map(|ts| ts.len().saturating_sub(1))
         .sum();
     let mut r_pen = DMatrix::zeros(n_rows, n_total);
-    let w_sqrt = weight.sqrt();
     let mut row = 0;
     for (c, ts) in curve_times.iter().enumerate() {
         let base = offsets[c];
@@ -996,7 +920,7 @@ fn build_smoothness_penalty(
             let dt_curr = ts[k] - ts[k - 1];
             let dt_prev = if k == 1 { ts[0] } else { ts[k - 1] - ts[k - 2] };
             r_pen[(row, base + k)] += -w_sqrt / dt_curr;
-            r_pen[(row, base + k - 1)] += w_sqrt * (1.0 / dt_curr + 1.0 / dt_prev);
+            r_pen[(row, base + k - 1)] += w_sqrt / dt_curr + w_sqrt / dt_prev;
             if k >= 2 {
                 r_pen[(row, base + k - 2)] += -w_sqrt / dt_prev;
             }
@@ -1006,19 +930,114 @@ fn build_smoothness_penalty(
     r_pen
 }
 
+// Normalize the entire objective, including penalties. Independent row
+// rescalings would change the weighted least-squares optimum.
+fn objective_scale(
+    j: &DMatrix<f64>,
+    r: &DVector<f64>,
+    accuracy: f64,
+) -> Result<(f64, f64), BootstrapError> {
+    let peak = j.amax().max(r.amax());
+    if peak == 0. {
+        return Ok((1., 1.));
+    }
+    // The correction test uses Jᵀr. Keep each nonzero column squared
+    // times the target relative step above the underflow threshold.
+    let weakest = j
+        .column_iter()
+        .map(|c| c.amax())
+        .filter(|&v| v > 0.)
+        .fold(peak, f64::min);
+    let scale = peak.min(weakest * (accuracy / f64::MIN_POSITIVE).sqrt());
+    let stretch = peak / scale;
+    if !(stretch * stretch * j.len() as f64).is_finite() {
+        return Err(BootstrapError::Solver(
+            "unrepresentable least-squares dynamic range".into(),
+        ));
+    }
+    Ok((scale, stretch))
+}
+
+// A nonsingular stationary point can be a maximum or a saddle.
+pub(crate) fn positive_loss_hessian(h: &DMatrix<f64>, min_ratio: f64) -> bool {
+    if h.nrows() == 0 || !h.is_square() || h.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let eig = h.symmetric_eigenvalues();
+    eig.iter().all(|v| v.is_finite()) && eig.min() > min_ratio * eig.amax()
+}
+
+// Differentiate the row gradient on a centered, positive DF interval.
+// Shrink both sides if the helper has a tighter admissible domain.
+fn numerical_curvature(
+    h: &impl MultiCurveHelper,
+    curves: &[DiscountCurve],
+    param_map: &[(usize, usize)],
+    p: usize,
+) -> Result<Vec<f64>, BootstrapError> {
+    let (c, k) = param_map[p];
+    let x = curves[c].discounts[k];
+    let mut trial = curves.to_vec();
+    let mut dual: Vec<_> = curves
+        .iter()
+        .map(DiscountCurve::frozen::<Dual<1>>)
+        .collect();
+    let mut gradient = |d: f64| -> Option<Vec<f64>> {
+        trial[c].discounts[k] = d;
+        if !h.residual_curves(&trial).is_finite() {
+            return None;
+        }
+        dual[c].discounts[k].val = d;
+        let mut row = Vec::with_capacity(param_map.len() - p + 1);
+        for &(curve, node) in &param_map[p..] {
+            dual[curve].discounts[node].d[0] = 1.;
+            row.push(h.residual_curves_dual(&dual).d[0]);
+            dual[curve].discounts[node].d[0] = 0.;
+        }
+        row.push(h.quote_derivative(&trial));
+        row.iter().all(|v| v.is_finite()).then_some(row)
+    };
+    let mut step = x * f64::EPSILON.sqrt().sqrt();
+    loop {
+        let (lo, hi) = (x - step, x + step);
+        if !(lo > 0. && lo < x && x < hi && hi.is_finite()) {
+            break;
+        }
+        if let (Some(left), Some(mut right)) = (gradient(lo), gradient(hi)) {
+            for (r, l) in right.iter_mut().zip(left) {
+                *r = (*r - l) / (hi - lo);
+            }
+            return Ok(right);
+        }
+        step *= 0.5;
+    }
+    Err(BootstrapError::Solver(
+        "no admissible centered interval for residual curvature".into(),
+    ))
+}
+
 fn solve_linear_or_damped(
     j_tilde: &DMatrix<f64>,
     neg_r_tilde: &DVector<f64>,
+    gradient: &DVector<f64>,
     square_mode: bool,
 ) -> Option<DVector<f64>> {
-    let m = j_tilde.nrows();
-    let n = j_tilde.ncols();
-    if square_mode && m == n {
+    if square_mode {
         let lu = j_tilde.clone().lu();
         if let Some(dx) = lu.solve(neg_r_tilde)
             && dx.iter().all(|v| v.is_finite())
         {
             return Some(dx);
+        }
+    } else {
+        // Solve Rᵀ R dx = −Jᵀ r. Directly contracting each column with
+        // r keeps unrelated, large residuals out of a weak pillar's step.
+        let r = j_tilde.clone().qr().r();
+        if let Some(y) = r.tr_solve_upper_triangular(gradient)
+            && let Some(dx) = r.solve_upper_triangular(&y)
+            && dx.iter().all(|v| v.is_finite())
+        {
+            return Some(-dx);
         }
     }
     let svd = j_tilde.clone().svd(true, true);
@@ -1127,6 +1146,14 @@ impl MultiCurveSystem {
         helpers: &[H],
         options: &GlobalBootstrapOptions,
     ) -> Result<Self, BootstrapError> {
+        TapeScope::probe(|| Self::calibrate(reference_dates, helpers, options))
+    }
+
+    fn calibrate<H: MultiCurveHelper>(
+        reference_dates: &[Date],
+        helpers: &[H],
+        options: &GlobalBootstrapOptions,
+    ) -> Result<Self, BootstrapError> {
         let num_curves = reference_dates.len();
         let m = helpers.len();
         if num_curves == 0
@@ -1141,22 +1168,11 @@ impl MultiCurveSystem {
             return Err(BootstrapError::InvalidInput);
         }
 
-        let weights: Vec<f64> = if options.instrument_weights.is_empty() {
-            vec![1.0; m]
-        } else {
-            if options.instrument_weights.len() != m
-                || options
-                    .instrument_weights
-                    .iter()
-                    .any(|&w| !w.is_finite() || w <= 0.0)
-            {
-                return Err(BootstrapError::InvalidInput);
-            }
-            options.instrument_weights.clone()
-        };
-
-        if !options.additional_pillar_times.is_empty()
-            && options.additional_pillar_times.len() != num_curves
+        let weights = &options.instrument_weights;
+        if (!weights.is_empty() && weights.len() != m)
+            || weights.iter().any(|&w| !w.is_finite() || w <= 0.)
+            || (!options.additional_pillar_times.is_empty()
+                && options.additional_pillar_times.len() != num_curves)
         {
             return Err(BootstrapError::InvalidInput);
         }
@@ -1168,6 +1184,14 @@ impl MultiCurveSystem {
         let is_exact_square = !options.allow_least_squares
             && options.forward_smoothness_weight == 0.0
             && !has_extra_pillars;
+
+        let (weights, penalty_scale) = normalized_curve_weights(
+            weights,
+            m,
+            options.forward_smoothness_weight.sqrt(),
+            is_exact_square,
+        )
+        .ok_or(BootstrapError::InvalidInput)?;
 
         let mut curve_times = vec![Vec::<f64>::new(); num_curves];
         let mut quotes = Vec::with_capacity(m);
@@ -1202,11 +1226,11 @@ impl MultiCurveSystem {
             }
             ts.sort_by(f64::total_cmp);
             if is_exact_square {
-                if ts.windows(2).any(|w| w[1] - w[0] <= 1e-12) {
+                if ts.windows(2).any(|w| w[1] == w[0]) {
                     return Err(BootstrapError::InvalidInput);
                 }
             } else {
-                ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+                ts.dedup();
             }
             offsets.push(offsets.last().unwrap() + ts.len());
         }
@@ -1216,10 +1240,9 @@ impl MultiCurveSystem {
             return Err(BootstrapError::InvalidInput);
         }
 
-        let r_pen =
-            build_smoothness_penalty(&curve_times, &offsets, options.forward_smoothness_weight);
+        let r_pen = build_smoothness_penalty(&curve_times, &offsets, penalty_scale);
         let m_tot = m + r_pen.nrows();
-        if m_tot < n {
+        if m_tot < n || r_pen.iter().any(|e| !e.is_finite()) {
             return Err(BootstrapError::InvalidInput);
         }
 
@@ -1265,125 +1288,89 @@ impl MultiCurveSystem {
             Ok(out)
         };
 
-        let eval_residual_vec = |x: &[f64]| -> Result<DVector<f64>, BootstrapError> {
-            let curves = build_f64_curves(x)?;
-            let mut r = DVector::zeros(m_tot);
-            for (i, h) in helpers.iter().enumerate() {
-                let val = h.residual_curves(&curves) * weights[i];
-                if !val.is_finite() {
-                    return Err(BootstrapError::Solver("non-finite helper residual".into()));
-                }
-                r[i] = val;
-            }
-            if r_pen.nrows() > 0 {
-                let pen = &r_pen * DVector::from_column_slice(x);
-                for i in 0..pen.len() {
-                    r[m + i] = pen[i];
-                }
-            }
-            Ok(r)
-        };
-
-        let helper_jets: Vec<Option<MultiCurveJet2Evaluator>> =
-            helpers.iter().map(|h| h.boxed_multicurve_jet2()).collect();
-
-        let eval_jacobian_x = |x: &[f64]| -> Result<DMatrix<f64>, BootstrapError> {
-            let mut dual_curves = Vec::with_capacity(num_curves);
-            let mut dual2_curves = Vec::with_capacity(num_curves);
-            for c_idx in 0..num_curves {
-                let s = offsets[c_idx];
-                let e = offsets[c_idx + 1];
-                let dfs1: Vec<Dual<1>> = x[s..e]
-                    .iter()
-                    .map(|&xp| Dual::from_value(xp.exp()))
-                    .collect();
-                let dfs2: Vec<Dual2<2>> = x[s..e]
-                    .iter()
-                    .map(|&xp| Dual2::from_value(xp.exp()))
-                    .collect();
-                dual_curves.push(DiscountCurve::new(
-                    reference_dates[c_idx],
-                    curve_times[c_idx].clone(),
-                    dfs1,
-                ));
-                dual2_curves.push(DiscountCurve::new(
-                    reference_dates[c_idx],
-                    curve_times[c_idx].clone(),
-                    dfs2,
-                ));
-            }
-            let mut jx = DMatrix::zeros(m_tot, n);
-            let mut col = 0;
-            while col < n {
-                let (c0, k0) = param_map[col];
-                let df0 = dual2_curves[c0].discounts[k0].val;
-                dual2_curves[c0].discounts[k0].d1[0] = df0;
-                if col + 1 < n {
-                    let (c1, k1) = param_map[col + 1];
-                    let df1 = dual2_curves[c1].discounts[k1].val;
-                    dual2_curves[c1].discounts[k1].d1[1] = df1;
-                }
+        let residuals =
+            |x: &[f64], curves: &[DiscountCurve]| -> Result<DVector<f64>, BootstrapError> {
+                let mut r = DVector::zeros(m_tot);
                 for (i, h) in helpers.iter().enumerate() {
-                    let q_const = Dual2::from_value(quotes[i]);
-                    if let Some(res2) = h
-                        .residual_curves_jet2(&dual2_curves, q_const)
-                        .or_else(|| helper_jets[i].as_ref().map(|f| f(&dual2_curves, q_const)))
-                    {
-                        let dr0 = res2.d1[0] * weights[i];
-                        if !dr0.is_finite() {
+                    let val = h.residual_curves(curves) * weights[i];
+                    if !val.is_finite() {
+                        return Err(BootstrapError::Solver("non-finite helper residual".into()));
+                    }
+                    r[i] = val;
+                }
+                if r_pen.nrows() > 0 {
+                    let pen = &r_pen * DVector::from_column_slice(x);
+                    for i in 0..pen.len() {
+                        if !pen[i].is_finite() {
                             return Err(BootstrapError::Solver(
-                                "non-finite analytical log-DF Jacobian".into(),
+                                "non-finite smoothness penalty".into(),
                             ));
                         }
-                        jx[(i, col)] = dr0;
-                        if col + 1 < n {
-                            let dr1 = res2.d1[1] * weights[i];
-                            if !dr1.is_finite() {
-                                return Err(BootstrapError::Solver(
-                                    "non-finite analytical log-DF Jacobian".into(),
-                                ));
-                            }
-                            jx[(i, col + 1)] = dr1;
-                        }
-                    } else {
-                        dual_curves[c0].discounts[k0].d[0] = df0;
-                        let dr0 = h.residual_curves_dual(&dual_curves).d[0] * weights[i];
-                        dual_curves[c0].discounts[k0].d[0] = 0.0;
-                        if !dr0.is_finite() {
-                            return Err(BootstrapError::Solver(
-                                "non-finite analytical log-DF Jacobian".into(),
-                            ));
-                        }
-                        jx[(i, col)] = dr0;
-                        if col + 1 < n {
-                            let (c1, k1) = param_map[col + 1];
-                            let df1 = dual_curves[c1].discounts[k1].val;
-                            dual_curves[c1].discounts[k1].d[0] = df1;
-                            let dr1 = h.residual_curves_dual(&dual_curves).d[0] * weights[i];
-                            dual_curves[c1].discounts[k1].d[0] = 0.0;
-                            if !dr1.is_finite() {
-                                return Err(BootstrapError::Solver(
-                                    "non-finite analytical log-DF Jacobian".into(),
-                                ));
-                            }
-                            jx[(i, col + 1)] = dr1;
-                        }
+                        r[m + i] = pen[i];
                     }
                 }
-                dual2_curves[c0].discounts[k0].d1[0] = 0.0;
-                if col + 1 < n {
-                    let (c1, k1) = param_map[col + 1];
-                    dual2_curves[c1].discounts[k1].d1[1] = 0.0;
-                }
-                col += 2;
-            }
-            for i in 0..r_pen.nrows() {
-                for p in 0..n {
-                    jx[(m + i, p)] = r_pen[(i, p)];
-                }
-            }
-            Ok(jx)
+                Ok(r)
+            };
+
+        let eval_residual_vec = |x: &[f64]| residuals(x, &build_f64_curves(x)?);
+        let row_jets: Vec<_> = helpers
+            .iter()
+            .map(|h| h.boxed_multicurve_jet2().map(RetainedMultiRowJet2))
+            .collect();
+        let jet = |i: usize, curves: &[DiscountCurve<Dual2<2>>], quote| {
+            helpers[i]
+                .residual_curves_jet2(curves, quote)
+                .or_else(|| row_jets[i].as_ref().map(|row| (row.0)(curves, quote)))
         };
+
+        // Newton uses log-discount tangents. The published Jacobian uses
+        // unit DF tangents to avoid dividing out tiny DFs or row weights.
+        let jacobian =
+            |curves: &[DiscountCurve], log_df: bool| -> Result<DMatrix<f64>, BootstrapError> {
+                let mut first: Option<Vec<DiscountCurve<Dual<1>>>> = None;
+                let mut second: Vec<_> = curves
+                    .iter()
+                    .map(DiscountCurve::frozen::<Dual2<2>>)
+                    .collect();
+                let mut values = DMatrix::zeros(if log_df { m_tot } else { m }, n);
+                for (pair, columns) in param_map.chunks(2).enumerate() {
+                    for (lane, &(c, k)) in columns.iter().enumerate() {
+                        let node = &mut second[c].discounts[k];
+                        node.d1[lane] = if log_df { node.val } else { 1. };
+                    }
+                    for (i, h) in helpers.iter().enumerate() {
+                        let scale = if log_df { weights[i] } else { 1. };
+                        let row = jet(i, &second, Dual2::from_value(quotes[i]));
+                        for (lane, &(c, k)) in columns.iter().enumerate() {
+                            let derivative = if let Some(r) = &row {
+                                r.d1[lane]
+                            } else {
+                                let dual = first.get_or_insert_with(|| {
+                                    curves.iter().map(DiscountCurve::frozen).collect()
+                                });
+                                dual[c].discounts[k].d[0] = second[c].discounts[k].d1[lane];
+                                let result = h.residual_curves_dual(dual).d[0];
+                                dual[c].discounts[k].d[0] = 0.;
+                                result
+                            };
+                            let value = scale * derivative;
+                            if !value.is_finite() {
+                                return Err(BootstrapError::Solver(
+                                    "non-finite multi-curve Jacobian".into(),
+                                ));
+                            }
+                            values[(i, pair * 2 + lane)] = value;
+                        }
+                    }
+                    for (lane, &(c, k)) in columns.iter().enumerate() {
+                        second[c].discounts[k].d1[lane] = 0.;
+                    }
+                }
+                if log_df {
+                    values.rows_mut(m, r_pen.nrows()).copy_from(&r_pen);
+                }
+                Ok(values)
+            };
 
         let mut x = if let Some(init) = &options.initial_log_discounts {
             if init.len() != n
@@ -1414,36 +1401,40 @@ impl MultiCurveSystem {
 
         for iter in 0..options.max_iterations {
             iterations = iter + 1;
-            let r = eval_residual_vec(&x)?;
-            let jx = eval_jacobian_x(&x)?;
+            let trial = build_f64_curves(&x)?;
+            let r = residuals(&x, &trial)?;
+            let jx = jacobian(&trial, true)?;
 
             let mut row_eq = vec![1.0_f64; m_tot];
             let mut max_scaled_res = 0.0_f64;
-            if is_exact_square {
+            let stretch = if is_exact_square {
                 for i in 0..m_tot {
                     let mut s_i = 0.0_f64;
                     for j in 0..n {
                         s_i = s_i.max(jx[(i, j)].abs());
                     }
-                    row_eq[i] = s_i.max(1e-30);
-                    max_scaled_res = max_scaled_res.max(r[i].abs() / s_i.max(1.0));
+                    // A change of residual units must leave the Newton step,
+                    // line search and residual test unchanged.
+                    if s_i > 0. {
+                        row_eq[i] = s_i;
+                    }
+                    max_scaled_res = max_scaled_res.max(r[i].abs() / row_eq[i]);
                 }
-            }
+                1.
+            } else {
+                let (scale, stretch) = objective_scale(&jx, &r, options.accuracy)?;
+                row_eq.fill(scale);
+                stretch
+            };
 
             let r_tilde = DVector::from_fn(m_tot, |i, _| r[i] / row_eq[i]);
             let j_tilde = DMatrix::from_fn(m_tot, n, |i, j| jx[(i, j)] / row_eq[i]);
             let grad = j_tilde.transpose() * &r_tilde;
             let phi0 = 0.5 * r_tilde.norm_squared();
 
-            if !is_exact_square {
-                let grad_inf = grad.amax();
-                if grad_inf <= options.accuracy * r_tilde.norm().max(1.0) || phi0 <= 1e-30 {
-                    break;
-                }
-            }
-
             let neg_r_tilde = -&r_tilde;
-            let Some(mut dx) = solve_linear_or_damped(&j_tilde, &neg_r_tilde, is_exact_square)
+            let Some(mut dx) =
+                solve_linear_or_damped(&j_tilde, &neg_r_tilde, &grad, is_exact_square)
             else {
                 if is_exact_square && max_scaled_res <= polish_tol {
                     break;
@@ -1453,10 +1444,15 @@ impl MultiCurveSystem {
                 ));
             };
 
+            // The overnight rows can dominate the scaled gradient while
+            // the long discount factors are still far from their fitted values.
             let max_step = dx.amax();
-            if is_exact_square
+            if (is_exact_square
                 && max_scaled_res <= polish_tol
-                && max_step <= 1e-13 * (1.0 + DVector::from_column_slice(&x).amax())
+                && max_step <= 1e-13 * (1.0 + DVector::from_column_slice(&x).amax()))
+                || (!is_exact_square
+                    && max_step <= options.accuracy
+                    && grad.amax() / stretch <= options.accuracy * r_tilde.norm().max(stretch))
             {
                 break;
             }
@@ -1484,10 +1480,21 @@ impl MultiCurveSystem {
 
             let mut accepted = false;
             let mut alpha = 1.0_f64;
+            // Each residual is rounded before squaring. Small improvements
+            // near a nonzero loss can be smaller than that rounding error.
+            let cost_bound = if is_exact_square {
+                phi0
+            } else {
+                phi0 + 8. * f64::EPSILON * r_tilde.norm() * stretch
+            };
+            // Use relative DF steps to preserve linear cash equations.
+            // Large steps stay in log space for positivity.
+            let relative = !is_exact_square && dx.amax() < 1.;
             let mut x_trial = vec![0.0_f64; n];
             for _ in 0..36 {
                 for p in 0..n {
-                    x_trial[p] = x[p] + alpha * dx[p];
+                    let step = alpha * dx[p];
+                    x_trial[p] = x[p] + if relative { step.ln_1p() } else { step };
                 }
                 if let Ok(r_try) = eval_residual_vec(&x_trial) {
                     let phi_try = 0.5
@@ -1498,7 +1505,7 @@ impl MultiCurveSystem {
                             })
                             .sum::<f64>();
                     if phi_try.is_finite()
-                        && (phi_try <= phi0 + options.armijo_c1 * alpha * slope0
+                        && (phi_try <= cost_bound + options.armijo_c1 * alpha * slope0
                             || phi_try <= 1e-30)
                     {
                         x.copy_from_slice(&x_trial);
@@ -1550,8 +1557,23 @@ impl MultiCurveSystem {
 
         let curves = build_f64_curves(&x)?;
         let parameters: Vec<f64> = x.iter().map(|&xp| xp.exp()).collect();
-        let final_r = eval_residual_vec(&x)?;
-        let final_jx = eval_jacobian_x(&x)?;
+        let mut final_r = residuals(&x, &curves)?;
+        let raw_jt = jacobian(&curves, false)?;
+        let mut final_jx = DMatrix::from_fn(m_tot, n, |i, p| {
+            if i < m {
+                weights[i] * (raw_jt[(i, p)] * parameters[p])
+            } else {
+                r_pen[(i - m, p)]
+            }
+        });
+        if final_jx.iter().any(|v| !v.is_finite()) {
+            return Err(BootstrapError::Solver("non-finite log-DF Jacobian".into()));
+        }
+        let (objective_scale, stretch) = if is_exact_square {
+            (1., 1.)
+        } else {
+            objective_scale(&final_jx, &final_r, options.accuracy)?
+        };
 
         let mut max_abs_residual = 0.0_f64;
         for i in 0..m {
@@ -1559,78 +1581,16 @@ impl MultiCurveSystem {
             max_abs_residual = max_abs_residual.max(raw_r.abs());
         }
 
-        // Assemble exact node-space Jacobians (J_theta = dF/dD, J_q = dF/dq) and retained Dual2 jets.
-        let mut raw_jt = DMatrix::zeros(m, n);
-        let mut raw_jq = DMatrix::zeros(m, m);
-        let mut row_jets = Vec::with_capacity(m);
-
-        let mut curves_d1: Vec<DiscountCurve<Dual<1>>> = curves
+        let mut curves_d2: Vec<_> = curves
             .iter()
-            .map(|c| {
-                DiscountCurve::new(
-                    c.reference_date,
-                    c.times.clone(),
-                    c.discounts.iter().copied().map(Dual::from_value).collect(),
-                )
-            })
+            .map(DiscountCurve::frozen::<Dual2<2>>)
             .collect();
-        let mut curves_d2: Vec<DiscountCurve<Dual2<2>>> = curves
-            .iter()
-            .map(|c| {
-                DiscountCurve::new(
-                    c.reference_date,
-                    c.times.clone(),
-                    c.discounts.iter().copied().map(Dual2::from_value).collect(),
-                )
-            })
-            .collect();
+        let raw_jq = DVector::from_fn(m, |i, _| {
+            jet(i, &curves_d2, Dual2::variable(quotes[i], 0))
+                .map_or_else(|| helpers[i].quote_derivative(&curves), |r| r.d1[0])
+        });
 
-        for (i, h) in helpers.iter().enumerate() {
-            let boxed = h.boxed_multicurve_jet2();
-            let q_seed = Dual2::variable(quotes[i], 0);
-            let q_eval = h
-                .residual_curves_jet2(&curves_d2, q_seed)
-                .or_else(|| boxed.as_ref().map(|f| f(&curves_d2, q_seed)));
-
-            if let Some(q_res) = q_eval {
-                raw_jq[(i, i)] = q_res.d1[0];
-                let q_const = Dual2::from_value(quotes[i]);
-                let mut col = 0;
-                while col < n {
-                    let (c0, k0) = param_map[col];
-                    curves_d2[c0].discounts[k0].d1[0] = 1.0;
-                    if col + 1 < n {
-                        let (c1, k1) = param_map[col + 1];
-                        curves_d2[c1].discounts[k1].d1[1] = 1.0;
-                    }
-                    let res = h
-                        .residual_curves_jet2(&curves_d2, q_const)
-                        .or_else(|| boxed.as_ref().map(|f| f(&curves_d2, q_const)))
-                        .unwrap_or_else(|| Dual2::from_value(f64::NAN));
-                    raw_jt[(i, col)] = res.d1[0];
-                    if col + 1 < n {
-                        raw_jt[(i, col + 1)] = res.d1[1];
-                    }
-                    curves_d2[c0].discounts[k0].d1[0] = 0.0;
-                    if col + 1 < n {
-                        let (c1, k1) = param_map[col + 1];
-                        curves_d2[c1].discounts[k1].d1[1] = 0.0;
-                    }
-                    col += 2;
-                }
-            } else {
-                raw_jq[(i, i)] = h.quote_derivative(&curves);
-                for col in 0..n {
-                    let (c0, k0) = param_map[col];
-                    curves_d1[c0].discounts[k0].d[0] = 1.0;
-                    raw_jt[(i, col)] = h.residual_curves_dual(&curves_d1).d[0];
-                    curves_d1[c0].discounts[k0].d[0] = 0.0;
-                }
-            }
-            row_jets.push(boxed.map(RetainedMultiRowJet2));
-        }
-
-        if raw_jt.iter().any(|v| !v.is_finite()) || raw_jq.iter().any(|v| !v.is_finite()) {
+        if raw_jq.iter().any(|v| !v.is_finite()) {
             return Err(BootstrapError::Solver(
                 "non-finite assembled multi-curve Jacobian".into(),
             ));
@@ -1644,10 +1604,8 @@ impl MultiCurveSystem {
                     row_scale = row_scale.max(final_jx[(i, j)].abs());
                 }
                 let raw_r = (final_r[i] / weights[i]).abs();
-                let scale = (row_scale / weights[i])
-                    .max((raw_jq[(i, i)] * quotes[i]).abs())
-                    .max(1e-12);
-                if !raw_r.is_finite() || raw_r > options.accuracy * scale {
+                let scale = (row_scale / weights[i]).max((raw_jq[i] * quotes[i]).abs());
+                if !raw_r.is_finite() || !scale.is_finite() || raw_r > options.accuracy * scale {
                     return Err(BootstrapError::Solver(format!(
                         "multi-curve residual row {i} exceeded tolerance: {raw_r:.3e}"
                     )));
@@ -1675,137 +1633,145 @@ impl MultiCurveSystem {
                 }
             }
         } else {
-            let final_grad = final_jx.transpose() * &final_r;
-            let final_phi = 0.5 * final_r.norm_squared();
-            if !final_phi.is_finite()
-                || (final_grad.amax() > options.accuracy * final_r.norm().max(1.0)
-                    && final_phi > 1e-30)
-            {
+            final_jx /= objective_scale;
+            final_r /= objective_scale;
+            let gradient = final_jx.transpose() * &final_r;
+            let correction = solve_linear_or_damped(&final_jx, &(-&final_r), &gradient, false)
+                .map_or(f64::INFINITY, |dx| dx.amax());
+            let err = correction.max(gradient.amax() / stretch / final_r.norm().max(stretch));
+            if err > options.accuracy {
                 return Err(BootstrapError::Solver(format!(
-                    "least-squares multi-curve bootstrap failed to reach stationarity: {:.3e}",
-                    final_grad.amax()
+                    "least-squares multi-curve bootstrap failed to reach stationarity: {err:.3e}"
                 )));
             }
         }
 
         let (j_theta, j_q) = if is_exact_square {
-            (raw_jt, raw_jq)
+            (raw_jt, DMatrix::from_diagonal(&raw_jq))
         } else {
-            // Exact normal-equation Hessian sensitivity when M != N or penalized:
+            // Normal-equation Hessian sensitivity when M != N or penalized:
             // d/dD (1/2 ||W F||^2 + 1/2 ||R_pen ln D||^2) = 0 -> (N x N, N x M)
-            let w_jt = DMatrix::from_fn(m, n, |i, j| weights[i] * raw_jt[(i, j)]);
-            let w_jq = DMatrix::from_fn(m, m, |i, j| weights[i] * raw_jq[(i, j)]);
+            let w_jt = DMatrix::from_fn(m, n, |i, j| weights[i] * raw_jt[(i, j)] / objective_scale);
             let mut g_theta = w_jt.transpose() * &w_jt;
-            let mut g_q = w_jt.transpose() * w_jq;
+            // Each helper has one quote. Avoid allocating the M by M diagonal matrix.
+            let mut g_q = DMatrix::from_fn(n, m, |p, i| {
+                w_jt[(i, p)] * (weights[i] * raw_jq[i] / objective_scale)
+            });
             if r_pen.nrows() > 0 {
                 // Convert log-DF penalty R_pen^T R_pen to DF coordinates via diag(1 / D_p),
                 // including the chain-rule second derivative -diag((R_pen^T R_pen ln D)_p / D_p^2).
+                let r_pen = r_pen.unscale(objective_scale);
                 let pen_df =
                     DMatrix::from_fn(r_pen.nrows(), n, |i, p| r_pen[(i, p)] / parameters[p]);
                 g_theta += pen_df.transpose() * pen_df;
                 let x_vec = DVector::from_column_slice(&x);
                 let rtr_x = r_pen.transpose() * (&r_pen * &x_vec);
                 for p in 0..n {
-                    g_theta[(p, p)] -= rtr_x[p] / (parameters[p] * parameters[p]);
+                    g_theta[(p, p)] -= rtr_x[p] / parameters[p] / parameters[p];
                 }
             }
             // Accumulate non-zero residual curvature sum_i w_i^2 F_i d^2 F_i / (dD dD)
             // and cross-curvature sum_i w_i^2 F_i d^2 F_i / (dD dq_i).
             for (i, h) in helpers.iter().enumerate() {
-                let w2_f = weights[i] * final_r[i];
-                if w2_f == 0.0 {
+                if final_r[i] == 0. {
                     continue;
                 }
+                let w2_f =
+                    ql_ad::ScaledJetCoeff::from_f64(weights[i]) * final_r[i] / objective_scale;
                 let q_const = Dual2::from_value(quotes[i]);
-                let eval_jet2 = |c_d2: &[DiscountCurve<Dual2<2>>], q_val: Dual2<2>| {
-                    h.residual_curves_jet2(c_d2, q_val)
-                        .or_else(|| row_jets[i].as_ref().map(|rj| (rj.0)(c_d2, q_val)))
+                let has_jets = jet(i, &curves_d2, q_const).is_some();
+                let partial = |curves: &[DiscountCurve<Dual2<2>>], quote, lane| {
+                    jet(i, curves, quote).map(|d| d.d2[0][lane]).ok_or_else(|| {
+                        BootstrapError::Solver("incomplete second-order residual".into())
+                    })
                 };
-                if eval_jet2(&curves_d2, q_const).is_none() {
-                    continue;
-                }
                 for p in 0..n {
+                    let fd = (!has_jets)
+                        .then(|| numerical_curvature(h, &curves, &param_map, p))
+                        .transpose()?;
                     let (cp, kp) = param_map[p];
-                    curves_d2[cp].discounts[kp].d1[0] = 1.0;
-                    for q_col in p..n {
-                        if q_col == p {
-                            if let Some(res) = eval_jet2(&curves_d2, q_const)
-                                && res.d2[0][0].is_finite()
-                            {
-                                g_theta[(p, p)] += w2_f * res.d2[0][0];
-                            }
+                    curves_d2[cp].discounts[kp].d1[0] = 1.;
+                    for q in p..n {
+                        let hess = if let Some(row) = &fd {
+                            row[q - p]
+                        } else if q == p {
+                            partial(&curves_d2, q_const, 0)?
                         } else {
-                            let (cq, kq) = param_map[q_col];
-                            curves_d2[cq].discounts[kq].d1[1] = 1.0;
-                            if let Some(res) = eval_jet2(&curves_d2, q_const)
-                                && res.d2[0][1].is_finite()
-                            {
-                                let term = w2_f * res.d2[0][1];
-                                g_theta[(p, q_col)] += term;
-                                g_theta[(q_col, p)] += term;
-                            }
-                            curves_d2[cq].discounts[kq].d1[1] = 0.0;
+                            let (cq, kq) = param_map[q];
+                            curves_d2[cq].discounts[kq].d1[1] = 1.;
+                            let value = partial(&curves_d2, q_const, 1)?;
+                            curves_d2[cq].discounts[kq].d1[1] = 0.;
+                            value
+                        };
+                        let contribution = (w2_f * hess).to_f64();
+                        g_theta[(p, q)] += contribution;
+                        if p != q {
+                            g_theta[(q, p)] += contribution;
                         }
                     }
-                    let q_seed = Dual2::variable(quotes[i], 1);
-                    if let Some(res) = eval_jet2(&curves_d2, q_seed)
-                        && res.d2[0][1].is_finite()
-                    {
-                        g_q[(p, i)] += w2_f * res.d2[0][1];
-                    }
-                    curves_d2[cp].discounts[kp].d1[0] = 0.0;
+                    let mixed = if let Some(row) = &fd {
+                        row[n - p]
+                    } else {
+                        partial(&curves_d2, Dual2::variable(quotes[i], 1), 1)?
+                    };
+                    g_q[(p, i)] += (w2_f * mixed).to_f64();
+                    curves_d2[cp].discounts[kp].d1[0] = 0.;
                 }
+            }
+            if g_theta.iter().chain(g_q.iter()).any(|x| !x.is_finite()) {
+                return Err(BootstrapError::Solver(
+                    "non-finite least-squares curvature".into(),
+                ));
+            }
+            // Compare curvature after removing each pillar's own units.
+            let scales = g_theta.diagonal().map(f64::sqrt);
+            let scaled = DMatrix::from_fn(n, n, |i, j| g_theta[(i, j)] / scales[i] / scales[j]);
+            if !positive_loss_hessian(&scaled, 1e-12) {
+                return Err(BootstrapError::Solver(
+                    "singular or indefinite least-squares loss Hessian".into(),
+                ));
             }
             (g_theta, g_q)
         };
 
-        let mut out = Self {
+        let sensitivity = IftSystemSensitivity::new(j_theta, j_q);
+        let snapshot = Arc::new(MultiCurveSnapshot {
+            checked_jacobian: OnceLock::new(),
+            calibration: CalibratedSystemSnapshot::new(&parameters, &quotes, &curves, &sensitivity),
+            curve_pillar_offsets: offsets.clone(),
+            is_exact_square,
+        });
+        Ok(Self {
             parameters,
             quotes,
             curves,
             curve_pillar_offsets: offsets,
-            sensitivity: IftSystemSensitivity::new(j_theta, j_q),
+            sensitivity,
             max_abs_residual,
             iterations,
             is_exact_square,
             row_jets,
-            snapshot: None,
-        };
-        out.capture_snapshot();
-        Ok(out)
+            snapshot,
+        })
     }
 
-    fn capture_snapshot(&mut self) {
-        self.snapshot = Some(MultiCurveSnapshot {
-            parameters: self.parameters.clone(),
-            quotes: self.quotes.clone(),
-            curve_pillar_offsets: self.curve_pillar_offsets.clone(),
-            curve_refs: self.curves.iter().map(|c| c.reference_date).collect(),
-            curve_times: self.curves.iter().map(|c| c.times.clone()).collect(),
-            curve_discounts: self.curves.iter().map(|c| c.discounts.clone()).collect(),
-            is_exact_square: self.is_exact_square,
-            j_theta: self.sensitivity.j_theta.clone(),
-            j_q: self.sensitivity.j_q.clone(),
-        });
-    }
-
-    /// Returns `true` iff no calibrated field has been mutated since construction.
+    /// Check the curve layout, calibrated values and source Jacobians.
     pub fn matches_snapshot(&self) -> bool {
-        let Some(snap) = &self.snapshot else {
-            return false;
-        };
-        self.parameters == snap.parameters
-            && self.quotes == snap.quotes
-            && self.curve_pillar_offsets == snap.curve_pillar_offsets
-            && self.is_exact_square == snap.is_exact_square
-            && self.sensitivity.j_theta == snap.j_theta
-            && self.sensitivity.j_q == snap.j_q
-            && self.curves.len() == snap.curve_refs.len()
-            && self.curves.iter().enumerate().all(|(idx, c)| {
-                c.reference_date == snap.curve_refs[idx]
-                    && c.times == snap.curve_times[idx]
-                    && c.discounts == snap.curve_discounts[idx]
-            })
+        self.curve_pillar_offsets == self.snapshot.curve_pillar_offsets
+            && self.is_exact_square == self.snapshot.is_exact_square
+            && self.snapshot.calibration.matches(
+                &self.parameters,
+                &self.quotes,
+                &self.curves,
+                &self.sensitivity,
+            )
+    }
+
+    fn risk(&self) -> SnapshotRisk<'_> {
+        SnapshotRisk {
+            sensitivity: &self.snapshot.calibration.sensitivity,
+            current: self.matches_snapshot(),
+        }
     }
 
     fn has_complete_row_jets(&self) -> bool {
@@ -1816,7 +1782,7 @@ impl MultiCurveSystem {
             && self.row_jets.iter().all(Option::is_some)
     }
 
-    fn checked_ift(&self, require_row_jets: bool) -> Result<EquilibratedIft<'_>, BootstrapError> {
+    fn check_snapshot(&self, require_row_jets: bool) -> Result<(), BootstrapError> {
         if !self.is_exact_square {
             return Err(BootstrapError::Solver(
                 "exact implicit-function quote sensitivities require square unpenalized calibration"
@@ -1834,12 +1800,32 @@ impl MultiCurveSystem {
                 "stale or mutated calibrated multi-curve snapshot".into(),
             ));
         }
+        Ok(())
+    }
+
+    fn factor(&self) -> Result<EquilibratedIft<'_>, BootstrapError> {
         EquilibratedIft::factor(
             &self.parameters,
             &self.quotes,
-            &self.sensitivity,
+            &self.snapshot.calibration.sensitivity,
             CurveLayout::Global,
         )
+    }
+
+    fn checked_ift(&self, require_row_jets: bool) -> Result<EquilibratedIft<'_>, BootstrapError> {
+        self.check_snapshot(require_row_jets)?;
+        self.factor()
+    }
+
+    // Different curve blocks share one full solve. Check the public
+    // equations before accessing the snapshot, including on a cache hit.
+    fn checked_jacobian(&self) -> Result<&DMatrix<f64>, BootstrapError> {
+        self.check_snapshot(false)?;
+        self.snapshot
+            .checked_jacobian
+            .get_or_init(|| self.factor()?.solve_jacobian())
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     /// Run the physical log-DF rank-deficiency and snapshot integrity verification.
@@ -1907,14 +1893,13 @@ impl MultiCurveSystem {
 
     /// Full cross-curve parameter-to-quote Jacobian $\partial \theta / \partial q$ (`N x M`).
     pub fn jacobian_dtheta_dq(&self) -> DMatrix<f64> {
-        self.sensitivity.jacobian_dtheta_dq()
+        self.risk().jacobian()
     }
 
     /// Checked cross-curve Jacobian $\partial \theta / \partial q$ (`N x M`) with physical
     /// log-DF rank verification.
     pub fn try_jacobian_dtheta_dq(&self) -> Result<DMatrix<f64>, BootstrapError> {
-        let ift = self.checked_ift(false)?;
-        ift.solve_jacobian()
+        self.checked_jacobian().cloned()
     }
 
     /// Extract the `K_c x M` block $\partial D^{(c)} / \partial q$ for `curve_idx` across all quotes
@@ -1926,16 +1911,16 @@ impl MultiCurveSystem {
         let range = self
             .curve_parameter_range(curve_idx)
             .ok_or(BootstrapError::InvalidInput)?;
-        let full = self.try_jacobian_dtheta_dq()?;
+        let full = self.checked_jacobian()?;
         Ok(full.rows(range.start, range.len()).into_owned())
     }
 
     pub fn vjp(&self, pillar_sensitivities: &[f64]) -> Vec<f64> {
-        self.sensitivity.vjp(pillar_sensitivities)
+        self.risk().vjp(pillar_sensitivities)
     }
 
     pub fn jvp(&self, quote_tangents: &[f64]) -> Vec<f64> {
-        self.sensitivity.jvp(quote_tangents)
+        self.risk().jvp(quote_tangents)
     }
 
     /// Checked first-order valuation and par-quote DV01 vector $\partial V / \partial q$.
@@ -1943,24 +1928,14 @@ impl MultiCurveSystem {
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let ift = self.checked_ift(false)?;
-        let (value, g_theta) = TapeScope::value_and_gradient(&self.parameters, pricer);
-        if !value.is_finite() || g_theta.iter().any(|x| !x.is_finite()) {
-            return Err(BootstrapError::Solver(
-                "non-finite holding value or pillar gradient".into(),
-            ));
-        }
-        let hat_lambda = ift.solve_scaled_adjoint(&g_theta)?;
-        let dv01 = ift.quote_gradient(&hat_lambda, &[])?;
-        Ok((value, dv01))
+        self.checked_ift(false)?.value_and_par_dv01(pricer)
     }
 
     pub fn value_and_par_dv01<F>(&self, pricer: F) -> (f64, Vec<f64>)
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let (value, pillar) = TapeScope::value_and_gradient(&self.parameters, pricer);
-        (value, self.sensitivity.vjp(&pillar))
+        self.risk().value(&self.parameters, pricer)
     }
 
     /// Exact value, cross-curve par-quote DV01, and full second-order quote Hessian $\Gamma = \partial^2 V / \partial q^2$.

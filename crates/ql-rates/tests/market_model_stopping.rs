@@ -667,3 +667,175 @@ fn standard_errors_and_marks_are_homogeneous_across_cash_scales() {
         }
     }
 }
+
+#[test]
+fn first_exercise_retains_a_small_coupon_above_the_fee() {
+    let t = [0., 0.5, 1.];
+    let tau = [0.5; 2];
+    let initial = MarketModelPath::new(&t, &tau, &[0.; 2], 1.).unwrap();
+    let model = schedule(&t, &[0.5], &tau, &[2], &[vec![0.; 2]]);
+    let tiny = 2f64.powi(-61);
+    let coupons = [-0.25, -2. * tiny].map(|fixed_rate| ql_rates::ExerciseSwapCoupon {
+        notional: 1.,
+        fixed_rate,
+        fixed_accrual: 0.5,
+        floating_accrual: 0.5,
+    });
+    for kind in [
+        MarketExerciseKind::EnterCash,
+        MarketExerciseKind::EnterPhysical,
+    ] {
+        let c = MarketExerciseSwap::from_coupons(
+            kind,
+            true,
+            0,
+            coupons.to_vec(),
+            &[Right {
+                notice: 0,
+                effective: 0,
+                fee: 0.125,
+            }],
+        )
+        .unwrap();
+        let policy =
+            MarketStoppingPolicy::train(&initial, &model, &c, ForwardScheme::Euler, 2, 75).unwrap();
+        assert!(policy.elect(&initial, 0).unwrap());
+        let estimate = policy.dual(4, 2, 76, 77).unwrap();
+        assert_eq!(estimate.policy.exercise_probabilities, vec![1.]);
+        assert_eq!(estimate.policy.physical.mean, tiny);
+        assert_eq!(estimate.policy.mark.mean, tiny);
+        assert_eq!(estimate.upper.mean, tiny);
+        assert_eq!(estimate.gap.mean, 0.);
+    }
+}
+
+fn cancellation(coupons: &[f64], rights: &[Right]) -> MarketExerciseSwap {
+    MarketExerciseSwap::from_coupons(
+        MarketExerciseKind::Cancel,
+        true,
+        0,
+        coupons
+            .iter()
+            .map(|&pv| ql_rates::ExerciseSwapCoupon {
+                notional: 1.,
+                fixed_rate: -2. * pv,
+                fixed_accrual: 0.5,
+                floating_accrual: 0.5,
+            })
+            .collect(),
+        rights,
+    )
+    .unwrap()
+}
+
+#[test]
+fn cancellation_retains_pre_effective_coupons_and_deducts_the_fee_once() {
+    let t = [0., 0.5, 1.];
+    let tau = [0.5; 2];
+    let initial = MarketModelPath::new(&t, &tau, &[0.; 2], 1.).unwrap();
+    let model = schedule(&t, &[0.5], &tau, &[2], &[vec![0.; 2]]);
+    let tiny = 2f64.powi(-61);
+    for fee in [0., tiny * 0.25, -tiny] {
+        let c = cancellation(
+            &[tiny, -0.125],
+            &[Right {
+                notice: 0,
+                effective: 1,
+                fee,
+            }],
+        );
+        let policy =
+            MarketStoppingPolicy::train(&initial, &model, &c, ForwardScheme::Euler, 2, 1).unwrap();
+        let dual = policy.dual(3, 2, 2, 3).unwrap();
+        assert_eq!(policy.price(3, 2).unwrap(), dual.policy);
+        assert_eq!(dual.policy.exercise_probabilities, [1.]);
+        for v in [
+            dual.policy.mark,
+            dual.policy.physical,
+            dual.upper,
+            dual.perfect_foresight,
+        ] {
+            assert_eq!(v.mean, tiny - fee);
+            assert_eq!(v.standard_error, 0.);
+        }
+        assert_eq!(dual.gap.mean, 0.);
+    }
+}
+
+#[test]
+fn foresight_and_dual_resolve_a_smaller_retained_coupon_between_notices() {
+    let t = [0., 0.5, 1., 1.5];
+    let tau = [0.5; 3];
+    let initial = MarketModelPath::new(&t, &tau, &[0.; 3], 1.).unwrap();
+    let model = schedule(&t, &t[1..3], &tau, &[3; 2], &[vec![0.; 3], vec![0.; 3]]);
+    let tiny = 2f64.powi(-61);
+    let rights = [0, 1].map(|notice| Right {
+        notice,
+        effective: notice + 1,
+        fee: 0.,
+    });
+    let c = cancellation(&[tiny, tiny, -0.125], &rights);
+    let policy =
+        MarketStoppingPolicy::train(&initial, &model, &c, ForwardScheme::Euler, 2, 1).unwrap();
+    let dual = policy.dual(3, 2, 2, 3).unwrap();
+    // The fitted incremental continuation ties the first reward in f64.
+    assert_eq!(dual.policy.exercise_probabilities, [1., 0.]);
+    assert_eq!(dual.policy.mark, dual.policy.physical);
+    assert_eq!(dual.policy.mark.mean, tiny);
+    assert_eq!(dual.upper.mean, 2. * tiny);
+    assert_eq!(dual.perfect_foresight, dual.upper);
+    assert_eq!(dual.gap.mean, tiny);
+}
+
+#[test]
+fn nested_cancellation_uses_inner_innovations_below_the_swap_mark_spacing() {
+    let t = [0., 0.5, 1., 1.5];
+    let tau = [0.5; 3];
+    let initial = MarketModelPath::new(&t, &tau, &[0.; 3], 1.).unwrap();
+    let tiny = 2f64.powi(-61);
+    let c = cancellation(
+        &[tiny, -0.125, 0.],
+        &[Right {
+            notice: 1,
+            effective: 1,
+            fee: 0.,
+        }],
+    );
+    for shock in [tiny, 2e-9] {
+        let model = schedule(
+            &t,
+            &t[1..3],
+            &tau,
+            &[3; 2],
+            &[vec![0., 0., 2. * shock], vec![0.; 3]],
+        );
+        let policy =
+            MarketStoppingPolicy::train(&initial, &model, &c, ForwardScheme::Euler, 2, 1).unwrap();
+        let dual = policy.dual(20, 5, 2, 3).unwrap();
+        // Under the terminal measure the final normal forward is driftless.
+        // The one-right upper reduces to each restart's conditional sample mean.
+        let sample = |seed, i| {
+            let floating = shock * ql_math::PhiloxRng::new(seed).normal4(i, 0)[0];
+            let penultimate_bond = 1. + floating;
+            (tiny + 0.125 * (penultimate_bond - 1.) - floating) / shock
+        };
+        let mut totals = [0.; 3];
+        for i in 0..20 {
+            let outer = sample(2, i);
+            let inner = (0..5).map(|j| sample(3, 5 * i + j)).sum::<f64>() / 5.;
+            totals[0] += outer;
+            totals[1] += inner;
+            totals[2] += inner - outer;
+        }
+        assert_eq!(dual.policy.physical.mean, tiny);
+        assert_eq!(dual.policy.physical.standard_error, 0.);
+        assert_eq!(dual.policy.mark, dual.perfect_foresight);
+        for (v, sum) in [dual.policy.mark, dual.upper, dual.gap]
+            .into_iter()
+            .zip(totals)
+        {
+            near(v.mean / shock, sum / 20., 1e-15);
+            assert!(v.standard_error > 0.);
+        }
+    }
+}

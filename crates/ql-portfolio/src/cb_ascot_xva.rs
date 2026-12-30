@@ -56,8 +56,8 @@ use ascot_core::{
     AscotBasis, PairMoments, annuity, hybrid_continuation, nonnegative, ordered_positive,
 };
 use credit_stress_compression::{
-    CreditThresholdHistory, compression_inputs, mean_rows, preserves_claim, row_statistics,
-    same_unit_responses, stress_status, stress_usage, valid_se,
+    CreditThresholdHistory, compression_inputs, preserves_claim, row_statistics,
+    same_unit_responses, stress_remaining, stress_status, valid_se,
 };
 use margin_and_incremental::{
     LedgerNode, LedgerRun, MARGIN_LANES, MarginCache, MarginCacheData, MarginDual, MarginNode,
@@ -138,16 +138,9 @@ pub mod __test_support {
         rank: usize,
         b: &QuoteBest,
     ) -> bool {
-        let inner = super::quote_novation::QuoteBest {
-            rank: b.rank,
-            indices: b.indices.clone(),
-            objective: b.objective,
-            compressed: b.compressed,
-            novated: b.novated,
-            fees: b.fees,
-            limits: b.limits.clone(),
-        };
-        super::quote_novation::quote_improves(objective, compressed, novated, rank, &inner)
+        use super::quote_novation::quote_order_key;
+        quote_order_key(objective, compressed, novated, rank)
+            < quote_order_key(b.objective, b.compressed, b.novated, b.rank)
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -592,11 +585,10 @@ pub mod __test_support {
             &self,
             start: usize,
             end: usize,
-            tau: CapitalCertifiedIntervalV15,
+            _tau: CapitalCertifiedIntervalV15,
         ) -> CapitalCertifiedIntervalV15 {
             let trade = &self.0.netting_sets[0].trades[0];
-            let mask = self.0.option_kind_mask(trade, start, end);
-            self.0.trade_delta_interval(trade, start, end, tau, mask)
+            self.0.hull(trade.input_offset + 1, start, end)
         }
     }
 }

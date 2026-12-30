@@ -493,3 +493,313 @@ fn overnight_sofr_zero_base_adjustment_front_stub_and_error_guards() {
         Err(OptionletStripper2Error::BelowMinimumPrice(1))
     ));
 }
+
+fn base_rows(rows: [[f64; 2]; 3]) -> ql_rates::StrippedOptionletSurface {
+    let date = Date::from_ymd(2023, 1, 1).unwrap();
+    ql_rates::StrippedOptionletSurface::new(
+        date,
+        DayCounter::Act365Fixed,
+        (1..=3).map(|i| date.add_days(365 * i)).collect(),
+        vec![-1., 3.],
+        rows.map(Vec::from).to_vec(),
+    )
+    .unwrap()
+}
+
+fn period(days: i32, forward: f64) -> ql_rates::DatedStripPeriod {
+    let fixing = Date::from_ymd(2023, 1, 1).unwrap().add_days(days);
+    ql_rates::DatedStripPeriod {
+        fixing,
+        payment: fixing.add_days(90),
+        expiry: f64::from(days) / 365.,
+        accrual: 0.25,
+        forward,
+        discount: 1.,
+    }
+}
+
+const MODES: [OptionletStripper2Mode; 2] = [
+    OptionletStripper2Mode::PiecewiseGroupSpread,
+    OptionletStripper2Mode::QuantLibKnotInsert,
+];
+
+#[test]
+fn off_grid_last_fixing_uses_both_supporting_rows() {
+    let base = base_rows([[0.01; 2]; 3]);
+    let b = AtmCapFloorBenchmark::new(vec![period(547, 1.)], 0.017).unwrap();
+    for mode in MODES {
+        let fit = OptionletStripper2::reconcile(
+            &base,
+            OptionletModel::Normal,
+            std::slice::from_ref(&b),
+            mode,
+            false,
+        )
+        .unwrap();
+        assert_eq!(fit.group_ranges()[0], 0..2, "{mode:?}");
+        assert!((fit.spreads_vol()[0] - 0.007).abs() < 2e-15);
+        for (i, d) in fit.dates().iter().enumerate() {
+            let v = fit.volatility(*d, 1., false).unwrap();
+            assert!(
+                (v - if i == 2 { 0.01 } else { 0.017 }).abs() < 1e-14,
+                "{mode:?} {d:?} {v}"
+            );
+        }
+        let pv = fit.reprice_cap(&b, 1., false).unwrap();
+        assert!((pv / fit.atm_cap_floor_prices()[0] - 1.).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn group_trials_shift_and_floor_the_actual_wing_knots() {
+    let base = base_rows([[0.01, 0.05]; 3]);
+    for target in [0.014, 0.001, 0.] {
+        let b = AtmCapFloorBenchmark::new(vec![period(365, 1.)], target).unwrap();
+        let fit = OptionletStripper2::reconcile(
+            &base,
+            OptionletModel::Normal,
+            std::slice::from_ref(&b),
+            MODES[0],
+            false,
+        )
+        .unwrap();
+        // When the lower wing hits zero, the midpoint vol is half the other wing.
+        assert!(
+            (fit.spreads_vol()[0] - (2. * target - 0.05)).abs() < 1e-14,
+            "{:?}",
+            fit.spreads_vol()
+        );
+        let row = fit.optionlet_volatilities(0).unwrap();
+        assert_eq!(row[0], 0.);
+        assert!((row[1] - 2. * target).abs() < 1e-14);
+        assert_eq!(fit.optionlet_volatilities(1), Some([0.01, 0.05].as_slice()));
+        let value = fit.reprice_cap(&b, 1., false).unwrap();
+        assert!((value - fit.atm_cap_floor_prices()[0]).abs() < 1e-15);
+    }
+}
+
+#[test]
+fn reconciliation_uses_time_value_independent_of_discount_and_intrinsic_scale() {
+    let base = base_rows([[0.; 2]; 3]);
+    for mode in MODES {
+        for (discount, target) in [(1e-210, 0.02), (1., 1e-20)] {
+            let mut ps = vec![period(365, 0.), period(730, 1.), period(1095, 2.)];
+            for p in &mut ps {
+                p.discount = discount;
+            }
+            let b = AtmCapFloorBenchmark::new(ps, target).unwrap();
+            let fit =
+                OptionletStripper2::reconcile(&base, OptionletModel::Normal, &[b], mode, false)
+                    .unwrap();
+            assert!(
+                (fit.spreads_vol()[0] / target - 1.).abs() < 2e-13,
+                "{mode:?} {target} {:?}",
+                fit.spreads_vol()
+            );
+        }
+    }
+}
+
+#[test]
+fn group_fit_preserves_last_payment_changes_beneath_the_prefix_rounding_unit() {
+    let base = base_rows([[0.; 2]; 3]);
+    let v = 0.01_f64;
+    let make = |weight, next| {
+        let mut p = period(365, 0.);
+        p.discount = weight;
+        [
+            AtmCapFloorBenchmark::new(vec![p], v).unwrap(),
+            AtmCapFloorBenchmark::new(vec![p, period(730, 0.)], next).unwrap(),
+        ]
+    };
+    let fit =
+        |quotes: &[_], model| OptionletStripper2::reconcile(&base, model, quotes, MODES[0], false);
+    for model in [
+        OptionletModel::Normal,
+        OptionletModel::ShiftedLognormal { shift: 1. },
+    ] {
+        for r in [v.next_up(), v.next_down()] {
+            let caps = make(1e15, r);
+            let fitted = fit(&caps, model).unwrap();
+            let rows = ql_rates::strip_dated_optionlets(model, &caps[1].periods, &[v, r], 0., true)
+                .unwrap();
+            for p in rows {
+                let value = fitted.volatility(p.period.fixing, 0., false).unwrap();
+                assert!((value / p.volatility - 1.).abs() < 5e-14);
+            }
+        }
+        assert!(matches!(
+            fit(&make(1e20, v.next_down()), model),
+            Err(OptionletStripper2Error::BelowMinimumPrice(1))
+        ));
+    }
+    // At ATM the normal premium is linear, with unbounded positive support.
+    let r = 0.01001;
+    let caps = make(1e15, r);
+    let normal = fit(&caps, OptionletModel::Normal).unwrap();
+    let expected = r + 1e15 * (r - v) / 2_f64.sqrt();
+    assert!((normal.spreads_vol()[1] / expected - 1.).abs() < 5e-14);
+    assert!(matches!(
+        fit(&caps, OptionletModel::ShiftedLognormal { shift: 1. }),
+        Err(OptionletStripper2Error::NoConvergence(1))
+    ));
+}
+
+#[test]
+fn atm_solver_recovers_underflowed_unit_quotes_and_checks_published_volatilities() {
+    let model = OptionletModel::Normal;
+    let base = base_rows([[0.; 2]; 3]);
+    let mut p = period(365, 1.);
+    p.discount = 1e300;
+    let v = f64::from_bits(1);
+    let cap = AtmCapFloorBenchmark::new(vec![p], v).unwrap();
+    let expected = (p.discount * v) * p.accrual / std::f64::consts::TAU.sqrt();
+    assert!((cap.target_price(model, 1.).unwrap() / expected - 1.).abs() < 1e-14);
+    let tail = AtmCapFloorBenchmark::new(vec![period(365, -60.), period(730, 60.)], 1.).unwrap();
+    for mode in MODES {
+        for b in [&cap, &tail] {
+            let fit =
+                OptionletStripper2::reconcile(&base, model, std::slice::from_ref(b), mode, false)
+                    .unwrap();
+            assert_eq!(fit.spreads_vol(), [b.atm_term_vol]);
+            let strike = b.atm_strike().unwrap();
+            assert_eq!(
+                fit.reprice_cap(b, strike, false).unwrap(),
+                fit.atm_cap_floor_prices()[0]
+            );
+        }
+    }
+    // On the extrapolated wing the rounded knots cannot resolve this target.
+    let base = base_rows([[0.2, 0.1]; 3]);
+    let cap = AtmCapFloorBenchmark::new(vec![period(365, 4.)], 1e-16).unwrap();
+    assert!(matches!(
+        OptionletStripper2::reconcile(&base, model, &[cap], MODES[0], true),
+        Err(OptionletStripper2Error::NoConvergence(0))
+    ));
+}
+
+#[test]
+fn independent_knot_inserts_keep_one_tick_distinct_quotes() {
+    let base = base_rows([[0.01; 2]; 3]);
+    let cap = |forward, q| AtmCapFloorBenchmark::new(vec![period(365, forward)], q).unwrap();
+    let insert = |quote| {
+        OptionletStripper2::reconcile(
+            &base,
+            OptionletModel::Normal,
+            &[cap(-1., quote)],
+            MODES[1],
+            false,
+        )
+    };
+    assert_eq!(
+        insert(0.01).unwrap().optionlet_strikes(0).unwrap(),
+        &[-1., 3.]
+    );
+    assert!(matches!(
+        insert(0.02),
+        Err(OptionletStripper2Error::ConflictingAtmStrike(0))
+    ));
+    let a = cap(1., 0.015);
+    let b = cap(1_f64.next_down(), 0.022);
+    for caps in [[a.clone(), b.clone()], [b, a.clone()]] {
+        let fit =
+            OptionletStripper2::reconcile(&base, OptionletModel::Normal, &caps, MODES[1], false)
+                .unwrap();
+        assert_eq!(
+            fit.optionlet_strikes(0).unwrap(),
+            &[-1., 1_f64.next_down(), 1., 3.]
+        );
+        for cap in &caps {
+            let v = fit
+                .volatility(cap.periods[0].fixing, cap.atm_strike().unwrap(), false)
+                .unwrap();
+            assert!((v - cap.atm_term_vol).abs() < 1e-14, "{v}");
+        }
+    }
+    assert!(matches!(
+        OptionletStripper2::reconcile(
+            &base,
+            OptionletModel::Normal,
+            &[a, cap(1., 0.022)],
+            MODES[1],
+            false
+        ),
+        Err(OptionletStripper2Error::ConflictingAtmStrike(1))
+    ));
+}
+
+#[test]
+fn mutated_benchmarks_are_revalidated_at_all_checked_boundaries() {
+    let base = base_rows([[0.01; 2]; 3]);
+    let good = AtmCapFloorBenchmark::new(vec![period(365, 1.)], 0.01).unwrap();
+    let fit = OptionletStripper2::reconcile(
+        &base,
+        OptionletModel::Normal,
+        std::slice::from_ref(&good),
+        MODES[0],
+        false,
+    )
+    .unwrap();
+    let p = period(730, 1.);
+    for invalid in [
+        ql_rates::DatedStripPeriod {
+            payment: p.fixing.add_days(-1),
+            ..p
+        },
+        ql_rates::DatedStripPeriod {
+            accrual: -1.,
+            discount: -1.,
+            ..p
+        },
+        ql_rates::DatedStripPeriod {
+            expiry: f64::INFINITY,
+            ..p
+        },
+        ql_rates::DatedStripPeriod { discount: 0., ..p },
+    ] {
+        let mut bad = good.clone();
+        bad.periods[0] = invalid;
+        for mode in MODES {
+            assert!(matches!(
+                OptionletStripper2::reconcile(
+                    &base,
+                    OptionletModel::Normal,
+                    &[good.clone(), bad.clone()],
+                    mode,
+                    false
+                ),
+                Err(OptionletStripper2Error::InvalidQuote(1))
+            ));
+        }
+        assert!(bad.atm_strike().is_err());
+        assert!(bad.target_price(OptionletModel::Normal, 1.).is_err());
+        assert!(fit.reprice_cap(&bad, 1., false).is_err());
+    }
+}
+
+#[test]
+fn nearly_cancelling_spreads_keep_the_nonzero_fitted_volatility() {
+    for mode in MODES {
+        for row in [[0.2; 2], [0.01, 0.2]] {
+            let base = base_rows([row; 3]);
+            for target in [1e-10, 1e-20, 1e-200] {
+                let b = AtmCapFloorBenchmark::new(vec![period(415, 1.)], target).unwrap();
+                let fit = OptionletStripper2::reconcile(
+                    &base,
+                    OptionletModel::Normal,
+                    std::slice::from_ref(&b),
+                    mode,
+                    false,
+                )
+                .unwrap();
+                let fitted = fit.volatility(b.periods[0].fixing, 1., false).unwrap();
+                assert!(
+                    (fitted / target - 1.).abs() < 1e-13,
+                    "{mode:?} target={target:e} got={fitted:e}"
+                );
+                let pv = fit.reprice_cap(&b, 1., false).unwrap();
+                assert!((pv / fit.atm_cap_floor_prices()[0] - 1.).abs() < 1e-13);
+            }
+        }
+    }
+}

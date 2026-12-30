@@ -325,44 +325,46 @@ fn registration_identity_is_asymmetric_and_five_percent_exact() {
     c.opening.lots[0].units = 3;
     c.opening.lots[1].units = 96;
     assert!(initialize_short_swing_v16(&c).is_err());
-    for t in &mut c.opening.history {
-        t.covered_at_registration = false;
+    for buy_first in [true, false] {
+        for buy_covered in [false, true] {
+            for sell_covered in [false, true] {
+                let (buy, sell) = if buy_first {
+                    (at(5, 1), at(6, 1))
+                } else {
+                    (at(6, 1), at(5, 1))
+                };
+                c.opening.history = vec![
+                    trade("buy", ShortSwingSideV16::Buy, buy, 1),
+                    trade("sell", ShortSwingSideV16::Sell, sell, 11),
+                ];
+                c.identities.retain(|x| x.subject != who("trader"));
+                for (t, covered) in c
+                    .opening
+                    .history
+                    .iter_mut()
+                    .zip([buy_covered, sell_covered])
+                {
+                    t.covered_at_registration = covered;
+                    c.identities.push(ShortSwingIdentityV16 {
+                        subject: who("trader"),
+                        issuer: a("issuer"),
+                        valid_from: t.registered_at.clone(),
+                        valid_through: t.registered_at.clone(),
+                        insider: covered,
+                        external_registered_shares: 0,
+                        source: "dated appointment".into(),
+                    });
+                }
+                let s = initialize_short_swing_v16(&c).unwrap();
+                let result = assess_short_swing_v16(&c, &s).unwrap();
+                assert_eq!(
+                    result.pairs.len(),
+                    usize::from(sell_covered),
+                    "buy first {buy_first}, buy covered {buy_covered}, sell covered {sell_covered}"
+                );
+            }
+        }
     }
-    c.identities.retain(|x| x.subject != who("trader"));
-    c.identities.push(ShortSwingIdentityV16 {
-        subject: who("trader"),
-        issuer: a("issuer"),
-        valid_from: at(4, 7),
-        valid_through: at(5, 31),
-        insider: false,
-        external_registered_shares: 0,
-        source: "before appointment".into(),
-    });
-    c.identities.push(ShortSwingIdentityV16 {
-        subject: who("trader"),
-        issuer: a("issuer"),
-        valid_from: at(6, 1),
-        valid_through: at(12, 31),
-        insider: true,
-        external_registered_shares: 0,
-        source: "appointment".into(),
-    });
-    c.opening.history[1].covered_at_registration = true;
-    assert_eq!(
-        assess_short_swing_v16(&c, &initialize_short_swing_v16(&c).unwrap())
-            .unwrap()
-            .pairs
-            .len(),
-        1
-    );
-    c.opening.history[0].side = ShortSwingSideV16::Sell;
-    c.opening.history[1].side = ShortSwingSideV16::Buy;
-    assert!(
-        assess_short_swing_v16(&c, &initialize_short_swing_v16(&c).unwrap())
-            .unwrap()
-            .pairs
-            .is_empty()
-    );
 }
 #[test]
 fn all_resolved_article6_classes_and_anti_abuse_are_explicit() {
@@ -921,6 +923,101 @@ fn reset(c: &W16K3aConfigV16, record: InstitutionalInstant) -> ShortSwingResetV1
         contractual_floor: q(20),
         authority_source: "public CB reset mandate".into(),
         voting_mandates: BTreeMap::new(),
+    }
+}
+#[test]
+fn pending_eb_titles_switch_voter_once_at_entitlement() {
+    for vested in [false, true] {
+        let mut c = fixture();
+        bond(&mut c, ShortSwingVarietyV16::ExchangeableBond);
+        c.securities[1].id = sec("eb");
+        c.opening.lots[3].id = "eb-title".into();
+        c.opening.lots[3].security = sec("eb");
+        bond(&mut c, ShortSwingVarietyV16::ConvertibleBond);
+        let mut record = at(7, if vested { 2 } else { 1 });
+        record.phase = 2;
+        c.resets.push(reset(&c, record.clone()));
+        let s = initialize_short_swing_v16(&c).unwrap();
+        let s = advance(
+            &c,
+            &s,
+            at(7, 1),
+            "trader",
+            ShortSwingActionV16::Convert {
+                account: acct("trader"),
+                series: sec("eb"),
+                units: 1,
+                delivery_id: "exchange".into(),
+            },
+        );
+        let s = advance(&c, &s, record, "trader", ShortSwingActionV16::Wait);
+        let votes = &s.snapshot().votes;
+        assert_eq!(votes.values().sum::<u64>(), 100);
+        let meeting = ShortSwingMeetingIdV16("meeting".into());
+        assert_eq!(
+            votes[&(meeting.clone(), a("trader"))],
+            if vested { 52 } else { 50 }
+        );
+        assert_eq!(votes[&(meeting, a("market"))], if vested { 47 } else { 49 });
+    }
+}
+#[test]
+fn pending_cb_issuance_changes_five_percent_threshold_at_entitlement() {
+    for vested in [false, true] {
+        let mut c = fixture();
+        bond(&mut c, ShortSwingVarietyV16::ConvertibleBond);
+        c.opening.lots[1].units = 46;
+        c.opening.lots[2].units = 4;
+        let mut register = at(7, if vested { 2 } else { 1 });
+        register.phase = 2;
+        c.offers.push(ShortSwingOfferV16 {
+            offer_id: "buy".into(),
+            decision_actor: a("shareholder"),
+            account: acct("shareholder"),
+            counterparty: acct("market"),
+            security: sec("stock"),
+            side: ShortSwingSideV16::Buy,
+            units: 1,
+            consideration_minor: q(10),
+            at: register.clone(),
+            register_at: register.clone(),
+            sale_from: register.date,
+            binding_counterparty_authority: "binding offer".into(),
+            same_variety_units_per_native: q(1),
+            frozen_share_equivalents_per_native: q(1),
+            comparison_fen_per_minor: q(1),
+            price_includes_accrual: false,
+        });
+        let s = initialize_short_swing_v16(&c).unwrap();
+        let s = advance(
+            &c,
+            &s,
+            at(7, 1),
+            "trader",
+            ShortSwingActionV16::Convert {
+                account: acct("trader"),
+                series: sec("bond"),
+                units: 1,
+                delivery_id: "conversion".into(),
+            },
+        );
+        let s = advance(
+            &c,
+            &s,
+            register,
+            "shareholder",
+            ShortSwingActionV16::Trade {
+                offer_id: "buy".into(),
+            },
+        );
+        let buyer = s
+            .snapshot()
+            .trades
+            .iter()
+            .find(|t| t.account == acct("shareholder"))
+            .unwrap();
+        // Five registered shares out of 100 or 102, well before delivery registration.
+        assert_eq!(buyer.covered_at_registration, !vested);
     }
 }
 #[test]

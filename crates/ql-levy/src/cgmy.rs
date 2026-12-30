@@ -1,4 +1,4 @@
-use crate::LevyModel;
+use crate::{LevyModel, time_changed_and_sato::Cx};
 use ql_ad::Real;
 use ql_instruments::OptionType;
 use ql_vol::{black_scholes_price, gamma_real};
@@ -54,8 +54,115 @@ impl<T: Real> CgmyProcess<T> {
         Ok(())
     }
 
-    fn gamma_neg_y(&self) -> T {
-        gamma_real(T::from_f64(2.0) - self.y) / (self.y * (self.y - 1.0))
+    pub(crate) fn center_drift(&self) -> bool {
+        self.m.val().max(self.g.val()) > 128.
+    }
+
+    // (x^p - a^p)/p, including both derivatives at p = 0.
+    fn power_difference(x: Cx<T>, a: T, p: T) -> Cx<T> {
+        Self::power_difference_shifted(x, x.sub(Cx::from_real(a)), a, p)
+    }
+
+    fn power_difference_shifted(x: Cx<T>, diff: Cx<T>, a: T, p: T) -> Cx<T> {
+        let log_ratio = if diff.abs_val() < a.val() * 0.5 {
+            let z = diff.scale(T::one() / a);
+            Cx::new(
+                (z.re * 2. + z.re * z.re + z.im * z.im).ln_1p() * 0.5,
+                (z.im / (T::one() + z.re)).atan(),
+            )
+        } else {
+            x.ln().sub(Cx::from_real(a.ln()))
+        };
+        let w = log_ratio.scale(p);
+        if w.abs_val() < 0.05 {
+            log_ratio.mul(w.neg().phi1()).scale(a.pow(p))
+        } else {
+            x.ln()
+                .scale(p)
+                .exp()
+                .sub(Cx::from_real(a.pow(p)))
+                .scale(T::one() / p)
+        }
+    }
+
+    fn mean_difference(&self, x: T, a: T) -> T {
+        Self::power_difference(Cx::from_real(x), a, self.y - 1.).re
+    }
+
+    fn centered_series(&self, u: Cx<T>) -> Cx<T> {
+        // The terms from n=2 have ratio (n-Y) u / (n+1).
+        let mut sum = Cx::one();
+        for n in (2..=18).rev() {
+            let ratio = (T::from_f64(n as f64) - self.y) / (n + 1) as f64;
+            sum = Cx::one().add(u.mul(sum).scale(ratio));
+        }
+        sum
+    }
+
+    // With d = Y-1, evaluate [(r-z)^Y - r^Y + Y A^d z]/(Y d).
+    // For r >= 1, A=r removes the mean. For r < 1 keep A=1 so a
+    // potentially huge negative log mean never enters the pricing exponent.
+    fn centered_leg(&self, r: T, z: Cx<T>) -> Cx<T> {
+        let d = self.y - 1.;
+        let anchor = r.max_val(T::one());
+        if z.abs_val() <= 0.05 * r.val() {
+            let u = Cx::new(z.re / r, z.im / r);
+            let centered = z.mul(u).mul(self.centered_series(u)).scale(r.pow(d) * 0.5);
+            return if r.val() < 1. {
+                centered.add(z.scale(self.mean_difference(anchor, r)))
+            } else {
+                centered
+            };
+        }
+        let x = Cx::from_real(r).sub(z);
+        let linear = z.scale(anchor.pow(d));
+        if self.y.val() < 0.75 {
+            Self::power_difference(x, r, self.y)
+                .add(linear)
+                .scale(T::one() / d)
+        } else {
+            let mut value = x.mul(Self::power_difference(x, anchor, d)).add(linear);
+            if r.val() < 1. {
+                value = value.sub(Cx::from_real(r * self.mean_difference(r, anchor)));
+            }
+            value.scale(T::one() / self.y)
+        }
+    }
+
+    fn exponent(&self, u: T, beta: T, centered: bool) -> (T, T) {
+        let z = Cx::new(beta, u);
+        let diffusion = crate::diffusion_exponent(self.sigma, z);
+        if self.gaussian_diffusion_vol().is_some() {
+            return (diffusion.re, diffusion.im);
+        }
+        // The raw jump powers exchange places under z -> M-G-z.
+        let w = if !centered
+            && (self.m.val() - self.g.val()).abs() <= self.g.val().min(self.m.val())
+            && (self.m.val() - self.g.val() - beta.val()).abs() < beta.val().abs()
+        {
+            Cx::new(self.m - self.g - beta, -u)
+        } else {
+            z
+        };
+        // At high frequencies a sublinear power can be much smaller than its
+        // linear correction. Combine the two raw powers first in that case.
+        let use_raw = self.y.val() < 0.75 && w.abs_val() > 0.05 * self.g.val().max(self.m.val());
+        let mut jumps = if use_raw {
+            let leg = |r, z| Self::power_difference(Cx::from_real(r).sub(z), r, self.y);
+            leg(self.m, w)
+                .add(leg(self.g, w.neg()))
+                .scale(T::one() / (self.y - 1.))
+        } else {
+            self.centered_leg(self.m, w)
+                .add(self.centered_leg(self.g, w.neg()))
+        };
+        if centered == use_raw {
+            let drift = self.mean_difference(self.g.max_val(T::one()), self.m);
+            jumps = jumps.add(w.scale(if centered { -drift } else { drift }));
+        }
+        let scale = self.c * gamma_real(T::from_f64(2.) - self.y);
+        let value = diffusion.add(jumps.scale(scale));
+        (value.re, value.im)
     }
 
     // C * integral_0^eps z^(p-1) exp(-a*z) dz, p=2-Y in (0,2).
@@ -104,32 +211,51 @@ impl<T: Real> CgmyProcess<T> {
             "CGMY small-jump integral did not converge",
         ))
     }
-
-    // (exp((Y-1) z)-1)/(Y-1), including its parameter derivatives at Y=1.
-    // Used only for |Y-1| < 1e-3; z is a real or complex logarithm.
-    fn expm1_over_y_minus_one(&self, re: T, im: T) -> (T, T) {
-        let delta = self.y - 1.0;
-        let (mut tr, mut ti) = (re, im);
-        let (mut sr, mut si) = (tr, ti);
-        for k in 2..=12 {
-            let next_re = (tr * re - ti * im) * delta / k as f64;
-            ti = (tr * im + ti * re) * delta / k as f64;
-            tr = next_re;
-            sr += tr;
-            si += ti;
-        }
-        (sr, si)
-    }
 }
+
 impl<T: Real> LevyModel<T> for CgmyProcess<T> {
+    fn centered_increment(&self, u: T, eta: T, a: T, b: T, step: T) -> Option<(T, T)> {
+        let z = Cx::new(eta, u);
+        let diffusion = crate::diffusion_exponent(self.sigma, z).scale(step * (a + b));
+        if self.gaussian_diffusion_vol().is_some() {
+            return Some((diffusion.re, diffusion.im));
+        }
+        let p = self.y - 1.;
+        // Average the centered derivative [(r-s*z)^p - r^p]/p over [a,b].
+        // Integrate backwards from b to preserve tiny moment margins.
+        let leg = |r, z: Cx<T>| {
+            let shift = z.scale(-b);
+            let x = Cx::from_real(r).add(shift);
+            let h = z.scale(step).div(x);
+            let slope = Self::power_difference_shifted(x, shift, r, p);
+            let correction = if h.abs_val() <= 0.05 {
+                h.mul(self.centered_series(h.neg())).scale(T::from_f64(0.5))
+            } else {
+                self.centered_leg(T::one(), h.neg()).div(h)
+            };
+            let xp = x.ln().scale(p).exp();
+            slope.add(xp.mul(correction))
+        };
+        let jumps = leg(self.g, z.neg())
+            .sub(leg(self.m, z))
+            .scale(self.c * gamma_real(T::from_f64(2.) - self.y));
+        let psi = z.scale(step).mul(jumps).add(diffusion);
+        Some((psi.re, psi.im))
+    }
+
     fn exponential_moment_is_finite(&self, beta: f64) -> Result<Option<bool>, &'static str> {
         self.validate_martingale_domain()?;
         Ok(Some(
-            beta.is_finite() && beta > -self.g.val() && beta < self.m.val(),
+            beta.is_finite()
+                && (self.gaussian_diffusion_vol().is_some()
+                    || beta > -self.g.val() && beta < self.m.val()),
         ))
     }
     fn gaussian_diffusion_vol(&self) -> Option<T> {
         (self.c.val() == 0.0 && !self.c.has_nonzero_derivative_lanes()).then_some(self.sigma)
+    }
+    fn conditional_component(&self) -> Option<crate::LevyComponent<T>> {
+        Some((*self).into())
     }
     fn martingale_compensator(&self) -> T {
         self.validate_martingale_domain()
@@ -140,60 +266,33 @@ impl<T: Real> LevyModel<T> for CgmyProcess<T> {
         self.char_exponent_shifted(u, T::zero())
     }
     fn char_exponent_shifted(&self, u: T, beta: T) -> (T, T) {
-        let mb = self.m - beta;
-        let gb = self.g + beta;
-        if (self.y.val() - 1.0).abs() < 1e-3 {
-            // The two sides' constant increments (-beta-iu) and (beta+iu)
-            // cancel. Divide their remaining powers by Y-1 before applying
-            // Gamma(2-Y)/Y, preserving this model's uncentered drift convention.
-            let increment = |re: T, im: T| {
-                let ratio = im / re;
-                let log_re = re.ln() + (T::one() + ratio * ratio).ln() * 0.5;
-                let (a, b) = self.expm1_over_y_minus_one(log_re, ratio.atan());
-                (re * a - im * b, re * b + im * a)
-            };
-            let (mr, mi) = increment(mb, -u);
-            let (gr, gi) = increment(gb, u);
-            let m0 = self.m * self.expm1_over_y_minus_one(self.m.ln(), T::zero()).0;
-            let g0 = self.g * self.expm1_over_y_minus_one(self.g.ln(), T::zero()).0;
-            let scale = self.c * gamma_real(T::from_f64(2.0) - self.y) / self.y;
-            return (
-                self.sigma * self.sigma * (beta * beta - u * u) * 0.5
-                    + scale * ((mr - m0) + (gr - g0)),
-                self.sigma * self.sigma * u * beta + scale * (mi + gi),
-            );
-        }
-        let gamma_neg_y = self.gamma_neg_y();
-        let m_pow_y = self.m.pow(self.y);
-        let g_pow_y = self.g.pow(self.y);
-        let mb_angle = (u / mb).atan();
-        let gb_angle = (u / gb).atan();
-        let rm = (mb * mb + u * u).sqrt();
-        let rg = (gb * gb + u * u).sqrt();
-        let am = (self.y * mb_angle).cos();
-        let sm = (self.y * mb_angle).sin();
-        let ag = (self.y * gb_angle).cos();
-        let sg = (self.y * gb_angle).sin();
-        let mm = rm.pow(self.y);
-        let gg = rg.pow(self.y);
-        let b2_u2 = beta * beta - u * u;
-        let re = self.sigma * self.sigma * b2_u2 * 0.5
-            + self.c * gamma_neg_y * (mm * am - m_pow_y + gg * ag - g_pow_y);
-        let im = self.sigma * self.sigma * u * beta + self.c * gamma_neg_y * (-mm * sm + gg * sg);
-        (re, im)
+        self.exponent(u, beta, false)
+    }
+    fn tilted_real_exponent(&self, u: T, beta: T) -> Option<T> {
+        let tilted = Self {
+            g: self.g + beta,
+            m: self.m - beta,
+            ..*self
+        };
+        Some(tilted.char_exponent(u).0)
+    }
+    fn centered_exponent(&self, u: T, beta: T) -> Option<(T, T)> {
+        self.center_drift().then(|| self.exponent(u, beta, true))
     }
     fn cumulants(&self, r: T, q: T, t: T) -> (T, T, T) {
+        self.validate_martingale_domain()
+            .expect("invalid CGMY martingale domain");
+        if let Some(sigma) = self.gaussian_diffusion_vol() {
+            return crate::BlackScholesLevy { sigma }.cumulants(r, q, t);
+        }
         let gy = gamma_real(T::from_f64(2.0) - self.y);
-        let om = self.martingale_compensator();
-        let delta = self.y - 1.0;
-        let mean_factor = if delta.val().abs() < 1e-3 {
-            self.expm1_over_y_minus_one(self.g.ln(), T::zero()).0
-                - self.expm1_over_y_minus_one(self.m.ln(), T::zero()).0
+        let stock = self.exponent(T::zero(), T::one(), true).0;
+        let residual_mean = if self.g.val() < 1. {
+            self.c * gy * self.mean_difference(self.g, T::one())
         } else {
-            (self.g.pow(delta) - self.m.pow(delta)) / delta
+            T::zero()
         };
-        let jump_mean = self.c * gy * mean_factor;
-        let c1 = (r - q + om + jump_mean) * t;
+        let c1 = (r - q - stock + residual_mean) * t;
         let c2 = (self.sigma * self.sigma
             + self.c * gy * (self.m.pow(self.y - 2.0) + self.g.pow(self.y - 2.0)))
             * t;

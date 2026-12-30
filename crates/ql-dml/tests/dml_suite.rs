@@ -18,6 +18,144 @@ fn pca_and_regression() {
 }
 
 #[test]
+fn polynomial_cash_units_do_not_overflow_the_intercept_sum() {
+    let states = [vec![-1.], vec![1.], vec![1.], vec![-1.]];
+    let slopes = vec![vec![0.]; 4];
+    for level in [1.0, 1e308] {
+        let fit = DiffPolynomialRegressor::fit(&states, &[level; 4], &slopes, 1, 1., 0.);
+        assert_eq!(fit.predict_value(&[0.0]), level);
+        assert_eq!(fit.predict_gradient(&[0.0]), [0.0]);
+    }
+}
+
+#[test]
+fn differential_regression_keeps_nonzero_slopes_at_payoff_roots() {
+    // At x = ±1 the two payoff observations alone cannot determine the curvature.
+    let x = [vec![-1.], vec![1.]];
+    for scale in [1., 1e-20, 1e-200, 1e200] {
+        let slopes = [vec![-2. * scale], vec![2. * scale]];
+        for offset in [-1., 0.] {
+            let y = [scale * (1. + offset); 2];
+            let fit = DiffPolynomialRegressor::fit(&x, &y, &slopes, 2, 1., 0.);
+            let point = [0.25];
+            let value = fit.predict_value(&point) / scale;
+            let derivative = fit.predict_gradient(&point)[0] / scale;
+            assert!((value - (0.0625 + offset)).abs() < 1e-12, "{value}");
+            assert!((derivative - 0.5).abs() < 1e-12, "{derivative}");
+        }
+    }
+}
+
+#[test]
+fn finite_linear_fit_survives_an_overflowing_state_offset() {
+    let m = f64::MAX;
+    let states = [vec![-m], vec![m], vec![m]];
+    let slopes = vec![vec![1. / m]; 3];
+    for weight in [0., 1.] {
+        let fit = DiffPolynomialRegressor::fit(&states, &[-1., 1., 1.], &slopes, 1, weight, 0.);
+        assert!((fit.predict_value(&[-m]) + 1.).abs() < 1e-14);
+        assert!((fit.predict_value(&[m]) - 1.).abs() < 1e-14);
+        assert!((fit.predict_gradient(&[0.])[0] * m - 1.).abs() < 1e-14);
+    }
+    let fit = GammaDiffPolynomialRegressor::fit(
+        &states,
+        &[-1., 1., 1.],
+        &slopes,
+        &vec![vec![vec![0.]]; 3],
+        &GammaDiffPolynomialConfig {
+            degree: 1,
+            ridge: 0.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (price, delta, _) = fit.predict_value_delta_gamma(&[-m]).unwrap();
+    assert!((price + 1.).abs() < 1e-14);
+    assert!((delta[0] * m - 1.).abs() < 1e-14);
+}
+
+#[test]
+fn differential_regression_keeps_minimum_norm_for_ordinary_redundant_features() {
+    let fit = DiffPolynomialRegressor::fit(
+        &[vec![-1.], vec![1.]],
+        &[1., 1.],
+        &[vec![-0.5], vec![0.5]],
+        4,
+        1.,
+        0.,
+    );
+    // c0 + c2 + c4 = 1 and 2*c2 + 4*c4 = 0.5. Orthogonality to
+    // the null vector (1, -2, 1) fixes the minimum-norm coefficients.
+    for (coefficient, expected) in
+        fit.coefficients
+            .iter()
+            .zip([17. / 24., 0., 1. / 3., 0., -1. / 24.])
+    {
+        assert!((coefficient - expected).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn differential_regression_normalizes_before_the_slope_product_overflows() {
+    // At ±x the standardized linear coefficient is (y + a² x g)/(1 + a²),
+    // where a = sqrt(weight) y / (x g). Each target slope is representable.
+    for (x, y, g, weight, expected) in [
+        (1e200, 1e200, 1e150, 1., 1.),
+        (1e200, 1e200, 1e150, 1e150, 2.),
+        (1e-200, 1e-200, 1e-150, 1e-300, 0.5),
+        (1e200, 1., 1e150, 1., 1e-200),
+    ] {
+        let fit = DiffPolynomialRegressor::fit(
+            &[vec![-x], vec![x]],
+            &[-y, y],
+            &[vec![g], vec![g]],
+            1,
+            weight,
+            0.,
+        );
+        assert!((fit.predict_value(&[x]) / (x * expected) - 1.).abs() < 1e-13);
+        assert!((fit.predict_gradient(&[0.])[0] / expected - 1.).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn differential_regression_keeps_intercept_when_slopes_are_small() {
+    let x = [vec![-1.], vec![1.]];
+    for slope in [1e-200, 1e-150, 1e-30] {
+        let diffs = [vec![slope], vec![slope]];
+        let fit = DiffPolynomialRegressor::fit(&x, &[1., 1.], &diffs, 1, 1., 0.);
+        assert!((fit.predict_value(&[0.]) - 1.).abs() < 1e-14);
+        assert!((fit.predict_gradient(&[0.])[0] / slope - 1.).abs() < 1e-14);
+    }
+}
+
+#[test]
+#[should_panic(expected = "polynomial design too large")]
+fn differential_regression_rejects_impossible_degrees_before_enumeration() {
+    DiffPolynomialRegressor::fit(&[vec![1.]], &[1.], &[vec![0.]], usize::MAX, 1., 0.);
+}
+
+#[test]
+fn total_degree_design_preserves_coordinate_order_and_handles_wide_constant_data() {
+    let expected = vec![
+        vec![0, 0],
+        vec![0, 1],
+        vec![0, 2],
+        vec![1, 0],
+        vec![1, 1],
+        vec![2, 0],
+    ];
+    let model = DiffPolynomialRegressor::fit(&[vec![1., 2.]], &[1.], &[vec![0., 0.]], 2, 0., 1e-8);
+    assert_eq!(model.exponents, expected);
+    let wide = [vec![0.; 50_000]];
+    let model = DiffPolynomialRegressor::fit(&wide, &[2.], &wide, 0, 0., 0.);
+    assert_eq!(model.exponents, [vec![0; 50_000]]);
+    assert_eq!(model.predict_value(&wide[0]), 2.);
+    assert!(ql_math::total_degree_multi_indices(&[true; 2], usize::MAX).is_none());
+    assert!(ql_math::total_degree_multi_indices(&[true; 128], 32).is_none());
+}
+
+#[test]
 fn pca_covariance_is_translation_invariant_even_between_adjacent_floats() {
     let fit = |x: f64, center| try_fit_pca(&[vec![x], vec![x + 2.]], center).unwrap();
     assert_eq!(fit(1e16, true).eigenvalues, fit(0., true).eigenvalues);
@@ -36,6 +174,18 @@ fn pca_mean_retains_small_offsets_between_opposite_observations() {
             assert!((pca.eigenvalues[0] / (large * large) - 2. / 3.).abs() < 1e-14);
             rows.rotate_left(1);
         }
+    }
+}
+
+#[test]
+fn pca_retains_independent_tail_variance_across_cash_units() {
+    let (a, b) = (1e154, 1e-150);
+    let rows = [vec![a, b], vec![a, -b], vec![-a, b], vec![-a, -b]];
+    for center in [true, false] {
+        let pca = try_fit_pca(&rows, center).unwrap();
+        assert_eq!(pca.eigenvalues, [a * a, b * b]);
+        assert_eq!(pca.truncation_error_bound(1), b * b);
+        assert_eq!(pca.project_vector(&rows[0], 1), [a, 0.0]);
     }
 }
 
@@ -104,6 +254,141 @@ fn differential_pca_finds_spread_risk_axis() {
         .abs();
     assert!(common_alignment > 0.999);
     assert!(spread_alignment > 0.999);
+}
+
+#[test]
+fn differential_pca_prices_jointly_on_correlated_retained_features() {
+    let gradients = vec![vec![3., 0., 0.], vec![0., 2., 0.], vec![0., 0., 1.]];
+    let mut spec = HugeSavineDifferentialPcaSpec {
+        state_samples: vec![vec![1., 1., 0.], vec![0., 1., 0.], vec![0., 0., 2.]],
+        payoff_samples: vec![1., 0., 0.],
+        aad_gradient_samples: gradients.clone(),
+        twin_fd_gradient_samples: gradients,
+        retained_rank: 2,
+        ridge_regularization: 0.,
+    };
+    let fit = |s: &HugeSavineDifferentialPcaSpec| {
+        try_evaluate_huge_savine_differential_pca_and_twin_dml(s).unwrap()
+    };
+    // The projected payoff is the first coordinate, even with correlated states.
+    assert!(fit(&spec).diff_pca_projected_pricing_rmse < 1e-14);
+    // Ridge shifts the normal equations to [[2, 1], [1, 3]] beta = [1, 1].
+    spec.ridge_regularization = 1. / 3.;
+    let expected = ((0.4_f64.powi(2) + 0.2_f64.powi(2)) / 3.).sqrt();
+    assert!((fit(&spec).diff_pca_projected_pricing_rmse - expected).abs() < 1e-14);
+    spec.retained_rank = 3;
+    let report = fit(&spec);
+    assert!(
+        (report.diff_pca_projected_pricing_rmse - report.standard_pca_projected_pricing_rmse).abs()
+            < 1e-14
+    );
+}
+
+#[test]
+fn differential_projected_ridge_matches_closed_form_jets() {
+    use ql_ad::{Dual2, Real};
+    let c = Dual2::<1>::from_f64;
+    let gradients = vec![
+        vec![c(3.), c(0.), c(0.)],
+        vec![c(0.), c(2.), c(0.)],
+        vec![c(0.), c(0.), c(1.)],
+    ];
+    let ridge = Dual2::variable(1. / 3., 0);
+    let spec = HugeSavineDifferentialPcaSpec {
+        state_samples: vec![
+            vec![c(1.), c(1.), c(0.)],
+            vec![c(0.), c(1.), c(0.)],
+            vec![c(0.), c(0.), c(2.)],
+        ],
+        payoff_samples: vec![c(1.), c(0.), c(0.)],
+        aad_gradient_samples: gradients.clone(),
+        twin_fd_gradient_samples: gradients,
+        retained_rank: 2,
+        ridge_regularization: ridge,
+    };
+    let report = try_evaluate_huge_savine_differential_pca_and_twin_dml(&spec).unwrap();
+    let t = ridge * 3.;
+    let det = (t + 1.) * (t + 2.) - 1.;
+    let expected = t * (((t + 1.) * (t + 1.) + 1.) / 3.).sqrt() / det;
+    let diff = report.diff_pca_projected_pricing_rmse - expected;
+    assert!(diff.val.abs() < 1e-14);
+    assert!(diff.d1[0].abs() < 1e-14);
+    assert!(diff.d2[0][0].abs() < 1e-13);
+}
+
+#[test]
+fn differential_projection_preserves_small_scales_and_rank_deficient_fits() {
+    for scale in [1.0, 1e-10] {
+        let gradients = vec![vec![2. * scale, 0.], vec![0., scale]];
+        let spec = HugeSavineDifferentialPcaSpec {
+            state_samples: vec![vec![scale, scale], vec![2. * scale, 2. * scale]],
+            payoff_samples: vec![1., 2.],
+            aad_gradient_samples: gradients.clone(),
+            twin_fd_gradient_samples: gradients,
+            retained_rank: 2,
+            ridge_regularization: 0.,
+        };
+        let fit = try_evaluate_huge_savine_differential_pca_and_twin_dml(&spec).unwrap();
+        assert!(fit.diff_pca_projected_pricing_rmse < 1e-14);
+        assert!(fit.standard_pca_projected_pricing_rmse < 1e-14);
+        assert_eq!(fit.diff_pca_explained_relevance_ratio, 1.);
+    }
+}
+
+#[test]
+fn differential_pca_gain_is_independent_of_pricing_units() {
+    for scale in [1., 1e-14, 1e-150] {
+        let gradients = vec![vec![-2. * scale], vec![2. * scale]];
+        let spec = HugeSavineDifferentialPcaSpec {
+            state_samples: vec![vec![-1.], vec![1.]],
+            payoff_samples: vec![scale; 2],
+            aad_gradient_samples: gradients.clone(),
+            twin_fd_gradient_samples: gradients,
+            retained_rank: 1,
+            ridge_regularization: 0.,
+        };
+        let fit = try_evaluate_huge_savine_differential_pca_and_twin_dml(&spec).unwrap();
+        assert_eq!(fit.relevance_compression_gain_ratio, 1.);
+    }
+}
+
+#[test]
+fn subnormal_squared_projection_errors_preserve_rmse_and_its_jets() {
+    use ql_ad::{Dual2, Real};
+    let c = Dual2::<1>::from_f64;
+    for level in [1e-160, 1e-200, 1e-300] {
+        let x = Dual2::variable(level, 0);
+        let gradients = vec![vec![c(-2.)], vec![c(2.)]];
+        let mut spec = HugeSavineDifferentialPcaSpec {
+            state_samples: vec![vec![c(-1.)], vec![c(1.)]],
+            payoff_samples: vec![x, x],
+            aad_gradient_samples: gradients.clone(),
+            twin_fd_gradient_samples: gradients,
+            retained_rank: 1,
+            ridge_regularization: c(0.),
+        };
+        let fit = try_evaluate_huge_savine_differential_pca_and_twin_dml(&spec).unwrap();
+        assert_eq!(
+            fit.diff_pca_projected_pricing_rmse.into_parts(),
+            x.into_parts()
+        );
+        assert_eq!(
+            fit.standard_pca_projected_pricing_rmse.into_parts(),
+            x.into_parts()
+        );
+        assert_eq!(
+            fit.relevance_compression_gain_ratio.into_parts(),
+            c(1.).into_parts()
+        );
+        // With no retained direction the norm is sqrt(level² + (x−level)²).
+        spec.retained_rank = 0;
+        spec.payoff_samples[1] = c(2. * level) - x;
+        let fit = try_evaluate_huge_savine_differential_pca_and_twin_dml(&spec).unwrap();
+        let rms = fit.diff_pca_projected_pricing_rmse;
+        assert_eq!(rms.val, level);
+        assert_eq!(rms.d1[0], 0.);
+        assert!((rms.d2[0][0] * level - 1.).abs() < 1e-14);
+    }
 }
 
 #[test]
@@ -248,6 +533,85 @@ fn basket_corr_price_and_risk_scale_with_currency() {
 }
 
 #[test]
+fn smoothed_basket_keeps_deep_out_of_the_money_cash_and_delta() {
+    for unit in [1., 1e-170, 1e170] {
+        let eps = 1e-8;
+        let r = price_correlated_basket_call_aad_typed(
+            &[100. * unit],
+            &[0.],
+            &[1.],
+            &[vec![1.]],
+            0.,
+            1.,
+            200. * unit,
+            3,
+            2,
+            eps * unit,
+            9,
+        )
+        .unwrap();
+        let root = 100_f64.hypot(eps);
+        let price = 0.5 * eps * (eps / (root + 100.));
+        assert!((r.price / unit / price - 1.).abs() < 1e-14);
+        assert!((r.spot_deltas[0] / (price / root) - 1.).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn large_basket_preserves_binned_correlation_greeks_and_sampling_error() {
+    let run = |unit| {
+        price_correlated_basket_call_aad_typed(
+            &[unit; 2],
+            &[0.2; 2],
+            &[0.5; 2],
+            &[vec![1., 0.25], vec![0.25, 1.]],
+            0.,
+            1.,
+            unit,
+            1000,
+            3,
+            1e-8 * unit,
+            9,
+        )
+        .unwrap()
+    };
+    let base = run(1.);
+    let unit = 1e307;
+    let r = run(unit);
+    for (a, b) in [
+        (r.price / unit, base.price),
+        (r.spot_deltas[0], base.spot_deltas[0]),
+        (
+            r.corr_sensitivities[0][1] / unit,
+            base.corr_sensitivities[0][1],
+        ),
+        (r.corr_stderr[0][1] / unit, base.corr_stderr[0][1]),
+    ] {
+        assert!((a / b - 1.).abs() < 1e-12, "{a} vs {b}");
+    }
+}
+
+#[test]
+fn mixed_scale_basket_delta_does_not_divide_by_a_rounded_spot() {
+    let r = price_correlated_basket_call_aad_typed(
+        &[1e308, 1e-200],
+        &[0.; 2],
+        &[0.5; 2],
+        &[vec![1., 0.], vec![0., 1.]],
+        0.,
+        1.,
+        0.,
+        4,
+        2,
+        0.,
+        7,
+    )
+    .unwrap();
+    assert_eq!(r.price, 5e307);
+    assert_eq!(r.spot_deltas, [0.5; 2]);
+}
+
+#[test]
 fn kernel_ridge_full_report_and_ad_characterization() {
     use ql_ad::{Dual2, Real, TapeScope};
     fn fields<T: Real>(r: HastieKernelRidgeLoocvReport<T>) -> Vec<T> {
@@ -349,6 +713,73 @@ fn kernel_ridge_full_report_and_ad_characterization() {
             assert!(fields(r).iter().all(|v| v.is_nan()));
         }
     }
+}
+
+#[test]
+fn cholesky_directional_derivatives_keep_the_output_scale() {
+    use ql_ad::{Dual, Dual2};
+
+    for (value, seed) in [(1e-300, 1e100), (1e300, 1e-100)] {
+        let x = Dual {
+            val: value,
+            d: [seed],
+        };
+        let l = cholesky_lower_generic_typed(&[vec![x]]).unwrap()[0][0];
+        let expected = seed / (2.0 * value.sqrt());
+        assert!((l.d[0] / expected - 1.0).abs() <= 2.0 * f64::EPSILON);
+    }
+    for (root, seed) in [(1e-150_f64, 1e-120_f64), (1e150, 1e120)] {
+        let x = Dual2 {
+            val: root * root,
+            d1: [seed],
+            d2: [[0.0]],
+        };
+        let l = cholesky_lower_generic_typed(&[vec![x]]).unwrap()[0][0];
+        let expected = -0.25 * (seed / root).powi(2) / root;
+        assert!((l.d2[0][0] / expected - 1.0).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn cholesky_rejects_exactly_dependent_pairs_despite_pivot_roundoff() {
+    let c = [vec![2.0, 4.0], vec![4.0, 8.0]];
+    assert!(cholesky_lower_generic_typed(&c).is_err());
+    let corr = [
+        vec![1.0, 0.6, 0.6],
+        vec![0.6, 1.0, 1.0],
+        vec![0.6, 1.0, 1.0],
+    ];
+    assert!(cholesky_lower_typed(&corr).is_err());
+    assert!(cholesky_lower_generic_typed(&corr).is_err());
+}
+
+#[test]
+fn cholesky_cega_contracts_a_noncommuting_symmetric_direction_once() {
+    use nalgebra::Matrix3;
+    let l = Matrix3::<f64>::new(1., 0., 0., 0.6, 0.8, 0., -0.36, 0.48, 0.8);
+    let c = l * l.transpose();
+    let h = Matrix3::new(0., -0.32, 0.42, -0.32, 0., -0.17, 0.42, -0.17, 0.);
+    assert!((c * h - h * c).norm() > 0.1);
+    let seed = Matrix3::new(0.7, 0., 0., -0.4, 0.9, 0., 0.5, 0.2, -1.3);
+    let rows = |x: &Matrix3<f64>| {
+        x.row_iter()
+            .map(|r| r.iter().copied().collect())
+            .collect::<Vec<_>>()
+    };
+    let adj = cholesky_corr_cega_adjoint_typed(&rows(&c), &rows(&seed)).unwrap();
+    // dL = L Φ(L⁻¹ H L⁻ᵀ), with Φ the lower triangle and half the diagonal.
+    let inv = l.try_inverse().unwrap();
+    let mut phi = (inv * h * inv.transpose()).lower_triangle();
+    let mut contracted = 0.0;
+    for i in 0..3 {
+        phi[(i, i)] *= 0.5;
+        assert_eq!(adj[i][i], 0.0);
+        for j in 0..i {
+            assert_eq!(adj[i][j], adj[j][i]);
+            contracted += adj[i][j] * h[(i, j)];
+        }
+    }
+    assert!((contracted - seed.dot(&(l * phi))).abs() < 1e-14);
 }
 
 #[test]
@@ -482,51 +913,70 @@ fn iv_2sls_preserves_negative_instrument_covariance_and_ad_derivatives() {
 }
 
 #[test]
-fn harq_jump_day_and_abm_r2_noise_floor_regressions() {
-    let harq = evaluate_corsi_bollerslev_patton_quaedvlieg_harq_volatility(
-        &CorsiBollerslevPattonQuaedvliegHarqSpec {
-            intercept_beta0: 1.8e-5,
-            daily_persistence_beta_d: 0.42,
-            weekly_persistence_beta_w: 0.34,
-            monthly_persistence_beta_m: 0.20,
-            quarticity_attenuation_beta_q: -0.25,
-            daily_realized_variance_rv_d: 0.0012,
-            weekly_realized_variance_rv_w: 1.8e-4,
-            monthly_realized_variance_rv_m: 1.5e-4,
-            realized_quarticity_excess_rq: 2.5,
-        },
-    );
-    assert!(harq.harq_attenuated_rv_forecast >= 1e-8);
-    assert!(harq.annualized_harq_volatility_forecast.is_finite());
-    assert!(harq.annualized_harq_volatility_forecast > 0.0);
+fn harq_and_abm_report_signed_estimates_and_identifiable_statistics() {
+    let harq = |rq| {
+        evaluate_corsi_bollerslev_patton_quaedvlieg_harq_volatility(
+            &CorsiBollerslevPattonQuaedvliegHarqSpec {
+                intercept_beta0: 1.8e-5,
+                daily_persistence_beta_d: 0.42,
+                weekly_persistence_beta_w: 0.34,
+                monthly_persistence_beta_m: 0.20,
+                quarticity_attenuation_beta_q: -0.25,
+                daily_realized_variance_rv_d: 0.0012,
+                weekly_realized_variance_rv_w: 1.8e-4,
+                monthly_realized_variance_rv_m: 1.5e-4,
+                realized_quarticity_excess_rq: rq,
+            },
+        )
+    };
+    let negative = harq(2.5);
+    assert!((negative.harq_attenuated_rv_forecast + 0.0001368).abs() < 1e-18);
+    assert!(negative.annualized_harq_volatility_forecast.is_nan());
+    let positive = harq(-0.2);
+    assert!((positive.harq_attenuated_rv_forecast - 0.0006732).abs() < 1e-18);
     assert!(
-        (harq.annualized_harq_volatility_forecast.powi(2)
-            - 252.0 * harq.harq_attenuated_rv_forecast)
-            .abs()
-            < 1e-14
+        (positive.annualized_harq_volatility_forecast.powi(2) - 252. * 0.0006732).abs() < 1e-14
     );
 
     for delta in [0.0125, 0.02] {
-        let abm = evaluate_andersen_bollerslev_meddahi_rv_forecast_error_correction(
-            &AndersenBollerslevMeddahiRvForecastConfig {
-                raw_mincer_zarnowitz_r_squared: 0.35,
-                realized_variance_sample_variance: 0.00012,
-                mean_integrated_quarticity: 0.0048,
-                sampling_interval_delta: delta,
-                mincer_zarnowitz_slope: 1.0,
-            },
+        let abm = |variance| {
+            evaluate_andersen_bollerslev_meddahi_rv_forecast_error_correction(
+                &AndersenBollerslevMeddahiRvForecastConfig {
+                    raw_mincer_zarnowitz_r_squared: 0.35,
+                    realized_variance_sample_variance: variance,
+                    mean_integrated_quarticity: 0.0048,
+                    sampling_interval_delta: delta,
+                    mincer_zarnowitz_slope: 0.7,
+                },
+            )
+        };
+        let invalid = abm(0.00012);
+        assert_eq!(
+            invalid.latent_integrated_variance_dispersion,
+            0.00012 - 2. * delta * 0.0048
         );
-        assert!(abm.latent_integrated_variance_dispersion > 0.0);
-        assert!(abm.attenuation_multiplier.is_finite() && abm.attenuation_multiplier > 0.0);
+        assert!(invalid.attenuation_multiplier.is_nan());
+        assert!(invalid.corrected_latent_iv_r_squared.is_nan());
         assert!(
-            abm.corrected_latent_iv_r_squared.is_finite()
-                && abm.corrected_latent_iv_r_squared > 0.0
-        );
-        assert!(
-            abm.sampling_frequency_raw_r_squared
+            invalid
+                .sampling_frequency_raw_r_squared
                 .iter()
-                .all(|x| x.is_finite() && *x > 0.0)
+                .all(|x| x.is_nan())
         );
+
+        let r = abm(0.00042);
+        let signal = 0.00042 - 2. * delta * 0.0048;
+        let corrected = 0.35 * 0.00042 / signal;
+        assert!((r.attenuation_multiplier - 0.00042 / signal).abs() < 1e-15);
+        assert!((r.corrected_latent_iv_r_squared - corrected).abs() < 1e-15);
+        assert!((r.forecast_efficiency_gap - (1. - corrected)).abs() < 1e-15);
+        for (raw, m) in r
+            .sampling_frequency_raw_r_squared
+            .iter()
+            .zip([390., 78., 26., 13.])
+        {
+            assert!((*raw - corrected * signal / (signal + 0.0096 / m)).abs() < 1e-15);
+        }
     }
 }
 

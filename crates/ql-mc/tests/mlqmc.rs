@@ -1005,6 +1005,716 @@ fn reiner_rubinstein_1d_and_two_asset_continuous_barrier_parity() {
 }
 
 #[test]
+fn smooth_qe_blend_preserves_the_conditional_stock_martingale() {
+    let v = 0.16_f64;
+    // At v = theta, kappa = dt = 1 this gives psi = 1.5 and equal branch weights.
+    let sigma = (3. * v / (1. - (-2.0_f64).exp())).sqrt();
+    let split = ql_math::inv_norm_cdf_f64(0.2); // exponential branch atom
+    for rule in [
+        HestonIntegratedVarRule::ExactMeanSimpson,
+        HestonIntegratedVarRule::Trapezoidal,
+    ] {
+        for rho in [-0.9, 0.7] {
+            let step =
+                |z| try_evaluate_smooth_qe_step_real(v, z, 1., 1., v, sigma, rho, rule).unwrap();
+            assert!((step(0.).blend_weight - 0.5).abs() < 1e-14);
+            let integrand = |z| step(z).excess_log_return.exp() * ql_math::norm_pdf(z);
+            let integral =
+                |a, b| ql_math::gauss_kronrod_integrate(integrand, a, b, 1e-12, 4096).unwrap();
+            let factor = integral(-12., split) + integral(split, 16.);
+            assert!(
+                (factor - 1.).abs() < 2e-11,
+                "{rule:?} rho={rho} factor={factor}"
+            );
+
+            let c = Dual2::<1>::from_value;
+            let jet = try_evaluate_smooth_qe_step_real(
+                c(v),
+                c(0.35),
+                c(1.),
+                c(1.),
+                c(v),
+                Dual2::variable(sigma, 0),
+                c(rho),
+                rule,
+            )
+            .unwrap()
+            .excess_log_return;
+            let f = |sig| {
+                try_evaluate_smooth_qe_step_real(v, 0.35, 1., 1., v, sig, rho, rule)
+                    .unwrap()
+                    .excess_log_return
+            };
+            let h = 1e-5;
+            let (up, down) = (f(sigma + h), f(sigma - h));
+            assert!((jet.d1[0] - (up - down) / (2. * h)).abs() < 1e-6);
+            assert!((jet.d2[0][0] - (up + down - 2. * f(sigma)) / (h * h)).abs() < 1e-4);
+        }
+    }
+}
+
+fn single_step_allocation() -> MlqmcFixedAllocation {
+    MlqmcFixedAllocation {
+        log2_points_per_level: vec![4],
+        replicates: 2,
+        seed: 1,
+        sobol_family: SobolFamily::JoeKuoD6,
+        direction_seed: 1,
+        scramble_mode: MlqmcScrambleMode::OwenDigitalNet,
+    }
+}
+
+fn narrow_pair<T: Real>(spot: T, vol: T, rho: f64, rate: f64) -> GbmLocalVolMlqmcSpec<T> {
+    let c = T::from_f64;
+    GbmLocalVolMlqmcSpec {
+        spots: vec![spot; 2],
+        vols: vec![vol; 2],
+        dividends: vec![c(0.); 2],
+        weights: vec![c(0.5); 2],
+        corr: vec![c(1.), c(rho), c(rho), c(1.)],
+        rate: c(rate),
+        maturity: c(1.),
+        base_steps: 1,
+        scheme: MlqmcGbmScheme::AntitheticLogMilstein,
+        local_vol: MlqmcLocalVol::Constant,
+        pre_integrate: true,
+    }
+}
+
+#[test]
+fn narrow_preintegrated_basket_preserves_both_sides_and_joint_spot_risk() {
+    let alloc = single_step_allocation();
+    let c = Dual2::<1>::from_value;
+    for (s, k, vol, rho, carry) in [
+        (100., 100., 1e-18, 0., 0.),
+        (1e6, 1e6, 1e-16, 0.5, 6e-17),
+        (100., 100_f64.next_up(), 1e-15, -0.5, -1e-16),
+    ] {
+        let spec = narrow_pair(s, vol, rho, carry);
+        let ad = narrow_pair(Dual2::variable(s, 0), c(vol), rho, carry);
+        // Equal names leave the average normal entirely in the integrated
+        // direction at first order. Its width is sigma sqrt((1+rho)/2).
+        let width = vol * ((1. + rho) * 0.5).sqrt();
+        let gap = carry + (s - k) / s;
+        for sign in [1., -1.] {
+            let (payoff, payoff_ad) = if sign > 0. {
+                (
+                    MlqmcPayoff::BasketCall { strike: k },
+                    MlqmcPayoff::BasketCall { strike: c(k) },
+                )
+            } else {
+                (
+                    MlqmcPayoff::BasketPut { strike: k },
+                    MlqmcPayoff::BasketPut { strike: c(k) },
+                )
+            };
+            let z = sign * gap / width;
+            let density = z.norm_pdf();
+            let probability = z.norm_cdf();
+            let price = s * width * (density + z * probability);
+            let x = try_price_gbm_mlqmc_real(&ad, &payoff_ad, &alloc).unwrap();
+            let g = try_price_and_greeks_gbm_mlqmc_simd_aad(&spec, &payoff, &alloc).unwrap();
+            for value in [x.val, g.price] {
+                assert!((value / price - 1.).abs() < 1e-12, "{value} vs {price}");
+            }
+            assert!((x.d1[0] - sign * probability).abs() < 1e-12);
+            assert!((x.d2[0][0] * width * s - density).abs() < 1e-12);
+            assert!((g.deltas.iter().sum::<f64>() - x.d1[0]).abs() < 1e-12);
+            assert!((g.vegas.iter().sum::<f64>() * vol / (s * width) - density).abs() < 1e-12);
+        }
+        let p = MlqmcPayoff::BasketDigitalCall {
+            strike: k,
+            payout: 1.,
+        };
+        let digital = try_price_and_greeks_gbm_mlqmc_simd_aad(&spec, &p, &alloc).unwrap();
+        assert!((digital.price - (gap / width).norm_cdf()).abs() < 1e-12);
+        // With one step, a trapezoid at strike S has half the basket payoff.
+        let asian = MlqmcPayoff::ArithmeticAsianPut { strike: s };
+        let value = try_price_gbm_mlqmc_real(&spec, &asian, &alloc).unwrap();
+        let z = -carry / width;
+        let expected = 0.5 * s * width * (z.norm_pdf() + z * z.norm_cdf());
+        assert!((value / expected - 1.).abs() < 1e-12);
+    }
+}
+
+fn projected_sample_average(
+    alloc: &MlqmcFixedAllocation,
+    d: usize,
+    f: impl Fn(&[f64]) -> f64,
+) -> f64 {
+    let mut total = 0.;
+    let n = 1 << alloc.log2_points_per_level[0];
+    let mut z = vec![0.; d];
+    for r in 0..alloc.replicates {
+        let seed = derive_mlqmc_scramble_seed(alloc.seed, 0, r);
+        let stream = ql_mc::HierarchicalSobolStream::try_new(
+            d,
+            alloc.sobol_family,
+            alloc.direction_seed,
+            seed,
+            alloc.scramble_mode,
+        )
+        .unwrap();
+        for i in 0..n {
+            stream.normal_point_at(i, &mut z).unwrap();
+            total += f(&z);
+        }
+    }
+    total / (f64::from(n) * alloc.replicates as f64)
+}
+
+#[test]
+fn narrow_worst_of_digitals_condition_on_the_difference_of_two_independent_normals() {
+    let alloc = single_step_allocation();
+    let root2 = std::f64::consts::SQRT_2;
+    for (k, v1, v2, carry) in [
+        (100., 1e-16, 1e-16, 0.),
+        (100_f64.next_up(), 1e-15, 1e-15, 4e-16),
+        (100., 1e-18, 0.22, 0.),
+    ] {
+        let mut spec = narrow_pair(100., v1, 0., carry);
+        spec.vols[1] = v2;
+        let p = MlqmcPayoff::WorstOfDigitalCall {
+            strikes: vec![k; 2],
+            payout: 1.,
+        };
+        // Z_i = A/sqrt(2) ± B, integrating A and retaining the observed B.
+        let shift = carry - ((k - 100.) / 100.).ln_1p();
+        let threshold = |v: f64| shift / v - 0.5 * v;
+        let expected = projected_sample_average(&alloc, 2, |z| {
+            let b = (z[0] - z[1]) / 2.;
+            (root2 * (threshold(v1) + b).min(threshold(v2) - b)).norm_cdf()
+        }) * (-carry).exp();
+        let simd = try_price_and_greeks_gbm_mlqmc_simd_aad(&spec, &p, &alloc).unwrap();
+        let value = try_price_gbm_mlqmc_real(&spec, &p, &alloc).unwrap();
+        for got in [value, simd.price] {
+            assert!((got - expected).abs() < 1e-13, "{got} vs {expected}");
+        }
+        if carry == 0. && v1 == v2 {
+            let vega = projected_sample_average(&alloc, 2, |z| {
+                -((z[0] - z[1]) / root2).norm_pdf() / root2
+            });
+            assert!((simd.vegas.iter().sum::<f64>() - vega).abs() < 1e-13);
+        }
+    }
+}
+
+#[test]
+fn narrow_basket_digital_retains_the_second_order_term_after_projection() {
+    let a = single_step_allocation();
+    let c = Dual2::<2>::from_value;
+    let v = 1e-18;
+    for d in [2, 4, 8] {
+        let n = d as f64;
+        let s = GbmLocalVolMlqmcSpec {
+            spots: vec![Dual2::variable(1., 0); d],
+            vols: vec![Dual2::variable(v, 1); d],
+            dividends: vec![c(0.); d],
+            weights: vec![c(1. / n); d],
+            corr: (0..d * d).map(|i| c(f64::from(i % d == i / d))).collect(),
+            rate: c(0.),
+            maturity: c(1.),
+            base_steps: 1,
+            scheme: MlqmcGbmScheme::AntitheticLogMilstein,
+            local_vol: MlqmcLocalVol::Constant,
+            pre_integrate: true,
+        };
+        // For iid names, log(mean(exp(v Z))) = v mean(Z) + v² m/2 + O(v³),
+        // with m the mean squared residual. Integrate the normal mean.
+        let m = projected_sample_average(&a, d, |z| {
+            let center = z.iter().sum::<f64>() / n;
+            z.iter().map(|x| (x - center).powi(2)).sum::<f64>() / n
+        });
+        let p = MlqmcPayoff::BasketDigitalCall {
+            strike: c(1.),
+            payout: c(1.),
+        };
+        let y = try_price_gbm_mlqmc_real(&s, &p, &a).unwrap();
+        let phi = 0_f64.norm_pdf() * n.sqrt();
+        assert!((y.d1[1] - 0.5 * phi * (m - 1.)).abs() < 1e-13);
+        assert!((y.d2[0][0] * v + phi * (1. + 0.5 * n * (m - 1.))).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn narrow_asian_keeps_intermediate_log_returns() {
+    let a = single_step_allocation();
+    let v = 1e-18;
+    for n in [2, 3, 7] {
+        let s = GbmLocalVolMlqmcSpec::single_asset(
+            100.,
+            v,
+            0.,
+            0.,
+            1.,
+            n,
+            MlqmcGbmScheme::AntitheticLogMilstein,
+        );
+        // An earlier shock moves every remaining observation. The final
+        // trapezoidal endpoint receives weight 1/(2n).
+        let width = 0.5 / (n as f64).powf(1.5);
+        let mut mean = 0.;
+        let points = 1 << a.log2_points_per_level[0];
+        for r in 0..a.replicates {
+            let seed = derive_mlqmc_scramble_seed(a.seed, 0, r);
+            let mut tree = HierarchicalSobolTree::try_new(
+                n,
+                0,
+                1,
+                1.,
+                a.sobol_family,
+                a.direction_seed,
+                seed,
+                a.scramble_mode,
+            )
+            .unwrap();
+            for i in 0..points {
+                let x = tree.sample_increments_at(i).unwrap().fine_dw;
+                let shift = x[..n - 1]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &dw)| (1. - (i as f64 + 0.5) / n as f64) * dw)
+                    .sum::<f64>();
+                let z = shift / width;
+                mean += width * z.norm_pdf() + shift * z.norm_cdf();
+            }
+        }
+        let expected = 100. * v * mean / (f64::from(points) * a.replicates as f64);
+        let p = MlqmcPayoff::ArithmeticAsianCall { strike: 100. };
+        let got = try_price_gbm_mlqmc_real(&s, &p, &a).unwrap();
+        let g = try_price_and_greeks_gbm_mlqmc_simd_aad(&s, &p, &a).unwrap();
+        assert!(
+            (got / expected - 1.).abs() < 1e-12,
+            "{got:e} vs {expected:e}"
+        );
+        assert!((g.vegas[0] * v / expected - 1.).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn narrow_basket_preserves_scaled_cash_beyond_the_unit_normal_tail() {
+    let a = MlqmcFixedAllocation {
+        log2_points_per_level: vec![0],
+        replicates: 1,
+        ..single_step_allocation()
+    };
+    let spec = narrow_pair(1e300, 1e-5, 0., 0.);
+    // The single residual B=(Z0-Z1)/2 fixes the conditional forward at
+    // S exp(-v²/4) cosh(v B). Integrate the remaining normal at 100 digits.
+    let strike = 1.0003536158979596e300;
+    for (p, price, rate, vega) in [
+        (
+            MlqmcPayoff::BasketCall { strike },
+            1.5270676758330017e-252,
+            1.0806626891546955e-245,
+            3.8222467375834575e-244,
+        ),
+        (
+            MlqmcPayoff::BasketDigitalCall {
+                strike,
+                payout: 1e300,
+            },
+            1.0802806847303162e-245,
+            7.641790849469497e-239,
+            2.7017811297552213e-237,
+        ),
+    ] {
+        let y = try_price_gbm_mlqmc_real(&spec, &p, &a).unwrap();
+        let g = try_price_and_greeks_gbm_mlqmc_simd_aad(&spec, &p, &a).unwrap();
+        for (actual, expected) in [
+            (y, price),
+            (g.price, price),
+            (g.rate_sensitivity, rate),
+            (g.vegas.iter().sum::<f64>(), vega),
+        ] {
+            assert!(
+                (actual / expected - 1.).abs() < 1e-10,
+                "{actual:e} vs {expected:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn narrow_conditional_price_keeps_carry_above_one_standard_deviation() {
+    let a = single_step_allocation();
+    let s = GbmLocalVolMlqmcSpec::single_asset(
+        100.,
+        1e-8,
+        0.,
+        1.1e-8,
+        1.,
+        1,
+        MlqmcGbmScheme::AntitheticLogMilstein,
+    );
+    let p = MlqmcPayoff::EuropeanPut { strike: 100. };
+    let scalar = try_price_gbm_mlqmc_real(&s, &p, &a).unwrap();
+    let simd = try_price_and_greeks_gbm_mlqmc_simd_aad(&s, &p, &a).unwrap();
+    // At K=S, P/S=exp(-r) Phi(-r/v+v/2) - Phi(-r/v-v/2), evaluated at 75 digits.
+    let expected = 6.86195096141223e-8;
+    for price in [scalar, simd.price] {
+        assert!(
+            (price / expected - 1.).abs() < 1e-13,
+            "{price} vs {expected}"
+        );
+    }
+    assert!((simd.deltas[0] + 0.1356660598571218).abs() < 2e-14);
+    assert!((simd.vegas[0] - 21.78521758343636).abs() < 2e-13);
+}
+
+#[test]
+fn narrow_base_volatility_does_not_imply_narrow_local_volatility() {
+    let a = single_step_allocation();
+    let mut s = narrow_pair(100., 1e-6, 0., 0.);
+    s.local_vol = MlqmcLocalVol::Cev {
+        beta: 2.,
+        floor_ratio: 1e6,
+    };
+    let reference = narrow_pair(100., 1e-6 * (1e12f64 + 1.).sqrt(), 0., 0.);
+    for k in [100., 50., 500.] {
+        let p = MlqmcPayoff::BasketDigitalCall {
+            strike: k,
+            payout: 1.,
+        };
+        let expected = try_price_gbm_mlqmc_real(&reference, &p, &a).unwrap();
+        let x = try_price_gbm_mlqmc_real(&s, &p, &a).unwrap();
+        assert!((x - expected).abs() < 2e-14, "k={k} {x} vs {expected}");
+    }
+}
+
+#[test]
+fn narrow_conditional_calls_retain_positive_time_value_and_atm_greeks() {
+    let alloc = MlqmcFixedAllocation {
+        log2_points_per_level: vec![1],
+        ..single_step_allocation()
+    };
+    let density = std::f64::consts::TAU.sqrt().recip();
+    for (s, v) in [(100., 1e-8), (1e6, 1e-16)] {
+        // All uncertainty is integrated out. At the money the price is
+        // S * (2 Phi(v/2) - 1) = S * v * phi(0) + O(S * v^3).
+        let expected = s * v * density;
+        let c = Dual2::<2>::from_value;
+        let scheme = MlqmcGbmScheme::AntitheticLogMilstein;
+        let spec = GbmLocalVolMlqmcSpec::single_asset(
+            Dual2::variable(s, 0),
+            Dual2::variable(v, 1),
+            c(0.),
+            c(0.),
+            c(1.),
+            1,
+            scheme,
+        );
+        let jet =
+            try_price_gbm_mlqmc_real(&spec, &MlqmcPayoff::EuropeanCall { strike: c(s) }, &alloc)
+                .unwrap();
+        assert!((jet.val / expected - 1.).abs() < 1e-13);
+        assert!((jet.d1[0] - (0.5 + 0.5 * v * density)).abs() < 1e-13);
+        assert!((jet.d2[0][0] * s * v - density).abs() < 1e-13);
+        let spec = GbmLocalVolMlqmcSpec::single_asset(s, v, 0., 0., 1., 1, scheme);
+        for (payoff, factor) in [
+            (MlqmcPayoff::EuropeanCall { strike: s }, 1.),
+            (MlqmcPayoff::ArithmeticAsianPut { strike: s }, 0.5),
+        ] {
+            let simd = try_price_and_greeks_gbm_mlqmc_simd_aad(&spec, &payoff, &alloc).unwrap();
+            assert!((simd.price / (factor * expected) - 1.).abs() < 1e-13);
+            assert!((simd.vegas[0] / (s * factor) - density).abs() < 1e-13);
+        }
+        let heston = HestonMlqmcSpec::new(s, 0., 0., 1., v * v, 1., v * v, 0., 0., 1);
+        let call = HestonMlqmcPayoff::EuropeanCall { strike: s };
+        let simd = try_price_and_greeks_heston_mlqmc_simd_aad(&heston, &call, &alloc).unwrap();
+        assert!((simd.price / expected - 1.).abs() < 1e-13);
+        assert!((simd.delta - jet.d1[0]).abs() < 1e-13);
+        assert_eq!(simd.standard_error, 0.);
+    }
+}
+
+#[test]
+fn narrow_conditional_digitals_keep_the_drift_vega_and_sampled_signs() {
+    let alloc = single_step_allocation();
+    let v = 1e-8;
+    let sensitivity = -0.5 / std::f64::consts::TAU.sqrt();
+    let mut gbm = GbmLocalVolMlqmcSpec::single_asset(
+        100.,
+        v,
+        0.,
+        0.,
+        1.,
+        1,
+        MlqmcGbmScheme::AntitheticLogMilstein,
+    );
+    gbm.weights[0] = 2.;
+    let digital = MlqmcPayoff::BasketDigitalCall {
+        strike: 200.,
+        payout: 1.,
+    };
+    let simd = try_price_and_greeks_gbm_mlqmc_simd_aad(&gbm, &digital, &alloc).unwrap();
+    assert!((simd.vegas[0] - sensitivity).abs() < 1e-13);
+    let (_, gradient) = TapeScope::value_and_gradient(&[v], |x| {
+        let c = TapeVar::from_f64;
+        let asset =
+            GbmLocalVolMlqmcSpec::single_asset(c(100.), x[0], c(0.), c(0.), c(1.), 1, gbm.scheme);
+        let digital = MlqmcPayoff::WorstOfDigitalPut {
+            strikes: vec![c(100.)],
+            payout: c(1.),
+        };
+        try_price_gbm_mlqmc_real(&asset, &digital, &alloc).unwrap()
+    });
+    assert!((gradient[0] + sensitivity).abs() < 1e-13);
+
+    // The true forward exceeds the strike by 0.6 standard deviations,
+    // even though binary64 rounds its growth factor to one.
+    let h = HestonMlqmcSpec::new(100., 6e-17, 0., 1., 1e-32, 1., 1e-32, 0., 0., 1);
+    let digital = HestonMlqmcPayoff::DigitalCall {
+        strike: 100.,
+        payout: 1.,
+    };
+    let scalar = try_price_heston_mlqmc_real(&h, &digital, &alloc).unwrap();
+    let simd = try_price_and_greeks_heston_mlqmc_simd_aad(&h, &digital, &alloc).unwrap();
+    assert!((scalar - ql_math::norm_cdf(0.6)).abs() < 1e-13);
+    assert!((simd.price - scalar).abs() < 1e-13);
+
+    // At perfect correlation the orthogonal variance vanishes, but
+    // the sampled returns e Z - e²/2 remain strictly signed.
+    let e = 1e-20;
+    let h = HestonMlqmcSpec::new(100., 0., 0., 1., e * e, 1., e * e, 0., 1., 1);
+    for payoff in [
+        digital,
+        HestonMlqmcPayoff::DigitalPut {
+            strike: 100.,
+            payout: 1.,
+        },
+    ] {
+        let call = matches!(payoff, HestonMlqmcPayoff::DigitalCall { .. });
+        let expected = projected_sample_average(&alloc, 1, |z| {
+            let x = e * z[0] - 0.5 * e * e;
+            assert_ne!(x, 0.);
+            f64::from((x > 0.) == call)
+        });
+        assert_eq!(
+            try_price_heston_mlqmc_real(&h, &payoff, &alloc).unwrap(),
+            expected
+        );
+        let simd = try_price_and_greeks_heston_mlqmc_simd_aad(&h, &payoff, &alloc).unwrap();
+        assert_eq!(simd.price, expected);
+    }
+}
+
+#[test]
+fn gbm_spot_milstein_and_conditional_asian_respect_cash_units() {
+    let alloc = single_step_allocation();
+    for pre_integrate in [false, true] {
+        let price = |unit: f64| {
+            let mut spec = GbmLocalVolMlqmcSpec::single_asset(
+                100. * unit,
+                0.2,
+                0.,
+                0.,
+                1.,
+                1,
+                MlqmcGbmScheme::AntitheticMilstein,
+            );
+            spec.pre_integrate = pre_integrate;
+            let strike = 105. * unit;
+            let payoff = if pre_integrate {
+                MlqmcPayoff::ArithmeticAsianCall { strike }
+            } else {
+                MlqmcPayoff::EuropeanCall { strike }
+            };
+            let value = try_price_gbm_mlqmc_real(&spec, &payoff, &alloc).unwrap() / unit;
+            let aad = try_price_and_greeks_gbm_mlqmc_simd_aad(&spec, &payoff, &alloc).unwrap();
+            assert!((value - aad.price / unit).abs() < 1e-10);
+            (value, aad.deltas[0])
+        };
+        let (price0, delta0) = price(1.);
+        let (price1, delta1) = price(1e-16);
+        assert!(
+            price0 > 0. && (price0 - price1).abs() < 1e-10,
+            "pre_integrate={pre_integrate} prices={price0}, {price1}"
+        );
+        assert!((delta0 - delta1).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn qe_log_normalizers_keep_their_first_order_terms_in_all_three_regions() {
+    // At v=theta=e² and dt=kappa=1, psi is independent of e. Evaluate
+    // the first-order log moment under each law at z=0, including the atom.
+    let c = Dual2::<1>::from_value;
+    let s = (1. - (-2_f64).exp()) * 0.5;
+    let gamma = 0.5_f64.tanh();
+    for ratio in [1., 1.9, 3.] {
+        let psi = ratio * ratio * s;
+        let t = ((psi - 1.2) / 0.6).clamp(0., 1.);
+        let w = t.powi(3) * (10. + t * (-15. + 6. * t));
+        let quad = if psi < 2. {
+            -ratio * s / (2. * (1. + (1. - 0.5 * psi).sqrt()))
+        } else {
+            0.
+        };
+        let q = 2. / (1. + psi);
+        let exp = ((2. * q).ln().max(0.) - q) / (q * ratio);
+        let coefficient = (1. + gamma) * ((1. - w) * quad + w * exp);
+        for e in [1e-16, 1e-31] {
+            let r = try_evaluate_smooth_qe_step_real(
+                c(e * e),
+                c(0.),
+                c(1.),
+                c(1.),
+                c(e * e),
+                c(ratio * e),
+                Dual2::variable(0.5, 0),
+                HestonIntegratedVarRule::ExactMeanSimpson,
+            )
+            .unwrap();
+            assert!((r.blend_weight.val - w).abs() < 2e-14);
+            assert!(
+                (r.excess_log_return.val / e - 0.5 * coefficient).abs() < 2e-14,
+                "ratio {ratio} got {} expected {}",
+                r.excess_log_return.val / e,
+                0.5 * coefficient
+            );
+            assert!((r.excess_log_return.d1[0] / e - coefficient).abs() < 3e-14);
+            if ratio == 3. {
+                assert_eq!(r.next_v.val, 0.);
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_heston_digital_uses_the_same_exponential_steps_in_scalar_and_simd_risk() {
+    let a = single_step_allocation();
+    let e = 1e-31;
+    let rho = 0.5;
+    let gamma = 0.5_f64.tanh();
+    let q = 2. / (1. + 4.5 * (1. - (-2_f64).exp()));
+    let mean = |risk: bool| {
+        projected_sample_average(&a, 1, |z| {
+            // Probability q of a positive draw. Integrate the independent
+            // stock shock against the first-order normalized log return.
+            let draw = (q / (-z[0]).norm_cdf()).ln().max(0.);
+            let avg = 1. + gamma * (draw / q - 1.);
+            let x = rho * (1. + gamma) * (draw - q) / (3. * q * ((1. - rho * rho) * avg).sqrt());
+            if risk {
+                x.norm_pdf() * x / (rho * (1. - rho * rho))
+            } else {
+                x.norm_cdf()
+            }
+        })
+    };
+    let expected = mean(false);
+    let drho = mean(true);
+    let h = HestonMlqmcSpec::new(100., 0., 0., 1., e * e, 1., e * e, 3. * e, rho, 1);
+    let p = HestonMlqmcPayoff::DigitalCall {
+        strike: 100.,
+        payout: 1.,
+    };
+    let scalar = try_price_heston_mlqmc_real(&h, &p, &a).unwrap();
+    let simd = try_price_and_greeks_heston_mlqmc_simd_aad(&h, &p, &a).unwrap();
+    for value in [scalar, simd.price] {
+        assert!((value - expected).abs() < 1e-13, "{value} vs {expected}");
+    }
+    assert!((simd.drho - drho).abs() < 1e-12, "{} vs {drho}", simd.drho);
+}
+
+#[test]
+fn smooth_qe_recovers_total_variance_for_coarse_deterministic_steps() {
+    let v = 0.04;
+    for (kappa, theta) in [(1.5_f64, 0.06), (10., 0.04)] {
+        let exact = theta + (v - theta) * -(-kappa).exp_m1() / kappa;
+        for rho in [-0.7, 1.] {
+            for sigma in [0., 1e-10] {
+                let f = |z| {
+                    try_evaluate_smooth_qe_step_real(
+                        v,
+                        z,
+                        1.,
+                        kappa,
+                        theta,
+                        sigma,
+                        rho,
+                        HestonIntegratedVarRule::ExactMeanSimpson,
+                    )
+                    .unwrap()
+                };
+                let loaded = 0.5 * (f(1.).excess_log_return - f(-1.).excess_log_return);
+                let total = loaded * loaded + f(0.).orthogonal_integrated_var;
+                assert!(
+                    (total - exact).abs() < 1e-10,
+                    "rho={rho} total={total} exact={exact}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn smooth_qe_tiny_positive_variance_near_barrier() {
+    let spec = HestonMlqmcSpec::new(1., 0., 0., 1., 1e-24, 1., 1e-24, 0., 0., 1);
+    // The barrier is 100 standard deviations below the initial log spot.
+    let payoff = HestonMlqmcPayoff::DownAndOutCall {
+        strike: 0.95,
+        barrier: 1. - 1e-10,
+    };
+    let value = try_price_heston_mlqmc_real(&spec, &payoff, &single_step_allocation()).unwrap();
+    assert!((value - 0.05).abs() < 1e-11, "value={value}");
+}
+
+#[test]
+fn smooth_qe_tiny_positive_variance_still_partitions_digital_payoffs() {
+    let spec = HestonMlqmcSpec::new(100., 0., 0., 1., 1e-24, 1., 1e-24, 0., 0., 1);
+    let alloc = single_step_allocation();
+    for payoff in [
+        HestonMlqmcPayoff::DigitalCall {
+            strike: 100.,
+            payout: 1.,
+        },
+        HestonMlqmcPayoff::DigitalPut {
+            strike: 100.,
+            payout: 1.,
+        },
+    ] {
+        let value = try_price_heston_mlqmc_real(&spec, &payoff, &alloc).unwrap();
+        assert!((value - 0.5).abs() < 1e-12, "{payoff:?} value={value}");
+    }
+}
+
+#[test]
+fn smooth_qe_preserves_valid_moments_near_the_exponential_pole() {
+    // Pure exponential branch (psi=2), 1 - A / beta = 1e-8.
+    let loss = 1. - (-20.0_f64).exp();
+    let sigma = 12. - (144. - (1. - 1e-8) * 320. / (3. * loss)).sqrt();
+    let v = sigma * sigma * loss / 40.;
+    let p = HestonParams {
+        v0: v,
+        kappa: 10.,
+        theta: v,
+        sigma_v: sigma,
+        rho: 1.,
+    };
+    let reference = ql_mc::HestonQeStep::new(&p, 1., 0.)
+        .unwrap()
+        .advance(v, 0., 0.)
+        .unwrap();
+    let step = try_evaluate_smooth_qe_step_real(
+        v,
+        0.,
+        1.,
+        10.,
+        v,
+        sigma,
+        1.,
+        HestonIntegratedVarRule::Trapezoidal,
+    )
+    .unwrap();
+    assert_eq!(step.blend_weight, 1.);
+    assert!(
+        (step.excess_log_return - reference.0).abs() < 1e-6,
+        "{step:?} vs {reference:?}"
+    );
+}
+
+#[test]
 fn heston_smooth_qe_c2_blending_positivity_and_exact_cos_parity() {
     // 1. Direct C^2 smoothness check of single Smooth-QE step across psi in [1.2, 1.8]
     //    and strict positivity at V = 0 in deeply Feller-violating regime.
@@ -1640,6 +2350,221 @@ fn ad_dual_dual2_tapevar_and_simd_tapevar8_heston_greeks_vs_fd() {
         try_price_and_greeks_heston_mlqmc_simd_aad(&spec_f64, &payoff_f64, &big_alloc).unwrap();
     assert_eq!(simd_rep.prefix_ops, simd_big.prefix_ops);
     assert_eq!(simd_rep.peak_tape_ops, simd_big.peak_tape_ops);
+}
+
+#[test]
+fn mlqmc_dimension_overflow_is_rejected_before_bridge_allocation() {
+    let oversized = usize::MAX / 2 + 2;
+    for (steps, level) in [
+        (oversized, 1),
+        (2, usize::BITS as usize - 1),
+        (1, usize::MAX),
+    ] {
+        assert!(matches!(
+            MlqmcConfig::check_dimension(1, steps, level),
+            Err(MlqmcError::DimensionExceeded { .. })
+        ));
+    }
+    assert!(matches!(
+        HierarchicalSobolTree::try_new(
+            oversized,
+            1,
+            1,
+            1.,
+            SobolFamily::JoeKuoD6,
+            1,
+            17,
+            MlqmcScrambleMode::OwenDigitalNet
+        ),
+        Err(MlqmcError::DimensionExceeded { .. })
+    ));
+}
+
+#[test]
+fn mlqmc_replicates_do_not_reuse_scrambles_across_levels() {
+    let cfg = MlqmcConfig {
+        seed: 30205,
+        replicates: 128,
+        max_level: 1,
+        initial_log2_points: 1,
+        ..Default::default()
+    };
+    // The raw 32-bit seeds collide at (0, 51) and (1, 113).
+    let mut used = std::collections::HashSet::new();
+    let mut counts = [0; 2];
+    adaptive_mlqmc_with_cost(&cfg, |level, seed, ordinal| {
+        if ordinal == 0 {
+            let r = counts[level];
+            assert_ne!(seed, 0);
+            assert!(used.insert(seed), "duplicate scramble at ({level}, {r})");
+            if (level, r) != (1, 113) {
+                assert_eq!(seed, derive_mlqmc_scramble_seed(cfg.seed, level, r));
+            }
+            counts[level] += 1;
+        }
+        Ok((0., 1.))
+    })
+    .unwrap();
+    assert_eq!(counts, [cfg.replicates; 2]);
+}
+
+#[test]
+fn mlqmc_burley_resolves_effective_collisions_across_levels() {
+    let cfg = MlqmcConfig {
+        seed: 247,
+        replicates: 1760,
+        max_level: 1,
+        initial_log2_points: 1,
+        scramble_mode: MlqmcScrambleMode::QuantLibBurley,
+        ..Default::default()
+    };
+    // These labels yield distinct seeds with the same first MT word.
+    let word = |seed| ql_mc::Mt19937UniformRng::new(u64::from(seed)).next_u32();
+    assert_eq!(
+        word(derive_mlqmc_scramble_seed(cfg.seed, 0, 1386)),
+        word(derive_mlqmc_scramble_seed(cfg.seed, 1, 1758))
+    );
+    let mut counts = [0; 2];
+    let mut used = std::collections::HashSet::new();
+    adaptive_mlqmc_with_cost(&cfg, |level, seed, ordinal| {
+        if ordinal == 0 {
+            let r = counts[level];
+            assert!(
+                used.insert(word(seed)),
+                "shared first group at ({level}, {r})"
+            );
+            if (level, r) != (1, 1758) {
+                assert_eq!(seed, derive_mlqmc_scramble_seed(cfg.seed, level, r));
+            }
+            counts[level] += 1;
+        }
+        Ok((0., 1.))
+    })
+    .unwrap();
+    assert_eq!(counts, [cfg.replicates; 2]);
+}
+
+#[test]
+fn mlqmc_collision_replacement_preserves_later_unique_streams() {
+    // At base seed 65 a duplicate at (8,26918) and (10,15852) would
+    // displace (14,12476) if we only reserved previously visited streams.
+    struct Probe;
+    impl MlqmcLevelEvaluator for Probe {
+        fn eval_range(
+            &mut self,
+            level: usize,
+            replicate: usize,
+            seed: u32,
+            _start: u32,
+            count: u32,
+        ) -> Result<(f64, f64), MlqmcError> {
+            if replicate == 12476 {
+                assert_eq!(seed, derive_mlqmc_scramble_seed(65, level, replicate));
+            }
+            Ok((f64::from(seed), f64::from(count)))
+        }
+    }
+    estimate_rqmc_variance_rate(14, 1, 2, 26919, 65, &mut Probe).unwrap();
+}
+
+#[test]
+fn mlqmc_sampling_error_and_stopping_rule_are_independent_of_cash_units() {
+    let simulate = |unit: f64, tolerance: f64| {
+        let config = MlqmcConfig {
+            max_level: 1,
+            initial_max_level: 1,
+            tolerance: tolerance * unit,
+            initial_log2_points: 1,
+            max_log2_points: 1,
+            replicates: 8,
+            ..Default::default()
+        };
+        adaptive_mlqmc_with_cost(&config, |level, seed, _| {
+            let payoff = if level > 0 {
+                0.
+            } else if seed % 2 == 0 {
+                unit
+            } else {
+                -unit
+            };
+            Ok((payoff, 1.))
+        })
+    };
+    let reference = simulate(1., 2.).unwrap();
+    assert!(reference.standard_error > 0.3);
+    for unit in [1., 1e-170, 1e-200, 1e154] {
+        assert_eq!(simulate(unit, 1e-3), Err(MlqmcError::SampleLimitExceeded));
+        let v = simulate(unit, 2.).unwrap();
+        assert!((v.estimate / unit - reference.estimate).abs() < 1e-12);
+        assert!((v.standard_error / unit - reference.standard_error).abs() < 1e-12);
+        assert_eq!(v.levels[0].standard_error, v.standard_error);
+    }
+
+    let simd = |unit| {
+        let mut spec = GbmLocalVolMlqmcSpec::single_asset(
+            100. * unit,
+            0.2,
+            0.,
+            0.,
+            1.,
+            1,
+            MlqmcGbmScheme::AntitheticLogMilstein,
+        );
+        spec.pre_integrate = false;
+        try_price_and_greeks_gbm_mlqmc_simd_aad(
+            &spec,
+            &MlqmcPayoff::EuropeanCall {
+                strike: 100. * unit,
+            },
+            &single_step_allocation(),
+        )
+        .unwrap()
+    };
+    let raw = simd(1.);
+    assert!(raw.standard_error > 0.);
+    let small = simd(1e-170);
+    assert!((small.standard_error / 1e-170 - raw.standard_error).abs() < 1e-10);
+}
+
+#[test]
+fn mlqmc_convergence_rates_remain_defined_when_cash_squares_underflow() {
+    let rates = |unit| {
+        let mut spec = GbmLocalVolMlqmcSpec::single_asset(
+            unit,
+            0.2,
+            0.,
+            0.03,
+            1.,
+            2,
+            MlqmcGbmScheme::AntitheticMilstein,
+        );
+        spec.pre_integrate = false;
+        let payoff = MlqmcPayoff::EuropeanCall { strike: unit };
+        let cfg = MlqmcConfig::default();
+        let levels = try_estimate_gbm_mlqmc_rates(&spec, &payoff, 3, 4, &cfg).unwrap();
+        let rqmc = try_estimate_gbm_rqmc_variance_rate(&spec, &payoff, 0, 2, 5, &cfg).unwrap();
+        (levels.beta, rqmc.variance_decay_rate)
+    };
+    let raw = rates(1.);
+    let small = rates(1e-170);
+    assert!(raw.0 > 0. && raw.1 > 0.);
+    assert!((raw.0 - small.0).abs() < 1e-10);
+    assert!((raw.1 - small.1).abs() < 1e-10);
+}
+
+#[test]
+fn mlqmc_weak_bias_remains_finite_for_small_positive_order() {
+    let cfg = MlqmcConfig {
+        weak_order_alpha: Some(1e-18),
+        max_level: 1,
+        ..Default::default()
+    };
+    let report = adaptive_mlqmc_with_cost(&cfg, |level, _, _| {
+        Ok((if level == 0 { 1. } else { 1e-18 }, 1.))
+    })
+    .unwrap();
+    assert!((report.estimated_bias - std::f64::consts::LOG2_E).abs() < 1e-14);
+    assert!(!report.tolerance_met);
 }
 
 #[test]
@@ -2524,12 +3449,10 @@ fn tiny_vol_margrabe_exchange_parity_and_ad() {
                     dual.d
                 );
             } else {
-                // At exact ATM with dc ~ 1e-15, chain-rule d(Phi)/d(zeta) has O(eps_mach / dc) ~ O(1e-2) conditioning,
-                // yet remains strictly finite with zero NaN and sensible sign/bounds.
                 assert!(simd.deltas[0] > 0.0 && simd.deltas[0] < 1.0);
                 assert!(simd.deltas[1] < 0.0 && simd.deltas[1] > -1.0);
-                assert!((simd.deltas[0] - dual.d[0]).abs() < 5e-2);
-                assert!((simd.deltas[1] - dual.d[1]).abs() < 5e-2);
+                assert!((simd.deltas[0] - dual.d[0]).abs() < 1e-11);
+                assert!((simd.deltas[1] - dual.d[1]).abs() < 1e-11);
             }
 
             // CEV local-vol path also uses scaled (g0, g1) without NaN or negative prices.
@@ -2544,7 +3467,7 @@ fn tiny_vol_margrabe_exchange_parity_and_ad() {
         }
     }
 
-    // 2. Subnormal/ultra-tiny vols triggering the dc < 1e-20 smooth deterministic guard.
+    // 2. Positive widths remain stochastic even below cash rounding precision.
     for vols in [[1e-25, 2e-25], [1e-25, 1e-25]] {
         for spots in [[100.0, 105.0], [100.0, 100.0], [105.0, 100.0]] {
             let spec = GbmLocalVolMlqmcSpec {
@@ -2570,6 +3493,28 @@ fn tiny_vol_margrabe_exchange_parity_and_ad() {
             assert!(simd.price.is_finite() && (simd.price - expected).abs() < 1e-12);
             assert!(simd.deltas.iter().all(|v| v.is_finite()));
             assert!(simd.vegas.iter().all(|v| v.is_finite()));
+            if spots[0] == spots[1] && vols[0] == vols[1] {
+                let one = GbmLocalVolMlqmcSpec {
+                    base_steps: 1,
+                    ..spec
+                };
+                let exchange = MlqmcPayoff::MargrabeExchange;
+                let simd =
+                    try_price_and_greeks_gbm_mlqmc_simd_aad(&one, &exchange, &alloc).unwrap();
+                let scalar = try_price_gbm_mlqmc_real(&one, &exchange, &alloc).unwrap();
+                // With one step the relative shock is integrated out.
+                // C = S exp(-qT) phi(0) sqrt(2 (1-rho) T) v + O(v^3).
+                let disc = (-q0 * t).exp();
+                let slope = spots[0] * disc * ((1. - rho) * t / std::f64::consts::PI).sqrt();
+                for price in [simd.price, scalar] {
+                    assert!((price / (slope * vols[0]) - 1.).abs() < 1e-13);
+                }
+                assert!((simd.deltas[0] - 0.5 * disc).abs() < 1e-13);
+                assert!((simd.deltas[1] + 0.5 * disc).abs() < 1e-13);
+                for vega in simd.vegas {
+                    assert!((vega - 0.5 * slope).abs() < 1e-12);
+                }
+            }
         }
     }
 }
@@ -2948,4 +3893,1106 @@ fn correlation_diagonal_ad_lane_rejection_symmetric_storage_and_tape_rollback() 
         "symmetric ParametricSmile dV/drho mismatch: ad={} vs fd={fd_rho}",
         d_sym.d[0]
     );
+}
+
+#[test]
+fn mlqmc_preserves_residuals_within_and_across_replicates_and_levels() {
+    let mut cfg = MlqmcConfig {
+        tolerance: 1.,
+        max_level: 1,
+        replicates: 8,
+        initial_log2_points: 1,
+        max_log2_points: 1,
+        ..Default::default()
+    };
+    // Four net means are 10^16 and four are 10^16 + 1.
+    let mut i = 0;
+    let run = |cfg: &_, i: &mut usize| {
+        adaptive_mlqmc_with_cost(cfg, |l, _, _| {
+            let v = if l > 0 {
+                0.
+            } else if *i % 4 == 3 {
+                1e16 + 2.
+            } else {
+                1e16
+            };
+            *i += 1;
+            Ok((v, 1.))
+        })
+    };
+    let report = run(&cfg, &mut i).unwrap();
+    assert_eq!(report.estimate, 1e16);
+    assert!((report.standard_error - 0.5 / 7_f64.sqrt()).abs() < 1e-15);
+    cfg.tolerance = 0.1;
+    assert_eq!(run(&cfg, &mut i), Err(MlqmcError::SampleLimitExceeded));
+
+    cfg.initial_log2_points = 2;
+    cfg.max_log2_points = 2;
+    let report = adaptive_mlqmc_with_cost(&cfg, |l, _, i| {
+        Ok((
+            if l == 0 {
+                [1e20, 1., -1e20, 0.][i as usize]
+            } else {
+                0.
+            },
+            1.,
+        ))
+    })
+    .unwrap();
+    assert_eq!((report.estimate, report.standard_error), (0.25, 0.));
+    cfg.max_level = 2;
+    let report = adaptive_mlqmc_with_cost(&cfg, |l, _, _| Ok(([1e20, 1., -1e20][l], 1.))).unwrap();
+    assert_eq!(report.estimate, 1.);
+
+    // Explicit block sums must also survive successive equal-size doublings.
+    struct Blocks;
+    impl MlqmcLevelEvaluator for Blocks {
+        fn eval_range(
+            &mut self,
+            _: usize,
+            r: usize,
+            _: u32,
+            start: u32,
+            count: u32,
+        ) -> Result<(f64, f64), MlqmcError> {
+            let leg = if r % 2 == 0 { 1e20 } else { -1e20 };
+            Ok((
+                match start {
+                    0 => leg,
+                    2 => 1.,
+                    4 => -leg,
+                    _ => unreachable!(),
+                },
+                count as f64,
+            ))
+        }
+    }
+    let rates = estimate_rqmc_variance_rate(0, 1, 3, 8, 1, &mut Blocks).unwrap();
+    assert_eq!(rates.points[1].mean, 0.25);
+    assert_eq!(rates.points[2].mean, 0.125);
+    assert_eq!(rates.points[2].standard_error, 0.);
+}
+
+#[test]
+fn mlqmc_greedy_doubling_is_invariant_to_cost_and_cash_units() {
+    for (cash, cost) in [(1., 1.), (1e-100, 1e150), (1e100, 1e-150)] {
+        let cfg = MlqmcConfig {
+            tolerance: 0.8 * cash,
+            max_level: 1,
+            replicates: 8,
+            initial_log2_points: 1,
+            max_log2_points: 2,
+            ..Default::default()
+        };
+        let mut i = 0;
+        let result = adaptive_mlqmc_with_cost(&cfg, |l, _, ordinal| {
+            let sign = if (i % 4 < 2) == (ordinal < 2) {
+                1.
+            } else {
+                -1.
+            };
+            i += 1;
+            Ok((sign * cash * (l + 1) as f64, cost))
+        })
+        .unwrap();
+        assert_eq!(result.fixed_allocation(&cfg).log2_points_per_level, [1, 2]);
+        assert_eq!(i, 48);
+    }
+}
+
+#[test]
+fn mlqmc_averages_large_finite_payouts_on_every_pricing_path() {
+    let cfg = MlqmcConfig {
+        tolerance: 1.,
+        max_level: 1,
+        replicates: 8,
+        initial_log2_points: 2,
+        max_log2_points: 2,
+        ..Default::default()
+    };
+    let cash = 1e308;
+    let result =
+        adaptive_mlqmc_with_cost(&cfg, |l, _, _| Ok((if l == 0 { cash } else { 0. }, 1.))).unwrap();
+    assert_eq!((result.estimate, result.standard_error), (cash, 0.));
+    let alloc = result.fixed_allocation(&cfg);
+    let mut g = GbmLocalVolMlqmcSpec::single_asset(
+        100.,
+        0.02,
+        0.,
+        0.,
+        1.,
+        2,
+        MlqmcGbmScheme::AntitheticLogMilstein,
+    );
+    g.pre_integrate = false;
+    let p = MlqmcPayoff::BasketDigitalCall {
+        strike: 1.,
+        payout: cash,
+    };
+    assert_eq!(try_price_gbm_mlqmc(&g, &p, &cfg).unwrap().estimate, cash);
+    assert_eq!(try_price_gbm_mlqmc_real(&g, &p, &alloc).unwrap(), cash);
+    let simd = try_price_and_greeks_gbm_mlqmc_simd_aad(&g, &p, &alloc).unwrap();
+    assert_eq!(
+        (simd.price, simd.standard_error, simd.rate_sensitivity),
+        (cash, 0., -cash)
+    );
+    let h = HestonMlqmcSpec::new(100., 0., 0., 1., 0.0004, 1., 0.0004, 0., 0., 2);
+    let p = HestonMlqmcPayoff::DigitalCall {
+        strike: 1.,
+        payout: cash,
+    };
+    assert_eq!(try_price_heston_mlqmc(&h, &p, &cfg).unwrap().estimate, cash);
+    assert_eq!(try_price_heston_mlqmc_real(&h, &p, &alloc).unwrap(), cash);
+    let simd = try_price_and_greeks_heston_mlqmc_simd_aad(&h, &p, &alloc).unwrap();
+    assert_eq!(
+        (simd.price, simd.standard_error, simd.drate),
+        (cash, 0., -cash)
+    );
+}
+
+#[test]
+fn mlqmc_tree_handles_extreme_physical_time_units() {
+    let tree = |steps, maturity| {
+        HierarchicalSobolTree::try_new(
+            steps,
+            1,
+            1,
+            maturity,
+            SobolFamily::JoeKuoD6,
+            1,
+            2,
+            MlqmcScrambleMode::OwenDigitalNet,
+        )
+        .unwrap()
+    };
+    let t = f64::from_bits(1);
+    let mut tiny = tree(1, t);
+    let dw = tiny.transform_normals(&[0., 1.]).unwrap();
+    assert_eq!(dw.fine_dw, [t.sqrt() * 0.5, -t.sqrt() * 0.5]);
+    let mut large = tree(2, f64::MAX);
+    let dw = large.transform_normals(&[1., 0., 0., 0.]).unwrap();
+    for &step in dw.fine_dw {
+        assert!((step / f64::MAX.sqrt() - 0.25).abs() < 1e-15);
+    }
+}
+
+#[test]
+fn subnormal_horizons_preserve_every_uniform_bridge_loading() {
+    // Brownian scaling gives W(T u) = sqrt(T) W(u) in distribution.
+    // The triangular factorization uses the same normals at every scale.
+    for steps in [2, 3, 7] {
+        let tree = |time| {
+            HierarchicalSobolTree::try_new(
+                steps,
+                2,
+                2,
+                time,
+                SobolFamily::JoeKuoD6,
+                1,
+                7,
+                MlqmcScrambleMode::OwenDigitalNet,
+            )
+            .unwrap()
+        };
+        let mut unit = tree(1.);
+        for t in [f64::from_bits(1), f64::from_bits(5), f64::from_bits(23)] {
+            let mut scaled = tree(t);
+            let mut z = vec![0.; unit.dimension()];
+            for j in 0..z.len() {
+                z[j] = 1.;
+                let a = unit.transform_normals(&z).unwrap();
+                let b = scaled.transform_normals(&z).unwrap();
+                for (u, s) in [
+                    (a.level0_dw, b.level0_dw),
+                    (a.coarse_dw.unwrap(), b.coarse_dw.unwrap()),
+                    (a.fine_dw, b.fine_dw),
+                ] {
+                    for (&x, &y) in u.iter().zip(s) {
+                        assert!((y / t.sqrt() - x).abs() < 2e-15);
+                    }
+                }
+                z[j] = 0.;
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_simd_batch_leaves_outputs_unchanged() {
+    let mut tree = HierarchicalSobolTree::try_new(
+        1,
+        1,
+        1,
+        1.,
+        SobolFamily::JoeKuoD6,
+        1,
+        7,
+        MlqmcScrambleMode::OwenDigitalNet,
+    )
+    .unwrap();
+    let value = F64x8::splat(1.);
+    let mut fine = [value; 2];
+    let mut coarse = [value];
+    let mut base = [value];
+    for (ordinal, lanes) in [(0, 9), (u32::MAX - 1, 2)] {
+        let result =
+            tree.sample_increments_batch8(ordinal, lanes, &mut fine, Some(&mut coarse), &mut base);
+        assert!(result.is_err());
+        assert_eq!((fine, coarse, base), ([value; 2], [value], [value]));
+    }
+    tree.sample_increments_batch8(u32::MAX - 1, 1, &mut fine, Some(&mut coarse), &mut base)
+        .unwrap();
+    let last = tree.sample_increments_at(u32::MAX - 1).unwrap();
+    assert_eq!(fine[0][0], last.fine_dw[0]);
+    assert!(fine[0].to_array()[1..].iter().all(|&x| x == 0.));
+    let mut unrefined = HierarchicalSobolTree::try_new(
+        1,
+        0,
+        1,
+        1.,
+        SobolFamily::JoeKuoD6,
+        1,
+        7,
+        MlqmcScrambleMode::OwenDigitalNet,
+    )
+    .unwrap();
+    let mut out = [value];
+    assert!(matches!(
+        unrefined.sample_increments_batch8(0, 1, &mut out, Some(&mut coarse), &mut base),
+        Err(MlqmcError::DimensionMismatch {
+            expected: 0,
+            actual: 1,
+            ..
+        })
+    ));
+    assert_eq!(out, [value]);
+}
+
+#[test]
+fn mlqmc_unobserved_log_slopes_are_distinct_from_zero_rates() {
+    // At one exact base step the entire European payoff is preintegrated.
+    let spec = GbmLocalVolMlqmcSpec::single_asset(
+        100.,
+        0.2,
+        0.,
+        0.03,
+        1.,
+        1,
+        MlqmcGbmScheme::AntitheticLogMilstein,
+    );
+    let cfg = MlqmcConfig {
+        replicates: 8,
+        ..Default::default()
+    };
+    let p = MlqmcPayoff::EuropeanCall { strike: 100. };
+    for max in [1, 3] {
+        let r = try_estimate_gbm_mlqmc_rates(&spec, &p, max, 2, &cfg).unwrap();
+        assert_eq!(r.levels.len(), max + 1);
+        for (i, l) in r.levels.iter().enumerate() {
+            let cost = if i == 0 { 1 } else { 5 << (i - 1) };
+            assert_eq!(l.cost_per_sample, cost as f64);
+            assert_eq!((l.sample_variance, l.standard_error), (0., 0.));
+            if i > 0 {
+                assert_eq!(l.mean, 0.);
+            }
+        }
+        assert!(r.alpha.is_nan() && r.beta.is_nan());
+        if max == 1 {
+            assert!(r.gamma.is_nan());
+        } else {
+            assert!((r.gamma - 1.).abs() < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn required_mlqmc_dimensions_are_checked_before_sampling() {
+    // At 2 * 2^14 steps the last level exceeds the net. Earlier
+    // evaluations would hit an overflowing discount first.
+    let mut spec = GbmLocalVolMlqmcSpec::single_asset(
+        100.,
+        0.2,
+        0.,
+        -1000.,
+        1.,
+        2,
+        MlqmcGbmScheme::AntitheticLogMilstein,
+    );
+    let p = MlqmcPayoff::EuropeanCall { strike: 100. };
+    let alloc = MlqmcFixedAllocation {
+        log2_points_per_level: vec![0; 15],
+        replicates: 1,
+        seed: 1,
+        sobol_family: SobolFamily::JoeKuoD6,
+        direction_seed: 1,
+        scramble_mode: MlqmcScrambleMode::OwenDigitalNet,
+    };
+    let mut cfg = MlqmcConfig {
+        replicates: 8,
+        initial_log2_points: 1,
+        max_log2_points: 1,
+        tolerance: 1000.,
+        initial_max_level: 14,
+        max_level: 14,
+        ..Default::default()
+    };
+    let err = MlqmcError::DimensionExceeded {
+        required: 32768,
+        max: MAX_SOBOL_DIMENSION,
+    };
+    assert_eq!(
+        try_price_gbm_mlqmc_real(&spec, &p, &alloc).unwrap_err(),
+        err
+    );
+    assert_eq!(
+        try_price_and_greeks_gbm_mlqmc_simd_aad(&spec, &p, &alloc).unwrap_err(),
+        err
+    );
+    assert_eq!(
+        try_estimate_gbm_mlqmc_rates(&spec, &p, 14, 1, &cfg).unwrap_err(),
+        err
+    );
+    assert_eq!(try_price_gbm_mlqmc(&spec, &p, &cfg).unwrap_err(), err);
+    let mut h = HestonMlqmcSpec::new(100., -1000., 0., 1., 0.04, 1., 0.04, 0.2, 0.5, 2);
+    let hp = HestonMlqmcPayoff::EuropeanCall { strike: 100. };
+    assert_eq!(
+        try_price_heston_mlqmc_real(&h, &hp, &alloc).unwrap_err(),
+        err
+    );
+    assert_eq!(try_price_heston_mlqmc(&h, &hp, &cfg).unwrap_err(), err);
+
+    // A cap above the supported dimension can be harmless if the
+    // estimator meets both targets before it needs that refinement.
+    cfg.initial_max_level = 1;
+    spec.rate = 0.;
+    h.rate = 0.;
+    assert!(try_price_heston_mlqmc(&h, &hp, &cfg).unwrap().tolerance_met);
+    let r = try_price_gbm_mlqmc(&spec, &p, &cfg).unwrap();
+    assert!(r.tolerance_met);
+    assert_eq!(r.levels.len(), 2);
+}
+
+#[test]
+fn qe_rejects_nonpositive_moment_denominators_on_either_active_branch() {
+    let rule = HestonIntegratedVarRule::Trapezoidal;
+    let rel_eq = |a: f64, b: f64, tol: f64| (a - b).abs() <= tol * (1.0 + b.abs());
+
+    // 1. Active-branch moment denominator boundary in f64, Dual2<1>, and TapeVar
+    //    (with zero-leak TapeScope rollback on gap = -1e-13).
+    for gap in [1e-13, -1e-13] {
+        // Pure exponential branch, psi=2, 1−A/beta=gap.
+        let loss = 1. - (-20_f64).exp();
+        let sigma_e = 12. - (144. - (1. - gap) * 320. / (3. * loss)).sqrt();
+        let v_e = sigma_e * sigma_e * loss / 40.;
+        let exp = try_evaluate_smooth_qe_step_real(v_e, -1., 1., 10., v_e, sigma_e, 1., rule);
+
+        // Pure quadratic branch. With kappa=32 and sigma=7 the
+        // normalizer is 1−(17−7/4)*7/(64*(1+sqrt(1−psi/2))).
+        let root = 106.75 / (64. * (1. - gap)) - 1.;
+        let v_q = 49. / (128. * (1. - root * root));
+        let quad = try_evaluate_smooth_qe_step_real(v_q, 0., 1., 32., v_q, 7., 1., rule);
+
+        let c = Dual2::<1>::from_value;
+        let exp_d2 = try_evaluate_smooth_qe_step_real(
+            c(v_e),
+            c(-1.),
+            c(1.),
+            c(10.),
+            c(v_e),
+            Dual2::variable(sigma_e, 0),
+            c(1.),
+            rule,
+        );
+        let quad_d2 = try_evaluate_smooth_qe_step_real(
+            c(v_q),
+            c(0.),
+            c(1.),
+            c(32.),
+            c(v_q),
+            Dual2::variable(7., 0),
+            c(1.),
+            rule,
+        );
+
+        if gap > 0. {
+            // Active exponential branch: primal, Dual2<1>, and TapeVar.
+            let r = exp.unwrap();
+            assert_eq!(r.blend_weight, 1.);
+            assert_eq!(r.next_v, 0.);
+            // At the zero atom recover the denominator from 1/M(A).
+            let y = r.excess_log_return.exp();
+            let den_e = 2. * y / (3. - y);
+            assert!((den_e - gap).abs() < 2e-15);
+
+            let rd = exp_d2.unwrap();
+            assert!(rd.excess_log_return.all_lanes_finite());
+            assert!(rd.next_v.all_lanes_finite());
+            assert!(rel_eq(rd.excess_log_return.val, r.excess_log_return, 1e-14));
+            assert_eq!(rd.next_v.val, 0.);
+            assert_eq!(rd.next_v.d1[0], 0.);
+            assert_eq!(rd.next_v.d2[0][0], 0.);
+
+            // Closed-form d1/d2 of excess_exp = ln(D) - ln(N) wrt sigma_v.
+            let t2 = loss / 20.;
+            let rel_d1 = -3. * v_e / (sigma_e * sigma_e) + 3. * t2 - 0.25 * t2 * sigma_e;
+            let rel_d2 = 6. * v_e / (sigma_e * sigma_e * sigma_e) - 0.25 * t2;
+            let d_d1 = -rel_d1;
+            let d_d2 = -rel_d2;
+            let n = den_e + (6. / sigma_e - 0.25) * v_e;
+            let n_d1 = d_d1 - 6. * v_e / (sigma_e * sigma_e);
+            let n_d2 = d_d2 + 12. * v_e / (sigma_e * sigma_e * sigma_e);
+            let exp_d1_ref = d_d1 / den_e - n_d1 / n;
+            let exp_d2_ref =
+                (d_d2 * den_e - d_d1 * d_d1) / (den_e * den_e) - (n_d2 * n - n_d1 * n_d1) / (n * n);
+            assert!(
+                rel_eq(rd.excess_log_return.d1[0], exp_d1_ref, 1e-11),
+                "exp d1 mismatch: ad={} ref={}",
+                rd.excess_log_return.d1[0],
+                exp_d1_ref
+            );
+            assert!(
+                rel_eq(rd.excess_log_return.d2[0][0], exp_d2_ref, 1e-11),
+                "exp d2 mismatch: ad={} ref={}",
+                rd.excess_log_return.d2[0][0],
+                exp_d2_ref
+            );
+
+            let (tv_exp, tg_exp) = TapeScope::value_and_gradient(&[sigma_e], |x| {
+                let tv = TapeVar::from_f64;
+                try_evaluate_smooth_qe_step_real(
+                    tv(v_e),
+                    tv(-1.),
+                    tv(1.),
+                    tv(10.),
+                    tv(v_e),
+                    x[0],
+                    tv(1.),
+                    rule,
+                )
+                .unwrap()
+                .excess_log_return
+            });
+            assert!(tv_exp.is_finite() && tg_exp[0].is_finite());
+            assert!(rel_eq(tv_exp, r.excess_log_return, 1e-14));
+            assert!(rel_eq(tg_exp[0], rd.excess_log_return.d1[0], 1e-12));
+
+            // Active quadratic branch: primal, Dual2<1>, and TapeVar.
+            let r = quad.unwrap();
+            assert_eq!(r.blend_weight, 0.);
+            assert!(r.excess_log_return.is_finite() && r.excess_log_return < 0.);
+
+            let rd = quad_d2.unwrap();
+            assert!(rd.excess_log_return.all_lanes_finite());
+            assert!(rd.next_v.all_lanes_finite());
+            assert!(rel_eq(rd.excess_log_return.val, r.excess_log_return, 1e-14));
+            assert!(rel_eq(rd.next_v.val, r.next_v, 1e-14));
+
+            // Closed-form d1/d2 of next_v = v*r and excess_quad = -B/D + 0.5*ln(D)
+            // wrt sigma_v at s = 7, z_v = 0.
+            let s = 7.;
+            let t2 = 1. / 64.;
+            let r0 = (1. - 0.5 * s * s * t2 / v_q).sqrt();
+            let r_d1 = -s * t2 / (2. * v_q * r0);
+            let r_d2 = -t2 / (2. * v_q * r0 * r0 * r0);
+            assert!(rel_eq(rd.next_v.d1[0], v_q * r_d1, 1e-12));
+            assert!(rel_eq(rd.next_v.d2[0][0], v_q * r_d2, 1e-12));
+
+            let q = 1. + r0;
+            let p = (17. - 0.25 * s) * s * t2;
+            let p_d1 = (17. - 0.5 * s) * t2;
+            let p_d2 = -0.5 * t2;
+            let h2 = p / q;
+            let h2_d1 = (p_d1 * q - p * r_d1) / (q * q);
+            let h2_d2 = (p_d2 - 2. * h2_d1 * r_d1 - h2 * r_d2) / q;
+            let d_d1 = -h2_d1;
+            let d_d2 = -h2_d2;
+
+            let u_lin = 1. - s / 32.;
+            let u = u_lin * u_lin;
+            let u_d1 = -u_lin / 16.;
+            let u_d2 = 1. / 512.;
+            let w = r0 / q;
+            let w_d1 = r_d1 / (q * q);
+            let w_d2 = (r_d2 * q - 2. * r_d1 * r_d1) / (q * q * q);
+            let b = v_q * u * w;
+            let b_d1 = v_q * (u_d1 * w + u * w_d1);
+            let b_d2 = v_q * (u_d2 * w + 2. * u_d1 * w_d1 + u * w_d2);
+            // Recover exact primal denominator from excess_quad = -B/D + 0.5*ln(D).
+            let mut den_q = -b / (r.excess_log_return - 0.5 * gap.ln());
+            den_q -= (-b / den_q + 0.5 * den_q.ln() - r.excess_log_return)
+                / (b / (den_q * den_q) + 0.5 / den_q);
+            assert!((den_q - gap).abs() < 2e-15);
+
+            let quad_d1_ref = -(b_d1 * den_q - b * d_d1) / (den_q * den_q) + 0.5 * d_d1 / den_q;
+            let quad_d2_ref =
+                -(b_d2 / den_q - 2. * b_d1 * d_d1 / (den_q * den_q) - b * d_d2 / (den_q * den_q)
+                    + 2. * b * d_d1 * d_d1 / (den_q * den_q * den_q))
+                    + 0.5 * (d_d2 * den_q - d_d1 * d_d1) / (den_q * den_q);
+            assert!(
+                rel_eq(rd.excess_log_return.d1[0], quad_d1_ref, 1e-11),
+                "quad d1 mismatch: ad={} ref={}",
+                rd.excess_log_return.d1[0],
+                quad_d1_ref
+            );
+            assert!(
+                rel_eq(rd.excess_log_return.d2[0][0], quad_d2_ref, 1e-11),
+                "quad d2 mismatch: ad={} ref={}",
+                rd.excess_log_return.d2[0][0],
+                quad_d2_ref
+            );
+
+            let (tv_quad, tg_quad) = TapeScope::value_and_gradient(&[7.], |x| {
+                let tv = TapeVar::from_f64;
+                try_evaluate_smooth_qe_step_real(
+                    tv(v_q),
+                    tv(0.),
+                    tv(1.),
+                    tv(32.),
+                    tv(v_q),
+                    x[0],
+                    tv(1.),
+                    rule,
+                )
+                .unwrap()
+                .excess_log_return
+            });
+            assert!(tv_quad.is_finite() && tg_quad[0].is_finite());
+            assert!(rel_eq(tv_quad, r.excess_log_return, 1e-14));
+            assert!(rel_eq(tg_quad[0], rd.excess_log_return.d1[0], 1e-12));
+        } else {
+            assert!(matches!(exp, Err(MlqmcError::Numerical(_))));
+            assert!(matches!(quad, Err(MlqmcError::Numerical(_))));
+            assert!(matches!(exp_d2, Err(MlqmcError::Numerical(_))));
+            assert!(matches!(quad_d2, Err(MlqmcError::Numerical(_))));
+
+            // Verify zero-leak TapeScope rollback on both active-branch failures.
+            let _guard = TapeScope::guard();
+            let sig_e_t = TapeScope::with_active(|t| t.input(sigma_e));
+            let sig_q_t = TapeScope::with_active(|t| t.input(7.));
+            let sentinel = sig_e_t * sig_e_t + sig_q_t * sig_q_t;
+            let mark = TapeScope::with_active(|t| {
+                t.set_mark();
+                t.mark()
+            });
+            assert_eq!(TapeScope::with_active(|t| t.len()), mark);
+
+            let tv = TapeVar::from_f64;
+            let exp_t = try_evaluate_smooth_qe_step_real(
+                tv(v_e),
+                tv(-1.),
+                tv(1.),
+                tv(10.),
+                tv(v_e),
+                sig_e_t,
+                tv(1.),
+                rule,
+            );
+            assert!(matches!(exp_t, Err(MlqmcError::Numerical(_))));
+            assert_eq!(TapeScope::with_active(|t| t.len()), mark);
+            assert_eq!(TapeScope::with_active(|t| t.mark()), mark);
+
+            let quad_t = try_evaluate_smooth_qe_step_real(
+                tv(v_q),
+                tv(0.),
+                tv(1.),
+                tv(32.),
+                tv(v_q),
+                sig_q_t,
+                tv(1.),
+                rule,
+            );
+            assert!(matches!(quad_t, Err(MlqmcError::Numerical(_))));
+            assert_eq!(TapeScope::with_active(|t| t.len()), mark);
+            assert_eq!(TapeScope::with_active(|t| t.mark()), mark);
+
+            let grad = TapeScope::gradient_from(sentinel);
+            assert!((grad.gradient(sig_e_t) - 2. * sigma_e).abs() < 1e-13);
+            assert!((grad.gradient(sig_q_t) - 14.).abs() < 1e-13);
+        }
+    }
+
+    // 2. Inactive-branch den_*_raw <= 0 AD safety checks in Dual2<1> and TapeVar
+    //    (matching central FD on the active branch).
+    let check_inactive_branch_ad = |label: &str,
+                                    v: f64,
+                                    z_v: f64,
+                                    kappa: f64,
+                                    sigma: f64,
+                                    rho: f64,
+                                    expected_psi: f64,
+                                    expected_w: f64| {
+        let primal =
+            try_evaluate_smooth_qe_step_real(v, z_v, 1., kappa, v, sigma, rho, rule).expect(label);
+        assert!((primal.psi - expected_psi).abs() < 1e-13, "{label}");
+        assert_eq!(primal.blend_weight, expected_w, "{label}");
+
+        let c = Dual2::<1>::from_value;
+        let d2 = try_evaluate_smooth_qe_step_real(
+            c(v),
+            c(z_v),
+            c(1.),
+            c(kappa),
+            c(v),
+            Dual2::variable(sigma, 0),
+            c(rho),
+            rule,
+        )
+        .expect(label);
+        assert!(d2.excess_log_return.all_lanes_finite(), "{label}");
+        assert!(d2.next_v.all_lanes_finite(), "{label}");
+        assert!(rel_eq(
+            d2.excess_log_return.val,
+            primal.excess_log_return,
+            1e-14
+        ));
+        assert!(rel_eq(d2.next_v.val, primal.next_v, 1e-14));
+
+        let h = 1e-5;
+        let up = try_evaluate_smooth_qe_step_real(v, z_v, 1., kappa, v, sigma + h, rho, rule)
+            .expect(label);
+        let dn = try_evaluate_smooth_qe_step_real(v, z_v, 1., kappa, v, sigma - h, rho, rule)
+            .expect(label);
+        for (field, jet, f0, fp, fm) in [
+            (
+                "excess_log_return",
+                d2.excess_log_return,
+                primal.excess_log_return,
+                up.excess_log_return,
+                dn.excess_log_return,
+            ),
+            ("next_v", d2.next_v, primal.next_v, up.next_v, dn.next_v),
+        ] {
+            let fd1 = (fp - fm) / (2. * h);
+            let fd2 = (fp - 2. * f0 + fm) / (h * h);
+            assert!(
+                rel_eq(jet.d1[0], fd1, 1e-6),
+                "{label} {field} d1 mismatch: ad={} fd={}",
+                jet.d1[0],
+                fd1
+            );
+            assert!(
+                rel_eq(jet.d2[0][0], fd2, 1e-4),
+                "{label} {field} d2 mismatch: ad={} fd={}",
+                jet.d2[0][0],
+                fd2
+            );
+        }
+
+        let (tv_ex, tg_ex) = TapeScope::value_and_gradient(&[sigma], |x| {
+            let tv = TapeVar::from_f64;
+            try_evaluate_smooth_qe_step_real(
+                tv(v),
+                tv(z_v),
+                tv(1.),
+                tv(kappa),
+                tv(v),
+                x[0],
+                tv(rho),
+                rule,
+            )
+            .unwrap()
+            .excess_log_return
+        });
+        assert!(tv_ex.is_finite() && tg_ex[0].is_finite(), "{label}");
+        assert!(rel_eq(tv_ex, primal.excess_log_return, 1e-14), "{label}");
+        assert!(
+            rel_eq(tg_ex[0], d2.excess_log_return.d1[0], 1e-12),
+            "{label} TapeVar excess_log_return grad mismatch: {} vs {}",
+            tg_ex[0],
+            d2.excess_log_return.d1[0]
+        );
+
+        let (tv_nv, tg_nv) = TapeScope::value_and_gradient(&[sigma], |x| {
+            let tv = TapeVar::from_f64;
+            try_evaluate_smooth_qe_step_real(
+                tv(v),
+                tv(z_v),
+                tv(1.),
+                tv(kappa),
+                tv(v),
+                x[0],
+                tv(rho),
+                rule,
+            )
+            .unwrap()
+            .next_v
+        });
+        assert!(tv_nv.is_finite() && tg_nv[0].is_finite(), "{label}");
+        assert!(rel_eq(tv_nv, primal.next_v, 1e-14), "{label}");
+        assert!(
+            rel_eq(tg_nv[0], d2.next_v.d1[0], 1e-12),
+            "{label} TapeVar next_v grad mismatch: {} vs {}",
+            tg_nv[0],
+            d2.next_v.d1[0]
+        );
+    };
+
+    // 2a. psi = 2.0 (>= 1.8, active exponential branch with den_e_raw > 0) while
+    //     inactive quadratic denominator den_q_raw < 0 (select_ge_zero guard at heston_qe.rs:300).
+    let (kappa_a, sigma_a, rho_a) = (10., 6., 0.9);
+    let t2_a = (1. - (-2. * kappa_a).exp()) / (2. * kappa_a);
+    let v_a = 0.5 * sigma_a * sigma_a * t2_a;
+    let a_sigma_a = rho_a * (1. + 0.5 * kappa_a - 0.25 * rho_a * sigma_a);
+    let den_e_raw_a = 1. - (a_sigma_a / sigma_a) * 0.5 * v_a * (2. + 1.);
+    let den_q_raw_a = 1. - a_sigma_a * sigma_a * t2_a / (1. + (1. - 0.5 * 1.9_f64).sqrt());
+    assert!(den_e_raw_a > 0.05 && den_q_raw_a < -0.02);
+    check_inactive_branch_ad(
+        "psi=2.0 inactive den_q_raw<0",
+        v_a,
+        1.,
+        kappa_a,
+        sigma_a,
+        rho_a,
+        2.,
+        1.,
+    );
+
+    // 2b. psi = 1.0 (<= 1.2, active quadratic branch with den_q_raw > 0) while
+    //     inactive exponential denominator den_e_raw < 0.
+    let (kappa_b, sigma_b, rho_b) = (20., 6., 0.9);
+    let t2_b = (1. - (-2. * kappa_b).exp()) / (2. * kappa_b);
+    let v_b = sigma_b * sigma_b * t2_b;
+    let a_sigma_b = rho_b * (1. + 0.5 * kappa_b - 0.25 * rho_b * sigma_b);
+    let den_q_raw_b = 1. - a_sigma_b * sigma_b * t2_b / (1. + 0.5_f64.sqrt());
+    let den_e_raw_b = 1. - (a_sigma_b / sigma_b) * 0.5 * v_b * (1.1 + 1.);
+    assert!(den_q_raw_b > 0.2 && den_e_raw_b < -0.3);
+    check_inactive_branch_ad(
+        "psi=1.0 inactive den_e_raw<0",
+        v_b,
+        0.5,
+        kappa_b,
+        sigma_b,
+        rho_b,
+        1.,
+        0.,
+    );
+
+    // 2c. 8-lane SIMD TapeVar8 mixed batch directly exercising heston_qe.rs:341
+    //     (some lanes psi > 1.2 with den_e_raw > 0, other lanes psi <= 1.2 with den_e_raw <= 0).
+    let mut mixed_spec = HestonMlqmcSpec::new(100., 0.02, 0., 2., 1.3, 0.5, 0.3, 1.4, 0.95, 2);
+    mixed_spec.integrated_var_rule = rule;
+    mixed_spec.antithetic_fine_pair = false;
+    let payoff = HestonMlqmcPayoff::EuropeanCall { strike: 100. };
+    let alloc = MlqmcFixedAllocation {
+        log2_points_per_level: vec![3],
+        replicates: 1,
+        seed: 7,
+        sobol_family: SobolFamily::JoeKuoD6,
+        direction_seed: 1,
+        scramble_mode: MlqmcScrambleMode::OwenDigitalNet,
+    };
+    let mut tree = HierarchicalSobolTree::try_new(
+        2,
+        0,
+        1,
+        1.,
+        alloc.sobol_family,
+        alloc.direction_seed,
+        derive_mlqmc_scramble_seed(alloc.seed, 0, 0),
+        alloc.scramble_mode,
+    )
+    .unwrap();
+    let (mut saw_active_exp, mut saw_inactive_neg_den_e) = (false, false);
+    let decay = (-0.5_f64).exp();
+    let loss1 = 1. - decay;
+    let decay_int = loss1 / 0.5;
+    let a_sigma_m = 0.95 * (1. + 0.5 * 0.5 - 0.25 * 0.95 * 1.4);
+    for ordinal in 0..8_u32 {
+        let inc = tree.sample_increments_at(ordinal).unwrap();
+        let z0 = inc.fine_dw[0] * 2_f64.sqrt();
+        let s0 = try_evaluate_smooth_qe_step_real(1.3, z0, 1., 0.5, 0.3, 1.4, 0.95, rule).unwrap();
+        let v1 = s0.next_v;
+        let m1 = v1 * decay + 0.3 * loss1;
+        let t2_1 = decay_int * (0.5 + 0.5 * v1 * decay / m1);
+        let psi1 = 1.4 * 1.4 * t2_1 / m1;
+        let den_e1 = 1. - (a_sigma_m / 1.4) * 0.5 * m1 * (psi1.max(1.1) + 1.);
+        if psi1 > 1.2 && den_e1 > 0. {
+            saw_active_exp = true;
+        }
+        if psi1 <= 1.2 && den_e1 <= 0. {
+            saw_inactive_neg_den_e = true;
+        }
+    }
+    assert!(
+        saw_active_exp && saw_inactive_neg_den_e,
+        "expected mixed 8-lane SIMD chunk with both active exp (den_e>0) and inactive exp (den_e<=0)"
+    );
+
+    let simd = try_price_and_greeks_heston_mlqmc_simd_aad(&mixed_spec, &payoff, &alloc).unwrap();
+    let (tape_val, tape_grad) = TapeScope::value_and_gradient(
+        &[
+            mixed_spec.spot,
+            mixed_spec.v0,
+            mixed_spec.kappa,
+            mixed_spec.theta,
+            mixed_spec.sigma_v,
+            mixed_spec.rho,
+        ],
+        |x| {
+            let tv = TapeVar::from_f64;
+            let mut ts = HestonMlqmcSpec::new(
+                x[0],
+                tv(mixed_spec.rate),
+                tv(mixed_spec.dividend),
+                tv(mixed_spec.maturity),
+                x[1],
+                x[2],
+                x[3],
+                x[4],
+                x[5],
+                mixed_spec.base_steps,
+            );
+            ts.integrated_var_rule = rule;
+            ts.antithetic_fine_pair = false;
+            try_price_heston_mlqmc_real(
+                &ts,
+                &HestonMlqmcPayoff::EuropeanCall { strike: tv(100.) },
+                &alloc,
+            )
+            .unwrap()
+        },
+    );
+    assert!(rel_eq(simd.price, tape_val, 1e-12));
+    for (name, sg, tg) in [
+        ("delta", simd.delta, tape_grad[0]),
+        ("dv0", simd.dv0, tape_grad[1]),
+        ("dkappa", simd.dkappa, tape_grad[2]),
+        ("dtheta", simd.dtheta, tape_grad[3]),
+        ("dsigma_v", simd.dsigma_v, tape_grad[4]),
+        ("drho", simd.drho, tape_grad[5]),
+    ] {
+        assert!(sg.is_finite() && tg.is_finite(), "{name}");
+        assert!(
+            rel_eq(sg, tg, 1e-11),
+            "{name} SIMD vs TapeVar: {sg} vs {tg}"
+        );
+    }
+}
+
+#[test]
+fn heston_sampled_digital_and_cash_payoffs_use_the_same_unrounded_return() {
+    let a = single_step_allocation();
+    let e = 1e-30;
+    for s in [1e-60, 100., 1e60] {
+        let mut h = HestonMlqmcSpec::new(s, 0., 0., 1., e * e, 1., e * e, 0., 1., 1);
+        // Perfect correlation leaves only the first Sobol coordinate.
+        // Every sampled shock is nonzero. The two digitals partition the paths.
+        let first = |d| projected_sample_average(&a, d, |z| z[0].max(0.));
+        for pre in [true, false] {
+            h.use_conditional_pre_integration = pre;
+            let price = |p| try_price_heston_mlqmc_real(&h, &p, &a).unwrap();
+            let call = price(HestonMlqmcPayoff::EuropeanCall { strike: s });
+            let c = price(HestonMlqmcPayoff::DigitalCall {
+                strike: s,
+                payout: 1.,
+            });
+            let p = price(HestonMlqmcPayoff::DigitalPut {
+                strike: s,
+                payout: 1.,
+            });
+            assert_eq!(c + p, 1.);
+            assert!((call / (s * e) - first(if pre { 1 } else { 2 })).abs() < 2e-14);
+            let avg = price(HestonMlqmcPayoff::ArithmeticAsianCall { strike: s });
+            let far = price(HestonMlqmcPayoff::DownAndOutCall {
+                strike: s,
+                barrier: 0.1 * s,
+            });
+            assert!((avg / (s * e) - 0.5 * first(2)).abs() < 2e-14);
+            assert!((far / (s * e) - first(2)).abs() < 2e-14);
+        }
+        // With zero correlation the stock is driven by the second normal.
+        h.rho = 0.;
+        let payoff = HestonMlqmcPayoff::EuropeanCall { strike: s };
+        let simd = try_price_and_greeks_heston_mlqmc_simd_aad(&h, &payoff, &a).unwrap();
+        let limit = projected_sample_average(&a, 2, |z| z[1].max(0.));
+        assert!((simd.price / (s * e) - limit).abs() < 2e-14);
+        let exercised = projected_sample_average(&a, 2, |z| f64::from(z[1] > 0.));
+        assert!((simd.delta - exercised).abs() < 2e-14);
+        assert!(((simd.dv0 + simd.dtheta) * 2. * e / s - limit).abs() < 2e-14);
+    }
+}
+
+#[test]
+fn smooth_qe_uses_a_finite_integrated_variance_when_endpoint_sum_overflows() {
+    for rule in [
+        HestonIntegratedVarRule::ExactMeanSimpson,
+        HestonIntegratedVarRule::Trapezoidal,
+    ] {
+        // V is deterministic and constant. The integrated variance is V dt.
+        for dt in [1e-306, 1e-308, f64::from_bits(1)] {
+            let step = try_evaluate_smooth_qe_step_real(1e308, 0., dt, 1e308, 1e308, 0., 0., rule)
+                .unwrap();
+            assert!((step.orthogonal_integrated_var / (1e308 * dt) - 1.).abs() < 3e-15);
+            assert!((step.next_v / 1e308 - 1.).abs() < 2e-15);
+        }
+    }
+}
+
+#[test]
+fn sampled_milstein_paths_resolve_small_moves_in_both_coordinates() {
+    let alloc = single_step_allocation();
+    let e = 1e-30;
+    let s = 100.;
+    let expected = projected_sample_average(&alloc, 1, |z| z[0].max(0.));
+    let exercised = projected_sample_average(&alloc, 1, |z| f64::from(z[0] > 0.));
+    for scheme in [
+        MlqmcGbmScheme::AntitheticLogMilstein,
+        MlqmcGbmScheme::AntitheticMilstein,
+    ] {
+        let mut spec = GbmLocalVolMlqmcSpec::single_asset(s, e, 0., 0., 1., 1, scheme);
+        spec.pre_integrate = false;
+        let price = |p| try_price_gbm_mlqmc_real(&spec, &p, &alloc).unwrap();
+        let p = MlqmcPayoff::EuropeanCall { strike: s };
+        let simd = try_price_and_greeks_gbm_mlqmc_simd_aad(&spec, &p, &alloc).unwrap();
+        assert!((simd.price / (s * e) - expected).abs() < 2e-14);
+        assert!((simd.deltas[0] - exercised).abs() < 2e-14);
+        assert!((price(p) / (s * e) - expected).abs() < 2e-14);
+        let asian = price(MlqmcPayoff::ArithmeticAsianCall { strike: s });
+        let barrier = price(MlqmcPayoff::DownAndOutCall {
+            strike: s,
+            barrier: s.next_down(),
+        });
+        assert!((asian / (s * e) - 0.5 * expected).abs() < 2e-14);
+        assert!((barrier / (s * e) - expected).abs() < 2e-14);
+        assert_eq!(
+            price(MlqmcPayoff::BasketDigitalCall {
+                strike: s,
+                payout: 1.
+            }),
+            exercised
+        );
+        assert_eq!(
+            price(MlqmcPayoff::WorstOfDigitalPut {
+                strikes: vec![s],
+                payout: 1.
+            }),
+            1. - exercised
+        );
+
+        let mut pair = narrow_pair(s, e, 0., 0.);
+        pair.scheme = scheme;
+        pair.pre_integrate = false;
+        let price = |p| try_price_gbm_mlqmc_real(&pair, &p, &alloc).unwrap() / (s * e);
+        let avg = projected_sample_average(&alloc, 2, |z| 0.5 * (z[0] + z[1]).max(0.));
+        let spread = projected_sample_average(&alloc, 2, |z| 0.5 * (z[0] - z[1]).max(0.));
+        assert!((price(MlqmcPayoff::BasketCall { strike: s }) - avg).abs() < 2e-14);
+        assert!((price(MlqmcPayoff::MargrabeExchange) - spread).abs() < 2e-14);
+        let barrier = MlqmcPayoff::TwoAssetContinuousBarrier {
+            barriers: [s.next_down(), s.next_up()],
+            is_down: [true, false],
+            payoff: TwoAssetBarrierPayoff::BasketCall { strike: s },
+        };
+        assert!((price(barrier) - avg).abs() < 2e-14);
+    }
+}
+
+#[test]
+fn true_digital_ties_pay_both_sides_and_large_drift_preserves_moneyness() {
+    let a = MlqmcFixedAllocation {
+        replicates: 1,
+        log2_points_per_level: vec![0],
+        ..single_step_allocation()
+    };
+    // Choose the rate to cancel this exact draw before testing the tie.
+    let z = projected_sample_average(&a, 1, |z| z[0]);
+    let rule = HestonIntegratedVarRule::ExactMeanSimpson;
+    let v = 0.125_f64.powi(2);
+    let r = -try_evaluate_smooth_qe_step_real(v, z, 1., 1., v, 0., 1., rule)
+        .unwrap()
+        .excess_log_return;
+    let h = HestonMlqmcSpec::new(100., r, 0., 1., v, 1., v, 0., 1., 1);
+    for p in [
+        HestonMlqmcPayoff::DigitalCall {
+            strike: 100.,
+            payout: 1.,
+        },
+        HestonMlqmcPayoff::DigitalPut {
+            strike: 100.,
+            payout: 1.,
+        },
+    ] {
+        assert_eq!(try_price_heston_mlqmc_real(&h, &p, &a).unwrap(), (-r).exp());
+        let simd = try_price_and_greeks_heston_mlqmc_simd_aad(&h, &p, &a).unwrap();
+        assert!((simd.price - (-r).exp()).abs() < 2e-15);
+    }
+    // A long negative carry leaves both terminal spot and strike far
+    // below S0, where subtracting S0 would destroy the residual.
+    let mut g = GbmLocalVolMlqmcSpec::single_asset(
+        100.,
+        1e-30,
+        70.,
+        0.,
+        1.,
+        1,
+        MlqmcGbmScheme::AntitheticLogMilstein,
+    );
+    g.pre_integrate = false;
+    let p = MlqmcPayoff::EuropeanPut { strike: 1e-27 };
+    let value = try_price_gbm_mlqmc_real(&g, &p, &a).unwrap();
+    assert!((value - (1e-27 - 100. * (-70_f64).exp())).abs() < 3e-41);
+}
+
+#[test]
+fn european_discounted_asset_keeps_rate_dividend_and_time_risk() {
+    let a = single_step_allocation();
+    // With negligible volatility each draw is on the same exercise branch.
+    // Compute the discounted spot and strike independently in cash.
+    for (s, k, q, r) in [
+        (1e300, 5e299, 780., 780.),
+        (1e300, 2e300, 780., 780.),
+        (1., 1e300, 0., 740.),
+    ] {
+        let cash = |x: f64, y: f64| (x.ln() - y).exp();
+        let stock = cash(s, q);
+        let bond = cash(k, r);
+        let is_call = stock > bond;
+        let sign = if is_call { 1. } else { -1. };
+        let pv = sign * (stock - bond);
+        let gbm = if is_call {
+            MlqmcPayoff::EuropeanCall { strike: k }
+        } else {
+            MlqmcPayoff::EuropeanPut { strike: k }
+        };
+        let heston = if is_call {
+            HestonMlqmcPayoff::EuropeanCall { strike: k }
+        } else {
+            HestonMlqmcPayoff::EuropeanPut { strike: k }
+        };
+        for pre in [true, false] {
+            let mut g = GbmLocalVolMlqmcSpec::single_asset(
+                s,
+                1e-30,
+                q,
+                r,
+                1.,
+                1,
+                MlqmcGbmScheme::AntitheticLogMilstein,
+            );
+            let mut h = HestonMlqmcSpec::new(s, r, q, 1., 1e-60, 1., 1e-60, 0., 0., 1);
+            g.pre_integrate = pre;
+            h.use_conditional_pre_integration = pre;
+            let v = try_price_and_greeks_gbm_mlqmc_simd_aad(&g, &gbm, &a).unwrap();
+            let w = try_price_and_greeks_heston_mlqmc_simd_aad(&h, &heston, &a).unwrap();
+            for x in [
+                try_price_gbm_mlqmc_real(&g, &gbm, &a).unwrap(),
+                try_price_heston_mlqmc_real(&h, &heston, &a).unwrap(),
+                v.price,
+                w.price,
+            ] {
+                assert!((x / pv - 1.).abs() < 1e-13);
+            }
+            for (dr, dq, dt) in [
+                (
+                    v.rate_sensitivity,
+                    v.div_sensitivities[0],
+                    v.maturity_sensitivity,
+                ),
+                (w.drate, w.ddiv, w.dmaturity),
+            ] {
+                assert!((dr / bond - sign).abs() < 2e-13, "{dr} vs {bond}");
+                assert!((dq / stock + sign).abs() < 2e-13);
+                assert!((dt - sign * (r * bond - q * stock)).abs() < 5e-13 * pv * r);
+            }
+        }
+    }
 }

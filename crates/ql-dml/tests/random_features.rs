@@ -67,6 +67,38 @@ fn weighted_integer_rows_match_expanded_rows() {
 }
 
 #[test]
+fn weighted_constant_columns_keep_their_exact_origin_and_unit_scale() {
+    let opts = RandomFeatureFitOptions {
+        hidden_units: 3,
+        ..Default::default()
+    };
+    for n in [3, 6, 11] {
+        let x = vec![vec![0.1]; n];
+        let y = vec![vec![1.]; n];
+        let model = RandomFeatureRegressor::fit(&x, &y, None, opts).unwrap();
+        assert_eq!(model.feature_mean, [0.1]);
+        assert_eq!(model.feature_std, [1.]);
+        let at_mean = model.predict(&[0.1]).unwrap()[0];
+        let bumped = model.predict(&[0.1 + 1e-9]).unwrap()[0];
+        let slope = model.jacobian(&[0.1]).unwrap()[0][0];
+        assert!((bumped - at_mean - slope * 1e-9).abs() < 1e-14);
+    }
+
+    // Ignore the disabled outlier and retain the tiny variation in column two.
+    let x = [
+        vec![-1., 0.],
+        vec![0.1, 0.],
+        vec![0.1, 1e-200],
+        vec![0.1, 2e-200],
+    ];
+    let y = [vec![0.], vec![1.], vec![2.], vec![3.]];
+    let model = RandomFeatureRegressor::fit(&x, &y, Some(&[0., 1., 2., 1.]), opts).unwrap();
+    assert_eq!(model.feature_mean[0], 0.1);
+    assert_eq!(model.feature_std[0], 1.);
+    assert!((model.feature_std[1] / 1e-200 - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-14);
+}
+
+#[test]
 fn weighted_standardization_handles_extreme_feature_units() {
     let opts = options(9, RandomFeatureActivation::Tanh);
     let y = [vec![-1.0], vec![1.0]];
@@ -225,4 +257,47 @@ fn malformed_inputs_are_rejected() {
         model.predict(&[1.0, 2.0]),
         Err(RandomFeatureError::PredictionDimensionMismatch)
     ));
+}
+
+#[test]
+fn tanh_jacobian_preserves_small_slopes_after_input_rescaling() {
+    for (bias, amplitude, scale) in [(200., 1e-200, 1e-200), (375., 1., 1e-300)] {
+        let model = RandomFeatureRegressor {
+            activation: RandomFeatureActivation::Tanh,
+            seed: 1,
+            lambda: 0.1,
+            input_dim: 1,
+            output_dim: 1,
+            feature_mean: vec![0.0],
+            feature_std: vec![scale],
+            hidden_weights: vec![vec![1.0]],
+            hidden_bias: vec![bias],
+            readout: vec![vec![0.0, amplitude]],
+        };
+        let sech = 1.0 / bias.cosh();
+        let expected = (amplitude / scale * sech) * sech;
+        let actual = model.jacobian(&[0.0]).unwrap()[0][0];
+        assert!((actual / expected - 1.0).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn tanh_jacobian_survives_saturation_in_small_feature_units() {
+    let model = RandomFeatureRegressor {
+        activation: RandomFeatureActivation::Tanh,
+        seed: 1,
+        lambda: 1e-8,
+        input_dim: 1,
+        output_dim: 1,
+        feature_mean: vec![0.],
+        feature_std: vec![1e-16],
+        hidden_weights: vec![vec![0.5]],
+        hidden_bias: vec![0.],
+        readout: vec![vec![0., 1.]],
+    };
+    for x in [-4e-15, 4e-15] {
+        let expected = 0.5 / (20.0_f64.cosh().powi(2) * 1e-16);
+        let got = model.jacobian(&[x]).unwrap()[0][0];
+        assert!((got - expected).abs() < 1e-14, "{got} vs {expected}");
+    }
 }

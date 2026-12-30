@@ -2,8 +2,9 @@
 //! specified under the payment measure; a projection curve is not a joint law.
 use crate::{
     LocalRfrExposure, LocalRfrFixing, LocalRfrJointError, LocalRfrJointModel,
-    local_rfr_joint_excess,
+    local_rfr_joint::{accrue_known, joint_excess},
 };
+use ql_ad::ScaledJetCoeff as Wide;
 use ql_curves::{IndexObservation, RateIndexError, YieldTermStructure};
 use ql_instruments::{
     CashflowDiscount, DatedCashflowError, IndexMarket, OvernightAveraging, OvernightCoupon,
@@ -73,33 +74,35 @@ impl DatedJointOvernightCoupon {
     pub fn cash<C: ?Sized>(
         &self,
         market: &IndexMarket<'_, C>,
-        mut model: LocalRfrJointModel,
+        model: LocalRfrJointModel,
         mut lookup: impl FnMut(IndexObservation) -> Option<(f64, f64)>,
     ) -> Result<JointOvernightCash, JointOvernightError> {
         let coupon = &self.coupon;
-        let inside = coupon.convention().daily_spread;
+        let inside = if coupon.convention().daily_spread {
+            self.spread
+        } else {
+            0.
+        };
+        let annual = coupon.index().is_annual_effective();
         if !model.floor.is_finite() || !model.cap.is_finite() || model.floor > model.cap {
             return Err(LocalRfrJointError::InvalidInput.into());
         }
         if self.gearing == 0. {
-            return self.cash_from_growth(0., true);
+            return self.cash_from_growth(Wide::ZERO, true);
         }
         if model.floor == model.cap {
-            let mut log_growth = 0.;
+            if annual && model.floor <= -1. {
+                return Err(JointOvernightError::InvalidTerms);
+            }
+            let mut growth = Wide::ZERO;
             for r in coupon.resets() {
                 let x = r.weight * model.floor;
-                if !x.is_finite() || x <= -1. {
+                if !annual && (!x.is_finite() || x <= -1.) {
                     return Err(JointOvernightError::InvalidTerms);
                 }
-                log_growth += x.ln_1p();
+                growth = accrue_known(growth, Wide::from_f64(model.floor), r.weight, annual);
             }
-            return self.cash_from_growth(log_growth.exp_m1(), true);
-        }
-        let mut scale = 0f64;
-        if inside {
-            // 1+w*(s+clip(r,L-s,U-s)) = (1+w*s)*(1+w/(1+w*s)*clip(r,L-s,U-s)).
-            model.floor -= self.spread;
-            model.cap -= self.spread;
+            return self.cash_from_growth(growth, true);
         }
         let mut exposures = Vec::with_capacity(coupon.resets().len());
         let mut previous = None;
@@ -118,10 +121,13 @@ impl DatedJointOvernightCoupon {
                     Some(h) => LocalRfrFixing::Known(h),
                     // A future shifted-lognormal fixing can never lie below its
                     // support. Historical observations are not constrained by it.
-                    None if matches!(model.marginal, crate::OptionletModel::ShiftedLognormal{shift}
-                        if shift.is_finite() && shift>=0. && model.cap <= -shift) =>
+                    None if let crate::OptionletModel::ShiftedLognormal { shift } =
+                        model.marginal
+                        && shift.is_finite()
+                        && shift >= 0.
+                        && model.cap <= inside - shift =>
                     {
-                        LocalRfrFixing::Known(model.cap)
+                        LocalRfrFixing::Known(-shift)
                     }
                     None => {
                         let (mean, total_std_dev) = lookup(obs)
@@ -136,43 +142,26 @@ impl DatedJointOvernightCoupon {
                 previous = Some((obs.fixing_date, law));
                 law
             };
-            let mut weight = reset.weight;
-            if inside {
-                let x = weight * self.spread;
-                if !x.is_finite() || x <= -1. {
-                    return Err(JointOvernightError::InvalidTerms);
-                }
-                scale += x.ln_1p();
-                weight /= 1. + x;
-            }
             exposures.push(LocalRfrExposure {
                 fixing_date: obs.fixing_date,
-                weight,
+                weight: reset.weight,
                 fixing,
             });
         }
-        let excess = local_rfr_joint_excess(&exposures, model)?;
-        let growth = if inside {
-            scale.exp().mul_add(excess, scale.exp_m1())
-        } else {
-            excess
-        };
+        let growth = joint_excess(&exposures, model, inside, annual)?;
         self.cash_from_growth(growth, all_known)
     }
     fn cash_from_growth(
         &self,
-        growth: f64,
+        growth: Wide,
         all_known: bool,
     ) -> Result<JointOvernightCash, JointOvernightError> {
-        let rate = self.gearing.mul_add(
-            growth / self.coupon.compounding_fraction()?,
-            if self.coupon.convention().daily_spread {
-                0.
-            } else {
-                self.spread
-            },
-        );
-        let amount = rate * self.coupon.accrual_fraction() * self.notional;
+        let mut rate = growth * self.gearing / self.coupon.compounding_fraction()?;
+        if !self.coupon.convention().daily_spread {
+            rate = rate + Wide::from_f64(self.spread);
+        }
+        let amount = (rate * self.coupon.accrual_fraction() * self.notional).to_f64();
+        let rate = rate.to_f64();
         if !rate.is_finite() || !amount.is_finite() {
             return Err(JointOvernightError::InvalidValue);
         }
@@ -196,12 +185,7 @@ impl DatedJointOvernightCoupon {
             return Err(JointOvernightError::InvalidValue);
         }
         let pay = self.coupon.payment_date();
-        if !dates.entitled(pay)
-            || self
-                .coupon
-                .ex_coupon_date()
-                .is_some_and(|ex| ex <= dates.settlement)
-        {
+        if !dates.entitled_coupon(pay, self.coupon.ex_coupon_date()) {
             return Ok(0.);
         }
         let cash = self.cash(market, model, lookup)?;

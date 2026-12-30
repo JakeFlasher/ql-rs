@@ -105,6 +105,68 @@ fn tightly_spaced_strikes_recover_the_original_law() {
 }
 
 #[test]
+fn calendar_widening_survives_equal_rounded_normalized_premiums() {
+    let c = 1. / 3.;
+    let data = [
+        row(1., 3., &[(1., c, c)]),
+        row(2., 2., &[(1., 0., 0.4)]),
+        row(3., 1., &[(1., c, c)]),
+    ];
+    let fit = repair_call_quotes(&data, 2.).unwrap();
+    check_fit(&data, 2., &fit);
+    // The first premium is exactly 1. Half of the gap between 1/3 and
+    // its rounded value must be absorbed by each side of the calendar.
+    let width = (-3_f64).mul_add(c, 1.) / 6.;
+    assert!(width > 0.);
+    assert!((fit.normalized_widening / width - 1.).abs() < 1e-14);
+    let mut same = [data[0].clone(), data[0].clone()];
+    same[1].expiry = 2.;
+    same[1].quotes[0].bid = 1_f64.next_down();
+    same[1].quotes[0].ask = 1_f64.next_down();
+    let fit = repair_call_quotes(&same, 2.).unwrap();
+    assert!((fit.normalized_widening / ((1. - 1_f64.next_down()) / 6.) - 1.).abs() < 1e-14);
+}
+
+#[test]
+fn exact_repair_prices_the_original_butterfly_in_contract_units() {
+    for ticks in [1, 2, 4, 5] {
+        let premium = f64::from_bits(0.5_f64.to_bits() - ticks);
+        let data = [1., 2.].map(|expiry| CallQuoteSlice {
+            expiry,
+            forward: 3.,
+            quotes: [(3., 1.), (4.5, premium)]
+                .map(|(strike, bid)| CallQuote {
+                    strike,
+                    bid,
+                    ask: bid,
+                })
+                .to_vec(),
+        });
+        let fit = repair_call_quotes(&data, 2.).unwrap();
+        assert_eq!(fit.normalized_widening, 0.);
+        // The middle atom is (C(3) - 2 C(4.5) + C(6)) / 1.5.
+        // Dividing the two premiums separately by three loses this difference.
+        let scale = 2_f64.powi(52);
+        let expected = scale * (1. - 2. * premium) / 1.5;
+        let price = fit.slices[0]
+            .payoff_bounds(&fit.slices[1], |x, _| if x == 4.5 { scale } else { 0. })
+            .unwrap();
+        for bound in [price.lower, price.upper] {
+            assert!((bound.value - expected).abs() < 1e-14);
+        }
+    }
+
+    // Extra later knots can bind even when all earlier quotes are exact.
+    let data = [
+        row(1., 1., &[(1., 0.25, 0.25)]),
+        row(2., 1., &[(0.5, 0.5, 0.5), (1.5, 0., 0.)]),
+    ];
+    let fit = repair_call_quotes(&data, 2.).unwrap();
+    check_fit(&data, 2., &fit);
+    assert_eq!(fit.slices[0].normalized_strikes, [0.5, 1.5]);
+}
+
+#[test]
 fn matching_rounded_call_spreads_preserve_the_interior_atom() {
     for t in [1e-20, 1e-240, f64::from_bits(1)] {
         let data = [row(
@@ -264,4 +326,61 @@ fn fitted_laws_price_actual_spot_levels_under_deterministic_carry() {
     let mut broken = b.clone();
     broken.forward = 0.;
     assert!(a.payoff_bounds(&broken, |_, _| 1.).is_err());
+}
+
+#[test]
+fn exact_intrinsic_near_atm_is_a_point_mass_in_any_units() {
+    for f in [0.03_f64, 1.3, 100.] {
+        for k in [f - 0.001, f.next_down()] {
+            let quotes = [k, f]
+                .map(|strike| CallQuote {
+                    strike,
+                    bid: f - strike,
+                    ask: f - strike,
+                })
+                .to_vec();
+            let row = CallQuoteSlice {
+                expiry: 1.,
+                forward: f,
+                quotes,
+            };
+            let fit = repair_call_quotes(&[row], 2.).unwrap();
+            assert_eq!(fit.normalized_widening, 0.);
+            let s = &fit.slices[0];
+            assert_eq!(s.call_prices, [f - k, 0.]);
+            assert_eq!(s.normalized_strikes, [1.]);
+            assert_eq!(s.probabilities, [1.]);
+        }
+    }
+}
+
+#[test]
+fn one_ulp_of_call_time_value_survives_an_adjacent_intrinsic_knot() {
+    let k = 0.5 - 2_f64.powi(-51);
+    let p = 0.5_f64.next_up();
+    let data = [row(1., 1., &[(k, 1. - k, 1. - k), (0.5, p, p)])];
+    let fit = repair_call_quotes(&data, 1.5).unwrap();
+    let s = &fit.slices[0];
+    assert_eq!(fit.normalized_widening, 0.);
+    assert_eq!(s.normalized_strikes[0], k);
+    assert_eq!(s.probabilities[0], 0.25);
+}
+
+#[test]
+fn an_adjacent_bid_and_ask_stay_ordered_next_to_the_forward() {
+    let f = 1.3_f64;
+    let strike = f.next_down();
+    let bid = 1.5 * (f - strike);
+    let slice = CallQuoteSlice {
+        expiry: 1.,
+        forward: f,
+        quotes: vec![CallQuote {
+            strike,
+            bid,
+            ask: bid.next_up(),
+        }],
+    };
+    let fit = repair_call_quotes(&[slice], 2.).unwrap();
+    assert_eq!(fit.normalized_widening, 0.);
+    assert_eq!(fit.slices[0].call_prices, [bid.next_up()]);
 }

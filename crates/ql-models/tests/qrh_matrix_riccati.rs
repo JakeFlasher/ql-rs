@@ -1270,3 +1270,429 @@ fn qrh_tapevar_adjoint_overflow_rejected_with_zero_tape_leak_and_dynamic_n5_pari
         );
     }
 }
+
+#[test]
+fn geometric_lift_survives_close_grid_edges_and_nearly_half_hurst() {
+    for (hurst, ratio) in [(0.1, 1_f64.next_up()), (0.5_f64.next_down(), 2.)] {
+        let grid = QrhMatrixRiccatiSpec::with_rough_lift(
+            0.3, 0.1, 0.01, 1., 0., 0.5, -0.7, hurst, 4, ratio,
+        )
+        .unwrap();
+        assert_eq!(grid.rho, -0.7);
+        // Equal bin masses in both limits. At H=1/2 rates become
+        // logarithmic means of the geometric interval endpoints.
+        for (i, (&w, &g)) in grid
+            .factor_weights
+            .iter()
+            .zip(&grid.factor_mean_reversions)
+            .enumerate()
+        {
+            assert!((w - 0.25).abs() < 5e-16);
+            let expected = ratio.powi(i as i32 - 2) * (ratio - 1.) / ratio.ln();
+            assert!((g / expected - 1.).abs() < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn fast_factors_contribute_to_the_entire_vix_window() {
+    let w = 30. / 365.;
+    for gamma in [10., 1e3, 1e4, 1e5] {
+        let spec = QrhMatrixRiccatiSpec::<f64> {
+            a: 1.,
+            b: 0.1,
+            c: 0.003,
+            lambda: 0.5,
+            eta: 0.2,
+            theta0: 0.,
+            factor_weights: vec![1.],
+            factor_mean_reversions: vec![gamma],
+            initial_factors: vec![0.4],
+            ..Default::default()
+        };
+        let m = QrhMatrixRiccatiModel::try_new(&spec).unwrap();
+        let (a, b, c) = m.vix2_quadratic_coefficients(w).unwrap();
+        // Scalar Gaussian OU mean and variance integrated analytically.
+        let k = gamma + 0.5;
+        let d = |x: f64| -(-x).exp_m1() / x;
+        let q = d(2. * k * w);
+        assert!((a - (0.013 + 0.01 / (2. * k) * (1. - q))).abs() < 1e-13);
+        assert!((b[0] / (-0.2 * d(k * w)) - 1.).abs() < 2e-10);
+        assert!((c[0] / q - 1.).abs() < 2e-10);
+    }
+}
+
+#[test]
+fn zero_expiry_preserves_the_generator_and_rejects_nonfinite_outputs() {
+    use ql_models::ComplexUnitLogCharFunc;
+    let c = Dual2::<1>::from_value;
+    let t = Dual2::variable(0., 0);
+    let spec = QrhMatrixRiccatiSpec {
+        a: c(1.),
+        b: c(0.),
+        c: c(0.01),
+        lambda: c(1.),
+        eta: c(0.4),
+        factor_weights: vec![c(1.)],
+        factor_mean_reversions: vec![c(2.)],
+        initial_factors: vec![c(0.5)],
+        ..Default::default()
+    };
+    let m = QrhMatrixRiccatiModel::try_new(&spec).unwrap();
+    let (means, cov) = m.factor_gaussian_moments(t).unwrap();
+    assert!((means[0].d1[0] + 1.5).abs() < 1e-14);
+    assert!((means[0].d2[0][0] - 4.5).abs() < 1e-14);
+    assert!((cov[0].d1[0] - 0.16).abs() < 1e-14);
+    assert!((cov[0].d2[0][0] + 0.96).abs() < 1e-14);
+    let cf = m.try_ln_char_func(Complex::from_f64(0.5, 0.), t).unwrap();
+    assert!((cf.re.d1[0] + 0.125 * 0.26).abs() < 1e-15);
+    assert!((cf.im.d1[0] + 0.25 * 0.26).abs() < 1e-15);
+    assert!((m.log_return_cumulants_8(t)[1].d1[0] - 0.26).abs() < 1e-14);
+    let bad = QrhMatrixRiccatiSpec::<f64> {
+        a: f64::MAX,
+        b: 100.,
+        ..Default::default()
+    };
+    assert!(try_price_qrh_matrix_riccati_spx(&bad, 100., &[100.], 0., 0., 0., true, None).is_err());
+}
+
+#[test]
+fn vix_quadratic_pricing_is_homogeneous_in_volatility_units() {
+    let price = |s: f64| {
+        let spec = QrhMatrixRiccatiSpec::<f64> {
+            a: s * s,
+            b: 0.,
+            c: 0.,
+            lambda: 1.,
+            eta: 0.4,
+            factor_weights: vec![1.],
+            factor_mean_reversions: vec![2.],
+            initial_factors: vec![0.],
+            ..Default::default()
+        };
+        try_price_qrh_matrix_riccati_vix(&spec, 0.5, 30. / 365., &[s * 0.2], 1.).unwrap()
+    };
+    let base = price(1.);
+    assert!(base.call_prices[0] > 0.);
+    for s in [1e-8, 1e8] {
+        let v = price(s);
+        assert!((v.vix_future / s - base.vix_future).abs() < 1e-11);
+        assert!((v.call_prices[0] / s - base.call_prices[0]).abs() < 1e-11);
+        assert!((v.put_prices[0] / s - base.put_prices[0]).abs() < 1e-11);
+        assert!((v.implied_vols[0] - base.implied_vols[0]).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn black_limit_resolves_carry_below_the_spot_rounding_unit() {
+    let spec = QrhMatrixRiccatiSpec::<f64> {
+        a: 0.,
+        c: 0.,
+        ..Default::default()
+    };
+    let p =
+        try_price_qrh_matrix_riccati_spx(&spec, 1e16, &[1e16], 1e-18, 0., 1., true, None).unwrap();
+    assert!((p.option_prices[0] - 0.01).abs() < 1e-16);
+    assert_eq!(p.implied_vols[0], 0.);
+}
+
+#[test]
+fn vix_window_preserves_cross_terms_for_slow_and_fast_factors() {
+    let spec = QrhMatrixRiccatiSpec::<f64> {
+        a: 1.,
+        b: 0.1,
+        c: 0.003,
+        lambda: 0.,
+        factor_weights: vec![0.4, 0.6],
+        factor_mean_reversions: vec![0.4, 10000.],
+        ..Default::default()
+    };
+    let w = 30. / 365.;
+    let m = QrhMatrixRiccatiModel::try_new(&spec).unwrap();
+    let (a, b, g) = m.vix2_quadratic_coefficients(w).unwrap();
+    let avg = |k: f64| -(-k * w).exp_m1() / (k * w);
+    assert!((a - 0.013).abs() < 1e-14);
+    for i in 0..2 {
+        assert!((b[i] / (-0.2 * m.weights[i] * avg(m.gammas[i])) - 1.).abs() < 1e-10);
+        for j in 0..2 {
+            let expected = m.weights[i] * m.weights[j] * avg(m.gammas[i] + m.gammas[j]);
+            assert!((g[2 * i + j] / expected - 1.).abs() < 1e-10);
+        }
+    }
+}
+
+#[test]
+fn vix_options_match_direct_gaussian_integration_and_wing_bounds() {
+    // Conditional integration over independent standard normals, splitting
+    // the inner integral at the two roots of W(x) = K².
+    let price = |n: usize, eta: f64| {
+        let spec = QrhMatrixRiccatiSpec::<f64> {
+            a: 1.,
+            b: 0.2,
+            c: 0.,
+            lambda: 1.,
+            eta,
+            factor_weights: vec![1. / n as f64; n],
+            factor_mean_reversions: vec![2., 5.][..n].to_vec(),
+            initial_factors: vec![0.; n],
+            ..Default::default()
+        };
+        try_price_qrh_matrix_riccati_vix(
+            &spec,
+            0.5,
+            30. / 365.,
+            &[0.1, 0.2, 0.21, 0.7, 1., 2., 1e10],
+            1.,
+        )
+        .unwrap()
+    };
+    for (n, eta, atm, wing) in [
+        (1, 1e-5, 1.4070281196e-6, 0.),
+        (2, 1e-5, 1.1502453853136372e-6, 0.),
+        (1, 0.4, 0.06146220333894743, 7.924815081722217e-6),
+        (2, 0.4, 0.051020698862855915, 2.2077479846393733e-7),
+    ] {
+        let v = price(n, eta);
+        assert!(
+            v.call_prices.windows(2).all(|p| p[1] <= p[0] + 1e-16),
+            "{:?}",
+            v.call_prices
+        );
+        assert!(
+            (v.call_prices[1] - atm).abs() < 2e-12,
+            "{:?}",
+            v.call_prices
+        );
+        assert!(
+            (v.call_prices[3] - wing).abs() < 1e-13,
+            "{:?}",
+            v.call_prices
+        );
+        for ((&k, &call), &put) in v.strikes.iter().zip(&v.call_prices).zip(&v.put_prices) {
+            assert!((call - put - (v.vix_future - k)).abs() <= 2e-14 * k);
+            assert!(0. <= call && call <= v.vix_future && 0. <= put && put <= k);
+        }
+    }
+}
+
+#[test]
+fn vix_at_zero_expiry_retains_conditional_gaussian_risk() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let spec = QrhMatrixRiccatiSpec {
+        a: c(1.),
+        b: c(0.2),
+        c: c(0.01),
+        lambda: c(1.),
+        eta: c(0.4),
+        factor_weights: vec![c(1.)],
+        factor_mean_reversions: vec![c(2.)],
+        initial_factors: vec![c(0.)],
+        ..Default::default()
+    };
+    let w = 30. / 365.;
+    let m = QrhMatrixRiccatiModel::try_new(&spec).unwrap();
+    let (a, b, g) = m.vix2_quadratic_coefficients(w).unwrap();
+    let (a, b, g) = (a.val, b[0].val, g[0].val);
+    let r =
+        try_price_qrh_matrix_riccati_vix(&spec, D::variable(0., 0), w, &[c(0.1)], c(1.)).unwrap();
+    // Y has zero mean and variance v = .16(1-exp(-6t))/6. Expand
+    // sqrt(a + b Y + g Y²) through E[Y⁴] = 3v².
+    let slope = g / (2. * a.sqrt()) - b * b / (8. * a.powf(1.5));
+    let curvature = 6.
+        * (-g * g / (8. * a.powf(1.5)) + 3. * b * b * g / (16. * a.powf(2.5))
+            - 5. * b.powi(4) / (128. * a.powf(3.5)));
+    assert!((r.vix2_mean.d1[0] - 0.16 * g).abs() < 1e-14);
+    assert!((r.vix2_variance.d1[0] - 0.16 * b * b).abs() < 1e-14);
+    assert!((r.vix_future.d1[0] - 0.16 * slope).abs() < 1e-14);
+    assert!((r.vix_future.d2[0][0] - (0.16 * 0.16 * curvature - 0.96 * slope)).abs() < 1e-13);
+    assert_eq!(r.call_prices[0].d1, r.vix_future.d1);
+}
+
+#[test]
+fn vix_future_resolves_a_small_positive_variance_floor() {
+    let spec = QrhMatrixRiccatiSpec::<f64> {
+        a: 1.,
+        b: 0.,
+        c: 0.,
+        lambda: 1.,
+        eta: 1.,
+        factor_weights: vec![1.],
+        factor_mean_reversions: vec![2.],
+        initial_factors: vec![0.],
+        ..Default::default()
+    };
+    // W = c + s² Z², Z standard normal. With x=c/(4s²), the mean
+    // of sqrt(W) is c exp(x) (K0(x)+K1(x)) / (2s sqrt(2 pi)).
+    for (w, expected) in [
+        (1e-10, 0.3175227924582398),
+        (1e-6, 0.3175261170242139),
+        (1e-4, 0.3177398903585793),
+        (1e-3, 0.3191167799276889),
+    ] {
+        let r = try_price_qrh_matrix_riccati_vix(&spec, 0.5, w, &[0.3], 1.).unwrap();
+        assert!(
+            (r.vix_future - expected).abs() < 5e-14,
+            "{w} {:?}",
+            r.vix_future
+        );
+    }
+}
+
+#[test]
+fn vix_centers_the_observation_before_squaring() {
+    // With no drift and no diffusion, a constant state exactly at b
+    // leaves only the variance floor, however small compared to b².
+    for (b, x, c) in [(0.2, 0.2, 1e-20), (1e8, 1e8 + 0.001, 0.)] {
+        let spec = QrhMatrixRiccatiSpec::<f64> {
+            a: 1.,
+            b,
+            c,
+            lambda: 0.,
+            eta: 0.,
+            factor_weights: vec![1.],
+            factor_mean_reversions: vec![0.],
+            initial_factors: vec![x],
+            ..Default::default()
+        };
+        let r = try_price_qrh_matrix_riccati_vix(&spec, 0.5, 30. / 365., &[1e-11], 1.).unwrap();
+        assert_eq!(r.vix_future, ((x - b) * (x - b) + c).sqrt());
+    }
+}
+
+#[test]
+fn nearly_deterministic_vix_keeps_the_jensen_bound() {
+    let spec = QrhMatrixRiccatiSpec::<f64> {
+        a: 1.,
+        b: 0.2,
+        c: 0.,
+        lambda: 1.,
+        eta: 1e-8,
+        factor_weights: vec![1.],
+        factor_mean_reversions: vec![0.1],
+        initial_factors: vec![0.],
+        ..Default::default()
+    };
+    let r = try_price_qrh_matrix_riccati_vix(&spec, 0.5, 30. / 365., &[0.2], 1.).unwrap();
+    assert!(r.vix_future <= r.vix2_mean.sqrt() + 2e-16);
+    assert!(r.call_prices[0] > 0.);
+}
+
+#[test]
+fn stiff_gaussian_limit_matches_spx_transform_and_time_cumulants() {
+    use ql_models::ComplexUnitLogCharFunc;
+    for speed in [1e8, 1e18] {
+        let spec = QrhMatrixRiccatiSpec::<f64> {
+            a: 1.,
+            b: 0.1,
+            c: 0.003,
+            lambda: 0.,
+            eta: 0.,
+            factor_weights: vec![1.],
+            factor_mean_reversions: vec![speed],
+            initial_factors: vec![0.3],
+            ..Default::default()
+        };
+        let m = QrhMatrixRiccatiModel::try_new(&spec).unwrap();
+        // Integrate (.3 exp(-speed t) - .1)² + .003 from 0 to 1.
+        let v = 0.013 - 0.06 / speed + 0.09 / (2. * speed);
+        let k = m.log_return_cumulants_8(1.);
+        assert!(
+            (k[0] + v * 0.5).abs() < 2e-15 && (k[1] - v).abs() < 2e-15,
+            "{speed} {k:?}"
+        );
+        assert_eq!(&k[2..], &[0.; 6]);
+        let cf = m.try_ln_char_func(Complex::one(), 1.).unwrap();
+        assert!((cf.re + v * 0.5).abs() < 2e-15 && (cf.im + v * 0.5).abs() < 2e-15);
+    }
+}
+
+#[test]
+fn coincident_factor_rates_preserve_vix_curvature_as_they_separate() {
+    fn price<T: Real>(w: f64, x: T) -> [T; 2] {
+        let c = T::from_f64;
+        let spec = QrhMatrixRiccatiSpec {
+            a: c(1.),
+            b: c(0.2),
+            c: c(0.01),
+            lambda: c(1.),
+            eta: c(0.4),
+            factor_weights: vec![c(w), c(1. - w)],
+            factor_mean_reversions: vec![c(2.) + x, c(2.) - x],
+            initial_factors: vec![c(0.), c(0.)],
+            ..Default::default()
+        };
+        let r =
+            try_price_qrh_matrix_riccati_vix(&spec, c(0.5), 30. / 365., &[c(0.2)], c(1.)).unwrap();
+        [r.vix_future, r.call_prices[0]]
+    }
+    let h = 0.001;
+    for w in [0.2, 0.5, 0.8] {
+        let ad = price(w, Dual2::<1>::variable(0., 0));
+        let p = price(w, h);
+        let m = price(w, -h);
+        for i in 0..2 {
+            let fd = (p[i] + m[i] - 2. * ad[i].val) / (h * h);
+            assert!(
+                (ad[i].d2[0][0] - fd).abs() < 2e-8,
+                "{w} {i} {fd} {:?}",
+                ad[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn distant_vix_calls_retain_the_gaussian_tail() {
+    // Direct standard-normal tail integration after shifting each
+    // semi-infinite interval to its quadratic exercise boundary.
+    let spec = QrhMatrixRiccatiSpec::<f64> {
+        a: 1.,
+        b: 0.2,
+        c: 0.,
+        lambda: 1.,
+        eta: 0.4,
+        factor_weights: vec![1.],
+        factor_mean_reversions: vec![2.],
+        initial_factors: vec![0.],
+        ..Default::default()
+    };
+    let v = try_price_qrh_matrix_riccati_vix(&spec, 0.5, 30. / 365., &[1., 2., 4.], 1.).unwrap();
+    let expected = [
+        2.0169404488615343e-10,
+        2.505200064983211e-39,
+        1.4217205286131703e-161,
+    ];
+    for (&c, reference) in v.call_prices.iter().zip(expected) {
+        assert!((c / reference - 1.).abs() < 1e-10, "{c:e} {reference:e}");
+    }
+}
+
+#[test]
+fn vix_puts_resolve_the_lower_tail_and_respect_the_innovation_floor() {
+    let price = |n: usize, eta: f64| {
+        let spec = QrhMatrixRiccatiSpec::<f64> {
+            a: 1.,
+            b: 0.2,
+            c: 0.,
+            lambda: 1.,
+            eta,
+            factor_weights: vec![1. / n as f64; n],
+            factor_mean_reversions: vec![2., 5.][..n].to_vec(),
+            initial_factors: vec![0.; n],
+            ..Default::default()
+        };
+        try_price_qrh_matrix_riccati_vix(&spec, 0.5, 30. / 365., &[0.01, 0.05, 0.1, 0.17], 1.)
+            .unwrap()
+    };
+    for n in [1, 2] {
+        let r = price(n, 0.4);
+        assert_eq!(&r.put_prices[..2], &[0., 0.]);
+        assert_eq!(&r.implied_vols[..2], &[0., 0.]);
+    }
+    // Normal integration over the two exercise roots, centered on
+    // the endpoint nearest the Gaussian mean.
+    let r = price(1, 0.01);
+    assert!((r.put_prices[2] / 5.159614385901e-182 - 1.).abs() < 1e-10);
+    assert!((r.put_prices[3] / 3.421874747080e-21 - 1.).abs() < 1e-10);
+}

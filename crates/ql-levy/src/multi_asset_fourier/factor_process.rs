@@ -1,12 +1,12 @@
 use super::{
-    Cx, GaussianSingularGap, apply_spread_parity, gaussian_log_ratio_variance, gaussian_spread,
-    probe_without_tape, validate_hurd_zhou_contour,
+    Cx, GaussianSingularGap, apply_spread_parity, gaussian_spread, validate_hurd_zhou_contour,
 };
+use crate::time_changed_and_sato::PricingExponent;
 use crate::{
     BlackScholesLevy, CgmyProcess, KouJumpDiffusion, LevyModel, MertonJumpDiffusion, QlError,
     VarianceGamma,
 };
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff};
 use ql_instruments::OptionType;
 
 /// Heterogeneous sum type wrapping every built-in [`LevyModel`] for multi-factor composition.
@@ -60,6 +60,26 @@ impl<T: Real> LevyModel<T> for LevyComponent<T> {
         dispatch_levy_component!(self, m => m.gaussian_diffusion_vol())
     }
 
+    fn conditional_merton(&self) -> Option<MertonJumpDiffusion<T>> {
+        dispatch_levy_component!(self, m => m.conditional_merton())
+    }
+
+    fn conditional_component(&self) -> Option<Self> {
+        dispatch_levy_component!(self, m => m.conditional_component())
+    }
+
+    fn tilted_real_exponent(&self, u: T, beta: T) -> Option<T> {
+        dispatch_levy_component!(self, m => m.tilted_real_exponent(u, beta))
+    }
+
+    fn centered_exponent(&self, u: T, beta: T) -> Option<(T, T)> {
+        dispatch_levy_component!(self, m => m.centered_exponent(u, beta))
+    }
+
+    fn centered_increment(&self, u: T, eta: T, a: T, b: T, step: T) -> Option<(T, T)> {
+        dispatch_levy_component!(self, m => m.centered_increment(u, eta, a, b, step))
+    }
+
     fn martingale_compensator(&self) -> T {
         dispatch_levy_component!(self, m => m.martingale_compensator())
     }
@@ -100,11 +120,131 @@ fn require_moment_finite<T: Real, M: LevyModel<T>>(
     }
 }
 
+// The public drift is defined against the uncentered Lévy process.
+// Pricing must pair any centered exponent with its own compensator.
+#[derive(Clone, Copy)]
+enum ExponentBasis {
+    Raw,
+    Pricing,
+}
+impl ExponentBasis {
+    fn compensator<T: Real>(self, m: &impl LevyModel<T>) -> T {
+        match self {
+            Self::Raw => m.martingale_compensator(),
+            Self::Pricing => m.pricing_compensator(),
+        }
+    }
+
+    fn factor_moment<T: Real>(self, m: &impl LevyModel<T>, a: T) -> T {
+        match self {
+            Self::Raw => m.char_exponent_shifted(T::zero(), a).0,
+            Self::Pricing => m.pricing_exponent(T::zero(), a).0,
+        }
+    }
+}
+
 #[inline]
-pub(super) fn raw_unit_cumulants<T: Real, M: LevyModel<T>>(model: &M) -> (T, T, T) {
+pub(super) fn pricing_unit_cumulants<T: Real, M: LevyModel<T>>(model: &M) -> (T, T, T) {
     let (c1_rn, c2, c4) = model.cumulants(T::zero(), T::zero(), T::one());
-    let k1 = c1_rn - model.martingale_compensator();
+    let k1 = c1_rn - model.pricing_compensator();
     (k1, c2, c4)
+}
+
+// Keep both standard deviations unsquared until we know the loadings and
+// clock. A reciprocal change of factor units leaves all moments unchanged.
+#[derive(Clone, Copy)]
+struct FactorVariance<T>(T, T);
+
+impl<T: Real> FactorVariance<T> {
+    fn of(model: &impl LevyModel<T>) -> Self {
+        if let Some(s) = model.gaussian_diffusion_vol() {
+            Self(s, s)
+        } else {
+            Self(model.cumulants(T::zero(), T::zero(), T::one()).1, T::one())
+        }
+    }
+
+    fn covariance(self, a: T, b: T, t: T) -> T {
+        T::sum_products(&[(ScaledJetCoeff::from_f64(1.), [a, self.0, b, self.1, t])])
+    }
+}
+
+fn loaded_cumulants<T: Real>(model: &impl LevyModel<T>, a: T, t: T) -> MarginalCumulants<T> {
+    if let Some(s) = model.gaussian_diffusion_vol() {
+        let variance = FactorVariance(s, s).covariance(a, a, t);
+        return MarginalCumulants {
+            c1: -variance * 0.5,
+            c2: variance,
+            c4: T::zero(),
+        };
+    }
+    let one = ScaledJetCoeff::from_f64(1.);
+    let (u, v, w) = pricing_unit_cumulants(model);
+    let shift = ExponentBasis::Pricing.factor_moment(model, a);
+    MarginalCumulants {
+        c1: T::sum_products(&[(one, [a, u, t]), (-one, [T::one(), shift, t])]),
+        c2: FactorVariance(v, T::one()).covariance(a, a, t),
+        c4: T::sum_products(&[(one, [a, a, a, a, w, t])]),
+    }
+}
+
+impl<T: Real> MarginalCumulants<T> {
+    fn add(&mut self, other: Self) {
+        self.c1 += other.c1;
+        self.c2 += other.c2;
+        self.c4 += other.c4;
+    }
+
+    fn checked(self) -> Result<Self, QlError> {
+        if self.c2.val() < 0.
+            || ![self.c1, self.c2, self.c4]
+                .iter()
+                .all(|v| v.all_lanes_finite())
+        {
+            Err(QlError::InvalidArgument(
+                "invalid loaded marginal cumulants",
+            ))
+        } else {
+            Ok(self)
+        }
+    }
+}
+
+fn finite_covariance<T: Real>(x: T) -> Result<T, QlError> {
+    x.all_lanes_finite()
+        .then_some(x)
+        .ok_or(QlError::InvalidArgument("non-finite log-return covariance"))
+}
+
+// Correlation is invariant to a separate change of units on either
+// marginal. Normalize before squaring even when a unit variance would
+// itself underflow. The binary scales cancel from every derivative.
+fn factor_correlation<T: Real>(terms: &[(FactorVariance<T>, [T; 2])]) -> Result<T, QlError> {
+    let shifts = [0, 1].map(|i| {
+        terms
+            .iter()
+            .filter_map(|(v, a)| {
+                let weight =
+                    ScaledJetCoeff::from_f64(v.0.val()) * v.1.val() * a[i].val() * a[i].val();
+                (!weight.is_zero()).then_some(weight.exp2.div_euclid(2))
+            })
+            .max()
+    });
+    let [Some(x), Some(y)] = shifts else {
+        return Err(QlError::InvalidArgument(
+            "correlation undefined for zero-variance marginal",
+        ));
+    };
+    let scales = [x, y];
+    let cov = |i: usize, j: usize| {
+        let w = ScaledJetCoeff::from_f64(1.).scale_exp2(-scales[i] - scales[j]);
+        let mut out = T::zero();
+        for &(v, a) in terms {
+            out += T::sum_products(&[(w, [v.0, a[i], v.1, a[j]])]);
+        }
+        out
+    };
+    finite_covariance(cov(0, 1) / (cov(0, 0).sqrt() * cov(1, 1).sqrt()))
 }
 
 /// General $d$-asset Ballotta–Bonfiglioli (2016) linear factor Lévy process:
@@ -190,7 +330,7 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> MultiAssetFactorLevy<T, Z, Y> {
                 }
             }
             for j in 0..d {
-                let mu = self.risk_neutral_drift_unchecked(j);
+                let mu = self.drift_unchecked(j, ExponentBasis::Raw);
                 if !mu.all_lanes_finite() {
                     return Err(QlError::InvalidArgument(
                         "non-finite multi-asset risk-neutral drift compensator",
@@ -201,11 +341,11 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> MultiAssetFactorLevy<T, Z, Y> {
         })
     }
 
-    fn risk_neutral_drift_unchecked(&self, asset: usize) -> T {
+    fn drift_unchecked(&self, asset: usize, basis: ExponentBasis) -> T {
         let mut mu = self.risk_free_rate - self.dividend_yields[asset]
-            + self.idiosyncratic[asset].martingale_compensator();
+            + basis.compensator(&self.idiosyncratic[asset]);
         for (z, &a) in self.factors.iter().zip(&self.loadings[asset]) {
-            mu -= z.char_exponent_shifted(T::zero(), a).0;
+            mu -= basis.factor_moment(z, a);
         }
         mu
     }
@@ -217,7 +357,7 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> MultiAssetFactorLevy<T, Z, Y> {
             if asset >= self.dimension() {
                 return Err(QlError::InvalidArgument("asset index out of bounds"));
             }
-            Ok(self.risk_neutral_drift_unchecked(asset))
+            Ok(self.drift_unchecked(asset, ExponentBasis::Raw))
         })
     }
 
@@ -226,7 +366,7 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> MultiAssetFactorLevy<T, Z, Y> {
         ql_ad::TapeScope::rollback_on_err(|| {
             self.validate()?;
             Ok((0..self.dimension())
-                .map(|j| self.risk_neutral_drift_unchecked(j))
+                .map(|j| self.drift_unchecked(j, ExponentBasis::Raw))
                 .collect())
         })
     }
@@ -276,20 +416,12 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> MultiAssetFactorLevy<T, Z, Y> {
                     "invalid asset index or expiry for cumulants",
                 ));
             }
-            let (mut k1, mut k2, mut k4) = raw_unit_cumulants(&self.idiosyncratic[asset]);
-            k1 += self.risk_neutral_drift_unchecked(asset);
+            let mut cumulants = loaded_cumulants(&self.idiosyncratic[asset], T::one(), expiry);
+            cumulants.c1 += (self.risk_free_rate - self.dividend_yields[asset]) * expiry;
             for (z, &a) in self.factors.iter().zip(&self.loadings[asset]) {
-                let (z1, z2, z4) = raw_unit_cumulants(z);
-                let a2 = a * a;
-                k1 += a * z1;
-                k2 += a2 * z2;
-                k4 += a2 * a2 * z4;
+                cumulants.add(loaded_cumulants(z, a, expiry));
             }
-            Ok(MarginalCumulants {
-                c1: k1 * expiry,
-                c2: k2 * expiry,
-                c4: k4 * expiry,
-            })
+            cumulants.checked()
         })
     }
 
@@ -303,16 +435,19 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> MultiAssetFactorLevy<T, Z, Y> {
                     "invalid indices or expiry for covariance",
                 ));
             }
-            let mut unit_cov = if i == j {
-                raw_unit_cumulants(&self.idiosyncratic[i]).1
+            let mut cov = if i == j {
+                FactorVariance::of(&self.idiosyncratic[i]).covariance(T::one(), T::one(), expiry)
             } else {
                 T::zero()
             };
             for (k, z) in self.factors.iter().enumerate() {
-                let z2 = raw_unit_cumulants(z).1;
-                unit_cov += self.loadings[i][k] * self.loadings[j][k] * z2;
+                cov += FactorVariance::of(z).covariance(
+                    self.loadings[i][k],
+                    self.loadings[j][k],
+                    expiry,
+                );
             }
-            Ok(unit_cov * expiry)
+            finite_covariance(cov)
         })
     }
 
@@ -324,26 +459,24 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> MultiAssetFactorLevy<T, Z, Y> {
                 return Err(QlError::InvalidArgument("invalid expiry for covariance"));
             }
             let d = self.dimension();
-            let factor_vars: Vec<T> = self
-                .factors
-                .iter()
-                .map(|z| raw_unit_cumulants(z).1)
-                .collect();
-            let idio_vars: Vec<T> = self
-                .idiosyncratic
-                .iter()
-                .map(|y| raw_unit_cumulants(y).1)
-                .collect();
+            let factor_vars: Vec<_> = self.factors.iter().map(FactorVariance::of).collect();
             let mut mat = vec![vec![T::zero(); d]; d];
             for i in 0..d {
                 for j in i..d {
-                    let mut cov = if i == j { idio_vars[i] } else { T::zero() };
-                    for (k, &zv) in factor_vars.iter().enumerate() {
-                        cov += self.loadings[i][k] * self.loadings[j][k] * zv;
+                    let mut cov = if i == j {
+                        FactorVariance::of(&self.idiosyncratic[i]).covariance(
+                            T::one(),
+                            T::one(),
+                            expiry,
+                        )
+                    } else {
+                        T::zero()
+                    };
+                    for (k, var) in factor_vars.iter().enumerate() {
+                        cov += var.covariance(self.loadings[i][k], self.loadings[j][k], expiry);
                     }
-                    let scaled = cov * expiry;
-                    mat[i][j] = scaled;
-                    mat[j][i] = scaled;
+                    mat[i][j] = finite_covariance(cov)?;
+                    mat[j][i] = cov;
                 }
             }
             Ok(mat)
@@ -353,16 +486,30 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> MultiAssetFactorLevy<T, Z, Y> {
     /// Exact time-invariant pairwise log-return linear correlation $\operatorname{Corr}(X_i, X_j)$.
     pub fn correlation(&self, i: usize, j: usize) -> Result<T, QlError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            let cov = self.covariance(i, j, T::one())?;
-            let vi = self.covariance(i, i, T::one())?;
-            let vj = self.covariance(j, j, T::one())?;
-            let denom = (vi * vj).sqrt();
-            if denom.val() <= 0.0 {
-                return Err(QlError::InvalidArgument(
-                    "correlation undefined for zero-variance marginal",
+            self.validate()?;
+            if i >= self.dimension() || j >= self.dimension() {
+                return Err(QlError::InvalidArgument("invalid indices for correlation"));
+            }
+            let mut terms = Vec::with_capacity(self.factors.len() + 2);
+            if i == j {
+                terms.push((FactorVariance::of(&self.idiosyncratic[i]), [T::one(); 2]));
+            } else {
+                terms.push((
+                    FactorVariance::of(&self.idiosyncratic[i]),
+                    [T::one(), T::zero()],
+                ));
+                terms.push((
+                    FactorVariance::of(&self.idiosyncratic[j]),
+                    [T::zero(), T::one()],
                 ));
             }
-            Ok(cov / denom)
+            for (k, z) in self.factors.iter().enumerate() {
+                terms.push((
+                    FactorVariance::of(z),
+                    [self.loadings[i][k], self.loadings[j][k]],
+                ));
+            }
+            factor_correlation(&terms)
         })
     }
 
@@ -385,10 +532,10 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> MultiAssetFactorLevy<T, Z, Y> {
             let mut re = T::zero();
             let mut im = T::zero();
             for j in 0..d {
-                let mu_j = self.risk_neutral_drift_unchecked(j);
+                let mu_j = self.drift_unchecked(j, ExponentBasis::Pricing);
                 re -= eps[j] * mu_j;
                 im += u[j] * mu_j;
-                let (yr, yi) = self.idiosyncratic[j].char_exponent_shifted(u[j], -eps[j]);
+                let (yr, yi) = self.idiosyncratic[j].pricing_exponent(u[j], -eps[j]);
                 re += yr;
                 im += yi;
             }
@@ -400,7 +547,7 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> MultiAssetFactorLevy<T, Z, Y> {
                     uk += a * u[j];
                     bk -= a * eps[j];
                 }
-                let (zr, zi) = z.char_exponent_shifted(uk, bk);
+                let (zr, zi) = z.pricing_exponent(uk, bk);
                 re += zr;
                 im += zi;
             }
@@ -434,7 +581,7 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> MultiAssetFactorLevy<T, Z, Y> {
         Z: Clone,
         Y: Clone,
     {
-        probe_without_tape(|| self.validate())?;
+        ql_ad::TapeScope::probe(|| self.validate())?;
         let d = self.dimension();
         if i >= d || j >= d || i == j {
             return Err(QlError::InvalidArgument(
@@ -608,7 +755,7 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> FactorLevyProcess2D<T, Z, Y> {
     /// Return cached `(sigma1, sigma2, rho)` only when all public factor/loading/idiosyncratic
     /// fields exactly match the constructed primal bits and AD lanes/nodes.
     #[inline]
-    fn exact_bs_params(&self) -> Option<(T, T, T)> {
+    pub(super) fn exact_bs_params(&self) -> Option<(T, T, T)> {
         let cache = self.exact_bs_params.as_ref()?;
         if self.factors.len() != 1 || self.loadings.len() != 1 {
             return None;
@@ -680,7 +827,7 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> FactorLevyProcess2D<T, Z, Y> {
                     "asset-2 factor loading outside factor moment strip",
                 )?;
             }
-            let [mu1, mu2] = self.risk_neutral_drifts_unchecked();
+            let [mu1, mu2] = self.drifts_unchecked(ExponentBasis::Raw);
             if !mu1.all_lanes_finite() || !mu2.all_lanes_finite() {
                 return Err(QlError::InvalidArgument(
                     "non-finite 2D risk-neutral drift compensators",
@@ -691,7 +838,11 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> FactorLevyProcess2D<T, Z, Y> {
     }
 
     #[inline]
-    pub(super) fn risk_neutral_drifts_unchecked(&self) -> [T; 2] {
+    pub(super) fn pricing_drifts_unchecked(&self) -> [T; 2] {
+        self.drifts_unchecked(ExponentBasis::Pricing)
+    }
+
+    fn drifts_unchecked(&self, basis: ExponentBasis) -> [T; 2] {
         if let Some((sig1, sig2, _)) = self.exact_bs_params() {
             return [
                 self.risk_free_rate - self.dividend_yields[0] - sig1 * sig1 * 0.5,
@@ -699,12 +850,12 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> FactorLevyProcess2D<T, Z, Y> {
             ];
         }
         let mut mu1 = self.risk_free_rate - self.dividend_yields[0]
-            + self.idiosyncratic[0].martingale_compensator();
+            + basis.compensator(&self.idiosyncratic[0]);
         let mut mu2 = self.risk_free_rate - self.dividend_yields[1]
-            + self.idiosyncratic[1].martingale_compensator();
+            + basis.compensator(&self.idiosyncratic[1]);
         for (z, a) in self.factors.iter().zip(&self.loadings) {
-            mu1 -= z.char_exponent_shifted(T::zero(), a[0]).0;
-            mu2 -= z.char_exponent_shifted(T::zero(), a[1]).0;
+            mu1 -= basis.factor_moment(z, a[0]);
+            mu2 -= basis.factor_moment(z, a[1]);
         }
         [mu1, mu2]
     }
@@ -713,7 +864,7 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> FactorLevyProcess2D<T, Z, Y> {
     pub fn risk_neutral_drifts(&self) -> Result<[T; 2], QlError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             self.validate()?;
-            Ok(self.risk_neutral_drifts_unchecked())
+            Ok(self.drifts_unchecked(ExponentBasis::Raw))
         })
     }
 
@@ -754,52 +905,23 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> FactorLevyProcess2D<T, Z, Y> {
             if !expiry.all_lanes_finite() || expiry.val() < 0.0 {
                 return Err(QlError::InvalidArgument("invalid expiry for 2D cumulants"));
             }
-            if let Some((sig1, sig2, _)) = self.exact_bs_params() {
-                let v1 = sig1 * sig1;
-                let v2 = sig2 * sig2;
-                let mu1 = self.risk_free_rate - self.dividend_yields[0] - v1 * 0.5;
-                let mu2 = self.risk_free_rate - self.dividend_yields[1] - v2 * 0.5;
-                return Ok([
-                    MarginalCumulants {
-                        c1: mu1 * expiry,
-                        c2: v1 * expiry,
-                        c4: T::zero(),
-                    },
-                    MarginalCumulants {
-                        c1: mu2 * expiry,
-                        c2: v2 * expiry,
-                        c4: T::zero(),
-                    },
-                ]);
+            let from_vol =
+                |sigma: T| loaded_cumulants(&BlackScholesLevy { sigma }, T::one(), expiry);
+            let mut moments = if let Some((x, y, _)) = self.exact_bs_params() {
+                [from_vol(x), from_vol(y)]
+            } else {
+                let mut a = loaded_cumulants(&self.idiosyncratic[0], T::one(), expiry);
+                let mut b = loaded_cumulants(&self.idiosyncratic[1], T::one(), expiry);
+                for (z, &[u, v]) in self.factors.iter().zip(&self.loadings) {
+                    a.add(loaded_cumulants(z, u, expiry));
+                    b.add(loaded_cumulants(z, v, expiry));
+                }
+                [a, b]
+            };
+            for (m, q) in moments.iter_mut().zip(self.dividend_yields) {
+                m.c1 += (self.risk_free_rate - q) * expiry;
             }
-            let [mu1, mu2] = self.risk_neutral_drifts_unchecked();
-            let (mut k1_1, mut k2_1, mut k4_1) = raw_unit_cumulants(&self.idiosyncratic[0]);
-            let (mut k1_2, mut k2_2, mut k4_2) = raw_unit_cumulants(&self.idiosyncratic[1]);
-            k1_1 += mu1;
-            k1_2 += mu2;
-            for (z, a) in self.factors.iter().zip(&self.loadings) {
-                let (z1, z2, z4) = raw_unit_cumulants(z);
-                let a1_2 = a[0] * a[0];
-                let a2_2 = a[1] * a[1];
-                k1_1 += a[0] * z1;
-                k2_1 += a1_2 * z2;
-                k4_1 += a1_2 * a1_2 * z4;
-                k1_2 += a[1] * z1;
-                k2_2 += a2_2 * z2;
-                k4_2 += a2_2 * a2_2 * z4;
-            }
-            Ok([
-                MarginalCumulants {
-                    c1: k1_1 * expiry,
-                    c2: k2_1 * expiry,
-                    c4: k4_1 * expiry,
-                },
-                MarginalCumulants {
-                    c1: k1_2 * expiry,
-                    c2: k2_2 * expiry,
-                    c4: k4_2 * expiry,
-                },
-            ])
+            Ok([moments[0].checked()?, moments[1].checked()?])
         })
     }
 
@@ -812,21 +934,39 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> FactorLevyProcess2D<T, Z, Y> {
             }
             if let Some((sig1, sig2, rho)) = self.exact_bs_params() {
                 return Ok((
-                    sig1 * sig1 * expiry,
-                    rho * sig1 * sig2 * expiry,
-                    sig2 * sig2 * expiry,
+                    finite_covariance(FactorVariance(sig1, sig1).covariance(
+                        T::one(),
+                        T::one(),
+                        expiry,
+                    ))?,
+                    finite_covariance(FactorVariance(sig1, sig2).covariance(
+                        rho,
+                        T::one(),
+                        expiry,
+                    ))?,
+                    finite_covariance(FactorVariance(sig2, sig2).covariance(
+                        T::one(),
+                        T::one(),
+                        expiry,
+                    ))?,
                 ));
             }
-            let mut s11 = raw_unit_cumulants(&self.idiosyncratic[0]).1;
-            let mut s22 = raw_unit_cumulants(&self.idiosyncratic[1]).1;
+            let mut s11 =
+                FactorVariance::of(&self.idiosyncratic[0]).covariance(T::one(), T::one(), expiry);
+            let mut s22 =
+                FactorVariance::of(&self.idiosyncratic[1]).covariance(T::one(), T::one(), expiry);
             let mut s12 = T::zero();
-            for (z, a) in self.factors.iter().zip(&self.loadings) {
-                let zv = raw_unit_cumulants(z).1;
-                s11 += a[0] * a[0] * zv;
-                s22 += a[1] * a[1] * zv;
-                s12 += a[0] * a[1] * zv;
+            for (z, &[x, y]) in self.factors.iter().zip(&self.loadings) {
+                let var = FactorVariance::of(z);
+                s11 += var.covariance(x, x, expiry);
+                s22 += var.covariance(y, y, expiry);
+                s12 += var.covariance(x, y, expiry);
             }
-            Ok((s11 * expiry, s12 * expiry, s22 * expiry))
+            Ok((
+                finite_covariance(s11)?,
+                finite_covariance(s12)?,
+                finite_covariance(s22)?,
+            ))
         })
     }
 
@@ -850,14 +990,26 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> FactorLevyProcess2D<T, Z, Y> {
     /// Exact time-invariant linear correlation $\operatorname{Corr}(X_1(T), X_2(T))$.
     pub fn correlation(&self) -> Result<T, QlError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            let (s11, s12, s22) = self.covariance(T::one())?;
-            let denom = (s11 * s22).sqrt();
-            if denom.val() <= 0.0 {
-                return Err(QlError::InvalidArgument(
-                    "correlation undefined for zero-variance marginal",
-                ));
+            self.validate()?;
+            if let Some((x, y, rho)) = self.exact_bs_params()
+                && x.val() > 0.
+                && y.val() > 0.
+            {
+                return Ok(rho);
             }
-            Ok(s12 / denom)
+            let mut terms = Vec::with_capacity(self.factors.len() + 2);
+            terms.push((
+                FactorVariance::of(&self.idiosyncratic[0]),
+                [T::one(), T::zero()],
+            ));
+            terms.push((
+                FactorVariance::of(&self.idiosyncratic[1]),
+                [T::zero(), T::one()],
+            ));
+            for (z, &a) in self.factors.iter().zip(&self.loadings) {
+                terms.push((FactorVariance::of(z), a));
+            }
+            factor_correlation(&terms)
         })
     }
 
@@ -874,15 +1026,38 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> FactorLevyProcess2D<T, Z, Y> {
 
     pub(super) fn validated_spread_diff_variance(&self, expiry: T) -> Result<T, QlError> {
         let variance = if let Some((sig1, sig2, rho)) = self.exact_bs_params() {
-            gaussian_log_ratio_variance(sig1 - sig2, sig1 * sig2, rho, expiry)
-        } else {
-            let mut var = raw_unit_cumulants(&self.idiosyncratic[0]).1
-                + raw_unit_cumulants(&self.idiosyncratic[1]).1;
-            for (z, a) in self.factors.iter().zip(&self.loadings) {
-                let da = a[0] - a[1];
-                var += da * da * raw_unit_cumulants(z).1;
+            let gap = sig1 - sig2;
+            if [sig1, sig2, expiry]
+                .iter()
+                .all(|x| (1e-75..=1e75).contains(&x.val()))
+            {
+                super::gaussian_log_ratio_variance(gap, sig1 * sig2, rho, expiry)
+            } else {
+                let one = ScaledJetCoeff::from_f64(1.);
+                T::sum_products(&[
+                    (one, [gap, gap, T::one(), expiry]),
+                    (one * 2., [sig1, sig2, T::one() - rho, expiry]),
+                ])
             }
-            var * expiry
+        } else {
+            let mut var =
+                FactorVariance::of(&self.idiosyncratic[0]).covariance(T::one(), T::one(), expiry)
+                    + FactorVariance::of(&self.idiosyncratic[1]).covariance(
+                        T::one(),
+                        T::one(),
+                        expiry,
+                    );
+            for (z, a) in self.factors.iter().zip(&self.loadings) {
+                let one = ScaledJetCoeff::from_f64(1.);
+                let FactorVariance(u, v) = FactorVariance::of(z);
+                // Even two finite loadings can have an overflowing difference.
+                var += T::sum_products(&[
+                    (one, [a[0], a[0], u, v, expiry]),
+                    (one * (-2.), [a[0], a[1], u, v, expiry]),
+                    (one, [a[1], a[1], u, v, expiry]),
+                ]);
+            }
+            var
         };
         if !variance.all_lanes_finite() || variance.val() < 0.0 {
             return Err(QlError::InvalidArgument("invalid log-ratio variance"));
@@ -931,14 +1106,14 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> FactorLevyProcess2D<T, Z, Y> {
     ) -> (T, T) {
         let mut re = -eps1 * mu[0] - eps2 * mu[1];
         let mut im = u1 * mu[0] + u2 * mu[1];
-        let (y1r, y1i) = self.idiosyncratic[0].char_exponent_shifted(u1, -eps1);
-        let (y2r, y2i) = self.idiosyncratic[1].char_exponent_shifted(u2, -eps2);
+        let (y1r, y1i) = self.idiosyncratic[0].pricing_exponent(u1, -eps1);
+        let (y2r, y2i) = self.idiosyncratic[1].pricing_exponent(u2, -eps2);
         re += y1r + y2r;
         im += y1i + y2i;
         for (z, a) in self.factors.iter().zip(&self.loadings) {
             let uk = a[0] * u1 + a[1] * u2;
             let bk = -(a[0] * eps1 + a[1] * eps2);
-            let (zr, zi) = z.char_exponent_shifted(uk, bk);
+            let (zr, zi) = z.pricing_exponent(uk, bk);
             re += zr;
             im += zi;
         }
@@ -965,7 +1140,7 @@ impl<T: Real, Z: LevyModel<T>, Y: LevyModel<T>> FactorLevyProcess2D<T, Z, Y> {
                 ));
             }
             self.validate_strip(eps1.val(), eps2.val())?;
-            let mu = self.risk_neutral_drifts_unchecked();
+            let mu = self.pricing_drifts_unchecked();
             let out = if let Some((s1_sq, s12_u, s2_sq)) = self.bs_unit_cov() {
                 Self::char_exponent_bs(mu, s1_sq, s12_u, s2_sq, u1, u2, eps1, eps2, expiry)
             } else {
@@ -1026,6 +1201,14 @@ impl<T: Real> SpreadOptionSpec<T> {
             expiry: f(self.expiry),
             option_type: self.option_type,
         }
+    }
+
+    pub(super) fn prepaid_legs(&self, rate: T, div: [T; 2], expiry: T) -> [T; 3] {
+        [
+            crate::fft::discount(div[0], expiry)(self.weight1 * self.spot1),
+            crate::fft::discount(div[1], expiry)(self.weight2 * self.spot2),
+            crate::fft::discount(rate, expiry)(self.strike),
+        ]
     }
 
     pub(super) fn validate(&self, require_positive_strike: bool) -> Result<(), QlError> {
@@ -1285,24 +1468,11 @@ impl<T: Real> HurdZhouFftGrid<T> {
                     "spread expiry does not match precomputed FFT grid expiry",
                 ));
             }
-            let x1 = (spec.weight1 * spec.spot1 / spec.strike).ln();
-            let x2 = (spec.weight2 * spec.spot2 / spec.strike).ln();
+            let x1 = ql_math::scaled_math::log_ratio(spec.weight1 * spec.spot1, spec.strike);
+            let x2 = ql_math::scaled_math::log_ratio(spec.weight2 * spec.spot2, spec.strike);
             let unit_call = self.interpolate_unit_call(x1, x2, method)?;
-            let df_r = (-self.risk_free_rate * self.expiry).exp();
-            let call = df_r * spec.strike * unit_call;
-            let price = apply_spread_parity(
-                call,
-                spec,
-                self.risk_free_rate,
-                self.dividend_yields,
-                self.expiry,
-            );
-            if !price.all_lanes_finite() {
-                return Err(QlError::InvalidArgument(
-                    "non-finite Hurd-Zhou FFT spread price",
-                ));
-            }
-            Ok(price)
+            let legs = spec.prepaid_legs(self.risk_free_rate, self.dividend_yields, self.expiry);
+            apply_spread_parity(legs[2] * unit_call, spec.option_type, legs)
         })
     }
 }

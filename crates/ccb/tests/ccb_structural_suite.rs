@@ -577,6 +577,121 @@ fn no_reset_opportunities_and_declared_average_floor_are_honored() {
 }
 
 #[test]
+fn structural_cash_uses_supported_recovery_before_discounting() {
+    let mut s = micro_spec(d(1, 5), false);
+    s.credit_support.secured = true;
+    s.credit_support.recovery_rate = 0.85;
+    let c = resolve(s);
+    let m = market(0.01, 0.0, 0.03, 0.0, 0.8);
+    let expected = 100.0 * (-(0.03_f64 + 0.8 * 0.15) * 2.0 / 365.0).exp();
+    let prices = [
+        price_cb_with_daily_price_limits(&c, &m, &limits())
+            .unwrap()
+            .clamped_cb_price,
+        price_cb_with_dilution_and_small_balance_call(&c, &m, &dilution())
+            .unwrap()
+            .diluted_cb_price,
+        evaluate_cb_bps_reset_trap(&c, &m, &bps())
+            .unwrap()
+            .no_reset_price,
+    ];
+    for price in prices {
+        close(price, expected, 1e-10);
+    }
+}
+
+#[test]
+fn structural_cash_survives_underflow_of_cumulative_survival() {
+    let c = resolve(micro_spec(d(1, 5), false));
+    let mut m = market(1e-8, 0.0, 0.0, 0.0, 400_000.0);
+    m.credit_recovery = Some(0.99999);
+    assert_eq!(m.survival_probability(1.0 / 365.0), 0.0);
+    let expected = 100.0 * (-400_000.0_f64 * (1.0 - 0.99999) * 2.0 / 365.0).exp();
+    let price = price_cb_with_daily_price_limits(&c, &m, &limits()).unwrap();
+    close(price.clamped_cb_price, expected, 1e-10);
+}
+
+#[test]
+fn structural_first_close_limit_masses_use_the_ex_dividend_reference() {
+    let c = resolve(micro_spec(d(1, 4), false));
+    let mut m = market(10.0, 1.0, 0.01, 0.0, 0.0);
+    m.dividends.push(DiscreteDividend {
+        date: d(1, 4),
+        amount: 2.0,
+    });
+    let result = price_cb_with_daily_price_limits(&c, &m, &limits()).unwrap();
+    let forward = 10.0 * (0.01_f64 / 365.0).exp() - 2.0;
+    let expected = limits()
+        .one_step_transition((forward / 8.0).ln() * 365.0, 0.0, 1.0, 1.0 / 365.0)
+        .unwrap();
+    close(
+        result.daily_limit_down_prob,
+        expected.limit_down_probability,
+        1e-12,
+    );
+    close(
+        result.daily_limit_up_prob,
+        expected.limit_up_probability,
+        1e-12,
+    );
+}
+
+#[test]
+fn structural_wide_limit_still_matches_the_martingale_moment() {
+    let cfg = PriceLimitCbConfig {
+        board_limit: BoardPriceLimit::Custom {
+            down_limit: 0.99,
+            up_limit: f64::MAX,
+        },
+        ..limits()
+    };
+    let step = cfg.one_step_transition(0.0, 0.0, 1.0, 1.0).unwrap();
+    close(step.expected_gross_return(), 1.0, 2e-13);
+    assert!(step.outcomes.iter().all(|x| x.gross_return.is_finite()));
+}
+
+#[test]
+fn structural_dilution_is_invariant_to_a_common_issue_and_share_scale() {
+    let c = resolve(micro_spec(d(1, 5), false));
+    let m = market(20.0, 0.15, 0.0, 0.0, 0.0);
+    let price = |scale| {
+        price_cb_with_dilution_and_small_balance_call(
+            &c,
+            &m,
+            &DilutionSmallBalanceConfig {
+                existing_shares: scale,
+                issue_notional: scale,
+                current_remaining_notional: 0.75 * scale,
+                ..dilution()
+            },
+        )
+        .unwrap()
+        .diluted_cb_price
+    };
+    close(price(1e308), price(1e8), 1e-9);
+}
+
+#[test]
+fn structural_put_indicator_excludes_common_coupon_from_exercise_price() {
+    let mut s = micro_spec(d(1, 5), false);
+    s.coupons.push(CouponPeriod {
+        start_date: d(1, 2),
+        end_date: d(1, 3),
+        payment_date: d(1, 3),
+        kind: CouponKind::Fixed { rate: 0.1 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    s.holder_puts
+        .push(common::holder_put(d(1, 3), d(1, 3), 120.0, false, None));
+    let put =
+        evaluate_cb_bps_reset_trap(&resolve(s), &market(5.0, 0.0, 0.0, 0.0, 0.0), &bps()).unwrap();
+    close(put.bps_constrained_price, 120.0 + 10.0 / 365.0, 1e-9);
+    assert!(put.put_exercise_indicator_at_spot);
+}
+
+#[test]
 fn resolved_cashflows_credit_puts_and_default_remain_binding() {
     let mut s = spec();
     s.coupons.push(CouponPeriod {
@@ -893,6 +1008,33 @@ fn unbounded_grid_refines_toward_a_european_cash_plus_call_oracle() {
     .unwrap();
     assert!((fine.unbounded_cb_price - exact).abs() < (coarse.unbounded_cb_price - exact).abs());
     close(fine.unbounded_cb_price, exact, 0.2);
+}
+
+#[test]
+fn structural_quadrature_recovers_the_standard_normal_twelfth_moment() {
+    // At zero log drift the standardized log returns are Gaussian quadrature nodes.
+    // These limits are over 36 sigma from the center, with negligible tail moments.
+    for n in 7..=64 {
+        let cfg = PriceLimitCbConfig {
+            board_limit: BoardPriceLimit::Custom {
+                down_limit: 0.9999,
+                up_limit: 1e5,
+            },
+            drift_policy: TruncatedDriftPolicy::ClampedPhysicalCarry,
+            quadrature_nodes: n,
+            ..limits()
+        };
+        let step = cfg.one_step_transition(0.03125, 0.0, 0.25, 1.0).unwrap();
+        let twelfth = step
+            .outcomes
+            .iter()
+            .map(|x| x.probability * (x.gross_return.ln() / 0.25).powi(12))
+            .sum::<f64>();
+        assert!(
+            (twelfth / 10395.0 - 1.0).abs() < 4e-14,
+            "n={n}, moment={twelfth}"
+        );
+    }
 }
 
 #[test]
@@ -1390,6 +1532,51 @@ fn pledge_sponsor_default_preserves_stock_and_caps_explicit_recovery() {
 }
 
 #[test]
+fn structural_conversion_uses_election_principal_until_the_ex_date() {
+    let m = market(14., 0., 0., 0., 0.);
+    let cfg = EbPledgeLockupConfig {
+        unrestricted_pledged_shares: 20.,
+        collateral_cash: 500.,
+        ..pledge()
+    };
+    // At one currency unit per day on full face, a later payment cannot halve today's accrual.
+    for (exercise, repayment, expected) in [(8, 9, 146.), (8, 8, 123.), (9, 8, 120.), (10, 8, 124.)]
+    {
+        let mut s = micro_spec(d(1, 10), true);
+        s.conversion.window_start = d(1, exercise);
+        s.conversion.window_end = d(1, exercise);
+        s.conversion.accrued_interest = true;
+        s.coupons.push(CouponPeriod {
+            start_date: s.issue_date,
+            end_date: s.maturity_date,
+            payment_date: s.maturity_date,
+            kind: CouponKind::Fixed { rate: 3.65 },
+            day_count: DayCountConvention::Act365Fixed,
+            ex_coupon_days: 1,
+            fixing_date: None,
+        });
+        s.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date: d(1, repayment),
+                fraction: 0.5,
+                source_id: "half".into(),
+            });
+        let eb = price_eb_with_pledge_and_lockup(&resolve(s.clone()), &m, &cfg).unwrap();
+        s.instrument_class = InstrumentClass::PublicOffering;
+        let c = resolve(s);
+        let limit = price_cb_with_daily_price_limits(&c, &m, &limits()).unwrap();
+        let trap = evaluate_cb_bps_reset_trap(&c, &m, &bps()).unwrap();
+        for price in [
+            eb.pledge_protected_price,
+            limit.clamped_cb_price,
+            trap.no_reset_price,
+        ] {
+            close(price, expected, 1e-10);
+        }
+    }
+}
+
+#[test]
 fn pledge_amortization_and_final_coupon_are_paid_exactly_once() {
     let mut s = micro_spec(d(1, 5), true);
     s.conversion.window_start = s.maturity_date;
@@ -1687,6 +1874,8 @@ fn notice_stochastic_election_matches_terminal_payoff_and_mass_conservation() {
     let r = evaluate_cb_redemption_notice_window(&c, &m, &cfg).unwrap();
     let up = (6.0 / (365.0_f64).sqrt()).exp();
     let p = 1.0 / (1.0 + up);
+    // A one-day call on parity 130 with cash strike 100, both already discounted.
+    close(r.bs_notice_proxy_price, 134.012_469_626_950_15, 1e-12);
     // The down branch fails the 130% trigger: cash is still 100, NOT restored maturity 150.
     close(
         r.irrevocable_notice_price,
@@ -2310,6 +2499,79 @@ fn w7_k3b_unlock_does_not_release_freeze_or_erase_delayed_reservation() {
 }
 
 #[test]
+fn w7_k3b_cash_and_share_cures_round_only_the_exact_shortfall() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = w7_pool();
+    cfg.initial.lots[0].pledged_shares = 1;
+    cfg.initial.lots[0].covenant_weight = 0.5;
+    cfg.initial.collateral_cash_minor_units = 9849;
+    cfg.initial.sponsor_free_cash_minor_units = 100;
+    cfg.maintenance_ratio = 0.5;
+    cfg.topup_target_ratio = 0.5;
+    let mut session = w7_session(d(1, 3));
+    session.stock_price = 3.;
+    // 98.49 + 3 × 0.5 = 99.99 against a 100 yuan maintenance requirement.
+    for (spot, fen) in [(3., 1), (3f64.next_down(), 2), (3f64.next_up(), 1)] {
+        session.stock_price = spot;
+        let t = advance_eb_pledge_pool(&cfg, &cfg.initial, &session, &[], &cal).unwrap();
+        assert_eq!(t.state.sponsor_free_cash_minor_units, 100 - fen);
+        assert_eq!(t.state.cure_deadline, None);
+    }
+
+    cfg.initial.sponsor_free_cash_minor_units = 0;
+    cfg.initial.sponsor_free_shares = 4;
+    cfg.initial.collateral_cash_minor_units = 0;
+    cfg.initial.lots[0].pledged_shares = 18;
+    cfg.initial.lots[0].covenant_weight = 1.;
+    cfg.maintenance_ratio = 1.1;
+    cfg.topup_target_ratio = 1.1;
+    session.stock_price = 11.;
+    let t = advance_eb_pledge_pool(&cfg, &cfg.initial, &session, &[], &cal).unwrap();
+    assert_eq!(t.sponsor_share_topup, 2);
+    assert_eq!(t.state.cure_deadline, None);
+}
+#[test]
+fn w7_k3b_large_covenant_lot_does_not_require_a_full_decimal_product() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = w8_one_pool();
+    cfg.maintenance_ratio = 1.;
+    cfg.topup_target_ratio = 1.;
+    cfg.tranches[0].principal_minor_units = 99_984_758_522;
+    cfg.initial.lots[0].pledged_shares = 1_000_000_001;
+    cfg.initial.lots[0].covenant_weight = 0.9876543210987654;
+    cfg.initial.sponsor_free_cash_minor_units = 2;
+    let mut session = w7_session(d(1, 3));
+    session.stock_price = 1.0123456789012344;
+    // The collateral is 99,984,758,521.23149975... fen.
+    let t = advance_eb_pledge_pool(&cfg, &cfg.initial, &session, &[], &cal).unwrap();
+    assert_eq!(t.state.sponsor_free_cash_minor_units, 1);
+    assert_eq!(t.state.cure_deadline, None);
+}
+#[test]
+fn w8_k3b_strict_coverage_preserves_exact_and_one_ulp_contacts() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = w7_pool();
+    cfg.initial.lots[0].pledged_shares = 20;
+    cfg.liquidation_ratio = 1.1;
+    cfg.maintenance_ratio = 1.1;
+    cfg.topup_target_ratio = 1.1;
+    let g = w8_game(cfg);
+    for (spot, breach) in [
+        (11., false),
+        (11f64.next_up(), false),
+        (11f64.next_down(), true),
+    ] {
+        let node = w8_node(d(1, 3), spot, vec![]);
+        let t =
+            advance_eb_pool_with_action(&g, &g.initial, &node, &EbSponsorCureAction::Defer, &cal)
+                .unwrap();
+        assert_eq!(t.state.covenant_history, [breach]);
+        assert_eq!(t.state.pool.liquidation_started, breach);
+        let t = advance_eb_pledge_pool(&g.pool, &g.pool.initial, &node.session, &[], &cal).unwrap();
+        assert_eq!(t.state.liquidation_started, breach);
+    }
+}
+#[test]
 fn w7_k3b_cash_first_cure_is_finite_and_zero_price_cannot_cure_with_shares() {
     let mut cfg = w7_pool();
     let cal = ChinaExchangeCalendar::sse_2024().unwrap();
@@ -2390,6 +2652,70 @@ fn w7_k3b_pro_rata_ids_overflow_and_exact_7500_share_quotient() {
     cfg.tranches[0].principal_minor_units = u128::MAX;
     assert!(
         advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 3)), &[sub], &cal).is_err()
+    );
+}
+
+#[test]
+fn w7_pro_rata_whole_units_fit_the_pool_after_fractional_entitlement_rounding() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = w7_pool();
+    let mut subs = w7_submissions();
+    cfg.initial.lots[0].pledged_shares = 3;
+    cfg.initial.collateral_cash_minor_units = 20;
+    for (i, t) in cfg.tranches.iter_mut().enumerate() {
+        t.units = 4;
+        t.principal_minor_units = 2;
+        t.exchange_price_minor_units = 3;
+        cfg.initial.active_units[i] = 4;
+        subs[i].units = 4;
+    }
+    // Naive scaling gives three units each, requiring four shares. The first
+    // tranche in the remainder order receives the only indivisible share.
+    for first in [0, 1] {
+        cfg.allocation = EbAllocationRule::ProRata {
+            remainder_priority: vec![first, 1 - first],
+        };
+        let out =
+            advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 3)), &subs, &cal).unwrap();
+        assert_eq!(out.state.lots[0].reserved_shares, 3);
+        assert_eq!(out.newly_reserved_shares_by_tranche[first], 2);
+        assert_eq!(out.rejected_units_by_tranche[first], 0);
+        assert_eq!(out.rejected_units_by_tranche[1 - first], 2);
+        let paid =
+            advance_eb_pledge_pool(&cfg, &out.state, &w7_session(d(1, 4)), &[], &cal).unwrap();
+        assert_eq!(
+            paid.shares_delivered_by_tranche,
+            out.newly_reserved_shares_by_tranche
+        );
+        assert_eq!(paid.cash_paid_minor_units_by_tranche[first], 2);
+        assert_eq!(paid.cash_paid_minor_units_by_tranche[1 - first], 1);
+        subs.reverse();
+    }
+}
+
+#[test]
+fn w7_fifo_counts_prior_fractional_entitlements_when_reserving_shares() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = w8_one_pool();
+    let strike = 1_000_000_000_000u64;
+    cfg.tranches[0].units = 2 * strike;
+    cfg.tranches[0].principal_minor_units = 1;
+    cfg.tranches[0].exchange_price_minor_units = strike;
+    cfg.initial.active_units[0] = 2 * strike;
+    cfg.initial.collateral_cash_minor_units = u128::from(2 * strike);
+    cfg.initial.lots[0].pledged_shares = 0;
+    let mut subs = w7_submissions();
+    for sub in &mut subs {
+        sub.tranche = 0;
+        sub.units = strike - 1;
+    }
+    let out =
+        advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 3)), &subs, &cal).unwrap();
+    assert_eq!(out.newly_reserved_shares_by_tranche, [0]);
+    assert_eq!(out.rejected_units_by_tranche, [strike - 1]);
+    assert_eq!(
+        out.state.pending_deliveries[0].residual_minor_units,
+        u128::from(strike - 1)
     );
 }
 
@@ -3055,6 +3381,32 @@ fn w8_k3b_four_dividend_ledgers_record_ex_pay_and_threshold_equality() {
         assert_eq!(total, 100.0);
         assert!(c.state.dividend_receivables.is_empty());
     }
+}
+
+#[test]
+fn w8_k3b_each_pending_delivery_needs_its_own_frozen_entitlement() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut pool = w7_pool();
+    pool.initial.lots[0].pledged_shares = 20;
+    let mut g = w8_game(pool);
+    g.settlement = EbGameSettlementConvention::ConfirmedProtectedAtElection;
+    let mut elect = w8_node(d(1, 3), 10., vec![]);
+    elect.submissions = w7_submissions();
+    let advance = |s: &EbGamePoolState, n: &EbPoolScenarioNode| {
+        advance_eb_pool_with_action(&g, s, n, &EbSponsorCureAction::Defer, &cal)
+    };
+    let mut state = advance(&g.initial, &elect).unwrap().state;
+    let settle = w8_node(d(1, 4), 10., vec![]);
+    state.frozen_entitlements.reverse();
+    assert_eq!(
+        advance(&state, &settle)
+            .unwrap()
+            .pool_transition
+            .shares_delivered_by_tranche,
+        [10, 10]
+    );
+    state.frozen_entitlements[1] = state.frozen_entitlements[0].clone();
+    assert!(advance(&state, &settle).is_err());
 }
 
 #[test]
@@ -5440,6 +5792,52 @@ fn w10_k3b_legal_settlement_delivery_and_default_restore_do_not_count_closes() {
 }
 
 #[test]
+fn w10_k3b_detached_holder_payment_keeps_the_fruit_phase() {
+    let mut cfg = w10_eb_cfg();
+    cfg.base.pool.dividends = vec![EbGameDividendEvent {
+        record_date: d(1, 3),
+        ex_date: d(1, 4),
+        payment_date: d(1, 5),
+        minor_units_per_share: 10,
+    }];
+    cfg.base.pool.dividend_rules[0] = EbGameDividendRule::FullPassThrough;
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let advance = |s: &EbJudicialFreezeRolloverStateV10, day, phase| {
+        advance_eb_judicial_freeze_rollover_state_v10(
+            &cfg,
+            s,
+            &w10_enode(day, phase, EbNodeKindV10::LegalOnly),
+            &[],
+            &cal,
+        )
+    };
+    let recorded = advance(&cfg.initial, 3, 3).unwrap();
+    let ex = advance(&recorded.state, 4, 0).unwrap();
+    assert_eq!(ex.state.fruit_entitlements[0].payment_at, w10_eat(5, 3));
+    assert_eq!(ex.state.fruit_entitlements[0].amount_fen, 0);
+    let early = advance(&ex.state, 5, 0).unwrap();
+    assert_eq!(early.state.holder_cash_accounts_fen, [0]);
+    assert_eq!(early.state.pool.dividend_receivables.len(), 1);
+    assert!(advance(&early.state, 5, 4).is_err());
+    let paid = advance(&early.state, 5, 3).unwrap();
+    let late = advance(&paid.state, 5, 4).unwrap();
+    for t in [&paid, &late] {
+        assert_eq!(t.state.holder_cash_accounts_fen, [100]);
+        assert!(t.state.pool.dividend_receivables.is_empty());
+        w10_ezero(t);
+    }
+
+    // Imported date-only receivables already identify the frozen creditor.
+    let mut resumed = recorded.state;
+    resumed.fruit_entitlements.clear();
+    let resumed = advance(&resumed, 3, 4).unwrap();
+    assert_eq!(resumed.state.pool.dividend_receivables.len(), 1);
+    let resumed = advance(&resumed.state, 4, 0).unwrap();
+    let resumed = advance(&resumed.state, 5, 0).unwrap();
+    assert_eq!(resumed.state.holder_cash_accounts_fen, [100]);
+    w10_ezero(&resumed);
+}
+#[test]
 fn w10_k3b_recorded_fruit_survives_partial_sale_and_waiting_restraint() {
     let (mut cfg, n, p) = w10_auction_cfg();
     cfg.base.pool.dividends = vec![EbGameDividendEvent {
@@ -7594,6 +7992,348 @@ fn w12_execution_security_survives_failure_and_capability_closures() {
 }
 
 #[test]
+fn w12_permission_requires_strict_attending_heads_and_inclusive_unsecured_amount() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let owner = r11_actor("owner");
+    for (yes, other, attends, approved) in [
+        (50, 50, false, true),
+        (49, 51, false, false),
+        (51, 49, true, false),
+        (51, 49, false, true),
+    ] {
+        let mut cfg = r12_config(&[yes, other], &[0, 0], 0, &[0, 0]);
+        cfg.modifications.push(ReorgExecutionModificationV12 {
+            old_version: "plan".into(),
+            new_version: "new".into(),
+            applicant: owner.clone(),
+            exceptional_ground: true,
+            authority_id: "authority".into(),
+            meeting_at: w10_eat(3, 0),
+            affected_classes: BTreeSet::from([ReorgClassV11::Ordinary]),
+            installments: vec![],
+            equity_lots: vec![],
+            equity_value_fen: ExactRatio::integer(0),
+        });
+        let initial = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+        let vote = |attends, yes| ReorgExecutionActionV12::Vote {
+            class: ReorgClassV11::Ordinary,
+            attends,
+            yes,
+        };
+        let submitted = advance_cb_eb_reorg_execution_state_v12(
+            &cfg,
+            &initial,
+            &r12_node(3, ReorgExecutionPhaseV12::ModificationRequested),
+            &[
+                (
+                    owner.clone(),
+                    ReorgExecutionActionV12::ProposeModification {
+                        version: "new".into(),
+                    },
+                ),
+                (r11_actor("c0"), vote(true, true)),
+                (r11_actor("c1"), vote(attends, false)),
+                (owner.clone(), ReorgExecutionActionV12::ApplyModification),
+            ],
+            &cal,
+        );
+        assert_eq!(
+            submitted.is_ok(),
+            approved,
+            "yes {yes}, other attends {attends}"
+        );
+        if !approved {
+            continue;
+        }
+        let failed = advance_cb_eb_reorg_execution_state_v12(
+            &cfg,
+            &submitted.unwrap().state,
+            &r12_failure(4),
+            &[],
+            &cal,
+        )
+        .unwrap();
+        assert_eq!(failed.reinstated_fen_by_claim["c0"], yes);
+        let mut later = r12_node(5, ReorgExecutionPhaseV12::ModificationPermitted);
+        let idle = advance_cb_eb_reorg_execution_state_v12(&cfg, &failed.state, &later, &[], &cal)
+            .unwrap();
+        assert!(idle.reinstated_fen_by_claim.is_empty());
+        later.court = Some(ReorgExecutionCourtEventV12::PermitModification {
+            version: "new".into(),
+            at: later.at.clone(),
+            authority_id: "late permission".into(),
+        });
+        assert!(
+            advance_cb_eb_reorg_execution_state_v12(&cfg, &failed.state, &later, &[], &cal)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn w12_execution_approved_principal_is_bounded_by_admission() {
+    let mut cfg = r12_config(&[100], &[60], 0, &[40]);
+    for (principal, valid) in [(40, true), (100, true), (101, false)] {
+        cfg.base.plans[0].distributions[0].debt_extinguished_fen = principal;
+        let result = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial);
+        assert_eq!(result.is_ok(), valid, "principal {principal}");
+    }
+}
+
+#[test]
+fn w12_partial_approval_permits_payment_but_cannot_discharge_an_uncovered_debt() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let cfg = r12_config(&[100, 100], &[0, 0], 60, &[60, 0]);
+    let first = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+    let pay = (
+        r11_actor("owner"),
+        ReorgExecutionActionV12::Perform {
+            obligation_id: "pay0".into(),
+        },
+    );
+    let paying = r12_node(3, ReorgExecutionPhaseV12::Performing);
+    let mut final_node = r12_node(4, ReorgExecutionPhaseV12::Performing);
+    final_node.complete_if_performed = true;
+    let completed = advance_cb_eb_reorg_execution_state_v12(
+        &cfg,
+        &first,
+        &paying,
+        std::slice::from_ref(&pay),
+        &cal,
+    )
+    .unwrap()
+    .state;
+    let completed =
+        advance_cb_eb_reorg_execution_state_v12(&cfg, &completed, &final_node, &[], &cal)
+            .unwrap()
+            .state;
+    assert_eq!(completed.claims[0].discharged_fen, 40);
+    assert_eq!(completed.claims[1].discharged_fen, 100);
+    let next = r12_node(5, ReorgExecutionPhaseV12::Completed);
+    for (index, approved) in [
+        (0, Some(99)),
+        (1, None),
+        (1, Some(0)),
+        (1, Some(40)),
+        (1, Some(99)),
+        (1, Some(100)),
+    ] {
+        let mut partial = cfg.clone();
+        let rights = &mut partial.base.plans[0].distributions;
+        if let Some(q) = approved {
+            rights[index].debt_extinguished_fen = q;
+        } else {
+            rights.remove(index);
+        }
+        let start =
+            import_confirmed_reorg_execution_state_v12(&partial, &partial.base.initial).unwrap();
+        let paid = advance_cb_eb_reorg_execution_state_v12(
+            &partial,
+            &start,
+            &paying,
+            std::slice::from_ref(&pay),
+            &cal,
+        )
+        .unwrap()
+        .state;
+        assert_eq!(paid.claims[0].restorable_fen, 40);
+        let done = advance_cb_eb_reorg_execution_state_v12(&partial, &paid, &final_node, &[], &cal);
+        let replay =
+            advance_cb_eb_reorg_execution_state_v12(&partial, &completed, &next, &[], &cal);
+        assert_eq!(done.is_ok(), approved == Some(100), "{index} {approved:?}");
+        assert_eq!(
+            replay.is_ok(),
+            approved == Some(100),
+            "{index} {approved:?}"
+        );
+    }
+}
+
+#[test]
+fn w12_execution_rejects_reused_receipts_and_unbound_claim_rights() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = r12_config(&[100, 100], &[60, 0], 0, &[40, 0]);
+    cfg.base.initial.claims[1].class = ReorgClassV11::Secured("security".into());
+    cfg.base.initial.claims[1].deficiency_to_ordinary = false;
+    let initial = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+    let mut n = r12_node(3, ReorgExecutionPhaseV12::Performing);
+    n.complete_if_performed = true;
+    for mode in 0..3 {
+        let mut stale = initial.clone();
+        match mode {
+            0 => {
+                stale.performed.insert("pay0".into());
+            }
+            1 => stale.claims[1].deficiency_to_ordinary = true,
+            _ => stale.claims[0].voting_eligible = !stale.claims[0].voting_eligible,
+        }
+        assert!(advance_cb_eb_reorg_execution_state_v12(&cfg, &stale, &n, &[], &cal).is_err());
+    }
+    let (mut cfg, _, _) = r12_rescue();
+    cfg.securities[0].obligation_ids = vec!["a".into()];
+    let payment =
+        import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).and_then(|initial| {
+            advance_cb_eb_reorg_execution_state_v12(
+                &cfg,
+                &initial,
+                &n,
+                &[
+                    (
+                        r11_actor("owner"),
+                        ReorgExecutionActionV12::PostSecurity {
+                            security_id: "performance".into(),
+                        },
+                    ),
+                    (
+                        r11_actor("owner"),
+                        ReorgExecutionActionV12::Perform {
+                            obligation_id: "trust".into(),
+                        },
+                    ),
+                ],
+                &cal,
+            )
+        });
+    assert!(payment.is_err());
+}
+
+fn r12_split_subscription() -> ReorgExecutionConfigV12 {
+    let (mut cfg, _, _) = r12_rescue();
+    cfg.equity_lots[1].units = 4;
+    cfg.equity_lots[1].subscription_required_fen = 30;
+    let mut second = cfg.equity_lots[1].clone();
+    second.lot_id = "investor-2".into();
+    cfg.equity_lots.push(second);
+    cfg
+}
+
+fn r12_register(id: &str) -> (ActorIdV11, ReorgExecutionActionV12) {
+    (
+        r11_actor("investor"),
+        ReorgExecutionActionV12::RegisterEquity { lot_id: id.into() },
+    )
+}
+
+#[test]
+fn w12_execution_failure_refunds_only_uncommitted_subscriptions() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = r12_split_subscription();
+    let investor = r11_actor("investor");
+    let estate = PropertyDomainV11::DebtorEstate("estate".into());
+    cfg.installments
+        .push(r12_installment("zero", "c1", 0, 3, estate.clone()));
+    let initial = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+    let key = (cfg.confirmed_plan_id.clone(), investor.clone());
+    let register = [r12_register("investor-2"), r12_register("investor")];
+    for (id, prior_payment, refunds) in [("zero", 0, [60, 30, 0]), ("b", 60, [0, 0, 0])] {
+        let mut actions = vec![(investor.clone(), ReorgExecutionActionV12::FundInvestment)];
+        actions.push((
+            r11_actor("owner"),
+            ReorgExecutionActionV12::Perform {
+                obligation_id: id.into(),
+            },
+        ));
+        for (lots, refund) in refunds.into_iter().enumerate() {
+            if lots > 0 {
+                actions.push(register[lots - 1].clone());
+            }
+            let t = advance_cb_eb_reorg_execution_state_v12(
+                &cfg,
+                &initial,
+                &r12_node(3, ReorgExecutionPhaseV12::Performing),
+                &actions,
+                &cal,
+            )
+            .unwrap();
+            let remaining = 100 - prior_payment - refund;
+            assert_eq!(t.state.cash.operating[&estate], remaining);
+            assert_eq!(t.state.cash.escrow.get(&key).copied().unwrap_or(0), refund);
+            assert_eq!(t.cash_residual_fen, 0);
+            let failed =
+                advance_cb_eb_reorg_execution_state_v12(&cfg, &t.state, &r12_failure(4), &[], &cal)
+                    .unwrap();
+            let w = liquidate_failed_reorg_execution_v12(&cfg, &failed.state, &w10_eat(5, 0), &cal)
+                .unwrap();
+            assert_eq!(w.state.cash.actors[&investor], refund);
+            assert_eq!(w.estate_paid_fen.values().sum::<u128>(), remaining);
+            assert_eq!((w.cash_residual_fen, w.recovery_residual_fen), (0, 0));
+        }
+    }
+}
+
+#[test]
+fn w12_registration_settles_only_the_unpaid_balance_of_the_registered_lots() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = r12_split_subscription();
+    let investor = r11_actor("investor");
+    let estate = PropertyDomainV11::DebtorEstate("estate".into());
+    let key = (cfg.confirmed_plan_id.clone(), investor.clone());
+    let confirmed = &mut cfg.base.initial;
+    confirmed.actor_cash_fen.insert(investor, 0);
+    confirmed.investment_escrow_fen.insert(key.clone(), 60);
+    let initial = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+    let register = [r12_register("investor")];
+    for released in [0, 10, 30, 40, 60] {
+        let mut state = initial.clone();
+        state.cash.escrow.insert(key.clone(), 60 - released);
+        state.cash.operating.insert(estate.clone(), 40 + released);
+        let mut node = r12_node(3, ReorgExecutionPhaseV12::Performing);
+        node.cash_open = false;
+        let result = advance_cb_eb_reorg_execution_state_v12(&cfg, &state, &node, &register, &cal);
+        assert_eq!(result.is_ok(), released >= 30);
+        node.cash_open = true;
+        let mut paid =
+            advance_cb_eb_reorg_execution_state_v12(&cfg, &state, &node, &register, &cal)
+                .unwrap()
+                .state;
+        assert_eq!(paid.cash.operating[&estate], 40 + released.max(30));
+        paid.cash.escrow.insert(key.clone(), 31);
+        paid.cash.operating.insert(estate.clone(), 69);
+        assert!(
+            advance_cb_eb_reorg_execution_state_v12(&cfg, &paid, &r12_failure(4), &[], &cal)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn w12_execution_registration_requires_positive_title_and_distinct_subscription_cash() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = r12_split_subscription();
+    let investor = r11_actor("investor");
+    for cost in [30, 31] {
+        cfg.equity_lots[2].subscription_required_fen = cost;
+        let out = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).and_then(
+            |initial| {
+                advance_cb_eb_reorg_execution_state_v12(
+                    &cfg,
+                    &initial,
+                    &r12_node(3, ReorgExecutionPhaseV12::Performing),
+                    &[
+                        (investor.clone(), ReorgExecutionActionV12::FundInvestment),
+                        r12_register("investor"),
+                        r12_register("investor-2"),
+                    ],
+                    &cal,
+                )
+            },
+        );
+        assert_eq!(out.is_ok(), cost == 30);
+    }
+    let mut zero = r12_config(&[100], &[0], 0, &[0]);
+    zero.equity_lots.push(ReorgExecutionEquityLotV12 {
+        lot_id: "zero".into(),
+        owner: r11_actor("c0"),
+        claim_id: Some("c0".into()),
+        units: 0,
+        subscription_required_fen: 0,
+        satisfaction_credit_fen: 60,
+        ..cfg.equity_lots[1].clone()
+    });
+    assert!(import_confirmed_reorg_execution_state_v12(&zero, &zero.base.initial).is_err());
+}
+
+#[test]
 fn w12_execution_one_time_modification_civil_clocks_and_affected_revote() {
     let cal = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut cfg = r12_config(&[100, 100], &[0, 0], 120, &[60, 60]);
@@ -7771,21 +8511,28 @@ fn w12_execution_one_time_modification_civil_clocks_and_affected_revote() {
         protected_floors_satisfied: true,
     });
     assert!(advance_cb_eb_reorg_execution_state_v12(&cfg, &applied, &approval, &[], &cal).is_err());
-    let approved = advance_cb_eb_reorg_execution_state_v12(
-        &cfg,
-        &applied,
-        &approval,
-        &[(
-            r11_actor("c0"),
-            ReorgExecutionActionV12::Vote {
-                class: ReorgClassV11::Ordinary,
-                attends: true,
-                yes: true,
-            },
-        )],
-        &cal,
-    )
-    .unwrap();
+    // Consent in the ordinary class cannot defer an employee's unchanged
+    // total cash amount by even one phase.
+    let mut delayed = cfg.clone();
+    delayed.modifications[0].installments[1].due_at = w10_eat(9, 1);
+    let approve = |terms: &ReorgExecutionConfigV12| {
+        advance_cb_eb_reorg_execution_state_v12(
+            terms,
+            &applied,
+            &approval,
+            &[(
+                r11_actor("c0"),
+                ReorgExecutionActionV12::Vote {
+                    class: ReorgClassV11::Ordinary,
+                    attends: true,
+                    yes: true,
+                },
+            )],
+            &cal,
+        )
+    };
+    assert!(approve(&delayed).is_err());
+    let approved = approve(&cfg).unwrap();
     assert_eq!(approved.state.active_version, "modified");
     assert_eq!(approved.state.claims[0].promised_fen, 50);
     assert_eq!(approved.state.claims[0].unpaid_promise_fen, 20);

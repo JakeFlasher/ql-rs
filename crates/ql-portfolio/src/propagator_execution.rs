@@ -15,6 +15,7 @@
 
 use nalgebra::{DMatrix, DVector, SymmetricEigen};
 use ql_ad::{Jet2Term, Real, ScaledJetCoeff, TapeScope};
+use ql_math::ou_moments::{decay_moment2, decay_ratio, exponential_b};
 use thiserror::Error;
 
 /// Errors returned by multi-asset propagator execution, closed-form Obizhaeva-Wang
@@ -228,7 +229,8 @@ pub struct GlftSpectralSpec<T: Real = f64> {
 pub struct GlftSpectralReport<T: Real = f64> {
     /// Inventory grid `[-Q, -Q + 1, ..., Q]` of length `M = 2Q + 1`.
     pub inventories: Vec<i32>,
-    /// Exact Cole-Hopf transformed value vector `v(0) = V exp(-mu * T) V^T 1` (`M`).
+    /// Cole-Hopf vector `v(0) = V exp(-mu * T) V^T 1` (`M`). Beyond the raw
+    /// exponential range (|μ₀ T| > 500), reports `exp(μ₀ T) v(0)`.
     pub cole_hopf_v0: Vec<T>,
     /// Dimensionless reservation values `theta_q(0) = (gamma / k) * ln v_q(0)` (`M`).
     pub reservation_values: Vec<T>,
@@ -298,122 +300,66 @@ impl<T: Real> GlftSpectralReport<T> {
     }
 }
 
-// ============================================================================
-// Smooth small-argument analytical special functions (AD-safe up to 2nd order)
-// ============================================================================
-
-/// Evaluates `phi_1(x) = (1 - exp(-x)) / x = sum_{n=0}^inf (-x)^n / (n + 1)!`.
-#[inline]
-fn exp_decay_phi1<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.05 {
-        let mut coeffs = [0.0_f64; 17];
-        let mut coeff = 1.0_f64;
-        coeffs[0] = 1.0;
-        for (n, slot) in coeffs.iter_mut().enumerate().skip(1) {
-            coeff *= -1.0 / (n + 1) as f64;
-            *slot = coeff;
-        }
-        let mut p = T::zero();
-        for &c in coeffs.iter().rev() {
-            p = p * x + c;
-        }
-        p
+// (hi^p − lo^p)/p, including the logarithmic limit at p=0.
+// Scale by the larger power to keep the exponential nonpositive.
+fn power_increment<T: Real>(lo: T, hi: T, p: T) -> T {
+    let log = ql_math::scaled_math::log_ratio(hi, lo);
+    if p.val() >= 0. {
+        hi.pow(p) * log * decay_ratio(p * log)
     } else {
-        -(-x).exp_m1() / x
+        lo.pow(p) * log * decay_ratio(-p * log)
     }
 }
 
-/// Evaluates `phi_0(x) = (x - 1 + exp(-x)) / x^2 = sum_{n=0}^inf (-x)^n / (n + 2)!`.
-#[inline]
-fn exp_double_integral_phi0<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.05 {
-        let mut coeffs = [0.0_f64; 17];
-        let mut coeff = 0.5_f64;
-        coeffs[0] = coeff;
-        for (n, slot) in coeffs.iter_mut().enumerate().skip(1) {
-            coeff *= -1.0 / (n + 2) as f64;
-            *slot = coeff;
-        }
-        let mut p = T::zero();
-        for &c in coeffs.iter().rev() {
-            p = p * x + c;
-        }
-        p
-    } else {
-        (x + (-x).exp_m1()) / (x * x)
-    }
-}
-
-/// Evaluates `psi_2(x) = int_0^1 u * exp(-x * u) du = (1 - (1 + x) exp(-x)) / x^2
-/// = sum_{n=0}^inf (-1)^n (n + 1) / (n + 2)! * x^n`.
-#[inline]
-fn exp_moment_psi2<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.05 {
-        let mut coeffs = [0.0_f64; 17];
-        let mut fact = 2.0_f64; // (n + 2)!
-        for (n, slot) in coeffs.iter_mut().enumerate() {
-            if n > 0 {
-                fact *= (n + 2) as f64;
-            }
-            let sign = if n % 2 == 0 { 1.0 } else { -1.0 };
-            *slot = sign * (n + 1) as f64 / fact;
-        }
-        let mut p = T::zero();
-        for &c in coeffs.iter().rev() {
-            p = p * x + c;
-        }
-        p
-    } else {
-        let emx = (-x).exp();
-        (T::one() - (T::one() + x) * emx) / (x * x)
-    }
-}
-
-/// Exact double antiderivative `F_2(z; delta, gamma) = int_0^z int_0^w (delta + u)^{-gamma} du dw`
-/// for `delta > 0, z >= 0, gamma > 0`, smooth across `gamma = 1` and `gamma = 2`.
-#[inline]
-fn regularized_power_law_f2<T: Real>(z: T, delta: T, gamma: T) -> T {
-    if z.val() == 0.0 && !z.has_nonzero_derivative_lanes() {
-        return T::zero();
-    }
+// Integral of (delta + lag*dt + t)^(-gamma) against the triangular
+// overlap 1−|t|/dt, restricted to t≥0 for the same trading interval.
+fn power_law_cell<T: Real>(dt: T, delta: T, gamma: T, lag: usize) -> T {
     let a = T::one() - gamma;
-    let b = T::from_f64(2.0) - gamma;
-    if a.val().abs() <= 1e-4 {
-        // Near gamma = 1 (a = 1 - gamma ~ 0, b = 1 + a ~ 1):
-        let log_ratio = (z / delta).ln_1p();
-        let al = a * log_ratio;
-        let mut series = T::zero();
-        let mut coeffs = [0.0_f64; 15];
-        let mut inv_fact = 0.5_f64; // 1 / 2!
-        coeffs[0] = inv_fact;
-        for (n, slot) in coeffs.iter_mut().enumerate().skip(1) {
-            inv_fact /= (n + 2) as f64;
-            *slot = inv_fact;
+    let b = T::from_f64(2.) - gamma;
+    if lag == 0 && delta.val() == 0. {
+        return dt.pow(a) / (a * b);
+    }
+    let center = delta + dt * lag as f64;
+    let x = dt / center;
+    if x.val() * gamma.val().max(1.) <= 0.05 {
+        // Integrate the binomial series term by term when the cell is
+        // narrow. Odd moments vanish on complete lagged cells.
+        let mut p = T::one();
+        if lag == 0 {
+            for j in (1..=16).rev() {
+                p = T::one() - p * ((gamma + (j - 1) as f64) * x) / (j + 2) as f64;
+            }
+            p = p * 0.5;
+        } else {
+            for j in (2..=16).rev().step_by(2) {
+                let v = (gamma + (j - 2) as f64) * x;
+                p = T::one() + p * v * (v + x) / ((j + 1) * (j + 2)) as f64;
+            }
         }
-        for &c in coeffs.iter().rev() {
-            series = series * al + c;
-        }
-        let dz = delta + z;
-        delta.pow(a) / b * (dz * log_ratio - z + dz * log_ratio * al * series)
-    } else if b.val().abs() <= 1e-4 {
-        // Near gamma = 2 (b = 2 - gamma ~ 0, a = b - 1 ~ -1):
-        let log_ratio = (z / delta).ln_1p();
-        let bl = b * log_ratio;
-        let mut coeffs = [0.0_f64; 15];
-        let mut inv_fact = 1.0_f64;
-        coeffs[0] = inv_fact;
-        for (n, slot) in coeffs.iter_mut().enumerate().skip(1) {
-            inv_fact /= (n + 1) as f64;
-            *slot = inv_fact;
-        }
-        let mut series = T::zero();
-        for &c in coeffs.iter().rev() {
-            series = series * bl + c;
-        }
-        delta.pow(b) / a * (log_ratio * series - z / delta)
+        return x * center.pow(a) * p;
+    }
+    let right = center + dt;
+    if lag == 0 {
+        return if gamma.val() < 1.5 {
+            ((right / dt) * power_increment(center, right, a) - center.pow(a)) / b
+        } else {
+            (power_increment(center, right, b) / dt - center.pow(a)) / a
+        };
+    }
+
+    // Subtract the affine part analytically. Form the left endpoint
+    // directly so a small positive shift survives at lag one.
+    let left = delta + dt * (lag - 1) as f64;
+    if gamma.val() < 1.5 {
+        let upper = (right / dt) * power_increment(center, right, a);
+        let lower = if left.val() == 0. {
+            T::zero()
+        } else {
+            (left / dt) * power_increment(left, center, a)
+        };
+        (upper - lower) / b
     } else {
-        let dz = delta + z;
-        (dz.pow(b) - delta.pow(b)) / (a * b) - delta.pow(a) * z / a
+        (power_increment(center, right, b) - power_increment(left, center, b)) / dt / a
     }
 }
 
@@ -682,6 +628,15 @@ fn kernel_dimension_and_validate<T: Real>(
     }
 }
 
+fn check_storage<T>(rows: usize, columns: usize) -> Result<(), PropagatorExecutionError> {
+    let count = rows
+        .checked_mul(columns)
+        .ok_or(PropagatorExecutionError::InvalidInput)?;
+    std::alloc::Layout::array::<T>(count)
+        .map(|_| ())
+        .map_err(|_| PropagatorExecutionError::InvalidInput)
+}
+
 /// Computes the exact cell-averaged Nyström causal impact Toeplitz blocks
 /// `\bar{G}_m = (1 / dt) * int_{t_m}^{t_{m+1}} int_0^{min(t, dt)} G(t - s) ds dt`
 /// for lags `m = 0, 1, ..., num_steps - 1` (`dt = horizon / num_steps`).
@@ -697,111 +652,108 @@ pub fn build_nystrom_propagator_blocks<T: Real>(
         return Err(PropagatorExecutionError::InvalidInput);
     }
     let d = kernel_dimension_and_validate(kernel)?;
-    let dt = horizon / T::from_f64(num_steps as f64);
-
-    let mut blocks = vec![vec![vec![T::zero(); d]; d]; num_steps];
-
-    let accumulate_exp_mode = |blocks: &mut [Vec<Vec<T>>], c_mat: &[Vec<T>], beta: T| {
-        let x = beta * dt;
-        let w0 = dt * exp_double_integral_phi0(x);
-        let phi1 = exp_decay_phi1(x);
-        let w_base = dt * phi1 * phi1;
-        for r in 0..d {
-            for c in 0..d {
-                blocks[0][r][c] += c_mat[r][c] * w0;
-            }
+    check_storage::<Vec<Vec<T>>>(num_steps, 1)?;
+    check_storage::<T>(
+        num_steps,
+        d.checked_mul(d)
+            .ok_or(PropagatorExecutionError::InvalidInput)?,
+    )?;
+    TapeScope::rollback_on_err(|| {
+        let dt = horizon / T::from_f64(num_steps as f64);
+        if !dt.all_lanes_finite() || dt.val() <= 0. {
+            return Err(PropagatorExecutionError::InvalidInput);
         }
-        for (m, block_m) in blocks.iter_mut().enumerate().skip(1) {
-            let decay = (-beta * dt * (m - 1) as f64).exp();
-            let wm = w_base * decay;
-            for r in 0..d {
-                for c in 0..d {
-                    block_m[r][c] += c_mat[r][c] * wm;
+
+        let mut blocks = vec![vec![vec![T::zero(); d]; d]; num_steps];
+
+        let accumulate_exp_mode = |blocks: &mut [Vec<Vec<T>>], c_mat: &[Vec<T>], beta: T| {
+            let x = beta * dt;
+            if x.val() > f64::MAX.sqrt() {
+                // In the fast-resilience limit only the first two lags survive.
+                // Apply the impact before squaring its tiny integral.
+                for (r, row) in c_mat.iter().enumerate() {
+                    for (c, &impact) in row.iter().enumerate() {
+                        let same = impact / beta;
+                        blocks[0][r][c] += same;
+                        if blocks.len() > 1 {
+                            blocks[1][r][c] += (same / dt) / beta;
+                        }
+                    }
                 }
+                return;
             }
-        }
-    };
-
-    match kernel {
-        PropagatorKernelSpec::ExponentialMatrix {
-            cross_impact,
-            resilience_rate,
-        } => {
-            accumulate_exp_mode(&mut blocks, cross_impact, *resilience_rate);
-        }
-        PropagatorKernelSpec::MultiExponentialSum { modes } => {
-            for (c_m, beta_m) in modes {
-                accumulate_exp_mode(&mut blocks, c_m, *beta_m);
-            }
-        }
-        PropagatorKernelSpec::PowerLawFactorized {
-            cross_impact_spd,
-            gamma,
-        } => {
-            let g = *gamma;
-            let one_m_g = T::one() - g;
-            let two_m_g = T::from_f64(2.0) - g;
-            let base_scale = dt.pow(one_m_g) / (one_m_g * two_m_g);
+            let w0 = dt * decay_moment2(x);
+            let phi1 = decay_ratio(x);
+            let w_base = dt * phi1 * phi1;
             for r in 0..d {
                 for c in 0..d {
-                    blocks[0][r][c] = cross_impact_spd[r][c] * base_scale;
+                    blocks[0][r][c] += c_mat[r][c] * w0;
                 }
             }
             for (m, block_m) in blocks.iter_mut().enumerate().skip(1) {
-                let mp1 = T::from_f64((m + 1) as f64).pow(two_m_g);
-                let m0 = T::from_f64(m as f64).pow(two_m_g);
-                let mm1 = if m == 1 {
-                    T::zero()
-                } else {
-                    T::from_f64((m - 1) as f64).pow(two_m_g)
-                };
-                let wm = base_scale * (mp1 - m0 * 2.0 + mm1);
+                let decay = (-beta * dt * (m - 1) as f64).exp();
+                let wm = w_base * decay;
                 for r in 0..d {
                     for c in 0..d {
-                        block_m[r][c] = cross_impact_spd[r][c] * wm;
+                        block_m[r][c] += c_mat[r][c] * wm;
                     }
                 }
             }
-        }
-        PropagatorKernelSpec::RegularizedPowerLaw {
-            cross_impact_spd,
-            gamma,
-            shift_delta,
-        } => {
-            let g = *gamma;
-            let delta = *shift_delta;
-            let inv_dt = T::one() / dt;
-            // Precompute F_2(k * dt; delta, gamma) for k = 0..=num_steps.
-            let mut f2_grid = Vec::with_capacity(num_steps + 1);
-            f2_grid.push(T::zero());
-            for k in 1..=num_steps {
-                f2_grid.push(regularized_power_law_f2(dt * k as f64, delta, g));
-            }
-            let w0 = f2_grid[1] * inv_dt;
-            for r in 0..d {
-                for c in 0..d {
-                    blocks[0][r][c] = cross_impact_spd[r][c] * w0;
-                }
-            }
-            for m in 1..num_steps {
-                let wm = (f2_grid[m + 1] - f2_grid[m] * 2.0 + f2_grid[m - 1]) * inv_dt;
-                for r in 0..d {
-                    for c in 0..d {
-                        blocks[m][r][c] = cross_impact_spd[r][c] * wm;
-                    }
-                }
-            }
-        }
-    }
+        };
 
-    Ok(blocks)
+        match kernel {
+            PropagatorKernelSpec::ExponentialMatrix {
+                cross_impact,
+                resilience_rate,
+            } => {
+                accumulate_exp_mode(&mut blocks, cross_impact, *resilience_rate);
+            }
+            PropagatorKernelSpec::MultiExponentialSum { modes } => {
+                for (c_m, beta_m) in modes {
+                    accumulate_exp_mode(&mut blocks, c_m, *beta_m);
+                }
+            }
+            PropagatorKernelSpec::PowerLawFactorized {
+                cross_impact_spd,
+                gamma,
+            }
+            | PropagatorKernelSpec::RegularizedPowerLaw {
+                cross_impact_spd,
+                gamma,
+                ..
+            } => {
+                let delta = match kernel {
+                    PropagatorKernelSpec::RegularizedPowerLaw { shift_delta, .. } => *shift_delta,
+                    _ => T::zero(),
+                };
+                for (m, block) in blocks.iter_mut().enumerate() {
+                    let weight = power_law_cell(dt, delta, *gamma, m);
+                    for r in 0..d {
+                        for c in 0..d {
+                            block[r][c] = cross_impact_spd[r][c] * weight;
+                        }
+                    }
+                }
+            }
+        }
+
+        if blocks
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|v| !v.all_lanes_finite())
+        {
+            return Err(PropagatorExecutionError::LinearSolveFailed);
+        }
+        Ok(blocks)
+    })
 }
 
-fn assemble_symmetrized_impact_f64<T: Real>(
+fn checked_impact_eigenvalue<T: Real>(
     blocks: &[Vec<Vec<T>>],
     temporary_impact: &[Vec<T>],
     dt_val: f64,
-) -> DMatrix<f64> {
+) -> Result<f64, PropagatorExecutionError> {
     let n = blocks.len();
     let d = temporary_impact.len();
     let nd = n * d;
@@ -828,7 +780,20 @@ fn assemble_symmetrized_impact_f64<T: Real>(
             }
         }
     }
-    h_sym
+    if h_sym.iter().any(|x| !x.is_finite()) {
+        return Err(PropagatorExecutionError::LinearSolveFailed);
+    }
+    let eig = SymmetricEigen::new(h_sym);
+    if eig.eigenvalues.iter().any(|x| !x.is_finite()) {
+        return Err(PropagatorExecutionError::LinearSolveFailed);
+    }
+    let min_symmetric_eigenvalue = eig.eigenvalues.min();
+    if min_symmetric_eigenvalue <= 0. {
+        return Err(PropagatorExecutionError::PriceManipulationAdmissible {
+            min_symmetric_eigenvalue,
+        });
+    }
+    Ok(min_symmetric_eigenvalue)
 }
 
 /// Huberman-Stanzl / Gatheral no-price-manipulation gate: verifies that the symmetrized
@@ -842,27 +807,15 @@ pub fn verify_no_price_manipulation_spd<T: Real>(
     horizon: T,
     num_steps: usize,
 ) -> Result<f64, PropagatorExecutionError> {
-    TapeScope::rollback_on_err(|| {
+    TapeScope::probe(|| {
         let d = kernel_dimension_and_validate(kernel)?;
         check_matrix_finite_and_square(temporary_impact, d)?;
+        let nd = num_steps
+            .checked_mul(d)
+            .ok_or(PropagatorExecutionError::InvalidInput)?;
+        check_storage::<f64>(nd, nd)?;
         let blocks = build_nystrom_propagator_blocks(kernel, horizon, num_steps)?;
-        let dt_val = horizon.val() / num_steps as f64;
-        let h_sym = assemble_symmetrized_impact_f64(&blocks, temporary_impact, dt_val);
-        let eig = SymmetricEigen::new(h_sym);
-        let min_eig = eig
-            .eigenvalues
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min);
-        if !min_eig.is_finite() {
-            return Err(PropagatorExecutionError::LinearSolveFailed);
-        }
-        if min_eig <= 0.0 {
-            return Err(PropagatorExecutionError::PriceManipulationAdmissible {
-                min_symmetric_eigenvalue: min_eig,
-            });
-        }
-        Ok(min_eig)
+        checked_impact_eigenvalue(&blocks, temporary_impact, horizon.val() / num_steps as f64)
     })
 }
 
@@ -922,47 +875,27 @@ fn solve_multi_asset_propagator_execution_inner<T: Real>(
         return Err(PropagatorExecutionError::InvalidInput);
     }
 
-    // Validate running risk matrix Q_risk = 0.5 * phi * (Sigma + Sigma^T) is PSD.
-    let phi_val = spec.risk_aversion_phi.val();
-    if phi_val > 0.0 {
-        let mut q0 = DMatrix::<f64>::zeros(d, d);
-        let mut scale = 0.0_f64;
-        for r in 0..d {
-            for c in 0..d {
-                let v = 0.5 * phi_val * (spec.covariance[r][c].val() + spec.covariance[c][r].val());
-                q0[(r, c)] = v;
-                scale = scale.max(v.abs());
-            }
-        }
-        let min_q = SymmetricEigen::new(q0)
-            .eigenvalues
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min);
-        if min_q < -1e-11 * scale.max(1.0) {
-            return Err(PropagatorExecutionError::InvalidInput);
-        }
-    }
+    let nd = n
+        .checked_mul(d)
+        .ok_or(PropagatorExecutionError::InvalidInput)?;
+    let is_exact_liquidation = matches!(
+        spec.terminal_target,
+        TerminalExecutionTarget::ExactFullLiquidation
+    );
+    let sys_dim = nd
+        .checked_add(if is_exact_liquidation { d } else { 0 })
+        .ok_or(PropagatorExecutionError::InvalidInput)?;
+    check_storage::<T>(sys_dim, sys_dim)?;
+    // Validate the unscaled covariance so changing risk units cannot hide a negative direction.
+    crate::allocation::validate_covariance(&spec.covariance, true)
+        .map_err(|_| PropagatorExecutionError::InvalidInput)?;
 
     // Build exact cell-averaged Nyström Toeplitz blocks and verify Huberman-Stanzl SPD gate.
     let blocks = build_nystrom_propagator_blocks(&spec.kernel, spec.horizon, n)?;
     let dt = spec.horizon / T::from_f64(n as f64);
     let dt2 = dt * dt;
     let dt3 = dt2 * dt;
-    let h_sym_f64 = assemble_symmetrized_impact_f64(&blocks, &spec.temporary_impact, dt.val());
-    let min_impact_eig = SymmetricEigen::new(h_sym_f64)
-        .eigenvalues
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    if !min_impact_eig.is_finite() {
-        return Err(PropagatorExecutionError::LinearSolveFailed);
-    }
-    if min_impact_eig <= 0.0 {
-        return Err(PropagatorExecutionError::PriceManipulationAdmissible {
-            min_symmetric_eigenvalue: min_impact_eig,
-        });
-    }
+    let min_impact_eig = checked_impact_eigenvalue(&blocks, &spec.temporary_impact, dt.val())?;
 
     // Symmetrized Q_risk = 0.5 * phi * (Sigma + Sigma^T) and Lambda_temp_sym in T.
     let half = T::from_f64(0.5);
@@ -976,12 +909,6 @@ fn solve_multi_asset_propagator_execution_inner<T: Real>(
         }
     }
 
-    let nd = n * d;
-    let is_exact_liquidation = matches!(
-        spec.terminal_target,
-        TerminalExecutionTarget::ExactFullLiquidation
-    );
-    let sys_dim = if is_exact_liquidation { nd + d } else { nd };
     let mut kkt = vec![vec![T::zero(); sys_dim]; sys_dim];
     let mut rhs_base = vec![T::zero(); sys_dim];
 
@@ -1069,13 +996,13 @@ fn solve_multi_asset_propagator_execution_inner<T: Real>(
     let mut initial_alpha_velocity_gain = vec![vec![T::zero(); d]; d];
     let (z_base, delta_z_alpha) = if let Some(alpha) = &spec.alpha_signal {
         let kappa = alpha.mean_reversion_rate;
-        let psi2_kdt = exp_moment_psi2(kappa * dt);
+        let psi2_kdt = exponential_b(kappa * dt, T::zero(), 1.);
         for (j, slot) in alpha_c_weights.iter_mut().enumerate() {
             let tj = dt * j as f64;
             let tj1 = dt * (j + 1) as f64;
             let rem = spec.horizon - tj1;
             let self_cell = (-kappa * tj).exp() * dt2 * psi2_kdt;
-            let future_cells = (-kappa * tj1).exp() * dt * rem * exp_decay_phi1(kappa * rem);
+            let future_cells = (-kappa * tj1).exp() * dt * rem * decay_ratio(kappa * rem);
             *slot = self_cell + future_cells;
         }
 
@@ -1202,7 +1129,7 @@ fn solve_multi_asset_propagator_execution_inner<T: Real>(
     // = X_0^T (int_0^T exp(-kappa t) dt) alpha_0 - sum_j c_j u_j^T alpha_0.
     let expected_alpha_pnl = if let Some(alpha) = &spec.alpha_signal {
         let kappa = alpha.mean_reversion_rate;
-        let int_decay = spec.horizon * exp_decay_phi1(kappa * spec.horizon);
+        let int_decay = spec.horizon * decay_ratio(kappa * spec.horizon);
         let mut pnl = T::zero();
         for r in 0..d {
             pnl += spec.initial_inventory[r] * alpha.initial_alpha[r] * int_decay;
@@ -1321,105 +1248,63 @@ fn solve_closed_form_multi_asset_ow_inner<T: Real>(
     check_matrix_finite_and_square(&spec.cross_impact_gamma, d)?;
     check_matrix_finite_and_square(&spec.resilience_theta, d)?;
 
-    // Validate Gamma is symmetric and strictly positive definite.
-    let mut gamma0 = DMatrix::<f64>::zeros(d, d);
-    let mut gamma_scale = 0.0_f64;
+    crate::allocation::validate_covariance(&spec.cross_impact_gamma, false)
+        .map_err(|_| PropagatorExecutionError::InvalidInput)?;
+    // The first block equation and the dissipativity test are homogeneous
+    // in both Γ and Θ. Freeze their units before forming either product.
+    let peak = |m: &[Vec<T>]| m.iter().flatten().map(|x| x.val().abs()).fold(0., f64::max);
+    let gamma_unit = crate::allocation::extreme_unit(peak(&spec.cross_impact_gamma));
+    let theta_unit = crate::allocation::extreme_unit(peak(&spec.resilience_theta));
+    let mut gamma =
+        crate::allocation::normalized(&spec.cross_impact_gamma, gamma_unit).into_owned();
     for r in 0..d {
-        for c in 0..d {
-            let v = spec.cross_impact_gamma[r][c].val();
-            gamma0[(r, c)] = v;
-            gamma_scale = gamma_scale.max(v.abs());
-        }
-    }
-    for r in 0..d {
-        for c in (r + 1)..d {
-            if (gamma0[(r, c)] - gamma0[(c, r)]).abs() > 1e-10 * gamma_scale.max(1.0) {
-                return Err(PropagatorExecutionError::InvalidInput);
-            }
-        }
-    }
-    let gamma_sym0 = 0.5 * (&gamma0 + gamma0.transpose());
-    let min_gamma_eig = SymmetricEigen::new(gamma_sym0.clone())
-        .eigenvalues
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    if !min_gamma_eig.is_finite() || min_gamma_eig <= 0.0 {
-        return Err(PropagatorExecutionError::InvalidInput);
-    }
-
-    // Verify dissipativity gate: D_diss = Gamma * Theta + Theta^T * Gamma >= 0.
-    let mut theta0 = DMatrix::<f64>::zeros(d, d);
-    let mut theta_scale = 0.0_f64;
-    for r in 0..d {
-        for c in 0..d {
-            let v = spec.resilience_theta[r][c].val();
-            theta0[(r, c)] = v;
-            theta_scale = theta_scale.max(v.abs());
-        }
-    }
-    let gt0 = &gamma_sym0 * &theta0;
-    let diss0 = &gt0 + gt0.transpose();
-    let diss_sym0 = 0.5 * (&diss0 + diss0.transpose());
-    let min_diss_eig = SymmetricEigen::new(diss_sym0)
-        .eigenvalues
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    if !min_diss_eig.is_finite() {
-        return Err(PropagatorExecutionError::LinearSolveFailed);
-    }
-    let diss_tol = 1e-12 * (gamma_scale * theta_scale).max(1e-16);
-    if min_diss_eig < -diss_tol {
-        return Err(PropagatorExecutionError::NonDissipativeCrossImpact);
-    }
-
-    // Symmetrize Gamma in AD domain.
-    let half = T::from_f64(0.5);
-    let mut gamma = vec![vec![T::zero(); d]; d];
-    for r in 0..d {
-        for c in 0..d {
-            gamma[r][c] = half * (spec.cross_impact_gamma[r][c] + spec.cross_impact_gamma[c][r]);
+        for c in 0..r {
+            let sym = (gamma[r][c] + gamma[c][r]) * 0.5;
+            gamma[r][c] = sym;
+            gamma[c][r] = sym;
         }
     }
     let theta = &spec.resilience_theta;
     let horizon = spec.horizon;
-
-    // Assemble Gamma * Theta and Theta^T * Gamma in T.
+    let normalized_theta = crate::allocation::normalized(theta, theta_unit);
     let mut gt = vec![vec![T::zero(); d]; d];
-    let mut ttg = vec![vec![T::zero(); d]; d];
     for r in 0..d {
         for c in 0..d {
-            let mut sum_gt = T::zero();
-            let mut sum_ttg = T::zero();
             for k in 0..d {
-                sum_gt += gamma[r][k] * theta[k][c];
-                sum_ttg += theta[k][r] * gamma[k][c];
+                gt[r][c] += gamma[r][k] * normalized_theta[k][c];
             }
-            gt[r][c] = sum_gt;
-            ttg[r][c] = sum_ttg;
         }
     }
+    let gt0 = DMatrix::from_fn(d, d, |r, c| gt[r][c].val());
+    let diss = &gt0 + gt0.transpose();
+    let min_diss = SymmetricEigen::new(diss.clone())
+        .eigenvalues
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let min_diss_eig = (ScaledJetCoeff::from_f64(min_diss) * gamma_unit * theta_unit).to_f64();
+    if !min_diss_eig.is_finite() {
+        return Err(PropagatorExecutionError::LinearSolveFailed);
+    }
+    let scale = peak(&gt);
+    let diss_tol = 1e-12 * scale;
+    if min_diss < -diss_tol {
+        return Err(PropagatorExecutionError::NonDissipativeCrossImpact);
+    }
+    if min_diss <= diss_tol {
+        // A large independent asset must not mask a smaller unstable one.
+        let rows: Vec<Vec<_>> = (0..d)
+            .map(|i| (0..d).map(|j| diss[(i, j)]).collect())
+            .collect();
+        crate::allocation::validate_covariance(&rows, true)
+            .map_err(|_| PropagatorExecutionError::NonDissipativeCrossImpact)?;
+    }
+    let half = T::from_f64(0.5);
 
-    // Check if Gamma * Theta == Theta^T * Gamma (symmetric resilience in Gamma-metric)
-    // vs general asymmetric dissipative resilience:
-    // - When min_diss_eig > diss_tol (strictly dissipative, symmetric or asymmetric!),
-    //   the exact Ackermann-Kruse-Urusov 2d x 2d boundary-block system
-    //     [ Gamma*Theta + Theta^T*Gamma,   -Theta^T*Gamma ] [ Delta X_0 ] = [  0   ]
-    //     [        T * Theta,                    I_d      ] [    D_T    ]   [ -X_0 ]
-    //   has strictly SPD Schur complement S_AKU = Gamma*Theta + Theta^T*Gamma + T * Theta^T*Gamma*Theta,
-    //   giving M_OW = Gamma - T * Gamma * Theta * S_AKU^{-1} * Theta^T * Gamma
-    //   and Delta X_0 = -S_AKU^{-1} * Theta^T * Gamma * X_0.
-    // - In the degenerate boundary case where Theta has zero modes (min_diss_eig <= diss_tol)
-    //   and Gamma*Theta == Theta^T*Gamma, (2*I + T*Theta) remains invertible even at Theta = 0.
-    let mut max_asym = 0.0_f64;
-    for r in 0..d {
-        for c in 0..d {
-            max_asym = max_asym.max((gt0[(r, c)] - gt0[(c, r)]).abs());
-        }
-    }
-    let use_symmetric_degenerate_branch =
-        min_diss_eig <= diss_tol && max_asym <= 1e-11 * (gamma_scale * theta_scale).max(1.0);
+    // With symmetric ΓΘ the reduced equation remains invertible at zero
+    // resilience. Otherwise use the general two-block boundary system.
+    let max_asym = (&gt0 - gt0.transpose()).amax();
+    let use_symmetric_degenerate_branch = min_diss <= diss_tol && max_asym <= 1e-11 * scale;
 
     let mut effective_cost_matrix = vec![vec![T::zero(); d]; d];
     let initial_block_jump: Vec<T>;
@@ -1434,20 +1319,16 @@ fn solve_closed_form_multi_asset_ow_inner<T: Real>(
                     theta[r][c] * horizon + if r == c { T::from_f64(2.0) } else { T::zero() };
             }
         }
-        let mut w_cols = vec![vec![T::zero(); d]; d];
-        for col in 0..d {
-            let mut e_col = vec![T::zero(); d];
-            e_col[col] = T::one();
-            let w_col = solve_linear_system_ift(&two_plus_t_theta, &e_col)?;
-            for row in 0..d {
-                w_cols[row][col] = w_col[row];
-            }
+        let mut identity = vec![vec![T::zero(); d]; d];
+        for (i, row) in identity.iter_mut().enumerate() {
+            row[i] = T::one();
         }
+        let w_cols = solve_linear_system_multi_rhs_ift(&two_plus_t_theta, &identity)?;
         let mut dx0 = vec![T::zero(); d];
         for r in 0..d {
             let mut s = T::zero();
             for c in 0..d {
-                s -= w_cols[r][c] * spec.initial_inventory[c];
+                s -= w_cols[c][r] * spec.initial_inventory[c];
             }
             dx0[r] = s;
         }
@@ -1455,7 +1336,7 @@ fn solve_closed_form_multi_asset_ow_inner<T: Real>(
             for c in 0..d {
                 let mut m_rc = T::zero();
                 for k in 0..d {
-                    m_rc += gamma[r][k] * w_cols[k][c];
+                    m_rc += gamma[r][k] * w_cols[c][k];
                 }
                 effective_cost_matrix[r][c] = m_rc * 2.0;
             }
@@ -1469,28 +1350,24 @@ fn solve_closed_form_multi_asset_ow_inner<T: Real>(
         let mut sys_2d = vec![vec![T::zero(); 2 * d]; 2 * d];
         for r in 0..d {
             for c in 0..d {
-                sys_2d[r][c] = gt[r][c] + ttg[r][c];
-                sys_2d[r][d + c] = -ttg[r][c];
+                sys_2d[r][c] = gt[r][c] + gt[c][r];
+                sys_2d[r][d + c] = -gt[c][r];
                 sys_2d[d + r][c] = horizon * theta[r][c];
             }
             sys_2d[d + r][d + r] = T::one();
         }
 
-        // Solve for each basis vector e_col of X_0 to build M_OW, and solve directly for X_0.
-        let mut dt_sensitivity = vec![vec![T::zero(); d]; d];
-        for col in 0..d {
-            let mut rhs_col = vec![T::zero(); 2 * d];
-            rhs_col[d + col] = -T::one();
-            let sol_col = solve_linear_system_ift(&sys_2d, &rhs_col)?;
-            for row in 0..d {
-                dt_sensitivity[row][col] = sol_col[d + row];
-            }
+        let mut rhs = vec![vec![T::zero(); 2 * d]; d + 1];
+        for i in 0..d {
+            rhs[i][d + i] = -T::one();
+            rhs[d][d + i] = -spec.initial_inventory[i];
         }
+        let columns = solve_linear_system_multi_rhs_ift(&sys_2d, &rhs)?;
         for r in 0..d {
             for c in 0..d {
                 let mut m_rc = T::zero();
                 for k in 0..d {
-                    m_rc -= gamma[r][k] * dt_sensitivity[k][c];
+                    m_rc -= gamma[r][k] * columns[c][d + k];
                 }
                 effective_cost_matrix[r][c] = m_rc;
             }
@@ -1503,11 +1380,7 @@ fn solve_closed_form_multi_asset_ow_inner<T: Real>(
             }
         }
 
-        let mut rhs_x0 = vec![T::zero(); 2 * d];
-        for r in 0..d {
-            rhs_x0[d + r] = -spec.initial_inventory[r];
-        }
-        let sol_x0 = solve_linear_system_ift(&sys_2d, &rhs_x0)?;
+        let sol_x0 = &columns[d];
         initial_block_jump = sol_x0[..d].to_vec();
         let d_terminal = &sol_x0[d..2 * d];
         terminal_block_jump = (0..d)
@@ -1515,6 +1388,11 @@ fn solve_closed_form_multi_asset_ow_inner<T: Real>(
             .collect();
     }
 
+    if gamma_unit != 1. {
+        for x in effective_cost_matrix.iter_mut().flatten() {
+            *x = *x * gamma_unit;
+        }
+    }
     // Constant interior trading rate v^* = Theta * Delta X_0 on (0, T).
     let mut interior_trading_rate = vec![T::zero(); d];
     for r in 0..d {
@@ -1682,7 +1560,7 @@ fn symmetric_tridiagonal_eigen(
 fn exp_neg_div_diff1(x: f64, y: f64) -> f64 {
     let diff = x - y;
     if diff.abs() <= 1e-4 {
-        -(-y).exp() * exp_decay_phi1(diff)
+        -(-y).exp() * decay_ratio(diff)
     } else {
         ((-x).exp() - (-y).exp()) / diff
     }
@@ -1747,6 +1625,9 @@ fn solve_glft_spectral_market_making_inner<T: Real>(
     if q_max == 0 || params.iter().any(|x| x.val() <= 0.0) {
         return Err(PropagatorExecutionError::InvalidInput);
     }
+    let q_i32 = i32::try_from(q_max).map_err(|_| PropagatorExecutionError::InvalidInput)?;
+    let m = 2 * q_max + 1;
+    check_storage::<f64>(m, m)?;
 
     let gamma = spec.risk_aversion_gamma;
     let sigma = spec.volatility_sigma;
@@ -1758,10 +1639,7 @@ fn solve_glft_spectral_market_making_inner<T: Real>(
     // alpha = 0.5 * k * gamma * sigma^2
     // beta  = A * (1 + gamma / k)^{-(1 + k / gamma)}
     let alpha = T::from_f64(0.5) * k * gamma * sigma * sigma;
-    let ratio_gk = gamma / k;
-    let log_one_plus_gk = ratio_gk.ln_1p();
-    let base_spread_term = log_one_plus_gk / gamma;
-    let beta = arrival_a * (-(T::one() + k / gamma) * log_one_plus_gk).exp();
+    let (base_spread_term, beta) = crate::execution::glft_coefficients(gamma, k, arrival_a);
 
     // Dimensionless scaled parameters tilde_alpha = T * alpha, tilde_beta = T * beta
     // so B(tilde_alpha, tilde_beta) = tilde_alpha * D_quad - tilde_beta * A_off.
@@ -1777,8 +1655,6 @@ fn solve_glft_spectral_market_making_inner<T: Real>(
         return Err(PropagatorExecutionError::LinearSolveFailed);
     }
 
-    let m = 2 * q_max + 1;
-    let q_i32 = q_max as i32;
     let inventories: Vec<i32> = (-q_i32..=q_i32).collect();
     let q_sq: Vec<f64> = inventories
         .iter()
@@ -1788,9 +1664,10 @@ fn solve_glft_spectral_market_making_inner<T: Real>(
     // Diagonalize H_GLFT = alpha_0 * D_quad - beta_0 * A_off in O(M^2) f64,
     // and enforce exact centrosymmetric parity (V_{M-1-r, j} = +/- V_{r, j})
     // guaranteed by reflection invariance q <-> -q of H_GLFT.
-    let alpha0 = alpha.val();
-    let beta0 = beta.val();
-    let t0 = horizon.val();
+    let unit = crate::allocation::extreme_unit(alpha.val().max(beta.val()));
+    let alpha0 = alpha.val() / unit;
+    let beta0 = beta.val() / unit;
+    let t0 = horizon.val() * unit;
     let diag_h: Vec<f64> = q_sq.iter().map(|&q2| alpha0 * q2).collect();
     let off_h = vec![-beta0; m - 1];
     let (mu_eigs, mut v_mat) = symmetric_tridiagonal_eigen(&diag_h, &off_h)?;
@@ -1836,7 +1713,7 @@ fn solve_glft_spectral_market_making_inner<T: Real>(
     // tridiagonal inverse-iteration step (H_GLFT - (mu_0 - shift) * I) w = |v_0| so
     // boundary amplitudes remain strictly positive with full relative accuracy for large Q.
     {
-        let shift = 1e-12 * (mu_eigs[0].abs() + beta0).max(1.0);
+        let shift = 1e-12 * (mu_eigs[0].abs() + beta0);
         let mu_shifted = mu_eigs[0] - shift;
         let mut c_prime = vec![0.0_f64; m];
         let mut w = vec![0.0_f64; m];
@@ -1919,11 +1796,12 @@ fn solve_glft_spectral_market_making_inner<T: Real>(
         sf.is_finite() && s0_f64.iter().all(|&s| (s * sf).is_finite() && s * sf > 0.0)
     };
 
+    let ground_only = exp_neg_shifted[1] == 0.;
     let need_ad_v0 = T::needs_second_order()
         || tilde_alpha.has_nonzero_derivative_lanes()
         || tilde_beta.has_nonzero_derivative_lanes();
 
-    let (scaled_v0, lam0_term_opt): (Vec<T>, Option<Jet2Term<2>>) = if !need_ad_v0 {
+    let (scaled_v0, lam0_term_opt): (Vec<T>, Option<Jet2Term<2>>) = if !need_ad_v0 || ground_only {
         (s0_f64.iter().map(|&s| T::from_f64(s)).collect(), None)
     } else {
         // Transform basis directions X_1 = D_quad and X_2 = -A_off into eigenbasis:
@@ -2096,51 +1974,9 @@ fn solve_glft_spectral_market_making_inner<T: Real>(
         (lifted, Some(lam0_term))
     };
 
-    // Recover exact log Cole-Hopf value ln v_q(0) = -lam_min + ln s_q(0) without overflow,
-    // plus unscaled cole_hopf_v0 on short/moderate horizons (falling back to ground-state
-    // normalized exp(lam_0(theta)) * v_q(0) using a pure primal predicate so f64 and AD
-    // types always share identical primal branches).
-    let inv_k = T::one() / k;
-    let gamma_over_k = gamma * inv_k;
-    let neg_lam_min = T::from_f64(-lam_min);
-    let mut reservation_values = Vec::with_capacity(m);
-    let mut indifference_price_offsets = Vec::with_capacity(m);
-    for &sq in &scaled_v0 {
-        let ln_vq = neg_lam_min + sq.ln();
-        reservation_values.push(gamma_over_k * ln_vq);
-        indifference_price_offsets.push(inv_k * ln_vq);
-    }
-    let cole_hopf_v0: Vec<T> = if raw_scale_safe {
-        let scale_factor = (-lam_min).exp();
-        scaled_v0.into_iter().map(|sq| sq * scale_factor).collect()
-    } else if let Some(lam0_term) = lam0_term_opt {
-        let lam0_ad = T::lift_jet2(&[tilde_alpha, tilde_beta], lam_min, &lam0_term);
-        let norm_factor = (lam0_ad - T::from_f64(lam_min)).exp();
-        scaled_v0.into_iter().map(|sq| sq * norm_factor).collect()
-    } else {
-        scaled_v0
-    };
-
-    let mut ask_half_spreads = Vec::with_capacity(2 * q_max);
-    let mut bid_half_spreads = Vec::with_capacity(2 * q_max);
-    for idx in 1..m {
-        // idx corresponds to q = -Q + idx in {-Q + 1, ..., Q}: sell transition q -> q - 1.
-        ask_half_spreads.push(
-            base_spread_term + indifference_price_offsets[idx]
-                - indifference_price_offsets[idx - 1],
-        );
-    }
-    for idx in 0..(m - 1) {
-        // idx corresponds to q = -Q + idx in {-Q, ..., Q - 1}: buy transition q -> q + 1.
-        bid_half_spreads.push(
-            base_spread_term + indifference_price_offsets[idx]
-                - indifference_price_offsets[idx + 1],
-        );
-    }
-
     // Lift ground-state Perron-Frobenius eigenvector psi^{(0)}(rho) of K(rho) = rho * D_quad - A_off
     // where rho = alpha / beta, via 1st- and 2nd-order Rayleigh-Schrödinger perturbation theory.
-    let rho = alpha / beta;
+    let rho = (alpha / unit) / (beta / unit);
     let nu_eigs: Vec<f64> = mu_eigs.iter().map(|&mu| mu / beta0).collect();
     if (1..m).any(|j| nu_eigs[j] - nu_eigs[0] <= 1e-14) {
         return Err(PropagatorExecutionError::LinearSolveFailed);
@@ -2217,17 +2053,51 @@ fn solve_glft_spectral_market_making_inner<T: Real>(
             .collect()
     };
 
-    let psi0_offsets: Vec<T> = psi0_lifted.iter().map(|&p| inv_k * p.ln()).collect();
-    let mut infinite_horizon_ask_half_spreads = Vec::with_capacity(2 * q_max);
-    let mut infinite_horizon_bid_half_spreads = Vec::with_capacity(2 * q_max);
-    for idx in 1..m {
-        infinite_horizon_ask_half_spreads
-            .push(base_spread_term + psi0_offsets[idx] - psi0_offsets[idx - 1]);
+    // When every excited mode underflows, lift the projector directly.
+    // The q = 0 row gives −λ₀ = 2Tβψ(1)/ψ(0), including derivatives.
+    // This avoids cancellation of O(T²) terms in normalized curvature.
+    let (scaled_v0, growth) = if ground_only {
+        let amplitude = psi0_lifted.iter().copied().fold(T::zero(), |a, b| a + b);
+        let mode = psi0_lifted.iter().map(|&x| x * amplitude).collect();
+        let rate = tilde_beta * (psi0_lifted[q_max + 1] / psi0_lifted[q_max]) * 2.;
+        (mode, rate - rate.val() - lam_min)
+    } else {
+        (scaled_v0, T::from_f64(-lam_min))
+    };
+    let inv_k = T::one() / k;
+    let gamma_over_k = gamma * inv_k;
+    let mut reservation_values = Vec::with_capacity(m);
+    let mut indifference_price_offsets = Vec::with_capacity(m);
+    for &sq in &scaled_v0 {
+        let log_value = growth + sq.ln();
+        reservation_values.push(gamma_over_k * log_value);
+        indifference_price_offsets.push(inv_k * log_value);
     }
-    for idx in 0..(m - 1) {
-        infinite_horizon_bid_half_spreads
-            .push(base_spread_term + psi0_offsets[idx] - psi0_offsets[idx + 1]);
-    }
+
+    // Adjacent quote ratios cancel the common exponential scale exactly.
+    let quotes = |values: &[T]| {
+        let mut asks = Vec::with_capacity(2 * q_max);
+        let mut bids = Vec::with_capacity(2 * q_max);
+        for pair in values.windows(2) {
+            let gap = inv_k * ql_math::scaled_math::log_ratio(pair[1], pair[0]);
+            asks.push(base_spread_term + gap);
+            bids.push(base_spread_term - gap);
+        }
+        (asks, bids)
+    };
+    let (ask_half_spreads, bid_half_spreads) = quotes(&scaled_v0);
+    let (infinite_horizon_ask_half_spreads, infinite_horizon_bid_half_spreads) =
+        quotes(&psi0_lifted);
+    let cole_hopf_v0 = if raw_scale_safe {
+        let scale_factor = growth.exp();
+        scaled_v0.into_iter().map(|sq| sq * scale_factor).collect()
+    } else if let Some(lam0_term) = lam0_term_opt {
+        let lam0_ad = T::lift_jet2(&[tilde_alpha, tilde_beta], lam_min, &lam0_term);
+        let norm_factor = (lam0_ad - T::from_f64(lam_min)).exp();
+        scaled_v0.into_iter().map(|sq| sq * norm_factor).collect()
+    } else {
+        scaled_v0
+    };
 
     // GLFT Proposition 4 closed-form unbounded-Q harmonic-oscillator continuum quotes:
     // delta^{a,cf}_q = (1/gamma) ln(1 + gamma/k) + ((1 - 2q) / (2k)) * sqrt(alpha / beta),
@@ -2255,7 +2125,7 @@ fn solve_glft_spectral_market_making_inner<T: Real>(
         infinite_horizon_bid_half_spreads,
         closed_form_asymptotic_ask_half_spreads,
         closed_form_asymptotic_bid_half_spreads,
-        generator_eigenvalues: mu_eigs,
+        generator_eigenvalues: mu_eigs.into_iter().map(|v| v * unit).collect(),
     };
     let all_finite = report.cole_hopf_v0.iter().all(|x| x.all_lanes_finite())
         && report

@@ -161,6 +161,105 @@ fn fd_prices_scale_with_the_units_of_spot_and_strike() {
 }
 
 #[test]
+fn vecer_expiry_uses_the_fixing_today_and_reports_the_signed_state() {
+    let spec = VecerAsianSpec {
+        expiry: 0.,
+        averaging: AsianAveragingSchedule::Discrete {
+            fixing_times: vec![0.],
+            running_accumulator: 80.,
+            past_fixings: 1,
+        },
+        ..Default::default()
+    };
+    for (strike, is_call, price, delta, z0) in [
+        (80., true, 10., 0.5, 0.1),
+        (100., false, 10., -0.5, -0.1),
+        (90., true, 0., 0., 0.),
+    ] {
+        let value = price_vecer_asian(&VecerAsianSpec {
+            strike_type: AsianStrikeType::AveragePrice { strike },
+            is_call,
+            ..spec.clone()
+        })
+        .unwrap();
+        assert_eq!((value.price, value.delta, value.gamma), (price, delta, 0.));
+        assert_eq!((value.vecer_z0, value.expected_average), (z0, 90.));
+    }
+    let floating = price_fd_black_scholes_asian(&VecerAsianSpec {
+        strike_type: AsianStrikeType::AverageStrike { strike_gearing: 1. },
+        ..spec
+    })
+    .unwrap();
+    assert_eq!(
+        (floating.price, floating.delta, floating.gamma),
+        (10., 0.5, 0.)
+    );
+    assert_eq!(floating.vecer_z0, 0.9);
+}
+
+#[test]
+fn vecer_checked_report_rejects_nonfinite_outputs() {
+    for rate in [-750., 750.] {
+        let value = price_vecer_asian(&VecerAsianSpec {
+            rate,
+            div: rate,
+            ..Default::default()
+        });
+        assert!(matches!(value, Err(PdeError::SolverFailed(_))), "{value:?}");
+    }
+}
+
+#[test]
+fn vecer_preserves_the_requested_rollback_in_narrow_and_wide_markets() {
+    for scheme in [
+        Fd1dScheme::TrBdf2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+    ] {
+        let spec = VecerAsianSpec {
+            rate: 0.,
+            div: 0.,
+            scheme,
+            ..Default::default()
+        };
+        for sigma in [1e-6, 1e-12] {
+            let value = price_vecer_asian(&VecerAsianSpec {
+                sigma,
+                ..spec.clone()
+            })
+            .unwrap();
+            let expected = 100. * sigma / (6. * std::f64::consts::PI).sqrt();
+            let gamma = (3. / std::f64::consts::TAU).sqrt() / (100. * sigma);
+            assert!((value.price / expected - 1.).abs() < 5e-4, "{value:?}");
+            assert!((value.gamma / gamma - 1.).abs() < 5e-3);
+            assert!((value.delta - 0.5).abs() < 5e-4);
+        }
+        let wide = VecerAsianSpec { sigma: 16., ..spec };
+        let call = price_vecer_asian(&wide).unwrap();
+        let put = price_vecer_asian(&VecerAsianSpec {
+            is_call: false,
+            ..wide
+        })
+        .unwrap();
+        // Dufresne limit, finite-horizon residual below 2e-13 in price.
+        assert!((call.price - 95.87600330517965).abs() < 0.005, "{call:?}");
+        assert!((put.price - call.price).abs() < 1e-12);
+        assert!((call.delta - put.delta - 1.).abs() < 1e-12);
+        assert!((call.gamma - put.gamma).abs() < 1e-12);
+        // By convexity the price is bounded by the integrated vanilla
+        // calls with payment deferred to expiry (0.0012057094555).
+        let far = price_vecer_asian(&VecerAsianSpec {
+            rate: -0.8,
+            sigma: 1.8,
+            strike_type: AsianStrikeType::AveragePrice { strike: 100_000. },
+            scheme,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(far.price > 0. && far.price < 0.001206, "{far:?}");
+    }
+}
+
+#[test]
 fn vecer_uses_each_fixing_once_near_a_grid_knot() {
     let near_today = price_vecer_asian(&VecerAsianSpec {
         rate: 0.,
@@ -368,8 +467,10 @@ fn fd_cev_matches_analytic_cev_and_bsm_and_respects_early_exercise() {
 }
 
 #[test]
-fn fd_cir_matches_quantlib_benchmark_and_cir_zcb_limit() {
-    // QuantLib fdcir.cpp testFdmCIRConvergence:
+fn fd_cir_prices_the_quantlib_fixture_with_the_cir_diffusion() {
+    // Same inputs as QuantLib fdcir.cpp. Its 4.275 uses sigma_r² r Vrr
+    // and 2 rho sigma_s sigma_r Vxr in fdmcirop.cpp. The CIR law has
+    // half that rate diffusion and rho sigma_s sigma_r sqrt(r) Vxr.
     let spec = FdCirVanillaSpec {
         spot: 36.0,
         strike: 40.0,
@@ -390,11 +491,19 @@ fn fd_cir_matches_quantlib_benchmark_and_cir_zcb_limit() {
         rannacher_steps: 2,
     };
     let eur = price_fd_cir_vanilla(&spec).unwrap();
-    assert!(
-        (eur.price - 4.275).abs() < 3e-3,
-        "FdCIR put={} vs QuantLib 4.275",
-        eur.price
-    );
+    // Discounted stock Fourier inversion with an independent rate PDE.
+    // 680 -> 920 rate nodes gave 4.27017275 -> 4.27017413.
+    let target = 4.270174;
+    let refined = price_fd_cir_vanilla(&FdCirVanillaSpec {
+        nx: 221,
+        nr: 91,
+        nt: 120,
+        ..spec.clone()
+    })
+    .unwrap();
+    assert!((eur.price - target).abs() < 6e-4, "{eur:?}");
+    assert!((refined.price - target).abs() < 1.5e-4, "{refined:?}");
+    assert!((refined.price - target).abs() < (eur.price - target).abs());
 
     let amer = price_fd_cir_vanilla(&FdCirVanillaSpec {
         exercise: FdExerciseStyle::American,
@@ -867,6 +976,46 @@ fn fd_2d_black_scholes_matches_stulz_margrabe_two_asset_and_quantlib() {
     })
     .unwrap();
     assert!((basket_fd.price - basket_exact).abs() < 1.5e-2);
+}
+
+#[test]
+fn fd_shout_can_lock_the_cum_dividend_spot_at_expiry() {
+    let spec = FdShoutSpec {
+        spot: 110.,
+        strike: 100.,
+        rate: 0.07,
+        div: 0.03,
+        sigma: 0.20,
+        expiry: 1.,
+        exercise: FdExerciseStyle::Bermudan(vec![1.]),
+        cash_dividends: vec![(1., 15.)],
+        ..Default::default()
+    };
+    let residual = spec.spot - 15. * (-0.04_f64).exp();
+    for (is_call, strike) in [(true, 85.), (false, 100.)] {
+        let value = price_fd_black_scholes_shout(&FdShoutSpec {
+            is_call,
+            ..spec.clone()
+        })
+        .unwrap();
+        // A call can lock residual + 15 immediately before the dividend.
+        // A put can retain the ordinary ex-dividend payoff.
+        let expected = black_scholes_price(residual, strike, 0.20, 1., 0.07, 0.03, is_call);
+        assert!(
+            (value.price - expected).abs() < 0.01,
+            "{value:?} vs {expected}"
+        );
+        let now = price_fd_black_scholes_shout(&FdShoutSpec {
+            is_call,
+            expiry: 0.,
+            exercise: FdExerciseStyle::Bermudan(vec![0.]),
+            cash_dividends: vec![(0., 15.)],
+            ..spec.clone()
+        })
+        .unwrap();
+        assert_eq!(now.price, if is_call { 10. } else { 5. });
+        assert_eq!(now.delta, if is_call { 1. } else { -1. });
+    }
 }
 
 #[test]
@@ -1475,5 +1624,1126 @@ fn american_bc_and_shout_escrowed_dividend_theta_regressions() {
         (res.theta - fd_theta).abs() < 5e-2,
         "Shout escrowed-dividend theta: got {}, calendar FD={fd_theta}",
         res.theta
+    );
+}
+
+#[test]
+fn analytic_cev_preserves_absorbing_and_strict_local_martingale_prices() {
+    // beta=0 is Brownian motion killed at zero. For beta=2 the
+    // reciprocal Bessel law reduces the forward mean by 2 Phi(-5).
+    let atm = 0.2 / std::f64::consts::TAU.sqrt();
+    for (beta, defect) in [(0., 0.), (2., 2. * ql_math::norm_cdf(-5.))] {
+        for s in [1e-180_f64, 1., 1e180] {
+            let alpha = 0.2 * s.powf(1. - beta);
+            for (call, expected) in [(false, atm), (true, atm - defect)] {
+                let value = analytic_cev_vanilla(s, s, alpha, beta, 0., 1., call).unwrap();
+                assert!(
+                    (value / s - expected).abs() < 2e-12,
+                    "{beta} {s:e} {call} {value:e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn margrabe_resolves_the_exchange_volatility_near_perfect_correlation() {
+    // At equal forwards the leading time value is F sigma_ex / sqrt(2 pi).
+    for (v2, rho) in [(0.2000000001, 1.), (0.2, 1_f64.next_down())] {
+        let v1 = 0.2;
+        let sd = f64::hypot(v1 - v2, (2. * (1. - rho) * v1 * v2).sqrt());
+        let price =
+            analytic_margrabe_exchange(100., 100., 1., 1., 0., 0., v1, v2, rho, 1.).unwrap();
+        assert!(
+            (price / (100. * sd * ql_math::norm_pdf(0.)) - 1.).abs() < 1e-12,
+            "{price} {sd}"
+        );
+    }
+    let deterministic =
+        analytic_margrabe_exchange(1., 1., 1., 1., 0., 1e-19, 0.2, 0.2, 1., 1.).unwrap();
+    assert!((deterministic / 1e-19 - 1.).abs() < 1e-12);
+}
+
+#[test]
+fn stulz_rainbows_preserve_the_smaller_asset_and_deep_put_tails() {
+    let v = black_scholes_price(1., 1., 0.16, 1., 0.04, 0.01, false);
+    for (a, b, sa, sb) in [(1e140, 1., 0.22, 0.16), (1., 1e140, 0.16, 0.22)] {
+        let low =
+            |k, c| analytic_2d_min_rainbow(a, b, k, 0.04, 0.01, 0.01, sa, sb, 0.3, 1., c).unwrap();
+        let high =
+            |k, c| analytic_2d_max_rainbow(a, b, k, 0.04, 0.01, 0.01, sa, sb, 0.3, 1., c).unwrap();
+        assert!((low(0., true) - (-0.01_f64).exp()).abs() < 1e-14);
+        assert!((low(1., false) - v).abs() < 1e-14);
+        assert_eq!(high(1., false), 0.);
+    }
+    // A put on the maximum is no more valuable than either single put.
+    let p = analytic_2d_max_rainbow(1., 1., 0.1, 0., 0., 0., 0.2, 0.2, 0., 1., false).unwrap();
+    let vanilla = black_scholes_price(1., 0.1, 0.2, 1., 0., 0., false);
+    assert!(p > 0. && p < vanilla, "{p} vs {vanilla}");
+}
+
+#[test]
+fn fd_cev_nonzero_carry_uses_the_minimal_expectation_boundary() {
+    // At beta=2, S=1, K=0.5 the reciprocal Bessel law is evaluated at
+    // forward exp(carry) and clock (1-exp(-2 carry))/(2 carry).
+    let s = FdCevVanillaSpec {
+        f0: 1.,
+        strike: 0.5,
+        alpha: 0.85,
+        beta: 2.,
+        rate: 0.04,
+        carry_rate: 0.1,
+        nx: 301,
+        nt: 120,
+        ..Default::default()
+    };
+    let v = price_fd_cev_vanilla(&s).unwrap();
+    assert!((v.price - 0.3190759806931419).abs() < 4e-4, "{v:?}");
+}
+
+#[test]
+fn fd_cev_rescales_the_grid_price_and_all_greeks_together() {
+    let solve = |spot: f64| {
+        price_fd_cev_vanilla(&FdCevVanillaSpec {
+            f0: spot,
+            strike: 0.96 * spot,
+            alpha: 0.22 * spot.powf(0.55),
+            beta: 0.45,
+            rate: 0.03,
+            carry_rate: 0.02,
+            nx: 151,
+            nt: 90,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let base = solve(1.);
+    for s in [1e-150, 1e150] {
+        let v = solve(s);
+        for (observed, reference) in [
+            (v.price / s, base.price),
+            (v.delta, base.delta),
+            (v.gamma * s, base.gamma),
+            (v.theta / s, base.theta),
+        ] {
+            assert!((observed - reference).abs() < 2e-8, "{s} {v:?} {base:?}");
+        }
+    }
+}
+
+#[test]
+fn fd_cev_does_not_smear_a_narrow_at_the_money_payoff() {
+    for sigma in [1e-4, 1e-8] {
+        let v = price_fd_cev_vanilla(&FdCevVanillaSpec {
+            f0: 1.,
+            strike: 1.,
+            beta: 1.,
+            alpha: sigma,
+            rate: 0.,
+            nx: 201,
+            nt: 100,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            (v.price / sigma - ql_math::norm_pdf(0.)).abs() < 5e-4,
+            "{v:?}"
+        );
+        assert!(
+            (v.gamma * sigma - ql_math::norm_pdf(0.)).abs() < 0.002,
+            "{v:?}"
+        );
+    }
+}
+
+#[test]
+fn fd_cev_keeps_spot_fixed_for_theta_on_a_narrow_forward_grid() {
+    let v = price_fd_cev_vanilla(&FdCevVanillaSpec {
+        f0: 1.,
+        strike: 0.1_f64.exp(),
+        beta: 1.,
+        alpha: 1e-8,
+        rate: 0.04,
+        carry_rate: 0.1,
+        nx: 201,
+        nt: 100,
+        ..Default::default()
+    })
+    .unwrap();
+    // At the forward strike the delta tends to exp((carry - rate) T)/2
+    // and both the diffusion term and the option value tend to zero.
+    assert!((v.theta + 0.05 * 0.06_f64.exp()).abs() < 1e-6, "{v:?}");
+}
+
+#[test]
+fn fd_cev_dates_with_carry_match_early_exercise_trees() {
+    // Independent 8192-step CRR controls. Bermudan dates include
+    // three quarterly opportunities before maturity.
+    for (exercise, strike, rate, carry_rate, is_call, target) in [
+        (
+            FdExerciseStyle::American,
+            1.15,
+            0.04,
+            0.08,
+            false,
+            0.15249420,
+        ),
+        (
+            FdExerciseStyle::Bermudan(vec![0.75, 0.25, 0.5]),
+            0.93,
+            -0.04,
+            -0.1,
+            true,
+            0.07959796,
+        ),
+    ] {
+        let v = price_fd_cev_vanilla(&FdCevVanillaSpec {
+            f0: 1.,
+            strike,
+            beta: 1.,
+            alpha: 0.2,
+            rate,
+            carry_rate,
+            nx: 321,
+            nt: 240,
+            is_call,
+            exercise,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!((v.price - target).abs() < 1e-4, "{v:?}");
+    }
+}
+
+#[test]
+fn fd_sabr_interpolation_preserves_large_values_and_small_curvature() {
+    let solve = |unit| {
+        price_fd_sabr_vanilla(&FdSabrVanillaSpec {
+            f0: unit,
+            strike: unit,
+            beta: 1.,
+            alpha: 0.2,
+            nu: 0.25,
+            nf: 101,
+            na: 31,
+            nt: 48,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let base = solve(1.);
+    for unit in [1e-130, 1e130] {
+        let v = solve(unit);
+        assert!((v.price / unit - base.price).abs() < 1e-10, "{v:?}");
+        assert!((v.delta - base.delta).abs() < 1e-9, "{v:?}");
+        assert!((v.gamma * unit - base.gamma).abs() < 1e-8, "{v:?}");
+    }
+}
+
+#[test]
+fn fd_vanilla_reports_use_consistent_spot_units() {
+    let solve = |s: f64| {
+        let cir = price_fd_cir_vanilla(&FdCirVanillaSpec {
+            spot: s,
+            strike: s,
+            sigma_r: 0.15,
+            rho: -0.65,
+            nx: 71,
+            nr: 21,
+            nt: 32,
+            ..Default::default()
+        });
+        let sabr = price_fd_sabr_vanilla(&FdSabrVanillaSpec {
+            f0: s,
+            strike: s,
+            alpha: 0.2 * s.powf(0.55),
+            beta: 0.45,
+            nf: 71,
+            na: 21,
+            nt: 32,
+            ..Default::default()
+        });
+        let bates = price_fd_bates_vanilla(&FdBatesVanillaSpec {
+            spot: s,
+            strike: s,
+            nx: 71,
+            nv: 21,
+            nt: 32,
+            ..Default::default()
+        });
+        let two = price_fd_2d_black_scholes(&Fd2dBlackScholesSpec {
+            spot1: s,
+            spot2: 1.1 * s,
+            nx1: 71,
+            nx2: 51,
+            nt: 32,
+            payoff: Basket2dPayoff::MaxRainbow {
+                strike: s,
+                is_call: true,
+            },
+            ..Default::default()
+        });
+        let shout = price_fd_black_scholes_shout(&FdShoutSpec {
+            spot: s,
+            strike: s,
+            nx: 141,
+            nt: 80,
+            cash_dividends: vec![(0.5, 0.1 * s)],
+            ..Default::default()
+        });
+        [cir, sabr, bates, two, shout].map(|result| {
+            let v = result.unwrap();
+            [v.price / s, v.delta, v.gamma * s, v.theta / s]
+        })
+    };
+    let base = solve(1.);
+    for s in [1e-170, 1e170] {
+        for (i, (value, target)) in solve(s).into_iter().zip(base).enumerate() {
+            for (a, b) in value.into_iter().zip(target) {
+                assert!(
+                    (a - b).abs() < 1e-8,
+                    "engine {i}, spot={s:e}, {value:?} vs {target:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fd_cir_resolves_the_accessible_rate_boundary_with_correlation() {
+    // Independent stock Fourier inversion with a discounted CIR solve
+    // on a nonuniform rate grid, 680 nodes and 240 frequencies.
+    let solve = |nx, nr, nt| {
+        price_fd_cir_vanilla(&FdCirVanillaSpec {
+            spot: 1.,
+            strike: 1.15,
+            is_call: true,
+            sigma_s: 0.23,
+            expiry: 5.,
+            div: 0.03,
+            r0: 0.04,
+            kappa_r: 0.5,
+            theta_r: 0.04,
+            sigma_r: 0.35,
+            rho: -0.65,
+            nx,
+            nr,
+            nt,
+            ..Default::default()
+        })
+        .unwrap()
+        .price
+    };
+    let reference = 0.1211147;
+    let coarse = (solve(81, 31, 42) - reference).abs();
+    let fine = (solve(161, 65, 84) - reference).abs();
+    assert!(fine < coarse && fine < 3e-4, "{coarse} {fine}");
+}
+
+#[test]
+fn fd_cir_preserves_forward_parity_even_at_zero_initial_rate() {
+    let p = ql_models::CirShortRateParams::new(0., 2., 0.09, 0.5);
+    let s = FdCirVanillaSpec {
+        spot: 1.,
+        strike: 1.12,
+        r0: p.r0,
+        div: 0.03,
+        sigma_s: 0.19,
+        kappa_r: p.kappa,
+        theta_r: p.theta,
+        sigma_r: p.sigma,
+        rho: 0.55,
+        expiry: 3.,
+        nx: 121,
+        nr: 59,
+        nt: 72,
+        ..Default::default()
+    };
+    let put = price_fd_cir_vanilla(&s).unwrap();
+    let call = price_fd_cir_vanilla(&FdCirVanillaSpec { is_call: true, ..s }).unwrap();
+    let stock = (-0.09_f64).exp();
+    let parity = stock - s.strike * p.discount_factor(s.expiry);
+    assert!(
+        (call.price - put.price - parity).abs() < 2e-10,
+        "{call:?} {put:?}"
+    );
+    assert!((call.delta - put.delta - stock).abs() < 1e-9);
+    assert!((call.gamma - put.gamma).abs() < 1e-7);
+}
+
+#[test]
+fn fd_short_tenor_vanillas_approach_the_diffusion_limit() {
+    let t = 1e-8;
+    let ref_price = black_scholes_price(1., 1., 0.2, t, 0., 0., true);
+    let cir = price_fd_cir_vanilla(&FdCirVanillaSpec {
+        spot: 1.,
+        strike: 1.,
+        expiry: t,
+        sigma_r: 0.1,
+        r0: 0.04,
+        div: 0.04,
+        is_call: true,
+        nx: 101,
+        nr: 21,
+        nt: 48,
+        ..Default::default()
+    });
+    let sabr = price_fd_sabr_vanilla(&FdSabrVanillaSpec {
+        f0: 1.,
+        strike: 1.,
+        expiry: t,
+        alpha: 0.2,
+        nf: 101,
+        na: 21,
+        nt: 48,
+        ..Default::default()
+    });
+    let bates = price_fd_bates_vanilla(&FdBatesVanillaSpec {
+        spot: 1.,
+        strike: 1.,
+        expiry: t,
+        nx: 101,
+        nv: 21,
+        nt: 48,
+        ..Default::default()
+    });
+    let two = price_fd_2d_black_scholes(&Fd2dBlackScholesSpec {
+        spot1: 1.,
+        spot2: 1.,
+        expiry: t,
+        nx1: 101,
+        nx2: 41,
+        nt: 48,
+        payoff: Basket2dPayoff::ArithmeticBasket {
+            w1: 1.,
+            w2: 0.,
+            strike: 1.,
+            is_call: true,
+        },
+        ..Default::default()
+    });
+    let shout = price_fd_black_scholes_shout(&FdShoutSpec {
+        spot: 1.,
+        strike: 1.,
+        expiry: t,
+        sigma: 0.2,
+        nx: 101,
+        nt: 48,
+        exercise: FdExerciseStyle::European,
+        ..Default::default()
+    });
+    for (i, v) in [cir, sabr, bates, two, shout].into_iter().enumerate() {
+        let v = v.unwrap();
+        assert!(
+            (v.price / ref_price - 1.).abs() < 0.005,
+            "engine {i}, {v:?}"
+        );
+        assert!(
+            (v.gamma * 0.2 * t.sqrt() - ql_math::norm_pdf(0.)).abs() < 0.01,
+            "engine {i}, {v:?}"
+        );
+    }
+}
+
+#[test]
+fn fd_sabr_benchop_long_maturity_resolves_the_surviving_mass() {
+    // BENCHOP–SLV, Appendix A, parameter set II. On the high-volatility
+    // envelope most paths are absorbed at zero, even for an ATM option.
+    for (m, target) in [
+        (-0.1, 0.052450313614407),
+        (0., 0.046585753491306),
+        (0.1, 0.039291470612989),
+    ] {
+        let v = price_fd_sabr_vanilla(&FdSabrVanillaSpec {
+            f0: 0.07,
+            strike: 0.07 * (m * 10_f64.sqrt()).exp(),
+            expiry: 10.,
+            alpha: 0.4,
+            beta: 0.5,
+            nu: 0.8,
+            rho: -0.6,
+            nf: 401,
+            na: 51,
+            nt: 60,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!((v.price - target).abs() < 2e-4, "{m}: {v:?}");
+    }
+}
+
+#[test]
+fn fd_two_asset_parallel_bump_includes_the_mixed_gamma() {
+    // At equal spots a parallel move is a pure rescaling of an
+    // exchange option. Its second derivative must vanish.
+    let spec = Fd2dBlackScholesSpec {
+        spot1: 1.,
+        spot2: 1.,
+        q1: 0.01,
+        q2: 0.01,
+        rho: 0.4,
+        rate: 0.04,
+        nx1: 121,
+        nx2: 121,
+        nt: 64,
+        payoff: Basket2dPayoff::Exchange { a1: 1., a2: 1. },
+        ..Default::default()
+    };
+    let v = price_fd_2d_black_scholes(&spec).unwrap();
+    assert!(
+        (v.delta - v.price).abs() < 5e-4 && v.gamma.abs() < 0.02,
+        "{v:?}"
+    );
+
+    let spec = Fd2dBlackScholesSpec {
+        spot2: 1.2,
+        q2: 0.03,
+        sigma2: 0.16,
+        payoff: Basket2dPayoff::MaxRainbow {
+            strike: 1.,
+            is_call: true,
+        },
+        ..spec
+    };
+    let v = price_fd_2d_black_scholes(&spec).unwrap();
+    let value = |bump| {
+        analytic_2d_max_rainbow(
+            spec.spot1 + bump,
+            spec.spot2 + bump,
+            1.,
+            spec.rate,
+            spec.q1,
+            spec.q2,
+            spec.sigma1,
+            spec.sigma2,
+            spec.rho,
+            spec.expiry,
+            true,
+        )
+        .unwrap()
+    };
+    let h = 1e-4;
+    let delta = (value(h) - value(-h)) / (2. * h);
+    let gamma = (value(h) + value(-h) - 2. * value(0.)) / (h * h);
+    assert!((v.delta - delta).abs() < 0.002, "{v:?} vs {delta}");
+    assert!((v.gamma - gamma).abs() < 0.02, "{v:?} vs {gamma}");
+}
+
+#[test]
+fn fd_two_asset_identical_paths_reduce_to_one_stock() {
+    let spec = Fd2dBlackScholesSpec {
+        spot1: 1.,
+        spot2: 1.,
+        q1: 0.01,
+        q2: 0.01,
+        rho: 1.,
+        rate: 0.04,
+        nx1: 101,
+        nx2: 91,
+        nt: 60,
+        payoff: Basket2dPayoff::Exchange { a1: 1., a2: 1. },
+        ..Default::default()
+    };
+    let v = price_fd_2d_black_scholes(&spec).unwrap();
+    assert_eq!((v.price, v.delta, v.gamma), (0., 0., 0.));
+    let target = black_scholes_price(1., 1., 0.2, 1., 0.04, 0.01, true);
+    for payoff in [
+        Basket2dPayoff::MaxRainbow {
+            strike: 1.,
+            is_call: true,
+        },
+        Basket2dPayoff::MinRainbow {
+            strike: 1.,
+            is_call: true,
+        },
+    ] {
+        let v = price_fd_2d_black_scholes(&Fd2dBlackScholesSpec {
+            payoff,
+            ..spec.clone()
+        })
+        .unwrap();
+        assert!((v.price - target).abs() < 0.0002, "{v:?} vs {target}");
+    }
+}
+
+#[test]
+fn fd_two_asset_rank_limit_resolves_an_unreachable_maximum_put() {
+    // At rho=-1 the geometric mean is deterministic. If it exceeds K
+    // with certainty, so does the maximum of the two prices.
+    let spec = Fd2dBlackScholesSpec {
+        spot1: 1.,
+        spot2: 1.,
+        q1: 0.01,
+        q2: 0.01,
+        rho: -1.,
+        rate: 0.04,
+        nx1: 111,
+        nx2: 111,
+        nt: 60,
+        payoff: Basket2dPayoff::MaxRainbow {
+            strike: 1.,
+            is_call: false,
+        },
+        ..Default::default()
+    };
+    let p = price_fd_2d_black_scholes(&spec).unwrap();
+    assert!(
+        p.price.abs() < 1e-14 && p.delta.abs() < 1e-12 && p.gamma.abs() < 1e-10,
+        "{p:?}"
+    );
+}
+
+#[test]
+fn fd_two_asset_close_correlations_preserve_asymmetry_and_early_exercise() {
+    let spec = Fd2dBlackScholesSpec {
+        spot1: 1.,
+        spot2: 1.04,
+        sigma1: 0.2,
+        sigma2: 0.2,
+        q1: 0.01,
+        q2: 0.01,
+        rho: 0.999,
+        rate: 0.04,
+        nx1: 91,
+        nx2: 81,
+        nt: 60,
+        payoff: Basket2dPayoff::MinRainbow {
+            strike: 1.08,
+            is_call: false,
+        },
+        ..Default::default()
+    };
+    let exact =
+        analytic_2d_min_rainbow(1., 1.04, 1.08, 0.04, 0.01, 0.01, 0.2, 0.2, 0.999, 1., false)
+            .unwrap();
+    let euro = price_fd_2d_black_scholes(&spec).unwrap();
+    assert!((euro.price - exact).abs() < 2e-6, "{euro:?} vs {exact}");
+    let early = price_fd_2d_black_scholes(&Fd2dBlackScholesSpec {
+        exercise: FdExerciseStyle::American,
+        ..spec
+    })
+    .unwrap();
+    assert!(early.price > euro.price + 0.001, "{early:?} vs {euro:?}");
+}
+
+#[test]
+fn fd_two_asset_transition_is_continuous_in_correlation_and_parallel_risk() {
+    let h = 2. * 6_f64.asinh() / 110.;
+    let price = |rho, bump| {
+        price_fd_2d_black_scholes(&Fd2dBlackScholesSpec {
+            spot1: 1. + bump,
+            spot2: 1.2 + bump,
+            q1: 0.01,
+            q2: 0.03,
+            sigma1: 0.2,
+            sigma2: 0.16,
+            rho,
+            rate: 0.04,
+            nx1: 111,
+            nx2: 111,
+            nt: 60,
+            payoff: Basket2dPayoff::MinRainbow {
+                strike: 1.,
+                is_call: true,
+            },
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    for rho in [-(1. - 4. * h), 1. - 2. * h] {
+        let left = price(rho - 1e-8, 0.);
+        let right = price(rho + 1e-8, 0.);
+        for (x, y) in [
+            (left.price, right.price),
+            (left.delta, right.delta),
+            (left.gamma, right.gamma),
+            (left.theta, right.theta),
+        ] {
+            assert!((x - y).abs() < 2e-6, "{rho}: {left:?} vs {right:?}");
+        }
+        let v = price(rho, 0.);
+        let bump = 0.001;
+        let up = price(rho, bump).price;
+        let down = price(rho, -bump).price;
+        assert!(((up - down) / (2. * bump) - v.delta).abs() < 0.002, "{v:?}");
+        let gamma = (up + down - 2. * v.price) / (bump * bump);
+        assert!((gamma - v.gamma).abs() < 0.03, "{v:?} vs {gamma}");
+    }
+}
+
+#[test]
+fn fd_bates_integral_iterations_do_not_repeat_the_stiff_diffusion_step() {
+    // Independent Fourier integral on the line Re(z)=1/2.
+    let mut s = FdBatesVanillaSpec {
+        spot: 1.,
+        strike: 1.,
+        rate: 0.04,
+        div: 0.01,
+        nx: 81,
+        nv: 31,
+        nt: 36,
+        params: BatesParams {
+            heston: HestonParams {
+                v0: 0.04,
+                kappa: 1.5,
+                theta: 0.04,
+                sigma_v: 0.3,
+                rho: -0.65,
+            },
+            lambda: 0.8,
+            mu_j: -0.12,
+            sigma_j: 0.18,
+        },
+        ..Default::default()
+    };
+    for scheme in [
+        AdiScheme::Douglas,
+        AdiScheme::CraigSneyd,
+        AdiScheme::ModifiedCraigSneyd,
+        AdiScheme::HundsdorferVerwer,
+    ] {
+        s.scheme = scheme;
+        for iterations in [1, 3] {
+            s.pide_iters = iterations;
+            let v = price_fd_bates_vanilla(&s).unwrap();
+            assert!(
+                (v.price - 0.117973437841854).abs() < 0.001,
+                "{scheme:?} {iterations}: {v:?}"
+            );
+            assert!(v.gamma > 1. && v.gamma < 2., "{v:?}");
+        }
+    }
+}
+
+#[test]
+fn fd_bates_zero_variance_and_no_jump_preserves_the_terminal_atom() {
+    let mut s = FdBatesVanillaSpec {
+        spot: 1.,
+        strike: 1.,
+        div: 0.04,
+        rate: 0.04,
+        params: BatesParams {
+            heston: HestonParams {
+                v0: 0.,
+                kappa: 1.5,
+                theta: 0.,
+                sigma_v: 0.3,
+                rho: -0.65,
+            },
+            lambda: 0.,
+            mu_j: -0.12,
+            sigma_j: 0.18,
+        },
+        ..Default::default()
+    };
+    let atm = price_fd_bates_vanilla(&s).unwrap();
+    assert_eq!((atm.price, atm.gamma, atm.theta), (0., 0., 0.));
+    s.is_call = false;
+    s.strike = 1.2;
+    s.exercise = FdExerciseStyle::Bermudan(vec![0.5, 0.25]);
+    let v = price_fd_bates_vanilla(&s).unwrap();
+    let df = (-0.01_f64).exp();
+    assert!(
+        (v.price - 0.2 * df).abs() < 1e-14 && (v.delta + df).abs() < 1e-14,
+        "{v:?}"
+    );
+}
+
+#[test]
+fn fd_bates_deterministic_variance_integrates_mean_reversion() {
+    let s = FdBatesVanillaSpec {
+        spot: 1.,
+        strike: 1.,
+        rate: 0.04,
+        div: 0.01,
+        nx: 121,
+        nv: 11,
+        nt: 60,
+        params: BatesParams {
+            heston: HestonParams {
+                v0: 0.01,
+                kappa: 1.,
+                theta: 0.04,
+                sigma_v: 0.,
+                rho: -0.65,
+            },
+            lambda: 0.,
+            mu_j: -0.12,
+            sigma_j: 0.18,
+        },
+        ..Default::default()
+    };
+    let v = price_fd_bates_vanilla(&s).unwrap();
+    let vol = (0.04 + 0.03 * (-1_f64).exp_m1()).sqrt();
+    let target = black_scholes_price(1., 1., vol, 1., 0.04, 0.01, true);
+    assert!((v.price - target).abs() < 0.0001, "{v:?} vs {target}");
+    let other = price_fd_bates_vanilla(&FdBatesVanillaSpec {
+        params: BatesParams {
+            mu_j: 0.5,
+            sigma_j: 1.,
+            ..s.params
+        },
+        ..s
+    })
+    .unwrap();
+    assert_eq!(v, other);
+}
+
+#[test]
+fn fd_bates_calendar_theta_holds_initial_variance_fixed() {
+    let v = FdBatesVanillaSpec {
+        spot: 1.,
+        strike: 1.,
+        rate: 0.04,
+        div: 0.01,
+        nx: 201,
+        nv: 7,
+        nt: 120,
+        params: BatesParams {
+            heston: HestonParams {
+                v0: 0.01,
+                kappa: 1.,
+                theta: 0.04,
+                sigma_v: 0.,
+                rho: -0.65,
+            },
+            lambda: 0.,
+            mu_j: 0.,
+            sigma_j: 0.,
+        },
+        ..Default::default()
+    };
+    let p = price_fd_bates_vanilla(&v).unwrap();
+    let exact = |t: f64| {
+        let vol = (0.04 + 0.03 * (-t).exp_m1() / t).sqrt();
+        black_scholes_price(1., 1., vol, t, 0.04, 0.01, true)
+    };
+    let h = 1e-5;
+    let theta = (exact(1. - h) - exact(1. + h)) / (2. * h);
+    assert!((p.theta - theta).abs() < 4e-4, "{p:?} vs {theta}");
+}
+
+#[test]
+fn fd_bates_absorbed_diffusion_conditions_on_the_jump_count() {
+    let spec = FdBatesVanillaSpec {
+        spot: 1.,
+        strike: 1.,
+        rate: 0.03,
+        div: 0.02,
+        expiry: 2.,
+        nx: 81,
+        nv: 21,
+        nt: 42,
+        params: BatesParams {
+            heston: HestonParams {
+                v0: 0.,
+                kappa: 1.5,
+                theta: 0.,
+                sigma_v: 0.3,
+                rho: -0.65,
+            },
+            lambda: 0.7,
+            mu_j: -0.15,
+            sigma_j: 0.22,
+        },
+        ..Default::default()
+    };
+    let v = price_fd_bates_vanilla(&spec).unwrap();
+    // Independent Merton Poisson sum, conditional on 0 through 60 jumps.
+    let price = |spot: f64| {
+        let mean = -0.15 + 0.5 * 0.22_f64.powi(2);
+        let mut p = (-1.4_f64).exp();
+        let mut total = 0.;
+        for n in 0..=60 {
+            let f = spot * (0.02 - 1.4 * mean.exp_m1() + n as f64 * mean).exp();
+            total += p * ql_vol::black76_price(
+                f,
+                1.,
+                0.22 * (n as f64).sqrt(),
+                1.,
+                (-0.06_f64).exp(),
+                true,
+            );
+            p *= 1.4 / (n + 1) as f64;
+        }
+        total
+    };
+    let h = 1e-4;
+    let gamma = (price(1. + h) + price(1. - h) - 2. * price(1.)) / (h * h);
+    assert!((v.price - price(1.)).abs() < 1e-10, "{v:?}");
+    assert!((v.gamma - gamma).abs() < 1e-6, "{v:?} vs {gamma}");
+}
+
+#[test]
+fn fd_shout_preserves_small_atm_volatility_and_affine_locks() {
+    let s = FdShoutSpec {
+        spot: 1.,
+        strike: 1.,
+        rate: 0.04,
+        div: 0.04,
+        sigma: 1e-8,
+        exercise: FdExerciseStyle::European,
+        nx: 201,
+        nt: 120,
+        ..Default::default()
+    };
+    let atm = price_fd_black_scholes_shout(&s).unwrap();
+    let expected = (-0.04_f64).exp() * ql_math::norm_pdf(0.);
+    assert!((atm.price / s.sigma - expected).abs() < 0.0003, "{atm:?}");
+    assert!((atm.gamma * s.sigma - expected).abs() < 0.002, "{atm:?}");
+
+    // Zero strike makes every lock affine. With zero carry, the first
+    // shout date has the largest remaining ATM option.
+    let locked = price_fd_black_scholes_shout(&FdShoutSpec {
+        strike: 0.,
+        sigma: 0.22,
+        exercise: FdExerciseStyle::Bermudan(vec![0.25, 0.5, 0.75]),
+        ..s
+    })
+    .unwrap();
+    let price = (-0.04_f64).exp() * (1. + black_scholes_price(1., 1., 0.22, 0.75, 0., 0., false));
+    assert!(
+        (locked.price - price).abs() < 1e-10,
+        "{locked:?} vs {price}"
+    );
+    assert!(
+        (locked.delta - price).abs() < 1e-9 && locked.gamma.abs() < 1e-8,
+        "{locked:?}"
+    );
+}
+
+#[test]
+fn fd_shout_residual_atm_matches_the_multi_dividend_tree() {
+    // Independent 4096-step backward CRR exercise on the escrowed stock.
+    let v = price_fd_black_scholes_shout(&FdShoutSpec {
+        spot: 1.,
+        strike: 1.05,
+        rate: 0.08,
+        div: 0.015,
+        sigma: 0.35,
+        expiry: 3.,
+        exercise: FdExerciseStyle::Bermudan(vec![0.75, 1.5, 2.25]),
+        cash_dividends: vec![(0.75, 0.04), (1.5, 0.08), (2.25, 0.03)],
+        nx: 241,
+        nt: 240,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!((v.price - 0.275568065257).abs() < 0.0001, "{v:?}");
+}
+
+#[test]
+fn vecer_honors_both_sides_of_an_authorized_fixing() {
+    for (past, call, expected, delta) in [
+        (180., true, 80., 0.),
+        (60., false, 40., 0.),
+        (80., true, 0., 0.),
+    ] {
+        for expiry in [0., 1.] {
+            let v = price_vecer_asian(&VecerAsianSpec {
+                spot: 100.,
+                strike_type: AsianStrikeType::AveragePrice { strike: 100. },
+                is_call: call,
+                expiry,
+                rate: 0.04,
+                div: 0.01,
+                sigma: 0.2,
+                exercise: FdExerciseStyle::Bermudan(vec![0.]),
+                averaging: AsianAveragingSchedule::Discrete {
+                    fixing_times: if expiry > 0. {
+                        vec![0., 0.5, 1.]
+                    } else {
+                        vec![0.]
+                    },
+                    running_accumulator: past,
+                    past_fixings: 1,
+                },
+                nz: 101,
+                nt: 72,
+                ..Default::default()
+            })
+            .unwrap();
+            if expected > 0. || expiry == 0. {
+                assert!(
+                    (v.price - expected).abs() < 1e-10 && (v.delta - delta).abs() < 1e-10,
+                    "{v:?}"
+                );
+            } else {
+                assert!(v.price > 0.);
+            }
+        }
+    }
+}
+
+#[test]
+fn vecer_zero_strike_still_uses_the_exercise_schedule() {
+    let s = VecerAsianSpec {
+        spot: 1.,
+        rate: 0.01,
+        div: 0.,
+        sigma: 0.2,
+        strike_type: AsianStrikeType::AveragePrice { strike: 0. },
+        averaging: AsianAveragingSchedule::Discrete {
+            fixing_times: vec![0.5, 1.],
+            running_accumulator: 2.,
+            past_fixings: 1,
+        },
+        nz: 161,
+        nt: 96,
+        ..Default::default()
+    };
+    let v = price_vecer_asian(&VecerAsianSpec {
+        exercise: FdExerciseStyle::American,
+        ..s.clone()
+    })
+    .unwrap();
+    assert!(v.price >= 2., "{v:?}");
+    let early = price_vecer_asian(&VecerAsianSpec {
+        exercise: FdExerciseStyle::Bermudan(vec![0.5]),
+        ..s.clone()
+    })
+    .unwrap();
+    let european = price_vecer_asian(&s).unwrap();
+    assert!(
+        early.price >= 2. * (-0.005_f64).exp() - 1e-4 && european.price < 1.4,
+        "{early:?} vs {european:?}"
+    );
+}
+
+#[test]
+fn vecer_floating_terminal_fixing_can_be_exercised_on_the_prior_average() {
+    // At T either exercise against the known 80 or include S_T in the
+    // average. The latter halves every positive payoff.
+    for is_call in [true, false] {
+        let v = price_vecer_asian(&VecerAsianSpec {
+            spot: 100.,
+            rate: 0.03,
+            div: 0.01,
+            sigma: 0.2,
+            expiry: 1.,
+            is_call,
+            strike_type: AsianStrikeType::AverageStrike { strike_gearing: 1. },
+            averaging: AsianAveragingSchedule::Discrete {
+                fixing_times: vec![1.],
+                running_accumulator: 80.,
+                past_fixings: 1,
+            },
+            exercise: FdExerciseStyle::Bermudan(vec![1.]),
+            nz: 401,
+            nt: 200,
+            ..Default::default()
+        })
+        .unwrap();
+        let exact = black_scholes_price(100., 80., 0.2, 1., 0.03, 0.01, is_call);
+        assert!((v.price - exact).abs() < 0.005, "{v:?} vs {exact}");
+    }
+}
+
+#[test]
+fn vecer_continuous_early_rights_resolve_the_small_volatility_limit() {
+    let v = 1e-5;
+    for scheme in [
+        Fd1dScheme::TrBdf2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+    ] {
+        let solve = |exercise| {
+            price_vecer_asian(&VecerAsianSpec {
+                spot: 1.,
+                rate: 0.,
+                div: 0.,
+                sigma: v,
+                expiry: 1.,
+                strike_type: AsianStrikeType::AveragePrice { strike: 1. },
+                exercise,
+                scheme,
+                nz: 161,
+                nt: 120,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let euro = solve(FdExerciseStyle::European);
+        let at_maturity = solve(FdExerciseStyle::Bermudan(vec![1.]));
+        let half = solve(FdExerciseStyle::Bermudan(vec![0.5]));
+        let american = solve(FdExerciseStyle::American);
+        // Conditional Gaussian integration of the running Brownian
+        // average and its terminal conditional mean at the halfway date.
+        assert!(
+            (half.price / v - 0.24027947099).abs() < 0.0001,
+            "{scheme:?} {half:?}"
+        );
+        assert!((half.delta - 0.54209887).abs() < 0.0001, "{half:?}");
+        assert!((half.gamma * v - 0.81257684).abs() < 0.001, "{half:?}");
+        assert_eq!(euro, at_maturity);
+        assert!(
+            american.price >= half.price && american.price < v,
+            "{scheme:?} {american:?} vs {half:?}"
+        );
+    }
+}
+
+#[test]
+fn bermudan_shout_prices_the_scheduled_cum_quote_and_retains_continuation() {
+    // At valuation the holder compares a known lock with an ordinary
+    // residual-equity Black option. A put may optimally pick either side.
+    for (is_call, strike, rate) in [
+        (true, 90., 0.05_f64),
+        (false, 110., 0.05),
+        (false, 300., 0.35),
+    ] {
+        let residual = 80.;
+        let atm = black_scholes_price(residual, residual, 0.2, 1., rate, 0., is_call);
+        let lock = atm
+            + (if is_call {
+                100. - strike
+            } else {
+                strike - 100.
+            }) * (-rate).exp();
+        let hold = black_scholes_price(residual, strike, 0.2, 1., rate, 0., is_call);
+        let spec = FdShoutSpec {
+            spot: 100.,
+            strike,
+            rate,
+            is_call,
+            sigma: 0.2,
+            exercise: FdExerciseStyle::Bermudan(vec![0.]),
+            cash_dividends: vec![(0., 20.)],
+            nx: 401,
+            ..Default::default()
+        };
+        let v = price_fd_black_scholes_shout(&spec).unwrap();
+        assert!(
+            (v.price - hold.max(lock)).abs() < 0.001,
+            "{v:?} vs {lock} or {hold}"
+        );
+        if !is_call {
+            let am = price_fd_black_scholes_shout(&FdShoutSpec {
+                exercise: FdExerciseStyle::American,
+                ..spec
+            })
+            .unwrap();
+            assert!(am.price >= lock + 20. * (-rate).exp() - 0.001);
+        }
+    }
+}
+
+#[test]
+fn bermudan_rights_must_fall_within_the_option_life() {
+    let price = |dates| {
+        price_fd_black_scholes_shout(&FdShoutSpec {
+            expiry: 1.,
+            exercise: FdExerciseStyle::Bermudan(dates),
+            ..Default::default()
+        })
+    };
+    for bad in [1.0_f64.next_up(), -0.01, f64::NAN] {
+        assert!(matches!(
+            price(vec![0.5, bad]),
+            Err(PdeError::InvalidParameters(_))
+        ));
+    }
+    assert_eq!(
+        price(vec![1., 0.5, 0.]).unwrap(),
+        price(vec![0., 0.5, 1.]).unwrap()
     );
 }

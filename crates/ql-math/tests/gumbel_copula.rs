@@ -9,6 +9,27 @@ fn near(a: f64, b: f64) {
 }
 
 #[test]
+fn nested_dependence_coefficients_agree_with_the_diagonal() {
+    use ql_ad::{Jet1, Real};
+    use ql_math::{GalambosCopula, HuslerReissCopula};
+    type D = Jet1<J<1>>;
+    let t = D::variable(J::variable(2., 0));
+    let g = GumbelCopula { theta: t };
+    let n = GalambosCopula { theta: t };
+    let h = HuslerReissCopula { theta: t };
+    near(g.kendall_tau().dv.d2[0][0], 6. / 16.);
+    let p = D::from_f64(0.4);
+    for (joint, lambda) in [
+        (g.cdf(p, p), g.upper_tail_dependence()),
+        (n.cdf(p, p), n.upper_tail_dependence()),
+        (h.cdf(p, p), h.upper_tail_dependence()),
+    ] {
+        let implied = D::from_f64(2.) - joint.ln() / p.ln();
+        near(lambda.dv.d2[0][0], implied.dv.d2[0][0]);
+    }
+}
+
+#[test]
 fn logistic_cdf_is_max_stable_and_has_exact_margins() {
     let c = GumbelCopula { theta: 10_000. };
     let p = c.try_cdf(0.5, 0.5).unwrap();

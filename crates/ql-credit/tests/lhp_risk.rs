@@ -69,6 +69,35 @@ fn deterministic_and_perfectly_correlated_limits_use_generalized_inverse() {
 }
 
 #[test]
+fn adjacent_default_probabilities_can_move_a_near_perfect_pool_across_attachment() {
+    let confidence = 0.9_f64;
+    let rho = 1_f64.next_down();
+    let p = 1. - confidence;
+    for (pd, q, senior) in [
+        (p, 0.4999999973064734, 0.),
+        (p.next_up(), 0.5000000003004762, 3.004761794717123e-10),
+    ] {
+        let law = GaussianLhpLossLaw::new(pd, 0., rho).unwrap();
+        close(law.quantile(0., 1., confidence).unwrap(), q, 1e-16);
+        close(law.quantile(0.5, 1., confidence).unwrap(), senior, 5e-24);
+        close(
+            law.quantile(0.5, 0.5_f64.next_up(), confidence).unwrap(),
+            senior.min(0.5_f64.next_up() - 0.5),
+            1e-30,
+        );
+        assert!(law.expected_shortfall(0.5, 1., confidence).unwrap() >= senior);
+    }
+    // Keep the original pool strike when dividing by LGD would round its
+    // displacement from the median before the quantile is clipped.
+    let law = GaussianLhpLossLaw::new(0.51, 0.125, 0.99999999).unwrap();
+    close(
+        law.quantile(0.4374999, 0.4375099, 0.49).unwrap(),
+        5.375458271667286e-7,
+        2e-20,
+    );
+}
+
+#[test]
 fn near_deterministic_risk_resolves_offsets_inside_one_ulp_of_pool_loss() {
     // High-precision integration on the exact binary64 strikes.
     for (p, a, q, es, tail) in [
@@ -171,4 +200,21 @@ fn domain_errors_and_zero_width_are_explicit() {
         law.tail_probability(0., 1., f64::NAN, Inclusive),
         Err(TrancheError::Domain)
     );
+}
+
+#[test]
+fn nearly_comonotonic_default_uses_a_finite_conditional_normal_range() {
+    // Independent high-precision integration on the conditional PD probit.
+    let law = GaussianLhpLossLaw::new(1e-9, 0., 1f64.next_down()).unwrap();
+    for (a, d, alpha, expected) in [
+        (0., 0.03, 0., 3.0000004413718756e-11),
+        (0.05, 0.3, 0.99, 2.500000158638252e-8),
+        (0.5, 1., 1. - 1e-9, 0.4999999858411366),
+    ] {
+        close(
+            law.expected_shortfall(a, d, alpha).unwrap() / expected,
+            1.,
+            2e-13,
+        );
+    }
 }

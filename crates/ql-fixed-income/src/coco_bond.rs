@@ -1,9 +1,9 @@
 use crate::convertible_bond::{
     ConvertibleBondError, TridiagonalFactors, check_coupon_times, coupon_step_table,
-    diffusion_stencil, tf_step_discounts, try_crr_step,
+    diffusion_stencil, mandatory_call_and_cap, tf_step_discounts, try_crr_step,
 };
 use ql_ad::Real;
-use ql_vol::black_scholes_price;
+use ql_vol::{black_scholes_delta, black76_with_difference};
 
 /// Typed errors returned by checked CoCo bond and bail-in capital waterfall pricers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -161,33 +161,107 @@ pub struct CocoBondValuation<T: Real> {
     pub conversion_or_recovery_pv: T,
     pub trigger_probability: T,
 }
-fn hit_probability<T: Real>(
-    s: &CocoBondSpec<T>,
-    t: f64,
-    stock_weight: bool,
-    sig2: T,
-    drift: T,
-    ell: T,
-    exp_factor: T,
-) -> T {
-    let drift_t = if stock_weight { drift + sig2 } else { drift };
-    let exp_factor_t = if stock_weight && s.eq_vol.val() > 1e-12 {
-        (T::from_f64(2.0) * drift_t * ell / sig2).exp()
+// First passage under either the cash or stock measure. Keep both tails:
+// a rounded hit probability of one can still leave material principal.
+pub(crate) fn lower_barrier<T: Real>(spot: T, barrier: T, mu: T, sigma: T) -> impl Fn(T) -> (T, T) {
+    use ql_ad::ScaledJetCoeff;
+    let ell = if barrier.val() <= 0. || barrier.val() >= spot.val() || sigma.val() <= 0. {
+        T::zero()
+    } else if barrier.val() > 0.5 * spot.val() {
+        -((spot - barrier) / barrier).ln_1p()
     } else {
-        exp_factor
+        barrier.ln() - spot.ln()
     };
-    hit_with_precomputed(
-        s.spot,
-        s.trigger_barrier,
-        drift_t,
-        s.eq_vol,
-        T::from_f64(t),
-        HitPrecomputed {
-            l: ell,
-            exp_factor: exp_factor_t,
-        },
-    )
+    move |t| {
+        if barrier.val() >= spot.val() {
+            return (T::one(), T::zero());
+        }
+        if barrier.val() <= 0. || t.val() <= 0. {
+            return (T::zero(), T::one());
+        }
+        let sd = sigma * t.sqrt();
+        if sd.val() <= 0. {
+            return if spot.val() * (mu.val() * t.val()).exp() <= barrier.val() {
+                (T::one(), T::zero())
+            } else {
+                (T::zero(), T::one())
+            };
+        }
+        let drift = mu * t;
+        let gap = ell - drift;
+        // A near-zero terminal gap still contributes to the second
+        // derivative of the normal tail when volatility is small.
+        let gap = if gap.val().abs() < 1e-6 * ell.val().abs() {
+            let wide = ScaledJetCoeff::from_f64;
+            let log = ql_math::scaled_math::scaled_ln(wide(barrier.val()) / spot.val());
+            gap - gap.val() + (log - wide(mu.val()) * t.val()).to_f64()
+        } else {
+            gap
+        };
+        let reflected = ell + drift;
+        let remote = gap.val().abs() > 37. * sd.val();
+        if remote {
+            // Before dividing live jets by tiny volatility, bound both
+            // tails. A negative reflected gap shares the terminal density.
+            // Otherwise the reflection weight can still be material.
+            let log_bound = if reflected.val() <= 0. {
+                let a = gap.val() / sd.val();
+                -0.5 * a * a
+            } else {
+                (ScaledJetCoeff::from_f64(ell.val()) * mu.val() * 2. / sigma.val() / sigma.val())
+                    .to_f64()
+            };
+            if ScaledJetCoeff::from_log_product(1., log_bound).is_zero() {
+                return if gap.val() > 0. {
+                    (T::one(), T::zero())
+                } else {
+                    (T::zero(), T::one())
+                };
+            }
+        }
+        let a = gap / sd;
+        let z = reflected / sd;
+        let width = -ell * 2.0 / sd;
+        if width.val() < 0.01 {
+            let exponent = (ell / sigma) * (mu / sigma) * 2.0;
+            if exponent.val().abs() < 0.5 {
+                // Survival is a unit-forward Black call with d1=-a, d2=z.
+                let alive = black76_with_difference(
+                    T::one(),
+                    exponent.exp(),
+                    -exponent.exp_m1(),
+                    width,
+                    T::one(),
+                    true,
+                );
+                return (T::one() - alive, alive);
+            }
+        }
+        let image = if z.val() < 0. {
+            // Complete the square: exp(2 mu ell / sigma²) phi(z) = phi(a).
+            let mills = ql_math::normal_mills_ratio_ad(-z);
+            if remote {
+                // Differentiate the complete image before its price rounds to zero.
+                (mills.ln() - a * a * 0.5 - 0.5 * std::f64::consts::TAU.ln()).exp()
+            } else {
+                a.norm_pdf() * mills
+            }
+        } else {
+            let exponent = (ell / sigma) * (mu / sigma) * 2.0;
+            let cdf = z.norm_cdf();
+            if remote {
+                (exponent + cdf.ln()).exp()
+            } else {
+                exponent.exp() * cdf
+            }
+        };
+        (
+            (a.norm_cdf() + image).min_val(T::one()),
+            ((-a).norm_cdf() - image).max_val(T::zero()),
+        )
+    }
 }
+
 pub fn price_coco_bond_ds<T: Real>(s: &CocoBondSpec<T>) -> CocoBondValuation<T> {
     try_price_coco_bond_ds(s).expect("invalid CoCo bond")
 }
@@ -228,31 +302,24 @@ pub fn try_price_coco_bond_ds<T: Real>(
         let lambda = s.credit_spread;
         let sig2 = s.eq_vol * s.eq_vol;
         let drift = s.rate - s.div_yield - sig2 * T::from_f64(0.5);
-        let hit_params_valid =
-            s.trigger_barrier.val() > 0.0 && s.spot.val() > 0.0 && s.eq_vol.val() > 1e-12;
-        let ell = if hit_params_valid {
-            (s.trigger_barrier / s.spot).ln()
-        } else {
-            T::zero()
-        };
-        let exp_factor = if hit_params_valid {
-            (T::from_f64(2.0) * drift * ell / sig2).exp()
-        } else {
-            T::one()
-        };
+        let hit = lower_barrier(s.spot, s.trigger_barrier, drift, s.eq_vol);
         let df_m = (-(s.rate + lambda) * s.maturity).exp();
         let mut floor = s.face_value * df_m;
         let mut coupon_loss = T::zero();
+        let mut coupon_alive = T::zero();
         let mut dt_prev = 0.0;
         for &t in &s.coupon_times {
             let tau = (t - dt_prev).max(0.0);
             let c = s.face_value * s.coupon_rate * tau;
             let df = (-(s.rate + lambda) * t).exp();
             floor += c * df;
-            coupon_loss += c * df * hit_probability(s, t, false, sig2, drift, ell, exp_factor);
+            let (triggered, alive) = hit(T::from_f64(t));
+            coupon_loss += c * df * triggered;
+            coupon_alive += c * df * alive;
             dt_prev = t;
         }
-        let ph = hit_probability(s, s.maturity, false, sig2, drift, ell, exp_factor);
+        let maturity = T::from_f64(s.maturity);
+        let (ph, survived) = hit(maturity);
         let principal_loss = s.face_value * df_m * ph;
         let conversion = match s.trigger_payoff {
             CocoTriggerPayoff::WriteDown { recovery_fraction } => {
@@ -262,11 +329,11 @@ pub fn try_price_coco_bond_ds<T: Real>(
                 s.face_value / conversion_price
                     * s.spot
                     * (-s.div_yield * s.maturity).exp()
-                    * hit_probability(s, s.maturity, true, sig2, drift, ell, exp_factor)
+                    * lower_barrier(s.spot, s.trigger_barrier, drift + sig2, s.eq_vol)(maturity).0
             }
         };
         let result = CocoBondValuation {
-            dirty_price: floor - coupon_loss - principal_loss + conversion,
+            dirty_price: coupon_alive + s.face_value * df_m * survived + conversion,
             straight_bond_floor: floor,
             coupon_loss_pv: coupon_loss,
             principal_loss_pv: principal_loss,
@@ -320,76 +387,89 @@ pub struct DeSpiegeleerCoCoMandatoryConvReport<T: Real = f64> {
     pub coco_ponv_writedown_probability: T,
     pub coco_implied_yield_spread_bps: T,
 }
-#[derive(Clone, Copy)]
-struct HitPrecomputed<T: Real> {
-    l: T,
-    exp_factor: T,
-}
-fn hit<T: Real>(s: T, b: T, mu: T, sig: T, t: T) -> T {
-    if b.val() >= s.val() {
-        return T::one();
-    }
-    if b.val() <= 0. || t.val() <= 0. {
-        return T::zero();
-    }
-    if sig.val() <= 1e-12 {
-        return if (s * (mu * t).exp()).val() <= b.val() {
-            T::one()
+
+fn coco_payments<T: Real>(maturity: T, frequency: f64, n: usize) -> impl Iterator<Item = (T, T)> {
+    let mut previous = T::zero();
+    (1..=n).map(move |j| {
+        let t = if j == n {
+            maturity
         } else {
-            T::zero()
+            T::from_f64(j as f64 / frequency)
         };
+        let dt = t - previous;
+        previous = t;
+        (t, dt)
+    })
+}
+
+// Log price per unit face and its first two derivatives with respect to yT.
+// Scale out the largest discount before pricing a deeply discounted strip.
+fn coco_log_price<T: Real>(yt: T, rate: T, term: T, frequency: f64, n: usize) -> (T, T, f64) {
+    let shift = if yt.val() > 0. && n > 1 {
+        -yt.val() / (frequency * term.val())
+    } else {
+        -yt.val()
+    };
+    let mut pv = (-yt - shift).exp();
+    let mut first = pv;
+    let mut second = pv.val();
+    for (t, dt) in coco_payments(term, frequency, n) {
+        let u = t / term;
+        let coupon = rate * dt * (-yt * u - shift).exp();
+        pv += coupon;
+        first += coupon * u;
+        second += coupon.val() * u.val() * u.val();
     }
-    let l = (b / s).ln();
-    let sig2 = sig * sig;
-    let e_refl = (T::from_f64(2.0) * mu * l / sig2).exp();
-    hit_with_precomputed(
-        s,
-        b,
-        mu,
-        sig,
-        t,
-        HitPrecomputed {
-            l,
-            exp_factor: e_refl,
-        },
+    let slope = -first / pv;
+    (
+        pv.ln() + shift,
+        slope,
+        second / pv.val() - slope.val().powi(2),
     )
 }
-fn hit_with_precomputed<T: Real>(s: T, b: T, mu: T, sig: T, t: T, params: HitPrecomputed<T>) -> T {
-    if b.val() >= s.val() {
-        return T::one();
-    }
-    if b.val() <= 0. || t.val() <= 0. {
+
+fn coco_yield_spread<T: Real>(
+    s: &DeSpiegeleerCoCoMandatoryConvSpec<T>,
+    price: T,
+    straight: T,
+    frequency: f64,
+    n: usize,
+) -> T {
+    if s.maturity.val() <= 0. || price.val() <= 0. || straight.val() <= 0. {
         return T::zero();
     }
-    if sig.val() <= 1e-12 {
-        return if (s * (mu * t).exp()).val() <= b.val() {
-            T::one()
-        } else {
-            T::zero()
-        };
-    }
-    let st = sig * t.sqrt();
-    let a = (params.l - mu * t) / st;
-    let z = (params.l + mu * t) / st;
-    let reflected = if z.val() > -32.0 && params.exp_factor.all_lanes_finite() {
-        params.exp_factor * z.norm_cdf()
+    let log_p = ql_math::scaled_math::log_ratio(price, s.notional);
+    let rate = s.coupon_rate;
+    let term = s.maturity;
+    let yt = if rate.val() == 0. && !rate.has_nonzero_derivative_lanes() {
+        -log_p
+    } else if n == 1 {
+        (rate * term).ln_1p() - log_p
     } else {
-        // Combine before either the exponential or its tail derivatives lose
-        // range: exp(c) * phi(z) = phi(a).
-        let inv = -T::one() / z;
-        let inv2 = inv * inv;
-        let inv2_2 = inv2 * inv2;
-        let inv2_3 = inv2_2 * inv2;
-        let inv2_4 = inv2_3 * inv2;
-        let inv2_5 = inv2_4 * inv2;
-        a.norm_pdf()
-            * inv
-            * (T::one() - inv2 + inv2_2 * 3.0 - inv2_3 * 15.0 + inv2_4 * 105.0 - inv2_5 * 945.0)
+        let residual = |y| coco_log_price(y, rate.val(), term.val(), frequency, n).0 - log_p.val();
+        let f0 = residual(0.);
+        let Ok(root) = ql_math::solve_monotone_spread_brent(f0, f0.signum(), 160, (), |y| {
+            let v = residual(y);
+            Ok(v.is_finite().then_some(v))
+        }) else {
+            return T::from_f64(f64::NAN);
+        };
+        let (p, slope, curvature) = coco_log_price(T::from_f64(root), rate, term, frequency, n);
+        ql_instruments::try_lift_cashflow_rate(
+            root,
+            || p - log_p,
+            slope,
+            curvature,
+            |y| Ok(coco_log_price(y, rate, term, frequency, n).0 - log_p),
+            |_| (),
+        )
+        .unwrap_or_else(|_| T::from_f64(f64::NAN))
     };
-    (a.norm_cdf() + reflected)
-        .max_val(T::zero())
-        .min_val(T::one())
+    (yt / term - s.risk_free_rate) * 10000.
 }
+
+/// The PERCS leg caps shares at the upper strike. The CoCo yield spread is the
+/// continuously compounded promised yield less the risk-free rate, in basis points.
 pub fn price_despiegeleer_coco_and_mandatory_convertible<T: Real>(
     s: &DeSpiegeleerCoCoMandatoryConvSpec<T>,
 ) -> DeSpiegeleerCoCoMandatoryConvReport<T> {
@@ -402,124 +482,68 @@ pub fn price_despiegeleer_coco_and_mandatory_convertible<T: Real>(
     let sig2 = s.coco_equity_vol * s.coco_equity_vol;
     let mu = s.risk_free_rate - s.dividend_yield - sig2 * 0.5;
     let mus = mu + sig2;
-    let hit_params_valid = s.spot.val() > 0.0
-        && s.coco_cet1_trigger_spot.val() > 0.0
-        && s.coco_equity_vol.val() > 1e-12;
-    let l = if hit_params_valid {
-        (s.coco_cet1_trigger_spot / s.spot).ln()
-    } else {
-        T::zero()
-    };
-    let e_refl = if hit_params_valid {
-        (T::from_f64(2.0) * mu * l / sig2).exp()
-    } else {
-        T::one()
-    };
+    let hit = |barrier, drift| lower_barrier(s.spot, barrier, drift, s.coco_equity_vol);
+    let cet1 = hit(s.coco_cet1_trigger_spot, mu);
     let mut coupons = T::zero();
-    let mut loss = T::zero();
-    let mut previous = T::zero();
-    for j in 1..=n {
-        let t = if j == n {
-            s.maturity
-        } else {
-            T::from_f64(j as f64 / frequency)
-        };
-        let rr_df_t = (-rr * t).exp();
-        let c_pv = s.notional * s.coupon_rate * (t - previous) * rr_df_t;
-        previous = t;
+    let mut alive_coupons = T::zero();
+    for (t, dt) in coco_payments(s.maturity, frequency, n) {
+        let c_pv = s.notional * s.coupon_rate * dt * (-rr * t).exp();
         coupons += c_pv;
-        loss += c_pv
-            * hit_with_precomputed(
-                s.spot,
-                s.coco_cet1_trigger_spot,
-                mu,
-                s.coco_equity_vol,
-                t,
-                HitPrecomputed {
-                    l,
-                    exp_factor: e_refl,
-                },
-            );
+        alive_coupons += c_pv * cet1(t).1;
     }
-    let cl = black_scholes_price(
-        s.spot,
-        s.decs_lower_strike,
-        s.vol_lower_strike,
-        s.maturity,
-        s.risk_free_rate,
-        s.dividend_yield,
-        true,
-    );
-    let cu = black_scholes_price(
-        s.spot,
-        s.decs_upper_strike,
-        s.vol_upper_strike,
-        s.maturity,
-        s.risk_free_rate,
-        s.dividend_yield,
-        true,
-    );
+    let legs = |strike, vol| {
+        mandatory_call_and_cap(
+            s.spot,
+            strike,
+            vol,
+            s.maturity,
+            s.risk_free_rate,
+            s.dividend_yield,
+        )
+    };
+    let (cl, lower_cap) = legs(s.decs_lower_strike, s.vol_lower_strike);
+    let (cu, upper_cap) = legs(s.decs_upper_strike, s.vol_upper_strike);
     let ru = s.notional / s.decs_lower_strike;
     let rl = s.notional / s.decs_upper_strike;
-    let fwd_ru = ru * s.spot * div_df;
     let collar = -ru * cl + rl * cu;
-    let decs = coupons + fwd_ru + collar;
-    let percs = coupons + fwd_ru - ru * cu;
-    let d1 = |k: T, vol: T| {
-        if vol.val() <= 1e-12 || s.maturity.val() <= 1e-12 {
-            if s.spot.val() > k.val() {
-                T::from_f64(1e6)
-            } else {
-                T::from_f64(-1e6)
+    let decs = coupons + ru * lower_cap + rl * cu;
+    let percs = coupons + ru * upper_cap;
+    let delta_leg = |strike: T, vol: T, call: bool| {
+        if vol.val() <= 0. || s.maturity.val() <= 0. {
+            // The deterministic collar takes its left derivative at a tie.
+            let forward = s.spot.val()
+                * ((s.risk_free_rate.val() - s.dividend_yield.val()) * s.maturity.val()).exp();
+            if forward == strike.val() {
+                return if call { T::zero() } else { -div_df };
             }
-        } else {
-            ((s.spot / k).ln()
-                + (s.risk_free_rate - s.dividend_yield + vol * vol * 0.5) * s.maturity)
-                / (vol * s.maturity.sqrt())
         }
+        black_scholes_delta(
+            s.spot,
+            strike,
+            vol,
+            s.maturity,
+            s.risk_free_rate,
+            s.dividend_yield,
+            call,
+        )
     };
-    let d1l = d1(s.decs_lower_strike, s.vol_lower_strike);
-    let d1u = d1(s.decs_upper_strike, s.vol_upper_strike);
-    let delta = div_df * (ru * (T::one() - d1l.norm_cdf()) + rl * d1u.norm_cdf());
+    let delta = -ru * delta_leg(s.decs_lower_strike, s.vol_lower_strike, false)
+        + rl * delta_leg(s.decs_upper_strike, s.vol_upper_strike, true);
     let straight = coupons + s.notional * rr_df;
-    let pc = hit(
-        s.spot,
-        s.coco_cet1_trigger_spot,
-        mu,
-        s.coco_equity_vol,
-        s.maturity,
-    );
-    let pp = hit(
-        s.spot,
-        s.coco_ponv_trigger_spot,
-        mu,
-        s.coco_equity_vol,
-        s.maturity,
-    );
-    let pcs = hit(
-        s.spot,
-        s.coco_cet1_trigger_spot,
-        mus,
-        s.coco_equity_vol,
-        s.maturity,
-    );
-    let pps = hit(
-        s.spot,
-        s.coco_ponv_trigger_spot,
-        mus,
-        s.coco_equity_vol,
-        s.maturity,
-    );
+    let (pc, alive) = cet1(s.maturity);
+    let pp = hit(s.coco_ponv_trigger_spot, mu)(s.maturity).0;
+    let (pcs, scs) = hit(s.coco_cet1_trigger_spot, mus)(s.maturity);
+    let (pps, sps) = hit(s.coco_ponv_trigger_spot, mus)(s.maturity);
+    let converted = if pcs.val() < sps.val() {
+        pcs - pps
+    } else {
+        sps - scs
+    };
     let cp = s
         .coco_cet1_trigger_spot
         .max_val(s.coco_conversion_floor_price);
-    let principal = s.notional * rr_df * pc - s.notional / cp * s.spot * div_df * (pcs - pps);
-    let coco = straight - loss - principal;
-    let spread = if coco.val() > 0. && straight.val() > 0. {
-        T::from_f64(10000.0) * (s.credit_spread - (coco / straight).ln() / s.maturity)
-    } else {
-        T::zero()
-    };
+    let coco =
+        alive_coupons + s.notional * rr_df * alive + s.notional / cp * s.spot * div_df * converted;
     DeSpiegeleerCoCoMandatoryConvReport {
         decs_mandatory_convertible_value: decs,
         percs_capped_convertible_value: percs,
@@ -528,7 +552,7 @@ pub fn price_despiegeleer_coco_and_mandatory_convertible<T: Real>(
         dual_trigger_coco_value: coco,
         coco_cet1_trigger_probability: pc,
         coco_ponv_writedown_probability: pp,
-        coco_implied_yield_spread_bps: spread,
+        coco_implied_yield_spread_bps: coco_yield_spread(s, coco, straight, frequency, n),
     }
 }
 
@@ -575,6 +599,23 @@ pub struct CoupledCoCoMandatoryLatticeReport<T: Real = f64> {
     pub trigger_probability: T,
 }
 
+fn coupled_coco_report<T: Real>(
+    v: [T; 5],
+) -> Result<CoupledCoCoMandatoryLatticeReport<T>, CocoBondError> {
+    let total_price = v[0] + v[2] + v[3];
+    if !v.iter().all(Real::all_lanes_finite) || !total_price.all_lanes_finite() {
+        return Err(CocoBondError::NonFinite);
+    }
+    Ok(CoupledCoCoMandatoryLatticeReport {
+        total_price,
+        coupon_pv: v[0],
+        cancelled_coupon_pv: v[1],
+        trigger_settlement_pv: v[2],
+        terminal_conversion_pv: v[3],
+        trigger_probability: v[4],
+    })
+}
+
 /// Recombining equity/CET1 lattice. Trigger absorption precedes coupon payment;
 /// cancelled coupons never accrue. Coupon dates are rounded to lattice dates.
 /// Panics on invalid financial inputs or a CRR grid admitting arbitrage.
@@ -592,8 +633,8 @@ pub fn try_price_coupled_coco_mandatory_lattice<T: Real>(
     steps: usize,
 ) -> Result<CoupledCoCoMandatoryLatticeReport<T>, CocoBondError> {
     ql_ad::TapeScope::rollback_on_err(|| {
-        if steps == 0 {
-            return Err(CocoBondError::InvalidGrid("steps must be positive"));
+        if steps == 0 || std::alloc::Layout::array::<[T; 5]>(steps.saturating_add(1)).is_err() {
+            return Err(CocoBondError::InvalidGrid("invalid lattice size"));
         }
         try_validate_coupled_coco(spec)?;
         let n = steps;
@@ -650,25 +691,7 @@ pub fn try_price_coupled_coco_mandatory_lattice<T: Real>(
                 values[j] = node;
             }
         }
-        let [
-            coupon_pv,
-            cancelled_coupon_pv,
-            trigger_settlement_pv,
-            terminal_conversion_pv,
-            trigger_probability,
-        ] = values[0];
-        let total_price = coupon_pv + trigger_settlement_pv + terminal_conversion_pv;
-        if !total_price.all_lanes_finite() {
-            return Err(CocoBondError::NonFinite);
-        }
-        Ok(CoupledCoCoMandatoryLatticeReport {
-            total_price,
-            coupon_pv,
-            cancelled_coupon_pv,
-            trigger_settlement_pv,
-            terminal_conversion_pv,
-            trigger_probability,
-        })
+        coupled_coco_report(values[0])
     })
 }
 
@@ -989,29 +1012,25 @@ pub fn try_price_coupled_coco_mandatory_adi_pde<T: Real>(
                 "cet1_upper_multiple must be > 1.05",
             ));
         }
+        let (nx, ny) = (config.spot_nodes, config.cet1_nodes);
+        let cells = nx.saturating_mul(ny);
+        if std::alloc::Layout::array::<[T; 5]>(cells).is_err()
+            || std::alloc::Layout::array::<T>(config.time_steps.saturating_add(1)).is_err()
+        {
+            return Err(CocoBondError::InvalidGrid("grid size overflow"));
+        }
         let dt = spec.maturity / config.time_steps as f64;
         let coupons = try_coupled_coco_coupons(spec, config.time_steps)?;
         let payoff = |spot| coupled_coco_trigger_payoff(spec, spot);
-        let build_report =
-            |v: [T; 5]| -> Result<CoupledCoCoMandatoryLatticeReport<T>, CocoBondError> {
-                let total_price = v[0] + v[2] + v[3];
-                if !v.iter().all(Real::all_lanes_finite) || !total_price.all_lanes_finite() {
-                    return Err(CocoBondError::NonFinite);
-                }
-                Ok(CoupledCoCoMandatoryLatticeReport {
-                    total_price,
-                    coupon_pv: v[0],
-                    cancelled_coupon_pv: v[1],
-                    trigger_settlement_pv: v[2],
-                    terminal_conversion_pv: v[3],
-                    trigger_probability: v[4],
-                })
-            };
         if spec.ponv_declared || spec.initial_cet1_ratio.val() <= spec.cet1_trigger.val() {
-            return build_report([T::zero(), T::zero(), payoff(spec.spot), T::zero(), T::one()]);
+            return coupled_coco_report([
+                T::zero(),
+                T::zero(),
+                payoff(spec.spot),
+                T::zero(),
+                T::one(),
+            ]);
         }
-        let nx = config.spot_nodes;
-        let ny = config.cet1_nodes;
         let variance = spec.vol * spec.vol;
         let drift = spec.rate - spec.div_yield - variance * 0.5;
         let abs_drift = if drift.val() < 0.0 { -drift } else { drift };
@@ -1096,14 +1115,14 @@ pub fn try_price_coupled_coco_mandatory_adi_pde<T: Real>(
                 .collect(),
             absorbing,
         };
-        let mut u = vec![[T::zero(); 5]; nx * ny];
-        let mut a0 = vec![[T::zero(); 5]; nx * ny];
-        let mut a1 = vec![[T::zero(); 5]; nx * ny];
-        let mut a2 = vec![[T::zero(); 5]; nx * ny];
-        let mut predictor = vec![[T::zero(); 5]; nx * ny];
-        let mut first = vec![[T::zero(); 5]; nx * ny];
-        let mut next = vec![[T::zero(); 5]; nx * ny];
-        let mut corrected = vec![[T::zero(); 5]; nx * ny];
+        let mut u = vec![[T::zero(); 5]; cells];
+        let mut a0 = vec![[T::zero(); 5]; cells];
+        let mut a1 = vec![[T::zero(); 5]; cells];
+        let mut a2 = vec![[T::zero(); 5]; cells];
+        let mut predictor = vec![[T::zero(); 5]; cells];
+        let mut first = vec![[T::zero(); 5]; cells];
+        let mut next = vec![[T::zero(); 5]; cells];
+        let mut corrected = vec![[T::zero(); 5]; cells];
         let mut solution = vec![T::zero(); nx.max(ny)];
         let add_coupon = |u: &mut [[T; 5]], coupon: T| {
             for i in 0..nx {
@@ -1164,7 +1183,7 @@ pub fn try_price_coupled_coco_mandatory_adi_pde<T: Real>(
             let at = |i: usize| u[i * ny + jy][m] * (T::one() - wy) + u[i * ny + jy + 1][m] * wy;
             at(ix) * (T::one() - wx) + at(ix + 1) * wx
         });
-        build_report(v)
+        coupled_coco_report(v)
     })
 }
 

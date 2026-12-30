@@ -6,15 +6,13 @@ mod remote;
 use crate::dated_equity_fd::{
     DatedEquityMarket, DatedEquityOption, EquityDividendModel, EquityExercise, EquitySpotSide,
 };
-use crate::fd_models_ext::{
-    Fd1dScheme, black_log_operator, build_aligned_time_steps, lagrange_1d_jet, rollback_1d_tridiag,
-};
-use crate::{HhwFdConfig, HhwFdValue, PdeError, SinhGrid1D};
+use crate::{HhwFdConfig, HhwFdValue, PdeError};
 use ql_ad::{Real, ScaledJetCoeff as Wide};
-use ql_math::gauss_kronrod_integrate;
+use ql_math::{
+    gauss_kronrod_integrate_report_with_relative_tol, scaled_math::log_ratio as logratio,
+};
 use ql_time::Date;
-use ql_vol::black76_with_difference;
-use remote::time_value;
+use ql_vol::{black76_price_with_difference, black76_with_difference};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ShoutState {
@@ -34,70 +32,79 @@ fn checked(x: f64) -> Res<f64> {
 fn w(x: f64) -> Wide {
     Wide::from_f64(x)
 }
+
+fn density(z: f64) -> Wide {
+    Wide::from_log_product(1. / std::f64::consts::TAU.sqrt(), -0.5 * z * z)
+}
+
 #[derive(Clone, Copy)]
 struct Line {
-    m: f64,
+    m: Wide,
     c: Wide,
 }
 impl Line {
-    fn at(self, x: f64) -> f64 {
-        (self.c + w(x) * self.m).to_f64()
+    fn at(self, x: Wide) -> Wide {
+        self.c + x * self.m
     }
 }
 const ZERO: Line = Line {
-    m: 0.,
+    m: Wide::ZERO,
     c: Wide::ZERO,
 };
 
 /// Positive half-axis upper envelope of affine locks. Exact deterministic
 /// propagation also uses this when pre- and post-decision variances vanish.
 #[derive(Clone)]
-struct Hull(Vec<(f64, Line)>);
+struct Hull(Vec<(Wide, Line)>);
 impl Hull {
     fn new(mut lines: Vec<Line>) -> Self {
         lines.push(ZERO);
         lines.sort_by(|x, y| {
-            x.m.partial_cmp(&y.m)
+            (x.m - y.m)
+                .hi
+                .partial_cmp(&0.)
                 .unwrap()
                 .then_with(|| (x.c - y.c).hi.partial_cmp(&0.).unwrap())
         });
-        let mut h: Vec<(f64, Line)> = Vec::new();
+        let mut h: Vec<(Wide, Line)> = Vec::new();
         for l in lines {
             let from = loop {
                 let Some(&(lo, p)) = h.last() else {
-                    break 0.;
+                    break Wide::ZERO;
                 };
-                if p.m != l.m {
-                    let k = ((p.c - l.c) / (w(l.m) - w(p.m))).to_f64();
-                    if k > lo {
+                if !(p.m - l.m).is_zero() {
+                    let k = (p.c - l.c) / (l.m - p.m);
+                    if (k - lo).hi > 0. {
                         break k;
                     }
                 }
                 h.pop();
             };
-            if from.is_finite() {
+            if from.to_f64().is_finite() {
                 h.push((from, l));
             }
         }
         Self(h)
     }
-    fn index(&self, x: f64) -> usize {
-        self.0.partition_point(|(l, _)| *l <= x).saturating_sub(1)
+    fn index(&self, x: Wide) -> usize {
+        self.0
+            .partition_point(|(l, _)| (*l - x).hi <= 0.)
+            .saturating_sub(1)
     }
-    fn slopes(&self, x: f64) -> (f64, f64, f64) {
+    fn slopes(&self, x: Wide) -> (f64, f64, f64) {
         let i = self.index(x);
         let (lo, l) = self.0[i];
         (
-            l.at(x),
-            if i > 0 && x == lo {
-                self.0[i - 1].1.m
+            l.at(x).to_f64(),
+            if i > 0 && (x - lo).is_zero() {
+                self.0[i - 1].1.m.to_f64()
             } else {
-                l.m
+                l.m.to_f64()
             },
-            l.m,
+            l.m.to_f64(),
         )
     }
-    fn expected(&self, x: f64, sd: f64) -> Jet {
+    fn expected(&self, x: Wide, sd: f64) -> Jet {
         let (p, dl, dr) = self.slopes(x);
         if sd == 0. {
             return Jet::kink(p, dl, dr);
@@ -107,21 +114,22 @@ impl Hull {
         j
     }
     // Return only time value in p, but the derivatives of the whole envelope.
-    fn parts(&self, x: f64, sd: f64) -> Jet {
+    fn parts(&self, x: Wide, sd: f64) -> Jet {
         // Forward intrinsic plus the time values of options on each convex kink.
         let mut v = 0.;
-        let decreasing = self.0.last().unwrap().1.m <= 0.;
+        let decreasing = self.0.last().unwrap().1.m.hi <= 0.;
         let mut d = if decreasing {
-            self.0.last().unwrap().1.m
+            self.0.last().unwrap().1.m.to_f64()
         } else {
-            self.0[0].1.m
+            self.0[0].1.m.to_f64()
         };
         let mut g = 0.;
         for pair in self.0.windows(2) {
             let (k, l) = pair[1];
-            let a = l.m - pair[0].1.m;
-            let d1 = logratio(x, k) / sd + sd * 0.5;
-            v += time_value(x, k, sd, d1, a);
+            let a = (l.m - pair[0].1.m).to_f64();
+            let d1 = logratio_wide(x, k) / sd + sd * 0.5;
+            let diff = (x - k).to_f64();
+            v += black76_price_with_difference(x.to_f64(), k.to_f64(), diff, sd, 1., a, diff <= 0.);
             let z = if decreasing { -d1 } else { d1 };
             let dp = if z < -37. {
                 (w(a) * Wide::from_log_product(1., ql_math::normal_log_cdf(z))).to_f64()
@@ -129,10 +137,7 @@ impl Hull {
                 a * z.norm_cdf()
             };
             d += if decreasing { -dp } else { dp };
-            g += (w(a) * Wide::from_log_product(1. / std::f64::consts::TAU.sqrt(), -0.5 * d1 * d1)
-                / sd
-                / x)
-                .to_f64();
+            g += (w(a) * density(d1) / sd / x).to_f64();
         }
         Jet { p: v, d, g }
     }
@@ -172,11 +177,65 @@ impl Jet {
         })
     }
 }
-fn logratio(a: f64, b: f64) -> f64 {
-    if (a - b).abs() < 0.5 * b {
-        ((a - b) / b).ln_1p()
+// The two levels can round to the same binary64 number even when
+// the gap is large compared to the remaining diffusion.
+fn logratio_wide(a: Wide, b: Wide) -> f64 {
+    let relative = ((a - b) / b).to_f64();
+    if relative.abs() < 0.5 {
+        relative.ln_1p()
+    } else if a.to_f64().is_normal() && b.to_f64().is_normal() {
+        logratio(a.to_f64(), b.to_f64())
     } else {
-        a.ln() - b.ln()
+        ql_math::scaled_math::scaled_ln(a / b).to_f64()
+    }
+}
+// Reserve a mantissa of headroom in exact binary units for the
+// undiscounted stencil and quadrature amounts.
+fn cash_unit(x: Wide) -> i64 {
+    x.exp2
+        .saturating_sub(i64::from(f64::MAX_EXP) - i64::from(f64::MANTISSA_DIGITS))
+        .max(0)
+}
+
+// Keep the contractual lock and its affine intercept independently.
+// Subtracting rounded stock and strike deltas would create curvature
+// even on a proportional reset.
+#[derive(Clone, Copy, Default)]
+struct Lock {
+    amount: Wide,
+    intercept: Wide,
+    left: f64,
+    right: f64,
+}
+
+impl Lock {
+    fn fixed(amount: Wide) -> Self {
+        Self {
+            amount,
+            intercept: amount,
+            ..Self::default()
+        }
+    }
+
+    fn on_line(amount: Wide, line: Line) -> Self {
+        let slope = line.m.to_f64();
+        Self {
+            amount,
+            intercept: line.c,
+            left: slope,
+            right: slope,
+        }
+    }
+
+    fn offer(&mut self, amount: Wide, line: Line) {
+        let diff = (amount - self.amount).hi;
+        if diff > 0. {
+            *self = Self::on_line(amount, line);
+        } else if diff == 0. {
+            let slope = line.m.to_f64();
+            self.left = self.left.min(slope);
+            self.right = self.right.max(slope);
+        }
     }
 }
 
@@ -186,26 +245,47 @@ struct Terminal {
     k: Wide,
 }
 impl Terminal {
+    fn scaled(self, unit: i64) -> Self {
+        Self {
+            k: self.k.scale_exp2(-unit),
+            ..self
+        }
+    }
     fn intrinsic(self) -> Line {
         Line {
-            m: self.w,
+            m: w(self.w),
             c: -self.k * self.w,
         }
     }
-    // Discount-free cash, first and second derivatives in terminal-forward equity.
-    fn cash(self, u: f64, line: Line, sd: f64) -> Jet {
-        self.observed(w(u), line.c + w(u) * line.m, line.m, line.m, sd)
+    // A proportional reset has K*=pU even in the far put tail where the
+    // entire lock rounds to K. Preserve the intercept independently.
+    fn reset(self, u: Wide, line: Line) -> Wide {
+        self.k + line.c * self.w + u * (line.m * self.w)
     }
-    fn observed(self, u: Wide, l: Wide, left: f64, right: f64, sd: f64) -> Jet {
-        self.claim::<true>(u, l, left, right, sd)
+    // U times the curvature of this smooth piece, before narrowing.
+    fn scaled_gamma(self, c: Wide, kr: Wide, d1: f64, sd: f64) -> Wide {
+        let ratio = (self.k + c * self.w) / kr;
+        density(d1) * ratio * ratio / sd
+    }
+    fn cash(self, u: Wide, line: Line, sd: f64) -> Jet {
+        self.claim::<true>(u, Lock::on_line(line.at(u), line), self.reset(u, line), sd)
+    }
+    fn observed(self, u: Wide, lock: Lock, sd: f64) -> Jet {
+        self.claim::<true>(u, lock, self.k + lock.amount * self.w, sd)
     }
     fn value(self, u: Wide, lock: Wide, sd: f64) -> f64 {
-        self.claim::<false>(u, lock, 0., 0., sd).p
+        self.claim::<false>(u, Lock::fixed(lock), self.k + lock * self.w, sd)
+            .p
     }
-    fn claim<const GREEKS: bool>(self, u: Wide, l: Wide, left: f64, right: f64, sd: f64) -> Jet {
-        let kr = self.k + l * self.w;
+    fn claim<const GREEKS: bool>(self, u: Wide, lock: Lock, kr: Wide, sd: f64) -> Jet {
+        let Lock {
+            amount,
+            intercept,
+            left,
+            right,
+        } = lock;
         let gap = (u - kr) * self.w;
-        let lock = l.to_f64();
+        let lock = amount.to_f64();
         if sd == 0. || kr.hi <= 0. {
             return if gap.hi > 0. {
                 Jet {
@@ -221,38 +301,27 @@ impl Terminal {
         }
         let k = kr.to_f64();
         let diff = gap.to_f64() * self.w;
-        let d1 = if diff.abs() < k * 0.5 {
-            (diff / k).ln_1p() / sd + sd * 0.5
-        } else {
-            logratio(u.to_f64(), k) / sd + sd * 0.5
-        };
-        let d2 = d1 - sd;
-        let p = lock
-            + if d1 < -8. || d2 > 8. {
-                (self.w * diff).max(0.) + time_value(u.to_f64(), k, sd, d1, 1.)
-            } else {
-                black76_with_difference(u.to_f64(), k, diff, sd, 1., self.w > 0.)
-            };
+        let p = lock + black76_with_difference(u.to_f64(), k, diff, sd, 1., self.w > 0.);
         if !GREEKS {
             return Jet { p, d: 0., g: 0. };
         }
+        let d1 = logratio_wide(u, kr) / sd + 0.5 * sd;
+        let d2 = d1 - sd;
         let delta = |m| self.w * (self.w * d1).norm_cdf() + m * (-self.w * d2).norm_cdf();
         if left != right {
             return Jet::kink(p, delta(left), delta(right));
         }
-        let ratio = (kr - u * (self.w * left)) / kr;
-        let pdf = Wide::from_log_product(1. / std::f64::consts::TAU.sqrt(), -0.5 * d1 * d1);
-        let g = (pdf * ratio * ratio / sd / u).to_f64();
+        let g = (self.scaled_gamma(intercept, kr, d1, sd) / u).to_f64();
         Jet {
             p,
             d: delta(left),
             g,
         }
     }
-    fn with_lock(self, u: f64, h: &Hull, sd: f64) -> Jet {
+    fn with_lock(self, u: Wide, h: &Hull, sd: f64) -> Jet {
         let i = h.index(u);
         let mut v = self.cash(u, h.0[i].1, sd);
-        if i > 0 && h.0[i].0 == u {
+        if i > 0 && (h.0[i].0 - u).is_zero() {
             let left = self.cash(u, h.0[i - 1].1, sd);
             if left.d != v.d {
                 v = Jet::kink(v.p, left.d, v.d);
@@ -354,6 +423,12 @@ impl Escrow {
         self.amounts
             .partition_point(|(s, _)| *s < d || *s == d && side == EquitySpotSide::Ex)
     }
+    fn lock_line(&self, strike: f64, i: usize, cost: Wide) -> Line {
+        Line {
+            m: cost * self.term.w,
+            c: (self.reserve(i) * cost - w(strike)) * self.term.w,
+        }
+    }
     fn reserve(&self, i: usize) -> Wide {
         self.amounts.get(i).map_or(Wide::ZERO, |row| row.1)
     }
@@ -378,11 +453,6 @@ pub fn price_dated_equity_shout(
     decision_side: EquitySpotSide,
     cfg: &HhwFdConfig,
 ) -> Res<HhwFdValue> {
-    if o.model != EquityDividendModel::Escrowed {
-        return Err(PdeError::InvalidParameters(
-            "shout requires escrowed dividends",
-        ));
-    }
     let exercise = if matches!(state, ShoutState::Locked(_)) {
         EquityExercise::European
     } else {
@@ -437,18 +507,16 @@ fn dated_rights(
     } = book;
     let (initial, f0, df, total, term, terminal_cash) =
         (*initial, *f0, *df, *total, *term, *terminal_cash);
-    let u0 = initial.to_f64();
     let quote = |u: Jet| u.read(df, f0.to_f64(), 0, 0);
     if let ShoutState::Locked(l) = state {
         if !l.is_finite() || l < 0. || !o.is_call && l > o.strike {
             return Err(PdeError::InvalidParameters("invalid recorded shout lock"));
         }
-        return quote(term.observed(initial, w(l), 0., 0., total.sqrt()));
+        return quote(term.observed(initial, Lock::fixed(w(l)), total.sqrt()));
     }
-    let ex_snapshot =
-        o.today == EquitySpotSide::Ex && o.dividends.iter().any(|&(d, c)| d == a && c > 0.);
+    let ex_snapshot = crate::dated_equity_fd::ex_dividend_snapshot(o);
     let mut groups: Vec<Decision> = Vec::new();
-    let (mut floor, mut left, mut right) = (Wide::ZERO, 0.0_f64, 0.0_f64);
+    let mut floor = Lock::default();
     let mut known = false;
     let (mut paid, mut paid_n) = (Wide::ZERO, 0);
     for (d, decision_side) in dates
@@ -464,12 +532,8 @@ fn dated_rights(
         }
         let cost = w(1.) / forward(market, d, t)?;
         let j = book.index(d, decision_side);
-        let reserve = book.reserve(j) * cost;
-        let l = Line {
-            m: term.w * cost.to_f64(),
-            c: (reserve - w(o.strike)) * term.w,
-        };
-        if !l.m.is_finite() || !l.c.to_f64().is_finite() {
+        let l = book.lock_line(o.strike, j, cost);
+        if !l.m.to_f64().is_finite() || !l.c.to_f64().is_finite() {
             return Err(bad());
         }
         let post = market.variance.variance_increment(d, t)?;
@@ -490,16 +554,7 @@ fn dated_rights(
             } else {
                 w(o.spot) * forward(market, a, d)? - paid * cost - w(o.strike)
             };
-            let amount = diff * term.w;
-            let diff = (amount - floor).hi;
-            if diff > 0. {
-                floor = amount;
-                left = l.m;
-                right = l.m;
-            } else if diff == 0. {
-                left = left.min(l.m);
-                right = right.max(l.m);
-            }
+            floor.offer(diff * term.w, l);
             known = true;
             continue;
         }
@@ -516,8 +571,8 @@ fn dated_rights(
             locks: vec![l],
         });
     }
-    let now = term.observed(initial, floor, left, right, total.sqrt());
-    if groups.is_empty() {
+    let now = term.observed(initial, floor, total.sqrt());
+    if groups.is_empty() || (!o.is_call && o.strike == 0.) {
         return quote(now);
     }
     let mut last = groups.pop().unwrap();
@@ -528,11 +583,7 @@ fn dated_rights(
     let hull = Hull::new(last.locks);
     let (cont, n, steps) = if groups.is_empty() {
         (
-            if last.post == 0. {
-                hull.expected(u0, last.pre.sqrt())
-            } else {
-                single(initial, term, &hull, last.pre.sqrt(), last.post.sqrt())?
-            },
+            single(initial, term, &hull, last.pre.sqrt(), last.post.sqrt())?,
             0,
             0,
         )
@@ -552,7 +603,7 @@ fn dated_rights(
             post: last.post,
             h: hull,
         });
-        bermudan(u0, market, a, term, stages, cfg)?
+        bermudan(initial, market, a, term, stages, cfg)?
     };
     (if known { choose(now, cont) } else { cont }).read(df, f0.to_f64(), n, steps)
 }
@@ -561,33 +612,46 @@ fn dated_rights(
 // integrated on the smooth pieces. The kink contributes its jump in slope to
 // gamma; differentiating only the winning branch would omit that mass.
 fn single(initial: Wide, term: Terminal, h: &Hull, pre: f64, post: f64) -> Res<Jet> {
-    let u = initial.to_f64();
-    let z_at = |x: Wide| {
-        let d = ((x - initial) / initial).to_f64();
-        (if d.abs() < 0.5 {
-            d.ln_1p()
-        } else {
-            logratio(x.to_f64(), u)
-        }) / pre
-            + 0.5 * pre
-    };
-    let (lo, hi) = (-40., 40. + 2. * pre);
+    if post == 0. {
+        return Ok(h.expected(initial, pre));
+    }
+    let z_at = |x: Wide| logratio_wide(x, initial) / pre + 0.5 * pre;
+    // A unit density can vanish before the cash it weights. At |z|=56
+    // even a finite binary64 cash amount times the remaining mass rounds
+    // to zero. The first- and second-order measures have shifted centres.
+    let (lo, hi) = (-56., 56. + 2. * pre);
     if !hi.is_finite() || hi > 300. {
         return Err(bad());
     }
-    let mut breaks = vec![lo, hi];
+    // A very small post-lock variance concentrates conditional gamma
+    // at a narrow transition. Differentiate the first normal density
+    // there, centring delta at Z=pre so both tails are nonnegative.
+    let score = (post < 0.01 * pre).then(|| {
+        let x = initial * ql_math::scaled_math::scaled_exp(w(0.5 * pre * pre));
+        term.cash(x, h.0[h.index(x)].1, post).d
+    });
+    let mut breaks = vec![lo, pre, hi];
     let panels = ((hi - lo) / 2.).ceil() as usize;
     for i in 1..panels {
         breaks.push(lo + (hi - lo) * (i as f64 / panels as f64));
     }
     let mut result = [0.; 3];
+    let european = term.observed(initial, Lock::default(), pre.hypot(post));
+    let lock = h.expected(initial, pre);
+    let scale = [
+        european.p.max(lock.p),
+        european.d.abs().max(lock.d.abs()),
+        european.g.max(lock.g),
+    ];
     for (i, &(k, l)) in h.0.iter().enumerate() {
-        if k > 0. {
-            let z = z_at(w(k));
+        if k.hi > 0. {
+            let z = z_at(k);
             if lo < z && z < hi {
                 breaks.push(z);
-                let jump = term.cash(k, l, post).d - term.cash(k, h.0[i - 1].1, post).d;
-                result[2] += (w(jump) * k * z.norm_pdf() / pre / u / u).to_f64();
+                if score.is_none() {
+                    let jump = term.cash(k, l, post).d - term.cash(k, h.0[i - 1].1, post).d;
+                    result[2] += (w(jump) * k * density(z) / pre / initial / initial).to_f64();
+                }
             }
         }
         // Resolve even a narrow remaining Black transition about U/K*(U)=1.
@@ -611,35 +675,45 @@ fn single(initial: Wide, term: Terminal, h: &Hull, pre: f64, post: f64) -> Res<J
             if change.abs() < 1e-5 {
                 initial + initial * ql_math::scaled_math::scaled_exp_m1(w(change))
             } else {
-                initial * change.exp()
+                initial * Wide::from_log_product(1., change)
             }
         };
         let mid = 0.5 * (a + b);
-        let i = h.0.partition_point(|(k, _)| *k == 0. || z_at(w(*k)) <= mid);
+        let i = h.0.partition_point(|(k, _)| k.is_zero() || z_at(*k) <= mid);
         let line = h.0[i - 1].1;
         for (i, sum) in result.iter_mut().enumerate() {
-            let scale = match i {
-                0 => u.max(term.k.to_f64().abs()),
-                1 => 1.,
-                _ => 1. / u / pre,
-            };
             let integrand = |z| {
                 let x = at(z);
-                let j = term.observed(x, line.c + x * line.m, line.m, line.m, post);
+                if i == 2 && score.is_none() {
+                    let kr = term.reset(x, line);
+                    if kr.hi <= 0. {
+                        return 0.;
+                    }
+                    let d1 = logratio_wide(x, kr) / post + 0.5 * post;
+                    // x / initial shifts the normal by pre. Multiplying
+                    // before rounding avoids erasing either tail gamma.
+                    let g = term.scaled_gamma(line.c, kr, d1, post);
+                    return (density(z - pre) * g / initial).to_f64();
+                }
+                let unit = cash_unit(x).max(cash_unit(line.at(x)));
+                let shifted = Line {
+                    c: line.c.scale_exp2(-unit),
+                    ..line
+                };
+                let j = term.scaled(unit).cash(x.scale_exp2(-unit), shifted, post);
                 match i {
-                    0 => j.p * z.norm_pdf(),
-                    1 => j.d * (z - pre).norm_pdf(),
-                    _ => (w(j.g)
-                        * Wide::from_log_product(
-                            1. / std::f64::consts::TAU.sqrt(),
-                            pre * pre - 0.5 * (z - 2. * pre).powi(2),
-                        ))
-                    .to_f64(),
+                    0 => (density(z).scale_exp2(unit) * j.p).to_f64(),
+                    1 => (density(z - pre) * j.d).to_f64(),
+                    _ => (density(z - pre) * (z - pre) * (j.d - score.unwrap()) / pre / initial)
+                        .to_f64(),
                 }
             };
-            let tol = (2e-13 * (scale + integrand(mid).abs() * (b - a))).max(f64::MIN_POSITIVE);
-            *sum += gauss_kronrod_integrate(integrand, a, b, tol, 30000)
-                .map_err(|_| PdeError::SolverFailed("single shout integration"))?;
+            let tol = (2e-14 * scale[i]).max(f64::from_bits(32));
+            *sum += gauss_kronrod_integrate_report_with_relative_tol(
+                integrand, a, b, tol, 1e-12, 30000,
+            )
+            .map_err(|_| PdeError::SolverFailed("single shout integration"))?
+            .value;
         }
     }
     Ok(Jet {
@@ -662,19 +736,17 @@ fn choose(a: Jet, b: Jet) -> Jet {
 }
 
 fn bermudan(
-    u0: f64,
+    initial: Wide,
     m: &DatedEquityMarket,
     asof: Date,
     term: Terminal,
-    mut stages: Vec<Stage>,
+    stages: Vec<Stage>,
     cfg: &HhwFdConfig,
 ) -> Res<(Jet, usize, usize)> {
-    if cfg.nx < 15 || cfg.nt < 2 || cfg.nx > 1_000_000 || cfg.nt > 1_000_000 {
-        return Err(PdeError::InvalidGrid);
-    }
+    check_grid(cfg)?;
+    let u0 = initial.to_f64();
     // In U=X·Dq(t,T)/Dr(t,T), forward growth and discount disappear. The
-    // operator (V_xx−V_x)/2 acts in log U on variance time only. Consequently
-    // funding/carry/variance knots between rights need no fake exercise event.
+    // exercise-free intervals therefore depend only on elapsed variance.
     let last = stages.last().unwrap();
     let pre = last.pre;
     let total = pre + last.post;
@@ -688,95 +760,51 @@ fn bermudan(
         .map(|k| logratio(*k, u0).abs())
         .fold(0., f64::max);
     let vol = pre.sqrt();
-    let width = (8. * vol + 0.1).max(0.5 * pre + 7.5 * vol);
-    let vanilla = Hull::new(vec![term.intrinsic()])
-        .expected(u0, total.sqrt())
-        .p;
+
+    let vanilla = term.value(initial, Wide::ZERO, total.sqrt());
     let attainable = stages
         .iter()
-        .map(|g| g.h.expected(u0, g.pre.sqrt()).p)
+        .map(|g| g.h.expected(initial, g.pre.sqrt()).p)
         .fold(vanilla, f64::max);
     let mut mmax = 0.0_f64;
     let mut cmax = 0.0_f64;
     for (_, l) in stages.iter().flat_map(|g| &g.h.0) {
-        mmax = mmax.max(l.m.abs());
+        mmax = mmax.max(l.m.to_f64().abs());
         cmax = cmax.max(l.c.to_f64().abs());
     }
     // A continuation is bounded by (1+mmax)U+cmax+|K−reserve_T|.
     // Before the last decision U is a lognormal martingale in variance time.
-    // Reflection bounds exit from ±width by 4 Φ((v/2−width)/√v), under
-    // either cash or share measure. A tiny probability need not mean tiny
-    // cash. This checks boundary relevance, not the interior FD error.
+    // Pad the standardized Brownian axis on both cash and share
+    // measures. The interior still has finite-difference error.
     let gross = w(u0) * (w(1.) + w(mmax)) + w(cmax) + w(term.k.to_f64().abs());
-    let exit_cash =
-        gross * Wide::from_log_product(4., ql_math::normal_log_cdf((0.5 * pre - width) / vol));
-    let remote = (exit_cash - w(attainable) * 1e-8).hi > 0.
-        || (extent > 3.5 * vol + 0.4 && (w(attainable) - gross * 0.001).hi < 0.);
-    if remote {
-        return remote::solve(u0, term, m, stages, total, anchors, cfg.nx);
+    let distance = (8. + 0.1 / vol - 0.5 * vol).max(7.5);
+    let exit_cash = gross * Wide::from_log_product(4., ql_math::normal_log_cdf(-distance));
+    if attainable <= 0.
+        || (exit_cash - w(attainable) * 1e-8).hi > 0.
+        || (extent > 3.5 * vol + 0.4 && (w(attainable) - gross * 0.001).hi < 0.)
+    {
+        return remote::solve(initial, term, m, stages, total, anchors, cfg.nx);
     }
-    let Stage {
-        date: last,
-        post,
-        h: hull,
-        ..
-    } = stages.pop().unwrap();
-    let grid = SinhGrid1D::new(cfg.nx, -width, width, 0., 0.35 * pre.sqrt());
-    let nodes: Vec<_> = grid.nodes.iter().map(|x| u0 * x.exp()).collect();
-    if nodes.iter().any(|x| !x.is_finite() || *x <= 0.) || nodes.windows(2).any(|x| x[0] >= x[1]) {
+    let bound = tail_pad(gross, w(attainable), 1e-8)? + vol;
+    american::bermudan_grid(initial, term, m, asof, &stages, cfg, bound)
+}
+
+fn tail_pad(gross: Wide, lower: Wide, tolerance: f64) -> Res<f64> {
+    let mut pad = 7.5;
+    while (gross * Wide::from_log_product(4., ql_math::normal_log_cdf(-pad)) / lower).to_f64()
+        > tolerance
+    {
+        pad += 1.;
+        if pad > 90. {
+            return Err(bad());
+        }
+    }
+    Ok(pad)
+}
+
+fn check_grid(cfg: &HhwFdConfig) -> Res<()> {
+    if !(15..=1_000_000).contains(&cfg.nx) || !(2..=1_000_000).contains(&cfg.nt) {
         return Err(PdeError::InvalidGrid);
     }
-    let op = black_log_operator(&grid, &nodes, 0., 0., 0.5);
-    let scheme = Fd1dScheme::CrankNicolsonRannacher {
-        rannacher_steps: cfg.damping_steps,
-    };
-    let mut cash: Vec<_> = nodes
-        .iter()
-        .map(|&u| {
-            if post == 0. {
-                hull.slopes(u).0
-            } else {
-                term.with_lock(u, &hull, post.sqrt()).p
-            }
-        })
-        .collect();
-    let mut from = last;
-    let mut count = 0;
-    for g in stages
-        .into_iter()
-        .rev()
-        .map(Some)
-        .chain(std::iter::once(None))
-    {
-        let to = g.as_ref().map_or(asof, |g| g.date);
-        let variance = m.variance.variance_increment(to, from)?;
-        if variance > 0. {
-            let n = ((cfg.nt as f64) * variance / pre).ceil().max(1.) as usize;
-            if n > 1_000_001 {
-                return Err(PdeError::InvalidGrid);
-            }
-            let mut steps = build_aligned_time_steps(1., n, &[], cfg.damping_steps);
-            for (a, b, _) in &mut steps {
-                *a *= variance;
-                *b *= variance;
-            }
-            rollback_1d_tridiag(&mut cash, &op, &steps, variance, scheme, None, |_, _| {})?;
-            count += steps.len();
-        }
-        if let Some(g) = g {
-            let h = g.h;
-            let sd = g.post.sqrt();
-            for (v, &u) in cash.iter_mut().zip(&nodes) {
-                *v = v.max(term.with_lock(u, &h, sd).p);
-            }
-        }
-        from = to;
-    }
-    let (p, d, g) = lagrange_1d_jet(&grid.nodes, &cash, 0.);
-    let j = Jet {
-        p,
-        d: d / u0,
-        g: (g - d) / u0 / u0,
-    };
-    Ok((j, cfg.nx, count))
+    Ok(())
 }

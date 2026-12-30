@@ -53,6 +53,30 @@ fn ridge_regression_and_vjp_reproduce_a_linear_fit() {
 }
 
 #[test]
+fn amc_vjp_rejects_nonfinite_basis_and_impossible_exercise_weights() {
+    use ql_scripting::{AmcAadMode, amc_lsmc_step_forward, amc_lsmc_step_vjp};
+    let intrinsic = [1., 1.];
+    let future = [0., 0.];
+    let phi = [1., 1.];
+    for mode in [
+        AmcAadMode::FrozenPolicyDanskin,
+        AmcAadMode::FullRegressionVjp,
+    ] {
+        let mut step = amc_lsmc_step_forward(&intrinsic, &future, &phi, 1, 0., 0.).unwrap();
+        let vjp = |basis: &[f64], state: &_| {
+            amc_lsmc_step_vjp(
+                &intrinsic, &future, basis, 1, 0., 0., state, &[0.5; 2], mode,
+            )
+        };
+        assert!(vjp(&[f64::NAN, 1.], &step).is_err());
+        for weight in [-1., 2.] {
+            step.exercise_weights[0] = weight;
+            assert!(vjp(&phi, &step).is_err());
+        }
+    }
+}
+
+#[test]
 fn ridge_rejects_dimension_overflow_and_nonfinite_ad_lanes() {
     use ql_ad::Dual2;
     let y = [1., 2.];
@@ -308,4 +332,242 @@ fn structural_cse_deduplicates_equivalent_expressions_with_deterministic_stream(
         let scalar = p1.eval_path(&[a0, a1], &[]).unwrap()[0];
         assert!((soa[0][i] - scalar).abs() < 1e-14);
     }
+}
+
+#[test]
+fn ridge_and_vjp_distinguish_tiny_features_from_dependent_ones() {
+    for s in [1., 1e-10, 1e10, 1e-160, 1e-200, 1e160, 1e200] {
+        let phi = [1., -s, 1., 0., 1., s];
+        let y = [1., 3., 5.];
+        let beta = ridge_regression(&phi, &y, 3, 2, 0.).unwrap();
+        assert!((beta[0] - 3.).abs() < 1e-14);
+        assert!((s * beta[1] - 2.).abs() < 1e-14);
+        let (bp, by) = regression_vjp(&phi, &y, &[1., 2., -1.], 3, 2, 0.).unwrap();
+        for (row, expected) in bp
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip([-4. / 3., 8. / 3., -4. / 3.])
+        {
+            assert!((row[1] * s - expected).abs() < 1e-14);
+        }
+        for (g, expected) in by.iter().zip([5. / 3., 2. / 3., -1. / 3.]) {
+            assert!((g - expected).abs() < 1e-14);
+        }
+        let duplicate = [1., s, 1., s, 1., s];
+        assert!(matches!(
+            ridge_regression(&duplicate, &y, 3, 2, 0.),
+            Err(ScriptingCompileError::SingularRegression)
+        ));
+    }
+}
+
+#[test]
+fn unregularized_projection_preserves_interpolation_and_cash_units() {
+    use ql_ad::{Dual2, TapeScope};
+    use ql_scripting::{AmcDecision, amc_lsmc_step_forward};
+
+    // At full rank a square unregularized fit is the identity on the response.
+    let square = [0.1, 0.3, 0.4, -0.5];
+    let (dx, dy) = regression_vjp(&square, &[3., 7.], &[0.2, -0.7], 2, 2, 0.).unwrap();
+    assert_eq!(dx, [0.; 4]);
+    assert_eq!(dy, [0.2, -0.7]);
+    assert!(regression_vjp(&[1.; 4], &[3., 7.], &[0.2, -0.7], 2, 2, 0.).is_err());
+
+    // With only an intercept, its units cannot change either the sample
+    // mean or the exercise decision. Independent row moves still matter.
+    for level in [1e-180, -1e-110, 1e-30, 0.1, 1e180] {
+        let phi = [level; 3];
+        let y = [5.; 3];
+        let (dx, dy) = regression_vjp(&phi, &y, &[1.; 3], 3, 1, 0.).unwrap();
+        assert_eq!(dx, [0.; 3]);
+        assert_eq!(dy, [1.; 3]);
+        let (dx, dy) = regression_vjp(&phi, &y, &[1., 0., -1.], 3, 1, 0.).unwrap();
+        for (&d, target) in dx.iter().zip([5., 0., -5.]) {
+            assert!((d * level - target).abs() < 1e-14);
+        }
+        assert_eq!(dy, [0.; 3]);
+        let step = amc_lsmc_step_forward(&y, &y, &phi, 1, 0., 0.).unwrap();
+        assert_eq!(step.fitted_continuation, y);
+        assert_eq!(step.decisions, [AmcDecision::Exercise; 3]);
+
+        let c = Dual2::<1>::from_value;
+        let prices = eval_amc_lsmc_step_generic(
+            &[c(5.2); 3],
+            &y.map(c),
+            &[Dual2::variable(level, 0); 3],
+            1,
+            0.,
+            1.,
+        )
+        .unwrap();
+        assert_eq!(prices[0].d1, [0.]);
+        assert_eq!(prices[0].d2, [[0.]]);
+        let guard = TapeScope::guard_with_hessian();
+        let (x, h, v) =
+            TapeScope::with_active(|t| (t.input(level), t.constant(5.2), t.constant(5.)));
+        let prices = eval_amc_lsmc_step_generic(&[h; 3], &[v; 3], &[x; 3], 1, 0., 1.).unwrap();
+        let tape = guard.stop().unwrap();
+        let (_, g, gamma) = tape.value_grad_and_hessian(&prices[0], &[x]);
+        assert_eq!(g, [0.]);
+        assert_eq!(gamma, [[0.]]);
+    }
+}
+
+#[test]
+fn projection_preserves_cash_across_widely_separated_path_levels() {
+    let phi = [1e200, 1e-200];
+    let (dx, dy) = regression_vjp(&phi, &phi, &phi, 2, 1, 0.).unwrap();
+    assert_eq!(dx, [0.; 2]);
+    assert_eq!(dy, phi);
+    let step = ql_scripting::amc_lsmc_step_forward(&phi, &phi, &phi, 1, 0., 0.).unwrap();
+    assert_eq!(step.beta, [1.]);
+    assert_eq!(step.fitted_continuation, phi);
+}
+
+#[test]
+fn proportional_paths_resolve_one_tick_of_unexplained_cash() {
+    // The fitted seed is the seed itself. Only the response residual
+    // contributes to the basis gradient, multiplied by 1/s.
+    for (s, u, b) in [
+        (2_f64.powi(-100), 1., 1.),
+        (1., 2_f64.powi(690), 2_f64.powi(-540)),
+    ] {
+        let phi = [s, 3. * s];
+        let seed = [b, 3. * b];
+        for delta in [0., f64::EPSILON] {
+            let y = [(1. + delta) * u, 3. * u];
+            let (dx, dy) = regression_vjp(&phi, &y, &seed, 2, 1, 0.).unwrap();
+            assert_eq!(dy, seed);
+            for (g, coeff) in dx.into_iter().zip([0.9, -0.3]) {
+                let expected = coeff * delta * u * b / s;
+                assert!(
+                    (g - expected).abs() <= 2e-15 * expected.abs(),
+                    "{g} vs {expected}"
+                );
+            }
+        }
+    }
+    // Two pairs of opposite ticks leave the middle observation on the mean.
+    let m = 100.0_f64;
+    let y = [m.next_up(), m.next_up(), m.next_down(), m.next_down(), m];
+    let level = std::f64::consts::PI * 9.;
+    let (dx, _) = regression_vjp(&[level; 5], &y, &[2_f64.powi(200); 5], 5, 1, 0.).unwrap();
+    assert_eq!(dx[4], 0.);
+}
+
+#[test]
+fn ridge_fits_and_pullbacks_keep_independent_feature_cash_and_seed_units() {
+    // The fitted value is the sample mean on a constant nonzero column.
+    // With equal observations and equal seeds, its basis gradient vanishes.
+    for (x, y, seed) in [
+        (1e308, 1., 1.),
+        (1., 1e308, 1.),
+        (1e-310, 1e-310, 1.),
+        (1e-200, 1e-200, 1e200),
+        (1e200, 1e200, 1e200),
+        (1e200, 1., 1e-200),
+        (1., 1., 1e308),
+    ] {
+        let b = ridge_regression(&[x; 4], &[y; 4], 4, 1, 0.).unwrap();
+        assert!((b[0] / (y / x) - 1.).abs() < 1e-14);
+        let (bp, by) = regression_vjp(&[x; 4], &[y; 4], &[seed; 4], 4, 1, 0.).unwrap();
+        assert_eq!(by, [seed; 4]);
+        assert_eq!(bp, [0.; 4]);
+    }
+
+    // Nonconstant response and seed give nonzero derivatives for both inputs.
+    // For X = [s;4], beta = mean(y) / s and v = mean(seed) / s.
+    for (s, u, b) in [(1e200, 1e100, 1e200), (1e-200, 1e-100, 1e-200)] {
+        let y = [u, 3. * u, 5. * u, 7. * u];
+        let seed = [2. * b, 0., -b, 3. * b];
+        let (bp, by) = regression_vjp(&[s; 4], &y, &seed, 4, 1, 0.).unwrap();
+        for i in 0..4 {
+            assert!((by[i] / b - 1.).abs() < 1e-14);
+            assert!((bp[i] / u - [1., -5., -7., 11.][i]).abs() < 1e-13);
+        }
+    }
+}
+
+#[test]
+fn ridge_preserves_exact_exercise_ties_in_cash_and_coupled_bases() {
+    use ql_scripting::{
+        AmcAadMode, AmcDecision, ScriptLoweringConfig, amc_lsmc_step_forward,
+        lower_to_compiled_multi_asset, parse_script_dsl,
+    };
+    // A one-row fit has beta = 7 / (49+49), giving exactly 0.5 on replay.
+    let p =
+        parse_script_dsl("event 1 { exercise(0.5,1,0 | spot()); } event 2 { pay(1,2); }").unwrap();
+    let script = lower_to_compiled_multi_asset(&p, &ScriptLoweringConfig::default()).unwrap();
+    let paths: &[&[f64]] = &[&[7.], &[0.]];
+    let replay = script
+        .eval_amc_cg_aad(paths, paths, 49., AmcAadMode::FrozenPolicyDanskin)
+        .unwrap();
+    assert_eq!(replay.mean_pv, 0.5);
+
+    // X = s [[1,1],[0,1]], y = s [3/2,1/2], λ=s² gives beta=[1/2,1/2].
+    for s in [1., 3., 7., 13.] {
+        let fit = amc_lsmc_step_forward(
+            &[s, s / 2.],
+            &[1.5 * s, s / 2.],
+            &[s, s, 0., s],
+            2,
+            s * s,
+            0.,
+        )
+        .unwrap();
+        assert_eq!(fit.beta, [0.5, 0.5]);
+        assert_eq!(fit.decisions, [AmcDecision::Exercise; 2]);
+        assert_eq!(fit.values, [s, s / 2.]);
+    }
+}
+
+#[test]
+fn weighted_single_feature_exercise_has_unit_independent_fourth_derivative() {
+    use ql_ad::{Dual2, Jet1, Real};
+    type J = Jet1<Jet1<Dual2<1>>>;
+    let x = J::variable(Jet1::variable(Dual2::variable(1., 0)));
+    // With feature s*x and λ=s² the fitted value is x²/(1+x²). Differentiate
+    // 1 − 0.5 H(0.5 − x²/(1+x²)) at one for the unit-width quintic H.
+    for s in [2_f64.powi(-500), 1., 2_f64.powi(500)] {
+        let y =
+            eval_amc_lsmc_step_generic(&[J::from_f64(0.5)], &[J::one()], &[x * s], 1, s * s, 1.)
+                .unwrap()[0];
+        assert!((y.v.dv.d2[0][0] + 0.234375).abs() < 2e-14);
+        assert!((y.dv.dv.d2[0][0] - 2.8125).abs() < 2e-14);
+    }
+}
+
+#[test]
+fn positive_roundoff_pivot_does_not_restore_rank() {
+    let y = [1., 2., 3.];
+    let duplicate = [0.355, 0.1].repeat(3);
+    assert_eq!(
+        ridge_regression(&duplicate, &y, 3, 2, 0.),
+        Err(ScriptingCompileError::SingularRegression)
+    );
+    assert_eq!(ridge_regression(&[0.; 6], &y, 3, 2, 1.).unwrap(), [0.; 2]);
+
+    // The fourth row is the sum of the first three. Small earlier pivots
+    // can amplify roundoff enough to pass the final diagonal check.
+    for d in [0.5, 2_f64.powi(-20)] {
+        let rows = [
+            [1., 1., 0., 0.],
+            [0., d, 1., 0.],
+            [0., 0., d, 1.],
+            [1., 1. + d, 1. + d, 1.],
+        ];
+        for n in [3, 4] {
+            let phi = rows[..n].as_flattened();
+            let fit = |ridge| ridge_regression(phi, &[1., 2., 3., 4.][..n], n, 4, ridge);
+            assert_eq!(fit(0.), Err(ScriptingCompileError::SingularRegression));
+            assert!(fit(1.).is_ok());
+        }
+    }
+
+    // A small positive pivot in an independent direction must still solve.
+    let (b, c, d) = (2_f64.powi(-510), 2_f64.powi(500), 2_f64.powi(-24));
+    let phi = [1., b, 0., 0., b * d, c, 0., 0., c];
+    let beta = ridge_regression(&phi, &[2., 1. + d, 1.], 3, 3, 0.).unwrap();
+    assert_eq!(beta, [1., 1. / b, 1. / c]);
 }

@@ -2,7 +2,7 @@
 //! Bermudan swaptions, and Bermudan callable CMS steepeners under [`Qg2fSvModel`].
 
 use super::adi_and_lsmc::{
-    Qg2fSvBermudanSteepenerSpec, Qg2fSvBermudanSwaptionSpec, Qg2fSvCmsSpreadSpec, build_time_grid,
+    Qg2fSvBermudanSteepenerSpec, Qg2fSvBermudanSwaptionSpec, Qg2fSvCmsSpreadSpec,
     map_events_to_grid,
 };
 use super::simd_qe_mc::{
@@ -168,15 +168,7 @@ pub fn price_qg2f_sv_cms_spread_simd_aad<
         let tp = spec.payment_time;
         let p0_tf = checked_df(discount_curve, tf, "CMS AAD fixing df")?;
         let p0_tp = checked_df(discount_curve, tp, "CMS AAD payment df")?;
-        let mut mandatory: Vec<f64> = model
-            .pillars
-            .iter()
-            .map(|p| p.time)
-            .filter(|&t| t < tf)
-            .collect();
-        mandatory.push(tf);
-        let time_grid = build_time_grid(tf, &mandatory, cfg.steps_per_year, cfg.min_steps);
-        let (_, n_eval, _, _) = cfg.validate(time_grid.len() - 1, 1)?;
+        let (time_grid, _, n_eval, _, _) = cfg.time_grid(model, &[tf], 1)?;
 
         let _guard = SimdTapeScope::guard();
         let vars = SimdAadModelVars::register(model);
@@ -328,16 +320,8 @@ pub fn price_qg2f_sv_bermudan_swaption_simd_aad<
         spec.validate()?;
 
         let n_ex = spec.exercises.len();
-        let horizon = spec.exercises[n_ex - 1].exercise_time;
         let ex_times: Vec<f64> = spec.exercises.iter().map(|e| e.exercise_time).collect();
-        let mut mandatory = ex_times.clone();
-        for p in &model.pillars {
-            if p.time < horizon {
-                mandatory.push(p.time);
-            }
-        }
-        let time_grid = build_time_grid(horizon, &mandatory, cfg.steps_per_year, cfg.min_steps);
-        let (n_train, n_eval, _, _) = cfg.validate(time_grid.len() - 1, n_ex)?;
+        let (time_grid, n_train, n_eval, _, _) = cfg.time_grid(model, &ex_times, n_ex)?;
 
         let (_, ex_at_step) = map_events_to_grid(
             &time_grid,
@@ -536,16 +520,8 @@ pub fn price_qg2f_sv_bermudan_steepener_simd_aad<
 
         let n_cpn = spec.coupons.len();
         let n_calls = spec.call_indices.len();
-        let horizon = spec.coupons[n_cpn - 1].fixing_time;
         let cpn_times: Vec<f64> = spec.coupons.iter().map(|c| c.fixing_time).collect();
-        let mut mandatory = cpn_times.clone();
-        for p in &model.pillars {
-            if p.time < horizon {
-                mandatory.push(p.time);
-            }
-        }
-        let time_grid = build_time_grid(horizon, &mandatory, cfg.steps_per_year, cfg.min_steps);
-        let (n_train, n_eval, _, _) = cfg.validate(time_grid.len() - 1, n_calls)?;
+        let (time_grid, n_train, n_eval, _, _) = cfg.time_grid(model, &cpn_times, n_calls)?;
 
         let (_, cpn_at_step) = map_events_to_grid(
             &time_grid,

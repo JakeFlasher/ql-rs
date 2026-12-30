@@ -166,3 +166,97 @@ fn checked_failures_leave_output_untouched() {
     );
     assert_eq!(out, [3.; 6]);
 }
+
+#[test]
+fn extreme_normalized_bridge_preserves_representable_interval_shocks() {
+    // A one-step normalized bridge is the identity even when its physical
+    // Brownian increment cannot be represented.
+    for (time, z) in [(4., 1e308), (1e-200, 1e-300)] {
+        let p = FactorBrownianBridge::try_new(1, vec![time], Order::Steps).unwrap();
+        let mut out = [0.];
+        p.transform_with_scratch(&[z], &mut out, &mut [0.], Units::Normalized)
+            .unwrap();
+        assert_eq!(out, [z]);
+    }
+    for (t1, t2, a, b) in [
+        (1e-300, 1e300, 1e-300, 1.),
+        (1e-250, 1e40, 1e-145, 1.),
+        (1., 1f64.next_up(), 1., f64::EPSILON.sqrt()),
+    ] {
+        let p = FactorBrownianBridge::try_new(1, vec![t1, t2], Order::Steps).unwrap();
+        let mut out = [0.; 2];
+        for (z0, z1) in [(1., 0.), (0., 1.), (1., 1e-9), (1e-80, 0.)] {
+            p.transform_with_scratch(&[z0, z1], &mut out, &mut [0.; 2], Units::Normalized)
+                .unwrap();
+            for (v, expected) in out.into_iter().zip([a * z0 + b * z1, b * z0 - a * z1]) {
+                assert!(
+                    v == expected || (v / expected - 1.).abs() < 1e-14,
+                    "{v} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_bridge_preserves_physical_contrasts_and_rejects_true_overflow() {
+    for end in [1f64.next_up(), 1. + 1e-11, 1. + 1e-7] {
+        let p = BrownianBridge::try_new(vec![1., end]).unwrap();
+        let mut out = [0.; 2];
+        let dt = end - 1.;
+        p.transform_with_scratch(&[1., 1e-9], &mut out, &mut [0.; 2])
+            .unwrap();
+        let expected = (dt - dt.sqrt() * 1e-9) / end.sqrt();
+        assert!((out[1] / expected - 1.).abs() < 1e-14);
+    }
+
+    let p = FactorBrownianBridge::try_new(1, vec![1., 2.], Order::Steps).unwrap();
+    for units in [Units::Physical, Units::Normalized] {
+        let mut out = [7.; 2];
+        assert_eq!(
+            p.transform_with_scratch(&[f64::MAX; 2], &mut out, &mut [0.; 2], units),
+            Err(BridgeError::NonFinite)
+        );
+        assert_eq!(out, [7.; 2]);
+    }
+}
+
+#[test]
+fn unequal_bridge_children_retain_the_intermediate_shock() {
+    // At t1 the first bridge variate creates W(t1) = sqrt(t1 (1 - t1)).
+    // The following conditional mean decreases by (t2 - t1)/(1 - t1)
+    // of that level, too little to survive subtraction of rounded levels.
+    let p = FactorBrownianBridge::try_new(1, vec![1e-60, 1e-30, 1.], Order::Steps).unwrap();
+    for (units, expected) in [(Units::Physical, -1e-60), (Units::Normalized, -1e-45)] {
+        let mut out = [0.; 3];
+        p.transform_with_scratch(&[0., 1., 0.], &mut out, &mut [0.; 3], units)
+            .unwrap();
+        assert!((out[1] / expected - 1.).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn finite_physical_increments_can_sum_to_an_overflowing_level() {
+    for step in [1., 2.] {
+        let p = BrownianBridge::try_new(vec![step, 2. * step]).unwrap();
+        let mut out = [0.; 2];
+        p.transform_with_scratch(&[f64::MAX, 0.], &mut out, &mut [0.; 2])
+            .unwrap();
+        let expected = (step / 2.).sqrt();
+        for value in out {
+            assert!((value / f64::MAX - expected).abs() <= f64::EPSILON);
+        }
+    }
+}
+
+#[test]
+fn subnormal_bridge_rounds_the_combined_increment_once() {
+    let p = FactorBrownianBridge::try_new(1, vec![1., 2.], Order::Steps).unwrap();
+    for units in [Units::Physical, Units::Normalized] {
+        let mut out = [0.; 2];
+        p.transform_with_scratch(&[f64::from_bits(5); 2], &mut out, &mut [0.; 2], units)
+            .unwrap();
+        // The equal-interval rotation maps (5, 5) to (5 sqrt(2), 0).
+        assert_eq!(out, [f64::from_bits(7), 0.]);
+    }
+}

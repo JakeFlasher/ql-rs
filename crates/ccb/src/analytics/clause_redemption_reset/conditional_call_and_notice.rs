@@ -1,7 +1,9 @@
 //! Conditional soft-call counters, day-15 board call binary games, non-redemption commitment and recount windows, redemption notice cliffs, and call-driven conversion supply floods.
 
-use crate::analytics::common::{all_finite, log_price_ratio};
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use crate::analytics::CbAnalyticsContext;
+use crate::analytics::common::{all_finite, cash_products, reported_call, validated_bridge};
+use ql_ad::ScaledJetCoeff;
+use ql_math::scaled_math::{log_ratio, mul_ratio};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -30,8 +32,7 @@ impl CbRedemptionAnnouncementCliffSpec {
     /// yield, aggregate par/free float and selling/board inputs are illustrative;
     /// this does not infer an actual announcement or commitment from maturity.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             spot_price: ctx.market.spot,
             conversion_price: ctx
@@ -143,14 +144,16 @@ pub fn evaluate_cb_redemption_announcement_cliff(
         ));
     }
 
-    let pre_announcement_parity = 100.0 * spec.spot_price / spec.conversion_price;
+    let pre_announcement_parity = mul_ratio(100., spec.spot_price, spec.conversion_price);
     let pre_announcement_premium_rate =
         (spec.bond_clean_price - pre_announcement_parity) / pre_announcement_parity;
-    let post_call_stock_dilution_impact_pct = ((spec.outstanding_cb_par_cny
-        / spec.stock_free_float_market_cap_cny)
-        * spec.post_call_conversion_sell_fraction
-        * spec.stock_price_impact_elasticity)
-        .clamp(0.0, 0.30);
+    let post_call_stock_dilution_impact_pct =
+        (ScaledJetCoeff::from_f64(spec.outstanding_cb_par_cny)
+            * spec.post_call_conversion_sell_fraction
+            * spec.stock_price_impact_elasticity
+            / spec.stock_free_float_market_cap_cny)
+            .to_f64()
+            .clamp(0.0, 0.30);
     let post_call_equilibrium_parity =
         pre_announcement_parity * (1.0 - post_call_stock_dilution_impact_pct);
     let post_call_exercised_bond_price =
@@ -160,16 +163,15 @@ pub fn evaluate_cb_redemption_announcement_cliff(
 
     let tau_protect =
         (spec.non_call_commitment_months as f64 / 12.0).min(spec.remaining_maturity_years);
-    let call_per_share = ql_vol::black_scholes_price(
-        spec.spot_price,
-        spec.conversion_price,
+    let non_call_protection_option_value_100 = ql_vol::black_scholes_price(
+        pre_announcement_parity,
+        100.,
         spec.stock_volatility,
         tau_protect,
         spec.risk_free_rate,
         spec.dividend_yield,
         true,
     );
-    let non_call_protection_option_value_100 = (100.0 / spec.conversion_price) * call_per_share;
     let post_waiver_fair_bond_price = pre_announcement_parity
         .max(spec.pure_bond_floor_100 + non_call_protection_option_value_100);
     let call_waived_return_pct =
@@ -257,8 +259,7 @@ impl CbSoftCallCounterInterruptionGameSpec {
         forced_call_notice_compressed_premium_ratio: f64,
         counter_interruption_preserved_premium_ratio: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let annual_vol = ctx
             .market
             .equity_surface
@@ -307,6 +308,8 @@ pub struct CbSoftCallCounterInterruptionGameReport {
 
 /// Quantify the probability of completing a 15/30-style soft-call window and
 /// the value preserved when holders interrupt the count before notice.
+/// The remaining daily indicators are independent draws with the same
+/// one-day probability implied by today's spot.
 pub fn evaluate_cb_soft_call_counter_interruption_and_window_game(
     spec: &CbSoftCallCounterInterruptionGameSpec,
 ) -> Result<CbSoftCallCounterInterruptionGameReport, crate::errors::CcbError> {
@@ -340,7 +343,7 @@ pub fn evaluate_cb_soft_call_counter_interruption_and_window_game(
     }
 
     let trigger_stock_price = spec.conversion_price * spec.soft_call_trigger_ratio;
-    let conversion_parity_100 = 100.0 * spec.current_stock_price / spec.conversion_price;
+    let conversion_parity_100 = mul_ratio(100.0, spec.current_stock_price, spec.conversion_price);
     let remaining_needed_qualifying_days =
         spec.required_qualifying_days - spec.accumulated_qualifying_days;
     let remaining_window_days = spec.rolling_window_days - spec.elapsed_window_days;
@@ -348,46 +351,60 @@ pub fn evaluate_cb_soft_call_counter_interruption_and_window_game(
         remaining_window_days.saturating_sub(remaining_needed_qualifying_days);
     let is_knife_edge_must_qualify_every_remaining_day =
         remaining_window_days == remaining_needed_qualifying_days;
-    let stock_buffer_over_trigger_ratio = spec.current_stock_price / trigger_stock_price - 1.0;
-    let single_day_qualify_z = ((spec.current_stock_price / trigger_stock_price).ln()
+    let stock_buffer_over_trigger_ratio =
+        (spec.current_stock_price - trigger_stock_price) / trigger_stock_price;
+    let single_day_qualify_z = (log_ratio(spec.current_stock_price, trigger_stock_price)
         - 0.5 * spec.daily_stock_log_volatility * spec.daily_stock_log_volatility)
         / spec.daily_stock_log_volatility;
-    let single_day_qualify_probability =
-        ql_math::distributions::norm_cdf(single_day_qualify_z).clamp(0.0, 1.0);
-    let single_day_interruption_probability =
-        (1.0 - single_day_qualify_probability).clamp(0.0, 1.0);
+    let single_day_qualify_probability = ql_math::norm_cdf(single_day_qualify_z);
+    let single_day_interruption_probability = ql_math::norm_cdf(-single_day_qualify_z);
 
-    let window_call_trigger_completion_probability =
+    // P(X >= k) = I_p(k, n-k+1). Evaluate from the rarer daily event so
+    // neither the input nor the small window tail is lost to subtraction.
+    let (window_call_trigger_completion_probability, window_counter_interruption_probability) =
         if remaining_window_days < remaining_needed_qualifying_days {
-            0.0
+            (0., 1.)
         } else {
-            let n = remaining_window_days;
-            let k = remaining_needed_qualifying_days;
-            let p = single_day_qualify_probability;
-            let q = 1.0 - p;
-            let mut tail = 0.0;
-            for successes in k..=n {
-                let mut coefficient = 1.0;
-                for factor in 1..=successes {
-                    coefficient *= (n - successes + factor) as f64 / factor as f64;
-                }
-                tail += coefficient * p.powi(successes as i32) * q.powi((n - successes) as i32);
+            let k = remaining_needed_qualifying_days as f64;
+            let misses = (max_allowable_miss_days_in_current_window + 1) as f64;
+            if single_day_qualify_z > 0. {
+                ql_math::try_incomplete_beta_tails_f64(
+                    misses,
+                    k,
+                    single_day_interruption_probability,
+                )
+                .map(|(miss, success)| (success, miss))
+            } else {
+                ql_math::try_incomplete_beta_tails_f64(k, misses, single_day_qualify_probability)
             }
-            tail.clamp(0.0, 1.0)
+            .map_err(|_| {
+                crate::errors::CcbError::InvalidMarketData(
+                    "soft-call completion probability could not be calculated".into(),
+                )
+            })?
         };
-    let window_counter_interruption_probability =
-        (1.0 - window_call_trigger_completion_probability).clamp(0.0, 1.0);
     let forced_call_post_notice_cb_price_100 =
         conversion_parity_100 * (1.0 + spec.forced_call_notice_compressed_premium_ratio);
     let interrupted_counter_cb_price_100 =
         conversion_parity_100 * (1.0 + spec.counter_interruption_preserved_premium_ratio);
-    let premium_preservation_spread_100 =
-        interrupted_counter_cb_price_100 - forced_call_post_notice_cb_price_100;
-    let probability_weighted_expected_cb_price_100 = window_call_trigger_completion_probability
-        * forced_call_post_notice_cb_price_100
-        + window_counter_interruption_probability * interrupted_counter_cb_price_100;
+    let premium_preservation_spread_100 = conversion_parity_100
+        * (spec.counter_interruption_preserved_premium_ratio
+            - spec.forced_call_notice_compressed_premium_ratio);
+    let (base, adjustment) =
+        if window_call_trigger_completion_probability >= window_counter_interruption_probability {
+            (
+                forced_call_post_notice_cb_price_100,
+                window_counter_interruption_probability * premium_preservation_spread_100,
+            )
+        } else {
+            (
+                interrupted_counter_cb_price_100,
+                -window_call_trigger_completion_probability * premium_preservation_spread_100,
+            )
+        };
+    let probability_weighted_expected_cb_price_100 = base + adjustment;
     let expected_mark_to_market_return_ratio =
-        probability_weighted_expected_cb_price_100 / spec.current_cb_market_price_100 - 1.0;
+        (base - spec.current_cb_market_price_100 + adjustment) / spec.current_cb_market_price_100;
     let report = CbSoftCallCounterInterruptionGameReport {
         trigger_stock_price,
         conversion_parity_100,
@@ -451,7 +468,7 @@ impl CbRedemptionNoticeCliffSpec {
         stock_impact_drop_from_forced_conversion_selling_ratio: f64,
         unconverted_retail_forfeiture_fraction: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let outstanding_cb_par_at_notice_million_yuan = ctx
             .contract
             .state
@@ -521,7 +538,7 @@ pub fn evaluate_cb_redemption_notice_premium_collapse_and_forfeiture_cliff(
     }
 
     let pre_notice_conversion_parity_100 =
-        100.0 * spec.pre_notice_stock_price / spec.conversion_price;
+        mul_ratio(100., spec.pre_notice_stock_price, spec.conversion_price);
     let pre_notice_conversion_premium_ratio = (spec.pre_notice_cb_market_price
         - pre_notice_conversion_parity_100)
         / pre_notice_conversion_parity_100;
@@ -529,8 +546,11 @@ pub fn evaluate_cb_redemption_notice_premium_collapse_and_forfeiture_cliff(
         (spec.pre_notice_cb_market_price - pre_notice_conversion_parity_100).max(0.0);
     let post_notice_equilibrium_stock_price = spec.pre_notice_stock_price
         * (1.0 - spec.stock_impact_drop_from_forced_conversion_selling_ratio);
-    let post_notice_equilibrium_parity_100 =
-        100.0 * post_notice_equilibrium_stock_price / spec.conversion_price;
+    let post_notice_equilibrium_parity_100 = mul_ratio(
+        100.,
+        post_notice_equilibrium_stock_price,
+        spec.conversion_price,
+    );
     let post_notice_equilibrium_cb_price = (post_notice_equilibrium_parity_100
         * (1.0 - spec.expected_conversion_arbitrage_discount_ratio))
         .max(spec.redemption_call_price_per_100_par);
@@ -598,7 +618,7 @@ impl CbNonRedemptionCommitmentWindowSpec {
         minimum_recount_days_after_expiry: usize,
         risk_free_rate_annual: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         Ok(Self {
             market_cb_price_yuan: bridge.effective_dirty_price_per_100.clamp(110.0, 400.0),
             stock_price_yuan: ctx.market.spot.clamp(1.0, 1_000.0),
@@ -664,17 +684,16 @@ pub fn evaluate_cb_non_redemption_commitment_window_and_recount_game(
     let effective_protected_trading_days =
         spec.remaining_commitment_trading_days + spec.minimum_recount_days_after_expiry;
     let effective_protected_years = effective_protected_trading_days as f64 / 242.0;
-    let vt = (spec.annualized_stock_volatility * effective_protected_years.sqrt()).max(1e-12);
-    let r = spec.risk_free_rate_annual;
-    let t = effective_protected_years;
-    let d1 = (log_price_ratio(conversion_value_yuan, spec.pure_bond_floor_yuan)
-        + (r + 0.5 * spec.annualized_stock_volatility.powi(2)) * t)
-        / vt;
-    let d2 = d1 - vt;
-    let protected_window_embedded_put_value_yuan =
-        (spec.pure_bond_floor_yuan * (-r * t).exp() * ql_math::norm_cdf(-d2)
-            - conversion_value_yuan * ql_math::norm_cdf(-d1))
-        .max(0.0);
+    let protected_window_embedded_put_value_yuan = ql_vol::black_scholes_price(
+        conversion_value_yuan,
+        spec.pure_bond_floor_yuan,
+        spec.annualized_stock_volatility,
+        effective_protected_years,
+        spec.risk_free_rate_annual,
+        0.,
+        false,
+    )
+    .max(0.);
     let theoretical_protected_cb_fair_value_yuan =
         conversion_value_yuan + protected_window_embedded_put_value_yuan;
     let commitment_expiry_premium_compression_risk_yuan =
@@ -728,8 +747,7 @@ impl CbMultiCycleNonCallRecountSpec {
         controlling_shareholder_remaining_holding_ratio: f64,
         next_commitment_duration_trading_days: usize,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let remaining_maturity_trading_days =
             ((bridge.remaining_maturity_years * 242.0).round() as usize).clamp(20, 1_500);
         let annualized_time_value_theta_per_100 = (bridge.engine_equity_option_value_per_100
@@ -785,7 +803,9 @@ fn cb_multi_cycle_non_call_recount_inputs_valid(spec: &CbMultiCycleNonCallRecoun
         && spec.annualized_time_value_theta_per_100 <= 35.0
 }
 
-/// Evaluate the post-expiry recount and sequential board commitment chain.
+/// Use the statutory minimum for guaranteed protection and k/p as the
+/// expected recount proxy. The renewal and expiry scenarios each end at
+/// maturity. The time-value proxy uses their weighted life on a 242-day year.
 pub fn evaluate_cb_multi_cycle_non_call_recount_and_chaining(
     spec: &CbMultiCycleNonCallRecountSpec,
 ) -> Result<CbMultiCycleNonCallRecountReport, crate::errors::CcbError> {
@@ -799,19 +819,20 @@ pub fn evaluate_cb_multi_cycle_non_call_recount_and_chaining(
         as f64
         / spec.expected_daily_trigger_qualification_prob;
     let remaining_maturity = spec.remaining_maturity_trading_days as f64;
-    let single_cycle_guaranteed_protection_days = (spec.current_commitment_remaining_trading_days
-        as f64
-        + expected_recount_accumulation_trading_days)
-        .min(remaining_maturity);
+    let commitment = spec.current_commitment_remaining_trading_days as f64;
+    let single_cycle_guaranteed_protection_days =
+        (commitment + spec.statutory_post_expiry_recount_min_days as f64).min(remaining_maturity);
+    let first_decision =
+        (commitment + expected_recount_accumulation_trading_days).min(remaining_maturity);
     let unspent_project_incentive = 1.0 - spec.fundraising_project_completion_ratio;
     let renewal_commitment_probability = (0.55 * unspent_project_incentive
         + 0.45 * spec.controlling_shareholder_remaining_holding_ratio)
         .clamp(0.0, 0.95);
-    let expected_multi_cycle_protection_trading_days = (single_cycle_guaranteed_protection_days
-        + renewal_commitment_probability
-            * (spec.next_commitment_duration_trading_days as f64
-                + expected_recount_accumulation_trading_days))
-        .min(remaining_maturity);
+    let renewal_extension = (spec.next_commitment_duration_trading_days as f64
+        + expected_recount_accumulation_trading_days)
+        .min(remaining_maturity - first_decision);
+    let expected_multi_cycle_protection_trading_days =
+        first_decision + renewal_commitment_probability * renewal_extension;
     let effective_protected_life_years = expected_multi_cycle_protection_trading_days / 242.0;
     let preserved_option_time_value_per_100 =
         spec.annualized_time_value_theta_per_100 * -(-effective_protected_life_years).exp_m1();
@@ -868,8 +889,7 @@ impl CbCallConversionSupplyFloodSpec {
         stock_price_impact_elasticity: f64,
         round_trip_arb_friction_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             remaining_unconverted_cb_par_million_yuan,
             conversion_price_yuan: ctx
@@ -947,28 +967,38 @@ pub fn evaluate_cb_call_conversion_supply_flood(
         ));
     }
     let window_days = spec.remaining_conversion_window_days as f64;
-    let total_new_shares_to_be_issued_million =
-        spec.remaining_unconverted_cb_par_million_yuan / spec.conversion_price_yuan;
-    let float_dilution_expansion_pct = total_new_shares_to_be_issued_million
-        * spec.current_stock_price_yuan
-        / spec.stock_free_float_market_cap_million_yuan;
-    let daily_converted_equity_selling_flow_million_yuan = total_new_shares_to_be_issued_million
-        * spec.current_stock_price_yuan
-        * spec.converted_share_immediate_sell_fraction
-        / window_days;
-    let daily_selling_to_stock_adv_ratio = daily_converted_equity_selling_flow_million_yuan
-        / spec.stock_average_daily_turnover_million_yuan;
+    let price = spec.current_cb_dirty_price_per_100;
+    let strike = spec.conversion_price_yuan;
+    let stock = spec.current_stock_price_yuan;
+    let shares = ScaledJetCoeff::from_f64(spec.remaining_unconverted_cb_par_million_yuan) / strike;
+    let total_new_shares_to_be_issued_million = shares.to_f64();
+    let value = shares * stock;
+    let float_dilution_expansion_pct =
+        (value / spec.stock_free_float_market_cap_million_yuan).to_f64();
+    let daily_flow = value * spec.converted_share_immediate_sell_fraction / window_days;
+    let daily_converted_equity_selling_flow_million_yuan = daily_flow.to_f64();
+    let daily_selling_to_stock_adv_ratio =
+        (daily_flow / spec.stock_average_daily_turnover_million_yuan).to_f64();
     let cumulative_window_stock_price_pressure_pct = -((spec.stock_price_impact_elasticity
         * window_days.sqrt()
         * daily_selling_to_stock_adv_ratio)
         .min(0.35));
-    let current_conversion_parity_per_100 =
-        100.0 / spec.conversion_price_yuan * spec.current_stock_price_yuan;
-    let negative_premium_discount_spread_per_100 =
-        (current_conversion_parity_per_100 - spec.current_cb_dirty_price_per_100).max(0.0);
-    let net_t1_inventory_conversion_arb_yield_bps =
-        negative_premium_discount_spread_per_100 / spec.current_cb_dirty_price_per_100 * 10_000.0
-            - spec.round_trip_arb_friction_bps;
+    let current_conversion_parity_per_100 = mul_ratio(100., stock, strike);
+    // Compare the quoted stock proceeds and acquisition cost before
+    // rounding parity or converting the edge to basis points.
+    let discount = cash_products([[100., stock], [-price, strike]]);
+    let negative_premium_discount_spread_per_100 = discount.max(0.) / strike;
+    let fee = spec.round_trip_arb_friction_bps;
+    let net_t1_inventory_conversion_arb_yield_bps = if discount > 0. {
+        let net = cash_products([
+            [1e6, stock, 1.],
+            [-1e4, price, strike],
+            [-fee, price, strike],
+        ]);
+        (ScaledJetCoeff::from_f64(net) / price / strike).to_f64()
+    } else {
+        -fee
+    };
     let report = CbCallConversionSupplyFloodReport {
         total_new_shares_to_be_issued_million,
         float_dilution_expansion_pct,
@@ -1024,19 +1054,11 @@ impl CbDay15BoardCallBinaryGameSpec {
         monthly_option_theta_rebound_per_100: f64,
         max_overnight_gap_loss_tolerance_per_100: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
-        let calls = &ctx.contract.spec.spec.issuer_calls;
-        let call_redemption_price_per_100 = calls
-            .iter()
-            .find(|call| {
-                ctx.contract.valuation_date >= call.start_date
-                    && ctx.contract.valuation_date <= call.end_date
-            })
-            .or_else(|| calls.first())
-            .map_or(100.0, |call| {
-                (call.price * 100.0 / ctx.contract.spec.spec.face_per_unit).clamp(100.0, 115.0)
-            });
+        let bridge = validated_bridge(ctx)?;
+        let (call, _) = reported_call(ctx.contract)?;
+        let call_redemption_price_per_100 = call.map_or(100.0, |call| {
+            (call.price * 100.0 / ctx.contract.spec.spec.face_per_unit).clamp(100.0, 115.0)
+        });
         let spec = Self {
             current_cb_dirty_price_per_100: bridge.effective_dirty_price_per_100,
             current_parity_per_100: bridge.parity_per_100,
@@ -1199,8 +1221,7 @@ impl CbPreConditionCallCountResetAndBoardWaiverExpiryCycleSpec {
         daily_time_value_theta_cny: f64,
         call_exercise_probability_at_decision: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             current_cb_price: bridge.effective_dirty_price_per_100,
             current_parity_value: bridge.parity_per_100,
@@ -1237,6 +1258,8 @@ pub struct CbPreConditionCallCountResetAndBoardWaiverExpiryCycleReport {
 
 /// Reset historical qualifying days during a waiver and apply the supplied
 /// warning lead, expected waiting time, theta uplift and premium compression.
+/// The supplied commitment duration enters the expected decision time even
+/// when the waiver is inactive. Only an active waiver clears prior counts.
 pub fn evaluate_cb_pre_condition_call_count_reset_and_board_waiver_expiry_cycle(
     spec: &CbPreConditionCallCountResetAndBoardWaiverExpiryCycleSpec,
 ) -> Result<CbPreConditionCallCountResetAndBoardWaiverExpiryCycleReport, crate::errors::CcbError> {

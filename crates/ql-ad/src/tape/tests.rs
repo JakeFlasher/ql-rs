@@ -185,7 +185,7 @@ fn rational_big_checkpoint_survives_split_propagation_clone_and_clear() {
 
 #[test]
 fn rational_slab_snapshots_pack_copy_and_reclaim_big_denominators() {
-    static STORAGE: Mutex<LimbSlab> = Mutex::new(LimbSlab::new([(0.0, 0); LIMB_BLOCK_CAP]));
+    static STORAGE: Mutex<LimbSlab> = Mutex::new(LimbSlab::new());
     let mut storage = STORAGE.lock().unwrap();
     let ballast = (0..MAX_LIMB_BLOCKS)
         .map(|_| storage.allocate([(0.0, 0); LIMB_BLOCK_CAP]))
@@ -209,7 +209,7 @@ fn rational_slab_snapshots_pack_copy_and_reclaim_big_denominators() {
         assert_eq!(restored.raw_parts(), wide.raw_parts());
         assert_eq!(restored.denom_parts(), wide.denom_parts());
         storage.free_chain(copy.head);
-        assert_eq!(storage.overflow.capacity(), 0);
+        assert_eq!(storage.overflow_capacity(), 0);
     }
     for id in ballast {
         storage.free(id);
@@ -598,7 +598,7 @@ fn checkpoint_quarantine_tickets_distinguish_recycled_same_id_clones() {
                 table.release(id);
             }
             assert_eq!(table.slots.used_inline, 0);
-            assert_eq!(table.slots.overflow.capacity(), 0);
+            assert_eq!(table.slots.overflow_capacity(), 0);
         }
     }
 }
@@ -658,7 +658,7 @@ fn metadata_quarantine_tickets_distinguish_recycled_same_id_clones() {
                 table.release(id);
             }
             assert_eq!(table.slots.used_inline, 0);
-            assert_eq!(table.slots.overflow.capacity(), 0);
+            assert_eq!(table.slots.overflow_capacity(), 0);
         }
     }
 }
@@ -744,6 +744,7 @@ fn recycling_an_address_clears_checkpoints_without_a_branch_slot() {
     let mut tape = ArenaTape::new();
     tape.input(0.0);
     let address = tape.ops.as_ptr() as usize;
+    metadata().recycle_address(tape.tape_id, address);
     assert!(metadata().find(address).is_none());
     checkpoints().save(
         tape.tape_id,
@@ -756,6 +757,7 @@ fn recycling_an_address_clears_checkpoints_without_a_branch_slot() {
     assert!(checkpoints().find(address).is_some());
     metadata().recycle_address(tape.tape_id, address);
     assert!(checkpoints().find(address).is_none());
+    tape.clear();
 }
 
 #[test]
@@ -920,7 +922,7 @@ fn reused_allocations_release_foreign_checkpoint_owners() {
     for owner in owners {
         checkpoints.clear_id(owner);
     }
-    assert_eq!(checkpoints.slots.overflow.capacity(), 0);
+    assert_eq!(checkpoints.slots.overflow_capacity(), 0);
     // Expire a ticket whose overflow slot no longer exists.
     for _ in 0..CP_QUARANTINE_CAP {
         let owner = fresh_tape_id();
@@ -1008,7 +1010,7 @@ fn foreign_reuse_and_clear_release_detached_metadata_without_clearing_live_clone
     for id in ids {
         metadata.release(id);
     }
-    assert_eq!(metadata.slots.overflow.capacity(), 0);
+    assert_eq!(metadata.slots.overflow_capacity(), 0);
     for _ in 0..QUARANTINE_CAP {
         let id = metadata.create(fresh_tape_id(), address, false);
         metadata.detach_foreign(id);
@@ -1093,8 +1095,8 @@ fn first_order_jets_contract_in_first_seen_order_without_hessian_storage() {
 
 #[test]
 fn two_tier_slab_reuses_inline_and_releases_the_last_overflow_allocation() {
-    let mut slab = TwoTierSlab::<u32, 2>::new(0);
-    assert_eq!(slab.overflow.capacity(), 0);
+    let mut slab = TwoTierSlab::<u32, 2>::new();
+    assert_eq!(slab.overflow_capacity(), 0);
     let ids = [
         slab.allocate(10),
         slab.allocate(20),
@@ -1113,13 +1115,21 @@ fn two_tier_slab_reuses_inline_and_releases_the_last_overflow_allocation() {
         (
             slab.used_overflow,
             slab.free_overflow,
-            slab.overflow.capacity()
+            slab.overflow_capacity()
         ),
         (0, 0, 0)
     );
     slab.free(1);
     slab.free(2);
     assert_eq!(slab.used_inline, 0);
+
+    // Refill in free-list order and recreate overflow after its last release.
+    assert_eq!(
+        [slab.allocate(70), slab.allocate(80), slab.allocate(90)],
+        [2, 1, 3]
+    );
+    assert_eq!([*slab.get(1), *slab.get(2), *slab.get(3)], [80, 70, 90]);
+    assert_eq!([slab.next(1), slab.next(2), slab.next(3)], [0; 3]);
 }
 
 fn assert_jet<const N: usize>(actual: (f64, Vec<f64>, Vec<Vec<f64>>), expected: Dual2<N>) {
@@ -1266,10 +1276,11 @@ fn analytic_hessian_matches_dual2_for_all_real_operations() {
         let guard = TapeScope::guard_with_hessian_capacity(128);
         let vars = TapeScope::with_active(|t| [t.input(x0), t.input(y0)]);
         let outputs = cases(vars[0], vars[1]);
-        let tape = guard.stop().unwrap();
+        let mut tape = guard.stop().unwrap();
         for (out, expected) in outputs.iter().zip(expected) {
             assert_jet(tape.value_grad_and_hessian(out, &vars), expected);
         }
+        tape.clear();
     }
 
     fn close(actual: f64, expected: f64) {
@@ -1480,7 +1491,7 @@ fn analytic_hessian_preserves_zero_jets_and_ignores_dead_singular_operations() {
     for p in [0.0, 1.0, 2.0, 3.0] {
         cases.push((x.powf(p), zero.powf(p)));
     }
-    let tape = guard.stop().unwrap();
+    let mut tape = guard.stop().unwrap();
     for (out, expected) in cases {
         assert_jet(tape.value_grad_and_hessian(&out, &[x, y]), expected);
     }
@@ -1493,6 +1504,7 @@ fn analytic_hessian_preserves_zero_jets_and_ignores_dead_singular_operations() {
         tape.value_grad_and_hessian(&y, &[y, constant, x]),
         Dual2::<3>::variable(0.7, 0),
     );
+    tape.clear();
 }
 
 #[test]
@@ -1533,6 +1545,7 @@ fn manual_hessian_recording_and_rewind_match_dual2() {
             std::panic::catch_unwind(|| { tape.value_grad_and_hessian(&out, &[x, y]) }).is_err()
         );
     }
+    tape.clear();
 }
 
 #[test]
@@ -1552,6 +1565,7 @@ fn hessian_queries_reject_missing_recording_and_foreign_variables() {
     let x = tape.input(0.7);
     assert!(std::panic::catch_unwind(|| { tape.value_grad_and_hessian(&foreign, &[x]) }).is_err());
     assert!(std::panic::catch_unwind(|| { tape.value_grad_and_hessian(&x, &[foreign]) }).is_err());
+    tape.clear();
 }
 
 #[test]

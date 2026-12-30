@@ -1,5 +1,6 @@
-use ql_ad::Real;
-use ql_math::ou_moments::decay_ratio;
+use crate::{CmsSpreadError, CmsSpreadIntegration, CmsSpreadLaw, CmsSpreadModel};
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
+use ql_math::ou_moments::{decay_ratio, exponential_b};
 use ql_vol::bachelier_price;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -25,32 +26,12 @@ pub struct CmsSpreadSpec<T: Real> {
     pub swap_tenor2: f64,
 }
 
+/// The spread is `gearing1 * S1 - gearing2 * S2 + spread`. Relative vols
+/// apply to the shifted rates. Lognormal option methods return NaN on an
+/// invalid joint law, unsupported boundary risk or failed integration.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct LognormalCmsSpreadPricer;
 impl LognormalCmsSpreadPricer {
-    /// Exact $\int_0^1 \xi^k e^{-x \xi}\,d\xi$ for $k = 1..=4$, smooth across $x = 0$.
-    fn exp_moments_1_to_4<T: Real>(x: T) -> [T; 4] {
-        if x.val().abs() < 1.0 {
-            let mut out = [T::zero(); 4];
-            let mut term = T::one();
-            for n in 0..=18 {
-                for (k_idx, slot) in out.iter_mut().enumerate() {
-                    *slot += term / ((n + k_idx + 2) as f64);
-                }
-                term *= -x / ((n + 1) as f64);
-            }
-            out
-        } else {
-            let ex = (-x).exp();
-            let m0 = (T::one() - ex) / x;
-            let m1 = (m0 - ex) / x;
-            let m2 = (m1 * 2.0 - ex) / x;
-            let m3 = (m2 * 3.0 - ex) / x;
-            let m4 = (m3 * 4.0 - ex) / x;
-            [m1, m2, m3, m4]
-        }
-    }
-
     /// Linear-TSR CMS convexity & payment-timing coefficient
     /// $g'(S)/g(S) = P'(T_f, T_p)/P(T_f, T_p) - A'(S)/A(S)$ under flat swap yield $S$
     /// and Hull–White mean reversion $a$. Reduces to $-A'(S)/A(S) - \Delta t$ as $a \to 0$
@@ -62,58 +43,80 @@ impl LognormalCmsSpreadPricer {
         let u = T::from_f64(tenor);
         let x = swap_rate * u;
         let y = a * u;
-        let annuity = u * decay_ratio(x);
-        let g_u = u * decay_ratio(y);
-        let elapsed = dt.max_val(T::zero());
-        let g_dt = elapsed * decay_ratio(a * elapsed);
-        let integral = if y.val().abs() < 1e-3 {
-            let [m1, m2, m3, m4] = Self::exp_moments_1_to_4(x);
-            u * u * (m1 - y * (m2 * 0.5 - y * (m3 / 6.0 - y * (m4 / 24.0))))
+        // Integration by parts gives A * S * g_bar + exp(-x) * B(a,U)
+        // = U * decay_ratio(x+y). Use the shared OU integral at a = 0.
+        let rate = decay_ratio(x);
+        let joint = decay_ratio(x + y);
+        if y.val() > 0.5 {
+            // Keep the remaining -1/a when both loadings saturate at 1/a.
+            ((-a * dt).exp() * rate / joint - 1.) / a
         } else {
-            u * u * (decay_ratio(x) - decay_ratio(x + y)) / y
-        };
-        let g_bar = integral / annuity;
-        let denom = g_bar + (-x).exp() * (g_u - g_bar);
-        annuity * (g_bar - g_dt) / denom
+            (u * exponential_b(x, y, 1.) - dt * decay_ratio(a * dt) * rate) / joint
+        }
     }
 
-    fn adjusted_rates<T: Real>(s: &CmsSpreadSpec<T>) -> (T, T) {
+    fn law<T: Real>(s: &CmsSpreadSpec<T>) -> CmsSpreadLaw<T> {
         let tf = s.fixing_time.max_val(T::zero());
         let dt = (s.payment_time - s.fixing_time).max_val(T::zero());
-        let c1 = Self::convexity_factor(s.mean_reversion, s.swap_tenor1, s.swap_rate1, dt);
-        let c2 = Self::convexity_factor(s.mean_reversion, s.swap_tenor2, s.swap_rate2, dt);
-        let z1 = s.swap_rate1 + s.shift1;
-        let z2 = s.swap_rate2 + s.shift2;
-        (
-            s.swap_rate1 + z1 * z1 * s.vol1 * s.vol1 * tf * c1,
-            s.swap_rate2 + z2 * z2 * s.vol2 * s.vol2 * tf * c2,
-        )
+        let adjusted = |tenor, rate: T, shift, vol| {
+            let c = Self::convexity_factor(s.mean_reversion, tenor, rate, dt);
+            let z = rate + shift;
+            rate + T::sum_products(&[(ScaledJetCoeff::from_f64(1.), [z, z, vol, vol, tf, c])])
+        };
+        let means = [
+            adjusted(s.swap_tenor1, s.swap_rate1, s.shift1, s.vol1),
+            adjusted(s.swap_tenor2, s.swap_rate2, s.shift2, s.vol2),
+        ];
+        let shifts = [s.shift1, s.shift2];
+        // Absorb the active expiry in the widths as the shared clock is f64.
+        let root = if tf.val() == 0. { T::zero() } else { tf.sqrt() };
+        let mut annual_vols = [s.vol1 * root, s.vol2 * root];
+        for i in 0..2 {
+            let z = means[i] + shifts[i];
+            if z.val() == 0. && !z.has_nonzero_derivative_lanes() {
+                annual_vols[i] = T::zero();
+            }
+        }
+        CmsSpreadLaw {
+            means,
+            annual_vols,
+            weights: [s.gearing1, -s.gearing2],
+            spread: s.spread,
+            expiry: 1.,
+            correlation: s.rho,
+            model: CmsSpreadModel::ShiftedLognormal { shifts },
+        }
     }
 
-    fn forward<T: Real>(s: &CmsSpreadSpec<T>) -> T {
-        let (m1, m2) = Self::adjusted_rates(s);
-        s.gearing1 * m1 - s.gearing2 * m2 + s.spread
+    fn pv<T: Real>(s: &CmsSpreadSpec<T>, rate: T) -> T {
+        T::sum_products(&[(
+            ScaledJetCoeff::from_f64(1.),
+            [s.discount_df, s.accrual_factor, rate],
+        )])
     }
 
-    /// First-order Bachelier-equivalent normal standard deviation of the spread
-    /// $g_1 S_1 - g_2 S_2 + b$, scaling the relative shifted-lognormal vols
-    /// `vol1`, `vol2` by the adjusted shifted forwards $(m_i + \text{shift}_i)_+$.
-    fn normal_vol<T: Real>(s: &CmsSpreadSpec<T>) -> T {
-        let t = s.fixing_time.max_val(T::zero());
-        let (m1, m2) = Self::adjusted_rates(s);
-        let sig1 = (m1 + s.shift1).max_val(T::zero()) * s.vol1;
-        let sig2 = (m2 + s.shift2).max_val(T::zero()) * s.vol2;
-        let rho = s.rho.max_val(T::from_f64(-1.0)).min_val(T::from_f64(1.0));
-        (s.gearing1 * s.gearing1 * sig1 * sig1 + s.gearing2 * s.gearing2 * sig2 * sig2
-            - s.gearing1 * s.gearing2 * rho * sig1 * sig2 * 2.0)
-            .max_val(T::zero())
-            .sqrt()
-            * t.sqrt()
+    fn option_pv<T: Real>(s: &CmsSpreadSpec<T>, strike: T, call: bool, floor: Option<T>) -> T {
+        TapeScope::rollback_on_err(|| {
+            let law = Self::law(s);
+            let option = |strike, call| {
+                law.price(strike, call, false, CmsSpreadIntegration::default())
+                    .map(|p| p.option_rate)
+            };
+            let mut rate = option(strike, call)?;
+            if let Some(k) = floor {
+                rate -= option(k, false)?;
+            }
+            let pv = Self::pv(s, rate);
+            pv.all_lanes_finite()
+                .then_some(pv)
+                .ok_or(CmsSpreadError::Numerical)
+        })
+        .unwrap_or_else(|_| T::from_f64(f64::NAN))
     }
 
     pub fn coupon_rate_and_pv<T: Real>(s: &CmsSpreadSpec<T>) -> (T, T) {
-        let x = Self::forward(s);
-        (x, s.discount_df * s.accrual_factor * x)
+        let x = Self::law(s).mean();
+        (x, Self::pv(s, x))
     }
 
     pub fn caplet_pv<T: Real>(s: &CmsSpreadSpec<T>, strike: T) -> T {
@@ -121,109 +124,37 @@ impl LognormalCmsSpreadPricer {
     }
 
     pub fn floorlet_pv<T: Real>(s: &CmsSpreadSpec<T>, strike: T) -> T {
-        // Put-call parity is exact for the same shifted-lognormal law and
-        // avoids introducing a second, independently approximated quadrature.
-        Self::caplet_pv(s, strike) - s.discount_df * s.accrual_factor * (Self::forward(s) - strike)
+        Self::option_pv(s, strike, false, None)
     }
 
     pub fn collar_pv<T: Real>(s: &CmsSpreadSpec<T>, cap_strike: T, floor_strike: T) -> T {
-        Self::caplet_pv(s, cap_strike) - Self::floorlet_pv(s, floor_strike)
+        Self::option_pv(s, cap_strike, true, Some(floor_strike))
     }
 
+    /// The normal approximation uses shifted, convexity-adjusted forwards.
     pub fn bachelier_spread_option_pv<T: Real>(s: &CmsSpreadSpec<T>, strike: T, is_cap: bool) -> T {
-        s.discount_df
-            * s.accrual_factor
-            * bachelier_price(
-                Self::forward(s),
-                strike,
-                Self::normal_vol(s),
-                T::one(),
-                T::one(),
-                is_cap,
-            )
+        let law = Self::law(s);
+        let width = |i: usize, shift: T| {
+            let z = (law.means[i] + shift).max_val(T::zero());
+            T::sum_products(&[(
+                ScaledJetCoeff::from_f64(1.),
+                [law.weights[i], z, law.annual_vols[i]],
+            )])
+        };
+        let rho = s.rho.max_val(-T::one()).min_val(T::one());
+        let sd =
+            ql_math::correlated_difference_std_dev(width(0, s.shift1), -width(1, s.shift2), rho);
+        bachelier_price(
+            law.mean(),
+            strike,
+            sd,
+            T::one(),
+            s.discount_df * s.accrual_factor,
+            is_cap,
+        )
     }
 
     pub fn lognormal_caplet_pv<T: Real>(s: &CmsSpreadSpec<T>, strike: T) -> T {
-        // Brigo--Mercurio conditional shifted-lognormal quadrature.  The
-        // 8-point Gauss--Hermite rule is used symmetrically; this keeps all
-        // arithmetic generic in T for exact AD Greeks.
-        const X: [f64; 8] = [
-            -2.930_637_420_257_244,
-            -1.981_656_756_695_843,
-            -1.157_193_712_446_78,
-            -0.381_186_990_207_322_1,
-            0.381_186_990_207_322_1,
-            1.157_193_712_446_78,
-            1.981_656_756_695_843,
-            2.930_637_420_257_244,
-        ];
-        const W: [f64; 8] = [
-            0.000_199_604_072_211_367_6,
-            0.017_077_983_007_413_48,
-            0.207_802_325_814_891_9,
-            0.661_147_012_558_241_3,
-            0.661_147_012_558_241_3,
-            0.207_802_325_814_891_9,
-            0.017_077_983_007_413_48,
-            0.000_199_604_072_211_367_6,
-        ];
-        let tf = s.fixing_time.max_val(T::zero());
-        let sqt = tf.sqrt();
-        let (m1, m2) = Self::adjusted_rates(s);
-        let z1 = (m1 + s.shift1).max_val(T::from_f64(1e-12));
-        let z2 = (m2 + s.shift2).max_val(T::from_f64(1e-12));
-        let rho = s
-            .rho
-            .max_val(T::from_f64(-0.999_999))
-            .min_val(T::from_f64(0.999_999));
-        let one_minus_rho2 = (T::one() - rho * rho).max_val(T::zero());
-        let rt = one_minus_rho2.sqrt();
-        let vol2_sqt = s.vol2 * sqt;
-        let half_vol2_sq_tf = s.vol2 * s.vol2 * (tf * 0.5);
-        let rho_vol1_sqt = rho * s.vol1 * sqt;
-        let half_rho_vol1_sq_tf = rho * rho * s.vol1 * s.vol1 * (tf * 0.5);
-        let sigma_cond = s.vol1.abs() * rt * sqt;
-        let half_vol1_rt_sq_tf = s.vol1 * s.vol1 * one_minus_rho2 * (tf * 0.5);
-        let strike_base = strike - s.spread + s.gearing1 * s.shift1;
-        let sqrt2 = 2.0_f64.sqrt();
-        let sqrt_pi = std::f64::consts::PI.sqrt();
-        let mut value = T::zero();
-        for i in 0..X.len() {
-            let z = T::from_f64(X[i] * sqrt2);
-            // Condition on the second swap rate.  The remaining first-rate
-            // shock is integrated analytically as a shifted Black call (for
-            // gearing1 > 0) or shifted Black put (for gearing1 < 0).
-            let s2 = z2 * (vol2_sqt * z - half_vol2_sq_tf).exp() - s.shift2;
-            let y1_mean = z1 * (rho_vol1_sqt * z - half_rho_vol1_sq_tf).exp();
-            let keff = strike_base + s.gearing2 * s2;
-            let inner = if s.gearing1.val() > 0.0 {
-                let f1 = s.gearing1 * y1_mean;
-                if keff.val() <= 0.0 {
-                    f1 - keff
-                } else if sigma_cond.val() <= 1e-12 {
-                    (f1 - keff).max_val(T::zero())
-                } else {
-                    let d1 = ((f1 / keff).ln() + half_vol1_rt_sq_tf) / sigma_cond;
-                    let d2 = d1 - sigma_cond;
-                    f1 * d1.norm_cdf() - keff * d2.norm_cdf()
-                }
-            } else if s.gearing1.val() < 0.0 {
-                let p1 = (-s.gearing1) * y1_mean;
-                let k_put = -keff;
-                if k_put.val() <= 0.0 {
-                    T::zero()
-                } else if sigma_cond.val() <= 1e-12 {
-                    (k_put - p1).max_val(T::zero())
-                } else {
-                    let d1 = ((p1 / k_put).ln() + half_vol1_rt_sq_tf) / sigma_cond;
-                    let d2 = d1 - sigma_cond;
-                    k_put * (-d2).norm_cdf() - p1 * (-d1).norm_cdf()
-                }
-            } else {
-                (-keff).max_val(T::zero())
-            };
-            value += T::from_f64(W[i] / sqrt_pi) * inner.max_val(T::zero());
-        }
-        s.discount_df * s.accrual_factor * value
+        Self::option_pv(s, strike, true, None)
     }
 }

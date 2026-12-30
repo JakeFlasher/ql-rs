@@ -134,7 +134,9 @@ struct PledgeContext<'a> {
     maintenance: HistoryDfa,
     owner_count: usize,
     risk: &'a [EbRollingPledgeRiskParameter],
-    discontinuous: std::cell::Cell<[bool; 32]>,
+    // Directional routing can be discontinuous at a node that is never visited.
+    discontinuous: std::cell::Cell<[[bool; 2]; 32]>,
+    replay: std::cell::Cell<Option<(usize, bool)>>,
 }
 impl PledgeContext<'_> {
     fn eb(&self) -> &EbContext<'_> {
@@ -147,13 +149,11 @@ impl PledgeContext<'_> {
         }
     }
     fn factor(&self, date: Date) -> Result<f64, CbPricingError> {
+        let contract = self.eb().bond()?;
         let mut factor = 1.0;
-        for (_, actions) in delivery_passive_maps(
-            self.eb().contract,
-            self.eb().market,
-            self.eb().contract.valuation_date,
-            date,
-        )? {
+        for (_, actions) in
+            delivery_passive_maps(contract, self.eb().market, contract.valuation_date, date)?
+        {
             for action in actions {
                 factor *= pending_action_factor(
                     &action,
@@ -192,38 +192,6 @@ impl PledgeContext<'_> {
         };
         Some(threshold * principal / ((jc(1.0) - self.hair()) * shares))
     }
-    fn compare(&self, a: JumpJet, b: JumpJet, lane: Option<usize>) -> std::cmp::Ordering {
-        let primal = a.val.partial_cmp(&b.val).unwrap();
-        if primal != std::cmp::Ordering::Equal {
-            return primal;
-        }
-        let Some(j) = lane else {
-            return primal;
-        };
-        let d = a.d[j] - b.d[j];
-        if d != 0.0 {
-            self.eb().mark(a - b);
-        }
-        (if self.eb().left.get() { -d } else { d })
-            .partial_cmp(&0.0)
-            .unwrap()
-    }
-    fn qualifies(
-        &self,
-        s: JumpJet,
-        b: JumpJet,
-        direction: crate::contract::TriggerDirection,
-        lane: Option<usize>,
-    ) -> bool {
-        use crate::contract::TriggerDirection::*;
-        let c = self.compare(s, b, lane);
-        match direction {
-            AtLeast => c.is_ge(),
-            Greater => c.is_gt(),
-            AtMost => c.is_le(),
-            Less => c.is_lt(),
-        }
-    }
     #[allow(clippy::too_many_arguments)]
     fn route(
         &self,
@@ -233,58 +201,16 @@ impl PledgeContext<'_> {
         level: usize,
         state: usize,
         date: Date,
-        spot: JumpJet,
+        spot: [JumpJet; 2],
         strike: f64,
         principal: f64,
         factor: f64,
         notice: Option<&NoticeClaim>,
-        lane: Option<usize>,
+        side: Option<(usize, bool)>,
     ) -> Result<(usize, usize, bool), CbPricingError> {
-        let mut observed = history;
-        let session =
-            date != e.contract.valuation_date && e.contract.calendar.is_business_day(date)?;
-        if session {
-            for (owner, t) in e.legal.triggers.iter().enumerate() {
-                let old = history / t.stride % t.space.state_count;
-                let new = if t.waivers.iter().any(|(a, b)| date >= *a && date <= *b) {
-                    0
-                } else if date >= t.start && date <= t.end && t.protection.is_none_or(|p| date > p)
-                {
-                    t.quotient.as_ref().unwrap().observation(
-                        old,
-                        self.qualifies(
-                            spot,
-                            self.rolling.barrier(owner, t.space.rule, strike),
-                            t.space.rule.direction,
-                            lane,
-                        ),
-                        self.rolling.status(date),
-                        t.space.rule.missing_policy,
-                    )?
-                } else {
-                    old
-                };
-                observed = observed - old * t.stride + new * t.stride;
-            }
-        }
-        let mut next = mask;
-        if notice.is_none() || e.clauses.resets_during_notice {
-            for event in e.contract.events_on(date) {
-                if let EventKind::Reset {
-                    trigger: Some(rule),
-                    ..
-                } = &event.kind
-                    && e.active(observed, event, Some(rule), spot.val, strike)?
-                {
-                    let k = e
-                        .resets
-                        .iter()
-                        .position(|(_, id)| id == &event.source_id)
-                        .ok_or_else(|| invalid("rolling reset identity"))?;
-                    next |= 1 << k;
-                }
-            }
-        }
+        let mut observed = self
+            .rolling
+            .destination(e, mask, history, date, spot, strike, notice, side)?;
         let mut dest = level;
         if (state == 0 || state == 2)
             && principal > 0.0
@@ -296,7 +222,10 @@ impl PledgeContext<'_> {
                 principal,
                 false,
             ) {
-                Some(b) => self.qualifies(spot, b, self.terms.maintenance_rule.direction, lane),
+                Some(b) => {
+                    self.eb()
+                        .qualifies(spot, b, self.terms.maintenance_rule.direction, side)
+                }
                 None => true,
             };
             let mut new = self.maintenance.observation(
@@ -308,24 +237,24 @@ impl PledgeContext<'_> {
             if self.maintenance.active[new] {
                 let found = (level..self.terms.share_levels.len()).find(|g| {
                     self.maintenance_barrier(self.terms.share_levels[*g] * factor, principal, true)
-                        .is_some_and(|b| self.compare(spot, b, lane).is_ge())
+                        .is_some_and(|b| self.eb().compare_piece(spot, b, side).is_ge())
                 });
                 let Some(g) = found else {
-                    return Ok((next * e.legal.count + observed, level, true));
+                    return Ok((observed, level, true));
                 };
                 dest = g;
                 new = 0;
             }
             observed = observed - old * self.owner_count + new * self.owner_count;
         }
-        Ok((next * e.legal.count + observed, dest, false))
+        Ok((observed, dest, false))
     }
     fn liquidation(
         &self,
         spot: JumpJet,
         shares: f64,
         principal: f64,
-        lane: Option<usize>,
+        side: Option<(usize, bool)>,
     ) -> JumpJet {
         let EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery } =
             self.eb().model.live_default
@@ -336,7 +265,7 @@ impl PledgeContext<'_> {
             .eb()
             .seed(recovery, EbTwoNameRiskParameter::LiveCashRecovery);
         let collateral = (jc(1.0) - self.hair()) * shares * spot;
-        let capped = if self.compare(collateral, jc(principal), lane).is_lt() {
+        let capped = if self.eb().compare(collateral, jc(principal), side).is_lt() {
             collateral
         } else {
             jc(principal)
@@ -362,6 +291,10 @@ impl PledgeContext<'_> {
         let n = self.eb().spots.len();
         let shares = self.terms.share_levels[g] * factor;
 
+        let side = self
+            .replay
+            .get()
+            .or_else(|| lane.map(|j| (j, self.eb().left.get())));
         if half == 0.0 {
             let (dest, g2, liquidate) = self.route(
                 e,
@@ -370,15 +303,15 @@ impl PledgeContext<'_> {
                 g,
                 state,
                 date,
-                jc(spot),
+                [jc(spot); 2],
                 strike,
                 principal,
                 factor,
                 notice,
-                lane,
+                side,
             )?;
             if liquidate {
-                let v = self.liquidation(jc(spot), shares, principal, lane) + due;
+                let v = self.liquidation(jc(spot), shares, principal, side) + due;
                 return Ok((v, v));
             }
             let i = (g2 * 4 + state) * n + j;
@@ -387,62 +320,67 @@ impl PledgeContext<'_> {
         let a = jc(spot - half);
         let b = jc(spot + half);
         let mut partition = vec![a, b];
-        partition.extend(
-            cuts.iter()
-                .copied()
-                .filter(|x| self.compare(*x, a, lane).is_gt() && self.compare(*x, b, lane).is_lt()),
-        );
-        partition.sort_by(|a, b| self.compare(*a, *b, lane));
+        partition.extend(cuts.iter().copied().filter(|x| {
+            self.eb().compare(*x, a, side).is_gt() && self.eb().compare(*x, b, side).is_lt()
+        }));
+        partition.sort_by(|a, b| self.eb().compare(*a, *b, side));
         // Do not deduplicate coincident cuts: a zero-primal-width
         // interval can carry the entire splitting directional jet.
-        let boundary_tie = cuts.iter().any(|cut| {
-            let tolerance = 1e-12 * (1.0 + cut.val.abs());
-            (cut.val - a.val).abs() <= tolerance
-                || (cut.val - b.val).abs() <= tolerance
-                || (cut.val - spot).abs() <= tolerance
-        });
-        if partition.len() == 2 && !boundary_tie {
-            let mid = (partition[0] + partition[1]) * 0.5;
-            let (dest, g2, liquidate) = self.route(
-                e, mask, history, g, state, date, mid, strike, principal, factor, notice, lane,
-            )?;
-            if !liquidate {
-                let i = (g2 * 4 + state) * n + j;
-                // Uniform deterministic history/level transitions are exact
-                // pullbacks; do not apply the three-point cell average across
-                // a kink in the destination grid.
-                return Ok((old.0[dest][i], old.1[dest][i]));
-            }
-        }
+        let mut first = None;
+        let mut uniform = true;
         let mut value = jc(0.0);
         let mut cash = jc(0.0);
         let mut mass = jc(0.0);
         let mut moment = jc(0.0);
-        for w in partition.windows(2) {
-            let mid = (w[0] + w[1]) * 0.5;
+        for (k, w) in partition.windows(2).enumerate() {
             let (dest, g2, liquidate) = self.route(
-                e, mask, history, g, state, date, mid, strike, principal, factor, notice, lane,
+                e,
+                mask,
+                history,
+                g,
+                state,
+                date,
+                [w[0], w[1]],
+                strike,
+                principal,
+                factor,
+                notice,
+                side,
             )?;
-            let width = w[1] - w[0];
-            mass += width / (2.0 * half);
-            moment += mid * width / (2.0 * half);
-            if width.val < 0.0 {
+            uniform &= !liquidate && *first.get_or_insert((dest, g2)) == (dest, g2);
+            if uniform && k + 2 == partition.len() {
+                // Inactive restoration or liquidation cuts must not smooth
+                // the destination payoff across a conversion kink.
+                let i = (g2 * 4 + state) * n + j;
+                return Ok((old.0[dest][i], old.1[dest][i]));
+            }
+            let mid = w[0] + (w[1] - w[0]) * 0.5;
+            let weight = (w[1] - w[0]) / (2.0 * half);
+            mass += weight;
+            moment += mid * weight;
+            if weight.val < 0.0 {
                 return Err(invalid("negative joint partition weight"));
             }
             if liquidate {
-                let v = self.liquidation(mid, shares, principal, lane) + due;
-                value += v * width / (2.0 * half);
-                cash += v * width / (2.0 * half);
+                let v = self.liquidation(mid, shares, principal, side) + due;
+                value += v * weight;
+                cash += v * weight;
             } else {
                 let offset = g2 * 4 * n;
-                value +=
-                    self.rolling
-                        .integral(&old.0[dest][offset..offset + 4 * n], state, w[0], w[1])
-                        / (2.0 * half);
-                cash +=
-                    self.rolling
-                        .integral(&old.1[dest][offset..offset + 4 * n], state, w[0], w[1])
-                        / (2.0 * half);
+                value += self.eb().cell_integral(
+                    &old.0[dest][offset..offset + 4 * n],
+                    state,
+                    w[0],
+                    w[1],
+                    2.0 * half,
+                );
+                cash += self.eb().cell_integral(
+                    &old.1[dest][offset..offset + 4 * n],
+                    state,
+                    w[0],
+                    w[1],
+                    2.0 * half,
+                );
             }
         }
         let moment_error = (moment.val - spot)
@@ -503,7 +441,7 @@ impl PledgeContext<'_> {
             nodes: n,
         };
         for mask in 0..e.variants.len() {
-            let strike = e.terms(mask, date, TermsStage::CloseObservation, notice).0;
+            let strike = e.terms(mask, date, TermsStage::CloseObservation, notice)?.0;
             for history in 0..e.legal.count {
                 for g in 0..levels {
                     let shares = self.terms.share_levels[g] * factor;
@@ -574,19 +512,21 @@ impl PledgeContext<'_> {
                                     lane,
                                 )
                             };
-                            let (mut v, mut b) = evaluate(None)?;
-                            for lane in 0..self.risk.len() {
-                                let (dv, db) = evaluate(Some(lane))?;
-                                if !cell
-                                    && ((dv.val - v.val).abs() > 1e-10
-                                        || (db.val - b.val).abs() > 1e-10)
-                                {
-                                    let mut flags = self.discontinuous.get();
-                                    flags[lane] = true;
-                                    self.discontinuous.set(flags);
+                            let replay = self.replay.get();
+                            let (mut v, mut b) = evaluate(replay.map(|(lane, _)| lane))?;
+                            if replay.is_none() {
+                                for lane in 0..self.risk.len() {
+                                    let (dv, db) = evaluate(Some(lane))?;
+                                    if (dv.val - v.val).abs() > 1e-10
+                                        || (db.val - b.val).abs() > 1e-10
+                                    {
+                                        let mut flags = self.discontinuous.get();
+                                        flags[lane][usize::from(self.eb().left.get())] = true;
+                                        self.discontinuous.set(flags);
+                                    }
+                                    v.d[lane] = dv.d[lane];
+                                    b.d[lane] = db.d[lane];
                                 }
-                                v.d[lane] = dv.d[lane];
-                                b.d[lane] = db.d[lane];
                             }
                             let flat = layout.index(mask, history, g, 0, state, j);
                             let row = flat / (levels * 4 * n);
@@ -602,6 +542,13 @@ impl PledgeContext<'_> {
     }
 }
 impl DeliveryTransport for PledgeContext<'_> {
+    fn valuation_quote(&self) -> Option<rolling_delivery::ValuationQuote<'_>> {
+        Some(rolling_delivery::ValuationQuote::new(
+            self.eb(),
+            self.rolling.input_spot,
+            self.terms.initial_level,
+        ))
+    }
     fn chronological_reset_layers(&self) -> bool {
         true
     }
@@ -758,10 +705,7 @@ impl DeliveryTransport for PledgeContext<'_> {
         p: f64,
         ratio: f64,
     ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
-        let date = e
-            .contract
-            .valuation_date
-            .add_days((l * 365.0 + 1e-9).floor() as i32);
+        let date = crate::afv::conversion_eligibility_date(e.contract, l);
         let factor = self.factor(date)?;
         let n = self.eb().dimensions();
         let mut values = vec![];
@@ -971,7 +915,7 @@ pub fn price_eb_rolling_window_pledge_delivery_with_tangents(
             EbTwoNameClaim::FrozenDelivery { delivery: d, state }
         }
     };
-    let (mut admitted, dead) = validate_eb_inputs(
+    let (mut admitted, _) = validate_eb_inputs(
         contract,
         market,
         model,
@@ -1016,9 +960,7 @@ pub fn price_eb_rolling_window_pledge_delivery_with_tangents(
             uniformization_rate: 0.0,
             jumps: PreparedJumpGeometry::new(jump, jump, cfg.volatility_cap, &cfg.pide)?,
         };
-        let mut geometry = geometry;
-        geometry.uniformization_rate =
-            frozen_rate_bound(&admitted, model, spreads, cfg, &geometry.spots)?;
+        // A short-lived hazard spike only dominates its own interval.
         let (r, transport_work) = eb_price_measured(
             contract,
             market,
@@ -1154,44 +1096,16 @@ pub fn price_eb_rolling_window_pledge_delivery_with_tangents(
     {
         return Err(limit("collateral exact legal state budget"));
     }
-    let jump = model.nondefault_jumps.unwrap_or(CcbJumpModel::Merton {
-        lambda: 0.0,
-        mu_j: 0.0,
-        sigma_j: 0.0,
-    });
-    let mut law = JumpLaw::new(jump, &cfg.pide)?;
-    let jp: Vec<_> = mr
-        .iter()
-        .enumerate()
-        .filter_map(|(i, p)| {
-            Some((
-                i,
-                match p {
-                    EbTwoNameRiskParameter::JumpIntensity => JumpRiskParameter::JumpIntensity,
-                    EbTwoNameRiskParameter::MertonMean => JumpRiskParameter::MertonMean,
-                    EbTwoNameRiskParameter::MertonStdDev => JumpRiskParameter::MertonStdDev,
-                    EbTwoNameRiskParameter::KouUpProbability => JumpRiskParameter::KouUpProbability,
-                    EbTwoNameRiskParameter::KouUpDecay => JumpRiskParameter::KouUpDecay,
-                    EbTwoNameRiskParameter::KouDownDecay => JumpRiskParameter::KouDownDecay,
-                    _ => return None,
-                },
-            ))
-        })
-        .collect();
-    law.prepare_tangents(
-        jump,
-        &cfg.pide,
-        &admitted,
-        &jp.iter().map(|(_, p)| *p).collect::<Vec<_>>(),
-    )?;
-    law.scatter_lanes(&jp.iter().map(|(i, _)| *i).collect::<Vec<_>>(), mr.len());
+    let law = model.jump_law(&cfg.pide, &admitted, &mr, None)?;
     let context = PledgeContext {
         terms,
         maintenance,
         owner_count: legal.count,
         risk: &ordered,
-        discontinuous: std::cell::Cell::new([false; 32]),
+        discontinuous: Default::default(),
+        replay: Default::default(),
         rolling: RollingContext {
+            input_spot: market.spot,
             config: cfg,
             risk: &rr,
             thresholds: &[],
@@ -1200,7 +1114,7 @@ pub fn price_eb_rolling_window_pledge_delivery_with_tangents(
             clauses: true,
             mass_error: Default::default(),
             eb: EbContext {
-                contract,
+                contract: Some(contract),
                 market: &admitted,
                 model,
                 policy: delivery,
@@ -1251,16 +1165,18 @@ pub fn price_eb_rolling_window_pledge_delivery_with_tangents(
         )
     };
     let result = run()?;
-    let stock = if dead {
-        jc(0.0)
-    } else {
-        context.eb().seed(market.spot, EbTwoNameRiskParameter::Spot)
-    };
+    let stock = context.eb().seed(market.spot, EbTwoNameRiskParameter::Spot);
     let offset = terms.initial_level * 4 * context.eb().spots.len();
-    let value = context
-        .eb()
-        .interpolate(&result.value[offset..], 0, stock)?;
-    let cash = context.eb().interpolate(&result.cash[offset..], 0, stock)?;
+    let (value, cash) = if contract.closed_lifecycle() {
+        (jc(0.0), jc(0.0))
+    } else {
+        (
+            context
+                .eb()
+                .interpolate(&result.value[offset..], 0, stock)?,
+            context.eb().interpolate(&result.cash[offset..], 0, stock)?,
+        )
+    };
     if !value.val.is_finite()
         || !cash.val.is_finite()
         || value.val < -1e-9
@@ -1279,17 +1195,27 @@ pub fn price_eb_rolling_window_pledge_delivery_with_tangents(
         let other = run()?;
         let v = context.eb().interpolate(&other.value[offset..], 0, stock)?;
         let c = context.eb().interpolate(&other.cash[offset..], 0, stock)?;
-        for j in 0..ordered.len() {
-            unavailable[j] = (value.d[j] - v.d[j]).abs()
-                > 1e-10 * (1.0 + value.val.abs() + value.d[j].abs().max(v.d[j].abs()))
-                || (cash.d[j] - c.d[j]).abs()
-                    > 1e-10 * (1.0 + cash.val.abs() + cash.d[j].abs().max(c.d[j].abs()))
+        for (j, flag) in unavailable[..ordered.len()].iter_mut().enumerate() {
+            *flag = context.eb().slope_changed(&value, &v, j, market.spot)
+                || context.eb().slope_changed(&cash, &c, j, market.spot)
                 || context.eb().kinks.get()[j]
                     && (value.val - v.val).abs() > 1e-10 * (1.0 + value.val.abs());
         }
     }
-    for (j, flag) in context.discontinuous.get().into_iter().enumerate() {
-        unavailable[j] |= flag;
+    // A changed legal route is a pricing discontinuity only if it can
+    // reach today's position. Replay only the flagged lanes and sides.
+    context.eb().left.set(false);
+    for (j, flags) in context.discontinuous.get().into_iter().enumerate() {
+        for (side, flag) in flags.into_iter().enumerate() {
+            if flag && !unavailable[j] {
+                context.replay.set(Some((j, side == 1)));
+                let other = run()?;
+                let v = context.eb().interpolate(&other.value[offset..], 0, stock)?;
+                let b = context.eb().interpolate(&other.cash[offset..], 0, stock)?;
+                unavailable[j] =
+                    (v.val - value.val).abs() > 1e-10 || (b.val - cash.val).abs() > 1e-10;
+            }
+        }
     }
     let sensitivities = risk
         .parameters
@@ -1325,7 +1251,7 @@ pub fn price_eb_rolling_window_pledge_delivery_with_tangents(
                     } else {
                         DeliveryDerivativeStatus::InterpolationKnot
                     }
-                } else if boundary {
+                } else if !contract.closed_lifecycle() && boundary {
                     DeliveryDerivativeStatus::ParameterBoundary
                 } else {
                     DeliveryDerivativeStatus::SmoothBranch
@@ -1349,58 +1275,4 @@ pub fn price_eb_rolling_window_pledge_delivery_with_tangents(
         max_martingale_residual: context.eb().martingale.get(),
         local_series_tail_bound: context.eb().tail.get(),
     })
-}
-
-fn frozen_rate_bound(
-    m: &ConvertibleMarketSnapshot,
-    model: &EbTwoNameJumpModel,
-    s: DeliverySpreads,
-    cfg: &CbRollingDeliveryPideConfig,
-    spots: &[f64],
-) -> Result<f64, CbPricingError> {
-    let hazard = model
-        .intensities
-        .issuer_only
-        .iter()
-        .chain(&model.intensities.underlying_only)
-        .chain(&model.intensities.common)
-        .sum::<f64>();
-    let d = &m.discount_curve;
-    let mut rate = d.discounts[0].ln().abs() / d.times[0];
-    for i in 1..d.times.len() {
-        rate +=
-            (d.discounts[i].ln() - d.discounts[i - 1].ln()).abs() / (d.times[i] - d.times[i - 1]);
-    }
-    let carry = m.borrow_curve.as_ref().map_or(0.0, |c| {
-        c.values.iter().map(|q| q.abs()).fold(0.0, f64::max)
-    }) + s.pending_borrow_shift.abs();
-    let jump = match model.nondefault_jumps {
-        Some(CcbJumpModel::Merton {
-            lambda,
-            mu_j,
-            sigma_j,
-        }) => lambda * (2.0 + (mu_j + 0.5 * sigma_j * sigma_j).exp()),
-        Some(CcbJumpModel::Kou { lambda, eta_up, .. }) => lambda * (2.0 + eta_up / (eta_up - 1.0)),
-        None => 0.0,
-    };
-    let mut nu = 1.0_f64;
-    for i in 1..spots.len() {
-        let down = spots[i] - spots[i - 1];
-        let up = if i + 1 < spots.len() {
-            spots[i + 1] - spots[i]
-        } else {
-            down
-        };
-        nu = nu.max(
-            cfg.volatility_cap.powi(2) * spots[i].powi(2) / (down * up)
-                + (rate + carry + hazard + jump) * spots[i] / down.min(up)
-                + hazard
-                + jump,
-        );
-    }
-    let nu = 1.25 * (nu + rate + s.liquidity_oas.abs() + 1.0);
-    if !nu.is_finite() {
-        return Err(invalid("unrepresentable frozen collateral generator"));
-    }
-    Ok(nu)
 }

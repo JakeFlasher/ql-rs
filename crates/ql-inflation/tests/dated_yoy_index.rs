@@ -151,3 +151,64 @@ fn genuine_rates_obey_publication_history_negative_rates_and_exact_risk() {
         });
     assert_eq!(bad, Err(Error::InvalidRate));
 }
+#[test]
+fn historical_level_interpolation_keeps_fractional_cpi_changes() {
+    let idx = MonthlyCpiIndex::uk_rpi();
+    let h = MonthlyCpiHistory::try_new(
+        &idx,
+        vec![
+            (d(2023, 10, 1), 100.),
+            (d(2023, 11, 1), 100.),
+            (d(2024, 10, 1), 100.),
+            (d(2024, 11, 1), 100_f64.next_up()),
+        ],
+    )
+    .unwrap();
+    let obs = YoyObservation::resolve(d(2025, 1, 16), 3, Linear).unwrap();
+    let v = obs
+        .rate::<f64, Error>(d(2025, 5, 1), YoyHistory::Ratio(&h), |_| panic!())
+        .unwrap();
+    let change = (100_f64.next_up() - 100.) * 15. / 31. / 100.;
+    near(v / change, 1.);
+}
+
+#[test]
+fn printed_ratios_retain_the_representable_rate_above_minus_one() {
+    let idx = MonthlyCpiIndex::us_cpi();
+    let now = d(2025, 4, 1);
+    let h = MonthlyCpiHistory::try_new(
+        &idx,
+        vec![
+            (d(2023, 1, 1), 3.),
+            (d(2023, 2, 1), 3.),
+            (d(2024, 1, 1), 2e-16),
+            (d(2024, 2, 1), 2e-16),
+        ],
+    )
+    .unwrap();
+    for style in [Flat, Linear] {
+        let q = YoyObservation::resolve(d(2024, 1, 16), 0, style).unwrap();
+        let r = q
+            .rate(now, YoyHistory::Ratio(&h), |_| {
+                Err::<f64, _>(Error::InvalidRate)
+            })
+            .unwrap();
+        assert_eq!(r, (-1_f64).next_up());
+    }
+}
+
+#[test]
+fn interpolated_quoted_rates_can_have_offsetting_high_risks() {
+    let idx = MonthlyCpiIndex::us_cpi();
+    let h = MonthlyYoyHistory::empty(&idx);
+    let obs = YoyObservation::resolve(d(2026, 4, 16), 3, Linear).unwrap();
+    let q = obs
+        .rate(d(2025, 1, 1), YoyHistory::Quoted(&h), |m| {
+            Ok::<_, Error>(Dual {
+                val: 0.03,
+                d: [if m.month() == 1 { 1e308 } else { -1e308 }],
+            })
+        })
+        .unwrap();
+    assert_eq!(q.into_parts(), Dual::from_value(0.03).into_parts());
+}

@@ -1,14 +1,15 @@
-//! Deep Hedging & Globally Convex Path-Signature Optimal Hedging under
-//! Transaction Costs and Convex Optimized Certainty Equivalent (OCE) Risk Measures.
+//! Deep hedging and path-signature optimization with transaction costs and
+//! optimized certainty equivalent (OCE) objectives.
 //!
-//! Implements Buehler et al. (2019) and Bank--Dolinsky--Gokieli discrete-time
-//! self-financing hedging markets with smooth proportional costs, quadratic market
-//! impact, optional terminal liquidation, and smooth position limits under three
-//! convex OCE objectives (Entropic risk / indifference pricing, Smooth
-//! Rockafellar--Uryasev CVaR, and Quadratic Mean--Variance / MSE), featuring:
-//! - [`SignatureHedgingEngine`]: globally convex time-augmented truncated Chen
+//! The discrete-time trading model draws on [Buehler et al.](https://arxiv.org/abs/1802.03042)
+//! and [Bank, Dolinsky and Gökay](https://arxiv.org/abs/1411.1229). It supports
+//! smooth proportional costs, quadratic market impact, optional terminal
+//! liquidation and smooth position limits. See [`OceRiskMeasure`] for the
+//! objectives and their convexity assumptions.
+//!
+//! - [`SignatureHedgingEngine`]: time-augmented truncated Chen
 //!   signature and Lyndon log-signature policies, solved via safeguarded damped Newton / L-BFGS
-//!   with exact `<T: Real>` (`Dual`, `Dual2`, `TapeVar`) 1-/2-pass SVD-guarded
+//!   with centered SVD-guarded
 //!   optimality-Hessian IFT wrapped in `TapeScope::rollback_on_err`.
 //! - [`DeepHedgingMlpEngine`]: semi-recurrent MLP policies trained via Adam / L-BFGS
 //!   using 8-lane `ArenaTape<F64x8>` (`SimdTapeScope`, `TapeVar8`) prefix-checkpointed
@@ -33,8 +34,12 @@ pub use signature_ift::{
 };
 
 use nalgebra::DMatrix;
-use ql_ad::Real;
-use ql_math::{PhiloxRng, norm_cdf, norm_pdf};
+use ql_ad::{Real, ScaledJetCoeff as Wide};
+use ql_math::{
+    PhiloxRng,
+    ou_moments::{decay_moment2, log_ratio},
+    sample_moments::AntitheticMean,
+};
 use ql_mc::{
     LyndonBasis, compute_path_signatures_real, signature_dimension, simulate_rough_bergomi,
 };
@@ -175,28 +180,23 @@ impl FrictionConfig {
                     "quadratic_impact",
                 ));
             }
-            let mut mat = DMatrix::<f64>::zeros(asset_dim, asset_dim);
-            for i in 0..asset_dim {
-                for j in 0..asset_dim {
-                    let v = self.quadratic_impact[i][j];
-                    if !v.is_finite() {
-                        return Err(DeepHedgingError::NonFinite("quadratic_impact"));
-                    }
-                    if (v - self.quadratic_impact[j][i]).abs() > 1e-10 * (1.0 + v.abs()) {
-                        return Err(invalid("quadratic_impact matrix must be symmetric"));
-                    }
-                    mat[(i, j)] = 0.5 * (v + self.quadratic_impact[j][i]);
-                }
-            }
-            if mat
-                .symmetric_eigenvalues()
+            if self
+                .quadratic_impact
                 .iter()
-                .any(|&ev| !ev.is_finite() || ev < -1e-10)
+                .flatten()
+                .any(|v| !v.is_finite())
             {
-                return Err(invalid(
-                    "quadratic_impact matrix must be positive semi-definite",
-                ));
+                return Err(DeepHedgingError::NonFinite("quadratic_impact"));
             }
+            // Validate the same matrix the pathwise derivatives use, in normalized units.
+            ql_math::covariance_factors(&self.quadratic_impact, true).map_err(
+                |error| match error {
+                    ql_math::CovarianceError::InvalidMatrix => {
+                        invalid("quadratic_impact matrix must be symmetric")
+                    }
+                    _ => invalid("quadratic_impact matrix must be positive semi-definite"),
+                },
+            )?;
         }
         if let Some(limits) = &self.position_limits {
             if limits.len() != asset_dim {
@@ -224,6 +224,76 @@ impl FrictionConfig {
         !self.quadratic_impact.is_empty()
     }
 
+    // Charge ½ df uᵀ Q u. Keep the existing row-wise solver reduction
+    // and the reporting reduction. Expand the products only near an offset.
+    fn accrue_impact(
+        &self,
+        trade: &[f64],
+        df: f64,
+        cash: &mut f64,
+        slope: &mut [f64],
+    ) -> Result<(), DeepHedgingError> {
+        let mut total = 0.0;
+        let mut gross = 0.0;
+        let mut value = *cash;
+        let mut expand = false;
+        for (i, row) in self.quadratic_impact.iter().enumerate() {
+            let mut net = 0.0;
+            let mut abs = 0.0;
+            for (&q, &x) in row.iter().zip(trade) {
+                let term = if slope.is_empty() {
+                    trade[i] * q * x
+                } else {
+                    df * q * x
+                };
+                net += term;
+                abs += term.abs();
+                expand |= !term.is_normal()
+                    && q != 0.0
+                    && x != 0.0
+                    && (trade[i] != 0.0 || !slope.is_empty());
+            }
+            expand |= abs > 0.0 && net.abs() <= 1e-4 * abs;
+            if slope.is_empty() {
+                total += net;
+                gross += abs;
+            } else {
+                slope[i] = net;
+                let v = 0.5 * trade[i] * net;
+                value += v;
+                total += v;
+                gross += 0.5 * trade[i].abs() * abs;
+            }
+        }
+        if slope.is_empty() {
+            value += 0.5 * df * total;
+        }
+        if expand || !value.is_finite() || (gross > 0.0 && total <= 1e-4 * gross) {
+            let scale = Wide::from_f64(df);
+            let mut terms = Vec::with_capacity(trade.len() * trade.len());
+            let mut row_terms = Vec::with_capacity(trade.len());
+            for (i, row) in self.quadratic_impact.iter().enumerate() {
+                row_terms.clear();
+                for (&q, &x) in row.iter().zip(trade) {
+                    terms.push((scale * 0.5, [trade[i], q, x]));
+                    if !slope.is_empty() {
+                        row_terms.push((scale, [q, x]));
+                    }
+                }
+                if !slope.is_empty() {
+                    slope[i] = f64::sum_products(&row_terms);
+                }
+            }
+            let cost = f64::sum_products(&terms);
+            if cost < 0.0 {
+                return Err(invalid("negative quadratic transaction cost"));
+            }
+            value = *cash + cost;
+        }
+        *cash = value;
+        Ok(())
+    }
+
     #[inline]
     fn prop_scale(&self, asset: usize, spot: f64, df: f64) -> f64 {
         let c = self.proportional_costs[asset];
@@ -234,7 +304,7 @@ impl FrictionConfig {
     }
 }
 
-/// Convex Optimized Certainty Equivalent (OCE) risk measure
+/// Optimized certainty equivalent (OCE) objective
 /// $\rho(X) = \inf_{w \in \mathbb{R}} \{ w + \mathbb{E}[v(-X - w)] \}$ applied to $X = W_T - Z_T$.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum OceRiskMeasure {
@@ -244,6 +314,8 @@ pub enum OceRiskMeasure {
     SmoothCvar { alpha: f64, smoothing_eta: f64 },
     /// Cash-normalized Quadratic Mean--Variance / MSE OCE: $v(u) = u + \frac{\lambda}{2} u^2$ ($\lambda > 0$),
     /// yielding $w^* = \mathbb{E}[Z_T - W_T]$ and $\rho(W_T - Z_T) = \mathbb{E}[Z_T - W_T] + \frac{\lambda}{2}\operatorname{Var}(Z_T - W_T)$.
+    /// The quadratic loss is nonmonotone for $u < -1/\lambda$. The objective
+    /// is convex for affine path losses, but nonlinear frictions can break convexity.
     QuadraticMse { variance_weight: f64 },
 }
 
@@ -292,7 +364,13 @@ impl OceRiskMeasure {
                 smoothing_eta,
             } => {
                 let tail = 1.0 - alpha;
-                (smoothing_eta / tail) * (-alpha * alpha.ln() - tail * (-alpha).ln_1p())
+                let entropy = -alpha * alpha.ln() - tail * (-alpha).ln_1p();
+                let scale = smoothing_eta / tail;
+                if scale.is_finite() {
+                    scale * entropy
+                } else {
+                    smoothing_eta * (entropy / tail)
+                }
             }
         }
     }
@@ -312,7 +390,7 @@ impl OceRiskMeasure {
 /// Zero-liability baseline convention for indifference pricing $p = \rho(W_T^* - Z_T) - \rho(W_T^{(0)})$.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum IndifferenceBaselineMode {
-    /// Optimize $\rho(W_T^{(0)*}) = \inf_\delta \rho(W_T(\delta))$ (Buehler et al. 2019 Def. 2.4).
+    /// Optimize $\rho(W_T^{(0)*}) = \inf_\delta \rho(W_T(\delta))$ (Buehler et al. 2019 Eq. 3.2).
     #[default]
     OptimalTrading,
     /// Passive zero-hedge baseline $\delta^{(0)} \equiv 0$ with vacuum risk $\rho(0)$
@@ -344,40 +422,23 @@ pub enum HedgingPayoff {
 }
 
 #[inline]
-fn div_ieee_primal<T: Real>(a: T, b: T) -> T {
-    let q = a / b;
-    let p = a.val() / b.val();
-    if q.val() == p || !p.is_finite() {
-        q
-    } else {
-        T::from_f64(p) + (q - T::from_f64(q.val()))
-    }
-}
-
-#[inline]
-fn div_ieee_primal_f64<T: Real>(a: T, b: f64) -> T {
-    let q = a / b;
-    let p = a.val() / b;
-    if q.val() == p || !p.is_finite() {
-        q
-    } else {
-        T::from_f64(p) + (q - T::from_f64(q.val()))
-    }
-}
-
-#[inline]
 fn smooth_pos_real<T: Real>(x: T, eps: f64) -> T {
-    if eps <= 0.0 {
-        return x.max_val(T::zero());
-    }
-    let scale = x.val().abs().max(eps);
-    let xs = div_ieee_primal_f64(x, scale);
-    let es = eps / scale;
-    let rs = (xs * xs + T::from_f64(es * es)).sqrt();
-    if x.val() >= 0.0 {
-        (x + rs * scale) * 0.5
+    // At an exact unsmoothed tie the hedging policy retains the active spot.
+    if eps <= 0. {
+        x.max_val(T::zero())
     } else {
-        div_ieee_primal(T::from_f64(0.5 * eps * es), rs - xs)
+        ql_ad::smooth_positive_part(x, eps).0
+    }
+}
+
+fn asian_average<T: Real>(path: impl ExactSizeIterator<Item = T> + Clone) -> T {
+    let n = path.len() as f64;
+    let bound = f64::MAX / n;
+    if path.clone().any(|x| x.val().abs() >= bound) {
+        let scale = path.len().next_power_of_two() as f64;
+        path.fold(T::zero(), |sum, x| sum + x / scale) / (n / scale)
+    } else {
+        path.fold(T::zero(), |sum, x| sum + x) / n
     }
 }
 
@@ -497,8 +558,28 @@ impl HedgingPayoff {
                 asset_index,
             } => smooth_pos_real(*strike - last[*asset_index], smoothing_eps),
             Self::BasketCall { strike, weights } => {
-                let b: f64 = last.iter().zip(weights).map(|(&s, &w)| s * w).sum();
-                smooth_pos_real(b - *strike, smoothing_eps)
+                let mut gross = 0.0;
+                let b: f64 = last
+                    .iter()
+                    .zip(weights)
+                    .map(|(&s, &w)| {
+                        let term = s * w;
+                        gross += term.abs();
+                        term
+                    })
+                    .sum();
+                let mut gap = b - *strike;
+                if !gross.is_finite() || gap.abs() <= f64::EPSILON.sqrt() * gross {
+                    // Both offsets between legs and the final strike enter before rounding.
+                    let terms: Vec<_> = last
+                        .iter()
+                        .zip(weights)
+                        .map(|(&s, &w)| (Wide::from_f64(w), [s]))
+                        .chain([(Wide::from_f64(-1.0), [*strike])])
+                        .collect();
+                    gap = f64::sum_products(&terms);
+                }
+                smooth_pos_real(gap, smoothing_eps)
             }
             Self::AsianCall {
                 strike,
@@ -507,7 +588,7 @@ impl HedgingPayoff {
             } => {
                 let start = usize::from(!*include_initial).min(path.len() - 1);
                 let sl = &path[start..];
-                let avg = sl.iter().map(|s| s[*asset_index]).sum::<f64>() / (sl.len() as f64);
+                let avg = asian_average(sl.iter().map(|s| s[*asset_index]));
                 smooth_pos_real(avg - *strike, smoothing_eps)
             }
             Self::BarrierUpOutCall {
@@ -542,6 +623,8 @@ pub struct HedgingPathBatch {
     /// Optional stochastic variance paths `[path][step][var_dim]`.
     pub variances: Option<Vec<Vec<Vec<f64>>>>,
     pub risk_free_rate: f64,
+    /// Continuous yields. Settle the interval's reinvested dividends in cash
+    /// at the closing spot, so the traded share count is unchanged.
     pub dividend_yields: Vec<f64>,
     pub antithetic: bool,
 }
@@ -584,6 +667,9 @@ impl HedgingPathBatch {
             return Err(invalid(
                 "times must have length >= 2 and be finite and strictly increasing",
             ));
+        }
+        if !(self.times[self.times.len() - 1] - self.times[0]).is_finite() {
+            return Err(DeepHedgingError::NonFinite("hedging time span"));
         }
         if !self.risk_free_rate.is_finite() {
             return Err(DeepHedgingError::NonFinite("risk_free_rate"));
@@ -684,8 +770,13 @@ impl HedgingPathBatch {
                         let dt = self.times[k + 1] - self.times[k];
                         (0..d)
                             .map(|i| {
-                                dfs[k + 1] * (self.dividend_yields[i] * dt).exp() * path[k + 1][i]
-                                    - dfs[k] * path[k][i]
+                                discounted_gain(
+                                    path[k][i],
+                                    path[k + 1][i],
+                                    dfs[k],
+                                    dfs[k + 1] * (self.dividend_yields[i] * dt).exp(),
+                                    (self.dividend_yields[i] - self.risk_free_rate) * dt,
+                                )
                             })
                             .collect()
                     })
@@ -693,6 +784,31 @@ impl HedgingPathBatch {
             })
             .collect();
         (dfs, ds_all)
+    }
+}
+
+// A small carry can move the cash result even if the two discount factors
+// round to the same float. Retain the common mark through the subtraction.
+#[inline]
+fn discounted_gain<T: Real>(spot: T, next: T, df: T, cum_df: T, carry: T) -> T {
+    let end = cum_df * next;
+    let start = df * spot;
+    let gain = end - start;
+    if carry.val().abs() <= 0.5
+        && (!gain.val().is_finite() || gain.val().abs() <= f64::EPSILON.sqrt() * start.val())
+    {
+        df * next.mul_add(carry.exp_m1(), next - spot)
+    } else {
+        gain
+    }
+}
+
+#[inline]
+fn wide_exp(x: f64) -> Wide {
+    if x.abs() <= 0.5 {
+        Wide::from_f64(1.0) + Wide::from_f64(x.exp_m1())
+    } else {
+        Wide::from_log_product(1.0, x)
     }
 }
 
@@ -743,11 +859,15 @@ fn lower_cholesky_psd(mat: &[Vec<f64>]) -> Result<DMatrix<f64>, DeepHedgingError
         for j in 0..i {
             let v = mat[i][j];
             let vt = mat[j][i];
-            if !v.is_finite() || !vt.is_finite() || (v - vt).abs() > 1e-8 || v.abs() > 1.0 + 1e-8 {
+            if !v.is_finite() || !vt.is_finite() || (v - vt).abs() > 1e-8 {
                 return Err(invalid("correlation matrix must be symmetric in [-1, 1]"));
             }
         }
     }
+    if !ql_math::consistent_correlation_loadings(n, |i, j| mat[i][j]) {
+        return Err(invalid("inconsistent correlation loadings"));
+    }
+    let rho = |i: usize, j: usize| mat[i][j].midpoint(mat[j][i]);
     let mut l = DMatrix::<f64>::zeros(n, n);
     for i in 0..n {
         let mut diag_sq = mat[i][i];
@@ -757,24 +877,50 @@ fn lower_cholesky_psd(mat: &[Vec<f64>]) -> Result<DMatrix<f64>, DeepHedgingError
         if !diag_sq.is_finite() || diag_sq < -1e-12 {
             return Err(invalid("correlation matrix is not positive semi-definite"));
         }
-        if diag_sq <= 1e-15 {
-            for j in (i + 1)..n {
-                let mut s = 0.5 * (mat[j][i] + mat[i][j]);
+        if diag_sq <= f64::EPSILON.sqrt() {
+            // After losing half the mantissa, check the Schur bounds on the original entries.
+            for j in 0..i {
+                for k in j + 1..n {
+                    if k != i && !ql_math::is_psd_correlation3(rho(i, j), rho(i, k), rho(j, k)) {
+                        return Err(invalid("correlation matrix is not positive semi-definite"));
+                    }
+                }
+            }
+        }
+        let tiny = diag_sq <= 1e-15;
+        if tiny {
+            // Keep the existing numerical rank and shock order when the column vanishes.
+            let mut negligible = true;
+            for j in i + 1..n {
+                let mut s = rho(j, i);
                 for k in 0..i {
                     s -= l[(j, k)] * l[(i, k)];
                 }
-                if !s.is_finite() || s.abs() > 1e-10 {
-                    return Err(invalid("correlation matrix is not positive semi-definite"));
-                }
+                negligible &= s.abs() <= 1e-10;
             }
-            continue;
+            if negligible {
+                continue;
+            }
+            // A small positive pivot can support nonzero covariances. Refine both
+            // residuals before dividing by its small standard deviation.
+            diag_sq = mat[i][i];
+            for k in 0..i {
+                diag_sq = (-l[(i, k)]).mul_add(l[(i, k)], diag_sq);
+            }
+            if diag_sq <= 0.0 {
+                return Err(invalid("correlation matrix is not positive semi-definite"));
+            }
         }
         let diag = diag_sq.sqrt();
         l[(i, i)] = diag;
-        for j in (i + 1)..n {
-            let mut s = 0.5 * (mat[j][i] + mat[i][j]);
+        for j in i + 1..n {
+            let mut s = rho(j, i);
             for k in 0..i {
-                s -= l[(j, k)] * l[(i, k)];
+                s = if tiny {
+                    (-l[(j, k)]).mul_add(l[(i, k)], s)
+                } else {
+                    s - l[(j, k)] * l[(i, k)]
+                };
             }
             l[(j, i)] = s / diag;
         }
@@ -1084,60 +1230,23 @@ pub fn bsm_european_price_delta_gamma(
     {
         return Err(invalid("invalid BSM pricing parameters"));
     }
-    let (df_r, df_q) = ((-rate * tau).exp(), (-dividend * tau).exp());
-    if tau <= 1e-15 || vol <= 1e-15 {
-        let diff = spot * df_q - strike * df_r;
-        return Ok(if is_call {
-            (
-                diff.max(0.0),
-                if diff > 0.0 {
-                    df_q
-                } else if diff < 0.0 {
-                    0.0
-                } else {
-                    0.5 * df_q
-                },
-                0.0,
-            )
-        } else {
-            (
-                (-diff).max(0.0),
-                if diff < 0.0 {
-                    -df_q
-                } else if diff > 0.0 {
-                    0.0
-                } else {
-                    -0.5 * df_q
-                },
-                0.0,
-            )
-        });
+    if strike == 0.0 && !is_call {
+        return Ok((0.0, 0.0, 0.0));
     }
-    if strike <= 0.0 {
-        return Ok(if is_call {
-            (spot * df_q, df_q, 0.0)
-        } else {
-            (0.0, 0.0, 0.0)
-        });
-    }
-    let s_rt = vol * tau.sqrt();
-    let d1 = ((spot / strike).ln() + (rate - dividend + 0.5 * vol * vol) * tau) / s_rt;
-    let d2 = d1 - s_rt;
-    let nd1 = norm_cdf(d1);
-    let gamma = df_q * norm_pdf(d1) / (spot * s_rt);
-    if is_call {
-        Ok((
-            spot * df_q * nd1 - strike * df_r * norm_cdf(d2),
-            df_q * nd1,
-            gamma,
-        ))
+    let [k, v, t, r, q] = [strike, vol, tau, rate, dividend].map(ql_ad::Dual::<1>::from_value);
+    let s = ql_ad::Dual::variable(spot, 0);
+    let delta = ql_vol::black_scholes_delta(s, k, v, t, r, q, is_call);
+    let price = if strike == 0.0 && !delta.val.is_normal() {
+        Wide::from_log_product(spot, -dividend * tau).to_f64()
+    } else if strike == 0.0 {
+        spot * delta.val
     } else {
-        Ok((
-            strike * df_r * norm_cdf(-d2) - spot * df_q * norm_cdf(-d1),
-            df_q * (nd1 - 1.0),
-            gamma,
-        ))
+        ql_vol::black_scholes_price(spot, strike, vol, tau, rate, dividend, is_call)
+    };
+    if !price.is_finite() || !delta.all_lanes_finite() {
+        return Err(DeepHedgingError::NonFinite("BSM price or sensitivity"));
     }
+    Ok((price, delta.val, delta.d[0]))
 }
 
 /// Analytical Black--Scholes, Leland (1985) modified-volatility, and Whalley--Wilmott (1997)
@@ -1185,7 +1294,13 @@ pub fn compute_leland_benchmark(
     let (bsm_price, bsm_delta, bsm_gamma) =
         bsm_european_price_delta_gamma(spot, strike, rate, dividend, vol, maturity, is_call)?;
     let dt = maturity / (n_steps as f64);
-    let leland_number = (8.0 / std::f64::consts::PI).sqrt() * c_prop_one_way / (vol * dt.sqrt());
+    let factor = (8.0 / std::f64::consts::PI).sqrt();
+    let width = vol * dt.sqrt();
+    let mut leland_number = factor * c_prop_one_way / width;
+    if !leland_number.is_finite() || !dt.is_normal() || !width.is_normal() {
+        let root_dt = Wide::from_f64(maturity.sqrt()) / (n_steps as f64).sqrt();
+        leland_number = (Wide::from_f64(factor) * c_prop_one_way / (root_dt * vol)).to_f64();
+    }
     let leland_volatility = vol * (1.0 + leland_number).sqrt();
     let (leland_price, leland_delta, _) = bsm_european_price_delta_gamma(
         spot,
@@ -1196,10 +1311,28 @@ pub fn compute_leland_benchmark(
         maturity,
         is_call,
     )?;
-    let ww = (1.5 * (-rate * maturity).exp() * c_prop_one_way * spot * bsm_gamma * bsm_gamma
-        / risk_aversion)
-        .max(0.0)
-        .cbrt();
+    let cube = 1.5 * (-rate * maturity).exp() * c_prop_one_way * spot * bsm_gamma * bsm_gamma
+        / risk_aversion;
+    let ww = if c_prop_one_way == 0.0 || bsm_gamma == 0.0 {
+        0.0
+    } else if cube.is_normal() {
+        cube.cbrt()
+    } else {
+        // The width can be representable even when its cube is not.
+        let z = Wide::from_log_product(1.5, -rate * maturity)
+            * c_prop_one_way
+            * spot
+            * bsm_gamma
+            * bsm_gamma
+            / risk_aversion;
+        let e = z.exp2.div_euclid(3);
+        Wide::from_f64(z.scale_exp2(-3 * e).to_f64().cbrt())
+            .scale_exp2(e)
+            .to_f64()
+    };
+    if !ww.is_finite() {
+        return Err(DeepHedgingError::NonFinite("Whalley-Wilmott band"));
+    }
     Ok(LelandBenchmarkReport {
         bsm_price,
         bsm_delta,
@@ -1219,18 +1352,18 @@ pub fn compute_leland_benchmark(
 #[inline]
 fn smooth_abs_real<T: Real>(u: T, eps: f64) -> T {
     let scale = u.val().abs().max(eps);
-    let us = div_ieee_primal_f64(u, scale);
+    let us = u / scale;
     let es = eps / scale;
     let rs = (us * us + T::from_f64(es * es)).sqrt();
-    u * div_ieee_primal(us, rs + es)
+    u * (us / (rs + es))
 }
 
 #[inline]
 fn smooth_abs_deriv_real<T: Real>(u: T, eps: f64) -> T {
     let scale = u.val().abs().max(eps);
-    let us = div_ieee_primal_f64(u, scale);
+    let us = u / scale;
     let es = eps / scale;
-    div_ieee_primal(us, (us * us + T::from_f64(es * es)).sqrt())
+    us / (us * us + T::from_f64(es * es)).sqrt()
 }
 
 #[inline]
@@ -1243,16 +1376,6 @@ fn smooth_abs_val_d1_d2(u: f64, eps: f64) -> (f64, f64, f64) {
     (u * (us / (rs + es)), us / rs, (q * q) / (rs * scale))
 }
 
-#[inline]
-fn softplus_real<T: Real>(u: T, eta: f64) -> T {
-    let z = div_ieee_primal_f64(u, eta);
-    if z.val() >= 0.0 {
-        u + (-z).exp().ln_1p() * eta
-    } else {
-        z.exp().ln_1p() * eta
-    }
-}
-
 /// Returns `(sig, tail, is_nonneg)` where `tail = 1 - sig` for `z.val() >= 0` and
 /// `tail = sig` for `z.val() < 0`, avoiding subtractive cancellation in both tails.
 #[inline]
@@ -1260,14 +1383,10 @@ fn sigmoid_and_tail_real<T: Real>(z: T) -> (T, T, bool) {
     if z.val() >= 0.0 {
         let e = (-z).exp();
         let denom = T::one() + e;
-        (
-            div_ieee_primal(T::one(), denom),
-            div_ieee_primal(e, denom),
-            true,
-        )
+        (T::one() / denom, e / denom, true)
     } else {
         let e = z.exp();
-        let sig = div_ieee_primal(e, T::one() + e);
+        let sig = e / (T::one() + e);
         (sig, sig, false)
     }
 }
@@ -1312,109 +1431,501 @@ fn empirical_var_cvar(losses: &[f64], alpha: f64) -> (f64, f64) {
         .min(n - 1);
     let var = s[idx];
     let excess: f64 = s.iter().map(|&l| (l - var).max(0.0)).sum();
-    (var, var + excess / ((1.0 - alpha) * (n as f64)))
+    let mass = (1.0 - alpha) * (n as f64);
+    let mut es = var + excess / mass;
+    if !es.is_finite() || es.abs() <= f64::EPSILON.sqrt() * var.abs() {
+        let threshold = Wide::from_f64(var);
+        let tail = s[idx..]
+            .iter()
+            .fold(Wide::ZERO, |acc, &l| acc + (Wide::from_f64(l) - threshold));
+        let mass_w = Wide::from_f64(1.0 - alpha) * (n as f64);
+        es = (threshold + tail / mass_w).to_f64();
+    }
+    (var, es)
 }
 
-fn solve_optimal_smooth_cvar_w(losses: &[f64], alpha: f64, eta: f64) -> f64 {
-    if losses.is_empty()
-        || !alpha.is_finite()
-        || alpha <= 0.0
-        || alpha >= 1.0
-        || !eta.is_finite()
-        || eta <= 0.0
-        || losses.iter().any(|l| !l.is_finite())
-    {
-        return f64::NAN;
-    }
-    let (var_init, _) = empirical_var_cvar(losses, alpha);
-    let n_f = losses.len() as f64;
-    let inv_n = 1.0 / n_f;
-    let target = 1.0 - alpha;
-    let logit_pad = (alpha / target).ln().abs() + 20.0;
-    let min_l = losses.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_l = losses.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let mut lo = min_l - logit_pad * eta;
-    let mut hi = max_l + logit_pad * eta;
-    if !lo.is_finite() || !hi.is_finite() || lo > hi {
-        return var_init;
-    }
-    let eval_f_d = |w: f64| -> (f64, f64) {
-        let (mut n_pos, mut pos_comp, mut neg_sig, mut deriv) = (0usize, 0.0, 0.0, 0.0);
-        for &l in losses {
-            let z = (l - w) / eta;
-            let e = (-z.abs()).exp();
-            let denom = 1.0 + e;
-            if z >= 0.0 {
-                n_pos += 1;
-                pos_comp += e / denom;
-            } else {
-                neg_sig += e / denom;
-            }
-            deriv += (e / (denom * denom)) / eta;
+// Measure the soft quantile relative to a nearby cash amount. In a narrow
+// tail a remote path can move the mean by many ulps of every active loss.
+// For broad smoothing separate the zero-wealth shift before adding cash.
+#[derive(Clone, Copy, Default)]
+struct CvarAxis {
+    origin: f64,
+    broad: bool,
+}
+
+impl CvarAxis {
+    fn locate(losses: &[f64], alpha: f64, eta: f64, fixed: Option<f64>) -> (Self, f64) {
+        let n = losses.len() as f64;
+        let p = 1.0 - alpha;
+        let (lo, hi) = losses
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &l| {
+                (lo.min(l), hi.max(l))
+            });
+        if let Some(w) = fixed {
+            let origin = w - eta * (alpha / p).ln();
+            // A supplied w is a cash amount. Keep L-w intact when both
+            // are large enough to swallow the zero-wealth shift.
+            let broad = lo.abs().max(hi.abs()) <= 0.5 * eta
+                && (lo - origin).abs().max((hi - origin).abs()) <= 0.5 * eta;
+            return (
+                Self {
+                    origin: if broad { origin } else { w },
+                    broad,
+                },
+                0.,
+            );
         }
-        let f = ((n_pos as f64 - n_f * target) + (neg_sig - pos_comp)) * inv_n;
-        (f, deriv * inv_n)
-    };
-    let mut w = var_init.clamp(lo, hi);
-    for _ in 0..128 {
-        let (f, d) = eval_f_d(w);
-        if f == 0.0 {
-            if d == 0.0 {
-                let mut max_below = f64::NEG_INFINITY;
-                let mut min_above = f64::INFINITY;
-                for &l in losses {
-                    if l < w {
-                        max_below = max_below.max(l);
-                    } else {
-                        min_above = min_above.min(l);
-                    }
-                }
-                if max_below.is_finite() && min_above.is_finite() {
-                    w = 0.5 * (max_below + min_above);
-                }
-            }
-            break;
-        }
-        if f > 0.0 {
-            lo = lo.max(w);
+        let broad = hi - lo <= 0.5 * eta;
+        let origin = if broad {
+            wide_mean(losses).to_f64()
         } else {
-            hi = hi.min(w);
+            // Locate the quantile before rounding alpha*N to an integer.
+            let mut j = (alpha * n) as usize;
+            let rem = alpha.mul_add(n, -(j as f64));
+            j -= usize::from(rem < 0.);
+            let mut sorted = losses.to_vec();
+            let (left, at, _) = sorted.select_nth_unstable_by(j, f64::total_cmp);
+            if rem == 0. && j > 0 {
+                let lower = left.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let mid = lower.midpoint(*at);
+                if (-((mid - lower).min(*at - mid)) / eta).exp() == 0. {
+                    // Inside a wide gap both sigmoid tails vanish. Cancel
+                    // their common exponential before balancing their masses.
+                    let (mut below, mut above) = (0., 0.);
+                    for &loss in losses {
+                        if loss < mid {
+                            below += ((loss - lower) / eta).exp();
+                        } else {
+                            above += ((*at - loss) / eta).exp();
+                        }
+                    }
+                    return (
+                        Self { origin: mid, broad },
+                        0.5 * eta * (below / above).ln(),
+                    );
+                }
+                mid
+            } else {
+                *at
+            }
+        };
+        let axis = Self { origin, broad };
+        if lo == hi {
+            return (axis, 0.);
         }
-        let width = hi - lo;
-        let w_tol = 2.0 * f64::EPSILON * w.abs().max(eta);
-        if width <= w_tol || (d > 0.0 && (f / d).abs() <= w_tol) {
-            break;
-        }
-        let mid = 0.5 * (lo + hi);
-        let cand = if d > 0.0 {
-            let step = f / d;
-            let next = w + step;
-            if next > lo && next < hi && (width <= 4.0 * eta || step.abs() >= 0.05 * width) {
+
+        // Solve in units of eta. Beyond 800 widths the sigmoid tails are
+        // smaller than any nonzero binary64 mass. Integer mass uses the
+        // midpoint of the two neighboring order statistics as origin.
+        let (mut a, mut b) = if broad {
+            ((lo - origin) / eta, (hi - origin) / eta)
+        } else {
+            (-800., 800.)
+        };
+        let deviations: Vec<_> = losses
+            .iter()
+            .map(|&l| soft_exceedance_argument(l, origin, eta))
+            .collect();
+        let mut x = if broad { 0. } else { (alpha / p).ln() };
+        for _ in 0..128 {
+            let (mut above, mut pos, mut neg, mut slope) = (0usize, 0., 0., 0.);
+            for &d in &deviations {
+                let z = d - x;
+                if broad {
+                    let e = z.exp_m1();
+                    let den = 1. + p * e;
+                    neg += e / den;
+                    slope += (1. + e) / (den * den);
+                } else {
+                    let e = (-z.abs()).exp();
+                    let den = 1. + e;
+                    if z >= 0. {
+                        above += 1;
+                        pos += e / den;
+                    } else {
+                        neg += e / den;
+                    }
+                    slope += e / (den * den);
+                }
+            }
+            let f = if broad {
+                neg
+            } else {
+                (neg - pos) - n.mul_add(-alpha, n - above as f64)
+            };
+            if f == 0. {
+                break;
+            }
+            if f > 0. {
+                a = x;
+            } else {
+                b = x;
+            }
+            let step = f / slope;
+            let next = x + step;
+            if next == x {
+                break;
+            }
+            let candidate = if a < next
+                && next < b
+                && (b - a <= 4. || step.abs() <= 4. || step.abs() >= 0.05 * (b - a))
+            {
                 next
             } else {
-                mid
+                a.midpoint(b)
+            };
+            if !(a < candidate && candidate < b) {
+                break;
             }
+            x = candidate;
+        }
+        (axis, x * eta)
+    }
+
+    // eta times the curvature, with the path probability already included.
+    fn curvature(self, z: f64, alpha: f64, inv_n: f64) -> f64 {
+        let p = 1. - alpha;
+        if self.broad {
+            let e = z.exp_m1();
+            let den = 1. + p * e;
+            alpha * inv_n * (1. + e) / (den * den)
         } else {
-            mid
-        };
-        if cand == w || !(cand > lo && cand < hi) {
-            break;
+            let e = (-z.abs()).exp();
+            let den = 1. + e;
+            inv_n / p * e / (den * den)
         }
-        w = cand;
     }
-    if hi > lo && (hi - lo) <= 8.0 * f64::EPSILON * w.abs().max(eta) {
-        let mut best_w = w;
-        let mut best_abs_f = eval_f_d(w).0.abs();
-        for cand in [lo, hi] {
-            let af = eval_f_d(cand).0.abs();
-            if af < best_abs_f {
-                best_abs_f = af;
-                best_w = cand;
+
+    fn evaluate<T: Real>(
+        self,
+        losses: &[T],
+        offset: T,
+        alpha: f64,
+        eta: f64,
+    ) -> (T, T, T, Vec<T>, T) {
+        let n = losses.len() as f64;
+        let p = 1. - alpha;
+        let risk = OceRiskMeasure::SmoothCvar {
+            alpha,
+            smoothing_eta: eta,
+        };
+        let rho0 = risk.zero_wealth_risk();
+        let mut weights = Vec::with_capacity(losses.len());
+        let w = offset + self.origin;
+        if self.broad {
+            // With y=(L-w+w0)/eta, the excess over mean loss is eta/p
+            // times log(alpha exp(-p y) + p exp(alpha y)). The linear
+            // terms cancel. Keep the two exponential remainders scaled
+            // before forming y², which can underflow at large eta.
+            let wt = Wide::from_f64(1.) / n;
+            let mut terms = Vec::with_capacity(2 * losses.len());
+            let mut residual = T::zero();
+            for &l in losses {
+                let u = (l - self.origin) - offset;
+                let y = u / eta;
+                let m = decay_moment2(y * p) * p + decay_moment2(-y * alpha) * alpha;
+                let ratio = log_ratio(y * y * (p * alpha) * m);
+                terms.push((wt, [l, T::one(), T::one(), T::one()]));
+                terms.push((wt * alpha, [u, y, m, ratio]));
+                let e = y.exp_m1();
+                let den = e * p + 1.;
+                residual += e / den;
+                weights.push((e + 1.) / den / n);
+            }
+            let excess = T::sum_products(&terms);
+            return (
+                excess,
+                excess + rho0,
+                w + risk.zero_wealth_shift_w(),
+                weights,
+                residual * (-alpha / n),
+            );
+        }
+
+        let (mut above, mut pos, mut neg, mut sum) = (0usize, T::zero(), T::zero(), T::zero());
+        let mass = n * p;
+        for &l in losses {
+            let u = (l - self.origin) - offset;
+            let z = u / eta;
+            let positive = z.val() >= 0.;
+            let e = if positive { -z } else { z }.exp();
+            let den = e + 1.;
+            let correction = e.ln_1p() * eta;
+            if positive {
+                above += 1;
+                pos += e / den;
+                sum += u + correction;
+                weights.push((T::one() / den) / mass);
+            } else {
+                let s = e / den;
+                neg += s;
+                sum += correction;
+                weights.push(s / mass);
             }
         }
-        w = best_w;
+        let unfilled = n.mul_add(-alpha, n - above as f64);
+        let d_w = (T::from_f64(unfilled) + (pos - neg)) / mass;
+        let mut rho = w + sum / mass;
+        if !rho.val().is_finite() || rho.val().abs() <= f64::EPSILON.sqrt() * w.val().abs() {
+            // Collect the coefficient of w before summing large offsets.
+            let wt = Wide::from_f64(1.) / n / p;
+            let mut terms = vec![(wt * unfilled, [w])];
+            for &l in losses {
+                let z = ((l - self.origin) - offset) / eta;
+                let neg_abs = if z.val() >= 0. {
+                    terms.push((wt, [l]));
+                    -z
+                } else {
+                    z
+                };
+                terms.push((wt * eta, [neg_abs.exp().ln_1p()]));
+            }
+            rho = T::sum_products(&terms);
+        }
+        (rho - rho0, rho, w, weights, d_w)
     }
-    w
+}
+
+#[inline]
+fn soft_exceedance_argument(loss: f64, shift: f64, eta: f64) -> f64 {
+    let delta = loss - shift;
+    if delta.is_finite() {
+        delta / eta
+    } else {
+        loss / eta - shift / eta
+    }
+}
+
+#[inline]
+fn soft_exceedance_curvature(loss: f64, shift: f64, eta: f64) -> f64 {
+    let e = (-soft_exceedance_argument(loss, shift, eta).abs()).exp();
+    let denom = 1.0 + e;
+    (e / (denom * denom)) / eta
+}
+
+// Subtracting a rounded cash mean can swamp the dispersion of nearly equal paths.
+fn narrow_sample(values: &[f64], mean: f64) -> bool {
+    let tolerance = f64::EPSILON.sqrt() * mean.abs();
+    mean != 0.0 && values.iter().all(|x| (x - mean).abs() <= tolerance)
+}
+
+fn wide_mean(values: &[f64]) -> Wide {
+    values
+        .iter()
+        .fold(Wide::ZERO, |sum, &x| sum + Wide::from_f64(x))
+        / values.len() as f64
+}
+
+fn centered_difference<T: Real>(value: T, mean: T) -> (T, f64) {
+    if (value.val() - mean.val()).is_finite() {
+        (value - mean, 1.0)
+    } else {
+        (value * 0.5 - mean * 0.5, 2.0)
+    }
+}
+
+// Use the original reduction for ordinary samples. For small spreads, subtract
+// a fixed origin before averaging. Retain the risk weight through each square.
+fn quadratic_risk<T: Real>(losses: &[T], lambda: T) -> (T, T, Vec<T>) {
+    let n = losses.len() as f64;
+    let inv_n = 1.0 / n;
+    let (lo, hi) = losses
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+            (lo.min(x.val()), hi.max(x.val()))
+        });
+    let spread = hi - lo;
+    let near = spread <= f64::EPSILON.sqrt() * lo.abs().max(hi.abs());
+    let bound = spread * spread * n;
+    if (lo == 0.0 && hi == 0.0)
+        || (!near
+            && (spread * spread).is_normal()
+            && (bound * lambda.val()).is_finite()
+            && (spread * lambda.val()).is_finite())
+    {
+        let mean = losses.iter().copied().fold(T::zero(), |sum, x| sum + x) * inv_n;
+        let mut ssq = T::zero();
+        let weights = losses
+            .iter()
+            .map(|&x| {
+                let d = x - mean;
+                ssq += d * d;
+                (T::one() + lambda * d) * inv_n
+            })
+            .collect();
+        return (mean + lambda * ssq * (0.5 * inv_n), mean, weights);
+    }
+    let origin = if near { lo } else { 0.0 };
+    let wt = Wide::from_f64(1.0) / n;
+    let center = T::sum_products(
+        &losses
+            .iter()
+            .map(|&x| (wt, [x - origin]))
+            .collect::<Vec<_>>(),
+    );
+    let mean = center + origin;
+    let one = T::one();
+    let mut terms = Vec::with_capacity(losses.len() + 1);
+    terms.push((Wide::from_f64(1.0), [mean, one, one]));
+    let weights = losses
+        .iter()
+        .map(|&x| {
+            let (d, scale) = centered_difference(x - origin, center);
+            terms.push((wt * 0.5 * scale * scale, [lambda, d, d]));
+            T::sum_products(&[(wt, [one, one]), (wt * scale, [lambda, d])])
+        })
+        .collect();
+    (T::sum_products(&terms), mean, weights)
+}
+
+// The entropic OCE and the unnormalized tilt used by both the scalar and IFT gradients.
+fn entropic_risk<T: Real>(losses: &[T], g: T) -> Result<(T, Vec<T>, T), DeepHedgingError> {
+    let high = losses
+        .iter()
+        .map(|l| l.val())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let shift = g.val() * high;
+    let mut exps = Vec::with_capacity(losses.len());
+    let mut sum = T::zero();
+    for &l in losses {
+        let e = if shift.is_finite() {
+            (g * l - shift).exp()
+        } else {
+            (g * (l - high)).exp()
+        };
+        exps.push(e);
+        sum += e;
+    }
+    if !sum.val().is_finite() || sum.val() <= 0.0 {
+        return Err(DeepHedgingError::NonFinite("entropic log-sum-exp"));
+    }
+    let n = losses.len() as f64;
+    let rho = if !shift.is_finite() {
+        T::from_f64(high) + (sum * (1.0 / n)).ln() / g
+    } else if shift.abs() <= 1.0 / 32.0
+        && losses
+            .iter()
+            .all(|l| (g.val() * l.val()).abs() <= 1.0 / 32.0)
+    {
+        // With d=L−E[L], q=E[(exp(g d)−1−g d)/g]. Both ratios extend smoothly to g=0.
+        let wt = Wide::from_f64(1.0) / n;
+        let mean = T::sum_products(&losses.iter().map(|&l| (wt, [l])).collect::<Vec<_>>());
+        let terms: Vec<_> = losses
+            .iter()
+            .map(|&l| {
+                let (d, scale) = centered_difference(l, mean);
+                let z = g * d * scale;
+                (wt * scale, [d, z, decay_moment2(-z)])
+            })
+            .collect();
+        let q = T::sum_products(&terms);
+        mean + q * log_ratio(g * q)
+    } else {
+        (T::from_f64(shift) + (sum * (1.0 / n)).ln()) / g
+    };
+    Ok((rho, exps, sum))
+}
+
+/// Evaluate excess OCE risk $\tilde{\rho}(L) = \rho(L) - \rho(0)$, full OCE risk $\rho(L)$,
+/// optimal/supplied shift $w$, per-path weights $a_p = \partial\rho/\partial L_p$,
+/// and $\partial\rho/\partial w$.
+fn evaluate_oce_excess_risk_and_weights(
+    losses: &[f64],
+    risk: OceRiskMeasure,
+    fixed_w: Option<f64>,
+    cvar_curvatures: Option<&mut Vec<(usize, f64)>>,
+) -> Result<(f64, f64, f64, Vec<f64>, f64), DeepHedgingError> {
+    let n = losses.len();
+    if n == 0 || losses.iter().any(|l| !l.is_finite()) {
+        return Err(DeepHedgingError::NonFinite("OCE loss vector"));
+    }
+    if fixed_w.is_some_and(|w| !w.is_finite()) {
+        return Err(DeepHedgingError::NonFinite("OCE shift"));
+    }
+    let inv_n = 1.0 / (n as f64);
+    if fixed_w.is_none() && losses.iter().all(|&l| l == losses[0]) {
+        let excess_rho = losses[0];
+        let rho = risk.zero_wealth_risk() + excess_rho;
+        let w = risk.zero_wealth_shift_w() + excess_rho;
+        if !rho.is_finite() || !w.is_finite() {
+            return Err(DeepHedgingError::NonFinite("OCE value or shift"));
+        }
+        if let Some(active) = cvar_curvatures
+            && let OceRiskMeasure::SmoothCvar {
+                alpha,
+                smoothing_eta,
+            } = risk
+        {
+            let curvature = alpha * inv_n / smoothing_eta;
+            if curvature > 0. {
+                active.extend((0..n).map(|p| (p, curvature)));
+            }
+        }
+        return Ok((excess_rho, rho, w, vec![inv_n; n], 0.0));
+    }
+    let result = match risk {
+        OceRiskMeasure::Entropic { risk_aversion: g } => {
+            let (rho, mut exps, sum_e) = entropic_risk(losses, g)?;
+            let inv_s = 1.0 / sum_e;
+            for e in &mut exps {
+                *e *= inv_s;
+            }
+            (rho, rho, rho, exps, 0.0)
+        }
+        OceRiskMeasure::SmoothCvar {
+            alpha,
+            smoothing_eta: eta,
+        } => {
+            // Scale all cash units together so differences of finite endpoints fit.
+            let scaled;
+            let (losses, eta, fixed, unit) = if losses
+                .iter()
+                .chain(&fixed_w)
+                .any(|l| l.abs() > 0.25 * f64::MAX)
+            {
+                scaled = losses.iter().map(|&l| l * 0.25).collect::<Vec<_>>();
+                (scaled.as_slice(), eta * 0.25, fixed_w.map(|w| w * 0.25), 4.)
+            } else {
+                (losses, eta, fixed_w, 1.)
+            };
+            let (axis, offset) = CvarAxis::locate(losses, alpha, eta, fixed);
+            let (excess, rho, w, weights, d_w) = axis.evaluate(losses, offset, alpha, eta);
+            // The reduced Hessian must use the same local shift as the
+            // gradient. Rounding the cash shift first changes sharp tails.
+            if let Some(active) = cvar_curvatures {
+                for (i, &l) in losses.iter().enumerate() {
+                    let z = (l - axis.origin - offset) / eta;
+                    let b = axis.curvature(z, alpha, inv_n) / eta / unit;
+                    if b > 0. {
+                        active.push((i, b));
+                    }
+                }
+            }
+            (
+                unit * excess,
+                unit * rho,
+                fixed_w.unwrap_or(unit * w),
+                weights,
+                d_w,
+            )
+        }
+        OceRiskMeasure::QuadraticMse {
+            variance_weight: lam,
+        } => {
+            let (rho, mean, weights) = quadratic_risk(losses, lam);
+            (rho, rho, mean, weights, 0.0)
+        }
+    };
+    if !result.0.is_finite()
+        || !result.1.is_finite()
+        || !result.2.is_finite()
+        || !result.4.is_finite()
+        || result.3.iter().any(|w| !w.is_finite())
+    {
+        return Err(DeepHedgingError::NonFinite("OCE value or weights"));
+    }
+    Ok(result)
 }
 
 /// Evaluate OCE risk value, optimal/supplied shift $w$, per-path weights $a_p = \partial\rho/\partial L_p$,
@@ -1424,75 +1935,9 @@ fn evaluate_oce_risk_and_weights(
     risk: OceRiskMeasure,
     fixed_w: Option<f64>,
 ) -> Result<(f64, f64, Vec<f64>, f64), DeepHedgingError> {
-    let n = losses.len();
-    if n == 0 || losses.iter().any(|l| !l.is_finite()) {
-        return Err(DeepHedgingError::NonFinite("OCE loss vector"));
-    }
-    let inv_n = 1.0 / (n as f64);
-    match risk {
-        OceRiskMeasure::Entropic { risk_aversion: g } => {
-            let m = losses
-                .iter()
-                .map(|&l| g * l)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let mut exps: Vec<f64> = losses.iter().map(|&l| (g * l - m).exp()).collect();
-            let sum_e: f64 = exps.iter().sum();
-            if !sum_e.is_finite() || sum_e <= 0.0 {
-                return Err(DeepHedgingError::NonFinite("entropic log-sum-exp"));
-            }
-            let rho = (m + (sum_e * inv_n).ln()) / g;
-            let inv_s = 1.0 / sum_e;
-            for e in &mut exps {
-                *e *= inv_s;
-            }
-            Ok((rho, rho, exps, 0.0))
-        }
-        OceRiskMeasure::SmoothCvar {
-            alpha,
-            smoothing_eta: eta,
-        } => {
-            let w = fixed_w.unwrap_or_else(|| solve_optimal_smooth_cvar_w(losses, alpha, eta));
-            let inv_tail = 1.0 / (1.0 - alpha);
-            let (mut sum_v, mut pos_comp_sum, mut neg_sig_sum) = (0.0, 0.0, 0.0);
-            let mut n_pos = 0usize;
-            let mut weights = Vec::with_capacity(n);
-            for &l in losses {
-                let u = l - w;
-                let z = u / eta;
-                let e = (-z.abs()).exp();
-                let denom = 1.0 + e;
-                let (sp, sig) = if z >= 0.0 {
-                    n_pos += 1;
-                    pos_comp_sum += e / denom;
-                    (u + eta * e.ln_1p(), 1.0 / denom)
-                } else {
-                    let s = e / denom;
-                    neg_sig_sum += s;
-                    (eta * e.ln_1p(), s)
-                };
-                sum_v += inv_tail * sp;
-                weights.push(inv_n * inv_tail * sig);
-            }
-            let count_diff = (n as f64) * (1.0 - alpha) - (n_pos as f64);
-            let d_obj_dw = (count_diff + (pos_comp_sum - neg_sig_sum)) * (inv_n * inv_tail);
-            Ok((w + inv_n * sum_v, w, weights, d_obj_dw))
-        }
-        OceRiskMeasure::QuadraticMse {
-            variance_weight: lam,
-        } => {
-            let mean_l = losses.iter().sum::<f64>() * inv_n;
-            let mut var_acc = 0.0;
-            let weights: Vec<f64> = losses
-                .iter()
-                .map(|&l| {
-                    let diff = l - mean_l;
-                    var_acc += diff * diff;
-                    inv_n * (1.0 + lam * diff)
-                })
-                .collect();
-            Ok((mean_l + 0.5 * lam * var_acc * inv_n, mean_l, weights, 0.0))
-        }
-    }
+    let (_, rho, w, weights, d_obj_dw) =
+        evaluate_oce_excess_risk_and_weights(losses, risk, fixed_w, None)?;
+    Ok((rho, w, weights, d_obj_dw))
 }
 
 // ---------------------------------------------------------------------------
@@ -1527,6 +1972,50 @@ pub struct HedgingEvaluationReport {
     pub max_abs_position: Vec<f64>,
 }
 
+fn report_mean(total: AntitheticMean<f64>) -> Result<f64, DeepHedgingError> {
+    total
+        .finish_with_reciprocal()
+        .ok()
+        .filter(|m| m.is_finite())
+        .ok_or(DeepHedgingError::NonFinite("hedging report mean"))
+}
+
+fn path_mean(values: impl Iterator<Item = f64>) -> Result<f64, DeepHedgingError> {
+    let mut total = AntitheticMean::new(false);
+    for v in values {
+        total.push(v);
+    }
+    report_mean(total)
+}
+
+fn root_mean_square(values: &[f64], center: f64) -> f64 {
+    let n = values.len() as f64;
+    let precise = narrow_sample(values, center).then(|| wide_mean(values));
+    let deviations = values.iter().map(|&x| match precise {
+        Some(mean) => (Wide::from_f64(x) - mean).to_f64(),
+        None => x - center,
+    });
+    let ms = deviations.clone().map(|x| x * x).sum::<f64>() * (1.0 / n);
+    if ms.is_normal() || deviations.clone().all(|x| x == 0.0) {
+        return ms.sqrt();
+    }
+    // Scale before squaring when the second moment cannot be stored in cash units.
+    let scale = values.iter().map(|v| v.abs()).fold(center.abs(), f64::max);
+    let ssq = values
+        .iter()
+        .zip(deviations)
+        .map(|(&x, d)| {
+            if d.is_finite() {
+                d / scale
+            } else {
+                x / scale - center / scale
+            }
+        })
+        .map(|d| d * d)
+        .sum::<f64>();
+    scale * (ssq / n).sqrt()
+}
+
 /// Evaluate per-path hedges `hedges[path][step][asset]` ($N \times M \times d$) on `batch`.
 pub fn evaluate_hedging_strategy(
     batch: &HedgingPathBatch,
@@ -1535,6 +2024,26 @@ pub fn evaluate_hedging_strategy(
     friction: &FrictionConfig,
     risk_measure: OceRiskMeasure,
     baseline_risk: f64,
+) -> Result<HedgingEvaluationReport, DeepHedgingError> {
+    evaluate_hedging_strategy_with_excess_baseline(
+        batch,
+        payoffs,
+        hedges,
+        friction,
+        risk_measure,
+        baseline_risk,
+        None,
+    )
+}
+
+fn evaluate_hedging_strategy_with_excess_baseline(
+    batch: &HedgingPathBatch,
+    payoffs: &[f64],
+    hedges: &[Vec<Vec<f64>>],
+    friction: &FrictionConfig,
+    risk_measure: OceRiskMeasure,
+    baseline_risk: f64,
+    excess_baseline_override: Option<f64>,
 ) -> Result<HedgingEvaluationReport, DeepHedgingError> {
     let (n_paths, m, d) = batch.validate()?;
     friction.validate(d)?;
@@ -1556,7 +2065,7 @@ pub fn evaluate_hedging_strategy(
             "evaluate_hedging_strategy hedges",
         ));
     }
-    if !baseline_risk.is_finite() {
+    if !baseline_risk.is_finite() || excess_baseline_override.is_some_and(|eb| !eb.is_finite()) {
         return Err(DeepHedgingError::NonFinite("baseline_risk"));
     }
 
@@ -1564,19 +2073,41 @@ pub fn evaluate_hedging_strategy(
     let df_t = dfs[m];
     let inv_n = 1.0 / (n_paths as f64);
     let (mut unfunded_pnl, mut losses) = (Vec::with_capacity(n_paths), Vec::with_capacity(n_paths));
-    let (mut s_pay, mut s_gain, mut s_prop, mut s_quad, mut s_tsh, mut s_tnot) =
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let mut totals: [_; 6] = std::array::from_fn(|_| AntitheticMean::new(false));
+    let (mut s_prop, mut s_quad) = (0.0, 0.0);
+    let (mut extra_shares, mut extra_notional) = (Wide::ZERO, Wide::ZERO);
     let (mut init_hedge, mut sum_abs, mut max_abs) =
         (vec![0.0_f64; d], vec![0.0_f64; d], vec![0.0_f64; d]);
     let mut trade = vec![0.0_f64; d];
     let mut prev = vec![0.0_f64; d];
+    let build_gain_terms = |p: usize| -> Vec<(Wide, [f64; 2])> {
+        let t0 = batch.times[0];
+        let r = batch.risk_free_rate;
+        let mut terms = Vec::with_capacity(2 * m * d + 3);
+        for k in 0..m {
+            let dt = batch.times[k + 1] - batch.times[k];
+            let df_start = wide_exp(-r * (batch.times[k] - t0));
+            for i in 0..d {
+                let cur = hedges[p][k][i];
+                if cur == 0.0 {
+                    continue;
+                }
+                let df_end =
+                    wide_exp(batch.dividend_yields[i] * dt - r * (batch.times[k + 1] - t0));
+                terms.push((df_end, [cur, batch.spots[p][k + 1][i]]));
+                terms.push((-df_start, [cur, batch.spots[p][k][i]]));
+            }
+        }
+        terms
+    };
 
     for p in 0..n_paths {
         if hedges[p].len() != m {
             return Err(dim_err(m, hedges[p].len(), "hedges steps"));
         }
         prev.fill(0.0);
-        let (mut gain, mut prop_c, mut quad_c, mut t_sh, mut t_not) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut gain, mut gross_gain, mut prop_c, mut quad_c, mut t_sh, mut t_not) =
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         for k in 0..=m {
             if k == m && !friction.terminal_liquidation {
                 continue;
@@ -1596,12 +2127,23 @@ pub fn evaluate_hedging_strategy(
                 if k < m {
                     sum_abs[i] += cur.abs();
                     max_abs[i] = max_abs[i].max(cur.abs());
-                    gain += cur * ds_all[p][k][i];
+                    let step_gain = cur * ds_all[p][k][i];
+                    gain += step_gain;
+                    gross_gain += step_gain.abs();
                 }
                 let du = cur - prev[i];
                 trade[i] = du;
-                t_sh += du.abs();
-                t_not += s_k[i] * du.abs();
+                let shares = t_sh + du.abs();
+                let notional = t_not + s_k[i] * du.abs();
+                if shares.is_finite() && notional.is_finite() {
+                    t_sh = shares;
+                    t_not = notional;
+                } else {
+                    // A single round trip can exceed the range of its path average.
+                    let qty = Wide::from_f64(cur.max(prev[i])) - Wide::from_f64(cur.min(prev[i]));
+                    extra_shares = extra_shares + qty;
+                    extra_notional = extra_notional + qty * s_k[i];
+                }
                 let c_sc = friction.prop_scale(i, s_k[i], dfs[k]);
                 if c_sc > 0.0 {
                     prop_c += c_sc * smooth_abs_val_d1_d2(du, friction.smoothing_eps).0;
@@ -1609,74 +2151,144 @@ pub fn evaluate_hedging_strategy(
                 prev[i] = cur;
             }
             if friction.has_quadratic() {
-                let q_term: f64 = (0..d)
-                    .map(|i| {
-                        (0..d)
-                            .map(|j| trade[i] * friction.quadratic_impact[i][j] * trade[j])
-                            .sum::<f64>()
-                    })
-                    .sum();
-                quad_c += 0.5 * dfs[k] * q_term;
+                friction.accrue_impact(&trade, dfs[k], &mut quad_c, &mut [])?;
             }
+        }
+        let mut gain_terms: Option<Vec<(Wide, [f64; 2])>> = None;
+        if !gain.is_finite()
+            || !gross_gain.is_finite()
+            || (gross_gain > 0.0 && gain.abs() <= f64::EPSILON.sqrt() * gross_gain)
+        {
+            let terms = build_gain_terms(p);
+            gain = f64::sum_products(&terms);
+            gain_terms = Some(terms);
         }
         let disc_z = df_t * payoffs[p];
         if !disc_z.is_finite() {
             return Err(DeepHedgingError::NonFinite("payoffs"));
         }
-        let pnl = gain - prop_c - quad_c - disc_z;
+        let mut pnl = gain - prop_c - quad_c - disc_z;
+        let gross_pnl = gross_gain.max(gain.abs()) + prop_c + quad_c + disc_z.abs();
+        if !pnl.is_finite()
+            || !gross_pnl.is_finite()
+            || (gross_pnl > 0.0 && pnl.abs() <= f64::EPSILON.sqrt() * gross_pnl)
+        {
+            let mut terms = gain_terms.unwrap_or_else(|| build_gain_terms(p));
+            if prop_c != 0.0 {
+                terms.push((Wide::from_f64(-1.0), [prop_c, 1.0]));
+            }
+            if quad_c != 0.0 {
+                terms.push((Wide::from_f64(-1.0), [quad_c, 1.0]));
+            }
+            if payoffs[p] != 0.0 {
+                let df_m = wide_exp(-batch.risk_free_rate * (batch.times[m] - batch.times[0]));
+                terms.push((-df_m, [payoffs[p], 1.0]));
+            }
+            pnl = f64::sum_products(&terms);
+        }
         unfunded_pnl.push(pnl);
         losses.push(-pnl);
-        s_pay += disc_z;
-        s_gain += gain;
+        for (sum, v) in totals
+            .iter_mut()
+            .zip([disc_z, gain, prop_c, quad_c, t_sh, t_not])
+        {
+            sum.push(v);
+        }
         s_prop += prop_c;
         s_quad += quad_c;
-        s_tsh += t_sh;
-        s_tnot += t_not;
     }
 
-    let (hedged_risk, oce_shift_w, _, _) =
-        evaluate_oce_risk_and_weights(&losses, risk_measure, None)?;
-    let indifference_price = hedged_risk - baseline_risk;
+    let (excess_hedged_risk, hedged_risk, oce_shift_w, _, _) =
+        evaluate_oce_excess_risk_and_weights(&losses, risk_measure, None, None)?;
+    let indifference_price = match excess_baseline_override {
+        Some(eb) => excess_hedged_risk - eb,
+        None => {
+            let rho_0 = risk_measure.zero_wealth_risk();
+            if rho_0 == 0.0 {
+                hedged_risk - baseline_risk
+            } else if (baseline_risk - rho_0).is_finite() {
+                excess_hedged_risk - (baseline_risk - rho_0)
+            } else {
+                hedged_risk - baseline_risk
+            }
+        }
+    };
+    if !indifference_price.is_finite() {
+        return Err(DeepHedgingError::NonFinite("indifference_price"));
+    }
     let funded_pnl: Vec<f64> = unfunded_pnl
         .iter()
         .map(|&x| indifference_price + x)
         .collect();
     let funded_losses: Vec<f64> = funded_pnl.iter().map(|&x| -x).collect();
-    let mean_u = unfunded_pnl.iter().sum::<f64>() * inv_n;
-    let std_u = (unfunded_pnl
-        .iter()
-        .map(|&x| (x - mean_u).powi(2))
-        .sum::<f64>()
-        * inv_n)
-        .max(0.0)
-        .sqrt();
+    let mean_u = path_mean(unfunded_pnl.iter().copied())?;
+    let mean_hedging_error = path_mean(funded_pnl.iter().copied())?;
+    let hedging_error_std = root_mean_square(&unfunded_pnl, mean_u);
+    let hedging_error_rmse = root_mean_square(&funded_pnl, 0.0);
     let (var_95, cvar_95) = empirical_var_cvar(&losses, 0.95);
     let (_, cvar_99) = empirical_var_cvar(&losses, 0.99);
     let (_, funded_cvar_95) = empirical_var_cvar(&funded_losses, 0.95);
-    for v in &mut init_hedge {
-        *v *= inv_n;
+    for (i, v) in init_hedge.iter_mut().enumerate() {
+        *v = if v.is_finite() {
+            *v * inv_n
+        } else {
+            path_mean(hedges.iter().map(|p| p[0][i]))?
+        };
     }
-    for v in &mut sum_abs {
-        *v *= inv_n / (m as f64);
+    for (i, v) in sum_abs.iter_mut().enumerate() {
+        *v = if v.is_finite() {
+            *v * (inv_n / m as f64)
+        } else {
+            path_mean(hedges.iter().flatten().map(|row| row[i].abs()))?
+        };
+    }
+    let [pay, gains, prop, quad, shares, notional] = totals.map(report_mean);
+    let (mean_proportional_cost, mean_quadratic_cost) = (prop?, quad?);
+    let turnover = |mean, extra: Wide| (Wide::from_f64(mean) + extra / n_paths as f64).to_f64();
+    let mean_turnover_shares = turnover(shares?, extra_shares);
+    let mean_turnover_notional = turnover(notional?, extra_notional);
+    let mean_total_transaction_cost = if (s_prop + s_quad).is_finite() {
+        (s_prop + s_quad) * inv_n
+    } else {
+        mean_proportional_cost + mean_quadratic_cost
+    };
+    if [
+        hedging_error_std,
+        hedging_error_rmse,
+        mean_total_transaction_cost,
+        mean_turnover_shares,
+        mean_turnover_notional,
+        cvar_95,
+        cvar_99,
+        funded_cvar_95,
+    ]
+    .iter()
+    .any(|v| !v.is_finite())
+    {
+        return Err(DeepHedgingError::NonFinite("hedging report"));
     }
 
     Ok(HedgingEvaluationReport {
-        mean_hedging_error: funded_pnl.iter().sum::<f64>() * inv_n,
-        hedging_error_std: std_u,
-        hedging_error_rmse: (funded_pnl.iter().map(|&x| x * x).sum::<f64>() * inv_n).sqrt(),
+        mean_hedging_error,
+        hedging_error_std,
+        hedging_error_rmse,
         unfunded_pnl,
         funded_pnl,
         hedged_risk,
         baseline_risk,
         indifference_price,
         oce_shift_w,
-        mean_payoff: s_pay * inv_n,
-        mean_trading_gains: s_gain * inv_n,
-        mean_proportional_cost: s_prop * inv_n,
-        mean_quadratic_cost: s_quad * inv_n,
-        mean_total_transaction_cost: (s_prop + s_quad) * inv_n,
-        mean_turnover_shares: s_tsh * inv_n,
-        mean_turnover_notional: s_tnot * inv_n,
+        mean_payoff: if payoffs.iter().all(|&v| v == payoffs[0]) {
+            df_t * payoffs[0]
+        } else {
+            pay?
+        },
+        mean_trading_gains: gains?,
+        mean_proportional_cost,
+        mean_quadratic_cost,
+        mean_total_transaction_cost,
+        mean_turnover_shares,
+        mean_turnover_notional,
         var_95,
         cvar_95,
         cvar_99,
@@ -1694,7 +2306,7 @@ fn evaluate_bsm_delta_hedge_benchmark_with_baseline(
     is_call: bool,
     friction: &FrictionConfig,
     risk_measure: OceRiskMeasure,
-    baseline_risk: f64,
+    baseline: (f64, f64),
 ) -> Result<HedgingEvaluationReport, DeepHedgingError> {
     let (n_paths, m, d) = batch.validate()?;
     if d != 1 {
@@ -1744,13 +2356,14 @@ fn evaluate_bsm_delta_hedge_benchmark_with_baseline(
         }
         hedges.push(ph);
     }
-    evaluate_hedging_strategy(
+    evaluate_hedging_strategy_with_excess_baseline(
         batch,
         &payoffs,
         &hedges,
         friction,
         risk_measure,
-        baseline_risk,
+        baseline.0,
+        Some(baseline.1),
     )
 }
 
@@ -1771,12 +2384,12 @@ pub fn evaluate_bsm_delta_hedge_benchmark(
         is_call,
         friction,
         risk_measure,
-        risk_measure.zero_wealth_risk(),
+        (risk_measure.zero_wealth_risk(), 0.),
     )
 }
 
 // ---------------------------------------------------------------------------
-// Policy Architecture 1: Globally Convex Path-Signature Optimal Hedging
+// Policy Architecture 1: Path-Signature Optimal Hedging
 // ---------------------------------------------------------------------------
 
 /// Feature representation for [`SignatureHedgingEngine`].
@@ -1790,7 +2403,7 @@ pub enum SignatureHedgingBasis {
     MarkovianSpotPoly { degree: usize },
 }
 
-/// Linear parameterization mode preserving strict global convexity in $(\Theta, w)$.
+/// Linear parameterization of the hedge in the policy weights.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum SignaturePolicyMode {
     /// Time-indexed $\delta_0 = \theta_0$, $\delta_k = \Theta_k \Phi_{\text{sig}}(t_k, \hat{X}_{0:t_k})$ for $k \ge 1$.
@@ -1809,6 +2422,7 @@ pub struct SignatureHedgingConfig {
     /// Convex exponential-smoothing recurrent inertia $\alpha \in [0, 1)$ for `SharedWeights`:
     /// $\delta_k = \alpha \delta_{k-1} + (1 - \alpha)\Theta \Phi_k$ (`0.0` = disabled).
     pub recurrent_inertia: f64,
+    /// Add the variance paths as channels of the signature or log-signature.
     pub include_variance_channel: bool,
     pub ridge_lambda: f64,
     pub risk_measure: OceRiskMeasure,
@@ -1859,6 +2473,9 @@ impl SignatureHedgingConfig {
             SignatureHedgingBasis::MarkovianSpotPoly { degree: 0 } => {
                 return Err(invalid("MarkovianSpotPoly degree must be >= 1"));
             }
+            SignatureHedgingBasis::MarkovianSpotPoly { .. } if self.include_variance_channel => {
+                return Err(invalid("MarkovianSpotPoly is a spot-only basis"));
+            }
             _ => {}
         }
         Ok(())
@@ -1867,6 +2484,9 @@ impl SignatureHedgingConfig {
 
 #[derive(Clone, Debug)]
 struct SignatureFeatureLayout {
+    policy_mode: SignaturePolicyMode,
+    recurrent_inertia: f64,
+    n_steps: usize,
     basis: SignatureHedgingBasis,
     truncation_level: usize,
     channels: usize,
@@ -1881,14 +2501,13 @@ fn build_signature_layout(
     batch: &HedgingPathBatch,
     config: &SignatureHedgingConfig,
 ) -> Result<SignatureFeatureLayout, DeepHedgingError> {
-    let (_, _, d) = batch.validate()?;
+    let (_, n_steps, d) = batch.validate()?;
     let spot_anchor = batch.spots[0][0].clone();
-    let var_anchor = if config.include_variance_channel
-        && !matches!(
-            config.basis,
-            SignatureHedgingBasis::MarkovianSpotPoly { .. }
-        ) {
-        batch.variances.as_ref().map(|v| v[0][0].clone())
+    let var_anchor = if config.include_variance_channel {
+        let vars = batch.variances.as_ref().ok_or_else(|| {
+            invalid("requested variance channels are missing from the training paths")
+        })?;
+        Some(vars[0][0].clone())
     } else {
         None
     };
@@ -1935,6 +2554,9 @@ fn build_signature_layout(
         }
     };
     Ok(SignatureFeatureLayout {
+        policy_mode: config.policy_mode,
+        recurrent_inertia: config.recurrent_inertia,
+        n_steps,
         basis: config.basis,
         truncation_level: config.truncation_level,
         channels,
@@ -1946,6 +2568,39 @@ fn build_signature_layout(
     })
 }
 
+fn validate_prediction_path(
+    times: &[f64],
+    path_spots: &[Vec<f64>],
+    d: usize,
+) -> Result<(), DeepHedgingError> {
+    if times.len() < 2 || path_spots.len() != times.len() {
+        return Err(invalid(
+            "times and path_spots must have matching length >= 2",
+        ));
+    }
+    if times.iter().any(|t| !t.is_finite()) {
+        return Err(DeepHedgingError::NonFinite("predict_path_hedges times"));
+    }
+    if !times.windows(2).all(|w| w[1] > w[0]) {
+        return Err(invalid("times must be strictly increasing"));
+    }
+    if !(times[times.len() - 1] - times[0]).is_finite() {
+        return Err(DeepHedgingError::NonFinite("hedging time span"));
+    }
+    for step in path_spots {
+        if step.len() != d {
+            return Err(dim_err(d, step.len(), "path_spots asset_dim"));
+        }
+        if step.iter().any(|s| !s.is_finite()) {
+            return Err(DeepHedgingError::NonFinite("path_spots"));
+        }
+        if step.iter().any(|&s| s <= 0.0) {
+            return Err(invalid("all spot prices must be > 0"));
+        }
+    }
+    Ok(())
+}
+
 fn build_augmented_path_f64(
     layout: &SignatureFeatureLayout,
     times: &[f64],
@@ -1955,7 +2610,7 @@ fn build_augmented_path_f64(
     let m = times.len() - 1;
     let d = layout.spot_anchor.len();
     let t0 = times[0];
-    let span = (times[m] - t0).max(1e-12);
+    let span = times[m] - t0;
     if let Some(va) = &layout.var_anchor {
         let pv = path_vars.ok_or_else(|| {
             invalid(
@@ -1999,19 +2654,16 @@ fn compute_path_features_f64(
     times: &[f64],
     path_spots: &[Vec<f64>],
     path_vars: Option<&[Vec<f64>]>,
-    recurrent_inertia: f64,
-    policy_mode: SignaturePolicyMode,
 ) -> Result<Vec<Vec<f64>>, DeepHedgingError> {
     let augmented = build_augmented_path_f64(layout, times, path_spots, path_vars)?;
-    compute_path_features(layout, &augmented, recurrent_inertia, policy_mode)
+    compute_path_features(layout, &augmented)
 }
 
 fn compute_path_features<T: Real>(
     layout: &SignatureFeatureLayout,
     augmented: &[impl AsRef<[T]>],
-    recurrent_inertia: f64,
-    policy_mode: SignaturePolicyMode,
 ) -> Result<Vec<Vec<T>>, DeepHedgingError> {
+    let (recurrent_inertia, policy_mode) = (layout.recurrent_inertia, layout.policy_mode);
     let mut steps = Vec::with_capacity(augmented.len());
     match layout.basis {
         SignatureHedgingBasis::TruncatedSignature | SignatureHedgingBasis::LogSignatureLyndon => {
@@ -2038,7 +2690,10 @@ fn compute_path_features<T: Real>(
             for row in augmented {
                 let row = row.as_ref();
                 let xs = &row[1..];
-                let mut feat = Vec::with_capacity(layout.feature_dim);
+                let mut feat = Vec::new();
+                feat.try_reserve_exact(layout.feature_dim).map_err(|_| {
+                    DeepHedgingError::SignatureError("MarkovianSpotPoly allocation failed".into())
+                })?;
                 feat.push(T::one());
                 if include_tau {
                     feat.push(row[0]);
@@ -2075,6 +2730,16 @@ fn compute_path_features<T: Real>(
     Ok(steps)
 }
 
+fn policy_dimension(mode: SignaturePolicyMode, m: usize, d: usize, f_dim: usize) -> Option<usize> {
+    let len = match mode {
+        SignaturePolicyMode::TimeIndexed => {
+            (m - 1).checked_mul(d)?.checked_mul(f_dim)?.checked_add(d)?
+        }
+        SignaturePolicyMode::SharedWeights => d.checked_mul(f_dim)?,
+    };
+    (len <= isize::MAX as usize / size_of::<f64>()).then_some(len)
+}
+
 #[inline]
 fn block_off_len(
     mode: SignaturePolicyMode,
@@ -2095,7 +2760,7 @@ fn block_off_len(
     }
 }
 
-/// Fitted globally convex path-signature hedging model.
+/// Fitted path-signature hedging model.
 #[derive(Clone, Debug)]
 pub struct SignatureHedgingModel {
     pub weights: Vec<f64>,
@@ -2106,8 +2771,14 @@ pub struct SignatureHedgingModel {
     pub asset_dim: usize,
     pub n_steps: usize,
     pub feature_dim: usize,
+    /// Gradient infinity norm at the fitted weights and OCE shift.
     pub train_kkt_grad_inf_norm: f64,
+    /// Accepted Newton updates and L-BFGS iterations across training stages,
+    /// including trial and polishing stages, excluding the baseline fit.
+    /// A failed L-BFGS line search is charged the stage budget.
     pub train_iterations: usize,
+    /// Includes machine-precision stopping criteria for sharp smoothing.
+    /// Inspect [`Self::train_kkt_grad_inf_norm`] for the actual residual.
     pub train_converged: bool,
     layout: SignatureFeatureLayout,
 }
@@ -2129,17 +2800,7 @@ impl SignatureHedgingModel {
         path_spots: &[Vec<f64>],
         path_vars: Option<&[Vec<f64>]>,
     ) -> Result<Vec<Vec<f64>>, DeepHedgingError> {
-        if times.len() < 2 || path_spots.len() != times.len() {
-            return Err(invalid(
-                "times and path_spots must have matching length >= 2",
-            ));
-        }
-        if times.iter().any(|t| !t.is_finite()) {
-            return Err(DeepHedgingError::NonFinite("predict_path_hedges times"));
-        }
-        if !times.windows(2).all(|w| w[1] > w[0]) {
-            return Err(invalid("times must be strictly increasing"));
-        }
+        validate_prediction_path(times, path_spots, self.asset_dim)?;
         let (d, f_dim) = (self.asset_dim, self.feature_dim);
         if d == 0
             || f_dim == 0
@@ -2148,29 +2809,22 @@ impl SignatureHedgingModel {
         {
             return Err(invalid("inconsistent SignatureHedgingModel dimensions"));
         }
-        let m = times.len() - 1;
-        if matches!(self.config.policy_mode, SignaturePolicyMode::TimeIndexed) {
-            if self.n_steps == 0 {
-                return Err(invalid(
-                    "TimeIndexed SignatureHedgingModel requires n_steps >= 1",
-                ));
-            }
-            if m != self.n_steps {
-                return Err(dim_err(self.n_steps, m, "predict_path_hedges n_steps"));
-            }
+        if self.config.policy_mode != self.layout.policy_mode
+            || self.config.basis != self.layout.basis
+            || self.config.truncation_level != self.layout.truncation_level
+            || self.config.recurrent_inertia != self.layout.recurrent_inertia
+            || self.config.include_variance_channel != self.layout.var_anchor.is_some()
+            || self.n_steps != self.layout.n_steps
+        {
+            return Err(invalid("inconsistent signature policy or feature settings"));
         }
-        let expected_weights_len = match self.config.policy_mode {
-            SignaturePolicyMode::TimeIndexed => self
-                .n_steps
-                .saturating_sub(1)
-                .checked_mul(d)
-                .and_then(|v| v.checked_mul(f_dim))
-                .and_then(|v| v.checked_add(d))
-                .ok_or_else(|| invalid("SignatureHedgingModel weights dimension overflow"))?,
-            SignaturePolicyMode::SharedWeights => d
-                .checked_mul(f_dim)
-                .ok_or_else(|| invalid("SignatureHedgingModel weights dimension overflow"))?,
-        };
+        let m = times.len() - 1;
+        if matches!(self.config.policy_mode, SignaturePolicyMode::TimeIndexed) && m != self.n_steps
+        {
+            return Err(dim_err(self.n_steps, m, "predict_path_hedges n_steps"));
+        }
+        let expected_weights_len = policy_dimension(self.config.policy_mode, m, d, f_dim)
+            .ok_or_else(|| invalid("SignatureHedgingModel weights dimension overflow"))?;
         if weights.len() != expected_weights_len {
             return Err(dim_err(
                 expected_weights_len,
@@ -2181,25 +2835,7 @@ impl SignatureHedgingModel {
         if weights.iter().any(|w| !w.is_finite()) {
             return Err(DeepHedgingError::NonFinite("SignatureHedgingModel weights"));
         }
-        for step in path_spots {
-            if step.len() != d {
-                return Err(dim_err(d, step.len(), "path_spots asset_dim"));
-            }
-            if step.iter().any(|s| !s.is_finite()) {
-                return Err(DeepHedgingError::NonFinite("path_spots"));
-            }
-            if step.iter().any(|&s| s <= 0.0) {
-                return Err(invalid("all spot prices must be > 0"));
-            }
-        }
-        let feats = compute_path_features_f64(
-            &self.layout,
-            times,
-            path_spots,
-            path_vars,
-            self.config.recurrent_inertia,
-            self.config.policy_mode,
-        )?;
+        let feats = compute_path_features_f64(&self.layout, times, path_spots, path_vars)?;
         let mut out = Vec::with_capacity(m);
         for (k, feat_k) in feats.iter().enumerate() {
             let mut row = Vec::with_capacity(d);
@@ -2234,8 +2870,10 @@ impl SignatureHedgingModel {
                 "SignatureHedgingModel::evaluate asset_dim",
             ));
         }
-        let baseline_risk = match self.config.baseline_mode {
-            IndifferenceBaselineMode::ZeroHedge => self.config.risk_measure.zero_wealth_risk(),
+        let (baseline_risk, excess_baseline_risk) = match self.config.baseline_mode {
+            IndifferenceBaselineMode::ZeroHedge => {
+                (self.config.risk_measure.zero_wealth_risk(), 0.0)
+            }
             IndifferenceBaselineMode::OptimalTrading => {
                 let zeros = vec![0.0_f64; n_paths];
                 let mut bh = Vec::with_capacity(n_paths);
@@ -2248,15 +2886,15 @@ impl SignatureHedgingModel {
                         pv,
                     )?);
                 }
-                evaluate_hedging_strategy(
+                let base_rep = evaluate_hedging_strategy(
                     eval_paths,
                     &zeros,
                     &bh,
                     &self.config.friction,
                     self.config.risk_measure,
-                    0.0,
-                )?
-                .hedged_risk
+                    self.config.risk_measure.zero_wealth_risk(),
+                )?;
+                (base_rep.hedged_risk, base_rep.indifference_price)
             }
         };
         let mut hedges = Vec::with_capacity(n_paths);
@@ -2264,13 +2902,14 @@ impl SignatureHedgingModel {
             let pv = eval_paths.variances.as_ref().map(|v| v[p].as_slice());
             hedges.push(self.predict_path_hedges(&eval_paths.times, &eval_paths.spots[p], pv)?);
         }
-        evaluate_hedging_strategy(
+        evaluate_hedging_strategy_with_excess_baseline(
             eval_paths,
             payoffs,
             &hedges,
             &self.config.friction,
             self.config.risk_measure,
             baseline_risk,
+            Some(excess_baseline_risk),
         )
     }
 
@@ -2284,7 +2923,9 @@ impl SignatureHedgingModel {
     }
 }
 
-/// Globally convex path-signature optimal hedging engine.
+/// Path-signature optimal hedging engine. Entropic risk and smooth CVaR
+/// preserve convexity under the supported convex trading costs. See
+/// [`OceRiskMeasure::QuadraticMse`] for the mean–variance case.
 pub struct SignatureHedgingEngine;
 
 impl SignatureHedgingEngine {
@@ -2296,9 +2937,8 @@ impl SignatureHedgingEngine {
         let (n_paths, m, d) = train_paths.validate()?;
         config.validate(d)?;
         let layout = build_signature_layout(train_paths, config)?;
-        let prob = ConvexSignatureProblem::new(train_paths, payoffs, &layout, config)?;
-        let sol = solve_convex_signature_problem(&prob, false)?;
-        let weights = sol.z_star[..prob.theta_dim].to_vec();
+        let mut prob = ConvexSignatureProblem::new(train_paths, payoffs, &layout, config)?;
+        let mut sol = solve_convex_signature_problem(&prob, false)?;
 
         let compute_shift_w = |p_ref: &ConvexSignatureProblem<'_>,
                                z_star: &[f64],
@@ -2334,16 +2974,18 @@ impl SignatureHedgingEngine {
                 (Vec::new(), config.risk_measure.zero_wealth_shift_w())
             }
             IndifferenceBaselineMode::OptimalTrading => {
-                let zeros = vec![0.0_f64; n_paths];
-                let bprob = ConvexSignatureProblem::new(train_paths, &zeros, &layout, config)?;
-                let bsol = solve_convex_signature_problem(&bprob, false)?;
-                let bshift = compute_shift_w(&bprob, &bsol.z_star, &zeros)?;
-                (bsol.z_star[..bprob.theta_dim].to_vec(), bshift)
+                // Only the liability changes. Keep the path features and discounted increments.
+                prob.disc_payoffs.fill(0.0);
+                let mut baseline = solve_convex_signature_problem(&prob, false)?;
+                let shift = compute_shift_w(&prob, &baseline.z_star, &prob.disc_payoffs)?;
+                baseline.z_star.truncate(prob.theta_dim);
+                (baseline.z_star, shift)
             }
         };
 
+        sol.z_star.truncate(prob.theta_dim);
         Ok(SignatureHedgingModel {
-            weights,
+            weights: sol.z_star,
             oce_shift_w,
             zero_liability_weights,
             zero_liability_w,

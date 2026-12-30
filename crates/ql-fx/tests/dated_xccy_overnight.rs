@@ -311,6 +311,21 @@ fn daily_spread_risk_is_an_implicit_root_including_mixed_second_derivatives() {
 }
 
 #[test]
+fn nested_curve_risk_cancels_at_the_fair_daily_spread() {
+    use ql_ad::Jet1;
+    type J = Jet1<Dual2<1>>;
+    let t = trade(0, 2, true, [1.1, 0.95]);
+    let today = d(2024, 8, 5);
+    let mut curves = R.map(J::from_f64);
+    curves[1] = J::variable(Dual2::variable(R[1], 0));
+    let mut spreads = S.map(J::from_f64);
+    let value = t.price(today, curves, spreads).unwrap();
+    spreads[0] = value.fair_base_spread.unwrap();
+    let repriced = t.price(today, curves, spreads).unwrap();
+    close(repriced.npv.dv.d2[0][0], 0., 1e-6);
+}
+
+#[test]
 fn daily_spread_domain_past_reset_and_zero_gearing_are_not_affine_fallbacks() {
     let now = d(2024, 8, 5);
     let mixed = trade(1, 0, true, [1.1, 0.95]);

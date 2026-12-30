@@ -1,7 +1,7 @@
 //! Center small Gaussian exponentials at their *true mean*, including when
 //! opposite first-order loadings cancel and the leading random term is quadratic.
 use super::{TwoAssetError as E, atom, check};
-use ql_ad::{Real, try_ift_lift_1d};
+use ql_ad::{Real, try_ift_lift_1d_iterated};
 use ql_math::brent_solve;
 
 pub(super) const MAX_LOAD: f64 = 0.001;
@@ -17,6 +17,21 @@ fn sum_err(a: f64, b: f64) -> (f64, f64) {
 pub(super) fn gap<T: Real>(a: [T; 2], b: [T; 2], cash: T, k: T, raw: T) -> T {
     let x = a[0].val() * b[0].val();
     let y = a[1].val() * b[1].val();
+    if !raw.all_lanes_finite()
+        || !(x + y).is_finite()
+        || [x, y]
+            .iter()
+            .enumerate()
+            .any(|(i, v)| !v.is_normal() && a[i].val() != 0. && b[i].val() != 0.)
+    {
+        let w = ql_ad::ScaledJetCoeff::from_f64(1.);
+        return T::sum_products(&[
+            (w, [a[0], b[0]]),
+            (w, [a[1], b[1]]),
+            (w, [cash, T::one()]),
+            (-w, [k, T::one()]),
+        ]);
+    }
     let (ab, e) = sum_err(x, y);
     let (mean, e1) = sum_err(ab, cash.val());
     let (d, e2) = sum_err(mean, -k.val());
@@ -36,11 +51,20 @@ pub(super) struct Center<T: Real> {
     powers: [T; N + 1],
 }
 impl<T: Real> Center<T> {
-    pub(super) fn new(a: [T; 2], p: [T; 2]) -> Self {
+    pub(super) fn new(a: [T; 2], p: [T; 2], net: T) -> Self {
         let mut c = [T::zero(); N + 1];
-        c[0] = a[0] + a[1];
-        let v = a[0] * p[0] + a[1] * p[1];
-        c[1] = gap(a, p, T::zero(), T::zero(), v);
+        c[0] = net;
+        c[1] = if net.val() == a[0].val() + a[1].val() {
+            let v = a[0] * p[0] + a[1] * p[1];
+            gap(a, p, T::zero(), T::zero(), v)
+        } else {
+            let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+            T::sum_products(&[
+                (one, [a[0], p[0]]),
+                (-one, [a[0], p[1]]),
+                (one, [net, p[1]]),
+            ])
+        };
         for n in 2..=N {
             let k = n as f64;
             c[n] = (c[n - 1] * ((p[0] + p[1]) / k)) - ((c[n - 2] * p[0]) / k) * (p[1] / (k - 1.));
@@ -101,8 +125,9 @@ pub(super) fn cuts(
     gap0: f64,
     tilt: f64,
     limit: f64,
+    net: f64,
 ) -> Result<(Vec<f64>, bool, bool), E> {
-    let c = Center::new(a, p);
+    let c = Center::new(a, p, net);
     let term = |z: f64| c.value(z, gap0) + (a[0] * (p[0] * (z - p[0] * 0.5)).exp()) * tilt.exp_m1();
     let mut nodes = vec![-limit, limit];
     let (ap, bq) = (a[0] * p[0], a[1] * p[1]);
@@ -138,42 +163,51 @@ pub(super) fn cuts(
     Ok((roots, inside > 0., tangent))
 }
 pub(super) fn moments<T: Real>(
-    a: [T; 2],
-    p: [T; 2],
+    factor: &mut super::line::OneFactor<'_, T>,
     mean: T,
     gap: T,
     call: bool,
     at: bool,
+    dr: Option<[T; 3]>,
 ) -> Result<[T; 3], E> {
+    let (a, p, sum) = (factor.amounts, factor.loads, factor.net);
     let same = p[0] - p[1];
-    let sum = a[0] + a[1];
     if same.val() == 0. && sum.val() == 0. {
         return atom(
             mean,
             gap,
             call,
             at,
-            same.has_nonzero_derivative_lanes() || sum.has_nonzero_derivative_lanes(),
-        );
+            same.has_nonzero_derivative_lanes()
+                || sum.has_nonzero_derivative_lanes()
+                || dr.is_some(),
+        )
+        .map(|v| factor.constant(v));
     }
-    let ctr = Center::new(a, p);
+    let ctr = Center::new(a, p, sum);
     if ctr.c[1..].iter().all(|x| x.val() == 0.) && gap.val() == 0. {
         return Err(E::Numerical);
     }
-    let (roots, mut positive, tangent) =
-        cuts(a.map(Real::val), p.map(Real::val), gap.val(), 0., LIMIT)?;
+    let (roots, mut positive, tangent) = cuts(
+        a.map(Real::val),
+        p.map(Real::val),
+        gap.val(),
+        0.,
+        LIMIT,
+        sum.val(),
+    )?;
     let active = [a[0], a[1], p[0], p[1], gap]
         .iter()
         .any(Real::has_nonzero_derivative_lanes);
-    if tangent && active {
+    if tangent && (active || dr.is_some()) {
         return Err(E::UndefinedRisk);
     }
     if roots.is_empty() {
-        return Ok(if positive == call {
+        return Ok(factor.constant(if positive == call {
             [if call { gap } else { -gap }, T::one(), mean]
         } else {
             [T::zero(); 3]
-        });
+        }));
     }
     let mut low = None;
     let mut out = [T::zero(); 3];
@@ -182,19 +216,10 @@ pub(super) fn moments<T: Real>(
         let high = if let Some(x) = r {
             let z = T::from_f64(x);
             if active {
-                let slope = check(ctr.derivative(z, 1))?;
-                let scale = slope.val().abs();
-                if scale == 0. {
-                    return Err(E::UndefinedRisk);
-                }
+                let slope = ql_ad::TapeScope::probe(|| ctr.derivative(z, 1).val());
                 Some(
-                    try_ift_lift_1d(
-                        x,
-                        |z| ctr.value(z, gap) / scale,
-                        slope / scale,
-                        ctr.derivative(z, 2).val() / scale,
-                    )
-                    .map_err(|_| E::UndefinedRisk)?,
+                    try_ift_lift_1d_iterated(x, slope, |z| ctr.value(z, gap))
+                        .map_err(|_| E::UndefinedRisk)?,
                 )
             } else {
                 Some(z)
@@ -202,7 +227,24 @@ pub(super) fn moments<T: Real>(
         } else {
             None
         };
+        if let (Some(dr), Some(z)) = (dr, high) {
+            let x = [0, 1].map(|i| a[i] * (p[i] * (z - p[i] * 0.5)).exp());
+            let deriv = [ctr.derivative(z, 1), ctr.derivative(z, 2)];
+            let delta = super::line::correlation_terms(
+                x,
+                p,
+                z,
+                [mean - gap, gap - sum],
+                dr,
+                sign,
+                Some(deriv),
+            );
+            for j in 0..3 {
+                out[j] += delta[j];
+            }
+        }
         if positive == call {
+            factor.record(low, high);
             let close = low.zip(high).filter(|&(l, h): &(T, T)| {
                 (h.val() - l.val()) * (1. + l.val().abs().max(h.val().abs())) < 0.3
             });

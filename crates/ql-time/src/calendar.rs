@@ -21,6 +21,15 @@ mod taiwan;
 pub(crate) const START_DAY: i32 = -25_567; // 1900-01-01 relative to 1970-01-01
 pub(crate) const END_DAY: i32 = 67_934; // 2155-12-31
 const N_WORDS: usize = 1461;
+type YearDates = (i32, &'static [&'static [u16]]);
+
+fn weekday_on_or_after(y: i32, m: u8, d: u8, w: Weekday) -> Date {
+    let mut k = Date::from_ymd(y, m, d).expect("annual calendar date");
+    while k.weekday() != w {
+        k = k.add_days(1);
+    }
+    k
+}
 
 pub(crate) const fn weekday_bit(w: Weekday) -> u8 {
     1 << w as u8
@@ -188,6 +197,9 @@ impl BitsetCalendar {
     pub fn us_sofr() -> Self {
         Self::us_market(UsMarket::Sofr)
     }
+    /// NYSE full-day closures, retaining Saturday and Sunday weekends throughout.
+    /// Historical observance follows the NYSE's [2011 holiday and special closing record](
+    /// https://web.archive.org/web/20150711120027id_/http://www1.nyse.com/pdfs/closings.pdf).
     pub fn us_nyse() -> Self {
         Self::us_market(UsMarket::Nyse)
     }
@@ -226,28 +238,28 @@ impl BitsetCalendar {
                 c.nth_weekday(y, 2, Weekday::Monday, 3);
                 c.last_weekday(y, 5, Weekday::Monday);
             } else {
-                c.observed_fixed(y, 2, 22, true); // Washington's Birthday
-                c.observed_fixed(y, 5, 30, true); // Memorial Day
+                // NYSE Friday observance began July 1959. May 29, 1970 was open.
+                c.observed_fixed(y, 2, 22, !nyse || y >= 1960); // Washington's Birthday
+                c.observed_fixed(y, 5, 30, !nyse || (1960..1970).contains(&y)); // Memorial Day
             }
-            if !libor && !fedwire {
+            if !libor && !fedwire && !(nyse && matches!(y, 1906 | 1907)) {
                 c.add_easter(y, -2);
             }
             if y >= juneteenth_start {
                 c.observed_fixed(y, 6, 19, !fedwire);
             }
+            let friday = !fedwire && (!nyse || y >= 1959);
             if libor && y >= 2015 {
                 c.add_fixed(y, 7, 4);
             } else {
-                c.observed_fixed(y, 7, 4, !fedwire);
+                c.observed_fixed(y, 7, 4, friday);
             }
             c.nth_weekday(y, 9, Weekday::Monday, 1);
-            c.nth_weekday(y, 11, Weekday::Thursday, 4);
-            c.observed_fixed(y, 12, 25, !fedwire);
+            c.observed_fixed(y, 12, 25, friday);
             if nyse {
-                if y <= 1968 || (y <= 1980 && y % 4 == 0) {
-                    c.nth_weekday(y, 11, Weekday::Tuesday, 1); // election day
-                }
+                c.nyse_holidays(y);
             } else {
+                c.nth_weekday(y, 11, Weekday::Thursday, 4);
                 if legacy || y >= 1971 {
                     c.nth_weekday(y, 10, Weekday::Monday, 2); // Columbus Day
                 }
@@ -264,15 +276,39 @@ impl BitsetCalendar {
             }
         }
         if nyse {
+            c.close_range((1914, 7, 31), (1914, 11, 27)); // World War I
+            c.close_range((1933, 3, 6), (1933, 3, 14)); // bank holiday
             for (y, m, d) in [
+                (1900, 12, 24),
+                (1901, 7, 5),
+                (1901, 9, 19),
+                (1903, 4, 22),
+                (1917, 6, 5),
+                (1918, 1, 28),
+                (1918, 2, 4),
+                (1918, 2, 11),
+                (1918, 9, 12),
+                (1919, 3, 25),
+                (1919, 5, 6),
+                (1919, 9, 10),
+                (1923, 8, 3),
+                (1923, 8, 10),
+                (1927, 6, 13),
+                (1929, 11, 1),
+                (1929, 11, 29),
+                (1945, 8, 15),
+                (1945, 8, 16),
+                (1945, 12, 24),
                 (1954, 12, 24),
                 (1956, 12, 24),
                 (1958, 12, 26),
                 (1961, 5, 29),
                 (1963, 11, 25),
                 (1965, 12, 24),
+                (1968, 2, 12),
                 (1968, 4, 9),
                 (1968, 7, 5),
+                (1968, 11, 11),
                 (1969, 2, 10),
                 (1969, 3, 31),
                 (1969, 7, 21),
@@ -290,14 +326,40 @@ impl BitsetCalendar {
             ] {
                 c.add_fixed(y, m, d);
             }
-            // Wednesday closures during the 1968 paperwork crisis.
+            // During the 1968 paperwork crisis a holiday replaced the Wednesday closure.
             let mut d = Date::from_ymd(1968, 6, 12).expect("valid closure date");
             while d.year() == 1968 {
-                c.set(d, false);
+                if (-2..=2).all(|offset| c.is_business_day(d.add_days(offset))) {
+                    c.set(d, false);
+                }
                 d = d.add_days(7);
             }
         }
         c
+    }
+    fn nyse_holidays(&mut self, y: i32) {
+        if y <= 1953 {
+            self.observed_fixed(y, 2, 12, false); // Lincoln's Birthday
+            if y >= 1909 {
+                self.observed_fixed(y, 10, 12, false); // Columbus Day
+            }
+            if matches!(y, 1918 | 1921 | 1934..=1953) {
+                self.observed_fixed(y, 11, 11, false); // Armistice Day
+            }
+        }
+        if y <= 1968 || (y <= 1980 && y % 4 == 0) {
+            // Election Day is the Tuesday after the first Monday.
+            let monday =
+                crate::nth_weekday_of_month(y, 11, Weekday::Monday, 1).expect("valid November");
+            self.set(monday.add_days(1), false);
+        }
+        // Thanksgiving moved from the last to the penultimate Thursday in
+        // 1939, then to the fourth Thursday from 1942.
+        match y {
+            ..=1938 => self.last_weekday(y, 11, Weekday::Thursday),
+            1940 | 1941 => self.nth_weekday(y, 11, Weekday::Thursday, 3),
+            _ => self.nth_weekday(y, 11, Weekday::Thursday, 4),
+        }
     }
     pub fn uk_settlement() -> Self {
         let mut c = Self::weekend_only();
@@ -323,6 +385,23 @@ impl BitsetCalendar {
             let d = Date::from_days(day);
             if (self.weekend_mask & weekday_bit(d.weekday())) == 0 {
                 self.set(d, true);
+            }
+        }
+    }
+    fn close_range(&mut self, start: (i32, u8, u8), end: (i32, u8, u8)) {
+        let lo = Date::from_ymd(start.0, start.1, start.2).expect("valid range start");
+        let hi = Date::from_ymd(end.0, end.1, end.2).expect("valid range end");
+        for day in lo.days()..=hi.days() {
+            self.set(Date::from_days(day), false);
+        }
+    }
+    // Consecutive annual rows, each containing dates as MMDD.
+    fn apply_year_dates(&mut self, (start, rows): YearDates, open: bool) {
+        for (i, days) in rows.iter().enumerate() {
+            for &md in *days {
+                let d = Date::from_ymd(start + i as i32, (md / 100) as u8, (md % 100) as u8)
+                    .expect("valid tabulated date");
+                self.set(d, open);
             }
         }
     }
@@ -571,31 +650,14 @@ impl BitsetCalendar {
         if n == 0 {
             return self.try_adjust(d, bdc);
         }
-        let months = match p {
-            Period::Days(n) | Period::Frequency(n, Frequency::Daily) => {
-                return self.seek_business_day(d, n);
-            }
-            Period::Weeks(n) | Period::Frequency(n, Frequency::Weekly) => {
-                let serial = i64::from(d.0) + 7 * i64::from(n);
-                let date =
-                    Date::from_days(i32::try_from(serial).map_err(|_| TimeError::OutOfRange)?);
-                return self.try_adjust(date, bdc);
-            }
-            Period::Frequency(_, Frequency::Once | Frequency::NoFrequency) => {
-                return Err(TimeError::InvalidSchedule(
-                    "advance requires a recurring frequency",
-                ));
-            }
-            Period::Months(n) => i64::from(n),
-            Period::Years(n) => 12 * i64::from(n),
-            Period::Frequency(n, f) => i64::from(n) * i64::from(f.months()),
-        };
-
-        if bdc == BusinessDayConvention::Unadjusted {
-            return d.shift_months(months, eom && d.is_civil_month_end());
+        if matches!(p, Period::Days(_) | Period::Frequency(_, Frequency::Daily)) {
+            return self.seek_business_day(d, n);
         }
-        let shifted = d.shift_months(months, false)?;
-        if eom && self.try_is_end_of_month(d)? {
+        if bdc == BusinessDayConvention::Unadjusted {
+            return d.try_add_period(p, eom);
+        }
+        let shifted = d.try_add_period(p, false)?;
+        if eom && p.months() != 0 && self.try_is_end_of_month(d)? {
             return self.try_end_of_month(shifted);
         }
         self.try_adjust(shifted, bdc)

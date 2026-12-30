@@ -1037,6 +1037,73 @@ fn closed_form_ow_dual_dual2_and_arena_tape_match_central_fd() {
 }
 
 #[test]
+fn execution_grid_dimensions_fail_before_overflowing_storage() {
+    let kernel = PropagatorKernelSpec::ExponentialMatrix {
+        cross_impact: vec![vec![1.]],
+        resilience_rate: 1.,
+    };
+    for size in [usize::MAX, usize::MAX / 2, i32::MAX as usize + 1] {
+        let result = solve_glft_spectral_market_making(&GlftSpectralSpec {
+            max_inventory_q: size,
+            risk_aversion_gamma: 0.1,
+            volatility_sigma: 1.,
+            arrival_baseline_a: 1.,
+            fill_decay_k: 1.,
+            horizon: 1.,
+        });
+        assert_eq!(result.unwrap_err(), PropagatorExecutionError::InvalidInput);
+        assert_eq!(
+            verify_no_price_manipulation_spd(&kernel, &[vec![1.]], 1., size),
+            Err(PropagatorExecutionError::InvalidInput)
+        );
+    }
+    assert_eq!(
+        build_nystrom_propagator_blocks(&kernel, 1., usize::MAX).unwrap_err(),
+        PropagatorExecutionError::InvalidInput
+    );
+    assert!(build_nystrom_propagator_blocks(&kernel, f64::from_bits(1), 2).is_err());
+}
+
+#[test]
+fn rejected_impact_blocks_restore_the_callers_tape() {
+    use ql_ad::TapeScope;
+    let _scope = TapeScope::guard();
+    let (impact, beta, horizon) =
+        TapeScope::with_active(|t| (t.input(f64::MAX), t.input(0.), t.input(4.)));
+    let kernel = PropagatorKernelSpec::ExponentialMatrix {
+        cross_impact: vec![vec![impact]],
+        resilience_rate: beta,
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(build_nystrom_propagator_blocks(&kernel, horizon, 1).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn tiny_risk_weight_cannot_hide_indefinite_covariance() {
+    for phi in [1., 1e-12, 1e-28] {
+        let s = MultiAssetPropagatorSpec {
+            initial_inventory: vec![1.],
+            horizon: 1.,
+            num_steps: 2,
+            kernel: PropagatorKernelSpec::ExponentialMatrix {
+                cross_impact: vec![vec![1.]],
+                resilience_rate: 1.,
+            },
+            temporary_impact: vec![vec![1.]],
+            risk_aversion_phi: phi,
+            covariance: vec![vec![-1.]],
+            terminal_target: TerminalExecutionTarget::ExactFullLiquidation,
+            alpha_signal: None,
+        };
+        assert_eq!(
+            solve_multi_asset_propagator_execution(&s).unwrap_err(),
+            PropagatorExecutionError::InvalidInput
+        );
+    }
+}
+
+#[test]
 fn input_validation_guards_reject_nonfinite_and_invalid_domains() {
     assert_eq!(
         solve_glft_spectral_market_making(&GlftSpectralSpec {
@@ -1273,5 +1340,121 @@ fn glft_cole_hopf_primal_parity_near_overflow_boundary() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn power_law_cells_match_direct_integrals_and_gamma_curvature() {
+    use ql_ad::Dual2;
+    use ql_math::quadrature::gauss_legendre;
+    type D = Dual2<1>;
+    // Lagged cells integrate the kernel against the triangular overlap.
+    // Differentiate the integrand independently with respect to gamma.
+    let rule = gauss_legendre(32);
+    for (delta, g, lag) in [
+        (0., 1. - 1e-14, 29),
+        (1e-16, 8., 35),
+        (1e12, 0.6, 0),
+        (1e12, 1., 1),
+        (1e12, 2., 2),
+        (0.25, 1., 6),
+        (0.25, 2., 6),
+    ] {
+        let gamma = D::variable(g, 0);
+        let cross_impact_spd = vec![vec![D::one()]];
+        let kernel = if delta == 0. {
+            PropagatorKernelSpec::PowerLawFactorized {
+                cross_impact_spd,
+                gamma,
+            }
+        } else {
+            PropagatorKernelSpec::RegularizedPowerLaw {
+                cross_impact_spd,
+                gamma,
+                shift_delta: D::from_value(delta),
+            }
+        };
+        let blocks = build_nystrom_propagator_blocks(&kernel, D::from_value(36.), 36).unwrap();
+        let actual = blocks[lag][0][0];
+        let mut reference = [0.; 3];
+        for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+            let t = (1. + node) * 0.5;
+            for x in [t, -t] {
+                if lag == 0 && x < 0. {
+                    continue;
+                }
+                let scale = delta + lag as f64 + x;
+                let v = 0.5 * weight * (1. - t) * scale.powf(-g);
+                let d = -scale.ln();
+                reference[0] += v;
+                reference[1] += v * d;
+                reference[2] += v * d * d;
+            }
+        }
+        for (x, y) in [actual.val, actual.d1[0], actual.d2[0][0]]
+            .into_iter()
+            .zip(reference)
+        {
+            assert!(
+                (x - y).abs() <= 2e-12 * (reference[0] + y.abs()),
+                "δ={delta} γ={g} lag={lag} {x} vs {y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tiny_impact_units_still_enforce_symmetry_and_dissipativity() {
+    for s in [1., 1e-40] {
+        let mut spec = ClosedFormMultiAssetOwSpec {
+            initial_inventory: vec![1., -0.5],
+            cross_impact_gamma: vec![vec![s, s * 0.1], vec![0., s]],
+            resilience_theta: vec![vec![1., 0.], vec![0., 1.]],
+            horizon: 1.,
+        };
+        assert_eq!(
+            solve_closed_form_multi_asset_ow(&spec),
+            Err(PropagatorExecutionError::InvalidInput)
+        );
+        spec.cross_impact_gamma[0][1] = 0.;
+        spec.resilience_theta[1][1] = -0.5;
+        assert_eq!(
+            solve_closed_form_multi_asset_ow(&spec),
+            Err(PropagatorExecutionError::NonDissipativeCrossImpact)
+        );
+    }
+}
+
+#[test]
+fn glft_long_run_quotes_and_normalized_risk_match_the_three_state_ground_mode() {
+    type D = ql_ad::Dual2<1>;
+    let c = D::from_value;
+    let sigma = D::variable(1., 0);
+    // For Q=1 the ground vector is proportional to (1,r,1).
+    // β = 1 in the base time unit and r² − α r − 2 = 0.
+    let a = sigma * sigma * 0.5;
+    let r = (a + (a * a + 8.).sqrt()) * 0.5;
+    let quote = c(2_f64.ln()) - r.ln();
+    let center = r * (r + 2.) / (r * r + 2.);
+    for (unit, t) in [(1_f64, 1e20), (1e-190, 1000.), (1e190, 1000.)] {
+        let v = solve_glft_spectral_market_making(&GlftSpectralSpec {
+            max_inventory_q: 1,
+            risk_aversion_gamma: c(1.),
+            volatility_sigma: sigma * unit.sqrt(),
+            arrival_baseline_a: c(4. * unit),
+            fill_decay_k: c(1.),
+            horizon: c(t / unit),
+        })
+        .unwrap();
+        for (x, y) in [
+            (v.ask_half_spread_at(1).unwrap(), quote),
+            (v.infinite_horizon_ask_at(1).unwrap(), quote),
+            (v.cole_hopf_v0[1], center),
+        ] {
+            assert!((x.val - y.val).abs() < 2e-12, "{unit} {t} {x:?} vs {y:?}");
+            assert!((x.d1[0] - y.d1[0]).abs() < 2e-12);
+            assert!((x.d2[0][0] - y.d2[0][0]).abs() < 2e-11);
+        }
+        assert!((v.generator_eigenvalues[0] / unit - (a - r).val).abs() < 2e-13);
     }
 }

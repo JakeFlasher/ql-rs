@@ -1,6 +1,8 @@
 //! Turfus sinh-OU backward-looking RFR caplets.
+use super::willems_and_fmm::{RfrRateType, hw_accrual_deviation, hw_optionlet_pv};
 use ql_ad::{Dual, RationalJet2Term, RationalJetCoeff, Real, ScaledJetCoeff};
-use ql_curves::YieldTermStructure;
+use ql_curves::{YieldTermStructure, log_discount_ratio};
+use ql_math::ou_moments::decay_ratio;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SinhOuRfrCapletSpec<T: Real = f64> {
@@ -27,44 +29,6 @@ pub struct SinhOuRfrCapletValuation<T: Real = f64> {
     pub c2_skew: T,
     pub c3_smile: T,
 }
-
-fn sinh_ou_phi_r<T: Real>(alpha: T, t: f64, v: f64) -> T {
-    let tau = (v - t).max(0.0);
-    (-alpha * tau).exp()
-}
-
-fn sinh_ou_sigma_rr<T: Real>(alpha: T, sigma: T, t: f64, v: f64) -> T {
-    let tau = (v - t).max(0.0);
-    let s2 = sigma * sigma;
-    let x = -alpha * (2.0 * tau);
-    if x.val().abs() <= 0.25 {
-        // expm1(x)/x through x^13, retaining the alpha Hessian at zero.
-        let mut series = T::one();
-        for k in (2..=14).rev() {
-            series = T::one() + x * series / k as f64;
-        }
-        s2 * tau * series
-    } else {
-        -s2 * x.exp_m1() / (alpha * 2.0)
-    }
-}
-
-fn sinh_ou_psi_r<T: Real>(alpha: T, sigma: T, gamma: T, t: f64, v: f64) -> T {
-    (gamma * gamma * sinh_ou_sigma_rr(alpha, sigma, t, v) * 0.5).exp()
-}
-
-const GL4_NODES: [f64; 4] = [
-    -0.861_136_311_594_052_6,
-    -0.339_981_043_584_856_3,
-    0.339_981_043_584_856_3,
-    0.861_136_311_594_052_6,
-];
-const GL4_WEIGHTS: [f64; 4] = [
-    0.347_854_845_137_453_8,
-    0.652_145_154_862_546_1,
-    0.652_145_154_862_546_1,
-    0.347_854_845_137_453_8,
-];
 
 // GL14 nodes, weights and integrated cardinal polynomials on [0, 1].
 // Rounded from 180-digit values into non-overlapping double-double limbs.
@@ -326,23 +290,6 @@ const GL14_INTEGRALS: [[Dd; 14]; 14] = [
         Dd(0.008779865082937965, 6.9010299521266805e-19),
     ],
 ];
-
-fn sinh_ou_sigma_rz<T: Real>(alpha: T, sigma: T, gamma: T, t: f64, v: f64) -> T {
-    if v <= t + 1e-12 {
-        return T::zero();
-    }
-    let mid = 0.5 * (t + v);
-    let half = 0.5 * (v - t);
-    let mut sum = T::zero();
-    for m in 0..4 {
-        let u = mid + half * GL4_NODES[m];
-        let integrand = sinh_ou_psi_r(alpha, sigma, gamma, t, u)
-            * sinh_ou_phi_r(alpha, u, v)
-            * sinh_ou_sigma_rr(alpha, sigma, t, u);
-        sum += integrand * (half * GL4_WEIGHTS[m]);
-    }
-    sum
-}
 
 // Third GL14 limbs, rounded from 180-digit nodes and cardinal integrals.
 const GL14_NODES_LOW: [f64; 14] = [
@@ -3940,151 +3887,253 @@ fn sinh_ou_remainder<R: SinhOuFloat>(
     jet.add((s2n * sum_2var.lift_s2g2(s.m, g.m)).lanes(), scale);
 }
 
-fn sinh_ou_b_star<T: Real>(alpha: T, sigma: T, gamma: T, t: f64, v: f64) -> T {
-    if v <= t + 1e-12 {
-        return T::zero();
-    }
-    let mid = 0.5 * (t + v);
-    let half = 0.5 * (v - t);
-    let mut sum = T::zero();
-    for m in 0..4 {
-        let u = mid + half * GL4_NODES[m];
-        let integrand = sinh_ou_psi_r(alpha, sigma, gamma, t, u) * sinh_ou_phi_r(alpha, t, u);
-        sum += integrand * (half * GL4_WEIGHTS[m]);
-    }
-    sum
+// The caplet expansion uses Sigma_rr/sigma² and excess dispersion
+// psi−1. These remain regular at zero diffusion and in the Gaussian limit.
+#[derive(Clone, Copy)]
+struct CapletOu<T> {
+    alpha: T,
+    half_smile: T,
 }
 
-fn sinh_ou_b_plus<T: Real>(alpha: T, sigma: T, gamma: T, t: f64, t1: f64, v: f64) -> T {
-    if v <= t1 + 1e-12 {
-        return T::zero();
+impl<T: Real> CapletOu<T> {
+    fn variance(self, t: f64) -> T {
+        decay_ratio(self.alpha * (2. * t)) * t
     }
-    let mid = 0.5 * (t1 + v);
-    let half = 0.5 * (v - t1);
-    let mut sum = T::zero();
-    for m in 0..4 {
-        let u = mid + half * GL4_NODES[m];
-        let integrand = sinh_ou_psi_r(alpha, sigma, gamma, t, u) * sinh_ou_phi_r(alpha, t1, u);
-        sum += integrand * (half * GL4_WEIGHTS[m]);
+
+    // Average over normalized elapsed time x in [0,1]. Subdivide long
+    // mean-reversion spans, keeping the quadrature work bounded.
+    fn average(self, span: f64, mut add: impl FnMut(f64, f64)) {
+        let size = (self.alpha.val().abs() + self.half_smile.val()) * span;
+        if size <= 0.25 {
+            let rule = ql_math::quadrature::gauss_legendre(8);
+            for (&z, &w) in rule.nodes().iter().zip(rule.weights()) {
+                add((1. + z) * 0.5, w * 0.5);
+            }
+        } else {
+            let x = self.alpha.val() * span;
+            // For a long span the loadings differ from their stationary
+            // values only near the two ends of the accrual.
+            let layer = if x > 96. { 48. / x } else { 1. };
+            let n = (size * layer / 1.5).ceil().clamp(1., 24.) as usize;
+            let h = layer / n as f64;
+            let mut panels = |offset: f64| {
+                for j in 0..n {
+                    for (z, w) in GL14_NODES.iter().zip(GL14_WEIGHTS) {
+                        add(offset + (j as f64 + z.0) * h, w.0 * h);
+                    }
+                }
+            };
+            panels(0.);
+            if layer < 1. {
+                panels(1. - layer);
+                add(0.5, 1. - 2. * layer);
+            }
+        }
     }
-    sum
+
+    // B+ divided by tenor, less the Gaussian decay ratio d. Substitute
+    // z = B_HW(v) / B_HW(t) so dB_HW = exp(-alpha*v) dv. The conditional
+    // variance becomes quadratic in z, even for many decay times.
+    fn b_excess(self, t: f64, d: T, q0: T) -> T {
+        let b = d * t;
+        let width = self.alpha * b;
+        let order = if self.half_smile.val() * (q0.val() + b.val()) < 0.1 {
+            8
+        } else {
+            24
+        };
+        let rule = ql_math::quadrature::gauss_legendre(order);
+        let mut adj = T::zero();
+        for (&node, &w) in rule.nodes().iter().zip(rule.weights()) {
+            let z = 0.5 * (node + 1.);
+            let phi = T::one() - width * z;
+            let q = q0 * phi * phi + b * (phi + 1.) * (0.5 * z);
+            adj += (self.half_smile * q).exp_m1() * w;
+        }
+        adj * d * 0.5
+    }
+
+    // Sigma_rz / (sigma² t), split into Gaussian and smile parts.
+    // Integrating by parts gives 2a² Sigma_rz/sigma² =
+    // psi(t) − phi(t) [1 + (a + half_smile) B*(t)].
+    fn covariance(self, t: f64, q: T) -> (T, T) {
+        let x = self.alpha * t;
+        let d = decay_ratio(x);
+        let excess = if x.val().abs() <= 0.5 {
+            // The analytic numerator vanishes quadratically near a=0.
+            let mut adj = T::zero();
+            self.average(t, |u, w| {
+                let r = self.variance(t * u);
+                adj += (-x * (1. - u)).exp() * r * (self.half_smile * r).exp_m1() * w;
+            });
+            adj
+        } else {
+            let b = self.b_excess(t, d, T::zero());
+            let rest = x * b + self.half_smile * t * (d + b);
+            ((self.half_smile * q).exp_m1() - (-x).exp() * rest) * (0.5 * t) / x / x
+        };
+        (d * d * (0.5 * t), excess)
+    }
 }
 
-/// Turfus & Romero-Bermudez (2023) analytic backward-looking compounded RFR & forward-looking
-/// term caplet/floorlet pricing with explicit smile ($\gamma$) and skew ($y^*$).
+/// Turfus and Romero-Bermúdez (2023), equations 5.19–5.36, with constant
+/// parameters and times in years. Supply an unstarted period 0 ≤ T1 ≤ T2.
+/// An empty period or a term reset today has no optionality. For these
+/// diagnostics the implied Hull–White volatility stays at input sigma.
+/// Invalid periods and nonpositive discount factors return NaN.
+///
+/// This is a first-order small-smile expansion. Negative approximations
+/// to the effective variance saturate at intrinsic. A nonpositive gross
+/// strike is always exercised on the cap side and needs no smile adjustment.
 pub fn price_sinh_ou_rfr_caplet<T: Real>(
     spec: &SinhOuRfrCapletSpec<T>,
     curve: &impl YieldTermStructure<T>,
 ) -> SinhOuRfrCapletValuation<T> {
-    let t1 = spec.start_time.max(0.0);
-    let t2 = spec.end_time.max(t1 + 1e-8);
-    let delta = t2 - t1;
-    let alpha = spec.alpha_mean_reversion;
-    let sigma = spec.sigma_short_rate;
-    let gamma = spec.gamma_smile;
-    let y_star = spec.y_star_skew;
-
-    let d1_df = curve.discount_factor(t1).max_val(T::from_f64(1e-12));
-    let d2_df = curve.discount_factor(t2).max_val(T::from_f64(1e-12));
-    let k_inv = T::one() + spec.strike * delta;
-
-    let mid = 0.5 * (t1 + t2);
-    let half = 0.5 * delta;
-    let mut u_nodes = [0.0_f64; 4];
-    let mut w_nodes = [0.0_f64; 4];
-    let mut phi_1u = [T::zero(); 4];
-    let mut sig_rr_1u = [T::zero(); 4];
-    let mut psi_1u = [T::zero(); 4];
-    let mut sig_rz_1u = [T::zero(); 4];
-    for m in 0..4 {
-        let u = mid + half * GL4_NODES[m];
-        u_nodes[m] = u;
-        w_nodes[m] = half * GL4_WEIGHTS[m];
-        phi_1u[m] = sinh_ou_phi_r(alpha, t1, u);
-        sig_rr_1u[m] = sinh_ou_sigma_rr(alpha, sigma, t1, u);
-        psi_1u[m] = (gamma * gamma * sig_rr_1u[m] * 0.5).exp();
-        sig_rz_1u[m] = sinh_ou_sigma_rz(alpha, sigma, gamma, t1, u);
-    }
-    let mut b_star_12 = T::zero();
-    let mut sig_zz_12 = T::zero();
-    for m in 0..4 {
-        b_star_12 += psi_1u[m] * phi_1u[m] * w_nodes[m];
-        sig_zz_12 += psi_1u[m] * sig_rz_1u[m] * w_nodes[m];
-    }
-    sig_zz_12 = sig_zz_12 * 2.0;
-    let sig_rr_01 = sinh_ou_sigma_rr(alpha, sigma, 0.0, t1);
-    let v_comp = b_star_12 * b_star_12 * sig_rr_01 + sig_zz_12;
-    let v_term = (b_star_12 * b_star_12 * sig_rr_01).max_val(T::from_f64(1e-14));
-    let v_base = if spec.is_backward_compounded {
-        v_comp.max_val(T::from_f64(1e-14))
-    } else {
-        v_term
-    };
-    let sqrt_v = v_base.sqrt();
-
-    let mut c1 = T::zero();
-    let mut c2 = T::zero();
-    let mut c3 = T::zero();
-    for m in 0..4 {
-        let u = u_nodes[m];
-        let w = w_nodes[m];
-        let sig_rr_0u = sinh_ou_sigma_rr(alpha, sigma, 0.0, u);
-        let y_st = gamma
-            * (y_star
-                - sinh_ou_b_plus(alpha, sigma, gamma, 0.0, u, t2) * sig_rr_0u
-                - sinh_ou_sigma_rz(alpha, sigma, gamma, 0.0, u));
-        let psi_val = if spec.is_backward_compounded {
-            (b_star_12 * phi_1u[m] * sig_rr_01
-                + sig_rz_1u[m]
-                + sinh_ou_b_plus(alpha, sigma, gamma, t1, u, t2) * sig_rr_1u[m])
-                / sqrt_v
-        } else {
-            (b_star_12 * phi_1u[m] * sig_rr_01) / sqrt_v
-        };
-        let psi0 = (gamma * gamma * sig_rr_0u * 0.5).exp();
-        let psi1 = psi_1u[m];
-        let ey = y_st.exp();
-        let emy = (-y_st).exp();
-        let ch = (ey + emy) * 0.5;
-        let sh = (ey - emy) * 0.5;
-        let psi_val2 = psi_val * psi_val;
-        c1 += (psi0 * ch - psi1) * psi_val * w;
-        c2 += psi0 * sh * gamma * psi_val2 * (0.5 * w);
-        c3 += psi0 * ch * gamma * gamma * psi_val2 * psi_val * (w / 6.0);
-    }
-
-    let dz_star = (k_inv * d2_df / d1_df).max_val(T::from_f64(1e-12)).ln();
-    let d2_0 = (-dz_star - v_base * 0.5) / sqrt_v;
-    let v_adj = sqrt_v * 2.0 * (c1 - c2 * d2_0 + c3 * (d2_0 * d2_0 - T::one()));
-    let v_eff = (v_base + v_adj).max_val(T::from_f64(1e-14));
-    let st_eff = v_eff.sqrt();
-    let d1 = (-dz_star + v_eff * 0.5) / st_eff;
-    let d2 = d1 - st_eff;
-    let npv = spec.notional
-        * if spec.is_caplet {
-            d1_df * d1.norm_cdf() - k_inv * d2_df * d2.norm_cdf()
-        } else {
-            k_inv * d2_df * (-d2).norm_cdf() - d1_df * (-d1).norm_cdf()
-        };
-
-    // Baseline Hull-White variance (gamma = 0) for implied HW short-rate volatility
-    let b_hw = sinh_ou_b_star(alpha, sigma, T::zero(), t1, t2);
-    let v_hw = if spec.is_backward_compounded {
-        (b_hw * b_hw * sig_rr_01 + sinh_ou_sigma_zz(alpha, sigma, T::zero(), t1, t2))
-            .max_val(T::from_f64(1e-14))
-    } else {
-        (b_hw * b_hw * sig_rr_01).max_val(T::from_f64(1e-14))
-    };
-    let implied_hw_vol = sigma * (v_eff / v_hw).sqrt();
-
-    SinhOuRfrCapletValuation {
+    let (t1, t2) = (spec.start_time, spec.end_time);
+    let span = t2 - t1;
+    let (alpha, sigma, gamma, y_star) = (
+        spec.alpha_mean_reversion,
+        spec.sigma_short_rate,
+        spec.gamma_smile,
+        spec.y_star_skew,
+    );
+    let flat = |npv, variance, vol, adjustment| SinhOuRfrCapletValuation {
         npv,
-        base_variance: v_base,
-        effective_variance: v_eff,
-        smile_skew_variance_adj: v_adj,
-        implied_hw_short_rate_vol: implied_hw_vol,
-        c1_shift: c1,
-        c2_skew: c2,
-        c3_smile: c3,
+        base_variance: variance,
+        effective_variance: variance,
+        implied_hw_short_rate_vol: vol,
+        smile_skew_variance_adj: adjustment,
+        c1_shift: adjustment,
+        c2_skew: adjustment,
+        c3_smile: adjustment,
+    };
+    let zero = T::zero();
+    let nan = T::from_f64(f64::NAN);
+    if !t1.is_finite()
+        || !t2.is_finite()
+        || t1 < 0.
+        || span < 0.
+        || ![alpha, sigma, gamma, y_star, spec.strike, spec.notional]
+            .iter()
+            .all(Real::all_lanes_finite)
+    {
+        return flat(nan, nan, nan, nan);
+    }
+    if span == 0. {
+        return flat(zero, zero, sigma, zero);
+    }
+    let (p0, p1) = (curve.discount_factor(t1), curve.discount_factor(t2));
+    if ![p0, p1]
+        .iter()
+        .all(|d| d.all_lanes_finite() && d.val() > 0.)
+    {
+        return flat(nan, nan, nan, nan);
+    }
+    let kind = if spec.is_backward_compounded {
+        RfrRateType::BackwardLooking
+    } else {
+        RfrRateType::ForwardLooking
+    };
+    let growth = log_discount_ratio(curve, t1, p0, t2, p1);
+    let accrual = spec.strike * span;
+    let pv = |st| {
+        hw_optionlet_pv(
+            p0,
+            p1,
+            accrual,
+            Some(growth),
+            st,
+            spec.notional,
+            spec.is_caplet,
+        )
+    };
+    if (!spec.is_backward_compounded && t1 == 0.)
+        || (sigma.val() == 0. && !sigma.has_nonzero_derivative_lanes())
+        || (gamma.val() == 0.
+            && (!T::needs_second_order() || !gamma.has_nonzero_derivative_lanes()))
+    {
+        let st = hw_accrual_deviation(alpha, sigma, t1, span, kind);
+        return flat(pv(st), st * st, sigma, zero);
+    }
+
+    let width = hw_accrual_deviation(alpha, T::one(), t1, span, kind);
+    if width.val() == 0. {
+        return flat(pv(zero), zero, sigma, zero);
+    }
+    let s = sigma.abs();
+    let vol_scale = s * span;
+    let smile = gamma * s;
+    let ou = CapletOu {
+        alpha,
+        half_smile: smile * smile * 0.5,
+    };
+    let start_var = ou.variance(t1);
+    let b_hw = decay_ratio(alpha * span);
+    let b_excess = ou.b_excess(span, b_hw, zero);
+    let b = b_hw + b_excess;
+    // Divide the variance by (sigma * span)² and all three coefficients
+    // by their known powers of sigma. No division by sigma is then needed.
+    let hw = width / span;
+    let mut extra = zero;
+    let (mut c1, mut c2, mut c3) = (zero, zero, zero);
+    ou.average(span, |x, w| {
+        let u = x * span;
+        let remaining = (1. - x) * span;
+        let phi = (-alpha * u).exp();
+        let q = ou.variance(u);
+        let prior = phi * phi * start_var;
+        let d = decay_ratio(alpha * remaining);
+        let b0 = d + ou.b_excess(remaining, d, q + prior);
+        let (rz0, rz0_excess) = ou.covariance(t1 + u, q + prior);
+        let rz = (rz0 + rz0_excess) * (t1 + u);
+        let y = gamma * (y_star - s * s * (b0 * remaining * (q + prior) + rz));
+        let dispersion = (ou.half_smile * q).exp_m1();
+        let psi = dispersion + 1.;
+        let mut loading = b * phi * start_var;
+        if spec.is_backward_compounded {
+            let b1 = d + ou.b_excess(remaining, d, q);
+            let (rz_hw, rz_excess) = ou.covariance(u, q);
+            extra += (dispersion * rz_hw + psi * rz_excess) * (2. * x * w);
+            loading += (rz_hw + rz_excess) * x + b1 * q * (1. - x);
+        }
+        let a = loading / hw;
+        let dpsi = (ou.half_smile * prior).exp_m1();
+        let psi0 = psi * (T::one() + dpsi);
+        let sh = (y * 0.5).sinh();
+        let coshm1 = sh * sh * 2.;
+        c1 += (psi * dpsi + psi0 * coshm1) * a * w;
+        c2 += psi0 * y.sinh() * gamma * a * a * (0.5 * w);
+        c3 += psi0 * (T::one() + coshm1) * gamma * gamma * a * a * a * (w / 6.);
+    });
+    let base = hw * hw + start_var * b_excess * (b + b_hw) + extra;
+    let root = base.sqrt();
+    let ratio = hw / root;
+    c1 *= ratio;
+    c2 *= ratio * ratio;
+    c3 *= ratio * ratio * ratio;
+    let adj = if accrual.val() <= -1. {
+        zero
+    } else {
+        // z = sigma*d2 in the unadjusted expansion.
+        let log_m = growth - accrual.ln_1p();
+        let z = (log_m / span - s * vol_scale * base * 0.5) / root;
+        root * 2. * (c1 - c2 * z + c3 * (z * z - s * s))
+    };
+    let effective = base + adj;
+    if !effective.all_lanes_finite() {
+        return flat(nan, nan, nan, nan);
+    }
+    let eff = effective.max_val(zero).sqrt();
+    let st = vol_scale * eff;
+    let st0 = vol_scale * root;
+    SinhOuRfrCapletValuation {
+        npv: pv(st),
+        base_variance: st0 * st0,
+        effective_variance: st * st,
+        smile_skew_variance_adj: vol_scale * vol_scale * adj.max_val(-base),
+        implied_hw_short_rate_vol: sigma * (eff / hw),
+        c1_shift: vol_scale * c1,
+        c2_skew: vol_scale * s * c2,
+        c3_smile: vol_scale * s * s * c3,
     }
 }

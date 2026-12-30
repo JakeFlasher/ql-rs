@@ -1,4 +1,4 @@
-use super::engine_dispatch::{bump_credit, try_price_cb};
+use super::engine_dispatch::{bump_credit, set_spot, try_price_cb, validate_price_inputs};
 use crate::afv::{
     AfvPdeConfig, CoupledClausePdeConfig, CtmcConfig, HestonCbConfig, TwoFactorCbConfig,
 };
@@ -11,7 +11,7 @@ use crate::lsmc::LsmcConfig;
 use crate::market::ConvertibleMarketSnapshot;
 use crate::resolve::ResolvedConvertibleBond;
 use crate::state::EventStateKey;
-use ql_ad::{Dual2, Real};
+use ql_ad::{Dual2, Real, ScaledJetCoeff};
 use ql_models::{CalibratedSlvModel, HestonParams, SlvLeverageSlice};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -239,17 +239,17 @@ impl RiskRequest {
                 )));
             }
         }
-        if !self.theta_days.is_finite()
-            || self.theta_days <= 0.0
-            || self.theta_days > f64::from(i32::MAX)
-            || (self.theta_days - self.theta_days.round()).abs() > 1e-12
-        {
-            return Err(CbPricingError::InvalidRequest(
-                "theta_days must be a positive whole number within the date range".into(),
-            ));
-        }
-        Ok(())
+        validate_theta_days(self.theta_days)
     }
+}
+
+pub(super) fn validate_theta_days(days: f64) -> Result<(), CbPricingError> {
+    if !(1.0..=f64::from(i32::MAX)).contains(&days) || days.fract() != 0.0 {
+        return Err(CbPricingError::InvalidRequest(
+            "theta_days must be a positive whole number within the date range".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -258,15 +258,18 @@ pub struct DiagnosticsRequestWithRisk {
     pub risk: RiskRequest,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Greeks {
+    /// Cash change per unit change in the quoted stock price.
     pub delta: f64,
     pub gamma: f64,
     pub vega: f64,
+    /// Ex-claim cash change per calendar day.
     pub theta: f64,
     pub rho: f64,
     /// Derivative per unit hazard, not per basis point.
     pub cs01: f64,
+    /// Signed cash changes per one-basis-point zero-rate shift at each pillar.
     pub key_rate_dv01: Vec<f64>,
 }
 
@@ -274,20 +277,6 @@ impl Greeks {
     /// Price change for a one-basis-point parallel hazard shift.
     pub fn cs01_per_bp(&self) -> f64 {
         self.cs01 * 1e-4
-    }
-}
-
-impl Default for Greeks {
-    fn default() -> Self {
-        Self {
-            delta: 0.0,
-            gamma: 0.0,
-            vega: 0.0,
-            theta: 0.0,
-            rho: 0.0,
-            cs01: 0.0,
-            key_rate_dv01: Vec::new(),
-        }
     }
 }
 
@@ -304,8 +293,10 @@ pub struct CbPricingRequest {
 pub struct BucketedCreditRiskReport {
     pub base_model_price: f64,
     pub pillar_times: Vec<f64>,
+    /// Signed cash changes per one-basis-point hazard shift at each pillar.
     pub key_rate_cs01: Vec<f64>,
     pub sum_key_rate_cs01: f64,
+    /// Signed cash change per one-basis-point parallel hazard shift.
     pub parallel_cs01: f64,
     pub recovery_upsilon: f64,
 }
@@ -327,8 +318,12 @@ pub struct ThetaDecompositionReport {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CbArbitrageMarketStep {
     pub valuation_date: ql_time::Date,
+    /// Closing prices in the share units in force on this date.
     pub market: ConvertibleMarketSnapshot,
+    /// Realized coupon cash per bond unit since the previous close, including
+    /// any coupon recovered at default. This replaces projected coupons.
     pub coupon_cash_per_unit: f64,
+    /// Realized dividend cash per opening share over the same interval.
     pub stock_dividend_per_share: f64,
 }
 
@@ -341,9 +336,11 @@ pub struct CbArbitrageConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CbArbitrageStepPnl {
     pub date: ql_time::Date,
+    /// Signed shares held per bond unit at the opening close.
     pub hedge_shares_per_unit: f64,
     pub cb_price_pnl: f64,
     pub short_equity_pnl: f64,
+    /// Total supplied coupons plus contractual principal and recovery received.
     pub coupon_carry_pnl: f64,
     pub short_dividend_drag_pnl: f64,
     pub short_borrow_cost_pnl: f64,
@@ -565,7 +562,7 @@ impl CbValuationCache {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CbClauseAttributionReport {
     pub risk_free_straight_bond: f64,
     pub credit_default_drag: f64,
@@ -577,7 +574,7 @@ pub struct CbClauseAttributionReport {
     pub total_model_price: f64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExtendedCbGreeks {
     pub base: Greeks,
     pub parity_delta: f64,
@@ -709,7 +706,7 @@ pub struct AscotValuationReport {
     pub implied_leverage: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SmoothAdCbGreeks {
     pub approx_price: f64,
     pub delta: f64,
@@ -725,16 +722,28 @@ pub struct SmoothAdCbGreeks {
 /// the conversion at this boundary so every downstream subtraction uses one
 /// unit system.
 #[inline]
-pub(super) fn cash_to_per_100(contract: &ResolvedConvertibleBond, cash: f64) -> f64 {
-    cash * 100.0 / contract.spec.spec.face_per_unit
+pub(crate) fn cash_to_per_100(contract: &ResolvedConvertibleBond, cash: f64) -> f64 {
+    let face = contract.spec.spec.face_per_unit;
+    let scaled = cash * 100.;
+    if scaled.is_finite() {
+        scaled / face
+    } else {
+        (ScaledJetCoeff::from_f64(cash) * 100. / face).to_f64()
+    }
 }
 
 #[inline]
 pub(super) fn per_100_to_cash(contract: &ResolvedConvertibleBond, price: f64) -> f64 {
-    price * contract.spec.spec.face_per_unit / 100.0
+    let face = contract.spec.spec.face_per_unit;
+    let scaled = price * face;
+    if scaled.is_finite() {
+        scaled / 100.
+    } else {
+        (ScaledJetCoeff::from_f64(price) * face / 100.).to_f64()
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LatticeAdCbGreeks {
     pub total_price: f64,
     pub bond_floor: f64,
@@ -749,6 +758,47 @@ pub struct LatticeAdCbGreeks {
     pub chi_conversion_price: f64,
 }
 
+const SURROGATE_VERSION: &str = "cb-chebyshev/v1";
+
+fn surrogate_coordinates(market: &ConvertibleMarketSnapshot) -> [f64; 4] {
+    [
+        market.spot,
+        market
+            .equity_surface
+            .as_ref()
+            .map_or(0.0, |s| s.flat_volatility),
+        -market.discount_factor(1.0).max(1e-300).ln(),
+        market.hazard_rate(1.0).max(0.0),
+    ]
+}
+
+impl CbFeatureRecord {
+    fn coordinates(&self) -> [f64; 4] {
+        [
+            self.spot,
+            self.flat_volatility,
+            self.zero_rate_1y,
+            self.hazard_rate_1y,
+        ]
+    }
+}
+
+fn training_bounds(records: &[CbFeatureRecord]) -> Result<[(f64, f64); 4], CbPricingError> {
+    let mut bounds = [(f64::INFINITY, f64::NEG_INFINITY); 4];
+    for record in records {
+        for ((lo, hi), value) in bounds.iter_mut().zip(record.coordinates()) {
+            if !value.is_finite() {
+                return Err(CbPricingError::InvalidRequest(
+                    "surrogate features must be finite".into(),
+                ));
+            }
+            *lo = lo.min(value);
+            *hi = hi.max(value);
+        }
+    }
+    Ok(bounds)
+}
+
 /// Extract the point-in-time feature vector consumed by the offline
 /// surrogate.  Only contract state and market observables available at the
 /// valuation date are used; trusted prices are supplied by the caller.
@@ -759,14 +809,7 @@ pub fn extract_cb_feature_record(
     trusted_bond_floor: f64,
     trusted_equity_value: f64,
 ) -> CbFeatureRecord {
-    let spot = market.spot;
-    let flat_volatility = market
-        .equity_surface
-        .as_ref()
-        .map_or(0.0, |surface| surface.flat_volatility);
-    let discount_1y = market.discount_factor(1.0).max(1e-300);
-    let zero_rate_1y = -discount_1y.ln();
-    let hazard_rate_1y = market.hazard_rate(1.0).max(0.0);
+    let [spot, flat_volatility, zero_rate_1y, hazard_rate_1y] = surrogate_coordinates(market);
     let remaining_maturity_years = contract
         .event_grid
         .times
@@ -857,39 +900,10 @@ pub fn generate_cb_surrogate_dataset(
             trusted.equity_value,
         ));
     }
-    let bounds = |values: Vec<f64>, name: &str| -> Result<(f64, f64), CbPricingError> {
-        if values.is_empty() || values.iter().any(|value| !value.is_finite()) {
-            return Err(CbPricingError::InvalidRequest(format!(
-                "surrogate {name} features must be finite"
-            )));
-        }
-        let mut lower = values[0];
-        let mut upper = values[0];
-        for value in values.into_iter().skip(1) {
-            lower = lower.min(value);
-            upper = upper.max(value);
-        }
-        Ok((lower, upper))
-    };
-    let spot_bounds = bounds(records.iter().map(|record| record.spot).collect(), "spot")?;
-    let vol_bounds = bounds(
-        records
-            .iter()
-            .map(|record| record.flat_volatility)
-            .collect(),
-        "volatility",
-    )?;
-    let rate_bounds = bounds(
-        records.iter().map(|record| record.zero_rate_1y).collect(),
-        "rate",
-    )?;
-    let credit_bounds = bounds(
-        records.iter().map(|record| record.hazard_rate_1y).collect(),
-        "credit",
-    )?;
+    let [spot_bounds, vol_bounds, rate_bounds, credit_bounds] = training_bounds(&records)?;
     Ok(CbSurrogateDataset {
         event_state_version: contract.state.event_version.0.clone(),
-        event_state_key: Some(contract.event_state_key(&contract.calendar)),
+        event_state_key: records[0].event_state_key.clone(),
         spot_bounds,
         vol_bounds,
         rate_bounds,
@@ -920,99 +934,75 @@ pub fn train_cb_chebyshev_surrogate(
             "Chebyshev degree, ridge, envelope, or dataset is outside its domain".into(),
         ));
     }
-    for (lower, upper) in [
+    let bounds = [
         dataset.spot_bounds,
         dataset.vol_bounds,
         dataset.rate_bounds,
         dataset.credit_bounds,
-    ] {
-        if !lower.is_finite() || !upper.is_finite() || lower > upper {
+    ];
+    if !valid_box(bounds) || bounds != training_bounds(&dataset.records)? {
+        return Err(CbPricingError::InvalidRequest(
+            "surrogate training bounds are outside their domain".into(),
+        ));
+    }
+    let frozen = dataset.records[0].frozen_inputs.as_ref().ok_or_else(|| {
+        CbPricingError::InvalidRequest("surrogate training requires frozen typed inputs".into())
+    })?;
+    for record in dataset.records.iter().chain(held_out_records) {
+        if dataset.event_state_key.is_none()
+            || record.event_state_version != dataset.event_state_version
+            || record.event_state_key != dataset.event_state_key
+        {
             return Err(CbPricingError::InvalidRequest(
-                "surrogate training bounds are outside their domain".into(),
+                "surrogate records have inconsistent event-state keys or versions".into(),
+            ));
+        }
+        let targets = [
+            record.trusted_model_price,
+            record.trusted_bond_floor,
+            record.trusted_equity_value,
+        ];
+        if targets.iter().any(|x| !x.is_finite())
+            || record.frozen_inputs.as_ref().is_none_or(|inputs| {
+                inputs.spec != frozen.spec
+                    || inputs.market.validate_for_pricing().is_err()
+                    || record.coordinates() != surrogate_coordinates(&inputs.market)
+                    || !surrogate_market_matches(&frozen.market, &inputs.market)
+            })
+        {
+            return Err(CbPricingError::InvalidRequest(
+                "surrogate sample is non-finite or inconsistent with its frozen inputs".into(),
             ));
         }
     }
-    if dataset.event_state_key.is_none()
-        || dataset.records.iter().any(|record| {
-            record.event_state_version != dataset.event_state_version
-                || record.event_state_key != dataset.event_state_key
-        })
-        || held_out_records.iter().any(|record| {
-            record.event_state_version != dataset.event_state_version
-                || record.event_state_key != dataset.event_state_key
-        })
-    {
-        return Err(CbPricingError::InvalidRequest(
-            "surrogate records have inconsistent event-state keys or versions".into(),
-        ));
-    }
-    let frozen = dataset
-        .records
-        .first()
-        .and_then(|record| record.frozen_inputs.as_ref())
-        .ok_or_else(|| {
-            CbPricingError::InvalidRequest("surrogate training requires frozen typed inputs".into())
-        })?;
-    if dataset
-        .records
-        .iter()
-        .chain(held_out_records)
-        .any(|record| {
-            record.frozen_inputs.as_ref().is_none_or(|inputs| {
-                inputs.spec != frozen.spec
-                    || !surrogate_market_matches(&frozen.market, &inputs.market)
-            })
-        })
-    {
-        return Err(CbPricingError::InvalidRequest(
-            "surrogate samples mix different frozen input families".into(),
-        ));
-    }
     let multi_indices = chebyshev_multi_indices(max_degree);
-    let rows = dataset
-        .records
-        .iter()
-        .map(|record| chebyshev_basis_row(record, dataset, max_degree))
-        .collect::<Vec<_>>();
-    let price_coefficients = solve_ridge_coefficients(
-        &rows,
-        &dataset
-            .records
-            .iter()
-            .map(|record| record.trusted_model_price)
-            .collect::<Vec<_>>(),
-        ridge_lambda,
-    )?;
-    let bond_floor_coefficients = solve_ridge_coefficients(
-        &rows,
-        &dataset
-            .records
-            .iter()
-            .map(|record| record.trusted_bond_floor)
-            .collect::<Vec<_>>(),
-        ridge_lambda,
-    )?;
-    let mut squared_error = 0.0;
-    for (row, record) in rows.iter().zip(dataset.records.iter()) {
-        let prediction = dot_coefficients(row, &price_coefficients);
-        let residual = prediction - record.trusted_model_price;
-        squared_error += residual * residual;
+    let row = |r: &CbFeatureRecord| chebyshev_basis_row(r.coordinates(), bounds, &multi_indices);
+    let rows = dataset.records.iter().map(row).collect::<Vec<_>>();
+    let (price_coefficients, bond_floor_coefficients) =
+        solve_ridge_coefficients(&rows, &dataset.records, ridge_lambda)?;
+    let mut error_norm = 0.0_f64;
+    for (basis, record) in rows.iter().zip(&dataset.records) {
+        let residual = dot_coefficients(basis, &price_coefficients) - record.trusted_model_price;
+        error_norm = error_norm.hypot(residual);
     }
-    let in_sample_rmse = (squared_error / dataset.records.len() as f64).sqrt();
-    let held_out_max_abs_error = held_out_records
-        .iter()
-        .map(|record| {
-            let row = chebyshev_basis_row(record, dataset, max_degree);
-            (dot_coefficients(&row, &price_coefficients) - record.trusted_model_price).abs()
-        })
-        .fold(0.0, f64::max);
+    let in_sample_rmse = error_norm / (dataset.records.len() as f64).sqrt();
+    if !in_sample_rmse.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    let mut held_out_max_abs_error = 0_f64;
+    for record in held_out_records {
+        let error = (dot_coefficients(&row(record), &price_coefficients)
+            - record.trusted_model_price)
+            .abs();
+        if !error.is_finite() {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        held_out_max_abs_error = held_out_max_abs_error.max(error);
+    }
     let certified_error_envelope = in_sample_rmse.max(held_out_max_abs_error);
     Ok(CbChebyshevSurrogate {
-        frozen_inputs: dataset
-            .records
-            .first()
-            .and_then(|r| r.frozen_inputs.clone()),
-        model_version: "cb-chebyshev/v1".into(),
+        frozen_inputs: Some(frozen.clone()),
+        model_version: SURROGATE_VERSION.into(),
         event_state_version: dataset.event_state_version.clone(),
         event_state_key: dataset.event_state_key.clone(),
         max_degree,
@@ -1040,54 +1030,56 @@ pub fn price_cb_with_certified_surrogate(
     request: &CbPricingRequest,
 ) -> Result<CbSurrogateValuationReport, CbPricingError> {
     crate::pide::require_immediate_conversion(contract)?;
-    market.validate_for_pricing()?;
-    if market.valuation_date != contract.valuation_date
-        || market.venue != contract.spec.spec.venue
-        || market.currency != contract.spec.spec.currency
-    {
-        return Err(CbPricingError::InvalidRequest(
-            "market identity must match the resolved contract".into(),
-        ));
-    }
-    if !(1..=3).contains(&surrogate.max_degree)
-        || surrogate.multi_indices.len() != surrogate.price_coefficients.len()
-        || surrogate.multi_indices.len() != surrogate.bond_floor_coefficients.len()
-        || surrogate.multi_indices.iter().any(|index| {
-            index.iter().any(|degree| *degree > surrogate.max_degree)
-                || index.iter().sum::<usize>() > surrogate.max_degree
-        })
-    {
-        return Err(CbPricingError::InvalidRequest(
-            "surrogate basis metadata is inconsistent".into(),
-        ));
-    }
-    let feature = extract_cb_feature_record(contract, market, 0.0, 0.0, 0.0);
-    let values = [
-        feature.spot,
-        feature.flat_volatility,
-        feature.zero_rate_1y,
-        feature.hazard_rate_1y,
-    ];
+    validate_price_inputs(contract, market, request)?;
     let bounds = [
         surrogate.spot_bounds,
         surrogate.vol_bounds,
         surrogate.rate_bounds,
         surrogate.credit_bounds,
     ];
+    if !valid_box(bounds)
+        || !(1..=3).contains(&surrogate.max_degree)
+        || surrogate.multi_indices.len() != basis_size(surrogate.max_degree)
+        || surrogate.multi_indices.len() != surrogate.price_coefficients.len()
+        || surrogate.multi_indices.len() != surrogate.bond_floor_coefficients.len()
+        || surrogate
+            .multi_indices
+            .iter()
+            .enumerate()
+            .any(|(i, index)| {
+                index.iter().any(|degree| *degree > surrogate.max_degree)
+                    || index.iter().sum::<usize>() > surrogate.max_degree
+                    || surrogate.multi_indices[..i].contains(index)
+            })
+    {
+        return Err(CbPricingError::InvalidRequest(
+            "surrogate basis metadata is inconsistent".into(),
+        ));
+    }
+    let values = surrogate_coordinates(market);
     let inside_box = values
         .iter()
-        .zip(bounds.iter())
-        .all(|(value, (lower, upper))| *value >= *lower - 1e-12 && *value <= *upper + 1e-12);
+        .zip(bounds)
+        .all(|(value, (lower, upper))| (lower..=upper).contains(value));
     let frozen_matches = surrogate.frozen_inputs.as_ref().is_some_and(|inputs| {
-        inputs.spec == contract.spec.spec && surrogate_market_matches(&inputs.market, market)
+        inputs.spec == contract.spec.spec
+            && inputs.market.validate_for_pricing().is_ok()
+            && surrogate_market_matches(&inputs.market, market)
     });
     let state_matches = frozen_matches
-        && surrogate.event_state_key.is_some()
-        && feature.event_state_key == surrogate.event_state_key
-        && feature.event_state_version == surrogate.event_state_version;
-    let envelope_ok = surrogate.certified_error_envelope.is_finite()
-        && surrogate.certified_error_envelope >= 0.0
-        && surrogate.certified_error_envelope <= surrogate.max_allowed_envelope;
+        && surrogate
+            .event_state_key
+            .as_ref()
+            .is_some_and(|key| *key == contract.event_state_key(&contract.calendar))
+        && contract.state.event_version.0 == surrogate.event_state_version;
+    let envelope = surrogate.certified_error_envelope;
+    let envelope_ok = surrogate.model_version == SURROGATE_VERSION
+        && surrogate.max_allowed_envelope.is_finite()
+        && envelope.is_finite()
+        && envelope <= surrogate.max_allowed_envelope
+        && [surrogate.in_sample_rmse, surrogate.held_out_max_abs_error]
+            .into_iter()
+            .all(|error| (0.0..=envelope).contains(&error));
     if !(state_matches && inside_box && envelope_ok) {
         let mut reasons = Vec::new();
         if !state_matches {
@@ -1100,7 +1092,7 @@ pub fn price_cb_with_certified_surrogate(
                 ("rate", (values[2], bounds[2])),
                 ("credit", (values[3], bounds[3])),
             ] {
-                if value < lower - 1e-12 || value > upper + 1e-12 {
+                if !(lower..=upper).contains(&value) {
                     reasons.push(format!(
                         "{name} query {value:.8} is outside [{lower:.8}, {upper:.8}]"
                     ));
@@ -1108,7 +1100,10 @@ pub fn price_cb_with_certified_surrogate(
             }
         }
         if !envelope_ok {
-            reasons.push("certified error envelope exceeds its allowed bound".to_string());
+            reasons.push(
+                "surrogate version or empirical error envelope is invalid or outside its bound"
+                    .to_string(),
+            );
         }
         let fallback_request = CbPricingRequest {
             model: surrogate.fallback_model,
@@ -1131,34 +1126,14 @@ pub fn price_cb_with_certified_surrogate(
         });
     }
 
-    type D = Dual2<4>;
-    let variables = [
-        D::variable(feature.spot, 0),
-        D::variable(feature.flat_volatility, 1),
-        D::variable(feature.zero_rate_1y, 2),
-        D::variable(feature.hazard_rate_1y, 3),
-    ];
-    let mapped = [
-        map_dual_to_unit(variables[0], surrogate.spot_bounds),
-        map_dual_to_unit(variables[1], surrogate.vol_bounds),
-        map_dual_to_unit(variables[2], surrogate.rate_bounds),
-        map_dual_to_unit(variables[3], surrogate.credit_bounds),
-    ];
-    let chebyshev = (0..4)
-        .map(|dimension| dual_chebyshev_values(mapped[dimension], surrogate.max_degree))
-        .collect::<Vec<_>>();
-    let price = evaluate_chebyshev_dual(
-        &surrogate.price_coefficients,
-        &surrogate.multi_indices,
-        &chebyshev,
-    );
-    let bond_floor = evaluate_chebyshev_dual(
-        &surrogate.bond_floor_coefficients,
-        &surrogate.multi_indices,
-        &chebyshev,
-    );
+    let variables = std::array::from_fn(|i| Dual2::<4>::variable(values[i], i));
+    let row = chebyshev_basis_row(variables, bounds, &surrogate.multi_indices);
+    let price = dot_coefficients(&row, &surrogate.price_coefficients);
+    let bond_floor = dot_coefficients(&row, &surrogate.bond_floor_coefficients);
+    let equity_value = (price.val - bond_floor.val).max(0.0);
     if !price.val.is_finite()
         || !bond_floor.val.is_finite()
+        || !equity_value.is_finite()
         || price
             .d1
             .iter()
@@ -1170,7 +1145,7 @@ pub fn price_cb_with_certified_surrogate(
     Ok(CbSurrogateValuationReport {
         model_price: price.val,
         bond_floor: bond_floor.val,
-        equity_value: (price.val - bond_floor.val).max(0.0),
+        equity_value,
         delta: price.d1[0],
         gamma: price.d2[0][0],
         vega: price.d1[1],
@@ -1198,10 +1173,7 @@ fn scenario_market(
         ));
     }
     let mut market = base_market.with_parallel_vol_shift(perturbation.vol_shift)?;
-    market.spot *= perturbation.spot_multiplier;
-    if let Some(surface) = &mut market.equity_surface {
-        surface.spot = market.spot;
-    }
+    set_spot(&mut market, base_market.spot * perturbation.spot_multiplier);
     for (time, discount) in market
         .discount_curve
         .times
@@ -1214,8 +1186,13 @@ fn scenario_market(
     Ok(bump_credit(&market, perturbation.credit_spread_shift))
 }
 
+// Number of terms of total degree at most d in four variables.
+fn basis_size(d: usize) -> usize {
+    (d + 1..=d + 4).product::<usize>() / 24
+}
+
 fn chebyshev_multi_indices(max_degree: usize) -> Vec<[usize; 4]> {
-    let mut indices = Vec::new();
+    let mut indices = Vec::with_capacity(basis_size(max_degree));
     for i_s in 0..=max_degree {
         for i_v in 0..=max_degree {
             for i_r in 0..=max_degree {
@@ -1230,168 +1207,93 @@ fn chebyshev_multi_indices(max_degree: usize) -> Vec<[usize; 4]> {
     indices
 }
 
-fn map_to_unit(value: f64, bounds: (f64, f64)) -> f64 {
-    let (lower, upper) = bounds;
-    if (upper - lower).abs() <= 1e-14 {
-        0.0
-    } else {
-        (2.0 * value - upper - lower) / (upper - lower)
-    }
+fn valid_box(bounds: [(f64, f64); 4]) -> bool {
+    bounds
+        .into_iter()
+        .all(|(lo, hi)| lo <= hi && (hi - lo).is_finite())
 }
 
-fn chebyshev_values(value: f64, degree: usize) -> Vec<f64> {
-    let mut values = vec![0.0; degree + 1];
-    values[0] = 1.0;
-    if degree >= 1 {
-        values[1] = value;
-    }
-    for index in 2..=degree {
-        values[index] = 2.0 * value * values[index - 1] - values[index - 2];
-    }
-    values
-}
-
-fn chebyshev_basis_row(
-    record: &CbFeatureRecord,
-    dataset: &CbSurrogateDataset,
-    max_degree: usize,
-) -> Vec<f64> {
-    let values = [
-        map_to_unit(record.spot, dataset.spot_bounds),
-        map_to_unit(record.flat_volatility, dataset.vol_bounds),
-        map_to_unit(record.zero_rate_1y, dataset.rate_bounds),
-        map_to_unit(record.hazard_rate_1y, dataset.credit_bounds),
-    ];
-    let basis = values.map(|value| chebyshev_values(value, max_degree));
-    chebyshev_multi_indices(max_degree)
+// Form T0 through T3 once per coordinate. Subtract the endpoint before
+// scaling so fitting and AD agree even if the midpoint is unrepresentable.
+fn chebyshev_basis_row<T: Real>(
+    values: [T; 4],
+    bounds: [(f64, f64); 4],
+    indices: &[[usize; 4]],
+) -> Vec<T> {
+    let basis: [_; 4] = std::array::from_fn(|i| {
+        let (lo, hi) = bounds[i];
+        let x = if hi == lo {
+            T::zero()
+        } else {
+            (values[i] - lo) / (hi - lo) * 2. - 1.
+        };
+        let twice = x * 2.;
+        let t2 = twice * x - 1.;
+        [T::one(), x, t2, twice * t2 - x]
+    });
+    indices
         .iter()
-        .map(|index| {
-            index
-                .iter()
-                .enumerate()
-                .fold(1.0, |product, (dimension, degree)| {
-                    product * basis[dimension][*degree]
-                })
-        })
+        .map(|&[a, b, c, d]| basis[0][a] * basis[1][b] * basis[2][c] * basis[3][d])
         .collect()
 }
 
-fn dot_coefficients(row: &[f64], coefficients: &[f64]) -> f64 {
+fn dot_coefficients<T: Real>(row: &[T], coefficients: &[f64]) -> T {
     row.iter()
-        .zip(coefficients.iter())
-        .map(|(left, right)| left * right)
-        .sum()
+        .zip(coefficients)
+        .fold(T::zero(), |sum, (&x, &c)| sum + x * c)
 }
 
+// The price and cash floor share the same design and ridge penalty. Append
+// both right-hand sides to one normal matrix and eliminate them together.
 fn solve_ridge_coefficients(
     rows: &[Vec<f64>],
-    targets: &[f64],
+    records: &[CbFeatureRecord],
     ridge_lambda: f64,
-) -> Result<Vec<f64>, CbPricingError> {
-    let dimension = rows.first().map_or(0, Vec::len);
-    if dimension == 0 || rows.len() != targets.len() {
-        return Err(CbPricingError::InvalidRequest(
-            "surrogate design matrix is empty or inconsistent".into(),
-        ));
-    }
-    let mut normal = vec![vec![0.0; dimension]; dimension];
-    let mut rhs = vec![0.0; dimension];
-    for (row, target) in rows.iter().zip(targets.iter().copied()) {
-        if row.len() != dimension || !target.is_finite() {
-            return Err(CbPricingError::InvalidRequest(
-                "surrogate design row is inconsistent or non-finite".into(),
-            ));
-        }
-        for i in 0..dimension {
-            rhs[i] += row[i] * target;
-            for j in 0..dimension {
-                normal[i][j] += row[i] * row[j];
+) -> Result<(Vec<f64>, Vec<f64>), CbPricingError> {
+    let n = rows[0].len();
+    let mut matrix = vec![vec![0.; n + 2]; n];
+    for (row, r) in rows.iter().zip(records) {
+        for (&x, eq) in row.iter().zip(&mut matrix) {
+            for (entry, &y) in eq.iter_mut().zip(row) {
+                *entry += x * y;
             }
+            eq[n] += x * r.trusted_model_price;
+            eq[n + 1] += x * r.trusted_bond_floor;
         }
     }
-    for (index, row) in normal.iter_mut().enumerate() {
-        row[index] += ridge_lambda;
+    for (i, row) in matrix.iter_mut().enumerate() {
+        row[i] += ridge_lambda;
     }
-    solve_dense_system(&mut normal, &mut rhs)
-}
-
-fn solve_dense_system(
-    matrix: &mut [Vec<f64>],
-    rhs: &mut [f64],
-) -> Result<Vec<f64>, CbPricingError> {
-    let dimension = rhs.len();
-    for column in 0..dimension {
-        let pivot = (column..dimension)
-            .max_by(|left, right| {
-                matrix[*left][column]
-                    .abs()
-                    .total_cmp(&matrix[*right][column].abs())
-            })
-            .unwrap_or(column);
-        if matrix[pivot][column].abs() <= 1e-14 || !matrix[pivot][column].is_finite() {
+    for column in 0..n {
+        let pivot = (column..n)
+            .max_by(|&a, &b| matrix[a][column].abs().total_cmp(&matrix[b][column].abs()))
+            .unwrap();
+        let diagonal = matrix[pivot][column];
+        if diagonal.abs() <= 1e-14 || !diagonal.is_finite() {
             return Err(CbPricingError::Solver(
                 "Chebyshev normal equations are singular".into(),
             ));
         }
         matrix.swap(column, pivot);
-        rhs.swap(column, pivot);
-        let diagonal = matrix[column][column];
-        for value in matrix[column].iter_mut().skip(column) {
+        for value in &mut matrix[column][column..] {
             *value /= diagonal;
         }
-        rhs[column] /= diagonal;
-        for row in 0..dimension {
-            if row == column {
-                continue;
+        for i in 0..n {
+            let factor = matrix[i][column];
+            if i != column && factor != 0. {
+                for j in column..n + 2 {
+                    matrix[i][j] -= factor * matrix[column][j];
+                }
             }
-            let factor = matrix[row][column];
-            if factor == 0.0 {
-                continue;
-            }
-            for j in column..dimension {
-                matrix[row][j] -= factor * matrix[column][j];
-            }
-            rhs[row] -= factor * rhs[column];
         }
     }
-    Ok(rhs.to_vec())
-}
-
-fn map_dual_to_unit<const N: usize>(value: Dual2<N>, bounds: (f64, f64)) -> Dual2<N> {
-    let (lower, upper) = bounds;
-    if (upper - lower).abs() <= 1e-14 {
-        Dual2::from_f64(0.0)
-    } else {
-        (value - (upper + lower) * 0.5) * (2.0 / (upper - lower))
+    if matrix
+        .iter()
+        .any(|row| !row[n].is_finite() || !row[n + 1].is_finite())
+    {
+        return Err(CbPricingError::NonFiniteResult);
     }
-}
-
-fn dual_chebyshev_values<const N: usize>(value: Dual2<N>, degree: usize) -> Vec<Dual2<N>> {
-    let mut values = vec![Dual2::from_f64(0.0); degree + 1];
-    values[0] = Dual2::from_f64(1.0);
-    if degree >= 1 {
-        values[1] = value;
-    }
-    for index in 2..=degree {
-        values[index] = 2.0 * value * values[index - 1] - values[index - 2];
-    }
-    values
-}
-
-fn evaluate_chebyshev_dual<const N: usize>(
-    coefficients: &[f64],
-    multi_indices: &[[usize; 4]],
-    basis: &[Vec<Dual2<N>>],
-) -> Dual2<N> {
-    let mut result = Dual2::from_f64(0.0);
-    for (coefficient, index) in coefficients.iter().zip(multi_indices.iter()) {
-        let mut term = Dual2::from_f64(*coefficient);
-        for dimension in 0..4 {
-            term *= basis[dimension][index[dimension]];
-        }
-        result += term;
-    }
-    result
+    Ok(matrix.iter().map(|r| (r[n], r[n + 1])).unzip())
 }
 
 fn surrogate_market_matches(
@@ -1416,7 +1318,7 @@ fn surrogate_market_matches(
             .discounts
             .iter()
             .zip(&market.discount_curve.discounts)
-            .all(|(&a, &b)| close(a, b))
+            .all(|(&a, &b)| close(a.ln(), b.ln()))
     {
         return false;
     }

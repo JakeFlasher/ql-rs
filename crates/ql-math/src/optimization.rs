@@ -1,8 +1,50 @@
-//! Limited-memory quasi-Newton optimization on a closed box. The projected
-//! two-loop and L-BFGS-B methods share a feasible line search and KKT check.
+//! Polynomial regression designs and limited-memory quasi-Newton optimization
+//! on a closed box.
 
 use std::fmt;
 mod compact;
+
+/// Number of monomials with total degree at most `degree`, including the
+/// intercept. Returns `None` if the binomial coefficient cannot fit in usize.
+pub fn total_degree_basis_size(dimension: usize, degree: usize) -> Option<usize> {
+    let n = dimension.checked_add(degree)?;
+    let k = dimension.min(degree);
+    (1..=k).try_fold(1usize, |count, j| {
+        usize::try_from(count as u128 * (n - k + j) as u128 / j as u128).ok()
+    })
+}
+
+/// Exponent vectors in lexicographic order, varying the last coordinate
+/// first. Inactive coordinates retain a zero exponent. Returns `None` if
+/// the design cannot be represented or its storage cannot be reserved.
+pub fn total_degree_multi_indices(active: &[bool], degree: usize) -> Option<Vec<Vec<usize>>> {
+    let dimension = active.iter().filter(|&&a| a).count();
+    let n = total_degree_basis_size(dimension, degree)?;
+    std::alloc::Layout::array::<usize>(n.checked_mul(active.len())?).ok()?;
+    let mut indices = Vec::new();
+    indices.try_reserve_exact(n).ok()?;
+    let mut current = Vec::new();
+    current.try_reserve_exact(active.len()).ok()?;
+    current.resize(active.len(), 0usize);
+    let mut remaining = degree;
+    for _ in 0..n {
+        let mut row = Vec::new();
+        row.try_reserve_exact(active.len()).ok()?;
+        row.extend_from_slice(&current);
+        indices.push(row);
+        // Carry into the previous active coordinate when the budget is spent.
+        for j in (0..active.len()).rev() {
+            if active[j] && remaining > 0 {
+                current[j] += 1;
+                remaining -= 1;
+                break;
+            }
+            remaining += current[j];
+            current[j] = 0;
+        }
+    }
+    Some(indices)
+}
 
 /// Box constraints and stopping criteria for both limited-memory methods.
 #[derive(Clone, Debug, PartialEq)]
@@ -285,7 +327,7 @@ fn evaluate<F>(f: &mut F, x: &[f64]) -> Result<(f64, Vec<f64>), ProjectedLbfgsEr
 where
     F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), ProjectedLbfgsError>,
 {
-    let (value, gradient) = f(x)?;
+    let (value, gradient) = ql_ad::TapeScope::probe(|| f(x))?;
     if !value.is_finite() || gradient.len() != x.len() || gradient.iter().any(|v| !v.is_finite()) {
         return Err(if gradient.len() != x.len() {
             ProjectedLbfgsError::DimensionMismatch {

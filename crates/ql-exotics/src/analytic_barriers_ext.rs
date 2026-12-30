@@ -10,10 +10,17 @@
 //!   knock-out, and knock-in options.
 //! - Heynen & Kat (1994) two-asset outside barrier (`AnalyticTwoAssetBarrierEngine`).
 
-use crate::digital_american::exp_power_times_norm_cdf;
+use crate::{
+    BarrierOptionSpec, MonitoringFrequency,
+    digital_american::{exp_power_times_norm_cdf, touch_probability},
+    price_barrier_option,
+};
 use ql_ad::{Real, TapeScope};
 use ql_instruments::{BarrierType, OptionType};
-use ql_math::bivariate_normal_cdf;
+use ql_math::{
+    bivariate_normal_cdf, normal_cdf_increment,
+    scaled_math::{log_ratio, mul_ratio},
+};
 use ql_vol::black_scholes_price;
 use thiserror::Error;
 
@@ -68,22 +75,21 @@ fn exp_power_times_norm_pdf<T: Real>(log_power: T, z: T) -> T {
 /// $$\mathcal{M}(a, b; p, \alpha, z_a) = \frac{1}{b - a} \int_a^b \left(\frac{H}{S}\right)^p \Phi(z_a + \alpha \ln(H / a)) \, dH$$
 /// for $0 < a \le b$ and $\alpha \ne 0$, smoothly across $b \to a$ and $p \to -1$.
 fn soft_band_power_normal_mean<T: Real>(s: T, a: T, b: T, p: T, alpha: T, z_a: T) -> T {
-    let delta = (b / a).ln();
+    let delta = log_ratio(b, a);
     let k = p + 1.0;
-    let log_pref = p * (a / s).ln();
+    let log_pref = p * log_ratio(a, s);
 
     // Narrow-band expansion around u = 0 (exact as b -> a, preserving Dual/Dual2 jets in a, b).
-    if delta.val().abs() < 1e-4 {
+    let dk = delta * k;
+    let da = delta * alpha;
+    if dk.val().abs().max(da.val().abs()).max(delta.val().abs()) < 1e-4 {
         let c0 = exp_power_times_norm_cdf(log_pref, z_a);
         let p0 = exp_power_times_norm_pdf(log_pref, z_a);
-        let g0 = c0;
-        let g1 = k * c0 + alpha * p0;
-        let g2 = k * k * c0 + (k * alpha * 2.0 - alpha * alpha * z_a) * p0;
-        let g3 = k * k * k * c0
-            + (k * k * alpha * 3.0 - k * alpha * alpha * z_a * 3.0
-                + alpha * alpha * alpha * (z_a * z_a - 1.0))
-                * p0;
-        let avg_u = g0 + delta * (g1 * 0.5 + delta * (g2 / 6.0 + delta * (g3 / 24.0)));
+        let g1 = dk * c0 + da * p0;
+        let g2 = dk * dk * c0 + da * (dk * 2. - da * z_a) * p0;
+        let g3 = dk * dk * dk * c0
+            + da * (dk * dk * 3. - dk * da * z_a * 3. + da * da * (z_a * z_a - 1.)) * p0;
+        let avg_u = c0 + g1 * 0.5 + g2 / 6. + g3 / 24.;
         // delta / (exp(delta) - 1) = 1 - delta/2 + delta^2/12 - delta^4/720
         let d2 = delta * delta;
         let bernoulli = T::one() - delta * 0.5 + d2 / 12.0 - d2 * d2 / 720.0;
@@ -129,7 +135,17 @@ fn soft_band_power_normal_mean<T: Real>(s: T, a: T, b: T, p: T, alpha: T, z_a: T
 
     let sign_alpha = if alpha.val() >= 0.0 { 1.0 } else { -1.0 };
     let k_over_alpha = k / alpha;
-    let log_shift = log_pref + k * k / (alpha * alpha * 2.0) - k * z_a / alpha;
+    let shift = k_over_alpha * (k_over_alpha * 0.5 - z_a);
+    // For a small power shift the two CDF spans may agree to most
+    // digits. Pair each endpoint with its own shift before dividing by
+    // the band width.
+    if dk.val().abs() < 0.5 && shift.val().abs() < 0.5 && log_pref.val().abs() < 300. {
+        let span = normal_cdf_increment(z_a - k_over_alpha, da);
+        let inc = |z| normal_cdf_increment(z, -k_over_alpha);
+        let num = dk.exp_m1() * z_b.norm_cdf() - shift.exp_m1() * span + (inc(z_a) - inc(z_b));
+        return log_pref.exp() * num / (k * expm1_delta);
+    }
+    let log_shift = log_pref + shift;
 
     let boundary_diff = exp_power_times_norm_cdf(log_pref + k * delta, z_b)
         - exp_power_times_norm_cdf(log_pref, z_a);
@@ -152,7 +168,7 @@ fn soft_b_mean<T: Real>(
     b: T,
 ) -> T {
     let alpha = T::from_f64(-phi) / std;
-    let x2_a = (s / a).ln() / std + mu_sigma;
+    let x2_a = log_ratio(s, a) / std + mu_sigma;
     let m1 = soft_band_power_normal_mean(s, a, b, T::zero(), alpha, x2_a * phi);
     let m2 = soft_band_power_normal_mean(s, a, b, T::zero(), alpha, (x2_a - std) * phi);
     (s * df_q * m1 - x * df_r * m2) * phi
@@ -173,7 +189,7 @@ fn soft_c_mean<T: Real>(
     b: T,
 ) -> T {
     let alpha = T::from_f64(2.0 * eta) / std;
-    let y1_a = (a * a / (s * x)).ln() / std + mu_sigma;
+    let y1_a = (log_ratio(a, s) + log_ratio(a, x)) / std + mu_sigma;
     let two_mu = mu * 2.0;
     let m1 = soft_band_power_normal_mean(s, a, b, two_mu + 2.0, alpha, y1_a * eta);
     let m2 = soft_band_power_normal_mean(s, a, b, two_mu, alpha, (y1_a - std) * eta);
@@ -195,7 +211,7 @@ fn soft_d_mean<T: Real>(
     b: T,
 ) -> T {
     let alpha = T::from_f64(eta) / std;
-    let y2_a = (a / s).ln() / std + mu_sigma;
+    let y2_a = log_ratio(a, s) / std + mu_sigma;
     let two_mu = mu * 2.0;
     let m1 = soft_band_power_normal_mean(s, a, b, two_mu + 2.0, alpha, y2_a * eta);
     let m2 = soft_band_power_normal_mean(s, a, b, two_mu, alpha, (y2_a - std) * eta);
@@ -218,7 +234,7 @@ fn soft_untriggered_subband_knock_in<T: Real>(
     b: T,
 ) -> T {
     // Here [a, b] does not contain x in its open interior, so either b <= x or a >= x.
-    let strike_ge_band = x.val() >= 0.5 * (a.val() + b.val());
+    let strike_ge_band = x.val() >= b.val();
     match (option_type.is_call(), is_down) {
         (true, true) => {
             // Down-and-In Call
@@ -305,7 +321,7 @@ fn soft_untriggered_band_knock_in<T: Real>(
             x,
             b,
         );
-        ((x - a) * low + (b - x) * high) / (b - a)
+        mul_ratio(low, x - a, b - a) + mul_ratio(high, b - x, b - a)
     } else {
         soft_untriggered_subband_knock_in(
             option_type,
@@ -443,7 +459,7 @@ fn price_analytic_soft_barrier_inner<T: Real>(
                 l,
                 s,
             );
-            ((u - s) * vanilla + (s - l) * active) / (u - l)
+            mul_ratio(vanilla, u - s, u - l) + mul_ratio(active, s - l, u - l)
         }
     } else if s.val() <= l.val() {
         soft_untriggered_band_knock_in(
@@ -476,7 +492,7 @@ fn price_analytic_soft_barrier_inner<T: Real>(
             s,
             u,
         );
-        ((s - l) * vanilla + (u - s) * active) / (u - l)
+        mul_ratio(vanilla, s - l, u - l) + mul_ratio(active, u - s, u - l)
     };
 
     if is_knock_in {
@@ -549,59 +565,6 @@ fn safe_power_times_bvn<T: Real>(log_power: T, a: T, b: T, rho: T) -> T {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn single_barrier_call_out<T: Real>(
-    is_down: bool,
-    s: T,
-    x: T,
-    h: T,
-    r: T,
-    q: T,
-    vol: T,
-    t: T,
-) -> T {
-    let vanilla = clamp_nonneg_finite(black_scholes_price(s, x, vol, t, r, q, true));
-    if (is_down && s.val() <= h.val()) || (!is_down && s.val() >= h.val()) {
-        return T::zero();
-    }
-    let std = vol * t.sqrt();
-    let mu = (r - q) / (vol * vol) - 0.5;
-    let mu_sigma = (mu + 1.0) * std;
-    let df_r = (-r * t).exp();
-    let df_q = (-q * t).exp();
-    let log_hs = (h / s).ln();
-
-    let b_term = || {
-        let x2 = (s / h).ln() / std + mu_sigma;
-        s * df_q * x2.norm_cdf() - x * df_r * (x2 - std).norm_cdf()
-    };
-    let c_term = |eta: f64| {
-        let y1 = (h * h / (s * x)).ln() / std + mu_sigma;
-        let t1 = exp_power_times_norm_cdf((mu * 2.0 + 2.0) * log_hs, y1 * eta);
-        let t2 = exp_power_times_norm_cdf(mu * 2.0 * log_hs, (y1 - std) * eta);
-        s * df_q * t1 - x * df_r * t2
-    };
-    let d_term = |eta: f64| {
-        let y2 = log_hs / std + mu_sigma;
-        let t1 = exp_power_times_norm_cdf((mu * 2.0 + 2.0) * log_hs, y2 * eta);
-        let t2 = exp_power_times_norm_cdf(mu * 2.0 * log_hs, (y2 - std) * eta);
-        s * df_q * t1 - x * df_r * t2
-    };
-
-    let out = if is_down {
-        if x.val() >= h.val() {
-            vanilla - c_term(1.0)
-        } else {
-            b_term() - d_term(1.0)
-        }
-    } else if x.val() >= h.val() {
-        T::zero()
-    } else {
-        vanilla - b_term() + c_term(-1.0) - d_term(-1.0)
-    };
-    clamp_nonneg_finite(out)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn partial_time_call_core<T: Real>(
     barrier_type: BarrierType,
     barrier_range: PartialBarrierRange,
@@ -618,39 +581,12 @@ fn partial_time_call_core<T: Real>(
     let is_down = matches!(barrier_type, BarrierType::DownIn | BarrierType::DownOut);
     let is_knock_in = matches!(barrier_type, BarrierType::DownIn | BarrierType::UpIn);
 
-    // Handle Start already-triggered or degenerate T1 == 0 cleanly.
-    match barrier_range {
-        PartialBarrierRange::Start => {
-            if (is_down && s.val() <= h.val()) || (!is_down && s.val() >= h.val()) {
-                return if is_knock_in { vanilla } else { T::zero() };
-            }
-            if t1.val() <= f64::EPSILON {
-                return if is_knock_in { T::zero() } else { vanilla };
-            }
+    if barrier_range == PartialBarrierRange::Start {
+        if (is_down && s.val() <= h.val()) || (!is_down && s.val() >= h.val()) {
+            return if is_knock_in { vanilla } else { T::zero() };
         }
-        PartialBarrierRange::EndB1 => {
-            if t1.val() <= f64::EPSILON {
-                let out = if s.val() == h.val() {
-                    T::zero()
-                } else {
-                    single_barrier_call_out(s.val() > h.val(), s, x, h, r, q, vol, t2)
-                };
-                return if is_knock_in {
-                    clamp_nonneg_finite(vanilla - out)
-                } else {
-                    out
-                };
-            }
-        }
-        PartialBarrierRange::EndB2 => {
-            if t1.val() <= f64::EPSILON {
-                let out = single_barrier_call_out(is_down, s, x, h, r, q, vol, t2);
-                return if is_knock_in {
-                    clamp_nonneg_finite(vanilla - out)
-                } else {
-                    out
-                };
-            }
+        if t1.val() == 0. {
+            return if is_knock_in { T::zero() } else { vanilla };
         }
     }
 
@@ -662,9 +598,25 @@ fn partial_time_call_core<T: Real>(
     let rho = (t1 / t2).sqrt();
     let mu = (b - var_rate * 0.5) / var_rate;
 
-    let log_s_x = (s / x).ln();
-    let log_s_h = (s / h).ln();
+    let log_s_x = log_ratio(s, x);
+    let log_s_h = log_ratio(s, h);
     let log_h_s = -log_s_h;
+
+    let window = if barrier_range == PartialBarrierRange::Start {
+        t1
+    } else {
+        t2
+    };
+    let side = if log_s_h.val() > 0. { 1. } else { -1. };
+    let toward = (-b.val() * side + 0.5 * var_rate.val()).max(0.);
+    if log_s_h.val().abs() - toward * window.val() > 56. * vol.val() * window.val().sqrt() {
+        let triggered = barrier_range == PartialBarrierRange::EndB2 && is_down != (side > 0.);
+        return if triggered == is_knock_in {
+            vanilla
+        } else {
+            T::zero()
+        };
+    }
 
     let d1 = (log_s_x + drift * t2) / std2;
     let d2 = d1 - std2;
@@ -811,6 +763,38 @@ fn price_partial_time_barrier_inner<T: Real>(
         ));
     }
 
+    let full = match spec.barrier_range {
+        PartialBarrierRange::Start => spec.cover_event_time.val() == spec.expiry.val(),
+        _ => spec.cover_event_time.val() == 0.,
+    };
+    if full {
+        // EndB1 crosses from either side. At inception the live side
+        // selects the direction of the equivalent full-period barrier.
+        let barrier_type = if spec.barrier_range == PartialBarrierRange::EndB1 {
+            let knock_in = matches!(spec.barrier_type, BarrierType::DownIn | BarrierType::UpIn);
+            match (spec.spot.val() > spec.barrier.val(), knock_in) {
+                (true, true) => BarrierType::DownIn,
+                (true, false) => BarrierType::DownOut,
+                (false, true) => BarrierType::UpIn,
+                (false, false) => BarrierType::UpOut,
+            }
+        } else {
+            spec.barrier_type
+        };
+        return Ok(price_barrier_option(&BarrierOptionSpec {
+            option_type: spec.option_type,
+            barrier_type,
+            spot: spec.spot,
+            strike: spec.strike,
+            barrier: spec.barrier,
+            rebate: T::zero(),
+            rate: spec.rate,
+            div_yield: spec.div_yield,
+            vol: spec.vol,
+            expiry: spec.expiry,
+            monitoring: MonitoringFrequency::Continuous,
+        }));
+    }
     if spec.option_type.is_call() {
         Ok(partial_time_call_core(
             spec.barrier_type,
@@ -825,7 +809,7 @@ fn price_partial_time_barrier_inner<T: Real>(
             spec.vol,
         ))
     } else {
-        // Put-call barrier symmetry: P(S, X, H, r, q) = (X / S) * C(S, S^2/X, S^2/H, q, r)
+        // Put-call barrier symmetry: P(S, X, H, r, q) = C(X, S, SX/H, q, r)
         // with flipped Up <-> Down barrier direction.
         let sym_barrier_type = match spec.barrier_type {
             BarrierType::UpIn => BarrierType::DownIn,
@@ -833,20 +817,19 @@ fn price_partial_time_barrier_inner<T: Real>(
             BarrierType::UpOut => BarrierType::DownOut,
             BarrierType::DownOut => BarrierType::UpOut,
         };
-        let s_sq = spec.spot * spec.spot;
         let call_val = partial_time_call_core(
             sym_barrier_type,
             spec.barrier_range,
+            spec.strike,
             spec.spot,
-            s_sq / spec.strike,
-            s_sq / spec.barrier,
+            mul_ratio(spec.strike, spec.spot, spec.barrier),
             spec.cover_event_time,
             spec.expiry,
             spec.div_yield,
             spec.rate,
             spec.vol,
         );
-        Ok(spec.strike / spec.spot * call_val)
+        Ok(call_val)
     }
 }
 
@@ -976,8 +959,25 @@ fn price_two_asset_barrier_inner<T: Real>(
     let mu1 = b1 - sig1 * sig1 * 0.5;
     let mu2 = b2 - sig2 * sig2 * 0.5;
 
-    let log_s1_x = (s1 / x).ln();
-    let log_h_s2 = (h / s2).ln();
+    let log_s1_x = log_ratio(s1, x);
+    let log_h_s2 = log_ratio(h, s2);
+    if rho.val() == 0. && !rho.has_nonzero_derivative_lanes() {
+        let wall = if is_down {
+            OptionType::Put
+        } else {
+            OptionType::Call
+        };
+        return Ok(vanilla * touch_probability(s2, h, sig2, t, b2, wall, is_knock_in));
+    }
+    // A wall that remains more than 56 deviations away under both
+    // asset and cash measures cannot change a finite price.
+    let toward = (mu2 * phi)
+        .val()
+        .max(((mu2 + rho * sig1 * sig2) * phi).val())
+        .max(0.);
+    if log_h_s2.val() * phi - toward * t.val() > 56. * std2.val() {
+        return Ok(if is_knock_in { T::zero() } else { vanilla });
+    }
 
     let d1 = (log_s1_x + (mu1 + sig1 * sig1) * t) / std1;
     let d2 = d1 - std1;

@@ -1,10 +1,11 @@
-use crate::HestonParams;
 use crate::short_rate::decay_integral_ratio;
 use crate::slv::slv_particle_shock;
-use nalgebra::{DMatrix, SymmetricEigen};
+use crate::{ComplexUnitLogCharFunc, HestonParams};
 use ql_ad::Real;
 use ql_math::quadrature::gauss_legendre;
-use ql_math::{Interpolator1D, MonotoneCubicInterpolator, brent_solve, inv_norm_cdf_f64};
+use ql_math::{
+    Interpolator1D, LagrangeInterpolator, MonotoneCubicInterpolator, brent_solve, inv_norm_cdf_f64,
+};
 use std::sync::Arc;
 
 // =============================================================================
@@ -40,32 +41,32 @@ pub(crate) fn ln_gamma_real<T: Real>(z: T) -> T {
     half_ln_2pi + (z - T::from_f64(0.5)) * t.ln() - t + sum.ln()
 }
 
-/// Cancellation-free `ln(1 + d) - d` for `d > -1`.
-#[inline]
-fn ln1p_minus_delta<T: Real>(d: T) -> T {
+// (d - log1p(d)) / d² for small d, including d = 0.
+pub(crate) fn log_quadratic<T: Real>(d: T) -> T {
+    let mut sum = T::zero();
+    let mut power = T::one();
+    for m in 0..18 {
+        sum += power / T::from_f64((m + 2) as f64);
+        power *= -d;
+    }
+    sum
+}
+
+pub(crate) fn ln1p_minus_delta<T: Real>(d: T) -> T {
     if d.val().abs() < 0.15 {
-        let mut sum = T::zero();
-        let mut power = T::one();
-        for m in 0..18 {
-            sum += power / T::from_f64((m + 2) as f64);
-            power *= -d;
-        }
-        -d * d * sum
+        -d * d * log_quadratic(d)
     } else {
-        (T::one() + d).ln() - d
+        d.ln_1p() - d
     }
 }
 
-/// Cancellation-free `x^(a - 1) * exp(-x) / Gamma(a)` for `a > 0, x > 0`.
-pub(crate) fn gamma_p_derivative_real<T: Real>(a: T, x: T) -> T {
-    if x.val() <= 0.0 || a.val() <= 0.0 {
-        return T::zero();
-    }
+/// Cancellation-free log Gamma PDF `ln(x^(a-1) * exp(-x) / Gamma(a))` for `a > 0, x > 0`.
+#[inline]
+pub(crate) fn log_gamma_pdf_real<T: Real>(a: T, x: T) -> T {
     if a.val() >= 15.0 && (x.val() - a.val()).abs() <= 0.5 * a.val() {
         let d = (x - a) / a;
         let inv_a = T::one() / a;
         let inv_a2 = inv_a * inv_a;
-        // Stirling series remainder for ln Gamma(a)
         let stirling_rem = inv_a
             * (T::from_f64(1.0 / 12.0)
                 + inv_a2
@@ -75,371 +76,68 @@ pub(crate) fn gamma_p_derivative_real<T: Real>(a: T, x: T) -> T {
                                 + inv_a2
                                     * (-T::from_f64(1.0 / 1680.0)
                                         + inv_a2 * T::from_f64(1.0 / 1188.0)))));
-        let log_val = a * ln1p_minus_delta(d) - x.ln()
-            + (a / T::from_f64(std::f64::consts::TAU)).ln() * 0.5
-            - stirling_rem;
-        if log_val.val() < -740.0 {
-            T::zero()
-        } else {
-            log_val.exp()
-        }
+        a * ln1p_minus_delta(d) - x.ln() + (a / T::from_f64(std::f64::consts::TAU)).ln() * 0.5
+            - stirling_rem
     } else {
-        let log_val = (a - T::one()) * x.ln() - x - ln_gamma_real(a);
-        if log_val.val() < -740.0 {
-            T::zero()
-        } else {
-            log_val.exp()
-        }
+        (a - T::one()) * x.ln() - x - ln_gamma_real(a)
     }
 }
 
-/// Regularized incomplete gamma `(P(a, x), Q(a, x))` in generic `T: Real`.
-pub(crate) fn reg_gamma_pq<T: Real>(a: T, x: T) -> (T, T) {
-    if x.val() <= 0.0 {
-        return (T::zero(), T::one());
-    }
-    // Temme (1979) uniform normal asymptotic when `a` is very large and `x ~ a`
-    if a.val() > 1500.0 && (x.val() - a.val()).abs() < 12.0 * a.val().sqrt() {
-        let d = (x - a) / a;
-        let phi_d = -ln1p_minus_delta(d); // d - ln(1 + d) >= 0
-        let sign = if d.val() >= 0.0 { 1.0 } else { -1.0 };
-        let eta = if d.val().abs() < 1e-5 {
-            d * (T::one() - d / 3.0 + d * d * (7.0 / 36.0))
-        } else {
-            (phi_d * 2.0).sqrt() * sign
-        };
-        let z = eta * a.sqrt();
-        let c0 = if eta.val().abs() < 1e-4 {
-            -T::from_f64(1.0 / 3.0) + eta / 12.0 - eta * eta * (2.0 / 135.0)
-        } else {
-            T::one() / d - T::one() / eta
-        };
-        let corr = (-z * z * 0.5).exp() / (a * std::f64::consts::TAU).sqrt() * c0;
-        let p = (z.norm_cdf() - corr).max_val(T::zero()).min_val(T::one());
-        let q = ((-z).norm_cdf() + corr)
-            .max_val(T::zero())
-            .min_val(T::one());
-        return (p, q);
-    }
-
-    if x.val() < a.val() + 1.0 {
-        let pref = gamma_p_derivative_real(a + T::one(), x);
-        if pref.val() == 0.0 {
-            return (T::zero(), T::one());
-        }
-        let mut term = T::one();
-        let mut sum = term;
-        for m in 1..=2000 {
-            term *= x / (a + T::from_f64(m as f64));
-            sum += term;
-            if term.val().abs() <= 1e-16 * sum.val().abs() {
-                break;
-            }
-        }
-        let p = (pref * sum).min_val(T::one());
-        (p, T::one() - p)
-    } else {
-        let pref = gamma_p_derivative_real(a, x);
-        if pref.val() == 0.0 {
-            return (T::one(), T::zero());
-        }
-        let tiny = 1e-300;
-        let mut b = x + T::one() - a;
-        let mut c = T::from_f64(1.0 / tiny);
-        let mut d = T::one() / b;
-        let mut h = d;
-        for m in 1..=2000 {
-            let mf = m as f64;
-            let an = (a - T::from_f64(mf)) * mf;
-            b += T::from_f64(2.0);
-            d = an * d + b;
-            if d.val().abs() < tiny {
-                d = T::from_f64(tiny);
-            }
-            c = b + an / c;
-            if c.val().abs() < tiny {
-                c = T::from_f64(tiny);
-            }
-            d = T::one() / d;
-            let delta = d * c;
-            h *= delta;
-            if (delta.val() - 1.0).abs() < 1e-16 {
-                break;
-            }
-        }
-        let q = (pref * x * h).min_val(T::one());
-        (T::one() - q, q)
-    }
-}
-
-pub(crate) fn reg_gamma_p<T: Real>(a: T, x: T) -> T {
-    reg_gamma_pq(a, x).0
-}
-
-/// Non-central chi-squared CDF `P(X <= x)` (`invert = false`) or survival function
-/// `P(X > x)` (`invert = true`) via Benton–Krishnamoorthy (2003) / Ding (1992),
-/// preserving `Dual` and `Dual2` derivatives across all parameters.
+/// CIR also admits zero degrees of freedom, with mass exp(-ncp/2) at zero.
+/// In that case the Poisson mixture gives F_0(x,ncp) = Q_2(ncp,x).
+/// The contiguous-shape identity F_d = F_{d+2} + 2 f_{d+2} also preserves
+/// right derivatives in d and noncentrality at the boundary.
 pub(crate) fn nc_chi2_cdf_or_sf<T: Real>(df: T, ncp: T, x: T, survival: bool) -> T {
-    if x.val() <= 0.0 {
-        return if survival { T::one() } else { T::zero() };
-    }
-    if ncp.val() <= 0.0 {
-        let (p, q) = reg_gamma_pq(df * 0.5, x * 0.5);
-        return if survival { q } else { p };
-    }
-
-    // Ultra-large parameter regime: Sankaran (1963) 3-cumulant normal transformation
-    if df.val() + ncp.val() > 200_000.0 {
-        let m1 = df + ncp;
-        let s2 = df + ncp * 2.0;
-        let s3 = df + ncp * 3.0;
-        let h = T::one() - m1 * s3 * 2.0 / (s2 * s2 * 3.0);
-        let p = s2 / (m1 * m1);
-        let m = (h - T::one()) * (T::one() - h * 3.0);
-        let ratio_h = ((x / m1).ln() * h).exp();
-        let numer =
-            ratio_h - (T::one() + h * p * (h - T::one() - (T::from_f64(2.0) - h) * m * p * 0.5));
-        let denom = h * (p * 2.0).sqrt() * (T::one() + m * p * 0.5);
-        let z = numer / denom;
+    if df.val() != 0. || x.val() < 0. {
         return if survival {
-            (-z).norm_cdf()
+            nc_chi2_sf(df, ncp, x)
         } else {
-            z.norm_cdf()
+            nc_chi2_cdf(df, ncp, x)
         };
     }
-
-    let errtol = 1e-16;
-    let max_iter = 200_000usize;
-    let y = x * 0.5;
-    let del = df * 0.5;
-    let lam = ncp * 0.5;
-
-    if x.val() > df.val() + ncp.val() {
-        // Upper tail is smaller: sum Poisson-weighted Q(del + j, y) around k = round(lam)
-        let k = lam.val().round().max(0.0) as usize;
-        let kf = T::from_f64(k as f64);
-        let poisf0 = gamma_p_derivative_real(kf + T::one(), lam);
-        let gamf0 = reg_gamma_pq(del + kf, y).1;
-        let xtermf0 = gamma_p_derivative_real(del + kf + T::one(), y);
-
-        let mut sum = T::zero();
-        let mut poisf = poisf0;
-        let mut gamf = gamf0;
-        let mut xtermf = xtermf0;
-        let mut post_conv = 0usize;
-        for step in 0..max_iter {
-            let i = k + step;
-            let term = poisf * gamf;
-            sum += term;
-            poisf *= lam / T::from_f64((i + 1) as f64);
-            gamf += xtermf;
-            xtermf *= y / (del + T::from_f64((i + 1) as f64));
-            if (sum.val() == 0.0 || (term.val() / sum.val()).abs() < errtol)
-                && term.val() >= (poisf * gamf).val()
-            {
-                post_conv += 1;
-                if post_conv >= 5 {
-                    break;
-                }
-            }
-        }
-
-        if k > 0 {
-            let mut poisb = poisf0 * kf / lam;
-            let mut xtermb = xtermf0 * (del + kf) / y;
-            let mut gamb = gamf0 - xtermb;
-            let mut post_conv_b = 0usize;
-            for i in (0..k).rev() {
-                let term = poisb * gamb;
-                sum += term;
-                if sum.val() == 0.0 || (term.val() / sum.val()).abs() < errtol {
-                    post_conv_b += 1;
-                    if post_conv_b >= 5 {
-                        break;
-                    }
-                }
-                if i > 0 {
-                    poisb *= T::from_f64(i as f64) / lam;
-                    xtermb *= (del + T::from_f64(i as f64)) / y;
-                    gamb -= xtermb;
-                }
-            }
-        }
-        let q = sum.max_val(T::zero()).min_val(T::one());
-        if survival { q } else { T::one() - q }
-    } else if ncp.val() < 200.0 {
-        // Ding (1992) forward recursion for small/moderate ncp
-        let mut tk = gamma_p_derivative_real(del + T::one(), y);
-        let mut uk = (-lam).exp();
-        let mut vk = uk;
-        let mut sum = tk * vk;
-        if sum.val() > 0.0 {
-            let mut prev_term = sum.val();
-            let mut post_conv = 0usize;
-            for i in 1..max_iter {
-                tk *= x / (df + T::from_f64((2 * i) as f64));
-                uk *= lam / T::from_f64(i as f64);
-                vk += uk;
-                let term = vk * tk;
-                sum += term;
-                if (term.val() / sum.val()).abs() < errtol && term.val() <= prev_term {
-                    post_conv += 1;
-                    if post_conv >= 6 {
-                        break;
-                    }
-                }
-                prev_term = term.val();
-            }
-        }
-        let p = sum.max_val(T::zero()).min_val(T::one());
-        if survival { T::one() - p } else { p }
+    if x.val() == 0. {
+        let log_mass = -ncp * 0.5;
+        return if survival {
+            -log_mass.exp_m1()
+        } else {
+            log_mass.exp()
+        };
+    }
+    if !df.has_nonzero_derivative_lanes()
+        && (ncp.val() != 0. || !ncp.has_nonzero_derivative_lanes())
+    {
+        let two = T::from_f64(2.);
+        return if survival {
+            nc_chi2_cdf(two, x, ncp)
+        } else {
+            nc_chi2_sf(two, x, ncp)
+        };
+    }
+    let shifted = df + T::from_f64(2.);
+    let edge = crate::vix::cir_half_nc_chi2_density(shifted * 0.5, ncp * 0.5, x * 0.5);
+    if survival {
+        nc_chi2_sf(shifted, ncp, x) - edge
     } else {
-        // Benton–Krishnamoorthy (2003) bidirectional series for P around k = round(lam)
-        let k = lam.val().round().max(0.0) as usize;
-        let kf = T::from_f64(k as f64);
-        let a = del + kf;
-        let gamkf0 = reg_gamma_pq(a, y).0;
-        let poiskf0 = gamma_p_derivative_real(kf + T::one(), lam);
-        let xtermf0 = gamma_p_derivative_real(a, y);
-
-        let mut sum = poiskf0 * gamkf0;
-        if sum.val() > 0.0 {
-            let mut gamkb = gamkf0;
-            let mut poiskb = poiskf0;
-            let mut xtermb = xtermf0 * y / a;
-            let mut prev_err = f64::INFINITY;
-            let mut post_conv_b = 0usize;
-            for i in 1..=k {
-                let if64 = i as f64;
-                xtermb *= (a - T::from_f64(if64 - 1.0)) / y;
-                gamkb += xtermb;
-                poiskb *= T::from_f64((k - i + 1) as f64) / lam;
-                let errb = gamkb * poiskb;
-                sum += errb;
-                if (errb.val() / sum.val()).abs() < errtol && errb.val() <= prev_err {
-                    post_conv_b += 1;
-                    if post_conv_b >= 5 {
-                        break;
-                    }
-                }
-                prev_err = errb.val();
-            }
-
-            let mut gamkf = gamkf0;
-            let mut poiskf = poiskf0;
-            let mut xtermf = xtermf0;
-            let mut post_conv_f = 0usize;
-            for i in 1..max_iter {
-                let if64 = i as f64;
-                xtermf *= y / (a + T::from_f64(if64 - 1.0));
-                gamkf -= xtermf;
-                poiskf *= lam / T::from_f64((k + i) as f64);
-                let errf = poiskf * gamkf;
-                sum += errf;
-                if (errf.val() / sum.val()).abs() < errtol {
-                    post_conv_f += 1;
-                    if post_conv_f >= 5 {
-                        break;
-                    }
-                }
-            }
-        }
-        let p = sum.max_val(T::zero()).min_val(T::one());
-        if survival { T::one() - p } else { p }
+        nc_chi2_cdf(shifted, ncp, x) + edge
     }
 }
 
-pub(crate) fn nc_chi2_cdf<T: Real>(df: T, ncp: T, x: T) -> T {
-    nc_chi2_cdf_or_sf(df, ncp, x, false)
+fn nc_chi2_cdf<T: Real>(df: T, ncp: T, x: T) -> T {
+    ql_math::noncentral_chi_square_cdf(x, df, ncp)
 }
 
-pub(crate) fn nc_chi2_sf<T: Real>(df: T, ncp: T, x: T) -> T {
-    nc_chi2_cdf_or_sf(df, ncp, x, true)
+fn nc_chi2_sf<T: Real>(df: T, ncp: T, x: T) -> T {
+    ql_math::noncentral_chi_square_sf(x, df, ncp)
 }
 
-pub(crate) fn nc_chi2_pdf_f64(df: f64, ncp: f64, x: f64) -> f64 {
-    if x <= 0.0 || df <= 0.0 || ncp < 0.0 {
-        return 0.0;
+fn nc_chi2_inv_cdf_f64(df: f64, ncp: f64, q: f64) -> f64 {
+    if q <= 0. {
+        return 0.;
     }
-    if ncp == 0.0 {
-        return 0.5 * gamma_p_derivative_real(0.5 * df, 0.5 * x);
-    }
-    let x2 = 0.5 * x;
-    let n2 = 0.5 * df;
-    let l2 = 0.5 * ncp;
-    let k = l2.trunc().max(0.0) as usize;
-    let p0 =
-        gamma_p_derivative_real((k + 1) as f64, l2) * gamma_p_derivative_real(n2 + k as f64, x2);
-    if p0 == 0.0 {
-        return 0.0;
-    }
-    let mut sum = 0.0;
-    let mut pois = p0;
-    for i in k..(k + 200_000) {
-        sum += pois;
-        if pois / sum < 1e-15 {
-            break;
-        }
-        pois *= l2 * x2 / (((i + 1) as f64) * (n2 + i as f64));
-    }
-    let mut poisb = p0;
-    for i in (0..k).rev() {
-        poisb *= ((i + 1) as f64) * (n2 + i as f64) / (l2 * x2);
-        sum += poisb;
-        if poisb / sum < 1e-15 {
-            break;
-        }
-    }
-    0.5 * sum
-}
-
-pub(crate) fn nc_chi2_inv_cdf_f64(df: f64, ncp: f64, q: f64) -> f64 {
-    if q <= 0.0 {
-        return 0.0;
-    }
-    if q >= 1.0 {
+    if q >= 1. {
         return f64::INFINITY;
     }
-    let mean = df + ncp;
-    let std = (2.0 * (df + 2.0 * ncp)).sqrt();
-    let z = inv_norm_cdf_f64(q);
-    // Sankaran initial guess
-    let h = 1.0 - 2.0 * mean * (df + 3.0 * ncp) / (3.0 * (df + 2.0 * ncp).powi(2));
-    let p = (df + 2.0 * ncp) / (mean * mean);
-    let m = (h - 1.0) * (1.0 - 3.0 * h);
-    let base = 1.0
-        + h * p * (h - 1.0 - 0.5 * (2.0 - h) * m * p)
-        + z * h * (2.0 * p).sqrt() * (1.0 + 0.5 * m * p);
-    let mut guess = if base > 0.0 {
-        mean * base.powf(1.0 / h)
-    } else {
-        (mean + z * std).max(1e-8)
-    };
-    if !guess.is_finite() || guess <= 0.0 {
-        guess = mean.max(1e-4);
-    }
-
-    let mut lo = guess * 0.5;
-    let mut hi = guess * 1.5 + 1e-6;
-    for _ in 0..80 {
-        if nc_chi2_cdf(df, ncp, lo) <= q {
-            break;
-        }
-        hi = lo;
-        lo *= 0.25;
-        if lo < 1e-300 {
-            lo = 0.0;
-            break;
-        }
-    }
-    for _ in 0..80 {
-        if nc_chi2_cdf(df, ncp, hi) >= q {
-            break;
-        }
-        lo = hi;
-        hi *= 2.0;
-    }
-    brent_solve(|x| nc_chi2_cdf(df, ncp, x) - q, lo, hi, 1e-13, 200).unwrap_or(guess)
+    ql_math::inv_noncentral_chi_square_cdf(q, df, ncp, 1e-13, 200).unwrap_or(f64::NAN)
 }
 
 // =============================================================================
@@ -517,7 +215,7 @@ pub fn price_cev_forward_ql<T: Real>(
         params,
         forward,
         strike,
-        params.alpha * params.alpha * expiry,
+        forward - strike,
         expiry,
         is_call,
         CevBetaAboveOneMode::QuantLibSupermartingale,
@@ -540,76 +238,389 @@ pub fn price_cev_european_with_mode<T: Real>(
         spot.val() > 0.0 && strike.val() > 0.0 && expiry.val() >= 0.0 && params.alpha.val() >= 0.0,
         "CEV requires positive spot/strike and nonnegative expiry/alpha"
     );
-    let df_r = (-rate * expiry).exp();
-    let df_q = (-div * expiry).exp();
-    let fwd = spot * df_q / df_r;
-    if expiry.val() == 0.0 || params.alpha.val() == 0.0 {
-        return df_r
-            * if is_call {
-                (fwd - strike).max_val(T::zero())
-            } else {
-                (strike - fwd).max_val(T::zero())
-            };
+    if (params.beta.val() == 1. && !params.beta.has_nonzero_derivative_lanes())
+        || (params.alpha.val() == 0. && !params.alpha.has_nonzero_derivative_lanes())
+    {
+        return ql_vol::black_scholes_price(spot, strike, params.alpha, expiry, rate, div, is_call);
     }
-
     // Exact Itô time-changed variance clock for F_t = S_t e^{(r - q)(T - t)}:
     // dF_t = alpha * e^{(r - q)(1 - beta)(T - t)} F_t^beta dW_t
     // => v_eff = \int_0^T alpha^2 e^{2(r - q)(1 - beta) u} du
     let one_m_beta = T::one() - params.beta;
     let carry = rate - div;
-    let v_eff = params.alpha
-        * params.alpha
-        * expiry
-        * decay_integral_ratio(-carry * one_m_beta * expiry * 2.0);
+    if carry.val().abs() * expiry.val() * one_m_beta.val().abs().max(1.) > 350. {
+        return cev_extreme(params, spot, strike, expiry, rate, div, is_call, mode);
+    }
+    let wide = ql_vol::black::wide_carry(
+        spot.val(),
+        strike.val(),
+        expiry.val(),
+        rate.val(),
+        div.val(),
+    );
+    let discount = -rate * expiry;
+    let fwd = if wide {
+        spot * (carry * expiry).exp()
+    } else {
+        spot * (-div * expiry).exp() / discount.exp()
+    };
+    let clock = expiry * decay_integral_ratio(-carry * one_m_beta * expiry * 2.0);
+    let gap = ql_math::scaled_math::forward_gap(spot, strike, carry * expiry, fwd);
+    let price = price_cev_undiscounted_core(params, fwd, strike, gap, clock, is_call, mode);
+    if wide {
+        cev_discount(discount, price)
+    } else {
+        discount.exp() * price
+    }
+}
 
-    df_r * price_cev_undiscounted_core(params, fwd, strike, v_eff, expiry, is_call, mode)
+fn cev_discount<T: Real>(log: T, value: T) -> T {
+    let factor = ql_math::scaled_math::scaled_exp(ql_ad::ScaledJetCoeff::from_f64(log.val()));
+    T::sum_products(&[(factor, [value, (log - log.val()).exp()])])
+}
+
+// Keep the two discounted cash legs and Bessel clocks separate when
+// the quoted forward itself is outside floating-point range.
+#[allow(clippy::too_many_arguments)]
+fn cev_extreme<T: Real>(
+    params: &AnalyticCevParams<T>,
+    spot: T,
+    strike: T,
+    t: T,
+    r: T,
+    q: T,
+    call: bool,
+    mode: CevBetaAboveOneMode,
+) -> T {
+    let b = T::one() - params.beta;
+    let g = (r - q) * t;
+    let log_cash_ratio = ql_math::scaled_math::log_ratio(spot.val(), strike.val()) + g.val();
+    if params.alpha.val() == 0. && log_cash_ratio != 0. {
+        return ql_vol::black_scholes_price(spot, strike, T::zero(), t, r, q, call);
+    }
+    let z = b * g;
+    let abs_z = if z.val() < 0. { -z } else { z };
+    let ratio = decay_integral_ratio(abs_z * 2.);
+    if b.val() != 0. && params.alpha.val() > 0. {
+        // x = y0/2, y = yK/2. When one becomes negligible, its
+        // small-argument CDF times the opposite leg is still material.
+        let h = b.abs() * 2.;
+        let base = (T::from_f64(2.) / (t * ratio)).ln() - params.alpha.ln() * 2.;
+        let ux = base + (b * spot.ln() + z.min_val(T::zero())) * 2.;
+        let uy = base + (b * strike.ln() - z.max_val(T::zero())) * 2.;
+        let log_h2 = h.ln() * 2.;
+        let (lx, ly) = (ux - log_h2, uy - log_h2);
+        let lo = lx.val().min(ly.val());
+        let strict = b.val() < 0. && call && mode == CevBetaAboveOneMode::QuantLibSupermartingale;
+        // For Y the OTM half-chi-square variable the exponential Markov
+        // bound is exp(-(sqrt(u)-sqrt(v+a+1))^2). Leave room for both
+        // the discount and two active seeds before declaring underflow.
+        let hi = lx.val().max(ly.val());
+        let root_gap = (hi * 0.5).exp() * -(-log_cash_ratio.abs() * h.val() * 0.5).exp_m1();
+        let log_leg =
+            (spot.val().ln() - q.val() * t.val()).min(strike.val().ln() - r.val() * t.val());
+        let bound = (1. + 1. / h.val()).sqrt() + (4. * f64::MAX.ln() + log_leg.max(0.)).sqrt();
+        if root_gap > bound {
+            // A strict ITM call may still have a sizeable lost-share term.
+            if strict && log_cash_ratio > 0. && lx.val() * 0.5 <= bound.ln() {
+                return cev_strict_itm(
+                    T::one() / h,
+                    lx,
+                    ly,
+                    spot.ln() - q * t,
+                    strike.ln() - r * t,
+                    T::one(),
+                );
+            }
+            return ql_vol::black_scholes_price(spot, strike, T::zero(), t, r, q, call);
+        }
+        let tiny = lo <= 0.25_f64.ln() && lx.val() + ly.val() <= (1. / h.val()).ln_1p();
+        // Use the centered density for the near-Black region a >= 10.
+        if tiny || h.val() <= 0.1 {
+            let ls = spot.ln() - q * t;
+            let lk = strike.ln() - r * t;
+            return cev_discounted_legs(h, (lx, ly), (ls, lk), call, strict, tiny, ux.max_val(uy));
+        }
+    }
+    // A common cash rescaling splits the carry evenly between both legs.
+    let f = cev_discount(g * 0.5, spot);
+    let k = cev_discount(-g * 0.5, strike);
+    let clock = t * ratio * abs_z.exp();
+    let price = price_cev_undiscounted_core(params, f, k, f - k, clock, call, mode);
+    cev_discount(-(r * 0.5 + q * 0.5) * t, price)
+}
+
+// x and y are the half-chi-square coordinates and s, k the discounted
+// spot and strike. All four are provided as logarithms.
+fn cev_discounted_legs<T: Real>(
+    h: T,
+    (lx, ly): (T, T),
+    (ls, lk): (T, T),
+    call: bool,
+    strict: bool,
+    tiny: bool,
+    scaled: T,
+) -> T {
+    let a = T::one() / h;
+    let (lo, hi) = if lx.val() < ly.val() {
+        (lx, ly)
+    } else {
+        (ly, lx)
+    };
+    let (v, u) = (lo.exp(), hi.exp());
+    let otm = ls.val() <= lk.val();
+    let (small, large) = if otm { (ls, lk) } else { (lk, ls) };
+    if tiny && strict && ly.val() <= 0.25_f64.ln() {
+        let (x, y) = (lx.exp(), ly.exp());
+        let log = if lx.val() > ly.val() {
+            ls + a * lx
+        } else {
+            lk + a * ly
+        };
+        return cev_discount(
+            log + ly - x - ln_gamma_real(a + 1.),
+            cev_upper_tail_factor(a, x, y),
+        );
+    }
+    if strict && !tiny && lx.val() <= a.val().ln() {
+        // In the strict lower tail the lost share probability
+        // can round to one. Integrate the positive payoff directly.
+        let x = lx.exp();
+        let ap = a + 1.;
+        let cutoff = (T::from_f64(48.) / (T::one() - x / ap)).min_val(ap.sqrt() * 16. + 64.);
+        let positive = cev_integral(T::zero(), ly.exp().min_val(cutoff), |s| {
+            let payoff = -(a * (s.ln() - ly)).exp_m1();
+            payoff * crate::vix::cir_half_nc_chi2_density(ap, s, x)
+        });
+        return cev_discount(ls, positive);
+    }
+    let debit = if tiny {
+        // The contiguous-order Bessel terms cancel between legs.
+        // In units of the smaller cash the OTM value is Q(a,u)
+        // plus the strict-boundary tail at (u,v), for either beta.
+        let extra = v * cev_upper_tail_factor(a, u, v);
+        // The common gamma Q can itself underflow before a large
+        // discount. In its far wing use the contracted fraction
+        // (DLMF 8.9.2) with the density on the log scale.
+        if call == otm
+            && small.val() > 0.
+            && u.val() > a.val()
+            && log_gamma_pdf_real(a.val(), u.val()) < -650.
+        {
+            let mut d = T::zero();
+            for i in (1..=8).rev() {
+                let k = i as f64;
+                d = (a - k) * k / (u - a + (2. * k + 1.) + d);
+            }
+            return cev_discount(
+                small + log_gamma_pdf_real(a, u),
+                u / (u - a + 1. + d) + extra * u / a,
+            );
+        }
+        let tail = extra * (a * hi - u - ln_gamma_real(a + 1.)).exp();
+        if call == otm {
+            return cev_discount(small, ql_math::incomplete_gamma_q(a, u) + tail);
+        }
+        ql_math::incomplete_gamma_p(a, u) - tail
+    } else {
+        let value = cev_density_payoff(h, v, u, large - small, scaled.exp());
+        if call == otm {
+            let loss = if strict {
+                ql_math::incomplete_gamma_q(a, u)
+            } else {
+                T::zero()
+            };
+            return cev_discount(small, value - loss);
+        }
+        T::one() - value
+    };
+    if strict {
+        return cev_strict_itm(a, lx, ly, ls, lk, debit);
+    }
+    cev_discount(large, T::one() - (small - large).exp() * debit)
+}
+
+fn cev_strict_itm<T: Real>(a: T, lx: T, hi: T, ls: T, lk: T, debit: T) -> T {
+    let v = lx.exp();
+    // In strike units the surviving share is (u/v)^a P(a,v).
+    if v.val() > 0.25 {
+        return cev_discount(
+            ls,
+            ql_math::incomplete_gamma_p(a, v) - (lk - ls).exp() * debit,
+        );
+    }
+    // For v <= 1/4 truncate the scaled P series at degree 13.
+    let mut sum = T::one();
+    for i in (1..=13).rev() {
+        sum = T::one() + sum * v / (a + i as f64);
+    }
+    let log_share = a * hi - ln_gamma_real(a + 1.) + sum.ln() - v;
+    let shift = log_share.max_val(T::zero());
+    cev_discount(
+        lk + shift,
+        (log_share - shift).exp() - debit * (-shift).exp(),
+    )
+}
+
+fn cev_integral<T: Real>(lo: T, hi: T, f: impl Fn(T) -> T) -> T {
+    let half = (hi - lo) * 0.5;
+    let rule = gauss_legendre(96);
+    let mut sum = T::zero();
+    for (&x, &weight) in rule.nodes().iter().zip(rule.weights()) {
+        sum += f(lo + half * (1. + x)) * weight;
+    }
+    sum * half
+}
+
+// In units of the smaller cash the OTM payoff is (1-(u/Y)^a)+
+// with 2Y ~ chi2(2a+2,2v). Center the Bessel exponent before
+// differentiating. Y=v(1+t)^2+a(1+t), w=t*sqrt(a+2v).
+fn cev_density_payoff<T: Real>(h: T, v: T, u: T, gap: T, scaled_u: T) -> T {
+    // Scale both coordinates by h^2, h=1/a, before subtracting.
+    let scaled_v = scaled_u * (-gap * h).exp();
+    let d = h + scaled_v * 2.;
+    let s = d.sqrt();
+    let b = scaled_v / d;
+    let offset = (scaled_u * gap * decay_integral_ratio(gap * h) - 1.) / s;
+    let w0 = offset * 2. / (T::one() + (T::one() + b * offset * h * 4. / s).sqrt());
+    // The centered exponent approaches -w^2/2. For the finite-shape
+    // CIR density allow twice the positive width.
+    let lo = w0.max_val(T::from_f64(-12.));
+    let uniform = v.val() > 4096.;
+    let hi = lo.max_val(T::zero()) + if uniform { 12. } else { 24. };
+    cev_integral(lo, hi, |w| {
+        let t = w * h / s;
+        let delta = (w - w0) * (s + b * h * (w + w0));
+        let density = if uniform {
+            // DLMF 10.41.3 with inv = 1/hypot(a, 2 sqrt(vY)).
+            let r = T::one() + b * t * 2.;
+            let p = h / (r * d);
+            let e = if t.val().abs() < 0.15 {
+                -h * (w / s) * (w / s) * log_quadratic(t)
+            } else {
+                ln1p_minus_delta(t) / h
+            };
+            (e - b * w * w).exp()
+                * (r / std::f64::consts::TAU).sqrt()
+                * ql_math::bessel_i_uniform_series(p * h, p)
+        } else {
+            crate::vix::cir_half_nc_chi2_density(T::one() / h + 1., v, u + delta / h)
+                * (s / h + b * w * 2.)
+        };
+        let q = delta / scaled_u;
+        -density * (-q * ql_math::ou_moments::log_ratio(h * q)).exp_m1()
+    })
+}
+
+// With a = 1/(2(beta-1)), y = y0/2 and z = yk/2, scale the
+// squared-Bessel state by its exercise boundary. Integrating the
+// payoff gives F z y^a exp(-y)/Gamma(a+1) times the integral of
+// (1-t^a) exp(-zt) 0F1(;a+1; yzt) on [0,1]. For small z use the
+// differential equation for the last two factors to integrate termwise.
+fn cev_upper_call_tail<T: Real>(forward: T, a: T, y: T, z: T) -> T {
+    if y.val() == 0. || z.val() == 0. {
+        return T::zero();
+    }
+    forward * z * log_gamma_pdf_real(a + 1., y).exp() * cev_upper_tail_factor(a, y, z)
+}
+
+fn cev_upper_tail_factor<T: Real>(a: T, y: T, z: T) -> T {
+    let mut previous = T::zero();
+    let mut term = T::one();
+    let mut sum = a / (a + T::one());
+    for n in 1..=128 {
+        let k = T::from_f64(n as f64);
+        let next = z * ((y - a - k * 2. + T::one()) * term - z * previous) / k / (k + a);
+        let j = k + T::one();
+        sum += next * a / j / (j + a);
+        previous = term;
+        term = next;
+        if n > 8 && term.val().abs() + previous.val().abs() < 1e-18 * sum.val().abs() {
+            break;
+        }
+    }
+    sum
 }
 
 fn price_cev_undiscounted_core<T: Real>(
     params: &AnalyticCevParams<T>,
     fwd: T,
     strike: T,
-    v_eff: T,
-    expiry: T,
+    gap: T,
+    clock: T,
     is_call: bool,
     mode: CevBetaAboveOneMode,
 ) -> T {
-    if expiry.val() <= 0.0 || v_eff.val() <= 0.0 {
-        return if is_call {
-            (fwd - strike).max_val(T::zero())
-        } else {
-            (strike - fwd).max_val(T::zero())
-        };
+    if clock.val() <= 0. {
+        return ql_vol::black76_with_difference(fwd, strike, gap, T::zero(), T::zero(), is_call);
     }
     let one_m_beta = T::one() - params.beta;
-
-    // Smooth analytic continuation across the beta -> 1 Black-Scholes-Merton limit:
-    // Hagan-Woodward (1999) CEV implied volatility is exact to O((1 - beta)^4),
-    // giving < 1e-10 error at |1 - beta| = 1e-4 and exact value/gradient/Hessian at beta = 1.
-    if one_m_beta.val().abs() < 1e-4 {
-        let log_fk = (fwd / strike).ln();
-        let f_av = (fwd * strike).sqrt();
-        let f_av_eps = (f_av.ln() * one_m_beta).exp();
-        let eps2 = one_m_beta * one_m_beta;
-        let denom = T::one()
-            + eps2 * log_fk * log_fk / 24.0
-            + eps2 * eps2 * log_fk * log_fk * log_fk * log_fk / 1920.0;
-        let v_scaled = v_eff / (f_av_eps * f_av_eps);
-        let numer = T::one() + eps2 * v_scaled / 24.0;
-        let total_std = v_scaled.sqrt() * numer / denom;
-        let bsm_vol = total_std / expiry.sqrt();
-        return ql_vol::black76_undiscounted(fwd, strike, bsm_vol, expiry, is_call);
+    // Scale by the forward before squaring. A common change of cash units
+    // must cancel the corresponding change in the CEV coefficient.
+    let std = params.alpha / (fwd.ln() * one_m_beta).exp() * clock.sqrt();
+    if std.val() == 0. {
+        // Fixed-ATM right derivative is F^β sqrt(clock) / sqrt(2π).
+        return ql_vol::black76_with_difference(fwd, strike, gap, std, T::one(), is_call);
+    }
+    let log_fk = if gap.val().abs() <= 0.5 * strike.val() {
+        (gap / strike).ln_1p()
+    } else {
+        ql_math::scaled_math::log_ratio(fwd, strike)
+    };
+    // Reflected Gaussian law at beta=0. Near the money and at small
+    // volatility the generic two-CDF form subtracts nearly equal values.
+    if params.beta.val() == 0.
+        && !params.beta.has_nonzero_derivative_lanes()
+        && std.val() <= 0.25
+        && strike.val() >= fwd.val() * 0.25
+        && gap.val() == fwd.val() - strike.val()
+    {
+        let c = |f, call| ql_vol::bachelier_price(f, strike, params.alpha, clock, T::one(), call);
+        return c(fwd, is_call) - c(-fwd, true);
+    }
+    let x = one_m_beta * log_fk;
+    let scaled = std * one_m_beta;
+    // Hagan–Woodward continuation near the Black limit and in the
+    // narrow ATM region where the two noncentral CDFs lose time value.
+    if one_m_beta.val() == 0.
+        || ((one_m_beta.val().abs() < 1e-4 || (scaled.val().abs() < 1e-4 && x.val().abs() < 1e-3))
+            && scaled.val().abs() * std.val() < 0.01)
+    {
+        let mid_std = std * (x * 0.5).exp();
+        let x2 = x * x;
+        let z = one_m_beta * mid_std;
+        // The second-order elasticity expansion of the Bessel density
+        // also contributes -b² sigma_mid^5/96 to Black total volatility.
+        let q = z * mid_std;
+        let total_std = mid_std * (T::one() + z * z / 24. - q * q / 96.)
+            / (T::one() + x2 / 24. + x2 * x2 / 1920.);
+        return ql_vol::black76_with_difference(fwd, strike, gap, total_std, T::one(), is_call);
     }
 
-    let denom = v_eff * one_m_beta * one_m_beta;
-    let y0 = (fwd.ln() * (one_m_beta * 2.0)).exp() / denom;
-    let yk = (strike.ln() * (one_m_beta * 2.0)).exp() / denom;
-    let delta = (T::one() - params.beta * 2.0) / one_m_beta;
+    let y0 = T::one() / (scaled * scaled);
+    if y0.val() == f64::INFINITY {
+        return (if is_call { gap } else { -gap }).max_val(T::zero());
+    }
+    let yk = if x.val().abs() > 350. {
+        (y0.ln() - x * 2.).exp()
+    } else {
+        y0 * (-x * 2.).exp()
+    };
+    let df_lo = T::one() / one_m_beta.abs();
+    let df_hi = df_lo + T::from_f64(2.);
+    if yk.val() == f64::INFINITY {
+        return match (one_m_beta.val() > 0., is_call, mode) {
+            (true, false, _) => -gap,
+            (false, true, CevBetaAboveOneMode::QuantLibSupermartingale) => {
+                fwd * ql_math::incomplete_gamma_p(df_lo * 0.5, y0 * 0.5) - strike
+            }
+            (false, true, _) => gap,
+            _ => T::zero(),
+        };
+    }
 
     if one_m_beta.val() > 0.0 {
         // beta < 1 (delta < 2): absorbing boundary at 0, true martingale (E[F_T] = F_0)
-        let df_hi = T::from_f64(4.0) - delta;
-        let df_lo = T::from_f64(2.0) - delta;
         if is_call {
             fwd * nc_chi2_sf(df_hi, y0, yk) - strike * nc_chi2_cdf(df_lo, yk, y0)
         } else {
@@ -617,16 +628,22 @@ fn price_cev_undiscounted_core<T: Real>(
         }
     } else {
         // beta > 1 (delta > 2)
-        let df_lo = delta - T::from_f64(2.0);
-        let df_hi = delta;
         if is_call {
             match mode {
                 CevBetaAboveOneMode::MartingaleSchroder => {
                     fwd * nc_chi2_sf(df_lo, yk, y0) - strike * nc_chi2_cdf(df_hi, y0, yk)
                 }
                 CevBetaAboveOneMode::QuantLibSupermartingale => {
-                    let g = reg_gamma_p(delta * 0.5 - T::one(), y0 * 0.5);
-                    fwd * (g - nc_chi2_cdf(df_lo, yk, y0)) - strike * nc_chi2_cdf(df_hi, y0, yk)
+                    let (a, y, z) = (df_lo * 0.5, y0 * 0.5, yk * 0.5);
+                    if z.val() <= 0.25 && y.val() <= 1_000. {
+                        return cev_upper_call_tail(fwd, a, y, z);
+                    }
+                    let share = if y.val() > a.val() {
+                        nc_chi2_sf(df_lo, yk, y0) - ql_math::incomplete_gamma_q(a, y)
+                    } else {
+                        ql_math::incomplete_gamma_p(a, y) - nc_chi2_cdf(df_lo, yk, y0)
+                    };
+                    fwd * share - strike * nc_chi2_cdf(df_hi, y0, yk)
                 }
             }
         } else {
@@ -643,13 +660,13 @@ fn price_cev_undiscounted_core<T: Real>(
 /// option pricing (`QuantLib::GJRGARCHModel` / `AnalyticGJRGARCHEngine`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct GjrGarchParams<T: Real = f64> {
-    /// Daily variance intercept `\omega > 0`.
+    /// Daily variance intercept `\omega >= 0`.
     pub omega: T,
     /// Symmetric ARCH innovation weight `\alpha >= 0`.
     pub alpha: T,
     /// Autoregressive GARCH persistence weight `\beta >= 0`.
     pub beta: T,
-    /// Asymmetric negative-return leverage weight `\gamma` (`\beta + \gamma >= 0`).
+    /// Asymmetric negative-return leverage weight `\gamma` (`\alpha + \gamma >= 0`).
     pub gamma: T,
     /// Unit market price of risk `\lambda`.
     pub lambda: T,
@@ -657,10 +674,36 @@ pub struct GjrGarchParams<T: Real = f64> {
     pub r: T,
     /// Continuously compounded dividend yield `q`.
     pub q: T,
-    /// Initial daily conditional variance `v_0 = h_1 > 0`.
+    /// Initial daily conditional variance `v_0 = h_1 >= 0`.
     pub v0: T,
     /// Trading/calendar days per year (QuantLib default: `365.0`).
     pub days_per_year: f64,
+}
+
+// I_j(l) = E[(l-Z)_+^j]. In the left tail forward recurrence subtracts
+// almost equal numbers. Recurse backwards for I_j / I_{j-1} there.
+fn gjr_partial_moments<T: Real, const N: usize>(l: T) -> [T; N] {
+    let mut m = [T::zero(); N];
+    m[0] = l.norm_cdf();
+    if l.val() < -2.0 {
+        let mut ratio = T::zero();
+        for j in (1..=128).rev() {
+            ratio = T::from_f64(j as f64) / (ratio - l);
+            if j < N {
+                m[j] = ratio;
+            }
+        }
+        for j in 1..N {
+            let previous = m[j - 1];
+            m[j] *= previous;
+        }
+    } else {
+        m[1] = l * m[0] + l.norm_pdf();
+        for j in 2..N {
+            m[j] = l * m[j - 1] + m[j - 2] * ((j - 1) as f64);
+        }
+    }
+    m
 }
 
 impl<T: Real> GjrGarchParams<T> {
@@ -684,13 +727,59 @@ impl<T: Real> GjrGarchParams<T> {
         self
     }
 
-    /// Risk-neutral daily persistence `m_1 = \beta + (\alpha + \gamma N(\lambda))(1 + \lambda^2) + \gamma \lambda n(\lambda)`.
+    fn pricing_steps(&self, spot: T, strike: T, expiry: f64) -> usize {
+        let days = (self.days_per_year * expiry).round();
+        assert!(
+            spot.val().is_finite()
+                && spot.val() > 0.
+                && strike.val().is_finite()
+                && strike.val() > 0.
+                && expiry >= 0.
+                && self.days_per_year > 0.
+                && days < usize::MAX as f64,
+            "GJR-GARCH requires finite positive spot, strike and clock, and nonnegative expiry"
+        );
+        assert!(
+            self.v0.val() >= 0.
+                && self.omega.val() >= 0.
+                && self.alpha.val() >= 0.
+                && self.beta.val() >= 0.
+                && self.alpha.val() + self.gamma.val() >= 0.
+                && [
+                    self.v0,
+                    self.omega,
+                    self.alpha,
+                    self.beta,
+                    self.gamma,
+                    self.lambda,
+                    self.r,
+                    self.q
+                ]
+                .iter()
+                .all(|x| x.val().is_finite()),
+            "invalid GJR-GARCH parameters"
+        );
+        if self.v0.val() == 0. && self.omega.val() == 0. {
+            0
+        } else {
+            days as usize
+        }
+    }
+
+    // Reflect the innovation if leverage is negative. Use the smaller
+    // variance weight as the base so the other side adds a positive moment.
+    fn oriented_innovations(&self) -> (T, T, T, f64) {
+        if self.gamma.val() < 0. {
+            (self.alpha + self.gamma, -self.gamma, -self.lambda, -1.)
+        } else {
+            (self.alpha, self.gamma, self.lambda, 1.)
+        }
+    }
+
+    /// Risk-neutral expected multiplier of the previous daily variance.
     pub fn persistence_m1(&self) -> T {
-        let n_cdf = self.lambda.norm_cdf();
-        let n_pdf = self.lambda.norm_pdf();
-        self.beta
-            + (self.alpha + self.gamma * n_cdf) * (T::one() + self.lambda * self.lambda)
-            + self.gamma * self.lambda * n_pdf
+        let (a, g, l, _) = self.oriented_innovations();
+        self.beta + (a * (l * l + 1.) + g * gjr_partial_moments::<T, 3>(l)[2])
     }
 
     /// Unconditional risk-neutral daily variance `\omega / (1 - m_1)`.
@@ -699,51 +788,11 @@ impl<T: Real> GjrGarchParams<T> {
     }
 }
 
-/// Safe geometric sum `\sum_{j=0}^{k-1} m^j = (1 - m^k) / (1 - m)` avoiding `0/0` near `m = 1`.
-#[inline]
-fn geom_sum<T: Real>(m: T, m_pow_k: T, k: usize) -> T {
-    if k == 0 {
-        return T::zero();
-    }
-    if (T::one() - m).val().abs() < 1e-6 {
-        let mut s = T::zero();
-        let mut p = T::one();
-        for _ in 0..k {
-            s += p;
-            p *= m;
-        }
-        s
-    } else {
-        (T::one() - m_pow_k) / (T::one() - m)
-    }
-}
-
-/// Safe divided difference `(a^k - b^k) / (a - b)` avoiding `0/0` when `a ~ b`.
-#[inline]
-fn pow_div_diff<T: Real>(a: T, b: T, a_pow_k: T, b_pow_k: T, k: usize) -> T {
-    if k == 0 {
-        return T::zero();
-    }
-    if (a - b).val().abs() < 1e-6 {
-        let mut s = T::zero();
-        let mut pa = T::one();
-        for j in 0..k {
-            let mut pb = T::one();
-            for _ in 0..(k - 1 - j) {
-                pb *= b;
-            }
-            s += pa * pb;
-            pa *= a;
-        }
-        s
-    } else {
-        (a_pow_k - b_pow_k) / (a - b)
-    }
-}
-
 /// Analytical four-moment Edgeworth European option approximation under GJR-GARCH(1,1),
 /// matching `QuantLib::AnalyticGJRGARCHEngine` (Yee Man Chan 2008 / Duan et al. 1999)
-/// while reducing the inner loop from `O(T^3)` to exact `O(T^2)` via geometric prefix sums.
+/// with quadratic cost via geometric prefix sums. Zero and one observation are exact.
+/// The multi-day approximation omits higher variance terms in the fourth moment
+/// and can be inaccurate at large accumulated variance.
 pub fn price_gjr_garch_analytic<T: Real>(
     params: &GjrGarchParams<T>,
     spot: T,
@@ -751,71 +800,46 @@ pub fn price_gjr_garch_analytic<T: Real>(
     expiry: f64,
     is_call: bool,
 ) -> T {
-    assert!(
-        spot.val() > 0.0 && strike.val() > 0.0 && expiry >= 0.0 && params.days_per_year > 0.0,
-        "GJR-GARCH requires positive spot, strike, days_per_year, and nonnegative expiry"
-    );
-    let n_days = (params.days_per_year * expiry).round() as usize;
-    let df_r = (-params.r * T::from_f64(expiry)).exp();
-    let df_q = (-params.q * T::from_f64(expiry)).exp();
-    if n_days == 0 || expiry == 0.0 {
-        return if is_call {
-            (spot - strike).max_val(T::zero())
+    let n_days = params.pricing_steps(spot, strike, expiry);
+    let r = params.r * expiry;
+    let q = params.q * expiry;
+    if n_days <= 1 {
+        let sd = if n_days == 0 || params.v0.val() == 0. {
+            T::zero()
         } else {
-            (strike - spot).max_val(T::zero())
+            params.v0.sqrt()
         };
+        return ql_vol::black_scholes_price(spot, strike, sd, T::one(), r, q, is_call);
     }
 
-    let t_f = T::from_f64(n_days as f64);
-    let r_daily = (params.r - params.q) * T::from_f64(expiry) / t_f;
-    let h1 = params.v0;
-    let b0 = params.omega;
-    let b2 = params.alpha;
-    let b1 = params.beta;
-    let b3 = params.gamma;
-    let la = params.lambda;
+    // Express the return in units of sqrt(u). The variance recursion
+    // remains linear after dividing daily variances by u, and its powers
+    // stay representable down to subnormal daily variances.
+    let scale = params.v0.val().max(params.omega.val());
+    let u = if scale < 1e-60 { scale.max(1e-300) } else { 1. };
+    let root = u.sqrt();
+    let h1 = params.v0 / u;
+    let b0 = params.omega / u;
+    let (a, g, la, side) = params.oriented_innovations();
+    let b = params.beta;
+    let m = gjr_partial_moments::<T, 7>(la);
+    let l2 = la * la;
+    let u1 = a * (l2 + 1.) + g * m[2];
+    let u2 = a * a * ((l2 + 6.) * l2 + 3.) + g * (a * 2. + g) * m[4];
+    let u3 = a * a * a * (((l2 + 15.) * l2 + 45.) * l2 + 15.)
+        + g * (a * a * 3. + a * g * 3. + g * g) * m[6];
+    let m1 = b + u1;
+    let m2 = b * (b + u1 * 2.) + u2;
+    let m3 = b * (b * (b + u1 * 3.) + u2 * 3.) + u3;
+    // Gaussian integration by parts for the mixed moments of the
+    // innovation and next variance. Only odd powers change orientation.
+    let v1 = (a * la + g * m[1]) * (-2. * side);
+    let v2 = b * v1 * 2. - (a * a * la * (l2 + 3.) + g * (a * 2. + g) * m[3]) * (4. * side);
+    let z1 = m1 + (a + g * m[0]) * 2.;
+    let x1 = v1 * 3. - params.gamma * la.norm_pdf() * 2.;
 
-    let n_cdf = la.norm_cdf();
-    let n_pdf = la.norm_pdf();
-    let la2 = la * la;
-    let la3 = la2 * la;
-    let la4 = la2 * la2;
-    let la5 = la4 * la;
-    let la6 = la3 * la3;
-
-    let m1 = b1 + (b2 + b3 * n_cdf) * (T::one() + la2) + b3 * la * n_pdf;
-    let e_z4_neg = la4 * n_cdf + la3 * n_pdf + la2 * n_cdf * 6.0 + la * n_pdf * 5.0 + n_cdf * 3.0;
-    let m2 = b1 * b1
-        + b2 * b2 * (la4 + la2 * 6.0 + T::from_f64(3.0))
-        + (b3 * b3 + b2 * b3 * 2.0) * e_z4_neg
-        + b1 * b2 * (T::one() + la2) * 2.0
-        + b3 * b1 * (la2 * n_cdf + la * n_pdf + n_cdf) * 2.0;
-    let m3 = b1 * b1 * b1
-        + (b3 * b3 * b1 * 3.0 + b1 * b2 * b3 * 6.0) * e_z4_neg
-        + b2 * b2 * b2 * (T::from_f64(15.0) + la6 + la4 * 15.0 + la2 * 45.0)
-        + (b3 * b3 * b3 + b2 * b2 * b3 * 3.0 + b3 * b3 * b2 * 3.0)
-            * (la5 * n_pdf
-                + la3 * n_pdf * 14.0
-                + la * n_pdf * 33.0
-                + n_cdf * 15.0
-                + la4 * n_cdf * 15.0
-                + la2 * n_cdf * 45.0
-                + la6 * n_cdf)
-        + b1 * b1 * b2 * (T::one() + la2) * 3.0
-        + b1 * b1 * b3 * (la * n_pdf + n_cdf + la2 * n_cdf) * 3.0
-        + b1 * b2 * b2 * (T::from_f64(3.0) + la4 + la2 * 6.0) * 3.0;
-
-    let v1 = -b2 * la * 2.0 - b3 * (n_pdf + la * n_cdf) * 2.0;
-    let v2 = -b2 * b2 * (la * 3.0 + la3) * 4.0
-        - (b3 * b3 * 4.0 + b2 * b3 * 8.0)
-            * (la2 * n_pdf + n_pdf * 2.0 + la3 * n_cdf + la * n_cdf * 3.0)
-        - b1 * b2 * la * 4.0
-        - b3 * b1 * (n_pdf + la * n_cdf) * 4.0;
-    let z1 = b1 + b2 * (T::from_f64(3.0) + la2) + b3 * (la * n_pdf + n_cdf * 3.0 + la2 * n_cdf);
-    let x1 = -b2 * la * 6.0 - b3 * (n_pdf * 4.0 + la * n_cdf * 3.0) * 2.0;
-
-    let mut m1ai = vec![T::one(); n_days + 1];
-    let mut m2ai = vec![T::one(); n_days + 1];
+    // D[k] = (m1^k - m2^k)/(m1-m2), including coincident roots.
+    let mut d12 = vec![T::zero(); n_days + 1];
     // Exact division-free polynomial conditional moment coefficients over lag L = 0..=n_days:
     //   E[h_{t+L}   | h_t = H] = c10[L] + c11[L]*H
     //   E[h_{t+L}^2 | h_t = H] = c20[L] + c21[L]*H + c22[L]*H^2
@@ -838,20 +862,19 @@ pub fn price_gjr_garch_analytic<T: Real>(
     let b0_3 = b0_2 * b0;
     for idx in 1..=n_days {
         let p = idx - 1;
-        m1ai[idx] = m1ai[p] * m1;
-        m2ai[idx] = m2ai[p] * m2;
+        d12[idx] = c11[p] + m2 * d12[p];
         c10[idx] = b0 + m1 * c10[p];
-        c11[idx] = m1ai[idx];
+        c11[idx] = c11[p] * m1;
         c20[idx] = b0_2 + b0 * m1 * c10[p] * 2.0 + m2 * c20[p];
         c21[idx] = b0 * m1 * c11[p] * 2.0 + m2 * c21[p];
-        c22[idx] = m2ai[idx];
+        c22[idx] = c22[p] * m2;
         c30[idx] = b0_3 + b0_2 * m1 * c10[p] * 3.0 + b0 * m2 * c20[p] * 3.0 + m3 * c30[p];
         c31[idx] = b0_2 * m1 * c11[p] * 3.0 + b0 * m2 * c21[p] * 3.0 + m3 * c31[p];
         c32[idx] = b0 * m2 * c22[p] * 3.0 + m3 * c32[p];
         c33[idx] = c33[p] * m3;
-        pref_m1[idx] = pref_m1[p] + m1ai[p];
-        pref_m1_shift[idx] = pref_m1_shift[p] + m1ai[idx];
-        pref_g1[idx] = pref_g1[p] + geom_sum(m1, m1ai[idx], idx);
+        pref_m1[idx] = pref_m1[p] + c11[p];
+        pref_m1_shift[idx] = pref_m1_shift[p] + c11[idx];
+        pref_g1[idx] = pref_g1[p] + pref_m1[idx];
     }
 
     let mut s_eh = T::zero();
@@ -874,6 +897,10 @@ pub fn price_gjr_garch_analytic<T: Real>(
     let h1_3 = h1_2 * h1;
     for i in 0..n_days {
         let eh = c10[i] + c11[i] * h1;
+        // A zero conditional variance contributes no stochastic return.
+        if eh.val() == 0. {
+            continue;
+        }
         let eh2 = c20[i] + c21[i] * h1 + c22[i] * h1_2;
         let eh3 = c30[i] + c31[i] * h1 + c32[i] * h1_2 + c33[i] * h1_3;
 
@@ -887,21 +914,24 @@ pub fn price_gjr_garch_analytic<T: Real>(
 
         for j in 0..(n_days.saturating_sub(i + 1)) {
             let jp1 = j + 1;
-            let d12_jp1 = pow_div_diff(m1, m2, m1ai[jp1], m2ai[jp1], jp1);
+            let d12_jp1 = d12[jp1];
 
             let ehh = c10[jp1] * eh + c11[jp1] * eh2;
             let ehh2 = c20[jp1] * eh + c21[jp1] * eh2 + c22[jp1] * eh3;
             let eh2h = c10[jp1] * eh2 + c11[jp1] * eh3;
-            let eh1_2eh = v1 * m1ai[j] * eh3_2;
-            let eh1_2eh2 = b0 * v1 * d12_jp1 * eh3_2 * 2.0 + v2 * m2ai[j] * eh5_2;
+            let eh1_2eh = v1 * c11[j] * eh3_2;
+            let eh1_2eh2 = b0 * v1 * d12_jp1 * eh3_2 * 2.0 + v2 * c22[j] * eh5_2;
 
             let ijp1 = i + j + 1;
             let ehij = c10[ijp1] + c11[ijp1] * h1;
+            if ehij.val() == 0. {
+                continue;
+            }
             let sqrt_ehij = ehij.sqrt();
             let ehh3_2 =
                 ehh2 / sqrt_ehij * 0.375 + sqrt_ehij * ehh * 0.75 - sqrt_ehij * ehij * eh * 0.125;
-            let eh3_2eh = v1 * m1ai[j] * eh5_2;
-            let eh3_2e3h = x1 * m1ai[j] * eh5_2;
+            let eh3_2eh = v1 * c11[j] * eh5_2;
+            let eh3_2e3h = x1 * c11[j] * eh5_2;
             let eh1_2eh3_2 = eh1_2eh2 / sqrt_ehij * 0.375 + sqrt_ehij * eh1_2eh * 0.75;
 
             s_ehh += ehh;
@@ -910,7 +940,7 @@ pub fn price_gjr_garch_analytic<T: Real>(
             s_eh2h += eh2h;
             s_eh1_2eh2 += eh1_2eh2;
             s_eh3_2eh += eh3_2eh;
-            s_ehe2h += c10[jp1] * eh + z1 * m1ai[j] * eh2;
+            s_ehe2h += c10[jp1] * eh + z1 * c11[j] * eh2;
             s_eh3_2e3h += eh3_2e3h;
 
             let k_len = n_days.saturating_sub(i + j + 2);
@@ -927,61 +957,59 @@ pub fn price_gjr_garch_analytic<T: Real>(
         }
     }
 
-    let tr = t_f * r_daily;
-    let tr2 = tr * tr;
-    let tr3 = tr2 * tr;
-    let tr4 = tr2 * tr2;
-
-    let ex = tr - s_eh * 0.5;
+    // A deterministic drift leaves every centered moment unchanged.
+    // Exclude carry before forming the raw powers to retain small risks.
+    let ex = -s_eh * (root * 0.5);
     let sd1 = s_ehh * 2.0 + s_eh2;
     let sd2 = s_eh;
     let sd3 = s_eh1_2eh;
-    let quad_s = sd1 * 0.25 + sd2 - sd3;
-    let ex2 = tr2 - tr * s_eh + quad_s;
+    let ex2 = sd1 * (u * 0.25) + sd2 - sd3 * root;
 
     let st1 = s_ehhh * 6.0 + s_ehh2 * 3.0 + s_eh2h * 3.0 + s_eh3;
     let st2 = s_eh1_2eh * 3.0;
     let st3 = s_ehh1_2eh * 2.0 + s_eh1_2ehh * 2.0 + s_eh3_2eh * 2.0 + s_eh1_2eh2;
     let st4 = s_ehe2h + s_ehh + s_eh2 + s_eh1_2eh1_2eh * 2.0;
-    let ex3 =
-        tr3 - tr2 * s_eh * 1.5 + tr * quad_s * 3.0 + (st2 - st1 * 0.125 + st3 * 0.75 - st4 * 1.5);
+    let ex3 = st2 - st1 * (u * root * 0.125) + st3 * (u * 0.75) - st4 * (root * 1.5);
 
     let sq2 = s_ehe2h * 6.0 + s_eh1_2eh1_2eh * 12.0 + s_eh2 * 3.0;
     let sq4 = s_ehhh * 2.0 + s_ehh2 * 2.0;
     let sq5 = s_ehh1_2eh * 3.0 + s_eh1_2ehh * 3.0 + s_eh3_2eh * 3.0 + s_eh1_2eh2 * 3.0 + s_eh3_2e3h;
-    let ex4 = tr4 - tr3 * s_eh * 2.0
-        + tr2 * quad_s * 6.0
-        + tr * (st2 * 4.0 - st1 * 0.5 + st3 * 3.0 - st4 * 6.0)
-        + (sq2 + sq4 * 1.5 - sq5 * 2.0);
+    let ex4 = sq2 + sq4 * (u * 1.5) - sq5 * (root * 2.);
 
-    let var = (ex2 - ex * ex).max_val(T::from_f64(1e-16));
+    let var = ex2 - ex * ex;
+    if var.val() <= 0. {
+        return ql_vol::black_scholes_price(spot, strike, T::zero(), T::one(), r, q, is_call);
+    }
     let stdev = var.sqrt();
     let mu3 = ex3 - var * ex * 3.0 - ex * ex * ex;
     let mu4 = ex4 + ex * ex * ex2 * 6.0 - ex * ex * ex * ex * 3.0 - ex * ex3 * 4.0;
     let k3 = mu3 / (var * stdev);
     let k4 = mu4 / (var * var);
 
-    let del = (ex - tr + var * 0.5) / stdev;
-    let d = ((spot / strike).ln() + tr + var * 0.5) / stdev;
+    let del = (ex + var * (root * 0.5)) / stdev;
+    let stdev = stdev * root;
+    let var = var * u;
+    let d = (ql_math::scaled_math::log_ratio(spot, strike) + (r - q) + var * 0.5) / stdev;
     let d_star = d + del;
     let pdf_d_star = d_star.norm_pdf();
     let cdf_d_star = d_star.norm_cdf();
 
-    let s_adj = spot * df_q * (del * stdev).exp();
-    let c_bs = s_adj * cdf_d_star - strike * df_r * (d_star - stdev).norm_cdf();
+    let shift = del * stdev;
+    let prepaid = spot * (-q).exp();
+    let s_adj = prepaid * shift.exp();
+    let base = ql_vol::black_scholes_price(spot, strike, stdev, T::one(), r, q - shift, is_call);
+    let parity = if is_call {
+        T::zero()
+    } else {
+        prepaid * shift.exp_m1()
+    };
     let a3 = s_adj * stdev * ((stdev * 2.0 - d_star) * pdf_d_star + var * cdf_d_star) / 6.0;
     let a4 = s_adj
         * stdev
         * ((d_star * d_star - T::one() - stdev * (d_star - stdev) * 3.0) * pdf_d_star
             - var * stdev * cdf_d_star)
         / 24.0;
-    let call_app = c_bs + k3 * a3 + (k4 - T::from_f64(3.0)) * a4;
-
-    if is_call {
-        call_app
-    } else {
-        call_app + strike * df_r - spot * df_q
-    }
+    base + parity + k3 * a3 + (k4 - T::from_f64(3.)) * a4
 }
 
 /// Seeded antithetic Monte Carlo European option pricer under Duan (1995) risk-neutral
@@ -997,19 +1025,22 @@ pub fn simulate_gjr_garch_european<T: Real>(
     seed: u64,
     is_call: bool,
 ) -> T {
-    assert!(
-        spot.val() > 0.0 && strike.val() > 0.0 && expiry >= 0.0 && n_paths >= 2,
-        "GJR-GARCH MC requires positive spot/strike, nonnegative expiry, and n_paths >= 2"
-    );
-    let n_days = (params.days_per_year * expiry).round() as usize;
+    assert!(n_paths >= 2, "GJR-GARCH MC requires n_paths >= 2");
+    let n_days = params.pricing_steps(spot, strike, expiry);
     let df_r = (-params.r * T::from_f64(expiry)).exp();
-    if n_days == 0 || expiry == 0.0 {
-        return if is_call {
-            (spot - strike).max_val(T::zero())
-        } else {
-            (strike - spot).max_val(T::zero())
-        };
+    if n_days == 0 {
+        return ql_vol::black_scholes_price(
+            spot,
+            strike,
+            T::zero(),
+            T::from_f64(expiry),
+            params.r,
+            params.q,
+            is_call,
+        );
     }
+    let unit = crate::rough::payoff_unit(spot.val().max(strike.val()), n_paths);
+    let (spot, strike) = (spot / unit, strike / unit);
 
     let r_daily = (params.r - params.q) * T::from_f64(expiry / (n_days as f64));
     let mut sum_payoff = T::zero();
@@ -1032,14 +1063,10 @@ pub fn simulate_gjr_garch_european<T: Real>(
             h = params.omega
                 + (params.beta + (params.alpha + params.gamma * ind) * eps_phys * eps_phys) * h_pos;
         }
-        let s_t = spot * log_ret.exp();
-        sum_payoff += if is_call {
-            (s_t - strike).max_val(T::zero())
-        } else {
-            (strike - s_t).max_val(T::zero())
-        };
+        let gap = ql_math::scaled_math::forward_gap(spot, strike, log_ret, spot * log_ret.exp());
+        sum_payoff += (if is_call { gap } else { -gap }).max_val(T::zero());
     }
-    df_r * (sum_payoff / T::from_f64(n_paths as f64))
+    df_r * (sum_payoff / n_paths as f64) * unit
 }
 
 // =============================================================================
@@ -1058,48 +1085,23 @@ pub enum ClvSpatialInterp {
 
 #[derive(Clone, Debug)]
 enum SpatialCollocator {
-    Lagrange {
-        x: Vec<f64>,
-        y: Vec<f64>,
-        weights: Vec<f64>,
-    },
-    MonotoneSpline {
-        spline: MonotoneCubicInterpolator<f64>,
-    },
+    Lagrange(LagrangeInterpolator<f64>),
+    MonotoneSpline(MonotoneCubicInterpolator<f64>),
 }
-
 impl SpatialCollocator {
     fn new(x: Vec<f64>, y: Vec<f64>, kind: ClvSpatialInterp) -> Self {
-        assert!(
-            x.len() >= 2 && x.len() == y.len(),
-            "CLV collocation requires at least 2 aligned points"
-        );
         match kind {
-            ClvSpatialInterp::Lagrange => {
-                let n = x.len();
-                let scale = 4.0 / (x[n - 1] - x[0]).abs().max(1e-12);
-                let mut weights = vec![1.0; n];
-                for i in 0..n {
-                    let mut prod = 1.0;
-                    for j in 0..n {
-                        if i != j {
-                            prod *= scale * (x[i] - x[j]);
-                        }
-                    }
-                    weights[i] = 1.0 / prod;
-                }
-                Self::Lagrange { x, y, weights }
+            ClvSpatialInterp::Lagrange => Self::Lagrange(LagrangeInterpolator::new(x, y)),
+            ClvSpatialInterp::MonotoneCubic => {
+                Self::MonotoneSpline(MonotoneCubicInterpolator::new(x, y))
             }
-            ClvSpatialInterp::MonotoneCubic => Self::MonotoneSpline {
-                spline: MonotoneCubicInterpolator::new(x, y),
-            },
         }
     }
 
     fn eval(&self, z: f64) -> f64 {
         match self {
-            Self::Lagrange { x, y, weights } => eval_barycentric_lagrange(x, y, weights, z),
-            Self::MonotoneSpline { spline } => {
+            Self::Lagrange(p) => p.eval(z),
+            Self::MonotoneSpline(spline) => {
                 let n = spline.x.len();
                 if z < spline.x[0] {
                     spline.y[0] + spline.slopes[0] * (z - spline.x[0])
@@ -1113,20 +1115,12 @@ impl SpatialCollocator {
     }
 }
 
-fn eval_barycentric_lagrange(x: &[f64], y: &[f64], weights: &[f64], z: f64) -> f64 {
-    for (i, &xi) in x.iter().enumerate() {
-        if (z - xi).abs() <= 16.0 * f64::EPSILON * (1.0 + z.abs()) {
-            return y[i];
-        }
+fn clv_strike(forward: f64, x: f64) -> f64 {
+    if x.abs() < 700. {
+        forward * x.exp()
+    } else {
+        (forward.ln() + x).exp()
     }
-    let mut num = 0.0;
-    let mut den = 0.0;
-    for i in 0..x.len() {
-        let alpha = weights[i] / (z - x[i]);
-        num += alpha * y[i];
-        den += alpha;
-    }
-    num / den
 }
 
 /// Target market marginal distribution at a single maturity `T_k` for CLV collocation.
@@ -1134,6 +1128,7 @@ fn eval_barycentric_lagrange(x: &[f64], y: &[f64], weights: &[f64], z: f64) -> f
 pub struct ClvMarginalSlice {
     pub maturity: f64,
     pub forward: f64,
+    black_std: Option<f64>,
     cdf_fn: Arc<dyn Fn(f64) -> f64 + Send + Sync>,
     inv_cdf_fn: Arc<dyn Fn(f64) -> f64 + Send + Sync>,
 }
@@ -1147,27 +1142,74 @@ impl std::fmt::Debug for ClvMarginalSlice {
     }
 }
 
+// Gil-Pelaez with the asymptotic phase removed and a centered Gaussian
+// subtracted to regularize frequency zero. The multiplier cancels the
+// Lewis denominator in the shared half-period quadrature.
+fn heston_fourier_probability(
+    params: &HestonParams<f64>,
+    t: f64,
+    atm_std: f64,
+    y: f64,
+    upper: bool,
+) -> f64 {
+    let center = -params.rho * (params.v0 + params.kappa * params.theta * t) / params.sigma_v;
+    let m = center - y;
+    if params.rho == -1. && m <= 0. {
+        return f64::from(!upper);
+    }
+    if params.rho == 1. && params.sigma_v < 2. * params.kappa && m >= 0. {
+        return f64::from(upper);
+    }
+    let sd = atm_std.clamp(0.01, 2.);
+    let difference = |w: f64| {
+        let mut lp = params.ln_char_func_unit_forward(crate::Complex::from_real(w), t);
+        lp.im -= w * center;
+        let u = crate::forward_heston::exp_difference(lp, -0.5 * (sd * w).powi(2));
+        let scale = w + 0.25 / w;
+        crate::Complex::new(-u.im * scale, u.re * scale)
+    };
+    let cfg = crate::ForwardStartIntegration {
+        max_evaluations: 262_144,
+        ..Default::default()
+    };
+    let integrate = |tol| {
+        crate::forward_heston::fourier(difference, m, sd, std::f64::consts::FRAC_1_PI, tol, 4, cfg)
+    };
+    let (p, _, _) = integrate(1e-11)
+        .or_else(|_| integrate(cfg.abs_tolerance))
+        .expect("unresolved Heston CLV Fourier tail");
+    if upper {
+        ((m / sd).norm_cdf() - p).clamp(0., 1.)
+    } else {
+        ((-m / sd).norm_cdf() + p).clamp(0., 1.)
+    }
+}
+
 impl ClvMarginalSlice {
     /// Exact lognormal Black–Scholes marginal at `maturity`.
     pub fn from_black_vol(maturity: f64, spot: f64, rate: f64, div: f64, vol: f64) -> Self {
-        assert!(maturity > 0.0 && spot > 0.0 && vol > 0.0);
         let forward = spot * ((rate - div) * maturity).exp();
-        let std_t = vol * maturity.sqrt();
-        let cdf_fn = move |k: f64| -> f64 {
-            if k <= 0.0 {
-                return 0.0;
+        let std = vol * maturity.sqrt();
+        assert!(forward.is_finite() && forward > 0. && std.is_finite() && std > 0.);
+        let cdf_fn = move |k: f64| {
+            if k <= 0. {
+                return 0.;
             }
-            let d2 = ((forward / k).ln() - 0.5 * std_t * std_t) / std_t;
-            (-d2).norm_cdf()
+            (ql_math::scaled_math::log_ratio(k, forward) / std + 0.5 * std).norm_cdf()
         };
-        let inv_cdf_fn = move |q: f64| -> f64 {
-            let q_clamped = q.clamp(1e-15, 1.0 - 1e-15);
-            let z = inv_norm_cdf_f64(q_clamped);
-            forward * (-0.5 * std_t * std_t + std_t * z).exp()
+        let inv_cdf_fn = move |q: f64| {
+            if q == 0. {
+                0.
+            } else if q == 1. {
+                f64::INFINITY
+            } else {
+                clv_strike(forward, std * (inv_norm_cdf_f64(q) - 0.5 * std))
+            }
         };
         Self {
             maturity,
             forward,
+            black_std: Some(std),
             cdf_fn: Arc::new(cdf_fn),
             inv_cdf_fn: Arc::new(inv_cdf_fn),
         }
@@ -1175,61 +1217,49 @@ impl ClvMarginalSlice {
 
     /// Market smile marginal from a strike-dependent implied Black volatility `vol_fn(K)`,
     /// using the Breeden–Litzenberger digital relation (`QuantLib::GBSMRNDCalculator`).
+    /// Requires a positive, finite, arbitrage-free smile on the sampled strikes.
     pub fn from_smile_vol_fn<F>(maturity: f64, spot: f64, rate: f64, div: f64, vol_fn: F) -> Self
     where
         F: Fn(f64) -> f64 + Send + Sync + 'static,
     {
-        assert!(maturity > 0.0 && spot > 0.0);
         let forward = spot * ((rate - div) * maturity).exp();
-        let vol_arc = Arc::new(vol_fn);
-        let vol_for_cdf = Arc::clone(&vol_arc);
-        let cdf_impl = move |k: f64| -> f64 {
-            if k <= 0.0 {
-                return 0.0;
+        assert!(maturity.is_finite() && maturity > 0. && forward.is_finite() && forward > 0.);
+        let vol = move |k: f64| {
+            let v = vol_fn(k);
+            assert!(
+                v.is_finite() && v > 0.,
+                "CLV requires finite positive smile volatility {v} at {k}"
+            );
+            v
+        };
+        let root = maturity.sqrt();
+        let atm_std = vol(forward) * root;
+        Self::from_cdf(maturity, forward, atm_std, 0., move |k, upper| {
+            if k <= 0. {
+                return f64::from(upper);
             }
-            let dk = (1e-3 * k).max(1e-7);
-            let v_mid = vol_for_cdf(k).max(1e-8);
-            let v_up = vol_for_cdf(k + dk).max(1e-8);
-            let v_dn = vol_for_cdf((k - dk).max(1e-12)).max(1e-8);
-            let dvol_dk = (v_up - v_dn) / (2.0 * dk);
-            let std_dev = v_mid * maturity.sqrt();
-            let d1 = ((forward / k).ln() + 0.5 * std_dev * std_dev) / std_dev;
-            let d2 = d1 - std_dev;
-            let vega_undisc = forward * d1.norm_pdf() * maturity.sqrt();
-            let raw = if forward <= k {
-                1.0 - d2.norm_cdf() + vega_undisc * dvol_dk
+            if k == f64::INFINITY {
+                return f64::from(!upper);
+            }
+            // F φ(d1) = K φ(d2), so differentiate in relative strike units.
+            const H: f64 = 1e-3;
+            let sd = vol(k) * root;
+            let d2 = ql_math::scaled_math::log_ratio(forward, k) / sd - 0.5 * sd;
+            let slope = (vol(k * (1. + H)) - vol(k * (1. - H))) / (2. * H);
+            let skew = d2.norm_pdf() * root * slope;
+            let p = if upper {
+                d2.norm_cdf() - skew
             } else {
-                (-d2).norm_cdf() + vega_undisc * dvol_dk
+                (-d2).norm_cdf() + skew
             };
-            raw.clamp(0.0, 1.0)
-        };
-        let cdf_arc: Arc<dyn Fn(f64) -> f64 + Send + Sync> = Arc::new(cdf_impl);
-        let cdf_for_inv = Arc::clone(&cdf_arc);
-        let atm_std = (vol_arc(forward).max(1e-4) * maturity.sqrt()).max(1e-4);
-        let inv_cdf_impl = move |q: f64| -> f64 {
-            let q_c = q.clamp(1e-14, 1.0 - 1e-14);
-            let z = inv_norm_cdf_f64(q_c);
-            let guess = forward * (atm_std * z).exp();
-            let mut lo = guess;
-            while guess / lo < 65_535.0 && cdf_for_inv(lo) > q_c {
-                lo *= 0.5;
-            }
-            let mut hi = guess;
-            while hi / guess < 65_535.0 && cdf_for_inv(hi) < q_c {
-                hi *= 2.0;
-            }
-            brent_solve(|k| cdf_for_inv(k) - q_c, lo, hi, 1e-11, 200).unwrap_or(guess)
-        };
-        Self {
-            maturity,
-            forward,
-            cdf_fn: cdf_arc,
-            inv_cdf_fn: Arc::new(inv_cdf_impl),
-        }
+            p.clamp(0., 1.)
+        })
     }
 
-    /// Exact Heston risk-neutral marginal via direct analytical COS cumulative
-    /// distribution function & Brent inversion (`QuantLib::HestonRNDCalculator`).
+    /// Heston marginal by COS integration and Brent inversion. The
+    /// empirical frequency test uses 256 to 262,144 modes, falling
+    /// back to direct Fourier integration for slow transform decay.
+    /// The frequency test gives no certified truncation bound.
     pub fn from_heston(
         maturity: f64,
         spot: f64,
@@ -1237,68 +1267,163 @@ impl ClvMarginalSlice {
         div: f64,
         params: HestonParams<f64>,
     ) -> Self {
-        assert!(maturity > 0.0 && spot > 0.0);
         let forward = spot * ((rate - div) * maturity).exp();
-        let ptd =
-            crate::PiecewiseTimeDependentHestonModel::from_constant(&params, vec![0.0, maturity]);
-        let (c1, c2) = ptd.log_return_cumulants_c1_c2(rate, div, maturity);
-        let w = 14.0 * (c2.max(1e-12) + 0.5 * c2.abs()).sqrt();
-        let a = c1 - w;
-        let b = c1 + w;
+        assert!(
+            maturity.is_finite()
+                && maturity > 0.
+                && forward.is_finite()
+                && forward > 0.
+                && params.is_valid()
+        );
+        if let Some(variance) = params.gaussian_total_variance(maturity) {
+            if variance == 0. {
+                return Self::from_inv_cdf_fn(
+                    maturity,
+                    forward,
+                    move |k| f64::from(k >= forward),
+                    move |_| forward,
+                );
+            }
+            return Self::from_black_vol(maturity, spot, rate, div, (variance / maturity).sqrt());
+        }
+        use std::f64::consts::PI;
+        let atm_std = (params.v0.max(params.theta) * maturity).sqrt();
+        let sigma = params.sigma_v;
+        if params.rho == 1. && sigma == 2. * params.kappa {
+            // The integrated variance cancels from log(S_T/F).
+            // What remains is (v_T - v_0 - kappa*theta*T)/sigma.
+            let cir = CirKernelParams::new(params.kappa, params.theta, sigma, params.v0);
+            let (df, ncp) = cir.nc_chi2_params(maturity);
+            let scale = cir.state_to_chi2_scale(maturity) * sigma;
+            let floor = clv_strike(
+                forward,
+                -(params.v0 + params.kappa * params.theta * maturity) / sigma,
+            );
+            return Self::from_cdf(maturity, forward, atm_std, 1e-13, move |k, upper| {
+                if k < floor {
+                    return f64::from(upper);
+                }
+                nc_chi2_cdf_or_sf(
+                    df,
+                    ncp,
+                    ql_math::scaled_math::log_ratio(k, floor) * scale,
+                    upper,
+                )
+            });
+        }
+        let engine = crate::CosHestonEngine {
+            l_trunc: 30.,
+            ..Default::default()
+        };
+        let (a, b) = engine.log_return_window(&params, 0., 0., maturity);
         let width = b - a;
-        let n_terms = 256usize;
-        let phis: Vec<crate::Complex<f64>> = (0..n_terms)
-            .map(|n| {
-                let om = (n as f64) * std::f64::consts::PI / width;
-                params.char_func_unit_spot(crate::Complex::from_real(om), rate, div, maturity)
-            })
-            .collect();
+        let step = PI / width;
+        let mut coeff = Vec::new();
+        for n in (8..=18).map(|p| 1 << p) {
+            let mode = crate::Complex::from_real(step * n as f64);
+            let log_cf = params.ln_char_func_unit_forward(mode, maturity);
+            assert!(
+                log_cf.re.is_finite(),
+                "unresolved Heston CLV characteristic function"
+            );
+            if log_cf.re < -33. {
+                params.fill_certified_cos_a_coeffs(maturity, step, a, n, &mut coeff);
+                for (j, v) in coeff.iter_mut().enumerate().skip(1) {
+                    *v *= 2. / (PI * j as f64);
+                }
+                break;
+            }
+        }
+        Self::from_cdf(maturity, forward, atm_std, 1e-13, move |k, upper| {
+            if k <= 0. {
+                return f64::from(upper);
+            }
+            let y = ql_math::scaled_math::log_ratio(k, forward);
+            if y <= a {
+                return f64::from(upper);
+            }
+            if y >= b {
+                return f64::from(!upper);
+            }
+            if coeff.is_empty() {
+                return heston_fourier_probability(&params, maturity, atm_std, y, upper);
+            }
+            // Clenshaw evaluation of the integrated density's sine series.
+            let fraction = (y - a) / width;
+            let (sn, cs) = (PI * fraction).sin_cos();
+            let (mut curr, mut prev) = (0., 0.);
+            for &v in coeff[1..].iter().rev() {
+                (curr, prev) = (v + 2. * cs * curr - prev, curr);
+            }
+            if upper {
+                ((b - y) / width - sn * curr).clamp(0., 1.)
+            } else {
+                (fraction + sn * curr).clamp(0., 1.)
+            }
+        })
+    }
 
-        let cdf_impl = move |k: f64| -> f64 {
-            if k <= 0.0 {
-                return 0.0;
+    fn from_cdf(
+        maturity: f64,
+        forward: f64,
+        atm_std: f64,
+        tail: f64,
+        probability: impl Fn(f64, bool) -> f64 + Send + Sync + 'static,
+    ) -> Self {
+        let probability = Arc::new(probability);
+        let cdf = Arc::clone(&probability);
+        let inv_cdf_fn = Arc::new(move |q: f64| {
+            assert!((0.0..=1.0).contains(&q), "invalid CLV probability");
+            let p = q.clamp(tail, 1. - tail);
+            if p == 0. {
+                return 0.;
             }
-            let y_max = (k / spot).ln();
-            if y_max <= a {
-                return 0.0;
+            if p == 1. {
+                return f64::INFINITY;
             }
-            if y_max >= b {
-                return 1.0;
+            // Solve in log moneyness, using the smaller tail to avoid
+            // an exactly unit CDF near an upper strike.
+            let residual = |x: f64| {
+                let k = clv_strike(forward, x);
+                if p > 0.5 {
+                    (1. - p) - probability(k, true)
+                } else {
+                    probability(k, false) - p
+                }
+            };
+            let guess = atm_std * (inv_norm_cdf_f64(p) - 0.5 * atm_std);
+            let mut span = (atm_std * 0.125).clamp(f64::EPSILON.sqrt(), std::f64::consts::LN_2);
+            let (mut lo, mut hi) = (guess, guess);
+            for _ in 0..40 {
+                if residual(lo) > 0. {
+                    lo -= span;
+                } else if residual(hi) < 0. {
+                    hi += span;
+                } else {
+                    break;
+                }
+                span *= 2.;
             }
-            let span = y_max - a;
-            let mut sum = 0.0;
-            for (n, &ph_n) in phis.iter().enumerate() {
-                let om = (n as f64) * std::f64::consts::PI / width;
-                let psi = if n == 0 { span } else { (om * span).sin() / om };
-                let vk = 2.0 / width * psi;
-                let phase = crate::Complex::new(0.0, -om * a).exp();
-                let term = (ph_n * phase).re * vk;
-                sum += if n == 0 { 0.5 * term } else { term };
-            }
-            sum.clamp(0.0, 1.0)
-        };
-        let cdf_arc: Arc<dyn Fn(f64) -> f64 + Send + Sync> = Arc::new(cdf_impl);
-        let cdf_for_inv = Arc::clone(&cdf_arc);
-        let atm_std = (params.v0.max(params.theta).max(1e-4).sqrt() * maturity.sqrt()).max(1e-4);
-        let inv_cdf_impl = move |q: f64| -> f64 {
-            let q_c = q.clamp(1e-13, 1.0 - 1e-13);
-            let z = inv_norm_cdf_f64(q_c);
-            let guess = forward * (atm_std * z).exp();
-            let mut lo = guess * 0.8;
-            while guess / lo < 65_535.0 && cdf_for_inv(lo) > q_c {
-                lo *= 0.5;
-            }
-            let mut hi = guess * 1.25;
-            while hi / guess < 65_535.0 && cdf_for_inv(hi) < q_c {
-                hi *= 2.0;
-            }
-            brent_solve(|k| cdf_for_inv(k) - q_c, lo, hi, 1e-12, 200).unwrap_or(guess)
-        };
+            let x = brent_solve(residual, lo, hi, 0., 200)
+                .expect("CLV marginal must bracket its quantile");
+            clv_strike(forward, x)
+        });
         Self {
             maturity,
             forward,
-            cdf_fn: cdf_arc,
-            inv_cdf_fn: Arc::new(inv_cdf_impl),
+            black_std: None,
+            cdf_fn: Arc::new(move |k| cdf(k, false)),
+            inv_cdf_fn,
+        }
+    }
+
+    // A driver CDF may round to one even though its normal score is
+    // finite. Keep that score when a Black slice can use it directly.
+    fn sample(&self, q: f64, score: impl FnOnce() -> f64) -> f64 {
+        if let Some(std) = self.black_std {
+            clv_strike(self.forward, std * (score() - 0.5 * std))
+        } else {
+            self.inv_cdf(q.clamp(f64::MIN_POSITIVE, 1_f64.next_down()))
         }
     }
 
@@ -1310,6 +1435,7 @@ impl ClvMarginalSlice {
         Self {
             maturity,
             forward,
+            black_std: None,
             cdf_fn: Arc::new(cdf_fn),
             inv_cdf_fn: Arc::new(inv_cdf_fn),
         }
@@ -1319,6 +1445,8 @@ impl ClvMarginalSlice {
         (self.cdf_fn)(strike)
     }
 
+    /// Black and smile marginals map 0 to zero and 1 to positive infinity.
+    /// Heston COS inversion uses a finite 1e-13 tail resolution.
     pub fn inv_cdf(&self, q: f64) -> f64 {
         (self.inv_cdf_fn)(q)
     }
@@ -1344,7 +1472,8 @@ impl OuKernelParams {
     }
 
     pub fn expectation(&self, t: f64) -> f64 {
-        self.level + (self.x0 - self.level) * (-self.speed * t).exp()
+        let decay = -self.speed * t;
+        self.x0 * decay.exp() - self.level * decay.exp_m1()
     }
 
     pub fn variance(&self, t: f64) -> f64 {
@@ -1352,7 +1481,10 @@ impl OuKernelParams {
     }
 
     pub fn std_deviation(&self, t: f64) -> f64 {
-        self.variance(t).max(0.0).sqrt()
+        self.sigma.abs()
+            * (t * decay_integral_ratio(2. * self.speed * t))
+                .max(0.)
+                .sqrt()
     }
 }
 
@@ -1366,8 +1498,7 @@ pub struct NormalClvMapping {
     pub sigma_scale: f64,
     /// `collocation_y[slice_idx][node_idx]`
     pub collocation_y: Vec<Vec<f64>>,
-    bary_weights: Vec<f64>,
-    interp_kind: ClvSpatialInterp,
+    lagrange: Option<LagrangeInterpolator<f64>>,
 }
 
 impl NormalClvMapping {
@@ -1411,32 +1542,26 @@ impl NormalClvMapping {
             1.0
         };
 
+        assert!(
+            sigma_scale.is_finite() && sigma_scale > 0.,
+            "CLV requires finite positive tail scaling"
+        );
         let mut maturities = Vec::with_capacity(slices.len());
         let mut collocation_y = Vec::with_capacity(slices.len());
         for slice in slices {
             maturities.push(slice.maturity);
             let y: Vec<f64> = std_normal_nodes
                 .iter()
-                .map(|&zi| slice.inv_cdf((zi / sigma_scale).norm_cdf()))
+                .map(|&zi| {
+                    let z = zi / sigma_scale;
+                    slice.sample(z.norm_cdf(), || z)
+                })
                 .collect();
             collocation_y.push(y);
         }
 
-        let scale = 4.0
-            / (std_normal_nodes[lagrange_order - 1] - std_normal_nodes[0])
-                .abs()
-                .max(1e-12);
-        let mut bary_weights = vec![1.0; lagrange_order];
-        for i in 0..lagrange_order {
-            let mut prod = 1.0;
-            for j in 0..lagrange_order {
-                if i != j {
-                    prod *= scale * (std_normal_nodes[i] - std_normal_nodes[j]);
-                }
-            }
-            bary_weights[i] = 1.0 / prod;
-        }
-
+        let lagrange = (interp_kind == ClvSpatialInterp::Lagrange)
+            .then(|| LagrangeInterpolator::new(std_normal_nodes.clone(), collocation_y[0].clone()));
         Self {
             ou,
             maturities,
@@ -1444,15 +1569,19 @@ impl NormalClvMapping {
             gh_weights,
             sigma_scale,
             collocation_y,
-            bary_weights,
-            interp_kind,
+            lagrange,
         }
     }
 
+    /// Raw OU states for the sampled market quantiles, including tail scaling.
+    /// Gaussian integration still spans the full standardized driver.
     pub fn collocation_points_x(&self, t: f64) -> Vec<f64> {
         let mu = self.ou.expectation(t);
         let sd = self.ou.std_deviation(t);
-        self.std_normal_nodes.iter().map(|&z| mu + sd * z).collect()
+        self.std_normal_nodes
+            .iter()
+            .map(|&z| mu + sd * (z / self.sigma_scale))
+            .collect()
     }
 
     pub fn collocation_points_y(&self, slice_idx: usize) -> &[f64] {
@@ -1469,44 +1598,51 @@ impl NormalClvMapping {
             .collect()
     }
 
-    /// Evaluate `S(t) = g(t, X_t)` for OU kernel value `x = X_t`.
-    pub fn map(&self, t: f64, x: f64) -> f64 {
+    fn standardized_map(&self, t: f64) -> impl Fn(f64) -> f64 + '_ {
         let y = self.interpolated_y_at(t);
-        let mu = self.ou.expectation(t);
-        let sd = self.ou.std_deviation(t).max(1e-15);
-        let r = self.sigma_scale * (x - mu) / sd;
-        match self.interp_kind {
-            ClvSpatialInterp::Lagrange => {
-                eval_barycentric_lagrange(&self.std_normal_nodes, &y, &self.bary_weights, r)
-            }
-            ClvSpatialInterp::MonotoneCubic => SpatialCollocator::new(
+        let collocator = if let Some(mut p) = self.lagrange.clone() {
+            p.y = y;
+            SpatialCollocator::Lagrange(p)
+        } else {
+            SpatialCollocator::new(
                 self.std_normal_nodes.clone(),
                 y,
                 ClvSpatialInterp::MonotoneCubic,
             )
-            .eval(r),
-        }
+        };
+        move |z| collocator.eval(self.sigma_scale * z)
     }
 
-    /// Price a European Call or Put at time `t` by exact Gaussian quadrature over `X_t`
-    /// (split at the strike exercise boundary so the payoff kink is resolved cleanly).
-    pub fn price_european(&self, t: f64, strike: f64, discount_factor: f64, is_call: bool) -> f64 {
-        let mu = self.ou.expectation(t);
+    /// Evaluate `S(t) = g(t, X_t)` for OU kernel value `x = X_t`.
+    pub fn map(&self, t: f64, x: f64) -> f64 {
         let sd = self.ou.std_deviation(t);
-        let (z_lo, z_hi) = match self.interp_kind {
-            ClvSpatialInterp::Lagrange => (
-                self.std_normal_nodes[0] / self.sigma_scale,
-                *self.std_normal_nodes.last().unwrap() / self.sigma_scale,
-            ),
-            ClvSpatialInterp::MonotoneCubic => (-8.5, 8.5),
+        let z = if sd == 0. {
+            0.
+        } else {
+            (x - self.ou.expectation(t)) / sd
         };
+        self.standardized_map(t)(z)
+    }
+
+    /// Price a European call or put by Gaussian quadrature, splitting at the exercise boundary.
+    pub fn price_european(&self, t: f64, strike: f64, discount_factor: f64, is_call: bool) -> f64 {
+        // Work in standard deviations directly. Adding σ z to a large OU level
+        // and subtracting the level again can erase every quadrature node.
+        let map = self.standardized_map(t);
+        if self.ou.std_deviation(t) == 0. {
+            let gap = map(0.) - strike;
+            return discount_factor * (if is_call { gap } else { -gap }).max(0.);
+        }
+        let order = self.lagrange.as_ref().map_or(0, |p| p.x.len());
         clv_price_european_quad(
-            z_lo,
-            z_hi,
+            -8.5,
+            8.5,
+            16,
+            order,
             strike,
             discount_factor,
             is_call,
-            |z| self.map(t, mu + sd * z),
+            map,
             |z| z.norm_pdf(),
         )
     }
@@ -1531,42 +1667,94 @@ fn maturity_bracket(maturities: &[f64], t: f64) -> (usize, f64) {
     (idx, (t - t0) / (t1 - t0))
 }
 
+// Each derivative's roots bracket those of the next lower derivative.
+// Split the original polynomial at extrema so a narrow exercise interval
+// is found even when the payoffs at both panel endpoints are zero.
+fn clv_extrema(lo: f64, hi: f64, n: usize, map: &impl Fn(f64) -> f64) -> Vec<f64> {
+    use ql_math::{ChebyshevInterpolator as Poly, ChebyshevPointsKind::FirstKind};
+    if n <= 2 {
+        return Vec::new();
+    }
+    let x = |u: f64| lo + (hi - lo) * (0.5 * (u + 1.));
+    let mut polys = vec![Poly::from_function(n, |u| map(x(u)), FirstKind).expect("finite CLV map")];
+    for k in (2..n).rev() {
+        let p = polys.last().unwrap();
+        let mut d =
+            Poly::from_function(k, |u| p.derivative(u), FirstKind).expect("finite CLV slope");
+        let scale = d.y.iter().copied().map(f64::abs).fold(0., f64::max);
+        if scale == 0. {
+            break;
+        }
+        for y in &mut d.y {
+            *y /= scale;
+        }
+        polys.push(d);
+    }
+    let mut cuts = vec![-1., 1.];
+    for d in polys[1..].iter().rev() {
+        let mut next = vec![-1.];
+        let slope = |u: f64| d.eval(u);
+        for pair in cuts.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let (fa, fb) = (slope(a), slope(b));
+            if fa == 0. && a > -1. {
+                next.push(a);
+            } else if fa != 0. && fb != 0. && fa.is_sign_positive() != fb.is_sign_positive() {
+                let root = brent_solve(slope, a, b, 1e-14, 100).expect("bracketed CLV extremum");
+                if root > -1. && root < 1. {
+                    next.push(root);
+                }
+            }
+        }
+        next.push(1.);
+        cuts = next;
+    }
+    cuts[1..cuts.len() - 1].iter().copied().map(x).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn clv_price_european_quad(
     lo: f64,
     hi: f64,
+    panels: usize,
+    order: usize,
     strike: f64,
     discount_factor: f64,
     is_call: bool,
     map_spot: impl Fn(f64) -> f64,
     density: impl Fn(f64) -> f64,
 ) -> f64 {
-    let s_lo = map_spot(lo);
-    let s_hi = map_spot(hi);
-    let x_star = if s_lo < strike && strike < s_hi {
-        brent_solve(|x| map_spot(x) - strike, lo, hi, 1e-12, 100).unwrap_or(0.5 * (lo + hi))
-    } else if strike <= s_lo {
-        lo
-    } else {
-        hi
-    };
-    let (a, b) = if is_call { (x_star, hi) } else { (lo, x_star) };
-    if b <= a {
-        return 0.0;
-    }
-    let mid = 0.5 * (a + b);
-    let half = 0.5 * (b - a);
-    let rule = gauss_legendre(96);
-    let mut expected = 0.0;
-    for (&node, &weight) in rule.nodes().iter().zip(rule.weights().iter()) {
-        let x = mid + half * node;
-        let s = map_spot(x);
-        let payoff = if is_call {
-            (s - strike).max(0.0)
+    let rule = gauss_legendre(if panels == 1 { 96 } else { 16 });
+    let gap = |x| map_spot(x) - strike;
+    let mut expected = 0.;
+    let mut a = lo;
+    let mut ga = gap(a);
+    let mut cuts = clv_extrema(lo, hi, order, &map_spot);
+    cuts.extend((1..=panels).map(|i| lo + (hi - lo) * (i as f64 / panels as f64)));
+    cuts.sort_unstable_by(f64::total_cmp);
+    for b in cuts {
+        let gb = gap(b);
+        let split = if ga != 0. && gb != 0. && ga.is_sign_positive() != gb.is_sign_positive() {
+            brent_solve(gap, a, b, 0., 200).expect("bracketed CLV exercise boundary")
         } else {
-            (strike - s).max(0.0)
+            b
         };
-        expected += payoff * density(x) * half * weight;
+        for (left, right) in [(a, split), (split, b)] {
+            if left >= right {
+                continue;
+            }
+            let mid = 0.5 * (left + right);
+            let half = 0.5 * (right - left);
+            for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+                let x = mid + half * node;
+                let diff = gap(x);
+                let payoff = if is_call { diff } else { -diff };
+                if payoff > 0. {
+                    expected += payoff * density(x) * half * weight;
+                }
+            }
+        }
+        (a, ga) = (b, gb);
     }
     discount_factor * expected
 }
@@ -1597,80 +1785,94 @@ impl CirKernelParams {
         let sig2 = self.sigma * self.sigma;
         let df = 4.0 * self.theta * self.kappa / sig2;
         let exp_kt = (-self.kappa * t).exp();
-        let ncp = 4.0 * self.kappa * exp_kt / (sig2 * (1.0 - exp_kt)) * self.x0;
+        let ncp = self.state_to_chi2_scale(t) * exp_kt * self.x0;
         (df, ncp)
     }
 
     /// Factor `c(t) = \frac{4 \kappa}{\sigma^2 (1 - e^{-\kappa t})}` mapping raw CIR state `Y_t` to `X_t`.
     pub fn state_to_chi2_scale(&self, t: f64) -> f64 {
         let sig2 = self.sigma * self.sigma;
-        4.0 * self.kappa / (sig2 * (1.0 - (-self.kappa * t).exp()))
+        4. / (sig2 * t * decay_integral_ratio(self.kappa * t))
     }
 }
 
-/// Exact Gaussian quadrature nodes `x_0 < x_1 < ... < x_{n-1}` for the non-central
-/// `\chi^2(df, ncp)` distribution (`QuantLib::GaussNonCentralChiSquaredPolynomial`),
-/// computed without Hankel ill-conditioning via Wheeler's modified Chebyshev algorithm
-/// on monic generalized Laguerre polynomials (`E[\pi_l(X)] = ncp^l`) + Golub–Welsch.
-pub(crate) fn gauss_nc_chi2_nodes(n: usize, df: f64, ncp: f64) -> Vec<f64> {
-    assert!(n >= 1 && df > 0.0 && ncp >= 0.0);
-    if n == 1 {
-        return vec![df + ncp];
+/// Gaussian quadrature nodes for a noncentral chi-square distribution.
+/// Conditional on K ~ Poisson(ncp/2), X/2 is Gamma(df/2 + K, 1).
+/// Each conditional moment of degree j is a polynomial in K of degree j.
+/// Thus the n by n Charlier–Laguerre rule integrates through degree 2n−1.
+/// Stieltjes compression to n nodes avoids an ill-conditioned moment matrix.
+fn gauss_nc_chi2_nodes(n: usize, df: f64, ncp: f64) -> Result<Vec<f64>, ql_math::MathError> {
+    use ql_math::{MathError, golub_welsch_tridiagonal as rule};
+    if n == 0 || !df.is_finite() || df <= 0. || !ncp.is_finite() || ncp < 0. {
+        return Err(MathError::NotBracketed);
     }
-    let m = 2 * n;
-    // Monic Laguerre polynomials pi_l(x) = (-2)^l l! L_l^{(df/2 - 1)}(x/2) satisfy:
-    // x * pi_l(x) = pi_{l+1}(x) + b_l * pi_l(x) + c_l * pi_{l-1}(x)
-    // with b_l = 4*l + df, c_l = 2*l*(2*l - 2 + df), and exact modified moments E[pi_l(X)] = ncp^l!
-    let b = |l: usize| -> f64 { 4.0 * (l as f64) + df };
-    let c = |l: usize| -> f64 {
-        if l == 0 {
-            0.0
-        } else {
-            2.0 * (l as f64) * (2.0 * (l as f64) - 2.0 + df)
-        }
+    let size = n
+        .checked_mul(if ncp == 0. { 1 } else { n })
+        .ok_or(MathError::MaxIterations)?;
+    let buffer = || {
+        let mut v = Vec::<f64>::new();
+        v.try_reserve_exact(size)
+            .map_err(|_| MathError::MaxIterations)?;
+        Ok::<_, MathError>(v)
     };
-
-    let mut sigma_prev = vec![0.0; m];
-    // Scale modified moments by (1 / s)^l (scaling b_l -> b_l/s, c_l -> c_l/s^2)
-    // so large non-centrality parameters never overflow intermediate recurrences.
-    let s = ncp.max(df).max(1.0);
-    let ratio = ncp / s;
-    let mut sigma_curr: Vec<f64> = (0..m).map(|l| ratio.powi(l as i32)).collect();
-
-    let mut alpha = vec![0.0; n];
-    let mut beta = vec![0.0; n];
-    alpha[0] = b(0) / s + sigma_curr[1] / sigma_curr[0];
-
-    for k in 1..n {
-        let mut sigma_next = vec![0.0; m];
-        for l in k..(m - k) {
-            let bl = b(l) / s;
-            let cl = c(l) / (s * s);
-            let left = if l > 0 { cl * sigma_curr[l - 1] } else { 0.0 };
-            sigma_next[l] = sigma_curr[l + 1]
-                - (alpha[k - 1] - bl) * sigma_curr[l]
-                - beta[k - 1] * sigma_prev[l]
-                + left;
-        }
-        beta[k] = (sigma_next[k] / sigma_curr[k - 1]).max(1e-30);
-        alpha[k] = b(k) / s + sigma_next[k + 1] / sigma_next[k] - sigma_curr[k] / sigma_curr[k - 1];
-        sigma_prev = sigma_curr;
-        sigma_curr = sigma_next;
+    let mut x = buffer()?;
+    let mut p = buffer()?;
+    let mut prev = buffer()?;
+    let (a, mu) = (0.5 * df, 0.5 * ncp);
+    let scale = (a + ncp).sqrt();
+    let (shifts, weights) = if mu == 0. {
+        (vec![0.], vec![1.])
+    } else {
+        // Center the Poisson Jacobi matrix before diagonalization.
+        rule(
+            (0..n).map(|i| i as f64).collect(),
+            (1..n).map(|i| mu.sqrt() * (i as f64).sqrt()).collect(),
+        )?
+    };
+    for (shift, weight) in shifts.into_iter().zip(weights) {
+        let shape = a + (mu + shift).max(0.);
+        let (nodes, first) = rule(
+            (0..n).map(|j| (shift + 2. * j as f64) / scale).collect(),
+            (1..n)
+                .map(|j| (j as f64).sqrt() * (shape + (j - 1) as f64).sqrt() / scale)
+                .collect(),
+        )?;
+        x.extend(nodes);
+        p.extend(first.into_iter().map(|z| z * weight));
     }
-
-    let mut j_mat = DMatrix::<f64>::zeros(n, n);
+    prev.resize(x.len(), 0.);
+    let mut diag = Vec::with_capacity(n);
+    let mut off = Vec::with_capacity(n - 1);
+    let mut beta = 0.;
     for i in 0..n {
-        j_mat[(i, i)] = alpha[i] * s;
-        if i > 0 {
-            let off = beta[i].sqrt() * s;
-            j_mat[(i - 1, i)] = off;
-            j_mat[(i, i - 1)] = off;
+        let mean = x.iter().zip(&p).map(|(x, w)| x * w * w).sum::<f64>();
+        diag.push(mean);
+        if i + 1 < n {
+            for j in 0..x.len() {
+                prev[j] = (x[j] - mean) * p[j] - beta * prev[j];
+            }
+            beta = prev.iter().map(|z| z * z).sum::<f64>().sqrt();
+            if !beta.is_finite() || beta == 0. {
+                return Err(MathError::Singular);
+            }
+            off.push(beta);
+            for z in &mut prev {
+                *z /= beta;
+            }
+            std::mem::swap(&mut p, &mut prev);
         }
     }
-    let eig = SymmetricEigen::new(j_mat);
-    let mut nodes: Vec<f64> = eig.eigenvalues.iter().copied().collect();
-    nodes.sort_by(|a, b| a.total_cmp(b));
-    nodes
+    let mut nodes = rule(diag, off)?.0;
+    for z in &mut nodes {
+        *z = scale.mul_add(*z, a + mu) * 2.;
+    }
+    if nodes[0] <= 0.
+        || nodes.iter().any(|x| !x.is_finite())
+        || nodes.windows(2).any(|p| p[0] >= p[1])
+    {
+        return Err(MathError::Singular);
+    }
+    Ok(nodes)
 }
 
 /// Grzelak (2016) Square-Root (CIR) Collocated Local Volatility mapping
@@ -1713,7 +1915,8 @@ impl SquareRootClvMapping {
         for slice in slices {
             let t = slice.maturity;
             let (df, ncp) = cir.nc_chi2_params(t);
-            let mut x = gauss_nc_chi2_nodes(lagrange_order, df, ncp);
+            let mut x = gauss_nc_chi2_nodes(lagrange_order, df, ncp)
+                .expect("positive finite CIR parameters and resolved collocation nodes");
             let x_front = x[0];
             let x_back = *x.last().unwrap();
 
@@ -1728,7 +1931,16 @@ impl SquareRootClvMapping {
 
             let y: Vec<f64> = x
                 .iter()
-                .map(|&xi| slice.inv_cdf(nc_chi2_cdf(df, ncp, xi)))
+                .map(|&xi| {
+                    let p = nc_chi2_cdf(df, ncp, xi);
+                    slice.sample(p, || {
+                        if p > 0.5 {
+                            -inv_norm_cdf_f64(nc_chi2_sf(df, ncp, xi).max(f64::MIN_POSITIVE))
+                        } else {
+                            inv_norm_cdf_f64(p.max(f64::MIN_POSITIVE))
+                        }
+                    })
+                })
                 .collect();
             let colloc = SpatialCollocator::new(x.clone(), y.clone(), interp_kind);
 
@@ -1806,14 +2018,20 @@ impl SquareRootClvMapping {
             let hi1 = *self.collocation_x[idx + 1].last().unwrap();
             (lo0 + w * (lo1 - lo0), hi0 + w * (hi1 - hi0))
         };
+        let order = match &self.collocators[0] {
+            SpatialCollocator::Lagrange(p) => p.x.len(),
+            SpatialCollocator::MonotoneSpline(_) => 0,
+        };
         clv_price_european_quad(
             lo,
             hi,
+            1,
+            order,
             strike,
             discount_factor,
             is_call,
             |xi| self.map(t, xi),
-            |xi| nc_chi2_pdf_f64(df, ncp, xi),
+            |xi| crate::vix::cir_half_nc_chi2_density(df * 0.5, ncp * 0.5, xi * 0.5) * 0.5,
         )
     }
 }

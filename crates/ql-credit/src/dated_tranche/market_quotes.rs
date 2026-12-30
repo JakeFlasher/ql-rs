@@ -1,10 +1,11 @@
 //! Commercial inversion on fresh adjacent tranche contracts. At fixed index
 //! marks, each contract's cash is affine in its own latest layer loss.
+use super::etl::live_difference;
 use super::{
     DatedEtlSurface, DatedSyntheticTranche, EtlPillar, TrancheError, TrancheGrid, TrancheHistory,
     TrancheLossLaw,
 };
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
 use ql_curves::{SwapValuationDates, YieldTermStructure};
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
@@ -112,6 +113,19 @@ impl<T: Real> TrancheLossLaw<T> for LayerTrial<'_, T> {
     }
 }
 
+fn cash_root<T: Real>(low: T, high: T, u0: T, u1: T, target: T) -> Option<T> {
+    let den = u1 - u0;
+    if den.val() == 0. {
+        return None;
+    }
+    let (price, base) = if (target.val() - u0.val()).abs() <= (target.val() - u1.val()).abs() {
+        (u0, low)
+    } else {
+        (u1, high)
+    };
+    Some((high - low).mul_add((target - price) / den, base))
+}
+
 fn bounded<T: Real>(
     v: T,
     low: T,
@@ -128,8 +142,8 @@ fn bounded<T: Real>(
         return Err(TrancheMarketError::Unattainable { pillar, layer });
     }
     // Roundoff of an endpoint accounting identity isn't a quote-sized projection.
-    if (v.val() <= low.val() && (v - low).has_nonzero_derivative_lanes())
-        || (v.val() >= high.val() && (v - high).has_nonzero_derivative_lanes())
+    if (v.val() <= low.val() && live_difference(v, low))
+        || (v.val() >= high.val() && live_difference(v, high))
     {
         return Err(TrancheMarketError::Input(TrancheError::UndefinedRisk));
     }
@@ -196,14 +210,14 @@ fn complete<T: Real>(
             } else {
                 (hi, max)
             };
-            if (mean - bound).has_nonzero_derivative_lanes() {
+            if live_difference(mean, bound) {
                 return Err(E::Input(TrancheError::UndefinedRisk));
             }
             return Ok(row);
         }
         for &j in &holes {
             if min[j].val() == max[j].val() {
-                if (min[j] - max[j]).has_nonzero_derivative_lanes() {
+                if live_difference(min[j], max[j]) {
                     return Err(E::Input(TrancheError::UndefinedRisk));
                 }
                 levels[j] = Some(min[j]);
@@ -249,6 +263,8 @@ impl<T: Real> DatedTrancheMarket<T> {
     /// not an independent bump through binding shape constraints. The senior
     /// upfront is a consistency check: its residual tangent exposes departures
     /// from the redundant equation, not an additional surface risk factor.
+    /// A narrow senior residual may be refined in value alone if its sum with
+    /// the other layers still rounds to the very same index loss.
     /// If one earlier cash equation is constant, the senior quote replaces
     /// that equation and the index fixes the missing layer instead.
     pub fn calibrate<D: YieldTermStructure<T> + ?Sized>(
@@ -341,11 +357,11 @@ impl<T: Real> DatedTrancheMarket<T> {
             };
 
             let mut fitted: Vec<Vec<T>> = Vec::with_capacity(self.pillars.len());
-            let mut pillars = Vec::with_capacity(self.pillars.len());
+            let mut redundant = Vec::with_capacity(self.pillars.len());
             let mut previous_mean = T::zero();
             for (h, p) in self.pillars.iter().enumerate() {
                 let flat = previous_mean.val() == p.index_loss.val();
-                if flat && (p.index_loss - previous_mean).has_nonzero_derivative_lanes() {
+                if flat && live_difference(p.index_loss, previous_mean) {
                     return Err(E::Input(TrancheError::UndefinedRisk));
                 }
                 let full = p.index_loss.val() == self.max_loss;
@@ -376,9 +392,10 @@ impl<T: Real> DatedTrancheMarket<T> {
                         let u0 = fair(h, j, &trial(low))?;
                         let u1 = fair(h, j, &trial(high))?;
                         let target = t.terms().upfront_fraction;
-                        let den = u1 - u0;
-                        if den.val() == 0. {
-                            if (target - u0).val().abs() > settings.upfront_tolerance {
+                        if let Some(x) = cash_root(low, high, u0, u1, target) {
+                            Some(bounded(x, low, high, high.val(), h, j)?)
+                        } else {
+                            if (target.val() - u0.val()).abs() > settings.upfront_tolerance {
                                 return Err(E::Unattainable {
                                     pillar: h,
                                     layer: j,
@@ -387,63 +404,104 @@ impl<T: Real> DatedTrancheMarket<T> {
                             // Pivot to the normally redundant senior equation.
                             missing = true;
                             None
-                        } else {
-                            let x = if (target - u0).val().abs() <= (target - u1).val().abs() {
-                                (high - low).mul_add((target - u0) / den, low)
-                            } else {
-                                (high - low).mul_add((target - u1) / den, high)
-                            };
-                            Some(bounded(x, low, high, high.val(), h, j)?)
                         }
                     });
                 }
+                redundant.push(!missing && n > 1 && levels[n - 1].is_none());
                 let layers = complete(levels, &prior, &strikes, p.index_loss, h)?;
-                let mut base = T::zero();
-                let bases = layers[..n - 1]
-                    .iter()
-                    .map(|&v| {
-                        base += v;
-                        base
-                    })
-                    .collect();
-                pillars.push(EtlPillar {
-                    date: p.date,
-                    index_loss: p.index_loss,
-                    detachments: strikes[1..n].to_vec(),
-                    base_losses: bases,
-                });
                 fitted.push(layers);
                 previous_mean = p.index_loss;
             }
-            let surface = DatedEtlSurface::new(
-                self.reference_date,
-                self.max_loss,
-                pillars,
-                &self.index_clock,
-            )
-            .map_err(E::Surface)?;
-            let mut upfront_residuals = Vec::with_capacity(fitted.len());
-            for (h, p) in self.pillars.iter().enumerate() {
-                let mut residuals = Vec::with_capacity(n);
-                for (j, t) in p.tranches.iter().enumerate() {
-                    let m = t.terms();
-                    fitted[h][j] = surface
-                        .expected_layer_loss(p.date, m.attachment, m.detachment)
+            let (surface, layer_losses, upfront_residuals) = loop {
+                let check = TapeScope::rollback_on_err(|| {
+                    let surface = clock
+                        .clone()
+                        .with_layer_losses(&strikes, &fitted)
                         .map_err(E::Surface)?;
-                    let error = fair(h, j, &surface)? - m.upfront_fraction;
-                    if !error.all_lanes_finite() || error.val().abs() > settings.upfront_tolerance {
-                        return Err(E::Repricing {
-                            pillar: h,
-                            layer: j,
-                        });
+                    let mut losses = Vec::with_capacity(fitted.len());
+                    let mut residuals = Vec::with_capacity(fitted.len());
+                    for (h, p) in self.pillars.iter().enumerate() {
+                        let mut row = Vec::with_capacity(n);
+                        let mut errors = Vec::with_capacity(n);
+                        for (j, t) in p.tranches.iter().enumerate() {
+                            let m = t.terms();
+                            row.push(
+                                surface
+                                    .expected_layer_loss(p.date, m.attachment, m.detachment)
+                                    .map_err(E::Surface)?,
+                            );
+                            let error = fair(h, j, &surface)? - m.upfront_fraction;
+                            if !error.all_lanes_finite()
+                                || error.val().abs() > settings.upfront_tolerance
+                            {
+                                return Err(E::Repricing {
+                                    pillar: h,
+                                    layer: j,
+                                });
+                            }
+                            errors.push(error);
+                        }
+                        losses.push(row);
+                        residuals.push(errors);
                     }
-                    residuals.push(error);
+                    Ok((surface, losses, residuals))
+                });
+                let (h, j) = match check {
+                    Ok(report) => break report,
+                    Err(E::Repricing {
+                        pillar: h,
+                        layer: j,
+                    }) if j + 1 == n && redundant[h] => (h, j),
+                    Err(e) => return Err(e),
+                };
+                // The senior equation cannot supply risk. Try one detached
+                // refinement per pillar, then rebuild and reprice every deal.
+                redundant[h] = false;
+                let failure = E::Repricing {
+                    pillar: h,
+                    layer: j,
+                };
+                let p = &self.pillars[h];
+                let lo = if h == 0 { 0. } else { fitted[h - 1][j].val() };
+                let hi = strikes[j + 1] - strikes[j];
+                let x = TapeScope::probe(|| {
+                    let mut at = |value| {
+                        fair(
+                            h,
+                            j,
+                            &LayerTrial {
+                                clock: &clock,
+                                previous: &fitted[..h],
+                                current: T::from_f64(value),
+                                band: j,
+                                strikes: (strikes[j], strikes[j + 1]),
+                            },
+                        )
+                        .map(Real::val)
+                    };
+                    cash_root(
+                        lo,
+                        hi,
+                        at(lo)?,
+                        at(hi)?,
+                        p.tranches[j].terms().upfront_fraction.val(),
+                    )
+                    .ok_or(failure.clone())
+                })?;
+                let sum: Vec<_> = fitted[h][..j]
+                    .iter()
+                    .map(|v| v.val())
+                    .chain([x])
+                    .map(|v| (ScaledJetCoeff::from_f64(1.), [v]))
+                    .collect();
+                if !(lo..=hi).contains(&x) || f64::sum_products(&sum) != p.index_loss.val() {
+                    return Err(failure);
                 }
-                upfront_residuals.push(residuals);
-            }
+                fitted[h][j] = (fitted[h][j] - fitted[h][j].val()) + x;
+            };
             Ok(TrancheMarketFit {
                 surface,
-                layer_losses: fitted,
+                layer_losses,
                 upfront_residuals,
                 trade_prices,
             })

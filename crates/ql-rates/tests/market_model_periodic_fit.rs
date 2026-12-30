@@ -150,6 +150,41 @@ fn economically_generated_quarterly_and_zero_curve_reprice_both_markets() {
 }
 
 #[test]
+fn matching_swap_suffix_preserves_zero_rows_without_jacobian_roundoff() {
+    let t = [0.1, 0.4, 1.1, 1.6, 2.1];
+    let tau = [0.35, 0.5, 0.65, 0.6];
+    let forwards = [-0.001, 0.014, 0.02, 0.03];
+    let curve = TenorCurve::from_forwards(&tau, &forwards).unwrap();
+    let mut roots = vec![vec![0.; 4]; 4];
+    roots[0][3] = 0.2;
+    let bonds = [0, 1, 2, 3, 4];
+    for first_accrual in [tau[0], 0.45] {
+        let mut coarse = tau;
+        coarse[0] = first_accrual;
+        let prior = PeriodicSwaptionPrior::new(
+            &t,
+            &bonds,
+            &coarse,
+            &[AbcdFunction::new(0.1, 0., 1., 0.1).unwrap(); 4],
+            &[0.2; 4],
+            1,
+            &roots,
+        )
+        .unwrap();
+        let (_, vols) = prior.market_vols(&curve, 0.04, &roots).unwrap();
+        assert_eq!(&vols[1..3], &[0., 0.]);
+        assert_eq!(vols[3], 0.2 / t[3].sqrt());
+        if first_accrual == tau[0] {
+            assert_eq!(vols[0], 0.);
+        } else {
+            let (_, expected) = cash(&t, &tau, &forwards, &bonds, &coarse, 0.04, &roots);
+            assert!(expected[0] > 0.);
+            near(vols[0], expected[0], 2e-15);
+        }
+    }
+}
+
+#[test]
 fn terminal_quote_dependency_respects_accruals_and_zero_amplitude() {
     let t = [0.5, 1.];
     let f = [-0.01];

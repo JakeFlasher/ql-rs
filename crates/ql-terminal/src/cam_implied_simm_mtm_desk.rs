@@ -5,9 +5,13 @@
 //! scenario-sensitive, headless-printable workstation ([`CamImpliedSimmMtmDesk`] /
 //! [`CamImpliedSimmMtmSnapshot`]) powering Tab `#153`.
 
+use crate::ScenarioKind;
+use crate::cross_asset_dim_tarf_desk::{
+    DeskShocks, build_dated_equity_market, build_default_market, live_usd_eur_market,
+    valid_usd_eur_parameters,
+};
 use crate::desk_frame::{DEFAULT_REF_DATE, DeskBoxFrame};
 use crate::prelude::*;
-use crate::{ScenarioKind, finite_clamp};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
@@ -116,6 +120,7 @@ pub struct OptionStripperCommodityApoBasisSummary {
     pub apo_call_price_1y: f64,
     pub apo_vol_reduction_ratio: f64,
     pub base_forward_1y: f64,
+    /// Additive commodity price spread in outright quote units.
     pub basis_point_spread_1y: f64,
     pub basis_outright_price_1y: f64,
     pub avg_basis_outright_price_1y: f64,
@@ -128,6 +133,7 @@ pub struct OptionStripperCommodityApoBasisSummary {
 pub struct MtmXccyFxKikoVolWeightSummary {
     pub bootstrapped_pillars: usize,
     pub helper_max_npv_residual: f64,
+    /// Foreign collateral discount at the two-year helper's adjusted last payment.
     pub foreign_xccy_df_2y: f64,
     pub mtm_swap: MtmResetXccyValuation<f64>,
     pub mtm_leg_decomp_error: f64,
@@ -172,10 +178,13 @@ pub struct WorstOfResettableFvaAutoHedgeSummary {
     pub strike_reset_single_analytic: StrikeResettableValuation<f64>,
     pub strike_reset_single_quad_diff: f64,
     pub strike_reset_multi: StrikeResettableValuation<f64>,
+    /// Straddle price difference settling at the 180-day start.
     pub fva_straddle: FvaValuation<f64>,
+    /// Volatility difference settling at the 365-day expiry.
     pub fva_vol_diff: FvaValuation<f64>,
     pub fva_roundtrip_error: f64,
     pub auto_hedge: AutoDeltaHedgedReport<f64>,
+    /// Continuous frictionless benchmark. The simulated hedge also pays transaction costs.
     pub auto_hedge_expected_pnl: f64,
     pub auto_hedge_step_pnl_conservation_error: f64,
 }
@@ -244,6 +253,8 @@ impl CamImpliedSimmMtmSnapshot {
         ensure(
             all_ok!(
                 !p2.exposure_times.is_empty(); p2.exposure_times.windows(2).all(|w| w[1] > w[0]);
+                sc.expected_im.len() == p2.exposure_times.len();
+                sp.expected_im.len() == p2.exposure_times.len();
                 sc.version == SimmVersion::V2_8; sp.version == SimmVersion::V2_8;
                 all_nn!(sc.mva; sp.mva; sc.peak_expected_im; sc.peak_quantile_im; p2.t0_crif_simm_agreement_error;
                     p2.sa_cva_total; p2.sa_cva_delta; p2.sa_cva_vega; p2.smrc_report.total_capital;
@@ -277,6 +288,7 @@ impl CamImpliedSimmMtmSnapshot {
         ensure(
             all_ok!(
                 p4.bootstrapped_pillars >= 4;
+                p4.mtm_swap.fair_foreign_spread.is_some_and(|x| (x * 1e4).is_finite());
                 all_fin!(p4.helper_max_npv_residual; p4.foreign_xccy_df_2y; p4.mtm_swap.npv_domestic;
                     p4.mtm_leg_decomp_error; p4.mtm_fair_spread_roundtrip_error; p4.kiko_independent.price;
                     p4.kiko_seq_ki_ko.price; p4.kiko_seq_ko_ki.price; p4.kiko_static_rep_error;
@@ -351,7 +363,7 @@ impl CamImpliedSimmMtmSnapshot {
         let p6 = &self.worstof_reset_fva_hedge;
         frame.sep('=');
         r!("CAM-IMPLIED-TS / DYN-SIMM-SMRC / OPT-APO / MTM-XCCY-KIKO / LGM-CALL / WORSTOF | {:04}-{:02}-{:02}"; y; m; d);
-        r!("SCENARIO: {:<22} |  TAB #153 LIVE METRIC: {:>+12.4}"; self.scenario.label(); self.composite_live_metric);
+        frame.metric(self.scenario, 153, self.composite_live_metric());
         frame.sep('=');
         r!("[1] CAM IMPLIED TERM STRUCTURES / ANALYTIC LGM-EQ (NAT/COMP/QNT) / DEJD SKEW");
         r!("  Implied TS      | Par2Y:{:>6.3}% SwpN:{:>6.2}bp Fx1Y:{:>5.2}% Eq1Y:{:>5.2}% DfErr:{:>7.1e}";
@@ -379,9 +391,13 @@ impl CamImpliedSimmMtmSnapshot {
             p3.avg_basis_outright_price_1y; p3.avg_basis_max_reprice_error);
         frame.sep('-');
         r!("[4] MTM-RESET XCCY BASIS / FX KIKO-KOKI DUALITY / TIME-WEIGHTED FX VOL");
+        let spread = p4
+            .mtm_swap
+            .fair_foreign_spread
+            .ok_or("missing MtM-XCCY fair foreign spread")?;
         r!("  MtM-XCCY ({}p)   | DF2Y:{:>7.5} NPV:{:>+9.1} FairSpd:{:>+6.2}bp Res:{:>7.1e}";
             p4.bootstrapped_pillars; p4.foreign_xccy_df_2y; p4.mtm_swap.npv_domestic;
-            p4.mtm_swap.fair_foreign_spread.unwrap_or(0.0) * 1e4; p4.helper_max_npv_residual);
+            spread * 1e4; p4.helper_max_npv_residual);
         r!("  KIKO & VolWgt   | Ind:{:>6.4} Seq:{:>6.4} Dual:{:>7.1e} | Fri/Sun:{:>4.1}%/{:>4.1}% Ev:{:.1}x";
             p4.kiko_independent.price; p4.kiko_seq_ki_ko.price; p4.kiko_koki_duality_error;
             p4.fx_vol_friday * 100.0; p4.fx_vol_sunday * 100.0; p4.fx_event_variance_ratio);
@@ -399,7 +415,7 @@ impl CamImpliedSimmMtmSnapshot {
         r!("  WorstOf & Reset | WoF:{:>+8.1}k Put:{:>6.1}k AC:{:>4.1}% | Rst1:{:>6.2} Rst3:{:>6.2}";
             p6.worstof_swap.swap_npv * 1e-3; p6.worstof_swap.downside_put_npv * 1e-3;
             p6.worstof_total_autocall_prob * 100.0; p6.strike_reset_single_analytic.price; p6.strike_reset_multi.price);
-        r!("  FVA & AutoHedge | FwdVol:{:>5.2}% CvxVol:{:>5.2}% | HedgePnL:{:>+7.2} ExpPnL:{:>+7.2}";
+        r!("  FVA & AutoHedge | FwdVol:{:>5.2}% CvxVol:{:>5.2}% | HedgePnL:{:>+7.2} GrossExpPnL:{:>+7.2}";
             p6.fva_straddle.fair_forward_vol * 100.0; p6.fva_vol_diff.fair_forward_vol * 100.0;
             p6.auto_hedge.terminal_pnl; p6.auto_hedge_expected_pnl);
         frame.sep('=');
@@ -528,7 +544,7 @@ impl CamImpliedSimmMtmDesk {
         self.last_snapshot.as_ref()
     }
     pub fn scenario_market(&self) -> MultiCurveMarketSnapshot {
-        apply_scenario_shock(&self.base_market, self.scenario)
+        DeskShocks::CamSimm.apply(&self.base_market, self.scenario)
     }
     /// Evaluate the active scenario and cache the validated [`CamImpliedSimmMtmSnapshot`].
     pub fn evaluate(&mut self) -> DeskResult<CamImpliedSimmMtmSnapshot> {
@@ -597,24 +613,17 @@ fn eval_pipeline(
     cfg: &DeskEvalConfig,
     sp: ScenarioParams,
 ) -> DeskResult<CamImpliedSimmMtmSnapshot> {
-    let pos = |xs: &[f64]| !xs.is_empty() && xs.iter().all(|&x| x.is_finite() && x > 0.0);
     ensure(
-        all_ok!(
-            market.curve_groups.len() >= 2; market.ir_lgm_reversions.len() >= 2;
-            market.ir_lgm_alphas.len() >= 2; market.correlations.len() >= 3;
-            pos(&market.fx_spots); pos(&market.fx_vols); pos(&market.eq_spots);
-            pos(&market.eq_vols); pos(&market.ir_lgm_alphas);
-            market.ir_lgm_reversions.iter().all(|x| x.is_finite());
-            market.correlations.iter().all(|c| c.is_finite() && c.abs() < 1.0);
-            cfg.simm_paths >= 2; cfg.hedge_steps >= 4;
-        ),
+        valid_usd_eur_parameters(market)
+            && cfg.simm_paths >= 2
+            && cfg.hedge_steps >= 4
+            && std::alloc::Layout::array::<PathwiseSensitivitySlice<f64>>(cfg.simm_paths).is_ok(),
         "invalid market snapshot or desk grid configuration",
     )?;
     let _ = dag.evaluate_portfolio(trades, market)?;
     let curve_at = |g, idx, msg: &'static str| {
         dag.cached_curve_group(g)
             .and_then(|c| c.system.curves.get(idx))
-            .cloned()
             .ok_or_else(|| CamImpliedSimmMtmError::from(msg))
     };
     let usd = curve_at(0, 0, "missing USD OIS curve")?;
@@ -622,9 +631,9 @@ fn eval_pipeline(
     let eur = curve_at(1, 0, "missing EUR ESTR curve")?;
     let ctx = EvalCtx {
         m: market,
-        usd: &usd,
-        usd_p: &usd_p,
-        eur: &eur,
+        usd,
+        usd_p,
+        eur,
         cfg,
         sp,
     };
@@ -664,28 +673,17 @@ fn eval_pipeline(
 }
 
 /// Fast, deterministic live-metric evaluator for Workstation Tab `#153`.
+/// Uses USD 1Y/2Y/5Y quotes and the larger of equity IV and initial Heston
+/// volatility. The standalone scenario fixture has two USD maturities.
+/// Returns NaN if the desk cannot produce a mark.
 pub fn cam_implied_simm_mtm_desk_live_metric(market: &MarketSnapshot, credit_bump: f64) -> f64 {
-    let (as_of, fc, cl) = (market.ref_date, finite_clamp, f64::clamp);
-    let r1 = fc(market.ois_quotes[0], 0.002, 0.20, 0.0445);
-    let r2 = fc(market.ois_quotes[1], 0.002, 0.20, 0.0430);
-    let f1 = fc(market.fwd_quotes[0], 0.003, 0.22, r1 + 0.0025);
-    let f2 = fc(market.fwd_quotes[1], 0.003, 0.22, r2 + 0.0025);
-    let eq_s = fc(market.eq_spot, 15.0, 10_000.0, 100.0);
-    let hv = fc(market.heston_params.v0.max(0.0).sqrt(), 0.05, 0.90, 0.20);
-    let eq_v = fc(market.eq_vol, 0.05, 0.90, 0.20).max(hv);
-    let iq = market.inflation_quotes.first();
-    let be = iq.map_or(0.023, |&(_, q)| fc(q, 0.002, 0.12, 0.023));
-    let cb = fc(credit_bump, -0.015, 0.20, 0.0);
-    let mut mc = build_default_market(as_of);
-    mc.curve_groups[0].quotes = vec![r1, r2, f1, f2];
-    mc.curve_groups[1].quotes = vec![cl(r1 - 0.0155, 0.002, 0.20), cl(r2 - 0.0150, 0.002, 0.20)];
-    mc.fx_spots[0] = cl(1.085 + 0.0012 * (eq_s - 100.0), 0.5, 2.5);
+    let (mut mc, be, cb) = live_usd_eur_market(market, credit_bump);
+    let (as_of, eq_s, eq_v, cl) = (mc.ref_date, mc.eq_spots[0], mc.eq_vols[0], f64::clamp);
     mc.fx_vols[0] = cl(
         0.105 + 0.12 * (eq_v - 0.20) + 0.40 * cb.max(0.0),
         0.04,
         0.50,
     );
-    (mc.eq_spots[0], mc.eq_vols[0]) = (eq_s, eq_v);
     let (vr, inf, cbp) = ((eq_v / 0.20 - 1.0).max(0.0), be - 0.023, cb.max(0.0));
     let cspot = 74.0 * (1.0 + 10.0 * inf) * (eq_s / 100.0).powf(0.35);
     let sp: ScenarioParams = [
@@ -707,7 +705,7 @@ pub fn cam_implied_simm_mtm_desk_live_metric(market: &MarketSnapshot, credit_bum
     let mut dag = MultiCurvePortfolioDag::new();
     let (tr, cfg) = (build_default_portfolio(as_of), DeskEvalConfig::preset(true));
     eval_pipeline(&mut dag, &mc, &tr, ScenarioKind::Normal, &cfg, sp)
-        .map_or(0.0, |s| s.composite_live_metric())
+        .map_or(f64::NAN, |s| s.composite_live_metric())
 }
 
 // Pipeline 1: Cross-Asset Implied Term Structures, LGM-EQ & DEJD
@@ -752,7 +750,7 @@ fn eval_cam_implied_lgm_eq_dejd(c: &EvalCtx<'_>) -> DeskResult<CamImpliedLgmEqDe
     let sw_sln = swv.shifted_lognormal_vol(1.0, 1.0, &spay, &sacc, None, 0.02)?;
     let (fxv, eqv) = (ts.fx_vol(0, 0.0)?, ts.eq_vol(1, 0.0)?);
     let curves: [&dyn YieldTermStructure<f64>; 2] = [usd, eur];
-    let eng = AnalyticCrossAssetLgmEqEngine::try_new(cam.clone(), 1, 0)?;
+    let eng = AnalyticCrossAssetLgmEqEngine::try_new(cam, 1, 0)?;
     let (et, kf, kc, qfx) = (2.0, 85.0, 85.0 * 1.085, 1.10);
     let val = |k, is_c, md| eng.valuation(&curves, et, k, is_c, md);
     let (nat, nat_p) = (val(kf, true, Native)?, val(kf, false, Native)?);
@@ -762,7 +760,7 @@ fn eval_cam_implied_lgm_eq_dejd(c: &EvalCtx<'_>) -> DeskResult<CamImpliedLgmEqDe
     };
     let (qnt, qnt_p) = (val(kf, true, qm)?, val(kf, false, qm)?);
     let (pu, pe) = (usd.discount_factor(et), eur.discount_factor(et));
-    let (qe, fx0) = (cam.eq[1].dividend_discount(et), cam.fx[0].spot0());
+    let (qe, fx0) = (eng.model().eq[1].dividend_discount(et), m.fx_spots[0]);
     let pcp_err = ((nat.price - nat_p.price) - fx0 * (ef_s * qe - kf * pe))
         .abs()
         .max(((cmp.price - cmp_p.price) - (fx0 * ef_s * qe - kc * pu)).abs())
@@ -1263,17 +1261,16 @@ fn eval_mtm_xccy_kiko_vol_weight(c: &EvalCtx<'_>) -> DeskResult<MtmXccyFxKikoVol
     let (s1, s2) = (m.fx_vols[0], m.fx_vols[0] * 1.15);
     let vol_at = |dt| w.interpolate_fx_black_vol_by_date(d1, s1, d2, s2, dt);
     let (vfri_s, vsun_s) = (vol_at(fri)?, vol_at(sun)?);
-    let tv = |dt: Date| -> DeskResult<f64> {
-        let sig = vol_at(dt)?;
-        Ok(sig * sig * dc.year_fraction(as_of, dt, None, None))
-    };
-    let (vf, vs, vu) = (tv(fri)?, tv(sat)?, tv(sun)?);
+    let tv = |dt: Date, sig: f64| sig * sig * dc.year_fraction(as_of, dt, None, None);
+    let (vf, vs, vu) = (tv(fri, vfri_s), tv(sat, vol_at(sat)?), tv(sun, vsun_s));
     let wk_err = (vs - vf).abs().max((vu - vf).abs());
-    let ev_rat = (tv(ev)? - tv(nd)?) / (tv(nd)? - tv(nd.add_days(-1))?);
+    let prev = nd.add_days(-1);
+    let v_nd = tv(nd, vol_at(nd)?);
+    let ev_rat = (tv(ev, vol_at(ev)?) - v_nd) / (v_nd - tv(prev, vol_at(prev)?));
     Ok(MtmXccyFxKikoVolWeightSummary {
         bootstrapped_pillars: fxccy.discounts.len(),
         helper_max_npv_residual: h_res,
-        foreign_xccy_df_2y: fxccy.discount_factor(2.0),
+        foreign_xccy_df_2y: fxccy.discounts[1],
         mtm_swap: mtm,
         mtm_leg_decomp_error: leg_err,
         mtm_fair_spread_roundtrip_error: rt_err,
@@ -1418,8 +1415,10 @@ fn eval_lgm_callable_basket_ko_digital(
     let p_dn = p_ko(vec![bsp(s0, 0.046, dn, None)])?;
     let ko_npv_err = (p_up.npv + p_dn.npv - p_up.vanilla_swap_npv).abs();
     let ko_srv_err = (p_up.survival_probability + p_dn.survival_probability - 1.0).abs();
-    let f_est =
-        ((usd_p.discount_factor(1.0) / usd_p.discount_factor(1.5) - 1.0) / 0.5).clamp(0.005, 0.20);
+    // The IBOR and swaption examples share the dated six-month IBOR smile.
+    let fe = s0.add_period(p6m, false);
+    let t6 = dc.year_fraction(s0, fe, None, None);
+    let f_est = usd_p.forward_rate(s0, fe, dc.clone()).clamp(0.005, 0.20);
     let shift = 0.02;
     let smile = RateDigitalSmile::ShiftedSabr {
         alpha: sp[6] * (f_est + shift).sqrt(),
@@ -1429,8 +1428,6 @@ fn eval_lgm_callable_basket_ko_digital(
     };
     let model = RateDigitalSmileModel::ShiftedLognormal { shift };
     let deng = RateDigitalCallSpreadEngine::new(model, smile, 1e-4)?;
-    let fe = s0.add_period(p6m, false);
-    let t6 = dc.year_fraction(s0, fe, None, None);
     let kc = RateDigitalKind::CashOrNothingCall;
     let kp = RateDigitalKind::CashOrNothingPut;
     let ib_d =
@@ -1519,19 +1516,7 @@ fn eval_worstof_resettable_fva_autohedge(
         - (wof.structured_leg_npv - wof.downside_put_npv - wof.funding_leg_npv))
         .abs();
     let ac_prob = wof.autocall_probabilities.iter().sum();
-    let (mut rf, mut cy, mut vr) = (Vec::new(), Vec::new(), Vec::new());
-    for mo in [3, 6, 12, 24] {
-        let d = as_of.add_period(Period::Months(mo), false);
-        let t = dc.year_fraction(as_of, d, None, None);
-        rf.push((d, usd.discount_factor(t)));
-        cy.push((d, (-0.015 * t).exp()));
-        vr.push((d, ev * ev * t));
-    }
-    let eq_mkt = DatedEquityMarket {
-        risk_free: EquityDiscountCurve::new(as_of, dc.clone(), rf)?,
-        carry: EquityDiscountCurve::new(as_of, dc.clone(), cy)?,
-        variance: EquityVarianceCurve::new(as_of, dc.clone(), vr)?,
-    };
+    let eq_mkt = build_dated_equity_market(as_of, usd, &dc, 0.015, ev)?;
     let (r_1, r_2) = (as_of.add_days(90), as_of.add_days(180));
     let (r_3, exp) = (as_of.add_days(270), as_of.add_days(365));
     let (call, min_st) = (OptionType::Call, StrikeResetDirection::MinimumStrike);
@@ -1651,118 +1636,6 @@ fn scenario_params_for(s: ScenarioKind) -> ScenarioParams {
             0.0285, 0.016, 1.45, 0.014, -0.003, 0.0062, 0.32, -0.2, 0.56, 88.5, 0.38, -2.6, 1.6,
             1.38,
         ],
-    }
-}
-
-fn apply_scenario_shock(
-    base: &MultiCurveMarketSnapshot,
-    s: ScenarioKind,
-) -> MultiCurveMarketSnapshot {
-    use {MultiCurveInstrument as I, ScenarioKind::*};
-    let mut m = base.clone();
-    let (dr, eq_s, eq_v, fx_s, fx_v, ir_a, fx_va) = match s {
-        Normal => (0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0),
-        RatesPlus50Bp => (0.005, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0),
-        CurveInversion => (0.0, 0.98, 1.08, 1.01, 1.06, 1.08, 0.0),
-        EquityCrashMinus15Pct => (0.0, 0.85, 1.35, 0.97, 1.22, 1.15, 0.0),
-        CreditWideningPlus100Bp => (0.0, 0.97, 1.10, 0.99, 1.08, 1.06, 0.015),
-        StagflationPlus150Bp => (0.01, 0.92, 1.25, 0.94, 1.25, 1.20, 0.0),
-    };
-    if s == CurveInversion {
-        let as_of = m.ref_date;
-        for g in &mut m.curve_groups {
-            for (inst, q) in g.instruments.iter().zip(&mut g.quotes) {
-                let shift = |end: Date| {
-                    let yrs = (end - as_of) as f64 / 365.0;
-                    if yrs <= 1.25 {
-                        0.0100
-                    } else if yrs <= 2.5 {
-                        0.0040
-                    } else {
-                        -0.0025
-                    }
-                };
-                match inst {
-                    I::Deposit { end, .. }
-                    | I::Fra {
-                        fixing_end: end, ..
-                    }
-                    | I::OisSwap { end, .. }
-                    | I::DiscountedIrs { end, .. } => *q += shift(*end),
-                    I::OvernightFuture { .. } => *q -= 1.0,
-                    _ => {}
-                }
-            }
-        }
-    } else if dr != 0.0 {
-        for g in &mut m.curve_groups {
-            for (inst, q) in g.instruments.iter().zip(&mut g.quotes) {
-                match inst {
-                    I::Deposit { .. }
-                    | I::Fra { .. }
-                    | I::OisSwap { .. }
-                    | I::DiscountedIrs { .. } => *q += dr,
-                    I::OvernightFuture { .. } => *q -= dr * 100.0,
-                    _ => {}
-                }
-            }
-        }
-    }
-    let sc = |v: &mut [f64], f: f64| v.iter_mut().for_each(|x| *x *= f);
-    sc(&mut m.eq_spots, eq_s);
-    sc(&mut m.eq_vols, eq_v);
-    sc(&mut m.fx_spots, fx_s);
-    sc(&mut m.fx_vols, fx_v);
-    sc(&mut m.ir_lgm_alphas, ir_a);
-    m.fx_vols.iter_mut().for_each(|x| *x += fx_va);
-    m
-}
-
-fn build_default_market(as_of: Date) -> MultiCurveMarketSnapshot {
-    let dc = DayCounter::Act365Fixed;
-    let opts = GlobalBootstrapOptions {
-        accuracy: 1e-13,
-        ..GlobalBootstrapOptions::default()
-    };
-    let y = |n| as_of.add_period(Period::Years(n), false);
-    let ois = |n| MultiCurveInstrument::OisSwap {
-        curve_idx: 0,
-        start: as_of,
-        end: y(n),
-        frequency: Frequency::Annual,
-        day_counter: dc.clone(),
-    };
-    let irs = |n| MultiCurveInstrument::DiscountedIrs {
-        proj_idx: 1,
-        disc_idx: 0,
-        pillar_curve_idx: 1,
-        start: as_of,
-        end: y(n),
-        fixed_frequency: Frequency::Annual,
-        fixed_day_counter: dc.clone(),
-        float_frequency: Some(Frequency::Quarterly),
-        float_day_counter: Some(dc.clone()),
-        curve_day_counter: Some(dc.clone()),
-    };
-    let mut usd = MultiCurveGroupSpec::new("USD_SOFR_3M", 2).with_options(opts.clone());
-    let mut eur = MultiCurveGroupSpec::new("EUR_ESTR", 1).with_options(opts);
-    for (n, uo, eo) in [(1, 0.0445, 0.0285), (2, 0.0430, 0.0275)] {
-        usd = usd.with_instrument(ois(n), uo);
-        eur = eur.with_instrument(ois(n), eo);
-    }
-    usd = usd
-        .with_instrument(irs(1), 0.0470)
-        .with_instrument(irs(2), 0.0455);
-    MultiCurveMarketSnapshot {
-        ref_date: as_of,
-        curve_groups: vec![usd, eur],
-        fx_spots: vec![1.085],
-        ir_lgm_alphas: vec![0.0085, 0.0075],
-        ir_lgm_reversions: vec![0.03, 0.025],
-        fx_vols: vec![0.105],
-        correlations: vec![0.35, -0.18, 0.22],
-        eq_spots: vec![100.0],
-        eq_vols: vec![0.20],
     }
 }
 

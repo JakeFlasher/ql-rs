@@ -2,7 +2,7 @@
 //! crossing, its *own* marginal increment multiplies the Palm predecessor count.
 use super::{
     BespokeCopulaError as E, ConditionalScenario, FactorCopulaFamily as Family,
-    build_non_mo_scenarios, expm1_over_x_ad, inv_student_t_cdf_exact, rank_cash_interval,
+    build_fixed_scenarios, expm1_over_x_ad, inv_student_t_cdf_exact, rank_cash_interval,
     resolve_loadings, student_t_cdf_exact,
 };
 use ql_ad::Real;
@@ -430,7 +430,8 @@ pub(super) fn loss<T: Real>(
     )?;
     (value.val() >= 0.).then_some(value).ok_or_else(failed)
 }
-// Under the existing finite factor rule, a chord integrates exactly for its
+// The same factors must be held fixed over the whole hazard interpolation.
+// Under the finite factor rule, a chord integrates exactly for its
 // interpolated conditional probabilities. Refine *the physical hazard path*
 // and test successive extrapolations; never call a one-chord result exact.
 fn finite_factor<T: Real>(
@@ -452,7 +453,7 @@ fn finite_factor<T: Real>(
         } else {
             (0..q1.len()).map(|i| h.marginal(i, w.powi(4)).0).collect()
         };
-        let out = build_non_mo_scenarios(&q, cop)?;
+        let out = build_fixed_scenarios(&q, cop)?;
         for (i, &v) in q.iter().enumerate() {
             let small = v.val().min(1. - v.val());
             let mass = out

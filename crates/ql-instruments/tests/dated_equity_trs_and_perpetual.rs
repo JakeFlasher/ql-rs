@@ -28,6 +28,468 @@ fn close(actual: f64, expected: f64, tol: f64) {
 }
 
 #[test]
+fn dated_market_curves_check_transformed_lanes_and_preserve_finite_interpolation() {
+    use ql_ad::Dual;
+    use ql_instruments::{EquityDiscountCurve, EquityVarianceCurve};
+    let a = d(2025, 1, 1);
+    let tiny = Dual::<1>::variable(f64::from_bits(1), 0);
+    assert!(EquityDiscountCurve::new(a, DayCounter::Act360, vec![(a.add_days(1), tiny)]).is_err());
+    let curve = EquityVarianceCurve::new(
+        a,
+        DayCounter::Act360,
+        vec![
+            (
+                a.add_days(90),
+                Dual {
+                    val: 0.125,
+                    d: [f64::MAX],
+                },
+            ),
+            (
+                a.add_days(270),
+                Dual {
+                    val: 0.25,
+                    d: [-f64::MAX],
+                },
+            ),
+        ],
+    )
+    .unwrap();
+    let mid = curve.total_variance(a.add_days(180)).unwrap();
+    assert_eq!((mid.val, mid.d), (0.1875, [0.]));
+}
+
+#[test]
+fn dated_curve_increments_cancel_interior_knots_before_rounding() {
+    use ql_ad::{ScaledJetCoeff, TapeScope};
+    use ql_instruments::{EquityDiscountCurve, EquityVarianceCurve};
+    let a = d(2025, 1, 1);
+    let dates = [90, 180, 270, 360].map(|n| a.add_days(n));
+    let cold = Dual2::<1>::from_value;
+    let offset = Dual2::variable(0., 0) * 1e308;
+    let curve = EquityDiscountCurve::from_log_discounts(
+        a,
+        DayCounter::Act360,
+        vec![
+            (dates[0], cold(0.)),
+            (dates[1], offset + 100.),
+            (dates[2], cold(1e-20)),
+            (dates[3], cold(3e-20)),
+        ],
+    )
+    .unwrap();
+    // Log D is zero at the start and 2e-20 halfway along the last segment.
+    for (from, to, target) in [
+        (a, dates[2], 1e-20),
+        (a.add_days(45), a.add_days(315), 1e-20_f64.midpoint(3e-20)),
+    ] {
+        let v = curve.log_discount_change(from, to).unwrap();
+        assert_eq!(v.val, target);
+        assert_eq!(v.d1, [0.]);
+    }
+
+    let tiny = f64::from_bits(1);
+    let variance = EquityVarianceCurve::new(
+        a,
+        DayCounter::Act360,
+        vec![(dates[0], tiny), (dates[1], tiny * 2.)],
+    )
+    .unwrap();
+    let w = ScaledJetCoeff::from_f64(1.).scale_exp2(1074);
+    assert_eq!(
+        variance
+            .weighted_variance_increment(a.add_days(45), a.add_days(135), w)
+            .unwrap(),
+        1.
+    );
+
+    let guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(0.02));
+    let curve = EquityDiscountCurve::from_log_discounts(
+        a,
+        DayCounter::Act360,
+        vec![(dates[0], x), (dates[1], x * 2.)],
+    )
+    .unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    let inc = curve
+        .log_discount_change(dates[0], a.add_days(135))
+        .unwrap();
+    let tape = guard.stop().unwrap();
+    assert_eq!(inc.val, 0.01);
+    assert_eq!(tape.gradient_from(inc).gradient(x), 0.5);
+    // One segment needs only a subtraction and a weight. Applying a
+    // compensated sum to a single term introduces cancelling adjoints.
+    assert!(tape.len() - before <= 2);
+}
+
+#[test]
+fn failed_dated_market_curve_operations_restore_existing_inputs() {
+    use ql_ad::TapeScope;
+    use ql_instruments::EquityDiscountCurve;
+    let _guard = TapeScope::guard();
+    let a = d(2025, 1, 1);
+    let b = a.add_days(1);
+    let input = |x| TapeScope::with_active(|t| t.input(x));
+    let (df, log_df) = (input(0.99), input(1000.));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(EquityDiscountCurve::new(a, DayCounter::Act360, vec![(b, df), (b, df)]).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let curve =
+        EquityDiscountCurve::from_log_discounts(a, DayCounter::Act360, vec![(b, log_df)]).unwrap();
+    assert!(curve.discount_factor(b).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let change = curve.log_discount_change(a, b).unwrap();
+    assert_eq!(TapeScope::gradient_from(change).gradient(log_df), 1.);
+}
+
+#[test]
+fn spot_projection_uses_the_discount_factor_from_curve_time_zero() {
+    let a = d(2025, 1, 7);
+    let curve = FlatForwardCurve::new(a, 0.06);
+    let idx =
+        DatedEquityIndex::price_index("equity", Arc::new(BitsetCalendar::weekend_only())).unwrap();
+    let market = EquityIndexMarket {
+        as_of: a,
+        history: &EquityFixings::empty(&idx),
+        spot: Some(100.),
+        forecast_todays_fixing: false,
+        interest: Some((&curve, &DayCounter::Act360IncludeLast)),
+        dividend: None,
+        discrete_dividends: &[],
+    };
+    close(
+        idx.forecast_fixing(a.add_days(29), &market).unwrap(),
+        100. * 0.005_f64.exp(),
+        1e-13,
+    );
+}
+
+#[test]
+fn projected_return_retains_small_signed_growth_across_resets_and_dividends() {
+    let a = d(2025, 1, 7);
+    let future = d(2026, 1, 7);
+    let idx = Arc::new(
+        DatedEquityIndex::price_index("equity", Arc::new(BitsetCalendar::weekend_only())).unwrap(),
+    );
+    let history = EquityFixings::empty(&idx);
+    let c = Dual2::<1>::from_value;
+    let rate = Dual2::variable(1e-20, 0);
+    let r = FlatForwardCurve::new(a, rate);
+    let q = FlatForwardCurve::new(a, c(3e-20));
+    let m = EquityIndexMarket {
+        as_of: a,
+        history: &history,
+        spot: Some(c(100.)),
+        forecast_todays_fixing: true,
+        interest: Some((&r, &DayCounter::Act365Fixed)),
+        dividend: Some((&q, &DayCounter::Act365Fixed)),
+        discrete_dividends: &[(a.add_days(180), c(1e-18))],
+    };
+    for pass in [0., 0.5, 1.] {
+        let cash = ql_instruments::DatedEquityCashFlow::try_new(
+            idx.clone(),
+            1e20,
+            a,
+            future,
+            future,
+            true,
+            pass,
+        )
+        .unwrap()
+        .amount(&m)
+        .unwrap();
+        close(cash.val, 1. - 4. * (1. - pass), 1e-14);
+        close(cash.d1[0] / 1e20, 1., 1e-14);
+        close(cash.d2[0][0] / 1e20, 1., 1e-14);
+    }
+    let next = d(2027, 1, 7);
+    let reset =
+        ql_instruments::DatedEquityCashFlow::try_new(idx, 1e20, future, next, next, true, 0.)
+            .unwrap();
+    close(reset.amount(&m).unwrap().val, -2., 1e-14);
+}
+
+#[test]
+fn realized_dividend_pass_through_keeps_small_cash_and_excludes_base_day() {
+    let a = d(2025, 1, 7);
+    let b = a.add_days(1);
+    let idx = Arc::new(
+        DatedEquityIndex::price_index("equity", Arc::new(BitsetCalendar::weekend_only())).unwrap(),
+    );
+    let history = EquityFixings::try_new(&idx, vec![(a, 100.), (b, 100.)]).unwrap();
+    let m = EquityIndexMarket {
+        as_of: b,
+        history: &history,
+        spot: None,
+        forecast_todays_fixing: false,
+        interest: None,
+        dividend: None,
+        discrete_dividends: &[(a, 10.), (b, 1e-18)],
+    };
+    let cash = ql_instruments::DatedEquityCashFlow::try_new(idx, 1e20, a, b, b, true, 0.5).unwrap();
+    close(cash.amount(&m).unwrap(), 0.5, 1e-14);
+}
+
+#[test]
+fn continuous_perpetual_uses_flat_integrals_even_for_fast_or_short_funding() {
+    let f = DatedPerpetualFutures::try_new(
+        PerpetualPayoffType::Linear,
+        PerpetualFundingType::FundingWithPreviousSpot,
+        PerpetualFundingInterval::Continuous,
+        Arc::new(BitsetCalendar::null_calendar()),
+        DayCounter::Act365Fixed,
+    )
+    .unwrap();
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let flat = PerpetualFundingSchedule::constant(1000., 100.).unwrap();
+    close(
+        f.fair_price(100., &curve, &curve, &flat).unwrap(),
+        90.,
+        1e-12,
+    );
+    let s = PerpetualFundingSchedule::try_new(
+        vec![1e-14, 0.5],
+        vec![1e14, 0.1],
+        vec![5e13, 0.],
+        PerpetualFundingInterpolation::PiecewiseConstant,
+        1.,
+    )
+    .unwrap();
+    close(
+        f.fair_price(100., &curve, &curve, &s).unwrap(),
+        50. + 50. / std::f64::consts::E,
+        1e-12,
+    );
+}
+
+#[test]
+fn inverse_perpetual_keeps_small_reciprocal_differences_in_settlement_units() {
+    let f = DatedPerpetualFutures::try_new(
+        PerpetualPayoffType::Inverse,
+        PerpetualFundingType::FundingWithPreviousSpot,
+        PerpetualFundingInterval::Continuous,
+        Arc::new(BitsetCalendar::null_calendar()),
+        DayCounter::Act365Fixed,
+    )
+    .unwrap();
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let s = PerpetualFundingSchedule::constant(0.1, 0.).unwrap();
+    for spot in [1e-310_f64, 1., 1e308] {
+        let entry = spot.next_down();
+        let p = f
+            .price_position(BondForwardSide::Long, spot, entry, spot, &curve, &curve, &s)
+            .unwrap();
+        assert_eq!(p.fair_price, spot);
+        let expected = (spot - entry) / entry;
+        close(p.npv / expected, 1., 1e-13);
+    }
+    // The reciprocal spread is smooth even at equal entry and fair prices.
+    let c = Dual2::<1>::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let s = PerpetualFundingSchedule::constant(c(0.1), c(0.)).unwrap();
+    let x = f
+        .price_position(
+            BondForwardSide::Long,
+            1.,
+            c(1.),
+            Dual2::variable(1., 0),
+            &curve,
+            &curve,
+            &s,
+        )
+        .unwrap();
+    assert_eq!((x.npv.val, x.npv.d1[0], x.npv.d2[0][0]), (0., 1., -2.));
+}
+
+#[test]
+fn growth_cash_preserves_a_small_realized_return() {
+    let start = d(2025, 1, 7);
+    let end = start.add_days(1);
+    let idx = Arc::new(
+        DatedEquityIndex::price_index("equity", Arc::new(BitsetCalendar::weekend_only())).unwrap(),
+    );
+    let last = 100_f64.next_up();
+    let history = EquityFixings::try_new(&idx, vec![(start, 100.), (end, last)]).unwrap();
+    let market = EquityIndexMarket::<f64> {
+        as_of: end,
+        history: &history,
+        spot: None,
+        forecast_todays_fixing: false,
+        interest: None,
+        dividend: None,
+        discrete_dividends: &[],
+    };
+    let cf =
+        ql_instruments::DatedEquityCashFlow::try_new(idx, 100., start, end, end, true, 0.).unwrap();
+    assert_eq!(cf.amount(&market).unwrap(), last - 100.);
+}
+
+#[test]
+fn passive_zero_overnight_gearing_needs_no_history_and_failed_marks_restore_the_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard();
+    let input = |x| TapeScope::with_active(|t| t.input(x));
+    let (spot, rate, zero_gearing) = (input(100.), input(0.035), input(0.));
+    let start = d(2025, 1, 7);
+    let now = start.add_days(1);
+    let end = now.add_days(1);
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let dc = DayCounter::Act360;
+    let curve = FlatForwardCurve::new(now, rate);
+    let idx = Arc::new(DatedEquityIndex::price_index("equity", cal.clone()).unwrap());
+    let history = EquityFixings::try_new(&idx, vec![(start, 101.)]).unwrap();
+    let eq = EquityIndexMarket {
+        as_of: now,
+        history: &history,
+        spot: Some(spot),
+        forecast_todays_fixing: false,
+        interest: Some((&curve, &dc)),
+        dividend: None,
+        discrete_dividends: &[],
+    };
+    let index = Arc::new(RateIndex::sofr());
+    let empty = IndexFixings::empty(&index);
+    let funding = IndexMarket {
+        as_of: now,
+        history: &empty,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &dc,
+    };
+    let schedule = ScheduleBuilder::new(start, end, Period::Days(2), cal.clone())
+        .try_build()
+        .unwrap();
+    for daily_spread in [false, true] {
+        let swap = DatedEquityTotalReturnSwap::from_funding_schedule(
+            &schedule,
+            DatedEquityTrsTerms {
+                side: SwapType::Payer,
+                notional: 360.,
+                equity_index: idx.clone(),
+                funding_index: index.clone(),
+                funding_tenor: Period::Days(2),
+                funding_clock: dc.clone(),
+                payment: SwapPayment {
+                    calendar: &cal,
+                    convention: Bdc::Following,
+                    lag_business_days: 0,
+                },
+                equity_payment_frequency: Frequency::Once,
+                equity_schedule_rule: DateGenerationRule::Forward,
+                dividend_pass_through: 0.,
+                ibor_convention: Default::default(),
+                overnight_convention: OvernightConvention {
+                    daily_spread,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        let price = |g| {
+            swap.price(
+                &eq,
+                &funding,
+                &curve,
+                &dc,
+                SwapValuationDates::at(now),
+                g,
+                TapeVar::from_f64(0.01),
+            )
+        };
+        let before = TapeScope::with_active(|t| t.len());
+        // A live gearing has nonzero first-order risk even at zero.
+        assert!(matches!(
+            price(zero_gearing),
+            Err(DatedEquityTrsError::Overnight(_))
+        ));
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+        let v = price(TapeVar::from_f64(0.)).unwrap();
+        let cash = if daily_spread {
+            0.
+        } else {
+            0.02 * (-0.035_f64 / 360.).exp()
+        };
+        close(v.funding_leg_npv.val(), cash, 1e-16);
+        assert_eq!(v.fair_margin.is_none(), daily_spread);
+        close(
+            TapeScope::gradient_from(v.npv).gradient(spot),
+            -360. / 101.,
+            1e-13,
+        );
+        if daily_spread {
+            let h = IndexFixings::try_new(&index, vec![(start, 0.02)]).unwrap();
+            let mark = |g, margin| {
+                swap.price(
+                    &eq,
+                    &IndexMarket {
+                        history: &h,
+                        ..funding
+                    },
+                    &curve,
+                    &dc,
+                    SwapValuationDates::at(now),
+                    TapeVar::from_f64(g),
+                    margin,
+                )
+                .unwrap()
+            };
+            for g in [1.1, -0.85] {
+                let fair = mark(g, TapeVar::from_f64(0.01)).fair_margin.unwrap();
+                let flat = mark(g, fair);
+                close(flat.npv.val(), 0., 1e-11);
+                close(TapeScope::gradient_from(flat.npv).gradient(spot), 0., 1e-11);
+            }
+        }
+    }
+}
+
+#[test]
+fn periodic_equity_leg_keeps_the_resolved_funding_termination() {
+    let start = d(2025, 5, 5);
+    let end = d(2025, 7, 4);
+    let equity_calendar = Arc::new(BitsetCalendar::weekend_only());
+    let schedule = ScheduleBuilder::new(
+        start,
+        end,
+        Period::Months(1),
+        Arc::new(BitsetCalendar::us_government_bond()),
+    )
+    .convention(Bdc::Following)
+    .termination_convention(Bdc::Unadjusted)
+    .rule(DateGenerationRule::Forward)
+    .try_build()
+    .unwrap();
+    let swap = DatedEquityTotalReturnSwap::from_funding_schedule(
+        &schedule,
+        DatedEquityTrsTerms {
+            side: SwapType::Payer,
+            notional: 100.,
+            equity_index: Arc::new(
+                DatedEquityIndex::price_index("equity", equity_calendar.clone()).unwrap(),
+            ),
+            funding_index: Arc::new(RateIndex::sofr()),
+            funding_tenor: Period::Months(1),
+            funding_clock: DayCounter::Act360,
+            payment: SwapPayment {
+                calendar: &equity_calendar,
+                convention: Bdc::Following,
+                lag_business_days: 0,
+            },
+            equity_payment_frequency: Frequency::Monthly,
+            equity_schedule_rule: DateGenerationRule::Forward,
+            dividend_pass_through: 0.,
+            ibor_convention: Default::default(),
+            overnight_convention: Default::default(),
+        },
+    )
+    .unwrap();
+    let final_cash = swap.equity_leg().last().unwrap();
+    assert_eq!(final_cash.fixing_date(), end);
+    assert_eq!(final_cash.payment_date(), end);
+}
+
+#[test]
 fn equity_index_and_trs_match_cpp_quantlib_pass_through_and_dual2_ad() {
     // Matches C++ QuantLib 2bcbddf [EQUITYTRS] oracle:
     let cal = Arc::new(BitsetCalendar::us_government_bond());
@@ -161,6 +623,32 @@ fn equity_index_and_trs_match_cpp_quantlib_pass_through_and_dual2_ad() {
     close(v_ibor.equity_leg_npv, -43047.350980544252, 1e-8);
     close(v_ibor.funding_leg_npv, -382900.71516179049, 1e-7);
     close(v_ibor.fair_margin.unwrap(), -0.041018601162902305, 1e-13);
+
+    // Future settlement during the payment lag cannot make the final fixing observable today.
+    let final_fix = d(2024, 1, 5);
+    let later_history =
+        EquityFixings::try_new(&eq_price, vec![(d(2023, 1, 5), 9010.), (final_fix, 9900.)])
+            .unwrap();
+    let later_equity = EquityIndexMarket {
+        as_of: final_fix,
+        history: &later_history,
+        ..eq_mkt
+    };
+    assert_eq!(
+        trs_ibor_once.price(
+            &later_equity,
+            &libor_mkt,
+            &r_curve,
+            &dc,
+            SwapValuationDates {
+                settlement: final_fix,
+                ..dates
+            },
+            1.,
+            0.0025,
+        ),
+        Err(DatedEquityTrsError::InvalidTerms)
+    );
 
     let trs_sofr_semi = DatedEquityTotalReturnSwap::from_funding_schedule(
         &sch,

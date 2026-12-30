@@ -9,10 +9,11 @@
 //!
 //! Reference: ORE/QuantExt `qle/termstructures/eqcommoptionsurfacestripper.{hpp,cpp}`.
 
-use crate::bachelier::bachelier_price;
-use crate::black::{black76_with_difference, bracket_otm_vol_brent, implied_black_with_difference};
-use implied_vol::{DefaultSpecialFn, ImpliedNormalVolatility};
-use ql_ad::{Real, TapeScope, try_ift_lift_1d};
+use crate::black::quoted_time_value;
+use crate::implied::{Distribution, Otm};
+use crate::piecewise_variance_surface::{linear_segment, total_variance};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
+use ql_math::scaled_math::mul_ratio;
 use std::borrow::Cow;
 use thiserror::Error;
 
@@ -335,45 +336,72 @@ impl<T: Real> StrippedSmileSlice<T> {
                     "query strike must be finite",
                 ));
             }
-            let n = self.strikes.len();
-            if n == 0 || n != self.implied_vols.len() {
+            if self.strikes.is_empty()
+                || self.strikes.len() != self.implied_vols.len()
+                || self.strikes.iter().any(|k| !k.all_lanes_finite())
+                || self.strikes.windows(2).any(|p| p[0].val() >= p[1].val())
+                || self
+                    .implied_vols
+                    .iter()
+                    .any(|v| !v.all_lanes_finite() || v.val() < 0.)
+            {
                 return Err(OptionSurfaceStripperError::InvalidInput(
-                    "stripped smile slice is empty or inconsistent",
+                    "stripped smile requires sorted, distinct strikes and finite non-negative volatilities",
                 ));
             }
-            if n == 1 {
-                return fin(self.implied_vols[0]);
-            }
-            let k = strike.val();
-            let extrapolate = |edge: usize, inner: usize, mode| {
-                let v = self.implied_vols[edge];
-                if mode == StripperStrikeExtrapolation::Flat {
-                    return fin(v);
-                }
-                let slope =
-                    (v - self.implied_vols[inner]) / (self.strikes[edge] - self.strikes[inner]);
-                let value = v + slope * (strike - self.strikes[edge]);
-                // A quoted boundary volatility can itself be below the extrapolation floor.
-                if k == self.strikes[edge].val() {
-                    fin(value)
-                } else {
-                    fin(value.max_val(T::from_f64(MIN_EXTRAPOLATED_VOL)))
-                }
-            };
-            if k <= self.strikes[0].val() {
-                return extrapolate(0, 1, lower_extrap);
-            }
-            if k >= self.strikes[n - 1].val() {
-                return extrapolate(n - 1, n - 2, upper_extrap);
-            }
-            let idx = self
-                .strikes
-                .partition_point(|s| s.val() <= k)
-                .saturating_sub(1)
-                .min(n - 2);
-            let w = (strike - self.strikes[idx]) / (self.strikes[idx + 1] - self.strikes[idx]);
-            fin(self.implied_vols[idx] + w * (self.implied_vols[idx + 1] - self.implied_vols[idx]))
+            self.interpolate(strike, lower_extrap, upper_extrap)
         })
+    }
+
+    // StrippedVolSurface owns immutable, already validated slices.
+    fn interpolate(
+        &self,
+        strike: T,
+        lower_extrap: StripperStrikeExtrapolation,
+        upper_extrap: StripperStrikeExtrapolation,
+    ) -> Res<T> {
+        let n = self.strikes.len();
+        if n == 1 {
+            return fin(self.implied_vols[0]);
+        }
+        let k = strike.val();
+        let extrapolate = |edge: usize, inner: usize, mode| {
+            let v = self.implied_vols[edge];
+            if mode == StripperStrikeExtrapolation::Flat {
+                return fin(v);
+            }
+            let value = linear_segment(
+                strike,
+                self.strikes[edge],
+                self.strikes[inner],
+                v,
+                self.implied_vols[inner],
+            );
+            // A quoted boundary volatility can itself be below the extrapolation floor.
+            if k == self.strikes[edge].val() {
+                fin(value)
+            } else {
+                fin(value.max_val(T::from_f64(MIN_EXTRAPOLATED_VOL)))
+            }
+        };
+        if k <= self.strikes[0].val() {
+            return extrapolate(0, 1, lower_extrap);
+        }
+        if k >= self.strikes[n - 1].val() {
+            return extrapolate(n - 1, n - 2, upper_extrap);
+        }
+        let idx = self
+            .strikes
+            .partition_point(|s| s.val() <= k)
+            .saturating_sub(1)
+            .min(n - 2);
+        fin(linear_segment(
+            strike,
+            self.strikes[idx],
+            self.strikes[idx + 1],
+            self.implied_vols[idx],
+            self.implied_vols[idx + 1],
+        ))
     }
 }
 
@@ -437,71 +465,68 @@ impl<T: Real> StrippedVolSurface<T> {
         }
     }
 
+    // Outside the interpolation interval return just the boundary pillar.
+    fn pillars(&self, t: T) -> Res<(&StrippedSmileSlice<T>, Option<&StrippedSmileSlice<T>>)> {
+        if !t.all_lanes_finite() || t.val() < 0. || self.slices.is_empty() {
+            return Err(OptionSurfaceStripperError::InvalidInput(
+                "query expiry must be finite and non-negative on a nonempty surface",
+            ));
+        }
+        let first = &self.slices[0];
+        let last = &self.slices[self.slices.len() - 1];
+        if t.val() <= first.expiry.val() {
+            Ok((first, None))
+        } else if t.val() >= last.expiry.val() {
+            Ok((last, None))
+        } else {
+            let hi = self.slices.partition_point(|s| s.expiry.val() <= t.val());
+            Ok((&self.slices[hi - 1], Some(&self.slices[hi])))
+        }
+    }
+
     /// Interpolated implied volatility $\sigma(T, K)$ across expiry and strike.
     pub fn implied_vol(&self, expiry: T, strike: T) -> Res<T> {
         TapeScope::rollback_on_err(|| {
-            if !expiry.all_lanes_finite() || expiry.val() <= 0.0 || !strike.all_lanes_finite() {
+            let (lo, hi) = self.pillars(expiry)?;
+            if expiry.val() == 0. || !strike.all_lanes_finite() {
                 return Err(OptionSurfaceStripperError::InvalidInput(
                     "query expiry must be finite > 0 and strike must be finite",
                 ));
             }
-            if self.slices.is_empty() {
-                return Err(OptionSurfaceStripperError::InvalidInput(
-                    "stripped surface has no expiry slices",
-                ));
-            }
-            let t = expiry.val();
-            let m = self.slices.len();
-            if t <= self.slices[0].expiry.val() {
-                return self.slices[0].implied_vol(
+            check_coordinate(self.vol_model, expiry.val(), strike)?;
+            let at = |s: &StrippedSmileSlice<T>| {
+                s.interpolate(
                     strike,
                     self.lower_strike_extrapolation,
                     self.upper_strike_extrapolation,
-                );
+                )
+            };
+            let v0 = at(lo)?;
+            let Some(hi) = hi else {
+                if expiry.val() > self.slices[0].expiry.val()
+                    && self.time_extrapolation == StripperTimeExtrapolation::FlatVariance
+                {
+                    return fin(mul_ratio(v0, lo.expiry.sqrt(), expiry.sqrt()));
+                }
+                return Ok(v0);
+            };
+            let delta = expiry - lo.expiry;
+            if delta.val() == 0. && !delta.has_nonzero_derivative_lanes() {
+                return Ok(v0);
             }
-            if t >= self.slices[m - 1].expiry.val() {
-                let v_last = self.slices[m - 1].implied_vol(
-                    strike,
-                    self.lower_strike_extrapolation,
-                    self.upper_strike_extrapolation,
-                )?;
-                return match self.time_extrapolation {
-                    StripperTimeExtrapolation::FlatVolatility => fin(v_last),
-                    StripperTimeExtrapolation::FlatVariance => {
-                        fin(v_last * (self.slices[m - 1].expiry / expiry).sqrt())
-                    }
-                };
-            }
-            let i = self
-                .slices
-                .partition_point(|s| s.expiry.val() <= t)
-                .saturating_sub(1)
-                .min(m - 2);
-            let s0 = &self.slices[i];
-            let s1 = &self.slices[i + 1];
-            let v0 = s0.implied_vol(
-                strike,
-                self.lower_strike_extrapolation,
-                self.upper_strike_extrapolation,
-            )?;
-            let v1 = s1.implied_vol(
-                strike,
-                self.lower_strike_extrapolation,
-                self.upper_strike_extrapolation,
-            )?;
-            let alpha = (expiry - s0.expiry) / (s1.expiry - s0.expiry);
+            let v1 = at(hi)?;
             match self.time_interpolation {
-                StripperTimeInterpolation::BilinearVol => fin(v0 + alpha * (v1 - v0)),
+                StripperTimeInterpolation::BilinearVol => {
+                    fin(linear_segment(expiry, lo.expiry, hi.expiry, v0, v1))
+                }
                 StripperTimeInterpolation::LinearVariance => {
-                    let w0 = v0 * v0 * s0.expiry;
-                    let w1 = v1 * v1 * s1.expiry;
-                    let w = w0 + alpha * (w1 - w0);
-                    if w.val() <= 0.0 {
+                    let vol = crate::surface::variance_blend(expiry, lo.expiry, hi.expiry, v0, v1);
+                    if vol.val() <= 0. {
                         return Err(OptionSurfaceStripperError::NumericalFailure(
                             "interpolated total variance is non-positive",
                         ));
                     }
-                    fin((w / expiry).sqrt())
+                    fin(vol)
                 }
             }
         })
@@ -511,7 +536,7 @@ impl<T: Real> StrippedVolSurface<T> {
     pub fn total_variance(&self, expiry: T, strike: T) -> Res<T> {
         TapeScope::rollback_on_err(|| {
             let v = self.implied_vol(expiry, strike)?;
-            fin(v * v * expiry)
+            fin(total_variance(v, expiry))
         })
     }
 
@@ -519,76 +544,48 @@ impl<T: Real> StrippedVolSurface<T> {
     /// extrapolation).
     pub fn forward(&self, expiry: T) -> Res<T> {
         TapeScope::rollback_on_err(|| {
-            if !expiry.all_lanes_finite() || expiry.val() < 0.0 {
-                return Err(OptionSurfaceStripperError::InvalidInput(
-                    "query expiry must be finite and >= 0",
-                ));
-            }
-            if self.slices.is_empty() {
-                return Err(OptionSurfaceStripperError::InvalidInput(
-                    "stripped surface has no expiry slices",
-                ));
-            }
-            let t = expiry.val();
-            let m = self.slices.len();
-            if t <= self.slices[0].expiry.val() {
-                return fin(self.slices[0].forward);
-            }
-            if t >= self.slices[m - 1].expiry.val() {
-                return fin(self.slices[m - 1].forward);
-            }
-            let i = self
-                .slices
-                .partition_point(|s| s.expiry.val() <= t)
-                .saturating_sub(1)
-                .min(m - 2);
-            let s0 = &self.slices[i];
-            let s1 = &self.slices[i + 1];
-            let alpha = (expiry - s0.expiry) / (s1.expiry - s0.expiry);
-            fin(s0.forward + alpha * (s1.forward - s0.forward))
+            let (lo, hi) = self.pillars(expiry)?;
+            let Some(hi) = hi else {
+                return Ok(lo.forward);
+            };
+            fin(linear_segment(
+                expiry, lo.expiry, hi.expiry, lo.forward, hi.forward,
+            ))
         })
     }
 
-    /// Log-linearly interpolated discount factor $D(T)$ with anchor $D(0) = 1$ and flat continuous
-    /// zero-rate extrapolation beyond the last expiry.
+    /// Log-linear discount interpolation from $D(0) = 1$, then flat
+    /// continuously compounded zero-rate extrapolation after the last quote.
     pub fn discount_factor(&self, expiry: T) -> Res<T> {
         TapeScope::rollback_on_err(|| {
-            if !expiry.all_lanes_finite() || expiry.val() < 0.0 {
-                return Err(OptionSurfaceStripperError::InvalidInput(
-                    "query expiry must be finite and >= 0",
-                ));
-            }
-            if self.slices.is_empty() {
-                return Err(OptionSurfaceStripperError::InvalidInput(
-                    "stripped surface has no expiry slices",
-                ));
-            }
-            if expiry.val() == 0.0 {
+            let (lo, hi) = self.pillars(expiry)?;
+            if expiry.val() == 0. && !expiry.has_nonzero_derivative_lanes() {
                 return Ok(T::one());
             }
-            let t = expiry.val();
-            let m = self.slices.len();
-            if t <= self.slices[0].expiry.val() {
-                let s0 = &self.slices[0];
-                let ln_df = s0.discount_factor.ln() * (expiry / s0.expiry);
-                return fin(ln_df.exp());
+            if expiry.val() == lo.expiry.val()
+                && !(expiry - lo.expiry).has_nonzero_derivative_lanes()
+            {
+                return Ok(lo.discount_factor);
             }
-            if t >= self.slices[m - 1].expiry.val() {
-                let sl = &self.slices[m - 1];
-                let ln_df = sl.discount_factor.ln() * (expiry / sl.expiry);
-                return fin(ln_df.exp());
+            let ln_df = if let Some(hi) = hi {
+                linear_segment(
+                    expiry,
+                    lo.expiry,
+                    hi.expiry,
+                    lo.discount_factor.ln(),
+                    hi.discount_factor.ln(),
+                )
+            } else {
+                mul_ratio(lo.discount_factor.ln(), expiry, lo.expiry)
+            };
+            let d = fin(ln_df.exp())?;
+            if d.val() <= 0. {
+                return Err(OptionSurfaceStripperError::NonPositiveDiscountFactor {
+                    expiry: expiry.val(),
+                    discount_factor: d.val(),
+                });
             }
-            let i = self
-                .slices
-                .partition_point(|s| s.expiry.val() <= t)
-                .saturating_sub(1)
-                .min(m - 2);
-            let s0 = &self.slices[i];
-            let s1 = &self.slices[i + 1];
-            let alpha = (expiry - s0.expiry) / (s1.expiry - s0.expiry);
-            let ln_d0 = s0.discount_factor.ln();
-            let ln_d1 = s1.discount_factor.ln();
-            fin((ln_d0 + alpha * (ln_d1 - ln_d0)).exp())
+            Ok(d)
         })
     }
 }
@@ -661,7 +658,9 @@ impl<T: Real> OptionSurfaceStripper<T> {
         })
     }
 
-    /// Strip a single expiry slice into a [`StrippedSmileSlice`].
+    /// Strip a single expiry slice into a [`StrippedSmileSlice`]. All inputs
+    /// are screened for finite nonnegative quotes, valid coordinates and
+    /// paired parity. Strict inversion bounds apply to selected options.
     pub fn strip_slice(&self, slice: &OptionPriceSlice<T>) -> Res<StrippedSmileSlice<T>> {
         TapeScope::rollback_on_err(|| {
             self.config.validate()?;
@@ -684,6 +683,9 @@ impl<T: Real> OptionSurfaceStripper<T> {
             ));
         }
 
+        for &(k, _) in calls.iter().chain(puts.iter()) {
+            check_coordinate(self.config.vol_model, expiry_val, k)?;
+        }
         let paired = find_paired_strikes(&calls, &puts, self.config.strike_match_tolerance);
         let (discount_factor, forward) = self.infer_discount_and_forward(
             expiry_val,
@@ -743,13 +745,12 @@ impl<T: Real> OptionSurfaceStripper<T> {
                     (strike, vol, side)
                 }
                 SelectedQuote::BlendAtm {
-                    strike,
-                    call_price,
-                    put_price,
+                    call: (kc, call_price),
+                    put: (kp, put_price),
                 } => {
                     let vol_c = self.invert_single_option(
                         forward,
-                        strike,
+                        kc,
                         slice.expiry,
                         discount_factor,
                         call_price,
@@ -757,15 +758,15 @@ impl<T: Real> OptionSurfaceStripper<T> {
                     )?;
                     let vol_p = self.invert_single_option(
                         forward,
-                        strike,
+                        kp,
                         slice.expiry,
                         discount_factor,
                         put_price,
                         false,
                     )?;
                     (
-                        strike,
-                        fin((vol_c + vol_p) * 0.5)?,
+                        midpoint(kc, kp),
+                        fin(midpoint(vol_c, vol_p))?,
                         StripperOptionSide::BlendedAtm,
                     )
                 }
@@ -817,8 +818,10 @@ impl<T: Real> OptionSurfaceStripper<T> {
                 let implied_fwds: Vec<T> =
                     paired.iter().map(|&(k, c, p)| k + (c - p) / d).collect();
                 let m = implied_fwds.len();
-                let unweighted_mean =
-                    implied_fwds.iter().copied().fold(T::zero(), |a, x| a + x) / (m as f64);
+                let unweighted_mean = implied_fwds
+                    .iter()
+                    .copied()
+                    .fold(T::zero(), |a, x| a + x / (m as f64));
                 let fwd = if m == 1 || !self.config.weight_near_atm_parity {
                     unweighted_mean
                 } else {
@@ -826,97 +829,33 @@ impl<T: Real> OptionSurfaceStripper<T> {
                     let scale = ((paired.last().unwrap().0 - paired.first().unwrap().0) * 0.35)
                         .max_val(unweighted_mean.abs() * 1e-4)
                         .max_val(T::from_f64(1e-6));
-                    let inv_two_s2 = T::from_f64(0.5) / (scale * scale);
+                    // Normalize by the largest Gaussian weight. Neither
+                    // far-away strikes nor a change of cash units should
+                    // turn a weighted calibration into an equal-weight fit.
+                    let nearest = paired
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| {
+                            let distance = |k: T| (k.val() - unweighted_mean.val()).abs();
+                            distance(a.0).total_cmp(&distance(b.0))
+                        })
+                        .map_or(0, |(i, _)| i);
+                    let k0 = paired[nearest].0;
+                    let f0 = implied_fwds[nearest];
+                    let u0 = (k0 - unweighted_mean) / scale;
                     let mut w_sum = T::zero();
                     let mut wf_sum = T::zero();
                     for (&(k, _, _), &fi) in paired.iter().zip(&implied_fwds) {
-                        let diff = k - unweighted_mean;
-                        let w = (-(diff * diff) * inv_two_s2).exp();
+                        let u = (k - unweighted_mean) / scale;
+                        let w = ((k0 - k) / scale * (u0 + u) * 0.5).exp();
                         w_sum += w;
-                        wf_sum += w * fi;
+                        wf_sum += w * (fi - f0);
                     }
-                    if !w_sum.all_lanes_finite() || w_sum.val() <= 0.0 {
-                        unweighted_mean
-                    } else {
-                        wf_sum / w_sum
-                    }
+                    f0 + wf_sum / w_sum
                 };
                 (d, fin(fwd)?)
             }
-            (None, None) => {
-                if paired.len() < 2 {
-                    return Err(OptionSurfaceStripperError::InsufficientPairedStrikes {
-                        expiry: expiry_val,
-                        found: paired.len(),
-                        required: 2,
-                    });
-                }
-                // Joint OLS parity regression: y_j = C_j - P_j = a - b * K_j, with D = b, F = a / b.
-                let m_f = paired.len() as f64;
-                let mean_k = paired.iter().fold(T::zero(), |a, &(k, _, _)| a + k) / m_f;
-                let mean_y = paired.iter().fold(T::zero(), |a, &(_, c, p)| a + (c - p)) / m_f;
-                let mut s_kk = T::zero();
-                let mut s_ky = T::zero();
-                for &(k, c, p) in paired {
-                    let dk = k - mean_k;
-                    let dy = (c - p) - mean_y;
-                    s_kk += dk * dk;
-                    s_ky += dk * dy;
-                }
-                if !s_kk.all_lanes_finite() || s_kk.val() <= 1e-24 {
-                    return Err(OptionSurfaceStripperError::InsufficientPairedStrikes {
-                        expiry: expiry_val,
-                        found: paired.len(),
-                        required: 2,
-                    });
-                }
-                let b = -s_ky / s_kk;
-                if !b.all_lanes_finite() || b.val() <= 0.0 {
-                    return Err(OptionSurfaceStripperError::NonPositiveDiscountFactor {
-                        expiry: expiry_val,
-                        discount_factor: b.val(),
-                    });
-                }
-                let fwd = mean_k + mean_y / b;
-                (fin(b)?, fin(fwd)?)
-            }
-            (None, Some(f)) => {
-                if !f.all_lanes_finite() {
-                    return Err(OptionSurfaceStripperError::InvalidInput(
-                        "known forward must be finite",
-                    ));
-                }
-                if paired.is_empty() {
-                    return Err(OptionSurfaceStripperError::InsufficientPairedStrikes {
-                        expiry: expiry_val,
-                        found: 0,
-                        required: 1,
-                    });
-                }
-                // OLS through origin: C_j - P_j = D * (F - K_j).
-                let mut num = T::zero();
-                let mut den = T::zero();
-                for &(k, c, p) in paired {
-                    let x = f - k;
-                    num += x * (c - p);
-                    den += x * x;
-                }
-                if !den.all_lanes_finite() || den.val() <= 1e-24 {
-                    return Err(OptionSurfaceStripperError::InsufficientPairedStrikes {
-                        expiry: expiry_val,
-                        found: paired.len(),
-                        required: 1,
-                    });
-                }
-                let d = num / den;
-                if !d.all_lanes_finite() || d.val() <= 0.0 {
-                    return Err(OptionSurfaceStripperError::NonPositiveDiscountFactor {
-                        expiry: expiry_val,
-                        discount_factor: d.val(),
-                    });
-                }
-                (fin(d)?, f)
-            }
+            (None, forward) => parity_regression(expiry_val, forward, paired)?,
         };
 
         // Verify put-call parity consistency across all paired strikes.
@@ -924,10 +863,28 @@ impl<T: Real> OptionSurfaceStripper<T> {
         let f_val = fwd.val();
         for &(k, c, p) in paired {
             let k_val = k.val();
+            let level = f_val.abs().max(k_val.abs());
+            let scale = 1.0_f64.max(d_val * level);
             let residual = ((c.val() - p.val()) - d_val * (f_val - k_val)).abs();
-            let scale = 1.0_f64.max(d_val * f_val.abs().max(k_val.abs()));
             let tol = self.config.parity_tolerance * scale;
-            if residual > tol {
+            let (residual, tol, violated) = if scale.is_finite() && residual.is_finite() {
+                (residual, tol, residual > tol)
+            } else {
+                let w = Wide::from_f64;
+                let residual = w(c.val()) - w(p.val()) - (w(f_val) - w(k_val)) * d_val;
+                let residual = if residual.hi < 0. {
+                    -residual
+                } else {
+                    residual
+                };
+                let tol = if scale.is_finite() {
+                    w(tol)
+                } else {
+                    w(level) * d_val * self.config.parity_tolerance
+                };
+                (residual.to_f64(), tol.to_f64(), (residual - tol).hi > 0.)
+            };
+            if violated {
                 return Err(OptionSurfaceStripperError::PutCallParityViolation {
                     expiry: expiry_val,
                     strike: k_val,
@@ -954,7 +911,7 @@ impl<T: Real> OptionSurfaceStripper<T> {
         let d_val = discount.val();
         let px_val = quoted_price.val();
         let undisc_val = px_val / d_val;
-        if !undisc_val.is_finite() {
+        if !undisc_val.is_finite() && !matches!(self.config.vol_model, StripperVolModel::Normal) {
             return Err(OptionSurfaceStripperError::NumericalFailure(
                 "non-finite undiscounted option price",
             ));
@@ -964,8 +921,20 @@ impl<T: Real> OptionSurfaceStripper<T> {
         } else {
             (k_val - f_val).max(0.0)
         };
+        let diff = forward - strike;
+        let (premium, otm_is_call) =
+            quoted_time_value(forward, strike, discount, quoted_price, is_call);
+        let intrinsic_cash = if intrinsic_val.is_infinite() {
+            // A normal gap can overflow while discounted cash still fits.
+            let sign = if is_call { 1. } else { -1. };
+            ((Wide::from_f64(f_val) - Wide::from_f64(k_val)) * d_val * sign).to_f64()
+        } else {
+            d_val * intrinsic_val
+        };
+        let otm_price_val = premium.val() / d_val;
+        let above_intrinsic = px_val > intrinsic_cash && premium.val() > 0.;
 
-        match self.config.vol_model {
+        let (forward, strike, law) = match self.config.vol_model {
             StripperVolModel::ShiftedLognormal { displacement } => {
                 let f_sh = forward + displacement;
                 let k_sh = strike + displacement;
@@ -984,7 +953,7 @@ impl<T: Real> OptionSurfaceStripper<T> {
                     });
                 }
                 let upper_val = if is_call { f_sh_val } else { k_sh_val };
-                if !(undisc_val > 0.0 && undisc_val > intrinsic_val && undisc_val < upper_val) {
+                if !(above_intrinsic && px_val < d_val * upper_val) {
                     return Err(OptionSurfaceStripperError::ArbitrageBoundViolation {
                         expiry: t_val,
                         strike: k_val,
@@ -995,54 +964,10 @@ impl<T: Real> OptionSurfaceStripper<T> {
                     });
                 }
 
-                // Solve primal volatility in OTM time-value coordinates to avoid ITM cancellation.
-                // A large displacement can round distinct levels to the same float.
-                let otm_is_call = k_val >= f_val;
-                let otm_price_val = undisc_val - intrinsic_val;
-                let sigma_star = solve_black_primal_halley(
-                    f_sh_val,
-                    k_sh_val,
-                    f_val - k_val,
-                    t_val,
-                    otm_price_val,
-                    otm_is_call,
-                    self.config.solver_tolerance,
-                    self.config.max_solver_iterations,
-                )
-                .ok_or(OptionSurfaceStripperError::ImpliedVolSolverFailed {
-                    expiry: t_val,
-                    strike: k_val,
-                    is_call,
-                })?;
-
-                // Exact AD IFT lift: sigma = sigma* - (Price(F, K, T, D, sigma*) - V_mkt) / Vega(...)
-                let ss = T::from_f64(sigma_star);
-                let sq = expiry.sqrt();
-                let vs = ss * sq;
-                let diff = forward - strike;
-                let rel = diff.val() / k_sh_val;
-                let d1 = if rel.abs() <= 1e-4 {
-                    (diff / k_sh).ln_1p() / vs + vs * 0.5
-                } else {
-                    ((f_sh / k_sh).ln() + ss * ss * expiry * 0.5) / vs
-                };
-                let d2 = d1 - vs;
-                let vega = discount * f_sh * d1.norm_pdf() * sq;
-                let volga = (vega * d1 * d2 / ss).val();
-                let residual = |s: T| {
-                    discount * black76_with_difference(f_sh, k_sh, diff, s, expiry, is_call)
-                        - quoted_price
-                };
-                try_ift_lift_1d(sigma_star, residual, vega, volga).map_err(|_| {
-                    OptionSurfaceStripperError::ImpliedVolSolverFailed {
-                        expiry: t_val,
-                        strike: k_val,
-                        is_call,
-                    }
-                })
+                (f_sh, k_sh, Distribution::Black { gap: diff })
             }
             StripperVolModel::Normal => {
-                if !(undisc_val > 0.0 && undisc_val > intrinsic_val) {
+                if !above_intrinsic {
                     return Err(OptionSurfaceStripperError::ArbitrageBoundViolation {
                         expiry: t_val,
                         strike: k_val,
@@ -1053,54 +978,161 @@ impl<T: Real> OptionSurfaceStripper<T> {
                     });
                 }
 
-                let otm_is_call = k_val >= f_val;
-                let otm_price_val = undisc_val - intrinsic_val;
-                let sigma_star = solve_normal_primal_halley(
-                    f_val,
-                    k_val,
-                    t_val,
-                    otm_price_val,
-                    otm_is_call,
-                    self.config.solver_tolerance,
-                    self.config.max_solver_iterations,
-                )
-                .ok_or(OptionSurfaceStripperError::ImpliedVolSolverFailed {
-                    expiry: t_val,
-                    strike: k_val,
-                    is_call,
-                })?;
-
-                let ss = T::from_f64(sigma_star);
-                let sq = expiry.sqrt();
-                let d = (forward - strike) / (ss * sq);
-                let vega = discount * sq * d.norm_pdf();
-                let volga = (vega * d * d / ss).val();
-                let residual = |s: T| {
-                    bachelier_price(forward, strike, s, expiry, discount, is_call) - quoted_price
-                };
-                try_ift_lift_1d(sigma_star, residual, vega, volga).map_err(|_| {
-                    OptionSurfaceStripperError::ImpliedVolSolverFailed {
-                        expiry: t_val,
-                        strike: k_val,
-                        is_call,
-                    }
-                })
+                (forward, strike, Distribution::Normal)
             }
+        };
+        let quote = Otm {
+            forward,
+            strike,
+            law,
+            expiry,
+            discount,
+            premium,
+            call: otm_is_call,
+        };
+        let failed = || OptionSurfaceStripperError::ImpliedVolSolverFailed {
+            expiry: t_val,
+            strike: k_val,
+            is_call,
+        };
+        if let StripperVolModel::ShiftedLognormal { displacement } = self.config.vol_model
+            && quote.near_black_cap(otm_price_val)
+        {
+            let gap = Wide::from_f64(f_val) - Wide::from_f64(k_val);
+            let cap = Wide::from_f64(f_val.min(k_val)) + Wide::from_f64(displacement.val());
+            return quote
+                .implied_black_near_cap(quoted_price, is_call, gap, cap)
+                .map_err(|_| failed());
         }
+        let sigma = quote.primal(0).map_err(|_| failed())?;
+        // The scaled inverse already compared unrounded premiums. A unit
+        // price rounded to zero or infinity cannot improve this estimate.
+        if !otm_price_val.is_normal() {
+            return quote.lift(sigma).map_err(|_| failed());
+        }
+        let sigma = polish_quote(
+            quote,
+            sigma,
+            otm_price_val,
+            self.config.solver_tolerance,
+            self.config.max_solver_iterations,
+        )
+        .ok_or_else(failed)?;
+        quote.lift(sigma).map_err(|_| failed())
+    }
+}
+
+fn check_coordinate<T: Real>(model: StripperVolModel<T>, expiry: f64, k: T) -> Res<()> {
+    if let StripperVolModel::ShiftedLognormal { displacement } = model {
+        let value = k.val() + displacement.val();
+        if !value.is_finite() || value <= 0. {
+            return Err(OptionSurfaceStripperError::InvalidShiftedCoordinate { expiry, value });
+        }
+    }
+    Ok(())
+}
+
+// The unconstrained parity regression is centered on the sample means.
+// When F is supplied, use the known point (F,0) in the same slope solve.
+fn parity_regression<T: Real>(
+    expiry: f64,
+    forward: Option<T>,
+    paired: &[(T, T, T)],
+) -> Res<(T, T)> {
+    if forward.is_some_and(|f| !f.all_lanes_finite()) {
+        return Err(OptionSurfaceStripperError::InvalidInput(
+            "known forward must be finite",
+        ));
+    }
+    let required = if forward.is_some() { 1 } else { 2 };
+    let insufficient = || OptionSurfaceStripperError::InsufficientPairedStrikes {
+        expiry,
+        found: paired.len(),
+        required,
+    };
+    if paired.len() < required {
+        return Err(insufficient());
+    }
+    // Center offsets from one quotation. A mean of adjacent absolute
+    // strikes can round to an endpoint and halve the fitted discount.
+    let anchor = forward.unwrap_or(paired[0].0);
+    let pivot = if forward.is_some() {
+        T::zero()
+    } else {
+        paired[0].1 - paired[0].2
+    };
+    let (sx, sy) = paired.iter().fold((0_f64, 0_f64), |(sx, sy), &(k, c, p)| {
+        (
+            sx.max((anchor.val() - k.val()).abs()),
+            sy.max((c.val() - p.val() - pivot.val()).abs()),
+        )
+    });
+    if sx == 0. {
+        return Err(insufficient());
+    }
+    // Normalize axes separately so neither a large discount nor an
+    // unrepresentable strike span can overflow the covariance.
+    let sx = sx.min(f64::MAX);
+    let sy = if sy == 0. { sx } else { sy.min(f64::MAX) };
+    let offset = |&(k, c, p): &(T, T, T)| {
+        (
+            scaled_difference(anchor, k, sx),
+            scaled_difference(c - p, pivot, sy),
+        )
+    };
+    let (mx, my) = if forward.is_some() {
+        (T::zero(), T::zero())
+    } else {
+        let n = paired.len() as f64;
+        let (x, y) = paired
+            .iter()
+            .map(offset)
+            .fold((T::zero(), T::zero()), |(a, b), (x, y)| (a + x, b + y));
+        (x / n, y / n)
+    };
+    let (mut xy, mut xx) = (T::zero(), T::zero());
+    for (x, y) in paired.iter().map(offset) {
+        let x = x - mx;
+        xy += x * (y - my);
+        xx += x * x;
+    }
+    let d = mul_ratio(xy / xx, T::from_f64(sy), T::from_f64(sx));
+    if !d.all_lanes_finite() || d.val() <= 0. {
+        return Err(OptionSurfaceStripperError::NonPositiveDiscountFactor {
+            expiry,
+            discount_factor: d.val(),
+        });
+    }
+    let f = forward.unwrap_or_else(|| {
+        let offset = T::sum_products(&[
+            (Wide::from_f64(1.), [pivot, T::one()]),
+            (Wide::from_f64(sy), [my, T::one()]),
+            (Wide::from_f64(-sx), [mx, d]),
+        ]);
+        anchor + offset / d
+    });
+    Ok((d, fin(f)?))
+}
+
+fn scaled_difference<T: Real>(a: T, b: T, scale: f64) -> T {
+    if (a.val() - b.val()).is_finite() {
+        (a - b) / scale
+    } else {
+        a / scale - b / scale
     }
 }
 
 enum SelectedQuote<T: Real> {
-    Single {
-        strike: T,
-        price: T,
-        is_call: bool,
-    },
-    BlendAtm {
-        strike: T,
-        call_price: T,
-        put_price: T,
-    },
+    Single { strike: T, price: T, is_call: bool },
+    BlendAtm { call: (T, T), put: (T, T) },
+}
+
+fn midpoint<T: Real>(a: T, b: T) -> T {
+    if (a.val() + b.val()).is_finite() {
+        (a + b) * 0.5
+    } else {
+        a * 0.5 + b * 0.5
+    }
 }
 
 fn fin<T: Real>(x: T) -> Res<T> {
@@ -1157,7 +1189,7 @@ fn find_paired_strikes<T: Real>(
         let kc = calls[i].0.val();
         let kp = puts[j].0.val();
         if strikes_close(kc, kp, match_tol) {
-            let k_mid = (calls[i].0 + puts[j].0) * 0.5;
+            let k_mid = midpoint(calls[i].0, puts[j].0);
             paired.push((k_mid, calls[i].1, puts[j].1));
             i += 1;
             j += 1;
@@ -1213,9 +1245,8 @@ fn select_strikes_ore<T: Real>(
                         }
                         StripperAtmTieBreak::BlendCallPut => {
                             out.push(SelectedQuote::BlendAtm {
-                                strike: (kc + kp) * 0.5,
-                                call_price: vc,
-                                put_price: vp,
+                                call: (kc, vc),
+                                put: (kp, vp),
                             });
                         }
                     }
@@ -1259,113 +1290,25 @@ fn select_strikes_ore<T: Real>(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn solve_black_primal_halley(
-    f_sh: f64,
-    k_sh: f64,
-    diff: f64,
-    expiry: f64,
-    otm_price: f64,
-    otm_is_call: bool,
-    tol: f64,
-    max_iter: usize,
-) -> Option<f64> {
-    let sq = expiry.sqrt();
-    let price_fn = |s: f64| black76_with_difference(f_sh, k_sh, diff, s, expiry, otm_is_call);
-
-    let sigma = if let Ok(v) =
-        implied_black_with_difference(f_sh, k_sh, diff, expiry, otm_price, otm_is_call)
-        && v.is_finite()
-        && v > 0.0
-    {
-        v
-    } else {
-        let init_hi = (4.0 / sq.max(1e-2)).max(1.0);
-        bracket_otm_vol_brent(init_hi, otm_price, 1e-15, 160, price_fn).ok()?
-    };
-
-    let rel = diff / k_sh;
-    let log_fk = if rel.abs() <= 1e-4 {
-        rel.ln_1p()
-    } else {
-        (f_sh / k_sh).ln()
-    };
-
-    let price_tol = (tol * otm_price.abs())
-        .max(1e-14 * f_sh.max(k_sh))
-        .max(1e-15);
-    polish_volatility(
-        sigma,
-        1.0 / sq.max(1e-2),
-        otm_price,
-        price_tol,
-        max_iter,
-        price_fn,
-        |sigma| {
-            let vs = sigma * sq;
-            let d1 = (log_fk + 0.5 * sigma * sigma * expiry) / vs;
-            (f_sh * d1.norm_pdf() * sq, d1 * (d1 - vs) / sigma)
-        },
-    )
-}
-
-fn solve_normal_primal_halley(
-    forward: f64,
-    strike: f64,
-    expiry: f64,
-    otm_price: f64,
-    otm_is_call: bool,
-    tol: f64,
-    max_iter: usize,
-) -> Option<f64> {
-    let sq = expiry.sqrt();
-    let price_fn = |s: f64| bachelier_price(forward, strike, s, expiry, 1.0, otm_is_call);
-
-    let sigma = if let Some(v) = ImpliedNormalVolatility::builder()
-        .forward(forward)
-        .strike(strike)
-        .expiry(expiry)
-        .option_price(otm_price)
-        .is_call(otm_is_call)
-        .build()
-        .and_then(|x| x.calculate::<DefaultSpecialFn>())
-        && v.is_finite()
-        && v > 0.0
-    {
-        v
-    } else {
-        let init_hi = ((otm_price + (forward - strike).abs()) * 4.0 / sq.max(1e-4)).max(1e-2);
-        bracket_otm_vol_brent(init_hi, otm_price, 1e-15, 160, price_fn).ok()?
-    };
-
-    let price_tol = (tol * otm_price.abs())
-        .max(1e-14 * (forward.abs() + strike.abs() + 1.0))
-        .max(1e-15);
-    let initial_hi = (otm_price + (forward - strike).abs()) * 2.0 / sq.max(1e-4);
-    polish_volatility(
-        sigma,
-        initial_hi,
-        otm_price,
-        price_tol,
-        max_iter,
-        price_fn,
-        |sigma| {
-            let d = (forward - strike) / (sigma * sq);
-            (sq * d.norm_pdf(), d * d / sigma)
-        },
-    )
-}
-
-fn polish_volatility(
+fn polish_quote<T: Real>(
+    quote: Otm<T>,
     mut sigma: f64,
-    initial_hi: f64,
-    otm_price: f64,
-    price_tol: f64,
+    target: f64,
+    tol: f64,
     max_iter: usize,
-    price_fn: impl Fn(f64) -> f64,
-    vega_and_volga_over_vega: impl Fn(f64) -> (f64, f64),
 ) -> Option<f64> {
-    let mut g = price_fn(sigma) - otm_price;
+    let (f, k, t) = (quote.forward.val(), quote.strike.val(), quote.expiry.val());
+    let sq = t.sqrt();
+    let (initial_hi, scale) = match quote.law {
+        Distribution::Black { .. } => (1. / sq.max(1e-2), f.max(k)),
+        Distribution::Normal => (
+            (target + (f - k).abs()) * 2. / sq.max(1e-4),
+            f.abs() + k.abs() + 1.,
+        ),
+    };
+    let price_tol = (tol * target).max(1e-14 * scale).max(1e-15);
+    let price_fn = |vol| quote.price(vol);
+    let mut g = price_fn(sigma) - target;
     if g.abs() <= price_tol {
         return Some(sigma);
     }
@@ -1378,7 +1321,7 @@ fn polish_volatility(
             if !hi.is_finite() {
                 return None;
             }
-            if price_fn(hi) >= otm_price {
+            if price_fn(hi) >= target {
                 break;
             }
             if expansion == 48 {
@@ -1388,7 +1331,7 @@ fn polish_volatility(
         }
     }
 
-    let relaxed_tol = (price_tol * 1e3).max(1e-11 * otm_price.abs());
+    let relaxed_tol = (price_tol * 1e3).max(1e-11 * target.abs());
     for _ in 0..max_iter {
         if g < 0.0 {
             lo = lo.max(sigma);
@@ -1396,7 +1339,7 @@ fn polish_volatility(
             hi = hi.min(sigma);
         }
 
-        let (vega, curvature) = vega_and_volga_over_vega(sigma);
+        let (vega, curvature) = quote.vega_and_volga_ratio(sigma);
 
         let candidate = if vega > 1e-30 && vega.is_finite() {
             let newton = g / vega;
@@ -1418,7 +1361,7 @@ fn polish_volatility(
         };
         let delta = (next - sigma).abs();
         sigma = next;
-        g = price_fn(sigma) - otm_price;
+        g = price_fn(sigma) - target;
         let stalled = delta <= 1e-14 * sigma.max(1.0) || (hi - lo) <= 1e-14 * sigma.max(1.0);
         if g.abs() <= price_tol || (stalled && g.abs() <= relaxed_tol) {
             return Some(sigma);

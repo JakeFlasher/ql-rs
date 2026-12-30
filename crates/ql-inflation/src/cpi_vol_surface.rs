@@ -7,6 +7,7 @@
 //! linearly in time at fixed moneyness (rejecting calendar arbitrage) and
 //! monotone-cubically or linearly in moneyness within each slice.
 
+use crate::dated_zciis::{CpiGrowth, CpiProjection};
 use crate::{
     CappedFlooredCpiCoupon, CappedFlooredCpiCouponValue, CpiCouponPricer, CpiInterpolation,
     CpiObservation, CpiPremiumError, CpiPremiumSurface, DatedCpiCouponError, DatedCpiError,
@@ -15,11 +16,12 @@ use crate::{
     MonthlyCpiHistory, MonthlyCpiIndex, MonthlyZeroCurve, MonthlyZeroError, SeasonalityMode,
     StrippedCappedFlooredCpiLeg, StrippedCappedFlooredCpiLegValue, observation_is_fixed,
 };
-use ql_ad::{Real, TapeScope, try_ift_lift_1d};
+use ql_ad::{Real, TapeScope};
 use ql_curves::{CashflowDiscount, DatedCashflowError, SwapValuationDates, YieldTermStructure};
-use ql_math::{Interpolator1D, LinearInterpolator, MonotoneCubicInterpolator, brent_solve};
+use ql_math::scaled_math::{log_ratio, mul_ratio};
+use ql_math::{Interpolator1D, LinearInterpolator, MonotoneCubicInterpolator};
 use ql_time::{Date, DayCounter};
-use ql_vol::{OptionletError, OptionletModel, bachelier_price, black::black76_with_difference};
+use ql_vol::{OptionletError, OptionletModel};
 use thiserror::Error;
 
 /// Volatility convention on the cumulative gross CPI ratio $R(T) = I^{\text{obs}}(T) / I_{\text{base}}$.
@@ -47,13 +49,44 @@ impl CpiVolType {
         }
     }
 
-    fn to_optionlet_model<T: Real>(self) -> OptionletModel<T> {
+    // Scale before displacement when either shifted level would
+    // overflow. Black cash prices are homogeneous in the two levels.
+    fn scale(self, f: f64, k: f64) -> f64 {
+        match self {
+            Self::DisplacedBlack { shift } if f.max(k) > f64::MAX - shift => 0.5,
+            _ => 1.,
+        }
+    }
+
+    fn model<T: Real>(self, scale: f64) -> OptionletModel<T> {
         match self {
             Self::DisplacedBlack { shift } => OptionletModel::ShiftedLognormal {
-                shift: T::from_f64(shift),
+                shift: T::from_f64(shift * scale),
             },
             Self::Bachelier => OptionletModel::Normal,
         }
+    }
+
+    fn price<T: Real>(
+        self,
+        f: T,
+        k: T,
+        gap: Option<T>,
+        expiry: f64,
+        vol: T,
+        call: bool,
+    ) -> Result<T, OptionletError> {
+        let scale = self.scale(f.val(), k.val());
+        let rescale = |x: T| if scale == 1. { x } else { x * scale };
+        self.model(scale).discounted_price(
+            rescale(f),
+            rescale(k),
+            gap.map(rescale),
+            expiry,
+            vol,
+            T::from_f64(1. / scale),
+            call,
+        )
     }
 
     /// Moneyness coordinate $m(K_{\text{gross}}, F_{\text{ratio}})$:
@@ -77,13 +110,14 @@ impl CpiVolType {
                     if !shift.is_finite() || shift < 0.0 {
                         return Err(CpiVolSurfaceError::InvalidInput);
                     }
-                    let f_d = forward_ratio + shift;
-                    let k_d = gross_strike + shift;
-                    let diff = gross_strike - forward_ratio;
+                    let scale = self.scale(forward_ratio.val(), gross_strike.val());
+                    let f_d = forward_ratio * scale + shift * scale;
+                    let k_d = gross_strike * scale + shift * scale;
+                    let diff = (gross_strike - forward_ratio) * scale;
                     if (diff.val() / f_d.val()).abs() <= 0.25 {
                         (diff / f_d).ln_1p()
                     } else {
-                        (k_d / f_d).ln()
+                        ql_math::scaled_math::log_ratio(k_d, f_d)
                     }
                 }
                 Self::Bachelier => gross_strike - forward_ratio,
@@ -94,34 +128,43 @@ impl CpiVolType {
         })
     }
 
-    fn strike_coord_and_forward_center<T: Real>(
-        self,
-        forward_ratio: T,
-        gross_strike: f64,
-    ) -> Result<(f64, T), CpiVolSurfaceError> {
-        if !forward_ratio.all_lanes_finite()
-            || forward_ratio.val() <= 0.0
-            || !gross_strike.is_finite()
-            || gross_strike <= 0.0
-        {
-            return Err(CpiVolSurfaceError::InvalidInput);
-        }
+    // A common origin keeps log(K + shift) - log(F + shift)
+    // representable even when the displaced levels round to equality.
+    fn smile_coordinate<T: Real>(self, ratio: T) -> Result<T, CpiVolSurfaceError> {
         match self {
-            Self::DisplacedBlack { shift } => {
-                if !shift.is_finite() || shift < 0.0 {
-                    return Err(CpiVolSurfaceError::InvalidInput);
-                }
-                let u = (gross_strike + shift).ln();
-                let c = (forward_ratio + shift).ln();
-                (u.is_finite() && c.all_lanes_finite())
-                    .then_some((u, c))
-                    .ok_or(CpiVolSurfaceError::InvalidInput)
-            }
-            Self::Bachelier => Ok((gross_strike, forward_ratio)),
+            Self::DisplacedBlack { .. } => self.moneyness(T::one(), ratio),
+            Self::Bachelier if ratio.all_lanes_finite() && ratio.val() > 0. => Ok(ratio),
+            Self::Bachelier => Err(CpiVolSurfaceError::InvalidInput),
         }
     }
 
+    // Keep an annual strike in its own coordinates before translating the
+    // smile to a different forward. The gross strike alone can round to one.
+    fn strike_coordinate<T: Real>(
+        self,
+        log_k: T,
+        net_normal: bool,
+    ) -> Result<T, CpiVolSurfaceError> {
+        let gross = log_k.exp();
+        if !gross.all_lanes_finite() || gross.val() <= 0. {
+            return Err(CpiVolSurfaceError::InvalidInput);
+        }
+        let u = match self {
+            Self::Bachelier if net_normal => log_k.exp_m1(),
+            Self::Bachelier => gross,
+            Self::DisplacedBlack { shift: 0. } => log_k,
+            Self::DisplacedBlack { shift } if log_k.val().abs() <= 0.5 => {
+                (log_k.exp_m1() / (1. + shift)).ln_1p()
+            }
+            Self::DisplacedBlack { .. } => return self.smile_coordinate(gross),
+        };
+        u.all_lanes_finite()
+            .then_some(u)
+            .ok_or(CpiVolSurfaceError::InvalidInput)
+    }
+
     /// Undiscounted unit-notional price on the gross inflation ratio.
+    /// Both gross levels must be positive for every volatility convention.
     pub fn unit_price<T: Real>(
         self,
         forward_ratio: T,
@@ -132,13 +175,10 @@ impl CpiVolType {
     ) -> Result<T, CpiVolSurfaceError> {
         TapeScope::rollback_on_err(|| {
             self.validate()?;
-            Ok(self.to_optionlet_model().unit_price(
-                forward_ratio,
-                gross_strike,
-                expiry,
-                vol,
-                is_cap,
-            )?)
+            if forward_ratio.val() <= 0. || gross_strike.val() <= 0. {
+                return Err(CpiVolSurfaceError::InvalidInput);
+            }
+            Ok(self.price(forward_ratio, gross_strike, None, expiry, vol, is_cap)?)
         })
     }
 
@@ -165,34 +205,18 @@ impl CpiVolType {
         if total_variance.val() == 0.0 {
             return Err(CpiVolSurfaceError::InvalidInput);
         }
-        let std_dev = total_variance.sqrt();
-        match self {
-            Self::DisplacedBlack { shift } => {
-                let f_d = forward_ratio + shift;
-                let k_d = gross_strike + shift;
-                let p = black76_with_difference(f_d, k_d, diff, std_dev, T::one(), is_cap);
-                (p.all_lanes_finite() && p.val() >= 0.0)
-                    .then_some(p)
-                    .ok_or(CpiVolSurfaceError::InvalidInput)
-            }
-            Self::Bachelier => {
-                let p = bachelier_price(
-                    forward_ratio,
-                    gross_strike,
-                    std_dev,
-                    T::one(),
-                    T::one(),
-                    is_cap,
-                );
-                (p.all_lanes_finite() && p.val() >= 0.0)
-                    .then_some(p)
-                    .ok_or(CpiVolSurfaceError::InvalidInput)
-            }
-        }
+        self.price(
+            forward_ratio,
+            gross_strike,
+            Some(diff),
+            1.,
+            total_variance.sqrt(),
+            is_cap,
+        )
+        .map_err(|_| CpiVolSurfaceError::InvalidInput)
     }
 
-    /// Safeguarded Brent primal inversion lifted via `ql_ad::try_ift_lift_1d` so `Dual`,
-    /// `Dual2`, and `TapeVar` sensitivities propagate analytically.
+    /// Invert an undiscounted CPI premium with first- and second-order quote risk.
     #[allow(clippy::too_many_arguments)]
     pub fn implied_vol_ift<T: Real>(
         self,
@@ -205,225 +229,65 @@ impl CpiVolType {
         is_cap: bool,
     ) -> Result<T, CpiVolSurfaceError> {
         TapeScope::rollback_on_err(|| {
-            self.validate()?;
-            if !expiry.is_finite()
-                || expiry <= 0.0
-                || !forward_ratio.all_lanes_finite()
-                || forward_ratio.val() <= 0.0
-                || !gross_strike.all_lanes_finite()
-                || gross_strike.val() <= 0.0
-                || !undiscounted_price.all_lanes_finite()
-            {
-                return Err(CpiVolSurfaceError::InvalidInput);
-            }
-
-            let diff = forward_ratio - gross_strike;
-            let d0 = diff.val();
-            let intrinsic0 = (if is_cap { d0 } else { -d0 }).max(0.0);
-            let p0 = undiscounted_price.val();
-            let scale = forward_ratio.val().max(gross_strike.val()).max(1.0);
-            let bound_tol = 64.0 * f64::EPSILON * scale;
-
-            if p0 + bound_tol < intrinsic0 {
-                return Err(CpiVolSurfaceError::PriceOutOfBounds {
-                    maturity,
-                    annual_strike,
-                });
-            }
-
-            // Convert ITM price to OTM via exact put-call parity so root-finding never
-            // loses digits to intrinsic subtraction.
-            let (otm_call, otm_price) = if d0 <= 0.0 {
-                let c_price = if is_cap {
-                    undiscounted_price
-                } else {
-                    undiscounted_price + diff
-                };
-                (true, c_price)
-            } else {
-                let f_price = if is_cap {
-                    undiscounted_price - diff
-                } else {
-                    undiscounted_price
-                };
-                (false, f_price)
-            };
-
-            let target = otm_price.val().max(0.0);
-            if let Self::DisplacedBlack { shift } = self {
-                let upper = if otm_call {
-                    forward_ratio.val() + shift
-                } else {
-                    gross_strike.val() + shift
-                };
-                if target >= upper - bound_tol {
-                    return Err(CpiVolSurfaceError::PriceOutOfBounds {
-                        maturity,
-                        annual_strike,
-                    });
-                }
-            }
-
-            if target == 0.0 {
-                if d0 == 0.0 {
-                    let sq = expiry.sqrt();
-                    return match self {
-                        Self::DisplacedBlack { shift } => {
-                            let f_d = forward_ratio + shift;
-                            let u = otm_price * std::f64::consts::TAU.sqrt() / (f_d * sq);
-                            Ok(u + u * u * u * (expiry / 24.0))
-                        }
-                        Self::Bachelier => Ok(otm_price * (std::f64::consts::TAU / expiry).sqrt()),
-                    };
-                }
-                if !otm_price.has_nonzero_derivative_lanes() {
-                    return Ok(T::zero());
-                }
-                return Err(CpiVolSurfaceError::ImpliedVolFailed {
-                    maturity,
-                    annual_strike,
-                });
-            }
-
-            let sq = expiry.sqrt();
-            let f0 = forward_ratio.val();
-            let k0 = gross_strike.val();
-            let eval_primal = |sigma: f64| -> f64 {
-                match self {
-                    Self::DisplacedBlack { shift } => {
-                        black76_with_difference(f0 + shift, k0 + shift, d0, sigma, expiry, otm_call)
-                    }
-                    Self::Bachelier => bachelier_price(f0, k0, sigma, expiry, 1.0, otm_call),
-                }
-            };
-
-            let mut lo = 0.0_f64;
-            let mut hi = match self {
-                Self::DisplacedBlack { .. } => (0.25 / sq.max(0.1)).max(0.05),
-                Self::Bachelier => ((target + d0.abs()) * 2.0 / sq.max(0.1)).max(0.02),
-            };
-            let max_hi = 256.0 / sq.max(1e-3);
-            while eval_primal(hi) < target {
-                lo = hi;
-                hi *= 2.0;
-                if hi > max_hi || !hi.is_finite() {
-                    return Err(CpiVolSurfaceError::PriceOutOfBounds {
-                        maturity,
-                        annual_strike,
-                    });
-                }
-            }
-
-            let mut root =
-                brent_solve(|v| eval_primal(v) - target, lo, hi, 1e-15, 200).map_err(|_| {
-                    CpiVolSurfaceError::ImpliedVolFailed {
-                        maturity,
-                        annual_strike,
-                    }
-                })?;
-
-            // Safeguarded Newton-Raphson polish to machine precision before 1D IFT lift.
-            for _ in 0..4 {
-                let err = eval_primal(root) - target;
-                if err == 0.0 {
-                    break;
-                }
-                let vega0 = match self {
-                    Self::DisplacedBlack { shift } => {
-                        let fd0 = f0 + shift;
-                        let kd0 = k0 + shift;
-                        let vs = root * sq;
-                        let d1 = if (d0 / kd0).abs() <= 1e-4 {
-                            (d0 / kd0).ln_1p() / vs + 0.5 * vs
-                        } else {
-                            ((fd0 / kd0).ln() + 0.5 * vs * vs) / vs
-                        };
-                        fd0 * d1.norm_pdf() * sq
-                    }
-                    Self::Bachelier => {
-                        let z = d0 / (root * sq);
-                        z.norm_pdf() * sq
-                    }
-                };
-                if !vega0.is_finite() || vega0 <= 1e-28 {
-                    break;
-                }
-                let cand = root - err / vega0;
-                if !cand.is_finite() || cand <= lo || cand >= hi || cand == root {
-                    break;
-                }
-                let cand_err = eval_primal(cand) - target;
-                if cand_err.is_finite() && cand_err.abs() < err.abs() {
-                    root = cand;
-                } else {
-                    break;
-                }
-            }
-
-            if root <= 0.0 || !root.is_finite() {
-                return Err(CpiVolSurfaceError::ImpliedVolFailed {
-                    maturity,
-                    annual_strike,
-                });
-            }
-
-            let sigma_t = T::from_f64(root);
-            let exp_t = T::from_f64(expiry);
-            let lifted = match self {
-                Self::DisplacedBlack { shift } => {
-                    let f_d = forward_ratio + shift;
-                    let k_d = gross_strike + shift;
-                    let vs = sigma_t * sq;
-                    let d1 = if (d0 / k_d.val()).abs() <= 1e-4 {
-                        (diff / k_d).ln_1p() / vs + vs * 0.5
-                    } else {
-                        ((f_d / k_d).ln() + T::from_f64(0.5) * sigma_t * sigma_t * exp_t) / vs
-                    };
-                    let vega = f_d * d1.norm_pdf() * sq;
-                    let d1_0 = d1.val();
-                    let d2_0 = d1_0 - root * sq;
-                    let volga = vega.val() * d1_0 * d2_0 / root;
-                    try_ift_lift_1d(
-                        root,
-                        |v| black76_with_difference(f_d, k_d, diff, v, exp_t, otm_call) - otm_price,
-                        vega,
-                        volga,
-                    )
-                }
-                Self::Bachelier => {
-                    let z = diff / (sigma_t * sq);
-                    let vega = z.norm_pdf() * sq;
-                    let z0 = z.val();
-                    let volga = vega.val() * z0 * z0 / root;
-                    try_ift_lift_1d(
-                        root,
-                        |v| {
-                            bachelier_price(
-                                forward_ratio,
-                                gross_strike,
-                                v,
-                                exp_t,
-                                T::one(),
-                                otm_call,
-                            ) - otm_price
-                        },
-                        vega,
-                        volga,
-                    )
-                }
-            }
-            .map_err(|_| CpiVolSurfaceError::ImpliedVolFailed {
+            self.implied_vol_with_gap(
                 maturity,
                 annual_strike,
-            })?;
+                forward_ratio,
+                gross_strike,
+                None,
+                expiry,
+                undiscounted_price,
+                T::one(),
+                is_cap,
+            )
+        })
+    }
 
-            (lifted.all_lanes_finite() && lifted.val() >= 0.0)
-                .then_some(lifted)
-                .ok_or(CpiVolSurfaceError::ImpliedVolFailed {
+    #[allow(clippy::too_many_arguments)]
+    fn implied_vol_with_gap<T: Real>(
+        self,
+        maturity: Date,
+        annual_strike: f64,
+        forward_ratio: T,
+        gross_strike: T,
+        difference: Option<T>,
+        expiry: f64,
+        price: T,
+        discount: T,
+        is_cap: bool,
+    ) -> Result<T, CpiVolSurfaceError> {
+        self.validate()?;
+        if !annual_strike.is_finite()
+            || annual_strike <= -1.
+            || expiry <= 0.
+            || forward_ratio.val() <= 0.
+            || gross_strike.val() <= 0.
+        {
+            return Err(CpiVolSurfaceError::InvalidInput);
+        }
+        let scale = self.scale(forward_ratio.val(), gross_strike.val());
+        let rescale = |x: T| if scale == 1. { x } else { x * scale };
+        self.model(scale)
+            .implied_from_discounted_price(
+                rescale(forward_ratio),
+                rescale(gross_strike),
+                difference.map(rescale),
+                expiry,
+                price,
+                discount / scale,
+                is_cap,
+            )
+            .map_err(|e| match e {
+                OptionletError::InvalidInput => CpiVolSurfaceError::InvalidInput,
+                OptionletError::PriceBounds => CpiVolSurfaceError::PriceOutOfBounds {
                     maturity,
                     annual_strike,
-                })
-        })
+                },
+                _ => CpiVolSurfaceError::ImpliedVolFailed {
+                    maturity,
+                    annual_strike,
+                },
+            })
     }
 }
 
@@ -472,6 +336,37 @@ pub struct CpiVolBasis {
     pub lag_months: u32,
     pub interpolation: CpiInterpolation,
     pub clock: DayCounter,
+}
+
+impl CpiVolBasis {
+    fn known_base<T: Real>(
+        &self,
+        history: &MonthlyCpiHistory,
+        curve: &MonthlyZeroCurve<T>,
+    ) -> Result<T, CpiVolSurfaceError> {
+        let obs = CpiObservation::resolve(self.start_date, self.lag_months, self.interpolation)?;
+        obs.level(&self.index, self.reference_date, history, |month| {
+            // The curve anchor is historical. A later projection would
+            // turn the spot denominator into a forward-starting fixing.
+            let terms = curve.terms();
+            if month == terms.base_month {
+                Ok(T::from_f64(terms.base_cpi))
+            } else {
+                Err(DatedCpiOptionError::UnknownBase.into())
+            }
+        })
+    }
+
+    fn check_terminal(
+        &self,
+        maturity: Date,
+        obs: CpiObservation,
+    ) -> Result<(), CpiVolSurfaceError> {
+        if CpiObservation::resolve(maturity, self.lag_months, self.interpolation)? != obs {
+            return Err(CpiVolSurfaceError::IncompatibleTrade);
+        }
+        Ok(())
+    }
 }
 
 /// Single strike volatility quote within a maturity slice.
@@ -547,7 +442,7 @@ pub enum CpiVolSurfaceError {
 
 #[derive(Clone, Debug)]
 enum VarianceSmileInterp<T: Real> {
-    Constant(T),
+    Constant(f64, T),
     Linear(LinearInterpolator<T>),
     MonotoneCubic(MonotoneCubicInterpolator<T>),
 }
@@ -558,87 +453,62 @@ impl<T: Real> VarianceSmileInterp<T> {
         variances: Vec<T>,
         mode: CpiVolSmileInterpolation,
     ) -> Result<Self, CpiVolSurfaceError> {
-        match u_nodes.len() {
-            0 => Err(CpiVolSurfaceError::InvalidInput),
-            1 => Ok(Self::Constant(variances[0])),
-            2 => Ok(Self::Linear(
+        match (mode, u_nodes.len()) {
+            (_, 0) => Err(CpiVolSurfaceError::InvalidInput),
+            (_, 1) => Ok(Self::Constant(u_nodes[0], variances[0])),
+            (_, 2) | (CpiVolSmileInterpolation::Linear, _) => {
                 LinearInterpolator::try_new(u_nodes, variances)
-                    .map_err(|_| CpiVolSurfaceError::InvalidInput)?,
-            )),
-            _ => match mode {
-                CpiVolSmileInterpolation::Linear => Ok(Self::Linear(
-                    LinearInterpolator::try_new(u_nodes, variances)
-                        .map_err(|_| CpiVolSurfaceError::InvalidInput)?,
-                )),
-                CpiVolSmileInterpolation::MonotoneCubic => Ok(Self::MonotoneCubic(
-                    MonotoneCubicInterpolator::try_new(u_nodes, variances)
-                        .map_err(|_| CpiVolSurfaceError::InvalidInput)?,
-                )),
-            },
+                    .map(Self::Linear)
+                    .map_err(|_| CpiVolSurfaceError::InvalidInput)
+            }
+            (CpiVolSmileInterpolation::MonotoneCubic, _) => {
+                MonotoneCubicInterpolator::try_new(u_nodes, variances)
+                    .map(Self::MonotoneCubic)
+                    .map_err(|_| CpiVolSurfaceError::InvalidInput)
+            }
         }
     }
 
-    fn eval_shifted(
-        &self,
-        u_nodes: &[f64],
-        z: T,
-        flat_wings: bool,
-    ) -> Result<T, CpiVolSurfaceError> {
-        let n = u_nodes.len();
-        if n == 1 {
-            let dz = z - T::from_f64(u_nodes[0]);
-            if !flat_wings && (dz.val().abs() > 1e-14 || dz.has_nonzero_derivative_lanes()) {
+    fn nodes(&self) -> (&[f64], &[T]) {
+        match self {
+            Self::Constant(u, v) => (std::slice::from_ref(u), std::slice::from_ref(v)),
+            Self::Linear(l) => (&l.x, &l.y),
+            Self::MonotoneCubic(c) => (&c.x, &c.y),
+        }
+    }
+
+    fn eval_shifted(&self, z: T, center: f64, flat_wings: bool) -> Result<T, CpiVolSurfaceError> {
+        if !z.all_lanes_finite() {
+            return Err(CpiVolSurfaceError::InvalidInput);
+        }
+        let (nodes, values) = self.nodes();
+        let last = nodes.len() - 1;
+        let edge = z.val().clamp(nodes[0], nodes[last]);
+        let tol = 64. * f64::EPSILON * edge.abs().max(center.abs());
+        let outside = (z.val() - edge).abs() > tol;
+        if outside || last == 0 {
+            if !flat_wings && (outside || z.has_nonzero_derivative_lanes()) {
                 return Err(CpiVolSurfaceError::OutsideDomain);
             }
-            return match self {
-                Self::Constant(v) => Ok(*v),
-                _ => unreachable!(),
-            };
+            return Ok(if edge == nodes[0] {
+                values[0]
+            } else {
+                values[last]
+            });
         }
-        let z0 = z.val();
-        if z0 < u_nodes[0] - 1e-14 {
-            if !flat_wings {
-                return Err(CpiVolSurfaceError::OutsideDomain);
-            }
-            return Ok(self.first_val());
-        }
-        if z0 > u_nodes[n - 1] + 1e-14 {
-            if !flat_wings {
-                return Err(CpiVolSurfaceError::OutsideDomain);
-            }
-            return Ok(self.last_val());
-        }
-        let z_clamped = if z0 < u_nodes[0] {
-            T::from_f64(u_nodes[0]) + (z - T::from_f64(z0))
-        } else if z0 > u_nodes[n - 1] {
-            T::from_f64(u_nodes[n - 1]) + (z - T::from_f64(z0))
-        } else {
+        let z = if edge == z.val() {
             z
+        } else {
+            T::from_f64(edge) + (z - z.val())
         };
         let v = match self {
-            Self::Constant(v) => *v,
-            Self::Linear(lin) => lin.eval(z_clamped),
-            Self::MonotoneCubic(cub) => cub.eval(z_clamped),
+            Self::Constant(_, v) => *v,
+            Self::Linear(lin) => lin.eval(z),
+            Self::MonotoneCubic(cub) => cub.eval(z),
         };
         (v.all_lanes_finite() && v.val() >= -64.0 * f64::EPSILON)
             .then(|| v.max_val(T::zero()))
             .ok_or(CpiVolSurfaceError::InvalidInput)
-    }
-
-    fn first_val(&self) -> T {
-        match self {
-            Self::Constant(v) => *v,
-            Self::Linear(l) => l.y[0],
-            Self::MonotoneCubic(c) => c.y[0],
-        }
-    }
-
-    fn last_val(&self) -> T {
-        match self {
-            Self::Constant(v) => *v,
-            Self::Linear(l) => *l.y.last().unwrap(),
-            Self::MonotoneCubic(c) => *c.y.last().unwrap(),
-        }
     }
 }
 
@@ -649,16 +519,112 @@ struct CompiledCpiVolSlice<T: Real> {
     strike_years: f64,
     forward_ratio: T,
     forward_center: T,
-    u_nodes: Vec<f64>,
+    net_normal: bool,
     annual_strikes: Vec<f64>,
     vols: Vec<T>,
     interp: VarianceSmileInterp<T>,
 }
 
+// Four equally spaced ordinates determine a cubic. Its derivative in
+// grid-step units is a*x² + 2*b*x + c. Only the root with positive
+// second derivative can be an interior minimum.
+pub(super) fn cubic_minimum(y: [f64; 4]) -> Option<f64> {
+    let scale = y.into_iter().map(f64::abs).fold(0., f64::max);
+    if scale == 0. {
+        return None;
+    }
+    let [u, v, w, z] = y.map(|x| x / scale);
+    let (d0, d1, d2) = (v - u, w - v, z - w);
+    let a = (d0 - 2. * d1 + d2) * 0.5;
+    let b = (d1 - d0) * 0.5 - a;
+    let c = d0 - b - a / 3.;
+    let disc = b.mul_add(b, -a * c);
+    if disc <= 0. {
+        return None;
+    }
+    let x = if b > 0. {
+        -c / (b + disc.sqrt())
+    } else if a != 0. {
+        (disc.sqrt() - b) / a
+    } else {
+        return None;
+    };
+    (0. < x && x < 3.).then_some(x)
+}
+
 impl<T: Real> CompiledCpiVolSlice<T> {
-    fn moneyness_nodes_primal(&self) -> Vec<f64> {
-        let c0 = self.forward_center.val();
-        self.u_nodes.iter().map(|&u| u - c0).collect()
+    fn moneyness_nodes_primal(&self, origin: f64) -> Vec<f64> {
+        let c0 = self.forward_center.val() - origin;
+        self.interp.nodes().0.iter().map(|&u| u - c0).collect()
+    }
+
+    fn calendar_gap(
+        &self,
+        later: &Self,
+        m: f64,
+        a: f64,
+        b: f64,
+    ) -> Result<f64, CpiVolSurfaceError> {
+        if b - a < -128. * f64::EPSILON * a.max(b) {
+            return Err(CpiVolSurfaceError::CalendarArbitrage {
+                earlier_maturity: self.maturity_date,
+                later_maturity: later.maturity_date,
+                moneyness: m,
+            });
+        }
+        Ok(b - a)
+    }
+
+    fn check_calendar(&self, later: &Self, flat: bool) -> Result<(), CpiVolSurfaceError> {
+        let origin = self.forward_center.val();
+        let mut knots = self.moneyness_nodes_primal(origin);
+        let other = later.moneyness_nodes_primal(origin);
+        let lo = knots[0].max(other[0]);
+        let hi = knots[knots.len() - 1].min(other[other.len() - 1]);
+        knots.extend(other);
+        if !flat {
+            knots.retain(|&m| m >= lo && m <= hi);
+        }
+        knots.sort_by(f64::total_cmp);
+        knots.dedup();
+
+        // On each interval of the merged grid the difference is at most
+        // cubic. Sample its coefficients, then verify the actual minimum.
+        let cubic = matches!(self.interp, VarianceSmileInterp::MonotoneCubic(_))
+            || matches!(later.interp, VarianceSmileInterp::MonotoneCubic(_));
+        let check = |m| {
+            let at = |s: &Self| {
+                let shift = s.forward_center.val() - origin;
+                let z = T::from_f64(m + shift);
+                s.interp.eval_shifted(z, shift, flat).map(Real::val)
+            };
+            self.calendar_gap(later, m - origin, at(self)?, at(later)?)
+        };
+        let mut previous = None;
+        for m in knots {
+            let end = check(m)?;
+            if cubic && let Some((start, gap)) = previous {
+                let h = (m - start) / 3.;
+                let values = [gap, check(start + h)?, check(m - h)?, end];
+                if let Some(x) = cubic_minimum(values) {
+                    check(start + h * x)?;
+                }
+            }
+            previous = Some((m, end));
+        }
+        Ok(())
+    }
+
+    // A quoted annual rate may not survive conversion to gross strike
+    // and back. Snap only an exact, unambiguous gross representation.
+    fn quoted_gross_index(&self, gross: f64) -> Option<usize> {
+        let ks = &self.annual_strikes;
+        let level = |k: f64| (k.ln_1p() * self.strike_years).exp();
+        let i = ks.partition_point(|&k| level(k) < gross);
+        if level(*ks.get(i)?) != gross || ks.get(i + 1).is_some_and(|&k| level(k) == gross) {
+            return None;
+        }
+        Some(i)
     }
 
     fn eval_variance_at_moneyness(
@@ -667,7 +633,8 @@ impl<T: Real> CompiledCpiVolSlice<T> {
         flat_wings: bool,
     ) -> Result<T, CpiVolSurfaceError> {
         let z = moneyness + self.forward_center;
-        self.interp.eval_shifted(&self.u_nodes, z, flat_wings)
+        self.interp
+            .eval_shifted(z, self.forward_center.val(), flat_wings)
     }
 }
 
@@ -676,7 +643,17 @@ pub(crate) fn project_cpi_month_with_seasonality<T: Real>(
     seasonality: Option<&DatedMultiplicativeSeasonality>,
     month: Date,
 ) -> Result<T, CpiVolSurfaceError> {
-    let mut lvl = zero_curve.monthly_level(month)?;
+    let level = zero_curve.monthly_level(month)?;
+    apply_cpi_seasonality(zero_curve, seasonality, month, level).map(|p| p.0)
+}
+
+pub(crate) fn apply_cpi_seasonality<T: Real>(
+    zero_curve: &MonthlyZeroCurve<T>,
+    seasonality: Option<&DatedMultiplicativeSeasonality>,
+    month: Date,
+    mut lvl: T,
+) -> Result<(T, f64), CpiVolSurfaceError> {
+    let mut factor = 1.;
     if let Some(s) = seasonality {
         if s.mode() != SeasonalityMode::PriceLevel
             || zero_curve.dated_seasonality().is_some()
@@ -688,10 +665,11 @@ pub(crate) fn project_cpi_month_with_seasonality<T: Real>(
         if !s.is_consistent_with_zero_base(base_m)? {
             return Err(DatedSeasonalityError::InconsistentMultiYear.into());
         }
-        lvl = lvl * s.cpi_growth_ratio(base_m, month)?;
+        factor = s.cpi_growth_ratio(base_m, month)?;
+        lvl = lvl * factor;
     }
     (lvl.all_lanes_finite() && lvl.val() > 0.0)
-        .then_some(lvl)
+        .then_some((lvl, factor))
         .ok_or(CpiVolSurfaceError::InvalidInput)
 }
 
@@ -708,6 +686,7 @@ pub struct CpiCapFloorTermVolSurface<T: Real = f64> {
 
 impl<T: Real> CpiCapFloorTermVolSurface<T> {
     /// Construct directly from rectangular or ragged `(maturity_date, payment_date, annual_strike, vol)` slices.
+    /// Positive quotes require a representable positive total variance.
     pub fn from_slices(
         basis: CpiVolBasis,
         vol_type: CpiVolType,
@@ -770,7 +749,7 @@ impl<T: Real> CpiCapFloorTermVolSurface<T> {
                     .sort_by(|a, b| a.annual_strike.total_cmp(&b.annual_strike));
                 if s.quotes
                     .windows(2)
-                    .any(|w| (w[1].annual_strike - w[0].annual_strike).abs() <= 1e-14)
+                    .any(|w| w[1].annual_strike == w[0].annual_strike)
                 {
                     return Err(CpiVolSurfaceError::Duplicate);
                 }
@@ -779,9 +758,14 @@ impl<T: Real> CpiCapFloorTermVolSurface<T> {
                 let mut annual_strikes = Vec::with_capacity(s.quotes.len());
                 let mut vols = Vec::with_capacity(s.quotes.len());
                 let mut variances = Vec::with_capacity(s.quotes.len());
-                let mut forward_center = T::zero();
+                // Translate a normal smile around one unless doing so would
+                // lose resolution on a deeply deflated gross index.
+                let net_normal = vol_type == CpiVolType::Bachelier
+                    && s.quotes[0].annual_strike.ln_1p() * strike_years >= -std::f64::consts::LN_2;
+                let forward_center =
+                    vol_type.smile_coordinate(s.forward_ratio)? - f64::from(net_normal);
 
-                for (idx, q) in s.quotes.iter().enumerate() {
+                for q in &s.quotes {
                     if !q.annual_strike.is_finite()
                         || q.annual_strike <= -1.0
                         || !q.volatility.all_lanes_finite()
@@ -789,14 +773,16 @@ impl<T: Real> CpiCapFloorTermVolSurface<T> {
                     {
                         return Err(CpiVolSurfaceError::InvalidInput);
                     }
-                    let k_gross = (q.annual_strike.ln_1p() * strike_years).exp();
-                    let (u, c) =
-                        vol_type.strike_coord_and_forward_center(s.forward_ratio, k_gross)?;
-                    if idx == 0 {
-                        forward_center = c;
-                    }
-                    let w = q.volatility * q.volatility * expiry;
-                    if !w.all_lanes_finite() || w.val() < 0.0 {
+                    let u = vol_type
+                        .strike_coordinate(q.annual_strike.ln_1p() * strike_years, net_normal)?;
+                    let w = T::sum_products(&[(
+                        ql_ad::ScaledJetCoeff::from_f64(expiry),
+                        [q.volatility, q.volatility],
+                    )]);
+                    if !w.all_lanes_finite()
+                        || w.val() < 0.0
+                        || (w.val() == 0. && q.volatility.val() > 0.)
+                    {
                         return Err(CpiVolSurfaceError::InvalidInput);
                     }
                     u_nodes.push(u);
@@ -805,15 +791,8 @@ impl<T: Real> CpiCapFloorTermVolSurface<T> {
                     variances.push(w);
                 }
 
-                if u_nodes.windows(2).any(|w| w[1] <= w[0]) {
-                    return Err(CpiVolSurfaceError::InvalidInput);
-                }
-
-                let interp = VarianceSmileInterp::build(
-                    u_nodes.clone(),
-                    variances,
-                    config.smile_interpolation,
-                )?;
+                let interp =
+                    VarianceSmileInterp::build(u_nodes, variances, config.smile_interpolation)?;
 
                 compiled.push(CompiledCpiVolSlice {
                     maturity_date: s.maturity_date,
@@ -821,63 +800,18 @@ impl<T: Real> CpiCapFloorTermVolSurface<T> {
                     strike_years,
                     forward_ratio: s.forward_ratio,
                     forward_center,
-                    u_nodes,
+                    net_normal,
                     annual_strikes,
                     vols,
                     interp,
                 });
             }
 
-            // Enforce calendar non-decreasing total variance across every adjacent pair of slices
-            // at all quoted moneyness coordinates and a dense interior grid.
-            for pair in compiled.windows(2) {
-                let (prev, curr) = (&pair[0], &pair[1]);
-                let prev_ms = prev.moneyness_nodes_primal();
-                let curr_ms = curr.moneyness_nodes_primal();
-
-                let (lo_m, hi_m) = if config.flat_extrapolate_strike {
-                    (
-                        prev_ms[0].min(curr_ms[0]),
-                        (*prev_ms.last().unwrap()).max(*curr_ms.last().unwrap()),
-                    )
-                } else {
-                    (
-                        prev_ms[0].max(curr_ms[0]),
-                        (*prev_ms.last().unwrap()).min(*curr_ms.last().unwrap()),
-                    )
-                };
-
-                let mut test_ms = Vec::with_capacity(prev_ms.len() + curr_ms.len() + 65);
-                for &m in prev_ms.iter().chain(&curr_ms) {
-                    if config.flat_extrapolate_strike || (m >= lo_m - 1e-14 && m <= hi_m + 1e-14) {
-                        test_ms.push(m);
-                    }
-                }
-                if lo_m <= hi_m {
-                    for k in 0..=64 {
-                        let frac = f64::from(k) / 64.0;
-                        test_ms.push(lo_m + (hi_m - lo_m) * frac);
-                    }
-                }
-
-                for m in test_ms {
-                    let mt = T::from_f64(m);
-                    let w_prev = prev
-                        .eval_variance_at_moneyness(mt, config.flat_extrapolate_strike)?
-                        .val();
-                    let w_curr = curr
-                        .eval_variance_at_moneyness(mt, config.flat_extrapolate_strike)?
-                        .val();
-                    let tol = 128.0 * f64::EPSILON * (1.0 + w_prev.max(w_curr));
-                    if w_curr + tol < w_prev {
-                        return Err(CpiVolSurfaceError::CalendarArbitrage {
-                            earlier_maturity: prev.maturity_date,
-                            later_maturity: curr.maturity_date,
-                            moneyness: m,
-                        });
-                    }
-                }
-            }
+            TapeScope::probe(|| {
+                compiled.windows(2).try_for_each(|pair| {
+                    pair[0].check_calendar(&pair[1], config.flat_extrapolate_strike)
+                })
+            })?;
 
             Ok(Self {
                 basis,
@@ -891,6 +825,7 @@ impl<T: Real> CpiCapFloorTermVolSurface<T> {
     /// Construct directly from a rectangular or ragged list of quoted
     /// `(maturity_date, payment_date, annual_strike, vol)` points, projecting
     /// slice forward CPI ratios from `zero_curve` (+ optional `seasonality`).
+    /// The spot base must be known from the vintage or historical curve anchor.
     pub fn from_quoted_grid(
         basis: CpiVolBasis,
         vol_type: CpiVolType,
@@ -904,11 +839,7 @@ impl<T: Real> CpiCapFloorTermVolSurface<T> {
             if quotes.is_empty() || zero_curve.terms().reference_date != basis.reference_date {
                 return Err(CpiVolSurfaceError::InvalidInput);
             }
-            let start_obs =
-                CpiObservation::resolve(basis.start_date, basis.lag_months, basis.interpolation)?;
-            let base_cpi = start_obs.level(&basis.index, basis.reference_date, history, |m| {
-                project_cpi_month_with_seasonality(zero_curve, seasonality, m)
-            })?;
+            let base_cpi = basis.known_base(history, zero_curve)?;
 
             let mut sorted = quotes.to_vec();
             sorted.sort_by(|a, b| {
@@ -949,8 +880,7 @@ impl<T: Real> CpiCapFloorTermVolSurface<T> {
     }
 
     /// Strip implied volatilities from [`CpiPremiumSurface`] across the supplied
-    /// rectangular or ragged `(maturity_date, strikes)` pillar specification using
-    /// safeguarded Brent + [`ql_ad::try_ift_lift_1d`].
+    /// rectangular or ragged `(maturity_date, strikes)` pillar specification.
     pub fn from_premium_surface<S: AsRef<[f64]>>(
         surface: &CpiPremiumSurface<T>,
         pillars: &[(Date, S)],
@@ -1002,18 +932,20 @@ impl<T: Real> CpiCapFloorTermVolSurface<T> {
                     if !k.is_finite() || k <= -1.0 {
                         return Err(CpiVolSurfaceError::InvalidInput);
                     }
-                    let unit = surface.unit_premiums(term, T::from_f64(k))?;
-                    let k_gross = T::from_f64((k.ln_1p() * strike_years).exp());
-                    let is_cap = term.forward_ratio.val() <= k_gross.val();
-                    let prem = if is_cap { unit.cap } else { unit.floor };
-                    let undisc = prem / term.payment_discount;
-                    let iv = vol_type.implied_vol_ift(
+                    let (unit, is_cap) = surface.unit_premiums_and_side(term, T::from_f64(k))?;
+                    let (k_gross, gap) = crate::cpi_premium_surface::strike_terms(
+                        term.forward_ratio,
+                        k.ln_1p() * strike_years,
+                    );
+                    let iv = vol_type.implied_vol_with_gap(
                         term.maturity,
                         k,
                         term.forward_ratio,
                         k_gross,
+                        gap,
                         expiry,
-                        undisc,
+                        if is_cap { unit.cap } else { unit.floor },
+                        term.payment_discount,
                         is_cap,
                     )?;
                     vol_quotes.push(CpiVolQuote {
@@ -1046,19 +978,38 @@ impl<T: Real> CpiCapFloorTermVolSurface<T> {
     pub fn maturity_dates(&self) -> Vec<Date> {
         self.slices.iter().map(|s| s.maturity_date).collect()
     }
-    pub fn slice_forward_ratio(&self, maturity: Date) -> Option<T> {
+    fn slice(&self, maturity: Date) -> Option<&CompiledCpiVolSlice<T>> {
         let idx = self
             .slices
             .binary_search_by_key(&maturity, |s| s.maturity_date)
             .ok()?;
-        Some(self.slices[idx].forward_ratio)
+        Some(&self.slices[idx])
+    }
+
+    // At a fixed quote coordinate, return the actual market volatility.
+    // Taking the square root of its variance loses right risk at zero.
+    fn quoted_volatility(&self, maturity: Date, f: T, k: T, gross: bool) -> Option<T> {
+        if k.has_nonzero_derivative_lanes() || !k.all_lanes_finite() || !f.all_lanes_finite() {
+            return None;
+        }
+        let s = self.slice(maturity)?;
+        let i = if gross {
+            s.quoted_gross_index(k.val())?
+        } else {
+            let i = s.annual_strikes.partition_point(|&x| x < k.val());
+            if *s.annual_strikes.get(i)? != k.val() {
+                return None;
+            }
+            i
+        };
+        s.forward_ratio.same_value_and_risk(&f).then_some(s.vols[i])
+    }
+
+    pub fn slice_forward_ratio(&self, maturity: Date) -> Option<T> {
+        Some(self.slice(maturity)?.forward_ratio)
     }
     pub fn slice_quotes(&self, maturity: Date) -> Option<Vec<(f64, T)>> {
-        let idx = self
-            .slices
-            .binary_search_by_key(&maturity, |s| s.maturity_date)
-            .ok()?;
-        let s = &self.slices[idx];
+        let s = self.slice(maturity)?;
         Some(
             s.annual_strikes
                 .iter()
@@ -1076,65 +1027,131 @@ impl<T: Real> CpiCapFloorTermVolSurface<T> {
         moneyness: T,
     ) -> Result<T, CpiVolSurfaceError> {
         TapeScope::rollback_on_err(|| {
-            if !expiry.is_finite() || expiry < 0.0 || !moneyness.all_lanes_finite() {
+            if !moneyness.all_lanes_finite() {
                 return Err(CpiVolSurfaceError::InvalidInput);
             }
-            if expiry == 0.0 {
-                return Ok(T::zero());
-            }
-            let first = &self.slices[0];
-            let last = self.slices.last().unwrap();
-            let flat_k = self.config.flat_extrapolate_strike;
-
-            if expiry < first.expiry - 1e-14 {
-                if !self.config.flat_extrapolate_time {
-                    return Err(CpiVolSurfaceError::OutsideDomain);
-                }
-                let w0 = first.eval_variance_at_moneyness(moneyness, flat_k)?;
-                return Ok(w0 * (expiry / first.expiry));
-            }
-            if expiry > last.expiry + 1e-14 {
-                if !self.config.flat_extrapolate_time {
-                    return Err(CpiVolSurfaceError::OutsideDomain);
-                }
-                let wn = last.eval_variance_at_moneyness(moneyness, flat_k)?;
-                return Ok(wn * (expiry / last.expiry));
-            }
-
-            if let Some(exact) = self
-                .slices
-                .iter()
-                .find(|s| (s.expiry - expiry).abs() <= 1e-14)
-            {
-                return exact.eval_variance_at_moneyness(moneyness, flat_k);
-            }
-
-            let idx = self
-                .slices
-                .partition_point(|s| s.expiry <= expiry)
-                .clamp(1, self.slices.len() - 1)
-                - 1;
-            let (sa, sb) = (&self.slices[idx], &self.slices[idx + 1]);
-            let wa = sa.eval_variance_at_moneyness(moneyness, flat_k)?;
-            let wb = sb.eval_variance_at_moneyness(moneyness, flat_k)?;
-            let tol = 128.0 * f64::EPSILON * (1.0 + wa.val().max(wb.val()));
-            if wb.val() + tol < wa.val() {
-                return Err(CpiVolSurfaceError::CalendarArbitrage {
-                    earlier_maturity: sa.maturity_date,
-                    later_maturity: sb.maturity_date,
-                    moneyness: moneyness.val(),
-                });
-            }
-            let lam = (expiry - sa.expiry) / (sb.expiry - sa.expiry);
-            let w = if lam > 0.5 {
-                wb + (wa - wb) * (1.0 - lam)
-            } else {
-                wa + (wb - wa) * lam
-            };
-            (w.all_lanes_finite() && w.val() >= 0.0)
-                .then_some(w)
-                .ok_or(CpiVolSurfaceError::InvalidInput)
+            self.interpolate_variance(expiry, moneyness.val(), |s, flat| {
+                s.eval_variance_at_moneyness(moneyness, flat)
+            })
         })
+    }
+
+    // Prices on a historical surface base use a translated absolute CPI
+    // strike and the reciprocal adjustment to the cash payoff.
+    #[allow(clippy::too_many_arguments)]
+    fn price_on_basis(
+        &self,
+        maturity: Date,
+        surface_forward: T,
+        strike: T,
+        log_strike: Option<T>,
+        gap: T,
+        base: T,
+        anchor: T,
+        is_cap: bool,
+    ) -> Result<(T, T), CpiVolSurfaceError> {
+        let same = base.same_value_and_risk(&anchor);
+        let convert = |x| if same { x } else { mul_ratio(x, base, anchor) };
+        let w = if same && log_strike.is_none() {
+            self.total_variance(maturity, surface_forward, strike)?
+        } else {
+            let expiry = if maturity <= self.basis.reference_date {
+                0.
+            } else {
+                ql_curves::curve_time(&self.basis.clock, self.basis.reference_date, maturity)
+            };
+            let mut k = log_strike.unwrap_or_else(|| strike.ln());
+            if !same {
+                k += log_ratio(base, anchor);
+            }
+            self.variance_at_log_strike(expiry, surface_forward, k)?
+        };
+        let unit = self.vol_type.unit_price_from_total_variance(
+            surface_forward,
+            convert(strike),
+            convert(gap),
+            w,
+            is_cap,
+        )?;
+        let value = if same {
+            unit
+        } else {
+            mul_ratio(unit, anchor, base)
+        };
+        Ok((value, w))
+    }
+
+    fn variance_at_log_strike(
+        &self,
+        expiry: f64,
+        forward: T,
+        log_k: T,
+    ) -> Result<T, CpiVolSurfaceError> {
+        let center = self.vol_type.smile_coordinate(forward)?;
+        let strike = self.vol_type.strike_coordinate(log_k, false)?;
+        self.interpolate_variance(expiry, strike.val() - center.val(), |s, flat| {
+            let (k, c) = if s.net_normal {
+                (log_k.exp_m1(), center - 1.)
+            } else {
+                (strike, center)
+            };
+            // Preserve exact cancellation on bounded one-point smiles.
+            let shift = if s.forward_ratio.same_value_and_risk(&forward) {
+                T::zero()
+            } else {
+                s.forward_center - c
+            };
+            s.interp.eval_shifted(k + shift, shift.val(), flat)
+        })
+    }
+
+    fn interpolate_variance(
+        &self,
+        expiry: f64,
+        moneyness: f64,
+        eval: impl Fn(&CompiledCpiVolSlice<T>, bool) -> Result<T, CpiVolSurfaceError>,
+    ) -> Result<T, CpiVolSurfaceError> {
+        if !expiry.is_finite() || expiry < 0. {
+            return Err(CpiVolSurfaceError::InvalidInput);
+        }
+        if expiry == 0.0 {
+            return Ok(T::zero());
+        }
+        let first = &self.slices[0];
+        let last = self.slices.last().unwrap();
+        let flat_k = self.config.flat_extrapolate_strike;
+
+        if expiry < first.expiry || expiry > last.expiry {
+            if !self.config.flat_extrapolate_time {
+                return Err(CpiVolSurfaceError::OutsideDomain);
+            }
+            let anchor = if expiry < first.expiry { first } else { last };
+            let v = eval(anchor, flat_k)?;
+            let scale = ql_ad::ScaledJetCoeff::from_f64(expiry) / anchor.expiry;
+            let w = T::sum_products(&[(scale, [v])]);
+            return w
+                .all_lanes_finite()
+                .then_some(w)
+                .ok_or(CpiVolSurfaceError::InvalidInput);
+        }
+
+        let idx = self.slices.partition_point(|s| s.expiry <= expiry) - 1;
+        if self.slices[idx].expiry == expiry {
+            return eval(&self.slices[idx], flat_k);
+        }
+        let (sa, sb) = (&self.slices[idx], &self.slices[idx + 1]);
+        let wa = eval(sa, flat_k)?;
+        let wb = eval(sb, flat_k)?;
+        sa.calendar_gap(sb, moneyness, wa.val(), wb.val())?;
+        let lam = (expiry - sa.expiry) / (sb.expiry - sa.expiry);
+        let w = if lam > 0.5 {
+            wb + (wa - wb) * (1.0 - lam)
+        } else {
+            wa + (wb - wa) * lam
+        };
+        (w.all_lanes_finite() && w.val() >= 0.0)
+            .then_some(w)
+            .ok_or(CpiVolSurfaceError::InvalidInput)
     }
 
     /// Total variance at `(maturity, forward_ratio, gross_strike)`.
@@ -1153,7 +1170,20 @@ impl<T: Real> CpiCapFloorTermVolSurface<T> {
                     .clock
                     .year_fraction(self.basis.reference_date, maturity, None, None);
             let m = self.vol_type.moneyness(forward_ratio, gross_strike)?;
-            self.total_variance_at_moneyness(expiry, m)
+            self.interpolate_variance(expiry, m.val(), |s, flat| {
+                if s.forward_ratio.val() != forward_ratio.val() {
+                    return s.eval_variance_at_moneyness(m, flat);
+                }
+                let mut z = if s.forward_ratio.same_value_and_risk(&forward_ratio) {
+                    self.vol_type.smile_coordinate(gross_strike)? - f64::from(s.net_normal)
+                } else {
+                    m + s.forward_center
+                };
+                if let Some(i) = s.quoted_gross_index(gross_strike.val()) {
+                    z = T::from_f64(s.interp.nodes().0[i]) + (z - z.val());
+                }
+                s.interp.eval_shifted(z, s.forward_center.val(), flat)
+            })
         })
     }
 
@@ -1175,18 +1205,25 @@ impl<T: Real> CpiCapFloorTermVolSurface<T> {
             if !expiry.is_finite() || expiry <= 0.0 {
                 return Err(CpiVolSurfaceError::InvalidInput);
             }
+            if let Some(v) = self.quoted_volatility(maturity, forward_ratio, gross_strike, true) {
+                return Ok(v);
+            }
             let w = self.total_variance(maturity, forward_ratio, gross_strike)?;
-            if w.val() == 0.0 && !w.has_nonzero_derivative_lanes() {
-                return Ok(T::zero());
-            }
-            if w.val() <= 0.0 {
-                return Err(CpiVolSurfaceError::InvalidInput);
-            }
-            let vol = (w / expiry).sqrt();
-            vol.all_lanes_finite()
-                .then_some(vol)
-                .ok_or(CpiVolSurfaceError::InvalidInput)
+            Self::annual_volatility(w, expiry)
         })
+    }
+
+    fn annual_volatility(w: T, expiry: f64) -> Result<T, CpiVolSurfaceError> {
+        if w.val() == 0. && !w.has_nonzero_derivative_lanes() {
+            return Ok(T::zero());
+        }
+        if w.val() <= 0. {
+            return Err(CpiVolSurfaceError::InvalidInput);
+        }
+        let vol = w.sqrt() / expiry.sqrt();
+        vol.all_lanes_finite()
+            .then_some(vol)
+            .ok_or(CpiVolSurfaceError::InvalidInput)
     }
 
     /// Implied volatility $\sigma(T, k)$ at annual inflation strike $k$.
@@ -1207,15 +1244,34 @@ impl<T: Real> CpiCapFloorTermVolSurface<T> {
             if !strike_years.is_finite() || strike_years <= 0.0 {
                 return Err(CpiVolSurfaceError::OutsideDomain);
             }
-            let k_gross = (annual_strike.ln_1p() * strike_years).exp();
-            self.volatility_for_gross_strike(maturity, forward_ratio, k_gross)
+            if maturity <= self.basis.reference_date {
+                return Err(CpiVolSurfaceError::OutsideDomain);
+            }
+            let expiry =
+                self.basis
+                    .clock
+                    .year_fraction(self.basis.reference_date, maturity, None, None);
+            if expiry <= 0. {
+                return Err(CpiVolSurfaceError::InvalidInput);
+            }
+            if let Some(v) = self.quoted_volatility(maturity, forward_ratio, annual_strike, false) {
+                return Ok(v);
+            }
+            let w = self.variance_at_log_strike(
+                expiry,
+                forward_ratio,
+                annual_strike.ln_1p() * strike_years,
+            )?;
+            Self::annual_volatility(w, expiry)
         })
     }
 }
 
 /// Pricing engine evaluating arbitrary-maturity/strike [`DatedCpiOption`]s and
 /// cumulative [`CappedFlooredCpiCoupon`]s / [`DatedCpiLeg`]s on a
-/// [`CpiCapFloorTermVolSurface`].
+/// [`CpiCapFloorTermVolSurface`]. A live option must observe the same
+/// weighted terminal CPI as the surface at its contractual maturity. A
+/// different known trade base or payment date remains supported.
 #[derive(Clone, Copy, Debug)]
 pub struct SurfaceCpiCapFloorEngine<'a, T: Real = f64> {
     surface: &'a CpiCapFloorTermVolSurface<T>,
@@ -1228,20 +1284,6 @@ impl<'a, T: Real> SurfaceCpiCapFloorEngine<'a, T> {
 
     pub fn surface(&self) -> &'a CpiCapFloorTermVolSurface<T> {
         self.surface
-    }
-
-    fn resolve_surface_start_cpi(
-        &self,
-        as_of: Date,
-        history: &MonthlyCpiHistory,
-        zero_curve: &MonthlyZeroCurve<T>,
-        seasonality: Option<&DatedMultiplicativeSeasonality>,
-    ) -> Result<T, CpiVolSurfaceError> {
-        let b = self.surface.basis();
-        let start_obs = CpiObservation::resolve(b.start_date, b.lag_months, b.interpolation)?;
-        start_obs.level(&b.index, as_of, history, |m| {
-            project_cpi_month_with_seasonality(zero_curve, seasonality, m)
-        })
     }
 
     /// Price a spot-base [`DatedCpiOption`] at arbitrary maturity and strike.
@@ -1273,7 +1315,8 @@ impl<'a, T: Real> SurfaceCpiCapFloorEngine<'a, T> {
                 });
             }
 
-            let base = option.known_base(as_of, history)?;
+            let start = option.base_projection(as_of, history)?;
+            let base = start.level;
             let log_strike = option.annual_strike().ln_1p() * option.years();
             let gross_strike = log_strike.exp();
             if !gross_strike.all_lanes_finite() || gross_strike.val() <= 0.0 {
@@ -1282,48 +1325,35 @@ impl<'a, T: Real> SurfaceCpiCapFloorEngine<'a, T> {
 
             let end_obs = option.observation();
             let is_fixed = observation_is_fixed(end_obs, option.index(), as_of, history)?;
-            let forward_cpi = if is_fixed {
-                end_obs.level(option.index(), as_of, history, |_| {
-                    Err(CpiVolSurfaceError::InvalidInput)
-                })?
-            } else {
-                end_obs.level(option.index(), as_of, history, |m| {
-                    project_cpi_month_with_seasonality(zero_curve, seasonality, m)
-                })?
-            };
-
+            if !is_fixed {
+                b.check_terminal(option.maturity(), end_obs)?;
+            }
+            let end = CpiProjection::observe(end_obs, option.index(), as_of, history, |m| {
+                zero_curve.projection_with_seasonality(m, seasonality)
+            })?;
+            let forward_cpi = end.level;
             let df = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?
                 .at(option.payment())?;
 
+            let diff = start
+                .growth_to(end)
+                .strike_gap(gross_strike, log_strike.exp_m1());
             let option_rate = if is_fixed {
-                let diff = forward_cpi / base - gross_strike;
                 (if option.is_cap() { diff } else { -diff }).max_val(T::zero())
             } else {
-                let surf_base =
-                    self.resolve_surface_start_cpi(as_of, history, zero_curve, seasonality)?;
-                let base_diff = base - surf_base;
-                let same_base = base_diff.val().abs() <= 32.0 * f64::EPSILON * surf_base.val()
-                    && !base_diff.has_nonzero_derivative_lanes();
-
-                let (f_surf, k_surf, diff_surf, scale) = if same_base {
-                    let f_ratio = forward_cpi / base;
-                    (f_ratio, gross_strike, f_ratio - gross_strike, T::one())
-                } else {
-                    let f_s = forward_cpi / surf_base;
-                    let k_s = gross_strike * (base / surf_base);
-                    (f_s, k_s, f_s - k_s, surf_base / base)
-                };
-
-                let mat = option.maturity();
-                let w = self.surface.total_variance(mat, f_surf, k_surf)?;
-                let unit_surf = self.surface.vol_type().unit_price_from_total_variance(
-                    f_surf,
-                    k_surf,
-                    diff_surf,
-                    w,
-                    option.is_cap(),
-                )?;
-                unit_surf * scale
+                let surf_base = b.known_base(history, zero_curve)?;
+                self.surface
+                    .price_on_basis(
+                        option.maturity(),
+                        forward_cpi / surf_base,
+                        gross_strike,
+                        Some(log_strike),
+                        diff,
+                        base,
+                        surf_base,
+                        option.is_cap(),
+                    )?
+                    .0
             };
 
             let cash = option.notional() * option_rate;
@@ -1366,17 +1396,7 @@ impl<'a, T: Real> SurfaceCpiCapFloorEngine<'a, T> {
             if as_of != b.reference_date || zero_curve.terms().reference_date != as_of {
                 return Err(CpiVolSurfaceError::IncompatibleTrade);
             }
-            let surf_base =
-                self.resolve_surface_start_cpi(as_of, history, zero_curve, seasonality)?;
-            let u = coupon.underlying();
-            let cpn_base =
-                self.resolve_coupon_known_base(u, as_of, history, zero_curve, seasonality)?;
-            let pricer = SurfaceCouponPricer {
-                surface: self.surface,
-                surf_base,
-                maturity: u.accrual_end(),
-                cpn_base,
-            };
+            let pricer = self.coupon_pricer(history, zero_curve, dates)(coupon)?;
             Ok(coupon.price(
                 &b.index,
                 as_of,
@@ -1415,30 +1435,19 @@ impl<'a, T: Real> SurfaceCpiCapFloorEngine<'a, T> {
             {
                 return Err(CpiVolSurfaceError::IncompatibleTrade);
             }
-            let surf_base =
-                self.resolve_surface_start_cpi(as_of, history, zero_curve, seasonality)?;
-            let mut contexts = Vec::with_capacity(leg.coupons().len());
-            for cpn in leg.coupons() {
-                let u = cpn.underlying();
-                let cpn_base =
-                    self.resolve_coupon_known_base(u, as_of, history, zero_curve, seasonality)?;
-                contexts.push((u.accrual_end(), cpn_base));
-            }
+            let pricer = self.coupon_pricer(history, zero_curve, dates);
+            let pricers = leg
+                .coupons()
+                .iter()
+                .map(pricer)
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(leg.price_each_with(
                 as_of,
                 history,
                 discount,
                 discount_clock,
                 dates,
-                |idx| {
-                    let (maturity, cpn_base) = contexts[idx];
-                    SurfaceCouponPricer {
-                        surface: self.surface,
-                        surf_base,
-                        maturity,
-                        cpn_base,
-                    }
-                },
+                |idx| pricers[idx],
                 |m| {
                     project_cpi_month_with_seasonality(zero_curve, seasonality, m)
                         .map_err(|_| DatedCpiCouponError::InvalidValue)
@@ -1468,30 +1477,19 @@ impl<'a, T: Real> SurfaceCpiCapFloorEngine<'a, T> {
             {
                 return Err(CpiVolSurfaceError::IncompatibleTrade);
             }
-            let surf_base =
-                self.resolve_surface_start_cpi(as_of, history, zero_curve, seasonality)?;
-            let mut contexts = Vec::with_capacity(leg.coupons().len());
-            for sc in leg.coupons() {
-                let u = sc.underlying().underlying();
-                let cpn_base =
-                    self.resolve_coupon_known_base(u, as_of, history, zero_curve, seasonality)?;
-                contexts.push((u.accrual_end(), cpn_base));
-            }
+            let mut pricer = self.coupon_pricer(history, zero_curve, dates);
+            let pricers = leg
+                .coupons()
+                .iter()
+                .map(|coupon| pricer(coupon.underlying()))
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(leg.price_each_with(
                 as_of,
                 history,
                 discount,
                 discount_clock,
                 dates,
-                |idx| {
-                    let (maturity, cpn_base) = contexts[idx];
-                    SurfaceCouponPricer {
-                        surface: self.surface,
-                        surf_base,
-                        maturity,
-                        cpn_base,
-                    }
-                },
+                |idx| pricers[idx],
                 |m| {
                     project_cpi_month_with_seasonality(zero_curve, seasonality, m)
                         .map_err(|_| DatedCpiCouponError::InvalidValue)
@@ -1500,35 +1498,58 @@ impl<'a, T: Real> SurfaceCpiCapFloorEngine<'a, T> {
         })
     }
 
-    fn resolve_coupon_known_base(
+    fn coupon_pricer(
         &self,
-        u: &crate::DatedCpiCoupon<T>,
-        as_of: Date,
         history: &MonthlyCpiHistory,
         zero_curve: &MonthlyZeroCurve<T>,
-        seasonality: Option<&DatedMultiplicativeSeasonality>,
-    ) -> Result<T, CpiVolSurfaceError> {
+        dates: SwapValuationDates,
+    ) -> impl FnMut(&CappedFlooredCpiCoupon<T>) -> Result<SurfaceCouponPricer<'a, T>, CpiVolSurfaceError>
+    {
         let b = self.surface.basis();
-        match (u.base(), u.start_observation()) {
-            (crate::CpiCouponBase::FixedBase(v), _) => Ok(v),
-            (_, Some(obs)) => {
-                if !observation_is_fixed(obs, &b.index, as_of, history)? {
-                    return Err(CpiVolSurfaceError::IncompatibleTrade);
-                }
-                obs.level(&b.index, as_of, history, |m| {
-                    project_cpi_month_with_seasonality(zero_curve, seasonality, m)
-                })
-            }
-            _ => Err(CpiVolSurfaceError::IncompatibleTrade),
+        let as_of = b.reference_date;
+        let index = &b.index;
+        let mut start = None;
+        move |coupon| {
+            let u = coupon.underlying();
+            // The coupon handles historical and skipped payments without an option model.
+            let bases = if u.entitled_at(dates)
+                && (coupon.is_capped() || coupon.is_floored())
+                && !observation_is_fixed(u.end_observation(), index, as_of, history)?
+            {
+                b.check_terminal(u.accrual_end(), u.end_observation())?;
+                let cpn_base = match (u.base(), u.start_observation()) {
+                    (crate::CpiCouponBase::FixedBase(v), _) => v,
+                    (_, Some(obs)) => obs.level(index, as_of, history, |_| {
+                        Err(CpiVolSurfaceError::IncompatibleTrade)
+                    })?,
+                    _ => return Err(CpiVolSurfaceError::IncompatibleTrade),
+                };
+                let surf_base = match start {
+                    Some(v) => v,
+                    None => {
+                        let v = b.known_base(history, zero_curve)?;
+                        start = Some(v);
+                        v
+                    }
+                };
+                Some((surf_base, cpn_base))
+            } else {
+                None
+            };
+            Ok(SurfaceCouponPricer {
+                surface: self.surface,
+                maturity: u.accrual_end(),
+                bases,
+            })
         }
     }
 }
 
+#[derive(Clone, Copy)]
 struct SurfaceCouponPricer<'a, T: Real> {
     surface: &'a CpiCapFloorTermVolSurface<T>,
-    surf_base: T,
     maturity: Date,
-    cpn_base: T,
+    bases: Option<(T, T)>,
 }
 
 impl<T: Real> CpiCouponPricer<T> for SurfaceCouponPricer<'_, T> {
@@ -1538,42 +1559,64 @@ impl<T: Real> CpiCouponPricer<T> for SurfaceCouponPricer<'_, T> {
         raw_forward_ratio: T,
         ratio_strike: T,
         is_call: bool,
+        vol_start_date: Option<Date>,
+        vol_end_date: Date,
+    ) -> Result<(T, T, T), DatedCpiCouponError> {
+        self.price_ratio_option_with_growth(
+            regime,
+            (raw_forward_ratio, raw_forward_ratio - 1.),
+            ratio_strike,
+            is_call,
+            vol_start_date,
+            vol_end_date,
+        )
+    }
+
+    fn price_ratio_option_with_growth(
+        &self,
+        regime: ForwardCpiLifecycleRegime,
+        growth: (T, T),
+        ratio_strike: T,
+        is_call: bool,
         _vol_start_date: Option<Date>,
         _vol_end_date: Date,
     ) -> Result<(T, T, T), DatedCpiCouponError> {
+        let (raw_forward_ratio, net) = growth;
+        let diff = CpiGrowth {
+            gross: raw_forward_ratio,
+            net,
+        }
+        .strike_gap(ratio_strike, ratio_strike - 1.);
         if regime == ForwardCpiLifecycleRegime::Historical {
-            let diff = raw_forward_ratio - ratio_strike;
             let opt = (if is_call { diff } else { -diff }).max_val(T::zero());
             return Ok((raw_forward_ratio, opt, T::zero()));
         }
         if regime == ForwardCpiLifecycleRegime::ForwardStarting {
             return Err(DatedCpiCouponError::InvalidTerms);
         }
-        let (maturity, cpn_base) = (self.maturity, self.cpn_base);
-        let base_diff = cpn_base - self.surf_base;
-        let same_base = base_diff.val().abs() <= 32.0 * f64::EPSILON * self.surf_base.val()
-            && !base_diff.has_nonzero_derivative_lanes();
-        let (f_surf, k_surf, diff_surf, scale) = if same_base {
-            (
-                raw_forward_ratio,
-                ratio_strike,
-                raw_forward_ratio - ratio_strike,
-                T::one(),
-            )
+        let (surf_base, cpn_base) = self.bases.ok_or(DatedCpiCouponError::InvalidTerms)?;
+        let forward = if cpn_base.same_value_and_risk(&surf_base) {
+            raw_forward_ratio
+        } else if net.val().abs() <= 0.5 {
+            // Recover the terminal CPI before changing the denominator.
+            // Two rounded ratios can move a narrow smile by a full tick.
+            net.mul_add(cpn_base, cpn_base) / surf_base
         } else {
-            let f_s = raw_forward_ratio * (cpn_base / self.surf_base);
-            let k_s = ratio_strike * (cpn_base / self.surf_base);
-            (f_s, k_s, f_s - k_s, self.surf_base / cpn_base)
+            mul_ratio(raw_forward_ratio, cpn_base, surf_base)
         };
-        let w = self
+        let (unit, w) = self
             .surface
-            .total_variance(maturity, f_surf, k_surf)
+            .price_on_basis(
+                self.maturity,
+                forward,
+                ratio_strike,
+                None,
+                diff,
+                cpn_base,
+                surf_base,
+                is_call,
+            )
             .map_err(|_| DatedCpiCouponError::InvalidValue)?;
-        let unit = self
-            .surface
-            .vol_type()
-            .unit_price_from_total_variance(f_surf, k_surf, diff_surf, w, is_call)
-            .map_err(|_| DatedCpiCouponError::InvalidValue)?;
-        Ok((raw_forward_ratio, unit * scale, w))
+        Ok((raw_forward_ratio, unit, w))
     }
 }

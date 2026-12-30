@@ -21,7 +21,6 @@ ql-scripting.workspace = true
 ql-xva.workspace = true
 ql-portfolio.workspace = true
 libm.workspace = true
-
 ql-credit.workspace = true
 ql-inflation.workspace = true
 ql-fx.workspace = true
@@ -38,10 +37,12 @@ name = "quant_benchmarks"
 harness = false
 
 [lib]
+bench = false
 test = false
 doctest = false
 
 [[bin]]
 name = "ql-benches"
 path = "src/main.rs"
+bench = false
 test = false

@@ -1,16 +1,16 @@
 use crate::contract::{DefaultResolutionPolicy, DilutionTerms, MandatoryConversionTerms};
 use crate::diagnostics::{
-    ActionTraceSummary, BoundaryDiagnostics, CapabilityReport, CapabilityStatus, ConvergenceReport,
-    DiagnosticsRequest, ModelDiagnostics, ProbabilityDiagnostics,
+    BoundaryDiagnostics, CapabilityReport, CapabilityStatus, ConvergenceReport, DiagnosticsRequest,
+    ModelDiagnostics, ProbabilityDiagnostics,
 };
 use crate::errors::CbPricingError;
-use crate::events::EventKind;
+use crate::events::{EventKind, StoppingAction};
+use crate::lsmc::default_and_survival;
 use crate::market::{ConvertibleMarketSnapshot, JdcevParams};
 use crate::resolve::{
-    ResolvedConvertibleBond, adjusted_equity_terms, call_cash_component, conversion_terms_at,
-    default_settlement, diluted_conversion_ratio, effective_call_ceiling_with_notice,
-    effective_put_floor_with_notice, exercise_priority, exercise_winner, put_cash_component,
-    put_notice_days_on, trigger_event_probability_for_event, trigger_is_active,
+    ExerciseNode, ResolvedConvertibleBond, adjusted_equity_terms, conversion_terms_at,
+    default_settlement, diluted_conversion_ratio, effective_put_floor_with_notice,
+    trigger_event_probability_for_event, trigger_is_active,
 };
 use crate::state::{FutureTriggerMode, TriggerStateSpace};
 use serde::{Deserialize, Serialize};
@@ -59,15 +59,39 @@ pub trait DeterministicTreeStrategy {
     /// One-step `(up_factor, down_factor, up_probability)` consistent with
     /// [`Self::node_spot_with_rate`].
     fn step_parameters(&self, rate: f64, sigma: f64, dt: f64) -> (f64, f64, f64) {
-        if sigma <= 1e-12 || dt <= 0.0 {
-            let growth = (rate * dt.max(0.0)).exp();
-            return (growth, growth, 0.5);
-        }
-        let down = self.node_spot_with_rate(1.0, rate, sigma, dt, 1, 0);
-        let up = self.node_spot_with_rate(1.0, rate, sigma, dt, 1, 1);
-        let p = (((rate * dt).exp() - down) / (up - down)).clamp(0.0, 1.0);
-        (up, down, p)
+        binomial_step(self, rate, sigma, dt)
     }
+}
+
+fn binomial_step(
+    strategy: &(impl DeterministicTreeStrategy + ?Sized),
+    rate: f64,
+    sigma: f64,
+    dt: f64,
+) -> (f64, f64, f64) {
+    if sigma <= 1e-12 || dt <= 0.0 {
+        let growth = (rate * dt.max(0.0)).exp();
+        return (growth, growth, 0.5);
+    }
+    let down = strategy.node_spot_with_rate(1.0, rate, sigma, dt, 1, 0);
+    let up = strategy.node_spot_with_rate(1.0, rate, sigma, dt, 1, 1);
+    let p = (((rate * dt).exp() - down) / (up - down)).clamp(0.0, 1.0);
+    (up, down, p)
+}
+
+// Tian's two multipliers have product (forward * v)^2. Rationalizing
+// the smaller root and the up probability avoids subtracting near-equals.
+fn tian_step(rate: f64, sigma: f64, dt: f64) -> (f64, f64, f64) {
+    let forward = (rate * dt).exp();
+    let variance = sigma * sigma * dt;
+    let v = variance.exp();
+    let excess = variance.exp_m1();
+    let disc = (excess * (v + 3.0)).sqrt();
+    let sum = v + 1.0 + disc;
+    let up = 0.5 * forward * v * sum;
+    let down = forward * (2.0 * v / sum);
+    let p = 4.0 / sum / v / (v + 3.0) / (1.0 + (excess / (v + 3.0)).sqrt());
+    (up, down, p)
 }
 
 impl DeterministicTreeStrategy for TfTreeStrategy {
@@ -81,9 +105,21 @@ impl DeterministicTreeStrategy for TfTreeStrategy {
         }
     }
 
+    fn step_parameters(&self, rate: f64, sigma: f64, dt: f64) -> (f64, f64, f64) {
+        if *self == Self::Tian && sigma > 1e-12 && dt > 0.0 {
+            tian_step(rate, sigma, dt)
+        } else {
+            binomial_step(self, rate, sigma, dt)
+        }
+    }
+
     fn transition_probability(&self, rate: f64, sigma: f64, dt: f64) -> f64 {
         if sigma <= 1e-12 || dt <= 0.0 {
             return 0.5;
+        }
+        if *self == Self::Tian {
+            let (up, down, p) = tian_step(0.0, sigma, dt);
+            return (p + (rate * dt).exp_m1() / (up - down)).clamp(0.0, 1.0);
         }
         let down = self.node_spot(1.0, sigma, dt, 1, 0);
         let up = self.node_spot(1.0, sigma, dt, 1, 1);
@@ -103,7 +139,7 @@ impl DeterministicTreeStrategy for TfTreeStrategy {
         step: usize,
         up: usize,
     ) -> f64 {
-        let adjusted = spot.max(1e-12);
+        let adjusted = spot.max(f64::MIN_POSITIVE);
         if step == 0 {
             return adjusted;
         }
@@ -128,12 +164,7 @@ impl DeterministicTreeStrategy for TfTreeStrategy {
             }
             Self::JarrowRudd => jarrow_rudd_node_spot(adjusted, rate, sigma, time, step, up),
             Self::Tian => {
-                // Tian (1993): exact 1st/2nd/3rd moment matching with asymmetric u, d.
-                let m = (rate * dt).exp();
-                let v = (sigma * sigma * dt).exp();
-                let disc = ((v - 1.0) * (v + 3.0)).max(0.0).sqrt();
-                let up_tian = 0.5 * m * v * (v + 1.0 + disc);
-                let down_tian = 0.5 * m * v * (v + 1.0 - disc);
+                let (up_tian, down_tian, _) = tian_step(rate, sigma, dt);
                 let down_count = step.saturating_sub(up) as f64;
                 adjusted * (up as f64 * up_tian.ln() + down_count * down_tian.ln()).exp()
             }
@@ -200,28 +231,39 @@ pub struct TfLatticeResult {
     pub diagnostics: ModelDiagnostics,
 }
 
+struct LatticeInputs {
+    maturity: f64,
+    base_sigma: f64,
+    has_notice_period: bool,
+    has_clean_exercise: bool,
+}
+
+pub(crate) fn strict_dividend_conflict(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    policy: DiscreteDividendPolicy,
+) -> bool {
+    policy == DiscreteDividendPolicy::StrictReject
+        && (!market.dividends.is_empty()
+            || contract
+                .event_book
+                .events
+                .iter()
+                .any(|e| e.kind == EventKind::Dividend))
+}
+
 fn validate_lattice_inputs(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
     config: &TfLatticeConfig,
     request: &DiagnosticsRequest,
-) -> Result<(bool, bool), CbPricingError> {
+) -> Result<LatticeInputs, CbPricingError> {
     crate::pide::require_immediate_conversion(contract)?;
     market.validate_for_pricing()?;
     if let Some(terms) = config.mandatory_terms.as_ref() {
         terms.validate()?;
     }
-    if market.valuation_date != contract.valuation_date
-        || market.venue != contract.spec.spec.venue
-        || market.currency != contract.spec.spec.currency
-    {
-        return Err(CbPricingError::InvalidRequest(
-            "market identity must match the resolved contract".into(),
-        ));
-    }
-    if let Some(terms) = market.cross_currency {
-        terms.validate().map_err(CbPricingError::Market)?;
-    }
+    contract.validate_market_identity(market)?;
     if !request.convergence_tolerance.is_finite() || request.convergence_tolerance < 0.0 {
         return Err(CbPricingError::InvalidRequest(
             "convergence tolerance must be finite and non-negative".into(),
@@ -267,35 +309,12 @@ fn validate_lattice_inputs(
             }
         )
     });
-    let has_notice_period = contract
-        .spec
-        .spec
-        .issuer_calls
-        .iter()
-        .any(|call| call.notice_days > 0);
-    let has_put_notice_period = contract
-        .spec
-        .spec
-        .holder_puts
-        .iter()
-        .any(|put| put.notice_days > 0);
-    if !config.enable_extended_clauses && (has_notice_period || has_put_notice_period) {
+    let has_notice_period = crate::conformance::has_notice_period(contract);
+    if !config.enable_extended_clauses && has_notice_period {
         return Err(CbPricingError::UnsupportedClause(
             "call/put notice period requires delayed exercise backend".into(),
         ));
     }
-    let has_clean_exercise = contract
-        .spec
-        .spec
-        .issuer_calls
-        .iter()
-        .any(|call| call.clean_price)
-        || contract
-            .spec
-            .spec
-            .holder_puts
-            .iter()
-            .any(|put| put.clean_price);
     if has_future_trigger {
         crate::resolve::validate_clause_owners(contract)?;
         match config.future_trigger_mode {
@@ -337,10 +356,29 @@ fn validate_lattice_inputs(
             | FutureTriggerMode::ImpliedBarrierApproximation => {}
         }
     }
-    Ok((
-        has_notice_period || has_put_notice_period,
-        has_clean_exercise,
-    ))
+    let maturity = contract.pricing_horizon();
+    if !maturity.is_finite() || (maturity <= 0. && !contract.closed_lifecycle()) {
+        return Err(CbPricingError::Solver("non-positive maturity".into()));
+    }
+    let base_sigma = market
+        .equity_surface
+        .ok_or_else(|| {
+            CbPricingError::Market(crate::errors::CbMarketError::MissingMarketInput(
+                "equity volatility".into(),
+            ))
+        })?
+        .flat_volatility;
+    if strict_dividend_conflict(contract, market, config.dividend_policy) {
+        return Err(CbPricingError::UnsupportedClause(
+            "discrete dividends rejected by strict lattice policy".into(),
+        ));
+    }
+    Ok(LatticeInputs {
+        maturity,
+        base_sigma,
+        has_notice_period,
+        has_clean_exercise: crate::conformance::has_clean_exercise_quote(contract),
+    })
 }
 
 fn lattice_carry_rate(
@@ -362,6 +400,26 @@ fn lattice_carry_rate(
         .cross_currency
         .map_or(0.0, |fx| fx.effective_carry_adjustment(rf, base_sigma));
     Ok(rf - borrow - fx_carry)
+}
+
+// Moments of the gross stock move minus one, relative to the next grid center.
+fn centered_moments(carry: f64, sigma: f64, dt: f64, center: f64) -> (f64, f64) {
+    let mean = (carry * dt - center).exp_m1();
+    let forward = 1.0 + mean;
+    let second = forward * forward * (sigma * sigma * dt).exp_m1() + mean * mean;
+    (mean, second)
+}
+
+pub(crate) fn trinomial_edge_weights<T: ql_ad::Real>(
+    mean: T,
+    second: T,
+    up: f64,
+    down: f64,
+) -> (T, T) {
+    (
+        (second - mean * up) / (down * (down - up)),
+        (second - mean * down) / (up * (up - down)),
+    )
 }
 
 struct LatticeGeometry {
@@ -466,11 +524,12 @@ impl LatticeGeometry {
         } else if self.sigma <= 1e-8 {
             self.spot * self.centers[step].exp()
         } else {
+            let elapsed = self.times[step] - self.times[0];
             match self.strategy {
                 TfTreeStrategy::JarrowRudd | TfTreeStrategy::Tian => self.strategy.node_spot(
                     self.spot * self.centers[step].exp(),
                     self.sigma,
-                    self.times[step],
+                    elapsed,
                     step,
                     node,
                 ),
@@ -478,15 +537,14 @@ impl LatticeGeometry {
                     self.spot,
                     self.avg_carry,
                     self.sigma,
-                    self.times[step],
+                    elapsed,
                     step,
                     node,
                 ),
                 TfTreeStrategy::TsiveriotisFernandesBinomial
-                | TfTreeStrategy::CoxRossRubinstein => {
-                    self.strategy
-                        .node_spot(self.spot, self.sigma, self.times[step], step, node)
-                }
+                | TfTreeStrategy::CoxRossRubinstein => self
+                    .strategy
+                    .node_spot(self.spot, self.sigma, elapsed, step, node),
             }
         }
     }
@@ -502,8 +560,7 @@ impl LatticeGeometry {
         if let Some(h) = self.spacing {
             // Match E[S'/S] and E[(S'/S)^2] on the same spatial grid at every event step.
             let center = self.centers[step + 1] - self.centers[step];
-            let mean = (carry * dt - center).exp_m1();
-            let second = ((2.0 * carry + sigma * sigma) * dt - 2.0 * center).exp_m1() - 2.0 * mean;
+            let (mean, second) = centered_moments(carry, sigma, dt, center);
             let width = self.widths.get(step).copied().unwrap_or(step);
             let next_width = self.widths.get(step + 1).copied().unwrap_or(step + 1);
             let center_node = node + next_width - width;
@@ -511,8 +568,7 @@ impl LatticeGeometry {
             for k in 1..=max_k {
                 let up = (k as f64 * h).exp_m1();
                 let down = (-(k as f64) * h).exp_m1();
-                let pu = (second - down * mean) / (up * (up - down));
-                let pd = (second - up * mean) / (down * (down - up));
+                let (pd, pu) = trinomial_edge_weights(mean, second, up, down);
                 if pu >= 0.0 && pd >= 0.0 && pu + pd <= 1.0 {
                     return Ok([
                         (center_node - k, pd),
@@ -566,48 +622,45 @@ pub fn price_tf_lattice(
     config: &TfLatticeConfig,
     request: &DiagnosticsRequest,
 ) -> Result<TfLatticeResult, CbPricingError> {
-    let (has_notice_period, has_clean_exercise) =
-        validate_lattice_inputs(contract, market, config, request)?;
-    // The event grid includes redemption and other terminal events.  Using
-    // the last coupon date as the horizon silently dropped post-coupon
-    // maturity cashflows for amortizing/irregular schedules.
-    let maturity = contract
-        .event_grid
-        .times
-        .last()
-        .copied()
-        .or_else(|| contract.payment_times.last().copied())
-        .unwrap_or_else(|| {
-            (contract.spec.spec.maturity_date - contract.valuation_date) as f64 / 365.0
+    price_tf_lattice_from(contract, market, config, request, 0.)
+}
+
+/// Keep dated knots on the contract clock, but start the conditional
+/// rollback at the actual exposure time within the valuation day.
+pub(crate) fn price_tf_lattice_from(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &TfLatticeConfig,
+    request: &DiagnosticsRequest,
+    start_time: f64,
+) -> Result<TfLatticeResult, CbPricingError> {
+    let LatticeInputs {
+        maturity,
+        base_sigma,
+        has_notice_period,
+        has_clean_exercise,
+    } = validate_lattice_inputs(contract, market, config, request)?;
+    if contract.closed_lifecycle() {
+        let mut diagnostics = ModelDiagnostics::settled(contract);
+        diagnostics.convergence.tolerance = request.convergence_tolerance;
+        return Ok(TfLatticeResult {
+            total_price: 0.,
+            bond_floor: 0.,
+            equity_value: 0.,
+            conversion_probability: 0.,
+            issuer_call_probability: 0.,
+            holder_put_probability: 0.,
+            grid_times: vec![0.],
+            node_counts: if request.include_lattice_summary {
+                vec![1]
+            } else {
+                Vec::new()
+            },
+            diagnostics,
         });
-    if maturity <= 0.0 || !maturity.is_finite() {
-        return Err(CbPricingError::Solver("non-positive maturity".into()));
     }
-    let base_sigma = market
-        .equity_surface
-        .as_ref()
-        .map(|surface| surface.flat_volatility)
-        .ok_or_else(|| {
-            CbPricingError::Market(crate::errors::CbMarketError::MissingMarketInput(
-                "equity volatility".into(),
-            ))
-        })?;
-    if !market.spot.is_finite() || market.spot <= 0.0 || !base_sigma.is_finite() || base_sigma < 0.0
-    {
-        return Err(CbPricingError::Market(
-            crate::errors::CbMarketError::InvalidMarketInput(
-                "spot and equity volatility must be finite and in domain".into(),
-            ),
-        ));
-    }
-    let (effective_spot, flat_sigma) = if market.cross_currency.is_some() {
-        (
-            market.effective_spot(),
-            market.effective_volatility(base_sigma),
-        )
-    } else {
-        (market.spot, base_sigma)
-    };
+    let effective_spot = market.effective_spot();
+    let flat_sigma = market.effective_volatility(base_sigma);
     let use_smile = config.use_volatility_smile && market.equity_smile.is_some();
     let node_base_sigma = |spot_val: f64| -> f64 {
         if use_smile {
@@ -633,6 +686,7 @@ pub fn price_tf_lattice(
         contract,
         market,
         config,
+        start_time,
         maturity,
         sigma,
         effective_spot,
@@ -652,7 +706,7 @@ pub fn price_tf_lattice(
                     .map(|j| geometry.spot(k, j))
                     .collect()
             },
-            |k, j, carry, local_sigma| geometry.row(k, j, carry, local_sigma).map(|r| r.to_vec()),
+            |k, j, carry, local_sigma, _, _| geometry.row(k, j, carry, local_sigma),
         );
     }
     let steps = times.len() - 1;
@@ -682,17 +736,9 @@ pub fn price_tf_lattice(
     // These terminal quantities do not depend on the node.  Compute them once
     // rather than rescanning the event ledger for every terminal node.
     let terminal_date = contract.event_grid.dates.last().copied();
-    let terminal_cash = crate::resolve::terminal_cash(contract, terminal_date);
-    let explicit_mandatory_conversion = terminal_date.is_some_and(|date| {
-        contract
-            .events_on(date)
-            .iter()
-            .any(|event| matches!(event.kind, EventKind::MandatoryConversion))
-    });
-    let mandatory_conversion = explicit_mandatory_conversion || config.mandatory_terms.is_some();
+    let redemption = crate::resolve::terminal_redemption(contract, terminal_date);
     let conversion_allowed = terminal_date
-        .is_some_and(|date| contract.conversion_is_available(date))
-        || mandatory_conversion;
+        .is_some_and(|date| contract.elective_conversion_on(date, config.mandatory_terms));
     let terms_before = terminal_date.map(|date| conversion_terms_at(contract, Some(date), false));
     let terms_after = terminal_date.map(|date| conversion_terms_at(contract, Some(date), true));
     let terminal_events = terminal_date
@@ -703,7 +749,11 @@ pub fn price_tf_lattice(
         terms_before.unwrap_or((contract.state.conversion_price, initial_ratio));
     let (current_conversion_price_after, ratio_after) =
         terms_after.unwrap_or((contract.state.conversion_price, initial_ratio));
-    let has_terminal_exercise_event = terminal_events.iter().any(|event| event.kind.is_exercise());
+    let terminal_rollback = contract.rollback_events(terminal_events);
+    let (extra, accrued) = terminal_date
+        .map(|date| contract.conversion_adjustments(date, start_time))
+        .transpose()?
+        .unwrap_or_default();
     let diluted = |ratio: f64| diluted_conversion_ratio(ratio, config.dilution.as_ref());
     let terminal_rf = market.instantaneous_rate((maturity - 1.0 / 365.0).max(0.0), maturity);
     let terminal_borrow = if let Some(terms) = market.cross_currency {
@@ -713,10 +763,11 @@ pub fn price_tf_lattice(
         market.borrow_rate(maturity).unwrap_or(0.0)
     };
     let terminal_hazard = market.hazard_rate(maturity).max(0.0);
-    let terminal_carry = terminal_rf - terminal_borrow;
     for j in 0..terminal_nodes {
         let spot = geometry.spot(steps, j);
-        let spot = (spot - dividend_pv[steps]).max(1e-12);
+        let mut stop =
+            |action, mass| record_stop(&mut stopping, geometry.offset(steps) + j, action, mass);
+        let spot = (spot - dividend_pv[steps]).max(f64::MIN_POSITIVE);
         let base_s = node_base_sigma(spot);
         let local_sigma = config
             .jdcev
@@ -725,7 +776,7 @@ pub fn price_tf_lattice(
             params.local_hazard(spot, terminal_hazard)
         });
         let conversion = if conversion_allowed {
-            diluted(ratio_after) * spot
+            diluted(ratio_after + extra) * spot + accrued
         } else {
             f64::NEG_INFINITY
         };
@@ -735,152 +786,61 @@ pub fn price_tf_lattice(
         {
             values[j] = default_settlement(contract, event.date, event.cash_amount);
             bonds[j] = values[j];
-            record_stop(&mut stopping, geometry.offset(steps) + j, 3, 1.0);
+            stop(StoppingAction::Default, 1.0);
             continue;
         }
-        let mut value = terminal_cash - terminal_common;
-        let mut bond = terminal_cash - terminal_common;
+        let mut value = redemption;
+        let mut bond = redemption;
         if let Some(terms) = config.mandatory_terms.as_ref() {
-            value = terms.mandatory_payoff(
-                contract.state.outstanding_principal,
+            value = contract.mandatory_conversion_value(
+                terminal_date,
                 ratio_after,
                 spot,
+                Some(terms),
                 config.dilution.as_ref(),
             );
             bond = 0.0;
-            record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
+            stop(StoppingAction::Conversion, 1.0);
         } else if let Some(date) = terminal_date {
-            let winner = if has_terminal_exercise_event {
-                exercise_winner(
-                    contract,
-                    date,
-                    spot,
-                    current_conversion_price_after,
-                    config.future_trigger_mode,
-                )
-            } else {
-                None
-            };
-            for event in terminal_events {
-                if event.kind.is_exercise() && exercise_priority(&event.kind) != winner {
-                    continue;
-                }
+            for event in terminal_rollback.clone() {
                 match &event.kind {
                     EventKind::Coupon | EventKind::Redemption => {}
                     EventKind::Dividend => {
                         if conversion_allowed {
-                            let transformed =
-                                diluted(ratio_after) * (spot - event.cash_amount).max(0.0);
+                            let transformed = diluted(ratio_after + extra)
+                                * (spot - event.cash_amount).max(0.0)
+                                + accrued;
                             if transformed > value {
                                 value = transformed;
-                                bond = 0.0;
-                                record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
+                                bond = accrued;
+                                stop(StoppingAction::Conversion, 1.0);
                             }
                         }
                     }
-                    EventKind::IssuerCall {
-                        price,
-                        notice_days,
-                        trigger,
-                        ..
-                    } => {
-                        let effective_call = effective_call_ceiling_with_notice(
-                            *price,
-                            *notice_days,
-                            conversion_allowed,
-                            diluted(ratio_after),
+                    EventKind::IssuerCall { .. } | EventKind::HolderPut { .. } => {
+                        let state = ExerciseNode {
                             spot,
-                            terminal_rf,
-                            terminal_borrow,
-                            local_hazard,
-                            local_sigma,
-                        );
-                        let activation = trigger_event_probability_for_event(
-                            trigger.as_ref(),
-                            event,
+                            rate: terminal_rf,
+                            borrow: terminal_borrow,
+                            hazard: local_hazard,
+                            sigma: local_sigma,
+                            ratio: conversion_allowed.then_some(diluted(ratio_after + extra)),
+                            base_ratio: ratio_after,
+                            dilution: config.dilution,
+                            accrued,
+                        };
+                        let exercise = state.exercise(
                             contract,
-                            event.date,
-                            spot,
-                            current_conversion_price_after,
-                            terminal_carry,
-                            local_sigma,
-                            config.future_trigger_mode,
-                            config.max_trigger_states,
-                        )?;
-                        if activation > 0.0 {
-                            if value > effective_call {
-                                record_stop(
-                                    &mut stopping,
-                                    geometry.offset(steps) + j,
-                                    1,
-                                    activation,
-                                );
-                            }
-                            let called_bond = call_cash_component(
-                                value,
-                                bond,
-                                conversion_allowed,
-                                conversion,
-                                *price,
-                                *notice_days,
-                                effective_call,
-                            );
-                            if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
-                                && trigger.is_some()
-                            {
-                                value = activation * value.min(effective_call)
-                                    + (1.0 - activation) * value;
-                                bond = activation * called_bond + (1.0 - activation) * bond;
-                            } else if value >= effective_call {
-                                if value > effective_call {
-                                    value =
-                                        activation * effective_call + (1.0 - activation) * value;
-                                }
-
-                                bond = activation * called_bond + (1.0 - activation) * bond;
-                            }
-                        }
-                    }
-                    EventKind::HolderPut { price, trigger, .. } => {
-                        let put_notice = put_notice_days_on(contract, date);
-                        let effective_put = effective_put_floor_with_notice(
-                            *price,
-                            put_notice,
-                            terminal_rf,
-                            local_hazard,
-                        );
-                        let activation = trigger_event_probability_for_event(
-                            trigger.as_ref(),
                             event,
-                            contract,
-                            event.date,
-                            spot,
                             current_conversion_price_after,
-                            terminal_carry,
-                            local_sigma,
-                            config.future_trigger_mode,
-                            config.max_trigger_states,
+                            (config.future_trigger_mode, config.max_trigger_states),
+                            (value, bond),
+                            f64::max,
                         )?;
-                        if activation > 0.0 {
-                            if value < effective_put {
-                                record_stop(
-                                    &mut stopping,
-                                    geometry.offset(steps) + j,
-                                    2,
-                                    activation,
-                                );
-                            }
-                            let put_bond = put_cash_component(value, bond, effective_put);
-                            if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
-                                && trigger.is_some()
-                            {
-                                value = activation * value.max(effective_put)
-                                    + (1.0 - activation) * value;
-                                bond = activation * put_bond + (1.0 - activation) * bond;
-                            } else if value < effective_put {
-                                value = activation * effective_put + (1.0 - activation) * value;
-                                bond = activation * put_bond + (1.0 - activation) * bond;
-                            }
+                        value = exercise.value;
+                        bond = exercise.debt;
+                        if let Some((action, probability)) = exercise.stop {
+                            stop(action, probability);
                         }
                     }
                     EventKind::Default => {
@@ -888,19 +848,9 @@ pub fn price_tf_lattice(
                         bond = value;
                     }
                     EventKind::MandatoryConversion => {
-                        value = config.mandatory_terms.as_ref().map_or(
-                            diluted(ratio_after) * spot,
-                            |terms| {
-                                terms.mandatory_payoff(
-                                    contract.state.outstanding_principal,
-                                    ratio_after,
-                                    spot,
-                                    config.dilution.as_ref(),
-                                )
-                            },
-                        );
+                        value = diluted(ratio_after) * spot;
                         bond = 0.0;
-                        record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
+                        stop(StoppingAction::Conversion, 1.0);
                     }
                     EventKind::CorporateAction(action) => {
                         let (adjusted_spot, adjusted_ratio) = adjusted_equity_terms(
@@ -910,12 +860,13 @@ pub fn price_tf_lattice(
                             spot,
                             action,
                         );
-                        let transformed =
-                            diluted(adjusted_ratio) * adjusted_spot + event.cash_amount;
+                        let transformed = diluted(adjusted_ratio + extra) * adjusted_spot
+                            + event.cash_amount
+                            + accrued;
                         if conversion_allowed && transformed > value {
                             value = transformed;
-                            bond = 0.0;
-                            record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
+                            bond = accrued;
+                            stop(StoppingAction::Conversion, 1.0);
                         }
                     }
                     EventKind::Reset { price, trigger, .. }
@@ -930,35 +881,25 @@ pub fn price_tf_lattice(
                                 config.future_trigger_mode,
                             )? =>
                     {
-                        let transformed =
-                            diluted(ratio_after * (current_conversion_price_after / *price)) * spot;
+                        let transformed = diluted(
+                            ratio_after * (current_conversion_price_after / *price) + extra,
+                        ) * spot
+                            + accrued;
                         if transformed > value {
                             value = transformed;
-                            bond = 0.0;
-                            record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
+                            bond = accrued;
+                            stop(StoppingAction::Conversion, 1.0);
                         }
                     }
-                    EventKind::MakeWhole => {
-                        let transformed =
-                            make_whole_conversion(contract, ratio_after, spot, event.date)?
-                                * config.dilution.as_ref().map_or(1.0, |terms| {
-                                    terms.effective_ratio_multiplier(ratio_after)
-                                })
-                                + event.cash_amount.max(0.0);
-                        if transformed > value {
-                            value = transformed;
-                            bond = 0.0;
-                            record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
-                        }
-                    }
+                    EventKind::MakeWhole => {}
                     EventKind::Reset { .. } => {}
                 }
             }
         }
-        if config.mandatory_terms.is_none() && conversion_allowed && conversion > value {
+        if conversion_allowed && conversion > value {
             value = conversion;
-            bond = 0.0;
-            record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
+            bond = accrued;
+            stop(StoppingAction::Conversion, 1.0);
         }
         values[j] = value + terminal_common;
         bonds[j] = bond + terminal_common;
@@ -998,7 +939,7 @@ pub fn price_tf_lattice(
         let nodes = geometry.count(step);
         let df_rf = (-rf * dt).exp();
         let df_credit = (-(rf + hazard) * dt).exp();
-        let default_probability = 1.0 - (-hazard * dt).exp();
+        let default_probability = default_and_survival(hazard * dt).0;
         let recovery_cash =
             df_rf * default_probability * principal_schedule.at(times[step]) * recovery;
         next_values[..nodes].fill(0.0);
@@ -1007,16 +948,16 @@ pub fn price_tf_lattice(
         let events = step_date
             .map(|date| contract.events_on(date))
             .unwrap_or(&[]);
-        let has_exercise_event = events.iter().any(|event| event.kind.is_exercise());
+        let rollback = contract.rollback_events(events);
         let conversion_date = crate::afv::conversion_eligibility_date(contract, times[step]);
         let terms_before_step =
             conversion_terms_at(contract, Some(conversion_date), step_date.is_none());
         let terms_after_step = conversion_terms_at(contract, Some(conversion_date), true);
-        let conversion_available = contract.conversion_is_available(
-            crate::afv::conversion_eligibility_date(contract, times[step]),
-        );
+        let conversion_available =
+            contract.elective_conversion_on(conversion_date, config.mandatory_terms);
+        let (extra, accrued) = contract.conversion_adjustments(conversion_date, start_time)?;
         for j in 0..nodes {
-            let spot = (geometry.spot(step, j) - dividend_pv[step]).max(1e-12);
+            let spot = (geometry.spot(step, j) - dividend_pv[step]).max(f64::MIN_POSITIVE);
             let base_s = node_base_sigma(spot);
             let local_sigma = config
                 .jdcev
@@ -1056,17 +997,11 @@ pub fn price_tf_lattice(
                 let expected_value = row.iter().map(|(k, p)| p * values[*k]).sum::<f64>();
                 let expected_bond = row.iter().map(|(k, p)| p * bonds[*k]).sum::<f64>();
                 let df_credit_local = (-(rf + local_hazard) * dt).exp();
-                let def_prob_local = 1.0 - (-local_hazard * dt).exp();
+                let def_prob_local = default_and_survival(local_hazard * dt).0;
                 let cash_rec = principal_schedule.at(times[step]) * recovery;
                 let post_default_equity = diluted(ratio_after) * (1.0 - equity_loss) * spot;
-                let default_payoff_val = match default_policy {
-                    DefaultResolutionPolicy::StockSettlement => post_default_equity,
-                    _ => cash_rec.max(post_default_equity),
-                };
-                let default_payoff_bond = match default_policy {
-                    DefaultResolutionPolicy::StockSettlement => 0.0,
-                    _ => cash_rec,
-                };
+                let (default_payoff_val, default_payoff_bond) =
+                    default_policy.continuous_payoffs(cash_rec, post_default_equity);
                 let ce_bond = df_credit_local * expected_bond;
                 let equity_df = if config.jdcev.is_some_and(|p| p.compensate_default_drift) {
                     df_credit_local
@@ -1116,6 +1051,7 @@ pub fn price_tf_lattice(
                 &jump_spots[..nodes],
                 &mut next_values[..nodes],
                 &mut next_bonds[..nodes],
+                (&mut jump_values[..nodes], &mut jump_bonds[..nodes]),
             );
         }
         let remapped = remap
@@ -1123,13 +1059,14 @@ pub fn price_tf_lattice(
                 .iter()
                 .any(|e| crate::afv::continuation_action(&e.kind).is_some());
         let conversion_ratio = if remapped {
-            diluted(terms_before_step.1)
+            diluted(terms_before_step.1 + extra)
         } else {
-            diluted(terms_after_step.1)
+            diluted(terms_after_step.1 + extra)
         };
         for j in 0..nodes {
-            let date = step_date;
             let spot = jump_spots[j];
+            let mut stop =
+                |action, mass| record_stop(&mut stopping, geometry.offset(step) + j, action, mass);
             let base_s = node_base_sigma(spot);
             let local_sigma = config
                 .jdcev
@@ -1150,27 +1087,11 @@ pub fn price_tf_lattice(
             if let Some(event) = events.iter().find(|e| matches!(e.kind, EventKind::Default)) {
                 next_values[j] = default_settlement(contract, event.date, event.cash_amount);
                 next_bonds[j] = next_values[j];
-                record_stop(&mut stopping, geometry.offset(step) + j, 3, 1.0);
+                stop(StoppingAction::Default, 1.0);
                 continue;
             }
             let (mut value, mut bond) = (next_values[j], next_bonds[j]);
-            let exercise_winner = if has_exercise_event {
-                date.and_then(|date| {
-                    exercise_winner(
-                        contract,
-                        date,
-                        spot,
-                        current_conversion_price_after,
-                        config.future_trigger_mode,
-                    )
-                })
-            } else {
-                None
-            };
-            for event in events {
-                if event.kind.is_exercise() && exercise_priority(&event.kind) != exercise_winner {
-                    continue;
-                }
+            for event in rollback.clone() {
                 match &event.kind {
                     EventKind::Coupon | EventKind::Redemption => {
                         if !crate::resolve::is_common_due_cash(contract, event) {
@@ -1180,123 +1101,40 @@ pub fn price_tf_lattice(
                     }
                     EventKind::Dividend => {
                         if conversion_available {
-                            let conversion =
-                                diluted(ratio_after) * (spot - event.cash_amount).max(0.0);
+                            let conversion = diluted(ratio_after + extra)
+                                * (spot - event.cash_amount).max(0.0)
+                                + accrued;
                             if conversion > value {
                                 value = conversion;
-                                bond = 0.0;
-                                record_stop(&mut stopping, geometry.offset(step) + j, 0, 1.0);
+                                bond = accrued;
+                                stop(StoppingAction::Conversion, 1.0);
                             }
                         }
                     }
-                    EventKind::IssuerCall {
-                        price,
-                        notice_days,
-                        trigger,
-                        ..
-                    } => {
-                        let effective_call = effective_call_ceiling_with_notice(
-                            *price,
-                            *notice_days,
-                            conversion_available,
-                            diluted(ratio_after),
+                    EventKind::IssuerCall { .. } | EventKind::HolderPut { .. } => {
+                        let state = ExerciseNode {
                             spot,
-                            rf,
+                            rate: rf,
                             borrow,
-                            local_hazard,
-                            local_sigma,
-                        );
-                        let trigger_mass = trigger_event_probability_for_event(
-                            trigger.as_ref(),
-                            event,
+                            hazard: local_hazard,
+                            sigma: local_sigma,
+                            ratio: conversion_available.then_some(diluted(ratio_after + extra)),
+                            base_ratio: ratio_after,
+                            dilution: config.dilution,
+                            accrued,
+                        };
+                        let exercise = state.exercise(
                             contract,
-                            event.date,
-                            spot,
-                            current_conversion_price_after,
-                            carry_rate,
-                            local_sigma,
-                            config.future_trigger_mode,
-                            config.max_trigger_states,
-                        )?;
-                        let conversion = diluted(ratio_after) * spot;
-                        let called_bond = call_cash_component(
-                            value,
-                            bond,
-                            conversion_available,
-                            conversion,
-                            *price,
-                            *notice_days,
-                            effective_call,
-                        );
-                        if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
-                            && trigger.is_some()
-                        {
-                            let pre_call_value = value;
-                            let called = pre_call_value.min(effective_call);
-                            value = trigger_mass * called + (1.0 - trigger_mass) * pre_call_value;
-                            bond = trigger_mass * called_bond + (1.0 - trigger_mass) * bond;
-                            if pre_call_value > effective_call {
-                                record_stop(
-                                    &mut stopping,
-                                    geometry.offset(step) + j,
-                                    1,
-                                    trigger_mass,
-                                );
-                            }
-                        } else if trigger_mass > 0.0 && value >= effective_call {
-                            if value > effective_call {
-                                value =
-                                    trigger_mass * effective_call + (1.0 - trigger_mass) * value;
-                                record_stop(
-                                    &mut stopping,
-                                    geometry.offset(step) + j,
-                                    1,
-                                    trigger_mass,
-                                );
-                            }
-                            // Conversion settlement extinguishes the debt component even
-                            // when parity equals continuation and no value obstacle binds.
-
-                            bond = trigger_mass * called_bond + (1.0 - trigger_mass) * bond;
-                        }
-                    }
-                    EventKind::HolderPut { price, trigger, .. } => {
-                        let put_notice = put_notice_days_on(contract, event.date);
-                        let effective_put =
-                            effective_put_floor_with_notice(*price, put_notice, rf, local_hazard);
-                        let trigger_mass = trigger_event_probability_for_event(
-                            trigger.as_ref(),
                             event,
-                            contract,
-                            event.date,
-                            spot,
                             current_conversion_price_after,
-                            carry_rate,
-                            local_sigma,
-                            config.future_trigger_mode,
-                            config.max_trigger_states,
+                            (config.future_trigger_mode, config.max_trigger_states),
+                            (value, bond),
+                            f64::max,
                         )?;
-                        if trigger_mass > 0.0 {
-                            let pre_put_value = value;
-                            let put_bond = put_cash_component(value, bond, effective_put);
-                            if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
-                                && trigger.is_some()
-                            {
-                                let put = value.max(effective_put);
-                                value = trigger_mass * put + (1.0 - trigger_mass) * value;
-                                bond = trigger_mass * put_bond + (1.0 - trigger_mass) * bond;
-                            } else if pre_put_value < effective_put {
-                                value = trigger_mass * effective_put + (1.0 - trigger_mass) * value;
-                                bond = trigger_mass * put_bond + (1.0 - trigger_mass) * bond;
-                            }
-                            if pre_put_value < effective_put {
-                                record_stop(
-                                    &mut stopping,
-                                    geometry.offset(step) + j,
-                                    2,
-                                    trigger_mass,
-                                );
-                            }
+                        value = exercise.value;
+                        bond = exercise.debt;
+                        if let Some((action, probability)) = exercise.stop {
+                            stop(action, probability);
                         }
                     }
                     EventKind::CorporateAction(action) => {
@@ -1307,12 +1145,13 @@ pub fn price_tf_lattice(
                             spot,
                             action,
                         );
-                        let conversion =
-                            diluted(adjusted_ratio) * adjusted_spot + event.cash_amount;
+                        let conversion = diluted(adjusted_ratio + extra) * adjusted_spot
+                            + event.cash_amount
+                            + accrued;
                         if conversion_available && conversion > value {
                             value = conversion;
-                            bond = 0.0;
-                            record_stop(&mut stopping, geometry.offset(step) + j, 0, 1.0);
+                            bond = accrued;
+                            stop(StoppingAction::Conversion, 1.0);
                         }
                     }
                     EventKind::Reset { price, trigger, .. } => {
@@ -1331,64 +1170,43 @@ pub fn price_tf_lattice(
                             )?;
                             if trigger_mass > 0.0 {
                                 let conversion = diluted(
-                                    ratio_after * (current_conversion_price_after / *price),
-                                ) * spot;
+                                    ratio_after * (current_conversion_price_after / *price) + extra,
+                                ) * spot
+                                    + accrued;
                                 if conversion > value {
                                     value =
                                         trigger_mass * conversion + (1.0 - trigger_mass) * value;
-                                    bond *= 1.0 - trigger_mass;
-                                    record_stop(
-                                        &mut stopping,
-                                        geometry.offset(step) + j,
-                                        0,
-                                        trigger_mass,
-                                    );
+                                    bond = trigger_mass * accrued + (1.0 - trigger_mass) * bond;
+                                    stop(StoppingAction::Conversion, trigger_mass);
                                 }
                             }
                         }
                     }
-                    EventKind::MakeWhole => {
-                        let conversion =
-                            make_whole_conversion(contract, ratio_after, spot, event.date)?
-                                * config.dilution.as_ref().map_or(1.0, |terms| {
-                                    terms.effective_ratio_multiplier(ratio_after)
-                                })
-                                + event.cash_amount.max(0.0);
-                        if conversion > value {
-                            value = conversion;
-                            bond = 0.0;
-                            record_stop(&mut stopping, geometry.offset(step) + j, 0, 1.0);
-                        }
-                    }
+                    EventKind::MakeWhole => {}
                     EventKind::MandatoryConversion => {
-                        let conversion = config.mandatory_terms.as_ref().map_or(
-                            diluted(ratio_after) * spot,
-                            |terms| {
-                                terms.mandatory_payoff(
-                                    contract.state.outstanding_principal,
-                                    ratio_after,
-                                    spot,
-                                    config.dilution.as_ref(),
-                                )
-                            },
+                        value = contract.mandatory_conversion_value(
+                            Some(event.date),
+                            ratio_after,
+                            spot,
+                            config.mandatory_terms.as_ref(),
+                            config.dilution.as_ref(),
                         );
-                        value = conversion;
                         bond = 0.0;
-                        record_stop(&mut stopping, geometry.offset(step) + j, 0, 1.0);
+                        stop(StoppingAction::Conversion, 1.0);
                     }
                     EventKind::Default => {
                         value = default_settlement(contract, event.date, event.cash_amount);
                         bond = value;
-                        record_stop(&mut stopping, geometry.offset(step) + j, 3, 1.0);
+                        stop(StoppingAction::Default, 1.0);
                     }
                 }
             }
-            if config.mandatory_terms.is_none() && conversion_available {
-                let conversion = conversion_ratio * spot;
+            if conversion_available {
+                let conversion = conversion_ratio * spot + accrued;
                 if conversion > value {
                     value = conversion;
-                    bond = 0.0;
-                    record_stop(&mut stopping, geometry.offset(step) + j, 0, 1.0);
+                    bond = accrued;
+                    stop(StoppingAction::Conversion, 1.0);
                 }
             }
             if !value.is_finite() || !bond.is_finite() {
@@ -1421,7 +1239,7 @@ pub fn price_tf_lattice(
                 break;
             }
             let spots: Vec<_> = (0..count)
-                .map(|node| (geometry.spot(step, node) - dividend_pv[step]).max(1e-12))
+                .map(|node| (geometry.spot(step, node) - dividend_pv[step]).max(f64::MIN_POSITIVE))
                 .collect();
             if step > 0 {
                 if let Some(date) = crate::afv::exact_event_date(contract, times[step]) {
@@ -1469,8 +1287,8 @@ pub fn price_tf_lattice(
                 } else {
                     0.0
                 };
-                let survival = (-h * dt).exp();
-                outcomes[3] += live * (1.0 - survival);
+                let (default, survival) = default_and_survival(h * dt);
+                outcomes[3] += live * default;
                 for (j, p) in geometry.row(step, node, geometry.carries[step] + comp, vol)? {
                     next_mass[j] += live * survival * p;
                 }
@@ -1483,7 +1301,7 @@ pub fn price_tf_lattice(
     let floor = bonds[0];
     let trigger_approximation =
         crate::conformance::trigger_approximation_reason(contract, config.future_trigger_mode);
-    let mut diagnostics = ModelDiagnostics::baseline(contract.state.event_version.clone());
+    let mut diagnostics = ModelDiagnostics::for_contract(contract);
     diagnostics.capability = CapabilityReport {
         status: if trigger_approximation.is_some()
             || has_notice_period
@@ -1528,12 +1346,7 @@ pub fn price_tf_lattice(
             .warnings
             .push("discrete dividends use the declared lattice mapping policy".into());
     }
-    if request.include_probabilities {
-        diagnostics
-            .capability
-            .details
-            .push("probabilities:absorbing-forward-policy".into());
-    }
+    mark_outcome_diagnostics(&mut diagnostics, request);
     diagnostics.probabilities = ProbabilityDiagnostics {
         conversion: conversion_mass,
         issuer_call: call_mass,
@@ -1548,11 +1361,7 @@ pub fn price_tf_lattice(
         upper_finite: total.is_finite(),
         recovery_conservation_error: crate::resolve::recovery_conservation_error(contract),
     };
-    diagnostics.action_trace = ActionTraceSummary {
-        event_state_version: diagnostics.event_state_version.clone(),
-        event_count: contract.event_book.events.len(),
-        probabilities: diagnostics.probabilities,
-    };
+    diagnostics.action_trace.probabilities = diagnostics.probabilities;
     let mut convergence = ConvergenceReport {
         grid_sizes: vec![steps],
         time_steps: vec![steps],
@@ -1576,7 +1385,13 @@ pub fn price_tf_lattice(
                 include_lattice_summary: false,
                 ..*request
             };
-            let coarse = price_tf_lattice(contract, market, &coarse_config, &coarse_request)?;
+            let coarse = price_tf_lattice_from(
+                contract,
+                market,
+                &coarse_config,
+                &coarse_request,
+                start_time,
+            )?;
             let error = (total - coarse.total_price).abs();
             convergence
                 .grid_sizes
@@ -1743,7 +1558,7 @@ fn jarrow_rudd_node_spot(
     step: usize,
     up: usize,
 ) -> f64 {
-    let adjusted = spot.max(1e-12);
+    let adjusted = spot.max(f64::MIN_POSITIVE);
     if sigma <= 1e-12 {
         return adjusted * (rate * time).exp();
     }
@@ -1763,11 +1578,6 @@ fn dividend_adjustments(
     times: &[f64],
     policy: DiscreteDividendPolicy,
 ) -> Result<Vec<f64>, CbPricingError> {
-    if matches!(policy, DiscreteDividendPolicy::StrictReject) && !market.dividends.is_empty() {
-        return Err(CbPricingError::UnsupportedClause(
-            "discrete dividends rejected by strict lattice policy".into(),
-        ));
-    }
     let future_dividends = market
         .dividends
         .iter()
@@ -1797,20 +1607,6 @@ fn dividend_adjustments(
     Ok(result)
 }
 
-fn make_whole_conversion(
-    contract: &ResolvedConvertibleBond,
-    ratio: f64,
-    spot: f64,
-    date: ql_time::Date,
-) -> Result<f64, CbPricingError> {
-    let Some(rule) = contract.spec.spec.make_whole.as_ref() else {
-        return Ok(ratio * spot);
-    };
-    let remaining_years = (contract.spec.spec.maturity_date - date) as f64 / 365.0;
-    let additional_ratio = rule.additional_ratio(remaining_years)?;
-    Ok((ratio + additional_ratio) * spot)
-}
-
 fn forward_pullback_mass(spots: &[f64], masses: &[f64], target: impl Fn(f64) -> f64) -> Vec<f64> {
     let mut output = vec![0.0; masses.len()];
     for (i, &mass) in masses.iter().enumerate() {
@@ -1829,30 +1625,53 @@ fn forward_pullback_mass(spots: &[f64], masses: &[f64], target: impl Fn(f64) -> 
     output
 }
 
+fn add_outcome(weights: &mut [f64; 4], action: StoppingAction, mass: f64) {
+    // Redemption carries the remaining probability.
+    match action {
+        StoppingAction::Conversion => weights[0] += mass,
+        StoppingAction::IssuerCall => weights[1] += mass,
+        StoppingAction::HolderPut => weights[2] += mass,
+        StoppingAction::Default => weights[3] += mass,
+        StoppingAction::Redemption => {}
+    }
+}
+
 fn record_stop(
     stopping: &mut Option<Vec<[f64; 4]>>,
     index: usize,
-    outcome: usize,
+    outcome: StoppingAction,
     probability: f64,
 ) {
     if let Some(stopping) = stopping {
         for weight in &mut stopping[index] {
             *weight *= 1.0 - probability;
         }
-        stopping[index][outcome] += probability;
+        add_outcome(&mut stopping[index], outcome, probability);
+    }
+}
+
+const OUTCOME_DIAGNOSTICS: &str = "probabilities:absorbing-forward-policy";
+
+fn mark_outcome_diagnostics(diagnostics: &mut ModelDiagnostics, request: &DiagnosticsRequest) {
+    if request.include_probabilities {
+        diagnostics
+            .capability
+            .details
+            .push(OUTCOME_DIAGNOSTICS.into());
     }
 }
 
 impl TfLatticeResult {
     /// Mutually exclusive [conversion, call, put, default, redemption] outcomes.
-    /// `None` when probability diagnostics were not requested.
+    /// An immediate call settled at strictly higher conversion parity counts as conversion.
+    /// `None` after settlement or when probability diagnostics were not requested.
     pub fn outcome_probabilities(&self) -> Option<[f64; 5]> {
         if !self
             .diagnostics
             .capability
             .details
             .iter()
-            .any(|detail| detail == "probabilities:absorbing-forward-policy")
+            .any(|detail| detail == OUTCOME_DIAGNOSTICS)
         {
             return None;
         }
@@ -1952,7 +1771,13 @@ fn willow_quantile_nodes(spatial_nodes: usize, gamma_tail_exponent: f64) -> Vec<
     nodes
 }
 
-fn willow_three_point_row(nodes: &[f64], mean: f64, second_moment: f64) -> Vec<(usize, f64)> {
+type WillowRow = [(usize, f64); 3];
+
+fn willow_three_point_weights(
+    nodes: &[f64],
+    mean: f64,
+    expected_product: impl Fn(f64, f64) -> f64,
+) -> Option<WillowRow> {
     let count = nodes.len();
     let mut center = 0usize;
     let mut best_distance = f64::INFINITY;
@@ -1968,33 +1793,20 @@ fn willow_three_point_row(nodes: &[f64], mean: f64, second_moment: f64) -> Vec<(
     } else if center + 1 >= count {
         center = count - 2;
     }
-    let mut best: Option<Vec<(usize, f64)>> = None;
-    let max_radius = count.saturating_sub(1);
-    for left_radius in 1..=max_radius {
-        let left = center.saturating_sub(left_radius);
-        if left >= center {
-            continue;
-        }
-        for right_radius in 1..=max_radius {
-            let right = (center + right_radius).min(count - 1);
-            if right <= center {
-                continue;
-            }
+    for left in (0..center).rev() {
+        for right in center + 1..count {
             let a = nodes[left];
             let b = nodes[center];
             let c = nodes[right];
             let denominator_left = (a - b) * (a - c);
             let denominator_center = (b - a) * (b - c);
             let denominator_right = (c - a) * (c - b);
-            if denominator_left.abs() < 1e-15
-                || denominator_center.abs() < 1e-15
-                || denominator_right.abs() < 1e-15
-            {
+            if denominator_left == 0.0 || denominator_center == 0.0 || denominator_right == 0.0 {
                 continue;
             }
-            let p_left = (second_moment - mean * (b + c) + b * c) / denominator_left;
-            let p_center = (second_moment - mean * (a + c) + a * c) / denominator_center;
-            let p_right = (second_moment - mean * (a + b) + a * b) / denominator_right;
+            let p_left = expected_product(b, c) / denominator_left;
+            let p_center = expected_product(a, c) / denominator_center;
+            let p_right = expected_product(a, b) / denominator_right;
             if p_left.is_finite()
                 && p_center.is_finite()
                 && p_right.is_finite()
@@ -2003,35 +1815,60 @@ fn willow_three_point_row(nodes: &[f64], mean: f64, second_moment: f64) -> Vec<(
                 && p_right >= -1e-12
             {
                 let sum = p_left.max(0.0) + p_center.max(0.0) + p_right.max(0.0);
-                best = Some(vec![
+                if !sum.is_finite() || sum == 0.0 {
+                    continue;
+                }
+                return Some([
                     (left, p_left.max(0.0) / sum),
                     (center, p_center.max(0.0) / sum),
                     (
                         right,
-                        1.0 - (p_left.max(0.0) / sum + p_center.max(0.0) / sum),
+                        (1.0 - (p_left.max(0.0) / sum + p_center.max(0.0) / sum)).max(0.0),
                     ),
                 ]);
-                break;
             }
         }
-        if best.is_some() {
-            break;
-        }
     }
-    if let Some(row) = best {
+    None
+}
+
+fn projected_willow_row(nodes: &[f64], mean: f64, product: impl Fn(f64, f64) -> f64) -> WillowRow {
+    if let Some(row) = willow_three_point_weights(nodes, mean, product) {
         return row;
     }
-    // If the requested variance lies beyond the outer support, use the
-    // non-negative two-endpoint projection. This is only reached at a grid
-    // boundary for the normalized quantile grid.
-    let left = nodes[0];
-    let right = nodes[count - 1];
-    let weight_right = if (right - left).abs() <= 1e-15 {
+    // Preserve the boundary projection on the approximate quantile tree.
+    let last = nodes.len() - 1;
+    let width = nodes[last] - nodes[0];
+    let right = if width.abs() <= 1e-15 {
         0.5
     } else {
-        ((mean - left) / (right - left)).clamp(0.0, 1.0)
+        ((mean - nodes[0]) / width).clamp(0.0, 1.0)
     };
-    vec![(0, 1.0 - weight_right), (count - 1, weight_right)]
+    [(0, 1.0 - right), (last, right), (last, 0.0)]
+}
+
+fn quantile_row(nodes: &[f64], current: f64, rho: f64, max_error: &mut f64) -> WillowRow {
+    let mean = rho * current;
+    let second = mean * mean + (1.0 - rho * rho);
+    let row = projected_willow_row(nodes, mean, |a, b| second - mean * (a + b) + a * b);
+    let mass = row.iter().map(|(_, p)| p).sum::<f64>();
+    let first = row.iter().map(|(i, p)| p * nodes[*i]).sum::<f64>();
+    let square = row
+        .iter()
+        .map(|(i, p)| p * nodes[*i] * nodes[*i])
+        .sum::<f64>();
+    *max_error = max_error
+        .max((mass - 1.0).abs())
+        .max((first - mean).abs())
+        .max((square - second).abs());
+    row
+}
+
+fn willow_stock_row(nodes: &[f64], forward: f64, log_variance: f64) -> WillowRow {
+    let variance = forward * forward * log_variance.exp_m1();
+    projected_willow_row(nodes, forward, |a, b| {
+        (a - forward).mul_add(b - forward, variance)
+    })
 }
 
 /// Checked nonnegative price-space quadrature; infeasible support is never a variance fallback.
@@ -2064,20 +1901,27 @@ pub fn try_willow_price_moment_row(
             "degenerate Willow variance support".into(),
         ));
     }
-    let row = willow_three_point_row(nodes, mean, second);
+    let unsupported =
+        || CbPricingError::InvalidInput("insufficient Willow price-moment support".into());
+    // E[(X-a)(X-b)] in centered units avoids cancellation on narrow price grids.
+    let variance = (-mean).mul_add(mean, second).max(0.0);
+    let row =
+        willow_three_point_weights(nodes, mean, |a, b| (a - mean).mul_add(b - mean, variance))
+            .ok_or_else(unsupported)?;
     let mass: f64 = row.iter().map(|(_, p)| p).sum();
     let m: f64 = row.iter().map(|(j, p)| p * nodes[*j]).sum();
     let v: f64 = row.iter().map(|(j, p)| p * nodes[*j] * nodes[*j]).sum();
-    if row.iter().any(|(_, p)| *p < 0.0)
+    if !mass.is_finite()
+        || !m.is_finite()
+        || !v.is_finite()
+        || row.iter().any(|(_, p)| *p < 0.0)
         || (mass - 1.0).abs() > 1e-12
         || (m - mean).abs() > 1e-11 * mean
         || (v - second).abs() > 1e-11 * second
     {
-        return Err(CbPricingError::InvalidInput(
-            "insufficient Willow price-moment support".into(),
-        ));
+        return Err(unsupported());
     }
-    Ok(row)
+    Ok(row.to_vec())
 }
 
 /// Price a resolved convertible with a fixed-width Ma--Xu--Yuan Willow Tree.
@@ -2111,19 +1955,24 @@ pub fn price_willow_tree_cb(
         use_volatility_smile: config.use_volatility_smile,
         ..TfLatticeConfig::default()
     };
-    validate_lattice_inputs(contract, market, &tf_config, request)?;
-
-    let maturity = contract
-        .event_grid
-        .times
-        .last()
-        .copied()
-        .or_else(|| contract.payment_times.last().copied())
-        .unwrap_or_else(|| {
-            (contract.spec.spec.maturity_date - contract.valuation_date) as f64 / 365.0
+    let LatticeInputs {
+        maturity,
+        base_sigma,
+        ..
+    } = validate_lattice_inputs(contract, market, &tf_config, request)?;
+    if contract.closed_lifecycle() {
+        let mut diagnostics = ModelDiagnostics::settled(contract);
+        diagnostics.convergence.tolerance = request.convergence_tolerance;
+        return Ok(WillowTreeCbResult {
+            total_price: 0.,
+            clean_price: 0.,
+            bond_floor: 0.,
+            option_value: 0.,
+            spatial_nodes: 0,
+            time_steps: 0,
+            max_transition_moment_error: 0.,
+            diagnostics,
         });
-    if !maturity.is_finite() || maturity <= 0.0 {
-        return Err(CbPricingError::Solver("non-positive maturity".into()));
     }
     let canonical_dividends = canonical_dividends(contract, market);
     let mut canonical_market = market.clone();
@@ -2156,74 +2005,17 @@ pub fn price_willow_tree_cb(
     }
 
     let nodes = willow_quantile_nodes(config.spatial_nodes, config.gamma_tail_exponent);
-    let mut max_transition_moment_error = 0.0_f64;
-    for step in 0..time_steps {
-        let (rho, variance) = if step == 0 {
-            (0.0, 1.0)
-        } else {
-            let left = times[step].max(0.0);
-            let right = times[step + 1].max(left + 1e-15);
-            let rho = (left / right).sqrt().clamp(0.0, 1.0 - 1e-14);
-            (rho, 1.0 - rho * rho)
-        };
-        if step == 0 {
-            let mean = nodes.iter().sum::<f64>() / nodes.len() as f64;
-            let second = nodes.iter().map(|node| node * node).sum::<f64>() / nodes.len() as f64;
-            max_transition_moment_error = max_transition_moment_error
-                .max(mean.abs())
-                .max((second - 1.0).abs());
-            continue;
-        }
-        for (row_index, current_node) in nodes.iter().copied().enumerate() {
-            let mean = rho * current_node;
-            let second_moment = mean * mean + variance;
-            let row = willow_three_point_row(&nodes, mean, second_moment);
-            let row_sum = row.iter().map(|(_, probability)| *probability).sum::<f64>();
-            let row_mean = row
-                .iter()
-                .map(|(index, probability)| *probability * nodes[*index])
-                .sum::<f64>();
-            let row_second = row
-                .iter()
-                .map(|(index, probability)| *probability * nodes[*index] * nodes[*index])
-                .sum::<f64>();
-            // The boundary projection is intentionally allowed to carry a
-            // variance truncation; the reported diagnostic covers interior rows.
-            let _ = row_index;
-            {
-                max_transition_moment_error = max_transition_moment_error
-                    .max((row_sum - 1.0).abs())
-                    .max((row_mean - mean).abs())
-                    .max((row_second - second_moment).abs());
-            }
-        }
-    }
-
-    let base_sigma = market
-        .equity_surface
-        .as_ref()
-        .ok_or_else(|| {
-            CbPricingError::Market(crate::errors::CbMarketError::MissingMarketInput(
-                "equity volatility".into(),
-            ))
-        })?
-        .flat_volatility;
-    if !market.spot.is_finite() || market.spot <= 0.0 || !base_sigma.is_finite() || base_sigma < 0.0
-    {
-        return Err(CbPricingError::Market(
-            crate::errors::CbMarketError::InvalidMarketInput(
-                "spot and equity volatility must be finite and in domain".into(),
-            ),
-        ));
-    }
-    let (effective_spot, flat_sigma) = if market.cross_currency.is_some() {
-        (
-            market.effective_spot(),
-            market.effective_volatility(base_sigma),
-        )
-    } else {
-        (market.spot, base_sigma)
+    let mean = nodes.iter().sum::<f64>() / nodes.len() as f64;
+    let second = nodes.iter().map(|node| node * node).sum::<f64>() / nodes.len() as f64;
+    let mut max_transition_moment_error = mean.abs().max((second - 1.0).abs());
+    let correlation = |step: usize| {
+        (times[step] / times[step + 1])
+            .sqrt()
+            .clamp(0.0, 1.0 - 1e-14)
     };
+
+    let effective_spot = market.effective_spot();
+    let flat_sigma = market.effective_volatility(base_sigma);
     let use_smile = config.use_volatility_smile && market.equity_smile.is_some();
     let node_base_sigma = |spot_val: f64| -> f64 {
         if use_smile {
@@ -2258,10 +2050,17 @@ pub fn price_willow_tree_cb(
     let willow_spot = |step: usize, node: usize| -> f64 {
         let time = times[step];
         let (mu, vol_time) = spot_params[step];
-        (effective_spot * (mu * time + vol_time * nodes[node]).exp() - dividend_pv[step]).max(1e-12)
+        (effective_spot * (mu * time + vol_time * nodes[node]).exp() - dividend_pv[step])
+            .max(f64::MIN_POSITIVE)
     };
 
     if needs_persistent_event_lattice(contract, market, config.future_trigger_mode) {
+        for step in 1..time_steps {
+            let rho = correlation(step);
+            for &node in &nodes {
+                quantile_row(&nodes, node, rho, &mut max_transition_moment_error);
+            }
+        }
         let result = persistent_event_lattice(
             contract,
             market,
@@ -2279,21 +2078,11 @@ pub fn price_willow_tree_cb(
                         .collect()
                 }
             },
-            |k, j, carry, local_sigma| {
+            |k, _, carry, local_sigma, spot, destinations| {
                 let dt = times[k + 1] - times[k];
-                let raw_spot = |step: usize, node: usize| {
-                    let (mu, vol_time) = spot_params[step];
-                    effective_spot * (mu * times[step] + vol_time * nodes[node]).exp()
-                };
-                let destinations: Vec<_> = (0..nodes.len()).map(|i| raw_spot(k + 1, i)).collect();
-                let spot = if k == 0 {
-                    effective_spot
-                } else {
-                    raw_spot(k, j)
-                };
                 let forward = spot * (carry * dt).exp();
                 try_willow_price_moment_row(
-                    &destinations,
+                    destinations,
                     forward,
                     forward * forward * (local_sigma * local_sigma * dt).exp(),
                 )
@@ -2301,10 +2090,7 @@ pub fn price_willow_tree_cb(
         )?;
         return Ok(WillowTreeCbResult {
             total_price: result.total_price,
-            clean_price: result.total_price
-                - crate::analytics::accrued_interest_per_100(contract)
-                    * contract.spec.spec.face_per_unit
-                    / 100.0,
+            clean_price: result.total_price - contract.accrued_cash(),
             bond_floor: result.bond_floor,
             option_value: result.equity_value,
             spatial_nodes: nodes.len(),
@@ -2315,22 +2101,10 @@ pub fn price_willow_tree_cb(
     }
     let initial_ratio = contract.state.conversion_ratio;
     let terminal_date = contract.event_grid.dates.last().copied();
-    let terminal_cash = crate::resolve::terminal_cash(contract, terminal_date);
-    let explicit_mandatory_conversion = terminal_date.is_some_and(|date| {
-        contract
-            .events_on(date)
-            .iter()
-            .any(|event| matches!(event.kind, EventKind::MandatoryConversion))
-    });
-    let mandatory_conversion = explicit_mandatory_conversion || config.mandatory_terms.is_some();
+    let redemption = crate::resolve::terminal_redemption(contract, terminal_date);
     let conversion_allowed = terminal_date
-        .is_some_and(|date| contract.conversion_is_available(date))
-        || mandatory_conversion;
+        .is_some_and(|date| contract.elective_conversion_on(date, config.mandatory_terms));
     let terms_after = terminal_date.map(|date| conversion_terms_at(contract, Some(date), true));
-    let terminal_events = terminal_date
-        .map(|date| contract.events_on(date))
-        .unwrap_or(&[]);
-    let terminal_common = crate::resolve::common_due_cash(contract, terminal_events);
     let ratio_after = terms_after
         .unwrap_or((contract.state.conversion_price, initial_ratio))
         .1;
@@ -2353,7 +2127,8 @@ pub fn price_willow_tree_cb(
     let default_policy = contract.spec.spec.default_terms.policy;
 
     let apply_willow_events = |event_date: Option<ql_time::Date>,
-                               time: f64,
+                               date: ql_time::Date,
+                               (extra, accrued): (f64, f64),
                                terminal: bool,
                                mut value: f64,
                                mut bond: f64,
@@ -2363,40 +2138,25 @@ pub fn price_willow_tree_cb(
                                local_hazard: f64,
                                local_sigma: f64|
      -> Result<(f64, f64), CbPricingError> {
-        let date = crate::afv::conversion_eligibility_date(contract, time);
         let events = event_date.map_or(&[][..], |date| contract.events_on(date));
         if let Some(event) = events.iter().find(|e| matches!(e.kind, EventKind::Default)) {
             let cash = default_settlement(contract, event.date, event.cash_amount);
             return Ok((cash, cash));
         }
-        let has_exercise_event = events.iter().any(|event| event.kind.is_exercise());
         let terms_before_step = conversion_terms_at(contract, Some(date), false);
         let terms_after_step = conversion_terms_at(contract, Some(date), true);
         let conversion_available = if terminal {
             conversion_allowed
         } else {
-            contract
-                .conversion_is_available(crate::afv::conversion_eligibility_date(contract, time))
+            contract.elective_conversion_on(date, config.mandatory_terms)
         };
         let ratio_before_step = terms_before_step.1;
         let ratio_after_step = terms_after_step.1;
         let current_conversion_price_before_step = terms_before_step.0;
         let current_conversion_price_after_step = terms_after_step.0;
-        let exercise_winner = if has_exercise_event {
-            exercise_winner(
-                contract,
-                date,
-                spot,
-                current_conversion_price_after_step,
-                config.future_trigger_mode,
-            )
-        } else {
-            None
-        };
-        for event in events {
-            if event.kind.is_exercise() && exercise_priority(&event.kind) != exercise_winner {
-                continue;
-            }
+        for event in contract
+            .rollback_with_mandatory_payoff(events, terminal && config.mandatory_terms.is_some())
+        {
             match &event.kind {
                 EventKind::Coupon | EventKind::Redemption => {
                     if !terminal && !crate::resolve::is_common_due_cash(contract, event) {
@@ -2406,98 +2166,37 @@ pub fn price_willow_tree_cb(
                 }
                 EventKind::Dividend => {
                     if conversion_available {
-                        let transformed =
-                            diluted(ratio_after_step) * (spot - event.cash_amount).max(0.0);
+                        let transformed = diluted(ratio_after_step + extra)
+                            * (spot - event.cash_amount).max(0.0)
+                            + accrued;
                         if transformed > value {
                             value = transformed;
-                            bond = 0.0;
+                            bond = accrued;
                         }
                     }
                 }
-                EventKind::IssuerCall {
-                    price,
-                    notice_days,
-                    trigger,
-                    ..
-                } => {
-                    let effective_call = effective_call_ceiling_with_notice(
-                        *price,
-                        *notice_days,
-                        conversion_available,
-                        diluted(ratio_after_step),
+                EventKind::IssuerCall { .. } | EventKind::HolderPut { .. } => {
+                    let state = ExerciseNode {
                         spot,
-                        rf,
+                        rate: rf,
                         borrow,
-                        local_hazard,
-                        local_sigma,
-                    );
-                    let activation = trigger_event_probability_for_event(
-                        trigger.as_ref(),
-                        event,
+                        hazard: local_hazard,
+                        sigma: local_sigma,
+                        ratio: conversion_available.then_some(diluted(ratio_after_step + extra)),
+                        base_ratio: ratio_after_step,
+                        dilution: config.dilution,
+                        accrued,
+                    };
+                    let exercise = state.exercise(
                         contract,
-                        event.date,
-                        spot,
-                        current_conversion_price_after_step,
-                        rf - borrow,
-                        local_sigma,
-                        config.future_trigger_mode,
-                        4_096,
-                    )?;
-                    if activation > 0.0 {
-                        let conversion = diluted(ratio_after_step) * spot;
-                        let called_bond = call_cash_component(
-                            value,
-                            bond,
-                            conversion_available,
-                            conversion,
-                            *price,
-                            *notice_days,
-                            effective_call,
-                        );
-                        if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
-                            && trigger.is_some()
-                        {
-                            value =
-                                activation * value.min(effective_call) + (1.0 - activation) * value;
-                            bond = activation * called_bond + (1.0 - activation) * bond;
-                        } else if value >= effective_call {
-                            if value > effective_call {
-                                value = activation * effective_call + (1.0 - activation) * value;
-                            }
-
-                            bond = activation * called_bond + (1.0 - activation) * bond;
-                        }
-                    }
-                }
-                EventKind::HolderPut { price, trigger, .. } => {
-                    let put_notice = put_notice_days_on(contract, date);
-                    let effective_put =
-                        effective_put_floor_with_notice(*price, put_notice, rf, local_hazard);
-                    let activation = trigger_event_probability_for_event(
-                        trigger.as_ref(),
                         event,
-                        contract,
-                        event.date,
-                        spot,
                         current_conversion_price_after_step,
-                        rf - borrow,
-                        local_sigma,
-                        config.future_trigger_mode,
-                        4_096,
+                        (config.future_trigger_mode, 4096),
+                        (value, bond),
+                        f64::max,
                     )?;
-                    if activation > 0.0 {
-                        let put_bond = put_cash_component(value, bond, effective_put);
-                        if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
-                            && trigger.is_some()
-                        {
-                            let put = value.max(effective_put);
-                            value = activation * put + (1.0 - activation) * value;
-                            bond = activation * put_bond + (1.0 - activation) * bond;
-                        } else if value < effective_put {
-                            value = activation * effective_put + (1.0 - activation) * value;
-                            bond = activation * put_bond + (1.0 - activation) * bond;
-                        }
-                    }
+                    value = exercise.value;
+                    bond = exercise.debt;
                 }
                 EventKind::CorporateAction(action) => {
                     let (adjusted_spot, adjusted_ratio) = adjusted_equity_terms(
@@ -2507,10 +2206,12 @@ pub fn price_willow_tree_cb(
                         spot,
                         action,
                     );
-                    let transformed = diluted(adjusted_ratio) * adjusted_spot + event.cash_amount;
+                    let transformed = diluted(adjusted_ratio + extra) * adjusted_spot
+                        + event.cash_amount
+                        + accrued;
                     if conversion_available && transformed > value {
                         value = transformed;
-                        bond = 0.0;
+                        bond = accrued;
                     }
                 }
                 EventKind::Reset { price, trigger, .. } => {
@@ -2529,40 +2230,26 @@ pub fn price_willow_tree_cb(
                         )?;
                         if activation > 0.0 {
                             let conversion = diluted(
-                                ratio_after_step * (current_conversion_price_after_step / *price),
-                            ) * spot;
+                                ratio_after_step * (current_conversion_price_after_step / *price)
+                                    + extra,
+                            ) * spot
+                                + accrued;
                             if conversion > value {
                                 value = activation * conversion + (1.0 - activation) * value;
-                                bond *= 1.0 - activation;
+                                bond = activation * accrued + (1.0 - activation) * bond;
                             }
                         }
                     }
                 }
-                EventKind::MakeWhole => {
-                    let conversion =
-                        make_whole_conversion(contract, ratio_after_step, spot, event.date)?
-                            * config.dilution.as_ref().map_or(1.0, |terms| {
-                                terms.effective_ratio_multiplier(ratio_after_step)
-                            })
-                            + event.cash_amount.max(0.0);
-                    if conversion > value {
-                        value = conversion;
-                        bond = 0.0;
-                    }
-                }
+                EventKind::MakeWhole => {}
                 EventKind::MandatoryConversion => {
-                    let conversion = config.mandatory_terms.as_ref().map_or(
-                        diluted(ratio_after_step) * spot,
-                        |terms| {
-                            terms.mandatory_payoff(
-                                contract.state.outstanding_principal,
-                                ratio_after_step,
-                                spot,
-                                config.dilution.as_ref(),
-                            )
-                        },
+                    value = contract.mandatory_conversion_value(
+                        Some(event.date),
+                        ratio_after_step,
+                        spot,
+                        config.mandatory_terms.as_ref(),
+                        config.dilution.as_ref(),
                     );
-                    value = conversion;
                     bond = 0.0;
                 }
                 EventKind::Default => {
@@ -2571,20 +2258,21 @@ pub fn price_willow_tree_cb(
                 }
             }
         }
-        if config.mandatory_terms.is_none() && conversion_available {
+        if conversion_available {
             let remapped = !terminal
                 && date > contract.valuation_date
                 && events
                     .iter()
                     .any(|e| crate::afv::continuation_action(&e.kind).is_some());
-            let conversion = diluted(if remapped {
+            let ordinary = if remapped {
                 ratio_before_step
             } else {
                 ratio_after_step
-            }) * spot;
+            };
+            let conversion = diluted(ordinary + extra) * spot + accrued;
             if conversion > value {
                 value = conversion;
-                bond = 0.0;
+                bond = accrued;
             }
         }
         let common = crate::resolve::common_due_cash(contract, events);
@@ -2593,6 +2281,8 @@ pub fn price_willow_tree_cb(
 
     let mut values = vec![0.0_f64; nodes.len()];
     let mut bonds = vec![0.0_f64; nodes.len()];
+    let legal_date = crate::afv::conversion_eligibility_date(contract, maturity);
+    let adjustments = contract.conversion_adjustments(legal_date, 0.)?;
     for node in 0..nodes.len() {
         let spot = willow_spot(time_steps, node);
         let base_s = node_base_sigma(spot);
@@ -2604,24 +2294,23 @@ pub fn price_willow_tree_cb(
         });
         let (mut value, mut bond) = if let Some(terms) = config.mandatory_terms.as_ref() {
             (
-                terms.mandatory_payoff(
-                    contract.state.outstanding_principal,
+                contract.mandatory_conversion_value(
+                    terminal_date,
                     ratio_after,
                     spot,
+                    Some(terms),
                     config.dilution.as_ref(),
                 ),
                 0.0,
             )
         } else {
-            (
-                terminal_cash - terminal_common,
-                terminal_cash - terminal_common,
-            )
+            (redemption, redemption)
         };
         {
             (value, bond) = apply_willow_events(
                 terminal_date,
-                maturity,
+                legal_date,
+                adjustments,
                 true,
                 value,
                 bond,
@@ -2647,7 +2336,9 @@ pub fn price_willow_tree_cb(
     let mut next_values = vec![0.0_f64; nodes.len()];
     let mut next_bonds = vec![0.0_f64; nodes.len()];
     let mut step_spots = vec![0.0; nodes.len()];
-    for step in (1..time_steps).rev() {
+    let mut destinations = Vec::with_capacity(nodes.len());
+    let compensated = config.jdcev.is_some_and(|p| p.compensate_default_drift);
+    for step in (0..time_steps).rev() {
         let dt = times[step + 1] - times[step];
         let rf = market.instantaneous_rate(times[step], times[step + 1]);
         let borrow = rf - lattice_carry_rate(market, times[step], times[step + 1], base_sigma)?;
@@ -2656,40 +2347,53 @@ pub fn price_willow_tree_cb(
             .max(0.0);
         let df_rf = (-rf * dt).exp();
         let df_credit = (-(rf + hazard) * dt).exp();
-        let default_probability = 1.0 - (-hazard * dt).exp();
-        let recovery_cash =
-            df_rf * default_probability * principal_schedule.at(times[step]) * recovery;
-        let rho = (times[step] / times[step + 1])
-            .sqrt()
-            .clamp(0.0, 1.0 - 1e-14);
-        let variance = 1.0 - rho * rho;
+        let principal = principal_schedule.at(times[step]);
+        let recovery_cash = df_rf * default_and_survival(hazard * dt).0 * principal * recovery;
+        let rho = correlation(step);
         let step_date = crate::afv::exact_event_date(contract, times[step]);
-        let ratio_after_step = conversion_terms_at(
-            contract,
-            Some(crate::afv::numerical_date(contract, times[step])),
-            true,
-        )
-        .1;
-        for node in 0..nodes.len() {
-            let mean = rho * nodes[node];
-            let second_moment = mean * mean + variance;
-            let row = willow_three_point_row(&nodes, mean, second_moment);
-            let expected_value = row
-                .iter()
-                .map(|(index, probability)| probability * values[*index])
-                .sum::<f64>();
-            let expected_bond = row
-                .iter()
-                .map(|(index, probability)| probability * bonds[*index])
-                .sum::<f64>();
+        let ratio_after = if step == 0 && step_date.is_none() {
+            initial_ratio
+        } else {
+            conversion_terms_at(
+                contract,
+                Some(crate::afv::numerical_date(contract, times[step])),
+                true,
+            )
+            .1
+        };
+        let count = if step == 0 { 1 } else { nodes.len() };
+        if use_node_local_credit || step == 0 {
+            destinations.clear();
+            destinations.extend((0..nodes.len()).map(|j| willow_spot(step + 1, j)));
+        }
+        for node in 0..count {
             let spot = willow_spot(step, node);
-            let base_s = node_base_sigma(spot);
+            let base = node_base_sigma(spot);
             let local_sigma = config
                 .jdcev
-                .map_or(base_s, |params| params.local_volatility(spot, base_s));
+                .map_or(base, |params| params.local_volatility(spot, base));
             let local_hazard = config
                 .jdcev
                 .map_or(hazard, |params| params.local_hazard(spot, hazard));
+            // The quantile diagnostic is independent of the local credit adjustment.
+            let quantile = if step == 0 {
+                [(nodes.len() / 2, 1.0), (0, 0.0), (0, 0.0)]
+            } else {
+                quantile_row(&nodes, nodes[node], rho, &mut max_transition_moment_error)
+            };
+            let row = if (step == 0 && flat_sigma > 1e-12) || (step > 0 && use_node_local_credit) {
+                let comp = if compensated {
+                    local_hazard * equity_loss
+                } else {
+                    0.0
+                };
+                let forward = spot * ((rf - borrow + comp) * dt).exp();
+                willow_stock_row(&destinations, forward, local_sigma * local_sigma * dt)
+            } else {
+                quantile
+            };
+            let expected_value = row.iter().map(|(i, p)| p * values[*i]).sum::<f64>();
+            let expected_bond = row.iter().map(|(i, p)| p * bonds[*i]).sum::<f64>();
             let (value, bond) = if !use_node_local_credit {
                 let ce_bond = df_credit * expected_bond;
                 (
@@ -2697,83 +2401,51 @@ pub fn price_willow_tree_cb(
                     ce_bond + recovery_cash,
                 )
             } else {
-                let comp_drift = if config
-                    .jdcev
-                    .is_some_and(|params| params.compensate_default_drift)
-                {
-                    local_hazard * equity_loss
-                } else {
-                    0.0
-                };
-                let destinations: Vec<_> =
-                    (0..nodes.len()).map(|j| willow_spot(step + 1, j)).collect();
-                let forward = spot * ((rf - borrow + comp_drift) * dt).exp();
-                let local_row = willow_three_point_row(
-                    &destinations,
-                    forward,
-                    forward * forward * (local_sigma * local_sigma * dt).exp(),
-                );
-                let expected_value_local = local_row
-                    .iter()
-                    .map(|(index, probability)| probability * values[*index])
-                    .sum::<f64>();
-                let expected_bond_local = local_row
-                    .iter()
-                    .map(|(index, probability)| probability * bonds[*index])
-                    .sum::<f64>();
-                let df_credit_local = (-(rf + local_hazard) * dt).exp();
-                let def_prob_local = 1.0 - (-local_hazard * dt).exp();
-                let cash_rec = principal_schedule.at(times[step]) * recovery;
-                let post_default_equity = diluted(ratio_after_step) * (1.0 - equity_loss) * spot;
-                let default_payoff_val = match default_policy {
-                    DefaultResolutionPolicy::StockSettlement => post_default_equity,
-                    _ => cash_rec.max(post_default_equity),
-                };
-                let default_payoff_bond = match default_policy {
-                    DefaultResolutionPolicy::StockSettlement => 0.0,
-                    _ => cash_rec,
-                };
-                let ce_bond = df_credit_local * expected_bond_local;
+                let credit = (-(rf + local_hazard) * dt).exp();
+                let default = df_rf * default_and_survival(local_hazard * dt).0;
+                let stock = diluted(ratio_after) * (1.0 - equity_loss) * spot;
+                let (value, bond) = default_policy.continuous_payoffs(principal * recovery, stock);
+                let equity = if compensated { credit } else { df_rf };
+                let cash = credit * expected_bond;
                 (
-                    (if config.jdcev.is_some_and(|p| p.compensate_default_drift) {
-                        df_credit_local
-                    } else {
-                        df_rf
-                    }) * (expected_value_local - expected_bond_local)
-                        + ce_bond
-                        + df_rf * def_prob_local * default_payoff_val,
-                    ce_bond + df_rf * def_prob_local * default_payoff_bond,
+                    equity * (expected_value - expected_bond) + cash + default * value,
+                    cash + default * bond,
                 )
             };
             next_values[node] = value;
             next_bonds[node] = bond;
             step_spots[node] = spot;
         }
-        if let Some(date) = step_date {
+        if let Some(date) = step_date
+            && step > 0
+        {
             crate::afv::apply_corporate_action_jumps(
                 contract,
                 date,
                 &step_spots,
                 &mut next_values,
                 &mut next_bonds,
+                (&mut values, &mut bonds),
             );
         }
-        for node in 0..nodes.len() {
+        let legal_date = crate::afv::conversion_eligibility_date(contract, times[step]);
+        let adjustments = contract.conversion_adjustments(legal_date, 0.)?;
+        for node in 0..count {
             let spot = step_spots[node];
-            let base_s = node_base_sigma(spot);
+            let base = node_base_sigma(spot);
             let local_sigma = config
                 .jdcev
-                .map_or(base_s, |params| params.local_volatility(spot, base_s));
+                .map_or(base, |params| params.local_volatility(spot, base));
             let local_hazard = config
                 .jdcev
                 .map_or(hazard, |params| params.local_hazard(spot, hazard));
-            let (mut value, mut bond) = (next_values[node], next_bonds[node]);
-            (value, bond) = apply_willow_events(
+            let (value, bond) = apply_willow_events(
                 step_date,
-                times[step],
+                legal_date,
+                adjustments,
                 false,
-                value,
-                bond,
+                next_values[node],
+                next_bonds[node],
                 spot,
                 rf,
                 borrow,
@@ -2789,96 +2461,10 @@ pub fn price_willow_tree_cb(
         std::mem::swap(&mut values, &mut next_values);
         std::mem::swap(&mut bonds, &mut next_bonds);
     }
-
-    // The first interval starts at t=0.  Willow's fixed quantile grid is
-    // initialized with equal masses, hence the arithmetic mean below.
-    let dt = times[1] - times[0];
-    let rf = market.instantaneous_rate(times[0], times[1]);
-    let borrow = rf - lattice_carry_rate(market, times[0], times[1], base_sigma)?;
-    let hazard = market.average_hazard_rate(times[0], times[1]).max(0.0);
-    let df_rf = (-rf * dt).exp();
-    let df_credit = (-(rf + hazard) * dt).exp();
-    let default_probability = 1.0 - (-hazard * dt).exp();
-    let recovery_cash = df_rf * default_probability * principal_schedule.at(times[0]) * recovery;
-    let spot = (effective_spot - dividend_pv[0]).max(1e-12);
-    let base_s = node_base_sigma(spot);
-    let local_sigma = config
-        .jdcev
-        .map_or(base_s, |params| params.local_volatility(spot, base_s));
-    let local_hazard = config
-        .jdcev
-        .map_or(hazard, |params| params.local_hazard(spot, hazard));
-    let compensation = if config.jdcev.is_some_and(|p| p.compensate_default_drift) {
-        local_hazard * equity_loss
-    } else {
-        0.0
-    };
-    let forward = spot * ((rf - borrow + compensation) * dt).exp();
-    let destinations: Vec<_> = (0..nodes.len()).map(|j| willow_spot(1, j)).collect();
-    let root_row = if flat_sigma > 1e-12 {
-        willow_three_point_row(
-            &destinations,
-            forward,
-            forward * forward * (local_sigma * local_sigma * dt).exp(),
-        )
-    } else {
-        vec![(nodes.len() / 2, 1.0)]
-    };
-    let expected_value = root_row.iter().map(|(j, p)| p * values[*j]).sum::<f64>();
-    let expected_bond = root_row.iter().map(|(j, p)| p * bonds[*j]).sum::<f64>();
-    let step_date = crate::afv::exact_event_date(contract, times[0]);
-    let ratio_after_step = step_date
-        .map(|date| conversion_terms_at(contract, Some(date), true).1)
-        .unwrap_or(initial_ratio);
-    let (mut value, mut bond) = if !use_node_local_credit {
-        let ce_bond = df_credit * expected_bond;
-        (
-            df_rf * (expected_value - expected_bond) + ce_bond + recovery_cash,
-            ce_bond + recovery_cash,
-        )
-    } else {
-        let df_credit_local = (-(rf + local_hazard) * dt).exp();
-        let def_prob_local = 1.0 - (-local_hazard * dt).exp();
-        let cash_rec = principal_schedule.at(times[0]) * recovery;
-        let post_default_equity = diluted(ratio_after_step) * (1.0 - equity_loss) * spot;
-        let default_payoff_val = match default_policy {
-            DefaultResolutionPolicy::StockSettlement => post_default_equity,
-            _ => cash_rec.max(post_default_equity),
-        };
-        let default_payoff_bond = match default_policy {
-            DefaultResolutionPolicy::StockSettlement => 0.0,
-            _ => cash_rec,
-        };
-        let ce_bond = df_credit_local * expected_bond;
-        (
-            (if config.jdcev.is_some_and(|p| p.compensate_default_drift) {
-                df_credit_local
-            } else {
-                df_rf
-            }) * (expected_value - expected_bond)
-                + ce_bond
-                + df_rf * def_prob_local * default_payoff_val,
-            ce_bond + df_rf * def_prob_local * default_payoff_bond,
-        )
-    };
-    (value, bond) = apply_willow_events(
-        step_date,
-        times[0],
-        false,
-        value,
-        bond,
-        spot,
-        rf,
-        borrow,
-        local_hazard,
-        local_sigma,
-    )?;
-    let total_price = value;
-    let bond_floor = bond.clamp(0.0, total_price.max(0.0));
-    let clean_price = total_price
-        - crate::analytics::accrued_interest_per_100(contract) * contract.spec.spec.face_per_unit
-            / 100.0;
-    let mut diagnostics = ModelDiagnostics::baseline(contract.state.event_version.clone());
+    let total_price = values[0];
+    let bond_floor = bonds[0];
+    let clean_price = total_price - contract.accrued_cash();
+    let mut diagnostics = ModelDiagnostics::for_contract(contract);
     diagnostics.capability.status = CapabilityStatus::Approximation;
     diagnostics.capability.details = contract.capability_status.clone();
     if let Some(reason) =
@@ -2901,7 +2487,6 @@ pub fn price_willow_tree_cb(
     diagnostics.boundaries.upper_value = total_price;
     diagnostics.boundaries.lower_finite = total_price.is_finite();
     diagnostics.boundaries.upper_finite = total_price.is_finite();
-    diagnostics.action_trace.event_count = contract.event_book.events.len();
     diagnostics.capability.mode = "willow-tree".into();
     diagnostics
         .capability
@@ -2956,11 +2541,25 @@ fn canonical_dividends(
     dividends
 }
 
+pub(crate) fn check_binomial_nodes(steps: usize, max_nodes: usize) -> Result<(), CbPricingError> {
+    if steps
+        .checked_add(2)
+        .and_then(|n| n.checked_mul(n - 1))
+        .is_none_or(|n| n / 2 > max_nodes)
+    {
+        return Err(CbPricingError::ResourceLimit(
+            "uniform lattice nodes exceed max_nodes before allocation".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_tf_geometry(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
     config: &TfLatticeConfig,
+    start_time: f64,
     maturity: f64,
     sigma: f64,
     effective_spot: f64,
@@ -2970,23 +2569,19 @@ fn prepare_tf_geometry(
 ) -> Result<(Vec<f64>, LatticeGeometry), CbPricingError> {
     check_time_count(maturity, config.steps_per_year, config.max_steps)?;
     let uniform_steps = (maturity * config.steps_per_year as f64).ceil().max(1.0) as usize;
-    if uniform_steps
-        .checked_add(1)
-        .and_then(|n| uniform_steps.checked_add(2).and_then(|m| n.checked_mul(m)))
-        .and_then(|n| n.checked_div(2))
-        .is_none_or(|n| n > config.max_nodes)
-    {
-        return Err(CbPricingError::ResourceLimit(
-            "uniform lattice nodes exceed max_nodes before allocation".into(),
-        ));
-    }
-    let times = build_time_grid(
+    check_binomial_nodes(uniform_steps, config.max_nodes)?;
+    let mut times = build_time_grid(
         contract,
         market,
         maturity,
         config.steps_per_year.max(1),
         config.max_exercise_steps_per_year,
     );
+    if start_time > 0. {
+        let crossed = times.partition_point(|&t| t <= start_time);
+        times.drain(..crossed - 1);
+        times[0] = start_time;
+    }
     if times.len() < 2 {
         return Err(CbPricingError::Solver(
             "event grid has no rollback interval".into(),
@@ -3045,11 +2640,8 @@ fn prepare_tf_geometry(
                 } else {
                     0.0
                 };
-                let mean = ((geometry.carries[step] + comp) * dt - center).exp_m1();
-                let second = ((2.0 * (geometry.carries[step] + comp) + vol * vol) * dt
-                    - 2.0 * center)
-                    .exp_m1()
-                    - 2.0 * mean;
+                let (mean, second) =
+                    centered_moments(geometry.carries[step] + comp, vol, dt, center);
                 let mut k = ((vol * (3.0 * dt).sqrt()) / h).ceil().max(1.0) as usize;
                 loop {
                     if k > config.max_steps || !second.is_finite() {
@@ -3059,8 +2651,7 @@ fn prepare_tf_geometry(
                     }
                     let up = (k as f64 * h).exp_m1();
                     let down = (-(k as f64) * h).exp_m1();
-                    let pu = (second - down * mean) / (up * (up - down));
-                    let pd = (second - up * mean) / (down * (down - up));
+                    let (pd, pu) = trinomial_edge_weights(mean, second, up, down);
                     if pu >= 0.0 && pd >= 0.0 && pu + pd <= 1.0 {
                         break;
                     }
@@ -3132,7 +2723,7 @@ pub(crate) fn check_tf_geometry(
         flat
     };
     prepare_tf_geometry(
-        contract, &market, config, maturity, sigma, spot, base, smile, local,
+        contract, &market, config, 0., maturity, sigma, spot, base, smile, local,
     )
     .map(|_| ())
 }
@@ -3154,7 +2745,14 @@ fn needs_persistent_event_lattice(
         || c.event_grid
             .dates
             .iter()
-            .any(|d| crate::resolve::passive_actions_on(c, m, *d).len() > 1)
+            .any(|&date| {
+                let actions = crate::resolve::passive_actions_on(c, m, date);
+                // Embedded cash and bonus shares form one ordered map even
+                // if the quoted cash is fully covered by the distribution.
+                actions.len() > 1
+                    || !actions.is_empty() && c.events_on(date).iter().any(|e| matches!(e.kind, EventKind::MakeWhole))
+                    || matches!(actions.first(), Some(crate::contract::CorporateAction::EquityDistribution { .. }))
+            })
 }
 
 /// Executed reset bits are distinct from rolling close histories. Each bit selects
@@ -3312,9 +2910,9 @@ struct LayerValue {
     outcomes: [f64; 4],
 }
 impl LayerValue {
-    fn stop(value: f64, cash: f64, action: usize) -> Self {
+    fn stop(value: f64, cash: f64, action: StoppingAction) -> Self {
         let mut outcomes = [0.0; 4];
-        outcomes[action] = 1.0;
+        add_outcome(&mut outcomes, action, 1.0);
         Self {
             value,
             cash,
@@ -3323,14 +2921,14 @@ impl LayerValue {
     }
 }
 
-fn persistent_event_lattice(
+fn persistent_event_lattice<R: IntoIterator<Item = (usize, f64)>>(
     c: &ResolvedConvertibleBond,
     m: &ConvertibleMarketSnapshot,
     cfg: &TfLatticeConfig,
     request: &DiagnosticsRequest,
     times: &[f64],
     spots: impl Fn(usize) -> Vec<f64>,
-    row: impl Fn(usize, usize, f64, f64) -> Result<Vec<(usize, f64)>, CbPricingError>,
+    row: impl Fn(usize, usize, f64, f64, f64, &[f64]) -> Result<R, CbPricingError>,
 ) -> Result<TfLatticeResult, CbPricingError> {
     if cfg.dividend_policy == DiscreteDividendPolicy::StrictReject && !m.dividends.is_empty() {
         return Err(CbPricingError::UnsupportedClause(
@@ -3355,22 +2953,26 @@ fn persistent_event_lattice(
         ));
     }
     let sigma = m.equity_surface.as_ref().unwrap().flat_volatility;
-    let mut actions = std::collections::BTreeMap::new();
+    let mut actions = Vec::new();
     for &t in times {
         let date = c.valuation_date.add_days((365.0 * t).round() as i32);
         if (date - c.valuation_date) as f64 / 365.0 == t && t > 0.0 {
-            actions.insert(date, crate::resolve::passive_actions_on(c, m, date));
+            let maps = crate::resolve::passive_actions_on(c, m, date);
+            if !maps.is_empty() {
+                actions.push((t, maps));
+            }
         }
     }
-    // The coordinate map is carried forward once; no post-action term ever
-    // multiplies a cum-action spot. Affine maps commute with deterministic carry.
-    let interpolate_actions =
-        cfg.dividend_policy == DiscreteDividendPolicy::JumpInterpolation && sigma > 1e-8;
+    // A flat smile or a perfect FX hedge can collapse the actual grid
+    // even when the quoted equity volatility is positive.
+    let interpolate_actions = cfg.dividend_policy == DiscreteDividendPolicy::JumpInterpolation && {
+        let terminal = spots(times.len() - 1);
+        terminal.first() != terminal.last()
+    };
     let mapped_spots = |k: usize, inclusive: bool| -> Result<Vec<f64>, CbPricingError> {
         let t = times[k];
         let mut out = spots(k);
-        for (&date, maps) in &actions {
-            let at = (date - c.valuation_date) as f64 / 365.0;
+        for &(at, ref maps) in &actions {
             if at > t || (!inclusive && at == t) {
                 break;
             }
@@ -3392,29 +2994,23 @@ fn persistent_event_lattice(
     };
     let recovery = c.effective_recovery_rate(m);
     let equity_loss = c.spec.spec.default_terms.equity_loss;
-    let local_credit = cfg.use_volatility_smile && m.equity_smile.is_some()
-        || cfg.jdcev.is_some()
-        || equity_loss != 1.0
-        || matches!(
-            c.spec.spec.default_terms.policy,
-            DefaultResolutionPolicy::StockSettlement
-                | DefaultResolutionPolicy::EquityAndBondRecovery
-        );
+    let default_policy = c.spec.spec.default_terms.policy;
     let mut next = vec![LayerValue::default(); states * counts.last().copied().unwrap_or(1)];
+    let mut destinations = Vec::new();
     for k in (0..times.len()).rev() {
         let terminal = k + 1 == times.len();
         let t = times[k];
         let date = c.valuation_date.add_days((t * 365.0).round() as i32);
         let exact = (date - c.valuation_date) as f64 / 365.0 == t;
         let legal_date = crate::afv::conversion_eligibility_date(c, t);
-        let events = if exact { c.events_on(date) } else { &[] };
+        let (extra, accrued) = c.conversion_adjustments(legal_date, times[0])?;
+        let events = if exact && c.live_event_date(date) {
+            c.events_on(date)
+        } else {
+            &[]
+        };
         let stocks = mapped_spots(k, true)?;
         let raw = spots(k);
-        let destinations = if !terminal && interpolate_actions {
-            spots(k + 1)
-        } else {
-            vec![]
-        };
         let pre_market = if exact
             && !events
                 .iter()
@@ -3449,7 +3045,7 @@ fn persistent_event_lattice(
                     let observed = if exact && c.calendar.is_business_day(date)? {
                         layers
                             .legal
-                            .observe(history, date, stock, observation_strike, k == 0)
+                            .observe(c, history, date, stock, observation_strike, k == 0)
                     } else {
                         history
                     };
@@ -3478,7 +3074,7 @@ fn persistent_event_lattice(
                         .jdcev
                         .map_or(base_sigma, |p| p.local_volatility(stock, base_sigma));
                     let local_hazard = cfg.jdcev.map_or(h, |p| p.local_hazard(stock, h));
-                    let survival = (-local_hazard * dt).exp();
+                    let (default, survival) = default_and_survival(local_hazard * dt);
                     let compensated = cfg.jdcev.is_some_and(|p| p.compensate_default_drift);
                     let drift = carry
                         + if compensated {
@@ -3497,7 +3093,7 @@ fn persistent_event_lattice(
                         }
                     } else {
                         let mut v = LayerValue::default();
-                        for (q, p) in row(k, j, drift, local_sigma)? {
+                        for (q, p) in row(k, j, drift, local_sigma, raw[j], &destinations)? {
                             let child = if interpolate_actions && stocks[j] != raw[j] {
                                 interpolate_layer_value(
                                     &destinations,
@@ -3520,129 +3116,109 @@ fn persistent_event_lattice(
                         let stock_rec = diluted_conversion_ratio(ratio, cfg.dilution.as_ref())
                             * (1.0 - equity_loss)
                             * stock;
-                        let (default_total, default_cash) = if matches!(
-                            c.spec.spec.default_terms.policy,
-                            DefaultResolutionPolicy::StockSettlement
-                        ) {
-                            (stock_rec, 0.0)
-                        } else {
-                            (
-                                if local_credit {
-                                    cash_rec.max(stock_rec)
-                                } else {
-                                    cash_rec
-                                },
-                                cash_rec,
-                            )
-                        };
-                        v.value += df * (1.0 - survival) * default_total;
-                        v.cash += df * (1.0 - survival) * default_cash;
-                        v.outcomes[3] += 1.0 - survival;
+                        let (default_total, default_cash) =
+                            default_policy.continuous_payoffs(cash_rec, stock_rec);
+                        v.value += df * default * default_total;
+                        v.cash += df * default * default_cash;
+                        v.outcomes[3] += default;
                         v
                     };
                     if let Some(e) = events.iter().find(|e| matches!(e.kind, EventKind::Default)) {
                         let cash = default_settlement(c, date, e.cash_amount);
-                        v = LayerValue::stop(cash, cash, 3);
+                        v = LayerValue::stop(cash, cash, StoppingAction::Default);
                     } else {
-                        let available = c.conversion_is_available(legal_date);
-                        let parity = diluted_conversion_ratio(ratio, cfg.dilution.as_ref()) * stock;
-                        let mut winner = None;
-                        for priority in &c.event_book.conflict_policy.priority {
-                            for e in events {
-                                if exercise_priority(&e.kind) == Some(*priority)
-                                    && layers.active(
-                                        c,
-                                        observed,
-                                        e,
-                                        stock,
-                                        strike,
-                                        cfg.future_trigger_mode,
-                                    )?
-                                {
-                                    winner = Some(*priority);
-                                    break;
-                                }
-                            }
-                            if winner.is_some() {
-                                break;
-                            }
-                        }
-                        for e in events {
-                            if !matches!(e.kind, EventKind::MakeWhole)
-                                && exercise_priority(&e.kind) != winner
+                        let available = c.elective_conversion_on(legal_date, cfg.mandatory_terms);
+                        let current_ratio =
+                            diluted_conversion_ratio(ratio + extra, cfg.dilution.as_ref());
+                        let parity = current_ratio * stock + accrued;
+                        for e in c.rollback_with_mandatory_payoff(
+                            events,
+                            terminal && cfg.mandatory_terms.is_some(),
+                        ) {
+                            if e.kind.is_exercise()
+                                && !layers.active(
+                                    c,
+                                    observed,
+                                    e,
+                                    stock,
+                                    strike,
+                                    cfg.future_trigger_mode,
+                                )?
                             {
                                 continue;
                             }
                             match &e.kind {
                                 EventKind::MandatoryConversion => {
-                                    v = LayerValue::stop(parity, 0.0, 0)
+                                    v = LayerValue::stop(
+                                        c.mandatory_conversion_value(
+                                            Some(e.date),
+                                            ratio,
+                                            stock,
+                                            cfg.mandatory_terms.as_ref(),
+                                            cfg.dilution.as_ref(),
+                                        ),
+                                        0.0,
+                                        StoppingAction::Conversion,
+                                    )
                                 }
-                                EventKind::IssuerCall {
-                                    price, notice_days, ..
-                                } => {
-                                    let ceiling = effective_call_ceiling_with_notice(
-                                        *price,
-                                        *notice_days,
-                                        available,
-                                        diluted_conversion_ratio(ratio, cfg.dilution.as_ref()),
-                                        stock,
-                                        rf,
-                                        m.borrow_rate(t)?,
-                                        local_hazard,
-                                        local_sigma,
-                                    );
-                                    if v.value >= ceiling {
-                                        v = if available && parity >= ceiling {
-                                            LayerValue::stop(ceiling, 0.0, 0)
-                                        } else {
-                                            LayerValue::stop(ceiling, ceiling, 1)
-                                        };
+                                EventKind::IssuerCall { price, .. } => {
+                                    let (price, notice) = c.fixed_notice(e, *price, available)?;
+                                    let settlement = ExerciseNode {
+                                        spot: stock,
+                                        rate: rf,
+                                        borrow: rf - carry,
+                                        hazard: local_hazard,
+                                        sigma: local_sigma,
+                                        ratio: available.then_some(current_ratio),
+                                        base_ratio: ratio,
+                                        dilution: cfg.dilution,
+                                        accrued,
+                                    }
+                                    .call(price, notice);
+                                    let ceiling = settlement.ceiling;
+                                    let cash = settlement.cash_component(v.value, v.cash);
+                                    if v.value > ceiling {
+                                        v = LayerValue::stop(ceiling, cash, settlement.action);
+                                    } else {
+                                        v.cash = cash;
                                     }
                                 }
-                                EventKind::MakeWhole if available => {
-                                    let conversion = make_whole_conversion(c, ratio, stock, date)?
-                                        * cfg.dilution.as_ref().map_or(1.0, |terms| {
-                                            terms.effective_ratio_multiplier(ratio)
-                                        })
-                                        + e.cash_amount.max(0.0);
-                                    if conversion > v.value {
-                                        v = LayerValue::stop(conversion, 0.0, 0);
-                                    }
-                                }
+                                EventKind::MakeWhole => {}
                                 EventKind::HolderPut { price, .. } => {
+                                    let (price, notice) = c.fixed_notice(e, *price, false)?;
                                     let put = effective_put_floor_with_notice(
-                                        *price,
-                                        put_notice_days_on(c, date),
+                                        price,
+                                        notice.days,
                                         rf,
                                         local_hazard,
                                     );
                                     if put > v.value {
-                                        v = LayerValue::stop(put, put, 2);
+                                        v = LayerValue::stop(put, put, StoppingAction::HolderPut);
                                     }
                                 }
                                 _ => {}
                             }
                         }
                         if available && parity > v.value {
-                            v = LayerValue::stop(parity, 0.0, 0);
+                            v = LayerValue::stop(parity, accrued, StoppingAction::Conversion);
                         }
                         if let Some(terms) = cfg.mandatory_terms.as_ref().filter(|_| terminal) {
                             v = LayerValue::stop(
-                                terms.mandatory_payoff(
-                                    c.state.outstanding_principal,
+                                c.mandatory_conversion_value(
+                                    Some(date),
                                     ratio,
                                     stock,
+                                    Some(terms),
                                     cfg.dilution.as_ref(),
                                 ),
                                 0.0,
-                                0,
+                                StoppingAction::Conversion,
                             );
                         }
                         if available && let Some(pre) = &pre_market {
-                            let cum =
-                                diluted_conversion_ratio(ratio, cfg.dilution.as_ref()) * pre[j];
+                            let cum = current_ratio * pre[j] + accrued;
                             if cum > v.value {
-                                v = LayerValue::stop(cum, 0.0, 0);
+                                v = LayerValue::stop(cum, accrued, StoppingAction::Conversion);
                             }
                         }
                         v.value += common;
@@ -3653,12 +3229,13 @@ fn persistent_event_lattice(
             }
         }
         next = current;
+        destinations = raw;
     }
     let v = next[layers.legal.initial * counts[0]];
     if !v.value.is_finite() || !v.cash.is_finite() {
         return Err(CbPricingError::NonFiniteResult);
     }
-    let mut diagnostics = ModelDiagnostics::baseline(c.state.event_version.clone());
+    let mut diagnostics = ModelDiagnostics::for_contract(c);
     diagnostics.capability.mode = match cfg.dividend_policy {
         DiscreteDividendPolicy::JumpInterpolation => "jump-interpolation",
         DiscreteDividendPolicy::PositiveShift => "positive-shift",
@@ -3674,13 +3251,13 @@ fn persistent_event_lattice(
     diagnostics.capability.details.push(
         "composed passive equity maps; finite persistent reset and rolling-close layers".into(),
     );
+    mark_outcome_diagnostics(&mut diagnostics, request);
     diagnostics.probabilities = ProbabilityDiagnostics {
         conversion: v.outcomes[0],
         issuer_call: v.outcomes[1],
         holder_put: v.outcomes[2],
         default: v.outcomes[3],
     };
-    diagnostics.action_trace.event_count = c.event_book.events.len();
     diagnostics.action_trace.probabilities = diagnostics.probabilities;
     diagnostics.convergence.values = vec![v.value];
     diagnostics.convergence.grid_sizes = vec![*counts.last().unwrap()];

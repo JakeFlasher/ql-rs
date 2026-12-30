@@ -1,5 +1,8 @@
 pub mod bachelier;
 pub mod black;
+pub mod gaussian_exposure;
+mod implied;
+pub mod lookback;
 pub mod sabr;
 pub mod surface;
 pub use bachelier::*;

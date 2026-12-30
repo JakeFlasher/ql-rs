@@ -3,16 +3,19 @@
 //! and Kou Double-Exponential SVJ dynamics, plus a companion generic `<T: Real>`
 //! Andersen QE + Merton/Kou Jump Monte Carlo verification oracle.
 
+use super::rollback::{Boundary, Rollback};
 use super::{
-    JumpOperator1D, PchipExtrap, PchipScratch, SvjAdiConfig, SvjAdiStepper2D, SvjBarrierKind,
-    SvjBarrierSpec, SvjJumpLaw, SvjPideError, SvjPideParams, SvjRebateTiming, WingAsymptotic,
-    XBoundaryMode, build_anchored_sinh_grid, build_backward_schedule, build_variance_grid,
-    compute_svj_half_width, interp_1d_spline,
+    MAX_SVJ_GRID_NODES, MAX_SVJ_WORK_UNITS, PchipExtrap, PchipScratch, SvjAdiConfig,
+    SvjAdiStepper2D, SvjBarrierSpec, SvjJumpLaw, SvjPideError, SvjPideParams, SvjRebateTiming,
+    build_anchored_sinh_grid, build_backward_schedule, build_variance_grid, compute_svj_half_width,
+    interp_1d_spline,
 };
-use crate::AdiScheme;
-use ql_ad::{Real, TapeScope};
-use ql_math::PhiloxRng;
-use ql_math::ou_moments::decay_ratio;
+use crate::adi::{deterministic_vanilla, intrinsic};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
+use ql_math::brownian_bridge::corridor_cell_log_survival;
+use ql_math::sample_moments::{AntitheticMean, AntitheticStats};
+use ql_math::{PhiloxRng, try_incomplete_gamma_pq_f64};
+use ql_models::HestonQeMoments;
 
 /// Per-period local return floor/cap bounds for a Globally Floored/Capped Cliquet.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -243,6 +246,23 @@ impl<T: Real> SvjCliquetSpec<T> {
         *self.reset_times.last().unwrap_or(&0.0)
     }
 
+    fn deterministic_price(&self, p: &SvjPideParams<T>) -> Result<T, SvjPideError> {
+        let mut start = 0.;
+        let mut z = T::zero();
+        for (i, &end) in self.reset_times.iter().enumerate() {
+            let ret = ((p.r - p.q) * (end - start)).exp_m1();
+            z = apply_reset_transition(self, i + 1, z, ret);
+            start = end;
+        }
+        let price = (-p.r * start).exp() * self.terminal_payoff(z);
+        if !price.all_lanes_finite() {
+            return Err(SvjPideError::NonFiniteResult(
+                "non-finite deterministic cliquet price",
+            ));
+        }
+        Ok(price)
+    }
+
     /// Evaluate terminal payoff $P(Z_M)$ at maturity $t_M = T$.
     #[inline]
     pub fn terminal_payoff(&self, z_final: T) -> T {
@@ -338,10 +358,18 @@ impl SvjCliquetEngine {
         spec: &SvjCliquetSpec<T>,
     ) -> Result<SvjCliquetReport<T>, SvjPideError> {
         TapeScope::rollback_on_err(|| {
-            params.validate()?;
+            let params = &*params.for_rollback()?;
             spec.validate()?;
             let m_periods = spec.reset_times.len();
             self.config.validate(m_periods)?;
+            if params.deterministic() {
+                return Ok(SvjCliquetReport {
+                    price: spec.deterministic_price(params)?,
+                    periods: m_periods,
+                    nz: self.config.nz,
+                    jump_iterations: 0,
+                });
+            }
 
             let total_t = spec.expiry();
             let max_dt = spec
@@ -386,9 +414,6 @@ impl SvjCliquetEngine {
                 .map(|(i, _)| i)
                 .unwrap();
 
-            let jump_op =
-                JumpOperator1D::build(&gy.nodes, &params.jump_law, self.config.adi.merton_quad)?;
-            let kappa_j = params.jump_law.jump_compensator();
             let mut stepper = SvjAdiStepper2D::new(gy, gv, self.config.adi.use_upwinding);
 
             // Precompute period simple returns R(y_i) = exp(y_i) - 1.
@@ -403,21 +428,12 @@ impl SvjCliquetEngine {
             let nz = self.config.nz;
             let mut pchip_z = PchipScratch::<T>::new(nz);
             let mut z_col_tmp = vec![T::zero(); nz];
-            let mut u_old = vec![T::zero(); n2d];
-            let mut u_iter = vec![T::zero(); n2d];
-            let mut u_tilde = vec![T::zero(); n2d];
-            let mut j_old = vec![T::zero(); n2d];
-            let mut j_new = vec![T::zero(); n2d];
-            let mut source = vec![T::zero(); n2d];
-
             // Continuation surface W_m(v_j, Z_q) = V(t_m^+, y = 0, v_j, Z_q), stored as [q * nv + j].
             let mut next_z_grid: Vec<f64> = Vec::new();
             let mut next_w: Vec<T> = Vec::new();
             let mut next_extrap = (PchipExtrap::Flat, PchipExtrap::Flat);
 
-            let mut total_jump_iters = 0usize;
-            let scale = spec.notional.val().max(1.0);
-            let tol = self.config.adi.fixed_point_tol * scale;
+            let mut rollback = Rollback::new(params, &self.config.adi, n2d, spec.notional.val());
 
             // Backward induction over periods m = M, M-1, ..., 1 (1-based index `period`).
             for period in (1..=m_periods).rev() {
@@ -500,34 +516,7 @@ impl SvjCliquetEngine {
                 let has_b_right =
                     b_right_0.val() != 0.0 || b_right_0.has_nonzero_derivative_lanes();
 
-                // Evolve all `n_slices` slices backward from t_end^- to t_start^+
-                // sharing identical directional Thomas LU factorizations!
                 for step in &schedule {
-                    let h = step.h;
-                    let (th, scheme) = if step.is_rannacher {
-                        (T::one(), AdiScheme::Douglas)
-                    } else {
-                        (T::from_f64(self.config.adi.theta), self.config.adi.scheme)
-                    };
-                    let phys_t0 = T::from_f64(t_end) - step.tau_end;
-                    let phys_t1 = T::from_f64(t_end) - step.tau_start;
-                    let bar_lambda = params.intensity.step_average(phys_t0, phys_t1);
-                    let jumps_active =
-                        bar_lambda.val() > 0.0 || bar_lambda.has_nonzero_derivative_lanes();
-
-                    // Factor (I - th*h*A1) and (I - th*h*A2) ONCE for all `n_slices` slices!
-                    let always_rebuild = params.intensity.is_time_dependent()
-                        || bar_lambda.has_nonzero_derivative_lanes();
-                    stepper.prepare_step(
-                        params,
-                        kappa_j,
-                        bar_lambda,
-                        h,
-                        th,
-                        true,
-                        always_rebuild,
-                    )?;
-
                     let br_start = if has_b_right {
                         b_right_0 * (-params.q * step.tau_start).exp()
                     } else {
@@ -538,113 +527,18 @@ impl SvjCliquetEngine {
                     } else {
                         T::zero()
                     };
-                    let br_drift_src = if has_b_right {
-                        let br_avg = if step.is_rannacher {
-                            br_end
-                        } else {
-                            (br_start + br_end) * 0.5
-                        };
-                        (params.r - params.q) * br_avg * y_max_exp
-                    } else {
-                        T::zero()
-                    };
-
-                    let bc = XBoundaryMode::AsymptoticReset;
-                    let max_passes = if !jumps_active {
-                        1
-                    } else {
-                        self.config.adi.max_fixed_point_iters
-                    };
-
-                    for u in &mut slices {
-                        u_old.copy_from_slice(u);
-                        stepper.compute_base_operators(&u_old, params, bc);
-                        if jumps_active && !step.is_rannacher {
-                            jump_op.apply_2d(
-                                &u_old,
-                                nv,
-                                |j| WingAsymptotic {
-                                    a_left: u_old[j],
-                                    b_left: T::zero(),
-                                    a_right: u_old[(ny - 1) * nv + j] - br_start * y_max_exp,
-                                    b_right: br_start,
-                                },
-                                bar_lambda,
-                                &mut j_old,
-                            );
-                        }
-
-                        u_iter.copy_from_slice(&u_old);
-                        let mut step_iters = 0usize;
-                        let mut last_diff = 0.0_f64;
-                        for pass in 0..max_passes {
-                            step_iters = pass + 1;
-                            if jumps_active {
-                                jump_op.apply_2d(
-                                    &u_iter,
-                                    nv,
-                                    |j| WingAsymptotic {
-                                        a_left: u_iter[j],
-                                        b_left: T::zero(),
-                                        a_right: u_iter[(ny - 1) * nv + j] - br_end * y_max_exp,
-                                        b_right: br_end,
-                                    },
-                                    bar_lambda,
-                                    &mut j_new,
-                                );
-                            }
-                            // Interior nodes i in 1..ny-1 get jump source; boundary nodes
-                            // i = 0, ny - 1 already cancel (-lambda u + lambda I[u]) analytically.
-                            for j in 0..nv {
-                                source[j] = T::zero();
-                                source[(ny - 1) * nv + j] = br_drift_src;
-                            }
-                            for i in 1..ny - 1 {
-                                for j in 0..nv {
-                                    let k = i * nv + j;
-                                    source[k] = if !jumps_active {
-                                        T::zero()
-                                    } else if step.is_rannacher {
-                                        j_new[k]
-                                    } else {
-                                        (j_old[k] + j_new[k]) * 0.5
-                                    };
-                                }
-                            }
-
-                            stepper.adi_pass(
-                                &u_old,
-                                &source,
-                                params,
-                                h,
-                                th,
-                                scheme,
-                                bc,
-                                &mut u_tilde,
-                            );
-
-                            let mut diff = 0.0_f64;
-                            for k in 0..n2d {
-                                let d = (u_tilde[k].val() - u_iter[k].val()).abs();
-                                if d > diff {
-                                    diff = d;
-                                }
-                            }
-                            last_diff = diff;
-                            u.copy_from_slice(&u_tilde);
-                            u_iter.copy_from_slice(u);
-                            if !jumps_active || (pass >= 1 && diff <= tol) {
-                                break;
-                            }
-                        }
-                        if jumps_active && (max_passes < 2 || last_diff > tol) {
-                            return Err(SvjPideError::ConvergenceFailure {
-                                iterations: step_iters,
-                                residual: last_diff,
-                            });
-                        }
-                        total_jump_iters += step_iters;
-                    }
+                    rollback.advance(
+                        &mut stepper,
+                        step,
+                        T::from_f64(t_end),
+                        Boundary::Reset {
+                            right: y_max_exp,
+                            start_slope: br_start,
+                            end_slope: br_end,
+                        },
+                        &mut slices,
+                        None,
+                    )?;
                 }
 
                 // Extract W_{period - 1}(v_j, Z_q) = V(t_start^+, y = 0, v_j, Z_q).
@@ -666,7 +560,7 @@ impl SvjCliquetEngine {
                         price,
                         periods: m_periods,
                         nz,
-                        jump_iterations: total_jump_iters,
+                        jump_iterations: rollback.iterations,
                     });
                 } else {
                     next_w.resize(n_slices * nv, T::zero());
@@ -913,6 +807,7 @@ fn linspace(lo: f64, hi: f64, n: usize) -> Vec<f64> {
 /// Configuration for the companion Andersen (2008) QE + Merton/Kou Jump MC oracle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SvjMcConfig {
+    /// Total draws, including a final singleton for an odd antithetic count.
     pub n_paths: usize,
     pub steps_per_year: usize,
     pub seed: u64,
@@ -946,6 +841,82 @@ impl SvjMcConfig {
     }
 }
 
+// The deterministic intensity grid is shared by all paths. The work bound
+// also keeps step indices in the first of the four disjoint Philox ranges.
+#[derive(Default)]
+struct JumpGrid<T> {
+    // Poisson mean and compensated log carry for each physical step.
+    steps: Vec<(T, T)>,
+    compensator: Option<T>,
+    active_zero: Vec<(u32, T)>,
+    expected_jumps: f64,
+}
+
+impl<T: Real> JumpGrid<T> {
+    fn append(
+        &mut self,
+        config: &SvjMcConfig,
+        params: &SvjPideParams<T>,
+        start: f64,
+        duration: T,
+        minimum_steps: usize,
+    ) -> Result<(T, std::ops::Range<usize>), SvjPideError> {
+        let n =
+            ((duration.val() * config.steps_per_year as f64).ceil() as usize).max(minimum_steps);
+        let first = self.steps.len();
+        let end = first.saturating_add(n);
+        let cap = MAX_SVJ_GRID_NODES.min(MAX_SVJ_WORK_UNITS / config.n_paths);
+        if end > cap {
+            return Err(SvjPideError::WorkCapExceeded {
+                requested: end,
+                cap,
+            });
+        }
+        let dt = duration / n as f64;
+        let base = T::from_f64(start);
+        for i in 0..n {
+            let rate = params
+                .intensity
+                .step_average(base + dt * i as f64, base + dt * (i + 1) as f64);
+            let mu = rate * dt;
+            if !mu.all_lanes_finite() || mu.val() < 0. {
+                return Err(SvjPideError::InvalidParameters("invalid Poisson step mean"));
+            }
+            if mu.val() == 0. && mu.has_nonzero_derivative_lanes() {
+                self.active_zero.push(((first + i) as u32, mu));
+            }
+            // A passive zero does not require the jump's exponential moment.
+            let adjustment = if rate.val() == 0. && !rate.has_nonzero_derivative_lanes() {
+                T::zero()
+            } else {
+                rate * *self
+                    .compensator
+                    .get_or_insert_with(|| params.jump_law.jump_compensator())
+            };
+            let drift = (params.r - params.q - adjustment) * dt;
+            if !drift.all_lanes_finite() {
+                return Err(SvjPideError::NonFiniteResult(
+                    "invalid compensated SVJ drift",
+                ));
+            }
+            self.expected_jumps += mu.val();
+            self.steps.push((mu, drift));
+        }
+        let passes = if self.active_zero.is_empty() { 1 } else { 3 };
+        let work = end
+            .saturating_add(self.expected_jumps.ceil() as usize)
+            .saturating_mul(config.n_paths)
+            .saturating_mul(passes);
+        if work > MAX_SVJ_WORK_UNITS {
+            return Err(SvjPideError::WorkCapExceeded {
+                requested: work,
+                cap: MAX_SVJ_WORK_UNITS,
+            });
+        }
+        Ok((dt, first..end))
+    }
+}
+
 /// Monte Carlo estimate and standard error from [`SvjQeJumpMcOracle`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SvjMcEstimate<T: Real = f64> {
@@ -958,6 +929,8 @@ pub struct SvjMcEstimate<T: Real = f64> {
 /// Compound Poisson Merton/Kou Jump Monte Carlo oracle for independent verification
 /// of SVJ European, Barrier (with Brownian-bridge diffusion hit + jump-overshoot
 /// rebates), Cliquet, Reverse Cliquet, and Napoleon PIDE prices.
+/// The work estimate includes time steps, expected jumps, and two extra path
+/// evaluations for first- and second-order AD at zero intensity.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SvjQeJumpMcOracle {
     pub config: SvjMcConfig,
@@ -967,6 +940,17 @@ impl SvjQeJumpMcOracle {
     pub fn new(config: SvjMcConfig) -> Result<Self, SvjPideError> {
         config.validate()?;
         Ok(Self { config })
+    }
+
+    fn known<T: Real>(&self, price: T) -> Result<SvjMcEstimate<T>, SvjPideError> {
+        if !price.all_lanes_finite() {
+            return Err(SvjPideError::NonFiniteResult("non-finite SVJ MC estimate"));
+        }
+        Ok(SvjMcEstimate {
+            price,
+            std_error: 0.,
+            n_paths: self.config.n_paths,
+        })
     }
 
     /// Price a European call or put via QE + Merton/Kou Jump MC.
@@ -990,48 +974,40 @@ impl SvjQeJumpMcOracle {
                 ));
             }
             if expiry.val() == 0.0 {
-                let pay = if is_call {
-                    (params.spot - strike).max_val(T::zero())
-                } else {
-                    (strike - params.spot).max_val(T::zero())
-                };
-                if !pay.all_lanes_finite() {
-                    return Err(SvjPideError::NonFiniteResult("non-finite SVJ MC estimate"));
-                }
-                return Ok(SvjMcEstimate {
-                    price: pay,
-                    std_error: 0.0,
-                    n_paths: self.config.n_paths,
-                });
+                return self.known(intrinsic(params.spot, strike, is_call));
             }
-            let n_steps =
-                ((expiry.val() * self.config.steps_per_year as f64).ceil() as usize).max(8);
-            let dt = expiry / n_steps as f64;
+            let mut grid = JumpGrid::default();
+            let (dt, steps) = grid.append(&self.config, params, 0., expiry, 8)?;
+            if params.deterministic() {
+                return self.known(deterministic_vanilla(
+                    (params.spot, strike, params.r, params.q, expiry),
+                    is_call,
+                    false,
+                ));
+            }
+            let moments = HestonQeMoments::new(params.kappa, dt);
             let df_t = (-params.r * expiry).exp();
-            let kappa_j = params.jump_law.jump_compensator();
             let rng = PhiloxRng::new(self.config.seed);
 
-            self.run_mc_samples(|sample_idx, anti| {
+            self.run_mc_samples(&grid, |sample_idx, anti, forced| {
                 let mut x = params.spot.ln();
                 let mut v = params.v0;
                 let mut log_lr = T::zero();
-                for s in 0..n_steps {
-                    let t0 = dt * s as f64;
-                    let t1 = dt * (s + 1) as f64;
-                    let bar_lam = params.intensity.step_average(t0, t1);
-                    let (dx_diff, v_next) = qe_step(
-                        params, v, dt, bar_lam, kappa_j, &rng, sample_idx, s as u32, anti,
-                    );
-                    let (dj, step_lr) = sample_compound_jump_with_lr(
+                for s in steps.clone() {
+                    let (mu, drift) = grid.steps[s];
+                    let (dx_diff, v_next, _, _) =
+                        qe_step(params, v, moments, drift, &rng, sample_idx, s as u32, anti);
+                    let (jumps, step_lr) = sample_jumps(
                         &params.jump_law,
-                        bar_lam * dt,
+                        mu,
                         &rng,
                         sample_idx,
                         s as u32,
                         anti,
-                    );
+                        forced,
+                    )?;
                     log_lr += step_lr;
-                    x += dx_diff + dj;
+                    x += dx_diff + jumps.fold(T::zero(), |a, b| a + b);
                     v = v_next;
                 }
                 let spot_t = x.exp();
@@ -1040,7 +1016,7 @@ impl SvjQeJumpMcOracle {
                 } else {
                     (strike - spot_t).max_val(T::zero())
                 };
-                df_t * pay * log_lr.exp()
+                Ok(df_t * pay * log_lr.exp())
             })
         })
     }
@@ -1048,6 +1024,10 @@ impl SvjQeJumpMcOracle {
     /// Price a single or double barrier option (with `RebateAtHit` or `RebateAtExpiry`,
     /// Brownian-bridge continuous diffusion monitoring, and exact jump-overshoot detection)
     /// via QE + Merton/Kou Jump MC.
+    ///
+    /// Bridges use the simulated variance clock with jumps at step midpoints.
+    /// Hit-time discounting uses the midpoint of the crossed subinterval.
+    /// Pathwise derivatives freeze the sampled crossing decisions.
     pub fn price_barrier<T: Real>(
         &self,
         params: &SvjPideParams<T>,
@@ -1058,90 +1038,62 @@ impl SvjQeJumpMcOracle {
             params.validate()?;
             spec.validate()?;
 
-            let spot_v = params.spot.val();
-            let breached0 = spec.lower_barrier.is_some_and(|l| spot_v <= l)
-                || spec.upper_barrier.is_some_and(|u| spot_v >= u);
-            let is_ki = matches!(
-                spec.kind,
-                SvjBarrierKind::UpIn | SvjBarrierKind::DownIn | SvjBarrierKind::DoubleKnockIn
-            );
-            if breached0 {
+            let is_ki = spec.knock_in();
+            if spec.touched(params.spot.val()) {
                 if is_ki {
                     return self.price_european(params, spec.strike, spec.expiry, spec.is_call);
                 } else {
-                    let pv = match spec.rebate_timing {
-                        SvjRebateTiming::RebateAtHit => spec.rebate,
-                        SvjRebateTiming::RebateAtExpiry => {
-                            spec.rebate * (-params.r * spec.expiry).exp()
-                        }
-                    };
-                    if !pv.all_lanes_finite() {
-                        return Err(SvjPideError::NonFiniteResult("non-finite SVJ MC estimate"));
-                    }
-                    return Ok(SvjMcEstimate {
-                        price: pv,
-                        std_error: 0.0,
-                        n_paths: self.config.n_paths,
-                    });
+                    return self.known(spec.hit_rebate(params.r, T::zero()));
                 }
             }
             if spec.expiry.val() == 0.0 {
-                let pay = if is_ki {
+                return self.known(if is_ki {
                     spec.rebate
-                } else if spec.is_call {
-                    (params.spot - spec.strike).max_val(T::zero())
                 } else {
-                    (spec.strike - params.spot).max_val(T::zero())
-                };
-                if !pay.all_lanes_finite() {
-                    return Err(SvjPideError::NonFiniteResult("non-finite SVJ MC estimate"));
-                }
-                return Ok(SvjMcEstimate {
-                    price: pay,
-                    std_error: 0.0,
-                    n_paths: self.config.n_paths,
+                    intrinsic(params.spot, spec.strike, spec.is_call)
                 });
             }
 
             let ln_l = spec.lower_barrier.map(f64::ln);
             let ln_u = spec.upper_barrier.map(f64::ln);
-            let n_steps =
-                ((spec.expiry.val() * self.config.steps_per_year as f64).ceil() as usize).max(16);
-            let dt = spec.expiry / n_steps as f64;
+            let mut grid = JumpGrid::default();
+            let (dt, steps) = grid.append(&self.config, params, 0., spec.expiry, 16)?;
+            if params.deterministic() {
+                return self.known(spec.deterministic_price(params)?.0);
+            }
+            let moments = HestonQeMoments::new(params.kappa, dt);
             let df_t = (-params.r * spec.expiry).exp();
-            let kappa_j = params.jump_law.jump_compensator();
             let rng = PhiloxRng::new(self.config.seed);
 
-            self.run_mc_samples(|sample_idx, anti| {
+            self.run_mc_samples(&grid, |sample_idx, anti, forced| {
                 let mut x = params.spot.ln();
                 let mut v = params.v0;
                 let mut hit = false;
                 let mut hit_time = spec.expiry;
                 let mut log_lr = T::zero();
 
-                for s in 0..n_steps {
-                    let t0 = dt * s as f64;
-                    let t1 = dt * (s + 1) as f64;
-                    let bar_lam = params.intensity.step_average(t0, t1);
-                    let (dx_diff, v_next) = qe_step(
-                        params, v, dt, bar_lam, kappa_j, &rng, sample_idx, s as u32, anti,
-                    );
-                    let (jumps, step_lr) = sample_individual_jumps_with_lr(
+                for s in steps.clone() {
+                    let (mu, drift) = grid.steps[s];
+                    let (dx_diff, v_next, var_step, z_mid) =
+                        qe_step(params, v, moments, drift, &rng, sample_idx, s as u32, anti);
+                    let (jumps, step_lr) = sample_jumps(
                         &params.jump_law,
-                        bar_lam * dt,
+                        mu,
                         &rng,
                         sample_idx,
                         s as u32,
                         anti,
-                    );
+                        forced,
+                    )?;
                     log_lr += step_lr;
                     let u_aux = rng.uniform4(
                         sample_idx.wrapping_mul(2).wrapping_add(u64::from(anti)),
                         (s as u32).wrapping_add(0x4000_0000),
                     );
-                    let var_step = (0.5 * (v.val() + v_next.val()) * dt.val()).max(0.0);
+                    let t0 = dt * s as f64;
+                    let t1 = dt * (s + 1) as f64;
 
-                    if jumps.is_empty() {
+                    if jumps.len() == 0 {
                         let x_next = x + dx_diff;
                         if !hit
                             && check_diffusive_hit(
@@ -1159,8 +1111,10 @@ impl SvjQeJumpMcOracle {
                         }
                         x = x_next;
                     } else {
-                        // Strang-split half diffusion -> sequential jumps -> half diffusion.
-                        let x_mid = x + dx_diff * 0.5;
+                        // Conditional midpoint in variance time. The two halves
+                        // must sum to the original stock draw, even with no jump size.
+                        let bridge = z_mid * var_step.sqrt() * 0.5;
+                        let x_mid = x + (dx_diff * 0.5 + bridge);
                         if !hit
                             && check_diffusive_hit(
                                 x.val(),
@@ -1183,7 +1137,7 @@ impl SvjQeJumpMcOracle {
                                 hit_time = (t0 + t1) * 0.5;
                             }
                         }
-                        let x_next = x_cur + dx_diff * 0.5;
+                        let x_next = x_cur + (dx_diff * 0.5 - bridge);
                         if !hit
                             && check_diffusive_hit(
                                 x_cur.val(),
@@ -1232,7 +1186,7 @@ impl SvjQeJumpMcOracle {
                     };
                     df_t * pay
                 };
-                raw_pv * log_lr.exp()
+                Ok(raw_pv * log_lr.exp())
             })
         })
     }
@@ -1248,388 +1202,181 @@ impl SvjQeJumpMcOracle {
             params.validate()?;
             spec.validate()?;
 
-            let m_periods = spec.reset_times.len();
             let total_t = spec.expiry();
             let df_t = (-params.r * total_t).exp();
-            let kappa_j = params.jump_law.jump_compensator();
             let rng = PhiloxRng::new(self.config.seed);
 
-            // Build per-period substep counts.
-            let mut per_steps = Vec::with_capacity(m_periods);
-            let mut per_starts = Vec::with_capacity(m_periods);
-            let mut prev_t = 0.0_f64;
+            let mut grid = JumpGrid::default();
+            let mut periods = Vec::new();
+            let mut prev_t = 0.;
             for &t_end in &spec.reset_times {
-                let dt_p = t_end - prev_t;
-                let ns = ((dt_p * self.config.steps_per_year as f64).ceil() as usize).max(4);
-                per_steps.push((dt_p, ns));
-                per_starts.push(prev_t);
+                let (dt, steps) =
+                    grid.append(&self.config, params, prev_t, T::from_f64(t_end - prev_t), 4)?;
+                periods.push((HestonQeMoments::new(params.kappa, dt), steps));
                 prev_t = t_end;
             }
+            if params.deterministic() {
+                return self.known(spec.deterministic_price(params)?);
+            }
 
-            self.run_mc_samples(|sample_idx, anti| {
+            self.run_mc_samples(&grid, |sample_idx, anti, forced| {
                 let mut v = params.v0;
                 let mut z_state = T::zero();
-                let mut step_counter = 0_u32;
                 let mut log_lr = T::zero();
 
-                for p_idx in 0..m_periods {
-                    let (dt_p, ns) = per_steps[p_idx];
-                    let dt = T::from_f64(dt_p / ns as f64);
-                    let t_base = per_starts[p_idx];
+                for (p_idx, &(moments, ref steps)) in periods.iter().enumerate() {
                     let mut y_per = T::zero();
-
-                    for s in 0..ns {
-                        let t0 = T::from_f64(t_base) + dt * s as f64;
-                        let t1 = T::from_f64(t_base) + dt * (s + 1) as f64;
-                        let bar_lam = params.intensity.step_average(t0, t1);
-                        let (dy_diff, v_next) = qe_step(
-                            params,
-                            v,
-                            dt,
-                            bar_lam,
-                            kappa_j,
-                            &rng,
-                            sample_idx,
-                            step_counter,
-                            anti,
-                        );
-                        let (dj, step_lr) = sample_compound_jump_with_lr(
+                    for s in steps.clone() {
+                        let (mu, drift) = grid.steps[s];
+                        let (dy_diff, v_next, _, _) =
+                            qe_step(params, v, moments, drift, &rng, sample_idx, s as u32, anti);
+                        let (jumps, step_lr) = sample_jumps(
                             &params.jump_law,
-                            bar_lam * dt,
+                            mu,
                             &rng,
                             sample_idx,
-                            step_counter,
+                            s as u32,
                             anti,
-                        );
+                            forced,
+                        )?;
                         log_lr += step_lr;
-                        y_per += dy_diff + dj;
+                        y_per += dy_diff + jumps.fold(T::zero(), |a, b| a + b);
                         v = v_next;
-                        step_counter = step_counter.wrapping_add(1);
                     }
                     let ret = y_per.exp_m1();
                     z_state = apply_reset_transition(spec, p_idx + 1, z_state, ret);
                 }
 
-                df_t * spec.terminal_payoff(z_state) * log_lr.exp()
+                Ok(df_t * spec.terminal_payoff(z_state) * log_lr.exp())
             })
         })
     }
 
-    fn run_mc_samples<T: Real, F>(&self, eval_path: F) -> Result<SvjMcEstimate<T>, SvjPideError>
+    fn run_mc_samples<T: Real, F>(
+        &self,
+        grid: &JumpGrid<T>,
+        eval_path: F,
+    ) -> Result<SvjMcEstimate<T>, SvjPideError>
     where
-        F: Fn(u64, bool) -> T,
+        F: Fn(u64, bool, &[u32]) -> Result<T, SvjPideError>,
     {
-        let (n_samples, use_anti) = if self.config.antithetic {
-            (self.config.n_paths.div_ceil(2), true)
-        } else {
-            (self.config.n_paths, false)
+        let rng = PhiloxRng::new(self.config.seed);
+        let path = |idx, anti| -> Result<T, SvjPideError> {
+            let base = eval_path(idx, anti, &[])?;
+            if grid.active_zero.is_empty() {
+                return Ok(base);
+            }
+            // At zero intensity the Poisson score is singular. The first
+            // two derivatives are add-one and add-two payoff differences.
+            // Sample their step sums uniformly with common random numbers.
+            let n = grid.active_zero.len() as f64;
+            let u = rng.uniform4(2 * idx + u64::from(anti), u32::MAX);
+            let (i, a) = grid.active_zero[(u[0] * n) as usize];
+            let (j, b) = grid.active_zero[(u[1] * n) as usize];
+            let one = eval_path(idx, anti, &[i])?;
+            let two = eval_path(idx, anti, &[i, j])?;
+            let delta = one - base;
+            // In expectation the two single-insertion terms are equal.
+            Ok(base + (a * n) * (delta + (b * (0.5 * n)) * ((two - one) - delta)))
         };
-        let mut sum = T::zero();
-        let mut mean_f = 0.0_f64;
-        let mut m2_f = 0.0_f64;
-
-        for idx in 0..n_samples {
-            let sample = if use_anti {
-                let p0 = eval_path(idx as u64, false);
-                let p1 = eval_path(idx as u64, true);
-                (p0 + p1) * 0.5
-            } else {
-                eval_path(idx as u64, false)
-            };
-            sum += sample;
-            let x = sample.val();
-            let k = (idx + 1) as f64;
-            let delta = x - mean_f;
-            mean_f += delta / k;
-            m2_f += delta * (x - mean_f);
+        let SvjMcConfig {
+            n_paths,
+            antithetic,
+            ..
+        } = self.config;
+        let mut stats = AntitheticStats::new(antithetic);
+        let invalid = |_| SvjPideError::NonFiniteResult("invalid SVJ MC moments");
+        let mut mean = AntitheticMean::new(antithetic);
+        for i in 0..n_paths {
+            let idx = if antithetic { i / 2 } else { i };
+            let value = path(idx as u64, antithetic && i % 2 == 1)?;
+            stats.push(value.val()).map_err(invalid)?;
+            mean.push(value);
         }
-
-        let price = sum / n_samples as f64;
+        let (_, std_error) = stats.finish().map_err(invalid)?;
+        let price = mean.finish().map_err(invalid)?;
         if !price.all_lanes_finite() {
             return Err(SvjPideError::NonFiniteResult("non-finite SVJ MC estimate"));
         }
-        let variance = if n_samples > 1 {
-            m2_f / (n_samples - 1) as f64
-        } else {
-            0.0
-        };
-        let std_error = (variance.max(0.0) / n_samples as f64).sqrt();
         Ok(SvjMcEstimate {
             price,
             std_error,
-            n_paths: if use_anti { n_samples * 2 } else { n_samples },
+            n_paths,
         })
     }
-}
-
-#[inline]
-fn passive_zero<T: Real>(x: T) -> bool {
-    x.val() == 0.0 && !x.has_nonzero_derivative_lanes()
-}
-
-#[inline]
-fn smooth_softplus<T: Real>(x: T, eps: f64) -> T {
-    let u = x / eps;
-    match u.val() {
-        v if v > 40.0 => x,
-        v if v < -40.0 => T::zero(),
-        v if v >= 0.0 => x + (-u).exp().ln_1p() * eps,
-        _ => u.exp().ln_1p() * eps,
-    }
-}
-
-#[inline]
-fn smooth_quintic<T: Real>(x: T, lo: f64, hi: f64) -> T {
-    if x.val() <= lo {
-        return T::zero();
-    }
-    if x.val() >= hi {
-        return T::one();
-    }
-    let u = (x - lo) / (hi - lo);
-    let u2 = u * u;
-    u2 * u * (T::from_f64(10.0) - u * 15.0 + u2 * 6.0)
-}
-
-#[inline]
-fn smooth_upper_bound<T: Real>(x: T, ceil: T, delta: f64) -> T {
-    let diff = ceil - x;
-    if diff.val() >= delta {
-        return x;
-    }
-    if diff.val() <= -delta {
-        return ceil;
-    }
-    let t = (diff + delta) / (2.0 * delta);
-    let t2 = t * t;
-    let t3 = t2 * t;
-    ceil - (t3 * 2.0 - t3 * t) * delta
-}
-
-#[inline]
-fn neg_log_norm_cdf_f64(x: f64) -> f64 {
-    if x >= -25.0 {
-        return -x.norm_cdf().ln();
-    }
-    let ax = -x;
-    0.5 * ax * ax + (ax * std::f64::consts::TAU.sqrt()).ln() - (-(1.0 / (ax * ax))).ln_1p()
-}
-
-/// Positivity-preserving $C^2$-quintic-blended Andersen–QE CIR variance step returning
-/// `(v_next, (v_next - m) / sigma_v)` with `sigma_v` factored out algebraically on the
-/// quadratic branch so both primal values and `<T: Real>` tangents are $C^\infty$ at `sigma_v = 0`.
-fn qe_variance_step_centered<T: Real>(m: T, sigma_v: T, vf: T, z: f64) -> (T, T) {
-    if passive_zero(sigma_v) {
-        let v_next = m.max_val(T::zero());
-        let dv_over_sig = if vf.val() > 1e-30 {
-            vf.sqrt() * z
-        } else {
-            T::zero()
-        };
-        return (v_next, dv_over_sig);
-    }
-    if m.val() <= 1e-30 {
-        return (T::zero(), T::zero());
-    }
-    if vf.val() <= 1e-30 {
-        return (m.max_val(T::zero()), T::zero());
-    }
-    let sqrt_vf = vf.sqrt();
-    let s_m_hat = sqrt_vf / m;
-    let sm = sigma_v * s_m_hat;
-    let psi = sm * sm;
-
-    let quad = || {
-        let tmp = T::from_f64(2.0) - psi;
-        let denom_r = (tmp + (tmp * 2.0).sqrt()).sqrt();
-        let r_hat = s_m_hat / denom_r;
-        let r = sigma_v * r_hat;
-        let inv_1pr2 = T::one() / (T::one() + r * r);
-        let u = T::one() + r * z;
-        let v_next = (m * inv_1pr2) * u * u;
-        let dv_over_sig =
-            (m * inv_1pr2) * (r_hat * (2.0 * z) + sigma_v * r_hat * r_hat * (z * z - 1.0));
-        (v_next, dv_over_sig)
-    };
-
-    let exp_b = || {
-        let omp = T::from_f64(2.0) / (psi + T::one());
-        let v_next = (m / omp) * smooth_softplus(omp.ln() + neg_log_norm_cdf_f64(-z), 1e-3);
-        let dv_over_sig = (v_next - m) / sigma_v;
-        (v_next, dv_over_sig)
-    };
-
-    if psi.val() <= 1.2 {
-        quad()
-    } else if psi.val() >= 1.8 {
-        exp_b()
-    } else {
-        let w = smooth_quintic(psi, 1.2, 1.8);
-        let (vq, dq) = quad();
-        let (ve, de) = exp_b();
-        (vq * (T::one() - w) + ve * w, dq * (T::one() - w) + de * w)
-    }
-}
-
-/// Martingale-preserving centered log-MGF $\ln \mathbb{E}[\exp(A_{\mathrm{eff}}(v_{\mathrm{next}} - m))]$
-/// with smooth pole-saturated coupling `sig_a_eff = sigma_v * A_eff`.
-fn qe_centered_log_mgf_capped<T: Real>(m: T, sigma_v: T, vf: T, sig_a: T) -> (T, T) {
-    if passive_zero(sigma_v) {
-        return (sig_a * sig_a * vf.max_val(T::zero()) * 0.5, sig_a);
-    }
-    if m.val() <= 1e-30 || vf.val() <= 1e-30 {
-        return (T::zero(), sig_a);
-    }
-    let sqrt_vf = vf.sqrt();
-    let s_m_hat = sqrt_vf / m;
-    let sm = sigma_v * s_m_hat;
-    let psi = sm * sm;
-
-    let a_hat_opt = if psi.val() < 1.8 {
-        let tmp = T::from_f64(2.0) - psi;
-        let denom_r = (tmp + (tmp * 2.0).sqrt()).sqrt();
-        let r_hat = s_m_hat / denom_r;
-        let r = sigma_v * r_hat;
-        Some(m * r_hat * r_hat / (T::one() + r * r))
-    } else {
-        None
-    };
-
-    let sig_a_eff = if sigma_v.val() > 1e-18 {
-        let exp_pole = sigma_v * (T::from_f64(2.0) / (psi + T::one())) / m;
-        let cap_opt = if psi.val() >= 1.2 {
-            Some(exp_pole * 0.85)
-        } else {
-            let denom_q = a_hat_opt.unwrap() * sigma_v * 2.0;
-            if denom_q.val() > 1e-18 {
-                let quad_pole = T::one() / denom_q;
-                if psi.val() <= 0.8 {
-                    Some(quad_pole * 0.85)
-                } else {
-                    let w_c = smooth_quintic(psi, 0.8, 1.2);
-                    Some((quad_pole * (T::one() - w_c) + exp_pole * w_c) * 0.85)
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(cap) = cap_opt {
-            let delta = (0.1 * cap.val()).max(1e-12);
-            smooth_upper_bound(sig_a, cap, delta)
-        } else {
-            sig_a
-        }
-    } else {
-        sig_a
-    };
-
-    let quad_mgf = || {
-        let a_hat = a_hat_opt.unwrap();
-        let a_a = a_hat * sigma_v * sig_a_eff;
-        let one_m_2aa = T::one() - a_a * 2.0;
-        let two_m_a_a2 = m * a_hat * sig_a_eff * sig_a_eff * 2.0;
-        let rat = (two_m_a_a2 - a_a * a_a * 2.0) / one_m_2aa;
-        let two_aa = a_a * 2.0;
-        let log_rem = if two_aa.val().abs() < 1e-2 {
-            let mut pow = two_aa * two_aa;
-            let mut sum = pow * 0.25;
-            for n in 3..=10 {
-                pow *= two_aa;
-                sum += pow / (2.0 * n as f64);
-            }
-            sum
-        } else {
-            -(-two_aa).ln_1p() * 0.5 - a_a
-        };
-        rat + log_rem
-    };
-
-    let exp_mgf = || {
-        let omp = T::from_f64(2.0) / (psi + T::one());
-        let a_val = sig_a_eff / sigma_v;
-        let am_over_omp = a_val * m / omp;
-        let denom = T::one() - am_over_omp;
-        let arg = T::one() - omp + omp / denom;
-        arg.ln() - a_val * m
-    };
-
-    let log_mgf = if psi.val() <= 1.2 {
-        quad_mgf()
-    } else if psi.val() >= 1.8 {
-        exp_mgf()
-    } else {
-        let w = smooth_quintic(psi, 1.2, 1.8);
-        quad_mgf() * (T::one() - w) + exp_mgf() * w
-    };
-    (log_mgf, sig_a_eff)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn qe_step<T: Real>(
     params: &SvjPideParams<T>,
     v: T,
-    dt: T,
-    bar_lambda: T,
-    kappa_j: T,
+    moments: HestonQeMoments<T>,
+    drift: T,
     rng: &PhiloxRng,
     path_idx: u64,
     step_idx: u32,
     antithetic: bool,
-) -> (T, T) {
+) -> (T, T, f64, f64) {
     let n4 = rng.normal4(path_idx, step_idx);
     let sign = if antithetic { -1.0 } else { 1.0 };
     let z_v = n4[0] * sign;
     let z_x = n4[1] * sign;
 
-    let kdt = params.kappa * dt;
-    let e_kdt = (-kdt).exp();
-    let one_m_e = -(-kdt).exp_m1();
-    let dec = decay_ratio(kdt);
-    let phi1 = dt * dec;
-    let c_kappa = dec / decay_ratio(kdt * 2.0);
-    let m = params.theta + (v - params.theta) * e_kdt;
-    let v_det_int = params.theta * dt + (v - params.theta) * phi1;
-    let vf = phi1 * (v * e_kdt + params.theta * (one_m_e * 0.5));
-
-    let (v_next, dv_over_sig) = qe_variance_step_centered(m, params.sigma_v, vf, z_v);
-    let v_bar = (v_det_int + (v_next - m) * (dt * 0.5)).max_val(T::zero());
-
-    let drift = (params.r - params.q - bar_lambda * kappa_j) * dt;
+    let dt = moments.dt();
+    let (m, vf, v_det_int) = moments.evaluate(v, params.theta);
     let rho = params.rho;
-    let sig_a = rho * c_kappa - rho * rho * dt * 0.25 * params.sigma_v;
-    let (log_mgf, sig_a_eff) = qe_centered_log_mgf_capped(m, params.sigma_v, vf, sig_a);
+    let (v_next, log_factor) = ql_models::smooth_heston_qe_step(
+        m,
+        params.sigma_v,
+        vf,
+        T::from_f64(z_v),
+        rho,
+        v_det_int,
+        dt,
+    );
+    let v_bar = (v_det_int + (v_next - m) * (dt * 0.5)).max_val(T::zero());
     let one_minus_rho2 = (T::one() - rho * rho).max_val(T::zero());
     let diff_var = (one_minus_rho2 * v_bar).max_val(T::zero());
-    let orth_term = if diff_var.val() > 1e-30 {
+    let orth_term = if diff_var.val() > 0. {
         diff_var.sqrt() * z_x
     } else {
         T::zero()
     };
-    let dx = drift - log_mgf - one_minus_rho2 * v_bar * 0.5 + sig_a_eff * dv_over_sig + orth_term;
-    (dx, v_next)
+    let dx = drift + log_factor - one_minus_rho2 * v_bar * 0.5 + orth_term;
+    (dx, v_next, v_bar.val(), n4[2] * sign)
 }
 
-fn sample_poisson_count(
-    mean: f64,
-    rng: &PhiloxRng,
-    path_idx: u64,
-    step_idx: u32,
-    anti: bool,
-) -> usize {
-    if mean <= 0.0 {
-        return 0;
-    }
-    let pid = path_idx.wrapping_mul(2).wrapping_add(u64::from(anti));
-    let u = rng.uniform4(pid, step_idx.wrapping_add(0x8000_0000))[0];
+fn sample_poisson_count(mean: f64, u: f64) -> Result<usize, SvjPideError> {
     let mut p = (-mean).exp();
-    let mut cdf = p;
-    let mut k = 0usize;
-    while u > cdf && k < 64 {
-        k += 1;
-        p *= mean / k as f64;
-        cdf += p;
+    if p.is_normal() {
+        let mut cdf = p;
+        let mut k = 0;
+        while u > cdf {
+            k += 1;
+            p *= mean / k as f64;
+            if cdf + p == cdf {
+                return Err(SvjPideError::NonFiniteResult("stalled Poisson inversion"));
+            }
+            cdf += p;
+        }
+        return Ok(k);
     }
-    k
+    // When the initial mass underflows, invert Q(k+1, mean) directly.
+    // Above 708 the Poisson tail at twice the mean is below 2^-33,
+    // the smallest distance of a Philox midpoint uniform from one.
+    let (mut lo, mut hi) = (0, (2. * mean).ceil() as usize);
+    while lo < hi {
+        let k = lo + (hi - lo) / 2;
+        let (tail, cdf) = try_incomplete_gamma_pq_f64(k as f64 + 1., mean)
+            .map_err(|_| SvjPideError::NonFiniteResult("failed Poisson inversion"))?;
+        let reached = if u > 0.5 { tail <= 1. - u } else { u <= cdf };
+        if reached {
+            hi = k;
+        } else {
+            lo = k + 1;
+        }
+    }
+    Ok(lo)
 }
 
 fn sample_one_jump<T: Real>(
@@ -1674,48 +1421,34 @@ fn sample_one_jump<T: Real>(
 fn poisson_step_log_lr<T: Real>(n_jumps: usize, mu: T) -> T {
     let mu_v = mu.val();
     if mu_v > 0.0 && mu.has_nonzero_derivative_lanes() {
+        if n_jumps == 0 {
+            return -(mu - mu_v);
+        }
         T::from_f64(n_jumps as f64) * (mu / mu_v).ln() - (mu - mu_v)
     } else {
         T::zero()
     }
 }
 
-fn sample_compound_jump_with_lr<T: Real>(
-    law: &SvjJumpLaw<T>,
+fn sample_jumps<'a, T: Real>(
+    law: &'a SvjJumpLaw<T>,
     mu: T,
-    rng: &PhiloxRng,
+    rng: &'a PhiloxRng,
     path_idx: u64,
     step_idx: u32,
     anti: bool,
-) -> (T, T) {
-    let n_jumps = sample_poisson_count(mu.val(), rng, path_idx, step_idx, anti);
-    let mut total = T::zero();
-    for k in 0..n_jumps {
-        total += sample_one_jump(law, rng, path_idx, step_idx, anti, k as u32);
-    }
-    (total, poisson_step_log_lr(n_jumps, mu))
-}
-
-fn sample_individual_jumps_with_lr<T: Real>(
-    law: &SvjJumpLaw<T>,
-    mu: T,
-    rng: &PhiloxRng,
-    path_idx: u64,
-    step_idx: u32,
-    anti: bool,
-) -> (Vec<T>, T) {
-    let n_jumps = sample_poisson_count(mu.val(), rng, path_idx, step_idx, anti);
-    let lr = poisson_step_log_lr(n_jumps, mu);
-    if n_jumps == 0 {
-        return (Vec::new(), lr);
-    }
-    let mut out = Vec::with_capacity(n_jumps);
-    for k in 0..n_jumps {
-        out.push(sample_one_jump(
-            law, rng, path_idx, step_idx, anti, k as u32,
-        ));
-    }
-    (out, lr)
+    forced: &[u32],
+) -> Result<(impl ExactSizeIterator<Item = T> + 'a, T), SvjPideError> {
+    let count = if mu.val() == 0. {
+        forced.iter().filter(|&&s| s == step_idx).count()
+    } else {
+        let pid = path_idx * 2 + u64::from(anti);
+        let u = rng.uniform4(pid, step_idx + 0x8000_0000)[0];
+        sample_poisson_count(mu.val(), u)?
+    };
+    let jumps =
+        (0..count).map(move |k| sample_one_jump(law, rng, path_idx, step_idx, anti, k as u32));
+    Ok((jumps, poisson_step_log_lr(count, mu)))
 }
 
 #[inline]
@@ -1736,20 +1469,37 @@ fn check_diffusive_hit(
     if is_outside(x0, ln_l, ln_u) || is_outside(x1, ln_l, ln_u) {
         return true;
     }
-    if var_step <= 1e-18 {
+    if var_step <= 0. {
         return false;
     }
-    if let Some(l) = ln_l {
-        let p_hit = (-2.0 * (x0 - l) * (x1 - l) / var_step).exp();
-        if u_lo < p_hit {
-            return true;
-        }
+    let hit = |wall: f64| (-2. * (x0 - wall) * (x1 - wall) / var_step).exp();
+    let p_lo = ln_l.map_or(0., hit);
+    if u_lo < p_lo {
+        return true;
     }
-    if let Some(u) = ln_u {
-        let p_hit = (-2.0 * (u - x0) * (u - x1) / var_step).exp();
-        if u_hi < p_hit {
-            return true;
-        }
+    let Some(upper) = ln_u else { return false };
+    let p_hi = hit(upper);
+    let Some(lower) = ln_l else {
+        return u_hi < p_hi;
+    };
+    // Sample the upper hit conditional on no lower hit. The probability
+    // of an upper-only hit is between p_hi - p_lo and p_hi.
+    let threshold = u_hi * (1. - p_lo);
+    if threshold >= p_hi {
+        return false;
     }
-    false
+    if threshold < p_hi - p_lo {
+        return true;
+    }
+    let [x0, x1, lo, hi] = [x0, x1, lower, upper].map(Wide::from_f64);
+    let log_survival = corridor_cell_log_survival(
+        x0 - lo,
+        hi - x0,
+        x1 - lo,
+        hi - x1,
+        hi - lo,
+        x1 - x0,
+        Wide::from_f64(var_step),
+    );
+    (1. - u_hi) * (1. - p_lo) > log_survival.to_f64().exp()
 }

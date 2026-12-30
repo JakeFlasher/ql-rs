@@ -171,7 +171,9 @@ impl ListedEnergyFuture {
         if curve.index() != &self.index {
             return Err(EnergyError::WrongIndex);
         }
-        self.quote(snapshot, kind, curve.forward_price(self.delivery)?)
+        TapeScope::rollback_on_err(|| {
+            self.quote(snapshot, kind, curve.forward_price(self.delivery)?)
+        })
     }
     /// Smooth money change from the supplied trade or official settlement.
     /// From the original trade this is lifetime marked P&L, **not** today's

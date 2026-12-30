@@ -63,11 +63,12 @@ fn panel_factor_features(observation: &CbPanelObservation) -> [f64; 6] {
     [
         1.0,
         observation.lagged_market_clean_price,
-        observation.model_clean_price - observation.lagged_model_clean_price
-            + (observation.lagged_model_clean_price - observation.lagged_market_clean_price),
+        observation.model_clean_price - observation.lagged_market_clean_price,
         observation.underlying_equity_return * observation.conversion_value_parity,
-        (observation.conversion_value_parity / observation.bond_floor.max(1.0)).ln()
-            - 1e-4 * observation.credit_spread_bps * observation.equity_volatility,
+        ql_math::scaled_math::log_ratio(
+            observation.conversion_value_parity,
+            observation.bond_floor,
+        ) - 1e-4 * observation.credit_spread_bps * observation.equity_volatility,
         if observation.has_clause_event {
             1.0
         } else {
@@ -76,59 +77,50 @@ fn panel_factor_features(observation: &CbPanelObservation) -> [f64; 6] {
     ]
 }
 
-fn solve_panel_normal_equations<const N: usize>(
-    features: &[[f64; N]],
-    targets: &[f64],
+fn panel_weights<const N: usize>(
+    train: &[&CbPanelObservation],
+    features: fn(&CbPanelObservation) -> [f64; N],
     ridge_lambda: f64,
-) -> [f64; N] {
-    let mut matrix = vec![vec![0.0_f64; N + 1]; N];
-    for (row, values) in matrix.iter_mut().enumerate() {
-        values[row] = ridge_lambda;
-    }
-    for (feature, target) in features.iter().zip(targets.iter().copied()) {
-        for row in 0..N {
-            matrix[row][N] += feature[row] * target;
-            for col in 0..N {
-                matrix[row][col] += feature[row] * feature[col];
-            }
+) -> Result<[f64; N], crate::errors::CcbError> {
+    // Solve [X; sqrt(lambda) I] directly, including the intercept.
+    // The unregularized solution is minimum norm on the observed rank.
+    let mut design: Vec<_> = train.iter().map(|o| features(o).to_vec()).collect();
+    let mut targets: Vec<_> = train.iter().map(|o| o.market_clean_price).collect();
+    if ridge_lambda > 0.0 {
+        for j in 0..N {
+            let mut row = vec![0.0; N];
+            row[j] = ridge_lambda.sqrt();
+            design.push(row);
+            targets.push(0.);
         }
     }
-    for pivot in 0..N {
-        let mut best = pivot;
-        for row in (pivot + 1)..N {
-            if matrix[row][pivot].abs() > matrix[best][pivot].abs() {
-                best = row;
-            }
-        }
-        if best != pivot {
-            matrix.swap(best, pivot);
-        }
-        let diagonal = if matrix[pivot][pivot].abs() < 1e-12 {
-            1e-12
-        } else {
-            matrix[pivot][pivot]
-        };
-        for value in matrix[pivot].iter_mut().skip(pivot) {
-            *value /= diagonal;
-        }
-        for row in 0..N {
-            if row == pivot {
-                continue;
-            }
-            let multiplier = matrix[row][pivot];
-            if multiplier.abs() < 1e-18 {
-                continue;
-            }
-            for col in pivot..=N {
-                matrix[row][col] -= multiplier * matrix[pivot][col];
-            }
-        }
+    let factor = crate::calibration::DataSvd::checked(&design)?;
+    let weights = factor.solve(&targets, f64::EPSILON * design.len().max(N) as f64);
+    if !all_finite(&weights) {
+        return Err(crate::errors::CcbError::NonFiniteResult);
     }
-    let mut result = [0.0; N];
-    for row in 0..N {
-        result[row] = matrix[row][N];
+    Ok(std::array::from_fn(|j| weights[j]))
+}
+
+fn sample(values: impl Iterator<Item = f64>) -> Result<(f64, f64), crate::errors::CcbError> {
+    let mut stats = ql_math::sample_moments::MonteCarloMoments::default();
+    let error = |_| crate::errors::CcbError::NonFiniteResult;
+    for x in values {
+        stats.push(x).map_err(error)?;
     }
-    result
+    if stats.count() == 1 {
+        return Ok((stats.sample_mean().map_err(error)?, 0.));
+    }
+    let (mean, se) = stats.estimate().map_err(error)?;
+    let sd = se * (stats.count() as f64).sqrt();
+    if !sd.is_finite() {
+        return Err(crate::errors::CcbError::NonFiniteResult);
+    }
+    Ok((mean, sd))
+}
+
+fn standardized(x: f64, sd: f64) -> f64 {
+    if sd > 0.0 { x / sd } else { 0.0 }
 }
 
 fn panel_prediction<const N: usize>(weights: &[f64; N], features: &[f64; N]) -> f64 {
@@ -151,14 +143,19 @@ fn panel_rmse<const N: usize>(
             observation.market_clean_price - prediction
         })
         .collect::<Vec<_>>();
-    let mse = if residuals.is_empty() {
-        0.0
+    let scale = residuals.iter().map(|x| x.abs()).fold(0., f64::max);
+    let rmse = if scale == 0. {
+        0.
     } else {
-        residuals.iter().map(|value| value * value).sum::<f64>() / residuals.len() as f64
+        scale
+            * (residuals.iter().map(|x| (x / scale).powi(2)).sum::<f64>() / residuals.len() as f64)
+                .sqrt()
     };
-    (mse.sqrt(), residuals)
+    (rmse, residuals)
 }
 
+/// Fit through a complete date, choosing the closest feasible training size
+/// and the earlier cut on a tie. A flat sample has zero standardized signal.
 pub fn evaluate_cb_panel_relative_value_baseline(
     observations: &[CbPanelObservation],
     train_fraction: f64,
@@ -218,129 +215,93 @@ pub fn evaluate_cb_panel_relative_value_baseline(
             .cmp(&right.date_index)
             .then_with(|| left.bond_id.cmp(&right.bond_id))
     });
-    let train_count = ((observations.len() as f64 * train_fraction).round() as usize)
-        .clamp(4, observations.len() - 2);
-    let train = &ordered[..train_count];
-    let test = &ordered[train_count..];
-    let baseline_features = train
-        .iter()
-        .map(|observation| panel_baseline_features(observation))
-        .collect::<Vec<_>>();
-    let factor_features = train
-        .iter()
-        .map(|observation| panel_factor_features(observation))
-        .collect::<Vec<_>>();
-    let targets = train
-        .iter()
-        .map(|observation| observation.market_clean_price)
-        .collect::<Vec<_>>();
-    let baseline_weights = solve_panel_normal_equations(&baseline_features, &targets, ridge_lambda);
-    let factor_weights = solve_panel_normal_equations(&factor_features, &targets, ridge_lambda);
-    if baseline_weights
-        .iter()
-        .chain(factor_weights.iter())
-        .any(|value| !value.is_finite())
+    if ordered
+        .windows(2)
+        .any(|p| p[0].date_index == p[1].date_index && p[0].bond_id == p[1].bond_id)
     {
-        return Err(crate::errors::CbPricingError::Solver(
-            "panel normal equations produced a non-finite coefficient".into(),
+        return Err(crate::errors::CcbError::InvalidRequest(
+            "duplicate panel bond and date".into(),
         ));
     }
+    // Preserve complete cross-sections on either side of the holdout.
+    let desired = train_fraction * ordered.len() as f64;
+    let train_count = (4..=ordered.len() - 2)
+        .filter(|&i| ordered[i - 1].date_index != ordered[i].date_index)
+        .min_by(|&a, &b| {
+            (a as f64 - desired)
+                .abs()
+                .total_cmp(&(b as f64 - desired).abs())
+        })
+        .ok_or_else(|| {
+            crate::errors::CcbError::InvalidRequest(
+                "no complete date split with four training and two test observations".into(),
+            )
+        })?;
+    let (train, test) = ordered.split_at(train_count);
+    let baseline_weights = panel_weights(train, panel_baseline_features, ridge_lambda)?;
+    let factor_weights = panel_weights(train, panel_factor_features, ridge_lambda)?;
     let (persistence_event_baseline_rmse, _) =
         panel_rmse(test, &baseline_weights, panel_baseline_features);
     let (panel_factor_model_rmse, panel_residuals) =
         panel_rmse(test, &factor_weights, panel_factor_features);
-    let persistence_mse = persistence_event_baseline_rmse * persistence_event_baseline_rmse;
-    let panel_mse = panel_factor_model_rmse * panel_factor_model_rmse;
-    let out_of_sample_r_squared_vs_persistence = 1.0 - panel_mse / persistence_mse.max(1e-12);
-    let residual_mean = if panel_residuals.is_empty() {
+    let out_of_sample_r_squared_vs_persistence = if persistence_event_baseline_rmse == 0.0 {
+        if panel_factor_model_rmse != 0.0 {
+            return Err(crate::errors::CcbError::Solver(
+                "panel R-squared is undefined against zero baseline error".into(),
+            ));
+        }
         0.0
     } else {
-        panel_residuals.iter().sum::<f64>() / panel_residuals.len() as f64
+        1.0 - (panel_factor_model_rmse / persistence_event_baseline_rmse).powi(2)
     };
-    let residual_std = if panel_residuals.len() > 1 {
-        (panel_residuals
-            .iter()
-            .map(|value| (value - residual_mean).powi(2))
-            .sum::<f64>()
-            / (panel_residuals.len() - 1) as f64)
-            .sqrt()
-    } else {
-        0.0
-    };
-    let information_ratio = residual_mean / residual_std.max(1e-12);
+    let (mean, sd) = sample(panel_residuals.iter().copied())?;
+    let information_ratio = standardized(mean, sd);
+    if !all_finite(&[
+        persistence_event_baseline_rmse,
+        panel_factor_model_rmse,
+        out_of_sample_r_squared_vs_persistence,
+        information_ratio,
+    ]) {
+        return Err(crate::errors::CcbError::NonFiniteResult);
+    }
 
-    let mut latest_by_bond: BTreeMap<String, &CbPanelObservation> = BTreeMap::new();
-    for observation in ordered.iter().copied() {
-        match latest_by_bond.get(observation.bond_id.as_str()) {
-            Some(previous) if previous.date_index > observation.date_index => {}
-            _ => {
-                latest_by_bond.insert(observation.bond_id.clone(), observation);
-            }
+    let mut latest_by_bond = BTreeMap::new();
+    for &o in &ordered {
+        latest_by_bond.insert(o.bond_id.as_str(), o);
+    }
+    let mut ranked_signals = Vec::with_capacity(latest_by_bond.len());
+    for o in latest_by_bond.into_values() {
+        let baseline = panel_prediction(&baseline_weights, &panel_baseline_features(o));
+        let price = panel_prediction(&factor_weights, &panel_factor_features(o));
+        if !price.is_finite() || !baseline.is_finite() {
+            return Err(crate::errors::CcbError::NonFiniteResult);
+        }
+        if price <= 0.0 {
+            return Err(crate::errors::CcbError::Solver(
+                "panel residual needs a positive predicted price".into(),
+            ));
+        }
+        ranked_signals.push(CbPanelBondSignal {
+            bond_id: o.bond_id.clone(),
+            latest_market_clean_price: o.market_clean_price,
+            persistence_baseline_prediction: baseline,
+            panel_model_prediction: price,
+            rich_cheap_residual_bps: (o.market_clean_price - price) / price * 1e4,
+            residual_z_score: 0.,
+        });
+    }
+    let (mean, sd) = sample(ranked_signals.iter().map(|r| r.rich_cheap_residual_bps))?;
+    for r in &mut ranked_signals {
+        r.residual_z_score = standardized(r.rich_cheap_residual_bps - mean, sd);
+        if !r.residual_z_score.is_finite() {
+            return Err(crate::errors::CcbError::NonFiniteResult);
         }
     }
-    let mut signals = latest_by_bond
-        .values()
-        .map(|observation| {
-            let persistence_prediction =
-                panel_prediction(&baseline_weights, &panel_baseline_features(observation));
-            let panel_prediction_value =
-                panel_prediction(&factor_weights, &panel_factor_features(observation));
-            let residual_bps = (observation.market_clean_price - panel_prediction_value)
-                / panel_prediction_value.max(1.0)
-                * 1e4;
-            (
-                observation.bond_id.clone(),
-                observation.market_clean_price,
-                persistence_prediction,
-                panel_prediction_value,
-                residual_bps,
-            )
-        })
-        .collect::<Vec<_>>();
-    let residual_mean_bps = if signals.is_empty() {
-        0.0
-    } else {
-        signals.iter().map(|signal| signal.4).sum::<f64>() / signals.len() as f64
-    };
-    let residual_std_bps = if signals.len() > 1 {
-        (signals
-            .iter()
-            .map(|signal| (signal.4 - residual_mean_bps).powi(2))
-            .sum::<f64>()
-            / (signals.len() - 1) as f64)
-            .sqrt()
-    } else {
-        0.0
-    };
-    signals.sort_by(|left, right| {
-        let left_z = (left.4 - residual_mean_bps) / residual_std_bps.max(1e-12);
-        let right_z = (right.4 - residual_mean_bps) / residual_std_bps.max(1e-12);
-        left_z
-            .total_cmp(&right_z)
-            .then_with(|| left.0.cmp(&right.0))
+    ranked_signals.sort_by(|a, b| {
+        a.residual_z_score
+            .total_cmp(&b.residual_z_score)
+            .then_with(|| a.bond_id.cmp(&b.bond_id))
     });
-    let ranked_signals = signals
-        .into_iter()
-        .map(
-            |(
-                bond_id,
-                latest_market_clean_price,
-                persistence_prediction,
-                panel_prediction_value,
-                residual_bps,
-            )| {
-                CbPanelBondSignal {
-                    bond_id,
-                    latest_market_clean_price,
-                    persistence_baseline_prediction: persistence_prediction,
-                    panel_model_prediction: panel_prediction_value,
-                    rich_cheap_residual_bps: residual_bps,
-                    residual_z_score: (residual_bps - residual_mean_bps)
-                        / residual_std_bps.max(1e-12),
-                }
-            },
-        )
-        .collect::<Vec<_>>();
     Ok(CbCrossSectionalPanelReport {
         observation_count: observations.len(),
         train_count,
@@ -403,13 +364,26 @@ pub fn forecast_garch11_annualized_vol(
     let mut h = unconditional_daily_variance;
     for &log_return in log_returns {
         h = spec.omega + spec.alpha * log_return * log_return + spec.beta * h;
+        if !h.is_finite() {
+            return Err(crate::errors::CbPricingError::NonFiniteResult);
+        }
     }
-    let horizon = horizon_trading_days as f64;
-    let horizon_daily_variance = if persistence <= 1e-12 || horizon == 1.0 {
+    let horizon_daily_variance = if horizon_trading_days == 1 || h == unconditional_daily_variance {
         h
     } else {
-        let decay_average = (1.0 - persistence.powf(horizon)) / (horizon * (1.0 - persistence));
-        unconditional_daily_variance + (h - unconditional_daily_variance) * decay_average
+        // Mean of rho^k for k=0..H-1 is decay_ratio(Hx)/decay_ratio(x)
+        // with x=-ln(rho). Keep the tiny complementary weight near unity.
+        let x = -persistence.ln();
+        let (one, one_drift) = ql_math::ou_moments::mean_reverting_weights(x);
+        let (all, all_drift) =
+            ql_math::ou_moments::mean_reverting_weights(x * horizon_trading_days as f64);
+        let initial = all / one;
+        let drift = if initial > 0.5 {
+            (all_drift - one_drift) / one
+        } else {
+            1.0 - initial
+        };
+        h * initial + unconditional_daily_variance * drift
     };
     let report = Garch11VolForecastReport {
         current_daily_variance: h,
@@ -481,27 +455,14 @@ pub fn evaluate_cb_mispricing_deviation_series(
         .zip(market_prices)
         .map(|(model, market)| (model - market) / market)
         .collect::<Vec<_>>();
-    let n = deviations.len() as f64;
-    let mean_deviation = deviations.iter().sum::<f64>() / n;
-    let sum_squared = deviations
-        .iter()
-        .map(|deviation| {
-            let centered = *deviation - mean_deviation;
-            centered * centered
-        })
-        .sum::<f64>();
-    let std_deviation = (sum_squared / (n - 1.0)).sqrt();
-    let latest_deviation = *deviations.last().unwrap_or(&0.0);
-    let z_score = if std_deviation > 1e-14 {
-        (latest_deviation - mean_deviation) / std_deviation
-    } else {
-        0.0
-    };
+    let (mean_deviation, std_deviation) = sample(deviations.iter().copied())?;
+    let latest_deviation = deviations[deviations.len() - 1];
+    let z_score = standardized(latest_deviation - mean_deviation, std_deviation);
     let mut numerator = 0.0;
     let mut denominator = 0.0;
     for pair in deviations.windows(2) {
-        let previous = pair[0] - mean_deviation;
-        let current = pair[1] - mean_deviation;
+        let previous = standardized(pair[0] - mean_deviation, std_deviation);
+        let current = standardized(pair[1] - mean_deviation, std_deviation);
         numerator += previous * current;
         denominator += previous * previous;
     }
@@ -568,7 +529,6 @@ impl CbCrossMarketVolScissorsSpec {
     /// vol point, 0.02 gamma and 0.01 daily cost are illustrative assumptions;
     /// this does not calibrate CB implied or historical realized volatility.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
         evaluate_cb_unified_contract_analytics_bridge(ctx)?;
         let volatility = ctx
             .market
@@ -643,7 +603,8 @@ pub fn evaluate_cb_equity_option_vol_scissors_and_arb(
         ));
     }
 
-    let log_strike_moneyness = (spec.conversion_price / spec.spot_price).ln();
+    let log_strike_moneyness =
+        ql_math::scaled_math::log_ratio(spec.conversion_price, spec.spot_price);
     let listed_skew_adjusted_implied_vol = (spec.listed_option_atm_implied_vol
         + spec.listed_option_skew_slope_per_log_moneyness * log_strike_moneyness
         + 0.5 * spec.listed_option_smile_curvature * log_strike_moneyness * log_strike_moneyness)
@@ -654,13 +615,16 @@ pub fn evaluate_cb_equity_option_vol_scissors_and_arb(
         100.0 * (spec.realized_equity_volatility - spec.cb_credit_adjusted_implied_vol);
     let vega_relative_value_edge_100 =
         cross_market_vol_scissors_vol_pts * spec.cb_vega_per_vol_point_100;
-    let expected_daily_gamma_scalping_pnl_100 = 0.5
+    let realized = spec.realized_equity_volatility;
+    let implied = spec.cb_credit_adjusted_implied_vol;
+    let expected_daily_gamma_scalping_pnl_100 = (ql_ad::ScaledJetCoeff::from_f64(0.5)
         * spec.cb_equity_gamma_100
         * spec.spot_price
         * spec.spot_price
-        * (spec.realized_equity_volatility * spec.realized_equity_volatility
-            - spec.cb_credit_adjusted_implied_vol * spec.cb_credit_adjusted_implied_vol)
-        / 252.0;
+        * (realized - implied)
+        * (realized + implied)
+        / 252.)
+        .to_f64();
     let net_daily_carry_after_hedge_cost_100 =
         expected_daily_gamma_scalping_pnl_100 - spec.daily_delta_hedge_turnover_cost_100;
     let annualized_net_gamma_carry_100 = 252.0 * net_daily_carry_after_hedge_cost_100;
@@ -715,7 +679,6 @@ impl CbBoardRegimeVolatilityComparisonSpec {
         main_board_limit_up_spillover_cb_extra_return_100: f64,
         investor_suitability_liquidity_haircut_100: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
         let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
         let main_board_10pct_stock_volatility = ctx
             .market
@@ -827,28 +790,19 @@ pub fn evaluate_cb_star_chinext_20pct_vs_main_board_10pct_regime_premium(
         ));
     }
 
-    fn bs_call(s: f64, k: f64, t: f64, r: f64, sigma: f64) -> f64 {
-        let vol_sqrt_t = sigma * t.sqrt();
-        let d1 = ((s / k).ln() + (r + 0.5 * sigma * sigma) * t) / vol_sqrt_t;
-        let d2 = d1 - vol_sqrt_t;
-        s * ql_math::distributions::norm_cdf(d1)
-            - k * (-r * t).exp() * ql_math::distributions::norm_cdf(d2)
-    }
-
-    let main_board_embedded_option_value_100 = bs_call(
-        spec.conversion_parity_100,
-        spec.pure_bond_floor_100,
-        spec.remaining_maturity_years,
-        spec.risk_free_rate,
-        spec.main_board_10pct_stock_volatility,
-    );
-    let star_chinext_embedded_option_value_100 = bs_call(
-        spec.conversion_parity_100,
-        spec.pure_bond_floor_100,
-        spec.remaining_maturity_years,
-        spec.risk_free_rate,
-        spec.star_chinext_20pct_stock_volatility,
-    );
+    let call = |vol| {
+        ql_vol::black_scholes_price(
+            spec.conversion_parity_100,
+            spec.pure_bond_floor_100,
+            vol,
+            spec.remaining_maturity_years,
+            spec.risk_free_rate,
+            0.,
+            true,
+        )
+    };
+    let main_board_embedded_option_value_100 = call(spec.main_board_10pct_stock_volatility);
+    let star_chinext_embedded_option_value_100 = call(spec.star_chinext_20pct_stock_volatility);
     let volatility_regime_option_uplift_100 =
         star_chinext_embedded_option_value_100 - main_board_embedded_option_value_100;
     let main_board_expected_limit_up_spillover_bonus_100 = spec
@@ -1049,7 +1003,6 @@ pub struct CbImpliedVsRealizedVolDispersionSpec {
 impl CbImpliedVsRealizedVolDispersionSpec {
     /// Construct a validated volatility-dispersion scenario from core analytics.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
         let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
         let volatility = ctx
             .market
@@ -1190,7 +1143,6 @@ impl CbTripleKillNonlinearStressSpec {
         bond_yield_spike_bps: f64,
         cb_implied_vol_shock_points: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
         let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
         let initial_cb_dirty_price_per_100 =
             bridge.effective_dirty_price_per_100.clamp(60.0, 350.0);

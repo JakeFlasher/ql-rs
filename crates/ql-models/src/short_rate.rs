@@ -25,19 +25,7 @@ pub struct GairatPolalaCheyetteCapletReport<T: Real = f64> {
     pub calibration_rmse: T,
 }
 // (1 - exp(-x))/x, with generic tangents at x = 0.
-pub(crate) fn decay_integral_ratio<T: Real>(x: T) -> T {
-    if x.val().abs() < 1.0 {
-        let mut term = T::one();
-        let mut sum = term;
-        for n in 1..=24 {
-            term *= -x / (n + 1) as f64;
-            sum += term;
-        }
-        sum
-    } else {
-        (T::one() - (-x).exp()) / x
-    }
-}
+pub(crate) use ql_math::ou_moments::decay_ratio as decay_integral_ratio;
 
 /// Positive-forward local-vol approximation; finite strikes may lie on either side.
 /// Panics on invalid times, negative kappa or nonpositive calibration targets.

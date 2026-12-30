@@ -7,23 +7,21 @@ use crate::{
     DatedSwapIndexMarket, HwFitObjective, HwHelperConvention, HwHelperQuote, SwapIndexError,
 };
 use nalgebra::DMatrix;
-use ql_ad::{Dual, Dual2, Real, try_ift_lift_1d};
+use ql_ad::{Dual, Real};
 use ql_curves::{
     CashflowDiscount, DatedCashflowError, RateIndexError, SwapValuationDates, YieldTermStructure,
     forecast_log_growth,
 };
 use ql_instruments::{
-    DatedIborError, DatedIborSwap, DatedIborSwapTerms, IndexMarket, OvernightCoupon,
-    OvernightCouponError, SwapPayment, SwapType,
+    DatedIborError, DatedIborSwap, IndexMarket, OvernightCoupon, OvernightCouponError, SwapType,
 };
-use ql_math::brent_solve;
-use ql_models::hull_white::forward_bond_option::{CashSum, price_gaussian_coupon_bond_option_core};
+use ql_math::try_brent_solve;
+use ql_models::hull_white::forward_bond_option::{
+    CashSum, GaussianTerm, gaussian_exposure_pair, price_gaussian_coupon_bond_option_core,
+};
 use ql_models::{HullWhite1F, HwBondCashflow, HwBondOptionError};
-use ql_time::{
-    BusinessDayConvention, Date, DateGenerationRule, DayCounter, ScheduleBuilder, TimeError,
-};
-use ql_vol::{OptionletError, OptionletModel, implied_black_vol, implied_normal_vol};
-use std::sync::Arc;
+use ql_time::{Date, DayCounter, TimeError};
+use ql_vol::{OptionletError, OptionletModel, implied_black_with_difference, implied_normal_vol};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -58,6 +56,45 @@ pub enum DatedGsrError {
     Optionlet(#[from] OptionletError),
     #[error(transparent)]
     BondOption(#[from] HwBondOptionError),
+}
+
+fn checked_rate<T: Real>(value: T) -> Result<T, DatedGsrError> {
+    value
+        .all_lanes_finite()
+        .then_some(value)
+        .ok_or(DatedGsrError::Numerical)
+}
+
+// Sum independent segment widths without squaring at extreme scales.
+// Start on a positive segment to retain the curvature of inactive ones.
+pub(crate) fn gaussian_width<T: Real>(mut segments: Vec<T>) -> T {
+    if let Some(i) = segments.iter().position(|v| v.val() > 0.) {
+        let first = segments.remove(i);
+        segments
+            .into_iter()
+            .fold(first, ql_math::scaled_math::hypot)
+    } else {
+        segments.into_iter().rev().fold(T::zero(), |sum, x| sum + x)
+    }
+}
+
+pub(crate) fn checked_bond<T: Real>(value: T) -> Result<T, DatedGsrError> {
+    (value.val() > 0. && value.all_lanes_finite())
+        .then_some(value)
+        .ok_or(DatedGsrError::Numerical)
+}
+
+// Price in units of N(0)/N(t,z). The terminal discount cancels before
+// any cash is deflated, including when that discount is subnormal.
+pub(crate) struct GsrDiscount<T> {
+    initial: T,
+    loading: T,
+}
+
+impl<T: Real> GsrDiscount<T> {
+    pub(crate) fn at(&self, z: T) -> Result<T, DatedGsrError> {
+        checked_bond(self.initial * (self.loading * (z - self.loading * 0.5)).exp())
+    }
 }
 
 /// One-factor Gaussian short-rate (`Gsr`) model with piecewise-constant volatility $\sigma(t)$
@@ -355,6 +392,43 @@ impl<T: Real> DatedGsrModel<T> {
         acc
     }
 
+    fn extreme_scale(&self) -> bool {
+        self.volatilities
+            .iter()
+            .any(|s| s.val() != 0. && !(1e-50..=1e50).contains(&s.val()))
+    }
+
+    /// Conditional state standard deviation on the model clock.
+    pub fn deviation(&self, from: f64, to: f64) -> T {
+        if to <= from {
+            return T::zero();
+        }
+        if !self.extreme_scale() {
+            let variance = self.conditional_variance(from, to);
+            if variance.val() > 0. {
+                return variance.sqrt();
+            }
+            if !self.has_zero_vol_with_nonzero_derivatives() {
+                return T::zero();
+            }
+        }
+        // Combine segment standard deviations before squaring can overflow
+        // or underflow. At zero retain the one-sided volatility tangents.
+        let mut segments = Vec::new();
+        let mut decay = T::one();
+        for i in (0..self.volatilities.len()).rev() {
+            let (lo, hi) = self.piece_bounds(i);
+            let dt = hi.min(to) - lo.max(from);
+            if dt > 0. {
+                let k = self.reversion_piece(i);
+                let width = self.volatilities[i] * decay * (decay_ratio(k * (2. * dt)) * dt).sqrt();
+                segments.push(width);
+                decay *= (-k * dt).exp();
+            }
+        }
+        gaussian_width(segments)
+    }
+
     /// Auxiliary variance state $y(t) = \int_0^t e^{-2\int_u^t \kappa(s)\,ds}\sigma(u)^2\,du$.
     #[inline]
     pub fn state_variance(&self, t: f64) -> T {
@@ -434,11 +508,8 @@ impl<T: Real> DatedGsrModel<T> {
         if t <= 0.0 {
             return T::zero();
         }
-        let y_t = self.state_variance(t);
-        if y_t.val() <= 0.0 {
-            return T::zero();
-        }
-        z * y_t.sqrt() - self.g_factor(t, self.forward_measure_time) * y_t
+        let sd = self.deviation(0., t);
+        z * sd - self.g_factor(t, self.forward_measure_time) * sd * sd
     }
 
     /// Conditional $(\rho, \text{sd})$ of standardized state $z_{\text{to}} \mid z_{\text{from}}$
@@ -447,6 +518,19 @@ impl<T: Real> DatedGsrModel<T> {
     pub fn standardized_transition(&self, from: f64, to: f64) -> Option<(T, T)> {
         if to <= from {
             return None;
+        }
+        if self.extreme_scale() {
+            let width = self.deviation(0., to);
+            if width.val() == 0. {
+                return Some((T::zero(), T::zero()));
+            }
+            let rho = ql_math::scaled_math::mul_ratio(
+                self.mean_reversion_decay(from, to),
+                self.deviation(0., from),
+                width,
+            );
+            let sd = ql_math::scaled_math::mul_ratio(T::one(), self.deviation(from, to), width);
+            return Some((rho, sd));
         }
         let y_to = self.state_variance(to);
         if y_to.val() <= 0.0 {
@@ -476,10 +560,10 @@ impl<T: Real> DatedGsrModel<T> {
     /// $$P(t, T; x_t) = \frac{P(0, T)}{P(0, t)} \exp\!\left(-G(t, T)x_t - \frac{1}{2}G(t, T)^2 y(t)\right).$$
     #[inline]
     pub fn zerobond(&self, p0_t: T, p0_big_t: T, t: f64, big_t: f64, x_t: T) -> T {
-        if big_t <= t {
+        if big_t < t {
             return T::one();
         }
-        if t <= 0.0 && x_t.val() == 0.0 && !x_t.has_nonzero_derivative_lanes() {
+        if big_t == t || t <= 0.0 && x_t.val() == 0.0 && !x_t.has_nonzero_derivative_lanes() {
             return p0_big_t / p0_t;
         }
         let g = self.g_factor(t, big_t);
@@ -509,19 +593,27 @@ impl<T: Real> DatedGsrModel<T> {
     /// matching QuantLib `Gsr::zerobondImpl(T, t, y)`.
     #[inline]
     pub fn zerobond_standardized(&self, p0_t: T, p0_big_t: T, t: f64, big_t: f64, z: T) -> T {
-        if big_t <= t {
+        if big_t < t {
             return T::one();
         }
-        if t <= 0.0 {
-            return p0_big_t / p0_t;
-        }
-        let y_t = self.state_variance(t);
-        if y_t.val() <= 0.0 {
+        // Two cash dates can coincide on the model clock alone.
+        if big_t == t || t <= 0.0 {
             return p0_big_t / p0_t;
         }
         let g = self.g_factor(t, big_t);
         let g_star = self.g_factor(t, self.forward_measure_time);
-        (p0_big_t / p0_t) * (-g * y_t.sqrt() * z + g * (g_star - g * 0.5) * y_t).exp()
+        let shock = if self.extreme_scale() {
+            let sd = self.deviation(0., t);
+            let width = g * sd;
+            width * ((g_star - g * 0.5) * sd - z)
+        } else {
+            let y_t = self.state_variance(t);
+            if y_t.val() <= 0. {
+                return p0_big_t / p0_t;
+            }
+            -g * y_t.sqrt() * z + g * (g_star - g * 0.5) * y_t
+        };
+        (p0_big_t / p0_t) * shock.exp()
     }
 
     /// $T^*$-forward numeraire $N(t, z) = P(t, T^*; z)$ at time $t \in [0, T^*]$.
@@ -531,6 +623,31 @@ impl<T: Real> DatedGsrModel<T> {
             return p0_t_star;
         }
         self.zerobond_standardized(p0_t, p0_t_star, t, self.forward_measure_time, z)
+    }
+
+    pub(crate) fn rollback_discount(
+        &self,
+        p0_t: T,
+        t: f64,
+    ) -> Result<GsrDiscount<T>, DatedGsrError> {
+        if !(0. ..=self.forward_measure_time).contains(&t) {
+            return Err(DatedGsrError::InvalidClock);
+        }
+        let loading = self.g_factor(t, self.forward_measure_time) * self.deviation(0., t);
+        Ok(GsrDiscount {
+            initial: checked_bond(p0_t)?,
+            loading,
+        })
+    }
+
+    // Distinct calendar events can share a model time. Their continuation
+    // then passes through unchanged.
+    pub(crate) fn rollback_transition(&self, from: f64, to: f64) -> Result<(T, T), DatedGsrError> {
+        if from == to {
+            return Ok((T::one(), T::zero()));
+        }
+        self.standardized_transition(from, to)
+            .ok_or(DatedGsrError::InvalidClock)
     }
 
     /// Dated zero-coupon bond $P(\text{obs}, \text{maturity}; z)$ on an arbitrary curve.
@@ -557,7 +674,7 @@ impl<T: Real> DatedGsrModel<T> {
             if big_t < t {
                 return Err(DatedGsrError::InvalidClock);
             }
-            Ok(self.zerobond_standardized(p0_t, p0_big_t, t, big_t, z))
+            checked_bond(self.zerobond_standardized(p0_t, p0_big_t, t, big_t, z))
         })
     }
 
@@ -585,18 +702,15 @@ impl<T: Real> DatedGsrModel<T> {
         if big_t < t {
             return Err(DatedGsrError::InvalidClock);
         }
-        let zb = self.zerobond_standardized(p0_t, p0_big_t, t, big_t, T::from_f64(z_val));
+        let zb =
+            checked_bond(self.zerobond_standardized(p0_t, p0_big_t, t, big_t, T::from_f64(z_val)))?;
         if big_t <= t || t <= 0.0 {
             return Ok((zb, T::zero(), 0.0));
         }
-        let y_t = self.state_variance(t);
-        if y_t.val() <= 0.0 {
-            return Ok((zb, T::zero(), 0.0));
-        }
-        let k = -self.g_factor(t, big_t) * y_t.sqrt();
+        let k = -self.g_factor(t, big_t) * self.deviation(0., t);
         let d1 = k * zb;
         let d2 = k.val() * k.val() * zb.val();
-        Ok((zb, d1, d2))
+        Ok((zb, checked_rate(d1)?, checked_rate(d2)?))
     }
 
     /// Conditional IBOR forward rate at `obs_date` for `fixing_date` and standardized state `z`,
@@ -610,25 +724,27 @@ impl<T: Real> DatedGsrModel<T> {
         z: T,
     ) -> Result<T, DatedGsrError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            self.ibor_forward_rate_inner(index, market, fixing_date, obs_date, z)
+            if let Some(hist) =
+                index.historical_fixing(fixing_date, market.as_of, market.policy, market.history)?
+            {
+                return checked_rate(T::from_f64(hist));
+            }
+            let value_date = index.value_date(fixing_date)?;
+            let end_date = index.maturity_date(value_date)?;
+            self.projected_ibor_rate(index, market, value_date, end_date, obs_date, z)
         })
     }
 
-    fn ibor_forward_rate_inner<F: YieldTermStructure<T> + ?Sized>(
+    /// Conditional growth on an already resolved deposit, including a stub.
+    pub(crate) fn projected_ibor_rate<F: YieldTermStructure<T> + ?Sized>(
         &self,
         index: &ql_curves::RateIndex,
         market: &IndexMarket<'_, F>,
-        fixing_date: Date,
+        value_date: Date,
+        end_date: Date,
         obs_date: Date,
         z: T,
     ) -> Result<T, DatedGsrError> {
-        if let Some(hist) =
-            index.historical_fixing(fixing_date, market.as_of, market.policy, market.history)?
-        {
-            return Ok(T::from_f64(hist));
-        }
-        let value_date = index.value_date(fixing_date)?;
-        let end_date = index.maturity_date(value_date)?;
         let tau = index
             .day_counter()
             .year_fraction(value_date, end_date, None, None);
@@ -638,26 +754,134 @@ impl<T: Real> DatedGsrModel<T> {
         let log_g = forecast_log_growth(value_date, end_date, market.forward, market.curve_clock)?;
         let t = self.time_from_reference(obs_date)?;
         if t <= 0.0 {
-            return Ok(log_g.exp_m1() / tau);
-        }
-        let y_t = self.state_variance(t);
-        if y_t.val() <= 0.0 {
-            return Ok(log_g.exp_m1() / tau);
+            return checked_rate(log_g.exp_m1() / tau);
         }
         let tv = self.time_from_reference(value_date)?;
         let te = self.time_from_reference(end_date)?;
-        let gv = self.g_factor(t, tv);
-        let ge = self.g_factor(t, te);
-        let g_star = self.g_factor(t, self.forward_measure_time);
-        // P(t, value; z) / P(t, end; z) = (P(0,value)/P(0,end)) * exp((ge - gv)*sqrt(y)*z + ((gv - ge)*g_star + 0.5*(ge^2 - gv^2))*y)
-        let dg = ge - gv;
-        let exponent =
-            log_g + dg * y_t.sqrt() * z + (-dg * g_star + (ge * ge - gv * gv) * 0.5) * y_t;
-        Ok(exponent.exp_m1() / tau)
+        let (drift, width) = self.deposit_adjustment(t, tv, te);
+        checked_rate((log_g + width * z + drift).exp_m1() / tau)
     }
 
-    /// Conditional compounded overnight coupon rate at `obs_date` and standardized state `z`,
-    /// matching QuantLib `Gaussian1dModel::compoundedRate`.
+    // Log of the conditional bond ratio minus its initial log growth.
+    pub(crate) fn deposit_adjustment(&self, t: f64, start: f64, end: f64) -> (T, T) {
+        let gs = self.g_factor(t, start);
+        let ge = self.g_factor(t, end);
+        let g_star = self.g_factor(t, self.forward_measure_time);
+        let dg = ge - gs;
+        if self.extreme_scale()
+            || (dg.val().abs() <= ge.val().abs() * f64::EPSILON.sqrt() && t < end)
+        {
+            let sd = self.deviation(0., t);
+            let width = self.mean_reversion_decay(t, start) * self.g_factor(start.max(t), end) * sd;
+            return (width * ((ge - g_star) * sd - width * 0.5), width);
+        }
+        let variance = self.state_variance(t);
+        if variance.val() <= 0. {
+            return (T::zero(), T::zero());
+        }
+        (
+            (-dg * g_star + (ge * ge - gs * gs) * 0.5) * variance,
+            dg * variance.sqrt(),
+        )
+    }
+
+    /// Remaining covariance between an overnight return and a deferred
+    /// payment. Each deposit stops accumulating risk on its fixing date.
+    #[doc(hidden)]
+    pub fn overnight_payment_delay(
+        &self,
+        coupon: &OvernightCoupon,
+        obs_date: Date,
+        start: Date,
+        end: Date,
+    ) -> Result<T, DatedGsrError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let t = self.time_from_reference(obs_date)?;
+            // Each arithmetic term fixes a separate simple deposit. For
+            // compounded growth the natural numeraire is the final maturity.
+            let anchor = match coupon.convention().averaging {
+                ql_instruments::OvernightAveraging::Arithmetic => end,
+                ql_instruments::OvernightAveraging::Compounded => {
+                    coupon.latest_observation_maturity()
+                }
+            };
+            let pay = coupon.payment_date();
+            if pay == anchor || end <= obs_date {
+                return Ok(T::zero());
+            }
+            let maturity = self.time_from_reference(anchor)?;
+            let payment = self.time_from_reference(pay)?;
+            let resets = coupon.resets();
+            let first = resets.partition_point(|r| r.observation.value_date < start);
+            let mut adjustment = CashSum::new(T::zero());
+            for reset in &resets[first..] {
+                let r = reset.observation;
+                if r.value_date >= end {
+                    break;
+                }
+                if r.fixing_date > obs_date {
+                    let f = self.time_from_reference(r.fixing_date)?;
+                    let s = self.time_from_reference(r.value_date)?;
+                    let e = self.time_from_reference(r.maturity_date)?;
+                    if f < t || s < f || e < s {
+                        return Err(DatedGsrError::InvalidClock);
+                    }
+                    let width = self.mean_reversion_decay(f, s) * self.g_factor(s, e);
+                    let lag = if payment >= maturity {
+                        -self.mean_reversion_decay(f, maturity) * self.g_factor(maturity, payment)
+                    } else {
+                        self.g_factor(f, maturity) - self.g_factor(f, payment)
+                    };
+                    adjustment.add(width * lag * self.conditional_variance(t, f));
+                }
+                // A lockout reuses a single projected fixing with new weights.
+                if r.maturity_date >= end {
+                    break;
+                }
+            }
+            checked_rate(adjustment.value())
+        })
+    }
+
+    /// Log growth for each unresolved overnight deposit is affine in the
+    /// raw state. Keep the two coefficients separate until observing that state.
+    #[doc(hidden)]
+    pub fn overnight_projection<'a, F: YieldTermStructure<T> + ?Sized>(
+        &self,
+        coupon: &'a OvernightCoupon,
+        market: &IndexMarket<'_, F>,
+        obs_date: Date,
+        payment_measure: bool,
+    ) -> Result<ql_instruments::OvernightProjection<'a, (T, T)>, DatedGsrError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let t = self.time_from_reference(obs_date)?;
+            let sd = self.deviation(0., t);
+            coupon.prepare_projection(market, |start, end| {
+                // Use the initial forward for any unpublished part already
+                // accrued by observation, including a split through a lockout.
+                let mut growth =
+                    forecast_log_growth(start, end, market.forward, market.curve_clock)?;
+                if payment_measure {
+                    growth += self.overnight_payment_delay(coupon, obs_date, start, end)?;
+                }
+                if end <= obs_date || obs_date == self.reference_date {
+                    return Ok((growth, T::zero()));
+                }
+                let s = self.time_from_reference(start.max(obs_date))?;
+                let e = self.time_from_reference(end)?;
+                if s < t || e < s {
+                    return Err(DatedGsrError::InvalidClock);
+                }
+                let dg = self.mean_reversion_decay(t, s) * self.g_factor(s, e);
+                // (G_e²−G_s²) Var[x]/2 with G_e−G_s computed over the
+                // actual deposit. A daily rate can lie below a bond tick.
+                let drift = dg * sd * (self.g_factor(t, s) + dg * 0.5) * sd;
+                Ok((checked_rate(growth + drift)?, checked_rate(dg)?))
+            })
+        })
+    }
+
+    /// Conditional overnight coupon at the standardized forward-measure state.
     pub fn overnight_compounded_rate<F: YieldTermStructure<T> + ?Sized>(
         &self,
         coupon: &OvernightCoupon,
@@ -666,56 +890,38 @@ impl<T: Real> DatedGsrModel<T> {
         z: T,
     ) -> Result<T, DatedGsrError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            self.overnight_compounded_rate_inner(coupon, market, obs_date, z)
+            let t = self.time_from_reference(obs_date)?;
+            self.overnight_coupon_rate_at_state(
+                coupon,
+                market,
+                obs_date,
+                self.state_from_standardized(t, z),
+                T::one(),
+                T::zero(),
+            )
         })
     }
 
-    fn overnight_compounded_rate_inner<F: YieldTermStructure<T> + ?Sized>(
+    /// Overnight coupon rate projected at the raw Gaussian state `x_t`.
+    /// The coupon applies the spread inside or outside daily compounding.
+    pub fn overnight_coupon_rate_at_state<F: YieldTermStructure<T> + ?Sized>(
         &self,
         coupon: &OvernightCoupon,
         market: &IndexMarket<'_, F>,
         obs_date: Date,
-        z: T,
+        x_t: T,
+        gearing: T,
+        spread: T,
     ) -> Result<T, DatedGsrError> {
-        let resets = coupon.resets();
-        let Some(first) = resets.first() else {
-            return Err(DatedGsrError::InvalidHelper);
-        };
-        let last = resets.last().unwrap();
-        if last.observation.fixing_date < market.as_of {
-            let (plain, _) = coupon.value_with_status(market, 1.0, T::one(), T::zero())?;
-            return Ok(plain.effective_index_rate);
-        }
-        let shift = coupon.convention().observation_shift
-            && coupon.convention().lookback_days.unwrap_or(0) > 0;
-        let rate_start = if shift {
-            first.observation.value_date
-        } else {
-            first.interest_start
-        };
-        let rate_end = if shift {
-            last.observation.maturity_date
-        } else {
-            last.interest_end
-        };
-        let tau = coupon
-            .index()
-            .day_counter()
-            .year_fraction(rate_start, rate_end, None, None);
-        if !tau.is_finite() || tau <= 0.0 {
-            return Err(DatedGsrError::InvalidHelper);
-        }
-        let disc = CashflowDiscount::new(market.forward, market.curve_clock, self.reference_date)?;
-        let t = self.time_from_reference(obs_date)?;
-        let compounding = if rate_start < obs_date {
-            disc.at(rate_start)? / disc.at(obs_date)?
-        } else {
-            let ts = self.time_from_reference(rate_start)?;
-            self.zerobond_standardized(disc.at(obs_date)?, disc.at(rate_start)?, t, ts, z)
-        };
-        let te = self.time_from_reference(rate_end)?;
-        let zb_end = self.zerobond_standardized(disc.at(obs_date)?, disc.at(rate_end)?, t, te, z);
-        Ok((compounding / zb_end - T::one()) / tau)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !x_t.all_lanes_finite() {
+                return Err(DatedGsrError::Numerical);
+            }
+            let plan = self.overnight_projection(coupon, market, obs_date, false)?;
+            Ok(plan
+                .value(1., gearing, spread, |(base, dg)| dg.mul_add(x_t, base))?
+                .rate)
+        })
     }
 
     /// Conditional swap annuity at `obs_date` and standardized state `z`,
@@ -729,7 +935,13 @@ impl<T: Real> DatedGsrModel<T> {
         z: T,
     ) -> Result<T, DatedGsrError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            self.cms_swap_annuity_inner(swap_market, fixing_date, tenor, obs_date, z)
+            checked_bond(self.cms_swap_annuity_inner(
+                swap_market,
+                fixing_date,
+                tenor,
+                obs_date,
+                z,
+            )?)
         })
     }
 
@@ -769,7 +981,7 @@ impl<T: Real> DatedGsrModel<T> {
         z: T,
     ) -> Result<T, DatedGsrError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            self.cms_swap_rate_inner(swap_market, fixing_date, tenor, obs_date, z)
+            checked_rate(self.cms_swap_rate_inner(swap_market, fixing_date, tenor, obs_date, z)?)
         })
     }
 
@@ -793,13 +1005,7 @@ impl<T: Real> DatedGsrModel<T> {
             swap_market.discount_clock,
             self.reference_date,
         )?;
-        let disc_f = CashflowDiscount::new(
-            swap_market.ibor.forward,
-            swap_market.ibor.curve_clock,
-            self.reference_date,
-        )?;
         let p0_obs_d = disc_d.at(obs_date)?;
-        let p0_obs_f = disc_f.at(obs_date)?;
         let t_obs = self.time_from_reference(obs_date)?;
         let mut annuity = T::zero();
         for f in swap.fixed_leg() {
@@ -813,23 +1019,18 @@ impl<T: Real> DatedGsrModel<T> {
         }
         let mut float_leg = T::zero();
         for c in swap.floating_leg() {
-            let s = c.fixing_value_date();
-            let e = c.fixing_end_date();
+            let rate = self.projected_ibor_rate(
+                c.index(),
+                &swap_market.ibor,
+                c.fixing_value_date(),
+                c.fixing_end_date(),
+                obs_date,
+                z,
+            )?;
             let pay = c.payment_date();
-            let ts = self.time_from_reference(s)?;
-            let te = self.time_from_reference(e)?;
             let tp = self.time_from_reference(pay)?;
-            let zb_s = self.zerobond_standardized(p0_obs_f, disc_f.at(s)?, t_obs, ts, z);
-            let zb_e = self.zerobond_standardized(p0_obs_f, disc_f.at(e)?, t_obs, te, z);
-            let zb_p = self.zerobond_standardized(p0_obs_d, disc_d.at(pay)?, t_obs, tp, z);
-            // Match QuantLib Gaussian1dModel::swapRate: (P_f(s)/P_f(e) - 1) * (accrual / index_tau) * P_d(pay)
-            let tau_idx = c.index().day_counter().year_fraction(s, e, None, None);
-            let scale = if (c.accrual_fraction() - tau_idx).abs() <= 1e-15 {
-                1.0
-            } else {
-                c.accrual_fraction() / tau_idx
-            };
-            float_leg += (zb_s / zb_e - T::one()) * zb_p * scale;
+            let df = self.zerobond_standardized(p0_obs_d, disc_d.at(pay)?, t_obs, tp, z);
+            float_leg += rate * c.accrual_fraction() * df;
         }
         Ok(float_leg / annuity)
     }
@@ -883,49 +1084,138 @@ impl<T: Real> DatedGsrModel<T> {
         {
             return Err(InvalidTerms);
         }
-        let sd = if expiry == 0. {
-            T::zero()
-        } else {
-            let y_e = self.state_variance(expiry);
-            if y_e.val() == 0. && y_e.has_nonzero_derivative_lanes() {
-                // e.g. sigma == 0 with nonzero derivative seed
-                let mut lin = T::zero();
-                for (i, &s) in self.volatilities.iter().enumerate() {
-                    let (lo, hi) = self.piece_bounds(i);
-                    let a = lo;
-                    let b = expiry.min(hi);
-                    if b > a && s.has_nonzero_derivative_lanes() {
-                        let dt = b - a;
-                        let k = self.reversion_piece(i);
-                        let w = self.mean_reversion_decay(b, expiry)
-                            * (decay_ratio(k * (2.0 * dt)) * dt).sqrt();
-                        lin += s * w;
-                    }
-                }
-                lin
-            } else {
-                y_e.sqrt()
-            }
-        };
-        let delay = self.mean_reversion_decay(expiry, start);
+        let scale = self.bond_volatility_scale(expiry, start);
         price_gaussian_coupon_bond_option_core(
             start,
             start_discount,
             cashflows,
             strike,
             is_call,
-            |payment_time| sd * delay * self.g_factor(start, payment_time),
+            |payment_time| scale * self.g_factor(start, payment_time),
         )
+    }
+
+    /// Multiply by G(start, payment) for the bond loading relative to start.
+    pub(crate) fn bond_volatility_scale(&self, expiry: f64, start: f64) -> T {
+        self.deviation(0., expiry) * self.mean_reversion_decay(expiry, start)
     }
 }
 
-type GeneralSwaptionTerm<T> = (T, Option<(f64, f64)>, f64);
+// A delayed deposit records fixing, accrual start and accrual end.
+// Ordinary payments need only an amount and a payment time.
+type GeneralSwaptionTerm<T> = (T, Option<(f64, f64, f64)>, f64);
+
+/// Signed discounted cash flows of a swap at a Gaussian exercise date.
+/// All times use the model clock. Positive amounts accrue to the holder.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct GsrSwaptionCashflows<T: Real>(Vec<GeneralSwaptionTerm<T>>);
+
+impl<T: Real> GsrSwaptionCashflows<T> {
+    pub fn payment(&mut self, pv: T, pay: f64) {
+        self.0.push((pv, None, pay));
+    }
+
+    /// The floating payment has initial value `base * expm1(log_growth)`.
+    /// Base includes gearing, accrual scaling and the payment discount.
+    pub fn deposit(&mut self, base: T, log_growth: T, fixing: f64, start: f64, end: f64, pay: f64) {
+        let (lag, time) = if pay == end {
+            (None, start)
+        } else {
+            (Some((fixing, start, end)), pay)
+        };
+        // Keep the excess over one as a separate signed payment.
+        if log_growth.val().abs() <= f64::EPSILON.sqrt() {
+            self.0.push((base, lag, time));
+            self.0.push((base * log_growth.exp_m1(), lag, time));
+        } else {
+            self.0.push((base * log_growth.exp(), lag, time));
+        }
+        self.payment(-base, pay);
+    }
+
+    /// Positive and negative exposure under a common exercise-forward measure.
+    pub fn exposure_pair(
+        &self,
+        model: &DatedGsrModel<T>,
+        expiry: f64,
+    ) -> Result<(T, T), DatedGsrError> {
+        ql_ad::TapeScope::rollback_on_err(|| self.pair(model, model, expiry))
+    }
+
+    fn pair(
+        &self,
+        model: &DatedGsrModel<T>,
+        lag_model: &DatedGsrModel<T>,
+        expiry: f64,
+    ) -> Result<(T, T), DatedGsrError> {
+        if !expiry.is_finite() || expiry < 0. {
+            return Err(DatedGsrError::InvalidClock);
+        }
+        let sd = model.deviation(0., expiry);
+        let mut terms = Vec::with_capacity(self.0.len());
+        for &(pv, lag, payment) in &self.0 {
+            if !payment.is_finite() || payment < expiry {
+                return Err(DatedGsrError::InvalidClock);
+            }
+            let gp = model.g_factor(expiry, payment);
+            if let Some((fixing, start, end)) = lag {
+                if ![fixing, start, end].into_iter().all(f64::is_finite)
+                    || end < start
+                    || start < expiry
+                {
+                    return Err(DatedGsrError::InvalidClock);
+                }
+                // The payment delay accrues covariance until fixing. The
+                // conditional randomness of the swap stops at exercise.
+                let f = fixing.max(expiry);
+                let ge = model.g_factor(f, end);
+                let covariance = (model.g_factor(f, start) - ge)
+                    * (model.g_factor(f, payment) - ge)
+                    * lag_model.state_variance(f);
+                let load = model.g_factor(expiry, start) - model.g_factor(expiry, end) + gp;
+                let vol = load * sd;
+                if covariance.val().abs() <= f64::EPSILON.sqrt() {
+                    terms.push(GaussianTerm { pv, vol });
+                    terms.push(GaussianTerm {
+                        pv: pv * covariance.exp_m1(),
+                        vol,
+                    });
+                } else {
+                    terms.push(GaussianTerm {
+                        pv: pv * covariance.exp(),
+                        vol,
+                    });
+                }
+            } else {
+                terms.push(GaussianTerm { pv, vol: gp * sd });
+            }
+        }
+        if terms.iter().all(|p| p.vol.val() == 0.) {
+            let mut net = CashSum::new(T::zero());
+            for p in &terms {
+                if !p.vol.all_lanes_finite() {
+                    return Err(DatedGsrError::Numerical);
+                }
+                net.add(p.pv);
+            }
+            let diff = checked_rate(net.value())?;
+            if diff.val() == 0. && diff.has_nonzero_derivative_lanes() {
+                return Err(DatedGsrError::UndefinedRisk);
+            }
+            return Ok((diff.max_val(T::zero()), (-diff).max_val(T::zero())));
+        }
+        Ok(gaussian_exposure_pair(&terms)?)
+    }
+}
 
 /// European swaption calibration helper for [`DatedGsrModel`], supporting single-curve and
 /// multi-curve (OIS discounting + IBOR forwarding) setups, arbitrary notionals, and ATM or
 /// explicit strikes (including calibrating baskets generated by `BasketGeneratingEngine`).
 #[derive(Clone, Debug)]
 pub struct GsrSwaptionHelper<T: Real = f64> {
+    reference_date: Date,
+    model_clock: DayCounter,
     expiry: Date,
     start: Date,
     end: Date,
@@ -941,10 +1231,30 @@ pub struct GsrSwaptionHelper<T: Real = f64> {
     /// Pure single-curve coupon-bond flows when the floating leg telescopes identically to `start - end`.
     bond_flows: Option<Vec<HwBondCashflow<T>>>,
     /// General multi-curve / non-telescoping signed payer cashflow terms (payer = +floating - fixed).
-    general_terms: Vec<GeneralSwaptionTerm<T>>, // (pv_at_0, Some((t_val, t_end)) for floating ratio, t_pay)
+    general_terms: GsrSwaptionCashflows<T>,
     quote_model: OptionletModel<T>,
     volatility: T,
     market_value: T,
+}
+
+fn swaption_quote_value<T: Real>(
+    model: OptionletModel<T>,
+    forward: T,
+    strike: T,
+    time: f64,
+    volatility: T,
+    payer: bool,
+    annuity: T,
+) -> Result<T, DatedGsrError> {
+    if !volatility.all_lanes_finite() || volatility.val() <= 0. {
+        return Err(DatedGsrError::InvalidHelper);
+    }
+    let value = crate::dated_swaption::swaption_premium(
+        model, forward, strike, time, volatility, payer, annuity,
+    )?;
+    (value.all_lanes_finite() && value.val() > 0.)
+        .then_some(value)
+        .ok_or(DatedGsrError::InvalidHelper)
 }
 
 impl<T: Real> GsrSwaptionHelper<T> {
@@ -966,44 +1276,12 @@ impl<T: Real> GsrSwaptionHelper<T> {
         if forward_curve.reference_date() != origin {
             return Err(DatedGsrError::InvalidClock);
         }
-        let cal = c.index.fixing_calendar();
-        let bdc = c.index.business_day_convention();
-        let expiry = cal.try_advance(origin, q.expiry, bdc, false)?;
-        let start = c
-            .index
-            .value_date(cal.try_adjust(expiry, BusinessDayConvention::Following)?)?;
-        let end = cal.try_advance(start, q.tenor, bdc, false)?;
-        if expiry <= origin || start < expiry || end <= start {
-            return Err(DatedGsrError::InvalidHelper);
-        }
-        let schedule = |tenor| {
-            ScheduleBuilder::new(start, end, tenor, Arc::new(cal.clone()))
-                .rule(DateGenerationRule::Forward)
-                .convention(bdc)
-                .termination_convention(bdc)
-                .end_of_month(false)
-                .try_build()
-        };
-        let pay = SwapPayment {
-            calendar: cal,
-            convention: bdc,
-            lag_business_days: 0,
-        };
-        let swap = DatedIborSwap::from_schedules(
-            &schedule(c.fixed_tenor)?,
-            &schedule(c.index.tenor())?,
-            DatedIborSwapTerms {
-                side: SwapType::Payer,
-                notional: 1.0,
-                index: c.index.clone(),
-                fixed_tenor: c.fixed_tenor,
-                float_tenor: c.index.tenor(),
-                fixed_clock: c.fixed_clock.clone(),
-                float_clock: c.float_clock.clone(),
-                fixed_payment: pay,
-                float_payment: pay,
-                coupon_convention: Default::default(),
-            },
+        let (expiry, _, _, swap) = crate::dated_hw_calibration::resolve_helper_swap(
+            c,
+            q,
+            origin,
+            SwapType::Payer,
+            DatedGsrError::InvalidHelper,
         )?;
         let model = match c.quote_model {
             OptionletModel::Normal => OptionletModel::Normal,
@@ -1162,67 +1440,57 @@ impl<T: Real> GsrSwaptionHelper<T> {
             Some(s) => s == SwapType::Payer,
             None => strike.val() > forward.val(),
         };
-        let market_value =
-            quote_model.unit_price(forward, strike, quote_time, volatility, payer)? * annuity;
-        if !market_value.all_lanes_finite() || market_value.val() <= 0. {
-            return Err(DatedGsrError::InvalidHelper);
-        }
+        let market_value = swaption_quote_value(
+            quote_model,
+            forward,
+            strike,
+            quote_time,
+            volatility,
+            payer,
+            annuity,
+        )?;
 
         let disc_d = CashflowDiscount::new(discount_curve, discount_clock, origin)?;
-        let disc_f = CashflowDiscount::new(forward_curve, forward_clock, origin)?;
         let start_discount = disc_d.at(start)?;
 
-        // Check whether the floating leg telescopes identically to `start - end` on a single curve.
-        let mut telescopes = floating[0].fixing_value_date() == start
-            && fixed.last().is_some_and(|p| p.payment_date == end);
+        // Equality of small absolute discounts does not imply equality of
+        // deposit growth. Compare the growth and all of its active lanes.
+        let mut telescopes = fixed.last().is_some_and(|p| p.payment_date == end);
         let mut cursor = start;
-        for f in floating {
-            if !telescopes {
-                break;
+        let mut deposits = Vec::with_capacity(floating.len());
+        for c in floating {
+            let s = c.fixing_value_date();
+            let e = c.fixing_end_date();
+            let tau = c.index().day_counter().year_fraction(s, e, None, None);
+            if !tau.is_finite() || tau <= 0. {
+                return Err(DatedGsrError::InvalidHelper);
             }
-            let s = f.fixing_value_date();
-            let e = f.fixing_end_date();
-            let tau_idx = f.index().day_counter().year_fraction(s, e, None, None);
-            let same_curve = (disc_f.at(s)?.val() - disc_d.at(s)?.val()).abs() <= 1e-15
-                && (disc_f.at(e)?.val() - disc_d.at(e)?.val()).abs() <= 1e-15
-                && !disc_f.at(s)?.has_nonzero_derivative_lanes()
-                && !disc_f.at(e)?.has_nonzero_derivative_lanes()
-                && !disc_d.at(s)?.has_nonzero_derivative_lanes()
-                && !disc_d.at(e)?.has_nonzero_derivative_lanes();
-            // Even with AD curve derivatives, single-curve identity holds if ratios match in all lanes.
-            let ds_f = disc_f.at(s)?;
-            let de_f = disc_f.at(e)?;
-            let ds_d = disc_d.at(s)?;
-            let de_d = disc_d.at(e)?;
-            let ratio_diff = ds_f * de_d - ds_d * de_f;
-            let curve_identical = same_curve
-                || (ratio_diff.val().abs() <= 1e-15 && !ratio_diff.has_nonzero_derivative_lanes());
-            if s != cursor
-                || e != f.payment_date()
-                || f.fixing_date() < expiry
-                || (f.accrual_fraction() - tau_idx).abs() > 1e-15
-                || !curve_identical
-            {
-                telescopes = false;
+            let growth = forecast_log_growth(s, e, forward_curve, forward_clock)?;
+            if telescopes {
+                telescopes = s == cursor
+                    && e == c.payment_date()
+                    && c.fixing_date() >= expiry
+                    && c.accrual_fraction() == tau
+                    && ql_ad::TapeScope::probe(|| -> Result<bool, DatedGsrError> {
+                        let basis =
+                            growth - forecast_log_growth(s, e, discount_curve, discount_clock)?;
+                        Ok(basis.val() == 0. && !basis.has_nonzero_derivative_lanes())
+                    })?;
             }
             cursor = e;
+            deposits.push((growth, tau));
         }
-        if cursor != end {
-            telescopes = false;
-        }
-
+        telescopes &= cursor == end;
         let bond_flows = if telescopes {
             let mut flows = Vec::with_capacity(fixed.len());
             let last_idx = fixed.len() - 1;
-            let mut valid_pos = true;
             for (i, f) in fixed.iter().enumerate() {
                 let amt = strike.mul_add(
                     T::from_f64(f.fraction),
                     if i == last_idx { T::one() } else { T::zero() },
                 );
-                if !amt.all_lanes_finite() || amt.val() < 0. {
-                    valid_pos = false;
-                    break;
+                if !amt.all_lanes_finite() {
+                    return Err(DatedGsrError::Numerical);
                 }
                 flows.push(HwBondCashflow {
                     payment_time: mtime(f.payment_date)?,
@@ -1230,43 +1498,33 @@ impl<T: Real> GsrSwaptionHelper<T> {
                     amount: amt,
                 });
             }
-            valid_pos.then_some(flows)
+            Some(flows)
         } else {
             None
         };
 
-        let mut general_terms = Vec::with_capacity(fixed.len() + 2 * floating.len());
-        for f in fixed {
-            let tp = mtime(f.payment_date)?;
-            let pv = -notional * strike * f.fraction * disc_d.at(f.payment_date)?;
-            general_terms.push((pv, None, tp));
-        }
-        for c in floating {
-            let s = c.fixing_value_date();
-            let e = c.fixing_end_date();
-            let p = c.payment_date();
-            let ts = mtime(s)?;
-            let te = mtime(e)?;
-            let tp = mtime(p)?;
-            let tau_idx = c.index().day_counter().year_fraction(s, e, None, None);
-            if !tau_idx.is_finite() || tau_idx <= 0. {
-                return Err(DatedGsrError::InvalidHelper);
+        let mut general_terms = GsrSwaptionCashflows::default();
+        if bond_flows.is_none() {
+            general_terms.0.reserve(fixed.len() + 2 * floating.len());
+            for f in fixed {
+                let tp = mtime(f.payment_date)?;
+                let pv = -notional * strike * f.fraction * disc_d.at(f.payment_date)?;
+                general_terms.payment(pv, tp);
             }
-            let scale = notional * (c.accrual_fraction() / tau_idx);
-            let dp = disc_d.at(p)?;
-            let ratio_f = disc_f.at(s)? / disc_f.at(e)?;
-            if p == e {
-                // (P_f(t_e, s)/P_f(t_e, e) - 1) * P_d(t_e, e):
-                // First piece has g_load = G(t_e, s) and g2_shift = G(t_e, s)^2 when p == e!
-                general_terms.push((scale * ratio_f * dp, None, ts));
-                general_terms.push((-scale * dp, None, te));
-            } else {
-                general_terms.push((scale * ratio_f * dp, Some((ts, te)), tp));
-                general_terms.push((-scale * dp, None, tp));
+            for (c, (growth, tau)) in floating.iter().zip(deposits) {
+                let p = c.payment_date();
+                let tp = mtime(p)?;
+                let ts = mtime(c.fixing_value_date())?;
+                let te = mtime(c.fixing_end_date())?;
+                let base = notional * (c.accrual_fraction() / tau) * disc_d.at(p)?;
+                let fixing = mtime(c.fixing_date().max(expiry))?;
+                general_terms.deposit(base, growth, fixing, ts, te, tp);
             }
         }
 
         Ok(Self {
+            reference_date: origin,
+            model_clock: model_clock.clone(),
             expiry,
             start,
             end,
@@ -1326,19 +1584,15 @@ impl<T: Real> GsrSwaptionHelper<T> {
 
     pub fn with_volatility(&self, volatility: T) -> Result<Self, DatedGsrError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            if !volatility.all_lanes_finite() || volatility.val() <= 0. {
-                return Err(DatedGsrError::InvalidHelper);
-            }
-            let market_value = self.quote_model.unit_price(
+            let market_value = swaption_quote_value(
+                self.quote_model,
                 self.forward,
                 self.strike,
                 self.quote_time,
                 volatility,
                 self.payer,
-            )? * self.annuity;
-            if !market_value.all_lanes_finite() || market_value.val() <= 0. {
-                return Err(DatedGsrError::InvalidHelper);
-            }
+                self.annuity,
+            )?;
             let mut out = self.clone();
             out.volatility = volatility;
             out.market_value = market_value;
@@ -1356,265 +1610,106 @@ impl<T: Real> GsrSwaptionHelper<T> {
         T: Copy,
     {
         ql_ad::TapeScope::rollback_on_err(|| {
-            let quote_model = match self.quote_model {
-                OptionletModel::Normal => OptionletModel::Normal,
-                OptionletModel::ShiftedLognormal { shift } => OptionletModel::ShiftedLognormal {
-                    shift: U::from_f64(shift.val()),
-                },
-            };
-            let forward = U::from_f64(self.forward.val());
-            let strike = U::from_f64(self.strike.val());
-            let notional = U::from_f64(self.notional.val());
-            let annuity = U::from_f64(self.annuity.val());
-            let market_value = quote_model.unit_price(
-                forward,
-                strike,
-                self.quote_time,
+            let mut out = self.snapshot::<U>();
+            out.market_value = swaption_quote_value(
+                out.quote_model,
+                out.forward,
+                out.strike,
+                out.quote_time,
                 vol_override,
-                self.payer,
-            )? * annuity;
-            Ok(GsrSwaptionHelper {
-                expiry: self.expiry,
-                start: self.start,
-                end: self.end,
-                model_expiry: self.model_expiry,
-                model_start: self.model_start,
-                quote_time: self.quote_time,
-                notional,
-                annuity,
-                forward,
-                strike,
-                payer: self.payer,
-                start_discount: U::from_f64(self.start_discount.val()),
-                bond_flows: self.bond_flows.as_ref().map(|v| {
-                    v.iter()
-                        .map(|f| HwBondCashflow {
-                            payment_time: f.payment_time,
-                            discount: U::from_f64(f.discount.val()),
-                            amount: U::from_f64(f.amount.val()),
-                        })
-                        .collect()
-                }),
-                general_terms: self
-                    .general_terms
+                out.payer,
+                out.annuity,
+            )?;
+            out.volatility = vol_override;
+            Ok(out)
+        })
+    }
+
+    fn snapshot<U: Real>(&self) -> GsrSwaptionHelper<U> {
+        let quote_model = match self.quote_model {
+            OptionletModel::Normal => OptionletModel::Normal,
+            OptionletModel::ShiftedLognormal { shift } => OptionletModel::ShiftedLognormal {
+                shift: U::from_f64(shift.val()),
+            },
+        };
+        GsrSwaptionHelper {
+            reference_date: self.reference_date,
+            model_clock: self.model_clock.clone(),
+            expiry: self.expiry,
+            start: self.start,
+            end: self.end,
+            model_expiry: self.model_expiry,
+            model_start: self.model_start,
+            quote_time: self.quote_time,
+            notional: U::from_f64(self.notional.val()),
+            annuity: U::from_f64(self.annuity.val()),
+            forward: U::from_f64(self.forward.val()),
+            strike: U::from_f64(self.strike.val()),
+            payer: self.payer,
+            start_discount: U::from_f64(self.start_discount.val()),
+            bond_flows: self.bond_flows.as_ref().map(|v| {
+                v.iter()
+                    .map(|f| HwBondCashflow {
+                        payment_time: f.payment_time,
+                        discount: U::from_f64(f.discount.val()),
+                        amount: U::from_f64(f.amount.val()),
+                    })
+                    .collect()
+            }),
+            general_terms: GsrSwaptionCashflows(
+                self.general_terms
+                    .0
                     .iter()
                     .map(|&(pv, pair, tp)| (U::from_f64(pv.val()), pair, tp))
                     .collect(),
-                quote_model,
-                volatility: vol_override,
-                market_value,
-            })
-        })
+            ),
+            quote_model,
+            volatility: U::from_f64(self.volatility.val()),
+            market_value: U::from_f64(self.market_value.val()),
+        }
+    }
+
+    // All cached exercise, accrual and payment times share the resolution clock.
+    fn check_clock(&self, reference: Date, clock: &DayCounter) -> Result<(), DatedGsrError> {
+        if reference != self.reference_date || clock != &self.model_clock {
+            return Err(DatedGsrError::InvalidClock);
+        }
+        Ok(())
     }
 
     /// European swaption PV under `model`. Uses exact Jamshidian bond-option decomposition when
-    /// single-curve telescoping holds, and exact expiry-measure exponential root/grid integration
+    /// single-curve telescoping holds, and Gaussian integration over signed exercise regions
     /// for multi-curve or non-telescoping swaps.
     pub fn model_value(&self, model: &DatedGsrModel<T>) -> Result<T, DatedGsrError> {
         ql_ad::TapeScope::rollback_on_err(|| {
+            self.check_clock(model.reference_date(), model.model_clock())?;
             if let Some(flows) = &self.bond_flows {
-                let unit = model.forward_coupon_bond_option(
-                    self.model_expiry,
-                    self.model_start,
-                    self.start_discount,
-                    flows,
-                    T::one(),
-                    !self.payer,
-                )?;
-                return Ok(unit * self.notional);
+                let width = model.bond_volatility_scale(self.model_expiry, self.model_start);
+                let terms = flows
+                    .iter()
+                    .map(|cash| GaussianTerm {
+                        pv: cash.amount * cash.discount,
+                        vol: width * model.g_factor(self.model_start, cash.payment_time),
+                    })
+                    .collect();
+                let gap = (self.strike - self.forward) * (self.annuity / self.notional);
+                let unit =
+                    crate::swaption::coupon_swaption(terms, self.start_discount, gap, self.payer)?;
+                return checked_rate(unit * self.notional);
             }
-            self.model_value_general(model)
+            self.model_value_general(model, model)
         })
     }
 
-    fn model_value_general(&self, model: &DatedGsrModel<T>) -> Result<T, DatedGsrError> {
-        let te = self.model_expiry;
-        let y_e = model.state_variance(te);
-        let sign = if self.payer { 1.0 } else { -1.0 };
-        let sd = if y_e.val() <= 0.0 {
-            T::zero()
-        } else {
-            y_e.sqrt()
-        };
-
-        // Under the expiry-forward measure Q^{te}:
-        // Each term has present-value factor `pv_signed = sign * pv * exp(0.5 * (g_load^2 - g2_shift) * y_e)`
-        // (for pure bond terms `g2_shift == g_load^2`, so that factor is `sign * pv`!)
-        // and state loading `alpha = g_load * sd`, so at state `z ~ N(0, 1)`:
-        //   term(z) = w * exp(-alpha * z - 0.5 * alpha^2),  where E[term(z)] = w.
-        #[derive(Clone, Copy)]
-        struct ExpPiece<U: Real> {
-            w: U,
-            alpha: U,
-        }
-        let mut pieces = Vec::with_capacity(self.general_terms.len());
-        let mut net = CashSum::new(T::zero());
-        for &(pv, ratio_times, tp) in &self.general_terms {
-            let gp = model.g_factor(te, tp);
-            let (g_load, convexity) = if let Some((ts, t_end)) = ratio_times {
-                let gs = model.g_factor(te, ts);
-                let ge = model.g_factor(te, t_end);
-                let gl = gs - ge + gp;
-                let g2 = gs * gs - ge * ge + gp * gp;
-                (gl, (gl * gl - g2) * y_e * 0.5)
-            } else {
-                (gp, T::zero())
-            };
-            let w = pv * sign * convexity.exp();
-            let alpha = g_load * sd;
-            net.add(w);
-            pieces.push(ExpPiece { w, alpha });
-        }
-        let diff = net.value();
-        if sd.val() <= 0.0 || pieces.iter().all(|p| p.alpha.val() == 0.0) {
-            if diff.val() == 0.0 && diff.has_nonzero_derivative_lanes() {
-                return Err(DatedGsrError::UndefinedRisk);
-            }
-            return Ok(diff.max_val(T::zero()));
-        }
-
-        // Shift by g_0 = G(te, model_start) * sd so the leading start-date term is O(1) in z:
-        // V(z) has the same zero set as U(z) = exp(+alpha_0 * z + 0.5 * alpha_0^2) * V(z).
-        let alpha0 = model.g_factor(te, self.model_start) * sd;
-        let eval_u_raw = |z: f64| -> (f64, f64) {
-            let mut val = 0.0;
-            let mut der = 0.0;
-            for p in &pieces {
-                let da = p.alpha.val() - alpha0.val();
-                let arg = -da * z - 0.5 * (p.alpha.val().powi(2) - alpha0.val().powi(2));
-                let e = arg.exp();
-                let term = p.w.val() * e;
-                val += term;
-                der -= term * da;
-            }
-            (val, der)
-        };
-
-        // Sample coarse grid on [-8, 8] to detect crossings (coalescing exact `v == 0.0` knots
-        // by tracking the last nonzero `(anchor_z, anchor_v)`), then adaptively widen
-        // non-overflowing wing bounds (#3072 parity) for deep ITM/OTM strikes.
-        let mut crossings = Vec::new();
-        let n_scan = 48;
-        let mut anchor: Option<(f64, f64)> = None;
-        let mut pending_zero: Option<f64> = None;
-        for k in 0..=n_scan {
-            let z = -8.0 + 16.0 * (k as f64) / (n_scan as f64);
-            let (v, _) = eval_u_raw(z);
-            if !v.is_finite() {
-                anchor = None;
-                pending_zero = None;
-                continue;
-            }
-            if v == 0.0 {
-                if pending_zero.is_none() {
-                    pending_zero = Some(z);
-                }
-                continue;
-            }
-            if let Some((az, av)) = anchor {
-                if (av < 0.0 && v > 0.0) || (av > 0.0 && v < 0.0) {
-                    crossings.push((az, z, av, v));
-                }
-            } else if let Some(z0) = pending_zero {
-                crossings.push((z0, z, 0.0, v));
-            }
-            anchor = Some((z, v));
-            pending_zero = None;
-        }
-        if let (Some((az, av)), Some(z0)) = (anchor, pending_zero) {
-            crossings.push((az, z0, av, 0.0));
-        }
-
-        if crossings.is_empty()
-            && let Ok((lo_w, hi_w)) =
-                crate::gaussian1d_capfloor::bracket_r_star(|z| eval_u_raw(z).0, -8.0, 8.0)
-        {
-            let (flo, _) = eval_u_raw(lo_w);
-            let (fhi, _) = eval_u_raw(hi_w);
-            if flo.is_finite() && fhi.is_finite() && flo * fhi <= 0.0 && flo != fhi {
-                crossings.push((lo_w, hi_w, flo, fhi));
-            }
-        }
-
-        if crossings.len() == 1 {
-            let (a, b, fa, fb) = crossings[0];
-            // If fb > fa, U(z) > 0 for z > root (integrate [root, +inf));
-            // if fb < fa, U(z) > 0 for z < root (integrate (-inf, root]).
-            let upper_tail = fb > fa;
-            let root = brent_solve(|z| eval_u_raw(z).0, a, b, 1e-14, 400)
-                .map_err(|_| DatedGsrError::Numerical)?;
-            let z_star = if root.abs() > 38.0 {
-                T::from_f64(root)
-            } else {
-                let mut slope = T::zero();
-                let mut curv = 0.0;
-                for p in &pieces {
-                    let da = p.alpha - alpha0;
-                    let arg = -da * root - (p.alpha * p.alpha - alpha0 * alpha0) * 0.5;
-                    let term = p.w * arg.exp();
-                    slope -= term * da;
-                    curv += term.val() * da.val().powi(2);
-                }
-                try_ift_lift_1d(
-                    root,
-                    |z| {
-                        pieces.iter().fold(T::zero(), |acc, p| {
-                            let da = p.alpha - alpha0;
-                            let arg = -da * z - (p.alpha * p.alpha - alpha0 * alpha0) * 0.5;
-                            acc + p.w * arg.exp()
-                        })
-                    },
-                    slope,
-                    curv,
-                )
-                .map_err(|_| DatedGsrError::Numerical)?
-            };
-
-            // Exact Gaussian expectation of \sum_p w_p exp(-alpha_p z - 0.5 alpha_p^2):
-            // Over [z*, +inf): \sum_p w_p * \Phi(-z* - alpha_p)
-            // Over (-inf, z*]: \sum_p w_p * \Phi(z* + alpha_p)
-            let total = pieces.iter().fold(T::zero(), |acc, p| {
-                let arg = if upper_tail {
-                    -z_star - p.alpha
-                } else {
-                    z_star + p.alpha
-                };
-                acc + p.w * arg.norm_cdf()
-            });
-            if !total.all_lanes_finite() {
-                return Err(DatedGsrError::Numerical);
-            }
-            return Ok(total.max_val(T::zero()));
-        }
-
-        if crossings.is_empty() {
-            let (v0, _) = eval_u_raw(0.0);
-            return Ok(if v0 > 0.0 {
-                diff.max_val(T::zero())
-            } else {
-                T::zero()
-            });
-        }
-
-        // Rare multi-crossing fallback: high-resolution piecewise-linear Gaussian grid expectation.
-        let grid = crate::HwSwaptionGrid {
-            points: 513,
-            std_devs: 9.0,
-        };
-        let step = 2.0 * grid.std_devs / (grid.points - 1) as f64;
-        let mut vals = Vec::with_capacity(grid.points);
-        for i in 0..grid.points {
-            let z = step.mul_add(i as f64, -grid.std_devs);
-            let v = pieces.iter().fold(T::zero(), |acc, p| {
-                acc + p.w * (-p.alpha * z - p.alpha * p.alpha * 0.5).exp()
-            });
-            vals.push(v.max_val(T::zero()));
-        }
-        let price = crate::dated_hw_swaption::expectation(&vals, grid, step, T::zero(), T::one());
-        price
-            .all_lanes_finite()
-            .then_some(price)
-            .ok_or(DatedGsrError::Numerical)
+    fn model_value_general(
+        &self,
+        model: &DatedGsrModel<T>,
+        lag_model: &DatedGsrModel<T>,
+    ) -> Result<T, DatedGsrError> {
+        let (payer, receiver) = self
+            .general_terms
+            .pair(model, lag_model, self.model_expiry)?;
+        Ok(if self.payer { payer } else { receiver })
     }
 
     pub fn implied_volatility(&self, model_npv: T) -> Result<T, DatedGsrError> {
@@ -1628,9 +1723,10 @@ impl<T: Real> GsrSwaptionHelper<T> {
                 OptionletModel::Normal => {
                     implied_normal_vol(self.forward, self.strike, t, unit, self.payer)
                 }
-                OptionletModel::ShiftedLognormal { shift } => implied_black_vol(
+                OptionletModel::ShiftedLognormal { shift } => implied_black_with_difference(
                     self.forward + shift,
                     self.strike + shift,
+                    self.forward - self.strike,
                     t,
                     unit,
                     self.payer,
@@ -1660,50 +1756,13 @@ impl<T: Real> GsrSwaptionHelper<T> {
                 .ok_or(DatedGsrError::Numerical)
         })
     }
-
-    fn to_primal(&self) -> GsrSwaptionHelper<f64> {
-        GsrSwaptionHelper::<f64> {
-            expiry: self.expiry,
-            start: self.start,
-            end: self.end,
-            model_expiry: self.model_expiry,
-            model_start: self.model_start,
-            quote_time: self.quote_time,
-            notional: self.notional.val(),
-            annuity: self.annuity.val(),
-            forward: self.forward.val(),
-            strike: self.strike.val(),
-            payer: self.payer,
-            start_discount: self.start_discount.val(),
-            bond_flows: self.bond_flows.as_ref().map(|v| {
-                v.iter()
-                    .map(|f| HwBondCashflow {
-                        payment_time: f.payment_time,
-                        discount: f.discount.val(),
-                        amount: f.amount.val(),
-                    })
-                    .collect()
-            }),
-            general_terms: self
-                .general_terms
-                .iter()
-                .map(|&(pv, pair, tp)| (pv.val(), pair, tp))
-                .collect(),
-            quote_model: match self.quote_model {
-                OptionletModel::Normal => OptionletModel::Normal,
-                OptionletModel::ShiftedLognormal { shift } => {
-                    OptionletModel::ShiftedLognormal { shift: shift.val() }
-                }
-            },
-            volatility: self.volatility.val(),
-            market_value: self.market_value.val(),
-        }
-    }
 }
 
 impl From<&crate::HwCalibrationHelper> for GsrSwaptionHelper<f64> {
     fn from(h: &crate::HwCalibrationHelper) -> Self {
         Self {
+            reference_date: h.reference_date,
+            model_clock: h.model_clock.clone(),
             expiry: h.expiry(),
             start: h.start(),
             end: h.end(),
@@ -1717,7 +1776,7 @@ impl From<&crate::HwCalibrationHelper> for GsrSwaptionHelper<f64> {
             payer: h.is_payer(),
             start_discount: h.ds,
             bond_flows: Some(h.flows.clone()),
-            general_terms: Vec::new(),
+            general_terms: GsrSwaptionCashflows::default(),
             quote_model: h.quote_model,
             volatility: h.volatility(),
             market_value: h.market_value(),
@@ -1741,7 +1800,7 @@ pub struct DatedGsrCalibrationResult {
     pub rows: Vec<GsrFitRow<f64>>,
     pub sum_squared_error: f64,
     /// Jacobian $J_{i, j} = \partial \sigma_i / \partial q_j$ of calibrated step volatilities
-    /// with respect to each helper's annual volatility quote (lower-triangular for iterative bootstrap).
+    /// with respect to each annual quote. Payment lags can couple earlier rows to later quotes.
     pub quote_risk: Vec<Vec<f64>>,
 }
 
@@ -1752,7 +1811,12 @@ impl DatedGsrCalibrationResult {
         &self,
         seeds: &[[f64; N]],
     ) -> Result<DatedGsrModel<Dual<N>>, DatedGsrError> {
-        if seeds.len() != self.rows.len() || seeds.iter().flatten().any(|v| !v.is_finite()) {
+        if seeds.len() != self.rows.len()
+            || seeds.len() != self.model.volatilities.len()
+            || self.quote_risk.len() != seeds.len()
+            || self.quote_risk.iter().any(|r| r.len() != seeds.len())
+            || seeds.iter().flatten().any(|v| !v.is_finite())
+        {
             return Err(DatedGsrError::InvalidParameters);
         }
         let mut vols = Vec::with_capacity(self.model.volatilities.len());
@@ -1786,126 +1850,203 @@ impl DatedGsrCalibrationResult {
     }
 }
 
-/// Lift primal step volatilities and reversions into `DatedGsrModel<S>`, optionally replacing
-/// one step volatility index with a seeded AD variable.
-#[allow(clippy::too_many_arguments)]
-fn build_gsr_with_seeded_vol<S: Real>(
-    reference_date: Date,
-    model_clock: &DayCounter,
-    step_dates: &[Date],
-    vols_f64: &[f64],
-    reversions_f64: &[f64],
-    forward_measure_time: f64,
-    seeded_idx: Option<(usize, S)>,
-) -> Result<DatedGsrModel<S>, DatedGsrError> {
-    let mut vols: Vec<S> = vols_f64.iter().map(|&v| S::from_f64(v)).collect();
-    if let Some((idx, seeded)) = seeded_idx {
-        vols[idx] = seeded;
-    }
-    let revs: Vec<S> = reversions_f64.iter().map(|&k| S::from_f64(k)).collect();
-    DatedGsrModel::new(
-        reference_date,
-        model_clock.clone(),
-        step_dates.to_vec(),
-        vols,
-        revs,
-        forward_measure_time,
-    )
-}
-
-/// Solve for positive step volatility $\sigma_i > 0$ on piece $i$ holding $\sigma_0, \dots, \sigma_{i-1}$ fixed.
-#[allow(clippy::too_many_arguments)]
+// A sequential solve is exact unless a lagged deposit resets in a later
+// volatility bucket. For coupled rows it supplies the joint solve's initial guess.
 fn solve_step_sigma_primal(
-    step_idx: usize,
-    helper: &GsrSwaptionHelper<f64>,
-    reference_date: Date,
-    model_clock: &DayCounter,
-    step_dates: &[Date],
-    reversions: &[f64],
-    forward_measure_time: f64,
-    prior_vols: &[f64],
-    objective: HwFitObjective,
+    i: usize,
+    helper: &GsrSwaptionHelper,
+    model: &mut DatedGsrModel,
+    lag_model: Option<&DatedGsrModel>,
 ) -> Result<f64, DatedGsrError> {
-    let n_vols = step_dates.len() + 1;
-    let eval_at = |sigma_i: f64| -> Result<f64, DatedGsrError> {
-        let mut vols = vec![0.01; n_vols];
-        for (j, &v) in prior_vols.iter().enumerate() {
-            vols[j] = v;
-        }
-        vols[step_idx] = sigma_i.max(0.0);
-        // Volatilities beyond helper expiry do not affect `model_value`, set to sigma_i for continuity.
-        for v in &mut vols[step_idx + 1..] {
-            *v = sigma_i.max(0.0);
-        }
-        let m = DatedGsrModel::new(
-            reference_date,
-            model_clock.clone(),
-            step_dates.to_vec(),
-            vols,
-            reversions.to_vec(),
-            forward_measure_time,
-        )?;
-        Ok(helper.model_value(&m)? - helper.market_value())
+    let mut hi = if i == 0 {
+        0.01
+    } else {
+        model.volatilities[i - 1].max(1e-3)
     };
-
-    let f_zero = eval_at(0.0)?;
+    let mut eval = |s: f64| {
+        model.volatilities[i..].fill(s);
+        let pv = if let Some(frozen) = lag_model
+            && helper.bond_flows.is_none()
+        {
+            helper.model_value_general(model, frozen)?
+        } else {
+            helper.model_value(model)?
+        };
+        Ok(pv - helper.market_value)
+    };
+    let f_zero = eval(0.0)?;
     if f_zero >= 0.0 {
-        // Check if within roundoff of zero, otherwise prior variance already exceeds target price!
-        if f_zero <= 1e-14 * helper.market_value().max(1.0) {
+        if f_zero <= 1e-14 * helper.market_value {
             return Ok(1e-12);
         }
-        return Err(DatedGsrError::CalendarArbitrage { step: step_idx });
+        return Err(DatedGsrError::CalendarArbitrage { step: i });
     }
-
-    let mut hi = prior_vols.last().copied().unwrap_or(0.01).max(1e-3);
-    let mut f_hi = eval_at(hi)?;
-    let mut tries = 0;
-    while f_hi < 0.0 && tries < 40 {
-        hi *= 2.0;
-        f_hi = eval_at(hi)?;
-        tries += 1;
+    let fail = || DatedGsrError::NoConvergence { step: i };
+    for _ in 0..=40 {
+        if eval(hi)? >= 0. {
+            let root = try_brent_solve(eval, 0., hi, 0., 200, |_| fail())?;
+            return (root > 0. && root.is_finite())
+                .then_some(root)
+                .ok_or_else(fail);
+        }
+        hi *= 2.;
     }
-    if !f_hi.is_finite() || f_hi < 0.0 {
-        return Err(DatedGsrError::NoConvergence { step: step_idx });
-    }
+    Err(fail())
+}
 
-    let lo = 0.0;
-    let mut root = brent_solve(|s| eval_at(s).unwrap_or(f64::NAN), lo, hi, 1e-14, 200)
-        .map_err(|_| DatedGsrError::NoConvergence { step: step_idx })?;
-
-    // Polish by 2 exact AD Newton steps on the requested objective (price or implied vol).
-    for _ in 0..2 {
-        let mut base_vols: Vec<f64> = prior_vols.iter().take(step_idx).copied().collect();
-        base_vols.resize(n_vols, root);
-        let m = build_gsr_with_seeded_vol(
-            reference_date,
-            model_clock,
-            step_dates,
-            &base_vols,
-            reversions,
-            forward_measure_time,
-            Some((step_idx, Dual::<1>::variable(root, 0))),
-        )?;
-        let h_dual = helper.lift_with_vol(Dual::<1>::from_value(helper.volatility()))?;
-        let r = h_dual.residual(&m, objective)?;
-        if r.d[0].abs() > 1e-16 {
-            let cand = root - r.val / r.d[0];
-            if cand > 0.0 && cand < hi * 2.0 {
-                root = cand;
-            }
+// Scale each equation by its annuity to remove cash units. All three
+// reporting objectives have the same price root and implicit derivatives.
+fn inverse_price_jacobian(
+    helpers: &[GsrSwaptionHelper],
+    model: &DatedGsrModel,
+    coupled: bool,
+) -> Result<DMatrix<f64>, DatedGsrError> {
+    let n = helpers.len();
+    let mut jac = DMatrix::<f64>::zeros(n, n);
+    let mut m = DatedGsrModel::new(
+        model.reference_date,
+        model.model_clock.clone(),
+        model.step_dates.clone(),
+        model
+            .volatilities
+            .iter()
+            .copied()
+            .map(Dual::<1>::from_value)
+            .collect(),
+        model
+            .reversions
+            .iter()
+            .copied()
+            .map(Dual::from_value)
+            .collect(),
+        model.forward_measure_time,
+    )?;
+    for (i, h) in helpers.iter().enumerate() {
+        let q = h.snapshot::<Dual<1>>();
+        for j in 0..if coupled { n } else { i + 1 } {
+            m.volatilities[j].d[0] = 1.;
+            jac[(i, j)] = q.model_value(&m)?.d[0] / h.annuity;
+            m.volatilities[j].d[0] = 0.;
         }
     }
-    if !root.is_finite() || root <= 0.0 {
-        return Err(DatedGsrError::NoConvergence { step: step_idx });
+    let inverse = if coupled {
+        jac.try_inverse()
+    } else {
+        jac.solve_lower_triangular(&DMatrix::identity(n, n))
+    };
+    inverse
+        .filter(|m| m.iter().all(|v| v.is_finite()))
+        .ok_or(DatedGsrError::Numerical)
+}
+
+fn solve_volatilities(
+    helpers: &[GsrSwaptionHelper],
+    model: &mut DatedGsrModel,
+) -> Result<DMatrix<f64>, DatedGsrError> {
+    let coupled = helpers.iter().zip(&model.step_times).any(|(h, &step)| {
+        h.general_terms
+            .0
+            .iter()
+            .any(|&(_, lag, p)| lag.is_some_and(|(f, _, end)| f > step && end != p))
+    });
+    // Freezing lag covariance on a second pass avoids starting the
+    // joint solve on a wing with a numerically zero exercise probability.
+    let bootstrap = |model: &mut DatedGsrModel, lag_model: Option<&DatedGsrModel>| {
+        for (i, h) in helpers.iter().enumerate() {
+            let sigma = match solve_step_sigma_primal(i, h, model, lag_model) {
+                Ok(v) => v,
+                Err(
+                    DatedGsrError::CalendarArbitrage { .. } | DatedGsrError::NoConvergence { .. },
+                ) if coupled => 0.01,
+                Err(e) => return Err(e),
+            };
+            model.volatilities[i..].fill(sigma);
+        }
+        Ok(())
+    };
+    bootstrap(model, None)?;
+    if !coupled {
+        return inverse_price_jacobian(helpers, model, false);
     }
-    Ok(root)
+    let frozen = model.clone();
+    bootstrap(model, Some(&frozen))?;
+
+    // Only the lagged case needs a damped Newton correction. Reject
+    // negative widths and keep all trial evaluations on primal values.
+    let errors = |m: &DatedGsrModel| -> Result<_, DatedGsrError> {
+        let mut r = nalgebra::DVector::zeros(helpers.len());
+        let mut worst = (0, 0.);
+        for (i, h) in helpers.iter().enumerate() {
+            let diff = h.model_value(m)? - h.market_value;
+            r[i] = diff / h.annuity;
+            let relative = diff.abs() / h.market_value;
+            if relative > worst.1 {
+                worst = (i, relative);
+            }
+        }
+        Ok((r, worst))
+    };
+    let (mut r, mut worst) = errors(model)?;
+    let mut inv = inverse_price_jacobian(helpers, model, true)?;
+    for _ in 0..20 {
+        if worst.1 <= 5e-14 {
+            break;
+        }
+        let step = &inv * &r;
+        let old = model.volatilities.clone();
+        let mut damping = 1.;
+        let mut improved = false;
+        for _ in 0..20 {
+            for (i, v) in model.volatilities.iter_mut().enumerate() {
+                *v = old[i] - damping * step[i];
+            }
+            if model.volatilities.iter().all(|s| *s > 0. && s.is_finite())
+                && let Ok((trial, err)) = errors(model)
+                && err.1 < worst.1
+            {
+                r = trial;
+                worst = err;
+                improved = true;
+                break;
+            }
+            damping *= 0.5;
+        }
+        if !improved {
+            model.volatilities = old;
+            break;
+        }
+        inv = inverse_price_jacobian(helpers, model, true)?;
+    }
+    // A wing quote can move by more than a relative ulp with one
+    // representable step in volatility.
+    if worst.1 > 1e-10 {
+        return Err(DatedGsrError::NoConvergence { step: worst.0 });
+    }
+    // Require a locally identified lag fit. A small relative
+    // premium perturbation must not erase the entire volatility.
+    for (i, &sigma) in model.volatilities.iter().enumerate() {
+        let amplification = helpers.iter().enumerate().fold(0., |sum, (j, h)| {
+            sum + inv[(i, j)].abs() * (h.market_value / h.annuity)
+        });
+        if !amplification.is_finite() || amplification * f64::EPSILON.sqrt() >= sigma {
+            return Err(DatedGsrError::NoConvergence { step: i });
+        }
+    }
+    Ok(inv)
+}
+
+struct GsrFit<T: Real> {
+    model: DatedGsrModel<T>,
+    rows: Vec<GsrFitRow<T>>,
+    inverse: DMatrix<f64>,
 }
 
 /// Generic AD-capable (`f64`, `Dual<N>`, `Dual2<N>`) iterative step-volatility calibration of
 /// [`DatedGsrModel<T>`] matching a sequence of European swaptions (`Gsr::calibrateVolatilitiesIterative`).
 ///
-/// If `step_dates` is `None`, the first `helpers.len() - 1` helper expiry dates are used as step dates,
-/// so each helper $i$ uniquely identifies step volatility $\sigma_i$ on $(\tau_i, \tau_{i+1}]$.
+/// By default the first `helpers.len() - 1` expiries are the step dates.
+/// A delayed payment whose fixing lies beyond its expiry bucket can
+/// couple multiple volatilities. Those quotes are fitted jointly.
 pub fn calibrate_dated_gsr_volatilities_ad<T: Real>(
     reference_date: Date,
     model_clock: DayCounter,
@@ -1915,10 +2056,34 @@ pub fn calibrate_dated_gsr_volatilities_ad<T: Real>(
     forward_measure_time: Option<f64>,
     objective: HwFitObjective,
 ) -> Result<(DatedGsrModel<T>, Vec<GsrFitRow<T>>), DatedGsrError> {
+    let fit = fit_gsr(
+        reference_date,
+        model_clock,
+        helpers,
+        step_dates,
+        reversions,
+        forward_measure_time,
+        objective,
+    )?;
+    Ok((fit.model, fit.rows))
+}
+
+fn fit_gsr<T: Real>(
+    reference_date: Date,
+    model_clock: DayCounter,
+    helpers: &[GsrSwaptionHelper<T>],
+    step_dates: Option<&[Date]>,
+    reversions: &[T],
+    forward_measure_time: Option<f64>,
+    objective: HwFitObjective,
+) -> Result<GsrFit<T>, DatedGsrError> {
     ql_ad::TapeScope::rollback_on_err(|| {
         let k_count = helpers.len();
         if k_count == 0 {
             return Err(DatedGsrError::InvalidHelper);
+        }
+        for helper in helpers {
+            helper.check_clock(reference_date, &model_clock)?;
         }
         for w in helpers.windows(2) {
             if w[0].expiry >= w[1].expiry || w[0].model_expiry >= w[1].model_expiry {
@@ -1938,133 +2103,77 @@ pub fn calibrate_dated_gsr_volatilities_ad<T: Real>(
                 &owned_steps
             }
         };
-        if (reversions.len() != 1 && reversions.len() != k_count)
-            || reversions.iter().any(|r| !r.all_lanes_finite())
-        {
+        if reversions.iter().any(|r| !r.all_lanes_finite()) {
             return Err(DatedGsrError::InvalidParameters);
         }
-
-        // Validate that helper i's expiry lies strictly after step i-1 and on/before step i (for i < k-1).
-        let mut step_times = Vec::with_capacity(steps.len());
-        for (idx, &d) in steps.iter().enumerate() {
-            if d <= reference_date || (idx > 0 && d <= steps[idx - 1]) {
-                return Err(DatedGsrError::InvalidParameters);
-            }
-            let tau = model_clock.year_fraction(reference_date, d, None, None);
-            if !tau.is_finite() || tau <= 0. || (idx > 0 && tau <= step_times[idx - 1]) {
-                return Err(DatedGsrError::InvalidParameters);
-            }
-            step_times.push(tau);
-        }
-        for i in 0..k_count {
-            let lo = if i == 0 { 0.0 } else { step_times[i - 1] };
-            let hi = step_times.get(i).copied().unwrap_or(f64::INFINITY);
-            if helpers[i].model_expiry <= lo || helpers[i].model_expiry > hi {
-                return Err(DatedGsrError::InvalidParameters);
-            }
-        }
-
         let max_end_time = helpers
             .iter()
             .map(|h| model_clock.year_fraction(reference_date, h.end, None, None))
             .fold(0.0_f64, f64::max);
         let t_star = forward_measure_time.unwrap_or_else(|| (max_end_time + 1.0).max(60.0));
-        if !t_star.is_finite()
-            || t_star <= 0.0
-            || step_times.last().is_some_and(|&last| t_star < last)
-        {
-            return Err(DatedGsrError::InvalidParameters);
-        }
-
-        let revs_f64: Vec<f64> = reversions.iter().map(|r| r.val()).collect();
-        let mut calibrated_vols: Vec<T> = Vec::with_capacity(k_count);
-
+        let quotes: Vec<_> = helpers
+            .iter()
+            .map(GsrSwaptionHelper::snapshot::<f64>)
+            .collect();
+        let mut primal = DatedGsrModel::new(
+            reference_date,
+            model_clock.clone(),
+            steps.to_vec(),
+            vec![0.01; k_count],
+            reversions.iter().map(|r| r.val()).collect(),
+            t_star,
+        )?;
         for (i, h) in helpers.iter().enumerate() {
-            let h_f64 = h.to_primal();
-            let mut prior_f64: Vec<f64> = calibrated_vols.iter().map(|v| v.val()).collect();
-            let sigma_star = solve_step_sigma_primal(
-                i,
-                &h_f64,
-                reference_date,
-                &model_clock,
-                steps,
-                &revs_f64,
-                t_star,
-                &prior_f64,
-                objective,
-            )?;
-
-            // Compute scalar first and second derivatives wrt sigma_i using Dual2<1> for exact IFT lift.
-            prior_f64.resize(k_count, sigma_star);
-            let m_d2 = build_gsr_with_seeded_vol(
-                reference_date,
-                &model_clock,
-                steps,
-                &prior_f64,
-                &revs_f64,
-                t_star,
-                Some((i, Dual2::<1>::variable(sigma_star, 0))),
-            )?;
-            let h_d2 = h_f64.lift_with_vol(Dual2::<1>::from_value(h_f64.volatility))?;
-            let r_d2 = h_d2.residual(&m_d2, objective)?;
-            let f_xx = r_d2.d2[0][0];
-
-            let prior_snapshot = calibrated_vols.clone();
-            let eval_res = |s_cand: T| -> T {
-                let mut vols_t = Vec::with_capacity(k_count);
-                vols_t.extend_from_slice(&prior_snapshot[..i]);
-                vols_t.resize(k_count, s_cand);
-                let Ok(m_t) = DatedGsrModel::new(
-                    reference_date,
-                    model_clock.clone(),
-                    steps.to_vec(),
-                    vols_t,
-                    reversions.to_vec(),
-                    t_star,
-                ) else {
-                    return T::from_f64(f64::NAN);
-                };
-                h.residual(&m_t, objective)
-                    .unwrap_or_else(|_| T::from_f64(f64::NAN))
-            };
-            let f_x = if T::needs_second_order() {
-                let fd_fx = if sigma_star > 1e-9 {
-                    let h_fd = (1e-6 * sigma_star).min(0.25 * sigma_star);
-                    (eval_res(T::from_f64(sigma_star + h_fd))
-                        - eval_res(T::from_f64(sigma_star - h_fd)))
-                        / (2.0 * h_fd)
-                } else {
-                    let h_fd = 1e-8;
-                    (eval_res(T::from_f64(sigma_star + h_fd)) - eval_res(T::from_f64(sigma_star)))
-                        / h_fd
-                };
-                T::from_f64(r_d2.d1[0]) + (fd_fx - T::from_f64(fd_fx.val()))
-            } else {
-                T::from_f64(r_d2.d1[0])
-            };
-            let sigma_lifted = try_ift_lift_1d(sigma_star, eval_res, f_x, f_xx)
-                .map_err(|_| DatedGsrError::Numerical)?;
-
-            calibrated_vols.push(sigma_lifted);
+            let (lo, hi) = primal.piece_bounds(i);
+            if h.model_expiry <= lo || h.model_expiry > hi {
+                return Err(DatedGsrError::InvalidParameters);
+            }
         }
-
-        let model = DatedGsrModel::new(
+        let inverse = solve_volatilities(&quotes, &mut primal)?;
+        let mut model = DatedGsrModel::new(
             reference_date,
             model_clock,
             steps.to_vec(),
-            calibrated_vols.clone(),
+            primal
+                .volatilities
+                .iter()
+                .copied()
+                .map(T::from_f64)
+                .collect(),
             reversions.to_vec(),
             t_star,
         )?;
+        // The inverse price Jacobian is fixed. Each centered correction
+        // recovers one further derivative order at the same primal fit.
+        for _ in 0..T::derivative_order() {
+            let mut residuals = Vec::with_capacity(k_count);
+            for h in helpers {
+                let r = h.model_value(&model)? - h.market_value;
+                residuals.push((r - r.val()) / h.annuity.val());
+            }
+            for (i, sigma) in model.volatilities.iter_mut().enumerate() {
+                for (j, &r) in residuals.iter().enumerate() {
+                    let w = inverse[(i, j)];
+                    if w != 0. {
+                        *sigma -= r * w;
+                    }
+                }
+                checked_rate(*sigma)?;
+            }
+        }
 
         let mut rows = Vec::with_capacity(k_count);
         for (i, h) in helpers.iter().enumerate() {
             let mv = h.model_value(&model)?;
             let iv = h.implied_volatility(mv)?;
-            let res = h.residual(&model, objective)?;
+            let res = checked_rate(match objective {
+                HwFitObjective::AbsolutePrice => mv - h.market_value,
+                HwFitObjective::RelativePrice => (mv - h.market_value) / h.market_value,
+                HwFitObjective::ImpliedVolatility => iv - h.volatility,
+            })?;
             rows.push(GsrFitRow {
                 expiry: h.expiry,
-                step_volatility: calibrated_vols[i],
+                step_volatility: model.volatilities[i],
                 market_value: h.market_value,
                 model_value: mv,
                 model_implied_vol: iv,
@@ -2072,7 +2181,11 @@ pub fn calibrate_dated_gsr_volatilities_ad<T: Real>(
             });
         }
 
-        Ok((model, rows))
+        Ok(GsrFit {
+            model,
+            rows,
+            inverse,
+        })
     })
 }
 
@@ -2089,70 +2202,27 @@ pub fn calibrate_dated_gsr_volatilities(
     objective: HwFitObjective,
 ) -> Result<DatedGsrCalibrationResult, DatedGsrError> {
     let k_count = helpers.len();
-    let (model, rows) = calibrate_dated_gsr_volatilities_ad(
+    let GsrFit {
+        model,
+        rows,
+        inverse,
+    } = fit_gsr(
         reference_date,
-        model_clock.clone(),
+        model_clock,
         helpers,
         step_dates,
         reversions,
         forward_measure_time,
         objective,
     )?;
-
-    // Exact implicit-function Jacobian: J_sigma * (d sigma / d q) = - J_q.
-    // Because helper i depends only on sigma_0..=sigma_i and quote q_i, J_sigma is lower-triangular!
-    let mut j_sigma = DMatrix::<f64>::zeros(k_count, k_count);
-    let mut rhs = DMatrix::<f64>::zeros(k_count, k_count);
-    let m_const = build_gsr_with_seeded_vol::<Dual<1>>(
-        reference_date,
-        &model_clock,
-        &model.step_dates,
-        &model.volatilities,
-        &model.reversions,
-        model.forward_measure_time,
-        None,
-    )?;
-    for (i, h) in helpers.iter().enumerate() {
-        let h_dual = h.lift_with_vol(Dual::<1>::from_value(h.volatility))?;
-        for m_idx in 0..=i {
-            let m_dual = build_gsr_with_seeded_vol(
-                reference_date,
-                &model_clock,
-                &model.step_dates,
-                &model.volatilities,
-                &model.reversions,
-                model.forward_measure_time,
-                Some((m_idx, Dual::<1>::variable(model.volatilities[m_idx], 0))),
-            )?;
-            j_sigma[(i, m_idx)] = h_dual.residual(&m_dual, objective)?.d[0];
-        }
-        let h_q = h.lift_with_vol(Dual::<1>::variable(h.volatility, 0))?;
-        rhs[(i, i)] = -h_q.residual(&m_const, objective)?.d[0];
-    }
-
-    // Forward substitution on lower-triangular j_sigma.
-    let mut sens = DMatrix::<f64>::zeros(k_count, k_count);
-    for i in 0..k_count {
-        let diag = j_sigma[(i, i)];
-        if !diag.is_finite() || diag.abs() <= 1e-16 {
-            return Err(DatedGsrError::Numerical);
-        }
-        for col in 0..=i {
-            let mut s = rhs[(i, col)];
-            for prev in col..i {
-                s -= j_sigma[(i, prev)] * sens[(prev, col)];
-            }
-            let val = s / diag;
-            if !val.is_finite() {
-                return Err(DatedGsrError::Numerical);
-            }
-            sens[(i, col)] = val;
+    let mut quote_risk = vec![vec![0.; k_count]; k_count];
+    for (j, h) in helpers.iter().enumerate() {
+        let q = h.lift_with_vol(Dual::<1>::variable(h.volatility, 0))?;
+        let vega = q.market_value.d[0] / h.annuity;
+        for i in 0..k_count {
+            quote_risk[i][j] = checked_rate(inverse[(i, j)] * vega)?;
         }
     }
-
-    let quote_risk: Vec<Vec<f64>> = (0..k_count)
-        .map(|i| (0..k_count).map(|j| sens[(i, j)]).collect())
-        .collect();
     let sum_squared_error = rows.iter().map(|r| r.residual * r.residual).sum::<f64>();
     if !sum_squared_error.is_finite() {
         return Err(DatedGsrError::Numerical);

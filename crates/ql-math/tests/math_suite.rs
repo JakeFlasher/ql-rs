@@ -5,6 +5,200 @@ mod copula_and_bvn_suite {
     use ql_math::*;
 
     #[test]
+    fn a_common_factor_retains_small_holdings_and_live_covariance_risk() {
+        use ql_ad::{Dual2, TapeScope};
+        let lanes = |x: Dual2<2>| (x.val, x.d1, x.d2);
+        let run = |order: [usize; 3], v, w| {
+            let cov = vec![vec![v; 3]; 3];
+            let weights =
+                order.map(|i| [Dual2::<2>::from_value(1e16), w, Dual2::from_value(-1e16)][i]);
+            let (_, l) = covariance_factors(&cov, true).unwrap();
+            let fixed = covariance_factor_variance(&l, &weights).unwrap();
+            assert_eq!(lanes(fixed), lanes(w * w));
+            let (q, m) = covariance_variance_and_marginals(&cov, &l, &weights).unwrap();
+            assert_eq!(lanes(q), lanes(v * w * w));
+            for x in m {
+                assert_eq!(lanes(x), lanes(v * w));
+            }
+        };
+        for order in [[0, 1, 2], [1, 0, 2], [2, 0, 1], [2, 1, 0]] {
+            run(order, Dual2::variable(1., 0), Dual2::variable(1., 1));
+        }
+
+        // The holding can be diversified in cash and hedged in sensitivity.
+        let p = Dual2::<1>::variable(0., 0);
+        let weights = [1e16, 1., -1e16].map(|s| p * s + 1.);
+        let cov = vec![vec![Dual2::one(); 3]; 3];
+        let (_, l) = covariance_factors(&cov, true).unwrap();
+        let (q, m) = covariance_variance_and_marginals(&cov, &l, &weights).unwrap();
+        assert_eq!((q.val, q.d1, q.d2), (9., [6.], [[2.]]));
+        assert!(m.iter().all(|x| x.d1 == [1.]));
+        let l = [vec![1., 0., 0.], vec![0., 1., 0.], vec![0., 0., 1.]];
+        let q = covariance_factor_variance(&l, &weights).unwrap();
+        assert_eq!((q.val, q.d1), (3., [2.]));
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN] {
+            assert_eq!(
+                covariance_factor_variance(&[vec![1., bad], vec![0., 1.]], &[1., 0.]),
+                Err(CovarianceError::InvalidMatrix)
+            );
+        }
+
+        let guard = TapeScope::guard_with_hessian();
+        let [v, w] = TapeScope::with_active(|tx| [tx.input(1.), tx.input(1.)]);
+        let cov = vec![vec![v; 3]; 3];
+        let (_, l) = covariance_factors(&cov, true).unwrap();
+        let weights = [
+            ql_ad::TapeVar::from_f64(1e16),
+            w,
+            ql_ad::TapeVar::from_f64(-1e16),
+        ];
+        let (q, _) = covariance_variance_and_marginals(&cov, &l, &weights).unwrap();
+        let tape = guard.stop().unwrap();
+        let (q, g, h) = tape.value_grad_and_hessian(&q, &[v, w]);
+        assert_eq!(q, 1.);
+        assert_eq!(g, [1., 2.]);
+        assert_eq!(h, [[0., 2.], [2., 2.]]);
+    }
+
+    #[test]
+    fn covariance_factor_hedges_keep_mixed_risk_and_round_only_outward_noise() {
+        use ql_ad::Dual2;
+        let c = Dual2::<2>::from_value;
+        for r in [1., 1_f64.next_up(), 1_f64.next_down()] {
+            let rho = Dual2::variable(r, 0);
+            let cov = [vec![c(1.), rho], vec![rho, c(1.)]];
+            let w = [Dual2::variable(1., 1), c(-1.)];
+            let (_, l) = covariance_factors(&cov, true).unwrap();
+            let (q, m) = covariance_variance_and_marginals(&cov, &l, &w).unwrap();
+            let residual = (1. - r).max(0.);
+            assert!((q.val - 2. * residual).abs() <= 2e-15 * residual);
+            assert_eq!(q.d1, [-2., 2. * residual]);
+            assert_eq!(q.d2, [[0., -2.], [-2., 2.]]);
+            assert_eq!(m[0].d1, [-1., 1.]);
+            assert_eq!(m[0].val, residual);
+        }
+    }
+
+    #[test]
+    fn covariance_spread_retains_the_quoted_diagonal_gap_and_live_weight_risk() {
+        use ql_ad::{Dual2, TapeScope};
+        fn spread<T: Real>(s: T) -> [Vec<T>; 2] {
+            let r = s * 0.03_f64.next_down();
+            [vec![s * 0.09, r], vec![r, s * 0.01_f64.next_down()]]
+        }
+        let s = Dual2::<2>::variable(1., 0);
+        let g = Dual2::variable(1e8, 1);
+        // These binary quotes have a − 3b = 3·2⁻⁵⁸ and b − 3c = 0.
+        let gap = 3. * 2f64.powi(-58);
+        let cov = spread(s);
+        let (_, l) = covariance_factors(&cov, true).unwrap();
+        let (v, m) = covariance_variance_and_marginals(&cov, &l, &[g, g * (-3.)]).unwrap();
+        let expected = s * g * g * gap;
+        assert_eq!(
+            (v.val, v.d1, v.d2),
+            (expected.val, expected.d1, expected.d2)
+        );
+        assert_eq!([m[0].val, m[1].val], [g.val * gap, 0.]);
+        assert_eq!(m[0].d2[0][1], gap);
+        // Outward noise is projected as one coherent loading product.
+        // The incoming derivative still uses the quoted covariance.
+        let x = Dual2::<1>::variable(1., 0);
+        let y = x * 1_f64.next_up();
+        let cov = [vec![x, y], vec![y, x]];
+        let (_, l) = covariance_factors(&cov, true).unwrap();
+        let w = Dual2::<1>::from_value(1e8);
+        let (q, _) = covariance_variance_and_marginals(&cov, &l, &[w, -w]).unwrap();
+        assert_eq!(q.val, 0.);
+        assert_eq!(q.d1, [-2e16 * f64::EPSILON]);
+
+        let guard = TapeScope::guard_with_hessian();
+        let [s, g] = TapeScope::with_active(|tx| [tx.input(1.), tx.input(1e8)]);
+        let cov = spread(s);
+        let (_, mut l) = covariance_factors(&cov, true).unwrap();
+        let weights = [g, g * (-3.)];
+        let (q, _) = covariance_variance_and_marginals(&cov, &l, &weights).unwrap();
+        let len = TapeScope::with_active(|tx| tx.len());
+        l[0][0] = f64::NAN;
+        assert!(matches!(
+            covariance_variance_and_marginals(&cov, &l, &weights),
+            Err(CovarianceError::InvalidMatrix)
+        ));
+        assert_eq!(TapeScope::with_active(|tx| tx.len()), len);
+        let tape = guard.stop().unwrap();
+        let (value, grad, hess) = tape.value_grad_and_hessian(&q, &[s, g]);
+        assert_eq!(value, expected.val);
+        assert_eq!(grad, expected.d1);
+        assert_eq!(
+            [hess[0][0], hess[0][1], hess[1][1]],
+            [0., 2e8 * gap, 2. * gap]
+        );
+    }
+
+    #[test]
+    fn a_single_marginal_can_cancel_with_large_positive_definite_variance() {
+        let c = [vec![1., 0.7, 0.7], vec![0.7, 1., 0.7], vec![0.7, 0.7, 1.]];
+        let (_, l) = covariance_factors(&c, false).unwrap();
+        let (v, m) = covariance_variance_and_marginals(&c, &l, &[1e16, -1e16, 0.]).unwrap();
+        assert!(v > 0.);
+        assert_eq!(m[2], 0.);
+    }
+
+    #[test]
+    fn covariance_square_root_keeps_asset_order_and_rejects_bad_small_blocks() {
+        let factors = [[1e130, 0.], [-1e-120, 0.], [0., 0.], [0.6, 0.8]];
+        let product = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        let mut matrix: Vec<Vec<_>> = factors
+            .iter()
+            .map(|x| factors.iter().map(|y| product(x, y)).collect())
+            .collect();
+        let (sigma, l) = covariance_factors(&matrix, true).unwrap();
+        for (i, row) in matrix.iter().enumerate() {
+            for (j, &expected) in row.iter().enumerate() {
+                assert!((product(&l[i], &l[j]) - expected).abs() <= 2e-15 * sigma[i] * sigma[j]);
+            }
+        }
+        assert_eq!(
+            covariance_factors(&matrix, false),
+            Err(CovarianceError::NotPositive)
+        );
+        matrix[2][2] = 1e-240;
+        matrix[2][1] = 2e-240;
+        matrix[1][2] = 2e-240;
+        assert_eq!(
+            covariance_factors(&matrix, true),
+            Err(CovarianceError::NotPositive)
+        );
+        let mut x = Dual::<1>::from_value(1.);
+        x.d[0] = f64::NAN;
+        assert_eq!(
+            covariance_factors(&[vec![x]], true),
+            Err(CovarianceError::InvalidMatrix)
+        );
+    }
+
+    #[test]
+    fn perfect_correlations_impose_signed_loadings_in_any_order() {
+        let check = |m: &[[f64; 4]; 4]| consistent_correlation_loadings(4, |i, j| m[i][j]);
+        for shifts in 0..4 {
+            let mut rows = [1., -1., 1., 0.25];
+            rows.rotate_left(shifts);
+            let mut m = rows.map(|a| rows.map(|b| a * b));
+            for (i, row) in m.iter_mut().enumerate() {
+                row[i] = 1.;
+            }
+            assert!(check(&m));
+            let i = 3 - shifts;
+            let j = (i + 1) % 4;
+            for bad in [m[i][j].next_up(), 1_f64.next_up(), f64::NAN] {
+                let mut inconsistent = m;
+                inconsistent[i][j] = bad;
+                inconsistent[j][i] = bad;
+                assert!(!check(&inconsistent));
+            }
+        }
+    }
+
+    #[test]
     fn bvn_identities_and_bounds() {
         for &rho in &[-0.99, -0.5, 0.0, 0.5, 0.99] {
             let a = -0.4;
@@ -117,6 +311,99 @@ mod copula_and_bvn_suite {
 mod math_suite {
     use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
     use ql_math::*;
+
+    #[test]
+    fn normal_spline_moments_between_adjacent_knots_and_in_the_wings() {
+        // The four raw Gaussian antiderivatives, translated at 133 digits.
+        for (lo, hi, scale, expected) in [
+            (
+                1.,
+                1_f64.next_up(),
+                1.,
+                [
+                    5.372829392927677e-17,
+                    5.965038899411108e-33,
+                    8.83003137188122e-49,
+                    1.4704956205837484e-64,
+                ],
+            ),
+            (
+                20.,
+                100.,
+                1.,
+                [
+                    2.7536241186062337e-89,
+                    1.37001249472958e-90,
+                    1.359912914707381e-91,
+                    2.019916004439813e-92,
+                ],
+            ),
+            (
+                32.,
+                36.,
+                1e225,
+                [
+                    5.452080603512396,
+                    0.17004636348100282,
+                    0.010596972120305535,
+                    0.0009896191122285244,
+                ],
+            ),
+            (
+                40.,
+                100.,
+                1e300,
+                [
+                    3.65589354091503e-50,
+                    9.128344722912973e-52,
+                    4.555651749840754e-53,
+                    3.40824464629298e-54,
+                ],
+            ),
+        ] {
+            for (j, target) in expected.into_iter().enumerate() {
+                let mut coefficients = [0.; 4];
+                coefficients[j] = scale;
+                let [e, d, c, b] = coefficients;
+                let right = gaussian_shifted_cubic_integral(b, c, d, e, lo, lo, hi);
+                let left = gaussian_shifted_cubic_integral(-b, c, -d, e, -lo, -hi, -lo);
+                assert!(
+                    (right / target - 1.).abs() < 5e-14,
+                    "{j} on {lo}..{hi}: {right:e}"
+                );
+                assert_eq!(right, left);
+            }
+        }
+        assert_eq!(
+            gaussian_shifted_cubic_integral(2., 0., 1., 0., 0., -3., 3.),
+            0.
+        );
+    }
+
+    #[test]
+    fn scaled_spline_tail_transmits_mixed_derivatives() {
+        fn integral<T: Real>(x: T, y: T) -> T {
+            gaussian_shifted_cubic_integral(
+                x * y * 1e300,
+                T::zero(),
+                T::zero(),
+                T::zero(),
+                40.,
+                40.,
+                100.,
+            )
+        }
+        let expected = 3.40824464629298e-54;
+        let a = integral(Dual2::<2>::variable(1., 0), Dual2::variable(0., 1));
+        let guard = TapeScope::guard_with_hessian();
+        let vars = TapeScope::with_active(|t| [t.input(1.), t.input(0.)]);
+        let v = integral(vars[0], vars[1]);
+        let (price, g, h) = guard.stop().unwrap().value_grad_and_hessian(&v, &vars);
+        assert_eq!((a.val, price, a.d1[0], g[0]), (0., 0., 0., 0.));
+        for x in [a.d1[1], g[1], a.d2[0][1], h[0][1], h[1][0]] {
+            assert!((x / expected - 1.).abs() < 5e-14, "{x:e}");
+        }
+    }
 
     #[test]
     fn brent_multi_op_reverse_cubic_hessian_matches_dual2() {
@@ -684,6 +971,84 @@ mod stable_frank_and_checked_roots {
     use ql_math::{FrankCopula, brent_solve_ad};
 
     #[test]
+    fn checked_frank_preserves_interior_tails_and_rewinds_failed_jets() {
+        use ql_ad::Jet1;
+        use ql_math::MathError;
+        let c = Dual2::<1>::from_value;
+        for theta in [-4., -0.5, 0.5, 4.] {
+            let model = FrankCopula { theta: c(theta) };
+            for p in [1e-14, 1e-20, 1e-310] {
+                let u = Dual2::variable(p, 0);
+                let joint = model.try_cdf(u, c(0.7)).unwrap();
+                let h = model.try_conditional_cdf_v_given_u(u, c(0.7)).unwrap();
+                assert!((joint.d1[0] - h.val).abs() < 2e-13);
+                // H is logistic in the first margin.
+                let second = -theta * h.val * (1. - h.val);
+                assert!((joint.d2[0][0] / second - 1.).abs() < 2e-12);
+                let tail = model.try_conditional_cdf_v_given_u(c(0.7), u).unwrap();
+                let e = (-theta * 0.7).exp();
+                let q = (-theta * p).exp();
+                let den = e + (1. - e) * q - (-theta).exp();
+                let slope = theta * e * q * (1. - (-theta).exp()) / (den * den);
+                let curvature = theta * slope * (2. * q * (1. - e) / den - 1.);
+                assert!((tail.d1[0] / slope - 1.).abs() < 2e-12);
+                assert!((tail.d2[0][0] / curvature - 1.).abs() < 2e-12);
+            }
+        }
+        let independent = FrankCopula { theta: 0. };
+        assert_eq!(independent.try_cdf(1e-20, 0.7), Ok(1e-20 * 0.7));
+        assert_eq!(independent.cdf(1e-20, 0.7), 1e-14 * 0.7);
+        assert_eq!(independent.try_cdf(0., 0.4), Err(MathError::NotBracketed));
+        assert_eq!(
+            independent.try_conditional_cdf_v_given_u(0.4, 1.),
+            Err(MathError::NotBracketed)
+        );
+        assert_eq!(
+            FrankCopula {
+                theta: f64::INFINITY
+            }
+            .try_cdf(0.3, 0.4),
+            Err(MathError::NonFiniteEvaluation)
+        );
+        let _scope = TapeScope::guard_with_hessian();
+        let p = TapeScope::with_active(|tx| tx.input(0.5));
+        let u = Jet1::<TapeVar> {
+            v: p,
+            dv: TapeVar::from_f64(1e308),
+        };
+        let m = FrankCopula {
+            theta: Jet1::from_f64(100.),
+        };
+        TapeScope::set_mark();
+        let mark = || TapeScope::with_active(|tx| (tx.len(), tx.mark()));
+        let before = mark();
+        assert_eq!(
+            m.try_conditional_cdf_v_given_u(u, Jet1::from_f64(0.5)),
+            Err(MathError::NonFiniteEvaluation)
+        );
+        assert_eq!(mark(), before);
+    }
+
+    #[test]
+    fn nested_frank_at_half_matches_the_logistic_conditional() {
+        use ql_ad::Jet1;
+        type D = Jet1<Jet1<Dual2<1>>>;
+        let u = D::variable(Jet1::variable(Dual2::variable(0.5, 0)));
+        let v = D::from_f64(0.5);
+        // H(u,1/2) = 1/(1+exp(θ(u−1/2))).
+        for theta in [-4., 4., 100.] {
+            let f = FrankCopula {
+                theta: D::from_f64(theta),
+            };
+            let h = f.conditional_cdf_v_given_u(u, v);
+            let joint = f.cdf(u, v);
+            let target = theta.powi(3) / 8.;
+            assert!((h.dv.v.d2[0][0] / target - 1.).abs() < 1e-12);
+            assert!((joint.dv.dv.d2[0][0] / target - 1.).abs() < 1e-12);
+        }
+    }
+
+    #[test]
     fn frank_independence_series_and_conditional_jets() {
         // 85-digit decimal evaluations of the defining formula and its derivatives.
         let fixtures = [
@@ -817,6 +1182,21 @@ mod stable_frank_and_checked_roots {
     #[test]
     fn brent_rejects_poisoned_stored_lanes_and_restores_all_error_checkpoints() {
         for poison in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let p = Dual2::<2>::variable(1., 1);
+            let narrow = brent_solve_ad(
+                |x: Dual2<2>| {
+                    let mut y = x - p;
+                    if x.d2[0][0] != 0. {
+                        y.d2[1][1] = poison;
+                    }
+                    y
+                },
+                1.,
+                1. + 1e-8,
+                0.,
+                128,
+            );
+            assert_eq!(narrow, Err(ql_math::MathError::NonFiniteEvaluation));
             for lane in 0..4 {
                 let mut p = Dual2::<2>::from_value(0.3);
                 match lane {
@@ -929,6 +1309,37 @@ fn large_frank_parameters_and_scale_safe_roots() {
 }
 
 #[test]
+fn newton_halley_verify_progress_past_a_steep_transition_and_allow_long_steps() {
+    use ql_math::{halley_solve, newton_solve};
+    for scale in [1e-120, 1., 1e120] {
+        let f = |x: f64| {
+            let t = (1e20 * x).tanh();
+            let d = (1. - t * t) * 1e20;
+            (
+                (t + x - 1.5) * scale,
+                (1. + d) * scale,
+                -2. * t * d * 1e20 * scale,
+            )
+        };
+        // The local Newton displacement is tiny near zero, but the
+        // residual stays negative until x reaches one half.
+        let first = |x| {
+            let (v, d, _) = f(x);
+            (v, d)
+        };
+        assert_eq!(newton_solve(first, 0., 1e-12, 80), Ok(0.5));
+        assert_eq!(halley_solve(f, 0., 1e-12, 80), Ok(0.5));
+    }
+    for target in [1e308, -1.7e308] {
+        assert_eq!(newton_solve(|x| (x - target, 1.), 0., 0., 1), Ok(target));
+        assert_eq!(
+            halley_solve(|x| (x - target, 1., 0.), 0., 0., 1),
+            Ok(target)
+        );
+    }
+}
+
+#[test]
 fn newton_halley_accept_scale_invariant_ulp_straddle() {
     for scale in [1e-200, 1.0, 1e200] {
         let newton =
@@ -949,6 +1360,78 @@ fn newton_halley_accept_scale_invariant_ulp_straddle() {
 mod math_repairs {
     use ql_ad::{Dual2, Real};
     use ql_math::*;
+    #[test]
+    fn equal_clayton_margins_preserve_the_common_direction() {
+        // On the diagonal H(x,x) = (2−x^θ)^(−1−1/θ), dC(x,x)/dx = 2H(x,x).
+        for (u, t) in [(0.5_f64, 1_f64), (0.5, 100.), (0.5, 1e80), (1e-10, 1e80)] {
+            let x = (Dual2::<1>::variable(0., 0) + 1.) * u;
+            let model = ClaytonCopula {
+                theta: Dual2::from_value(t),
+            };
+            let h = model.try_conditional_cdf_v_given_u(x, x).unwrap();
+            let c = model.try_cdf(x, x).unwrap();
+            let p = u.powf(t) / (2. - u.powf(t));
+            let dh = h.val * (1. + t) * p;
+            for (got, target) in [
+                (h.d1[0], dh),
+                (h.d2[0][0], dh * ((2. * t + 1.) * p + t - 1.)),
+                (c.d2[0][0], 2. * u * dh),
+            ] {
+                assert!(
+                    (got - target).abs() <= target.abs() * 3e-12,
+                    "{got:e} != {target:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_legacy_clayton_tracks_the_selected_support() {
+        use ql_ad::Jet1;
+        type D = Jet1<Jet1<Dual2<1>>>;
+        let c = D::from_f64;
+        let active = |x| D::variable(Jet1::variable(Dual2::variable(x, 0)));
+        let lower = ClaytonCopula { theta: c(-1.) };
+        let tie = lower.cdf(active(0.25), c(0.75));
+        assert_eq!(tie.val(), 0.);
+        assert!(!tie.has_nonzero_derivative_lanes());
+        // These binary margins add to slightly more than one, giving
+        // the linear branch with zero third and fourth derivatives.
+        let p = lower.cdf(active(0.1), c(0.9));
+        assert_eq!(p.dv.val(), 1.);
+        assert_eq!(p.dv.v.d2[0][0], 0.);
+        assert_eq!(p.dv.dv.d2[0][0], 0.);
+        // At θ=−1/2 and positive support H = 1 + (√v−1)/√u.
+        let (u, v) = (0.49_f64, 0.09000000000000002_f64);
+        let h = ClaytonCopula { theta: c(-0.5) }.conditional_cdf_v_given_u(active(u), c(v));
+        let target = 105. / 16. * (v.sqrt() - 1.) / u.powf(4.5);
+        assert!((h.dv.dv.d2[0][0] / target - 1.).abs() < 1e-12);
+    }
+
+    #[test]
+    fn nested_clayton_retains_independence_and_the_unit_parameter() {
+        use ql_ad::Jet1;
+        type D = Jet1<Dual2<1>>;
+        let c = D::from_f64;
+        let active = |x| D::variable(Dual2::variable(x, 0));
+        let g = ClaytonCopula { theta: c(1.) };
+        // C(u,1/2) = u/(1+u), H(u,1/2) = 1/(1+u)^2.
+        let u = active(0.4);
+        let p = g.try_cdf(u, c(0.5)).unwrap();
+        let h = g.try_conditional_cdf_v_given_u(u, c(0.5)).unwrap();
+        assert!((p.dv.d2[0][0] - 6. / 1.4_f64.powi(4)).abs() < 1e-12);
+        assert!((h.dv.d2[0][0] + 24. / 1.4_f64.powi(5)).abs() < 1e-12);
+
+        // Taylor expansion of log C at θ=0.
+        let (a, b) = (0.2_f64.ln(), 0.7_f64.ln());
+        let ab = a * b;
+        let target = 0.14 * ab * (a * a + b * b + 4.5 * ab + 3. * ab * (a + b) + ab * ab);
+        let joint = ClaytonCopula { theta: active(0.) }
+            .try_cdf(c(0.2), c(0.7))
+            .unwrap();
+        assert!((joint.dv.d2[0][0] - target).abs() < 1e-12);
+    }
+
     #[test]
     fn clayton_independence_retains_all_mixed_jets() {
         let u = Dual2::<3>::variable(0.2, 0);
@@ -1176,15 +1659,21 @@ mod clayton_scaled {
             assert_eq!(c.d1, [0.5]);
             assert_eq!(c.d2, [[0.0]]);
             let q = copula.try_conditional_cdf_v_given_u(u, v).unwrap();
-            assert_eq!(q, Dual2::from_value(0.5));
+            assert_eq!(q.into_parts(), Dual2::from_value(0.5).into_parts());
             let reversed = copula.try_conditional_cdf_v_given_u(v, u).unwrap();
             close(reversed.val, tiny, tiny);
             assert_eq!(reversed.d1, [1.0]);
             assert_eq!(reversed.d2, [[0.0]]);
 
             let clamped = copula.cdf(u, v);
-            assert_eq!(clamped, copula.cdf(Dual2::from_value(1e-14), v));
-            assert_eq!(copula.conditional_cdf_v_given_u(u, v), q);
+            assert_eq!(
+                clamped.into_parts(),
+                copula.cdf(Dual2::from_value(1e-14), v).into_parts()
+            );
+            assert_eq!(
+                copula.conditional_cdf_v_given_u(u, v).into_parts(),
+                q.into_parts()
+            );
             let scalar = ClaytonCopula { theta: 0.0 };
             assert_eq!(
                 c.val.to_bits(),
@@ -2673,8 +3162,11 @@ mod clayton_scaled {
         let copula = ClaytonCopula { theta };
         let u = Dual2::variable(0.04, 1);
         let v = Dual2::variable(0.09, 2);
-        assert_eq!(copula.cdf(u, v), Dual2::zero());
-        assert_eq!(copula.conditional_cdf_v_given_u(u, v), Dual2::zero());
+        assert_eq!(copula.cdf(u, v).into_parts(), Dual2::zero().into_parts());
+        assert_eq!(
+            copula.conditional_cdf_v_given_u(u, v).into_parts(),
+            Dual2::zero().into_parts()
+        );
         assert!(
             !copula
                 .cdf(Dual2::variable(0.64, 1), Dual2::variable(0.81, 2))
@@ -2811,6 +3303,189 @@ mod solvers_and_shared_exports_suite {
     }
 
     #[test]
+    fn near_bound_roots_retain_curvature_and_stay_inside_the_bracket() {
+        for root in [1. + 1e-9, 2. - 1e-9] {
+            let p = Dual2::<1>::variable(root * root, 0);
+            let exact = p.sqrt();
+            let result = brent_solve_ad(
+                |x: Dual2<1>| {
+                    assert!((1.0..=2.0).contains(&x.val));
+                    x * x - p
+                },
+                2.,
+                1.,
+                1e-14,
+                100,
+            )
+            .unwrap();
+            close(result.val, exact.val);
+            assert!((result.d1[0] - exact.d1[0]).abs() < 2e-9);
+            assert!(
+                (result.d2[0][0] - exact.d2[0][0]).abs() < 1e-7,
+                "{result:?}"
+            );
+
+            let _guard = TapeScope::guard_with_hessian();
+            let q = TapeScope::with_active(|t| t.input(root * root * root));
+            let result = brent_solve_ad(
+                |x: TapeVar| {
+                    assert!((1.0..=2.0).contains(&x.val));
+                    x * x * x - q
+                },
+                1.,
+                2.,
+                1e-14,
+                100,
+            )
+            .unwrap();
+            let (_, g, h) = TapeScope::with_active(|t| t.value_grad_and_hessian(&result, &[q]));
+            assert!((g[0] - 1. / (3. * root.powi(2))).abs() < 2e-9);
+            assert!((h[0][0] + 2. / (9. * root.powi(5))).abs() < 1e-7, "{h:?}");
+        }
+    }
+
+    #[test]
+    fn near_bound_stencils_resolve_a_shifted_square_root_boundary() {
+        for level in [1e-3, 1e-4] {
+            let p = Dual2::<1>::variable(level, 0);
+            let result = brent_solve_ad(
+                |x: Dual2<1>| {
+                    assert!((1.0..=2.0).contains(&x.val));
+                    (x - 1.).sqrt() - p
+                },
+                1.,
+                2.,
+                0.,
+                120,
+            )
+            .unwrap();
+            close(result.val, 1. + level * level);
+            assert!(
+                (result.d1[0] / (2. * level) - 1.).abs() < 5e-5,
+                "{result:?}"
+            );
+            assert!((result.d2[0][0] - 2.).abs() < 1e-4, "{result:?}");
+            let newton = try_newton_safe_solve_ad(
+                |x: Dual2<1>| {
+                    let y = (x - 1.).sqrt();
+                    (y - p, 0.5 / y)
+                },
+                1.0_f64.next_up(),
+                2.,
+                0.,
+                120,
+            )
+            .unwrap();
+            close(newton.val, result.val);
+            assert!((newton.d2[0][0] - 2.).abs() < 2e-4, "{newton:?}");
+        }
+    }
+
+    #[test]
+    fn large_linear_root_avoids_overflow_in_stencil_coordinates() {
+        for sign in [1., -1.] {
+            let p = Dual::<1>::variable(sign * 1.2e308, 0);
+            let r =
+                brent_solve_ad(|x: Dual<1>| x - p, sign * 1e308, sign * 1.4e308, 0., 100).unwrap();
+            assert_eq!(r.val, p.val);
+            close(r.d[0], 1.);
+        }
+    }
+
+    #[test]
+    fn narrow_brackets_retain_discount_rate_hessians() {
+        let rate = 0.03_f64;
+        let quote = Dual2::<2>::variable((-rate).exp(), 0);
+        let tenor = Dual2::<2>::variable(1., 1);
+        let expected = -quote.ln() / tenor;
+        for width in [1e-4, 1e-7, 1e-10] {
+            for (lo, hi) in [
+                (rate, rate + width),
+                (rate - width, rate + width),
+                (rate - width, rate),
+            ] {
+                let f = |x: Dual2<2>| {
+                    assert!((lo..=hi).contains(&x.val));
+                    (-x * tenor).exp() - quote
+                };
+                for out in [
+                    brent_solve_ad(f, lo, hi, 0., 120),
+                    try_bisection_solve_ad(f, hi, lo, 0., 120),
+                    try_newton_safe_solve_ad(
+                        |x| (f(x), -tenor * (-x * tenor).exp()),
+                        lo,
+                        hi,
+                        0.,
+                        120,
+                    ),
+                ] {
+                    let out = out.unwrap();
+                    close(out.val, expected.val);
+                    for i in 0..2 {
+                        close(out.d1[i], expected.d1[i]);
+                        for j in 0..2 {
+                            close(out.d2[i][j], expected.d2[i][j]);
+                        }
+                    }
+                }
+            }
+        }
+        let guard = TapeScope::guard_with_hessian();
+        let p = TapeScope::with_active(|t| t.input(quote.val));
+        let out = brent_solve_ad(|x: TapeVar| (-x).exp() - p, rate, rate + 1e-9, 0., 120).unwrap();
+        let (_, g, h) = guard.stop().unwrap().value_grad_and_hessian(&out, &[p]);
+        close(g[0], expected.d1[0]);
+        close(h[0][0], expected.d2[0][0]);
+    }
+
+    #[test]
+    fn narrow_bracket_must_not_hide_a_multiple_root() {
+        let _guard = TapeScope::guard_with_hessian();
+        let p = TapeScope::with_active(|t| t.input(1.));
+        TapeScope::set_mark();
+        for (lo, hi) in [(1. - 1e-8, 1. + 1e-8), (1., 1. + 1e-8), (1. - 1e-8, 1.)] {
+            let root = try_bisection_solve_ad(|x: TapeVar| (x - p).powf(3.), lo, hi, 0., 120);
+            assert_eq!(root, Err(MathError::Singular));
+            assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
+        }
+        for bits in 2..=5 {
+            let hi = f64::from_bits(1_f64.to_bits() + bits);
+            assert_eq!(
+                brent_solve_ad(|x: f64| (x - 1.).powi(3), 1., hi, 0., 120),
+                Err(MathError::Singular)
+            );
+            let first = Dual::<1>::variable(1., 0);
+            assert_eq!(
+                brent_solve_ad(|x: Dual<1>| (x - first).powf(3.), 1., hi, 0., 120),
+                Err(MathError::Singular)
+            );
+            let q = Dual2::<1>::variable(1., 0);
+            let simple = brent_solve_ad(|x: Dual2<1>| x * x - q, 1., hi, 0., 120).unwrap();
+            close(simple.d1[0], 0.5);
+            close(simple.d2[0][0], -0.25);
+            let multiple = brent_solve_ad(|x: Dual2<1>| (x - q).powf(3.), 1., hi, 0., 120);
+            assert_eq!(multiple, Err(MathError::Singular));
+            let reverse = brent_solve_ad(|x: TapeVar| (x - p).powf(3.), 1., hi, 0., 120);
+            assert_eq!(reverse, Err(MathError::Singular));
+            assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
+        }
+    }
+
+    #[test]
+    fn narrow_linear_root_retains_tiny_slopes_under_active_parameter_seeds() {
+        for scale in [1e-200, 1e-20, 1., 1e150] {
+            let p = Dual2::<1>::variable(scale, 0);
+            let result =
+                brent_solve_ad(|x: Dual2<1>| x * scale - p, 1., 1. + 1e-8, 0., 128).unwrap();
+            close(result.d1[0] * scale, 1.);
+            close(result.d2[0][0], 0.);
+            let p = Dual::<1>::variable(scale, 0);
+            let first = brent_solve_ad(|x: Dual<1>| x * scale - p, 1., 1. + 1e-8, 0., 128).unwrap();
+            close(first.d[0] * scale, 1.);
+        }
+    }
+
+    #[test]
     fn brent_degenerate_and_adjacent_bracket_stencils() {
         // Degenerate bracket a == b == root uses right-sided stencil.
         let p = Dual2::<1>::variable(1.0, 0);
@@ -2819,18 +3494,30 @@ mod solvers_and_shared_exports_suite {
         assert!((eq.d1[0] - 0.5).abs() < 1e-9);
         assert!((eq.d2[0][0] - (-0.25)).abs() < 1e-7);
 
-        // 1-ulp bracket where root == lo or root == hi triggers next_up/next_down fallback.
+        // A 1-ulp bracket only admits a secant between the endpoints.
         let lo = 1.0_f64;
         let hi = lo.next_up();
-        let p_lo = Dual::<1>::variable(lo, 0);
-        let r_lo = brent_solve_ad(|x: Dual<1>| x - p_lo, lo, hi, 0.0, 10).unwrap();
-        assert_eq!(r_lo.val, lo);
-        close(r_lo.d[0], 1.0);
-
-        let p_hi = Dual::<1>::variable(hi, 0);
-        let r_hi = brent_solve_ad(|x: Dual<1>| x - p_hi, lo, hi, 0.0, 10).unwrap();
-        assert_eq!(r_hi.val, hi);
-        close(r_hi.d[0], 1.0);
+        for endpoint in [lo, hi] {
+            let p = Dual::<1>::variable(endpoint, 0);
+            let r = brent_solve_ad(
+                |x: Dual<1>| {
+                    assert!((lo..=hi).contains(&x.val));
+                    x - p
+                },
+                lo,
+                hi,
+                0.0,
+                10,
+            )
+            .unwrap();
+            assert_eq!(r.val, endpoint);
+            close(r.d[0], 1.0);
+            let q = Dual2::<1>::variable(endpoint, 0);
+            assert_eq!(
+                brent_solve_ad(|x: Dual2<1>| x - q, lo, hi, 0., 10),
+                Err(MathError::Singular)
+            );
+        }
     }
 
     #[test]
@@ -2917,6 +3604,27 @@ mod solvers_and_shared_exports_suite {
                     close(dual2.d2[i][j], expected.d2[i][j]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn analytical_brent_balances_curvature_only_after_applying_root_sensitivities() {
+        // a x + b x²/2 = a k u implies x'=k and x''=−(b/a)k² at u=0.
+        for sign in [-1, 1] {
+            let a = 2.0_f64.powi(sign * 600);
+            let b = 1. / a;
+            let k = 2.0_f64.powi(sign * 300);
+            let u = Dual2::<1>::variable(0., 0);
+            let out = brent_solve_ad_analytic(
+                |x| (x - u * k) * a + x * x * (0.5 * b),
+                |_| (Dual2::from_value(a), b),
+                0.,
+                1.,
+                1e-12,
+                100,
+            )
+            .unwrap();
+            assert_eq!((out.val, out.d1[0], out.d2[0][0]), (0., k, -b));
         }
     }
 
@@ -3273,6 +3981,81 @@ mod solvers_and_shared_exports_suite {
 }
 
 #[test]
+fn levenberg_marquardt_rechecks_the_complete_trial_and_restores_the_tape() {
+    use nalgebra::{DMatrix, DVector};
+    use ql_ad::{Real, TapeScope};
+    use ql_math::{MathError, levenberg_marquardt};
+    let guard = TapeScope::guard_with_hessian();
+    let p = TapeScope::with_active(|t| t.input(1.));
+    let before = TapeScope::with_active(|t| (t.len(), t.mark()));
+    for (columns, slope, error) in [
+        (1, f64::NAN, Some(MathError::NonFiniteEvaluation)),
+        (2, 1., Some(MathError::Singular)),
+        (1, 1., None),
+    ] {
+        let result = levenberg_marquardt(
+            DVector::from_element(1, 0.),
+            |v| {
+                let r = DVector::from_element(1, (p * v[0] - 1.).val());
+                let j = if v[0] == 0. {
+                    DMatrix::identity(1, 1)
+                } else {
+                    DMatrix::from_element(1, columns, slope)
+                };
+                (r, j)
+            },
+            0.002,
+            2,
+        );
+        assert_eq!(result.err(), error);
+        assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), before);
+    }
+    guard.stop();
+}
+
+#[test]
+fn levenberg_marquardt_scales_the_residual_without_crossing_parameter_units() {
+    use nalgebra::{DMatrix, DVector};
+    use ql_math::levenberg_marquardt;
+    // The second row is independent of the large coordinate, and has
+    // minimum 3/4. Its residual cannot be explained by that coordinate's ULP.
+    let impossible = levenberg_marquardt(
+        DVector::from_vec(vec![1e15, 0.]),
+        |v| {
+            (
+                DVector::from_vec(vec![v[0] - 1e15, 1. + v[1] + v[1] * v[1]]),
+                DMatrix::from_row_slice(2, 2, &[1., 0., 0., 1. + 2. * v[1]]),
+            )
+        },
+        1e-12,
+        100,
+    );
+    assert!(impossible.is_err(), "{impossible:?}");
+    for s in [1e-250_f64, 1e-13, 1e-11, 1., 1e120, 1e200] {
+        let solution = levenberg_marquardt(
+            DVector::from_element(1, 0.),
+            |v| {
+                (
+                    DVector::from_element(1, (v[0] - 1.) * s),
+                    DMatrix::from_element(1, 1, s),
+                )
+            },
+            1e-12 * s.min(1.),
+            100,
+        )
+        .unwrap();
+        assert!((solution[0] - 1.).abs() <= 1e-12, "scale={s:e}");
+    }
+    let exact = levenberg_marquardt(
+        DVector::from_element(1, 1.),
+        |v| (DVector::from_element(1, v[0] - 1.), DMatrix::identity(1, 1)),
+        0.,
+        1,
+    );
+    assert_eq!(exact.unwrap()[0], 1.);
+}
+
+#[test]
 fn ql_math_fallible_kernels_rollback_active_tape_on_error() {
     use nalgebra::DMatrix;
     use ql_ad::{Real, TapeScope, TapeVar};
@@ -3507,4 +4290,57 @@ fn ql_math_fallible_kernels_rollback_active_tape_on_error() {
     if let Some(mut t) = guard.stop() {
         t.clear();
     }
+}
+
+#[test]
+fn linear_interpolation_keeps_endpoints_and_the_live_outgoing_slope() {
+    use ql_ad::Dual2;
+    use ql_math::{Interpolator1D, LinearInterpolator};
+    let d = Dual2::<3>::variable;
+    let curve = LinearInterpolator::new(vec![0., 3.], vec![d(1., 0), d(1e-240, 1)]);
+    let t = d(3., 2);
+    let v = curve.eval(t);
+    assert_eq!(v.val, 1e-240);
+    assert_eq!(v.d1, [0., 1., -1. / 3.]);
+    assert_eq!(v.d2[2], [-1. / 3., 1. / 3., 0.]);
+    for size in [1e-300, 1e300] {
+        let curve = LinearInterpolator::new(vec![0., size], vec![0., size]);
+        assert_eq!(curve.eval(0.5 * size), 0.5 * size);
+        let curve = LinearInterpolator::new(vec![-size, size], vec![-size, size]);
+        assert_eq!(curve.eval(0.), 0.);
+        assert_eq!(curve.derivative(0.), 1.);
+        assert_eq!(curve.eval(1e-100 * size), 1e-100 * size);
+    }
+}
+
+#[test]
+fn linear_interpolation_scales_active_offsets_before_rounding() {
+    use ql_ad::{Dual2, TapeScope};
+    use ql_math::{Interpolator1D, LinearInterpolator};
+    let d = Dual2::<2>::variable;
+    for h in [1e-300, 1e-200, 1., 1e200, 1e300, 1e308] {
+        let x = [-h, h];
+        let identity = LinearInterpolator::new(x.to_vec(), x.to_vec());
+        assert_eq!(identity.eval(1e-210), 1e-210);
+        for u in [-1., 1.] {
+            // f(u h, v) = -u v h for endpoints [v h, -v h].
+            let a = d(-1., 1) * h;
+            let y = LinearInterpolator::new(x.to_vec(), vec![a, -a]).eval(d(u, 0) * h);
+            assert_eq!(y.val, u * h);
+            assert_eq!(y.d1, [h, -u * h]);
+            assert_eq!(y.d2, [[0., -h], [-h, 0.]]);
+            let guard = TapeScope::guard_with_hessian();
+            let (z, v) = TapeScope::with_active(|t| (t.input(u), t.input(-1.)));
+            let out = LinearInterpolator::new(x.to_vec(), vec![v * h, -v * h]).eval(z * h);
+            let (price, grad, hess) = guard.stop().unwrap().value_grad_and_hessian(&out, &[z, v]);
+            assert_eq!(price, u * h);
+            assert_eq!(grad, y.d1);
+            assert_eq!(hess[0][1], -h);
+        }
+    }
+    let seed = d(0., 0) * 1e308;
+    let curve = LinearInterpolator::new(vec![0., 100.], vec![-seed, seed]);
+    let midpoint = Dual2::from_value(50.);
+    assert_eq!(curve.eval(midpoint).d1[0], 0.);
+    assert_eq!(curve.derivative(midpoint).d1[0], 2e306);
 }

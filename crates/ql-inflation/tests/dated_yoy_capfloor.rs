@@ -737,3 +737,101 @@ fn dual2_greeks_match_finite_differences_across_yoy_vol_models() {
         }
     }
 }
+#[test]
+fn yoy_coupon_settlement_preserves_a_small_binding_strike() {
+    for today in [d(2025, 1, 1), d(2024, 8, 1)] {
+        let idx = MonthlyCpiIndex::uk_rpi();
+        let history = MonthlyYoyHistory::try_new(&idx, vec![(d(2024, 10, 1), 0.03)]).unwrap();
+        let index = YoySwapIndex::Quoted(idx);
+        let dc = DayCounter::Act365Fixed;
+        let disc = FlatForwardCurve::new(today, 0.);
+        let obs = YoyObservation::resolve(d(2025, 1, 1), 3, CpiInterpolation::Flat).unwrap();
+        for g in [1., -1.] {
+            let coupon = CappedFlooredYoyCoupon::new(
+                d(2025, 1, 3),
+                d(2024, 1, 2),
+                d(2025, 1, 1),
+                1.,
+                obs,
+                d(2024, 10, 1),
+                1e20,
+                g,
+                0.,
+                (g > 0.).then_some(1e-20),
+                (g < 0.).then_some(-1e-20),
+            )
+            .unwrap();
+            let p = coupon
+                .price(
+                    &index,
+                    today,
+                    YoyHistory::Quoted(&history),
+                    &disc,
+                    &dc,
+                    SwapValuationDates::at(today),
+                    YoyVolModel::Bachelier,
+                    today,
+                    &dc,
+                    |_| {
+                        assert_eq!(today, d(2024, 8, 1));
+                        Ok(0.03)
+                    },
+                    None,
+                    |_, _| {
+                        assert_eq!(today, d(2024, 8, 1));
+                        Ok(0.)
+                    },
+                )
+                .unwrap();
+            near(p.npv, g, 1e-14);
+        }
+    }
+}
+
+#[test]
+fn yoy_optionlet_preserves_the_coupon_gap_below_one_ulp_of_spread() {
+    let today = d(2025, 1, 1);
+    let idx = MonthlyCpiIndex::uk_rpi();
+    let history = MonthlyYoyHistory::empty(&idx);
+    let dc = DayCounter::Act365Fixed;
+    let disc = FlatForwardCurve::new(today, 0.);
+    let end = d(2026, 1, 1);
+    let obs = YoyObservation::resolve(end, 3, CpiInterpolation::Flat).unwrap();
+    for g in [1., -1.] {
+        let contract = DatedYoyCapFloor::from_optionlets(
+            YoySwapIndex::Quoted(idx.clone()),
+            CpiInterpolation::Flat,
+            vec![DatedYoyOptionlet {
+                payment_date: end,
+                accrual_start: today,
+                accrual_end: end,
+                accrual_fraction: 1.,
+                observation: obs,
+                vol_observation_date: d(2025, 10, 1),
+                notional: 1e20,
+                gearing: g,
+                spread: 0.5 * g,
+                strikes: DatedYoyStrike::Floor(1e-20),
+            }],
+        )
+        .unwrap();
+        for model in [YoyVolModel::Bachelier, YoyVolModel::unit_displaced_black()] {
+            let p = contract
+                .price(
+                    today,
+                    YoyHistory::Quoted(&history),
+                    &disc,
+                    &dc,
+                    SwapValuationDates::at(today),
+                    model,
+                    today,
+                    &dc,
+                    |_| Ok(-0.5),
+                    None,
+                    |_, _| Ok(0.),
+                )
+                .unwrap();
+            near(p.npv, 1., 1e-14);
+        }
+    }
+}

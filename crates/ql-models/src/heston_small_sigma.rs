@@ -8,10 +8,10 @@
 //! $\kappa\tau \to \infty$, while preserving smooth `f64`, `Dual`, `Dual2`, and `TapeVar`
 //! derivatives all the way down to $\sigma_v = 0$ and $\kappa = 0$.
 
-use crate::cos::{gaussian_payoff, log_moneyness};
+use crate::cos::{CosMarket, heston_gaussian, log_moneyness};
 use crate::{Complex, HestonParams, ModelsError};
 use ql_ad::Real;
-use ql_math::quadrature::gauss_legendre;
+use ql_math::quadrature::{GaussLegendreRule, gauss_legendre};
 
 /// Single-segment Heston Riccati step `(D_new, C_inc)` accurate to $O(\sigma_v^2)$ as
 /// $\sigma_v \to 0$, matching `QuantLib::detail::hestonSmallSigmaStep` (`#3021`) for
@@ -28,6 +28,14 @@ pub fn heston_small_sigma_step<T: Real>(
 ) -> (Complex<T>, Complex<T>) {
     let i = Complex::i();
     let kt = kappa * tau;
+    if crate::cos::passive_zero(sigma_v) {
+        let (initial, drift) = crate::heston::mean_reverting_weights(kt);
+        let forcing = (z * z + i * z) * (tau * -0.5);
+        return (
+            d_prev * (-kt).exp() + forcing * initial,
+            (forcing * drift - d_prev * (-kt).exp_m1()) * theta,
+        );
+    }
 
     if kt.val() < 0.5 && kt.val() > -0.5 {
         // Exact Taylor integration of the O(sigma_v^2) perturbation ODE system:
@@ -225,10 +233,77 @@ pub fn try_heston_small_sigma_step<T: Real>(
                 "invalid Heston small-sigma Riccati step parameters",
             ));
         }
-        Ok(heston_small_sigma_step(
-            kappa, theta, sigma_v, rho, tau, z, d_prev,
-        ))
+        let (d, c) = heston_small_sigma_step(kappa, theta, sigma_v, rho, tau, z, d_prev);
+        if ![d.re, d.im, c.re, c.im].iter().all(Real::all_lanes_finite) {
+            return Err(ModelsError::InvalidInput(
+                "non-finite Heston small-sigma Riccati step",
+            ));
+        }
+        Ok((d, c))
     })
+}
+
+// Building a Gauss-Legendre rule is quadratic in its order.
+pub(crate) fn checked_heston_rule(order: usize) -> Result<GaussLegendreRule, ModelsError> {
+    if order > 8192 {
+        return Err(ModelsError::InvalidInput(
+            "Heston quadrature order exceeds 8192",
+        ));
+    }
+    Ok(gauss_legendre(order))
+}
+
+// Lewis inversion with the two discounted cash legs and a Gaussian control.
+pub(crate) fn lewis_price<T: Real>(
+    market: CosMarket<T>,
+    strike: T,
+    mean_var: T,
+    rule: &GaussLegendreRule,
+    phi: impl Fn(Complex<T>) -> Complex<T>,
+) -> T {
+    let (asset, cash, _) = market.prepaid(strike);
+    if !asset.all_lanes_finite() || !cash.all_lanes_finite() {
+        return T::from_f64(f64::NAN);
+    }
+    let std_dev = mean_var.sqrt();
+    let bs = market.gaussian(strike, std_dev);
+    let log_fk = market.log_fk(strike);
+    let scale = if std_dev.val() > 0. {
+        12.0 / std_dev.val()
+    } else {
+        240.
+    };
+    let mut integral = T::zero();
+    for (&node, &weight) in rule.nodes().iter().zip(rule.weights().iter()) {
+        let one_minus = 1.0 - node;
+        if one_minus <= 1e-15 {
+            continue;
+        }
+        let u_val = scale * (1.0 + node) / one_minus;
+        let jac = 2.0 * scale / (one_minus * one_minus);
+        let u = T::from_f64(u_val);
+        let z = Complex::new(u, T::from_f64(-0.5));
+        if u_val > 1e140 {
+            // Integrate in reciprocal frequency units before forming u².
+            let phi_bs = (-(mean_var * u * u + mean_var * 0.25) * 0.5).exp();
+            let d = 1. / u_val;
+            let coeff = ((weight * jac) * d) * d / (1. + d * d * 0.25);
+            let z = (Complex::from_real(phi_bs) - phi(z)) * T::from_f64(coeff);
+            integral += crate::cos::weighted_projection(z, u * log_fk);
+            continue;
+        }
+        let u2_qtr = u_val * u_val + 0.25;
+        let phi_bs = (-mean_var * T::from_f64(0.5 * u2_qtr)).exp();
+        let phi_h = phi(z);
+        let diff = Complex::from_real(phi_bs) - phi_h;
+        let phase = Complex::new(T::zero(), u * log_fk).exp();
+        let integrand = (phase * diff).re / T::from_f64(u2_qtr);
+        integral += integrand * T::from_f64(weight * jac);
+    }
+
+    // Both payoffs have the same Fourier correction. Form the
+    // geometric mean without squaring the cash scale.
+    bs + asset.sqrt() * cash.sqrt() * (integral * std::f64::consts::FRAC_1_PI)
 }
 
 /// Analytic Heston European option engine using Andersen–Piterbarg / Lewis
@@ -297,38 +372,15 @@ impl AnalyticHestonEngine {
                         "non-finite analytic Heston price or sensitivity",
                     ))
             };
-            if let Some(price) = gaussian_payoff(params, spot, rate, div, expiry, is_call) {
+            let market = CosMarket::new(spot, rate, div, expiry, is_call);
+            if let Some(price) = heston_gaussian(params, market) {
                 return check(price(strike));
             }
-            let asset = spot * (-div * expiry).exp();
-            let cash = strike * (-rate * expiry).exp();
-            let mean_var = (params.average_variance(expiry) * expiry).max_val(T::from_f64(1e-14));
-            let bs = ql_vol::black76_undiscounted(asset, cash, mean_var.sqrt(), T::one(), is_call);
-            let log_fk = log_moneyness(asset, cash);
-            let rule = gauss_legendre(self.quadrature_order.max(32));
-            let scale = 12.0 / mean_var.val().sqrt().max(0.05);
-            let mut integral = T::zero();
-            for (&node, &weight) in rule.nodes().iter().zip(rule.weights().iter()) {
-                let one_minus = 1.0 - node;
-                if one_minus <= 1e-15 {
-                    continue;
-                }
-                let u_val = scale * (1.0 + node) / one_minus;
-                let jac = 2.0 * scale / (one_minus * one_minus);
-                let u = T::from_f64(u_val);
-                let z = Complex::new(u, T::from_f64(-0.5));
-                let u2_qtr = u_val * u_val + 0.25;
-                let phi_bs = (-mean_var * T::from_f64(0.5 * u2_qtr)).exp();
-                let phi_h = params.char_func_unit_spot(z, T::zero(), T::zero(), expiry);
-                let diff = Complex::from_real(phi_bs) - phi_h;
-                let phase = Complex::new(T::zero(), u * log_fk).exp();
-                let integrand = (phase * diff).re / T::from_f64(u2_qtr);
-                integral += integrand * T::from_f64(weight * jac);
-            }
-
-            // Both payoffs have the same Fourier correction. Form the
-            // geometric mean without squaring the cash scale.
-            check(bs + asset.sqrt() * cash.sqrt() * (integral * std::f64::consts::FRAC_1_PI))
+            let mean_var = params.average_variance(expiry) * expiry;
+            let rule = checked_heston_rule(self.quadrature_order.max(32))?;
+            check(lewis_price(market, strike, mean_var, &rule, |z| {
+                params.char_func_unit_spot(z, T::zero(), T::zero(), expiry)
+            }))
         })
     }
 
@@ -371,7 +423,73 @@ impl AnalyticPdfHestonEngine {
         }
     }
 
+    // PDF and Gil-Pelaez CDF inversion use the same Gaussian control and
+    // Fourier samples. Only the inversion weight and final bounds differ.
+    fn invert<T: Real>(
+        &self,
+        params: &HestonParams<T>,
+        x_rel: T,
+        expiry: T,
+        cdf: bool,
+    ) -> Result<T, ModelsError> {
+        let mean_var = params.average_variance(expiry) * expiry;
+        if !mean_var.all_lanes_finite() || mean_var.val() <= 0. || !x_rel.all_lanes_finite() {
+            return Err(ModelsError::InvalidInput(
+                "Heston density requires positive integrated variance and finite log-moneyness",
+            ));
+        }
+        let gaussian = crate::cos::passive_zero(params.sigma_v);
+        let std_dev = mean_var.sqrt();
+        let z = (x_rel + mean_var * 0.5) / std_dev;
+        let mut raw = if cdf {
+            z.norm_cdf()
+        } else {
+            z.norm_pdf() / std_dev
+        };
+        if !gaussian {
+            let rule = checked_heston_rule(self.quadrature_order.max(48))?;
+            let scale = 12.0 / std_dev.val();
+            let mut corr = T::zero();
+            for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+                let one_minus = 1.0 - node;
+                if one_minus <= 1e-15 {
+                    continue;
+                }
+                let u_val = scale * (1.0 + node) / one_minus;
+                if cdf && u_val <= 1e-15 {
+                    continue;
+                }
+                let jac = 2.0 * scale / (one_minus * one_minus);
+                let u = T::from_f64(u_val);
+                let phi_h =
+                    params.char_func_unit_spot(Complex::from_real(u), T::zero(), T::zero(), expiry);
+                let phi_g = Complex::new(
+                    -mean_var * T::from_f64(0.5 * u_val * u_val),
+                    -mean_var * (u * T::from_f64(0.5)),
+                )
+                .exp();
+                let phase = Complex::new(T::zero(), -u * x_rel).exp();
+                let delta = (phi_h - phi_g) * phase;
+                let integrand = if cdf { -delta.im / u } else { delta.re };
+                corr += integrand * T::from_f64(weight * jac);
+            }
+            raw += corr / T::from_f64(std::f64::consts::PI);
+        }
+        if !raw.all_lanes_finite() {
+            return Err(ModelsError::InvalidInput(
+                "non-finite Heston distribution value",
+            ));
+        }
+        let positive = raw.max_val(T::zero());
+        Ok(if cdf {
+            positive.min_val(T::one())
+        } else {
+            positive
+        })
+    }
+
     /// Risk-neutral density of $X_T = \ln S_T$ evaluated at `x = ln(S_T)`.
+    /// A deterministic terminal spot has no Lebesgue density.
     pub fn try_log_spot_pdf<T: Real>(
         &self,
         params: &HestonParams<T>,
@@ -394,45 +512,7 @@ impl AnalyticPdfHestonEngine {
                 ));
             }
             let x_rel = x - spot.ln() - (rate - div) * expiry;
-            let mean_var = (params.average_variance(expiry) * expiry).max_val(T::from_f64(1e-14));
-            let std_dev = mean_var.sqrt();
-            // Gaussian control variate for fast, small-sigma-exact Fourier inversion
-            let z_norm = (x_rel + mean_var * T::from_f64(0.5)) / std_dev;
-            let gauss_pdf = z_norm.norm_pdf() / std_dev;
-
-            let rule = gauss_legendre(self.quadrature_order.max(48));
-            let scale = 12.0 / std_dev.val().max(0.02);
-            let mut corr = T::zero();
-            for (&node, &weight) in rule.nodes().iter().zip(rule.weights().iter()) {
-                let one_minus = 1.0 - node;
-                if one_minus <= 1e-15 {
-                    continue;
-                }
-                let u_val = scale * (1.0 + node) / one_minus;
-                let jac = 2.0 * scale / (one_minus * one_minus);
-                let u = T::from_f64(u_val);
-                let phi_h =
-                    params.char_func_unit_spot(Complex::from_real(u), T::zero(), T::zero(), expiry);
-                let phi_g = Complex::new(T::zero(), -u * mean_var * T::from_f64(0.5)).exp()
-                    * T::from_f64((-0.5 * u_val * u_val * mean_var.val()).exp());
-                // Use full AD Gaussian CF so parameter tangents in mean_var are exact
-                let _ = phi_g;
-                let phi_g_ad = (Complex::new(
-                    -mean_var * T::from_f64(0.5 * u_val * u_val),
-                    -mean_var * (u * T::from_f64(0.5)),
-                ))
-                .exp();
-                let phase = Complex::new(T::zero(), -u * x_rel).exp();
-                let integrand = ((phi_h - phi_g_ad) * phase).re;
-                corr += integrand * T::from_f64(weight * jac);
-            }
-            let raw = gauss_pdf + corr / T::from_f64(std::f64::consts::PI);
-            if !raw.all_lanes_finite() {
-                return Err(ModelsError::InvalidInput(
-                    "non-finite AnalyticPdfHestonEngine log-spot PDF",
-                ));
-            }
-            Ok(raw.max_val(T::zero()))
+            self.invert(params, x_rel, expiry, false)
         })
     }
 
@@ -459,44 +539,23 @@ impl AnalyticPdfHestonEngine {
                     "invalid inputs to AnalyticPdfHestonEngine::try_cdf",
                 ));
             }
-            let x_rel = log_moneyness(strike, spot) - (rate - div) * expiry;
-            let mean_var = (params.average_variance(expiry) * expiry).max_val(T::from_f64(1e-14));
-            let std_dev = mean_var.sqrt();
-            let gauss_cdf = ((x_rel + mean_var * T::from_f64(0.5)) / std_dev).norm_cdf();
-
-            let rule = gauss_legendre(self.quadrature_order.max(48));
-            let scale = 12.0 / std_dev.val().max(0.02);
-            let mut corr = T::zero();
-            for (&node, &weight) in rule.nodes().iter().zip(rule.weights().iter()) {
-                let one_minus = 1.0 - node;
-                if one_minus <= 1e-15 {
-                    continue;
+            let carry = (rate - div) * expiry;
+            let x_rel = log_moneyness(strike, spot) - carry;
+            if crate::cos::zero_variance(params) {
+                let forward = spot.val() * carry.val().exp();
+                let gap = if forward.is_normal() {
+                    strike.val() - forward
+                } else {
+                    x_rel.val()
+                };
+                if !gap.is_finite() || (gap == 0. && x_rel.has_nonzero_derivative_lanes()) {
+                    return Err(ModelsError::InvalidInput(
+                        "undefined Heston CDF at the atom or non-finite carry",
+                    ));
                 }
-                let u_val = scale * (1.0 + node) / one_minus;
-                if u_val <= 1e-15 {
-                    continue;
-                }
-                let jac = 2.0 * scale / (one_minus * one_minus);
-                let u = T::from_f64(u_val);
-                let phi_h =
-                    params.char_func_unit_spot(Complex::from_real(u), T::zero(), T::zero(), expiry);
-                let phi_g_ad = (Complex::new(
-                    -mean_var * T::from_f64(0.5 * u_val * u_val),
-                    -mean_var * (u * T::from_f64(0.5)),
-                ))
-                .exp();
-                let phase = Complex::new(T::zero(), -u * x_rel).exp();
-                // Gil-Pelaez difference against Gaussian control variate: -Im((phi_h - phi_g) e^{-i u x}) / u
-                let integrand = -((phi_h - phi_g_ad) * phase).im / u;
-                corr += integrand * T::from_f64(weight * jac);
+                return Ok(if gap >= 0. { T::one() } else { T::zero() });
             }
-            let raw = gauss_cdf + corr / T::from_f64(std::f64::consts::PI);
-            if !raw.all_lanes_finite() {
-                return Err(ModelsError::InvalidInput(
-                    "non-finite AnalyticPdfHestonEngine CDF",
-                ));
-            }
-            Ok(raw.max_val(T::zero()).min_val(T::one()))
+            self.invert(params, x_rel, expiry, true)
         })
     }
 

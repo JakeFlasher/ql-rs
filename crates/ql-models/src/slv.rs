@@ -63,12 +63,8 @@ pub fn evaluate_double_heston_cumulants_and_kernel_slv<T: Real>(
         "invalid Heston correlation"
     );
     let t = s.maturity;
-    let e1 = (-s.kappa1 * t).exp();
-    let e2 = (-s.kappa2 * t).exp();
-    let m1 = s.theta1 * t
-        + (s.v1_0 - s.theta1) * t * crate::short_rate::decay_integral_ratio(s.kappa1 * t);
-    let m2 = s.theta2 * t
-        + (s.v2_0 - s.theta2) * t * crate::short_rate::decay_integral_ratio(s.kappa2 * t);
+    let m1 = crate::heston::mean_reverting_average(s.v1_0, s.theta1, s.kappa1 * t) * t;
+    let m2 = crate::heston::mean_reverting_average(s.v2_0, s.theta2, s.kappa2 * t) * t;
     let (c21, c41) = heston_log_cumulants(s.v1_0, s.kappa1, s.theta1, s.sigma1, s.rho1, t);
     let (c22, c42) = heston_log_cumulants(s.v2_0, s.kappa2, s.theta2, s.sigma2, s.rho2, t);
     let term = m1 + m2;
@@ -77,30 +73,14 @@ pub fn evaluate_double_heston_cumulants_and_kernel_slv<T: Real>(
     } else {
         (term / t).max_val(T::from_f64(1e-12)).sqrt()
     };
-    let csv = |v: T, k: T, th: T, sig: T, rho: T, e: T| {
+    let csv = |v: T, k: T, th: T, sig: T, rho: T| {
         let x = k * t;
-        let (b, c) = if x.val().abs() < 1e-2 {
-            (
-                T::from_f64(0.5)
-                    + x * (-T::from_f64(1.0 / 3.0)
-                        + x * (T::from_f64(1.0 / 8.0)
-                            + x * (-T::from_f64(1.0 / 30.0)
-                                + x * (T::from_f64(1.0 / 144.0) - x / 840.0)))),
-                x * (T::from_f64(1.0 / 3.0)
-                    + x * (-T::from_f64(1.0 / 4.0)
-                        + x * (T::from_f64(7.0 / 60.0)
-                            + x * (-T::from_f64(1.0 / 24.0) + x * T::from_f64(31.0 / 2520.0))))),
-            )
-        } else {
-            (
-                (T::one() - e - x * e) / (x * x),
-                (x - (T::one() - e) * 2.0 + (T::one() - e * e) * 0.5) / (x * x),
-            )
-        };
+        let b = crate::heston::cir_riccati_integrals(x)[0];
+        let c = x * ql_math::ou_moments::integrated_decay_square(x);
         rho * sig * t * t * (th * c + v * b)
     };
-    let skew = (csv(s.v1_0, s.kappa1, s.theta1, s.sigma1, s.rho1, e1)
-        + csv(s.v2_0, s.kappa2, s.theta2, s.sigma2, s.rho2, e2))
+    let skew = (csv(s.v1_0, s.kappa1, s.theta1, s.sigma1, s.rho1)
+        + csv(s.v2_0, s.kappa2, s.theta2, s.sigma2, s.rho2))
         / (T::from_f64(2.0) * term.max_val(T::from_f64(1e-12)).powf(1.5))
         * t.sqrt();
     const Z_GH9: [f64; 9] = [
@@ -125,8 +105,9 @@ pub fn evaluate_double_heston_cumulants_and_kernel_slv<T: Real>(
         0.002789141321231769,
         2.2345844007746583e-05,
     ];
-    let v1_bar_t = s.theta1 + (s.v1_0 - s.theta1) * e1;
-    let v2_bar_t = s.theta2 + (s.v2_0 - s.theta2) * e2;
+    let mean = |v: T, k: T, theta: T| v * (-k * t).exp() - theta * (-k * t).exp_m1();
+    let v1_bar_t = mean(s.v1_0, s.kappa1, s.theta1);
+    let v2_bar_t = mean(s.v2_0, s.kappa2, s.theta2);
     let sv1 = s.sigma1.abs()
         * (v1_bar_t.abs() * t * crate::short_rate::decay_integral_ratio(s.kappa1 * t * 2.0))
             .max_val(T::from_f64(1e-12))
@@ -137,22 +118,30 @@ pub fn evaluate_double_heston_cumulants_and_kernel_slv<T: Real>(
             .sqrt();
     let sig_x = term.abs().max_val(T::from_f64(1e-12)).sqrt();
     let h_nw = (T::from_f64(0.5) * sig_x).max_val(T::from_f64(1e-3));
-    let log_s0 = s.spot.max_val(T::from_f64(1e-8)).ln();
-    let log_k = s.strike.max_val(T::from_f64(1e-8)).ln();
+    let positive = |x: T| if x.val() > 0. { x } else { T::from_f64(1e-8) };
+    let log_gap = ql_math::scaled_math::log_ratio(positive(s.spot), positive(s.strike));
+    let offset = (log_gap + (s.risk_free_rate - s.dividend_yield) * t - term * 0.5) / h_nw;
+    let spacing = sig_x / h_nw;
+    // Remove the nearest Gaussian node's common log-weight before
+    // exponentiation. The original weights may all underflow in a wing.
+    let distance = |z: f64| (offset.val() + spacing.val() * z).abs();
+    let pivot = Z_GH9
+        .into_iter()
+        .min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
+        .unwrap();
     let mut num_nw = T::zero();
     let mut den_nw = T::zero();
     for q in 0..9 {
         let zq = T::from_f64(Z_GH9[q]);
-        let log_diff_q =
-            (log_s0 - log_k) + (s.risk_free_rate - s.dividend_yield) * t - term * 0.5 + sig_x * zq;
         let v1_q = (v1_bar_t + s.rho1 * sv1 * zq).max_val(T::from_f64(1e-6));
         let v2_q = (v2_bar_t + s.rho2 * sv2 * zq).max_val(T::from_f64(1e-6));
-        let diff_k = log_diff_q / h_nw;
-        let kw = T::from_f64(W_GH9[q]) * (-T::from_f64(0.5) * diff_k * diff_k).exp();
+        let exponent =
+            -spacing * (Z_GH9[q] - pivot) * (offset + spacing * (0.5 * (Z_GH9[q] + pivot)));
+        let kw = T::from_f64(W_GH9[q]) * exponent.exp();
         num_nw += kw * (v1_q + v2_q);
         den_nw += kw;
     }
-    let cond = num_nw / den_nw.max_val(T::from_f64(1e-16));
+    let cond = num_nw / den_nw;
     let lev = s.target_dupire_local_vol / cond.max_val(T::from_f64(1e-12)).sqrt();
     let l_recon = lev * cond.sqrt();
     DoubleHestonKernelSlvReport {
@@ -342,18 +331,24 @@ where
             .map(|i| -width + 2.0 * width * i as f64 / (ng - 1) as f64)
             .collect::<Vec<_>>();
         let mean_v = v.iter().copied().fold(T::zero(), |a, z| a + z) / np as f64;
-        let sx = x.iter().map(|z| z.val()).sum::<f64>() / np as f64;
-        let bw = (1.5 * x.iter().map(|z| (z.val() - sx).powi(2)).sum::<f64>().sqrt()
-            / (np as f64).sqrt()
-            * (np as f64).powf(-0.2))
-        .max(0.02);
+        let sx = x.iter().copied().fold(T::zero(), |a, z| a + z) / np as f64;
+        let dispersion = x.iter().fold(T::zero(), |sum, &z| {
+            let d = z - sx;
+            sum + d * d
+        });
+        let min_bw = T::from_f64(0.02);
+        let bw = if dispersion.val() == 0. {
+            min_bw
+        } else {
+            (dispersion.sqrt() * 1.5 / (np as f64).sqrt() * (np as f64).powf(-0.2)).max_val(min_bw)
+        };
         let lev = grid
             .iter()
             .map(|&z| {
                 let mut num = T::from_f64(1e-4) * mean_v;
                 let mut den = T::from_f64(1e-4);
                 for i in 0..np {
-                    let u = (x[i] - T::from_f64(z)) / T::from_f64(bw);
+                    let u = (x[i] - T::from_f64(z)) / bw;
                     let kw = (-u * u * 0.5).exp();
                     num += v[i] * kw;
                     den += kw;
@@ -463,6 +458,11 @@ pub fn try_price_slv_european_mc<T: Real>(
             return Err("SLV time step underflow");
         }
         let mut grid = Vec::with_capacity(2 * model.slices.len().max(1));
+        // Check the original knot coordinates. Subtracting adjacent late
+        // knots can round a single calibrated step up to two pricing steps.
+        let uniform = model.slices.iter().enumerate().all(|(i, s)| {
+            s.time == i as f64 * max_dt || s.time == expiry * (i as f64 / model.slices.len() as f64)
+        });
         let mut left = 0.0;
         for right in model
             .slices
@@ -472,9 +472,13 @@ pub fn try_price_slv_european_mc<T: Real>(
             .chain(std::iter::once(expiry))
         {
             let ratio = (right - left) / max_dt;
-            let pieces = (ratio - 8.0 * f64::EPSILON * ratio.max(1.0))
-                .ceil()
-                .max(1.0) as usize;
+            let pieces = if uniform {
+                1
+            } else {
+                (ratio - 8.0 * f64::EPSILON * ratio.max(1.0))
+                    .ceil()
+                    .max(1.0) as usize
+            };
             let dt = (right - left) / pieces as f64;
             for i in 0..pieces {
                 grid.push((left + i as f64 * dt, dt, dt.sqrt()));
@@ -490,6 +494,9 @@ pub fn try_price_slv_european_mc<T: Real>(
             .max_val(T::zero())
             .sqrt();
         let drift_expiry = (rate - div) * T::from_f64(expiry);
+        let prepaid = ql_vol::wide_carry(spot.val(), strike.val(), expiry, rate.val(), div.val());
+        let unit = crate::rough::payoff_unit(spot.val().max(strike.val()), n);
+        let (spot, strike) = (spot / unit, strike / unit);
         let mut sum = T::zero();
         for p in 0..n {
             // Even paths share calibration addresses; odd paths are antithetic partners.
@@ -516,14 +523,31 @@ pub fn try_price_slv_european_mc<T: Real>(
                     return Err("non-finite SLV path");
                 }
             }
-            let st = spot * (drift_expiry + x).exp();
-            sum += if is_call {
-                (st - strike).max_val(T::zero())
+            let growth = drift_expiry + x;
+            if prepaid {
+                // A zero-width Black claim evaluates the discounted path
+                // directly when the undiscounted forward need not fit.
+                sum += ql_vol::black_scholes_price(
+                    spot,
+                    strike,
+                    T::zero(),
+                    T::one(),
+                    rate * expiry,
+                    div * expiry - x,
+                    is_call,
+                );
             } else {
-                (strike - st).max_val(T::zero())
-            };
+                let gap =
+                    ql_math::scaled_math::forward_gap(spot, strike, growth, spot * growth.exp());
+                sum += (if is_call { gap } else { -gap }).max_val(T::zero());
+            }
         }
-        let price = sum / n as f64 * (-rate * T::from_f64(expiry)).exp();
+        let discount = if prepaid {
+            T::one()
+        } else {
+            (-rate * expiry).exp()
+        };
+        let price = sum / n as f64 * discount * unit;
         if !price.all_lanes_finite() {
             return Err("non-finite SLV price");
         }

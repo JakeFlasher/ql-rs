@@ -89,6 +89,7 @@ pub struct ChinaExchangeCalendar {
     pub version: CalendarVersion,
     pub session: TradingSession,
     calendar: BitsetCalendar,
+    snapshot_range: std::ops::RangeInclusive<Date>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,23 +125,28 @@ impl ChinaExchangeCalendar {
                     ));
                 }
             }
-        } else if version.id.starts_with("cn-exchange-") {
-            let parts: Vec<_> = version.id.split('-').collect();
-            let start = parts.get(2).and_then(|s| s.parse::<i32>().ok());
-            let end = parts.get(3).and_then(|s| s.parse::<i32>().ok());
+        } else if let Some(profile) = version.id.strip_prefix("cn-exchange-") {
+            let mut parts = profile.splitn(3, '-');
+            let start = parts.next().and_then(|s| s.parse::<i32>().ok());
+            let end = parts.next().and_then(|s| s.parse::<i32>().ok());
             let (Some(start), Some(end)) = (start, end) else {
                 return Err(CbContractError::Calendar("invalid horizon profile".into()));
             };
-            let policy = if version.id.ends_with("-released-v1") {
-                CalendarHorizonPolicy::StrictReleasedOnly
-            } else if version.id.ends_with("-provisional-weekday-v1") {
-                CalendarHorizonPolicy::ProvisionalWeekdayBeyondReleased { max_year: end }
-            } else if version.id.ends_with("-statutory-projected-v1") {
-                CalendarHorizonPolicy::StatutoryProjectedHoliday { max_year: end }
-            } else {
-                return Err(CbContractError::Calendar("unknown horizon profile".into()));
+            let Some((kind, revision)) = parts.next().and_then(|s| s.rsplit_once("-v")) else {
+                return Err(CbContractError::Calendar("invalid horizon profile".into()));
             };
-            let built = Self::for_horizon(version.venue, start, end, policy)?;
+            let policy = match kind {
+                "released" => CalendarHorizonPolicy::StrictReleasedOnly,
+                "provisional-weekday" => {
+                    CalendarHorizonPolicy::ProvisionalWeekdayBeyondReleased { max_year: end }
+                }
+                "statutory-projected" => {
+                    CalendarHorizonPolicy::StatutoryProjectedHoliday { max_year: end }
+                }
+                _ => return Err(CbContractError::Calendar("unknown horizon profile".into())),
+            };
+            // Archived v1 scenario calendars must reproduce their original 2027 sessions.
+            let built = Self::horizon_snapshot(version.venue, start, end, policy, revision == "2")?;
             if built.version.id != version.id {
                 return Err(CbContractError::Calendar(
                     "inconsistent horizon profile".into(),
@@ -171,36 +177,20 @@ impl ChinaExchangeCalendar {
             built.version = version;
             return Ok(built);
         }
-        let session = TradingSession::default();
-        session.validate()?;
-        let mut mask =
-            Vec::with_capacity((version.valid_to.days() - version.valid_from.days() + 1) as usize);
-        let mut date = version.valid_from;
-        while date <= version.valid_to {
-            let mut business = !date.is_weekend();
-            if holiday(date, &version.venue) {
-                business = false;
-            }
-            // Released exchange profiles are reproducible; custom/raw versions
-            // retain the historical civil-calendar makeup-workday convention.
-            if working_weekend(date, &version.venue) {
-                business = true;
-            }
-            mask.push(business);
-            date = date.add_days(1);
-        }
-        let calendar = BitsetCalendar::from_business_day_mask(
-            format!("{}-{}", version.venue.code(), version.id),
-            version.valid_from,
-            version.valid_to,
-            &mask,
-        )
-        .map_err(|e| CbContractError::Calendar(e.to_string()))?;
-        Ok(Self {
-            version,
-            session,
-            calendar,
-        })
+        // Raw profiles keep the historic 2024–25 civil makeup weekends.
+        // Released exchange masks never reopen those dates.
+        let covered = |date: &Date| *date >= version.valid_from && *date <= version.valid_to;
+        let holidays = released_holidays()
+            .into_iter()
+            .filter(|date| matches!(date.year(), 2024 | 2025))
+            .filter(covered)
+            .collect::<Vec<_>>();
+        let working = CIVIL_MAKEUP_WEEKENDS
+            .iter()
+            .filter_map(|&(year, month, day)| Date::from_ymd(year, month, day).ok())
+            .filter(covered)
+            .collect::<Vec<_>>();
+        Self::from_released_snapshot(version, &holidays, &working)
     }
 
     /// Build a calendar from an explicitly released holiday/working-weekend
@@ -262,6 +252,7 @@ impl ChinaExchangeCalendar {
         )
         .map_err(|e| CbContractError::Calendar(e.to_string()))?;
         Ok(Self {
+            snapshot_range: version.valid_from..=version.valid_to,
             version,
             session,
             calendar,
@@ -284,9 +275,7 @@ impl ChinaExchangeCalendar {
         Self::exchange_2026(Venue::Szse)
     }
 
-    /// Released SSE trading-day snapshot covering all currently released
-    /// mainland exchange calendars.  Saturday/Sunday makeup workdays are
-    /// intentionally not restored: SSE/SZSE never trade on weekends.
+    /// Released SSE trading-day snapshot for 2012–2026. Civil makeup weekends stay closed.
     pub fn sse_2012_2026() -> Result<Self, CbContractError> {
         Self::exchange_2012_2026(Venue::Sse)
     }
@@ -352,7 +341,7 @@ impl ChinaExchangeCalendar {
             revision: 1,
             source: "released-embedded".into(),
         };
-        let holidays = released_holidays_2005_2026()
+        let holidays = released_holidays()
             .into_iter()
             .filter(|date| *date >= valid_from && *date <= valid_to)
             .collect::<Vec<_>>();
@@ -393,13 +382,27 @@ impl ChinaExchangeCalendar {
         end_year: i32,
         policy: CalendarHorizonPolicy,
     ) -> Result<Self, CbContractError> {
+        Self::horizon_snapshot(venue, start_year, end_year, policy, true)
+    }
+
+    fn horizon_snapshot(
+        venue: Venue,
+        start_year: i32,
+        end_year: i32,
+        policy: CalendarHorizonPolicy,
+        use_2027_release: bool,
+    ) -> Result<Self, CbContractError> {
         if start_year > end_year || start_year < 2005 {
             return Err(CbContractError::Calendar(
                 "calendar horizon must start in 2005 or later".into(),
             ));
         }
+        let updated = use_2027_release
+            && matches!(venue, Venue::Sse | Venue::Szse)
+            && (start_year..=end_year).contains(&2027);
+        let released_through = if updated { 2027 } else { 2026 };
         let max_year = match policy {
-            CalendarHorizonPolicy::StrictReleasedOnly => 2026,
+            CalendarHorizonPolicy::StrictReleasedOnly => released_through,
             CalendarHorizonPolicy::StatutoryProjectedHoliday { max_year } => {
                 if !(2026..=2035).contains(&max_year) || end_year > max_year {
                     return Err(CbContractError::Calendar(
@@ -426,10 +429,10 @@ impl ChinaExchangeCalendar {
             .map_err(|e| CbContractError::Calendar(e.to_string()))?;
         let end = Date::from_ymd(end_year, 12, 31)
             .map_err(|e| CbContractError::Calendar(e.to_string()))?;
-        let provisional = end_year > 2026;
-        let mut holidays = released_holidays_2005_2026()
+        let provisional = end_year > released_through;
+        let mut holidays = released_holidays()
             .into_iter()
-            .filter(|date| *date >= start && *date <= end)
+            .filter(|date| *date >= start && *date <= end && date.year() <= released_through)
             .collect::<Vec<_>>();
         let projected = provisional
             && matches!(
@@ -438,33 +441,37 @@ impl ChinaExchangeCalendar {
             );
         if projected {
             holidays.extend(
-                projected_holidays_2027_2035()
-                    .into_iter()
-                    .filter(|date| *date >= start && *date <= end),
+                projected_holidays_2027_2035().into_iter().filter(|date| {
+                    *date >= start && *date <= end && date.year() > released_through
+                }),
             );
         }
         holidays.sort();
         holidays.dedup();
-        let id = if projected {
-            format!("cn-exchange-{start_year}-{end_year}-statutory-projected-v1")
+        let kind = if projected {
+            "statutory-projected"
         } else if provisional {
-            format!("cn-exchange-{start_year}-{end_year}-provisional-weekday-v1")
+            "provisional-weekday"
         } else {
-            format!("cn-exchange-{start_year}-{end_year}-released-v1")
+            "released"
         };
+        let revision = if updated { 2 } else { 1 };
         Self::from_released_snapshot(
             CalendarVersion {
-                id,
+                id: format!("cn-exchange-{start_year}-{end_year}-{kind}-v{revision}"),
                 venue,
                 valid_from: start,
                 valid_to: end,
-                release_date: if provisional {
+                release_date: if updated {
+                    Date::from_ymd(2026, 12, 23)
+                        .map_err(|e| CbContractError::Calendar(e.to_string()))?
+                } else if provisional {
                     Date::from_ymd(2026, 12, 31)
                         .map_err(|e| CbContractError::Calendar(e.to_string()))?
                 } else {
                     end
                 },
-                revision: 1,
+                revision,
                 source: if projected {
                     "statutory-projected-not-released".into()
                 } else if provisional {
@@ -485,6 +492,9 @@ impl ChinaExchangeCalendar {
         match venue {
             Venue::Sse if (2005..=2026).contains(&date.year()) => Self::sse_2005_2026(),
             Venue::Szse if (2005..=2026).contains(&date.year()) => Self::szse_2005_2026(),
+            Venue::Sse | Venue::Szse if date.year() == 2027 => {
+                Self::for_horizon(venue, 2005, 2027, CalendarHorizonPolicy::StrictReleasedOnly)
+            }
             _ => Err(CbContractError::Calendar(format!(
                 "no released China exchange calendar snapshot covers {}",
                 date.year()
@@ -493,7 +503,7 @@ impl ChinaExchangeCalendar {
     }
 
     pub fn is_business_day(&self, date: Date) -> Result<bool, CbContractError> {
-        if date < self.version.valid_from || date > self.version.valid_to {
+        if !self.covers(date) {
             return Err(CbContractError::Calendar(format!(
                 "date {date:?} is outside calendar version {}",
                 self.version.id
@@ -502,14 +512,23 @@ impl ChinaExchangeCalendar {
         Ok(self.calendar.is_business_day(date))
     }
 
+    fn covers(&self, date: Date) -> bool {
+        self.snapshot_range.contains(&date)
+            && date >= self.version.valid_from
+            && date <= self.version.valid_to
+    }
+
     pub fn adjust(
         &self,
         date: Date,
         convention: BusinessDayConvention,
     ) -> Result<Date, CbContractError> {
         self.is_business_day(date)?;
-        let adjusted = self.calendar.adjust(date, convention);
-        if adjusted < self.version.valid_from || adjusted > self.version.valid_to {
+        let adjusted = self
+            .calendar
+            .try_adjust(date, convention)
+            .map_err(|error| CbContractError::Calendar(error.to_string()))?;
+        if !self.covers(adjusted) {
             return Err(CbContractError::Calendar(
                 "adjustment leaves covered calendar range".into(),
             ));
@@ -518,19 +537,44 @@ impl ChinaExchangeCalendar {
     }
 
     pub fn advance_business_days(&self, date: Date, days: u32) -> Result<Date, CbContractError> {
+        self.shift_business_days(date, i64::from(days))
+    }
+
+    pub(crate) fn shift_business_days(
+        &self,
+        date: Date,
+        days: i64,
+    ) -> Result<Date, CbContractError> {
         self.is_business_day(date)?;
-        let mut remaining = days;
-        let mut current = date;
-        while remaining > 0 {
-            current = current.add_days(1);
-            if self.is_business_day(current)? {
-                remaining -= 1;
-            }
-        }
-        Ok(current)
+        let lag = i32::try_from(days)
+            .map_err(|_| CbContractError::Calendar("lag exceeds calendar range".into()))?;
+        let shifted = self
+            .calendar
+            .try_advance(
+                date,
+                Period::Days(lag),
+                BusinessDayConvention::Unadjusted,
+                false,
+            )
+            .map_err(|error| CbContractError::Calendar(error.to_string()))?;
+        self.is_business_day(shifted)?;
+        Ok(shifted)
+    }
+
+    /// Count sessions on [start, end), checking both snapshot boundaries.
+    pub(crate) fn business_days_between(
+        &self,
+        start: Date,
+        end: Date,
+    ) -> Result<usize, CbContractError> {
+        self.is_business_day(start)?;
+        self.is_business_day(end)?;
+        usize::try_from(self.calendar.business_days_between(start, end))
+            .map_err(|_| CbContractError::Calendar("reversed business-day range".into()))
     }
 
     pub fn settlement_date(&self, trade_date: Date) -> Result<Date, CbContractError> {
+        self.session.validate()?;
         let date = self.adjust(trade_date, BusinessDayConvention::Following)?;
         self.advance_business_days(date, self.session.settlement_lag_days)
     }
@@ -553,99 +597,30 @@ impl ChinaExchangeCalendar {
     }
 
     pub fn advance_months(&self, date: Date, months: i32) -> Result<Date, CbContractError> {
-        let candidate = date.add_period(Period::Months(months), false);
+        let candidate = date
+            .try_add_period(Period::Months(months), false)
+            .map_err(|error| CbContractError::Calendar(error.to_string()))?;
         self.adjust(candidate, BusinessDayConvention::Following)
     }
 }
 
-fn known_holiday(date: Date) -> bool {
-    const DATES: &[(i32, u8, u8)] = &[
-        (2024, 1, 1),
-        (2024, 2, 9),
-        (2024, 2, 12),
-        (2024, 2, 13),
-        (2024, 2, 14),
-        (2024, 2, 15),
-        (2024, 2, 16),
-        (2024, 2, 17),
-        (2024, 4, 4),
-        (2024, 4, 5),
-        (2024, 4, 6),
-        (2024, 5, 1),
-        (2024, 5, 2),
-        (2024, 5, 3),
-        (2024, 5, 4),
-        (2024, 5, 5),
-        (2024, 6, 8),
-        (2024, 6, 9),
-        (2024, 6, 10),
-        (2024, 9, 15),
-        (2024, 9, 16),
-        (2024, 9, 17),
-        (2024, 10, 1),
-        (2024, 10, 2),
-        (2024, 10, 3),
-        (2024, 10, 4),
-        (2024, 10, 5),
-        (2024, 10, 6),
-        (2024, 10, 7),
-        (2025, 1, 1),
-        (2025, 1, 28),
-        (2025, 1, 29),
-        (2025, 1, 30),
-        (2025, 1, 31),
-        (2025, 2, 1),
-        (2025, 2, 3),
-        (2025, 2, 4),
-        (2025, 4, 4),
-        (2025, 5, 1),
-        (2025, 5, 2),
-        (2025, 5, 3),
-        (2025, 5, 5),
-        (2025, 5, 31),
-        (2025, 6, 1),
-        (2025, 6, 2),
-        (2025, 10, 1),
-        (2025, 10, 2),
-        (2025, 10, 3),
-        (2025, 10, 4),
-        (2025, 10, 5),
-        (2025, 10, 6),
-        (2025, 10, 7),
-        (2025, 10, 8),
-    ];
-    DATES
-        .binary_search(&(date.year(), date.month(), date.day()))
-        .is_ok()
-}
+const CIVIL_MAKEUP_WEEKENDS: &[(i32, u8, u8)] = &[
+    (2024, 2, 4),
+    (2024, 2, 18),
+    (2024, 4, 7),
+    (2024, 4, 28),
+    (2024, 5, 11),
+    (2024, 9, 14),
+    (2024, 9, 29),
+    (2024, 10, 12),
+    (2025, 1, 26),
+    (2025, 2, 8),
+    (2025, 4, 27),
+    (2025, 9, 28),
+    (2025, 10, 11),
+];
 
-fn working_weekend(date: Date, _venue: &Venue) -> bool {
-    const DATES: &[(i32, u8, u8)] = &[
-        (2024, 2, 4),
-        (2024, 2, 18),
-        (2024, 4, 7),
-        (2024, 4, 28),
-        (2024, 5, 11),
-        (2024, 9, 14),
-        (2024, 9, 29),
-        (2024, 10, 12),
-        (2025, 1, 26),
-        (2025, 2, 8),
-        (2025, 4, 6),
-        (2025, 4, 27),
-        (2025, 9, 28),
-        (2025, 10, 11),
-    ];
-    DATES
-        .binary_search(&(date.year(), date.month(), date.day()))
-        .is_ok()
-}
-
-fn holiday(date: Date, _venue: &Venue) -> bool {
-    known_holiday(date)
-}
-
-fn released_holidays_2005_2026() -> Vec<Date> {
+fn released_holidays() -> Vec<Date> {
     // Exact weekday closures in the SSE/SZSE exchange snapshot for
     // 2005-01-01 through 2011-12-31.  Weekends are deliberately omitted:
     // `from_released_snapshot` already marks every Saturday/Sunday closed.
@@ -883,6 +858,14 @@ fn released_holidays_2005_2026() -> Vec<Date> {
         (2026, 6, 19, 6, 21),
         (2026, 9, 25, 9, 27),
         (2026, 10, 1, 10, 7),
+        // SSE 〔2026〕4229 and SZSE 〔2026〕492, 23 December 2026.
+        (2027, 1, 1, 1, 3),
+        (2027, 2, 5, 2, 13),
+        (2027, 4, 3, 4, 5),
+        (2027, 5, 1, 5, 5),
+        (2027, 6, 9, 6, 9),
+        (2027, 9, 15, 9, 15),
+        (2027, 10, 1, 10, 7),
     ];
     let mut dates = Vec::with_capacity(560);
     for &(year, month, day) in EARLY_WEEKDAY_CLOSURES {

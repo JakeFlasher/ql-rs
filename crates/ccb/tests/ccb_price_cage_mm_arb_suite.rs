@@ -1249,3 +1249,277 @@ fn inhomogeneous_feynman_kac_exact_and_poisson_tail_tolerance_enforced() {
         rep.diagnostics.poisson_tail_bound
     );
 }
+
+#[test]
+fn w17_poisson_probabilities_survive_underflow_and_resolve_tiny_final_mass() {
+    // Every event changes parity. Large elapsed intensity is half even and half odd.
+    let g = W17SparseGenerator {
+        off_diagonal: vec![vec![(1, 1.0)], vec![(0, 1.0)]],
+        default_hazard: vec![0.0; 2],
+        discount_rate: vec![0.0; 2],
+        recovery: vec![0.0; 2],
+    };
+    let mass = w17_probability_step(&g, &[1.0, 0.0, 0.0], 1000.0, 1.0, 1400).unwrap();
+    assert!(
+        (mass[0] - 0.5).abs() < 1e-13 && (mass[1] - 0.5).abs() < 1e-13,
+        "{mass:?}"
+    );
+    assert_eq!(mass[2], 0.0);
+    assert!(w17_probability_step(&g, &[1.0, 0.0, 0.0], f64::MAX, 2.0, 12).is_err());
+}
+
+#[test]
+fn w17_final_markov_power_absorbs_all_later_poisson_terms() {
+    let g = W17SparseGenerator {
+        off_diagonal: (0..=6)
+            .map(|i| if i == 6 { vec![] } else { vec![(i + 1, 1.0)] })
+            .collect(),
+        default_hazard: vec![0.0; 7],
+        discount_rate: vec![0.0; 7],
+        recovery: vec![0.0; 7],
+    };
+    let mut m = [0.0; 8];
+    m[0] = 1.0;
+    let dt = 1e-4_f64;
+    let mass = w17_probability_step(&g, &m, dt, 1.0, 7).unwrap();
+    let mut v = [0.0; 7];
+    v[6] = 1.0;
+    let value = w17_valuation_step(&g, &v, dt, 1.0, 7).unwrap();
+    let mut term = (-dt).exp() * dt.powi(6) / 720.0;
+    let mut expected = term;
+    for k in 7..=13 {
+        term *= dt / (k as f64);
+        expected += term;
+    }
+    for p in [mass[6], value[0]] {
+        assert!((p / expected - 1.0).abs() < 2e-14, "{p:e} vs {expected:e}");
+    }
+}
+
+#[test]
+fn w17_cash_claim_uses_the_same_credit_and_discount_operator() {
+    let market = sample_market(100.0, 0.2, 0.03);
+    let initial = W17State {
+        bond: 0.0,
+        stock_units: 0.0,
+        etf_units: 0.0,
+        ..sample_initial()
+    };
+    let law = ParametricMicrostructureLaw {
+        base_cov: 0.0,
+        ..Default::default()
+    };
+    let numerics = W17Numerics {
+        stock_nodes: vec![100.0],
+        etf_nodes: vec![100.0],
+        inventory_nodes: vec![0.0],
+        queue_nodes: vec![100.0],
+        ..sample_numerics()
+    };
+    let problem = W17K2Problem {
+        market: &market,
+        venue: W17Venue::Sse,
+        rule: W17PriceCageRule::default(),
+        initial: &initial,
+        coordinates: &[],
+        numerics: &numerics,
+        law: &law,
+    };
+    let prep = prepare_w17_k2(&problem).unwrap();
+    let report = price_w17_k2_with_tangents(&problem, &prep, &[], &mut W17Work::default()).unwrap();
+    let df = (-0.09_f64 / 252.0).exp();
+    let expected = 10.0 * df + 0.05 * 0.4 * (1.0 - df) / 0.09;
+    assert!((report.value - expected).abs() < 1e-13);
+    assert!(
+        (report.cash_component - expected).abs() < 1e-13,
+        "{report:?}"
+    );
+}
+
+#[test]
+fn w17_frozen_grid_rejects_stale_geometry_and_unknown_slabs() {
+    let market = sample_market(100.0, 0.2, 0.03);
+    let initial = sample_initial();
+    let law = ParametricMicrostructureLaw::default();
+    let numerics = sample_numerics();
+    let problem = W17K2Problem {
+        market: &market,
+        venue: W17Venue::Sse,
+        rule: W17PriceCageRule::default(),
+        initial: &initial,
+        coordinates: &[],
+        numerics: &numerics,
+        law: &law,
+    };
+    let prepared = prepare_w17_k2(&problem).unwrap();
+    for case in 0..4 {
+        let mut num = numerics.clone();
+        let mut state = initial;
+        match case {
+            0 => num.stock_nodes[0] -= 0.25,
+            1 => num.first_hit_seconds *= 2,
+            2 => state.reference_ticks += 1,
+            _ => state.at = state.at.add_days(1),
+        }
+        let stale = W17K2Problem {
+            numerics: &num,
+            initial: &state,
+            ..problem
+        };
+        let mut work = W17Work::default();
+        assert!(price_w17_k2_with_tangents(&stale, &prepared, &[], &mut work).is_err());
+        assert!(w17_k2_generator::<_, f64>(&stale, &prepared, &[], 0, &mut work).is_err());
+        assert!(evaluate_w17_k2_second_order::<_, 0>(&stale, &prepared, &[], &mut work).is_err());
+    }
+    assert!(
+        w17_k2_generator::<_, f64>(&problem, &prepared, &[], 1, &mut W17Work::default()).is_err()
+    );
+}
+
+#[test]
+fn w17_nonfinite_quote_size_fails_and_restores_the_callers_tape() {
+    let params = W17MarketMakerParams {
+        half_spread_ticks: 1.0,
+        inventory_skew_ticks: 0.0,
+        inventory_min: 0.0,
+        inventory_max: 1e308,
+        quote_size: 1.0,
+        cancel_rate: 0.0,
+        fill_rate: 0.0,
+        inventory_skew_size: 2.0,
+    };
+    let guard = ql_ad::TapeScope::guard();
+    let x = ql_ad::TapeScope::with_active(|t| t.input(1e308));
+    let before = ql_ad::TapeScope::with_active(|t| t.len());
+    let result = w17_market_maker_quote_band(
+        W17Venue::Sse,
+        W17PriceCageRule::default(),
+        100_000,
+        x,
+        params,
+    );
+    assert!(matches!(result, Err(CbPricingError::NonFiniteResult)));
+    assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
+}
+
+#[test]
+fn w17_shifted_valuation_controls_bound_the_actual_number_of_terms_and_products() {
+    let market = sample_market(100.0, 0.2, 0.03);
+    let initial = sample_initial();
+    let law = ParametricMicrostructureLaw {
+        base_cov: 0.0,
+        ..Default::default()
+    };
+    let coords = [
+        W17Coordinate {
+            name: "var_s".into(),
+            value: 25.0,
+            bounds: (0.0, 50.0),
+        },
+        W17Coordinate {
+            name: "rate".into(),
+            value: 100.0,
+            bounds: (0.0, 500.0),
+        },
+    ];
+    let numerics = W17Numerics {
+        stock_nodes: vec![100.0],
+        etf_nodes: vec![100.0],
+        inventory_nodes: vec![0.0],
+        queue_nodes: vec![100.0],
+        uniformization_envelope: 1.0,
+        max_uniformization_terms: 4,
+        poisson_tail_tolerance: 1e-8,
+        ..sample_numerics()
+    };
+    let problem = W17K2Problem {
+        market: &market,
+        venue: W17Venue::Sse,
+        rule: W17PriceCageRule::default(),
+        initial: &initial,
+        coordinates: &coords,
+        numerics: &numerics,
+        law: &law,
+    };
+    // A pure probability step passes the tolerance at mean 1/252.
+    // Including discount raises the valuation mean to 100.06/252.
+    assert!(matches!(
+        prepare_w17_k2(&problem),
+        Err(CbPricingError::Solver(_))
+    ));
+    let mut trial = coords.clone();
+    trial[1].value = 300.0;
+    let numerics = W17Numerics {
+        max_uniformization_terms: 16,
+        max_work: 105,
+        ..numerics.clone()
+    };
+    let problem = W17K2Problem {
+        coordinates: &trial,
+        numerics: &numerics,
+        ..problem
+    };
+    let prep = prepare_w17_k2(&problem).unwrap();
+    let mut work = W17Work::default();
+    let report = price_w17_k2_with_tangents(&problem, &prep, &[], &mut work).unwrap();
+    // Two valuation passes with three substeps each and one forward pass.
+    assert_eq!(work.sparse_products(), 7 * 15);
+    let mean = 300.06_f64 / 252.0 / 3.0;
+    let mut p = (-mean).exp();
+    let mut tail = 0.0;
+    for k in 1..=64 {
+        p *= mean / k as f64;
+        if k >= 16 {
+            tail += p;
+        }
+    }
+    assert!((report.diagnostics.poisson_tail_bound / (3.0 * tail) - 1.0).abs() < 2e-13);
+    let limited = W17Numerics {
+        max_work: 104,
+        ..numerics.clone()
+    };
+    let problem = W17K2Problem {
+        numerics: &limited,
+        ..problem
+    };
+    let prep = prepare_w17_k2(&problem).unwrap();
+    assert!(matches!(
+        price_w17_k2_with_tangents(&problem, &prep, &[], &mut W17Work::default()),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+}
+
+#[test]
+fn w17_zero_variance_cannot_have_a_nonzero_cross_moment() {
+    let market = sample_market(100.0, 0.2, 0.03);
+    let initial = sample_initial();
+    let law = ParametricMicrostructureLaw {
+        base_cov: 1e-13,
+        ..Default::default()
+    };
+    let coords = [W17Coordinate {
+        name: "var_s".into(),
+        value: 0.0,
+        bounds: (0.0, 50.0),
+    }];
+    let numerics = W17Numerics {
+        stock_nodes: vec![100.0],
+        etf_nodes: vec![100.0],
+        inventory_nodes: vec![0.0],
+        queue_nodes: vec![100.0],
+        ..sample_numerics()
+    };
+    assert!(matches!(
+        prepare_w17_k2(&W17K2Problem {
+            market: &market,
+            venue: W17Venue::Sse,
+            rule: W17PriceCageRule::default(),
+            initial: &initial,
+            coordinates: &coords,
+            numerics: &numerics,
+            law: &law,
+        }),
+        Err(CbPricingError::Solver(_))
+    ));
+}

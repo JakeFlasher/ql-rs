@@ -7,13 +7,17 @@
 
 use crate::crif_simm::{
     CrifRecord, CrifRiskType, CrifSimmError, CrifSimmSideReport, SimmProductClass, SimmSide,
-    SimmVersion, try_evaluate_crif_simm_side,
+    SimmVersion, canonical_bucket, canonical_tenor, checked_fx_map, iso_code, normalized_simm_code,
+    parse_fx_pair, try_evaluate_crif_simm_side,
 };
 use crate::sa_cva::{
     SaCvaComponent, SaCvaFactor, SaCvaQuality, SaCvaRiskClass, SaCvaRiskType, SaCvaSpec,
     SaCvaTenor, SaCvaUnit,
 };
-use ql_ad::{Real, TapeScope};
+use crate::simm::margin_cash_product;
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
+use ql_math::sample_moments::OrderedRiskSum;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -40,61 +44,27 @@ pub enum DynamicSimmCrifError {
 
 type Res<T> = Result<T, DynamicSimmCrifError>;
 
-const IR_TENOR_LABELS: [&str; 12] = [
-    "2w", "1m", "3m", "6m", "1y", "2y", "3y", "5y", "10y", "15y", "20y", "30y",
-];
-const CREDIT_TENOR_LABELS: [&str; 5] = ["1y", "2y", "3y", "5y", "10y"];
 const SA_CVA_LIQUID_IR_CCYS: [&str; 7] = ["USD", "EUR", "GBP", "AUD", "CAD", "SEK", "JPY"];
 
 fn validate_iso_ccy(ccy: &str) -> Res<String> {
-    let up = ccy.trim().to_ascii_uppercase();
-    if up.len() == 3 && up.bytes().all(|b| b.is_ascii_alphabetic()) {
-        Ok(up)
-    } else {
-        Err(DynamicSimmCrifError::InvalidCurrency(ccy.to_string()))
-    }
+    iso_code(ccy).ok_or_else(|| DynamicSimmCrifError::InvalidCurrency(ccy.into()))
 }
 
 fn normalize_simm_ccy(ccy: &str) -> Res<String> {
-    let up = validate_iso_ccy(ccy)?;
-    Ok(if up == "CNH" { "CNY".to_string() } else { up })
+    normalized_simm_code(ccy).ok_or_else(|| DynamicSimmCrifError::InvalidCurrency(ccy.into()))
 }
 
 fn parse_and_normalize_fx_pair(pair: &str) -> Res<(String, String)> {
-    let trimmed = pair.trim().to_ascii_uppercase();
-    let (raw1, raw2) = if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
-        (&trimmed[..3], &trimmed[3..6])
-    } else if trimmed.len() == 7
-        && matches!(trimmed.as_bytes()[3], b'/' | b'-')
-        && trimmed[..3].bytes().all(|b| b.is_ascii_alphabetic())
-        && trimmed[4..7].bytes().all(|b| b.is_ascii_alphabetic())
-    {
-        (&trimmed[..3], &trimmed[4..7])
-    } else {
-        return Err(DynamicSimmCrifError::InvalidInput(format!(
-            "FX pair qualifier '{pair}' must be a 6-letter ISO currency pair"
-        )));
-    };
-    let c1 = normalize_simm_ccy(raw1)?;
-    let c2 = normalize_simm_ccy(raw2)?;
-    if c1 == c2 {
-        return Err(DynamicSimmCrifError::InvalidInput(format!(
-            "FX pair qualifier '{pair}' must reference two distinct currencies"
-        )));
-    }
-    if c1 <= c2 { Ok((c1, c2)) } else { Ok((c2, c1)) }
+    parse_fx_pair(pair).map_err(|e| DynamicSimmCrifError::InvalidInput(e.to_string()))
 }
 
-fn validate_fx_map<T: Real>(fx_map: &BTreeMap<String, T>) -> Res<BTreeMap<String, T>> {
-    let mut normalized = BTreeMap::new();
-    for (ccy, &rate) in fx_map {
-        let code = validate_iso_ccy(ccy)?;
-        if !rate.all_lanes_finite() || rate.val() <= 0.0 {
-            return Err(DynamicSimmCrifError::InvalidFxRate { ccy: code });
-        }
-        normalized.insert(code, rate);
-    }
-    Ok(normalized)
+fn validate_fx_map<T: Real>(fx_map: &BTreeMap<String, T>) -> Res<Cow<'_, BTreeMap<String, T>>> {
+    checked_fx_map(
+        fx_map,
+        DynamicSimmCrifError::InvalidCurrency,
+        |ccy| DynamicSimmCrifError::InvalidFxRate { ccy },
+        DynamicSimmCrifError::InvalidInput,
+    )
 }
 
 fn lookup_fx<T: Real>(ccy: &str, calc_ccy: &str, fx_map: &BTreeMap<String, T>) -> Res<T> {
@@ -118,78 +88,35 @@ fn lookup_fx<T: Real>(ccy: &str, calc_ccy: &str, fx_map: &BTreeMap<String, T>) -
         })
 }
 
-fn validate_tenor(rt: CrifRiskType, label: &str) -> Res<String> {
-    let key = label.trim().to_ascii_lowercase();
-    let valid = match rt {
-        CrifRiskType::CreditQ
-        | CrifRiskType::CreditVol
-        | CrifRiskType::CreditNonQ
-        | CrifRiskType::CreditVolNonQ => CREDIT_TENOR_LABELS.contains(&key.as_str()),
-        CrifRiskType::IRCurve
-        | CrifRiskType::IRVol
-        | CrifRiskType::InflationVol
-        | CrifRiskType::EquityVol
-        | CrifRiskType::CommodityVol
-        | CrifRiskType::FXVol => IR_TENOR_LABELS.contains(&key.as_str()),
-        _ => return Ok(String::new()),
-    };
-    if valid {
-        Ok(key)
-    } else {
-        Err(DynamicSimmCrifError::InvalidInput(format!(
-            "unknown tenor '{label}' for risk type {rt:?}"
-        )))
-    }
+fn validate_tenor(rt: CrifRiskType, raw: &str) -> Res<String> {
+    canonical_tenor(rt, raw).map_err(|e| DynamicSimmCrifError::InvalidInput(e.to_string()))
 }
 
-fn parse_numbered_bucket(
-    rt: CrifRiskType,
-    raw: &str,
-    max: usize,
-    allow_residual: bool,
-    default_if_empty: Option<&str>,
-) -> Res<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        && let Some(def) = default_if_empty
-    {
-        return Ok(def.to_string());
-    }
-    if allow_residual && trimmed.eq_ignore_ascii_case("residual") {
-        return Ok("Residual".to_string());
-    }
-    match trimmed.parse::<usize>() {
-        Ok(n) if (1..=max).contains(&n) => Ok(n.to_string()),
-        _ => Err(DynamicSimmCrifError::InvalidInput(format!(
-            "invalid bucket '{raw}' for {rt:?}: expected 1..={max}{}",
-            if allow_residual { " or 'Residual'" } else { "" }
-        ))),
-    }
+fn validate_bucket(rt: CrifRiskType, raw: &str) -> Res<String> {
+    canonical_bucket(rt, raw).map_err(|e| DynamicSimmCrifError::InvalidInput(e.to_string()))
 }
 
-fn validate_bucket(rt: CrifRiskType, bucket: &str) -> Res<String> {
-    let trimmed = bucket.trim();
-    match rt {
-        CrifRiskType::IRCurve => {
-            if trimmed.is_empty() || matches!(trimmed, "1" | "2" | "3") {
-                Ok(trimmed.to_string())
-            } else {
-                Err(DynamicSimmCrifError::InvalidInput(format!(
-                    "invalid IRCurve bucket '{bucket}': expected '', '1', '2', or '3'"
-                )))
-            }
-        }
-        CrifRiskType::CreditQ | CrifRiskType::Equity | CrifRiskType::EquityVol => {
-            parse_numbered_bucket(rt, trimmed, 12, true, None)
-        }
-        CrifRiskType::CreditNonQ => parse_numbered_bucket(rt, trimmed, 2, true, None),
-        CrifRiskType::Commodity | CrifRiskType::CommodityVol => {
-            parse_numbered_bucket(rt, trimmed, 17, false, None)
-        }
-        CrifRiskType::CreditVol => parse_numbered_bucket(rt, trimmed, 12, true, Some("1")),
-        CrifRiskType::CreditVolNonQ => parse_numbered_bucket(rt, trimmed, 2, true, Some("1")),
-        _ => Ok(String::new()),
+// A path average can fit even when its sum or a sum of active slopes
+// does not. Retain the normal reduction for ordinary charges.
+fn path_mean<T: Real>(row: &[T]) -> T {
+    if row.len() == 1 {
+        return row[0];
     }
+    let n = row.len() as f64;
+    let limit = f64::MAX / n;
+    if row.iter().all(|x| x.val().abs() < limit) {
+        let mut sum = OrderedRiskSum::default();
+        for &x in row {
+            sum.add(x);
+        }
+        let mean = sum.value() * (1. / n);
+        if mean.all_lanes_finite() {
+            return mean;
+        }
+    }
+    let weight = ScaledJetCoeff::from_f64(1.) / n;
+    let terms: Vec<_> = row.iter().map(|&x| (weight, [x])).collect();
+    T::sum_products(&terms)
 }
 
 fn empirical_quantile_real<T: Real>(vals: &[T], alpha: f64, ord: &mut [usize]) -> T {
@@ -543,6 +470,7 @@ impl<T: Real> PathwiseSensitivitySlice<T> {
 /// Configuration for [`PathwiseDynamicSimmCalculator`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct PathwiseDynamicSimmConfig<T: Real = f64> {
+    /// Historical 10-day calibration. Defaults to 2.8+2512.
     pub version: SimmVersion,
     pub side: SimmSide,
     pub calc_ccy: String,
@@ -621,7 +549,7 @@ impl<T: Real> PathwiseDynamicSimmCalculator<T> {
         base_fx_to_calc_ccy: BTreeMap<String, T>,
     ) -> Res<Self> {
         TapeScope::rollback_on_err(|| {
-            config.calc_ccy = validate_iso_ccy(&config.calc_ccy)?;
+            config.calc_ccy = normalize_simm_ccy(&config.calc_ccy)?;
             if !config.quantile.is_finite() || !(0.0 < config.quantile && config.quantile < 1.0) {
                 return Err(DynamicSimmCrifError::InvalidConfig(
                     "quantile must be finite and lie strictly in (0, 1)".to_string(),
@@ -644,7 +572,10 @@ impl<T: Real> PathwiseDynamicSimmCalculator<T> {
                     ));
                 }
             }
-            let normalized_fx = validate_fx_map(&base_fx_to_calc_ccy)?;
+            let normalized_fx = match validate_fx_map(&base_fx_to_calc_ccy)? {
+                Cow::Borrowed(_) => base_fx_to_calc_ccy,
+                Cow::Owned(rates) => rates,
+            };
             Ok(Self {
                 config,
                 base_fx_to_calc_ccy: normalized_fx,
@@ -717,7 +648,8 @@ impl<T: Real> PathwiseDynamicSimmCalculator<T> {
         )
     }
 
-    /// Evaluates pathwise ISDA SIMM directly from pre-built pathwise `CrifRecord<T>` slices.
+    /// Evaluates one legal netting set from pre-built pathwise `CrifRecord<T>` slices.
+    /// Use [`Self::try_evaluate_from_generated_crif_paths`] to retain multiple netting sets.
     ///
     /// When `self.config.crif_already_side_signed` is `true`, records are assumed to already
     /// incorporate `self.config.side`'s sign convention (e.g. `Post`-negated CRIF tables), so
@@ -746,8 +678,11 @@ impl<T: Real> PathwiseDynamicSimmCalculator<T> {
     }
 
     /// Evaluates pathwise ISDA SIMM directly from [`GeneratedRegulatoryCrif`] grids emitted by
-    /// [`SaCcrSaCvaCrifGenerator`], automatically accounting for each slice's pre-applied
-    /// `GeneratedRegulatoryCrif::side` so `SimmSide::Post` curvature is never double-negated.
+    /// [`SaCcrSaCvaCrifGenerator`]. Every slice must match the configured [`SimmSide`].
+    /// The generator has already applied that sign, including for `Post` curvature.
+    /// A mismatch returns [`DynamicSimmCrifError::InvalidInput`] and restores the caller's tape.
+    /// Each agreement is margined independently. Reported components are sums of the
+    /// individual charges. Anchoring and quantiles apply to the combined path totals.
     pub fn try_evaluate_from_generated_crif_paths(
         &self,
         times: &[f64],
@@ -763,13 +698,40 @@ impl<T: Real> PathwiseDynamicSimmCalculator<T> {
             path_fx_overrides,
             [funding_spreads, discount_factors, survival_probabilities],
             |generated, fx| {
-                // Generated CRIF already embeds its side. Flip only when the target differs.
-                let side = if generated.side == self.config.side {
-                    SimmSide::Call
-                } else {
-                    SimmSide::Post
-                };
-                self.eval_crif_with_fx(&generated.crif_records, fx, side)
+                if generated.side != self.config.side {
+                    return Err(DynamicSimmCrifError::InvalidInput(format!(
+                        "generated CRIF side {:?} differs from requested {:?}",
+                        generated.side, self.config.side
+                    )));
+                }
+                let sets = &generated.netting_set_crif;
+                let currency = normalize_simm_ccy(&generated.calc_ccy)?;
+                // Record equality checks scalar values only. A mirrored amount
+                // must carry the same forward seeds or point to the same tape node.
+                let mut flat = generated.crif_records.iter();
+                let matches = sets.values().flatten().all(|row| {
+                    (row.risk_type.is_dimensionless_factor() || row.amount_ccy == currency)
+                        && flat.next().is_some_and(|copy| {
+                            copy == row && copy.amount.same_value_and_risk(&row.amount)
+                        })
+                });
+                if !matches || flat.next().is_some() || sets.keys().any(|id| id.trim().is_empty()) {
+                    return Err(DynamicSimmCrifError::InvalidInput(
+                        "generated CRIF rows and legal netting sets disagree".into(),
+                    ));
+                }
+                if sets.len() <= 1 {
+                    let rows = sets.values().next().map_or(&[][..], Vec::as_slice);
+                    return self.eval_crif_with_fx(rows, fx, SimmSide::Call);
+                }
+                let reports = sets
+                    .values()
+                    .map(|rows| self.eval_crif_with_fx(rows, fx, SimmSide::Call))
+                    .collect::<Res<Vec<_>>>()?;
+                Ok(CrifSimmSideReport::aggregate_sets(
+                    &reports,
+                    self.config.side,
+                )?)
             },
         )
     }
@@ -833,13 +795,7 @@ impl<T: Real> PathwiseDynamicSimmCalculator<T> {
 
     fn merged_fx(&self, override_fx: &BTreeMap<String, T>) -> Res<BTreeMap<String, T>> {
         let mut merged = self.base_fx_to_calc_ccy.clone();
-        for (ccy, &rate) in override_fx {
-            let code = validate_iso_ccy(ccy)?;
-            if !rate.all_lanes_finite() || rate.val() <= 0.0 {
-                return Err(DynamicSimmCrifError::InvalidFxRate { ccy: code });
-            }
-            merged.insert(code, rate);
-        }
+        merged.extend(validate_fx_map(override_fx)?.into_owned());
         Ok(merged)
     }
 
@@ -903,9 +859,11 @@ impl<T: Real> PathwiseDynamicSimmCalculator<T> {
                     "survival_probabilities[{k}]"
                 )));
             }
-            if !(0.0..=1.0).contains(&q.val()) {
+            if !(0.0..=1.0).contains(&q.val())
+                || (k > 0 && q.val() > survival_probabilities[k - 1].val())
+            {
                 return Err(DynamicSimmCrifError::InvalidInput(format!(
-                    "survival_probabilities[{k}] must lie in [0, 1]"
+                    "survival_probabilities must be non-increasing in [0, 1] at index {k}"
                 )));
             }
         }
@@ -948,9 +906,7 @@ impl<T: Real> PathwiseDynamicSimmCalculator<T> {
     ) -> Res<PathwiseDynamicSimmReport<T>> {
         let n_times = times.len();
         let n_paths = raw_paths[0].len();
-        let inv_p = T::from_f64(1.0 / n_paths as f64);
-
-        let unscaled_im_t0 = raw_paths[0].iter().fold(T::zero(), |a, &b| a + b) * inv_p;
+        let unscaled_im_t0 = path_mean(&raw_paths[0]);
         let anchor_scale = self.compute_anchor_scale(unscaled_im_t0);
 
         let mut im_paths = raw_paths;
@@ -962,7 +918,7 @@ impl<T: Real> PathwiseDynamicSimmCalculator<T> {
             for im in row.iter_mut() {
                 *im *= anchor_scale;
             }
-            expected_im.push(row.iter().fold(T::zero(), |a, &b| a + b) * inv_p);
+            expected_im.push(path_mean(row));
             quantile_im.push(empirical_quantile_real(
                 row,
                 self.config.quantile,
@@ -975,28 +931,30 @@ impl<T: Real> PathwiseDynamicSimmCalculator<T> {
 
         let mut mva_integrand = Vec::with_capacity(n_times);
         for k in 0..n_times {
-            let integrand = funding_spreads[k]
-                * discount_factors[k]
-                * survival_probabilities[k]
-                * expected_im[k];
+            let integrand = margin_cash_product([
+                funding_spreads[k],
+                discount_factors[k],
+                survival_probabilities[k],
+                expected_im[k],
+            ]);
             mva_integrand.push(integrand);
         }
 
         let mut mva_step_contributions = Vec::with_capacity(n_times.saturating_sub(1));
-        let mut mva = T::zero();
+        let mut mva = OrderedRiskSum::default();
         for k in 1..n_times {
             let dt = T::from_f64(times[k] - times[k - 1]);
             let step = match self.config.quadrature {
                 SimmMvaQuadrature::Trapezoidal => {
-                    T::from_f64(0.5) * (mva_integrand[k - 1] + mva_integrand[k]) * dt
+                    path_mean(&[mva_integrand[k - 1], mva_integrand[k]]) * dt
                 }
                 SimmMvaQuadrature::LeftEndpoint => mva_integrand[k - 1] * dt,
                 SimmMvaQuadrature::RightEndpoint => mva_integrand[k] * dt,
             };
-            mva += step;
+            mva.add(step);
             mva_step_contributions.push(step);
         }
-
+        let mva = mva.value();
         if !mva.all_lanes_finite()
             || !unscaled_im_t0.all_lanes_finite()
             || !mva_integrand.iter().all(Real::all_lanes_finite)
@@ -1048,7 +1006,10 @@ pub struct TradeRiskSensitivity<T: Real = f64> {
     pub sub_curve: String,
     /// Currency in which `amount` is denominated.
     pub currency: String,
-    /// Signed sensitivity amount (or non-negative magnitude for `Notional`/`AddOn*` risk types).
+    /// Signed amount in the target measure's native shock units. Supply trade PV
+    /// sensitivities for SIMM or contributions to aggregate CVA sensitivity for
+    /// SA-CVA. Use nonnegative magnitudes for notionals and add-ons. See
+    /// [`SaCcrSaCvaCrifGenerator::try_generate`] for the two conventions.
     pub amount: T,
 }
 
@@ -1109,13 +1070,15 @@ pub struct GeneratedRegulatoryCrif<T: Real = f64> {
     pub crif_records: Vec<CrifRecord<T>>,
     /// Per-netting-set deterministic sorted CRIF records.
     pub netting_set_crif: BTreeMap<String, Vec<CrifRecord<T>>>,
-    /// Deterministic, sorted portfolio-level SA-CVA bucketed sensitivities in `calc_ccy`.
+    /// Sorted bank-side SA-CVA inputs in `calc_ccy`. These retain the supplied
+    /// shock units and require CVA sensitivities for use in capital calculations.
     pub sa_cva_bucketed_inputs: Vec<SaCvaBucketedSensitivity<T>>,
     /// Ready-to-prepare Basel MAR50 [`SaCvaSpec`] matching `sa_cva_bucketed_inputs`.
     pub sa_cva_spec: SaCvaSpec,
-    /// CVA sensitivity vector aligned 1-to-1 with `sa_cva_spec.factors`.
+    /// Bank-side amounts in factor order. Trade PV01 rows alone cannot
+    /// determine these CVA sensitivities. See [`SaCcrSaCvaCrifGenerator::try_generate`].
     pub sa_cva_cva_sensitivities: Vec<T>,
-    /// Per-netting-set SA-CVA bucketed sensitivities in `calc_ccy`.
+    /// Per-netting-set SA-CVA amounts in the same units as `sa_cva_bucketed_inputs`.
     pub netting_set_sa_cva: BTreeMap<String, Vec<SaCvaBucketedSensitivity<T>>>,
 }
 
@@ -1485,6 +1448,18 @@ impl SaCcrSaCvaCrifGenerator {
 
     /// Generates deterministic, sorted CRIF records and Basel MAR50 SA-CVA risk-factor
     /// bucketed inputs from trade sensitivity snapshots and FX spot rates into `calc_ccy`.
+    ///
+    /// Currency conversion and side handling preserve the caller's shock units.
+    /// The generator does no repricing or shock-size conversion. When using
+    /// both outputs, run separate passes with the appropriate inputs.
+    ///
+    /// - [ISDA SIMM 2.8+2512 C.22, C.28](https://www.isda.org/a/hhkiE/ISDA-SIMM_v2.82512_PUBLIC.pdf#page=11)
+    ///   uses a trade's PV change for a 1 bp rate shock or 1% relative FX shock.
+    /// - [Basel MAR50.56–62](https://www.bis.org/committees/bcbs/basel-framework/81334/chapter-no-footnotes.pdf#page=17)
+    ///   uses the change in aggregate CVA divided by 0.0001 for rates or
+    ///   0.01 for FX. Supply bank-side contributions in those units. For a
+    ///   cross pair the equal FX vega split is a proxy. Supply separately
+    ///   measured reporting-currency legs for the prescribed sensitivities.
     pub fn try_generate<T: Real>(
         &self,
         trades: &[TradeSensitivitySnapshot<T>],
@@ -1498,9 +1473,9 @@ impl SaCcrSaCvaCrifGenerator {
             };
 
             let mut rows: BTreeMap<&str, Vec<CrifRecord<T>>> = BTreeMap::new();
-            let mut global_sa_cva: BTreeMap<SaCvaBucketAggKey, (SaCvaFactor, T)> = BTreeMap::new();
-            let mut ns_sa_cva: BTreeMap<&str, BTreeMap<SaCvaBucketAggKey, (SaCvaFactor, T)>> =
-                BTreeMap::new();
+            type SaTotals<T> = BTreeMap<SaCvaBucketAggKey, (SaCvaFactor, OrderedRiskSum<T>)>;
+            let mut global_sa_cva = SaTotals::<T>::new();
+            let mut ns_sa_cva = BTreeMap::<&str, SaTotals<T>>::new();
 
             for tr in trades {
                 let trade_id = tr.trade_id.trim();
@@ -1597,12 +1572,7 @@ impl SaCcrSaCvaCrifGenerator {
                     }
 
                     let qualifier = match s.risk_type {
-                        CrifRiskType::IRCurve
-                        | CrifRiskType::XCcyBasis
-                        | CrifRiskType::Inflation
-                        | CrifRiskType::IRVol
-                        | CrifRiskType::InflationVol
-                        | CrifRiskType::FX => normalize_simm_ccy(&s.qualifier)?,
+                        rt if rt.has_currency_qualifier() => normalize_simm_ccy(&s.qualifier)?,
                         CrifRiskType::FXVol => {
                             let (c1, c2) = parse_and_normalize_fx_pair(&s.qualifier)?;
                             format!("{c1}{c2}")
@@ -1666,14 +1636,16 @@ impl SaCcrSaCvaCrifGenerator {
                         };
                         global_sa_cva
                             .entry(sa_key.clone())
-                            .and_modify(|(_, acc)| *acc += cva_contrib)
-                            .or_insert_with(|| (sa_factor.clone(), cva_contrib));
+                            .or_insert_with(|| (sa_factor.clone(), OrderedRiskSum::default()))
+                            .1
+                            .add(cva_contrib);
                         ns_sa_cva
                             .entry(ns_id)
                             .or_default()
                             .entry(sa_key)
-                            .and_modify(|(_, acc)| *acc += cva_contrib)
-                            .or_insert_with(|| (sa_factor, cva_contrib));
+                            .or_insert_with(|| (sa_factor, OrderedRiskSum::default()))
+                            .1
+                            .add(cva_contrib);
                     }
                 }
             }
@@ -1695,7 +1667,8 @@ impl SaCcrSaCvaCrifGenerator {
             let mut sa_cva_bucketed_inputs = Vec::with_capacity(global_sa_cva.len());
             let mut sa_cva_factors = Vec::with_capacity(global_sa_cva.len());
             let mut sa_cva_cva_sensitivities = Vec::with_capacity(global_sa_cva.len());
-            for (_, (factor, sens)) in global_sa_cva {
+            for (factor, net) in global_sa_cva.into_values() {
+                let sens = net.value();
                 if !sens.all_lanes_finite() {
                     return Err(DynamicSimmCrifError::NonFiniteInput(format!(
                         "SA-CVA sensitivity for {}",
@@ -1713,7 +1686,8 @@ impl SaCcrSaCvaCrifGenerator {
             let mut netting_set_sa_cva = BTreeMap::new();
             for (ns, map) in ns_sa_cva {
                 let mut buckets = Vec::with_capacity(map.len());
-                for (factor, sensitivity_calc_ccy) in map.into_values() {
+                for (factor, net) in map.into_values() {
+                    let sensitivity_calc_ccy = net.value();
                     if !sensitivity_calc_ccy.all_lanes_finite() {
                         return Err(DynamicSimmCrifError::NonFiniteInput(format!(
                             "SA-CVA sensitivity for {ns} / {}",

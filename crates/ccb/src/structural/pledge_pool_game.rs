@@ -1,4 +1,5 @@
 use super::*;
+use crate::governance::inst_decimal;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EbTrancheTerms {
@@ -184,6 +185,12 @@ pub(super) fn eb_entitlement(
         amount % strike,
     ))
 }
+// floor(units × principal / strike) <= shares iff units × principal < (shares + 1) × strike.
+// The product of a u64 successor and a u64 strike always fits in u128.
+fn units_fitting(terms: &EbTrancheTerms, requested: u64, shares: u64) -> u64 {
+    let limit = (u128::from(shares) + 1) * u128::from(terms.exchange_price_minor_units) - 1;
+    (limit / terms.principal_minor_units).min(u128::from(requested)) as u64
+}
 fn eb_validate(
     config: &EbPledgePoolConfig,
     state: &EbPledgePoolState,
@@ -352,90 +359,184 @@ fn eb_validate_frozen(
     Ok(())
 }
 
+// Keep covenant, cash and integer title tests on the same quoted decimal basis.
+struct EbCoverage {
+    debt_fen: u128,
+    cash_fen: u128,
+    price_fen: ExactRatio,
+    weighted_shares: ExactRatio,
+}
+
+impl EbCoverage {
+    fn target(&self, ratio: f64) -> Result<ExactRatio, CbPricingError> {
+        ExactRatio::integer(self.debt_fen).times(&inst_decimal(ratio)?)
+    }
+
+    fn covers(
+        &self,
+        target: &ExactRatio,
+        cash: u128,
+        shares: &ExactRatio,
+    ) -> Result<bool, CbPricingError> {
+        let cash = ExactRatio::integer(cash);
+        if cash.checked_cmp(target)?.is_ge() {
+            return Ok(true);
+        }
+        if shares.numerator == 0 || self.price_fen.numerator == 0 {
+            return Ok(false);
+        }
+        let gap = target.minus(&cash)?;
+        // Compare price × weighted shares to the cash shortfall without
+        // multiplying two long decimal numerators by an issue-sized lot.
+        Ok(v11_unsigned_cmp(
+            gap.numerator,
+            shares.numerator,
+            eb_mul(self.price_fen.numerator, gap.denominator)?,
+            eb_mul(self.price_fen.denominator, shares.denominator)?,
+        )?
+        .is_le())
+    }
+
+    fn below(&self, ratio: f64) -> Result<bool, CbPricingError> {
+        Ok(self.debt_fen > 0
+            && ratio > 0.
+            && !self.covers(&self.target(ratio)?, self.cash_fen, &self.weighted_shares)?)
+    }
+
+    fn replenish(
+        &mut self,
+        ratio: f64,
+        free_cash: u128,
+        free_shares: u64,
+        weight: f64,
+    ) -> Result<(u128, u64), CbPricingError> {
+        let target = self.target(ratio)?;
+        let max_cash = free_cash.min(
+            target
+                .numerator
+                .div_ceil(target.denominator)
+                .saturating_sub(self.cash_fen),
+        );
+        let cash = least_topup(max_cash, |q| {
+            self.covers(&target, self.cash_fen + q, &self.weighted_shares)
+        })?;
+        self.cash_fen += cash;
+        if free_shares == 0
+            || self.price_fen.numerator == 0
+            || weight == 0.
+            || self.covers(&target, self.cash_fen, &self.weighted_shares)?
+        {
+            return Ok((cash, 0));
+        }
+        let weight = inst_decimal(weight)?;
+        let after = |q| {
+            self.weighted_shares
+                .plus(&weight.times(&ExactRatio::integer(q))?)
+        };
+        let shares = least_topup(u128::from(free_shares), |q| {
+            self.covers(&target, self.cash_fen, &after(q)?)
+        })?;
+        self.weighted_shares = after(shares)?;
+        Ok((cash, shares as u64))
+    }
+}
+
+// Minimum whole fen or shares meeting the target, capped at actual availability.
+fn least_topup(
+    limit: u128,
+    mut covers: impl FnMut(u128) -> Result<bool, CbPricingError>,
+) -> Result<u128, CbPricingError> {
+    if limit == 0 || covers(0)? {
+        return Ok(0);
+    }
+    if !covers(limit)? {
+        return Ok(limit);
+    }
+    let (mut lo, mut hi) = (1, limit);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if covers(mid)? {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Ok(lo)
+}
+
 fn eb_coverage(
     config: &EbPledgePoolConfig,
     state: &EbPledgePoolState,
     spot: f64,
     frozen: &[EbFrozenExchangeEntitlement],
     provisional: &[EbFrozenExchangeEntitlement],
-) -> Result<(f64, f64), CbPricingError> {
-    let mut liability = 0u128;
+) -> Result<EbCoverage, CbPricingError> {
+    let mut debt_fen = 0u128;
     for (i, t) in config.tranches.iter().enumerate() {
-        liability = eb_add(
-            liability,
+        debt_fen = eb_add(
+            debt_fen,
             eb_mul(u128::from(state.active_units[i]), t.principal_minor_units)?,
         )?;
-        liability = eb_add(liability, state.liquidation_claims_minor_units[i])?;
+        debt_fen = eb_add(debt_fen, state.liquidation_claims_minor_units[i])?;
     }
+    let mut covered = state
+        .lots
+        .iter()
+        .map(|l| l.pledged_shares)
+        .collect::<Vec<_>>();
+    let mut reserved_cash = 0;
     for p in &state.pending_deliveries {
         if !config.include_reserved_in_coverage && !provisional.iter().any(|f| f.matches(p)) {
+            if !p.shares_delivered {
+                reserved_cash = eb_add(reserved_cash, p.residual_minor_units)?;
+                for &(i, q) in &p.lot_shares {
+                    covered[i] = covered[i]
+                        .checked_sub(q)
+                        .ok_or_else(|| invalid("coverage reservation exceeds lot"))?;
+                }
+            }
             continue;
         }
-        let shares = if p.shares_delivered {
-            0
-        } else {
-            p.lot_shares
+        if !p.shares_delivered {
+            let shares = p
+                .lot_shares
                 .iter()
                 .try_fold(0u64, |a, (_, q)| a.checked_add(*q))
-                .ok_or_else(|| invalid("EB pending share overflow"))?
-        };
-        liability = eb_add(
-            liability,
-            eb_mul(
-                u128::from(shares),
-                u128::from(
-                    frozen
-                        .iter()
-                        .find(|f| f.matches(p))
-                        .map_or(config.tranches[p.tranche].exchange_price_minor_units, |f| {
-                            f.exchange_price_minor_units
-                        }),
-                ),
-            )?,
-        )?;
+                .ok_or_else(|| invalid("EB pending share overflow"))?;
+            let strike = frozen
+                .iter()
+                .find(|f| f.matches(p))
+                .map_or(config.tranches[p.tranche].exchange_price_minor_units, |f| {
+                    f.exchange_price_minor_units
+                });
+            debt_fen = eb_add(debt_fen, eb_mul(u128::from(shares), u128::from(strike))?)?;
+        }
         if !p.residual_paid {
-            liability = eb_add(liability, p.residual_minor_units)?;
+            debt_fen = eb_add(debt_fen, p.residual_minor_units)?;
         }
     }
-    let cash = if config.include_reserved_in_coverage {
-        state.collateral_cash_minor_units
-    } else {
-        state.collateral_cash_minor_units.saturating_sub(
-            state
-                .pending_deliveries
-                .iter()
-                .filter(|p| !p.shares_delivered && !provisional.iter().any(|f| f.matches(p)))
-                .try_fold(0, |a, p| eb_add(a, p.residual_minor_units))?,
-        )
-    };
-    let value = cash as f64 / 100.0
-        + spot
-            * state
-                .lots
-                .iter()
-                .enumerate()
-                .map(|(index, lot)| {
-                    let q = if config.include_reserved_in_coverage {
-                        lot.pledged_shares
-                    } else {
-                        lot.pledged_shares - lot.reserved_shares
-                            + state
-                                .pending_deliveries
-                                .iter()
-                                .filter(|p| {
-                                    !p.shares_delivered && provisional.iter().any(|f| f.matches(p))
-                                })
-                                .flat_map(|p| &p.lot_shares)
-                                .filter(|(i, _)| *i == index)
-                                .map(|(_, q)| *q)
-                                .sum::<u64>()
-                    };
-                    lot.covenant_weight * q as f64
-                })
-                .sum::<f64>();
-    let debt = liability as f64 / 100.0;
-    finite(&[value, debt])?;
-    Ok((value, debt))
+    let mut weighted_shares = ExactRatio::integer(0);
+    if spot > 0. && debt_fen > 0 {
+        for (lot, quantity) in state.lots.iter().zip(covered) {
+            if quantity > 0 && lot.covenant_weight > 0. {
+                let credited = inst_decimal(lot.covenant_weight)?
+                    .times(&ExactRatio::integer(u128::from(quantity)))?;
+                weighted_shares = weighted_shares.plus(&credited)?;
+            }
+        }
+    }
+    Ok(EbCoverage {
+        debt_fen,
+        cash_fen: state
+            .collateral_cash_minor_units
+            .saturating_sub(reserved_cash),
+        price_fen: if debt_fen == 0 || spot == 0. {
+            ExactRatio::integer(0)
+        } else {
+            inst_decimal(spot)?.times(&ExactRatio::integer(100))?
+        },
+        weighted_shares,
+    })
 }
 
 pub(super) fn eb_reserved_cash(state: &EbPledgePoolState) -> Result<u128, CbPricingError> {
@@ -806,11 +907,22 @@ fn advance_eb_pool_core(
                     )
                     .map_err(|_| invalid("pro-rata overflow"))?;
                 }
-                let used = accepted.iter().enumerate().try_fold(0u64, |a, (i, q)| {
-                    a.checked_add(eb_entitlement(&terms.tranches[i], *q)?.0)
-                        .ok_or_else(|| invalid("share allocation overflow"))
-                })?;
-                let mut left = available - used;
+                let shares_used = |units: &[u64]| {
+                    units.iter().enumerate().try_fold(0u128, |a, (i, q)| {
+                        eb_add(a, u128::from(eb_entitlement(&terms.tranches[i], *q)?.0))
+                    })
+                };
+                let mut used = shares_used(&accepted)?;
+                if used > u128::from(available) {
+                    // Scaling units by already-rounded share demands can overbook
+                    // the pool. Cap by whole share quotas before assigning extras.
+                    for i in 0..n {
+                        let quota = (shares[i] * u128::from(available) / total) as u64;
+                        accepted[i] = units_fitting(&terms.tranches[i], accepted[i], quota);
+                    }
+                    used = shares_used(&accepted)?;
+                }
+                let mut left = available - used as u64;
                 let mut work = 0usize;
                 loop {
                     let mut changed = false;
@@ -851,29 +963,12 @@ fn advance_eb_pool_core(
                 if !eligible(i) {
                     continue;
                 }
-                let requested = submission.units.min(state.active_units[i] - accepted[i]);
-                // Largest whole-unit election fitting the exact share quotient.
-                let mut low = 0u64;
-                let mut high = requested;
-                while low < high {
-                    let mid = low + (high - low).div_ceil(2);
-                    if eb_entitlement(&terms.tranches[i], mid)?.0 <= available {
-                        low = mid;
-                    } else {
-                        high = mid - 1;
-                    }
-                }
-                // Aggregate each tranche into one submission entitlement.
-                let before = eb_entitlement(&terms.tranches[i], accepted[i])?.0;
-                let mut units = low;
-                while units > 0
-                    && eb_entitlement(&terms.tranches[i], accepted[i] + units)?.0 - before
-                        > available
-                {
-                    units -= 1;
-                }
-                available -= eb_entitlement(&terms.tranches[i], accepted[i] + units)?.0 - before;
-                accepted[i] += units;
+                let tranche = &terms.tranches[i];
+                let requested =
+                    accepted[i] + submission.units.min(state.active_units[i] - accepted[i]);
+                let before = eb_entitlement(tranche, accepted[i])?.0;
+                accepted[i] = units_fitting(tranche, requested, before + available);
+                available -= eb_entitlement(tranche, accepted[i])?.0 - before;
             }
         }
     }
@@ -1026,51 +1121,38 @@ fn advance_eb_pool_core(
             available -= *rank_due;
         }
     }
-    let (value, debt) = eb_coverage(terms, &state, session.stock_price, frozen, &provisional)?;
+    let mut coverage = eb_coverage(terms, &state, session.stock_price, frozen, &provisional)?;
     if automatic_cure
         && !state.liquidation_started
-        && debt > 0.0
-        && (value < terms.maintenance_ratio * debt || state.cure_deadline.is_some())
+        && coverage.debt_fen > 0
+        && (state.cure_deadline.is_some() || coverage.below(terms.maintenance_ratio)?)
     {
         if state.cure_deadline.is_none() {
             state.cure_deadline =
                 Some(calendar.advance_business_days(session.date, terms.cure_sessions)?);
         }
-        let deficit = (terms.topup_target_ratio * debt - value).max(0.0);
-        let (q, r, _) = crate::state::tick_quotient(deficit, 2)
-            .ok_or_else(|| invalid("cure amount overflow"))?;
-        let cure_cash = eb_add(q, u128::from(r != 0))?.min(state.sponsor_free_cash_minor_units);
-        topup_cash = eb_add(topup_cash, cure_cash)?;
-        state.sponsor_free_cash_minor_units -= cure_cash;
-        state.collateral_cash_minor_units = eb_add(state.collateral_cash_minor_units, cure_cash)?;
-        let weight = state.lots[terms.topup_lot].covenant_weight;
-        if session.stock_price > 0.0 && weight > 0.0 {
-            let needed = ((deficit - cure_cash as f64 / 100.0).max(0.0)
-                / (session.stock_price * weight))
-                .ceil();
-            finite(&[needed])?;
-            topup_shares = (needed as u64).min(state.sponsor_free_shares);
-            state.sponsor_free_shares -= topup_shares;
-            state.lots[terms.topup_lot].pledged_shares = state.lots[terms.topup_lot]
-                .pledged_shares
-                .checked_add(topup_shares)
-                .ok_or_else(|| invalid("top-up share overflow"))?;
-        }
+        let lot = &mut state.lots[terms.topup_lot];
+        let (cash, shares) = coverage.replenish(
+            terms.topup_target_ratio,
+            state.sponsor_free_cash_minor_units,
+            state.sponsor_free_shares,
+            lot.covenant_weight,
+        )?;
+        topup_cash = eb_add(topup_cash, cash)?;
+        state.sponsor_free_cash_minor_units -= cash;
+        state.collateral_cash_minor_units = eb_add(state.collateral_cash_minor_units, cash)?;
+        topup_shares = shares;
+        state.sponsor_free_shares -= shares;
+        lot.pledged_shares = lot
+            .pledged_shares
+            .checked_add(shares)
+            .ok_or_else(|| invalid("top-up share overflow"))?;
     }
-    let (value, debt) = eb_coverage(terms, &state, session.stock_price, frozen, &provisional)?;
-    if debt == 0.0
-        || value
-            >= (if state.cure_deadline.is_some() {
-                terms.topup_target_ratio
-            } else {
-                terms.maintenance_ratio
-            }) * debt
-    {
+    if state.cure_deadline.is_some() && !coverage.below(terms.topup_target_ratio)? {
         state.cure_deadline = None;
     }
-    if debt > 0.0
-        && (value < terms.liquidation_ratio * debt
-            || state.cure_deadline.is_some_and(|d| session.date >= d))
+    if coverage.below(terms.liquidation_ratio)?
+        || state.cure_deadline.is_some_and(|d| session.date >= d)
     {
         state.liquidation_started = true;
     }
@@ -1146,7 +1228,9 @@ fn advance_eb_pool_core(
     state
         .pending_deliveries
         .retain(|p| !p.shares_delivered || !p.residual_paid);
-    if eb_coverage(terms, &state, session.stock_price, frozen, &provisional)?.1 == 0.0 {
+    if state.cure_deadline.is_some()
+        && eb_coverage(terms, &state, 0., frozen, &provisional)?.debt_fen == 0
+    {
         state.cure_deadline = None;
     }
     eb_validate_frozen(terms, &state, frozen)?;
@@ -1467,12 +1551,28 @@ pub struct EbFrozenExchangeEntitlement {
     pub original_shares: u64,
     pub original_residual_minor_units: u128,
 }
+type EbReservation<'a> = (usize, u64, Date, &'a [(usize, u64)]);
+impl EbPendingDelivery {
+    fn reservation(&self) -> EbReservation<'_> {
+        (
+            self.tranche,
+            self.units,
+            self.delivery_date,
+            &self.lot_shares,
+        )
+    }
+}
 impl EbFrozenExchangeEntitlement {
+    fn reservation(&self) -> EbReservation<'_> {
+        (
+            self.tranche,
+            self.units,
+            self.delivery_date,
+            &self.lot_shares,
+        )
+    }
     pub(super) fn matches(&self, p: &EbPendingDelivery) -> bool {
-        self.tranche == p.tranche
-            && self.units == p.units
-            && self.lot_shares == p.lot_shares
-            && self.delivery_date == p.delivery_date
+        self.reservation() == p.reservation()
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -1624,29 +1724,32 @@ pub(super) fn eb_game_terms(
             return Err(invalid("unfunded or duplicated EB dividend receivable"));
         }
     }
-    if state.frozen_entitlements.len() != state.pool.pending_deliveries.len()
-        || state.frozen_entitlements.iter().any(|f| {
-            state
-                .pool
-                .pending_deliveries
-                .iter()
-                .filter(|p| f.matches(p))
-                .count()
-                != 1
-        })
+    let pending = state
+        .pool
+        .pending_deliveries
+        .iter()
+        .map(|p| (p.reservation(), p))
+        .collect::<BTreeMap<_, _>>();
+    let frozen = state
+        .frozen_entitlements
+        .iter()
+        .map(|f| (f.reservation(), f))
+        .collect::<BTreeMap<_, _>>();
+    if pending.len() != state.pool.pending_deliveries.len()
+        || frozen.len() != state.frozen_entitlements.len()
+        || pending.keys().ne(frozen.keys())
     {
         return Err(invalid(
             "frozen EB entitlements must identify each pending claim once",
         ));
     }
+    let mut seen = BTreeSet::new();
     for f in &state.provisional_exchanges {
+        let key = f.reservation();
         if config.settlement != EbGameSettlementConvention::AtomicAtDelivery
-            || !state
-                .pool
-                .pending_deliveries
-                .iter()
-                .any(|p| f.matches(p) && !p.shares_delivered)
-            || !state.frozen_entitlements.contains(f)
+            || !seen.insert(key)
+            || pending.get(&key).is_none_or(|p| p.shares_delivered)
+            || frozen.get(&key) != Some(&f)
         {
             return Err(invalid("invalid provisional EB liability"));
         }
@@ -1837,7 +1940,7 @@ pub(super) fn advance_eb_pool_with_action_recorded(
         session.stock_price = 0.0;
     }
     // Covenant history observes once, before discretionary replenishment.
-    let (value, debt) = eb_coverage(
+    let coverage = eb_coverage(
         &pool_terms,
         &state.pool,
         session.stock_price,
@@ -1846,7 +1949,7 @@ pub(super) fn advance_eb_pool_with_action_recorded(
     )?;
     state
         .covenant_history
-        .push(debt > 0.0 && value < pool_terms.maintenance_ratio * debt);
+        .push(coverage.below(pool_terms.maintenance_ratio)?);
     if state.covenant_history.len() > terms.breach_window_sessions {
         state.covenant_history.remove(0);
     }
@@ -1864,7 +1967,7 @@ pub(super) fn advance_eb_pool_with_action_recorded(
         EbSponsorCureAction::Defer => {}
         EbSponsorCureAction::StrategicDefault => {
             if !terms.allow_strategic_default
-                || debt == 0.0
+                || coverage.debt_fen == 0
                 || !(breach || state.pool.cure_deadline.is_some() || node.issuer_default)
             {
                 return Err(invalid("strategic default is not legally available"));
@@ -1929,24 +2032,23 @@ pub(super) fn advance_eb_pool_with_action_recorded(
         }
     }
     state.pool.liquidation_started |= node.issuer_default;
-    let (value, debt) = eb_coverage(
+    let coverage = eb_coverage(
         &pool_terms,
         &state.pool,
         session.stock_price,
         &state.frozen_entitlements,
         &state.provisional_exchanges,
     )?;
-    if debt == 0.0 || value >= pool_terms.topup_target_ratio * debt {
+    if !coverage.below(pool_terms.topup_target_ratio)? {
         state.pool.cure_deadline = None;
         state.cure_notice_date = None;
     }
-    if debt > 0.0
-        && (value < pool_terms.liquidation_ratio * debt
-            || state.pool.cure_deadline.is_some_and(|d| date >= d))
+    if coverage.below(pool_terms.liquidation_ratio)?
+        || state.pool.cure_deadline.is_some_and(|d| date >= d)
     {
         state.pool.liquidation_started = true;
     }
-    let before = state.pool.clone();
+    let sponsor_cash_before = state.pool.sponsor_free_cash_minor_units;
     let (transition, overdue) = advance_eb_pool_core(
         &pool_terms,
         &state.pool,
@@ -1997,8 +2099,7 @@ pub(super) fn advance_eb_pool_with_action_recorded(
         state.cure_notice_date = None;
     }
     // The common core may fund new residuals from explicitly debited free cash.
-    let core_transfer =
-        before.sponsor_free_cash_minor_units - state.pool.sponsor_free_cash_minor_units;
+    let core_transfer = sponsor_cash_before - state.pool.sponsor_free_cash_minor_units;
     cash_transfer = eb_add(cash_transfer, core_transfer)?;
     eb_game_terms(terms, &state)?;
     Ok(EbGamePoolTransition {

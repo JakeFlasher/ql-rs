@@ -4,8 +4,9 @@ version.workspace = true
 edition.workspace = true
 repository.workspace = true
 description = "ADI finite difference engines"
-keywords=["finance","pde"]
-categories=["finance","mathematics"]
+keywords = ["finance", "pde"]
+categories = ["finance", "mathematics"]
+
 [dependencies]
 ql-curves.workspace = true
 ql-ad.workspace = true
@@ -16,5 +17,6 @@ ql-vol.workspace = true
 ql-time.workspace = true
 
 [lib]
+bench = false
 test = false
 doctest = false

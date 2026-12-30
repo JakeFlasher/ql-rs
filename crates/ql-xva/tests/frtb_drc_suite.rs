@@ -63,6 +63,55 @@ fn eq_inst<T: Real>(
 }
 
 #[test]
+fn drc_hedge_ratio_survives_large_exposures_and_rejects_gross_overflow() {
+    let pos = |id: &str, issuer: &str, long, scale: Dual2<1>| {
+        make_pos(
+            id,
+            issuer,
+            FrtbDrcBucket::Corporates,
+            FrtbDrcCreditQuality::Bbb,
+            2.,
+            eq_inst(long, scale, false),
+        )
+    };
+    let size = 1e308;
+    let x = Dual2::<1>::variable(1., 0);
+    let mut spec = FrtbDrcSpec {
+        profile: FrtbDrcRegulatoryProfile::BaselMar22,
+        positions: vec![
+            pos("l", "a", true, x * size),
+            pos("s", "b", false, Dual2::from_f64(size)),
+        ],
+    };
+    let report = try_compute_frtb_drc(&spec).unwrap();
+    // HBR=x/(1+x), charge divided by size=0.06*x²/(1+x).
+    let h = report.buckets[0].hedge_benefit_ratio_wts;
+    assert!((h.val - 0.5).abs() < 1e-14);
+    assert!((h.d1[0] - 0.25).abs() < 1e-14);
+    assert!((h.d2[0][0] + 0.25).abs() < 1e-14);
+    assert!((report.total_drc.val / size - 0.030).abs() < 1e-14);
+    assert!((report.total_drc.d1[0] / size - 0.045).abs() < 1e-14);
+    assert!((report.total_drc.d2[0][0] / size - 0.015).abs() < 1e-14);
+    let mut imbalanced = spec.clone();
+    imbalanced.positions[0] = pos("l", "a", true, x * 1e22);
+    imbalanced.positions[1] = pos("s", "b", false, Dual2::from_f64(1e42));
+    let small = try_compute_frtb_drc(&imbalanced).unwrap().total_drc;
+    assert!((small.val - 6.).abs() < 1e-13);
+    assert!((small.d1[0] - 12.).abs() < 1e-13);
+    assert!((small.d2[0][0] - 12.).abs() < 1e-13);
+    // Exact netting must not hide unrepresentable gross diagnostics.
+    spec.positions[1].obligor_id = "a".into();
+    spec.positions
+        .push(pos("l2", "a", true, Dual2::from_f64(size)));
+    spec.positions
+        .push(pos("s2", "a", false, Dual2::from_f64(size)));
+    assert!(matches!(
+        try_compute_frtb_drc(&spec),
+        Err(FrtbDrcError::Numerical(_))
+    ));
+}
+
+#[test]
 fn mar22_credit_quality_and_seniority_supervisory_tables() {
     assert_eq!(FrtbDrcCreditQuality::Aaa.base_risk_weight(), 0.005);
     assert_eq!(FrtbDrcCreditQuality::Aa.base_risk_weight(), 0.02);
@@ -1065,4 +1114,143 @@ fn version_free_domain_aliases_compile_and_preserve_parity() {
     };
     let ccr_rep: SaCcrCapitalReport<f64> = try_evaluate_sa_ccr_capital(&ccr_spec).unwrap();
     assert!(ccr_rep.total_rwa > 0.0);
+}
+
+#[test]
+fn matched_gross_jtd_keeps_the_small_unhedged_position() {
+    let x = Dual2::<1>::variable(1., 0);
+    let size = Dual2::from_f64(1e26);
+    for side in [true, false] {
+        let mut book = FrtbDrcSpec {
+            profile: FrtbDrcRegulatoryProfile::BaselMar22,
+            positions: vec![],
+        };
+        let mut eligible = Vec::new();
+        for (id, long, v) in [("a", true, size), ("b", side, x), ("c", false, size)] {
+            book.positions.push(make_pos(
+                id,
+                "issuer",
+                FrtbDrcBucket::Corporates,
+                FrtbDrcCreditQuality::Bbb,
+                2.,
+                eq_inst(long, v, false),
+            ));
+            eligible.push(FrtbDrcPositionV16 {
+                position_id: id.into(),
+                obligor_id: "issuer".into(),
+                seniority: "equity".into(),
+                eligible_netting_set_id: Some("same".into()),
+                exposure: FrtbDrcObligor {
+                    bucket_id: 1,
+                    notional: if long { v } else { -v },
+                    mark_to_market_pnl: Dual2::zero(),
+                    lgd: 1.,
+                    maturity: 2.,
+                    default_risk_weight: 0.06,
+                },
+            });
+        }
+        let r = try_compute_frtb_drc(&book).unwrap();
+        let l = try_compute_frtb_drc_v16(&eligible).unwrap();
+        assert_eq!(
+            r.obligors[0].net_long_jtd.into_parts(),
+            (if side { x } else { Dual2::zero() }).into_parts()
+        );
+        assert_eq!(
+            r.obligors[0].net_abs_short_jtd.into_parts(),
+            (if side { Dual2::zero() } else { x }).into_parts()
+        );
+        assert!(
+            !r.kinks
+                .iter()
+                .any(|k| k.kind == FrtbDrcKinkKind::ObligorNettingZeroTie)
+        );
+        assert_eq!(
+            r.total_drc.into_parts(),
+            (if side { x * 0.06 } else { Dual2::zero() }).into_parts()
+        );
+        assert_eq!(l.capital.into_parts(), r.total_drc.into_parts());
+    }
+}
+
+#[test]
+fn residual_charge_survives_a_zero_or_small_different_rating() {
+    let x = Dual2::<1>::variable(1., 0);
+    let pos = |n: &str, quality, long, v| {
+        make_pos(
+            n,
+            n,
+            FrtbDrcBucket::Corporates,
+            quality,
+            2.,
+            eq_inst(long, v, false),
+        )
+    };
+    let bbb = FrtbDrcCreditQuality::Bbb;
+    for offset in [0., 1.] {
+        let book = FrtbDrcSpec {
+            profile: FrtbDrcRegulatoryProfile::BaselMar22,
+            positions: vec![
+                pos("a", bbb, true, x * 1e22),
+                pos("b", bbb, false, Dual2::from_f64(1e42)),
+                pos(
+                    "c",
+                    FrtbDrcCreditQuality::Defaulted,
+                    true,
+                    Dual2::from_f64(offset),
+                ),
+            ],
+        };
+        // At S >> L, WL − L WS/(L+S) = (1−.06) offset + .06 L²/(L+S).
+        let r = try_compute_frtb_drc(&book).unwrap().total_drc;
+        assert!((r.val - (6. + 0.94 * offset)).abs() < 1e-13);
+        assert!((r.d1[0] - 12.).abs() < 1e-13);
+        assert!((r.d2[0][0] - 12.).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn convertible_default_loss_combines_stripped_debt_with_separate_equity_option() {
+    // MAR22.14 FAQ 2. At 100% LGD the debt and option losses add to dirty value.
+    let c = Dual2::<1>::from_f64;
+    let option = Dual2::variable(2., 0);
+    for face in [100., 1e26] {
+        let instruments = [
+            cb_inst(
+                true,
+                FrtbDrcSeniority::NonSeniorDebt,
+                c(face),
+                c(3.),
+                option,
+            ),
+            eq_inst(true, option, false),
+        ];
+        let book = FrtbDrcSpec {
+            profile: FrtbDrcRegulatoryProfile::BaselMar22,
+            positions: instruments
+                .into_iter()
+                .enumerate()
+                .map(|(i, inst)| {
+                    make_pos(
+                        &i.to_string(),
+                        "issuer",
+                        FrtbDrcBucket::Corporates,
+                        FrtbDrcCreditQuality::Bbb,
+                        2.,
+                        inst,
+                    )
+                })
+                .collect(),
+        };
+        let report = try_compute_frtb_drc(&book).unwrap();
+        assert_eq!(
+            report.positions[0].raw_jtd.into_parts(),
+            (c(3.) - option).into_parts()
+        );
+        assert_eq!(
+            report.obligors[0].net_long_jtd.into_parts(),
+            c(3.).into_parts()
+        );
+        assert_eq!(report.total_drc.into_parts(), c(3. * 0.06).into_parts());
+    }
 }

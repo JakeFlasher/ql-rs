@@ -171,7 +171,7 @@ impl OisSwapBuilder {
                     false,
                 )?;
             // A forward start is a civil offset, NOT another business-day lag.
-            let raw = civil_add(spot, self.forward_start, cal)?;
+            let raw = civil_add(spot, self.forward_start)?;
             cal.try_adjust(
                 raw,
                 if raw < spot {
@@ -190,7 +190,7 @@ impl OisSwapBuilder {
         let end = match self.maturity {
             OisMaturity::Date(date) => date,
             OisMaturity::Tenor(p) => {
-                let raw = civil_add(start, p, cal)?;
+                let raw = civil_add(start, p)?;
                 if p.months() > 0
                     && self.maturity_end_of_month.unwrap_or(overnight_eom)
                     && (inferred || cal.try_is_end_of_month(start)?)
@@ -226,18 +226,11 @@ impl OisSwapBuilder {
     }
 }
 
-/// Checked civil day/week/month/year arithmetic. Only day units have a
-/// different (business-day) meaning in Calendar::try_advance.
-fn civil_add(d: Date, p: Period, cal: &BitsetCalendar) -> Result<Date, TimeError> {
+fn civil_add(d: Date, p: Period) -> Result<Date, TimeError> {
     match p {
-        Period::Days(n) | Period::Frequency(n, Frequency::Daily) => d
-            .days()
-            .checked_add(n)
-            .map(Date::from_days)
-            .ok_or(TimeError::OutOfRange),
         Period::Frequency(_, Frequency::Once | Frequency::NoFrequency) => Err(
             TimeError::InvalidSchedule("a civil offset needs a dated period"),
         ),
-        _ => cal.try_advance(d, p, Bdc::Unadjusted, false),
+        _ => d.try_add_period(p, false),
     }
 }

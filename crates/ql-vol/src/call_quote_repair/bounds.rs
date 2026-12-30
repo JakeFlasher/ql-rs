@@ -1,4 +1,5 @@
-use super::{CallQuote, CallQuoteRepairError, CallQuoteSlice, normalized_quotes};
+use super::{CallQuote, CallQuoteRepairError, CallQuoteSlice, normalized_quotes, payoff_table};
+use crate::bass_lv_and_multiperiod_mot::transport_grid::PayoffRange;
 use microlp::{
     ComparisonOp, LinearExpr, OptimizationDirection, Problem, SolutionStatus, SolveOptions,
 };
@@ -84,15 +85,39 @@ impl CallQuoteSlice {
                 .collect::<Result<Vec<_>, _>>()
         };
         let levels = [spots(self)?, spots(later)?];
-        let table: Vec<Vec<_>> = levels[0]
-            .iter()
-            .map(|&x| levels[1].iter().map(|&y| payoff(x, y)).collect())
-            .collect();
-        if table.iter().flatten().any(|v| !v.is_finite()) {
-            return Err(InvalidInput("non-finite payoff on grid"));
+        let mut table = payoff_table(&levels[0], &levels[1], payoff);
+        let mut range = PayoffRange::new();
+        for &c in table.iter().flatten() {
+            if !c.is_finite() {
+                return Err(InvalidInput("non-finite payoff on grid"));
+            }
+            range.add(c);
         }
+        // Keep the simplex and hedge checks in the units of the variable
+        // claim. Subtract the cash leg only when the difference is exact.
+        let cash = range.cash();
+        let cash = if range.spread() <= cash.abs() {
+            cash
+        } else {
+            0.
+        };
+        if cash != 0. {
+            for c in table.iter_mut().flatten() {
+                *c -= cash;
+            }
+        }
+        let finish = |mut bounds: CallBandBounds| {
+            for opt in [&mut bounds.lower, &mut bounds.upper] {
+                opt.cash += cash;
+                opt.value += cash;
+                if !opt.cash.is_finite() || !opt.value.is_finite() {
+                    return Err(Numerical);
+                }
+            }
+            Ok(bounds)
+        };
         if let Some(bounds) = exact::bounds(grid, slices, &levels, &table)? {
-            return Ok(bounds);
+            return finish(bounds);
         }
         let scale = table.iter().flatten().map(|v| v.abs()).fold(0., f64::max);
         let scale = if scale == 0. { 1. } else { scale };
@@ -209,7 +234,7 @@ impl CallQuoteSlice {
         if lower.value - upper.value > 1e-9 * lower.value.abs().max(upper.value.abs()) {
             return Err(Numerical);
         }
-        Ok(CallBandBounds { lower, upper })
+        finish(CallBandBounds { lower, upper })
     }
 }
 

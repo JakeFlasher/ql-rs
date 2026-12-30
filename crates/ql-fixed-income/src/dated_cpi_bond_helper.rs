@@ -1,12 +1,14 @@
 //! `DatedCpiBondCurveHelper` (`CPIBondHelper`) discount-curve bootstrap helper and
 //! piecewise zero-inflation (`MonthlyZeroCurve`) calibration from settled `DatedCpiBond` linkers.
 
-use crate::{CpiBondDates, CpiBondPrincipal, DatedCpiBond, DatedCpiBondError};
+use crate::{CpiBondPrincipal, DatedCpiBond, DatedCpiBondError, ProjectedCpiBond};
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Dual2, Real, TapeScope};
+use ql_ad::{Dual, Real, TapeScope};
 use ql_curves::{
-    DiscountCurve, InterestRateError, SingleCurveHelper, SingleCurveJet2Evaluator,
-    YieldTermStructure,
+    CashflowDiscount, DatedCashflowError, FrozenDiscount, InterestRateError, YieldTermStructure,
+};
+use ql_inflation::curve_calibration::{
+    PrimalYieldCurve, lift_multivariate_ift_knots, project_quote_seeds, quote_lu,
 };
 use ql_inflation::{
     CpiInterpolation, DatedCpiError, DatedMultiplicativeSeasonality, MonthlyCpiHistory,
@@ -14,7 +16,6 @@ use ql_inflation::{
 };
 use ql_instruments::{DatedBondPrice, DatedFixedBondError};
 use ql_time::{Date, DayCounter};
-use std::{any::Any, sync::Arc};
 use thiserror::Error;
 
 /// Market quote convention for a settled [`DatedCpiBond`] linker.
@@ -86,10 +87,10 @@ pub enum CpiBondHelperError {
 }
 
 /// Binds a settled [`DatedCpiBond`] linker to a clean or dirty quote (in nominal or real
-/// quote convention) to bootstrap an implied nominal or real [`DiscountCurve`].
+/// quote convention) to bootstrap an implied nominal or real [`ql_curves::DiscountCurve`].
 ///
-/// Implements [`SingleCurveHelper`] with exact [`SingleCurveHelper::residual_curve_dual`],
-/// [`SingleCurveHelper::residual_curve_jet2`], and [`SingleCurveHelper::boxed_jet2_evaluator`]
+/// Implements [`ql_curves::SingleCurveHelper`] with exact [`ql_curves::SingleCurveHelper::residual_curve_dual`],
+/// [`ql_curves::SingleCurveHelper::residual_curve_jet2`], and [`ql_curves::SingleCurveHelper::boxed_jet2_evaluator`]
 /// so [`ql_curves::CalibratedCurveSystem`] first-order DV01 and second-order `Dual2<2>` quote
 /// Hessians work out of the box.
 #[derive(Clone, Debug, PartialEq)]
@@ -100,14 +101,41 @@ pub struct DatedCpiBondCurveHelper {
     payments_per_100: Vec<(Date, f64)>,
     accrued_deduction: f64,
     quote: CpiBondMarketQuote<f64>,
-    quote_scalar: f64,
 }
 
 /// Alias matching QuantLib's `CPIBondHelper` naming.
 pub type CpiBondHelper = DatedCpiBondCurveHelper;
 
+// Both calibration directions use only the buyer's settlement cashflows.
+fn project_quote<T: Real>(
+    bond: &DatedCpiBond,
+    as_of: Date,
+    settlement: Date,
+    history: &MonthlyCpiHistory,
+    cpi_curve: Option<&MonthlyZeroCurve<T>>,
+    quote: CpiBondMarketQuote<T>,
+) -> Result<(ProjectedCpiBond<T>, T), CpiBondHelperError> {
+    let forecast = |d: Date| -> Result<T, CpiBondHelperError> {
+        let curve = cpi_curve.ok_or(CpiBondHelperError::MissingInflationProjection)?;
+        Ok(curve.monthly_level(d)?)
+    };
+    let projected = bond.project_settlement_with_accrual(
+        as_of,
+        settlement,
+        history,
+        quote.is_clean(),
+        forecast,
+    )?;
+    let divisor = if quote.is_real() {
+        bond.index_ratio(settlement, as_of, history, forecast)?
+    } else {
+        T::one()
+    };
+    Ok((projected, divisor))
+}
+
 impl DatedCpiBondCurveHelper {
-    /// Construct a helper bootstrapping an implied **nominal** [`DiscountCurve`] given fixed
+    /// Construct a helper bootstrapping an implied **nominal** [`ql_curves::DiscountCurve`] given fixed
     /// historical fixings and an optional [`MonthlyZeroCurve`] projection (matching QuantLib `CPIBondHelper`).
     pub fn try_new(
         bond: &DatedCpiBond,
@@ -118,17 +146,11 @@ impl DatedCpiBondCurveHelper {
         cpi_curve: Option<&MonthlyZeroCurve<f64>>,
         quote: CpiBondMarketQuote<f64>,
     ) -> Result<Self, CpiBondHelperError> {
-        let quote_scalar = quote.raw_value();
-        if !quote_scalar.is_finite() {
+        if !quote.raw_value().is_finite() {
             return Err(CpiBondHelperError::InvalidValue);
         }
-        let forecast = |d: Date| -> Result<f64, CpiBondHelperError> {
-            match cpi_curve {
-                Some(c) => Ok(c.monthly_level(d)?),
-                None => Err(CpiBondHelperError::MissingInflationProjection),
-            }
-        };
-        let projected = bond.project_settlement(as_of, settlement, history, forecast)?;
+        let (projected, unit_divisor) =
+            project_quote(bond, as_of, settlement, history, cpi_curve, quote)?;
         let flows = projected.cashflows();
         let latest_payment = flows
             .last()
@@ -139,37 +161,22 @@ impl DatedCpiBondCurveHelper {
             return Err(CpiBondHelperError::InvalidTerms);
         }
 
-        let unit_divisor = if quote.is_real() {
-            let ir = bond.index_ratio(settlement, as_of, history, forecast)?;
-            if !ir.is_finite() || ir <= 0. {
-                return Err(CpiBondHelperError::InvalidValue);
-            }
-            ir
-        } else {
-            1.0
-        };
-
         let mut payments_per_100 = Vec::with_capacity(flows.len());
         for flow in flows {
             if flow.amount == 0.0 && flow.payment_date != latest_payment {
                 continue;
             }
-            let amt = (flow.amount / face) * (100.0 / unit_divisor);
+            let amt = ql_math::scaled_math::mul_ratio(flow.amount / face, 100., unit_divisor);
             if !amt.is_finite() {
                 return Err(CpiBondHelperError::InvalidValue);
             }
             payments_per_100.push((flow.payment_date, amt));
         }
 
-        let accrued_deduction = if quote.is_clean() {
-            let acc = projected.accrued_per_100() / unit_divisor;
-            if !acc.is_finite() {
-                return Err(CpiBondHelperError::InvalidValue);
-            }
-            acc
-        } else {
-            0.0
-        };
+        let accrued_deduction = projected.accrued_per_100() / unit_divisor;
+        if !accrued_deduction.is_finite() {
+            return Err(CpiBondHelperError::InvalidValue);
+        }
 
         Ok(Self {
             settlement,
@@ -178,11 +185,10 @@ impl DatedCpiBondCurveHelper {
             payments_per_100,
             accrued_deduction,
             quote,
-            quote_scalar,
         })
     }
 
-    /// Construct a helper bootstrapping an implied **real** [`DiscountCurve`] directly from
+    /// Construct a helper bootstrapping an implied **real** [`ql_curves::DiscountCurve`] directly from
     /// the linker's real cashflows (requiring no inflation curve when `quote` is [`CpiBondMarketQuote::Real`]).
     pub fn try_new_real_curve(
         bond: &DatedCpiBond,
@@ -193,8 +199,7 @@ impl DatedCpiBondCurveHelper {
         cpi_curve: Option<&MonthlyZeroCurve<f64>>,
         quote: CpiBondMarketQuote<f64>,
     ) -> Result<Self, CpiBondHelperError> {
-        let quote_scalar = quote.raw_value();
-        if !quote_scalar.is_finite() {
+        if !quote.raw_value().is_finite() {
             return Err(CpiBondHelperError::InvalidValue);
         }
         if settlement < as_of || bond.terms().principal != CpiBondPrincipal::Full {
@@ -225,14 +230,7 @@ impl DatedCpiBondCurveHelper {
         };
 
         let mut payments_per_100 = Vec::new();
-        for flow in &flows[flows.partition_point(|cf| cf.payment_date <= settlement)..] {
-            if flow
-                .coupon
-                .and_then(|c| c.ex_coupon_date)
-                .is_some_and(|ex| settlement >= ex)
-            {
-                continue;
-            }
+        for flow in real_bond.entitled_cashflows(settlement)? {
             let amt = (flow.amount / face) * (100.0 * unit_multiplier);
             if !amt.is_finite() {
                 return Err(CpiBondHelperError::InvalidValue);
@@ -260,7 +258,6 @@ impl DatedCpiBondCurveHelper {
             payments_per_100,
             accrued_deduction,
             quote,
-            quote_scalar,
         })
     }
 
@@ -281,25 +278,17 @@ impl DatedCpiBondCurveHelper {
         curve: &impl YieldTermStructure<T>,
     ) -> Result<T, CpiBondHelperError> {
         TapeScope::rollback_on_err(|| {
-            let reference = curve.reference_date();
-            if reference > self.settlement {
-                return Err(CpiBondHelperError::InvalidTerms);
-            }
-            let df = |date: Date| -> Result<T, CpiBondHelperError> {
-                let t = self.curve_clock.year_fraction(reference, date, None, None);
-                if !t.is_finite() || t < 0.0 {
-                    return Err(CpiBondHelperError::InvalidTerms);
+            let map_error = |e| match e {
+                DatedCashflowError::Value => {
+                    CpiBondHelperError::Rate(InterestRateError::InvalidFactor)
                 }
-                let d = curve.discount_factor(t);
-                if !d.all_lanes_finite() || d.val() <= 0.0 {
-                    return Err(InterestRateError::InvalidFactor.into());
-                }
-                Ok(d)
+                _ => CpiBondHelperError::InvalidTerms,
             };
-            let settlement_df = df(self.settlement)?;
+            let discount = CashflowDiscount::new(curve, &self.curve_clock, self.settlement)
+                .map_err(map_error)?;
             let mut dirty = T::zero();
             for &(date, amount) in &self.payments_per_100 {
-                dirty += (df(date)? / settlement_df) * amount;
+                dirty += discount.at(date).map_err(map_error)? * amount;
             }
             let value = dirty - self.accrued_deduction;
             value
@@ -314,7 +303,7 @@ impl DatedCpiBondCurveHelper {
         curve: &impl YieldTermStructure<T>,
     ) -> Result<T, CpiBondHelperError> {
         TapeScope::rollback_on_err(|| {
-            let r = self.implied_quote(curve)? - self.quote_scalar;
+            let r = self.implied_quote(curve)? - self.quote.raw_value();
             r.all_lanes_finite()
                 .then_some(r)
                 .ok_or(CpiBondHelperError::InvalidValue)
@@ -322,152 +311,11 @@ impl DatedCpiBondCurveHelper {
     }
 }
 
-impl SingleCurveHelper for DatedCpiBondCurveHelper {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn pillar_time(&self, reference_date: Date) -> f64 {
-        self.curve_clock
-            .year_fraction(reference_date, self.latest_payment, None, None)
-    }
-
-    fn quote_value(&self) -> f64 {
-        self.quote_scalar
-    }
-
-    fn residual_curve(&self, curve: &DiscountCurve<f64>) -> f64 {
-        self.residual(curve).unwrap_or(f64::NAN)
-    }
-
-    fn residual_curve_dual(&self, curve: &DiscountCurve<Dual<1>>) -> Dual<1> {
-        self.residual(curve)
-            .unwrap_or_else(|_| Dual::from_value(f64::NAN))
-    }
-
-    fn residual_curve_jet2(
-        &self,
-        curve: &DiscountCurve<Dual2<2>>,
-        quote: Dual2<2>,
-    ) -> Option<Dual2<2>> {
-        let out = match self.implied_quote(curve) {
-            Ok(imp) => {
-                let diff = imp - quote;
-                if diff.all_lanes_finite() {
-                    diff
-                } else {
-                    Dual2::from_value(f64::NAN)
-                }
-            }
-            Err(_) => Dual2::from_value(f64::NAN),
-        };
-        Some(out)
-    }
-
-    fn boxed_jet2_evaluator(&self) -> Option<SingleCurveJet2Evaluator> {
-        let this = self.clone();
-        Some(Arc::new(move |curve, quote| {
-            <Self as SingleCurveHelper>::residual_curve_jet2(&this, curve, quote)
-                .unwrap_or_else(|| Dual2::from_value(f64::NAN))
-        }))
-    }
-
-    fn residual_yts(&self, curve: &dyn YieldTermStructure<f64>) -> Option<f64> {
-        Some(self.residual(&curve).unwrap_or(f64::NAN))
-    }
-
-    fn residual_yts_dual(&self, curve: &dyn YieldTermStructure<Dual<1>>) -> Option<Dual<1>> {
-        Some(
-            self.residual(&curve)
-                .unwrap_or_else(|_| Dual::from_value(f64::NAN)),
-        )
-    }
-
-    fn residual_yts_jet2(
-        &self,
-        curve: &dyn YieldTermStructure<Dual2<2>>,
-        quote: Dual2<2>,
-    ) -> Option<Dual2<2>> {
-        let out = match self.implied_quote(&curve) {
-            Ok(imp) => {
-                let diff = imp - quote;
-                if diff.all_lanes_finite() {
-                    diff
-                } else {
-                    Dual2::from_value(f64::NAN)
-                }
-            }
-            Err(_) => Dual2::from_value(f64::NAN),
-        };
-        Some(out)
-    }
-
-    fn boxed_yts_jet2_evaluator(&self) -> Option<ql_curves::SingleCurveYtsJet2Evaluator> {
-        let this = self.clone();
-        Some(Arc::new(move |curve, quote| {
-            <Self as SingleCurveHelper>::residual_yts_jet2(&this, curve, quote)
-                .unwrap_or_else(|| Dual2::from_value(f64::NAN))
-        }))
-    }
-}
-
-// =============================================================================
-// Linker-Implied Zero-Inflation Curve Bootstrap (`bootstrap_cpi_curve_from_linkers`)
-// =============================================================================
-
-struct PrimalYieldAdapter<'a, T: Real, D: YieldTermStructure<T> + ?Sized>(
-    &'a D,
-    std::marker::PhantomData<T>,
-);
-
-impl<T: Real, D: YieldTermStructure<T> + ?Sized> YieldTermStructure<f64>
-    for PrimalYieldAdapter<'_, T, D>
-{
-    fn reference_date(&self) -> Date {
-        self.0.reference_date()
-    }
-    fn discount_factor(&self, t: f64) -> f64 {
-        self.0.discount_factor(t).val()
-    }
-    fn zero_rate(&self, t: f64) -> f64 {
-        self.0.zero_rate(t).val()
-    }
-    fn instantaneous_forward(&self, t: f64) -> f64 {
-        self.0.instantaneous_forward(t).val()
-    }
-}
-
-struct FrozenScalarDiscount<'a>(&'a dyn YieldTermStructure<f64>);
-
-impl<T: Real> YieldTermStructure<T> for FrozenScalarDiscount<'_> {
-    fn reference_date(&self) -> Date {
-        self.0.reference_date()
-    }
-    fn discount_factor(&self, t: f64) -> T {
-        T::from_f64(self.0.discount_factor(t))
-    }
-    fn zero_rate(&self, t: f64) -> T {
-        T::from_f64(self.0.zero_rate(t))
-    }
-    fn instantaneous_forward(&self, t: f64) -> T {
-        T::from_f64(self.0.instantaneous_forward(t))
-    }
-}
-
-fn checked_lu(
-    j: DMatrix<f64>,
-) -> Option<nalgebra::linalg::FullPivLU<f64, nalgebra::Dyn, nalgebra::Dyn>> {
-    if !j.iter().all(|x| x.is_finite()) {
-        return None;
-    }
-    let tol = f64::EPSILON * (j.nrows() as f64) * j.amax();
-    let lu = j.full_piv_lu();
-    lu.u()
-        .diagonal()
-        .iter()
-        .all(|p| p.abs() > tol)
-        .then_some(lu)
-}
+ql_curves::impl_single_curve_helper!(DatedCpiBondCurveHelper, |h| (
+    &h.curve_clock,
+    h.latest_payment,
+    h.quote.raw_value()
+));
 
 fn resolve_linker_pillar(
     bond: &DatedCpiBond,
@@ -562,44 +410,30 @@ impl<T: Real> DatedCpiLinkerQuote<T> {
         discount_clock: &DayCounter,
     ) -> Result<T, CpiBondHelperError> {
         TapeScope::rollback_on_err(|| {
-            let book = as_of.max(nominal_discount.reference_date());
-            if self.settlement < book {
+            if self.settlement < as_of.max(nominal_discount.reference_date()) {
                 return Err(CpiBondHelperError::InvalidTerms);
             }
-            let dates = CpiBondDates {
-                book,
-                settlement: self.settlement,
-                include_book_date_cash: false,
-            };
-            let v = self.bond.price(
+            let (projected, divisor) = project_quote(
+                &self.bond,
                 as_of,
+                self.settlement,
                 history,
-                nominal_discount,
-                discount_clock,
-                dates,
-                |d| Ok::<T, CpiBondHelperError>(cpi_curve.monthly_level(d)?),
+                Some(cpi_curve),
+                self.quote,
             )?;
-            let nom_q = v.nominal_quote.ok_or(DatedCpiBondError::NotTradable)?;
-            let imp = match self.quote {
-                CpiBondMarketQuote::Nominal(DatedBondPrice::Clean(_)) => nom_q.clean_per_100,
-                CpiBondMarketQuote::Nominal(DatedBondPrice::Dirty(_)) => nom_q.dirty_per_100,
-                CpiBondMarketQuote::Real(DatedBondPrice::Clean(_)) => {
-                    let ir = self
-                        .bond
-                        .index_ratio(self.settlement, as_of, history, |d| {
-                            Ok::<T, CpiBondHelperError>(cpi_curve.monthly_level(d)?)
-                        })?;
-                    nom_q.to_real(ir)?.clean_per_100
+            let discount = CashflowDiscount::new(nominal_discount, discount_clock, self.settlement)
+                .map_err(DatedCpiBondError::from)?;
+            let mut pv = T::zero();
+            for f in projected.cashflows() {
+                if f.amount.val() != 0. || f.amount.has_nonzero_derivative_lanes() {
+                    pv += f.amount
+                        * discount
+                            .at(f.payment_date)
+                            .map_err(DatedCpiBondError::from)?;
                 }
-                CpiBondMarketQuote::Real(DatedBondPrice::Dirty(_)) => {
-                    let ir = self
-                        .bond
-                        .index_ratio(self.settlement, as_of, history, |d| {
-                            Ok::<T, CpiBondHelperError>(cpi_curve.monthly_level(d)?)
-                        })?;
-                    nom_q.to_real(ir)?.dirty_per_100
-                }
-            };
+            }
+            let dirty = pv / self.bond.terms().face * 100.;
+            let imp = dirty / divisor - projected.accrued_per_100() / divisor;
             imp.all_lanes_finite()
                 .then_some(imp)
                 .ok_or(CpiBondHelperError::InvalidValue)
@@ -621,25 +455,8 @@ impl CalibratedLinkerCpiCurve {
         quotes: &[[f64; N]],
     ) -> Result<MonthlyZeroCurve<Dual<N>>, CpiBondHelperError> {
         let data = self.curve.rates();
-        let n = data.len() - 1;
-        if quotes.len() != n
-            || self.quote_sensitivity.shape() != (n, n)
-            || quotes.iter().flatten().any(|x| !x.is_finite())
-        {
-            return Err(CpiBondHelperError::InvalidTerms);
-        }
-        let pillar_rates: Vec<Dual<N>> = data[1..]
-            .iter()
-            .enumerate()
-            .map(|(row, &val)| Dual {
-                val,
-                d: std::array::from_fn(|k| {
-                    (0..n).fold(0.0, |acc, col| {
-                        self.quote_sensitivity[(row, col)].mul_add(quotes[col][k], acc)
-                    })
-                }),
-            })
-            .collect();
+        let pillar_rates = project_quote_seeds(&data[1..], &self.quote_sensitivity, quotes)
+            .ok_or(CpiBondHelperError::InvalidTerms)?;
         let base_rate = Dual {
             val: data[0],
             d: pillar_rates[0].d,
@@ -728,7 +545,7 @@ impl CalibratedLinkerCpiCurve {
                 Ok((DVector::from_vec(v), max_rel))
             };
 
-        let frozen_disc = FrozenScalarDiscount(nominal_discount);
+        let frozen_disc = FrozenDiscount(nominal_discount);
         let dual_helpers: Vec<DatedCpiLinkerQuote<Dual<1>>> = helpers
             .iter()
             .map(|h| DatedCpiLinkerQuote {
@@ -767,16 +584,19 @@ impl CalibratedLinkerCpiCurve {
                         .d[0];
                 }
             }
-            let lu = checked_lu(j).ok_or(CpiBondHelperError::InvalidTerms)?;
-            if rel_err <= conv_tol {
+            let lu = quote_lu(j).ok_or(CpiBondHelperError::InvalidTerms)?;
+            let finish = || {
                 let inv = lu.try_inverse().ok_or(CpiBondHelperError::InvalidTerms)?;
                 if inv.iter().any(|x| !x.is_finite()) {
                     return Err(CpiBondHelperError::InvalidTerms);
                 }
-                return Ok(Self {
+                Ok(Self {
                     curve: c,
                     quote_sensitivity: inv,
-                });
+                })
+            };
+            if rel_err <= conv_tol {
+                return finish();
             }
             let step = lu
                 .solve(&residual)
@@ -796,16 +616,7 @@ impl CalibratedLinkerCpiCurve {
             }
             match improved {
                 Some(next) => rates = next,
-                None if rel_err <= 1e-12 => {
-                    let inv = lu.try_inverse().ok_or(CpiBondHelperError::InvalidTerms)?;
-                    if inv.iter().any(|x| !x.is_finite()) {
-                        return Err(CpiBondHelperError::InvalidTerms);
-                    }
-                    return Ok(Self {
-                        curve: c,
-                        quote_sensitivity: inv,
-                    });
-                }
+                None if rel_err <= 1e-12 => return finish(),
                 None => return Err(CpiBondHelperError::NoConvergence),
             }
         }
@@ -839,67 +650,38 @@ pub fn bootstrap_cpi_curve_from_linkers<T: Real, D: YieldTermStructure<T> + ?Siz
                 latest: h.latest,
             })
             .collect();
-        let primal_disc = PrimalYieldAdapter(nominal_discount, std::marker::PhantomData);
-        let cal = CalibratedLinkerCpiCurve::fit_with_seasonality(
-            terms,
-            as_of,
-            history,
-            &primal_disc,
-            discount_clock,
-            &scalar_helpers,
-            seasonality,
-        )?;
+        let primal_disc = PrimalYieldCurve::new(nominal_discount);
+        let cal = TapeScope::probe(|| {
+            CalibratedLinkerCpiCurve::fit_with_seasonality(
+                terms,
+                as_of,
+                history,
+                &primal_disc,
+                discount_clock,
+                &scalar_helpers,
+                seasonality,
+            )
+        })?;
 
-        let primal_knots = &cal.curve.rates()[1..];
-        let n = primal_knots.len();
-        let mut solved: Vec<T> = primal_knots.iter().map(|&v| T::from_f64(v)).collect();
-        let passes = if T::needs_second_order() { 2 } else { 1 };
-        let build = |s: &[T]| -> Result<MonthlyZeroCurve<T>, CpiBondHelperError> {
-            Ok(MonthlyZeroCurve::new_with_seasonality(
-                cal.curve.terms().clone(),
-                cal.curve.dates().to_vec(),
-                std::iter::once(s[0]).chain(s.iter().copied()).collect(),
-                cal.curve.dated_seasonality().cloned(),
-            )?)
-        };
-
-        for _ in 0..passes {
-            let c = build(&solved)?;
-            let mut centered = Vec::with_capacity(n);
-            let mut active = T::needs_second_order();
-            for h in helpers {
-                let imp = h.implied_quote(&c, as_of, history, nominal_discount, discount_clock)?;
-                let diff = imp - h.quote.raw_value();
-                if !diff.all_lanes_finite() {
-                    return Err(CpiBondHelperError::InvalidValue);
-                }
-                let delta = diff - T::from_f64(diff.val());
-                active |= delta.has_nonzero_derivative_lanes();
-                centered.push(delta);
-            }
-            if !active {
-                return Ok(c);
-            }
-            for row in 0..n {
-                let mut step = T::zero();
-                for col in 0..n {
-                    step =
-                        centered[col].mul_add(T::from_f64(cal.quote_sensitivity[(row, col)]), step);
-                }
-                solved[row] -= step;
-            }
-        }
-
-        let out = build(&solved)?;
-        for h in helpers {
-            let q = h.quote.raw_value();
-            let imp = h.implied_quote(&out, as_of, history, nominal_discount, discount_clock)?;
-            let diff = imp - q;
-            let tol = 1e-11 * (1.0 + q.val().abs());
-            if !diff.all_lanes_finite() || diff.val().abs() > tol {
-                return Err(CpiBondHelperError::InvalidValue);
-            }
-        }
-        Ok(out)
+        lift_multivariate_ift_knots(
+            &cal.curve.rates()[1..],
+            &cal.quote_sensitivity,
+            || CpiBondHelperError::InvalidValue,
+            |s| {
+                Ok(MonthlyZeroCurve::new_with_seasonality(
+                    cal.curve.terms().clone(),
+                    cal.curve.dates().to_vec(),
+                    std::iter::once(s[0]).chain(s.iter().copied()).collect(),
+                    cal.curve.dated_seasonality().cloned(),
+                )?)
+            },
+            |curve, i| {
+                let h = &helpers[i];
+                let q = h.quote.raw_value();
+                let imp =
+                    h.implied_quote(curve, as_of, history, nominal_discount, discount_clock)?;
+                Ok((imp - q, 1e-11 * (1.0 + q.val().abs())))
+            },
+        )
     })
 }

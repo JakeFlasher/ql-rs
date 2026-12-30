@@ -1,7 +1,8 @@
 //! Choi's factor-conditioned Gaussian quadrature for European arithmetic baskets.
 //! Inputs are expiry forwards and their integrated log-return covariance.
+use ql_ad::{ScaledJetCoeff, sum_products};
 use ql_instruments::OptionType;
-use ql_math::{brent_solve, norm_cdf};
+use ql_math::{brent_solve, norm_cdf, scaled_math::log_ratio};
 use thiserror::Error;
 
 mod factors;
@@ -82,45 +83,10 @@ fn valid_covariance_pair(a: f64, b: f64, c: f64) -> bool {
     (a / (s * s)).mul_add(b / (t * t), -zz) >= z.mul_add(z, -zz)
 }
 
-// Phi(x+h)-Phi(x) at a small signed width. Keeping h separate matters when
-// x+h rounds to x. Outside the density expansion use the nearer CDF tail.
-fn normal_interval(x: f64, h: f64) -> f64 {
-    let mid = x + 0.5 * h;
-    if h.abs() * (1. + mid.abs()) < 1e-4 {
-        h * ql_math::norm_pdf(mid) * (1. + ((mid * h).powi(2) - h * h) / 24.)
-    } else if x > 0. && x + h > 0. {
-        norm_cdf(-x) - norm_cdf(-x - h)
-    } else {
-        norm_cdf(x + h) - norm_cdf(x)
-    }
-}
-
-fn log_ratio(f: f64, k: f64) -> f64 {
-    if (f - k).abs() < 0.5 * k {
-        ((f - k) / k).ln_1p()
-    } else {
-        f.ln() - k.ln()
-    }
-}
-
-// Forward Black price, with separate ATM-scale normal-CDF increments.
-fn vanilla(f: f64, k: f64, b: f64, cp: f64) -> f64 {
-    if b == 0. {
-        return (cp * (f - k)).max(0.);
-    }
-    let log_fk = log_ratio(f, k);
-    if b < 1e-5 && log_fk.abs() < 8. * b {
-        let d2 = log_fk / b - b * 0.5;
-        cp * ((f - k) * norm_cdf(cp * d2) + f * normal_interval(cp * d2, cp * b))
-    } else {
-        ql_vol::black76_undiscounted(f, k, b, 1., cp > 0.)
-    }
-}
-
 // Each x_i exp(m_i + v_i z - v_i²/2) increases with z when x_i v_i > 0.
 // Use unrounded exponential increments near the forward; outside this region
 // normalize log magnitudes before exponentiating to bracket far-tail roots.
-fn boundary(
+pub(super) fn boundary(
     x: &[f64],
     mult_log: &[f64],
     logs: &mut [f64],
@@ -221,24 +187,56 @@ pub fn try_price_choi_basket(
         }
     }
     let cp = if kind.is_call() { 1. } else { -1. };
-    let mut k = strike;
+    // A weight times its forward can be outside binary64 while the
+    // discounted price and every delta remain finite. Shift units by a common
+    // power of two only when a product or their sum needs the exponent range.
+    let w = ScaledJetCoeff::from_f64;
+    let (lo, hi) = weights
+        .iter()
+        .zip(forwards)
+        .filter(|(a, _)| **a != 0.)
+        .map(|(&a, &f)| (w(a) * f).exp2)
+        .chain((strike != 0.).then(|| w(strike).exp2))
+        .map(|e| (e, e))
+        .reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
+        .unwrap_or_default();
+    let de = w(discount).exp2;
+    let headroom = i64::from((n + 1).next_power_of_two().ilog2());
+    let min_shift = (hi + headroom - 1023).max(-1021 - de);
+    let max_shift = (lo + 1021).min(1023 - de);
+    let shift = if min_shift <= max_shift && (min_shift > 0 || max_shift < 0) {
+        (-de).clamp(min_shift, max_shift)
+    } else {
+        0
+    };
+    let unit = |v| w(v).scale_exp2(-shift);
+    let df = w(discount).scale_exp2(shift).to_f64();
+    let mut fixed = Vec::new();
     let mut active = Vec::new();
     let mut x = Vec::new();
     for (i, &w) in weights.iter().enumerate() {
         if w == 0. {
             continue;
         }
-        let a = checked(w * forwards[i])?;
-        if a == 0. {
-            return Err(ChoiError::NumericalFailure);
-        }
         if covariance[i][i] == 0. {
-            k = checked(k - a)?;
+            fixed.push((unit(-w), [forwards[i]]));
         } else {
+            let a = checked((unit(w) * forwards[i]).to_f64())?;
+            if a == 0. {
+                return Err(ChoiError::NumericalFailure);
+            }
             active.push(i);
             x.push(a);
         }
     }
+    // Sum signed cashflows and the strike in one expansion. Even a very
+    // small leg can set the entire residual after the large ones cancel.
+    let k = if fixed.is_empty() {
+        checked(unit(strike).to_f64())?
+    } else {
+        fixed.push((unit(strike), [1.]));
+        checked(sum_products(&fixed))?
+    };
     // Inactive stochastic legs don't enter the pricing projection, but cannot
     // make an indefinite market admissible. Test the full correlation when
     // there are unused risks; normalization avoids scale-dependent tolerances.
@@ -257,64 +255,113 @@ pub fn try_price_choi_basket(
         }
     }
     let mut deltas = vec![0.; n];
+    let full_gap = || {
+        let mut terms: Vec<_> = weights
+            .iter()
+            .zip(forwards)
+            .map(|(&a, &f)| (unit(a), [f]))
+            .collect();
+        terms.push((unit(-strike), [1.]));
+        sum_products(&terms)
+    };
+    let exchange = x.len() == 2 && k == 0. && x[0].is_sign_positive() != x[1].is_sign_positive();
+    if x.len() == 1 || exchange {
+        // Reduce both a signed option on one name and a zero-strike
+        // exchange to Black. Keep the unrounded weighted spread.
+        let pos = usize::from(exchange && x[0] < 0.);
+        let i = active[pos];
+        let sign = x[pos].signum();
+        let f = x[pos].abs();
+        let (strike, sd, drift) = if exchange {
+            let j = active[1 - pos];
+            let (a, b, c) = (covariance[i][i], covariance[j][j], covariance[i][j]);
+            let variance = (a - c) + (b - c);
+            if variance < 0. {
+                return Err(ChoiError::Factorization);
+            }
+            let sd = if variance.is_finite() {
+                variance.sqrt()
+            } else {
+                2. * (0.25 * a + 0.25 * b - 0.5 * c).sqrt()
+            };
+            (-x[1 - pos], sd, 0.5 * (a - b))
+        } else {
+            (sign * k, covariance[i][i].sqrt(), 0.5 * covariance[i][i])
+        };
+        let gap = full_gap();
+        let price = checked(ql_vol::black76_price_with_difference(
+            f,
+            strike,
+            sign * gap,
+            sd,
+            1.,
+            df,
+            cp * sign > 0.,
+        ))?;
+        let (fixed_arg, upper, lower) = if sd == 0. || strike <= 0. {
+            let d = if gap == 0. {
+                0.
+            } else {
+                f64::INFINITY.copysign(cp * gap)
+            };
+            (d, d, d)
+        } else {
+            let m = if gap.abs() <= 0.5 * strike {
+                (sign * gap / strike).ln_1p()
+            } else {
+                log_ratio(f, strike)
+            };
+            let side = cp * sign;
+            (
+                side * ((m - drift) / sd),
+                side * (m / sd + 0.5 * sd),
+                side * (m / sd - 0.5 * sd),
+            )
+        };
+        for (j, &weight) in weights.iter().enumerate() {
+            let d = if j == i {
+                upper
+            } else if covariance[j][j] == 0. {
+                fixed_arg
+            } else {
+                lower
+            };
+            let p = if d < -37. && d.is_finite() {
+                ql_math::scaled_math::scaled_normal_tail(ScaledJetCoeff::from_f64(-d)).0
+            } else {
+                ScaledJetCoeff::from_f64(norm_cdf(d))
+            };
+            deltas[j] = checked((p * (cp * weight) * discount).to_f64())?;
+        }
+        return Ok(ChoiBasketResult {
+            price,
+            forward_deltas: deltas,
+            integration_nodes: usize::from(sd > 0. && strike > 0.),
+            integration_orders: vec![],
+        });
+    }
     let mut orders = Vec::new();
     let mut nodes = 0;
     let mut value = 0.;
-    let mut call_prob = 0.;
-    let mut call_delta = vec![0.; x.len()];
+    let put = f64::from(!kind.is_call());
+    let mut exercise_delta = 0.;
+    let mut active_delta = vec![0.; x.len()];
     if active.is_empty() {
         value = (-cp * k).max(0.);
-        call_prob = if k < 0. {
+        exercise_delta = (if k < 0. {
             1.
         } else if k > 0. {
             0.
         } else {
             0.5
-        };
-    } else if x.len() == 2 && k == 0. && x[0].is_sign_positive() != x[1].is_sign_positive() {
-        // Margrabe exchange option (also defined at perfect positive correlation).
-        let pos = usize::from(x[0] < 0.);
-        let neg = 1 - pos;
-        let (a, b) = (x[pos], -x[neg]);
-        let (i, j) = (active[pos], active[neg]);
-        let c = covariance[i][j];
-        let variance = checked((covariance[i][i] - c) + (covariance[j][j] - c))?;
-        if variance < 0. {
-            return Err(ChoiError::Factorization);
-        }
-        let sd = variance.sqrt();
-        if sd == 0. {
-            call_prob = if a > b {
-                1.
-            } else if a < b {
-                0.
-            } else {
-                0.5
-            };
-            call_delta.fill(call_prob);
-        } else {
-            let log_fk = log_ratio(a, b);
-            call_prob = norm_cdf((log_fk - 0.5 * (covariance[i][i] - covariance[j][j])) / sd);
-            call_delta[pos] = norm_cdf(log_fk / sd + 0.5 * sd);
-            call_delta[neg] = norm_cdf(log_fk / sd - 0.5 * sd);
-        }
-        value = vanilla(a, b, sd, cp);
-        nodes = usize::from(sd > 0.);
+        }) - put;
     } else {
         let cov: Vec<Vec<f64>> = active
             .iter()
             .map(|&i| active.iter().map(|&j| covariance[i][j]).collect())
             .collect();
         let m = active.len();
-        let factors = if m == 1 {
-            factors::Factors {
-                first: vec![cov[0][0].sqrt().copysign(x[0])],
-                residual: vec![vec![]],
-                rules: vec![],
-            }
-        } else {
-            factors::factors(&x, &cov, cfg)?
-        };
+        let factors = factors::factors(&x, &cov, cfg)?;
         let v = &factors.first;
         if v.iter().zip(&x).any(|(&b, &a)| {
             !b.is_finite() || b == 0. || a.is_sign_positive() != b.is_sign_positive()
@@ -329,20 +376,11 @@ pub fn try_price_choi_basket(
             None
         };
         if let Some(in_money) = guaranteed {
-            call_prob = f64::from(in_money);
-            call_delta.fill(call_prob);
+            exercise_delta = f64::from(in_money) - put;
+            active_delta.fill(exercise_delta);
             if in_money == kind.is_call() {
-                value = cp * (x.iter().sum::<f64>() - k);
+                value = cp * full_gap();
             }
-        } else if m == 1 {
-            let b = v[0];
-            let f = x[0].abs();
-            let strike_abs = k.abs();
-            let d = log_ratio(f, strike_abs) / b - b * 0.5;
-            call_prob = norm_cdf(d);
-            call_delta[0] = norm_cdf(d + b);
-            value = vanilla(f, strike_abs, b.abs(), cp * x[0].signum());
-            nodes = 1;
         } else {
             orders = factors.rules.iter().map(Vec::len).collect();
             nodes = orders
@@ -361,20 +399,7 @@ pub fn try_price_choi_basket(
                 .iter()
                 .map(|row| -0.5 * row.iter().map(|b| b * b).sum::<f64>())
                 .collect();
-            // Sum the strike with the legs. A small final component is still
-            // material when the large legs span the strike exactly.
-            let mut sum = -k;
-            let mut lost = 0.;
-            for &a in &x {
-                let next = sum + a;
-                lost += if sum.abs() >= a.abs() {
-                    (sum - next) + a
-                } else {
-                    (a - next) + sum
-                };
-                sum = next;
-            }
-            let gap = sum + lost;
+            let gap = full_gap();
             let small_load = v.iter().all(|b| b.abs() < 1e-4);
             let mut mult_log = vec![0.; m];
             let mut mult = vec![0.; m];
@@ -405,44 +430,46 @@ pub fn try_price_choi_basket(
                 let centered =
                     gap.is_finite() && small_load && mult_log.iter().all(|x| x.abs() < 1e-4);
                 let d = -boundary(&x, &mult_log, &mut logs, v, k, gap, centered)?;
-                call_prob += wt * norm_cdf(d);
                 let n0 = norm_cdf(cp * d);
+                exercise_delta += cp * wt * n0;
                 let mut payoff = if centered { gap * n0 } else { -k * n0 };
                 for i in 0..m {
-                    let nd = norm_cdf(d + v[i]);
-                    call_delta[i] += wt * mult[i] * nd;
+                    let nd = norm_cdf(cp * (d + v[i]));
+                    active_delta[i] += cp * wt * mult[i] * nd;
                     let excess = mult_log[i].exp_m1();
                     mean_excess[i] += wt * excess;
                     if centered {
-                        payoff += x[i] * (excess * n0) + fx[i] * normal_interval(cp * d, cp * v[i]);
+                        payoff += x[i] * (excess * n0)
+                            + fx[i] * ql_math::normal_cdf_increment(cp * d, cp * v[i]);
                     } else {
-                        payoff += fx[i]
-                            * if kind.is_call() {
-                                nd
-                            } else {
-                                norm_cdf(-d - v[i])
-                            };
+                        payoff += fx[i] * nd;
                     }
                 }
                 value += cp * wt * payoff;
             }
-            if cfg.control_variate {
+            if cfg.control_variate || !kind.is_call() {
                 for i in 0..m {
-                    value -= x[i] * (call_delta[i] - f64::from(!kind.is_call())) * mean_excess[i];
+                    // Call delta minus one = Q[mult]−1 − Q[mult Φ(−d−v)].
+                    // Keep the genuine quadrature error from a coarse rule.
+                    if !factors::unit_mean(&factors.residual[i], &orders) {
+                        active_delta[i] += put * mean_excess[i];
+                        if cfg.control_variate {
+                            value -= x[i] * active_delta[i] * mean_excess[i];
+                        }
+                    }
                 }
             }
         }
     }
-    let put = f64::from(!kind.is_call());
     for i in 0..n {
         if covariance[i][i] == 0. {
-            deltas[i] = checked(discount * weights[i] * (call_prob - put))?;
+            deltas[i] = checked((w(weights[i]) * discount * exercise_delta).to_f64())?;
         }
     }
     for (j, &i) in active.iter().enumerate() {
-        deltas[i] = checked(discount * weights[i] * (call_delta[j] - put))?;
+        deltas[i] = checked((w(weights[i]) * discount * active_delta[j]).to_f64())?;
     }
-    let price = checked(discount * value)?;
+    let price = checked(df * value)?;
     if price < 0. {
         return Err(ChoiError::NumericalFailure);
     }

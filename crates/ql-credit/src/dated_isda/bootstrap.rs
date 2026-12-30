@@ -4,7 +4,7 @@ use super::{DatedCds, DatedCdsValue, IsdaDiscount, price_dated_isda_cds_flags};
 use crate::{CreditError, ProtectionSide, SurvivalProbabilityCurve};
 use nalgebra::DMatrix;
 use ql_ad::{Dual, Real};
-use ql_math::brent_solve;
+use ql_math::try_brent_solve;
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, Period, ScheduleBuilder,
     cds_maturity,
@@ -76,6 +76,7 @@ impl DatedCdsBenchmark {
         discount: &IsdaDiscount<T>,
         curve: &SurvivalProbabilityCurve<T>,
         recovery: f64,
+        notional: f64,
     ) -> Result<DatedCdsValue<T>, CreditError> {
         let (s, u) = self.terms();
         // QuantLib's upfront helper includes cash on evaluation, not a premium
@@ -83,7 +84,7 @@ impl DatedCdsBenchmark {
         price_dated_isda_cds_flags(
             &self.cds,
             ProtectionSide::Buyer,
-            1.,
+            notional,
             T::from_f64(s),
             T::from_f64(u),
             T::from_f64(recovery),
@@ -164,9 +165,44 @@ pub fn bootstrap_dated_cds(
         } else {
             curve.hazard_rates[i - 1].max(0.02)
         };
+        let target = b.market_quote();
+        // On a unit discount curve a coupon-free buyer pays LGD (1−S).
+        // The large-quote branch is identified by the much smaller survival.
+        let loss = 1. - recovery;
+        let use_survival = matches!(b.quote, DatedCdsQuote::Upfront { coupon: 0., .. })
+            && target > 0.5 * loss
+            && match discount {
+                IsdaDiscount::Flat(c) => c.rate == 0.,
+                IsdaDiscount::LogLinear(c) => c.discounts.iter().all(|&d| d == 1.),
+            };
+        // Restore the rounding error in 1 − R before resolving the last
+        // few ulps between the upfront and the infinite-hazard limit.
+        let gap = (loss - target) + ((1. - loss) - recovery);
+        if use_survival && gap <= 0. {
+            return Err(failed("CDS upfront reaches the infinite-hazard limit"));
+        }
+        let unit = if target.is_subnormal() {
+            super::TINY_CASH_SCALE
+        } else {
+            1.
+        };
         let mut residual = |h: f64| {
             curve.hazard_rates[i] = h;
-            Ok::<_, CreditError>(b.price(discount, &curve, recovery)?.npv)
+            let v = b.price(discount, &curve, recovery, unit)?;
+            // A rounded fair quote can have a nonzero signed cash residual.
+            // Compare in native units, especially at the zero-hazard boundary.
+            // Beyond a vanishing clean annuity the buyer PV still brackets par.
+            if matches!(b.quote, DatedCdsQuote::ParSpread(_)) && v.fair_spread.is_none() {
+                return Ok(v.npv);
+            }
+            let quote = b.implied(v)? - target;
+            if target.is_subnormal() && (h != 0. || quote != 0.) {
+                // A rounded subnormal quote can be constant on a large
+                // interval of hazards. Solve its scaled signed cash instead.
+                Ok(v.npv)
+            } else {
+                Ok(quote)
+            }
         };
         let f0 = residual(0.)?;
         let root = if f0 == 0. {
@@ -175,25 +211,55 @@ pub fn bootstrap_dated_cds(
             if f0 > 0. {
                 return Err(failed("CDS quote below nonnegative hazard branch"));
             }
-            let mut hi = guess;
-            let mut lo = 0.;
-            loop {
-                let fh = residual(hi)?;
-                if fh >= 0. {
-                    break;
+            if use_survival {
+                let t = super::days(eval, b.cds.maturity()) / 365.;
+                let start = if i == 0 {
+                    0.
+                } else {
+                    curve.pillar_times[i - 1]
+                };
+                let h = -(gap / loss).ln() - curve.integrated_hazard(0., start);
+                if t <= start || h <= 0. {
+                    return Err(failed("unidentified hazard pillar"));
                 }
-                lo = hi;
-                hi *= 2.;
-                if !hi.is_finite() {
-                    return Err(failed("CDS quote not bracketed"));
+                h / (t - start)
+            } else {
+                let mut hi = guess;
+                let mut lo = 0.;
+                loop {
+                    let fh = residual(hi)?;
+                    if fh >= 0. {
+                        break;
+                    }
+                    lo = hi;
+                    hi *= 2.;
+                    if !hi.is_finite() {
+                        return Err(failed("CDS quote not bracketed"));
+                    }
                 }
+                let tiny = target.is_subnormal();
+                let tolerance = if tiny { 2. * f64::from_bits(1) } else { 0. };
+                let budget = 300;
+                let mut h = try_brent_solve(&mut residual, lo, hi, tolerance, budget, |_| {
+                    failed("CDS hazard root did not converge")
+                })?;
+                if tiny && (h.is_subnormal() || h == 0.) {
+                    let mut best = residual(h)?.abs();
+                    for a in [h.next_down(), h.next_up()] {
+                        if a >= 0. {
+                            let amount = residual(a)?.abs();
+                            if amount < best {
+                                best = amount;
+                                h = a;
+                            }
+                        }
+                    }
+                }
+                h
             }
-            brent_solve(|h| residual(h).unwrap_or(f64::NAN), lo, hi, 0., 300)
-                .map_err(|_| failed("CDS hazard root did not converge"))?
         };
         curve.hazard_rates[i] = root;
-        let implied = b.implied(b.price(discount, &curve, recovery)?)?;
-        let target = b.market_quote();
+        let implied = b.implied(b.price(discount, &curve, recovery, 1.)?)?;
         if (implied - target).abs() > 1e-12 * (1.0 + target.abs()) {
             return Err(failed("CDS native quote did not reprice"));
         }
@@ -205,7 +271,7 @@ pub fn bootstrap_dated_cds(
         let stress = root.max(1.) / f64::EPSILON;
         if stress.is_finite() {
             curve.hazard_rates[i] = stress;
-            let later = b.price(discount, &curve, recovery);
+            let later = b.price(discount, &curve, recovery, 1.);
             curve.hazard_rates[i] = root;
             if let Ok(v) = later {
                 let cash_scale = v.protection.abs()
@@ -228,17 +294,23 @@ pub fn bootstrap_dated_cds(
             .map(|&h| Dual::<1>::from_value(h))
             .collect::<Vec<_>>(),
     );
-    let mut inverse = DMatrix::<f64>::zeros(n, n);
+    let interior = curve.hazard_rates.iter().all(|&h| h > 0.);
+    let mut inverse = interior.then(|| DMatrix::<f64>::zeros(n, n));
+    let mut row = vec![0.; n];
     for (i, b) in benchmarks.iter().enumerate() {
-        let mut row = Vec::with_capacity(i + 1);
-        for j in 0..=i {
+        // At a boundary still certify the local slope at every pillar.
+        let first = if interior { 0 } else { i };
+        for (j, slot) in row[..=i].iter_mut().enumerate().skip(first) {
             dual.hazard_rates[j].d[0] = 1.;
-            row.push(b.implied(b.price(&dual_discount, &dual, recovery)?)?.d[0]);
+            *slot = b.implied(b.price(&dual_discount, &dual, recovery, 1.)?)?.d[0];
             dual.hazard_rates[j].d[0] = 0.;
         }
         if row[i] <= 0. || !row[i].is_finite() {
             return Err(failed("unidentified hazard pillar"));
         }
+        let Some(inverse) = &mut inverse else {
+            continue;
+        };
         for j in 0..=i {
             let correction = (j..i).map(|k| row[k] * inverse[(k, j)]).sum::<f64>();
             let v = (f64::from(j == i) - correction) / row[i];
@@ -248,11 +320,10 @@ pub fn bootstrap_dated_cds(
             inverse[(i, j)] = v;
         }
     }
-    let interior = curve.hazard_rates.iter().all(|&h| h > 0.);
     Ok(DatedCdsCalibration {
         curve,
         pillar_dates: pillars,
         implied_quotes,
-        hazard_quote_jacobian: interior.then_some(inverse),
+        hazard_quote_jacobian: inverse,
     })
 }

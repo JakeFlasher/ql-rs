@@ -160,6 +160,24 @@ fn conditional_value_survives_tiny_delivery_and_deep_hazard_calibration() {
     );
 }
 #[test]
+fn one_year_zero_coupon_hazard_is_the_negative_log_of_clean_price() {
+    use ql_ad::Jet1;
+    let q = Jet1::<Dual2<1>>::variable(Dual2::variable(0.9, 0));
+    let quote = DatedFrpBenchmark {
+        bond: &zero(1., 100.),
+        delivery: origin(),
+        clean_per_100: q * 100.,
+        hazard_bracket: (0., 1.),
+    };
+    let h = bootstrap_dated_frp(&flat(Jet1::zero()), Jet1::zero(), &[quote])
+        .unwrap()
+        .hazard_rates[0];
+    near(h.dv.val, -1. / 0.9, 1e-14);
+    near(h.dv.d1[0], 1. / 0.9_f64.powi(2), 1e-14);
+    near(h.dv.d2[0][0], -2. / 0.9_f64.powi(3), 1e-13);
+}
+
+#[test]
 fn triangular_clean_price_ladder_reinserts_and_transports_mixed_risk() {
     type D = Dual2<2>;
     let bonds = [zero(1., 100.), zero(3., 103.)];
@@ -223,4 +241,68 @@ fn triangular_clean_price_ladder_reinserts_and_transports_mixed_risk() {
         .unwrap_err(),
         FrpBondError::Unidentified
     );
+}
+
+#[test]
+fn face_value_scaling_and_offsetting_rates_preserve_analytic_bond_cash_and_risk() {
+    type J = Dual2<1>;
+    let d = origin();
+    let z = J::from_value;
+    let price = |face, rate, h, recovery| {
+        let bond = DatedFixedBond::try_new(
+            d,
+            vec![],
+            vec![DatedPrincipal {
+                payment_date: d.add_days(365),
+                face_repaid: face,
+                amount: face,
+            }],
+        )
+        .unwrap();
+        let curve = SurvivalProbabilityCurve::new(d, vec![1.], vec![J::variable(h, 0)]);
+        price_dated_frp_bond(&bond, d, &flat(z(rate)), &curve, z(recovery)).unwrap()
+    };
+    // A one-year bullet pays F exp(-(r+h)), with first and second hazard
+    // derivatives equal to its negative and its value, in either display unit.
+    // With no funding and full recovery, the principal is paid either
+    // at default or maturity. Hazard cannot move the combined price.
+    for h in [1e-16, 0.02, 3., 50., 706., 800.] {
+        let v = price(1e300, 0., h, 1.);
+        assert_eq!(v.recovery_pv.d1[0], v.promised_pv.val);
+        assert_eq!(v.recovery_pv.d2[0][0], -v.promised_pv.val);
+        assert_eq!(v.dirty_per_100.d1[0], 0.);
+        assert_eq!(v.dirty_per_100.d2[0][0], 0.);
+    }
+    // At r = −h the small funding correction remains. Differentiate
+    // 100 × (1 − r × integral_0^1 exp(−(r+h)t) dt) at fixed r.
+    let v = price(100., -1e-200, 1e-200, 1.);
+    for value in [v.dirty_per_100, v.pv_at_reference] {
+        near(value.d1[0], -5e-199, 1e-213);
+        near(value.d2[0][0], 1e-198 / 3., 1e-213);
+    }
+    let v = price(1e300, 0., 800., 0.);
+    let expected = 3.667874584177687e-48;
+    near(v.promised_pv.val, expected, 2e-62);
+    near(v.promised_pv.d1[0], -expected, 2e-62);
+    near(v.promised_pv.d2[0][0], expected, 2e-62);
+    assert_eq!(v.dirty_per_100.val, 0.);
+
+    for (face, r, h) in [(1e-300, 0., 100.), (1e8, -700., 800.)] {
+        let v = price(face, r, h, 0.);
+        let expected = 100. * (-100f64).exp();
+        near(v.dirty_per_100.val, expected, 2e-56);
+        near(v.dirty_per_100.d1[0], -expected, 2e-56);
+        near(v.dirty_per_100.d2[0][0], expected, 2e-56);
+    }
+
+    // Immediate recovery integrates F R h exp(-(r+h)t) over [0,1].
+    let v = price(1e300, 0., 1e-200, 1e-200).recovery_pv;
+    near(v.val, 1e-100, 2e-115);
+    near(v.d1[0], 1e100, 2e85);
+    near(v.d2[0][0], -1e100, 2e85);
+    let v = price(100., -800., 800., 0.4).recovery_pv;
+    near(v.val, 32000., 1e-11);
+    near(v.d1[0], 40. * (1. - 400.), 1e-11);
+    near(v.d2[0][0], 40. * (800. / 3. - 1.), 1e-11);
+    near(price(100., 800., 800., 0.4).recovery_pv.val, 20., 1e-14);
 }

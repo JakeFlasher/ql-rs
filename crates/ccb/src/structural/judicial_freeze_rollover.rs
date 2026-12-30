@@ -258,9 +258,33 @@ pub(super) fn judicial_claims(s: &EbJudicialFreezeRolloverState) -> Result<u128,
     }
     Ok(total)
 }
-fn judicial_validate(s: &EbJudicialFreezeRolloverState, max: usize) -> Result<(), CbPricingError> {
+fn authorized_sale(order: &EbJudicialOrder) -> bool {
+    matches!(
+        order.kind,
+        EbJudicialOrderKind::SalePermittedWithControlledProceeds
+            | EbJudicialOrderKind::JudicialMark {
+                disposal_authorized: true
+            }
+    )
+}
+
+fn judicial_validate(
+    s: &EbJudicialFreezeRolloverState,
+    terms: &EbJudicialFreezeRolloverTerms,
+) -> Result<(), CbPricingError> {
     if s.slices.len() != s.pool.pool.lots.len()
-        || s.slices.len() > max
+        || s.slices.len() > terms.max_slices
+        || s.rolls > terms.max_rolls
+        || s.tranches.len() != terms.pool.pool.tranches.len() + s.refinancing_lenders.len()
+        || s.refinancing_lenders.iter().any(|(i, lender)| {
+            *i < terms.pool.pool.tranches.len()
+                || *i >= s.tranches.len()
+                || !s.lender_cash_fen.contains_key(lender)
+        })
+        || s.tranches
+            .iter()
+            .zip(&terms.pool.pool.tranches)
+            .any(|(t, old)| t.id != old.id)
         || s.pool.pool.active_units.len() != s.tranches.len()
         || s.pool.pool.liquidation_claims_minor_units.len() != s.tranches.len()
         || s.pool.exchange_prices_minor_units.len() != s.tranches.len()
@@ -271,10 +295,11 @@ fn judicial_validate(s: &EbJudicialFreezeRolloverState, max: usize) -> Result<()
     let mut ids = std::collections::BTreeSet::new();
     for (i, slice) in s.slices.iter().enumerate() {
         if slice.slice_id.is_empty()
+            || slice.lot_id.is_empty()
+            || s.pool.pool.lots[i].id != slice.slice_id
+            || s.pool.pool.lots[i].reserved_shares > s.pool.pool.lots[i].pledged_shares
             || !ids.insert(&slice.slice_id)
-            || slice.share_start < 0
-            || slice.share_end < slice.share_start
-            || (slice.share_end - slice.share_start) as u64 != s.pool.pool.lots[i].pledged_shares
+            || eb10_quantity(&eb10_property(slice))? != s.pool.pool.lots[i].pledged_shares
             || s.slices[..i].iter().any(|p| {
                 p.lot_id == slice.lot_id
                     && p.share_start < slice.share_end
@@ -302,6 +327,77 @@ fn judicial_validate(s: &EbJudicialFreezeRolloverState, max: usize) -> Result<()
             })
         {
             return Err(invalid("invalid/duplicate judicial order scope"));
+        }
+    }
+    inst_unique(
+        s.court_cash
+            .iter()
+            .map(|cash| cash.cash_id.as_str())
+            .chain(s.auction_receivables.iter().map(|a| a.auction_id.as_str())),
+    )?;
+    inst_unique(s.auction_receivables.iter().map(|a| a.slice_id.as_str()))?;
+    for a in &s.auction_receivables {
+        let i = s
+            .slices
+            .iter()
+            .position(|p| p.slice_id == a.slice_id)
+            .ok_or_else(|| invalid("auction lost property"))?;
+        let lot = &s.pool.pool.lots[i];
+        if a.quantity == 0
+            || a.quantity > lot.pledged_shares - lot.reserved_shares
+            || a.gross_fen == 0
+            || a.cost_fen > a.gross_fen
+            || a.court_release_date < a.settlement_date
+            || s.pool
+                .pool
+                .last_session
+                .is_some_and(|last| a.settlement_date <= last)
+            || a.controlling_order.as_ref().is_some_and(|o| {
+                o.order_id.is_empty()
+                    || o.creditor_id.is_empty()
+                    || o.slice_id != a.slice_id
+                    || o.share_range != (s.slices[i].share_start, s.slices[i].share_end)
+                    || !authorized_sale(o)
+            })
+        {
+            return Err(invalid("invalid auction receivable"));
+        }
+    }
+    for cash in &s.court_cash {
+        let mut live = false;
+        for o in s.orders.iter().filter(|o| o.order_id == cash.order_id) {
+            live = true;
+            if o.creditor_id != cash.creditor_id
+                || o.claim_cap_fen != cash.claim_cap_fen
+                || o.pledgee_priority_recognized != cash.pledgee_priority_recognized
+            {
+                return Err(invalid("controlled cash differs from its court order"));
+            }
+        }
+        let recovered = s.order_recoveries_fen.get(&cash.order_id);
+        // Older ledgers first recorded recoveries at release. A full
+        // disposal leaves a consumed slice as the receipt's reference.
+        let consumed = || {
+            cash.cash_id.rsplit_once(':').is_some_and(|(source, day)| {
+                day.parse::<i32>().is_ok_and(|d| {
+                    d <= cash.settlement_date.days()
+                        && s.pool
+                            .pool
+                            .last_session
+                            .is_some_and(|last| d <= last.days())
+                }) && s.slices.iter().any(|p| {
+                    p.share_start == p.share_end
+                        && (p.slice_id == source
+                            || source.strip_prefix("fruit:") == Some(&p.slice_id))
+                })
+            })
+        };
+        if cash.order_id.is_empty()
+            || cash.creditor_id.is_empty()
+            || recovered.is_some_and(|q| *q > cash.claim_cap_fen)
+            || (!live && recovered.is_none() && !consumed())
+        {
+            return Err(invalid("inconsistent controlled cash claim"));
         }
     }
     Ok(())
@@ -422,45 +518,35 @@ pub(super) fn judicial_split(
 fn judicial_promote(s: &mut EbJudicialFreezeRolloverState) -> Result<u64, CbPricingError> {
     let mut promoted = 0u64;
     for slice in &s.slices {
-        let active = s
+        // SPC 2021 opinions, arts. 3–4. A mark occupies the property
+        // until its release, just like an effective freeze in this profile.
+        let mut active = false;
+        let mut queue = BTreeMap::new();
+        for (i, o) in s
             .orders
             .iter()
-            .filter(|o| {
-                o.slice_id == slice.slice_id
-                    && matches!(
-                        o.kind,
-                        EbJudicialOrderKind::EffectiveFreeze
-                            | EbJudicialOrderKind::SalePermittedWithControlledProceeds
-                    )
-            })
-            .count();
-        if active > 1 {
-            return Err(invalid(
-                "multiple effective freezes on one property interval",
-            ));
-        }
-        if active == 0 {
-            let first = s
-                .orders
-                .iter()
-                .enumerate()
-                .filter_map(|(i, o)| {
-                    if o.slice_id != slice.slice_id {
-                        return None;
-                    }
-                    if let EbJudicialOrderKind::WaitingFreeze { queue_order } = o.kind {
-                        Some((queue_order, o.order_id.clone(), i))
-                    } else {
-                        None
-                    }
-                })
-                .min();
-            if let Some((_, _, i)) = first {
-                s.orders[i].kind = EbJudicialOrderKind::EffectiveFreeze;
-                promoted = promoted
-                    .checked_add((slice.share_end - slice.share_start) as u64)
-                    .ok_or_else(|| invalid("promotion overflow"))?;
+            .enumerate()
+            .filter(|(_, o)| o.slice_id == slice.slice_id)
+        {
+            if let EbJudicialOrderKind::WaitingFreeze { queue_order } = o.kind {
+                if queue.insert(queue_order, i).is_some() {
+                    return Err(CbPricingError::UnsupportedClause(
+                        "overlapping waiting freezes require distinct queue priority".into(),
+                    ));
+                }
+            } else if active {
+                return Err(invalid(
+                    "multiple effective freezes on one property interval",
+                ));
+            } else {
+                active = true;
             }
+        }
+        if !active && let Some((_, &i)) = queue.first_key_value() {
+            s.orders[i].kind = EbJudicialOrderKind::EffectiveFreeze;
+            promoted = promoted
+                .checked_add((slice.share_end - slice.share_start) as u64)
+                .ok_or_else(|| invalid("promotion overflow"))?;
         }
     }
     Ok(promoted)
@@ -489,6 +575,21 @@ fn judicial_settle_auctions(
         if a.quantity > s.pool.pool.lots[i].pledged_shares - s.pool.pool.lots[i].reserved_shares {
             return Err(invalid("auction overlaps protected property"));
         }
+        if s.orders.iter().any(|o| {
+            o.slice_id == a.slice_id
+                && !matches!(o.kind, EbJudicialOrderKind::WaitingFreeze { .. })
+                && a.controlling_order.as_ref().is_none_or(|frozen| {
+                    !authorized_sale(o)
+                        || frozen.order_id != o.order_id
+                        || frozen.creditor_id != o.creditor_id
+                        || frozen.claim_cap_fen != o.claim_cap_fen
+                        || frozen.pledgee_priority_recognized != o.pledgee_priority_recognized
+                })
+        }) {
+            return Err(invalid(
+                "auction authority conflicts with intervening restraint",
+            ));
+        }
         s.pool.pool.lots[i].pledged_shares -= a.quantity;
         s.slices[i].share_end -= a.quantity as i64;
         for o in &mut s.orders {
@@ -502,8 +603,14 @@ fn judicial_settle_auctions(
             .ok_or_else(|| invalid("auction shares overflow"))?;
         proceeds = eb_add(proceeds, a.gross_fen)?;
         costs = eb_add(costs, a.cost_fen)?;
-        let net = a.gross_fen - a.cost_fen;
+        let net = a
+            .gross_fen
+            .checked_sub(a.cost_fen)
+            .ok_or_else(|| invalid("auction costs exceed funded receipts"))?;
         if let Some(o) = a.controlling_order {
+            s.order_recoveries_fen
+                .entry(o.order_id.clone())
+                .or_default();
             s.court_cash.push(EbCourtControlledCash {
                 cash_id: a.auction_id,
                 order_id: o.order_id,
@@ -539,7 +646,8 @@ pub fn advance_eb_judicial_freeze_rollover_state(
     action: &EbJudicialFreezeRolloverAction,
     calendar: &crate::ChinaExchangeCalendar,
 ) -> Result<EbJudicialFreezeRolloverTransition, CbPricingError> {
-    judicial_validate(input, terms.max_slices)?;
+    judicial_validate(input, terms)?;
+    inst_unique(node.facility_offers.iter().map(|f| f.offer_id.as_str()))?;
     eb_game_terms(&judicial_terms(terms, input), &input.pool)?;
     let date = node.pool_node.session.date;
     eb_check_cure_edge(&input.pool.pool, date)?;
@@ -573,6 +681,14 @@ pub fn advance_eb_judicial_freeze_rollover_state(
         ));
     }
     let mut state = input.clone();
+    // Carry the order identity beyond the sale or expiry of the last
+    // affected share. Zero is registered cash with no recovery yet.
+    for receipt in &input.court_cash {
+        state
+            .order_recoveries_fen
+            .entry(receipt.order_id.clone())
+            .or_default();
+    }
     let scopes = state
         .slices
         .iter()
@@ -603,6 +719,9 @@ pub fn advance_eb_judicial_freeze_rollover_state(
     // It cannot revive an order removed by an already processed promotion.
     for e in &node.legal_events {
         if let EbJudicialLegalEvent::Renew { order_id, expiry } = e {
+            if matches!(expiry,EbJudicialExpiryRule::Through(d) if *d<date) {
+                return Err(invalid("renewal already expired"));
+            }
             let mut found = false;
             for o in &mut state.orders {
                 if o.order_id == *order_id {
@@ -622,7 +741,21 @@ pub fn advance_eb_judicial_freeze_rollover_state(
     for event in &node.legal_events {
         match event {
             EbJudicialLegalEvent::Issue(order) => {
-                if state.orders.iter().any(|o| o.order_id == order.order_id) {
+                if order.order_id.is_empty()
+                    || order.creditor_id.is_empty()
+                    || matches!(order.expiry,EbJudicialExpiryRule::Through(d) if d<date)
+                    || state.orders.iter().any(|o| o.order_id == order.order_id)
+                    || state
+                        .court_cash
+                        .iter()
+                        .any(|c| c.order_id == order.order_id)
+                    || state.order_recoveries_fen.contains_key(&order.order_id)
+                    || state.auction_receivables.iter().any(|a| {
+                        a.controlling_order
+                            .as_ref()
+                            .is_some_and(|o| o.order_id == order.order_id)
+                    })
+                {
                     return Err(invalid("duplicate issued judicial order identity"));
                 }
                 let lot_id = state
@@ -690,7 +823,7 @@ pub fn advance_eb_judicial_freeze_rollover_state(
                 order_id,
                 share_range,
             } => {
-                if share_range.0 >= share_range.1 {
+                if share_range.0 < 0 || share_range.0 >= share_range.1 {
                     return Err(invalid("empty judicial release scope"));
                 }
                 let scopes = state
@@ -727,6 +860,9 @@ pub fn advance_eb_judicial_freeze_rollover_state(
                 let mut found = false;
                 for o in &mut state.orders {
                     if o.order_id == *order_id {
+                        if matches!(o.kind, EbJudicialOrderKind::WaitingFreeze { .. }) {
+                            return Err(invalid("unpromoted freeze cannot authorize sale"));
+                        }
                         found = true;
                         o.kind = EbJudicialOrderKind::SalePermittedWithControlledProceeds;
                         o.pledgee_priority_recognized = *pledgee_priority_recognized;
@@ -758,48 +894,25 @@ pub fn advance_eb_judicial_freeze_rollover_state(
             || action.disposal_quantity > lot.pledged_shares - lot.reserved_shares
             || state.auction_receivables.iter().any(|a| a.slice_id == *id)
             || node.auction_settlement_date < date
+            || !calendar.is_business_day(node.auction_settlement_date)?
             || node.court_release_date < node.auction_settlement_date
         {
             return Err(invalid(
                 "disposal is restricted, reserved or has invalid settlement clocks",
             ));
         }
-        let controls = state
+        let controlling = state
             .orders
             .iter()
-            .filter(|o| o.slice_id == *id)
-            .collect::<Vec<_>>();
-        if controls.iter().any(|o| {
-            matches!(
-                o.kind,
-                EbJudicialOrderKind::EffectiveFreeze
-                    | EbJudicialOrderKind::JudicialMark {
-                        disposal_authorized: false
-                    }
-            )
-        }) {
+            .find(|o| {
+                o.slice_id == *id && !matches!(o.kind, EbJudicialOrderKind::WaitingFreeze { .. })
+            })
+            .cloned();
+        if controlling.as_ref().is_some_and(|o| !authorized_sale(o)) {
             return Err(invalid(
                 "court has not authorized disposal of this interval",
             ));
         }
-        let authorized = controls
-            .iter()
-            .filter(|o| {
-                matches!(
-                    o.kind,
-                    EbJudicialOrderKind::SalePermittedWithControlledProceeds
-                        | EbJudicialOrderKind::JudicialMark {
-                            disposal_authorized: true
-                        }
-                )
-            })
-            .collect::<Vec<_>>();
-        if authorized.len() > 1 || (!controls.is_empty() && authorized.is_empty()) {
-            return Err(invalid(
-                "disposal requires one resolved controlling-proceeds instruction",
-            ));
-        }
-        let controlling = authorized.first().map(|o| (**o).clone());
         let mut bids = node.auction_bids.clone();
         bids.sort_by(|a, b| {
             b.price_fen
@@ -864,32 +977,6 @@ pub fn advance_eb_judicial_freeze_rollover_state(
                 .get(i)
                 .cloned()
                 .ok_or_else(|| invalid("controlled cash row disappeared"))?;
-            let order = state
-                .orders
-                .iter()
-                .find(|order| order.order_id == cash.order_id)
-                .ok_or_else(|| invalid("controlled cash lacks a live court order"))?;
-            if order.creditor_id != cash.creditor_id
-                || order.share_range.0 >= order.share_range.1
-                || !eb10_subtract(
-                    &[EbPropertyIntervalV10 {
-                        lot_id: order.slice_id.clone(),
-                        start: order.share_range.0,
-                        end: order.share_range.1,
-                    }],
-                    &state
-                        .slices
-                        .iter()
-                        .filter(|slice| slice.lot_id == order.slice_id)
-                        .map(eb10_property)
-                        .collect::<Vec<_>>(),
-                )
-                .is_empty()
-            {
-                return Err(invalid(
-                    "controlled cash order/scope/claim binding is invalid",
-                ));
-            }
             if cash.cash_id.starts_with("fruit:")
                 && state.orders.iter().any(|o| {
                     o.freezes_fruits
@@ -1193,6 +1280,10 @@ pub fn advance_eb_judicial_freeze_rollover_state(
                     )
                 })
             {
+                state
+                    .order_recoveries_fen
+                    .entry(o.order_id.clone())
+                    .or_default();
                 state.court_cash.push(EbCourtControlledCash {
                     cash_id: format!("fruit:{}:{}", slice.slice_id, date.days()),
                     order_id: o.order_id.clone(),
@@ -1336,7 +1427,7 @@ pub fn advance_eb_judicial_freeze_rollover_state(
     if cash_residual != 0 || share_residual != 0 || debt_residual != 0 {
         return Err(invalid("judicial cash/title/debt conservation failure"));
     }
-    judicial_validate(&state, terms.max_slices)?;
+    judicial_validate(&state, terms)?;
     Ok(EbJudicialFreezeRolloverTransition {
         state,
         pool_transition: transition,
@@ -1405,6 +1496,11 @@ pub fn solve_eb_judicial_freeze_disposal_and_rollover_game(
     {
         return Err(invalid("invalid judicial game shape/market anchor"));
     }
+    judicial_validate(&config.initial, &config.terms)?;
+    eb_game_terms(
+        &judicial_terms(&config.terms, &config.initial),
+        &config.initial.pool,
+    )?;
     // Reuse the existing contract/tranche/calendar and joint-law admission checks.
     let base_nodes = nodes
         .iter()
@@ -1629,6 +1725,9 @@ pub fn solve_eb_judicial_freeze_disposal_and_rollover_game(
             }
             finite(&[v.sponsor])?;
             finite(&v.holders)?;
+            if v.lenders.values().any(|x| !x.is_finite()) {
+                return Err(CbPricingError::NonFiniteResult);
+            }
             Ok(v)
         }
         fn value(

@@ -2285,3 +2285,698 @@ fn digital_expiry_uses_actual_width_of_rounded_strike_pair() {
         assert_eq!(v.npv, 1.0);
     }
 }
+
+#[test]
+fn dated_digital_requires_past_observations_and_filters_future_prints() {
+    let today = d(2026, 1, 7);
+    let start = today.add_days(2);
+    let end = start.add_days(180);
+    let paid = end.add_days(2);
+    let clock = DayCounter::Act360IncludeLast;
+    let curve = FlatForwardCurve::new(today, 0.03);
+    let engine = RateDigitalCallSpreadEngine::new(
+        RateDigitalSmileModel::Normal,
+        RateDigitalSmile::Flat { vol: 0.02 },
+        1e-4,
+    )
+    .unwrap();
+    let run = |fixing, history, as_of| {
+        let opt = DatedRateDigitalOption::ibor_digital(
+            RateDigitalKind::CashOrNothingCall,
+            0.04,
+            100.,
+            true,
+            fixing,
+            start,
+            end,
+            paid,
+            0.5,
+            history,
+        )
+        .unwrap();
+        engine.price(&opt, as_of, &curve, &curve, &clock)
+    };
+    let past = today.add_days(-1);
+    let future = today.add_days(1);
+    assert!(matches!(
+        run(past, None, today),
+        Err(KnockOutAndDigitalError::InvalidDates(_))
+    ));
+    assert_eq!(run(past, None, paid).unwrap().npv, 0.);
+    for date in [past, today] {
+        let v = run(date, Some(0.041), today).unwrap();
+        let df = curve.discount_factor(clock.year_fraction(today, paid, None, None));
+        assert_close(v.npv, 100. * df, 1e-13, "fixed digital");
+        assert_eq!(v.vanilla_vega, 0.);
+    }
+    assert_eq!(run(today, None, today).unwrap().npv, 0.);
+    assert_eq!(
+        run(future, Some(0.08), today).unwrap(),
+        run(future, None, today).unwrap()
+    );
+    let swaption = DatedRateDigitalOption::swaption_digital(
+        RateDigitalKind::CashOrNothingCall,
+        0.04,
+        100.,
+        true,
+        past,
+        paid,
+        start,
+        d(2028, 1, 9),
+        Period::Years(1),
+        Period::Months(6),
+        &clock,
+        &clock,
+        &BitsetCalendar::null_calendar(),
+        BusinessDayConvention::Unadjusted,
+        RateDigitalSwaptionSettlement::CashLumpSum,
+    )
+    .unwrap();
+    assert!(matches!(
+        engine.price(&swaption, today, &curve, &curve, &clock),
+        Err(KnockOutAndDigitalError::InvalidDates(_))
+    ));
+    assert_eq!(
+        engine
+            .price(&swaption, paid, &curve, &curve, &clock)
+            .unwrap()
+            .npv,
+        0.
+    );
+}
+
+#[test]
+fn knockout_swap_observes_only_known_fixings_on_outstanding_coupons() {
+    let today = d(2026, 1, 7);
+    let end = d(2026, 7, 7);
+    let curve = FlatForwardCurve::new(today, 0.03);
+    let clock = DayCounter::Act360IncludeLast;
+    let lgm = IrLgm1fParametrization::from_hull_white_constant(0.03, 0.011).unwrap();
+    let cfg = KnockOutSwapGridConfig::default();
+    let run = |start, history, as_of| {
+        let mut swap = make_ko_swap(SwapType::Payer, start, end, 0., vec![]);
+        swap.float_coupons[0].historical_fixing = history;
+        swap.price_lgm1f(as_of, &lgm, &curve, &curve, &clock, &cfg)
+    };
+    let past = today.add_days(-1);
+    let future = today.add_days(1);
+    assert!(matches!(
+        run(past, None, today),
+        Err(KnockOutAndDigitalError::InvalidDates(_))
+    ));
+    assert_eq!(run(past, None, end).unwrap().npv, 0.);
+    let df = curve.discount_factor(clock.year_fraction(today, end, None, None));
+    let tau = DayCounter::Act365Fixed.year_fraction(today, end, None, None);
+    assert_close(
+        run(today, Some(0.05), today).unwrap().npv,
+        0.05 * tau * df,
+        1e-14,
+        "known coupon",
+    );
+    assert_close(
+        run(today, None, today).unwrap().npv,
+        1. - df,
+        1e-14,
+        "forecast today",
+    );
+    assert_eq!(
+        run(future, Some(0.08), today).unwrap(),
+        run(future, None, today).unwrap()
+    );
+}
+
+#[test]
+fn signed_sub_ulp_fixings_drive_digital_and_knockout_decisions() {
+    let today = d(2025, 1, 2);
+    let dc = DayCounter::Act365Fixed;
+    let lgm = IrLgm1fParametrization::from_hull_white_constant(0.03, 0.).unwrap();
+    let engine = RateDigitalCallSpreadEngine::new(
+        RateDigitalSmileModel::Normal,
+        RateDigitalSmile::Flat { vol: 0. },
+        1e-4,
+    )
+    .unwrap();
+    for r in [-1e-20, 1e-20] {
+        let c = FlatForwardCurve::new(today, r);
+        let kind = if r > 0. {
+            RateDigitalKind::CashOrNothingCall
+        } else {
+            RateDigitalKind::CashOrNothingPut
+        };
+        for start in [today, today.add_days(365)] {
+            let end = start.add_days(365);
+            let option = DatedRateDigitalOption::ibor_digital(
+                kind, 0., 1., true, start, start, end, end, 1., None,
+            )
+            .unwrap();
+            let price = engine.price(&option, today, &c, &c, &dc).unwrap();
+            assert!((price.forward_rate / r - 1.).abs() < 1e-14);
+            assert_eq!(price.npv, 1.);
+            let swaption = DatedRateDigitalOption::swaption_digital(
+                kind,
+                0.,
+                1.,
+                true,
+                start,
+                end,
+                start,
+                end,
+                Period::Years(1),
+                Period::Years(1),
+                &dc,
+                &dc,
+                &BitsetCalendar::null_calendar(),
+                BusinessDayConvention::Unadjusted,
+                RateDigitalSwaptionSettlement::CashLumpSum,
+            )
+            .unwrap();
+            assert_eq!(engine.price(&swaption, today, &c, &c, &dc).unwrap().npv, 1.);
+            let knock = KnockOutSwapBarrierSpec {
+                observation_date: start,
+                barrier: 0.5 * r,
+                direction: if r > 0. {
+                    KnockOutDirection::UpAndOut
+                } else {
+                    KnockOutDirection::DownAndOut
+                },
+                observable: KnockOutSwapObservable::IborFixing {
+                    fixing_start: start,
+                    fixing_end: end,
+                    index_accrual_fraction: 1.,
+                },
+                rebate: None,
+            };
+            let swap = make_ko_swap(SwapType::Payer, start, end, 0., vec![knock]);
+            let p = swap
+                .price_lgm1f(today, &lgm, &c, &c, &dc, &KnockOutSwapGridConfig::default())
+                .unwrap();
+            assert!((p.vanilla_swap_npv / r - 1.).abs() < 1e-14);
+            assert_eq!((p.npv, p.survival_probability), (0., 0.));
+        }
+    }
+}
+
+#[test]
+fn shifted_sabr_digital_keeps_the_unshifted_strike_gap() {
+    let engine = RateDigitalCallSpreadEngine::new(
+        RateDigitalSmileModel::ShiftedLognormal { shift: 1e16 },
+        RateDigitalSmile::ShiftedSabr {
+            alpha: 1e-16,
+            beta: 1.,
+            rho: 0.,
+            nu: 0.5,
+        },
+        1e-4,
+    )
+    .unwrap();
+    // At rho=0 and beta=1, sigma = alpha (1+nu² T/12) z/asinh(z).
+    let z = 0.5_f64;
+    let chi = z.asinh();
+    let scale = 1e-16 * (1. + 0.25 / 12.);
+    let (vol, slope) = engine.smile_vol_and_skew(1., 0., 1.).unwrap();
+    assert!((vol / (scale * z / chi) - 1.).abs() < 3e-15, "{vol:e}");
+    let expected = -0.5 * scale * (chi - z / (1. + z * z).sqrt()) / (chi * chi);
+    assert!((slope / expected - 1.).abs() < 2e-14, "{slope:e}");
+}
+
+#[test]
+fn digital_preserves_tiny_skew_cash_and_large_tail_payments() {
+    let kind = RateDigitalKind::CashOrNothingCall;
+    for (model, f, k) in [
+        (RateDigitalSmileModel::Normal, 0., 40.),
+        (
+            RateDigitalSmileModel::ShiftedLognormal { shift: 0. },
+            1.,
+            39.5_f64.exp(),
+        ),
+    ] {
+        let engine =
+            RateDigitalCallSpreadEngine::new(model, RateDigitalSmile::Flat { vol: 1. }, 1e-4)
+                .unwrap();
+        let pv = engine
+            .price_from_forward(kind, f, k, 1., 1e300, 1., true)
+            .unwrap();
+        // 10^300 Phi(-40), evaluated with a 75 digit complementary error function.
+        assert!((pv.npv / 3.65589354091503e-50 - 1.).abs() < 2e-12, "{pv:?}");
+    }
+    let engine = RateDigitalCallSpreadEngine::new(
+        RateDigitalSmileModel::Normal,
+        RateDigitalSmile::LinearSkew {
+            atm_vol: 0.01,
+            anchor_strike: -0.01,
+            skew: 1e-20,
+        },
+        1e-4,
+    )
+    .unwrap();
+    let v = engine
+        .price_from_forward(kind, -0.01, -0.01, 1., 1., 1., true)
+        .unwrap();
+    assert!((v.skew_adjustment_npv / (-1e-20 / std::f64::consts::TAU.sqrt()) - 1.).abs() < 1e-14);
+}
+
+#[test]
+fn digital_rechecks_public_swaption_term_lengths_and_engine_parameters() {
+    let today = d(2025, 1, 2);
+    let dc = DayCounter::Act365Fixed;
+    let c = FlatForwardCurve::new(today, 0.02);
+    let start = today.add_days(365);
+    let mut option = DatedRateDigitalOption::swaption_digital(
+        RateDigitalKind::CashOrNothingCall,
+        0.,
+        1.,
+        true,
+        start,
+        start,
+        start,
+        start.add_days(730),
+        Period::Years(1),
+        Period::Years(1),
+        &dc,
+        &dc,
+        &BitsetCalendar::null_calendar(),
+        BusinessDayConvention::Unadjusted,
+        RateDigitalSwaptionSettlement::CashLumpSum,
+    )
+    .unwrap();
+    let mut engine = RateDigitalCallSpreadEngine::new(
+        RateDigitalSmileModel::Normal,
+        RateDigitalSmile::Flat { vol: 0.01 },
+        1e-4,
+    )
+    .unwrap();
+    if let ql_rates::RateDigitalUnderlying::Swaption {
+        fixed_accrual_fractions,
+        ..
+    } = &mut option.underlying
+    {
+        fixed_accrual_fractions.pop();
+    }
+    assert!(engine.price(&option, today, &c, &c, &dc).is_err());
+    engine.smile = RateDigitalSmile::NormalSabr {
+        alpha: 0.01,
+        beta: 0.,
+        rho: 1.,
+        nu: 0.2,
+    };
+    assert!(engine.smile_vol_and_skew(-0.02, -0.02, 1.).is_err());
+}
+
+#[test]
+fn normal_sabr_digital_preserves_mixed_risk_and_gamma() {
+    fn price<T: Real>(forward: T, strike: T) -> T {
+        let c = T::from_f64;
+        RateDigitalCallSpreadEngine::new(
+            RateDigitalSmileModel::Normal,
+            RateDigitalSmile::NormalSabr {
+                alpha: c(0.042),
+                beta: c(0.5),
+                rho: c(-0.25),
+                nu: c(0.40),
+            },
+            1e-4,
+        )
+        .unwrap()
+        .price_from_forward(
+            RateDigitalKind::CashOrNothingPut,
+            forward,
+            strike,
+            2.,
+            c(100.),
+            c(0.94),
+            true,
+        )
+        .unwrap()
+        .npv
+    }
+    let f = 0.036;
+    for k in [0.032, 0.036] {
+        let out = price(Dual2::<2>::variable(f, 0), Dual2::variable(k, 1));
+        let h = 2e-6;
+        let y = price(f, k);
+        let d1 = (price(f + h, k) - price(f - h, k)) / (2. * h);
+        let dff = (price(f + h, k) + price(f - h, k) - 2. * y) / (h * h);
+        let dfk =
+            (price(f + h, k + h) + price(f - h, k - h) - price(f + h, k - h) - price(f - h, k + h))
+                / (4. * h * h);
+        let guard = TapeScope::guard_with_hessian();
+        let x = TapeScope::with_active(|t| [t.input(f), t.input(k)]);
+        let p = price(x[0], x[1]);
+        let tape = guard.stop().unwrap();
+        let (_, g, hh) = tape.value_grad_and_hessian(&p, &x);
+        for (ad, oracle, tolerance) in [
+            (out.d1[0], d1, 2e-4),
+            (out.d2[0][0], dff, 0.1),
+            (out.d2[0][1], dfk, 0.1),
+            (g[0], d1, 2e-4),
+            (hh[0][0], dff, 0.1),
+            (hh[0][1], dfk, 0.1),
+        ] {
+            assert_close(ad, oracle, tolerance, "normal SABR digital");
+        }
+    }
+}
+
+#[test]
+fn tight_digital_price_spreads_keep_the_intrinsic_slope_on_both_sides() {
+    use RateDigitalKind::{CashOrNothingCall, CashOrNothingPut};
+    let engine = RateDigitalCallSpreadEngine::new(
+        RateDigitalSmileModel::Normal,
+        RateDigitalSmile::Flat { vol: 1e-6 },
+        1e-20,
+    )
+    .unwrap();
+    for (f, kind) in [(0.03, CashOrNothingCall), (-0.03, CashOrNothingPut)] {
+        let v = engine
+            .price_via_call_spread_from_forward(kind, f, 0., 1., 0.125, 1., true, 1e-20)
+            .unwrap();
+        assert_eq!(v.npv, 0.125);
+    }
+}
+
+#[test]
+fn passive_zero_gearing_in_a_knockout_swap_needs_no_past_ibor_print() {
+    let start = d(2025, 1, 2);
+    let end = d(2025, 7, 2);
+    let at = d(2025, 2, 2);
+    let f = FlatForwardCurve::new(at, 0.);
+    let dc = DayCounter::Act365Fixed;
+    let mut swap = make_ko_swap(SwapType::Payer, start, end, 0.01, vec![]);
+    let model = IrLgm1fParametrization::from_hull_white_constant(0.03, 0.01).unwrap();
+    swap.float_coupons[0].gearing = 0.;
+    swap.float_coupons[0].spread = 0.03;
+    let v = swap
+        .price_lgm1f(at, &model, &f, &f, &dc, &Default::default())
+        .unwrap();
+    assert_close(v.npv, 0.02 * 181. / 365., 1e-16, "fixed spread only");
+}
+
+#[test]
+fn tight_digital_price_spreads_keep_smile_risk_when_endpoint_prices_round_together() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let f = J::variable(0., 0);
+    for model in [
+        RateDigitalSmileModel::Normal,
+        RateDigitalSmileModel::ShiftedLognormal { shift: J::one() },
+    ] {
+        let engine = RateDigitalCallSpreadEngine::new(
+            model,
+            RateDigitalSmile::LinearSkew {
+                atm_vol: c(0.01),
+                anchor_strike: J::zero(),
+                skew: c(0.2),
+            },
+            1e-20,
+        )
+        .unwrap();
+        for kind in [
+            RateDigitalKind::CashOrNothingCall,
+            RateDigitalKind::CashOrNothingPut,
+        ] {
+            let direct = engine
+                .price_from_forward(kind, f, J::zero(), 1., J::one(), J::one(), true)
+                .unwrap()
+                .npv;
+            let spread = engine
+                .price_via_call_spread_from_forward(
+                    kind,
+                    f,
+                    J::zero(),
+                    1.,
+                    J::one(),
+                    J::one(),
+                    true,
+                    1e-20,
+                )
+                .unwrap()
+                .npv;
+            assert_close(spread.val, direct.val, 1e-15, "cash");
+            assert_close(spread.d1[0], direct.d1[0], 1e-13, "delta");
+            assert_close(spread.d2[0][0], direct.d2[0][0], 2e-12, "gamma");
+        }
+    }
+}
+
+#[test]
+fn quadratic_digital_uses_the_midpoint_of_the_rounded_strikes() {
+    let k = 1.;
+    let eps = 1.5e-16;
+    let convexity = 1e14;
+    let engine = RateDigitalCallSpreadEngine::new(
+        RateDigitalSmileModel::Normal,
+        RateDigitalSmile::QuadraticSmile {
+            atm_vol: 0.01,
+            anchor_strike: k,
+            skew: 0.2,
+            convexity,
+        },
+        eps,
+    )
+    .unwrap();
+    let price = engine
+        .price_via_call_spread_from_forward(
+            RateDigitalKind::CashOrNothingCall,
+            k,
+            k,
+            1.,
+            1.,
+            1.,
+            true,
+            eps,
+        )
+        .unwrap()
+        .npv;
+    // At 1, the next float is twice as far as the preceding float.
+    // The mean strike is 1 + 2^-54. The ATM digital also shifts by that offset.
+    let offset = 2_f64.powi(-54);
+    let skew = 0.2 + convexity * offset;
+    assert_close(
+        price,
+        0.5 - (skew + offset / 0.01) * 0_f64.norm_pdf(),
+        2e-15,
+        "rounded midpoint",
+    );
+}
+
+#[test]
+fn remote_digitals_include_the_cash_scale_in_every_vanilla_component() {
+    use RateDigitalKind::*;
+    let normal = RateDigitalCallSpreadEngine::new(
+        RateDigitalSmileModel::Normal,
+        RateDigitalSmile::Flat { vol: 1. },
+        1e-4,
+    )
+    .unwrap();
+    // Gaussian tail and first moment at the actual f64 endpoints, evaluated
+    // with an 85-digit Mills expansion. The two gaps give distinct prices.
+    for (eps, expected) in [
+        (1e-4, 3.655_903_296_057_825e-150),
+        (2e-3, 3.659_796_841_422_423e-150),
+    ] {
+        for (kind, k) in [
+            (CashOrNothingCall, 40.),
+            (CashOrNothingPut, -40.),
+            (AssetOrNothingCall, 40.),
+            (AssetOrNothingPut, -40.),
+        ] {
+            let value = normal
+                .price_via_call_spread_from_forward(kind, 0., k, 1., 1e200, 1., true, eps)
+                .unwrap()
+                .npv;
+            let expected = if kind.is_asset_or_nothing() {
+                k * expected + k.signum() * 9.128_344_722_912_972e-152
+            } else {
+                expected
+            };
+            assert_close(value / expected, 1., 3e-12, "paid spread");
+        }
+    }
+
+    let shifted = RateDigitalCallSpreadEngine::new(
+        RateDigitalSmileModel::ShiftedLognormal { shift: 1. },
+        RateDigitalSmile::Flat { vol: 1e-6 },
+        1e-4,
+    )
+    .unwrap();
+    // 1e200 times the difference of the two displaced Gaussian tails.
+    for (kind, k, expected) in [
+        (AssetOrNothingCall, 4e-5, 1.510_850_376_415_421e-154),
+        (AssetOrNothingPut, -4e-5, -1.417_185_206_499_624e-154),
+    ] {
+        let value = shifted
+            .price_from_forward(kind, 0., k, 1., 1e200, 1., true)
+            .unwrap()
+            .npv;
+        assert_close(value / expected, 1., 1e-12, "paid shifted asset");
+    }
+}
+
+mod knockout_limits {
+    use super::*;
+    type J = Dual2<1>;
+
+    fn one_period<T: Real>(spread: T, gearing: T, notional: T) -> DatedKnockOutSwap<T> {
+        let start = d(2025, 1, 2).add_days(365);
+        let dc = DayCounter::Act365Fixed;
+        let mut swap = DatedKnockOutSwap::vanilla(
+            SwapType::Payer,
+            notional,
+            start,
+            start.add_days(365),
+            spread,
+            Period::Years(1),
+            Period::Years(1),
+            &dc,
+            &dc,
+            &BitsetCalendar::null_calendar(),
+            BusinessDayConvention::Unadjusted,
+            spread,
+            0,
+            vec![],
+        )
+        .unwrap();
+        swap.float_coupons[0].gearing = gearing;
+        swap
+    }
+
+    fn observe<T: Real>(barrier: T, ibor: bool, up: bool) -> KnockOutSwapBarrierSpec<T> {
+        let start = d(2025, 1, 2).add_days(365);
+        KnockOutSwapBarrierSpec {
+            observation_date: start,
+            barrier,
+            direction: if up {
+                KnockOutDirection::UpAndOut
+            } else {
+                KnockOutDirection::DownAndOut
+            },
+            observable: if ibor {
+                KnockOutSwapObservable::IborFixing {
+                    fixing_start: start,
+                    fixing_end: start.add_days(365),
+                    index_accrual_fraction: 1.,
+                }
+            } else {
+                KnockOutSwapObservable::RemainingSwapRate
+            },
+            rebate: None,
+        }
+    }
+
+    fn price<T: Real>(
+        swap: &DatedKnockOutSwap<T>,
+        k: T,
+        sigma: T,
+        r: T,
+    ) -> ql_rates::KnockOutSwapValuation<T> {
+        let today = d(2025, 1, 2);
+        let m = IrLgm1fParametrization::from_hull_white_constant(k, sigma).unwrap();
+        let f = FlatForwardCurve::new(today, r);
+        let disc = FlatForwardCurve::new(today, T::zero());
+        let cfg = KnockOutSwapGridConfig {
+            sx: 9.,
+            nx: 20,
+            sy: 8.,
+            gl_order: 32,
+        };
+        swap.price_lgm1f(today, &m, &disc, &f, &DayCounter::Act365Fixed, &cfg)
+            .unwrap()
+    }
+
+    #[test]
+    fn small_positive_width_retains_the_normal_cut_and_its_risk() {
+        for sigma in [0.01, 1e-14, 1e-16, 1e-200] {
+            for ibor in [true, false] {
+                let mut swap = one_period(J::zero(), J::one(), J::one());
+                let x = J::variable(0.25, 0);
+                swap.barriers.push(observe(x * sigma, ibor, true));
+                // With H(t)=t, the [1,2] reset has log growth sigma*Z + 3*sigma²/2.
+                let expected = ((x * sigma).ln_1p() / sigma - 1.5 * sigma).norm_cdf();
+                let v =
+                    price(&swap, J::zero(), J::from_value(sigma), J::zero()).survival_probability;
+                assert_close(v.val, expected.val, 1e-13, "survival");
+                assert_close(v.d1[0], expected.d1[0], 1e-12, "survival delta");
+                assert_close(v.d2[0][0], expected.d2[0][0], 1e-12, "survival gamma");
+            }
+        }
+        // Positive and negative gearing reverse the surviving half-space.
+        for g in [1., -1., 1e-19] {
+            let mut swap = one_period(0.03125, g, 1e18);
+            swap.barriers.push(observe(0.03125, false, true));
+            for sigma in [0.01, 1e-18] {
+                let v = price(&swap, 0., sigma, 0.);
+                assert_close(
+                    v.survival_probability,
+                    (-1.5 * sigma * g.signum()).norm_cdf(),
+                    1e-13,
+                    "signed survival",
+                );
+                if sigma == 1e-18 {
+                    assert_close(
+                        v.npv / g.abs(),
+                        -0_f64.norm_pdf(),
+                        1e-10,
+                        "half-normal coupon",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn constant_rate_ties_and_adjacent_levels_remain_distinct() {
+        let rate = 0.03125_f64;
+        for up in [false, true] {
+            for b in [rate.next_down(), rate, rate.next_up()] {
+                let mut swap = one_period(rate, 0., 1.);
+                swap.barriers.push(observe(b, false, up));
+                let survives = if up { b > rate } else { b < rate };
+                let v = price(&swap, 0., 0.01, 0.);
+                assert_close(
+                    v.survival_probability,
+                    if survives { 1. } else { 0. },
+                    1e-13,
+                    "exact tie",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn netting_preserves_opposite_cash_risk_and_payment_delay() {
+        let mut swap = one_period(0.03125, 1., 1e18);
+        swap.barriers.push(observe(1., false, true));
+        let v = price(&swap, 0., 0., 1e-18);
+        assert_eq!((v.npv, v.vanilla_swap_npv), (1., 1.));
+
+        let z = J::zero();
+        let mut swap = one_period(z, z, J::one());
+        let base = swap.fixed_coupons[0];
+        let x = J::variable(0., 0);
+        swap.fixed_coupons = [x * 1e30, x + x * x, -x * 1e30]
+            .map(|fixed_rate| KnockOutSwapFixedCoupon { fixed_rate, ..base })
+            .to_vec();
+        let v = price(&swap, z, z, z);
+        assert_eq!(v.npv.d1, [-1.]);
+        assert_eq!(v.npv.d2, [[-2.]]);
+
+        let mut swap = one_period(0., 1., 1.);
+        swap.float_coupons[0].payment_date = d(2025, 1, 2).add_days(365 * 3);
+        for k in [0.01, 40., 200., 400.] {
+            let b = |k: f64| -(-k).exp_m1() / k;
+            let expected = (-1e-4 * b(k) * b(k) * (-k).exp() * b(2. * k)).exp_m1();
+            let v = price(&swap, k, 0.01, 0.);
+            assert_close(v.npv / expected, 1., 2e-13, "lagged reset");
+        }
+        let mut swap = one_period(0., 1., 1e308);
+        swap.fixed_coupons[0].accrual_fraction = 2.;
+        swap.float_coupons[0].accrual_fraction = 2.;
+        let v = price(&swap, 0., 0., 1e-8);
+        assert_close(
+            v.npv / 1e308 / 2.,
+            1e-8_f64.exp_m1(),
+            1e-22,
+            "large notional",
+        );
+    }
+}

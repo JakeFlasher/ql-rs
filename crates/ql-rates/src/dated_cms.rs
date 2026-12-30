@@ -1,16 +1,25 @@
 //! Dated CMS cash from a linear terminal swap-rate replication. Replication
 //! uses the swap index's discounting annuity; the investor discounts separately.
+use crate::dated_capfloor::coupon_gap;
 use crate::{
     DatedCapFloorStrike as Strike, DatedSwapIndex, DatedSwapIndexMarket, DatedSwapIndexTerms,
     SwapIndexError, SwaptionVolQuery, SwaptionVolQuote,
 };
-use crate::{g2::decay_ratio, quadrature::gauss_legendre};
+use crate::{cms::integrate_smile, quadrature::gauss_legendre};
 use ql_ad::Real;
 use ql_curves::{CashflowDiscount, DatedCashflowError, SwapValuationDates, YieldTermStructure};
 use ql_instruments::{DatedIborError, DatedIborSwap};
+use ql_math::ou_moments::decay_ratio;
 use ql_time::{BusinessDayConvention, Date, DayCounter, Period, TimeError};
 use ql_vol::{OptionletError, OptionletModel};
 use thiserror::Error;
+
+// G(end)−G(start) can resolve a late payment adjustment after the
+// individual loadings have both rounded to the reversion limit.
+pub(super) fn loading_difference<T: Real>(mr: T, start: f64, end: f64) -> T {
+    let dt = end - start;
+    (-mr * start.min(end)).exp() * decay_ratio(mr * dt.abs()) * dt
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CmsPayoff<T: Real = f64> {
@@ -24,12 +33,7 @@ impl<T: Real> CmsPayoff<T> {
     pub(crate) fn valid(self) -> bool {
         match self {
             CmsPayoff::Plain => true,
-            CmsPayoff::Covered(k) | CmsPayoff::Naked(k) => match k {
-                Strike::Cap(k) | Strike::Floor(k) => k.all_lanes_finite(),
-                Strike::Collar { cap, floor } => {
-                    cap.all_lanes_finite() && floor.all_lanes_finite() && floor.val() <= cap.val()
-                }
-            },
+            CmsPayoff::Covered(k) | CmsPayoff::Naked(k) => k.valid_bound(),
         }
     }
 }
@@ -73,7 +77,8 @@ pub struct CmsLinearTsr<'a, T: Real = f64> {
     /// annuity mapping and rate-option payoff remain centered on the swap fixing.
     pub smile_forward: Option<T>,
     pub bounds: CmsRateBounds,
-    /// Gauss-Legendre nodes (2..=1024) per interval, split at the actual forward.
+    /// Gauss-Legendre nodes (2..=1024) per panel. Split at the actual forward
+    /// and near it when the smile is narrow relative to the bounds.
     pub quadrature_order: usize,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +128,12 @@ pub enum CmsError {
     #[error(transparent)]
     Optionlet(#[from] OptionletError),
 }
+pub(super) struct LinearTsrWeight<T: Real> {
+    pub model: OptionletModel<T>,
+    pub slope: T,
+    pub bounds: (f64, f64),
+}
+
 pub(crate) struct CmsProjection<T: Real> {
     pub swap: DatedIborSwap,
     pub forward: T,
@@ -201,6 +212,20 @@ impl<T: Real> DatedCmsCoupon<T> {
     pub fn notional(&self) -> f64 {
         self.notional
     }
+    pub(super) fn matches_index(&self, index: &DatedSwapIndex) -> bool {
+        index.terms() == &self.index
+    }
+
+    pub(super) fn with_unit_terms(&self, gearing: T, spread: T, payoff: CmsPayoff<T>) -> Self {
+        Self {
+            notional: 1.,
+            gearing,
+            spread,
+            payoff,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn with_payoff(&self, payoff: CmsPayoff<T>) -> Self {
         let mut out = self.clone();
         out.payoff = payoff;
@@ -209,12 +234,15 @@ impl<T: Real> DatedCmsCoupon<T> {
     pub fn tenor(&self) -> Period {
         self.index.tenor
     }
-    fn realized(&self, forward: T) -> (T, T) {
+    pub(super) fn realized(&self, forward: T) -> (T, T) {
         let rate = self.gearing.mul_add(forward, self.spread);
-        let call = |k: T| (rate - k).max_val(T::zero());
-        let put = |k: T| (k - rate).max_val(T::zero());
+        let gap = |k| coupon_gap(self.gearing, forward, self.spread, k);
+        let call = |k: T| gap(k).max_val(T::zero());
+        let put = |k: T| (-gap(k)).max_val(T::zero());
         let cash_rate = match self.payoff {
             CmsPayoff::Plain => rate,
+            CmsPayoff::Covered(st) if let Some(k) = st.common_strike() => k,
+            CmsPayoff::Naked(st) if let Some(k) = st.common_strike() => gap(k),
             CmsPayoff::Covered(Strike::Cap(k)) => rate.min_val(k),
             CmsPayoff::Covered(Strike::Floor(k)) => rate.max_val(k),
             CmsPayoff::Covered(Strike::Collar { cap, floor }) => rate.max_val(floor).min_val(cap),
@@ -224,6 +252,16 @@ impl<T: Real> DatedCmsCoupon<T> {
         };
         (rate, cash_rate)
     }
+    pub(super) fn fixed_rate(&self) -> Option<T> {
+        if self.gearing.val() == 0. && !self.gearing.has_nonzero_derivative_lanes() {
+            return Some(self.realized(T::zero()).1);
+        }
+        if let CmsPayoff::Covered(st) = self.payoff {
+            return st.common_strike();
+        }
+        None
+    }
+
     pub(crate) fn cash_with_projection(
         &self,
         market: &DatedSwapIndexMarket<'_, T>,
@@ -231,18 +269,15 @@ impl<T: Real> DatedCmsCoupon<T> {
         vol_clock: &DayCounter,
         future: impl FnOnce(CmsProjection<T>) -> Result<CmsCash<T>, CmsError>,
     ) -> Result<CmsCash<T>, CmsError> {
-        if self.gearing.val() == 0. {
-            let (raw, rate) = self.realized(T::zero());
-            return self.cash_result(None, None, Some(raw), rate);
+        if let Some(rate) = self.fixed_rate() {
+            return self.cash_result(
+                None,
+                None,
+                (self.gearing.val() == 0.).then_some(self.spread),
+                rate,
+            );
         }
-        if let CmsPayoff::Covered(Strike::Collar { cap, floor }) = self.payoff
-            && floor.val() == cap.val()
-            && !floor.has_nonzero_derivative_lanes()
-            && !cap.has_nonzero_derivative_lanes()
-        {
-            return self.cash_result(None, None, None, floor);
-        }
-        if market.index.terms() != &self.index {
+        if !self.matches_index(market.index) {
             return Err(CmsError::InvalidTerms);
         }
         let as_of = market.ibor.as_of;
@@ -254,7 +289,7 @@ impl<T: Real> DatedCmsCoupon<T> {
             if vol_reference > exercise {
                 return Err(CmsError::InvalidDates);
             }
-            let x = vol_clock.year_fraction(vol_reference, exercise, None, None);
+            let x = ql_curves::curve_time(vol_clock, vol_reference, exercise);
             if !x.is_finite() || x < 0. {
                 return Err(CmsError::InvalidDates);
             }
@@ -317,14 +352,15 @@ impl<T: Real> DatedCmsCoupon<T> {
             amount,
         })
     }
-    pub(crate) fn cash_from_options(
+    pub(super) fn cash_from_options(
         &self,
         forward: T,
         adjusted: T,
+        parity: impl Fn(T) -> bool,
         mut option: impl FnMut(T, bool) -> Result<T, CmsError>,
     ) -> Result<CmsCash<T>, CmsError> {
         let raw = self.gearing.mul_add(adjusted, self.spread);
-        let mut opt = |k: T, cap: bool| {
+        let opt = |k: T, cap: bool| {
             let strike = (k - self.spread) / self.gearing;
             if !strike.all_lanes_finite() {
                 return Err(CmsError::InvalidValue);
@@ -333,26 +369,46 @@ impl<T: Real> DatedCmsCoupon<T> {
         };
         let r = match self.payoff {
             CmsPayoff::Plain => raw,
-            CmsPayoff::Covered(Strike::Cap(k)) => raw - opt(k, true)?,
-            CmsPayoff::Covered(Strike::Floor(k)) => raw + opt(k, false)?,
-            CmsPayoff::Covered(Strike::Collar { cap, floor }) => {
-                raw + (opt(floor, false)? - opt(cap, true)?)
+            CmsPayoff::Covered(st) | CmsPayoff::Naked(st) => {
+                crate::dated_structured_coupons::combine_cap_floor_rate(
+                    raw,
+                    st,
+                    matches!(self.payoff, CmsPayoff::Naked(_)),
+                    parity,
+                    |k| coupon_gap(self.gearing, adjusted, self.spread, k),
+                    opt,
+                )?
             }
-            CmsPayoff::Naked(Strike::Cap(k)) => opt(k, true)?,
-            CmsPayoff::Naked(Strike::Floor(k)) => opt(k, false)?,
-            CmsPayoff::Naked(Strike::Collar { cap, floor }) => opt(cap, true)? - opt(floor, false)?,
         };
         self.make_cash(forward, adjusted, raw, r)
     }
+    // QuantLibRateBound cuts off only one option at a wing. Its
+    // complement may retain a nonzero boundary quote there.
+    pub(super) fn inside_parity_bounds(&self, k: T, bounds: Option<(f64, f64)>) -> bool {
+        let strike = (k.val() - self.spread.val()) / self.gearing.val();
+        bounds.is_some_and(|(lo, hi)| lo < strike && strike < hi)
+    }
+
     /// Hypothetical coupon cash, without payment entitlement. Today's optional
     /// unpublished swap print can require a par forecast but has no smile variance.
     pub fn cash(
         &self,
         market: &DatedSwapIndexMarket<'_, T>,
         cfg: CmsLinearTsr<'_, T>,
-        mut lookup: impl FnMut(SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError>,
+        lookup: impl FnMut(SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError>,
     ) -> Result<CmsCash<T>, CmsError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
+        self.cash_and_weight(market, cfg, lookup)
+            .map(|(cash, _)| cash)
+    }
+
+    pub(super) fn cash_and_weight(
+        &self,
+        market: &DatedSwapIndexMarket<'_, T>,
+        cfg: CmsLinearTsr<'_, T>,
+        mut lookup: impl FnMut(SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError>,
+    ) -> Result<(CmsCash<T>, Option<LinearTsrWeight<T>>), CmsError> {
+        let mut weight = None;
+        let cash = ql_ad::TapeScope::rollback_on_err(|| {
             self.cash_with_projection(market, cfg.vol_reference, cfg.vol_clock, |p| {
                 let (t, f, exercise, tenor) = (p.time, p.forward, self.fixing, self.index.tenor);
                 let index_curve = market.discount;
@@ -361,29 +417,31 @@ impl<T: Real> DatedCmsCoupon<T> {
                 if !cfg.mean_reversion.all_lanes_finite() || cfg.mean_reversion.val() < 0. {
                     return Err(CmsError::InvalidValue);
                 }
-                let g_t = |d| {
-                    let u = cfg.vol_clock.year_fraction(exercise, d, None, None);
-                    decay_ratio(cfg.mean_reversion * u) * u
-                };
+                let time = |d| cfg.vol_clock.year_fraction(exercise, d, None, None);
+                let pay = time(self.payment);
+                let mut shifted = T::zero();
                 let mut gx = T::zero();
                 let mut last = None;
                 for c in p.swap.fixed_unit_leg() {
                     if c.payment_date <= dref {
                         return Err(CmsError::InvalidDates);
                     }
-                    let x = disc.at(c.payment_date)? * g_t(c.payment_date);
-                    gx += x * c.amount;
-                    last = Some(x);
+                    let df = disc.at(c.payment_date)?;
+                    let t = time(c.payment_date);
+                    let g = decay_ratio(cfg.mean_reversion * t) * t;
+                    shifted += df * c.amount * loading_difference(cfg.mean_reversion, pay, t);
+                    gx += df * c.amount * g;
+                    last = Some(df * g);
                 }
-                let gy = p.annuity;
-                let dp = disc.at(self.payment)?;
+                // Validate the payment discount, which cancels from the
+                // normalized mapping 1 + slope * (S - forward).
+                disc.at(self.payment)?;
                 let denom = f.mul_add(gx, last.ok_or(CmsError::InvalidValue)?);
                 if !denom.all_lanes_finite() || denom.val() == 0. {
                     return Err(CmsError::InvalidValue);
                 }
-                let a = dp * (gx / gy - g_t(self.payment)) / denom;
-                let b = dp / gy - a * f;
-                if ![a, b].iter().all(|x| x.all_lanes_finite()) {
+                let slope = shifted / denom;
+                if !slope.all_lanes_finite() {
                     return Err(CmsError::InvalidValue);
                 }
                 let query = |strike| SwaptionVolQuery {
@@ -396,7 +454,8 @@ impl<T: Real> DatedCmsCoupon<T> {
                 let pricing_forward = cfg.smile_forward.unwrap_or(f);
                 // The model and displacement belong to the whole section. Annual
                 // volatility, on the other hand, must be requested at every strike.
-                atm.model
+                let atf = atm
+                    .model
                     .unit_price(pricing_forward, f, t, atm.volatility, true)?;
                 let shift = match atm.model {
                     OptionletModel::Normal => T::zero(),
@@ -415,16 +474,71 @@ impl<T: Real> DatedCmsCoupon<T> {
                     return Err(CmsError::InvalidSmile);
                 }
                 let gl = gauss_legendre(cfg.quadrature_order);
-                let mut psi = |k: T, call| {
+                let width = atm.volatility
+                    * t.sqrt()
+                    * match atm.model {
+                        OptionletModel::Normal => T::one(),
+                        OptionletModel::ShiftedLognormal { .. } => pricing_forward + shift,
+                    };
+                let delta = cfg.smile_forward.map_or(T::zero(), |s| s - f);
+                let mut psi = |k: T, gap: T, call: bool| -> Result<T, CmsError> {
                     let q = lookup(query(k))?;
                     if q.model != atm.model {
                         return Err(CmsError::InvalidSmile);
                     }
-                    Ok(atm
-                        .model
-                        .unit_price(pricing_forward, k, t, q.volatility, call)?)
+                    Ok(q.model.unit_price_with_difference(
+                        pricing_forward,
+                        k,
+                        gap,
+                        t,
+                        q.volatility,
+                        call,
+                    )?)
                 };
-                let mut option = |k: T, call: bool| -> Result<T, CmsError> {
+                // The contractual OTM side changes at f. If the smile uses
+                // another forward, integrate the intervening intrinsic triangle
+                // exactly and center the time value on the smile forward.
+                let intrinsic = |x: T, from_right: bool| {
+                    // At a moving split, take the derivative from inside
+                    // the panel, just as for its time-value integral.
+                    let negative = |x: T| {
+                        if from_right {
+                            T::zero().min_val(x)
+                        } else {
+                            x.min_val(T::zero())
+                        }
+                    };
+                    let a = negative(x) - delta;
+                    let b = negative(x - delta);
+                    (a - b) * (a + b) * 0.5
+                };
+                let integrate =
+                    |lo: T, hi: T, psi: &mut dyn FnMut(T, T, bool) -> Result<T, CmsError>| {
+                        let tv = integrate_smile(&gl, lo - delta, hi - delta, width, |u| {
+                            Ok::<_, CmsError>((
+                                T::one(),
+                                psi(pricing_forward + u, -u, u.val() >= 0.)?,
+                            ))
+                        })?;
+                        Ok::<_, CmsError>(if cfg.smile_forward.is_some() {
+                            tv + (intrinsic(hi, false) - intrinsic(lo, true))
+                        } else {
+                            tv
+                        })
+                    };
+                let right = integrate(T::zero(), upper - f, &mut psi)?;
+                let left = integrate(lower - f, T::zero(), &mut psi)?;
+                // Integrate the adjustment itself. ATM time value cancels
+                // analytically and can dwarf both wing integrals.
+                let twice = slope * 2.;
+                for side in [twice.mul_add(right, atf), (-twice).mul_add(left, atf)] {
+                    if !side.all_lanes_finite() || side.val() < 0. {
+                        return Err(CmsError::InvalidValue);
+                    }
+                }
+                let adjustment = twice * (left + right);
+                let adjusted = f + adjustment;
+                let option = |k: T, call: bool| -> Result<T, CmsError> {
                     if !k.all_lanes_finite() {
                         return Err(CmsError::InvalidValue);
                     }
@@ -436,40 +550,44 @@ impl<T: Real> DatedCmsCoupon<T> {
                     if (call && k.val() >= upper.val()) || (!call && k.val() <= lower.val()) {
                         return Ok(T::zero());
                     }
-                    let sign = if call { 1. } else { -1. };
-                    let otm_call = k.val() >= f.val();
-                    // Choose the intrinsic branch and the OTM quote consistently.
-                    // At K=F a call is the quoted side, so its intrinsic term and
-                    // that term's strike derivative are both zero.
-                    let gap = if call == otm_call {
-                        T::zero()
-                    } else {
-                        (f - k) * sign
-                    };
-                    let boundary = gap * a.mul_add(f, b) + a.mul_add(k, b) * psi(k, otm_call)?;
-                    let (x, y) = if call { (k, upper) } else { (lower, k) };
-                    let mut sum = T::zero();
-                    for (left, right, side) in [(x, y.min_val(f), false), (x.max_val(f), y, true)] {
-                        if right.val() <= left.val() {
-                            continue;
-                        }
-                        let half = (right - left) * 0.5;
-                        let mut value = T::zero();
-                        for (&z, &w) in gl.nodes().iter().zip(gl.weights()) {
-                            value += psi(half.mul_add(T::from_f64(z + 1.), left), side)? * w;
-                        }
-                        sum += value * half;
+                    // Use the same OTM wing as the boundary quote at K=F.
+                    // Differentiating a call quote with a put integral loses
+                    // twice the mapping slope in the floor's strike gamma.
+                    let x = k - f;
+                    let otm = x.val() >= 0.;
+                    let inside = lower.val() <= k.val() && k.val() <= upper.val();
+                    let wing = if inside { otm } else { call };
+                    let sign = if wing { 1. } else { -1. };
+                    let boundary = slope.mul_add(x, T::one()) * psi(k, delta - x, otm)?;
+                    let (lo, hi) = if wing { (x, upper - f) } else { (lower - f, x) };
+                    let mut value = (twice * sign).mul_add(integrate(lo, hi, &mut psi)?, boundary);
+                    if call != otm {
+                        value += if inside {
+                            (x - adjustment) * sign
+                        } else {
+                            -x * sign
+                        };
                     }
-                    let value = gy / dp * ((a * (sign * 2.)).mul_add(sum, boundary));
                     if !value.all_lanes_finite() || value.val() < 0. {
                         return Err(CmsError::InvalidValue);
                     }
                     Ok(value)
                 };
-                let adjusted = f + (option(f, true)? - option(f, false)?);
-                self.cash_from_options(f, adjusted, option)
+                let bounds = (lower.val(), upper.val());
+                weight = Some(LinearTsrWeight {
+                    slope,
+                    bounds,
+                    model: atm.model,
+                });
+                self.cash_from_options(
+                    f,
+                    adjusted,
+                    |k| self.inside_parity_bounds(k, Some(bounds)),
+                    option,
+                )
             })
-        })
+        })?;
+        Ok((cash, weight))
     }
     /// Investor PV on the nominal reporting date. Paid/ex-coupon rights are
     /// excluded before the fixing, smile or any discount factor is requested.
@@ -498,9 +616,7 @@ impl<T: Real> DatedCmsCoupon<T> {
             if !dates.valid(as_of, discount.reference_date()) {
                 return Err(CmsError::InvalidDates);
             }
-            if !dates.entitled(self.payment)
-                || self.ex_coupon.is_some_and(|e| e <= dates.settlement)
-            {
+            if !dates.entitled_coupon(self.payment, self.ex_coupon) {
                 return Ok(CmsValue {
                     cash: None,
                     npv: T::zero(),

@@ -192,6 +192,18 @@ fn one_factor_whole_hedges_net_disallowance_and_overhedging() {
 }
 
 #[test]
+fn cva_disallowance_uses_the_residual_of_all_eligible_hedges() {
+    let f = factor(
+        SaCvaRiskClassV16::ForeignExchange,
+        SaCvaRiskTypeV16::Vega,
+        0,
+    );
+    let p = prepared(vec![f], vec![hedge("long"), hedge("small"), hedge("short")]);
+    let total = eval(&p, &[0.], &[1e200, 1., -1e200]).total;
+    close(total, 1.01_f64.sqrt());
+}
+
+#[test]
 fn intra_rho_cross_gamma_and_multiplier_hand_oracles() {
     let a = factor(SaCvaRiskClassV16::InterestRate, SaCvaRiskTypeV16::Vega, 0);
     let mut b = a.clone();
@@ -917,6 +929,63 @@ fn annuity_zero_rate_jet_and_negative_rate() {
 }
 
 #[test]
+fn discounted_annuity_and_seeds_can_fit_beyond_the_discount_factor_range() {
+    let v = Dual2::<2>::from_value;
+    let rate = Dual2::variable(-710., 0);
+    let time = v(1.) + Dual2::variable(0., 1) * 0.01;
+    let r = try_discounted_annuity_v16(rate, time).unwrap();
+    // Two half-period exponentials give the independent full-period integral.
+    let half = 355_f64.exp();
+    let annuity = half / 710. * half;
+    close(r.val, annuity);
+    close(r.d1[0], -annuity * (1. - 1. / 710.));
+    close(
+        r.d2[0][0],
+        annuity * (1. - 2. / 710. + 2. / 710_f64.powi(2)),
+    );
+    close(r.d1[1], annuity * 7.1);
+    close(r.d2[1][1], annuity * 7.1 * 7.1);
+    close(r.d2[0][1], -annuity * 7.1);
+    // A unit maturity derivative truly overflows and must be rejected.
+    assert!(try_discounted_annuity_v16(rate, Dual2::variable(1., 1)).is_err());
+
+    for r in [-5e82_f64, 5e-78] {
+        let t = 500. / r.abs();
+        let q = try_discounted_annuity_v16(v(r), Dual2::variable(t, 1)).unwrap();
+        close(q.d1[1], (-r * t).exp());
+        close(q.d2[1][1], -r * (-r * t).exp());
+    }
+    let positive = try_discounted_annuity_v16(v(40.), Dual2::variable(1., 1)).unwrap();
+    close(positive.d1[1], (-40_f64).exp());
+    close(positive.d2[1][1], -40. * (-40_f64).exp());
+    let time = v(1.) + Dual2::variable(0., 1) * 1e180;
+    let tail = try_discounted_annuity_v16(v(780.), time).unwrap();
+    let half = (-390_f64).exp();
+    let seeded = half * 1e180;
+    close(tail.val, 1. / 780.);
+    close(tail.d1[1], half * seeded);
+    close(tail.d2[1][1], -780. * seeded * seeded);
+    for (r, t, seed) in [(1e80_f64, 1e-82, 1e100), (-5e-81, 1e80, 1e-100)] {
+        let term = v(t) + Dual2::variable(0., 1) * seed;
+        let q = try_discounted_annuity_v16(v(r), term).unwrap();
+        close(q.d1[1], (-r * t).exp() * seed);
+        close(q.d2[1][1], -r * (-r * t).exp() * seed * seed);
+    }
+    let guard = ql_ad::TapeScope::guard_with_hessian();
+    let x = ql_ad::TapeScope::with_active(|t| t.input(0.));
+    let out = try_discounted_annuity_v16(ql_ad::TapeVar::from_f64(-710.), x * 0.01 + 1.).unwrap();
+    let (price, grad, hess) = guard.stop().unwrap().value_grad_and_hessian(&out, &[x]);
+    close(price, r.val);
+    close(grad[0], r.d1[1]);
+    close(hess[0][0], r.d2[1][1]);
+    for (t, discount) in [(0., 1.), (1e-200, (-1_f64).exp())] {
+        let exact = try_discounted_annuity_v16(v(1e200), Dual2::variable(t, 1)).unwrap();
+        close(exact.d1[1], discount);
+        close(exact.d2[1][1], -1e200 * discount);
+    }
+}
+
+#[test]
 fn shared_v16_quadratic_kernel_selects_finite_psd_null_jet() {
     let x = Dual2::<2>::variable(1.0, 0);
     let y = Dual2::<2>::variable(-1.0, 1);
@@ -930,6 +999,188 @@ fn shared_v16_quadratic_kernel_selects_finite_psd_null_jet() {
     assert_eq!(r.margin.val, 0.0);
     assert!(r.non_differentiable);
     assert!(r.margin.all_lanes_finite());
+}
+
+#[test]
+fn shared_quadratic_preserves_hedge_residuals_and_their_jet() {
+    fn risk<T: Real>(values: &[T], split: bool) -> T {
+        let buckets: Vec<_> = values
+            .chunks(if split { 1 } else { values.len() })
+            .map(|xs| ql_xva::SimmBucket {
+                sensitivities: xs.to_vec(),
+                risk_weights: vec![1.; xs.len()],
+                concentration_threshold: f64::MAX,
+                intra_corr: vec![vec![1.; xs.len()]; xs.len()],
+            })
+            .collect();
+        let corr = vec![vec![1.; buckets.len()]; buckets.len()];
+        let report = ql_xva::try_compute_isda_simm(&buckets, &corr).unwrap();
+        assert!(!report.non_differentiable);
+        let checked = report.margin;
+        let compatibility = ql_xva::compute_isda_simm(&buckets, &corr);
+        assert_eq!(checked.val(), compatibility.val());
+        compatibility
+    }
+    for split in [false, true] {
+        let (r, _) = common::check_jet2_and_tape_parity_1d!(
+            1e8,
+            common::Jet1dExpect::Exact { d1: 1., d2: 0. },
+            |x| risk(&[x, Real::from_f64(-99_999_999.)], split)
+        );
+        assert_eq!(r, 1.);
+        let (r, _) = common::check_jet2_and_tape_parity_1d!(
+            1e-200,
+            common::Jet1dExpect::Exact { d1: 1., d2: 0. },
+            |x| risk(&[Real::from_f64(1e200), Real::from_f64(-1e200), x], split)
+        );
+        assert_eq!(r, 1e-200);
+    }
+}
+
+#[test]
+fn legacy_simm_keeps_the_midpoint_slope_at_a_concentration_threshold() {
+    let b = ql_xva::SimmBucket {
+        sensitivities: vec![Dual::<1>::variable(1., 0)],
+        risk_weights: vec![1.],
+        concentration_threshold: 1.,
+        intra_corr: vec![vec![1.]],
+    };
+    let legacy = ql_xva::compute_isda_simm(std::slice::from_ref(&b), &[vec![1.]]);
+    let checked = ql_xva::try_compute_isda_simm(&[b], &[vec![1.]]).unwrap();
+    assert_eq!(legacy.d, [1.25]);
+    assert_eq!(checked.margin.d, [1.]);
+    assert!(checked.non_differentiable);
+}
+
+#[test]
+fn simm_capped_sums_keep_hedge_residuals_in_both_entry_points() {
+    fn price<T: Real>(x: T, checked: bool) -> T {
+        let b = |v: Vec<T>| ql_xva::SimmBucket {
+            risk_weights: vec![1.; v.len()],
+            concentration_threshold: f64::MAX,
+            intra_corr: vec![vec![1.; v.len()]; v.len()],
+            sensitivities: v,
+        };
+        let buckets = [
+            b(vec![T::from_f64(1e200), x, T::from_f64(-1e200)]),
+            b(vec![T::one()]),
+        ];
+        let corr = [vec![1.; 2], vec![1.; 2]];
+        if checked {
+            ql_xva::try_compute_isda_simm(&buckets, &corr)
+                .unwrap()
+                .margin
+        } else {
+            ql_xva::compute_isda_simm(&buckets, &corr)
+        }
+    }
+    for checked in [true, false] {
+        let (r, _) = common::check_jet2_and_tape_parity_1d!(
+            1.,
+            common::Jet1dExpect::Exact { d1: 1., d2: 0. },
+            |x| price(x, checked)
+        );
+        assert_eq!(r, 2.);
+    }
+}
+
+#[test]
+fn simm_concentration_contracts_the_weight_before_extracting_cash_and_derivatives() {
+    for (x, threshold, weight) in [
+        (1e220_f64, 1e9_f64, 1e-200_f64),
+        (1e-200, 1e-210, 1.),
+        (1e200, 1e-200, 1e-200),
+    ] {
+        let b = ql_xva::SimmBucket {
+            sensitivities: vec![Dual2::<1>::variable(x, 0)],
+            risk_weights: vec![weight],
+            concentration_threshold: threshold,
+            intra_corr: vec![vec![1.]],
+        };
+        let corr = [vec![1.]];
+        let margin = ql_xva::try_compute_isda_simm(std::slice::from_ref(&b), &corr)
+            .unwrap()
+            .margin;
+        let scale = weight * (x.sqrt() / threshold.sqrt());
+        close(margin.val, x * scale);
+        close(margin.d1[0], 1.5 * scale);
+        close(margin.d2[0][0], 0.75 * scale / x);
+        if threshold >= 1e-12 {
+            let old = ql_xva::compute_isda_simm(&[b], &corr);
+            close(old.val, margin.val);
+            close(old.d1[0], margin.d1[0]);
+        }
+    }
+}
+
+#[test]
+fn single_active_class_legacy_hessian_is_zero_across_cash_scales() {
+    for x in [1e-200, 1e200] {
+        let (price, _) = common::check_jet2_and_tape_parity_1d!(
+            x,
+            common::Jet1dExpect::Exact { d1: 1., d2: 0. },
+            |s| {
+                let z = Real::zero();
+                ql_xva::compute_isda_simm_6_risk_classes(&[s, z, z, z, z, z])
+            }
+        );
+        assert_eq!(price, x);
+    }
+}
+
+#[test]
+fn checked_mva_keeps_finite_discounted_costs_with_large_rates_or_spreads() {
+    close(
+        ql_xva::try_discounted_annuity_v16(1e200, 1e200).unwrap(),
+        1e-200,
+    );
+    let s = ql_xva::GregoryBilateralSimmVsCcpMvaSpec {
+        portfolio_annual_volatility: 1e200,
+        bilateral_mpor_years: 1.,
+        ccp_mpor_years: 1.,
+        exposure_decay_kappa: 0.,
+        im_funding_spread: 1e150,
+        cpty_hazard_rate: 0.,
+        cpty_lgd: 0.6,
+        risk_free_rate: 0.,
+        ccp_default_fund_contribution: 0.,
+        capital_hurdle_rate: 0.,
+        maturity_years: 1e-100,
+    };
+    let r = ql_xva::try_evaluate_gregory_bilateral_simm_vs_ccp_mva(&s).unwrap();
+    close(r.bilateral_mva_charge, 2.326_347_874_040_840_8e250);
+    close(r.ccp_mva_charge, r.bilateral_mva_charge);
+    assert_eq!(r.central_clearing_xva_savings, 0.);
+}
+
+#[test]
+fn partially_hedged_semidefinite_risk_retains_transverse_curvature() {
+    fn risk<T: Real>([x, z]: [T; 2]) -> T {
+        let bucket = ql_xva::SimmBucket {
+            sensitivities: vec![x, T::from_f64(-99_999_999.), z],
+            risk_weights: vec![1.; 3],
+            concentration_threshold: f64::MAX,
+            intra_corr: vec![vec![1., 1., 0.], vec![1., 1., 0.], vec![0., 0., 1.]],
+        };
+        ql_xva::try_compute_isda_simm(&[bucket], &[vec![1.]])
+            .unwrap()
+            .margin
+    }
+    // The true norm is hypot(x - 99_999_999, z).
+    let m = 5_f64.sqrt();
+    let y = risk([Dual2::<2>::variable(1e8, 0), Dual2::variable(2., 1)]);
+    let (price, grad, hess) = common::eval_tape_nd([1e8, 2.], risk);
+    close(price, m);
+    close(y.val, m);
+    for (i, xi) in [1., 2.].into_iter().enumerate() {
+        close(grad[i], xi / m);
+        close(y.d1[i], xi / m);
+        for (j, xj) in [1., 2.].into_iter().enumerate() {
+            let expected = (f64::from(i == j) - xi * xj / 5.) / m;
+            close(y.d2[i][j], expected);
+            close(hess[i][j], expected);
+        }
+    }
 }
 
 #[test]
@@ -1571,4 +1822,239 @@ mod unbounded_norm {
                 .non_differentiable
         );
     }
+}
+
+#[test]
+fn derivative_only_hedges_net_before_the_disallowance() {
+    let f = factor(
+        SaCvaRiskClassV16::ForeignExchange,
+        SaCvaRiskTypeV16::Vega,
+        0,
+    );
+    let p = prepared(
+        vec![f],
+        vec![hedge("long"), hedge("residual"), hedge("short")],
+    );
+    let x = Dual2::<1>::variable(1., 0);
+    let b = (x * x - 1.) * 1e17;
+    let r = eval(&p, &[Dual2::zero()], &[b, x * x, -b]);
+    let k = 1.01_f64.sqrt();
+    close(r.total.val, k);
+    close(r.total.d1[0], 2. * k);
+    close(r.total.d2[0][0], 2. * k);
+}
+
+#[test]
+fn checked_clearing_savings_retain_residual_cva_at_equal_mpor() {
+    let c = Dual2::<1>::from_value;
+    let x = Dual2::<1>::variable(1., 0);
+    for funding in [x * x * 1e17, (x * x - 1.) * 1e17] {
+        let s = ql_xva::GregoryBilateralSimmVsCcpMvaSpec {
+            portfolio_annual_volatility: c(1.),
+            bilateral_mpor_years: c(1.),
+            ccp_mpor_years: c(1.),
+            exposure_decay_kappa: c(-1e17),
+            im_funding_spread: funding,
+            cpty_hazard_rate: c(1.),
+            cpty_lgd: x * x * 0.6,
+            risk_free_rate: c(1e17),
+            ccp_default_fund_contribution: c(0.),
+            capital_hurdle_rate: c(0.),
+            maturity_years: c(1.),
+        };
+        let r = ql_xva::try_evaluate_gregory_bilateral_simm_vs_ccp_mva(&s).unwrap();
+        let expected = 0.6 * (-(-1_f64).exp_m1()) / (2. * std::f64::consts::PI).sqrt();
+        let savings = r.central_clearing_xva_savings;
+        close(r.bilateral_residual_mpor_cva.val, expected);
+        close(savings.val, expected);
+        close(savings.d1[0], 2. * expected);
+        close(savings.d2[0][0], 2. * expected);
+    }
+}
+
+#[test]
+fn counterparty_classification_is_common_to_all_tenors_of_one_name_or_series() {
+    use SaCvaRiskClassV16::CounterpartyCredit;
+    for bucket in [2, 8] {
+        let a = factor(CounterpartyCredit, SaCvaRiskTypeV16::Delta, bucket);
+        let mut b = a.clone();
+        b.factor_id = "five-year".into();
+        b.tenor = SaCvaTenorV16::Y5;
+        let check = |x| prepare_sa_cva_v16(&SaCvaSpecV16::new("USD", vec![a.clone(), x], vec![]));
+        assert!(check(b.clone()).is_ok());
+        let mut hy = b.clone();
+        hy.quality = Some(SaCvaQualityV16::HighYieldOrUnrated);
+        assert!(matches!(
+            check(hy.clone()),
+            Err(SaCvaErrorV16::InvalidFactor(_))
+        ));
+        if bucket == 8 {
+            hy.index_series = Some("s2".into());
+            assert!(check(hy).is_ok());
+        } else {
+            let mut other = b.clone();
+            other.bucket = 3;
+            other.sector = Some(4);
+            assert!(matches!(check(other), Err(SaCvaErrorV16::InvalidFactor(_))));
+            b.legal_group_id = Some("G".into());
+            assert!(matches!(check(b), Err(SaCvaErrorV16::InvalidFactor(_))));
+        }
+    }
+}
+
+#[test]
+fn mapping_compares_sector_weight_to_three_times_the_remainder_before_rounding() {
+    for (a, b) in [(3., 1.), (3. * 2_f64.powi(1022), 2_f64.powi(1022))] {
+        for sector in [1, 2] {
+            for at in 0..3 {
+                let mut weights = vec![(1, a), (2, b)];
+                weights.insert(at, (sector, f64::from_bits(1)));
+                let x = resolve_sa_cva_index_mapping_v16(&SaCvaIndexSpecV16 {
+                    risk_class: SaCvaRiskClassV16::ReferenceCredit,
+                    risk_type: SaCvaRiskTypeV16::Delta,
+                    use_qualified_treatment: true,
+                    delta_qualified: true,
+                    constituent_sector_weights: weights,
+                })
+                .unwrap();
+                assert_eq!(
+                    x,
+                    if sector == 1 {
+                        SaCvaIndexMappingV16::SingleSector { sector: 1 }
+                    } else {
+                        SaCvaIndexMappingV16::QualifiedIndex
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn eligible_hedges_and_cva_net_once_before_weighting_across_buckets() {
+    let a = factor(
+        SaCvaRiskClassV16::ForeignExchange,
+        SaCvaRiskTypeV16::Delta,
+        0,
+    );
+    let mut b = a.clone();
+    b.factor_id = "yen".into();
+    b.currency = Some("JPY".into());
+    let p = prepared(vec![a, b], vec![hedge("large"), hedge("small")]);
+    let c = Dual2::<1>::from_value;
+    let mut w = SaCvaWorkspaceV16::new(&p);
+    for tiny in [1., 1e-100] {
+        let x = Dual2::variable(1., 0);
+        let hedges = [c(1e16), c(0.), x * x * tiny, c(0.)];
+        let r = try_evaluate_sa_cva_v16(
+            &p,
+            SaCvaInputV16 {
+                cva: &[c(1e16), c(1.)],
+                hedges: &hedges,
+            },
+            &mut w,
+        )
+        .unwrap();
+        let first = &w.bucket_numbers()[0];
+        let net = -0.11 * tiny;
+        assert_eq!(first.net_sum.val, net);
+        assert_eq!(first.net_sum.d1, [2. * net]);
+        assert_eq!(first.net_sum.d2, [[2. * net]]);
+        assert_eq!(first.capped_sum.into_parts(), first.net_sum.into_parts());
+        assert_eq!(first.hedge_square_sum.val, (1e16_f64 * 0.11).powi(2));
+        assert!(r.total.all_lanes_finite());
+    }
+}
+
+#[test]
+fn opposing_risk_directions_survive_both_class_and_hedge_square_sums() {
+    use SaCvaRiskClassV16::*;
+    let p = prepared(
+        [InterestRate, ForeignExchange, ReferenceCredit]
+            .into_iter()
+            .zip([0, 0, 1])
+            .map(|(class, bucket)| factor(class, SaCvaRiskTypeV16::Vega, bucket))
+            .collect(),
+        vec![],
+    );
+    let xyz = [1e17, 1., -1e17].map(|z| Dual2::<1> {
+        val: 1.,
+        d1: [z],
+        d2: [[z]],
+    });
+    let v = eval(&p, &xyz, &[]).vega;
+    assert_eq!((v.val, v.d1, v.d2), (3., [1.], [[1.]]));
+
+    let p = prepared(
+        [SaCvaTenorV16::Y5, SaCvaTenorV16::Y10, SaCvaTenorV16::Y30]
+            .map(|tenor| {
+                let mut f = factor(InterestRate, SaCvaRiskTypeV16::Delta, 0);
+                f.factor_id = format!("{tenor:?}");
+                f.tenor = tenor;
+                f
+            })
+            .into(),
+        vec![hedge("rates")],
+    );
+    let h = [1e17, 1., -1e17].map(|z| Dual::<1> {
+        val: 1. / 0.0074,
+        d: [z / 0.0074],
+    });
+    let mut w = SaCvaWorkspaceV16::new(&p);
+    try_evaluate_sa_cva_v16(
+        &p,
+        SaCvaInputV16 {
+            cva: &[Dual::zero(); 3],
+            hedges: &h,
+        },
+        &mut w,
+    )
+    .unwrap();
+    let hs = w.bucket_numbers()[0].hedge_square_sum;
+    assert_eq!((hs.val, hs.d), (3., [2.]));
+}
+
+#[test]
+fn net_fx_risk_applies_the_weight_before_extracting_large_derivative_lanes() {
+    let p = prepared(
+        vec![factor(
+            SaCvaRiskClassV16::ForeignExchange,
+            SaCvaRiskTypeV16::Delta,
+            0,
+        )],
+        vec![hedge("first"), hedge("second")],
+    );
+    let h = Dual::<1> {
+        val: 1.,
+        d: [1e308],
+    };
+    let mut w = SaCvaWorkspaceV16::new(&p);
+    let r = try_evaluate_sa_cva_v16(
+        &p,
+        SaCvaInputV16 {
+            cva: &[Dual {
+                val: 0.,
+                d: [1e308],
+            }],
+            hedges: &[h, h],
+        },
+        &mut w,
+    )
+    .unwrap();
+    let slope = 0.11 * 1e308;
+    assert_eq!(w.bucket_numbers()[0].net_sum.d, [-slope]);
+    let factor = 1.02 / 1.01_f64.sqrt();
+    close(r.total.d[0] / slope, factor);
+    close(r.rwa.d[0] / slope, 12.5 * factor);
+    // Without the CVA offset, capital still fits but RWA does not.
+    let err = try_evaluate_sa_cva_v16(
+        &p,
+        SaCvaInputV16 {
+            cva: &[Dual::zero()],
+            hedges: &[h, h],
+        },
+        &mut w,
+    );
+    assert!(matches!(err, Err(SaCvaErrorV16::Numerical(_))));
+    assert!(w.bucket_numbers().is_empty());
 }

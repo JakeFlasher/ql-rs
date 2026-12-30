@@ -92,6 +92,32 @@ fn small_mean_updates_survive_large_cash_offsets() {
 }
 
 #[test]
+fn sample_means_keep_signed_residuals_within_each_level() {
+    let values = [1e20, 1., -1e20];
+    let mut pilot_draws = values.into_iter().cycle();
+    let fixed =
+        pilot_mlmc_with_cost(0, 3, 6., 7, |_, _| (pilot_draws.next().unwrap(), 1.)).unwrap();
+    for pass in [fixed.pilot, fixed.production] {
+        assert_eq!(pass.estimate, 1. / 3.);
+        assert!((pass.standard_error / 1e20 - 1. / 3_f64.sqrt()).abs() < 1e-15);
+    }
+
+    let cfg = MlmcConfig {
+        max_level: 1,
+        min_samples: 8,
+        tolerance: 1e21,
+        seed: 7,
+    };
+    let mut draws = values.into_iter();
+    let adaptive = adaptive_mlmc(&cfg, |_, _| draws.next().unwrap_or_default()).unwrap();
+    assert_eq!(adaptive.estimate, 1. / 8.);
+    // At level cap one each of the two outcomes has probability 1/2.
+    let mut draws = values.into_iter();
+    let single = randomized_mlmc(&cfg, |_, _| draws.next().unwrap_or_default() * 0.5).unwrap();
+    assert_eq!(single.estimate, 1. / 16.);
+}
+
+#[test]
 fn terminal_probability_and_raw_payoff_coupling() {
     let cfg = MlmcConfig {
         max_level: 3,
@@ -519,4 +545,62 @@ fn sampling_radius_uses_level_widths_and_handles_extreme_units() {
     for widths in [&[1.][..], &[0., -1.], &[f64::NAN, 1.], &[1., f64::INFINITY]] {
         assert!(r.sampling_radius(widths, 0.05).is_err());
     }
+}
+
+#[test]
+fn adaptive_allocations_use_standard_deviations_when_squared_cash_rounds_to_zero() {
+    let run = |unit: f64| {
+        let cfg = MlmcConfig {
+            max_level: 2,
+            min_samples: 16,
+            tolerance: unit * 0.125,
+            seed: 7,
+        };
+        let mut keys = Vec::new();
+        let mut sign = unit;
+        let result = adaptive_mlmc_with_diagnostics(&cfg, |level, key| {
+            keys.push((level, key));
+            if level == 0 {
+                sign = -sign;
+                sign
+            } else {
+                0.
+            }
+        })
+        .unwrap();
+        assert!(result.tolerance_met);
+        assert!(result.report.standard_error > 0.);
+        (keys, result.report.standard_error / unit)
+    };
+    let ordinary = run(1.);
+    for scale in [2_f64.powi(-540), 2_f64.powi(-700), 2_f64.powi(-1000)] {
+        assert_eq!(ordinary, run(scale));
+    }
+}
+
+#[test]
+fn adaptive_sum_preserves_small_corrections_between_cancelling_levels() {
+    let cfg = MlmcConfig {
+        max_level: 2,
+        ..Default::default()
+    };
+    let result = adaptive_mlmc(&cfg, |l, _| [1e20, 1., -1e20][l]).unwrap();
+    assert_eq!(result.estimate, 1.);
+}
+
+#[test]
+fn randomized_opposite_finite_draws_need_no_unrepresentable_difference() {
+    let cfg = MlmcConfig {
+        max_level: 2,
+        min_samples: 16,
+        ..Default::default()
+    };
+    let mut large = 1e308;
+    let report = randomized_mlmc(&cfg, |level, _| {
+        large = -large;
+        large * 2_f64.powi(-((level + 1).min(cfg.max_level) as i32))
+    })
+    .unwrap();
+    assert!((report.estimate / 1e308).abs() < 2e-15);
+    assert!((report.standard_error / 1e308 - 1. / 15_f64.sqrt()).abs() < 2e-15);
 }

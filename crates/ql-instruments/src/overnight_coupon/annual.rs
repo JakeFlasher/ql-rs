@@ -453,8 +453,7 @@ pub(super) fn coupon_change<T: Real, U: Real>(
     ))
 }
 
-// Only annual-effective coupons allocate these separate product states;
-// simple-rate coupons retain their original scalar accumulation.
+// Allocate the larger product states only for annual-effective coupons.
 pub(super) struct CouponGrowth<T> {
     base: AnnualProduct<T>,
     paid: AnnualProduct<T>,
@@ -495,23 +494,7 @@ impl<T: Real> CouponGrowth<T> {
             )?);
         }
         if let Some(b) = bounds {
-            let quote = of(r.val()) + of(s.val());
-            let floor = match b {
-                OvernightLocalBounds::Floor(v) | OvernightLocalBounds::Collar { floor: v, .. } => {
-                    Some(v)
-                }
-                _ => None,
-            };
-            let cap = match b {
-                OvernightLocalBounds::Cap(v) | OvernightLocalBounds::Collar { cap: v, .. } => {
-                    Some(v)
-                }
-                _ => None,
-            };
-            let binding = floor
-                .filter(|v| (quote - of(v.val())).hi < 0.)
-                .or_else(|| cap.filter(|v| (quote - of(v.val())).hi > 0.));
-            let (r, s) = binding.map_or((r, s), |k| (k, T::zero()));
+            let (r, s) = b.apply_inside(r, s);
             self.bounded.add(r, s, days)?;
         }
         Ok(())

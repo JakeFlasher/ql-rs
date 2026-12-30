@@ -140,78 +140,57 @@ fn g2_bermudan_single_exercise_1f_limit_grid_convergence_and_ad() {
     assert!((p32 - p48).abs() < 2e-4, "p32={p32} p48={p48}");
 
     // 4. Dual, Dual2, and TapeVar AD parity against central finite differences.
-    let small = G2BermudanFftSpec {
-        grid_size: 20,
-        exercise_times: vec![1.0, 2.5],
-        ..base.clone()
-    };
-    let rep_d2 = try_price_g2_bermudan_fft(&G2BermudanFftSpec {
-        forward: Dual2::<2>::variable(small.forward, 0),
-        strike: Dual2::from_value(small.strike),
-        maturity: Dual2::from_value(small.maturity),
-        exercise_times: small
-            .exercise_times
-            .iter()
-            .map(|&t| Dual2::from_value(t))
-            .collect(),
-        mean_reversion_a: Dual2::from_value(small.mean_reversion_a),
-        mean_reversion_b: Dual2::from_value(small.mean_reversion_b),
-        sigma_a: Dual2::variable(small.sigma_a, 1),
-        sigma_b: Dual2::from_value(small.sigma_b),
-        correlation: Dual2::from_value(small.correlation),
-        grid_size: small.grid_size,
-        grid_width: Dual2::from_value(small.grid_width),
-        discount: Dual2::from_value(small.discount),
-    })
-    .unwrap();
-    let rep_d1 = try_price_g2_bermudan_fft(&G2BermudanFftSpec {
-        forward: Dual::<2>::variable(small.forward, 0),
-        strike: Dual::from_value(small.strike),
-        maturity: Dual::from_value(small.maturity),
-        exercise_times: small
-            .exercise_times
-            .iter()
-            .map(|&t| Dual::from_value(t))
-            .collect(),
-        mean_reversion_a: Dual::from_value(small.mean_reversion_a),
-        mean_reversion_b: Dual::from_value(small.mean_reversion_b),
-        sigma_a: Dual::variable(small.sigma_a, 1),
-        sigma_b: Dual::from_value(small.sigma_b),
-        correlation: Dual::from_value(small.correlation),
-        grid_size: small.grid_size,
-        grid_width: Dual::from_value(small.grid_width),
-        discount: Dual::from_value(small.discount),
-    })
-    .unwrap();
+    for exercise_times in [vec![1., 2.5], base.exercise_times.clone()] {
+        check_exercise_risk(G2BermudanFftSpec {
+            grid_size: 20,
+            exercise_times,
+            ..base.clone()
+        });
+    }
+}
 
+fn exercise_spec<T: Real>(s: &G2BermudanFftSpec, forward: T, sigma_a: T) -> G2BermudanFftSpec<T> {
+    let c = T::from_f64;
+    G2BermudanFftSpec {
+        forward,
+        strike: c(s.strike),
+        maturity: c(s.maturity),
+        exercise_times: s.exercise_times.iter().copied().map(c).collect(),
+        mean_reversion_a: c(s.mean_reversion_a),
+        mean_reversion_b: c(s.mean_reversion_b),
+        sigma_a,
+        sigma_b: c(s.sigma_b),
+        correlation: c(s.correlation),
+        grid_size: s.grid_size,
+        grid_width: c(s.grid_width),
+        discount: c(s.discount),
+    }
+}
+
+fn check_exercise_risk(small: G2BermudanFftSpec) {
+    let (f, sa) = (small.forward, small.sigma_a);
+    let rep_d2 = try_price_g2_bermudan_fft(&exercise_spec(
+        &small,
+        Dual2::<2>::variable(f, 0),
+        Dual2::variable(sa, 1),
+    ))
+    .unwrap();
+    let rep_d1 = try_price_g2_bermudan_fft(&exercise_spec(
+        &small,
+        Dual::<2>::variable(f, 0),
+        Dual::variable(sa, 1),
+    ))
+    .unwrap();
+    let price = |x, y| {
+        try_price_g2_bermudan_fft(&exercise_spec(&small, x, y))
+            .unwrap()
+            .price
+    };
     let hf = 1e-6;
     let hs = 1e-6;
-    let p0 = try_price_g2_bermudan_fft(&small).unwrap().price;
-    let pf_up = try_price_g2_bermudan_fft(&G2BermudanFftSpec {
-        forward: small.forward + hf,
-        ..small.clone()
-    })
-    .unwrap()
-    .price;
-    let pf_dn = try_price_g2_bermudan_fft(&G2BermudanFftSpec {
-        forward: small.forward - hf,
-        ..small.clone()
-    })
-    .unwrap()
-    .price;
-    let ps_up = try_price_g2_bermudan_fft(&G2BermudanFftSpec {
-        sigma_a: small.sigma_a + hs,
-        ..small.clone()
-    })
-    .unwrap()
-    .price;
-    let ps_dn = try_price_g2_bermudan_fft(&G2BermudanFftSpec {
-        sigma_a: small.sigma_a - hs,
-        ..small.clone()
-    })
-    .unwrap()
-    .price;
-
+    let p0 = price(f, sa);
+    let (pf_up, pf_dn) = (price(f + hf, sa), price(f - hf, sa));
+    let (ps_up, ps_dn) = (price(f, sa + hs), price(f, sa - hs));
     let fd_f = (pf_up - pf_dn) / (2.0 * hf);
     let fd_s = (ps_up - ps_dn) / (2.0 * hs);
     let fd_ff = (pf_up - 2.0 * p0 + pf_dn) / (hf * hf);
@@ -236,48 +215,16 @@ fn g2_bermudan_single_exercise_1f_limit_grid_convergence_and_ad() {
     let guard = TapeScope::guard();
     let [f_tv, sa_tv] =
         TapeScope::with_active(|t| [t.input(small.forward), t.input(small.sigma_a)]);
-    let rep_tv = try_price_g2_bermudan_fft(&G2BermudanFftSpec {
-        forward: f_tv,
-        strike: TapeVar::from_f64(small.strike),
-        maturity: TapeVar::from_f64(small.maturity),
-        exercise_times: small
-            .exercise_times
-            .iter()
-            .map(|&t| TapeVar::from_f64(t))
-            .collect(),
-        mean_reversion_a: TapeVar::from_f64(small.mean_reversion_a),
-        mean_reversion_b: TapeVar::from_f64(small.mean_reversion_b),
-        sigma_a: sa_tv,
-        sigma_b: TapeVar::from_f64(small.sigma_b),
-        correlation: TapeVar::from_f64(small.correlation),
-        grid_size: small.grid_size,
-        grid_width: TapeVar::from_f64(small.grid_width),
-        discount: TapeVar::from_f64(small.discount),
-    })
-    .unwrap();
+    let mut taped = exercise_spec(&small, f_tv, sa_tv);
+    let rep_tv = try_price_g2_bermudan_fft(&taped).unwrap();
     let grad = TapeScope::gradient_from(rep_tv.price);
     assert!((grad.gradient(f_tv) - rep_d1.price.d[0]).abs() < 1e-10);
     assert!((grad.gradient(sa_tv) - rep_d1.price.d[1]).abs() < 1e-10);
 
     // Tape rollback on invalid input.
     let before = TapeScope::with_active(|t| t.len());
-    assert!(
-        try_price_g2_bermudan_fft(&G2BermudanFftSpec {
-            forward: f_tv,
-            strike: TapeVar::from_f64(small.strike),
-            maturity: TapeVar::from_f64(small.maturity),
-            exercise_times: vec![TapeVar::from_f64(2.0), TapeVar::from_f64(1.0)],
-            mean_reversion_a: TapeVar::from_f64(small.mean_reversion_a),
-            mean_reversion_b: TapeVar::from_f64(small.mean_reversion_b),
-            sigma_a: sa_tv,
-            sigma_b: TapeVar::from_f64(small.sigma_b),
-            correlation: TapeVar::from_f64(small.correlation),
-            grid_size: small.grid_size,
-            grid_width: TapeVar::from_f64(small.grid_width),
-            discount: TapeVar::from_f64(small.discount),
-        })
-        .is_err()
-    );
+    taped.exercise_times = vec![TapeVar::from_f64(2.0), TapeVar::from_f64(1.0)];
+    assert!(try_price_g2_bermudan_fft(&taped).is_err());
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     let _ = guard.stop();
 }
@@ -493,4 +440,300 @@ fn invalid_g2_grid_is_rejected() {
         discount: 0.9,
     };
     assert!(try_price_g2_bermudan_fft(&s).is_err());
+}
+
+fn scaled_g2(unit: f64) -> G2BermudanFftSpec {
+    G2BermudanFftSpec {
+        forward: 3. * unit,
+        strike: 3. * unit,
+        maturity: 4.,
+        exercise_times: vec![1., 2., 3.],
+        mean_reversion_a: 0.1,
+        mean_reversion_b: 0.3,
+        sigma_a: unit,
+        sigma_b: unit * 0.7,
+        correlation: -0.5,
+        grid_size: 12,
+        grid_width: 6.,
+        discount: 0.9,
+    }
+}
+
+#[test]
+fn single_exercise_keeps_small_or_offsetting_gaussian_factors() {
+    for s in [1e-18, 1e-200, 1., 1e160] {
+        let rho = (-1.0_f64).next_up();
+        let spec = G2BermudanFftSpec {
+            sigma_b: s,
+            mean_reversion_a: 0.,
+            mean_reversion_b: 0.,
+            correlation: rho,
+            exercise_times: vec![1.],
+            ..scaled_g2(s)
+        };
+        let report = try_price_g2_bermudan_fft(&spec).unwrap();
+        let scaled = spec.discount * ((1. + rho) / std::f64::consts::PI).sqrt();
+        assert!(
+            (report.price / s / scaled - 1.).abs() < 1e-14,
+            "{s:e} {report:?}"
+        );
+        assert_eq!(report.exercise_probability, [0.5]);
+        assert!(!report.used_bluestein);
+    }
+}
+
+#[test]
+fn exercise_policy_is_invariant_to_rate_and_discount_units() {
+    let base = try_price_g2_bermudan_fft(&scaled_g2(1.)).unwrap();
+    for unit in [1e-200, 1., 1e160] {
+        for discount in [0., 1e-20, 0.9, 10.] {
+            let mut s = scaled_g2(unit);
+            s.discount = discount;
+            let r = try_price_g2_bermudan_fft(&s).unwrap();
+            if discount == 0. {
+                assert_eq!(r.price, 0.);
+            } else {
+                assert!(
+                    (r.price / unit / discount - base.price / 0.9).abs() < 2e-13,
+                    "{unit:e} {discount} {r:?}"
+                );
+            }
+            for (p, q) in base
+                .exercise_probability
+                .iter()
+                .zip(&r.exercise_probability)
+            {
+                assert!((p - q).abs() < 2e-12, "{unit:e} {discount} {p} != {q}");
+            }
+        }
+    }
+}
+
+#[test]
+fn martingale_with_a_common_discount_exercises_only_at_the_last_date() {
+    let spec = G2BermudanFftSpec {
+        mean_reversion_a: 0.,
+        mean_reversion_b: 0.,
+        ..scaled_g2(1.)
+    };
+    let (price, prob) = g2_european_closed_form(&spec, 3.);
+    let r = try_price_g2_bermudan_fft(&spec).unwrap();
+    assert!((r.price - price).abs() < 1e-14, "{r:?} expected {price}");
+    assert_eq!(r.exercise_probability, [0., 0., prob]);
+}
+
+#[test]
+fn deterministic_cheyette_does_not_lose_small_variance_or_charge_the_unused_target() {
+    for rate_vol in [0.2, 1e-16, 1e-200] {
+        let s = CheyetteCirSmileSpec {
+            forward: 1.,
+            strike: 1.,
+            maturity: 1.,
+            rate_vol,
+            variance_mean_reversion: 0.,
+            variance_long_run: 1e40,
+            variance_vol_of_vol: 0.,
+            correlation: 0.5,
+        };
+        let r = try_price_cheyette_cir_smile(&s).unwrap();
+        assert_eq!(r.implied_volatility, rate_vol);
+        let price = black76_undiscounted(1., 1., rate_vol, 1., true);
+        assert!((r.price / price - 1.).abs() < 2e-15);
+        assert!((r.gamma * rate_vol - (0.5 * rate_vol).norm_pdf()).abs() < 2e-15);
+    }
+}
+
+#[test]
+fn stochastic_cheyette_prices_and_greeks_have_consistent_units() {
+    let price = |unit| {
+        try_price_cheyette_cir_smile(&CheyetteCirSmileSpec {
+            forward: unit,
+            strike: unit,
+            maturity: 2.,
+            rate_vol: 0.2,
+            variance_mean_reversion: 1.2,
+            variance_long_run: 0.04,
+            variance_vol_of_vol: 0.35,
+            correlation: -0.5,
+        })
+        .unwrap()
+    };
+    let base = price(1.);
+    for unit in [1e-180, 1e180] {
+        let r = price(unit);
+        assert!((r.price / unit - base.price).abs() < 1e-13);
+        assert!((r.implied_volatility - base.implied_volatility).abs() < 1e-13);
+        assert!((r.delta - base.delta).abs() < 1e-13);
+        assert!((r.gamma * unit - base.gamma).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn cheyette_cir_resolves_slowly_decaying_density_terms() {
+    // M4 of Junike & Pankrashkin (2021). Independent Fourier integration
+    // of the cash and share tail probabilities and the return density.
+    let r = try_price_cheyette_cir_smile(&CheyetteCirSmileSpec {
+        forward: 100.,
+        strike: 100.,
+        maturity: 0.5,
+        rate_vol: 0.1,
+        variance_mean_reversion: 1.,
+        variance_long_run: 0.05,
+        variance_vol_of_vol: 2.,
+        correlation: -0.75,
+    })
+    .unwrap();
+    assert!((r.price - 1.73893719370231).abs() < 2e-8, "{r:?}");
+    assert!((r.delta - 0.746785486156307).abs() < 2e-8, "{r:?}");
+    assert!((r.gamma - 0.127691787235409).abs() < 2e-8, "{r:?}");
+}
+
+#[test]
+fn near_offsetting_bermudan_matches_its_one_factor_law() {
+    // When the two reversions agree, the sum is itself an OU process.
+    for rho in [(-1.0_f64).next_up(), -0.99999] {
+        let s = G2BermudanFftSpec {
+            sigma_a: 0.01,
+            sigma_b: 0.01,
+            correlation: rho,
+            mean_reversion_a: 0.1,
+            mean_reversion_b: 0.1,
+            grid_size: 32,
+            ..scaled_g2(0.01)
+        };
+        let single = G2BermudanFftSpec {
+            sigma_a: 0.01 * (2. * (1. + rho)).sqrt(),
+            sigma_b: 0.,
+            correlation: 0.,
+            ..s.clone()
+        };
+        let p = try_price_g2_bermudan_fft(&s).unwrap();
+        let q = try_price_g2_bermudan_fft(&single).unwrap();
+        assert!((p.price / q.price - 1.).abs() < 2e-6, "{p:?} {q:?}");
+        let e = try_price_g2_bermudan_fft(&G2BermudanFftSpec {
+            exercise_times: vec![3.],
+            ..s
+        })
+        .unwrap();
+        assert!(p.price >= e.price);
+    }
+}
+
+#[test]
+fn nearly_equal_ou_speeds_preserve_the_small_independent_variance() {
+    // At T=1 the variance is integral_0^1 exp(-2au) + exp(-2bu)
+    // + 2 rho exp(-(a+b)u) du. Differentiate the 90-decimal integral in b.
+    let c = Dual2::<1>::from_value;
+    for (a, price, slope, curvature) in [
+        (
+            0.,
+            6.375316542254931e-9,
+            0.08321413668695389,
+            7_235_257.050_117_599,
+        ),
+        (
+            1.,
+            4.069996491006091e-9,
+            0.03160846994734285,
+            2_915_368.856_865_621,
+        ),
+        (
+            35.,
+            7.105932388490181e-10,
+            0.000013059748189690567,
+            1305.7351969357626,
+        ),
+    ] {
+        let s = G2BermudanFftSpec {
+            forward: c(1.),
+            strike: c(1.),
+            maturity: c(1.),
+            exercise_times: vec![c(1.)],
+            mean_reversion_a: c(a),
+            mean_reversion_b: Dual2::variable(a + 1e-8, 0),
+            sigma_a: c(1.),
+            sigma_b: c(1.),
+            correlation: c((-1.0_f64).next_up()),
+            grid_size: 12,
+            grid_width: c(6.),
+            discount: c(1.),
+        };
+        let p = try_price_g2_bermudan_fft(&s).unwrap().price;
+        for (x, y) in [(p.val, price), (p.d1[0], slope), (p.d2[0][0], curvature)] {
+            assert!((x / y - 1.).abs() < 1e-11, "a={a} {x} != {y}");
+        }
+    }
+}
+
+#[test]
+fn two_date_exercise_probabilities_match_independent_normal_quadrature() {
+    // Integrate over the forecast of the second rate. At fixed forecast,
+    // condition the first payoff directly using the 2x2 yield covariance.
+    let s = G2BermudanFftSpec {
+        forward: 0.031,
+        strike: 0.03,
+        maturity: 4.,
+        exercise_times: vec![1., 2.],
+        mean_reversion_a: 0.1,
+        mean_reversion_b: 0.2,
+        sigma_a: 0.01,
+        sigma_b: 0.015,
+        correlation: 0.3,
+        grid_size: 16,
+        grid_width: 7.,
+        discount: 0.92,
+    };
+    let r = try_price_g2_bermudan_fft(&s).unwrap();
+    assert!((r.price - 0.008387389509134278).abs() < 2e-15, "{r:?}");
+    assert!((r.exercise_probability[0] - 0.13515099096221575).abs() < 1e-12);
+    assert!((r.exercise_probability[1] - 0.3957465237018398).abs() < 1e-12);
+    assert!(!r.used_bluestein);
+}
+
+#[test]
+fn exercise_boundary_keeps_the_curvature_of_an_independent_factor() {
+    // At zero loading the second factor has no first-order effect.
+    // The second derivative includes the change in the exercise region.
+    let c = Dual2::<1>::from_value;
+    let s = G2BermudanFftSpec {
+        forward: c(0.035),
+        strike: c(0.03),
+        maturity: c(5.),
+        exercise_times: vec![c(1.), c(2.5)],
+        mean_reversion_a: c(0.15),
+        mean_reversion_b: c(0.65),
+        sigma_a: c(0.01),
+        sigma_b: Dual2::variable(0., 0),
+        correlation: c(0.),
+        grid_size: 16,
+        grid_width: c(7.),
+        discount: c(0.88),
+    };
+    let base = try_price_g2_bermudan_fft(&s).unwrap();
+    let bumped = |h| {
+        try_price_g2_bermudan_fft(&G2BermudanFftSpec {
+            sigma_b: c(h),
+            ..s.clone()
+        })
+        .unwrap()
+    };
+    let h = 0.00005;
+    let (near, far) = (bumped(h), bumped(2. * h));
+    for (x, y, z) in [
+        (base.price, near.price, far.price),
+        (
+            base.exercise_probability[0],
+            near.exercise_probability[0],
+            far.exercise_probability[0],
+        ),
+        (
+            base.exercise_probability[1],
+            near.exercise_probability[1],
+            far.exercise_probability[1],
+        ),
+    ] {
+        let fd = (16. * (y.val - x.val) - (z.val - x.val)) / (6. * h * h);
+        assert!(x.d1[0].abs() < 1e-12);
+        assert!((x.d2[0][0] / fd - 1.).abs() < 1e-6, "{x:?} versus {fd}");
+    }
 }

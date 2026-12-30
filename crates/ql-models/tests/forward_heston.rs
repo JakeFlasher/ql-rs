@@ -300,6 +300,51 @@ fn recorded_reset_keeps_compensated_cash_and_sub_ulp_return_bounds() {
 }
 
 #[test]
+fn interval_log_carry_reconciles_rounded_discounts_and_reset_residuals() {
+    let s = HestonForwardStart {
+        spot: 100.0_f64.next_up(),
+        moneyness: 1.0_f64.next_up(),
+        reset_time: 0.,
+        expiry_time: 1.,
+        discount_reset: 1.,
+        discount_expiry: 1.,
+        dividend_discount_reset: 1.,
+        dividend_discount_expiry: 1.,
+    };
+    let p = HestonParams {
+        v0: 0.,
+        theta: 0.,
+        ..params()
+    };
+    let cfg = ForwardStartIntegration::default();
+    let price =
+        |growth| s.price_with_reset_and_log_carry(&p, Currency, false, Some(100.), growth, cfg);
+    assert_eq!(
+        price(None),
+        s.price_with_reset(&p, Currency, false, Some(100.), cfg)
+    );
+    let growth = 1e-18;
+    let expected = s.moneyness.mul_add(100., -s.spot) - growth * s.spot;
+    close(price(Some(growth)).unwrap().price, expected, 1e-30);
+    for bad in [f64::NAN, 0.1] {
+        assert_eq!(price(Some(bad)), Err(ForwardStartError::InvalidInput));
+        let coupon = HestonForwardStart { moneyness: 1., ..s };
+        assert_eq!(
+            coupon.price_clipped_return_with_log_carry(
+                &p,
+                Ratio,
+                true,
+                None,
+                (0., 0.1),
+                Some(bad),
+                cfg,
+            ),
+            Err(ForwardStartError::InvalidInput),
+        );
+    }
+}
+
+#[test]
 fn stochastic_tight_coupon_prices_its_digital_not_two_coincident_strikes() {
     let s = HestonForwardStart {
         spot: 100.,
@@ -403,5 +448,158 @@ fn deep_otm_negative_skew_forward_starts_clamp_sub_tolerance_overshoot() {
             };
         assert!(v.price >= 3.5 * anchor && v.price <= 5.0 * anchor);
         assert!(v.estimated_error <= cfg.abs_tolerance + cfg.rel_tolerance * v.price.abs());
+    }
+}
+
+#[test]
+fn forward_deterministic_width_does_not_require_a_representable_variance_or_kappa_theta() {
+    let cfg = ForwardStartIntegration::default();
+    for (t, dt, v, k, expected) in [
+        (
+            0.,
+            1e-200,
+            1e-200,
+            0.,
+            1e-200 / std::f64::consts::TAU.sqrt(),
+        ),
+        (0., 1e-200, 1e200, 1e200, 0.382_924_922_548_026_24),
+        (1., 1., 2., 1e308, 0.520_499_877_813_046_5),
+    ] {
+        let model = HestonParams {
+            v0: v,
+            theta: v,
+            kappa: k,
+            sigma_v: 0.,
+            rho: 0.,
+        };
+        let swap = HestonForwardStart {
+            spot: 1.,
+            moneyness: 1.,
+            reset_time: t,
+            expiry_time: t + dt,
+            discount_reset: 1.,
+            discount_expiry: 1.,
+            dividend_discount_reset: 1.,
+            dividend_discount_expiry: 1.,
+        };
+        for units in [Currency, Ratio] {
+            for call in [false, true] {
+                let v = swap.price(&model, units, call, cfg).unwrap();
+                assert!((v.price / expected - 1.).abs() < 1e-14);
+                assert_eq!(v.evaluations, 0);
+            }
+            if v < 1. {
+                let clip = swap
+                    .price_clipped_return(&model, units, true, None, (0., 0.1), cfg)
+                    .unwrap();
+                assert!((clip.price / expected - 1.).abs() < 1e-8);
+            }
+        }
+    }
+}
+
+#[test]
+fn reset_legs_keep_moneyness_and_discount_residuals_at_extreme_scales() {
+    let cfg = ForwardStartIntegration::default();
+    let p = HestonParams {
+        v0: 0.,
+        theta: 0.,
+        ..params()
+    };
+    let k = 1_f64.next_up();
+    for d in [1., 1e-200, 1e200, f64::MIN_POSITIVE] {
+        let same = HestonForwardStart {
+            spot: 1.,
+            moneyness: k,
+            reset_time: 1.,
+            expiry_time: 1.,
+            discount_reset: d,
+            discount_expiry: d,
+            dividend_discount_reset: d,
+            dividend_discount_expiry: d,
+        };
+        let shifted = HestonForwardStart {
+            spot: 1. / d,
+            moneyness: 1.,
+            expiry_time: 2.,
+            dividend_discount_expiry: d.next_up(),
+            ..same
+        };
+        for units in [Currency, Ratio] {
+            let put = same.price(&p, units, false, cfg).unwrap();
+            assert_eq!(put.price, d * (k - 1.));
+            let call = shifted.price(&p, units, true, cfg).unwrap();
+            let expected = (d.next_up() - d) * if units == Currency { 1. / d } else { 1. };
+            assert_eq!(call.price, expected);
+        }
+    }
+}
+
+#[test]
+fn forward_start_stock_tilt_absorption_survives_explosive_pre_reset_mean() {
+    let p = HestonParams {
+        v0: 0.04,
+        theta: 0.,
+        kappa: 0.,
+        sigma_v: 1.,
+        rho: 1.,
+    };
+    for t in [50., 500., 1000., 2000.] {
+        let trade = HestonForwardStart {
+            spot: 1.,
+            moneyness: 1.,
+            reset_time: t,
+            expiry_time: t + 1.,
+            discount_reset: 1.,
+            discount_expiry: 1.,
+            dividend_discount_reset: 1.,
+            dividend_discount_expiry: 1.,
+        };
+        // In the share measure V_t either hits zero or escapes to infinity.
+        // The surviving mass tends to 1−exp(−2v0/ξ).
+        for call in [true, false] {
+            let q = trade
+                .price(&p, Currency, call, ForwardStartIntegration::default())
+                .unwrap();
+            close(q.price, -(-0.08_f64).exp_m1(), 5e-11);
+        }
+    }
+}
+
+#[test]
+fn forward_start_perfect_correlation_resolves_the_oscillatory_tail() {
+    // Independent cosine and sine quadratures on [0,∞) under the two
+    // reset measures. The cash-unit law grows at ξ−κ for ρ=1.
+    for (rho, t, cash, ratio) in [
+        (1., 0., 0.047044803767484, 0.047044803767484),
+        (1., 1., 0.048146230646259, 0.029533423017693),
+        (1., 50., 0.548153892163608, 0.024703799430215),
+        (1., 500., 0.999470942600601, 0.024703799430180),
+        (1., 1000., 0.999999707386622, 0.024703799430180),
+        (-1., 500., 0.012502293280348, 0.020398924593291),
+    ] {
+        let trade = HestonForwardStart {
+            spot: 1.,
+            moneyness: 1.,
+            reset_time: t,
+            expiry_time: t + 1.,
+            discount_reset: 1.,
+            discount_expiry: 1.,
+            dividend_discount_reset: 1.,
+            dividend_discount_expiry: 1.,
+        };
+        let p = HestonParams {
+            v0: 0.04,
+            theta: 0.04,
+            kappa: 0.25,
+            sigma_v: 1.,
+            rho,
+        };
+        let cfg = ForwardStartIntegration::default();
+        for (u, r) in [(Currency, cash), (Ratio, ratio)] {
+            let quote = trade.price(&p, u, true, cfg).unwrap();
+            close(quote.price, r, cfg.abs_tolerance + cfg.rel_tolerance * r);
+            assert!(quote.evaluations <= cfg.max_evaluations);
+        }
     }
 }

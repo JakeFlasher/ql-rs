@@ -21,6 +21,9 @@ fn mexican_and_brazilian_settlement_lags_cross_actual_closures() {
     let mx = Cal::mexico_bmv();
     assert_eq!(next(&mx, d(2026, 4, 1)), d(2026, 4, 6));
     assert_eq!(next(&mx, d(2024, 9, 30)), d(2024, 10, 2));
+    // CNBV resolution 5159251 added September 17 to the 2010 closure.
+    assert_eq!(next(&mx, d(2010, 9, 15)), d(2010, 9, 20));
+    assert!(mx.is_business_day(d(2009, 9, 17)) && mx.is_business_day(d(2012, 9, 17)));
     assert!(mx.is_business_day(d(2005, 2, 7)) && mx.is_holiday(d(2006, 2, 6)));
     let (br, b3) = (Cal::brazil_settlement(), Cal::brazil_exchange());
     for c in [&br, &b3] {
@@ -74,4 +77,54 @@ fn us_early_close_trading_is_not_a_fixing_and_saturday_observance_depends_on_mar
             && nerc.is_business_day(jul)
     );
     assert!(nerc.is_business_day(d(2026, 1, 19)) && s.is_holiday(d(2026, 1, 19)));
+}
+
+#[test]
+fn bovespa_trading_days_follow_the_exchange_archive() {
+    let (b3, bank) = (Cal::brazil_exchange(), Cal::brazil_settlement());
+    // B3 historical quotation files record 246 sessions in 2006 and 248 in 2014.
+    for (before, closed, after) in [
+        (d(2006, 11, 17), d(2006, 11, 20), d(2006, 11, 21)),
+        (d(2014, 6, 11), d(2014, 6, 12), d(2014, 6, 13)),
+    ] {
+        assert!(b3.is_business_day(before));
+        assert_eq!(next(&b3, before), after);
+        assert!(bank.is_business_day(closed));
+    }
+    for (year, sessions) in [(2006, 246), (2014, 248)] {
+        assert_eq!(
+            b3.business_days_between(d(year, 1, 1), d(year + 1, 1, 1)),
+            sessions
+        );
+    }
+    // Circular 072/2020-PRE kept Corpus Christi closed and superseded
+    // the usual July and November exchange closures.
+    assert_eq!(next(&b3, d(2020, 6, 10)), d(2020, 6, 12));
+    assert_eq!(next(&b3, d(2020, 7, 8)), d(2020, 7, 9));
+    assert_eq!(next(&b3, d(2020, 11, 19)), d(2020, 11, 20));
+}
+
+#[test]
+fn santiago_corpus_christi_replacement_and_bicentennial() {
+    let c = Cal::chile_sse();
+    // Laws 19.668 and 20.148. The preceding Monday applied through 2006.
+    for (year, month, day) in [
+        (2000, 6, 19),
+        (2001, 6, 11),
+        (2002, 5, 27),
+        (2003, 6, 16),
+        (2004, 6, 7),
+        (2005, 5, 23),
+        (2006, 6, 12),
+    ] {
+        let monday = d(year, month, day);
+        assert_eq!(next(&c, monday.add_days(-3)), monday.add_days(1));
+        assert!(c.is_business_day(monday.add_days(3)));
+        let july = d(year, 7, 16);
+        assert_eq!(c.is_business_day(july), !july.is_weekend());
+    }
+    assert!(c.is_business_day(d(2007, 6, 4)));
+    assert!(c.is_holiday(d(2007, 7, 16)));
+    // Law 20.450 added two public holidays only for the bicentennial.
+    assert_eq!(next(&c, d(2010, 9, 16)), d(2010, 9, 21));
 }

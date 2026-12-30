@@ -110,16 +110,7 @@ fn bartlett_greeks_report_from_partials<T: Real>(
     let k = spec.strike_rate_k;
     let t = spec.option_expiry_t;
     let df = spec.ois_discount_factor_df;
-    let sqrt_t = t.sqrt();
-    let std_n = sig_n * sqrt_t;
-    let d = (f - k) / std_n;
-    let cdf_d = norm_cdf(d);
-    let pdf_d = norm_pdf(d);
-
-    let bach_call = df * std_n * (d * cdf_d + pdf_d);
-    let flat_delta = df * cdf_d;
-    let vega_n = df * sqrt_t * pdf_d;
-
+    let (bach_call, flat_delta, _, vega_n, ..) = crate::bachelier_greeks(f, k, sig_n, t, df, true);
     let hagan_delta = flat_delta + vega_n * dsig_df;
     // Bartlett (2006) minimum-variance delta adds the correlated alpha-projection
     // (rho * nu / F^beta) * dsigma_N / dalpha (reducing to rho * nu * dsigma_N / dalpha at beta = 0).
@@ -1145,40 +1136,24 @@ pub struct BroadieJainSeppSvjVolatilitySwapAnalytics<T: Real> {
 pub fn evaluate_broadie_jain_sepp_svj_volatility_swap_convexity<T: Real>(
     spec: &BroadieJainSeppSvjVolatilitySwapSpec<T>,
 ) -> BroadieJainSeppSvjVolatilitySwapAnalytics<T> {
-    let v0 = spec.initial_variance_v0;
-    let theta = spec.long_run_variance_theta;
-    let kappa = spec.mean_reversion_kappa;
-    let xi = spec.vol_of_vol_xi;
-    let lam_j = spec.jump_intensity_lambda_j;
-    let mu_j = spec.jump_mean_mu_j;
-    let sig_j = spec.jump_std_sigma_j;
-    let t = spec.maturity_years_t;
-
-    let kt = kappa * t;
-    let e_kt = (-kt).exp();
-    let e_2kt = (-T::from_f64(2.0) * kt).exp();
-    let one_minus_e = T::one() - e_kt;
-
-    let v_diff = theta + (v0 - theta) * (one_minus_e / kt);
-    let mu_j2 = mu_j * mu_j;
-    let sig_j2 = sig_j * sig_j;
-    let v_jump = lam_j * (mu_j2 + sig_j2);
-    let k_var = v_diff + v_jump;
-
-    let term_theta = t - T::from_f64(2.0) * one_minus_e / kappa
-        + (T::one() - e_2kt) / (T::from_f64(2.0) * kappa);
-    let term_v0 =
-        one_minus_e / kappa - t * e_kt - (one_minus_e * one_minus_e) / (T::from_f64(2.0) * kappa);
-    let var_diff = (xi * xi / (kt * kt)) * (theta * term_theta + (v0 - theta) * term_v0);
-
-    let var_jump = (lam_j / t)
-        * (mu_j2 * mu_j2 + T::from_f64(6.0) * mu_j2 * sig_j2 + T::from_f64(3.0) * sig_j2 * sig_j2);
-    let total_var_rv = var_diff + var_jump;
-
-    let sqrt_k_var = k_var.sqrt();
-    let conv_wedge = total_var_rv / (T::from_f64(8.0) * k_var * sqrt_k_var);
-    let k_vol = sqrt_k_var - conv_wedge;
-
+    use crate::forward_and_varswap::{jump_square_moment, volatility_swap_approximation};
+    use ql_math::ou_moments::{mean_reverting_average, variance_of_cir_average};
+    let (v0, theta) = (spec.initial_variance_v0, spec.long_run_variance_theta);
+    let (k, t) = (spec.mean_reversion_kappa, spec.maturity_years_t);
+    let (lam, mu, std) = (
+        spec.jump_intensity_lambda_j,
+        spec.jump_mean_mu_j,
+        spec.jump_std_sigma_j,
+    );
+    let k_var = mean_reverting_average(v0, theta, k * t) + lam * (mu * mu + std * std);
+    let jump = lam * jump_square_moment(mu, std, T::zero());
+    let total_var_rv = variance_of_cir_average(v0, k, theta, spec.vol_of_vol_xi, t)
+        + if t.val() == 0. && jump.val() == 0. {
+            T::zero()
+        } else {
+            jump / t
+        };
+    let (_, k_vol, conv_wedge) = volatility_swap_approximation(k_var, total_var_rv, T::zero());
     BroadieJainSeppSvjVolatilitySwapAnalytics {
         svj_fair_variance_strike: k_var,
         realized_variance_of_variance: total_var_rv,
@@ -2001,44 +1976,217 @@ pub struct GarleanuPedersenPoteshmanDemandOptionReport<T: Real> {
     pub demand_shifted_smile: [T; 4],
 }
 
-/// Evaluates the Gârleanu, Pedersen & Poteshman (2009) demand-based option
-/// pricing model where risk-averse market makers charge an implied-volatility
-/// premium proportional to net end-user option demand and unhedgeable jump/vega
-/// covariance.
-#[inline]
+#[derive(Clone, Copy)]
+struct DemandSmile<T> {
+    atm: T,
+    fundamental: T,
+    pressure: T,
+}
+
+const DEMAND_Z25: f64 = 0.674_489_750_196_081_7;
+
+impl<T: Real> DemandSmile<T> {
+    // Moneyness m = K/F - 1. Center the demand adjustment at the
+    // quoted ATM, retaining its original strike-to-strike differences.
+    fn shift(self, m: T) -> T {
+        self.fundamental * m * (m * 0.35 - 0.18) + self.pressure * (m * -8.).exp_m1()
+    }
+
+    // Only the converged strike reaches the tape. For s=sigma(m)*sqrt(t)
+    // the Black equation is log1p(m)=s*(s/2+z), z signed by option side.
+    fn lift(self, root_t: T, m: f64, z: f64) -> Result<T, ql_ad::AdError> {
+        let primal = self.scaled(1.);
+        let s = (primal.atm + primal.shift(m)) * root_t.val();
+        let slope = 1. / (1. + m) - (s + z) * (primal.slope(m) * root_t.val());
+        ql_ad::try_ift_lift_1d_iterated(m, slope, |x: T| {
+            let width = (self.atm + self.shift(x)) * root_t;
+            let r = x.ln_1p() - width * (width * 0.5 + z);
+            r - r.val()
+        })
+    }
+
+    fn skew(self, root_t: T, cfg: &GarleanuPedersenPoteshmanDemandOptionConfig<T>) -> T {
+        let nan = T::from_f64(f64::NAN);
+        if root_t.val() == 0. {
+            return T::zero();
+        }
+        let scaled = self.scaled(root_t.val());
+        let Some((put, call)) = scaled.wings(|m, z| demand_delta_gap(cfg, m, z)) else {
+            return nan;
+        };
+        if ![self.atm, self.fundamental, self.pressure, root_t]
+            .iter()
+            .any(Real::has_nonzero_derivative_lanes)
+        {
+            return self.shift(T::from_f64(put)) - self.shift(T::from_f64(call));
+        }
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let put = self.lift(root_t, put, -DEMAND_Z25)?;
+            let call = self.lift(root_t, call, DEMAND_Z25)?;
+            Ok::<_, ql_ad::AdError>(self.shift(put) - self.shift(call))
+        })
+        .unwrap_or(nan)
+    }
+
+    fn scaled(self, r: f64) -> DemandSmile<f64> {
+        DemandSmile {
+            atm: self.atm.val() * r,
+            fundamental: self.fundamental.val() * r,
+            pressure: self.pressure.val() * r,
+        }
+    }
+}
+
+// Near a double root or the edge of the OTM domain, one rounded
+// volatility can create or lose a wing. Recover the model coefficients
+// and the low part of Φ⁻¹(.75) before evaluating the residual.
+fn demand_delta_gap<T: Real>(
+    cfg: &GarleanuPedersenPoteshmanDemandOptionConfig<T>,
+    m: f64,
+    z: f64,
+) -> f64 {
+    use ql_math::scaled_math::{scaled_exp_m1, scaled_ln_1p, scaled_sqrt};
+    let w = ScaledJetCoeff::from_f64;
+    let t = w(cfg.maturity_years.val());
+    let r = scaled_sqrt(t);
+    let shift = w(cfg.end_user_net_put_demand.val())
+        * cfg.dealer_inventory_risk_aversion.val()
+        * cfg.unhedgeable_gamma_jump_variance.val()
+        * (w(3.) + r * 2.)
+        * 27.
+        / 80.;
+    let m = w(m);
+    let base =
+        w(cfg.fundamental_underlying_volatility.val()) * (w(1.) + m * (m * 35. - w(18.)) / 100.);
+    let vol = base + shift * (w(1.) + (w(3.) + t * 2.) / 5. * scaled_exp_m1(m * (-8.)));
+    let sd = vol * r;
+    let z = ScaledJetCoeff::from_dd_exp2(z, 3.775551135505029e-17_f64.copysign(z), 0);
+    (scaled_ln_1p(m) - sd * (sd * 0.5 + z)).to_f64()
+}
+
+impl DemandSmile<f64> {
+    fn slope(self, m: f64) -> f64 {
+        self.fundamental * (0.7 * m - 0.18) - self.pressure * (8. * (-8. * m).exp())
+    }
+
+    fn curvature(self, m: f64) -> f64 {
+        self.fundamental * 0.7 + self.pressure * (64. * (-8. * m).exp())
+    }
+
+    fn wings(self, precise: impl Fn(f64, f64) -> f64) -> Option<(f64, f64)> {
+        use ql_math::brent_solve;
+        let z = DEMAND_Z25;
+        let mut close_put = (self.atm - 2. * z).abs() < 1e-6;
+        let put_exists = if close_put {
+            precise(0., -z) > 0.
+        } else {
+            self.atm < 2. * z
+        };
+        if !put_exists
+            || ![self.atm, self.fundamental, self.pressure]
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.)
+        {
+            return None;
+        }
+        if self.atm == 0. {
+            return Some((0., 0.));
+        }
+        let s = |m| self.atm + self.shift(m);
+        // A call requires s=sqrt(z²+2 log(K/F))-z. The smile is convex
+        // and this target concave. If unbracketed at K/F=17, the minimum
+        // must be earlier since s(0)<2z and the secant beats the target slope.
+        let width = |m: f64| (z * z + 2. * m.ln_1p()).sqrt();
+        let gap = |m: f64| s(m) - 2. * m.ln_1p() / (width(m) + z);
+        let derivative = |m| self.slope(m) - 1. / ((1. + m) * width(m));
+        let end = if derivative(16.) > 0. {
+            brent_solve(derivative, 0., 16., 0., 128).ok()?
+        } else {
+            16.
+        };
+        let call = if gap(end).abs() < 1e-6 {
+            brent_solve(|m| precise(m, z), 0., end, 0., 128)
+        } else {
+            brent_solve(gap, 0., end, 0., 128)
+        }
+        .ok()?;
+
+        // Puts have q=1-K/F <= 1-exp(-z²/2) < 1/4. The lower target
+        // z-sqrt(z²+2 log(1-q)) can be crossed twice before the upper
+        // target is reached. Check the first minimum of smile minus target.
+        let residual = |q: f64| {
+            let sd = s(-q).min(2. * z);
+            (-q).ln_1p() - sd * (sd * 0.5 - z)
+        };
+        let mut limit = 0.25;
+        if -self.slope(0.) * z < 1. && -self.slope(-limit) * z > 1. {
+            // The ratio R=s'(q)*(1-q)*sqrt(v) of the two slopes is
+            // log-concave. The sign of its derivative is given by peak.
+            let v = |q: f64| (z * z + 2. * (-q).ln_1p()).max(0.);
+            let peak = |q: f64| self.curvature(-q) * (1. - q) * v(q) + self.slope(-q) * (1. + v(q));
+            let ratio = |q: f64| -self.slope(-q) * (1. - q) * v(q).sqrt() - 1.;
+            if peak(0.) > 0. {
+                let top = brent_solve(peak, 0., limit, 0., 128).ok()?;
+                if ratio(top) > 0. {
+                    let first = brent_solve(ratio, 0., top, 0., 128).ok()?;
+                    close_put |= residual(first).abs() < 1e-6;
+                    let at_minimum = if close_put {
+                        precise(-first, -z)
+                    } else {
+                        residual(first)
+                    };
+                    if at_minimum <= 0. {
+                        limit = first;
+                    }
+                }
+            }
+        }
+        let put = -if close_put {
+            brent_solve(|q| precise(-q, -z), 0., limit, 0., 128)
+        } else {
+            brent_solve(residual, 0., limit, 0., 128)
+        }
+        .ok()?;
+        (put < 0. && call > 0. && s(call) > 0.).then_some((put, call))
+    }
+}
+
+/// Reduced demand-based scenario following Gârleanu, Pedersen & Poteshman.
+/// The smile is quoted at K/F and anchored to the inventory-adjusted ATM.
+/// Each 25-delta wing solves for its own unadjusted Black forward delta
+/// on the nearest positive-volatility OTM branch. No carry inputs are needed.
+/// At zero maturity or flat zero volatility the wings coalesce. A missing
+/// wing gives NaN skew. Negative implied-volatility grid nodes are unavailable.
 pub fn evaluate_garleanu_pedersen_poteshman_demand_based_option_skew<T: Real>(
     cfg: &GarleanuPedersenPoteshmanDemandOptionConfig<T>,
 ) -> GarleanuPedersenPoteshmanDemandOptionReport<T> {
-    let sig0 = cfg.fundamental_underlying_volatility;
-    let q_put = cfg.end_user_net_put_demand;
-    let gamma_mm = cfg.dealer_inventory_risk_aversion;
-    let var_unh = cfg.unhedgeable_gamma_jump_variance;
     let tau = cfg.maturity_years;
-
-    let marginal_cost = gamma_mm * var_unh * (T::from_f64(0.75) + T::from_f64(0.50) * tau.sqrt());
-    let atm_shift = q_put * marginal_cost * T::from_f64(1.35);
-    let atm_iv = sig0 + atm_shift;
-
-    // Cross-strike covariance with OTM put demand is highest for downside strikes
-    let strikes = [0.90_f64, 0.95, 1.00, 1.05];
-    let tau_kernel_mult = T::from_f64(0.6) + T::from_f64(0.4) * tau;
-    let smile = std::array::from_fn(|idx| {
-        let k_rat = strikes[idx];
-        let m = T::from_f64(k_rat - 1.0);
-        let base_curvature = T::from_f64(0.35) * m * m - T::from_f64(0.18) * m;
-        // Put demand kernel loads heavily on negative moneyness (m < 0)
-        let put_cov_kernel = (-T::from_f64(8.0) * m).exp() * tau_kernel_mult;
-        sig0 + base_curvature * sig0 + atm_shift * put_cov_kernel
+    let root_t = tau.sqrt();
+    let marginal_cost = cfg.dealer_inventory_risk_aversion
+        * cfg.unhedgeable_gamma_jump_variance
+        * (T::from_f64(0.75) + root_t * 0.5);
+    let atm_shift = cfg.end_user_net_put_demand * marginal_cost * 1.35;
+    let smile = DemandSmile {
+        atm: cfg.fundamental_underlying_volatility + atm_shift,
+        fundamental: cfg.fundamental_underlying_volatility,
+        pressure: atm_shift * (T::from_f64(0.6) + tau * 0.4),
+    };
+    let primal = smile.scaled(1.);
+    let grid = [-0.10, -0.05, 0., 0.05].map(|m| {
+        if m == 0. {
+            return smile.atm;
+        }
+        if primal.atm + primal.shift(m) < 0. {
+            return T::from_f64(f64::NAN);
+        }
+        smile.atm + smile.shift(T::from_f64(m))
     });
-
-    let skew_25d = smile[0] - smile[3];
-
     GarleanuPedersenPoteshmanDemandOptionReport {
-        equilibrium_atm_implied_volatility: atm_iv,
+        equilibrium_atm_implied_volatility: smile.atm,
         demand_atm_volatility_shift: atm_shift,
-        twenty_five_delta_put_call_skew: skew_25d,
+        twenty_five_delta_put_call_skew: smile.skew(root_t, cfg),
         dealer_marginal_inventory_cost: marginal_cost,
-        demand_shifted_smile: smile,
+        demand_shifted_smile: grid,
     }
 }
 

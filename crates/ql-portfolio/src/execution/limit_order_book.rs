@@ -1,5 +1,8 @@
-//! Dynamic limit order book equilibrium, queue depth, resiliency, and venue competition models.
+//! Reduced-form illustrations of queue depth, resiliency and venue competition.
+//! The fixed response coefficients are scenario assumptions. These functions
+//! do not estimate order flow or solve the papers' full equilibrium games.
 
+use crate::execution::positive_or;
 use ql_ad::Real;
 
 /// Configuration for the Foucault–Kadan–Kandel (2005) dynamic limit order book
@@ -39,19 +42,16 @@ pub struct FoucaultKadanKandelDynamicLobResiliencyReport<T> {
 pub fn evaluate_foucault_kadan_kandel_dynamic_lob_resiliency<T: Real>(
     cfg: &FoucaultKadanKandelDynamicLobResiliencyConfig<T>,
 ) -> FoucaultKadanKandelDynamicLobResiliencyReport<T> {
-    let lambda = cfg.order_arrival_rate_lambda.max_val(T::from_f64(0.10));
-    let pat = cfg
-        .patient_trader_proportion
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
-    let wait_cost = cfg.waiting_cost_rate_bps.max_val(T::from_f64(0.01));
-    let tick = cfg.minimum_tick_size_bps.max_val(T::from_f64(0.10));
-    let spread_ticks = cfg.current_spread_in_ticks.max_val(T::from_f64(1.0));
+    let lambda = positive_or(cfg.order_arrival_rate_lambda, 0.10);
+    let pat = positive_or(cfg.patient_trader_proportion, 0.05).min_val(T::one());
+    let wait_cost = cfg.waiting_cost_rate_bps.max_val(T::zero());
+    let tick = positive_or(cfg.minimum_tick_size_bps, 0.10);
+    let spread_ticks = cfg.current_spread_in_ticks.max_val(T::one());
 
     let patience_ratio =
         lambda * tick * pat / (wait_cost + T::from_f64(0.25) * lambda * tick * (T::one() - pat));
     let equilibrium_spread_improvement_ticks =
-        spread_ticks * (T::one() / (T::one() + T::from_f64(0.45) * patience_ratio));
+        (spread_ticks / (T::one() + patience_ratio * 0.45)).min_val(spread_ticks - T::one());
     let book_resiliency_rate =
         lambda * pat * (T::one() + T::from_f64(0.18) * equilibrium_spread_improvement_ticks);
     let expected_recovery_time_seconds =
@@ -96,18 +96,16 @@ pub struct RosuDynamicLimitOrderBookReport<S> {
     pub dynamic_hump_impact_ratio: S,
 }
 
-/// Evaluates the Roşu (2009) continuous-time dynamic limit order book equilibrium model.
+/// Reduced-form waiting-cost scenario inspired by Roşu (2009).
 #[inline]
 pub fn evaluate_rosu_dynamic_waiting_cost_limit_order_book<S: Real>(
     cfg: &RosuDynamicLimitOrderBookSpec<S>,
 ) -> RosuDynamicLimitOrderBookReport<S> {
-    let lam_l = cfg.limit_trader_arrival_rate.max_val(S::from_f64(0.2));
-    let mu_m = cfg.market_order_arrival_rate.max_val(S::from_f64(0.1));
-    let r_w = cfg.waiting_cost_rate_bps.max_val(S::from_f64(0.02));
-    let n_depth = cfg.book_liquidity_depth_n.max_val(S::from_f64(1.0));
-    let sig_v = cfg
-        .fundamental_volatility_intensity
-        .max_val(S::from_f64(0.1));
+    let lam_l = cfg.limit_trader_arrival_rate.max_val(S::zero());
+    let mu_m = positive_or(cfg.market_order_arrival_rate, 0.1);
+    let r_w = cfg.waiting_cost_rate_bps.max_val(S::zero());
+    let n_depth = cfg.book_liquidity_depth_n.max_val(S::one());
+    let sig_v = cfg.fundamental_volatility_intensity.max_val(S::zero());
 
     let comp = lam_l / mu_m;
     // Equilibrium spread decreases with limit-trader competition and book depth, increases with waiting cost
@@ -149,27 +147,23 @@ pub struct GoettlerParlourRajanDynamicLobReport<S> {
     pub limit_order_execution_probability: S,
     /// Expected surplus of submitting a limit order vs market order (in bps).
     pub limit_vs_market_order_surplus_bps: S,
-    /// True effective transaction cost relative to fundamental value (in bps).
+    /// Scenario cost relative to fundamental value (in bps).
     pub effective_fundamental_cost_bps: S,
 }
 
-/// Evaluates the Goettler, Parlour & Rajan (2005) dynamic limit order market equilibrium.
+/// Local pick-off and execution scenario inspired by Goettler, Parlour and Rajan (2005).
 #[inline]
 pub fn evaluate_goettler_parlour_rajan_dynamic_limit_order_market<S: Real>(
     cfg: &GoettlerParlourRajanDynamicLobSpec<S>,
 ) -> GoettlerParlourRajanDynamicLobReport<S> {
-    let beta_val = cfg
-        .trader_private_valuation_gain_bps
-        .max_val(S::from_f64(0.5));
-    let sig_v = cfg
-        .fundamental_innovation_volatility_bps
-        .max_val(S::from_f64(0.2));
-    let spread = cfg.quoted_spread_width_bps.max_val(S::from_f64(0.5));
-    let depth = cfg.best_quote_queue_depth.max_val(S::from_f64(0.5));
+    let beta_val = cfg.trader_private_valuation_gain_bps.max_val(S::zero());
+    let sig_v = cfg.fundamental_innovation_volatility_bps.max_val(S::zero());
+    let spread = cfg.quoted_spread_width_bps.max_val(S::zero());
+    let depth = cfg.best_quote_queue_depth.max_val(S::zero());
     let disc = cfg
         .arrival_discount_factor
-        .max_val(S::from_f64(0.10))
-        .min_val(S::from_f64(0.999));
+        .max_val(S::zero())
+        .min_val(S::one());
 
     // Probability of execution decays with queue depth and fundamental volatility cancellation risk
     let exec_prob = disc / (S::one() + S::from_f64(0.22) * depth + S::from_f64(0.03) * sig_v);
@@ -180,7 +174,7 @@ pub fn evaluate_goettler_parlour_rajan_dynamic_limit_order_market<S: Real>(
     let mkt_surplus = beta_val - S::from_f64(0.5) * spread;
     let lim_surplus = exec_prob * (beta_val + S::from_f64(0.5) * spread - pick_off_bps);
     let surplus_wedge = lim_surplus - mkt_surplus;
-    // Goettler-Parlour-Rajan key empirical result: true cost wrt fundamental value is smaller than quoted half-spread
+    // Local fundamental-cost proxy in the same quote units.
     let eff_cost_bps = S::from_f64(0.5) * spread - S::from_f64(0.32) * exec_prob * spread
         + S::from_f64(0.25) * pick_off_bps
         - S::from_f64(0.02) * beta_val;
@@ -216,31 +210,38 @@ pub struct HandaSchwartzLimitOrderReport<S> {
     pub liquidity_shock_fill_gain_bps: S,
     /// Expected adverse selection + non-execution chase loss (in bps).
     pub adverse_selection_and_chase_loss_bps: S,
-    /// Equilibrium compensating limit-order spread $S^*_{\text{HS}}$ where expected net return is zero (in bps).
+    /// All-in spread whose half, received on a liquidity fill, offsets expected losses at the specified placement (bps).
     pub equilibrium_compensating_spread_bps: S,
     /// Expected net return of patient limit-order strategy over market order (in bps).
     pub net_limit_order_expected_return_bps: S,
 }
 
-/// Evaluates the Handa & Schwartz (1996) limit order trading ecology & compensating spread model.
+/// Local liquidity and information shock scenario inspired by Handa and Schwartz (1996).
 #[inline]
 pub fn evaluate_handa_schwartz_limit_order_compensating_spread<S: Real>(
     cfg: &HandaSchwartzLimitOrderSpec<S>,
 ) -> HandaSchwartzLimitOrderReport<S> {
-    let l_dist = cfg.limit_order_distance_bps.max_val(S::from_f64(1.0));
-    let sig_liq = cfg.transitory_liquidity_vol_bps.max_val(S::from_f64(1.0));
-    let sig_inf = cfg.permanent_information_vol_bps.max_val(S::from_f64(0.5));
-    let c_chase = cfg.non_execution_chase_cost_bps.max_val(S::from_f64(0.5));
-    let tau = cfg.monitoring_horizon.max_val(S::from_f64(0.1));
-    let sqrt_tau = tau.sqrt();
+    let l_dist = cfg.limit_order_distance_bps.max_val(S::zero());
+    let sig_liq = positive_or(cfg.transitory_liquidity_vol_bps, 1.);
+    let sig_inf = positive_or(cfg.permanent_information_vol_bps, 0.5);
+    let c_chase = cfg.non_execution_chase_cost_bps.max_val(S::zero());
+    let sqrt_tau = positive_or(cfg.monitoring_horizon, 0.1).sqrt();
 
-    // Probability of fill by liquidity shock vs information shock
-    let p_liq_fill = (-l_dist / (sig_liq * sqrt_tau)).exp();
-    let p_inf_fill = (-l_dist / (sig_inf * sqrt_tau)).exp();
-    let liq_gain_bps = p_liq_fill * (l_dist + S::from_f64(0.35) * sig_liq);
-    let adv_loss_bps = p_inf_fill * S::from_f64(1.25) * sig_inf
-        + (S::one() - p_liq_fill) * S::from_f64(0.45) * c_chase;
-    let comp_spread_bps = S::from_f64(2.0) * adv_loss_bps / p_liq_fill.max_val(S::from_f64(0.05));
+    let log_liq = -l_dist / (sig_liq * sqrt_tau);
+    let log_inf = -l_dist / (sig_inf * sqrt_tau);
+    let p_liq_fill = log_liq.exp();
+    let liq_gain_bps = p_liq_fill * (l_dist + sig_liq * 0.35);
+    let chase = -log_liq.exp_m1() * 0.45 * c_chase;
+    let adv_loss_bps = log_inf.exp() * 1.25 * sig_inf + chase;
+    // Divide the two fill weights in log space when both probabilities
+    // underflow. The chase cost is paid per unfilled attempt.
+    let comp_spread_bps = ((log_inf - log_liq).exp() * 1.25 * sig_inf
+        + if chase.val() == 0. && !chase.has_nonzero_derivative_lanes() {
+            S::zero()
+        } else {
+            chase / p_liq_fill
+        })
+        * 2.;
     let net_ret_bps = liq_gain_bps - adv_loss_bps;
 
     HandaSchwartzLimitOrderReport {
@@ -281,7 +282,7 @@ pub struct HollifieldMillerSandasLobMetrics<S> {
     pub expected_limit_order_payoff_ticks: S,
     /// Expected net payoff of submitting a market order (ticks).
     pub expected_market_order_payoff_ticks: S,
-    /// Structural optimality ratio of limit vs market order submission.
+    /// Expected limit-order payoff minus the market-order payoff, in ticks.
     pub limit_vs_market_optimality_wedge: S,
 }
 
@@ -291,20 +292,16 @@ pub struct HollifieldMillerSandasLobMetrics<S> {
 pub fn evaluate_hollifield_miller_sandas_limit_order_tradeoff<S: Real>(
     spec: &HollifieldMillerSandasLobSpec<S>,
 ) -> HollifieldMillerSandasLobMetrics<S> {
-    let d_q = spec.quote_distance_ticks.max_val(S::from_f64(0.25));
+    let d_q = spec.quote_distance_ticks.max_val(S::zero());
     let psi = spec
         .execution_probability
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.95));
-    let r_pick = spec
-        .conditional_pick_off_loss_ticks
-        .max_val(S::from_f64(0.01));
-    let s_mkt = spec
-        .market_order_half_spread_ticks
-        .max_val(S::from_f64(0.10));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let r_pick = spec.conditional_pick_off_loss_ticks.max_val(S::zero());
+    let s_mkt = spec.market_order_half_spread_ticks.max_val(S::zero());
     let u_priv = spec.trader_private_valuation_ticks;
 
-    // HMS (2004) Eq. (2.8): theta^*(d_q) = s_mkt + psi * (d_q - r_pick + s_mkt) / (1 - psi)
+    // Equate the two payoffs at the private valuation threshold.
     let theta_star = s_mkt + psi * (d_q - r_pick + s_mkt) / (S::one() - psi);
     let exp_limit = psi * (u_priv + d_q - r_pick);
     let exp_mkt = u_priv - s_mkt;
@@ -358,30 +355,27 @@ pub struct BiaisHillionSpattOrderFlowMetrics<S> {
 pub fn evaluate_biais_hillion_spatt_diagonal_order_flow<S: Real>(
     spec: &BiaisHillionSpattOrderFlowSpec<S>,
 ) -> BiaisHillionSpattOrderFlowMetrics<S> {
-    let s_rel = spec.relative_bid_ask_spread.max_val(S::from_f64(1.0));
-    let d_rel = spec.relative_inside_depth.max_val(S::from_f64(0.10));
+    let s_rel = positive_or(spec.relative_bid_ask_spread, 1.0);
+    let d_rel = positive_or(spec.relative_inside_depth, 0.10);
     let theta_d = spec
         .diagonal_self_excitation
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.95));
+        .max_val(S::zero())
+        .min_val(S::one());
     let i_agg = spec
         .prior_aggressive_trade_intensity
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
-    let lam_0 = spec.baseline_arrival_rate.max_val(S::from_f64(0.20));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let lam_0 = positive_or(spec.baseline_arrival_rate, 0.20);
 
     // BHS (1995) core finding: limit orders arrive faster when spread is wide (s_rel high) or depth is thin (d_rel low)
-    let lam_limit = lam_0
-        * (S::from_f64(0.65) * s_rel
-            + S::from_f64(0.45) / d_rel
-            + S::from_f64(0.30) * theta_d * (S::one() - i_agg));
-    // Diagonal effect: aggressive trades cluster, especially when spread is tight and depth is high
-    let lam_mkt = lam_0
-        * (S::from_f64(0.55) / s_rel
-            + S::from_f64(0.25) * d_rel
-            + S::from_f64(0.85) * theta_d * i_agg);
-
-    let heal_prob = lam_limit / (lam_limit + lam_mkt);
+    let limit_weight = S::from_f64(0.65) * s_rel
+        + S::from_f64(0.45) / d_rel
+        + S::from_f64(0.30) * theta_d * (S::one() - i_agg);
+    let market_weight =
+        S::from_f64(0.55) / s_rel + S::from_f64(0.25) * d_rel + S::from_f64(0.85) * theta_d * i_agg;
+    let lam_limit = lam_0 * limit_weight;
+    let lam_mkt = lam_0 * market_weight;
+    let heal_prob = limit_weight / (limit_weight + market_weight);
     let impact_bps =
         S::from_f64(4.5) * i_agg * (s_rel / d_rel) * (S::one() - S::from_f64(0.5) * heal_prob);
 
@@ -427,22 +421,18 @@ pub struct SeppiStrategicSpecialistLobMetrics<S> {
     pub expected_execution_cost_per_share: S,
 }
 
-/// Evaluates the Seppi (1997) hybrid specialist and limit order book competition
-/// equilibrium, undercut threshold, and expected execution cost.
+/// Local specialist participation and execution-cost scenario inspired by Seppi (1997).
 #[inline]
 pub fn evaluate_seppi_strategic_specialist_limit_order_book<S: Real>(
     spec: &SeppiStrategicSpecialistLobSpec<S>,
 ) -> SeppiStrategicSpecialistLobMetrics<S> {
-    let tick = spec.minimum_tick_size.max_val(S::from_f64(0.005));
-    let q_ord = spec.market_order_size_lots.max_val(S::from_f64(0.5));
-    let lam_lob = spec.public_book_cost_slope.max_val(S::from_f64(0.001));
-    let gam_sp = spec.specialist_inventory_cost.max_val(S::from_f64(0.001));
-    let c_sub = spec
-        .limit_order_submission_cost
-        .max_val(S::from_f64(0.0005));
+    let tick = positive_or(spec.minimum_tick_size, 0.005);
+    let q_ord = spec.market_order_size_lots.max_val(S::zero());
+    let lam_lob = positive_or(spec.public_book_cost_slope, 0.001);
+    let gam_sp = positive_or(spec.specialist_inventory_cost, 0.001);
+    let c_sub = spec.limit_order_submission_cost.max_val(S::zero());
 
-    // Seppi (1997) Proposition 2: specialist undercuts by 1 tick on small orders where inventory cost is low
-    // and clean-up cost on large orders exceeds public book depth
+    // Local threshold and participation curve in consistent price units.
     let q_hat = (tick + c_sub) / (gam_sp * S::from_f64(0.65) + S::from_f64(0.15) * lam_lob);
     let inside_half_spread = S::from_f64(0.5) * tick + c_sub + S::from_f64(0.35) * lam_lob * q_ord;
 
@@ -475,7 +465,7 @@ pub struct ButiRindiWernerDarkPoolSpec<S> {
     pub fundamental_volatility_bps: S,
     /// Institutional patient trader share `alpha_inst` in (0.1, 0.9) (e.g. 0.44).
     pub institutional_patient_share: S,
-    /// Dark pool midpoint crossing accessibility `theta_dark` in (0, 1) (e.g. 0.58).
+    /// Dark pool midpoint crossing accessibility `theta_dark` in [0, 1] (e.g. 0.58).
     pub dark_pool_accessibility: S,
 }
 
@@ -484,7 +474,7 @@ pub struct ButiRindiWernerDarkPoolSpec<S> {
 pub struct ButiRindiWernerDarkPoolMetrics<S> {
     /// Equilibrium dark pool market share of total volume in (0, 1).
     pub dark_pool_volume_share: S,
-    /// Dark pool midpoint crossing fill probability in (0, 1).
+    /// Probability of a midpoint fill including access to the dark pool.
     pub dark_pool_fill_probability: S,
     /// Equilibrium lit inside half-spread after order-flow migration (bps).
     pub equilibrium_lit_half_spread_bps: S,
@@ -502,17 +492,17 @@ pub struct ButiRindiWernerDarkPoolMetrics<S> {
 pub fn evaluate_buti_rindi_werner_dark_pool_lob_competition<S: Real>(
     spec: &ButiRindiWernerDarkPoolSpec<S>,
 ) -> ButiRindiWernerDarkPoolMetrics<S> {
-    let d_lit = spec.lit_book_inside_depth.max_val(S::from_f64(0.10));
-    let s_tick = spec.baseline_lit_half_spread_bps.max_val(S::from_f64(0.5));
-    let sig_v = spec.fundamental_volatility_bps.max_val(S::from_f64(1.0));
+    let d_lit = spec.lit_book_inside_depth.max_val(S::zero());
+    let s_tick = spec.baseline_lit_half_spread_bps.max_val(S::zero());
+    let sig_v = spec.fundamental_volatility_bps.max_val(S::zero());
     let a_inst = spec
         .institutional_patient_share
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.95));
+        .max_val(S::zero())
+        .min_val(S::one());
     let theta_d = spec
         .dark_pool_accessibility
-        .max_val(S::from_f64(0.02))
-        .min_val(S::from_f64(0.98));
+        .max_val(S::zero())
+        .min_val(S::one());
 
     // Dark migration increases with lit queue depth, tick spread, and patient share,
     // and decreases when fundamental volatility creates midpoint adverse selection
@@ -521,10 +511,10 @@ pub fn evaluate_buti_rindi_werner_dark_pool_lob_competition<S: Real>(
             / (S::one() + S::from_f64(0.05) * sig_v);
     let dark_pool_volume_share = dark_attractiveness / (S::one() + dark_attractiveness);
 
-    let dark_pool_fill_probability = (S::from_f64(0.30)
-        + S::from_f64(0.85) * dark_pool_volume_share)
+    let conditional_fill = (S::from_f64(0.30) + S::from_f64(0.85) * dark_pool_volume_share)
         / (S::one() + S::from_f64(0.25) * d_lit);
 
+    let dark_pool_fill_probability = theta_d * conditional_fill.min_val(S::one());
     // Cream-skimming of uninformed orders into dark pool increases lit adverse selection when d_lit is small
     let cream_skimming_impact =
         S::from_f64(0.28) * dark_pool_volume_share * sig_v / (d_lit + S::from_f64(0.45));
@@ -565,48 +555,123 @@ pub struct LargeHawkesLobResiliencySpec<S> {
 /// Output metrics for [`evaluate_large_hawkes_order_book_resiliency`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LargeHawkesLobResiliencyMetrics<S> {
-    /// Total cumulative replenishment response `G_rep = alpha_rep / beta_rep` per depletion event.
+    /// Integrated direct replenishment response `G_rep = alpha_rep / beta_rep` per depletion event.
     pub cumulative_replenishment_response: S,
-    /// Probability that the inside spread heals before the next aggressive trade arrives in (0, 1).
+    /// Probability of replenishment before the next aggressive trade, including the possibility of neither.
     pub spread_resiliency_probability: S,
-    /// Median inside-spread healing half-life (milliseconds).
+    /// Time for isolated expected widening to halve (ms), infinite if it never halves.
     pub resiliency_half_life_ms: S,
     /// Expected residual spread widening at 250 milliseconds after a trade (bps).
     pub residual_spread_at_250ms_bps: S,
 }
 
-/// Evaluates the Large (2007) Hawkes limit order book resiliency model.
+// Direct response to one depletion. The supplied excitation is a jump
+// in events per second, so the kernel's area is jump / beta.
+fn replenishment_hazard<T: Real>(mu: T, jump: T, beta: T, time: T) -> T {
+    let z = beta * time;
+    let excess = if z.val() > 1. {
+        (jump / beta) * -(-z).exp_m1()
+    } else {
+        jump * time * ql_math::ou_moments::decay_ratio(z)
+    };
+    mu * time + excess
+}
+
+fn replenishment_median_ms<T: Real>(mu: T, jump: T, beta: T) -> T {
+    use std::f64::consts::LN_2;
+    if mu.val() == 0. && jump.val() / beta.val() <= LN_2 {
+        return T::from_f64(f64::INFINITY);
+    }
+    // Bracket on the primal clock and solve in units of the upper bound.
+    // The median can be many orders of magnitude shorter than 1 / mu.
+    let mut unit = LN_2 / mu.val().max(jump.val());
+    while replenishment_hazard(mu.val(), jump.val(), beta.val(), unit) < LN_2 {
+        unit *= 2.;
+    }
+    if !unit.is_finite() {
+        return T::from_f64(f64::INFINITY);
+    }
+    let fraction = ql_math::brent_solve_ad_analytic(
+        |u| replenishment_hazard(mu, jump, beta, u * unit) - LN_2,
+        |root| {
+            let time = root * unit;
+            let response = jump * (-beta * time).exp() * unit;
+            let curvature = if response.val() == 0. {
+                0.
+            } else {
+                -response.val() * beta.val() * unit
+            };
+            (mu * unit + response, curvature)
+        },
+        0.,
+        1.,
+        0.,
+        128,
+    );
+    fraction.unwrap_or_else(|_| T::from_f64(f64::NAN)) * unit * 1000.
+}
+
+fn replenishment_first<T: Real>(mu: T, jump: T, beta: T, aggressive: T) -> T {
+    let scale = mu
+        .val()
+        .max(jump.val())
+        .max(aggressive.val())
+        .max(beta.val());
+    let (m, r, b, c) = (mu / scale, jump / scale, beta / scale, aggressive / scale);
+    // With no baseline, neither event may ever occur. Use the integral
+    // directly near zero to keep derivatives of both jump intensities.
+    let area = jump / beta + aggressive / beta;
+    if mu.val() == 0. {
+        return if area.val() < 1. {
+            jump / beta * ql_math::ou_moments::decay_ratio(area)
+        } else {
+            r / (r + c) * -(-area).exp_m1()
+        };
+    }
+    if aggressive.val() == 0. && !aggressive.has_nonzero_derivative_lanes() {
+        return T::one();
+    }
+    // S(t) = exp(-m t - (r+c) (1-exp(-b t))/b). Separate the probability
+    // of no triggered event ever, which gives the baseline the entire race
+    // even if its own waiting time is arbitrarily long.
+    let mut heal = (-area).exp();
+    let mut trade = T::zero();
+    let rule = ql_math::quadrature::gauss_legendre(24);
+    for (lo, hi) in [(0., 8.), (8., 32.), (32., 128.), (128., 512.)] {
+        for (u, w) in rule.unit_interval() {
+            let t = lo + u * (hi - lo);
+            let e = (-b * t).exp();
+            let survival = (-replenishment_hazard(m, r + c, b, T::from_f64(t))).exp();
+            let remaining = -(-area * e).exp_m1();
+            let weight = survival * (w * (hi - lo));
+            heal += weight * (r * e + m * remaining);
+            trade += weight * c * e;
+        }
+    }
+    heal / (heal + trade)
+}
+
+/// First-event approximation using the baseline plus an exponential jump
+/// from [Large, equation 5](https://users.iems.northwestern.edu/~armbruster/2007msande444/large-06.pdf#page=7)
+/// and [equation 12](https://users.iems.northwestern.edu/~armbruster/2007msande444/large-06.pdf#page=11).
+/// Both triggered hazards use the one supplied decay rate. The competing
+/// trade has no autonomous intensity. The median and residual describe
+/// isolated replenishment, with no subsequent shocks or feedback.
 #[inline]
 pub fn evaluate_large_hawkes_order_book_resiliency<S: Real>(
     spec: &LargeHawkesLobResiliencySpec<S>,
 ) -> LargeHawkesLobResiliencyMetrics<S> {
-    let mu_r = spec.baseline_replenishment_rate.max_val(S::from_f64(0.10));
-    let a_rep = spec
-        .depletion_replenishment_excitation
-        .max_val(S::from_f64(0.10));
-    let b_rep = spec.replenishment_decay_rate.max_val(S::from_f64(0.50));
-    let a_agg = spec
-        .aggressive_order_self_excitation
-        .max_val(S::from_f64(0.05));
-    let ds_bps = spec.depletion_spread_widening_bps.max_val(S::from_f64(0.5));
-
-    let cumulative_replenishment_response = a_rep / b_rep;
-    let instant_heal_hazard = mu_r + a_rep;
-    let spread_resiliency_probability =
-        instant_heal_hazard / (instant_heal_hazard + a_agg + S::from_f64(0.45) * b_rep);
-
-    let eff_heal_rate = mu_r + S::from_f64(0.65) * a_rep - S::from_f64(0.25) * a_agg;
-    let guarded_heal_rate = eff_heal_rate.max_val(S::from_f64(0.25));
-    let resiliency_half_life_ms = S::from_f64(1000.0 * std::f64::consts::LN_2) / guarded_heal_rate;
-
-    let t_250ms = S::from_f64(0.25);
-    let residual_spread_at_250ms_bps = ds_bps * (-guarded_heal_rate * t_250ms).exp();
-
+    let mu = spec.baseline_replenishment_rate.max_val(S::zero());
+    let jump = spec.depletion_replenishment_excitation.max_val(S::zero());
+    let beta = positive_or(spec.replenishment_decay_rate, 0.50);
+    let aggressive = spec.aggressive_order_self_excitation.max_val(S::zero());
+    let widening = spec.depletion_spread_widening_bps.max_val(S::zero());
+    let hazard = replenishment_hazard(mu, jump, beta, S::from_f64(0.25));
     LargeHawkesLobResiliencyMetrics {
-        cumulative_replenishment_response,
-        spread_resiliency_probability,
-        resiliency_half_life_ms,
-        residual_spread_at_250ms_bps,
+        cumulative_replenishment_response: jump / beta,
+        spread_resiliency_probability: replenishment_first(mu, jump, beta, aggressive),
+        resiliency_half_life_ms: replenishment_median_ms(mu, jump, beta),
+        residual_spread_at_250ms_bps: widening * (-hazard).exp(),
     }
 }
 
@@ -640,41 +705,49 @@ pub struct ParlourQueueLimitOrderMetrics<S> {
     pub marginal_limit_order_fill_prob: S,
     /// Critical private impatience threshold `beta^*` below which the trader submits a limit order.
     pub critical_impatience_cutoff: S,
-    /// Equilibrium probability of a limit-order submission vs market order in (0, 1).
+    /// Illustrative aggregate submission propensity, separate from the individual choice.
     pub limit_order_submission_share: S,
     /// Expected net execution surplus of optimal order choice over pure market orders (bps).
     pub optimal_order_choice_surplus_bps: S,
 }
 
-/// Evaluates the Parlour (1998) dynamic queue-depth limit order submission game.
+/// Local queue-depth scenario inspired by [Parlour (1998)](https://academic.oup.com/rfs/article-abstract/11/4/789/1578190).
 #[inline(always)]
 pub fn evaluate_parlour_queue_depth_limit_order_game<S: Real>(
     spec: &ParlourQueueLimitOrderSpec<S>,
 ) -> ParlourQueueLimitOrderMetrics<S> {
-    let q_own = spec.own_side_queue_depth_lots.max_val(S::from_f64(1.0));
-    let q_opp = spec
-        .opposite_side_queue_depth_lots
-        .max_val(S::from_f64(1.0));
-    let s_tick = spec.half_tick_spread_bps.max_val(S::from_f64(0.5));
-    let lam = spec.order_arrival_intensity.max_val(S::from_f64(0.5));
-    let b_wait = spec.impatience_waiting_cost_bps.max_val(S::from_f64(0.02));
+    let own = spec.own_side_queue_depth_lots.max_val(S::zero());
+    let opposite = spec.opposite_side_queue_depth_lots.max_val(S::zero());
+    let half = spec.half_tick_spread_bps.max_val(S::zero());
+    let rate = spec.order_arrival_intensity.max_val(S::zero());
+    let cost = spec.impatience_waiting_cost_bps.max_val(S::zero());
+    let arrivals = rate * (S::one() + opposite / (opposite + 8.) * 0.35);
 
-    // Parlour (1998) Propositions 1 & 2:
-    // Longer own-side queue Q_own lowers fill probability; longer opposite-side queue Q_opp
-    // encourages opposite-side traders to submit market orders against Q_own, raising fill probability!
-    let opp_crowding_boost = S::one() + S::from_f64(0.35) * (q_opp / (q_opp + S::from_f64(8.0)));
-    let marginal_limit_order_fill_prob = (lam * opp_crowding_boost)
-        / (lam * opp_crowding_boost + q_own + S::from_f64(0.25) * b_wait * q_own);
-
-    let critical_impatience_cutoff = (S::from_f64(2.0) * s_tick * marginal_limit_order_fill_prob)
-        / (S::one() + S::from_f64(0.15) * q_own);
-    let limit_order_submission_share =
-        critical_impatience_cutoff / (critical_impatience_cutoff + b_wait * S::from_f64(4.0));
-
-    let net_limit_gain =
-        S::from_f64(2.0) * s_tick * marginal_limit_order_fill_prob - b_wait * (q_own / lam);
-    let optimal_order_choice_surplus_bps = S::from_f64(0.5)
-        * (net_limit_gain + (net_limit_gain * net_limit_gain + S::from_f64(0.25)).sqrt());
+    // In this scenario a patient trader earns 2h on a fill and pays
+    // beta * Q / lambda to wait. The fill probability also depends on beta.
+    let (
+        marginal_limit_order_fill_prob,
+        critical_impatience_cutoff,
+        limit_order_submission_share,
+        optimal_order_choice_surplus_bps,
+    ) = if rate.val() == 0. {
+        (S::zero(), S::zero(), S::zero(), S::zero())
+    } else if own.val() == 0. {
+        (S::one(), S::from_f64(f64::INFINITY), S::one(), half * 2.)
+    } else {
+        let volume = arrivals + own;
+        let fill = arrivals / (volume + cost * own * 0.25);
+        let gain = half * 2. * fill - cost * (own / rate);
+        // Positive root of beta (1 + beta Q/(4 volume)) = target.
+        let target = half * (arrivals / volume) * (rate / own) * 2.;
+        let threshold = target / ((S::one() + (S::one() + own / volume * target).sqrt()) * 0.5);
+        let share = if threshold.val() == 0. {
+            S::zero()
+        } else {
+            threshold / (threshold + cost * 4.)
+        };
+        (fill, threshold, share, gain.max_val(S::zero()))
+    };
 
     ParlourQueueLimitOrderMetrics {
         marginal_limit_order_fill_prob,
@@ -722,18 +795,10 @@ pub struct FoucaultKadanKandelMakeTakeMetrics<S> {
 pub fn evaluate_foucault_kadan_kandel_make_take_liquidity_cycles<S: Real>(
     spec: &FoucaultKadanKandelMakeTakeSpec<S>,
 ) -> FoucaultKadanKandelMakeTakeMetrics<S> {
-    let h = spec.tick_half_spread.max_val(S::from_f64(1e-4));
-    let r_make = spec.maker_rebate;
-    let f_take = spec.taker_fee;
-    let v_gain = spec.taker_valuation_gain;
-    let c_m = spec.maker_monitoring_cost.max_val(S::from_f64(1e-4));
-    let c_t = S::from_f64(1.20) * c_m;
-
-    let pi_m = (h + r_make).max_val(S::from_f64(1e-4));
-    let pi_t = (v_gain - h - f_take).max_val(S::from_f64(1e-4));
-
-    let mu_m = pi_m / c_m;
-    let mu_t = pi_t / c_t;
+    let h = positive_or(spec.tick_half_spread, 1e-4);
+    let cost = positive_or(spec.maker_monitoring_cost, 1e-4);
+    let mu_m = positive_or(h + spec.maker_rebate, 1e-4) / cost;
+    let mu_t = positive_or(spec.taker_valuation_gain - h - spec.taker_fee, 1e-4) / cost / 1.2;
     let dur = S::one() / mu_m + S::one() / mu_t;
     let trade_rate = S::one() / dur;
 
@@ -783,18 +848,15 @@ pub struct ParlourLimitOrderCrowdingMetrics<S> {
 pub fn evaluate_parlour_limit_order_queue_crowding_execution<S: Real>(
     spec: &ParlourLimitOrderCrowdingSpec<S>,
 ) -> ParlourLimitOrderCrowdingMetrics<S> {
-    let h = spec.tick_half_spread.max_val(S::from_f64(1e-4));
-    let q_own = spec.own_side_queue_depth.max_val(S::from_f64(0.1));
-    let q_opp = spec.opposite_side_queue_depth.max_val(S::from_f64(0.1));
-    let mu_mo = spec.market_order_arrival_rate.max_val(S::from_f64(0.1));
-    let beta_u = spec.trader_urgency_beta.max_val(S::from_f64(1e-4));
-
-    // Longer own-side queue reduces fill probability; thicker opposite-side queue crowds out opposite limit orders into market orders that hit own side
-    let opp_boost = S::one() + S::from_f64(0.15) * (q_opp / (q_opp + S::from_f64(5.0)));
-    let p_fill = ((mu_mo * opp_boost) / (mu_mo * opp_boost + q_own)).min_val(S::from_f64(0.99));
-
-    // Marginal trader indifferent between paying +h now vs earning -h with probability p_fill
-    let beta_star = h * (S::one() + p_fill) / (S::one() - p_fill).max_val(S::from_f64(1e-3));
+    let h = positive_or(spec.tick_half_spread, 1e-4);
+    let q_own = positive_or(spec.own_side_queue_depth, 0.1);
+    let q_opp = spec.opposite_side_queue_depth.max_val(S::zero());
+    let beta_u = positive_or(spec.trader_urgency_beta, 1e-4);
+    let opp_boost = S::one() + (q_opp / (q_opp + 5.)) * 0.15;
+    let arrivals = spec.market_order_arrival_rate.max_val(S::zero()) * opp_boost;
+    let p_fill = arrivals / (arrivals + q_own);
+    // h (1+p)/(1-p) in terms of odds stays finite when p rounds to one.
+    let beta_star = h * (S::one() + arrivals / q_own * 2.);
     let mo_share = beta_u / (beta_u + beta_star);
     let surplus = mo_share * (beta_u - h) + (S::one() - mo_share) * p_fill * (beta_u + h);
 
@@ -838,18 +900,18 @@ pub struct BiaisMartimortRochetLiquiditySupplyMetrics<S: Real> {
     pub equilibrium_execution_transfer_cost: S,
 }
 
-/// Evaluates the Biais, Martimort & Rochet (2000) competing-mechanisms limit-order book equilibrium,
-/// showing that $N$ oligopolistic liquidity suppliers earn strictly positive rents above competitive
-/// Glosten (1994) marginal cost and induce nonlinear downward quantity distortion that vanishes as $N \to \infty$.
+/// Local price schedule inspired by Biais, Martimort and Rochet (2000). Adverse selection leaves an information
+/// wedge even as the oligopoly markup tends to one, consistent with the
+/// [competitive limit](https://www.princeton.edu/~markus/teaching/Eco575/04_Biais_Martimore_Rochet2000.pdf#page=4).
 #[inline]
 pub fn evaluate_biais_martimort_rochet_competing_liquidity_supply<S: Real>(
     spec: &BiaisMartimortRochetLiquiditySupplySpec<S>,
 ) -> BiaisMartimortRochetLiquiditySupplyMetrics<S> {
     let n_mm = spec.competing_liquidity_providers.max_val(S::from_f64(1.5));
-    let sig_v = spec.adverse_selection_volatility.max_val(S::from_f64(1e-4));
-    let gam_mm = spec.dealer_inventory_curvature.max_val(S::from_f64(1e-3));
-    let q = spec.institutional_order_quantity.max_val(S::from_f64(0.05));
-    let sig_th = spec.hedging_motive_dispersion.max_val(S::from_f64(0.05));
+    let sig_v = spec.adverse_selection_volatility.max_val(S::zero());
+    let gam_mm = spec.dealer_inventory_curvature.max_val(S::zero());
+    let q = spec.institutional_order_quantity.max_val(S::zero());
+    let sig_th = positive_or(spec.hedging_motive_dispersion, 0.05);
 
     let markup = n_mm / (n_mm - S::one()).max_val(S::from_f64(0.25));
     let info_ratio = sig_v / sig_th;
@@ -904,13 +966,13 @@ pub struct GlostenOpenLimitOrderBookMetrics<S: Real> {
 pub fn evaluate_glosten_open_limit_order_book_upper_tail_spread<S: Real>(
     spec: &GlostenOpenLimitOrderBookSpec<S>,
 ) -> GlostenOpenLimitOrderBookMetrics<S> {
-    let sig_v = spec.fundamental_value_volatility.max_val(S::from_f64(1e-4));
+    let sig_v = spec.fundamental_value_volatility.max_val(S::zero());
     let alpha = spec
         .adverse_selection_intensity
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.95));
-    let lam_q = spec.order_size_decay_lambda.max_val(S::from_f64(0.05));
-    let q = spec.executed_order_quantity.max_val(S::from_f64(0.01));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let lam_q = positive_or(spec.order_size_decay_lambda, 0.05);
+    let q = spec.executed_order_quantity.max_val(S::zero());
 
     let slope = sig_v * alpha;
     let half_spread_zero = slope / lam_q;
@@ -965,10 +1027,8 @@ pub struct FoucaultOrderPlacementPickOffMetrics<S: Real> {
 pub fn evaluate_foucault_order_placement_pick_off_risk_spread<S: Real>(
     spec: &FoucaultOrderPlacementPickOffSpec<S>,
 ) -> FoucaultOrderPlacementPickOffMetrics<S> {
-    let sig_v = spec
-        .fundamental_innovation_volatility
-        .max_val(S::from_f64(1e-3));
-    let l_val = spec.private_valuation_dispersion.max_val(S::from_f64(0.05));
+    let sig_v = spec.fundamental_innovation_volatility.max_val(S::zero());
+    let l_val = positive_or(spec.private_valuation_dispersion, 0.05);
     let th_exp = spec
         .order_expiration_probability
         .max_val(S::from_f64(0.02))
@@ -1093,19 +1153,18 @@ pub struct HarrisMinimumTickSpreadMetrics<S: Real> {
 pub fn evaluate_harris_minimum_tick_size_discrete_spread_depth<S: Real>(
     spec: &HarrisMinimumTickSpreadSpec<S>,
 ) -> HarrisMinimumTickSpreadMetrics<S> {
-    let tick = spec.minimum_tick_size.max_val(S::from_f64(1e-4));
-    let s_lat = spec.latent_continuous_spread.max_val(S::from_f64(1e-4));
-    let p0 = spec.stock_price_level.max_val(S::from_f64(1.0));
-    let eta = spec.queue_depth_elasticity.max_val(S::from_f64(0.10));
+    let tick = positive_or(spec.minimum_tick_size, 1e-4);
+    let s_lat = positive_or(spec.latent_continuous_spread, 1e-4);
+    let p0 = positive_or(spec.stock_price_level, 1.);
+    let eta = spec.queue_depth_elasticity.max_val(S::zero());
 
     let z_bind = (tick - s_lat) / (S::from_f64(0.45) * s_lat);
     let p_bind = z_bind.norm_cdf();
 
     let diff = s_lat - tick;
-    let smooth_excess =
-        S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(0.15) * tick * tick).sqrt());
-    let s_disc = tick + smooth_excess;
-    let spread_bps = S::from_f64(10_000.0) * s_disc / p0;
+    let radius = ql_math::scaled_math::hypot(diff, tick * 0.15_f64.sqrt());
+    let s_disc = tick + (diff * 0.5 + radius * 0.5);
+    let spread_bps = s_disc / p0 * 10_000.;
 
     let tick_rent = tick / s_lat;
     let depth_mult = S::one() + eta * p_bind * tick_rent;

@@ -76,9 +76,26 @@ fn federal_reserve_and_historical_libor_observance() {
 fn taiwan_stock_exchange_closures_include_settlement_only_days() {
     let c = C::taiwan_tsec();
     for (ymd, open) in [
-        (20020208, true),
+        // https://www.twse.com.tw/docs1/data01/market/public_html/91.htm
+        // February 7 and 8 were for settlement of trades through February 6.
+        (20020206, true),
+        (20020207, false),
+        (20020208, false),
         (20020211, false),
+        (20020218, true),
+        (20100115, true),
+        (20100206, true), // Saturday trading session
+        (20100211, false),
+        (20100219, false),
+        (20210205, true), // the exchange reported 1,838,393 transactions
+        (20210208, false),
+        (20240206, false),
+        (20240724, false),
+        (20240725, false),
+        (20241031, false),
         (20250929, false),
+        (20260710, false),
+        (20261023, false),
         (20271025, false),
         (20270201, true),
         (20270202, false),
@@ -98,4 +115,21 @@ fn taiwan_stock_exchange_closures_include_settlement_only_days() {
             .unwrap(),
         d(20270211)
     );
+    assert_eq!(
+        c.try_advance(d(20100205), Period::Days(1), Following, false)
+            .unwrap(),
+        d(20100206)
+    );
+    // Every nonzero-volume session in TWSE's monthly FMTQIK reports through
+    // 24 December 2026. https://www.twse.com.tw/en/trading/historical/fmtqik.html
+    let mut digest = 14695981039346656037_u64;
+    let mut count = 0;
+    for serial in d(20020101).days()..=d(20261224).days() {
+        if c.is_business_day(Date::from_days(serial)) {
+            digest = (digest ^ serial as u64).wrapping_mul(1099511628211);
+            count += 1;
+        }
+    }
+    assert_eq!(count, 6150);
+    assert_eq!(digest, 13_775_260_223_994_853_486);
 }

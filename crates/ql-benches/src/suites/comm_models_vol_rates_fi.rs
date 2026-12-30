@@ -139,9 +139,9 @@ pub fn benchmark_global_essvi_sinkhorn_mot_ift(scale: usize) -> ComparisonRow {
 }
 
 pub fn benchmark_g2_bermudan_fft_conv_cheyette_cir(scale: usize) -> ComparisonRow {
-    fn eval<T: Real>(x: [T; 7]) -> [T; 2] {
+    fn eval<T: Real>(x: [T; 7]) -> [T; 3] {
         let c = T::from_f64;
-        let g2 = ql_rates::G2BermudanFftSpec {
+        let mut g2 = ql_rates::G2BermudanFftSpec {
             forward: x[0],
             strike: c(0.03),
             maturity: c(4.0),
@@ -155,6 +155,9 @@ pub fn benchmark_g2_bermudan_fft_conv_cheyette_cir(scale: usize) -> ComparisonRo
             grid_width: c(7.0),
             discount: c(0.92),
         };
+        // Retain the two-date conditional price and exercise a full FFT step.
+        let two = ql_rates::try_price_g2_bermudan_fft(&g2).unwrap().price;
+        g2.exercise_times.push(c(3.0));
         let cir = ql_rates::CheyetteCirSmileSpec {
             forward: x[0],
             strike: c(0.032),
@@ -166,6 +169,7 @@ pub fn benchmark_g2_bermudan_fft_conv_cheyette_cir(scale: usize) -> ComparisonRo
             correlation: c(-0.35),
         };
         [
+            two,
             ql_rates::try_price_g2_bermudan_fft(&g2).unwrap().price,
             ql_rates::try_price_cheyette_cir_smile(&cir).unwrap().price,
         ]
@@ -174,7 +178,7 @@ pub fn benchmark_g2_bermudan_fft_conv_cheyette_cir(scale: usize) -> ComparisonRo
     let h = [1e-5; 7];
     run_dual_fd_comparison(
         "192_g2_bermudan_fft_conv_cheyette_cir",
-        "2D G2++ Bermudan FFT & Cheyette-CIR COS 7-param central FD vs single-pass Dual<7> AD",
+        "Two- and three-date G2++ Bermudan FFT & Cheyette-CIR COS 7-param central FD vs single-pass Dual<7> AD",
         light_config(scale),
         1e-6,
         x0,

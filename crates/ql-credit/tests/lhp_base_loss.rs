@@ -251,3 +251,397 @@ fn okane_mapping_differences_two_base_legs_not_two_excess_legs() {
     );
     assert!(v.bespoke_tranche_par_spread_bps > 0.);
 }
+
+fn flat_okane<T: ql_ad::Real>(
+    p: T,
+    rho: T,
+    nu: T,
+    k: T,
+) -> ql_credit::OKaneBespokeBaseCorrelationReport<T> {
+    ql_credit::price_okane_bespoke_tranche_and_student_t_basket(
+        &ql_credit::OKaneBespokeBaseCorrelationSpec {
+            index_detachments: vec![T::from_f64(0.03), T::from_f64(0.12)],
+            index_base_correlations: vec![rho; 2],
+            index_expected_loss: T::from_f64(0.06),
+            bespoke_hazard_rates: vec![-(-p).ln_1p(); 3],
+            bespoke_recovery_rate: T::from_f64(0.4),
+            bespoke_attachment: T::from_f64(0.02),
+            bespoke_detachment: k,
+            strike_mapping_exponent_gamma: T::one(),
+            student_t_dof_nu: nu,
+            maturity: T::one(),
+            risk_free_rate: T::zero(),
+        },
+    )
+}
+
+#[test]
+fn student_senior_uses_the_common_scale_at_small_and_large_degrees_of_freedom() {
+    // Integrate the noncentral-t survival of the LHP loss over [K,LGD].
+    for (p, rho, nu, k, loss, tail) in [
+        (
+            0.09516258196404043,
+            0.40006943287312546,
+            6.,
+            0.1,
+            0.03900177420933181,
+            0.12689683724466055,
+        ),
+        (0.1, 0., 6., 0.09, 0.012498090519835863, 0.03314550026377369),
+        (
+            0.01,
+            0.3,
+            8.,
+            0.45,
+            3.630482232082093e-6,
+            0.05521453340194163,
+        ),
+        (
+            0.01,
+            0.7,
+            2.,
+            0.09,
+            0.006780570003681532,
+            0.5194979618654487,
+        ),
+        (
+            0.01,
+            0.4,
+            1.,
+            0.04,
+            0.008019424932756501,
+            0.45227744249483387,
+        ),
+        (0.995, 0.9, 6., 0.53, 0.9867764649851944, 0.5630278036985402),
+        (0.1, 0.25, 1e6, 0.16, 0.008652007763506147, 0.),
+    ] {
+        let v = flat_okane(p, rho, nu, k);
+        close(v.student_t_copula_senior_tranche_loss, loss, 4e-13);
+        close(v.student_t_tail_dependence_lambda, tail, 2e-14);
+    }
+    let limiting = flat_okane(0.1, 0.35, 1e14, 0.1);
+    close(
+        limiting.student_t_copula_senior_tranche_loss,
+        limiting.gaussian_copula_senior_tranche_loss,
+        1e-14,
+    );
+    for rho in [0.2, 0.95] {
+        let half = flat_okane(0.5, rho, 6., 0.3);
+        // Median threshold zero makes the mixing scale immaterial.
+        close(
+            half.student_t_copula_senior_tranche_loss,
+            half.gaussian_copula_senior_tranche_loss,
+            1e-14,
+        );
+    }
+    close(
+        flat_okane(0.2, 1., 5., 0.04).student_t_copula_senior_tranche_loss,
+        0.2,
+        2e-15,
+    );
+    close(
+        flat_okane(0.1, 0.2, 6., 0.6).student_t_copula_senior_tranche_loss,
+        0.,
+        0.,
+    );
+}
+
+#[test]
+fn student_senior_shape_and_correlation_have_signed_risk() {
+    // Five-point finite differences of the noncentral-t integral. The
+    // mixed derivatives differentiate both the threshold and mixing law.
+    let v = Dual2::<4>::variable;
+    let report = flat_okane(v(0.1, 0), v(0.35, 1), v(6., 2), v(0.1, 3));
+    let loss = report.student_t_copula_senior_tranche_loss;
+    close(loss.val, 0.03807267506966866, 5e-14);
+    for (x, y) in loss.d1.into_iter().zip([
+        0.546745023835,
+        0.074162475744,
+        -0.001109995879,
+        -0.327621713132,
+    ]) {
+        close(x, y, 2e-10);
+    }
+    close(loss.d2[2][0], -0.00075695366, 2e-10);
+    close(loss.d2[2][1], 0.00189587516, 2e-10);
+    close(loss.d2[2][2], 0.00033993979, 2e-10);
+    close(loss.d2[3][2], -0.00136569325, 2e-10);
+    let tail = report.student_t_tail_dependence_lambda;
+    close(tail.d1[1], 0.33441662652, 2e-10);
+    close(tail.d1[2], -0.02701011009, 2e-10);
+    close(tail.d2[2][1], -0.04014363275, 2e-10);
+}
+
+#[test]
+fn schloegl_okane_tranches_partition_the_same_student_marginal() {
+    use ql_credit::{
+        SchloeglOKaneTrancheSpec, evaluate_schloegl_okane_distributional_tranche_loss,
+    };
+    let value = |p, rho, tau, a, d| {
+        evaluate_schloegl_okane_distributional_tranche_loss(&SchloeglOKaneTrancheSpec {
+            portfolio_default_probability: p,
+            asset_correlation: rho,
+            student_t_inv_dof: tau,
+            attachment_point: a,
+            detachment_point: d,
+            recovery_rate: 0.4,
+        })
+    };
+    // Two independent noncentral-t stop-loss differences. The second
+    // tranche has a negative spread difference against its Gaussian quote.
+    for (p, rho, tau, a, d, g, t) in [
+        (
+            0.045,
+            0.24,
+            0.125,
+            0.07,
+            0.12,
+            0.05014019554188601,
+            0.07221810454260892,
+        ),
+        (
+            0.2,
+            0.3,
+            0.2,
+            0.04,
+            0.17,
+            0.47612208400510764,
+            0.4602807649692157,
+        ),
+    ] {
+        let v = value(p, rho, tau, a, d);
+        close(v.gaussian_lhp_tranche_loss, g, 3e-13);
+        close(v.student_t_lhp_tranche_loss, t, 3e-13);
+        let bps = |x| 2000. * x / (1. - 0.5 * x);
+        close(v.student_t_tranche_spread_bps, bps(t), 1e-8);
+        close(v.tail_copula_spread_surcharge_bps, bps(t) - bps(g), 1e-8);
+        let cuts = [0., a, d, 0.6];
+        let loss: f64 = cuts
+            .windows(2)
+            .map(|w| (w[1] - w[0]) * value(p, rho, tau, w[0], w[1]).student_t_lhp_tranche_loss)
+            .sum();
+        close(loss, 0.6 * p, 5e-14);
+        let limiting = value(p, rho, 0., a, d);
+        close(
+            limiting.student_t_lhp_tranche_loss,
+            limiting.gaussian_lhp_tranche_loss,
+            0.,
+        );
+        close(limiting.tail_copula_spread_surcharge_bps, 0., 0.);
+    }
+}
+
+#[test]
+fn okane_base_quotes_keep_the_exact_legs_and_the_strike_derivative() {
+    use ql_credit::{
+        OKaneCdoBaseCorrelationTrancheSpec, evaluate_okane_cdo_base_correlation_tranche,
+    };
+    let price = |pd: f64, rho: f64, a: f64, d: f64| {
+        evaluate_okane_cdo_base_correlation_tranche(&OKaneCdoBaseCorrelationTrancheSpec {
+            portfolio_hazard_rate_lambda: -(-pd).ln_1p() / 5.,
+            recovery_rate_r: 0.4,
+            attachment_point_k1: a,
+            detachment_point_k2: d,
+            base_correlation_k1_rho1: rho,
+            base_correlation_k2_rho2: rho,
+            ois_discount_rate_r: 0.,
+            maturity_years_t: 5.,
+        })
+    };
+    let det = price(0.1, 0., 0.04, 0.09);
+    close(det.equity_base_tranche_expected_loss_k1, 0.04, 1e-16);
+    close(det.senior_base_tranche_expected_loss_k2, 0.06, 1e-16);
+    close(det.mezzanine_expected_tranche_loss_etl, 0.4, 1e-15);
+    // With no common exposure, integrate deterministic losses at coupon dates.
+    close(
+        det.mezzanine_fair_running_spread_bps,
+        859.8201618056432,
+        5e-12,
+    );
+    close(det.detachment_monotonicity_derivative, 0., 0.);
+    let zero = price(0., 0.4, 0., 0.03);
+    assert_eq!(zero.mezzanine_fair_running_spread_bps, 0.);
+    let tiny = price(0.2, 0.35, 0.1, 0.1_f64.next_up());
+    let tail =
+        norm_cdf((inv_norm_cdf(0.2) - 0.65_f64.sqrt() * inv_norm_cdf(0.1 / 0.6)) / 0.35_f64.sqrt());
+    close(tiny.mezzanine_expected_tranche_loss_etl, tail, 3e-15);
+    close(tiny.detachment_monotonicity_derivative, tail, 3e-15);
+}
+
+#[test]
+fn strike_mapping_distinguishes_divergent_and_indeterminate_loss_ratios() {
+    use ql_credit::{
+        OKaneBespokeBaseCorrelationSpec, price_okane_bespoke_tranche_and_student_t_basket,
+    };
+    let mark = |h, idx, gamma| {
+        price_okane_bespoke_tranche_and_student_t_basket(&OKaneBespokeBaseCorrelationSpec {
+            index_detachments: vec![0.03, 0.12],
+            index_base_correlations: vec![0.2, 0.4],
+            index_expected_loss: idx,
+            bespoke_hazard_rates: vec![h],
+            bespoke_recovery_rate: 0.4,
+            bespoke_attachment: 0.04,
+            bespoke_detachment: 0.10,
+            strike_mapping_exponent_gamma: gamma,
+            student_t_dof_nu: 6.,
+            maturity: 1.,
+            risk_free_rate: 0.,
+        })
+    };
+    let empty = mark(0., 0.06, 1.);
+    assert_eq!(empty.mapped_standard_detachment, f64::INFINITY);
+    assert_eq!(empty.mapped_detachment_base_corr, 0.4);
+    let unidentified = mark(0., 0., 1.);
+    assert!(unidentified.mapped_standard_detachment.is_nan());
+    assert!(unidentified.mapped_detachment_base_corr.is_nan());
+    assert_eq!(unidentified.bespoke_tranche_expected_loss_lhp, 0.);
+    let tiny = mark(1e-320, 0.06, 0.5);
+    relative(
+        tiny.mapped_standard_detachment,
+        0.1 * 0.1_f64.sqrt() / 1e-320_f64.sqrt(),
+        1e-13,
+    );
+    close(empty.bespoke_tranche_par_spread_bps, 0., 0.);
+    close(empty.student_t_copula_senior_tranche_loss, 0., 0.);
+    let small = mark(1e-20, 1.2e-20, 1.);
+    relative(small.bespoke_expected_loss, 6e-21, 2e-15);
+    close(small.mapped_standard_detachment, 0.2, 2e-15);
+    let no_map = mark(0., 0., 0.);
+    close(no_map.mapped_standard_attachment, 0.04, 0.);
+    close(no_map.mapped_standard_detachment, 0.1, 0.);
+}
+
+#[test]
+fn student_senior_resolves_excess_loss_near_the_recovery_cap() {
+    // Integrate over strike and the Gaussian factor, using the lower
+    // regularized gamma function for the conditional exceedance.
+    for (rho, k, loss) in [
+        (0.2, 0.599, 1.3628905466516477e-16),
+        (0.2, 0.6_f64.next_down(), 1.3491275219606094e-69),
+        (0.04, 0.59999999999, 6.223930657585509e-246),
+    ] {
+        relative(
+            flat_okane(0.01, rho, 6., k).student_t_copula_senior_tranche_loss,
+            loss,
+            2e-12,
+        );
+    }
+}
+
+#[test]
+fn mapped_correlations_reject_missing_and_infeasible_strips() {
+    use ql_credit::{
+        OKaneBespokeBaseCorrelationSpec, price_okane_bespoke_tranche_and_student_t_basket as report,
+    };
+    let mut s = OKaneBespokeBaseCorrelationSpec {
+        index_detachments: vec![0.03, 0.07, 0.1, 0.15],
+        index_base_correlations: vec![0.35, 0.4, 0.45, 0.5],
+        index_expected_loss: 0.04,
+        bespoke_hazard_rates: vec![0.02; 5],
+        bespoke_recovery_rate: 0.4,
+        bespoke_attachment: 0.03,
+        bespoke_detachment: 0.1,
+        strike_mapping_exponent_gamma: 1.,
+        student_t_dof_nu: 6.,
+        maturity: 5.,
+        risk_free_rate: 0.03,
+    };
+    let v = report(&s);
+    // Integrate the Gaussian base caps over the market factor at the 20
+    // payment dates, with the terminal mapped strikes held fixed.
+    close(
+        v.bespoke_tranche_expected_loss_lhp,
+        0.28434495157052225,
+        1e-14,
+    );
+    close(
+        v.bespoke_tranche_par_spread_bps * 4.027444001557792 / 1e4,
+        0.2627506016379831,
+        1e-13,
+    );
+    s.index_base_correlations.clear();
+    let absent = report(&s);
+    assert!(absent.mapped_detachment_base_corr.is_nan());
+    assert!(absent.bespoke_tranche_par_spread_bps.is_nan());
+    s.index_detachments.clear();
+    assert!(report(&s).mapped_attachment_base_corr.is_nan());
+    s.strike_mapping_exponent_gamma = 0.;
+    s.bespoke_attachment = 0.04;
+    s.bespoke_hazard_rates = vec![-0.9_f64.ln() / 5.];
+    // The following two base-cap differences are negative and above
+    // layer width, respectively.
+    for (d, corr) in [(0.1, vec![0., 0.99]), (0.05, vec![0.99, 0.])] {
+        s.index_detachments = vec![0.04, d];
+        s.bespoke_detachment = d;
+        s.index_base_correlations = corr;
+        let z = report(&s);
+        assert!(z.bespoke_tranche_expected_loss_lhp.is_nan());
+        assert!(z.bespoke_tranche_par_spread_bps.is_nan());
+        assert!(z.gaussian_copula_senior_tranche_loss.is_finite());
+    }
+}
+
+#[test]
+fn okane_coupon_dates_check_calendar_consistency_and_shared_risk() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_credit::{
+        OKaneCdoBaseCorrelationTrancheSpec, evaluate_okane_cdo_base_correlation_tranche as report,
+    };
+    let c = Dual2::<1>::from_value;
+    let mut s = OKaneCdoBaseCorrelationTrancheSpec {
+        portfolio_hazard_rate_lambda: Dual2::variable(0.018, 0),
+        recovery_rate_r: c(0.4),
+        attachment_point_k1: c(0.03),
+        detachment_point_k2: c(0.07),
+        base_correlation_k1_rho1: c(0.24),
+        base_correlation_k2_rho2: c(0.36),
+        ois_discount_rate_r: c(0.03),
+        maturity_years_t: c(5.),
+    };
+    let x = report(&s).mezzanine_fair_running_spread_bps;
+    close(x.val * 4.144701422431229 / 1e4, 0.2380422993547262, 2e-13);
+    close(x.d1[0], 44670.9390542, 2e-6);
+    close(x.d2[0][0], 416668.20, 0.1);
+    // The shorter scenario ends with positive loss but the base caps
+    // cross at an intermediate date, so the quote is unavailable.
+    s.maturity_years_t = c(0.25);
+    let short = report(&s);
+    assert!(short.mezzanine_expected_tranche_loss_etl.val > 0.);
+    assert!(short.mezzanine_fair_running_spread_bps.val.is_nan());
+
+    // Before attachment the small-hazard loss vanishes through order
+    // two for both of these correlations. From zero attachment it has
+    // the whole pool's jet, scaled by the layer thickness.
+    s.portfolio_hazard_rate_lambda = Dual2::variable(0., 0);
+    s.ois_discount_rate_r = c(0.);
+    let flat = report(&s).mezzanine_fair_running_spread_bps;
+    assert_eq!(flat.into_parts(), c(0.).into_parts());
+    s.attachment_point_k1 = c(0.);
+    let equity = report(&s).mezzanine_fair_running_spread_bps;
+    let scale = 0.6 / 0.07;
+    close(equity.d1[0], scale * 1e4, 1e-9);
+    close(equity.d2[0][0], scale * (scale - 1.) * 0.25 * 1e4, 1e-8);
+
+    // At PD=ρ=1/2 loss is uniform. A shared taped correlation must
+    // retain the half-loss limit between adjacent strikes.
+    let tape = TapeScope::guard_with_hessian();
+    let c = TapeVar::from_f64;
+    let rho = TapeScope::with_active(|tx| tx.input(0.5));
+    let y = report(&OKaneCdoBaseCorrelationTrancheSpec {
+        portfolio_hazard_rate_lambda: c(std::f64::consts::LN_2),
+        recovery_rate_r: c(0.4),
+        attachment_point_k1: c(0.3),
+        detachment_point_k2: c(0.3_f64.next_up()),
+        base_correlation_k1_rho1: rho,
+        base_correlation_k2_rho2: rho,
+        ois_discount_rate_r: c(0.),
+        maturity_years_t: c(1.),
+    });
+    let (loss, grad, hess) = tape
+        .stop()
+        .unwrap()
+        .value_grad_and_hessian(&y.mezzanine_expected_tranche_loss_etl, &[rho]);
+    close(loss, 0.5, 1e-14);
+    close(grad[0], 0., 1e-14);
+    close(hess[0][0], 0., 1e-13);
+}

@@ -1,9 +1,13 @@
 //! CSRC Order 180 bondholder-meeting, conversion, and trustee-enforcement game.
 //! Legal inputs are supplied facts; the kernel deliberately does not infer a
 //! meeting coalition or a statutory threshold omitted by the contract.
+//! Self-convening uses only the acting holder's registered par. Terminal
+//! marks are per remaining bond. Shares and unsettled share entitlements
+//! use share par, puts and conversion tails carry their stated cash value.
+//! Enforcement receipts replace the defaulted principal in terminal wealth.
 use super::{
     CertificateScopeV11, ExactCoverageV11, ExactProfileV11, HistoryStepV11, V11Game, V11Values,
-    v11_mul, v11_solve, v11_verify,
+    v11_solve, v11_verify,
 };
 use crate::{
     ActorIdV11, CbPricingError, ChinaExchangeCalendar, ExactCertificateV11, ExactEdgeV11,
@@ -250,6 +254,8 @@ pub struct W17K3aStateV17 {
     pub recovery_fen: ExactRatio,
     pub holder_recoveries_fen: BTreeMap<ActorIdV11, ExactRatio>,
     pub residual_cash_fen: ExactRatio,
+    /// One-shot notices, ballots, guarantee offers, claim receipts and
+    /// dated lot elections. Preserve these records when resuming a game.
     pub processed_ids: BTreeSet<String>,
     pub history: HistoryV11,
     pub registered_shares: BTreeMap<(BondSeriesIdV17, ActorIdV11), u64>,
@@ -292,12 +298,6 @@ fn at_le(a: &ExactRatio, b: &ExactRatio) -> Result<bool, CbPricingError> {
 }
 fn at_ge(a: &ExactRatio, b: &ExactRatio) -> Result<bool, CbPricingError> {
     Ok(a.checked_cmp(b)? != Ordering::Less)
-}
-fn add(a: &ExactRatio, b: &ExactRatio) -> Result<ExactRatio, CbPricingError> {
-    a.plus(b)
-}
-fn mul(a: &ExactRatio, b: &ExactRatio) -> Result<ExactRatio, CbPricingError> {
-    a.times(b)
 }
 fn div(a: &ExactRatio, b: &ExactRatio) -> Result<ExactRatio, CbPricingError> {
     if b.numerator == 0 {
@@ -350,10 +350,7 @@ fn is_recused(l: &W17K3aBondLotV17) -> bool {
         || l.other_conflict
 }
 fn exact_from_ratio(r: &ExactRatio) -> Result<ExactValueV11, CbPricingError> {
-    ExactValueV11::new(
-        i128::try_from(r.numerator).map_err(|_| bad("exact value overflow"))?,
-        r.denominator,
-    )
+    ExactValueV11::magnitude(false, r.numerator, r.denominator)
 }
 
 pub fn validate_w17_k3a_config_v17(c: &W17K3aConfigV17) -> Result<(), CbPricingError> {
@@ -378,11 +375,17 @@ pub fn validate_w17_k3a_config_v17(c: &W17K3aConfigV17) -> Result<(), CbPricingE
         || c.credit_providers.contains(&c.trustee)
         || c.affiliates.contains(&c.trustee)
         || c.related_parties.contains(&c.trustee)
+        || c.debt_successors.contains(&c.trustee)
     {
         return Err(bad("trustee has an issuer/credit conflict"));
     }
-    if c.max_actions_per_stage == 0 {
-        return Err(bad("max_actions_per_stage must be positive"));
+    if c.max_actions_per_stage == 0
+        || c.limits.max_depth == 0
+        || c.limits.max_depth > 256
+        || c.limits.max_histories == 0
+        || c.limits.max_action_evaluations == 0
+    {
+        return Err(bad("invalid meeting-game resource limits"));
     }
     if c.terms.is_empty() || !unique(c.terms.iter().map(|x| x.series_id.clone())) {
         return Err(bad("series IDs must be nonempty and unique"));
@@ -398,6 +401,7 @@ pub fn validate_w17_k3a_config_v17(c: &W17K3aConfigV17) -> Result<(), CbPricingE
         if !(t.issue_end < t.conversion_from
             && t.conversion_from <= t.conversion_through
             && t.conversion_through < t.maturity_at
+            && t.issue_end <= t.put_from
             && t.put_from <= t.put_through
             && t.put_through < t.put_reschedule_floor
             && t.maturity_at <= t.settlement_at
@@ -429,7 +433,10 @@ pub fn validate_w17_k3a_config_v17(c: &W17K3aConfigV17) -> Result<(), CbPricingE
         return Err(bad("lot IDs/units are invalid"));
     }
     for l in &c.lots {
-        term(c, &l.series_id)?;
+        let t = term(c, &l.series_id)?;
+        if l.registered_at > t.settlement_at {
+            return Err(bad("lot registration follows settlement"));
+        }
         let holder_conflict = l.holder == c.issuer
             || c.guarantors.contains(&l.holder)
             || c.credit_providers.contains(&l.holder)
@@ -523,14 +530,16 @@ pub fn validate_w17_k3a_config_v17(c: &W17K3aConfigV17) -> Result<(), CbPricingE
         return Err(bad("claim IDs must be unique"));
     }
     for x in &c.opening_claims {
-        if x.claim_id.is_empty()
+        term(c, &x.series_id)?;
+        if x.holder.0.is_empty()
+            || x.claim_id.is_empty()
             || !positive(&x.principal_fen)
             || !valid_ratio(&x.interest_fen)
             || !positive(&x.admitted_fen)
         {
             return Err(bad("invalid claim"));
         }
-        let total = add(&x.principal_fen, &x.interest_fen)?;
+        let total = x.principal_fen.plus(&x.interest_fen)?;
         if !at_le(&x.admitted_fen, &total)? {
             return Err(bad("claim exceeds principal and interest"));
         }
@@ -549,9 +558,16 @@ pub fn validate_w17_k3a_config_v17(c: &W17K3aConfigV17) -> Result<(), CbPricingE
             return Err(bad("default references unknown claim"));
         }
     }
+    c.limits.epsilon_fen.checked()?;
+    validate_marks(c, &c.terminal_marks_fen)?;
+    for (id, owner) in c.opening_shares.keys() {
+        term(c, id)?;
+        if owner.0.is_empty() {
+            return Err(bad("empty opening share owner"));
+        }
+    }
     for (k, v) in &c.opening_cash_fen {
-        let _ = k;
-        if !valid_ratio(v) {
+        if k.0.is_empty() || !valid_ratio(v) {
             return Err(bad("invalid opening cash"));
         }
     }
@@ -571,10 +587,6 @@ pub fn validate_w17_k3a_config_v17(c: &W17K3aConfigV17) -> Result<(), CbPricingE
 
 pub fn initialize_w17_k3a_v17(c: &W17K3aConfigV17) -> Result<W17K3aStateV17, CbPricingError> {
     validate_w17_k3a_config_v17(c)?;
-    let mut registered_shares = BTreeMap::new();
-    for (k, v) in &c.opening_shares {
-        registered_shares.insert(k.clone(), *v);
-    }
     Ok(W17K3aStateV17 {
         last_at: None,
         cash_fen: c.opening_cash_fen.clone(),
@@ -594,14 +606,13 @@ pub fn initialize_w17_k3a_v17(c: &W17K3aConfigV17) -> Result<W17K3aStateV17, CbP
         residual_cash_fen: z(),
         processed_ids: BTreeSet::new(),
         history: Vec::new(),
-        registered_shares,
+        registered_shares: c.opening_shares.clone(),
         pending_share_entitlements: BTreeMap::new(),
         conversion_cash_tails_fen: BTreeMap::new(),
     })
 }
 
 fn process_pending(
-    c: &W17K3aConfigV17,
     s: &mut W17K3aStateV17,
     at: &InstitutionalInstant,
 ) -> Result<(), CbPricingError> {
@@ -623,16 +634,14 @@ fn process_pending(
                 .ok_or_else(|| bad("share overflow"))?,
         );
     }
-    let _ = c;
     Ok(())
 }
-fn freeze_records(
-    c: &W17K3aConfigV17,
-    s: &mut W17K3aStateV17,
-    at: &InstitutionalInstant,
-) -> Result<(), CbPricingError> {
+fn freeze_records(c: &W17K3aConfigV17, s: &mut W17K3aStateV17, at: &InstitutionalInstant) {
     for m in &c.meetings {
-        if m.record_at == *at && !s.frozen_record_lots.contains_key(&m.meeting_id) {
+        if m.record_at == *at
+            && s.processed_ids
+                .contains(&format!("meeting:{}", m.meeting_id.0))
+        {
             let mut map = BTreeMap::new();
             for l in &s.bond_lots {
                 if l.series_id == m.series_id && l.registered_at <= m.record_at {
@@ -642,7 +651,6 @@ fn freeze_records(
             s.frozen_record_lots.insert(m.meeting_id.clone(), map);
         }
     }
-    Ok(())
 }
 fn find_stage_action(
     n: &W17K3aNodeV17,
@@ -658,53 +666,600 @@ fn find_stage_action(
         .ok_or_else(|| bad("unknown action ID"))
 }
 
+// Keep one amount per exercised lot and instant. The lot ID is the entire
+// suffix, so punctuation in a supplied ID cannot change the numeric fields.
+struct Election<'a> {
+    put: bool,
+    when: InstitutionalInstant,
+    units: u64,
+    lot_id: &'a str,
+}
+impl Election<'_> {
+    fn id(&self) -> String {
+        let kind = if self.put { "put" } else { "convert" };
+        format!(
+            "{kind}:{}:{}:{}:{}:{}",
+            self.when.date.days(),
+            self.when.phase,
+            self.when.sequence,
+            self.units,
+            self.lot_id
+        )
+    }
+}
+fn election(id: &str) -> Result<Option<Election<'_>>, CbPricingError> {
+    let mut parts = id.splitn(6, ':');
+    let put = match parts.next() {
+        Some("put") => true,
+        Some("convert") => false,
+        _ => return Ok(None),
+    };
+    let invalid = || bad("invalid lot election record");
+    let e = Election {
+        put,
+        when: InstitutionalInstant {
+            date: crate::Date::from_days(
+                parts
+                    .next()
+                    .and_then(|x| x.parse().ok())
+                    .ok_or_else(invalid)?,
+            ),
+            phase: parts
+                .next()
+                .and_then(|x| x.parse().ok())
+                .ok_or_else(invalid)?,
+            sequence: parts
+                .next()
+                .and_then(|x| x.parse().ok())
+                .ok_or_else(invalid)?,
+        },
+        units: parts
+            .next()
+            .and_then(|x| x.parse().ok())
+            .ok_or_else(invalid)?,
+        lot_id: parts.next().ok_or_else(invalid)?,
+    };
+    if e.units == 0 || e.id() != id {
+        return Err(invalid());
+    }
+    Ok(Some(e))
+}
+
+type Position = (BondSeriesIdV17, ActorIdV11);
+#[derive(Default)]
+struct Titles {
+    conversions: BTreeMap<Position, ExactRatio>,
+    puts: BTreeMap<Position, ExactRatio>,
+    tails: BTreeMap<Position, ExactRatio>,
+    shares: BTreeMap<Position, u64>,
+    pending: BTreeMap<Position, (InstitutionalInstant, u64)>,
+}
+
+fn increase<K: Ord>(
+    map: &mut BTreeMap<K, ExactRatio>,
+    key: K,
+    amount: &ExactRatio,
+) -> Result<(), CbPricingError> {
+    let balance = map.entry(key).or_insert_with(z);
+    *balance = balance.plus(amount)?;
+    Ok(())
+}
+
+fn in_window(t: &W17K3aTermsV17, at: &InstitutionalInstant, put: bool) -> bool {
+    if put {
+        t.put_from <= *at && *at <= t.put_through
+    } else {
+        t.conversion_from <= *at && *at <= t.conversion_through
+    }
+}
+
+// Derive legal title and principal from each registered lot. Intraday
+// conversions pool by holder and series before rounding to whole shares.
+fn titles(c: &W17K3aConfigV17, s: &W17K3aStateV17) -> Result<Titles, CbPricingError> {
+    let mut out = Titles {
+        shares: c.opening_shares.clone(),
+        ..Titles::default()
+    };
+    if !s
+        .processed_ids
+        .iter()
+        .any(|id| id.starts_with("put:") || id.starts_with("convert:"))
+    {
+        if c.lots != s.bond_lots {
+            return Err(bad("bond lot title conservation mismatch"));
+        }
+        return Ok(out);
+    }
+    let mut days = BTreeMap::new();
+    let mut lots = c.lots.clone();
+    let by_id: BTreeMap<_, _> = c
+        .lots
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.lot_id.as_str(), i))
+        .collect();
+    let mut events = BTreeMap::new();
+    for id in &s.processed_ids {
+        let Some(e) = election(id)? else { continue };
+        let index = *by_id
+            .get(e.lot_id)
+            .ok_or_else(|| bad("unknown elected lot"))?;
+        if events.insert((e.when, index, e.put), e.units).is_some() {
+            return Err(bad("duplicate registered lot election"));
+        }
+    }
+    // Replay in chronological order. Within an instant, a pooled election
+    // consumes the earliest available lot in the caller's original order.
+    let mut registrations: Vec<_> = c
+        .lots
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.holder != c.issuer && !l.issuer_treasury)
+        .collect();
+    registrations.sort_unstable_by_key(|(_, l)| &l.registered_at);
+    let mut pending = registrations.into_iter().peekable();
+    let mut available: BTreeMap<_, BTreeSet<usize>> = BTreeMap::new();
+    for ((when, index, put), units) in events {
+        while let Some((i, l)) = pending.next_if(|(_, l)| l.registered_at <= when) {
+            available
+                .entry((&l.series_id, &l.holder))
+                .or_default()
+                .insert(i);
+        }
+        let origin = &c.lots[index];
+        let eligible = available
+            .get_mut(&(&origin.series_id, &origin.holder))
+            .ok_or_else(|| bad("invalid election holding"))?;
+        let l = &mut lots[index];
+        let t = term(c, &l.series_id)?;
+        if eligible.first() != Some(&index)
+            || s.last_at.as_ref().is_none_or(|last| last < &when)
+            || !in_window(t, &when, put)
+            || !c.calendar.is_business_day(when.date)?
+        {
+            return Err(bad("invalid registered lot election"));
+        }
+        l.units = l
+            .units
+            .checked_sub(units)
+            .ok_or_else(|| bad("election exceeds lot"))?;
+        if l.units == 0 {
+            eligible.remove(&index);
+        }
+        let key = (l.series_id.clone(), l.holder.clone());
+        let par = t.principal_per_unit_fen.times(&q(units.into()))?;
+        if put {
+            increase(&mut out.puts, key, &par)?;
+        } else {
+            increase(&mut out.conversions, key.clone(), &par)?;
+            increase(&mut days, (key, when.date), &par)?;
+        }
+    }
+    if lots != s.bond_lots {
+        return Err(bad("bond lot title conservation mismatch"));
+    }
+    for ((key, day), principal) in days {
+        let strike = &term(c, &key.0)?.conversion_price_fen;
+        let whole = div(&principal, strike)?.floor()?;
+        let remainder = principal.minus(&strike.times(&q(whole))?)?;
+        increase(&mut out.tails, key.clone(), &remainder)?;
+        let units = u64::try_from(whole).map_err(|_| bad("share overflow"))?;
+        let when = InstitutionalInstant {
+            date: c.calendar.advance_business_days(day, 1)?,
+            phase: 0,
+            sequence: 0,
+        };
+        if s.last_at.as_ref().is_some_and(|last| last >= &when) {
+            let settled = out.shares.entry(key).or_default();
+            *settled = settled
+                .checked_add(units)
+                .ok_or_else(|| bad("share overflow"))?;
+        } else {
+            if out
+                .shares
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                .checked_add(units)
+                .is_none()
+            {
+                return Err(bad("pending share overflow"));
+            }
+            out.pending.insert(key, (when, units));
+        }
+    }
+    Ok(out)
+}
+
+fn elect(
+    c: &W17K3aConfigV17,
+    s: &mut W17K3aStateV17,
+    actor: &ActorIdV11,
+    series: &BondSeriesIdV17,
+    units: u64,
+    put: bool,
+) -> Result<(), CbPricingError> {
+    let t = term(c, series)?;
+    let when = s
+        .last_at
+        .as_ref()
+        .ok_or_else(|| super::inst_action("missing election clock"))?;
+    if units == 0 || !in_window(t, when, put) || actor == &c.issuer {
+        return Err(super::inst_action(
+            "conversion or put outside election domain",
+        ));
+    }
+    if c.opening_claims.iter().any(|claim| {
+        &claim.series_id == series && &claim.holder == actor && replaces_bonds(c, s, claim)
+    }) {
+        return Err(super::inst_action(
+            "election after replacement by default claim",
+        ));
+    }
+    let mut earlier = BTreeMap::new();
+    for marker in &s.processed_ids {
+        if let Some(e) = election(marker)?
+            && e.put == put
+            && e.when == *when
+        {
+            earlier.insert(e.lot_id.to_owned(), e.units);
+        }
+    }
+    let mut left = units;
+    for l in &mut s.bond_lots {
+        if left == 0 {
+            break;
+        }
+        if &l.holder != actor
+            || &l.series_id != series
+            || l.registered_at > *when
+            || l.issuer_treasury
+            || l.units == 0
+        {
+            continue;
+        }
+        let take = left.min(l.units);
+        let mut current = Election {
+            put,
+            when: when.clone(),
+            units: take,
+            lot_id: &l.lot_id,
+        };
+        if let Some(prior) = earlier.remove(&l.lot_id) {
+            current.units = prior;
+            s.processed_ids.remove(&current.id());
+            current.units = prior.checked_add(take).ok_or_else(super::v11_numeric)?;
+        }
+        s.processed_ids.insert(current.id());
+        l.units -= take;
+        left -= take;
+    }
+    if left != 0 {
+        return Err(super::inst_action("election exceeds registered live bonds"));
+    }
+    let ledger = titles(c, s)?;
+    s.conversion_claims = ledger.conversions;
+    s.put_claims = ledger.puts;
+    s.registered_shares = ledger.shares;
+    s.pending_share_entitlements = ledger.pending;
+    s.conversion_cash_tails_fen = ledger.tails;
+    Ok(())
+}
+fn covers(d: &W17K3aDefaultFactV17, id: &str) -> bool {
+    d.claim_ids.is_empty() || d.claim_ids.iter().any(|x| x == id)
+}
+fn replaces_bonds(c: &W17K3aConfigV17, s: &W17K3aStateV17, claim: &W17K3aClaimV17) -> bool {
+    claim.priority == W17K3aClaimPriorityV17::PariPassu
+        && c.defaults
+            .iter()
+            .any(|d| s.defaulted.contains(&d.default_id) && covers(d, &claim.claim_id))
+}
+
+// One canonical cumulative payment for each claim. IDs can include ':'.
+fn receipt(id: &str, paid: &ExactRatio) -> String {
+    format!("paid:{}:{}:{id}", paid.numerator, paid.denominator)
+}
+fn payments(s: &W17K3aStateV17) -> Result<BTreeMap<&str, ExactRatio>, CbPricingError> {
+    let mut result = BTreeMap::new();
+    for marker in &s.processed_ids {
+        let Some(body) = marker.strip_prefix("paid:") else {
+            continue;
+        };
+        let invalid = || bad("invalid claim payment record");
+        let mut parts = body.splitn(3, ':');
+        let mut number = || {
+            parts
+                .next()
+                .and_then(|x| x.parse().ok())
+                .ok_or_else(invalid)
+        };
+        let paid = ExactRatio::new(number()?, number()?)?;
+        let id = parts.next().ok_or_else(invalid)?;
+        if paid.numerator == 0 || marker != &receipt(id, &paid) || result.insert(id, paid).is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(result)
+}
+fn enforced_for<'a>(
+    c: &'a W17K3aConfigV17,
+    s: &W17K3aStateV17,
+    id: &str,
+) -> Result<&'a W17K3aDefaultFactV17, CbPricingError> {
+    let mut matches = c
+        .defaults
+        .iter()
+        .filter(|d| s.enforced.contains(&d.default_id) && covers(d, id));
+    let d = matches
+        .next()
+        .ok_or_else(|| super::inst_action("claim is outside the enforced default mandate"))?;
+    if matches.next().is_some() {
+        return Err(CbPricingError::UnsupportedClause(
+            "payment source ambiguous across enforced mandates".into(),
+        ));
+    }
+    Ok(d)
+}
+
+// An explicit mandate can describe claims outside the bond register.
+// Where title is present, only its unexercised principal may be replaced.
+fn validate_replacements(c: &W17K3aConfigV17, s: &W17K3aStateV17) -> Result<(), CbPricingError> {
+    if s.defaulted.is_empty() {
+        return Ok(());
+    }
+    let mut principal = BTreeMap::new();
+    for claim in c
+        .opening_claims
+        .iter()
+        .filter(|claim| replaces_bonds(c, s, claim))
+    {
+        increase(
+            &mut principal,
+            (&claim.series_id, &claim.holder),
+            &claim.principal_fen,
+        )?;
+    }
+    for ((id, holder), covered) in principal {
+        let mut lots = s
+            .bond_lots
+            .iter()
+            .filter(|l| &l.holder == holder && &l.series_id == id)
+            .peekable();
+        if lots.peek().is_none() {
+            continue;
+        }
+        let units = super::v11_sum(
+            lots.filter(|l| {
+                l.holder != c.issuer
+                    && !l.issuer_treasury
+                    && s.last_at
+                        .as_ref()
+                        .is_some_and(|last| l.registered_at <= *last)
+            })
+            .map(|l| u128::from(l.units)),
+        )?;
+        let face = term(c, id)?.principal_per_unit_fen.times(&q(units))?;
+        if covered.checked_cmp(&face)?.is_gt() {
+            return Err(super::inst_action(
+                "default claim exceeds remaining registered principal",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_recoveries(c: &W17K3aConfigV17, s: &W17K3aStateV17) -> Result<(), CbPricingError> {
+    if s.cash_fen != c.opening_cash_fen || s.recovery_fen != z() {
+        return Err(bad("unsupported unfunded cash or recovery"));
+    }
+    let mut amounts = payments(s)?;
+    let mut holders = BTreeMap::new();
+    let mut costs = z();
+    let mut escrow = z();
+    for d in c
+        .defaults
+        .iter()
+        .filter(|d| s.enforced.contains(&d.default_id))
+    {
+        let mut balance = c
+            .external_enforcement_funding_fen
+            .get(&d.default_id)
+            .cloned()
+            .unwrap_or_else(z);
+        let mut cost_due = false;
+        let mut junior_paid = false;
+        for claim in c.opening_claims.iter().filter(|x| covers(d, &x.claim_id)) {
+            let paid = amounts.remove(claim.claim_id.as_str()).unwrap_or_else(z);
+            let ordering = paid.checked_cmp(&claim.admitted_fen)?;
+            if ordering.is_gt() {
+                return Err(bad("payment exceeds admitted claim"));
+            }
+            if claim.priority == W17K3aClaimPriorityV17::EnforcementCost {
+                costs = costs.plus(&paid)?;
+                cost_due |= ordering.is_lt();
+            } else {
+                junior_paid |= paid.numerator > 0;
+            }
+            if paid.numerator > 0 {
+                enforced_for(c, s, &claim.claim_id)?;
+                increase(&mut holders, claim.holder.clone(), &paid)?;
+                if paid.checked_cmp(&balance)?.is_gt() {
+                    return Err(super::inst_action("payment exceeds mandate funding"));
+                }
+                balance = balance.minus(&paid)?;
+            }
+        }
+        if junior_paid && cost_due {
+            return Err(super::inst_action("enforcement costs must be paid first"));
+        }
+        escrow = escrow.plus(&balance)?;
+    }
+    if !amounts.is_empty()
+        || holders != s.holder_recoveries_fen
+        || costs != s.trustee_cost_fen
+        || escrow != s.trustee_escrow_fen
+        || escrow != s.residual_cash_fen
+    {
+        return Err(bad(
+            "claim, recovery and trustee escrow conservation mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn pay(
+    c: &W17K3aConfigV17,
+    s: &mut W17K3aStateV17,
+    actor: &ActorIdV11,
+    id: &str,
+    amount: &ExactRatio,
+) -> Result<(), CbPricingError> {
+    if actor != &c.trustee || !positive(amount) {
+        return Err(super::inst_action(
+            "payment must be positive and authorized",
+        ));
+    }
+    let claim = c
+        .opening_claims
+        .iter()
+        .find(|cl| cl.claim_id == id)
+        .ok_or_else(|| super::inst_action("unknown claim"))?;
+    enforced_for(c, s, id)?;
+    let old = payments(s)?.remove(id).unwrap_or_else(z);
+    let next = old.plus(amount)?;
+    if next.checked_cmp(&claim.admitted_fen)?.is_gt()
+        || amount.checked_cmp(&s.trustee_escrow_fen)?.is_gt()
+    {
+        return Err(super::inst_action(
+            "payment exceeds admitted claim or recovery",
+        ));
+    }
+    s.processed_ids.remove(&receipt(id, &old));
+    s.processed_ids.insert(receipt(id, &next));
+    s.trustee_escrow_fen = s.trustee_escrow_fen.minus(amount)?;
+    s.residual_cash_fen = s.trustee_escrow_fen.clone();
+    if claim.priority == W17K3aClaimPriorityV17::EnforcementCost {
+        s.trustee_cost_fen = s.trustee_cost_fen.plus(amount)?;
+    }
+    increase(&mut s.holder_recoveries_fen, claim.holder.clone(), amount)?;
+    validate_recoveries(c, s)
+}
+fn self_convene(
+    c: &W17K3aConfigV17,
+    s: &W17K3aStateV17,
+    m: &W17K3aMeetingV17,
+    actor: &ActorIdV11,
+    caller_par: &ExactRatio,
+) -> Result<(), CbPricingError> {
+    if m.emergency_notice_source
+        .as_ref()
+        .is_none_or(String::is_empty)
+        || !positive(caller_par)
+    {
+        return Err(super::inst_action(
+            "self-convening lacks trustee-failure or par facts",
+        ));
+    }
+    let t = term(c, &m.series_id)?;
+    let units = div(caller_par, &t.principal_per_unit_fen)?;
+    let mut total = 0_u128;
+    let mut held = 0_u128;
+    for l in &s.bond_lots {
+        if l.series_id != m.series_id
+            || l.registered_at > m.notice_at
+            || l.issuer_treasury
+            || l.holder == c.issuer
+        {
+            continue;
+        }
+        total = super::v11_add(total, l.units.into())?;
+        if &l.holder == actor && !is_recused(l) {
+            held = super::v11_add(held, l.units.into())?;
+        }
+    }
+    // A group cannot be inferred. Only the caller's own registered,
+    // unconflicted holdings count against the outstanding series.
+    if units.denominator != 1
+        || units.numerator > held
+        || total == 0
+        || !at_ge(
+            &ExactRatio::new(units.numerator, total)?,
+            &ExactRatio::new(1, 10)?,
+        )?
+    {
+        return Err(super::inst_action(
+            "invalid self-convening holding or ten percent threshold",
+        ));
+    }
+    Ok(())
+}
+
+fn action_allowed(kind: W17K3aNodeKindV17, a: &W17K3aActionV17) -> bool {
+    use W17K3aActionV17 as A;
+    use W17K3aNodeKindV17 as N;
+    match a {
+        A::Wait => true,
+        A::CallMeeting { .. } | A::SelfConvene { .. } => kind == N::Notice,
+        A::Attend { .. } | A::Vote { .. } => kind == N::Vote,
+        A::CloseMeeting { .. } => kind == N::Resolution,
+        A::DeclareDefault { .. } => kind == N::Default,
+        A::TrusteeEnforce { .. } => kind == N::Enforcement,
+        A::Pay { .. } => matches!(kind, N::Enforcement | N::Settlement),
+        A::OfferGuarantee { .. } | A::AcceptGuarantee { .. } => {
+            matches!(kind, N::Resolution | N::Settlement)
+        }
+        A::ElectConversion { .. } | A::ElectPut { .. } => kind == N::Settlement,
+    }
+}
+
 fn outstanding_claim(
     c: &W17K3aConfigV17,
     s: &W17K3aStateV17,
-    series: &BondSeriesIdV17,
 ) -> Result<ExactRatio, CbPricingError> {
+    let paid = payments(s)?;
     let mut total = z();
-    for cl in c.opening_claims.iter().filter(|x| &x.series_id == series) {
-        let paid = s
-            .holder_recoveries_fen
-            .get(&cl.holder)
-            .cloned()
-            .unwrap_or_else(z);
-        if cl.admitted_fen.checked_cmp(&paid)?.is_gt() {
-            total = add(&total, &cl.admitted_fen.minus(&paid)?)?;
+    let mut uncovered = BTreeMap::new();
+    for l in &s.bond_lots {
+        if !l.issuer_treasury
+            && l.holder != c.issuer
+            && s.last_at
+                .as_ref()
+                .is_some_and(|last| last >= &l.registered_at)
+        {
+            let face = term(c, &l.series_id)?
+                .principal_per_unit_fen
+                .times(&q(l.units.into()))?;
+            increase(&mut uncovered, (&l.series_id, &l.holder), &face)?;
         }
     }
-    if total.numerator == 0 {
-        for l in &s.bond_lots {
-            if &l.series_id == series && !is_recused(l) {
-                total = add(
-                    &total,
-                    &mul(
-                        &term(c, series)?.principal_per_unit_fen,
-                        &q(u128::from(l.units)),
-                    )?,
-                )?;
-            }
+    for claim in &c.opening_claims {
+        let amount = paid.get(claim.claim_id.as_str()).cloned().unwrap_or_else(z);
+        total = total.plus(&claim.admitted_fen.minus(&amount)?)?;
+        if claim.priority == W17K3aClaimPriorityV17::PariPassu
+            && let Some(face) = uncovered.get_mut(&(&claim.series_id, &claim.holder))
+        {
+            *face = if face.checked_cmp(&claim.principal_fen)?.is_gt() {
+                face.minus(&claim.principal_fen)?
+            } else {
+                z()
+            };
         }
+    }
+    for cash in uncovered
+        .values()
+        .chain(s.put_claims.values())
+        .chain(s.conversion_cash_tails_fen.values())
+    {
+        total = total.plus(cash)?;
     }
     Ok(total)
 }
-fn available_lot_units(s: &W17K3aStateV17, actor: &ActorIdV11, series: &BondSeriesIdV17) -> u64 {
-    s.bond_lots
-        .iter()
-        .filter(|l| &l.holder == actor && &l.series_id == series)
-        .map(|l| l.units)
-        .sum()
-}
-fn close_meeting(
+fn meeting_result(
     c: &W17K3aConfigV17,
-    s: &mut W17K3aStateV17,
+    s: &W17K3aStateV17,
     m: &W17K3aMeetingV17,
-    at: &InstitutionalInstant,
-) -> Result<(), CbPricingError> {
-    if s.resolutions.contains_key(&m.meeting_id) || *at < m.vote_open_at || *at > m.effective_at {
-        return Err(bad("meeting cannot be closed"));
-    }
+) -> Result<W17K3aResolutionResultV17, CbPricingError> {
     let frozen = s
         .frozen_record_lots
         .get(&m.meeting_id)
@@ -733,32 +1288,23 @@ fn close_meeting(
             }
         }
     }
-    let qok = eligible != 0
-        && attending != 0
-        && v11_mul(attending, m.quorum.denominator)? >= v11_mul(eligible, m.quorum.numerator)?;
-    let base = if matches!(
-        m.threshold_base,
-        W17K3aThresholdBaseV17::EligibleOutstanding
-    ) {
-        eligible
-    } else {
-        attending
+    let base = match m.threshold_base {
+        W17K3aThresholdBaseV17::EligibleOutstanding => eligible,
+        W17K3aThresholdBaseV17::Attending => attending,
     };
-    let tok = base != 0
-        && yes != 0
-        && v11_mul(yes, m.threshold.denominator)? >= v11_mul(base, m.threshold.numerator)?;
-    s.resolutions.insert(
-        m.meeting_id.clone(),
-        W17K3aResolutionResultV17 {
-            meeting_id: m.meeting_id.clone(),
-            passed: qok && tok,
-            binding: qok && tok,
-            eligible_units: eligible,
-            attending_units: attending,
-            yes_units: yes,
-        },
-    );
-    Ok(())
+    let passed = eligible > 0
+        && attending > 0
+        && yes > 0
+        && at_ge(&ExactRatio::new(attending, eligible)?, &m.quorum)?
+        && at_ge(&ExactRatio::new(yes, base)?, &m.threshold)?;
+    Ok(W17K3aResolutionResultV17 {
+        meeting_id: m.meeting_id.clone(),
+        passed,
+        binding: passed,
+        eligible_units: eligible,
+        attending_units: attending,
+        yes_units: yes,
+    })
 }
 fn apply_action(
     c: &W17K3aConfigV17,
@@ -767,67 +1313,47 @@ fn apply_action(
     actor: &ActorIdV11,
     a: &W17K3aActionV17,
 ) -> Result<(), CbPricingError> {
+    if !action_allowed(n.kind, a) {
+        return Err(super::inst_action("action is invalid at this meeting node"));
+    }
     match a {
         W17K3aActionV17::Wait => Ok(()),
-        W17K3aActionV17::CallMeeting { meeting_id } => {
+        W17K3aActionV17::CallMeeting { meeting_id }
+        | W17K3aActionV17::SelfConvene { meeting_id, .. } => {
             let m = meeting(c, meeting_id)?;
-            if actor != &m.proposer || n.at != m.notice_at {
-                return Err(bad("unauthorized meeting call"));
+            if n.at != m.notice_at {
+                return Err(super::inst_action("invalid meeting notice time"));
             }
-            Ok(())
-        }
-        W17K3aActionV17::SelfConvene {
-            meeting_id,
-            caller_par,
-        } => {
-            let m = meeting(c, meeting_id)?;
-            let represented = c.lots.iter().any(|l| &l.holder == actor && !is_recused(l));
-            if actor != &c.issuer && actor != &c.trustee && !represented
-                || m.emergency_notice_source
-                    .as_ref()
-                    .is_none_or(String::is_empty)
-            {
-                return Err(bad("self-convening lacks trustee-failure/notice facts"));
+            if let W17K3aActionV17::SelfConvene { caller_par, .. } = a {
+                self_convene(c, s, m, actor, caller_par)?;
+            } else if actor != &m.proposer {
+                return Err(super::inst_action("unauthorized meeting call"));
             }
-            let outstanding = c
-                .lots
-                .iter()
-                .filter(|l| l.series_id == m.series_id && !is_recused(l))
-                .try_fold(z(), |x, l| {
-                    add(
-                        &x,
-                        &mul(
-                            &term(c, &l.series_id)?.principal_per_unit_fen,
-                            &q(u128::from(l.units)),
-                        )?,
-                    )
-                })?;
-            if mul(caller_par, &q(10))?.checked_cmp(&outstanding)? == Ordering::Less {
-                return Err(bad("self-convening holder group is below ten percent"));
+            if !s.processed_ids.insert(format!("meeting:{}", meeting_id.0)) {
+                return Err(super::inst_action("duplicate meeting call"));
             }
             Ok(())
         }
         W17K3aActionV17::Attend { meeting_id, lot_id } => {
             let m = meeting(c, meeting_id)?;
             let l = lot(c, lot_id)?;
-            let frozen = s
-                .frozen_record_lots
+            s.frozen_record_lots
                 .get(meeting_id)
                 .and_then(|x| x.get(lot_id))
                 .copied()
                 .filter(|x| *x > 0)
-                .ok_or_else(|| bad("lot is not in record snapshot"))?;
-            let _ = frozen;
+                .ok_or_else(|| super::inst_action("lot is not in record snapshot"))?;
             if &l.holder != actor
+                || s.resolutions.contains_key(meeting_id)
                 || is_recused(l)
                 || n.at < m.vote_open_at
                 || n.at > m.vote_close_at
             {
-                return Err(bad("invalid attendance"));
+                return Err(super::inst_action("invalid attendance"));
             }
             let key = (meeting_id.clone(), lot_id.clone());
             if s.ballots.contains_key(&key) {
-                return Err(bad("duplicate ballot"));
+                return Err(super::inst_action("duplicate ballot"));
             }
             s.ballots.insert(
                 key,
@@ -848,57 +1374,68 @@ fn apply_action(
             let m = meeting(c, meeting_id)?;
             let l = lot(c, lot_id)?;
             if &l.holder != actor
+                || s.resolutions.contains_key(meeting_id)
                 || is_recused(l)
                 || n.at < m.vote_open_at
                 || n.at > m.vote_close_at
             {
-                return Err(bad("invalid vote clock/holder"));
+                return Err(super::inst_action("invalid vote clock/holder"));
             }
-            let vote_key = format!(
-                "ballot:{}:{}:{}:{}",
-                meeting_id.0.len(),
-                meeting_id.0,
-                lot_id.len(),
-                lot_id
-            );
-            if !s
-                .ballots
-                .contains_key(&(meeting_id.clone(), lot_id.clone()))
+            let vote_key = ballot_id(meeting_id, lot_id, *yes);
+            if s.processed_ids
+                .contains(&ballot_id(meeting_id, lot_id, !*yes))
+                || !s.processed_ids.insert(vote_key)
             {
-                return Err(bad("vote requires attendance"));
-            }
-            if !s.processed_ids.insert(vote_key) {
-                return Err(bad("duplicate ballot"));
+                return Err(super::inst_action("duplicate ballot"));
             }
             let b = s
                 .ballots
                 .get_mut(&(meeting_id.clone(), lot_id.clone()))
-                .ok_or_else(|| bad("vote requires attendance"))?;
+                .ok_or_else(|| super::inst_action("vote requires attendance"))?;
             if *yes && !b.attends {
-                return Err(bad("yes vote without attendance"));
+                return Err(super::inst_action("yes vote without attendance"));
             }
             b.yes = *yes;
             Ok(())
         }
         W17K3aActionV17::CloseMeeting { meeting_id } => {
             let m = meeting(c, meeting_id)?;
-            close_meeting(c, s, m, &n.at)
+            if n.at < m.vote_close_at
+                || n.at > m.effective_at
+                || !s.frozen_record_lots.contains_key(meeting_id)
+                || s.resolutions.contains_key(meeting_id)
+                || (actor != &m.proposer
+                    && actor != &c.trustee
+                    && !s.ballots.keys().any(|(mid, id)| {
+                        mid == meeting_id && lot(c, id).is_ok_and(|l| &l.holder == actor)
+                    }))
+            {
+                return Err(super::inst_action("meeting cannot be closed"));
+            }
+            s.resolutions
+                .insert(meeting_id.clone(), meeting_result(c, s, m)?);
+            Ok(())
         }
         W17K3aActionV17::DeclareDefault { default_id } => {
             let d = c
                 .defaults
                 .iter()
                 .find(|x| &x.default_id == default_id)
-                .ok_or_else(|| bad("unknown default"))?;
-            let claimant = c.opening_claims.iter().any(|claim| &claim.holder == actor);
+                .ok_or_else(|| super::inst_action("unknown default"))?;
+            let claimant = c
+                .opening_claims
+                .iter()
+                .any(|claim| &claim.holder == actor && covers(d, &claim.claim_id));
             if (actor != &c.issuer && actor != &c.trustee && !claimant)
                 || n.at < d.at
                 || d.evidence.is_empty()
                 || d.mandate.is_empty()
             {
-                return Err(bad("invalid default declaration"));
+                return Err(super::inst_action("invalid default declaration"));
             }
-            s.defaulted.insert(default_id.clone());
+            if !s.defaulted.insert(default_id.clone()) {
+                return Err(super::inst_action("duplicate default declaration"));
+            }
             Ok(())
         }
         W17K3aActionV17::TrusteeEnforce { default_id } => {
@@ -906,88 +1443,38 @@ fn apply_action(
                 .defaults
                 .iter()
                 .find(|x| &x.default_id == default_id)
-                .ok_or_else(|| bad("unknown default"))?;
+                .ok_or_else(|| super::inst_action("unknown default"))?;
             if actor != &c.trustee
                 || !s.defaulted.contains(default_id)
                 || d.mandate.is_empty()
                 || s.enforced.contains(default_id)
             {
-                return Err(bad("trustee enforcement mandate/default missing"));
+                return Err(super::inst_action(
+                    "trustee enforcement mandate/default missing",
+                ));
             }
             let funding = c
                 .external_enforcement_funding_fen
                 .get(default_id)
                 .cloned()
                 .unwrap_or_else(z);
-            s.trustee_escrow_fen = add(&s.trustee_escrow_fen, &funding)?;
-            s.trustee_escrow_fen = add(&s.trustee_escrow_fen, &s.recovery_fen)?;
-            s.residual_cash_fen = add(&s.residual_cash_fen, &funding)?;
-            s.residual_cash_fen = add(&s.residual_cash_fen, &s.recovery_fen)?;
-            s.recovery_fen = z();
+            s.trustee_escrow_fen = s.trustee_escrow_fen.plus(&funding)?;
+            s.residual_cash_fen = s.trustee_escrow_fen.clone();
             s.enforced.insert(default_id.clone());
             Ok(())
         }
-        W17K3aActionV17::Pay { claim_id, fen } => {
-            let cl = c
-                .opening_claims
-                .iter()
-                .find(|x| &x.claim_id == claim_id)
-                .ok_or_else(|| bad("unknown claim"))?;
-            if !c
-                .defaults
-                .iter()
-                .filter(|d| s.defaulted.contains(&d.default_id))
-                .any(|d| d.claim_ids.is_empty() || d.claim_ids.iter().any(|id| id == claim_id))
-            {
-                return Err(bad("claim is outside the declared default mandate"));
-            }
-            if actor != &c.trustee || s.enforced.is_empty() || !positive(fen) {
-                return Err(bad("payment must be positive"));
-            }
-            let old = s
-                .holder_recoveries_fen
-                .get(&cl.holder)
-                .cloned()
-                .unwrap_or_else(z);
-            let remaining = cl.admitted_fen.minus(&old)?;
-            if fen.checked_cmp(&remaining)? == Ordering::Greater
-                || fen.checked_cmp(&s.trustee_escrow_fen)? == Ordering::Greater
-            {
-                return Err(bad("payment exceeds admitted claim or recovery"));
-            }
-            if matches!(cl.priority, W17K3aClaimPriorityV17::PariPassu) {
-                for cost in c
-                    .opening_claims
-                    .iter()
-                    .filter(|x| matches!(x.priority, W17K3aClaimPriorityV17::EnforcementCost))
-                {
-                    let paid = s
-                        .holder_recoveries_fen
-                        .get(&cost.holder)
-                        .cloned()
-                        .unwrap_or_else(z);
-                    if paid.checked_cmp(&cost.admitted_fen)?.is_lt() {
-                        return Err(bad("enforcement costs must be paid first"));
-                    }
-                }
-            }
-            s.trustee_escrow_fen = s.trustee_escrow_fen.minus(fen)?;
-            s.residual_cash_fen = s.residual_cash_fen.minus(fen)?;
-            if matches!(cl.priority, W17K3aClaimPriorityV17::EnforcementCost) {
-                s.trustee_cost_fen = add(&s.trustee_cost_fen, fen)?;
-            }
-            s.holder_recoveries_fen
-                .insert(cl.holder.clone(), add(&old, fen)?);
-            Ok(())
-        }
+        W17K3aActionV17::Pay { claim_id, fen } => pay(c, s, actor, claim_id, fen),
         W17K3aActionV17::OfferGuarantee { guarantee_id } => {
             let g = c
                 .guarantees
                 .iter()
                 .find(|x| &x.guarantee_id == guarantee_id)
-                .ok_or_else(|| bad("unknown guarantee"))?;
-            if &g.guarantor != actor || g.effective_at < n.at {
-                return Err(bad("invalid guarantee offer"));
+                .ok_or_else(|| super::inst_action("unknown guarantee"))?;
+            if &g.guarantor != actor
+                || g.effective_at < n.at
+                || !s.processed_ids.insert(format!("offer:{}", guarantee_id.0))
+            {
+                return Err(super::inst_action("invalid guarantee offer"));
             }
             Ok(())
         }
@@ -996,9 +1483,9 @@ fn apply_action(
                 .guarantees
                 .iter()
                 .find(|x| &x.guarantee_id == guarantee_id)
-                .ok_or_else(|| bad("unknown guarantee"))?;
+                .ok_or_else(|| super::inst_action("unknown guarantee"))?;
             if actor != &c.trustee || g.effective_at > n.at {
-                return Err(bad("invalid guarantee acceptance"));
+                return Err(super::inst_action("invalid guarantee acceptance"));
             }
             let passed = c.meetings.iter().any(|m| {
                 m.effective_at <= n.at
@@ -1006,123 +1493,160 @@ fn apply_action(
                     && s.resolutions.get(&m.meeting_id).is_some_and(|r| r.binding)
             });
             if !passed {
-                return Err(bad("guarantee substitution lacks binding resolution"));
+                return Err(super::inst_action(
+                    "guarantee substitution lacks binding resolution",
+                ));
             }
-            let required = c
-                .terms
-                .iter()
-                .try_fold(z(), |a, t| add(&a, &outstanding_claim(c, s, &t.series_id)?))?;
+            let required = outstanding_claim(c, s)?;
             if g.cap_fen.checked_cmp(&required)?.is_lt()
                 || g.security_fen.checked_cmp(&required)?.is_lt()
             {
-                return Err(bad("guarantee cap/security is below outstanding claim"));
+                return Err(super::inst_action(
+                    "guarantee cap/security is below outstanding claim",
+                ));
             }
-            s.active_guarantees.insert(guarantee_id.clone());
+            if !s
+                .processed_ids
+                .contains(&format!("offer:{}", guarantee_id.0))
+                || !s.active_guarantees.insert(guarantee_id.clone())
+            {
+                return Err(super::inst_action("guarantee lacks an unaccepted offer"));
+            }
             Ok(())
         }
         W17K3aActionV17::ElectConversion { series_id, units } => {
-            if *units == 0 {
-                return Err(bad("zero conversion"));
-            }
-            let t = term(c, series_id)?;
-            if n.at < t.conversion_from || n.at > t.conversion_through {
-                return Err(bad("conversion outside inclusive window"));
-            }
-            let available = available_lot_units(s, actor, series_id);
-            if available < *units {
-                return Err(bad("conversion exceeds live bonds"));
-            }
-            let principal = mul(&t.principal_per_unit_fen, &q(u128::from(*units)))?;
-            let whole = mul(
-                &principal,
-                &ExactRatio::new(
-                    t.conversion_price_fen.denominator,
-                    t.conversion_price_fen.numerator,
-                )?,
-            )?
-            .floor()?;
-            let whole_u = u64::try_from(whole).map_err(|_| bad("share overflow"))?;
-            let tail = principal.minus(&mul(&q(whole), &t.conversion_price_fen)?)?;
-            let mut left = *units;
-            for l in &mut s.bond_lots {
-                if &l.holder == actor && &l.series_id == series_id && left > 0 {
-                    let take = left.min(l.units);
-                    l.units -= take;
-                    left -= take;
-                }
-            }
-            let key = (series_id.clone(), actor.clone());
-            s.conversion_claims.insert(
-                key.clone(),
-                add(s.conversion_claims.get(&key).unwrap_or(&z()), &principal)?,
-            );
-            let old = s
-                .conversion_cash_tails_fen
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(z);
-            s.conversion_cash_tails_fen
-                .insert(key.clone(), add(&old, &tail)?);
-            let date = c.calendar.advance_business_days(n.at.date, 1)?;
-            let pk = s
-                .pending_share_entitlements
-                .get(&key)
-                .map(|(_, x)| *x)
-                .unwrap_or(0);
-            s.pending_share_entitlements.insert(
-                key,
-                (
-                    InstitutionalInstant {
-                        date,
-                        phase: 0,
-                        sequence: 0,
-                    },
-                    pk.checked_add(whole_u)
-                        .ok_or_else(|| bad("share overflow"))?,
-                ),
-            );
-            Ok(())
+            elect(c, s, actor, series_id, *units, false)
         }
         W17K3aActionV17::ElectPut { series_id, units } => {
-            if *units == 0 {
-                return Err(bad("zero put"));
-            }
-            let t = term(c, series_id)?;
-            if n.at < t.put_from
-                || n.at > t.put_through
-                || s.conversion_claims
-                    .keys()
-                    .any(|(sid, a)| sid == series_id && a == actor)
-            {
-                return Err(bad(
-                    "put outside window or conversion claim already elected",
-                ));
-            }
-            if available_lot_units(s, actor, series_id) < *units {
-                return Err(bad("put exceeds live bonds"));
-            }
-            let mut left = *units;
-            for l in &mut s.bond_lots {
-                if &l.holder == actor && &l.series_id == series_id && left > 0 {
-                    let take = left.min(l.units);
-                    l.units -= take;
-                    left -= take;
-                }
-            }
-            let key = (series_id.clone(), actor.clone());
-            let amount = mul(&t.principal_per_unit_fen, &q(u128::from(*units)))?;
-            s.put_claims.insert(
-                key,
-                add(
-                    s.put_claims
-                        .get(&(series_id.clone(), actor.clone()))
-                        .unwrap_or(&z()),
-                    &amount,
-                )?,
-            );
-            Ok(())
+            elect(c, s, actor, series_id, *units, true)
         }
     }
+}
+fn ballot_id(mid: &BondMeetingIdV17, id: &str, yes: bool) -> String {
+    format!("ballot:{yes}:{}:{}:{}", mid.0.len(), mid.0, id)
+}
+
+fn validate_state(c: &W17K3aConfigV17, s: &W17K3aStateV17) -> Result<(), CbPricingError> {
+    if let Some(last) = &s.last_at
+        && !c.calendar.is_business_day(last.date)?
+    {
+        return Err(bad("state is not dated on an exchange session"));
+    }
+    let reached = |when: &InstitutionalInstant| s.last_at.as_ref().is_some_and(|last| last >= when);
+    let ledger = titles(c, s)?;
+    if ledger.conversions != s.conversion_claims
+        || ledger.puts != s.put_claims
+        || ledger.tails != s.conversion_cash_tails_fen
+        || ledger.shares != s.registered_shares
+        || ledger.pending != s.pending_share_entitlements
+    {
+        return Err(bad(
+            "exercise principal, share entitlement or tail conservation mismatch",
+        ));
+    }
+    if !s.enforced.is_subset(&s.defaulted)
+        || s.defaulted.iter().any(|id| {
+            !c.defaults
+                .iter()
+                .any(|d| &d.default_id == id && reached(&d.at))
+        })
+    {
+        return Err(bad("invalid default/enforcement state"));
+    }
+    validate_replacements(c, s)?;
+    validate_recoveries(c, s)?;
+    for marker in &s.processed_ids {
+        let known = if let Some(id) = marker.strip_prefix("meeting:") {
+            c.meetings
+                .iter()
+                .any(|m| m.meeting_id.0 == id && reached(&m.notice_at))
+        } else if let Some(id) = marker.strip_prefix("offer:") {
+            c.guarantees.iter().any(|g| g.guarantee_id.0 == id) && s.last_at.is_some()
+        } else if marker.starts_with("ballot:") {
+            s.ballots
+                .iter()
+                .any(|((m, id), b)| ballot_id(m, id, b.yes) == *marker)
+        } else {
+            marker.starts_with("paid:")
+                || marker.starts_with("convert:")
+                || marker.starts_with("put:")
+        };
+        if !known {
+            return Err(bad("unknown processed action"));
+        }
+    }
+    for id in &s.active_guarantees {
+        let g = c
+            .guarantees
+            .iter()
+            .find(|g| &g.guarantee_id == id)
+            .ok_or_else(|| bad("unknown active guarantee"))?;
+        let amount = outstanding_claim(c, s)?;
+        if !reached(&g.effective_at)
+            || g.cap_fen.checked_cmp(&amount)?.is_lt()
+            || g.security_fen.checked_cmp(&amount)?.is_lt()
+            || !s.processed_ids.contains(&format!("offer:{}", id.0))
+            || !c.meetings.iter().any(|m| {
+                m.resolution == W17K3aResolutionKindV17::GuaranteeSubstitution
+                    && reached(&m.effective_at)
+                    && s.resolutions.get(&m.meeting_id).is_some_and(|r| r.binding)
+            })
+        {
+            return Err(bad("invalid active guarantee"));
+        }
+    }
+    for mid in s.frozen_record_lots.keys().chain(s.resolutions.keys()) {
+        meeting(c, mid)?;
+    }
+    for m in &c.meetings {
+        let id = &m.meeting_id;
+        let called = s.processed_ids.contains(&format!("meeting:{}", id.0));
+        if reached(&m.record_at) && called {
+            let mut lots: BTreeMap<_, _> = c
+                .lots
+                .iter()
+                .filter(|l| l.series_id == m.series_id && l.registered_at <= m.record_at)
+                .map(|l| (l.lot_id.clone(), l.units))
+                .collect();
+            for record in &s.processed_ids {
+                if let Some(e) = election(record)?
+                    && e.when < m.record_at
+                    && let Some(units) = lots.get_mut(e.lot_id)
+                {
+                    *units = units
+                        .checked_sub(e.units)
+                        .ok_or_else(|| bad("invalid record-date ownership"))?;
+                }
+            }
+            if s.frozen_record_lots.get(id) != Some(&lots) {
+                return Err(bad("invalid frozen record snapshot"));
+            }
+        } else if s.frozen_record_lots.contains_key(id) {
+            return Err(bad("record before meeting notice or record time"));
+        }
+        if let Some(result) = s.resolutions.get(id)
+            && (!reached(&m.vote_close_at) || result != &meeting_result(c, s, m)?)
+        {
+            return Err(bad("resolution disagrees with recorded ballots"));
+        }
+    }
+    for ((mid, id), b) in &s.ballots {
+        let m = meeting(c, mid)?;
+        if &b.meeting_id != mid
+            || &b.lot_id != id
+            || !b.attends
+            || is_recused(lot(c, id)?)
+            || !reached(&m.vote_open_at)
+            || (b.yes && !s.processed_ids.contains(&ballot_id(mid, id, true)))
+            || s.frozen_record_lots
+                .get(mid)
+                .and_then(|lots| lots.get(id))
+                .is_none_or(|units| *units == 0)
+        {
+            return Err(bad("invalid ballot or record-date holding"));
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_w17_k3a_state_v17(
@@ -1130,189 +1654,68 @@ pub fn validate_w17_k3a_state_v17(
     s: &W17K3aStateV17,
 ) -> Result<(), CbPricingError> {
     validate_w17_k3a_config_v17(c)?;
-    if !unique(s.bond_lots.iter().map(|x| x.lot_id.clone())) {
-        return Err(bad("duplicate live lot IDs"));
-    }
-    for x in s
-        .cash_fen
-        .values()
-        .chain(std::iter::once(&s.trustee_escrow_fen))
-        .chain(std::iter::once(&s.recovery_fen))
-        .chain(std::iter::once(&s.residual_cash_fen))
-    {
-        if !valid_ratio(x) {
-            return Err(bad("invalid state cash ratio"));
-        }
-    }
-    if s.residual_cash_fen
-        .checked_cmp(&s.trustee_escrow_fen)?
-        .is_ne()
-    {
-        return Err(bad("trustee escrow/residual cash mismatch"));
-    }
-    for (holder, paid) in &s.holder_recoveries_fen {
-        let admitted = c
-            .opening_claims
-            .iter()
-            .filter(|claim| &claim.holder == holder)
-            .try_fold(z(), |a, claim| add(&a, &claim.admitted_fen))?;
-        if paid.checked_cmp(&admitted)?.is_gt() {
-            return Err(bad("holder recovery exceeds admitted claims"));
-        }
-    }
-    for (mid, lots) in &s.frozen_record_lots {
-        let m = meeting(c, mid)?;
-        if lots.keys().any(|id| lot(c, id).is_err())
-            || m.record_at > s.last_at.clone().unwrap_or(m.record_at.clone())
-        {
-            return Err(bad("invalid frozen record snapshot"));
-        }
-    }
-    if s.enforced.iter().any(|id| !s.defaulted.contains(id))
-        || s.defaulted
-            .iter()
-            .any(|id| !c.defaults.iter().any(|d| &d.default_id == id))
-        || s.enforced
-            .iter()
-            .any(|id| !c.defaults.iter().any(|d| &d.default_id == id))
-        || s.active_guarantees
-            .iter()
-            .any(|id| !c.guarantees.iter().any(|g| &g.guarantee_id == id))
-    {
-        return Err(bad("invalid default/enforcement/guarantee state"));
-    }
-    for ((mid, id), b) in &s.ballots {
-        if &b.meeting_id != mid || &b.lot_id != id {
-            return Err(bad("ballot key mismatch"));
-        }
-        if is_recused(lot(c, id)?) {
-            return Err(bad("recused lot has ballot"));
-        }
-        if b.yes && !b.attends {
-            return Err(bad("yes ballot does not attend"));
-        }
-        if !s
-            .frozen_record_lots
-            .get(mid)
-            .is_some_and(|record| record.contains_key(id))
-        {
-            return Err(bad("ballot is not for a record-date lot"));
-        }
-    }
-    for t in &c.terms {
-        let issued = c
-            .lots
-            .iter()
-            .filter(|l| l.series_id == t.series_id)
-            .try_fold(0u128, |a, l| {
-                a.checked_add(u128::from(l.units))
-                    .ok_or_else(|| bad("bond quantity overflow"))
-            })?;
-        let live = s
-            .bond_lots
-            .iter()
-            .filter(|l| l.series_id == t.series_id)
-            .try_fold(0u128, |a, l| {
-                a.checked_add(u128::from(l.units))
-                    .ok_or_else(|| bad("bond quantity overflow"))
-            })?;
-        let converted = s
-            .conversion_claims
-            .iter()
-            .filter(|((series, _), _)| series == &t.series_id)
-            .try_fold(0u128, |a, (_, principal)| {
-                a.checked_add(div(principal, &t.principal_per_unit_fen)?.whole()? as u128)
-                    .ok_or_else(|| bad("bond quantity overflow"))
-            })?;
-        let puts = s
-            .put_claims
-            .iter()
-            .filter(|((series, _), _)| series == &t.series_id)
-            .try_fold(0u128, |a, (_, principal)| {
-                a.checked_add(div(principal, &t.principal_per_unit_fen)?.whole()? as u128)
-                    .ok_or_else(|| bad("bond quantity overflow"))
-            })?;
-        if issued
-            != live
-                .checked_add(converted)
-                .and_then(|x| x.checked_add(puts))
-                .ok_or_else(|| bad("bond quantity overflow"))?
-        {
-            return Err(bad("bond conservation mismatch"));
-        }
-    }
-    let mut keys = BTreeSet::new();
-    keys.extend(c.opening_shares.keys().cloned());
-    keys.extend(s.registered_shares.keys().cloned());
-    keys.extend(s.pending_share_entitlements.keys().cloned());
-    keys.extend(s.conversion_claims.keys().cloned());
-    for (series, actor) in keys {
-        let opening = *c
-            .opening_shares
-            .get(&(series.clone(), actor.clone()))
-            .unwrap_or(&0);
-        let converted =
-            if let Some(principal) = s.conversion_claims.get(&(series.clone(), actor.clone())) {
-                div(principal, &term(c, &series)?.conversion_price_fen)?.floor()?
-            } else {
-                0
-            };
-        let registered = u128::from(
-            *s.registered_shares
-                .get(&(series.clone(), actor.clone()))
-                .unwrap_or(&0),
-        );
-        let pending = u128::from(
-            s.pending_share_entitlements
-                .get(&(series.clone(), actor.clone()))
-                .map(|(_, x)| *x)
-                .unwrap_or(0),
-        );
-        let lhs = u128::from(opening)
-            .checked_add(converted)
-            .ok_or_else(|| bad("share conservation overflow"))?;
-        let rhs = registered
-            .checked_add(pending)
-            .ok_or_else(|| bad("share conservation overflow"))?;
-        if lhs != rhs {
-            return Err(bad("share entitlement conservation mismatch"));
-        }
-        if let Some(tail) = s
-            .conversion_cash_tails_fen
-            .get(&(series.clone(), actor.clone()))
-        {
-            let principal = s
-                .conversion_claims
-                .get(&(series.clone(), actor.clone()))
-                .cloned()
-                .unwrap_or_else(z);
-            let whole = div(&principal, &term(c, &series)?.conversion_price_fen)?.floor()?;
-            let expected =
-                principal.minus(&mul(&q(whole), &term(c, &series)?.conversion_price_fen)?)?;
-            if tail.checked_cmp(&expected)?.is_ne() {
-                return Err(bad("conversion cash tail conservation mismatch"));
-            }
-        }
+    validate_state(c, s)
+}
+
+fn validate_marks(
+    c: &W17K3aConfigV17,
+    marks: &BTreeMap<BondSeriesIdV17, ExactRatio>,
+) -> Result<(), CbPricingError> {
+    for (id, value) in marks {
+        term(c, id)?;
+        value.checked()?;
     }
     Ok(())
 }
 
-pub fn advance_w17_k3a_v17(
+fn validate_node(c: &W17K3aConfigV17, n: &W17K3aNodeV17) -> Result<(), CbPricingError> {
+    if !c.calendar.is_business_day(n.at.date)? || n.index == usize::MAX {
+        return Err(bad("invalid node session/index"));
+    }
+    if n.terminal != (n.kind == W17K3aNodeKindV17::Terminal)
+        || n.terminal && !n.successors.is_empty()
+    {
+        return Err(bad("inconsistent meeting terminal node"));
+    }
+    if n.stages.len() > 128 {
+        return Err(CbPricingError::ResourceLimit("V11 stage budget".into()));
+    }
+    for st in &n.stages {
+        if st.actions.len() > c.max_actions_per_stage {
+            return Err(CbPricingError::ResourceLimit(
+                "bondholder-meeting stage action bound".into(),
+            ));
+        }
+        if st.actor.0.is_empty() || st.actions.is_empty() {
+            return Err(bad("empty meeting stage"));
+        }
+        super::inst_unique(st.actions.iter().map(|(id, _)| id.as_str()))?;
+    }
+    validate_marks(c, &n.terminal_marks_fen)?;
+    if n.terminal_cash_fen
+        .iter()
+        .any(|(a, v)| a.0.is_empty() || !valid_ratio(v))
+    {
+        return Err(bad("invalid terminal cash"));
+    }
+    Ok(())
+}
+
+fn enter_node(
     c: &W17K3aConfigV17,
     input: &W17K3aStateV17,
     n: &W17K3aNodeV17,
-    choices: &[W17K3aChoiceV17],
-) -> Result<W17K3aTransitionV17, CbPricingError> {
-    validate_w17_k3a_config_v17(c)?;
-    validate_w17_k3a_state_v17(c, input)?;
-    if !c.calendar.is_business_day(n.at.date)? {
-        return Err(bad("node instant is not an exchange session"));
+) -> Result<W17K3aStateV17, CbPricingError> {
+    if let Some(last) = &input.last_at {
+        if last > &n.at {
+            return Err(bad("node clock moved backwards"));
+        }
+        // Resuming within an instant must preserve the pre-action record.
+        if last == &n.at {
+            return Ok(input.clone());
+        }
     }
-    if n.index == usize::MAX || input.last_at.as_ref().is_some_and(|x| *x > n.at) {
-        return Err(bad("node clock moved backwards"));
-    }
-    let mut mandatory = Vec::new();
-    mandatory.extend(c.meetings.iter().flat_map(|m| {
+    let mandatory = c.meetings.iter().flat_map(|m| {
         [
             &m.notice_at,
             &m.record_at,
@@ -1320,26 +1723,35 @@ pub fn advance_w17_k3a_v17(
             &m.vote_close_at,
             &m.effective_at,
         ]
-    }));
-    mandatory.extend(c.terms.iter().map(|t| &t.settlement_at));
+    });
     if mandatory
-        .iter()
-        .any(|at| **at < n.at && input.last_at.as_ref().is_none_or(|last| last < *at))
+        .chain(c.terms.iter().map(|t| &t.settlement_at))
+        .any(|at| at < &n.at && input.last_at.as_ref().is_none_or(|last| last < at))
     {
         return Err(bad("skipped mandatory event clock"));
     }
     let mut s = input.clone();
-    process_pending(c, &mut s, &n.at)?;
-    freeze_records(c, &mut s, &n.at)?;
-    if choices.len() > c.max_actions_per_stage {
-        return Err(CbPricingError::ResourceLimit(
-            "bondholder-meeting stage action bound".into(),
-        ));
+    s.last_at = Some(n.at.clone());
+    process_pending(&mut s, &n.at)?;
+    freeze_records(c, &mut s, &n.at);
+    Ok(s)
+}
+pub fn advance_w17_k3a_v17(
+    c: &W17K3aConfigV17,
+    input: &W17K3aStateV17,
+    n: &W17K3aNodeV17,
+    choices: &[W17K3aChoiceV17],
+) -> Result<W17K3aTransitionV17, CbPricingError> {
+    validate_w17_k3a_state_v17(c, input)?;
+    validate_node(c, n)?;
+    if choices.len() != n.stages.len() {
+        return Err(bad("missing or extra stage choice"));
     }
-    let mut seen = BTreeSet::new();
-    for ch in choices {
-        if !seen.insert(ch.stage) {
-            return Err(bad("duplicate stage choice"));
+    let mut s = enter_node(c, input, n)?;
+    s.history.push(HistoryStepV11::Arrive { node: n.index });
+    for (i, ch) in choices.iter().enumerate() {
+        if ch.stage != i {
+            return Err(bad("meeting choices must follow stage order"));
         }
         let (actor, a) = find_stage_action(n, ch.stage, &ch.action_id)?;
         apply_action(c, &mut s, n, &actor, &a)?;
@@ -1350,9 +1762,7 @@ pub fn advance_w17_k3a_v17(
             action_id: ch.action_id.clone(),
         });
     }
-    s.last_at = Some(n.at.clone());
-    s.history.push(HistoryStepV11::Arrive { node: n.index });
-    validate_w17_k3a_state_v17(c, &s)?;
+    validate_state(c, &s)?;
     let mut bond_residual_units = BTreeMap::new();
     for t in &c.terms {
         bond_residual_units.insert(t.series_id.clone(), 0);
@@ -1365,6 +1775,89 @@ pub fn advance_w17_k3a_v17(
         claim_residual_fen: zero_value(),
         guarantee_residual_fen: zero_value(),
     })
+}
+
+fn marked_wealth(
+    c: &W17K3aConfigV17,
+    s: &W17K3aStateV17,
+    n: &W17K3aNodeV17,
+    actor: &ActorIdV11,
+) -> Result<ExactValueV11, CbPricingError> {
+    // Cash overrides replace the wallet only. Settled recoveries are held
+    // separately, and the trustee never owns the undisbursed escrow.
+    let mut wealth = n
+        .terminal_cash_fen
+        .get(actor)
+        .or_else(|| s.cash_fen.get(actor))
+        .cloned()
+        .unwrap_or_else(z);
+    if let Some(recovery) = s.holder_recoveries_fen.get(actor) {
+        wealth = wealth.plus(recovery)?;
+    }
+    for t in &c.terms {
+        let id = &t.series_id;
+        let key = (id.clone(), actor.clone());
+        let shares = s.registered_shares.get(&key).copied().unwrap_or(0);
+        let pending = s.pending_share_entitlements.get(&key).map_or(0, |p| p.1);
+        let equity = t
+            .share_par_fen
+            .times(&q(u128::from(shares) + u128::from(pending)))?;
+        wealth = wealth.plus(&equity)?;
+        for cash in [
+            s.put_claims.get(&key),
+            s.conversion_cash_tails_fen.get(&key),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            wealth = wealth.plus(cash)?;
+        }
+        let units = super::v11_sum(
+            s.bond_lots
+                .iter()
+                .filter(|l| {
+                    &l.holder == actor
+                        && &l.series_id == id
+                        && l.registered_at <= n.at
+                        && !l.issuer_treasury
+                        && l.holder != c.issuer
+                })
+                .map(|l| u128::from(l.units)),
+        )?;
+        if units == 0 {
+            continue;
+        }
+        // A declared pari-passu claim replaces the registered debt. Payment
+        // changes realized recovery, never the number of marked bonds.
+        let replaced = c
+            .opening_claims
+            .iter()
+            .filter(|claim| {
+                &claim.series_id == id && &claim.holder == actor && replaces_bonds(c, s, claim)
+            })
+            .try_fold(z(), |total, claim| total.plus(&claim.principal_fen))?;
+        let amount = div(&replaced, &t.principal_per_unit_fen)?;
+        if amount.denominator != 1 || amount.numerator > units {
+            return Err(CbPricingError::UnsupportedClause(
+                "default principal is not allocated to whole live bonds".into(),
+            ));
+        }
+        let remaining = units - amount.numerator;
+        if remaining > 0 {
+            let mark = n
+                .terminal_marks_fen
+                .get(id)
+                .or_else(|| c.terminal_marks_fen.get(id))
+                .or_else(|| (n.at >= t.settlement_at).then_some(&t.principal_per_unit_fen))
+                .ok_or_else(|| {
+                    CbPricingError::UnsupportedClause(
+                        "remaining live bonds need a terminal mark".into(),
+                    )
+                })?;
+            wealth = wealth.plus(&mark.times(&q(remaining))?)?;
+        }
+    }
+    exact_from_ratio(&wealth)
 }
 
 struct W17K3aGame<'a> {
@@ -1389,41 +1882,16 @@ impl<'a> W17K3aGame<'a> {
             .stages
             .get(k)
             .ok_or_else(|| bad("unknown game stage"))?;
-        let (_, act) = st
-            .actions
-            .get(a)
-            .cloned()
-            .ok_or_else(|| bad("unknown action"))?;
+        let (_, act) = st.actions.get(a).ok_or_else(|| bad("unknown action"))?;
         let mut s = state.clone();
-        apply_action(self.c, &mut s, node, &st.actor, &act).map_err(|error| match error {
-            CbPricingError::InvalidInput(message) => {
-                CbPricingError::InvalidInput(format!("infeasible institutional action: {message}"))
-            }
-            other => other,
-        })?;
+        apply_action(self.c, &mut s, node, &st.actor, act)?;
         Ok(s)
     }
 }
 impl V11Game for W17K3aGame<'_> {
     crate::governance::impl_v11_game_header!(W17K3aStateV17);
     fn enter(&self, state: &Self::State, n: usize) -> Result<Self::State, CbPricingError> {
-        if n >= self.nodes.len() {
-            return Err(bad("unknown node"));
-        }
-        if !self.c.calendar.is_business_day(self.nodes[n].at.date)? {
-            return Err(bad("node instant is not an exchange session"));
-        }
-        let mut s = state.clone();
-        if s.last_at
-            .as_ref()
-            .is_some_and(|last| *last > self.nodes[n].at)
-        {
-            return Err(bad("game node clock moved backwards"));
-        }
-        process_pending(self.c, &mut s, &self.nodes[n].at)?;
-        freeze_records(self.c, &mut s, &self.nodes[n].at)?;
-        s.last_at = Some(self.nodes[n].at.clone());
-        Ok(s)
+        enter_node(self.c, state, self.node(n)?)
     }
     fn action(
         &self,
@@ -1435,7 +1903,7 @@ impl V11Game for W17K3aGame<'_> {
         self.chosen(state, n, k, a)
     }
     fn finish(&self, state: &Self::State, _n: usize) -> Result<Self::State, CbPricingError> {
-        validate_w17_k3a_state_v17(self.c, state)?;
+        validate_state(self.c, state)?;
         Ok(state.clone())
     }
     fn terminal(&self, state: &Self::State, n: usize) -> Result<V11Values, CbPricingError> {
@@ -1443,17 +1911,10 @@ impl V11Game for W17K3aGame<'_> {
         if !node.terminal {
             return Err(bad("nonterminal node"));
         }
-        let mut out = BTreeMap::new();
-        for actor in &self.actors {
-            let r = node
-                .terminal_cash_fen
-                .get(actor)
-                .or_else(|| state.cash_fen.get(actor))
-                .cloned()
-                .unwrap_or_else(z);
-            out.insert(actor.clone(), exact_from_ratio(&r)?);
-        }
-        Ok(out)
+        self.actors
+            .iter()
+            .map(|actor| Ok((actor.clone(), marked_wealth(self.c, state, node, actor)?)))
+            .collect()
     }
     fn actors(&self) -> Vec<ActorIdV11> {
         self.actors.clone()
@@ -1463,7 +1924,10 @@ impl V11Game for W17K3aGame<'_> {
         if node.index != n {
             return Err(bad("node index mismatch"));
         }
-        Ok(())
+        if node.terminal != node.successors.is_empty() {
+            return Err(bad("meeting terminal status disagrees with game edges"));
+        }
+        validate_node(self.c, node)
     }
 }
 fn make_game<'a>(
@@ -1490,7 +1954,11 @@ fn make_game<'a>(
     for m in &c.meetings {
         a.insert(m.proposer.clone());
     }
+    a.extend(c.opening_cash_fen.keys().cloned());
+    a.extend(c.opening_shares.keys().map(|(_, a)| a.clone()));
+    a.extend(c.opening_claims.iter().map(|cl| cl.holder.clone()));
     for n in nodes {
+        a.extend(n.terminal_cash_fen.keys().cloned());
         for st in &n.stages {
             a.insert(st.actor.clone());
         }
@@ -1507,7 +1975,6 @@ pub fn solve_w17_k3a_game_v17(
     initial: &W17K3aStateV17,
     nodes: &[W17K3aNodeV17],
 ) -> Result<ExactGameResultV11, CbPricingError> {
-    validate_w17_k3a_config_v17(c)?;
     validate_w17_k3a_state_v17(c, initial)?;
     if nodes.is_empty() {
         return Err(bad("empty game"));
@@ -1524,7 +1991,6 @@ pub fn verify_w17_k3a_deviation_v17(
     nodes: &[W17K3aNodeV17],
     profile: &ExactProfileV11,
 ) -> Result<W17K3aDeviationReportV17, CbPricingError> {
-    validate_w17_k3a_config_v17(c)?;
     validate_w17_k3a_state_v17(c, initial)?;
     if nodes.is_empty() {
         return Err(bad("empty game"));

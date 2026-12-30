@@ -1,9 +1,7 @@
 //! Joint coupon accounting and first-order pathwise sensitivities.
-use super::{
-    MarketMcEstimate, MarketModelDriver, MarketModelError, MarketModelPath, TenorPayment, finite,
-};
+use super::{MarketMcEstimate, MarketModelDriver, MarketModelError, MarketModelPath, TenorPayment};
 use ql_ad::{Dual, Real};
-use ql_math::PhiloxRng;
+use ql_math::{PhiloxRng, sample_moments::OrderedSum};
 use ql_mc::MonteCarloMoments;
 
 type Result<T> = std::result::Result<T, MarketModelError>;
@@ -68,17 +66,28 @@ impl<T: Real> ForwardCoupon<T> {
                 .max_val(T::zero())
             }
         };
-        let base = x * self.face;
-        let cash = if base.all_lanes_finite()
-            && (base.val() != 0. || x.val() == 0. || self.face.val() == 0.)
+        let base = x.val() * self.face.val();
+        if (base.is_normal() && (base * self.accrual).is_normal())
+            || (base == 0. && (x.val() == 0. || self.face.val() == 0.))
         {
-            base * self.accrual
-        } else if x.val().abs() >= self.face.val().abs() {
-            (x * self.accrual) * self.face
+            let cash = x * self.face * self.accrual;
+            if cash.all_lanes_finite() {
+                return self.payment.pv(path, self.fixing, cash);
+            }
+        }
+        let face = if self.kind == ForwardCouponKind::Floorlet {
+            -self.face
         } else {
-            (self.face * self.accrual) * x
+            self.face
         };
-        self.payment.pv(path, self.fixing, finite(cash)?)
+        self.payment.scaled_coupon_pv(
+            path,
+            self.fixing,
+            face,
+            self.strike,
+            self.accrual,
+            self.accrual,
+        )
     }
 }
 pub struct MarketCouponBook<T: Real> {
@@ -202,17 +211,10 @@ impl<const N: usize> RiskSamples<N> {
         Ok(())
     }
     fn finish(self) -> Result<CouponRisk<N>> {
-        let est = |s: MonteCarloMoments| -> Result<MarketMcEstimate> {
-            let (mean, standard_error) = s.estimate().map_err(|_| MarketModelError::Numerical)?;
-            Ok(MarketMcEstimate {
-                mean,
-                standard_error,
-            })
-        };
-        let price = est(self.price)?;
+        let price = MarketMcEstimate::from_moments(&self.price)?;
         let mut directions = [price; N];
-        for (s, d) in self.risk.into_iter().zip(&mut directions) {
-            *d = est(s)?;
+        for (s, d) in self.risk.iter().zip(&mut directions) {
+            *d = MarketMcEstimate::from_moments(s)?;
         }
         Ok(CouponRisk { price, directions })
     }
@@ -246,12 +248,21 @@ impl<const N: usize> MarketCouponBook<Dual<N>> {
             self.visit(initial, driver, &events, &mut values, |state, d, h| {
                 d.advance_philox(state, h, &rng, p as u64, offsets[h], &mut z)
             })?;
-            let mut s = Dual::zero();
+            // A flat net price can have a nonzero delta, and a nonzero
+            // price can hide cancellation in only one derivative direction.
+            let mut price = OrderedSum::default();
+            let mut directions = [OrderedSum::default(); N];
             for (&v, st) in values.iter().zip(&mut stats) {
                 st.push(v)?;
-                s += v;
+                price.add(v.val);
+                for (sum, d) in directions.iter_mut().zip(v.d) {
+                    sum.add(d);
+                }
             }
-            total.push(s)?;
+            total.push(Dual {
+                val: price.value(),
+                d: directions.map(|x| x.value()),
+            })?;
         }
         Ok(CouponBookRisk {
             coupons: stats

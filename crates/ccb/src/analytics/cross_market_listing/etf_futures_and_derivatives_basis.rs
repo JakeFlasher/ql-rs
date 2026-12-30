@@ -1,7 +1,8 @@
 //! CB ETF IOPV/PCF creation-redemption arbitrage, index-futures beta-hedged basis, pair cointegration stat-arb, and snowball gamma resonance analytics.
 
+use super::super::CbAnalyticsContext;
 use super::super::common::all_finite;
-use super::super::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use super::listing_bridge;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -34,6 +35,8 @@ pub struct CbEtfBasketCreationArbitrageReport {
     pub market_maker_optimal_ask_price: f64,
 }
 
+/// The inventory spread is unconstrained. Only the bid is floored at 1e-6.
+/// A quote requires a representable ask strictly above the displayed bid.
 pub fn evaluate_cb_etf_iopv_creation_redemption_and_market_maker_quote(
     spec: &CbEtfBasketCreationArbitrageSpec,
 ) -> Result<CbEtfBasketCreationArbitrageReport, crate::errors::CcbError> {
@@ -117,8 +120,9 @@ pub fn evaluate_cb_etf_iopv_creation_redemption_and_market_maker_quote(
         ));
     }
 
-    let etf_premium_discount_ratio =
-        spec.etf_secondary_market_price / spec.basket_realtime_iopv_per_share - 1.0;
+    let etf_premium_discount_ratio = (spec.etf_secondary_market_price
+        - spec.basket_realtime_iopv_per_share)
+        / spec.basket_realtime_iopv_per_share;
     let etf_premium_discount_bps = 10_000.0 * etf_premium_discount_ratio;
     let total_arbitrage_friction_bps = spec.basket_constituent_bid_ask_half_spread_bps
         + spec.cash_substitution_slippage_bps
@@ -138,15 +142,25 @@ pub fn evaluate_cb_etf_iopv_creation_redemption_and_market_maker_quote(
         * variance_over_horizon;
     let avellaneda_stoikov_reservation_price =
         spec.basket_realtime_iopv_per_share + avellaneda_stoikov_inventory_skew_price_offset;
-    let avellaneda_stoikov_optimal_full_spread = spec.inventory_risk_aversion_gamma
-        * variance_over_horizon
-        + (2.0 / spec.inventory_risk_aversion_gamma)
-            * (1.0 + spec.inventory_risk_aversion_gamma / spec.order_book_liquidity_kappa).ln();
+    let gamma = spec.inventory_risk_aversion_gamma;
+    let kappa = spec.order_book_liquidity_kappa;
+    // log(1 + gamma/kappa)/gamma tends to 1/kappa at zero risk aversion.
+    let liquidity = if gamma <= kappa {
+        ql_math::ou_moments::log_ratio(gamma / kappa) / kappa
+    } else {
+        ql_math::scaled_math::log_ratio(gamma + kappa, kappa) / gamma
+    };
+    let avellaneda_stoikov_optimal_full_spread = gamma * variance_over_horizon + 2. * liquidity;
     let market_maker_optimal_bid_price = (avellaneda_stoikov_reservation_price
         - 0.5 * avellaneda_stoikov_optimal_full_spread)
         .max(1e-6);
     let market_maker_optimal_ask_price =
         avellaneda_stoikov_reservation_price + 0.5 * avellaneda_stoikov_optimal_full_spread;
+    if market_maker_optimal_ask_price <= market_maker_optimal_bid_price {
+        return Err(crate::errors::CcbError::InvalidMarketData(
+            "ETF market-making ask must exceed the bid after the bid floor".into(),
+        ));
+    }
 
     let report = CbEtfBasketCreationArbitrageReport {
         etf_premium_discount_ratio,
@@ -367,7 +381,8 @@ pub fn evaluate_cb_etf_pcf_cash_substitution_arbitrage(
     let unit_iopv_notional_cny = spec.etf_iopv_per_share * spec.creation_unit_shares;
     let gross_premium_discount_rate =
         (spec.etf_secondary_price - spec.etf_iopv_per_share) / spec.etf_iopv_per_share;
-    let unit_gross_spread_cny = (unit_secondary_notional_cny - unit_iopv_notional_cny).abs();
+    let unit_gross_spread_cny =
+        (spec.etf_secondary_price - spec.etf_iopv_per_share).abs() * spec.creation_unit_shares;
     let unit_cash_sub_deposit_lockup_cny = unit_iopv_notional_cny
         * (spec.mandatory_cash_sub_weight
             + spec.allowable_cash_sub_weight * (1.0 + spec.allowable_cash_sub_premium_rate));
@@ -447,8 +462,7 @@ impl CbIndexFuturesBetaHedgedPortfolioSpec {
         realized_index_volatility_annual: f64,
         basket_vs_index_tracking_error_vol: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         if ctx.valuation_report.is_some_and(|report| {
             !report.greeks.delta.is_finite() || !report.greeks.gamma.is_finite()
         }) {
@@ -607,8 +621,7 @@ impl CbPairCointegrationStatArbSpec {
         round_trip_pair_friction_bps: f64,
         short_leg_annualized_borrow_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx_leg_a.validate()?;
-        let bridge_a = evaluate_cb_unified_contract_analytics_bridge(ctx_leg_a)?;
+        let bridge_a = listing_bridge(ctx_leg_a)?;
         let leg_a_equity_delta = ctx_leg_a
             .valuation_report
             .map(|report| report.greeks.delta)
@@ -790,8 +803,7 @@ impl CbSnowballKnockInDeltaHedgeAndCbGammaResonanceSpec {
         baseline_futures_backwardation_annual_bps: f64,
         basis_unwind_pass_through_to_cb_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let candidate = Self {
             cb_dirty_price: bridge.effective_dirty_price_per_100,
             pure_bond_value: bridge.engine_bond_floor_per_100,

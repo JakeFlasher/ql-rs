@@ -27,9 +27,8 @@ impl<'a, T: Real> MarketModelPath<'a, T> {
             if rate_times.len().checked_sub(1) != Some(accruals.len()) || accruals.is_empty() {
                 return Err(MarketModelError::Shape);
             }
-            if rate_times.iter().any(|t| !t.is_finite() || *t < 0.0)
-                || rate_times.windows(2).any(|p| p[0] >= p[1])
-                || !discount_to_first.all_lanes_finite()
+            super::grid::check_rate_times(rate_times)?;
+            if !discount_to_first.all_lanes_finite()
                 || discount_to_first.val() <= 0.0
                 || (rate_times[0] == 0.0
                     && (discount_to_first.val() != 1.0

@@ -8,12 +8,17 @@
 //!   (multi-curve OIS/IBOR, FX forwards, constant-notional and MtM-resetting
 //!   cross-currency basis swaps, and quote sensitivity Jacobians/Hessians).
 
-use crate::curves::YieldTermStructure;
+use crate::{
+    curves::YieldTermStructure,
+    multicurve_system::{normalized_curve_weights, positive_loss_hessian},
+};
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Dual2, Real};
+use ql_ad::{Dual, Dual2, Real, TapeScope};
+use ql_math::sample_moments::{OrderedRiskSum, OrderedSum};
 use ql_time::{Date, DayCounter};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::OnceLock;
 use thiserror::Error;
 
 /// Errors returned by composite log-discount curve construction, staged
@@ -45,8 +50,8 @@ pub enum CompositeSolverError {
     /// Cycle detected in the stage dependency graph.
     #[error("cyclic stage dependency detected in multi-curve DAG")]
     CyclicStageDependency,
-    /// Rank-deficient or singular stage/global Jacobian or optimality Hessian.
-    #[error("singular or rank-deficient curve system in stage '{stage}'")]
+    /// Rank-deficient stage/global system or a nonpositive stage loss Hessian.
+    #[error("singular or indefinite curve system in stage '{stage}'")]
     SingularSystem {
         /// Name of the failing stage.
         stage: String,
@@ -152,70 +157,49 @@ fn find_clamped_cubic_span(clamped_knots: &[f64], m_b: usize, t: f64) -> usize {
     (3 + rel).min(m_b)
 }
 
-/// Piegl & Tiller Algorithm A2.3 (`DersBasisFuns`) specialized to degree `p = 3` (order `k = 4`).
-///
-/// Returns `ders[d][r]` = `d`-th derivative (`d = 0..=3`) of `B_{mu - 3 + r, 4}(t)` (`r = 0..=3`).
+// Cox-de Boor recurrence on the active interval. Divide distances by
+// knot widths before multiplying, including on subnormal spans.
 #[inline]
-fn ders_basis_funs_order4(clamped_knots: &[f64], mu: usize, t: f64) -> [[f64; 4]; 4] {
-    let mut ndu = [[0.0_f64; 4]; 4];
-    let mut left = [0.0_f64; 4];
-    let mut right = [0.0_f64; 4];
-    ndu[0][0] = 1.0;
-
-    for j in 1..=3 {
-        left[j] = t - clamped_knots[mu + 1 - j];
-        right[j] = clamped_knots[mu + j] - t;
-        let mut saved = 0.0;
-        for r in 0..j {
-            ndu[j][r] = right[r + 1] + left[j - r];
-            let temp = ndu[r][j - 1] / ndu[j][r];
-            ndu[r][j] = saved + right[r + 1] * temp;
-            saved = left[j - r] * temp;
+fn local_basis(u: &[f64], mu: usize, t: f64, degree: usize) -> [f64; 4] {
+    let mut b = [1., 0., 0., 0.];
+    for d in 1..=degree {
+        let mut carry = 0.;
+        for r in 0..d {
+            let lo = u[mu + 1 - d + r];
+            let hi = u[mu + 1 + r];
+            let old = b[r];
+            b[r] = carry + old * ((hi - t) / (hi - lo));
+            carry = old * ((t - lo) / (hi - lo));
         }
-        ndu[j][j] = saved;
+        b[d] = carry;
     }
+    b
+}
 
-    let mut ders = [[0.0_f64; 4]; 4];
-    ders[0].copy_from_slice(&[ndu[0][3], ndu[1][3], ndu[2][3], ndu[3][3]]);
-
-    let mut a = [[0.0_f64; 4]; 2];
-    for r in 0..=3 {
-        let mut s1 = 0usize;
-        let mut s2 = 1usize;
-        a[0][0] = 1.0;
-        for k in 1..=3 {
-            let mut d = 0.0;
-            let rk = r as isize - k as isize;
-            let pk = 3isize - k as isize;
-            if r >= k {
-                a[s2][0] = a[s1][0] / ndu[(pk + 1) as usize][rk as usize];
-                d = a[s2][0] * ndu[rk as usize][pk as usize];
-            }
-            let j1 = if rk >= -1 { 1usize } else { (-rk) as usize };
-            let j2 = if (r as isize - 1) <= pk { k - 1 } else { 3 - r };
-            if j1 <= j2 {
-                for j in j1..=j2 {
-                    let col = (rk + j as isize) as usize;
-                    a[s2][j] = (a[s1][j] - a[s1][j - 1]) / ndu[(pk + 1) as usize][col];
-                    d += a[s2][j] * ndu[col][pk as usize];
-                }
-            }
-            if (r as isize) <= pk {
-                a[s2][k] = -a[s1][k - 1] / ndu[(pk + 1) as usize][r];
-                d += a[s2][k] * ndu[r][pk as usize];
-            }
-            ders[k][r] = d;
-            std::mem::swap(&mut s1, &mut s2);
+// Differentiate the basis by expanding only the required lower degree.
+#[inline]
+fn cubic_basis(u: &[f64], mu: usize, t: f64, order: usize) -> [f64; 4] {
+    let mut b = local_basis(u, mu, t, 3 - order);
+    for d in 4 - order..=3 {
+        let mut carry = 0.;
+        for r in 0..d {
+            let value = d as f64 * b[r] / (u[mu + 1 + r] - u[mu + 1 - d + r]);
+            b[r] = carry - value;
+            carry = value;
         }
+        b[d] = carry;
     }
+    b
+}
 
-    let factorial_ratios = [1.0, 3.0, 6.0, 6.0];
-    for k in 1..=3 {
-        for val in &mut ders[k] {
-            *val *= factorial_ratios[k];
-        }
+fn greville(u: &[f64], j: usize) -> f64 {
+    let (a, b, c) = (u[j + 1], u[j + 2], u[j + 3]);
+    let sum = a + b + c;
+    if sum.is_finite() {
+        sum / 3.
+    } else {
+        a + (b - a).midpoint(c - a) * (2. / 3.)
     }
-    ders
 }
 
 fn build_clamped_knot_vector(
@@ -358,35 +342,36 @@ impl<T: Real> LogDfBSpline<T> {
     pub fn greville_abscissae(&self) -> Vec<f64> {
         let m_b = self.coeffs.len();
         (1..=m_b)
-            .map(|j| {
-                (self.clamped_knots[j + 1] + self.clamped_knots[j + 2] + self.clamped_knots[j + 3])
-                    / 3.0
-            })
+            .map(|j| greville(&self.clamped_knots, j))
             .collect()
+    }
+
+    #[inline]
+    fn active_basis(&self, t: f64, order: usize) -> (usize, [f64; 4]) {
+        let m = self.coeffs.len();
+        if t > self.t_max {
+            let width = self.t_max - self.clamped_knots[m];
+            let row = match order {
+                0 => {
+                    let w = 3. * ((t - self.t_max) / width);
+                    [0., 0., -w, 1. + w]
+                }
+                1 => [0., 0., -3. / width, 3. / width],
+                _ => [0.; 4],
+            };
+            return (m - 3, row);
+        }
+        let t = t.max(0.);
+        let mu = find_clamped_cubic_span(&self.clamped_knots, m, t);
+        (mu - 3, cubic_basis(&self.clamped_knots, mu, t, order))
     }
 
     /// Evaluate all `m_b + 1` order-4 B-spline basis functions `[B_{0,4}(t), ..., B_{m_b,4}(t)]`,
     /// satisfying partition of unity `sum_{j=0}^{m_b} B_{j,4}(t) == 1`.
     pub fn basis_all(&self, t: f64) -> Vec<f64> {
-        let m_b = self.coeffs.len();
-        let mut out = vec![0.0_f64; m_b + 1];
-        if t <= 0.0 {
-            out[0] = 1.0;
-            return out;
-        }
-        if t > self.t_max {
-            let ders = ders_basis_funs_order4(&self.clamped_knots, m_b, self.t_max);
-            let dt = t - self.t_max;
-            for r in 0..=3 {
-                out[m_b - 3 + r] = ders[0][r] + dt * ders[1][r];
-            }
-            return out;
-        }
-        let mu = find_clamped_cubic_span(&self.clamped_knots, m_b, t);
-        let ders = ders_basis_funs_order4(&self.clamped_knots, mu, t);
-        for r in 0..=3 {
-            out[mu - 3 + r] = ders[0][r];
-        }
+        let mut out = vec![0.; self.coeffs.len() + 1];
+        let (first, row) = self.active_basis(t, 0);
+        out[first..first + 4].copy_from_slice(&row);
         out
     }
 
@@ -398,34 +383,11 @@ impl<T: Real> LogDfBSpline<T> {
 
     /// Evaluate the `order`-th time derivative (`order <= 3`) of `[B_{1,4}(t), ..., B_{m_b,4}(t)]`.
     pub fn free_basis_derivative(&self, t: f64, order: usize) -> Vec<f64> {
-        let m_b = self.coeffs.len();
-        let mut out = vec![0.0_f64; m_b];
-        if order > 3 || (t <= 0.0 && order == 0) {
-            return out;
-        }
-        if t > self.t_max {
-            let ders = ders_basis_funs_order4(&self.clamped_knots, m_b, self.t_max);
-            let dt = t - self.t_max;
-            for r in 0..=3 {
-                let idx = m_b - 3 + r;
-                if idx >= 1 {
-                    out[idx - 1] = match order {
-                        0 => ders[0][r] + dt * ders[1][r],
-                        1 => ders[1][r],
-                        _ => 0.0,
-                    };
-                }
-            }
-            return out;
-        }
-        let t_clamped = t.max(0.0);
-        let mu = find_clamped_cubic_span(&self.clamped_knots, m_b, t_clamped);
-        let ders = ders_basis_funs_order4(&self.clamped_knots, mu, t_clamped);
-        for (r, &d_val) in ders[order].iter().enumerate() {
-            let idx = mu - 3 + r;
-            if idx >= 1 {
-                out[idx - 1] = d_val;
-            }
+        let mut out = vec![0.; self.coeffs.len()];
+        if order <= 3 {
+            let (first, row) = self.active_basis(t, order);
+            let start = first.saturating_sub(1);
+            out[start..first + 3].copy_from_slice(&row[usize::from(first == 0)..]);
         }
         out
     }
@@ -439,29 +401,21 @@ impl<T: Real> LogDfBSpline<T> {
         if t <= 0.0 {
             return T::zero();
         }
-        let m_b = self.coeffs.len();
+        let m = self.coeffs.len();
         if t > self.t_max {
-            let ders = ders_basis_funs_order4(&self.clamped_knots, m_b, self.t_max);
-            let dt = t - self.t_max;
-            let mut acc = T::zero();
-            for r in 0..=3 {
-                let idx = m_b - 3 + r;
-                if idx >= 1 {
-                    acc += self.coeffs[idx - 1] * T::from_f64(ders[0][r] + dt * ders[1][r]);
-                }
-            }
-            return acc;
+            let width = self.t_max - self.clamped_knots[m];
+            return self.coeffs[m - 1]
+                + (self.coeffs[m - 1] - self.coeffs[m - 2]) * (3. * ((t - self.t_max) / width));
         }
-        let mu = find_clamped_cubic_span(&self.clamped_knots, m_b, t);
-        let ders = ders_basis_funs_order4(&self.clamped_knots, mu, t);
-        let mut acc = T::zero();
-        for (r, &b_val) in ders[0].iter().enumerate() {
-            let idx = mu - 3 + r;
-            if idx >= 1 {
-                acc += self.coeffs[idx - 1] * T::from_f64(b_val);
+        let (first, row) = self.active_basis(t, 0);
+        let mut value = T::zero();
+        for (r, weight) in row.into_iter().enumerate() {
+            let i = first + r;
+            if i != 0 {
+                value += self.coeffs[i - 1] * weight;
             }
         }
-        acc
+        value
     }
 
     /// Evaluate `D_spline(t) = exp(ln D_spline(t))`.
@@ -486,32 +440,32 @@ impl<T: Real> LogDfBSpline<T> {
         if order > 2 {
             return T::zero();
         }
-        let m_b = self.coeffs.len();
-        if t > self.t_max {
-            if order > 0 {
-                return T::zero();
-            }
-            let ders = ders_basis_funs_order4(&self.clamped_knots, m_b, self.t_max);
-            let mut acc = T::zero();
-            for (r, &d1_val) in ders[1].iter().enumerate() {
-                let idx = m_b - 3 + r;
-                if idx >= 1 {
-                    acc -= self.coeffs[idx - 1] * T::from_f64(d1_val);
-                }
-            }
-            return acc;
+        if t > self.t_max && order > 0 {
+            return T::zero();
         }
-        let t_clamped = t.max(0.0);
-        let mu = find_clamped_cubic_span(&self.clamped_knots, m_b, t_clamped);
-        let ders = ders_basis_funs_order4(&self.clamped_knots, mu, t_clamped);
-        let mut acc = T::zero();
-        for (r, &d_val) in ders[order + 1].iter().enumerate() {
-            let idx = mu - 3 + r;
-            if idx >= 1 {
-                acc -= self.coeffs[idx - 1] * T::from_f64(d_val);
+        let t = t.clamp(0., self.t_max);
+        let u = &self.clamped_knots;
+        let mu = find_clamped_cubic_span(u, self.coeffs.len(), t);
+        // Difference neighboring coefficients before dividing by the span.
+        // On a flat section this avoids subtracting two large basis products.
+        let mut c = [T::zero(); 4];
+        for (r, x) in c.iter_mut().enumerate() {
+            let i = mu - 3 + r;
+            if i != 0 {
+                *x = self.coeffs[i - 1];
             }
         }
-        acc
+        for d in (3 - order..=3).rev() {
+            for r in 0..d {
+                c[r] = (c[r + 1] - c[r]) * d as f64 / (u[mu + 1 + r] - u[mu + 1 - d + r]);
+            }
+        }
+        let weights = local_basis(u, mu, t, 2 - order);
+        let mut result = T::zero();
+        for r in 0..=2 - order {
+            result -= c[r] * weights[r];
+        }
+        result
     }
 
     /// Re-bind the same knot vector to a new scalar/AD coefficient slice.
@@ -539,31 +493,26 @@ impl<T: Real> LogDfBSpline<T> {
 
 /// Exact symmetric positive-semidefinite matrix `R_spline` for the integrated squared
 /// 2nd derivative of the instantaneous forward curve `int_0^{T_max} (f''(t))^2 dt`.
-fn build_spline_forward_d2_roughness_matrix(clamped_knots: &[f64], m_b: usize) -> DMatrix<f64> {
-    let mut r_mat = DMatrix::zeros(m_b, m_b);
-    let distinct = &clamped_knots[3..=m_b + 1];
-    for span in distinct.windows(2) {
-        let dt = span[1] - span[0];
-        let mid = 0.5 * (span[0] + span[1]);
-        let mu = find_clamped_cubic_span(clamped_knots, m_b, mid);
-        let ders = ders_basis_funs_order4(clamped_knots, mu, mid);
-        for (r1, &d3_1) in ders[3].iter().enumerate() {
-            let i1 = mu - 3 + r1;
-            if i1 == 0 {
+fn build_spline_forward_d2_roughness_matrix(u: &[f64], num_params: usize) -> DMatrix<f64> {
+    let mut r = DMatrix::zeros(num_params, num_params);
+    // The third derivative is constant on a cubic span. Its midpoint
+    // can round to the following knot when the endpoints are adjacent.
+    for mu in 3..u.len() - 4 {
+        let dt = u[mu + 1] - u[mu];
+        let d = cubic_basis(u, mu, u[mu], 3);
+        for a in 0..4 {
+            let i = mu - 3 + a;
+            if i == 0 {
                 continue;
             }
-            let b3_1 = -d3_1;
-            for (r2, &d3_2) in ders[3].iter().enumerate() {
-                let i2 = mu - 3 + r2;
-                if i2 == 0 {
-                    continue;
-                }
-                let b3_2 = -d3_2;
-                r_mat[(i1 - 1, i2 - 1)] += dt * b3_1 * b3_2;
+            for b in a..4 {
+                let j = mu - 3 + b;
+                r[(i - 1, j - 1)] += dt * d[a] * d[b];
+                r[(j - 1, i - 1)] = r[(i - 1, j - 1)];
             }
         }
     }
-    r_mat
+    r
 }
 
 fn validate_meeting_times(meeting_times: &[f64]) -> Result<(), CompositeSolverError> {
@@ -608,7 +557,7 @@ fn compute_integration_knots(
         knots.push(w.end);
     }
     knots.sort_by(f64::total_cmp);
-    knots.dedup_by(|a, b| (*a - *b).abs() <= 1e-14);
+    knots.dedup();
     knots
 }
 
@@ -676,22 +625,29 @@ impl CompositeCurveTemplate {
 
     /// Validate knots, meeting times, and turn windows.
     pub fn validate(&self) -> Result<(), CompositeSolverError> {
-        let _ = build_clamped_knot_vector(self.t_max, &self.interior_knots)?;
+        self.checked_knots().map(|_| ())
+    }
+
+    fn checked_knots(&self) -> Result<Vec<f64>, CompositeSolverError> {
+        let knots = build_clamped_knot_vector(self.t_max, &self.interior_knots)?;
         validate_meeting_times(&self.meeting_times)?;
         validate_turn_windows(&self.turn_windows)?;
-        Ok(())
+        Ok(knots)
     }
 
     /// Construct a Greville initial parameter guess corresponding to a flat forward rate `r0`.
     pub fn initial_parameters(&self, r0: f64) -> Result<Vec<f64>, CompositeSolverError> {
-        self.validate()?;
-        let clamped_knots = build_clamped_knot_vector(self.t_max, &self.interior_knots)?;
+        let clamped_knots = self.checked_knots()?;
         let m_b = self.num_spline_params();
         let mut x0 = Vec::with_capacity(self.num_params());
         for j in 1..=m_b {
-            let greville =
-                (clamped_knots[j + 1] + clamped_knots[j + 2] + clamped_knots[j + 3]) / 3.0;
-            x0.push(-r0 * greville);
+            let value = -r0 * greville(&clamped_knots, j);
+            if !value.is_finite() {
+                return Err(CompositeSolverError::NonFiniteValue(
+                    "initial spline parameters".into(),
+                ));
+            }
+            x0.push(value);
         }
         x0.resize(self.num_params(), 0.0);
         Ok(x0)
@@ -700,13 +656,13 @@ impl CompositeCurveTemplate {
     /// Build the exact curve-level forward 2nd-derivative roughness matrix `R_pen`
     /// (`m_params x m_params`), acting on the B-spline block and zero on steps/turns.
     pub fn roughness_matrix(&self) -> Result<DMatrix<f64>, CompositeSolverError> {
-        self.validate()?;
-        let clamped_knots = build_clamped_knot_vector(self.t_max, &self.interior_knots)?;
-        let m_b = self.num_spline_params();
-        let n_p = self.num_params();
-        let mut r_full = DMatrix::zeros(n_p, n_p);
-        let r_spline = build_spline_forward_d2_roughness_matrix(&clamped_knots, m_b);
-        r_full.view_mut((0, 0), (m_b, m_b)).copy_from(&r_spline);
+        let clamped_knots = self.checked_knots()?;
+        let r_full = build_spline_forward_d2_roughness_matrix(&clamped_knots, self.num_params());
+        if r_full.iter().any(|x| !x.is_finite()) {
+            return Err(CompositeSolverError::NonFiniteValue(
+                "spline roughness".into(),
+            ));
+        }
         Ok(r_full)
     }
 }
@@ -824,6 +780,23 @@ impl<T: Real> CompositeDiscountCurve<T> {
         )
     }
 
+    // Current-stage trials change values only. Keep the resolved geometry
+    // and the concatenated parameter view in sync without rebuilding knots.
+    fn set_parameters(&mut self, values: &[T]) -> Result<(), CompositeSolverError> {
+        if values.iter().any(|v| !v.all_lanes_finite()) {
+            return Err(CompositeSolverError::NonFiniteValue(
+                "stage parameters".into(),
+            ));
+        }
+        let (spline, extra) = values.split_at(self.spline.coeffs.len());
+        let (meetings, turns) = extra.split_at(self.meeting_steps.len());
+        self.spline.coeffs.copy_from_slice(spline);
+        self.meeting_steps.copy_from_slice(meetings);
+        self.turn_spikes.copy_from_slice(turns);
+        self.parameters.copy_from_slice(values);
+        Ok(())
+    }
+
     /// Associated day-count convention.
     pub fn day_counter(&self) -> DayCounter {
         self.day_counter.clone()
@@ -906,25 +879,11 @@ impl<T: Real> CompositeDiscountCurve<T> {
             return;
         }
         let m_b = self.spline.num_free_coeffs();
-        let knots = self.spline.clamped_knots();
-        let t_max = self.spline.t_max();
-        if t > t_max {
-            let ders = ders_basis_funs_order4(knots, m_b, t_max);
-            let dt = t - t_max;
-            for r in 0..=3 {
-                let idx = m_b - 3 + r;
-                if idx >= 1 {
-                    out[idx - 1] += weight * T::from_f64(ders[0][r] + dt * ders[1][r]);
-                }
-            }
-        } else {
-            let mu = find_clamped_cubic_span(knots, m_b, t);
-            let ders = ders_basis_funs_order4(knots, mu, t);
-            for (r, &b_val) in ders[0].iter().enumerate() {
-                let idx = mu - 3 + r;
-                if idx >= 1 {
-                    out[idx - 1] += weight * T::from_f64(b_val);
-                }
+        let (first, row) = self.spline.active_basis(t, 0);
+        for (r, b) in row.into_iter().enumerate() {
+            let i = first + r;
+            if i != 0 {
+                out[i - 1] += weight * b;
             }
         }
         let mut col = m_b;
@@ -943,6 +902,87 @@ impl<T: Real> CompositeDiscountCurve<T> {
         }
     }
 
+    // Common carries can dwarf the spread. Identical curve geometry
+    // permits subtracting coefficients before contracting the basis.
+    fn log_spread(&self, other: &Self, t: f64, left: T, right: T) -> T {
+        if std::ptr::eq(self, other) {
+            return T::zero();
+        }
+        let delta = left - right;
+        if delta.val().abs() > f64::EPSILON.sqrt() * right.val().abs()
+            || self.spline.clamped_knots != other.spline.clamped_knots
+            || self.meeting_times != other.meeting_times
+            || self.turn_windows != other.turn_windows
+        {
+            return delta;
+        }
+        let mut sum = OrderedSum::default();
+        for ((&a, &b), w) in self
+            .parameters
+            .iter()
+            .zip(&other.parameters)
+            .zip(self.basis_row(t))
+        {
+            if w != 0. {
+                sum.add((a - b) * w);
+            }
+        }
+        sum.value()
+    }
+
+    // Integrate the quadratic forward basis on each span before
+    // dividing by knot widths. No interior machine time is required.
+    fn short_growth_weights(&self, start: f64, end: f64, mut visit: impl FnMut(usize, f64)) {
+        let spline = &self.spline;
+        let u = spline.clamped_knots();
+        let m = spline.num_free_coeffs();
+        let mut a = start;
+        while a < end {
+            if a >= spline.t_max() {
+                let w = 3. * ((end - a) / (spline.t_max() - u[m]));
+                visit(m - 2, w);
+                visit(m - 1, -w);
+                break;
+            }
+            let mu = find_clamped_cubic_span(u, m, a);
+            let b = end.min(u[mu + 1]);
+            let dt = b - a;
+            let left = local_basis(u, mu, a, 1);
+            let right = local_basis(u, mu, b, 1);
+            let mut average = [0.; 3];
+            for j in 0..2 {
+                let (lo, hi) = (u[mu + j - 1], u[mu + j + 1]);
+                // Exact mean of two linear factors on [a,b].
+                let product =
+                    |x, y| ((2. * left[j] + right[j]) * x + (left[j] + 2. * right[j]) * y) / 6.;
+                average[j] += product((hi - a) / (hi - lo), (hi - b) / (hi - lo));
+                average[j + 1] += product((a - lo) / (hi - lo), (b - lo) / (hi - lo));
+            }
+            let mut carry = 0.;
+            for (j, w) in average.into_iter().enumerate() {
+                let next = 3. * w * (dt / (u[mu + j + 1] - u[mu + j - 2]));
+                let i = mu - 3 + j;
+                if i != 0 {
+                    visit(i - 1, next - carry);
+                }
+                carry = next;
+            }
+            visit(mu - 1, -carry);
+            a = b;
+        }
+        for (i, &tau) in self.meeting_times.iter().enumerate() {
+            if tau < end {
+                visit(m + i, end - start.max(tau));
+            }
+        }
+        for (i, w) in self.turn_windows.iter().enumerate() {
+            let width = end.min(w.end) - start.max(w.start);
+            if width > 0. {
+                visit(m + self.meeting_times.len() + i, width);
+            }
+        }
+    }
+
     /// Exact log-discount `ln D(t; x)` evaluated without intermediate heap allocation.
     #[inline]
     pub fn log_discount(&self, t: f64) -> T {
@@ -952,19 +992,24 @@ impl<T: Real> CompositeDiscountCurve<T> {
         if t <= 0.0 {
             return T::zero();
         }
-        let mut acc = self.spline.log_discount(t);
+        let base = self.spline.log_discount(t);
+        if self.meeting_steps.is_empty() && self.turn_spikes.is_empty() {
+            return base;
+        }
+        let mut acc = OrderedSum::default();
+        acc.add(base);
         for (&tau, &step) in self.meeting_times.iter().zip(&self.meeting_steps) {
             if t > tau {
-                acc -= step * T::from_f64(t - tau);
+                acc.add(-step * (t - tau));
             }
         }
         for (w, &spike) in self.turn_windows.iter().zip(&self.turn_spikes) {
             let exp_t = w.integrated_exposure(t);
             if exp_t > 0.0 {
-                acc -= spike * T::from_f64(exp_t);
+                acc.add(-spike * exp_t);
             }
         }
-        acc
+        acc.value()
     }
 
     /// Evaluate `d/dt f_spline(t) = -d^2/dt^2 ln D_spline(t)` (continuous across simple interior knots).
@@ -975,17 +1020,11 @@ impl<T: Real> CompositeDiscountCurve<T> {
     /// Integrated squared 2nd derivative of the smooth spline forward curve:
     /// `int_0^{T_max} (f_spline''(t))^2 dt`.
     pub fn forward_roughness_l2(&self) -> T {
-        let m_b = self.spline.num_free_coeffs();
-        let r_mat = build_spline_forward_d2_roughness_matrix(self.spline.clamped_knots(), m_b);
-        let c = self.spline.coeffs();
+        let u = self.spline.clamped_knots();
         let mut energy = T::zero();
-        for i in 0..m_b {
-            for j in 0..m_b {
-                let rij = r_mat[(i, j)];
-                if rij != 0.0 {
-                    energy += c[i] * c[j] * T::from_f64(rij);
-                }
-            }
+        for mu in 3..u.len() - 4 {
+            let d = self.spline.forward_derivative(u[mu], 2);
+            energy += d * (u[mu + 1] - u[mu]) * d;
         }
         energy
     }
@@ -1034,7 +1073,7 @@ impl<T: Real> YieldTermStructure<T> for CompositeDiscountCurve<T> {
         if t.is_nan() {
             return T::from_f64(f64::NAN);
         }
-        if t <= 1e-14 {
+        if t <= 0. {
             return self.instantaneous_forward(0.0);
         }
         -self.log_discount(t) / T::from_f64(t)
@@ -1045,18 +1084,23 @@ impl<T: Real> YieldTermStructure<T> for CompositeDiscountCurve<T> {
             return T::from_f64(f64::NAN);
         }
         let t_eval = t.max(0.0);
-        let mut f = self.spline.instantaneous_forward(t_eval);
+        let base = self.spline.instantaneous_forward(t_eval);
+        if self.meeting_steps.is_empty() && self.turn_spikes.is_empty() {
+            return base;
+        }
+        let mut f = OrderedSum::default();
+        f.add(base);
         for (&tau, &step) in self.meeting_times.iter().zip(&self.meeting_steps) {
             if t_eval >= tau {
-                f += step;
+                f.add(step);
             }
         }
         for (w, &spike) in self.turn_windows.iter().zip(&self.turn_spikes) {
             if w.active_indicator(t_eval) > 0.0 {
-                f += spike;
+                f.add(spike);
             }
         }
-        f
+        f.value()
     }
 
     fn integration_knots(&self) -> &[f64] {
@@ -1207,6 +1251,7 @@ fn validate_single_period(
     quote: f64,
     label: &str,
 ) -> Result<(), CompositeSolverError> {
+    let growth = quote.mul_add(accrual, 1.);
     if !start_t.is_finite()
         || !end_t.is_finite()
         || !accrual.is_finite()
@@ -1214,6 +1259,8 @@ fn validate_single_period(
         || start_t < 0.0
         || end_t <= start_t
         || accrual <= 0.0
+        || !growth.is_finite()
+        || growth <= 0.
     {
         return Err(CompositeSolverError::InvalidInstrument(format!(
             "{label}: invalid period [{start_t}, {end_t}], accrual {accrual}, or quote {quote}"
@@ -1222,20 +1269,49 @@ fn validate_single_period(
     Ok(())
 }
 
+// Net and gross return on a discounted unit. In the tails the gross
+// return can survive even if the deposit ratio by itself overflows.
 #[inline]
-fn smooth_expm1<T: Real>(x: T) -> T {
-    if x.val().abs() < 1e-2 {
-        let mut s = T::one() + x * T::from_f64(1.0 / 8.0);
-        s = T::one() + x * s * T::from_f64(1.0 / 7.0);
-        s = T::one() + x * s * T::from_f64(1.0 / 6.0);
-        s = T::one() + x * s * T::from_f64(1.0 / 5.0);
-        s = T::one() + x * s * T::from_f64(1.0 / 4.0);
-        s = T::one() + x * s * T::from_f64(1.0 / 3.0);
-        s = T::one() + x * s * T::from_f64(0.5);
-        x * s
+fn discounted_return<T: Real>(log_base: T, growth: T) -> (T, T) {
+    let base = log_base.exp();
+    if growth.val().abs() < 0.5 {
+        let cash = base * growth.exp_m1();
+        (cash, base + cash)
     } else {
-        x.exp() - T::one()
+        let gross = (log_base + growth).exp();
+        (gross - base, gross)
     }
+}
+
+// Subtract a common foreign gross rate before dividing by the foreign
+// annuity. An additive shift in every period cancels from the ratio,
+// avoiding large spurious discount sensitivities on extreme forwards.
+fn centered_basis_spread<T: Real>(
+    curves: &[CompositeDiscountCurve<T>],
+    indices: [usize; 4],
+    times: &[f64],
+    accruals: &[f64],
+    resetting: bool,
+    shift: T,
+    annuity: T,
+) -> T {
+    let mut previous = [T::zero(); 4];
+    let mut cash = OrderedRiskSum::<T>::default();
+    for (&t, &alpha) in times.iter().zip(accruals) {
+        let now = indices.map(|i| curves[i].log_discount(t));
+        cash.add((now[0] + (previous[1] - now[1])).exp());
+        let pay = if resetting {
+            previous[0] + (now[2] - previous[2])
+        } else {
+            cash.add(-previous[0].exp());
+            cash.add(previous[2].exp());
+            now[2]
+        };
+        let base = shift + alpha.ln();
+        cash.add(-discounted_return(pay + base, (previous[3] - now[3]) - base).0);
+        previous = now;
+    }
+    cash.value() / annuity - shift.exp()
 }
 
 impl CompositeInstrumentSpec {
@@ -1365,6 +1441,7 @@ impl CompositeInstrumentSpec {
                     || !maturity_t.is_finite()
                     || *maturity_t <= 0.0
                     || !quote.is_finite()
+                    || !(*spot_fx + *quote).is_finite()
                     || *spot_fx + *quote <= 0.0
                 {
                     return Err(CompositeSolverError::InvalidInstrument(
@@ -1445,15 +1522,29 @@ impl CompositeInstrumentSpec {
                 accrual,
                 ..
             } => {
-                let ln_ratio = curves[*curve_idx].log_discount(*start_t)
-                    - curves[*curve_idx].log_discount(*end_t);
-                let inv_tau = T::from_f64(1.0 / *accrual);
-                let exm1 = smooth_expm1(ln_ratio);
-                let par = exm1 * inv_tau;
-                if curve_param_offsets.is_some() {
-                    let sens = (exm1 + T::one()) * inv_tau;
-                    add_sens(*curve_idx, *start_t, sens);
-                    add_sens(*curve_idx, *end_t, -sens);
+                let curve = &curves[*curve_idx];
+                let short = *end_t - *start_t <= f64::EPSILON.sqrt() * *end_t;
+                let growth = if short {
+                    let mut sum = OrderedSum::default();
+                    curve.short_growth_weights(*start_t, *end_t, |i, w| {
+                        sum.add(curve.parameters[i] * w)
+                    });
+                    sum.value()
+                } else {
+                    curve.log_discount(*start_t) - curve.log_discount(*end_t)
+                };
+                let par = growth.exp_m1() / *accrual;
+                if let Some(off) = curve_param_offsets.and_then(|offsets| offsets[*curve_idx]) {
+                    let gross = growth.exp();
+                    if short {
+                        curve.short_growth_weights(*start_t, *end_t, |i, w| {
+                            grad_out[off + i] += gross * (w / *accrual)
+                        });
+                    } else {
+                        let sens = gross / *accrual;
+                        add_sens(*curve_idx, *start_t, sens);
+                        add_sens(*curve_idx, *end_t, -sens);
+                    }
                 }
                 par - quote_val
             }
@@ -1466,13 +1557,14 @@ impl CompositeInstrumentSpec {
                 let n = payment_times.len();
                 let mut dfs = Vec::with_capacity(n);
                 let mut ann = T::zero();
+                let mut last = T::zero();
                 for (&t, &alpha) in payment_times.iter().zip(accruals) {
-                    let df = curves[*curve_idx].discount_factor(t);
+                    last = curves[*curve_idx].log_discount(t);
+                    let df = last.exp();
                     dfs.push(df);
-                    ann += df * T::from_f64(alpha);
+                    ann += df * alpha;
                 }
-                let d_end = dfs[n - 1];
-                let par = (T::one() - d_end) / ann;
+                let par = -last.exp_m1() / ann;
                 if curve_param_offsets.is_some() {
                     let inv_ann = T::one() / ann;
                     for (i, (&t, &alpha)) in payment_times.iter().zip(accruals).enumerate() {
@@ -1501,34 +1593,30 @@ impl CompositeInstrumentSpec {
                     ann += df * T::from_f64(alpha);
                 }
 
-                let mut v_flt = T::zero();
-                let mut prev_t = 0.0_f64;
-                let mut prev_proj = T::one();
+                let mut v_flt = OrderedSum::default();
+                let mut prev_t = 0.;
+                let mut prev_log = T::zero();
                 let mut flt_terms = Vec::with_capacity(float_times.len());
                 for &t in float_times {
-                    let d_disc = curves[*disc_curve_idx].discount_factor(t);
-                    let d_proj = curves[*proj_curve_idx].discount_factor(t);
-                    let rho = prev_proj / d_proj;
-                    v_flt += d_disc * (rho - T::one());
-                    flt_terms.push((prev_t, t, d_disc, rho));
+                    let disc = curves[*disc_curve_idx].log_discount(t);
+                    let proj = curves[*proj_curve_idx].log_discount(t);
+                    let (cash, gross) = discounted_return(disc, prev_log - proj);
+                    v_flt.add(cash);
+                    flt_terms.push((prev_t, t, cash, gross));
                     prev_t = t;
-                    prev_proj = d_proj;
+                    prev_log = proj;
                 }
-
-                let par = v_flt / ann;
+                let par = v_flt.value() / ann;
                 if curve_param_offsets.is_some() {
-                    let inv_ann = T::one() / ann;
                     for ((&t, &alpha), &df) in fixed_times.iter().zip(fixed_accruals).zip(&fix_dfs)
                     {
-                        add_sens(*disc_curve_idx, t, -par * T::from_f64(alpha) * df * inv_ann);
+                        add_sens(*disc_curve_idx, t, -par * alpha * df / ann);
                     }
-                    for &(t_prev, t_curr, d_disc, rho) in &flt_terms {
-                        let w = d_disc * inv_ann;
-                        add_sens(*disc_curve_idx, t_curr, w * (rho - T::one()));
-                        if t_prev > 0.0 {
-                            add_sens(*proj_curve_idx, t_prev, w * rho);
-                        }
-                        add_sens(*proj_curve_idx, t_curr, -w * rho);
+                    for (prev, t, cash, gross) in flt_terms {
+                        add_sens(*disc_curve_idx, t, cash / ann);
+                        let weight = gross / ann;
+                        add_sens(*proj_curve_idx, prev, weight);
+                        add_sens(*proj_curve_idx, t, -weight);
                     }
                 }
                 par - quote_val
@@ -1540,11 +1628,21 @@ impl CompositeInstrumentSpec {
                 maturity_t,
                 ..
             } => {
-                let d_dom = curves[*dom_disc_idx].discount_factor(*maturity_t);
-                let d_for = curves[*for_disc_idx].discount_factor(*maturity_t);
-                let s0 = T::from_f64(*spot_fx);
-                let outright = s0 * (d_for / d_dom);
-                let pts = outright - s0;
+                let left = &curves[*for_disc_idx];
+                let right = &curves[*dom_disc_idx];
+                let carry = left.log_spread(
+                    right,
+                    *maturity_t,
+                    left.log_discount(*maturity_t),
+                    right.log_discount(*maturity_t),
+                );
+                let (pts, outright) = if carry.val().abs() < 0.5 {
+                    let points = carry.exp_m1() * *spot_fx;
+                    (points, points + *spot_fx)
+                } else {
+                    let full = (carry + spot_fx.ln()).exp();
+                    (full - *spot_fx, full)
+                };
                 if curve_param_offsets.is_some() {
                     add_sens(*for_disc_idx, *maturity_t, outright);
                     add_sens(*dom_disc_idx, *maturity_t, -outright);
@@ -1561,130 +1659,105 @@ impl CompositeInstrumentSpec {
                 is_mtm_resetting,
                 ..
             } => {
-                let n = payment_times.len();
-                // Domestic leg PV (normalized to unit initial domestic notional):
-                // V_dom = -1 + sum_{i=1}^n D^{d,disc}(t_i) * (D^{d,proj}(t_{i-1})/D^{d,proj}(t_i) - 1) + D^{d,disc}(t_n)
-                let mut v_dom = -T::one();
-                let mut dom_terms = Vec::with_capacity(n);
-                let mut prev_t = 0.0_f64;
-                let mut prev_d_proj = T::one();
-                for &t in payment_times {
-                    let d_dd = curves[*dom_disc_idx].discount_factor(t);
-                    let d_dp = curves[*dom_proj_idx].discount_factor(t);
-                    let rho_d = prev_d_proj / d_dp;
-                    v_dom += d_dd * (rho_d - T::one());
-                    dom_terms.push((prev_t, t, d_dd, rho_d));
+                // Include principal exchanges period by period. On each leg,
+                // the net amount is preceding notional times expm1(g_proj-g_disc).
+                // FX resets change the foreign preceding notional to D_dom(prev).
+                let mut net = OrderedSum::default();
+                let mut annuity = T::zero();
+                let mut terms = Vec::with_capacity(payment_times.len());
+                let mut prev = [T::zero(); 4];
+                let mut previous_spread = [T::zero(); 2];
+                let mut prev_t = 0.;
+                let indices = [*dom_disc_idx, *dom_proj_idx, *for_disc_idx, *for_proj_idx];
+                let mut shift = None;
+                for (&t, &alpha) in payment_times.iter().zip(accruals) {
+                    let now = indices.map(|i| curves[i].log_discount(t));
+                    let spread = [0, 2].map(|i| {
+                        curves[indices[i + 1]].log_spread(
+                            &curves[indices[i]],
+                            t,
+                            now[i + 1],
+                            now[i],
+                        )
+                    });
+                    let d_forward = previous_spread[0] - spread[0];
+                    let f_forward = previous_spread[1] - spread[1];
+                    previous_spread = spread;
+                    let base = if *is_mtm_resetting { prev[0] } else { prev[2] };
+                    let (dc, dg) = discounted_return(prev[0], d_forward);
+                    let (fc, fg) = discounted_return(base, f_forward);
+                    let log_payment = if *is_mtm_resetting {
+                        prev[0] + (now[2] - prev[2])
+                    } else {
+                        now[2]
+                    };
+                    let accrual = log_payment.exp() * alpha;
+                    let growth = prev[3] - now[3];
+                    if growth.val() > -0.25 * f64::EPSILON.ln() && shift.is_none() {
+                        shift = Some(growth - alpha.ln());
+                    }
+                    if d_forward.val() < -0.5 && f_forward.val() < -0.5 {
+                        let shift = base - prev[0];
+                        net.add(
+                            discounted_return(base + f_forward, d_forward - f_forward - shift).0,
+                        );
+                        net.add(discounted_return(prev[0], shift).0);
+                    } else {
+                        net.add(dc);
+                        net.add(-fc);
+                    }
+                    annuity += accrual;
+                    terms.push((prev_t, t, dc, dg, fc, fg, accrual));
                     prev_t = t;
-                    prev_d_proj = d_dp;
+                    prev = now;
                 }
-                let d_dd_end = dom_terms[n - 1].2;
-                v_dom += d_dd_end;
-
-                if !*is_mtm_resetting {
-                    let mut v_for_0 = -T::one();
-                    let mut ann_for = T::zero();
-                    let mut for_terms = Vec::with_capacity(n);
-                    let mut prev_t_f = 0.0_f64;
-                    let mut prev_f_proj = T::one();
-                    for (&t, &alpha) in payment_times.iter().zip(accruals) {
-                        let d_fd = curves[*for_disc_idx].discount_factor(t);
-                        let d_fp = curves[*for_proj_idx].discount_factor(t);
-                        let rho_f = prev_f_proj / d_fp;
-                        v_for_0 += d_fd * (rho_f - T::one());
-                        ann_for += d_fd * T::from_f64(alpha);
-                        for_terms.push((prev_t_f, t, alpha, d_fd, rho_f));
-                        prev_t_f = t;
-                        prev_f_proj = d_fp;
+                let mut spread = net.value() / annuity;
+                if let Some(anchor) = shift
+                    && (annuity.has_nonzero_derivative_lanes()
+                        || spread.has_nonzero_derivative_lanes())
+                {
+                    let centered = centered_basis_spread(
+                        curves,
+                        indices,
+                        payment_times,
+                        accruals,
+                        *is_mtm_resetting,
+                        anchor,
+                        annuity,
+                    );
+                    // The unshifted price preserves tiny differences between the legs.
+                    if centered.all_lanes_finite() {
+                        spread = T::from_f64(spread.val()) + (centered - centered.val());
                     }
-                    let d_fd_end = for_terms[n - 1].3;
-                    v_for_0 += d_fd_end;
-
-                    let spread = (v_dom - v_for_0) / ann_for;
-                    if curve_param_offsets.is_some() {
-                        let inv_ann = T::one() / ann_for;
-                        for &(t_prev, t_curr, d_dd, rho_d) in &dom_terms {
-                            let w = d_dd * inv_ann;
-                            add_sens(*dom_disc_idx, t_curr, w * (rho_d - T::one()));
-                            if t_prev > 0.0 {
-                                add_sens(*dom_proj_idx, t_prev, w * rho_d);
-                            }
-                            add_sens(*dom_proj_idx, t_curr, -w * rho_d);
-                        }
-                        add_sens(*dom_disc_idx, payment_times[n - 1], d_dd_end * inv_ann);
-
-                        for &(t_prev, t_curr, alpha, d_fd, rho_f) in &for_terms {
-                            let w = d_fd * inv_ann;
-                            add_sens(
-                                *for_disc_idx,
-                                t_curr,
-                                -w * (rho_f - T::one()) - spread * T::from_f64(alpha) * w,
-                            );
-                            if t_prev > 0.0 {
-                                add_sens(*for_proj_idx, t_prev, -w * rho_f);
-                            }
-                            add_sens(*for_proj_idx, t_curr, w * rho_f);
-                        }
-                        add_sens(*for_disc_idx, payment_times[n - 1], -d_fd_end * inv_ann);
-                    }
-                    spread - quote_val
-                } else {
-                    // MtM-resetting foreign leg against unit domestic notional:
-                    // q_i = D^{d,disc}(t_{i-1}) * D^{f,disc}(t_i) / D^{f,disc}(t_{i-1})
-                    // p_i = q_i * D^{f,proj}(t_{i-1}) / D^{f,proj}(t_i)
-                    // V_for_0^{mtm} = sum_{i=1}^n (p_i - D^{d,disc}(t_{i-1}))
-                    // A_for^{mtm}   = sum_{i=1}^n alpha_i * q_i
-                    let mut v_for_0 = T::zero();
-                    let mut ann_for = T::zero();
-                    let mut mtm_terms = Vec::with_capacity(n);
-                    let mut prev_t_m = 0.0_f64;
-                    let mut prev_dd = T::one();
-                    let mut prev_fd = T::one();
-                    let mut prev_fp = T::one();
-                    for (&t, &alpha) in payment_times.iter().zip(accruals) {
-                        let d_dd = curves[*dom_disc_idx].discount_factor(t);
-                        let d_fd = curves[*for_disc_idx].discount_factor(t);
-                        let d_fp = curves[*for_proj_idx].discount_factor(t);
-                        let q_i = prev_dd * (d_fd / prev_fd);
-                        let p_i = q_i * (prev_fp / d_fp);
-                        v_for_0 += p_i - prev_dd;
-                        ann_for += q_i * T::from_f64(alpha);
-                        mtm_terms.push((prev_t_m, t, alpha, prev_dd, q_i, p_i));
-                        prev_t_m = t;
-                        prev_dd = d_dd;
-                        prev_fd = d_fd;
-                        prev_fp = d_fp;
-                    }
-
-                    let spread = (v_dom - v_for_0) / ann_for;
-                    if curve_param_offsets.is_some() {
-                        let inv_ann = T::one() / ann_for;
-                        for &(t_prev, t_curr, d_dd, rho_d) in &dom_terms {
-                            let w = d_dd * inv_ann;
-                            add_sens(*dom_disc_idx, t_curr, w * (rho_d - T::one()));
-                            if t_prev > 0.0 {
-                                add_sens(*dom_proj_idx, t_prev, w * rho_d);
-                            }
-                            add_sens(*dom_proj_idx, t_curr, -w * rho_d);
-                        }
-                        add_sens(*dom_disc_idx, payment_times[n - 1], d_dd_end * inv_ann);
-
-                        for &(t_prev, t_curr, alpha, d_prev_dd, q_i, p_i) in &mtm_terms {
-                            // Contribution via -V_for_0 / ann_for - spread * d(ann_for) / ann_for:
-                            // dV_for_0 = dp_i - d(d_prev_dd), d(ann_for) = alpha * dq_i.
-                            let w_p = -p_i * inv_ann;
-                            let w_q = -spread * T::from_f64(alpha) * q_i * inv_ann;
-                            let w_pq = w_p + w_q;
-                            if t_prev > 0.0 {
-                                add_sens(*dom_disc_idx, t_prev, w_pq + d_prev_dd * inv_ann);
-                                add_sens(*for_disc_idx, t_prev, -w_pq);
-                                add_sens(*for_proj_idx, t_prev, w_p);
-                            }
-                            add_sens(*for_disc_idx, t_curr, w_pq);
-                            add_sens(*for_proj_idx, t_curr, -w_p);
-                        }
-                    }
-                    spread - quote_val
                 }
+                if curve_param_offsets.is_some() {
+                    for (start, end, dc, dg, fc, fg, accrual) in terms {
+                        let wd = dg / annuity;
+                        let wf = fg / annuity;
+                        let fee = spread * accrual / annuity;
+                        if dom_disc_idx != dom_proj_idx {
+                            add_sens(*dom_proj_idx, start, wd);
+                            add_sens(*dom_proj_idx, end, -wd);
+                            add_sens(*dom_disc_idx, start, -wd);
+                            add_sens(*dom_disc_idx, end, wd);
+                        }
+                        if for_disc_idx != for_proj_idx {
+                            add_sens(*for_proj_idx, start, -wf);
+                            add_sens(*for_proj_idx, end, wf);
+                            add_sens(*for_disc_idx, start, wf);
+                            add_sens(*for_disc_idx, end, -wf);
+                        }
+                        if *is_mtm_resetting {
+                            add_sens(*dom_disc_idx, start, (dc - fc) / annuity - fee);
+                            add_sens(*for_disc_idx, start, fee);
+                        } else {
+                            add_sens(*dom_disc_idx, start, dc / annuity);
+                            add_sens(*for_disc_idx, start, -fc / annuity);
+                        }
+                        add_sens(*for_disc_idx, end, -fee);
+                    }
+                }
+                spread - quote_val
             }
         }
     }
@@ -1767,7 +1840,7 @@ impl MultiCurveStageSpec {
 pub struct GlobalCurveSolverConfig {
     /// Maximum iterations per stage.
     pub max_iterations: usize,
-    /// Target infinity-norm tolerance on first-order optimality `||F_k||_inf`.
+    /// Infinity-norm tolerance on normalized optimality and, for exact stages, quote residuals.
     pub optimality_tol: f64,
     /// Minimum step tolerance before termination check.
     pub step_tol: f64,
@@ -1848,7 +1921,7 @@ pub struct ChainedMultiCurveSystem {
     pub quotes: Vec<f64>,
     /// Topological stage execution order of indices into `stages`.
     pub stage_execution_order: Vec<usize>,
-    /// Maximum infinity norm of stage optimality `||F_k(x_k^*, x_{<k}^*, s)||_inf` across all stages.
+    /// Maximum infinity norm of stage optimality after normalizing the stage weights.
     pub max_optimality_inf_norm: f64,
     /// Maximum absolute instrument residual `|r_i|` across all exact-fit (`lambda_pen == 0`, square) stages.
     pub max_exact_stage_residual: f64,
@@ -1856,9 +1929,10 @@ pub struct ChainedMultiCurveSystem {
     templates_by_curve: Vec<CompositeCurveTemplate>,
     curve_z_offsets: Vec<usize>,
     prepared_stages: Vec<PreparedStage>,
-    lu_gz: nalgebra::LU<f64, nalgebra::Dyn, nalgebra::Dyn>,
+    calibrated_parameters: Vec<f64>,
     lu_gz_t: nalgebra::LU<f64, nalgebra::Dyn, nalgebra::Dyn>,
     z_s: DMatrix<f64>,
+    stale_jacobian: OnceLock<DMatrix<f64>>,
 }
 
 impl ChainedMultiCurveSystem {
@@ -1867,9 +1941,54 @@ impl ChainedMultiCurveSystem {
         self.curves.get(curve_idx)
     }
 
-    /// First-order Jacobian `dz^* / ds` (`N_params x M_quotes`).
+    /// First-order Jacobian `dz^* / ds` (`N_params x M_quotes`). A changed
+    /// calibration returns NaNs of the same shape until the inputs are restored.
     pub fn parameter_quote_jacobian(&self) -> &DMatrix<f64> {
-        &self.z_s
+        if self.validate_snapshot().is_ok() {
+            &self.z_s
+        } else {
+            self.stale_jacobian
+                .get_or_init(|| DMatrix::from_element(self.z_s.nrows(), self.z_s.ncols(), f64::NAN))
+        }
+    }
+
+    fn validate_snapshot(&self) -> Result<(), CompositeSolverError> {
+        if self.parameters != self.calibrated_parameters
+            || self.quotes.len() != self.z_s.ncols()
+            || self.stage_execution_order.len() != self.prepared_stages.len()
+            || self
+                .prepared_stages
+                .iter()
+                .zip(&self.stage_execution_order)
+                .any(|(stage, &idx)| {
+                    let offset = stage.global_quote_offset;
+                    idx != stage.spec_idx
+                        || !self.quotes[offset..offset + stage.instruments.len()]
+                            .iter()
+                            .copied()
+                            .eq(stage.instruments.iter().map(CompositeInstrumentSpec::quote))
+                })
+            || self.curves.len() != self.templates_by_curve.len()
+            || self
+                .curves
+                .iter()
+                .zip(&self.templates_by_curve)
+                .zip(&self.curve_z_offsets)
+                .any(|((curve, t), &off)| {
+                    curve.reference_date != t.reference_date
+                        || curve.day_counter != t.day_counter
+                        || curve.spline.t_max() != t.t_max
+                        || curve.spline.interior_knots() != t.interior_knots
+                        || curve.meeting_times != t.meeting_times
+                        || curve.turn_windows != t.turn_windows
+                        || curve.parameters != self.parameters[off..off + t.num_params()]
+                })
+        {
+            return Err(CompositeSolverError::InvalidStageConfig(
+                "curve system changed after calibration".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn build_curves_from_z<T: Real>(
@@ -1893,10 +2012,10 @@ impl ChainedMultiCurveSystem {
     /// Evaluate the global first-order optimality vector `G(z, s) = [F_0, ..., F_{K-1}] in T^N`.
     fn evaluate_global_optimality<T: Real>(
         &self,
+        curves: &[CompositeDiscountCurve<T>],
         z: &[T],
         s: &[T],
-    ) -> Result<Vec<T>, CompositeSolverError> {
-        let curves = self.build_curves_from_z(z)?;
+    ) -> Vec<T> {
         let mut g_vec = vec![T::zero(); z.len()];
         let mut grad_row = Vec::new();
 
@@ -1909,7 +2028,7 @@ impl ChainedMultiCurveSystem {
                 grad_row.fill(T::zero());
                 let q_val = s[st.global_quote_offset + m_idx];
                 let res = inst.residual_and_grad(
-                    &curves,
+                    curves,
                     q_val,
                     Some(&st.curve_to_local_offset),
                     &mut grad_row,
@@ -1933,7 +2052,7 @@ impl ChainedMultiCurveSystem {
                 }
             }
         }
-        Ok(g_vec)
+        g_vec
     }
 
     /// Compute exact portfolio quote Delta `nabla_s P in R^M` and full `M x M` Cross-Gamma
@@ -1943,6 +2062,13 @@ impl ChainedMultiCurveSystem {
         &self,
         pricer: F,
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>), CompositeSolverError>
+    where
+        F: Fn(&[CompositeDiscountCurve<Dual2<1>>]) -> Dual2<1>,
+    {
+        self.validate_snapshot()?;
+        TapeScope::probe(|| self.quote_risk(pricer))
+    }
+    fn quote_risk<F>(&self, pricer: F) -> Result<(Vec<f64>, Vec<Vec<f64>>), CompositeSolverError>
     where
         F: Fn(&[CompositeDiscountCurve<Dual2<1>>]) -> Dual2<1>,
     {
@@ -1998,7 +2124,7 @@ impl ChainedMultiCurveSystem {
                 }
                 let curves_ray = self.build_curves_from_z(&z_ray)?;
                 let p_jet = pricer(&curves_ray);
-                let g_jet = self.evaluate_global_optimality(&z_ray, &s_ray)?;
+                let g_jet = self.evaluate_global_optimality(&curves_ray, &z_ray, &s_ray);
                 let mut psi = p_jet;
                 for (lam_i, g_i) in lambda.iter().zip(&g_jet) {
                     if *lam_i != 0.0 {
@@ -2048,35 +2174,24 @@ impl ChainedMultiCurveSystem {
 
 type StagePrimalState = (f64, DVector<f64>, DMatrix<f64>, DVector<f64>);
 
+fn set_stage_parameters<T: Real>(
+    st: &PreparedStage,
+    curves: &mut [CompositeDiscountCurve<T>],
+    x: &[T],
+) -> Result<(), CompositeSolverError> {
+    for (&index, &start) in st.curve_indices.iter().zip(&st.local_offsets) {
+        let curve = &mut curves[index];
+        curve.set_parameters(&x[start..start + curve.parameters.len()])?;
+    }
+    Ok(())
+}
+
 fn evaluate_stage_primal(
     st: &PreparedStage,
-    templates_by_curve: &[CompositeCurveTemplate],
-    curves_f64: &mut [Option<CompositeDiscountCurve<f64>>],
+    curves: &mut [CompositeDiscountCurve<f64>],
     x_k: &[f64],
 ) -> Result<StagePrimalState, CompositeSolverError> {
-    for (&c_idx, &loc_off) in st.curve_indices.iter().zip(&st.local_offsets) {
-        let tmpl = &templates_by_curve[c_idx];
-        let n_p = tmpl.num_params();
-        curves_f64[c_idx] = Some(CompositeDiscountCurve::from_template_and_params(
-            tmpl,
-            &x_k[loc_off..loc_off + n_p],
-        )?);
-    }
-    // Temporary contiguous view of all currently built curves (upstream + current stage).
-    let active_curves: Vec<CompositeDiscountCurve<f64>> = curves_f64
-        .iter()
-        .map(|opt| {
-            opt.clone().unwrap_or_else(|| {
-                // Unreached downstream curves are never referenced by current stage instruments
-                // (guaranteed by topological sort); provide a benign unit dummy slot.
-                let ref_date = templates_by_curve[0].reference_date;
-                let dc = templates_by_curve[0].day_counter.clone();
-                let sp = LogDfBSpline::new(1.0, &[], vec![0.0, 0.0, 0.0]);
-                CompositeDiscountCurve::try_new(ref_date, dc, sp, vec![], vec![], vec![], vec![])
-                    .expect("dummy curve")
-            })
-        })
-        .collect();
+    set_stage_parameters(st, curves, x_k)?;
 
     let m_k = st.instruments.len();
     let n_k = st.n_stage_params;
@@ -2089,7 +2204,7 @@ fn evaluate_stage_primal(
         grad_row.fill(0.0);
         let q_val = inst.quote();
         let res = inst.residual_and_grad(
-            &active_curves,
+            curves,
             q_val,
             Some(&st.curve_to_local_offset),
             &mut grad_row,
@@ -2119,45 +2234,34 @@ fn evaluate_stage_primal(
         f_opt += st.roughness_penalty * rx;
     }
 
+    if !obj.is_finite() || f_opt.iter().any(|f| !f.is_finite()) {
+        return Err(CompositeSolverError::NonFiniteValue(format!(
+            "stage '{}' objective or optimality",
+            st.name
+        )));
+    }
     Ok((obj, r_vec, j_mat, f_opt))
 }
 
 /// Evaluate exact `nabla_{x_k} F_k(x_k)` (`n_k x n_k`) using forward-mode `Dual<1>`.
 fn evaluate_stage_optimality_jacobian(
     st: &PreparedStage,
-    templates_by_curve: &[CompositeCurveTemplate],
-    curves_f64: &[Option<CompositeDiscountCurve<f64>>],
+    curves: &[CompositeDiscountCurve<f64>],
     x_k: &[f64],
 ) -> Result<DMatrix<f64>, CompositeSolverError> {
     let n_k = st.n_stage_params;
-    let num_curves = templates_by_curve.len();
-    let base_dual_curves: Vec<CompositeDiscountCurve<Dual<1>>> = (0..num_curves)
-        .map(|c_idx| {
-            if let Some(c) = &curves_f64[c_idx] {
-                let p_dual: Vec<Dual<1>> = c
-                    .parameters()
-                    .iter()
-                    .copied()
-                    .map(Dual::from_value)
-                    .collect();
-                c.to_ad_curve(&p_dual).expect("valid base dual curve")
-            } else {
-                let ref_date = templates_by_curve[0].reference_date;
-                let dc = templates_by_curve[0].day_counter.clone();
-                let sp = LogDfBSpline::new(
-                    1.0,
-                    &[],
-                    vec![
-                        Dual::from_value(0.0),
-                        Dual::from_value(0.0),
-                        Dual::from_value(0.0),
-                    ],
-                );
-                CompositeDiscountCurve::try_new(ref_date, dc, sp, vec![], vec![], vec![], vec![])
-                    .expect("dummy dual curve")
-            }
+    let mut work_curves = curves
+        .iter()
+        .map(|curve| {
+            let p: Vec<_> = curve
+                .parameters()
+                .iter()
+                .copied()
+                .map(Dual::<1>::from_value)
+                .collect();
+            curve.to_ad_curve(&p)
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut h_mat = DMatrix::zeros(n_k, n_k);
     let mut x_dual: Vec<Dual<1>> = x_k.iter().copied().map(Dual::from_value).collect();
@@ -2165,16 +2269,7 @@ fn evaluate_stage_optimality_jacobian(
 
     for col in 0..n_k {
         x_dual[col].d[0] = 1.0;
-        let mut work_curves = base_dual_curves.clone();
-        for (&c_idx, &loc_off) in st.curve_indices.iter().zip(&st.local_offsets) {
-            let tmpl = &templates_by_curve[c_idx];
-            let n_p = tmpl.num_params();
-            work_curves[c_idx] = CompositeDiscountCurve::from_template_and_params(
-                tmpl,
-                &x_dual[loc_off..loc_off + n_p],
-            )?;
-        }
-
+        set_stage_parameters(st, &mut work_curves, &x_dual)?;
         let mut f_dual = vec![Dual::from_value(0.0); n_k];
         for (m_idx, inst) in st.instruments.iter().enumerate() {
             grad_row.fill(Dual::from_value(0.0));
@@ -2207,26 +2302,18 @@ fn evaluate_stage_optimality_jacobian(
     Ok(h_mat)
 }
 
-fn check_matrix_nonsingular(
-    mat: &DMatrix<f64>,
-    min_sv_ratio: f64,
-    stage_name: &str,
+fn check_stage_hessian(
+    h: &DMatrix<f64>,
+    min_ratio: f64,
+    stage: &str,
 ) -> Result<(), CompositeSolverError> {
-    if mat.nrows() == 0 || mat.nrows() != mat.ncols() || mat.iter().any(|v| !v.is_finite()) {
-        return Err(CompositeSolverError::SingularSystem {
-            stage: stage_name.into(),
-        });
+    if positive_loss_hessian(h, min_ratio) {
+        Ok(())
+    } else {
+        Err(CompositeSolverError::SingularSystem {
+            stage: stage.into(),
+        })
     }
-    let svd = mat.clone().svd(false, false);
-    let sv = &svd.singular_values;
-    let s_max = sv.iter().copied().fold(0.0_f64, f64::max);
-    let s_min = sv.iter().copied().fold(f64::INFINITY, f64::min);
-    if !s_max.is_finite() || s_max <= 0.0 || s_min <= min_sv_ratio * s_max {
-        return Err(CompositeSolverError::SingularSystem {
-            stage: stage_name.into(),
-        });
-    }
-    Ok(())
 }
 
 /// Solve a topological DAG of composite log-discount curve stages via regularized
@@ -2405,20 +2492,30 @@ pub fn solve_chained_multicurve_system(
             });
         }
 
-        let mut r_pen = DMatrix::zeros(n_k, n_k);
-        for (entry, &loc_off) in st.curves.iter().zip(&local_offsets) {
-            let r_c = entry.template.roughness_matrix()?;
-            let n_p = entry.template.num_params();
-            r_pen
-                .view_mut((loc_off, loc_off), (n_p, n_p))
-                .copy_from(&r_c);
+        let mut r_pen = DMatrix::zeros(0, 0);
+        if st.roughness_penalty > 0. {
+            r_pen = DMatrix::zeros(n_k, n_k);
+            for (entry, &loc_off) in st.curves.iter().zip(&local_offsets) {
+                let r_c = entry.template.roughness_matrix()?;
+                let n_p = entry.template.num_params();
+                r_pen
+                    .view_mut((loc_off, loc_off), (n_p, n_p))
+                    .copy_from(&r_c);
+            }
         }
-
-        let weights = if st.weights.is_empty() {
-            vec![1.0; st.instruments.len()]
-        } else {
-            st.weights.clone()
-        };
+        let exact = st.roughness_penalty == 0. && st.instruments.len() == n_k;
+        let (weights, roughness_penalty) = normalized_curve_weights(
+            &st.weights,
+            st.instruments.len(),
+            st.roughness_penalty,
+            exact,
+        )
+        .ok_or_else(|| {
+            CompositeSolverError::InvalidStageConfig(format!(
+                "stage '{}' relative weights are out of range",
+                st.name,
+            ))
+        })?;
 
         prepared_stages.push(PreparedStage {
             spec_idx: s_idx,
@@ -2430,7 +2527,7 @@ pub fn solve_chained_multicurve_system(
             global_z_offset: z_cursor,
             global_quote_offset: stage_quote_offsets[s_idx],
             weights,
-            roughness_penalty: st.roughness_penalty,
+            roughness_penalty,
             r_pen,
             instruments: st.instruments.clone(),
         });
@@ -2439,20 +2536,38 @@ pub fn solve_chained_multicurve_system(
 
     let total_params = z_cursor;
     let mut parameters = vec![0.0_f64; total_params];
-    let mut curves_f64: Vec<Option<CompositeDiscountCurve<f64>>> = vec![None; total_curves];
+    let mut curves = templates_by_curve
+        .iter()
+        .map(|template| {
+            CompositeDiscountCurve::from_template_and_params(
+                template,
+                &vec![0.; template.num_params()],
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut neg_g_s = DMatrix::zeros(total_params, quotes.len());
     let mut max_optimality_inf_norm = 0.0_f64;
     let mut max_exact_stage_residual = 0.0_f64;
 
     // 4. Solve stages sequentially in topological DAG order.
     for st in &prepared_stages {
         let n_k = st.n_stage_params;
+        let exact = st.roughness_penalty == 0. && st.instruments.len() == n_k;
+        let convergence_norm = |f: &DVector<f64>, r: &DVector<f64>| {
+            // J' r can vanish before the quotes reprice on flat parts of the objective.
+            if exact {
+                f.amax().max(r.amax())
+            } else {
+                f.amax()
+            }
+        };
         let mut x_k = Vec::with_capacity(n_k);
         for &c_idx in &st.curve_indices {
             x_k.extend(templates_by_curve[c_idx].initial_parameters(0.025)?);
         }
 
         let (mut obj, mut r_vec, mut j_mat, mut f_opt) =
-            evaluate_stage_primal(st, &templates_by_curve, &mut curves_f64, &x_k)?;
+            evaluate_stage_primal(st, &mut curves, &x_k)?;
 
         // Check initial Gauss-Newton normal matrix rank to reject structurally singular stages early.
         let build_gn_matrix = |j: &DMatrix<f64>| -> DMatrix<f64> {
@@ -2472,15 +2587,12 @@ pub fn solve_chained_multicurve_system(
         };
 
         let gn0 = build_gn_matrix(&j_mat);
-        check_matrix_nonsingular(&gn0, cfg.min_singular_value_ratio, &st.name)?;
+        check_stage_hessian(&gn0, cfg.min_singular_value_ratio, &st.name)?;
 
         let mut mu = cfg.initial_damping;
-        let mut converged = false;
-
-        for _iter in 0..cfg.max_iterations {
-            let opt_inf = f_opt.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        'fit: for _iter in 0..cfg.max_iterations {
+            let opt_inf = convergence_norm(&f_opt, &r_vec);
             if opt_inf <= cfg.optimality_tol {
-                converged = true;
                 break;
             }
 
@@ -2488,8 +2600,7 @@ pub fn solve_chained_multicurve_system(
             // (essential when lambda_pen > 0 or overdetermined with non-zero optimal residual).
             let mut accepted_step = false;
             if opt_inf < 1e-2
-                && let Ok(h_exact) =
-                    evaluate_stage_optimality_jacobian(st, &templates_by_curve, &curves_f64, &x_k)
+                && let Ok(h_exact) = evaluate_stage_optimality_jacobian(st, &curves, &x_k)
                 && let Some(dx_newton) = h_exact.lu().solve(&(-&f_opt))
                 && dx_newton.iter().all(|d| d.is_finite())
             {
@@ -2500,7 +2611,7 @@ pub fn solve_chained_multicurve_system(
                         .map(|(&x, &dx)| x + alpha * dx)
                         .collect();
                     if let Ok((obj_t, r_t, j_t, f_t)) =
-                        evaluate_stage_primal(st, &templates_by_curve, &mut curves_f64, &x_trial)
+                        evaluate_stage_primal(st, &mut curves, &x_trial)
                     {
                         let f_t_norm = f_t.norm();
                         let in_deep_basin = opt_inf < 1e-6 && alpha == 1.0;
@@ -2542,8 +2653,7 @@ pub fn solve_chained_multicurve_system(
                 }
                 let step_inf = dx.iter().map(|d| d.abs()).fold(0.0_f64, f64::max);
                 let x_trial: Vec<f64> = x_k.iter().zip(dx.iter()).map(|(&x, &d)| x + d).collect();
-                if let Ok((obj_t, r_t, j_t, f_t)) =
-                    evaluate_stage_primal(st, &templates_by_curve, &mut curves_f64, &x_trial)
+                if let Ok((obj_t, r_t, j_t, f_t)) = evaluate_stage_primal(st, &mut curves, &x_trial)
                     && (obj_t < obj || f_t.norm() < f_opt.norm() && obj_t <= obj + 1e-15)
                 {
                     x_k = x_trial;
@@ -2554,37 +2664,32 @@ pub fn solve_chained_multicurve_system(
                     mu = (mu * cfg.damping_down_factor).max(1e-15);
                     inner_accepted = true;
                     if step_inf <= cfg.step_tol
-                        && f_opt.iter().map(|v| v.abs()).fold(0.0_f64, f64::max)
-                            <= cfg.optimality_tol
+                        && convergence_norm(&f_opt, &r_vec) <= cfg.optimality_tol
                     {
-                        converged = true;
+                        break 'fit;
                     }
                     break;
                 }
                 mu *= cfg.damping_up_factor;
             }
 
-            if converged {
-                break;
-            }
             if !inner_accepted {
                 break;
             }
         }
 
-        let (_, mut r_final, _, mut f_final) =
-            evaluate_stage_primal(st, &templates_by_curve, &mut curves_f64, &x_k)?;
-        let mut final_opt_inf = f_final.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-        if !converged && final_opt_inf > cfg.optimality_tol {
+        let (_, mut r_final, mut j_final, mut f_final) =
+            evaluate_stage_primal(st, &mut curves, &x_k)?;
+        let final_opt_inf = convergence_norm(&f_final, &r_final);
+        if final_opt_inf > cfg.optimality_tol {
             return Err(CompositeSolverError::ConvergenceFailure {
                 stage: st.name.clone(),
                 optimality_norm: final_opt_inf,
                 tol: cfg.optimality_tol,
             });
         }
-        let mut h_final =
-            evaluate_stage_optimality_jacobian(st, &templates_by_curve, &curves_f64, &x_k)?;
-        check_matrix_nonsingular(&h_final, cfg.min_singular_value_ratio, &st.name)?;
+        let mut h_final = evaluate_stage_optimality_jacobian(st, &curves, &x_k)?;
+        check_stage_hessian(&h_final, cfg.min_singular_value_ratio, &st.name)?;
 
         if let Some(dx_polish) = h_final.clone().lu().solve(&(-&f_final))
             && dx_polish.iter().all(|d| d.is_finite())
@@ -2595,105 +2700,94 @@ pub fn solve_chained_multicurve_system(
                 .zip(dx_polish.iter())
                 .map(|(&x, &d)| x + d)
                 .collect();
-            if let Ok((_, r_pol, _, f_pol)) =
-                evaluate_stage_primal(st, &templates_by_curve, &mut curves_f64, &x_pol)
+            if let Ok((_, r_pol, j_pol, f_pol)) = evaluate_stage_primal(st, &mut curves, &x_pol)
+                && convergence_norm(&f_pol, &r_pol)
+                    <= final_opt_inf.max(1e-15).min(cfg.optimality_tol)
             {
-                let pol_inf = f_pol.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-                if pol_inf <= final_opt_inf.max(1e-15) {
-                    x_k = x_pol;
-                    r_final = r_pol;
-                    f_final = f_pol;
-                    final_opt_inf = pol_inf;
-                    h_final = evaluate_stage_optimality_jacobian(
-                        st,
-                        &templates_by_curve,
-                        &curves_f64,
-                        &x_k,
-                    )?;
-                    check_matrix_nonsingular(&h_final, cfg.min_singular_value_ratio, &st.name)?;
-                } else {
-                    let _ = evaluate_stage_primal(st, &templates_by_curve, &mut curves_f64, &x_k)?;
-                }
+                x_k = x_pol;
+                r_final = r_pol;
+                j_final = j_pol;
+                f_final = f_pol;
+                h_final = evaluate_stage_optimality_jacobian(st, &curves, &x_k)?;
+                check_stage_hessian(&h_final, cfg.min_singular_value_ratio, &st.name)?;
+            } else {
+                evaluate_stage_primal(st, &mut curves, &x_k)?;
             }
         }
-        let _ = f_final;
 
-        max_optimality_inf_norm = max_optimality_inf_norm.max(final_opt_inf);
-        if st.roughness_penalty == 0.0 && st.instruments.len() == n_k {
-            let stage_max_res = r_final.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-            max_exact_stage_residual = max_exact_stage_residual.max(stage_max_res);
+        max_optimality_inf_norm = max_optimality_inf_norm.max(f_final.amax());
+        if exact {
+            max_exact_stage_residual = max_exact_stage_residual.max(r_final.amax());
         }
 
+        // Each residual is model quote minus market quote. Differentiate
+        // Jᵀ W r holding all parameters fixed, in the caller's quote order.
+        for (i, &w) in st.weights.iter().enumerate() {
+            for p in 0..n_k {
+                neg_g_s[(st.global_z_offset + p, st.global_quote_offset + i)] = w * j_final[(i, p)];
+            }
+        }
         parameters[st.global_z_offset..st.global_z_offset + n_k].copy_from_slice(&x_k);
-        let _ = (r_vec, obj);
     }
 
-    let curves: Vec<CompositeDiscountCurve<f64>> = curves_f64
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| {
-            CompositeSolverError::InvalidStageConfig("incomplete curve solution vector".into())
-        })?;
-
-    // 5. Assemble exact global G_z (N x N) and G_s (N x M) using forward-mode Dual<1>,
-    //    then factor G_z and precompute z_s = -G_z^{-1} G_s.
+    // 5. Differentiate the coupled stage equations and solve for dz/dq.
     let m_quotes = quotes.len();
-    let placeholder_lu = DMatrix::<f64>::identity(1, 1).lu();
-    let placeholder_lu_t = DMatrix::<f64>::identity(1, 1).lu();
+    let mut z_dual: Vec<Dual<1>> = parameters.iter().copied().map(Dual::from_value).collect();
+    let s_const_dual: Vec<Dual<1>> = quotes.iter().copied().map(Dual::from_value).collect();
     let mut sys = ChainedMultiCurveSystem {
         curves,
         parameters: parameters.clone(),
-        quotes: quotes.clone(),
+        quotes,
         stage_execution_order: prepared_stages.iter().map(|p| p.spec_idx).collect(),
         max_optimality_inf_norm,
         max_exact_stage_residual,
         templates_by_curve,
         curve_z_offsets,
         prepared_stages,
-        lu_gz: placeholder_lu,
-        lu_gz_t: placeholder_lu_t,
+        calibrated_parameters: parameters,
+        lu_gz_t: DMatrix::<f64>::identity(1, 1).lu(),
         z_s: DMatrix::zeros(total_params, m_quotes),
+        stale_jacobian: OnceLock::new(),
     };
 
     let mut g_z = DMatrix::zeros(total_params, total_params);
-    let mut z_dual: Vec<Dual<1>> = parameters.iter().copied().map(Dual::from_value).collect();
-    let s_const_dual: Vec<Dual<1>> = quotes.iter().copied().map(Dual::from_value).collect();
 
     for col in 0..total_params {
         z_dual[col].d[0] = 1.0;
-        let g_col = sys.evaluate_global_optimality(&z_dual, &s_const_dual)?;
+        let dual_curves = sys.build_curves_from_z(&z_dual)?;
+        let g_col = sys.evaluate_global_optimality(&dual_curves, &z_dual, &s_const_dual);
         for row in 0..total_params {
             g_z[(row, col)] = g_col[row].d[0];
         }
         z_dual[col].d[0] = 0.0;
     }
 
-    check_matrix_nonsingular(&g_z, cfg.min_singular_value_ratio, "global_chained_system")?;
-
-    let mut g_s = DMatrix::zeros(total_params, m_quotes);
-    let z_const_dual: Vec<Dual<1>> = parameters.iter().copied().map(Dual::from_value).collect();
-    let mut s_dual: Vec<Dual<1>> = quotes.iter().copied().map(Dual::from_value).collect();
-
-    for col in 0..m_quotes {
-        s_dual[col].d[0] = 1.0;
-        let g_col = sys.evaluate_global_optimality(&z_const_dual, &s_dual)?;
-        for row in 0..total_params {
-            g_s[(row, col)] = g_col[row].d[0];
-        }
-        s_dual[col].d[0] = 0.0;
+    // Cross-stage derivatives make the chained Jacobian asymmetric.
+    let singular = || CompositeSolverError::SingularSystem {
+        stage: "global_chained_system".into(),
+    };
+    if g_z.iter().any(|v| !v.is_finite()) {
+        return Err(singular());
+    }
+    let sv = g_z.clone().svd(false, false).singular_values;
+    if sv.iter().any(|v| !v.is_finite()) || sv.min() <= cfg.min_singular_value_ratio * sv.amax() {
+        return Err(singular());
     }
 
     let g_z_t = g_z.transpose();
     let lu_gz = g_z.lu();
     let lu_gz_t = g_z_t.lu();
-    let neg_g_s = -g_s;
     let z_s = lu_gz
         .solve(&neg_g_s)
         .ok_or_else(|| CompositeSolverError::SingularSystem {
             stage: "global_chained_system".into(),
         })?;
 
-    sys.lu_gz = lu_gz;
+    if z_s.iter().any(|v| !v.is_finite()) {
+        return Err(CompositeSolverError::NonFiniteValue(
+            "parameter quote Jacobian".into(),
+        ));
+    }
     sys.lu_gz_t = lu_gz_t;
     sys.z_s = z_s;
     Ok(sys)

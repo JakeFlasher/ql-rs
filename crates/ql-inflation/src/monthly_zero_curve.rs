@@ -1,12 +1,14 @@
 //! Dated monthly zero-inflation projection. Quotes are annually compounded rates;
 //! deterministic seasonality scales the CPI level relative to the historical base month.
 mod bootstrap;
+use crate::dated_zciis::{CpiProjection, annual_power_terms};
 use crate::{
     DatedCpiError, DatedMultiplicativeSeasonality, DatedSeasonalityError, DatedZciisError,
-    MultiplicativeSeasonality, SeasonalityMode, cpi_month_start,
+    MultiplicativeSeasonality, SeasonalRatio, SeasonalityMode, cpi_month_start,
 };
 pub use bootstrap::*;
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Jet2Term, Real, ScaledJetCoeff, TapeScope};
+use ql_math::scaled_math::{scaled_exp, scaled_ln, scaled_ln_1p};
 use ql_math::{Interpolator1D, LinearInterpolator};
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
@@ -106,11 +108,7 @@ impl<T: Real> MonthlyZeroCurve<T> {
         }
         let times = dates
             .iter()
-            .map(|&d| {
-                terms
-                    .clock
-                    .year_fraction(terms.reference_date, d, None, None)
-            })
+            .map(|&d| ql_curves::curve_time(&terms.clock, terms.reference_date, d))
             .collect();
         let raw = LinearInterpolator::try_new(times, rates)
             .map_err(|_| MonthlyZeroError::InvalidCurve)?
@@ -136,7 +134,7 @@ impl<T: Real> MonthlyZeroCurve<T> {
     pub fn rates(&self) -> &[T] {
         &self.raw.y
     }
-    fn parts(&self, date: Date) -> Result<(T, f64, f64), MonthlyZeroError> {
+    fn parts(&self, date: Date) -> Result<(T, f64, SeasonalRatio), MonthlyZeroError> {
         let m = cpi_month_start(date)?;
         if m < self.terms.base_month
             || (m > *self.dates.last().unwrap()
@@ -145,12 +143,9 @@ impl<T: Real> MonthlyZeroCurve<T> {
             return Err(MonthlyZeroError::OutOfRange);
         }
         if m == self.terms.base_month {
-            return Ok((self.raw.y[0], 0., 0.));
+            return Ok((self.raw.y[0], 0., SeasonalRatio(1., 1.)));
         }
-        let t = self
-            .terms
-            .clock
-            .year_fraction(self.terms.reference_date, m, None, None);
+        let t = ql_curves::curve_time(&self.terms.clock, self.terms.reference_date, m);
         let years = self
             .terms
             .clock
@@ -162,44 +157,113 @@ impl<T: Real> MonthlyZeroCurve<T> {
         if !rate.all_lanes_finite() || rate.val() <= -1. {
             return Err(MonthlyZeroError::InvalidValue);
         }
-        let seasonal_log = if let Some(s) = &self.dated_seasonality {
-            s.cpi_growth_ratio(self.terms.base_month, m)?.ln()
+        let base = self.terms.base_month;
+        let factors = if let Some(s) = &self.dated_seasonality {
+            s.cpi_ratio(base, m)
+        } else if let Some(s) = self.terms.seasonality {
+            SeasonalRatio(
+                s.factor_for_month(m.month()),
+                s.factor_for_month(base.month()),
+            )
         } else {
-            self.terms.seasonality.map_or(0., |s| {
-                s.factor_for_month(m.month()).ln()
-                    - s.factor_for_month(self.terms.base_month.month()).ln()
-            })
+            SeasonalRatio(1., 1.)
         };
-        Ok((rate, years, seasonal_log))
+        Ok((rate, years, factors))
     }
     /// Seasonally adjusted annual zero-inflation rate of this fixing month.
     pub fn zero_rate(&self, date: Date) -> Result<T, MonthlyZeroError> {
         TapeScope::rollback_on_err(|| {
-            let (rate, years, seasonal_log) = self.parts(date)?;
-            let z = if seasonal_log == 0. {
-                rate
-            } else {
-                (rate.ln_1p() + seasonal_log / years).exp_m1()
-            };
-            if z.all_lanes_finite() && z.val() > -1. {
-                Ok(z)
-            } else {
-                Err(MonthlyZeroError::InvalidValue)
-            }
+            let (rate, years, factors) = self.parts(date)?;
+            factors
+                .adjust(rate, years)
+                .map_err(|_| MonthlyZeroError::InvalidValue)
         })
     }
-    pub fn monthly_level(&self, date: Date) -> Result<T, MonthlyZeroError> {
-        TapeScope::rollback_on_err(|| {
-            let (rate, years, seasonal_log) = self.parts(date)?;
-            if years == 0. {
-                return Ok(T::from_f64(self.terms.base_cpi));
-            }
-            let cpi = (rate.ln_1p() * years + seasonal_log).exp() * self.terms.base_cpi;
-            if cpi.all_lanes_finite() && cpi.val() > 0. {
-                Ok(cpi)
+
+    fn level_and_log_growth(&self, date: Date, keep_log: bool) -> Result<(T, T), MonthlyZeroError> {
+        let (rate, years, factors) = self.parts(date)?;
+        let base = self.terms.base_cpi;
+        if years == 0. {
+            return Ok((T::from_f64(base), T::zero()));
+        }
+        let seasonal = factors.ln();
+        let annual = rate.val().ln_1p();
+        let log = annual * years + seasonal;
+        // Leave exponent range for two gross-rate divisions in the Hessian.
+        let range = log.abs() + 2. * annual.abs();
+        let (cpi, log) = if years == 1. && seasonal == 0. {
+            let level = rate.mul_add(T::from_f64(base), T::from_f64(base));
+            (
+                level,
+                if keep_log && annual.abs() <= 0.5 {
+                    rate.ln_1p()
+                } else {
+                    T::from_f64(annual)
+                },
+            )
+        } else if range < 600. && log.abs() >= 0.5 * seasonal.abs() {
+            let log = rate.ln_1p() * years + seasonal;
+            (log.exp() * base, log)
+        } else {
+            // Recover offsetting seasonal growth and keep the base inside the
+            // scaled product. The CPI and either derivative may span very different ranges.
+            let c = ScaledJetCoeff::from_f64;
+            let growth = scaled_ln_1p(c(rate.val())) * years + scaled_ln(c(factors.0) / factors.1);
+            let level = scaled_exp(growth) * base;
+            let gross = c(1.) + c(rate.val());
+            let log = if keep_log && growth.to_f64().abs() <= 0.5 {
+                ((rate - rate.val()) / gross.to_f64()).ln_1p() * years + growth.to_f64()
             } else {
-                Err(MonthlyZeroError::InvalidValue)
-            }
-        })
+                T::from_f64(growth.to_f64())
+            };
+            let cpi = if T::has_nested_derivatives() {
+                T::sum_products(&annual_power_terms(
+                    rate - rate.val(),
+                    years,
+                    T::one(),
+                    gross,
+                    |_| level,
+                ))
+            } else {
+                let delta = level * years / gross;
+                T::lift_jet2(
+                    &[rate],
+                    level.to_f64(),
+                    &Jet2Term {
+                        grad: [delta],
+                        hess: [[delta * (years - 1.) / gross]],
+                    },
+                )
+            };
+            (cpi, log)
+        };
+        if cpi.all_lanes_finite() && cpi.val() > 0. {
+            Ok((cpi, log))
+        } else {
+            Err(MonthlyZeroError::InvalidValue)
+        }
+    }
+
+    pub(crate) fn monthly_projection(
+        &self,
+        date: Date,
+    ) -> Result<CpiProjection<T>, MonthlyZeroError> {
+        let (level, log) = self.level_and_log_growth(date, true)?;
+        Ok(CpiProjection::exact(T::from_f64(self.terms.base_cpi)).adjusted(level, log))
+    }
+
+    pub(crate) fn projection_with_seasonality(
+        &self,
+        date: Date,
+        seasonality: Option<&DatedMultiplicativeSeasonality>,
+    ) -> Result<CpiProjection<T>, crate::CpiVolSurfaceError> {
+        let p = self.monthly_projection(date)?;
+        let (level, factor) =
+            crate::cpi_vol_surface::apply_cpi_seasonality(self, seasonality, date, p.level)?;
+        Ok(p.scaled(level, factor))
+    }
+
+    pub fn monthly_level(&self, date: Date) -> Result<T, MonthlyZeroError> {
+        TapeScope::rollback_on_err(|| self.level_and_log_growth(date, false).map(|p| p.0))
     }
 }

@@ -1,7 +1,8 @@
 use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
 use ql_fixed_income::{
     BauerRudebuschQeSignalingSpec, StochasticCmoTrancheKind, StochasticCmoTrancheSpec,
-    StochasticMbsCmoSpec, solve_stochastic_cmo_tranche_oas, try_price_stochastic_cmo_waterfall,
+    StochasticMbsCmoSpec, evaluate_bauer_rudebusch_qe_signaling, solve_stochastic_cmo_tranche_oas,
+    try_price_stochastic_cmo_waterfall,
 };
 
 fn base_pac_support_z_spec() -> StochasticMbsCmoSpec<f64> {
@@ -373,21 +374,7 @@ fn stochastic_cmo_ift_tranche_oas_and_krd_ad_match_fd_and_roll_back_tape() {
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     let _ = guard.stop();
 
-    // 4. BauerRudebuschQeSignalingSpec::validate checks all AD derivative lanes.
-    let qe_nan_lane = BauerRudebuschQeSignalingSpec {
-        yield_level: Dual::<1> {
-            val: 0.04,
-            d: [f64::NAN],
-        },
-        duration: Dual::from_value(7.0),
-        qe_shock: Dual::from_value(-0.005),
-        liquidity_premium: Dual::from_value(0.002),
-        convexity: Dual::from_value(50.0),
-        maturity: Dual::from_value(10.0),
-    };
-    assert!(qe_nan_lane.validate().is_err());
-
-    // 5. ZAccrual tranche WAL must be normalized by total paid principal (including accreted
+    // 4. ZAccrual tranche WAL must be normalized by total paid principal (including accreted
     //    interest) and strictly bounded by pool legal maturity.
     let spec_z = base_pac_support_z_spec();
     let rep_z = try_price_stochastic_cmo_waterfall(&spec_z).unwrap();
@@ -400,5 +387,417 @@ fn stochastic_cmo_ift_tranche_oas_and_krd_ad_match_fd_and_roll_back_tape() {
             tr.wal_years,
             legal_maturity_years
         );
+    }
+}
+
+fn two_month_pool<T: Real>(wac: T, face: T) -> StochasticMbsCmoSpec<T> {
+    let c = T::from_f64;
+    StochasticMbsCmoSpec {
+        initial_principal: face,
+        wac,
+        pass_through_coupon: c(0.),
+        maturity_months: 2,
+        wala_months: 30,
+        curve_pillar_times: vec![1.],
+        curve_zero_rates: vec![c(0.)],
+        hw_mean_reversion: c(0.),
+        hw_short_rate_vol: c(0.),
+        mortgage_spread: c(0.),
+        base_cpr: c(0.),
+        max_refi_cpr: c(0.),
+        refi_steepness: c(0.),
+        refi_threshold: c(0.),
+        burnout_rate: c(0.),
+        burnout_floor: c(1.),
+        pool_oas: c(0.),
+        num_paths: 2,
+        krd_bump_bps: 10.,
+        tranches: vec![StochasticCmoTrancheSpec {
+            name: "PO".into(),
+            kind: StochasticCmoTrancheKind::PrincipalOnly,
+            initial_balance: face,
+            coupon_rate: c(0.),
+            priority: 0,
+        }],
+    }
+}
+
+#[test]
+fn nested_tranche_spread_reprices_two_equal_principal_payments() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let s = two_month_pool(J::zero(), J::from_f64(100.));
+    let p = J::variable(Dual2::variable(0.97, 0));
+    let report = solve_stochastic_cmo_tranche_oas(&s, 0, p * 100.).unwrap();
+    // The monthly discount d satisfies d + d² = 2p.
+    let d = ((p * 8. + 1.).sqrt() - 1.) * 0.5;
+    let expected = -d.ln() * 12.;
+    assert!((report.oas.dv.d2[0][0] - expected.dv.d2[0][0]).abs() < 1e-10);
+    assert!(report.price.dv.d2[0][0].abs() < 1e-10);
+}
+
+#[test]
+fn level_payments_keep_zero_coupon_risk_and_saturate_seasoning() {
+    let c = Dual2::<1>::from_value;
+    for rate in [0., 1.2e-9, 0.06] {
+        let w = Dual2::variable(rate, 0);
+        let v = try_price_stochastic_cmo_waterfall(&two_month_pool(w, c(100.))).unwrap();
+        // Constant borrower payment makes second principal equal to (1+r) times the first.
+        let expected = c(100.) / (c(2.) + w / 12.);
+        let first = v.pool_expected_cashflows[0];
+        assert!((first.val - expected.val).abs() < 2e-13);
+        assert!((first.d1[0] - expected.d1[0]).abs() < 2e-12);
+        assert!((first.d2[0][0] - expected.d2[0][0]).abs() < 2e-11);
+    }
+    let mut s = two_month_pool(0., 100.);
+    s.base_cpr = 0.06;
+    let reference = try_price_stochastic_cmo_waterfall(&s).unwrap();
+    s.wala_months = usize::MAX;
+    let aged = try_price_stochastic_cmo_waterfall(&s).unwrap();
+    assert_eq!(
+        reference.pool_expected_cashflows,
+        aged.pool_expected_cashflows
+    );
+}
+
+#[test]
+fn stochastic_principal_allocation_and_risk_are_independent_of_face_units() {
+    let mut s = two_month_pool(0., 1e-20);
+    let tiny = try_price_stochastic_cmo_waterfall(&s).unwrap();
+    let normal = try_price_stochastic_cmo_waterfall(&two_month_pool(0., 100.)).unwrap();
+    assert!((tiny.tranches[0].wal_years - 0.125).abs() < 1e-14);
+    assert!((tiny.pool_effective_duration - normal.pool_effective_duration).abs() < 2e-12);
+    assert!(
+        (tiny.tranches[0].effective_convexity - normal.tranches[0].effective_convexity).abs()
+            < 1e-9
+    );
+    s.tranches[0].initial_balance *= 0.5;
+    assert!(try_price_stochastic_cmo_waterfall(&s).is_err());
+    let mut pac = base_pac_support_z_spec();
+    pac.maturity_months = 12;
+    pac.num_paths = 2;
+    let ref_pac = try_price_stochastic_cmo_waterfall(&pac).unwrap();
+    pac.initial_principal *= 1e-20;
+    for tr in &mut pac.tranches {
+        tr.initial_balance *= 1e-20;
+    }
+    let tiny_pac = try_price_stochastic_cmo_waterfall(&pac).unwrap();
+    for (a, b) in ref_pac.tranches.iter().zip(&tiny_pac.tranches) {
+        assert!((a.price - b.price * 1e20).abs() < 1e-11);
+        assert!((a.wal_years - b.wal_years).abs() < 1e-11);
+    }
+}
+
+#[test]
+fn stochastic_strip_weights_distinguish_zero_and_small_positive_coupons() {
+    let mut s = two_month_pool(0.06, 100.);
+    s.pass_through_coupon = 0.06;
+    for rate in [1e-20, 2e-20] {
+        s.tranches.push(StochasticCmoTrancheSpec {
+            name: "IO".into(),
+            kind: StochasticCmoTrancheKind::InterestOnly,
+            initial_balance: 0.,
+            coupon_rate: rate,
+            priority: 0,
+        });
+    }
+    let v = try_price_stochastic_cmo_waterfall(&s).unwrap();
+    assert!((2. * v.tranches[1].price - v.tranches[2].price).abs() < 1e-13);
+    for tr in &mut s.tranches[1..] {
+        tr.coupon_rate = 0.;
+    }
+    let split = try_price_stochastic_cmo_waterfall(&s).unwrap();
+    assert_eq!(split.tranches[1].price, split.tranches[2].price);
+}
+
+#[test]
+fn stochastic_pool_rejects_unrepresentable_bumps_and_ignores_unused_refi_rates() {
+    let mut s = two_month_pool(0., 100.);
+    s.tranches.clear();
+    s.krd_bump_bps = f64::MIN_POSITIVE;
+    assert!(try_price_stochastic_cmo_waterfall(&s).is_err());
+    s.krd_bump_bps = 10.;
+    // A non-refinancing pool pays out before any exposure to the one-year pillar.
+    s.curve_pillar_times = vec![0.5, 1.];
+    s.curve_zero_rates = vec![0., -100.];
+    let v = try_price_stochastic_cmo_waterfall(&s).unwrap();
+    assert_eq!(v.pool_price, 100.);
+    assert_eq!(v.pool_key_rate_durations[1], 0.);
+}
+
+#[test]
+fn large_negative_incentives_cannot_manufacture_burnout() {
+    let mut s = two_month_pool(0., 100.);
+    s.maturity_months = 12;
+    s.max_refi_cpr = 0.3;
+    s.refi_steepness = 0.;
+    s.burnout_floor = 0.25;
+    s.burnout_rate = 2.;
+    s.mortgage_spread = 1e200;
+    // At zero slope the sigmoid is one half. There is no positive
+    // refinancing incentive to reduce the surviving pool's response.
+    let projected = try_price_stochastic_cmo_waterfall(&s).unwrap();
+    s.max_refi_cpr = 0.;
+    s.base_cpr = 0.15;
+    let control = try_price_stochastic_cmo_waterfall(&s).unwrap();
+    assert_eq!(
+        projected.pool_expected_cashflows,
+        control.pool_expected_cashflows
+    );
+}
+
+#[test]
+fn stochastic_oas_weights_cash_before_the_path_sum_can_overflow() {
+    let mut s = two_month_pool(0., 1e308);
+    s.num_paths = 4;
+    s.maturity_months = 1;
+    let price = try_price_stochastic_cmo_waterfall(&s).unwrap().pool_price;
+    let priced = solve_stochastic_cmo_tranche_oas(&s, 0, price).unwrap();
+    assert_eq!(priced.oas, 0.);
+    assert_eq!(priced.price, price);
+}
+
+#[test]
+fn qe_price_change_uses_signed_yield_shock_and_normalized_risk() {
+    let c = Dual2::<1>::from_value;
+    for (q, expected) in [(0., 0.), (-0.01, 0.0641), (0.01, -0.0599)] {
+        let v = evaluate_bauer_rudebusch_qe_signaling(&BauerRudebuschQeSignalingSpec {
+            yield_level: c(0.042),
+            duration: c(6.2),
+            qe_shock: Dual2::variable(q, 0),
+            liquidity_premium: c(0.006),
+            convexity: c(42.),
+            maturity: c(7.),
+        });
+        assert_eq!(v.yield_response.val, 0.042 + q);
+        assert_eq!(v.term_premium, c(0.006));
+        assert_eq!(v.qe_duration_effect.val, -6.2 * q);
+        assert!((v.price_impact.val - expected).abs() < 1e-16);
+        assert!((v.price_impact.d1[0] - (-6.2 + 42. * q)).abs() < 1e-15);
+        assert_eq!(v.price_impact.d2[0][0], 42.);
+    }
+}
+
+#[test]
+fn qe_signal_accepts_negative_rates_and_checks_maturity_and_derivative_lanes() {
+    let qe_nan_lane = BauerRudebuschQeSignalingSpec {
+        yield_level: Dual::<1> {
+            val: 0.04,
+            d: [f64::NAN],
+        },
+        duration: Dual::from_value(7.0),
+        qe_shock: Dual::from_value(-0.005),
+        liquidity_premium: Dual::from_value(0.002),
+        convexity: Dual::from_value(50.0),
+        maturity: Dual::from_value(10.0),
+    };
+    assert!(qe_nan_lane.validate().is_err());
+    let mut qe = BauerRudebuschQeSignalingSpec {
+        yield_level: Dual::from_value(-0.003),
+        ..qe_nan_lane
+    };
+    assert!(qe.validate().is_ok());
+    qe.maturity = Dual::from_value(-1.);
+    assert!(qe.validate().is_err());
+}
+
+#[test]
+fn tranche_balances_allow_summation_roundoff_but_reject_missing_principal() {
+    use ql_fixed_income::StochasticMbsCmoError::InvalidInput;
+    let mut s = two_month_pool(0., 100_000_000.);
+    s.maturity_months = 1;
+    for delta in [-1., -0.01, 0.01, 1.] {
+        s.tranches[0].initial_balance = s.initial_principal + delta;
+        assert!(matches!(
+            try_price_stochastic_cmo_waterfall(&s),
+            Err(InvalidInput(_))
+        ));
+        assert!(matches!(
+            solve_stochastic_cmo_tranche_oas(&s, 0, s.initial_principal),
+            Err(InvalidInput(_))
+        ));
+    }
+    let mut s = two_month_pool(0., 0.3);
+    s.tranches.push(s.tranches[0].clone());
+    s.tranches[0].initial_balance = 0.1;
+    s.tranches[1].initial_balance = 0.2;
+    let r = try_price_stochastic_cmo_waterfall(&s).unwrap();
+    assert!(r.max_pathwise_cashflow_conservation_error <= f64::EPSILON);
+}
+
+#[test]
+fn cmo_strips_without_excess_coupon_have_no_cash_or_identifiable_spread() {
+    use ql_fixed_income::StochasticMbsCmoError;
+    let mut s = two_month_pool(0.06, 100.);
+    s.curve_zero_rates[0] = 0.04;
+    s.pass_through_coupon = 0.055;
+    s.tranches = [60., 40., 0.]
+        .into_iter()
+        .enumerate()
+        .map(|(i, face)| StochasticCmoTrancheSpec {
+            name: format!("class {i}"),
+            kind: if face > 0. {
+                StochasticCmoTrancheKind::Sequential
+            } else {
+                StochasticCmoTrancheKind::InterestOnly
+            },
+            initial_balance: face,
+            coupon_rate: 0.055,
+            priority: i,
+        })
+        .collect();
+    for months in [12, 120, 360] {
+        s.maturity_months = months;
+        let report = try_price_stochastic_cmo_waterfall(&s).unwrap();
+        let io = &report.tranches[2];
+        assert_eq!(io.price, 0.);
+        assert_eq!(io.wal_years, 0.);
+        assert_eq!(io.effective_duration, 0.);
+        assert!(io.expected_cashflows.iter().all(|&x| x == 0.));
+        assert_eq!(
+            solve_stochastic_cmo_tranche_oas(&s, 2, 1e-15),
+            Err(StochasticMbsCmoError::SolverFailed)
+        );
+    }
+    // A one-ULP coupon difference is a genuine positive strip.
+    s.tranches[0].coupon_rate = s.pass_through_coupon.next_down();
+    let report = try_price_stochastic_cmo_waterfall(&s).unwrap();
+    let io = &report.tranches[2];
+    let expected = 60. * (s.pass_through_coupon - s.tranches[0].coupon_rate) / 12.;
+    assert!((io.expected_cashflows[0] / expected - 1.).abs() < 1e-14);
+    assert!(io.expected_cashflows.iter().all(|&x| x >= 0.));
+    assert!(io.price > 0. && io.wal_years > 0.);
+}
+
+#[test]
+fn deterministic_cmo_risk_preserves_requested_bump_sizes_for_prices_and_solved_oas() {
+    let mut s = two_month_pool(0., 100.);
+    s.curve_pillar_times = vec![1. / 24., 1. / 8.];
+    s.curve_zero_rates = vec![0.03; 2];
+    let times = [1. / 12., 1. / 6.];
+    let cash: [f64; 2] = times.map(|t: f64| 50. * (-0.034 * t).exp());
+    let pv = cash[0] + cash[1];
+    for bump in [1e-10, 0.001, 10., 5000.] {
+        s.pool_oas = 0.004;
+        s.krd_bump_bps = bump;
+        let priced = try_price_stochastic_cmo_waterfall(&s).unwrap();
+        s.pool_oas = -0.003;
+        let fitted = solve_stochastic_cmo_tranche_oas(&s, 0, pv).unwrap();
+        assert!((fitted.oas - 0.004).abs() < 1e-13);
+        let h = bump * 1e-4;
+        let dur = |t: f64| (h * t).sinh() / h;
+        let conv = |t: f64| (2. * (0.5 * h * t).sinh() / h).powi(2);
+        let average = |a: f64, b: f64| (cash[0] * a + cash[1] * b) / pv;
+        for (d, c, k) in [
+            (
+                priced.pool_effective_duration,
+                priced.pool_effective_convexity,
+                &priced.pool_key_rate_durations,
+            ),
+            (
+                fitted.effective_duration,
+                fitted.effective_convexity,
+                &fitted.key_rate_durations,
+            ),
+        ] {
+            assert!((d - average(dur(times[0]), dur(times[1]))).abs() < 1e-13);
+            assert!((c - average(conv(times[0]), conv(times[1]))).abs() < 1e-13);
+            assert!((k[0] - average(dur(times[0] / 2.), 0.)).abs() < 1e-13);
+            assert!((k[1] - average(dur(times[0] / 2.), dur(times[1]))).abs() < 1e-13);
+        }
+    }
+}
+
+#[test]
+fn high_valid_turnover_is_below_the_documented_unit_cpr_limit() {
+    let mut s = two_month_pool(0., 100.);
+    s.base_cpr = 0.9995;
+    let report = try_price_stochastic_cmo_waterfall(&s).unwrap();
+    let survivor = 50. * (1. - s.base_cpr).powf(1. / 12.);
+    assert!((report.pool_expected_cashflows[1] - survivor).abs() < 1e-13);
+    s.base_cpr = 1.;
+    assert!(try_price_stochastic_cmo_waterfall(&s).is_err());
+}
+
+fn refinancing_pool<T: Real>(y: T) -> StochasticMbsCmoSpec<T> {
+    let c = T::from_f64;
+    let mut s = two_month_pool(c(0.06), c(100.));
+    s.curve_zero_rates = vec![y];
+    s.base_cpr = c(0.03);
+    s.max_refi_cpr = c(0.38);
+    s.refi_steepness = c(160.);
+    s.mortgage_spread = c(0.01);
+    s.refi_threshold = c(0.005);
+    s.burnout_rate = c(3.5);
+    s.burnout_floor = c(0.25);
+    s.krd_bump_bps = 1e-5;
+    s
+}
+
+#[test]
+fn refinancing_risk_keeps_curvature_and_its_derivatives_at_small_bumps() {
+    // At zero HW volatility, the 10Y par swap rate is exp(y)-1 on a
+    // continuous flat curve. Price the two payments directly and use
+    // their analytic derivatives as h -> 0 at h = 1e-9.
+    use ql_ad::Jet1;
+    type J = Jet1<Jet1<Dual2<1>>>;
+    let y = Dual2::variable(0.04, 0);
+    let mut s = refinancing_pool(y);
+    s.wala_months = 7;
+    s.pass_through_coupon = Dual2::from_value(0.055);
+    s.tranches[0].kind = StochasticCmoTrancheKind::Sequential;
+    s.tranches[0].coupon_rate = s.pass_through_coupon;
+    s.pool_oas = Dual2::from_value(0.005);
+    let v = try_price_stochastic_cmo_waterfall(&s).unwrap();
+    let z = J::variable(Jet1::variable(y));
+    let incentive = J::from_f64(0.045) - z.exp_m1();
+    let cpr =
+        (J::from_f64(0.03) + J::from_f64(0.38) / ((-incentive * 160.).exp() + 1.)) * (8. / 30.);
+    let opening2 = (J::one() - cpr).powf(1. / 12.) * (1. - 1. / 2.005);
+    let df = (-(z + 0.005) / 12.).exp();
+    let p =
+        (J::from_f64(1. + 0.055 / 12.) - opening2) * df + opening2 * (1. + 0.055 / 12.) * df * df;
+    for (got, reference) in [
+        (v.pool_effective_duration, -p.dv.v / p.v.v),
+        (v.pool_effective_convexity, p.dv.dv / p.v.v),
+        (v.tranches[0].key_rate_durations[0], -p.dv.v / p.v.v),
+        (v.tranches[0].effective_convexity, p.dv.dv / p.v.v),
+    ] {
+        assert!((got.val - reference.val).abs() < 2e-12);
+        assert!((got.d1[0] - reference.d1[0]).abs() < 2e-11);
+        assert!((got.d2[0][0] - reference.d2[0][0]).abs() < 2e-9);
+    }
+}
+
+#[test]
+fn finite_rate_bumps_keep_a_sequential_retirement_crossing() {
+    let mut s = refinancing_pool(0.04);
+    let face = try_price_stochastic_cmo_waterfall(&s)
+        .unwrap()
+        .pool_expected_cashflows[0];
+    s.tranches[0].initial_balance = face;
+    s.tranches.push(StochasticCmoTrancheSpec {
+        initial_balance: 100. - face,
+        priority: 1,
+        ..s.tranches[0].clone()
+    });
+    // A lower yield retires A on the first date. A higher yield leaves
+    // a balance until month two. Derive the shortfall from the change
+    // in the logistic denominator and the conditional survival ratio.
+    let a = (160. * (0.04_f64.exp_m1() - 0.045)).exp();
+    let surv = 1. - 0.03 - 0.38 / (1. + a);
+    for bp in [1e-5, 1.22, 1.23, 12.2] {
+        s.krd_bump_bps = bp;
+        let v = try_price_stochastic_cmo_waterfall(&s).unwrap();
+        let h = bp * 1e-4;
+        let change = a * (160. * 0.04_f64.exp() * h.exp_m1()).exp_m1();
+        let ds = 0.38 * change / ((1. + a) * (1. + a + change));
+        let shortfall = (100. - face) * ((ds / surv).ln_1p() / 12.).exp_m1();
+        let lag = shortfall / face * (-h / 12.).exp() * (-(0.04 + h) / 12.).exp_m1();
+        let duration = (h / 12.).sinh() / h - lag / (2. * h);
+        let convexity = (2. * (h / 24.).sinh() / h).powi(2) + lag / (h * h);
+        let tr = &v.tranches[0];
+        assert!((tr.effective_duration - duration).abs() < 1e-11);
+        assert!((tr.effective_convexity / convexity - 1.).abs() < 1e-8);
+        assert!((tr.key_rate_durations[0] - duration).abs() < 1e-11);
     }
 }

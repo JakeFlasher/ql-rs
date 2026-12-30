@@ -83,6 +83,22 @@ fn forward_steps_match_dense_bond_measure_dynamics() {
 }
 
 #[test]
+fn nested_bond_measure_drift_survives_offsetting_factor_units() {
+    use ql_ad::{Jet1, Real};
+    type J = Jet1<Jet1<Dual2<1>>>;
+    let t = J::variable(Jet1::variable(Dual2::variable(1., 0)));
+    for e in [0, 300, 600, 990] {
+        let g = 2f64.powi(e);
+        let root = [J::from_f64(g), J::from_f64(1. / g)];
+        let step = ForwardStep::new(&[1., 1.], Normal, 1, &root, 0, 2).unwrap();
+        // Unit covariance and second gross accrual g*t give drift -1/(g*t).
+        let y = step.drifts(&[J::zero(), t * g - 1.]).unwrap()[0] * g;
+        assert_eq!((y.val(), y.v.v.d1[0], y.v.v.d2[0][0]), (-1., 1., -2.));
+        assert_eq!((y.v.dv.d2[0][0], y.dv.dv.d2[0][0]), (6., -24.));
+    }
+}
+
+#[test]
 fn shifted_drift_transports_later_forward_and_loading_risk() {
     type J = Dual2<2>;
     let (a, b, f, s, tau) = (0.25, -0.18, 0.037, 0.095, 0.72);

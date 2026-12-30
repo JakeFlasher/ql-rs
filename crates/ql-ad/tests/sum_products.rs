@@ -58,6 +58,32 @@ fn original_factors_survive_interterm_cancellation_in_every_lane() {
 }
 
 #[test]
+fn variable_degree_terms_preserve_cancellation_and_duplicate_parents() {
+    use ql_ad::Jet1;
+    fn polynomial<T: Real>(x: T) -> T {
+        let large = W::from_f64(1.).scale_exp2(1200);
+        T::sum_product_terms(&[
+            (large, vec![x, x]),
+            (W::from_f64(5.), vec![]),
+            (W::from_f64(1.), vec![x, x, x, x]),
+            (W::from_f64(-2.), vec![x]),
+            (-large, vec![x, x, T::one()]),
+        ])
+    }
+    // x⁴ − 2x + 5 at x = 2.
+    assert_eq!(polynomial(2.), 17.);
+    assert_eq!(polynomial(Dual::<1>::variable(2., 0)).d, [30.]);
+    let f = polynomial(Jet1::<_>::variable(Dual2::<1>::variable(2., 0)));
+    assert_eq!((f.dv.val, f.dv.d1[0], f.dv.d2[0][0]), (30., 48., 48.));
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|g| g.input(2.));
+    let f = polynomial(Jet1::<_>::variable(x));
+    let tape = guard.stop().unwrap();
+    let (val, g, h) = tape.value_grad_and_hessian(&f.dv, &[x]);
+    assert_eq!((val, g[0], h[0][0]), (30., 48., 48.));
+}
+
+#[test]
 fn scales_can_be_outside_the_range_of_a_displayed_term_or_partial() {
     let big = W::from_f64(1.).scale_exp2(1500);
     assert_eq!(
@@ -164,4 +190,41 @@ fn first_order_checkpoint_keeps_wide_product_weights_for_the_prefix() {
     assert_eq!(adj[small.idx as usize], f64::INFINITY);
     tape.propagate_mark_to_start(&mut adj);
     assert_eq!(adj[x.idx as usize], 1.);
+}
+
+#[test]
+fn plain_sums_round_each_cash_and_risk_lane_only_once() {
+    // At halfway, the last subnormal changes which neighbor is nearest.
+    // The second risk lane overflows on the first two additions.
+    let tiny = f64::from_bits(1);
+    let half = f64::EPSILON / 2.;
+    let cash = [1., half, tiny, 0., 0.];
+    let slope = [1., half, tiny, -half, -1.];
+    let gamma = [f64::MAX, f64::MAX, tiny, -f64::MAX, -f64::MAX];
+    let one = W::from_f64(1.);
+    let terms = std::array::from_fn::<_, 5, _>(|i| {
+        (
+            one,
+            [Dual2 {
+                val: cash[i],
+                d1: [slope[i], gamma[i]],
+                d2: [[-gamma[i], slope[i]], [slope[i], -cash[i]]],
+            }],
+        )
+    });
+    let second = sum_products(&terms);
+    let first = sum_products(&terms.map(|(w, [x])| {
+        (
+            w,
+            [Dual {
+                val: x.val,
+                d: x.d1,
+            }],
+        )
+    }));
+    assert_eq!(sum_products(&cash.map(|x| (one, [x]))), 1f64.next_up());
+    assert_eq!((first.val, first.d), (1f64.next_up(), [tiny, tiny]));
+    assert_eq!((second.val, second.d1), (first.val, first.d));
+    assert_eq!(second.d2, [[-tiny, tiny], [tiny, -first.val]]);
+    assert!(sum_products(&[f64::INFINITY, f64::NEG_INFINITY].map(|x| (one, [x]))).is_nan());
 }

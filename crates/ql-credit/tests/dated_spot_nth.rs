@@ -331,3 +331,78 @@ fn the_cash_and_running_quote_need_not_round_through_the_reported_share() {
         }
     }
 }
+
+#[test]
+fn replaying_a_rank_event_preserves_open_left_closed_right_protection() {
+    use ql_credit::{FactorCopulaFamily, RankCreditMarket, RankName, RankNameStatus};
+    let c = BitsetCalendar::null_calendar();
+    let d = FlatForwardCurve::new(day(0), 0.);
+    let t = trade(
+        &c,
+        &[3, 5, 7],
+        10,
+        RankCreditTerms {
+            upfront_fraction: 0.,
+            ..terms(1)
+        },
+    );
+    for event in 2..=8 {
+        // A zero Gaussian draw crosses the median on the specified day.
+        let h = std::f64::consts::LN_2 * 365. / (f64::from(event) - 0.5);
+        let curve = Curve::new(day(0), vec![1.], vec![h]);
+        let panel = Pool::from_paths(
+            day(0),
+            &[live(&curve, 0.5, 1.)],
+            &[id(0.5)],
+            &[vec![0., 0.]],
+        )
+        .unwrap()
+        .rank_panel(day(8))
+        .unwrap();
+        let future = t.price_spot(&panel, &[1.], market(&c, 3), &d).unwrap();
+        let as_of = day(event);
+        let settlement = day(event + 3);
+        let panel = Pool::from_paths(as_of, &[observed(event, 0, event + 3, 0.5)], &[], &[vec![]])
+            .unwrap()
+            .rank_panel(as_of)
+            .unwrap();
+        let dated = SpotRankMarket {
+            dates: SwapValuationDates::at(as_of),
+            ..market(&c, 3)
+        };
+        let sampled = t.price_spot(&panel, &[1.], dated, &d).unwrap();
+        let realized = t
+            .price(
+                &[RankName {
+                    status: RankNameStatus::Defaulted {
+                        event: as_of,
+                        order: 0,
+                        settlement,
+                    },
+                    recovery: 0.5,
+                    claim_multiplier: 1.,
+                }],
+                RankCreditMarket {
+                    as_of,
+                    dates: dated.dates,
+                    discount_clock: dated.discount_clock,
+                    surviving_copula: &FactorCopulaFamily::Gaussian { loadings: vec![] },
+                    max_step_days: 0,
+                    default_payment: dated.default_payment,
+                },
+                &d,
+            )
+            .unwrap();
+        let protection = if (4..=7).contains(&event) { 500. } else { 0. };
+        for v in [future, sampled, realized] {
+            legs(
+                v,
+                protection,
+                future.scheduled_premium,
+                future.default_accrual,
+                0.,
+            );
+            assert_eq!(v.trigger_probability, if event <= 7 { 1. } else { 0. });
+        }
+    }
+}

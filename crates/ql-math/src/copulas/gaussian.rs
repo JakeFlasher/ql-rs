@@ -1,6 +1,6 @@
 //! Gaussian copula in probability coordinates. Inverting an AD marginal first
 //! can overflow even when the pulled-back copula derivative is finite.
-use super::{GaussianCopula, clamp_unit, sc_add, sc_exp, sc_mul_f64};
+use super::{GaussianCopula, clamp_unit, sc_exp, support_gap};
 use crate::{
     MathError, distributions::gaussian_copula_primal, inv_norm_cdf_f64, normal_log_cdf,
     normal_mills_ratio,
@@ -9,30 +9,21 @@ use ql_ad::{Jet2Term, Real, ScaledJetCoeff as Coeff};
 
 // Φ(a+h)−Φ(a), in units of φ(a), integrating exp(−ah t−h²t²/2) on [0,1].
 // Only used for a small variation of the log density.
-fn increment(a: f64, h: f64) -> f64 {
+fn increment<T: Real>(a: T, h: T) -> T {
     let (x, y) = (-a * h, -h * h);
-    let (mut last, mut cur) = (1., x);
-    let mut sum = 1. + 0.5 * x;
-    for n in 2..=18 {
-        let c = x.mul_add(cur, y * last) / f64::from(n);
-        sum += c / f64::from(n + 1);
+    let (mut last, mut cur) = (T::one(), x);
+    let mut sum = x * 0.5 + 1.;
+    let n_ad = T::derivative_order();
+    for n in 2..=18 + n_ad {
+        let term = x.mul_add(cur, y * last) / n as f64;
+        sum += term / (n + 1) as f64;
         last = cur;
-        cur = c;
-        if last.abs() + cur.abs() < 1e-18 {
+        cur = term;
+        if n_ad == 0 && last.val().abs() + cur.val().abs() < 1e-18 {
             break;
         }
     }
     h * sum
-}
-
-// min(u,v)−(1−max(u,v)); near the countermonotone support the inner
-// subtraction is exact. Do not compare v with rounded 1−u.
-fn support_gap(u: f64, v: f64) -> f64 {
-    if u.max(v) < 0.5 {
-        (u - 0.5) + (v - 0.5)
-    } else {
-        u.min(v) - (1. - u.max(v))
-    }
 }
 
 struct Geometry {
@@ -101,10 +92,95 @@ fn cdf_coeff(x: f64) -> Coeff {
     }
 }
 fn scaled(log: f64, k: f64) -> Coeff {
-    sc_mul_f64(sc_exp(log), k)
+    sc_exp(log) * k
 }
 
 impl Geometry {
+    // Near rank one move the probability gap itself. Differentiating two
+    // independently rounded probits erases its response to a common shift.
+    fn local_gap<T: Real>(&self, x: T, dp: T, sign: f64, d: f64) -> T {
+        let dx = x - self.x;
+        let target = T::sum_products(&[(sc_exp(-log_pdf(self.y)), [dp - dp.val()])]);
+        let ratio = (-(dx * (dx * 0.5 + self.x)) + d * (0.5 * (self.y + sign * self.x))).exp();
+        let mut h = T::from_f64(d);
+        for _ in 0..T::newton_lift_steps() {
+            let residual = ratio * increment(x * sign, h) - target;
+            let dy = dx * sign + (h - d);
+            h -= (residual - residual.val()) * (dy * (dy * 0.5 + self.y)).exp();
+        }
+        h
+    }
+
+    // Integrate the exact copula gradient through the requested order.
+    // In probability coordinates a saturated conditional remains a unit
+    // slope instead of a round trip through two tail transformations.
+    fn nested<T: Real>(&self, [u, v, rho]: [T; 3], conditional: bool) -> T {
+        let sign = if self.r >= 0. { 1. } else { -1. };
+        let b = if self.local.is_some() {
+            v - u * sign
+        } else {
+            v
+        };
+        let (du, db, dr) = (u - u.val(), b - b.val(), rho - self.r);
+        let density = sc_exp(log_pdf(self.x) + log_pdf(self.z) - self.s.ln());
+        let evaluate = |a: T, b: T, r: T| {
+            let x = crate::inv_norm_cdf(a);
+            let s = ((T::one() - r) * (T::one() + r)).sqrt();
+            let (y, z, w, width) = if let Some(d) = self.local {
+                // Transport in (u,v−σu,ρ). The common slope is a narrow
+                // normal interval when σ is negative.
+                let gap = self.local_gap(x, b, sign, d);
+                let y = x * sign + gap;
+                let shift = (T::from_f64(sign) - r) / s;
+                (
+                    y,
+                    gap / s + shift * x,
+                    shift * y - gap * sign / s,
+                    Some(shift * (x + y * sign)),
+                )
+            } else {
+                let y = crate::inv_norm_cdf(b);
+                (y, (-r).mul_add(x, y) / s, (-r).mul_add(y, x) / s, None)
+            };
+            let z = super::at_value(self.z, z);
+            let w = super::at_value(self.w, w);
+            let slope = |p: T, y: T, z: T| {
+                if self.r != 0. {
+                    return z.norm_cdf();
+                }
+                // At independence keep the exact marginal and only
+                // transport the change caused by the moving rho.
+                let y0 = y.val();
+                let delta = |q: T| (q - y0) * crate::scaled_math::normal_shift_weight(y0, q - y0);
+                p + T::sum_products(&[(sc_exp(log_pdf(y0)), [delta(z) - delta(y)])])
+            };
+            if conditional {
+                return slope(b, y, z);
+            }
+            let along = if let Some(width) = width {
+                crate::normal_cdf_increment(-w * sign, width) + if sign > 0. { 1. } else { 0. }
+            } else {
+                slope(b, y, z)
+            };
+            let mut out = du * along + db * slope(a, x, w);
+            if dr.has_nonzero_derivative_lanes() && !density.is_zero() {
+                let (dx, dz) = (x - self.x, z - self.z);
+                let ratio = (-dx * (dx * 0.5 + self.x) - dz * (dz * 0.5 + self.z)).exp();
+                out += T::sum_products(&[(density, [dr, ratio, T::from_f64(self.s) / s])]);
+            }
+            out
+        };
+        if conditional {
+            return evaluate(u, b, rho);
+        }
+        let mut out = T::zero();
+        let rule = crate::quadrature::gauss_legendre(T::derivative_order().div_ceil(2));
+        for (t, weight) in rule.unit_interval() {
+            out += evaluate(du * t + u.val(), db * t + b.val(), dr * t + self.r) * weight;
+        }
+        out
+    }
+
     // Plackett's C_r=φ(x)φ(z)/s and C_u=Φ(z). Hessian of Φ(z)
     // uses z_u=−r/(sφ(x)), z_v=1/(sφ(y)), z_r=−w/s².
     fn jet<T: Real>(&self, inputs: [T; 3], value: f64, conditional: bool) -> T {
@@ -135,10 +211,10 @@ impl Geometry {
                 scaled(fz - 2. * ls, -w),
             ];
             h = [
-                sc_mul_f64(scaled(fz - 2. * (ls + fx), -r), sx_rz),
-                sc_mul_f64(scaled(fz - 2. * ls - fx - fy, r), z),
+                scaled(fz - 2. * (ls + fx), -r) * sx_rz,
+                scaled(fz - 2. * ls - fx - fy, r) * z,
                 scaled(fz - 3. * ls - fx, -(r * z).mul_add(w, 1.)),
-                sc_mul_f64(scaled(fz - 2. * (ls + fy), r), w),
+                scaled(fz - 2. * (ls + fy), r) * w,
                 scaled(fz - 3. * ls - fy, rr),
                 scaled(fz - 4. * ls, z.mul_add((-w).mul_add(w, 1.), -2. * r * w)),
             ];
@@ -198,7 +274,7 @@ impl Geometry {
                     g[0] = if sig < 0. && width.abs() * (1. + w.abs()) < 0.125 {
                         scaled(fw, increment(w, width))
                     } else {
-                        sc_add(g[0], sc_mul_f64(g[1], sig))
+                        g[0] + g[1] * sig
                     };
                     h[0] = scaled(fz - ls - fx, (-r * em).mul_add(em, 2. * (sig - r) * l));
                     h[1] = scaled(fz - ls - fx, l * (-sig * r).mul_add(em, 1. - sig * r));
@@ -312,7 +388,7 @@ impl<T: Real> GaussianCopula<T> {
             } else if r0 > 0. {
                 u.min_val(v)
             } else if gap > 0. {
-                if a >= b { (u - 1.) + v } else { (v - 1.) + u }
+                support_gap(u, v)
             } else {
                 T::zero()
             };
@@ -347,7 +423,11 @@ impl<T: Real> GaussianCopula<T> {
         };
         let inputs = [u, v, r];
         let out = if inputs.iter().any(Real::has_nonzero_derivative_lanes) {
-            geo.jet(inputs, value, h)
+            if T::derivative_order() > 2 {
+                super::at_value(value, geo.nested(inputs, h))
+            } else {
+                geo.jet(inputs, value, h)
+            }
         } else {
             T::from_f64(value)
         };

@@ -195,16 +195,18 @@ impl<T: Real> DatedSwapIndexMarket<'_, T> {
             }
         }
         let swap = self.index.underlying_swap(fixing, tenor)?;
-        swap.price(
-            &self.ibor,
-            self.discount,
-            self.discount_clock,
-            SwapValuationDates::at(as_of.max(self.discount.reference_date())),
-            T::zero(),
-            T::one(),
-            T::zero(),
-        )?
-        .fair_fixed_rate
-        .ok_or(SwapIndexError::NoParRate)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            swap.price(
+                &self.ibor,
+                self.discount,
+                self.discount_clock,
+                SwapValuationDates::at(as_of.max(self.discount.reference_date())),
+                T::zero(),
+                T::one(),
+                T::zero(),
+            )?
+            .fair_fixed_rate
+            .ok_or(SwapIndexError::NoParRate)
+        })
     }
 }

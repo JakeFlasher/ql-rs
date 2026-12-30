@@ -443,6 +443,171 @@ fn historical_window_extraction_and_validation_guards() {
 }
 
 #[test]
+fn custom_calibration_keeps_the_live_quote_and_jacobian_in_market_units() {
+    fn residual<T: Real>(curves: &[DiscountCurve<T>], quote: T) -> T {
+        T::one() / curves[0].discounts[0] - 1. - quote / 100.
+    }
+    let start = d(2026, 1, 1);
+    let market = |override_quote: Option<f64>| {
+        let builder: CustomMultiCurveHelperBuilder = Arc::new(move |market_quote| {
+            Ok(Arc::new(ql_curves::FnMultiCurveHelper::new(
+                0,
+                1.,
+                override_quote.unwrap_or(market_quote),
+                residual,
+                residual,
+                residual,
+            )))
+        });
+        let deposit = MultiCurveInstrument::custom_with_quote_transform(1, builder, 100., 0.);
+        let mut s = build_multi_ccy_snapshot(start, 0., 0., 1.1);
+        s.curve_groups = vec![
+            MultiCurveGroupSpec::new("USD", 1)
+                .with_options(tight_opts())
+                .with_instrument(deposit, 2.),
+        ];
+        s
+    };
+    let trades = [MultiCurveTrade::domestic_ois_swap(
+        1,
+        1e8,
+        0.02,
+        start,
+        start.add_days(365),
+        Frequency::Once,
+        DayCounter::Act365Fixed,
+        SwapType::Payer,
+    )];
+    let base = market(None);
+    let mut dag = MultiCurvePortfolioDag::new();
+    let live = dag.evaluate_with_quote_hessian(&trades, &base).unwrap();
+    let group = dag.cached_curve_group(0).unwrap();
+    let df = 1. / 1.02;
+    assert_eq!(group.system.quotes, [2.]);
+    assert!((group.jacobian[(0, 0)] + df * df / 100.).abs() < 1e-14);
+    assert!(live.total_npv.abs() < 1e-6);
+    assert!((live.quote_deltas[0] - 1e6 * df).abs() < 1e-6);
+    assert!((live.quote_hessian[(0, 0)] + 2e4 * df * df).abs() < 1e-6);
+    // A decimal rate or even an adjacent quote detaches this helper from the feed.
+    for stale in [0.02, 2_f64.next_up()] {
+        assert!(matches!(
+            dag.evaluate_portfolio(&trades, &market(Some(stale))),
+            Err(ql_portfolio::MultiCurvePortfolioError::CurveCalibration { group: 0, .. })
+        ));
+    }
+    let hit = dag.evaluate_with_quote_hessian(&trades, &base).unwrap();
+    assert_eq!(
+        (hit.last_curve_groups_rebuilt, hit.last_trades_recomputed),
+        (0, 0)
+    );
+    assert_eq!(hit.quote_hessian, live.quote_hessian);
+}
+
+#[test]
+fn historical_rows_require_the_same_quote_definitions_and_valid_market_data() {
+    let date = d(2026, 3, 2);
+    let base = build_multi_ccy_snapshot(date, 0., 0., 1.1);
+    let cfg = HistoricalScenarioConfig {
+        return_config: ScenarioReturnConfig::uniform(ScenarioReturnKind::Absolute),
+        ..Default::default()
+    };
+    let history = |a, b| {
+        HistoricalScenarioGenerator::try_new(
+            base.clone(),
+            &[
+                DatedMarketSnapshot { date, snapshot: a },
+                DatedMarketSnapshot {
+                    date: date.add_days(1),
+                    snapshot: b,
+                },
+            ],
+            cfg,
+        )
+    };
+    // Invalid historical levels can still give an admissible absolute shock.
+    for field in 0..5 {
+        let mut a = base.clone();
+        match field {
+            0 => a.fx_spots[0] = -1.,
+            1 => a.eq_spots[0] = 0.,
+            2 => a.eq_vols[0] = -0.01,
+            3 => a.correlations[0] = 1.01,
+            _ => a.ir_lgm_reversions[0] = f64::NAN,
+        }
+        assert!(a.validate().is_err());
+        assert!(matches!(
+            history(a.clone(), a),
+            Err(ScenarioStressError::Portfolio(_))
+        ));
+    }
+    let mut moved = base.clone();
+    moved.curve_groups[0].quotes.swap(1, 2);
+    moved.curve_groups[0].instruments.swap(1, 2);
+    assert!(matches!(
+        history(base.clone(), moved),
+        Err(ScenarioStressError::InvalidInput(_))
+    ));
+    let mut model = base.clone();
+    model.ir_lgm_reversions[0] += 0.01;
+    assert!(matches!(
+        history(base.clone(), model),
+        Err(ScenarioStressError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn adjacent_quotes_roundtrip_with_unit_scale_and_preserve_local_risk() {
+    for x in [1.8_f64, 100., 1e-150, 1e150] {
+        for y in [x.next_up(), x.next_down()] {
+            let gap = (y - x) / x;
+            for (kind, expected) in [
+                (ScenarioReturnKind::Relative, gap),
+                (ScenarioReturnKind::Log, gap.ln_1p()),
+            ] {
+                let end = Dual2::<1>::variable(y, 0);
+                let start = Dual2::<1>::from_value(x);
+                let r = try_historical_return(start, end, kind).unwrap();
+                assert_eq!(r.val, expected);
+                let out = try_apply_historical_return(start, r, Dual2::one(), kind).unwrap();
+                assert_eq!(out.val, y);
+                assert!((out.d1[0] - 1.).abs() < 1e-14);
+                assert!((out.d2[0][0] * x).abs() < 1e-14);
+            }
+        }
+    }
+}
+
+#[test]
+fn par_shock_endpoints_use_distinct_tenors_even_when_very_close() {
+    let mats = [1_f64.next_up(), 1.];
+    let at = |shock| {
+        try_par_curve_shock_vector(&shock, &mats, &[0.01, 0.02], ParShiftKind::Absolute).unwrap()
+    };
+    assert_eq!(
+        at(ParCurveShock::Steepener {
+            short_shift: -0.01,
+            long_shift: 0.01
+        }),
+        [0.01, -0.01]
+    );
+    assert_eq!(
+        at(ParCurveShock::Butterfly {
+            wing_shift: -0.01,
+            belly_shift: 0.01,
+            belly_years: 1.
+        }),
+        [-0.01, 0.01]
+    );
+    assert_eq!(
+        at(ParCurveShock::Twist {
+            magnitude: 0.01,
+            pivot_years: 1.
+        }),
+        [0.01, 0.]
+    );
+}
+
+#[test]
 fn historical_return_transforms_and_negative_zero_rates() {
     let as_of = d(2026, 3, 2);
     // Base EUR rates negative (-50 bps), historical sequence crosses through 0 bps to +25 bps.
@@ -1251,6 +1416,35 @@ fn par_stress_credit_cds_and_joint_ir_credit_rebootstrap() {
         conv.convert_scenario(&bad_neg),
         Err(ScenarioStressError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn zero_stresses_reuse_the_same_base_and_tiny_fx_moves_keep_their_sign() {
+    let as_of = d(2026, 3, 2);
+    let base = build_multi_ccy_snapshot(as_of, 0., 0., 1.8);
+    let trades = build_multi_ccy_portfolio(as_of);
+    let conv = ParStressScenarioConverter::from_snapshot(base, vec![], Default::default()).unwrap();
+    let mut dag = MultiCurvePortfolioDag::new();
+    let scenarios = [
+        ParStressScenarioSpec::new("zero"),
+        ParStressScenarioSpec::new("up").with_ir_parallel(1, 0.0001),
+        ParStressScenarioSpec::new("flat").with_ir_parallel(0, 0.),
+    ];
+    let rows = conv
+        .evaluate_stress_scenarios(&mut dag, &trades, &scenarios)
+        .unwrap();
+    assert_ne!(rows[1].exact_reval_pnl, 0.);
+    for r in [&rows[0], &rows[2]] {
+        assert_eq!(r.exact_reval_npv, r.base_npv);
+        assert_eq!(r.linearized_reval_pnl, 0.);
+        assert_eq!(r.exact_vs_taylor_error, 0.);
+    }
+    let x = 1.8_f64;
+    for y in [x.next_up(), x.next_down()] {
+        let r = (y - x) / x;
+        assert_eq!(ParSpotShock::Relative(r).apply(x).unwrap(), y);
+    }
+    assert!(ParSpotShock::Relative(-2.).apply(-1.).is_err());
 }
 
 #[test]
@@ -4312,5 +4506,117 @@ fn ewma_extreme_scale_directional_dual2_large_jumps_and_burnin_slice() {
         if let Some(mut tape) = guard.stop() {
             tape.clear();
         }
+    }
+}
+
+#[test]
+fn unchanged_large_swap_does_not_mask_historical_or_stressed_fx_pnl() {
+    let date = d(2026, 3, 2);
+    let base = build_multi_ccy_snapshot(date, 0., 0., 1.125);
+    let mut target = base.clone();
+    target.fx_spots[0] += 0.125;
+    let history = [
+        DatedMarketSnapshot {
+            date,
+            snapshot: base.clone(),
+        },
+        DatedMarketSnapshot {
+            date: d(2026, 3, 3),
+            snapshot: target,
+        },
+    ];
+    let genr = HistoricalScenarioGenerator::try_new(
+        base.clone(),
+        &history,
+        HistoricalScenarioConfig {
+            return_config: ScenarioReturnConfig::uniform(ScenarioReturnKind::Absolute),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let conv = ParStressScenarioConverter::from_snapshot(base, vec![], Default::default()).unwrap();
+    let specs = [
+        ParStressScenarioSpec::new("up").with_fx_shock(0, ParSpotShock::Absolute(0.125)),
+        ParStressScenarioSpec::new("down").with_fx_shock(0, ParSpotShock::Absolute(-0.125)),
+        ParStressScenarioSpec::new("flat"),
+    ];
+    let mut book = build_multi_ccy_portfolio(date);
+    if let MultiCurveTrade::MultiCurveIrsSwap { notional, .. } = &mut book[0] {
+        *notional = 1e30;
+    }
+    let mut dag = MultiCurvePortfolioDag::new();
+    let alone = conv
+        .evaluate_stress_scenarios(&mut dag, &book[2..3], &specs)
+        .unwrap();
+    let hs = genr
+        .evaluate_portfolio_pnl(&mut dag, &book[2..3], 0.99, 1)
+        .unwrap();
+    assert!(alone[0].exact_reval_pnl > 1e5 && hs.scenarios[0].full_reval_pnl > 1e5);
+    for trades in [
+        [book[0].clone(), book[2].clone()],
+        [book[2].clone(), book[0].clone()],
+    ] {
+        let full = conv
+            .evaluate_stress_scenarios(&mut dag, &trades, &specs)
+            .unwrap();
+        for (u, v) in full.iter().zip(&alone) {
+            assert_eq!(u.exact_reval_pnl, v.exact_reval_pnl);
+            assert_eq!(u.linearized_reval_pnl, v.linearized_reval_pnl);
+            assert_eq!(u.exact_vs_taylor_error, v.exact_vs_taylor_error);
+        }
+        let hist = genr
+            .evaluate_portfolio_pnl(&mut dag, &trades, 0.99, 1)
+            .unwrap();
+        assert_eq!(
+            hist.scenarios[0].full_reval_pnl,
+            hs.scenarios[0].full_reval_pnl
+        );
+        assert_eq!(hist.hs_es, hs.hs_es);
+    }
+}
+
+#[test]
+fn par_bootstrap_line_search_is_invariant_to_deposit_units() {
+    struct DepositQuote(f64);
+    impl GenericParRateKernel for DepositQuote {
+        fn eval_par_rate<T: Real>(&self, curves: &[DiscountCurve<T>]) -> Result<T, String> {
+            Ok((T::one() / curves[0].discounts[0] - T::one()) * self.0)
+        }
+    }
+    let as_of = d(2026, 3, 2);
+    let end = as_of.add_period(Period::Years(1), false);
+    for s in [1., 1e-180, 1e-250] {
+        let i = MultiCurveInstrument::custom_from_par_kernel_with_quote_transform(
+            7,
+            0,
+            end,
+            DayCounter::Act365Fixed,
+            DepositQuote(s),
+            1. / s,
+            0.,
+        );
+        let m = MultiCurveMarketSnapshot {
+            ref_date: as_of,
+            curve_groups: vec![MultiCurveGroupSpec::new("deposit", 1).with_instrument(i, 0.04)],
+            fx_spots: vec![],
+            ir_lgm_alphas: vec![0.01],
+            ir_lgm_reversions: vec![0.03],
+            fx_vols: vec![],
+            correlations: vec![],
+            eq_spots: vec![],
+            eq_vols: vec![],
+        };
+        let cfg = ParStressConversionConfig {
+            bootstrap_tolerance: 1e-14 * s,
+            regularization: ParJacobianRegularization::None,
+            ..ParStressConversionConfig::default()
+        };
+        let rep = ParStressScenarioConverter::from_snapshot(m, vec![], cfg)
+            .unwrap()
+            .convert_scenario(&ParStressScenarioSpec::new("shock").with_ir_parallel(0, 0.1 * s))
+            .unwrap();
+        let ir = &rep.ir_conversions[&0];
+        assert!((ir.delta_zero_exact[0] - (1.14_f64 / 1.04).ln()).abs() < 1e-14);
+        assert!((ir.exact_implied_par[0] / s - 0.14).abs() < 1e-14);
     }
 }

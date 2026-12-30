@@ -831,6 +831,26 @@ fn near_comonotonic_margrabe_keeps_time_value_and_correlation_greeks() {
         div_yield2: c(-0.05),
         ..spec
     };
+    // At half correlation the relative volatility equals each quoted
+    // volatility. Its square need not be representable.
+    let tiny = AmericanMargrabeSpec {
+        vol1: c(1e-200),
+        vol2: c(1e-200),
+        correlation: Dual2::variable(0.5, 0),
+        ..spec
+    };
+    let price = price_american_margrabe_with_model(&tiny, AmericanMargrabeModel::QdFp).unwrap();
+    let atm = 1e-189 / std::f64::consts::TAU.sqrt();
+    assert!((price.val / atm - 1.).abs() < 1e-13, "{price:?}");
+    assert!((price.d1[0] / atm + 1.).abs() < 1e-13);
+    assert!((price.d2[0][0] / atm + 1.).abs() < 1e-13);
+    let tiny_report = price_american_margrabe_double_boundary_report(&AmericanMargrabeSpec {
+        div_yield1: double.div_yield1,
+        div_yield2: double.div_yield2,
+        ..tiny
+    })
+    .unwrap();
+    assert_eq!(tiny_report.composite_vol.val, 1e-200);
     for expiry in [c(0.), c(1.)] {
         let report = price_american_margrabe_double_boundary_report(&AmericanMargrabeSpec {
             expiry,
@@ -1354,6 +1374,28 @@ fn double_boundary_margrabe_dual_dual2_tapevar_ad_vs_central_fd_and_rollback() {
     };
     assert!(price_american_margrabe(&overflow).is_err());
     assert!(price_american_margrabe_double_boundary_report(&overflow).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let extreme_yields = AmericanMargrabeSpec {
+        div_yield1: TapeVar::from_f64(-800.),
+        div_yield2: TapeVar::from_f64(-800.),
+        expiry: TapeVar::one(),
+        ..valid_db
+    };
+    assert!(matches!(
+        price_american_margrabe(&extreme_yields),
+        Err(PartialLookbackMargrabeError::NumericalFailure(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let extreme_boundary = AmericanMargrabeSpec {
+        div_yield1: TapeVar::from_f64(-1e-310),
+        div_yield2: TapeVar::from_f64(-1.),
+        expiry: TapeVar::zero(),
+        ..valid_db
+    };
+    assert!(matches!(
+        price_american_margrabe_double_boundary_report(&extreme_boundary),
+        Err(PartialLookbackMargrabeError::NumericalFailure(_))
+    ));
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     assert!(
         price_american_margrabe_double_boundary_report_with_scheme(&valid_db, bad_scheme).is_err()

@@ -48,6 +48,36 @@ fn flat_dated_market<T: Real>(
 // =============================================================================
 
 #[test]
+fn delayed_barrier_rebate_uses_the_log_monitoring_shift() {
+    let d0 = Date::from_ymd(2026, 1, 2).unwrap();
+    let expiry = d0.add_days(365);
+    let pay = expiry.add_days(5);
+    let market = flat_dated_market(d0, pay, 0., 0., 1e-12);
+    let b = DatedBarrierOption::new(
+        OptionType::Call,
+        BarrierType::UpOut,
+        105.,
+        100.00000000010002,
+        2.,
+        expiry,
+        pay,
+    )
+    .unwrap()
+    .with_monitoring(MonitoringFrequency::Discrete { observations: 12 });
+    // The strike is above the wall. Only a rebate can be paid, and
+    // with zero rates both settlement conventions have the same PV.
+    let at_hit = b.with_rebate_timing(DatedBarrierRebateTiming::AtHit);
+    let expected = at_hit.price(d0, 100., false, &market).unwrap();
+    assert!(expected > 0. && expected < b.rebate);
+    assert_close(
+        b.price(d0, 100., false, &market).unwrap(),
+        expected,
+        2e-13,
+        "deferred discrete rebate",
+    );
+}
+
+#[test]
 fn dated_barrier_double_barrier_and_quanto_lifecycles_and_ad() {
     let d0 = Date::from_ymd(2025, 5, 15).unwrap();
     let d_exp = d0.add_days(365);
@@ -242,6 +272,50 @@ fn dated_barrier_double_barrier_and_quanto_lifecycles_and_ad() {
         payment: d_pay,
         ..q_do
     };
+    let none = MonitoringFrequency::Discrete { observations: 0 };
+    for timing in [
+        DatedBarrierRebateTiming::AtHit,
+        DatedBarrierRebateTiming::AtPayment,
+    ] {
+        let vanilla = DatedBarrierOption { rebate: 2., ..ko }
+            .with_monitoring(none)
+            .with_rebate_timing(timing);
+        let rebate = DatedBarrierOption {
+            barrier_type: BarrierType::DownIn,
+            ..vanilla
+        };
+        assert_close(
+            vanilla.price(d0, 100., false, &mkt).unwrap(),
+            dated_van,
+            1e-12,
+            "no future hits",
+        );
+        assert_close(
+            rebate.price(d0, 100., false, &mkt).unwrap(),
+            2. * df_pay,
+            1e-12,
+            "no future triggers",
+        );
+        let naked = q_do_delayed
+            .with_monitoring(none)
+            .with_rebate_timing(timing);
+        let dormant = DatedQuantoBarrierOption {
+            barrier_type: BarrierType::DownIn,
+            ..naked
+        };
+        assert_close(
+            naked.price(d0, 100., false, &q_mkt).unwrap(),
+            dormant.price(d0, 100., true, &q_mkt).unwrap(),
+            1e-12,
+            "unmonitored quanto",
+        );
+        assert_close(
+            dormant.price(d0, 100., false, &q_mkt).unwrap(),
+            2. * df_pay,
+            1e-12,
+            "untriggered quanto",
+        );
+    }
     assert_close(
         q_do_delayed.price(d0, 100.0, false, &q_mkt).unwrap(),
         8.117_266_701_038 * df_delay,
@@ -1400,6 +1474,437 @@ fn dated_floating_and_fixed_lookback_lifecycles_match_quantlib_156c70ecb_and_ad(
 // =============================================================================
 
 #[test]
+fn pearson_tracks_rare_exercise_and_the_selected_integration_domain() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let s = SpreadOptionScalarSpec {
+        option_type: OptionType::Put,
+        spot1: D::variable(92.12099428531567, 0) * 1.6007831392252507,
+        spot2: c(37.87287474752473 * 0.24121059893975555),
+        strike: c(-110.20264383084728),
+        rate: c(0.04636798720988437),
+        div_yield1: c(-0.022046059682626164),
+        div_yield2: c(0.03622742059268842),
+        vol1: c(0.5044813064328494),
+        vol2: c(0.7113855252988548),
+        correlation: c(-0.97),
+        expiry: c(0.3336458271129),
+    };
+    // 65-digit quadrature conditioning on the first leg gives a call
+    // on the second with the always-positive strike S₁ + abs(K).
+    let p = PearsonSpreadEngine::default().price_scalar(&s).unwrap();
+    assert_close(p.val, 9.658929446594618e-11, 1e-22, "put");
+    assert_close(p.d1[0], -2.3948533719392114e-12, 1e-23, "put delta");
+    assert_close(p.d2[0][0], 6.642106041761273e-14, 1e-24, "put gamma");
+
+    let truncated = PearsonSpreadEngine::new(PearsonQuadrature::AdaptiveGaussLobatto {
+        tolerance: 1e-10,
+        max_evaluations: 5000,
+        n_std: 2.,
+    });
+    assert_eq!(truncated.price_scalar(&s).unwrap().val, 0.);
+}
+
+#[test]
+fn scalar_exchange_preserves_prepaid_carry_and_rejects_singular_risk() {
+    let c = Dual2::<1>::from_value;
+    let q = 0.01_f64;
+    let exchange = SpreadOptionScalarSpec {
+        option_type: OptionType::Call,
+        spot1: c(100.),
+        spot2: c(100.),
+        strike: c(0.),
+        expiry: c(52.),
+        rate: c(0.05),
+        div_yield1: Dual2::variable(q, 0),
+        div_yield2: c(q.next_up()),
+        vol1: c(0.2),
+        vol2: c(0.2),
+        correlation: c(1.),
+    };
+    let engine = PearsonSpreadEngine::default();
+    let p = engine.price_scalar(&exchange).unwrap();
+    let pv = 100. * (-52. * q).exp();
+    let expected = -pv * (-52. * (q.next_up() - q)).exp_m1();
+    assert_close(p.val / expected, 1., 2e-15, "prepaid exchange");
+    assert_close(p.d1[0] / pv, -52., 2e-14, "prepaid dividend delta");
+    let active = SpreadForwardInputs {
+        correlation: c(0.4),
+        variance2: Dual2::variable(0., 0),
+        ..exchange.to_forward_inputs().unwrap()
+    };
+    assert!(matches!(
+        engine.price_forwards(&active),
+        Err(SpreadEngineError::InvalidInput(_))
+    ));
+
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|g| g.input(100.));
+    let tied = |spot2| {
+        engine.price_forwards(&SpreadForwardInputs {
+            option_type: OptionType::Call,
+            forward1: x,
+            forward2: spot2,
+            variance1: Real::from_f64(0.04),
+            variance2: Real::from_f64(0.04),
+            strike: Real::zero(),
+            correlation: Real::one(),
+            discount: Real::one(),
+        })
+    };
+    let common = tied(x).unwrap();
+    assert_eq!(common.val(), 0.);
+    let before = TapeScope::with_active(|g| g.len());
+    assert!(matches!(
+        tied(Real::from_f64(100.)),
+        Err(SpreadEngineError::InvalidInput(_))
+    ));
+    assert_eq!(before, TapeScope::with_active(|g| g.len()));
+    let output = common + x;
+    assert_eq!(guard.stop().unwrap().gradient_from(output).gradient(x), 1.);
+}
+
+#[test]
+fn nested_exchange_accepts_shared_forwards_and_variances_only() {
+    use ql_ad::{Jet1, TapeVar};
+    type J = Jet1<TapeVar>;
+    let guard = TapeScope::guard_with_hessian();
+    let [f, g, v, w] =
+        TapeScope::with_active(|t| [100., 100., 0.04, 0.04].map(|x| J::variable(t.input(x))));
+    let price = |forward2, variance2| {
+        BjerksundStenslandSpreadEngine.price_forwards(&SpreadForwardInputs {
+            option_type: OptionType::Call,
+            forward1: f,
+            forward2,
+            variance1: v,
+            variance2,
+            strike: J::zero(),
+            correlation: J::one(),
+            discount: J::one(),
+        })
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    for (forward, variance) in [(g, v), (f, w)] {
+        assert!(matches!(
+            price(forward, variance),
+            Err(SpreadEngineError::InvalidInput(_))
+        ));
+        assert_eq!(before, TapeScope::with_active(|t| t.len()));
+    }
+    let value = price(f, v).unwrap();
+    assert_eq!((value.val(), value.dv.val()), (0., 0.));
+    let output = value.v + f.v;
+    let adj = guard.stop().unwrap().gradient_from(output);
+    assert_eq!((adj.gradient(f.v), adj.gradient(v.v)), (1., 0.));
+}
+
+#[test]
+fn spread_crossings_preserve_rank_one_gamma_and_correlation_risk() {
+    let c = Dual2::<2>::from_value;
+    let inp = SpreadForwardInputs {
+        option_type: OptionType::Call,
+        forward1: Dual2::variable(100., 0),
+        forward2: c(100.),
+        strike: c(10.),
+        variance1: c(0.04),
+        variance2: c(0.04),
+        correlation: Dual2::variable(-1., 1),
+        discount: c(1.),
+    };
+    // At ρ = −1 the unique crossing has x−y=10 and xy=100² exp(−.04).
+    // Differentiating the moving threshold and applying Price's identity
+    // gives the two sensitivities below.
+    let p = PearsonSpreadEngine::default().price_forwards(&inp).unwrap();
+    let z = (5f64 / (100. * (-0.02f64).exp())).asinh() / 0.2;
+    let x = 100. * (0.2 * z - 0.02).exp();
+    let y = x - 10.;
+    assert_close(
+        p.d2[0][0],
+        ql_math::norm_pdf(0.2 - z) * x / (20. * (x + y)),
+        1e-14,
+        "rank-one gamma",
+    );
+    assert_close(
+        p.d1[1],
+        -0.2 * x * y * ql_math::norm_pdf(z) / (x + y),
+        1e-13,
+        "one-sided correlation risk",
+    );
+
+    for rule in [
+        PearsonQuadrature::GaussHermite { order: 1 },
+        PearsonQuadrature::GaussLegendre {
+            order: 32,
+            n_std: f64::NAN,
+        },
+        PearsonQuadrature::AdaptiveGaussLobatto {
+            tolerance: 1e-10,
+            max_evaluations: 0,
+            n_std: 8.,
+        },
+    ] {
+        assert!(PearsonSpreadEngine::new(rule).price_forwards(&inp).is_err());
+    }
+    let tie = SpreadForwardInputs {
+        strike: c(0.),
+        correlation: Dual2::variable(1., 1),
+        ..inp
+    };
+    assert!(matches!(
+        PearsonSpreadEngine::default().price_forwards(&tie),
+        Err(SpreadEngineError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn spread_fixed_leg_vegas_move_the_exercise_boundary_at_every_order() {
+    use ql_ad::Jet1;
+    type J = Jet1<Jet1<Dual2<1>>>;
+    let c = J::from_f64;
+    let p = PearsonSpreadEngine::default()
+        .price_scalar(&SpreadOptionScalarSpec {
+            option_type: OptionType::Call,
+            spot1: c(110.),
+            spot2: c(100.),
+            strike: c(10.),
+            rate: c(0.),
+            div_yield1: c(0.),
+            div_yield2: c(0.),
+            vol1: c(0.2),
+            vol2: J::variable(Jet1::variable(Dual2::variable(0., 0))),
+            correlation: c(1.),
+            expiry: c(1.),
+        })
+        .unwrap();
+    // Differentiate the one-dimensional integral above the root of
+    // 110 exp(.2z−.02) − 100 exp(vz−v²/2) = 10 at v = 0.
+    assert_close(p.v.dv.d2[0][0], 10.068160067826026, 1e-11, "third vega");
+    assert_close(p.dv.dv.d2[0][0], 6.043132813126928, 1e-11, "fourth vega");
+}
+
+#[test]
+fn spread_approximations_respect_the_forward_bounds_on_both_sides() {
+    for (a, k, u, v, r) in [
+        (75., -30., 0.4, 0.25, 0.99999),
+        (200., 100., 0.2, 0.4, 0.999999999),
+        (20., -80., 1.4, 0.3, 0.999),
+    ] {
+        let price = |option_type| {
+            let p = SpreadForwardInputs {
+                option_type,
+                forward1: a,
+                forward2: 100.,
+                strike: k,
+                variance1: u * u,
+                variance2: v * v,
+                correlation: r,
+                discount: 1.,
+            };
+            [
+                BjerksundStenslandSpreadEngine.price_forwards(&p).unwrap(),
+                OperatorSplittingSpreadEngine::new(OperatorSplittingOrder::First)
+                    .price_forwards(&p)
+                    .unwrap(),
+                OperatorSplittingSpreadEngine::default()
+                    .price_forwards(&p)
+                    .unwrap(),
+            ]
+        };
+        for (c, p) in price(OptionType::Call)
+            .into_iter()
+            .zip(price(OptionType::Put))
+        {
+            assert_close(c - p, a - 100. - k, 2e-13, "spread parity");
+            assert!(c >= 0. && c <= a + (-k).max(0.));
+            assert!(p >= 0. && p <= 100. + k.max(0.));
+        }
+    }
+}
+
+#[test]
+fn dated_spreads_resolve_log_carry_and_only_query_required_curves() {
+    let d = Date::from_ymd(2026, 1, 1).unwrap();
+    let e = d.add_days(365);
+    let pay = e.add_days(10);
+    let c = |x| {
+        EquityDiscountCurve::from_log_discounts(d, DayCounter::Act365Fixed, vec![(e, x), (pay, 0.)])
+            .unwrap()
+    };
+    let book = |x, y, h| DatedEquityMarket {
+        risk_free: c(x),
+        carry: c(y),
+        variance: EquityVarianceCurve::new(d, DayCounter::Act365Fixed, vec![(h, 0.)]).unwrap(),
+    };
+    let eng = PearsonSpreadEngine::default();
+    let s = DatedSpreadOptionSpec::new(OptionType::Call, 0., 0.2, e, pay).unwrap();
+    for x in [0.2_f64, 1., 30., -50.] {
+        let y = x.next_down();
+        let wanted = 100. * y.exp() * (x - y).exp_m1();
+        let p = eng
+            .price_dated(&s, d, 100., 100., &book(0., x, e), &book(0., y, e))
+            .unwrap();
+        assert_close(p / wanted, 1., 3e-15, "adjacent growth");
+    }
+    let a = book(-0.05, 0., e);
+    let b = book(-0.05, -1e-20, e);
+    let flat = SpreadMarginalSmile::FlatVariance { total_variance: 0. };
+    let expected = 100. * 0.05f64.exp() * 1e-20;
+    for value in [
+        eng.price_dated(&s, d, 100., 100., &a, &b),
+        GaussianCopulaSpreadEngine::default().price_dated_with_smiles(
+            &s,
+            d,
+            100.,
+            100.,
+            &a,
+            &b,
+            flat.clone(),
+            flat,
+        ),
+    ] {
+        assert_close(
+            value.unwrap() / expected,
+            1.,
+            2e-15,
+            "cash carry before funding",
+        );
+    }
+    let balanced = book(-800., -800., e);
+    assert_eq!(
+        eng.price_dated(&s, d, 109., 100., &balanced, &balanced)
+            .unwrap(),
+        9.
+    );
+
+    // Explicit marginal smiles replace both variance curves through expiry.
+    let early = book(0., 0., d.add_days(120));
+    let smile = SpreadMarginalSmile::FlatVariance {
+        total_variance: 0.04,
+    };
+    let copula = GaussianCopulaSpreadEngine::default();
+    assert!(
+        copula
+            .price_dated(&s, d, 105., 100., &early, &early)
+            .is_err()
+    );
+    let p = copula
+        .price_dated_with_smiles(&s, d, 105., 100., &early, &early, smile.clone(), smile)
+        .unwrap();
+    assert_close(
+        p,
+        black76_price(105., 100., 0.2 * 1.6f64.sqrt(), 1., 1., true),
+        1e-13,
+        "exchange",
+    );
+}
+
+#[test]
+fn copula_inverts_the_marginal_digital_and_matches_both_forward_moments() {
+    use ql_ad::Jet1;
+    type J = Jet1<Jet1<Dual2<1>>>;
+    let c = J::from_f64;
+    let w = J::variable(Jet1::variable(Dual2::variable(0.04, 0)));
+    let engine = GaussianCopulaSpreadEngine::new(20).with_smile_grid(81, 6.);
+    let price = |option_type, smile1| {
+        engine
+            .price(&GaussianCopulaSpreadSpec {
+                option_type,
+                forward1: c(100.),
+                forward2: c(100.),
+                strike: c(2.),
+                smile1,
+                smile2: SpreadMarginalSmile::FlatVariance {
+                    total_variance: c(0.03),
+                },
+                correlation: c(0.45),
+                discount: c(1.),
+            })
+            .unwrap()
+    };
+    let lanes = |x: J| {
+        [
+            x.val(),
+            x.v.v.d1[0],
+            x.v.v.d2[0][0],
+            x.v.dv.d2[0][0],
+            x.dv.dv.d2[0][0],
+        ]
+    };
+    let svi = |b| SpreadMarginalSmile::Svi {
+        a: w,
+        b: c(b),
+        sigma: c(0.15),
+        rho: c(-0.4),
+        m: c(0.),
+    };
+    let call = price(OptionType::Call, svi(0.08));
+    let put = price(OptionType::Put, svi(0.08));
+    // Independent 106-digit digital inversion followed by a monotone Hermite
+    // interpolant and the normalized discrete Gaussian expectation.
+    let want = [
+        7.919153668002121,
+        64.42266446010211,
+        -630.6281343341726,
+        18318.042507824455,
+        -878276.5156838736,
+    ];
+    for (value, expected) in lanes(call).into_iter().zip(want) {
+        assert_close(value / expected, 1., 2e-12, "SVI derivative");
+    }
+    for value in lanes(call - put + 2.) {
+        assert!(value.abs() < 1e-8);
+    }
+    // Parameterized marginals retain the requested ±6σ grid even when
+    // flat. A zero SVI slope still carries shape sensitivity.
+    let constant = [
+        6.921605902642378,
+        62.98324213220086,
+        -762.2504200331315,
+        28410.173545717473,
+        -1773953.0538222112,
+    ];
+    let tab = SpreadMarginalSmile::TabulatedTotalVariance {
+        log_moneyness: vec![-1., 0., 1.],
+        total_variance: vec![w; 3],
+    };
+    for smile in [svi(0.), tab] {
+        let p = price(OptionType::Call, smile);
+        for (value, expected) in lanes(p).into_iter().zip(constant) {
+            assert_close(value / expected, 1., 2e-12, "constant smile derivative");
+        }
+    }
+    let live_b = SpreadMarginalSmile::Svi {
+        a: c(0.04),
+        b: J::variable(Real::zero()),
+        sigma: c(0.15),
+        rho: c(-0.4),
+        m: c(0.),
+    };
+    let live = price(OptionType::Call, live_b);
+    assert_eq!(live.val(), price(OptionType::Call, svi(0.)).val());
+    let h = 1e-5;
+    let slope = (4. * price(OptionType::Call, svi(h)).val()
+        - price(OptionType::Call, svi(2. * h)).val()
+        - 3. * live.val())
+        / (2. * h);
+    assert_close(live.dv.val(), slope, 1e-7, "right SVI slope risk");
+
+    let steep = SpreadMarginalSmile::TabulatedTotalVariance {
+        log_moneyness: vec![0., 1.],
+        total_variance: vec![0.04, 1e-20],
+    };
+    assert_eq!(steep.total_variance_at(1.).unwrap(), 1e-20);
+    let negative_vol = SpreadMarginalSmile::Sabr {
+        alpha: 0.2,
+        beta: 1.,
+        rho: -0.99,
+        nu: 5.,
+        expiry: 5.,
+    };
+    assert!(negative_vol.total_variance_at(0.).is_err());
+}
+
+#[test]
 fn spread_option_engines_match_quantlib_156c70ecb_parities_and_ad() {
     // 1) QuantLib 156c70ecb `SPREAD_FLAT` holdouts:
     // S1=105, S2=100, r=0.05, q1=0.02, q2=0.01, vol1=0.22, vol2=0.18, rho=0.60, T=1.0
@@ -1426,7 +1931,7 @@ fn spread_option_engines_match_quantlib_156c70ecb_parities_and_ad() {
     let bs_eng = BjerksundStenslandSpreadEngine;
     let os1_eng = OperatorSplittingSpreadEngine::new(OperatorSplittingOrder::First);
     let os2_eng = OperatorSplittingSpreadEngine::new(OperatorSplittingOrder::Second);
-    let pearson_lob = PearsonSpreadEngine::default();
+    let pearson = PearsonSpreadEngine::default();
     let pearson_gl = PearsonSpreadEngine::with_gauss_legendre(96, 8.0);
     let pearson_gh = PearsonSpreadEngine::with_gauss_hermite(64);
     let gcop = GaussianCopulaSpreadEngine::new(64);
@@ -1468,22 +1973,22 @@ fn spread_option_engines_match_quantlib_156c70ecb_parities_and_ad() {
         "OS2 Spread Put",
     );
     assert_close(
-        pearson_lob.price_scalar(&base_call).unwrap(),
+        pearson.price_scalar(&base_call).unwrap(),
         7.464_623_589_833,
         1e-11,
-        "Pearson Lobatto Call vs C++ 156c70ecb",
+        "Pearson automatic Call vs C++ 156c70ecb",
     );
     assert_close(
-        pearson_lob.price_scalar(&base_put).unwrap(),
+        pearson.price_scalar(&base_put).unwrap(),
         7.353_663_965_543,
         1e-11,
-        "Pearson Lobatto Put vs C++ 156c70ecb",
+        "Pearson automatic Put vs C++ 156c70ecb",
     );
     assert_close(
         pearson_gl.price_scalar(&base_call).unwrap(),
-        pearson_lob.price_scalar(&base_call).unwrap(),
+        pearson.price_scalar(&base_call).unwrap(),
         1e-11,
-        "Pearson Gauss-Legendre(96) == AdaptiveGaussLobatto",
+        "Pearson Gauss-Legendre(96) vs automatic",
     );
     assert_close(
         pearson_gh.price_scalar(&base_call).unwrap(),
@@ -1509,13 +2014,13 @@ fn spread_option_engines_match_quantlib_156c70ecb_parities_and_ad() {
         ..neg_call
     };
     assert_close(
-        pearson_lob.price_scalar(&neg_call).unwrap(),
+        pearson.price_scalar(&neg_call).unwrap(),
         11.168_655_405_202,
         1e-11,
         "Pearson K=-3 Call vs C++",
     );
     assert_close(
-        pearson_lob.price_scalar(&neg_put).unwrap(),
+        pearson.price_scalar(&neg_put).unwrap(),
         4.399_089_809_407,
         1e-11,
         "Pearson K=-3 Put vs C++",
@@ -1532,6 +2037,20 @@ fn spread_option_engines_match_quantlib_156c70ecb_parities_and_ad() {
         1e-4,
         "OS2 negative-strike swap symmetry",
     );
+
+    let lobatto = PearsonSpreadEngine::new(PearsonQuadrature::AdaptiveGaussLobatto {
+        tolerance: 1e-10,
+        max_evaluations: 5000,
+        n_std: 8.,
+    });
+    for spec in [base_call, base_put, neg_call, neg_put] {
+        assert_close(
+            lobatto.price_scalar(&spec).unwrap(),
+            pearson.price_scalar(&spec).unwrap(),
+            1e-11,
+            "Pearson explicit Lobatto vs automatic",
+        );
+    }
 
     // Exact put-call parity `Call - Put == df * (F1 - F2 - K)` across all engines:
     let inp = neg_call.to_forward_inputs().unwrap();
@@ -1611,7 +2130,7 @@ fn spread_option_engines_match_quantlib_156c70ecb_parities_and_ad() {
     assert_close(
         svi_call - svi_put,
         fwd_inp.discount * (fwd_inp.forward1 - fwd_inp.forward2 - 4.0),
-        2e-3,
+        2e-12,
         "GaussianCopula SVI put-call parity",
     );
 
@@ -1655,7 +2174,7 @@ fn spread_option_engines_match_quantlib_156c70ecb_parities_and_ad() {
     assert_close(
         mixed_call - mixed_put,
         fwd_inp.discount * (fwd_inp.forward1 - fwd_inp.forward2 - 4.0),
-        3e-3,
+        3e-12,
         "GaussianCopula SABR+Tabulated put-call parity",
     );
 
@@ -1686,7 +2205,7 @@ fn spread_option_engines_match_quantlib_156c70ecb_parities_and_ad() {
         "OS2 price_dated",
     );
     assert_close(
-        pearson_lob
+        pearson
             .price_dated(&dated_spec, d0, 105.0, 100.0, &m1, &m2)
             .unwrap(),
         7.464_623_589_833 * df_lag,
@@ -1925,18 +2444,20 @@ fn spread_engines_negative_strike_collinear_and_zero_vol_ad_regressions() {
         ..col_call
     };
     let gh_ref = pearson_gh32.price_forwards(&col_call).unwrap();
-    assert!(gh_ref.is_finite() && gh_ref > 0.3 && gh_ref < 1.0);
+    // Integrate the normal moments between the two crossings
+    // z = −0.8147070451181102 and 1.1898533374582319.
+    assert_close(gh_ref, 0.44693093655796354, 2e-13, "two rank-one crossings");
     assert_close(
         bs.price_forwards(&col_call).unwrap(),
         gh_ref,
         1e-12,
-        "BS collinear Call delegates to GH32",
+        "BS collinear call vs rank-one integral",
     );
     assert_close(
         os2.price_forwards(&col_call).unwrap(),
         gh_ref,
         1e-12,
-        "OS2 collinear Call delegates to GH32",
+        "OS2 collinear call vs rank-one integral",
     );
     assert_close(
         os2.price_forwards(&col_call).unwrap() - os2.price_forwards(&col_put).unwrap(),
@@ -2567,7 +3088,7 @@ fn gaussian_copula_sabr_ift_dual2_and_butterfly_arbitrage_regressions() {
         "SABR ATM z=0 Dual & Dual2 AD (fixed z^2 sign + O(T) factor)",
     );
 
-    // 3) `lift_quantile_knot_to_real` exact Dual2 Hessian (`2 F_{x theta} x' + F_{xx} (x')^2`) via `try_ift_lift_1d`:
+    // 3) The inverse digital retains both mixed and pure curvature.
     let gcop = GaussianCopulaSpreadEngine::new(28).with_smile_grid(61, 5.5);
     check_ad_vs_fd!(
         [108.0, 4.0, 0.035, 0.55],
@@ -2683,5 +3204,800 @@ fn suo_wang_dual_primal_matches_f64_at_zero_curvature() {
             1e-13,
             &format!("SuoWang Dual.val vs f64 at delta1=delta2=0 ({option_type:?})"),
         );
+    }
+}
+
+#[test]
+fn quanto_barrier_uses_only_simultaneous_equity_and_fx_variance() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let start = Date::from_ymd(2025, 1, 2).unwrap();
+    let mid = start.add_days(180);
+    let expiry = start.add_days(360);
+    let payment = expiry.add_days(10);
+    let discount = |r: f64| {
+        EquityDiscountCurve::from_log_discounts(
+            start,
+            DayCounter::Act360,
+            vec![(payment, c(-r * 370. / 360.))],
+        )
+        .unwrap()
+    };
+    let variance = |a, b| {
+        EquityVarianceCurve::new(
+            start,
+            DayCounter::Act360,
+            vec![(mid, c(a)), (expiry, c(a + b))],
+        )
+        .unwrap()
+    };
+    let opt = DatedQuantoBarrierOption::new(
+        OptionType::Call,
+        BarrierType::DownIn,
+        c(100.),
+        c(90.),
+        c(2.),
+        c(1.25),
+        QuantoFxQuote::DomesticPerForeign,
+        c(4.),
+        expiry,
+        payment,
+    )
+    .unwrap();
+    for (first, second, expected) in [(0., 0.04, 0.), (0.01, 0.03, 0.02)] {
+        for (quote, sign) in [
+            (QuantoFxQuote::DomesticPerForeign, 1.),
+            (QuantoFxQuote::ForeignPerDomestic, -1.),
+        ] {
+            let rho = D::variable(0.61, 0);
+            let market = DatedQuantoBarrierMarket {
+                domestic_risk_free: discount(0.03),
+                foreign_risk_free: discount(0.04),
+                foreign_carry: discount(0.01),
+                equity_variance: variance(0.04, 0.),
+                fx_variance: variance(first, second),
+                equity_fx_correlation: rho,
+                fx_quote: quote,
+            };
+            // Only the first half year has stock risk. The FX variance
+            // after day 180 contributes neither drift nor correlation risk.
+            let f = c(100.) * (c(0.03) - rho * (sign * expected)).exp();
+            let df = c((-0.03_f64 * 370. / 360.).exp());
+            let vanilla = black76_price(f, c(100.), c(0.2), c(1.), df, true);
+            let triggered = opt.price(start, c(100.), true, &market).unwrap();
+            let ki = opt.price(start, c(100.), false, &market).unwrap();
+            let ko = DatedQuantoBarrierOption {
+                barrier_type: BarrierType::DownOut,
+                ..opt
+            }
+            .price(start, c(100.), false, &market)
+            .unwrap();
+            for diff in [triggered - vanilla * 5., ki + ko - (vanilla + df * 2.) * 5.] {
+                assert!(diff.all_lanes_finite());
+                assert!(diff.val.abs() < 2e-12, "{diff:?}");
+                assert!(diff.d1[0].abs() < 2e-12, "{diff:?}");
+                assert!(diff.d2[0][0].abs() < 2e-12, "{diff:?}");
+            }
+            if expected == 0. {
+                assert_eq!(ki.d1[0], 0.);
+                assert_eq!(ko.d1[0], 0.);
+            }
+        }
+    }
+}
+
+#[test]
+fn quanto_barrier_integrates_different_day_counts_by_calendar_day() {
+    let start = Date::from_ymd(2024, 2, 28).unwrap();
+    let expiry = start.add_days(2);
+    let flat =
+        EquityDiscountCurve::new(start, DayCounter::Act365Fixed, vec![(expiry, 1.)]).unwrap();
+    let m = DatedQuantoBarrierMarket {
+        domestic_risk_free: flat.clone(),
+        foreign_risk_free: flat.clone(),
+        foreign_carry: flat,
+        equity_variance: EquityVarianceCurve::new(
+            start,
+            DayCounter::Act365Fixed,
+            vec![(expiry, 0.08)],
+        )
+        .unwrap(),
+        fx_variance: EquityVarianceCurve::new(
+            start,
+            DayCounter::Act365NoLeap,
+            vec![(expiry, 0.01)],
+        )
+        .unwrap(),
+        equity_fx_correlation: 1.,
+        fx_quote: QuantoFxQuote::DomesticPerForeign,
+    };
+    let opt = DatedQuantoBarrierOption::new(
+        OptionType::Call,
+        BarrierType::DownIn,
+        100.,
+        90.,
+        0.,
+        1.,
+        QuantoFxQuote::DomesticPerForeign,
+        1.,
+        expiry,
+        expiry,
+    )
+    .unwrap();
+    // FX has no variance on February 29, then 0.01. Equity contributes 0.04 on each day.
+    let expected = black76_price(
+        100. * (-0.02_f64).exp(),
+        100.,
+        0.08_f64.sqrt(),
+        1.,
+        1.,
+        true,
+    );
+    assert_close(
+        opt.price(start, 100., true, &m).unwrap(),
+        expected,
+        1e-12,
+        "mixed clocks",
+    );
+}
+
+#[test]
+fn single_barrier_binaries_are_homogeneous_and_resolve_small_positive_widths() {
+    fn binary(unit: f64, vol: f64, option: OptionType, barrier: BarrierType, asset: bool) -> f64 {
+        let v = AnalyticBinaryBarrierEngine
+            .price_scalar(&SingleBarrierBinarySpec {
+                option_type: option,
+                barrier_type: barrier,
+                spot: 100. * unit,
+                strike: 100. * unit,
+                barrier: if matches!(barrier, BarrierType::UpIn | BarrierType::UpOut) {
+                    120. * unit
+                } else {
+                    85. * unit
+                },
+                rate: 0.,
+                div_yield: 0.,
+                vol,
+                expiry: 1.,
+                payoff_type: if asset {
+                    BinaryBarrierPayoff::AssetOrNothing
+                } else {
+                    BinaryBarrierPayoff::CashOrNothing { cash: 1. }
+                },
+                settlement: BinaryBarrierSettlement::AtExpiry,
+            })
+            .unwrap();
+        if asset { v / unit } else { v }
+    }
+    for (ki, ko) in [
+        (BarrierType::UpIn, BarrierType::UpOut),
+        (BarrierType::DownIn, BarrierType::DownOut),
+    ] {
+        for option in [OptionType::Call, OptionType::Put] {
+            for asset in [false, true] {
+                for vol in [0.2, 1e-9] {
+                    let dt = if asset { 0.5 } else { -0.5 };
+                    let direction = if option.is_call() { 1. } else { -1. };
+                    let euro =
+                        ql_math::norm_cdf(vol * dt * direction) * if asset { 100. } else { 1. };
+                    let base = binary(1., vol, option, ko, asset);
+                    for unit in [1., 1e-200, 1e200] {
+                        let live = binary(unit, vol, option, ko, asset);
+                        let hit = binary(unit, vol, option, ki, asset);
+                        assert_close(live, base, 1e-11, "surviving binary scaling");
+                        assert_close(live + hit, euro, 1e-11, "binary parity");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn immediate_binary_rebate_near_a_wall_integrates_the_first_passage_density() {
+    // At zero log drift, evaluate the discounted hitting density on
+    // y = |ln(H/S)| / (vol sqrt(t)) by independent 75-digit quadrature.
+    for (h, kind, expected) in [
+        (100.0000001, BarrierType::UpIn, 0.999_999_996_171_226_7),
+        (99.9999999, BarrierType::DownIn, 0.999_999_996_171_226_7),
+        (100.00005, BarrierType::UpIn, 0.999_998_085_613_491_6),
+    ] {
+        let value = AnalyticBinaryBarrierEngine
+            .price_scalar(&SingleBarrierBinarySpec {
+                option_type: OptionType::Call,
+                barrier_type: kind,
+                payoff_type: BinaryBarrierPayoff::CashOrNothing { cash: 1. },
+                settlement: BinaryBarrierSettlement::AtHit,
+                spot: 100.,
+                strike: 100.,
+                barrier: h,
+                rate: -0.04,
+                div_yield: -0.06,
+                vol: 0.2,
+                expiry: 1.,
+            })
+            .unwrap();
+        assert_close(value, expected, 1e-13, "near-wall rebate");
+    }
+}
+
+#[test]
+fn checked_dated_options_reject_nonfinite_settlements_and_restore_the_tape() {
+    use ql_ad::TapeVar;
+    TapeScope::start_recording();
+    let t0 = Date::from_ymd(2025, 1, 2).unwrap();
+    let t1 = t0.add_days(365);
+    let c = TapeVar::from_f64;
+    let r = TapeScope::with_active(|t| t.variable(-1.));
+    let m = flat_dated_market(t0, t1, r, c(0.), c(0.2));
+    let opt = DatedBarrierOption::new(
+        OptionType::Call,
+        BarrierType::DownOut,
+        c(100.),
+        c(80.),
+        c(f64::MAX),
+        t0,
+        t1,
+    )
+    .unwrap();
+    let look = DatedFixedLookbackOption::new(OptionType::Call, c(1.), t0, t1).unwrap();
+    let mark = TapeScope::with_active(|t| t.len());
+    assert!(opt.price(t0, c(100.), true, &m).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), mark);
+    assert!(look.price(t0, c(f64::MAX), None, &m).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), mark);
+    TapeScope::stop_recording();
+}
+
+#[test]
+fn dated_triggered_barriers_and_lookbacks_preserve_log_carry() {
+    let t0 = Date::from_ymd(2026, 1, 2).unwrap();
+    let expiry = t0.add_days(365);
+    let pay = expiry.add_days(10);
+    let s = 1e20;
+    let m = flat_dated_market(t0, expiry, 0., 0., 1e-160);
+    let width = m.variance.variance_increment(t0, expiry).unwrap().sqrt();
+    let value = DatedFloatingLookbackOption::new(OptionType::Call, expiry, expiry)
+        .unwrap()
+        .price(t0, 1e160, None, &m)
+        .unwrap();
+    assert_close(
+        value,
+        1e160 * width * (2. / std::f64::consts::PI).sqrt(),
+        1e-14,
+        "positive subnormal variance",
+    );
+    for (r, side) in [(1e-20, OptionType::Call), (-1e-16, OptionType::Put)] {
+        let m = flat_dated_market(t0, pay, r, 0., 0.);
+        let ki = DatedBarrierOption::new(side, BarrierType::DownIn, s, 0.8 * s, 0., expiry, pay)
+            .unwrap();
+        let double = DatedDoubleBarrierOption::new(
+            side,
+            DoubleBarrierType::KnockIn,
+            s,
+            0.8 * s,
+            1.2 * s,
+            0.,
+            expiry,
+            pay,
+        )
+        .unwrap();
+        let quote = QuantoFxQuote::DomesticPerForeign;
+        let qm = DatedQuantoBarrierMarket {
+            domestic_risk_free: m.risk_free.clone(),
+            foreign_risk_free: m.risk_free.clone(),
+            foreign_carry: m.carry.clone(),
+            equity_variance: m.variance.clone(),
+            fx_variance: m.variance.clone(),
+            equity_fx_correlation: 0.,
+            fx_quote: quote,
+        };
+        let quanto = DatedQuantoBarrierOption::new(
+            side,
+            BarrierType::DownIn,
+            s,
+            0.8 * s,
+            0.,
+            1.,
+            quote,
+            1.,
+            expiry,
+            pay,
+        )
+        .unwrap();
+        let fixed = DatedFixedLookbackOption::new(side, s, expiry, pay).unwrap();
+        let float = DatedFloatingLookbackOption::new(side, expiry, pay).unwrap();
+        let locked = float.with_monitoring_window(None, Some(t0)).unwrap();
+        let expected = s * r.exp_m1().abs() * (-r * 375. / 365.).exp();
+        for value in [
+            ki.price(t0, s, true, &m).unwrap(),
+            double.price(t0, s, true, &m).unwrap(),
+            quanto.price(t0, s, true, &qm).unwrap(),
+            fixed.price(t0, s, None, &m).unwrap(),
+            float.price(t0, s, None, &m).unwrap(),
+            locked.price(t0, s, None, &m).unwrap(),
+        ] {
+            assert_close(value / expected, 1., 1e-14, "small deterministic payoff");
+        }
+    }
+}
+
+#[test]
+fn double_barrier_resolves_nearly_deterministic_hits_without_squaring_the_drift() {
+    let engine = AnalyticDoubleBarrierBinaryEngine::default();
+    let c = Dual2::<1>::from_value;
+    for vol in [1e-10, 1e-100, 1e-165, 1e-300] {
+        for rate in [0.04, 0.3] {
+            let value = |settlement| {
+                engine
+                    .price_scalar(&DoubleBarrierBinarySpec {
+                        spot: c(100.),
+                        barrier_lo: c(80.),
+                        barrier_hi: c(125.),
+                        rate: c(rate),
+                        div_yield: c(0.),
+                        vol: Dual2::variable(vol, 0),
+                        expiry: c(1.),
+                        settlement,
+                        payoff_type: BinaryBarrierPayoff::CashOrNothing { cash: c(1.) },
+                    })
+                    .unwrap()
+            };
+            let hit = rate > 0.2;
+            let at_expiry = (-rate).exp();
+            use DoubleBarrierBinarySettlement::*;
+            assert_close(
+                value(KnockOutAtExpiry).val,
+                if hit { 0. } else { at_expiry },
+                1e-15,
+                "no touch",
+            );
+            assert_close(
+                value(KnockInAtExpiry).val,
+                if hit { at_expiry } else { 0. },
+                1e-15,
+                "deferred hit",
+            );
+            // With q=0 a certain upper first passage has cash price S/H,
+            // independently of volatility, by the discounted stock martingale.
+            let immediate = value(OneTouchAtHit);
+            assert!(
+                immediate.d1[0].abs() < 1e-14 && immediate.d2[0][0].abs() < 1e-13,
+                "{immediate:?}"
+            );
+            assert_close(
+                immediate.val,
+                if hit { 0.8 } else { 0. },
+                1e-15,
+                "immediate hit",
+            );
+        }
+    }
+}
+
+#[test]
+fn double_barrier_binary_uses_a_stable_series_when_carry_dominates() {
+    let binary = AnalyticDoubleBarrierBinaryEngine::default();
+    for (r, expected_cash, expected_asset) in [
+        (0.03, 0.970_445_533_548_508_3, 100.),
+        (0.18, 0.486_990_308_028_513_73, 57.912_800_500_493_36),
+    ] {
+        let base = DoubleBarrierBinarySpec {
+            spot: 100.,
+            barrier_lo: 85.,
+            barrier_hi: 120.,
+            rate: r,
+            div_yield: 0.,
+            vol: 0.01,
+            expiry: 1.,
+            settlement: DoubleBarrierBinarySettlement::KnockOutAtExpiry,
+            payoff_type: BinaryBarrierPayoff::CashOrNothing { cash: 1. },
+        };
+        // Integrate the double Brownian-bridge survival probability over
+        // the terminal normal (Shevchenko 2014, Eq. 7).
+        for (payoff_type, expected, total) in [
+            (base.payoff_type, expected_cash, (-r).exp()),
+            (BinaryBarrierPayoff::AssetOrNothing, expected_asset, 100.),
+        ] {
+            let ko = binary
+                .price_scalar(&DoubleBarrierBinarySpec {
+                    payoff_type,
+                    ..base
+                })
+                .unwrap();
+            let ki = binary
+                .price_scalar(&DoubleBarrierBinarySpec {
+                    payoff_type,
+                    settlement: DoubleBarrierBinarySettlement::KnockInAtExpiry,
+                    ..base
+                })
+                .unwrap();
+            assert_close(ko, expected, 1e-11, "survival");
+            assert_close(ko + ki, total, 1e-12, "binary in + out");
+        }
+        let first = |settlement| {
+            binary
+                .price_scalar(&DoubleBarrierBinarySpec { settlement, ..base })
+                .unwrap()
+        };
+        let lower = first(DoubleBarrierBinarySettlement::KikoAtHit);
+        let upper = first(DoubleBarrierBinarySettlement::KokiAtHit);
+        let touch = first(DoubleBarrierBinarySettlement::OneTouchAtHit);
+        assert_close(touch, lower + upper, 1e-14, "first exit partitions");
+        // Even at zero drift the lower level is >16 standard deviations
+        // away. The upper one-touch is an independent single-wall reference.
+        let one = AnalyticBinaryBarrierEngine
+            .price_scalar(&SingleBarrierBinarySpec {
+                option_type: OptionType::Call,
+                barrier_type: BarrierType::UpIn,
+                settlement: BinaryBarrierSettlement::AtHit,
+                payoff_type: base.payoff_type,
+                spot: 100.,
+                strike: 100.,
+                barrier: 120.,
+                rate: r,
+                div_yield: 0.,
+                vol: 0.01,
+                expiry: 1.,
+            })
+            .unwrap();
+        assert_close(touch, one, 1e-12, "wide-corridor first hit");
+    }
+}
+
+#[test]
+fn double_barrier_vanilla_payoffs_respect_scale_and_corridor_limits() {
+    for (lo, hi, vol, call, put) in [
+        (
+            80.,
+            120.,
+            0.2,
+            1.046_578_536_055_664_3,
+            1.783_124_857_579_225_8,
+        ),
+        (97., 102., 0.2, 0., 0.),
+        (
+            98.,
+            102.,
+            0.02,
+            0.131_228_556_786_377_96,
+            0.138_358_761_439_996_84,
+        ),
+    ] {
+        for (option_type, expected) in [(OptionType::Call, call), (OptionType::Put, put)] {
+            for unit in [1., 1e200, 1e-200] {
+                let value = |barrier_type| {
+                    price_double_barrier_option(&DoubleBarrierOptionSpec {
+                        option_type,
+                        barrier_type,
+                        spot: 100. * unit,
+                        strike: 100. * unit,
+                        barrier_lo: lo * unit,
+                        barrier_hi: hi * unit,
+                        rate: 0.,
+                        div_yield: 0.,
+                        vol,
+                        expiry: 1.,
+                        series_terms: 5,
+                    }) / unit
+                };
+                let ko = value(DoubleBarrierType::KnockOut);
+                let ki = value(DoubleBarrierType::KnockIn);
+                assert!(ko >= 0. && ki >= 0.);
+                assert_close(ko, expected, 2e-11, "conditional bridge integral");
+                assert_close(
+                    ki + ko,
+                    black_scholes_price(100., 100., vol, 1., 0., 0., option_type.is_call()),
+                    1e-12,
+                    "vanilla parity",
+                );
+            }
+        }
+    }
+    let tiny = price_double_barrier_option(&DoubleBarrierOptionSpec {
+        option_type: OptionType::Call,
+        barrier_type: DoubleBarrierType::KnockOut,
+        spot: 100.,
+        strike: 100.,
+        barrier_lo: 80.,
+        barrier_hi: 120.,
+        rate: 0.,
+        div_yield: 0.,
+        vol: 1e-18,
+        expiry: 1.,
+        series_terms: 5,
+    });
+    assert_close(
+        tiny / 1e-18,
+        100. / std::f64::consts::TAU.sqrt(),
+        1e-12,
+        "no-hit small vol limit",
+    );
+}
+
+#[test]
+fn first_passage_binary_is_linear_in_cash_and_consistent_across_corridor_widths() {
+    use DoubleBarrierBinarySettlement::*;
+    // Independent image sums for lower and upper exits, respectively.
+    for (lo, hi, r, q, v, kiko, koki) in [
+        (
+            80.,
+            125.,
+            0.05,
+            0.02,
+            0.20,
+            2.423_767_901_357_668_3,
+            2.709_854_894_558_875,
+        ),
+        (
+            98.,
+            102.,
+            0.03,
+            0.,
+            0.02,
+            0.391_405_090_658_474_2,
+            8.014_008_705_797_277,
+        ),
+        // Symmetric driftless log process in a narrow corridor. The
+        // probability left inside after one year is below 1e-50.
+        (
+            100. * (-0.02_f64).exp(),
+            100. * (0.02_f64).exp(),
+            0.,
+            -0.02,
+            0.2,
+            5.,
+            5.,
+        ),
+    ] {
+        for unit in [1., 1e200, 1e-200] {
+            for (settlement, expected) in [
+                (KikoAtHit, kiko),
+                (KokiAtHit, koki),
+                (OneTouchAtHit, kiko + koki),
+            ] {
+                let v = AnalyticDoubleBarrierBinaryEngine::default()
+                    .price_scalar(&DoubleBarrierBinarySpec {
+                        spot: 100. * unit,
+                        barrier_lo: lo * unit,
+                        barrier_hi: hi * unit,
+                        rate: r,
+                        div_yield: q,
+                        vol: v,
+                        expiry: 1.,
+                        payoff_type: BinaryBarrierPayoff::CashOrNothing { cash: 10. * unit },
+                        settlement,
+                    })
+                    .unwrap();
+                assert_close(v / unit, expected, 2e-12, "cash homogeneity");
+            }
+        }
+    }
+}
+mod boundary_resolution {
+    use super::*;
+    use ql_exotics::{BarrierOptionSpec, price_barrier_option};
+
+    fn thin_strip<T: Real>(
+        spot: T,
+        strike: f64,
+        v: f64,
+        option_type: OptionType,
+    ) -> DoubleBarrierOptionSpec<T> {
+        let c = T::from_f64;
+        DoubleBarrierOptionSpec {
+            option_type,
+            barrier_type: DoubleBarrierType::KnockOut,
+            spot,
+            strike: c(strike),
+            barrier_lo: c(80.),
+            barrier_hi: c(120.),
+            rate: c(0.04),
+            div_yield: c(0.01),
+            vol: c(v),
+            expiry: c(0.5),
+            series_terms: 64,
+        }
+    }
+
+    #[test]
+    fn one_ulp_terminal_strip_retains_its_price_and_barrier_delta() {
+        // Integrate the discounted Dirichlet sine series in 110-digit arithmetic.
+        for (kind, s, v, price, prob) in [
+            (
+                OptionType::Call,
+                120_f64.next_down(),
+                0.22,
+                8.169_827_662_771_43e-61,
+                5.435_899_271_813_694e-16,
+            ),
+            (
+                OptionType::Call,
+                120_f64.next_down(),
+                0.9,
+                5.742_570_947_897_715e-66,
+                6.331_708_703_117_33e-21,
+            ),
+            (
+                OptionType::Put,
+                80_f64.next_up(),
+                0.08,
+                5.577_044_583_171_273e-59,
+                3.253_595_705_752_658e-15,
+            ),
+            (
+                OptionType::Put,
+                80_f64.next_up(),
+                0.38,
+                4.424_851_405_326_381e-61,
+                1.848_668_001_898_096e-16,
+            ),
+        ] {
+            let d =
+                price_double_barrier_option(&thin_strip(Dual2::<1>::variable(s, 0), s, v, kind));
+            assert!((d.val / price - 1.).abs() < 1e-12, "{d:?}");
+            let wall = if kind.is_call() { 120. } else { 80. };
+            assert!((d.d1[0] * (s - wall) / price - 1.).abs() < 1e-12);
+            let b = AnalyticDoubleBarrierBinaryEngine::default()
+                .price_scalar(&DoubleBarrierBinarySpec {
+                    spot: s,
+                    barrier_lo: 80.,
+                    barrier_hi: 120.,
+                    rate: 0.04,
+                    div_yield: 0.01,
+                    vol: v,
+                    expiry: 0.5,
+                    payoff_type: BinaryBarrierPayoff::CashOrNothing { cash: 1. },
+                    settlement: DoubleBarrierBinarySettlement::KnockOutAtExpiry,
+                })
+                .unwrap();
+            assert!((b / prob - 1.).abs() < 1e-12, "{b} vs {prob}");
+            let _guard = TapeScope::guard_with_capacity(8192);
+            let input = TapeScope::with_active(|t| t.input(s));
+            let out = price_double_barrier_option(&thin_strip(input, s, v, kind));
+            let delta = TapeScope::gradient_from(out).gradient(input);
+            assert!((delta / d.d1[0] - 1.).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn forward_on_a_rounded_wall_retains_the_log_distance() {
+        // Binary64 ln(2) is about 2.319e-17 below the true log distance.
+        let rate = std::f64::consts::LN_2;
+        for (vol, call, hit) in [
+            (1e-17, 0.004_949_018_754_666_384, 0.005_098_124_533_359_697),
+            (1e-100, 0.005, 0.),
+        ] {
+            let b = DoubleBarrierBinarySpec {
+                payoff_type: BinaryBarrierPayoff::CashOrNothing { cash: 1. },
+                settlement: DoubleBarrierBinarySettlement::OneTouchAtHit,
+                spot: 1.,
+                barrier_lo: 0.5,
+                barrier_hi: 2.,
+                rate,
+                div_yield: 0.,
+                vol,
+                expiry: 1.,
+            };
+            let db = AnalyticDoubleBarrierBinaryEngine::default();
+            let x = db.price_scalar(&b).unwrap();
+            assert!((x - hit).abs() < 2e-15, "{x} vs {hit}");
+            let y = db
+                .price_scalar(&DoubleBarrierBinarySpec {
+                    settlement: DoubleBarrierBinarySettlement::KnockInAtExpiry,
+                    ..b
+                })
+                .unwrap();
+            assert!((y - hit).abs() < 2e-15);
+            for (strike, settlement) in [
+                (0., BinaryBarrierSettlement::AtHit),
+                (0., BinaryBarrierSettlement::AtExpiry),
+                (1.99, BinaryBarrierSettlement::AtExpiry),
+            ] {
+                let x = AnalyticBinaryBarrierEngine
+                    .price_scalar(&SingleBarrierBinarySpec {
+                        option_type: OptionType::Call,
+                        barrier_type: BarrierType::UpIn,
+                        payoff_type: b.payoff_type,
+                        settlement,
+                        spot: 1.,
+                        strike,
+                        barrier: 2.,
+                        rate,
+                        div_yield: 0.,
+                        vol,
+                        expiry: 1.,
+                    })
+                    .unwrap();
+                assert!((x - hit).abs() < 2e-15);
+            }
+            let x = price_double_barrier_option(&DoubleBarrierOptionSpec {
+                option_type: OptionType::Call,
+                barrier_type: DoubleBarrierType::KnockOut,
+                spot: 1.,
+                strike: 1.99,
+                barrier_lo: 0.5,
+                barrier_hi: 2.,
+                rate,
+                div_yield: 0.,
+                vol,
+                expiry: 1.,
+                series_terms: 32,
+            });
+            assert!((x - call).abs() < 2e-15, "{x} vs {call}");
+            let y = price_barrier_option(&BarrierOptionSpec {
+                option_type: OptionType::Call,
+                barrier_type: BarrierType::UpOut,
+                spot: 1.,
+                strike: 1.99,
+                barrier: 2.,
+                rebate: 0.,
+                rate,
+                div_yield: 0.,
+                vol,
+                expiry: 1.,
+                monitoring: MonitoringFrequency::Continuous,
+            });
+            assert!((y - call).abs() < 2e-15, "{y} vs {call}");
+        }
+    }
+}
+#[test]
+fn suo_wang_image_intervals_keep_their_scale_and_terminal_extents() {
+    let engine = SuoWangDoubleBarrierEngine::new(32);
+    // Integrate the conditional bridge survival (Doob's wedge series)
+    // over the terminal price restricted to each paying interval.
+    for (delta1, delta2, call, put) in [
+        (0., 0., 0.208_492_684_663_948_37, 0.215_051_265_240_563_7),
+        (-0.01, 0.015, 0.310_368_688_751_29, 0.286_957_281_859_159_9),
+    ] {
+        for unit in [1., 1e200, 1e-200] {
+            for (option_type, expected) in [(OptionType::Call, call), (OptionType::Put, put)] {
+                let s = SuoWangDoubleBarrierSpec {
+                    option_type,
+                    barrier_type: DoubleBarrierType::KnockOut,
+                    spot: 100. * unit,
+                    strike: 98. * unit,
+                    barrier_lo: 85. * unit,
+                    barrier_hi: 112. * unit,
+                    delta1,
+                    delta2,
+                    rebate: 0.,
+                    rate: 0.04,
+                    div_yield: 0.,
+                    vol: 0.2,
+                    expiry: 1.,
+                };
+                let x = engine.evaluate(&s).unwrap();
+                assert!((x.barrier_out / unit - expected).abs() < 2e-12);
+                assert!(((x.barrier_out + x.barrier_in - x.vanilla) / unit).abs() < 2e-12);
+                let strike = if option_type.is_call() { 120. } else { 80. } * unit;
+                assert_eq!(
+                    engine
+                        .price(&SuoWangDoubleBarrierSpec { strike, ..s })
+                        .unwrap(),
+                    0.
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn adjacent_fractional_lookback_multipliers_preserve_the_strike_shift() {
+    let d0 = Date::from_ymd(2025, 5, 15).unwrap();
+    let d = d0.add_days(365);
+    let market = flat_dated_market(d0, d, 0., 0., 1e-20);
+    for (side, lambda) in [
+        (OptionType::Call, 1_f64.next_up()),
+        (OptionType::Put, 1_f64.next_down()),
+    ] {
+        let vanilla = DatedFloatingLookbackOption::new(side, d, d).unwrap();
+        let base = vanilla.price(d0, 1., None, &market).unwrap();
+        assert!((base / 1e-20 - (2. / std::f64::consts::PI).sqrt()).abs() < 2e-14);
+        let option = vanilla.with_lambda(lambda).unwrap();
+        assert_eq!(option.price(d0, 1., None, &market).unwrap(), 0.);
+        let discrete = option.with_monitoring(MonitoringFrequency::Discrete { observations: 52 });
+        assert!(discrete.price(d0, 1., None, &market).is_err());
     }
 }

@@ -7,19 +7,20 @@ use ql_curves::{
     DiscountCurve, GlobalBootstrapOptions, MultiCurveHelper, MultiCurveJet2Evaluator,
     YieldTermStructure,
 };
+use ql_math::scaled_math::{frexp, log_ratio, scalbn};
 use ql_time::Date;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use thiserror::Error;
 
 use crate::{
-    CreditZeroPillarKind, CustomMultiCurveHelperBuilder, CustomParRateEvaluator,
+    BookMarks, CreditZeroPillarKind, CustomMultiCurveHelperBuilder, CustomParRateEvaluator,
     CustomParStressDescriptor, MultiCurveGroupSpec, MultiCurveInstrument, MultiCurveMarketSnapshot,
     MultiCurvePortfolioDag, MultiCurvePortfolioError, MultiCurveTrade, ParCdsInstrument,
     ParCurveInstrument, ParJacobianRegularization, ParSensitivityError, PnlExplainEngine,
     PnlExplainError, RiskFactorLayout, ZeroToParConverter, apply_hazard_shifts_to_credit_curve,
-    apply_zero_shifts_to_curves, canonical_f64_bits, custom_builder_par_metadata,
-    snapshot_factor_vector, sort_and_measure_tail,
+    apply_zero_shifts_to_curves, build_custom_helper, canonical_f64_bits,
+    custom_builder_par_metadata, snapshot_factor_vector, sort_and_measure_tail,
 };
 
 /// Errors produced by [`HistoricalScenarioGenerator`] and [`ParStressScenarioConverter`].
@@ -220,11 +221,13 @@ pub fn try_historical_return<T: Real>(
         }
         let r = match kind {
             ScenarioReturnKind::Absolute => v_end - v_start,
-            ScenarioReturnKind::Relative => v_end / v_start - T::one(),
-            ScenarioReturnKind::Log if !(v_end.val() / v_start.val()).is_normal() => {
-                v_end.ln() - v_start.ln()
+            ScenarioReturnKind::Relative
+                if (v_end.val() - v_start.val()).abs() <= 0.5 * v_start.val() =>
+            {
+                (v_end - v_start) / v_start
             }
-            ScenarioReturnKind::Log => (v_end / v_start).ln(),
+            ScenarioReturnKind::Relative => v_end / v_start - T::one(),
+            ScenarioReturnKind::Log => log_ratio(v_end, v_start),
         };
         r.all_lanes_finite()
             .then_some(r)
@@ -251,20 +254,30 @@ pub fn try_apply_historical_return<T: Real>(
         if kind != ScenarioReturnKind::Absolute {
             req_pos(base.val(), kind, "base quote")?;
         }
-        let s = raw_return * vol_scale;
         let out = match kind {
-            ScenarioReturnKind::Absolute => base + s,
+            ScenarioReturnKind::Absolute => raw_return.mul_add(vol_scale, base),
             ScenarioReturnKind::Relative => {
-                let mult = T::one() + s;
-                req_pos(mult.val(), kind, "scaled relative multiplier")?;
-                base * mult
+                req_pos(
+                    raw_return.val().mul_add(vol_scale.val(), 1.),
+                    kind,
+                    "scaled relative multiplier",
+                )?;
+                let one = ScaledJetCoeff::from_f64(1.);
+                T::sum_products(&[
+                    (one, [base, T::one(), T::one()]),
+                    (one, [base, raw_return, vol_scale]),
+                ])
             }
-            ScenarioReturnKind::Log
-                if !(f64::MIN_POSITIVE.ln()..=f64::MAX.ln()).contains(&s.val()) =>
-            {
-                (base.ln() + s).exp()
+            ScenarioReturnKind::Log => {
+                let s = raw_return * vol_scale;
+                if s.val().abs() < 0.5 {
+                    base.mul_add(s.exp_m1(), base)
+                } else if (f64::MIN_POSITIVE.ln()..=f64::MAX.ln()).contains(&s.val()) {
+                    base * s.exp()
+                } else {
+                    (base.ln() + s).exp()
+                }
             }
-            ScenarioReturnKind::Log => base * s.exp(),
         };
         if !out.all_lanes_finite() {
             return Err(inv("non-finite generated quote"));
@@ -274,53 +287,6 @@ pub fn try_apply_historical_return<T: Real>(
         }
         Ok(out)
     })
-}
-
-#[inline]
-fn pow2_f64(e: i32) -> f64 {
-    debug_assert!((-1022..=1023).contains(&e));
-    f64::from_bits(((e + 1023) as u64) << 52)
-}
-
-#[inline]
-fn ldexp_f64(mut x: f64, mut exp: i32) -> f64 {
-    if x == 0.0 || !x.is_finite() || exp == 0 {
-        return x;
-    }
-    if exp > 2100 {
-        return x * f64::INFINITY;
-    }
-    if exp < -2100 {
-        return 0.0;
-    }
-    while exp > 960 {
-        x *= pow2_f64(960);
-        exp -= 960;
-        if !x.is_finite() {
-            return x;
-        }
-    }
-    while exp < -960 {
-        x *= pow2_f64(-960);
-        exp += 960;
-        if x == 0.0 {
-            return 0.0;
-        }
-    }
-    x * pow2_f64(exp)
-}
-
-/// Binary exponent `e` such that `|x| * 2^{-e} in [0.5, 1.0)` for finite nonzero `x`.
-#[inline]
-fn frexp_exp2(mut x: f64) -> i32 {
-    x = x.abs();
-    let mut offset = 0i32;
-    if x < f64::MIN_POSITIVE {
-        x *= pow2_f64(54);
-        offset = -54;
-    }
-    let biased = ((x.to_bits() >> 52) & 0x7ff) as i32;
-    biased - 1022 + offset
 }
 
 /// Volatility node with independent primal and derivative binary exponents:
@@ -347,8 +313,7 @@ fn rms_exp<T: Real>(xs: &[T], raw_max: f64) -> (ExpVol<T>, Option<(usize, f64, f
             None,
         );
     }
-    let e_max = frexp_exp2(raw_max);
-    let s_max = ldexp_f64(raw_max, -e_max);
+    let (s_max, e_max) = frexp(raw_max);
     let k_f = k as f64;
     let mut sum_w2 = 0.0_f64;
     let mut nz_count = 0usize;
@@ -365,8 +330,7 @@ fn rms_exp<T: Real>(xs: &[T], raw_max: f64) -> (ExpVol<T>, Option<(usize, f64, f
     let norm_w = sum_w2.sqrt();
     let inv_sqrt_k = 1.0 / k_f.sqrt();
     let r_raw = s_max * norm_w * inv_sqrt_k;
-    let ex_r = frexp_exp2(r_raw);
-    let m_0 = ldexp_f64(r_raw, -ex_r);
+    let (m_0, ex_r) = frexp(r_raw);
     let e_p0 = e_max + ex_r;
 
     if nz_count == 1 {
@@ -401,8 +365,8 @@ fn rms_exp<T: Real>(xs: &[T], raw_max: f64) -> (ExpVol<T>, Option<(usize, f64, f
     }
 
     let unit_dir = |v: f64| -> f64 {
-        let ev = frexp_exp2(v);
-        ldexp_f64((ldexp_f64(v, -ev) / s_max) / norm_w, ev - e_max)
+        let (mv, ev) = frexp(v);
+        scalbn((mv / s_max) / norm_w, ev - e_max)
     };
 
     let mut out = T::from_f64(m_0);
@@ -480,8 +444,7 @@ fn ewma_step_exp<T: Real>(
 
     if rv == 0.0 {
         let m_raw = m_t * sqrt_lam;
-        let ex = frexp_exp2(m_raw);
-        let m_next = ldexp_f64(m_raw, -ex);
+        let (m_next, ex) = frexp(m_raw);
         let e_p_next = vol_t.e_p + ex;
         if !a_active && (!T::needs_second_order() || !b_active) {
             return ExpVol {
@@ -491,7 +454,7 @@ fn ewma_step_exp<T: Real>(
             };
         }
         if !T::needs_second_order() || !b_active {
-            let w_a = ldexp_f64(sqrt_lam, -ex);
+            let w_a = scalbn(sqrt_lam, -ex);
             return ExpVol {
                 val: (vol_t.val - m_t) * w_a + m_next,
                 e_p: e_p_next,
@@ -520,17 +483,15 @@ fn ewma_step_exp<T: Real>(
     }
 
     let a_p = m_t * sqrt_lam;
-    let er = frexp_exp2(rv);
-    let m_r = ldexp_f64(rv, -er);
+    let (m_r, er) = frexp(rv);
     let b_p = m_r * sqrt_one_m;
-    let ea_tot = vol_t.e_p + frexp_exp2(a_p);
-    let eb_tot = er + frexp_exp2(b_p);
+    let ea_tot = vol_t.e_p + frexp(a_p).1;
+    let eb_tot = er + frexp(b_p).1;
     let e_hi = ea_tot.max(eb_tot);
-    let a_rel = ldexp_f64(a_p, vol_t.e_p - e_hi);
-    let b_rel = ldexp_f64(b_p, er - e_hi);
+    let a_rel = scalbn(a_p, vol_t.e_p - e_hi);
+    let b_rel = scalbn(b_p, er - e_hi);
     let r0 = (a_rel * a_rel + b_rel * b_rel).sqrt();
-    let ex_r = frexp_exp2(r0);
-    let m_next = ldexp_f64(r0, -ex_r);
+    let (m_next, ex_r) = frexp(r0);
     let e_p_next = e_hi + ex_r;
 
     if !a_active && !b_active {
@@ -551,8 +512,8 @@ fn ewma_step_exp<T: Real>(
         let e_ca = vol_t.e_d + e_ga;
         let c_b_mant = gb_mant * sqrt_one_m;
         let e_cb = e_gb;
-        let a_eff = (a_active && c_a_mant != 0.0).then(|| e_ca + frexp_exp2(c_a_mant));
-        let b_eff = (b_active && c_b_mant != 0.0).then(|| e_cb + frexp_exp2(c_b_mant));
+        let a_eff = (a_active && c_a_mant != 0.0).then(|| e_ca + frexp(c_a_mant).1);
+        let b_eff = (b_active && c_b_mant != 0.0).then(|| e_cb + frexp(c_b_mant).1);
         let Some(e_d_next) = (match (a_eff, b_eff) {
             (Some(ea), Some(eb)) => Some(ea.max(eb)),
             (Some(ea), None) => Some(ea),
@@ -567,13 +528,13 @@ fn ewma_step_exp<T: Real>(
         };
         let mut out = T::from_f64(m_next);
         if a_eff.is_some() {
-            let w_a = ldexp_f64(c_a_mant, e_ca - e_d_next);
+            let w_a = scalbn(c_a_mant, e_ca - e_d_next);
             if w_a != 0.0 {
                 out += (vol_t.val - m_t) * w_a;
             }
         }
         if b_eff.is_some() {
-            let w_b = ldexp_f64(c_b_mant, e_cb - e_d_next);
+            let w_b = scalbn(c_b_mant, e_cb - e_d_next);
             if w_b != 0.0 {
                 out += (r_t - rv) * w_b;
             }
@@ -627,7 +588,7 @@ fn scale_safe_mul_ratio_exp<T: Real>(
     let c_m = cur.val.val();
     let v_m = vol.val.val();
     let de_cv = cur.e_p - vol.e_p;
-    let q_c = ldexp_f64(c_m / v_m, de_cv);
+    let q_c = scalbn(c_m / v_m, de_cv);
     let r_active = r.has_nonzero_derivative_lanes();
     let cur_active = cur.val.has_nonzero_derivative_lanes();
     let v_active = vol.val.has_nonzero_derivative_lanes();
@@ -665,9 +626,8 @@ fn scale_safe_mul_ratio_exp<T: Real>(
         return Ok(T::lift_jet2(&[r, cur.val, vol.val], 0.0, &term));
     }
 
-    let er = frexp_exp2(r_0);
-    let r_m = ldexp_f64(r_0, -er);
-    let f_0 = ldexp_f64((r_m / v_m) * c_m, er + de_cv);
+    let (r_m, er) = frexp(r_0);
+    let f_0 = scalbn((r_m / v_m) * c_m, er + de_cv);
     if !f_0.is_finite() {
         return Err(inv("non-finite EWMA return"));
     }
@@ -676,8 +636,8 @@ fn scale_safe_mul_ratio_exp<T: Real>(
     }
 
     if !T::needs_second_order() {
-        let w_c = ldexp_f64(r_m / v_m, er - vol.e_p + cur.e_d);
-        let w_v = ldexp_f64(
+        let w_c = scalbn(r_m / v_m, er - vol.e_p + cur.e_d);
+        let w_v = scalbn(
             (r_m * c_m) / (v_m * v_m),
             er + cur.e_p - 2 * vol.e_p + vol.e_d,
         );
@@ -794,11 +754,10 @@ fn ewma_vol_path(rets: &[f64], lambda: f64) -> (f64, Vec<f64>) {
         return (0.0, vec![0.0; rets.len() + 1]);
     }
     let (vols, _) = ewma_vol_path_with_meta(rets, lambda);
-    let e_s = frexp_exp2(scale);
-    let s_norm = ldexp_f64(scale, -e_s);
+    let (s_norm, e_s) = frexp(scale);
     let combined = vols
         .into_iter()
-        .map(|v| ldexp_f64(v.val / s_norm, v.e_p - e_s))
+        .map(|v| scalbn(v.val / s_norm, v.e_p - e_s))
         .collect();
     (scale, combined)
 }
@@ -822,7 +781,7 @@ pub fn try_ewma_vol_scaled_returns<T: Real>(
         }
         let (vols, single_spike) = ewma_vol_path_with_meta(step_returns, lambda);
         let cur = vols[m];
-        let cur_val = ldexp_f64(cur.val.val(), cur.e_p);
+        let cur_val = scalbn(cur.val.val(), cur.e_p);
         if cur.val.val() <= 0.0 || cur_val <= 0.0 {
             return Ok((vec![T::zero(); m], T::zero()));
         }
@@ -831,7 +790,7 @@ pub fn try_ewma_vol_scaled_returns<T: Real>(
         }
         let scaled_cur = if cur.val.has_nonzero_derivative_lanes() {
             if !T::needs_second_order() {
-                let w_cur = ldexp_f64(1.0, cur.e_d);
+                let w_cur = scalbn(1.0, cur.e_d);
                 if !w_cur.is_finite() {
                     return Err(inv("non-finite EWMA return"));
                 }
@@ -958,7 +917,7 @@ fn taylor_diagnostics(
     // Binary units keep cash squares and covariance products in range without
     // changing the order or rounding of ordinary sums.
     let [sx, sy, se] = [full_max, taylor_max, max_abs_error]
-        .map(|max| pow2_f64(frexp_exp2(max).clamp(-1022, 1023)));
+        .map(|max| scalbn(1., frexp(max).1.clamp(-1022, 1023)));
     let (mut mx, mut my, mut full_sq, mut err_abs, mut err_sq) = (0., 0., 0., 0., 0.);
     for row in rows {
         let x = row.full_reval_pnl / sx;
@@ -1022,6 +981,8 @@ pub struct HistoricalScenarioGenerator {
 }
 
 impl HistoricalScenarioGenerator {
+    /// Each observation supplies levels on the base market's ordered quote grid.
+    /// Observation dates may differ. The grid and LGM reversions remain fixed.
     pub fn try_new(
         base: MultiCurveMarketSnapshot,
         dated: &[DatedMarketSnapshot],
@@ -1077,6 +1038,17 @@ impl HistoricalScenarioGenerator {
             }
             let q = snapshot_factor_vector(&e.snapshot);
             check_vec(&q, "historical quote")?;
+            e.snapshot.validate()?;
+            if !base.same_quote_definitions(&e.snapshot) {
+                return Err(inv(format!(
+                    "snapshot {i} curve instruments do not match the base market"
+                )));
+            }
+            if base.ir_lgm_reversions != e.snapshot.ir_lgm_reversions {
+                return Err(inv(format!(
+                    "snapshot {i} changes LGM reversions outside the risk factors"
+                )));
+            }
             dates.push(e.date);
             hist_factors.push(q);
         }
@@ -1197,6 +1169,7 @@ impl HistoricalScenarioGenerator {
         }
         let mut generated = self.generate_scenarios()?;
         let base = dag.evaluate_with_quote_hessian(trades, &self.base)?;
+        let base_marks = BookMarks::from_cache(dag, trades, base.total_npv)?;
         let taylor_pts = {
             let shifts: Vec<_> = generated
                 .iter_mut()
@@ -1206,8 +1179,9 @@ impl HistoricalScenarioGenerator {
         };
         let mut rows = Vec::with_capacity(generated.len());
         for (s, tp) in generated.into_iter().zip(taylor_pts) {
-            let scenario_npv = dag.evaluate_portfolio(trades, &s.snapshot)?.total_npv;
-            let full_reval_pnl = scenario_npv - base.total_npv;
+            let marks = BookMarks::evaluate(dag, trades, &s.snapshot)?;
+            let scenario_npv = marks.total;
+            let full_reval_pnl = marks.pnl_from(&base_marks);
             let err = full_reval_pnl - tp.total_taylor_pnl;
             if !err.is_finite() {
                 return Err(inv("non-finite historical P&L error"));
@@ -1386,7 +1360,7 @@ impl HelperParRateEvaluator {
                 .max(64.0 * f64::EPSILON * qv.abs())
         };
         for _ in 0..32 {
-            let helper = (self.builder)(q)?;
+            let helper = build_custom_helper(&self.builder, q)?;
             let f = helper.residual_curves(curves);
             if !f.is_finite() {
                 return Err("custom IR helper returned non-finite residual".into());
@@ -1408,7 +1382,7 @@ impl HelperParRateEvaluator {
             let mut accepted = None;
             for _ in 0..20 {
                 let q_cand = q + alpha * step;
-                if let Ok(h_cand) = (self.builder)(q_cand) {
+                if let Ok(h_cand) = build_custom_helper(&self.builder, q_cand) {
                     let f_cand = h_cand.residual_curves(curves);
                     if f_cand.is_finite()
                         && (f_cand.abs() <= res_tol
@@ -1431,7 +1405,7 @@ impl HelperParRateEvaluator {
                 return Ok(q);
             }
         }
-        let helper = (self.builder)(q)?;
+        let helper = build_custom_helper(&self.builder, q)?;
         let f = helper.residual_curves(curves);
         if f.is_finite() {
             if f == 0.0 {
@@ -1464,7 +1438,7 @@ impl CustomParRateEvaluator for HelperParRateEvaluator {
             .map(|c| c.to_ad_curve(&c.discounts.iter().map(|d| d.val).collect::<Vec<_>>()))
             .collect();
         let q_star = self.solve_quote_f64(&primal)?;
-        let helper = (self.builder)(q_star)?;
+        let helper = build_custom_helper(&self.builder, q_star)?;
         let res_d1 = helper.residual_curves_dual(curves);
         if !res_d1.val.is_finite() || !res_d1.d[0].is_finite() {
             return Err("custom IR helper returned non-finite Dual residual".into());
@@ -1494,7 +1468,7 @@ impl CustomParRateEvaluator for HelperParRateEvaluator {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-        let helper = match (self.builder)(q_star) {
+        let helper = match build_custom_helper(&self.builder, q_star) {
             Ok(h) => h,
             Err(e) => return Some(Err(e)),
         };
@@ -1586,8 +1560,8 @@ fn map_ir_inst(
                 (desc.quote_scale, desc.quote_offset),
             ));
         }
-        let helper =
-            builder(base_quote).map_err(|e| inv(format!("custom IR helper build failed: {e}")))?;
+        let helper = build_custom_helper(builder, base_quote)
+            .map_err(|e| inv(format!("custom IR helper build failed: {e}")))?;
         let ci = helper.curve_index();
         let c = curves
             .get(ci)
@@ -1804,7 +1778,7 @@ pub fn try_par_curve_shock_vector<T: Real>(
                 (a.min(t), b.max(t))
             });
         let span = t_max - t_min;
-        let frac = |num: f64, den: f64| (num / den.max(1e-12)).clamp(0.0, 1.0);
+        let frac = |num: f64, den: f64| (num / den).clamp(0.0, 1.0);
         let mut out = Vec::with_capacity(mats.len());
         for (i, (&t, &b)) in mats.iter().zip(base_rates).enumerate() {
             let r = match shock {
@@ -1813,7 +1787,7 @@ pub fn try_par_curve_shock_vector<T: Real>(
                     short_shift: s0,
                     long_shift: s1,
                 } if s0.is_finite() && s1.is_finite() => {
-                    let u = if span <= 1e-12 {
+                    let u = if span == 0. {
                         0.5
                     } else {
                         frac(t - t_min, span)
@@ -1825,7 +1799,7 @@ pub fn try_par_curve_shock_vector<T: Real>(
                     belly_shift: b0,
                     belly_years: by,
                 } if w0.is_finite() && b0.is_finite() && by.is_finite() && *by > 0.0 => {
-                    let w = if span <= 1e-12 || (t - *by).abs() <= 1e-12 {
+                    let w = if span == 0. || t == *by {
                         1.0
                     } else if t < *by {
                         frac(t - t_min, *by - t_min)
@@ -1838,7 +1812,12 @@ pub fn try_par_curve_shock_vector<T: Real>(
                     magnitude: mag,
                     pivot_years: piv,
                 } if mag.is_finite() && piv.is_finite() && *piv > 0.0 => {
-                    mag * ((t - *piv) / (t_max - *piv).abs().max((*piv - t_min).abs()).max(1e-12))
+                    let radius = (t_max - *piv).abs().max((*piv - t_min).abs());
+                    if radius == 0. {
+                        0.
+                    } else {
+                        mag * ((t - *piv) / radius)
+                    }
                 }
                 ParCurveShock::Custom(v) if v.len() == mats.len() && v[i].is_finite() => v[i],
                 _ => return Err(inv("invalid par curve shock")),
@@ -1892,11 +1871,14 @@ pub enum ParSpotShock {
 
 impl ParSpotShock {
     pub fn apply(self, base: f64) -> Result<f64, ScenarioStressError> {
-        let (shift, s) = match self {
-            Self::Absolute(d) => (d, base + d),
-            Self::Relative(r) => (r, base * (1.0 + r)),
+        if !base.is_finite() || base <= 0. {
+            return Err(inv(format!("invalid base FX spot {base}")));
+        }
+        let s = match self {
+            Self::Absolute(d) => base + d,
+            Self::Relative(r) => base.mul_add(r, base),
         };
-        if !shift.is_finite() || !s.is_finite() || s <= 0.0 {
+        if !s.is_finite() || s <= 0.0 {
             return Err(inv(format!("invalid stressed FX spot {s}")));
         }
         Ok(s)
@@ -2025,6 +2007,8 @@ pub struct ParStressConversionReport {
 #[derive(Clone, Debug)]
 pub struct ParStressPnlReport {
     pub scenario_name: String,
+    /// Full revaluations use the same zero-curve representation for the
+    /// base and both stressed markets. Taylor sensitivities use par quotes.
     pub base_npv: f64,
     pub exact_reval_npv: f64,
     pub exact_reval_pnl: f64,
@@ -2088,9 +2072,7 @@ where
     let l2 = |v: &[f64]| {
         v.iter()
             .zip(targets)
-            .map(|(&a, &b)| (a - b).powi(2))
-            .sum::<f64>()
-            .sqrt()
+            .fold(0.0_f64, |norm, (&a, &b)| norm.hypot(a - b))
     };
     let fail = |msg: String, r: f64| ScenarioStressError::BootstrapFailed(label.into(), msg, r);
     let (mut conv, mut state) = eval(&x)?;
@@ -2629,16 +2611,18 @@ impl ParStressScenarioConverter {
         specs: &[ParStressScenarioSpec],
     ) -> Result<Vec<ParStressPnlReport>, ScenarioStressError> {
         let par_base = dag.evaluate_with_quote_hessian(trades, &self.par_base_snapshot)?;
-        let (base_npv, engine) = (par_base.total_npv, PnlExplainEngine::new());
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let base = BookMarks::evaluate(dag, trades, &self.base_zero_snapshot)?;
+        let base_npv = base.total;
+        let engine = PnlExplainEngine::new();
         let mut reports = Vec::with_capacity(specs.len());
         for spec in specs {
             let conversion = self.convert_scenario(spec)?;
-            let exact_reval_npv = dag
-                .evaluate_portfolio(trades, &conversion.exact.snapshot)?
-                .total_npv;
-            let linearized_reval_npv = dag
-                .evaluate_portfolio(trades, &conversion.linearized.snapshot)?
-                .total_npv;
+            let exact = BookMarks::evaluate(dag, trades, &conversion.exact.snapshot)?;
+            let linear = BookMarks::evaluate(dag, trades, &conversion.linearized.snapshot)?;
+            let (exact_reval_npv, linearized_reval_npv) = (exact.total, linear.total);
             let mut dq = vec![0.0; par_base.layout.total_factors];
             for (&g, c) in &conversion.ir_conversions {
                 let range = par_base.layout.curve_quote_range(g);
@@ -2653,9 +2637,18 @@ impl ParStressScenarioConverter {
                 dq[par_base.layout.fx_spot_index(fx_idx)] = shift;
             }
             let tp = engine.evaluate_historical_taylor_pnls(&par_base, &[dq])?[0];
-            let (ex_pnl, lin_pnl) = (exact_reval_npv - base_npv, linearized_reval_npv - base_npv);
-            let (conv_pnl, err_t, denom) =
-                (ex_pnl - lin_pnl, ex_pnl - tp.total_taylor_pnl, ex_pnl.abs());
+            let (ex_pnl, lin_pnl) = (exact.pnl_from(&base), linear.pnl_from(&base));
+            let (conv_pnl, err_t, denom) = (
+                exact.pnl_from(&linear),
+                ex_pnl - tp.total_taylor_pnl,
+                ex_pnl.abs(),
+            );
+            if ![ex_pnl, lin_pnl, conv_pnl, err_t]
+                .into_iter()
+                .all(f64::is_finite)
+            {
+                return Err(inv("non-finite par stress P&L"));
+            }
             reports.push(ParStressPnlReport {
                 scenario_name: spec.name.clone(),
                 base_npv,

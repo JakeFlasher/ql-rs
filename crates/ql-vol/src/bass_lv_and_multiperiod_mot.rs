@@ -8,11 +8,18 @@
 //!   Martingale Optimal Transport*.
 //! - Guyon (2024), *The Bass Local Volatility Model*.
 
+pub(super) mod transport_grid;
+use transport_grid::{GridError, MAX_PATHS, PayoffRange, martingale_step};
+
 use crate::black::black76_undiscounted;
+use crate::essvi_global_and_sinkhorn_mot::{essvi_density_terms, essvi_within_caps};
 use microlp::{ComparisonOp::Eq, OptimizationDirection, Problem, SolutionStatus, SolveOptions};
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Real, ScaledJetCoeff, TapeScope};
-use ql_math::quadrature::gauss_legendre;
+use ql_ad::{
+    Dual, Real, ScaledJetCoeff, TapeScope, TransportOptimum, forward_start_gap,
+    try_ift_lift_1d_fallible, try_transport_bounds,
+};
+use ql_math::quadrature::{GaussLegendreRule, gauss_legendre};
 use ql_math::sample_moments::AntitheticStats;
 use ql_math::{PhiloxRng, probabilist_gauss_hermite, try_inv_norm_cdf};
 use thiserror::Error;
@@ -34,31 +41,29 @@ pub enum BassMotError {
     Numerical(&'static str),
 }
 
-/// Applies 1 (first-order AD) or 2 (second-order AD) scalar Newton–IFT passes
-/// to lift derivative lanes of a converged primal root solving `residual(x) = 0`.
-#[inline]
+// Each correction with a fixed primal Jacobian recovers one derivative order.
 fn ift_lift_scalar<T: Real>(
-    x: &mut T,
+    x: f64,
     slope: f64,
     mut residual: impl FnMut(T) -> Result<T, BassMotError>,
-) -> Result<(), BassMotError> {
-    let passes = if T::needs_second_order() { 2 } else { 1 };
-    for _ in 0..passes {
-        let r = residual(*x)?;
-        *x -= (r - r.val()) / slope;
-    }
-    Ok(())
+) -> Result<T, BassMotError> {
+    try_ift_lift_1d_fallible(
+        x,
+        slope,
+        |v| {
+            let r = residual(v)?;
+            Ok(r - r.val())
+        },
+        |_| BassMotError::NonFinite,
+    )
 }
 
-/// Applies 1 (first-order AD) or 2 (second-order AD) Newton–IFT passes with a precomputed
-/// primal inverse Jacobian to lift derivative lanes of a converged root vector `x`.
 fn ift_lift_vec<T: Real>(
     x: &mut [T],
     inv_jac: &DMatrix<f64>,
     mut residual: impl FnMut(&[T]) -> Result<Vec<T>, BassMotError>,
 ) -> Result<(), BassMotError> {
-    let passes = if T::needs_second_order() { 2 } else { 1 };
-    for _ in 0..passes {
+    for _ in 0..T::derivative_order() {
         let r = residual(x)?;
         for (i, xi) in x.iter_mut().enumerate() {
             for (j, &rj) in r.iter().enumerate() {
@@ -119,14 +124,18 @@ impl<T: Real> HarmonicPchip<T> {
         for i in 1..n - 1 {
             let w1 = h[i] * 2.0 + h[i - 1];
             let w2 = h[i] + h[i - 1] * 2.0;
-            // Weighted harmonic mean: strictly in (0, 2*min(s[i-1], s[i])),
-            // so a^2 + b^2 < 8 < 9 everywhere with zero clamping kinks.
+            // The interval weights keep each endpoint slope below
+            // three times the local secant without clamping.
             m[i] = (s[i - 1] * s[i] * (w1 + w2)) / (s[i] * w1 + s[i - 1] * w2);
         }
         Ok(Self { x, y, m })
     }
 
     fn eval_and_deriv(&self, z: T) -> (T, T) {
+        self.interpolate::<true>(z)
+    }
+
+    fn interpolate<const DERIVATIVE: bool>(&self, z: T) -> (T, T) {
         let n = self.x.len();
         let zv = z.val();
         if zv <= self.x[0].val() {
@@ -154,6 +163,9 @@ impl<T: Real> HarmonicPchip<T> {
             + h10 * (self.m[i] * h)
             + h01 * self.y[i + 1]
             + h11 * (self.m[i + 1] * h);
+        if !DERIVATIVE {
+            return (val, T::zero());
+        }
         let dval = ((t2 * 6.0 - t * 6.0) * self.y[i]
             + (t2 * 3.0 - t * 4.0 + 1.0) * (self.m[i] * h)
             + (-t2 * 6.0 + t * 6.0) * self.y[i + 1]
@@ -178,28 +190,7 @@ impl<T: Real> HarmonicPchip<T> {
     }
 
     fn eval(&self, z: T) -> T {
-        let n = self.x.len();
-        let zv = z.val();
-        if zv <= self.x[0].val() {
-            return self.y[0] + self.m[0] * (z - self.x[0]);
-        }
-        if zv >= self.x[n - 1].val() {
-            return self.y[n - 1] + self.m[n - 1] * (z - self.x[n - 1]);
-        }
-        let i = self
-            .x
-            .partition_point(|xi| xi.val() <= zv)
-            .saturating_sub(1)
-            .min(n - 2);
-        let h = self.x[i + 1] - self.x[i];
-        let t = (z - self.x[i]) / h;
-        let t2 = t * t;
-        let t3 = t2 * t;
-        let h00 = t3 * 2.0 - t2 * 3.0 + 1.0;
-        let h10 = t3 - t2 * 2.0 + t;
-        let h01 = -t3 * 2.0 + t2 * 3.0;
-        let h11 = t3 - t2;
-        h00 * self.y[i] + h10 * (self.m[i] * h) + h01 * self.y[i + 1] + h11 * (self.m[i + 1] * h)
+        self.interpolate::<false>(z).0
     }
 
     /// Evaluates `(y(z), y'(z), y''(z), y'''(z))` on the piecewise-cubic Hermite spline.
@@ -290,17 +281,14 @@ impl<T: Real> HarmonicPchip<T> {
         if !w.is_finite() || slope <= 0.0 || !slope.is_finite() {
             return Err(BassMotError::Numerical("PCHIP inversion failed"));
         }
-        let mut out = T::from_f64(w);
         let has_derivs = target.has_nonzero_derivative_lanes()
             || self.x.iter().any(|v| v.has_nonzero_derivative_lanes())
             || self.y.iter().any(|v| v.has_nonzero_derivative_lanes());
         if has_derivs {
-            ift_lift_scalar(&mut out, slope, |v| Ok(self.eval(v) - target))?;
+            ift_lift_scalar(w, slope, |v| Ok(self.eval(v) - target))
+        } else {
+            Ok(T::from_f64(w))
         }
-        if !out.all_lanes_finite() {
-            return Err(BassMotError::NonFinite);
-        }
-        Ok(out)
     }
 
     fn to_f64(&self) -> HarmonicPchip<f64> {
@@ -474,24 +462,7 @@ enum PreparedMarginal<T: Real> {
     },
 }
 
-fn essvi_w_dw_d2w<T: Real>(theta: T, rho: T, psi: T, k: T) -> (T, T, T) {
-    let u = psi * k + rho * theta;
-    let one_m_r2 = (T::one() - rho) * (T::one() + rho);
-    let r = (u * u + one_m_r2 * theta * theta).sqrt();
-    let w = (theta + rho * psi * k + r) * 0.5;
-    let dw = psi * 0.5 * (rho + u / r);
-    let d2w = (psi * psi * one_m_r2 * theta * theta) / (r * r * r * 2.0);
-    (w, dw, d2w)
-}
-
-#[inline]
-fn essvi_durrleman_g<T: Real>(k: T, w: T, dw: T, d2w: T) -> T {
-    let term1 = T::one() - (k * dw) / (w * 2.0);
-    term1 * term1 - (dw * dw * 0.25) * (T::one() / w + 0.25) + d2w * 0.5
-}
-
-fn essvi_cdf_and_dk<T: Real>(theta: T, rho: T, psi: T, k: T, upper_tail: bool) -> (T, T) {
-    let (w, dw, d2w) = essvi_w_dw_d2w(theta, rho, psi, k);
+fn essvi_cdf_and_dk<T: Real>((w, dw, g): (T, T, T), k: T, upper_tail: bool) -> (T, T) {
     let s = w.sqrt();
     let z = k / s + s * 0.5; // -d2
     let pdf = z.norm_pdf();
@@ -500,7 +471,6 @@ fn essvi_cdf_and_dk<T: Real>(theta: T, rho: T, psi: T, k: T, upper_tail: bool) -
     } else {
         z.norm_cdf() + pdf * (dw / (s * 2.0))
     };
-    let g = essvi_durrleman_g(k, w, dw, d2w);
     let dval = (pdf / s) * g * if upper_tail { -1.0 } else { 1.0 };
     (val, dval)
 }
@@ -545,10 +515,7 @@ impl<T: Real> PreparedMarginal<T> {
                         "eSSVI requires theta > 0, psi > 0, |rho| < 1",
                     ));
                 }
-                let d = 1.0 + rho.val().abs();
-                // Exact Gatheral-Jacquier Rogers-Lee wing bound and SSVI butterfly bound:
-                // psi * (1 + |rho|) < 4 and psi^2 * (1 + |rho|) <= 4 * theta.
-                if psi.val() * d >= 4.0 || psi.val() * psi.val() * d > 4.0 * theta.val() + 1e-12 {
+                if !essvi_within_caps(theta.val(), rho.val(), psi.val()) {
                     return Err(BassMotError::StaticArbitrageViolation);
                 }
                 // Check strict Gatheral-Jacquier butterfly density g(k) > 0 across
@@ -557,8 +524,7 @@ impl<T: Real> PreparedMarginal<T> {
                 let rh_v = rho.val();
                 let ps_v = psi.val();
                 let check_g = |k: f64| -> Result<(), BassMotError> {
-                    let (w, dw, d2w) = essvi_w_dw_d2w(th_v, rh_v, ps_v, k);
-                    let g = essvi_durrleman_g(k, w, dw, d2w);
+                    let (w, _, g) = essvi_density_terms(th_v, rh_v, ps_v, k);
                     if !w.is_finite() || w <= 0.0 || !g.is_finite() || g <= 1e-10 {
                         return Err(BassMotError::StaticArbitrageViolation);
                     }
@@ -793,7 +759,8 @@ impl<T: Real> PreparedMarginal<T> {
                 let s0 = th.sqrt();
                 let mut k = -0.5 * th + s0 * xi.val();
                 // Bracket around k using monotone f(k) - target (increasing if !upper, decreasing if upper).
-                let eval_diff = |kv: f64| essvi_cdf_and_dk(th, rh, ps, kv, upper).0 - target;
+                let terms = |kv: f64| essvi_density_terms(th, rh, ps, kv);
+                let eval_diff = |kv: f64| essvi_cdf_and_dk(terms(kv), kv, upper).0 - target;
                 let mut lo = k - 2.0 * s0.max(0.25);
                 let mut hi = k + 2.0 * s0.max(0.25);
                 for _ in 0..40 {
@@ -821,12 +788,11 @@ impl<T: Real> PreparedMarginal<T> {
                 let mut slope = if upper { -1.0 } else { 1.0 };
                 let mut last_diff = f64::INFINITY;
                 for _ in 0..80 {
-                    let (w, dw, d2w) = essvi_w_dw_d2w(th, rh, ps, k);
-                    let g = essvi_durrleman_g(k, w, dw, d2w);
-                    if !w.is_finite() || w <= 0.0 || !g.is_finite() || g <= 0.0 {
+                    let (w, dw, g) = terms(k);
+                    if !w.is_finite() || w <= 0. || !g.is_finite() || g <= 0. {
                         return Err(BassMotError::StaticArbitrageViolation);
                     }
-                    let (fv, df) = essvi_cdf_and_dk(th, rh, ps, k, upper);
+                    let (fv, df) = essvi_cdf_and_dk((w, dw, g), k, upper);
                     if !fv.is_finite() || !df.is_finite() {
                         return Err(BassMotError::StaticArbitrageViolation);
                     }
@@ -864,15 +830,17 @@ impl<T: Real> PreparedMarginal<T> {
                 {
                     return Err(BassMotError::StaticArbitrageViolation);
                 }
-                let mut kt = T::from_f64(k);
                 let has_derivs = [xi, *theta, *rho, *psi]
                     .iter()
                     .any(|v| v.has_nonzero_derivative_lanes());
-                if has_derivs {
-                    ift_lift_scalar(&mut kt, slope, |v| {
-                        Ok(essvi_cdf_and_dk(*theta, *rho, *psi, v, upper).0 - target_t)
-                    })?;
-                }
+                let kt = if has_derivs {
+                    ift_lift_scalar(k, slope, |v| {
+                        let terms = essvi_density_terms(*theta, *rho, *psi, v);
+                        Ok(essvi_cdf_and_dk(terms, v, upper).0 - target_t)
+                    })?
+                } else {
+                    T::from_f64(k)
+                };
                 Ok(forward.ln() + kt)
             }
             Self::SchumakerStrip {
@@ -931,8 +899,8 @@ impl<T: Real> PreparedMarginal<T> {
                 if strike <= 0.0 {
                     return f;
                 }
-                let k = (strike / f).ln();
-                let (w, _, _) = essvi_w_dw_d2w(theta.val(), rho.val(), psi.val(), k);
+                let k = ql_math::scaled_math::log_ratio(strike, f);
+                let (w, _, _) = essvi_density_terms(theta.val(), rho.val(), psi.val(), k);
                 let vol = (w / expiry.val()).sqrt();
                 black76_undiscounted(f, strike, vol, expiry.val(), true)
             }
@@ -1010,8 +978,8 @@ impl<T: Real> PreparedMarginal<T> {
                 if strike <= 0.0 {
                     return 0.0;
                 }
-                let k = (strike / f).ln();
-                let (w, _, _) = essvi_w_dw_d2w(theta.val(), rho.val(), psi.val(), k);
+                let k = ql_math::scaled_math::log_ratio(strike, f);
+                let (w, _, _) = essvi_density_terms(theta.val(), rho.val(), psi.val(), k);
                 let vol = (w / expiry.val()).sqrt();
                 black76_undiscounted(f, strike, vol, expiry.val(), strike >= f)
             }
@@ -1103,29 +1071,41 @@ impl<T: Real> PreparedMarginal<T> {
     }
 }
 
+// Between adjacent knots of either strip the calendar spread is quadratic.
+// Its derivative is the later CDF minus the earlier one.
+fn strip_calendar_minima<T: Real>(k0: &[T], u0: &[T], k1: &[T], u1: &[T]) -> Vec<f64> {
+    let cdf = |k: &[T], u: &[T], i: usize, x: f64| {
+        let w = (x - k[i].val()) / (k[i + 1].val() - k[i].val());
+        (u[i + 1].val() - u[i].val()).mul_add(w, u[i].val())
+    };
+    let mut interior = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i + 1 < k0.len() && j + 1 < k1.len() {
+        let (r0, r1) = (k0[i + 1].val(), k1[j + 1].val());
+        let left = k0[i].val().max(k1[j].val());
+        let right = r0.min(r1);
+        if left < right {
+            let [a, b] = [left, right].map(|x| cdf(k1, u1, j, x) - cdf(k0, u0, i, x));
+            if a < 0. && b > 0. {
+                interior.push((-a / (b - a)).mul_add(right - left, left));
+            }
+        }
+        if r0 <= r1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    interior
+}
+
 fn verify_strict_convex_order<T: Real>(
     prev: &PreparedMarginal<T>,
     curr: &PreparedMarginal<T>,
     forward: f64,
     z_max: f64,
 ) -> Result<(), BassMotError> {
-    match (prev, curr) {
-        (
-            PreparedMarginal::FlatVol {
-                expiry: t0,
-                vol: v0,
-                ..
-            },
-            PreparedMarginal::FlatVol {
-                expiry: t1,
-                vol: v1,
-                ..
-            },
-        ) => {
-            if v1.val() * v1.val() * t1.val() <= v0.val() * v0.val() * t0.val() + 1e-15 {
-                return Err(BassMotError::ConvexOrderViolation);
-            }
-        }
+    let mut test_strikes = match (prev, curr) {
         (
             PreparedMarginal::Essvi {
                 theta: th0,
@@ -1140,49 +1120,82 @@ fn verify_strict_convex_order<T: Real>(
                 ..
             },
         ) => {
-            // Asymptotic wing total-variance slopes must be non-decreasing in both wings.
-            let right0 = p0.val() * (1.0 + r0.val());
-            let right1 = p1.val() * (1.0 + r1.val());
-            let left0 = p0.val() * (1.0 - r0.val());
-            let left1 = p1.val() * (1.0 - r1.val());
-            if right1 + 1e-12 < right0 || left1 + 1e-12 < left0 {
+            // Pasquazzi (2023), Prop. 4.14. A Bass step requires strict
+            // separation at every finite strike, including between grid knots.
+            let [t0, t1, a, b] = [th0, th1, p0, p1].map(|v| ScaledJetCoeff::from_f64(v.val()));
+            let skew = b * r1.val() - a * r0.val();
+            if th1.val() <= th0.val() || (b - a + skew).hi < 0. || (b - a - skew).hi < 0. {
                 return Err(BassMotError::ConvexOrderViolation);
             }
-            // Direct total-variance comparison across scaled core and wide log-moneyness wings.
-            let s_scale = th0.val().sqrt().max(th1.val().sqrt());
-            for idx in -80..=80 {
-                let k = (idx as f64) * 0.1 * s_scale;
-                let w0 = essvi_w_dw_d2w(th0.val(), r0.val(), p0.val(), k).0;
-                let w1 = essvi_w_dw_d2w(th1.val(), r1.val(), p1.val(), k).0;
-                if w1 <= w0 + 1e-15 * w1.max(1e-15) {
-                    return Err(BassMotError::ConvexOrderViolation);
-                }
+            // If φ increases, require Δ(ρψ)² < Δθ Δ(ψ²/θ).
+            // Clear denominators before comparing to retain exact tangencies.
+            if (t0 * b - t1 * a).hi > 0.
+                && ((t1 - t0) * (t0 * b * b - t1 * a * a) - t0 * t1 * skew * skew).hi <= 0.
+            {
+                return Err(BassMotError::ConvexOrderViolation);
             }
-            for idx in -40..=40 {
-                let k = (idx as f64) * 0.25;
-                let w0 = essvi_w_dw_d2w(th0.val(), r0.val(), p0.val(), k).0;
-                let w1 = essvi_w_dw_d2w(th1.val(), r1.val(), p1.val(), k).0;
-                if w1 <= w0 + 1e-15 * w1.max(1e-15) {
-                    return Err(BassMotError::ConvexOrderViolation);
-                }
+            return Ok(());
+        }
+        (PreparedMarginal::Essvi { .. }, PreparedMarginal::FlatVol { .. }) => {
+            // Every eSSVI slice here has positive growth in both wings.
+            return Err(BassMotError::ConvexOrderViolation);
+        }
+        (
+            PreparedMarginal::FlatVol { expiry, vol, .. },
+            PreparedMarginal::Essvi { theta, rho, .. },
+        ) => {
+            // The later smile has minimum θ(1−ρ²) at k = −2ρθ/ψ.
+            let floor = ScaledJetCoeff::from_f64(theta.val()) * (1. - rho.val()) * (1. + rho.val());
+            let flat = ScaledJetCoeff::from_f64(expiry.val()) * vol.val() * vol.val();
+            if (floor - flat).hi <= 0. {
+                return Err(BassMotError::ConvexOrderViolation);
             }
+            return Ok(());
+        }
+        // A strip's exponential call wing decays faster than either
+        // lognormal or eSSVI calls. Its power put wing dominates Black puts.
+        (
+            PreparedMarginal::FlatVol { .. } | PreparedMarginal::Essvi { .. },
+            PreparedMarginal::SchumakerStrip { .. },
+        )
+        | (PreparedMarginal::SchumakerStrip { .. }, PreparedMarginal::FlatVol { .. }) => {
+            return Err(BassMotError::ConvexOrderViolation);
+        }
+        (
+            PreparedMarginal::SchumakerStrip { left_alpha, .. },
+            PreparedMarginal::Essvi { rho, psi, .. },
+        ) => {
+            // Lee's left moment exponent for a pure power put is α−1.
+            // At equal exponents eSSVI has the smaller 1/sqrt(|log K|) tail.
+            let beta = psi.val() * (1. - rho.val()) * 0.5;
+            if beta <= crate::forward_and_varswap::lee_wing_slope(left_alpha.val() - 1.) {
+                return Err(BassMotError::ConvexOrderViolation);
+            }
+            Vec::new()
         }
         (
             PreparedMarginal::SchumakerStrip {
                 left_alpha: a0,
                 right_lambda: l0,
+                knots_k: k0,
+                knots_u: u0,
                 ..
             },
             PreparedMarginal::SchumakerStrip {
                 left_alpha: a1,
                 right_lambda: l1,
+                knots_k: k1,
+                knots_u: u1,
                 ..
             },
-        ) if a1.val() > a0.val() + 1e-12 || l1.val() > l0.val() + 1e-12 => {
-            return Err(BassMotError::ConvexOrderViolation);
+        ) => {
+            if a1.val() > a0.val() || l1.val() > l0.val() {
+                return Err(BassMotError::ConvexOrderViolation);
+            }
+            strip_calendar_minima(k0, u0, k1, u1)
         }
-        _ => {}
-    }
+        _ => Vec::new(),
+    };
 
     let atm_prev = prev.call_price_f64(forward);
     let atm_curr = curr.call_price_f64(forward);
@@ -1190,7 +1203,7 @@ fn verify_strict_convex_order<T: Real>(
         return Err(BassMotError::ConvexOrderViolation);
     }
 
-    let mut test_strikes = prev.convex_order_strikes_f64(z_max);
+    test_strikes.extend(prev.convex_order_strikes_f64(z_max));
     test_strikes.extend(curr.convex_order_strikes_f64(z_max));
     for s in test_strikes {
         if !s.is_finite() || s <= 0.0 {
@@ -1387,20 +1400,17 @@ fn invert_log_g<T: Real>(
     if !w.is_finite() || slope <= 0.0 || !slope.is_finite() {
         return Err(BassMotError::Numerical("heat-kernel spot inversion failed"));
     }
-    let mut wt = T::from_f64(w);
     let has_derivs = target_log_s.has_nonzero_derivative_lanes()
         || tau.has_nonzero_derivative_lanes()
         || log_f.x.iter().any(|v| v.has_nonzero_derivative_lanes())
         || log_f.y.iter().any(|v| v.has_nonzero_derivative_lanes());
     if has_derivs {
-        ift_lift_scalar(&mut wt, slope, |v| {
+        ift_lift_scalar(w, slope, |v| {
             Ok(heat_kernel_log_spot_and_vol(log_f, v, tau, gh_nodes, gh_weights)?.0 - target_log_s)
-        })?;
+        })
+    } else {
+        Ok(T::from_f64(w))
     }
-    if !wt.all_lanes_finite() {
-        return Err(BassMotError::NonFinite);
-    }
-    Ok(wt)
 }
 
 fn marginal_log_variance<T: Real>(
@@ -1546,23 +1556,40 @@ fn bass_residual_jacobian(
     Ok(jac)
 }
 
-/// Fixed PCHIP-knot-aligned segment partition and precomputed Gaussian integrals
-/// on `[z_lo, z_hi]` so conditional expectations and kink-split call/put integrals
-/// share the exact same $C^\infty$ piecewise partition with zero seam jump.
+/// Gaussian integrals of spot and mass on each smooth PCHIP segment.
 struct KnotAlignedPartition<U: Real> {
-    knots: Vec<f64>,
+    knots: Vec<U>,
     seg_spot: Vec<U>,
-    seg_phi: Vec<f64>,
+    seg_phi: Vec<U>,
     cond_mean: U,
 }
 
 impl<U: Real> KnotAlignedPartition<U> {
-    fn build(
-        knots: Vec<f64>,
-        gl_nodes: &[f64],
-        gl_weights: &[f64],
-        mut spot_at: impl FnMut(U) -> U,
-    ) -> Self {
+    fn segment<const MASS: bool, X: Real>(
+        a: X,
+        b: X,
+        gl: &GaussLegendreRule,
+        mut spot_at: impl FnMut(X) -> U,
+    ) -> (U, X)
+    where
+        U: std::ops::Mul<X, Output = U>,
+    {
+        let mid = (a + b) * 0.5;
+        let half = (b - a) * 0.5;
+        let mut spot = U::zero();
+        let mut mass = X::zero();
+        for (&xn, &wn) in gl.nodes().iter().zip(gl.weights()) {
+            let z = mid + half * xn;
+            let w = z.norm_pdf() * wn;
+            spot += spot_at(z) * w;
+            if MASS {
+                mass += w;
+            }
+        }
+        (spot * half, if MASS { mass * half } else { mass })
+    }
+
+    fn build(knots: Vec<U>, gl: &GaussLegendreRule, mut spot_at: impl FnMut(U) -> U) -> Self {
         let m = knots.len() - 1;
         let mut seg_spot = Vec::with_capacity(m);
         let mut seg_phi = Vec::with_capacity(m);
@@ -1570,20 +1597,16 @@ impl<U: Real> KnotAlignedPartition<U> {
         for s in 0..m {
             let a = knots[s];
             let b = knots[s + 1];
-            let mid = 0.5 * (a + b);
-            let half = 0.5 * (b - a);
-            let mut spot_acc = U::zero();
-            let mut phi_acc = 0.0_f64;
-            for (&xn, &wn) in gl_nodes.iter().zip(gl_weights) {
-                let z = mid + half * xn;
-                let phi_w = z.norm_pdf() * wn;
-                spot_acc += spot_at(U::from_f64(z)) * phi_w;
-                phi_acc += phi_w;
-            }
-            let s_val = spot_acc * half;
-            cond_mean += s_val;
-            seg_spot.push(s_val);
-            seg_phi.push(phi_acc * half);
+            let (spot, mass) = if U::derivative_order() > 2 {
+                Self::segment::<true, _>(a, b, gl, &mut spot_at)
+            } else {
+                let (s, m) =
+                    Self::segment::<true, _>(a.val(), b.val(), gl, |z| spot_at(U::from_f64(z)));
+                (s, U::from_f64(m))
+            };
+            cond_mean += spot;
+            seg_spot.push(spot);
+            seg_phi.push(mass);
         }
         Self {
             knots,
@@ -1593,103 +1616,66 @@ impl<U: Real> KnotAlignedPartition<U> {
         }
     }
 
-    fn put_integral(
+    // Split the crossed segment at the strike, integrating the nearer
+    // tail. Apply conditional put-call parity on the other side.
+    fn option(
         &self,
         z_star: U,
         strike: U,
-        gl_nodes: &[f64],
-        gl_weights: &[f64],
+        put: bool,
+        gl: &GaussLegendreRule,
         mut spot_at: impl FnMut(U) -> U,
     ) -> U {
         let zv = z_star.val();
+        if zv >= self.knots[self.knots.len() - 1].val() {
+            return if put {
+                strike - self.cond_mean
+            } else {
+                U::zero()
+            };
+        }
+        if zv <= self.knots[0].val() {
+            return if put {
+                U::zero()
+            } else {
+                self.cond_mean - strike
+            };
+        }
+        let left = zv < 0.;
         let idx = self
             .knots
-            .partition_point(|&x| x < zv)
+            .partition_point(|x| if left { x.val() < zv } else { x.val() <= zv })
             .saturating_sub(1)
             .min(self.seg_spot.len() - 1);
-        let mut spot_left = U::zero();
-        let mut phi_left = 0.0_f64;
-        for s in 0..idx {
-            spot_left += self.seg_spot[s];
-            phi_left += self.seg_phi[s];
-        }
-        let a = U::from_f64(self.knots[idx]);
-        let mid = (a + z_star) * 0.5;
-        let half = (z_star - a) * 0.5;
-        let mut split_acc = U::zero();
-        for (&xn, &wn) in gl_nodes.iter().zip(gl_weights) {
-            let z = mid + half * xn;
-            split_acc += (strike - spot_at(z)) * (z.norm_pdf() * wn);
-        }
-        (strike * phi_left - spot_left) + split_acc * half
-    }
-
-    fn call_value(
-        &self,
-        z_star: U,
-        strike: U,
-        gl_nodes: &[f64],
-        gl_weights: &[f64],
-        mut spot_at: impl FnMut(U) -> U,
-    ) -> U {
-        let zv = z_star.val();
-        let z_lo = self.knots[0];
-        let z_hi = self.knots[self.knots.len() - 1];
-        if zv >= z_hi {
-            return U::zero();
-        }
-        if zv <= z_lo {
-            return self.cond_mean - strike;
-        }
-        if zv >= 0.0 {
-            let idx = self
-                .knots
-                .partition_point(|&x| x <= zv)
-                .saturating_sub(1)
-                .min(self.seg_spot.len() - 1);
-            let b = U::from_f64(self.knots[idx + 1]);
-            let mid = (z_star + b) * 0.5;
-            let half = (b - z_star) * 0.5;
-            let mut split_acc = U::zero();
-            for (&xn, &wn) in gl_nodes.iter().zip(gl_weights) {
-                let z = mid + half * xn;
-                split_acc += (spot_at(z) - strike) * (z.norm_pdf() * wn);
+        let sum = |segments: std::ops::Range<usize>| {
+            let mut spot = U::zero();
+            let mut mass = U::zero();
+            for s in segments {
+                spot += self.seg_spot[s];
+                mass += self.seg_phi[s];
             }
-            let mut spot_right = U::zero();
-            let mut phi_right = 0.0_f64;
-            for s in (idx + 1)..self.seg_spot.len() {
-                spot_right += self.seg_spot[s];
-                phi_right += self.seg_phi[s];
+            (spot, mass)
+        };
+        if left {
+            let (spot, mass) = sum(0..idx);
+            let (split, _) =
+                Self::segment::<false, _>(self.knots[idx], z_star, gl, |z| strike - spot_at(z));
+            let value = (strike * mass - spot) + split;
+            if put {
+                value
+            } else {
+                (self.cond_mean - strike) + value
             }
-            split_acc * half + (spot_right - strike * phi_right)
         } else {
-            (self.cond_mean - strike)
-                + self.put_integral(z_star, strike, gl_nodes, gl_weights, spot_at)
-        }
-    }
-
-    fn put_value(
-        &self,
-        z_star: U,
-        strike: U,
-        gl_nodes: &[f64],
-        gl_weights: &[f64],
-        spot_at: impl FnMut(U) -> U,
-    ) -> U {
-        let zv = z_star.val();
-        let z_lo = self.knots[0];
-        let z_hi = self.knots[self.knots.len() - 1];
-        if zv <= z_lo {
-            return U::zero();
-        }
-        if zv >= z_hi {
-            return strike - self.cond_mean;
-        }
-        if zv < 0.0 {
-            self.put_integral(z_star, strike, gl_nodes, gl_weights, spot_at)
-        } else {
-            self.call_value(z_star, strike, gl_nodes, gl_weights, spot_at)
-                + (strike - self.cond_mean)
+            let (split, _) =
+                Self::segment::<false, _>(z_star, self.knots[idx + 1], gl, |z| spot_at(z) - strike);
+            let (spot, mass) = sum(idx + 1..self.seg_spot.len());
+            let value = split + (spot - strike * mass);
+            if put {
+                value + (strike - self.cond_mean)
+            } else {
+                value
+            }
         }
     }
 }
@@ -1705,6 +1691,36 @@ struct CalibratedBassSlice<T: Real> {
     log_f_pchip: HarmonicPchip<T>,
 }
 
+#[derive(Clone, Debug)]
+enum BassStep<T: Real> {
+    Lognormal { vol: T, forward_vol: T, dt: T },
+    Interpolated(Box<CalibratedBassSlice<T>>),
+}
+
+// Between lognormal marginals the Bass map is exponential-affine. Total
+// variance, measured in units of the final volatility squared, is additive.
+fn flat_forward_vol<T: Real>(v0: T, t0: T, v1: T, t1: T) -> Result<T, BassMotError> {
+    let c = ScaledJetCoeff::from_f64(1.) / v1.val() / v1.val();
+    let dv = T::sum_products(&[(c, [t1, v1, v1]), (-c, [t0, v0, v0])]);
+    if dv.val() <= 0. {
+        return Err(BassMotError::ConvexOrderViolation);
+    }
+    let sigma = (dv / (t1 - t0)).sqrt() * v1.val();
+    if !sigma.all_lanes_finite() || sigma.val() <= 0. {
+        return Err(BassMotError::Numerical(
+            "unrepresentable forward volatility",
+        ));
+    }
+    Ok(sigma)
+}
+
+fn finite<T: Real>(value: T) -> Result<T, BassMotError> {
+    value
+        .all_lanes_finite()
+        .then_some(value)
+        .ok_or(BassMotError::NonFinite)
+}
+
 /// Calibrated continuous-time stretched-Brownian Bass local volatility surface.
 #[derive(Clone, Debug)]
 pub struct BassLocalVolSurface<T: Real = f64> {
@@ -1712,13 +1728,18 @@ pub struct BassLocalVolSurface<T: Real = f64> {
     expiries: Vec<T>,
     quad_nodes: Vec<f64>,
     quad_weights: Vec<f64>,
-    slices: Vec<CalibratedBassSlice<T>>,
+    slices: Vec<BassStep<T>>,
     diagnostics: Vec<BassSliceCalibrationDiagnostics<T>>,
 }
 
 impl<T: Real> BassLocalVolSurface<T> {
     /// Calibrates a multi-slice stretched-Brownian Bass local volatility surface
     /// to $M \ge 2$ arbitrage-free marginal slices in strict convex order.
+    /// Flat-volatility intervals use the exact lognormal transition.
+    /// Strict order includes the extrapolated wings. A strip's power-law
+    /// put and exponential call tails rule out a flat neighbor in either
+    /// order, and a strip cannot follow an eSSVI slice.
+    /// Each dense interpolation Jacobian is limited to 256 MiB.
     ///
     /// Wrapped in [`TapeScope::rollback_on_err`] so error paths leave reverse tapes untouched.
     pub fn calibrate(
@@ -1741,6 +1762,8 @@ impl<T: Real> BassLocalVolSurface<T> {
         }
         if config.grid_size < 11
             || config.grid_size % 2 == 0
+            || config.grid_size.checked_mul(4).is_none()
+            || config.quad_order > isize::MAX as usize / size_of::<f64>()
             || !config.z_max.is_finite()
             || config.z_max < 3.0
             || config.quad_order < 17
@@ -1761,63 +1784,102 @@ impl<T: Real> BassLocalVolSurface<T> {
                 "slice expiries must be strictly increasing",
             ));
         }
-        // Verify strict convex order across every consecutive marginal pair.
-        for k in 1..prepared.len() {
-            verify_strict_convex_order(
-                &prepared[k - 1],
-                &prepared[k],
-                forward.val(),
-                config.z_max,
-            )?;
+        let mut analytic = Vec::with_capacity(prepared.len());
+        for (k, current) in prepared.iter().enumerate() {
+            let prev = k.checked_sub(1).map(|i| &prepared[i]);
+            let step = match (prev, current) {
+                (None, PreparedMarginal::FlatVol { vol, expiry, .. }) => {
+                    Some(BassStep::Lognormal {
+                        vol: *vol,
+                        forward_vol: *vol,
+                        dt: *expiry,
+                    })
+                }
+                (
+                    Some(PreparedMarginal::FlatVol {
+                        expiry: t0,
+                        vol: v0,
+                        ..
+                    }),
+                    PreparedMarginal::FlatVol {
+                        expiry: t1,
+                        vol: v1,
+                        ..
+                    },
+                ) => {
+                    let forward_vol = flat_forward_vol(*v0, *t0, *v1, *t1)?;
+                    Some(BassStep::Lognormal {
+                        vol: *v1,
+                        forward_vol,
+                        dt: *t1 - *t0,
+                    })
+                }
+                (Some(last), _) => {
+                    verify_strict_convex_order(last, current, forward.val(), config.z_max)?;
+                    None
+                }
+                (None, _) => None,
+            };
+            analytic.push(step);
         }
-
         let n = config.grid_size;
-        let z_grid: Vec<f64> = (0..n)
-            .map(|i| -config.z_max + 2.0 * config.z_max * (i as f64) / ((n - 1) as f64))
-            .collect();
-        let gh = probabilist_gauss_hermite(config.quad_order)
-            .map_err(|_| BassMotError::Numerical("Gauss-Hermite quadrature build failed"))?;
-        let gh_nodes = gh.nodes().to_vec();
-        let gh_weights = gh.weights().to_vec();
+        let (z_grid, gh_nodes, gh_weights) = if analytic.iter().any(Option::is_none) {
+            if !transport_grid::dense_matrix_fits(n) {
+                return Err(BassMotError::InvalidInput("Bass Jacobian exceeds 256 MiB"));
+            }
+            let z_grid: Vec<_> = (0..n)
+                .map(|i| -config.z_max + 2.0 * config.z_max * (i as f64) / ((n - 1) as f64))
+                .collect();
+            let gh = probabilist_gauss_hermite(config.quad_order)
+                .map_err(|_| BassMotError::Numerical("Gauss-Hermite quadrature build failed"))?;
+            (z_grid, gh.nodes().to_vec(), gh.weights().to_vec())
+        } else {
+            (vec![], vec![], vec![])
+        };
         let any_derivs = forward.has_nonzero_derivative_lanes()
             || slices.iter().any(BassMarginalSlice::has_nonzero_derivs);
 
         let mut calibrated = Vec::with_capacity(slices.len());
-        let mut diagnostics = Vec::with_capacity(slices.len());
-
-        // Slice 0: [0, T_1], alpha_0 = delta_0, f_1(w) = q_1(w / sqrt(T_1)).
-        let t1 = expiries[0];
-        let nw = 4 * n - 3;
-        let sqrt_t1 = t1.sqrt();
-        let w1_max_t = sqrt_t1 * (config.z_max + 1.8);
-        let w1_grid: Vec<T> = (0..nw)
-            .map(|j| w1_max_t * (-1.0 + 2.0 * (j as f64) / ((nw - 1) as f64)))
+        let mut diagnostics: Vec<_> = expiries
+            .iter()
+            .map(|&expiry| BassSliceCalibrationDiagnostics {
+                expiry,
+                fixed_point_residual: 0.,
+                iterations: 0,
+                max_call_repricing_error: 0.,
+                max_martingale_error: 0.,
+            })
             .collect();
-        let mut log_f1_nodes = Vec::with_capacity(nw);
-        for &w in &w1_grid {
-            log_f1_nodes.push(prepared[0].log_quantile(w / sqrt_t1)?);
-        }
-        let log_f1_pchip = HarmonicPchip::try_new(w1_grid, log_f1_nodes)?;
-        calibrated.push(CalibratedBassSlice {
-            expiry: t1,
-            dt: t1,
-            use_z0_split: false,
-            psi_pchip: None,
-            log_f_pchip: log_f1_pchip,
-        });
-        diagnostics.push(BassSliceCalibrationDiagnostics {
-            expiry: t1,
-            fixed_point_residual: 0.0,
-            iterations: 0,
-            max_call_repricing_error: 0.0,
-            max_martingale_error: 0.0,
-        });
 
-        // Slices k = 1..M: Bass fixed-point iteration + damped Newton polish + IFT AD lift.
-        for k in 1..slices.len() {
-            let t_prev = expiries[k - 1];
+        let nw = 4 * n - 3;
+        for (k, step) in analytic.into_iter().enumerate() {
+            if let Some(step) = step {
+                calibrated.push(step);
+                continue;
+            }
             let t_curr = expiries[k];
-            let dt = t_curr - t_prev;
+            if k == 0 {
+                // Initial law is a point mass. The terminal map is the
+                // marginal quantile evaluated at the Brownian score.
+                let sqrt_t1 = t_curr.sqrt();
+                let w_max = sqrt_t1 * (config.z_max + 1.8);
+                let grid: Vec<T> = (0..nw)
+                    .map(|j| w_max * (-1.0 + 2.0 * (j as f64) / ((nw - 1) as f64)))
+                    .collect();
+                let nodes = grid
+                    .iter()
+                    .map(|&w| prepared[0].log_quantile(w / sqrt_t1))
+                    .collect::<Result<Vec<_>, _>>()?;
+                calibrated.push(BassStep::Interpolated(Box::new(CalibratedBassSlice {
+                    expiry: t_curr,
+                    dt: t_curr,
+                    use_z0_split: false,
+                    psi_pchip: None,
+                    log_f_pchip: HarmonicPchip::try_new(grid, nodes)?,
+                })));
+                continue;
+            }
+            let dt = t_curr - expiries[k - 1];
             let dt_f64 = dt.val();
             let sqrt_dt_f64 = dt_f64.sqrt();
 
@@ -2030,20 +2092,15 @@ impl<T: Real> BassLocalVolSurface<T> {
                 return Err(BassMotError::NonFinite);
             }
             let z_nodes_t: Vec<T> = z_grid.iter().map(|&z| T::from_f64(z)).collect();
-            calibrated.push(CalibratedBassSlice {
+            calibrated.push(BassStep::Interpolated(Box::new(CalibratedBassSlice {
                 expiry: t_curr,
                 dt,
                 use_z0_split: use_inverse_form,
                 psi_pchip: Some(HarmonicPchip::try_new(z_nodes_t, psi_t)?),
                 log_f_pchip: HarmonicPchip::try_new(w_grid_t, log_f_t)?,
-            });
-            diagnostics.push(BassSliceCalibrationDiagnostics {
-                expiry: t_curr,
-                fixed_point_residual: res_norm,
-                iterations: iters,
-                max_call_repricing_error: 0.0,
-                max_martingale_error: 0.0,
-            });
+            })));
+            diagnostics[k].fixed_point_residual = res_norm;
+            diagnostics[k].iterations = iters;
         }
 
         let mut surface = Self {
@@ -2057,6 +2114,9 @@ impl<T: Real> BassLocalVolSurface<T> {
         // Populate call repricing & martingale diagnostics in f64 (primal only).
         let primal = surface.primal_view();
         for k in 0..prepared.len() {
+            if matches!(surface.slices[k], BassStep::Lognormal { .. }) {
+                continue;
+            }
             let mut max_call_err = 0.0_f64;
             for strike in prepared[k].diagnostic_strikes_f64() {
                 let target = prepared[k].call_price_f64(strike);
@@ -2085,12 +2145,25 @@ impl<T: Real> BassLocalVolSurface<T> {
             slices: self
                 .slices
                 .iter()
-                .map(|s| CalibratedBassSlice {
-                    expiry: s.expiry.val(),
-                    dt: s.dt.val(),
-                    use_z0_split: s.use_z0_split,
-                    psi_pchip: s.psi_pchip.as_ref().map(HarmonicPchip::to_f64),
-                    log_f_pchip: s.log_f_pchip.to_f64(),
+                .map(|s| match s {
+                    BassStep::Lognormal {
+                        vol,
+                        forward_vol,
+                        dt,
+                    } => BassStep::Lognormal {
+                        vol: vol.val(),
+                        forward_vol: forward_vol.val(),
+                        dt: dt.val(),
+                    },
+                    BassStep::Interpolated(s) => {
+                        BassStep::Interpolated(Box::new(CalibratedBassSlice {
+                            expiry: s.expiry.val(),
+                            dt: s.dt.val(),
+                            use_z0_split: s.use_z0_split,
+                            psi_pchip: s.psi_pchip.as_ref().map(HarmonicPchip::to_f64),
+                            log_f_pchip: s.log_f_pchip.to_f64(),
+                        }))
+                    }
                 })
                 .collect(),
             diagnostics: Vec::new(),
@@ -2130,7 +2203,10 @@ impl<T: Real> BassLocalVolSurface<T> {
                 .iter()
                 .position(|e| tv <= e.val())
                 .unwrap_or(self.expiries.len() - 1);
-            let slice = &self.slices[k];
+            let slice = match &self.slices[k] {
+                BassStep::Lognormal { forward_vol, .. } => return Ok(*forward_vol),
+                BassStep::Interpolated(slice) => slice,
+            };
             // tv <= slice.expiry.val(), so tau = T_k - t >= 0 preserves exact AD lanes down to tau = 0.
             let tau = slice.expiry - t;
             let log_s = spot.ln();
@@ -2176,7 +2252,10 @@ impl<T: Real> BassLocalVolSurface<T> {
                     "spot_prev must be finite and positive",
                 ));
             }
-            let slice = &self.slices[slice_idx];
+            let slice = match &self.slices[slice_idx] {
+                BassStep::Lognormal { .. } => return Ok(spot_prev),
+                BassStep::Interpolated(slice) => slice,
+            };
             let w = invert_log_g(
                 &slice.log_f_pchip,
                 spot_prev.ln(),
@@ -2196,40 +2275,56 @@ impl<T: Real> BassLocalVolSurface<T> {
         })
     }
 
-    /// Builds a fixed primal breakpoint grid on `[z_lo, z_hi]` aligned to every
-    /// $C^1$ PCHIP knot, preserving `z_lo`, `0.0`, and `z_hi` exactly and subdividing
-    /// any gap wider than `1.0` so composite GL8 integrates every $C^\infty$ piece
-    /// to machine precision.
-    fn build_knot_grid(z_lo: f64, z_hi: f64, raw_knots: impl IntoIterator<Item = f64>) -> Vec<f64> {
+    // A PCHIP knot has matching values and slopes on its two sides.
+    // Motion of a knot first contributes at third order.
+    fn shifted_partition(
+        log_f: &HarmonicPchip<T>,
+        w0: T,
+        sqrt_dt: T,
+        gl: &GaussLegendreRule,
+    ) -> KnotAlignedPartition<T> {
+        let upper_slope = log_f.max_slope_from(w0.val()) * sqrt_dt.val();
+        let knots = Self::build_knot_grid(
+            -10.,
+            (upper_slope + 10.).max(10.),
+            log_f.xs().iter().map(|&w| {
+                if T::derivative_order() > 2 {
+                    (w - w0) / sqrt_dt
+                } else {
+                    T::from_f64((w.val() - w0.val()) / sqrt_dt.val())
+                }
+            }),
+        );
+        KnotAlignedPartition::build(knots, gl, |z| log_f.eval(w0 + sqrt_dt * z).exp())
+    }
+
+    /// Split at each PCHIP knot and at zero, with Gaussian steps of at most one.
+    fn build_knot_grid(z_lo: f64, z_hi: f64, raw_knots: impl IntoIterator<Item = T>) -> Vec<T> {
         const MAX_QUAD_GAP: f64 = 1.0;
         const KNOT_DEDUP_TOL: f64 = 1e-12;
         let mut pts = Vec::with_capacity(96);
-        pts.push(z_lo);
-        pts.push(0.0);
-        pts.push(z_hi);
-        for zk in raw_knots {
+        pts.push(T::from_f64(z_lo));
+        pts.push(T::zero());
+        pts.push(T::from_f64(z_hi));
+        for z in raw_knots {
+            let zk = z.val();
             if zk.is_finite()
                 && zk > z_lo + KNOT_DEDUP_TOL
                 && zk < z_hi - KNOT_DEDUP_TOL
                 && zk.abs() > KNOT_DEDUP_TOL
             {
-                pts.push(zk);
+                pts.push(z);
             }
         }
-        pts.sort_by(f64::total_cmp);
-        let mut deduped = Vec::with_capacity(pts.len());
-        for p in pts {
-            if deduped.last().is_none_or(|&prev| p - prev > KNOT_DEDUP_TOL) {
-                deduped.push(p);
-            }
-        }
-        let mut out = Vec::with_capacity(deduped.len() + 24);
-        out.push(deduped[0]);
-        for w in deduped.windows(2) {
+        pts.sort_by(|x, y| x.val().total_cmp(&y.val()));
+        pts.dedup_by(|next, prev| next.val() - prev.val() <= KNOT_DEDUP_TOL);
+        let mut out = Vec::with_capacity(pts.len() + 24);
+        out.push(pts[0]);
+        for w in pts.windows(2) {
             let (a, b) = (w[0], w[1]);
             let gap = b - a;
-            if gap > MAX_QUAD_GAP {
-                let sub = (gap / MAX_QUAD_GAP).ceil() as usize;
+            if gap.val() > MAX_QUAD_GAP {
+                let sub = (gap.val() / MAX_QUAD_GAP).ceil() as usize;
                 for s in 1..sub {
                     out.push(a + gap * (s as f64) / (sub as f64));
                 }
@@ -2240,9 +2335,8 @@ impl<T: Real> BassLocalVolSurface<T> {
     }
 
     /// Evaluates the calibrated marginal European call price $\mathbb{E}[(S_{T_k} - K)^+]$
-    /// using PCHIP-knot-aligned fixed-partition Gaussian quadrature and exact forward
-    /// normalization so $(F - K)^+ \le C \le F$, $\partial_K^2 C \ge 0$, and full
-    /// `<T: Real>` AD hold across all strikes and volatility regimes.
+    /// by splitting Gaussian quadrature at the strike and each PCHIP knot.
+    /// The same quadrature normalizes the model forward.
     ///
     /// Wrapped in [`TapeScope::rollback_on_err`] so error paths leave reverse tapes untouched.
     pub fn marginal_call_price(&self, slice_idx: usize, strike: T) -> Result<T, BassMotError> {
@@ -2255,168 +2349,117 @@ impl<T: Real> BassLocalVolSurface<T> {
                     "strike must be finite and positive",
                 ));
             }
-            let slice = &self.slices[slice_idx];
+            let slice = match &self.slices[slice_idx] {
+                BassStep::Lognormal { vol, .. } => {
+                    return finite(black76_undiscounted(
+                        self.forward,
+                        strike,
+                        *vol,
+                        self.expiries[slice_idx],
+                        true,
+                    ));
+                }
+                BassStep::Interpolated(slice) => slice,
+            };
             let sqrt_dt = slice.dt.sqrt();
-            let sqrt_dt_v = sqrt_dt.val();
             let gl = gauss_legendre(8);
-            let z_lo = -10.0_f64;
-            let use_put_parity = strike.val() < self.forward.val();
+            let put = strike.val() < self.forward.val();
+            let log_f = &slice.log_f_pchip;
 
-            match &slice.psi_pchip {
-                None => {
-                    let upper_slope_z = slice.log_f_pchip.max_slope_from(0.0) * sqrt_dt_v;
-                    let z_hi = (upper_slope_z + 10.0).max(10.0);
-                    let knots = Self::build_knot_grid(
-                        z_lo,
-                        z_hi,
-                        slice.log_f_pchip.xs().iter().map(|w| w.val() / sqrt_dt_v),
-                    );
-                    let part = KnotAlignedPartition::build(knots, gl.nodes(), gl.weights(), |z| {
-                        slice.log_f_pchip.eval(sqrt_dt * z).exp()
-                    });
-                    let model_forward = part.cond_mean;
-                    if !model_forward.all_lanes_finite() || model_forward.val() <= 0.0 {
-                        return Err(BassMotError::NonFinite);
-                    }
-                    let scale = self.forward / model_forward;
-                    let strike_eff = strike / scale;
-                    let w_k = slice.log_f_pchip.invert(strike_eff.ln())?;
-                    let z_star = w_k / sqrt_dt;
-                    if use_put_parity {
-                        let put =
-                            part.put_value(z_star, strike_eff, gl.nodes(), gl.weights(), |z| {
-                                slice.log_f_pchip.eval(sqrt_dt * z).exp()
-                            });
-                        Ok((self.forward - strike) + scale * put)
-                    } else {
-                        let call =
-                            part.call_value(z_star, strike_eff, gl.nodes(), gl.weights(), |z| {
-                                slice.log_f_pchip.eval(sqrt_dt * z).exp()
-                            });
-                        Ok(scale * call)
-                    }
+            let Some(psi) = &slice.psi_pchip else {
+                let part = Self::shifted_partition(log_f, T::zero(), sqrt_dt, &gl);
+                let model_forward = part.cond_mean;
+                if !model_forward.all_lanes_finite() || model_forward.val() <= 0. {
+                    return Err(BassMotError::NonFinite);
                 }
-                Some(psi) if slice.use_z0_split => {
-                    let psi_f64 = psi.to_f64();
-                    let psi_slope = psi.max_slope_from(0.0);
-                    let psi_zero = psi_f64.eval(0.0);
-                    let wt_sum: f64 = self.quad_weights.iter().sum();
-                    let mut nodes_data = Vec::with_capacity(self.quad_nodes.len());
-                    let mut model_forward = T::zero();
-                    for (&z, &wt) in self.quad_nodes.iter().zip(&self.quad_weights) {
-                        let wt_norm = wt / wt_sum;
-                        let shift_w = sqrt_dt * z;
-                        let shift_v = shift_w.val();
-                        let upper_slope_z =
-                            slice.log_f_pchip.max_slope_from(psi_zero + shift_v) * psi_slope;
-                        let z_hi = (upper_slope_z + 10.0).max(10.0);
-                        let w_lo_psi = psi_f64.eval(z_lo);
-                        let w_hi_psi = psi_f64.eval(z_hi);
-                        let mut raw_knots =
-                            Vec::with_capacity(psi.xs().len() + slice.log_f_pchip.xs().len());
-                        raw_knots.extend(psi.xs().iter().map(|z0| z0.val()));
-                        for w in slice.log_f_pchip.xs() {
-                            let target = w.val() - shift_v;
-                            if target > w_lo_psi && target < w_hi_psi {
-                                raw_knots.push(psi_f64.invert(target)?);
-                            }
+                let scale = self.forward / model_forward;
+                let k = strike / scale;
+                let z_star = log_f.invert(k.ln())? / sqrt_dt;
+                let value =
+                    scale * part.option(z_star, k, put, &gl, |z| log_f.eval(sqrt_dt * z).exp());
+                return Ok(if put {
+                    (self.forward - strike) + value
+                } else {
+                    value
+                });
+            };
+
+            // Split the wider of the two continuous integrals at the payoff kink.
+            let inverse = slice.use_z0_split.then(|| {
+                let p = psi.to_f64();
+                let zero = p.eval(0.);
+                let low = p.eval(-10.);
+                (p, zero, low, psi.max_slope_from(0.))
+            });
+            let wt_sum: f64 = self.quad_weights.iter().sum();
+            let mut pieces = Vec::with_capacity(self.quad_nodes.len());
+            let mut model_forward = T::zero();
+            for (&z, &wt) in self.quad_nodes.iter().zip(&self.quad_weights) {
+                let weight = wt / wt_sum;
+                let (shift, part) = if let Some((p, zero, low, slope)) = &inverse {
+                    let shift = sqrt_dt * z;
+                    let upper_slope = log_f.max_slope_from(zero + shift.val()) * slope;
+                    let z_hi = (upper_slope + 10.).max(10.);
+                    let high = p.eval(z_hi);
+                    let mut raw = Vec::with_capacity(psi.xs().len() + log_f.xs().len());
+                    raw.extend_from_slice(psi.xs());
+                    for &w in log_f.xs() {
+                        let target = w.val() - shift.val();
+                        if target > *low && target < high {
+                            raw.push(if T::derivative_order() > 2 {
+                                psi.invert(w - shift)?
+                            } else {
+                                T::from_f64(p.invert(target)?)
+                            });
                         }
-                        let knots = Self::build_knot_grid(z_lo, z_hi, raw_knots);
-                        let part =
-                            KnotAlignedPartition::build(knots, gl.nodes(), gl.weights(), |z0| {
-                                slice.log_f_pchip.eval(psi.eval(z0) + shift_w).exp()
-                            });
-                        model_forward += part.cond_mean * wt_norm;
-                        nodes_data.push((shift_w, wt_norm, part));
                     }
-                    if !model_forward.all_lanes_finite() || model_forward.val() <= 0.0 {
-                        return Err(BassMotError::NonFinite);
-                    }
-                    let scale = self.forward / model_forward;
-                    let strike_eff = strike / scale;
-                    let w_k = slice.log_f_pchip.invert(strike_eff.ln())?;
-                    let mut total = T::zero();
-                    for (shift_w, wt_norm, part) in &nodes_data {
-                        let z_star = psi.invert(w_k - *shift_w)?;
-                        let contrib = if use_put_parity {
-                            part.put_value(z_star, strike_eff, gl.nodes(), gl.weights(), |z0| {
-                                slice.log_f_pchip.eval(psi.eval(z0) + *shift_w).exp()
-                            })
-                        } else {
-                            part.call_value(z_star, strike_eff, gl.nodes(), gl.weights(), |z0| {
-                                slice.log_f_pchip.eval(psi.eval(z0) + *shift_w).exp()
-                            })
-                        };
-                        total += contrib * *wt_norm;
-                    }
-                    if use_put_parity {
-                        Ok((self.forward - strike) + scale * total)
-                    } else {
-                        Ok(scale * total)
-                    }
-                }
-                Some(psi) => {
-                    let wt_sum: f64 = self.quad_weights.iter().sum();
-                    let mut nodes_data = Vec::with_capacity(self.quad_nodes.len());
-                    let mut model_forward = T::zero();
-                    for (&z, &wt) in self.quad_nodes.iter().zip(&self.quad_weights) {
-                        let wt_norm = wt / wt_sum;
-                        let w0 = psi.eval(T::from_f64(z));
-                        let w0_v = w0.val();
-                        let upper_slope_z = slice.log_f_pchip.max_slope_from(w0_v) * sqrt_dt_v;
-                        let z_hi = (upper_slope_z + 10.0).max(10.0);
-                        let knots = Self::build_knot_grid(
-                            z_lo,
-                            z_hi,
-                            slice
-                                .log_f_pchip
-                                .xs()
-                                .iter()
-                                .map(|w| (w.val() - w0_v) / sqrt_dt_v),
-                        );
-                        let part =
-                            KnotAlignedPartition::build(knots, gl.nodes(), gl.weights(), |z1| {
-                                slice.log_f_pchip.eval(w0 + sqrt_dt * z1).exp()
-                            });
-                        model_forward += part.cond_mean * wt_norm;
-                        nodes_data.push((w0, wt_norm, part));
-                    }
-                    if !model_forward.all_lanes_finite() || model_forward.val() <= 0.0 {
-                        return Err(BassMotError::NonFinite);
-                    }
-                    let scale = self.forward / model_forward;
-                    let strike_eff = strike / scale;
-                    let w_k = slice.log_f_pchip.invert(strike_eff.ln())?;
-                    let mut total = T::zero();
-                    for (w0, wt_norm, part) in &nodes_data {
-                        let z_star = (w_k - *w0) / sqrt_dt;
-                        let contrib = if use_put_parity {
-                            part.put_value(z_star, strike_eff, gl.nodes(), gl.weights(), |z1| {
-                                slice.log_f_pchip.eval(*w0 + sqrt_dt * z1).exp()
-                            })
-                        } else {
-                            part.call_value(z_star, strike_eff, gl.nodes(), gl.weights(), |z1| {
-                                slice.log_f_pchip.eval(*w0 + sqrt_dt * z1).exp()
-                            })
-                        };
-                        total += contrib * *wt_norm;
-                    }
-                    if use_put_parity {
-                        Ok((self.forward - strike) + scale * total)
-                    } else {
-                        Ok(scale * total)
-                    }
-                }
+                    let knots = Self::build_knot_grid(-10., z_hi, raw);
+                    let part = KnotAlignedPartition::build(knots, &gl, |z0| {
+                        log_f.eval(psi.eval(z0) + shift).exp()
+                    });
+                    (shift, part)
+                } else {
+                    let w0 = psi.eval(T::from_f64(z));
+                    (w0, Self::shifted_partition(log_f, w0, sqrt_dt, &gl))
+                };
+                model_forward += part.cond_mean * weight;
+                pieces.push((shift, weight, part));
             }
+            if !model_forward.all_lanes_finite() || model_forward.val() <= 0. {
+                return Err(BassMotError::NonFinite);
+            }
+            let scale = self.forward / model_forward;
+            let k = strike / scale;
+            let w_k = log_f.invert(k.ln())?;
+            let mut total = T::zero();
+            for (shift, weight, part) in pieces {
+                let value = if slice.use_z0_split {
+                    let z_star = psi.invert(w_k - shift)?;
+                    part.option(z_star, k, put, &gl, |z| {
+                        log_f.eval(psi.eval(z) + shift).exp()
+                    })
+                } else {
+                    let z_star = (w_k - shift) / sqrt_dt;
+                    part.option(z_star, k, put, &gl, |z| {
+                        log_f.eval(shift + sqrt_dt * z).exp()
+                    })
+                };
+                total += value * weight;
+            }
+            Ok(if put {
+                (self.forward - strike) + scale * total
+            } else {
+                scale * total
+            })
         })
     }
 
     /// Prices an undiscounted forward-start call $\mathbb{E}[(S_{T_{\mathrm{end}}}/S_{T_{\mathrm{start}}} - \kappa)^+]$
     /// under the calibrated Bass local volatility model.
     ///
-    /// For consecutive slices (`end_slice == start_slice + 1`), evaluates exact
-    /// knot-aligned fixed-partition quadrature with full `<T: Real>` AD. For wider
-    /// gaps, uses exact antithetic Bass Monte Carlo.
+    /// Adjacent intervals use the lognormal formula or knot-aligned quadrature.
+    /// Wider gaps use antithetic Bass Monte Carlo. The martingale identity
+    /// fixes the zero-strike price for every pair of dates.
     ///
     /// Wrapped in [`TapeScope::rollback_on_err`] so error paths leave reverse tapes untouched.
     pub fn price_forward_start_call(
@@ -2436,41 +2479,37 @@ impl<T: Real> BassLocalVolSurface<T> {
                     "forward-start strike must be finite and nonnegative",
                 ));
             }
+            if rel_strike.val() == 0. {
+                return Ok(T::one() - rel_strike);
+            }
             if end_slice == start_slice + 1 {
-                if rel_strike.val() == 0.0 {
-                    // Exact E[S_{end}/S_{start} - kappa] = 1 - kappa preserves d/dkappa = -1.
-                    return Ok(T::one() - rel_strike);
-                }
-                let slice = &self.slices[end_slice];
+                let slice = match &self.slices[end_slice] {
+                    BassStep::Lognormal {
+                        forward_vol, dt, ..
+                    } => {
+                        return finite(black76_undiscounted(
+                            T::one(),
+                            rel_strike,
+                            *forward_vol,
+                            *dt,
+                            true,
+                        ));
+                    }
+                    BassStep::Interpolated(slice) => slice,
+                };
                 let psi = slice
                     .psi_pchip
                     .as_ref()
                     .ok_or(BassMotError::Numerical("missing Bass psi map"))?;
                 let sqrt_dt = slice.dt.sqrt();
-                let sqrt_dt_v = sqrt_dt.val();
                 let gl = gauss_legendre(8);
-                let z_lo = -10.0_f64;
                 let wt_sum: f64 = self.quad_weights.iter().sum();
                 let use_put_parity = rel_strike.val() < 1.0;
                 let mut total = T::zero();
                 for (&z, &wt) in self.quad_nodes.iter().zip(&self.quad_weights) {
                     let wt_norm = wt / wt_sum;
                     let w0 = psi.eval(T::from_f64(z));
-                    let w0_v = w0.val();
-                    let upper_slope_z = slice.log_f_pchip.max_slope_from(w0_v) * sqrt_dt_v;
-                    let z_hi = (upper_slope_z + 10.0).max(10.0);
-                    let knots = Self::build_knot_grid(
-                        z_lo,
-                        z_hi,
-                        slice
-                            .log_f_pchip
-                            .xs()
-                            .iter()
-                            .map(|w| (w.val() - w0_v) / sqrt_dt_v),
-                    );
-                    let part = KnotAlignedPartition::build(knots, gl.nodes(), gl.weights(), |z1| {
-                        slice.log_f_pchip.eval(w0 + sqrt_dt * z1).exp()
-                    });
+                    let part = Self::shifted_partition(&slice.log_f_pchip, w0, sqrt_dt, &gl);
                     let s_prev = part.cond_mean;
                     if !s_prev.all_lanes_finite() || s_prev.val() <= 0.0 {
                         return Err(BassMotError::NonFinite);
@@ -2485,15 +2524,9 @@ impl<T: Real> BassLocalVolSurface<T> {
                     } else {
                         let w_k = slice.log_f_pchip.invert(k_eff.ln())?;
                         let z_star = (w_k - w0) / sqrt_dt;
-                        if use_put_parity {
-                            part.put_value(z_star, k_eff, gl.nodes(), gl.weights(), |z1| {
-                                slice.log_f_pchip.eval(w0 + sqrt_dt * z1).exp()
-                            }) / s_prev
-                        } else {
-                            part.call_value(z_star, k_eff, gl.nodes(), gl.weights(), |z1| {
-                                slice.log_f_pchip.eval(w0 + sqrt_dt * z1).exp()
-                            }) / s_prev
-                        }
+                        part.option(z_star, k_eff, use_put_parity, &gl, |z1| {
+                            slice.log_f_pchip.eval(w0 + sqrt_dt * z1).exp()
+                        }) / s_prev
                     };
                     total += contrib * wt_norm;
                 }
@@ -2503,7 +2536,10 @@ impl<T: Real> BassLocalVolSurface<T> {
                 return Ok(total);
             }
             let mc = self.price_payoff_mc(
-                |path| (path[end_slice] / path[start_slice] - rel_strike).max_val(T::zero()),
+                |path| {
+                    forward_start_gap(path[start_slice], path[end_slice], rel_strike)
+                        .max_val(T::zero())
+                },
                 32_768,
                 0xB455_F570,
             )?;
@@ -2531,7 +2567,16 @@ impl<T: Real> BassLocalVolSurface<T> {
             }
             let m = self.slices.len();
             let rng = PhiloxRng::new(seed);
-            let sqrt_dts: Vec<T> = self.slices.iter().map(|s| s.dt.sqrt()).collect();
+            let scales: Vec<T> = self
+                .slices
+                .iter()
+                .map(|s| match s {
+                    BassStep::Lognormal {
+                        forward_vol, dt, ..
+                    } => *forward_vol * dt.sqrt(),
+                    BassStep::Interpolated(slice) => slice.dt.sqrt(),
+                })
+                .collect();
             let mut paths = [vec![T::zero(); m], vec![T::zero(); m]];
             let mut z_draws = vec![0.; m];
             let mut stats = AntitheticStats::new(true);
@@ -2561,19 +2606,39 @@ impl<T: Real> BassLocalVolSurface<T> {
                 }
                 let lanes = if p < num_paths / 2 { 2 } else { 1 };
                 for (path, sign) in paths[..lanes].iter_mut().zip([1., -1.]) {
-                    let w1 = sqrt_dts[0] * (sign * z_draws[0]);
-                    path[0] = self.slices[0].log_f_pchip.eval(w1).exp();
-                    for k in 1..m {
-                        let w_prev = invert_log_g(
-                            &self.slices[k].log_f_pchip,
-                            path[k - 1].ln(),
-                            0.0,
-                            self.slices[k].dt,
-                            &self.quad_nodes,
-                            &self.quad_weights,
-                        )?;
-                        let w_next = w_prev + sqrt_dts[k] * (sign * z_draws[k]);
-                        path[k] = self.slices[k].log_f_pchip.eval(w_next).exp();
+                    let mut previous = self.forward;
+                    for (k, step) in self.slices.iter().enumerate() {
+                        let dw = scales[k] * (sign * z_draws[k]);
+                        let spot = match step {
+                            BassStep::Lognormal { .. } => {
+                                let change = dw - scales[k] * scales[k] * 0.5;
+                                if change.val().abs() < 700. {
+                                    previous * change.exp()
+                                } else {
+                                    (previous.ln() + change).exp()
+                                }
+                            }
+                            BassStep::Interpolated(slice) => {
+                                let w = if k == 0 {
+                                    T::zero()
+                                } else {
+                                    invert_log_g(
+                                        &slice.log_f_pchip,
+                                        previous.ln(),
+                                        0.,
+                                        slice.dt,
+                                        &self.quad_nodes,
+                                        &self.quad_weights,
+                                    )?
+                                };
+                                slice.log_f_pchip.eval(w + dw).exp()
+                            }
+                        };
+                        if !spot.all_lanes_finite() || spot.val() <= 0. {
+                            return Err(BassMotError::Numerical("unrepresentable Bass path value"));
+                        }
+                        path[k] = spot;
+                        previous = spot;
                     }
                 }
                 let first = sample(&paths[0])?;
@@ -2669,7 +2734,7 @@ fn eval_cliquet_payoff<T: Real>(
     let mut prev = forward;
     let mut acc = T::zero();
     for &s in path {
-        let ret = s / prev - T::one();
+        let ret = forward_start_gap(prev, s, T::one());
         acc += ret.max_val(local_floor).min_val(local_cap);
         prev = s;
     }
@@ -2811,8 +2876,6 @@ struct MotTopology {
 }
 
 impl MotTopology {
-    const MAX_PATHS: usize = 200_000;
-
     fn build(marginals: &[DiscreteMarginal<f64>]) -> Result<Self, BassMotError> {
         let m = marginals.len();
         if m < 2 {
@@ -2821,9 +2884,6 @@ impl MotTopology {
             ));
         }
         let mut dims = Vec::with_capacity(m);
-        let mut x_min = f64::INFINITY;
-        let mut x_max = f64::NEG_INFINITY;
-        let mut means = Vec::with_capacity(m);
         let mut input_prob_mismatch = 0.0_f64;
         for marg in marginals {
             let n = marg.support.len();
@@ -2858,173 +2918,42 @@ impl MotTopology {
                 ));
             }
             input_prob_mismatch = input_prob_mismatch.max(pm);
-            let mut mean = 0.0;
-            for (&x, &p) in marg.support.iter().zip(&marg.probabilities) {
-                if p > 0.0 {
-                    x_min = x_min.min(x);
-                    x_max = x_max.max(x);
-                    mean += p * x;
-                }
-            }
-            means.push(mean);
             dims.push(n);
         }
-        let x_scale = (x_max - x_min).max(1e-12);
-        if !x_scale.is_finite() {
-            return Err(BassMotError::NonFinite);
+        // Every returned hedge is indexed by the full row-major prefix,
+        // even when a contact or an inactive atom leaves few reachable paths.
+        let mut prefix_counts = Vec::with_capacity(m - 1);
+        let mut prod = 1usize;
+        for &d in &dims[..m - 1] {
+            prod = prod.checked_mul(d).filter(|&n| n <= MAX_PATHS).ok_or(
+                BassMotError::InvalidInput("discrete hedge prefix exceeds 200,000 paths"),
+            )?;
+            prefix_counts.push(prod);
         }
-        let mean_f64 = means[0];
+
+        let mut allowed_edges = Vec::with_capacity(m - 1);
+        let mut pinned_u = vec![vec![false; dims[0]]];
+        let mut x_scale = 0.0_f64;
         let mut input_mean_mismatch = 0.0_f64;
-        for &mu in &means {
-            let dm = (mu - mean_f64).abs();
-            if dm > 1e-9 * x_scale.max(1.0) {
-                return Err(BassMotError::ConvexOrderViolation);
-            }
-            input_mean_mismatch = input_mean_mismatch.max(dm / x_scale);
-        }
-
-        // Check discrete convex order between consecutive marginals, detect true
-        // irreducible-component contacts, and record per-component gauge pins for u_{t+1}.
-        let mut allowed_edges: Vec<Vec<Vec<usize>>> = Vec::with_capacity(m - 1);
-        let mut pinned_u: Vec<Vec<bool>> = dims.iter().map(|&d| vec![false; d]).collect();
-        for t in 0..m - 1 {
-            let a = &marginals[t];
-            let b = &marginals[t + 1];
-            let active_a: Vec<usize> = (0..dims[t]).filter(|&i| a.probabilities[i] > 0.0).collect();
-            let active_b: Vec<usize> = (0..dims[t + 1])
-                .filter(|&j| b.probabilities[j] > 0.0)
-                .collect();
-            if active_a.is_empty() || active_b.is_empty() {
-                return Err(BassMotError::InvalidInput("empty active marginal support"));
-            }
-            let x_min_a = a.support[active_a[0]];
-            let x_max_a = a.support[*active_a.last().unwrap()];
-            let y_min_b = b.support[active_b[0]];
-            let y_max_b = b.support[*active_b.last().unwrap()];
-            if x_min_a < y_min_b - 1e-11 * x_scale || x_max_a > y_max_b + 1e-11 * x_scale {
-                return Err(BassMotError::ConvexOrderViolation);
-            }
-            let call = |marg: &DiscreteMarginal<f64>, k: f64| -> f64 {
-                marg.support
-                    .iter()
-                    .zip(&marg.probabilities)
-                    .map(|(&x, &p)| p * (x - k).max(0.0))
-                    .sum()
-            };
-            let mut strikes: Vec<f64> = active_a
-                .iter()
-                .map(|&i| a.support[i])
-                .chain(active_b.iter().map(|&j| b.support[j]))
-                .collect();
-            strikes.sort_by(f64::total_cmp);
-            strikes.dedup();
-            let neg_tol = (1e-10 * x_scale)
-                .max(2.0 * ((means[t] - means[t + 1]).max(0.0) + x_scale * input_prob_mismatch));
-            // Outer support endpoints always bracket all active atoms of a.
-            let mut contacts = vec![y_min_b];
-            for k in strikes {
-                let gap = call(b, k) - call(a, k);
-                if gap < -neg_tol {
-                    return Err(BassMotError::ConvexOrderViolation);
+        for pair in marginals.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            let step = martingale_step(
+                (&a.support, &a.probabilities),
+                (&b.support, &b.probabilities),
+                input_prob_mismatch,
+                1e-9,
+            )
+            .map_err(|error| match error {
+                GridError::TooLarge => {
+                    BassMotError::InvalidInput("discrete path space exceeds 200,000 paths")
                 }
-                if k > y_min_b && k < y_max_b && gap <= 1e-14 * x_scale {
-                    // Verify true global minimum of C_b - C_a via left/right CDF slopes and atom mass:
-                    // F_b(k-) <= F_a(k-), F_b(k) >= F_a(k), and p_b(k) >= p_a(k).
-                    let scan_cdf =
-                        |marg: &DiscreteMarginal<f64>, active: &[usize]| -> (f64, f64, f64) {
-                            let (mut f_left, mut p_at) = (0.0, 0.0);
-                            for &idx in active {
-                                let x = marg.support[idx];
-                                let p = marg.probabilities[idx];
-                                if x < k {
-                                    f_left += p;
-                                } else if x == k {
-                                    p_at += p;
-                                }
-                            }
-                            (f_left, p_at, f_left + p_at)
-                        };
-                    let (fa_left, pa_at, fa_right) = scan_cdf(a, &active_a);
-                    let (fb_left, pb_at, fb_right) = scan_cdf(b, &active_b);
-                    let tol_l = 1e-14 * fa_left.min(1.0 - fa_left).max(0.0);
-                    let tol_r = 1e-14 * fa_right.min(1.0 - fa_right).max(0.0);
-                    let mass_ok = pa_at == 0.0 || pb_at >= pa_at * (1.0 - 1e-12);
-                    if fb_left <= fa_left + tol_l && fb_right >= fa_right - tol_r && mass_ok {
-                        contacts.push(k);
-                    }
-                }
-            }
-            if y_max_b > y_min_b {
-                contacts.push(y_max_b);
-            }
-
-            let mut edges_t = Vec::with_capacity(dims[t]);
-            let mut reached_b = vec![false; dims[t + 1]];
-            for (i, &xi) in a.support.iter().enumerate() {
-                let mut row = Vec::new();
-                if a.probabilities[i] > 0.0 {
-                    let left = if xi <= y_min_b {
-                        y_min_b
-                    } else {
-                        contacts
-                            .iter()
-                            .copied()
-                            .filter(|&c| c <= xi)
-                            .fold(y_min_b, f64::max)
-                    };
-                    let right = if xi >= y_max_b {
-                        y_max_b
-                    } else {
-                        contacts
-                            .iter()
-                            .copied()
-                            .filter(|&c| c >= xi)
-                            .fold(y_max_b, f64::min)
-                    };
-                    if left == right {
-                        // Exact contact atom (boundary or interior): must stay put at left.
-                        let target_j = active_b
-                            .iter()
-                            .copied()
-                            .min_by(|&j1, &j2| {
-                                (b.support[j1] - left)
-                                    .abs()
-                                    .total_cmp(&(b.support[j2] - left).abs())
-                            })
-                            .filter(|&j| (b.support[j] - left).abs() <= 1e-11 * x_scale)
-                            .ok_or(BassMotError::ConvexOrderViolation)?;
-                        if b.probabilities[target_j] + 1e-9 < a.probabilities[i] {
-                            return Err(BassMotError::ConvexOrderViolation);
-                        }
-                        row.push(target_j);
-                        reached_b[target_j] = true;
-                        pinned_u[t + 1][target_j] = true;
-                    } else {
-                        for &j in &active_b {
-                            let yj = b.support[j];
-                            if yj >= left && yj <= right {
-                                row.push(j);
-                                reached_b[j] = true;
-                            }
-                        }
-                        if row.len() < 2
-                            || b.support[row[0]] >= xi
-                            || b.support[*row.last().unwrap()] <= xi
-                        {
-                            return Err(BassMotError::ConvexOrderViolation);
-                        }
-                        // Pin the two endpoint states of this irreducible component in u_{t+1}
-                        // to eliminate its exact 2 constant/affine martingale gauge DOFs.
-                        pinned_u[t + 1][row[0]] = true;
-                        pinned_u[t + 1][*row.last().unwrap()] = true;
-                    }
-                }
-                edges_t.push(row);
-            }
-            if active_b.iter().any(|&j| !reached_b[j]) {
-                return Err(BassMotError::ConvexOrderViolation);
-            }
-            allowed_edges.push(edges_t);
+                GridError::Mean | GridError::Order => BassMotError::ConvexOrderViolation,
+                GridError::Numerical => BassMotError::Numerical("martingale grid scaling"),
+            })?;
+            x_scale = x_scale.max(step.scale);
+            input_mean_mismatch = input_mean_mismatch.max(step.mean_error);
+            allowed_edges.push(step.edges);
+            pinned_u.push(step.endpoints);
         }
 
         // Enumerate admissible paths via DFS with path-space size guard.
@@ -3038,7 +2967,7 @@ impl MotTopology {
             let depth = prefix.len();
             if depth == m {
                 paths.push(prefix);
-                if paths.len() > Self::MAX_PATHS {
+                if paths.len() > MAX_PATHS {
                     return Err(BassMotError::InvalidInput(
                         "discrete path space exceeds 200,000 paths",
                     ));
@@ -3056,12 +2985,6 @@ impl MotTopology {
             return Err(BassMotError::ConvexOrderViolation);
         }
 
-        let mut prefix_counts = Vec::with_capacity(m - 1);
-        let mut prod = 1usize;
-        for &d in &dims[..m - 1] {
-            prod *= d;
-            prefix_counts.push(prod);
-        }
         let mut path_prefixes = Vec::with_capacity(paths.len());
         let mut prefix_has_neg = prefix_counts
             .iter()
@@ -3225,7 +3148,6 @@ struct EntropicEval {
     obj: f64,
     grad: Vec<f64>,
     hess: Option<DMatrix<f64>>,
-    pi: Vec<f64>,
 }
 
 /// Evaluates the normalized entropic dual objective, gradient, Hessian, and coupling in `f64`.
@@ -3306,12 +3228,7 @@ fn entropic_dual_eval_f64(
         }
     }
     let obj = eps_norm * (sum_pi - 1.0) - lin;
-    Ok(EntropicEval {
-        obj,
-        grad,
-        hess,
-        pi,
-    })
+    Ok(EntropicEval { obj, grad, hess })
 }
 
 /// Evaluates the normalized entropic KKT stationarity gradient and coupling in `<T: Real>`.
@@ -3450,6 +3367,82 @@ fn sinkhorn_warm_start(
     }
 }
 
+type HedgedPlan<T> = (Vec<T>, MultiPeriodMotDualHedge<T>);
+
+// If every row has one successor, or a two-date step has only binary
+// rows or a single moving row, the constraints determine all masses.
+// Interpolate the Gibbs payoff between the two pinned target knots.
+fn determined_plan<T: Real>(
+    topo: &MotTopology,
+    marginals: &[DiscreteMarginal<T>],
+    payoff: &[T],
+    penalty: T,
+) -> Result<Option<HedgedPlan<T>>, BassMotError> {
+    let rows = topo.paths.chunk_by(|x, y| x[0] == y[0]);
+    let moving = rows.clone().filter(|row| row.len() > 1).count();
+    let single = moving == 1;
+    if moving > 0 && (marginals.len() > 2 || (!single && rows.clone().any(|r| r.len() > 2))) {
+        return Ok(None);
+    }
+    let a = &marginals[0];
+    let b = &marginals[1];
+    let mut remaining = b.probabilities.clone();
+    if single {
+        for row in rows.clone().filter(|row| row.len() == 1) {
+            remaining[row[0][1]] -= a.probabilities[row[0][0]];
+        }
+    }
+    let mut pi = Vec::with_capacity(topo.paths.len());
+    let mut u = topo
+        .dims
+        .iter()
+        .map(|&n| vec![T::zero(); n])
+        .collect::<Vec<_>>();
+    let mut h = topo
+        .prefix_counts
+        .iter()
+        .map(|&n| vec![T::zero(); n])
+        .collect::<Vec<_>>();
+    for row in rows {
+        let i = row[0][0];
+        let p = a.probabilities[i];
+        let first = pi.len();
+        if row.len() == 1 {
+            pi.push(p);
+            u[0][i] = payoff[first] + penalty * p.ln();
+            continue;
+        }
+        let x = a.support[i];
+        let l = b.support[row[0][1]];
+        let r = b.support[row[row.len() - 1][1]];
+        if row.len() == 2 {
+            pi.push(p * ((r - x) / (r - l)));
+            pi.push(p * ((x - l) / (r - l)));
+        } else {
+            pi.extend(row.iter().map(|path| remaining[path[1]]));
+        }
+        if pi[first..].iter().any(|p| p.val() <= 0.) {
+            return Err(BassMotError::Numerical("unresolved mass on a moving row"));
+        }
+        let gibbs = |k: usize| payoff[k] + penalty * pi[k].ln();
+        let base = gibbs(first);
+        let slope = (gibbs(pi.len() - 1) - base) / (r - l);
+        u[0][i] = base + slope * (x - l);
+        h[0][i] = slope;
+        for (k, path) in row.iter().enumerate().take(row.len() - 1).skip(1) {
+            let j = path[1];
+            u[1][j] = gibbs(first + k) - base - slope * (b.support[j] - l);
+        }
+    }
+    Ok(Some((
+        pi,
+        MultiPeriodMotDualHedge {
+            static_potentials: u,
+            dynamic_hedges: h,
+        },
+    )))
+}
+
 /// Solves one entropic MOT direction ($\min \mathbb{E}_\pi[\mathrm{sign}\cdot\Phi] - \varepsilon S(\pi)$)
 /// via $\varepsilon$-continuation, stabilized log-domain Sinkhorn scaling, damped Newton, and IFT AD.
 #[allow(clippy::too_many_arguments)]
@@ -3466,8 +3459,30 @@ fn solve_entropic_direction<T: Real>(
     tol: f64,
     any_derivs: bool,
 ) -> Result<(T, T, MultiPeriodMotDualHedge<T>, f64, f64), BassMotError> {
+    if let Some((pi, hedge)) = determined_plan(topo, marginals_t, payoffs_t, eps_t * sign)? {
+        return finish_entropic(
+            topo,
+            marginals_f64,
+            marginals_t,
+            payoffs_t,
+            eps_t * sign,
+            tol,
+            &pi,
+            hedge,
+        );
+    }
+    if !transport_grid::dense_matrix_fits(topo.n_vars) {
+        return Err(BassMotError::InvalidInput(
+            "entropic Hessian exceeds 256 MiB",
+        ));
+    }
     let norm_cost_f64: Vec<f64> = payoffs_f64.iter().map(|&c| sign * c / c_scale).collect();
     let target_eps = eps_t.val() / c_scale;
+    if target_eps == 0. {
+        return Err(BassMotError::Numerical(
+            "unrepresentable normalized regularization",
+        ));
+    }
     let nv = topo.n_vars;
     let mut theta = vec![0.0; nv];
 
@@ -3500,7 +3515,6 @@ fn solve_entropic_direction<T: Real>(
             mut obj,
             mut grad,
             hess: mut hess_opt,
-            ..
         } = entropic_dual_eval_f64(topo, marginals_f64, &norm_cost_f64, &theta, stage_eps, true)?;
         let mut g_norm = grad.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         let mut damping = 1e-10;
@@ -3587,41 +3601,23 @@ fn solve_entropic_direction<T: Real>(
         }
     }
 
-    // Verify full primal marginal and martingale feasibility (including pinned gauge states).
-    let EntropicEval {
-        hess: hess_star,
-        pi: pi_f64,
-        ..
-    } = entropic_dual_eval_f64(
-        topo,
-        marginals_f64,
-        &norm_cost_f64,
-        &theta,
-        target_eps,
-        true,
-    )?;
-    let (marg_err, mart_err) = check_coupling_feasibility(
-        &topo.dims,
-        &topo.prefix_counts,
-        &topo.paths,
-        &topo.path_prefixes,
-        marginals_f64,
-        &pi_f64,
-    );
-    let feas_tol =
-        (10.0 * tol).max(1e-12) + 4.0 * (topo.input_prob_mismatch + topo.input_mean_mismatch);
-    if marg_err > feas_tol || mart_err / topo.x_scale > feas_tol {
-        return Err(BassMotError::NotConverged);
-    }
-
     // Implicit Function Theorem AD lift of converged dual optimum theta* in <T: Real>.
     // Always use SVD with relative singular-value cutoff (never zero-tolerance LU try_inverse)
     // so any residual near-nullspace is cleanly pseudoinverted without O(1e16) blowup.
-    let norm_cost_t: Vec<T> = payoffs_t.iter().map(|&c| c * (sign / c_scale)).collect();
+    let norm_cost_t: Vec<T> = payoffs_t.iter().map(|&c| c * sign / c_scale).collect();
     let eps_norm_t = eps_t / c_scale;
     let mut theta_t: Vec<T> = theta.iter().map(|&v| T::from_f64(v)).collect();
     if any_derivs && nv > 0 {
-        let hmat = hess_star.unwrap();
+        let hmat = entropic_dual_eval_f64(
+            topo,
+            marginals_f64,
+            &norm_cost_f64,
+            &theta,
+            target_eps,
+            true,
+        )?
+        .hess
+        .unwrap();
         let svd = hmat.svd(true, true);
         let sigma_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
         if !sigma_max.is_finite() || sigma_max <= 0.0 {
@@ -3638,20 +3634,59 @@ fn solve_entropic_direction<T: Real>(
     }
     let (_, pi_t) = entropic_kkt_grad_t(topo, marginals_t, &norm_cost_t, &theta_t, eps_norm_t)?;
     let hedge = topo.unpack_hedge(&theta_t, c_scale, sign);
-    let mut dual_val = T::zero();
-    for (t, marg) in marginals_t.iter().enumerate() {
-        for (i, &p) in marg.probabilities.iter().enumerate() {
-            dual_val += p * hedge.static_potentials[t][i];
-        }
+    finish_entropic(
+        topo,
+        marginals_f64,
+        marginals_t,
+        payoffs_t,
+        eps_t * sign,
+        tol,
+        &pi_t,
+        hedge,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_entropic<T: Real>(
+    topo: &MotTopology,
+    marginals_f64: &[DiscreteMarginal<f64>],
+    marginals_t: &[DiscreteMarginal<T>],
+    payoffs_t: &[T],
+    penalty: T,
+    tol: f64,
+    pi_t: &[T],
+    hedge: MultiPeriodMotDualHedge<T>,
+) -> Result<(T, T, MultiPeriodMotDualHedge<T>, f64, f64), BassMotError> {
+    let pi_f64 = pi_t.iter().map(|p| p.val()).collect::<Vec<_>>();
+    let (marg_err, mart_err, _) = check_coupling_feasibility(
+        topo,
+        &topo.paths,
+        &topo.path_prefixes,
+        marginals_f64,
+        &pi_f64,
+    );
+    let feas_tol =
+        (10.0 * tol).max(1e-12) + 4.0 * (topo.input_prob_mismatch + topo.input_mean_mismatch);
+    if marg_err > feas_tol || mart_err / topo.x_scale > feas_tol {
+        return Err(BassMotError::NotConverged);
     }
-    // Include stationary sum(pi)-1 correction so envelope theorem holds identically.
-    let mut sum_pi_t = T::zero();
-    let mut primal_exp = T::zero();
-    for (&w, &c) in pi_t.iter().zip(payoffs_t) {
-        sum_pi_t += w;
-        primal_exp += w * c;
-    }
-    let entropic_bound = dual_val - eps_t * (sum_pi_t - T::one()) * sign;
+
+    let cost_terms = marginals_t
+        .iter()
+        .zip(&hedge.static_potentials)
+        .flat_map(|(m, row)| m.probabilities.iter().zip(row))
+        .map(|(&w, &u)| (ScaledJetCoeff::from_f64(1.), [w, u]))
+        .collect::<Vec<_>>();
+    let dual_val = T::sum_products(&cost_terms);
+    let sum_pi_t = pi_t.iter().copied().fold(T::zero(), |a, b| a + b);
+    let primal_terms = pi_t
+        .iter()
+        .zip(payoffs_t)
+        .map(|(&w, &p)| (ScaledJetCoeff::from_f64(1.), [w, p]))
+        .collect::<Vec<_>>();
+    let primal_exp = T::sum_products(&primal_terms);
+    // Stationary correction preserves the envelope identity at finite tolerance.
+    let entropic_bound = dual_val - penalty * (sum_pi_t - T::one());
     if !entropic_bound.all_lanes_finite()
         || !primal_exp.all_lanes_finite()
         || hedge
@@ -3667,13 +3702,13 @@ fn solve_entropic_direction<T: Real>(
 }
 
 fn check_coupling_feasibility(
-    dims: &[usize],
-    prefix_counts: &[usize],
+    topo: &MotTopology,
     paths: &[Vec<usize>],
     path_prefixes: &[Vec<usize>],
     marginals: &[DiscreteMarginal<f64>],
     pi: &[f64],
-) -> (f64, f64) {
+) -> (f64, f64, f64) {
+    let dims = &topo.dims;
     let m = dims.len();
     let mut max_marg = 0.0_f64;
     for (t, marg) in marginals.iter().enumerate() {
@@ -3686,18 +3721,28 @@ fn check_coupling_feasibility(
         }
     }
     let mut max_mart = 0.0_f64;
+    let mut imbalance = 0.0_f64;
     for t in 0..m - 1 {
-        let mut sums = vec![0.0; prefix_counts[t]];
+        let mut flows = vec![(0.0, 0.0); topo.prefix_counts[t]];
         for (p_idx, path) in paths.iter().enumerate() {
             let pid = path_prefixes[p_idx][t];
             let dx = marginals[t + 1].support[path[t + 1]] - marginals[t].support[path[t]];
-            sums[pid] += pi[p_idx] * dx;
+            if pi[p_idx] > 0. {
+                let w = pi[p_idx] * dx;
+                flows[pid].0 += w;
+                flows[pid].1 += w.abs();
+            }
         }
-        for s in sums {
-            max_mart = max_mart.max(s.abs());
+        for (pid, (net, gross)) in flows.into_iter().enumerate() {
+            max_mart = max_mart.max(net.abs());
+            // A small absolute residual can be the entire crossing
+            // when a contact forces almost every path to stay put.
+            let p = marginals[t].probabilities[pid % dims[t]];
+            let residual = (net.abs() - 1e-8 * gross) / topo.x_scale;
+            imbalance = imbalance.max(residual - 32. * f64::EPSILON * p);
         }
     }
-    (max_marg, max_mart)
+    (max_marg, max_mart, imbalance)
 }
 
 struct ProductGrid {
@@ -3706,56 +3751,46 @@ struct ProductGrid {
 }
 
 /// Enumerates all product-grid paths $\prod_m \mathrm{supp}(\mu_m)$ and their row-major prefixes.
-fn enumerate_product_grid_paths(
-    marginals: &[DiscreteMarginal<f64>],
-    dims: &[usize],
-) -> Result<ProductGrid, BassMotError> {
-    let m = dims.len();
-    let active: Vec<Vec<usize>> = marginals
+fn enumerate_product_grid_paths(dims: &[usize]) -> Result<ProductGrid, BassMotError> {
+    let count = dims
         .iter()
-        .map(|marg| {
-            (0..marg.support.len())
-                .filter(|&i| marg.probabilities[i] > 0.0)
-                .collect()
-        })
-        .collect();
-    let mut total_paths = 1usize;
-    for a in &active {
-        total_paths = total_paths
-            .checked_mul(a.len())
-            .filter(|&n| n <= MotTopology::MAX_PATHS)
-            .ok_or(BassMotError::InvalidInput(
-                "product path space exceeds 200,000 paths for LP certification",
-            ))?;
-    }
-    let mut paths = Vec::with_capacity(total_paths);
-    let mut prefixes = Vec::with_capacity(total_paths);
-    let mut pos = vec![0usize; m];
-    loop {
-        let path: Vec<usize> = (0..m).map(|t| active[t][pos[t]]).collect();
-        let mut prefs = Vec::with_capacity(m - 1);
-        let mut idx = 0usize;
-        for t in 0..m - 1 {
-            idx = if t == 0 {
-                path[0]
-            } else {
-                idx * dims[t] + path[t]
-            };
-            prefs.push(idx);
+        .try_fold(1usize, |n, &d| n.checked_mul(d).filter(|&n| n <= MAX_PATHS))
+        .ok_or(BassMotError::InvalidInput(
+            "product path space exceeds 200,000 paths for LP certification",
+        ))?;
+    let mut paths = Vec::with_capacity(count);
+    let mut prefixes = Vec::with_capacity(count);
+    for mut id in 0..count {
+        let mut path = vec![0; dims.len()];
+        let mut prefix = vec![0; dims.len() - 1];
+        for t in (0..dims.len()).rev() {
+            path[t] = id % dims[t];
+            id /= dims[t];
+            if t > 0 {
+                prefix[t - 1] = id;
+            }
         }
         paths.push(path);
-        prefixes.push(prefs);
-        let mut d = m;
-        while d > 0 {
-            d -= 1;
-            pos[d] += 1;
-            if pos[d] < active[d].len() {
-                break;
-            }
-            pos[d] = 0;
-            if d == 0 {
-                return Ok(ProductGrid { paths, prefixes });
-            }
+        prefixes.push(prefix);
+    }
+    Ok(ProductGrid { paths, prefixes })
+}
+
+struct LpPlan {
+    value: f64,
+    pi: Vec<f64>,
+    hedge: MultiPeriodMotDualHedge<f64>,
+}
+
+impl From<TransportOptimum> for LpPlan {
+    fn from(result: TransportOptimum) -> Self {
+        Self {
+            value: result.value,
+            pi: result.coupling.into_iter().flatten().collect(),
+            hedge: MultiPeriodMotDualHedge {
+                static_potentials: vec![result.source_potentials, result.target_potentials],
+                dynamic_hedges: vec![result.delta],
+            },
         }
     }
 }
@@ -3778,18 +3813,45 @@ fn certify_lp_bounds(
     prod_paths: &[Vec<usize>],
     prod_prefixes: &[Vec<usize>],
     prod_payoffs: &[f64],
-    c_scale: f64,
 ) -> Result<LpMotCertification, BassMotError> {
-    let c_scale_lp = prod_payoffs.iter().map(|v| v.abs()).fold(c_scale, f64::max);
+    let inactive = prod_paths
+        .iter()
+        .map(|path| {
+            path.iter()
+                .enumerate()
+                .find(|&(t, &i)| marginals[t].probabilities[i] == 0.)
+                .map(|(t, &i)| (t, i))
+        })
+        .collect::<Vec<_>>();
+    let mut range = PayoffRange::new();
+    for (&c, padding) in prod_payoffs.iter().zip(&inactive) {
+        if padding.is_none() {
+            range.add(c);
+        }
+    }
+    let c_scale_lp = range.lp_scale();
+    let cash = range.cash();
+    let costs = prod_payoffs
+        .iter()
+        .zip(&inactive)
+        .map(|(&c, padding)| if padding.is_none() { c - cash } else { 0. })
+        .collect::<Vec<_>>();
     let lp_feas = (1e-10_f64).max(4.0 * (topo.input_prob_mismatch + topo.input_mean_mismatch));
 
-    let solve_lp = |sign: f64| -> Result<LpDirResult, BassMotError> {
+    let solve_lp = |sign: f64| -> Result<LpPlan, BassMotError> {
         let m = topo.dims.len();
         let np = prod_paths.len();
         let mut lp = Problem::new(OptimizationDirection::Minimize);
-        let vars: Vec<_> = prod_payoffs
+        let vars: Vec<_> = costs
             .iter()
-            .map(|&c| lp.add_var(sign * c / c_scale_lp, (0.0, f64::INFINITY)))
+            .zip(&inactive)
+            .map(|(&c, padding)| {
+                if padding.is_none() {
+                    lp.add_var(sign * c / c_scale_lp, (0.0, f64::INFINITY))
+                } else {
+                    lp.add_var(0., (0., 0.))
+                }
+            })
             .collect();
         let mut marg_con = Vec::with_capacity(m);
         for (t, marg) in marginals.iter().enumerate() {
@@ -3813,6 +3875,9 @@ fn certify_lp_bounds(
             let nc = topo.prefix_counts[t];
             let mut scales = vec![0.0_f64; nc];
             for (p_idx, path) in prod_paths.iter().enumerate() {
+                if inactive[p_idx].is_some() {
+                    continue;
+                }
                 let pid = prod_prefixes[p_idx][t];
                 let dx =
                     (marginals[t + 1].support[path[t + 1]] - marginals[t].support[path[t]]).abs();
@@ -3820,6 +3885,9 @@ fn certify_lp_bounds(
             }
             let mut buckets: Vec<Vec<(microlp::Variable, f64)>> = vec![Vec::new(); nc];
             for (p_idx, path) in prod_paths.iter().enumerate() {
+                if inactive[p_idx].is_some() {
+                    continue;
+                }
                 let pid = prod_prefixes[p_idx][t];
                 let s = scales[pid];
                 if s > 0.0 {
@@ -3863,7 +3931,7 @@ fn certify_lp_bounds(
                 return Err(BassMotError::NonFinite);
             }
             pi.push(w);
-            primal_val += w * prod_payoffs[p_idx];
+            primal_val += w * costs[p_idx];
         }
         let mut static_potentials = Vec::with_capacity(m);
         for t in 0..m {
@@ -3897,16 +3965,50 @@ fn certify_lp_bounds(
             static_potentials,
             dynamic_hedges,
         };
-        let mut dual_val = 0.0;
-        for (t, marg) in marginals.iter().enumerate() {
-            for (&p, &u) in marg.probabilities.iter().zip(&hedge.static_potentials[t]) {
-                dual_val += p * u;
+        Ok(LpPlan {
+            value: primal_val,
+            pi,
+            hedge,
+        })
+    };
+
+    let audit = |sign: f64, plan: LpPlan| -> Result<LpDirResult, BassMotError> {
+        let LpPlan {
+            value: primal_val,
+            pi,
+            mut hedge,
+        } = plan;
+        let primal_val = primal_val + cash;
+        if cash != 0. {
+            for u in &mut hedge.static_potentials[0] {
+                *u += cash;
             }
         }
+        // A zero-mass static leg costs nothing. Relax it only in the
+        // direction that preserves every inequality already enforced.
+        for (idx, &padding) in inactive.iter().enumerate() {
+            if let Some((t, i)) = padding {
+                let current = hedge.evaluate_path(marginals, &prod_paths[idx]);
+                let violation = sign * (current - prod_payoffs[idx]);
+                if violation > 0. {
+                    hedge.static_potentials[t][i] -= sign * violation;
+                }
+            }
+        }
+        let terms = marginals
+            .iter()
+            .zip(&hedge.static_potentials)
+            .flat_map(|(m, row)| m.probabilities.iter().zip(row))
+            .map(|(&p, &u)| (ScaledJetCoeff::from_f64(p), [u]))
+            .collect::<Vec<_>>();
+        let dual_val = f64::sum_products(&terms);
         // Measure pointwise sub-/super-replication violation over ALL product-grid paths.
         let mut max_viol = 0.0_f64;
         for (p_idx, path) in prod_paths.iter().enumerate() {
             let hv = hedge.evaluate_path(marginals, path);
+            if !hv.is_finite() {
+                return Err(BassMotError::Numerical("non-finite LP hedge"));
+            }
             let viol = if sign > 0.0 {
                 (hv - prod_payoffs[p_idx]).max(0.0)
             } else {
@@ -3914,14 +4016,19 @@ fn certify_lp_bounds(
             };
             max_viol = max_viol.max(viol);
         }
-        let (marg_err, mart_err) = check_coupling_feasibility(
-            &topo.dims,
-            &topo.prefix_counts,
-            prod_paths,
-            prod_prefixes,
-            marginals,
-            &pi,
-        );
+        let (marg_err, mart_err, imbalance) =
+            check_coupling_feasibility(topo, prod_paths, prod_prefixes, marginals, &pi);
+        let limit = 10. * lp_feas;
+        if !primal_val.is_finite()
+            || !dual_val.is_finite()
+            || (primal_val - dual_val).abs() > range.tolerance(limit)
+            || max_viol > range.tolerance(limit)
+            || marg_err > limit
+            || mart_err / topo.x_scale > limit
+            || imbalance > 4. * (topo.input_prob_mismatch + topo.input_mean_mismatch)
+        {
+            return Err(BassMotError::Numerical("LP certificate outside tolerance"));
+        }
         Ok(LpDirResult {
             value: primal_val,
             duality_gap: (primal_val - dual_val).abs(),
@@ -3932,8 +4039,49 @@ fn certify_lp_bounds(
         })
     };
 
-    let low = solve_lp(1.0)?;
-    let up = solve_lp(-1.0)?;
+    // The two-marginal kernel also resolves tiny contact-crossing
+    // prices. Its input tolerance is stricter than the general solver's.
+    let plans = if let [a, b] = marginals
+        && topo.input_prob_mismatch <= 1e-12
+        && topo.input_mean_mismatch <= 1e-12
+    {
+        let table = costs
+            .chunks_exact(b.support.len())
+            .map(<[f64]>::to_vec)
+            .collect::<Vec<_>>();
+        match try_transport_bounds(
+            &a.probabilities,
+            &b.probabilities,
+            &table,
+            Some((&a.support, &b.support)),
+        ) {
+            Ok(bounds) => Some((LpPlan::from(bounds.lower), LpPlan::from(bounds.upper))),
+            // The stricter two-date solver can reject a small rounded
+            // imbalance. The general solver audits it at this API's tolerance.
+            Err(ql_ad::TransportError::Infeasible) => None,
+            Err(ql_ad::TransportError::Numerical)
+                if topo.input_prob_mismatch + topo.input_mean_mismatch > 0. =>
+            {
+                None
+            }
+            Err(_) => {
+                return Err(BassMotError::Numerical(
+                    "two-marginal transport certificate failed",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let (low, up) = match plans {
+        Some(results) => results,
+        None => (solve_lp(1.)?, solve_lp(-1.)?),
+    };
+    let low = audit(1., low)?;
+    let up = audit(-1., up)?;
+    if low.value - up.value > range.tolerance(10. * lp_feas) {
+        return Err(BassMotError::Numerical("inverted LP bounds"));
+    }
     Ok(LpMotCertification {
         exact_lower_bound: low.value,
         exact_upper_bound: up.value,
@@ -3989,7 +4137,7 @@ pub fn solve_multiperiod_mot_bounds<T: Real>(
                 }
                 let (s_idx, e_idx, k) = (*start_period, *end_period, *rel_strike);
                 solve_multiperiod_mot_bounds_with_payoff(spec, |path| {
-                    (path[e_idx] / path[s_idx] - k).max_val(T::zero())
+                    forward_start_gap(path[s_idx], path[e_idx], k).max_val(T::zero())
                 })
             }
             MultiPeriodMotPayoff::CliquetCapped {
@@ -4051,7 +4199,9 @@ pub fn solve_multiperiod_mot_bounds<T: Real>(
 
 /// Solves multi-period entropic MOT sub- and super-replication bounds for a custom
 /// path-dependent payoff closure $\Phi(S_{T_1}, \dots, S_{T_M})$ with IFT AD and
-/// optional exact `microlp` LP cross-certification.
+/// optional exact `microlp` LP cross-certification. Each hedge prefix and
+/// the certified product grid include padding and allow up to 200,000 paths.
+/// After eliminating determined plans, each dense Hessian is limited to 256 MiB.
 ///
 /// Wrapped in [`TapeScope::rollback_on_err`] so error paths restore reverse tapes cleanly.
 pub fn solve_multiperiod_mot_bounds_with_payoff<T: Real, F>(
@@ -4095,7 +4245,7 @@ where
         let mut path_buf = vec![T::zero(); m];
         let mut payoffs_t = Vec::with_capacity(topo.paths.len());
         let mut payoffs_f64 = Vec::with_capacity(topo.paths.len());
-        let mut max_abs_c = 0.0_f64;
+        let mut range = PayoffRange::new();
         for path in &topo.paths {
             for t in 0..m {
                 path_buf[t] = spec.marginals[t].support[path[t]];
@@ -4104,11 +4254,18 @@ where
             if !val.all_lanes_finite() {
                 return Err(BassMotError::NonFinite);
             }
-            max_abs_c = max_abs_c.max(val.val().abs());
+            range.add(val.val());
             payoffs_f64.push(val.val());
             payoffs_t.push(val);
         }
-        let c_scale = max_abs_c.max(1.0);
+        let cash = range.cash();
+        if cash != 0. {
+            for (p, value) in payoffs_t.iter_mut().zip(&mut payoffs_f64) {
+                *p -= T::from_f64(cash);
+                *value -= cash;
+            }
+        }
+        let c_scale = range.spread().max(spec.epsilon.val());
         let any_derivs = spec.epsilon.has_nonzero_derivative_lanes()
             || spec.marginals.iter().any(|marg| {
                 marg.support
@@ -4118,7 +4275,7 @@ where
             })
             || payoffs_t.iter().any(|v| v.has_nonzero_derivative_lanes());
 
-        let (ent_low, prim_low, low_hedge, low_me, low_mte) = solve_entropic_direction(
+        let (ent_low, prim_low, mut low_hedge, low_me, low_mte) = solve_entropic_direction(
             &topo,
             &marginals_f64,
             &spec.marginals,
@@ -4131,7 +4288,7 @@ where
             spec.tolerance,
             any_derivs,
         )?;
-        let (ent_up, prim_up, up_hedge, up_me, up_mte) = solve_entropic_direction(
+        let (ent_up, prim_up, mut up_hedge, up_me, up_mte) = solve_entropic_direction(
             &topo,
             &marginals_f64,
             &spec.marginals,
@@ -4145,42 +4302,42 @@ where
             any_derivs,
         )?;
         let lp_cert = if spec.certify_lp {
-            let prod_grid = enumerate_product_grid_paths(&marginals_f64, &topo.dims)?;
-            let mut prod_payoffs = Vec::with_capacity(prod_grid.paths.len());
-            let mut eval_err: Option<BassMotError> = None;
-            let _ = TapeScope::rollback_on_err(|| -> Result<(), ()> {
-                for path in &prod_grid.paths {
-                    for t in 0..m {
-                        path_buf[t] = T::from_f64(marginals_f64[t].support[path[t]]);
-                    }
-                    let val = payoff(&path_buf);
-                    if !val.val().is_finite() {
-                        eval_err = Some(BassMotError::NonFinite);
-                        return Err(());
-                    }
-                    prod_payoffs.push(val.val());
-                }
-                Err(())
-            });
-            if let Some(e) = eval_err {
-                return Err(e);
-            }
+            let prod_grid = enumerate_product_grid_paths(&topo.dims)?;
+            let prod_payoffs = TapeScope::probe(|| {
+                prod_grid
+                    .paths
+                    .iter()
+                    .map(|path| {
+                        for t in 0..m {
+                            path_buf[t] = T::from_f64(marginals_f64[t].support[path[t]]);
+                        }
+                        finite(payoff(&path_buf).val())
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })?;
             Some(certify_lp_bounds(
                 &topo,
                 &marginals_f64,
                 &prod_grid.paths,
                 &prod_grid.prefixes,
                 &prod_payoffs,
-                c_scale,
             )?)
         } else {
             None
         };
+        if cash != 0. {
+            for u in low_hedge.static_potentials[0]
+                .iter_mut()
+                .chain(&mut up_hedge.static_potentials[0])
+            {
+                *u = finite(*u + cash)?;
+            }
+        }
         Ok(MultiPeriodMotReport {
-            entropic_lower_bound: ent_low,
-            entropic_upper_bound: ent_up,
-            lower_primal_expectation: prim_low,
-            upper_primal_expectation: prim_up,
+            entropic_lower_bound: finite(ent_low + cash)?,
+            entropic_upper_bound: finite(ent_up + cash)?,
+            lower_primal_expectation: finite(prim_low + cash)?,
+            upper_primal_expectation: finite(prim_up + cash)?,
             lower_hedge: low_hedge,
             upper_hedge: up_hedge,
             max_marginal_error: low_me.max(up_me),

@@ -35,15 +35,18 @@ pub use mc_cva_and_calibration::{
     price_hawkes_contagion_wwr_cva, simulate_hawkes_contagion_mc, thin_hawkes_to_constituents,
 };
 
+use crate::dated_affine_survival::weighted_exp;
 use ql_ad::{Real, TapeScope};
+use ql_math::ou_moments::{
+    cir_riccati_integrals, decay_moment2, decay_ratio, integrated_decay_square,
+    mean_reverting_average,
+};
 use ql_math::quadrature::gauss_legendre;
 use std::f64::consts::FRAC_PI_2;
-use std::fmt::Debug;
-use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use thiserror::Error;
 
 // ============================================================================
-// 1. Errors, Internal Scalar Trait & Forward Tangent Jet (for 2-Pass IFT)
+// 1. Errors and scalar aliases
 // ============================================================================
 
 /// Typed errors returned by the Hawkes & Dassios–Zhao dynamic contagion engine.
@@ -65,316 +68,10 @@ pub enum HawkesContagionError {
     NonFiniteResult(String),
 }
 
-type HResult<T> = Result<T, HawkesContagionError>;
+pub(crate) type HResult<T> = Result<T, HawkesContagionError>;
 
-/// Minimal real-scalar trait satisfied by every `ql_ad::Real` and by `Jet1<T>`.
-trait HawkesScalar:
-    Copy
-    + Clone
-    + Debug
-    + Add<Self, Output = Self>
-    + Sub<Self, Output = Self>
-    + Mul<Self, Output = Self>
-    + Div<Self, Output = Self>
-    + Add<f64, Output = Self>
-    + Sub<f64, Output = Self>
-    + Mul<f64, Output = Self>
-    + Div<f64, Output = Self>
-    + Neg<Output = Self>
-    + AddAssign
-    + SubAssign
-    + MulAssign
-    + DivAssign
-{
-    fn from_f64(v: f64) -> Self;
-    #[inline]
-    fn zero() -> Self {
-        Self::from_f64(0.0)
-    }
-    #[inline]
-    fn one() -> Self {
-        Self::from_f64(1.0)
-    }
-    fn val(self) -> f64;
-    fn all_lanes_finite(&self) -> bool;
-    fn has_nonzero_derivative_lanes(&self) -> bool;
-    fn exp(self) -> Self;
-    fn ln(self) -> Self;
-    fn exp_m1(self) -> Self;
-    fn sin(self) -> Self;
-    fn cos(self) -> Self;
-    fn atan(self) -> Self;
-    fn min_val(self, other: Self) -> Self;
-    fn max_val(self, other: Self) -> Self;
-}
-
-impl<T: Real> HawkesScalar for T {
-    #[inline]
-    fn from_f64(v: f64) -> Self {
-        <T as Real>::from_f64(v)
-    }
-    #[inline]
-    fn val(self) -> f64 {
-        <T as Real>::val(self)
-    }
-    #[inline]
-    fn all_lanes_finite(&self) -> bool {
-        <T as Real>::all_lanes_finite(self)
-    }
-    #[inline]
-    fn has_nonzero_derivative_lanes(&self) -> bool {
-        <T as Real>::has_nonzero_derivative_lanes(self)
-    }
-    #[inline]
-    fn exp(self) -> Self {
-        <T as Real>::exp(self)
-    }
-    #[inline]
-    fn ln(self) -> Self {
-        <T as Real>::ln(self)
-    }
-    #[inline]
-    fn exp_m1(self) -> Self {
-        <T as Real>::exp_m1(self)
-    }
-    #[inline]
-    fn sin(self) -> Self {
-        <T as Real>::sin(self)
-    }
-    #[inline]
-    fn cos(self) -> Self {
-        <T as Real>::cos(self)
-    }
-    #[inline]
-    fn atan(self) -> Self {
-        <T as Real>::atan(self)
-    }
-    #[inline]
-    fn min_val(self, other: Self) -> Self {
-        <T as Real>::min_val(self, other)
-    }
-    #[inline]
-    fn max_val(self, other: Self) -> Self {
-        <T as Real>::max_val(self, other)
-    }
-}
-
-/// First-order forward tangent jet over `T: Real` for exact `J_phi(phi; q)^T r(phi; q)`
-/// evaluation during overdetermined 1-/2-pass IFT lifting without finite differences.
-#[derive(Clone, Copy, Debug)]
-struct Jet1<T: Real> {
-    v: T,
-    dv: T,
-}
-
-impl<T: Real> Jet1<T> {
-    #[inline]
-    fn constant(v: T) -> Self {
-        Self { v, dv: T::zero() }
-    }
-    #[inline]
-    fn variable(v: T) -> Self {
-        Self { v, dv: T::one() }
-    }
-}
-
-impl<T: Real> Neg for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn neg(self) -> Self {
-        Self {
-            v: -self.v,
-            dv: -self.dv,
-        }
-    }
-}
-impl<T: Real> Add for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn add(self, r: Self) -> Self {
-        Self {
-            v: self.v + r.v,
-            dv: self.dv + r.dv,
-        }
-    }
-}
-impl<T: Real> Add<f64> for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn add(self, r: f64) -> Self {
-        Self {
-            v: self.v + r,
-            dv: self.dv,
-        }
-    }
-}
-impl<T: Real> AddAssign for Jet1<T> {
-    #[inline]
-    fn add_assign(&mut self, r: Self) {
-        self.v += r.v;
-        self.dv += r.dv;
-    }
-}
-impl<T: Real> Sub for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn sub(self, r: Self) -> Self {
-        Self {
-            v: self.v - r.v,
-            dv: self.dv - r.dv,
-        }
-    }
-}
-impl<T: Real> Sub<f64> for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn sub(self, r: f64) -> Self {
-        Self {
-            v: self.v - r,
-            dv: self.dv,
-        }
-    }
-}
-impl<T: Real> SubAssign for Jet1<T> {
-    #[inline]
-    fn sub_assign(&mut self, r: Self) {
-        self.v -= r.v;
-        self.dv -= r.dv;
-    }
-}
-impl<T: Real> Mul for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn mul(self, r: Self) -> Self {
-        Self {
-            v: self.v * r.v,
-            dv: self.dv * r.v + self.v * r.dv,
-        }
-    }
-}
-impl<T: Real> Mul<f64> for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn mul(self, r: f64) -> Self {
-        Self {
-            v: self.v * r,
-            dv: self.dv * r,
-        }
-    }
-}
-impl<T: Real> MulAssign for Jet1<T> {
-    #[inline]
-    fn mul_assign(&mut self, r: Self) {
-        *self = *self * r;
-    }
-}
-impl<T: Real> Div for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn div(self, r: Self) -> Self {
-        let q = self.v / r.v;
-        Self {
-            v: q,
-            dv: (self.dv - q * r.dv) / r.v,
-        }
-    }
-}
-impl<T: Real> Div<f64> for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn div(self, r: f64) -> Self {
-        Self {
-            v: self.v / r,
-            dv: self.dv / r,
-        }
-    }
-}
-impl<T: Real> DivAssign for Jet1<T> {
-    #[inline]
-    fn div_assign(&mut self, r: Self) {
-        *self = *self / r;
-    }
-}
-
-impl<T: Real> HawkesScalar for Jet1<T> {
-    #[inline]
-    fn from_f64(v: f64) -> Self {
-        Self::constant(T::from_f64(v))
-    }
-    #[inline]
-    fn val(self) -> f64 {
-        self.v.val()
-    }
-    #[inline]
-    fn all_lanes_finite(&self) -> bool {
-        self.v.all_lanes_finite() && self.dv.all_lanes_finite()
-    }
-    #[inline]
-    fn has_nonzero_derivative_lanes(&self) -> bool {
-        self.v.has_nonzero_derivative_lanes()
-            || self.dv.val() != 0.0
-            || self.dv.has_nonzero_derivative_lanes()
-    }
-    #[inline]
-    fn exp(self) -> Self {
-        let e = self.v.exp();
-        Self {
-            v: e,
-            dv: e * self.dv,
-        }
-    }
-    #[inline]
-    fn ln(self) -> Self {
-        Self {
-            v: self.v.ln(),
-            dv: self.dv / self.v,
-        }
-    }
-    #[inline]
-    fn exp_m1(self) -> Self {
-        Self {
-            v: self.v.exp_m1(),
-            dv: self.v.exp() * self.dv,
-        }
-    }
-    #[inline]
-    fn sin(self) -> Self {
-        Self {
-            v: self.v.sin(),
-            dv: self.v.cos() * self.dv,
-        }
-    }
-    #[inline]
-    fn cos(self) -> Self {
-        Self {
-            v: self.v.cos(),
-            dv: -self.v.sin() * self.dv,
-        }
-    }
-    #[inline]
-    fn atan(self) -> Self {
-        Self {
-            v: self.v.atan(),
-            dv: self.dv / (T::one() + self.v * self.v),
-        }
-    }
-    #[inline]
-    fn min_val(self, other: Self) -> Self {
-        if self.val() <= other.val() {
-            self
-        } else {
-            other
-        }
-    }
-    #[inline]
-    fn max_val(self, other: Self) -> Self {
-        if self.val() >= other.val() {
-            self
-        } else {
-            other
-        }
-    }
-}
+pub(crate) use ql_ad::Real as HawkesScalar;
+type Jet1<T> = ql_ad::Jet1<T>;
 
 // ============================================================================
 // 2. Generic Complex Arithmetic over `<S: HawkesScalar>`
@@ -424,7 +121,7 @@ impl<T: Real> HawkesComplex<T> {
     }
 }
 
-trait ComplexOps<S: HawkesScalar>: Sized {
+pub(crate) trait ComplexOps<S: HawkesScalar>: Sized {
     fn c_new(re: S, im: S) -> Self;
     fn c_zero() -> Self;
     fn c_one() -> Self;
@@ -441,6 +138,7 @@ trait ComplexOps<S: HawkesScalar>: Sized {
     fn c_inv(self) -> Self;
     fn c_exp(self) -> Self;
     fn c_expm1(self) -> Self;
+    fn c_sqrt_rhp(self) -> Self;
     fn c_ln_rhp(self) -> HResult<Self>;
 }
 
@@ -549,10 +247,56 @@ impl<S: HawkesScalar> ComplexOps<S> for HawkesComplex<S> {
     }
     #[inline]
     fn c_expm1(self) -> Self {
+        if self.re.val() <= -1.0 {
+            let er = self.re.exp();
+            return Self {
+                re: er * self.im.cos() - S::one(),
+                im: er * self.im.sin(),
+            };
+        }
         let sin_h = (self.im * 0.5).sin();
         Self {
             re: self.re.exp_m1() * self.im.cos() - sin_h * sin_h * 2.0,
             im: self.re.exp() * self.im.sin(),
+        }
+    }
+    /// Principal square root with non-negative real part (right half-plane),
+    /// using passive power-of-two rescaling to avoid overflow/underflow.
+    #[inline]
+    fn c_sqrt_rhp(self) -> Self {
+        let (xv, yv) = (self.re.val(), self.im.val());
+        if !xv.is_finite() || !yv.is_finite() {
+            let nan = S::from_f64(f64::NAN);
+            return Self { re: nan, im: nan };
+        }
+        if xv == 0.0 && yv == 0.0 {
+            return Self::c_zero();
+        }
+        let m = xv.abs().max(yv.abs());
+        let (s_in, s_out) = if m > 1e150 {
+            (2.0_f64.powi(-600), 2.0_f64.powi(300))
+        } else if m < 1e-150 {
+            (2.0_f64.powi(600), 2.0_f64.powi(-300))
+        } else {
+            (1.0, 1.0)
+        };
+        let (xr, yr) = (self.re * s_in, self.im * s_in);
+        let norm = (xr * xr + yr * yr).sqrt();
+        if xv >= 0.0 {
+            let u = ((norm + xr) * 0.5).sqrt();
+            let v = yr / (u * 2.0);
+            Self {
+                re: u * s_out,
+                im: v * s_out,
+            }
+        } else {
+            let v_abs = ((norm - xr) * 0.5).sqrt();
+            let v = if yv >= 0.0 { v_abs } else { -v_abs };
+            let u = yr / (v * 2.0);
+            Self {
+                re: u * s_out,
+                im: v * s_out,
+            }
         }
     }
     /// Principal complex logarithm valid strictly in the open right half-plane $\operatorname{Re}(z) > 0$.
@@ -619,6 +363,7 @@ impl<T: Copy> HawkesJumpDistribution<T> {
 }
 
 trait JumpDistOps<S: HawkesScalar> {
+    fn is_active(&self) -> bool;
     fn validate(&self, label: &str) -> HResult<()>;
     fn primal_mean(&self) -> f64;
     fn raw_moments(&self) -> (S, S);
@@ -628,6 +373,24 @@ trait JumpDistOps<S: HawkesScalar> {
 }
 
 impl<S: HawkesScalar> JumpDistOps<S> for HawkesJumpDistribution<S> {
+    fn is_active(&self) -> bool {
+        match self {
+            Self::Fixed { loss } | Self::Exponential { mean: loss } => {
+                loss.has_nonzero_derivative_lanes()
+            }
+            Self::Gamma { shape, scale } => {
+                shape.has_nonzero_derivative_lanes() || scale.has_nonzero_derivative_lanes()
+            }
+            Self::DiscreteTable {
+                losses,
+                probabilities,
+            } => losses
+                .iter()
+                .chain(probabilities)
+                .any(S::has_nonzero_derivative_lanes),
+        }
+    }
+
     fn validate(&self, label: &str) -> HResult<()> {
         match self {
             Self::Fixed { loss } => {
@@ -1081,11 +844,43 @@ impl<T: Real> HawkesContagionParams<T> {
 }
 
 trait ParamsOps<S: HawkesScalar> {
+    fn has_external_shocks(&self) -> bool;
+    fn deterministic_intensity(&self) -> bool;
+    fn needs_replay(&self, arguments: &[S]) -> bool;
     fn validate_inner(&self, enforce_subcritical: bool) -> HResult<()>;
     fn primal(&self) -> HawkesContagionParams<f64>;
 }
 
 impl<S: HawkesScalar> ParamsOps<S> for HawkesContagionParams<S> {
+    fn has_external_shocks(&self) -> bool {
+        // Even at the double-zero boundary the mixed arrival/impact risk survives.
+        self.ext_arrival_rate.val() > 0.
+            || self.ext_excitation.val() > 0.
+            || (self.ext_arrival_rate.has_nonzero_derivative_lanes()
+                && self.ext_excitation.has_nonzero_derivative_lanes())
+    }
+
+    fn deterministic_intensity(&self) -> bool {
+        let fixed_zero = |x: S| x.val() == 0. && !x.has_nonzero_derivative_lanes();
+        fixed_zero(self.self_excitation)
+            && (fixed_zero(self.ext_arrival_rate) || fixed_zero(self.ext_excitation))
+    }
+
+    fn needs_replay(&self, arguments: &[S]) -> bool {
+        arguments
+            .iter()
+            .chain(&[
+                self.mean_reversion,
+                self.self_excitation,
+                self.ext_arrival_rate,
+                self.ext_excitation,
+            ])
+            .chain(&self.baseline.levels)
+            .any(S::has_nonzero_derivative_lanes)
+            || self.loss_distribution.is_active()
+            || self.ext_shock_distribution.is_active()
+    }
+
     fn validate_inner(&self, enforce_subcritical: bool) -> HResult<()> {
         if !self.initial_intensity.all_lanes_finite()
             || self.initial_intensity.val() < 0.0
@@ -1105,7 +900,7 @@ impl<S: HawkesScalar> ParamsOps<S> for HawkesContagionParams<S> {
         }
         self.baseline.validate()?;
         self.loss_distribution.validate("loss_distribution")?;
-        if self.ext_arrival_rate.val() > 0.0 || self.ext_excitation.val() > 0.0 {
+        if self.has_external_shocks() {
             self.ext_shock_distribution
                 .validate("ext_shock_distribution")?;
         }
@@ -1157,103 +952,116 @@ fn compute_moments_inner<S: HawkesScalar>(
         ));
     }
     let (mu_l, m2_l) = p.loss_distribution.raw_moments();
-    let (mu_y, m2_y) = if p.ext_arrival_rate.val() > 0.0 || p.ext_excitation.val() > 0.0 {
+    if p.deterministic_intensity() {
+        let (intensity, count) = baseline_moments(p, horizon);
+        let zero = S::zero();
+        return Ok([
+            intensity,
+            count,
+            mu_l * count,
+            zero,
+            count,
+            m2_l * count,
+            zero,
+            zero,
+        ]);
+    }
+    let (mu_y, m2_y) = if p.has_external_shocks() {
         p.ext_shock_distribution.raw_moments()
     } else {
         (S::zero(), S::zero())
     };
-    let feedback = p.self_excitation * mu_l;
-    let kappa_hat = p.mean_reversion - feedback;
-    let ext_drift = p.ext_arrival_rate * p.ext_excitation * mu_y;
-    let alpha2 = p.self_excitation * p.self_excitation * m2_l;
-    let beta2 = p.ext_arrival_rate * p.ext_excitation * p.ext_excitation * m2_y;
-    let delta_m2l = p.self_excitation * m2_l;
+    let kappa = p.mean_reversion;
+    let alpha = p.self_excitation;
+    let beta = p.ext_excitation;
+    let rho = p.ext_arrival_rate;
+    let speed = kappa - alpha * mu_l;
+    let mut intensity = p.initial_intensity;
+    let [mut count, mut v_i, mut v_n, mut v_l, mut c_n, mut c_l] = [S::zero(); 6];
 
-    // State: [m_lam, e_n, v_lam, c_nlam, v_n, c_llam, v_l]
-    let mut y = [
-        p.initial_intensity,
-        S::zero(),
-        S::zero(),
-        S::zero(),
-        S::zero(),
-        S::zero(),
-        S::zero(),
-    ];
-
-    for (t_a, t_b, theta_k) in p.baseline.segments_up_to(horizon) {
+    for (t_a, t_b, theta) in p.baseline.segments_up_to(horizon) {
         let dt = t_b - t_a;
-        let c_k = p.mean_reversion * theta_k + ext_drift;
-        let x = kappa_hat * dt;
-        if x.val().abs() >= 0.05 {
-            let a = kappa_hat;
-            let e1 = (-x).exp();
-            let e2 = e1 * e1;
-            let one_m_e1 = -(-x).exp_m1();
-            let int_e1 = one_m_e1 / a;
-            let int_e2 = -((-x) * 2.0).exp_m1() / (a * 2.0);
-            let int_s_e1 = (one_m_e1 - x * e1) / (a * a);
-
-            let a0 = c_k / a;
-            let a1 = y[0] - a0;
-            let de_n = a0 * dt + a1 * int_e1;
-            let b0 = (alpha2 * a0 + beta2) / (a * 2.0);
-            let b1 = (alpha2 * a1) / a;
-            let b2 = y[2] - b0 - b1;
-
-            let solve_cov = |c0: S, g1: S, g2: S| -> (S, S) {
-                let (r0, r1, r2) = (g1 * b0 + g2 * a0, g1 * b1 + g2 * a1, g1 * b2);
-                let (d0, d2) = (r0 / a, -r2 / a);
-                let d1 = c0 - d0 - d2;
-                let c_next = d0 + d1 * e1 + d2 * e2 + r1 * (S::from_f64(dt) * e1);
-                let int_c = d0 * dt + d1 * int_e1 + d2 * int_e2 + r1 * int_s_e1;
-                (c_next, int_c)
-            };
-            let (c_n_next, int_cn) = solve_cov(y[3], S::one(), feedback);
-            let (c_l_next, int_cl) = solve_cov(y[5], mu_l, delta_m2l);
-
-            y[0] = a0 + a1 * e1;
-            y[1] += de_n;
-            y[2] = b0 + b1 * e1 + b2 * e2;
-            y[3] = c_n_next;
-            y[4] += int_cn * 2.0 + de_n;
-            y[5] = c_l_next;
-            y[6] += mu_l * int_cl * 2.0 + m2_l * de_n;
+        let x = speed * dt;
+        let decay = (-x).exp();
+        let initial_end = if x.val() > 700. {
+            weighted_exp(-x, intensity)
         } else {
-            // Exact 18-term Taylor expansion of y' = M*y + g (machine precision for |a*dt| < 0.05).
-            let substeps = ((x.val().abs() / 0.05).ceil() as usize).max(1);
-            let h = dt / substeps as f64;
-            for _ in 0..substeps {
-                let mut term = [
-                    c_k - kappa_hat * y[0],
-                    y[0],
-                    -kappa_hat * 2.0 * y[2] + alpha2 * y[0] + beta2,
-                    -kappa_hat * y[3] + y[2] + feedback * y[0],
-                    y[3] * 2.0 + y[0],
-                    -kappa_hat * y[5] + mu_l * y[2] + delta_m2l * y[0],
-                    mu_l * y[5] * 2.0 + m2_l * y[0],
-                ];
-                let mut scale = h;
-                for k in 1..=18usize {
-                    for i in 0..7 {
-                        y[i] += term[i] * scale;
-                    }
-                    if k < 18 {
-                        term = [
-                            -kappa_hat * term[0],
-                            term[0],
-                            -kappa_hat * 2.0 * term[2] + alpha2 * term[0],
-                            -kappa_hat * term[3] + term[2] + feedback * term[0],
-                            term[3] * 2.0 + term[0],
-                            -kappa_hat * term[5] + mu_l * term[2] + delta_m2l * term[0],
-                            mu_l * term[5] * 2.0 + m2_l * term[0],
-                        ];
-                        scale *= h / (k + 1) as f64;
-                    }
-                }
-            }
-        }
+            intensity * decay
+        };
+        // A shock with duration u left contributes e^(-a u) to final intensity
+        // and B(u)=(1-e^(-a u))/a to its compensator. Integrate both and
+        // their products against the mean arrival rate. b = B(u)/unit.
+        let (unit, b, drift, n, ne, ne2, nb, neb, nb2, ext_b2) = if x.val().abs() < 0.25 {
+            let unit = S::from_f64(dt);
+            let b = decay_ratio(x);
+            let drift = kappa * dt * theta + beta * dt * rho * mu_y;
+            let initial = intensity * dt;
+            let forcing = drift * dt;
+            let d2 = decay_moment2(x);
+            let [g1, ig1, _, _, g11, ig11] = cir_riccati_integrals(x);
+            (
+                unit,
+                b,
+                drift,
+                initial * b + forcing * d2,
+                initial * decay + forcing * g1,
+                initial * b * decay + forcing * b * b * 0.5,
+                initial * g1 + forcing * ig1,
+                initial * decay * d2 + forcing * g11 * 0.5,
+                initial * g11 + forcing * ig11,
+                integrated_decay_square(x),
+            )
+        } else {
+            let unit = S::one() / speed;
+            let b = -(-x).exp_m1();
+            let drift = kappa * unit * theta + beta * unit * rho * mu_y;
+            let avg = b / x;
+            let n = intensity * unit * b + drift * (S::one() - avg) * dt;
+            let x_decay = if x.val().is_infinite() {
+                S::zero()
+            } else {
+                x * decay
+            };
+            let ne = initial_end * dt + drift * unit * (b - x_decay);
+            let ne2 = b * (initial_end + drift * b * 0.5) * unit;
+            let ext_b2 = S::one() - avg * (S::from_f64(1.5) - decay * 0.5);
+            (
+                unit,
+                b,
+                drift,
+                n,
+                ne,
+                ne2,
+                n - ne,
+                ne - ne2,
+                n - ne * 2. + ne2,
+                ext_b2,
+            )
+        };
+        let duration = unit * b;
+        let scaled_self = alpha * unit;
+        let scaled_ext = beta * unit;
+        let macro_count = rho * dt;
+        let cross = v_i * duration;
+        let var_comp = cross * duration
+            + scaled_self * (scaled_self * m2_l * nb2)
+            + scaled_ext * (scaled_ext * m2_y * macro_count * ext_b2);
+        let cov_comp = cross * decay
+            + alpha * (scaled_self * m2_l * neb)
+            + beta * (scaled_ext * m2_y * (rho * unit) * b * b * 0.5);
+        let base = n + scaled_self * mu_l * nb * 2.;
+        count += n;
+        v_n += base + c_n * duration * 2. + var_comp;
+        v_l += base * m2_l + mu_l * (c_l * duration * 2. + mu_l * var_comp);
+        c_n = c_n * decay + cov_comp + alpha * mu_l * ne;
+        c_l = c_l * decay + mu_l * cov_comp + alpha * m2_l * ne;
+        let mean_decay2 = b * (S::one() + decay) * 0.5;
+        v_i = v_i * decay * decay
+            + alpha * (alpha * m2_l * ne2)
+            + beta * (beta * (rho * unit) * mean_decay2 * m2_y);
+        intensity = initial_end + drift * b;
     }
-    Ok([y[0], y[1], mu_l * y[1], y[2], y[4], y[6], y[3], y[5]])
+    Ok([intensity, count, mu_l * count, v_i, v_n, v_l, c_n, c_l])
 }
 
 /// Compute exact analytical first and second moments of $(\lambda_T, N_T, L_T)$.
@@ -1302,6 +1110,23 @@ pub struct HawkesRiccatiConfig {
     /// When `true` (default), enforces strict subcriticality before integration.
     /// When `false`, allows finite-horizon integration guarded by strip/explosion checks.
     pub enforce_subcritical: bool,
+}
+
+impl HawkesRiccatiConfig {
+    fn validate(self) -> HResult<()> {
+        if !self.rtol.is_finite()
+            || self.rtol < 0.
+            || !self.atol.is_finite()
+            || self.atol < 0.
+            || self.atol == 0. && self.rtol == 0.
+            || self.min_steps_per_panel > isize::MAX as usize / size_of::<f64>()
+        {
+            return Err(HawkesContagionError::InvalidInput(
+                "invalid Riccati tolerances or step count".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for HawkesRiccatiConfig {
@@ -1353,14 +1178,75 @@ const CK_E6: f64 = CK_B6 - 0.25;
 const STATE_BLOWUP_LIMIT: f64 = 1e8;
 
 #[inline]
-fn lincomb<S: HawkesScalar, const N: usize>(base: [S; N], terms: &[(&[S; N], f64)]) -> [S; N] {
+fn lincomb<S: HawkesScalar, const K: usize, const N: usize>(
+    base: [S; K],
+    terms: &[(&[S; N], f64)],
+) -> [S; K] {
     let mut r = base;
     for &(k, c) in terms {
-        for i in 0..N {
+        for i in 0..K {
             r[i] += k[i] * c;
         }
     }
     r
+}
+
+// The adaptive estimator needs k3..k6. Frozen-mesh replay and the timed
+// perturbation equation use only the very same fifth-order state.
+#[inline]
+fn cash_karp_step<S: HawkesScalar, const N: usize, const K: usize>(
+    y: [S; N],
+    k1: [S; N],
+    h: f64,
+    mut rhs: impl FnMut(f64, [S; K]) -> HResult<[S; N]>,
+) -> HResult<[[S; N]; 5]> {
+    // Only the leading K components feed the RHS. Advance all N, including
+    // the accumulated integrals, in the final update and error estimate.
+    let stage = std::array::from_fn(|i| y[i]);
+    let k2 = rhs(0.2, lincomb(stage, &[(&k1, h * CK_A21)]))?;
+    let k3 = rhs(0.3, lincomb(stage, &[(&k1, h * CK_A31), (&k2, h * CK_A32)]))?;
+    let k4 = rhs(
+        0.6,
+        lincomb(
+            stage,
+            &[(&k1, h * CK_A41), (&k2, h * CK_A42), (&k3, h * CK_A43)],
+        ),
+    )?;
+    let k5 = rhs(
+        1.0,
+        lincomb(
+            stage,
+            &[
+                (&k1, h * CK_A51),
+                (&k2, h * CK_A52),
+                (&k3, h * CK_A53),
+                (&k4, h * CK_A54),
+            ],
+        ),
+    )?;
+    let k6 = rhs(
+        0.875,
+        lincomb(
+            stage,
+            &[
+                (&k1, h * CK_A61),
+                (&k2, h * CK_A62),
+                (&k3, h * CK_A63),
+                (&k4, h * CK_A64),
+                (&k5, h * CK_A65),
+            ],
+        ),
+    )?;
+    let yn = lincomb(
+        y,
+        &[
+            (&k1, h * CK_B1),
+            (&k3, h * CK_B3),
+            (&k4, h * CK_B4),
+            (&k6, h * CK_B6),
+        ],
+    );
+    Ok([yn, k3, k4, k5, k6])
 }
 
 /// Accepted primal RK45 step mesh plus optional exact equilibrium tail length.
@@ -1372,23 +1258,23 @@ struct PanelMesh {
 /// Primal adaptive Cash–Karp RK45 step-mesh builder for any autonomous N-dimensional real ODE,
 /// collapsing stiff relaxed tails into a single exact equilibrium step once stationary.
 #[allow(clippy::too_many_arguments)]
-fn adaptive_rk45_panel<const N: usize>(
+fn adaptive_rk45_panel<const N: usize, const K: usize>(
     mut y: [f64; N],
     tau_start: f64,
     panel_len: f64,
     max_step_cap: f64,
     cfg: HawkesRiccatiConfig,
-    mut rhs: impl FnMut([f64; N]) -> HResult<[f64; N]>,
+    mut rhs: impl FnMut([f64; K]) -> HResult<[f64; N]>,
     mut is_at_eq: impl FnMut(f64, [f64; N], [f64; N]) -> bool,
     mut apply_eq_tail: impl FnMut([f64; N], f64) -> HResult<[f64; N]>,
 ) -> HResult<(PanelMesh, [f64; N])> {
     let min_steps = cfg.min_steps_per_panel.max(1);
-    let h_max = (panel_len / min_steps as f64).min(max_step_cap.max(1e-12));
-    let h_min = 1e-12 * panel_len.min(max_step_cap).max(1e-12);
+    let h_max = (panel_len / min_steps as f64).min(max_step_cap);
+    let h_min = 1e-12 * panel_len.min(max_step_cap);
     let mut h = h_max;
     let mut tau = 0.0;
-    let mut steps = Vec::with_capacity(min_steps * 2);
-    let mut k1 = rhs(y)?;
+    let mut steps = Vec::with_capacity(min_steps.min(512) * 2);
+    let mut k1 = rhs(std::array::from_fn(|i| y[i]))?;
 
     while tau < panel_len {
         let rem = panel_len - tau;
@@ -1407,45 +1293,15 @@ fn adaptive_rk45_panel<const N: usize>(
                 "ODE exceeded max_steps_per_panel".into(),
             ));
         }
-        if h > rem {
-            h = rem;
+        h = h.min(rem);
+        if tau + h <= tau {
+            return Err(HawkesContagionError::ExplosionOrStripBreach(
+                "ODE step cannot advance time".into(),
+            ));
         }
 
         let trial = (|| -> HResult<([f64; N], f64, Option<[f64; N]>)> {
-            let k2 = rhs(lincomb(y, &[(&k1, h * CK_A21)]))?;
-            let k3 = rhs(lincomb(y, &[(&k1, h * CK_A31), (&k2, h * CK_A32)]))?;
-            let k4 = rhs(lincomb(
-                y,
-                &[(&k1, h * CK_A41), (&k2, h * CK_A42), (&k3, h * CK_A43)],
-            ))?;
-            let k5 = rhs(lincomb(
-                y,
-                &[
-                    (&k1, h * CK_A51),
-                    (&k2, h * CK_A52),
-                    (&k3, h * CK_A53),
-                    (&k4, h * CK_A54),
-                ],
-            ))?;
-            let k6 = rhs(lincomb(
-                y,
-                &[
-                    (&k1, h * CK_A61),
-                    (&k2, h * CK_A62),
-                    (&k3, h * CK_A63),
-                    (&k4, h * CK_A64),
-                    (&k5, h * CK_A65),
-                ],
-            ))?;
-            let yn = lincomb(
-                y,
-                &[
-                    (&k1, h * CK_B1),
-                    (&k3, h * CK_B3),
-                    (&k4, h * CK_B4),
-                    (&k6, h * CK_B6),
-                ],
-            );
+            let [yn, k3, k4, k5, k6] = cash_karp_step(y, k1, h, |_, state| rhs(state))?;
             let mut err = 0.0_f64;
             for i in 0..N {
                 if !yn[i].is_finite() || yn[i].abs() > STATE_BLOWUP_LIMIT {
@@ -1460,7 +1316,14 @@ fn adaptive_rk45_panel<const N: usize>(
                         + CK_E5 * k5[i]
                         + CK_E6 * k6[i]);
                 let sc = cfg.atol + cfg.rtol * y[i].abs().max(yn[i].abs());
-                err = err.max(ei.abs() / sc);
+                if !ei.is_finite() || !sc.is_finite() {
+                    return Err(HawkesContagionError::ExplosionOrStripBreach(
+                        "non-finite ODE error estimate".into(),
+                    ));
+                }
+                if ei != 0. {
+                    err = err.max(ei.abs() / sc);
+                }
             }
             if !err.is_finite() {
                 return Err(HawkesContagionError::ExplosionOrStripBreach(
@@ -1470,7 +1333,7 @@ fn adaptive_rk45_panel<const N: usize>(
             if err <= 1.0 {
                 // Validate the non-FSAL accepted state against the MGF analyticity strip
                 // (including the terminal panel step) and reuse as k1 for the next step.
-                let k_next = rhs(yn)?;
+                let k_next = rhs(std::array::from_fn(|i| yn[i]))?;
                 Ok((yn, err, Some(k_next)))
             } else {
                 Ok((yn, err, None))
@@ -1519,50 +1382,22 @@ fn adaptive_rk45_panel<const N: usize>(
 
 /// 5th-order Cash–Karp RK5 march over an accepted primal step mesh plus exact equilibrium tail
 /// (zero rejected tape ops and exact `<S: HawkesScalar>` derivatives without stiffness amplification).
-fn march_rk5_panel<S: HawkesScalar, const N: usize>(
+fn march_rk5_panel<S: HawkesScalar, const N: usize, const K: usize>(
     mut y: [S; N],
     mesh: &PanelMesh,
-    mut rhs: impl FnMut([S; N]) -> HResult<[S; N]>,
+    primal: [f64; N],
+    replay: bool,
+    mut rhs: impl FnMut([S; K]) -> HResult<[S; N]>,
     mut apply_eq_tail: impl FnMut([S; N], f64) -> HResult<[S; N]>,
 ) -> HResult<[S; N]> {
+    if !replay {
+        return Ok(primal.map(S::from_f64));
+    }
     if !mesh.steps.is_empty() {
-        let mut k1 = rhs(y)?;
+        let mut k1 = rhs(std::array::from_fn(|i| y[i]))?;
         for &h in &mesh.steps {
-            let k2 = rhs(lincomb(y, &[(&k1, h * CK_A21)]))?;
-            let k3 = rhs(lincomb(y, &[(&k1, h * CK_A31), (&k2, h * CK_A32)]))?;
-            let k4 = rhs(lincomb(
-                y,
-                &[(&k1, h * CK_A41), (&k2, h * CK_A42), (&k3, h * CK_A43)],
-            ))?;
-            let k5 = rhs(lincomb(
-                y,
-                &[
-                    (&k1, h * CK_A51),
-                    (&k2, h * CK_A52),
-                    (&k3, h * CK_A53),
-                    (&k4, h * CK_A54),
-                ],
-            ))?;
-            let k6 = rhs(lincomb(
-                y,
-                &[
-                    (&k1, h * CK_A61),
-                    (&k2, h * CK_A62),
-                    (&k3, h * CK_A63),
-                    (&k4, h * CK_A64),
-                    (&k5, h * CK_A65),
-                ],
-            ))?;
-            y = lincomb(
-                y,
-                &[
-                    (&k1, h * CK_B1),
-                    (&k3, h * CK_B3),
-                    (&k4, h * CK_B4),
-                    (&k6, h * CK_B6),
-                ],
-            );
-            k1 = rhs(y)?;
+            y = cash_karp_step(y, k1, h, |_, state| rhs(state))?[0];
+            k1 = rhs(std::array::from_fn(|i| y[i]))?;
         }
     }
     if let Some(rem) = mesh.eq_tail {
@@ -1628,15 +1463,24 @@ fn polish_complex_equilibrium<S: HawkesScalar>(
     u: HawkesComplex<S>,
     exp_v: HawkesComplex<S>,
     mut b: HawkesComplex<S>,
+    thin: Option<S>,
 ) -> HResult<HawkesComplex<S>> {
     for _ in 0..2 {
+        let state = if let Some(z) = thin {
+            b.c_scale(S::from_f64(thinning_scale(z)))
+        } else {
+            b
+        };
         let (ml, dml) = p
             .loss_distribution
-            .mgf_and_deriv(u.c_add(b.c_scale(p.self_excitation)))?;
-        let f = b
-            .c_scale(-p.mean_reversion)
-            .c_add(exp_v.c_mul(ml))
-            .c_sub(HawkesComplex::c_one());
+            .mgf_and_deriv(u.c_add(state.c_scale(p.self_excitation)))?;
+        let f = if let Some(z) = thin {
+            HawkesComplex::c_real(thinning_drift(p, z, b.re).0)
+        } else {
+            b.c_scale(-p.mean_reversion)
+                .c_add(exp_v.c_mul(ml))
+                .c_sub(HawkesComplex::c_one())
+        };
         let df = exp_v
             .c_mul(dml)
             .c_scale(p.self_excitation)
@@ -1664,9 +1508,9 @@ fn apply_single_eq_tail<S: HawkesScalar>(
     st: [S; 4],
     rem: f64,
 ) -> HResult<[S; 4]> {
-    let b_eq = polish_complex_equilibrium(p, u, exp_v, HawkesComplex::c_new(st[0], st[1]))?;
+    let b_eq = polish_complex_equilibrium(p, u, exp_v, HawkesComplex::c_new(st[0], st[1]), None)?;
     let mut da = b_eq.c_scale(p.mean_reversion * theta_panel);
-    if p.ext_arrival_rate.val() > 0.0 || p.ext_excitation.val() > 0.0 {
+    if p.has_external_shocks() {
         let m_y = p
             .ext_shock_distribution
             .mgf(b_eq.c_scale(p.ext_excitation))?;
@@ -1683,19 +1527,64 @@ fn apply_single_eq_tail<S: HawkesScalar>(
     Ok([b_eq.re, b_eq.im, st[2] + da.re * rem, st[3] + da.im * rem])
 }
 
+enum MultiTransform<S: HawkesScalar> {
+    Fourier(HawkesComplex<S>, HawkesComplex<S>),
+    Thinned(S),
+}
+
+fn thinning_scale<S: HawkesScalar>(z: S) -> f64 {
+    z.val().max(f64::MIN_POSITIVE)
+}
+
+// For constituent weight z, integrate B/s with s the passive scale of z.
+// The drift uses ((1-z)M-1)/s = (1-z)(M-1)/s - z/s. Neither the
+// forcing nor the compound jump increment rounds through a unit MGF.
+fn thinning_drift<S: HawkesScalar>(p: &HawkesContagionParams<S>, z: S, b: S) -> (S, S) {
+    let s = thinning_scale(z);
+    let excess = |law: &HawkesJumpDistribution<S>, x: S| match law {
+        HawkesJumpDistribution::Fixed { loss } => (x * *loss * s).exp_m1() / s,
+        HawkesJumpDistribution::DiscreteTable {
+            losses,
+            probabilities,
+        } => losses
+            .iter()
+            .zip(probabilities)
+            .fold(S::zero(), |sum, (&l, &w)| {
+                sum + w * ((x * l * s).exp_m1() / s)
+            }),
+        HawkesJumpDistribution::Exponential { mean } => {
+            let y = x * *mean;
+            y / (S::one() - y * s)
+        }
+        HawkesJumpDistribution::Gamma { shape, scale } => {
+            (-*shape * (-x * *scale * s).ln_1p()).exp_m1() / s
+        }
+    };
+    let db = -p.mean_reversion * b - z / s
+        + (S::one() - z) * excess(&p.loss_distribution, p.self_excitation * b);
+    let da = if p.has_external_shocks() {
+        p.ext_arrival_rate * excess(&p.ext_shock_distribution, p.ext_excitation * b)
+    } else {
+        S::zero()
+    };
+    (db, da)
+}
+
 fn apply_multi_eq_tail<S: HawkesScalar>(
     p: &HawkesContagionParams<S>,
     u: HawkesComplex<S>,
     exp_v: HawkesComplex<S>,
+    thin: Option<S>,
     st: [S; 6],
     rem: f64,
 ) -> HResult<[S; 6]> {
-    let b_eq = polish_complex_equilibrium(p, u, exp_v, HawkesComplex::c_new(st[0], st[1]))?;
-    let da_ext = if p.ext_arrival_rate.val() > 0.0 || p.ext_excitation.val() > 0.0 {
-        let m_y = p
-            .ext_shock_distribution
-            .mgf(b_eq.c_scale(p.ext_excitation))?;
-        m_y.c_sub(HawkesComplex::c_one())
+    let b_eq = polish_complex_equilibrium(p, u, exp_v, HawkesComplex::c_new(st[0], st[1]), thin)?;
+    let da_ext = if let Some(z) = thin {
+        HawkesComplex::c_real(thinning_drift(p, z, b_eq.re).1)
+    } else if p.has_external_shocks() {
+        p.ext_shock_distribution
+            .mgf(b_eq.c_scale(p.ext_excitation))?
+            .c_sub(HawkesComplex::c_one())
             .c_scale(p.ext_arrival_rate)
     } else {
         HawkesComplex::c_zero()
@@ -1721,7 +1610,7 @@ fn riccati_rhs_single_vec<S: HawkesScalar>(
     theta_panel: S,
     u: HawkesComplex<S>,
     exp_v: HawkesComplex<S>,
-    st: [S; 4],
+    st: [S; 2],
 ) -> HResult<[S; 4]> {
     let b = HawkesComplex::c_new(st[0], st[1]);
     if !b.c_all_lanes_finite() || b.c_norm_val() > STATE_BLOWUP_LIMIT {
@@ -1737,7 +1626,7 @@ fn riccati_rhs_single_vec<S: HawkesScalar>(
         .c_add(exp_v.c_mul(m_l))
         .c_sub(HawkesComplex::c_one());
     let mut da = b.c_scale(p.mean_reversion * theta_panel);
-    if p.ext_arrival_rate.val() > 0.0 || p.ext_excitation.val() > 0.0 {
+    if p.has_external_shocks() {
         let m_y = p.ext_shock_distribution.mgf(b.c_scale(p.ext_excitation))?;
         da = da.c_add(
             m_y.c_sub(HawkesComplex::c_one())
@@ -1757,7 +1646,8 @@ fn riccati_rhs_multi_vec<S: HawkesScalar>(
     p: &HawkesContagionParams<S>,
     u: HawkesComplex<S>,
     exp_v: HawkesComplex<S>,
-    st: [S; 6],
+    thin: Option<S>,
+    st: [S; 2],
 ) -> HResult<[S; 6]> {
     let b = HawkesComplex::c_new(st[0], st[1]);
     if !b.c_all_lanes_finite() || b.c_norm_val() > STATE_BLOWUP_LIMIT {
@@ -1765,19 +1655,25 @@ fn riccati_rhs_multi_vec<S: HawkesScalar>(
             "multi-horizon Riccati B blew up".into(),
         ));
     }
-    let m_l = p
-        .loss_distribution
-        .mgf(u.c_add(b.c_scale(p.self_excitation)))?;
-    let db = b
-        .c_scale(-p.mean_reversion)
-        .c_add(exp_v.c_mul(m_l))
-        .c_sub(HawkesComplex::c_one());
-    let da_ext = if p.ext_arrival_rate.val() > 0.0 || p.ext_excitation.val() > 0.0 {
-        let m_y = p.ext_shock_distribution.mgf(b.c_scale(p.ext_excitation))?;
-        m_y.c_sub(HawkesComplex::c_one())
-            .c_scale(p.ext_arrival_rate)
+    let (db, da_ext) = if let Some(z) = thin {
+        let (db, da) = thinning_drift(p, z, b.re);
+        (HawkesComplex::c_real(db), HawkesComplex::c_real(da))
     } else {
-        HawkesComplex::c_zero()
+        let m_l = p
+            .loss_distribution
+            .mgf(u.c_add(b.c_scale(p.self_excitation)))?;
+        let db = b
+            .c_scale(-p.mean_reversion)
+            .c_add(exp_v.c_mul(m_l))
+            .c_sub(HawkesComplex::c_one());
+        let da_ext = if p.has_external_shocks() {
+            let m_y = p.ext_shock_distribution.mgf(b.c_scale(p.ext_excitation))?;
+            m_y.c_sub(HawkesComplex::c_one())
+                .c_scale(p.ext_arrival_rate)
+        } else {
+            HawkesComplex::c_zero()
+        };
+        (db, da_ext)
     };
     if !db.c_all_lanes_finite() || !da_ext.c_all_lanes_finite() {
         return Err(HawkesContagionError::ExplosionOrStripBreach(
@@ -1785,6 +1681,46 @@ fn riccati_rhs_multi_vec<S: HawkesScalar>(
         ));
     }
     Ok([db.re, db.im, b.re, b.im, da_ext.re, da_ext.im])
+}
+
+// Use tau' = c tau and rates lambda' = lambda/c. B' = c B and
+// integral B' d tau' = c^2 integral B d tau. This keeps the absolute
+// error and blow-up controls in native units when both the horizon and
+// the reversion time are very short or very long. The clock is passive.
+fn riccati_clock(kappa: f64, horizon: f64, terminal_loading: f64) -> f64 {
+    if horizon == 0. {
+        return 1.;
+    }
+    let speed = horizon
+        .max(terminal_loading)
+        .recip()
+        .clamp(kappa.min(1.), kappa.max(1.));
+    speed / speed.clamp(0.25, 4.)
+}
+
+impl<T: Real> HawkesContagionParams<T> {
+    fn on_clock(&self, clock: f64) -> std::borrow::Cow<'_, Self> {
+        if clock == 1. {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut p = self.clone();
+        let unit = clock.recip();
+        // Keep the original knots. Scale durations after subtraction so
+        // adjacent dates do not merge on converting absolute times.
+        for value in [
+            &mut p.initial_intensity,
+            &mut p.mean_reversion,
+            &mut p.self_excitation,
+            &mut p.ext_arrival_rate,
+            &mut p.ext_excitation,
+        ]
+        .into_iter()
+        .chain(&mut p.baseline.levels)
+        {
+            *value = *value * unit;
+        }
+        std::borrow::Cow::Owned(p)
+    }
 }
 
 /// Evaluate the exact joint Laplace–Fourier transform
@@ -1799,6 +1735,7 @@ pub fn hawkes_joint_laplace_transform<T: Real>(
     cfg: HawkesRiccatiConfig,
 ) -> HResult<HawkesLaplaceTransformResult<T>> {
     TapeScope::rollback_on_err(|| {
+        cfg.validate()?;
         params.validate_inner(cfg.enforce_subcritical)?;
         if !horizon.is_finite()
             || horizon < 0.0
@@ -1815,6 +1752,9 @@ pub fn hawkes_joint_laplace_transform<T: Real>(
                 "exp(v) overflow".into(),
             ));
         }
+        let clock = riccati_clock(params.mean_reversion.val(), horizon, w.c_norm_val());
+        let params = &*params.on_clock(clock);
+        let w = w.c_scale_f64(clock);
         let exp_v = v.c_exp();
         let mut st = [w.re, w.im, T::zero(), T::zero()];
 
@@ -1824,12 +1764,13 @@ pub fn hawkes_joint_laplace_transform<T: Real>(
             let ev_p = HawkesComplex::c_new(exp_v.re.val(), exp_v.im.val());
             let b0_p = HawkesComplex::c_new(w.re.val(), w.im.val());
             let mut st_p = [w.re.val(), w.im.val(), 0.0, 0.0];
+            let replay = params.needs_replay(&[u.re, u.im, exp_v.re, exp_v.im, w.re, w.im]);
             let step_rate = initial_complex_jacobian_scale(&p_primal, u_p, ev_p, b0_p);
             let h_cap = 0.04 / step_rate;
             let mut tau_start = 0.0;
             for (t_a, t_b, theta_panel) in params.baseline.segments_up_to(horizon).into_iter().rev()
             {
-                let len = t_b - t_a;
+                let len = (t_b - t_a) * clock;
                 let tp = theta_panel.val();
                 let (mesh, next_p) = adaptive_rk45_panel(
                     st_p,
@@ -1854,6 +1795,8 @@ pub fn hawkes_joint_laplace_transform<T: Real>(
                 st = march_rk5_panel(
                     st,
                     &mesh,
+                    st_p,
+                    replay,
                     |y| riccati_rhs_single_vec(params, theta_panel, u, exp_v, y),
                     |y, rem| apply_single_eq_tail(params, theta_panel, u, exp_v, y, rem),
                 )?;
@@ -1864,7 +1807,11 @@ pub fn hawkes_joint_laplace_transform<T: Real>(
         let b = HawkesComplex::new(st[0], st[1]);
         let a = HawkesComplex::new(st[2], st[3]);
         let log_transform = a.c_add(b.c_scale(params.initial_intensity));
-        if !log_transform.c_all_lanes_finite() || log_transform.re.val() > 650.0 {
+        let b = b.c_scale_f64(clock.recip());
+        if !b.c_all_lanes_finite()
+            || !log_transform.c_all_lanes_finite()
+            || log_transform.re.val() > 650.0
+        {
             return Err(HawkesContagionError::ExplosionOrStripBreach(
                 "transform exponent overflow".into(),
             ));
@@ -1885,7 +1832,7 @@ pub fn hawkes_joint_laplace_transform<T: Real>(
 }
 
 fn build_tau_grid(horizons: &[f64], knots: &[f64]) -> Vec<f64> {
-    let mut pts = Vec::with_capacity(horizons.len() * (knots.len() + 2) + 1);
+    let mut pts = Vec::with_capacity(horizons.len() + 1);
     pts.push(0.0);
     for &t in horizons {
         if t > 0.0 {
@@ -1898,43 +1845,134 @@ fn build_tau_grid(horizons: &[f64], knots: &[f64]) -> Vec<f64> {
         }
     }
     pts.sort_by(f64::total_cmp);
-    let tol = 1e-12 * pts.last().copied().unwrap_or(1.0).max(1.0);
-    let mut out = Vec::with_capacity(pts.len());
-    for x in pts {
-        if out.last().is_none_or(|&prev| x - prev > tol) {
-            out.push(x);
-        }
-    }
-    out
+    // A positive but short interval may carry material intensity.
+    pts.dedup();
+    pts
 }
 
 #[inline]
 fn lookup_tau_idx(grid: &[f64], target: f64) -> usize {
-    let idx = grid.partition_point(|&x| x < target);
-    if idx == 0 {
-        0
-    } else if idx >= grid.len() {
-        grid.len() - 1
-    } else if (grid[idx] - target).abs() <= (target - grid[idx - 1]).abs() {
-        idx
-    } else {
-        idx - 1
+    let index = grid.partition_point(|&x| x < target);
+    debug_assert_eq!(grid[index], target);
+    index
+}
+
+/// Integrate the baseline contribution to the affine coefficient A. Flat
+/// curves need only a prefix integral. For piecewise curves, each primitive
+/// restarts at a knot. A range sum of those panels retains narrow pulses
+/// without subtracting two rounded prefixes or rescanning for each expiry.
+fn baseline_transform<S: HawkesScalar>(
+    p: &HawkesContagionParams<S>,
+    tau_grid: &[f64],
+    b: &[HawkesComplex<S>],
+    mut panels: Vec<HawkesComplex<S>>,
+    clock: f64,
+) -> impl Fn(f64) -> HawkesComplex<S> {
+    let n = tau_grid.len();
+    let flat = p.baseline.is_flat();
+    if !flat {
+        // Binary range sums. Leaves n+i contain the integral up to knot i
+        // from the preceding knot, with a zero leaf for the origin.
+        panels.extend_from_within(..);
+        for i in (1..n).rev() {
+            panels[i] = panels[2 * i].c_add(panels[2 * i + 1]);
+        }
+    }
+    move |t| {
+        if flat {
+            return panels[lookup_tau_idx(tau_grid, t)]
+                .c_scale(p.mean_reversion)
+                .c_scale(p.baseline.levels[0]);
+        }
+        let mut value = HawkesComplex::c_zero();
+        for (left, right, theta) in p.baseline.segments_up_to(t) {
+            let hi = t - left;
+            let lo = t - right;
+            let end = lookup_tau_idx(tau_grid, hi);
+            let start = lookup_tau_idx(tau_grid, lo);
+            let integral = if start == end {
+                b[start].c_scale_f64((right - left) * clock)
+            } else {
+                let (mut l, mut r) = (n + start + 1, n + end + 1);
+                let mut s = HawkesComplex::c_zero();
+                while l < r {
+                    if l % 2 == 1 {
+                        s = s.c_add(panels[l]);
+                        l += 1;
+                    }
+                    if r % 2 == 1 {
+                        r -= 1;
+                        s = s.c_add(panels[r]);
+                    }
+                    l /= 2;
+                    r /= 2;
+                }
+                // Restore the endpoint residuals lost reversing the time grid.
+                let hi_tail = (t - hi) - left;
+                let lo_tail = (t - lo) - right;
+                if hi_tail != 0. {
+                    s = s.c_add(b[end].c_scale_f64(hi_tail * clock));
+                }
+                if lo_tail != 0. {
+                    s = s.c_sub(b[start].c_scale_f64(lo_tail * clock));
+                }
+                s
+            };
+            value = value.c_add(integral.c_scale(p.mean_reversion).c_scale(theta));
+        }
+        value
     }
 }
 
-/// Evaluate $\mathbb{E}[e^{u L_{t_k} + v N_{t_k}}]$ at all `horizons` in ONE ODE sweep
+pub(crate) fn relax_intensity<S: HawkesScalar>(initial: S, theta: S, x: S) -> S {
+    if x.val() < 0.5 {
+        initial + (initial - theta) * (-x).exp_m1()
+    } else {
+        theta + weighted_exp(-x, initial - theta)
+    }
+}
+
+/// Terminal and integrated deterministic intensity. Within each panel the initial
+/// shock decays toward theta. Accumulate in forward time so no two
+/// nearby antiderivatives need to be subtracted.
+fn baseline_moments<S: HawkesScalar>(p: &HawkesContagionParams<S>, t: f64) -> (S, S) {
+    let mut intensity = p.initial_intensity;
+    let mut count = S::zero();
+    for (start, end, theta) in p.baseline.segments_up_to(t) {
+        let dt = end - start;
+        let x = p.mean_reversion * dt;
+        count += mean_reverting_average(intensity, theta, x) * dt;
+        intensity = relax_intensity(intensity, theta, x);
+    }
+    (intensity, count)
+}
+
+/// Evaluate $\ln \mathbb{E}[e^{u L_{t_k} + v N_{t_k}}]$ at all `horizons` in ONE ODE sweep
 /// using the exact $I_B(\tau) = \int_0^\tau B(s)\,ds$ decomposition for piecewise-constant $\theta(t)$.
-fn solve_riccati_multi_horizon<S: HawkesScalar>(
+fn log_riccati_multi_horizon<S: HawkesScalar>(
     p: &HawkesContagionParams<S>,
     p_primal: &HawkesContagionParams<f64>,
     horizons: &[f64],
     tau_grid: &[f64],
-    u: HawkesComplex<S>,
-    exp_v: HawkesComplex<S>,
+    transform: MultiTransform<S>,
     cfg: HawkesRiccatiConfig,
 ) -> HResult<Vec<HawkesComplex<S>>> {
+    let clock = riccati_clock(p_primal.mean_reversion, *tau_grid.last().unwrap(), 0.);
+    let p = &*p.on_clock(clock);
+    let p_primal = &*p_primal.on_clock(clock);
+    let (u, exp_v, thin) = match transform {
+        MultiTransform::Fourier(u, ev) => (u, ev, None),
+        MultiTransform::Thinned(z) => (
+            HawkesComplex::c_zero(),
+            HawkesComplex::c_real(S::one() - z),
+            Some(z),
+        ),
+    };
+    let thin_p = thin.map(|z| z.val());
+    let scale = thin_p.map_or(1., thinning_scale);
     let mut st = [S::zero(); 6];
     let mut st_p = [0.0_f64; 6];
+    let replay = p.needs_replay(&[u.re, u.im, exp_v.re, exp_v.im]);
     let u_p = HawkesComplex::c_new(u.re.val(), u.im.val());
     let ev_p = HawkesComplex::c_new(exp_v.re.val(), exp_v.im.val());
 
@@ -1948,55 +1986,53 @@ fn solve_riccati_multi_horizon<S: HawkesScalar>(
     let step_rate = initial_complex_jacobian_scale(p_primal, u_p, ev_p, HawkesComplex::c_zero());
     let h_cap = 0.06 / step_rate;
     for w in tau_grid.windows(2) {
-        let len = w[1] - w[0];
+        let len = (w[1] - w[0]) * clock;
         let (mesh, next_p) = adaptive_rk45_panel(
             st_p,
-            w[0],
+            w[0] * clock,
             len,
             h_cap,
             cfg,
-            |y| riccati_rhs_multi_vec(p_primal, u_p, ev_p, y),
+            |y| riccati_rhs_multi_vec(p_primal, u_p, ev_p, thin_p, y),
             |tau_el, y, k1| {
                 complex_riccati_at_eq(
                     p_primal,
                     u_p,
                     ev_p,
                     tau_el,
-                    HawkesComplex::c_new(y[0], y[1]),
+                    HawkesComplex::c_new(y[0] * scale, y[1] * scale),
                     HawkesComplex::c_new(k1[0], k1[1]),
                 )
             },
-            |y, rem| apply_multi_eq_tail(p_primal, u_p, ev_p, y, rem),
+            |y, rem| apply_multi_eq_tail(p_primal, u_p, ev_p, thin_p, y, rem),
         )?;
         st_p = next_p;
         st = march_rk5_panel(
             st,
             &mesh,
-            |y| riccati_rhs_multi_vec(p, u, exp_v, y),
-            |y, rem| apply_multi_eq_tail(p, u, exp_v, y, rem),
+            st_p,
+            replay,
+            |y| riccati_rhs_multi_vec(p, u, exp_v, thin, y),
+            |y, rem| apply_multi_eq_tail(p, u, exp_v, thin, y, rem),
         )?;
         b_tab.push(HawkesComplex::c_new(st[0], st[1]));
         ib_tab.push(HawkesComplex::c_new(st[2], st[3]));
+        if !p.baseline.is_flat() {
+            st[2..4].fill(S::zero());
+            st_p[2..4].fill(0.);
+        }
         ae_tab.push(HawkesComplex::c_new(st[4], st[5]));
     }
 
+    let integral = baseline_transform(p, tau_grid, &b_tab, ib_tab, clock);
     let mut out = Vec::with_capacity(horizons.len());
     for &t in horizons {
         if t <= 0.0 {
-            out.push(HawkesComplex::c_one());
+            out.push(HawkesComplex::c_zero());
             continue;
         }
         let it = lookup_tau_idx(tau_grid, t);
-        let mut a_base = HawkesComplex::c_zero();
-        for (seg_a, seg_b, theta_r) in p.baseline.segments_up_to(t) {
-            let i_hi = lookup_tau_idx(tau_grid, t - seg_a);
-            let i_lo = lookup_tau_idx(tau_grid, t - seg_b);
-            a_base = a_base.c_add(
-                ib_tab[i_hi]
-                    .c_sub(ib_tab[i_lo])
-                    .c_scale(p.mean_reversion * theta_r),
-            );
-        }
+        let a_base = integral(t);
         let log_phi = a_base
             .c_add(ae_tab[it])
             .c_add(b_tab[it].c_scale(p.initial_intensity));
@@ -2005,7 +2041,11 @@ fn solve_riccati_multi_horizon<S: HawkesScalar>(
                 "multi-horizon exponent overflow".into(),
             ));
         }
-        out.push(log_phi.c_exp());
+        out.push(if thin.is_some() {
+            log_phi.c_scale(S::from_f64(scale))
+        } else {
+            log_phi
+        });
     }
     Ok(out)
 }
@@ -2022,21 +2062,6 @@ fn linear_b0<S: HawkesScalar>(kappa: S, tau: f64) -> S {
         -poly * tau
     } else {
         (-kt).exp_m1() / kappa
-    }
-}
-
-#[inline]
-fn linear_ib0<S: HawkesScalar>(kappa: S, tau: f64) -> S {
-    let kt = kappa * tau;
-    if kt.val().abs() < 1e-4 {
-        let (mut poly, mut pow) = (S::from_f64(0.5), S::from_f64(0.5));
-        for k in 3..=10usize {
-            pow *= -kt / k as f64;
-            poly += pow;
-        }
-        -poly * (tau * tau)
-    } else {
-        -(S::from_f64(tau) + (-kt).exp_m1() / kappa) / kappa
     }
 }
 
@@ -2128,7 +2153,7 @@ fn zero_self_cumulants_multi<S: HawkesScalar>(
 ) -> HResult<ZeroSelfCumulants<S>> {
     let kappa = p.mean_reversion;
     let gl = gauss_legendre(16);
-    let has_ext = p.ext_arrival_rate.val() > 0.0 || p.ext_excitation.val() > 0.0;
+    let has_ext = p.has_external_shocks();
     let kappa_raw = kappa.val();
     let ext_rate = if has_ext {
         p.ext_excitation.val() * p.ext_shock_distribution.primal_mean()
@@ -2226,14 +2251,9 @@ fn zero_self_cumulants_multi<S: HawkesScalar>(
             lam_base_by_date.push(S::zero());
             continue;
         }
-        let mut a_base = S::zero();
-        for (seg_a, seg_b, theta_r) in p.baseline.segments_up_to(t) {
-            a_base +=
-                kappa * theta_r * (linear_ib0(kappa, t - seg_a) - linear_ib0(kappa, t - seg_b));
-        }
-        let neg_lam_base = a_base + linear_b0(kappa, t) * p.initial_intensity;
-        let log_p0 = neg_lam_base + c_ext_by_date[idx][0];
-        lam_base_by_date.push(-neg_lam_base);
+        let (_, lam_base) = baseline_moments(p, t);
+        let log_p0 = -lam_base + c_ext_by_date[idx][0];
+        lam_base_by_date.push(lam_base);
         log_p0_by_date.push(log_p0);
         p0_by_date.push(log_p0.exp());
     }
@@ -2243,12 +2263,4 @@ fn zero_self_cumulants_multi<S: HawkesScalar>(
         lam_base_by_date,
         c_ext_by_date,
     })
-}
-
-/// Exact zero-default atom $p_0(t_k) = \mathbb{P}(N_{t_k} = 0) = \mathbb{P}(L_{t_k} = 0)$ ($e^v = 0$).
-fn zero_default_probs_multi<S: HawkesScalar>(
-    p: &HawkesContagionParams<S>,
-    horizons: &[f64],
-) -> HResult<Vec<S>> {
-    Ok(zero_self_cumulants_multi(p, horizons, 0)?.p0_by_date)
 }

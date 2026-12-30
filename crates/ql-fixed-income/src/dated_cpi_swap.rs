@@ -1,6 +1,6 @@
 //! Real-rate CPI coupons and indexed capital against IBOR plus spread.
 //! Settlement uses final CPI prints, not provisional payments with a true-up.
-use crate::CpiBondPrincipal;
+use crate::{CpiBondPrincipal, dated_cpi_bond::CpiReading};
 use ql_ad::{Real, TapeScope};
 use ql_curves::{
     CashflowDiscount, DatedCashflowError, FixedCouponPeriod, RateIndex, SwapPayment,
@@ -304,10 +304,8 @@ impl DatedCpiSwap {
                     .real
                     .iter()
                     .any(|(p, _)| dates.entitled(p.payment_date));
-            let live_float = |c: &IborCoupon| {
-                dates.entitled(c.payment_date())
-                    && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
-            };
+            let live_float =
+                |c: &IborCoupon| dates.entitled_coupon(c.payment_date(), c.ex_coupon_date());
             let mut out = DatedCpiSwapValue::default();
             if !(real_live || fr || self.ibor.iter().any(live_float)) {
                 return Ok(out);
@@ -315,39 +313,45 @@ impl DatedCpiSwap {
             let df = CashflowDiscount::new(discount, discount_clock, dates.npv_date)
                 .map_err(PriceError::from)?;
             let at = |d| df.at(d).map_err(PriceError::from);
-            let mut level =
-                |obs: CpiObservation| obs.level(&self.terms.index, t, cpi_history, &mut forecast);
+            let mut level = |obs, date| {
+                CpiReading::observe(obs, date, &self.terms.index, t, cpi_history, &mut forecast)
+            };
             let mut cpi_df = T::zero();
             let mut growth = T::zero();
             let mut near_base = false;
             if real_live {
                 let b = match (base, base_obs) {
-                    (CpiSwapBase::Level(v), _) => v,
-                    (_, Some(o)) => level(o)?,
+                    (CpiSwapBase::Level(v), _) => CpiReading::stated(v),
+                    (CpiSwapBase::Observe(date), Some(o)) => level(o, date)?,
                     _ => unreachable!(),
                 };
-                out.base_cpi = Some(b);
+                out.base_cpi = Some(b.level);
                 let mut last = None;
                 for (p, o) in self
                     .real
                     .iter()
                     .filter(|(p, _)| dates.entitled(p.payment_date))
                 {
-                    let index = if base_obs == Some(*o) { b } else { level(*o)? };
-                    out.real_annuity += (index / b) * (at(p.payment_date)? * p.fraction * nc);
+                    let index = if base_obs == Some(*o) {
+                        b
+                    } else {
+                        level(*o, p.accrual_end)?
+                    };
+                    out.real_annuity +=
+                        (index.level / b.level) * (at(p.payment_date)? * p.fraction * nc);
                     last = Some((*o, index));
                 }
                 if cr {
                     let v = match last {
                         Some((o, v)) if o == self.end => v,
                         _ if base_obs == Some(self.end) => b,
-                        _ => level(self.end)?,
+                        _ => level(self.end, self.capital.cpi_observation)?,
                     };
                     cpi_df = at(self.capital.cpi_payment)?;
-                    growth = ((v - b) / b) * (cpi_df * nc);
-                    near_base = (v.val() - b.val()).abs() <= 0.5 * b.val();
+                    growth = v.growth(b) * (cpi_df * nc);
+                    near_base = (v.level.val() - b.level.val()).abs() <= 0.5 * b.level.val();
                     out.cpi_principal_pv = if full {
-                        (v / b) * (cpi_df * nc)
+                        (v.level / b.level) * (cpi_df * nc)
                     } else {
                         growth
                     };

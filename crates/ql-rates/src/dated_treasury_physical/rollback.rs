@@ -52,7 +52,17 @@ const GL8: [(f64, f64); 8] = [
 pub(super) struct ExactSum(Vec<Wide>);
 
 impl ExactSum {
-    pub(super) fn add_wide(&mut self, mut x: Wide) {
+    pub(super) fn add_wide(&mut self, x: Wide) {
+        self.add_limb(of(x.hi).scale_exp2(x.exp2));
+        self.add_limb(of(x.lo).scale_exp2(x.exp2));
+    }
+
+    pub(super) fn add_product(&mut self, x: Wide, y: f64) {
+        self.add_wide(of(x.hi).scale_exp2(x.exp2) * y);
+        self.add_wide(of(x.lo).scale_exp2(x.exp2) * y);
+    }
+
+    fn add_limb(&mut self, mut x: Wide) {
         let mut j = 0;
         for i in 0..self.0.len() {
             let mut y = self.0[i];
@@ -82,7 +92,7 @@ impl ExactSum {
 
     pub(super) fn plus(&mut self, other: &Self, sign: f64) {
         for &limb in &other.0 {
-            self.add_wide(if sign < 0.0 { -limb } else { limb });
+            self.add_limb(if sign < 0.0 { -limb } else { limb });
         }
     }
 
@@ -156,13 +166,11 @@ impl ExpRow {
         let mut groups: BTreeMap<i64, ExactSum> = BTreeMap::new();
         for t in &self.terms {
             let e = groups.entry(loading_to_key(t.h)).or_default();
-            e.add_wide(of(t.m_wide.hi).scale_exp2(t.m_wide.exp2));
-            e.add_wide(of(t.m_wide.lo).scale_exp2(t.m_wide.exp2));
+            e.add_wide(t.m_wide);
         }
         for t in &other.terms {
             let e = groups.entry(loading_to_key(t.h)).or_default();
-            e.add_wide(-of(t.m_wide.hi).scale_exp2(t.m_wide.exp2));
-            e.add_wide(-of(t.m_wide.lo).scale_exp2(t.m_wide.exp2));
+            e.add_wide(-t.m_wide);
         }
         Self::from_grouped(groups)
     }
@@ -1339,7 +1347,8 @@ pub(super) struct StageSpec {
     pub(super) rho_next: f64,
     pub(super) s_next: f64,
     pub(super) rows_q: Vec<ExpRow>,
-    pub(super) rows_theta: Vec<ExpRow>,
+    // Current issues are the first rows of the reachable profile list.
+    pub(super) issue_count: usize,
     pub(super) reachable_theta_rows: Vec<ExpRow>,
     pub(super) pos_theta_row: ExpRow,
     pub(super) pos_q_row: ExpRow,
@@ -1996,6 +2005,7 @@ fn solve_adapted_window_once(
 
     for j in (0..m).rev() {
         let st = &stages[j];
+        let rows_theta = &st.reachable_theta_rows[..st.issue_count];
         let b_lag_enc = if st.s_in > 0.0 {
             let rl = (st.rho_in * l_dom[j]).min(st.rho_in * u_dom[j]);
             let ru = (st.rho_in * l_dom[j]).max(st.rho_in * u_dom[j]);
@@ -2036,7 +2046,7 @@ fn solve_adapted_window_once(
             } else {
                 let mut best_lo = Wide::ZERO;
                 let mut best_hi = Wide::ZERO;
-                for (idx, r) in st.rows_theta.iter().enumerate() {
+                for (idx, r) in rows_theta.iter().enumerate() {
                     let mut v = Wide::ZERO;
                     let mut rad = Wide::ZERO;
                     for t in &r.terms {
@@ -2089,12 +2099,12 @@ fn solve_adapted_window_once(
             continue;
         }
 
-        let diff_th = build_diff_matrix(&st.rows_theta)?;
+        let diff_th = build_diff_matrix(rows_theta)?;
         let need_jumps = j > 0 && stages[j - 1].y_theta_pos && stages[j - 1].s_next > 0.0;
         let enc = build_stage_enclosure(
             l_dom[j],
             u_dom[j],
-            &st.rows_theta,
+            rows_theta,
             &diff_th,
             b_lag_enc.as_ref(),
             st.rho_in,

@@ -2,9 +2,9 @@
 //! and Merton/Kou jump-diffusion PIDE convertible bond valuation.
 
 use super::tf_and_afv_pde::{
-    ConvertibleBondError, TridiagonalFactors, annuity, assert_finite, assert_nonnegative,
-    assert_positive, diffusion_stencil, ex_coupon_accrued_interest, tf_discount, tf_exercise,
-    tf_redemption, tf_step_discounts, validated_crr_step,
+    ConvertibleBondError, CrrWeights, TridiagonalFactors, annuity, assert_finite,
+    assert_nonnegative, assert_positive, diffusion_stencil, ex_coupon_accrued_interest,
+    tf_exercise, tf_redemption, tf_step_discounts, tf_terminal,
 };
 use ql_ad::Real;
 use ql_math::norm_cdf;
@@ -47,25 +47,112 @@ pub struct DualListedBasketConvertibleReport<T: Real = f64> {
     pub multi_asset_switch_value: T,
 }
 
-fn correlated_crr_probabilities<T: Real>(p1: T, p2: T, correlation: T) -> [T; 4] {
-    let q1 = T::one() - p1;
-    let q2 = T::one() - p2;
-    let variance = p1 * q1 * p2 * q2;
-    // Avoid the singular AD derivative of sqrt at a deterministic marginal.
-    let raw = if variance.val() > 0.0 {
-        correlation * variance.sqrt()
-    } else {
-        T::zero()
-    };
-    let delta = raw
-        .max_val(-(p1 * p2).min_val(q1 * q2))
-        .min_val((p1 * q2).min_val(q1 * p2));
-    [
-        p1 * p2 + delta,
-        p1 * q2 - delta,
-        q1 * p2 - delta,
-        q1 * q2 + delta,
-    ]
+enum JointWeights<T> {
+    Ordinary([T; 4]),
+    // Conditional probability of Y-up given the rarer X-up branch.
+    Conditional {
+        x: [T; 2],
+        y: [T; 2],
+        qy: T,
+        w: T,
+        swap: bool,
+    },
+}
+
+impl<T: Real> JointWeights<T> {
+    fn new(x: CrrWeights<T>, y: CrrWeights<T>, rho: T) -> Self {
+        let (p1, q1, p2, q2) = (x.p, x.q, y.p, y.q);
+        let variance = p1 * q1 * p2 * q2;
+        if x.split_up.is_some()
+            || y.split_up.is_some()
+            || (!variance.val().is_normal() && [p1, q1, p2, q2].iter().all(|p| p.val() > 0.))
+        {
+            // Form the conditional law while both square roots still fit.
+            // If P(X up) <= P(Y up), the upper Frechet bound on w is one.
+            let parts = |step: CrrWeights<T>| step.split_up.unwrap_or([step.p, T::one()]);
+            let root = |[a, b]: [T; 2]| a.sqrt() * b.sqrt();
+            let (mut first, mut second) = (parts(x), parts(y));
+            let (mut rx, mut ry) = (root(first), root(second));
+            let swap = rx.val() > ry.val();
+            let other = if swap {
+                std::mem::swap(&mut first, &mut second);
+                std::mem::swap(&mut rx, &mut ry);
+                x
+            } else {
+                y
+            };
+            let w = if rx.val() == 0. || other.q.val() == 0. {
+                other.p
+            } else {
+                let raw = other.p + rho * (q1 * q2).sqrt() * ry / rx;
+                raw.max_val(T::zero()).min_val(T::one())
+            };
+            return Self::Conditional {
+                x: first,
+                y: second,
+                qy: other.q,
+                w,
+                swap,
+            };
+        }
+        let raw = if variance.val() > 0. {
+            rho * variance.sqrt()
+        } else {
+            T::zero()
+        };
+        let delta = raw
+            .max_val(-(p1 * p2).min_val(q1 * q2))
+            .min_val((p1 * q2).min_val(q1 * p2));
+        Self::Ordinary([
+            p1 * p2 + delta,
+            p1 * q2 - delta,
+            q1 * p2 - delta,
+            q1 * q2 + delta,
+        ])
+    }
+
+    fn discount(&self, mut values: [[T; 2]; 4], coupon: T, rf: T, risky: T) -> [T; 2] {
+        // Average conditional equity directly. Expected total and debt can
+        // round to the same value before their distinct discounts are applied.
+        let (cash, equity) = match *self {
+            Self::Ordinary(probabilities) => {
+                let (mut cash, mut equity) = (T::zero(), T::zero());
+                for (p, [total, debt]) in probabilities.into_iter().zip(values) {
+                    cash += p * debt;
+                    equity += p * (total - debt);
+                }
+                (risky * cash, rf * equity)
+            }
+            Self::Conditional {
+                x: [a, b],
+                y: [c, d],
+                qy,
+                w,
+                swap,
+            } => {
+                if swap {
+                    values.swap(1, 2);
+                }
+                // Start on the X-down row, then add the conditional X-up
+                // differences. Never round the probability before the payoff.
+                let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+                let average = |[uu, ud, du, dd]: [T; 4], df: T| {
+                    ql_ad::sum_products(&[
+                        (one, [a, b, w, uu - du, df]),
+                        (one, [a, b, T::one() - w, ud - dd, df]),
+                        (one, [c, d, T::one(), du, df]),
+                        (one, [qy, T::one(), T::one(), dd, df]),
+                    ])
+                };
+                (
+                    average(values.map(|p| p[1]), risky),
+                    average(values.map(|p| p[0] - p[1]), rf),
+                )
+            }
+        };
+        let debt = cash + coupon;
+        [equity + debt, debt]
+    }
 }
 
 /// Correlated CRR lattice with TF cash/equity splitting and a coupon each step.
@@ -106,39 +193,31 @@ pub fn price_dual_listed_basket_convertible_2d<T: Real>(
         "invalid correlation"
     );
     let dt = spec.maturity / steps as f64;
-    let (u1, d1, p1) = validated_crr_step(spec.rate - spec.div_yield_1, spec.vol_1, dt);
-    let (u2, d2, p2) = validated_crr_step(spec.rate - spec.div_yield_2, spec.vol_2, dt);
-    let probabilities = correlated_crr_probabilities(p1, p2, spec.correlation);
+    let (u1, d1, p1) = CrrWeights::validated(spec.rate - spec.div_yield_1, spec.vol_1, dt);
+    let (u2, d2, p2) = CrrWeights::validated(spec.rate - spec.div_yield_2, spec.vol_2, dt);
+    let probabilities = JointWeights::new(p1, p2, spec.correlation);
     let (rf, risky) = tf_step_discounts(spec.rate, spec.credit_spread, dt);
     let coupon = spec.face_value * spec.coupon_rate * dt;
     let terminal = |c: T| tf_redemption(c, spec.face_value + coupon);
-    let continuation = |e: [T; 2], c: T, k: usize| {
-        tf_exercise(
-            tf_discount(e, if k > 0 { coupon } else { T::zero() }, rf, risky),
-            c,
-            spec.call_price,
-            spec.put_price,
-        )
-    };
-    let leg1 = |k: usize, i: usize| {
-        spec.conversion_ratio_1 * spec.spot_1 * u1.powf((k - i) as f64) * d1.powf(i as f64)
-    };
-    let leg2 = |k: usize, i: usize| {
-        spec.fx_rate_2_to_base
-            * spec.conversion_ratio_2
-            * spec.spot_2
-            * u2.powf((k - i) as f64)
-            * d2.powf(i as f64)
-    };
+    let exercise = |v, c| tf_exercise(v, c, spec.call_price, spec.put_price);
+    let parity1 = spec.conversion_ratio_1 * spec.spot_1;
+    let parity2 = spec.fx_rate_2_to_base * spec.conversion_ratio_2 * spec.spot_2;
     let width = steps + 1;
     let mut values = vec![[T::zero(); 2]; width * width];
     let mut single1 = vec![[T::zero(); 2]; width];
     let mut single2 = single1.clone();
+    let mut legs = single1.clone();
     for k in (0..=steps).rev() {
-        for i in 0..=k {
-            for j in 0..=k {
-                let c1 = leg1(k, i);
-                let c2 = leg2(k, j);
+        let coupon = if k > 0 { coupon } else { T::zero() };
+        let row = &mut legs[..=k];
+        for (i, pair) in row.iter_mut().enumerate() {
+            *pair = [
+                parity1 * u1.powf((k - i) as f64) * d1.powf(i as f64),
+                parity2 * u2.powf((k - i) as f64) * d2.powf(i as f64),
+            ];
+        }
+        for (i, &[c1, own2]) in row.iter().enumerate() {
+            for (j, &[_, c2]) in row.iter().enumerate() {
                 let c = match spec.style {
                     DualListedConversionPayoffStyle::BestOfTwoExchangeable => c1.max_val(c2),
                     DualListedConversionPayoffStyle::WeightedBasket => c1 + c2,
@@ -147,29 +226,16 @@ pub fn price_dual_listed_basket_convertible_2d<T: Real>(
                 values[index] = if k == steps {
                     terminal(c)
                 } else {
-                    let mut e = [T::zero(); 2];
-                    for (p, offset) in probabilities.iter().zip([0, 1, width, width + 1]) {
-                        for m in 0..2 {
-                            e[m] += *p * values[index + offset][m];
-                        }
-                    }
-                    continuation(e, c, k)
+                    let branches = [0, 1, width, width + 1].map(|j| values[index + j]);
+                    exercise(probabilities.discount(branches, coupon, rf, risky), c)
                 };
             }
-            for (single, p, c) in [
-                (&mut single1, p1, leg1(k, i)),
-                (&mut single2, p2, leg2(k, i)),
-            ] {
+            for (single, p, c) in [(&mut single1, p1, c1), (&mut single2, p2, own2)] {
                 single[i] = if k == steps {
                     terminal(c)
                 } else {
-                    continuation(
-                        std::array::from_fn(|m| {
-                            p * single[i][m] + (T::one() - p) * single[i + 1][m]
-                        }),
-                        c,
-                        k,
-                    )
+                    let branches = [single[i], single[i + 1]];
+                    exercise(p.tf_discount(branches, coupon, rf, risky), c)
                 };
             }
         }
@@ -296,67 +362,70 @@ pub fn price_cross_currency_convertible_2d<T: Real>(
     }
 }
 
-// The clamped Bernoulli coupling is monotone in p. Bracket the unique
-// interior root, then apply generic Newton corrections to retain implicit AD
-// sensitivities (including on active Frechet faces). Clamp ties retain the raw
-// branch, as in correlated_crr_probabilities; derivatives are branch-local.
-fn domestic_stock_probability<T: Real>(us: T, ds: T, ux: T, dx: T, px: T, rho: T, target: T) -> T {
-    let fx_mean = dx + px * (ux - dx);
-    let moment = |p: T| {
-        let w = correlated_crr_probabilities(p, px, rho);
-        (ds + p * (us - ds)) * fx_mean + (w[0] - p * px) * (us - ds) * (ux - dx)
+// Dividing the product-forward identity by the stock jump and FX
+// forward reduces it to p + beta*sqrt(p*(1-p)) = t. The two Frechet
+// bounds on each side also give linear bounds on p. Clamp ties keep
+// the raw root to match the joint law.
+fn domestic_stock_probability<T: Real>(
+    mut stock: CrrWeights<T>,
+    ux: T,
+    dx: T,
+    gap: T,
+    px: T,
+    rho: T,
+) -> CrrWeights<T> {
+    let t = stock.p;
+    let qx = T::one() - px;
+    if px.val() == 0. || qx.val() == 0. || gap.val() == 0. {
+        return stock;
+    }
+    let mean = dx + px * gap;
+    let beta = rho * (px * qx).sqrt() * gap / mean;
+    if let Some([a, b]) = stock.split_up {
+        // Solve for p/t instead of p. On either active Frechet face
+        // the up stock is paired entirely with the corresponding FX jump.
+        let lower = mean / ux;
+        let upper = mean / dx;
+        let sqrt_t = a.sqrt() * b.sqrt();
+        let z = beta.val() / sqrt_t.val();
+        let factor = if z > (1. - lower.val()) / lower.val().sqrt() {
+            lower
+        } else if z < (1. - upper.val()) / upper.val().sqrt() {
+            upper
+        } else {
+            let z = beta / sqrt_t;
+            let root = (z * z + stock.q * 4.).sqrt();
+            if z.val() > 0. {
+                T::from_f64(2.) / (z * (z + root) + 2.)
+            } else {
+                (z * (z - root) + 2.) / ((T::one() + beta * beta) * 2.)
+            }
+        };
+        let b = b * factor;
+        stock.split_up = Some([a, b]);
+        stock.p = a * b;
+        stock.q = T::one() - stock.p;
+        return stock;
+    }
+    let root = (beta * beta + t * (T::one() - t) * 4.).sqrt();
+    let twice_t = t * 2.;
+    let raw = if beta.val() > 0. {
+        // Rationalize the smaller root to avoid subtracting two beta² terms.
+        t * (twice_t / (twice_t + beta * (beta + root)))
+    } else {
+        (twice_t + beta * (beta - root)) / ((T::one() + beta * beta) * 2.)
     };
-    assert!(
-        target.val() > moment(T::zero()).val() && target.val() < moment(T::one()).val(),
-        "domestic product moment infeasible; refine the time grid"
-    );
-    let (mut lo, mut hi) = (0.0, 1.0);
-    for _ in 0..60 {
-        let mid = (lo + hi) * 0.5;
-        if moment(T::from_f64(mid)).val() < target.val() {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let mut p = T::from_f64((lo + hi) * 0.5);
-    for _ in 0..4 {
-        let q = T::one() - p;
-        let qx = T::one() - px;
-        let variance = p * q * px * qx;
-        let (raw, raw_slope) = if variance.val() > 0.0 {
-            let root = variance.sqrt();
-            (
-                rho * root,
-                rho * px * qx * (T::one() - p * 2.0) / (root * 2.0),
-            )
-        } else {
-            (T::zero(), T::zero())
-        };
-        let (lower, lower_slope) = if (p * px).val() <= (q * qx).val() {
-            (-p * px, -px)
-        } else {
-            (-q * qx, qx)
-        };
-        let (upper, upper_slope) = if (p * qx).val() <= (q * px).val() {
-            (p * qx, qx)
-        } else {
-            (q * px, -px)
-        };
-        let slope = if raw.val() < lower.val() {
-            lower_slope
-        } else if raw.val() > upper.val() {
-            upper_slope
-        } else {
-            raw_slope
-        };
-        p -= (moment(p) - target) / ((us - ds) * (fx_mean + slope * (ux - dx)));
-    }
+    let mass = t * mean;
+    let lower = (mass / ux).max_val((mass - px * gap) / dx);
+    let upper = (mass / dx).min_val((mass + qx * gap) / ux);
+    let p = raw.max_val(lower).min_val(upper);
     assert!(
         p.val().is_finite() && p.val() > 0.0 && p.val() < 1.0,
         "invalid domestic stock probability"
     );
-    p
+    stock.p = p;
+    stock.q = T::one() - p;
+    stock
 }
 
 fn cross_currency_convertible_value<T: Real>(
@@ -364,28 +433,26 @@ fn cross_currency_convertible_value<T: Real>(
     steps: usize,
 ) -> [T; 2] {
     let dt = spec.maturity / steps as f64;
-    let us = (spec.equity_vol * dt.sqrt()).exp();
-    let ds = T::one() / us;
+    let carry = spec.foreign_rate - spec.div_yield;
+    assert!(
+        (carry.val() * dt.val()).abs() < spec.equity_vol.val() * dt.val().sqrt(),
+        "domestic product moment infeasible; refine the time grid"
+    );
+    let (us, ds, stock) = CrrWeights::validated(carry, spec.equity_vol, dt);
     // The auxiliary FX law is shared even when fixed-FX rollback is 1D.
-    let (ux, dx, px) = validated_crr_step(spec.domestic_rate - spec.foreign_rate, spec.fx_vol, dt);
+    let (ux, dx, px) =
+        CrrWeights::validated(spec.domestic_rate - spec.foreign_rate, spec.fx_vol, dt);
     let correlation = if spec.fx_vol.val() == 0.0 {
         T::zero()
     } else {
         spec.eq_fx_correlation
     };
-    let ps = domestic_stock_probability(
-        us,
-        ds,
-        ux,
-        dx,
-        px,
-        correlation,
-        ((spec.domestic_rate - spec.div_yield) * dt).exp(),
-    );
+    let gap = (spec.fx_vol * dt.sqrt()).sinh() * 2.;
+    let ps = domestic_stock_probability(stock, ux, dx, gap, px.p, correlation);
     let probabilities = match spec.mode {
         CrossCurrencyConvertibleMode::QuantoFixedFx { .. } => None,
         CrossCurrencyConvertibleMode::CompositeStochasticFx { .. } => {
-            Some(correlated_crr_probabilities(ps, px, correlation))
+            Some(JointWeights::new(ps, px, correlation))
         }
     };
     let (rf, risky) = tf_step_discounts(spec.domestic_rate, spec.credit_spread, dt);
@@ -423,26 +490,21 @@ fn cross_currency_convertible_value<T: Real>(
                 let conversion = equity * fx_rate;
                 let index = i * width + j;
                 values[index] = if n == steps {
-                    tf_redemption(conversion, spec.face_value + coupon)
-                } else {
-                    let mut expected = [T::zero(); 2];
-                    if let Some(probabilities) = probabilities {
-                        for (p, offset) in probabilities.iter().zip([0, 1, width, width + 1]) {
-                            for m in 0..2 {
-                                expected[m] += *p * values[index + offset][m];
-                            }
-                        }
-                    } else {
-                        expected = std::array::from_fn(|m| {
-                            ps * values[index][m] + (T::one() - ps) * values[index + 1][m]
-                        });
-                    }
-                    tf_exercise(
-                        tf_discount(expected, if n > 0 { coupon } else { T::zero() }, rf, risky),
+                    tf_terminal(
                         conversion,
-                        spec.call_price,
-                        spec.put_price,
+                        spec.face_value + coupon,
+                        us.val() == 1. && i > n - i,
                     )
+                } else {
+                    let coupon = if n > 0 { coupon } else { T::zero() };
+                    let value = if let Some(probabilities) = &probabilities {
+                        let branches = [0, 1, width, width + 1].map(|i| values[index + i]);
+                        probabilities.discount(branches, coupon, rf, risky)
+                    } else {
+                        let branches = [values[index], values[index + 1]];
+                        ps.tf_discount(branches, coupon, rf, risky)
+                    };
+                    tf_exercise(value, conversion, spec.call_price, spec.put_price)
                 };
             }
         }
@@ -715,10 +777,13 @@ fn validate_jump_convertible<T: Real>(
         || s.maturity < 0.0
         || s.coupon_frequency == 0
         || s.spot_nodes < 5
-        || s.spot_nodes >= isize::MAX as usize
+        || std::alloc::Layout::array::<[T; 3]>(s.spot_nodes | 1).is_err()
         || s.time_steps == 0
-        || s.time_steps == usize::MAX
-        || (s.maturity * s.coupon_frequency as f64).ceil() >= usize::MAX as f64
+        || std::alloc::Layout::array::<T>(s.time_steps.saturating_add(1)).is_err()
+        || std::alloc::Layout::array::<(T, T)>(
+            (s.maturity * s.coupon_frequency as f64).ceil() as usize
+        )
+        .is_err()
     {
         return Err(invalid("invalid maturity, coupon frequency or grid"));
     }
@@ -806,7 +871,7 @@ pub fn price_jump_diffusion_convertible_pide<T: Real>(
         let steps = spec
             .time_steps
             .checked_mul(refinement)
-            .filter(|&n| n < usize::MAX)
+            .filter(|&n| std::alloc::Layout::array::<T>(n.saturating_add(1)).is_ok())
             .ok_or(ConvertibleBondError::NonFiniteValue)?;
         let dt = spec.maturity / steps as f64;
         if dt == 0.0 {

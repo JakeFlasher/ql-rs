@@ -8,9 +8,9 @@ support SIMD.
 ## Build, test and run
 
 Use Git, Bash, Python 3.11+ and rustup. The [pinned Rust nightly](rust-toolchain.toml)
-supports portable SIMD and `min_specialization` for `f64` tape storage. From
-the repository root, restore the two local Cargo dependencies, run the
-calendar tests and price a forward-start call.
+supports portable SIMD and specialized numerical kernels. From the repository
+root, restore the two local Cargo dependencies, run the calendar tests and
+price a forward-start call.
 
 ```sh
 bash scripts/restore_local_dependencies.sh
@@ -19,15 +19,17 @@ cargo run --release --locked -p ql-vol --example forward_start_bounds
 ```
 
 Restoration clones missing [pinned revisions](scripts/local_dependencies.toml)
-into `repos/`. It leaves existing directories untouched, including local edits
-and incomplete clones. The other research checkouts, `books/` and `papers/`
-are optional.
+into `repos/`. It skips existing directories without verifying their revision,
+so local edits and incomplete clones stay intact. The script rejects symlinks
+at the container and checkout paths. The other research checkouts, `books/`
+and `papers/` are optional. See the [third-party notices](THIRD_PARTY_NOTICES.md)
+for source and license information.
 
 To inspect the 155-tab desk workstation, print one plain-text frame. Replace
 `--dump-frame` with `--snapshot` for six market scenarios, `--frames 10`
 for ten ticks, `--scenario <name>` to select a scenario directly, or
 `--desk <name>` to render one of ten standalone specialized desks. Omit
-`--plain` for ANSI rendering.
+`--plain` for ANSI rendering on displays that support it.
 The frame flags adjusted inputs, default curves and prior portfolio marks.
 Unavailable tab metrics display as `n/a`.
 
@@ -53,7 +55,7 @@ cargo run --release --locked -p ql-terminal -- --desk orea --plain
 | Explore results | [ql-terminal](crates/ql-terminal), [ql-benches](crates/ql-benches) | Desk scenarios, numerical parity checks and timings |
 
 See the [architecture guide](knowledge_base/05_BLUEPRINT_MODERN_RUST_QUANTLIB.md)
-for individual models and the [API failure contracts](docs/API_FAILURE_CONTRACTS.md)
+for the path from contract to quote risk and the [API failure contracts](docs/API_FAILURE_CONTRACTS.md)
 for fallible entry points, validation and compatibility behavior.
 
 ## Examples
@@ -69,16 +71,31 @@ Run any example with `cargo run --release --locked -p <crate> --example <name>`.
 
 ## Tests and documentation
 
-For a focused run, replace `ql-time` in the test command above with the
-crate you are changing. The workspace tests cover mathematical identities,
-boundary cases, convergence and sensitivities. The Python tests use temporary
-local Git repositories.
+For a focused run, select an integration test by its file name without `.rs`.
+By default only `ql-ad` and `ql-portfolio` build library unit tests, and
+`ql-ad` also runs doctests. The [validation guide](knowledge_base/08_MODEL_VALIDATION.md)
+connects representative identities, boundaries and sensitivities to their test
+suites. The Python tests use temporary local Git repositories.
 
 ```sh
+cargo test --locked -p ql-ad --test checkpoint_sweep
 cargo test --workspace --locked
+cargo test --workspace --release --locked
+cargo test --release --locked -p ql-benches --test catalog_smoke
 python3 -B -m unittest discover -s scripts -p test_restore_local_dependencies.py
+cargo fmt --all -- --check
 cargo doc --workspace --locked --no-deps
 ```
+
+The [test profile](Cargo.toml) keeps debug assertions and omits debug symbols
+and incremental caches to limit disk use across hundreds of test binaries.
+It optimizes `ql-credit` and `ql-dml` at level 2 for the larger numerical
+solves. Run release tests to include the full pricing workloads.
+For a debugger session, use `CARGO_PROFILE_TEST_DEBUG=2 cargo test --locked -p ql-ad`.
+Set `CARGO_INCREMENTAL=1` to enable incremental test builds or `CARGO_TARGET_DIR`
+to place build output on another volume. Cargo uses `target/` by default.
+After a build, `cargo clean --locked` removes generated Cargo output for
+the selected target directory. Keep the local dependencies in `repos/`.
 
 Some engines implement simplified proxies. Agreement between AD and finite
 differences checks the derivative of the implemented formula. See the
@@ -88,9 +105,9 @@ differences checks the derivative of the implemented formula. See the
 
 ## Benchmarks
 
-The harness runs 210 ordered distinct-implementation workloads (all 210 included
-in speedup summaries). A separate registry covers 36 extended numerical-parity
-workloads. See the
+The `quant_benchmarks` harness is the workspace's sole default Cargo
+benchmark. All 210 comparisons contribute to the speedup summaries.
+A separate registry covers 36 extended numerical-parity workloads. See the
 [methodology](knowledge_base/07_BENCHMARK_METHODOLOGY_AND_STUDY.md) and
 [generated scorecard](crates/ql-benches/BENCHMARK_RESULTS.md).
 
@@ -98,7 +115,7 @@ workloads. See the
 # Print measurements
 cargo run -p ql-benches --release --locked -- --scale 1
 cargo run -p ql-benches --release --locked -- --extended --scale 1
-cargo bench -p ql-benches --locked
+cargo bench --workspace --locked -- --scale 1
 # Replace the scorecard only when publishing results
 cargo run -p ql-benches --release --locked -- --write-report --scale 5
 ```

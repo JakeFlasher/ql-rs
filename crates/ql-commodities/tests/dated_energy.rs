@@ -20,6 +20,58 @@ fn calendar() -> BitsetCalendar {
 fn idx(name: &str, currency: &str, unit: EnergyUnit) -> EnergyIndex {
     EnergyIndex::new(name, currency, unit, EnergyPriceDomain::Signed).unwrap()
 }
+
+#[test]
+fn log_futures_anchor_at_the_reference_date_with_an_inclusive_clock() {
+    let c = CommodityFuturesCurve::new(vec![0., 1. / 360.], vec![50., 70.]).unwrap();
+    let curve = DatedLogFutures::new(
+        idx("oil", "USD", EnergyUnit::Barrel),
+        d(3),
+        DayCounter::Act360IncludeLast,
+        &c,
+    )
+    .unwrap();
+    near(curve.forward_price(d(3)).unwrap(), 50., 1e-12);
+    assert!(matches!(
+        curve.forward_price(d(2)),
+        Err(EnergyError::CurveRange(_))
+    ));
+}
+
+#[test]
+fn failed_energy_projections_and_unit_conversions_preserve_the_callers_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard_with_hessian();
+    let input = TapeScope::with_active(|t| t.input(1_000.));
+    let mut raw = CommodityFuturesCurve::new(vec![0.], vec![TapeVar::one()]).unwrap();
+    raw.log_base_forwards[0] = input;
+    let oil = idx("oil", "USD", EnergyUnit::Barrel);
+    let curve = DatedLogFutures::new(oil.clone(), d(3), DayCounter::Act360, &raw).unwrap();
+    let n = || TapeScope::with_active(|t| t.len());
+    let before = n();
+    assert_eq!(curve.forward_price(d(3)), Err(EnergyError::InvalidPrice));
+    let extra_projection = n() - before;
+    let before = n();
+    // The individual prices convert successfully, but their dates collide.
+    let prices = DatedCommodityPrices::from_price_unit(
+        oil,
+        EnergyUnit::UsGallon.into(),
+        vec![d(4), d(4)],
+        vec![input, input],
+        EnergyExtrapolation::Reject,
+    );
+    assert!(matches!(prices, Err(EnergyError::InvalidTerms)));
+    let extra_curve = n() - before;
+    let large = TapeScope::with_active(|t| t.input(f64::MAX));
+    let before = n();
+    let barrels = StandardCommodityUnit::from(EnergyUnit::Barrel);
+    assert_eq!(
+        barrels.quantity_in(large, EnergyUnit::UsGallon.into()),
+        Err(EnergyError::InvalidValue)
+    );
+    assert_eq!([extra_projection, extra_curve, n() - before], [0; 3]);
+}
+
 fn quote<T: Real>(x: T, c: &str, u: EnergyUnit) -> EnergyUnitPrice<T> {
     EnergyUnitPrice {
         amount: x,

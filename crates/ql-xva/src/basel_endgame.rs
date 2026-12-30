@@ -1,5 +1,6 @@
 //! Consolidated Basel III Endgame Pillar-1 ratios.
-use ql_ad::{Real, TapeScope};
+use crate::liquidity_ratios::{LEVEL2_CAP, LEVEL2B_CAP, capped_level2, lcr_cash_flows, stock_sum};
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
 use std::fmt;
 #[derive(Clone, Debug, PartialEq)]
 pub enum BaselEndgameError {
@@ -30,21 +31,64 @@ pub struct BaselEndgameSpec<T: Real = f64> {
     pub rwa_standard: T,
     pub rwa_model: T,
     pub tier1_capital: T,
+    /// Leverage exposure before the optional derivative set below. When
+    /// supplying an all-in measure leave the derivative fields at zero.
     pub total_exposure: T,
+    /// Post-haircut liquid assets. This aggregate view assumes no short-term
+    /// securities financing or collateral swaps requiring unwind adjustments.
     pub hqla_level1: T,
     pub hqla_level2a: T,
     pub hqla_level2b: T,
+    /// Gross 30-day flows after scenario weighting. For a capital-only
+    /// calculation leave all three HQLA levels and both flows at zero.
     pub outflows: T,
+    /// Eligible inflows before the aggregate 75% cap.
     pub inflows: T,
+    /// Available and required stable funding, including any derivative
+    /// adjustments and national factors already applied by the caller.
     pub asf: T,
     pub rsf: T,
+    /// Negative and positive fair values as unsigned amounts in a single
+    /// legally nettable set, before deducting the cash VM below.
     pub derivative_liability: T,
     pub derivative_asset: T,
+    /// Eligible cash variation margin, positive when received. Exclude any
+    /// posted VM receivable already reflected in this netting calculation
+    /// from `total_exposure`.
     pub collateral_vm: T,
+    /// LEV30 potential future exposure before alpha, with multiplier one.
     pub pfe: T,
+    /// Clearing metadata. Apply any LEV30.26 exemptions before supplying the
+    /// set, since client clearing alone does not establish eligibility.
     pub ccp_client_cleared: bool,
+    /// Full implementation uses 72.5%. Supply the applicable phase-in value
+    /// separately for a transitional calculation.
     pub floor: T,
+    /// Scenario hurdle. The default 4% is a configurable assumption.
     pub leverage_min: T,
+}
+impl<T: Real> BaselEndgameSpec<T> {
+    /// LEV30.14–16 derivative exposure for one eligible netting set.
+    pub fn derivative_exposure(&self) -> T {
+        // A posted margin may offset a large liability exactly. Retain the
+        // remaining asset before applying the replacement-cost floor.
+        let net = if self.collateral_vm.val() == 0. {
+            self.derivative_asset - self.derivative_liability - self.collateral_vm
+        } else {
+            let one = ScaledJetCoeff::from_f64(1.);
+            T::sum_products(&[
+                (one, [self.derivative_asset]),
+                (-one, [self.derivative_liability]),
+                (-one, [self.collateral_vm]),
+            ])
+        };
+        (net.max_val(T::zero()) + self.pfe) * 1.4
+    }
+
+    /// Total leverage exposure including the supplied derivative set.
+    pub fn leverage_exposure(&self) -> T {
+        self.total_exposure + self.derivative_exposure()
+    }
 }
 impl<T: Real> Default for BaselEndgameSpec<T> {
     fn default() -> Self {
@@ -81,22 +125,63 @@ pub struct BaselEndgameReport<T: Real = f64> {
     pub nsfr: T,
     pub nsfr_asset: T,
     pub nsfr_liability: T,
+    /// Portfolio search objective. Adds the leverage shortfall to the
+    /// Pillar 1 total capital requirement of 8% of floored RWA.
     pub capital_requirement: T,
     pub branch: BaselEndgameBranch,
 }
+/// LCR30.34–39 candidate HQLA amounts for post-haircut stocks `l*` and
+/// signed changes `u*` on unwinding qualifying transactions within 30 days.
 #[inline]
 pub fn hqla_branches<T: Real>(l1: T, l2a: T, l2b: T, u1: T, u2a: T, u2b: T) -> [T; 4] {
-    let mn = |x: T, y: T| x.min_val(y);
-    let t0 = l1 + l2a + l2b;
-    let t40 = l1 + (l1 + u1).max_val(T::zero()) * 2.0 / 3.0 + mn(l2a, -u2a) + mn(l2b, -u2b);
-    let t15 = l1
-        + (l1 + u1).max_val(T::zero()) * 3.0 / 17.0
-        + l2a
-        + (l2a + u2a).max_val(T::zero()) * 3.0 / 17.0
-        + mn(l2b, -u2b);
-    let tb = l1 + (l1 + u1).max_val(T::zero()) * 0.25 + l2a + mn(l2b, -u2b);
+    let adjusted = |x: T, u: T| {
+        if x.val() >= -u.val() {
+            (x, u)
+        } else {
+            (T::zero(), T::zero())
+        }
+    };
+    let (x, dx) = adjusted(l1, u1);
+    let (a, da) = adjusted(l2a, u2a);
+    let carry2a = (-u2a).min_val(l2a);
+    let carry2b = (-u2b).min_val(l2b);
+    let one = ScaledJetCoeff::from_f64(1.);
+    let t0 = T::sum_products(&[(one, [l1]), (one, [l2a]), (one, [l2b])]);
+    let [two, three, seventeen] = [2., 3., 17.].map(ScaledJetCoeff::from_f64);
+    let t40 = stock_sum(
+        [
+            (three, l1),
+            (two, x),
+            (two, dx),
+            (three, carry2a),
+            (three, carry2b),
+        ],
+        three,
+    );
+    let t15 = stock_sum(
+        [
+            (seventeen, l1),
+            (three, x),
+            (three, dx),
+            (seventeen, l2a),
+            (three, a),
+            (three, da),
+            (seventeen, carry2b),
+        ],
+        seventeen,
+    );
+    let tb = T::sum_products(&[
+        (one, [l1]),
+        (one * 0.25, [x]),
+        (one * 0.25, [dx]),
+        (one, [l2a]),
+        (one, [carry2b]),
+    ]);
     [t0, t40, t15, tb]
 }
+/// Choose the first minimum of the supplied candidate totals. When rounded
+/// totals coincide, only the checked calculators have the component balances
+/// needed to distinguish a strict constraint from an exact contact.
 pub fn hqla_minimax<T: Real>(b: [T; 4]) -> (T, BaselEndgameBranch) {
     let (mut i, mut x) = (0, b[0]);
     for (j, &candidate) in b.iter().enumerate().skip(1) {
@@ -124,28 +209,6 @@ pub fn try_evaluate_basel_endgame<T: Real>(
 fn try_evaluate_basel_endgame_inner<T: Real>(
     s: &BaselEndgameSpec<T>,
 ) -> Result<BaselEndgameReport<T>, BaselEndgameError> {
-    let all_inputs = [
-        s.rwa_standard,
-        s.rwa_model,
-        s.tier1_capital,
-        s.total_exposure,
-        s.hqla_level1,
-        s.hqla_level2a,
-        s.hqla_level2b,
-        s.outflows,
-        s.inflows,
-        s.asf,
-        s.rsf,
-        s.derivative_liability,
-        s.derivative_asset,
-        s.collateral_vm,
-        s.pfe,
-        s.floor,
-        s.leverage_min,
-    ];
-    if all_inputs.iter().any(|x| !x.all_lanes_finite()) {
-        return Err(BaselEndgameError::NonFinite);
-    }
     let non_negative = [
         s.rwa_standard,
         s.rwa_model,
@@ -164,36 +227,54 @@ fn try_evaluate_basel_endgame_inner<T: Real>(
         s.floor,
         s.leverage_min,
     ];
+    if !s.collateral_vm.all_lanes_finite() || non_negative.iter().any(|x| !x.all_lanes_finite()) {
+        return Err(BaselEndgameError::NonFinite);
+    }
     if non_negative.iter().any(|x| x.val() < 0.0) {
         return Err(BaselEndgameError::InvalidInput("negative balance or rate"));
     }
-    let floor = s.floor.max_val(T::zero()).min_val(T::one());
-    let rwa_floor = s.rwa_model.max_val(s.rwa_standard * floor);
-    let exp =
-        s.total_exposure + s.pfe + (s.derivative_liability - s.derivative_asset).max_val(T::zero());
-    let lev = if exp.val() > 0.0 {
-        s.tier1_capital / exp
-    } else {
-        T::zero()
-    };
+    let floor = s.rwa_standard * s.floor.min_val(T::one());
+    let rwa_floor = s.rwa_model.max_val(floor);
+    let exp = s.leverage_exposure();
+    if !exp.all_lanes_finite() {
+        return Err(BaselEndgameError::NonFinite);
+    }
+    let lev = leverage_ratio(s.tier1_capital, exp);
     let deficit = (s.leverage_min * exp - s.tier1_capital).max_val(T::zero());
-    let br = hqla_branches(
+    let (_, _, hqla, branch) = capped_level2(
         s.hqla_level1,
         s.hqla_level2a,
         s.hqla_level2b,
-        s.outflows,
-        (s.outflows * 0.1 - s.inflows * 0.4).max_val(T::zero()),
-        (s.outflows * 0.05 - s.inflows * 0.2).max_val(T::zero()),
+        T::from_f64(LEVEL2_CAP),
+        T::from_f64(LEVEL2B_CAP),
     );
-    let (hqla, branch) = hqla_minimax(br);
-    let net = (s.outflows - s.inflows.min_val(s.outflows * 0.75)).max_val(T::from_f64(1e-14));
-    let lcr = hqla / net;
+    let (_, net) = lcr_cash_flows(s.outflows, s.inflows);
+    let lcr = if net.val() > 0. {
+        hqla / net
+    } else if [
+        s.outflows,
+        s.inflows,
+        s.hqla_level1,
+        s.hqla_level2a,
+        s.hqla_level2b,
+    ]
+    .iter()
+    .all(|v| v.val() == 0.)
+    {
+        T::zero()
+    } else {
+        return Err(BaselEndgameError::InvalidInput("zero LCR net outflows"));
+    };
     let nsfr_asset = s.rsf;
     let nsfr_liability = s.asf;
-    let nsfr = if nsfr_asset.val() > 0.0 {
+    let nsfr = if nsfr_asset.val() > 0. {
         nsfr_liability / nsfr_asset
-    } else {
+    } else if nsfr_liability.val() == 0. {
         T::zero()
+    } else {
+        return Err(BaselEndgameError::InvalidInput(
+            "zero NSFR required stable funding",
+        ));
     };
     let capital_requirement = rwa_floor * 0.08 + deficit;
     let outputs = [
@@ -212,7 +293,7 @@ fn try_evaluate_basel_endgame_inner<T: Real>(
     }
     Ok(BaselEndgameReport {
         rwa_floor,
-        output_floor_binding: s.rwa_model < s.rwa_standard * floor,
+        output_floor_binding: s.rwa_model.val() < floor.val(),
         leverage_ratio: lev,
         leverage_deficit: deficit,
         hqla,

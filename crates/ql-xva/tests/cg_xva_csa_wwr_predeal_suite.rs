@@ -21,7 +21,7 @@ fn assert_close(actual: f64, expected: f64, rel_tol: f64, abs_tol: f64, label: &
     let diff = (actual - expected).abs();
     let bound = abs_tol.max(rel_tol * expected.abs().max(actual.abs()));
     assert!(
-        diff <= bound,
+        diff.is_finite() && diff <= bound,
         "{label}: actual={actual:.15e}, expected={expected:.15e}, diff={diff:.3e}, bound={bound:.3e}"
     );
 }
@@ -608,6 +608,46 @@ fn assert_euler_conservation(val: &CgXvaEnhancedValuation<f64>, tol: f64, label:
 // Test 1: CrLgm1f Stochastic-Credit WWR/RWR + Zero Credit-Vol Limit (< 1e-12)
 //         + 8-Lane SIMD AAD Gradients vs Central FD (< 1e-6)
 // ---------------------------------------------------------------------------
+
+#[test]
+fn zero_vol_wwr_preserves_small_default_masses_and_market_risk() {
+    let mut m = usd_eur_market();
+    m.cpty_hazard.hazard_rates.fill(1e-20);
+    m.own_hazard.hazard_rates.fill(2e-20);
+    let cfg = CgXvaConfig::default().with_paths(17).with_seed(42);
+    let ext = wwr_extensions(0., 0., 0.2, 0.3);
+    let tr = [usd_payer_swap(1e6, 0.035)];
+    let times = [0.25, 0.5, 1., 1.5, 2., 2.5];
+    let price = |wwr| {
+        try_compute_cg_xva_enhanced_simd_aad_greeks(
+            &cfg,
+            &m,
+            &ext,
+            &CgXvaEnhancedOptions::default().with_wwr(wwr),
+            &tr,
+            &times,
+            None,
+        )
+        .unwrap()
+    };
+    let base = price(CgXvaWwrSpec::none());
+    assert!(base.valuation.cva > 0. && base.valuation.dva > 0.);
+    for spec in [
+        CgXvaWwrSpec::counterparty_only(0),
+        CgXvaWwrSpec::bilateral(0, 1),
+    ] {
+        let w = price(spec);
+        assert_close(w.valuation.cva, base.valuation.cva, 1e-13, 0., "WWR CVA");
+        assert_close(w.valuation.dva, base.valuation.dva, 1e-13, 0., "WWR DVA");
+        assert_close(
+            w.cva_gradients.ext.base.d_ir_vols[0],
+            base.cva_gradients.ext.base.d_ir_vols[0],
+            1e-12,
+            0.,
+            "WWR CVA vega",
+        );
+    }
+}
 
 #[test]
 fn test1_crlgm1f_wwr_zero_vol_limit_monotonicity_and_simd_aad() {
@@ -1485,6 +1525,191 @@ fn test3_saccr_kva_and_pykhtin_rosen_euler_exact_conservation() {
     );
 }
 
+#[test]
+fn cached_and_fresh_exposure_means_agree_when_the_path_sum_overflows() {
+    let cfg = CgXvaConfig::default().with_paths(16).with_mpor_years(0.);
+    let mut market = usd_eur_market();
+    market.zero_curves[0].zero_rates.fill(1.);
+    let ext = CgXvaMarketExtensions::default();
+    let opt = CgXvaEnhancedOptions::default();
+    let half = usd_payer_swap(5e307, 0.);
+    let pair = [half.clone(), half.clone()];
+    let cache = CgXvaBaseNettingCache::try_build(
+        &cfg,
+        &market,
+        &ext,
+        &opt,
+        std::slice::from_ref(&half),
+        &[0.],
+    )
+    .unwrap();
+    let combined = cache
+        .try_evaluate_incremental_xva(&[half], None)
+        .unwrap()
+        .combined;
+    let fresh = try_evaluate_cg_xva_enhanced(&cfg, &market, &ext, &opt, &pair, &[0.]).unwrap();
+    assert_eq!(combined, fresh);
+    assert_close(
+        fresh.discounted_epe[0],
+        1e308 * (1. - (-4_f64).exp()),
+        1e-14,
+        0.,
+        "EPE",
+    );
+    let euler = opt.clone().with_euler_allocation(true);
+    let allocated =
+        try_evaluate_cg_xva_enhanced(&cfg, &market, &ext, &euler, &pair, &[0.]).unwrap();
+    assert_eq!(allocated.trade_allocations.len(), 2);
+    for a in allocated.trade_allocations {
+        assert_close(
+            a.allocated_epe[0],
+            fresh.t0_mtm * 0.5,
+            1e-14,
+            0.,
+            "allocated EPE",
+        );
+    }
+    let csa = opt.with_csa(CgXvaCsaSpec::zero_threshold(0));
+    let collateralized =
+        try_evaluate_cg_xva_enhanced(&cfg, &market, &ext, &csa, &pair, &[0.]).unwrap();
+    assert_close(
+        collateralized.expected_collateral[0],
+        fresh.t0_mtm,
+        1e-14,
+        0.,
+        "expected collateral",
+    );
+}
+
+#[test]
+fn euler_mva_scales_with_the_trade_on_both_dim_estimators() {
+    let mut market = usd_eur_market();
+    market.ir_vols[0] = 0.06;
+    let opt = CgXvaEnhancedOptions::default().with_euler_allocation(true);
+    for mode in [
+        MvaDimMode::UnconditionalGaussian,
+        MvaDimMode::conditional_regression(),
+    ] {
+        let cfg = CgXvaConfig::default()
+            .with_paths(257)
+            .with_seed(42)
+            .with_dim_mode(mode);
+        let value = |n| {
+            try_evaluate_cg_xva_enhanced(
+                &cfg,
+                &market,
+                &Default::default(),
+                &opt,
+                &[usd_payer_swap(n, 0.035)],
+                &[0.25, 0.5, 1.],
+            )
+            .unwrap()
+        };
+        let base = value(1.).mva;
+        for n in [1e-180, 1e308] {
+            let v = value(n);
+            assert_close(v.mva / n, base, 1e-11, 0., "MVA");
+            assert_close(
+                v.trade_allocations[0].mva / n,
+                base,
+                1e-11,
+                0.,
+                "single-trade Euler MVA",
+            );
+        }
+    }
+}
+
+#[test]
+fn cached_resets_must_share_a_canonical_simulation_date() {
+    let cfg = CgXvaConfig::default().with_paths(17).with_seed(42);
+    let market = usd_eur_market();
+    let ext = CgXvaMarketExtensions::default();
+    let opt = CgXvaEnhancedOptions::default();
+    let times = [0.5, 1., 1.5, 2., 2.5];
+    // A base reset and deal reset may each match the exposure date
+    // while needing separate steps when both are in the same grid.
+    for (base_reset, reset, changes_grid) in [
+        (0., 0.5, false),
+        (0., 0.5 + 5e-14, false),
+        (0., 0.5 + 5e-12, true),
+        (0.5 - 1.25e-12, 0.5 + 1.25e-12, true),
+        (0.5 + 1.25e-12, 0.5 - 1.25e-12, true),
+    ] {
+        let mut base = usd_payer_swap(1e6, 0.035);
+        if let CgXvaTradeSpec::VanillaSwap(s) = &mut base {
+            s.start_time = base_reset;
+        }
+        let cache = |extra: &[f64]| {
+            CgXvaBaseNettingCache::try_build_with_extra_sim_times(
+                &cfg,
+                &market,
+                &ext,
+                &opt,
+                std::slice::from_ref(&base),
+                &times,
+                extra,
+            )
+            .unwrap()
+        };
+        let initial = cache(&[]);
+        let deal = CgXvaTradeSpec::VanillaSwap(CamVanillaSwap {
+            ccy_idx: 0,
+            notional: 1e6,
+            fixed_rate: 0.035,
+            start_time: reset,
+            payment_times: vec![1., 2., 3.],
+            accruals: vec![0.5, 1., 1.],
+            is_payer: true,
+        });
+        let deal_slice = std::slice::from_ref(&deal);
+        let rebuilt;
+        let active = if changes_grid {
+            assert!(matches!(
+                initial.try_evaluate_incremental_xva(deal_slice, None),
+                Err(CamAmcCubeError::InvalidConfiguration(_))
+            ));
+            assert!(matches!(
+                initial.try_compute_incremental_xva_simd_aad(deal_slice, None, None),
+                Err(CamAmcCubeError::InvalidConfiguration(_))
+            ));
+            rebuilt = cache(&[reset]);
+            &rebuilt
+        } else {
+            &initial
+        };
+        let report = active
+            .try_compute_incremental_xva_simd_aad(deal_slice, None, None)
+            .unwrap();
+        let fresh = try_compute_cg_xva_enhanced_simd_aad_greeks(
+            &cfg,
+            &market,
+            &ext,
+            &opt,
+            &[base.clone(), deal.clone()],
+            &times,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.incremental.combined, fresh.valuation);
+        assert_eq!(
+            active
+                .try_evaluate_incremental_xva(&[deal], None)
+                .unwrap()
+                .combined,
+            fresh.valuation
+        );
+        assert_close(
+            report.delta_total_xva_gradients.ext.base.d_ir_vols[0]
+                + active.base_total_xva_gradients().ext.base.d_ir_vols[0],
+            fresh.total_xva_gradients.ext.base.d_ir_vols[0],
+            1e-12,
+            1e-9,
+            "incremental vega",
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Test 4: CgXvaBaseNettingCache Pre-Deal Incremental Delta-XVA + 8-Lane SIMD AAD
 //         + Par-Quote DV01 & Par-Swaption Vega Pullbacks + Zero Tape Leaks
@@ -1910,6 +2135,84 @@ fn test4_base_netting_cache_incremental_xva_simd_aad_and_par_pullbacks() {
 // Test 5: KKT-IFT Portfolio Compression (DV01/FX Neutrality, Objective Reduction,
 //         Dual & TapeVar IFT Sensitivities vs Central FD, TapeScope Rollback)
 // ---------------------------------------------------------------------------
+
+fn one_trade_compression<T: Real>(
+    weight: T,
+    gradient: T,
+    curvature: f64,
+) -> CgXvaCompressionKktSpec<T> {
+    CgXvaCompressionKktSpec {
+        baseline_xva: T::zero(),
+        initial_weights: vec![weight],
+        xva_gradient: vec![gradient],
+        xva_hessian: vec![vec![T::from_f64(curvature)]],
+        im_penalty_weight: T::zero(),
+        im_covariance: vec![vec![T::zero()]],
+        transaction_costs: vec![T::zero()],
+        neutrality_matrix: vec![],
+        neutrality_rhs: vec![],
+        lower_bounds: vec![None],
+        upper_bounds: vec![None],
+    }
+}
+
+#[test]
+fn compression_checks_post_trade_weights_and_rolls_back() {
+    let v = Dual::<1>::variable(0., 0) * 1e308;
+    assert!(matches!(
+        try_optimize_cg_xva_compression_kkt(&one_trade_compression(v, -v, 1.)),
+        Err(CamAmcCubeError::NonFiniteValue(_))
+    ));
+    let _guard = TapeScope::guard_with_hessian();
+    let w = TapeScope::with_active(|t| t.input(1e308));
+    let spec = one_trade_compression(w, TapeVar::from_f64(-1.), 1.2e-308);
+    TapeScope::set_mark();
+    let state = || TapeScope::with_active(|t| (t.len(), t.mark()));
+    let before = state();
+    assert!(matches!(
+        try_optimize_cg_xva_compression_kkt(&spec),
+        Err(CamAmcCubeError::NonFiniteValue(_))
+    ));
+    assert_eq!(state(), before);
+}
+
+#[test]
+fn compression_penalty_remains_finite_in_the_callers_units() {
+    for (weight, penalty, variance) in [(700, -1000, 0), (700, -1000, -1000), (600, -750, -750)] {
+        let w = 2f64.powi(weight);
+        let slope = 2f64.powi(weight + penalty + variance);
+        let mut spec =
+            one_trade_compression(Dual::<1>::variable(w, 0), Dual::from_value(-slope), 1.);
+        spec.im_covariance[0][0] = Dual::from_value(2f64.powi(variance));
+        spec.im_penalty_weight = Dual::from_value(2f64.powi(penalty));
+        let r = try_optimize_cg_xva_compression_kkt(&spec).unwrap();
+        let base = 2f64.powi(2 * weight + penalty + variance - 1);
+        for value in [r.baseline_objective, r.optimized_objective] {
+            assert_eq!(value.val, base);
+            assert_eq!(value.d, [slope]);
+        }
+    }
+}
+
+#[test]
+fn compression_reports_the_actual_absolute_equality_residual() {
+    let s = CgXvaCompressionKktSpec {
+        baseline_xva: 0.,
+        initial_weights: vec![0.; 2],
+        xva_gradient: vec![0.; 2],
+        xva_hessian: vec![vec![0.; 2]; 2],
+        im_penalty_weight: 0.,
+        im_covariance: vec![vec![0.; 2]; 2],
+        transaction_costs: vec![0.; 2],
+        neutrality_matrix: vec![vec![1e308, 1e308], vec![0., 1.]],
+        neutrality_rhs: vec![1e292, -2.],
+        lower_bounds: vec![None; 2],
+        upper_bounds: vec![None; 2],
+    };
+    let r = try_optimize_cg_xva_compression_kkt(&s).unwrap();
+    assert_eq!(r.notional_adjustments, [2., -2.]);
+    assert_eq!(r.max_equality_residual, s.neutrality_rhs[0]);
+}
 
 #[test]
 fn test5_kkt_ift_compression_neutrality_sensitivities_and_tape_rollback() {
@@ -2722,11 +3025,122 @@ fn test6_adversarial_regressions_bermudan_kkt_rank_extra_times_mta_zero_zciis_fx
 }
 
 #[test]
+fn bermudan_path_means_and_constant_continuations_keep_finite_values() {
+    let mut m = usd_eur_market();
+    m.ir_vols.fill(0.);
+    m.fx_vols.fill(0.);
+    m.zero_curves[0].zero_rates.fill(0.05);
+    let cfg = CgXvaConfig::default().with_paths(64).with_mpor_years(0.);
+    let dates = [0., 0.5, 1., 2.];
+    let price = (-0.05_f64).exp() - 0.5 * (-0.10_f64).exp();
+    let loss = 0.60 * -(-0.009_f64).exp_m1();
+    let make = |n, strike| {
+        [CgXvaTradeSpec::BermudanSwaption(CamBermudanSwaption::new(
+            0,
+            n,
+            strike,
+            vec![1.],
+            vec![2.],
+            vec![1.],
+            true,
+            BermudanSettlement::CashSettled,
+        ))]
+    };
+    for n in [1., 1e307] {
+        let book = make(n, -0.5);
+        let price_path = ql_xva::try_evaluate_cg_xva(&cfg, &m, &book, &dates).unwrap();
+        let checkpoint =
+            ql_xva::try_compute_cg_xva_checkpointed_aad_greeks(&cfg, &m, &book, &dates).unwrap();
+        let simd = ql_xva::try_compute_cg_xva_simd_aad_greeks(&cfg, &m, &book, &dates).unwrap();
+        for v in [&price_path, &checkpoint.valuation, &simd.valuation] {
+            assert_close(v.t0_mtm / n, price, 1e-13, 0., "opening mark");
+            assert_close(v.discounted_epe[1] / n, price, 1e-13, 0., "continuation");
+            assert_close(v.cva / n, price * loss, 1e-13, 0., "cash-settled CVA");
+        }
+        for g in [checkpoint.cva_gradients, simd.cva_gradients] {
+            assert_close(
+                g.d_zero_rates[0][1] / n,
+                -loss * (-0.05_f64).exp(),
+                1e-13,
+                0.,
+                "exercise discount risk",
+            );
+        }
+    }
+}
+
+#[test]
+fn reject_nonfinite_intrinsic_before_exercise_decisions() {
+    let m = usd_eur_market();
+    let cfg = CgXvaConfig::default().with_paths(8);
+    let book = [CgXvaTradeSpec::BermudanSwaption(CamBermudanSwaption::new(
+        0,
+        1e308,
+        3.,
+        vec![1.],
+        vec![2.],
+        vec![1.],
+        true,
+        BermudanSettlement::CashSettled,
+    ))];
+    assert!(matches!(
+        ql_xva::try_fit_frozen_bermudan_policy(&cfg, &m, &book, &[1.]),
+        Err(CamAmcCubeError::NonFiniteValue(_))
+    ));
+}
+
+#[test]
+fn zero_lag_includes_cash_only_on_the_matching_settlement_date() {
+    let mut m = usd_eur_market();
+    m.ir_vols.fill(0.);
+    m.fx_vols.fill(0.);
+    let cfg = CgXvaConfig::default().with_paths(9);
+    let ext = CgXvaMarketExtensions::default();
+    let opt = CgXvaEnhancedOptions::default().with_csa(CgXvaCsaSpec::zero_threshold(0));
+    let fwd = CgXvaTradeSpec::FxForward(CamFxForward::from_strike(1, 1e6, 0.9, 1., true));
+    let berm = CgXvaTradeSpec::BermudanSwaption(CamBermudanSwaption::new(
+        0,
+        1e6,
+        0.01,
+        vec![1.],
+        vec![2.],
+        vec![1.],
+        true,
+        BermudanSettlement::CashSettled,
+    ));
+    for trade in [fwd, berm] {
+        let book = [trade];
+        for (dt, due) in [(0., true), (1e-12, true), (3e-12, false), (1e-11, false)] {
+            let times = [0.5, 1. + dt, 2.];
+            let aad = try_compute_cg_xva_enhanced_simd_aad_greeks(
+                &cfg, &m, &ext, &opt, &book, &times, None,
+            )
+            .unwrap();
+            let v = aad.valuation;
+            let expected = if due { v.t0_mtm } else { 0. };
+            assert!(v.t0_mtm > 0.);
+            assert_close(v.discounted_epe[1], expected, 1e-11, 1e-9, "same-date cash");
+            assert_eq!(v.cva > 0., due);
+            assert_eq!(v.fca > 0., due);
+            if !due {
+                assert!(
+                    aad.cva_gradients
+                        .ext
+                        .base
+                        .d_zero_rates
+                        .iter()
+                        .flatten()
+                        .all(|&x| x == 0.)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn cash_settled_bermudan_mpor0_closely_spaced_exposure_times_simd_aad_vs_fd() {
-    // CashSettled BermudanSwaption under mpor_steps == 0 cashflow-gap CSA with
-    // closely spaced exposure_times (t_m - prev_t_cf < 16 * tol and t_m - 16 * tol < t_ex <= prev_t_cf):
-    // `fold_bermudan_cotangents_f64` must share clamped `date_window_lo(t_m, prev_t_cf)` so
-    // Pass-2 SIMD AAD matches central FD without double-counting `cf_date_*`.
+    // The following observation is close enough to expose double-counting
+    // of the exercise payment in a separate SIMD cashflow sweep.
     let market = usd_eur_market();
     let ext = CgXvaMarketExtensions::default();
     let cfg = CgXvaConfig::default().with_paths(256).with_seed(2026);
@@ -2744,9 +3158,6 @@ fn cash_settled_bermudan_mpor0_closely_spaced_exposure_times_simd_aad_vs_fd() {
         .with_regression(CamAmcBasisKind::Monomial, 2, 1e-8),
     );
     let trades = vec![berm];
-    // At t = 1.0, time_tol(1.0) = 2e-12, so 16 * tol = 3.2e-11.
-    // Choose prev_t_cf = 1.0 and t_m = 1.0 + 1.0e-11 (> tol, < 16 * tol) so
-    // unclamped (t_m - 16*tol) = 1.0 - 2.2e-11 < t_ex = 1.0 <= prev_t_cf!
     let exposure_times = vec![0.5, 1.0, 1.0 + 1.0e-11, 2.0, 3.0];
     let opt = CgXvaEnhancedOptions::default().with_csa(
         CgXvaCsaSpec::zero_threshold(0)
@@ -2792,4 +3203,80 @@ fn cash_settled_bermudan_mpor0_closely_spaced_exposure_times_simd_aad_vs_fd() {
             &format!("LOW-5 CashSettled Bermudan mpor=0 total_xva d_zero_rates[0][{k}]"),
         );
     }
+}
+
+#[test]
+fn cached_opposite_swaps_keep_residual_cash_on_both_sides_of_the_cut() {
+    let market = usd_eur_market();
+    let ext = wwr_extensions(0.012, 0.010, 0.2, 0.3);
+    let times = [0., 0.5, 1., 1.5, 2., 2.5, 3., 4.];
+    let cfg = CgXvaConfig::default().with_paths(17).with_seed(42);
+    let big = usd_payer_swap(1e17, 0.035);
+    let unit = usd_payer_swap(1., 0.035);
+    let mut opposite = big.clone();
+    if let CgXvaTradeSpec::VanillaSwap(s) = &mut opposite {
+        s.is_payer = false;
+    }
+    let legs = [big, unit.clone(), opposite];
+    for opt in [
+        CgXvaEnhancedOptions::default(),
+        CgXvaEnhancedOptions::default()
+            .with_csa(CgXvaCsaSpec::zero_threshold(0))
+            .with_wwr(CgXvaWwrSpec::bilateral(0, 1)),
+    ] {
+        let run = |xs: &[CgXvaTradeSpec]| {
+            try_compute_cg_xva_enhanced_simd_aad_greeks(&cfg, &market, &ext, &opt, xs, &times, None)
+                .unwrap()
+        };
+        let direct = run(std::slice::from_ref(&unit));
+        let full = run(&legs);
+        assert_eq!(full.valuation, direct.valuation);
+        assert_eq!(full.total_xva_gradients, direct.total_xva_gradients);
+        for cut in [1, 2] {
+            let cache =
+                CgXvaBaseNettingCache::try_build(&cfg, &market, &ext, &opt, &legs[..cut], &times)
+                    .unwrap();
+            let update = cache
+                .try_evaluate_incremental_xva(&legs[cut..], None)
+                .unwrap();
+            let aad = cache
+                .try_compute_incremental_xva_simd_aad(&legs[cut..], None, None)
+                .unwrap();
+            assert_eq!(update.combined, direct.valuation);
+            assert_eq!(aad.incremental.combined, direct.valuation);
+            assert_enhanced_grads_diff_match(
+                &aad.delta_total_xva_gradients,
+                &direct.total_xva_gradients,
+                cache.base_total_xva_gradients(),
+                1e-11,
+                1e-13,
+                "residual update",
+            );
+        }
+    }
+    let mut opt = CgXvaEnhancedOptions::default().with_kva(CgXvaKvaSpec::new(0.1, 0.08, 0.5, 0.5));
+    opt.compute_euler_allocation = true;
+    let v = try_evaluate_cg_xva_enhanced(&cfg, &market, &ext, &opt, &legs, &times).unwrap();
+    let a = &v.trade_allocations;
+    assert_eq!(a.len(), 3);
+    assert_eq!(a[0].t0_mtm, -a[2].t0_mtm);
+    assert_eq!(a[1].t0_mtm, v.t0_mtm);
+    // Both four-year gross add-ons survive. Euler contributions include
+    // signed replacement cost, which can outweigh a hedge's own add-on.
+    let gross = 2e17 * 0.005 * (-(-0.2_f64).exp_m1()) / 0.05;
+    assert_close(
+        v.expected_rwa_profile[0],
+        1.4 * (v.t0_mtm + gross),
+        1e-14,
+        0.,
+        "gross IR add-ons",
+    );
+    assert!(a[0].kva > 0. && a[2].kva < 0.);
+    assert_close(
+        a.iter().map(|x| x.kva).sum(),
+        v.kva,
+        1e-14,
+        0.,
+        "signed KVA",
+    );
 }

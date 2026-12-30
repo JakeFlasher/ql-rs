@@ -213,11 +213,15 @@ impl DatedConvertible {
         if let ConvertibleOwnership::HeldSince(h) = dates.ownership {
             self.bond.outstanding_face(h)?;
         }
-        if let Some(n) = dates.called_notice
-            && !(n <= a && self.calls.iter().any(|c| c.notice == n && c.redemption > s))
-        {
-            return Err(E::Terms("unknown, unexpired called notice required"));
-        }
+        let announced = dates
+            .called_notice
+            .map(|n| {
+                self.calls
+                    .iter()
+                    .find(|c| c.notice == n && n <= a && c.redemption > s)
+                    .ok_or(E::Terms("unknown, unexpired called notice required"))
+            })
+            .transpose()?;
         // A forward buyer does not own optional issuer/put decisions before delivery.
         // A known prior announcement with still-pending redemption is supported.
         if self
@@ -229,10 +233,10 @@ impl DatedConvertible {
             return Err(E::Terms("intervening optional call/put before settlement"));
         }
         let grid = Grid::new(self, dates, m, resolution)?;
-        let (buyer, _) = self.claim(&grid, dates, m, ConvertibleOwnership::Buyer)?;
+        let (buyer, _) = self.claim(&grid, dates, m, ConvertibleOwnership::Buyer, announced)?;
         let (balance, retained) = match dates.ownership {
             ConvertibleOwnership::Buyer => (buyer, 0.),
-            h => self.claim(&grid, dates, m, h)?,
+            h => self.claim(&grid, dates, m, h, announced)?,
         };
         let dirty = checked(
             buyer.total() / m.equity.risk_free.relative_discount(a, s)? / self.face * 100.,
@@ -258,6 +262,7 @@ impl DatedConvertible {
         dates: ConvertibleDates,
         m: &ConvertibleMarket<'_>,
         own: ConvertibleOwnership,
+        announced: Option<&ConvertibleCall>,
     ) -> Result<(Balance, f64), E> {
         let a = dates.valuation;
         let cut = if own == ConvertibleOwnership::Buyer {
@@ -267,57 +272,80 @@ impl DatedConvertible {
         };
         let mut retained = 0.;
         let mut marks = BTreeMap::<Date, Mark>::new();
+        // An irrevocable notice replaces the terminal claim. The full equity
+        // grid still sets the reserve for dividends after called redemption.
+        let (end, redemption, convert) = match announced {
+            Some(c) => (
+                c.redemption,
+                self.strike(c.redemption, c.price)?,
+                c.conversion_on_call,
+            ),
+            None => (self.maturity, self.redemption, false),
+        };
+        let n = grid
+            .layers
+            .partition_point(|l| l.time <= f64::from(end.days()));
+        let layers = &grid.layers[..n];
+        let mut first = layers
+            .iter()
+            .find_map(|l| l.date.filter(|&d| l.exercise && d >= cut))
+            .unwrap_or(end);
+        for p in &self.puts {
+            if p.date >= cut && p.date <= end {
+                first = first.min(p.date);
+                marks.entry(p.date).or_default().put = Some(self.strike(p.date, p.price)?);
+            }
+        }
+        for c in &self.calls {
+            if c.notice < cut || announced.is_some() {
+                continue;
+            }
+            first = first.min(c.notice);
+            marks.entry(c.redemption).or_default().end =
+                Some((self.strike(c.redemption, c.price)?, c.conversion_on_call));
+            let trigger = c
+                .trigger_multiple
+                .map(|x| checked(x * (self.redemption / self.shares)))
+                .transpose()?
+                .unwrap_or(0.);
+            marks.entry(c.notice).or_default().start = Some(trigger);
+        }
+        // Cash that vests before the first decision is unconditional. Keeping
+        // it out of the rollback preserves the terminal cash/share split.
+        let mut certain = 0.;
         for f in self.bond.cashflows() {
             let Some(c) = &f.coupon else { continue };
             if f.payment_date <= cut {
                 continue;
             }
-            if let Some(ex) = c.ex_coupon_date.filter(|d| *d < f.payment_date) {
-                let df = |at| {
-                    Ok::<f64, E>(
-                        m.equity.risk_free.relative_discount(at, f.payment_date)?
-                            * m.spread_discount.relative_discount(at, f.payment_date)?,
-                    )
-                };
-                if ex > cut {
-                    marks.entry(ex).or_default().detach += checked(f.amount * df(ex)?)?;
-                } else if matches!(own,ConvertibleOwnership::HeldSince(h) if h<ex) {
-                    retained += checked(f.amount * df(a)?)?;
+            let pv = |at| {
+                let df = m.equity.risk_free.relative_discount(at, f.payment_date)?
+                    * m.spread_discount.relative_discount(at, f.payment_date)?;
+                checked(f.amount * df)
+            };
+            let ex = c.ex_coupon_date.filter(|&d| d < f.payment_date);
+            if ex.unwrap_or(f.payment_date) > end {
+                continue;
+            }
+            if let Some(d) = ex
+                && d <= cut
+            {
+                if matches!(own,ConvertibleOwnership::HeldSince(h) if h<d) {
+                    retained += pv(a)?;
                 }
+            } else if f.payment_date < first || ex.is_some_and(|d| d <= first) {
+                certain += pv(a)?;
+            } else if let Some(d) = ex {
+                marks.entry(d).or_default().detach += pv(d)?;
             } else {
                 marks.entry(f.payment_date).or_default().coupon += f.amount;
             }
         }
-        for p in &self.puts {
-            if p.date >= cut {
-                marks.entry(p.date).or_default().put = Some(self.strike(p.date, p.price)?);
-            }
-        }
-        for c in &self.calls {
-            let known = Some(c.notice) == dates.called_notice;
-            if c.notice < cut && !known {
-                continue;
-            }
-            marks.entry(c.redemption).or_default().end =
-                Some((self.strike(c.redemption, c.price)?, c.conversion_on_call));
-            let trigger = if known {
-                None
-            } else {
-                c.trigger_multiple
-                    .map(|x| checked(x * (self.redemption / self.shares)))
-                    .transpose()?
-            };
-            marks
-                .entry(if known { a } else { c.notice })
-                .or_default()
-                .start = Some((trigger, known));
-        }
-        let t0 = grid.layers.last().unwrap();
-        let mut live = vec![Balance::cash(self.redemption); 2 * t0.width + 1];
+        let t0 = layers.last().unwrap();
+        let mut live = vec![Balance::cash(redemption); 2 * t0.width + 1];
         let mut called: Option<Vec<Balance>> = None;
         let (mut exact, mut notice_exact): (Option<Redemption>, Option<Redemption>) = (None, None);
-        for i in (0..grid.layers.len()).rev() {
-            let layer = &grid.layers[i];
+        for (i, layer) in layers.iter().enumerate().rev() {
             let mark = layer
                 .date
                 .and_then(|d| marks.get(&d))
@@ -340,8 +368,8 @@ impl DatedConvertible {
                 irrevocable: mark.detach,
                 shares: if convert { self.shares } else { 0. },
             };
-            if i + 1 == grid.layers.len() && mark.start.is_none() {
-                exact = Some(make(self.redemption, elective));
+            if i + 1 == n && mark.start.is_none() {
+                exact = Some(make(redemption, convert || elective));
             } else if holder_event || mark.start.is_some() {
                 exact = None;
             }
@@ -351,7 +379,9 @@ impl DatedConvertible {
             } else if holder_event {
                 notice_exact = None;
             }
-            if elective || !mark.empty() {
+            // The analytic redemption already includes the terminal mark.
+            // These terminal nodes would be discarded by the exact rollback.
+            if exact.is_none() && (elective || !mark.empty()) {
                 for (j, v) in live.iter_mut().enumerate() {
                     let spot = layer.stock(j, grid.h)?;
                     let shares = Balance::shares(checked(spot * self.shares)?);
@@ -374,12 +404,8 @@ impl DatedConvertible {
                             alt,
                             elective || mark.end.is_some_and(|(_, convert)| convert),
                         )?;
-                        if let Some((trigger, known)) = mark.start {
-                            if known {
-                                *v = *alt;
-                            } else if trigger.is_none_or(|b| spot >= b) {
-                                *v = v.cap(*alt);
-                            }
+                        if mark.start.is_some_and(|trigger| spot >= trigger) {
+                            *v = v.cap(*alt);
                         }
                     }
                 }
@@ -406,7 +432,7 @@ impl DatedConvertible {
             }
         }
         let mut v = live[0];
-        v.cash += retained;
+        v.cash += retained + certain;
         Ok((v.check()?, retained))
     }
 }

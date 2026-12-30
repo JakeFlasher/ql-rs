@@ -11,13 +11,13 @@ struct Component {
     lg: f64,
 }
 pub(super) enum ExerciseLaw {
-    Point(f64),
+    Point { state: f64, omitted: f64 },
     Random(Mixture),
 }
 pub(super) struct Mixture {
     scale: f64,
     parts: Vec<Component>,
-    poisson: f64,
+    log_poisson: f64,
     limit: usize,
     pub atom: f64,
     pub hi: f64,
@@ -34,34 +34,53 @@ impl ExerciseLaw {
         budget: usize,
     ) -> Result<Self> {
         if d == 0. {
-            return Ok(Self::Point(x));
+            return Ok(Self::Point {
+                state: x,
+                omitted: 0.,
+            });
         }
         if p.sigma == 0. {
             let z = (-p.kappa * d).exp();
-            return Ok(Self::Point(if z > 0.5 {
+            let state = if z > 0.5 {
                 (x - p.theta).mul_add((-p.kappa * d).exp_m1(), x)
             } else {
                 (x - p.theta).mul_add(z, p.theta)
-            }));
+            };
+            return Ok(Self::Point { state, omitted: 0. });
         }
         let w = Wide::from_f64;
         let v = w(p.sigma) * w(p.sigma);
-        let nu_w = w(p.kappa) * w(p.theta) * 4. / v;
-        let nu = finite(nu_w.to_f64())?;
+        let shape = w(p.kappa) * w(p.theta) * 2. / v;
+        let k = finite(shape.to_f64())?;
         let sw = v * b * 0.5;
         let scale = finite(sw.to_f64())?;
-        if nu_w.is_zero() && x == 0. {
-            return Ok(Self::Point(0.));
+        if shape.is_zero() && x == 0. {
+            return Ok(Self::Point {
+                state: 0.,
+                omitted: 0.,
+            });
         }
         let mu_w = w(x) * bp / sw;
         let mu = finite(mu_w.to_f64())?;
-        if nu == 0. && !nu_w.is_zero() || mu == 0. && x > 0. {
+        if k == 0. && !shape.is_zero() || tol <= 0. || scale <= 0. || mu >= usize::MAX as f64 {
             return Err(E::Unresolved);
         }
-        let k = 0.5 * nu;
-        if tol <= 0. || scale <= 0. || mu >= usize::MAX as f64 {
-            return Err(E::Unresolved);
+        // A vanishing Poisson mean leaves the central gamma law. The omitted
+        // probability of a positive Poisson count is at most μ. Only a true
+        // zero shape has an atom at zero.
+        let omitted = if mu == 0. && x > 0. {
+            f64::from_bits(1)
+        } else {
+            0.
+        };
+        if k == 0. && mu == 0. {
+            return Ok(Self::Point { state: 0., omitted });
         }
+        let log_poisson = if mu.is_normal() {
+            mu.ln()
+        } else {
+            mu_w.hi.ln() + mu_w.exp2 as f64 * std::f64::consts::LN_2
+        };
         let mid = mu.floor() as usize;
         let f = mid as f64;
         let lw = if mu == 0. {
@@ -140,11 +159,11 @@ impl ExerciseLaw {
         Ok(Self::Random(Mixture {
             scale,
             parts,
-            poisson: mu,
+            log_poisson,
             limit: budget,
             atom,
             hi,
-            missing: upper + lower + tol,
+            missing: upper + lower + tol + omitted,
         }))
     }
 }
@@ -264,11 +283,11 @@ impl Mixture {
             }
         }
         let mut answer = top + s.ln();
-        if complete && self.poisson > 0. {
+        if complete && self.log_poisson.is_finite() {
             // A small omitted *probability* bounds price, not boundary gamma.
             // Extend the density's own Poisson/gamma terms until their
             // monotonically declining ratio gives a relative remainder bound.
-            let log_prod = self.poisson.ln() + lz;
+            let log_prod = self.log_poisson + lz;
             let first = self.parts.first().ok_or(E::Unresolved)?;
             let last = self.parts.last().unwrap();
             for (up, c, mut term) in [(true, last, right), (false, first, left)] {

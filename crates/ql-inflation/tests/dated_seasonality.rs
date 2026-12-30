@@ -475,3 +475,272 @@ fn seasonal_monthly_yoy_bootstrap_reprices_helpers_and_lifts_dual2_ift() {
         }
     }
 }
+
+#[test]
+fn seasonality_normalization_avoids_partial_products_and_restores_failed_adjustments() {
+    use ql_ad::{TapeScope, TapeVar};
+    let (a, b) = (d(2025, 1, 1), d(2025, 2, 1));
+    let mut factors = [1.; 12];
+    factors[..4].copy_from_slice(&[1e175, 1e175, 1e-175, 1e-175]);
+    let s = DatedMultiplicativeSeasonality::new(a, factors).unwrap();
+    assert_eq!(s.cpi_growth_ratio(a, b).unwrap(), 1.);
+    let steps = DatedMultiplicativeSeasonality::from_monthly_steps(a, factors).unwrap();
+    assert!((steps.cpi_growth_ratio(a, b).unwrap() / 1e175 - 1.).abs() < 1e-12);
+    let mut factors = [1.; 12];
+    factors[1] = 1e30;
+    factors[2] = 1e-30;
+    let zero = DatedMultiplicativeSeasonality::new(a, factors).unwrap();
+    let yoy = DatedMultiplicativeSeasonality::yoy_monthly(a, factors).unwrap();
+    let guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(0.02));
+    let y = TapeScope::with_active(|t| t.input(1e300));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        zero.correct_zero_rate::<TapeVar>(x, a, b, &DayCounter::Act365Fixed),
+        Err(DatedSeasonalityError::InvalidAdjustedRate)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(matches!(
+        yoy.correct_yoy_rate(y, a, b),
+        Err(DatedSeasonalityError::InvalidAdjustedRate)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}
+
+#[test]
+fn monthly_curve_interpolation_places_its_reference_month_at_time_zero() {
+    let (a, b, c) = (d(2025, 1, 1), d(2025, 2, 1), d(2025, 3, 1));
+    let base = MonthlyZeroTerms {
+        reference_date: b,
+        base_month: a,
+        base_cpi: 100.,
+        clock: DayCounter::Act360IncludeLast,
+        seasonality: None,
+        extrapolation: MonthlyZeroExtrapolation::Flat,
+    };
+    let zc = MonthlyZeroCurve::new(base, vec![a, c], vec![0.01, 0.03]).unwrap();
+    let yy = MonthlyYoyCurve::new(
+        MonthlyYoyTerms {
+            reference_date: b,
+            base_month: a,
+            base_rate: 0.01,
+            clock: DayCounter::Act360IncludeLast,
+            extrapolation: MonthlyYoyExtrapolation::Flat,
+        },
+        &[c],
+        &[0.03],
+    )
+    .unwrap();
+    // In this day counter the two endpoint coordinates are −30/360 and 29/360.
+    let rate = 0.01 + 0.02 * 30. / 59.;
+    near(zc.zero_rate(b).unwrap(), rate, 1e-16);
+    near(yy.monthly_rate(b).unwrap(), rate, 1e-16);
+    // Growth still spans all 32 contractual accrual days from Jan 1 to Feb 1.
+    near(
+        zc.monthly_level(b).unwrap(),
+        100. * (1. + rate).powf(32. / 360.),
+        1e-12,
+    );
+}
+
+#[test]
+fn seasonal_ratios_retain_common_scale_and_near_total_deflation() {
+    let a = d(2025, 1, 1);
+    let b = d(2025, 2, 1);
+    for unit in [1_f64, 1e150, 1e-200] {
+        let mut f = [unit; 12];
+        f[1] = unit.next_up();
+        let s = DatedMultiplicativeSeasonality::from_unnormalized(a, f).unwrap();
+        assert_eq!(s.cpi_growth_ratio(a, b).unwrap(), f[1] / f[0]);
+    }
+    let mut f = [1.; 12];
+    f[0] = 2_f64.powi(-27);
+    f[1] = 2_f64.powi(27);
+    let s = DatedMultiplicativeSeasonality::yoy_monthly(a, f).unwrap();
+    let x = Dual2::<1>::variable((-1_f64).next_up(), 0);
+    let y = s.correct_yoy_rate(x, a, b).unwrap();
+    let ratio = s.yoy_growth_ratio(a, b).unwrap();
+    assert_eq!(y.val, (1. + x.val) * ratio - 1.);
+    assert_eq!(y.d1[0], ratio);
+    assert_eq!(y.d2[0][0], 0.);
+}
+
+#[test]
+fn seasonality_cycles_need_no_dates_outside_the_calendar() {
+    let base = d(2025, 1, 1);
+    let s = DatedMultiplicativeSeasonality::multi_year(base, vec![1.; 24]).unwrap();
+    assert!(s.is_consistent_with_zero_base(Date::MAX).unwrap());
+    assert_eq!(
+        s.yoy_growth_ratio(base, Date::from_days(i32::MIN + 60))
+            .unwrap(),
+        1.
+    );
+}
+
+#[test]
+fn seasonal_zero_adjustment_is_affine_and_scales_before_rounding_growth() {
+    let a = d(2025, 1, 1);
+    let b = d(2025, 7, 1);
+    let clock = DayCounter::Thirty360Euro;
+    let mut f = [1.; 12];
+    f[6] = 10.;
+    f[7] = 0.1;
+    let s = DatedMultiplicativeSeasonality::new(a, f).unwrap();
+    let x = Dual2::<1>::variable(-0.99, 0);
+    let y = s.correct_zero_rate(x, a, b, &clock).unwrap();
+    // Exactly half a year. The gross annual multiplier is 10².
+    near(y.val, (1. + x.val).mul_add(100., -1.), 1e-29);
+    assert_eq!(y.d1[0], 100.);
+    assert_eq!(y.d2[0][0], 0.);
+
+    let b = d(2027, 7, 1);
+    let mut f = [1.; 12];
+    f[0] = 1e-155;
+    f[6] = 1e155;
+    let s = DatedMultiplicativeSeasonality::yoy_monthly(a, f).unwrap();
+    // The ratio exceeds binary64 but annualizing or applying a tiny gross
+    // rate still gives a finite result.
+    assert_eq!(
+        s.cpi_growth_ratio(a, b),
+        Err(DatedSeasonalityError::InvalidFactors)
+    );
+    assert_eq!(
+        s.yoy_growth_ratio(a, b),
+        Err(DatedSeasonalityError::InvalidFactors)
+    );
+    let z = s.correct_zero_rate(0., a, b, &clock).unwrap();
+    near(z / 1e124, 1., 2e-15);
+    let x = (-1_f64).next_up();
+    let r = s.correct_yoy_rate(x, a, b).unwrap();
+    near(r / (((1. + x) / f[0]) * f[6]), 1., 2e-15);
+}
+
+#[test]
+fn monthly_zero_curve_matches_direct_seasonality_and_finite_compounded_levels() {
+    let a = d(2025, 1, 1);
+    let curve = |base, b, raw, factors, dated: bool| {
+        let terms = MonthlyZeroTerms {
+            reference_date: a,
+            base_month: a,
+            base_cpi: base,
+            clock: DayCounter::Thirty360Euro,
+            seasonality: (!dated).then_some(MultiplicativeSeasonality { factors }),
+            extrapolation: MonthlyZeroExtrapolation::Flat,
+        };
+        let s = dated.then(|| DatedMultiplicativeSeasonality::new(a, factors).unwrap());
+        MonthlyZeroCurve::new_with_seasonality(
+            terms,
+            vec![a, b],
+            vec![Dual2::<1>::variable(raw, 0); 2],
+            s,
+        )
+        .unwrap()
+    };
+    let b = d(2025, 7, 1);
+    let mut f = [1.; 12];
+    f[6] = 10.;
+    f[7] = 0.1;
+    let raw = -0.99_f64;
+    let expected = (1. + raw).mul_add(100., -1.);
+    for dated in [true, false] {
+        let c = curve(1e20, b, raw, f, dated);
+        let z = c.zero_rate(b).unwrap();
+        near(z.val, expected, 1e-29);
+        assert_eq!(z.d1[0], 100.);
+        assert_eq!(z.d2[0][0], 0.);
+        // Rounded once from 100-bit evaluation of 1e21 * sqrt(1 + raw).
+        assert_eq!(c.monthly_level(b).unwrap().val, 1.000_000_000_000_000_5e20);
+
+        let b = d(2027, 7, 1);
+        let mut f = [1.; 12];
+        f[0] = 1e-155;
+        f[6] = 1e155;
+        let c = curve(1e-40, b, 0., f, dated);
+        near(c.zero_rate(b).unwrap().val / 1e124, 1., 2e-15);
+        let cpi = c.monthly_level(b).unwrap();
+        near(cpi.val / 1e270, 1., 2e-15);
+        near(cpi.d1[0] / 2.5e270, 1., 2e-15);
+        near(cpi.d2[0][0] / 3.75e270, 1., 2e-15);
+    }
+    let b = d(2026, 1, 1);
+    let level = curve(1e10, b, raw, [1.; 12], false)
+        .monthly_level(b)
+        .unwrap();
+    assert_eq!(level.val, (1. + raw) * 1e10);
+    assert_eq!(level.d1[0], 1e10);
+    assert_eq!(level.d2[0][0], 0.);
+    for (years, base, rate) in [(50, 1e300, -0.999_999_99_f64), (10, 1e-300, 1e40)] {
+        let b = d(2025 + years, 1, 1);
+        let v = curve(base, b, rate, [1.; 12], false)
+            .monthly_level(b)
+            .unwrap();
+        // Multiply one year at a time to keep every intermediate in range.
+        let gross = 1. + rate;
+        let expected = (0..years).fold(base, |x, _| x * gross);
+        let d1 = expected * f64::from(years) / gross;
+        let d2 = d1 * f64::from(years - 1) / gross;
+        near(v.val / expected, 1., 3e-15);
+        near(v.d1[0] / d1, 1., 3e-15);
+        near(v.d2[0][0] / d2, 1., 3e-15);
+    }
+}
+
+#[test]
+fn seasonal_cancellation_retains_representable_zero_rates_and_level_curvature() {
+    let a = d(2025, 1, 1);
+    let clock = DayCounter::Thirty360Euro;
+    let mut f = [1.; 12];
+    f[6] = 4.;
+    f[7] = 0.25;
+    f[9] = 0.888;
+    f[10] = 1. / f[9];
+    let s = DatedMultiplicativeSeasonality::new(a, f).unwrap();
+    // Half a year squares the factor and c × (1 − 15/16) is exactly one for c = 16.
+    assert_eq!(
+        s.correct_zero_rate(-0.9375, a, d(2025, 7, 1), &clock)
+            .unwrap(),
+        0.
+    );
+    let r = (-1_f64).next_up();
+    assert_eq!(
+        s.correct_zero_rate(r, a, d(2025, 10, 1), &clock).unwrap(),
+        r
+    );
+
+    let end = d(2026, 7, 1);
+    let mut factors = [1.; 12];
+    factors[0] = 1e155;
+    factors[6] = 1e-150;
+    let terms = MonthlyZeroTerms {
+        reference_date: a,
+        base_month: a,
+        base_cpi: 1e300,
+        clock,
+        seasonality: Some(MultiplicativeSeasonality { factors }),
+        extrapolation: MonthlyZeroExtrapolation::Flat,
+    };
+    let curve =
+        MonthlyZeroCurve::new(terms, vec![a, end], vec![Dual2::<1>::variable(1e40, 0); 2]).unwrap();
+    // base * S(end)/S(base) * 1.5 * 0.5 / sqrt(1 + r).
+    near(
+        curve.monthly_level(end).unwrap().d2[0][0] / 7.5e-26,
+        1.,
+        2e-15,
+    );
+
+    // A tangent over a second-order jet probes the cubic coefficient.
+    let rate = ql_ad::Jet1::<Dual2<1>>::variable(Dual2::variable(1e150, 0));
+    let ladder = MonthlyZeroCurve::new(
+        MonthlyZeroTerms {
+            base_cpi: 1.,
+            seasonality: None,
+            ..curve.terms().clone()
+        },
+        vec![a, end],
+        vec![rate; 2],
+    )
+    .unwrap();
+    let level = ladder.monthly_level(end).unwrap();
+    near(level.dv.d2[0][0] / (-3.75e-226), 1., 2e-15);
+}

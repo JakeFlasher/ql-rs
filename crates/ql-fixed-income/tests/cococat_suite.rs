@@ -714,3 +714,178 @@ fn cococat_error_failure_contracts_reject_invalid_domains() {
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     let _ = guard.stop();
 }
+
+fn one_year_gamma() -> IlCocoCatSpec<f64> {
+    let mut spec = baseline_gamma_spec([0.025, 10.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+    spec.coupons = CocoCatCouponSchedule::ZeroCoupon;
+    spec.maturity = 1.0;
+    spec.severity = CatSeverityLaw::Gamma {
+        shape: 1.0,
+        rate: 1.0,
+    };
+    spec.intensity = CatIntensitySchedule::Constant(1e-20);
+    spec
+}
+
+#[test]
+fn gamma_convolution_central_mass_and_rare_trigger_are_retained() {
+    let method = SeverityConvolutionMethod::Auto;
+    let gamma = CatSeverityLaw::Gamma {
+        shape: 1e6,
+        rate: 1.0,
+    };
+    let conv = evaluate_tilted_severity_convolutions(&gamma, 0.0, 1e6, 1, method).unwrap();
+    // Independently computed using Boost.Math gamma_p(1e6, 1e6).
+    assert!((conv[1] - 0.500_132_980_760_872_6).abs() < 2e-14);
+
+    let mut spec = one_year_gamma();
+    spec.face_value = 1e20;
+    spec.conversion_rule = ConversionPriceRule::FixedStrike(spec.spot);
+    for threshold in [1.0, 50.0] {
+        spec.trigger_threshold = threshold;
+        // A single jump suffices to this relative accuracy. P(X >= D) = exp(-D).
+        let price = price_il_cococat_bond(&spec).unwrap();
+        let tail = (-threshold).exp();
+        assert!((price.risk_neutral_trigger_prob / (1e-20 * tail) - 1.0).abs() < 1e-12);
+        assert!((price.conversion_equity_pv / tail - 1.0).abs() < 1e-12);
+        assert_eq!(price.risk_neutral_trigger_prob, price.tilted_trigger_prob);
+    }
+}
+
+#[test]
+fn seasonal_extrema_cover_first_last_and_unresolved_grid_minima() {
+    let mut spec = one_year_gamma();
+    for frequency in [TAU, -TAU, 1e24, -1e24] {
+        spec.intensity = CatIntensitySchedule::SeasonalTrend {
+            base: 2.0,
+            trend: 0.0,
+            amplitude: 1.0,
+            phase: 0.01,
+            frequency,
+        };
+        assert_eq!(spec.validate().unwrap().0, 3.0);
+    }
+    // A secular drift shifts the highest peak to the second of two cycles.
+    spec.intensity = CatIntensitySchedule::SeasonalTrend {
+        base: 2.0,
+        trend: 0.5,
+        amplitude: -1.0,
+        phase: 0.0,
+        frequency: -2.0 * TAU,
+    };
+    let a = (-0.25 / TAU).acos();
+    let expected = 2.0 + 0.5 * (a + TAU) / (2.0 * TAU) + a.sin();
+    assert!((spec.validate().unwrap().0 - expected).abs() < 1e-14);
+    spec.intensity = CatIntensitySchedule::SeasonalTrend {
+        base: 9.9999e-18,
+        trend: 0.0,
+        amplitude: 1e-17,
+        phase: 0.01,
+        frequency: TAU,
+    };
+    assert!(matches!(
+        spec.validate(),
+        Err(CocoCatError::InvalidCatastropheParameter(_))
+    ));
+}
+
+#[test]
+fn cococat_config_overflow_is_checked_before_allocating_or_sampling() {
+    let mut spec = one_year_gamma();
+    for method in [
+        SeverityConvolutionMethod::Auto,
+        SeverityConvolutionMethod::DampedFft { grid_power: 8 },
+    ] {
+        assert!(matches!(
+            evaluate_tilted_severity_convolutions(&spec.severity, 0.0, 1.0, usize::MAX, method),
+            Err(CocoCatError::InvalidNumericalConfig(_))
+        ));
+    }
+    spec.time_quadrature_nodes = usize::MAX;
+    assert!(matches!(
+        spec.validate(),
+        Err(CocoCatError::InvalidNumericalConfig(_))
+    ));
+    spec.time_quadrature_nodes = 64;
+    spec.intensity = CatIntensitySchedule::Constant(1e308);
+    assert!(matches!(
+        price_il_cococat_bond(&spec),
+        Err(CocoCatError::InvalidNumericalConfig(_))
+    ));
+    assert!(matches!(
+        simulate_il_cococat_mc(&spec, &CocoCatMcConfig::default()),
+        Err(CocoCatError::InvalidNumericalConfig(_))
+    ));
+}
+
+#[test]
+fn unit_spot_power_cancels_the_equity_path_and_short_cashflows_are_paid() {
+    let mut spec = one_year_gamma();
+    let cfg = CocoCatMcConfig {
+        num_paths: 8,
+        steps_per_year: 4,
+        seed: 42,
+        antithetic: true,
+    };
+    spec.intensity = CatIntensitySchedule::Constant(10.0);
+    spec.trigger_threshold = 0.001;
+    spec.sigma_s = 0.0;
+    let first = simulate_il_cococat_mc(&spec, &cfg).unwrap();
+    assert_eq!(first.risk_neutral_trigger_prob, 1.0);
+    spec.sigma_s = 1e4;
+    let second = simulate_il_cococat_mc(&spec, &cfg).unwrap();
+    assert_eq!(first, second);
+
+    spec = one_year_gamma();
+    spec.maturity = 1e-14;
+    spec.face_value = 1e16;
+    spec.coupons = CocoCatCouponSchedule::DiscreteFixed {
+        coupon_rate: 1.0,
+        payment_times: vec![spec.maturity],
+    };
+    let short = simulate_il_cococat_mc(&spec, &cfg).unwrap();
+    assert!((short.coupon_stream_pv - 100.0).abs() < 1e-10);
+}
+
+#[test]
+fn short_floating_coupon_retains_the_forward_rate_on_both_paths() {
+    let mut spec = one_year_gamma();
+    spec.maturity = 1e-16;
+    spec.face_value = 1. / spec.maturity;
+    let config = CocoCatMcConfig {
+        num_paths: 8,
+        steps_per_year: 4,
+        seed: 42,
+        antithetic: true,
+    };
+    for spread in [0., 0.045] {
+        spec.coupons = CocoCatCouponSchedule::DiscreteFloatingSpread {
+            spread,
+            payment_times: vec![spec.maturity],
+        };
+        let expected = spec.r0 + spread;
+        let analytical = price_il_cococat_bond(&spec).unwrap();
+        let mc = simulate_il_cococat_mc(&spec, &config).unwrap();
+        assert!((analytical.coupon_stream_pv - expected).abs() < 1e-14);
+        assert!((mc.coupon_stream_pv - expected).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn zero_spot_power_recovers_the_exact_trigger_mass_even_for_early_loss() {
+    let mut spec = one_year_gamma();
+    spec.intensity = CatIntensitySchedule::Constant(500.);
+    spec.trigger_threshold = 0.001;
+    spec.time_quadrature_nodes = 16;
+    spec.conversion_rule = ConversionPriceRule::FixedStrike(10.);
+    let fixed = price_il_cococat_bond(&spec).unwrap();
+    assert!((fixed.conversion_equity_pv - 100.).abs() < 1e-12);
+    for nu in [0., 1e-14] {
+        spec.conversion_rule = ConversionPriceRule::SpotPower {
+            strike_coeff: 10.,
+            nu,
+        };
+        let power = price_il_cococat_bond(&spec).unwrap();
+        assert!((fixed.conversion_equity_pv - power.conversion_equity_pv).abs() < 1e-10);
+    }
+}

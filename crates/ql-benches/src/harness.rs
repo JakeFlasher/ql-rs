@@ -111,6 +111,8 @@ pub fn measure_ns<F: FnMut() -> f64>(cfg: BenchConfig, mut f: F) -> (f64, f64, f
     (median, iqr, last)
 }
 
+/// Compare two deterministic workloads. Timing uses all samples, and parity
+/// compares the retained result from each [`measure_ns`] call.
 pub fn run_comparison<B, S>(
     id: &'static str,
     description: &'static str,
@@ -151,19 +153,21 @@ where
 }
 
 pub(crate) fn batched_config(scale: usize) -> BenchConfig {
+    catalog_config(scale.max(1), 128)
+}
+
+pub(crate) fn catalog_config(scale: usize, batch_size: usize) -> BenchConfig {
     let (warmup_iters, samples) = configured_counts(1, 3);
-    let effective_scale = if samples == 1 {
-        scale.max(1)
-    } else {
-        scale.max(1).saturating_mul(128)
-    };
+    // Single-sample parity runs need no extra timer repetitions.
+    let batch = if samples == 1 { 1 } else { batch_size };
+    let count = scale.saturating_mul(batch).max(1);
     BenchConfig {
         warmup_iters,
         samples,
         iters_per_sample: if samples <= 3 {
-            effective_scale
+            count
         } else {
-            effective_scale.saturating_mul(8)
+            count.saturating_mul(8)
         },
     }
 }
@@ -308,6 +312,211 @@ pub(crate) fn max_abs_diff(label: &str, baseline: &[f64], optimized: &[f64]) -> 
     )
 }
 
+pub(crate) fn max_rel_diff(sota: &[f64], base: &[f64], lim: f64, tag: &str) -> f64 {
+    assert_eq!(sota.len(), base.len(), "{tag} length mismatch");
+    let mut md = 0.0_f64;
+    for (i, (&s, &b)) in sota.iter().zip(base).enumerate() {
+        let rel = (s - b).abs() / b.abs().max(1.0);
+        assert!(
+            rel < lim,
+            "{tag}[{i}] sota={s:.8e} base={b:.8e} rel={rel:.3e} >= {lim:.3e}"
+        );
+        md = md.max(rel);
+    }
+    md
+}
+
+/// Keep the timed checksum and compare the underlying entries independently.
+/// Both sides reuse their observation buffer across warmups and samples.
+pub(crate) fn run_components_ordered(
+    id: &'static str,
+    desc: &'static str,
+    cfg: BenchConfig,
+    tol: f64,
+    reversed: bool,
+    mut baseline: impl FnMut(&mut Vec<f64>) -> f64,
+    mut optimized: impl FnMut(&mut Vec<f64>) -> f64,
+) -> ComparisonRow {
+    let (mut reference, mut observed) = (Vec::new(), Vec::new());
+    if cfg.samples == 0 || cfg.iters_per_sample == 0 {
+        return zero_sample_row(id, desc, tol);
+    }
+    let mut row = run_comparison_ordered(
+        id,
+        desc,
+        cfg,
+        tol,
+        reversed,
+        || {
+            reference.clear();
+            baseline(&mut reference)
+        },
+        || {
+            observed.clear();
+            optimized(&mut observed)
+        },
+    );
+    assert!(!reference.is_empty(), "{id} missing observations");
+    let diff = max_abs_diff(id, &reference, &observed);
+    patch_row_parity(&mut row, diff);
+    row
+}
+
+// Keep each leg and the total in the same order as the AD evaluation.
+// Only the checksum uses a weight on the diagonal Hessian.
+fn finite_differences<const N: usize>(
+    x: [f64; N],
+    h: f64,
+    weight: Option<f64>,
+    eval: impl Fn([f64; N], &mut Vec<f64>) -> f64,
+) -> impl FnMut(&mut Vec<f64>) -> f64 {
+    let (mut plus, mut minus) = (Vec::new(), Vec::new());
+    move |values| {
+        let base = black_box(x);
+        let mut total = eval(base, values);
+        values.push(total);
+        let n = values.len();
+        for i in 0..N {
+            let mut up = base;
+            let mut down = base;
+            up[i] += h;
+            down[i] -= h;
+            plus.clear();
+            minus.clear();
+            let fp = eval(up, &mut plus);
+            let fm = eval(down, &mut minus);
+            plus.push(fp);
+            minus.push(fm);
+            assert_eq!((plus.len(), minus.len()), (n, n));
+            for j in 0..n {
+                let d1 = (plus[j] - minus[j]) / (2. * h);
+                values.push(d1);
+                let contribution = if let Some(w) = weight {
+                    let d2 = (plus[j] - 2. * values[j] + minus[j]) / (h * h);
+                    values.push(d2);
+                    d1 + w * d2
+                } else {
+                    d1
+                };
+                if j == n - 1 {
+                    total += contribution;
+                }
+            }
+        }
+        total
+    }
+}
+
+pub(crate) fn run_gradient_ordered<const N: usize>(
+    label: (&'static str, &'static str),
+    tol: f64,
+    reversed: bool,
+    x: [f64; N],
+    h: f64,
+    scalar: impl Fn([f64; N], &mut Vec<f64>) -> f64,
+    dual: impl Fn([ql_ad::Dual<N>; N], &mut Vec<ql_ad::Dual<N>>) -> ql_ad::Dual<N>,
+) -> ComparisonRow {
+    let mut terms = Vec::new();
+    run_components_ordered(
+        label.0,
+        label.1,
+        BenchConfig::one_per_sample(2, 7),
+        tol,
+        reversed,
+        finite_differences(x, h, None, scalar),
+        |values| {
+            let base = black_box(x);
+            terms.clear();
+            let y = dual(
+                std::array::from_fn(|i| ql_ad::Dual::variable(base[i], i)),
+                &mut terms,
+            );
+            terms.push(y);
+            values.extend(terms.iter().map(|t| t.val));
+            for i in 0..N {
+                values.extend(terms.iter().map(|t| t.d[i]));
+            }
+            y.val + y.d.iter().sum::<f64>()
+        },
+    )
+}
+
+pub(crate) fn run_diagonal_ordered<const N: usize>(
+    label: (&'static str, &'static str),
+    tol: f64,
+    reversed: bool,
+    x: [f64; N],
+    step_and_weight: (f64, f64),
+    scalar: impl Fn([f64; N], &mut Vec<f64>) -> f64,
+    dual: impl Fn([ql_ad::Dual2<N>; N], &mut Vec<ql_ad::Dual2<N>>) -> ql_ad::Dual2<N>,
+) -> ComparisonRow {
+    let mut terms = Vec::new();
+    let (h, w) = step_and_weight;
+    run_components_ordered(
+        label.0,
+        label.1,
+        BenchConfig::one_per_sample(2, 7),
+        tol,
+        reversed,
+        finite_differences(x, h, Some(w), scalar),
+        |values| {
+            let base = black_box(x);
+            terms.clear();
+            let y = dual(
+                std::array::from_fn(|i| ql_ad::Dual2::variable(base[i], i)),
+                &mut terms,
+            );
+            terms.push(y);
+            values.extend(terms.iter().map(|t| t.val));
+            for i in 0..N {
+                for t in &terms {
+                    values.extend([t.d1[i], t.d2[i][i]]);
+                }
+            }
+            // Preserve the original separate sums for the unweighted CocoCat case.
+            if w == 1. {
+                y.val + y.d1.iter().sum::<f64>() + (0..N).map(|i| y.d2[i][i]).sum::<f64>()
+            } else {
+                (0..N).fold(y.val, |sum, i| sum + (y.d1[i] + w * y.d2[i][i]))
+            }
+        },
+    )
+}
+
+/// Time the same run whose retained outputs are checked component by component.
+pub(crate) fn bench_pair<B, S>(
+    id: &'static str,
+    desc: &'static str,
+    tol: f64,
+    rev: bool,
+    base: impl Fn() -> (B, f64),
+    sota: impl Fn() -> (S, f64),
+) -> Option<(ComparisonRow, B, S)> {
+    let cfg = BenchConfig::one_per_sample(1, 5);
+    if cfg.samples == 0 {
+        return None;
+    }
+    let (mut reference, mut optimized) = (None, None);
+    let row = run_comparison_ordered(
+        id,
+        desc,
+        cfg,
+        tol,
+        rev,
+        || {
+            let (t, s) = base();
+            reference = Some(t);
+            s
+        },
+        || {
+            let (t, s) = sota();
+            optimized = Some(t);
+            s
+        },
+    );
+    Some((row, reference?, optimized?))
+}
+
 pub(crate) fn patch_row_parity(row: &mut ComparisonRow, extra_max_diff: f64) {
     // A nonfinite component or an empty comparison cannot be rescued by f64::max.
     row.parity_ok &= (0.0..=row.parity_tol).contains(&extra_max_diff);
@@ -330,6 +539,7 @@ macro_rules! def_ordered_forwarders {
 
 pub(crate) use def_ordered_forwarders;
 
+/// Same parity contract as [`run_comparison`], with explicit timing order.
 #[doc(hidden)]
 pub fn run_comparison_ordered<B, S>(
     id: &'static str,
@@ -358,10 +568,9 @@ where
     let (sota_median, sota_iqr, sota_value) = optimized;
     let diff = (base_value - sota_value).abs();
     assert!(
-        diff <= tol,
+        tol.is_finite() && diff.is_finite() && diff <= tol,
         "benchmark {id} parity failed: baseline={base_value:.17e}, sota={sota_value:.17e}, diff={diff:.3e}, tol={tol:.3e}"
     );
-    let parity_ok = diff.is_finite() && diff <= tol;
     ComparisonRow {
         id,
         description,
@@ -372,7 +581,7 @@ where
         speedup: base_median / sota_median.max(1e-9),
         max_abs_diff: diff,
         parity_diff: diff,
-        parity_ok,
+        parity_ok: true,
         parity_tol: tol,
         category: id.split('_').next().unwrap_or_default().to_string(),
     }
@@ -468,10 +677,20 @@ pub fn write_benchmark_report(
     std::fs::write(path, document)
 }
 
-/// Print results; replace the generated scorecard only when explicitly requested.
+pub(crate) fn print_output(text: &str) -> Result<(), String> {
+    use std::io::{self, Write};
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(format!("failed to write benchmark output: {e}")),
+    }
+}
+
+/// Print results and replace the generated scorecard only when explicitly requested.
 pub fn publish_benchmarks(rows: &[ComparisonRow], write: bool) -> Result<(), String> {
     let document = format_benchmark_report(rows)?;
-    print!("{document}");
+    print_output(&document)?;
     if write {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("BENCHMARK_RESULTS.md");
         std::fs::write(&path, document)

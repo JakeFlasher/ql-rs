@@ -1,15 +1,119 @@
 use crate::curves::{
-    DiscountCurve, DiscountCurveSlice, MeetingDateJumpOisCurve, YieldTermStructure,
+    DiscountCurve, DiscountCurveSlice, MeetingDateJumpOisCurve, YieldTermStructure, curve_time,
+    discount_growth, near_unit_discounts,
 };
 use nalgebra::{DMatrix, DVector};
 use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real, TapeScope, TapeVar};
+use ql_math::{sample_moments::OrderedSum, scaled_math::mul_ratio};
 use ql_time::{Date, DayCounter, Frequency, Period};
 use std::{any::Any, sync::Arc};
 use thiserror::Error;
 
-#[inline]
-fn curve_time(dc: &DayCounter, reference_date: Date, date: Date) -> f64 {
-    dc.year_fraction(reference_date, date, None, None)
+fn discount_period<T: Real>(
+    curve: &impl YieldTermStructure<T>,
+    dc: &DayCounter,
+    start: Date,
+    end: Date,
+) -> (f64, T, f64, T) {
+    let a = curve_time(dc, curve.reference_date(), start);
+    let b = curve_time(dc, curve.reference_date(), end);
+    (a, curve.discount_factor(a), b, curve.discount_factor(b))
+}
+
+struct ProjectedCoupon<T> {
+    start: f64,
+    end: f64,
+    first: T,
+    last: T,
+    accrual: f64,
+    scale: f64,
+}
+
+impl<T: Real> ProjectedCoupon<T> {
+    fn resolve(
+        projection: &impl YieldTermStructure<T>,
+        start: Date,
+        end: Date,
+        index_dc: &DayCounter,
+        curve_dc: &DayCounter,
+    ) -> Option<Self> {
+        let reference = projection.reference_date();
+        if start >= end || end <= reference {
+            return None;
+        }
+        let accrual = index_dc.year_fraction(start, end, None, None);
+        if !accrual.is_finite() || accrual <= 0. {
+            return None;
+        }
+        let scale = if start < reference {
+            let remaining = index_dc.year_fraction(reference, end, None, None);
+            if !remaining.is_finite() || remaining <= 0. {
+                return None;
+            }
+            accrual / remaining
+        } else {
+            1.
+        };
+        let start = curve_time(curve_dc, reference, start.max(reference));
+        let end = curve_time(curve_dc, reference, end);
+        // Distinct dates can share a curve time, e.g. over a Business/252 weekend.
+        if !start.is_finite() || !end.is_finite() || end < start {
+            return None;
+        }
+        Some(Self {
+            start,
+            end,
+            first: projection.discount_factor(start),
+            last: projection.discount_factor(end),
+            accrual,
+            scale,
+        })
+    }
+
+    fn amount(&self, projection: &impl YieldTermStructure<T>) -> T {
+        let growth = discount_growth(projection, self.start, self.first, self.end, self.last);
+        if self.scale == 1. {
+            growth
+        } else {
+            growth * self.scale
+        }
+    }
+}
+
+/// Project an entitled floating coupon without a fixing history. Returns
+/// unit-notional interest and full index accrual. If the reset straddles the
+/// projection reference date, apply the remaining period's rate to the full
+/// coupon. An unpaid reset ending on or before that date cannot be forecast.
+/// Callers decide settlement first. Dated indices requiring fixings use
+/// [`crate::RateIndex::fixing`] instead.
+#[doc(hidden)]
+pub fn project_floating_coupon<T: Real>(
+    projection: &impl YieldTermStructure<T>,
+    start: Date,
+    end: Date,
+    index_dc: &DayCounter,
+    curve_dc: &DayCounter,
+) -> Option<(T, f64)> {
+    let coupon = ProjectedCoupon::resolve(projection, start, end, index_dc, curve_dc)?;
+    Some((coupon.amount(projection), coupon.accrual))
+}
+
+fn deposit_rate<T: Real>(
+    curve: &impl YieldTermStructure<T>,
+    dc: &DayCounter,
+    start: Date,
+    end: Date,
+) -> T {
+    // Both dates must be observable on the projection curve. These helpers have no fixing history.
+    if start < curve.reference_date() || start >= end {
+        return T::from_f64(f64::NAN);
+    }
+    let tau = dc.year_fraction(start, end, None, None);
+    if !tau.is_finite() || tau <= 0. {
+        return T::from_f64(f64::NAN);
+    }
+    let (a, pa, b, pb) = discount_period(curve, dc, start, end);
+    discount_growth(curve, a, pa, b, pb) / tau
 }
 
 #[derive(Debug, Error, Clone, PartialEq)]
@@ -40,15 +144,7 @@ impl DepositInstrument {
         }
     }
     pub fn par_rate<T: Real>(&self, c: &impl YieldTermStructure<T>) -> T {
-        (c.discount_factor(curve_time(
-            &self.day_counter,
-            c.reference_date(),
-            self.start,
-        )) / c.discount_factor(curve_time(&self.day_counter, c.reference_date(), self.end))
-            - T::one())
-            / self
-                .day_counter
-                .year_fraction(self.start, self.end, None, None)
+        deposit_rate(c, &self.day_counter, self.start, self.end)
     }
 }
 impl<T: Real> CalibrationHelper<T> for DepositInstrument {
@@ -68,12 +164,7 @@ pub struct FraInstrument {
 }
 impl FraInstrument {
     pub fn par_rate<T: Real>(&self, c: &impl YieldTermStructure<T>) -> T {
-        let t1 = curve_time(&self.day_counter, c.reference_date(), self.fixing_start);
-        let t2 = curve_time(&self.day_counter, c.reference_date(), self.fixing_end);
-        (c.discount_factor(t1) / c.discount_factor(t2) - T::one())
-            / self
-                .day_counter
-                .year_fraction(self.fixing_start, self.fixing_end, None, None)
+        deposit_rate(c, &self.day_counter, self.fixing_start, self.fixing_end)
     }
 }
 impl<T: Real> CalibrationHelper<T> for FraInstrument {
@@ -84,8 +175,11 @@ impl<T: Real> CalibrationHelper<T> for FraInstrument {
         self.quote
     }
 }
-/// Anchor month rolls at the start so a short February never shifts later coupons.
-pub(crate) fn swap_periods(
+/// Unadjusted swap accruals used in calibration and portfolio repricing.
+/// Anchor month rolls at the start so a short February never shifts later
+/// coupons. The last period ends at maturity, even for an irregular stub.
+/// Callers validate the frequency before use. `Once` yields a single period.
+pub fn swap_periods(
     start: Date,
     end: Date,
     frequency: Frequency,
@@ -97,7 +191,9 @@ pub(crate) fn swap_periods(
         if prev >= end {
             return None;
         }
-        let next = if period.months() == 0 {
+        let next = if frequency == Frequency::Once {
+            end
+        } else if period.months() == 0 {
             prev.add_period(period, false)
         } else {
             months += period.months();
@@ -108,6 +204,32 @@ pub(crate) fn swap_periods(
     })
 }
 
+fn projected_swap_par_rate<T: Real>(
+    periods: impl Iterator<Item = (Date, Date)>,
+    dc: &DayCounter,
+    projection: &impl YieldTermStructure<T>,
+    discount: &impl YieldTermStructure<T>,
+) -> T {
+    let mut fixed = T::zero();
+    let mut floating = OrderedSum::default();
+    for (prev, next) in periods {
+        if next <= discount.reference_date() {
+            continue;
+        }
+        let Some((amount, tau)) = project_floating_coupon(projection, prev, next, dc, dc) else {
+            return T::from_f64(f64::NAN);
+        };
+        let p = discount.discount_factor(curve_time(dc, discount.reference_date(), next));
+        fixed += p * tau;
+        floating.add(amount * p);
+    }
+    if fixed.val() > 0. {
+        floating.value() / fixed
+    } else {
+        T::from_f64(f64::NAN)
+    }
+}
+
 fn single_curve_swap_par_rate<T: Real>(
     start: Date,
     end: Date,
@@ -115,25 +237,23 @@ fn single_curve_swap_par_rate<T: Real>(
     day_counter: &DayCounter,
     c: &impl YieldTermStructure<T>,
 ) -> T {
+    let periods = swap_periods(start, end, frequency);
+    if start < c.reference_date() {
+        return projected_swap_par_rate(periods, day_counter, c, c);
+    }
     let mut ann = T::zero();
-    for (prev, next) in swap_periods(start, end, frequency) {
+    for (prev, next) in periods {
         let tau = day_counter.year_fraction(prev, next, None, None);
         let t = curve_time(day_counter, c.reference_date(), next);
         ann += c.discount_factor(t) * tau;
     }
-    let p0 = c.discount_factor(curve_time(day_counter, c.reference_date(), start));
-    let pe = c.discount_factor(curve_time(day_counter, c.reference_date(), end));
-    (p0 - pe) / ann
-}
-fn single_curve_swap_residual<T: Real>(
-    start: Date,
-    end: Date,
-    frequency: Frequency,
-    day_counter: &DayCounter,
-    fixed_rate: f64,
-    c: &impl YieldTermStructure<T>,
-) -> T {
-    single_curve_swap_par_rate(start, end, frequency, day_counter, c) - fixed_rate
+    let (t0, p0, te, pe) = discount_period(c, day_counter, start, end);
+    let floating = if near_unit_discounts(p0, pe) {
+        pe * discount_growth(c, t0, p0, te, pe)
+    } else {
+        p0 - pe
+    };
+    floating / ann
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,20 +265,15 @@ pub struct OisSwapInstrument {
     pub day_counter: DayCounter,
 }
 impl OisSwapInstrument {
+    /// Projection-only quote. A crossing coupon uses the remaining index
+    /// period for its rate. Dated OIS with realized accruals require fixings.
     pub fn par_rate<T: Real>(&self, c: &impl YieldTermStructure<T>) -> T {
         single_curve_swap_par_rate(self.start, self.end, self.frequency, &self.day_counter, c)
     }
 }
 impl<T: Real> CalibrationHelper<T> for OisSwapInstrument {
     fn residual(&self, c: &impl YieldTermStructure<T>) -> T {
-        single_curve_swap_residual(
-            self.start,
-            self.end,
-            self.frequency,
-            &self.day_counter,
-            self.fixed_rate,
-            c,
-        )
+        self.par_rate(c) - self.fixed_rate
     }
     fn quote(&self) -> f64 {
         self.fixed_rate
@@ -174,14 +289,8 @@ pub struct IrsSwapInstrument {
 }
 impl<T: Real> CalibrationHelper<T> for IrsSwapInstrument {
     fn residual(&self, c: &impl YieldTermStructure<T>) -> T {
-        single_curve_swap_residual(
-            self.start,
-            self.end,
-            self.frequency,
-            &self.day_counter,
-            self.fixed_rate,
-            c,
-        )
+        single_curve_swap_par_rate(self.start, self.end, self.frequency, &self.day_counter, c)
+            - self.fixed_rate
     }
     fn quote(&self) -> f64 {
         self.fixed_rate
@@ -195,13 +304,13 @@ pub struct BasisSwapInstrument {
     pub day_counter: DayCounter,
 }
 impl BasisSwapInstrument {
+    /// Projection-only simple quote. An expired reset has no forward rate.
     pub fn par_spread<T: Real>(&self, c: &impl YieldTermStructure<T>) -> T {
-        let t1 = curve_time(&self.day_counter, c.reference_date(), self.start);
-        let t2 = curve_time(&self.day_counter, c.reference_date(), self.end);
-        (c.discount_factor(t1) / c.discount_factor(t2) - T::one())
-            / self
-                .day_counter
-                .year_fraction(self.start, self.end, None, None)
+        let dc = &self.day_counter;
+        let Some((amount, tau)) = project_floating_coupon(c, self.start, self.end, dc, dc) else {
+            return T::from_f64(f64::NAN);
+        };
+        amount / tau
     }
 }
 impl<T: Real> CalibrationHelper<T> for BasisSwapInstrument {
@@ -284,18 +393,104 @@ impl std::fmt::Debug for RetainedRowJet2 {
 impl std::panic::RefUnwindSafe for RetainedRowJet2 {}
 impl std::panic::UnwindSafe for RetainedRowJet2 {}
 
-#[derive(Debug, Clone, PartialEq)]
-struct CalibratedSystemSnapshot {
+#[derive(Debug, Clone)]
+pub(crate) struct CalibratedSystemSnapshot {
     parameters: Vec<f64>,
     quotes: Vec<f64>,
-    curve_refs: Vec<Date>,
-    curve_times: Vec<Vec<f64>>,
-    curve_discounts: Vec<Vec<f64>>,
-    ois_pillars: usize,
-    j_theta: DMatrix<f64>,
-    j_q: DMatrix<f64>,
+    curves: Vec<DiscountCurve>,
+    pub(crate) sensitivity: IftSystemSensitivity,
 }
 
+pub(crate) fn same_jacobians(a: &IftSystemSensitivity, b: &IftSystemSensitivity) -> bool {
+    // Compare contiguous entries in full, including inactive quote columns.
+    let same = |x: &DMatrix<f64>, y: &DMatrix<f64>| {
+        x.shape() == y.shape()
+            && x.as_slice()
+                .iter()
+                .zip(y.as_slice())
+                .fold(true, |eq, (l, r)| eq & (l == r))
+    };
+    same(&a.j_theta, &b.j_theta) && same(&a.j_q, &b.j_q)
+}
+
+impl CalibratedSystemSnapshot {
+    pub(crate) fn new(
+        parameters: &[f64],
+        quotes: &[f64],
+        curves: &[DiscountCurve],
+        sensitivity: &IftSystemSensitivity,
+    ) -> Self {
+        Self {
+            parameters: parameters.to_vec(),
+            quotes: quotes.to_vec(),
+            curves: curves.to_vec(),
+            sensitivity: sensitivity.clone(),
+        }
+    }
+
+    pub(crate) fn matches(
+        &self,
+        parameters: &[f64],
+        quotes: &[f64],
+        curves: &[DiscountCurve],
+        sensitivity: &IftSystemSensitivity,
+    ) -> bool {
+        self.parameters == parameters
+            && self.quotes == quotes
+            && self.curves == curves
+            && same_jacobians(&self.sensitivity, sensitivity)
+    }
+}
+
+// Unchecked methods retain their original result dimensions on mutation.
+// A detached calibration has no current PV or quote sensitivities.
+pub(crate) struct SnapshotRisk<'a> {
+    pub(crate) sensitivity: &'a IftSystemSensitivity,
+    pub(crate) current: bool,
+}
+
+impl SnapshotRisk<'_> {
+    pub(crate) fn vjp(&self, g: &[f64]) -> Vec<f64> {
+        if self.current {
+            self.sensitivity.vjp(g)
+        } else {
+            vec![f64::NAN; self.sensitivity.j_q.ncols()]
+        }
+    }
+    pub(crate) fn jvp(&self, v: &[f64]) -> Vec<f64> {
+        if self.current {
+            self.sensitivity.jvp(v)
+        } else {
+            vec![f64::NAN; self.sensitivity.j_theta.nrows()]
+        }
+    }
+    pub(crate) fn jacobian(&self) -> DMatrix<f64> {
+        if self.current {
+            self.sensitivity.jacobian_dtheta_dq()
+        } else {
+            DMatrix::from_element(
+                self.sensitivity.j_theta.nrows(),
+                self.sensitivity.j_q.ncols(),
+                f64::NAN,
+            )
+        }
+    }
+    pub(crate) fn value(
+        &self,
+        parameters: &[f64],
+        pricer: impl FnOnce(&[TapeVar]) -> TapeVar,
+    ) -> (f64, Vec<f64>) {
+        if !self.current {
+            return (f64::NAN, self.vjp(&[]));
+        }
+        let (value, pillar) = TapeScope::value_and_gradient(parameters, pricer);
+        (value, self.vjp(&pillar))
+    }
+}
+
+/// Checked quote curvature requires an unchanged calibration. Infallible
+/// risk methods return NaNs after mutation until the snapshot is restored.
+/// Raw systems built by [Self::new] retain their matrix-based fallback.
 #[derive(Debug, Clone)]
 pub struct CalibratedCurveSystem {
     pub parameters: Vec<f64>,
@@ -307,7 +502,7 @@ pub struct CalibratedCurveSystem {
     pub instruments: Vec<RateInstrumentSpec>,
     pub ois_pillars: usize,
     row_jets: Vec<Option<RetainedRowJet2>>,
-    snapshot: Option<CalibratedSystemSnapshot>,
+    snapshot: Option<Arc<CalibratedSystemSnapshot>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -358,8 +553,69 @@ pub fn instrument_residual_with_pillars<T: Real>(
 ) -> T {
     instrument.residual(parameters, ois_pillars)
 }
+// The OIS rows and their retained jets are identical in single- and dual-curve systems.
+// Return the constant OIS jets for the forward rows.
+fn single_curve_rows(
+    curve: &DiscountCurve,
+    helpers: &[&dyn SingleCurveHelper],
+    quotes: &[f64],
+    jt: &mut DMatrix<f64>,
+    jq: &mut DMatrix<f64>,
+    row_jets: &mut Vec<Option<RetainedRowJet2>>,
+) -> DiscountCurve<Dual2<2>> {
+    let k = helpers.len();
+    let mut cd1 = curve.frozen::<Dual<1>>();
+    let mut cd2 = curve.frozen::<Dual2<2>>();
+    for (i, &helper) in helpers.iter().enumerate() {
+        let boxed = helper.boxed_jet2_evaluator();
+        let q_seed = Dual2::variable(quotes[i], 0);
+        let q_eval = helper
+            .residual_curve_jet2(&cd2, q_seed)
+            .or_else(|| boxed.as_ref().map(|f| f(&cd2, q_seed)));
+        if let Some(q_res) = q_eval {
+            jq[(i, i)] = q_res.d1[0];
+            let q_const = Dual2::from_value(quotes[i]);
+            let mut col = 0;
+            while col < k {
+                cd2.discounts[col].d1[0] = 1.0;
+                if col + 1 < k {
+                    cd2.discounts[col + 1].d1[1] = 1.0;
+                }
+                let res = helper
+                    .residual_curve_jet2(&cd2, q_const)
+                    .or_else(|| boxed.as_ref().map(|f| f(&cd2, q_const)))
+                    .unwrap_or_else(|| Dual2::from_value(f64::NAN));
+                jt[(i, col)] = res.d1[0];
+                if col + 1 < k {
+                    jt[(i, col + 1)] = res.d1[1];
+                }
+                cd2.discounts[col].d1[0] = 0.0;
+                if col + 1 < k {
+                    cd2.discounts[col + 1].d1[1] = 0.0;
+                }
+                col += 2;
+            }
+        } else {
+            jq[(i, i)] = -1.0;
+            for j in 0..k {
+                cd1.discounts[j].d[0] = 1.0;
+                jt[(i, j)] = helper.residual_curve_dual(&cd1).d[0];
+                cd1.discounts[j].d[0] = 0.0;
+            }
+        }
+        row_jets.push(boxed.map(RetainedRowJet2::Single));
+    }
+    cd2
+}
+
 impl CalibratedCurveSystem {
     pub fn from_single_curve_helpers(
+        reference_date: Date,
+        helpers: &[&dyn SingleCurveHelper],
+    ) -> Result<Self, BootstrapError> {
+        TapeScope::probe(|| Self::calibrate_single(reference_date, helpers))
+    }
+    fn calibrate_single(
         reference_date: Date,
         helpers: &[&dyn SingleCurveHelper],
     ) -> Result<Self, BootstrapError> {
@@ -371,56 +627,7 @@ impl CalibratedCurveSystem {
         let mut jq = DMatrix::zeros(k, k);
         let mut row_jets = Vec::with_capacity(k);
 
-        let mut cd1 = DiscountCurve::new(
-            reference_date,
-            curve.times.clone(),
-            theta.iter().copied().map(Dual::from_value).collect(),
-        );
-        let mut cd2 = DiscountCurve::new(
-            reference_date,
-            curve.times.clone(),
-            theta.iter().copied().map(Dual2::from_value).collect(),
-        );
-
-        for (i, &helper) in helpers.iter().enumerate() {
-            let boxed = helper.boxed_jet2_evaluator();
-            let q_seed = Dual2::variable(quotes[i], 0);
-            let q_eval = helper
-                .residual_curve_jet2(&cd2, q_seed)
-                .or_else(|| boxed.as_ref().map(|f| f(&cd2, q_seed)));
-            if let Some(q_res) = q_eval {
-                jq[(i, i)] = q_res.d1[0];
-                let q_const = Dual2::from_value(quotes[i]);
-                let mut col = 0;
-                while col < k {
-                    cd2.discounts[col].d1[0] = 1.0;
-                    if col + 1 < k {
-                        cd2.discounts[col + 1].d1[1] = 1.0;
-                    }
-                    let res = helper
-                        .residual_curve_jet2(&cd2, q_const)
-                        .or_else(|| boxed.as_ref().map(|f| f(&cd2, q_const)))
-                        .unwrap_or_else(|| Dual2::from_value(f64::NAN));
-                    jt[(i, col)] = res.d1[0];
-                    if col + 1 < k {
-                        jt[(i, col + 1)] = res.d1[1];
-                    }
-                    cd2.discounts[col].d1[0] = 0.0;
-                    if col + 1 < k {
-                        cd2.discounts[col + 1].d1[1] = 0.0;
-                    }
-                    col += 2;
-                }
-            } else {
-                jq[(i, i)] = -1.0;
-                for j in 0..k {
-                    cd1.discounts[j].d[0] = 1.0;
-                    jt[(i, j)] = helper.residual_curve_dual(&cd1).d[0];
-                    cd1.discounts[j].d[0] = 0.0;
-                }
-            }
-            row_jets.push(boxed.map(RetainedRowJet2::Single));
-        }
+        single_curve_rows(&curve, helpers, &quotes, &mut jt, &mut jq, &mut row_jets);
 
         let mut out = Self::new(theta, quotes, jt, jq, vec![curve]);
         let times = out.curves[0].times.clone();
@@ -445,59 +652,24 @@ impl CalibratedCurveSystem {
         ois_helpers: &[&dyn SingleCurveHelper],
         fwd_helpers: &[IrsSwapInstrument],
     ) -> Result<Self, BootstrapError> {
+        TapeScope::probe(|| Self::calibrate_pair(reference_date, ois_helpers, fwd_helpers))
+    }
+    fn calibrate_pair(
+        reference_date: Date,
+        ois_helpers: &[&dyn SingleCurveHelper],
+        fwd_helpers: &[IrsSwapInstrument],
+    ) -> Result<Self, BootstrapError> {
         let ois = bootstrap_piecewise_curve_helpers(reference_date, ois_helpers)?;
-        if fwd_helpers.is_empty() {
-            return Err(BootstrapError::InvalidInput);
-        }
-        let times: Vec<f64> = fwd_helpers
+        let times = fwd_helpers
             .iter()
-            .map(|h| {
-                h.day_counter
-                    .year_fraction(reference_date, h.end, None, None)
-            })
+            .map(|h| curve_time(&h.day_counter, reference_date, h.end))
             .collect();
-        if times.iter().any(|t| !t.is_finite() || *t <= 0.0)
-            || times.windows(2).any(|w| w[1] <= w[0])
-            || fwd_helpers.iter().any(|h| !h.fixed_rate.is_finite())
-        {
-            return Err(BootstrapError::InvalidInput);
-        }
-        let mut trial_curve =
-            DiscountCurve::try_new(reference_date, times, vec![1.0; fwd_helpers.len()])
-                .map_err(|_| BootstrapError::InvalidInput)?;
-        let mut solved_rows = Vec::with_capacity(fwd_helpers.len());
-        for k in 0..fwd_helpers.len() {
-            let h = &fwd_helpers[k];
-            let mut f = |d: f64| {
-                trial_curve.discounts[k] = d;
-                h.residual_with_discount(&trial_curve, &ois).val()
-            };
-            let d_k = pillar_root(&mut f, h.fixed_rate)?;
-            let scale_k = verify_pillar_root(&mut f, d_k)?;
-            trial_curve.discounts[k] = d_k;
-            let r_k = h.residual_with_discount(&trial_curve, &ois).val();
-            solved_rows.push((r_k, scale_k));
-        }
-        for i in 0..fwd_helpers.len().saturating_sub(1) {
-            let d_cal = trial_curve.discounts[i];
-            let h = &fwd_helpers[i];
-            let r_final = h.residual_with_discount(&trial_curve, &ois).val();
-            if !r_final.is_finite()
-                || (r_final - solved_rows[i].0).abs() > 64.0 * f64::EPSILON * solved_rows[i].1
-            {
-                return Err(BootstrapError::Solver(
-                    "no identifiable positive discount factor".into(),
-                ));
-            }
-            let mut f = |d: f64| {
-                trial_curve.discounts[i] = d;
-                h.residual_with_discount(&trial_curve, &ois).val()
-            };
-            let check = verify_pillar_root(&mut f, d_cal);
-            trial_curve.discounts[i] = d_cal;
-            check?;
-        }
-        let fwd = trial_curve;
+        let fwd = bootstrap_discount_pillars(
+            reference_date,
+            times,
+            |i| fwd_helpers[i].fixed_rate,
+            |i, projection| fwd_helpers[i].residual_with_discount(projection, &ois),
+        )?;
         let mut params = ois.discounts.clone();
         params.extend_from_slice(&fwd.discounts);
         let ko = ois.discounts.len();
@@ -512,24 +684,8 @@ impl CalibratedCurveSystem {
         let mut jq = DMatrix::zeros(k, k);
         let mut row_jets = Vec::with_capacity(k);
 
-        let mut oc1 = DiscountCurve::new(
-            reference_date,
-            ois.times.clone(),
-            ois.discounts
-                .iter()
-                .copied()
-                .map(Dual::from_value)
-                .collect(),
-        );
-        let mut oc2 = DiscountCurve::new(
-            reference_date,
-            ois.times.clone(),
-            ois.discounts
-                .iter()
-                .copied()
-                .map(Dual2::from_value)
-                .collect(),
-        );
+        let mut oc2 =
+            single_curve_rows(&ois, ois_helpers, &quotes, &mut jt, &mut jq, &mut row_jets);
         let mut fc2 = DiscountCurve::new(
             reference_date,
             fwd.times.clone(),
@@ -539,46 +695,6 @@ impl CalibratedCurveSystem {
                 .map(Dual2::from_value)
                 .collect(),
         );
-
-        for (i, &helper) in ois_helpers.iter().enumerate() {
-            let boxed = helper.boxed_jet2_evaluator();
-            let q_seed = Dual2::variable(quotes[i], 0);
-            let q_eval = helper
-                .residual_curve_jet2(&oc2, q_seed)
-                .or_else(|| boxed.as_ref().map(|f| f(&oc2, q_seed)));
-            if let Some(q_res) = q_eval {
-                jq[(i, i)] = q_res.d1[0];
-                let q_const = Dual2::from_value(quotes[i]);
-                let mut col = 0;
-                while col < ko {
-                    oc2.discounts[col].d1[0] = 1.0;
-                    if col + 1 < ko {
-                        oc2.discounts[col + 1].d1[1] = 1.0;
-                    }
-                    let res = helper
-                        .residual_curve_jet2(&oc2, q_const)
-                        .or_else(|| boxed.as_ref().map(|f| f(&oc2, q_const)))
-                        .unwrap_or_else(|| Dual2::from_value(f64::NAN));
-                    jt[(i, col)] = res.d1[0];
-                    if col + 1 < ko {
-                        jt[(i, col + 1)] = res.d1[1];
-                    }
-                    oc2.discounts[col].d1[0] = 0.0;
-                    if col + 1 < ko {
-                        oc2.discounts[col + 1].d1[1] = 0.0;
-                    }
-                    col += 2;
-                }
-            } else {
-                jq[(i, i)] = -1.0;
-                for j in 0..ko {
-                    oc1.discounts[j].d[0] = 1.0;
-                    jt[(i, j)] = helper.residual_curve_dual(&oc1).d[0];
-                    oc1.discounts[j].d[0] = 0.0;
-                }
-            }
-            row_jets.push(boxed.map(RetainedRowJet2::Single));
-        }
 
         let seed_multi = |oc: &mut DiscountCurve<Dual2<2>>,
                           fc: &mut DiscountCurve<Dual2<2>>,
@@ -700,23 +816,31 @@ pub(crate) trait CurveJets {
     fn residual(&self, row: usize, quote: Dual2<2>) -> Result<Dual2<2>, BootstrapError>;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CurveLayout {
+#[derive(Clone, Copy)]
+pub(crate) enum CurveLayout<'a> {
     OisForward,
     Global,
+    Spread(&'a [f64]),
 }
 
-/// One row-equilibrated factorization for the primal and adjoint IFT solves.
+impl CurveLayout<'_> {
+    fn log_df_column(self, partial: f64, parameters: &[f64], j: usize) -> f64 {
+        match self {
+            Self::OisForward | Self::Global => partial * parameters[j],
+            Self::Spread(times) => partial / times[j].max(1e-4),
+        }
+    }
+}
+
+/// Equilibrate for rank checks only. The original matrix retains tiny
+/// couplings which can be material after multiplying by the holding.
 pub(crate) struct EquilibratedIft<'a> {
-    layout: CurveLayout,
+    layout: CurveLayout<'a>,
     parameters: &'a [f64],
     quotes: &'a [f64],
     sensitivity: &'a IftSystemSensitivity,
     dimless_scales: Vec<f64>,
     row_scales: Vec<f64>,
-    b_hat: DMatrix<f64>,
-    lu: nalgebra::LU<f64, nalgebra::Dyn, nalgebra::Dyn>,
-    lu_t: nalgebra::LU<f64, nalgebra::Dyn, nalgebra::Dyn>,
 }
 
 impl<'a> EquilibratedIft<'a> {
@@ -745,12 +869,19 @@ impl<'a> EquilibratedIft<'a> {
         parameters: &'a [f64],
         quotes: &'a [f64],
         sensitivity: &'a IftSystemSensitivity,
-        layout: CurveLayout,
+        layout: CurveLayout<'a>,
     ) -> Result<Self, BootstrapError> {
         let n = parameters.len();
-        let m = quotes.len();
         let a = &sensitivity.j_theta;
         let b = &sensitivity.j_q;
+        // Only native rows with one private quote use diagonal contractions.
+        // Raw systems with coupled quote blocks retain their full matrix.
+        if b.column_iter()
+            .enumerate()
+            .any(|(i, col)| col.iter().enumerate().any(|(j, &v)| i != j && v != 0.))
+        {
+            return Err(BootstrapError::InvalidInput);
+        }
         let mut row_scales = Vec::with_capacity(n);
         let mut dimless_scales = Vec::with_capacity(n);
         for i in 0..n {
@@ -764,7 +895,7 @@ impl<'a> EquilibratedIft<'a> {
                     ));
                 }
                 r_max = r_max.max(a_ij.abs());
-                let d_ij = (a_ij * parameters[j]).abs();
+                let d_ij = layout.log_df_column(a_ij, parameters, j).abs();
                 if !d_ij.is_finite() {
                     return Err(BootstrapError::Solver(
                         "non-finite calibration Jacobian".into(),
@@ -772,16 +903,9 @@ impl<'a> EquilibratedIft<'a> {
                 }
                 r_dimless = r_dimless.max(d_ij);
             }
-            let mut b_max = 0.0_f64;
-            for l in 0..m {
-                let b_il = match layout {
-                    CurveLayout::OisForward => b[(i, l)],
-                    CurveLayout::Global => b[(i, l)] * quotes[l].abs().max(1.0),
-                };
-                if !b_il.is_finite() {
-                    return Err(BootstrapError::Solver("non-finite quote Jacobian".into()));
-                }
-                b_max = b_max.max(b_il.abs());
+            let b_max = b[(i, i)].abs();
+            if !b_max.is_finite() {
+                return Err(BootstrapError::Solver("non-finite quote Jacobian".into()));
             }
             if r_max == 0.0 || !r_max.is_finite() || r_dimless == 0.0 || !r_dimless.is_finite() {
                 return Err(BootstrapError::Solver(
@@ -792,7 +916,8 @@ impl<'a> EquilibratedIft<'a> {
                 CurveLayout::OisForward => {
                     r_max.max(r_dimless) <= 1e-18 * b_max * quotes[i].abs().max(1.0)
                 }
-                CurveLayout::Global => r_dimless <= 1e-18 * b_max,
+                CurveLayout::Global => r_dimless <= 1e-18 * b_max * quotes[i].abs().max(1.0),
+                CurveLayout::Spread(_) => false,
             };
             if b_max > 0.0 && near_singular {
                 return Err(BootstrapError::Solver(
@@ -803,17 +928,11 @@ impl<'a> EquilibratedIft<'a> {
             dimless_scales.push(r_dimless);
         }
 
-        let a_hat = DMatrix::from_fn(n, n, |i, j| a[(i, j)] / row_scales[i]);
-        let b_hat = DMatrix::from_fn(n, m, |i, l| b[(i, l)] / row_scales[i]);
-        if a_hat.iter().any(|v| !v.is_finite()) || b_hat.iter().any(|v| !v.is_finite()) {
-            return Err(BootstrapError::Solver(
-                "non-finite equilibrated calibration Jacobian".into(),
-            ));
-        }
-
         // Physical log-DF Jacobian F_{ln theta} row-equilibrated without per-column rescaling,
         // so unidentifiable / cubic-inflection columns cannot be normalized back to O(1).
-        let m_hat = DMatrix::from_fn(n, n, |i, j| (a[(i, j)] * parameters[j]) / dimless_scales[i]);
+        let m_hat = DMatrix::from_fn(n, n, |i, j| {
+            layout.log_df_column(a[(i, j)], parameters, j) / dimless_scales[i]
+        });
         if m_hat.iter().any(|v| !v.is_finite()) {
             return Err(BootstrapError::Solver(
                 "non-finite equilibrated calibration Jacobian".into(),
@@ -828,13 +947,6 @@ impl<'a> EquilibratedIft<'a> {
             ));
         }
 
-        let lu = a_hat.clone().lu();
-        let lu_t = a_hat.transpose().lu();
-        if !lu.is_invertible() || !lu_t.is_invertible() {
-            return Err(BootstrapError::Solver(
-                "singular calibration Jacobian".into(),
-            ));
-        }
         Ok(Self {
             layout,
             parameters,
@@ -842,18 +954,11 @@ impl<'a> EquilibratedIft<'a> {
             sensitivity,
             dimless_scales,
             row_scales,
-            b_hat,
-            lu,
-            lu_t,
         })
     }
 
     pub(crate) fn solve_jacobian(&self) -> Result<DMatrix<f64>, BootstrapError> {
-        let rhs = -&self.b_hat;
-        let x = self
-            .lu
-            .solve(&rhs)
-            .ok_or_else(|| BootstrapError::Solver("singular calibration Jacobian".into()))?;
+        let x = self.sensitivity.jacobian_dtheta_dq();
         if x.iter().any(|v| !v.is_finite()) {
             return Err(BootstrapError::Solver(
                 "non-finite tangent calibration sensitivity".into(),
@@ -862,12 +967,8 @@ impl<'a> EquilibratedIft<'a> {
         Ok(x)
     }
 
-    fn solve_tangent(&self, dir: &[f64]) -> Result<DVector<f64>, BootstrapError> {
-        let rhs = -&self.b_hat * DVector::from_column_slice(dir);
-        let x = self
-            .lu
-            .solve(&rhs)
-            .ok_or_else(|| BootstrapError::Solver("singular calibration Jacobian".into()))?;
+    fn solve_tangent(&self, dir: &[f64]) -> Result<Vec<f64>, BootstrapError> {
+        let x = self.sensitivity.jvp(dir);
         if x.iter().any(|v| !v.is_finite()) {
             return Err(BootstrapError::Solver(
                 "non-finite tangent calibration sensitivity".into(),
@@ -876,15 +977,14 @@ impl<'a> EquilibratedIft<'a> {
         Ok(x)
     }
 
-    pub(crate) fn solve_scaled_adjoint(
-        &self,
-        g_theta: &[f64],
-    ) -> Result<DVector<f64>, BootstrapError> {
-        let rhs = DVector::from_column_slice(g_theta);
-        let hat_lambda = self
-            .lu_t
-            .solve(&rhs)
-            .ok_or_else(|| BootstrapError::Solver("singular calibration Jacobian".into()))?;
+    fn solve_scaled_adjoint(&self, g_theta: &[f64]) -> Result<Vec<f64>, BootstrapError> {
+        // For each native row obtain scale_i * (A^-T g)_i in one solve.
+        // Pre-dividing coefficients of A by the row scale may round them away.
+        let mut adjoint = self.sensitivity.clone();
+        for (i, &scale) in self.row_scales.iter().enumerate() {
+            adjoint.j_q[(i, i)] = -scale;
+        }
+        let hat_lambda = adjoint.vjp(g_theta);
         if hat_lambda.iter().any(|v| !v.is_finite()) {
             return Err(BootstrapError::Solver(
                 "non-finite adjoint calibration sensitivity".into(),
@@ -893,19 +993,28 @@ impl<'a> EquilibratedIft<'a> {
         Ok(hat_lambda)
     }
 
-    pub(crate) fn quote_gradient(
-        &self,
-        hat_lambda: &DVector<f64>,
-        direct: &[f64],
-    ) -> Result<Vec<f64>, BootstrapError> {
-        let mut dv = -&self.b_hat.transpose() * hat_lambda;
-        for (x, &g) in dv.iter_mut().zip(direct) {
-            *x += g;
+    fn quote_gradient(&self, gradient: &[f64], direct: &[f64]) -> Result<Vec<f64>, BootstrapError> {
+        let mut dv = self.sensitivity.vjp(gradient);
+        for (v, &g) in dv.iter_mut().zip(direct) {
+            *v += g;
         }
         if dv.iter().any(|x| !x.is_finite()) {
             return Err(BootstrapError::Solver("non-finite quote DV01".into()));
         }
-        Ok(dv.data.into())
+        Ok(dv)
+    }
+
+    pub(crate) fn value_and_par_dv01(
+        &self,
+        pricer: impl FnOnce(&[TapeVar]) -> TapeVar,
+    ) -> Result<(f64, Vec<f64>), BootstrapError> {
+        let (value, g_theta) = TapeScope::value_and_gradient(self.parameters, pricer);
+        if !value.is_finite() || g_theta.iter().any(|x| !x.is_finite()) {
+            return Err(BootstrapError::Solver(
+                "non-finite holding value or pillar gradient".into(),
+            ));
+        }
+        Ok((value, self.quote_gradient(&g_theta, &[])?))
     }
 
     fn contract_pair(
@@ -918,7 +1027,7 @@ impl<'a> EquilibratedIft<'a> {
     ) -> Result<f64, BootstrapError> {
         curves.seed(x_u, x_v);
         let row_scales = &self.row_scales;
-        let mut sum = 0.0_f64;
+        let mut sum = OrderedSum::default();
         for r in 0..self.parameters.len() {
             if !verify_all_rows && hat_lambda[r] == 0.0 {
                 continue;
@@ -937,7 +1046,7 @@ impl<'a> EquilibratedIft<'a> {
             if verify_all_rows {
                 let n = self.parameters.len();
                 let root_tol = match self.layout {
-                    CurveLayout::OisForward => {
+                    CurveLayout::OisForward | CurveLayout::Spread(_) => {
                         1e-7 * row_scales[r]
                             * (1.0 + self.parameters[r].abs() + self.quotes[r].abs())
                     }
@@ -967,16 +1076,11 @@ impl<'a> EquilibratedIft<'a> {
                     ));
                 }
             }
-            if hat_lambda[r] != 0.0 {
-                let term = hat_lambda[r] * (res.d2[0][1] / row_scales[r]);
-                if !term.is_finite() {
-                    return Err(BootstrapError::Solver(
-                        "non-finite calibration curvature contraction".into(),
-                    ));
-                }
-                sum += term;
+            if hat_lambda[r] != 0.0 && res.d2[0][1] != 0. {
+                sum.add(mul_ratio(hat_lambda[r], res.d2[0][1], row_scales[r]));
             }
         }
+        let sum = sum.value();
         if !sum.is_finite() {
             return Err(BootstrapError::Solver(
                 "non-finite calibration curvature contraction".into(),
@@ -1005,7 +1109,7 @@ impl<'a> EquilibratedIft<'a> {
         let (g_theta, g_q) = holding.gradient.split_at(self.parameters.len());
         let x_mat = self.solve_jacobian()?;
         let hat_lambda = self.solve_scaled_adjoint(g_theta)?;
-        let dv01 = self.quote_gradient(&hat_lambda, g_q)?;
+        let dv01 = self.quote_gradient(g_theta, g_q)?;
         let mut gamma = x_mat.transpose() * &holding.pillars * &x_mat;
         if let Some((htq, hqq)) = &holding.direct {
             let cross = x_mat.transpose() * htq;
@@ -1013,35 +1117,38 @@ impl<'a> EquilibratedIft<'a> {
             gamma += hqq;
         }
 
-        let mut curves = make_curves()?;
         let m = self.quotes.len();
-        let mut u = vec![0.0_f64; m];
-        let mut v = vec![0.0_f64; m];
-        for a in 0..m {
-            u[a] = 1.0;
-            let x_a = x_mat.column(a);
-            for b in a..m {
-                v[b] = 1.0;
-                let corr = self.contract_pair(
-                    &mut curves,
-                    (x_a.as_slice(), &u),
-                    (x_mat.column(b).as_slice(), &v),
-                    hat_lambda.as_slice(),
-                    a == b,
-                )?;
-                gamma[(a, b)] -= corr;
-                if a != b {
-                    gamma[(b, a)] -= corr;
+        TapeScope::probe(|| -> Result<(), BootstrapError> {
+            let mut curves = make_curves()?;
+            let mut u = vec![0.0_f64; m];
+            let mut v = vec![0.0_f64; m];
+            for a in 0..m {
+                u[a] = 1.0;
+                let x_a = x_mat.column(a);
+                for b in a..m {
+                    v[b] = 1.0;
+                    let corr = self.contract_pair(
+                        &mut curves,
+                        (x_a.as_slice(), &u),
+                        (x_mat.column(b).as_slice(), &v),
+                        hat_lambda.as_slice(),
+                        a == b,
+                    )?;
+                    gamma[(a, b)] -= corr;
+                    if a != b {
+                        gamma[(b, a)] -= corr;
+                    }
+                    v[b] = 0.0;
                 }
-                v[b] = 0.0;
+                u[a] = 0.0;
             }
-            u[a] = 0.0;
-        }
 
-        if self.layout == CurveLayout::Global {
+            Ok(())
+        })?;
+        if matches!(self.layout, CurveLayout::Global) {
             for a in 0..m {
                 for b in (a + 1)..m {
-                    let sym = 0.5 * (gamma[(a, b)] + gamma[(b, a)]);
+                    let sym = gamma[(a, b)].midpoint(gamma[(b, a)]);
                     gamma[(a, b)] = sym;
                     gamma[(b, a)] = sym;
                 }
@@ -1112,13 +1219,15 @@ impl<'a> EquilibratedIft<'a> {
         }
 
         let hat_lambda = self.solve_scaled_adjoint(&g_theta)?;
-        let corr = self.contract_pair(
-            &mut make_curves()?,
-            (x_u.as_slice(), dir_u),
-            (x_v.as_slice(), dir_v),
-            hat_lambda.as_slice(),
-            true,
-        )?;
+        let corr = TapeScope::probe(|| {
+            self.contract_pair(
+                &mut make_curves()?,
+                (x_u.as_slice(), dir_u),
+                (x_v.as_slice(), dir_v),
+                hat_lambda.as_slice(),
+                true,
+            )
+        })?;
         let total = h2[0][1] - corr;
         if !total.is_finite() {
             return Err(BootstrapError::Solver(
@@ -1225,33 +1334,31 @@ impl CalibratedCurveSystem {
     }
 
     fn capture_snapshot(&mut self) {
-        self.snapshot = Some(CalibratedSystemSnapshot {
-            parameters: self.parameters.clone(),
-            quotes: self.quotes.clone(),
-            curve_refs: self.curves.iter().map(|c| c.reference_date).collect(),
-            curve_times: self.curves.iter().map(|c| c.times.clone()).collect(),
-            curve_discounts: self.curves.iter().map(|c| c.discounts.clone()).collect(),
-            ois_pillars: self.ois_pillars,
-            j_theta: self.sensitivity.j_theta.clone(),
-            j_q: self.sensitivity.j_q.clone(),
-        });
+        self.snapshot = Some(Arc::new(CalibratedSystemSnapshot::new(
+            &self.parameters,
+            &self.quotes,
+            &self.curves,
+            &self.sensitivity,
+        )));
     }
 
-    fn matches_snapshot(&self) -> bool {
-        let Some(snap) = &self.snapshot else {
-            return false;
-        };
-        self.parameters == snap.parameters
-            && self.quotes == snap.quotes
-            && self.ois_pillars == snap.ois_pillars
-            && self.sensitivity.j_theta == snap.j_theta
-            && self.sensitivity.j_q == snap.j_q
-            && self.curves.len() == snap.curve_refs.len()
-            && self.curves.iter().enumerate().all(|(idx, c)| {
-                c.reference_date == snap.curve_refs[idx]
-                    && c.times == snap.curve_times[idx]
-                    && c.discounts == snap.curve_discounts[idx]
-            })
+    fn risk(&self) -> SnapshotRisk<'_> {
+        match &self.snapshot {
+            None => SnapshotRisk {
+                sensitivity: &self.sensitivity,
+                current: true,
+            },
+            Some(snap) => SnapshotRisk {
+                sensitivity: &snap.sensitivity,
+                current: self.ois_pillars == snap.curves[0].times.len()
+                    && snap.matches(
+                        &self.parameters,
+                        &self.quotes,
+                        &self.curves,
+                        &self.sensitivity,
+                    ),
+            },
+        }
     }
 
     fn has_complete_row_jets(&self) -> bool {
@@ -1268,7 +1375,8 @@ impl CalibratedCurveSystem {
                 "incomplete exact second-order calibration evaluators".into(),
             ));
         }
-        if !self.matches_snapshot() {
+        let risk = self.risk();
+        if !risk.current {
             return Err(BootstrapError::Solver(
                 "stale or mutated calibrated curve snapshot".into(),
             ));
@@ -1276,7 +1384,7 @@ impl CalibratedCurveSystem {
         EquilibratedIft::factor(
             &self.parameters,
             &self.quotes,
-            &self.sensitivity,
+            risk.sensitivity,
             CurveLayout::OisForward,
         )
     }
@@ -1320,22 +1428,25 @@ impl CalibratedCurveSystem {
     }
 
     pub fn vjp(&self, p: &[f64]) -> Vec<f64> {
-        self.sensitivity.vjp(p)
+        self.risk().vjp(p)
     }
     pub fn jvp(&self, q: &[f64]) -> Vec<f64> {
-        self.sensitivity.jvp(q)
+        self.risk().jvp(q)
     }
     pub fn value_and_par_dv01<F>(&self, pricer: F) -> (f64, Vec<f64>)
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let (value, pillar) = TapeScope::value_and_gradient(&self.parameters, pricer);
-        (value, self.sensitivity.vjp(&pillar))
+        self.risk().value(&self.parameters, pricer)
     }
     pub fn value_par_dv01_and_gamma<F>(&self, pricer: F) -> (f64, Vec<f64>, DMatrix<f64>)
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
+        let risk = self.risk();
+        if !risk.current {
+            return (f64::NAN, risk.vjp(&[]), risk.jacobian());
+        }
         let holding = HoldingHessian::record(&self.parameters, &[], |vars, _| pricer(vars));
         if self.has_complete_row_jets()
             && let Ok(ift) = self.checked_ift()
@@ -1350,11 +1461,11 @@ impl CalibratedCurveSystem {
             ..
         } = holding;
         let k = g.len();
-        let j = self.sensitivity.jacobian_dtheta_dq();
+        let j = risk.jacobian();
         let lambda = if self.instruments.len() == k {
             let g_vec = DVector::from_vec(g.clone());
             Some(
-                self.sensitivity
+                risk.sensitivity
                     .lu_t
                     .solve(&g_vec)
                     .or_else(|| {
@@ -1404,49 +1515,63 @@ impl CalibratedCurveSystem {
             }
         }
         let gamma = j.transpose() * h_eff * j;
-        let dv = self.sensitivity.vjp(&g);
+        let dv = risk.vjp(&g);
         (value, dv, gamma)
     }
 }
-pub trait SingleCurveHelper: Send + Sync + Any {
-    fn as_any(&self) -> &dyn Any;
-    fn pillar_time(&self, reference_date: Date) -> f64;
-    fn quote_value(&self) -> f64;
-    fn residual_curve(&self, curve: &DiscountCurve<f64>) -> f64;
-    fn residual_curve_dual(&self, curve: &DiscountCurve<Dual<1>>) -> Dual<1> {
-        let Ok(mut primal) = DiscountCurve::try_new(
-            curve.reference_date,
-            curve.times.clone(),
-            curve.discounts.iter().map(|x| x.val).collect(),
+
+// Compatibility path for helpers without AD. Perturb one strictly positive
+// discount at a time and accumulate tangents in the supplied curve/node order.
+pub(crate) fn directional_residual(
+    curves: &[DiscountCurve<Dual<1>>],
+    evaluate: impl Fn(&[DiscountCurve]) -> f64,
+) -> Dual<1> {
+    let mut primal = Vec::with_capacity(curves.len());
+    for c in curves {
+        let Ok(curve) = DiscountCurve::try_new(
+            c.reference_date,
+            c.times.clone(),
+            c.discounts.iter().map(|x| x.val).collect(),
         ) else {
             return Dual {
                 val: f64::NAN,
                 d: [f64::NAN],
             };
         };
-        let value = self.residual_curve(&primal);
-        let mut tangent = 0.0;
+        primal.push(curve);
+    }
+    let val = evaluate(&primal);
+    let mut tangent = 0.;
+    for (k, curve) in curves.iter().enumerate() {
         for (i, node) in curve
             .discounts
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.d[0] != 0.0)
+            .filter(|(_, n)| n.d[0] != 0.)
         {
-            // Relative two-sided perturbations stay in the positive-DF domain.
             let x = node.val;
             let lo = (x * (1.0 - 1e-6)).min(x.next_down()).max(f64::from_bits(1));
             let hi = (x * (1.0 + 1e-6)).max(x.next_up()).min(f64::MAX);
-            primal.discounts[i] = lo;
-            let minus = self.residual_curve(&primal);
-            primal.discounts[i] = hi;
-            let plus = self.residual_curve(&primal);
-            primal.discounts[i] = x;
+            primal[k].discounts[i] = lo;
+            let minus = evaluate(&primal);
+            primal[k].discounts[i] = hi;
+            let plus = evaluate(&primal);
+            primal[k].discounts[i] = x;
             tangent += node.d[0] * ((plus - minus) / (hi - lo));
         }
-        Dual {
-            val: value,
-            d: [tangent],
-        }
+    }
+    Dual { val, d: [tangent] }
+}
+
+pub trait SingleCurveHelper: Send + Sync + Any {
+    fn as_any(&self) -> &dyn Any;
+    fn pillar_time(&self, reference_date: Date) -> f64;
+    fn quote_value(&self) -> f64;
+    fn residual_curve(&self, curve: &DiscountCurve<f64>) -> f64;
+    fn residual_curve_dual(&self, curve: &DiscountCurve<Dual<1>>) -> Dual<1> {
+        directional_residual(std::slice::from_ref(curve), |cs| {
+            self.residual_curve(&cs[0])
+        })
     }
     fn residual_curve_jet2(
         &self,
@@ -1495,62 +1620,87 @@ fn single_curve_helper_kind(h: &dyn SingleCurveHelper) -> Option<RateInstrumentK
     }
 }
 
+// Keep the concrete, erased and retained calibration equations identical.
+// Workspace helpers use fair minus quoted unless they supply a different
+// residual (e.g. futures quoted in price points but solved in rates).
+#[doc(hidden)]
+#[macro_export]
 macro_rules! impl_single_curve_helper {
-    ($ty:ty, $date_field:ident, $quote_field:ident, |$s:ident, $c:ident, $q:ident| $res:expr) => {
-        impl SingleCurveHelper for $ty {
-            fn as_any(&self) -> &dyn Any {
+    ($ty:ty, |$this:ident| ($clock:expr, $date:expr, $market:expr) $(,)?) => {
+        $crate::impl_single_curve_helper!($ty, |$this| ($clock, $date, $market), |h, c, q| {
+            use ::ql_ad::Real as _;
+            h.implied_quote(c)
+                .ok()
+                .map(|fair| fair - q)
+                .filter(|value| value.all_lanes_finite())
+                .unwrap_or_else(|| ::ql_ad::Real::from_f64(f64::NAN))
+        });
+    };
+    ($ty:ty, |$this:ident| ($clock:expr, $date:expr, $market:expr),
+     |$s:ident, $c:ident, $q:ident| $res:expr $(,)?) => {
+        impl $crate::SingleCurveHelper for $ty {
+            fn as_any(&self) -> &dyn ::std::any::Any {
                 self
             }
-            fn pillar_time(&self, reference_date: Date) -> f64 {
-                self.day_counter
-                    .year_fraction(reference_date, self.$date_field, None, None)
+            fn pillar_time(&self, reference_date: ::ql_time::Date) -> f64 {
+                let $this = self;
+                $crate::curve_time($clock, reference_date, $date)
             }
             fn quote_value(&self) -> f64 {
-                self.$quote_field
+                let $this = self;
+                $market
             }
-            fn residual_curve(&self, c: &DiscountCurve<f64>) -> f64 {
-                let ($s, $c, $q) = (self, c, self.$quote_field);
-                ($res).val()
+            fn residual_curve(&self, curve: &$crate::DiscountCurve<f64>) -> f64 {
+                let ($s, $c, $q) = (self, curve, $crate::SingleCurveHelper::quote_value(self));
+                $res
             }
-            fn residual_curve_dual(&self, c: &DiscountCurve<Dual<1>>) -> Dual<1> {
-                let ($s, $c, $q) = (self, c, Dual::from_value(self.$quote_field));
+            fn residual_curve_dual(
+                &self,
+                curve: &$crate::DiscountCurve<::ql_ad::Dual<1>>,
+            ) -> ::ql_ad::Dual<1> {
+                let quote = ::ql_ad::Dual::from_value($crate::SingleCurveHelper::quote_value(self));
+                let ($s, $c, $q) = (self, curve, quote);
                 $res
             }
             fn residual_curve_jet2(
                 &self,
-                c: &DiscountCurve<Dual2<2>>,
-                quote: Dual2<2>,
-            ) -> Option<Dual2<2>> {
-                let ($s, $c, $q) = (self, c, quote);
+                curve: &$crate::DiscountCurve<::ql_ad::Dual2<2>>,
+                quote: ::ql_ad::Dual2<2>,
+            ) -> Option<::ql_ad::Dual2<2>> {
+                let ($s, $c, $q) = (self, curve, quote);
                 Some($res)
             }
-            fn boxed_jet2_evaluator(&self) -> Option<SingleCurveJet2Evaluator> {
+            fn boxed_jet2_evaluator(&self) -> Option<$crate::SingleCurveJet2Evaluator> {
                 let this = self.clone();
-                Some(Arc::new(move |c, quote| {
-                    let ($s, $c, $q) = (&this, c, quote);
+                Some(::std::sync::Arc::new(move |curve, quote| {
+                    let ($s, $c, $q) = (&this, curve, quote);
                     $res
                 }))
             }
-            fn residual_yts(&self, c: &dyn YieldTermStructure<f64>) -> Option<f64> {
-                let ($s, $c, $q) = (self, &c, self.$quote_field);
-                Some(($res).val())
+            fn residual_yts(&self, curve: &dyn $crate::YieldTermStructure<f64>) -> Option<f64> {
+                let ($s, $c, $q) = (self, &curve, $crate::SingleCurveHelper::quote_value(self));
+                Some($res)
             }
-            fn residual_yts_dual(&self, c: &dyn YieldTermStructure<Dual<1>>) -> Option<Dual<1>> {
-                let ($s, $c, $q) = (self, &c, Dual::from_value(self.$quote_field));
+            fn residual_yts_dual(
+                &self,
+                curve: &dyn $crate::YieldTermStructure<::ql_ad::Dual<1>>,
+            ) -> Option<::ql_ad::Dual<1>> {
+                let quote = ::ql_ad::Dual::from_value($crate::SingleCurveHelper::quote_value(self));
+                let ($s, $c, $q) = (self, &curve, quote);
                 Some($res)
             }
             fn residual_yts_jet2(
                 &self,
-                c: &dyn YieldTermStructure<Dual2<2>>,
-                quote: Dual2<2>,
-            ) -> Option<Dual2<2>> {
-                let ($s, $c, $q) = (self, &c, quote);
+                curve: &dyn $crate::YieldTermStructure<::ql_ad::Dual2<2>>,
+                quote: ::ql_ad::Dual2<2>,
+            ) -> Option<::ql_ad::Dual2<2>> {
+                let ($s, $c, $q) = (self, &curve, quote);
                 Some($res)
             }
-            fn boxed_yts_jet2_evaluator(&self) -> Option<SingleCurveYtsJet2Evaluator> {
+            fn boxed_yts_jet2_evaluator(&self) -> Option<$crate::SingleCurveYtsJet2Evaluator> {
                 let this = self.clone();
-                Some(Arc::new(move |c, quote| {
-                    let ($s, $c, $q) = (&this, &c, quote);
+                Some(::std::sync::Arc::new(move |curve, quote| {
+                    let ($s, $c, $q) = (&this, &curve, quote);
                     $res
                 }))
             }
@@ -1558,16 +1708,30 @@ macro_rules! impl_single_curve_helper {
     };
 }
 
-impl_single_curve_helper!(DepositInstrument, end, quote, |s, c, q| s.par_rate(c) - q);
-impl_single_curve_helper!(FraInstrument, fixing_end, quote, |s, c, q| s.par_rate(c)
-    - q);
-impl_single_curve_helper!(BasisSwapInstrument, end, spread, |s, c, q| s.par_spread(c)
-    - q);
-impl_single_curve_helper!(OisSwapInstrument, end, fixed_rate, |s, c, q| s.par_rate(c)
-    - q);
+impl_single_curve_helper!(
+    DepositInstrument,
+    |h| (&h.day_counter, h.end, h.quote),
+    |s, c, q| s.par_rate(c) - q
+);
+impl_single_curve_helper!(
+    FraInstrument,
+    |h| (&h.day_counter, h.fixing_end, h.quote),
+    |s, c, q| s.par_rate(c) - q
+);
+impl_single_curve_helper!(
+    BasisSwapInstrument,
+    |h| (&h.day_counter, h.end, h.spread),
+    |s, c, q| s.par_spread(c) - q
+);
+impl_single_curve_helper!(
+    OisSwapInstrument,
+    |h| (&h.day_counter, h.end, h.fixed_rate),
+    |s, c, q| s.par_rate(c) - q
+);
+
 // Locate a sign-changing crossing on the positive-DF domain. An exactly zero
 // residual is not sufficient when the helper is independent of this pillar.
-fn pillar_root(mut f: impl FnMut(f64) -> f64, quote: f64) -> Result<f64, BootstrapError> {
+fn pillar_root(mut f: impl FnMut(f64) -> f64) -> Result<f64, BootstrapError> {
     let failure = || BootstrapError::Solver("no identifiable positive discount factor".into());
     let min = f64::from_bits(1).ln();
     let max = f64::MAX.ln();
@@ -1646,19 +1810,53 @@ fn pillar_root(mut f: impl FnMut(f64) -> f64, quote: f64) -> Result<f64, Bootstr
         }
     }
     let (a, b) = (signs[0].unwrap(), signs[1].unwrap());
-    let root_log = if let Some(x) = exact.filter(|&x| a.min(b) <= x && x <= a.max(b)) {
-        x
-    } else {
-        ql_math::brent_solve(|x| f(df(x)), a.min(b), a.max(b), 2e-15, 256)
-            .map_err(|e| BootstrapError::Solver(e.to_string()))?
-    };
-    let root = df(root_log);
-    let _ = quote;
-    verify_pillar_root(&mut f, root)?;
-    Ok(root)
+    if let Some(x) = exact.filter(|&x| a.min(b) <= x && x <= a.max(b)) {
+        return Ok(df(x));
+    }
+
+    // The log bracket covers the positive domain, but adjacent logarithms
+    // can be hundreds of discount ticks apart. Keep the final crossing and
+    // finish in the units that the calibrated curve actually stores.
+    let mut bracket = [(0., 0.); 2];
+    let root_log = ql_math::brent_solve(
+        |x| {
+            let d = df(x);
+            let y = f(d);
+            bracket[usize::from(y > 0.)] = (d, y);
+            y
+        },
+        a.min(b),
+        a.max(b),
+        2e-15,
+        256,
+    )
+    .map_err(|e| BootstrapError::Solver(e.to_string()))?;
+    if bracket[0].1 == 0. {
+        return Ok(df(root_log));
+    }
+    loop {
+        let [(lo, flo), (hi, fhi)] = bracket;
+        // Positive IEEE bit patterns are ordered, including subnormal DFs.
+        let mid = f64::from_bits(lo.to_bits().midpoint(hi.to_bits()));
+        if mid == lo || mid == hi {
+            let prefer_hi = fhi < -flo || (fhi == -flo && df(root_log) == hi);
+            return Ok(if prefer_hi { hi } else { lo });
+        }
+        let y = f(mid);
+        if !y.is_finite() {
+            return Err(failure());
+        }
+        if y == 0. {
+            return Ok(mid);
+        }
+        bracket[usize::from(y > 0.)] = (mid, y);
+    }
 }
 
-fn verify_pillar_root(f: &mut impl FnMut(f64) -> f64, root: f64) -> Result<f64, BootstrapError> {
+fn verify_pillar_root(
+    f: &mut impl FnMut(f64) -> f64,
+    root: f64,
+) -> Result<(f64, f64), BootstrapError> {
     let failure = || BootstrapError::Solver("no identifiable positive discount factor".into());
     if !root.is_finite() || root <= 0.0 {
         return Err(failure());
@@ -1671,8 +1869,14 @@ fn verify_pillar_root(f: &mut impl FnMut(f64) -> f64, root: f64) -> Result<f64, 
     // Scale strictly in residual units (never foreign quote units), checking
     // both local slope and micro-continuity so step jumps across zero fail.
     let h = 1e-5;
-    let yl = f(df((root_log - h).max(min)));
-    let yr = f(df((root_log + h).min(max)));
+    // At the bottom of the subnormal range a relative bump can round
+    // back to the same discount. Use at least one tick on each available side.
+    let yl = f(df((root_log - h).max(min))
+        .min(root.next_down())
+        .max(f64::from_bits(1)));
+    let yr = f(df((root_log + h).min(max))
+        .max(root.next_up())
+        .min(f64::MAX));
     let yl_wide = f(df((root_log - 0.1).max(min)));
     let yr_wide = f(df((root_log + 0.1).min(max)));
     let h_micro = 1e-11 * (1.0 + root_log.abs());
@@ -1703,7 +1907,7 @@ fn verify_pillar_root(f: &mut impl FnMut(f64) -> f64, root: f64) -> Result<f64, 
     if normalized.abs() > tol {
         return Err(failure());
     }
-    Ok(scale)
+    Ok((residual, scale))
 }
 
 /// Bootstrap ordered positive discount nodes. Each helper must depend only on
@@ -1714,73 +1918,72 @@ pub fn bootstrap_piecewise_curve_helpers(
     reference_date: Date,
     helpers: &[&dyn SingleCurveHelper],
 ) -> Result<DiscountCurve<f64>, BootstrapError> {
-    if helpers.is_empty() {
-        return Err(BootstrapError::InvalidInput);
-    }
-    let times: Vec<f64> = helpers
+    let times = helpers
         .iter()
         .map(|h| h.pillar_time(reference_date))
         .collect();
-    if times.iter().any(|t| !t.is_finite() || *t <= 0.0)
-        || times.windows(2).any(|w| w[1] <= w[0])
-        || helpers.iter().any(|h| !h.quote_value().is_finite())
-    {
+    bootstrap_discount_pillars(
+        reference_date,
+        times,
+        |i| helpers[i].quote_value(),
+        |i, curve| helpers[i].residual_curve(curve),
+    )
+}
+
+fn bootstrap_discount_pillars(
+    reference_date: Date,
+    times: Vec<f64>,
+    quote: impl Fn(usize) -> f64,
+    residual: impl Fn(usize, &DiscountCurve) -> f64,
+) -> Result<DiscountCurve, BootstrapError> {
+    let n = times.len();
+    let mut trial_curve = DiscountCurve::try_new(reference_date, times, vec![1.0; n])
+        .map_err(|_| BootstrapError::InvalidInput)?;
+    if (0..n).any(|i| !quote(i).is_finite()) {
         return Err(BootstrapError::InvalidInput);
     }
-    let mut trial_curve = DiscountCurve::new(reference_date, times, vec![1.0; helpers.len()]);
-    let mut solved_rows = Vec::with_capacity(helpers.len());
-    for k in 0..helpers.len() {
-        let h = helpers[k];
+    let mut solved_rows = Vec::with_capacity(n);
+    for k in 0..n {
         let mut f = |d: f64| {
             trial_curve.discounts[k] = d;
-            h.residual_curve(&trial_curve)
+            TapeScope::probe(|| residual(k, &trial_curve))
         };
-        let d_k = pillar_root(&mut f, h.quote_value())?;
-        let scale_k = verify_pillar_root(&mut f, d_k)?;
+        let d_k = pillar_root(&mut f)?;
+        solved_rows.push(verify_pillar_root(&mut f, d_k)?);
         trial_curve.discounts[k] = d_k;
-        let r_k = h.residual_curve(&trial_curve);
-        solved_rows.push((r_k, scale_k));
     }
-    for i in 0..helpers.len().saturating_sub(1) {
+    for i in 0..n - 1 {
         let d_cal = trial_curve.discounts[i];
-        let h = helpers[i];
-        let r_final = h.residual_curve(&trial_curve);
-        if !r_final.is_finite()
-            || (r_final - solved_rows[i].0).abs() > 64.0 * f64::EPSILON * solved_rows[i].1
-        {
+        let mut f = |d: f64| {
+            trial_curve.discounts[i] = d;
+            TapeScope::probe(|| residual(i, &trial_curve))
+        };
+        let (r_final, _) = verify_pillar_root(&mut f, d_cal)?;
+        trial_curve.discounts[i] = d_cal;
+        let (original, scale) = solved_rows[i];
+        if (r_final - original).abs() > 64.0 * f64::EPSILON * scale {
             return Err(BootstrapError::Solver(
                 "no identifiable positive discount factor".into(),
             ));
         }
-        let mut f = |d: f64| {
-            trial_curve.discounts[i] = d;
-            h.residual_curve(&trial_curve)
-        };
-        let check = verify_pillar_root(&mut f, d_cal);
-        trial_curve.discounts[i] = d_cal;
-        check?;
     }
     Ok(trial_curve)
 }
 impl IrsSwapInstrument {
+    /// Projection-only quote on payments after the discount reference date.
+    /// A crossing reset uses its remaining index period. Returns NaN if no
+    /// payments remain or an unpaid coupon cannot be projected.
     pub fn par_rate_with_discount<T: Real>(
         &self,
         projection: &impl YieldTermStructure<T>,
         discount: &impl YieldTermStructure<T>,
     ) -> T {
-        let mut fixed = T::zero();
-        let mut floating = T::zero();
-        for (prev, next) in swap_periods(self.start, self.end, self.frequency) {
-            let tau = self.day_counter.year_fraction(prev, next, None, None);
-            let t_pay = curve_time(&self.day_counter, discount.reference_date(), next);
-            let p = discount.discount_factor(t_pay);
-            fixed += p * tau;
-            let a = curve_time(&self.day_counter, projection.reference_date(), prev);
-            let t = curve_time(&self.day_counter, projection.reference_date(), next);
-            floating +=
-                (projection.discount_factor(a) / projection.discount_factor(t) - T::one()) * p;
-        }
-        floating / fixed
+        projected_swap_par_rate(
+            swap_periods(self.start, self.end, self.frequency),
+            &self.day_counter,
+            projection,
+            discount,
+        )
     }
 
     pub fn residual_with_discount<T: Real>(
@@ -1791,28 +1994,67 @@ impl IrsSwapInstrument {
         self.par_rate_with_discount(projection, discount) - self.fixed_rate
     }
 }
+pub(crate) fn aligned_basis_legs<T: Real>(
+    periods: impl Iterator<Item = (Date, Date)>,
+    leg1: &impl YieldTermStructure<T>,
+    leg2: &impl YieldTermStructure<T>,
+    discount: &impl YieldTermStructure<T>,
+    dc: &DayCounter,
+    leg1_dc: &DayCounter,
+    leg2_dc: &DayCounter,
+) -> (T, T) {
+    let mut cash = OrderedSum::default();
+    let mut annuity = T::zero();
+    for (start, end) in periods {
+        if end <= discount.reference_date() {
+            continue;
+        }
+        let (Some(a), Some(b)) = (
+            ProjectedCoupon::resolve(leg1, start, end, leg1_dc, dc),
+            ProjectedCoupon::resolve(leg2, start, end, leg2_dc, dc),
+        ) else {
+            return (T::from_f64(f64::NAN), T::from_f64(f64::NAN));
+        };
+        let p = discount.discount_factor(curve_time(dc, discount.reference_date(), end));
+        annuity += p * b.accrual;
+        // A common annualization preserves the cancellation of unit principal
+        // even for two gross returns too small to move a net return off −1.
+        let basis = if a.scale == b.scale
+            && !near_unit_discounts(a.first, a.last)
+            && !near_unit_discounts(b.first, b.last)
+        {
+            (a.first / a.last - b.first / b.last) * a.scale
+        } else {
+            a.amount(leg1) - b.amount(leg2)
+        };
+        cash.add(basis * p);
+    }
+    (cash.value(), annuity)
+}
+
 impl BasisSwapInstrument {
+    /// Quarterly legs with a short final coupon and the quoted spread on leg 2.
     pub fn residual_two_curves<T: Real>(
         &self,
         leg1: &impl YieldTermStructure<T>,
         leg2: &impl YieldTermStructure<T>,
         discount: &impl YieldTermStructure<T>,
     ) -> T {
-        let n = ((self.end - self.start) as f64 / 90.0).round() as usize;
-        let mut x = T::zero();
-        let mut annuity = T::zero();
-        let t_end =
-            DayCounter::Act365Fixed.year_fraction(discount.reference_date(), self.end, None, None);
-        for i in 1..=n {
-            let t = t_end - (n - i) as f64 * 0.25;
-            let p = discount.discount_factor(t);
-            let a = (t - 0.25).max(0.0);
-            annuity += p * 0.25;
-            x += (leg1.discount_factor(a) / leg1.discount_factor(t)
-                - leg2.discount_factor(a) / leg2.discount_factor(t))
-                * p;
+        let dc = &self.day_counter;
+        let (x, annuity) = aligned_basis_legs(
+            swap_periods(self.start, self.end, Frequency::Quarterly),
+            leg1,
+            leg2,
+            discount,
+            dc,
+            dc,
+            dc,
+        );
+        if annuity.val() > 0. {
+            x / annuity - T::from_f64(self.spread)
+        } else {
+            T::from_f64(f64::NAN)
         }
-        x / annuity.max_val(T::from_f64(1e-14)) - T::from_f64(self.spread)
     }
 }
 
@@ -1824,24 +2066,17 @@ pub struct CalibratedMeetingJumpOisCurve {
     pub swap_quotes: Vec<f64>,
 }
 
-fn meeting_swap_annuity<T: Real>(curve: &MeetingDateJumpOisCurve<T>, maturity: f64) -> T {
-    let mut annuity = T::zero();
-    let mut prev = 0.0;
-    while prev < maturity - 1e-14 {
-        let next = (prev + 1.0).min(maturity);
-        annuity += curve.discount_factor(next) * (next - prev);
-        prev = next;
-    }
-    annuity
-}
-
-fn meeting_swap_residual<T: Real>(
+// Return the par residual and its quote derivative, the annual fixed-leg annuity.
+fn meeting_swap_row<T: Real>(
     curve: &MeetingDateJumpOisCurve<T>,
     maturity: f64,
     quote: f64,
-) -> T {
-    let annuity = meeting_swap_annuity(curve, maturity);
-    annuity * quote - (T::one() - curve.discount_factor(maturity))
+) -> (T, T) {
+    let (prior, last) =
+        crate::curves::fixed_leg_parts(maturity, 1., |_, t| curve.discount_factor(t));
+    let log_df = -curve.integrated_rate(maturity);
+    let annuity = prior + log_df.exp() * last;
+    (annuity * quote + log_df.exp_m1(), annuity)
 }
 
 impl CalibratedMeetingJumpOisCurve {
@@ -1866,15 +2101,8 @@ impl CalibratedMeetingJumpOisCurve {
                 .iter()
                 .zip(swap_maturities)
                 .any(|(m, t)| m >= t)
-            // Sequential scalar solves below rely on each newly introduced
-            // meeting jump appearing first in its matching quote residual.
-            // If meeting i occurs no later than maturity i-1 it also enters a
-            // previously solved equation, so the system is not triangular.
-            || meeting_times
-                .iter()
-                .skip(1)
-                .zip(swap_maturities.iter().take(swap_maturities.len().saturating_sub(1)))
-                .any(|(m, prev_mat)| *m <= *prev_mat)
+            // A jump at the previous maturity first affects later discounts.
+            || meeting_times[1..].iter().zip(swap_maturities).any(|(m, t)| m < t)
         {
             return Err(BootstrapError::InvalidInput);
         }
@@ -1885,74 +2113,55 @@ impl CalibratedMeetingJumpOisCurve {
             initial_rate,
             meeting_jumps: vec![0.0; n],
         };
-        // The system is triangular when meeting dates and swap maturities are
-        // sorted: jump i first enters the i-th maturity.  Solving each scalar
-        // equation by Brent is more stable than the old unguarded coordinate
-        // Newton iteration and guarantees repricing to the requested tolerance.
+        // Each par residual crosses zero downwards as its own jump increases.
         for i in 0..n {
-            let mut f = |x: f64| {
-                curve.meeting_jumps[i] = x;
-                meeting_swap_residual(&curve, swap_maturities[i], swap_quotes[i])
-            };
-            let mut lo = -2.0;
-            let mut hi = 2.0;
-            let mut flo = f(lo);
-            let mut fhi = f(hi);
-            for _ in 0..12 {
-                if flo.is_finite() && fhi.is_finite() && flo.signum() != fhi.signum() {
-                    break;
-                }
-                lo *= 2.0;
-                hi *= 2.0;
-                flo = f(lo);
-                fhi = f(hi);
-            }
-            if !flo.is_finite() || !fhi.is_finite() || flo.signum() == fhi.signum() {
-                return Err(BootstrapError::Solver(
-                    "meeting jump root not bracketed".into(),
-                ));
-            }
-            let root = ql_math::brent_solve(&mut f, lo, hi, 1e-14, 200)
-                .map_err(|e| BootstrapError::Solver(e.to_string()))?;
-            drop(f);
+            let (t, q) = (swap_maturities[i], swap_quotes[i]);
+            let initial = meeting_swap_row(&curve, t, q).0;
+            let root =
+                ql_math::solve_monotone_spread_brent(initial, initial.signum(), 200, (), |jump| {
+                    curve.meeting_jumps[i] = jump;
+                    let value = meeting_swap_row(&curve, t, q).0;
+                    Ok(value.is_finite().then_some(value))
+                })
+                .map_err(|()| BootstrapError::Solver("meeting jump root not bracketed".into()))?;
             curve.meeting_jumps[i] = root;
         }
-        let base = swap_maturities
-            .iter()
-            .zip(swap_quotes)
-            .map(|(&maturity, &quote)| meeting_swap_residual(&curve, maturity, quote))
-            .collect::<Vec<_>>();
-        if base.iter().any(|r| !r.is_finite() || r.abs() > 1e-10) {
-            return Err(BootstrapError::Solver(
-                "meeting jump calibration failed".into(),
-            ));
-        }
-        let mut jt = nalgebra::DMatrix::zeros(n, n);
-        for j in 0..n {
-            let jumps: Vec<Dual<1>> = curve
+        let mut jt = DMatrix::zeros(n, n);
+        let mut jq = DMatrix::zeros(n, n);
+        let mut ad_curve = MeetingDateJumpOisCurve {
+            reference_date,
+            meeting_times: meeting_times.to_vec(),
+            initial_rate: Dual::<1>::from_value(initial_rate),
+            meeting_jumps: curve
                 .meeting_jumps
                 .iter()
                 .copied()
                 .map(Dual::from_value)
-                .collect();
-            let mut jumps = jumps;
-            jumps[j].d[0] = 1.0;
-            let ad_curve = MeetingDateJumpOisCurve {
-                reference_date,
-                meeting_times: meeting_times.to_vec(),
-                initial_rate: Dual::from_value(initial_rate),
-                meeting_jumps: jumps,
-            };
-            for i in 0..n {
-                jt[(i, j)] =
-                    meeting_swap_residual(&ad_curve, swap_maturities[i], swap_quotes[i]).d[0];
-            }
-        }
-        // Quote derivatives are the payment annuities, not -I: F_i = q_i A_i
-        // - (1-P_i), hence dF_i/dq_i = A_i.
-        let mut jq = nalgebra::DMatrix::zeros(n, n);
+                .collect(),
+        };
         for i in 0..n {
-            jq[(i, i)] = meeting_swap_annuity(&curve, swap_maturities[i]);
+            let (residual, annuity) = meeting_swap_row(&curve, swap_maturities[i], swap_quotes[i]);
+            if !residual.is_finite()
+                || residual.abs() > 1e-10
+                || !annuity.is_finite()
+                || annuity <= 0.
+            {
+                return Err(BootstrapError::Solver(
+                    "meeting jump calibration failed".into(),
+                ));
+            }
+            jq[(i, i)] = annuity;
+            for j in 0..=i {
+                ad_curve.meeting_jumps[j].d[0] = 1.;
+                let (r, _) = meeting_swap_row(&ad_curve, swap_maturities[i], swap_quotes[i]);
+                ad_curve.meeting_jumps[j].d[0] = 0.;
+                jt[(i, j)] = r.d[0];
+                if !jt[(i, j)].is_finite() || (i == j && jt[(i, j)] == 0.) {
+                    return Err(BootstrapError::Solver(
+                        "invalid meeting jump Jacobian".into(),
+                    ));
+                }
+            }
         }
         Ok(Self {
             curve,

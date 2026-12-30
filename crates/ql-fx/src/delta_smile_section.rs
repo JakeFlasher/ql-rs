@@ -55,9 +55,17 @@ impl<T: Real> FxSmileSection<T> {
             }
             let mut pieces = Vec::with_capacity(knots.len() - 1);
             if knots.len() > 2 && method != FxSmileInterpolation::Linear {
+                // The cubic coefficients use unit-interval slopes. Changing
+                // strike units before the solve keeps the secants representable.
+                let level = knots[knots.len() - 1].0.val();
+                let unit = if level < 1e-50 || knots[0].0.val() > 1e50 {
+                    level.max(f64::MIN_POSITIVE)
+                } else {
+                    1.
+                };
                 let h = knots
                     .windows(2)
-                    .map(|p| p[1].0 - p[0].0)
+                    .map(|p| (p[1].0 - p[0].0) / unit)
                     .collect::<Vec<_>>();
                 let sec = knots
                     .windows(2)

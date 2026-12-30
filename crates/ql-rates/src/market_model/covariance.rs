@@ -1,6 +1,6 @@
 use super::{
     MarketModelError,
-    factors::{factor_reduced_root, validate_psd},
+    factors::{check_bucket, factor_reduced_root},
 };
 use ql_ad::Real;
 use ql_vol::AbcdFunction;
@@ -75,11 +75,13 @@ impl<T: Real> TenorCovariance<T> {
             let mut correlations = correlations.to_vec();
             let mut begin = 0.0;
             for (m, &end) in correlations.chunks_exact_mut(size).zip(ends) {
-                validate_psd(n, &m.iter().map(|x| x.val()).collect::<Vec<_>>())?;
+                check_bucket(n, m)?;
                 for i in 0..n {
                     let v = m[i * n + i];
                     let inactive = resets[i] <= begin && v.val() == 0.0;
                     if v.has_nonzero_derivative_lanes()
+                        || (inactive
+                            && (0..n).any(|j| m[i * n + j].val() != 0. || m[j * n + i].val() != 0.))
                         || (!inactive && (v.val() - 1.0).abs() > 32.0 * f64::EPSILON)
                     {
                         return Err(MarketModelError::Domain);

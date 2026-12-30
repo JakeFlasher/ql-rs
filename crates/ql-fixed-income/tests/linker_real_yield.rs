@@ -37,6 +37,64 @@ fn uk(c: &BitsetCalendar) -> LinkerRealMarket<'_> {
 }
 
 #[test]
+fn nested_real_yield_matches_twenty_half_year_discount_factors() {
+    use ql_ad::{Jet1, Real};
+    let mut terms = tips();
+    terms.annual_real_coupon = 0.;
+    terms.issue_date = terms.dated_date;
+    let quote = LinkerRealYield::resolve(terms, terms.dated_date, UsTips).unwrap();
+    let p = Jet1::<Dual2<1>>::variable(Dual2::variable(0.97, 0));
+    let y = quote
+        .yield_from_price(Dirty(p * 100.), (-0.01, 0.12))
+        .unwrap();
+    let exact = (p.powf(-0.05) - 1.) * 2.;
+    near(y.val(), exact.val(), 1e-13);
+    near(y.dv.val, exact.dv.val, 1e-12);
+    near(y.dv.d1[0], exact.dv.d1[0], 1e-12);
+    near(y.dv.d2[0][0], exact.dv.d2[0][0], 1e-11);
+}
+
+#[test]
+fn sub_ulp_semiannual_rates_remain_visible_over_the_full_life() {
+    let mut terms = tips();
+    terms.annual_real_coupon = 0.;
+    terms.issue_date = terms.dated_date;
+    let quote = LinkerRealYield::resolve(terms, terms.dated_date, UsTips).unwrap();
+    // Twenty complete half years, with principal as the only cashflow.
+    for y in [-1e-16_f64, 1e-16] {
+        let pv = quote
+            .price(Dual2::<1>::variable(y, 0))
+            .unwrap()
+            .dirty_per_100;
+        let expected = 100. * (-20. * (y * 0.5).ln_1p()).exp();
+        near(pv.val, expected, 1.5e-14);
+        near(pv.d1[0], -10. * expected, 3e-13);
+        near(pv.d2[0][0], 105. * expected, 5e-12);
+        assert_eq!(
+            quote
+                .yield_from_price(Dirty(expected), (-1e-16, 1e-16))
+                .unwrap(),
+            y
+        );
+    }
+}
+
+#[test]
+fn failed_real_to_indexed_conversion_restores_the_callers_tape() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    let guard = TapeScope::guard_with_hessian();
+    let quote = LinkerRealYield::resolve(tips(), tips().issue_date, UsTips).unwrap();
+    let price = quote.price(TapeVar::from_f64(0.02)).unwrap();
+    let ratio = TapeScope::with_active(|tx| tx.input(f64::MAX));
+    let before = TapeScope::with_active(|tx| tx.len());
+    assert_eq!(
+        price.to_indexed(ratio),
+        Err(LinkerRealYieldError::InvalidValue)
+    );
+    assert_eq!(guard.stop().unwrap().len(), before);
+}
+
+#[test]
 fn initial_and_reopening_auction_real_prices_and_yields_round_trip() {
     // DMO GB00BPSNBG80 (Mar 2024/Jan 2025); US Treasury 91282CLE9 (Jul/Sep 2024).
     let cal = BitsetCalendar::uk_settlement();
@@ -197,4 +255,33 @@ fn known_final_cash_and_nonstandard_or_unidentifiable_quotes_are_explicit() {
     assert!(q.yield_from_price(Clean(p_tv), (-0.05, 0.2)).is_err());
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     let _ = guard.stop();
+}
+
+#[test]
+fn one_period_yield_must_reprice_the_quote_above_the_compounding_pole() {
+    let a = d(2025, 1, 15);
+    let b = d(2025, 7, 15);
+    let terms = LinkerRealYieldTerms {
+        dated_date: a,
+        issue_date: a,
+        first_coupon: b,
+        maturity: b,
+        annual_real_coupon: 0.,
+    };
+    let bond = LinkerRealYield::resolve(terms, a, UsTips).unwrap();
+    let bracket = ((-2_f64).next_up(), 0.05);
+    for steps in [2., 6., 150., 2000.] {
+        let y = -2. + steps * 2_f64.powi(-52);
+        let price = bond.price(y).unwrap().dirty_per_100;
+        let quote = Dirty(Dual2::<1>::variable(price, 0));
+        let solved = bond.yield_from_price(quote, bracket).unwrap();
+        assert_eq!(solved.val, y);
+        near(solved.d1[0] * price * price, -200., 5e-11);
+        near(solved.d2[0][0] * price.powi(3), 400., 2e-10);
+    }
+    // Between two adjacent rates there is no representable inverse.
+    assert_eq!(
+        bond.yield_from_price(Dirty(100. * 2_f64.powi(53) / 1.5), bracket),
+        Err(LinkerRealYieldError::NoYield)
+    );
 }

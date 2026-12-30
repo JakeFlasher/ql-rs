@@ -173,6 +173,82 @@ fn singular_laws_and_hidden_cells_report_only_their_actual_observable_shift() {
 }
 
 #[test]
+fn cancelling_observation_shift_can_move_a_hidden_bridge() {
+    let m = model(&[0.0625], 0., 2, false);
+    let b = 0.2;
+    let sigma = 0.25;
+    // Killed first-step density times survival on the remaining interval.
+    // An epsilon shift on the first step is reversed on the second.
+    let quadrature = ql_math::quadrature::gauss_legendre(64);
+    let price = |epsilon: f64| {
+        let u = -0.5 * sigma * sigma + sigma * epsilon;
+        let v = -0.5 * sigma * sigma - sigma * epsilon;
+        let phi = |z: f64| (-0.5 * z * z).exp() / std::f64::consts::TAU.sqrt();
+        let half = (b + 3.) / 2.;
+        quadrature
+            .nodes()
+            .iter()
+            .zip(quadrature.weights())
+            .map(|(&z, &w)| {
+                let x = half * (1. + z) - 3.;
+                let density = (phi((x - u) / sigma)
+                    - (2. * u * b / (sigma * sigma)).exp() * phi((x - u - 2. * b) / sigma))
+                    / sigma;
+                let gap = b - x;
+                let survival = ql_math::norm_cdf((gap - v) / sigma)
+                    - (2. * v * gap / (sigma * sigma)).exp()
+                        * ql_math::norm_cdf((-gap - v) / sigma);
+                w * half * density * survival
+            })
+            .sum::<f64>()
+    };
+    let h = 3e-4;
+    let p = price(0.);
+    let d = (price(h) - price(-h)) / (2. * h);
+    let dd = (price(h) + price(-h) - 2. * p) / (h * h);
+    let survival = |s: EquityPathScenario<'_>| {
+        s.log_barrier_probabilities(0..1, 0, EquityBarrierDirection::Up, b)
+            .map(|p| p.survival)
+    };
+    let mut per_net = config(1024);
+    per_net.driver = MultiAssetPathDriver::BurleyBridge {
+        family: SobolFamily::JoeKuoD7,
+        ordering: BridgeOrdering::Diagonal,
+        direction_seed: 2,
+        scramble_seed: 0,
+    };
+    let plan = EquitySamplingPlan::Scrambles {
+        per_net,
+        seeds: &[2, 3, 7, 9, 13, 16, 19, 21],
+    };
+    for sign in [1., -1.] {
+        let t = DatedGaussianTilt::from_normal_shift(&m, &[sign, -sign]).unwrap();
+        let [v, first, second] = t.evaluate_scenario(&[0.1, 0.1], 0., survival).unwrap();
+        assert!(v > 0.);
+        assert_eq!([first, second], [0., -2. * v]);
+        let stats = t.estimate_scenarios(plan, 0., survival).unwrap();
+        for (result, target) in stats.iter().zip([p, sign * d, dd]) {
+            assert_eq!(result.independent_samples, Some(8));
+            near(
+                result.mean,
+                target,
+                6. * result.standard_error.unwrap() + 1e-7,
+            );
+        }
+        let row = t
+            .evaluate(&[0.1, 0.1], 0., |_| Ok::<_, EquityPathError>(v))
+            .unwrap();
+        assert_eq!(row, [v, 0., 0.]);
+    }
+
+    // A direction in the null space of every cell has no bridge risk.
+    let singular = model(&[0.0625, 0.0625], 1., 1, false);
+    let null = DatedGaussianTilt::from_normal_shift(&singular, &[0., 1.]).unwrap();
+    let r = null.estimate_scenarios(config(4), 0., survival).unwrap();
+    assert_eq!(r[1..], [EquityPathEstimate::exact(0.).unwrap(); 2]);
+}
+
+#[test]
 fn scores_do_not_overflow_before_multiplication_or_drop_a_quiet_factor() {
     let m = model(&[0.0625, 0.25], 0., 1, false);
     let big = 2f64.powi(700);
@@ -789,6 +865,107 @@ fn stratified_mixture_matches_stratum_component_aggregation_and_extreme_scales()
 }
 
 #[test]
+fn dated_replicates_restart_at_the_requested_ordinal_in_seed_order() {
+    let m = model(&[0.04, 0.1, 0.2], 0.25, 4, false);
+    let seeds = [97, 0, u32::MAX, 39];
+    for ordering in [
+        BridgeOrdering::Steps,
+        BridgeOrdering::Factors,
+        BridgeOrdering::Diagonal,
+    ] {
+        for qmc_skip in [0, 76, u32::MAX - 3] {
+            let net = |scramble_seed| EquityPathSampling {
+                paths: 3,
+                seed: 0,
+                qmc_skip,
+                driver: MultiAssetPathDriver::BurleyBridge {
+                    family: SobolFamily::JoeKuoD7,
+                    ordering,
+                    direction_seed: 9,
+                    scramble_seed,
+                },
+            };
+            let mut reference = Vec::new();
+            for seed in seeds {
+                m.estimate_with_normals(net(seed), |row, z| {
+                    reference.push((row.to_vec(), z.to_vec()));
+                    Ok::<_, EquityPathError>([row[0]])
+                })
+                .unwrap();
+            }
+            let plan = EquitySamplingPlan::Scrambles {
+                per_net: net(8),
+                seeds: &seeds,
+            };
+            let mut it = reference.iter();
+            m.estimate_with_normals(plan, |row, z| {
+                let expected = it.next().unwrap();
+                assert_eq!(row, expected.0);
+                assert_eq!(z, expected.1);
+                Ok::<_, EquityPathError>([row[0]])
+            })
+            .unwrap();
+            assert!(it.next().is_none());
+            let mut calls = 0;
+            let result = m.estimate(plan, |_| {
+                calls += 1;
+                if calls == 5 {
+                    Err(EquityPathError::Asset)
+                } else {
+                    Ok(1.)
+                }
+            });
+            assert_eq!(result, Err(EquityPathError::Asset));
+            assert_eq!(calls, 5);
+        }
+    }
+}
+
+#[test]
+fn stratified_mean_keeps_signed_cash_across_unequal_strata() {
+    let path = model(&[1.], 0., 1, false);
+    let stratum = |seed, paths| {
+        let plan = EquitySamplingPlan::Single(EquityPathSampling {
+            paths,
+            seed,
+            qmc_skip: 0,
+            driver: MultiAssetPathDriver::Philox { antithetic: false },
+        });
+        (plan, &[0.][..])
+    };
+    for sizes in [vec![2, 1], vec![1, 2], vec![1, 1, 1], vec![3; 3]] {
+        let paths = sizes.iter().sum::<usize>();
+        let plans = sizes
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| stratum(i as u64, n))
+            .collect::<Vec<_>>();
+        let mut cash = [1e100, 1., -1e100]
+            .into_iter()
+            .flat_map(|x| std::iter::repeat_n(x, paths / 3));
+        let value = DatedGaussianMixture::estimate_stratified(&path, &plans, |_| {
+            Ok::<_, EquityPathError>(cash.next().unwrap())
+        })
+        .unwrap();
+        assert_eq!(cash.next(), None);
+        assert_eq!(value.mean, 1. / 3.);
+        assert_eq!(value.paths, paths);
+        assert_eq!(value.standard_error, (paths == 9).then_some(0.));
+    }
+    // The total in each stratum exceeds MAX, but the joint cash is one.
+    let b = f64::MAX;
+    for split in [2, 3] {
+        let plans = [stratum(0, split), stratum(1, 5 - split)];
+        let mut cash = [b, b, 1., -b, -b].into_iter();
+        let value = DatedGaussianMixture::estimate_stratified(&path, &plans, |_| {
+            Ok::<_, EquityPathError>(cash.next().unwrap())
+        })
+        .unwrap();
+        assert_eq!(value.mean, 0.2);
+    }
+}
+
+#[test]
 fn stratified_mixture_validates_plans_independence_and_deterministic_paths() {
     let m = model(&[1.], 0., 1, false);
     let zero_cash = |_: EquityPathScenario<'_>| Ok::<_, EquityPathError>(0.);
@@ -1020,6 +1197,79 @@ fn stratified_mixture_validates_plans_independence_and_deterministic_paths() {
 }
 
 #[test]
+fn stratified_replicates_must_use_distinct_randomizations_even_on_disjoint_windows() {
+    let m = model(&[1.], 0., 1, false);
+    let EquitySamplingPlan::Scrambles { per_net, .. } = scrambles() else {
+        unreachable!()
+    };
+    let plan = |qmc_skip, seeds| EquitySamplingPlan::Scrambles {
+        per_net: EquityPathSampling {
+            paths: 1,
+            qmc_skip,
+            ..per_net
+        },
+        seeds,
+    };
+    // These disjoint single-point nets give complementary median digital
+    // outcomes in each common scramble. Their errors are dependent.
+    let a = plan(0, &[1, 2, 3, 4]);
+    let b = plan(1, &[0, 2, 3, 4]);
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(
+            &m,
+            &[(a, &[0.]), (b, &[0.])],
+            |_| -> Result<_, EquityPathError> { panic!("sampled a shared scramble") }
+        ),
+        Err(EquityPathError::Sampling)
+    );
+    let c = plan(1, &[5, 6, 7, 8]);
+    let result = DatedGaussianMixture::estimate_stratified(&m, &[(a, &[0.]), (c, &[0.])], |s| {
+        Ok::<_, EquityPathError>(f64::from(s.increments()[0] > -0.5))
+    })
+    .unwrap();
+    assert_eq!(result.independent_samples, Some(8));
+    assert!(result.standard_error.is_some());
+}
+
+#[test]
+fn burley_replicates_must_have_independent_first_groups() {
+    // These distinct MT seeds both start at word 2796066228. The first
+    // four coordinates coincide, including after a nonzero skip.
+    let seeds = [49827, 119702];
+    let EquitySamplingPlan::Scrambles { per_net, .. } = scrambles() else {
+        unreachable!()
+    };
+    let plan = |qmc_skip, seeds| EquitySamplingPlan::Scrambles {
+        per_net: EquityPathSampling {
+            paths: 8,
+            qmc_skip,
+            ..per_net
+        },
+        seeds,
+    };
+    for dim in [1, 4, 5] {
+        let path = model(&[1.], 0., dim, false);
+        assert_eq!(
+            path.estimate(plan(91, &seeds), |_| -> Result<_, EquityPathError> {
+                panic!("sampled dependent randomizations")
+            }),
+            Err(EquityPathError::Sampling)
+        );
+        let h = vec![0.; dim];
+        let a = plan(91, &[49827, 7]);
+        let b = plan(99, &[119702, 9]);
+        assert_eq!(
+            DatedGaussianMixture::estimate_stratified(
+                &path,
+                &[(a, &h), (b, &h)],
+                |_| -> Result<_, EquityPathError> { panic!("sampled dependent strata") }
+            ),
+            Err(EquityPathError::Sampling)
+        );
+    }
+}
+
+#[test]
 fn stratified_qmc_stream_checks_match_the_generated_normals() {
     let net = |family, ordering, scramble_seed, qmc_skip| EquityPathSampling {
         paths: 8,
@@ -1070,6 +1320,13 @@ fn stratified_qmc_stream_checks_match_the_generated_normals() {
     check(&two, a, net(SobolLevitan, Diagonal, 1, 0), true);
     check(&two, a, net(SobolLevitan, Factors, 1, 0), false);
     check(&two, a, net(JoeKuoD6, Steps, 1, 0), false);
+    let first = net(JoeKuoD6, Steps, 49827, 91);
+    let alias = net(JoeKuoD6, Steps, 119702, 91);
+    check(&one, first, alias, true);
+    check(&two, first, alias, true);
+    // A fifth coordinate uses another MT word. Single nets do not
+    // contribute independent-replicate statistics.
+    check(&model(&[1.], 0., 5, false), first, alias, false);
 }
 
 #[test]

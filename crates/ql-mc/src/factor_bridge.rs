@@ -58,16 +58,15 @@ impl FactorBrownianBridge {
             .filter(|&d| d > 0 && d <= isize::MAX as usize / size_of::<f64>())
             .ok_or(BridgeError::InvalidDimension)?;
         let bridge = BrownianBridge::try_new(times)?;
+        let mut sqrt_dt = Vec::new();
+        sqrt_dt
+            .try_reserve_exact(bridge.times.len())
+            .map_err(|_| BridgeError::InvalidDimension)?;
         let mut last = 0.;
-        let sqrt_dt = bridge
-            .times
-            .iter()
-            .map(|&t| {
-                let dt = t - last;
-                last = t;
-                dt.sqrt()
-            })
-            .collect();
+        for &t in &bridge.times {
+            sqrt_dt.push((t - last).sqrt());
+            last = t;
+        }
         Ok(Self {
             bridge,
             sqrt_dt,
@@ -139,17 +138,10 @@ impl FactorBrownianBridge {
         }
         let n = self.times().len();
         let work = &mut scratch[..self.dimension];
+        let roots = (units == BridgeUnits::Normalized).then_some(self.sqrt_dt.as_slice());
         for (factor, line) in work.chunks_exact_mut(n).enumerate() {
             self.bridge
-                .increments(|k| normals[self.index(factor, k)], line)?;
-            if units == BridgeUnits::Normalized {
-                for (v, dt) in line.iter_mut().zip(&self.sqrt_dt) {
-                    *v /= dt;
-                    if !v.is_finite() {
-                        return Err(BridgeError::NonFinite);
-                    }
-                }
-            }
+                .increments(|k| normals[self.index(factor, k)], line, roots)?;
         }
         for (k, step) in out.chunks_exact_mut(self.factors).enumerate() {
             for (f, v) in step.iter_mut().enumerate() {

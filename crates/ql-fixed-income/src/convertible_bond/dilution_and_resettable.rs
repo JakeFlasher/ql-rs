@@ -2,8 +2,8 @@
 //! resettable, Parisian step-up reset, forced-conversion, and corporate call-policy models.
 
 use super::tf_and_afv_pde::{
-    annuity, assert_finite, assert_nonnegative, assert_positive, tf_discount, tf_exercise,
-    tf_redemption, tf_step_discounts, validated_crr_step,
+    CrrWeights, annuity, assert_finite, assert_nonnegative, assert_positive, fixed_proxy_step,
+    tf_exercise, tf_redemption, tf_step_discounts,
 };
 use ql_ad::Real;
 use ql_math::norm_cdf;
@@ -167,10 +167,7 @@ fn mw_bonus_shares_with_decay_precomputed<T: Real>(
 fn cb_tree<T: Real>(s: &SirbuShreveDilutionMakeWholeConvertibleSpec<T>, q: T, mw: bool) -> (T, T) {
     let n = s.tree_steps.max(1);
     let dt = s.maturity_years / T::from_f64(n as f64);
-    let u = (s.volatility * dt.sqrt()).exp();
-    let d = T::one() / u;
-    let den = (u - d).max_val(T::from_f64(1e-12));
-    let p = (((s.risk_free_rate - s.dividend_yield) * dt).exp() - d) / den;
+    let (node, p) = fixed_proxy_step(s.risk_free_rate - s.dividend_yield, s.volatility, dt);
     let one_minus_p = T::one() - p;
     let one_minus_q = T::one() - q;
     let disc = (-(s.risk_free_rate + s.credit_spread * T::from_f64(0.5)) * dt).exp();
@@ -178,8 +175,6 @@ fn cb_tree<T: Real>(s: &SirbuShreveDilutionMakeWholeConvertibleSpec<T>, q: T, mw
     let s_soft = s.soft_call_trigger_spot.max_val(T::from_f64(1e-12));
     let soft_width = T::from_f64(0.05) * s_soft;
     let debt_relief = q * s.par_value * s.debt_relief_retention_fraction;
-    let u_pows: Vec<T> = (0..=n).map(|m| u.powf(m as f64)).collect();
-    let d_pows: Vec<T> = (0..=n).map(|m| d.powf(m as f64)).collect();
     let mut v = vec![T::zero(); n + 1];
     let terminal_time_decay = if mw {
         (-s.make_whole_time_decay).exp()
@@ -187,7 +182,7 @@ fn cb_tree<T: Real>(s: &SirbuShreveDilutionMakeWholeConvertibleSpec<T>, q: T, mw
         T::one()
     };
     for (i, value) in v.iter_mut().enumerate().take(n + 1) {
-        let sp = s.spot * u_pows[n - i] * d_pows[i];
+        let sp = node(s.spot, n, n - i);
         let g = s.conversion_ratio
             + if mw {
                 mw_bonus_shares_with_decay_precomputed(s, sp, terminal_time_decay, s_soft)
@@ -207,7 +202,7 @@ fn cb_tree<T: Real>(s: &SirbuShreveDilutionMakeWholeConvertibleSpec<T>, q: T, mw
             T::one()
         };
         for i in 0..=k {
-            let sp = s.spot * u_pows[k - i] * d_pows[i];
+            let sp = node(s.spot, k, k - i);
             let ev = disc * (p * v[i] + one_minus_p * v[i + 1] + coup);
             let g = s.conversion_ratio
                 + if mw {
@@ -220,14 +215,19 @@ fn cb_tree<T: Real>(s: &SirbuShreveDilutionMakeWholeConvertibleSpec<T>, q: T, mw
             let call = crate::smooth_max(s.call_price, parity, T::from_f64(1e-8));
             next[i] = (ev * (T::one() - w) + call * w).max_val(parity);
         }
-        if k == 1 {
-            delta_t0 = (next[0] - next[1]) / (s.spot * (u - d)).max_val(T::from_f64(1e-12));
+        if k == 0 {
+            let width = node(s.spot, 1, 1) - node(s.spot, 1, 0);
+            if width.val() > 0. {
+                delta_t0 = (v[0] - v[1]) / width;
+            }
         }
         std::mem::swap(&mut v, &mut next);
     }
     (v[0], delta_t0)
 }
 
+/// Uses equally likely, forward-matched moves if the requested CRR step
+/// would imply a negative probability. A collapsed hedge has zero width and delta.
 pub fn price_sirbu_shreve_dilution_and_makewhole_convertible<T: Real>(
     s: &SirbuShreveDilutionMakeWholeConvertibleSpec<T>,
 ) -> SirbuShreveDilutionMakeWholeConvertibleReport<T> {
@@ -342,56 +342,48 @@ pub struct MayerBrownSsgaCappedCallMakeWholeReport<T: Real = f64> {
     pub make_whole_additional_shares: T,
     pub total_fundamental_change_conversion_value: T,
 }
-fn evaluate_mayer_brown_ssga_capped_call_overlay_and_make_whole_call<T: Real>(
-    s: T,
-    k: T,
-    v: T,
-    r: T,
-    t: T,
-) -> T {
-    let vol = (v * t.sqrt()).max_val(T::from_f64(1e-8));
-    let d1 = ((s / k).ln() + (r + T::from_f64(0.5) * v * v) * t) / vol;
-    let d2 = d1 - vol;
-    s * d1.norm_cdf() - k * (-r * t).exp() * d2.norm_cdf()
-}
 pub fn evaluate_mayer_brown_ssga_capped_call_overlay_and_make_whole<T: Real>(
     s: &MayerBrownSsgaCappedCallMakeWholeSpec<T>,
 ) -> MayerBrownSsgaCappedCallMakeWholeReport<T> {
-    let ratio = s.bond_par / s.base_conversion_price.max_val(T::from_f64(1e-8));
-    let lower = ratio
-        * evaluate_mayer_brown_ssga_capped_call_overlay_and_make_whole_call(
+    let positive = |p: T| if p.val() > 0. { p } else { T::from_f64(1e-8) };
+    let ratio = s.bond_par / positive(s.base_conversion_price);
+    let legs = |strike| {
+        mandatory_call_and_cap(
             s.spot_price,
-            s.base_conversion_price,
+            strike,
             s.volatility,
-            s.risk_free_rate,
             s.maturity_years,
-        );
-    let upper = ratio
-        * evaluate_mayer_brown_ssga_capped_call_overlay_and_make_whole_call(
-            s.spot_price,
-            s.cap_strike_price,
-            s.volatility,
             s.risk_free_rate,
-            s.maturity_years,
-        );
-    let gross = (lower - upper).max_val(T::zero());
+            T::zero(),
+        )
+    };
+    let (low, low_cap) = legs(s.base_conversion_price);
+    let (high, high_cap) = legs(s.cap_strike_price);
+    let lower = ratio * low;
+    let upper = ratio * high;
+    let width = if low.val() > low_cap.val() {
+        high_cap - low_cap
+    } else {
+        low - high
+    };
+    let gross = ratio * width.max_val(T::zero());
     let after = gross * (T::one() - s.tax_rate_section_163j);
-    let s_offer_safe = s.acquisition_offer_price.max_val(T::from_f64(1e-8));
+    let s_offer_safe = positive(s.acquisition_offer_price);
     let unhedged = ratio
         * ((s.acquisition_offer_price - s.base_conversion_price).max_val(T::zero()) / s_offer_safe);
     let hedged = ratio
         * ((s.acquisition_offer_price - s.cap_strike_price).max_val(T::zero()) / s_offer_safe);
-    let intrinsic =
-        (s.acquisition_offer_price - s.base_conversion_price).max_val(T::zero()) * ratio;
-    let call_at_offer = ratio
-        * evaluate_mayer_brown_ssga_capped_call_overlay_and_make_whole_call(
-            s.acquisition_offer_price,
-            s.base_conversion_price,
-            s.volatility,
-            s.risk_free_rate,
-            s.remaining_years_at_acquisition,
-        );
-    let mw = (call_at_offer - intrinsic).max_val(T::zero()) / s_offer_safe;
+    let offer = s.acquisition_offer_price;
+    let k = s.base_conversion_price;
+    let t = s.remaining_years_at_acquisition;
+    let r = s.risk_free_rate;
+    // At an in-the-money offer, express time value via the put and carry.
+    let time_value = if offer.val() > k.val() {
+        black_scholes_price(offer, k, s.volatility, t, r, T::zero(), false) - k * (-r * t).exp_m1()
+    } else {
+        black_scholes_price(offer, k, s.volatility, t, r, T::zero(), true)
+    };
+    let mw = ratio * time_value.max_val(T::zero()) / s_offer_safe;
     MayerBrownSsgaCappedCallMakeWholeReport {
         base_conversion_ratio: ratio,
         lower_call_option_value: lower,
@@ -431,29 +423,58 @@ pub struct DeSpiegeleerMandatoryConvertibleDecsReport<T: Real = f64> {
     pub decs_over_percs_upside_participation: T,
     pub decomposition_conservation_error: T,
 }
+
+/// Return a call and a share capped at the same strike. Form the latter
+/// from the cheaper of the put and call to retain a small cap or share.
+pub(crate) fn mandatory_call_and_cap<T: Real>(
+    spot: T,
+    strike: T,
+    vol: T,
+    maturity: T,
+    rate: T,
+    dividend: T,
+) -> (T, T) {
+    let prepaid = spot * (-dividend * maturity).exp();
+    let cash = strike * (-rate * maturity).exp();
+    let call = black_scholes_price(spot, strike, vol, maturity, rate, dividend, true);
+    let cap = if prepaid.val() > cash.val() {
+        cash - black_scholes_price(spot, strike, vol, maturity, rate, dividend, false)
+    } else {
+        prepaid - call
+    };
+    (call, cap)
+}
+
+/// This PERCS leg caps the maximum conversion ratio at the lower strike.
 pub fn evaluate_despiegeleer_mandatory_convertible_decs_and_percs<T: Real>(
     s: &DeSpiegeleerMandatoryConvertibleDecsSpec<T>,
 ) -> DeSpiegeleerMandatoryConvertibleDecsReport<T> {
     let nmax = s.par_amount / s.lower_strike_kl;
     let nmin = s.par_amount / s.upper_strike_ku;
     let z = s.risk_free_rate + s.credit_spread;
-    let st = s.maturity_years.sqrt();
-    let df_q = (-s.dividend_yield * s.maturity_years).exp();
-    let s_df_q = s.spot_price * df_q;
-    let df_r = (-s.risk_free_rate * s.maturity_years).exp();
-    let r_minus_q = s.risk_free_rate - s.dividend_yield;
+    let s_df_q = s.spot_price * (-s.dividend_yield * s.maturity_years).exp();
     let coup = s.decs_coupon_rate * s.par_amount * annuity(z, s.maturity_years);
     let fwd = nmax * s_df_q;
-    let call = |k: T, v: T| {
-        let d1 = ((s.spot_price / k).ln()
-            + (r_minus_q + v * v / T::from_f64(2.0)) * s.maturity_years)
-            / (v * st);
-        let d2 = d1 - v * st;
-        s_df_q * d1.norm_cdf() - k * df_r * d2.norm_cdf()
-    };
-    let lo = nmax * call(s.lower_strike_kl, s.lower_strike_vol);
-    let hi = nmin * call(s.upper_strike_ku, s.upper_strike_vol);
-    let p = coup + fwd - lo;
+    let (call, cap) = mandatory_call_and_cap(
+        s.spot_price,
+        s.lower_strike_kl,
+        s.lower_strike_vol,
+        s.maturity_years,
+        s.risk_free_rate,
+        s.dividend_yield,
+    );
+    let lo = nmax * call;
+    let hi = nmin
+        * black_scholes_price(
+            s.spot_price,
+            s.upper_strike_ku,
+            s.upper_strike_vol,
+            s.maturity_years,
+            s.risk_free_rate,
+            s.dividend_yield,
+            true,
+        );
+    let p = coup + nmax * cap;
     let d = p + hi;
     DeSpiegeleerMandatoryConvertibleDecsReport {
         max_conversion_ratio_lower: nmax,
@@ -499,19 +520,6 @@ pub struct DeSpiegeleerCbSoftCallMakeWholeReport<T: Real = f64> {
     pub convertible_bond_fair_value: T,
 }
 
-fn evaluate_despiegeleer_cb_soft_call_make_whole_bs_call<T: Real>(
-    s: T,
-    k: T,
-    std: T,
-    drift_t: T,
-    s_df_q: T,
-    df_r: T,
-) -> T {
-    let d1 = ((s / k).ln() + drift_t) / std;
-    let d2 = d1 - std;
-    s_df_q * norm_cdf(d1) - k * df_r * norm_cdf(d2)
-}
-
 pub fn evaluate_despiegeleer_cb_soft_call_make_whole<T: Real>(
     spec: &DeSpiegeleerCbSoftCallMakeWholeSpec<T>,
 ) -> DeSpiegeleerCbSoftCallMakeWholeReport<T> {
@@ -522,13 +530,18 @@ pub fn evaluate_despiegeleer_cb_soft_call_make_whole<T: Real>(
     let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
     let sig = spec.equity_volatility_sigma.max_val(T::from_f64(1e-4));
     let y = spec.risky_bond_yield_y;
-    let sqrt_t = t.sqrt();
-    let std = sig * sqrt_t;
-    let drift_t = (spec.risk_free_rate_r - spec.dividend_and_borrow_cost_q
-        + T::from_f64(0.5) * sig * sig)
-        * t;
-    let s_df_q = s0 * (-spec.dividend_and_borrow_cost_q * t).exp();
-    let df_r = (-spec.risk_free_rate_r * t).exp();
+    let std = sig * t.sqrt();
+    let call = |strike| {
+        black_scholes_price(
+            s0,
+            strike,
+            sig,
+            t,
+            spec.risk_free_rate_r,
+            spec.dividend_and_borrow_cost_q,
+            true,
+        )
+    };
 
     let k_conv = par / cr;
     let b_soft = k_conv * trig_mult;
@@ -541,25 +554,17 @@ pub fn evaluate_despiegeleer_cb_soft_call_make_whole<T: Real>(
 
     // Embedded conversion call struck at effective floor strike K_eff = BondFloor / CR:
     let k_eff = (bond_floor / cr).max_val(T::from_f64(1e-4));
-    let conv_call = cr
-        * evaluate_despiegeleer_cb_soft_call_make_whole_bs_call(
-            s0, k_eff, std, drift_t, s_df_q, df_r,
-        );
+    let conv_call = cr * call(k_eff);
 
     // Provisional soft-call cap above B_soft (weighted by M-of-N excursion damping):
-    let soft_call_value = evaluate_despiegeleer_cb_soft_call_make_whole_bs_call(
-        s0, b_soft, std, drift_t, s_df_q, df_r,
-    );
+    let soft_call_value = call(b_soft);
     let soft_cap_raw = cr * soft_call_value;
-    let excursion_prob = (-T::from_f64(0.35) * sig * sqrt_t).exp();
+    let excursion_prob = (-T::from_f64(0.35) * std).exp();
     let soft_call_reduction = T::from_f64(0.5) * excursion_prob * soft_cap_raw;
 
     // Make-whole bonus shares protection PV when called or acquired above K_conv:
-    let mw_pv = spec.make_whole_max_bonus_shares
-        * (evaluate_despiegeleer_cb_soft_call_make_whole_bs_call(
-            s0, k_conv, std, drift_t, s_df_q, df_r,
-        ) - soft_call_value)
-            .max_val(T::zero());
+    let mw_pv =
+        spec.make_whole_max_bonus_shares * (call(k_conv) - soft_call_value).max_val(T::zero());
 
     let cb_val = bond_floor + conv_call - soft_call_reduction + mw_pv;
 
@@ -1646,14 +1651,17 @@ pub fn price_parisian_step_up_reset_convertible<T: Real>(
     );
     assert_finite([spec.rate, spec.div_yield], "finite rate required");
     let [total_price, debt_component] = parisian_step_up_reset_value(spec, steps);
-    let no_reset_step_up_price = parisian_step_up_reset_value(
-        &ParisianStepUpResetConvertibleSpec {
-            max_reset_tiers: 0,
-            step_up_coupon_boost: T::zero(),
-            ..spec.clone()
-        },
-        steps,
-    )[0];
+    let no_reset_step_up_price = if spec.max_reset_tiers == 0 {
+        total_price
+    } else {
+        parisian_step_up_reset_value(
+            &ParisianStepUpResetConvertibleSpec {
+                max_reset_tiers: 0,
+                ..spec.clone()
+            },
+            steps,
+        )[0]
+    };
     ParisianStepUpResetConvertibleReport {
         total_price,
         debt_component,
@@ -1668,87 +1676,96 @@ fn parisian_step_up_reset_value<T: Real>(
     steps: usize,
 ) -> [T; 2] {
     let dt = spec.maturity / steps as f64;
-    let (up, down, p) = validated_crr_step(spec.rate - spec.div_yield, spec.vol, dt);
-    let q = T::one() - p;
+    let (up, down, weights) = CrrWeights::validated(spec.rate - spec.div_yield, spec.vol, dt);
     let (rf, risky) = tf_step_discounts(spec.rate, spec.credit_spread, dt);
     let strikes: Vec<T> = (0..=spec.max_reset_tiers)
         .map(|tier| {
-            spec.initial_conversion_price
-                - (spec.initial_conversion_price - spec.reset_floor_price)
-                    * (tier as f64 / spec.max_reset_tiers.max(1) as f64)
+            if tier == 0 {
+                spec.initial_conversion_price
+            } else if tier == spec.max_reset_tiers {
+                spec.reset_floor_price
+            } else {
+                spec.initial_conversion_price
+                    - (spec.initial_conversion_price - spec.reset_floor_price)
+                        * (tier as f64 / spec.max_reset_tiers as f64)
+            }
         })
         .collect();
-    let call_width = spec.call_excursion_steps + 1;
-    let reset_width = if spec.max_reset_tiers == 0 {
+    // A close cannot be both above the call level and below the reset
+    // level. Keep the zero history, then positive call and reset ages.
+    // A completed reset changes tier, and a completed call has the same
+    // next observation as a call one close short of its window.
+    let calls = spec.call_excursion_steps;
+    let resets = if spec.max_reset_tiers == 0 {
         1
     } else {
-        spec.reset_excursion_steps + 1
+        spec.reset_excursion_steps
     };
-    let states = strikes.len() * call_width * reset_width;
-    let state_index = |tier, call, reset| (tier * call_width + call) * reset_width + reset;
+    let width = calls + resets - 1;
+    let states = strikes.len() * width;
     let mut next = vec![[T::zero(); 2]; (steps + 1) * states];
-    let mut current = next.clone();
+    let mut current = vec![[T::zero(); 2]; states];
+    let ratios: Vec<_> = strikes.iter().map(|&k| spec.face_value / k).collect();
+    let mut conversions = vec![T::zero(); strikes.len()];
+    let coupons = [
+        spec.base_coupon_rate,
+        spec.base_coupon_rate + spec.step_up_coupon_boost,
+    ]
+    .map(|rate| spec.face_value * rate * dt);
     for n in (0..=steps).rev() {
         for j in 0..=n {
             let spot = spec.spot * up.powf((n - j) as f64) * down.powf(j as f64);
-            for (tier, &strike) in strikes.iter().enumerate() {
-                let above_call = spot.val() >= (spec.call_trigger_ratio * strike).val();
-                let below_reset = tier < spec.max_reset_tiers
-                    && spot.val() <= (spec.reset_trigger_ratio * strike).val();
-                for call in 0..call_width {
-                    for reset in 0..reset_width {
-                        let mut active_call = if above_call {
-                            (call + 1).min(spec.call_excursion_steps)
-                        } else {
-                            0
-                        };
-                        let mut active_reset = if below_reset {
-                            (reset + 1).min(spec.reset_excursion_steps)
-                        } else {
-                            0
-                        };
-                        let mut active_tier = tier;
-                        if below_reset && active_reset == spec.reset_excursion_steps {
-                            active_tier += 1;
-                            active_call = 0;
-                            active_reset = 0;
-                        }
-                        let conversion = spec.face_value / strikes[active_tier] * spot;
-                        let coupon = spec.face_value
-                            * (spec.base_coupon_rate
-                                + if active_tier > 0 {
-                                    spec.step_up_coupon_boost
-                                } else {
-                                    T::zero()
-                                })
-                            * dt;
-                        let value = if n == steps {
-                            tf_redemption(conversion, spec.face_value + coupon)
-                        } else {
-                            let index =
-                                j * states + state_index(active_tier, active_call, active_reset);
-                            let expected = std::array::from_fn(|m| {
-                                p * next[index][m] + q * next[index + states][m]
-                            });
-                            tf_exercise(
-                                tf_discount(
-                                    expected,
-                                    if n > 0 { coupon } else { T::zero() },
-                                    rf,
-                                    risky,
-                                ),
-                                conversion,
-                                (active_call == spec.call_excursion_steps)
-                                    .then_some(spec.call_price),
-                                spec.put_price,
-                            )
-                        };
-                        current[j * states + state_index(tier, call, reset)] = value;
+            for (conversion, &ratio) in conversions.iter_mut().zip(&ratios) {
+                *conversion = ratio * spot;
+            }
+            let value = |tier: usize, age: usize, callable: bool| {
+                let conversion = conversions[tier];
+                let coupon = coupons[usize::from(tier > 0)];
+                if n == steps {
+                    return tf_redemption(conversion, spec.face_value + coupon);
+                }
+                let index = j * states + tier * width + age;
+                tf_exercise(
+                    weights.tf_discount(
+                        [next[index], next[index + states]],
+                        if n > 0 { coupon } else { T::zero() },
+                        rf,
+                        risky,
+                    ),
+                    conversion,
+                    callable.then_some(spec.call_price),
+                    spec.put_price,
+                )
+            };
+            for (tier, row) in current.chunks_exact_mut(width).enumerate() {
+                let strike = strikes[tier].val();
+                if spot.val() >= spec.call_trigger_ratio.val() * strike {
+                    for (age, claim) in row[..calls].iter_mut().enumerate() {
+                        *claim = value(tier, (age + 1).min(calls - 1), age + 1 == calls);
                     }
+                    let restart = row[0];
+                    row[calls..].fill(restart);
+                } else if tier < spec.max_reset_tiers
+                    && spot.val() <= spec.reset_trigger_ratio.val() * strike
+                {
+                    let advance = |age| {
+                        if age + 1 == resets {
+                            value(tier + 1, 0, false)
+                        } else {
+                            value(tier, calls + age, false)
+                        }
+                    };
+                    row[..calls].fill(advance(0));
+                    for (i, claim) in row[calls..].iter_mut().enumerate() {
+                        *claim = advance(i + 1);
+                    }
+                } else {
+                    row.fill(value(tier, 0, false));
                 }
             }
+            // Later nodes only read children j+1 and above.
+            next[j * states..(j + 1) * states].copy_from_slice(&current);
         }
-        std::mem::swap(&mut next, &mut current);
     }
     assert!(
         next[0].iter().all(|v| v.val().is_finite()),

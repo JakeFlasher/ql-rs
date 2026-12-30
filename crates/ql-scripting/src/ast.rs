@@ -183,12 +183,16 @@ impl ScriptedProduct {
                         expr: Expr::Add(Box::new(Expr::Var(0)), Box::new(Expr::Var(1))),
                     },
                     Stmt::Autocall {
-                        // A capped coupon reaches the target exactly.  Shift the
-                        // fuzzy trigger by one half-width so that reaching the
-                        // cap is an unambiguous full autocall (rather than the
-                        // 50% weight assigned to the centre of a fuzzy step).
-                        spot_expr: Expr::Add(Box::new(Expr::Var(0)), Box::new(Expr::Const(w))),
-                        barrier: target,
+                        // Reaching the cap redeems in full. Apply the shift
+                        // to the gap so even sub-ULP widths reach the band edge.
+                        spot_expr: Expr::Add(
+                            Box::new(Expr::Sub(
+                                Box::new(Expr::Var(0)),
+                                Box::new(Expr::Const(target)),
+                            )),
+                            Box::new(Expr::Const(w)),
+                        ),
+                        barrier: 0.,
                         half_width: w,
                         redemption: Expr::Const(n),
                         discount_time: t,

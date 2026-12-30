@@ -20,8 +20,8 @@ use crate::cg_xva_checkpoint::{
     CgXvaParPullback, CgXvaParQuoteSensitivities, PropagatorVolJacobians,
 };
 use crate::cg_xva_sensi::{
-    CgXvaGradientBundle, CgXvaHazardCurveSpec, CgXvaMarketInputs, CgXvaTradeSpec, CgXvaValuation,
-    CgXvaZeroCurveSpec, time_in_interval,
+    CashflowWindow, CgXvaGradientBundle, CgXvaHazardCurveSpec, CgXvaMarketInputs, CgXvaTradeSpec,
+    CgXvaValuation, CgXvaZeroCurveSpec,
 };
 use crate::cg_xva_simd_aad::CgXvaSimdAadDiagnostics;
 use ql_ad::{CONST_IDX, Dual, Real, TapeScope, TapeVar, TapeVar8};
@@ -137,22 +137,19 @@ impl<T: Real> CamSingleNameCds<T> {
         ccy_curve: &impl YieldTermStructure<T>,
         hazard_curve: &CgXvaHazardCurveSpec<T>,
     ) -> Result<T, CamAmcCubeError> {
+        hazard_curve.validate("CamSingleNameCds hazard_curve")?;
+        validate_schedule(
+            self.start_time,
+            &self.payment_times,
+            &self.accruals,
+            "CamSingleNameCds",
+        )?;
+        if !(0.0..=1.0).contains(&self.recovery_rate) {
+            return Err(CamAmcCubeError::InvalidTrade(
+                "CamSingleNameCds recovery_rate must be in [0, 1]".into(),
+            ));
+        }
         TapeScope::rollback_on_err(|| {
-            if self.payment_times.is_empty() || self.payment_times.len() != self.accruals.len() {
-                return Err(CamAmcCubeError::InvalidTrade(
-                    "CamSingleNameCds payment_times and accruals must be non-empty and equal length"
-                        .into(),
-                ));
-            }
-            if !self.recovery_rate.is_finite()
-                || !(0.0..=1.0).contains(&self.recovery_rate)
-                || !self.start_time.is_finite()
-                || self.start_time < 0.0
-            {
-                return Err(CamAmcCubeError::InvalidTrade(
-                    "CamSingleNameCds recovery_rate or start_time invalid".into(),
-                ));
-            }
             let lgd = T::from_f64(1.0 - self.recovery_rate);
             let mut prot = T::zero();
             let mut risky_annuity = T::zero();
@@ -162,15 +159,10 @@ impl<T: Real> CamSingleNameCds<T> {
                 } else {
                     self.payment_times[j - 1]
                 };
-                if !tp.is_finite() || tp <= s_j || !tau.is_finite() || tau <= 0.0 {
-                    return Err(CamAmcCubeError::InvalidTrade(
-                        "CamSingleNameCds schedule times/accruals invalid".into(),
-                    ));
-                }
                 let mid = 0.5 * (s_j + tp);
                 let s0_start = hazard_curve.survival_probability(s_j);
                 let s0_pay = hazard_curve.survival_probability(tp);
-                let d_s = s0_start - s0_pay;
+                let d_s = hazard_curve.interval_default_mass(s_j, tp, s0_start);
                 let df_mid = ccy_curve.discount_factor(mid);
                 let df_pay = ccy_curve.discount_factor(tp);
                 prot += lgd * d_s * df_mid;
@@ -1732,12 +1724,69 @@ pub(crate) fn compute_cr_delta_v<T: Real>(
 // Precomputed Trade Vol/Curve Tables (Generic T: Real and 8-Lane SIMD TapeVar8)
 // ---------------------------------------------------------------------------
 
+/// Integrated Cox hazards. Keeping the interval integral separate preserves
+/// the protection leg when the two absolute survivals round to the same value.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CdsHazard<T> {
+    start: T,
+    pub(crate) pay: T,
+    interval: T,
+}
+
+impl<T: Copy> CdsHazard<T> {
+    fn schedule(c: &CamSingleNameCds, mut integral: impl FnMut(f64, f64) -> T) -> Vec<Self> {
+        let mut prev = c.start_time;
+        let mut start = integral(0., prev);
+        c.payment_times
+            .iter()
+            .map(|&t| {
+                let pay = integral(0., t);
+                let interval = if prev == 0. { pay } else { integral(prev, t) };
+                let period = Self {
+                    start,
+                    pay,
+                    interval,
+                };
+                prev = t;
+                start = pay;
+                period
+            })
+            .collect()
+    }
+}
+
+impl<T> CdsHazard<T>
+where
+    T: Copy
+        + std::ops::Add<Output = T>
+        + std::ops::Sub<Output = T>
+        + std::ops::Mul<Output = T>
+        + std::ops::Neg<Output = T>,
+{
+    /// Cox projections at both endpoints and their signed difference.
+    #[inline]
+    pub(crate) fn project(
+        self,
+        a: T,
+        b: T,
+        exp: impl Fn(T) -> T,
+        exp_m1: impl Fn(T) -> T,
+        select: impl Fn(T, T, T) -> T,
+    ) -> (T, T, T) {
+        let start = exp(a - self.start);
+        let end = exp(b - self.pay);
+        let gap = (a - b) + self.interval;
+        let mass = crate::cg_xva_sensi::signed_default_mass(start, end, gap, exp_m1, select);
+        (start, end, mass)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum TradePrecompEntry<T> {
     None,
     FxOption {
         /// Precomputed $\sqrt{V_{\mathrm{FX}}(t, T)}$ per `eval_idx` (`0` = `t=0`, `m+1` = `exposure_times[m]`),
-        /// `None` when $t \ge T$ or $V_{\mathrm{FX}}(t, T) \le 10^{-30}$.
+        /// `None` at or after expiry. Live zero-variance options keep the right FX vega.
         std_per_eval: Vec<Option<T>>,
     },
     MtmResetXccy {
@@ -1753,9 +1802,7 @@ pub(crate) enum TradePrecompEntry<T> {
         delta_v_mat: T,
     },
     Cds {
-        /// `[period_j]`: $S_0(s_j)$ and $S_0(T_j)$.
-        s0_start: Vec<T>,
-        s0_pay: Vec<T>,
+        hazards: Vec<CdsHazard<T>>,
         /// `[eval_idx][period_j]`: $\Delta V_{\mathrm{cr}}(t, s_j; m_j)$ for $t \le s_j$.
         dv_s_per_eval: Vec<Vec<T>>,
         /// `[period_j]`: $\Delta V_{\mathrm{cr}}(s_j, s_j; m_j)$ for realized $S^{(m_j)}(s_j)$.
@@ -1864,8 +1911,7 @@ impl<T: Real> TradeEvalPrecomp<T> {
                 CgXvaTradeSpec::Cds(c) => {
                     let haz = &extensions.credit_factors[c.cr_idx].hazard_curve;
                     let n_per = c.payment_times.len();
-                    let mut s0_start = Vec::with_capacity(n_per);
-                    let mut s0_pay = Vec::with_capacity(n_per);
+                    let hazards = CdsHazard::schedule(c, |s, t| haz.integrated_hazard(s, t));
                     let mut dv_s_at_start = Vec::with_capacity(n_per);
                     let mut dv_t_mid_at_mid = Vec::with_capacity(n_per);
                     let mut dv_t_pay_at_pay = Vec::with_capacity(n_per);
@@ -1877,8 +1923,6 @@ impl<T: Real> TradeEvalPrecomp<T> {
                         };
                         let t_j = c.payment_times[j];
                         let m_j = 0.5 * (s_j + t_j);
-                        s0_start.push(haz.survival_probability(s_j));
-                        s0_pay.push(haz.survival_probability(t_j));
                         dv_s_at_start.push(compute_cr_delta_v(cam, c.cr_idx, s_j, s_j, m_j));
                         dv_t_mid_at_mid.push(compute_cr_delta_v(cam, c.cr_idx, m_j, t_j, m_j));
                         dv_t_pay_at_pay.push(compute_cr_delta_v(cam, c.cr_idx, t_j, t_j, t_j));
@@ -1919,8 +1963,7 @@ impl<T: Real> TradeEvalPrecomp<T> {
                         dv_t_pay_per_eval.push(r_tp);
                     }
                     TradePrecompEntry::Cds {
-                        s0_start,
-                        s0_pay,
+                        hazards,
                         dv_s_per_eval,
                         dv_s_at_start,
                         dv_t_mid_per_eval,
@@ -2029,7 +2072,7 @@ impl PrefixVolJacobiansExt {
         trades: &[CgXvaTradeSpec],
         mut lin: impl FnMut(&LinearizedScalar) -> S,
         mut inf_g0: impl FnMut(usize, f64) -> S,
-        mut cr_surv: impl FnMut(usize, f64) -> S,
+        mut cr_hazard: impl FnMut(usize, f64, f64) -> S,
     ) -> TradeEvalPrecomp<S> {
         let map_vec = |v: &[LinearizedScalar],
                        f: &mut dyn FnMut(&LinearizedScalar) -> S|
@@ -2081,21 +2124,9 @@ impl PrefixVolJacobiansExt {
                         dv_t_pay_at_pay,
                     },
                 ) => {
-                    let n_per = c.payment_times.len();
-                    let (mut s0_start, mut s0_pay) =
-                        (Vec::with_capacity(n_per), Vec::with_capacity(n_per));
-                    for j in 0..n_per {
-                        let s_j = if j == 0 {
-                            c.start_time
-                        } else {
-                            c.payment_times[j - 1]
-                        };
-                        s0_start.push(cr_surv(c.cr_idx, s_j));
-                        s0_pay.push(cr_surv(c.cr_idx, c.payment_times[j]));
-                    }
+                    let hazards = CdsHazard::schedule(c, |s, t| cr_hazard(c.cr_idx, s, t));
                     TradePrecompEntry::Cds {
-                        s0_start,
-                        s0_pay,
+                        hazards,
                         dv_s_per_eval: map_mat(dv_s_per_eval, &mut lin),
                         dv_s_at_start: map_vec(dv_s_at_start, &mut lin),
                         dv_t_mid_per_eval: map_mat(dv_t_mid_per_eval, &mut lin),
@@ -2122,7 +2153,7 @@ impl PrefixVolJacobiansExt {
             trades,
             |ls| ls.to_tape_var(vol_deltas),
             |i, t| TapeVar::one() / inf_curves_tv[i].discount_factor(t),
-            |k, t| cr_hazards_tv[k].survival_probability(t),
+            |k, s, t| cr_hazards_tv[k].integrated_hazard(s, t),
         )
     }
 
@@ -2132,14 +2163,14 @@ impl PrefixVolJacobiansExt {
         &self,
         trades: &[CgXvaTradeSpec],
         inf_g0_fn: impl Fn(usize, f64) -> TapeVar8,
-        cr_surv_fn: impl Fn(usize, f64) -> TapeVar8,
+        cr_hazard_fn: impl Fn(usize, f64, f64) -> TapeVar8,
         vol_deltas: &[TapeVar8],
     ) -> TradeEvalPrecomp<TapeVar8> {
         self.materialize_precomp(
             trades,
             |ls| ls.to_tape_var8(vol_deltas),
             inf_g0_fn,
-            cr_surv_fn,
+            cr_hazard_fn,
         )
     }
 }
@@ -2593,102 +2624,17 @@ pub(crate) fn compute_prefix_vol_corr_jacobians_ext(
 // Generic <T: Real> Pricing & Interval Cashflows for FxOption, MtmResetXccy, Zciis, Cds
 // ---------------------------------------------------------------------------
 
-/// Cancellation-free scalar local jet `(price, delta, interval, vega)` for discounted Black76
-/// in `(F = s_df, K = k_dd, s = std)` when `0 <= s <= 1e-4` (matching `ql_vol::small_near_option`).
-/// Satisfies exact put-call parity `call - put == F - K` in value and every first derivative.
-pub(crate) fn black76_small_std_jet_f64(
-    f: f64,
-    k: f64,
-    s: f64,
-    is_call: bool,
-) -> (f64, f64, f64, f64) {
-    let dk = f - k;
-    let inv_sqrt_tau = 1.0 / std::f64::consts::TAU.sqrt();
-    if s <= 0.0 {
-        if dk.abs() <= 1e-14 * k.max(f).max(1.0) {
-            let delta = if is_call { 0.5 } else { -0.5 };
-            let mid = 0.5 * (f + k);
-            return (0.0, delta, 0.0, mid * inv_sqrt_tau);
-        }
-        return if dk > 0.0 {
-            if is_call {
-                (dk, 1.0, 0.0, 0.0)
-            } else {
-                (0.0, 0.0, 0.0, 0.0)
-            }
-        } else if is_call {
-            (0.0, 0.0, 0.0, 0.0)
-        } else {
-            (-dk, -1.0, 0.0, 0.0)
-        };
-    }
-    let r = dk / k;
-    if r == 0.0 {
-        let s2 = s * s;
-        let poly = 1.0 + s2 * (s2 / 640.0 - 1.0 / 24.0);
-        let dpoly = 1.0 + s2 * (5.0 * s2 / 640.0 - 3.0 / 24.0);
-        let mid = 0.5 * (f + k);
-        let price = mid * s * poly * inv_sqrt_tau;
-        let vega = mid * dpoly * inv_sqrt_tau;
-        let interval = s * poly * inv_sqrt_tau;
-        let delta = if is_call { 0.5 } else { -0.5 };
-        return (price, delta, interval, vega);
-    }
-    let log = r.ln_1p();
-    let u = if r.abs() < f64::MIN_POSITIVE && (k * s).is_normal() {
-        dk / (k * s)
-    } else if r.abs() < f64::MIN_POSITIVE {
-        (dk / s) / k
+/// Black on discounted legs. At zero variance the fixed-ATM volatility
+/// tangent and the symmetric spot subgradient have separate conventions.
+pub(crate) fn fx_option_value<T: Real>(f: T, k: T, std: T, call: bool) -> T {
+    if std.val() == 0. && f.val() == k.val() {
+        let d = f - k;
+        let mid = f - d * 0.5;
+        ql_vol::black76_undiscounted(mid, mid, std, T::one(), call)
+            + d * if call { 0.5 } else { -0.5 }
     } else {
-        log / s
-    };
-    if u.abs() > 96.0 {
-        return if dk > 0.0 {
-            if is_call {
-                (dk, 1.0, 0.0, 0.0)
-            } else {
-                (0.0, 0.0, 0.0, 0.0)
-            }
-        } else if is_call {
-            (0.0, 0.0, 0.0, 0.0)
-        } else {
-            (-dk, -1.0, 0.0, 0.0)
-        };
+        ql_vol::black76_undiscounted(f, k, std, T::one(), call)
     }
-    let (d1, d2) = (u + 0.5 * s, u - 0.5 * s);
-    let phi_u = (-0.5 * u * u).exp() * inv_sqrt_tau;
-    let phi_d1 = (-0.5 * d1 * d1).exp() * inv_sqrt_tau;
-    let vega = f * phi_d1;
-    let (l2, s2) = (log * log, s * s);
-    let correction = 1.0 + (l2 - s2) / 24.0 + (l2 * l2 - 6.0 * s2 * l2 + 3.0 * s2 * s2) / 1920.0;
-    let interval = (phi_u * s) * correction;
-    let delta = if is_call {
-        d1.norm_cdf()
-    } else {
-        -(-d1).norm_cdf()
-    };
-    let price = if u.abs() < 12.0 {
-        if is_call {
-            dk.mul_add(d2.norm_cdf(), (f * s * phi_u) * correction)
-        } else {
-            (-dk).mul_add((-d1).norm_cdf(), (k * s * phi_u) * correction)
-        }
-    } else {
-        let inv = 1.0 / (u * u);
-        let mut term = inv;
-        let mut j_sum = term;
-        for n in 1..48 {
-            term *= -(2 * n + 1) as f64 * inv;
-            j_sum += term;
-            if term.abs() <= f64::EPSILON * j_sum.abs() {
-                break;
-            }
-        }
-        let time_value = (f * s * phi_u) * j_sum.max(0.0);
-        let intrinsic = if is_call { dk.max(0.0) } else { (-dk).max(0.0) };
-        intrinsic + time_value
-    };
-    (price, delta, interval, vega)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2716,36 +2662,7 @@ pub(crate) fn eval_fx_option_at<T: Real>(
     let s_df = s_fx * d_for;
     let k_dd = d_dom * T::from_f64(opt.strike);
 
-    let unit_pv = if let Some(std) = std_opt {
-        if std.val() <= 1e-4 {
-            let (f0, k0, s0) = (s_df.val(), k_dd.val(), std.val());
-            let (price, delta, interval, vega) = black76_small_std_jet_f64(f0, k0, s0, opt.is_call);
-            let d = s_df - k_dd;
-            let dk = f0 - k0;
-            T::from_f64(price)
-                + (d - T::from_f64(dk)) * T::from_f64(delta)
-                + (k_dd - T::from_f64(k0)) * T::from_f64(interval)
-                + (std - T::from_f64(s0)) * T::from_f64(vega)
-        } else {
-            let log_m = (s_df / k_dd).ln();
-            let d1 = log_m / std + std * T::from_f64(0.5);
-            let d2 = d1 - std;
-            if opt.is_call {
-                s_df * d1.norm_cdf() - k_dd * d2.norm_cdf()
-            } else {
-                k_dd * (-d2).norm_cdf() - s_df * (-d1).norm_cdf()
-            }
-        }
-    } else {
-        let diff = s_df - k_dd;
-        if opt.is_call {
-            if diff.val() >= 0.0 { diff } else { T::zero() }
-        } else if diff.val() >= 0.0 {
-            T::zero()
-        } else {
-            -diff
-        }
-    };
+    let unit_pv = fx_option_value(s_df, k_dd, std_opt.unwrap_or_else(T::zero), opt.is_call);
     let signed_notional = if opt.is_long {
         opt.foreign_notional
     } else {
@@ -2758,8 +2675,7 @@ pub(crate) fn eval_fx_option_at<T: Real>(
 pub(crate) fn eval_fx_option_cashflows_in_interval<T: Real>(
     cam: &CrossAssetModel<T>,
     opt: &CamFxOption<f64>,
-    t_lo: f64,
-    t_hi: f64,
+    window: CashflowWindow,
     sim_grid: &[f64],
     states: &[T],
     state_stride: usize,
@@ -2767,7 +2683,7 @@ pub(crate) fn eval_fx_option_cashflows_in_interval<T: Real>(
     num_stride: usize,
     n0_hi: T,
 ) -> T {
-    if !time_in_interval(opt.expiry, t_lo, t_hi) {
+    if !window.contains(opt.expiry) {
         return T::zero();
     }
     let Some(pk) = nearest_time_index(sim_grid, opt.expiry) else {
@@ -2790,7 +2706,7 @@ pub(crate) fn eval_fx_option_cashflows_in_interval<T: Real>(
         -opt.foreign_notional
     };
     let cf_dom = payoff * T::from_f64(signed_notional);
-    if opt.expiry < t_hi - time_tol(t_hi) {
+    if window.needs_carry(opt.expiry) {
         cf_dom * (n0_hi / numeraires[pk * num_stride])
     } else {
         cf_dom
@@ -2867,6 +2783,7 @@ pub(crate) fn eval_mtm_reset_xccy_at<T: Real>(
         };
         let t_j = xccy.payment_times[j];
         let tau_j = T::from_f64(xccy.accruals[j]);
+        let returns_principal = xccy.returns_principal(j);
 
         if s_j <= t_m + time_tol(t_m) {
             let z0_s = state_at_time(z0_idx, s_j).unwrap_or(z0);
@@ -2874,7 +2791,7 @@ pub(crate) fn eval_mtm_reset_xccy_at<T: Real>(
             let p0_now_tj = ir0.discount_bond(c0, t_m, t_j, z0);
             let coupon_plus_ret = match xccy.domestic_leg {
                 XccyLegKind::Fixed { rate } => {
-                    let principal_ret = if xccy.exchange_final_notional {
+                    let principal_ret = if returns_principal {
                         T::one()
                     } else {
                         T::zero()
@@ -2883,7 +2800,7 @@ pub(crate) fn eval_mtm_reset_xccy_at<T: Real>(
                 }
                 XccyLegKind::Floating { spread } => {
                     let p0_s_tj = ir0.discount_bond(c0, s_j, t_j, z0_s);
-                    let extra = if xccy.exchange_final_notional {
+                    let extra = if returns_principal {
                         T::zero()
                     } else {
                         -T::one()
@@ -2900,7 +2817,7 @@ pub(crate) fn eval_mtm_reset_xccy_at<T: Real>(
 
             match xccy.domestic_leg {
                 XccyLegKind::Fixed { rate } => {
-                    let mult = if xccy.exchange_final_notional {
+                    let mult = if returns_principal {
                         1.0 + rate * xccy.accruals[j]
                     } else {
                         rate * xccy.accruals[j]
@@ -2909,7 +2826,7 @@ pub(crate) fn eval_mtm_reset_xccy_at<T: Real>(
                 }
                 XccyLegKind::Floating { spread } => {
                     dom_pv += nf * s_fx * pf_sj;
-                    let a_mult = if xccy.exchange_final_notional {
+                    let a_mult = if returns_principal {
                         spread * xccy.accruals[j]
                     } else {
                         spread * xccy.accruals[j] - 1.0
@@ -2921,7 +2838,7 @@ pub(crate) fn eval_mtm_reset_xccy_at<T: Real>(
             }
         }
 
-        if xccy.exchange_final_notional && j + 1 < n_periods {
+        if j + 1 < n_periods {
             dom_pv -= nf * s_fx * irf.discount_bond(cf, t_m, t_j, zf);
         }
     }
@@ -2939,8 +2856,7 @@ pub(crate) fn eval_mtm_reset_xccy_cashflows_in_interval<T: Real>(
     cam: &CrossAssetModel<T>,
     curves: &[ZeroCurve<T>],
     xccy: &CamFxResetSwap<f64>,
-    t_lo: f64,
-    t_hi: f64,
+    window: CashflowWindow,
     sim_grid: &[f64],
     states: &[T],
     state_stride: usize,
@@ -2961,8 +2877,7 @@ pub(crate) fn eval_mtm_reset_xccy_cashflows_in_interval<T: Real>(
         xccy.foreign_leg,
         xccy.exchange_initial_notional,
         xccy.exchange_final_notional,
-        t_lo,
-        t_hi,
+        window,
         sim_grid,
         states,
         state_stride,
@@ -2979,12 +2894,12 @@ pub(crate) fn eval_mtm_reset_xccy_cashflows_in_interval<T: Real>(
     let mut dom_cf = T::zero();
 
     if xccy.exchange_initial_notional
-        && time_in_interval(xccy.start_time, t_lo, t_hi)
+        && window.contains(xccy.start_time)
         && let Some(pk) = nearest_time_index(sim_grid, xccy.start_time)
     {
         let st_tp = &states[pk * state_stride..pk * state_stride + dim];
         let cf = -nf * fx_spot_for_ccy(cam, st_tp, f_ccy);
-        if xccy.start_time < t_hi - time_tol(t_hi) {
+        if window.needs_carry(xccy.start_time) {
             dom_cf += cf * (n0_hi / numeraires[pk * num_stride]);
         } else {
             dom_cf += cf;
@@ -2992,7 +2907,7 @@ pub(crate) fn eval_mtm_reset_xccy_cashflows_in_interval<T: Real>(
     }
 
     for (j, (&tp, &tau)) in xccy.payment_times.iter().zip(&xccy.accruals).enumerate() {
-        if !time_in_interval(tp, t_lo, t_hi) {
+        if !window.contains(tp) {
             continue;
         }
         let Some(pk) = nearest_time_index(sim_grid, tp) else {
@@ -3010,30 +2925,23 @@ pub(crate) fn eval_mtm_reset_xccy_cashflows_in_interval<T: Real>(
         } else {
             (st_tp[z0_idx], fx_spot_for_ccy(cam, st_tp, f_ccy))
         };
+        let returns_principal = xccy.returns_principal(j);
         let coupon_plus_ret = match xccy.domestic_leg {
             XccyLegKind::Fixed { rate } => {
-                let principal = if xccy.exchange_final_notional {
-                    1.0
-                } else {
-                    0.0
-                };
+                let principal = if returns_principal { 1.0 } else { 0.0 };
                 T::from_f64(rate * tau + principal)
             }
             XccyLegKind::Floating { spread } => {
                 let p0_s_tp = ir0.discount_bond(c0, s_j, tp, z0_s);
-                let extra = if xccy.exchange_final_notional {
-                    0.0
-                } else {
-                    -1.0
-                };
+                let extra = if returns_principal { 0.0 } else { -1.0 };
                 T::one() / p0_s_tp + T::from_f64(spread * tau + extra)
             }
         };
         let mut cf_j = nf * fx_s * coupon_plus_ret;
-        if xccy.exchange_final_notional && j + 1 < n_periods {
+        if j + 1 < n_periods {
             cf_j -= nf * fx_spot_for_ccy(cam, st_tp, f_ccy);
         }
-        if tp < t_hi - time_tol(t_hi) {
+        if window.needs_carry(tp) {
             dom_cf += cf_j * (n0_hi / numeraires[pk * num_stride]);
         } else {
             dom_cf += cf_j;
@@ -3088,8 +2996,7 @@ pub(crate) fn eval_zciis_cashflows_in_interval<T: Real>(
     zciis: &CamZeroCouponInflationSwap<f64>,
     g0: T,
     delta_v_mat: T,
-    t_lo: f64,
-    t_hi: f64,
+    window: CashflowWindow,
     sim_grid: &[f64],
     states: &[T],
     state_stride: usize,
@@ -3097,7 +3004,7 @@ pub(crate) fn eval_zciis_cashflows_in_interval<T: Real>(
     num_stride: usize,
     n0_hi: T,
 ) -> T {
-    if !time_in_interval(zciis.maturity, t_lo, t_hi) {
+    if !window.contains(zciis.maturity) {
         return T::zero();
     }
     let Some(pk) = nearest_time_index(sim_grid, zciis.maturity) else {
@@ -3118,7 +3025,7 @@ pub(crate) fn eval_zciis_cashflows_in_interval<T: Real>(
             fixed_factor - index_ratio
         };
     let cf_dom = cf_ccy * fx_spot_for_ccy(cam, st_tp, ccy);
-    if zciis.maturity < t_hi - time_tol(t_hi) {
+    if window.needs_carry(zciis.maturity) {
         cf_dom * (n0_hi / numeraires[pk * num_stride])
     } else {
         cf_dom
@@ -3130,8 +3037,7 @@ pub(crate) fn eval_cds_at_cg<T: Real>(
     cam: &CrossAssetModel<T>,
     curves: &[ZeroCurve<T>],
     cds: &CamSingleNameCds<f64>,
-    s0_start: &[T],
-    s0_pay: &[T],
+    hazards: &[CdsHazard<T>],
     dv_s: &[T],
     dv_s_at_start: &[T],
     dv_t_mid: &[T],
@@ -3170,24 +3076,25 @@ pub(crate) fn eval_cds_at_cg<T: Real>(
         let h_tj = cr_comp.h(t_j);
 
         // Surviving coupon at T_j.
-        let q_pay = s0_pay[j] * (-h_tj * z_cr + y_cr + dv_t_pay[j]).exp();
+        let q_pay = (-h_tj * z_cr + y_cr + dv_t_pay[j] - hazards[j].pay).exp();
         let p_pay = ir_c.discount_bond(curve_c, t_m, t_j, z_c);
         raw_ccy_pv -= T::from_f64(cds.spread * tau_j) * q_pay * p_pay;
 
         // Protection minus accrued-on-default settling at midpoint m_j.
         if t_m < m_j - time_tol(m_j) {
             let h_sj = cr_comp.h(s_j);
-            let q_start = if s_j <= t_m + time_tol(t_m) {
+            let a = if s_j <= t_m + time_tol(t_m) {
                 let z_s = state_at_time(z_cr_idx, s_j).unwrap_or(z_cr);
                 let y_s = state_at_time(y_cr_idx, s_j).unwrap_or(y_cr);
-                s0_start[j] * (-h_sj * z_s + y_s + dv_s_at_start[j]).exp()
+                -h_sj * z_s + y_s + dv_s_at_start[j]
             } else {
-                s0_start[j] * (-h_sj * z_cr + y_cr + dv_s[j]).exp()
+                -h_sj * z_cr + y_cr + dv_s[j]
             };
-            let q_end_mid = s0_pay[j] * (-h_tj * z_cr + y_cr + dv_t_mid[j]).exp();
+            let b = -h_tj * z_cr + y_cr + dv_t_mid[j];
+            let (_, _, mass) = hazards[j].project(a, b, T::exp, T::exp_m1, T::select_ge_zero);
             let p_mid = ir_c.discount_bond(curve_c, t_m, m_j, z_c);
             let net_def_coeff = lgd - 0.5 * cds.spread * tau_j;
-            raw_ccy_pv += T::from_f64(net_def_coeff) * (q_start - q_end_mid) * p_mid;
+            raw_ccy_pv += T::from_f64(net_def_coeff) * mass * p_mid;
         }
     }
 
@@ -3203,13 +3110,11 @@ pub(crate) fn eval_cds_at_cg<T: Real>(
 pub(crate) fn eval_cds_cashflows_in_interval<T: Real>(
     cam: &CrossAssetModel<T>,
     cds: &CamSingleNameCds<f64>,
-    s0_start: &[T],
-    s0_pay: &[T],
+    hazards: &[CdsHazard<T>],
     dv_s_at_start: &[T],
     dv_t_mid_at_mid: &[T],
     dv_t_pay_at_pay: &[T],
-    t_lo: f64,
-    t_hi: f64,
+    window: CashflowWindow,
     sim_grid: &[f64],
     states: &[T],
     state_stride: usize,
@@ -3240,7 +3145,7 @@ pub(crate) fn eval_cds_cashflows_in_interval<T: Real>(
         let h_tj = cr_comp.h(t_j);
 
         // Cox-projected default settlement (protection minus accrued-on-default) at midpoint m_j.
-        if time_in_interval(m_j, t_lo, t_hi)
+        if window.contains(m_j)
             && let Some(pk_mid) = nearest_time_index(sim_grid, m_j)
         {
             let st_mid = &states[pk_mid * state_stride..pk_mid * state_stride + dim];
@@ -3250,15 +3155,12 @@ pub(crate) fn eval_cds_cashflows_in_interval<T: Real>(
             } else {
                 (st_mid[z_cr_idx], st_mid[y_cr_idx])
             };
-            let q_start = s0_start[j] * (-h_sj * z_s + y_s + dv_s_at_start[j]).exp();
-            let q_end_mid = s0_pay[j]
-                * (-h_tj * st_mid[z_cr_idx] + st_mid[y_cr_idx] + dv_t_mid_at_mid[j]).exp();
+            let a = -h_sj * z_s + y_s + dv_s_at_start[j];
+            let b = -h_tj * st_mid[z_cr_idx] + st_mid[y_cr_idx] + dv_t_mid_at_mid[j];
+            let (_, _, mass) = hazards[j].project(a, b, T::exp, T::exp_m1, T::select_ge_zero);
             let net_def_coeff = T::from_f64(lgd - 0.5 * cds.spread * tau_j);
-            let cf_dom = signed_notional
-                * net_def_coeff
-                * (q_start - q_end_mid)
-                * fx_spot_for_ccy(cam, st_mid, ccy);
-            if m_j < t_hi - time_tol(t_hi) {
+            let cf_dom = signed_notional * net_def_coeff * mass * fx_spot_for_ccy(cam, st_mid, ccy);
+            if window.needs_carry(m_j) {
                 total += cf_dom * (n0_hi / numeraires[pk_mid * num_stride]);
             } else {
                 total += cf_dom;
@@ -3266,17 +3168,18 @@ pub(crate) fn eval_cds_cashflows_in_interval<T: Real>(
         }
 
         // Surviving coupon at payment date T_j.
-        if time_in_interval(t_j, t_lo, t_hi)
+        if window.contains(t_j)
             && let Some(pk_pay) = nearest_time_index(sim_grid, t_j)
         {
             let st_pay = &states[pk_pay * state_stride..pk_pay * state_stride + dim];
-            let q_pay = s0_pay[j]
-                * (-h_tj * st_pay[z_cr_idx] + st_pay[y_cr_idx] + dv_t_pay_at_pay[j]).exp();
+            let q_pay = (-h_tj * st_pay[z_cr_idx] + st_pay[y_cr_idx] + dv_t_pay_at_pay[j]
+                - hazards[j].pay)
+                .exp();
             let cf_dom = -signed_notional
                 * T::from_f64(cds.spread * tau_j)
                 * q_pay
                 * fx_spot_for_ccy(cam, st_pay, ccy);
-            if t_j < t_hi - time_tol(t_hi) {
+            if window.needs_carry(t_j) {
                 total += cf_dom * (n0_hi / numeraires[pk_pay * num_stride]);
             } else {
                 total += cf_dom;

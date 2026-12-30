@@ -116,6 +116,43 @@ fn exchange_option_has_margrabe_limit_and_negative_strike_calls_can_be_certain()
 }
 
 #[test]
+fn fixed_legs_cancel_before_the_products_are_rounded() {
+    // (10^8 - 1)(10^8 + 1) = 10^16 - 1.
+    let result = price(
+        &[99_999_999., 1.],
+        &[100_000_001., -1e16],
+        &[vec![0.; 2], vec![0.; 2]],
+        0.,
+        1.,
+        Put,
+        ChoiConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(result.price, 1.);
+    assert_eq!(result.forward_deltas, [-100_000_001., 1e16]);
+}
+
+#[test]
+fn deterministic_offsets_preserve_small_legs_and_the_residual_strike() {
+    let cfg = ChoiConfig::default();
+    let mut cov = vec![vec![0.; 3]; 3];
+    let forwards = [1e16, 1., 1e16];
+    let weights = [1., 1., -1.];
+    let det = price(&forwards, &weights, &cov, 0., 1., Call, cfg).unwrap();
+    assert_eq!(det.price, 1.);
+    assert_eq!(det.forward_deltas, weights);
+    let wide = price(&[1e300, 1e-100, 1e300], &weights, &cov, 0., 1., Call, cfg).unwrap();
+    assert_eq!(wide.price, 1e-100);
+    // The two fixed legs cancel. The remaining call must retain its unit strike.
+    cov[1][1] = 0.04;
+    for kind in [Call, Put] {
+        let out = price(&forwards, &weights, &cov, 1., 1., kind, cfg).unwrap();
+        let vanilla = ql_vol::black76_price(1., 1., 0.2, 1., 1., kind.is_call());
+        close(out.price, vanilla, 1e-14);
+    }
+}
+
+#[test]
 fn deterministic_and_one_factor_have_exact_prices_and_discounted_forward_deltas() {
     let cfg = ChoiConfig::default();
     let cov = [vec![0.04, 0.], vec![0., 0.]];
@@ -259,4 +296,68 @@ fn exchange_limit_uses_represented_covariance_increment() {
         close(res.price, expected, expected * 1e-14);
         assert_eq!(res.integration_nodes, 1);
     }
+}
+
+#[test]
+fn single_factor_and_exchange_put_deltas_keep_the_exercised_tail() {
+    // At a ten-sigma spread, subtracting one from the call delta returns zero.
+    let f = 100. * 2f64.exp();
+    for sigma in [0.2, 0.1] {
+        let v = sigma * sigma;
+        let d1 = 2. / sigma + sigma * 0.5;
+        let d2 = d1 - sigma;
+        for (f2, w2, cov, k) in [
+            (1., 1., [vec![v, 0.], vec![0., 0.]], 101.),
+            (100., -1., [vec![v / 2., 0.], vec![0., v / 2.]], 0.),
+        ] {
+            let p = price(
+                &[f, f2],
+                &[1., w2],
+                &cov,
+                k,
+                0.95,
+                Put,
+                ChoiConfig::default(),
+            )
+            .unwrap();
+            assert!(p.price > 0.);
+            for (d, expected) in p.forward_deltas.iter().zip([
+                -0.95 * ql_math::norm_cdf(-d1),
+                -0.95 * w2 * ql_math::norm_cdf(-d2),
+            ]) {
+                close(d / expected, 1., 2e-13);
+            }
+        }
+    }
+}
+
+#[test]
+fn analytic_basket_preserves_a_weighted_gap_and_extreme_discount() {
+    let v = price(
+        &[99_999_999.],
+        &[100_000_001.],
+        &[vec![1e-40]],
+        1e16,
+        1.,
+        Put,
+        ChoiConfig::default(),
+    )
+    .unwrap();
+    // (10^8 - 1)(10^8 + 1) = 10^16 - 1 with conditional standard deviation 1e-4.
+    assert_eq!(v.price, 1.);
+    assert_eq!(v.forward_deltas, [-100_000_001.]);
+    let strike = (-8.4f64).exp();
+    let v = price(
+        &[1.],
+        &[1.],
+        &[vec![0.04]],
+        strike,
+        1e200,
+        Put,
+        ChoiConfig::default(),
+    )
+    .unwrap();
+    let exact = ql_vol::black76_price(1., strike, 0.2, 1., 1e200, false);
+    assert!(exact > 0. && v.forward_deltas[0] < 0.);
+    close(v.price / exact, 1., 2e-12);
 }

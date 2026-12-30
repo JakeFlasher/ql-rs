@@ -1,11 +1,17 @@
-//! ORE Standardized Market Risk Capital (`SMRC`) engine and Multi-State Credit
+//! Standardized Market Risk Capital (`SMRC`) engine and Multi-State Credit
 //! Rating NPV Aggregator (`MultiStateNPVCalculator`).
+//!
+//! SMRC uses ORE-style maturity bands on supplied signed rows. FX rows
+//! describe one notional per hedging set. The blended gross/net rule and
+//! credit extension are local conventions.
 //!
 //! Both engines are fully generic over `T: Real` for forward (`Dual`) and reverse
 //! (`TapeVar` / `ArenaTape`) automatic differentiation, and every fallible `<T: Real>`
 //! entry point wraps execution in `ql_ad::TapeScope::rollback_on_err`.
 
-use ql_ad::{Real, TapeScope};
+use crate::risk_measures::dot;
+use ql_ad::{Jet2Term, Real, ScaledJetCoeff as Wide, TapeScope};
+use ql_math::sample_moments::{OrderedRiskSum, OrderedSum};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -80,15 +86,41 @@ fn lookup_fx<T: Real>(code: &str, base_ccy: &str, fx_to_base: &BTreeMap<String, 
 }
 
 #[inline]
-fn abs_ad<T: Real>(x: T, smooth_eps: f64) -> T {
-    if smooth_eps > 0.0 {
-        let eps = T::from_f64(smooth_eps);
-        (x * x + eps * eps).sqrt() - eps
-    } else if x.val() >= 0.0 {
-        x
-    } else {
-        -x
+pub(crate) fn abs_ad<T: Real>(x: T, smooth_eps: f64) -> T {
+    if smooth_eps == 0. {
+        return x.abs();
     }
+    // Rationalize hypot(x, eps) - eps before rounding to cash units.
+    let scale = x.val().abs().max(smooth_eps);
+    let r = Wide::from_f64((x.val() / scale).hypot(smooth_eps / scale)) * scale;
+    let v = Wide::from_f64(x.val());
+    let relative = Wide::from_f64(smooth_eps) / r;
+    let value = (v * v / (r + Wide::from_f64(smooth_eps))).to_f64();
+    let g = v / r;
+    let h = relative * relative / r;
+    if T::derivative_order() > 2 {
+        // Write the new radius as r + g·dx + d. Squaring both sides
+        // gives 2r·d = (eps/r)² dx² − 2g·dx·d − d². Each substitution
+        // recovers another order without subtracting nearly equal radii.
+        let dx = x - x.val();
+        let mut d = T::zero();
+        for _ in 1..T::derivative_order() {
+            d = T::sum_products(&[
+                (h * 0.5, [dx, dx]),
+                (-g / r, [dx, d]),
+                (Wide::from_f64(-0.5) / r, [d, d]),
+            ]);
+        }
+        return T::from_f64(value) + T::sum_products(&[(g, [dx]), (Wide::from_f64(1.), [d])]);
+    }
+    T::lift_jet2(
+        &[x],
+        value,
+        &Jet2Term {
+            grad: [g],
+            hess: [[h]],
+        },
+    )
 }
 
 #[inline]
@@ -388,6 +420,8 @@ pub struct SmrcBucketReport<T: Real = f64> {
     pub gross_notional_base: T,
     pub net_weighted_charge: T,
     pub gross_weighted_charge: T,
+    /// Net charge divided by gross charge (one for zero gross). Applying
+    /// smooth absolute values before summing can make this exceed one.
     pub net_to_gross_ratio: T,
     pub capital_charge: T,
 }
@@ -415,6 +449,67 @@ pub struct SmrcCapitalReport<T: Real = f64> {
     pub total_net_charge: T,
     pub total_capital: T,
     pub total_rwa: T,
+}
+
+// Keep the low part of each conversion until the signed hedge is
+// netted. For active positions contract changes before rounding them.
+#[derive(Default)]
+struct ConvertedCash<T: Real> {
+    cash: OrderedSum<f64>,
+    changes: Vec<(Wide, [T; 2])>,
+}
+
+impl<T: Real> ConvertedCash<T> {
+    fn add(&mut self, value: T, fx: T) {
+        let v = value.val();
+        let base = v * fx.val();
+        self.cash.add(base);
+        if fx.val() != 1. {
+            let low = v.mul_add(fx.val(), -base);
+            if low != 0. {
+                self.cash.add(low);
+            }
+        }
+        // (v−v₀)f + v₀(f−f₀) includes the mixed derivative once.
+        if value.has_nonzero_derivative_lanes() {
+            self.changes.push((Wide::from_f64(1.), [value - v, fx]));
+        }
+        if fx.has_nonzero_derivative_lanes() && v != 0. {
+            self.changes
+                .push((Wide::from_f64(v), [fx - fx.val(), T::one()]));
+        }
+    }
+
+    fn value(&self) -> T {
+        let base = T::from_f64(self.cash.value());
+        if self.changes.is_empty() {
+            base
+        } else {
+            base + T::sum_products(&self.changes)
+        }
+    }
+}
+
+#[derive(Default)]
+struct CapitalTotals<T: Real> {
+    gross: OrderedRiskSum<T>,
+    net: OrderedRiskSum<T>,
+    capital: OrderedRiskSum<T>,
+    assets: BTreeMap<SmrcAssetClass, OrderedRiskSum<T>>,
+}
+impl<T: Real> CapitalTotals<T> {
+    fn add(&mut self, class: SmrcAssetClass, gross: T, net: T, capital: T) {
+        self.gross.add(gross);
+        self.net.add(net);
+        self.capital.add(capital);
+        self.assets.entry(class).or_default().add(capital);
+    }
+    fn by_class(self) -> BTreeMap<SmrcAssetClass, T> {
+        self.assets
+            .into_iter()
+            .map(|(class, capital)| (class, capital.value()))
+            .collect()
+    }
 }
 
 /// ORE Standardized Market Risk Capital (`SMRC`) calculator.
@@ -465,14 +560,14 @@ impl SmrcCapitalCalculator {
             type BucketKey<'a> = (&'a str, SmrcAssetClass, Cow<'a, str>, &'static str);
             struct BucketAccum<T: Real> {
                 risk_weight: f64,
-                net_signed_notional: T,
-                gross_notional: T,
-                net_signed_weighted: T,
-                gross_weighted: T,
+                net_signed_notional: ConvertedCash<T>,
+                gross_notional: OrderedRiskSum<T>,
+                gross_weighted: OrderedRiskSum<T>,
             }
 
             let mut bucket_map: BTreeMap<BucketKey<'_>, BucketAccum<T>> = BTreeMap::new();
-            let mut ns_meta: BTreeMap<&str, (usize, T)> = BTreeMap::new();
+            let mut ns_meta: BTreeMap<&str, (usize, ConvertedCash<T>, CapitalTotals<T>)> =
+                BTreeMap::new();
 
             for tr in trades {
                 let tid = tr.trade_id.trim();
@@ -520,78 +615,53 @@ impl SmrcCapitalCalculator {
                 );
                 let asset_class = tr.trade_kind.asset_class();
                 let notional_base = tr.signed_notional * fx_notional;
-                let npv_base = tr.npv * fx_npv;
                 let weighted = notional_base * T::from_f64(rw);
 
-                ns_meta
-                    .entry(nsid)
-                    .and_modify(|(cnt, npv_sum)| {
-                        *cnt += 1;
-                        *npv_sum += npv_base;
-                    })
-                    .or_insert((1, npv_base));
-
+                let (count, npvs, _) = ns_meta.entry(nsid).or_default();
+                *count += 1;
+                npvs.add(tr.npv, fx_npv);
                 let key = (nsid, asset_class, ascii_uppercase(hset), band_label);
-                let abs_n = abs_ad(notional_base, eps);
-                let abs_w = abs_ad(weighted, eps);
-                bucket_map
-                    .entry(key)
-                    .and_modify(|acc| {
-                        acc.net_signed_notional += notional_base;
-                        acc.gross_notional += abs_n;
-                        acc.net_signed_weighted += weighted;
-                        acc.gross_weighted += abs_w;
-                    })
-                    .or_insert(BucketAccum {
-                        risk_weight: rw,
-                        net_signed_notional: notional_base,
-                        gross_notional: abs_n,
-                        net_signed_weighted: weighted,
-                        gross_weighted: abs_w,
-                    });
+                let acc = bucket_map.entry(key).or_insert_with(|| BucketAccum {
+                    risk_weight: rw,
+                    net_signed_notional: ConvertedCash::default(),
+                    gross_notional: OrderedRiskSum::default(),
+                    gross_weighted: OrderedRiskSum::default(),
+                });
+                acc.net_signed_notional.add(tr.signed_notional, fx_notional);
+                acc.gross_notional.add(abs_ad(notional_base, eps));
+                acc.gross_weighted.add(abs_ad(weighted, eps));
             }
 
             let w_net = T::from_f64(self.net_weight);
             let w_gross = T::from_f64(self.gross_weight);
 
             let mut buckets = Vec::with_capacity(bucket_map.len());
-            let mut netting_sets: BTreeMap<String, SmrcNettingSetReport<T>> = ns_meta
-                .into_iter()
-                .map(|(nsid, (trade_count, total_npv_base))| {
-                    (
-                        nsid.to_string(),
-                        SmrcNettingSetReport {
-                            netting_set_id: nsid.to_string(),
-                            trade_count,
-                            total_npv_base,
-                            gross_charge: T::zero(),
-                            net_charge: T::zero(),
-                            total_capital: T::zero(),
-                            asset_class_capital: BTreeMap::new(),
-                        },
-                    )
-                })
-                .collect();
-            let mut asset_class_capital: BTreeMap<SmrcAssetClass, T> = BTreeMap::new();
-            let mut total_gross_charge = T::zero();
-            let mut total_net_charge = T::zero();
-            let mut total_capital = T::zero();
+            let mut totals = CapitalTotals::default();
 
             for ((nsid, asset_class, hedging_set, maturity_band), acc) in bucket_map {
-                if !acc.net_signed_notional.all_lanes_finite()
-                    || !acc.gross_notional.all_lanes_finite()
+                let net_signed_notional_base = acc.net_signed_notional.value();
+                // All positions in the maturity band have one weight.
+                // Apply it after the signed hedge has been netted.
+                let net_weighted = net_signed_notional_base * acc.risk_weight;
+                let gross_notional = acc.gross_notional.value();
+                let gross_charge = acc.gross_weighted.value();
+                if ![
+                    net_signed_notional_base,
+                    gross_notional,
+                    net_weighted,
+                    gross_charge,
+                ]
+                .iter()
+                .all(Real::all_lanes_finite)
                 {
                     return Err(SmrcMultiStateError::NonFiniteInput(format!(
                         "netting set '{nsid}' SMRC notionals"
                     )));
                 }
-                let net_charge = abs_ad(acc.net_signed_weighted, eps);
-                let gross_charge = acc.gross_weighted;
+                let net_charge = abs_ad(net_weighted, eps);
                 let ngr = if gross_charge.val() > 0.0 {
                     let ratio = net_charge / gross_charge;
-                    if ratio.val() < 0.0 {
-                        T::zero()
-                    } else if ratio.val() > 1.0 {
+                    if eps == 0. && ratio.val() > 1.0 {
                         T::one()
                     } else {
                         ratio
@@ -601,24 +671,9 @@ impl SmrcCapitalCalculator {
                 };
                 let capital = w_net * net_charge + w_gross * gross_charge;
 
-                total_gross_charge += gross_charge;
-                total_net_charge += net_charge;
-                total_capital += capital;
-
-                asset_class_capital
-                    .entry(asset_class)
-                    .and_modify(|v| *v += capital)
-                    .or_insert(capital);
-
-                if let Some(ns_rep) = netting_sets.get_mut(nsid) {
-                    ns_rep.gross_charge += gross_charge;
-                    ns_rep.net_charge += net_charge;
-                    ns_rep.total_capital += capital;
-                    ns_rep
-                        .asset_class_capital
-                        .entry(asset_class)
-                        .and_modify(|v| *v += capital)
-                        .or_insert(capital);
+                totals.add(asset_class, gross_charge, net_charge, capital);
+                if let Some((_, _, ns)) = ns_meta.get_mut(nsid) {
+                    ns.add(asset_class, gross_charge, net_charge, capital);
                 }
 
                 buckets.push(SmrcBucketReport {
@@ -627,8 +682,8 @@ impl SmrcCapitalCalculator {
                     hedging_set: hedging_set.into_owned(),
                     maturity_band: maturity_band.to_string(),
                     risk_weight: acc.risk_weight,
-                    net_signed_notional_base: acc.net_signed_notional,
-                    gross_notional_base: acc.gross_notional,
+                    net_signed_notional_base,
+                    gross_notional_base: gross_notional,
                     net_weighted_charge: net_charge,
                     gross_weighted_charge: gross_charge,
                     net_to_gross_ratio: ngr,
@@ -636,12 +691,51 @@ impl SmrcCapitalCalculator {
                 });
             }
 
+            let netting_sets: BTreeMap<_, _> = ns_meta
+                .into_iter()
+                .map(|(id, (trade_count, npvs, ns))| {
+                    (
+                        id.to_string(),
+                        SmrcNettingSetReport {
+                            netting_set_id: id.to_string(),
+                            trade_count,
+                            total_npv_base: npvs.value(),
+                            gross_charge: ns.gross.value(),
+                            net_charge: ns.net.value(),
+                            total_capital: ns.capital.value(),
+                            asset_class_capital: ns.by_class(),
+                        },
+                    )
+                })
+                .collect();
+            let total_gross_charge = totals.gross.value();
+            let total_net_charge = totals.net.value();
+            let total_capital = totals.capital.value();
+            let asset_class_capital = totals.by_class();
             let total_rwa = total_capital * T::from_f64(self.config.rwa_multiplier);
-            if !total_capital.all_lanes_finite()
-                || !total_rwa.all_lanes_finite()
-                || netting_sets
-                    .values()
-                    .any(|ns| !ns.total_npv_base.all_lanes_finite())
+            if ![
+                total_capital,
+                total_rwa,
+                total_net_charge,
+                total_gross_charge,
+            ]
+            .iter()
+            .all(Real::all_lanes_finite)
+                || buckets
+                    .iter()
+                    .any(|b| !b.net_to_gross_ratio.all_lanes_finite())
+                || !asset_class_capital.values().all(Real::all_lanes_finite)
+                || netting_sets.values().any(|ns| {
+                    ![
+                        ns.total_npv_base,
+                        ns.gross_charge,
+                        ns.net_charge,
+                        ns.total_capital,
+                    ]
+                    .iter()
+                    .all(Real::all_lanes_finite)
+                        || !ns.asset_class_capital.values().all(Real::all_lanes_finite)
+                })
             {
                 return Err(SmrcMultiStateError::NonFiniteInput(
                     "SMRC capital output".to_string(),
@@ -666,6 +760,46 @@ impl SmrcCapitalCalculator {
 // 2. Multi-State Credit Rating NPV Aggregator & Portfolio Cube
 // ===========================================================================
 
+type ConvertedMark<T> = (Wide, [T; 3]);
+
+fn base_cash<T: Real>(amount: T) -> ConvertedMark<T> {
+    (Wide::from_f64(1.), [amount, T::one(), T::one()])
+}
+
+// Compute the payout and its movement from the same unrounded cash.
+// For unsecured positions, E − LGD (E−C) = C + R (E−C). Carry the
+// smaller coefficient so a tiny recovery or loss survives rounding.
+fn settle_cash<T: Real>(
+    initial: &[ConvertedMark<T>],
+    exposure: &[ConvertedMark<T>],
+    collateral: &[ConvertedMark<T>],
+    recovery: T,
+    lgd: T,
+    adjustment: T,
+) -> (T, T) {
+    let (anchor, factor) = if recovery.val().abs() <= lgd.val().abs() {
+        (collateral, recovery)
+    } else {
+        (exposure, -lgd)
+    };
+    let scaled = |factor, (w, [amount, multiplier, fx]): ConvertedMark<T>| {
+        (w, [amount, multiplier, fx, factor])
+    };
+    let mut terms =
+        Vec::with_capacity(anchor.len() + exposure.len() + collateral.len() + initial.len() + 1);
+    for (cash, scale) in [
+        (anchor, T::one()),
+        (exposure, factor),
+        (collateral, -factor),
+    ] {
+        terms.extend(cash.iter().map(|&term| scaled(scale, term)));
+    }
+    terms.push(scaled(T::one(), base_cash(adjustment)));
+    let value = T::sum_products(&terms);
+    terms.extend(initial.iter().map(|&term| scaled(-T::one(), term)));
+    (value, T::sum_products(&terms))
+}
+
 /// Optional CSA collateralization specification for a netting set.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MultiStateCsaSpec<T: Real = f64> {
@@ -673,12 +807,13 @@ pub struct MultiStateCsaSpec<T: Real = f64> {
     pub threshold_receive: T,
     /// Bank posting threshold $H_{\text{pay}} \ge 0$.
     pub threshold_pay: T,
-    /// Minimum Transfer Amount $\mathrm{MTA} \ge 0$.
+    /// Minimum transfer amount. A call or post reaching this amount settles in full.
     pub mta: T,
-    /// Independent Amount / Initial Margin held ($\ge 0$).
+    /// Independent amount already held separately from variation margin ($\ge 0$).
     pub independent_amount: T,
     /// Optional explicit collateral balance $C_0$ already held prior to migration shock.
-    /// When `None`, derived from initial-state netting-set NPV via the effective CSA threshold.
+    /// Includes independent amounts. When absent, derive a single variation
+    /// margin transfer from zero against the initial mark and add held IA.
     pub initial_collateral: Option<T>,
 }
 
@@ -727,14 +862,49 @@ impl<T: Real> MultiStateCsaSpec<T> {
         Ok(())
     }
 
-    fn held_collateral(&self, pre_default_npv: T) -> T {
-        if let Some(c0) = self.initial_collateral {
-            return c0;
-        }
-        let eff_rcv = self.threshold_receive + self.mta;
-        let eff_pay = self.threshold_pay + self.mta;
-        pos_part_ad(pre_default_npv - eff_rcv) - pos_part_ad(-pre_default_npv - eff_pay)
-            + self.independent_amount
+    // Keep the balance in original currencies until close-out. A
+    // small threshold can vanish in C even when the loss is material.
+    fn collateral(
+        &self,
+        initial: &[ConvertedMark<T>],
+        closeout: &[ConvertedMark<T>],
+        exposure: T,
+    ) -> (T, T, T, Vec<ConvertedMark<T>>) {
+        let cash = if let Some(balance) = self.initial_collateral {
+            vec![base_cash(balance)]
+        } else {
+            let call = T::sum_products(initial).val() >= 0.;
+            let threshold = if call {
+                self.threshold_receive
+            } else {
+                -self.threshold_pay
+            };
+            let mut terms = initial.to_vec();
+            terms.push(base_cash(-threshold));
+            let transfer = T::sum_products(&terms);
+            let due = if call {
+                transfer.val()
+            } else {
+                -transfer.val()
+            };
+            if due <= 0. || due < self.mta.val() {
+                terms.clear();
+            }
+            terms.push(base_cash(self.independent_amount));
+            terms
+        };
+        let balance = T::sum_products(&cash);
+        let mut terms = closeout.to_vec();
+        terms.extend(cash.iter().map(|&(w, x)| (-w, x)));
+        let unsecured = pos_part_ad(T::sum_products(&terms));
+        let ratio = if exposure.val() > 0. {
+            unsecured / exposure
+        } else if unsecured.val() > 0. {
+            T::one()
+        } else {
+            T::zero()
+        };
+        (balance, unsecured, ratio, cash)
     }
 }
 
@@ -770,8 +940,15 @@ pub struct MultiStateTradeValuation<T: Real = f64> {
     /// Optional recovery rate $R_i \in [0, 1]$ used to compute absorbed default state $K - 1$
     /// at the netted close-out level: $V_{\text{NS}, K-1} = E_{\text{NS}} - (1 - \bar{R}) (E_{\text{NS}} - C_0)^+$
     /// where $E_{\text{NS}} = \sum_{i \in \text{NS}} E_i$ and $E_i$ defaults to $V_{i, s_0}$.
+    /// In a mixed set, recovery trades carry absolute exposure weights.
+    /// An explicit payout contributes its amount and positive exposure to
+    /// the recovery numerator and denominator only for a positive exposure.
+    /// In an all-explicit set a CSA scales the default movement only
+    /// for positive net initial value. A nonpositive mark provides no
+    /// recovery fraction, so the supplied payouts stand.
     pub recovery_rate: Option<T>,
-    /// Optional explicit close-out exposure $E_i$ for default recovery calculation.
+    /// Optional explicit close-out exposure $E_i$ in trade currency.
+    /// Requires a recovery rate, as full-state rows specify their own default payout.
     pub default_exposure_override: Option<T>,
     /// Trade multiplier (default `1.0`, matching ORE `MultiStateNPVCalculator`).
     pub multiplier: T,
@@ -830,9 +1007,40 @@ impl<T: Real> MultiStateTradeValuation<T> {
         self.fx_to_base = fx_to_base;
         self
     }
+
+    fn cash(&self, mark: T) -> ConvertedMark<T> {
+        (Wide::from_f64(1.), [mark, self.multiplier, self.fx_to_base])
+    }
+
+    fn in_base(&self, mark: T) -> T {
+        if self.fx_to_base.val() == 1. && !self.fx_to_base.has_nonzero_derivative_lanes() {
+            mark * self.multiplier
+        } else {
+            T::sum_products(&[self.cash(mark)])
+        }
+    }
+
+    fn movement(&self, mark: T, initial: T) -> T {
+        if !mark.has_nonzero_derivative_lanes() && !initial.has_nonzero_derivative_lanes() {
+            let (a, b) = (mark.val(), initial.val());
+            let delta = a - b;
+            // FastTwoSum residual test. Reuse an exact passive difference.
+            let exact = if a.abs() >= b.abs() {
+                a - delta == b
+            } else {
+                b + delta == a
+            };
+            if exact {
+                return self.in_base(T::from_f64(delta));
+            }
+        }
+        T::sum_products(&[self.cash(mark), self.cash(-initial)])
+    }
 }
 
-/// Euler / component migration risk attribution for one trade inside a netting set.
+/// Component migration risk attribution for one trade inside a netting set.
+/// With fixed collateral terms these additive allocations can differ from
+/// derivatives with respect to the trade multipliers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MultiStateTradeAttribution<T: Real = f64> {
     pub trade_id: String,
@@ -862,7 +1070,11 @@ pub struct MultiStateNettingSetReport<T: Real = f64> {
     pub collateral_held: T,
     /// Uncollateralized default exposure ratio $(E_{\text{NS}} - C_0)^+ / E_{\text{NS}}$
     /// (`1` when uncollateralized; may exceed `1` when $C_0 < 0$ unsegregated VM is posted).
+    /// For nonpositive net exposure with a CSA, the indicator of positive
+    /// unsecured exposure is reported in place of division. This indicator
+    /// is informational and does not scale explicit payouts.
     pub uncollateralized_default_ratio: T,
+    /// Movements are netted before rounding the separate cash balances.
     /// Migration P&L vector $\Delta V_s = V_{\text{net}, s} - V_{\text{net}, s_0}$ (length `K`).
     pub migration_pnl_by_state: Vec<T>,
     /// Migration loss vector $L_s = -\Delta V_s$ (length `K`).
@@ -879,7 +1091,9 @@ pub struct MultiStateNettingSetReport<T: Real = f64> {
     pub migration_expected_shortfall: T,
     /// Exact discrete ES tail probability weights $w_s^{\text{ES}}$ ($\sum_s w_s^{\text{ES}} = 1$).
     pub es_state_weights: Vec<T>,
-    /// Trade-level Euler / component attributions (summing exactly to netting-set EMVA, VaR, ES).
+    /// Trade-level Euler / component attributions. These are additive before
+    /// rounding. Net figures retain small movements between offsetting trades
+    /// even if the displayed allocations are too large to represent them.
     pub trade_attributions: Vec<MultiStateTradeAttribution<T>>,
 }
 
@@ -893,7 +1107,8 @@ pub struct MultiStateHorizonReport<T: Real = f64> {
     pub total_initial_state_npv: T,
     pub total_expected_npv: T,
     pub total_expected_migration_adjustment: T,
-    /// Conservative additive sum of netting-set migration VaR across netting sets.
+    /// Sum of netting-set VaRs. Without a joint migration model this
+    /// need not bound portfolio VaR.
     pub sum_netting_set_var: T,
     /// Conservative additive sum of netting-set migration ES across netting sets.
     pub sum_netting_set_expected_shortfall: T,
@@ -938,19 +1153,7 @@ impl<T: Real> MultiStatePortfolioCube<T> {
                     times.len()
                 )));
             }
-            let labels = match state_labels {
-                Some(v) => {
-                    if v.len() != n_states {
-                        return Err(SmrcMultiStateError::InvalidConfig(format!(
-                            "state_labels length {} != n_states {}",
-                            v.len(),
-                            n_states
-                        )));
-                    }
-                    v
-                }
-                None => default_state_labels(n_states),
-            };
+            let labels = resolve_state_labels(n_states, state_labels)?;
             for (k, trades) in horizon_trades.iter().enumerate() {
                 for tr in trades {
                     validate_trade_shape(tr, n_states, k)?;
@@ -1008,13 +1211,26 @@ pub struct MultiStateNpvAggregator<T: Real = f64> {
     default_csa: Option<MultiStateCsaSpec<T>>,
 }
 
-fn default_state_labels(n_states: usize) -> Vec<String> {
-    let mut labels = Vec::with_capacity(n_states);
+fn resolve_state_labels(n_states: usize, supplied: Option<Vec<String>>) -> Res<Vec<String>> {
+    if let Some(labels) = supplied {
+        if labels.len() != n_states {
+            return Err(SmrcMultiStateError::InvalidConfig(format!(
+                "state_labels length {} != n_states {}",
+                labels.len(),
+                n_states
+            )));
+        }
+        return Ok(labels);
+    }
+    let mut labels = Vec::new();
+    labels
+        .try_reserve_exact(n_states)
+        .map_err(|_| SmrcMultiStateError::InvalidConfig("state label capacity overflow".into()))?;
     for s in 0..(n_states - 1) {
         labels.push(format!("R{s}"));
     }
     labels.push("D".to_string());
-    labels
+    Ok(labels)
 }
 
 fn validate_trade_shape<T: Real>(
@@ -1044,6 +1260,18 @@ fn validate_trade_shape<T: Real>(
             "trade '{tid}' state_npvs"
         )));
     }
+    if let Some(exposure) = tr.default_exposure_override {
+        if !exposure.all_lanes_finite() {
+            return Err(SmrcMultiStateError::NonFiniteInput(format!(
+                "trade '{tid}' default_exposure_override"
+            )));
+        }
+        if tr.recovery_rate.is_none() {
+            return Err(SmrcMultiStateError::InvalidInput(format!(
+                "trade '{tid}' default_exposure_override requires a recovery rate"
+            )));
+        }
+    }
     match tr.recovery_rate {
         None => {
             if tr.state_npvs.len() != n_states {
@@ -1070,13 +1298,6 @@ fn validate_trade_shape<T: Real>(
                 return Err(SmrcMultiStateError::InvalidInput(format!(
                     "trade '{tid}' recovery_rate must lie in [0, 1], got {}",
                     r.val()
-                )));
-            }
-            if let Some(exp) = tr.default_exposure_override
-                && !exp.all_lanes_finite()
-            {
-                return Err(SmrcMultiStateError::NonFiniteInput(format!(
-                    "trade '{tid}' default_exposure_override"
                 )));
             }
         }
@@ -1166,18 +1387,16 @@ fn discrete_var_es_and_weights<T: Real>(
     let mut ord: Vec<usize> = (0..k).collect();
     ord.sort_unstable_by(|&a, &b| losses[a].val().total_cmp(&losses[b].val()).then(a.cmp(&b)));
 
-    // A fixed absolute epsilon can erase the entire tail at high confidence.
-    let mut cdf = 0.0;
-    let mut compensation = 0.0;
+    // Compare signed distances. Rounding F(x) to alpha first can select
+    // the wrong loss when the next atom is smaller than one ulp of alpha.
+    let mut distance = OrderedSum::default();
+    distance.add(-alpha);
     let mut quantile = 0;
     for (m, &s) in ord.iter().enumerate() {
         if probs[s].val() > 0.0 {
             quantile = m;
-            let adjusted = probs[s].val() - compensation;
-            let next = cdf + adjusted;
-            compensation = (next - cdf) - adjusted;
-            cdf = next;
-            if cdf >= alpha {
+            distance.add(probs[s].val());
+            if distance.value() >= 0. {
                 break;
             }
         }
@@ -1185,9 +1404,8 @@ fn discrete_var_es_and_weights<T: Real>(
 
     let tie_block = |pivot: usize| {
         let loss = losses[ord[pivot]].val();
-        let tol = 1e-14 * (1.0 + loss.abs());
-        let start = ord.partition_point(|&s| loss - losses[s].val() > tol);
-        let end = ord.partition_point(|&s| losses[s].val() - loss <= tol);
+        let start = ord.partition_point(|&s| losses[s].val() < loss);
+        let end = ord.partition_point(|&s| losses[s].val() <= loss);
         start..end
     };
     let split_mass = |weights: &mut [T], block: &[usize], mass: T| {
@@ -1196,7 +1414,12 @@ fn discrete_var_es_and_weights<T: Real>(
         if positive.clone().next().is_none() {
             weights[first] = mass;
         } else {
-            let sum = positive.fold(probs[first], |acc, s| acc + probs[s]);
+            let mut total = OrderedRiskSum::default();
+            total.add(probs[first]);
+            for s in positive {
+                total.add(probs[s]);
+            }
+            let sum = total.value();
             for &s in block {
                 if probs[s].val() > 0.0 {
                     weights[s] = mass * (probs[s] / sum);
@@ -1211,26 +1434,27 @@ fn discrete_var_es_and_weights<T: Real>(
     // Fill ES from the worst losses down. At an exact boundary the lowest
     // included loss absorbs the residual, preserving the right derivative.
     let mut es_weights = vec![T::zero(); k];
-    let inv_tail = T::from_f64(1.0 / (1.0 - alpha));
-    let mut tail_probability = 0.0;
+    let tail = 1. - alpha;
+    let mut distance = OrderedSum::default();
+    distance.add(-tail);
     let mut cutoff = var_block;
     for m in (cutoff.end..k).rev() {
-        tail_probability += probs[ord[m]].val();
-        if tail_probability >= 1.0 - alpha {
+        distance.add(probs[ord[m]].val());
+        if distance.value() >= 0. {
             cutoff = tie_block(m);
             break;
         }
     }
-    let mut filled = T::zero();
+    let mut remaining = OrderedRiskSum::default();
+    remaining.add(T::from_f64(tail));
     for &s in &ord[cutoff.end..] {
-        let w = probs[s] * inv_tail;
-        es_weights[s] = w;
-        filled += w;
+        es_weights[s] = probs[s] / tail;
+        remaining.add(-probs[s]);
     }
-    split_mass(&mut es_weights, &ord[cutoff], T::one() - filled);
+    split_mass(&mut es_weights, &ord[cutoff], remaining.value() / tail);
 
-    let var = (0..k).fold(T::zero(), |acc, s| acc + var_weights[s] * losses[s]);
-    let es = (0..k).fold(T::zero(), |acc, s| acc + es_weights[s] * losses[s]);
+    let var = dot(&var_weights, losses);
+    let es = dot(&es_weights, losses);
     (var, es, var_weights, es_weights)
 }
 
@@ -1254,19 +1478,7 @@ impl<T: Real> MultiStateNpvAggregator<T> {
                     "confidence must be finite and lie strictly in (0, 1)".to_string(),
                 ));
             }
-            let labels = match state_labels {
-                Some(v) => {
-                    if v.len() != n_states {
-                        return Err(SmrcMultiStateError::InvalidConfig(format!(
-                            "state_labels length {} != n_states {}",
-                            v.len(),
-                            n_states
-                        )));
-                    }
-                    v
-                }
-                None => default_state_labels(n_states),
-            };
+            let labels = resolve_state_labels(n_states, state_labels)?;
             if let Some(ref csa) = default_csa {
                 csa.validate("default_csa")?;
             }
@@ -1374,11 +1586,11 @@ impl<T: Real> MultiStateNpvAggregator<T> {
         }
 
         let mut netting_sets = BTreeMap::new();
-        let mut total_initial_state_npv = T::zero();
-        let mut total_expected_npv = T::zero();
-        let mut total_expected_migration_adjustment = T::zero();
-        let mut sum_netting_set_var = T::zero();
-        let mut sum_netting_set_expected_shortfall = T::zero();
+        let mut total_initial_state_npv = OrderedRiskSum::default();
+        let mut total_expected_npv = OrderedRiskSum::default();
+        let mut total_expected_migration_adjustment = OrderedRiskSum::default();
+        let mut sum_netting_set_var = OrderedRiskSum::default();
+        let mut sum_netting_set_expected_shortfall = OrderedRiskSum::default();
 
         for (ns_id, ns_trades) in grouped {
             let cfg = netting_set_configs.get(ns_id).ok_or_else(|| {
@@ -1396,183 +1608,221 @@ impl<T: Real> MultiStateNpvAggregator<T> {
             let s0 = cfg.initial_state;
             let s_ref = if s0 < def_state { s0 } else { def_state - 1 };
 
-            struct TradeNettingData<T: Real> {
-                trade_id: String,
-                non_default_states: Vec<T>,
+            let has_recovery_trade = ns_trades.iter().any(|tr| tr.recovery_rate.is_some());
+            let exposure = |tr: &MultiStateTradeValuation<T>| {
+                tr.default_exposure_override.unwrap_or(tr.state_npvs[s_ref])
+            };
+
+            // Net original-currency marks and movements before rounding
+            // converted amounts. A hedge can be smaller than one unit in
+            // the last place of either leg, including in its FX sensitivity.
+            let mut raw_ns_states = Vec::with_capacity(k_states);
+            let mut migration_pnl_by_state = vec![T::zero(); k_states];
+            let initial_terms: Vec<_> = ns_trades
+                .iter()
+                .map(|tr| tr.cash(tr.state_npvs[s_ref]))
+                .collect();
+            let negative_initial = || initial_terms.iter().map(|&(w, x)| (-w, x));
+            let mut terms = Vec::with_capacity(ns_trades.len());
+            for (s, pnl) in migration_pnl_by_state.iter_mut().enumerate() {
+                terms.clear();
+                terms.extend(ns_trades.iter().map(|tr| {
+                    let mark = if s == def_state && has_recovery_trade {
+                        exposure(tr)
+                    } else {
+                        tr.state_npvs[s]
+                    };
+                    tr.cash(mark)
+                }));
+                raw_ns_states.push(T::sum_products(&terms));
+                if s != s_ref && s != def_state {
+                    terms.extend(negative_initial());
+                    *pnl = T::sum_products(&terms);
+                }
+            }
+
+            // The final state is the close-out before any recovery losses.
+            let mut default_terms = terms;
+            struct TradeNettingData<'a, T: Real> {
+                trade: &'a MultiStateTradeValuation<T>,
                 closeout_exposure: T,
                 explicit_default: Option<T>,
-                recovery_rate: Option<T>,
             }
+            let trade_data: Vec<_> = ns_trades
+                .into_iter()
+                .map(|tr| TradeNettingData {
+                    trade: tr,
+                    closeout_exposure: tr.in_base(exposure(tr)),
+                    explicit_default: tr.state_npvs.get(def_state).map(|&v| tr.in_base(v)),
+                })
+                .collect();
 
-            let mut trade_data: Vec<TradeNettingData<T>> = Vec::with_capacity(ns_trades.len());
-            let mut raw_ns_states = vec![T::zero(); k_states];
-            let mut has_recovery_trade = false;
-
-            for tr in ns_trades {
-                let scale = tr.multiplier * tr.fx_to_base;
-                // Reserve the final slot for the allocated close-out value.
-                let mut non_default_states = Vec::with_capacity(k_states);
-                for (s, &v) in tr.state_npvs[..def_state].iter().enumerate() {
-                    let scaled = v * scale;
-                    non_default_states.push(scaled);
-                    raw_ns_states[s] += scaled;
-                }
-                let (closeout_exposure, explicit_default, recovery_rate) = match tr.recovery_rate {
-                    None => (
-                        non_default_states[s_ref],
-                        Some(tr.state_npvs[def_state] * scale),
-                        None,
-                    ),
-                    Some(rec) => {
-                        has_recovery_trade = true;
-                        let exp = match tr.default_exposure_override {
-                            Some(e) => e * scale,
-                            None => non_default_states[s_ref],
-                        };
-                        (exp, None, Some(rec))
-                    }
-                };
-                trade_data.push(TradeNettingData {
-                    trade_id: tr.trade_id.trim().to_string(),
-                    non_default_states,
-                    closeout_exposure,
-                    explicit_default,
-                    recovery_rate,
-                });
-            }
-
-            // Apply ISDA netting-set close-out BEFORE default recovery and signed CSA collateral.
+            // Net before applying recovery and collateral to the close-out.
             let (collateral_held, uncoll_ratio, eff_ns_def, trade_eff_defs) = if !has_recovery_trade
             {
-                let raw_def = trade_data
-                    .iter()
-                    .fold(T::zero(), |acc, td| acc + td.explicit_default.unwrap());
-                raw_ns_states[def_state] = raw_def;
-
                 let pre_def_val = raw_ns_states[s0];
-                match csa_opt {
-                    None => {
-                        let defs: Vec<T> = trade_data
-                            .iter()
-                            .map(|td| td.explicit_default.unwrap())
-                            .collect();
-                        (T::zero(), T::one(), raw_def, defs)
+                let scale_explicit = csa_opt.is_some() && pre_def_val.val() > 0.;
+                let initial = if s0 == def_state {
+                    &default_terms[..]
+                } else {
+                    &initial_terms[..]
+                };
+                let (c0, unsecured, ratio, _) = match csa_opt {
+                    None => (T::zero(), T::zero(), T::one(), Vec::new()),
+                    Some(csa) => csa.collateral(initial, initial, pre_def_val),
+                };
+                // V = D + C*(V0−D)/E. Keep both signed collateral
+                // and the explicit payoff when U/E rounds to one.
+                let closeout = |initial, default| {
+                    if !scale_explicit {
+                        return default;
                     }
-                    Some(csa) => {
-                        let c0 = csa.held_collateral(pre_def_val);
-                        let unsecured = pos_part_ad(pre_def_val - c0);
-                        let ratio = if pre_def_val.val() > 0.0 {
-                            unsecured / pre_def_val
-                        } else if unsecured.val() > 0.0 {
-                            T::one()
-                        } else {
-                            T::zero()
-                        };
-                        let eff_def = pre_def_val - ratio * (pre_def_val - raw_def);
-                        let defs: Vec<T> = trade_data
-                            .iter()
-                            .map(|td| {
-                                let exp_def = td.explicit_default.unwrap();
-                                let t0 = if s0 < def_state {
-                                    td.non_default_states[s0]
-                                } else {
-                                    exp_def
-                                };
-                                t0 - ratio * (t0 - exp_def)
-                            })
-                            .collect();
-                        (c0, ratio, eff_def, defs)
+                    if unsecured.val() <= 0. {
+                        return initial;
                     }
-                }
-            } else {
-                let e_ns = trade_data
+                    let unit = Wide::from_f64(1.) / pre_def_val.val();
+                    let amount = T::sum_products(&[
+                        (unit, [default, pre_def_val]),
+                        (unit, [initial, c0]),
+                        (-unit, [default, c0]),
+                    ]);
+                    amount / (pre_def_val / pre_def_val.val())
+                };
+                let eff_def = closeout(pre_def_val, raw_ns_states[def_state]);
+                let factor = if scale_explicit { ratio } else { T::one() };
+                let defs = trade_data
                     .iter()
-                    .fold(T::zero(), |acc, td| acc + td.closeout_exposure);
+                    .map(|td| {
+                        let tr = td.trade;
+                        let default = td.explicit_default.unwrap();
+                        let initial = if s0 == def_state {
+                            default
+                        } else {
+                            td.closeout_exposure
+                        };
+                        (
+                            closeout(initial, default),
+                            tr.movement(tr.state_npvs[def_state], tr.state_npvs[s0]) * factor,
+                        )
+                    })
+                    .collect();
+                default_terms.extend(negative_initial());
+                migration_pnl_by_state[def_state] = T::sum_products(&default_terms) * factor;
+                (c0, ratio, eff_def, defs)
+            } else {
+                let e_ns = raw_ns_states[def_state];
 
-                let mut weights: Vec<T> = Vec::with_capacity(trade_data.len());
-                let mut weighted_lgds: Vec<T> = Vec::with_capacity(trade_data.len());
-                let mut w_ns = T::zero();
-                let mut lgd_num = T::zero();
-                let mut rec_lgd_sum = T::zero();
+                // A common cash unit cancels out of all shares. Normalize
+                // before accumulating gross exposures, which can overflow
+                // even when the net exposure and every payment are finite.
+                let unit = trade_data
+                    .iter()
+                    .map(|td| td.closeout_exposure.val().abs())
+                    .fold(f64::MIN_POSITIVE, f64::max);
+                let mut recoveries = Vec::with_capacity(trade_data.len());
+                let mut weights = OrderedRiskSum::default();
+                let mut payments = OrderedRiskSum::default();
+                let mut losses = OrderedRiskSum::default();
+                let mut rates = OrderedRiskSum::default();
                 let mut rec_count = 0usize;
 
                 for td in &trade_data {
-                    let (w_i, wl_i) = match td.recovery_rate {
+                    let e = td.closeout_exposure;
+                    let (w, wr, loss) = match td.trade.recovery_rate {
                         Some(rec) => {
-                            let lgd_i = T::one() - rec;
-                            let w = abs_ad(td.closeout_exposure, 0.0);
-                            rec_lgd_sum += lgd_i;
+                            let w = e.abs() / unit;
+                            rates.add(rec);
                             rec_count += 1;
-                            (w, w * lgd_i)
+                            (w, w * rec, w * (T::one() - rec))
                         }
-                        None => {
-                            let exp_def = td.explicit_default.unwrap();
-                            if td.closeout_exposure.val() > 0.0 {
-                                (td.closeout_exposure, td.closeout_exposure - exp_def)
-                            } else {
-                                (T::zero(), T::zero())
-                            }
+                        None if e.val() > 0. => {
+                            let w = e / unit;
+                            let wr = td.explicit_default.unwrap() / unit;
+                            (w, wr, w - wr)
                         }
+                        None => (T::zero(), T::zero(), T::zero()),
                     };
-                    w_ns += w_i;
-                    lgd_num += wl_i;
-                    weights.push(w_i);
-                    weighted_lgds.push(wl_i);
+                    weights.add(w);
+                    payments.add(wr);
+                    losses.add(loss);
+                    recoveries.push((w, wr, loss));
                 }
 
-                let eff_lgd = if w_ns.val() > 0.0 {
-                    lgd_num / w_ns
+                // Retain both R and LGD even near zero or full recovery.
+                let w_ns = weights.value();
+                let (recovery, lgd) = if w_ns.val() > 0.0 {
+                    (payments.value() / w_ns, losses.value() / w_ns)
                 } else {
-                    rec_lgd_sum / T::from_f64(rec_count as f64)
+                    let r = rates.value() / rec_count as f64;
+                    (r, T::one() - r)
                 };
 
-                let raw_unsecured = pos_part_ad(e_ns);
-                let raw_def = e_ns - eff_lgd * raw_unsecured;
-                raw_ns_states[def_state] = raw_def;
-
-                let pre_def_val = raw_ns_states[s0];
-                let (c0, unsecured, ratio) = match csa_opt {
-                    None => (T::zero(), raw_unsecured, T::one()),
+                let settle = |collateral: &[ConvertedMark<T>], unsecured: T| {
+                    let (payment, loss) = if unsecured.val() > 0. {
+                        (recovery, lgd)
+                    } else {
+                        (T::one(), T::zero())
+                    };
+                    settle_cash(
+                        &initial_terms,
+                        &default_terms,
+                        collateral,
+                        payment,
+                        loss,
+                        T::zero(),
+                    )
+                };
+                let uncollateralized = settle(&[], pos_part_ad(e_ns));
+                raw_ns_states[def_state] = uncollateralized.0;
+                let (c0, unsecured, ratio, (eff_def, movement)) = match csa_opt {
+                    None => (T::zero(), pos_part_ad(e_ns), T::one(), uncollateralized),
                     Some(csa) => {
-                        let c0 = csa.held_collateral(pre_def_val);
-                        let u = pos_part_ad(e_ns - c0);
-                        let r = if e_ns.val() > 0.0 {
-                            u / e_ns
-                        } else if u.val() > 0.0 {
-                            T::one()
+                        let absorbed = [base_cash(raw_ns_states[s0])];
+                        let initial = if s0 == def_state {
+                            &absorbed[..]
                         } else {
-                            T::zero()
+                            &initial_terms[..]
                         };
-                        (c0, u, r)
+                        let (c0, unsecured, ratio, collateral) =
+                            csa.collateral(initial, &default_terms, e_ns);
+                        (c0, unsecured, ratio, settle(&collateral, unsecured))
                     }
                 };
+                migration_pnl_by_state[def_state] = movement;
 
-                let eff_def = e_ns - eff_lgd * unsecured;
-
-                // Euler-linear trade allocation of netting-set default loss, guaranteeing exact
-                // accounting additivity and exact Euler derivatives in trade multipliers.
+                // Allocate net closeout plus each trade's deviation from
+                // the weighted recovery. A flat or negative book can lose
+                // excess posted collateral without a meaningful U/E ratio.
                 let mut defs = Vec::with_capacity(trade_data.len());
-                for (i, td) in trade_data.iter().enumerate() {
-                    let loss_i = if unsecured.val() <= 0.0 {
-                        T::zero()
-                    } else if e_ns.val() > 0.0 {
-                        if w_ns.val() > 0.0 {
-                            ratio * eff_lgd * td.closeout_exposure
-                                + (unsecured / w_ns) * (weighted_lgds[i] - weights[i] * eff_lgd)
+                for (td, (w, wr, loss)) in trade_data.iter().zip(recoveries) {
+                    let tr = td.trade;
+                    let (payment_fraction, loss_fraction, adjustment) =
+                        if e_ns.val() > 0. && unsecured.val() > 0. {
+                            let deviation = unsecured * ((wr - w * recovery) / w_ns);
+                            let paid = if csa_opt.is_none() {
+                                recovery
+                            } else {
+                                eff_def / e_ns
+                            };
+                            (paid, ratio * lgd, deviation)
                         } else {
-                            ratio * eff_lgd * td.closeout_exposure
-                        }
-                    } else if w_ns.val() > 0.0 {
-                        unsecured * (weighted_lgds[i] / w_ns)
-                    } else {
-                        match td.recovery_rate {
-                            Some(rec) => {
-                                unsecured * ((T::one() - rec) / T::from_f64(rec_count as f64))
-                            }
-                            None => T::zero(),
-                        }
-                    };
-                    defs.push(td.closeout_exposure - loss_i);
+                            let share = if w_ns.val() > 0. {
+                                loss / w_ns
+                            } else if let Some(rec) = td.trade.recovery_rate {
+                                (T::one() - rec) / rec_count as f64
+                            } else {
+                                T::zero()
+                            };
+                            (T::one(), T::zero(), -unsecured * share)
+                        };
+                    defs.push(settle_cash(
+                        &[tr.cash(tr.state_npvs[s_ref])],
+                        &[tr.cash(exposure(tr))],
+                        &[],
+                        payment_fraction,
+                        loss_fraction,
+                        adjustment,
+                    ));
                 }
                 (c0, ratio, eff_def, defs)
             };
@@ -1581,19 +1831,24 @@ impl<T: Real> MultiStateNpvAggregator<T> {
             eff_ns_states[def_state] = eff_ns_def;
 
             let initial_state_npv = eff_ns_states[s0];
-            let mut migration_pnl_by_state = Vec::with_capacity(k_states);
-            let mut migration_loss_by_state = Vec::with_capacity(k_states);
-            let mut expected_npv = T::zero();
-            let mut expected_migration_adjustment = T::zero();
-            for s in 0..k_states {
-                let dv = eff_ns_states[s] - initial_state_npv;
-                migration_pnl_by_state.push(dv);
-                migration_loss_by_state.push(-dv);
-                expected_npv += probs[s] * eff_ns_states[s];
-                expected_migration_adjustment += probs[s] * dv;
+            if s0 == def_state {
+                for (pnl, v) in migration_pnl_by_state.iter_mut().zip(&eff_ns_states) {
+                    *pnl = *v - initial_state_npv;
+                }
             }
+            let migration_loss_by_state: Vec<_> =
+                migration_pnl_by_state.iter().map(|&v| -v).collect();
+            let expected_npv = dot(&probs, &eff_ns_states);
+            let expected_migration_adjustment = dot(&probs, &migration_pnl_by_state);
 
-            if !migration_loss_by_state.iter().all(Real::all_lanes_finite) {
+            if ![collateral_held, uncoll_ratio, expected_npv]
+                .iter()
+                .all(Real::all_lanes_finite)
+                || !raw_ns_states
+                    .iter()
+                    .chain(&migration_loss_by_state)
+                    .all(Real::all_lanes_finite)
+            {
                 return Err(SmrcMultiStateError::NonFiniteInput(format!(
                     "netting set '{ns_id}' migration losses"
                 )));
@@ -1601,32 +1856,45 @@ impl<T: Real> MultiStateNpvAggregator<T> {
             let (migration_var, migration_expected_shortfall, var_weights, es_state_weights) =
                 discrete_var_es_and_weights(&migration_loss_by_state, &probs, self.confidence);
 
-            // Compute exact component / Euler attributions per trade.
+            // Attribute each trade using the same state weights.
             let mut trade_attributions = Vec::with_capacity(trade_data.len());
-            for (td, eff_trade_def) in trade_data.into_iter().zip(trade_eff_defs) {
-                let mut eff_trade = td.non_default_states;
-                eff_trade.push(eff_trade_def);
-                let t0_val = eff_trade[s0];
+            for (td, (value, adjustment)) in trade_data.into_iter().zip(trade_eff_defs) {
+                let tr = td.trade;
+                let trade_id = tr.trade_id.trim().to_string();
+                let mut eff_trade = Vec::with_capacity(k_states);
                 let mut t_pnl = Vec::with_capacity(k_states);
-                let mut t_emva = T::zero();
-                let mut t_var = T::zero();
-                let mut t_es = T::zero();
-                for s in 0..k_states {
-                    let dv_i = eff_trade[s] - t0_val;
-                    let loss_i = -dv_i;
-                    t_pnl.push(dv_i);
-                    t_emva += probs[s] * dv_i;
-                    t_var += var_weights[s] * loss_i;
-                    t_es += es_state_weights[s] * loss_i;
+                for (s, &mark) in tr.state_npvs[..def_state].iter().enumerate() {
+                    let v = tr.in_base(mark);
+                    eff_trade.push(v);
+                    t_pnl.push(if s == s0 {
+                        T::zero()
+                    } else if s0 == def_state {
+                        v - value
+                    } else {
+                        tr.movement(mark, tr.state_npvs[s0])
+                    });
                 }
-                if ![t_emva, t_var, t_es].iter().all(Real::all_lanes_finite) {
+                eff_trade.push(value);
+                t_pnl.push(if s0 == def_state {
+                    T::zero()
+                } else {
+                    adjustment
+                });
+                let t_emva = dot(&probs, &t_pnl);
+                let t_var = -dot(&var_weights, &t_pnl);
+                let t_es = -dot(&es_state_weights, &t_pnl);
+                if ![t_emva, t_var, t_es]
+                    .iter()
+                    .chain(&eff_trade)
+                    .chain(&t_pnl)
+                    .all(Real::all_lanes_finite)
+                {
                     return Err(SmrcMultiStateError::NonFiniteInput(format!(
-                        "trade '{}' migration attribution",
-                        td.trade_id
+                        "trade '{trade_id}' migration attribution"
                     )));
                 }
                 trade_attributions.push(MultiStateTradeAttribution {
-                    trade_id: td.trade_id,
+                    trade_id,
                     effective_state_npvs: eff_trade,
                     migration_pnl_by_state: t_pnl,
                     expected_migration_adjustment: t_emva,
@@ -1644,11 +1912,11 @@ impl<T: Real> MultiStateNpvAggregator<T> {
                 )));
             }
 
-            total_initial_state_npv += initial_state_npv;
-            total_expected_npv += expected_npv;
-            total_expected_migration_adjustment += expected_migration_adjustment;
-            sum_netting_set_var += migration_var;
-            sum_netting_set_expected_shortfall += migration_expected_shortfall;
+            total_initial_state_npv.add(initial_state_npv);
+            total_expected_npv.add(expected_npv);
+            total_expected_migration_adjustment.add(expected_migration_adjustment);
+            sum_netting_set_var.add(migration_var);
+            sum_netting_set_expected_shortfall.add(migration_expected_shortfall);
 
             netting_sets.insert(
                 ns_id.to_string(),
@@ -1673,6 +1941,11 @@ impl<T: Real> MultiStateNpvAggregator<T> {
             );
         }
 
+        let total_initial_state_npv = total_initial_state_npv.value();
+        let total_expected_npv = total_expected_npv.value();
+        let total_expected_migration_adjustment = total_expected_migration_adjustment.value();
+        let sum_netting_set_var = sum_netting_set_var.value();
+        let sum_netting_set_expected_shortfall = sum_netting_set_expected_shortfall.value();
         if ![
             total_initial_state_npv,
             total_expected_npv,

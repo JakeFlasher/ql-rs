@@ -1,7 +1,7 @@
 use super::arena_core::{ACTIVE, ArenaTape, CONST_IDX, SECOND_ORDER_DEMAND, TapeScope, TapeVar};
 use crate::dual::{
-    atan_jet2, cdf0, erf_partials, normal_pdf_jet, pdf0, pow_nonpositive_base_partials, sqrt_jet2,
-    tanh_with_slope,
+    DampedUnary, atan_jet2, frexp_bits, negative_integer_power, pow_nonpositive_base_partials,
+    pow_positive_base_partials, power_in_range, power_wide, sqrt_jet2,
 };
 use crate::scalar::{Jet2Term, RationalJet2Term, Real, ScaledJetCoeff};
 use std::cell::Cell;
@@ -70,37 +70,24 @@ pub(super) fn div_partials_normal(a: TapeVar<f64>, b: TapeVar<f64>, hessian: boo
 // Keep local partials wide until they contract with the incoming jets.
 #[cold]
 #[inline(never)]
-pub(super) fn div_jet2(a: f64, b: f64) -> Jet2Term<2> {
-    let (mb, eb) = libm::frexp(b);
-    let eb = i64::from(eb);
-    let wa = ScaledJetCoeff::from_f64(1.0 / mb).scale_exp2(-eb);
-    let h_ab = ScaledJetCoeff::from_f64(-1.0 / (mb * mb)).scale_exp2(-2 * eb);
-    let (wb, h_bb) = if a == 0.0 {
-        (ScaledJetCoeff::ZERO, ScaledJetCoeff::ZERO)
-    } else {
-        let (ma, ea) = libm::frexp(a);
-        let ea = i64::from(ea);
-        (
-            ScaledJetCoeff::from_f64(-ma / (mb * mb)).scale_exp2(ea - 2 * eb),
-            ScaledJetCoeff::from_f64((2.0 * ma) / (mb * mb * mb)).scale_exp2(ea - 3 * eb),
-        )
-    };
-    Jet2Term {
-        grad: [wa, wb],
-        hess: [[ScaledJetCoeff::ZERO, h_ab], [h_ab, h_bb]],
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn tape_div_wide(a: TapeVar<f64>, b: TapeVar<f64>) -> TapeVar<f64> {
-    TapeVar::lift_jet2(&[a, b], a.val / b.val, &div_jet2(a.val, b.val))
+pub(super) fn div_jet2(a: f64, b: f64) -> [Jet2Term<2>; 2] {
+    // Share 1/b² across both gradients and the mixed derivative.
+    // Split the reciprocal so each part times a or b is itself exact.
+    let inv2 = ScaledJetCoeff::from_f64(1.) / (ScaledJetCoeff::from_f64(b) * b);
+    let twice_q = (ScaledJetCoeff::from_f64(a) / b).scale_exp2(1);
+    [inv2.hi, inv2.lo].map(|part| {
+        let d = ScaledJetCoeff::from_f64(part).scale_exp2(inv2.exp2);
+        Jet2Term {
+            grad: [d * b, -d * a],
+            hess: [[ScaledJetCoeff::ZERO, -d], [-d, d * twice_q]],
+        }
+    })
 }
 
 #[cold]
 #[inline(never)]
 fn tape_div_scalar_wide(a: TapeVar<f64>, b: f64) -> TapeVar<f64> {
-    let (m, e) = libm::frexp(b);
+    let (m, e) = frexp_bits(b);
     let term = Jet2Term {
         grad: [ScaledJetCoeff::from_f64(1.0 / m).scale_exp2(-i64::from(e))],
         hess: [[ScaledJetCoeff::ZERO]],
@@ -111,12 +98,11 @@ fn tape_div_scalar_wide(a: TapeVar<f64>, b: f64) -> TapeVar<f64> {
 #[cold]
 #[inline(never)]
 fn scalar_div_tape_wide(a: f64, b: TapeVar<f64>) -> TapeVar<f64> {
-    let div = div_jet2(a, b.val);
-    let term = Jet2Term {
+    let terms = div_jet2(a, b.val).map(|div| Jet2Term {
         grad: [div.grad[1]],
         hess: [[div.hess[1][1]]],
-    };
-    TapeVar::lift_jet2(&[b], a / b.val, &term)
+    });
+    TapeVar::lift_jet2_terms(&[b], a / b.val, &terms)
 }
 
 #[inline]
@@ -130,7 +116,7 @@ pub(super) fn ln_partials_normal(u: f64, hessian: bool) -> bool {
 #[cold]
 #[inline(never)]
 pub(super) fn ln_jet2(u: f64) -> Jet2Term<1> {
-    let (m, e) = libm::frexp(u);
+    let (m, e) = frexp_bits(u);
     let e = i64::from(e);
     Jet2Term {
         grad: [ScaledJetCoeff::from_f64(1.0 / m).scale_exp2(-e)],
@@ -221,37 +207,7 @@ impl Div for TapeVar<f64> {
         if self.idx == CONST_IDX && o.idx == CONST_IDX {
             return Self::from_f64(self.val / o.val);
         }
-        if self.val.is_finite() && o.val.is_finite() && o.val != 0.0 {
-            if !div_partials_normal(self, o, Self::needs_second_order()) {
-                return tape_div_wide(self, o);
-            }
-            if self.val == 0.0 {
-                let b2 = o.val * o.val;
-                let b3 = b2 * o.val;
-                if b2 == 0.0 || b3 == 0.0 {
-                    return active_binary_with_hessian(
-                        self,
-                        o,
-                        self.val / o.val,
-                        1.0 / o.val,
-                        0.0,
-                        [0.0; 3],
-                    );
-                }
-            }
-        }
-        active_binary_with_hessian(
-            self,
-            o,
-            self.val / o.val,
-            1.0 / o.val,
-            -self.val / (o.val * o.val),
-            [
-                0.0,
-                -1.0 / (o.val * o.val),
-                2.0 * self.val / (o.val * o.val * o.val),
-            ],
-        )
+        record(|t| t.record_division(self, o, Self::needs_second_order()))
     }
 }
 impl Neg for TapeVar<f64> {
@@ -361,11 +317,11 @@ impl Div<TapeVar<f64>> for f64 {
     }
 }
 impl Real for TapeVar<f64> {
-    fn sum_products<const M: usize>(terms: &[(ScaledJetCoeff, [Self; M])]) -> Self {
+    fn sum_product_terms(terms: &[(ScaledJetCoeff, impl AsRef<[Self]>)]) -> Self {
         let value = crate::products::primal(terms);
         if terms
             .iter()
-            .flat_map(|(_, x)| x)
+            .flat_map(|(_, x)| x.as_ref())
             .all(|x| x.idx == CONST_IDX)
         {
             Self::from_f64(value)
@@ -458,12 +414,19 @@ impl Real for TapeVar<f64> {
         active_unary_with_hessian(self, g, w, h)
     }
     fn exp(self) -> Self {
-        let g = self.val.exp();
-        active_unary_with_hessian(self, g, g, g)
+        if self.idx == CONST_IDX {
+            Self::from_f64(self.val.exp())
+        } else {
+            record(|t| t.exp(self))
+        }
     }
     fn exp_m1(self) -> Self {
-        let g = self.val.exp();
-        active_unary_with_hessian(self, self.val.exp_m1(), g, g)
+        let value = self.val.exp_m1();
+        if self.idx == CONST_IDX {
+            Self::from_f64(value)
+        } else {
+            record(|t| t.record_exp(self, value, self.val.exp()))
+        }
     }
     fn ln(self) -> Self {
         if self.idx != CONST_IDX
@@ -520,8 +483,7 @@ impl Real for TapeVar<f64> {
         active_unary_with_hessian(self, self.val.cosh(), self.val.sinh(), self.val.cosh())
     }
     fn tanh(self) -> Self {
-        let (g, slope) = tanh_with_slope(self.val);
-        active_unary_with_hessian(self, g, slope, -2.0 * g * slope)
+        DampedUnary::Tanh.apply(self, |v, d, h| active_unary_with_hessian(self, v, d, h))
     }
     fn powf(self, p: f64) -> Self {
         if p == 0.0 {
@@ -533,34 +495,32 @@ impl Real for TapeVar<f64> {
         if p == 2.0 {
             return self * self;
         }
-        if self.val == 0.0 {
-            let g = self.val.powf(p);
-            let w = if p > 1.0 {
-                0.0
-            } else {
-                p * self.val.powf(p - 1.0)
-            };
-            let h = if p > 2.0 {
-                0.0
-            } else {
-                p * (p - 1.0) * self.val.powf(p - 2.0)
-            };
-            return active_unary_with_hessian(self, g, w, h);
-        }
         let g = self.val.powf(p);
-        let x_qm1 = if self.val >= f64::MIN_POSITIVE
-            && g.is_finite()
-            && g >= f64::MIN_POSITIVE
-            && p.is_finite()
-        {
-            g / self.val
+        if self.idx == CONST_IDX {
+            return Self::from_f64(g);
+        }
+        if negative_integer_power(self.val, p) && !power_in_range(self.val, p, g) {
+            return power_wide(self, Self::from_f64(p), g);
+        }
+        if self.val > 0.0 && self.val.is_finite() && p.is_finite() {
+            if !power_in_range(self.val, p, g) {
+                return power_wide(self, Self::from_f64(p), g);
+            }
+            let x_qm1 = g / self.val;
+            return active_unary_with_hessian(
+                self,
+                g,
+                p * x_qm1,
+                p * (p - 1.0) * (x_qm1 / self.val),
+            );
+        }
+        let w = if self.val == 0.0 && p > 1.0 {
+            0.0
         } else {
-            self.val.powf(p - 1.0)
+            p * self.val.powf(p - 1.0)
         };
-        let w = p * x_qm1;
-        let h = if self.val >= f64::MIN_POSITIVE && x_qm1.is_finite() && x_qm1 >= f64::MIN_POSITIVE
-        {
-            p * (p - 1.0) * (x_qm1 / self.val)
+        let h = if self.val == 0.0 && p > 2.0 {
+            0.0
         } else {
             p * (p - 1.0) * self.val.powf(p - 2.0)
         };
@@ -570,81 +530,25 @@ impl Real for TapeVar<f64> {
         if p.idx == CONST_IDX {
             return self.powf(p.val);
         }
-        if self.val <= 0.0 && self.val.is_finite() {
-            let (g, fx, fp, hess) = pow_nonpositive_base_partials(self.val, p.val);
-            let hessian = if Self::needs_second_order() {
-                hess
-            } else {
-                [0.0; 3]
-            };
-            return active_binary_with_hessian(self, p, g, fx, fp, hessian);
+        if negative_integer_power(self.val, p.val) {
+            return power_wide(self, p, self.val.powf(p.val));
         }
-        if self.val > 0.0 && self.val.is_finite() && p.val.is_finite() {
-            let x = self.val;
-            let q = p.val;
-            let g = if q == 1.0 {
-                x
-            } else if q == 0.0 {
-                1.0
-            } else {
-                x.powf(q)
-            };
-            let ln_x = x.ln();
-            let fp = g * ln_x;
+        let (g, fx, fp, hessian) = if self.val <= 0.0 && self.val.is_finite() {
+            pow_nonpositive_base_partials(self.val, p.val)
+        } else if self.val > 0.0 && self.val.is_finite() && p.val.is_finite() {
+            let g = self.val.powf(p.val);
+            if !power_in_range(self.val, p.val, g) {
+                return power_wide(self, p, g);
+            }
+            let (fx, fp, h) = pow_positive_base_partials(self.val, p.val, g);
             if self.idx == CONST_IDX {
-                let fpp = if Self::needs_second_order() {
-                    fp * ln_x
-                } else {
-                    0.0
-                };
-                if g.is_finite()
-                    && fp.is_finite()
-                    && (!Self::needs_second_order() || fpp.is_finite())
-                {
-                    return active_unary_with_hessian(p, g, fp, fpp);
-                }
-                return (p * self.ln()).exp();
+                return active_unary_with_hessian(p, g, fp, h[2]);
             }
-            let x_qm1 = if q == 1.0 {
-                1.0
-            } else if x >= f64::MIN_POSITIVE && g.is_finite() && g >= f64::MIN_POSITIVE {
-                g / x
-            } else {
-                x.powf(q - 1.0)
-            };
-            let fx = if q == 0.0 {
-                0.0
-            } else if q == 1.0 {
-                1.0
-            } else {
-                q * x_qm1
-            };
-            let hessian = if Self::needs_second_order() {
-                let fxx = if q == 0.0 || q == 1.0 {
-                    0.0
-                } else if q == 2.0 {
-                    2.0
-                } else if x >= f64::MIN_POSITIVE && x_qm1.is_finite() && x_qm1 >= f64::MIN_POSITIVE
-                {
-                    q * (q - 1.0) * (x_qm1 / x)
-                } else {
-                    q * (q - 1.0) * x.powf(q - 2.0)
-                };
-                let fxp = x_qm1 * q.mul_add(ln_x, 1.0);
-                let fpp = fp * ln_x;
-                [fxx, fxp, fpp]
-            } else {
-                [0.0; 3]
-            };
-            if g.is_finite()
-                && fx.is_finite()
-                && fp.is_finite()
-                && (!Self::needs_second_order() || hessian.iter().all(|h| h.is_finite()))
-            {
-                return active_binary_with_hessian(self, p, g, fx, fp, hessian);
-            }
-        }
-        (p * self.ln()).exp()
+            (g, fx, fp, h)
+        } else {
+            return (p * self.ln()).exp();
+        };
+        active_binary_with_hessian(self, p, g, fx, fp, hessian)
     }
     fn mul_add(self, a: Self, b: Self) -> Self {
         let value = self.val.mul_add(a.val, b.val);
@@ -659,20 +563,16 @@ impl Real for TapeVar<f64> {
         })
     }
     fn erf(self) -> Self {
-        let (first, second) = erf_partials(self.val);
-        active_unary_with_hessian(self, libm::erf(self.val), first, second)
+        DampedUnary::Erf.apply(self, |v, d, h| active_unary_with_hessian(self, v, d, h))
     }
     fn erfc(self) -> Self {
-        let (first, second) = erf_partials(self.val);
-        active_unary_with_hessian(self, libm::erfc(self.val), -first, -second)
+        DampedUnary::Erfc.apply(self, |v, d, h| active_unary_with_hessian(self, v, d, h))
     }
     fn norm_cdf(self) -> Self {
-        let phi = pdf0(self.val);
-        active_unary_with_hessian(self, cdf0(self.val), phi, -self.val * phi)
+        DampedUnary::NormalCdf.apply(self, |v, d, h| active_unary_with_hessian(self, v, d, h))
     }
     fn norm_pdf(self) -> Self {
-        let (p, first, second) = normal_pdf_jet(self.val);
-        active_unary_with_hessian(self, p, first, second)
+        DampedUnary::NormalPdf.apply(self, |v, d, h| active_unary_with_hessian(self, v, d, h))
     }
     fn min_val(self, o: Self) -> Self {
         if o.val.is_nan() || self.val <= o.val {
@@ -692,7 +592,9 @@ impl Real for TapeVar<f64> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavineRevolveCheckpointSpec<T: Real = f64> {
+    /// Known path length. Values below two select two steps.
     pub num_time_steps: usize,
+    /// Saved states including the initial spot, clamped to 1 through n−1.
     pub num_checkpoints: usize,
     pub initial_spot: T,
     pub drift_rate: T,
@@ -710,129 +612,218 @@ pub struct SavineRevolveCheckpointReport<T: Real = f64> {
     pub full_tape_reference_delta: T,
     pub full_tape_reference_vega: T,
     pub max_adjoint_discrepancy: T,
+    /// Least t such that binomial(c+t, t) covers the n steps.
     pub revolve_repetition_tier_t: usize,
+    /// End of the initial forward advance, measured from step zero.
     pub first_revolve_checkpoint_step: usize,
+    /// Full path states divided by the peak number of replay checkpoints.
     pub memory_compression_ratio: T,
 }
+
+// Griewank & Walther, Algorithm 799. Write B(c,t)=C(c+t,t). The prefix keeps
+// between B(c,t−2) and B(c,t−1) steps. Leave B(c−1,t−1)+B(c−2,t−1)
+// in the suffix when the last tier is only partially occupied.
+fn revolve_split(n: usize, c: usize) -> (usize, usize) {
+    if c == 1 {
+        return (n - 1, n - 1);
+    }
+    if c >= n - 1 {
+        return (1, 1);
+    }
+    let (mut lower, mut upper) = (0u128, 1u128);
+    let mut tier = 1u128;
+    loop {
+        // upper < n, so the capacity recurrence fits u128.
+        let capacity = upper + upper * c as u128 / tier;
+        if capacity >= n as u128 {
+            let right = upper - lower;
+            let spare = right * (c - 1) as u128 / (tier + c as u128 - 2);
+            let split = (n as u128)
+                .saturating_sub(right + spare)
+                .clamp(lower.max(1), upper);
+            return (tier as usize, split as usize);
+        }
+        (lower, upper) = (upper, capacity);
+        tier += 1;
+    }
+}
+
+// Restore the latest checkpoint, advancing only as far as the next
+// unswept state. A consumed checkpoint frees a slot for its left subtree.
+fn revolve_states<T: Copy>(
+    n: usize,
+    c: usize,
+    initial: T,
+    step: impl Fn(T, usize) -> T,
+) -> impl Iterator<Item = (usize, T)> {
+    let mut saved = Vec::with_capacity(c);
+    saved.push((0, initial));
+    (0..n).rev().map(move |end| {
+        let (mut begin, mut state) = *saved.last().unwrap();
+        if begin == end {
+            saved.pop();
+        }
+        while begin < end {
+            let available = c + 1 - saved.len();
+            let next = begin + revolve_split(end + 1 - begin, available).1;
+            for i in begin..next {
+                state = step(state, i);
+            }
+            if next != end {
+                saved.push((next, state));
+            }
+            begin = next;
+        }
+        (end, state)
+    })
+}
+
+/// Compare a full path with [offline Revolve](https://doi.org/10.1145/347837.347846).
+/// Each step has equal cost and reuses the draw indexed by its absolute step.
+/// For n steps and c checkpoint slots the replay advances n·t − C(c+t,t−1)
+/// times before the final step. One slot costs n(n−1)/2 advances.
+///
+/// The compression ratio excludes temporary values, the independent full
+/// reference and any outer AD recording. An enclosing reverse tape records
+/// replayed operations too. Size both budgets for the requested path length.
 pub fn execute_savine_revolve_checkpointed_adjoint<T: Real>(
     s: &SavineRevolveCheckpointSpec<T>,
 ) -> SavineRevolveCheckpointReport<T> {
     let n = s.num_time_steps.max(2);
-    let c = s.num_checkpoints.clamp(1, n);
-    // Griewank--Walther binomial Revolve schedule.  The repetition tier t is
-    // the smallest integer with beta(c,t) >= n, beta(c,t)=C(c+t,t).
-    fn beta(c: usize, t: usize) -> usize {
-        let mut b = 1usize;
-        for k in 1..=t {
-            b = b.saturating_mul(c.saturating_add(k)) / k;
-        }
-        b
-    }
-    let mut tier = 0usize;
-    while beta(c, tier) < n {
-        tier += 1;
-    }
-    // First split is beta(c-1,t)=C(c-1+t,t), clamped to the interior.
-    let first = beta(c.saturating_sub(1), tier).clamp(1, n - 1);
+    let c = s.num_checkpoints.clamp(1, n - 1);
+    let (tier, first) = revolve_split(n, c);
+    // The state is homogeneous in initial spot. Use relative units when
+    // kappa times spot or the cubic denominator of a second partial leaves
+    // range. Smoothing and the cash Greeks still use the original units.
+    let spot = s.initial_spot.val();
+    let relative = spot.is_finite()
+        && spot != 0.
+        && (!(spot * spot * spot).is_normal()
+            || !(s.mean_reversion_kappa.val() * spot).is_finite());
+    let anchor = if relative {
+        T::one()
+    } else {
+        T::from_f64(spot)
+    };
+    // Differentiate the homogeneous scale once. Propagating the same
+    // spot seed through every state and anchor cancels large curvatures.
+    let scale = s.initial_spot / anchor;
     let dt = s.dt;
     let sqrt_dt = dt.sqrt();
-    let step = |sn: T, i: usize| -> (T, T, T, T, T) {
-        let z = (0.73 * (i + 1) as f64).sin() + 0.5 * (1.19 * ((i + 1) * (i + 1)) as f64).cos();
-        let e = ((s.drift_rate
-            - s.mean_reversion_kappa * (sn - s.initial_spot) / s.initial_spot
-            - T::from_f64(0.5) * s.volatility * s.volatility)
-            * dt
-            + s.volatility * sqrt_dt * z)
-            .exp();
-        let out = sn * e;
-        let ds = e * (T::one() - s.mean_reversion_kappa * sn / s.initial_spot * dt);
-        let dr = out * dt;
-        let dv = out * (-s.volatility * dt + sqrt_dt * z);
-        let d0 = out * s.mean_reversion_kappa * sn / (s.initial_spot * s.initial_spot) * dt;
-        (out, ds, dr, dv, d0)
+    let half_variance = T::from_f64(0.5) * s.volatility * s.volatility;
+    let vol_step = s.volatility * sqrt_dt;
+    let vol_drift = -s.volatility * dt;
+    let draw = |i: usize| {
+        let j = (i + 1) as f64;
+        (0.73 * j).sin() + 0.5 * (1.19 * (j * j)).cos()
     };
-    let mut states = Vec::with_capacity(n + 1);
-    let mut x = s.initial_spot;
-    states.push(x);
+    let step = |sn: T, i: usize| {
+        let e = ((s.drift_rate - s.mean_reversion_kappa * (sn - anchor) / anchor - half_variance)
+            * dt
+            + vol_step * draw(i))
+        .exp();
+        sn * e
+    };
+    let mut states = Vec::with_capacity(n);
+    let mut x = anchor;
     for i in 0..n {
-        x = step(x, i).0;
         states.push(x);
+        x = step(x, i);
     }
-    // Griewank--Walther binomial Revolve forward checkpoint recurrence.  The
-    // cursor advances through the complete [0,n) interval; in particular the
-    // final segment is no longer silently omitted when `n` is not itself a
-    // checkpoint index.
-    let mut checkpoint_indices = vec![0usize];
-    let mut cur = 0usize;
-    for rem_c in (1..c).rev() {
-        if cur + 1 >= n {
-            break;
-        }
-        let rem_steps = n - cur;
-        let mut t_rem = 0usize;
-        while beta(rem_c + 1, t_rem) < rem_steps {
-            t_rem += 1;
-        }
-        let adv = if cur == 0 {
-            first
-        } else {
-            beta(rem_c, t_rem).clamp(1, rem_steps - 1)
-        };
-        cur += adv;
-        checkpoint_indices.push(cur);
-    }
-    let checkpoints: Vec<T> = checkpoint_indices.iter().map(|&i| states[i]).collect();
-    let y = x - s.strike;
-    let root = (y * y + T::from_f64(1e-8)).sqrt();
     let df = (-s.drift_rate * T::from_f64(n as f64) * dt).exp();
-    let payoff = T::from_f64(0.5) * (y + root) * df;
-    let terminal_adj = T::from_f64(0.5) * (T::one() + y / root) * df;
-    let mut a_s = terminal_adj;
-    let mut a0 = T::zero();
-    let mut av = T::zero();
-    let mut ar = -T::from_f64(n as f64) * dt * payoff;
-    for i in (0..n).rev() {
-        let sn = states[i];
-        let (_, ds, dr, dv, d0) = step(sn, i);
-        ar += a_s * dr;
-        av += a_s * dv;
-        a0 += a_s * d0;
-        a_s *= ds;
-    }
-    let full_delta = a_s + a0;
-    let mut cs = terminal_adj;
-    let mut c0 = T::zero();
-    let mut cv = T::zero();
-    let mut cr = -T::from_f64(n as f64) * dt * payoff;
-    // Re-simulate each exact Revolve segment and sweep its adjoint in reverse.
-    let blk = n.div_ceil(checkpoint_indices.len().max(1));
-    let mut local = vec![T::zero(); blk + 1];
-    for seg in (0..checkpoint_indices.len()).rev() {
-        let begin = checkpoint_indices[seg];
-        let end = if seg + 1 < checkpoint_indices.len() {
-            checkpoint_indices[seg + 1]
+    let track_carry = T::derivative_order() != 0 && x.val() * scale.val() >= s.strike.val();
+    let seed = [T::one(), T::zero(), T::zero(), T::zero()];
+    // Sweep log discounted spot to keep rate drift and discount from cancelling.
+    let reverse = |[active, vega, rho, carry]: [T; 4], (i, sn): (usize, T)| {
+        let z = draw(i);
+        let reversion = s.mean_reversion_kappa * sn / anchor * dt;
+        // Direct rate dependence of discounted log state at step i
+        // comes only from exp(r * t_i) in the reversion term.
+        [
+            active * (T::one() - reversion),
+            vega + active * (vol_drift + sqrt_dt * z),
+            rho - active * reversion * (dt * i as f64),
+            if track_carry {
+                carry
+                    + (-s.mean_reversion_kappa * (sn - anchor) / anchor - half_variance) * dt
+                    + vol_step * z
+            } else {
+                carry
+            },
+        ]
+    };
+    let finish = |x: T, [_, vega, rho, carry]: [T; 4]| {
+        let term = dt * n as f64;
+        // A terminal stock or strike times duration may exceed f64 before
+        // applying the discount and delta. Rescale the smoothing width too.
+        let cash = x.val() * scale.val();
+        let bound = (term.val().abs() + rho.val().abs()).max(1.);
+        let unit = if (cash.abs().max(s.strike.val().abs()) * bound).is_finite() {
+            1.
         } else {
-            n
+            let peak = (frexp_bits(x.val()).1 + frexp_bits(scale.val()).1)
+                .max(frexp_bits(s.strike.val()).1);
+            crate::dual::scalbn_bits(1., (peak + frexp_bits(bound).1 - 1022).clamp(0, 1023))
         };
-        if local.len() < end - begin + 1 {
-            local.resize(end - begin + 1, T::zero());
-        }
-        let mut z = checkpoints[seg];
-        local[0] = z;
-        for i in begin..end {
-            z = step(z, i).0;
-            local[i - begin + 1] = z;
-        }
-        for off in (0..end - begin).rev() {
-            let i = begin + off;
-            let (_, ds, dr, dv, d0) = step(local[off], i);
-            cr += cs * dr;
-            cv += cs * dv;
-            c0 += cs * d0;
-            cs *= ds;
-        }
-    }
-    let cp_delta = cs + c0;
+        let (terminal, strike, discount) = if unit == 1. {
+            (x * scale, s.strike, df)
+        } else {
+            (x * (scale / unit), s.strike / unit, df * unit)
+        };
+        let width = 1e-4 / unit;
+        let spread = terminal - strike;
+        let (call, delta) = crate::smooth_positive_part(spread, width);
+        let spot_risk = (x / anchor) * (delta * df);
+        // Keep the smoothing correction when the leading rate terms cancel.
+        let (price_risk, rate_risk) = if spread.val() >= 0. {
+            // S δ − call = δ (K − width² / (2 call)).
+            let tail = T::from_f64(0.5 * width) * (T::from_f64(width) / call);
+            let drift = terminal.mul_add(rho, strike * term);
+            let rate_risk = delta * (drift - tail * term);
+            if track_carry {
+                // In the money, the discounted stock is often many orders
+                // larger than the strike. Differentiate its carry directly.
+                let centered = |v: T| v - v.val();
+                let growth = centered(carry).exp() * ((x.val() / anchor.val()) * df.val());
+                let stock = (s.initial_spot / unit) * growth;
+                let cash_risk = |base: f64, v: T| T::from_f64(base) + centered(v) * unit;
+                let pv = cash_risk(
+                    call.val() * discount.val(),
+                    stock + (tail * 0.5 - strike) * df,
+                );
+                let ds = T::from_f64(spot_risk.val()) + centered(delta * growth);
+                let dv = cash_risk(
+                    discount.val() * (terminal.val() * delta.val()) * vega.val(),
+                    delta * stock * vega,
+                );
+                let dr = cash_risk(
+                    rate_risk.val() * discount.val(),
+                    delta * (stock * rho + (strike - tail) * df * term),
+                );
+                return (pv, ds, dv, dr);
+            }
+            (terminal * delta, rate_risk)
+        } else {
+            // Call = δ * radius. The slope alone may underflow.
+            let radius = call * 2. - spread;
+            let drift = terminal.mul_add(rho, terminal * term) + spread * term;
+            (
+                call * (terminal / radius),
+                call * ((drift - call * 2. * term) / radius),
+            )
+        };
+        (
+            call * discount,
+            spot_risk,
+            discount * price_risk * vega,
+            discount * rate_risk,
+        )
+    };
+    let (payoff, full_delta, av, ar) =
+        finish(x, states.into_iter().enumerate().rev().fold(seed, reverse));
+    let mut replay = revolve_states(n, c, anchor, step).peekable();
+    let terminal = step(replay.peek().unwrap().1, n - 1);
+    let (_, cp_delta, cv, cr) = finish(terminal, replay.fold(seed, reverse));
     let discrepancy = (cp_delta - full_delta)
         .abs()
         .max_val((cv - av).abs())

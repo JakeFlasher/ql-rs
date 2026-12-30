@@ -1,4 +1,4 @@
-use ql_ad::{Dual, SimdTapeScope, TapeScope};
+use ql_ad::{Dual, Dual2, Real, SimdTapeScope, TapeScope};
 use ql_curves::{YieldTermStructure, ZeroCurve};
 use ql_math::brent_solve;
 use ql_models::{
@@ -356,6 +356,116 @@ fn zero_curve_from_spec(ref_date: Date, spec: &CgXvaZeroCurveSpec<f64>) -> ZeroC
 // ---------------------------------------------------------------------------
 // Test 1: FxOption t=0 Parity vs AnalyticCcLgmFxOptionEngine & Put-Call Parity
 // ---------------------------------------------------------------------------
+
+#[test]
+fn fx_atm_deltas_and_rhos_resolve_the_black_interval_before_expiry() {
+    let cfg = CgXvaConfig::default().with_paths(9);
+    let mut m = usd_eur_market();
+    for curve in &mut m.zero_curves {
+        curve.zero_rates.fill(0.);
+    }
+    m.fx_spots[0] = 1.;
+    m.ir_vols.fill(0.);
+    let ts = [0., 1.];
+    for call in [true, false] {
+        let trade = |k, t| {
+            [CgXvaTradeSpec::FxOption(CamFxOption::new(
+                1, 1., k, t, call, true,
+            ))]
+        };
+        for std in [5e-5_f64, 0.] {
+            m.fx_vols[0] = std;
+            let tr = trade(1., 1.);
+            let mono = try_compute_cg_xva_aad_greeks_with_extensions(
+                &cfg,
+                &m,
+                &Default::default(),
+                &tr,
+                &ts,
+            )
+            .unwrap();
+            let ck = try_compute_cg_xva_checkpointed_aad_greeks(&cfg, &m, &tr, &ts).unwrap();
+            let si = try_compute_cg_xva_simd_aad_greeks(&cfg, &m, &tr, &ts).unwrap();
+            let side = if call { 1. } else { -1. };
+            let delta = side * (side * std * 0.5).norm_cdf();
+            let rho = side * (-side * std * 0.5).norm_cdf();
+            for (v, g) in [
+                (mono.valuation, mono.t0_mtm_gradients.base),
+                (ck.valuation, ck.t0_mtm_gradients),
+                (si.valuation, si.t0_mtm_gradients),
+            ] {
+                assert_close(g.d_fx_spots[0], delta, 1e-13, 0., "ATM delta");
+                assert_close(g.d_zero_rates[0][1], rho, 1e-13, 0., "domestic rho");
+                assert_close(g.d_zero_rates[1][1], -delta, 1e-13, 0., "foreign rho");
+                assert_close(
+                    g.d_fx_vols[0],
+                    (std * 0.5).norm_pdf(),
+                    1e-13,
+                    0.,
+                    "ATM vega",
+                );
+                assert_eq!((v.discounted_epe[1], v.discounted_ene[1]), (0., 0.));
+            }
+        }
+        let k = if call { 1. - 5e-15 } else { 1. + 5e-15 };
+        let v = try_evaluate_cg_xva(&cfg, &m, &trade(k, 1.), &ts).unwrap();
+        assert_eq!(v.t0_mtm, (1. - k).abs());
+        assert!(matches!(
+            try_evaluate_cg_xva(&cfg, &m, &trade(1., 0.), &ts),
+            Err(CamAmcCubeError::InvalidTrade(_))
+        ));
+    }
+}
+
+#[test]
+fn small_positive_fx_volatility_preserves_spot_gamma() {
+    type D = Dual2<1>;
+    let zero = D::from_value(0.);
+    let mut m = usd_eur_market();
+    m.ir_vols.fill(0.);
+    let hazard = CgXvaHazardCurveSpec {
+        pillar_times: vec![1.],
+        hazard_rates: vec![zero],
+    };
+    let std = 5e-5;
+    let market = CgXvaMarketInputs {
+        reference_date: m.reference_date,
+        zero_curves: m
+            .zero_curves
+            .into_iter()
+            .map(|z| CgXvaZeroCurveSpec {
+                ccy: z.ccy,
+                pillar_times: z.pillar_times,
+                zero_rates: vec![zero; 4],
+            })
+            .collect(),
+        ir_reversions: m.ir_reversions,
+        ir_vols: m.ir_vols,
+        fx_spots: vec![D::variable(1., 0)],
+        fx_vols: vec![std],
+        correlation: m.correlation,
+        cpty_hazard: hazard.clone(),
+        own_hazard: hazard,
+        lgd_counterparty: zero,
+        lgd_own: zero,
+        funding_borrow_spread: zero,
+        funding_lend_spread: zero,
+        im_funding_spread: zero,
+        csa_threshold: None,
+    };
+    let tr = [CgXvaTradeSpec::FxOption(CamFxOption::call(
+        1, 1., 1., 1., true,
+    ))];
+    let v =
+        try_evaluate_cg_xva(&CgXvaConfig::default().with_paths(2), &market, &tr, &[0.]).unwrap();
+    assert_close(
+        v.t0_mtm.d2[0][0],
+        (std * 0.5).norm_pdf() / std,
+        1e-13,
+        0.,
+        "ATM gamma",
+    );
+}
 
 #[test]
 fn test1_fx_option_t0_analytic_parity_and_netting_set_put_call_parity() {
@@ -734,6 +844,60 @@ fn test2_mtm_reset_xccy_and_zciis_cam_amc_cube_parity_and_deterministic_clean_pn
 // ---------------------------------------------------------------------------
 // Test 3: Cds Fair-Spread Zero-NPV, Deterministic cr_vol=0 Parity, & Q^{N_0} Martingale
 // ---------------------------------------------------------------------------
+
+#[test]
+fn cds_protection_and_midpoint_cashflows_survive_small_hazards() {
+    let mut m = usd_eur_market();
+    m.ir_vols[0] = 0.;
+    m.zero_curves[0].zero_rates.fill(0.);
+    let mut ext = usd_eur_full_extensions(0., 0.);
+    let hazard = &mut ext.credit_factors[0].hazard_curve;
+    hazard.hazard_rates.fill(1e-20);
+    let cds = CamSingleNameCds {
+        cr_idx: 0,
+        ccy_idx: 0,
+        notional: 1.,
+        spread: 0.,
+        recovery_rate: 0.4,
+        start_time: 0.,
+        payment_times: vec![1.],
+        accruals: vec![1.],
+        buy_protection: true,
+    };
+    let df = zero_curve_from_spec(m.reference_date, &m.zero_curves[0]);
+    let fair = cds.try_fair_spread(&df, hazard).unwrap();
+    let mass = -(-1e-20_f64).exp_m1();
+    let pv = 0.6 * mass;
+    let cfg = CgXvaConfig::default().with_paths(17).with_seed(42);
+    let trades = [CgXvaTradeSpec::Cds(cds)];
+    let ts = [0.2, 0.5, 1.];
+    let mono = try_compute_cg_xva_aad_greeks_with_extensions(&cfg, &m, &ext, &trades, &ts).unwrap();
+    let ck = try_compute_cg_xva_checkpointed_aad_greeks_with_extensions(
+        &cfg, &m, &ext, &trades, &ts, None,
+    )
+    .unwrap();
+    let si = try_compute_cg_xva_simd_aad_greeks_with_extensions(&cfg, &m, &ext, &trades, &ts, None)
+        .unwrap();
+    assert_close(fair, pv / (1. - 0.5 * mass), 1e-14, 0., "fair spread");
+    for (v, g) in [
+        (mono.valuation, mono.t0_mtm_gradients),
+        (ck.valuation, ck.t0_mtm_gradients),
+        (si.valuation, si.t0_mtm_gradients),
+    ] {
+        assert_close(v.t0_mtm, pv, 1e-14, 0., "CDS protection");
+        assert_close(v.discounted_epe[0], pv, 1e-14, 0., "unsettled protection");
+        assert_eq!(v.discounted_epe[1], 0.);
+        assert_eq!(v.mva, 0.);
+        assert_close(g.d_cr_hazard_rates[0][0], 0.6, 1e-14, 0., "credit delta");
+        assert_close(
+            g.base.d_zero_rates[0][0],
+            -0.5 * pv,
+            1e-14,
+            0.,
+            "midpoint DV01",
+        );
+    }
+}
 
 #[test]
 fn test3_cds_fair_spread_zero_npv_det_parity_and_stochastic_martingale_conservation() {
@@ -2485,6 +2649,22 @@ fn test7_adversarial_par_vega_validation_small_std_fx_option_and_mixed_ccy() {
     .unwrap();
     assert!(bad_cds.try_fair_spread(&zc0, &market.cpty_hazard).is_err());
     bad_cds.accruals = vec![1.0, 1.0];
+    for (pillar_times, hazard_rates) in [
+        (vec![], vec![]),
+        (vec![1.], vec![-0.01]),
+        (vec![1., 2.], vec![0.01]),
+        (vec![2., 1.], vec![0.01, 0.05]),
+    ] {
+        let hazard = CgXvaHazardCurveSpec {
+            pillar_times,
+            hazard_rates,
+        };
+        assert!(matches!(
+            bad_cds.try_fair_spread(&zc0, &hazard),
+            Err(CamAmcCubeError::InvalidConfiguration(_))
+        ));
+        assert_eq!(bad_cds.fair_spread(&zc0, &hazard), 0.);
+    }
     let cds_d = CamSingleNameCds {
         cr_idx: 0,
         ccy_idx: 0,
@@ -2517,4 +2697,10 @@ fn test7_adversarial_par_vega_validation_small_std_fx_option_and_mixed_ccy() {
     .unwrap();
     let fair_d = cds_d.try_fair_spread(&zc0_d, &haz_d).unwrap();
     assert!(fair_d.val > 0.0 && fair_d.d[0] > 0.0);
+    let mut invalid = haz_d;
+    invalid.hazard_rates.last_mut().unwrap().d[0] = f64::NAN;
+    assert!(matches!(
+        cds_d.try_fair_spread(&zc0_d, &invalid),
+        Err(CamAmcCubeError::InvalidConfiguration(_))
+    ));
 }

@@ -367,3 +367,77 @@ fn monthly_yoy_curve_and_bootstrap_tape_rollback_on_err_zero_leak() {
         tape.clear();
     }
 }
+
+#[test]
+fn direct_yoy_quote_survives_a_much_larger_base_rate() {
+    let as_of = d(2025, 1, 1);
+    let idx = MonthlyCpiIndex::uk_rpi();
+    let history = MonthlyYoyHistory::empty(&idx);
+    let market = MonthlyYoyMarket {
+        as_of,
+        history: YoyHistory::Quoted(&history),
+        discount: &FlatForwardCurve::new(as_of, 0.),
+        discount_clock: &DayCounter::Act365Fixed,
+        dates: SwapValuationDates::at(as_of),
+        forecast_cpi: None,
+    };
+    let terms = MonthlyYoyTerms {
+        reference_date: as_of,
+        base_month: d(2024, 10, 1),
+        base_rate: 0.03,
+        clock: DayCounter::Act365Fixed,
+        extrapolation: MonthlyYoyExtrapolation::Flat,
+    };
+    let trade = swap(
+        as_of,
+        d(2026, 1, 1),
+        YoySwapIndex::Quoted(idx),
+        CpiInterpolation::Flat,
+    );
+    for quote in [-1e-20, 1e-20] {
+        let h =
+            [DatedYoyRateHelper::new(trade.clone(), quote, MonthlyYoyPillar::LastUsed).unwrap()];
+        let fit = MonthlyYoyCalibration::fit(terms.clone(), &market, &h).unwrap();
+        near(fit.curve.rates()[1] / quote, 1., 1e-13);
+        near(
+            h[0].implied_quote(&fit.curve, &market).unwrap() / quote,
+            1.,
+            1e-13,
+        );
+        near(fit.quote_sensitivity[(0, 0)], 1., 1e-13);
+    }
+}
+
+#[test]
+fn short_dominant_yoy_helper_keeps_a_feasible_extrapolation_seed() {
+    let as_of = d(2024, 11, 1);
+    let idx = MonthlyCpiIndex::uk_rpi();
+    let h = MonthlyYoyHistory::empty(&idx);
+    let df = FlatForwardCurve::new(as_of, 0.);
+    let dc = DayCounter::Act365Fixed;
+    let trade = swap(
+        d(2024, 2, 16),
+        d(2025, 2, 16),
+        YoySwapIndex::Quoted(idx),
+        CpiInterpolation::Linear,
+    );
+    let market = MonthlyYoyMarket {
+        as_of,
+        history: YoyHistory::Quoted(&h),
+        discount: &df,
+        discount_clock: &dc,
+        dates: SwapValuationDates::at(as_of),
+        forecast_cpi: None,
+    };
+    let t = MonthlyYoyTerms {
+        reference_date: as_of,
+        base_month: d(2024, 10, 1),
+        base_rate: 1.2,
+        clock: dc.clone(),
+        extrapolation: MonthlyYoyExtrapolation::Linear,
+    };
+    let helper =
+        DatedYoyRateHelper::new(trade, 1.2, MonthlyYoyPillar::DominantAt(d(2025, 2, 1))).unwrap();
+    let fit = MonthlyYoyCalibration::fit(t, &market, &[helper]).unwrap();
+    near(fit.curve.monthly_rate(d(2024, 12, 1)).unwrap(), 1.2, 1e-14);
+}

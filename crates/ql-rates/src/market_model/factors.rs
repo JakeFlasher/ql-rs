@@ -64,8 +64,81 @@ fn standardized(n: usize, data: &[f64]) -> Result<(Vec<f64>, Spectrum), MarketMo
     Ok((sd, e))
 }
 
-pub(super) fn validate_psd(n: usize, data: &[f64]) -> Result<(), MarketModelError> {
-    standardized(n, data).map(|_| ())
+// Flat and nested quote matrices have distinct shape and precision
+// contracts. Inspect the raw entries before taking their symmetric part.
+pub(crate) fn correlation_min_eigenvalue<T: ql_ad::Real>(
+    n: usize,
+    tol: f64,
+    entry: impl Fn(usize, usize) -> T,
+) -> Result<f64, &'static str> {
+    if !ql_math::consistent_correlation_loadings(n, |i, j| entry(i, j).val()) {
+        return Err("invalid or inconsistent correlation loadings");
+    }
+    let mut sym = DMatrix::identity(n, n);
+    for i in 0..n {
+        let d = entry(i, i);
+        if !d.all_lanes_finite() || (d.val() - 1.).abs() > tol {
+            return Err("correlation diagonal must equal 1");
+        }
+        for j in 0..i {
+            let (a, b) = (entry(i, j), entry(j, i));
+            if !a.all_lanes_finite() || !b.all_lanes_finite() || (a.val() - b.val()).abs() > tol {
+                return Err("correlation matrix must be finite and symmetric");
+            }
+            let avg = (a.val() + b.val()) * 0.5;
+            sym[(i, j)] = avg;
+            sym[(j, i)] = avg;
+        }
+    }
+    let min = diagonalize(sym)
+        .map_err(|_| "correlation eigensolver failed")?
+        .eigenvalues
+        .min();
+    if min < -tol {
+        return Err("non-PSD correlation matrix");
+    }
+    Ok(min)
+}
+
+// If the variance mostly cancels, combine net shocks before squaring.
+// The quoted covariance may pass the caller's tolerance but be outside
+// the tighter factorization tolerance. Retain the original sum then.
+pub(crate) fn hedge_deviation<T: ql_ad::Real>(
+    n: usize,
+    weight: impl Fn(usize) -> T,
+    corr: impl Fn(usize, usize) -> T,
+) -> Option<T> {
+    let live: Vec<_> = (0..n)
+        .filter(|&i| {
+            let w = weight(i);
+            w.val() != 0. || w.has_nonzero_derivative_lanes()
+        })
+        .collect();
+    if let &[i, j] = live.as_slice() {
+        return Some(ql_math::correlated_difference_std_dev(
+            weight(i),
+            -weight(j),
+            corr(i, j),
+        ));
+    }
+    let c: Vec<Vec<_>> = live
+        .iter()
+        .map(|&i| live.iter().map(|&j| corr(i, j)).collect())
+        .collect();
+    let w: Vec<_> = live.iter().copied().map(weight).collect();
+    let (_, root) = ql_math::covariance_factors(&c, true).ok()?;
+    let (variance, _) = ql_math::covariance_variance_and_marginals(&c, &root, &w).ok()?;
+    (variance.val() >= 0.).then(|| variance.sqrt())
+}
+
+pub(super) fn check_bucket<T: ql_ad::Real>(n: usize, quotes: &[T]) -> Result<(), MarketModelError> {
+    correlation_min_eigenvalue(n, tolerance(n), |i, j| {
+        let q = quotes[i * n + j];
+        // An inactive zero row is independent of every live rate.
+        if i == j && q.val() == 0. { T::one() } else { q }
+    })
+    .map(|_| ())
+    .map_err(|_| MarketModelError::Domain)
 }
 
 /// Leading covariance principal-component loadings, row-normalized to preserve

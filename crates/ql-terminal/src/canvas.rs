@@ -1,68 +1,87 @@
 use super::BRAILLE_DOTS;
 use std::fmt::Write as FmtWrite;
 
+fn axis_fraction(value: f64, lo: f64, hi: f64) -> f64 {
+    if value <= lo || hi <= lo {
+        return 0.;
+    }
+    if value >= hi {
+        return 1.;
+    }
+    let scale = if (hi - lo).is_finite() { 1. } else { 0.5 };
+    (value * scale - lo * scale) / (hi * scale - lo * scale)
+}
+
 /// A 2x4 sub-pixel canvas represented by Unicode Braille cells.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BrailleCanvas {
     pub cols: usize,
     pub rows: usize,
     pub width: usize,
     pub height: usize,
-    pixels: Vec<bool>,
-    colors: Vec<[u8; 3]>,
+    pixels: Vec<Option<[u8; 3]>>,
 }
 impl BrailleCanvas {
+    /// An unrepresentable canvas renders as an empty frame.
     pub fn new(cols: usize, rows: usize) -> Self {
-        let width = cols.saturating_mul(2);
-        let height = rows.saturating_mul(4);
+        let (Some(width), Some(height)) = (cols.checked_mul(2), rows.checked_mul(4)) else {
+            return Self::default();
+        };
+        let Some(count) = width.checked_mul(height) else {
+            return Self::default();
+        };
+        let mut pixels = Vec::new();
+        if pixels.try_reserve_exact(count).is_err() {
+            return Self::default();
+        }
+        pixels.resize(count, None);
         Self {
             cols,
             rows,
             width,
             height,
-            pixels: vec![false; width * height],
-            colors: vec![[0; 3]; width * height],
+            pixels,
         }
     }
     pub fn clear(&mut self) {
-        self.pixels.fill(false);
-        self.colors.fill([0; 3]);
+        self.pixels.fill(None);
     }
     pub fn set_pixel(&mut self, x: usize, y: usize, color: [u8; 3]) {
-        if x < self.width && y < self.height {
-            let i = y * self.width + x;
-            self.pixels[i] = true;
-            self.colors[i] = color;
+        if x < self.width
+            && y < self.height
+            && let Some(i) = y.checked_mul(self.width).and_then(|n| n.checked_add(x))
+            && let Some(pixel) = self.pixels.get_mut(i)
+        {
+            *pixel = Some(color);
         }
     }
-    pub fn draw_line(
-        &mut self,
-        mut x0: isize,
-        mut y0: isize,
-        x1: isize,
-        y1: isize,
-        color: [u8; 3],
-    ) {
-        let dx = (x1 - x0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let dy = -(y1 - y0).abs();
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        loop {
-            if x0 >= 0 && y0 >= 0 {
-                self.set_pixel(x0 as usize, y0 as usize, color);
-            }
-            if x0 == x1 && y0 == y1 {
-                break;
-            }
-            let twice = 2 * err;
-            if twice >= dy {
-                err += dy;
-                x0 += sx;
-            }
-            if twice <= dx {
-                err += dx;
-                y0 += sy;
+
+    pub fn draw_line(&mut self, x0: isize, y0: isize, x1: isize, y1: isize, color: [u8; 3]) {
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
+        // Rasterize only visible columns (or rows for steep lines). The
+        // distance from the original start preserves Bresenham's tie rule.
+        let steep = y0.abs_diff(y1) > x0.abs_diff(x1);
+        let (a, b, end, other, limit) = if steep {
+            (y0, x0, y1, x1, self.height)
+        } else {
+            (x0, y0, x1, y1, self.width)
+        };
+        let major = a.abs_diff(end).max(1) as u128;
+        let minor = b.abs_diff(other) as u128;
+        let direction = if b <= other { 1 } else { -1 };
+        let last = (limit - 1).min(isize::MAX as usize) as isize;
+        for i in a.min(end).max(0)..=a.max(end).min(last) {
+            let offset = (i.abs_diff(a) as u128 * minor + major / 2) / major;
+            let j = b as i128 + direction * offset as i128;
+            if j >= 0 {
+                let (x, y) = if steep {
+                    (j as usize, i as usize)
+                } else {
+                    (i as usize, j as usize)
+                };
+                self.set_pixel(x, y, color);
             }
         }
     }
@@ -72,6 +91,7 @@ impl BrailleCanvas {
             || xs.len() != ys.len()
             || self.width == 0
             || self.height == 0
+            || y_min > y_max
             || !y_min.is_finite()
             || !y_max.is_finite()
             || xs.iter().any(|x| !x.is_finite())
@@ -85,15 +105,11 @@ impl BrailleCanvas {
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
                 (lo.min(x), hi.max(x))
             });
-        let dx = (x_max - x_min).abs().max(f64::EPSILON);
-        let dy = (y_max - y_min).abs().max(f64::EPSILON);
-        let canvas_width = self.width;
-        let canvas_height = self.height;
-        let max_x = canvas_width.saturating_sub(1) as f64;
-        let max_y = canvas_height.saturating_sub(1) as f64;
+        let max_x = (self.width - 1) as f64;
+        let max_y = (self.height - 1) as f64;
         let point = |i: usize| {
-            let x = (((xs[i] - x_min) / dx) * max_x).round() as isize;
-            let y_norm = ((ys[i] - y_min) / dy).clamp(0.0, 1.0);
+            let x = (axis_fraction(xs[i], x_min, x_max) * max_x).round() as isize;
+            let y_norm = axis_fraction(ys[i], y_min, y_max);
             let y = ((1.0 - y_norm) * max_y).round() as isize;
             (x, y)
         };
@@ -106,6 +122,13 @@ impl BrailleCanvas {
         }
     }
     pub fn render_lines(&self, ansi_color: bool) -> Vec<String> {
+        if self.pixels.is_empty()
+            || self.cols.checked_mul(2) != Some(self.width)
+            || self.rows.checked_mul(4) != Some(self.height)
+            || self.width.checked_mul(self.height) != Some(self.pixels.len())
+        {
+            return Vec::new();
+        }
         let mut lines = Vec::with_capacity(self.rows);
         for row in 0..self.rows {
             let mut line = String::with_capacity(if ansi_color {
@@ -115,22 +138,20 @@ impl BrailleCanvas {
             });
             for col in 0..self.cols {
                 let mut mask = 0u32;
-                let mut color = [0u8; 3];
-                let mut active = false;
+                let mut color = None;
                 for (py, dots) in BRAILLE_DOTS.iter().enumerate() {
                     for (px, dot) in dots.iter().enumerate() {
                         let x = col * 2 + px;
                         let y = row * 4 + py;
                         let idx = y * self.width + x;
-                        if self.pixels[idx] {
+                        if let Some(rgb) = self.pixels[idx] {
                             mask |= *dot;
-                            color = self.colors[idx];
-                            active = true;
+                            color = Some(rgb);
                         }
                     }
                 }
                 let ch = char::from_u32(0x2800 | mask).unwrap_or('\u{2800}');
-                if ansi_color && active {
+                if ansi_color && let Some(color) = color {
                     let _ = write!(
                         line,
                         "\x1b[38;2;{};{};{}m{}\x1b[0m",
@@ -161,8 +182,6 @@ pub fn render_sparkline(values: &[f64], width: usize) -> String {
     if lo >= hi {
         return std::iter::repeat_n(LEVELS[0], width).collect();
     }
-    let scale = if (hi - lo).is_finite() { 1.0 } else { 0.5 };
-    let span = hi * scale - lo * scale;
     let last = values.len() - 1;
     let intervals = (width - 1) as u128;
     (0..width)
@@ -173,7 +192,7 @@ pub fn render_sparkline(values: &[f64], width: usize) -> String {
                 .map_or(last, |index| index as usize);
             let v = values[j];
             let v = if v.is_finite() { v } else { lo };
-            let level = ((v * scale - lo * scale) / span * 7.0).round() as usize;
+            let level = (axis_fraction(v, lo, hi) * 7.0).round() as usize;
             LEVELS[level]
         })
         .collect()

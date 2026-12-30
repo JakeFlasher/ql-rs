@@ -5,6 +5,7 @@
 //! option calibration with multivariate IFT sensitivity lifting.
 
 use crate::cpi_vol_surface::{CpiVolSurfaceError, project_cpi_month_with_seasonality};
+use crate::dated_zciis::{CpiGrowth, CpiProjection};
 use crate::{
     CappedFlooredYoyCoupon, CappedFlooredYoyCouponValue, CpiCouponBase, CpiCouponPricer,
     CpiForwardBase, CpiInterpolation, CpiLegRedemption, CpiObservation, CpiOptionProjection,
@@ -17,15 +18,16 @@ use crate::{
     DatedZciis, DatedZciisError, DatedZciisValue, ForwardCpiCapFloorError,
     ForwardCpiLifecycleRegime, ForwardCpiProjection, InflationSwapSide, JarrowYildirimParams,
     MonthlyCpiHistory, MonthlyCpiIndex, MonthlyZeroCurve, MonthlyZeroError, PrimalYieldCurve,
-    YoyHistory, YoyObservation, YoySwapIndex, cpi_month_offset, cpi_month_start,
+    YoyHistory, YoyObservation, YoySwapIndex, cpi_month_offset, cpi_month_start, cpi_ratio_regime,
     lift_multivariate_ift_knots, observation_is_fixed,
 };
-use ql_ad::{Dual, Real, TapeScope};
+use ql_ad::{Dual, Real, ScaledJetCoeff, TapeScope};
 use ql_curves::{
     CashflowDiscount, DatedCashflowError, FrozenDiscount, SwapPayment, SwapValuationDates,
     YieldTermStructure,
 };
 use ql_math::ou_moments::{decay_moment2, decay_ratio, exponential_b, integrated_b_product};
+use ql_math::sample_moments::{AntitheticMean, AntitheticStats, SampleError};
 use ql_math::{PhiloxRng, brent_solve};
 use ql_time::{Date, DayCounter, Period, Schedule, TimeError};
 use ql_vol::{
@@ -193,8 +195,8 @@ impl<T: Real> CompiledFactorVol<T> {
         })
     }
     #[inline]
-    fn at(&self, mid: f64) -> T {
-        self.sigmas[self.step_times.partition_point(|&ts| ts <= mid)]
+    fn at(&self, t: f64) -> T {
+        self.sigmas[self.step_times.partition_point(|&ts| ts <= t)]
     }
 }
 
@@ -316,6 +318,69 @@ fn hw_b<T: Real>(a: T, tau: f64) -> T {
         decay_ratio(a * tau) * tau
     }
 }
+// B(a,t)-B(b,t)=(b-a) ∫ exp(-a u) B(b-a,u) du. Order rates
+// so that both kernels decay, including at a coincidence.
+fn b_gap<T: Real>(a: T, b: T, t: f64) -> T {
+    if a.val() <= b.val() {
+        (b - a) * exponential_b(a, b - a, t)
+    } else {
+        (b - a) * exponential_b(b, a - b, t)
+    }
+}
+
+fn decay_gap<T: Real>(a: T, b: T, t: f64) -> T {
+    if a.val() <= b.val() {
+        (-a * t).exp() * (-((a - b) * t).exp_m1())
+    } else {
+        (-b * t).exp() * ((b - a) * t).exp_m1()
+    }
+}
+
+// Nominal and real loadings over a forward interval and their difference.
+pub(crate) fn jy_rate_loadings<T: Real>(
+    an: T,
+    ar: T,
+    sn: T,
+    sr: T,
+    delay: f64,
+    tenor: f64,
+) -> [T; 3] {
+    let en = if delay == 0. {
+        T::one()
+    } else {
+        (-an * delay).exp()
+    };
+    let er = if delay == 0. {
+        T::one()
+    } else {
+        (-ar * delay).exp()
+    };
+    let bn = hw_b(an, tenor);
+    let br = hw_b(ar, tenor);
+    let (n, r) = (sn * en * bn, sr * er * br);
+    let gap = if (n.val() - r.val()).abs() < 0.01 * n.val().abs() {
+        let diff = en * b_gap(an, ar, tenor) + decay_gap(an, ar, delay) * br;
+        (sn - sr) * en * bn + sr * diff
+    } else {
+        n - r
+    };
+    [n, r, gap]
+}
+
+pub(crate) fn jy_index_variance<T: Real>([n, r, gap]: [T; 3], si: T, [nr, ni, ri]: [T; 3]) -> T {
+    // Use the common loading before squaring it. The residual covariance
+    // of the two rate shocks is proportional to 1-rho.
+    gap * gap + si * si + ((T::one() - nr) * n * r + si * (ni * gap + (ni - ri) * r)) * 2.
+}
+
+// Extra moments in the (nominal, nominal-minus-real, CPI) basis.
+#[derive(Clone, Copy)]
+struct RateSpread<T> {
+    with_nominal: T,
+    variance: T,
+    with_cpi: T,
+}
+
 #[inline]
 fn int_exp<T: Real>(alpha: T, t_exp: f64, a: f64, b: f64) -> T {
     let dt = b - a;
@@ -380,23 +445,42 @@ fn clamp_nonneg<T: Real>(v: T) -> T {
     if v.val() < 0.0 { T::zero() } else { v }
 }
 
-fn cholesky_3x3_psd<T: Real>(cov: [[T; 3]; 3]) -> [[T; 3]; 3] {
+pub(crate) fn cholesky_3x3_psd<T: Real>(
+    cov: [[T; 3]; 3],
+    second_pivot: Option<[T; 2]>,
+) -> [[T; 3]; 3] {
     let mut l = [[T::zero(); 3]; 3];
     if cov[0][0].val() > 0.0 {
         l[0][0] = cov[0][0].sqrt();
         l[1][0] = cov[1][0] / l[0][0];
         l[2][0] = cov[2][0] / l[0][0];
     }
-    let s11 = cov[1][1] - l[1][0] * l[1][0];
-    if s11.val() > 64.0 * f64::EPSILON * cov[1][1].val().max(0.0) && s11.val() > 0.0 {
+    let [s11, s21] = second_pivot
+        .unwrap_or_else(|| [cov[1][1] - l[1][0] * l[1][0], cov[2][1] - l[2][0] * l[1][0]]);
+    // A small pivot can still carry a material off-diagonal covariance.
+    let tol = 64. * f64::EPSILON;
+    if s11.val() > 0.0
+        && (s11.val() > tol * cov[1][1].val()
+            || s21.val().abs() > tol * cov[1][1].val().sqrt() * cov[2][2].val().sqrt())
+    {
         l[1][1] = s11.sqrt();
-        l[2][1] = (cov[2][1] - l[2][0] * l[1][0]) / l[1][1];
+        l[2][1] = s21 / l[1][1];
     }
     let s22 = cov[2][2] - l[2][0] * l[2][0] - l[2][1] * l[2][1];
-    if s22.val() > 64.0 * f64::EPSILON * cov[2][2].val().max(0.0) && s22.val() > 0.0 {
+    if s22.val() > tol * cov[2][2].val().max(0.0) {
         l[2][2] = s22.sqrt();
     }
     l
+}
+
+fn projected_level<T: Real, D: YieldTermStructure<T> + ?Sized>(
+    market: &Jy3fMarket<'_, T, D>,
+    month: Date,
+) -> Result<CpiProjection<T>, Jy3fError> {
+    market
+        .zero_curve
+        .projection_with_seasonality(month, market.seasonality)
+        .map_err(projection_error)
 }
 
 fn project_cpi<T: Real>(
@@ -404,11 +488,15 @@ fn project_cpi<T: Real>(
     seas: Option<&DatedMultiplicativeSeasonality>,
     m: Date,
 ) -> Result<T, Jy3fError> {
-    project_cpi_month_with_seasonality(zc, seas, m).map_err(|e| match e {
+    project_cpi_month_with_seasonality(zc, seas, m).map_err(projection_error)
+}
+
+fn projection_error(e: CpiVolSurfaceError) -> Jy3fError {
+    match e {
         CpiVolSurfaceError::ZeroCurve(z) => Jy3fError::ZeroCurve(z),
         CpiVolSurfaceError::Seasonality(s) => Jy3fError::Seasonality(s),
         _ => Jy3fError::InvalidParameters,
-    })
+    }
 }
 
 /// Dated 3-Factor Jarrow-Yildirim (2001) inflation model under $\mathbb{Q}_n$:
@@ -446,18 +534,12 @@ impl<T: Real> DatedJy3fModel<T> {
                 ]),
                 Jy3fError::InvalidParameters,
             )?;
-            let (r_nr, r_ni, r_ri) = (
-                p.rho_nom_real.val(),
-                p.rho_nom_cpi.val(),
-                p.rho_real_cpi.val(),
-            );
-            let det = 1.0 + 2.0 * r_nr * r_ni * r_ri - r_nr * r_nr - r_ni * r_ni - r_ri * r_ri;
             ensure(
-                r_nr.abs() <= 1.0
-                    && r_ni.abs() <= 1.0
-                    && r_ri.abs() <= 1.0
-                    && det.is_finite()
-                    && det >= -64.0 * f64::EPSILON,
+                ql_math::is_psd_correlation3(
+                    p.rho_nom_real.val(),
+                    p.rho_nom_cpi.val(),
+                    p.rho_real_cpi.val(),
+                ),
                 Jy3fError::NonPsdCorrelation,
             )?;
             let sigma_nom = CompiledFactorVol::build(p.reference_date, &p.clock, p.sigma_nom)?;
@@ -470,7 +552,7 @@ impl<T: Real> DatedJy3fModel<T> {
             ]
             .concat();
             merged.sort_by(f64::total_cmp);
-            merged.dedup_by(|a, b| (*a - *b).abs() <= 1e-15);
+            merged.dedup();
             Ok(Self {
                 reference_date: p.reference_date,
                 clock: p.clock,
@@ -551,67 +633,109 @@ impl<T: Real> DatedJy3fModel<T> {
 
     #[inline]
     fn yf(&self, d: Date) -> f64 {
-        self.clock.year_fraction(self.reference_date, d, None, None)
+        ql_curves::curve_time(&self.clock, self.reference_date, d)
     }
 
     fn for_each_sub(&self, t0: f64, t1: f64, mut f: impl FnMut(f64, f64, T, T, T)) {
         if t1 <= t0 {
             return;
         }
+        // A midpoint can round onto the next bucket. Quotes are
+        // right-continuous, including at the left endpoint of each piece.
         let mut a = t0;
-        for &bp in &self.merged_breakpoints {
-            if bp <= a {
-                continue;
-            }
-            if bp >= t1 {
-                break;
-            }
-            let m = 0.5 * (a + bp);
+        for b in self
+            .merged_breakpoints
+            .iter()
+            .copied()
+            .skip_while(|&bp| bp <= t0)
+            .take_while(|&bp| bp < t1)
+            .chain(std::iter::once(t1))
+        {
             f(
                 a,
-                bp,
-                self.sigma_nom.at(m),
-                self.sigma_real.at(m),
-                self.sigma_cpi.at(m),
+                b,
+                self.sigma_nom.at(a),
+                self.sigma_real.at(a),
+                self.sigma_cpi.at(a),
             );
-            a = bp;
-        }
-        if t1 > a {
-            let m = 0.5 * (a + t1);
-            f(
-                a,
-                t1,
-                self.sigma_nom.at(m),
-                self.sigma_real.at(m),
-                self.sigma_cpi.at(m),
-            );
+            a = b;
         }
     }
 
-    /// Single-pass 3F innovation covariance `(c00, c11, c01, c02, c12, c22)` on `[t0, t1]`.
     fn interval_cov6(&self, t0: f64, t1: f64) -> [T; 6] {
+        self.innovation_covariance(t0, t1).0
+    }
+
+    /// Covariances (nn, rr, nr, nI, rI, II), with spread moments
+    /// when the two rate processes are almost the same.
+    fn innovation_covariance(&self, t0: f64, t1: f64) -> ([T; 6], Option<RateSpread<T>>) {
         let mut c = [T::zero(); 6];
         let (an, ar) = (self.a_nom, self.a_real);
+        let slow = an.val().min(ar.val());
+        let mut matched = self.rho_nr.val() >= 1. - 1e-5
+            && (an.val() - ar.val()).abs() * (t1 - t0) <= 0.01 * (1. + slow * (t1 - t0));
+        if matched {
+            self.for_each_sub(t0, t1, |_, _, sn, sr, _| {
+                matched &= (sn.val() - sr.val()).abs() <= 0.01 * sn.val();
+            });
+        }
+        let mut spread = matched.then(|| RateSpread {
+            with_nominal: T::zero(),
+            variance: T::zero(),
+            with_cpi: T::zero(),
+        });
         self.for_each_sub(t0, t1, |a, b, sn, sr, si| {
-            let (sn2, sr2, sn_sr, sn_si, sr_si) = (sn * sn, sr * sr, sn * sr, sn * si, sr * si);
-            c[0] += sn2 * int_exp_exp(an, an, t1, t1, a, b);
-            c[1] += sr2 * int_exp_exp(ar, ar, t1, t1, a, b);
-            c[2] += self.rho_nr * sn_sr * int_exp_exp(an, ar, t1, t1, a, b);
-            c[3] += sn2 * int_exp_b(an, an, t1, t1, a, b)
-                - self.rho_nr * sn_sr * int_exp_b(an, ar, t1, t1, a, b)
-                + self.rho_ni * sn_si * int_exp(an, t1, a, b);
-            c[4] += self.rho_nr * sn_sr * int_exp_b(ar, an, t1, t1, a, b)
-                - sr2 * int_exp_b(ar, ar, t1, t1, a, b)
-                + self.rho_ri * sr_si * int_exp(ar, t1, a, b);
-            c[5] += sn2 * int_b_b(an, an, t1, t1, a, b)
-                + sr2 * int_b_b(ar, ar, t1, t1, a, b)
-                + si * si * (b - a)
-                - self.rho_nr * sn_sr * int_b_b(an, ar, t1, t1, a, b) * 2.0
-                + self.rho_ni * sn_si * int_b(an, t1, a, b) * 2.0
-                - self.rho_ri * sr_si * int_b(ar, t1, a, b) * 2.0;
+            c[0] += sn * sn * int_exp_exp(an, an, t1, t1, a, b);
+            c[1] += sr * sr * int_exp_exp(ar, ar, t1, t1, a, b);
+            c[2] += self.rho_nr * (sn * sr) * int_exp_exp(an, ar, t1, t1, a, b);
+            if let Some(d) = &mut spread {
+                let dr = T::one() - self.rho_nr;
+                ql_math::ou_moments::integrate_loadings(slow, b - a, |u, weight| {
+                    let t = (t1 - b) + u;
+                    let (en, er) = ((-an * t).exp(), (-ar * t).exp());
+                    let (n, r) = (sn * en, sr * er);
+                    let delta = (sn - sr) * en + sr * decay_gap(an, ar, t);
+                    let [bn, br, gap] = jy_rate_loadings(an, ar, sn, sr, 0., t);
+                    let ni = self.rho_ni;
+                    let ri = self.rho_ri;
+                    d.with_nominal += n * (delta + dr * r) * weight;
+                    d.variance += (delta * delta + dr * n * r * 2.) * weight;
+                    d.with_cpi +=
+                        (delta * gap + dr * (n * br + r * bn) + si * (ni * delta + (ni - ri) * r))
+                            * weight;
+                    c[3] += n * (gap + dr * br + ni * si) * weight;
+                    c[4] += r * (gap - dr * bn + ri * si) * weight;
+                    c[5] += jy_index_variance([bn, br, gap], si, [self.rho_nr, ni, ri]) * weight;
+                });
+                return;
+            }
+            // Matched nominal and real exposures can cancel completely.
+            // Retain the independent CPI term until the signed sum rounds.
+            let one = ScaledJetCoeff::from_f64(1.);
+            c[3] += T::sum_products(&[
+                (one, [sn, sn, T::one(), int_exp_b(an, an, t1, t1, a, b)]),
+                (-one, [sn, sr, self.rho_nr, int_exp_b(an, ar, t1, t1, a, b)]),
+                (one, [sn, si, self.rho_ni, int_exp(an, t1, a, b)]),
+            ]);
+            c[4] += T::sum_products(&[
+                (one, [sn, sr, self.rho_nr, int_exp_b(ar, an, t1, t1, a, b)]),
+                (-one, [sr, sr, T::one(), int_exp_b(ar, ar, t1, t1, a, b)]),
+                (one, [sr, si, self.rho_ri, int_exp(ar, t1, a, b)]),
+            ]);
+            c[5] += T::sum_products(&[
+                (one, [sn, sn, T::one(), int_b_b(an, an, t1, t1, a, b)]),
+                (one, [sr, sr, T::one(), int_b_b(ar, ar, t1, t1, a, b)]),
+                (one, [si, si, T::one(), T::from_f64(b - a)]),
+                (
+                    one * (-2.),
+                    [sn, sr, self.rho_nr, int_b_b(an, ar, t1, t1, a, b)],
+                ),
+                (one * 2., [sn, si, self.rho_ni, int_b(an, t1, a, b)]),
+                (one * (-2.), [sr, si, self.rho_ri, int_b(ar, t1, a, b)]),
+            ]);
         });
         c[5] = clamp_nonneg(c[5]);
-        c
+        (c, spread)
     }
 
     fn v_rate_int(&self, is_nom: bool, t0: f64, t1: f64, include_post: bool) -> T {
@@ -682,9 +806,16 @@ impl<T: Real> DatedJy3fModel<T> {
                     * 0.5
                     + quanto_i,
             ];
-            let c = self.interval_cov6(t_start, t_end);
+            let (c, spread) = self.innovation_covariance(t_start, t_end);
             let cov_3x3 = [[c[0], c[2], c[3]], [c[2], c[1], c[4]], [c[3], c[4], c[5]]];
-            let chol_3x3 = cholesky_3x3_psd(cov_3x3);
+            let pivot = spread.filter(|_| c[0].val() > 0.).map(|d| {
+                let slope = d.with_nominal / c[0];
+                [
+                    d.variance - slope * d.with_nominal,
+                    slope * c[3] - d.with_cpi,
+                ]
+            });
+            let chol_3x3 = cholesky_3x3_psd(cov_3x3, pivot);
             let ok = a_3x3
                 .iter()
                 .flatten()
@@ -711,7 +842,7 @@ impl<T: Real> DatedJy3fModel<T> {
     ) -> Result<Jy3fStepTransition<T>, Jy3fError> {
         TapeScope::rollback_on_err(|| {
             ensure(
-                t_measure.is_finite() && t_measure + 1e-12 >= t_end,
+                t_measure.is_finite() && t_measure >= 0. && t_measure + 1e-12 >= t_end,
                 Jy3fError::InvalidDates,
             )?;
             let eff = t_measure.max(t_end);
@@ -719,17 +850,17 @@ impl<T: Real> DatedJy3fModel<T> {
             if t_end <= t_start {
                 return Ok(tr);
             }
-            let (mut dn, mut dr, mut di) = (T::zero(), T::zero(), T::zero());
-            self.for_each_sub(t_start, t_end, |a, b, sn, sr, si| {
-                dn -= sn * sn * int_exp_b(self.a_nom, self.a_nom, t_end, eff, a, b);
-                dr -= self.rho_nr * sn * sr * int_exp_b(self.a_real, self.a_nom, t_end, eff, a, b);
-                di -= sn * sn * int_b_b(self.a_nom, self.a_nom, eff, t_end, a, b)
-                    - self.rho_nr * sn * sr * int_b_b(self.a_nom, self.a_real, eff, t_end, a, b)
-                    + self.rho_ni * sn * si * int_b(self.a_nom, eff, a, b);
+            self.for_each_sub(t_start, t_end, |a, b, sn, sr, _| {
+                tr.mean_3[0] -= sn * sn * int_exp_b(self.a_nom, self.a_nom, t_end, eff, a, b);
+                tr.mean_3[1] -=
+                    self.rho_nr * sn * sr * int_exp_b(self.a_real, self.a_nom, t_end, eff, a, b);
             });
-            tr.mean_3[0] += dn;
-            tr.mean_3[1] += dr;
-            tr.mean_3[2] += di;
+            // In the end-date measure, the innovation log drift is exactly
+            // minus half its variance. Later payments add only the lag term.
+            let prior = self.v_rate_int(true, t_start, t_end, false)
+                - self.v_rate_int(false, t_start, t_end, false);
+            tr.mean_3[2] =
+                (prior - tr.cov_3x3[2][2]) * 0.5 - hw_b(self.a_nom, eff - t_end) * tr.cov_3x3[0][2];
             ensure(all_finite(&tr.mean_3), Jy3fError::InvalidParameters)?;
             Ok(tr)
         })
@@ -753,7 +884,7 @@ impl<T: Real> DatedJy3fModel<T> {
         TapeScope::rollback_on_err(|| {
             check_ordered(t_start, t_obs)?;
             ensure(
-                t_pay.is_finite() && t_pay + 1e-12 >= t_obs,
+                t_pay.is_finite() && t_pay >= 0. && t_pay + 1e-12 >= t_obs,
                 Jy3fError::InvalidDates,
             )?;
             if t_pay <= t_obs || t_obs <= t_start {
@@ -788,8 +919,18 @@ impl<T: Real> DatedJy3fModel<T> {
                 hw_b(self.a_real, t_end - t_start),
             );
             let v_pre = if t_start > 0.0 {
-                let c0 = self.interval_cov6(0.0, t_start);
-                bn * bn * c0[0] + br * br * c0[1] - bn * br * c0[2] * 2.0
+                let (c0, spread) = self.innovation_covariance(0., t_start);
+                if let Some(d) = spread {
+                    let gap = b_gap(self.a_nom, self.a_real, t_end - t_start);
+                    gap * gap * c0[0] + br * br * d.variance + gap * br * d.with_nominal * 2.
+                } else {
+                    let one = ScaledJetCoeff::from_f64(1.);
+                    T::sum_products(&[
+                        (one, [bn, bn, c0[0]]),
+                        (one, [br, br, c0[1]]),
+                        (one * (-2.), [bn, br, c0[2]]),
+                    ])
+                }
             } else {
                 T::zero()
             };
@@ -818,7 +959,7 @@ impl<T: Real> DatedJy3fModel<T> {
         TapeScope::rollback_on_err(|| {
             check_ordered(t_start, t_end)?;
             ensure(
-                t_pay.is_finite() && t_pay + 1e-12 >= t_end,
+                t_pay.is_finite() && t_pay >= 0. && t_pay + 1e-12 >= t_end,
                 Jy3fError::InvalidDates,
             )?;
             if t_pay <= t_end || t_end <= t_start {
@@ -826,9 +967,13 @@ impl<T: Real> DatedJy3fModel<T> {
             }
             let dt = t_end - t_start;
             let cov_pre = if t_start > 0.0 {
-                let c0 = self.interval_cov6(0.0, t_start);
-                (-self.a_nom * dt).exp()
-                    * (hw_b(self.a_nom, dt) * c0[0] - hw_b(self.a_real, dt) * c0[2])
+                let (c0, spread) = self.innovation_covariance(0., t_start);
+                let br = hw_b(self.a_real, dt);
+                let cov = match spread {
+                    Some(d) => b_gap(self.a_nom, self.a_real, dt) * c0[0] + br * d.with_nominal,
+                    None => hw_b(self.a_nom, dt) * c0[0] - br * c0[2],
+                };
+                (-self.a_nom * dt).exp() * cov
             } else {
                 T::zero()
             };
@@ -877,6 +1022,22 @@ impl<T: Real> DatedJy3fModel<T> {
         })
     }
 
+    // Propagate the earlier CPI state. Shocks after ta are independent
+    // of that state, so no difference of long-horizon variances is needed.
+    fn cross_cpi(&self, (early, spread): ([T; 6], Option<RateSpread<T>>), dt: f64) -> T {
+        if let Some(d) = spread {
+            return early[5]
+                + b_gap(self.a_nom, self.a_real, dt) * early[3]
+                + hw_b(self.a_real, dt) * d.with_cpi;
+        }
+        let one = ScaledJetCoeff::from_f64(1.);
+        T::sum_products(&[
+            (one, [early[5], T::one()]),
+            (one, [early[3], hw_b(self.a_nom, dt)]),
+            (-one, [early[4], hw_b(self.a_real, dt)]),
+        ])
+    }
+
     /// Exact inter-month log-covariance
     /// $\text{Cov}(\ln I(t_1), \ln I(t_2)) = \frac{1}{2}(\Sigma_I^2(0, t_1) + \Sigma_I^2(0, t_2) - V_{\text{YoY}}(t_{\min}, t_{\max}))$.
     pub fn cpi_log_covariance(&self, t1: f64, t2: f64) -> Result<T, Jy3fError> {
@@ -889,14 +1050,7 @@ impl<T: Real> DatedJy3fModel<T> {
             if ta <= 0.0 {
                 return Ok(T::zero());
             }
-            if (tb - ta).abs() <= 1e-15 {
-                return self.cpi_log_variance(0.0, ta);
-            }
-            check_finite(
-                (self.interval_cov6(0.0, ta)[5] + self.interval_cov6(0.0, tb)[5]
-                    - self.yoy_variance(ta, tb)?)
-                    * 0.5,
-            )
+            check_finite(self.cross_cpi(self.innovation_covariance(0., ta), tb - ta))
         })
     }
 
@@ -908,21 +1062,23 @@ impl<T: Real> DatedJy3fModel<T> {
                 Jy3fError::InvalidDates,
             )?;
             let (ta, tb) = (t1.min(t2), t1.max(t2));
-            let (v1, v2) = (
-                self.interval_cov6(0.0, ta)[5],
-                self.interval_cov6(0.0, tb)[5],
-            );
-            if v1.val() <= 0.0 || v2.val() <= 0.0 {
+            let early = self.innovation_covariance(0., ta);
+            let v1 = check_finite(early.0[5])?;
+            if v1.val() <= 0. {
                 return Ok(T::zero());
             }
-            if (tb - ta).abs() <= 1e-15 {
+            if tb == ta {
                 return Ok(T::one());
             }
-            let vy = self.yoy_variance(ta, tb)?;
-            if vy.val() <= 0.0 && !vy.has_nonzero_derivative_lanes() {
-                return Ok(T::one());
+            let v2 = check_finite(self.interval_cov6(0., tb)[5])?;
+            if v2.val() <= 0. {
+                return Ok(T::zero());
             }
-            let raw = check_finite(((v1 + v2 - vy) * 0.5) / (v1.sqrt() * v2.sqrt()))?;
+            let raw = check_finite(ql_math::scaled_math::mul_ratio(
+                T::one(),
+                self.cross_cpi(early, tb - ta),
+                v1.sqrt() * v2.sqrt(),
+            ))?;
             if raw.val() > 1.0 && raw.val() <= 1.0 + 1e-12 {
                 Ok(T::one())
             } else if raw.val() < -1.0 && raw.val() >= -1.0 - 1e-12 {
@@ -945,7 +1101,7 @@ impl<T: Real> DatedJy3fModel<T> {
         TapeScope::rollback_on_err(|| {
             check_ordered(t, t_maturity)?;
             ensure(x_n.all_lanes_finite(), Jy3fError::InvalidDates)?;
-            if (t_maturity - t).abs() <= 1e-15 {
+            if t_maturity == t {
                 return Ok(T::one());
             }
             let (p0_t, p0_m) = (
@@ -977,12 +1133,13 @@ impl<T: Real> DatedJy3fModel<T> {
                 t.is_finite()
                     && t_terminal.is_finite()
                     && t >= 0.0
+                    && t_terminal >= 0.
                     && t_terminal + 1e-12 >= t
                     && x_n.all_lanes_finite(),
                 Jy3fError::InvalidDates,
             )?;
             let eff = t_terminal.max(t);
-            if (eff - t).abs() <= 1e-15 {
+            if eff == t {
                 return Ok(T::one());
             }
             check_pos(
@@ -1086,30 +1243,42 @@ impl<T: Real> DatedJy3fModel<T> {
         payment_date: Date,
     ) -> Result<T, Jy3fError> {
         TapeScope::rollback_on_err(|| {
-            ensure(market.as_of == self.reference_date, Jy3fError::InvalidDates)?;
-            let t_pay = self.yf(payment_date);
-            ensure(t_pay.is_finite() && t_pay >= 0.0, Jy3fError::InvalidDates)?;
-            let eval_m = |m: Date| -> Result<T, Jy3fError> {
-                if let Some(h) = index.historical_level(m, market.as_of, history)? {
-                    return check_pos(T::from_f64(h));
-                }
-                let i0 = project_cpi(market.zero_curve, market.seasonality, m)?;
-                let (_, tm) = self.month_simulation_date_and_time(
-                    m,
-                    index,
-                    market.as_of,
-                    history,
-                    curve_lag_months,
-                    payment_date,
-                )?;
-                self.cpi_forward_under_payment_measure(tm, t_pay.max(tm), i0)
-            };
-            let a = eval_m(obs.first_month())?;
-            let out = match obs.second_month() {
-                None => a,
-                Some((m2, w)) => (eval_m(m2)? - a).mul_add(T::from_f64(w), a),
-            };
-            check_pos(out)
+            self.observation_with_growth(
+                obs,
+                index,
+                history,
+                market,
+                curve_lag_months,
+                payment_date,
+            )
+            .map(|p| p.level)
+        })
+    }
+
+    fn observation_with_growth<D: YieldTermStructure<T> + ?Sized>(
+        &self,
+        obs: CpiObservation,
+        index: &MonthlyCpiIndex,
+        history: &MonthlyCpiHistory,
+        market: &Jy3fMarket<'_, T, D>,
+        curve_lag_months: i32,
+        payment_date: Date,
+    ) -> Result<CpiProjection<T>, Jy3fError> {
+        ensure(market.as_of == self.reference_date, Jy3fError::InvalidDates)?;
+        let t_pay = self.yf(payment_date);
+        ensure(t_pay.is_finite() && t_pay >= 0.0, Jy3fError::InvalidDates)?;
+        CpiProjection::observe(obs, index, market.as_of, history, |month| {
+            let raw = projected_level(market, month)?;
+            let (_, tm) = self.month_simulation_date_and_time(
+                month,
+                index,
+                market.as_of,
+                history,
+                curve_lag_months,
+                payment_date,
+            )?;
+            let log = self.cpi_payment_lag_log_drift(0., tm, t_pay.max(tm))?;
+            Ok(raw.adjusted(check_pos(raw.level * log.exp())?, log))
         })
     }
 
@@ -1246,9 +1415,7 @@ fn calibrate_cpi<T: Real, D: YieldTermStructure<T> + ?Sized>(
             Jy3fCpiMarketQuote::Premium(q) => q.all_lanes_finite() && q.val() >= 0.0,
             Jy3fCpiMarketQuote::TotalVariance(v) => pos_finite(v),
         };
-        let t_pay = base
-            .clock
-            .year_fraction(ref_d, inst.option.payment(), None, None);
+        let t_pay = init_model.yf(inst.option.payment());
         let obs = inst.option.observation();
         ensure(
             mkt.dates.entitled(inst.option.payment())
@@ -1259,7 +1426,7 @@ fn calibrate_cpi<T: Real, D: YieldTermStructure<T> + ?Sized>(
             Jy3fError::InvalidQuote,
         )?;
         let sim_d = cpi_month_offset(obs.latest_month(), curve_lag)?.min(inst.option.payment());
-        let t_obs = base.clock.year_fraction(ref_d, sim_d, None, None);
+        let t_obs = init_model.yf(sim_d);
         let t_var = init_model.observation_model_time(
             obs,
             inst.option.index(),
@@ -1757,7 +1924,7 @@ impl<T: Real> DatedFlooredInflationBond<T> {
             };
             let base_ok = match (p.base, floor.base) {
                 (CpiCouponBase::FixedBase(pb), CpiCouponBase::FixedBase(fb)) => {
-                    (pb.val() - fb.val()).abs() <= 1e-12 * pb.val().max(1.0)
+                    (pb.val() - fb.val()).abs() <= 1e-12 * pb.val()
                 }
                 _ => p.start_obs.is_some() && p.start_obs == floor_start_obs,
             };
@@ -1765,8 +1932,7 @@ impl<T: Real> DatedFlooredInflationBond<T> {
                 !p.growth_only
                     && p.payment_date == floor.payment_date
                     && p.end_obs == end_obs
-                    && (p.notional.val() - floor.notional.val()).abs()
-                        <= 1e-12 * p.notional.val().max(1.0)
+                    && (p.notional.val() - floor.notional.val()).abs() <= 1e-12 * p.notional.val()
                     && base_ok
                     && end_obs.latest_month()
                         <= leg.index().availability_month(floor.payment_date)?,
@@ -1837,6 +2003,7 @@ pub struct DatedLpiSwapValue<T: Real = f64> {
     pub npv: T,
     pub fixed_leg_npv: T,
     pub lpi_leg_npv: T,
+    /// Absent if there is no representable par rate greater than -1.
     pub fair_fixed_rate: Option<T>,
     pub expected_lpi_indices: Vec<T>,
 }
@@ -1847,6 +2014,82 @@ pub struct Jy3fMcConfig {
     pub num_paths: usize,
     pub seed: u64,
     pub antithetic: bool,
+}
+
+// A request for an odd number of antithetic paths includes its last
+// partner. effective_paths reports all the draws used in the estimate.
+pub(crate) fn sample_counts(paths: usize, antithetic: bool) -> (usize, usize) {
+    if antithetic {
+        let pairs = paths.div_ceil(2);
+        (pairs, pairs * 2)
+    } else {
+        (paths, paths)
+    }
+}
+
+pub(crate) fn draw_signs(antithetic: bool) -> &'static [f64] {
+    if antithetic { &[1., -1.] } else { &[1.] }
+}
+
+pub(crate) struct McAverage<T: Real> {
+    mean: AntitheticMean<T>,
+    dispersion: AntitheticStats,
+}
+
+impl<T: Real> McAverage<T> {
+    pub fn new(antithetic: bool) -> Self {
+        Self {
+            mean: AntitheticMean::new(antithetic),
+            dispersion: AntitheticStats::new(antithetic),
+        }
+    }
+    pub fn push(&mut self, cash: T) -> Result<(), SampleError> {
+        self.mean.push(cash);
+        self.dispersion.push(cash.val())
+    }
+    pub fn finish(self) -> Result<(T, f64), SampleError> {
+        Ok((
+            self.mean.finish_with_reciprocal()?,
+            self.dispersion.finish()?.1,
+        ))
+    }
+}
+
+pub(crate) fn average_lpi<T: Real, E>(
+    periods: usize,
+    paths: usize,
+    antithetic: bool,
+    seed: u64,
+    draws: &mut [[f64; 4]],
+    mut run: impl FnMut(f64, &[[f64; 4]], &mut [T]) -> Result<T, E>,
+    error: impl Fn(SampleError) -> E,
+) -> Result<(T, Vec<T>, f64, usize), E> {
+    let (n, effective) = sample_counts(paths, antithetic);
+    let rng = PhiloxRng::new(seed);
+    let mut observation = vec![T::zero(); periods];
+    let mut indices: Vec<_> = (0..periods)
+        .map(|_| AntitheticMean::new(antithetic))
+        .collect();
+    let mut pv = McAverage::new(antithetic);
+    for idx in 0..n {
+        for (s, z) in draws.iter_mut().enumerate() {
+            *z = rng.normal4(idx as u64, s as u32);
+        }
+        for &sign in draw_signs(antithetic) {
+            let path = run(sign, draws, &mut observation)?;
+            pv.push(path).map_err(&error)?;
+            for (mean, &level) in indices.iter_mut().zip(&observation) {
+                mean.push(level);
+            }
+        }
+    }
+    let indices = indices
+        .into_iter()
+        .map(AntitheticMean::finish_with_reciprocal)
+        .collect::<Result<_, _>>()
+        .map_err(&error)?;
+    let (growth, se) = pv.finish().map_err(error)?;
+    Ok((growth, indices, se, effective))
 }
 
 impl Default for Jy3fMcConfig {
@@ -1964,7 +2207,7 @@ impl<T: Real> DatedLpiSwap<T> {
     }
 
     #[inline]
-    fn cap_date_for(&self, p: DatedLpiPeriod) -> Date {
+    pub(crate) fn cap_date_for(&self, p: DatedLpiPeriod) -> Date {
         match self.kind {
             DatedLpiSwapKind::ZeroCoupon => self.periods.last().unwrap().lpi_payment,
             DatedLpiSwapKind::PeriodicCompounded => p.lpi_payment,
@@ -2225,7 +2468,7 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
             self.mkt.dates,
             fixed_rate,
             || {
-                let start_cpi = self.model.observation_forward_under_pay_measure(
+                let start_cpi = self.model.observation_with_growth(
                     swap.start_observation(),
                     swap.index(),
                     history,
@@ -2233,7 +2476,7 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
                     self.lag,
                     pay_d,
                 )?;
-                let end_cpi = self.model.observation_forward_under_pay_measure(
+                let end_cpi = self.model.observation_with_growth(
                     swap.end_observation(),
                     swap.index(),
                     history,
@@ -2247,16 +2490,18 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
                     self.mkt.as_of,
                     history,
                 )? {
-                    end_cpi / start_cpi
+                    start_cpi.growth_to(end_cpi)
                 } else {
-                    let forecast = |m: Date| self.project(m);
-                    let start_raw = swap.start_observation().level(
+                    let forecast = |m| projected_level(self.mkt, m);
+                    let start_raw = CpiProjection::observe(
+                        swap.start_observation(),
                         swap.index(),
                         self.mkt.as_of,
                         history,
                         &forecast,
                     )?;
-                    let end_raw = swap.end_observation().level(
+                    let end_raw = CpiProjection::observe(
+                        swap.end_observation(),
                         swap.index(),
                         self.mkt.as_of,
                         history,
@@ -2265,11 +2510,18 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
                     let ts =
                         self.obs_time(swap.start_observation(), swap.index(), history, pay_d)?;
                     let te = self.obs_time(swap.end_observation(), swap.index(), history, pay_d)?;
-                    self.model
-                        .forward_ratio_moments(ts.min(te), te, t_pay.max(te), start_raw, end_raw)?
-                        .adjusted_forward_ratio
+                    let moments = self.model.forward_ratio_moments(
+                        ts.min(te),
+                        te,
+                        t_pay.max(te),
+                        start_raw.level,
+                        end_raw.level,
+                    )?;
+                    start_raw
+                        .growth_to(end_raw)
+                        .adjusted(moments.adjusted_forward_ratio, moments.total_log_convexity)
                 };
-                Ok((start_cpi, end_cpi, ratio))
+                Ok((start_cpi.level, end_cpi.level, ratio))
             },
         )
     }
@@ -2288,29 +2540,32 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
         if cpi_h.is_none() && m_prev < self.mkt.zero_curve.terms().base_month {
             return Err(DatedYoyError::MissingCpiProjection(m_prev).into());
         }
-        let resolve = |m: Date| -> Result<(T, f64), Jy3fError> {
+        let resolve = |m: Date| -> Result<(CpiProjection<T>, f64), Jy3fError> {
             if let Some(h) = cpi_h
                 && let Some(v) = idx.historical_level(m, self.mkt.as_of, h)?
             {
-                return Ok((T::from_f64(v), 0.0));
+                return Ok((CpiProjection::exact(T::from_f64(v)), 0.0));
             }
             let tm = self
                 .yf(cpi_month_offset(m, self.lag)?.min(pay_d))
                 .max(0.0)
                 .min(t_pay);
             ensure(tm.is_finite(), Jy3fError::InvalidDates)?;
-            Ok((self.project(m)?, tm))
+            Ok((projected_level(self.mkt, m)?, tm))
         };
         let ((i1, t1), (i2, t2)) = (resolve(m_prev)?, resolve(m_curr)?);
+        let growth = i1.growth_to(i2);
         if t2 <= 0.0 {
-            return Ok(((i2 - i1) / i1, T::zero(), 0.0, 0.0));
+            return Ok((growth.net, T::zero(), 0.0, 0.0));
         }
         let t1_eff = t1.min(t2);
         let m = self
             .model
-            .forward_ratio_moments(t1_eff, t2, t_pay, i1, i2)?;
+            .forward_ratio_moments(t1_eff, t2, t_pay, i1.level, i2.level)?;
         Ok((
-            m.adjusted_forward_ratio - T::one(),
+            growth
+                .adjusted(m.adjusted_forward_ratio, m.total_log_convexity)
+                .net,
             m.log_ratio_variance,
             t1_eff,
             t2,
@@ -2498,7 +2753,8 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
             return Err(DatedYoyCapFloorError::InvalidTerms.into());
         }
         let disc = self.disc()?;
-        let (mut npv, mut ya, mut proj) = (T::zero(), T::zero(), T::zero());
+        let mut npv = T::zero();
+        let mut rates = crate::dated_yoy_capfloor::YoyRateSum::new();
         let mut out = Vec::with_capacity(capfloor.optionlets().len());
         for r in capfloor.optionlets() {
             if !self.mkt.dates.entitled(r.payment_date) {
@@ -2513,8 +2769,7 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
             let scale = disc.at(r.payment_date)? * (r.accrual_fraction * r.notional);
             let (fwd, var, expiry, is_fixed) =
                 self.resolve_yoy_obs(r.observation, r.payment_date, history)?;
-            ya += scale;
-            proj = fwd.mul_add(scale, proj);
+            rates.add(scale, fwd);
             let unit = match r.strikes {
                 DatedYoyStrike::Cap(k) => {
                     Self::unit_yoy_opt(fwd, var, is_fixed, r.gearing, r.spread, k, true)?
@@ -2537,7 +2792,7 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
                 npv: pv,
             });
         }
-        let atm = (ya.val() > 0.0).then(|| proj / ya);
+        let (ya, atm) = (rates.annuity, rates.par);
         ensure(
             ya.all_lanes_finite() && atm.is_none_or(|v| v.all_lanes_finite()),
             Jy3fError::InvalidParameters,
@@ -2811,22 +3066,14 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
         is_cap: bool,
         history: &MonthlyCpiHistory,
     ) -> Result<DatedForwardCpiCapFloorValue<T>, Jy3fError> {
-        let s_fixed = match (start_base, start_obs) {
-            (CpiForwardBase::ExplicitBase(_), _) => true,
-            (CpiForwardBase::ObservedStart, Some(obs)) => {
-                observation_is_fixed(obs, index, self.mkt.as_of, history)?
-            }
-            _ => return Err(Jy3fError::InvalidParameters),
-        };
-        let e_fixed = observation_is_fixed(end_obs, index, self.mkt.as_of, history)?;
-        let regime = if s_fixed && e_fixed {
-            ForwardCpiLifecycleRegime::Historical
-        } else if s_fixed {
-            ForwardCpiLifecycleRegime::SpotBase
-        } else {
-            ForwardCpiLifecycleRegime::ForwardStarting
-        };
-        if !self.mkt.dates.entitled(payment) {
+        ensure(
+            !matches!(start_base, CpiForwardBase::ObservedStart) || start_obs.is_some(),
+            Jy3fError::InvalidParameters,
+        )?;
+        let entitled = self.mkt.dates.entitled(payment);
+        let regime =
+            cpi_ratio_regime(start_obs, end_obs, index, self.mkt.as_of, history, entitled)?;
+        if !entitled {
             return Ok(DatedForwardCpiCapFloorValue {
                 regime,
                 projection: None,
@@ -3125,83 +3372,128 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
             leg_value: leg_val,
         })
     }
+}
 
-    fn solve_periodic_lpi_fair_rate(
+impl<T: Real> CpiGrowth<T> {
+    pub(crate) fn from_rate(net: T) -> Self {
+        Self {
+            gross: T::one() + net,
+            net,
+        }
+    }
+
+    pub(crate) fn collared(self, floor: Option<T>, cap: Option<T>) -> Self {
+        if let Some(f) = floor
+            && self.net.val() < f.val()
+        {
+            return Self::from_rate(f);
+        }
+        if let Some(c) = cap
+            && self.net.val() > c.val()
+        {
+            return Self::from_rate(c);
+        }
+        self
+    }
+
+    // L_k - 1 = L_{k-1} - 1 + L_{k-1} r_k. Retain the gross index as
+    // well, since near-total deflation can round net growth to -1.
+    pub(crate) fn compound(&mut self, step: Self) {
+        let net = self.gross.mul_add(step.net, self.net);
+        self.gross *= step.gross;
+        self.net = if self.net.val().abs() < 0.5 && step.net.val().abs() < 0.5 {
+            net
+        } else {
+            self.gross - T::one()
+        };
+    }
+}
+
+impl<T: Real> DatedLpiSwap<T> {
+    pub(crate) fn zero_coupon_lpi_fair_rate(growth_pv: T, discount: T, years: f64) -> Option<T> {
+        // Check the annualized rate before recording a potentially overflowing AD operation.
+        let rate = ((growth_pv.val() / discount.val()).ln_1p() / years).exp_m1();
+        (rate.is_finite() && rate > -1.).then(|| ((growth_pv / discount).ln_1p() / years).exp_m1())
+    }
+
+    pub(crate) fn solve_periodic_lpi_fair_rate(
         weights: &[T],
         cum_years: &[f64],
         target: T,
     ) -> Result<Option<T>, Jy3fError> {
         let w_sum: f64 = weights.iter().map(|w| w.val()).sum();
-        if weights.is_empty() || w_sum <= 0.0 || target.val() <= -w_sum + 1e-14 * (1.0 + w_sum) {
+        ensure(
+            w_sum.is_finite() && target.all_lanes_finite(),
+            Jy3fError::InvalidParameters,
+        )?;
+        if w_sum <= 0.0 || target.val() <= -w_sum {
             return Ok(None);
         }
-        let eval_f = |k: f64| {
-            let l = k.ln_1p();
+        // Solve for log(1 + rate). Short resets can imply a finite annual rate
+        // with an arbitrarily small slope in rate coordinates.
+        let eval_f = |log_rate: f64| {
             weights
                 .iter()
                 .zip(cum_years)
-                .map(|(w, &t)| w.val() * (l * t).exp_m1())
+                .map(|(w, &t)| w.val() * (log_rate * t).exp_m1())
                 .sum::<f64>()
                 - target.val()
         };
-        let (mut lo, mut hi) = (-0.999_999_f64, 0.10_f64);
-        while eval_f(lo) > 0.0 && lo > -1.0 + 1e-14 {
-            lo = 0.5 * (lo - 1.0);
+        let lo = (-1.0_f64).next_up().ln_1p();
+        let limit = f64::MAX.ln();
+        let mut hi = 0.1;
+        while eval_f(hi) < 0. && hi < limit {
+            hi = (hi * 2.).min(limit);
         }
-        while eval_f(hi) < 0.0 && hi < 100.0 {
-            hi *= 2.0;
-        }
-        if eval_f(lo) > 0.0 || eval_f(hi) < 0.0 {
+        if eval_f(lo) > 0. || eval_f(hi) < 0. {
             return Ok(None);
         }
-        let mut k = T::from_f64(
+        let mut log_rate = T::from_f64(
             brent_solve(eval_f, lo, hi, 1e-15, 200).map_err(|_| Jy3fError::InvalidParameters)?,
         );
-        for _ in 0..(if T::needs_second_order() { 3 } else { 2 }) {
-            let (ln1p, opk) = (k.ln_1p(), T::one() + k);
+        // Keep two scalar polishing steps. A live Newton slope doubles the
+        // remaining error order on each step after the initial polish.
+        for _ in 0..(1 + T::newton_lift_steps()).max(2) {
             let (mut f, mut df) = (-target, T::zero());
             for (&w, &t) in weights.iter().zip(cum_years) {
-                let g = (ln1p * t).exp_m1();
-                f += w * g;
-                df += w * ((g + T::one()) * t / opk);
+                let x = log_rate * t;
+                f += w * x.exp_m1();
+                df += w * t * x.exp();
             }
-            ensure(
-                df.all_lanes_finite() && df.val().abs() > 1e-18,
-                Jy3fError::InvalidParameters,
-            )?;
-            k -= f / df;
+            ensure(pos_finite(df), Jy3fError::InvalidParameters)?;
+            log_rate -= f / df;
         }
+        let rate = log_rate.exp_m1();
         ensure(
-            k.all_lanes_finite() && k.val() > -1.0,
+            rate.all_lanes_finite() && rate.val() > -1.,
             Jy3fError::InvalidParameters,
         )?;
-        Ok(Some(k))
+        Ok(Some(rate))
     }
 
-    fn finalize_lpi(
+    pub(crate) fn value_from_growth_pv<D: YieldTermStructure<T> + ?Sized>(
         &self,
-        swap: &DatedLpiSwap<T>,
+        dates: SwapValuationDates,
         disc: &CashflowDiscount<'_, T, D>,
         fixed_rate: T,
         lpi_growth_pv: T,
         expected_lpi_indices: Vec<T>,
     ) -> Result<DatedLpiSwapValue<T>, Jy3fError> {
-        let sign = match swap.side() {
+        let sign = match self.side() {
             InflationSwapSide::PayFixed => T::one(),
             InflationSwapSide::PayInflation => -T::one(),
         };
-        let lpi_leg_npv = lpi_growth_pv * (sign * swap.notional());
-        let (fixed_leg_npv, fair_fixed_rate) = match swap.kind() {
+        let lpi_leg_npv = lpi_growth_pv * (sign * self.notional());
+        let (fixed_leg_npv, fair_fixed_rate) = match self.kind() {
             DatedLpiSwapKind::ZeroCoupon => {
-                let last_p = *swap.periods().last().unwrap();
-                if self.mkt.dates.entitled(last_p.fixed_payment) {
+                let last_p = *self.periods().last().unwrap();
+                if dates.entitled(last_p.fixed_payment) {
                     let df_f = disc.at(last_p.fixed_payment)?;
                     let f_npv = df_f
-                        * (fixed_rate.ln_1p() * swap.total_years()).exp_m1()
-                        * (-sign * swap.notional());
-                    let growth = lpi_growth_pv / df_f;
-                    let fair = (growth.val() > -1.0 + 1e-14)
-                        .then(|| (growth.ln_1p() / swap.total_years()).exp_m1());
+                        * (fixed_rate.ln_1p() * self.total_years()).exp_m1()
+                        * (-sign * self.notional());
+                    let fair =
+                        Self::zero_coupon_lpi_fair_rate(lpi_growth_pv, df_f, self.total_years());
                     (f_npv, fair)
                 } else {
                     (T::zero(), None)
@@ -3209,8 +3501,8 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
             }
             DatedLpiSwapKind::PeriodicCompounded => {
                 let (mut fg, mut fw, mut fy) = (T::zero(), Vec::new(), Vec::new());
-                for p in swap.periods() {
-                    if self.mkt.dates.entitled(p.fixed_payment) {
+                for p in self.periods() {
+                    if dates.entitled(p.fixed_payment) {
                         let w = disc.at(p.fixed_payment)? * p.accrual_fraction;
                         fg += w * (fixed_rate.ln_1p() * p.cumulative_years).exp_m1();
                         fw.push(w);
@@ -3218,7 +3510,7 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
                     }
                 }
                 (
-                    fg * (-sign * swap.notional()),
+                    fg * (-sign * self.notional()),
                     Self::solve_periodic_lpi_fair_rate(&fw, &fy, lpi_growth_pv)?,
                 )
             }
@@ -3238,7 +3530,9 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
             expected_lpi_indices,
         })
     }
+}
 
+impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
     fn price_lpi_analytic(
         &self,
         swap: &DatedLpiSwap<T>,
@@ -3252,11 +3546,12 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
         let disc = self.disc()?;
         let m_len = swap.periods().len();
         let (kf, kc) = (T::one() + swap.floor_rate(), T::one() + swap.cap_rate());
-        let forecast = |m: Date| self.project(m);
+        let forecast = |m| projected_level(self.mkt, m);
         let (mut raw_lvls, mut obs_t) =
             (Vec::with_capacity(m_len + 1), Vec::with_capacity(m_len + 1));
         let p0 = swap.periods()[0];
-        raw_lvls.push(p0.start_observation.level(
+        raw_lvls.push(CpiProjection::observe(
+            p0.start_observation,
             swap.index(),
             self.mkt.as_of,
             history,
@@ -3269,7 +3564,8 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
             swap.cap_date_for(p0),
         )?);
         for &p in swap.periods() {
-            raw_lvls.push(p.end_observation.level(
+            raw_lvls.push(CpiProjection::observe(
+                p.end_observation,
                 swap.index(),
                 self.mkt.as_of,
                 history,
@@ -3294,47 +3590,57 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
         }
 
         let mut expected_lpi = Vec::with_capacity(m_len);
+        let mut lpi_growth_pv = T::zero();
+        let (floor, cap) = (swap.floor_rate(), swap.cap_rate());
         for k in 0..m_len {
             let t_pay = self.yf(swap.cap_date_for(swap.periods()[k])).max(0.0);
-            let (mut prod_mu, mut deltas) = (T::one(), Vec::with_capacity(k + 1));
+            let (mut prod_mu, mut deltas) =
+                (CpiGrowth::from_rate(T::zero()), Vec::with_capacity(k + 1));
             for j in 0..=k {
                 let (t1, t2) = (obs_t[j], obs_t[j + 1].max(obs_t[j]));
+                let raw = raw_lvls[j].growth_to(raw_lvls[j + 1]);
                 let (mu_g, delta) = if t2 <= t1 {
-                    (
-                        (raw_lvls[j + 1] / raw_lvls[j]).max_val(kf).min_val(kc),
-                        T::zero(),
-                    )
+                    (raw.collared(Some(floor), Some(cap)), T::zero())
                 } else {
                     let m = self.model.forward_ratio_moments(
                         t1,
                         t2,
                         t_pay.max(t2),
-                        raw_lvls[j],
-                        raw_lvls[j + 1],
+                        raw_lvls[j].level,
+                        raw_lvls[j + 1].level,
                     )?;
                     let (f_r, var) = (m.adjusted_forward_ratio, m.log_ratio_variance);
-                    let no_collar_ad =
-                        !kf.has_nonzero_derivative_lanes() && !kc.has_nonzero_derivative_lanes();
-                    if kc.val() == kf.val() && no_collar_ad {
-                        (kf, T::zero())
+                    let adjusted = raw.adjusted(f_r, m.total_log_convexity);
+                    if cap.val() == floor.val()
+                        && !floor.has_nonzero_derivative_lanes()
+                        && !cap.has_nonzero_derivative_lanes()
+                    {
+                        (CpiGrowth::from_rate(floor), T::zero())
                     } else if var.val() <= 0.0 {
-                        let clamped = if f_r.val() < kf.val() {
-                            kf
-                        } else if f_r.val() > kc.val() {
-                            kc
-                        } else {
-                            f_r
-                        };
-                        (clamped, T::zero())
+                        (adjusted.collared(Some(floor), Some(cap)), T::zero())
                     } else {
                         let sd = var.sqrt();
-                        let put = black76_with_difference(f_r, kf, f_r - kf, sd, T::one(), false);
-                        let call = black76_with_difference(f_r, kc, f_r - kc, sd, T::one(), true);
-                        let raw_mu = f_r + put - call;
-                        let mu = if raw_mu.val() < kf.val() - 1e-12 * kf.val() {
-                            kf
-                        } else if raw_mu.val() > kc.val() + 1e-12 * kc.val() {
-                            kc
+                        let put = black76_with_difference(
+                            f_r,
+                            kf,
+                            adjusted.net - floor,
+                            sd,
+                            T::one(),
+                            false,
+                        );
+                        let call = black76_with_difference(
+                            f_r,
+                            kc,
+                            adjusted.net - cap,
+                            sd,
+                            T::one(),
+                            true,
+                        );
+                        let raw_mu = adjusted.net + put - call;
+                        let mu = if raw_mu.val() < floor.val() - 1e-12 * kf.val() {
+                            floor
+                        } else if raw_mu.val() > cap.val() + 1e-12 * kc.val() {
+                            cap
                         } else {
                             raw_mu
                         };
@@ -3348,10 +3654,10 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
                         } else {
                             raw_dd
                         };
-                        (mu, (f_r / mu) * dd)
+                        (CpiGrowth::from_rate(mu), (f_r / (T::one() + mu)) * dd)
                     }
                 };
-                prod_mu *= mu_g;
+                prod_mu.compound(mu_g);
                 deltas.push(delta);
             }
             let mut cov_adj = T::zero();
@@ -3360,31 +3666,28 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
                     cov_adj += deltas[i] * deltas[j] * ratio_cov[i][j];
                 }
             }
-            expected_lpi.push(prod_mu * cov_adj.exp());
-        }
-
-        let lpi_growth_pv = match swap.kind() {
-            DatedLpiSwapKind::ZeroCoupon => {
-                let p = *swap.periods().last().unwrap();
-                if self.mkt.dates.entitled(p.lpi_payment) {
-                    disc.at(p.lpi_payment)? * (*expected_lpi.last().unwrap() - T::one())
-                } else {
-                    T::zero()
-                }
-            }
-            DatedLpiSwapKind::PeriodicCompounded => {
-                let mut acc = T::zero();
-                for (k, p) in swap.periods().iter().enumerate() {
-                    if self.mkt.dates.entitled(p.lpi_payment) {
-                        acc += disc.at(p.lpi_payment)?
-                            * p.accrual_fraction
-                            * (expected_lpi[k] - T::one());
+            let index = prod_mu.adjusted(prod_mu.gross * cov_adj.exp(), cov_adj);
+            expected_lpi.push(index.gross);
+            let p = swap.periods()[k];
+            if self.mkt.dates.entitled(p.lpi_payment) {
+                match swap.kind() {
+                    DatedLpiSwapKind::ZeroCoupon if k + 1 == m_len => {
+                        lpi_growth_pv = disc.at(p.lpi_payment)? * index.net
                     }
+                    DatedLpiSwapKind::PeriodicCompounded => {
+                        lpi_growth_pv += disc.at(p.lpi_payment)? * p.accrual_fraction * index.net
+                    }
+                    _ => {}
                 }
-                acc
             }
-        };
-        self.finalize_lpi(swap, &disc, fixed_rate, lpi_growth_pv, expected_lpi)
+        }
+        swap.value_from_growth_pv(
+            self.mkt.dates,
+            &disc,
+            fixed_rate,
+            lpi_growth_pv,
+            expected_lpi,
+        )
     }
 
     fn price_lpi_mc(
@@ -3405,66 +3708,20 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
         let disc = self.disc()?;
         let grid = LpiMcGrid::build(self, swap, history, &disc)?;
         let (m_len, n_steps) = (swap.periods().len(), grid.transitions.len());
-        let (kf, kc) = (T::one() + swap.floor_rate(), T::one() + swap.cap_rate());
-        let rng = PhiloxRng::new(mc.seed);
-        let n_samples = if mc.antithetic {
-            mc.num_paths.div_ceil(2)
-        } else {
-            mc.num_paths
-        };
-        let effective_paths = if mc.antithetic {
-            n_samples * 2
-        } else {
-            n_samples
-        };
-
-        let (mut sum_lpi, mut sum_gpv) = (vec![T::zero(); m_len], T::zero());
-        let (mut w_mean, mut w_m2) = (0.0_f64, 0.0_f64);
         let (mut xb, mut yb) = (vec![T::zero(); n_steps], vec![T::zero(); n_steps]);
-        let mut z_draws = vec![[0.0_f64; 3]; n_steps];
-        let (mut lpi_p, mut lpi_n) = (vec![T::zero(); m_len], vec![T::zero(); m_len]);
-        let sign_v = match swap.side() {
-            InflationSwapSide::PayFixed => 1.0,
-            InflationSwapSide::PayInflation => -1.0,
-        };
-
-        for s_idx in 0..n_samples {
-            for (s, slot) in z_draws.iter_mut().enumerate() {
-                let n4 = rng.normal4(s_idx as u64, s as u32);
-                *slot = [n4[0], n4[1], n4[2]];
-            }
-            let gp = grid.run_path(
-                self.model, swap, kf, kc, 1.0, &z_draws, &mut xb, &mut yb, &mut lpi_p,
-            )?;
-            let g = if mc.antithetic {
-                let gn = grid.run_path(
-                    self.model, swap, kf, kc, -1.0, &z_draws, &mut xb, &mut yb, &mut lpi_n,
-                )?;
-                for k in 0..m_len {
-                    sum_lpi[k] += (lpi_p[k] + lpi_n[k]) * 0.5;
-                }
-                (gp + gn) * 0.5
-            } else {
-                for k in 0..m_len {
-                    sum_lpi[k] += lpi_p[k];
-                }
-                gp
-            };
-            sum_gpv += g;
-            let pv_v = g.val() * sign_v * swap.notional().val();
-            let delta = pv_v - w_mean;
-            w_mean += delta / ((s_idx + 1) as f64);
-            w_m2 += delta * (pv_v - w_mean);
-        }
-
-        let inv_n = 1.0 / (n_samples as f64);
-        let expected_lpi = sum_lpi.into_iter().map(|s| s * inv_n).collect();
-        let value = self.finalize_lpi(swap, &disc, fixed_rate, sum_gpv * inv_n, expected_lpi)?;
-        let npv_std_error = if n_samples > 1 {
-            ((w_m2 / ((n_samples - 1) as f64)).max(0.0) * inv_n).sqrt()
-        } else {
-            0.0
-        };
+        let mut draws = vec![[0.; 4]; n_steps];
+        let (growth, indices, se, effective_paths) = average_lpi(
+            m_len,
+            mc.num_paths,
+            mc.antithetic,
+            mc.seed,
+            &mut draws,
+            |sign, z, out| grid.run_path(self.model, swap, sign, z, &mut xb, &mut yb, out),
+            |_| Jy3fError::InvalidParameters,
+        )?;
+        let value =
+            swap.value_from_growth_pv(self.mkt.dates, &disc, fixed_rate, growth, indices)?;
+        let npv_std_error = se * swap.notional().val();
         ensure(npv_std_error.is_finite(), Jy3fError::InvalidParameters)?;
         Ok(DatedLpiSwapMcValue {
             value,
@@ -3570,20 +3827,149 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized> CpiCouponPricer<T>
 }
 
 #[derive(Clone, Copy)]
-enum McMonth<T> {
-    Fixed(T),
-    Future(T, f64, usize),
+enum McMonth<T: Real> {
+    Fixed(CpiProjection<T>),
+    Future(CpiProjection<T>, f64, usize),
 }
-#[derive(Clone, Copy)]
-struct McObs<T>(McMonth<T>, Option<(McMonth<T>, f64)>);
+
+type McObs<T> = (McMonth<T>, Option<(McMonth<T>, (u16, u16))>);
+
+pub(crate) struct LpiFixings<T: Real>(Vec<McObs<T>>);
+
+impl<T: Real> LpiFixings<T> {
+    pub(crate) fn resolve<E: From<DatedCpiError>>(
+        swap: &DatedLpiSwap<T>,
+        history: &MonthlyCpiHistory,
+        as_of: Date,
+        times: &mut Vec<f64>,
+        mut forecast: impl FnMut(Date, Date) -> Result<(CpiProjection<T>, f64), E>,
+    ) -> Result<Self, E> {
+        let mut build = |m: Date, pay: Date| -> Result<McMonth<T>, E> {
+            if let Some(h) = swap.index().historical_level(m, as_of, history)? {
+                return Ok(McMonth::Fixed(CpiProjection::exact(T::from_f64(h))));
+            }
+            let (level, t) = forecast(m, pay)?;
+            if t <= 0. {
+                return Ok(McMonth::Fixed(level));
+            }
+            times.push(t);
+            Ok(McMonth::Future(level, t, 0))
+        };
+        let mut observe = |obs: CpiObservation, pay: Date| -> Result<McObs<T>, E> {
+            Ok((
+                build(obs.first_month(), pay)?,
+                match obs.weighted_month() {
+                    None => None,
+                    Some((m, w)) => Some((build(m, pay)?, w)),
+                },
+            ))
+        };
+        let mut observations = Vec::with_capacity(swap.periods().len() + 1);
+        let p0 = swap.periods()[0];
+        observations.push(observe(p0.start_observation, swap.cap_date_for(p0))?);
+        for &p in swap.periods() {
+            observations.push(observe(p.end_observation, swap.cap_date_for(p))?);
+        }
+        Ok(Self(observations))
+    }
+
+    pub(crate) fn locate(&mut self, locate: impl Fn(f64) -> usize) {
+        for (first, second) in &mut self.0 {
+            if let McMonth::Future(_, t, i) = first {
+                *i = locate(*t);
+            }
+            if let Some((McMonth::Future(_, t, i), _)) = second {
+                *i = locate(*t);
+            }
+        }
+    }
+
+    pub(crate) fn path_value<E>(
+        &self,
+        swap: &DatedLpiSwap<T>,
+        y: &[T],
+        weights: &[T],
+        out: &mut [T],
+        mut excess_weight: impl FnMut(usize) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut stochastic = false;
+        let observe = |obs: McObs<T>, stochastic: &mut bool| {
+            let mut level = |part: McMonth<T>| match part {
+                McMonth::Fixed(p) => p,
+                McMonth::Future(p, _, i) => {
+                    *stochastic = true;
+                    p.adjusted(p.level * y[i].exp(), y[i])
+                }
+            };
+            let first = level(obs.0);
+            match obs.1 {
+                None => first,
+                Some((p, w)) => first.interpolate(level(p), w),
+            }
+        };
+        let mut prev = observe(self.0[0], &mut stochastic);
+        let mut index = CpiGrowth::from_rate(T::zero());
+        let mut control = index;
+        let floor = CpiGrowth::from_rate(swap.floor_rate());
+        let mut gpv = T::zero();
+        for (k, &obs) in self.0[1..].iter().enumerate() {
+            let next = observe(obs, &mut stochastic);
+            index.compound(
+                prev.growth_to(next)
+                    .collared(Some(swap.floor_rate()), Some(swap.cap_rate())),
+            );
+            control.compound(floor);
+            prev = next;
+            // A published reset is known at valuation. On stochastic paths,
+            // use the cumulative floor as the bond control variate.
+            let excess = if stochastic {
+                excess_weight(k)?
+            } else {
+                T::zero()
+            };
+            let net = excess.mul_add(index.net - control.net, index.net);
+            out[k] = excess.mul_add(index.gross - control.gross, index.gross);
+            if weights[k].val() != 0. {
+                gpv += weights[k] * net;
+            }
+        }
+        Ok(gpv)
+    }
+}
+
+impl<T: Real> DatedLpiSwap<T> {
+    pub(crate) fn lpi_weights<D: YieldTermStructure<T> + ?Sized>(
+        &self,
+        dates: SwapValuationDates,
+        disc: &CashflowDiscount<'_, T, D>,
+    ) -> Result<Vec<T>, DatedCashflowError> {
+        self.periods()
+            .iter()
+            .enumerate()
+            .map(|(k, p)| {
+                if !dates.entitled(p.lpi_payment) {
+                    return Ok(T::zero());
+                }
+                match self.kind() {
+                    DatedLpiSwapKind::PeriodicCompounded => {
+                        Ok(disc.at(p.lpi_payment)? * p.accrual_fraction)
+                    }
+                    DatedLpiSwapKind::ZeroCoupon if k + 1 == self.periods().len() => {
+                        disc.at(p.lpi_payment)
+                    }
+                    _ => Ok(T::zero()),
+                }
+            })
+            .collect()
+    }
+}
 
 struct LpiMcGrid<T: Real> {
-    obs_specs: Vec<McObs<T>>,
+    obs_specs: LpiFixings<T>,
     transitions: Vec<Jy3fStepTransition<T>>,
     pay_times: Vec<f64>,
     pay_idx: Vec<Option<usize>>,
-    lpi_dfs: Vec<T>,
-    lpi_ent: Vec<bool>,
+    lpi_weights: Vec<T>,
     t_measure: f64,
 }
 
@@ -3606,35 +3992,11 @@ impl<T: Real> LpiMcGrid<T> {
                 times.push(tp);
             }
         }
-        let mut build_m = |m: Date, cap: Date| -> Result<McMonth<T>, Jy3fError> {
-            if let Some(h) = swap.index().historical_level(m, ctx.mkt.as_of, history)? {
-                return Ok(McMonth::Fixed(T::from_f64(h)));
-            }
-            let (_, tm) = ctx.month_time(m, swap.index(), history, cap)?;
-            let i0 = ctx.project(m)?;
-            if tm <= 0.0 {
-                Ok(McMonth::Fixed(i0))
-            } else {
-                times.push(tm);
-                Ok(McMonth::Future(i0, tm, 0))
-            }
-        };
-        let mut make_obs = |obs: CpiObservation, cap: Date| -> Result<McObs<T>, Jy3fError> {
-            Ok(McObs(
-                build_m(obs.first_month(), cap)?,
-                match obs.second_month() {
-                    None => None,
-                    Some((m2, w)) => Some((build_m(m2, cap)?, w)),
-                },
-            ))
-        };
-
-        let mut obs_specs = Vec::with_capacity(m_len + 1);
-        let p0 = swap.periods()[0];
-        obs_specs.push(make_obs(p0.start_observation, swap.cap_date_for(p0))?);
-        for &p in swap.periods() {
-            obs_specs.push(make_obs(p.end_observation, swap.cap_date_for(p))?);
-        }
+        let mut obs_specs =
+            LpiFixings::resolve(swap, history, ctx.mkt.as_of, &mut times, |m, pay| {
+                let (_, t) = ctx.month_time(m, swap.index(), history, pay)?;
+                Ok::<_, Jy3fError>((projected_level(ctx.mkt, m)?, t))
+            })?;
 
         times.sort_by(f64::total_cmp);
         times.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
@@ -3646,14 +4008,7 @@ impl<T: Real> LpiMcGrid<T> {
                 .min_by(|(_, a), (_, b)| (*a - t).abs().total_cmp(&(*b - t).abs()))
                 .map_or(0, |(i, _)| i)
         };
-        for os in &mut obs_specs {
-            if let McMonth::Future(_, tm, idx) = &mut os.0 {
-                *idx = locate(*tm);
-            }
-            if let Some((McMonth::Future(_, tm, idx), _)) = &mut os.1 {
-                *idx = locate(*tm);
-            }
-        }
+        obs_specs.locate(locate);
         let pay_idx = if swap.kind() == DatedLpiSwapKind::PeriodicCompounded {
             pay_times
                 .iter()
@@ -3672,43 +4027,14 @@ impl<T: Real> LpiMcGrid<T> {
             );
             prev_t = t;
         }
-        let (mut lpi_dfs, mut lpi_ent) = (Vec::with_capacity(m_len), Vec::with_capacity(m_len));
-        for p in swap.periods() {
-            let ent = ctx.mkt.dates.entitled(p.lpi_payment);
-            lpi_ent.push(ent);
-            lpi_dfs.push(if ent {
-                disc.at(p.lpi_payment)?
-            } else {
-                T::zero()
-            });
-        }
         Ok(Self {
             obs_specs,
             transitions,
             pay_times,
             pay_idx,
-            lpi_dfs,
-            lpi_ent,
+            lpi_weights: swap.lpi_weights(ctx.mkt.dates, disc)?,
             t_measure,
         })
-    }
-
-    #[inline]
-    fn eval_obs(os: &McObs<T>, y: &[T]) -> T {
-        let em = |ms: McMonth<T>| match ms {
-            McMonth::Fixed(v) => v,
-            McMonth::Future(i0, _, i) => i0 * y[i].exp(),
-        };
-        let a = em(os.0);
-        match os.1 {
-            None => a,
-            Some((m2, w)) => (em(m2) - a).mul_add(T::from_f64(w), a),
-        }
-    }
-
-    #[inline]
-    fn obs_is_stochastic(os: &McObs<T>) -> bool {
-        matches!(os.0, McMonth::Future(..)) || matches!(os.1, Some((McMonth::Future(..), _)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3716,10 +4042,8 @@ impl<T: Real> LpiMcGrid<T> {
         &self,
         model: &DatedJy3fModel<T>,
         swap: &DatedLpiSwap<T>,
-        kf: T,
-        kc: T,
         z_sign: f64,
-        zb: &[[f64; 3]],
+        zb: &[[f64; 4]],
         x: &mut [T],
         y: &mut [T],
         out: &mut [T],
@@ -3733,55 +4057,14 @@ impl<T: Real> LpiMcGrid<T> {
             x[s] = st[0];
             y[s] = st[2];
         }
-        let m_len = swap.periods().len();
-        let mut is_stoch = Self::obs_is_stochastic(&self.obs_specs[0]);
-        let mut prev = Self::eval_obs(&self.obs_specs[0], y);
-        let (mut l_cur, mut c_cur, mut gpv) = (T::one(), T::one(), T::zero());
-        for k in 0..m_len {
-            is_stoch |= Self::obs_is_stochastic(&self.obs_specs[k + 1]);
-            let next = Self::eval_obs(&self.obs_specs[k + 1], y);
-            let ratio = next / prev;
-            let collared = if ratio.val() < kf.val() {
-                kf
-            } else if ratio.val() > kc.val() {
-                kc
-            } else {
-                ratio
-            };
-            l_cur *= collared;
-            c_cur *= kf;
-            prev = next;
-            match swap.kind() {
-                DatedLpiSwapKind::ZeroCoupon => out[k] = l_cur,
-                DatedLpiSwapKind::PeriodicCompounded => {
-                    // When L_k is F_0-measurable (historical), E^{Q^T}[W_k L_k] = L_k; otherwise
-                    // use C_k = kf^(k+1) as an exact F_0-measurable control variate so tight-collar
-                    // valuations stay continuous and variance-free while preserving W_k on AD lanes.
-                    let rn = if !is_stoch {
-                        T::one()
-                    } else {
-                        match self.pay_idx[k] {
-                            None => T::one(),
-                            Some(i) => model.terminal_measure_rn_weight(
-                                self.pay_times[k],
-                                self.t_measure,
-                                x[i],
-                            )?,
-                        }
-                    };
-                    let l_adj = rn * (l_cur - c_cur) + c_cur;
-                    out[k] = l_adj;
-                    if self.lpi_ent[k] {
-                        gpv += self.lpi_dfs[k]
-                            * swap.periods()[k].accrual_fraction
-                            * (l_adj - T::one());
-                    }
-                }
-            }
-        }
-        if swap.kind() == DatedLpiSwapKind::ZeroCoupon && self.lpi_ent[m_len - 1] {
-            gpv = self.lpi_dfs[m_len - 1] * (l_cur - T::one());
-        }
-        Ok(gpv)
+        self.obs_specs
+            .path_value(swap, y, &self.lpi_weights, out, |k| match self.pay_idx[k] {
+                None => Ok(T::zero()),
+                Some(i) => Ok(model.terminal_measure_rn_weight(
+                    self.pay_times[k],
+                    self.t_measure,
+                    x[i],
+                )? - T::one()),
+            })
     }
 }

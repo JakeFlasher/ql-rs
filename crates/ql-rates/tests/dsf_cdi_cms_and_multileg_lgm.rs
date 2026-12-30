@@ -432,6 +432,62 @@ fn dsf_ad_curve_and_vol_sensitivities_match_finite_differences() {
 // =============================================================================
 
 #[test]
+fn cdi_projection_and_delivery_today_start_at_the_curve_origin() {
+    let today = d(2025, 1, 2);
+    let end = today.add_days(1);
+    let cal = BitsetCalendar::brazil_settlement();
+    let clock = DayCounter::Act360IncludeLast;
+    let curve = FlatForwardCurve::with_day_counter(today, 0.10, clock.clone());
+    let df = (-0.10_f64 * 2. / 360.).exp();
+    let notional = 1e7;
+    for telescopic in [false, true] {
+        let coupon =
+            BrlCdiOvernightCoupon::new(today, end, end, notional, 1., 0., telescopic).unwrap();
+        let value = coupon
+            .evaluate(today, &cal, &curve, &curve, &clock, |_| None)
+            .unwrap();
+        assert_eq!(value.accrual_fraction, 1. / 252.);
+        assert!((value.payment_discount_factor - df).abs() < 1e-15);
+        assert!((value.npv - notional * (1. - df)).abs() < 1e-8);
+        let paid = coupon
+            .evaluate(end, &cal, &curve, &curve, &clock, |_| {
+                panic!("already paid")
+            })
+            .unwrap();
+        assert_eq!(paid.npv, 0.);
+    }
+
+    let future = DeliverableSwapFuture::from_vanilla_terms(
+        today,
+        d(2026, 1, 2),
+        None,
+        100_000.,
+        1.,
+        0.0375,
+        Period::Months(6),
+        Period::Months(3),
+        &clock,
+        &clock,
+        &cal,
+        BusinessDayConvention::Unadjusted,
+        0.,
+        true,
+    )
+    .unwrap();
+    let first = future.fixed_coupons[0];
+    assert_eq!(
+        first.accrual_fraction,
+        ((first.accrual_end.days() - today.days()) as f64 + 1.) / 360.
+    );
+    let lgm = IrLgm1fParametrization::from_hull_white_constant(0.03, 0.012).unwrap();
+    let value = future
+        .price_with_lgm(today, &curve, &curve, &clock, &lgm)
+        .unwrap();
+    assert_eq!(value.delivery_discount_factor, 1.);
+    assert_eq!(value.convexity_adjustment, 0.);
+}
+
+#[test]
 fn brl_cdi_swap_fair_fixed_rate_zero_npv_bps_and_telescopic_parity() {
     let cal = BitsetCalendar::brazil_settlement();
     let bus252 = DayCounter::Business252(Arc::new(cal.clone()));
@@ -695,7 +751,7 @@ fn duration_adjusted_cms_exact_duration_factor_and_duration_zero_parity_with_lin
         .unwrap();
     let swaplet_ref = ref_pricer.cms_swaplet_rate(&curve, t_fix, t_pay, &times, |_| normal_vol);
     assert!(
-        (swaplet_new - swaplet_ref).abs() < 1e-7,
+        (swaplet_new - swaplet_ref).abs() < 1e-12,
         "duration=0 swaplet mismatch: {swaplet_new} vs {swaplet_ref}"
     );
 
@@ -734,13 +790,13 @@ fn duration_adjusted_cms_exact_duration_factor_and_duration_zero_parity_with_lin
             (flr_new - exact_flr).abs() < 1e-12,
             "duration=0 floorlet vs Stein exact at K={strike}: {flr_new} vs {exact_flr}"
         );
-        // Existing LinearTsrCmsPricer uses a single unsplit 32-pt GL rule (small ~4e-6 kink error for ITM strikes).
+        // The six-sigma linear TSR domain leaves only a small wing error.
         assert!(
-            (cap_new - cap_ref).abs() < 1e-5,
+            (cap_new - cap_ref).abs() < 1e-12,
             "duration=0 caplet vs LinearTsrCmsPricer at K={strike}: {cap_new} vs {cap_ref}"
         );
         assert!(
-            (flr_new - flr_ref).abs() < 1e-5,
+            (flr_new - flr_ref).abs() < 1e-12,
             "duration=0 floorlet vs LinearTsrCmsPricer at K={strike}: {flr_new} vs {flr_ref}"
         );
     }
@@ -1783,4 +1839,1453 @@ fn brl_cdi_and_cms_ad_sensitivities_plus_multileg_zero_vol_and_even_fd_grid() {
     assert_eq!(sv.npv, 0.0);
     assert_eq!(sv.payment_discount_factor, 0.0);
     assert_eq!(sv.fair_fixed_rate, 0.0);
+}
+
+#[test]
+fn lgm_coupon_history_respects_dates_including_day_zero_and_paid_cashflows() {
+    let today = d(2026, 1, 7);
+    let end = d(2026, 7, 7);
+    let pay = end.add_days(2);
+    let curve = FlatForwardCurve::new(today, 0.03);
+    let clock = DayCounter::Act360IncludeLast;
+    let lgm = IrLgm1fParametrization::from_hull_white_constant(0.03, 0.011).unwrap();
+    let conv = LgmConvolutionSolver::new(7., 8, 7., 12).unwrap();
+    let fd = LgmFdSolver::new(61, 12).unwrap();
+    let ibor = |fixing_date, historical_fixing| MultiLegCashflow::IborCoupon {
+        accrual_start: today,
+        accrual_end: end,
+        fixing_date,
+        fixing_start: today,
+        fixing_end: end,
+        payment_date: pay,
+        notional: 1.,
+        accrual_fraction: 0.5,
+        index_accrual_fraction: 0.5,
+        gearing: 1.,
+        spread: 0.,
+        cap: None,
+        floor: None,
+        historical_fixing,
+    };
+    let ois = |accrual_start, accrued_compound_factor| MultiLegCashflow::OisCoupon {
+        accrual_start,
+        accrual_end: end,
+        payment_date: pay,
+        notional: 1.,
+        accrual_fraction: 0.5,
+        gearing: 1.,
+        spread: 0.,
+        cap: None,
+        floor: None,
+        accrued_compound_factor,
+        remaining_start: None,
+    };
+    for use_fd in [false, true] {
+        let run = |cashflow, as_of| {
+            let option = DatedMultiLegOption::new(
+                vec![MultiLegSpec {
+                    is_payer: false,
+                    cashflows: vec![cashflow],
+                }],
+                MultiLegExercise::None,
+                None,
+                false,
+            )
+            .unwrap();
+            let price = if use_fd {
+                fd.price(&option, as_of, &lgm, &curve, &curve, &clock)
+            } else {
+                conv.price(&option, as_of, &lgm, &curve, &curve, &clock)
+            };
+            price.map(|v| v.npv)
+        };
+        let past = today.add_days(-2);
+        let future = today.add_days(1);
+        for cf in [ibor(past, None), ois(past, None)] {
+            assert!(matches!(
+                run(cf.clone(), today),
+                Err(MultiLegLgmError::InvalidDates(_))
+            ));
+            assert_eq!(run(cf, pay).unwrap(), 0.);
+        }
+        let df = curve.discount_factor(clock.year_fraction(today, pay, None, None));
+        for fixing in [past, today] {
+            let price = run(ibor(fixing, Some(0.05)), today).unwrap();
+            assert!((price - 0.025 * df).abs() < 2e-15);
+        }
+        let df_end = curve.discount_factor(clock.year_fraction(today, end, None, None));
+        let forecast = run(ibor(today, None), today).unwrap();
+        assert!((forecast - (1. / df_end - 1.) * df).abs() < 2e-15);
+        assert_eq!(
+            run(ibor(future, Some(0.1)), today).unwrap(),
+            run(ibor(future, None), today).unwrap()
+        );
+        let fully_fixed = run(ois(past, Some(1.02)), end).unwrap();
+        assert!((fully_fixed - 0.02 * df / df_end).abs() < 2e-15);
+        assert!(run(ois(past, None), end).is_err());
+    }
+}
+
+#[test]
+fn tiny_cdi_rates_survive_history_daily_projection_and_fair_inversion() {
+    type D = ql_ad::Dual2<1>;
+    let today = d(2025, 1, 2);
+    let calendar = BitsetCalendar::null_calendar();
+    let dc = DayCounter::Business252(Arc::new(calendar.clone()));
+    let disc = FlatForwardCurve::new(today, D::zero());
+    let start = today.add_days(-2);
+    let end = today.add_days(3);
+    let tau = 5. / 252.;
+    for r in [-1e-20, 1e-20] {
+        let rate = D::variable(r, 0);
+        let curve = FlatForwardCurve::new(today, rate.ln_1p());
+        for telescopic in [false, true] {
+            let swap = BrlCdiSwap::new(
+                SwapType::Payer,
+                D::one(),
+                start,
+                end,
+                end,
+                D::zero(),
+                D::zero(),
+                telescopic,
+            )
+            .unwrap();
+            let report = swap
+                .evaluate(today, &calendar, &curve, &disc, &dc, |day| {
+                    (day <= today).then_some(rate)
+                })
+                .unwrap();
+            assert_eq!(report.known_fixings, 3);
+            assert_eq!(report.projected_days, 2);
+            assert!((report.npv.val / r - tau).abs() < 2e-16, "{report:?}");
+            assert!((report.npv.d1[0] - tau).abs() < 2e-16);
+            assert!((report.npv.d2[0][0] - tau * (tau - 1.)).abs() < 2e-15);
+            let fair = report.fair_fixed_rate;
+            assert!((fair.val / r - 1.).abs() < 1e-14);
+            assert!((fair.d1[0] - 1.).abs() < 1e-14);
+            assert!(fair.d2[0][0].abs() < 1e-13);
+            let par = BrlCdiSwap {
+                fixed_rate: rate,
+                ..swap
+            }
+            .evaluate(today, &calendar, &curve, &disc, &dc, |day| {
+                (day <= today).then_some(rate)
+            })
+            .unwrap();
+            assert!(par.npv.val.abs() < 1e-35);
+        }
+    }
+}
+
+#[test]
+fn cdi_nets_fixed_spread_and_index_before_scaling_both_legs() {
+    type J = ql_ad::Dual2<1>;
+    let today = d(2025, 1, 2);
+    let calendar = BitsetCalendar::null_calendar();
+    let dc = DayCounter::Business252(Arc::new(calendar.clone()));
+    let disc = FlatForwardCurve::new(today, J::zero());
+    let c = J::from_value;
+    let end = today.add_days(252);
+    let curve = FlatForwardCurve::new(today, J::variable(1e-18, 0));
+    for (side, sign) in [(SwapType::Receiver, -1.), (SwapType::Payer, 1.)] {
+        let swap =
+            BrlCdiSwap::new(side, c(1e18), today, end, end, c(0.03125), c(0.03125), true).unwrap();
+        let pv = swap
+            .npv(today, &calendar, &curve, &disc, &dc, |_| None)
+            .unwrap();
+        assert!((pv.val - sign).abs() < 1e-14);
+        assert_eq!(pv.d1[0], sign * 1e18);
+        assert_eq!(pv.d2[0][0], sign * 1e18);
+    }
+    // The first and last gross rates are reciprocal.
+    let coupon = BrlCdiOvernightCoupon::new(
+        today.add_days(-3),
+        today,
+        end,
+        c(1e18),
+        J::one(),
+        J::zero(),
+        true,
+    )
+    .unwrap();
+    let mut observations = [1., 1e-18, -0.5].into_iter();
+    let v = coupon
+        .evaluate(today, &calendar, &disc, &disc, &dc, |_| {
+            observations.next().map(c)
+        })
+        .unwrap();
+    assert!((v.amount.val * 252. - 1.).abs() < 1e-14);
+}
+
+#[test]
+fn cdi_unrepresentable_par_quote_preserves_cash_accessors_and_caller_tape() {
+    let _guard = TapeScope::guard();
+    let spread = TapeScope::with_active(|t| t.input(-100.));
+    let today = d(2025, 1, 2);
+    let end = today.add_days(1);
+    let cal = BitsetCalendar::null_calendar();
+    let dc = DayCounter::Act365Fixed;
+    let c = FlatForwardCurve::new(today, TapeVar::zero());
+    let swap = BrlCdiSwap::new(
+        SwapType::Payer,
+        TapeVar::one(),
+        today,
+        end,
+        end,
+        TapeVar::zero(),
+        spread,
+        true,
+    )
+    .unwrap();
+    // Positive daily gross, but annualization would round to exactly −100%.
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        swap.evaluate(today, &cal, &c, &c, &dc, |_| None),
+        Err(DsfCdiCmsError::Numerical(_))
+    ));
+    assert!(
+        swap.fair_fixed_rate(today, &cal, &c, &c, &dc, |_| None)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let v = swap.npv(today, &cal, &c, &c, &dc, |_| None).unwrap();
+    assert!((v.val() + 100. / 252.).abs() < 1e-15);
+    assert!(
+        swap.fixed_leg_bps(today, &cal, &c, &c, &dc, |_| None)
+            .unwrap()
+            .val()
+            < 0.
+    );
+}
+
+#[test]
+fn settled_cdi_skips_historical_fixings_and_expired_fixed_compounding() {
+    let paid = d(2025, 1, 2);
+    let curve = FlatForwardCurve::new(paid, 0.);
+    let cal = BitsetCalendar::null_calendar();
+    let swap = BrlCdiSwap::new(
+        SwapType::Payer,
+        1.,
+        paid.add_days(-504),
+        paid,
+        paid,
+        1e200,
+        0.,
+        true,
+    )
+    .unwrap();
+    for day in [paid, paid.add_days(1)] {
+        let v = swap
+            .evaluate(day, &cal, &curve, &curve, &DayCounter::Act365Fixed, |_| {
+                panic!("expired")
+            })
+            .unwrap();
+        assert_eq!((v.npv, v.fixed_leg_bps, v.fair_fixed_rate), (0., 0., 0.));
+        assert_eq!(
+            (v.business_days, v.known_fixings, v.projected_days),
+            (504, 0, 0)
+        );
+    }
+}
+
+#[test]
+fn cdi_fixed_bps_uses_the_exact_one_basis_point_difference_at_large_rates() {
+    let today = d(2025, 1, 2);
+    let end = today.add_days(252);
+    let c = FlatForwardCurve::new(today, 0.);
+    let s = BrlCdiSwap::new(SwapType::Receiver, 100., today, end, end, 1e16, 0., true).unwrap();
+    let value = s
+        .evaluate(
+            today,
+            &BitsetCalendar::null_calendar(),
+            &c,
+            &c,
+            &DayCounter::Act365Fixed,
+            |_| None,
+        )
+        .unwrap();
+    assert!((value.fixed_leg_bps - 0.01).abs() < 1e-15, "{value:?}");
+}
+
+#[test]
+fn dsf_generation_and_margining_do_not_erase_single_coupon_growth_or_small_convexity() {
+    let today = d(2025, 1, 2);
+    let delivery = today.add_days(365);
+    let end = delivery.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let c = FlatForwardCurve::new(today, 0.);
+    let mut future = DeliverableSwapFuture::from_vanilla_terms(
+        delivery,
+        end,
+        None,
+        100_000.,
+        1.,
+        0.,
+        Period::Years(1),
+        Period::Years(1),
+        &dc,
+        &dc,
+        &BitsetCalendar::null_calendar(),
+        BusinessDayConvention::Unadjusted,
+        0.,
+        true,
+    )
+    .unwrap();
+    let trade = DeliverableSwapFutureTrade {
+        future: future.clone(),
+        quantity: 1e15,
+        trade_date: None,
+        trade_price: None,
+    };
+    for r in [-1e-20, 1e-20] {
+        let f = FlatForwardCurve::new(today.add_days(-10), r);
+        let price = future.price_discounting(today, &c, &f, &dc).unwrap();
+        assert!((price.swap_pv / r + 1.).abs() < 2e-15, "{price:?}");
+        let pv = trade
+            .present_value(today, 1., &c, &f, &dc, None)
+            .unwrap()
+            .present_value;
+        assert!((pv + r * 1e20).abs() < 2e-15);
+    }
+    // With no mean reversion or initial rates, T_d=1 and tenor=1,
+    // a receiver at K=0 has convexity exp(−sigma²/2) − 1.
+    let model = IrLgm1fParametrization::from_hull_white_constant(0., 1e-10).unwrap();
+    let q = future.price_with_lgm(today, &c, &c, &dc, &model).unwrap();
+    assert!(
+        (q.convexity_adjustment / (-5e-21) - 1.).abs() < 2e-14,
+        "{q:?}"
+    );
+    let settle = |day| trade.present_value(day, 1., &c, &c, &dc, Some(&model));
+    assert!((settle(today).unwrap().present_value + 0.5).abs() < 2e-14);
+    assert_eq!(settle(delivery).unwrap().present_value, 0.);
+    assert!(settle(delivery.add_days(1)).is_err());
+    // A matched fixed coupon and spread still leave the floating index.
+    let mut matched = trade.clone();
+    for receiver in [true, false] {
+        let sign = if receiver { 1. } else { -1. };
+        matched.future.is_receiver = receiver;
+        matched.future.fixed_rate = 0.03125;
+        matched.future.floating_coupons[0].spread = 0.03125;
+        let f = FlatForwardCurve::new(today, 1e-20);
+        let price = matched.present_value(today, 1., &c, &f, &dc, None).unwrap();
+        assert!((price.present_value + sign).abs() < 2e-15);
+        // Even a very large common payment cancels out of the margin shift.
+        matched.future.fixed_rate = 1e20;
+        matched.future.floating_coupons[0].spread = 1e20;
+        for k in [0., 400.] {
+            let model = IrLgm1fParametrization::from_hull_white_constant(k, 0.01).unwrap();
+            let price = matched
+                .future
+                .price_with_lgm(today, &c, &c, &dc, &model)
+                .unwrap();
+            let expected = sign * (-0.5 * 1e-4 * decay_ratio(k).powi(3)).exp_m1();
+            assert!((price.convexity_adjustment / expected - 1.).abs() < 1e-13);
+        }
+    }
+
+    future.fixed_coupons.clear();
+    assert!(future.price_discounting(today, &c, &c, &dc).is_err());
+}
+
+#[test]
+fn lgm_margin_shift_uses_loading_increments_in_the_late_reversion_tail() {
+    let k = 8.;
+    let t = 8.;
+    let sigma = 0.01;
+    let model = IrLgm1fParametrization::from_hull_white_constant(k, sigma).unwrap();
+    let got = lgm1f_futures_mean_shift(&model, t).unwrap();
+    let expected = (0.5 * sigma * sigma) * (k * t).exp() * (-(-k * t).exp_m1() / k).powi(2);
+    assert!((got / expected - 1.).abs() < 1e-13, "{got} vs {expected}");
+}
+
+#[test]
+fn duration_adjustment_rejects_overflow_and_keeps_rate_powers_live() {
+    assert!(cms_duration_adjustment(-0.5, 2048).is_err());
+    assert!(duration_adjusted_rate_and_derivs(-0.5, 2048).is_err());
+    type D = ql_ad::Dual2<1>;
+    let n = 100_000;
+    let r = D::variable(1e-17, 0);
+    let d = n as f64;
+    let (value, slope, curvature) = duration_adjusted_rate_and_derivs(r, n).unwrap();
+    let oracle = -(-r.ln_1p() * d).exp_m1();
+    for (got, expected) in [
+        (value.val, oracle.val),
+        (slope.val, oracle.d1[0]),
+        (curvature.val, oracle.d2[0][0]),
+    ] {
+        assert!((got / expected - 1.).abs() < 3e-15, "{got} vs {expected}");
+    }
+}
+
+#[test]
+fn duration_zero_linear_cms_atm_strike_is_smooth_for_the_live_coupon() {
+    type D = ql_ad::Dual2<1>;
+    let today = d(2025, 1, 2);
+    let fixing = today.add_days(365);
+    let end = fixing.add_days(365);
+    let curve = FlatForwardCurve::new(today, D::zero());
+    let coupon = DurationAdjustedCmsCoupon::new(
+        fixing,
+        end,
+        end,
+        fixing,
+        fixing,
+        vec![CmsUnderlyingSwapCoupon {
+            payment_date: end,
+            accrual_fraction: 1.,
+        }],
+        D::one(),
+        1.,
+        0,
+        D::one(),
+        D::zero(),
+    )
+    .unwrap();
+    let model = TsrDurationAdjustedCmsPricer::new(
+        TsrAnnuityMappingSpec::LinearExplicit {
+            slope: D::from_value(1.5),
+        },
+        CmsSwaptionSmile::FlatNormal {
+            vol: D::from_value(0.01),
+        },
+        -0.15,
+        0.15,
+        64,
+    )
+    .unwrap();
+    let strike = D::variable(0., 0);
+    let dc = DayCounter::Act365Fixed;
+    let cap = model
+        .caplet_rate(&coupon, strike, today, &curve, &curve, &dc, None)
+        .unwrap();
+    let floor = model
+        .floorlet_rate(&coupon, strike, today, &curve, &curve, &dc, None)
+        .unwrap();
+    for (v, sign) in [(cap, 1.), (floor, -1.)] {
+        assert!(
+            (v.d1[0] + sign * 0.5 + 0.015 * 0_f64.norm_pdf()).abs() < 2e-13,
+            "{v:?}"
+        );
+        assert!(
+            (v.d2[0][0] - 0_f64.norm_pdf() / 0.01).abs() < 2e-11,
+            "{v:?}"
+        );
+    }
+    let mut live = coupon.clone();
+    live.gearing = D::variable(0., 0);
+    for (strike, is_cap, sign) in [(-0.02, true, 1.), (0.02, false, -1.)] {
+        let k = D::from_value(strike);
+        let value = if is_cap {
+            model.caplet_rate(&live, k, today, &curve, &curve, &dc, None)
+        } else {
+            model.floorlet_rate(&live, k, today, &curve, &curve, &dc, None)
+        }
+        .unwrap();
+        assert!((value.d1[0] - sign * 1.5e-4).abs() < 2e-16);
+    }
+    for sigma in [1e-4, 1e-20, 0.] {
+        let vol = D::variable(sigma, 0);
+        let normal = CmsSwaptionSmile::FlatNormal { vol };
+        let shifted = CmsSwaptionSmile::FlatShiftedLognormal {
+            vol,
+            shift: D::from_value(0.1),
+        };
+        let slope = D::from_value(1.5);
+        let linear = TsrAnnuityMappingSpec::LinearExplicit { slope };
+        let exp = TsrAnnuityMappingSpec::ExponentialExplicit { slope };
+        // Exponential tilting shifts a normal mean by c times variance.
+        // Linear weighting gives that identity for either marginal.
+        let n = slope * vol * vol;
+        for (annuity_mapping, smile, expected) in [
+            (linear, normal, n),
+            (exp, normal, n),
+            (linear, shifted, (vol * vol).exp_m1() * 0.015),
+        ] {
+            let model = TsrDurationAdjustedCmsPricer {
+                annuity_mapping,
+                smile,
+                ..model
+            };
+            let got = model
+                .swaplet_rate(&coupon, today, &curve, &curve, &dc, None)
+                .unwrap();
+            if sigma > 0. {
+                assert!((got.val / expected.val - 1.).abs() < 1e-12);
+                assert!((got.d1[0] / expected.d1[0] - 1.).abs() < 1e-12);
+            }
+            assert!((got.d2[0][0] / expected.d2[0][0] - 1.).abs() < 1e-12);
+        }
+    }
+    let mut long = coupon.clone();
+    long.swap_fixed_coupons[0].payment_date = end.add_days(365);
+    for k in [0., 30., 40., 55.] {
+        let mr = D::variable(k, 0);
+        let price = TsrDurationAdjustedCmsPricer {
+            annuity_mapping: TsrAnnuityMappingSpec::Linear { mean_reversion: mr },
+            ..model
+        }
+        .price_coupon(&long, today, &curve, &curve, &dc, None)
+        .unwrap();
+        // One underlying payment at two years, paid CMS at one.
+        let q = (-mr).exp();
+        let slope = q / (q + 1.);
+        assert!((price.tsr_slope.val / slope.val - 1.).abs() < 1e-13);
+        assert!((price.tsr_slope.d1[0] / slope.d1[0] - 1.).abs() < 1e-13);
+        assert!((price.swaplet_rate.val / (slope.val * 1e-4) - 1.).abs() < 1e-12);
+    }
+    long.notional = D::from_value(1e308);
+    long.accrual_fraction = 2.;
+    let fixed = |day| {
+        model
+            .price_coupon(&long, day, &curve, &curve, &dc, Some(D::from_value(0.01)))
+            .unwrap()
+    };
+    assert_eq!(fixed(fixing).npv.val, 2e306);
+    assert_eq!(fixed(end).npv.val, 0.);
+    assert_eq!(fixed(end).coupon_amount.val, 2e306);
+    let mut bad = model;
+    bad.quadrature_order = 0;
+    assert!(
+        bad.price_coupon(&coupon, today, &curve, &curve, &dc, None)
+            .is_err()
+    );
+}
+
+#[test]
+fn multileg_signed_forward_growth_and_tiny_live_overnight_floor() {
+    let today = d(2025, 1, 2);
+    let end = today.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let disc = FlatForwardCurve::new(today, 0.);
+    let ois = |floor| MultiLegCashflow::OisCoupon {
+        accrual_start: today,
+        accrual_end: end,
+        payment_date: end,
+        notional: 1.,
+        accrual_fraction: 1.,
+        gearing: 1.,
+        spread: 0.,
+        cap: None,
+        floor,
+        accrued_compound_factor: None,
+        remaining_start: None,
+    };
+    let ibor = |start: Date| MultiLegCashflow::IborCoupon {
+        accrual_start: start,
+        accrual_end: start.add_days(365),
+        fixing_date: start,
+        fixing_start: start,
+        fixing_end: start.add_days(365),
+        payment_date: start.add_days(365),
+        notional: 1.,
+        accrual_fraction: 1.,
+        index_accrual_fraction: 1.,
+        gearing: 1.,
+        spread: 0.,
+        cap: None,
+        floor: None,
+        historical_fixing: None,
+    };
+    let fd = LgmFdSolver::new(61, 12).unwrap();
+    let conv = LgmConvolutionSolver::new(7., 8, 7., 12).unwrap();
+    for use_fd in [false, true] {
+        let run = |cashflow, r, sigma| {
+            let model = IrLgm1fParametrization::from_hull_white_constant(0., sigma).unwrap();
+            let f = FlatForwardCurve::new(today.add_days(-5), r);
+            let trade = DatedMultiLegOption::new(
+                vec![MultiLegSpec {
+                    is_payer: false,
+                    cashflows: vec![cashflow],
+                }],
+                MultiLegExercise::None,
+                None,
+                false,
+            )
+            .unwrap();
+            let report = if use_fd {
+                fd.price(&trade, today, &model, &disc, &f, &dc)
+            } else {
+                conv.price(&trade, today, &model, &disc, &f, &dc)
+            };
+            report.unwrap().npv
+        };
+        for r in [-1e-20, 1e-20] {
+            for coupon in [ibor(today), ibor(end), ois(None)] {
+                let got = run(coupon, r, 0.);
+                assert!((got / r - 1.).abs() < 1e-13, "{got}");
+            }
+        }
+        let v = run(ois(Some(0.)), 0., 1e-16);
+        // Var[integral of sigma W over [0,1]] = sigma²/3.
+        assert!(
+            (v / 1e-16 - 0_f64.norm_pdf() / 3_f64.sqrt()).abs() < 1e-13,
+            "{v}"
+        );
+    }
+}
+
+#[test]
+fn multileg_exercise_nets_cash_and_risk_in_the_original_order() {
+    type J = ql_ad::Dual2<1>;
+    let at = d(2025, 1, 2);
+    let end = at.add_days(365);
+    let z = J::zero();
+    let c = J::from_value;
+    let model = IrLgm1fParametrization::from_lgm_constant(z, z).unwrap();
+    let disc = FlatForwardCurve::new(at, z);
+    let dc = DayCounter::Act365Fixed;
+    let f = FlatForwardCurve::new(at, J::variable(1e-18, 0));
+    let cf = |amount| MultiLegCashflow::SimpleCashFlow {
+        payment_date: end,
+        amount,
+    };
+    let conv = LgmConvolutionSolver::new(4., 4, 4., 4).unwrap();
+    let fd = LgmFdSolver::new(21, 8).unwrap();
+    let rate = J::variable(0., 0);
+    for use_fd in [false, true] {
+        let price = |cashflows, exercise| {
+            let trade = DatedMultiLegOption::new(
+                vec![MultiLegSpec {
+                    is_payer: false,
+                    cashflows,
+                }],
+                exercise,
+                None,
+                false,
+            )
+            .unwrap();
+            if use_fd {
+                fd.price(&trade, at, &model, &disc, &f, &dc)
+            } else {
+                conv.price(&trade, at, &model, &disc, &f, &dc)
+            }
+            .unwrap()
+        };
+        let exercise = MultiLegExercise::European {
+            exercise_date: at,
+            rebate: Some(MultiLegRebate {
+                amount: c(0.25),
+                payment_date: at,
+            }),
+        };
+        for x in [rate, rate + 1.] {
+            let value = price(
+                vec![cf(x * 1e30), cf(x + x * x), cf(x * (-1e30))],
+                exercise.clone(),
+            );
+            assert_eq!(value.npv.val, x.val + x.val * x.val + 0.25);
+            assert_eq!(value.npv.d1[0], 1. + 2. * x.val);
+            assert_eq!(value.npv.d2[0][0], 2.);
+        }
+        let spread = c(0.03125);
+        let fixed = cf(-spread);
+        let ibor = |start: Date| MultiLegCashflow::IborCoupon {
+            accrual_start: start,
+            accrual_end: start.add_days(365),
+            fixing_date: start,
+            fixing_start: start,
+            fixing_end: start.add_days(365),
+            payment_date: start.add_days(365),
+            notional: J::one(),
+            accrual_fraction: 1.,
+            index_accrual_fraction: 1.,
+            gearing: J::one(),
+            spread,
+            cap: None,
+            floor: None,
+            historical_fixing: None,
+        };
+        for index in [ibor(at), ibor(end)] {
+            let value = price(
+                vec![fixed.clone(), index],
+                MultiLegExercise::European {
+                    exercise_date: at,
+                    rebate: None,
+                },
+            );
+            assert!((value.npv.val / 1e-18 - 1.).abs() < 1e-14);
+            assert_eq!(value.npv.d1[0], 1.);
+        }
+    }
+}
+
+#[test]
+fn multileg_overnight_clipping_keeps_tiny_bounds_and_signed_atm_delta() {
+    type J = ql_ad::Dual2<1>;
+    let at = d(2025, 1, 2);
+    let end = at.add_days(365);
+    let z = J::zero();
+    let c = J::from_value;
+    let disc = FlatForwardCurve::new(at, z);
+    let solver = LgmConvolutionSolver::new(4., 4, 4., 4).unwrap();
+    let price = |gearing, cap, floor, rate, sigma| {
+        let ois = MultiLegCashflow::OisCoupon {
+            accrual_start: at,
+            accrual_end: end,
+            payment_date: end,
+            notional: J::one(),
+            accrual_fraction: 1.,
+            gearing,
+            spread: z,
+            cap,
+            floor,
+            accrued_compound_factor: None,
+            remaining_start: None,
+        };
+        let trade = DatedMultiLegOption::new(
+            vec![MultiLegSpec {
+                is_payer: false,
+                cashflows: vec![ois],
+            }],
+            MultiLegExercise::None,
+            None,
+            false,
+        )
+        .unwrap();
+        let model = IrLgm1fParametrization::from_lgm_constant(z, c(sigma)).unwrap();
+        solver
+            .price(
+                &trade,
+                at,
+                &model,
+                &disc,
+                &FlatForwardCurve::new(at, rate),
+                &DayCounter::Act365Fixed,
+            )
+            .unwrap()
+            .npv
+    };
+    let active = price(J::variable(0., 0), None, Some(c(-1.)), c(0.04), 0.);
+    assert!((active.d1[0] - 0.04_f64.exp_m1()).abs() < 1e-15);
+    for g in [-1., 1.] {
+        let bound = Some(c(g * 1e-20));
+        let tiny = price(
+            c(g),
+            if g > 0. { bound } else { None },
+            if g < 0. { bound } else { None },
+            c(0.04),
+            0.,
+        );
+        assert_eq!(tiny.val, g * 1e-20);
+        for cap in [true, false] {
+            let v = price(
+                c(g),
+                cap.then_some(z),
+                (!cap).then_some(z),
+                J::variable(0., 0),
+                0.01,
+            );
+            let d1 = (if cap { -g } else { g }) * 0.005 / 3f64.sqrt();
+            assert!((v.d1[0] - g * d1.norm_cdf()).abs() < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn smoothed_exercise_keeps_the_small_tail_and_tie_risk_at_extreme_scales() {
+    type J = ql_ad::Dual2<1>;
+    let at = d(2025, 1, 2);
+    let curve = FlatForwardCurve::new(at, J::zero());
+    let model = IrLgm1fParametrization::from_lgm_constant(J::zero(), J::zero()).unwrap();
+    for (amount, eps, expected) in [
+        (1e200, 1., 1e200),
+        (-1e200, 1., 2.5e-201),
+        (-1., 1e-10, 2.5e-21),
+        (0., 1e-200, 5e-201),
+        (0., 1e200, 5e199),
+    ] {
+        let cf = MultiLegCashflow::SimpleCashFlow {
+            payment_date: at.add_days(1),
+            amount: J::variable(amount, 0),
+        };
+        let trade = DatedMultiLegOption::new(
+            vec![MultiLegSpec {
+                is_payer: false,
+                cashflows: vec![cf],
+            }],
+            MultiLegExercise::European {
+                exercise_date: at,
+                rebate: None,
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        let fd = LgmFdSolver::with_options(21, 8, 7., None, 2, Some(eps)).unwrap();
+        let v = fd
+            .price(&trade, at, &model, &curve, &curve, &DayCounter::Act365Fixed)
+            .unwrap()
+            .npv;
+        assert!((v.val / expected - 1.).abs() < 1e-14);
+        if amount == 0. {
+            assert_eq!(v.d1[0], 0.5);
+            assert!((v.d2[0][0] * eps - 0.5).abs() < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn lgm_weekend_notice_prorates_from_actual_settlement() {
+    let today = d(2025, 1, 3); // Friday. One business day gives Monday, January 6.
+    let start = today.add_days(-2);
+    let end = start.add_days(10);
+    let cf = MultiLegCashflow::FixedCoupon {
+        accrual_start: start,
+        accrual_end: end,
+        payment_date: end,
+        rate: 1.,
+        notional: 365.,
+        accrual_fraction: 10. / 365.,
+    };
+    let option = DatedMultiLegOption::new(
+        vec![MultiLegSpec {
+            is_payer: false,
+            cashflows: vec![cf],
+        }],
+        MultiLegExercise::European {
+            exercise_date: today,
+            rebate: None,
+        },
+        Some(MultiLegNoticePeriod {
+            calendar: BitsetCalendar::weekends_only(),
+            days: 1,
+            convention: BusinessDayConvention::Following,
+        }),
+        true,
+    )
+    .unwrap();
+    let model = IrLgm1fParametrization::from_hull_white_constant(0., 0.).unwrap();
+    let curve = FlatForwardCurve::new(today, 0.);
+    let dc = DayCounter::Act365Fixed;
+    let conv = LgmConvolutionSolver::new(7., 8, 7., 12)
+        .unwrap()
+        .price(&option, today, &model, &curve, &curve, &dc)
+        .unwrap();
+    let fd = LgmFdSolver::new(61, 12)
+        .unwrap()
+        .price(&option, today, &model, &curve, &curve, &dc)
+        .unwrap();
+    for q in [conv, fd] {
+        assert!((q.npv - 5.).abs() < 1e-14, "{q:?}");
+        assert!((q.underlying_npv - 10.).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn lgm_business_clock_alias_keeps_both_dated_rights_and_rebates() {
+    let today = d(2025, 1, 3);
+    let sat = today.add_days(1);
+    let sun = today.add_days(2);
+    let mon = today.add_days(3);
+    let dc = DayCounter::Business252(Arc::new(BitsetCalendar::weekends_only()));
+    assert_eq!(
+        dc.year_fraction(today, sat, None, None),
+        dc.year_fraction(today, sun, None, None)
+    );
+    let c = FlatForwardCurve::new(today, 0.);
+    let model = IrLgm1fParametrization::from_hull_white_constant(0., 0.).unwrap();
+    // Saturday's right sees the cash paid on Saturday. Sunday's sees
+    // only its own rebate, even though both rights share one model time.
+    let mut option = DatedMultiLegOption::new(
+        vec![MultiLegSpec {
+            is_payer: false,
+            cashflows: vec![MultiLegCashflow::SimpleCashFlow {
+                payment_date: sat,
+                amount: 0.25,
+            }],
+        }],
+        MultiLegExercise::Bermudan {
+            exercise_dates: vec![sat, sun],
+            rebates: Some(vec![
+                MultiLegRebate {
+                    payment_date: mon,
+                    amount: 1.,
+                },
+                MultiLegRebate {
+                    payment_date: mon,
+                    amount: 2.,
+                },
+            ]),
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    let conv = LgmConvolutionSolver::new(7., 8, 7., 12).unwrap();
+    let fd = LgmFdSolver::new(61, 12).unwrap();
+    for q in [
+        conv.price(&option, today, &model, &c, &c, &dc),
+        fd.price(&option, today, &model, &c, &c, &dc),
+    ] {
+        let v = q.unwrap();
+        assert_eq!(v.european_npvs, [1.25, 2.], "{v:?}");
+        assert_eq!(v.npv, 2.);
+        assert_eq!(v.underlying_npv, 0.25);
+    }
+    option.exercise = MultiLegExercise::European {
+        exercise_date: sun,
+        rebate: Some(MultiLegRebate {
+            payment_date: sat,
+            amount: 1.,
+        }),
+    };
+    assert!(matches!(
+        fd.price(&option, today, &model, &c, &c, &dc),
+        Err(MultiLegLgmError::InvalidDates(_))
+    ));
+}
+
+#[test]
+fn lgm_alpha_rate_follows_the_volatility_clock_across_knots() {
+    let hw = IrLgm1fParametrization::from_hull_white_piecewise(
+        vec![1.],
+        vec![-0.02, 0.07],
+        vec![0.01, 0.02],
+    )
+    .unwrap();
+    let lgm =
+        IrLgm1fParametrization::from_lgm_piecewise(vec![1.], vec![-0.02, 0.07], vec![0.01, 0.02])
+            .unwrap();
+    assert_eq!(hw.alpha_rate(-0.5), -0.02);
+    for t in [0., 0.5, 1., 2.] {
+        assert_eq!(hw.alpha_rate(t), if t < 1. { -0.02 } else { 0.07 });
+        assert_eq!(lgm.alpha_rate(t), 0.);
+        for model in [&hw, &lgm] {
+            let growth = (model.alpha_rate(t) * 0.25).exp();
+            assert!((model.alpha(t + 0.25) - model.alpha(t) * growth).abs() < 2e-17);
+        }
+    }
+    let empty = IrLgm1fParametrization::from_hull_white_constant(0.05, 0.).unwrap();
+    assert_eq!(empty.alpha_rate(1.), 0.05);
+}
+
+#[test]
+fn lgm_overnight_floor_handles_piecewise_bond_loadings_and_the_zero_vol_right_vega() {
+    type D = ql_ad::Dual2<1>;
+    let today = d(2025, 1, 2);
+    let end = today.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let c = FlatForwardCurve::new(today, D::zero());
+    let ois = MultiLegCashflow::OisCoupon {
+        accrual_start: today,
+        accrual_end: end,
+        payment_date: end,
+        notional: D::one(),
+        accrual_fraction: 1.,
+        gearing: D::one(),
+        spread: D::zero(),
+        cap: None,
+        floor: Some(D::zero()),
+        accrued_compound_factor: None,
+        remaining_start: None,
+    };
+    let trade = DatedMultiLegOption::new(
+        vec![MultiLegSpec {
+            is_payer: false,
+            cashflows: vec![ois],
+        }],
+        MultiLegExercise::None,
+        None,
+        false,
+    )
+    .unwrap();
+    let conv = LgmConvolutionSolver::new(7., 8, 7., 12).unwrap();
+    let price = |model| conv.price(&trade, today, &model, &c, &c, &dc).unwrap().npv;
+    // 72-digit integration of (H(1)-H(u))^j alpha(u)^2 for j=1,2,
+    // followed by the unit-gross ATM Black formula.
+    for (hw, shift, pv) in [
+        (false, 5.685322651124464e-5, 0.0026762435138467777),
+        (true, 6.0255749264379034e-5, 0.002750182452418954),
+    ] {
+        let k = vec![D::from_value(0.16), D::from_value(-0.24)];
+        let levels = vec![D::from_value(0.013), D::from_value(0.004)];
+        let model = if hw {
+            IrLgm1fParametrization::from_hull_white_piecewise(vec![0.4], k, levels)
+        } else {
+            IrLgm1fParametrization::from_lgm_piecewise(vec![0.4], k, levels)
+        }
+        .unwrap();
+        assert!((lgm1f_futures_mean_shift(&model, 1.).unwrap().val - shift).abs() < 2e-18);
+        assert!((price(model).val - pv).abs() < 5e-16);
+    }
+    let dense = IrLgm1fParametrization::from_lgm_constant(D::from_value(500.), D::one()).unwrap();
+    assert!((lgm1f_futures_mean_shift(&dense, 1.).unwrap().val - 4e-6).abs() < 1e-18);
+    let sd = (0.5 / 500_f64.powi(3)).sqrt();
+    assert!((price(dense).val - (2. * (sd / 2.).norm_cdf() - 1.)).abs() < 3e-16);
+    for sigma in [0., 1e-200] {
+        let model =
+            IrLgm1fParametrization::from_hull_white_constant(D::zero(), D::variable(sigma, 0))
+                .unwrap();
+        let pv = price(model);
+        let vega = 0_f64.norm_pdf() / 3_f64.sqrt();
+        assert!((pv.d1[0] - vega).abs() < 2e-15, "{pv:?}");
+        assert!((pv.val - sigma * vega).abs() <= 1e-14 * sigma, "{pv:?}");
+    }
+}
+
+#[test]
+fn lgm_checked_grids_reject_overflow_and_inconsistent_rollbacks() {
+    for (ny, nx) in [(usize::MAX, 1), (1, usize::MAX)] {
+        assert!(LgmConvolutionSolver::new(1., ny, 1., nx).is_err());
+    }
+    assert!(LgmFdSolver::new(usize::MAX, 1).is_err());
+    assert!(LgmFdSolver::with_options(5, 1, 1e-250, None, 0, None).is_err());
+    let lgm = IrLgm1fParametrization::from_lgm_constant(0., 0.01).unwrap();
+    let mut fd = LgmFdSolver::new(5, 1).unwrap();
+    let conv = LgmConvolutionSolver::new(1., 2, 1., 2).unwrap();
+    let v = [1.; 5];
+    for (hi, lo) in [(1. - 1e-15, 1.), (-1e-14, 0.)] {
+        assert!(conv.rollback(&lgm, &v, hi, lo).is_err());
+        assert!(fd.rollback(&lgm, &v, hi, lo, 1., false).is_err());
+    }
+    for end in [0., 0.5, f64::NAN] {
+        assert!(fd.rollback(&lgm, &v, 1., 0., end, false).is_err());
+    }
+    let nan = [f64::NAN; 5];
+    assert!(conv.rollback(&lgm, &nan, 1., 0.).is_err());
+    assert!(fd.rollback(&lgm, &nan, 1., 0., 1., false).is_err());
+    fd.state_grid_points = 8;
+    assert!(fd.rollback(&lgm, &[1.; 8], 1., 0., 1., false).is_err());
+    fd.state_grid_points = 5;
+    fd.time_steps_per_year = usize::MAX;
+    assert!(fd.rollback(&lgm, &v, 1., 0., 1., false).is_err());
+}
+
+#[test]
+fn lgm_small_width_and_short_positive_horizons_retain_standardized_variance() {
+    let conv = LgmConvolutionSolver::new(7., 8, 7., 8).unwrap();
+    let fd = LgmFdSolver::with_options(113, 64, 7., None, 2, None).unwrap();
+    let evaluate = |a: f64, t: f64| {
+        let model = IrLgm1fParametrization::from_lgm_constant(0., a).unwrap();
+        let std = a * t.sqrt();
+        let payoff = |z: f64| (z / std).powi(2);
+        let x = conv
+            .state_grid(&model, t)
+            .into_iter()
+            .map(payoff)
+            .collect::<Vec<_>>();
+        let y = fd
+            .state_grid(&model, t)
+            .into_iter()
+            .map(payoff)
+            .collect::<Vec<_>>();
+        let p = conv.rollback(&model, &x, t, 0.).unwrap();
+        let q = fd.rollback(&model, &y, t, 0., t, true).unwrap();
+        [p[p.len() / 2], fd.evaluate_at_zero(&q)]
+    };
+    for t in [1., 1e-10, 1e-17] {
+        let base = evaluate(1., t);
+        let tiny = evaluate(1e-200, t);
+        assert!(
+            (base[0] - 1.).abs() < 0.003 && (base[1] - 1.).abs() < 0.003,
+            "{base:?}"
+        );
+        for (u, v) in tiny.into_iter().zip(base) {
+            assert!((u - v).abs() < 2e-13, "{t} {u} {v}");
+        }
+    }
+}
+
+#[test]
+fn lgm_late_variance_survives_a_much_larger_initial_period() {
+    let conv = LgmConvolutionSolver::new(7., 8, 7., 8).unwrap();
+    let fd = LgmFdSolver::with_options(113, 1, 7., None, 0, None).unwrap();
+    let s = Dual::<1>::variable(1e-9, 0);
+    let c = Dual::from_value;
+    let m =
+        IrLgm1fParametrization::from_lgm_piecewise(vec![1.], vec![c(0.)], vec![c(1.), s]).unwrap();
+    let x = conv
+        .state_grid(&m, 2.)
+        .into_iter()
+        .map(Real::abs)
+        .collect::<Vec<_>>();
+    let y = fd
+        .state_grid(&m, 2.)
+        .into_iter()
+        .map(|z| z * z)
+        .collect::<Vec<_>>();
+    let v = conv.rollback(&m, &x, 2., 1.).unwrap();
+    let p = v[v.len() / 2];
+    let q = fd.evaluate_at_zero(&fd.rollback(&m, &y, 2., 1., 2., false).unwrap());
+    // E|Z| and E Z² at the central state for a standard Gaussian.
+    assert!((p.val / 1e-9 - 2. * 0_f64.norm_pdf()).abs() < 1e-5, "{p:?}");
+    assert!((p.d[0] - 2. * 0_f64.norm_pdf()).abs() < 1e-10);
+    assert!((q.val / 1e-18 - 1.).abs() < 1e-12, "{q:?}");
+    assert!((q.d[0] / 2e-9 - 1.).abs() < 1e-12);
+}
+
+fn single_year_cms<T: Real>(
+    duration: usize,
+    gearing: T,
+    spread: T,
+) -> DurationAdjustedCmsCoupon<T> {
+    let fixing = d(2025, 1, 2).add_days(365);
+    let end = fixing.add_days(365);
+    DurationAdjustedCmsCoupon::new(
+        fixing,
+        end,
+        end,
+        fixing,
+        fixing,
+        vec![CmsUnderlyingSwapCoupon {
+            payment_date: end,
+            accrual_fraction: 1.,
+        }],
+        T::from_f64(1e16),
+        1.,
+        duration,
+        gearing,
+        spread,
+    )
+    .unwrap()
+}
+
+#[test]
+fn cms_fixed_and_projected_cash_retain_the_complement_to_one() {
+    type J = ql_ad::Dual2<1>;
+    let c = J::from_value;
+    let today = d(2025, 1, 2);
+    let dc = DayCounter::Act365Fixed;
+    let curve = FlatForwardCurve::new(today, c(0.5f64.ln_1p()));
+    let pricer = TsrDurationAdjustedCmsPricer::new(
+        TsrAnnuityMappingSpec::LinearExplicit { slope: c(0.) },
+        CmsSwaptionSmile::FlatNormal { vol: c(0.) },
+        -0.01,
+        1.5,
+        32,
+    )
+    .unwrap();
+    let known = single_year_cms(0, c(3.), c(-0.3));
+    let realized = known.fixing_date;
+    let swap = pricer
+        .price_coupon(&known, realized, &curve, &curve, &dc, Some(c(0.1)))
+        .unwrap();
+    let cap = pricer
+        .caplet_rate(&known, c(0.), realized, &curve, &curve, &dc, Some(c(0.1)))
+        .unwrap();
+    assert_eq!(swap.swaplet_rate.val, 3f64.mul_add(0.1, -0.3));
+    assert_eq!(swap.swaplet_rate.val, cap.val);
+
+    for g in [-1., 1.] {
+        let coupon = single_year_cms(100, c(g), c(-g));
+        for (at, hist) in [(today, None), (realized, Some(J::new(0.5, 0)))] {
+            let swap = pricer
+                .price_coupon(&coupon, at, &curve, &curve, &dc, hist)
+                .unwrap();
+            let option = if g > 0. {
+                pricer.floorlet_rate(&coupon, c(0.), at, &curve, &curve, &dc, hist)
+            } else {
+                pricer.caplet_rate(&coupon, c(0.), at, &curve, &curve, &dc, hist)
+            }
+            .unwrap();
+            let tail = (1. + swap.forward_swap_rate.val).powi(-100);
+            assert!((option.val / tail - 1.).abs() < 2e-14);
+            assert!((swap.coupon_amount.val / (-g * tail * 1e16) - 1.).abs() < 2e-14);
+            if hist.is_some() {
+                assert!((option.d1[0] / tail + 100. / 1.5).abs() < 2e-12);
+                assert!((option.d2[0][0] / tail - 10100. / 2.25).abs() < 1e-10);
+            }
+        }
+    }
+}
+
+#[test]
+fn cms_bachelier_prices_and_vega_keep_the_geared_gap_below_one_ulp() {
+    type J = ql_ad::Dual2<1>;
+    let c = J::from_value;
+    let today = d(2025, 1, 2);
+    let dc = DayCounter::Act365Fixed;
+    let curve = FlatForwardCurve::new(today, c(0.04));
+    let sigma = 1e-18;
+    let pricer = TsrDurationAdjustedCmsPricer::new(
+        TsrAnnuityMappingSpec::LinearExplicit { slope: c(0.) },
+        CmsSwaptionSmile::FlatNormal {
+            vol: J::new(sigma, 0),
+        },
+        -0.2,
+        0.2,
+        32,
+    )
+    .unwrap();
+    for g in [-1., 1.] {
+        let coupon = single_year_cms(0, c(g), c(sigma));
+        let k = pricer
+            .price_coupon(&coupon, today, &curve, &curve, &dc, None)
+            .unwrap()
+            .forward_swap_rate
+            * g;
+        let call = pricer
+            .caplet_rate(&coupon, k, today, &curve, &curve, &dc, None)
+            .unwrap();
+        let put = pricer
+            .floorlet_rate(&coupon, k, today, &curve, &curve, &dc, None)
+            .unwrap();
+        let density = 1f64.norm_pdf();
+        for (p, sign) in [(call, 1.), (put, -1.)] {
+            assert!((p.val / sigma - (density + sign * sign.norm_cdf())).abs() < 1e-15);
+            assert!((p.d1[0] - density).abs() < 1e-15);
+            assert!((p.d2[0][0] * sigma - density).abs() < 1e-15);
+        }
+    }
+}
+
+#[test]
+fn cms_rejects_negative_linear_premia_and_unsupported_wings_on_the_caller_tape() {
+    let _guard = TapeScope::guard();
+    let today = d(2025, 1, 2);
+    let dc = DayCounter::Act365Fixed;
+    let c = TapeVar::from_f64;
+    let curve = FlatForwardCurve::new(today, c(0.032f64.ln_1p()));
+    let vol = TapeScope::with_active(|t| t.input(0.2));
+    let smile = CmsSwaptionSmile::FlatNormal { vol };
+    let coupon = single_year_cms(0, c(1.), c(0.));
+    // At |slope| σ = 1 the linear ATM floor (or call) would be
+    // σ (φ(0) − 1/2), despite a nonnegative contractual payoff.
+    for slope in [5., -5.] {
+        let model = TsrDurationAdjustedCmsPricer::new(
+            TsrAnnuityMappingSpec::LinearExplicit { slope: c(slope) },
+            smile,
+            -0.8,
+            1.5,
+            32,
+        )
+        .unwrap();
+        let mark = TapeScope::with_active(|t| t.len());
+        for k in [0.032, 0.032 - 2. * slope.signum()] {
+            for cap in [true, false] {
+                let p = if cap {
+                    model.caplet_rate(&coupon, c(k), today, &curve, &curve, &dc, None)
+                } else {
+                    model.floorlet_rate(&coupon, c(k), today, &curve, &curve, &dc, None)
+                };
+                assert!(matches!(p, Err(DsfCdiCmsError::Numerical(_))));
+                assert_eq!(mark, TapeScope::with_active(|t| t.len()));
+            }
+        }
+    }
+    // Positive exponential tilting shifts the normal mean by c σ².
+    let model = TsrDurationAdjustedCmsPricer::new(
+        TsrAnnuityMappingSpec::ExponentialExplicit { slope: c(5.) },
+        smile,
+        -2.,
+        2.,
+        64,
+    )
+    .unwrap();
+    let p = model
+        .floorlet_rate(&coupon, c(0.032), today, &curve, &curve, &dc, None)
+        .unwrap();
+    assert!((p.val() - 0.2 * (1f64.norm_pdf() - (-1f64).norm_cdf())).abs() < 1e-13);
+}
+
+#[test]
+fn dsf_delayed_index_uses_the_payment_measure_before_the_futures_shift() {
+    type J = ql_ad::Dual2<1>;
+    let c = J::from_value;
+    let at = d(2025, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let gh = probabilist_gauss_hermite(16).unwrap();
+    // Independently integrate the delivery state in each pricing
+    // measure, then the deposit fixing in the coupon payment measure.
+    for (delivery, start, lag, rd, rf, sigma) in [
+        (1, 1, 365, 0., 0., 0.1),
+        (1, 2, -30, 0.03, 0.04, 0.012),
+        (1, 2, 30, 0.03, 0.04, 0.012),
+        (0, 1, 30, 0.03, 0.04, 0.012),
+    ] {
+        let td = f64::from(delivery);
+        let ts = f64::from(start);
+        let te = ts + 1.;
+        let tp = te + f64::from(lag) / 365.;
+        let tf = at.add_days(start * 365);
+        let end = tf.add_days(365);
+        let scale = 360. / 365.;
+        let fixed = c(rd);
+        let disc = FlatForwardCurve::new(at, c(rd));
+        let fwd = FlatForwardCurve::new(at, c(rf));
+        let vol = J::new(sigma, 0);
+        let model = IrLgm1fParametrization::from_hull_white_constant(c(0.), vol).unwrap();
+        let expectation = |drift: f64| {
+            let mut value = c(0.);
+            for (&z, &w) in gh.nodes().iter().zip(gh.weights()) {
+                let x = vol * (td.sqrt() * z) - vol * vol * (drift * td * td);
+                let mut interest = c(0.);
+                for (&y, &q) in gh.nodes().iter().zip(gh.weights()) {
+                    let fixing = x + vol * ((ts - td).sqrt() * y) - vol * vol * (tp * (ts - td));
+                    interest += (J::one() / model.discount_bond(&fwd, ts, te, fixing) - 1.) * q;
+                }
+                value += (fixed * model.discount_bond(&disc, td, te, x)
+                    - interest * model.discount_bond(&disc, td, tp, x) * scale)
+                    * w;
+            }
+            value
+        };
+        let forward = expectation(1.);
+        let future = expectation(0.5);
+        for receiver in [true, false] {
+            let sign = if receiver { 1. } else { -1. };
+            let contract = DeliverableSwapFuture::new(
+                at.add_days(delivery * 365),
+                None,
+                c(1e5),
+                c(1.),
+                fixed,
+                receiver,
+                vec![ql_rates::DsfFixedCoupon {
+                    accrual_start: tf,
+                    accrual_end: end,
+                    payment_date: end,
+                    accrual_fraction: 1.,
+                }],
+                vec![ql_rates::DsfFloatingCoupon {
+                    accrual_start: tf,
+                    accrual_end: end,
+                    fixing_start: tf,
+                    fixing_end: end,
+                    payment_date: end.add_days(lag),
+                    accrual_fraction: 1.,
+                    index_accrual_fraction: 1. / scale,
+                    spread: c(0.),
+                }],
+            )
+            .unwrap();
+            let plain = contract.price_discounting(at, &disc, &fwd, &dc).unwrap();
+            let pv = rd * (-rd * te).exp() - rf.exp_m1() * scale * (-rd * tp).exp();
+            assert!((plain.swap_pv.val - sign * pv).abs() < 2e-15);
+            let p = contract
+                .price_with_lgm(at, &disc, &fwd, &dc, &model)
+                .unwrap();
+            for (got, target) in [
+                (p.swap_pv / p.delivery_discount_factor, forward),
+                (p.decimal_price - 1., future),
+                (p.convexity_adjustment, future - forward),
+            ] {
+                assert!((got.val - sign * target.val).abs() < 2e-14);
+                assert!((got.d1[0] - sign * target.d1[0]).abs() < 2e-13);
+                assert!((got.d2[0][0] - sign * target.d2[0][0]).abs() < 2e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn cdi_nets_compounded_principal_and_retains_the_fair_rate_and_derivatives() {
+    type J = ql_ad::Dual2<2>;
+    let c = J::from_value;
+    let today = d(2025, 1, 2);
+    let cal = BitsetCalendar::null_calendar();
+    let dc = DayCounter::Business252(Arc::new(cal.clone()));
+    let disc = FlatForwardCurve::new(today, c(0.));
+    for (years, fixed, index, n) in [(2, 0.095, 0.11, 1e6), (10, -0.99, -0.999, 1e20)] {
+        let end = today.add_days(252 * years);
+        let r = J::new(fixed, 0);
+        let y = J::new(index, 1);
+        let fwd = FlatForwardCurve::new(today, y.ln_1p());
+        let target = ((1. + fixed).powi(years) - (1. + index).powi(years)) * n;
+        for (side, sign) in [(SwapType::Receiver, 1.), (SwapType::Payer, -1.)] {
+            let swap = BrlCdiSwap::new(side, c(n), today, end, end, r, c(0.), true).unwrap();
+            let report = swap
+                .evaluate(today, &cal, &fwd, &disc, &dc, |_| None)
+                .unwrap();
+            assert!((report.npv.val / target - sign).abs() < 2e-13);
+            let fair = report.fair_fixed_rate;
+            assert!((fair.val - index).abs() < 1e-14);
+            let par = BrlCdiSwap {
+                fixed_rate: fair,
+                ..swap
+            }
+            .npv(today, &cal, &fwd, &disc, &dc, |_| None)
+            .unwrap();
+            assert!(par.val.abs() < 1e-12 * target.abs());
+            for (i, k, s) in [(0, fixed, sign), (1, index, -sign)] {
+                let dv = s * n * f64::from(years) * (1. + k).powi(years - 1);
+                let gamma = dv * f64::from(years - 1) / (1. + k);
+                assert!((report.npv.d1[i] / dv - 1.).abs() < 1e-13);
+                assert!((report.npv.d2[i][i] / gamma - 1.).abs() < 1e-13);
+            }
+        }
+    }
+    let end = today.add_days(252 * 16);
+    let fwd = FlatForwardCurve::new(today, c((-0.99f64).ln_1p()));
+    // The spread cancels principal exactly. The gross index is still payable.
+    let swap = BrlCdiSwap::new(
+        SwapType::Payer,
+        c(1e32),
+        today,
+        end,
+        end,
+        c(0.),
+        c(1. / 16.),
+        true,
+    )
+    .unwrap();
+    let report = swap
+        .evaluate(today, &cal, &fwd, &disc, &dc, |_| None)
+        .unwrap();
+    assert!((report.overnight_leg_npv.val - 1.).abs() < 1e-13);
+    assert!((report.fair_fixed_rate.val * 16e32 - 1.).abs() < 1e-13);
+}
+
+#[test]
+fn cdi_fixed_bps_remains_finite_when_the_relative_bump_overflows() {
+    let today = d(2025, 1, 2);
+    let cal = BitsetCalendar::null_calendar();
+    let dc = DayCounter::Business252(Arc::new(cal.clone()));
+    let disc = FlatForwardCurve::new(today, 0.);
+    let end = today.add_days(252 * 50);
+    let r = -0.999999999999;
+    let swap = BrlCdiSwap::new(SwapType::Receiver, 1e200, today, end, end, r, 0., true).unwrap();
+    let bps = swap
+        .fixed_leg_bps(today, &cal, &disc, &disc, &dc, |_| None)
+        .unwrap();
+    let direct = 1e200 * ((1f64 + r + 1e-4).powi(50) - (1. + r).powi(50));
+    assert!((bps / direct - 1.).abs() < 1e-13);
+}
+
+#[test]
+fn dsf_preserves_payment_lag_when_the_delivery_coupon_nets_to_zero() {
+    let today = d(2025, 1, 1);
+    let start = today.add_days(365);
+    let end = start.add_days(365);
+    let pay = end.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let disc = FlatForwardCurve::new(today, 0.);
+    let fwd = FlatForwardCurve::new(today, 0.03);
+    let log = ql_curves::forecast_log_growth(start, end, &fwd, &dc).unwrap();
+    let dsf = DeliverableSwapFuture::new(
+        today,
+        None,
+        1e20,
+        1e20,
+        log.exp_m1(),
+        true,
+        vec![ql_rates::DsfFixedCoupon {
+            accrual_start: start,
+            accrual_end: end,
+            payment_date: pay,
+            accrual_fraction: 1.,
+        }],
+        vec![ql_rates::DsfFloatingCoupon {
+            accrual_start: start,
+            accrual_end: end,
+            fixing_start: start,
+            fixing_end: end,
+            payment_date: pay,
+            accrual_fraction: 1.,
+            index_accrual_fraction: 1.,
+            spread: 0.,
+        }],
+    )
+    .unwrap();
+    let lgm = IrLgm1fParametrization::from_hull_white_constant(0., 1e-10).unwrap();
+    assert_eq!(
+        dsf.price_discounting(today, &disc, &fwd, &dc)
+            .unwrap()
+            .swap_pv,
+        0.
+    );
+    let price = dsf.price_with_lgm(today, &disc, &fwd, &dc, &lgm).unwrap();
+    assert_eq!(price.convexity_adjustment, 0.);
+    assert!((price.swap_pv - log.exp()).abs() < 1e-14);
 }

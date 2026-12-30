@@ -1,16 +1,19 @@
-use ql_ad::{Dual, Real, TapeVar};
+use ql_ad::{Dual, Real, TapeScope, TapeVar};
 use ql_curves::{
     CalibratedCurveSystem, DiscountCurve, DiscountCurveId, DiscountCurveSlice, ForwardIndexId,
     MarketContext, YieldTermStructure,
 };
-use ql_instruments::{SwapType, VanillaSwapSpec};
+use ql_instruments::{ResolvedVanillaSwap, SwapType, VanillaSwapSpec};
+use ql_math::sample_moments::OrderedSum;
 use ql_models::{HestonParams, heston_cos_price, try_price_optimal_contour_strip};
 use ql_rates::{BermudanSwaption, HullWhiteBermudanTreeEngine, SwaptionSettlement};
-use ql_scripting::{BytecodeProgram, OpCode};
-use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Frequency, Period};
+use ql_scripting::{BytecodeProgram, ScriptMcEngine};
+use ql_time::{
+    BitsetCalendar, BusinessDayConvention, Date, DayCounter, Frequency, Period, TimeError,
+};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 const TENORS: [f64; 3] = [1.0, 2.0, 5.0];
 
@@ -126,7 +129,8 @@ pub struct MarketSnapshot {
     pub eq_vol: f64,
 }
 impl MarketSnapshot {
-    fn curve_fingerprint(&self) -> CurveCacheFingerprint {
+    /// Cache key for the joint OIS and forwarding curve calibration.
+    pub fn curve_fingerprint(&self) -> CurveCacheFingerprint {
         CurveCacheFingerprint {
             ref_date: self.ref_date.0,
             ois_quotes: self.ois_quotes.map(canonical_f64_bits),
@@ -188,6 +192,8 @@ pub enum PortfolioTrade {
         program: BytecodeProgram,
         expiry: f64,
     },
+    /// Physical option on the annual ACT/365F swap. Exercise year zero
+    /// is today and later years select the corresponding accrual start.
     BermudanSwaption {
         id: usize,
         notional: f64,
@@ -202,7 +208,7 @@ pub enum PortfolioTrade {
     ConvertibleBond {
         id: usize,
         notional: f64,
-        /// Index into the snapshot's 1Y/2Y/5Y tenors; larger indices clamp to 5Y.
+        /// Index into the snapshot's 1Y/2Y/5Y tenors. Larger indices are invalid.
         maturity_tenor_idx: usize,
         conversion_ratio: f64,
         coupon_rate: f64,
@@ -271,17 +277,11 @@ pub fn try_build_curve_system_typed(
     s: &MarketSnapshot,
 ) -> Result<Arc<CalibratedCurveSystem>, PortfolioError> {
     let reference_date = s.ref_date;
-    let calendar = BitsetCalendar::null_calendar();
     let mut ois = Vec::with_capacity(TENORS.len());
     let mut fwd = Vec::with_capacity(TENORS.len());
     for (i, years) in TENORS.into_iter().enumerate() {
-        let end = calendar
-            .try_advance(
-                reference_date,
-                Period::Years(years as i32),
-                BusinessDayConvention::Unadjusted,
-                false,
-            )
+        let end = reference_date
+            .try_add_period(Period::Years(years as i32), false)
             .map_err(|e| PortfolioError::CurveCalibration(format!("{years}Y maturity: {e}")))?;
         ois.push(ql_curves::OisSwapInstrument {
             start: reference_date,
@@ -307,8 +307,9 @@ pub fn try_build_curve_system_typed(
         .map_err(|e| PortfolioError::CurveCalibration(format!("curve calibration failed: {e:?}")))
 }
 
+/// Reference date and bit-canonical quotes that determine a snapshot's curves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CurveCacheFingerprint {
+pub struct CurveCacheFingerprint {
     ref_date: i32,
     ois_quotes: [u64; 3],
     fwd_quotes: [u64; 3],
@@ -318,6 +319,7 @@ struct CachedTradeValuation {
     trade: PortfolioTrade,
     market: Arc<MarketSnapshot>,
     valuation: TradeValuation,
+    heston_vega: Option<f64>,
 }
 
 impl PartialEq for CachedTradeValuation {
@@ -325,7 +327,34 @@ impl PartialEq for CachedTradeValuation {
         self.trade == other.trade
             && same_market_snapshot(&self.market, &other.market)
             && self.valuation == other.valuation
+            && self.heston_vega == other.heston_vega
     }
+}
+
+fn annual_swap(
+    start: Date,
+    maturity_years: usize,
+    notional: f64,
+    fixed_rate: f64,
+    swap_type: SwapType,
+) -> Result<ResolvedVanillaSwap, TimeError> {
+    static CALENDAR: LazyLock<Arc<BitsetCalendar>> =
+        LazyLock::new(|| Arc::new(BitsetCalendar::weekend_only()));
+    let years = i32::try_from(maturity_years).map_err(|_| TimeError::OutOfRange)?;
+    VanillaSwapSpec {
+        effective_date: start,
+        termination_date: start.try_add_period(Period::Years(years), false)?,
+        notional,
+        fixed_rate_or_coupon: fixed_rate,
+        fixed_tenor: Period::Years(1),
+        float_tenor: Period::Years(1),
+        calendar: Arc::clone(&CALENDAR),
+        bdc: BusinessDayConvention::Unadjusted,
+        fixed_dc: DayCounter::Act365Fixed,
+        float_dc: DayCounter::Act365Fixed,
+        swap_type,
+    }
+    .try_resolve(start)
 }
 
 fn curve_views<'a>(
@@ -340,16 +369,32 @@ fn curve_views<'a>(
     ]
 }
 
+fn try_ois_dv01<E>(
+    curves: &CalibratedCurveSystem,
+    price: impl FnOnce(&DiscountCurveSlice<'_, TapeVar>) -> Result<TapeVar, E>,
+) -> Result<(f64, Vec<f64>), E> {
+    let (price, pillars) = TapeScope::try_value_and_gradient(&curves.parameters, |params| {
+        price(&curve_views(curves, params)[0])
+    })?;
+    Ok((price, curves.vjp(&pillars)))
+}
+
 fn heston_price(
     params: HestonParams<f64>,
-    spot: Dual<2>,
+    spot: f64,
     strike: f64,
     expiry: f64,
-    rate: Dual<2>,
+    rate: f64,
     is_call: bool,
-) -> Option<Dual<2>> {
+) -> Option<Dual<3>> {
+    let spot = Dual::variable(spot, 0);
+    let rate = Dual::variable(rate, 1);
+    // Seed d(v0)/d(sqrt(v0)) directly so the stored variance prices unchanged.
     let params = HestonParams {
-        v0: Dual::from_f64(params.v0),
+        v0: Dual {
+            val: params.v0,
+            d: [0., 0., 2. * params.v0.sqrt()],
+        },
         kappa: Dual::from_f64(params.kappa),
         theta: Dual::from_f64(params.theta),
         sigma_v: Dual::from_f64(params.sigma_v),
@@ -361,7 +406,7 @@ fn heston_price(
     } else {
         (discounted_strike, spot.val, -1.)
     };
-    let within_bounds = |price: &Dual<2>| {
+    let within_bounds = |price: &Dual<3>| {
         let eps = 64. * f64::EPSILON;
         price.all_lanes_finite()
             && price.val >= (long - short).max(0.) - eps * long
@@ -394,6 +439,7 @@ fn heston_price(
             && gap.val.abs() <= tol
             && gap.d[0].abs() <= 1e-8
             && gap.d[1].abs() <= tol * expiry.val.max(1.)
+            && gap.d[2].abs() <= tol
         {
             return Some(fine);
         }
@@ -519,25 +565,18 @@ impl PortfolioDag {
         // Collect before propagating errors to preserve caller order across workers.
         let mut updates = BTreeMap::new();
         if !dirty.is_empty() {
+            let market = Arc::new(s.clone());
             let values: Vec<_> = dirty
                 .par_iter()
-                .map(|t| Self::value_trade(t, s, &curves))
+                .map(|t| Self::value_trade(t, &market, &curves))
                 .collect();
-            let market = Arc::new(s.clone());
-            for (trade, value) in dirty.into_iter().zip(values) {
-                let valuation = value?;
-                updates.insert(
-                    valuation.id,
-                    CachedTradeValuation {
-                        trade: trade.clone(),
-                        market: Arc::clone(&market),
-                        valuation,
-                    },
-                );
+            for value in values {
+                let entry = value?;
+                updates.insert(entry.valuation.id, entry);
             }
         }
-        let mut total_npv = 0.0;
-        let mut total_eq_delta = 0.0;
+        let mut total_npv = OrderedSum::default();
+        let mut total_eq_delta = OrderedSum::default();
         let mut total_par_dv01 = Vec::new();
         // Sum in portfolio order and keep the live trade cache intact on overflow.
         for trade in trades {
@@ -547,45 +586,51 @@ impl PortfolioDag {
                 .or_else(|| self.cache.get(&id))
                 .ok_or(PortfolioError::CacheUnavailable)?
                 .valuation;
-            let next_npv = total_npv + valuation.npv;
-            let next_delta = total_eq_delta + valuation.eq_delta;
-            if !next_npv.is_finite() {
+            total_npv.add(valuation.npv);
+            total_eq_delta.add(valuation.eq_delta);
+            if !total_npv.value().is_finite() {
                 return Err(PortfolioError::Numerical(
                     "aggregated PV is non-finite".to_string(),
                 ));
             }
-            if !next_delta.is_finite() {
+            if !total_eq_delta.value().is_finite() {
                 return Err(PortfolioError::Numerical(
                     "aggregated equity delta is non-finite".to_string(),
                 ));
             }
-            total_npv = next_npv;
-            total_eq_delta = next_delta;
             if total_par_dv01.len() < valuation.par_dv01.len() {
-                total_par_dv01.resize(valuation.par_dv01.len(), 0.0);
+                total_par_dv01.resize(valuation.par_dv01.len(), OrderedSum::default());
             }
             for (bucket, value) in valuation.par_dv01.iter().enumerate() {
-                let next = total_par_dv01[bucket] + value;
-                if !next.is_finite() {
+                total_par_dv01[bucket].add(*value);
+                if !total_par_dv01[bucket].value().is_finite() {
                     return Err(PortfolioError::Numerical(format!(
                         "aggregated rate bucket {bucket} is non-finite"
                     )));
                 }
-                total_par_dv01[bucket] = next;
             }
         }
-        // Publish curves and marks together only after the whole book succeeds.
+        // The lifetime totals are public. Check both before publishing any
+        // staged marks, including when telemetry was restored by a caller.
+        let total_curve_recomputes = self
+            .total_curve_recomputes
+            .checked_add(curve_recomputes)
+            .ok_or_else(|| PortfolioError::Numerical("curve recomputation count".into()))?;
+        let total_trade_recomputes = self
+            .total_trade_recomputes
+            .checked_add(updates.len())
+            .ok_or_else(|| PortfolioError::Numerical("trade recomputation count".into()))?;
         self.curve_recomputes = curve_recomputes;
         self.trade_recomputes = updates.len();
         self.cached_curves = Some((s.curve_fingerprint(), curves));
         self.cache.retain(|id, _| ids.contains(id));
         self.cache.extend(updates);
-        self.total_curve_recomputes += self.curve_recomputes;
-        self.total_trade_recomputes += self.trade_recomputes;
+        self.total_curve_recomputes = total_curve_recomputes;
+        self.total_trade_recomputes = total_trade_recomputes;
         Ok(PortfolioRiskSummary {
-            total_npv,
-            total_eq_delta,
-            total_par_dv01,
+            total_npv: total_npv.value(),
+            total_eq_delta: total_eq_delta.value(),
+            total_par_dv01: total_par_dv01.iter().map(OrderedSum::value).collect(),
             curve_recomputes: self.curve_recomputes,
             trade_recomputes: self.trade_recomputes,
             last_curve_recomputes: self.curve_recomputes,
@@ -654,36 +699,21 @@ impl PortfolioDag {
         self.cache.get(&id).map(|entry| &entry.valuation)
     }
 
+    /// PV change per unit of initial volatility for a cached Heston option.
+    /// Returns `None` for other trades, missing marks and zero initial variance.
+    pub fn cached_heston_vega(&self, id: usize) -> Option<f64> {
+        self.cache.get(&id)?.heston_vega
+    }
+
     fn value_trade(
         t: &PortfolioTrade,
-        s: &MarketSnapshot,
+        s: &Arc<MarketSnapshot>,
         curves: &CalibratedCurveSystem,
-    ) -> Result<TradeValuation, PortfolioError> {
+    ) -> Result<CachedTradeValuation, PortfolioError> {
         let invalid =
             |reason: &str| PortfolioError::Numerical(format!("trade {}: {reason}", t.id()));
-        // Equity pricers depend on the curve through one continuous zero rate.
-        // Price once with spot and rate tangents, then map the rate risk to quotes.
-        let equity_inputs = |expiry: f64| {
-            let (rate, risk) = curves
-                .value_and_par_dv01(|params| curve_views(curves, params)[0].zero_rate(expiry));
-            (
-                Dual::<2>::variable(s.eq_spot, 0),
-                Dual::<2>::variable(rate, 1),
-                risk,
-            )
-        };
-        let equity_value = |price: Dual<2>, mut par_dv01: Vec<f64>| {
-            for quote in &mut par_dv01 {
-                *quote *= price.d[1];
-            }
-            TradeValuation {
-                id: t.id(),
-                npv: price.val,
-                eq_delta: price.d[0],
-                par_dv01,
-            }
-        };
-        Ok(match t {
+        let mut heston_vega = None;
+        let valuation = match t {
             PortfolioTrade::IrsSwap {
                 id,
                 notional,
@@ -693,29 +723,14 @@ impl PortfolioDag {
                 if !notional.is_finite() || !fixed_rate.is_finite() || *maturity_years == 0 {
                     return Err(invalid("IRS requires finite terms and a positive maturity"));
                 }
-                let years = i32::try_from(*maturity_years)
-                    .map_err(|_| invalid("IRS maturity out of range"))?;
-                let calendar = Arc::new(BitsetCalendar::weekend_only());
-                let bdc = BusinessDayConvention::Unadjusted;
-                let termination_date = calendar
-                    .try_advance(s.ref_date, Period::Years(years), bdc, false)
-                    .map_err(|err| invalid(&err.to_string()))?;
-                let spec = VanillaSwapSpec {
-                    effective_date: s.ref_date,
-                    termination_date,
-                    notional: *notional,
-                    fixed_rate_or_coupon: *fixed_rate,
-                    fixed_tenor: Period::Years(1),
-                    float_tenor: Period::Years(1),
-                    calendar,
-                    bdc,
-                    fixed_dc: DayCounter::Act365Fixed,
-                    float_dc: DayCounter::Act365Fixed,
-                    swap_type: SwapType::Payer,
-                };
-                let resolved = spec
-                    .try_resolve(s.ref_date)
-                    .map_err(|err| invalid(&err.to_string()))?;
+                let resolved = annual_swap(
+                    s.ref_date,
+                    *maturity_years,
+                    *notional,
+                    *fixed_rate,
+                    SwapType::Payer,
+                )
+                .map_err(|err| invalid(&err.to_string()))?;
                 let (npv, dv) = curves.value_and_par_dv01(|params| {
                     let [ois, fwd] = curve_views(curves, params);
                     resolved.npv(&ois, &fwd)
@@ -748,14 +763,29 @@ impl PortfolioDag {
                 {
                     return Err(invalid("Bermudan schedule or model out of range"));
                 }
-                let swap = BermudanSwaption {
-                    notional: *notional,
-                    strike: *fixed_rate,
-                    exercise_times: exercise_years.iter().map(|x| *x as f64).collect(),
-                    swap_times: (0..=*maturity_years).map(|x| x as f64).collect(),
-                    is_payer: *is_payer,
-                    settlement: SwaptionSettlement::Physical,
+                let side = if *is_payer {
+                    SwapType::Payer
+                } else {
+                    SwapType::Receiver
                 };
+                let underlying =
+                    annual_swap(s.ref_date, *maturity_years, *notional, *fixed_rate, side)
+                        .map_err(|err| invalid(&err.to_string()))?;
+                let starts = &underlying.fixed_leg.accrual_start_times;
+                let exercise_times = exercise_years
+                    .iter()
+                    .map(|&y| {
+                        starts
+                            .get(y)
+                            .copied()
+                            .ok_or_else(|| invalid("Bermudan exercise outside swap schedule"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                let swap = BermudanSwaption::from_resolved_swap(
+                    &underlying,
+                    exercise_times,
+                    SwaptionSettlement::Physical,
+                );
                 let (npv, dv) = curves.value_and_par_dv01(|params| {
                     let [ois, fwd] = curve_views(curves, params);
                     HullWhiteBermudanTreeEngine { steps: 60 }.price(
@@ -793,10 +823,23 @@ impl PortfolioDag {
                 {
                     return Err(invalid("invalid Heston option terms or market"));
                 }
-                let (spot, rate, risk) = equity_inputs(*expiry);
-                let price = heston_price(s.heston_params, spot, *strike, *expiry, rate, *is_call)
-                    .ok_or_else(|| invalid("invalid Heston price or sensitivity"))?;
-                equity_value(price * *notional, risk)
+                let (rate, mut par_dv01) = curves
+                    .value_and_par_dv01(|params| curve_views(curves, params)[0].zero_rate(*expiry));
+                let price =
+                    heston_price(s.heston_params, s.eq_spot, *strike, *expiry, rate, *is_call)
+                        .ok_or_else(|| invalid("invalid Heston price or sensitivity"))?
+                        * *notional;
+                for quote in &mut par_dv01 {
+                    *quote *= price.d[1];
+                }
+                heston_vega =
+                    (s.heston_params.v0 > 0. && price.d[2].is_finite()).then_some(price.d[2]);
+                TradeValuation {
+                    id: t.id(),
+                    npv: price.val,
+                    eq_delta: price.d[0],
+                    par_dv01,
+                }
             }
             PortfolioTrade::ConvertibleBond {
                 id,
@@ -842,16 +885,15 @@ impl PortfolioDag {
                 if !unit_price_dual.all_lanes_finite() || !scaled_dual.all_lanes_finite() {
                     return Err(invalid("valuation or scaled risk overflow"));
                 }
-                let (unit_npv, mut par_dv01) = curves.value_and_par_dv01(|params| {
-                    let [ois, _] = curve_views(curves, params);
+                let (unit_npv, mut par_dv01) = try_ois_dv01(curves, |ois| {
                     try_price_convertible_with_curve(
                         &term_spec,
                         TapeVar::from_f64(s.eq_spot),
                         TapeVar::from_f64(s.eq_vol),
-                        &ois,
+                        ois,
                     )
-                    .expect("validated convertible bond curve pricing")
-                });
+                })
+                .map_err(|why| invalid(&why))?;
                 let npv = unit_npv * scale;
                 for quote in &mut par_dv01 {
                     *quote *= scale;
@@ -878,53 +920,36 @@ impl PortfolioDag {
                 {
                     return Err(invalid("invalid scripted note expiry or spot"));
                 }
-                program.validate().map_err(|err| invalid(&err))?;
-                if std::alloc::Layout::array::<TapeVar<f64>>(program.num_vars).is_err()
-                    || std::alloc::Layout::array::<Dual<1>>(program.num_vars).is_err()
-                {
+                if std::alloc::Layout::array::<TapeVar<f64>>(program.num_vars).is_err() {
                     return Err(invalid("script variable buffer out of range"));
                 }
-                let checked = !s.eq_vol.is_nan();
-                if checked && (!s.eq_vol.is_finite() || s.eq_vol < 0.0) {
-                    return Err(invalid(
-                        "GBM parameters must be finite with positive spot and non-negative volatility",
-                    ));
-                }
                 let ois_dual = F64DiscountCurveView(&curves.curves[0]);
-                let price_dual = if checked {
-                    price_scripted_gbm_with_curve::<Dual<1>, true>(
-                        program,
-                        Dual::<1>::variable(s.eq_spot, 0),
-                        Dual::<1>::from_value(s.eq_vol),
-                        &ois_dual,
-                        1024,
-                        42,
-                    )
-                    .map_err(|err| invalid(&err))?
+                let engine = ScriptMcEngine {
+                    n_paths: 1024,
+                    seed: 42,
+                };
+                let spot = Dual::<1>::variable(s.eq_spot, 0);
+                let vol = Dual::<1>::from_value(s.eq_vol);
+                let price_dual = if !s.eq_vol.is_nan() {
+                    engine.price_gbm_on_curve::<_, true>(program, spot, vol, |t| {
+                        ois_dual.discount_at(t)
+                    })
                 } else {
                     // Legacy snapshots treat NaN volatility payloads as one cache key.
-                    price_scripted_gbm_with_curve::<Dual<1>, false>(
-                        program,
-                        Dual::<1>::variable(s.eq_spot, 0),
-                        Dual::<1>::from_value(s.eq_vol),
-                        &ois_dual,
-                        1024,
-                        42,
-                    )
-                    .map_err(|err| invalid(&err))?
-                };
-                let (npv, par_dv01) = curves.value_and_par_dv01(|params| {
-                    let [ois, _] = curve_views(curves, params);
-                    price_scripted_gbm_with_curve::<TapeVar<f64>, false>(
+                    engine.price_gbm_on_curve::<_, false>(program, spot, vol, |t| {
+                        ois_dual.discount_at(t)
+                    })
+                }
+                .map_err(|e| invalid(&e.to_string()))?;
+                let (npv, par_dv01) = try_ois_dv01(curves, |ois| {
+                    engine.price_gbm_on_curve::<_, false>(
                         program,
                         TapeVar::from_f64(s.eq_spot),
                         TapeVar::from_f64(s.eq_vol),
-                        &ois,
-                        1024,
-                        42,
+                        |t| ois.discount_at(t),
                     )
-                    .expect("validated scripted note curve pricing")
-                });
+                })
+                .map_err(|e| invalid(&e.to_string()))?;
                 TradeValuation {
                     id: *id,
                     npv,
@@ -932,6 +957,12 @@ impl PortfolioDag {
                     par_dv01,
                 }
             }
+        };
+        Ok(CachedTradeValuation {
+            trade: t.clone(),
+            market: Arc::clone(s),
+            valuation,
+            heston_vega,
         })
     }
 }
@@ -991,7 +1022,7 @@ fn crr_step_from_carry_dt<T: Real>(carry_dt: T, vol: T, dt: f64) -> Result<(T, T
         let h = vol * dt.sqrt();
         let up = h.exp();
         let down = T::one() / up;
-        (up, down, (carry_dt + h).exp_m1() / (h * 2.0).exp_m1())
+        (up, down, ql_math::scaled_math::crr_probability(carry_dt, h))
     };
     if ![up, down, p].iter().all(Real::all_lanes_finite) || up.val() <= 0.0 || down.val() <= 0.0 {
         return Err("non-finite CRR lattice step".into());
@@ -1358,174 +1389,4 @@ fn try_price_convertible_with_curve<T: Real>(
         }
     }
     Ok(values[0].0)
-}
-
-fn price_scripted_gbm_with_curve<T: Real, const CHECKED: bool>(
-    p: &BytecodeProgram,
-    spot: T,
-    vol: T,
-    ois: &impl DiscountTermView<T>,
-    n_paths: usize,
-    seed: u64,
-) -> Result<T, String> {
-    let rng = ql_math::PhiloxRng::new(seed);
-    let n = n_paths.max(1);
-    let mut sum = T::zero();
-    let mut path_weight = 0.5;
-    let mut vars = Vec::new();
-    if CHECKED {
-        vars.try_reserve_exact(p.num_vars)
-            .map_err(|_| "GBM variable buffer is too large".to_owned())?;
-    }
-    vars.resize(p.num_vars, T::zero());
-    let mut stack = Vec::with_capacity(16);
-    let mut pos = vec![T::zero(); p.times.len()];
-    let mut neg = vec![T::zero(); p.times.len()];
-    let mut step_terms = Vec::with_capacity(p.times.len());
-    let half = T::from_f64(0.5);
-    let mut prev = 0.0;
-    for &tm in &p.times {
-        let dt = tm - prev;
-        let drift = if dt == 0.0 {
-            T::one()
-        } else {
-            let p_prev = ois.discount_at(prev);
-            let p_curr = ois.discount_at(tm);
-            if CHECKED
-                && (!p_prev.all_lanes_finite()
-                    || !p_curr.all_lanes_finite()
-                    || p_prev.val() <= 0.0
-                    || p_curr.val() <= 0.0)
-            {
-                return Err("non-finite or non-positive curve discount factor".into());
-            }
-            (p_prev / p_curr) * (-half * vol * vol * dt).exp()
-        };
-        let vol_sqrt_dt = vol * dt.sqrt();
-        step_terms.push((drift, vol_sqrt_dt));
-        prev = tm;
-    }
-
-    let mut discounts = vec![T::one(); p.ops.len()];
-    for (pc, op) in p.ops.iter().enumerate() {
-        discounts[pc] = match *op {
-            OpCode::Pay { discount_time } | OpCode::Autocall { discount_time, .. } => {
-                let df = ois.discount_at(discount_time);
-                if CHECKED && (!df.all_lanes_finite() || df.val() <= 0.0) {
-                    return Err("non-finite or non-positive payment discount factor".into());
-                }
-                df
-            }
-            _ => T::one(),
-        };
-    }
-
-    let mut normals = vec![[0.0; 4]; p.times.len()];
-    for block_start in (0..n).step_by(4) {
-        let block = (block_start / 4) as u64;
-        let normal_count = (n - block_start).min(4);
-        for (j, draws) in normals.iter_mut().enumerate() {
-            *draws = rng.normal4(block, j as u32);
-        }
-        for path in block_start..block_start + normal_count {
-            let lane = path - block_start;
-            let mut sp = spot;
-            let mut sn = spot;
-            for (j, &(drift, vol_sqrt_dt)) in step_terms.iter().enumerate() {
-                let z = T::from_f64(normals[j][lane]);
-                let u = (vol_sqrt_dt * z).exp();
-                sp *= drift * u;
-                sn *= drift / u;
-                pos[j] = sp;
-                neg[j] = sn;
-            }
-            let a = eval_bytecode_path_with_discounts::<T, CHECKED>(
-                p, &pos, &mut vars, &mut stack, &discounts,
-            )?;
-            let b = eval_bytecode_path_with_discounts::<T, CHECKED>(
-                p, &neg, &mut vars, &mut stack, &discounts,
-            )?;
-            let pair = a + b;
-            let term = if pair.all_lanes_finite() {
-                pair * path_weight
-            } else {
-                a * path_weight + b * path_weight
-            };
-            let next = sum + term;
-            if !next.all_lanes_finite() && sum.all_lanes_finite() && term.all_lanes_finite() {
-                sum = sum * 0.5 + term * 0.5;
-                path_weight *= 0.5;
-            } else {
-                sum = next;
-            }
-        }
-    }
-    let scale = (path_weight / 0.5) * (n as f64);
-    let price = sum / scale;
-    if CHECKED && !price.all_lanes_finite() {
-        return Err("non-finite scripted note price".into());
-    }
-    Ok(price)
-}
-
-fn eval_bytecode_path_with_discounts<T: Real, const CHECKED: bool>(
-    p: &BytecodeProgram,
-    spots: &[T],
-    vars: &mut [T],
-    stack: &mut Vec<T>,
-    discounts: &[T],
-) -> Result<T, String> {
-    vars.fill(T::zero());
-    stack.clear();
-    let mut pv = T::zero();
-    let mut alive = T::one();
-    let mut cur = T::zero();
-    let pop_bin = |s: &mut Vec<T>, f: fn(T, T) -> T| {
-        let b = s.pop().expect("validated bytecode stack");
-        let a = s.pop().expect("validated bytecode stack");
-        s.push(f(a, b));
-    };
-    for (pc, op) in p.ops.iter().enumerate() {
-        match *op {
-            OpCode::BeginStep { step_idx } => cur = spots[step_idx],
-            OpCode::LoadConst(x) => stack.push(T::from_f64(x)),
-            OpCode::LoadSpot => stack.push(cur),
-            OpCode::LoadVar(i) => stack.push(vars[i]),
-            OpCode::StoreVar(i) => vars[i] = stack.pop().expect("validated bytecode stack"),
-            OpCode::Add => pop_bin(stack, |a, b| a + b),
-            OpCode::Sub => pop_bin(stack, |a, b| a - b),
-            OpCode::Mul => pop_bin(stack, |a, b| a * b),
-            OpCode::Div => pop_bin(stack, |a, b| a / b),
-            OpCode::Max => pop_bin(stack, |a, b| a.max_val(b)),
-            OpCode::Min => pop_bin(stack, |a, b| a.min_val(b)),
-            OpCode::SmoothStep(w) => {
-                let th = stack.pop().expect("validated bytecode stack");
-                let x = stack.pop().expect("validated bytecode stack");
-                stack.push(x.smooth_heaviside(th, w));
-            }
-            OpCode::Pay { .. } => {
-                let a = stack.pop().expect("validated bytecode stack");
-                pv += alive * a * discounts[pc];
-            }
-            OpCode::Autocall {
-                barrier,
-                half_width,
-                ..
-            } => {
-                let red = stack.pop().expect("validated bytecode stack");
-                let x = stack.pop().expect("validated bytecode stack");
-                let w = x.smooth_heaviside(T::from_f64(barrier), half_width);
-                pv += alive * w * red * discounts[pc];
-                alive *= T::one() - w;
-            }
-        }
-        if CHECKED
-            && (!pv.all_lanes_finite()
-                || !alive.all_lanes_finite()
-                || stack.last().is_some_and(|x| !x.all_lanes_finite()))
-        {
-            return Err(format!("non-finite arithmetic at pc {pc}"));
-        }
-    }
-    Ok(pv)
 }

@@ -1,6 +1,11 @@
 use super::*;
 
 /// Configuration for the two-dimensional Heston stochastic-volatility CB PDE.
+///
+/// With fixed FX, variance describes the equity and its local volatility
+/// sets the quanto drift. With floating FX, variance describes conversion
+/// parity, initialized at the combined equity–FX variance. The model has
+/// no separate stochastic FX factor.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HestonCbConfig {
     pub spot_nodes: usize,
@@ -16,6 +21,22 @@ pub struct HestonCbConfig {
     pub jdcev: Option<JdcevParams>,
     pub dilution: Option<DilutionTerms>,
     pub mandatory_terms: Option<MandatoryConversionTerms>,
+}
+
+impl HestonCbConfig {
+    pub(crate) fn afv_config(&self) -> AfvPdeConfig {
+        AfvPdeConfig {
+            spot_nodes: self.spot_nodes,
+            time_steps: self.time_steps,
+            max_working_cells: 4_000_000 / self.variance_states,
+            future_trigger_mode: self.future_trigger_mode,
+            enable_extended_clauses: self.enable_extended_clauses,
+            jdcev: self.jdcev,
+            dilution: self.dilution,
+            mandatory_terms: self.mandatory_terms,
+            ..AfvPdeConfig::default()
+        }
+    }
 }
 
 impl Default for HestonCbConfig {
@@ -42,7 +63,9 @@ impl Default for HestonCbConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HestonCbResult {
     pub report: AfvPdeResult,
+    /// Flat-volatility control in cash per unit, excluding accrued interest.
     pub baseline_flat_vol_clean_price: f64,
+    /// Difference between the two dirty prices.
     pub stochastic_vol_adjustment: f64,
     pub vol_of_vol_vega: f64,
     pub spot_vol_correlation_vanna: f64,
@@ -195,20 +218,24 @@ fn heston_event_projection_config(config: &HestonCbConfig) -> TwoFactorCbConfig 
     }
 }
 
-pub(crate) fn add_heston_mixed_derivative(
+pub(crate) fn add_heston_mixed_derivative<'a>(
     values: &mut [Vec<f64>],
     variance_grid: &[f64],
     spots: &[f64],
     config: &HestonCbConfig,
     dt: f64,
     dx: f64,
+    scratch: (&'a mut [f64], &'a mut [f64]),
 ) {
     if config.vol_of_vol_xi == 0.0 || config.spot_vol_correlation_rho == 0.0 {
         return;
     }
-    let source = values.to_vec();
+    // Keep only the two source rows that would otherwise be overwritten.
+    let (mut lower, mut saved) = scratch;
+    lower.copy_from_slice(&values[0]);
     let dv = variance_grid[1] - variance_grid[0];
     for j in 1..variance_grid.len() - 1 {
+        saved.copy_from_slice(&values[j]);
         let variance = variance_grid[j];
         let scale = dt * config.spot_vol_correlation_rho * config.vol_of_vol_xi * variance
             / (4.0 * dx * dv);
@@ -220,10 +247,10 @@ pub(crate) fn add_heston_mixed_derivative(
                     0.0
                 }
             });
-            let cross = source[j + 1][i + 1] - source[j + 1][i - 1] - source[j - 1][i + 1]
-                + source[j - 1][i - 1];
+            let cross = values[j + 1][i + 1] - values[j + 1][i - 1] - lower[i + 1] + lower[i - 1];
             values[j][i] += scale * leverage * cross;
         }
+        std::mem::swap(&mut lower, &mut saved);
     }
 }
 
@@ -237,37 +264,19 @@ fn heston_core_price(
 ) -> Result<(AfvPdeResult, Vec<f64>), CbPricingError> {
     crate::pide::require_immediate_conversion(contract)?;
     market.validate_for_pricing()?;
-    if market.valuation_date != contract.valuation_date
-        || market.venue != contract.spec.spec.venue
-        || market.currency != contract.spec.spec.currency
-    {
-        return Err(CbPricingError::InvalidRequest(
-            "market identity must match the resolved contract".into(),
-        ));
-    }
+    contract.validate_market_identity(market)?;
 
-    let base_sigma = market
-        .equity_surface
-        .as_ref()
-        .map_or(0.0, |surface| surface.flat_volatility.max(0.0));
-    let sigma_0 = market.effective_volatility(base_sigma);
+    crate::resolve::validate_clause_owners(contract)?;
+    let afv = config.afv_config();
+    afv.validate_clauses(contract)?;
+    afv.validate_class(contract)?;
+    let (effective_spot, _, sigma_0) = afv_market_inputs(market, None)?;
     let initial_variance = sigma_0 * sigma_0;
-    if !sigma_0.is_finite() || sigma_0 < 0.0 {
-        return Err(CbPricingError::Market(
-            crate::errors::CbMarketError::InvalidMarketInput(
-                "effective equity volatility must be finite and non-negative".into(),
-            ),
-        ));
+    if contract.closed_lifecycle() {
+        validate_spot_domain(effective_spot, config.grid_std_devs, config.spot_nodes)?;
+        return Ok((AfvPdeResult::settled(contract), Vec::new()));
     }
-    let maturity = contract
-        .event_grid
-        .times
-        .last()
-        .copied()
-        .or_else(|| contract.payment_times.last().copied())
-        .unwrap_or_else(|| {
-            (contract.spec.spec.maturity_date - contract.valuation_date) as f64 / 365.0
-        });
+    let maturity = contract.pricing_horizon();
     if !maturity.is_finite() || maturity <= 0.0 {
         return Err(CbPricingError::Solver("non-positive maturity".into()));
     }
@@ -282,28 +291,13 @@ fn heston_core_price(
     }
     let (variance_lower, variance_diagonal, variance_upper) =
         heston_variance_generator(config, &variance_grid, initial_variance);
-    let effective_spot = if market.cross_currency.is_some() {
-        market.effective_spot()
-    } else {
-        market.spot
-    };
-    if !effective_spot.is_finite() || effective_spot <= 0.0 {
-        return Err(CbPricingError::Market(
-            crate::errors::CbMarketError::InvalidMarketInput(
-                "effective spot must be finite and positive".into(),
-            ),
-        ));
-    }
     let m = config.spot_nodes;
     let states = config.variance_states;
     let dx = 2.0 * config.grid_std_devs / (m - 1) as f64;
     let x_nodes = (0..m)
         .map(|index| -config.grid_std_devs + index as f64 * dx)
         .collect::<Vec<_>>();
-    let spots = x_nodes
-        .iter()
-        .map(|x| effective_spot * x.exp())
-        .collect::<Vec<_>>();
+    let spots = spot_axis(effective_spot, x_nodes.iter().copied(), false)?;
     let principal_schedule = IntervalPrincipal::new(contract)?;
     let times = pde_time_grid(contract, market, maturity, config.time_steps)?;
     if m.checked_mul(states)
@@ -314,71 +308,26 @@ fn heston_core_price(
             "event-enriched equity/variance grid exceeds resource bound".into(),
         ));
     }
-    let dt_values = times
-        .windows(2)
-        .map(|window| window[1] - window[0])
-        .collect::<Vec<_>>();
-    if dt_values.is_empty() {
+    if times.len() < 2 {
         return Err(CbPricingError::Solver("empty Heston time grid".into()));
     }
-    let terminal_date = contract.event_grid.dates.last().copied();
-    let terminal_cash = crate::resolve::terminal_cash(contract, terminal_date);
-    let explicit_mandatory_conversion = terminal_date.is_some_and(|date| {
-        contract
-            .events_on(date)
-            .iter()
-            .any(|event| matches!(event.kind, EventKind::MandatoryConversion))
-    });
-    let mandatory_conversion = explicit_mandatory_conversion || config.mandatory_terms.is_some();
-    let terminal_conversion_allowed = terminal_date
-        .is_some_and(|date| contract.conversion_is_available(date))
-        || mandatory_conversion;
-    let terminal_base_ratio = conversion_terms_at(contract, terminal_date, true).1;
-    let terminal_ratio = diluted_conversion_ratio(terminal_base_ratio, config.dilution.as_ref());
-    let terminal_coupon = terminal_date.map_or(0.0, |date| {
-        crate::resolve::common_due_cash(contract, contract.events_on(date))
-    });
-    let mut values = vec![vec![0.0; m]; states];
-    let mut bond_values = vec![vec![0.0; m]; states];
-    for variance_slice in 0..states {
-        for spot_index in 0..m {
-            let spot = terminal_spot(contract, market, terminal_date, spots[spot_index]);
-            values[variance_slice][spot_index] =
-                if let Some(terms) = config.mandatory_terms.as_ref() {
-                    terminal_coupon
-                        + terms.mandatory_payoff(
-                            contract.state.outstanding_principal,
-                            terminal_base_ratio,
-                            spot,
-                            config.dilution.as_ref(),
-                        )
-                } else {
-                    let conversion = if terminal_conversion_allowed {
-                        terminal_ratio * spot
-                    } else {
-                        f64::NEG_INFINITY
-                    };
-                    conversion.max(terminal_cash - terminal_coupon) + terminal_coupon
-                };
-            bond_values[variance_slice][spot_index] = if config.mandatory_terms.is_some()
-                || (terminal_conversion_allowed
-                    && terminal_ratio * spot > terminal_cash - terminal_coupon)
-            {
-                terminal_coupon
-            } else {
-                terminal_cash
-            };
-        }
-    }
+    let terminal = TerminalPayoff::new(contract, market, config.mandatory_terms.is_some())?;
+    let terminal_date = terminal.date;
+    let mut scratch_c = vec![0.0; m];
+    let mut scratch_d = vec![0.0; m];
+    let (values, bonds) = terminal.residuals(
+        contract,
+        &spots,
+        config.dilution.as_ref(),
+        config.mandatory_terms.as_ref(),
+    );
+    let mut values = vec![values; states];
+    let mut bond_values = vec![bonds; states];
     let projection_config = heston_event_projection_config(config);
     let zero_grid = vec![0.0; states];
+    let sigmas = variance_grid.iter().map(|v| v.sqrt()).collect::<Vec<_>>();
     let terminal_rf = market.instantaneous_rate((maturity - 1.0 / 365.0).max(0.0), maturity);
-    let terminal_borrow = if let Some(terms) = market.cross_currency {
-        market.borrow_rate(maturity).unwrap_or(0.0)
-            + terms.effective_carry_adjustment(terminal_rf, sigma_0)
-    } else {
-        market.borrow_rate(maturity).unwrap_or(0.0)
-    };
+    let terminal_borrow = market.borrow_rate(maturity)?;
     {
         apply_two_factor_event_projection(
             contract,
@@ -390,19 +339,14 @@ fn heston_core_price(
             &mut values,
             &mut bond_values,
             terminal_date,
-            numerical_date(contract, maturity),
-            contract.conversion_is_available(conversion_eligibility_date(contract, maturity)),
+            maturity,
+            (&mut scratch_c, &mut scratch_d),
             market.hazard_rate(maturity).max(0.0),
             terminal_rf,
             terminal_borrow,
             sigma_0,
-            Some(
-                &variance_grid
-                    .iter()
-                    .map(|v| v.max(1e-12).sqrt())
-                    .collect::<Vec<_>>(),
-            ),
-            true,
+            Some(&sigmas),
+            Some(&terminal),
             config.future_trigger_mode,
         )?;
     }
@@ -414,12 +358,7 @@ fn heston_core_price(
     let mut tri_u = vec![0.0; m];
     let mut rhs = vec![0.0; m];
     let mut bond_rhs = vec![0.0; m];
-    let mut scratch_c = vec![0.0; m];
-    let mut scratch_d = vec![0.0; m];
-    let mut spot_result = vec![0.0; m];
-    let mut bond_result = vec![0.0; m];
-    let mut jump_values = vec![0.0; m];
-    let mut jump_bonds = vec![0.0; m];
+    let mut transverse = vec![0.0; states];
     let inv_dx = 1.0 / dx;
     let inv_2dx = 0.5 * inv_dx;
     let inv_dx2 = inv_dx * inv_dx;
@@ -428,16 +367,11 @@ fn heston_core_price(
     let recovery = contract.effective_recovery_rate(market);
 
     for step in (0..times.len() - 1).rev() {
-        let dt = dt_values[step];
         let left_time = times[step];
         let right_time = times[step + 1];
+        let dt = right_time - left_time;
         let rf = market.instantaneous_rate(left_time, right_time);
-        let borrow = if let Some(terms) = market.cross_currency {
-            market.average_borrow_rate(left_time, right_time)
-                + terms.effective_carry_adjustment(rf, sigma_0)
-        } else {
-            market.average_borrow_rate(left_time, right_time)
-        };
+        let borrow = market.average_borrow_rate(left_time, right_time);
         let date = exact_event_date(contract, left_time);
         let conversion_date = conversion_eligibility_date(contract, left_time);
         let terms_after = conversion_terms_at(contract, Some(conversion_date), true);
@@ -446,9 +380,7 @@ fn heston_core_price(
         let cash_recovery = recovery * principal_schedule.at(left_time);
 
         for variance_index in 0..states {
-            let local_variance = variance_grid[variance_index].max(1e-12);
-            let local_sigma_base = local_variance.sqrt();
-            let bond_rhs_slice = &mut bond_rhs;
+            let local_sigma_base = sigmas[variance_index];
             for spot_index in 0..m {
                 let spot_i = spots[spot_index];
                 let sigma_i = config.jdcev.map_or(local_sigma_base, |params| {
@@ -458,72 +390,36 @@ fn heston_core_price(
                     params.local_hazard(spot_i, base_hazard)
                 });
                 let hazard_i = local_hazard_i.max(0.0);
+                let equity = diluted_ratio_after * (1.0 - equity_loss) * spot_i;
+                let (default_total, default_cash) =
+                    default_policy.continuous_payoffs(cash_recovery, equity);
+                rhs[spot_index] =
+                    values[variance_index][spot_index] + dt * hazard_i * default_total;
+                bond_rhs[spot_index] =
+                    bond_values[variance_index][spot_index] + dt * hazard_i * default_cash;
                 if spot_index == 0 || spot_index + 1 == m {
                     tri_l[spot_index] = 0.0;
                     tri_u[spot_index] = 0.0;
                     tri_d[spot_index] = 1.0 + dt * (rf + hazard_i);
-                    rhs[spot_index] = values[variance_index][spot_index];
-                    bond_rhs_slice[spot_index] = bond_values[variance_index][spot_index];
-                    {
-                        let equity = diluted_ratio_after * (1.0 - equity_loss) * spot_i;
-                        let payoff = if default_policy == DefaultResolutionPolicy::StockSettlement {
-                            equity
-                        } else {
-                            bond_rhs_slice[spot_index] += dt * hazard_i * cash_recovery;
-                            cash_recovery.max(equity)
-                        };
-                        rhs[spot_index] += dt * hazard_i * payoff;
-                    }
                 } else {
                     let half_variance = 0.5 * sigma_i * sigma_i;
-                    let a_diff = half_variance * inv_dx2;
-                    let compensation = if config
-                        .jdcev
-                        .is_some_and(|params| params.compensate_default_drift)
-                    {
+                    let compensation = if config.jdcev.is_some_and(|p| p.compensate_default_drift) {
                         hazard_i * equity_loss
                     } else {
                         0.0
                     };
-                    let mu = rf - borrow + compensation - half_variance;
-                    let b_adv = mu * inv_2dx;
-                    let (left_operator, right_operator, diagonal_operator) =
-                        if b_adv.abs() <= a_diff {
-                            (
-                                a_diff - b_adv,
-                                a_diff + b_adv,
-                                -2.0 * a_diff - rf - hazard_i,
-                            )
-                        } else if mu >= 0.0 {
-                            (
-                                a_diff,
-                                a_diff + mu * inv_dx,
-                                -2.0 * a_diff - mu * inv_dx - rf - hazard_i,
-                            )
-                        } else {
-                            (
-                                a_diff - mu * inv_dx,
-                                a_diff,
-                                -2.0 * a_diff + mu * inv_dx - rf - hazard_i,
-                            )
-                        };
-                    let default_payoff = match default_policy {
-                        DefaultResolutionPolicy::StockSettlement => {
-                            diluted_ratio_after * (1.0 - equity_loss) * spot_i
-                        }
-                        _ => cash_recovery.max(diluted_ratio_after * (1.0 - equity_loss) * spot_i),
-                    };
-                    tri_l[spot_index] = -dt * left_operator;
-                    tri_u[spot_index] = -dt * right_operator;
-                    tri_d[spot_index] = 1.0 - dt * diagonal_operator;
-                    rhs[spot_index] =
-                        values[variance_index][spot_index] + dt * hazard_i * default_payoff;
-                    let default_payoff_bond = match default_policy {
-                        DefaultResolutionPolicy::StockSettlement => 0.0,
-                        _ => cash_recovery,
-                    };
-                    bond_rhs_slice[spot_index] = bond_values[variance_index][spot_index]
-                        + dt * hazard_i * default_payoff_bond;
+                    let mu = rf - node_borrow(market, borrow, rf, sigma_i) + compensation
+                        - half_variance;
+                    let (left, right, diagonal) = uniform_log_operator(
+                        half_variance * inv_dx2,
+                        mu * inv_2dx,
+                        mu * inv_dx,
+                        rf,
+                        hazard_i,
+                    );
+                    tri_l[spot_index] = -dt * left;
+                    tri_u[spot_index] = -dt * right;
+                    tri_d[spot_index] = 1.0 - dt * diagonal;
                 }
             }
             solve_tridiagonal_factor(
@@ -533,7 +429,7 @@ fn heston_core_price(
                 &rhs,
                 &mut scratch_c,
                 &mut scratch_d,
-                &mut spot_result,
+                &mut next_values[variance_index],
             )?;
             solve_tridiagonal_rhs(
                 &tri_l,
@@ -541,82 +437,28 @@ fn heston_core_price(
                 &bond_rhs,
                 &scratch_c,
                 &mut scratch_d,
-                &mut bond_result,
+                &mut next_bonds[variance_index],
             )?;
-            next_values[variance_index].copy_from_slice(&spot_result);
-            next_bonds[variance_index].copy_from_slice(&bond_result);
         }
 
-        add_heston_mixed_derivative(&mut next_values, &variance_grid, &spots, config, dt, dx);
-        add_heston_mixed_derivative(&mut next_bonds, &variance_grid, &spots, config, dt, dx);
-
-        for spot_index in 0..m {
-            let column = next_values
-                .iter()
-                .map(|slice| slice[spot_index])
-                .collect::<Vec<_>>();
-            let solved = implicit_rate_slice_solve(
-                &column,
+        for rows in [&mut next_values, &mut next_bonds] {
+            add_heston_mixed_derivative(
+                rows,
+                &variance_grid,
+                &spots,
+                config,
+                dt,
+                dx,
+                (&mut scratch_c, &mut scratch_d),
+            );
+            implicit_slice_solve(
+                rows,
                 &variance_lower,
                 &variance_diagonal,
                 &variance_upper,
                 dt,
-            );
-            for variance_index in 0..states {
-                next_values[variance_index][spot_index] = solved[variance_index];
-            }
-            let bond_column = next_bonds
-                .iter()
-                .map(|slice| slice[spot_index])
-                .collect::<Vec<_>>();
-            let solved_bond = implicit_rate_slice_solve(
-                &bond_column,
-                &variance_lower,
-                &variance_diagonal,
-                &variance_upper,
-                dt,
-            );
-            for variance_index in 0..states {
-                next_bonds[variance_index][spot_index] = solved_bond[variance_index];
-            }
-        }
-
-        let market_time_dividend_amount = market
-            .dividends
-            .iter()
-            .filter(|dividend| {
-                (dividend.date - contract.valuation_date) as f64 / 365.0 == left_time
-            })
-            .map(|dividend| dividend.amount)
-            .sum::<f64>();
-        let mut dividend_amount = market_time_dividend_amount;
-        if let Some(event_date) = date {
-            let has_market_entry = market
-                .dividends
-                .iter()
-                .any(|dividend| dividend.date == event_date);
-            if !has_market_entry {
-                dividend_amount += contract
-                    .events_on(event_date)
-                    .iter()
-                    .filter_map(|event| match event.kind {
-                        EventKind::Dividend => Some(event.cash_amount),
-                        _ => None,
-                    })
-                    .sum::<f64>();
-            }
-        }
-        if left_time > 0.0 && date.is_none() && dividend_amount > 0.0 {
-            for variance_index in 0..states {
-                apply_ex_dividend_jump(
-                    &mut next_values[variance_index],
-                    &mut next_bonds[variance_index],
-                    &mut jump_values,
-                    &mut jump_bonds,
-                    &spots,
-                    dividend_amount,
-                );
-            }
+                &mut transverse,
+            )?;
         }
         apply_two_factor_event_projection(
             contract,
@@ -628,48 +470,18 @@ fn heston_core_price(
             &mut next_values,
             &mut next_bonds,
             date,
-            conversion_date,
-            contract.conversion_is_available(conversion_eligibility_date(contract, left_time)),
+            left_time,
+            (&mut scratch_c, &mut scratch_d),
             base_hazard,
             rf,
             borrow,
             sigma_0,
-            Some(
-                &variance_grid
-                    .iter()
-                    .map(|v| v.max(1e-12).sqrt())
-                    .collect::<Vec<_>>(),
-            ),
-            false,
+            Some(&sigmas),
+            None,
             config.future_trigger_mode,
         )?;
-        if let Some(date) = date.filter(|_| left_time > 0.0)
-            && !contract
-                .events_on(date)
-                .iter()
-                .any(|e| matches!(e.kind, EventKind::Default))
-        {
-            for action in crate::resolve::passive_actions_on(contract, market, date)
-                .iter()
-                .rev()
-            {
-                let cash = contract
-                    .events_on(date)
-                    .iter()
-                    .find(|e| {
-                        e.source_id == action.source_id()
-                            && matches!(e.kind, EventKind::CorporateAction(_))
-                    })
-                    .map_or(0.0, |e| e.cash_amount);
-                for (v, b) in next_values.iter_mut().zip(&mut next_bonds) {
-                    apply_corporate_action_jump(action, cash, &spots, v, b);
-                }
-            }
-        }
-        values = next_values;
-        bond_values = next_bonds;
-        next_values = vec![vec![0.0; m]; states];
-        next_bonds = vec![vec![0.0; m]; states];
+        std::mem::swap(&mut values, &mut next_values);
+        std::mem::swap(&mut bond_values, &mut next_bonds);
     }
 
     let centre = m / 2;
@@ -685,7 +497,7 @@ fn heston_core_price(
     if !total.is_finite() || !floor.is_finite() {
         return Err(CbPricingError::NonFiniteResult);
     }
-    let mut diagnostics = ModelDiagnostics::baseline(contract.state.event_version.clone());
+    let mut diagnostics = ModelDiagnostics::for_contract(contract);
     diagnostics.capability = CapabilityReport {
         status: CapabilityStatus::Approximation,
         mode: "heston-adi".into(),
@@ -710,8 +522,6 @@ fn heston_core_price(
     diagnostics.boundaries.lower_finite = diagnostics.boundaries.lower_value.is_finite();
     diagnostics.boundaries.upper_finite = diagnostics.boundaries.upper_value.is_finite();
     diagnostics.boundaries.policy = "asymptotic".into();
-    diagnostics.action_trace.event_count = contract.event_book.events.len();
-    diagnostics.action_trace.event_state_version = diagnostics.event_state_version.clone();
     let report = AfvPdeResult {
         total_price: total,
         bond_floor: floor,
@@ -738,16 +548,7 @@ pub fn price_heston_stochastic_vol_cb(
     config: &HestonCbConfig,
 ) -> Result<HestonCbResult, CbPricingError> {
     validate_heston_config(config)?;
-    let sigma_0 = market.equity_surface.as_ref().map_or(0.0, |surface| {
-        market.effective_volatility(surface.flat_volatility)
-    });
-    if !sigma_0.is_finite() || sigma_0 < 0.0 {
-        return Err(CbPricingError::Market(
-            crate::errors::CbMarketError::InvalidMarketInput(
-                "effective equity volatility must be finite and non-negative".into(),
-            ),
-        ));
-    }
+    let (_, _, sigma_0) = afv_market_inputs(market, None)?;
     let initial_variance = sigma_0 * sigma_0;
     let flat_config = HestonCbConfig {
         vol_of_vol_xi: 0.0,
@@ -756,6 +557,16 @@ pub fn price_heston_stochastic_vol_cb(
         ..*config
     };
     let baseline = heston_core_price(contract, market, &flat_config)?.0;
+    if contract.closed_lifecycle() {
+        return Ok(HestonCbResult {
+            report: baseline,
+            baseline_flat_vol_clean_price: 0.0,
+            stochastic_vol_adjustment: 0.0,
+            vol_of_vol_vega: 0.0,
+            spot_vol_correlation_vanna: 0.0,
+            variance_grid: Vec::new(),
+        });
+    }
     let (report, variance_grid) = heston_core_price(contract, market, config)?;
 
     let mut xi_up_config = *config;
@@ -799,11 +610,13 @@ pub fn price_heston_stochastic_vol_cb(
     } else {
         0.0
     };
+    let baseline_flat_vol_clean_price = baseline.total_price - contract.accrued_cash();
+    let stochastic_vol_adjustment = report.total_price - baseline.total_price;
     let outputs = [
         report.total_price,
         report.bond_floor,
-        baseline.total_price,
-        report.total_price - baseline.total_price,
+        baseline_flat_vol_clean_price,
+        stochastic_vol_adjustment,
         vol_of_vol_vega,
         spot_vol_correlation_vanna,
     ];
@@ -814,8 +627,8 @@ pub fn price_heston_stochastic_vol_cb(
     }
     Ok(HestonCbResult {
         report,
-        baseline_flat_vol_clean_price: baseline.total_price,
-        stochastic_vol_adjustment: outputs[3],
+        baseline_flat_vol_clean_price,
+        stochastic_vol_adjustment,
         vol_of_vol_vega,
         spot_vol_correlation_vanna,
         variance_grid,

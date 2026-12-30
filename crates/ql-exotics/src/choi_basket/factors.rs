@@ -1,5 +1,5 @@
 use super::{ChoiConfig, ChoiError, MAX_CHOI_DIM};
-use nalgebra::{DMatrix, DVector, SVD, SymmetricEigen};
+use nalgebra::{DMatrix, DVector, SVD};
 use std::collections::BTreeMap;
 
 pub(super) struct Factors {
@@ -20,46 +20,36 @@ fn unit(mut v: DVector<f64>) -> Result<DVector<f64>, ChoiError> {
     Ok(&v / v.norm())
 }
 
-// Golub-Welsch nodes for the standard normal measure. The Christoffel
-// weights avoid losing small tail components of normalized eigenvectors.
+// Use symmetric pairs in the same increasing order as the tensor sweep.
 fn normal_rule(n: usize) -> Result<Vec<(f64, f64)>, ChoiError> {
-    if n == 1 {
-        return Ok(vec![(0.0, 1.0)]);
-    }
     if n > MAX_ORDER {
         return Err(ChoiError::WorkLimit);
     }
-    let mut jacobi = DMatrix::zeros(n, n);
-    for k in 1..n {
-        jacobi[(k, k - 1)] = (k as f64).sqrt();
-        jacobi[(k - 1, k)] = jacobi[(k, k - 1)];
-    }
-    let mut xs = SymmetricEigen::try_new(jacobi, f64::EPSILON, 100 * n)
-        .ok_or(ChoiError::NumericalFailure)?
-        .eigenvalues;
-    xs.as_mut_slice().sort_by(f64::total_cmp);
-    let mut rule = vec![(0.0, 0.0); n];
-    for i in 0..n.div_ceil(2) {
-        let j = n - 1 - i;
-        let x = (xs[j] - xs[i]) * 0.5;
-        let (mut prev, mut curr, mut sum) = (0.0, 1.0, 1.0);
-        for k in 1..n {
-            let next = (x * curr - ((k - 1) as f64).sqrt() * prev) / (k as f64).sqrt();
-            prev = curr;
-            curr = next;
-            sum += curr * curr;
+    let q = ql_math::probabilist_gauss_hermite(n).map_err(|_| ChoiError::NumericalFailure)?;
+    let (xs, ws) = (q.nodes(), q.weights());
+    let mass = ws.iter().sum::<f64>();
+    Ok((0..n)
+        .map(|i| {
+            let j = n - 1 - i;
+            ((xs[i] - xs[j]) * 0.5, (ws[i] + ws[j]) * (0.5 / mass))
+        })
+        .collect())
+}
+
+// For each axis E[exp(bZ-b²/2)] = 1. An n-node normal rule is exact through
+// moment 2n−1, and its even moments thereafter are underestimated. Hence the
+// omitted mass is bounded by the Poisson(b²/2) upper tail, at most (b²/2)^n/n!.
+// Sum over the product rule before deciding whether its mean rounds to one.
+pub(super) fn unit_mean(loadings: &[f64], orders: &[usize]) -> bool {
+    let mut bound = 0.;
+    for (&b, &n) in loadings.iter().zip(orders) {
+        let half_variance = 0.5 * b * b;
+        bound += (1..=n).fold(1., |p, k| p * (half_variance / k as f64));
+        if bound >= f64::EPSILON * 0.25 {
+            return false;
         }
-        if !sum.is_finite() {
-            return Err(ChoiError::NumericalFailure);
-        }
-        rule[i] = (-x, sum.recip());
-        rule[j] = (x, sum.recip());
     }
-    let mass: f64 = rule.iter().map(|&(_, w)| w).sum();
-    for (_, w) in &mut rule {
-        *w /= mass;
-    }
-    Ok(rule)
+    true
 }
 
 // Choi's singular-value order allocation with the same geometric lambda

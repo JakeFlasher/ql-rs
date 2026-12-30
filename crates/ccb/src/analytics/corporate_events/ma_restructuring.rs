@@ -1,7 +1,9 @@
 //! Targeted merger convertibles, earnout clawbacks, major and material asset restructurings, subsidiary spin-offs, and make-whole fundamental-change uplift analytics.
 
-use crate::analytics::common::all_finite;
+use super::{cash_sum, decimal_product};
+use crate::analytics::common::{all_finite, validated_bridge};
 use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use ql_math::scaled_math::mul_ratio;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -27,8 +29,7 @@ impl TargetedMergerCbSpec {
     /// lockup, zero dividend yield and 100/90/20 million yuan committed/expected/
     /// standard-deviation earnings with unit compensation are scenario inputs.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             spot_price: ctx.market.spot,
             benchmark_20d_avg_stock_price: ctx.market.spot,
@@ -73,6 +74,52 @@ pub struct TargetedMergerCbReport {
     pub net_targeted_cb_fair_value_100: f64,
 }
 
+// A capped shortfall is a unit-width call spread. Reflect around 1/2 to
+// preserve a small surviving balance when most bonds are cancelled.
+fn earnout_fractions(
+    commitment: f64,
+    expected: f64,
+    deviation: f64,
+    multiplier: f64,
+) -> (f64, f64) {
+    let mean = mul_ratio(multiplier, commitment - expected, commitment);
+    let volatility = mul_ratio(multiplier, deviation, commitment);
+    let reflected = mean > 0.5;
+    let small = if volatility > 1.0 {
+        // For a narrow spread in standard deviations, integrate the digital
+        // over [0,1] to avoid subtracting two nearly equal option prices.
+        let z = (commitment - expected) / deviation;
+        let rule = ql_math::quadrature::gauss_legendre(24);
+        rule.nodes()
+            .iter()
+            .zip(rule.weights())
+            .map(|(&x, &weight)| {
+                let d = z - (0.5 + 0.5 * x) / volatility;
+                0.5 * weight * ql_math::norm_cdf(if reflected { -d } else { d })
+            })
+            .sum()
+    } else if mean.is_finite() {
+        let f = if reflected {
+            (1.0 - multiplier) + mul_ratio(multiplier, expected, commitment)
+        } else {
+            mean
+        };
+        let call = |strike| ql_vol::bachelier_price(f, strike, volatility, 1.0, 1.0, true);
+        call(0.0) - call(1.0)
+    } else {
+        // An unrepresentably negative standardized mean has no positive tail.
+        0.0
+    };
+    if reflected {
+        (1.0 - small, small)
+    } else {
+        (small, 1.0 - small)
+    }
+}
+
+/// The supplied benchmark is the 20-day pricing alternative. Profit is normal
+/// in this scenario. Cancellation is capped at par in every outcome, while the
+/// profit shortfall is uncapped. Zero compensation disables both exposures.
 pub fn evaluate_targeted_merger_cb_and_earnout_clawback(
     spec: &TargetedMergerCbSpec,
 ) -> Result<TargetedMergerCbReport, crate::errors::CcbError> {
@@ -117,9 +164,10 @@ pub fn evaluate_targeted_merger_cb_and_earnout_clawback(
         ));
     }
 
-    let statutory_80pct_conversion_price_floor = 0.80 * spec.benchmark_20d_avg_stock_price;
+    let statutory_80pct_conversion_price_floor =
+        decimal_product(0.80, spec.benchmark_20d_avg_stock_price);
     let satisfies_statutory_pricing_floor =
-        spec.contracted_conversion_price + 1e-9 >= statutory_80pct_conversion_price_floor;
+        spec.contracted_conversion_price >= statutory_80pct_conversion_price_floor;
     let call_per_share = ql_vol::black_scholes_price(
         spec.spot_price,
         spec.contracted_conversion_price,
@@ -130,9 +178,10 @@ pub fn evaluate_targeted_merger_cb_and_earnout_clawback(
         true,
     );
     let unrestricted_embedded_call_value_100 =
-        (100.0 / spec.contracted_conversion_price) * call_per_share;
-    let put_atm_fraction =
-        2.0 * ql_math::norm_cdf(0.5 * spec.stock_volatility * spec.lockup_years.sqrt()) - 1.0;
+        mul_ratio(100.0, call_per_share, spec.contracted_conversion_price);
+    let put_atm_fraction = ql_math::erf(
+        0.5 * spec.stock_volatility * spec.lockup_years.sqrt() * std::f64::consts::FRAC_1_SQRT_2,
+    );
     let lockup_illiquidity_discount_fraction =
         (0.50 * put_atm_fraction * (spec.lockup_years / spec.maturity_years).sqrt())
             .clamp(0.0, 0.50);
@@ -140,30 +189,26 @@ pub fn evaluate_targeted_merger_cb_and_earnout_clawback(
         unrestricted_embedded_call_value_100 * (1.0 - lockup_illiquidity_discount_fraction);
     let pre_clawback_fair_value_100 = spec.pure_bond_floor_100 + lockup_adjusted_option_value_100;
 
-    let z = (spec.committed_cumulative_net_profit_cny - spec.expected_realized_net_profit_cny)
-        / spec.net_profit_standard_deviation_cny;
-    let normal_cdf = ql_math::norm_cdf(z).clamp(0.0, 1.0);
-    let normal_pdf = (-(0.5 * z * z)).exp() / (2.0 * std::f64::consts::PI).sqrt();
-    let earnout_shortfall_probability = if spec.earnout_compensation_multiplier == 0.0 {
-        0.0
+    let commitment = spec.committed_cumulative_net_profit_cny;
+    let expected = spec.expected_realized_net_profit_cny;
+    let deviation = spec.net_profit_standard_deviation_cny;
+    let multiplier = spec.earnout_compensation_multiplier;
+    let (
+        earnout_shortfall_probability,
+        expected_profit_shortfall_cny,
+        (expected_cb_cancellation_clawback_fraction, surviving_fraction),
+    ) = if multiplier == 0.0 {
+        (0.0, 0.0, (0.0, 1.0))
     } else {
-        normal_cdf
+        (
+            ql_math::norm_cdf((commitment - expected) / deviation),
+            ql_vol::bachelier_price(expected, commitment, deviation, 1.0, 1.0, false),
+            earnout_fractions(commitment, expected, deviation, multiplier),
+        )
     };
-    let expected_profit_shortfall_cny = if spec.earnout_compensation_multiplier == 0.0 {
-        0.0
-    } else {
-        ((spec.committed_cumulative_net_profit_cny - spec.expected_realized_net_profit_cny)
-            * normal_cdf
-            + spec.net_profit_standard_deviation_cny * normal_pdf)
-            .max(0.0)
-    };
-    let expected_cb_cancellation_clawback_fraction = ((expected_profit_shortfall_cny
-        / spec.committed_cumulative_net_profit_cny)
-        * spec.earnout_compensation_multiplier)
-        .clamp(0.0, 1.0);
     let earnout_clawback_haircut_100 =
         pre_clawback_fair_value_100 * expected_cb_cancellation_clawback_fraction;
-    let net_targeted_cb_fair_value_100 = pre_clawback_fair_value_100 - earnout_clawback_haircut_100;
+    let net_targeted_cb_fair_value_100 = pre_clawback_fair_value_100 * surviving_fraction;
 
     let report = TargetedMergerCbReport {
         statutory_80pct_conversion_price_floor,
@@ -631,8 +676,7 @@ impl CbMergerAcqMajorAssetRestructuringPutAndConversionSpec {
         restructuring_review_duration_days: usize,
         annualized_funding_cost_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             pre_restructuring_spot_price: ctx.market.spot,
             initial_conversion_price: ctx
@@ -712,9 +756,13 @@ pub fn evaluate_cb_merger_acq_major_asset_restructuring_put_and_conversion(
     {
         return Err(invalid());
     }
-    let raw_adj_conv_price = (spec.initial_conversion_price
-        + spec.restructuring_share_issuance_price * spec.new_shares_to_existing_equity_ratio)
-        / (1.0 + spec.new_shares_to_existing_equity_ratio);
+    let raw_adj_conv_price = crate::resolve::ex_rights_level(
+        spec.initial_conversion_price,
+        0.0,
+        spec.new_shares_to_existing_equity_ratio,
+        spec.restructuring_share_issuance_price,
+        0.0,
+    );
     let post_restructuring_conversion_price = raw_adj_conv_price
         .min(spec.initial_conversion_price)
         .max(0.01);
@@ -722,14 +770,20 @@ pub fn evaluate_cb_merger_acq_major_asset_restructuring_put_and_conversion(
         spec.initial_conversion_price - post_restructuring_conversion_price;
     let approved_post_deal_stock_price =
         spec.pre_restructuring_spot_price * spec.approved_fundamental_rerating_multiple;
-    let approved_post_deal_conversion_parity =
-        100.0 / post_restructuring_conversion_price * approved_post_deal_stock_price;
+    let approved_post_deal_conversion_parity = mul_ratio(
+        100.0,
+        approved_post_deal_stock_price,
+        post_restructuring_conversion_price,
+    );
     let approved_optimal_cb_exit_value_yuan =
         approved_post_deal_conversion_parity.max(spec.statutory_restructuring_put_price_yuan);
     let terminated_post_deal_stock_price =
         spec.pre_restructuring_spot_price * spec.terminated_fallback_price_multiple;
-    let terminated_post_deal_conversion_parity =
-        100.0 / spec.initial_conversion_price * terminated_post_deal_stock_price;
+    let terminated_post_deal_conversion_parity = mul_ratio(
+        100.0,
+        terminated_post_deal_stock_price,
+        spec.initial_conversion_price,
+    );
     let terminated_cb_value_yuan =
         terminated_post_deal_conversion_parity.max(spec.deal_failure_cb_floor_price_yuan);
     let probability_weighted_expected_cb_value_yuan = spec.csrc_approval_probability
@@ -738,10 +792,11 @@ pub fn evaluate_cb_merger_acq_major_asset_restructuring_put_and_conversion(
     let review_period_funding_carry_cost_yuan = spec.pre_restructuring_cb_dirty_price
         * spec.annualized_funding_cost_rate
         * (spec.restructuring_review_duration_days as f64 / 365.0);
-    let net_restructuring_event_expected_return_pct = (probability_weighted_expected_cb_value_yuan
-        - spec.pre_restructuring_cb_dirty_price
-        - review_period_funding_carry_cost_yuan)
-        / spec.pre_restructuring_cb_dirty_price
+    let net_restructuring_event_expected_return_pct = cash_sum([
+        probability_weighted_expected_cb_value_yuan,
+        -spec.pre_restructuring_cb_dirty_price,
+        -review_period_funding_carry_cost_yuan,
+    ]) / spec.pre_restructuring_cb_dirty_price
         * 100.0;
     let restructuring_put_dominates_in_failure_state =
         spec.statutory_restructuring_put_price_yuan > terminated_cb_value_yuan;
@@ -816,8 +871,7 @@ pub struct CbMaterialAssetRestructuringConsiderationAndMandatoryConversionResetR
 
 impl CbMaterialAssetRestructuringConsiderationAndMandatoryConversionResetSpec {
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let current_cb_price_yuan = bridge.effective_dirty_price_per_100.clamp(70.0, 240.0);
         let pure_bond_floor_yuan = bridge
             .engine_bond_floor_per_100
@@ -1019,8 +1073,7 @@ impl CbMakeWholeFundamentalChangeAcquisitionConversionUpliftSpec {
         deal_completion_probability: f64,
         standalone_cb_fair_value_100: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let remaining_years_to_maturity = bridge.remaining_maturity_years.clamp(0.05, 10.0);
         let spec = Self {
             cb_market_price_100: bridge.effective_dirty_price_per_100,
@@ -1104,29 +1157,28 @@ pub fn evaluate_cb_make_whole_fundamental_change_acquisition_conversion_uplift(
     let base_conversion_ratio_per_100 = 100.0 / spec.base_conversion_price;
     let time_decay_weight =
         (spec.remaining_years_to_maturity / spec.original_maturity_years).clamp(0.0, 1.0);
-    let moneyness_decay_weight = if spec.acquisition_offer_stock_price < spec.base_conversion_price
-        || spec.acquisition_offer_stock_price >= spec.make_whole_cap_stock_price
-    {
+    let offer = spec.acquisition_offer_stock_price;
+    let cap = spec.make_whole_cap_stock_price;
+    let moneyness_decay_weight = if offer < spec.base_conversion_price || offer >= cap {
         0.0
     } else {
-        1.0 - (spec.acquisition_offer_stock_price - spec.base_conversion_price)
-            / (spec.make_whole_cap_stock_price - spec.base_conversion_price)
+        (cap - offer) / (cap - spec.base_conversion_price)
     };
-    let raw_additional =
-        spec.max_make_whole_additional_shares_per_100 * time_decay_weight * moneyness_decay_weight;
-    let cap_ratio = (100.0 * (spec.make_whole_cap_stock_price / spec.base_conversion_price))
-        / spec.acquisition_offer_stock_price;
-    let make_whole_additional_shares_per_100 =
-        raw_additional.min((cap_ratio - base_conversion_ratio_per_100).max(0.0));
+    let raw_additional = mul_ratio(
+        spec.max_make_whole_additional_shares_per_100,
+        spec.remaining_years_to_maturity,
+        spec.original_maturity_years,
+    ) * moneyness_decay_weight;
+    let headroom = mul_ratio(base_conversion_ratio_per_100, (cap - offer).max(0.0), offer);
+    let make_whole_additional_shares_per_100 = raw_additional.min(headroom);
     let effective_adjusted_conversion_ratio_per_100 =
         base_conversion_ratio_per_100 + make_whole_additional_shares_per_100;
     let effective_adjusted_conversion_price = 100.0 / effective_adjusted_conversion_ratio_per_100;
     let unadjusted_acquisition_parity_100 =
         base_conversion_ratio_per_100 * spec.acquisition_offer_stock_price;
+    let make_whole_dollar_uplift_100 = make_whole_additional_shares_per_100 * offer;
     let make_whole_uplifted_parity_100 =
-        effective_adjusted_conversion_ratio_per_100 * spec.acquisition_offer_stock_price;
-    let make_whole_dollar_uplift_100 =
-        make_whole_uplifted_parity_100 - unadjusted_acquisition_parity_100;
+        unadjusted_acquisition_parity_100 + make_whole_dollar_uplift_100;
     let optimal_fundamental_change_exit_value_100 =
         make_whole_uplifted_parity_100.max(spec.fundamental_change_put_price_100);
     let probability_weighted_expected_cb_value_100 = spec.deal_completion_probability

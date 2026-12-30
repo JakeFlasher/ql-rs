@@ -74,6 +74,32 @@ fn delivery_curve_is_not_settlement_history_and_expiry_is_part_of_the_mark() {
     assert!(f.curve_mark(d(21), &curve).is_err());
 }
 #[test]
+fn rejected_custom_curve_mark_restores_the_callers_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    struct BadCurve<'a>(&'a EnergyIndex, TapeVar);
+    impl EnergyForwardCurve<TapeVar> for BadCurve<'_> {
+        fn index(&self) -> &EnergyIndex {
+            self.0
+        }
+        fn forward_price(&self, _: Date) -> Result<TapeVar, EnergyError> {
+            Ok(self.1.exp())
+        }
+    }
+    let contract = contract("CLK", 1_000., EnergyUnit::Barrel);
+    let _guard = TapeScope::guard_with_hessian();
+    let curve = BadCurve(
+        contract.index(),
+        TapeScope::with_active(|t| t.input(1_000.)),
+    );
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        contract.curve_mark(d(18), &curve),
+        Err(EnergyError::InvalidPrice)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
 fn booked_quote_fx_and_reporting_fx_price_different_objects() {
     use ListedEnergyPriceKind::{Settlement, Trade};
     let f = contract("CLK", 1000., EnergyUnit::Barrel);

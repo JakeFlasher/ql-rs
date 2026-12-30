@@ -340,3 +340,102 @@ fn two_rights_risk_differentiates_the_observed_fixing_and_the_continuation() {
         0.02,
     );
 }
+
+#[test]
+fn both_hull_white_entries_restore_the_tape_after_a_late_error() {
+    use ql_ad::{TapeScope, TapeVar};
+    let now = d(2024, 3, 4);
+    let s = d(2024, 3, 20);
+    let p = d(2025, 3, 20);
+    let idx = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let h = IndexFixings::empty(&idx);
+    let dc = Dc::Act365Fixed;
+    let guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(0.03));
+    let f = curve(x);
+    let market = IndexMarket {
+        as_of: now,
+        forward: &f,
+        history: &h,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    let c = TapeVar::from_f64;
+    let opt = DatedHwSwaption::new(
+        swap(&idx, s, p, Period::Months(6), true),
+        vec![HwExerciseRight {
+            notice: s,
+            effective: s,
+        }],
+        c(0.04),
+        c(1.),
+        c(0.),
+    )
+    .unwrap();
+    let m = HullWhite1F {
+        a: c(0.05),
+        sigma: c(0.02),
+    };
+    TapeScope::set_mark();
+    let state = || TapeScope::with_active(|t| (t.len(), t.mark()));
+    let before = state();
+    assert!(matches!(
+        opt.price(&m, &market, &f, &dc, &dc, grid(21).grid),
+        Err(Error::UnresolvedBeforeNotice(..))
+    ));
+    let after = state();
+    let mut budget = grid(21);
+    budget.max_node_pairs = 1;
+    assert_eq!(
+        opt.price_with_fixing_memory(&m, &market, &f, &dc, &dc, budget),
+        Err(Error::WorkLimit)
+    );
+    assert_eq!((after, state()), (before, before));
+    guard.stop().unwrap().clear();
+}
+
+#[test]
+fn a_sub_ulp_deposit_keeps_its_cash_and_delta_in_the_single_reset_law() {
+    use ql_curves::FlatForwardCurve;
+    let now = d(2024, 3, 4);
+    let s = d(2024, 3, 20);
+    let p = d(2024, 9, 20);
+    let idx = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let h = IndexFixings::empty(&idx);
+    let dc = Dc::Act365Fixed;
+    type J = Dual<1>;
+    let c = J::from_value;
+    let discount = FlatForwardCurve::new(now, c(0.));
+    for sign in [1., -1.] {
+        let r = J::new(sign * 1e-18, 0);
+        let f = FlatForwardCurve::new(now, r);
+        let market = IndexMarket {
+            as_of: now,
+            forward: &f,
+            history: &h,
+            policy: Default::default(),
+            curve_clock: &dc,
+        };
+        let opt = DatedHwSwaption::new(
+            swap(&idx, s, p, Period::Months(6), sign > 0.),
+            vec![HwExerciseRight {
+                notice: s,
+                effective: s,
+            }],
+            c(0.),
+            c(1.),
+            c(0.),
+        )
+        .unwrap();
+        let m = HullWhite1F {
+            a: c(0.05),
+            sigma: c(1e-25),
+        };
+        let pv = opt
+            .price_with_fixing_memory(&m, &market, &discount, &dc, &dc, grid(21))
+            .unwrap();
+        let expected = (r * (f64::from(p - s) / 365.)).exp_m1() * (sign * 1e6);
+        near(pv.val / expected.val, 1., 2e-14);
+        near(pv.d[0] / expected.d[0], 1., 2e-14);
+    }
+}

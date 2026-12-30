@@ -1,15 +1,16 @@
 #![feature(portable_simd)]
 
-use ql_ad::{Dual, Dual2, F64x8, Real, SimdTapeScope, TapeScope, TapeVar};
+use ql_ad::{Dual, Dual2, F64x8, Jet1, Real, SimdTapeScope, TapeScope, TapeVar};
 use ql_dml::{
     DeepHedgingError, DeepHedgingMlp, DeepHedgingMlpConfig, DeepHedgingMlpEngine,
-    DeepHedgingOptimizer, FrictionConfig, GbmMarketSpec, HedgingPathBatch, HedgingPayoff,
-    HestonMarketSpec, IftPayoffKind, IftRiskKind, IndifferenceBaselineMode, MlpActivation,
+    DeepHedgingOptimizer, FbsdeBasisKind, FbsdeDriverReal, FbsdeObstacleSpec, FbsdePayoffKind,
+    FrictionConfig, GbmMarketSpec, HedgingPathBatch, HedgingPayoff, HestonMarketSpec,
+    IftPayoffKind, IftRiskKind, IndifferenceBaselineMode, MlpActivation, NonlinearFbsdeIftSpec,
     OceRiskMeasure, ProportionalCostBasis, RoughBergomiMarketSpec, SignatureHedgingBasis,
     SignatureHedgingConfig, SignatureHedgingEngine, SignatureHedgingIftSpec, SignaturePolicyMode,
     bsm_european_price_delta_gamma, compute_leland_benchmark, evaluate_bsm_delta_hedge_benchmark,
     evaluate_hedging_strategy, simulate_gbm_hedging_paths, simulate_heston_hedging_paths,
-    simulate_rough_bergomi_hedging_paths, try_solve_signature_hedging_ift,
+    simulate_rough_bergomi_hedging_paths, try_solve_dbdp_ift, try_solve_signature_hedging_ift,
 };
 
 #[test]
@@ -1868,6 +1869,161 @@ fn smooth_cvar_sharp_tail_ift_parity_dual_dual2_tapevar() {
     );
 }
 
+fn symmetric_one_step_paths() -> HedgingPathBatch {
+    HedgingPathBatch::from_paths(
+        vec![0.0, 1.0],
+        vec![
+            vec![vec![100.0], vec![99.0]],
+            vec![vec![100.0], vec![101.0]],
+        ],
+        0.0,
+    )
+    .unwrap()
+}
+
+#[test]
+fn quadratic_one_step_solution_counts_the_final_accepted_update() {
+    let paths = symmetric_one_step_paths();
+    let mut cfg = SignatureHedgingConfig::default_for_assets(
+        1,
+        OceRiskMeasure::QuadraticMse {
+            variance_weight: 1.0,
+        },
+    );
+    cfg.baseline_mode = IndifferenceBaselineMode::ZeroHedge;
+    cfg.ridge_lambda = 1.0;
+    cfg.max_newton_iters = 1;
+    // Equal probabilities give J(δ) = 1 + (1 - δ)² / 2 + δ² / 2.
+    let fit = SignatureHedgingEngine::fit_with_payoffs(&paths, &[0.0, 2.0], &cfg).unwrap();
+    assert!(fit.train_converged);
+    assert!((2.0 * fit.weights[0] - 1.0).abs() <= f64::EPSILON);
+    assert_eq!(fit.train_iterations, 1);
+    let flat = SignatureHedgingEngine::fit_with_payoffs(&paths, &[0.0, 0.0], &cfg).unwrap();
+    assert_eq!(flat.train_iterations, 0);
+}
+
+#[test]
+fn smooth_cvar_fit_handles_a_payoff_spread_larger_than_max_cash() {
+    let paths =
+        HedgingPathBatch::from_paths(vec![0.0, 1.0], vec![vec![vec![100.0], vec![100.0]]; 2], 0.0)
+            .unwrap();
+    // Losses are ±10η. At α=0.4, u=exp(w/η) solves 1.2u² + b u − 0.8 = 0.
+    let b = 0.4 * 10_f64.cosh();
+    let shift = (1.6 / (b + (b * b + 3.84).sqrt())).ln();
+    let risk = shift + ((10.0 - shift).exp().ln_1p() + (-10.0 - shift).exp().ln_1p()) / 1.2;
+    for eta in [1.0, 1e307] {
+        let mut cfg = SignatureHedgingConfig::default_for_assets(
+            1,
+            OceRiskMeasure::SmoothCvar {
+                alpha: 0.4,
+                smoothing_eta: eta,
+            },
+        );
+        cfg.baseline_mode = IndifferenceBaselineMode::ZeroHedge;
+        cfg.ridge_lambda = 1.0;
+        let payoffs = [-10.0 * eta, 10.0 * eta];
+        for threshold in [1024, 0] {
+            cfg.lbfgs_dim_threshold = threshold;
+            let fit = SignatureHedgingEngine::fit_with_payoffs(&paths, &payoffs, &cfg).unwrap();
+            let report = fit.evaluate(&paths, &payoffs).unwrap();
+            assert!(fit.train_converged);
+            assert_eq!(fit.weights, [0.0]);
+            assert!((fit.oce_shift_w / eta - shift).abs() <= 16.0 * f64::EPSILON * shift.abs());
+            assert!((report.hedged_risk / eta - risk).abs() <= 16.0 * f64::EPSILON * risk);
+        }
+    }
+}
+
+#[test]
+fn wide_polynomial_basis_satisfies_smooth_cvar_stationarity() {
+    let paths = symmetric_one_step_paths();
+    let eta = 0.01;
+    let mut cfg = SignatureHedgingConfig::default_for_assets(
+        1,
+        OceRiskMeasure::SmoothCvar {
+            alpha: 0.5,
+            smoothing_eta: eta,
+        },
+    );
+    cfg.ridge_lambda = 1.0;
+    cfg.policy_mode = SignaturePolicyMode::SharedWeights;
+    cfg.basis = SignatureHedgingBasis::MarkovianSpotPoly { degree: 1024 };
+    let fit = SignatureHedgingEngine::fit_with_payoffs(&paths, &[0.0, 2.0], &cfg).unwrap();
+    // At t=0 only the intercept is active. The two losses δ and 2−δ are symmetric
+    // about w*=1. The derivative of the ridge-regularized risk is δ + tanh((δ−1)/2η).
+    let delta = fit.weights[0];
+    assert!(fit.train_converged);
+    assert!((delta + ((delta - 1.0) / (2.0 * eta)).tanh()).abs() <= cfg.grad_tol);
+    assert!((fit.oce_shift_w - 1.0).abs() <= cfg.grad_tol);
+    assert!(fit.weights[1..].iter().all(|&w| w == 0.0));
+    assert!(fit.zero_liability_weights.iter().all(|&w| w == 0.0));
+    assert_eq!(fit.zero_liability_w, 0.0);
+    cfg.basis = SignatureHedgingBasis::MarkovianSpotPoly { degree: usize::MAX };
+    assert!(matches!(
+        SignatureHedgingEngine::fit_with_payoffs(&paths, &[0.0, 2.0], &cfg),
+        Err(DeepHedgingError::SignatureError(_))
+    ));
+}
+
+#[test]
+fn dense_and_matrix_free_solvers_reject_overflowing_gradient_coordinates() {
+    // At zero hedge the last coordinate is (S²/2 − S²) / 2. Rounding the
+    // path derivatives separately gives inf − inf, which cannot certify a zero norm.
+    let s = 2_f64.powi(600);
+    let mut batch = HedgingPathBatch::from_paths(
+        vec![0.0, 1.0, 2.0],
+        vec![
+            vec![vec![s], vec![s], vec![s * 0.5]],
+            vec![vec![s], vec![s], vec![s * 1.5]],
+        ],
+        0.0,
+    )
+    .unwrap();
+    batch.variances = Some(vec![
+        vec![vec![1.0], vec![s], vec![1.0]],
+        vec![vec![1.0], vec![s * 2.0], vec![1.0]],
+    ]);
+    let mut cfg = SignatureHedgingConfig::default_for_assets(
+        1,
+        OceRiskMeasure::QuadraticMse {
+            variance_weight: 1.0,
+        },
+    );
+    cfg.include_variance_channel = true;
+    cfg.truncation_level = 1;
+    cfg.baseline_mode = IndifferenceBaselineMode::ZeroHedge;
+    for threshold in [1024, 0] {
+        cfg.lbfgs_dim_threshold = threshold;
+        assert!(matches!(
+            SignatureHedgingEngine::fit_with_payoffs(&batch, &[0.0, 0.0], &cfg),
+            Err(DeepHedgingError::NonFinite(_))
+        ));
+    }
+}
+
+#[test]
+fn quadratic_impact_psd_is_independent_of_cash_scale() {
+    let validate = |impact: Vec<Vec<f64>>| {
+        let n = impact.len();
+        let mut friction = FrictionConfig::frictionless(n);
+        friction.quadratic_impact = impact;
+        friction.validate(n)
+    };
+    for impact in [
+        vec![vec![-1e-20]],
+        vec![vec![0.0, 1e-12], vec![1e-12, 0.0]],
+        vec![vec![1e-250, 2e-250], vec![2e-250, 1e-250]],
+        vec![vec![1e-250, 1e-12], vec![-1e-12, 1e-250]],
+    ] {
+        assert!(matches!(
+            validate(impact),
+            Err(DeepHedgingError::InvalidInput(_))
+        ));
+    }
+    validate(vec![vec![f64::MAX]]).unwrap();
+    validate(vec![vec![1e-250, 1.0], vec![1.0, 1e250]]).unwrap();
+}
+
 #[test]
 fn correlation_psd_zero_pivot_and_input_validation_regressions() {
     // 1. Indefinite correlation matrix with a zero intermediate Cholesky pivot must be rejected.
@@ -1903,6 +2059,36 @@ fn correlation_psd_zero_pivot_and_input_validation_regressions() {
         simulate_gbm_hedging_paths(&indef_spec_2, 16, true, 2),
         Err(DeepHedgingError::InvalidInput(_))
     ));
+
+    // det(C) = (1 − r²)(1 − t²) − (s − rt)². A tiny pivot can support nonzero s − rt.
+    for (r, t, s, valid) in [
+        (1.0, 0.0, 1e-12, false),
+        (1_f64.next_down(), 0.0, 1e-8, true),
+        (1_f64.next_down(), 0.0, 2e-8, false),
+        (-1_f64.next_down(), -0.2, 0.2000000146000966, true),
+        (1_f64.next_down(), 0.9999999999, 0.9999999999 + 1e-12, false),
+    ] {
+        let mut spec = base_3d.clone();
+        spec.correlation = Some(vec![vec![1.0, r, t], vec![r, 1.0, s], vec![t, s, 1.0]]);
+        assert_eq!(
+            simulate_gbm_hedging_paths(&spec, 16, true, 1).is_ok(),
+            valid
+        );
+        // Adding an independent fourth asset must leave these bounds unchanged.
+        spec.spots.push(100.0);
+        spec.vols.push(0.2);
+        spec.drifts.push(0.0);
+        spec.dividend_yields.push(0.0);
+        let corr = spec.correlation.as_mut().unwrap();
+        for row in &mut *corr {
+            row.push(0.0);
+        }
+        corr.push(vec![0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(
+            simulate_gbm_hedging_paths(&spec, 16, true, 1).is_ok(),
+            valid
+        );
+    }
 
     // Valid rank-1 and rank-2 PSD correlation matrices must still succeed cleanly.
     let mut rank1_spec = base_3d.clone();
@@ -5230,6 +5416,114 @@ fn smooth_cvar_3d_20step_prop_only_sharp_friction_and_cvar_convergence() {
 }
 
 #[test]
+fn smooth_cvar_repeated_paths_satisfy_the_ridge_stationarity_equations() {
+    // Repeated paths can stall SVD or leave a large Newton residual.
+    for (distinct, amplitude) in [(7, 2e-6), (13, 2e-3), (2, 2e-3)] {
+        let paths = (0..97)
+            .map(|p| {
+                let mut spot = 100.0;
+                let mut path = vec![vec![spot]];
+                for t in 0..100 {
+                    spot += amplitude * ((t * 79 + (p % distinct) * 107 + 29) as f64).cos();
+                    path.push(vec![spot]);
+                }
+                path
+            })
+            .collect();
+        let times = (0..=100).map(|t| t as f64 / 100.0).collect();
+        let batch = HedgingPathBatch::from_paths(times, paths, 0.0).unwrap();
+        let (alpha, eta) = (0.6, 1e-7);
+        let mut cfg = SignatureHedgingConfig::default_for_assets(
+            1,
+            OceRiskMeasure::SmoothCvar {
+                alpha,
+                smoothing_eta: eta,
+            },
+        );
+        cfg.basis = SignatureHedgingBasis::MarkovianSpotPoly { degree: 1 };
+        cfg.baseline_mode = IndifferenceBaselineMode::ZeroHedge;
+        cfg.ridge_lambda = 1e-3;
+        let model = SignatureHedgingEngine::fit_with_payoffs(&batch, &[0.0; 97], &cfg).unwrap();
+        assert!(model.train_converged);
+        assert_eq!(model.weights.len(), 199);
+        let report = model.evaluate(&batch, &[0.0; 97]).unwrap();
+        let mut grad: Vec<_> = model.weights.iter().map(|w| cfg.ridge_lambda * w).collect();
+        let mut mass = 0.0;
+        for (path, &pnl) in batch.spots.iter().zip(&report.unfunded_pnl) {
+            let w = 1.0 / (97.0 * (1.0 - alpha) * (1.0 + ((pnl + model.oce_shift_w) / eta).exp()));
+            mass += w;
+            grad[0] -= w * (path[1][0] - path[0][0]);
+            for (pair, g) in path[1..].windows(2).zip(grad[1..].as_chunks_mut::<2>().0) {
+                let gain = w * (pair[1][0] - pair[0][0]);
+                g[0] -= gain;
+                g[1] -= gain * ((pair[0][0] - 100.0) / 100.0);
+            }
+        }
+        assert!((mass - 1.0).abs() <= cfg.grad_tol);
+        assert!(grad.iter().all(|g| g.abs() <= cfg.grad_tol));
+    }
+}
+
+#[test]
+fn smooth_cvar_partial_woodbury_panels_match_dense_with_cross_impact() {
+    let market = GbmMarketSpec {
+        spots: vec![100.0, 1.0],
+        vols: vec![0.2, 0.4],
+        drifts: vec![0.02, 0.02],
+        dividend_yields: vec![0.0, 0.0],
+        correlation: Some(vec![vec![1.0, -0.3], vec![-0.3, 1.0]]),
+        risk_free_rate: 0.02,
+        maturity: 0.5,
+        n_steps: 4,
+    };
+    // A broad smoothing window keeps 35 active paths, leaving both panels incomplete.
+    let batch = simulate_gbm_hedging_paths(&market, 35, false, 17).unwrap();
+    let payoff = HedgingPayoff::BasketCall {
+        strike: 100.0,
+        weights: vec![0.6, 40.0],
+    };
+    let (alpha, eta) = (0.83, 2.0);
+    let risk = OceRiskMeasure::SmoothCvar {
+        alpha,
+        smoothing_eta: eta,
+    };
+    for mode in [
+        SignaturePolicyMode::TimeIndexed,
+        SignaturePolicyMode::SharedWeights,
+    ] {
+        let mut cfg = SignatureHedgingConfig::default_for_assets(2, risk);
+        cfg.policy_mode = mode;
+        cfg.baseline_mode = IndifferenceBaselineMode::ZeroHedge;
+        cfg.ridge_lambda = 1e-3;
+        cfg.friction = FrictionConfig {
+            quadratic_impact: vec![vec![0.08, -0.002], vec![-0.002, 0.0002]],
+            smoothing_eps: 1e-3,
+            ..FrictionConfig::proportional(vec![0.005, 0.005], ProportionalCostBasis::Notional)
+        };
+        let dense = SignatureHedgingEngine::fit_payoff(&batch, &payoff, &cfg).unwrap();
+        cfg.lbfgs_dim_threshold = 0;
+        let (mf, report) =
+            SignatureHedgingEngine::fit_and_evaluate(&batch, &batch, &payoff, &cfg).unwrap();
+        assert!(dense.train_converged && mf.train_converged);
+        assert_eq!(dense.weights.len(), mf.weights.len());
+        for (&a, &b) in dense.weights.iter().zip(&mf.weights) {
+            assert!(
+                (a - b).abs() <= 1e-6 * (1.0 + a.abs()),
+                "{mode:?} {a} vs {b}"
+            );
+        }
+        // The OCE shift solves the empirical soft exceedance equation.
+        let tail = report
+            .unfunded_pnl
+            .iter()
+            .map(|&pnl| 1.0 / (1.0 + ((mf.oce_shift_w + pnl) / eta).exp()))
+            .sum::<f64>()
+            / report.unfunded_pnl.len() as f64;
+        assert!((tail - (1.0 - alpha)).abs() < 1e-10);
+    }
+}
+
+#[test]
 fn smooth_cvar_3d_8step_level3_default_ridge_woodbury_precond_convergence() {
     let gbm3_8 = GbmMarketSpec {
         spots: vec![100.0, 100.0, 100.0],
@@ -5281,4 +5575,1239 @@ fn smooth_cvar_3d_8step_level3_default_ridge_woodbury_precond_convergence() {
             model.train_kkt_grad_inf_norm
         );
     }
+}
+
+#[test]
+fn mlp_tail_hedges_and_simd_adjoints_match_the_one_step_gain() {
+    // Both paths gain one per share. With zero liability the loss is −delta.
+    let paths =
+        HedgingPathBatch::from_paths(vec![0., 1.], vec![vec![vec![1.], vec![2.]]; 2], 0.).unwrap();
+    let mut cfg = DeepHedgingMlpConfig::default_for_assets(
+        1,
+        OceRiskMeasure::QuadraticMse {
+            variance_weight: 1.,
+        },
+        FrictionConfig::frictionless(1),
+    );
+    cfg.weight_decay = 0.;
+    cfg.hidden_dims = vec![1];
+    cfg.residual_trade_mode = false;
+    let mut model = DeepHedgingMlp::new_initialized(
+        1,
+        &[1],
+        vec![1.],
+        vec![1.],
+        MlpActivation::Silu,
+        false,
+        None,
+        7,
+    )
+    .unwrap();
+    let check = |actual: f64, expected: f64| {
+        assert!(
+            (actual / expected - 1.).abs() < 2e-13,
+            "{actual} vs {expected}"
+        );
+    };
+    cfg.activation = MlpActivation::Silu;
+    for (bias, weight) in [(-40., 1e15), (-37., 1e15), (1e308, 1e-308), (1e-200, 1e200)] {
+        model.params = vec![0., 0., 0., 0., bias, weight, 0.];
+        let s = 1. / (1. + (-bias).exp());
+        let hedge = bias * weight * s;
+        check(model.forward_step(0., &[1.], &[0.]).unwrap()[0], hedge);
+        let (loss, g) = DeepHedgingMlpEngine::evaluate_objective_and_gradient_simd8(
+            &model,
+            &paths,
+            &[0., 0.],
+            &cfg,
+        )
+        .unwrap();
+        check(loss, -hedge);
+        check(g[4], -weight * s * (1. + bias * (1. - s)));
+        check(g[5], -bias * s);
+    }
+
+    cfg.activation = MlpActivation::Tanh;
+    model.activation = cfg.activation;
+    for (anchor, loading) in [(1e-320, 1e-3), (1. - 0.5 * f64::EPSILON, 1e15)] {
+        model.spot_anchor[0] = anchor;
+        model.params = vec![0., loading, 0., 0., 0., 1., 0.];
+        let log_return = -anchor.ln();
+        let hedge = (loading * log_return).tanh();
+        check(model.forward_step(0., &[1.], &[0.]).unwrap()[0], hedge);
+        let (loss, g) = DeepHedgingMlpEngine::evaluate_objective_and_gradient_simd8(
+            &model,
+            &paths,
+            &[0., 0.],
+            &cfg,
+        )
+        .unwrap();
+        check(loss, -hedge);
+        check(g[1], -log_return * (1. - hedge * hedge));
+    }
+}
+
+#[test]
+fn mlp_rejects_malformed_layers_and_invalid_paths_in_scalar_and_simd() {
+    let model = DeepHedgingMlp::new_initialized(
+        1,
+        &[2],
+        vec![1.],
+        vec![1.],
+        MlpActivation::Tanh,
+        false,
+        None,
+        7,
+    )
+    .unwrap();
+    let path = vec![vec![1.]; 3];
+    let times = [0., 0.5, 1.];
+    let _guard = SimdTapeScope::guard();
+    let params = model
+        .params
+        .iter()
+        .map(|&v| SimdTapeScope::input_splat(v))
+        .collect::<Vec<_>>();
+    let ds = vec![vec![0.]; 2];
+    let begin = SimdTapeScope::with_active(|t| t.len());
+    for corrupt in [
+        DeepHedgingMlp {
+            layer_dims: vec![],
+            ..model.clone()
+        },
+        DeepHedgingMlp {
+            layer_dims: vec![4, usize::MAX, 1],
+            ..model.clone()
+        },
+        DeepHedgingMlp {
+            params: vec![],
+            ..model.clone()
+        },
+        DeepHedgingMlp {
+            reference_strikes: vec![],
+            ..model.clone()
+        },
+        DeepHedgingMlp {
+            position_limits: Some(vec![f64::NAN]),
+            ..model.clone()
+        },
+    ] {
+        assert!(corrupt.forward_step(0., &[1.], &[0.]).is_err());
+        assert!(
+            corrupt
+                .try_forward_simd8_chunk(
+                    &params,
+                    &times,
+                    &[1.; 3],
+                    &[&path; 8],
+                    &[&ds; 8],
+                    [0.; 8],
+                    &FrictionConfig::frictionless(1)
+                )
+                .is_err()
+        );
+        assert_eq!(begin, SimdTapeScope::with_active(|t| t.len()));
+    }
+    assert!(
+        DeepHedgingMlp::new_initialized(
+            1,
+            &[usize::MAX],
+            vec![1.],
+            vec![1.],
+            MlpActivation::Tanh,
+            false,
+            None,
+            7
+        )
+        .is_err()
+    );
+    assert!(model.predict_path_hedges(&[0., 0., 1.], &path).is_err());
+    assert!(
+        model
+            .predict_path_hedges(&[0., 1., f64::NAN], &path)
+            .is_err()
+    );
+    for terminal in [vec![], vec![0.], vec![f64::NAN]] {
+        let mut invalid_path = path.clone();
+        invalid_path[2] = terminal;
+        assert!(model.predict_path_hedges(&times, &invalid_path).is_err());
+        assert!(
+            model
+                .try_forward_simd8_chunk(
+                    &params,
+                    &times,
+                    &[1.; 3],
+                    &[&invalid_path; 8],
+                    &[&ds; 8],
+                    [0.; 8],
+                    &FrictionConfig::frictionless(1),
+                )
+                .is_err()
+        );
+        assert_eq!(begin, SimdTapeScope::with_active(|t| t.len()));
+    }
+    let short = model
+        .predict_path_hedges(&[0., 5e-16, 1e-15], &path)
+        .unwrap();
+    assert_eq!(model.predict_path_hedges(&times, &path).unwrap(), short);
+}
+
+fn single_step_ift_spec<T: Real>(g: T) -> SignatureHedgingIftSpec<T> {
+    SignatureHedgingIftSpec {
+        spot: T::from_f64(100.),
+        vol: T::from_f64(0.2),
+        rate: T::zero(),
+        dividend: T::zero(),
+        maturity: T::from_f64(0.5),
+        strike: T::from_f64(100.),
+        proportional_cost: T::zero(),
+        quadratic_impact: T::zero(),
+        risk_aversion: g,
+        payoff_kind: IftPayoffKind::EuropeanCall,
+        risk_kind: IftRiskKind::Entropic,
+        cost_basis: ProportionalCostBasis::Notional,
+        terminal_liquidation: false,
+        smoothing_eps: 1e-3,
+        payoff_smoothing_eps: 0.,
+        basis: SignatureHedgingBasis::TruncatedSignature,
+        truncation_level: 1,
+        policy_mode: SignaturePolicyMode::TimeIndexed,
+        recurrent_inertia: 0.,
+        baseline_mode: IndifferenceBaselineMode::ZeroHedge,
+        ridge_lambda: 1.,
+        grad_tol: 1e-10,
+        max_newton_iters: 80,
+        svd_rel_tol: 1e-10,
+        n_steps: 1,
+        n_paths: 64,
+        antithetic: true,
+        seed: 42,
+    }
+}
+
+#[test]
+fn quadratic_ift_respects_constant_cash_payoffs() {
+    for spot in [1e100, 1e200, 1e308] {
+        let mut spec = single_step_ift_spec(Dual2::<1>::from_f64(1.0));
+        spec.spot = Dual2::variable(spot, 0);
+        spec.vol = Dual2::zero();
+        spec.strike = Dual2::zero();
+        spec.risk_kind = IftRiskKind::QuadraticMse;
+        spec.n_paths = 7;
+        let r = try_solve_signature_hedging_ift(&spec).unwrap();
+        assert_eq!(r.hedged_risk.val, spot);
+        assert_eq!(r.hedged_risk.d1, [1.0]);
+        assert_eq!(r.hedged_risk.d2, [[0.0]]);
+    }
+}
+
+#[test]
+fn entropic_ift_recovers_the_zero_risk_aversion_limit_and_two_derivatives() {
+    // At zero risk aversion and unit ridge, the hedge is the mean spot increment.
+    let gbm = GbmMarketSpec::single_asset(100., 0.2, 0., 0., 0.5, 1);
+    let batch = simulate_gbm_hedging_paths(&gbm, 64, true, 42).unwrap();
+    let ds: Vec<_> = batch.spots.iter().map(|p| p[1][0] - p[0][0]).collect();
+    let hedge = ds.iter().sum::<f64>() / 64.;
+    let losses: Vec<_> = ds.iter().map(|&x| x.max(0.) - hedge * x).collect();
+    let mean = losses.iter().sum::<f64>() / 64.;
+    let moment = |i, j| {
+        ds.iter()
+            .zip(&losses)
+            .map(|(x, l)| (x - hedge).powi(i) * (l - mean).powi(j))
+            .sum::<f64>()
+            / 64.
+    };
+    let hedge_d1 = moment(1, 1);
+    let hedge_d2 = moment(1, 2) - 2. * hedge_d1 * moment(2, 0);
+    let expected = [
+        mean,
+        moment(0, 2) / 2. - hedge * hedge_d1,
+        moment(0, 3) / 3. - 2. * hedge_d1.powi(2) - hedge * hedge_d2,
+    ];
+    let dual =
+        try_solve_signature_hedging_ift(&single_step_ift_spec(Dual2::<1>::variable(1e-20, 0)))
+            .unwrap()
+            .hedged_risk;
+    let _guard = TapeScope::guard_with_hessian();
+    let g = TapeScope::with_active(|t| t.input(1e-180));
+    let rev = try_solve_signature_hedging_ift(&single_step_ift_spec(g))
+        .unwrap()
+        .hedged_risk;
+    let (price, grad, hess) = TapeScope::with_active(|t| t.value_grad_and_hessian(&rev, &[g]));
+    for actual in [
+        [dual.val, dual.d1[0], dual.d2[0][0]],
+        [price, grad[0], hess[0][0]],
+    ] {
+        for (a, e) in actual.into_iter().zip(expected) {
+            assert!((a - e).abs() <= 1e-11 * (1. + e.abs()), "{a} vs {e}");
+        }
+    }
+}
+
+#[test]
+fn hedging_report_rescales_extreme_cash_units_and_checks_final_values() {
+    let batch = HedgingPathBatch::from_paths(vec![0., 1.], vec![vec![vec![1.]; 2]; 2], 0.).unwrap();
+    let fric = FrictionConfig::frictionless(1);
+    let evaluate = |pay: [f64; 2], risk, baseline| {
+        evaluate_hedging_strategy(
+            &batch,
+            &pay,
+            &vec![vec![vec![0.]]; 2],
+            &fric,
+            risk,
+            baseline,
+        )
+    };
+    for unit in [1e-200, 1., 1e200] {
+        let risk = OceRiskMeasure::QuadraticMse {
+            variance_weight: 1. / unit,
+        };
+        let r = evaluate([-unit, unit], risk, 0.).unwrap();
+        assert_eq!(r.mean_payoff, 0.);
+        assert!((r.hedged_risk / unit - 0.5).abs() < 1e-14);
+        assert!((r.hedging_error_std / unit - 1.).abs() < 1e-14);
+        assert!((r.hedging_error_rmse / unit - 1.25_f64.sqrt()).abs() < 1e-14);
+    }
+    let entropic = |g| OceRiskMeasure::Entropic { risk_aversion: g };
+    let tiny = evaluate([-1., 1.], entropic(1e-200), 0.).unwrap();
+    assert_eq!(tiny.hedged_risk, 5e-201); // log(cosh(g))/g
+    let cvar = OceRiskMeasure::SmoothCvar {
+        alpha: 0.95,
+        smoothing_eta: 1e307,
+    };
+    let r = evaluate([0.; 2], cvar, 0.).unwrap();
+    assert!((r.oce_shift_w / 1e307 - 19_f64.ln()).abs() < 1e-14);
+    assert!((r.hedged_risk / cvar.zero_wealth_risk() - 1.).abs() < 1e-14);
+    for risk in [
+        entropic(2.),
+        OceRiskMeasure::QuadraticMse {
+            variance_weight: 1.,
+        },
+    ] {
+        let r = evaluate([1e308; 2], risk, 0.).unwrap();
+        assert_eq!(
+            (r.hedged_risk, r.mean_payoff, r.hedging_error_std),
+            (1e308, 1e308, 0.)
+        );
+        assert!(matches!(
+            evaluate([1e308; 2], risk, -1e308),
+            Err(DeepHedgingError::NonFinite(_))
+        ));
+    }
+}
+
+#[test]
+fn hedging_variance_is_invariant_to_a_large_cash_offset() {
+    let batch = HedgingPathBatch::from_paths(vec![0., 1.], vec![vec![vec![1.]; 2]; 7], 0.).unwrap();
+    let x = 1e100_f64;
+    for y in [x, x.next_up()] {
+        let mut pay = [x; 7];
+        pay[0] = y;
+        let r = evaluate_hedging_strategy(
+            &batch,
+            &pay,
+            &vec![vec![vec![0.]]; 7],
+            &FrictionConfig::frictionless(1),
+            OceRiskMeasure::QuadraticMse {
+                variance_weight: 1.,
+            },
+            0.,
+        )
+        .unwrap();
+        let sd = (y - x) * 6_f64.sqrt() / 7.;
+        let risk = x + (y - x) / 7. + 0.5 * sd * sd;
+        assert!((r.hedged_risk / risk - 1.).abs() < 1e-14);
+        assert!((r.hedging_error_std - sd).abs() <= 1e-14 * sd);
+    }
+}
+
+#[test]
+fn hedging_report_preserves_tail_mass_and_position_means_near_max_cash() {
+    let batch =
+        HedgingPathBatch::from_paths(vec![0., 1.], vec![vec![vec![1.]; 2]; 40], 0.).unwrap();
+    let mut pay = [-1e308; 40];
+    pay[..2].fill(1e308);
+    let r = evaluate_hedging_strategy(
+        &batch,
+        &pay,
+        &vec![vec![vec![1e308]]; 40],
+        &FrictionConfig::frictionless(1),
+        OceRiskMeasure::Entropic { risk_aversion: 2. },
+        1e308,
+    )
+    .unwrap();
+    assert_eq!(r.var_95, -1e308);
+    assert!((r.cvar_95 / 1e308 - 1.).abs() < 1e-14);
+    assert!((r.hedging_error_std / 1e308 - 0.19_f64.sqrt()).abs() < 1e-14);
+    for mean in [
+        r.initial_hedge[0],
+        r.mean_abs_position[0],
+        r.mean_turnover_shares,
+        r.mean_turnover_notional,
+    ] {
+        assert!((mean / 1e308 - 1.).abs() < 1e-14);
+    }
+    let mut hedges = vec![vec![vec![0.]]; 40];
+    hedges[..20].fill(vec![vec![1e308]]);
+    let mut friction = FrictionConfig::frictionless(1);
+    friction.terminal_liquidation = true;
+    let r = evaluate_hedging_strategy(
+        &batch,
+        &[0.; 40],
+        &hedges,
+        &friction,
+        OceRiskMeasure::Entropic { risk_aversion: 1. },
+        0.,
+    )
+    .unwrap();
+    assert!((r.mean_turnover_notional / 1e308 - 1.).abs() < 1e-14);
+    assert_eq!(r.mean_turnover_notional, r.mean_turnover_shares);
+}
+
+#[test]
+fn finite_smoothed_hedge_payoffs_survive_large_cash_units() {
+    let path = vec![vec![1e308]; 3];
+    for payoff in [
+        HedgingPayoff::EuropeanCall {
+            strike: 1.,
+            asset_index: 0,
+        },
+        HedgingPayoff::AsianCall {
+            strike: 1.,
+            asset_index: 0,
+            include_initial: false,
+        },
+        HedgingPayoff::AsianCall {
+            strike: 1.,
+            asset_index: 0,
+            include_initial: true,
+        },
+    ] {
+        assert_eq!(payoff.evaluate_path(&path, 1.).unwrap(), 1e308);
+    }
+}
+
+#[test]
+fn bsm_and_leland_delegate_to_ql_vol_and_guard_zero_strike_put() {
+    for &(s, k, r, q, v, t, is_call) in &[
+        (100.0, 100.0, 0.0, 0.0, 0.2, 1e-16, true),
+        (100.0, 100.0, 0.0, 0.0, 1e-16, 1.0, true),
+        (100.0, 10.0, 0.0, 0.0, 0.25, 1.0, false),
+        (1e300, 1e300, 0.0, 0.0, 1e-15, 1.0, false),
+    ] {
+        let (price, delta, gamma) =
+            bsm_european_price_delta_gamma(s, k, r, q, v, t, is_call).unwrap();
+        let sp = Dual2::<1>::variable(s, 0);
+        let [kd, vd, td, rd, qd] = [k, v, t, r, q].map(Dual2::from_value);
+        let ref_p = ql_vol::black_scholes_price(sp, kd, vd, td, rd, qd, is_call);
+        assert!(
+            (price - ref_p.val).abs() <= 1e-12 * ref_p.val.abs().max(1e-300),
+            "price mismatch for ({s:e}, {k:e}, {v:e}, {t:e}): {price:e} vs {:e}",
+            ref_p.val
+        );
+        assert!(
+            (delta - ref_p.d1[0]).abs() <= 1e-12 * ref_p.d1[0].abs().max(1e-300),
+            "delta mismatch for ({s:e}, {k:e}, {v:e}, {t:e}): {delta:e} vs {:e}",
+            ref_p.d1[0]
+        );
+        assert!(
+            (gamma - ref_p.d2[0][0]).abs() <= 1e-12 * ref_p.d2[0][0].abs().max(1e-300),
+            "gamma mismatch for ({s:e}, {k:e}, {v:e}, {t:e}): {gamma:e} vs {:e}",
+            ref_p.d2[0][0]
+        );
+    }
+
+    assert!(matches!(
+        bsm_european_price_delta_gamma(100.0, 100.0, -800.0, -800.0, 0.2, 1.0, true),
+        Err(DeepHedgingError::NonFinite(_))
+    ));
+    // Zero-strike put with overflowing carry must short-circuit cleanly without (+inf) * 0 = NaN.
+    assert_eq!(
+        bsm_european_price_delta_gamma(100.0, 0.0, 0.0, -800.0, 0.2, 1.0, false).unwrap(),
+        (0.0, 0.0, 0.0)
+    );
+    assert!(matches!(
+        bsm_european_price_delta_gamma(100.0, 0.0, 0.0, -800.0, 0.2, 1.0, true),
+        Err(DeepHedgingError::NonFinite(_))
+    ));
+    let (price, delta, gamma) =
+        bsm_european_price_delta_gamma(1e300, 0., 0., 800., 0.2, 1., true).unwrap();
+    let expected = 1e300 * (-400f64).exp() * (-400f64).exp();
+    assert!((price / expected - 1.).abs() < 1e-14);
+    assert_eq!((delta, gamma), (0., 0.));
+
+    // Whalley-Wilmott cube overflow and underflow both stay finite via Wide cube-root scaling.
+    let rep_hi =
+        compute_leland_benchmark(100.0, 100.0, 0.0, 0.0, 0.2, 1.0, 10, true, 100.0, 1e-308)
+            .unwrap();
+    let expected_hi =
+        (1.5_f64 * 100.0 * 100.0 * rep_hi.bsm_gamma * rep_hi.bsm_gamma).cbrt() * (1e308_f64).cbrt();
+    assert!(
+        (rep_hi.whalley_wilmott_band_half_width / expected_hi - 1.0).abs() < 1e-13,
+        "{:e} vs {:e}",
+        rep_hi.whalley_wilmott_band_half_width,
+        expected_hi
+    );
+
+    let rep_lo =
+        compute_leland_benchmark(100.0, 10.0, 0.0, 0.0, 0.25, 1.0, 10, false, 1e-100, 1e200)
+            .unwrap();
+    let expected_lo = (1.5_f64 * 100.0 * (rep_lo.bsm_gamma * 1e21).powi(2)).cbrt() * 1e-114;
+    assert!(
+        (rep_lo.whalley_wilmott_band_half_width / expected_lo - 1.0).abs() < 1e-13,
+        "{:e} vs {:e}",
+        rep_lo.whalley_wilmott_band_half_width,
+        expected_lo
+    );
+
+    // Both zero and nonzero subnormal steps lose precision before the square root.
+    for (steps, root_dt) in [
+        (1_000_000_000_000_000_000, 2e-163),
+        (10_000_000_000_000_000, 2e-162),
+    ] {
+        let rep =
+            compute_leland_benchmark(100., 100., 0., 0., 0.2, 4e-308, steps, true, 2e-165, 1.)
+                .unwrap();
+        let expected = (8. / std::f64::consts::PI).sqrt() * 2e-165 / (0.2 * root_dt);
+        assert!((rep.leland_number / expected - 1.).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn signature_layout_time_scaling_and_stale_config_validation() {
+    let risk = OceRiskMeasure::QuadraticMse {
+        variance_weight: 1.0,
+    };
+    let batch = HedgingPathBatch::from_paths(
+        vec![0.0, 0.5, 1.0],
+        vec![
+            vec![vec![100.0], vec![100.0], vec![105.0]],
+            vec![vec![100.0], vec![100.0], vec![95.0]],
+        ],
+        0.0,
+    )
+    .unwrap();
+    let mut cfg = SignatureHedgingConfig::default_for_assets(1, risk);
+    cfg.policy_mode = SignaturePolicyMode::SharedWeights;
+    cfg.basis = SignatureHedgingBasis::MarkovianSpotPoly { degree: 1 };
+    cfg.ridge_lambda = 1.0;
+    cfg.baseline_mode = IndifferenceBaselineMode::ZeroHedge;
+
+    let mut model = SignatureHedgingEngine::fit_with_payoffs(&batch, &[5.0, 0.0], &cfg).unwrap();
+    model.weights = vec![0.0, 1.0, 0.0];
+    let p_unit = model
+        .predict_path_hedges(&batch.times, &batch.spots[0], None)
+        .unwrap();
+    let p_tiny = model
+        .predict_path_hedges(&[0.0, 5e-16, 1e-15], &batch.spots[0], None)
+        .unwrap();
+    assert_eq!(p_unit, p_tiny);
+    assert_eq!(p_tiny, vec![vec![0.0], vec![0.5]]);
+
+    // Mutating policy_mode / basis / truncation_level / recurrent_inertia must return InvalidInput, never panic OOB.
+    let mut stale_mode = model.clone();
+    stale_mode.config.policy_mode = SignaturePolicyMode::TimeIndexed;
+    stale_mode.weights.resize(4, 0.0);
+    assert!(matches!(
+        stale_mode.predict_path_hedges(&batch.times, &batch.spots[0], None),
+        Err(DeepHedgingError::InvalidInput(_))
+    ));
+
+    let mut stale_basis = model.clone();
+    stale_basis.config.basis = SignatureHedgingBasis::TruncatedSignature;
+    assert!(matches!(
+        stale_basis.predict_path_hedges(&batch.times, &batch.spots[0], None),
+        Err(DeepHedgingError::InvalidInput(_))
+    ));
+
+    let mut stale_lvl = model.clone();
+    stale_lvl.config.truncation_level = 99;
+    assert!(matches!(
+        stale_lvl.predict_path_hedges(&batch.times, &batch.spots[0], None),
+        Err(DeepHedgingError::InvalidInput(_))
+    ));
+
+    for inertia in [0.25, f64::NAN] {
+        let mut bad_inertia = model.clone();
+        bad_inertia.config.recurrent_inertia = inertia;
+        assert!(matches!(
+            bad_inertia.predict_path_hedges(&batch.times, &batch.spots[0], None),
+            Err(DeepHedgingError::InvalidInput(_))
+        ));
+    }
+    // Shared weights apply to other grids, but the fitted step count is immutable.
+    let predict_short = |m: &ql_dml::SignatureHedgingModel| {
+        m.predict_path_hedges(&[0., 1.], &batch.spots[0][..2], None)
+    };
+    predict_short(&model).unwrap();
+    let mut stale = model.clone();
+    stale.n_steps = 1;
+    assert!(matches!(
+        predict_short(&stale),
+        Err(DeepHedgingError::InvalidInput(_))
+    ));
+    stale = model.clone();
+    stale.config.include_variance_channel = true;
+    assert!(matches!(
+        predict_short(&stale),
+        Err(DeepHedgingError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        stale.config.validate(1),
+        Err(DeepHedgingError::InvalidInput(_))
+    ));
+
+    // Requesting variance channels without variances in training paths must return InvalidInput.
+    let mut var_cfg = SignatureHedgingConfig::default_for_assets(1, risk);
+    var_cfg.include_variance_channel = true;
+    assert!(matches!(
+        SignatureHedgingEngine::fit_with_payoffs(&batch, &[5.0, 0.0], &var_cfg),
+        Err(DeepHedgingError::InvalidInput(_))
+    ));
+
+    // Overflowing time span must be rejected cleanly.
+    assert!(matches!(
+        HedgingPathBatch::from_paths(
+            vec![-1e308, 1e308],
+            vec![vec![vec![1.0], vec![1.0]]; 2],
+            0.0,
+        ),
+        Err(DeepHedgingError::NonFinite(_))
+    ));
+}
+
+#[test]
+fn quadratic_impact_basket_discounting_holding_gain_and_cvar_cancellation() {
+    let risk = OceRiskMeasure::Entropic { risk_aversion: 0.1 };
+    let fric = FrictionConfig::frictionless(1);
+
+    // 1. Signed BasketCall cancellation.
+    let basket = HedgingPayoff::BasketCall {
+        strike: 1.0,
+        weights: vec![1.0, 1.0, -1.0],
+    };
+    assert_eq!(
+        basket.evaluate_path(&[vec![1e18, 4.0, 1e18]], 0.0).unwrap(),
+        3.0
+    );
+
+    // 2. Small-carry discounting cancellation.
+    let batch_carry =
+        HedgingPathBatch::from_paths(vec![0.0, 0.5, 1.0], vec![vec![vec![1e18]; 3]; 2], 1e-17)
+            .unwrap();
+    let rep_carry = evaluate_hedging_strategy(
+        &batch_carry,
+        &[0.0, 0.0],
+        &vec![vec![vec![1.0]; 2]; 2],
+        &fric,
+        risk,
+        0.0,
+    )
+    .unwrap();
+    let expected_carry = 1e18 * (-1e-17_f64).exp_m1();
+    assert!(
+        (rep_carry.mean_trading_gains - expected_carry).abs() <= 1e-13 * expected_carry.abs(),
+        "{} vs {expected_carry}",
+        rep_carry.mean_trading_gains
+    );
+
+    // 3. Multi-step holding gain cancellation.
+    let batch_hold = HedgingPathBatch::from_paths(
+        vec![0.0, 1.0, 2.0],
+        vec![vec![vec![10.0], vec![1e18], vec![20.0]]; 2],
+        0.0,
+    )
+    .unwrap();
+    let rep_hold = evaluate_hedging_strategy(
+        &batch_hold,
+        &[0.0; 2],
+        &vec![vec![vec![1.0]; 2]; 2],
+        &fric,
+        risk,
+        0.0,
+    )
+    .unwrap();
+    assert_eq!(rep_hold.mean_trading_gains, 10.0);
+
+    // 4. Round-trip hedged P&L cancellation (gain == payoff == 1e18, prop cost ~ 0.5).
+    let batch_rt =
+        HedgingPathBatch::from_paths(vec![0.0, 1.0], vec![vec![vec![1e18], vec![2e18]]; 2], 0.0)
+            .unwrap();
+    let prop = FrictionConfig::proportional(vec![0.25], ProportionalCostBasis::PerShare);
+    let rep_rt = evaluate_hedging_strategy(
+        &batch_rt,
+        &[1e18; 2],
+        &vec![vec![vec![1.0]]; 2],
+        &prop,
+        risk,
+        0.0,
+    )
+    .unwrap();
+    assert!(
+        (rep_rt.indifference_price - rep_rt.mean_total_transaction_cost).abs() <= 1e-14,
+        "{} vs {}",
+        rep_rt.indifference_price,
+        rep_rt.mean_total_transaction_cost
+    );
+
+    // 5. Quadratic impact near-null spread across report, convex solver, and SIMD8 MLP tape.
+    let mut quad_fric = FrictionConfig::frictionless(2);
+    quad_fric.quadratic_impact = vec![vec![1.0, -1.0], vec![-1.0, 1.0]];
+    let batch2 =
+        HedgingPathBatch::from_paths(vec![0.0, 1.0], vec![vec![vec![1.0, 1.0]; 2]; 2], 0.0)
+            .unwrap();
+    for a in [1e8, 1e9, 1e12, 1e14, 1e15, 3.456e15] {
+        let rep = evaluate_hedging_strategy(
+            &batch2,
+            &[0.0, 0.0],
+            &vec![vec![vec![a, a + 1.0]]; 2],
+            &quad_fric,
+            risk,
+            0.0,
+        )
+        .unwrap();
+        assert!(
+            (rep.mean_quadratic_cost - 0.5).abs() < 1e-14,
+            "a={a:e}: got {}",
+            rep.mean_quadratic_cost
+        );
+    }
+
+    let mut mlp = DeepHedgingMlp::new_initialized(
+        2,
+        &[1],
+        vec![1.0, 1.0],
+        vec![1.0, 1.0],
+        MlpActivation::Tanh,
+        false,
+        None,
+        7,
+    )
+    .unwrap();
+    // Layer dims [7, 1, 2] => 12 params; zero weights and output biases [1e14, 1e14 + 1].
+    mlp.params.fill(0.0);
+    let p_len = mlp.params.len();
+    mlp.params[p_len - 2] = 1e14;
+    mlp.params[p_len - 1] = 1e14 + 1.0;
+    let mut mlp_cfg = DeepHedgingMlpConfig::default_for_assets(
+        2,
+        OceRiskMeasure::QuadraticMse {
+            variance_weight: 1.0,
+        },
+        quad_fric,
+    );
+    mlp_cfg.hidden_dims = vec![1];
+    mlp_cfg.residual_trade_mode = false;
+    mlp_cfg.weight_decay = 0.0;
+    let (mlp_obj, mlp_grad) = DeepHedgingMlpEngine::evaluate_objective_and_gradient_simd8(
+        &mlp,
+        &batch2,
+        &[0.0, 0.0],
+        &mlp_cfg,
+    )
+    .unwrap();
+    assert!((mlp_obj - 0.5).abs() < 1e-14, "mlp_obj={mlp_obj}");
+    assert!(
+        (mlp_grad[p_len - 2] - (-1.0)).abs() < 1e-14 && (mlp_grad[p_len - 1] - 1.0).abs() < 1e-14,
+        "mlp_grad={:?}",
+        &mlp_grad[p_len - 2..]
+    );
+
+    // 6. Empirical CVaR95 tail cancellation.
+    for (n, v) in [(20usize, 1e18_f64), (100, 1e20), (200, 1e20)] {
+        let s =
+            HedgingPathBatch::from_paths(vec![0.0, 1.0], vec![vec![vec![1.0], vec![1.0]]; n], 0.0)
+                .unwrap();
+        let mut pay = vec![-v; n];
+        pay[..n / 20].fill(1.0);
+        let rep = evaluate_hedging_strategy(&s, &pay, &vec![vec![vec![0.0]]; n], &fric, risk, 0.0)
+            .unwrap();
+        let m = n as f64;
+        let q = 1.0 - 0.95;
+        let expected = (m / 20.0 - v * m.mul_add(q, -m / 20.0)) / (m * q);
+        assert!(
+            (rep.cvar_95 - expected).abs() <= 1e-13 * expected.abs(),
+            "n={n}: got {:.17e} vs expected {:.17e}",
+            rep.cvar_95,
+            expected
+        );
+    }
+}
+
+#[test]
+fn smooth_cvar_centered_large_eta_scalar_and_ift_accuracy() {
+    let batch =
+        HedgingPathBatch::from_paths(vec![0.0, 1.0], vec![vec![vec![1.0], vec![1.0]]; 2], 0.0)
+            .unwrap();
+    let fric = FrictionConfig::frictionless(1);
+    let zeros = vec![vec![vec![0.0]]; 2];
+
+    for alpha in [0.5, 0.95, 0.999] {
+        for eta in [0.1, 1e3, 1e5, 1e10, 1e20, 1e250] {
+            let cv = OceRiskMeasure::SmoothCvar {
+                alpha,
+                smoothing_eta: eta,
+            };
+            // Constant cash payoff [4, 4] must yield indifference_price == 4.0 at all eta.
+            let r_const = evaluate_hedging_strategy(
+                &batch,
+                &[4.0, 4.0],
+                &zeros,
+                &fric,
+                cv,
+                cv.zero_wealth_risk(),
+            )
+            .unwrap();
+            assert!(
+                (r_const.indifference_price - 4.0).abs() <= 1e-14,
+                "alpha={alpha} eta={eta:e}: got {:.17e}",
+                r_const.indifference_price
+            );
+
+            // Zero-mean [-1, 1]: asymptotic excess risk is alpha / (2 * eta).
+            let r_sym = evaluate_hedging_strategy(
+                &batch,
+                &[-1.0, 1.0],
+                &zeros,
+                &fric,
+                cv,
+                cv.zero_wealth_risk(),
+            )
+            .unwrap();
+            if eta >= 1e10 {
+                let asymp = alpha / (2.0 * eta);
+                assert!(
+                    (r_sym.indifference_price / asymp - 1.0).abs() < 1e-13,
+                    "alpha={alpha} eta={eta:e}: got {:.17e} vs {asymp:.17e}",
+                    r_sym.indifference_price
+                );
+            } else {
+                assert!(r_sym.indifference_price > 0.0 && r_sym.indifference_price < 1.0);
+            }
+
+            // Shifted [1, 7]: mean 4.0 + variance 9.0 * alpha / (2 * eta).
+            let r_shift = evaluate_hedging_strategy(
+                &batch,
+                &[1.0, 7.0],
+                &zeros,
+                &fric,
+                cv,
+                cv.zero_wealth_risk(),
+            )
+            .unwrap();
+            if eta == 1e10 {
+                let expected = 4.0 + 9.0 * alpha / (2.0 * eta);
+                assert!(
+                    (r_shift.indifference_price - expected).abs() <= 1e-14 * expected,
+                    "alpha={alpha} eta={eta:e}: got {:.17e} vs {expected:.17e}",
+                    r_shift.indifference_price
+                );
+                assert!(
+                    ((r_shift.indifference_price - 4.0) / (9.0 * alpha / (2.0 * eta)) - 1.0).abs()
+                        < 1e-5
+                );
+            } else if eta >= 1e20 {
+                assert_eq!(r_shift.indifference_price, 4.0);
+            }
+        }
+    }
+
+    // Reparameterized SmoothCvar IFT across large eta for constant cash and non-constant payoffs.
+    for alpha in [0.5, 0.95] {
+        for eta in [0.1, 1e10, 1e16, 1e20, 1e250] {
+            let mut spec = single_step_ift_spec(Dual2::<1>::from_value(1.0));
+            spec.vol = Dual2::zero();
+            spec.ridge_lambda = 1e-10;
+            spec.svd_rel_tol = 1e-18;
+            spec.spot = Dual2::variable(4.0, 0);
+            spec.strike = Dual2::zero();
+            spec.risk_kind = IftRiskKind::SmoothCvar {
+                alpha,
+                smoothing_eta: eta,
+            };
+            let rep = try_solve_signature_hedging_ift(&spec).unwrap();
+            assert!(
+                (rep.indifference_price.val - 4.0).abs() <= 1e-14
+                    && (rep.indifference_price.d1[0] - 1.0).abs() <= 1e-14
+                    && rep.indifference_price.d2[0][0].abs() <= 1e-14,
+                "alpha={alpha} eta={eta:e}: got {:?}",
+                rep.indifference_price
+            );
+        }
+    }
+
+    // Non-constant payoff SmoothCvar IFT at large eta: Dual2 vs TapeVar2 vs central FD.
+    for baseline_mode in [
+        IndifferenceBaselineMode::ZeroHedge,
+        IndifferenceBaselineMode::OptimalTrading,
+    ] {
+        for eta in [1e10, 1e20] {
+            let build_spec = |spot: Dual2<1>| {
+                let mut spec = single_step_ift_spec(Dual2::<1>::from_value(1.0));
+                spec.spot = spot;
+                spec.payoff_smoothing_eps = 0.25;
+                spec.baseline_mode = baseline_mode;
+                spec.risk_kind = IftRiskKind::SmoothCvar {
+                    alpha: 0.95,
+                    smoothing_eta: eta,
+                };
+                spec
+            };
+            let rd2 =
+                try_solve_signature_hedging_ift(&build_spec(Dual2::variable(100.0, 0))).unwrap();
+            let h = 1e-2;
+            let p0 = try_solve_signature_hedging_ift(&build_spec(Dual2::from_value(100.0)))
+                .unwrap()
+                .indifference_price
+                .val;
+            let pp = try_solve_signature_hedging_ift(&build_spec(Dual2::from_value(100.0 + h)))
+                .unwrap()
+                .indifference_price
+                .val;
+            let pm = try_solve_signature_hedging_ift(&build_spec(Dual2::from_value(100.0 - h)))
+                .unwrap()
+                .indifference_price
+                .val;
+            let fd1 = (pp - pm) / (2.0 * h);
+            let fd2 = (pp - 2.0 * p0 + pm) / (h * h);
+            assert!(
+                (rd2.indifference_price.d1[0] - fd1).abs() <= 1e-5 * (1.0 + fd1.abs()),
+                "{baseline_mode:?} eta={eta:e} d1: {} vs {fd1}",
+                rd2.indifference_price.d1[0]
+            );
+            assert!(
+                (rd2.indifference_price.d2[0][0] - fd2).abs() <= 1e-3 * (1.0 + fd2.abs()),
+                "{baseline_mode:?} eta={eta:e} d2: {} vs {fd2}",
+                rd2.indifference_price.d2[0][0]
+            );
+
+            let _guard = TapeScope::guard_with_hessian();
+            let s_var = TapeScope::with_active(|t| t.input(100.0));
+            let mut spec_tv = single_step_ift_spec(TapeVar::from_f64(1.0));
+            spec_tv.spot = s_var;
+            spec_tv.payoff_smoothing_eps = 0.25;
+            spec_tv.baseline_mode = baseline_mode;
+            spec_tv.risk_kind = IftRiskKind::SmoothCvar {
+                alpha: 0.95,
+                smoothing_eta: eta,
+            };
+            let rep_tv = try_solve_signature_hedging_ift(&spec_tv).unwrap();
+            let (tv_val, tv_g, tv_h) = TapeScope::with_active(|t| {
+                t.value_grad_and_hessian(&rep_tv.indifference_price, &[s_var])
+            });
+            assert!((tv_val - rd2.indifference_price.val).abs() <= 1e-12 * (1.0 + tv_val.abs()));
+            assert!(
+                (tv_g[0] - rd2.indifference_price.d1[0]).abs() <= 1e-10 * (1.0 + tv_g[0].abs())
+            );
+            assert!(
+                (tv_h[0][0] - rd2.indifference_price.d2[0][0]).abs()
+                    <= 1e-9 * (1.0 + tv_h[0][0].abs())
+            );
+        }
+    }
+}
+
+#[test]
+fn fourth_order_fixed_pass_ift_signature_and_dbdp() {
+    type D = Dual2<1>;
+    type J = Jet1<Jet1<D>>;
+
+    // 1. Signature hedging IFT 3rd and 4th derivatives vs exact rational formula.
+    let g = 0.01;
+    let jj = J::variable(Jet1::<D>::variable(D::variable(g, 0)));
+    let mut spec = single_step_ift_spec(jj);
+    spec.risk_kind = IftRiskKind::QuadraticMse;
+    let rep = try_solve_signature_hedging_ift(&spec).unwrap();
+    let batch = simulate_gbm_hedging_paths(
+        &GbmMarketSpec::single_asset(100.0, 0.2, 0.0, 0.0, 0.5, 1),
+        64,
+        true,
+        42,
+    )
+    .unwrap();
+    let ds: Vec<f64> = batch.spots.iter().map(|p| p[1][0] - p[0][0]).collect();
+    let mean = ds.iter().sum::<f64>() / 64.0;
+    let var = ds.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / 64.0;
+    let cov = ds.iter().map(|&x| (x - mean) * x.max(0.0)).sum::<f64>() / 64.0;
+    let exact = (jj * cov + mean) / (jj * var + 1.0);
+    assert!(
+        (rep.initial_hedge.dv.dv.d1[0] - exact.dv.dv.d1[0]).abs()
+            <= 1e-11 * exact.dv.dv.d1[0].abs(),
+        "3rd deriv mismatch: {} vs {}",
+        rep.initial_hedge.dv.dv.d1[0],
+        exact.dv.dv.d1[0]
+    );
+    assert!(
+        (rep.initial_hedge.dv.dv.d2[0][0] - exact.dv.dv.d2[0][0]).abs()
+            <= 1e-11 * exact.dv.dv.d2[0][0].abs(),
+        "4th deriv mismatch: {} vs {}",
+        rep.initial_hedge.dv.dv.d2[0][0],
+        exact.dv.dv.d2[0][0]
+    );
+
+    // 2. DBDP stepwise IFT 3rd and 4th derivatives wrt borrowing rate vs central FD of Dual2.
+    fn make_dbdp<T: Real>(r_b: T) -> NonlinearFbsdeIftSpec<T> {
+        NonlinearFbsdeIftSpec {
+            spots: vec![T::from_f64(100.0)],
+            drifts: vec![T::from_f64(0.02)],
+            dividends: vec![T::zero()],
+            vols: vec![T::from_f64(0.20)],
+            corr: vec![vec![T::one()]],
+            maturity: T::from_f64(0.5),
+            driver: FbsdeDriverReal::Bergman {
+                lending_rate: T::from_f64(0.02),
+                borrowing_rate: r_b,
+                ref_rate: T::from_f64(0.02),
+                smoothing_eps: 0.25,
+            },
+            terminal_payoff: FbsdePayoffKind::EuropeanCall {
+                strike: 100.0,
+                asset_index: 0,
+            },
+            obstacle: FbsdeObstacleSpec::Unreflected,
+            basis: FbsdeBasisKind::HermitePolynomial { degree: 1 },
+            n_steps: 2,
+            n_paths: 32,
+            ridge_lambda: 1e-3,
+            newton_tol: 1e-12,
+            max_newton_iters: 30,
+            svd_rel_tol: 1e-12,
+            payoff_smoothing_eps: 0.5,
+            obstacle_smoothing_eps: 0.0,
+            antithetic: true,
+            seed: 42,
+        }
+    }
+    let rb0 = 0.065;
+    let rb_j = J::variable(Jet1::<D>::variable(D::variable(rb0, 0)));
+    let dbdp_j = try_solve_dbdp_ift(&make_dbdp(rb_j)).unwrap();
+    let h = 1e-3;
+    let d2_0 = try_solve_dbdp_ift(&make_dbdp(D::variable(rb0, 0)))
+        .unwrap()
+        .y0
+        .d2[0][0];
+    let d2_p = try_solve_dbdp_ift(&make_dbdp(D::variable(rb0 + h, 0)))
+        .unwrap()
+        .y0
+        .d2[0][0];
+    let d2_m = try_solve_dbdp_ift(&make_dbdp(D::variable(rb0 - h, 0)))
+        .unwrap()
+        .y0
+        .d2[0][0];
+    let fd3 = (d2_p - d2_m) / (2.0 * h);
+    let fd4 = (d2_p - 2.0 * d2_0 + d2_m) / (h * h);
+    let jet3 = dbdp_j.y0.dv.dv.d1[0];
+    let jet4 = dbdp_j.y0.dv.dv.d2[0][0];
+    assert!(
+        (jet3 - fd3).abs() <= 1e-4 * (1.0 + fd3.abs()),
+        "DBDP 3rd deriv mismatch: {jet3:e} vs {fd3:e}"
+    );
+    assert!(
+        (jet4 - fd4).abs() <= 1e-2 * (1.0 + fd4.abs()),
+        "DBDP 4th deriv mismatch: {jet4:e} vs {fd4:e}"
+    );
+}
+
+#[test]
+fn smooth_cvar_tracks_the_active_tail_across_remote_cash_outliers() {
+    let batch =
+        HedgingPathBatch::from_paths(vec![0.0, 1.0], vec![vec![vec![1.0], vec![2.0]]; 4], 0.0)
+            .unwrap();
+    let friction = FrictionConfig::frictionless(1);
+    let risk = OceRiskMeasure::SmoothCvar {
+        alpha: 0.625,
+        smoothing_eta: 0.1,
+    };
+    // At w=2 the opposing logits cancel, leaving 1 + 1/2 exceedances.
+    let risk_at_two =
+        2.0 + (1.0 + 0.1 * (std::f64::consts::LN_2 + 2.0 * (-10_f64).exp().ln_1p())) / 1.5;
+    let hedges = vec![vec![vec![0.0]]; 4];
+    for remote in [-1e20, -1e300, -1e8] {
+        let losses = [remote, 1.0, 2.0, 3.0];
+        let report = evaluate_hedging_strategy(
+            &batch,
+            &losses,
+            &hedges,
+            &friction,
+            risk,
+            risk.zero_wealth_risk(),
+        )
+        .unwrap();
+        assert!((report.oce_shift_w - 2.0).abs() < 1e-13, "{report:?}");
+        assert!((report.hedged_risk - risk_at_two).abs() < 1e-13);
+        assert!(
+            (report.indifference_price - (risk_at_two - risk.zero_wealth_risk())).abs() < 1e-13
+        );
+        // The stock earns one per share on every path. Cash invariance
+        // makes the regularized objective rho(L) - delta + delta^2/2.
+        let mut cfg = SignatureHedgingConfig::default_for_assets(1, risk);
+        cfg.baseline_mode = IndifferenceBaselineMode::ZeroHedge;
+        cfg.ridge_lambda = 1.;
+        for threshold in [0, 1024] {
+            cfg.lbfgs_dim_threshold = threshold;
+            let fit = SignatureHedgingEngine::fit_with_payoffs(&batch, &losses, &cfg).unwrap();
+            assert!(fit.train_converged && fit.train_kkt_grad_inf_norm < 1e-10);
+            assert!((fit.weights[0] - 1.).abs() < 1e-10);
+            assert!((fit.oce_shift_w - 1.).abs() < 1e-10);
+        }
+    }
+    let median = OceRiskMeasure::SmoothCvar {
+        alpha: 0.5,
+        smoothing_eta: 1.0,
+    };
+    // The top atom contributes one, the other three must each contribute 1/3.
+    let report =
+        evaluate_hedging_strategy(&batch, &[0., 0., 0., 1e20], &hedges, &friction, median, 0.)
+            .unwrap();
+    assert!(
+        (report.oce_shift_w - std::f64::consts::LN_2).abs() < 1e-13,
+        "{report:?}"
+    );
+    // At an integer tail count, three identical low atoms balance the
+    // high atom when 3*exp(-w) = exp(w-2000), to binary64 precision.
+    for (alpha, losses, sign) in [
+        (0.75, [0., 0., 0., 2000.], 1.),
+        (0.25, [0., 2000., 2000., 2000.], -1.),
+    ] {
+        let risk = OceRiskMeasure::SmoothCvar {
+            alpha,
+            smoothing_eta: 1.,
+        };
+        let r = evaluate_hedging_strategy(&batch, &losses, &hedges, &friction, risk, 0.).unwrap();
+        let expected = 1000. + sign * 0.5 * 3_f64.ln();
+        assert!((r.oce_shift_w - expected).abs() < 2e-13);
+    }
+}
+
+#[test]
+fn mlp_smooth_cvar_fixed_shift_retains_the_tail_value_and_gradient() {
+    let batch =
+        HedgingPathBatch::from_paths(vec![0.0, 1.0], vec![vec![vec![1.0], vec![2.0]]; 4], 0.0)
+            .unwrap();
+    let risk = OceRiskMeasure::SmoothCvar {
+        alpha: 0.625,
+        smoothing_eta: 0.1,
+    };
+    let mut cfg =
+        DeepHedgingMlpConfig::default_for_assets(1, risk, FrictionConfig::frictionless(1));
+    cfg.weight_decay = 0.;
+    let mut model = DeepHedgingMlp::new_initialized(
+        1,
+        &[1],
+        vec![1.],
+        vec![1.],
+        MlpActivation::Tanh,
+        false,
+        None,
+        7,
+    )
+    .unwrap();
+    model.params.fill(0.);
+    model.oce_shift_w = 2.;
+    let (obj, g) = DeepHedgingMlpEngine::evaluate_objective_and_gradient_simd8(
+        &model,
+        &batch,
+        &[-1e20, 1., 2., 3.],
+        &cfg,
+    )
+    .unwrap();
+    let expected =
+        2.0 + (1.0 + 0.1 * (std::f64::consts::LN_2 + 2.0 * (-10_f64).exp().ln_1p())) / 1.5;
+    assert!(
+        (obj - expected).abs() < 1e-13,
+        "obj={obj}, expected={expected}"
+    );
+    assert!((g[model.param_count() - 1] + 1.).abs() < 1e-13);
+    assert!(g[model.param_count()].abs() < 1e-13);
+    // At a supplied shift exactly equal to every loss, all logits are zero.
+    // The total weight is 0.5/(1-alpha), even if w+eta rounds back to w.
+    model.oce_shift_w = 1e20;
+    let (_, g) = DeepHedgingMlpEngine::evaluate_objective_and_gradient_simd8(
+        &model, &batch, &[1e20; 4], &cfg,
+    )
+    .unwrap();
+    assert!((g[model.param_count() - 1] + 4. / 3.).abs() < 1e-13);
+    assert!((g[model.param_count()] + 1. / 3.).abs() < 1e-13);
+}
+
+#[test]
+fn mlp_rejects_nonfinite_smooth_cvar_shifts() {
+    let batch =
+        HedgingPathBatch::from_paths(vec![0.0, 1.0], vec![vec![vec![1.0]; 2]; 2], 0.0).unwrap();
+    let risk = OceRiskMeasure::SmoothCvar {
+        alpha: 0.625,
+        smoothing_eta: 0.1,
+    };
+    let cfg = DeepHedgingMlpConfig::default_for_assets(1, risk, FrictionConfig::frictionless(1));
+    let mut model = DeepHedgingMlp::new_initialized(
+        1,
+        &[1],
+        vec![1.],
+        vec![1.],
+        MlpActivation::Tanh,
+        false,
+        None,
+        7,
+    )
+    .unwrap();
+    for shift in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        model.oce_shift_w = shift;
+        assert!(matches!(
+            DeepHedgingMlpEngine::evaluate_objective_and_gradient_simd8(
+                &model, &batch, &[0.; 2], &cfg
+            ),
+            Err(DeepHedgingError::NonFinite(_))
+        ));
+    }
+    // Finite inputs can still produce an unrepresentable initial shift.
+    let mut cfg = cfg;
+    cfg.risk_measure = OceRiskMeasure::SmoothCvar {
+        alpha: 0.01,
+        smoothing_eta: 1e308,
+    };
+    assert!(cfg.risk_measure.zero_wealth_risk().is_finite());
+    assert!(matches!(
+        DeepHedgingMlpEngine::train_with_payoffs(&batch, &[0.; 2], &cfg),
+        Err(DeepHedgingError::NonFinite(_))
+    ));
+}
+
+#[test]
+fn embedded_bsm_benchmark_uses_the_same_large_eta_trading_baseline() {
+    let batch =
+        HedgingPathBatch::from_paths(vec![0.0, 1.0], vec![vec![vec![100.0], vec![101.0]]; 2], 0.0)
+            .unwrap();
+    let risk = OceRiskMeasure::SmoothCvar {
+        alpha: 0.95,
+        smoothing_eta: 1e20,
+    };
+    let mut cfg =
+        DeepHedgingMlpConfig::default_for_assets(1, risk, FrictionConfig::frictionless(1));
+    cfg.baseline_mode = IndifferenceBaselineMode::OptimalTrading;
+    cfg.hidden_dims = vec![1];
+    cfg.optimizer = DeepHedgingOptimizer::Adam {
+        learning_rate: 0.05,
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1e-8,
+        epochs: 2,
+        grad_clip: 10.,
+    };
+    let pay = HedgingPayoff::EuropeanCall {
+        strike: 100.,
+        asset_index: 0,
+    };
+    let report = DeepHedgingMlpEngine::train_and_evaluate_with_bsm_benchmark(
+        &batch, &batch, &pay, 0.2, &cfg,
+    )
+    .unwrap();
+    let model = report.evaluation;
+    let bench = report.bsm_delta_benchmark.unwrap();
+    // Both P&Ls are deterministic, so the common baseline drops out.
+    let gap = model.indifference_price - bench.indifference_price;
+    let expected = bench.unfunded_pnl[0] - model.unfunded_pnl[0];
+    assert!(
+        (gap - expected).abs() < 1e-13,
+        "got {gap}, expected {expected}"
+    );
 }

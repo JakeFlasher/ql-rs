@@ -4,8 +4,20 @@ use ql_ad::Dual;
 use ql_inflation::{
     CpiInterpolation::{Flat, Linear},
     CpiObservation, DatedCpiError as E, MonthlyCpiHistory as History, MonthlyCpiIndex as Index,
-    cpi_month_offset,
+    QuarterlyCpiObservation, cpi_month_offset,
 };
+
+#[test]
+fn observation_identity_uses_only_required_fixings_and_weights() {
+    let first = d(2025, 1, 1);
+    let last = d(2025, 1, 31);
+    let month = |date, style| CpiObservation::resolve(date, 3, style).unwrap();
+    assert_eq!(month(first, Linear), month(last, Flat));
+    assert_ne!(month(first, Flat), month(last, Linear));
+    let quarter = |date, style| QuarterlyCpiObservation::resolve(date, 3, style).unwrap();
+    assert_eq!(quarter(first, Linear), quarter(d(2025, 3, 31), Flat));
+    assert_ne!(quarter(first, Flat), quarter(last, Linear));
+}
 
 #[test]
 fn mandatory_optional_and_forbidden_depend_on_one_publication_month() {
@@ -161,4 +173,95 @@ fn invalid_dates_aliases_and_levels_are_rejected_without_releasing_future_data()
     assert_eq!(bad, Err(E::InvalidLevel));
     assert_eq!(idx.name(), "EU HICPXT");
     assert_eq!(Index::us_cpi().name(), "USA CPI");
+}
+
+#[test]
+fn dated_cpi_preserves_publication_snapshots_and_balanced_endpoint_risk() {
+    // CPI-U all items NSA, January and February 2025, BLS vintages
+    // of February 12 and March 12. April 16 is exactly halfway.
+    let index = Index::us_cpi();
+    let jan = d(2025, 1, 1);
+    let feb = d(2025, 2, 1);
+    let first = History::try_new(&index, vec![(jan, 317.671)]).unwrap();
+    let second = History::try_new(&index, vec![(jan, 317.671), (feb, 319.082)]).unwrap();
+    let obs = CpiObservation::resolve(d(2025, 4, 16), 3, Linear).unwrap();
+    let rate = |as_of, history: &History| {
+        obs.level(&index, as_of, history, |month| {
+            assert_eq!(month, feb);
+            Ok::<_, E>(Dual::<1>::variable(318., 0))
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        rate(d(2025, 2, 12), &second).into_parts(),
+        rate(d(2025, 3, 11), &first).into_parts()
+    );
+    assert_eq!(rate(d(2025, 3, 11), &first).d, [0.5]);
+    let printed = rate(d(2025, 3, 12), &second);
+    near(printed.val, 318.3765, 6e-14);
+    assert_eq!(printed.d, [0.]);
+    let midpoint = obs
+        .level(&index, d(2024, 12, 15), &first, |m| {
+            Ok::<_, E>(Dual {
+                val: 300.,
+                d: [if m == jan { 1e308 } else { -1e308 }],
+            })
+        })
+        .unwrap();
+    assert_eq!(midpoint.into_parts(), Dual::from_value(300.).into_parts());
+}
+
+#[test]
+fn quarterly_observation_needs_only_representable_fixings() {
+    use ql_time::{Date, days_in_month};
+    let date = Date::MAX;
+    let (year, month, day) = date.ymd();
+    let start = month - (month - 1) % 3;
+    let days = |end: u8| {
+        (start..end)
+            .map(|m| u16::from(days_in_month(year, m)))
+            .sum::<u16>()
+    };
+    let elapsed = days(month) + u16::from(day) - 1;
+    let flat = QuarterlyCpiObservation::resolve(date, 6, Flat).unwrap();
+    let linear = QuarterlyCpiObservation::resolve(date, 6, Linear).unwrap();
+    assert_eq!(flat.first_quarter(), linear.first_quarter());
+    assert_eq!(
+        linear.second_quarter().unwrap().1,
+        f64::from(elapsed) / f64::from(days(start + 3))
+    );
+}
+
+#[test]
+fn australian_quarter_uses_the_available_vintage_and_calendar_weights() {
+    use ql_inflation::{QuarterlyCpiHistory, QuarterlyCpiIndex};
+    // ABS released the September 2025 quarter on 29 October.
+    // 143.6 uses the original 2011-12 index basis.
+    let index = QuarterlyCpiIndex::au_cpi();
+    let empty = QuarterlyCpiHistory::empty(&index);
+    let print = QuarterlyCpiHistory::try_new(
+        &index,
+        vec![(d(2025, 9, 30), 143.6), (d(2025, 12, 31), 999.)],
+    )
+    .unwrap();
+    let first = QuarterlyCpiObservation::resolve(d(2025, 10, 1), 3, Linear).unwrap();
+    assert_eq!(first.second_quarter(), None);
+    let level = |as_of, history: &QuarterlyCpiHistory| {
+        first.level(&index, as_of, history, |_| Ok::<_, E>(143.5))
+    };
+    assert_eq!(level(d(2025, 10, 28), &empty), Ok(143.5));
+    assert_eq!(level(d(2025, 10, 29), &print), Ok(143.6));
+    assert_eq!(
+        level(d(2025, 12, 1), &empty),
+        Err(E::MissingFixing(d(2025, 7, 1)))
+    );
+    let mid = QuarterlyCpiObservation::resolve(d(2025, 11, 15), 3, Linear).unwrap();
+    let v = mid
+        .level(&index, d(2025, 10, 29), &print, |m| {
+            assert_eq!(m, d(2025, 10, 1));
+            Ok::<_, E>(Dual::<1>::variable(145., 0))
+        })
+        .unwrap();
+    near(v.val, 143.6 + (145. - 143.6) * 45. / 92., 3e-14);
+    near(v.d[0], 45. / 92., 1e-16);
 }

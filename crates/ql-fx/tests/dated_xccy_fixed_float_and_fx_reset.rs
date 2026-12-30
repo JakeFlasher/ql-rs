@@ -332,6 +332,79 @@ fn dated_fixed_vs_float_xccy_swap_matches_quantlib_156c70e_ibor_and_daily_spread
 }
 
 #[test]
+fn spot_starting_fixed_float_helper_balances_both_notionals_at_spot() {
+    let today = d(2024, 5, 15);
+    let schedule = XccyQuoteSchedule {
+        settlement_days: 2,
+        calendar: Arc::new(BitsetCalendar::target()),
+        convention: ModifiedFollowing,
+        end_of_month: false,
+    };
+    let spot_date = schedule.effective_date(today).unwrap();
+    let clock = DayCounter::Act365Fixed;
+    for fixed_leg in [XccyLeg::Base, XccyLeg::Quote] {
+        let index = Arc::new(
+            match fixed_leg {
+                XccyLeg::Quote => RateIndex::euribor(Period::Months(6)),
+                XccyLeg::Base => RateIndex::usd_libor(Period::Months(6)),
+            }
+            .unwrap(),
+        );
+        let make = |spot| {
+            let market = XccyFixedVsFloatMarket {
+                as_of: today,
+                spot,
+                spot_date,
+                float_projection: XccyProjection {
+                    forward: Arc::new(FlatForwardCurve::new(today, 0.03)),
+                    clock: clock.clone(),
+                    history: IndexFixings::empty(&index),
+                    policy: FixingPolicy::default(),
+                },
+                collateral_leg: XccyLeg::Base,
+                collateral_curve: Arc::new(FlatForwardCurve::new(today, 0.01)),
+                collateral_clock: clock.clone(),
+                trial_clock: clock.clone(),
+            };
+            DatedFixedVsFloatXccyRateHelper::from_tenor(
+                FxPair::new("EUR", "USD").unwrap(),
+                fixed_leg,
+                Period::Years(2),
+                &schedule,
+                Frequency::Annual,
+                DayCounter::Thirty360Euro,
+                index.clone(),
+                None,
+                IborCouponConvention::default(),
+                0,
+                Arc::new(market),
+                0.047,
+            )
+            .unwrap()
+        };
+        let trial = FlatForwardCurve::new(today, Dual2::<1>::variable(0.05, 0));
+        let reference = make(1.).implied_quote(&trial).unwrap();
+        for spot in [0.7, 1.15, 150.] {
+            let helper = make(spot);
+            let result = helper.implied_quote(&trial).unwrap();
+            close(result.val, reference.val, 1e-14);
+            close(result.d1[0], reference.d1[0], 1e-13);
+            close(result.d2[0][0], reference.d2[0][0], 1e-12);
+            let swap = helper.swap();
+            let pair = (swap.fixed_notional(), swap.floating_notional());
+            assert_eq!(
+                pair,
+                if fixed_leg == XccyLeg::Base {
+                    (1., spot)
+                } else {
+                    (spot, 1.)
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn dated_fixed_vs_float_xccy_rate_helper_matches_quantlib_156c70e_and_provides_exact_jet2_hessian()
 {
     let today = d(2026, 1, 15);
@@ -531,6 +604,7 @@ fn fx_reset_accrual_uses_signed_coupon_dates_and_only_required_fixings() {
     .unwrap()
     .with_ex_coupon_date(ex)
     .unwrap();
+    let fixing = ibor.fixing_date();
     let mut floating = FxResetFloatingCoupon::try_new(
         FxResetUnderlyingCoupon::Ibor(ibor),
         1000.,
@@ -585,6 +659,50 @@ fn fx_reset_accrual_uses_signed_coupon_dates_and_only_required_fixings() {
         floating.accrued_amount(ex, &pair, XccyLeg::Quote, &fx, &rates, None),
         Err(DatedXccyError::Coupon(_))
     ));
+    // A snapshot from before the rate fixing cannot use its later publication.
+    let before = fixing.add_days(-1);
+    let zero_curve = FlatForwardCurve::new(before, 0.);
+    let early_fx = DiscountingFxResetMarket {
+        as_of: before,
+        spot_date: before,
+        base_discount: &zero_curve,
+        quote_discount: &zero_curve,
+        ..fx
+    };
+    let early_rates = IndexMarket {
+        as_of: before,
+        history: &IndexFixings::try_new(rates.history.index(), vec![(fixing, 0.12)]).unwrap(),
+        forward: &zero_curve as &dyn YieldTermStructure<f64>,
+        ..rates
+    };
+    let published = IndexMarket {
+        as_of: ex,
+        ..early_rates
+    };
+    floating.spread = 0.;
+    let cash = |market, rates| floating.amount(&pair, XccyLeg::Quote, market, rates);
+    assert_eq!(cash(&early_fx, &early_rates), Ok(0.));
+    close(
+        cash(&fx, &published).unwrap(),
+        1_100. * 0.12 * 92. / 360.,
+        1e-12,
+    );
+    assert_eq!(
+        cash(&early_fx, &published),
+        Err(DatedXccyError::InvalidMarket)
+    );
+    assert_eq!(
+        floating.accrued_amount(
+            start.add_days(1),
+            &pair,
+            XccyLeg::Quote,
+            &early_fx,
+            &published,
+            None
+        ),
+        Err(DatedXccyError::InvalidMarket)
+    );
+
     let expired = DiscountingFxResetMarket {
         fx_history: &FxFixings::new(pair.clone(), vec![]).unwrap(),
         ..fx
@@ -595,6 +713,59 @@ fn fx_reset_accrual_uses_signed_coupon_dates_and_only_required_fixings() {
             Ok(0.)
         );
     }
+
+    // Raw public fields must satisfy the constructor's contract even when
+    // valuation could otherwise skip a malformed flow.
+    let bad_reset = FxResetObservation {
+        fixing_date: pay,
+        value_date: end,
+    };
+    let mut bad_float = floating.clone();
+    bad_float.reset = bad_reset;
+    let mut bad_fixed = fixed.clone();
+    bad_fixed.period.reference_start = end;
+    for bad in [
+        FxLinkedCashFlow::FloatingCoupon(bad_float),
+        FxLinkedCashFlow::FixedCoupon(bad_fixed),
+        FxLinkedCashFlow::Simple {
+            payment_date: pay,
+            foreign_amount: f64::NAN,
+            reset,
+        },
+        FxLinkedCashFlow::NotionalExchange(ql_fx::FxResetNotionalExchange {
+            payment_date: pay,
+            foreign_notional: 100.,
+            previous_reset: Some(bad_reset),
+            current_reset: None,
+        }),
+    ] {
+        assert!(matches!(
+            DatedFxResetLeg::from_cashflows(pair.clone(), XccyLeg::Quote, vec![bad]),
+            Err(DatedXccyError::InvalidTerms)
+        ));
+    }
+
+    // Both coupons are ex. Even a curve with no usable discount beyond
+    // settlement and a missing reset history must give an empty valuation.
+    let cutoff = FlatForwardCurve::new(ex, 100_000.);
+    let market = DiscountingFxResetMarket {
+        quote_discount: &cutoff,
+        ..expired
+    };
+    let leg = DatedFxResetLeg::from_cashflows(
+        pair,
+        XccyLeg::Quote,
+        vec![
+            FxLinkedCashFlow::FixedCoupon(fixed),
+            FxLinkedCashFlow::FloatingCoupon(floating),
+        ],
+    )
+    .unwrap();
+    let v = leg
+        .price(&market, None, SwapValuationDates::at(ex), None)
+        .unwrap();
+    assert!(v.cashflows.is_empty() && v.resets.is_empty());
+    assert_eq!(v.npv, 0.);
 }
 
 #[test]
@@ -1816,5 +1987,659 @@ fn spread_curve_dated_helper_exactness_and_fx_reset_zero_gearing_and_hybrid_comp
         close(accrued.d[0], 1_085_000. / 360., 1e-9);
     } else {
         panic!("expected a floating coupon");
+    }
+}
+
+#[test]
+fn reset_accrual_distinguishes_empty_clock_from_active_zero_spread() {
+    use ql_ad::TapeVar;
+    use ql_fx::{FxResetFloatingCoupon, FxResetUnderlyingCoupon};
+    use ql_instruments::{IborCoupon, OvernightCoupon};
+
+    let start = d(2025, 1, 30);
+    let today = d(2025, 1, 31);
+    let end = d(2025, 4, 30);
+    let dc = DayCounter::Thirty360Euro;
+    let pair = FxPair::new("EUR", "USD").unwrap();
+    let _guard = TapeScope::guard();
+    let spread = TapeScope::with_active(|t| t.variable(0.));
+    let curve = FlatForwardCurve::new(today, TapeVar::from_f64(0.));
+    let history = FxFixings::new(pair.clone(), vec![(start, 1.2)]).unwrap();
+    let missing = DiscountingFxResetMarket {
+        as_of: today,
+        base_discount: &curve,
+        quote_discount: &curve,
+        base_discount_clock: &dc,
+        quote_discount_clock: &dc,
+        spot: TapeVar::from_f64(1.2),
+        spot_date: today,
+        fx_history: &FxFixings::new(pair.clone(), vec![]).unwrap(),
+        fx_today: TodayFixing::Require,
+    };
+    let known = DiscountingFxResetMarket {
+        fx_history: &history,
+        ..missing
+    };
+    let ibor = Arc::new(RateIndex::usd_libor(Period::Months(3)).unwrap());
+    let sofr = Arc::new(RateIndex::sofr());
+    let term = IborCoupon::resolve(
+        ibor.clone(),
+        start,
+        end,
+        end,
+        dc.clone(),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let overnight = OvernightCoupon::resolve(
+        sofr.clone(),
+        start,
+        end,
+        end,
+        dc.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    for (index, coupon) in [
+        (ibor, FxResetUnderlyingCoupon::Ibor(term)),
+        (sofr, FxResetUnderlyingCoupon::Overnight(overnight)),
+    ] {
+        let c = FxResetFloatingCoupon::try_new(
+            coupon,
+            1_000.,
+            0.,
+            0.,
+            FxResetObservation::try_new(start, start).unwrap(),
+        )
+        .unwrap();
+        let rates = IndexMarket {
+            as_of: today,
+            history: &IndexFixings::empty(&index),
+            policy: FixingPolicy::default(),
+            forward: &curve as &dyn YieldTermStructure<TapeVar>,
+            curve_clock: &dc,
+        };
+        let accrued = |date, market| {
+            c.accrued_amount(date, &pair, XccyLeg::Quote, market, &rates, Some(spread))
+        };
+        // Jan 30 and 31 coincide on 30E/360, Feb 1 has one day of spread risk.
+        assert_eq!(accrued(today, &missing).unwrap().val(), 0.);
+        let next = today.add_days(1);
+        assert!(matches!(accrued(next,&missing), Err(DatedXccyError::MissingFx(d)) if d == start));
+        let v = accrued(next, &known).unwrap();
+        let grad = TapeScope::with_active(|t| t.gradient_from(v).gradient(spread));
+        close(grad, 1_200. / 360., 1e-14);
+    }
+}
+
+#[test]
+fn failed_reset_notionals_restore_the_callers_tape() {
+    use ql_ad::TapeVar;
+    use ql_curves::FixedCouponPeriod;
+    use ql_fx::{FxResetFixedCoupon, FxResetFloatingCoupon, FxResetUnderlyingCoupon};
+    use ql_instruments::IborCoupon;
+
+    let today = d(2025, 1, 1);
+    let start = d(2025, 1, 30);
+    let end = d(2025, 4, 30);
+    let dc = DayCounter::Act360;
+    let pair = FxPair::new("EUR", "USD").unwrap();
+    let reset = FxResetObservation::try_new(start, start).unwrap();
+    let ibor = IborCoupon::resolve(
+        Arc::new(RateIndex::usd_libor(Period::Months(3)).unwrap()),
+        start,
+        end,
+        end,
+        dc.clone(),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let fixed = FxResetFixedCoupon::try_new(
+        FixedCouponPeriod {
+            accrual_start: start,
+            accrual_end: end,
+            payment_date: end,
+            reference_start: start,
+            reference_end: end,
+            fraction: ibor.accrual_fraction(),
+        },
+        f64::MAX,
+        0.03,
+        dc.clone(),
+        Compounding::Simple,
+        None,
+        reset,
+    )
+    .unwrap();
+    let floating = FxResetFloatingCoupon::try_new(
+        FxResetUnderlyingCoupon::Ibor(ibor),
+        f64::MAX,
+        1.,
+        0.,
+        reset,
+    )
+    .unwrap();
+    let _guard = TapeScope::guard();
+    let spot = TapeScope::with_active(|t| t.variable(1.12));
+    let curve = FlatForwardCurve::new(today, TapeVar::from_f64(0.));
+    let market = DiscountingFxResetMarket {
+        as_of: today,
+        base_discount: &curve,
+        quote_discount: &curve,
+        base_discount_clock: &dc,
+        quote_discount_clock: &dc,
+        spot,
+        spot_date: today,
+        fx_history: &FxFixings::new(pair.clone(), vec![]).unwrap(),
+        fx_today: TodayFixing::Require,
+    };
+    let len = || TapeScope::with_active(|t| t.len());
+    let before = len();
+    assert!(matches!(
+        fixed.notional(&pair, XccyLeg::Quote, &market),
+        Err(DatedXccyError::InvalidValue)
+    ));
+    assert_eq!(len(), before);
+    assert!(matches!(
+        floating.notional(&pair, XccyLeg::Quote, &market),
+        Err(DatedXccyError::InvalidValue)
+    ));
+    assert_eq!(len(), before);
+}
+
+#[test]
+fn reset_rolls_keep_the_discounted_principal_difference() {
+    let t = d(2024, 5, 15);
+    let z = FlatForwardCurve::new(t, 0.);
+    let small = FlatForwardCurve::new(t, 1e-20);
+    let dates = SwapValuationDates {
+        include_settlement_payments: true,
+        ..SwapValuationDates::at(t)
+    };
+    let pair = FxPair::new("EUR", "USD").unwrap();
+    let cal = Arc::new(BitsetCalendar::target());
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: Following,
+        lag_business_days: 0,
+    };
+    let sched = ScheduleBuilder::new(t, t.add_days(365), Period::Months(3), cal.clone())
+        .convention(Following)
+        .rule(Backward)
+        .try_build()
+        .unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let history = FxFixings::new(pair.clone(), vec![]).unwrap();
+    let market = DiscountingFxResetMarket {
+        as_of: t,
+        base_discount: &z,
+        quote_discount: &small,
+        base_discount_clock: &dc,
+        quote_discount_clock: &dc,
+        spot: 1.25,
+        spot_date: t,
+        fx_history: &history,
+        fx_today: TodayFixing::Forecast,
+    };
+    for mode in [
+        FxPrincipalExchangeMode::Netted,
+        FxPrincipalExchangeMode::GrossMtmRoll,
+        FxPrincipalExchangeMode::StartAndEndReset,
+    ] {
+        let trade = DatedFxResetLeg::from_fixed_schedule(
+            pair.clone(),
+            XccyLeg::Quote,
+            &sched,
+            1e6,
+            0.,
+            Period::Months(3),
+            dc.clone(),
+            Compounding::Simple,
+            pay,
+            pay,
+            &FxResetConvention::zero_lag(),
+            mode,
+        )
+        .unwrap();
+        let value = trade.price_fixed(&market, dates, None).unwrap();
+        let expected = if mode == FxPrincipalExchangeMode::StartAndEndReset {
+            0.
+        } else {
+            -1e-14
+        };
+        close(value.principal_npv, 1.25 * expected, 1e-28);
+        close(value.npv_constant_ccy, expected, 1e-28);
+        let reverse = DiscountingFxResetMarket {
+            base_discount: &small,
+            quote_discount: &z,
+            ..market
+        };
+        let value = trade.price_fixed(&reverse, dates, None).unwrap();
+        close(value.principal_npv, 1.25 * (-1e-14 - expected), 1e-28);
+    }
+}
+#[test]
+fn net_fx_exchange_takes_the_rate_difference_before_applying_the_face() {
+    let t = d(2024, 5, 15);
+    let pair = FxPair::new("EUR", "USD").unwrap();
+    let z = FlatForwardCurve::new(t, 0.);
+    let dc = DayCounter::Act365Fixed;
+    let prev = t.add_days(-2);
+    let curr = t.add_days(-1);
+    let a = 2_f64.next_up();
+    let b = 2.;
+    let history = FxFixings::new(pair.clone(), vec![(prev, a), (curr, b)]).unwrap();
+    let market = DiscountingFxResetMarket {
+        as_of: t,
+        base_discount: &z,
+        quote_discount: &z,
+        base_discount_clock: &dc,
+        quote_discount_clock: &dc,
+        spot: 1.25,
+        spot_date: t,
+        fx_history: &history,
+        fx_today: TodayFixing::Forecast,
+    };
+    let reset = |d| Some(FxResetObservation::try_new(d, d).unwrap());
+    for face in [1.3, 1e308] {
+        let exchange =
+            ql_fx::FxResetNotionalExchange::try_new(t, face, reset(prev), reset(curr)).unwrap();
+        let expected = face * (a - b);
+        close(
+            exchange.amount(&pair, XccyLeg::Quote, &market).unwrap() / expected,
+            1.,
+            1e-15,
+        );
+        let trade = DatedFxResetLeg::from_cashflows(
+            pair.clone(),
+            XccyLeg::Quote,
+            vec![FxLinkedCashFlow::NotionalExchange(exchange)],
+        )
+        .unwrap();
+        let v = trade
+            .price_fixed(
+                &market,
+                SwapValuationDates {
+                    include_settlement_payments: true,
+                    ..SwapValuationDates::at(t)
+                },
+                None,
+            )
+            .unwrap();
+        close(v.principal_npv / expected, 1., 1e-15);
+    }
+
+    // The middle gross notional overflows but each contractual exchange
+    // pays exactly one face in magnitude.
+    let first = prev.add_days(-1);
+    let history = FxFixings::new(pair.clone(), vec![(first, 1.), (prev, 2.), (curr, 1.)]).unwrap();
+    let exchange = |year, a, b| {
+        FxLinkedCashFlow::NotionalExchange(
+            ql_fx::FxResetNotionalExchange::try_new(t.add_days(365 * year), 1e308, a, b).unwrap(),
+        )
+    };
+    let trade = DatedFxResetLeg::from_cashflows(
+        pair,
+        XccyLeg::Quote,
+        vec![
+            exchange(0, None, reset(first)),
+            exchange(1, reset(first), reset(prev)),
+            exchange(2, reset(prev), reset(curr)),
+            exchange(3, reset(curr), None),
+        ],
+    )
+    .unwrap();
+    for r in [0_f64, 0.01] {
+        let curve = FlatForwardCurve::new(t, r);
+        let m = DiscountingFxResetMarket {
+            quote_discount: &curve,
+            fx_history: &history,
+            ..market
+        };
+        let dates = SwapValuationDates {
+            include_settlement_payments: true,
+            ..SwapValuationDates::at(t)
+        };
+        let v = trade.price_fixed(&m, dates, None).unwrap();
+        close(
+            v.principal_npv / 1e308,
+            (1. + (-r).exp()) * (-2. * r).exp_m1(),
+            1e-16,
+        );
+    }
+}
+
+#[test]
+fn reset_rolls_keep_the_inverse_fixing_difference_and_original_quote() {
+    let t = d(2024, 5, 15);
+    let s = t.add_days(2);
+    let end = s.add_days(365);
+    let prev = t.add_days(-1);
+    let pair = FxPair::new("EUR", "USD").unwrap();
+    let z = FlatForwardCurve::new(t, 0.);
+    let dc = DayCounter::Act365Fixed;
+    let known = FxResetObservation::try_new(prev, s).unwrap();
+    let next = FxResetObservation::try_new(t, s).unwrap();
+    for (a, b, face) in [(1.46, 1.46_f64.next_up(), 1e6), (1e-310, 2e-310, 1e-310)] {
+        let history = FxFixings::new(pair.clone(), vec![(prev, a), (t, b)]).unwrap();
+        let market = DiscountingFxResetMarket {
+            as_of: t,
+            base_discount: &z,
+            quote_discount: &z,
+            base_discount_clock: &dc,
+            quote_discount_clock: &dc,
+            spot: 1.25,
+            spot_date: s,
+            fx_history: &history,
+            fx_today: TodayFixing::Require,
+        };
+        let roll =
+            ql_fx::FxResetNotionalExchange::try_new(s, face, Some(known), Some(next)).unwrap();
+        let expected = (face / a) * ((b - a) / b);
+        close(
+            roll.amount(&pair, XccyLeg::Base, &market).unwrap() / expected,
+            1.,
+            1e-15,
+        );
+        let simple = |reset, foreign_amount| FxLinkedCashFlow::Simple {
+            payment_date: s,
+            reset,
+            foreign_amount,
+        };
+        for flows in [
+            vec![FxLinkedCashFlow::NotionalExchange(roll)],
+            vec![simple(known, face), simple(next, -face)],
+            vec![simple(next, -face), simple(known, face)],
+        ] {
+            let leg = DatedFxResetLeg::from_cashflows(pair.clone(), XccyLeg::Base, flows).unwrap();
+            let value = leg
+                .price_fixed(&market, SwapValuationDates::at(t), None)
+                .unwrap();
+            close(value.principal_npv / expected, 1., 1e-15);
+        }
+        let fixed = ql_fx::FxResetFixedCoupon::try_new(
+            ql_curves::FixedCouponPeriod {
+                accrual_start: s,
+                accrual_end: end,
+                reference_start: s,
+                reference_end: end,
+                payment_date: end,
+                fraction: 1.,
+            },
+            face,
+            0.04,
+            dc.clone(),
+            Compounding::Simple,
+            None,
+            known,
+        )
+        .unwrap();
+        let leg = DatedFxResetLeg::from_cashflows(
+            pair.clone(),
+            XccyLeg::Base,
+            vec![FxLinkedCashFlow::FixedCoupon(fixed)],
+        )
+        .unwrap();
+        let value = leg
+            .price_fixed(&market, SwapValuationDates::at(t), None)
+            .unwrap();
+        assert_eq!(value.resets[0].quote_per_base, a);
+        assert_eq!(value.resets[0].notional, face / a);
+        assert_eq!(value.npv, (face / a) * 0.04);
+        let missing = DiscountingFxResetMarket {
+            fx_history: &FxFixings::new(pair.clone(), vec![]).unwrap(),
+            ..market
+        };
+        assert_eq!(
+            leg.price_fixed(&missing, SwapValuationDates::at(t), None),
+            Err(DatedXccyError::MissingFx(prev))
+        );
+        assert_eq!(
+            leg.price_fixed(&missing, SwapValuationDates::at(end), None)
+                .unwrap()
+                .npv,
+            0.
+        );
+    }
+
+    // Scale the roll before rounding the forward points. The outright
+    // change alone is below the smallest positive f64 here.
+    let tiny = 1e-310;
+    let quote_curve = FlatForwardCurve::new(t, 1e-20);
+    for policy in [TodayFixing::Forecast, TodayFixing::Require] {
+        let m = DiscountingFxResetMarket {
+            as_of: t,
+            base_discount: &z,
+            quote_discount: &quote_curve,
+            base_discount_clock: &dc,
+            quote_discount_clock: &dc,
+            spot: tiny,
+            spot_date: s,
+            fx_history: &FxFixings::new(pair.clone(), vec![(t, tiny)]).unwrap(),
+            fx_today: policy,
+        };
+        for (leg, n, expected) in [
+            (XccyLeg::Quote, 1e308, -tiny * 1e308 * 1e-20),
+            (XccyLeg::Base, tiny, 1e-20),
+        ] {
+            let roll = ql_fx::FxResetNotionalExchange::try_new(
+                end,
+                n,
+                Some(next),
+                Some(FxResetObservation::try_new(end, end).unwrap()),
+            )
+            .unwrap();
+            close(roll.amount(&pair, leg, &m).unwrap() / expected, 1., 1e-15);
+        }
+    }
+}
+
+#[test]
+fn reset_forward_points_and_settlement_carry_retain_their_risk() {
+    let t = d(2024, 5, 15);
+    let start = t.add_days(2);
+    let end = start.add_days(365);
+    let pair = FxPair::new("EUR", "USD").unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let spot = 1.25;
+    let face = 1e6;
+    let rate = 0.035_f64;
+    let quote_rate = rate.next_up();
+    let history = FxFixings::new(pair.clone(), vec![(t, spot)]).unwrap();
+    let base = FlatForwardCurve::new(t, Dual2::<2>::from_f64(rate));
+    let quote = FlatForwardCurve::new(t, Dual2::variable(quote_rate, 0));
+    let market = DiscountingFxResetMarket {
+        as_of: t,
+        base_discount: &base,
+        quote_discount: &quote,
+        base_discount_clock: &dc,
+        quote_discount_clock: &dc,
+        spot: Dual2::variable(spot, 1),
+        spot_date: start,
+        fx_history: &history,
+        fx_today: TodayFixing::Forecast,
+    };
+    let a = FxResetObservation::try_new(t, start).unwrap();
+    let b = FxResetObservation::try_new(end.add_days(-2), end).unwrap();
+    let roll = ql_fx::FxResetNotionalExchange::try_new(end, face, Some(a), Some(b)).unwrap();
+
+    // Equal linear clocks cancel even with different curve origins. On
+    // ACT/360 Incl the extra day already counted at start must cancel too.
+    let aged = FlatForwardCurve::new(t.add_days(-30), Dual2::variable(rate, 0));
+    let next = start.add_days(1);
+    let overnight = ql_fx::FxResetNotionalExchange::try_new(
+        next,
+        face,
+        Some(a),
+        Some(FxResetObservation::try_new(next, next).unwrap()),
+    )
+    .unwrap();
+    for (clock, tq) in [
+        (&dc, 1. / 365.),
+        (&DayCounter::Act360, 1. / 360.),
+        (&DayCounter::Act360IncludeLast, 1. / 360.),
+    ] {
+        let m = DiscountingFxResetMarket {
+            quote_discount: &aged,
+            quote_discount_clock: clock,
+            ..market
+        };
+        let fwd = ql_fx::DatedFxForwardMarket {
+            base_discount: &base,
+            quote_discount: &aged,
+            base_discount_clock: &dc,
+            quote_discount_clock: clock,
+            spot_fx: m.spot,
+            spot_date: start,
+        };
+        let points = fwd.forward_points(next).unwrap();
+        let cash = overnight.amount(&pair, XccyLeg::Quote, &m).unwrap();
+        let carry = rate * (tq - 1. / 365.);
+        let tol = if tq == 1. / 365. { 0. } else { 1e-18 };
+        close(points.val, spot * carry.exp_m1(), tol);
+        close(cash.val / face, -spot * carry.exp_m1(), tol);
+        close(points.d1[0], spot * tq * carry.exp(), 1e-17);
+        close(cash.d2[0][0] / face, -spot * tq * tq * carry.exp(), 1e-19);
+    }
+
+    for (leg, sign, n) in [
+        (XccyLeg::Quote, 1., spot * face),
+        (XccyLeg::Base, -1., face / spot),
+    ] {
+        for policy in [TodayFixing::Require, TodayFixing::Forecast] {
+            let m = DiscountingFxResetMarket {
+                fx_today: policy,
+                ..market
+            };
+            let v = roll.amount(&pair, leg, &m).unwrap();
+            let r = sign * (quote_rate - rate);
+            close(v.val, -n * r.exp_m1(), 1e-25);
+            close(v.d1[0], -n * sign * r.exp(), 5e-10);
+            close(v.d2[0][0], -n * r.exp(), 5e-10);
+            close(v.d2[0][1], -n * r.exp() / spot, 5e-10);
+            if policy == TodayFixing::Require {
+                close(v.d1[1], -sign * n * r.exp() / spot, 5e-10);
+            } else {
+                close(v.d1[1], sign * v.val / spot, 1e-25);
+            }
+        }
+        // Both forecast exchanges settle on their own value dates. In units
+        // of start-date FX only the other leg's discount curve remains.
+        let simple = |date, reset, foreign_amount| FxLinkedCashFlow::Simple {
+            payment_date: date,
+            reset,
+            foreign_amount,
+        };
+        let swap = DatedFxResetLeg::from_cashflows(
+            pair.clone(),
+            leg,
+            vec![simple(start, a, -face), simple(end, b, face)],
+        )
+        .unwrap();
+        let domestic = FlatForwardCurve::new(t, Dual2::from_f64(rate));
+        let other = FlatForwardCurve::new(t, Dual2::variable(1e-20, 0));
+        let (bd, qd, bc, qc) = if leg == XccyLeg::Quote {
+            (&other, &domestic, &DayCounter::Act360, &dc)
+        } else {
+            (&domestic, &other, &dc, &DayCounter::Act360)
+        };
+        for policy in [TodayFixing::Require, TodayFixing::Forecast] {
+            let m = DiscountingFxResetMarket {
+                fx_today: policy,
+                base_discount: bd,
+                quote_discount: qd,
+                base_discount_clock: bc,
+                quote_discount_clock: qc,
+                ..market
+            };
+            let v = swap
+                .price_fixed(
+                    &m,
+                    SwapValuationDates {
+                        npv_date: start,
+                        ..SwapValuationDates::at(t)
+                    },
+                    None,
+                )
+                .unwrap();
+            let tau = 365. / 360.;
+            close(v.principal_npv.val, -n * 1e-20 * tau, 1e-28);
+            close(v.npv_constant_ccy.val, -face * 1e-20 * tau, 1e-28);
+            close(v.npv.d1[0], -n * tau, 1e-9);
+            close(v.npv.d2[0][0], n * tau * tau, 1e-9);
+            close(v.npv.d2[0][1], -sign * n * tau / spot, 1e-9);
+            if policy == TodayFixing::Require {
+                close(v.npv.d1[1], sign * n / spot, 1e-9);
+            } else {
+                close(v.npv.d1[1], sign * v.npv.val / spot, 1e-28);
+            }
+        }
+    }
+}
+
+#[test]
+fn short_reset_coupons_scale_the_annual_rate_before_rounding_accrual() {
+    let start = d(2024, 5, 15);
+    let end = start.add_days(1);
+    let pair = FxPair::new("EUR", "USD").unwrap();
+    let z = FlatForwardCurve::new(end, Dual2::<1>::from_f64(0.));
+    let dc = DayCounter::Act365Fixed;
+    let known = DiscountingFxResetMarket {
+        as_of: end,
+        base_discount: &z,
+        quote_discount: &z,
+        base_discount_clock: &dc,
+        quote_discount_clock: &dc,
+        spot: Dual2::from_f64(1.1),
+        spot_date: end,
+        fx_history: &FxFixings::new(pair.clone(), vec![(start, 1.25)]).unwrap(),
+        fx_today: TodayFixing::Require,
+    };
+    let missing = DiscountingFxResetMarket {
+        fx_history: &FxFixings::new(pair.clone(), vec![]).unwrap(),
+        ..known
+    };
+    let tau = 1. / 365.;
+    let face = 1e300;
+    let r = f64::from_bits(1);
+    let risk = Dual2::variable(0., 0);
+    for (comp, curvature) in [
+        (Compounding::Simple, 0.),
+        (Compounding::Continuous, tau * tau),
+        (
+            Compounding::Compounded(Frequency::Semiannual),
+            tau * (tau - 0.5),
+        ),
+    ] {
+        let c = ql_fx::FxResetFixedCoupon::try_new(
+            ql_curves::FixedCouponPeriod {
+                accrual_start: start,
+                accrual_end: end,
+                reference_start: start,
+                reference_end: end,
+                payment_date: end,
+                fraction: tau,
+            },
+            face,
+            r,
+            dc.clone(),
+            comp,
+            None,
+            FxResetObservation::try_new(start, start).unwrap(),
+        )
+        .unwrap();
+        let cash = c.amount(&pair, XccyLeg::Quote, &known).unwrap();
+        close(cash.val / (1.25 * face * r * tau), 1., 1e-14);
+        let accrued = |m, r| c.accrued_amount(end, &pair, XccyLeg::Quote, m, Some(r));
+        assert_eq!(accrued(&missing, Dual2::from_f64(0.)).unwrap().val, 0.);
+        assert_eq!(
+            accrued(&missing, risk),
+            Err(DatedXccyError::MissingFx(start))
+        );
+        let v = accrued(&known, risk).unwrap();
+        close(v.d1[0] / (1.25 * face), tau, 1e-17);
+        close(v.d2[0][0] / (1.25 * face), curvature, 1e-17);
     }
 }

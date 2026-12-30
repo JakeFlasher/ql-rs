@@ -1,6 +1,5 @@
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff as Wide};
 use ql_mc::PhiloxRng;
-use std::sync::LazyLock;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -12,6 +11,18 @@ pub enum CatBondError {
 pub enum NotionalRisk<T: Real> {
     Digital { threshold: T },
     Proportional { attachment: T, exhaustion: T },
+}
+
+impl<T: Real> NotionalRisk<T> {
+    fn endpoints(self) -> (T, T) {
+        match self {
+            Self::Digital { threshold } => (threshold, threshold),
+            Self::Proportional {
+                attachment,
+                exhaustion,
+            } => (attachment, exhaustion),
+        }
+    }
 }
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum CatPerilSpec<T: Real> {
@@ -63,27 +74,13 @@ impl<T: Real> CatBondValuation<T> {
         Ok(self)
     }
 }
-static LOG_FACTORIAL: LazyLock<Vec<f64>> = LazyLock::new(|| {
-    let mut table = vec![0.0; 2049];
-    for n in 1..table.len() {
-        table[n] = table[n - 1] + (n as f64).ln();
-    }
-    table
-});
-
-const POISSON_LOG_SWITCH: f64 = 60.0;
-
-#[inline]
-pub(crate) fn log_factorial(n: usize) -> f64 {
-    if let Some(&v) = LOG_FACTORIAL.get(n) {
-        v
+// Difference the smaller quantities so a small haircut survives rounding
+// at either end of the layer.
+fn loss_increment<T: Real>(surv: T, loss: T, prev_surv: T, prev_loss: T) -> T {
+    if prev_loss.val() < surv.val() {
+        loss - prev_loss
     } else {
-        let x = (n as f64) + 1.0;
-        let inv_x = 1.0 / x;
-        let inv_x2 = inv_x * inv_x;
-        (x - 0.5) * x.ln() - x
-            + 0.5 * std::f64::consts::TAU.ln()
-            + inv_x * (1.0 / 12.0 - inv_x2 * (1.0 / 360.0 - inv_x2 / 1260.0))
+        prev_surv - surv
     }
 }
 
@@ -95,97 +92,36 @@ fn poisson_window(mean: f64) -> (usize, usize) {
     (mode.saturating_sub(hw), mode.saturating_add(hw))
 }
 
-#[inline]
-fn poisson_term_log<T: Real>(x: T, log_x: T, n: usize) -> T {
+// Return P(Gamma(n,1) <= y) and its complement. Evaluate the smaller
+// tail directly, including the no-event atom at n=0.
+fn erlang_tails<T: Real>(n: usize, y: T) -> (T, T) {
     if n == 0 {
-        (-x).exp()
-    } else {
-        (log_x * T::from_f64(n as f64) - x - T::from_f64(log_factorial(n))).exp()
-    }
-}
-
-/// Evaluates `(Q(n_lo, y), P(N_y = n_lo))` in `<T: Real>` where `Q(n, y) = e^{-y} sum_{k=0}^{n-1} y^k / k!`,
-/// without underflow, `0.ln()` AD singularities, or telescoping derivative cancellation.
-fn init_erlang_state<T: Real>(n_lo: usize, y: T, log_y: Option<T>) -> (T, T) {
-    let yv = y.val();
-    if let Some(ly) = log_y {
-        let term = poisson_term_log(y, ly, n_lo);
-        if n_lo == 0 {
-            return (T::zero(), term);
-        }
-        let mode = yv.floor() as usize;
-        let (k_lo, k_hi) = poisson_window(yv);
-        let tail = if n_lo <= mode {
-            if n_lo <= k_lo {
-                T::zero()
-            } else {
-                let mut sum = T::zero();
-                for k in k_lo..n_lo {
-                    sum += poisson_term_log(y, ly, k);
-                }
-                sum
-            }
-        } else if n_lo > k_hi {
-            T::one()
-        } else {
-            let mut upper = T::zero();
-            for k in n_lo..=k_hi {
-                upper += poisson_term_log(y, ly, k);
-            }
-            T::one() - upper
-        };
-        return (tail, term);
-    }
-
-    // Small-mean path (`y <= POISSON_LOG_SWITCH`): exact multiplicative recurrence
-    // avoids `ln(y)` completely (smooth down to `y = 0.0` and subnormals).
-    if n_lo == 0 {
-        return (T::zero(), (-y).exp());
-    }
-    if yv <= 0.0 {
-        let tail = match n_lo {
-            1 => (-y).exp(),
-            2 => (T::one() + y) * (-y).exp(),
-            _ => T::one(),
-        };
-        let term = match n_lo {
-            1 => y * (-y).exp(),
-            2 => y * y * T::from_f64(0.5) * (-y).exp(),
-            _ => T::zero(),
-        };
-        return (tail, term);
-    }
-    let (_, k_hi) = poisson_window(yv);
-    if n_lo > k_hi {
         return (T::one(), T::zero());
     }
-    let mut term = (-y).exp();
-    let mut tail = T::zero();
-    let mode = yv.floor() as usize;
-    if n_lo <= mode {
-        for k in 0..n_lo {
-            tail += term;
-            term *= y / T::from_f64((k + 1) as f64);
-        }
-        (tail, term)
+    let shape = T::from_f64(n as f64);
+    if y.val() < shape.val() {
+        let below = ql_math::incomplete_gamma_p(shape, y);
+        (below, T::one() - below)
     } else {
-        for k in 0..n_lo {
-            term *= y / T::from_f64((k + 1) as f64);
-        }
-        let term_at_nlo = term;
-        let mut upper = T::zero();
-        let mut cur = term_at_nlo;
-        for k in n_lo..=k_hi {
-            upper += cur;
-            cur *= y / T::from_f64((k + 1) as f64);
-        }
-        (T::one() - upper, term_at_nlo)
+        let above = ql_math::incomplete_gamma_q(shape, y);
+        (T::one() - above, above)
     }
 }
+
+fn layer_probability<T: Real>((sa, pa): (T, T), (se, pe): (T, T)) -> T {
+    if pa.val() < se.val() {
+        pa - pe
+    } else {
+        se - sa
+    }
+}
+
 impl<T: Real> CatBondSpec<T> {
     /// Validate all contractual and peril-domain inputs.  Infallible
     /// convenience constructors assert this contract; callers needing a
-    /// recoverable error should use `try_new`.
+    /// recoverable error should use `try_new`. The Poisson count window
+    /// plus payment dates must fit the per-path Philox counter, with two
+    /// draws per event and one terminating interarrival per interval.
     pub fn validate(&self) -> Result<(), CatBondError> {
         if !self.face_amount.all_lanes_finite() || self.face_amount.val() <= 0.0 {
             return Err(CatBondError::InvalidInput(
@@ -282,6 +218,17 @@ impl<T: Real> CatBondSpec<T> {
             }
             _ => {}
         }
+        let lambda = match self.peril {
+            CatPerilSpec::PoissonExponential { lambda, .. }
+            | CatPerilSpec::PoissonPareto { lambda, .. } => lambda,
+        };
+        let mean = lambda.val() * self.payment_times.last().unwrap();
+        let budget = (u32::MAX as usize).saturating_sub(self.payment_times.len()) / 2;
+        if !mean.is_finite() || poisson_window(mean).1 > budget {
+            return Err(CatBondError::InvalidInput(
+                "catastrophe event count exceeds the Philox counter range".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -307,97 +254,97 @@ impl<T: Real> CatBondSpec<T> {
         Ok(spec)
     }
 
-    fn survival_exponential(&self, t: f64, lambda: T, mean_severity: T) -> (T, T, T) {
-        let mu = T::one() / mean_severity.max_val(T::from_f64(1e-12));
-        let (at, ex) = match self.risk {
-            NotionalRisk::Digital { threshold } => (threshold, threshold),
-            NotionalRisk::Proportional {
-                attachment,
-                exhaustion,
-            } => (attachment, exhaustion),
-        };
+    // Return remaining fraction, cumulative loss, attachment and exhaustion.
+    fn survival_exponential(&self, t: f64, lambda: T, mean_severity: T) -> (T, T, T, T) {
+        let (at, ex) = self.risk.endpoints();
         let gap = ex - at;
-        // A proportional layer converges to a digital trigger as its width
-        // vanishes.  Use the limit explicitly to avoid the catastrophic
-        // cancellation in the finite-width expected-loss expression.
-        let scale = at.val().abs().max(ex.val().abs()).max(1.0);
-        let digital_limit =
-            !matches!(self.risk, NotionalRisk::Digital { .. }) && gap.val() <= 1e-8 * scale;
-        let is_digital = matches!(self.risk, NotionalRisk::Digital { .. }) || digital_limit;
-        let lt = lambda * T::from_f64(t);
-        let y_at = (mu * at).max_val(T::zero());
-        let y_ex = (mu * ex).max_val(T::zero());
-        let (n_lo, n_hi) = poisson_window(lt.val());
-        let lt_log = (lt.val() > POISSON_LOG_SWITCH).then(|| lt.ln());
-        let at_log = (y_at.val() > POISSON_LOG_SWITCH).then(|| y_at.ln());
-        let ex_log = (!is_digital && y_ex.val() > POISSON_LOG_SWITCH).then(|| y_ex.ln());
-
-        // Mode-centered Poisson window `[n_lo, n_hi]` retains > 1 - 1e-32 of
-        // probability mass for arbitrarily large `lambda * t` while advancing
-        // the Erlang tails `Q(n, y)` accurately in `<T: Real>`.
-        let mut term_p = if let Some(lx) = lt_log {
-            poisson_term_log(lt, lx, n_lo)
-        } else {
-            init_erlang_state(n_lo, lt, None).1
+        let is_digital = at.val() == ex.val();
+        let lt = lambda * t;
+        if lt.val() == 0. && !lt.has_nonzero_derivative_lanes() {
+            return (T::one(), T::zero(), T::zero(), T::zero());
+        }
+        if is_digital && at.val() == 0. && !at.has_nonzero_derivative_lanes() {
+            let loss = -(-lt).exp_m1();
+            return ((-lt).exp(), loss, loss, loss);
+        }
+        let scaled = |x: T| {
+            let y = x / mean_severity;
+            if y.val().is_infinite() {
+                T::from_f64(f64::MAX)
+            } else {
+                y
+            }
         };
-        let (mut tail_at, mut term_at) = init_erlang_state(n_lo, y_at, at_log);
-        let (mut tail_ex, mut term_ex) = if is_digital {
-            (T::zero(), T::zero())
-        } else {
-            init_erlang_state(n_lo, y_ex, ex_log)
-        };
+        let y_at = scaled(at);
+        let y_ex = scaled(ex);
+        // P(S <= x) = P(N <= M) for independent Poisson counts with
+        // means lt and y = x / mean_severity. In the rarer tail the
+        // joint mass near N = M peaks around sqrt(lt*y). Include that
+        // mode as well as lt. Beyond a root separation of 28 the
+        // Chernoff bound exp(-(sqrt(lt) - sqrt(y))^2) underflows.
+        let root = lt.val().sqrt();
+        let lower = root * y_at.val().sqrt().clamp(root - 28., root);
+        let upper = root * y_ex.val().sqrt().clamp(root, root + 28.);
+        let n_lo = poisson_window(lower).0;
+        let n_hi = poisson_window(upper).1;
+        // Integrate over layer coordinates when differencing neighboring
+        // moments would lose the distinct risks of the two endpoints.
+        let narrow =
+            !is_digital && gap.val() / mean_severity.val() < 0.02 * (1. + y_at.val().sqrt());
+        let nodes = narrow.then(|| {
+            let rule = ql_math::quadrature::gauss_legendre(8);
+            let span = y_ex - y_at;
+            rule.nodes()
+                .iter()
+                .zip(rule.weights())
+                .map(|(&x, &w)| (y_at + span * (0.5 * (1. + x)), w * 0.5))
+                .collect::<Vec<_>>()
+        });
         let mut surv = T::zero();
+        let mut loss = T::zero();
         let mut ap = T::zero();
         let mut ep = T::zero();
-        for n in n_lo..=n_hi {
-            if let Some(ly) = at_log {
-                term_at = poisson_term_log(y_at, ly, n);
-            }
-            if !is_digital && let Some(ly) = ex_log {
-                term_ex = poisson_term_log(y_ex, ly, n);
-            }
-            let w = if let Some(lx) = lt_log {
-                poisson_term_log(lt, lx, n)
+        let bounds = |n| {
+            let at = erlang_tails(n, y_at);
+            let ex = if is_digital {
+                at
             } else {
-                term_p
+                erlang_tails(n, y_ex)
             };
-            let pa = tail_at;
-            let pe = if is_digital { pa } else { tail_ex };
-            let term_ex_current = if is_digital { term_at } else { term_ex };
+            (at, ex)
+        };
+        let mut current = bounds(n_lo);
+        for n in n_lo..=n_hi {
+            let w = ql_math::poisson_pmf(n as u64, lt);
+            let ((sa, pa), (_, pe)) = current;
+            let next = bounds(n + 1);
             ap += w * pa;
             ep += w * pe;
-            let rem = match self.risk {
-                NotionalRisk::Digital { .. } => T::one() - pa,
-                NotionalRisk::Proportional { .. } if !digital_limit => {
-                    if n == 0 {
-                        T::one()
-                    } else {
-                        let ea = (T::from_f64(n as f64) / mu) * (pa + term_at) - at * pa;
-                        let ee = (T::from_f64(n as f64) / mu) * (pe + term_ex_current) - ex * pe;
-                        T::one() - (ea - ee) / gap
-                    }
+            let (remaining, lost) = if is_digital || n == 0 {
+                (sa, pa)
+            } else if let Some(nodes) = &nodes {
+                let mut below = T::zero();
+                let mut above = T::zero();
+                for &(y, weight) in nodes {
+                    let (p, q) = erlang_tails(n, y);
+                    below += p * weight;
+                    above += q * weight;
                 }
-                NotionalRisk::Proportional { .. } => T::one() - pa,
+                (below, above)
+            } else {
+                let mass = layer_probability(current.0, current.1);
+                // x f_n(x) = n * mean * f_{n+1}(x).
+                let moment = layer_probability(next.0, next.1) * (n as f64) * mean_severity;
+                (
+                    sa + (ex * mass - moment) / gap,
+                    pe + (moment - at * mass) / gap,
+                )
             };
-            surv += w * rem;
-            if n != n_hi {
-                tail_at += term_at;
-                if !is_digital {
-                    tail_ex += term_ex;
-                }
-                let inv_next = T::from_f64(1.0 / (n + 1) as f64);
-                if lt_log.is_none() {
-                    term_p *= lt * inv_next;
-                }
-                if at_log.is_none() {
-                    term_at *= y_at * inv_next;
-                }
-                if !is_digital && ex_log.is_none() {
-                    term_ex *= y_ex * inv_next;
-                }
-            }
+            loss += w * lost;
+            surv += w * remaining;
+            current = next;
         }
-        (surv, ap, ep)
+        (surv, loss, ap, ep)
     }
     pub fn new(
         face_amount: T,
@@ -408,7 +355,7 @@ impl<T: Real> CatBondSpec<T> {
         risk: NotionalRisk<T>,
         peril: CatPerilSpec<T>,
     ) -> Self {
-        let spec = Self {
+        Self::try_new(
             face_amount,
             coupon_rate,
             payment_times,
@@ -416,24 +363,68 @@ impl<T: Real> CatBondSpec<T> {
             discount_rate,
             risk,
             peril,
-        };
-        spec.validate().expect("invalid catastrophe-bond input");
-        spec
+        )
+        .expect("invalid catastrophe-bond input")
     }
+
+    fn cash(&self, i: usize, surv: T, loss: T, face: T, df: T) -> (T, T) {
+        let accr = *self.accrual_fractions.get(i).unwrap_or(&1.);
+        let red = if i + 1 == self.payment_times.len() {
+            surv
+        } else {
+            T::zero()
+        };
+        let coupon = self.coupon_rate * accr * surv;
+        let payment = face * (coupon + red);
+        let reduction = face * loss;
+        let coupon_ok =
+            coupon.val().is_normal() || self.coupon_rate.val() == 0. || surv.val() == 0.;
+        if coupon_ok
+            && df.val().is_normal()
+            && payment.all_lanes_finite()
+            && reduction.all_lanes_finite()
+            && (df.val() <= 1.
+                || (payment.val().is_normal() && (loss.val() == 0. || reduction.val().is_normal())))
+        {
+            return (payment * df, reduction * df);
+        }
+        // Keep the discount exponent separate when unrounded coupons or
+        // discounts fall outside the range of the final cash amounts.
+        let (scale, delta) = if df.val().is_normal() {
+            (Wide::from_f64(1.), df)
+        } else {
+            let log = -self.discount_rate * self.payment_times[i];
+            let delta = if log.val().is_finite() {
+                (log - log.val()).exp()
+            } else {
+                T::one()
+            };
+            (Wide::from_log_product(1., log.val()), delta)
+        };
+        (
+            T::sum_products(&[
+                (scale * accr, [face, self.coupon_rate, surv, delta]),
+                (scale, [face, T::one(), red, delta]),
+            ]),
+            T::sum_products(&[(scale, [face, loss, delta])]),
+        )
+    }
+
     pub fn loss_free_price(&self) -> T {
         self.payment_times
             .iter()
             .enumerate()
-            .map(|(i, &t)| {
-                let a = T::from_f64(*self.accrual_fractions.get(i).unwrap_or(&1.0));
-                let red = if i + 1 == self.payment_times.len() {
-                    T::one()
-                } else {
-                    T::zero()
-                };
-                self.face_amount * (self.coupon_rate * a + red) * (-self.discount_rate * t).exp()
+            .fold(T::zero(), |pv, (i, &t)| {
+                pv + self
+                    .cash(
+                        i,
+                        T::one(),
+                        T::zero(),
+                        self.face_amount,
+                        (-self.discount_rate * t).exp(),
+                    )
+                    .0
             })
-            .fold(T::zero(), |a, b| a + b)
     }
     pub fn price_analytical(&self) -> CatBondValuation<T> {
         self.try_price_analytical()
@@ -457,18 +448,21 @@ impl<T: Real> CatBondSpec<T> {
             let mut attach = T::zero();
             let mut exhaust = T::zero();
             let mut prev_surv = T::one();
+            let mut prev_loss = T::zero();
             for (i, &t) in self.payment_times.iter().enumerate() {
-                let a = T::from_f64(*self.accrual_fractions.get(i).unwrap_or(&1.0));
-                let (surv, ap, ep) = self.survival_exponential(t, lambda, ms);
-                let df = (-self.discount_rate * t).exp();
-                let red = if i + 1 == self.payment_times.len() {
-                    surv
-                } else {
-                    T::zero()
-                };
-                price += self.face_amount * (self.coupon_rate * a * surv + red) * df;
-                loss += self.face_amount * (prev_surv - surv) * df;
+                let (surv, cumulative, ap, ep) = self.survival_exponential(t, lambda, ms);
+                let increment = loss_increment(surv, cumulative, prev_surv, prev_loss);
+                let (payment, reduction) = self.cash(
+                    i,
+                    surv,
+                    increment,
+                    self.face_amount,
+                    (-self.discount_rate * t).exp(),
+                );
+                price += payment;
+                loss += reduction;
                 prev_surv = surv;
+                prev_loss = cumulative;
                 if i + 1 == self.payment_times.len() {
                     attach = ap;
                     exhaust = ep;
@@ -494,96 +488,85 @@ impl<T: Real> CatBondSpec<T> {
     ) -> Result<CatBondValuation<T>, CatBondError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             self.validate()?;
-            let (lambda, sev_ad_active) = match self.peril {
-                CatPerilSpec::PoissonExponential {
-                    lambda,
-                    mean_severity,
-                } => (lambda, mean_severity.has_nonzero_derivative_lanes()),
-                CatPerilSpec::PoissonPareto {
-                    lambda,
-                    scale_xm,
-                    shape_alpha,
-                } => (
-                    lambda,
-                    scale_xm.has_nonzero_derivative_lanes()
-                        || shape_alpha.has_nonzero_derivative_lanes(),
-                ),
-            };
-            if lambda.has_nonzero_derivative_lanes() {
-                return Err(CatBondError::InvalidInput(
-                    "Monte Carlo pathwise AD is discontinuous with respect to Poisson intensity lambda"
-                        .into(),
-                ));
-            }
-            let digital_ad_blocked = match self.risk {
-                NotionalRisk::Digital { threshold } => {
-                    threshold.has_nonzero_derivative_lanes() || sev_ad_active
-                }
-                NotionalRisk::Proportional {
-                    attachment,
-                    exhaustion,
-                } => {
-                    let gap = exhaustion.val() - attachment.val();
-                    let scale = attachment.val().abs().max(exhaustion.val().abs()).max(1.0);
-                    gap <= 1e-8 * scale
-                        && (attachment.has_nonzero_derivative_lanes()
-                            || exhaustion.has_nonzero_derivative_lanes()
-                            || sev_ad_active)
-                }
-            };
-            if digital_ad_blocked {
-                return Err(CatBondError::InvalidInput(
-                    "Monte Carlo pathwise AD is discontinuous for digital trigger or severity lanes"
-                        .into(),
-                ));
-            }
             let np = n_paths.max(1);
             let dfs: Vec<T> = self
                 .payment_times
                 .iter()
                 .map(|&t| (-self.discount_rate * T::from_f64(t)).exp())
                 .collect();
-            let accrs: Vec<T> = self
-                .payment_times
-                .iter()
-                .enumerate()
-                .map(|(i, _)| T::from_f64(*self.accrual_fractions.get(i).unwrap_or(&1.0)))
-                .collect();
             let mut p = T::zero();
             let mut l = T::zero();
+            let mut scale = 1.0;
             let mut a_prob = T::zero();
             let mut e_prob = T::zero();
-            self.for_each_mc_survival(np, seed, |i, surv, prev_surv, at, ex| {
-                let df = dfs[i];
-                let accr = accrs[i];
-                let red = if i + 1 == self.payment_times.len() {
-                    surv
-                } else {
-                    T::zero()
-                };
-                p += self.face_amount * (self.coupon_rate * accr * surv + red) * df;
-                l += self.face_amount * (prev_surv - surv) * df;
+            self.for_each_mc_survival(np, seed, |i, surv, increment, at, ex| {
+                let (payment, reduction) = self.cash(i, surv, increment, self.face_amount, dfs[i]);
+                if !(p.val() + payment.val() * scale).is_finite()
+                    || !(l.val() + reduction.val() * scale).is_finite()
+                {
+                    scale *= 0.5;
+                    p = p * 0.5;
+                    l = l * 0.5;
+                }
+                p += payment * scale;
+                l += reduction * scale;
                 if i + 1 == self.payment_times.len() {
                     a_prob += T::from_f64(at as u8 as f64);
                     e_prob += T::from_f64(ex as u8 as f64);
                 }
-            });
+            })?;
             let den = T::from_f64(np as f64);
             CatBondValuation {
-                price: p / den,
+                price: p / (den * scale),
                 attachment_prob: a_prob / den,
                 exhaustion_prob: e_prob / den,
-                expected_loss: l / den,
+                expected_loss: l / (den * scale),
             }
             .ensure_finite("Monte Carlo")
         })
+    }
+    fn validate_mc_lanes(&self) -> Result<(), CatBondError> {
+        let (lambda, sev_ad_active) = match self.peril {
+            CatPerilSpec::PoissonExponential {
+                lambda,
+                mean_severity,
+            } => (lambda, mean_severity.has_nonzero_derivative_lanes()),
+            CatPerilSpec::PoissonPareto {
+                lambda,
+                scale_xm,
+                shape_alpha,
+            } => (
+                lambda,
+                scale_xm.has_nonzero_derivative_lanes()
+                    || shape_alpha.has_nonzero_derivative_lanes(),
+            ),
+        };
+        if lambda.has_nonzero_derivative_lanes() {
+            return Err(CatBondError::InvalidInput(
+                "Monte Carlo pathwise AD is discontinuous with respect to Poisson intensity lambda"
+                    .into(),
+            ));
+        }
+        let (at, ex) = self.risk.endpoints();
+        if at.val() == ex.val()
+            && (at.has_nonzero_derivative_lanes()
+                || ex.has_nonzero_derivative_lanes()
+                || sev_ad_active)
+        {
+            return Err(CatBondError::InvalidInput(
+                "Monte Carlo pathwise AD is discontinuous for digital trigger or severity lanes"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
     fn for_each_mc_survival(
         &self,
         n_paths: usize,
         seed: u64,
         mut visit: impl FnMut(usize, T, T, bool, bool),
-    ) {
+    ) -> Result<(), CatBondError> {
+        self.validate_mc_lanes()?;
         let rng = PhiloxRng::new(seed);
         let (lambda, sev_kind, mean_severity, scale_xm, shape_alpha) = match self.peril {
             CatPerilSpec::PoissonExponential {
@@ -596,10 +579,14 @@ impl<T: Real> CatBondSpec<T> {
                 shape_alpha,
             } => (lambda, 1u8, T::zero(), scale_xm, shape_alpha),
         };
-        let inv_minus_alpha = -T::one() / shape_alpha.max_val(T::from_f64(1e-12));
+        let inv_minus_alpha = -T::one() / shape_alpha;
+        let (aa, ee) = self.risk.endpoints();
+        let overflow =
+            || CatBondError::InvalidInput("catastrophe path exceeded the Philox counter".into());
         for path in 0..n_paths {
             let mut sev = T::zero();
             let mut prev_surv = T::one();
+            let mut prev_loss = T::zero();
             let mut step = 0u32;
             for (i, &t) in self.payment_times.iter().enumerate() {
                 let prev_t = if i == 0 {
@@ -607,62 +594,59 @@ impl<T: Real> CatBondSpec<T> {
                 } else {
                     self.payment_times[i - 1]
                 };
-                let mut te = T::from_f64(prev_t);
-                loop {
-                    if lambda.val() <= 0.0 {
-                        break;
-                    }
+                let mut te = prev_t;
+                while lambda.val() > 0. && sev.val() <= ee.val() {
                     let u = rng.uniform4(path as u64, step)[0].clamp(1e-15, 1. - 1e-15);
-                    step += 1;
-                    te += T::from_f64(-u.ln()) / lambda;
-                    if te.val() > t {
+                    step = step.checked_add(1).ok_or_else(overflow)?;
+                    let next = te - u.ln() / lambda.val();
+                    if next > t {
                         break;
                     }
+                    if next <= te {
+                        return Err(CatBondError::InvalidInput(
+                            "catastrophe interarrival cannot advance the path clock".into(),
+                        ));
+                    }
+                    te = next;
                     let u2 = rng.uniform4(path as u64, step)[1].clamp(1e-15, 1. - 1e-15);
-                    step += 1;
+                    step = step.checked_add(1).ok_or_else(overflow)?;
                     sev += if sev_kind == 0 {
                         mean_severity * T::from_f64(-u2.ln())
                     } else {
-                        scale_xm * T::from_f64(u2).pow(inv_minus_alpha)
+                        // The Pareto multiplier can overflow before applying
+                        // a small scale. Keep exactly the same uniform draw.
+                        if u2.ln() * inv_minus_alpha.val() > 700. {
+                            let log = inv_minus_alpha * u2.ln();
+                            if log.val().is_infinite() {
+                                T::from_f64(f64::INFINITY)
+                            } else {
+                                let wide = Wide::from_log_product(1., log.val());
+                                T::sum_products(&[(wide, [scale_xm, (log - log.val()).exp()])])
+                            }
+                        } else {
+                            scale_xm * T::from_f64(u2).pow(inv_minus_alpha)
+                        }
                     };
                 }
-                let (surv, at, ex) = match self.risk {
-                    NotionalRisk::Digital { threshold } => {
-                        let hit = sev.val() > threshold.val();
-                        (if hit { T::zero() } else { T::one() }, hit, hit)
-                    }
-                    NotionalRisk::Proportional {
-                        attachment,
-                        exhaustion,
-                    } => {
-                        let aa = attachment;
-                        let ee = exhaustion;
-                        let gap = ee - aa;
-                        let digital_limit =
-                            gap.val() <= 1e-8 * aa.val().abs().max(ee.val().abs()).max(1.0);
-                        (
-                            if digital_limit {
-                                if sev.val() > aa.val() {
-                                    T::zero()
-                                } else {
-                                    T::one()
-                                }
-                            } else {
-                                (T::one() - (sev - aa).max_val(T::zero()) / gap)
-                                    .max_val(T::zero())
-                                    .min_val(T::one())
-                            },
-                            sev.val() > aa.val(),
-                            sev.val() > ee.val(),
-                        )
-                    }
+                let at = sev.val() > aa.val();
+                let ex = sev.val() > ee.val();
+                let (surv, loss) = if ex {
+                    (T::zero(), T::one())
+                } else if sev.val() < aa.val() || aa.val() == ee.val() {
+                    (T::one(), T::zero())
+                } else {
+                    let width = ee - aa;
+                    ((ee - sev) / width, (sev - aa) / width)
                 };
-                visit(i, surv, prev_surv, at, ex);
+                let increment = loss_increment(surv, loss, prev_surv, prev_loss);
+                visit(i, surv, increment, at, ex);
                 prev_surv = surv;
+                prev_loss = loss;
             }
         }
+        Ok(())
     }
-    fn expected_cashflows(&self) -> Vec<T> {
+    fn expected_cashflows(&self, face: T) -> Result<Vec<T>, CatBondError> {
         // Survival is independent of discounting for both peril models.
         let survivals = match self.peril {
             CatPerilSpec::PoissonExponential {
@@ -680,26 +664,18 @@ impl<T: Real> CatBondSpec<T> {
                 let mut survivals = vec![T::zero(); self.payment_times.len()];
                 self.for_each_mc_survival(4096, 0x9e3779b97f4a7c15, |i, surv, _, _, _| {
                     survivals[i] += surv;
-                });
+                })?;
                 for surv in &mut survivals {
                     *surv /= T::from_f64(4096.0);
                 }
                 survivals
             }
         };
-        survivals
+        Ok(survivals
             .into_iter()
             .enumerate()
-            .map(|(i, surv)| {
-                let accr = T::from_f64(*self.accrual_fractions.get(i).unwrap_or(&1.0));
-                let red = if i + 1 == self.payment_times.len() {
-                    surv
-                } else {
-                    T::zero()
-                };
-                self.face_amount * (self.coupon_rate * accr * surv + red)
-            })
-            .collect()
+            .map(|(i, surv)| self.cash(i, surv, T::zero(), face, T::one()).0)
+            .collect())
     }
 }
 pub fn price_analytical<T: Real>(s: &CatBondSpec<T>) -> CatBondValuation<T> {
@@ -726,111 +702,29 @@ pub fn cat_bond_z_spread<T: Real>(s: &CatBondSpec<T>, market: T) -> Result<T, St
         if !market.all_lanes_finite() || market.val() <= 0.0 {
             return Err("catastrophe-bond market price must be finite and positive".into());
         }
-        let cashflows = s.expected_cashflows();
+        // Solve per unit face when its price is representable. Otherwise
+        // retain the original absolute-cash formulation.
+        let (face, market) = if (market.val() / s.face_amount.val()).is_normal() {
+            (T::one(), market / s.face_amount)
+        } else {
+            (s.face_amount, market)
+        };
+        let cashflows = s.expected_cashflows(face).map_err(|e| e.to_string())?;
         if cashflows.iter().any(|c| !c.all_lanes_finite()) {
             return Err("catastrophe-bond expected cashflows are non-finite".into());
         }
         if !cashflows.iter().any(|c| c.val() > 0.0) {
             return Err("catastrophe-bond expected cashflows are identically zero".into());
         }
-        let primal_residual = |z: f64| -> f64 {
-            cashflows
-                .iter()
-                .zip(&s.payment_times)
-                .map(|(cf, &t)| cf.val() * (-(s.discount_rate.val() + z) * t).exp())
-                .sum::<f64>()
-                - market.val()
-        };
-        let (mut lo, mut hi) = (-1.0_f64, 1.0_f64);
-        let mut f_lo = primal_residual(lo);
-        let mut f_hi = primal_residual(hi);
-        for _ in 0..64 {
-            if f_lo.is_finite() && f_lo >= 0.0 {
-                break;
-            }
-            let step = (hi - lo).max(1.0);
-            let cand = lo - step;
-            let f_cand = primal_residual(cand);
-            if f_cand.is_finite() {
-                if f_lo.is_finite() && f_lo < 0.0 {
-                    hi = lo;
-                    f_hi = f_lo;
-                }
-                lo = cand;
-                f_lo = f_cand;
-            } else {
-                let mut good = if f_lo.is_finite() { lo } else { hi };
-                let mut bad = cand;
-                for _ in 0..64 {
-                    let mid = 0.5 * (good + bad);
-                    if mid == good || mid == bad {
-                        break;
-                    }
-                    let fm = primal_residual(mid);
-                    if fm.is_finite() {
-                        good = mid;
-                        if fm >= 0.0 {
-                            lo = mid;
-                            f_lo = fm;
-                            break;
-                        }
-                    } else {
-                        bad = mid;
-                    }
-                }
-                if !f_lo.is_finite() || f_lo < 0.0 {
-                    lo = good;
-                    f_lo = primal_residual(lo);
-                }
-                break;
-            }
-        }
-        for _ in 0..64 {
-            if f_hi.is_finite() && f_hi <= 0.0 {
-                break;
-            }
-            let step = (hi - lo).max(1.0);
-            let cand = hi + step;
-            let f_cand = primal_residual(cand);
-            if !f_cand.is_finite() {
-                break;
-            }
-            if f_hi > 0.0 {
-                lo = hi;
-                f_lo = f_hi;
-            }
-            hi = cand;
-            f_hi = f_cand;
-        }
-        if !f_lo.is_finite() || !f_hi.is_finite() || f_lo < 0.0 || f_hi > 0.0 {
-            return Err("catastrophe-bond z-spread root could not be bracketed".into());
-        }
-        ql_math::brent_solve_ad_analytic(
-            |z: T| {
-                cashflows
-                    .iter()
-                    .zip(&s.payment_times)
-                    .fold(T::zero(), |sum, (&cashflow, &t)| {
-                        sum + cashflow * (-(s.discount_rate + z) * t).exp()
-                    })
-                    - market
-            },
-            |z| {
-                let mut fx = T::zero();
-                let mut fxx = 0.0;
-                for (&cashflow, &t) in cashflows.iter().zip(&s.payment_times) {
-                    let discounted = cashflow * (-(s.discount_rate + T::from_f64(z)) * t).exp();
-                    fx -= discounted * t;
-                    fxx += discounted.val() * t * t;
-                }
-                (fx, fxx)
-            },
-            lo,
-            hi,
-            1e-12,
-            200,
+        crate::mbs_cmo_path_oas::fitted_spread(
+            &cashflows,
+            |i| s.payment_times[i],
+            T::one(),
+            s.discount_rate,
+            T::zero(),
+            market,
         )
-        .map_err(|e| e.to_string())
+        .ok_or_else(|| "catastrophe-bond z-spread root could not be bracketed".into())
     })
 }
 

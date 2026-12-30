@@ -146,6 +146,10 @@ pub use dynamic_capital_kva::*;
 
 #[inline]
 pub(crate) fn bachelier_pos_mean<T: ql_ad::Real>(mu: T, sigma: T) -> T {
-    let z = mu / sigma;
-    mu * z.norm_cdf() + sigma * z.norm_pdf()
+    if sigma.val() == 0.0 {
+        return mu.max_val(T::zero());
+    }
+    // Keep the historical signed continuation for negative widths.
+    let sign = if sigma.val() < 0.0 { -1.0 } else { 1.0 };
+    ql_vol::bachelier_price(mu * sign, T::zero(), sigma * sign, T::one(), T::one(), true) * sign
 }

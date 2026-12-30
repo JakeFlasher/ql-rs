@@ -179,10 +179,22 @@ impl PeriodicSwaptionPrior {
                     continue;
                 }
                 let lo = if h == 0 { 0. } else { self.resets[h - 1] };
-                let var = shape
-                    .variance(lo, self.resets[h], reset)
-                    .map_err(|_| MarketModelError::Numerical)?;
-                let sd = gain * var.sqrt();
+                let hi = self.resets[h];
+                let sd = match shape.variance(lo, hi, reset) {
+                    Ok(var) if var < 0. => return Err(MarketModelError::Numerical),
+                    Ok(var) if var.is_normal() => gain * var.sqrt(),
+                    _ => {
+                        // Integrated variance can underflow on a short slab
+                        // while its annual RMS and scaled loading both survive.
+                        let rms = shape
+                            .volatility(lo, hi, reset)
+                            .map_err(|_| MarketModelError::Numerical)?;
+                        ql_ad::sum_products(&[(
+                            ql_ad::ScaledJetCoeff::from_f64(gain),
+                            [rms, (hi - lo).sqrt()],
+                        )])
+                    }
+                };
                 if !sd.is_finite() {
                     return Err(MarketModelError::Numerical);
                 }
@@ -211,17 +223,7 @@ fn positive_ratio(v: f64, scale: f64, rms: f64) -> Result<f64> {
     if v == 0. {
         return Ok(0.);
     }
-    let x = (v / rms) * scale;
-    let x = if x.is_normal() {
-        x
-    } else {
-        let alternative = (v * scale) / rms;
-        if alternative.is_finite() && alternative > 0. {
-            alternative
-        } else {
-            x
-        }
-    };
+    let x = ql_math::scaled_math::mul_ratio(scale, v, rms);
     (x > 0. && x.is_finite())
         .then_some(x)
         .ok_or(MarketModelError::Numerical)

@@ -2420,3 +2420,392 @@ fn price_swaption_rejects_mismatched_target_swap_and_to_normal_vol_rolls_back_ta
     let mut tape: ArenaTape = guard.stop().unwrap();
     tape.clear();
 }
+
+#[test]
+fn fixed_atm_zero_volatility_retains_normal_vega_on_the_reverse_tape() {
+    let guard = TapeScope::guard_with_hessian();
+    let [f, k, v, s] = TapeScope::with_active(|t| [0.03, 0.03, 0., 0.01].map(|x| t.input(x)));
+    let convert = |strike| {
+        to_normal_annual_vol(
+            f,
+            strike,
+            1.,
+            SwaptionVolQuote {
+                model: OptionletModel::ShiftedLognormal { shift: s },
+                volatility: v,
+            },
+        )
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        convert(k),
+        Err(TenorVolError::Optionlet(
+            ql_vol::OptionletError::NotIdentified
+        ))
+    ));
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+    let value = convert(f).unwrap();
+    let (_, g, h) = guard
+        .stop()
+        .unwrap()
+        .value_grad_and_hessian(&value, &[f, s, v]);
+    assert_eq!(g, [0., 0., 0.04]);
+    assert_eq!((h[0][2], h[1][2]), (1., 1.));
+}
+
+#[test]
+fn optionlet_failures_restore_the_callers_tape() {
+    let _guard = TapeScope::guard_with_hessian();
+    let rate = TapeScope::with_active(|t| t.input(0.02));
+    let c = ql_curves::FlatForwardCurve::new(today(), rate);
+    let cal = Arc::new(BitsetCalendar::target());
+    let ib = make_ibor(3, 2, &cal);
+    let it = make_ibor(6, 2, &cal);
+    let hb = IndexFixings::empty(&ib);
+    let ht = IndexFixings::empty(&it);
+    let mb = IndexMarket {
+        as_of: today(),
+        history: &hb,
+        policy: Default::default(),
+        forward: &c,
+        curve_clock: &ACT365,
+    };
+    let mt = IndexMarket { history: &ht, ..mb };
+    let tr = TenorOptionletTransport::new(ib, it, today(), ACT365).unwrap();
+    let date = today().add_days(1);
+    let mark = || TapeScope::with_active(|t| (t.len(), t.mark()));
+    let section = tr
+        .section(
+            date,
+            &mb,
+            &mt,
+            &TenorOptionletCorrelation::constant_off_diagonal(2, rate),
+        )
+        .unwrap();
+    let bad = TenorOptionletCorrelation::constant_off_diagonal(2, ql_ad::TapeVar::from_f64(1.1));
+    TapeScope::set_mark();
+    let before_bad = mark();
+    assert!(matches!(
+        tr.section(date, &mb, &mt, &bad),
+        Err(TenorVolError::InvalidCorrelation)
+    ));
+    assert_eq!(mark(), before_bad);
+    let mut calls = 0;
+    let quote = section.volatility(rate, |_, k| {
+        calls += 1;
+        if calls == 2 {
+            return Err(TenorVolError::InvalidVolatility);
+        }
+        Ok(SwaptionVolQuote {
+            model: OptionletModel::Normal,
+            volatility: k * 0.1,
+        })
+    });
+    assert!(quote.is_err() && calls == 2);
+    assert_eq!(mark(), before_bad);
+    let smile = LagrangeCubicOptionletSmile::new(
+        today(),
+        ACT365,
+        vec![date, date.add_days(1)],
+        vec![0., 0.01],
+        vec![vec![0.01, 0.]; 2],
+        OptionletModel::Normal,
+    )
+    .unwrap();
+    assert!(smile.quote(date, rate).is_err());
+    assert_eq!(mark(), before_bad);
+}
+
+#[test]
+fn optionlet_transport_keeps_tiny_and_large_component_scales() {
+    let cal = Arc::new(BitsetCalendar::target());
+    let ib = make_ibor(3, 2, &cal);
+    let it = make_ibor(6, 2, &cal);
+    let hb = IndexFixings::empty(&ib);
+    let ht = IndexFixings::empty(&it);
+    let c = ql_curves::FlatForwardCurve::new(today(), -0.007);
+    let mb = IndexMarket {
+        as_of: today(),
+        history: &hb,
+        policy: Default::default(),
+        forward: &c,
+        curve_clock: &ACT365,
+    };
+    let mt = IndexMarket { history: &ht, ..mb };
+    let tr = TenorOptionletTransport::new(ib.clone(), it, today(), ACT365).unwrap();
+    let d = today().add_days(1);
+    for rho in [1., -1.] {
+        let mut sec = tr
+            .section(
+                d,
+                &mb,
+                &mt,
+                &TenorOptionletCorrelation::constant_off_diagonal(2, rho),
+            )
+            .unwrap();
+        for sigma in [1e-200, 1., 1e200] {
+            let vols = [sigma, sigma * (1. + 1e-9)];
+            let wa = sec.components[0].weight;
+            let wb = sec.components[1].weight;
+            let a = vols[0] / wa;
+            let b = vols[1] / wb;
+            let expected = (wa * a + rho * (wb * b)).abs();
+            let vol = sec
+                .volatility(0., |fix, _| {
+                    Ok(SwaptionVolQuote {
+                        model: OptionletModel::Normal,
+                        volatility: if fix == sec.components[0].fixing_date {
+                            a
+                        } else {
+                            b
+                        },
+                    })
+                })
+                .unwrap();
+            assert!((vol / expected - 1.).abs() < 1e-13, "{vol} vs {expected}");
+        }
+        sec.components.push(sec.components[0]);
+        assert!(
+            sec.volatility(0., |_, _| Ok(SwaptionVolQuote {
+                model: OptionletModel::Normal,
+                volatility: 0.01
+            }))
+            .is_err()
+        );
+    }
+    let target = make_ibor(9, 2, &cal);
+    let history = IndexFixings::empty(&target);
+    let nine = IndexMarket {
+        history: &history,
+        ..mb
+    };
+    let transport = TenorOptionletTransport::new(ib, target, today(), ACT365).unwrap();
+    let corr = TenorOptionletCorrelation::Matrix(vec![
+        vec![1., 1., -1.],
+        vec![1., 1., -1.],
+        vec![-1., -1., 1.],
+    ]);
+    let sec = transport.section(d, &mb, &nine, &corr).unwrap();
+    let sizes = [0.2, 0.3, 0.5000000001];
+    let actual = sec
+        .volatility(0., |date, _| {
+            let i = sec
+                .components
+                .iter()
+                .position(|c| c.fixing_date == date)
+                .unwrap();
+            Ok(SwaptionVolQuote {
+                model: OptionletModel::Normal,
+                volatility: sizes[i] / sec.components[i].weight,
+            })
+        })
+        .unwrap();
+    assert!((actual - 1e-10).abs() < 2e-16, "{actual}");
+}
+
+#[test]
+fn correlation_fit_rejects_nonfinite_boxes_and_guesses_before_requesting_quotes() {
+    let cal = Arc::new(BitsetCalendar::target());
+    let ib = make_ibor(3, 2, &cal);
+    let it = make_ibor(6, 2, &cal);
+    let hb = IndexFixings::empty(&ib);
+    let ht = IndexFixings::empty(&it);
+    let c = ql_curves::FlatForwardCurve::new(today(), 0.02);
+    let mb = IndexMarket {
+        as_of: today(),
+        history: &hb,
+        policy: Default::default(),
+        forward: &c,
+        curve_clock: &ACT365,
+    };
+    let mt = IndexMarket { history: &ht, ..mb };
+    let target = TenorCorrelationTarget {
+        target_index: it,
+        fixing_date: today().add_days(1),
+        strike: None,
+        target_normal_vol: 0.01,
+    };
+    for cfg in [
+        TenorCorrelationFitConfig {
+            rho_bounds: (f64::NAN, 0.9),
+            ..Default::default()
+        },
+        TenorCorrelationFitConfig {
+            beta_bounds: (0., f64::INFINITY),
+            ..Default::default()
+        },
+        TenorCorrelationFitConfig {
+            initial_guesses: vec![(0.2, f64::NAN)],
+            ..Default::default()
+        },
+    ] {
+        let mut calls = 0;
+        let result = calibrate_tenor_optionlet_correlation(
+            ib.clone(),
+            today(),
+            ACT365,
+            &mb,
+            &[(target.clone(), &mt), (target.clone(), &mt)],
+            |_, _| {
+                calls += 1;
+                Ok(SwaptionVolQuote {
+                    model: OptionletModel::Normal,
+                    volatility: 0.01,
+                })
+            },
+            &cfg,
+        );
+        assert!(matches!(result, Err(TenorVolError::InvalidCorrelation)));
+        assert_eq!(calls, 0);
+    }
+}
+
+#[test]
+fn payment_lagged_basis_reconstructs_small_signed_ibor_cash() {
+    let cal = Arc::new(BitsetCalendar::target());
+    let ib = make_ibor(3, 2, &cal);
+    let hb = IndexFixings::empty(&ib);
+    let obs = ib.resolve(today().add_days(1)).unwrap();
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: BusinessDayConvention::Following,
+        lag_business_days: 3,
+    };
+    let date = pay.pay(obs.maturity_date).unwrap();
+    let c = IborCoupon::resolve(
+        ib,
+        obs.value_date,
+        obs.maturity_date,
+        date,
+        ACT360,
+        None,
+        IborCouponConvention::default(),
+    )
+    .unwrap();
+    for r in [-1e-20, 1e-20] {
+        let fwd = ql_curves::FlatForwardCurve::new(today(), Dual2::<2>::variable(r, 0));
+        let m = IndexMarket {
+            as_of: today(),
+            history: &hb,
+            policy: Default::default(),
+            forward: &fwd,
+            curve_clock: &ACT365,
+        };
+        let disc = ql_curves::FlatForwardCurve::new(today(), Dual2::<2>::variable(-r * 2., 1));
+        let expected = c.value(&m, 1., Dual2::one(), Dual2::zero()).unwrap().amount
+            * disc.discount_factor(ACT365.year_fraction(today(), date, None, None));
+        for mode in [
+            TenorBasisSpreadMode::Continuous,
+            TenorBasisSpreadMode::SimpleAdditive,
+        ] {
+            let leg = TenorIborLegCashFlows::resolve(
+                std::slice::from_ref(&c),
+                &[1.],
+                pay,
+                &m,
+                &disc,
+                &ACT365,
+                mode,
+            )
+            .unwrap();
+            let pv = leg.equivalent_pv(&disc, &ACT365).unwrap();
+            assert!(
+                (pv.val / expected.val - 1.).abs() < 2e-14,
+                "{mode:?} {pv:?} vs {expected:?}"
+            );
+            for i in 0..2 {
+                assert!((pv.d1[i] - expected.d1[i]).abs() < 2e-15);
+                for j in 0..2 {
+                    assert!((pv.d2[i][j] - expected.d2[i][j]).abs() < 2e-15);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn correlation_fit_keeps_the_same_parameters_when_all_quote_units_change() {
+    let cal = Arc::new(BitsetCalendar::target());
+    let base = make_ibor(3, 2, &cal);
+    let targets = [6, 12, 18].map(|tenor| make_ibor(tenor, 2, &cal));
+    let hb = IndexFixings::empty(&base);
+    let hs = targets.each_ref().map(|idx| IndexFixings::empty(idx));
+    let curve = Curve::flat(today(), 0.02);
+    let mb = IndexMarket {
+        as_of: today(),
+        history: &hb,
+        forward: &curve,
+        curve_clock: &ACT365,
+        policy: Default::default(),
+    };
+    let markets = hs.each_ref().map(|h| IndexMarket { history: h, ..mb });
+    let fixing = today().add_days(1);
+    let loadings: Vec<_> = targets
+        .iter()
+        .zip(&markets)
+        .map(|(index, market)| {
+            let tr =
+                TenorOptionletTransport::new(base.clone(), index.clone(), today(), ACT365).unwrap();
+            let sec = tr
+                .section(
+                    fixing,
+                    &mb,
+                    market,
+                    &TenorOptionletCorrelation::ExponentialDecay {
+                        rho_inf: 0.3,
+                        beta: 0.84,
+                    },
+                )
+                .unwrap();
+            let mut variance = 0.;
+            for a in &sec.components {
+                for b in &sec.components {
+                    let rho = 0.3 + 0.7 * (-0.84 * (a.start_time - b.start_time).abs()).exp();
+                    variance += a.weight * b.weight * rho;
+                }
+            }
+            variance.sqrt()
+        })
+        .collect();
+    for sigma in [0.01, 1e-310, 1e-200, 1e200, 1e308] {
+        let quotes = targets
+            .iter()
+            .zip(&markets)
+            .zip(&loadings)
+            .map(|((index, m), factor)| {
+                (
+                    TenorCorrelationTarget {
+                        target_index: index.clone(),
+                        fixing_date: fixing,
+                        strike: None,
+                        target_normal_vol: sigma * factor,
+                    },
+                    m,
+                )
+            })
+            .collect::<Vec<_>>();
+        let fit = calibrate_tenor_optionlet_correlation(
+            base.clone(),
+            today(),
+            ACT365,
+            &mb,
+            &quotes,
+            |_, _| {
+                Ok(SwaptionVolQuote {
+                    model: OptionletModel::Normal,
+                    volatility: sigma,
+                })
+            },
+            &TenorCorrelationFitConfig {
+                max_quote_error: sigma * 1e-9,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("sigma={sigma:e} {e:?}"));
+        assert!(
+            (fit.rho_inf - 0.3).abs() < 2e-8 && (fit.beta - 0.84).abs() < 2e-8,
+            "{fit:?}"
+        );
+        assert!(fit.rms_error.is_finite() && fit.singular_values[1] > 0.);
+    }
+}

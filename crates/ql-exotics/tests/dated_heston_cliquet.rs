@@ -45,6 +45,78 @@ fn trade(side: OptionType, u: ForwardStartUnits, global: Option<(f64, f64)>) -> 
 }
 
 #[test]
+fn log_carry_below_a_discount_ulp_survives_the_reset_and_settlement_lag() {
+    use ql_exotics::DatedHestonForwardStart;
+    let dividends = curve(0.);
+    let history = EquityFixings::empty(&index());
+    let cfg = ForwardStartIntegration::default();
+    for (r, side) in [(1e-20, OptionType::Call), (-1e-16, OptionType::Put)] {
+        let funding = EquityDiscountCurve::from_log_discounts(
+            d(0),
+            DayCounter::Act365Fixed,
+            vec![(d(200), -r), (d(251), -r)],
+        )
+        .unwrap();
+        let m = HestonEquityMarket {
+            spot: 100.,
+            params: HestonParams {
+                v0: 0.,
+                theta: 0.,
+                ..params()
+            },
+            model_clock: &DayCounter::Act365Fixed,
+            funding: &funding,
+            dividends: &dividends,
+        };
+        for day in [0, 40] {
+            let reset = d(day);
+            for units in [ForwardStartUnits::Currency, ForwardStartUnits::Ratio] {
+                let n = 1e18;
+                let f = DatedHestonForwardStart::new(
+                    index(),
+                    (reset, d(200), d(251)),
+                    1.,
+                    n,
+                    side,
+                    units,
+                )
+                .unwrap();
+                let c = DatedHestonCliquet::new(
+                    index(),
+                    vec![reset, d(200)],
+                    d(251),
+                    side,
+                    units,
+                    CliquetBounds {
+                        local: (0., 0.1),
+                        global: None,
+                    },
+                    n,
+                )
+                .unwrap();
+                let interval = r * (1. - day as f64 / 200.);
+                let want = n * match units {
+                    ForwardStartUnits::Currency => m.spot * (-interval).exp_m1().abs(),
+                    ForwardStartUnits::Ratio => (-r).exp() * interval.exp_m1().abs(),
+                };
+                let mc = CliquetMonteCarlo {
+                    steps_per_interval: 1,
+                    pairs: 2,
+                    seed: 1,
+                };
+                for price in [
+                    f.price(d(0), &m, &history, true, cfg).unwrap().price,
+                    c.price_local(d(0), &m, &history, true, cfg).unwrap().price,
+                    c.price_mc(d(0), &m, &history, true, mc).unwrap().price,
+                ] {
+                    assert!((price / want - 1.).abs() < 1e-14, "{price} vs {want}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn same_draw_cliquets_match_quantlib_qe_paths_and_pair_standard_errors() {
     let (df, dq) = (curve(0.034), curve(0.013));
     let fix = EquityFixings::empty(&index());
@@ -373,5 +445,100 @@ fn tight_positive_width_coupons_survive_unrepresentable_strike_difference() {
                 price.price
             );
         }
+    }
+}
+
+#[test]
+fn uncapped_currency_changes_telescope_without_losing_the_small_endpoints() {
+    let flat = curve(0.);
+    let m = HestonEquityMarket {
+        spot: f64::NAN,
+        params: params(),
+        funding: &flat,
+        dividends: &flat,
+        model_clock: &DayCounter::Act365Fixed,
+    };
+    let h =
+        EquityFixings::try_new(&index(), vec![(d(43), 1.), (d(143), 1e18), (d(238), 2.)]).unwrap();
+    let deal = DatedHestonCliquet::new(
+        index(),
+        vec![d(43), d(143), d(238)],
+        d(251),
+        OptionType::Call,
+        ForwardStartUnits::Currency,
+        CliquetBounds {
+            local: (-1., 1e20),
+            global: None,
+        },
+        1.,
+    )
+    .unwrap();
+    let p = deal
+        .price_local(d(240), &m, &h, true, ForwardStartIntegration::default())
+        .unwrap();
+    let q = deal
+        .price_mc(
+            d(240),
+            &m,
+            &h,
+            true,
+            CliquetMonteCarlo {
+                steps_per_interval: 0,
+                pairs: 0,
+                seed: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(p.price, 1.);
+    assert_eq!(q.price, p.price);
+}
+
+#[test]
+fn known_resets_can_fix_the_final_payment_before_the_last_observation() {
+    let flat = curve(0.);
+    let m = HestonEquityMarket {
+        spot: f64::NAN,
+        params: params(),
+        funding: &flat,
+        dividends: &flat,
+        model_clock: &DayCounter::Act365Fixed,
+    };
+    let h = EquityFixings::try_new(&index(), vec![(d(43), 100.), (d(143), 120.)]).unwrap();
+    let forced = trade(OptionType::Call, ForwardStartUnits::Ratio, Some((0., 0.04)));
+    let fixed = DatedHestonCliquet::new(
+        index(),
+        vec![d(43), d(143), d(238)],
+        d(251),
+        OptionType::Call,
+        ForwardStartUnits::Currency,
+        CliquetBounds {
+            local: (0.25, 0.25),
+            global: None,
+        },
+        1.,
+    )
+    .unwrap();
+    // The first return already gives .12. The second can subtract at most .065.
+    // The currency coupon only uses reset levels, so even after expiry no final fixing is needed.
+    for (deal, t, expected) in [(&forced, 150, 0.08), (&fixed, 150, 55.), (&fixed, 240, 55.)] {
+        let p = deal
+            .price_local(d(t), &m, &h, true, ForwardStartIntegration::default())
+            .unwrap();
+        let q = deal
+            .price_mc(
+                d(t),
+                &m,
+                &h,
+                true,
+                CliquetMonteCarlo {
+                    steps_per_interval: 0,
+                    pairs: 0,
+                    seed: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(p.price, expected);
+        assert_eq!(q.price, p.price);
+        assert_eq!(q.pairs, 0);
     }
 }

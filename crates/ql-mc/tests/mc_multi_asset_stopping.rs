@@ -92,6 +92,69 @@ fn pagoda_option_matches_cpp_quantlib_cached_value_and_normalized_bounds() {
 }
 
 #[test]
+fn checked_pagoda_preserves_perfect_and_near_perfect_return_contrasts() {
+    let mut spec = PagodaOptionSpec::quantlib(
+        vec![100.; 3],
+        vec![0.2; 3],
+        vec![0.; 3],
+        0.,
+        vec![],
+        vec![1.],
+        1e9,
+        1.,
+        4096,
+        23,
+    );
+    let price = |s: &mut PagodaOptionSpec, i: usize, j: usize, k: usize, rho: f64, loading: f64| {
+        let mut matrix = vec![vec![0.5; 3]; 3];
+        for (u, row) in matrix.iter_mut().enumerate() {
+            row[u] = 1.;
+        }
+        matrix[i][j] = rho;
+        matrix[j][i] = rho;
+        matrix[i][k] = loading;
+        matrix[k][i] = loading;
+        let mut weights = vec![0.; 3];
+        weights[i] = 1e8;
+        weights[j] = -1e8;
+        s.weights = Some(weights);
+        s.correlation = matrix;
+        price_mc_pagoda_option(s)
+    };
+    for root in [CorrelationRootKind::Spectral, CorrelationRootKind::Cholesky] {
+        spec.correlation_root = root;
+        for (i, j, k) in [
+            (0, 1, 2),
+            (0, 2, 1),
+            (1, 0, 2),
+            (1, 2, 0),
+            (2, 0, 1),
+            (2, 1, 0),
+        ] {
+            for sign in [1., -1.] {
+                assert!(matches!(
+                    price(&mut spec, i, j, k, sign, sign * 0.500_000_1),
+                    Err(MultiAssetMcError::InvalidCorrelation(_))
+                ));
+                assert!(matches!(
+                    price(&mut spec, i, j, k, sign * 1_f64.next_up(), sign * 0.5),
+                    Err(MultiAssetMcError::InvalidCorrelation(_))
+                ));
+            }
+            let exact = price(&mut spec, i, j, k, 1., 0.5).unwrap();
+            assert_eq!((exact.price, exact.std_error), (0., 0.));
+        }
+        // Zero rates, identical single-period marginals and a floor at
+        // zero give an exchange option. At this tiny spread volatility
+        // Margrabe's price agrees with its linear term to rounding.
+        let rho = 1_f64.next_down();
+        let tiny = price(&mut spec, 1, 2, 0, rho, 0.5).unwrap();
+        let expected = 1e8 * 0.2 * ((1. - rho) / std::f64::consts::PI).sqrt();
+        assert!((tiny.price - expected).abs() < 5. * tiny.std_error);
+    }
+}
+
+#[test]
 fn pagoda_preserves_tiny_returns_and_does_not_cap_invalid_performance() {
     let mut spec = PagodaOptionSpec::normalized(
         vec![100.],
@@ -619,6 +682,325 @@ fn single_asset_ad<T: Real>(spec: &McAmericanBasketSpec) -> McAmericanBasketAdSp
         valuation_seed: spec.seed.wrapping_add(1_000_003),
         qmc_skip_paths: 0,
     }
+}
+
+#[test]
+fn deterministic_basket_dates_and_greeks_survive_a_singular_basis() {
+    let d = 6;
+    let exact = (0..=6)
+        .map(|k| {
+            let t = f64::from(k);
+            100. * (-0.2 * t).exp() - 90. * (-0.5 * t).exp()
+        })
+        .fold(0., f64::max);
+    for n_calibration_paths in [8, 32] {
+        let r = price_mc_american_basket(&McAmericanBasketSpec {
+            spots: vec![90.; d],
+            vols: vec![0.; d],
+            divs: vec![0.5; d],
+            rate: 0.2,
+            correlation: (0..d)
+                .map(|i| (0..d).map(|j| f64::from(i == j)).collect())
+                .collect(),
+            expiry: 6.,
+            n_steps: 6,
+            n_calibration_paths,
+            n_valuation_paths: 16,
+            ..deep_itm_put()
+        })
+        .unwrap();
+        assert!((r.price - exact).abs() < 1e-12, "{r:?}");
+        assert!((r.in_sample_price - exact).abs() < 1e-12);
+        assert_eq!(r.std_error, 0.);
+        // The maximum is in year three.
+        assert!((r.deltas.iter().sum::<f64>() + (-1.5_f64).exp()).abs() < 1e-13);
+        assert!((r.rho + 300. * (-0.6_f64).exp()).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn duplicate_assets_cannot_remove_a_regression_date() {
+    // All four assets have exactly the same Philox draws and dynamics.
+    let price = |d| {
+        price_mc_american_basket(&McAmericanBasketSpec {
+            spots: vec![90.; d],
+            vols: vec![0.25; d],
+            divs: vec![0.005; d],
+            rate: 0.1,
+            correlation: vec![vec![1.; d]; d],
+            expiry: 2.,
+            n_steps: 4,
+            n_calibration_paths: 32,
+            n_valuation_paths: 1024,
+            basis_degree: 3,
+            seed: 9,
+            ..deep_itm_put()
+        })
+        .unwrap()
+    };
+    let single = price(1);
+    let basket = price(4);
+    assert_eq!(basket.policy.basis_len(), 36);
+    assert!((basket.price - single.price).abs() < 1e-12);
+    assert_eq!(
+        basket.early_exercise_probability,
+        single.early_exercise_probability
+    );
+    assert!((basket.deltas.iter().sum::<f64>() - single.deltas[0]).abs() < 1e-12);
+    assert!((basket.vegas.iter().sum::<f64>() - single.vegas[0]).abs() < 1e-12);
+}
+
+#[test]
+fn basket_regression_preserves_stopping_decisions_across_cash_units() {
+    let put = McAmericanBasketSpec {
+        spots: vec![95.],
+        vols: vec![0.4],
+        rate: 0.1,
+        expiry: 1.,
+        n_steps: 6,
+        n_calibration_paths: 512,
+        n_valuation_paths: 1024,
+        seed: 7,
+        ..deep_itm_put()
+    };
+    let spread = McAmericanBasketSpec {
+        spots: vec![95., 100.],
+        vols: vec![0.4, 0.35],
+        divs: vec![0., 0.12],
+        correlation: vec![vec![1., 0.4], vec![0.4, 1.]],
+        strike: 0.,
+        payoff_kind: BasketPayoffKind::Spread,
+        polynomial_kind: LsmPolynomialKind::Laguerre,
+        ..put.clone()
+    };
+    for spec in [put, spread] {
+        let expected = price_mc_american_basket(&spec).unwrap();
+        for unit in [1e-14, 1e-170, 1e170] {
+            let scaled = McAmericanBasketSpec {
+                spots: spec.spots.iter().map(|s| s * unit).collect(),
+                strike: spec.strike * unit,
+                ..spec.clone()
+            };
+            let result = price_mc_american_basket(&scaled).unwrap();
+            assert!((result.price / unit - expected.price).abs() < 1e-11);
+            assert!((result.std_error / unit - expected.std_error).abs() < 1e-12);
+            assert!((result.in_sample_price / unit - expected.in_sample_price).abs() < 1e-11);
+            assert_eq!(
+                result.early_exercise_probability,
+                expected.early_exercise_probability
+            );
+            assert_eq!(result.deltas, expected.deltas);
+        }
+    }
+}
+
+#[test]
+fn nonfinite_continuation_does_not_silently_exercise_or_continue() {
+    let spec = McAmericanBasketSpec {
+        n_steps: 2,
+        n_calibration_paths: 8,
+        n_valuation_paths: 3,
+        ..deep_itm_put()
+    };
+    let mut policy = calibrate_mc_american_basket_policy(&spec).unwrap();
+    policy.in_sample_continuation = 100.;
+    policy.state_scale = f64::MAX;
+    assert!(price_mc_american_basket_with_policy(&spec, &policy).is_err());
+    let _guard = TapeScope::guard();
+    let mut ad = single_asset_ad::<TapeVar>(&spec);
+    ad.spots[0] = TapeScope::with_active(|t| t.input(spec.spots[0]));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(price_mc_american_basket_ad(&ad, &policy).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn weighted_basket_and_pagoda_retain_the_residual_between_offsetting_legs() {
+    let weights = vec![1e20, 1., -1e20];
+    let spec = McAmericanBasketSpec {
+        spots: vec![1.; 3],
+        vols: vec![0.; 3],
+        divs: vec![0.; 3],
+        rate: 0.,
+        strike: 0.5,
+        expiry: 1.,
+        is_call: true,
+        correlation: vec![vec![1., 0., 0.], vec![0., 1., 0.], vec![0., 0., 1.]],
+        payoff_kind: BasketPayoffKind::Weighted(weights.clone()),
+        n_calibration_paths: 4,
+        n_valuation_paths: 5,
+        ..deep_itm_put()
+    };
+    let call = price_mc_american_basket(&spec).unwrap();
+    assert_eq!(call.price, 0.5);
+    assert_eq!(call.deltas, weights);
+    let pagoda = PagodaOptionSpec::normalized(
+        spec.spots,
+        spec.vols,
+        vec![-std::f64::consts::LN_2; 3],
+        0.,
+        spec.correlation,
+        vec![1.],
+        weights,
+        1.,
+        0.,
+        5,
+        7,
+    );
+    let pv = price_mc_pagoda_option(&pagoda).unwrap();
+    assert_eq!((pv.price, pv.std_error), (1., 0.));
+}
+
+#[test]
+fn sub_ulp_atm_movements_survive_an_antithetic_basket_path() {
+    use ql_mc::PhiloxRng;
+    let vol = 1e-20;
+    let price = |payoff_kind, strike| {
+        price_mc_american_basket(&McAmericanBasketSpec {
+            spots: vec![1.; 2],
+            vols: vec![vol; 2],
+            divs: vec![0.; 2],
+            rate: 0.,
+            strike,
+            expiry: 1.,
+            is_call: true,
+            payoff_kind,
+            correlation: vec![vec![1., 0.], vec![0., 1.]],
+            n_calibration_paths: 64,
+            n_valuation_paths: 256,
+            ..deep_itm_put()
+        })
+        .unwrap()
+    };
+    for (kind, strike, loading) in [
+        (BasketPayoffKind::EqualWeight, 1., [0.5, 0.5]),
+        (BasketPayoffKind::Spread, 0., [1., -1.]),
+        (BasketPayoffKind::Weighted(vec![2., -1.]), 1., [2., -1.]),
+    ] {
+        let r = price(kind, strike);
+        for (price, seed, n) in [(r.in_sample_price, 42, 64), (r.price, 42 + 1_000_003, 256)] {
+            let rng = PhiloxRng::new(seed);
+            let expected = (0..n / 2)
+                .map(|p| {
+                    let z = rng.normal4(p, 0);
+                    (loading[0] * z[0] + loading[1] * z[1]).abs()
+                })
+                .sum::<f64>()
+                / n as f64;
+            assert!((price / vol - expected).abs() < 1e-14);
+        }
+        assert_eq!(r.deltas, loading.map(|w| w * 0.5));
+        assert_eq!(r.early_exercise_probability, 0.5);
+    }
+
+    // On each path the best-of and worst-of calls partition two plain calls.
+    let min = price(BasketPayoffKind::MinOf, 1.);
+    let max = price(BasketPayoffKind::MaxOf, 1.);
+    let rng = PhiloxRng::new(42 + 1_000_003);
+    let total = (0..128)
+        .map(|p| {
+            let z = rng.normal4(p, 0);
+            z[0].abs() + z[1].abs()
+        })
+        .sum::<f64>()
+        / 256.;
+    assert!(((min.price + max.price) / vol - total).abs() < 1e-14);
+    for i in 0..2 {
+        assert_eq!(min.deltas[i] + max.deltas[i], 0.5);
+    }
+}
+
+#[test]
+fn basket_continuation_respects_the_intercept_normal_equation() {
+    let s = McAmericanBasketSpec {
+        spots: vec![1.],
+        vols: vec![1e-17],
+        rate: 0.,
+        strike: 1.,
+        expiry: 1.,
+        is_call: true,
+        n_steps: 4,
+        n_calibration_paths: 64,
+        basis_degree: 1,
+        seed: 7,
+        ..deep_itm_put()
+    };
+    let policy = calibrate_mc_american_basket_policy(&s).unwrap();
+    let beta = &policy.coeffs[3];
+    let rng = ql_mc::PhiloxRng::new(s.seed);
+    // At the last regression date, the target is the terminal payoff.
+    let (mut residual, mut target) = (0., 0.);
+    for pair in 0..32 {
+        let prior = (0..3).map(|j| rng.normal4(pair, j)[0]).sum::<f64>();
+        let sign = prior.signum();
+        let level = |shock: f64| (sign * shock * 0.5 * s.vols[0]).exp_m1();
+        let ex = level(prior);
+        let y = level(prior + rng.normal4(pair, 3)[0]).max(0.);
+        target += y;
+        residual += y - (beta[0] + beta[1] * (1. + ex) + beta[2] * ex);
+    }
+    assert!((residual / target).abs() < 1e-12, "{residual} vs {target}");
+}
+
+#[test]
+fn basket_discount_and_variance_are_invariant_to_short_time_units() {
+    let price = |rate, vol, expiry| {
+        let m = McAmericanBasketSpec {
+            spots: vec![100.],
+            vols: vec![vol],
+            rate,
+            expiry,
+            is_call: true,
+            n_steps: 2,
+            n_calibration_paths: 64,
+            n_valuation_paths: 256,
+            basis_degree: 1,
+            seed: 7,
+            compute_greeks: false,
+            ..deep_itm_put()
+        };
+        let r = price_mc_american_basket(&m).unwrap();
+        let mut ad = single_asset_ad::<Dual<1>>(&m);
+        ad.spots[0] = Dual::variable(m.spots[0], 0);
+        let pv = price_mc_american_basket_ad(&ad, &r.policy).unwrap();
+        assert!((r.price - pv.val).abs() < 1e-12);
+        (r, pv.d[0])
+    };
+    for (r, v) in [(1., 0.), (0., 1.5), (0., 2.5)] {
+        let (ordinary, delta) = price(r, v, 1.);
+        let (scaled, converted_delta) = price(r * 1e308, v * 1e154, 1e-308);
+        assert!((scaled.price - ordinary.price).abs() < 1e-11);
+        assert!((converted_delta - delta).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn basket_paths_preserve_representable_levels_and_uniform_times() {
+    let mut spec = McAmericanBasketSpec {
+        spots: vec![1e-300],
+        vols: vec![0.],
+        divs: vec![-710.],
+        rate: 0.,
+        strike: 0.5,
+        expiry: 1.,
+        is_call: true,
+        n_calibration_paths: 4,
+        n_valuation_paths: 5,
+        compute_greeks: false,
+        ..deep_itm_put()
+    };
+    let level = (spec.spots[0].ln() + 710.).exp();
+    let call = price_mc_american_basket(&spec).unwrap();
+    assert!(((call.price + spec.strike) / level - 1.).abs() < 1e-13);
+    let mut ad = single_asset_ad::<Dual<1>>(&spec);
+    ad.spots[0].d[0] = spec.spots[0];
+    let pv = price_mc_american_basket_ad(&ad, &call.policy).unwrap();
+    assert!((pv.d[0] / level - 1.).abs() < 1e-13);
+    spec.spots[0] = 1.;
+    spec.divs[0] = 0.;
+    spec.expiry = f64::MAX;
+    spec.n_steps = 2;
+    assert_eq!(price_mc_american_basket(&spec).unwrap().price, 0.5);
 }
 
 #[test]

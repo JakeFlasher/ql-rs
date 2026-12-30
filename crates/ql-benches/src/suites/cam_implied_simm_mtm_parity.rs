@@ -12,8 +12,8 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use crate::harness::{
-    BenchConfig, ComparisonRow, def_ordered_forwarders, max_abs_diff, patch_row_parity,
-    run_comparison_ordered, zero_sample_row,
+    ComparisonRow, bench_pair, def_ordered_forwarders, max_abs_diff, max_rel_diff,
+    patch_row_parity, zero_sample_row,
 };
 use ql_ad::{ArenaTape, Dual, Real, TapeScope, TapeVar, try_ift_lift_1d};
 use ql_commodities::{
@@ -94,50 +94,6 @@ fn wsum(xs: &[f64], step: f64) -> f64 {
         .enumerate()
         .map(|(i, &x)| (1.0 + step * i as f64) * x)
         .sum()
-}
-
-fn max_rel_diff(sota: &[f64], base: &[f64], lim: f64, tag: &str) -> f64 {
-    assert_eq!(sota.len(), base.len(), "{tag} observation count");
-    let mut md = 0.0_f64;
-    for (i, (&s, &b)) in sota.iter().zip(base).enumerate() {
-        let rel = (s - b).abs() / b.abs().max(1.0);
-        assert!(rel < lim, "{tag}[{i}] rel={rel:.3e} >= {lim:.3e}");
-        md = md.max(rel);
-    }
-    md
-}
-
-fn bench_pair<B, S>(
-    id: &'static str,
-    desc: &'static str,
-    tol: f64,
-    rev: bool,
-    base: impl Fn() -> (B, f64),
-    sota: impl Fn() -> (S, f64),
-) -> Option<(ComparisonRow, B, S)> {
-    let cfg = BenchConfig::one_per_sample(1, 5);
-    if cfg.samples == 0 {
-        return None;
-    }
-    let (mut lb, mut ls) = (None, None);
-    let row = run_comparison_ordered(
-        id,
-        desc,
-        cfg,
-        tol,
-        rev,
-        || {
-            let (t, s) = base();
-            lb = Some(t);
-            s
-        },
-        || {
-            let (t, s) = sota();
-            ls = Some(t);
-            s
-        },
-    );
-    Some((row, lb?, ls?))
 }
 
 struct PhiloxStream(PhiloxRng, u64, [f64; 4], usize);
@@ -867,24 +823,34 @@ pub fn benchmark_pathwise_dynamic_simm_smrc_and_multistate_parity_ordered(
             MsVal::from_full_states(format!("C{i}"), "NC", vs)
         })
         .collect();
-    let csa = MsCsa::new(Dual::variable(80.0, 0), c1(80.0), c1(20.0), Dual::zero());
-    let tr = MsTrans::ProbabilityVector(MS_PROBS.map(c1).to_vec());
-    let mc = MsCfg {
-        initial_state: 2,
-        transition: tr,
-        csa: Some(csa),
-    };
-    let cfg = BTreeMap::from([("NC".into(), mc)]);
+    // The six signed positions net to 5.994 units. A 36-point downgrade
+    // fills 3.5% of the 5% tail. The remaining 1.5% comes from a 14-point
+    // downgrade or default at 68% of unsecured exposure, whichever is worse.
+    let units = 5.994;
     let agg = MsAgg::<Dual<1>>::try_new(6, 0.95, None, None).unwrap();
-    let rep = agg.try_aggregate_snapshot(&csa_tr, &cfg).unwrap();
-    let ns = &rep.netting_sets["NC"];
-    let csa_s: f64 = ns
-        .trade_attributions
-        .iter()
-        .map(|a| a.expected_shortfall_attribution.val())
-        .sum();
-    let es = ns.migration_expected_shortfall;
-    assert!((csa_s - es.val()).abs() < 1e-11 && es.d[0].is_finite());
+    // Both calls clear the minimum transfer amount, leaving the threshold unsecured.
+    for (receive, loss, derivative) in [(80., 14. * units, 0.), (180., 0.68 * 180., 0.68)] {
+        let csa = MsCsa::new(Dual::variable(receive, 0), c1(80.0), c1(20.0), Dual::zero());
+        let tr = MsTrans::ProbabilityVector(MS_PROBS.map(c1).to_vec());
+        let mc = MsCfg {
+            initial_state: 2,
+            transition: tr,
+            csa: Some(csa),
+        };
+        let cfg = BTreeMap::from([("NC".into(), mc)]);
+        let rep = agg.try_aggregate_snapshot(&csa_tr, &cfg).unwrap();
+        let ns = &rep.netting_sets["NC"];
+        let csa_s: f64 = ns
+            .trade_attributions
+            .iter()
+            .map(|a| a.expected_shortfall_attribution.val())
+            .sum();
+        let es = ns.migration_expected_shortfall;
+        let reference = 0.7 * 36. * units + 0.3 * loss;
+        assert!((csa_s - es.val()).abs() < 1e-11);
+        assert!((es.val() - reference).abs() < 1e-11);
+        assert!((es.d[0] - 0.3 * derivative).abs() < 1e-11);
+    }
 
     patch_row_parity(&mut row, max_diff);
     row
@@ -894,7 +860,7 @@ pub fn benchmark_pathwise_dynamic_simm_smrc_and_multistate_parity_ordered(
 // Suite 3: OptionSurfaceStripper + try_ift_lift_1d + CommodityApoSurface + Basis
 // ============================================================================
 
-fn brent_black76_iv(fwd: f64, k: f64, t: f64, df: f64, target: f64, is_call: bool) -> f64 {
+fn bracketed_black76_iv(fwd: f64, k: f64, t: f64, df: f64, target: f64, is_call: bool) -> f64 {
     let f = |s: f64| black76_price(fwd, k, s, t, df, is_call) - target;
     let (mut lo, mut hi) = (1e-6, 4.0);
     let (mut flo, mut fhi) = (f(lo), f(hi));
@@ -1022,9 +988,9 @@ impl StripperApoFx {
             for &(k, cpx, ppx) in &self.quotes[si] {
                 let put = k < fwd - 1e-9;
                 let (ic, px) = (!put, [cpx, ppx][usize::from(put)]);
-                vols.push(brent_black76_iv(fwd, k, t, df, px, ic));
-                let up = brent_black76_iv(fwd, k, t, df, px + 1e-5, ic);
-                let dn = brent_black76_iv(fwd, k, t, df, px - 1e-5, ic);
+                vols.push(bracketed_black76_iv(fwd, k, t, df, px, ic));
+                let up = bracketed_black76_iv(fwd, k, t, df, px + 1e-5, ic);
+                let dn = bracketed_black76_iv(fwd, k, t, df, px - 1e-5, ic);
                 sens.push((up - dn) / 2e-5);
             }
         }
@@ -1171,7 +1137,7 @@ pub fn benchmark_option_stripper_apo_surface_and_basis_curve_parity_ordered(
     reversed: bool,
 ) -> ComparisonRow {
     let id = "r13_03_option_stripper_apo_surface_and_basis_curve_parity";
-    let desc = "OptionSurfaceStripper Halley + try_ift_lift_1d + Turnbull-Wakeman CommodityApoSurface + CommodityAverageBasisPriceCurve AD vs Brent FD sensitivity & correlated multi-contract MC APO";
+    let desc = "OptionSurfaceStripper Halley + try_ift_lift_1d + Turnbull-Wakeman CommodityApoSurface + CommodityAverageBasisPriceCurve AD vs safeguarded secant FD sensitivity & correlated multi-contract MC APO";
     let tol = 3.0e-3;
     let fx = StripperApoFx::new(scale >= 5);
     let b = || black_box(&fx).run_baseline();

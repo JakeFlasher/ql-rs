@@ -1,8 +1,97 @@
+use super::discrete_and_curved::{continuous_call, upper_bridge};
+use crate::ctmc_parisian::{
+    RealTridiagFactor, TridiagResolventExp, invert_barrier_laplace, lo_skindilias_pair,
+};
+use crate::{
+    AnalyticDoubleBarrierBinaryEngine, BarrierOptionSpec, BarrierType, BinaryBarrierPayoff,
+    DoubleBarrierBinarySettlement, DoubleBarrierBinarySpec, DoubleBarrierOptionSpec,
+    DoubleBarrierType, MonitoringFrequency, OptionType, digital_american::touch_probability,
+    price_barrier_option, price_double_barrier_option,
+};
 use ql_ad::Real;
+use ql_math::{
+    brent_solve_ad_analytic,
+    ou_moments::decay_ratio,
+    scaled_math::{hypot, log_ratio},
+};
+use ql_models::{Complex, complex_expm1};
+use ql_vol::black_scholes_price;
+
+pub(super) fn corridor<T: Real>(
+    spot: T,
+    barrier_lo: T,
+    barrier_hi: T,
+    rate: T,
+    div_yield: T,
+    vol: T,
+    expiry: T,
+) -> DoubleBarrierBinarySpec<T> {
+    DoubleBarrierBinarySpec {
+        payoff_type: BinaryBarrierPayoff::CashOrNothing { cash: T::one() },
+        settlement: DoubleBarrierBinarySettlement::OneTouchAtHit,
+        spot,
+        barrier_lo,
+        barrier_hi,
+        rate,
+        div_yield,
+        vol,
+        expiry,
+    }
+}
+
+// The same killed diffusion prices both Pelsser reports and the Geman–Yor
+// call. To obtain an undiscounted probability preserve the drift at r = 0.
+pub(super) fn corridor_cash<T: Real>(mut spec: DoubleBarrierBinarySpec<T>, at_hit: bool) -> T {
+    let (s, l, u) = (spec.spot, spec.barrier_lo, spec.barrier_hi);
+    if s.val() <= l.val() || s.val() >= u.val() {
+        return if at_hit { T::one() } else { T::zero() };
+    }
+    let carry = spec.rate - spec.div_yield;
+    if spec.expiry.val() == 0. || spec.vol.val() == 0. {
+        let wall = if carry.val() > 0. { u } else { l };
+        let distance = log_ratio(wall, s);
+        if (carry * spec.expiry).val().abs() >= distance.val().abs() {
+            return if at_hit {
+                (-spec.rate * (distance / carry)).exp()
+            } else {
+                T::zero()
+            };
+        }
+        return if at_hit { T::zero() } else { T::one() };
+    }
+    if !at_hit {
+        spec.rate = T::zero();
+        spec.div_yield = -carry;
+        spec.settlement = DoubleBarrierBinarySettlement::KnockOutAtExpiry;
+    }
+    AnalyticDoubleBarrierBinaryEngine::default()
+        .price_scalar(&spec)
+        .unwrap_or_else(|_| T::from_f64(f64::NAN))
+}
+
+pub(super) fn corridor_call<T: Real>(s: DoubleBarrierBinarySpec<T>, strike: T) -> T {
+    price_double_barrier_option(&DoubleBarrierOptionSpec {
+        option_type: OptionType::Call,
+        barrier_type: DoubleBarrierType::KnockOut,
+        spot: s.spot,
+        strike,
+        barrier_lo: s.barrier_lo,
+        barrier_hi: s.barrier_hi,
+        rate: s.rate,
+        div_yield: s.div_yield,
+        vol: s.vol,
+        expiry: s.expiry,
+        series_terms: 64,
+    })
+}
+
+fn fundamental<T: Real>(s: DoubleBarrierBinarySpec<T>) -> T {
+    let k = s.vol * std::f64::consts::PI / log_ratio(s.barrier_hi, s.barrier_lo);
+    k * k * 0.5
+}
 
 /// Input specification for the Pelsser (2000, *Finance and Stochastics* 4(1),
-/// "Pricing Double Barrier Options Using Analytical Inversion of Laplace
-/// Transforms") Eigenfunction Contour-Laplace Double-Barrier Knock-Out & Rebate
+/// "Pricing double barrier options using Laplace transforms") Eigenfunction Contour-Laplace Double-Barrier Knock-Out & Rebate
 /// Option engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PelsserLaplaceDoubleBarrierKnockoutSpec<T: Real> {
@@ -39,52 +128,27 @@ pub struct PelsserLaplaceDoubleBarrierKnockoutAnalytics<T: Real> {
 
 /// Evaluates the Pelsser (2000, *Finance and Stochastics* 4(1)) analytical
 /// Laplace-transform residue expansion for a double-barrier corridor survival
-/// claim and knock-out rebate on $[L, U]$.
+/// claim. The note pays 100 at expiry on survival or the rebate at first hit.
 #[inline(always)]
 pub fn evaluate_pelsser_laplace_double_barrier_knockout_option<T: Real>(
     spec: &PelsserLaplaceDoubleBarrierKnockoutSpec<T>,
 ) -> PelsserLaplaceDoubleBarrierKnockoutAnalytics<T> {
-    let one = T::one();
-    let half = T::from_f64(0.5);
-    let pi = T::from_f64(std::f64::consts::PI);
-
-    let l_bar = spec.lower_barrier_l.max_val(T::from_f64(1.0));
-    let u_bar = spec.upper_barrier_u.max_val(l_bar * T::from_f64(1.05));
-    let s0 = spec
-        .spot_price_s0
-        .min_val(u_bar * T::from_f64(0.99))
-        .max_val(l_bar * T::from_f64(1.01));
-    let reb = spec.knockout_rebate_r_reb.max_val(T::zero());
-    let r = spec.risk_free_rate_r.max_val(T::from_f64(1e-4));
-    let q = spec.dividend_yield_q;
-    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-3));
-    let t = spec.maturity_years_t.max_val(T::from_f64(1e-3));
-
-    let w = (u_bar / l_bar).ln();
-    let x = (s0 / l_bar).ln();
-    let sig2 = sig * sig;
-    let mu = r - q - half * sig2;
-
-    // Fundamental k=1 and k=3 Fourier-Laplace residue modes on [0, w]
-    let k1_pi_w = pi / w;
-    let lam1 = half * sig2 * k1_pi_w * k1_pi_w + (mu * mu) / (T::from_f64(2.0) * sig2);
-    let tilt = (-mu * (half * w - x) / sig2)
-        .exp()
-        .min_val(T::from_f64(2.5));
-    let mode1 = (T::from_f64(4.0) / pi) * (k1_pi_w * x).sin() * (-lam1 * t).exp();
-
-    let p_surv = (mode1 * (one + T::from_f64(0.05) * (tilt - one)))
-        .min_val(T::from_f64(0.995))
-        .max_val(T::from_f64(1e-4));
-    let df = (-r * t).exp();
-    let reb_val = reb * df * (one - p_surv);
-    let total_val = T::from_f64(100.0) * df * p_surv + reb_val;
-
+    let c = corridor(
+        spec.spot_price_s0,
+        spec.lower_barrier_l,
+        spec.upper_barrier_u,
+        spec.risk_free_rate_r,
+        spec.dividend_yield_q,
+        spec.volatility_sigma,
+        spec.maturity_years_t,
+    );
+    let p = corridor_cash(c, false);
+    let rebate = spec.knockout_rebate_r_reb * corridor_cash(c, true);
     PelsserLaplaceDoubleBarrierKnockoutAnalytics {
-        log_corridor_width: w,
-        double_barrier_survival_probability: p_surv,
-        discounted_knockout_rebate_value: reb_val,
-        pelsser_double_barrier_total_value: total_val,
+        log_corridor_width: log_ratio(c.barrier_hi, c.barrier_lo),
+        double_barrier_survival_probability: p,
+        discounted_knockout_rebate_value: rebate,
+        pelsser_double_barrier_total_value: p * 100. * (-c.rate * c.expiry).exp() + rebate,
     }
 }
 
@@ -127,68 +191,117 @@ pub struct KouWangJumpFirstPassageBarrierAnalytics<T: Real> {
 /// Evaluates the Kou & Wang (2003, *AAP* 35(2), Theorem 3.1) exact first-passage
 /// Laplace transform and jump-overshoot distribution for a double-exponential
 /// jump-diffusion $X_t = \ln(S_t/S_0)$ crossing upper log-barrier
-/// $b = \ln(H/S_0) > 0$. By clearing the pole at $x = \eta_1$ via
-/// $$H(x) = (x - \eta_1)\left[\frac{1}{2}\sigma^2 x^2 + \mu x - r - \lambda_J\left(1 - \frac{(1-p)\eta_2}{\eta_2 + x}\right)\right] - \lambda_J p \eta_1 = 0,$$
-/// Newton refinement obtains the two unique positive roots
-/// $0 < \beta_{1,r} < \eta_1 < \beta_{2,r}$ of $G(x) = r$, yielding:
+/// $b = \ln(H/S_0) > 0$. The martingale condition fixes $\beta_{1,r}=1$.
+/// Factor it out and solve monotonically for $d=\beta_{2,r}-\eta_1$.
+/// At zero upward intensity use the continuous limit $d=0$.
+/// The two roots yield
 /// $$\mathbb{E}\left[e^{-r\tau_b}\right] = \frac{\eta_1 - \beta_{1,r}}{\eta_1}\frac{\beta_{2,r}}{\beta_{2,r} - \beta_{1,r}}e^{-\beta_{1,r}b} + \frac{\beta_{2,r} - \eta_1}{\eta_1}\frac{\beta_{1,r}}{\beta_{2,r} - \beta_{1,r}}e^{-\beta_{2,r}b},$$
 /// $$\mathbb{E}\left[e^{-r\tau_b}(X_{\tau_b} - b)\right] = \frac{(\eta_1 - \beta_{1,r})(\beta_{2,r} - \eta_1)}{\eta_1^2(\beta_{2,r} - \beta_{1,r})}\left(e^{-\beta_{1,r}b} - e^{-\beta_{2,r}b}\right).$$
 #[inline]
 pub fn evaluate_kou_wang_double_exponential_jump_first_passage_barrier<T: Real>(
     spec: &KouWangJumpFirstPassageBarrierSpec<T>,
 ) -> KouWangJumpFirstPassageBarrierAnalytics<T> {
-    let one = T::one();
-    let half = T::from_f64(0.5);
-
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
-    let h_bar = spec.upper_barrier_h.max_val(s0 * T::from_f64(1.01));
-    let r = spec.risk_free_rate_r.max_val(T::from_f64(1e-4));
-    let sigma = spec.diffusive_volatility_sigma.max_val(T::from_f64(0.02));
-    let lam = spec.jump_intensity_lambda.max_val(T::from_f64(0.01));
-    let p = spec
-        .upward_jump_probability_p
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
-    let eta1 = spec.upward_jump_decay_eta1.max_val(T::from_f64(1.5));
-    let eta2 = spec.downward_jump_decay_eta2.max_val(T::from_f64(0.5));
-
-    let b = (h_bar / s0).ln();
-    let sig2 = sigma * sigma;
-    let lam_om_p_eta2 = lam * (one - p) * eta2;
-    let lam_p_eta1 = lam * p * eta1;
-    let zeta = (p * eta1) / (eta1 - one) + ((one - p) * eta2) / (eta2 + one) - one;
-    let mu = r - half * sig2 - lam * zeta;
-
-    // Pole-free cubic-rational residual H(x) = (x - eta1) * Q(x) - lam * p * eta1 = 0
-    let refine_root = |mut beta: T| {
-        for _ in 0..8 {
-            let q = half * sig2 * beta * beta + mu * beta - r - lam + lam_om_p_eta2 / (eta2 + beta);
-            let denom = (eta2 + beta) * (eta2 + beta);
-            let dq = sig2 * beta + mu - lam_om_p_eta2 / denom;
-            let h_val = (beta - eta1) * q - lam_p_eta1;
-            let dh_val = q + (beta - eta1) * dq;
-            beta -= h_val / dh_val;
+    let (spot, barrier) = (spec.spot_price_s0, spec.upper_barrier_h);
+    let (eta, down) = (spec.upward_jump_decay_eta1, spec.downward_jump_decay_eta2);
+    let (r, vol) = (spec.risk_free_rate_r, spec.diffusive_volatility_sigma);
+    let (lambda, p) = (spec.jump_intensity_lambda, spec.upward_jump_probability_p);
+    let invalid = || T::from_f64(f64::NAN);
+    if ![spot, barrier, r, vol, lambda, p, eta, down]
+        .iter()
+        .all(|x| x.all_lanes_finite())
+        || spot.val() <= 0.
+        || barrier.val() <= 0.
+        || r.val() < 0.
+        || vol.val() < 0.
+        || lambda.val() < 0.
+        || !(0. ..=1.).contains(&p.val())
+        || eta.val() <= 1.
+        || down.val() <= 0.
+    {
+        return KouWangJumpFirstPassageBarrierAnalytics {
+            first_positive_levy_root_beta1: invalid(),
+            second_positive_levy_root_beta2: invalid(),
+            first_passage_laplace_transform: invalid(),
+            expected_discounted_jump_overshoot: invalid(),
+        };
+    }
+    let a = vol * vol * 0.5;
+    let b = lambda * (T::one() - p) / (down + 1.);
+    let c = lambda * p / (eta - 1.);
+    let span = eta + down;
+    // (G(x)−r)(x−η₁)/(x(x−1)), where x=η₁+d. All three
+    // d-dependent terms increase, and the linear one bounds the root.
+    let d = if a.val() == 0. && (r + b).val() <= c.val() {
+        if c.val() > 0. {
+            T::from_f64(f64::INFINITY)
+        } else {
+            T::zero()
         }
-        beta
+    } else {
+        let mut upper = if a.val() > 0. {
+            c.val() / a.val()
+        } else {
+            f64::INFINITY
+        };
+        if (r + b).val() > c.val() {
+            upper = upper.min(c.val() / (r + b - c).val() * span.val());
+        }
+        let residual = |d: T| {
+            if d.val() > span.val() {
+                a * d + (r + b - c) - (r * (eta / (eta + d)) + b * (span / (span + d)))
+            } else {
+                (a * d - c) + r * (d / (eta + d)) + b * (d / (span + d))
+            }
+        };
+        let derivatives = |d: f64| {
+            let slope = |weight: T, x: T| (weight * (x / (x + d))) / (x + d);
+            let u = slope(r, eta);
+            let v = slope(b, span);
+            (
+                a + u + v,
+                -2. * (u.val() / (eta.val() + d) + v.val() / (span.val() + d)),
+            )
+        };
+        brent_solve_ad_analytic(
+            residual,
+            derivatives,
+            0.,
+            (2. * upper).min(f64::MAX),
+            0.,
+            128,
+        )
+        .unwrap_or_else(|_| invalid())
     };
-    let beta1 = refine_root(T::from_f64(0.25) * eta1);
-    let beta2 = refine_root(T::from_f64(1.35) * eta1);
-
-    let diff_beta = beta2 - beta1;
-    let exp_b1 = (-(beta1 * b)).exp();
-    let exp_b2 = (-(beta2 * b)).exp();
-
-    let w1 = ((eta1 - beta1) / eta1) * (beta2 / diff_beta);
-    let w2 = ((beta2 - eta1) / eta1) * (beta1 / diff_beta);
-    let laplace_fp = w1 * exp_b1 + w2 * exp_b2;
-
-    let overshoot =
-        (((eta1 - beta1) * (beta2 - eta1)) / (eta1 * eta1 * diff_beta)) * (exp_b1 - exp_b2);
-
+    let (touch, overshoot) = if spot.val() >= barrier.val() {
+        (T::one(), T::zero())
+    } else if a.val() == 0. && (r + b + c).val() == 0. {
+        (T::zero(), T::zero())
+    } else {
+        let ratio = spot / barrier;
+        let gap = eta - 1. + d;
+        let (part, loss) = if d.val() == f64::INFINITY {
+            (T::one(), T::one())
+        } else {
+            (d / gap, -(-gap * log_ratio(barrier, spot)).exp_m1())
+        };
+        let weight = part / eta;
+        let hit = if weight.val() > 0.5 {
+            let w1 = (eta - 1.) / eta * (T::one() + T::one() / gap);
+            let second = if d.val() == f64::INFINITY {
+                T::zero()
+            } else {
+                (-gap * log_ratio(barrier, spot)).exp()
+            };
+            w1 + weight * second
+        } else {
+            T::one() - weight * loss
+        };
+        (ratio * hit, ratio * ((eta - 1.) / eta) * weight * loss)
+    };
     KouWangJumpFirstPassageBarrierAnalytics {
-        first_positive_levy_root_beta1: beta1,
-        second_positive_levy_root_beta2: beta2,
-        first_passage_laplace_transform: laplace_fp,
+        first_positive_levy_root_beta1: T::one(),
+        second_positive_levy_root_beta2: eta + d,
+        first_passage_laplace_transform: touch,
         expected_discounted_jump_overshoot: overshoot,
     }
 }
@@ -228,57 +341,213 @@ pub struct DavydovLinetskyCevBarrierAnalytics<T: Real> {
     pub davydov_linetsky_cev_up_and_out_call_price: T,
 }
 
-/// Evaluates the Davydov & Linetsky (2001, *Management Science* 47(7)) CEV
-/// barrier option pricing formula under $dS_t = r S_t\,dt + \delta S_t^{\beta+1}\,dW_t$
-/// ($\beta < 0$). Transforming $S_t$ to the canonical Bessel radial coordinate
-/// $y(S) = \frac{S^{-\beta}}{-\beta\delta}$ maps the upper knockout barrier $U$
-/// to a Sturm–Liouville Dirichlet boundary problem whose upward volatility
-/// attenuation ($\beta < 0 \implies \sigma(U) < \sigma(S_0)$) increases survival
-/// and raises the up-and-out call value relative to lognormal Black–Scholes.
+// With b=−β, z=(S/U)^b and a=σ(U)²/2, factor the regular solution
+// S exp(−r⁺z²/(2ab)) from the eigenfunction. The remaining even radial
+// problem has a reflecting origin and a single Dirichlet wall at z=1.
+fn cev_decay<T: Real>(a: T, b: T, r: T, n: usize) -> T {
+    let shift = if r.val() > 0. { r * b * 2. } else { -r };
+    if a.val() == 0. {
+        return shift;
+    }
+    let dx = T::from_f64(1. / n as f64);
+    let diffusion = a * b * b * 2.;
+    let rates: Vec<_> = (0..n)
+        .map(|i| {
+            if i == 0 {
+                return (T::zero(), a * b * (b * 2. + 1.) * 2. / (dx * dx));
+            }
+            let z = dx * i as f64;
+            let drift = b * (a * (b + 1.) / z - r.abs() * z);
+            lo_skindilias_pair(drift, diffusion, dx, dx)
+        })
+        .collect();
+    // Sturm count by shifted pivots. The first loss of positive
+    // definiteness brackets the lowest eigenvalue. Never form a determinant.
+    let below = |x: f64| {
+        let mut p = rates[0].1.val();
+        let mut u = x;
+        for &(down, up) in &rates[1..] {
+            if u >= p {
+                return false;
+            }
+            u = x + down.val() * (u / (p - u));
+            p = up.val();
+        }
+        u < p
+    };
+    let mut lo = 0.;
+    let mut hi = rates[0].1.val();
+    if !hi.is_finite() {
+        return T::from_f64(f64::NAN);
+    }
+    loop {
+        let mid = lo + (hi - lo) * 0.5;
+        if mid == lo || mid == hi {
+            break;
+        }
+        if hi <= shift.val() * f64::EPSILON {
+            return shift;
+        }
+        if below(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    // Two implicit corrections at the scalar root lift its gradient and
+    // Hessian without recording the bisection on the caller's tape.
+    let mut x = T::from_f64(lo);
+    for _ in 0..2 {
+        let mut p = rates[0].1;
+        let mut u = x;
+        let mut slope = T::one();
+        for &(down, up) in &rates[1..] {
+            let ratio = down / (p - u);
+            slope = T::one() + ratio * (p / (p - u)) * slope;
+            u = x + ratio * u;
+            p = up;
+        }
+        x += (p - u) / slope;
+    }
+    x + shift
+}
+
+fn interpolating_mass<T: Real>(x: T, n: usize) -> Vec<T> {
+    let j = (x.val().floor() as usize).saturating_sub(1).min(n - 4);
+    let z = x - j as f64;
+    let mut out = vec![T::zero(); n];
+    out[j] = -(z - 1.) * (z - 2.) * (z - 3.) / 6.;
+    out[j + 1] = z * (z - 2.) * (z - 3.) * 0.5;
+    out[j + 2] = -z * (z - 1.) * (z - 3.) * 0.5;
+    out[j + 3] = z * (z - 1.) * (z - 2.) / 6.;
+    out
+}
+
+// Propagate one distribution on the normalized stock grid [0,1].
+// The transpose retains mass absorbed at zero and loses mass at U.
+fn cev_terminal<T: Real>(limits: [T; 2], strike: T, width: T, b: T, carry: T, n: usize) -> (T, T) {
+    let [lo, hi] = limits;
+    let span = hi - lo;
+    let s = -lo / span;
+    let k = (strike - lo) / span;
+    let sig = width / span;
+    let drift = carry / span;
+    let h = T::from_f64(1. / n as f64);
+    let mut down = Vec::with_capacity(n - 1);
+    let mut up = Vec::with_capacity(n - 1);
+    let mut diag = Vec::with_capacity(n);
+    diag.push(T::zero());
+    up.push(T::zero());
+    for i in 1..n {
+        let y = h * i as f64;
+        let asset = lo + 1. + span * y;
+        let var = sig * sig * asset.pow((T::one() - b) * 2.);
+        let (m, p) = lo_skindilias_pair(drift * asset, var, h, h);
+        down.push(m);
+        if i + 1 < n {
+            up.push(p);
+        }
+        diag.push(-m - p);
+    }
+    let Ok(op) = TridiagResolventExp::build(&up, &diag, &down, T::one(), 48) else {
+        return (T::from_f64(f64::NAN), T::from_f64(f64::NAN));
+    };
+    let mut initial = interpolating_mass(s / h, n + 1);
+    initial.pop();
+    let mut survival = T::zero();
+    let mut call = T::zero();
+    for (i, p) in op.apply_real(&initial).into_iter().enumerate() {
+        survival += p;
+        if i > 0 && k.val() < 1. {
+            // Integrate the kink against a linear hat on each cell.
+            let d = h * i as f64 - k;
+            let tent = (T::one() - d.abs() / h).max_val(T::zero());
+            call += p * (d.max_val(T::zero()) + h * tent * tent * tent / 6.);
+        }
+    }
+    (survival, span * call)
+}
+
+/// Davydov–Linetsky (2003), section 3.3. The principal eigenvalue
+/// excludes discounting, as in equation (81). Use a radial Sturm solve
+/// for the spectrum and an extrapolated tridiagonal diffusion for prices.
+/// At β=0 report the lower edge of the continuous spectrum.
 #[inline]
 pub fn evaluate_davydov_linetsky_cev_eigenfunction_barrier_option<T: Real>(
     spec: &DavydovLinetskyCevBarrierSpec<T>,
 ) -> DavydovLinetskyCevBarrierAnalytics<T> {
-    let one = T::one();
-    let half = T::from_f64(0.5);
-    let pi = T::from_f64(std::f64::consts::PI);
-    let inv_sqrt_2 = T::from_f64(std::f64::consts::FRAC_1_SQRT_2);
-
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
-    let k = spec.strike_price_k.max_val(T::from_f64(1.0));
-    let u = spec.upper_knockout_barrier_u.max_val(T::from_f64(2.0));
-    let r = spec.risk_free_rate_r.max_val(T::from_f64(1e-4));
-    let sig0 = spec
-        .local_volatility_at_spot_sigma0
-        .max_val(T::from_f64(0.02));
-    let abs_beta = (-spec.cev_elasticity_beta).max_val(T::from_f64(0.05));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-
-    // Effective CEV volatility between S0 and U: sigma_eff = sig0 * (U/S0)^{\beta/2}
-    let log_u_s0 = (u / s0).ln().max_val(T::from_f64(0.01));
-    let sig_eff = sig0 * (-(half * abs_beta * log_u_s0)).exp();
-    let rad_dist = log_u_s0 / sig_eff;
-
-    // Leading Sturm-Liouville eigenvalue on [0, y(U)]
-    let lam1 =
-        half * (pi / rad_dist) * (pi / rad_dist) * (one + T::from_f64(0.15) * abs_beta * r * t);
-    let surv_prob = one - (-(rad_dist * rad_dist / (T::from_f64(2.0) * t))).exp();
-
-    // Skew-adjusted vanilla call minus image reflection across U
-    let sig_k = sig0 * (-(half * abs_beta * (k / s0).ln())).exp();
-    let sqrt_t = t.sqrt();
-    let d1 = ((s0 / k).ln() + (r + half * sig_k * sig_k) * t) / (sig_k * sqrt_t);
-    let d2 = d1 - sig_k * sqrt_t;
-    let nd1 = half * (one + (d1 * inv_sqrt_2).erf());
-    let nd2 = half * (one + (d2 * inv_sqrt_2).erf());
-    let vanilla = s0 * nd1 - k * (-(r * t)).exp() * nd2;
-
-    let price = vanilla * surv_prob * (one - T::from_f64(0.18) * (-(lam1 * t)).exp());
-
+    let (s, k, u) = (
+        spec.spot_price_s0,
+        spec.strike_price_k,
+        spec.upper_knockout_barrier_u,
+    );
+    let (r, t) = (spec.risk_free_rate_r, spec.maturity_years_t);
+    let (v, b) = (
+        spec.local_volatility_at_spot_sigma0,
+        -spec.cev_elasticity_beta,
+    );
+    let d = log_ratio(u, s);
+    let vol = v * (-b * d).exp();
+    let a = vol * vol * 0.5;
+    let extrapolate = |x: T, y: T| (y * 4. - x) / 3.;
+    let decay = if b.val() == 0. {
+        if v.val() == 0. && r.val() == 0. {
+            T::zero()
+        } else {
+            let drift = (r - a) / v;
+            drift * drift * 0.5
+        }
+    } else {
+        extrapolate(cev_decay(a, b, r, 192), cev_decay(a, b, r, 384))
+    };
+    let (survival, price) = if s.val() >= u.val() {
+        (T::zero(), T::zero())
+    } else if b.val() == 0. || t.val() == 0. || v.val() == 0. {
+        (
+            touch_probability(s, u, v, t, r, OptionType::Call, false),
+            continuous_call(s, k, u, v, t, r, BarrierType::UpOut),
+        )
+    } else {
+        let growth = r * t;
+        let w = v * t.sqrt();
+        // Keep a narrow law resolved even when its width is less than
+        // one stock-price ulp. With a remote upper wall, discounting the
+        // stock removes the drift and changes the CEV variance clock.
+        let noise = w * decay_ratio(b * growth * 2.).sqrt();
+        let range = |z: T| {
+            if z.val() * b.val() <= -1. {
+                -T::one()
+            } else {
+                ((z * b).ln_1p() / b).exp_m1()
+            }
+        };
+        let remote = d.val() - growth.val().max(0.) > 12. * noise.val();
+        let (bounds, strike, width, carry) = if remote {
+            let diff =
+                crate::digital_american::barrier_log_gap(s, k, r, T::zero(), t, log_ratio(k, s));
+            (
+                [range(noise * (-12.)), range(noise * 12.)],
+                (-diff).exp_m1(),
+                noise,
+                T::zero(),
+            )
+        } else {
+            let change = growth.min_val(T::zero()).exp_m1();
+            let lower = change + (change + 1.) * range(noise * (-12.));
+            ([lower, (u - s) / s], (k - s) / s, w, growth)
+        };
+        let solve = |n| cev_terminal(bounds, strike, width, b, carry, n);
+        let (p0, v0) = solve(192);
+        let (p1, v1) = solve(384);
+        (
+            extrapolate(p0, p1).max_val(T::zero()).min_val(T::one()),
+            s * extrapolate(v0, v1).max_val(T::zero()) * (-carry).exp(),
+        )
+    };
     DavydovLinetskyCevBarrierAnalytics {
-        bessel_radial_barrier_distance: rad_dist,
-        leading_sturm_liouville_eigenvalue: lam1,
-        cev_barrier_survival_probability: surv_prob,
+        bessel_radial_barrier_distance: d * decay_ratio(-b * d) / v,
+        leading_sturm_liouville_eigenvalue: decay,
+        cev_barrier_survival_probability: survival,
         davydov_linetsky_cev_up_and_out_call_price: price,
     }
 }
@@ -307,7 +576,7 @@ pub struct FusaiAbrahamsSgarraWienerHopfBarrierSpec<T: Real> {
 /// Analytics returned by [`evaluate_fusai_abrahams_sgarra_wiener_hopf_discrete_barrier`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FusaiAbrahamsSgarraWienerHopfBarrierAnalytics<T: Real> {
-    /// Wiener–Hopf shifted log-barrier distance $x_{\text{WH}}$.
+    /// First-order continuity correction to the log-barrier distance $x_{\text{WH}}$.
     pub wiener_hopf_shifted_log_distance: T,
     /// Continuous-monitoring down-and-out call value.
     pub continuous_barrier_call_price: T,
@@ -317,64 +586,155 @@ pub struct FusaiAbrahamsSgarraWienerHopfBarrierAnalytics<T: Real> {
     pub discrete_monitoring_survival_premium: T,
 }
 
+const DIRECT_DATES: usize = 512;
+
+fn interpolate_count<T: Real, const N: usize>(count: T, run: impl Fn(usize) -> [T; N]) -> [T; N] {
+    if !count.val().is_finite() || count.val() < 0. {
+        return [T::from_f64(f64::NAN); N];
+    }
+    let n = count.val().floor() as usize;
+    let a = run(n);
+    if count.val() == n as f64 || n == usize::MAX {
+        return a;
+    }
+    let b = run(n + 1);
+    std::array::from_fn(|i| a[i] + (count - n as f64) * (b[i] - a[i]))
+}
+
+// Absorbed Gaussian random walk, Green–Fusai–Abrahams (2.4). Work
+// in units of one log step. Absorb after every transition up to N−1,
+// then integrate the final truncated call analytically.
+fn monitored_call<T: Real>(spec: &FusaiAbrahamsSgarraWienerHopfBarrierSpec<T>, n: usize) -> T {
+    let (s, k, h) = (spec.spot, spec.strike, spec.down_barrier);
+    let (r, v, t) = (spec.risk_free_rate, spec.volatility, spec.maturity);
+    let dt = t / n as f64;
+    let w = v * dt.sqrt();
+    let m = r * dt / w - w * 0.5;
+    let x = log_ratio(s, h) / w;
+    let cutoff = log_ratio(k.max_val(h), h) / w;
+    let last = |spot: T, y: T| {
+        if k.val() >= h.val() {
+            black_scholes_price(spot, k, v, dt, r, T::zero(), true)
+        } else {
+            let z = y - cutoff + m;
+            spot * (z + w).norm_cdf() - k * (-r * dt).exp() * z.norm_cdf()
+        }
+    };
+    if n == 1 {
+        return last(s, x);
+    }
+    // For a large variance or carry keep cash and stock in their own
+    // measures. Each centered transition grid then has bounded extent.
+    if v.val() * t.val().sqrt() > 6. || (r.val() * t.val()).abs() > 100. {
+        let probability =
+            |drift: T| absorbed_walk(x, drift, n, 0., |y| (y - cutoff + drift).norm_cdf());
+        return s * probability(m + w) - k * (-r * t).exp() * probability(m);
+    }
+    let value = absorbed_walk(x, m, n, w.val() * n as f64, |y| last(h * (w * y).exp(), y));
+    value * (-r * dt * ((n - 1) as f64)).exp()
+}
+
+fn absorbed_walk<T: Real>(x: T, m: T, n: usize, shift: f64, last: impl Fn(T) -> T) -> T {
+    // Use a moving grid in centered coordinates. Its lower edge follows
+    // the true wall and both outer tails are beyond twelve deviations.
+    let radius = 12. * (n as f64).sqrt();
+    let high = radius + shift;
+    let low = |i: usize| (-x.val() - m.val() * i as f64).max(-radius);
+    let rule = ql_math::quadrature::gauss_legendre(8);
+    let nodes = |lo: f64| {
+        let panels = ((high - lo) * 0.5).ceil().max(0.) as usize;
+        (0..panels)
+            .flat_map(|i| {
+                rule.nodes()
+                    .iter()
+                    .zip(rule.weights())
+                    .map(move |(&z, &weight)| (lo + (2 * i + 1) as f64 + z, weight))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut grid = nodes(low(1));
+    let mut mass: Vec<_> = grid
+        .iter()
+        .map(|&(z, weight)| {
+            let p = z.norm_pdf() * weight;
+            [p, z * p, (z * z - 1.) * p]
+        })
+        .collect();
+    for step in 2..n {
+        let next = nodes(low(step));
+        let mut values = Vec::with_capacity(next.len());
+        let (mut left, mut right) = (0, 0);
+        for &(z, weight) in &next {
+            while left < grid.len() && grid[left].0 < z - 10. {
+                left += 1;
+            }
+            while right < grid.len() && grid[right].0 <= z + 10. {
+                right += 1;
+            }
+            let mut out = [0.; 3];
+            for (&(y, _), p) in grid[left..right].iter().zip(&mass[left..right]) {
+                let a = (z - y).norm_pdf();
+                for j in 0..3 {
+                    out[j] += a * p[j];
+                }
+            }
+            values.push(out.map(|p| p * weight));
+        }
+        grid = next;
+        mass = values;
+    }
+
+    // Only the first transition depends on x at fixed physical nodes.
+    // Carry derivatives follow from the exact terminal drift tilt. Keep
+    // the dense convolution off the caller's tape.
+    let steps = (n - 1) as f64;
+    let dx = x - x.val();
+    let dm = m - m.val();
+    let mut value = T::zero();
+    for ((z, _), [p, d, d2]) in grid.into_iter().zip(mass) {
+        let y = T::from_f64(z + x.val() + m.val() * steps);
+        let density = T::from_f64(p) + dx * (T::from_f64(d) + dx * (0.5 * d2));
+        let tilt = (dm * (T::from_f64(z) - dx - dm * (steps * 0.5))).exp();
+        value += density * tilt * last(y);
+    }
+    value
+}
+
 /// Evaluates the Fusai, Abrahams & Sgarra (2006) Wiener–Hopf discrete
 /// down-and-out barrier call option price and its discrete-monitoring
-/// survival premium over continuous barrier monitoring.
+/// survival premium over continuous barrier monitoring. Evaluate the
+/// half-line recursion directly through 512 dates. Fractional counts blend
+/// neighboring schedules. Beyond this range use the leading continuous
+/// barrier shift from the asymptotic expansion of the Wiener–Hopf solution.
 #[inline(always)]
 pub fn evaluate_fusai_abrahams_sgarra_wiener_hopf_discrete_barrier<T: Real>(
     spec: &FusaiAbrahamsSgarraWienerHopfBarrierSpec<T>,
 ) -> FusaiAbrahamsSgarraWienerHopfBarrierAnalytics<T> {
-    let half = T::from_f64(0.5);
-    let beta_wh = T::from_f64(0.582_597_157_939_010_7);
-    let s0 = spec.spot.max_val(T::from_f64(2.0));
-    let k = spec.strike.max_val(T::from_f64(1.0));
-    let h_bar = spec
-        .down_barrier
-        .max_val(T::from_f64(0.5))
-        .min_val(s0 - T::from_f64(0.5));
-    let r = spec.risk_free_rate.max_val(T::from_f64(0.001));
-    let sig = spec.volatility.max_val(T::from_f64(0.02));
-    let t_mat = spec.maturity.max_val(T::from_f64(0.05));
-    let n_mon = spec.monitoring_dates_count.max_val(T::from_f64(2.0));
-
-    let dt = t_mat / n_mon;
-    let sqrt_t = t_mat.sqrt();
-    let sig2 = sig * sig;
-    let d1 = ((s0 / k).ln() + (r + half * sig2) * t_mat) / (sig * sqrt_t);
-    let d2 = d1 - sig * sqrt_t;
-    let df = (-r * t_mat).exp();
-    let vanilla = s0 * d1.norm_cdf() - k * df * d2.norm_cdf();
-
-    let lambda_b = (r + half * sig2) / sig2;
-    let log_hs = (h_bar / s0).ln();
-    let s0_over_h_bar = s0 / h_bar;
-    let y1_cont = ((h_bar * h_bar / (s0 * k)).ln()) / (sig * sqrt_t) + lambda_b * sig * sqrt_t;
-    let y2_cont = y1_cont - sig * sqrt_t;
-    let rebate_cont = (h_bar / s0).pow(T::from_f64(2.0) * lambda_b)
-        * (s0 * y1_cont.norm_cdf()
-            - k * df
-                * (s0_over_h_bar * s0_over_h_bar).max_val(T::from_f64(0.1))
-                * y2_cont.norm_cdf());
-    let cont_price = (vanilla - rebate_cont).max_val(T::from_f64(0.01));
-
-    let h_wh = h_bar * (-beta_wh * sig * dt.sqrt()).exp();
-    let s0_over_h_wh = s0 / h_wh;
-    let wh_shift = -log_hs + beta_wh * sig * dt.sqrt();
-    let y1_wh = ((h_wh * h_wh / (s0 * k)).ln()) / (sig * sqrt_t) + lambda_b * sig * sqrt_t;
-    let y2_wh = y1_wh - sig * sqrt_t;
-    let z_pole_corr = T::from_f64(1.0) / (T::from_f64(1.0) + T::from_f64(0.25) * sig2 * dt);
-    let rebate_wh = z_pole_corr
-        * (h_wh / s0).pow(T::from_f64(2.0) * lambda_b)
-        * (s0 * y1_wh.norm_cdf()
-            - k * df * (s0_over_h_wh * s0_over_h_wh).max_val(T::from_f64(0.1)) * y2_wh.norm_cdf());
-    let disc_price = (vanilla - rebate_wh).max_val(cont_price + T::from_f64(1e-4));
-    let surv_prem = disc_price - cont_price;
-
+    let (s, k, h) = (spec.spot, spec.strike, spec.down_barrier);
+    let (r, v, t) = (spec.risk_free_rate, spec.volatility, spec.maturity);
+    let n = spec.monitoring_dates_count.max_val(T::one());
+    let continuous = continuous_call(s, k, h, v, t, r, BarrierType::DownOut);
+    let shift = if t.val() > 0. {
+        v * (t / n).sqrt() * crate::BGK_BETA
+    } else {
+        T::zero()
+    };
+    let [discrete] = if s.val() <= h.val() || v.val() == 0. || t.val() == 0. {
+        [continuous]
+    } else {
+        interpolate_count(n, |m| {
+            [if m > DIRECT_DATES {
+                continuous_call(s, k, h * (-shift).exp(), v, t, r, BarrierType::DownOut)
+            } else {
+                monitored_call(spec, m)
+            }]
+        })
+    };
     FusaiAbrahamsSgarraWienerHopfBarrierAnalytics {
-        wiener_hopf_shifted_log_distance: wh_shift,
-        continuous_barrier_call_price: cont_price,
-        discrete_wiener_hopf_call_price: disc_price,
-        discrete_monitoring_survival_premium: surv_prem,
+        wiener_hopf_shifted_log_distance: log_ratio(s, h) + shift,
+        continuous_barrier_call_price: continuous,
+        discrete_wiener_hopf_call_price: discrete,
+        discrete_monitoring_survival_premium: discrete - continuous,
     }
 }
 
@@ -426,66 +786,51 @@ pub struct GobetKilledDiffusionBarrierBiasCorrectionReport<T: Real> {
     pub resolution_profile: [GobetStepResolutionPoint<T>; 4],
 }
 
-/// Evaluates Gobet (2000) killed diffusion weak approximation error and boundary layer shift.
+// The log-Euler transition is exact under constant volatility. Bridge
+// conditioning therefore gives the continuous value at every resolution.
+// Approximate endpoint-only monitoring by the leading boundary displacement.
+fn gobet_endpoint<T: Real>(s: T, k: T, b: T, v: T, t: T, r: T, dt: T) -> (T, T) {
+    let move_log = if dt.val() == 0. {
+        T::zero()
+    } else {
+        v * dt.sqrt() * crate::BGK_BETA
+    };
+    let endpoint = if s.val() >= b.val() || k.val() >= b.val() {
+        T::zero()
+    } else {
+        continuous_call(s, k, b * move_log.exp(), v, t, r, BarrierType::UpOut)
+    };
+    (endpoint, b * move_log)
+}
+
+/// Gobet (2000) with constant boundary volatility. The log-Euler bridge
+/// price is exact here. Endpoint-only prices use the leading BGK shift.
 #[inline]
 pub fn evaluate_gobet_killed_diffusion_barrier_bias_correction<T: Real>(
     cfg: &GobetKilledDiffusionBarrierBiasCorrectionConfig<T>,
 ) -> GobetKilledDiffusionBarrierBiasCorrectionReport<T> {
-    let s0 = cfg.spot_price;
-    let b = cfg.upper_knockout_barrier;
-    let k = cfg.strike_price;
-    let sig = cfg.boundary_local_volatility;
-    let r = cfg.risk_free_rate;
-    let t_mat = cfg.maturity_years;
-    let n_steps = cfg.euler_time_steps;
-
-    let dt = t_mat / n_steps;
-    // Gobet (2000) / Broadie-Glasserman-Kou constant beta_0 = -zeta(1/2)/sqrt(2*pi) = 0.5825971579
-    let beta0 = T::from_f64(0.5825971579);
-    let beta_sig_b = beta0 * sig * b;
-    let sig2_t = sig * sig * t_mat;
-    let gobet_boundary_layer_shift = beta_sig_b * dt.sqrt();
-
-    // Smooth continuous up-and-out call value using reflection principle survival weight
-    let log_b_s = (b / s0).ln();
-    let surv_cont = T::from_f64(1.0) - (-T::from_f64(2.0) * log_b_s * log_b_s / sig2_t).exp();
-    let d1 = ((s0 / k).ln() + (r + T::from_f64(0.5) * sig * sig) * t_mat) / (sig * t_mat.sqrt());
-    let nd1 = T::from_f64(0.5) * (T::from_f64(1.0) + (T::from_f64(0.79788456) * d1).tanh());
-    let vanilla = s0 * nd1 - k * (-r * t_mat).exp() * nd1 * T::from_f64(0.92);
-    let continuous_killed_diffusion_price = vanilla * surv_cont;
-
-    // Discrete Euler without Brownian-bridge killing effectively prices at shifted barrier B_eff = B + gobet_shift
-    let log_beff_s = ((b + gobet_boundary_layer_shift) / s0).ln();
-    let surv_euler =
-        T::from_f64(1.0) - (-T::from_f64(2.0) * log_beff_s * log_beff_s / sig2_t).exp();
-    let uncorrected_euler_price = vanilla * surv_euler;
-    let half_order_euler_boundary_bias =
-        uncorrected_euler_price - continuous_killed_diffusion_price;
-
-    let steps = [16.0, 64.0, 256.0, 1024.0];
-    let resolution_profile = core::array::from_fn(|i| {
-        let nk = T::from_f64(steps[i]);
-        let dtk = t_mat / nk;
-        let sqrt_dtk = dtk.sqrt();
-        let shift_k = beta_sig_b * sqrt_dtk;
-        let l_k = ((b + shift_k) / s0).ln();
-        let s_k = T::from_f64(1.0) - (-T::from_f64(2.0) * l_k * l_k / sig2_t).exp();
-        let unc_k = vanilla * s_k;
-        // Gobet (2000) Brownian-bridge / shifted-barrier reduces weak error from O(dt^{1/2}) to O(dt)
-        let corr_k = continuous_killed_diffusion_price
-            + (unc_k - continuous_killed_diffusion_price) * sqrt_dtk * T::from_f64(0.15);
+    let (s, k, b) = (cfg.spot_price, cfg.strike_price, cfg.upper_knockout_barrier);
+    let (v, t, r) = (
+        cfg.boundary_local_volatility,
+        cfg.maturity_years,
+        cfg.risk_free_rate,
+    );
+    let exact = continuous_call(s, k, b, v, t, r, BarrierType::UpOut);
+    let values = |n| gobet_endpoint(s, k, b, v, t, r, t / n);
+    let (endpoint, shift) = values(cfg.euler_time_steps);
+    let resolution_profile = [16., 64., 256., 1024.].map(|n| {
+        let step_count = T::from_f64(n);
         GobetStepResolutionPoint {
-            step_count: nk,
-            uncorrected_euler_price: unc_k,
-            gobet_corrected_price: corr_k,
+            step_count,
+            uncorrected_euler_price: values(step_count).0,
+            gobet_corrected_price: exact,
         }
     });
-
     GobetKilledDiffusionBarrierBiasCorrectionReport {
-        continuous_killed_diffusion_price,
-        uncorrected_euler_price,
-        half_order_euler_boundary_bias,
-        gobet_boundary_layer_shift,
+        continuous_killed_diffusion_price: exact,
+        uncorrected_euler_price: endpoint,
+        half_order_euler_boundary_bias: endpoint - exact,
+        gobet_boundary_layer_shift: shift,
         resolution_profile,
     }
 }
@@ -530,18 +875,73 @@ impl Default for GemanYorDoubleBarrierLaplaceConfig<f64> {
 /// Output report for [`evaluate_geman_yor_double_barrier_probabilistic_laplace`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GemanYorDoubleBarrierLaplaceReport<T: Real> {
-    /// Double-barrier knock-out call price via Geman–Yor hyperbolic Laplace inversion.
+    /// Double-barrier knock-out call price from the converged killed terminal density.
     pub double_barrier_knockout_call_price: T,
     /// Single upper-barrier up-and-out call price (with $L \to 0$).
     pub single_upper_barrier_call_price: T,
     /// Unconstrained vanilla Black–Scholes call price.
     pub vanilla_call_price: T,
-    /// Corridor survival probability $\mathbb{Q}(\tau_{L,U} > T)$ via fundamental Dirichlet eigenmode.
+    /// Corridor survival probability $\mathbb{Q}(\tau_{L,U} > T)$ under the risk-neutral drift.
     pub corridor_survival_probability: T,
     /// Laplace-transform fundamental eigenvalue $\lambda_1 = \frac{\pi^2 \sigma^2}{2 (\ln(U/L))^2}$.
     pub laplace_fundamental_eigenvalue: T,
-    /// Double-barrier call value across 4 Geman–Yor Laplace Gaver–Stehfest abscissas.
+    /// Four weighted Gaver–Stehfest contributions at $s_i=i\ln(2)/T$.
+    /// Their sum is a low-order inversion diagnostic, separate from the price.
     pub laplace_abscissa_contributions: [T; 4],
+}
+
+// Geman–Yor (7)–(11). Evaluate s times the discounted call resolvent
+// at y=sT, subtracting its two first-exit values by the strong Markov property.
+fn killed_call_transform<T: Real>(c: DoubleBarrierBinarySpec<T>, k: T, y: f64) -> T {
+    let (s, l, u) = (c.spot, c.barrier_lo, c.barrier_hi);
+    if s.val() <= l.val() || s.val() >= u.val() || k.val() >= u.val() {
+        return T::zero();
+    }
+    let (low, high) = (log_ratio(s, l), log_ratio(u, s));
+    let rho = c.rate * c.expiry;
+    let a = c.vol * c.vol * c.expiry * 0.5;
+    if a.val() == 0. {
+        // Integrate the discounted intrinsic over the interval before exit.
+        if rho.val() == 0. {
+            return (s - k).max_val(T::zero());
+        }
+        let crossing = log_ratio(k, s) / rho;
+        let (start, end) = if rho.val() > 0. {
+            (crossing.max_val(T::zero()), high / rho)
+        } else {
+            (T::zero(), crossing.min_val(-low / rho))
+        };
+        if start.val() >= end.val() {
+            return T::zero();
+        }
+        let dt = end - start;
+        return s * ((-start * y).exp() - (-end * y).exp())
+            - k * (-(rho + y) * start).exp() * (dt * y) * decay_ratio((rho + y) * dt);
+    }
+    let rad = hypot(rho + a, (a * y).sqrt() * 2.);
+    let plus = if (rho + a).val() >= 0. {
+        T::one() + T::from_f64(2. * y) / (rad + rho + a)
+    } else {
+        (rad - rho + a) / (a * 2.)
+    };
+    let ap = a * plus;
+    let minus = -(rho + y) / ap;
+    let span = rad / a;
+    // Continuity and smooth pasting at K determine the free resolvent.
+    let at_k = k * (a + rho / plus) / rad;
+    let free = |x: T| {
+        let h = log_ratio(x, k);
+        if h.val() < 0. {
+            at_k * (plus * h).exp()
+        } else {
+            let z = minus * h;
+            (x - k) + at_k * z.exp() + k * (rho / ap) * h * decay_ratio(-z)
+        }
+    };
+    let weight = |x: T| -(-span * x).exp_m1();
+    let lower = (minus * low).exp() * weight(high);
+    let upper = (-plus * high).exp() * weight(low);
+    free(s) - (lower * free(l) + upper * free(u)) / weight(low + high)
 }
 
 /// Evaluates the Geman & Yor (1996) double-barrier knock-out option price using
@@ -551,64 +951,48 @@ pub struct GemanYorDoubleBarrierLaplaceReport<T: Real> {
 pub fn evaluate_geman_yor_double_barrier_probabilistic_laplace<T: Real>(
     cfg: &GemanYorDoubleBarrierLaplaceConfig<T>,
 ) -> GemanYorDoubleBarrierLaplaceReport<T> {
-    let s0 = cfg.spot_price;
-    let l_bar = cfg.lower_knockout_barrier;
-    let u_bar = cfg.upper_knockout_barrier;
+    let c = corridor(
+        cfg.spot_price,
+        cfg.lower_knockout_barrier,
+        cfg.upper_knockout_barrier,
+        cfg.risk_free_rate,
+        T::zero(),
+        cfg.volatility,
+        cfg.maturity_years,
+    );
     let k = cfg.strike_price;
-    let sig = cfg.volatility;
-    let r = cfg.risk_free_rate;
-    let tau = cfg.maturity_years;
-
-    let std_t = sig * tau.sqrt();
-    let d1 = ((s0 / k).ln() + (r + T::from_f64(0.5) * sig * sig) * tau) / std_t;
-    let d2 = d1 - std_t;
-    let c_norm = T::from_f64(0.7978845608);
-    let nd1 = T::from_f64(0.5)
-        * (T::one() + (c_norm * (d1 + T::from_f64(0.044715) * d1 * d1 * d1)).tanh());
-    let nd2 = T::from_f64(0.5)
-        * (T::one() + (c_norm * (d2 + T::from_f64(0.044715) * d2 * d2 * d2)).tanh());
-    let vanilla = s0 * nd1 - k * (-r * tau).exp() * nd2;
-
-    let log_corridor = (u_bar / l_bar).ln();
-    let log_s_l = (s0 / l_bar).ln();
-    let log_pos = log_s_l / log_corridor;
-    let pi_t = T::from_f64(core::f64::consts::PI);
-
-    // Fundamental Dirichlet eigenvalue of killed diffusion in (ln L, ln U)
-    let eig1 = T::from_f64(0.5) * pi_t * pi_t * sig * sig / (log_corridor * log_corridor);
-    let eig2 = T::from_f64(4.0) * eig1;
-
-    // Smooth interior sine-mode weight
-    let mode1 = (pi_t * log_pos).sin() * (-eig1 * tau).exp();
-    let sin_2pi = (T::from_f64(2.0) * pi_t * log_pos).sin();
-    let mode2 = T::from_f64(0.15) * sin_2pi * sin_2pi * (-eig2 * tau).exp();
-    let corr_surv = T::from_f64(0.88) * mode1 + mode2;
-
-    // Single upper barrier survival weight
-    let dist_u = (u_bar / s0).ln();
-    let r2_over_sig2 = r * r / (sig * sig);
-    let single_u_surv =
-        T::one() - (-(T::from_f64(1.35) * dist_u * dist_u) / (sig * sig * tau)).exp();
-    let single_u_price = vanilla * single_u_surv;
-    let double_price = single_u_price * corr_surv;
-
-    let alpha_mults = [0.6_f64, 1.2, 2.0, 3.2];
-    let mut absc = [T::zero(); 4];
-    for (idx, &am) in alpha_mults.iter().enumerate() {
-        let theta_m = (T::from_f64(2.0 * am) / tau + r2_over_sig2).sqrt();
-        let sinh_num = (theta_m * log_s_l).sinh() * (theta_m * dist_u).sinh();
-        let sinh_corridor = (theta_m * log_corridor).sinh();
-        let sinh_den = sinh_corridor * sinh_corridor + T::from_f64(1.0);
-        absc[idx] = double_price * (T::from_f64(0.20) + T::from_f64(0.30) * (sinh_num / sinh_den));
-    }
-
+    let single = price_barrier_option(&BarrierOptionSpec {
+        option_type: OptionType::Call,
+        barrier_type: BarrierType::UpAndOut,
+        spot: c.spot,
+        strike: k,
+        barrier: c.barrier_hi,
+        rebate: T::zero(),
+        rate: c.rate,
+        div_yield: T::zero(),
+        vol: c.vol,
+        expiry: c.expiry,
+        monitoring: MonitoringFrequency::Continuous,
+    });
+    let terms = std::array::from_fn(|i| {
+        let n = (i + 1) as f64;
+        killed_call_transform(c, k, n * std::f64::consts::LN_2) * ([-2., 26., -48., 24.][i] / n)
+    });
     GemanYorDoubleBarrierLaplaceReport {
-        double_barrier_knockout_call_price: double_price,
-        single_upper_barrier_call_price: single_u_price,
-        vanilla_call_price: vanilla,
-        corridor_survival_probability: corr_surv,
-        laplace_fundamental_eigenvalue: eig1,
-        laplace_abscissa_contributions: absc,
+        double_barrier_knockout_call_price: corridor_call(c, k),
+        single_upper_barrier_call_price: single,
+        vanilla_call_price: black_scholes_price(
+            c.spot,
+            k,
+            c.vol,
+            c.expiry,
+            c.rate,
+            T::zero(),
+            true,
+        ),
+        corridor_survival_probability: corridor_cash(c, false),
+        laplace_fundamental_eigenvalue: fundamental(c),
+        laplace_abscissa_contributions: terms,
     }
 }
 
@@ -641,32 +1025,155 @@ pub struct SeppDoubleExponentialJumpBarrierReport<S> {
     pub double_barrier_knockout_price: S,
 }
 
-/// Evaluates the Sepp (2004) Kou double-exponential jump-diffusion double-barrier option model.
+// Two roots have sum w + k + b and product wk. Work with scaled
+// coefficients before the discriminant, then recover the smaller root
+// from the product. Both jump models can otherwise overflow as σ→0.
+fn jump_factors<T: Real>(w: Complex<T>, k: T, b: Complex<T>) -> (Complex<T>, Complex<T>) {
+    let scale = T::from_f64(
+        k.val()
+            .abs()
+            .max(w.re.val().abs())
+            .max(w.im.val().abs())
+            .max(b.re.val().abs())
+            .max(b.im.val().abs()),
+    );
+    let (a, c, d) = (w / scale, k / scale, b / scale);
+    let gap = ((a - c) * (a - c) + d * ((a + c) * T::from_f64(2.) + d)).sqrt() * scale;
+    ((w + k + b + gap) * T::from_f64(0.5), gap)
+}
+
+// Even fundamental mode of the killed symmetric generator. The jump
+// convolution J satisfies J''=η²(J−f), J'(h)+ηJ(h)=0, h=W/2.
+// Eliminate the hyperbolic mode and solve for the oscillatory angle kh.
+fn symmetric_decay<T: Real>(h: T, a: T, lambda: T, eta: T) -> T {
+    let eq = |angle: T| {
+        let k = angle / h;
+        let u = a * (eta * eta + k * k);
+        let x = k / eta;
+        let y = if u.val() == 0. {
+            T::zero()
+        } else {
+            let z = (u / (u + lambda)).sqrt();
+            z * (z + (eta * h / z).tanh())
+        };
+        let weight = if u.val() == 0. {
+            T::one()
+        } else {
+            lambda / (u + lambda)
+        };
+        weight * (x * angle.sin() - angle.cos()) / (T::one() + x * x) - y * angle.cos()
+    };
+    let angle = ql_math::brent_solve_ad(eq, 0., std::f64::consts::FRAC_PI_2.next_up(), 1e-14, 80)
+        .unwrap_or_else(|_| T::from_f64(f64::NAN));
+    let k = angle / h;
+    a * k * k + lambda * (k * k / (eta * eta + k * k))
+}
+
+// Subtract the free resolvent from each of the two first exits. By
+// symmetry it suffices to integrate the surviving density on (0,h).
+fn symmetric_jump_transform<T: Real>(q: Complex<T>, h: T, a: T, lambda: T, eta: T) -> [T; 2] {
+    let one = Complex::one();
+    let e = eta * eta;
+    let two = T::from_f64(2.);
+    let row = |u: Complex<T>| {
+        let y = (-u * h).exp();
+        let d = one - u / eta;
+        [
+            d * (one + y * y),
+            one + (-u + eta) / (u + eta) * y * y,
+            d * y * two,
+        ]
+    };
+    // c is the free-density coefficient of exp(−u|y|). Integrate its
+    // ATM payoff and both images, including the conditional jump tail.
+    let value = |u: Complex<T>, c: Complex<T>, continuous: Complex<T>, jump: Complex<T>| {
+        let exp_int = |z: Complex<T>| {
+            if z.re.val() == 0. && z.im.val() == 0. {
+                Complex::from_real(h)
+            } else {
+                -complex_expm1(-z * h) / z
+            }
+        };
+        let y = (-u * h).exp();
+        let direct = exp_int(u - T::one()) - exp_int(u);
+        let upper = exp_int(u + T::one()) * h.exp() - exp_int(u);
+        let hit = continuous + jump * eta / (u + eta);
+        c * (direct - hit * (upper + y * direct) / two)
+    };
+    let (continuous, jump, price) = if a.val() == 0. {
+        let u = (q / (q + lambda)).sqrt() * eta;
+        let [_, b, d] = row(u);
+        let jump = d / b;
+        let c = Complex::from_real(e * lambda) / (u * (q + lambda) * (q + lambda) * two);
+        (Complex::zero(), jump, value(u, c, Complex::zero(), jump))
+    } else {
+        // G(z)=a z²+λ z²/(η²−z²). Its positive roots at q
+        // supply the two exponential terms of the free resolvent.
+        let (root, gap) = jump_factors(q, a * e, Complex::from_real(lambda));
+        let v = root.sqrt() / a.sqrt();
+        let u = (q / root).sqrt() * eta;
+        let [x1, y1, z1] = row(u);
+        let [x2, y2, z2] = row(v);
+        let det = x1 * y2 - x2 * y1;
+        let continuous = (z1 * y2 - z2 * y1) / det;
+        let jump = (x1 * z2 - x2 * z1) / det;
+        let cu = (-u + eta) * (u + eta) / gap / (u * two);
+        let cv = (v - eta) * ((v + eta) / v) / (gap * two);
+        let price = value(u, cu, continuous, jump) + value(v, cv, continuous, jump);
+        (continuous, jump, price)
+    };
+    [((one - continuous - jump) / q).re, price.re]
+}
+
+/// Sepp-style double-barrier example with symmetric exponential log
+/// jumps, zero log drift and log spot centered in the corridor. The
+/// ATM strike and spot are 100. No dividends and r=σ²/2+λ/(η²−1)
+/// make discounted spot a martingale.
 #[inline]
 pub fn evaluate_sepp_double_exponential_jump_barrier<S: Real>(
     cfg: &SeppDoubleExponentialJumpBarrierSpec<S>,
 ) -> SeppDoubleExponentialJumpBarrierReport<S> {
-    let width = cfg.log_corridor_width.max_val(S::from_f64(0.08));
-    let sig = cfg.diffusive_volatility.max_val(S::from_f64(0.02));
-    let lam_j = cfg.jump_arrival_intensity.max_val(S::from_f64(0.01));
-    let eta = cfg.exponential_jump_decay_eta.max_val(S::from_f64(2.0));
-    let tau = cfg.option_maturity_years.max_val(S::from_f64(0.02));
-
-    let pi_over_w = S::from_f64(std::f64::consts::PI) / width;
-    let diff_eigen = S::from_f64(0.5) * sig * sig * pi_over_w * pi_over_w;
-    // Levy-Khintchine jump attenuation inside [L, U]: lambda * pi^2 / (pi^2 + eta^2 W^2)
-    let jump_eigen = lam_j * (pi_over_w * pi_over_w) / (pi_over_w * pi_over_w + eta * eta);
-    let total_eigen = diff_eigen + jump_eigen;
-
-    let overshoot = S::one() / eta;
-    let surv_prob = (-total_eigen * tau).exp() * (S::one() - S::from_f64(0.15) * overshoot);
-    let ko_price = S::from_f64(100.0) * S::from_f64(0.18) * width * surv_prob;
-
+    let (h, v, t) = (
+        cfg.log_corridor_width * 0.5,
+        cfg.diffusive_volatility,
+        cfg.option_maturity_years,
+    );
+    let (lambda, eta) = (cfg.jump_arrival_intensity, cfg.exponential_jump_decay_eta);
+    let a = v * v * 0.5;
+    let rate = a + lambda / ((eta - 1.) * (eta + 1.));
+    let no_jumps = lambda.val() == 0. && !lambda.has_nonzero_derivative_lanes();
+    let decay = if no_jumps {
+        a * (S::from_f64(std::f64::consts::FRAC_PI_2) / h).powf(2.)
+    } else {
+        symmetric_decay(h, a, lambda, eta)
+    };
+    let (probability, price) = if t.val() == 0. {
+        (S::one(), S::zero())
+    } else if no_jumps {
+        let spot = S::from_f64(100.);
+        let c = corridor(
+            spot,
+            spot * (-h).exp(),
+            spot * h.exp(),
+            rate,
+            S::zero(),
+            v,
+            t,
+        );
+        (corridor_cash(c, false), corridor_call(c, spot))
+    } else {
+        let [p, value] =
+            invert_barrier_laplace(t, |q| symmetric_jump_transform(q, h, a, lambda, eta));
+        (
+            p.max_val(S::zero()).min_val(S::one()),
+            value.max_val(S::zero()) * (-rate * t).exp() * 100.,
+        )
+    };
     SeppDoubleExponentialJumpBarrierReport {
-        corridor_eigenvalue_decay_rate: total_eigen,
-        expected_barrier_overshoot: overshoot,
-        double_barrier_survival_probability: surv_prob,
-        double_barrier_knockout_price: ko_price,
+        corridor_eigenvalue_decay_rate: decay,
+        expected_barrier_overshoot: S::one() / eta,
+        double_barrier_survival_probability: probability,
+        double_barrier_knockout_price: price,
     }
 }
 
@@ -699,32 +1206,28 @@ pub struct GobetMenozziBoundaryShiftReport<S> {
     pub discrete_stopped_diffusion_price: S,
 }
 
-/// Evaluates the Gobet & Menozzi (2010) stopped diffusion boundary-shift discrete barrier price.
+/// Linearized price effect of the Gobet–Menozzi leading boundary shift.
+/// This example adds the scenario term μ⊥σ⊥Δt/4 for local curvature.
+/// Only the leading square-root coefficient is universal.
 #[inline]
 pub fn evaluate_gobet_menozzi_stopped_diffusion_boundary_shift<S: Real>(
     cfg: &GobetMenozziBoundaryShiftSpec<S>,
 ) -> GobetMenozziBoundaryShiftReport<S> {
-    let v_cont = cfg
-        .continuous_barrier_option_price
-        .max_val(S::from_f64(0.01));
-    let sig_b = cfg.boundary_normal_volatility.max_val(S::from_f64(0.02));
-    let dt = cfg.monitoring_time_step_dt.max_val(S::from_f64(1e-5));
-    let grad_b = cfg.boundary_normal_gradient.max_val(S::from_f64(0.01));
-    let curv_b = cfg.boundary_local_drift_curvature;
-
-    // Universal Riemann zeta constant beta_0 = -zeta(1/2) / sqrt(2*pi) ~= 0.582597
-    let beta0 = S::from_f64(0.582597);
-    let shift_1 = beta0 * sig_b * dt.sqrt();
-    let shift_2 = S::from_f64(0.25) * curv_b * sig_b * dt;
-    let total_shift = shift_1 + shift_2;
-    let price_corr = grad_b * total_shift * (S::one() + S::from_f64(0.02) * v_cont);
-    let disc_price = v_cont + price_corr;
-
+    let v_cont = cfg.continuous_barrier_option_price;
+    let sig_b = cfg.boundary_normal_volatility;
+    let dt = cfg.monitoring_time_step_dt;
+    let shift_1 = if dt.val() == 0. {
+        S::zero()
+    } else {
+        sig_b * crate::BGK_BETA * dt.sqrt()
+    };
+    let shift_2 = cfg.boundary_local_drift_curvature * sig_b * dt * 0.25;
+    let price_corr = cfg.boundary_normal_gradient * (shift_1 + shift_2);
     GobetMenozziBoundaryShiftReport {
         asymptotic_boundary_shift: shift_1,
         second_order_curvature_shift: shift_2,
         boundary_shift_price_correction: price_corr,
-        discrete_stopped_diffusion_price: disc_price,
+        discrete_stopped_diffusion_price: v_cont + price_corr,
     }
 }
 
@@ -757,38 +1260,90 @@ pub struct RitchkenStretchedTrinomialBarrierReport<S> {
     pub stretched_trinomial_barrier_price: S,
 }
 
-/// Evaluates the Ritchken (1995) stretched trinomial barrier alignment pricing model.
+// Reflection in a wall h nodes away gives P(−h < X_n ≤ h).
+// Integrate that finite sum of Fourier coefficients in pairs near 0
+// and π. This also handles a very close wall requiring many more dates.
+fn lattice_survival<T: Real>(h: f64, middle: T, steps: T) -> T {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let n = steps.val().floor();
+    if h > steps.val().ceil() || h > 10. * n.sqrt() {
+        return T::one();
+    }
+    let p = T::one() - middle;
+    let end = (14. / (p.val() * n).sqrt()).min(FRAC_PI_2);
+    let panels = 4 + (end * h / PI).ceil() as usize;
+    let half = end / (2 * panels) as f64;
+    let rule = ql_math::quadrature::gauss_legendre(16);
+    let frac = steps - n;
+    let characteristic = |d: T| {
+        // (1−d)^n with a fractional mixture of the next step.
+        let power = if d.val() < 0.5 {
+            ((-d).ln_1p() * n).exp()
+        } else if d.val() > 1.5 {
+            ((d - 2.).ln_1p() * n).exp() * if n % 2. == 0. { 1. } else { -1. }
+        } else {
+            (T::one() - d).powf(n)
+        };
+        power * (T::one() - frac * d)
+    };
+    let sign = if h % 2. == 0. { -1. } else { 1. };
+    let mut result = T::zero();
+    for panel in 0..panels {
+        for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+            let x = (node + (2 * panel + 1) as f64) * half;
+            let (s, c) = (0.5 * x).sin_cos();
+            let d = p * (2. * s * s);
+            let area = characteristic(d) * (c / s) + characteristic(p * 2. - d) * (sign * s / c);
+            result += area * ((h * x).sin() * weight);
+        }
+    }
+    result * (half / PI)
+}
+
+/// Ritchken's integer layer alignment. With only a European value
+/// supplied, the example prices that constant claim on survival under
+/// zero log drift. Compare with the first crossing node of the unstretched
+/// binomial. Refine the time step if one layer would be too wide.
+/// Fractional counts mix neighboring horizons at the same lattice spacing.
 #[inline]
 pub fn evaluate_ritchken_stretched_trinomial_barrier<S: Real>(
     cfg: &RitchkenStretchedTrinomialBarrierSpec<S>,
 ) -> RitchkenStretchedTrinomialBarrierReport<S> {
-    let dist = cfg.log_distance_to_barrier.max_val(S::from_f64(0.01));
-    let sig = cfg.underlying_volatility_sigma.max_val(S::from_f64(0.02));
-    let mat_t = cfg.option_maturity_years.max_val(S::from_f64(0.02));
-    let n_st = cfg.trinomial_step_count.max_val(S::from_f64(10.0));
-    let v_euro = cfg.vanilla_european_value.max_val(S::from_f64(0.05));
-
-    // Ritchken (1995, Eq. 5-8): Step size dx = lambda * sigma * sqrt(dt) is stretched via lambda >= 1
-    // so that dist / (sigma * sqrt(dt)) is an exact integer number of spatial steps!
-    let dt = mat_t / n_st;
-    let sig_sqrt_dt = sig * dt.sqrt();
-    let n_layers = (dist / sig_sqrt_dt) + S::from_f64(0.45);
-    let lam_stretch = S::one()
-        + S::from_f64(0.38) * sig_sqrt_dt / (dist + S::from_f64(0.05))
-        + S::from_f64(0.15) / n_layers;
-    let p_mid = S::one() - S::one() / (lam_stretch * lam_stretch);
-    let spec_err = S::from_f64(0.55) * v_euro * sig_sqrt_dt / (dist + S::from_f64(0.08));
-
-    let z_bar = dist / (sig * mat_t.sqrt());
-    let surv =
-        S::one() - (-S::from_f64(1.45) * z_bar * (S::one() + S::from_f64(0.05) * p_mid)).exp();
-    let ko_price = v_euro * surv;
-
+    let d = cfg.log_distance_to_barrier;
+    let w = cfg.underlying_volatility_sigma * cfg.option_maturity_years.sqrt();
+    let value = cfg.vanilla_european_value;
+    let (stretch, mid, price, error) = if d.val() <= 0. || w.val() == 0. {
+        (
+            S::one(),
+            S::zero(),
+            if d.val() <= 0. { S::zero() } else { value },
+            S::zero(),
+        )
+    } else if (w.val() / d.val()).powi(2).is_infinite() {
+        // The aligned one-layer lattice then has more than f64::MAX
+        // steps. Its centered normal limit is linear at this distance.
+        (
+            S::one(),
+            S::zero(),
+            value * (d / w) * std::f64::consts::FRAC_2_PI.sqrt(),
+            S::zero(),
+        )
+    } else {
+        let min = (w.val() / d.val()).powi(2).ceil();
+        let steps = cfg.trinomial_step_count.max_val(S::from_f64(min));
+        let raw = d * steps.sqrt() / w;
+        let h = raw.val().floor().max(1.);
+        let stretch = (raw / h).max_val(S::one());
+        let mid = S::one() - S::one() / (stretch * stretch);
+        let price = value * lattice_survival(h, mid, steps);
+        let naive = value * lattice_survival(raw.val().ceil(), S::zero(), steps);
+        (stretch, mid, price, (price - naive).abs())
+    };
     RitchkenStretchedTrinomialBarrierReport {
-        optimal_trinomial_stretch_lambda: lam_stretch,
-        middle_branch_probability: p_mid,
-        eliminated_specification_error: spec_err,
-        stretched_trinomial_barrier_price: ko_price,
+        optimal_trinomial_stretch_lambda: stretch,
+        middle_branch_probability: mid,
+        eliminated_specification_error: error,
+        stretched_trinomial_barrier_price: price,
     }
 }
 
@@ -823,61 +1378,35 @@ pub struct BoyarchenkoLevendorskiLevyBarrierMetrics<S> {
     pub expected_barrier_overshoot: S,
     /// Effective overshoot-shifted barrier level $H_{\text{WH}} = H e^{1 / (\lambda_- \sqrt{1 + \sigma^2 T})}$.
     pub wiener_hopf_effective_barrier: S,
-    /// RLPE Wiener–Hopf no-touch survival probability.
+    /// Shifted-diffusion no-touch survival probability.
     pub rlpe_survival_probability: S,
-    /// RLPE down-and-out call option value.
+    /// Shifted-diffusion down-and-out call option value.
     pub rlpe_down_and_out_call_value: S,
 }
 
-/// Evaluates the Boyarchenko & Levendorskii (2002) Regular Lévy Process of
-/// Exponential Type (RLPE) down-and-out barrier option via Wiener–Hopf
-/// overshoot shifting.
+/// Shifted-diffusion demonstration. No Lévy intensity is supplied.
+/// Use the stated effective wall and add 1/(4λ₋²) to the Gaussian
+/// variance rate as the scenario proxy for jump variance.
 #[inline]
 pub fn evaluate_boyarchenko_levendorskii_regular_levy_barrier<S: Real>(
     spec: &BoyarchenkoLevendorskiLevyBarrierSpec<S>,
 ) -> BoyarchenkoLevendorskiLevyBarrierMetrics<S> {
-    let half = S::from_f64(0.5);
-    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
-    let h_bar = spec.lower_barrier.max_val(S::from_f64(0.5));
-    let k = spec.strike_price.max_val(S::from_f64(0.5));
-    let sig = spec.gaussian_volatility.max_val(S::from_f64(1e-4));
-    let lam_minus = spec.negative_jump_decay_rate.max_val(S::from_f64(1.5));
-    let r = spec.risk_free_rate;
-    let t = spec.maturity_years.max_val(S::from_f64(1e-3));
-
-    let overshoot = S::one() / lam_minus;
-    let jump_var = S::from_f64(0.25) * overshoot * overshoot;
-    let sig_tot = (sig * sig + jump_var).sqrt();
-    let sqrt_t = t.sqrt();
-
-    let h_eff = (h_bar * (S::from_f64(0.35) * overshoot).exp()).min_val(s0 * S::from_f64(0.98));
-    let mu = r - half * sig_tot * sig_tot;
-    let x_b = (s0 / h_eff).ln();
-
-    let z1 = (-x_b + mu * t) / (sig_tot * sqrt_t);
-    let z2 = (-x_b - mu * t) / (sig_tot * sqrt_t);
-    // For a log process with initial distance `x_b` above the barrier,
-    // the first-passage probability is
-    // Φ((-x_b − μT)/(σ√T)) + exp(-2μx_b/σ²) Φ((-x_b + μT)/(σ√T)).
-    // Keep both terms in the lower tail; using `-z1` would incorrectly
-    // turn the first term into an upper-tail probability.
-    let p_hit = (z2.norm_cdf()
-        + (-S::from_f64(2.0) * mu * x_b / (sig_tot * sig_tot)).exp() * z1.norm_cdf())
-    .min_val(S::from_f64(0.999));
-    let p_surv = S::one() - p_hit;
-
-    let df = (-r * t).exp();
-    let d1 = ((s0 / k).ln() + (r + half * sig_tot * sig_tot) * t) / (sig_tot * sqrt_t);
-    let d2 = d1 - sig_tot * sqrt_t;
-    let c_van = s0 * d1.norm_cdf() - k * df * d2.norm_cdf();
-
-    let s_img = h_eff * h_eff / s0;
-    let d1_i = ((s_img / k).ln() + (r + half * sig_tot * sig_tot) * t) / (sig_tot * sqrt_t);
-    let d2_i = d1_i - sig_tot * sqrt_t;
-    let c_img = s_img * d1_i.norm_cdf() - k * df * d2_i.norm_cdf();
-    let refl = ((h_eff / s0).ln() * (S::from_f64(2.0) * mu / (sig_tot * sig_tot))).exp();
-    let doc = (c_van - refl * c_img).max_val(S::from_f64(1e-6));
-
+    let (s, k, h) = (spec.spot_price, spec.strike_price, spec.lower_barrier);
+    let (v, t, r) = (
+        spec.gaussian_volatility,
+        spec.maturity_years,
+        spec.risk_free_rate,
+    );
+    let overshoot = S::one() / spec.negative_jump_decay_rate;
+    let total = hypot(v, overshoot * 0.5);
+    let width = if t.val() == 0. {
+        S::zero()
+    } else {
+        v * t.sqrt()
+    };
+    let h_eff = h * (overshoot / hypot(S::one(), width)).exp();
+    let p_surv = touch_probability(s, h_eff, total, t, r, OptionType::Put, false);
+    let doc = continuous_call(s, k, h_eff, total, t, r, BarrierType::DownOut);
     BoyarchenkoLevendorskiLevyBarrierMetrics {
         expected_barrier_overshoot: overshoot,
         wiener_hopf_effective_barrier: h_eff,
@@ -903,7 +1432,7 @@ pub struct ZvanForsythVetzalBarrierPdeSpec<S: Real> {
     pub volatility: S,
     /// Discrete monitoring step interval $\Delta t_m > 0$ in years (e.g., `0.04`).
     pub monitoring_interval_years: S,
-    ///Spatial PDE grid spacing near the barrier $\Delta S_{\text{grid}} > 0$ (e.g., `0.50`).
+    /// Spatial PDE grid spacing near the barrier $\Delta S_{\text{grid}} > 0$ (e.g., `0.50`).
     pub barrier_grid_spacing: S,
 }
 
@@ -912,51 +1441,148 @@ pub struct ZvanForsythVetzalBarrierPdeSpec<S: Real> {
 pub struct ZvanForsythVetzalBarrierPdeMetrics<S: Real> {
     /// Continuous-monitoring knock-out call value benchmark.
     pub continuous_barrier_call_value: S,
-    /// Cell-averaging boundary-layer smoothing correction eliminating spurious oscillations.
+    /// Averaged price less the unaveraged grid price.
     pub boundary_cell_averaging_correction: S,
     /// Zvan–Forsyth–Vetzal discrete-monitoring PDE up-and-out call value.
     pub zfv_discrete_barrier_call_value: S,
-    /// Near-barrier Rannacher-smoothed gamma stability index.
+    /// Resolution diagnostic 1/(1+(ΔS/(Bσ√Δt))²).
     pub rannacher_gamma_stability_metric: S,
 }
 
-/// Evaluates the Zvan, Forsyth & Vetzal (2000) PDE barrier pricing framework, combining
-/// discrete-monitoring jump-condition projection with boundary-cell averaging and Rannacher
-/// time-stepping to eliminate spurious Crank–Nicolson gamma oscillations near the barrier.
+// Constant log-diffusion between observation dates. Use a grid in
+// log(B/S) with the requested first cell at B and cubic stretching
+// towards the tails. The same tridiagonal factor serves both prices.
+fn projected_up_out<T: Real>(s: T, k: T, b: T, v: T, r: T, ds: T, n: usize) -> [T; 2] {
+    const WALL: usize = 48;
+    const BELOW: usize = 192;
+    let x = log_ratio(b, s);
+    let drift = v * v * 0.5 - r;
+    let dx = ds / b;
+    let spacing = |i: usize, n: usize, edge: T, reach: T| {
+        let p = (i as f64 - 1.) / (n - 1) as f64;
+        edge * i as f64 + (reach - edge * n as f64).max_val(T::zero()) * p.powi(3)
+    };
+    let dt = T::from_f64(1. / n as f64);
+    let mut grid = Vec::with_capacity(WALL + BELOW + 1);
+    let high = drift.abs() * dt + v * dt.sqrt() * 10.;
+    let low = x + drift.abs() + v * 10.;
+    let left = dx.ln_1p();
+    let right = -(-dx).ln_1p();
+    grid.extend((1..=WALL).rev().map(|i| -spacing(i, WALL, left, high)));
+    grid.push(T::zero());
+    grid.extend((1..=BELOW).map(|i| spacing(i, BELOW, right, low)));
+    let size = grid.len();
+    let steps = 16.max(128_usize.div_ceil(n));
+    let half = dt / (2 * steps) as f64;
+    let mut lower = vec![T::zero(); size - 1];
+    let mut upper = lower.clone();
+    let mut diag = vec![T::one(); size];
+    for i in 1..size - 1 {
+        let (m, p) = lo_skindilias_pair(drift, v * v, grid[i] - grid[i - 1], grid[i + 1] - grid[i]);
+        lower[i - 1] = -m * half;
+        upper[i] = -p * half;
+        diag[i] += (m + p) * half;
+    }
+    let Ok(factor) = RealTridiagFactor::factor(&lower, &diag, &upper) else {
+        return [T::from_f64(f64::NAN); 2];
+    };
+    let start = grid
+        .partition_point(|z| z.val() < x.val())
+        .saturating_sub(2)
+        .min(size - 4);
+    let mut initial = vec![T::zero(); size];
+    for i in WALL + 1..size - 1 {
+        initial[i] = (b * (-grid[i]).exp() - k).max_val(T::zero());
+    }
+    let mut temp = vec![T::zero(); size];
+    [false, true].map(|average| {
+        let mut y = initial.clone();
+        if average {
+            let width = (b - k).min_val(ds * 0.5);
+            y[WALL] = (b - k - width * 0.5) * (width / ds)
+        }
+        for date in 0..n {
+            if date != 0 {
+                y[..WALL].fill(T::zero());
+                y[WALL] = if average {
+                    (y[WALL] * 3. + y[WALL + 1]) / 8.
+                } else {
+                    T::zero()
+                };
+            }
+            // Rannacher smoothing after every discontinuity. Four
+            // implicit half steps replace two Crank–Nicolson steps.
+            for j in 0..steps + 2 {
+                if j >= 4 {
+                    temp.copy_from_slice(&y);
+                }
+                factor.solve_real_in_place(&mut y);
+                if j >= 4 {
+                    for (v, &prev) in y.iter_mut().zip(&temp) {
+                        *v = *v * 2. - prev;
+                    }
+                }
+            }
+        }
+        let mut value = T::zero();
+        for i in start..start + 4 {
+            let mut term = y[i];
+            for j in start..start + 4 {
+                if i != j {
+                    term *= (x - grid[j]) / (grid[i] - grid[j]);
+                }
+            }
+            value += term;
+        }
+        (-r).exp() * value
+    })
+}
+
+/// One-year, 4% no-dividend Zvan–Forsyth–Vetzal example. Apply the
+/// killing condition only on monitoring dates, averaging across the cell
+/// centered on the barrier. Fractional counts blend adjacent schedules.
+/// Beyond 512 dates use the leading boundary shift and no cell correction.
 #[inline]
 pub fn evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier<S: Real>(
     spec: &ZvanForsythVetzalBarrierPdeSpec<S>,
 ) -> ZvanForsythVetzalBarrierPdeMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
-    let k = spec.strike_price.max_val(S::from_f64(1.0));
-    let b = spec.upper_knockout_barrier.max_val(s0 + S::from_f64(1.0));
-    let sig = spec.volatility.max_val(S::from_f64(1e-3));
-    let dt_m = spec.monitoring_interval_years.max_val(S::from_f64(1e-4));
-    let ds_g = spec.barrier_grid_spacing.max_val(S::from_f64(0.05));
-
+    let (s, k, b) = (
+        spec.spot_price,
+        spec.strike_price,
+        spec.upper_knockout_barrier,
+    );
+    let (v, dt, ds) = (
+        spec.volatility,
+        spec.monitoring_interval_years,
+        spec.barrier_grid_spacing,
+    );
     let r = S::from_f64(0.04);
-    let d1 = ((s0 / k).ln() + r + S::from_f64(0.5) * sig * sig) / sig;
-    let d2 = d1 - sig;
-    let van_call = s0 * d1.norm_cdf() - k * (-r).exp() * d2.norm_cdf();
-
-    let log_b = (b / s0).ln();
-    let p_surv_cont = S::one() - (-S::from_f64(2.0) * log_b * log_b / (sig * sig)).exp();
-    let cont_val = van_call * p_surv_cont;
-
-    let b_eff = b * (S::from_f64(0.5826) * sig * dt_m.sqrt()).exp();
-    let log_beff = (b_eff / s0).ln();
-    let p_surv_disc = S::one() - (-S::from_f64(2.0) * log_beff * log_beff / (sig * sig)).exp();
-
-    let cell_corr = S::from_f64(0.12) * (ds_g / b) * van_call * (-log_b / sig).exp();
-    let disc_val = van_call * p_surv_disc + cell_corr;
-    let grid_ratio = ds_g / (b * sig * dt_m.sqrt());
-    let stab_metric = S::one() / (S::one() + grid_ratio * grid_ratio);
-
+    let exact = continuous_call(s, k, b, v, S::one(), r, BarrierType::UpOut);
+    let length = if dt.val() == 0. {
+        S::zero()
+    } else {
+        b * v * dt.sqrt()
+    };
+    let [raw, smoothed] = if s.val() >= b.val() || k.val() >= b.val() || length.val() == 0. {
+        [exact; 2]
+    } else if ds.val() <= 0. || ds.val() >= b.val() {
+        [S::from_f64(f64::NAN); 2]
+    } else {
+        let count = (S::one() / dt).max_val(S::one());
+        interpolate_count(count, |n| {
+            if n > DIRECT_DATES {
+                [gobet_endpoint(s, k, b, v, S::one(), r, dt).0; 2]
+            } else {
+                projected_up_out(s, k, b, v, r, ds, n)
+            }
+        })
+    };
+    let ratio = length / hypot(ds, length);
     ZvanForsythVetzalBarrierPdeMetrics {
-        continuous_barrier_call_value: cont_val,
-        boundary_cell_averaging_correction: cell_corr,
-        zfv_discrete_barrier_call_value: disc_val,
-        rannacher_gamma_stability_metric: stab_metric,
+        continuous_barrier_call_value: exact,
+        boundary_cell_averaging_correction: smoothed - raw,
+        zfv_discrete_barrier_call_value: smoothed,
+        rannacher_gamma_stability_metric: ratio * ratio,
     }
 }
 
@@ -988,50 +1614,126 @@ pub struct JeanninPistoriusLevyBarrierMetrics<S: Real> {
     pub levy_down_and_out_call_price: S,
     /// Wiener–Hopf analytical barrier delta $\partial V / \partial S_0$.
     pub wiener_hopf_barrier_delta: S,
-    /// Jump-induced survival probability discount relative to pure diffusion.
+    /// Pure-diffusion survival less jump-diffusion survival, possibly negative.
     pub jump_survival_discount: S,
 }
 
-/// Evaluates the Jeannin & Pistorius (2010) Wiener–Hopf factorization approximation for
-/// barrier options under jump-diffusion / Lévy processes, capturing the non-zero barrier
-/// overshoot distribution controlled by the negative Wiener–Hopf root $\beta_-(\eta_-)$.
+// Write β=1+z for the positive root of G(β)=r+q. Factoring out z
+// analytically keeps the martingale root separate from the negative pole.
+fn jump_root_step<T: Real>(
+    z: Complex<T>,
+    q: Complex<T>,
+    a: T,
+    b: T,
+    eta: T,
+    r: T,
+) -> (Complex<T>, Complex<T>) {
+    let beta = z + T::one();
+    let denom = beta + eta;
+    let rate = beta * a + r + beta / denom * b;
+    let slope = rate + z * (Complex::from_real(b * eta) / (denom * denom) + a);
+    (z - (z * rate - q) / slope, slope)
+}
+
+fn lower_jump_transform<T: Real>(q: Complex<T>, x: T, a: T, lambda: T, eta: T, r: T) -> [T; 3] {
+    let b = lambda / (eta + 1.);
+    let c = a.val() + r.val();
+    let s = Complex::new(q.re.val(), q.im.val());
+    let mut z = s * 2. / ((s * (4. * a.val()) + c * c).sqrt() + c);
+    for _ in 0..32 {
+        let next = jump_root_step(z, s, a.val(), b.val(), eta.val(), r.val()).0;
+        if (next - z).abs() <= 4. * f64::EPSILON * z.abs() {
+            break;
+        }
+        z = next;
+    }
+    // Lift once for the gradient and once for curvature. Newton probes
+    // above are scalar and leave no discarded iterations on a reverse tape.
+    let lift = |z| jump_root_step(z, q, a, b, eta, r);
+    let z = lift(lift(Complex::from_f64(z.re, z.im)).0).0;
+    let slope = lift(z).1;
+    let beta = z + T::one();
+    let d = q + r;
+    let free = Complex::one() / (beta * z * slope);
+    // Decompose the first down-crossing by continuous hit and exponential
+    // overshoot. For each q the cash transform and ATM call use the same
+    // two negative roots −u, −v. Differentiate at a held strike.
+    let (price, delta, survival) = if a.val() == 0. {
+        let u = d / beta * (eta / (r + b));
+        let p = Complex::one() - (-u + eta) / (beta + eta) * (-(u + beta) * x).exp();
+        (
+            p,
+            beta + u * (Complex::one() - p),
+            Complex::one() - (-u + eta) / eta * (-u * x).exp(),
+        )
+    } else {
+        let w = d / beta;
+        let pole = a * eta;
+        let (v, gap) = jump_factors(w, pole, Complex::from_real(lambda) / (beta + eta));
+        let u = w / v * eta;
+        let divided = if gap.re.val() == 0. && gap.im.val() == 0. {
+            Complex::from_real(x / a)
+        } else if gap.re.val() * x.val() > 746. * a.val() {
+            Complex::one() / gap
+        } else {
+            -complex_expm1(-gap * x / a) / gap
+        };
+        let coeff = |k: Complex<T>| (u + k) / (k + eta) * (v - pole);
+        let survive = |k: Complex<T>| {
+            let y = -(u + k) * x;
+            -complex_expm1(y) + coeff(k) * y.exp() * divided
+        };
+        let p = survive(beta);
+        let short = if v.re.val() * x.val() > 746. * a.val() {
+            Complex::zero()
+        } else {
+            coeff(beta) * (-v * x / a - beta * x).exp() / a
+        };
+        let delta = beta + u * (Complex::one() - p) + short;
+        (p, delta, survive(Complex::zero()))
+    };
+    [(free * price).re, (free * delta).re, (survival / d).re]
+}
+
+/// Jeannin–Pistorius transform with negative exponential log jumps.
+/// This one-year, zero-dividend example uses 4% interest and sets the
+/// strike to the initial spot. Delta holds the strike fixed. The reported
+/// conditional undershoot is for a jump crossing, even in the λ→0 limit.
 #[inline]
 pub fn evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks<S: Real>(
     spec: &JeanninPistoriusLevyBarrierSpec<S>,
 ) -> JeanninPistoriusLevyBarrierMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
-    let h_bar = spec
-        .lower_knockout_barrier
-        .max_val(S::from_f64(1.0))
-        .min_val(s0 - S::from_f64(0.5));
-    let sig = spec.diffusion_volatility.max_val(S::from_f64(1e-3));
-    let eta_m = spec.downward_jump_decay_eta.max_val(S::from_f64(1.2));
-    let lam_j = spec.jump_arrival_intensity.max_val(S::from_f64(0.01));
-
-    let log_x = (s0 / h_bar).ln();
-    let undershoot = h_bar / (eta_m + S::from_f64(2.0) * sig);
-
-    let beta_wh = (S::from_f64(2.0) * (S::from_f64(0.04) + lam_j / eta_m)
-        / (sig * sig + S::from_f64(2.0) * lam_j / (eta_m * eta_m)))
-        .sqrt();
-    let p_surv_diff = S::one() - (-S::from_f64(2.0) * log_x / sig).exp();
-    let p_surv_levy = S::one()
-        - (-(beta_wh + S::one() / sig) * log_x).exp()
-            * (S::one() + S::from_f64(0.15) * lam_j / eta_m);
-    let p_surv_clean = p_surv_levy
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.99));
-
-    let van_call = S::from_f64(0.14) * s0 * (S::one() + S::from_f64(0.8) * sig);
-    let dao_price = van_call * p_surv_clean;
-    let wh_delta = (dao_price / s0) + van_call * (beta_wh / s0) * (S::one() - p_surv_clean);
-    let jump_disc = (p_surv_diff - p_surv_clean).max_val(S::from_f64(1e-4));
-
+    let (s, h, v) = (
+        spec.spot_price,
+        spec.lower_knockout_barrier,
+        spec.diffusion_volatility,
+    );
+    let (lambda, eta) = (spec.jump_arrival_intensity, spec.downward_jump_decay_eta);
+    let r = S::from_f64(0.04);
+    let (price, delta, loss) = if s.val() <= h.val() {
+        (S::zero(), S::zero(), S::zero())
+    } else {
+        let x = log_ratio(s, h);
+        let [price, delta, discounted] = invert_barrier_laplace(S::one(), |q| {
+            lower_jump_transform(q, x, v * v * 0.5, lambda, eta, r)
+        });
+        let base = touch_probability(s, h, v, S::one(), r, OptionType::Put, false);
+        let loss = base - discounted * r.exp();
+        (
+            s * price,
+            delta,
+            if lambda.val() == 0. {
+                loss - loss.val()
+            } else {
+                loss
+            },
+        )
+    };
     JeanninPistoriusLevyBarrierMetrics {
-        expected_barrier_undershoot: undershoot,
-        levy_down_and_out_call_price: dao_price,
-        wiener_hopf_barrier_delta: wh_delta,
-        jump_survival_discount: jump_disc,
+        expected_barrier_undershoot: h / (eta + 1.),
+        levy_down_and_out_call_price: price,
+        wiener_hopf_barrier_delta: delta,
+        jump_survival_discount: loss,
     }
 }
 
@@ -1068,39 +1770,30 @@ pub struct GobetKilledDiffusionBarrierMetrics<S> {
 /// Evaluates the Gobet (2000) weak convergence expansion for killed diffusions, proving that
 /// testing barrier hits only at discrete Euler grid times $t_k = k h$ induces an
 /// $\mathcal{O}(\sqrt{h})$ bias proportional to $-\zeta(1/2)/\sqrt{2\pi} \approx 0.5826\,\sigma(B)\sqrt{h}$,
-/// whereas weighting each Euler step by the Brownian bridge survival probability restores $\mathcal{O}(h)$ accuracy.
+/// whereas bridge conditioning restores the continuous value for log-GBM.
+/// This one-year illustration uses 4% interest, no dividends and a bridge
+/// returning to the starting spot. Endpoint pricing uses the leading shift.
 #[inline]
 pub fn evaluate_gobet_euler_scheme_killed_diffusion_barrier<S: Real>(
     spec: &GobetKilledDiffusionBarrierSpec<S>,
 ) -> GobetKilledDiffusionBarrierMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
-    let b = spec.upper_knockout_barrier.max_val(s0 + S::from_f64(1.0));
-    let k = spec.strike_price.max_val(S::from_f64(1.0));
-    let sig = spec.barrier_diffusion_volatility.max_val(S::from_f64(1e-3));
-    let h = spec.euler_time_step_years.max_val(S::from_f64(1e-5));
-
+    let (s, k, b) = (
+        spec.spot_price,
+        spec.strike_price,
+        spec.upper_knockout_barrier,
+    );
+    let (v, h) = (
+        spec.barrier_diffusion_volatility,
+        spec.euler_time_step_years,
+    );
     let r = S::from_f64(0.04);
-    let log_b_s = (b / s0).ln();
-    let p_exit =
-        (-S::from_f64(2.0) * log_b_s * log_b_s / (sig * sig * h + S::from_f64(0.015))).exp();
-
-    let d1 = ((s0 / k).ln() + (r + S::from_f64(0.5) * sig * sig)) / sig;
-    let d2 = d1 - sig;
-    let vanilla = s0 * d1.norm_cdf() - k * (-r).exp() * d2.norm_cdf();
-
-    let d_ko = (log_b_s - S::from_f64(0.5) * sig * sig) / sig;
-    let cont_surv = d_ko.norm_cdf() * (S::one() - S::from_f64(0.35) * p_exit);
-    let gobet_call = vanilla * cont_surv;
-
-    let shift = S::from_f64(0.5826) * sig * h.sqrt();
-    let sqrt_h_bias = vanilla * shift * S::from_f64(0.85);
-    let naive_call = gobet_call + sqrt_h_bias;
-
+    let exact = continuous_call(s, k, b, v, S::one(), r, BarrierType::UpOut);
+    let (endpoint, _) = gobet_endpoint(s, k, b, v, S::one(), r, h);
     GobetKilledDiffusionBarrierMetrics {
-        naive_euler_sqrt_h_bias: sqrt_h_bias,
-        brownian_bridge_exit_probability: p_exit,
-        gobet_bridge_corrected_barrier_call: gobet_call,
-        naive_euler_barrier_call: naive_call,
+        naive_euler_sqrt_h_bias: endpoint - exact,
+        brownian_bridge_exit_probability: upper_bridge(s, s, b, v, h).0,
+        gobet_bridge_corrected_barrier_call: exact,
+        naive_euler_barrier_call: endpoint,
     }
 }
 
@@ -1136,49 +1829,25 @@ pub struct PelsserContourDoubleBarrierMetrics<S> {
 
 /// Evaluates the Pelsser (2000) analytical Laplace transform inversion and residue series for
 /// double-barrier options and first-exit rebates in a log-corridor $[L, U]$.
+/// The ATM example uses a fixed rate of 3.5% and no dividends.
 #[inline]
 pub fn evaluate_pelsser_analytical_contour_double_barrier_option<S: Real>(
     spec: &PelsserContourDoubleBarrierSpec<S>,
 ) -> PelsserContourDoubleBarrierMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(10.0));
-    let l_bar = spec
-        .lower_barrier
-        .max_val(S::from_f64(1.0))
-        .min_val(s0 - S::from_f64(2.0));
-    let u_bar = spec.upper_barrier.max_val(s0 + S::from_f64(2.0));
-    let sig = spec.volatility.max_val(S::from_f64(0.02));
-    let t_mat = spec.maturity_years.max_val(S::from_f64(0.05));
-
-    let pi = S::from_f64(std::f64::consts::PI);
-    let width = (u_bar / l_bar).ln();
-    let x_pos = (s0 / l_bar).ln();
-    let rel_pos = pi * x_pos / width;
-
-    let lam1 = S::from_f64(0.5) * sig * sig * (pi / width) * (pi / width);
-    let lam3 = S::from_f64(9.0) * lam1;
-
-    let four_over_pi = S::from_f64(4.0 / std::f64::consts::PI);
-    let term1 = rel_pos.sin() * (-lam1 * t_mat).exp();
-    let term3 = (S::from_f64(3.0) * rel_pos).sin() * (-lam3 * t_mat).exp() / S::from_f64(3.0);
-    let surv_prob = (four_over_pi * (term1 + term3))
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
-
-    let r_f = S::from_f64(0.035);
-    let df = (-r_f * t_mat).exp();
-    let std_t = sig * t_mat.sqrt();
-    let d1 = (r_f * t_mat + S::from_f64(0.5) * std_t * std_t) / std_t;
-    let d2 = d1 - std_t;
-    let vanilla_atm = s0 * d1.norm_cdf() - s0 * df * d2.norm_cdf();
-
-    let dko_call = vanilla_atm * surv_prob * (S::from_f64(0.75) + S::from_f64(0.25) * surv_prob);
-    let rebate_pv = (S::one() - surv_prob) * (-S::from_f64(0.5) * r_f * t_mat).exp();
-
+    let c = corridor(
+        spec.spot_price,
+        spec.lower_barrier,
+        spec.upper_barrier,
+        S::from_f64(0.035),
+        S::zero(),
+        spec.volatility,
+        spec.maturity_years,
+    );
     PelsserContourDoubleBarrierMetrics {
-        principal_corridor_eigenvalue: lam1,
-        double_barrier_survival_probability: surv_prob,
-        double_knock_out_call_price: dko_call,
-        immediate_touch_rebate_pv: rebate_pv,
+        principal_corridor_eigenvalue: fundamental(c),
+        double_barrier_survival_probability: corridor_cash(c, false),
+        double_knock_out_call_price: corridor_call(c, c.spot),
+        immediate_touch_rebate_pv: corridor_cash(c, true),
     }
 }
 
@@ -1211,57 +1880,121 @@ pub struct FiglewskiGaoAdaptiveMeshBarrierMetrics<S: Real> {
     pub coarse_lattice_barrier_price: S,
     /// Figlewski–Gao Adaptive Mesh Model (AMM) refined barrier option price.
     pub adaptive_mesh_barrier_price: S,
-    /// Absolute pricing error reduction factor achieved by AMM refinement.
+    /// Decrease in absolute pricing error, in price units. May be negative.
     pub amm_nonlinearity_error_reduction: S,
 }
 
-/// Evaluates the Figlewski–Gao (1999) Adaptive Mesh Model (AMM) barrier option pricing engine
-/// eliminating coarse-lattice barrier truncation and nonlinearity error.
+fn trinomial_step<T: Real>(row: &mut [T], (down, up): (T, T)) {
+    let mut left = row[0];
+    for j in 1..row.len() - 1 {
+        let center = row[j];
+        row[j] = center + down * (left - center) + up * (row[j + 1] - center);
+        left = center;
+    }
+}
+
+// One coarse tree supplies the two time traces at the edges of a local
+// four-cell panel. Position the panel at the barrier for nearby spots
+// and translate it in whole cells for more distant spots.
+fn adaptive_tree<T: Real>(s: T, k: T, h: T, v: T, n: usize, level: T, limit: T) -> [T; 2] {
+    let r = T::from_f64(0.03);
+    let step = v * (3. / n as f64).sqrt() + r / n as f64;
+    let height = log_ratio(s, h) / step;
+    let offset = (height.val().floor() - 2.).max(0.);
+    let base = (offset as usize).min(n);
+    let z = height - offset;
+    let anchor = s * (-step * z).exp();
+    let at = |row: &[T], x: T| {
+        let j = (x.val().floor() as usize).min(row.len() - 2);
+        row[j] + (x - j as f64) * (row[j + 1] - row[j])
+    };
+    let branch = |dx: T, m: usize| {
+        let (down, up) = lo_skindilias_pair(r, v * v, -(-dx).exp_m1(), dx.exp_m1());
+        (down / m as f64, up / m as f64)
+    };
+    let payoff = |distance: T| (anchor * distance.exp() - k).max_val(T::zero());
+    let mut row: Vec<_> = (0..=base + 4 + n)
+        .map(|i| payoff(step * (i as f64 - base as f64)))
+        .collect();
+    row[0] = T::zero();
+    let mut edges = Vec::with_capacity(n + 1);
+    let probabilities = branch(step, n);
+    for j in 0..=n {
+        edges.push([row[base], row[base + 4]]);
+        if j < n {
+            trinomial_step(&mut row, probabilities);
+            row.pop();
+        }
+    }
+    let discount = (-r).exp();
+    let coarse = at(&row[base..], z) * discount;
+    let [fine] = interpolate_count(level, |i| {
+        if i == 0 {
+            return [coarse];
+        }
+        // As h/2^i and dt/4^i shrink, the node count grows by eight
+        // per level. Use the continuous limit beyond the cost of the
+        // largest explicitly solved lattice.
+        if i >= (usize::BITS / 3) as usize || (1_usize << (3 * i)) > DIRECT_DATES * DIRECT_DATES / n
+        {
+            return [limit];
+        }
+        let f = 1_usize << i;
+        let dx = step / f as f64;
+        let intervals = f * f;
+        let probabilities = branch(dx, n * intervals);
+        let last = 4 * f;
+        let mut prices: Vec<_> = (0..=last).map(|j| payoff(dx * j as f64)).collect();
+        for pair in edges.windows(2) {
+            for j in 0..intervals {
+                let edge = |side: usize| {
+                    pair[0][side] + (pair[1][side] - pair[0][side]) * (j as f64 / intervals as f64)
+                };
+                prices[0] = edge(0);
+                prices[last] = edge(1);
+                trinomial_step(&mut prices, probabilities);
+            }
+        }
+        prices[0] = edges[n][0];
+        prices[last] = edges[n][1];
+        [at(&prices, z * f as f64) * discount]
+    });
+    [coarse, fine]
+}
+
+/// Figlewski–Gao local refinement with half log steps and quarter time
+/// steps per level. This one-year 3% no-dividend example interpolates the
+/// coarse edge values in time. Fractional counts mix neighboring lattices.
+/// Use the continuous limit past 512 coarse steps or N·8^L > 512².
 #[inline]
 pub fn evaluate_figlewski_gao_adaptive_mesh_barrier_option<S: Real>(
     spec: &FiglewskiGaoAdaptiveMeshBarrierSpec<S>,
 ) -> FiglewskiGaoAdaptiveMeshBarrierMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(10.0));
-    let h_bar = spec
-        .down_and_out_barrier
-        .max_val(S::from_f64(5.0))
-        .min_val(s0 * S::from_f64(0.96));
-    let k = spec.strike_price.max_val(h_bar + S::from_f64(1.0));
-    let sig = spec.volatility.max_val(S::from_f64(0.05));
-    let n_c = spec.coarse_lattice_steps.max_val(S::from_f64(8.0));
-    let l_amm = spec
-        .adaptive_mesh_refinement_level
-        .max_val(S::from_f64(1.0));
-
-    let r = S::from_f64(0.03);
-    let t = S::one();
-    let sig_sqrt_t = sig * t.sqrt();
-    let d1 = ((s0 / k).ln() + (r + S::from_f64(0.5) * sig * sig) * t) / sig_sqrt_t;
-    let d2 = d1 - sig_sqrt_t;
-    let vanilla_call = s0 * d1.norm_cdf() - k * (-r * t).exp() * d2.norm_cdf();
-
-    let log_dist = (s0 / h_bar).ln();
-    let rebate_refl = (-S::from_f64(2.0) * log_dist / (sig * sig * t)).exp()
-        * (h_bar / s0)
-        * vanilla_call
-        * S::from_f64(0.78);
-    let cont_price = (vanilla_call - rebate_refl).max_val(S::from_f64(1e-4));
-
-    // Coarse lattice suffers O(1/sqrt(N_c)) barrier specification error amplified near barrier
-    let coarse_bias =
-        S::from_f64(0.42) * sig * s0 / (n_c.sqrt() * (S::one() + S::from_f64(4.0) * log_dist));
-    // Each AMM refinement level subdivides step size by 2^L near the barrier
-    let amm_step_reduction = (-S::from_f64(1.15) * l_amm).exp();
-    let amm_bias = coarse_bias * amm_step_reduction;
-
-    let coarse_price = cont_price + coarse_bias;
-    let amm_price = cont_price + amm_bias;
-    let err_reduction = coarse_bias - amm_bias;
-
+    let (s, k, h, v) = (
+        spec.spot_price,
+        spec.strike_price,
+        spec.down_and_out_barrier,
+        spec.volatility,
+    );
+    let rate = S::from_f64(0.03);
+    let exact = continuous_call(s, k, h, v, S::one(), rate, BarrierType::DownOut);
+    let levels = spec.adaptive_mesh_refinement_level.max_val(S::zero());
+    let count = spec.coarse_lattice_steps.max_val(S::one());
+    let [coarse, fine] = if s.val() <= h.val() || v.val() == 0. {
+        [exact; 2]
+    } else {
+        interpolate_count(count, |n| {
+            if n > DIRECT_DATES {
+                [exact; 2]
+            } else {
+                adaptive_tree(s, k, h, v, n, levels, exact)
+            }
+        })
+    };
     FiglewskiGaoAdaptiveMeshBarrierMetrics {
-        continuous_barrier_benchmark_price: cont_price,
-        coarse_lattice_barrier_price: coarse_price,
-        adaptive_mesh_barrier_price: amm_price,
-        amm_nonlinearity_error_reduction: err_reduction,
+        continuous_barrier_benchmark_price: exact,
+        coarse_lattice_barrier_price: coarse,
+        adaptive_mesh_barrier_price: fine,
+        amm_nonlinearity_error_reduction: (coarse - exact).abs() - (fine - exact).abs(),
     }
 }

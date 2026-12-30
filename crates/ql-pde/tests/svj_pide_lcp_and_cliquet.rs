@@ -15,6 +15,621 @@ fn rel_err(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-6)
 }
 
+#[test]
+fn qe_oracle_keeps_black_variance_at_fast_mean_reversion() {
+    let oracle = SvjQeJumpMcOracle::new(SvjMcConfig {
+        n_paths: 16_000,
+        steps_per_year: 4,
+        seed: 42,
+        antithetic: true,
+    })
+    .unwrap();
+    let expected = ql_vol::black_scholes_price(100., 100., 0.2, 2., 0., 0., true);
+    for (rho, sigma_v) in [(-0.7, 0.), (-0.9, 1e-8), (0.9, 1e-8)] {
+        let params =
+            SvjPideParams::bates(100., 0.04, 20., 0.04, sigma_v, rho, 0., 0., 0., -0.05, 0.12);
+        let mc = oracle.price_european(&params, 100., 2., true).unwrap();
+        assert!(
+            (mc.price - expected).abs() < 4. * mc.std_error,
+            "{mc:?} vs {expected}"
+        );
+    }
+}
+
+fn jump_oracle(n_paths: usize) -> SvjQeJumpMcOracle {
+    SvjQeJumpMcOracle::new(SvjMcConfig {
+        n_paths,
+        steps_per_year: 4,
+        seed: 42,
+        antithetic: true,
+    })
+    .unwrap()
+}
+
+#[test]
+fn qe_oracle_monitors_barriers_on_the_simulated_variance_clock() {
+    // A knock-in with an unreachable call pays its unit rebate on survival.
+    // At zero carry, log spot is W(v) - v/2 in integrated variance time.
+    let mc = jump_oracle(8192);
+    let tiny = SvjPideParams::bates(1., 1e-18, 0., 1e-18, 0., 0., 0., 0., 0., 0., 0.);
+    let down = SvjBarrierSpec::single(
+        SvjBarrierKind::DownIn,
+        100.,
+        1.,
+        true,
+        (-5e-10_f64).exp(),
+        1.,
+        SvjRebateTiming::RebateAtExpiry,
+    )
+    .unwrap();
+    let result = mc.price_barrier(&tiny, &down).unwrap();
+    // Reflection principle at half a standard deviation.
+    assert!(
+        (result.price - 0.3829249224).abs() < 5. * result.std_error,
+        "{result:?}"
+    );
+
+    // Nearly all variance falls in the first step, forcing both walls to
+    // matter in one bridge. Integrate the killed heat kernel over (-h, h).
+    let front_loaded = SvjPideParams::bates(1., 20., 500., 0., 0., 0., 0., 0., 0., 0., 0.);
+    let h = 0.16_f64;
+    let double = SvjBarrierSpec::double(
+        SvjBarrierKind::DoubleKnockIn,
+        100.,
+        1.,
+        true,
+        (-h).exp(),
+        h.exp(),
+        1.,
+        SvjRebateTiming::RebateAtExpiry,
+    )
+    .unwrap();
+    let v = front_loaded.v0 / front_loaded.kappa;
+    let expected = 2. * (h / 2.).cosh() / h
+        * (0..4)
+            .map(|m| {
+                let k = (m as f64 + 0.5) * std::f64::consts::PI / h;
+                (-1_f64).powi(m) * k / (k * k + 0.25) * (-0.5 * (k * k + 0.25) * v).exp()
+            })
+            .sum::<f64>();
+    for intensity in [0., 100.] {
+        // Zero-size jumps can subdivide a bridge without changing its law.
+        let p = SvjPideParams {
+            intensity: SvjJumpIntensity::Constant(intensity),
+            ..front_loaded.clone()
+        };
+        let result = mc.price_barrier(&p, &double).unwrap();
+        assert!(
+            (result.price - expected).abs() < 5. * result.std_error,
+            "{result:?} {expected}"
+        );
+    }
+}
+
+#[test]
+fn svj_cash_units_preserve_hits_prices_and_iteration_accuracy() {
+    let adi = SvjAdiConfig {
+        nx: 51,
+        nv: 11,
+        nt: 16,
+        ..Default::default()
+    };
+    let engine = SvjPideEngine::new(adi).unwrap();
+    let resets = SvjCliquetEngine::new(SvjCliquetConfig { adi, nz: 11 }).unwrap();
+    let prices = |unit: f64| {
+        let p = SvjPideParams::bates(
+            100. * unit,
+            0.04,
+            1.5,
+            0.04,
+            0.3,
+            -0.65,
+            0.04,
+            0.01,
+            2.,
+            -0.1,
+            0.2,
+        );
+        let ko = SvjBarrierSpec::single(
+            SvjBarrierKind::DownOut,
+            100. * unit,
+            1.,
+            true,
+            75. * unit,
+            3. * unit,
+            SvjRebateTiming::RebateAtHit,
+        )
+        .unwrap();
+        let cliquet = SvjCliquetSpec::reverse_cliquet(vec![0.4, 1.], 100. * unit, 0.1, 0.).unwrap();
+        let out = engine.price_barrier(&p, &ko).unwrap();
+        let dec = engine.price_knockout_decomposition(&p, &ko).unwrap();
+        assert!(out.jump_iterations > 2 * adi.nt && dec.jump_overshoot_rebate_pv > 0.);
+        assert!(((dec.total_price - out.price) / unit).abs() < 1e-7);
+        [
+            out.price,
+            dec.diffusion_hit_rebate_pv,
+            dec.jump_overshoot_rebate_pv,
+            engine
+                .price_european(&p, ko.strike, 1., true)
+                .unwrap()
+                .price,
+            engine
+                .price_american(&p, ko.strike, 1., false)
+                .unwrap()
+                .price,
+            resets.price(&p, &cliquet).unwrap().price,
+        ]
+        .map(|pv| pv / unit)
+    };
+    let reference = prices(1.);
+    for scale in [1e-16, 1e-120, 1e120] {
+        for (i, (a, b)) in prices(scale).into_iter().zip(reference).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-8,
+                "case {i} scale {scale:e}: {a} versus {b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn deterministic_svj_prices_exercise_first_passage_and_resets_without_mesh_bias() {
+    let adi = SvjAdiConfig {
+        nx: 41,
+        nv: 11,
+        nt: 16,
+        ..Default::default()
+    };
+    let e = SvjPideEngine::new(adi).unwrap();
+    let p = SvjPideParams::bates(100., 0., 1.5, 0., 0., 0., 0.2, 0.1, 0., 0., 0.);
+    let pv = e.price_european(&p, 100., 10., true).unwrap().price;
+    assert!((pv - 100. * ((-1_f64).exp() - (-2_f64).exp())).abs() < 1e-12);
+    // At r = 2q, the exercise maximum is at t = ln(2)/q.
+    let am = e.price_american(&p, 100., 10., true).unwrap().price;
+    assert!((am - 25.).abs() < 1e-12);
+    // A downward proportional jump makes the pre-dividend edge optimal.
+    let event = [ProportionalDividend {
+        time: 4.,
+        ratio: 0.65,
+    }];
+    let am_div = e
+        .price_vanilla(&p, 100., 10., true, SvjExerciseStyle::American, &event)
+        .unwrap();
+    assert!((am_div.price - 100. * ((-0.4_f64).exp() - (-0.8_f64).exp())).abs() < 1e-12);
+
+    for hit_time in [7.31, 10.] {
+        let upper = p.spot * ((p.r - p.q) * hit_time).exp();
+        let ko = SvjBarrierSpec::double(
+            SvjBarrierKind::DoubleKnockOut,
+            100.,
+            10.,
+            true,
+            75.,
+            upper,
+            12.,
+            SvjRebateTiming::RebateAtHit,
+        )
+        .unwrap();
+        let rebate = ko.rebate * (-p.r * hit_time).exp();
+        let dec = e.price_knockout_decomposition(&p, &ko).unwrap();
+        assert_eq!((dec.jump_overshoot_rebate_pv, dec.payoff_only_pv), (0., 0.));
+        assert!((dec.diffusion_hit_rebate_pv - rebate).abs() < 1e-12);
+        assert!((e.price_barrier(&p, &ko).unwrap().price - rebate).abs() < 1e-12);
+        assert!((jump_oracle(8).price_barrier(&p, &ko).unwrap().price - rebate).abs() < 1e-12);
+        let ki = SvjBarrierSpec {
+            kind: SvjBarrierKind::DoubleKnockIn,
+            ..ko
+        };
+        assert!((e.price_barrier(&p, &ki).unwrap().price - pv).abs() < 1e-12);
+    }
+
+    let engine = SvjCliquetEngine::new(SvjCliquetConfig { adi, nz: 25 }).unwrap();
+    let nap = SvjCliquetSpec::napoleon(vec![0.3, 1., 2.], 100., 0.1, 0.).unwrap();
+    let known = 100. * (0.1 + 0.03_f64.exp_m1()) * (-0.4_f64).exp();
+    assert!((engine.price(&p, &nap).unwrap().price - known).abs() < 1e-12);
+    let zero = SvjPideParams { r: 0., q: 0., ..p };
+    assert_eq!(engine.price(&zero, &nap).unwrap().price, 10.);
+}
+
+#[test]
+fn european_proportional_dividends_reduce_to_a_live_spot_adjustment() {
+    let e = SvjPideEngine::new(SvjAdiConfig {
+        nx: 41,
+        nv: 11,
+        nt: 16,
+        ..Default::default()
+    })
+    .unwrap();
+    let d = Dual2::<1>::from_value;
+    let p = SvjPideParams::bates(
+        d(200.),
+        d(0.04),
+        d(1.5),
+        d(0.04),
+        d(0.3),
+        d(-0.65),
+        d(0.04),
+        d(0.01),
+        d(2.),
+        d(-0.1),
+        d(0.2),
+    );
+    let ratio = Dual2::variable(0.04, 0);
+    let divs = [
+        ProportionalDividend { time: 0.447, ratio },
+        ProportionalDividend {
+            time: 0.113,
+            ratio: d(0.02),
+        },
+        ProportionalDividend {
+            time: 0.857,
+            ratio: d(0.03),
+        },
+    ];
+    let adjusted = SvjPideParams {
+        spot: p.spot * 0.98 * (d(1.) - ratio) * 0.97,
+        ..p.clone()
+    };
+    let expected = e
+        .price_european(&adjusted, d(100.), d(1.), true)
+        .unwrap()
+        .price;
+    let priced = e
+        .price_vanilla(&p, d(100.), d(1.), true, SvjExerciseStyle::European, &divs)
+        .unwrap();
+    assert_eq!(priced.price.into_parts(), expected.into_parts());
+}
+
+#[test]
+fn svj_live_strike_preserves_homogeneity_and_mixed_gamma() {
+    let engine = SvjPideEngine::new(SvjAdiConfig {
+        nx: 51,
+        nv: 11,
+        nt: 16,
+        ..Default::default()
+    })
+    .unwrap();
+    let (s, k) = (95., 100.);
+    let d = Dual2::<2>::from_value;
+    let p = SvjPideParams::bates(
+        Dual2::variable(s, 0),
+        d(0.04),
+        d(1.5),
+        d(0.04),
+        d(0.3),
+        d(-0.65),
+        d(0.04),
+        d(0.01),
+        d(1.),
+        d(-0.1),
+        d(0.2),
+    );
+    for style in [SvjExerciseStyle::European, SvjExerciseStyle::American] {
+        let ad = engine
+            .price_vanilla(
+                &p,
+                Dual2::variable(k, 1),
+                d(1.),
+                false,
+                style,
+                &[ProportionalDividend {
+                    time: 0.5,
+                    ratio: d(0.06),
+                }],
+            )
+            .unwrap()
+            .price;
+        assert!(
+            (s * ad.d1[0] + k * ad.d1[1] - ad.val).abs() < 1e-10,
+            "{ad:?}"
+        );
+        assert!(ad.d2[1][1] > 0.);
+        let reprice = |s, k| {
+            let p = SvjPideParams::bates(s, 0.04, 1.5, 0.04, 0.3, -0.65, 0.04, 0.01, 1., -0.1, 0.2);
+            engine
+                .price_vanilla(
+                    &p,
+                    k,
+                    1.,
+                    false,
+                    style,
+                    &[ProportionalDividend {
+                        time: 0.5,
+                        ratio: 0.06,
+                    }],
+                )
+                .unwrap()
+                .price
+        };
+        let h = 0.02;
+        let (up, down) = (reprice(s, k + h), reprice(s, k - h));
+        let cross = (reprice(s + h, k + h) + reprice(s - h, k - h)
+            - reprice(s + h, k - h)
+            - reprice(s - h, k + h))
+            / (4. * h * h);
+        assert!((ad.d1[1] - (up - down) / (2. * h)).abs() < 1e-6);
+        assert!((ad.d2[1][1] - (up + down - 2. * ad.val) / (h * h)).abs() < 1e-6);
+        assert!((ad.d2[0][1] - cross).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn svj_jump_hessian_and_rebate_delta_at_zero_use_the_full_equations() {
+    let engine = SvjPideEngine::new(SvjAdiConfig {
+        nx: 41,
+        nv: 11,
+        nt: 8,
+        x_half_width: Some(4.),
+        max_fixed_point_iters: 40,
+        ..Default::default()
+    })
+    .unwrap();
+    let params =
+        |l| SvjPideParams::bates(100., 0.04, 1.5, 0.04, 0.25, -0.3, 0.04, 0.01, l, -0.2, 0.35);
+    let d = Dual2::<1>::from_value;
+    let x = Dual2::<1>::variable(0., 0);
+    let p = |l| {
+        SvjPideParams::bates(
+            d(100.),
+            d(0.04),
+            d(1.5),
+            d(0.04),
+            d(0.25),
+            d(-0.3),
+            d(0.04),
+            d(0.01),
+            l,
+            d(-0.2),
+            d(0.35),
+        )
+    };
+    let ad = engine
+        .price_european(&p(x), d(100.), d(1.), true)
+        .unwrap()
+        .price;
+    let value = |l| {
+        engine
+            .price_european(&params(l), 100., 1., true)
+            .unwrap()
+            .price
+    };
+    let h = 0.001;
+    let curvature = (2. * ad.val - 5. * value(h) + 4. * value(2. * h) - value(3. * h)) / (h * h);
+    assert!(
+        (ad.d2[0][0] - curvature).abs() < 5e-4,
+        "{ad:?} versus {curvature}"
+    );
+
+    let ki = SvjBarrierSpec::single(
+        SvjBarrierKind::DownIn,
+        d(100.),
+        d(1.),
+        true,
+        75.,
+        x,
+        SvjRebateTiming::RebateAtExpiry,
+    )
+    .unwrap();
+    let delta = engine.price_barrier(&p(d(2.)), &ki).unwrap().price.d1[0];
+    let no_touch = |r| {
+        let b = SvjBarrierSpec::single(ki.kind, 100., 1., true, 75., r, ki.rebate_timing).unwrap();
+        engine.price_barrier(&params(2.), &b).unwrap().price
+    };
+    assert!((delta - (no_touch(1.) - no_touch(0.))).abs() < 1e-8);
+}
+
+#[test]
+fn svj_knockout_strike_derivatives_match_the_absorbing_density() {
+    let engine = SvjPideEngine::new(SvjAdiConfig {
+        nx: 141,
+        nv: 13,
+        nt: 48,
+        ..Default::default()
+    })
+    .unwrap();
+    let d = Dual2::<1>::from_value;
+    let p = SvjPideParams::bates(
+        d(100.),
+        d(0.04),
+        d(0.),
+        d(0.04),
+        d(0.),
+        d(0.),
+        d(0.03),
+        d(0.01),
+        d(0.),
+        d(0.),
+        d(0.),
+    );
+    let b = SvjBarrierSpec::single(
+        SvjBarrierKind::DownOut,
+        Dual2::<1>::variable(100., 0),
+        d(1.),
+        true,
+        85.,
+        d(0.),
+        SvjRebateTiming::RebateAtHit,
+    )
+    .unwrap();
+    let ad = engine.price_barrier(&p, &b).unwrap().price;
+    // At zero log drift the killed density subtracts the image at H²/S.
+    let reflected = 2. * 0.85_f64.ln() / 0.2;
+    let df = (-0.03_f64).exp();
+    let delta = -df * (0.5 - reflected.norm_cdf());
+    let gamma = df * (1. - (-0.5 * reflected * reflected).exp())
+        / (20. * (2. * std::f64::consts::PI).sqrt());
+    assert!((ad.d1[0] - delta).abs() < 0.003, "{ad:?} versus {delta}");
+    assert!(
+        (ad.d2[0][0] - gamma).abs() < 0.0007,
+        "{ad:?} versus {gamma}"
+    );
+}
+
+#[test]
+fn qe_oracle_resolves_integrated_variance_at_tiny_mean_reversion() {
+    // With kappa * theta fixed, v(t) tends to 0.04 t. Integrate each
+    // interval exactly and replay the oracle's orthogonal spot draws.
+    let p = SvjPideParams::bates(100., 0., 1e-16, 4e14, 0., 0., 0., 0., 0., 0., 0.);
+    let rng = ql_math::PhiloxRng::new(42);
+    let mut total = 0.;
+    for pair in 0..8 {
+        let shock: f64 = (0..8)
+            .map(|s| {
+                let iv = 0.04 * (s as f64 + 0.5) / 64.;
+                iv.sqrt() * rng.normal4(pair, s)[1]
+            })
+            .sum();
+        for z in [shock, -shock] {
+            total += (100. * (z - 0.01).exp() - 100.).max(0.);
+        }
+    }
+    let mc = jump_oracle(16).price_european(&p, 100., 1., true).unwrap();
+    assert!(
+        (mc.price - total / 16.).abs() < 1e-11,
+        "{mc:?} {}",
+        total / 16.
+    );
+}
+
+#[test]
+fn jump_oracle_keeps_the_forward_at_large_poisson_means() {
+    // At 100 and 800 jumps per step a fixed jump cap or exp(-mean)
+    // underflow both break the compensated stock martingale.
+    for (lambda, jump) in [(400., -0.005), (3_200., 0.001)] {
+        let p = SvjPideParams::bates(100., 0., 1., 0., 0., 0., 0., 0., lambda, jump, 0.);
+        let mc = jump_oracle(128).price_european(&p, 1., 2., true).unwrap();
+        assert!(
+            mc.std_error > 0. && (mc.price - 99.).abs() < 4. * mc.std_error,
+            "{mc:?}"
+        );
+    }
+}
+
+#[test]
+fn jump_oracle_uses_the_requested_odd_path_count() {
+    let p = SvjPideParams::bates(100., 0.04, 1., 0.04, 0., 0., 0., 0., 0., 0., 0.);
+    let rng = ql_math::PhiloxRng::new(42);
+    for n in [3, 5, 11] {
+        let mut stats = ql_math::sample_moments::AntitheticStats::new(true);
+        for i in 0..n {
+            let z: f64 = (0..8).map(|s| rng.normal4((i / 2) as u64, s)[1]).sum();
+            let shock = if i % 2 == 0 { z } else { -z };
+            let spot = 100. * ((0.04_f64 / 8.).sqrt() * shock - 0.02).exp();
+            stats.push((spot - 95.).max(0.)).unwrap();
+        }
+        let (price, error) = stats.finish().unwrap();
+        let mc = jump_oracle(n).price_european(&p, 95., 1., true).unwrap();
+        assert_eq!(mc.n_paths, n);
+        assert!((mc.price - price).abs() < 1e-12);
+        assert!((mc.std_error - error).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn jump_oracle_differentiates_the_zero_intensity_limit() {
+    let d = Dual2::<1>::from_value;
+    for (jump, strike) in [(-0.2_f64, 1.), (-0.2, 95.), (0.2, 105.)] {
+        let p = SvjPideParams::bates(
+            d(100.),
+            d(0.),
+            d(1.),
+            d(0.),
+            d(0.),
+            d(0.),
+            d(0.),
+            d(0.),
+            Dual2::variable(0., 0),
+            d(jump),
+            d(0.),
+        );
+        let value = jump_oracle(5)
+            .price_european(&p, d(strike), d(1.), true)
+            .unwrap()
+            .price;
+        // Differentiate exp(-lambda) * sum lambda^j / j! * payoff(j).
+        let spot = |j: f64| 100. * (jump * j).exp();
+        let payoff = |j| (spot(j) - strike).max(0.);
+        let drift = |j| {
+            if spot(j) > strike {
+                -jump.exp_m1() * spot(j)
+            } else {
+                0.
+            }
+        };
+        let d1 = payoff(1.) - payoff(0.) + drift(0.);
+        let d2 = payoff(2.) - 2. * payoff(1.) + payoff(0.) + 2. * (drift(1.) - drift(0.))
+            - jump.exp_m1() * drift(0.);
+        assert!((value.val() - payoff(0.)).abs() < 1e-12);
+        assert!((value.d1[0] - d1).abs() < 1e-12, "{value:?} vs {d1}");
+        assert!((value.d2[0][0] - d2).abs() < 1e-12, "{value:?} vs {d2}");
+
+        // Only the second half year carries an active intensity. A one-period
+        // floored return equals the call plus a constant cashflow.
+        let mut p = p;
+        p.intensity = SvjJumpIntensity::PiecewiseConstant {
+            knot_times: vec![0.5],
+            intensities: vec![d(0.), Dual2::variable(0., 0)],
+        };
+        let cliquet = SvjCliquetSpec::global_floored_capped_uniform(
+            vec![1.],
+            d(100.),
+            None,
+            None,
+            Some(d(strike / 100. - 1.)),
+            None,
+        )
+        .unwrap();
+        let mc = jump_oracle(5);
+        let ret = mc.price_cliquet(&p, &cliquet).unwrap().price;
+        assert!((ret.d1[0] - 0.5 * d1).abs() < 1e-12);
+        assert!((ret.d2[0][0] - 0.25 * d2).abs() < 1e-12);
+
+        // A single jump breaches a barrier and pays 7 (1 - exp(-lambda/2)).
+        let barrier = SvjBarrierSpec::double(
+            SvjBarrierKind::DoubleKnockOut,
+            d(200.),
+            d(1.),
+            true,
+            90.,
+            110.,
+            d(7.),
+            SvjRebateTiming::RebateAtHit,
+        )
+        .unwrap();
+        let ko = mc.price_barrier(&p, &barrier).unwrap().price;
+        assert!((ko.d1[0] - 3.5).abs() < 1e-12);
+        assert!((ko.d2[0][0] + 1.75).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn svj_mc_work_checks_precede_path_generation() {
+    let mc = jump_oracle(3);
+    let p = SvjPideParams::bates(100., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0.);
+    let far = 1e30;
+    let barrier = SvjBarrierSpec::single(
+        SvjBarrierKind::DownOut,
+        100.,
+        far,
+        true,
+        80.,
+        0.,
+        SvjRebateTiming::RebateAtExpiry,
+    )
+    .unwrap();
+    let cliquet = SvjCliquetSpec::napoleon(vec![1., far], 100., 0.1, 0.).unwrap();
+    let mut huge = p.clone();
+    huge.intensity = SvjJumpIntensity::Constant(far);
+    for result in [
+        mc.price_european(&p, 100., far, true),
+        mc.price_barrier(&p, &barrier),
+        mc.price_cliquet(&p, &cliquet),
+        mc.price_european(&huge, 100., 1., true),
+    ] {
+        assert!(matches!(result, Err(SvjPideError::WorkCapExceeded { .. })));
+    }
+}
+
 fn check_fd_parity(label: &str, ad: f64, fd: f64, rel_tol: f64, abs_tol: f64) {
     let diff = (ad - fd).abs();
     let bound = abs_tol.max(rel_tol * fd.abs());
@@ -27,6 +642,103 @@ fn check_fd_parity(label: &str, ad: f64, fd: f64, rel_tol: f64, abs_tol: f64) {
 // ============================================================================
 // 1. Jump Operator Unit Invariants + European Bates & Kou SVJ PIDE vs Fourier
 // ============================================================================
+
+#[test]
+fn intensity_integrals_retain_small_later_rates_and_slow_mean_reversion() {
+    let calendar = SvjJumpIntensity::PiecewiseConstant {
+        knot_times: vec![1., 2., 3.],
+        intensities: vec![1e18, 0.75, 1.25, 4e19],
+    };
+    assert_eq!(calendar.step_average(1., 2.), 0.75);
+    assert_eq!(calendar.step_average(1.5, 2.5), 1.);
+    assert_eq!(calendar.max_primal(2.), 1e18);
+
+    // Holding kappa * theta = 1 gives lambda(t) -> 0.25 + t.
+    let slow = SvjJumpIntensity::MeanReverting {
+        lambda0: 0.25,
+        kappa_lambda: 1e-16,
+        theta_lambda: 1e16,
+    };
+    assert_eq!(slow.at(0.), 0.25);
+    assert!((slow.at(0.75) - 1.).abs() < 1e-14);
+    assert!((slow.integrated_from_zero(1.5) - 1.5).abs() < 1e-14);
+    assert!((slow.step_average(0.5, 1.5) - 1.25).abs() < 1e-14);
+    assert!((slow.max_primal(1.) - 1.25).abs() < 1e-14);
+
+    let d = Dual2::<1>::from_value;
+    let active = SvjJumpIntensity::MeanReverting {
+        lambda0: d(0.),
+        kappa_lambda: Dual2::variable(0., 0),
+        theta_lambda: d(4.),
+    };
+    let moment = active.step_average(d(1.), d(2.));
+    assert_eq!(moment.val, 0.);
+    assert!((moment.d1[0] - 6.).abs() < 1e-14);
+    assert!((moment.d2[0][0] + 28. / 3.).abs() < 1e-14);
+}
+
+#[test]
+fn merton_cells_preserve_probability_and_linear_ramps_at_tiny_sigma() {
+    let nodes = [-1., 0., 1.];
+    let d = Dual2::<2>::from_value;
+    let phi = 1. / std::f64::consts::TAU.sqrt();
+    for sigma in [1e-10, 1e-18, 1e-170, 1e-308, 1e-310] {
+        let op = MertonCellOperator::new(&nodes, 0., sigma).unwrap();
+        let mut out = [0.; 3];
+        op.eval_slice_1d(&[1.; 3], WingAsymptotic::constant(1., 1.), &mut out);
+        assert!(
+            out.iter().all(|v| (v - 1.).abs() < 1e-14),
+            "{sigma:e} {out:?}"
+        );
+
+        if sigma >= 1e-308 {
+            // E[min(X+,1)] agrees with E[X+] to roundoff on this grid.
+            let op =
+                MertonCellOperator::new(&nodes, Dual2::variable(0., 0), Dual2::variable(sigma, 1))
+                    .unwrap();
+            let mut out = [d(0.); 3];
+            op.eval_slice_1d(
+                &[d(0.), d(0.), d(1.)],
+                WingAsymptotic::constant(d(0.), d(1.)),
+                &mut out,
+            );
+            let x = out[1];
+            assert!((x.val / sigma - phi).abs() < 1e-14, "{sigma:e} {x:?}");
+            assert_eq!(x.d1, [0.5, phi]);
+            assert!((x.d2[0][0] * sigma - phi).abs() < 1e-14);
+            assert_eq!(x.d2[0][1], 0.);
+            assert_eq!(x.d2[1][1], 0.);
+        }
+    }
+}
+
+#[test]
+fn merton_exponential_wing_survives_overflow_of_the_untruncated_moment() {
+    // Integral of exp(x) times the N(0,40²) density on (-inf,-1),
+    // and its sigma derivative, from 85-decimal direct quadrature.
+    let d = Dual::<1>::from_value;
+    for mode in [
+        MertonQuadratureMode::AdaptiveCell,
+        MertonQuadratureMode::GaussHermite(32),
+    ] {
+        let law = SvjJumpLaw::Merton {
+            mu_j: d(0.),
+            sigma_j: Dual::variable(40., 0),
+        };
+        let op = ql_pde::JumpOperator1D::build(&[-1., 0., 1.], &law, mode).unwrap();
+        let wing = WingAsymptotic {
+            b_left: d(1.),
+            ..Default::default()
+        };
+        let mut out = [d(0.); 3];
+        op.eval_slice_1d(&[d(0.); 3], wing, &mut out);
+        assert!(
+            (out[1].val - 0.003_663_345_271_437_66).abs() < 1e-16,
+            "{mode:?} {out:?}"
+        );
+        assert!((out[1].d[0] + 0.00009129814501165385).abs() < 1e-17);
+    }
+}
 
 #[test]
 fn jump_operators_preserve_constants_exponentials_and_wings() {
@@ -1901,6 +2613,14 @@ fn adversarial_regressions_calendar_theta_ki_positivity_cliquet_gh_lcp_and_mc_ad
         "HIGH-2 wide-corridor DoubleKnockIn must be non-negative and near zero, got {}",
         dki_rep.price
     );
+    let dko_wide = SvjBarrierSpec {
+        kind: SvjBarrierKind::DoubleKnockOut,
+        ..dki_wide
+    };
+    let dko_rep = SvjPideEngine::default()
+        .price_barrier(&p_wide, &dko_wide)
+        .unwrap();
+    assert!((dki_rep.price + dko_rep.price - dki_rep.vanilla_price.unwrap()).abs() < 1e-12);
 
     // 3. HIGH-3: Non-uniform reset periods & Napoleon high-floor kink resolved cleanly.
     let clq_eng = SvjCliquetEngine::new(SvjCliquetConfig {
@@ -2275,4 +2995,242 @@ fn qe_mc_small_and_zero_vol_of_vol_martingale_and_dual_parity_and_boundary_guard
         matches!(err_ovf, SvjPideError::NonFiniteResult(_)),
         "expected NonFiniteResult on breached barrier rebate overflow, got {err_ovf:?}"
     );
+}
+
+#[test]
+fn invisible_merton_jumps_reduce_to_the_same_diffusion_grid() {
+    let adi = SvjAdiConfig {
+        nx: 41,
+        nv: 9,
+        nt: 12,
+        ..Default::default()
+    };
+    let engine = SvjPideEngine::new(adi).unwrap();
+    let reset = SvjCliquetEngine::new(SvjCliquetConfig { adi, nz: 7 }).unwrap();
+    let nap = SvjCliquetSpec::napoleon(vec![0.4, 1.], 100., 0.1, 0.).unwrap();
+    let ko = SvjBarrierSpec::single(
+        SvjBarrierKind::UpOut,
+        100.,
+        1.,
+        true,
+        102.,
+        3.,
+        SvjRebateTiming::RebateAtHit,
+    )
+    .unwrap();
+    for v in [0., 0.04] {
+        let p = SvjPideParams::bates(100., v, 1.5, v, 0., 0., 0.04, 0.01, 0., 0., 0.);
+        let rest = SvjPideParams {
+            intensity: SvjJumpIntensity::PiecewiseConstant {
+                knot_times: vec![0.123, 0.71],
+                intensities: vec![2., 50., 7.],
+            },
+            ..p
+        };
+        let report = |params| {
+            (
+                engine.price_european(params, 100., 1., true).unwrap(),
+                engine.price_american(params, 100., 1., false).unwrap(),
+                engine.price_knockout_decomposition(params, &ko).unwrap(),
+                reset.price(params, &nap).unwrap(),
+            )
+        };
+        assert_eq!(report(&rest), report(&p));
+    }
+    // A live amplitude still requires the actual jump operator and its
+    // nonsmooth zero-volatility validation.
+    let c = Dual::<1>::from_value;
+    let active = SvjPideParams::bates(
+        c(100.),
+        c(0.),
+        c(1.5),
+        c(0.),
+        c(0.),
+        c(0.),
+        c(0.04),
+        c(0.01),
+        c(1.),
+        c(0.),
+        Dual::variable(0., 0),
+    );
+    assert!(matches!(
+        engine.price_european(&active, c(100.), c(1.), true),
+        Err(SvjPideError::InvalidParameters(_))
+    ));
+}
+
+#[test]
+fn positive_short_deterministic_time_retains_carry_and_first_passage() {
+    let engine = SvjPideEngine::new(SvjAdiConfig::default()).unwrap();
+    for expiry in [1., 1e-15] {
+        let p = SvjPideParams::bates(
+            100.,
+            0.,
+            1.5,
+            0.,
+            0.,
+            0.,
+            0.4 / expiry,
+            0.1 / expiry,
+            0.,
+            0.,
+            0.,
+        );
+        let pv = engine.price_european(&p, 100., expiry, true).unwrap().price;
+        assert!((pv - 100. * ((-0.1_f64).exp() - (-0.4_f64).exp())).abs() < 1e-12);
+        let ko = SvjBarrierSpec::single(
+            SvjBarrierKind::UpOut,
+            100.,
+            expiry,
+            true,
+            102.,
+            3.,
+            SvjRebateTiming::RebateAtHit,
+        )
+        .unwrap();
+        let wanted = 3. * 1.02_f64.powf(-4. / 3.);
+        let report = engine.price_knockout_decomposition(&p, &ko).unwrap();
+        assert!((report.diffusion_hit_rebate_pv - wanted).abs() < 1e-12);
+        assert!((engine.price_barrier(&p, &ko).unwrap().price - wanted).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn jump_oracle_skips_only_passive_compensators_and_scales_path_totals() {
+    let model = |spot, lambda, mu| {
+        SvjPideParams::bates(
+            spot, 0.0001, 1.5, 0.0001, 0., 0., 0.04, 0.01, lambda, mu, 0.,
+        )
+    };
+    let barrier = SvjBarrierSpec::single(
+        SvjBarrierKind::DownOut,
+        0.1,
+        1.,
+        true,
+        0.8,
+        0.,
+        SvjRebateTiming::RebateAtHit,
+    )
+    .unwrap();
+    let reset = SvjCliquetSpec::napoleon(vec![0.4, 1.], 1., 0.1, 0.).unwrap();
+    let mc = jump_oracle(7);
+    let estimates = |p: &SvjPideParams| {
+        [
+            mc.price_european(p, 0.1, 1., true),
+            mc.price_barrier(p, &barrier),
+            mc.price_cliquet(p, &reset),
+        ]
+    };
+    let inactive = estimates(&model(1., 0., 800.));
+    assert_eq!(inactive, estimates(&model(1., 0., 0.)));
+    assert!(inactive.iter().all(Result::is_ok));
+    for e in estimates(&model(1., 0.1, 800.)) {
+        assert!(matches!(e, Err(SvjPideError::NonFiniteResult(_))));
+    }
+    for n_paths in [7, 128] {
+        for antithetic in [true, false] {
+            let mc = SvjQeJumpMcOracle::new(SvjMcConfig {
+                n_paths,
+                antithetic,
+                seed: 42,
+                steps_per_year: 8,
+            })
+            .unwrap();
+            let price = |s| {
+                mc.price_european(&model(s, 0., 0.), 0.1 * s, 1., true)
+                    .unwrap()
+            };
+            let a = price(1.);
+            let b = price(1e308);
+            assert!((b.price / 1e308 - a.price).abs() < 5e-13);
+            assert!((b.std_error / 1e308 - a.std_error).abs() < 5e-13);
+        }
+    }
+
+    let guard = TapeScope::guard_with_hessian();
+    let active = TapeScope::with_active(|t| t.input(0.));
+    let before = TapeScope::with_active(|t| t.len());
+    let c = TapeVar::from_f64;
+    let p = SvjPideParams::bates(
+        c(1.),
+        c(0.04),
+        c(1.),
+        c(0.04),
+        c(0.),
+        c(0.),
+        c(0.),
+        c(0.),
+        active,
+        c(800.),
+        c(0.),
+    );
+    assert!(mc.price_european(&p, c(1.), c(1.), true).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard);
+}
+
+#[test]
+fn svj_jump_third_derivative_at_zero_intensity_uses_enough_rollback_passes() {
+    use ql_ad::Jet1;
+    type J = Jet1<Dual2<1>>;
+
+    let engine = SvjPideEngine::new(SvjAdiConfig {
+        nx: 31,
+        nv: 9,
+        nt: 6,
+        x_half_width: Some(4.),
+        max_fixed_point_iters: 40,
+        ..Default::default()
+    })
+    .unwrap();
+    fn params<T: Real>(lambda: T) -> SvjPideParams<T> {
+        let c = T::from_f64;
+        SvjPideParams::bates(
+            c(100.),
+            c(0.04),
+            c(1.5),
+            c(0.04),
+            c(0.25),
+            c(-0.3),
+            c(0.04),
+            c(0.01),
+            lambda,
+            c(-0.2),
+            c(0.35),
+        )
+    }
+    let p = params(J::variable(Dual2::variable(0., 0)));
+    let report = engine
+        .price_european(&p, J::from_f64(100.), J::one(), true)
+        .unwrap();
+    let d3_ad = report.price.dv.d2[0][0];
+    assert_eq!(report.max_step_iterations, 4);
+    let mut limited = engine;
+    limited.config.max_fixed_point_iters = 3;
+    assert!(matches!(
+        limited.price_european(&p, J::from_f64(100.), J::one(), true),
+        Err(SvjPideError::ConvergenceFailure { iterations: 3, .. })
+    ));
+
+    let d2_at = |lam: f64| {
+        let d = Dual2::<1>::from_value;
+        engine
+            .price_european(&params(Dual2::variable(lam, 0)), d(100.), d(1.), true)
+            .unwrap()
+            .price
+            .d2[0][0]
+    };
+    // At small positive intensities the primal residual converges before
+    // the curvature. Exercise both sides of that iteration-count change.
+    let d2_zero = d2_at(0.);
+    for (h, tol) in [(0.01, 3e-4), (0.0001, 1e-7)] {
+        let d3_fd = (-3. * d2_zero + 4. * d2_at(h) - d2_at(2. * h)) / (2. * h);
+        check_fd_parity(
+            "SVJ third intensity derivative at lambda=0",
+            d3_ad,
+            d3_fd,
+            0.,
+            tol,
+        );
+    }
 }

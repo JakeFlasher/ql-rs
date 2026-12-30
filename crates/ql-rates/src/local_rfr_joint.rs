@@ -1,7 +1,8 @@
 //! Payment-forward-measure benchmark for locally clipped compounded overnight fixings.
 //! Distinct future fixing IDs use a common Gaussian factor; a repeated date reuses one draw.
 use crate::{OptionletModel, quadrature::gauss_legendre};
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff as Wide};
+use ql_math::scaled_math::{scaled_exp_m1, scaled_ln_1p};
 use ql_time::Date;
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -41,10 +42,38 @@ pub enum LocalRfrJointError {
     Numerical,
 }
 
-// loc and cuts are in Gaussian coordinates: the rate or the logarithm of the displaced rate.
+// Work in rate coordinates or the log return of the displaced fixing.
+struct ShiftedRate {
+    gross: f64,
+    mean: f64,
+    offset: f64,
+}
+
+impl ShiftedRate {
+    fn rate(&self, x: f64) -> f64 {
+        if x.abs() < 0.5 {
+            self.gross.mul_add(x.exp_m1(), self.mean)
+        } else {
+            (self.gross.ln() + x).exp() - self.offset
+        }
+    }
+
+    fn cut(&self, r: f64) -> f64 {
+        if r + self.offset <= 0. {
+            f64::NEG_INFINITY
+        } else if (r - self.mean).abs() < 0.5 * self.gross {
+            ((r - self.mean) / self.gross).ln_1p()
+        } else {
+            (r + self.offset).ln() - self.gross.ln()
+        }
+    }
+}
+
 struct Anchor {
     loc: f64,
     sd: f64,
+    displacement: Option<ShiftedRate>,
+    annual: bool,
     lower: f64,
     upper: f64,
     weights: [f64; 3],
@@ -66,27 +95,36 @@ fn prob(a: f64, b: f64) -> f64 {
     }
 }
 impl Anchor {
-    fn new(mean: f64, sd: f64, model: LocalRfrJointModel) -> Result<Self, LocalRfrJointError> {
-        let (loc, lower, upper) = match model.marginal {
-            OptionletModel::Normal => (mean, model.floor, model.cap),
+    fn new(
+        mean: f64,
+        sd: f64,
+        model: LocalRfrJointModel,
+        spread: f64,
+        annual: bool,
+    ) -> Result<Self, LocalRfrJointError> {
+        // Express the clipped quote in paid-rate units. Only the applied
+        // daily growth has a positivity constraint.
+        let (loc, lower, upper, displacement) = match model.marginal {
+            OptionletModel::Normal => (finite(mean + spread)?, model.floor, model.cap, None),
             OptionletModel::ShiftedLognormal { shift } => {
-                let log_bound = |r: f64| {
-                    if r + shift <= 0. {
-                        f64::NEG_INFINITY
-                    } else {
-                        (r + shift).ln()
-                    }
+                let law = ShiftedRate {
+                    gross: finite(mean + shift)?,
+                    mean: finite(mean + spread)?,
+                    offset: finite(shift - spread)?,
                 };
                 (
-                    finite((mean + shift).ln() - 0.5 * sd * sd)?,
-                    log_bound(model.floor),
-                    log_bound(model.cap),
+                    finite(-0.5 * sd * sd)?,
+                    law.cut(model.floor),
+                    law.cut(model.cap),
+                    Some(law),
                 )
             }
         };
         Ok(Self {
             loc,
             sd,
+            displacement,
+            annual,
             lower,
             upper,
             weights: [0.; 3],
@@ -105,7 +143,10 @@ impl Anchor {
         self.uses += 1;
         Ok(())
     }
-    fn polynomial(&self, x: f64) -> f64 {
+    fn excess(&self, x: f64) -> f64 {
+        if self.annual {
+            return (self.weights[0] * x.ln_1p()).exp_m1();
+        }
         self.weights[..self.uses]
             .iter()
             .rev()
@@ -121,35 +162,69 @@ impl Anchor {
     ) -> Result<f64, LocalRfrJointError> {
         let loc = finite((self.sd * common).mul_add(z, self.loc))?;
         let s = self.sd * residual;
-        if s == 0. {
-            let x = if loc <= self.lower {
+        let clipped = |x: f64| {
+            if x <= self.lower {
                 model.floor
-            } else if loc >= self.upper {
+            } else if x >= self.upper {
                 model.cap
+            } else if let Some(law) = &self.displacement {
+                law.rate(x)
             } else {
-                match model.marginal {
-                    OptionletModel::Normal => loc,
-                    OptionletModel::ShiftedLognormal { shift } => loc.exp() - shift,
-                }
-            };
-            return finite(self.polynomial(x));
+                x
+            }
+        };
+        if s == 0. {
+            return finite(self.excess(clipped(loc)));
         }
         let (a, b) = ((self.lower - loc) / s, (self.upper - loc) / s);
         let (left, right) = (a.norm_cdf(), (-b).norm_cdf());
+        // Combine a thin interior before subtracting any moments. Its
+        // small probability can otherwise introduce an error wider than the collar.
+        if !self.annual && (b - a) * (1. + a.abs().max(b.abs()) + s) < 0.125 {
+            let (base, edge, tail) = if left >= right {
+                (self.excess(model.floor), self.excess(model.cap), right)
+            } else {
+                (self.excess(model.cap), self.excess(model.floor), left)
+            };
+            let mut excess = (edge - base).mul_add(tail, base);
+            let rule = gauss_legendre(8);
+            for (&node, &w) in rule.nodes().iter().zip(rule.weights()) {
+                let t = (node + 1.) * 0.5;
+                let x = (self.upper - self.lower).mul_add(t, self.lower);
+                let u = (b - a).mul_add(t, a);
+                let mass = 0.5 * w * (b - a) * u.norm_pdf();
+                excess = (self.excess(clipped(x)) - base).mul_add(mass, excess);
+            }
+            return finite(excess);
+        }
         // Evaluate the atoms at the bounds separately from the truncated interior moments.
         let mut excess = 0.;
         if left > 0. {
-            excess += self.polynomial(model.floor) * left;
+            excess += self.excess(model.floor) * left;
         }
         if right > 0. {
-            excess += self.polynomial(model.cap) * right;
+            excess += self.excess(model.cap) * right;
         }
         let p = prob(a, b);
         if p == 0. {
             return finite(excess);
         }
-        let moments = match model.marginal {
-            OptionletModel::Normal => {
+        if self.annual {
+            // Repeated Business/252 observations share a single annual
+            // fixing. Integrate its fractional power between the two atoms.
+            let interior = ql_math::gauss_kronrod_integrate_report_with_relative_tol(
+                |u| self.excess(clipped(s.mul_add(u, loc))) * u.norm_pdf(),
+                a.max(-40.),
+                b.min(40.),
+                1e-18 * p,
+                5e-14,
+                2048,
+            )
+            .map_err(|_| LocalRfrJointError::Numerical)?;
+            return finite(excess + interior.value);
+        }
+        let moments = match &self.displacement {
+            None => {
                 let (pa, pb) = (a.norm_pdf(), b.norm_pdf());
                 let mut m = [p, 0., 0., 0.];
                 for k in 1..=self.uses {
@@ -163,26 +238,49 @@ impl Anchor {
                 }
                 m
             }
-            OptionletModel::ShiftedLognormal { shift } => {
-                let mut m = [p, 0., 0., 0.];
+            Some(law) => {
+                let shared = self.sd * common;
+                let log_mean = shared * (z - 0.5 * shared);
+                // Center the moments when all the tilted Gaussians have
+                // similar mass inside the bounds. For a distant tail keep
+                // the truncated mass in log space instead.
+                let tilt = s * self.uses as f64;
+                let centered = tilt * a.max(tilt - b) <= 0.125;
+                let mut m = [0.; 4];
+                if !centered {
+                    m[0] = p;
+                }
                 for (k, x) in m.iter_mut().enumerate().take(self.uses + 1).skip(1) {
                     let j = k as f64;
                     let js = j * s;
-                    // Exponential tilting: moment of exp(k*X) between the two log bounds.
-                    let log_scale = j * loc + 0.5 * js * js;
-                    let mass = prob(a - js, b - js);
-                    if mass == 0. && log_scale > 700. {
-                        return Err(LocalRfrJointError::Numerical);
-                    }
-                    *x = if mass == 0. {
-                        0.
+                    let log_scale = j * (log_mean + law.gross.ln()) + 0.5 * (j - 1.) * j * s * s;
+                    if centered {
+                        let shift = |u| ql_math::normal_cdf_increment(u, -js);
+                        *x = log_scale.exp() * (shift(b) - shift(a));
                     } else {
-                        (log_scale + mass.ln()).exp()
-                    };
+                        let mass = prob(a - js, b - js);
+                        if mass == 0. && log_scale > 700. {
+                            return Err(LocalRfrJointError::Numerical);
+                        }
+                        if mass > 0. {
+                            *x = (log_scale + mass.ln()).exp();
+                        }
+                    }
                 }
                 for degree in 1..=self.uses {
                     for k in (degree..=self.uses).rev() {
-                        m[k] = (-shift).mul_add(m[k - 1], m[k]);
+                        m[k] = (-law.offset).mul_add(m[k - 1], m[k]);
+                    }
+                }
+                if centered {
+                    let r = law.rate(log_mean);
+                    m[1] = r.mul_add(p, m[1]);
+                    if self.uses > 1 {
+                        let gross = law.gross * log_mean.exp();
+                        let t = (s * s).exp_m1();
+                        let variance = gross * gross * t;
+                        m[2] += r.mul_add(r, variance) * p;
+                        m[3] += (3. * r + gross * t * (3. + t)).mul_add(variance, r * r * r) * p;
                     }
                 }
                 m
@@ -198,13 +296,33 @@ impl Anchor {
 }
 
 /// Returns E[product(1 + weight * clip(rate)) − 1], before gearing, spread, annualization,
-/// notional or discounting. Conditional clipped moments are analytic; a one-dimensional
-/// quadrature integrates the common factor. Each random fixing may occur at most three times;
-/// deterministic fixings and the number of distinct dates are not limited. No market calibration.
+/// notional or discounting. Thin intervals use direct integration of the clipped payoff.
+/// One-dimensional quadrature integrates the common factor. Each random fixing may occur at most three times.
+/// Deterministic fixings and the number of distinct dates are not limited. No market calibration.
 pub fn local_rfr_joint_excess(
     resets: &[LocalRfrExposure],
     model: LocalRfrJointModel,
 ) -> Result<f64, LocalRfrJointError> {
+    finite(joint_excess(resets, model, 0., false)?.to_f64())
+}
+
+// Keep the excess separate from one and preserve the cross terms
+// until a potentially offsetting coupon spread has been applied.
+pub(super) fn accrue_known(previous: Wide, rate: Wide, weight: f64, annual: bool) -> Wide {
+    let delta = if annual {
+        scaled_exp_m1(scaled_ln_1p(rate) * weight)
+    } else {
+        rate * weight
+    };
+    previous + delta + previous * delta
+}
+
+pub(super) fn joint_excess(
+    resets: &[LocalRfrExposure],
+    model: LocalRfrJointModel,
+    inside: f64,
+    annual: bool,
+) -> Result<Wide, LocalRfrJointError> {
     use LocalRfrJointError::{ConflictingFixing, InvalidInput};
     let LocalRfrJointModel {
         floor,
@@ -223,13 +341,23 @@ pub fn local_rfr_joint_excess(
     }
     let mut laws = BTreeMap::new();
     let mut anchors: BTreeMap<Date, Anchor> = BTreeMap::new();
-    let mut known = 0.;
+    let mut known = Wide::ZERO;
+    let clip = |x: f64| {
+        let applied = Wide::from_f64(x) + Wide::from_f64(inside);
+        if (applied - Wide::from_f64(floor)).hi < 0. {
+            Wide::from_f64(floor)
+        } else if (applied - Wide::from_f64(cap)).hi > 0. {
+            Wide::from_f64(cap)
+        } else {
+            applied
+        }
+    };
     for r in resets {
         let w = r.weight;
         if !w.is_finite()
             || w <= 0.
-            || w.mul_add(floor, 1.) <= 0.
-            || !w.mul_add(cap, 1.).is_finite()
+            || (annual && floor <= -1.)
+            || (!annual && (w.mul_add(floor, 1.) <= 0. || !w.mul_add(cap, 1.).is_finite()))
         {
             return Err(InvalidInput);
         }
@@ -240,7 +368,7 @@ pub fn local_rfr_joint_excess(
             return Err(ConflictingFixing);
         }
         let x = match r.fixing {
-            LocalRfrFixing::Known(x) if x.is_finite() => x.clamp(floor, cap),
+            LocalRfrFixing::Known(x) if x.is_finite() => clip(x),
             LocalRfrFixing::Future {
                 mean,
                 total_std_dev: sd,
@@ -249,19 +377,19 @@ pub fn local_rfr_joint_excess(
                     if !(mean + shift).is_finite() || mean + shift <= 0. {
                         return Err(InvalidInput);
                     }
-                    cap <= -shift
+                    cap <= inside - shift
                 } else {
                     false
                 };
                 if always_capped {
-                    cap
+                    Wide::from_f64(cap)
                 } else if sd == 0. || floor == cap {
-                    mean.clamp(floor, cap)
+                    clip(mean)
                 } else {
                     let a = match anchors.entry(r.fixing_date) {
                         std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                         std::collections::btree_map::Entry::Vacant(e) => {
-                            e.insert(Anchor::new(mean, sd, model)?)
+                            e.insert(Anchor::new(mean, sd, model, inside, annual)?)
                         }
                     };
                     a.add(w)?;
@@ -270,11 +398,12 @@ pub fn local_rfr_joint_excess(
             }
             _ => return Err(InvalidInput),
         };
-        known = finite(merge(known, w * x))?;
+        known = accrue_known(known, x, w, annual);
     }
     if anchors.is_empty() {
         return Ok(known);
     }
+    let known = finite(known.to_f64())?;
     // With just one distinct anchor its marginal already includes all its variance.
     let rho = if anchors.len() == 1 { 0. } else { rho };
     let common = rho.sqrt();
@@ -286,12 +415,12 @@ pub fn local_rfr_joint_excess(
         })
     };
     if rho == 0. {
-        return at(0.);
+        return at(0.).map(Wide::from_f64);
     }
     // Positive daily factors make the cap an upper bound and -1 a lower bound on the excess.
     let upper = anchors
         .iter()
-        .try_fold(known, |p, a| finite(merge(p, a.polynomial(cap))))?;
+        .try_fold(known, |p, a| finite(merge(p, a.excess(cap))))?;
     let log_bound = upper.abs().max(1.).ln();
     let mut cuts: Vec<_> = (-28..=28).map(|k| f64::from(k) * 2.).collect();
     let width = residual / common;
@@ -344,5 +473,5 @@ pub fn local_rfr_joint_excess(
         }
         prev = end;
     }
-    finite(ans)
+    finite(ans).map(Wide::from_f64)
 }

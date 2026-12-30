@@ -1,9 +1,48 @@
-use super::{MotSuperReplicationIftReport as Report, MotSuperReplicationIftSpec as Spec};
+use self::{MotSuperReplicationIftReport as Report, MotSuperReplicationIftSpec as Spec};
 use crate::{
     Real, TapeScope, TransportError, TransportOptimum, try_entropy_martingale, try_transport_bounds,
 };
 use TransportError::*;
 use nalgebra::DMatrix;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MotSuperReplicationIftSpec<T: Real = f64> {
+    pub support_grid: Vec<T>,
+    pub marginal_t1_probs: Vec<T>,
+    pub marginal_t2_probs: Vec<T>,
+    pub forward_start_strike: T,
+    pub entropic_regularization_eps: T,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct MotSuperReplicationIftReport<T: Real = f64> {
+    pub super_replication_upper_bound: T,
+    pub sub_replication_lower_bound: T,
+    pub entropic_mot_price: T,
+    pub dual_static_potentials_u: Vec<T>,
+    pub dual_static_potentials_v: Vec<T>,
+    pub martingale_delta_hedge_h: Vec<T>,
+    pub martingale_constraint_max_error: T,
+    pub model_free_bound_width: T,
+}
+
+/// Signed forward-start gap `end/start − strike` for a positive start.
+/// Form the displacement before division near the strike or when the
+/// ratio alone overflows. The net gap can still be representable.
+#[inline]
+pub fn forward_start_gap<T: Real>(start: T, end: T, strike: T) -> T {
+    let ratio = end.val() / start.val();
+    if ratio.is_infinite() || (ratio - strike.val()).abs() < 0.5 * ratio.abs() {
+        if end.val().abs() < f64::MIN_POSITIVE / f64::EPSILON {
+            // The displacement itself can be subnormal in these units.
+            let unit = 2_f64.powi(512);
+            let start = start * unit;
+            return (-strike).mul_add(start, end * unit) / start;
+        }
+        (-strike).mul_add(start, end) / start
+    } else {
+        end / start - strike
+    }
+}
 
 // The positive cells of an optimal plan are hedge equalities. On a
 // fixed optimal face, differentiating these equalities recovers the
@@ -62,7 +101,7 @@ fn lift_hedge<T: Real>(
             pinv.row_mut(2 * n + i).unscale_mut(unit);
         }
     }
-    for _ in 0..if T::needs_second_order() { 2 } else { 1 } {
+    for _ in 0..T::derivative_order() {
         let residual: Vec<_> = edges
             .iter()
             .map(|&(i, j)| {
@@ -110,7 +149,7 @@ pub fn try_solve_mot_super_replication_bounds_and_ift<T: Real>(
             .iter()
             .map(|&a| {
                 x.iter()
-                    .map(|&b| (b / a - s.forward_start_strike).max_val(T::zero()))
+                    .map(|&b| forward_start_gap(a, b, s.forward_start_strike).max_val(T::zero()))
                     .collect()
             })
             .collect();

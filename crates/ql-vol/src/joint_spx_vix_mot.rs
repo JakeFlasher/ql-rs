@@ -9,13 +9,17 @@
 mod bridge_solver;
 mod lp_and_discretization;
 
-use crate::bass_lv_and_multiperiod_mot::DiscreteMarginal;
+use crate::bass_lv_and_multiperiod_mot::{
+    DiscreteMarginal,
+    transport_grid::{GridError, MAX_PATHS, PayoffRange, dense_matrix_fits, martingale_step},
+};
 use bridge_solver::{
     CellBasisF64, build_log_prior_t, lift_and_assemble_bridge_report, solve_reduced_bridge_core,
 };
 use lp_and_discretization::certify_lp_on_grid;
 use nalgebra::{DMatrix, SymmetricEigen};
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Real, ScaledJetCoeff, TapeScope, forward_start_gap};
+use ql_math::scaled_math::log_ratio;
 use thiserror::Error;
 
 pub use lp_and_discretization::{
@@ -23,7 +27,6 @@ pub use lp_and_discretization::{
     discretize_parametric_spx_vix_marginals,
 };
 
-const MAX_ACTIVE_TRIPLES: usize = 200_000;
 const LOG_UNDERFLOW_CUTOFF: f64 = -700.0;
 
 /// Error type for joint SPX–VIX dispersion-constrained MOT and Schrödinger bridge solvers.
@@ -117,21 +120,7 @@ impl<T: Real> JointSpxVixMarginals<T> {
 
     /// Implied forward log-contract variance $\frac{2}{\tau}(\mathbb{E}_{\mu_1}[\ln F_{1\to 2}(S_1)] - \mathbb{E}_{\mu_2}[\ln S_2])$.
     pub fn log_contract_implied_vix_sq(&self) -> T {
-        let e_ln_f1 = self
-            .spx_t1
-            .support
-            .iter()
-            .zip(&self.spx_t1.probabilities)
-            .fold(T::zero(), |acc, (&s1, &p)| {
-                acc + p * (s1 * self.carry_factor).ln()
-            });
-        let e_ln_s2 = self
-            .spx_t2
-            .support
-            .iter()
-            .zip(&self.spx_t2.probabilities)
-            .fold(T::zero(), |acc, (&s2, &r)| acc + r * s2.ln());
-        (e_ln_f1 - e_ln_s2) * (T::from_f64(2.0) / self.tau)
+        forward_log_variance(&self.spx_t1, &self.spx_t2, self.carry_factor, self.tau)
     }
 
     /// Validates all no-arbitrage and joint SPX–VIX feasibility pre-checks.
@@ -227,6 +216,23 @@ pub struct JointSpxVixBridgeSpec<T: Real = f64> {
     pub tolerance: f64,
 }
 
+// Accumulate contracts and weights before rounding a signed cash result.
+fn expectation<T: Real>(terms: impl Iterator<Item = (T, T)>) -> T {
+    let one = ScaledJetCoeff::from_f64(1.);
+    let terms = terms.map(|(w, x)| (one, [w, x])).collect::<Vec<_>>();
+    T::sum_products(&terms)
+}
+
+fn plan_value<T: Real>(weights: &[T], values: &[T]) -> T {
+    expectation(
+        weights
+            .iter()
+            .copied()
+            .zip(values.iter().copied())
+            .filter(|(w, _)| w.val() > 0. || w.has_nonzero_derivative_lanes()),
+    )
+}
+
 /// Exact static cash + linear + vanilla call replication of a discrete potential $u(x_0), \dots, u(x_{N-1})$.
 ///
 /// For every grid atom $x_n$:
@@ -265,17 +271,20 @@ impl<T: Real> StaticVanillaPortfolio<T> {
                 call_weights: Vec::new(),
             };
         }
-        let mut slopes = Vec::with_capacity(n - 1);
-        for m in 0..n - 1 {
-            slopes.push((values[m + 1] - values[m]) / (strikes[m + 1] - strikes[m]));
-        }
-        let linear_weight = slopes[0];
-        let mut call_strikes = Vec::with_capacity(n.saturating_sub(2));
-        let mut call_weights = Vec::with_capacity(n.saturating_sub(2));
-        for m in 1..n - 1 {
-            call_strikes.push(strikes[m]);
-            call_weights.push(slopes[m] - slopes[m - 1]);
-        }
+        let mut slopes = strikes
+            .windows(2)
+            .zip(values.windows(2))
+            .map(|(x, y)| (y[1] - y[0]) / (x[1] - x[0]));
+        let linear_weight = slopes.next().unwrap();
+        let mut previous = linear_weight;
+        let call_weights = slopes
+            .map(|slope| {
+                let weight = slope - previous;
+                previous = slope;
+                weight
+            })
+            .collect();
+        let call_strikes = strikes[1..n - 1].to_vec();
         Self {
             anchor_strike,
             cash,
@@ -287,11 +296,18 @@ impl<T: Real> StaticVanillaPortfolio<T> {
 
     /// Evaluates the static vanilla portfolio at underlying level `x`.
     pub fn evaluate(&self, x: T) -> T {
-        let mut total = self.cash + self.linear_weight * (x - self.anchor_strike);
-        for (&k, &w) in self.call_strikes.iter().zip(&self.call_weights) {
-            total += w * (x - k).max_val(T::zero());
-        }
-        total
+        let fixed = [
+            (T::one(), self.cash),
+            (self.linear_weight, x),
+            (-self.linear_weight, self.anchor_strike),
+        ];
+        let calls = self
+            .call_strikes
+            .iter()
+            .zip(&self.call_weights)
+            .filter(|(k, _)| x.val() >= k.val())
+            .flat_map(|(&k, &w)| [(w, x), (-w, k)]);
+        expectation(fixed.into_iter().chain(calls))
     }
 }
 
@@ -334,6 +350,19 @@ impl<T: Real> JointSpxVixDualHedge<T> {
         self.dynamic_var_hedge[i * self.n_vix_t1 + j]
     }
 
+    fn terminal(topo: &JointSpxVixTopology, static_spx_t2: Vec<T>) -> Self {
+        Self {
+            static_spx_t1: vec![T::zero(); topo.n1],
+            static_vix_t1: vec![T::zero(); topo.nv],
+            static_spx_t2,
+            dynamic_spx_delta: vec![T::zero(); topo.n1 * topo.nv],
+            dynamic_var_hedge: vec![T::zero(); topo.n1 * topo.nv],
+            n_spx_t1: topo.n1,
+            n_vix_t1: topo.nv,
+            n_spx_t2: topo.n2,
+        }
+    }
+
     /// Evaluates the full semi-static hedge payoff $H(i, j, k)$ on grid triple `(i, j, k)`.
     pub fn evaluate_triple(
         &self,
@@ -345,44 +374,113 @@ impl<T: Real> JointSpxVixDualHedge<T> {
         let f_i = marginals.forward_spx_t1(i);
         let s2 = marginals.spx_t2.support[k];
         let v = marginals.vix_t1.support[j];
-        let ds = s2 - f_i;
-        let dv = -(s2 / f_i).ln() * (T::from_f64(2.0) / marginals.tau) - v * v;
         let cell = i * self.n_vix_t1 + j;
-        self.static_spx_t1[i]
-            + self.static_vix_t1[j]
-            + self.static_spx_t2[k]
-            + self.dynamic_spx_delta[cell] * ds
-            + self.dynamic_var_hedge[cell] * dv
+        let delta = self.dynamic_spx_delta[cell];
+        let lambda = self.dynamic_var_hedge[cell];
+        let statics = [
+            self.static_spx_t1[i],
+            self.static_vix_t1[j],
+            self.static_spx_t2[k],
+        ];
+        let tau = marginals.tau;
+        let ds = s2 - f_i;
+        let ret = -log_ratio(s2, f_i) * (T::from_f64(2.) / tau);
+        let dv = ret - v * v;
+        let spot_leg = delta * ds;
+        let sum = statics[0] + statics[1] + statics[2] + spot_leg + lambda * dv;
+        let well_scaled = |x: f64| x.is_finite() && x.abs() <= 1024. * sum.val().abs();
+        if sum.all_lanes_finite()
+            && statics.iter().all(|x| well_scaled(x.val()))
+            && well_scaled(spot_leg.val())
+            && well_scaled(lambda.val() * ret.val())
+            && well_scaled(lambda.val() * v.val() * v.val())
+        {
+            return sum;
+        }
+        // In the physical hedge the spot and log-contract terms can be
+        // much larger than the payoff. Preserve the unrounded log and
+        // multiply each contract by its position in the same contraction.
+        let w = ScaledJetCoeff::from_f64;
+        let log = if ds.val().abs() <= 0.125 * f_i.val() {
+            ql_math::scaled_math::scaled_ln_1p(w(ds.val()) / f_i.val())
+        } else {
+            ql_math::scaled_math::scaled_ln(w(s2.val()) / f_i.val())
+        };
+        let gap = log * (-2.) / tau.val() - w(v.val()) * v.val();
+        let risk = if dv.has_nonzero_derivative_lanes() {
+            dv - dv.val()
+        } else {
+            T::zero()
+        };
+        T::sum_products(&[
+            (w(1.), [statics[0], T::one()]),
+            (w(1.), [statics[1], T::one()]),
+            (w(1.), [statics[2], T::one()]),
+            (w(1.), [delta, s2]),
+            (w(-1.), [delta, f_i]),
+            (gap, [lambda, T::one()]),
+            (w(1.), [lambda, risk]),
+        ])
     }
 
     /// Market cost of the static vanilla legs $\mathbb{E}_{\mu_1}\[u_1\] + \mathbb{E}_{\mu_V}\[u_V\] + \mathbb{E}_{\mu_2}\[u_2\]$.
     pub fn static_cost(&self, marginals: &JointSpxVixMarginals<T>) -> T {
-        let mut total = T::zero();
-        for (&p, &u) in marginals
+        let p = marginals
             .spx_t1
             .probabilities
             .iter()
-            .zip(&self.static_spx_t1)
-        {
-            total += p * u;
-        }
-        for (&q, &u) in marginals
-            .vix_t1
-            .probabilities
+            .chain(&marginals.vix_t1.probabilities)
+            .chain(&marginals.spx_t2.probabilities);
+        let x = self
+            .static_spx_t1
             .iter()
-            .zip(&self.static_vix_t1)
-        {
-            total += q * u;
+            .chain(&self.static_vix_t1)
+            .chain(&self.static_spx_t2);
+        expectation(p.copied().zip(x.copied()))
+    }
+
+    fn checked_vanilla_portfolios(
+        &self,
+        marginals: &JointSpxVixMarginals<T>,
+        value_scale: f64,
+    ) -> Result<JointSpxVixVanillaPortfolios<T>, JointSpxVixMotError> {
+        let p = self.vanilla_portfolios(marginals);
+        for (leg, grid, values) in [
+            (&p.spx_t1, &marginals.spx_t1, &self.static_spx_t1),
+            (&p.vix_t1, &marginals.vix_t1, &self.static_vix_t1),
+            (&p.spx_t2, &marginals.spx_t2, &self.static_spx_t2),
+        ] {
+            if !leg.linear_weight.all_lanes_finite()
+                || leg.call_weights.iter().any(|w| !w.all_lanes_finite())
+            {
+                return Err(JointSpxVixMotError::Numerical(
+                    "unrepresentable static hedge weights",
+                ));
+            }
+            // Recompose the published slope changes in a single pass.
+            let w = ScaledJetCoeff::from_f64;
+            let mut value = w(leg.cash.val());
+            let mut slope = w(leg.linear_weight.val());
+            let scale = values.iter().map(|x| x.val().abs()).fold(0., f64::max);
+            for (i, pair) in grid.support.windows(2).enumerate() {
+                if i > 0 {
+                    slope = slope + w(leg.call_weights[i - 1].val());
+                }
+                value = value + slope * (w(pair[1].val()) - w(pair[0].val()));
+                let target = values[i + 1].val();
+                let tol = if target == 0. && value_scale == 0. {
+                    scale * 1e-10
+                } else {
+                    target.abs().max(value_scale.abs()) * 1e-9
+                };
+                if (value.to_f64() - target).abs() > tol {
+                    return Err(JointSpxVixMotError::Numerical(
+                        "unrepresentable static hedge values",
+                    ));
+                }
+            }
         }
-        for (&r, &u) in marginals
-            .spx_t2
-            .probabilities
-            .iter()
-            .zip(&self.static_spx_t2)
-        {
-            total += r * u;
-        }
-        total
+        Ok(p)
     }
 
     /// Converts the nodal static potentials into exact cash + linear + vanilla call portfolios.
@@ -451,21 +549,16 @@ impl<T: Real> JointSpxVixBridgeReport<T> {
     where
         F: Fn(T, T, T) -> T,
     {
-        let mut acc = T::zero();
-        for i in 0..self.n_spx_t1 {
-            let s1 = marginals.spx_t1.support[i];
-            for j in 0..self.n_vix_t1 {
-                let v = marginals.vix_t1.support[j];
-                let base = (i * self.n_vix_t1 + j) * self.n_spx_t2;
-                for k in 0..self.n_spx_t2 {
-                    let w = self.coupling[base + k];
-                    if w.val() > 0.0 || w.has_nonzero_derivative_lanes() {
-                        acc += w * payoff(s1, v, marginals.spx_t2.support[k]);
-                    }
-                }
+        expectation(self.coupling.iter().enumerate().filter_map(|(index, &w)| {
+            if w.val() <= 0. && !w.has_nonzero_derivative_lanes() {
+                return None;
             }
-        }
-        acc
+            let cell = index / self.n_spx_t2;
+            let s1 = marginals.spx_t1.support[cell / self.n_vix_t1];
+            let v = marginals.vix_t1.support[cell % self.n_vix_t1];
+            let s2 = marginals.spx_t2.support[index % self.n_spx_t2];
+            Some((w, payoff(s1, v, s2)))
+        }))
     }
 
     /// Prices a built-in [`JointSpxVixPayoff`] under $\pi^*$.
@@ -556,18 +649,18 @@ impl<T: Real> JointSpxVixBridgeReport<T> {
         j: usize,
     ) -> Option<T> {
         let base = (i * self.n_vix_t1 + j) * self.n_spx_t2;
+        let weights = &self.coupling[base..base + self.n_spx_t2];
+        if weights.iter().fold(0.0, |a, w| a + w.val()) <= 0.0 {
+            return None;
+        }
         let mut mass = T::zero();
         let mut num = T::zero();
         for k in 0..self.n_spx_t2 {
-            let w = self.coupling[base + k];
+            let w = weights[k];
             mass += w;
             num += w * marginals.spx_t2.support[k];
         }
-        if mass.val() <= 0.0 {
-            None
-        } else {
-            Some(num / mass)
-        }
+        Some(num / mass)
     }
 
     /// Conditional CBOE log-contract dispersion
@@ -580,65 +673,80 @@ impl<T: Real> JointSpxVixBridgeReport<T> {
         j: usize,
     ) -> Option<T> {
         let base = (i * self.n_vix_t1 + j) * self.n_spx_t2;
+        let weights = &self.coupling[base..base + self.n_spx_t2];
+        if weights.iter().fold(0.0, |a, w| a + w.val()) <= 0.0 {
+            return None;
+        }
         let f_i = marginals.forward_spx_t1(i);
-        let two_over_tau = T::from_f64(2.0) / marginals.tau;
-        let mut mass = T::zero();
-        let mut num = T::zero();
-        for k in 0..self.n_spx_t2 {
-            let w = self.coupling[base + k];
-            mass += w;
-            let lc = -(marginals.spx_t2.support[k] / f_i).ln() * two_over_tau;
-            num += w * lc;
-        }
-        if mass.val() <= 0.0 {
-            None
-        } else {
-            Some(num / mass)
-        }
+        let mass = weights.iter().copied().fold(T::zero(), |a, b| a + b);
+        let atoms = marginals
+            .spx_t2
+            .support
+            .iter()
+            .copied()
+            .zip(weights.iter().copied());
+        Some(average_log(f_i, atoms, &[]) * (-2.) / mass / marginals.tau)
     }
 
     /// Implied Pearson correlation $\operatorname{Corr}^{\pi^*}(S_{T_1}, V_{T_1})$.
     pub fn spx_vix_correlation(&self, marginals: &JointSpxVixMarginals<T>) -> T {
-        let mut mean_s = T::zero();
-        let mut mean_v = T::zero();
-        for i in 0..self.n_spx_t1 {
-            mean_s += marginals.spx_t1.probabilities[i] * marginals.spx_t1.support[i];
-        }
-        for j in 0..self.n_vix_t1 {
-            mean_v += marginals.vix_t1.probabilities[j] * marginals.vix_t1.support[j];
-        }
-        let mut var_s = T::zero();
-        let mut var_v = T::zero();
-        let mut cov_sv = T::zero();
-        for i in 0..self.n_spx_t1 {
-            let ds = marginals.spx_t1.support[i] - mean_s;
-            var_s += marginals.spx_t1.probabilities[i] * ds * ds;
-            for (j, &v) in marginals
-                .vix_t1
+        let standardize = |m: &DiscreteMarginal<T>| {
+            let active = m
                 .support
                 .iter()
-                .enumerate()
-                .take(self.n_vix_t1)
-            {
-                let dv = v - mean_v;
+                .zip(&m.probabilities)
+                .filter_map(|(&x, &p)| (p.val() > 0.).then_some(x.val()));
+            let lo = active.clone().next()?;
+            let width = active.last()? - lo;
+            if width <= 0. {
+                return None;
+            }
+            let mut values = m
+                .support
+                .iter()
+                .zip(&m.probabilities)
+                .map(|(&x, &p)| {
+                    if p.val() > 0. {
+                        (x - lo) / width
+                    } else {
+                        T::zero()
+                    }
+                })
+                .collect::<Vec<_>>();
+            let mean = values
+                .iter()
+                .zip(&m.probabilities)
+                .fold(T::zero(), |a, (&x, &p)| a + p * x);
+            let mut variance = T::zero();
+            for (x, &p) in values.iter_mut().zip(&m.probabilities) {
+                *x -= mean;
+                variance += p * *x * *x;
+            }
+            if variance.val() <= 0. {
+                return None;
+            }
+            let sigma = variance.sqrt();
+            values.iter_mut().for_each(|x| *x /= sigma);
+            Some(values)
+        };
+        let (Some(s), Some(v)) = (
+            standardize(&marginals.spx_t1),
+            standardize(&marginals.vix_t1),
+        ) else {
+            return T::zero();
+        };
+        let mut correlation = T::zero();
+        for (i, &x) in s.iter().enumerate() {
+            for (j, &y) in v.iter().enumerate() {
                 let base = (i * self.n_vix_t1 + j) * self.n_spx_t2;
-                let mut cell_mass = T::zero();
-                for k in 0..self.n_spx_t2 {
-                    cell_mass += self.coupling[base + k];
-                }
-                cov_sv += cell_mass * ds * dv;
+                let mass = self.coupling[base..base + self.n_spx_t2]
+                    .iter()
+                    .copied()
+                    .fold(T::zero(), |a, b| a + b);
+                correlation += mass * x * y;
             }
         }
-        for j in 0..self.n_vix_t1 {
-            let dv = marginals.vix_t1.support[j] - mean_v;
-            var_v += marginals.vix_t1.probabilities[j] * dv * dv;
-        }
-        let denom = (var_s * var_v).sqrt();
-        if denom.val() <= 0.0 {
-            T::zero()
-        } else {
-            cov_sv / denom
-        }
+        correlation
     }
 }
 
@@ -767,8 +875,7 @@ pub struct TwoRegimeSpxVixSpec {
 /// while removing the linear collinearity with $(s_2 - f_1)$ for $O(1)$ conditioning.
 #[inline]
 fn bregman_log_contract<T: Real>(s2: T, f1: T, tau: T) -> T {
-    let ratio = s2 / f1;
-    let x = ratio - T::one();
+    let x = (s2 - f1) / f1;
     let base = if x.val().abs() < 1e-3 {
         // x - ln(1 + x) = x^2 * (1/2 - x/3 + x^2/4 - x^3/5 + x^4/6 - x^5/7 + x^6/8)
         let poly = T::from_f64(0.5)
@@ -779,9 +886,99 @@ fn bregman_log_contract<T: Real>(s2: T, f1: T, tau: T) -> T {
                             + x * (T::from_f64(-1.0 / 7.0) + x * T::from_f64(0.125))))));
         x * x * poly
     } else {
-        x - ratio.ln()
+        x - log_ratio(s2, f1)
     };
     base * (T::from_f64(2.0) / tau)
+}
+
+// A martingale move of width h has expected log return of order h².
+// Keep the linear term as a product so unequal moves balance before
+// the division by the common spot rounds.
+fn log_parts<T: Real>(spot: T, f: T) -> (ScaledJetCoeff, T, T) {
+    if (spot.val() - f.val()).abs() >= 1e-3 * f.val() {
+        return (ScaledJetCoeff::ZERO, T::zero(), log_ratio(spot, f));
+    }
+    let mut diff = spot - f;
+    if f.has_nonzero_derivative_lanes() {
+        // diff / f = (diff - (diff / f) (f - f₀)) / f₀.
+        diff -= (diff / f) * (f - f.val());
+    }
+    (
+        ScaledJetCoeff::from_f64(1.) / f.val(),
+        diff,
+        bregman_log_contract(spot, f, T::one()) * -0.5,
+    )
+}
+
+fn dispersion_gap(s: f64, f: f64, tau: f64, v2: f64) -> ScaledJetCoeff {
+    let (a, x, r) = log_parts(s, f);
+    (a * x + ScaledJetCoeff::from_f64(r)) * -2. / tau - ScaledJetCoeff::from_f64(v2)
+}
+
+fn average_log<T: Real>(anchor: T, atoms: impl Iterator<Item = (T, T)>, centers: &[f64]) -> T {
+    let one = ScaledJetCoeff::from_f64(1.);
+    let mut terms = Vec::new();
+    for (spot, weight) in atoms {
+        // For each cluster of nearby terminal quotes, subtract its own
+        // forward. Add the common log offset in the same wide contraction.
+        let i = centers.partition_point(|&x| x < spot.val());
+        let nearby = centers[i.saturating_sub(1)..(i + 1).min(centers.len())]
+            .iter()
+            .copied()
+            .min_by(|x, y| (spot.val() - x).abs().total_cmp(&(spot.val() - y).abs()))
+            .filter(|&x| (spot.val() - x).abs() < 1e-3 * x);
+        let f = if let Some(x) = nearby {
+            if x != anchor.val() {
+                terms.push((one, [weight, T::from_f64(log_ratio(x, anchor.val()))]));
+            }
+            T::from_f64(x)
+        } else {
+            anchor
+        };
+        let (a, x, r) = log_parts(spot, f);
+        if !a.is_zero() {
+            terms.push((a, [weight, x]));
+        }
+        terms.push((one, [weight, r]));
+    }
+    T::sum_products(&terms)
+}
+
+fn forward_log_variance<T: Real>(
+    s1: &DiscreteMarginal<T>,
+    s2: &DiscreteMarginal<T>,
+    carry: T,
+    tau: T,
+) -> T {
+    let first = s1
+        .support
+        .iter()
+        .zip(&s1.probabilities)
+        .map(|(&s, &p)| (s * carry, p));
+    let centers: Vec<_> = first
+        .clone()
+        .filter_map(|(f, p)| (p.val() > 0.).then_some(f.val()))
+        .collect();
+    let anchor = T::from_f64(centers.first().copied().unwrap_or(1.));
+    let last = s2
+        .support
+        .iter()
+        .zip(&s2.probabilities)
+        .map(|(&s, &p)| (s, -p));
+    // Both laws have unit mass. Rounding the masses independently must
+    // not inject a term proportional to the logarithm of the spot unit.
+    let atoms = first.chain(last);
+    let terms = atoms
+        .clone()
+        .map(|(_, p)| (ScaledJetCoeff::from_f64(1.), [p]))
+        .collect::<Vec<_>>();
+    let mass = T::sum_products(&terms);
+    let mass = if mass.val().abs() <= 8. * f64::EPSILON {
+        mass - mass.val()
+    } else {
+        mass
+    };
+    (average_log(anchor, atoms, &centers) + mass * anchor.ln()) * 2. / tau
 }
 
 #[inline]
@@ -789,7 +986,7 @@ fn checked_grid_triples(n1: usize, nv: usize, n2: usize) -> Result<usize, JointS
     let total = n1.checked_mul(nv).and_then(|v| v.checked_mul(n2)).ok_or(
         JointSpxVixMotError::InvalidInput("product grid size overflow"),
     )?;
-    if total > MAX_ACTIVE_TRIPLES {
+    if total > MAX_PATHS {
         return Err(JointSpxVixMotError::InvalidInput(
             "discrete product grid exceeds 200,000 triples",
         ));
@@ -817,13 +1014,14 @@ fn eval_builtin_payoff<T: Real>(
 ) -> T {
     match *payoff {
         JointSpxVixPayoff::ForwardStartSpxCall { rel_strike } => {
-            (s2 / s1 - rel_strike).max_val(T::zero())
+            forward_start_gap(s1, s2, rel_strike).max_val(T::zero())
         }
         JointSpxVixPayoff::MidCurveVixSpxSpread {
             vix_weight,
             spx_weight,
             strike,
-        } => (vix_weight * v + spx_weight * (s2 / s1 - T::one()) - strike).max_val(T::zero()),
+        } => (vix_weight * v + spx_weight * forward_start_gap(s1, s2, T::one()) - strike)
+            .max_val(T::zero()),
         JointSpxVixPayoff::ConditionalVarianceCall {
             spx_threshold,
             var_strike,
@@ -833,7 +1031,7 @@ fn eval_builtin_payoff<T: Real>(
             {
                 return T::zero();
             }
-            let log_ret = (s2 / (s1 * carry_factor)).ln();
+            let log_ret = log_ratio(s2, s1 * carry_factor);
             let realized_var = (log_ret * log_ret) / tau;
             (realized_var - var_strike).max_val(T::zero())
         }
@@ -841,13 +1039,8 @@ fn eval_builtin_payoff<T: Real>(
             rel_strike,
             is_call,
         } => {
-            let ret = s2 / s1;
-            let opt = if is_call {
-                (ret - rel_strike).max_val(T::zero())
-            } else {
-                (rel_strike - ret).max_val(T::zero())
-            };
-            v * opt
+            let gap = forward_start_gap(s1, s2, rel_strike);
+            v * (if is_call { gap } else { -gap }).max_val(T::zero())
         }
     }
 }
@@ -1110,6 +1303,14 @@ fn find_forced_zero_hall_edges(
         .collect())
 }
 
+fn active_indices(len: usize, active: &[usize], offset: usize) -> Vec<Option<usize>> {
+    let mut out = vec![None; len];
+    for (pos, &idx) in active.iter().enumerate() {
+        out[idx] = Some(offset + pos);
+    }
+    out
+}
+
 impl JointSpxVixTopology {
     fn build(m: &JointSpxVixMarginals<f64>) -> Result<Self, JointSpxVixMotError> {
         if !m.tau.is_finite() || m.tau <= 0.0 {
@@ -1216,183 +1417,55 @@ impl JointSpxVixTopology {
             .iter()
             .map(|&k| m.spx_t2.probabilities[k] * m.spx_t2.support[k])
             .sum();
-        let f_min = fwd1[active_i[0]];
-        let f_max = fwd1[*active_i.last().unwrap()];
-        let s2_min = m.spx_t2.support[active_k[0]];
-        let s2_max = m.spx_t2.support[*active_k.last().unwrap()];
-        let x_scale = (s2_max.max(f_max) - s2_min.min(f_min))
-            .max(mean_s2.abs())
-            .max(1e-12);
+        if fwd1.iter().any(|&f| !f.is_finite() || f <= 0.)
+            || !mean_f1.is_finite()
+            || !mean_s2.is_finite()
+        {
+            return Err(JointSpxVixMotError::Numerical(
+                "unrepresentable SPX forward",
+            ));
+        }
+        let step = martingale_step(
+            (&fwd1, &m.spx_t1.probabilities),
+            (&m.spx_t2.support, &m.spx_t2.probabilities),
+            input_prob_mismatch,
+            1e-8,
+        )
+        .map_err(|error| match error {
+            GridError::TooLarge => {
+                JointSpxVixMotError::InvalidInput("discrete product grid exceeds 200,000 triples")
+            }
+            GridError::Mean => JointSpxVixMotError::MartingaleMeanViolation,
+            GridError::Order => JointSpxVixMotError::ConvexOrderViolation,
+            GridError::Numerical => JointSpxVixMotError::Numerical("martingale grid scaling"),
+        })?;
         let martingale_mean_mismatch = (mean_s2 - mean_f1).abs();
-        if martingale_mean_mismatch > 1e-8 * x_scale.max(1.0) {
-            return Err(JointSpxVixMotError::MartingaleMeanViolation);
-        }
-        let input_mean_mismatch = martingale_mean_mismatch / x_scale;
+        let input_mean_mismatch = step.mean_error;
+        let x_scale = step.scale;
+        let min_spx_call_gap = step.min_gap;
+        let allowed_k = step.edges;
 
-        // 1. SPX convex order check: mu_1^{fwd} <=_cx mu_2 + exact contact detection.
-        if f_min < s2_min - 1e-11 * x_scale || f_max > s2_max + 1e-11 * x_scale {
-            return Err(JointSpxVixMotError::ConvexOrderViolation);
-        }
-        let call_f1 = |strike: f64| -> f64 {
-            active_i
-                .iter()
-                .map(|&i| m.spx_t1.probabilities[i] * (fwd1[i] - strike).max(0.0))
-                .sum()
-        };
-        let call_s2 = |strike: f64| -> f64 {
-            active_k
-                .iter()
-                .map(|&k| m.spx_t2.probabilities[k] * (m.spx_t2.support[k] - strike).max(0.0))
-                .sum()
-        };
-        let mut strikes: Vec<f64> = active_i
-            .iter()
-            .map(|&i| fwd1[i])
-            .chain(active_k.iter().map(|&k| m.spx_t2.support[k]))
-            .collect();
-        strikes.sort_by(f64::total_cmp);
-        strikes.dedup();
-        let neg_tol = (1e-10 * x_scale)
-            .max(2.0 * ((mean_f1 - mean_s2).max(0.0) + x_scale * input_prob_mismatch));
-        let mut min_spx_call_gap = f64::INFINITY;
-        let mut contacts = vec![s2_min];
-        for strike in strikes {
-            let gap = call_s2(strike) - call_f1(strike);
-            min_spx_call_gap = min_spx_call_gap.min(gap);
-            if gap < -neg_tol {
-                return Err(JointSpxVixMotError::ConvexOrderViolation);
-            }
-            if strike > s2_min && strike < s2_max && gap <= 1e-14 * x_scale {
-                let scan_cdf = |vals: &[f64], probs: &[f64], act: &[usize]| -> (f64, f64, f64) {
-                    let (mut fl, mut pa) = (0.0, 0.0);
-                    for &idx in act {
-                        if vals[idx] < strike {
-                            fl += probs[idx];
-                        } else if vals[idx] == strike {
-                            pa += probs[idx];
-                        }
-                    }
-                    (fl, pa, fl + pa)
-                };
-                let (fa_l, pa_at, fa_r) = scan_cdf(&fwd1, &m.spx_t1.probabilities, &active_i);
-                let (fb_l, pb_at, fb_r) =
-                    scan_cdf(&m.spx_t2.support, &m.spx_t2.probabilities, &active_k);
-                let tol_l = 1e-14 * fa_l.min(1.0 - fa_l).max(0.0);
-                let tol_r = 1e-14 * fa_r.min(1.0 - fa_r).max(0.0);
-                let mass_ok = pa_at == 0.0 || pb_at >= pa_at * (1.0 - 1e-12);
-                if fb_l <= fa_l + tol_l && fb_r >= fa_r - tol_r && mass_ok {
-                    contacts.push(strike);
-                }
-            }
-        }
-        if s2_max > s2_min {
-            contacts.push(s2_max);
-        }
-
-        // 2. Exact joint VIX-SPX CBOE log-contract identity pre-check:
+        // Exact CBOE log-contract identity.
         //    E[V^2] == (2/tau) * (E[ln F_{1->2}(S_1)] - E[ln S_2]).
-        let vix_second_moment: f64 = active_j
-            .iter()
-            .map(|&j| m.vix_t1.probabilities[j] * m.vix_t1.support[j] * m.vix_t1.support[j])
-            .sum();
-        let e_ln_f1: f64 = active_i
-            .iter()
-            .map(|&i| m.spx_t1.probabilities[i] * fwd1[i].ln())
-            .sum();
-        let e_ln_s2: f64 = active_k
-            .iter()
-            .map(|&k| m.spx_t2.probabilities[k] * m.spx_t2.support[k].ln())
-            .sum();
-        let log_contract_variance = (2.0 / m.tau) * (e_ln_f1 - e_ln_s2);
+        let vix_second_moment = m.vix_second_moment();
+        let log_contract_variance = m.log_contract_implied_vix_sq();
+        if !log_contract_variance.is_finite() || !vix_second_moment.is_finite() {
+            return Err(JointSpxVixMotError::Numerical(
+                "unrepresentable log-contract variance",
+            ));
+        }
         let log_contract_mismatch = (vix_second_moment - log_contract_variance).abs();
-        let v_var_scale = vix_second_moment
-            .abs()
-            .max(log_contract_variance.abs())
-            .max(1e-2);
-        let vix_tol = (1e-8 * v_var_scale)
-            .max((2.0 / m.tau) * (input_mean_mismatch + input_prob_mismatch * 2.0));
-        if log_contract_mismatch > vix_tol {
+        let v_var_scale = vix_second_moment.abs().max(log_contract_variance.abs());
+        if log_contract_mismatch > 1e-8 * v_var_scale {
             return Err(JointSpxVixMotError::VixLogContractMismatch);
         }
+        let v_var_scale = if v_var_scale == 0. { 1. } else { v_var_scale };
         let input_vix_mismatch = log_contract_mismatch / v_var_scale;
 
-        // 3. Determine allowed SPX(T2) component per active SPX(T1) atom & record component endpoints.
-        let mut allowed_k: Vec<Vec<usize>> = vec![Vec::new(); n1];
-        let mut is_spx_endpoint_k = vec![false; n2];
-        let mut reached_k_spx = vec![false; n2];
-        for &i in &active_i {
-            let fi = fwd1[i];
-            let left = if fi <= s2_min {
-                s2_min
-            } else {
-                contacts
-                    .iter()
-                    .copied()
-                    .filter(|&c| c <= fi)
-                    .fold(s2_min, f64::max)
-            };
-            let right = if fi >= s2_max {
-                s2_max
-            } else {
-                contacts
-                    .iter()
-                    .copied()
-                    .filter(|&c| c >= fi)
-                    .fold(s2_max, f64::min)
-            };
-            if (right - left).abs() <= 1e-12 * x_scale {
-                let target_k = active_k
-                    .iter()
-                    .copied()
-                    .min_by(|&a, &b| {
-                        (m.spx_t2.support[a] - left)
-                            .abs()
-                            .total_cmp(&(m.spx_t2.support[b] - left).abs())
-                    })
-                    .filter(|&k| (m.spx_t2.support[k] - left).abs() <= 1e-11 * x_scale)
-                    .ok_or(JointSpxVixMotError::ConvexOrderViolation)?;
-                if m.spx_t2.probabilities[target_k] + 1e-9 < m.spx_t1.probabilities[i] {
-                    return Err(JointSpxVixMotError::ConvexOrderViolation);
-                }
-                allowed_k[i].push(target_k);
-                reached_k_spx[target_k] = true;
-                is_spx_endpoint_k[target_k] = true;
-            } else {
-                let mut row = Vec::new();
-                for &k in &active_k {
-                    let s2 = m.spx_t2.support[k];
-                    if s2 >= left - 1e-12 * x_scale && s2 <= right + 1e-12 * x_scale {
-                        row.push(k);
-                        reached_k_spx[k] = true;
-                    }
-                }
-                if row.len() < 2
-                    || m.spx_t2.support[row[0]] >= fi
-                    || m.spx_t2.support[*row.last().unwrap()] <= fi
-                {
-                    return Err(JointSpxVixMotError::ConvexOrderViolation);
-                }
-                is_spx_endpoint_k[row[0]] = true;
-                is_spx_endpoint_k[*row.last().unwrap()] = true;
-                allowed_k[i] = row;
-            }
-        }
-        if active_k.iter().any(|&k| !reached_k_spx[k]) {
-            return Err(JointSpxVixMotError::ConvexOrderViolation);
-        }
-
-        // 4. Classify every active (i, j) cell via exact convex hull of (s_2, q(s_2; f_i, tau)).
+        // A cell lies inside or on a face of the attainable dispersion hull.
         let mut cells = vec![CellKind::Infeasible; n1 * nv];
-        let mut interior_pairs = Vec::new();
         let mut feasible_pairs = Vec::new();
-        let mut v_min_sq_i = vec![0.0_f64; n1];
-        let mut v_max_sq_i = vec![0.0_f64; n1];
-        let mut interior_count = 0usize;
-        let mut face_count = 0usize;
-        let mut infeasible_count = 0usize;
-        let mut i_has_cell = vec![false; n1];
-        let mut j_has_cell = vec![false; nv];
-        let mut k_reached = vec![false; n2];
+        let (mut min_agg_v2, mut max_agg_v2) = (0., 0.);
 
         for &i in &active_i {
             let fi = fwd1[i];
@@ -1410,18 +1483,10 @@ impl JointSpxVixTopology {
                 let q_last = bregman_log_contract(s_last, fi, m.tau);
                 let vmax = (beta * q_first + (1.0 - beta) * q_last).max(0.0);
 
-                // Find exact atom match or adjacent bracketing atoms around f_i.
-                let mut exact_k = None;
-                for &k in ks {
-                    if (m.spx_t2.support[k] - fi).abs() <= 1e-12 * x_scale {
-                        exact_k = Some(k);
-                        break;
-                    }
-                }
-                let (vmin, lface) = if let Some(k0) = exact_k {
-                    (0.0, (k0, k0))
+                let pos = ks.partition_point(|&k| m.spx_t2.support[k] < fi);
+                let (vmin, lface) = if m.spx_t2.support[ks[pos]] == fi {
+                    (0., (ks[pos], ks[pos]))
                 } else {
-                    let pos = ks.partition_point(|&k| m.spx_t2.support[k] < fi);
                     let km = ks[pos - 1];
                     let kp = ks[pos];
                     let sm = m.spx_t2.support[km];
@@ -1433,10 +1498,10 @@ impl JointSpxVixTopology {
                 };
                 (vmin, lface, vmax, (k_first, k_last))
             };
-            v_min_sq_i[i] = v_min_sq;
-            v_max_sq_i[i] = v_max_sq;
+            min_agg_v2 += m.spx_t1.probabilities[i] * v_min_sq;
+            max_agg_v2 += m.spx_t1.probabilities[i] * v_max_sq;
 
-            let cell_tol = 1e-11 * v_max_sq.max(1.0);
+            let cell_tol = 1e-11 * v_max_sq;
             let scale_s = ks
                 .iter()
                 .map(|&k| (m.spx_t2.support[k] - fi).abs())
@@ -1446,89 +1511,43 @@ impl JointSpxVixTopology {
                 let v2 = m.vix_t1.support[j] * m.vix_t1.support[j];
                 let cid = i * nv + j;
                 if v2 < v_min_sq - cell_tol || v2 > v_max_sq + cell_tol {
-                    cells[cid] = CellKind::Infeasible;
-                    infeasible_count += 1;
                     continue;
                 }
-                if ks.len() == 1 {
-                    let k0 = ks[0];
-                    cells[cid] = CellKind::Face1 { k0 };
-                    k_reached[k0] = true;
-                    face_count += 1;
+                cells[cid] = if ks.len() == 1 {
+                    CellKind::Face1 { k0: ks[0] }
                 } else if ks.len() == 2 || v2 >= v_max_sq - cell_tol {
                     let (k_lo, k_hi) = upper_face;
-                    cells[cid] = CellKind::Face2 { k_lo, k_hi };
-                    k_reached[k_lo] = true;
-                    k_reached[k_hi] = true;
-                    face_count += 1;
+                    CellKind::Face2 { k_lo, k_hi }
                 } else if v2 <= v_min_sq + cell_tol {
                     let (k_lo, k_hi) = lower_face;
                     if k_lo == k_hi {
-                        cells[cid] = CellKind::Face1 { k0: k_lo };
-                        k_reached[k_lo] = true;
+                        CellKind::Face1 { k0: k_lo }
                     } else {
-                        cells[cid] = CellKind::Face2 { k_lo, k_hi };
-                        k_reached[k_lo] = true;
-                        k_reached[k_hi] = true;
+                        CellKind::Face2 { k_lo, k_hi }
                     }
-                    face_count += 1;
                 } else {
                     let scale_v = ks
                         .iter()
                         .map(|&k| (bregman_log_contract(m.spx_t2.support[k], fi, m.tau) - v2).abs())
-                        .fold(0.0_f64, f64::max)
-                        .max(1e-12);
-                    let interior_idx = interior_pairs.len();
-                    interior_pairs.push((i, j));
-                    cells[cid] = CellKind::Interior {
-                        interior_idx,
-                        scale_s: scale_s.max(1e-12),
+                        .fold(0., f64::max);
+                    CellKind::Interior {
+                        interior_idx: 0,
+                        scale_s,
                         scale_v,
-                    };
-                    for &k in ks {
-                        k_reached[k] = true;
                     }
-                    interior_count += 1;
-                }
+                };
                 feasible_pairs.push((i, j));
-                i_has_cell[i] = true;
-                j_has_cell[j] = true;
             }
         }
 
-        // 5. Necessary joint feasibility checks (cell reachability + VIX-range mass domination).
-        if active_i.iter().any(|&i| !i_has_cell[i])
-            || active_j.iter().any(|&j| !j_has_cell[j])
-            || active_k.iter().any(|&k| !k_reached[k])
-        {
-            return Err(JointSpxVixMotError::InfeasibleJointMarginals);
-        }
-        let min_agg_v2: f64 = active_i
-            .iter()
-            .map(|&i| m.spx_t1.probabilities[i] * v_min_sq_i[i])
-            .sum();
-        let max_agg_v2: f64 = active_i
-            .iter()
-            .map(|&i| m.spx_t1.probabilities[i] * v_max_sq_i[i])
-            .sum();
         if vix_second_moment < min_agg_v2 - 1e-8 * v_var_scale
             || vix_second_moment > max_agg_v2 + 1e-8 * v_var_scale
         {
             return Err(JointSpxVixMotError::InfeasibleJointMarginals);
         }
-        let (na1, nav, na2) = (active_i.len(), active_j.len(), active_k.len());
-        let n_act = na1 + nav + na2;
-        let map_act = |len: usize, act: &[usize], offset: usize| {
-            let mut out = vec![None; len];
-            for (pos, &idx) in act.iter().enumerate() {
-                out[idx] = Some(offset + pos);
-            }
-            out
-        };
-        let i_to_act = map_act(n1, &active_i, 0);
-        let j_to_act = map_act(nv, &active_j, na1);
-        let k_to_act = map_act(n2, &active_k, na1 + nav);
-
+        let na1 = active_i.len();
+        let i_to_act = active_indices(n1, &active_i, 0);
+        let j_to_act = active_indices(nv, &active_j, na1);
         // Exact bipartite Hall feasibility check and residual-graph pruning of forced-zero cuts.
         let p_active: Vec<f64> = active_i
             .iter()
@@ -1544,51 +1563,108 @@ impl JointSpxVixTopology {
             .collect();
         let forced_zero =
             find_forced_zero_hall_edges(&p_active, &q_active, &active_edges, input_prob_mismatch)?;
-        if !forced_zero.is_empty() {
-            for (a, b) in forced_zero {
-                cells[active_i[a] * nv + active_j[b]] = CellKind::Infeasible;
-            }
-            feasible_pairs.clear();
-            interior_pairs.clear();
-            (interior_count, face_count, infeasible_count) = (0, 0, 0);
-            i_has_cell.fill(false);
-            j_has_cell.fill(false);
-            k_reached.fill(false);
-            for &i in &active_i {
-                for &j in &active_j {
-                    match &mut cells[i * nv + j] {
-                        CellKind::Infeasible => {
-                            infeasible_count += 1;
-                            continue;
-                        }
-                        CellKind::Face1 { k0 } => {
-                            k_reached[*k0] = true;
-                            face_count += 1;
-                        }
-                        CellKind::Face2 { k_lo, k_hi } => {
-                            (k_reached[*k_lo], k_reached[*k_hi]) = (true, true);
-                            face_count += 1;
-                        }
-                        CellKind::Interior { interior_idx, .. } => {
-                            *interior_idx = interior_pairs.len();
-                            interior_pairs.push((i, j));
-                            allowed_k[i].iter().for_each(|&k| k_reached[k] = true);
-                            interior_count += 1;
-                        }
-                    }
-                    feasible_pairs.push((i, j));
-                    (i_has_cell[i], j_has_cell[j]) = (true, true);
-                }
-            }
-            if active_i.iter().any(|&i| !i_has_cell[i])
-                || active_j.iter().any(|&j| !j_has_cell[j])
-                || active_k.iter().any(|&k| !k_reached[k])
-            {
-                return Err(JointSpxVixMotError::InfeasibleJointMarginals);
-            }
+        for (a, b) in forced_zero {
+            cells[active_i[a] * nv + active_j[b]] = CellKind::Infeasible;
         }
 
-        // 6. Exact algebraic gauge-nullspace pinning over active potentials (u_1, u_V, u_2).
+        // Index only the surviving cells and verify coverage once.
+        let mut interior_pairs = Vec::new();
+        let mut i_has_cell = vec![false; n1];
+        let mut j_has_cell = vec![false; nv];
+        let mut k_reached = vec![false; n2];
+        feasible_pairs.retain(|&(i, j)| {
+            match &mut cells[i * nv + j] {
+                CellKind::Infeasible => return false,
+                CellKind::Face1 { k0 } => k_reached[*k0] = true,
+                CellKind::Face2 { k_lo, k_hi } => {
+                    k_reached[*k_lo] = true;
+                    k_reached[*k_hi] = true;
+                }
+                CellKind::Interior { interior_idx, .. } => {
+                    *interior_idx = interior_pairs.len();
+                    interior_pairs.push((i, j));
+                    for &k in &allowed_k[i] {
+                        k_reached[k] = true;
+                    }
+                }
+            }
+            i_has_cell[i] = true;
+            j_has_cell[j] = true;
+            true
+        });
+        if active_i.iter().any(|&i| !i_has_cell[i])
+            || active_j.iter().any(|&j| !j_has_cell[j])
+            || active_k.iter().any(|&k| !k_reached[k])
+        {
+            return Err(JointSpxVixMotError::InfeasibleJointMarginals);
+        }
+
+        let summary = JointSpxVixFeasibilitySummary {
+            forward_mean_spx_t1: mean_f1,
+            mean_spx_t2: mean_s2,
+            martingale_mean_mismatch,
+            min_spx_call_gap,
+            vix_second_moment,
+            log_contract_variance,
+            log_contract_mismatch,
+            interior_cells: interior_pairs.len(),
+            boundary_face_cells: feasible_pairs.len() - interior_pairs.len(),
+            infeasible_cells: active_i.len() * active_j.len() - feasible_pairs.len(),
+        };
+
+        Ok(Self {
+            n1,
+            nv,
+            n2,
+            active_i,
+            active_j,
+            active_k,
+            allowed_k,
+            cells,
+            interior_pairs,
+            feasible_pairs,
+            u1_var: Vec::new(),
+            uv_var: Vec::new(),
+            u2_var: Vec::new(),
+            n_free: 0,
+            uv_components: Vec::new(),
+            summary,
+            x_scale,
+            v_var_scale,
+            input_prob_mismatch,
+            input_mean_mismatch,
+            input_vix_mismatch,
+        })
+    }
+
+    // A single conditioning node fixes the law exactly. Keep the one-
+    // and two-point boundary formulas for their canonical trading delta.
+    fn fixed_terminal_law(&self) -> bool {
+        self.active_i.len() == 1 && self.active_j.len() == 1 && self.active_k.len() > 2
+    }
+
+    // Only the entropic bridge needs a dense gauge projection.
+    fn prepare_gauge(&mut self, m: &JointSpxVixMarginals<f64>) -> Result<(), JointSpxVixMotError> {
+        let (n1, nv, n2) = (self.n1, self.nv, self.n2);
+        let (active_i, active_j, active_k) = (&self.active_i, &self.active_j, &self.active_k);
+        let (allowed_k, cells, feasible_pairs) =
+            (&self.allowed_k, &self.cells, &self.feasible_pairs);
+        let (na1, nav) = (active_i.len(), active_j.len());
+        let n_act = na1 + nav + active_k.len();
+        if !dense_matrix_fits(n_act) {
+            return Err(JointSpxVixMotError::InvalidInput(
+                "bridge gauge matrix exceeds 256 MiB",
+            ));
+        }
+        let i_to_act = active_indices(n1, active_i, 0);
+        let j_to_act = active_indices(nv, active_j, na1);
+        let k_to_act = active_indices(n2, active_k, na1 + nav);
+        let mut is_spx_endpoint_k = vec![false; n2];
+        for &i in active_i {
+            let row = &allowed_k[i];
+            is_spx_endpoint_k[row[0]] = true;
+            is_spx_endpoint_k[row[row.len() - 1]] = true;
+        }
 
         let mut m_gauge = DMatrix::zeros(n_act, n_act);
         let add_proj =
@@ -1622,12 +1698,12 @@ impl JointSpxVixTopology {
                 }
             };
 
-        for &(i, j) in &feasible_pairs {
+        for &(i, j) in feasible_pairs {
             let (cid, ri, rj, fi) = (
                 i * nv + j,
                 i_to_act[i].unwrap(),
                 j_to_act[j].unwrap(),
-                fwd1[i],
+                m.forward_spx_t1(i),
             );
             match cells[cid] {
                 CellKind::Infeasible => {}
@@ -1757,7 +1833,7 @@ impl JointSpxVixTopology {
             }
         }
 
-        // 7. Assign free variable indices for (u_1, u_V, u_2).
+        // Assign free variable indices for (u_1, u_V, u_2).
         let mut n_free = 0usize;
         let mut assign_vars = |len: usize, act: &[usize], to_act: &[Option<usize>]| {
             let mut out = vec![None; len];
@@ -1769,19 +1845,19 @@ impl JointSpxVixTopology {
             }
             out
         };
-        let u1_var = assign_vars(n1, &active_i, &i_to_act);
-        let uv_var = assign_vars(nv, &active_j, &j_to_act);
-        let u2_var = assign_vars(n2, &active_k, &k_to_act);
+        let u1_var = assign_vars(n1, active_i, &i_to_act);
+        let uv_var = assign_vars(nv, active_j, &j_to_act);
+        let u2_var = assign_vars(n2, active_k, &k_to_act);
 
         // Record shiftable (i, j) bipartite components (all u_1 free and 1 u_V pinned) for Sinkhorn shifts.
         let (mut adj_i, mut adj_j) = (vec![Vec::new(); n1], vec![Vec::new(); nv]);
-        for &(i, j) in &feasible_pairs {
+        for &(i, j) in feasible_pairs {
             adj_i[i].push(j);
             adj_j[j].push(i);
         }
         let (mut vis_i, mut vis_j, mut uv_components) =
             (vec![false; n1], vec![false; nv], Vec::new());
-        for &j_start in &active_j {
+        for &j_start in active_j {
             if vis_j[j_start] {
                 continue;
             }
@@ -1822,42 +1898,12 @@ impl JointSpxVixTopology {
             }
         }
 
-        let summary = JointSpxVixFeasibilitySummary {
-            forward_mean_spx_t1: mean_f1,
-            mean_spx_t2: mean_s2,
-            martingale_mean_mismatch,
-            min_spx_call_gap,
-            vix_second_moment,
-            log_contract_variance,
-            log_contract_mismatch,
-            interior_cells: interior_count,
-            boundary_face_cells: face_count,
-            infeasible_cells: infeasible_count,
-        };
-
-        Ok(Self {
-            n1,
-            nv,
-            n2,
-            active_i,
-            active_j,
-            active_k,
-            allowed_k,
-            cells,
-            interior_pairs,
-            feasible_pairs,
-            u1_var,
-            uv_var,
-            u2_var,
-            n_free,
-            uv_components,
-            summary,
-            x_scale,
-            v_var_scale,
-            input_prob_mismatch,
-            input_mean_mismatch,
-            input_vix_mismatch,
-        })
+        self.u1_var = u1_var;
+        self.uv_var = uv_var;
+        self.u2_var = u2_var;
+        self.n_free = n_free;
+        self.uv_components = uv_components;
+        Ok(())
     }
 
     fn unpack_u(&self, u_free: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
@@ -1921,6 +1967,8 @@ pub fn solve_joint_spx_vix_schrodinger_bridge<T: Real>(
 /// Solves the payoff-tilted dispersion-constrained martingale Schrödinger bridge:
 /// $$\min_{\pi \in \mathcal{M}_{\mathrm{VIX}}(\mu_1, \mu_V, \mu_2)} \left(\mathbb{E}^\pi[g(S_{T_1}, V_{T_1}, S_{T_2})] + \varepsilon\,\mathrm{KL}(\pi \parallel \pi_0)\right)$$
 /// with SVD-guarded `<T: Real>` Newton–IFT AD and [`TapeScope::rollback_on_err`].
+/// After eliminating inactive states and fixed terminal laws, each dense
+/// gauge or Hessian matrix is limited to 256 MiB.
 pub fn solve_joint_spx_vix_schrodinger_bridge_with_payoff<T: Real, F>(
     spec: &JointSpxVixBridgeSpec<T>,
     payoff: F,
@@ -1929,71 +1977,156 @@ where
     F: Fn(T, T, T) -> T,
 {
     TapeScope::rollback_on_err(|| {
-        if !spec.epsilon.all_lanes_finite()
-            || spec.epsilon.val() <= 0.0
-            || spec.max_iterations == 0
-            || !spec.tolerance.is_finite()
-            || spec.tolerance <= 0.0
+        PreparedBridge::new(
+            &spec.marginals,
+            &spec.prior,
+            spec.epsilon,
+            spec.max_iterations,
+            spec.tolerance,
+        )?
+        .solve(payoff)
+    })
+}
+
+// The two optimization directions share support, gauge, prior and static
+// constraints. The LP reuses the same grid and checks every padded triple.
+struct PreparedBridge<'a, T: Real> {
+    marginals: &'a JointSpxVixMarginals<T>,
+    primal: JointSpxVixMarginals<f64>,
+    topology: JointSpxVixTopology,
+    log_prior: Vec<T>,
+    prior_primal: Vec<f64>,
+    basis: CellBasisF64,
+    epsilon: T,
+    max_iterations: usize,
+    tolerance: f64,
+    active: bool,
+}
+
+impl<'a, T: Real> PreparedBridge<'a, T> {
+    fn new(
+        marginals: &'a JointSpxVixMarginals<T>,
+        prior: &JointSpxVixPrior<T>,
+        epsilon: T,
+        max_iterations: usize,
+        tolerance: f64,
+    ) -> Result<Self, JointSpxVixMotError> {
+        if !epsilon.all_lanes_finite()
+            || epsilon.val() <= 0.
+            || max_iterations == 0
+            || !tolerance.is_finite()
+            || tolerance <= 0.
         {
             return Err(JointSpxVixMotError::InvalidInput(
                 "require finite epsilon > 0, tolerance > 0, and max_iterations > 0",
             ));
         }
-        if !spec.marginals.all_lanes_finite() {
+        if !marginals.all_lanes_finite() {
             return Err(JointSpxVixMotError::NonFinite);
         }
-        let m_f64 = spec.marginals.to_f64();
-        let topo = JointSpxVixTopology::build(&m_f64)?;
-        let log_pi0_t = build_log_prior_t(&topo, &spec.marginals, &spec.prior)?;
-        let log_pi0_f64: Vec<f64> = log_pi0_t.iter().map(|v| v.val()).collect();
-
+        let primal = marginals.to_f64();
+        let mut topology = JointSpxVixTopology::build(&primal)?;
+        let log_prior = build_log_prior_t(&topology, marginals, prior)?;
+        let prior_primal = log_prior.iter().map(|x| x.val()).collect();
+        if !topology.fixed_terminal_law() {
+            topology.prepare_gauge(&primal)?;
+        }
+        let basis = CellBasisF64::build(&topology, &primal);
+        let active = epsilon.has_nonzero_derivative_lanes()
+            || marginals.has_nonzero_derivs()
+            || matches!(prior, JointSpxVixPrior::Custom(w) if w.iter().any(Real::has_nonzero_derivative_lanes));
+        Ok(Self {
+            marginals,
+            primal,
+            topology,
+            log_prior,
+            prior_primal,
+            basis,
+            epsilon,
+            max_iterations,
+            tolerance,
+            active,
+        })
+    }
+    fn solve(
+        &self,
+        payoff: impl Fn(T, T, T) -> T,
+    ) -> Result<JointSpxVixBridgeReport<T>, JointSpxVixMotError> {
+        let topo = &self.topology;
         let total = topo.n1 * topo.nv * topo.n2;
+        let mut range = PayoffRange::new();
         let mut payoff_t = vec![T::zero(); total];
         let mut payoff_f64 = vec![0.0; total];
         for &(i, j) in &topo.feasible_pairs {
-            let s1 = spec.marginals.spx_t1.support[i];
-            let v = spec.marginals.vix_t1.support[j];
+            let s1 = self.marginals.spx_t1.support[i];
+            let v = self.marginals.vix_t1.support[j];
             let base = (i * topo.nv + j) * topo.n2;
             for &k in &topo.allowed_k[i] {
-                let g = payoff(s1, v, spec.marginals.spx_t2.support[k]);
+                let g = payoff(s1, v, self.marginals.spx_t2.support[k]);
                 if !g.all_lanes_finite() {
                     return Err(JointSpxVixMotError::NonFinite);
                 }
+                range.add(g.val());
                 payoff_f64[base + k] = g.val();
                 payoff_t[base + k] = g;
             }
         }
 
-        let prior_has_derivs = match &spec.prior {
-            JointSpxVixPrior::Custom(w) => w.iter().any(Real::has_nonzero_derivative_lanes),
-            _ => false,
+        let cash = range.cash();
+        if cash != 0. {
+            for &(i, j) in &topo.feasible_pairs {
+                let base = (i * topo.nv + j) * topo.n2;
+                for &k in &topo.allowed_k[i] {
+                    payoff_t[base + k] -= T::from_f64(cash);
+                    payoff_f64[base + k] -= cash;
+                }
+            }
+        }
+        let mut report = if topo.fixed_terminal_law() {
+            bridge_solver::fixed_terminal_report(
+                topo,
+                self.marginals,
+                &self.log_prior,
+                &payoff_t,
+                self.epsilon,
+            )?
+        } else {
+            let any_derivs = self.active || payoff_t.iter().any(Real::has_nonzero_derivative_lanes);
+            let conv = solve_reduced_bridge_core(
+                topo,
+                &self.basis,
+                &self.primal,
+                &self.prior_primal,
+                &payoff_f64,
+                self.epsilon.val(),
+                self.max_iterations,
+                self.tolerance,
+            )?;
+            lift_and_assemble_bridge_report(
+                topo,
+                self.marginals,
+                &self.log_prior,
+                &payoff_t,
+                self.epsilon,
+                &conv,
+                any_derivs,
+            )?
         };
-        let any_derivs = spec.epsilon.has_nonzero_derivative_lanes()
-            || spec.marginals.has_nonzero_derivs()
-            || prior_has_derivs
-            || payoff_t.iter().any(Real::has_nonzero_derivative_lanes);
-
-        let basis = CellBasisF64::build(&topo, &m_f64);
-        let conv = solve_reduced_bridge_core(
-            &topo,
-            &basis,
-            &m_f64,
-            &log_pi0_f64,
-            &payoff_f64,
-            spec.epsilon.val(),
-            spec.max_iterations,
-            spec.tolerance,
-        )?;
-        lift_and_assemble_bridge_report(
-            &topo,
-            &spec.marginals,
-            &log_pi0_t,
-            &payoff_t,
-            spec.epsilon,
-            &conv,
-            any_derivs,
-        )
-    })
+        if cash != 0. {
+            for value in report
+                .dual_hedge
+                .static_spx_t1
+                .iter_mut()
+                .chain([&mut report.objective_value, &mut report.payoff_expectation])
+            {
+                *value += T::from_f64(cash);
+                if !value.all_lanes_finite() {
+                    return Err(JointSpxVixMotError::NonFinite);
+                }
+            }
+        }
+        Ok(report)
+    }
 }
 
 // ============================================================================
@@ -2028,89 +2161,38 @@ where
     F: Fn(T, T, T) -> T,
 {
     TapeScope::rollback_on_err(|| {
-        let bridge_spec = JointSpxVixBridgeSpec {
-            marginals: spec.marginals.clone(),
-            prior: spec.prior.clone(),
-            epsilon: spec.epsilon,
-            max_iterations: spec.max_iterations,
-            tolerance: spec.tolerance,
-        };
-        let low = solve_joint_spx_vix_schrodinger_bridge_with_payoff(&bridge_spec, |s1, v, s2| {
-            payoff(s1, v, s2)
-        })?;
-        let up_neg =
-            solve_joint_spx_vix_schrodinger_bridge_with_payoff(&bridge_spec, |s1, v, s2| {
-                -payoff(s1, v, s2)
-            })?;
-
-        // Negate upper-direction dual potentials and objectives back to max(E[g] - eps KL).
-        let upper_hedge = JointSpxVixDualHedge {
-            static_spx_t1: up_neg
-                .dual_hedge
-                .static_spx_t1
-                .into_iter()
-                .map(|v| -v)
-                .collect(),
-            static_vix_t1: up_neg
-                .dual_hedge
-                .static_vix_t1
-                .into_iter()
-                .map(|v| -v)
-                .collect(),
-            static_spx_t2: up_neg
-                .dual_hedge
-                .static_spx_t2
-                .into_iter()
-                .map(|v| -v)
-                .collect(),
-            dynamic_spx_delta: up_neg
-                .dual_hedge
-                .dynamic_spx_delta
-                .into_iter()
-                .map(|v| -v)
-                .collect(),
-            dynamic_var_hedge: up_neg
-                .dual_hedge
-                .dynamic_var_hedge
-                .into_iter()
-                .map(|v| -v)
-                .collect(),
-            n_spx_t1: up_neg.n_spx_t1,
-            n_vix_t1: up_neg.n_vix_t1,
-            n_spx_t2: up_neg.n_spx_t2,
-        };
-        let lower_vanilla_portfolios = low.dual_hedge.vanilla_portfolios(&spec.marginals);
-        let upper_vanilla_portfolios = upper_hedge.vanilla_portfolios(&spec.marginals);
+        let bridge = PreparedBridge::new(
+            &spec.marginals,
+            &spec.prior,
+            spec.epsilon,
+            spec.max_iterations,
+            spec.tolerance,
+        )?;
+        let low = bridge.solve(&payoff)?;
+        let up_neg = bridge.solve(|s, v, y| -payoff(s, v, y))?;
+        let mut upper_hedge = up_neg.dual_hedge;
+        for value in upper_hedge
+            .static_spx_t1
+            .iter_mut()
+            .chain(&mut upper_hedge.static_vix_t1)
+            .chain(&mut upper_hedge.static_spx_t2)
+            .chain(&mut upper_hedge.dynamic_spx_delta)
+            .chain(&mut upper_hedge.dynamic_var_hedge)
+        {
+            *value = -*value;
+        }
+        let lower_vanilla_portfolios = low
+            .dual_hedge
+            .checked_vanilla_portfolios(&spec.marginals, low.objective_value.val())?;
+        let upper_vanilla_portfolios = upper_hedge
+            .checked_vanilla_portfolios(&spec.marginals, up_neg.objective_value.val())?;
 
         let lp_certification = if spec.certify_lp {
-            let m_f64 = spec.marginals.to_f64();
-            let topo = JointSpxVixTopology::build(&m_f64)?;
-            let total = topo.n1 * topo.nv * topo.n2;
-            let mut full_payoffs = vec![0.0; total];
-            let mut eval_err: Option<JointSpxVixMotError> = None;
-            // Roll back any temporary tape ops created while probing the closure on f64 constants.
-            let _ = TapeScope::rollback_on_err(|| -> Result<(), ()> {
-                for i in 0..topo.n1 {
-                    let s1 = T::from_f64(m_f64.spx_t1.support[i]);
-                    for j in 0..topo.nv {
-                        let v = T::from_f64(m_f64.vix_t1.support[j]);
-                        let base = (i * topo.nv + j) * topo.n2;
-                        for k in 0..topo.n2 {
-                            let val = payoff(s1, v, T::from_f64(m_f64.spx_t2.support[k]));
-                            if !val.val().is_finite() {
-                                eval_err = Some(JointSpxVixMotError::NonFinite);
-                                return Err(());
-                            }
-                            full_payoffs[base + k] = val.val();
-                        }
-                    }
-                }
-                Err(())
-            });
-            if let Some(err) = eval_err {
-                return Err(err);
-            }
-            Some(certify_lp_on_grid(&topo, &m_f64, &full_payoffs)?)
+            Some(TapeScope::probe(|| {
+                certify_lp_on_grid(&bridge.topology, &bridge.primal, |s, v, y| {
+                    payoff(T::from_f64(s), T::from_f64(v), T::from_f64(y)).val()
+                })
+            })?)
         } else {
             None
         };

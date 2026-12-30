@@ -50,6 +50,39 @@ fn matrix<T: Real>(
     .unwrap()
 }
 #[test]
+fn flat_quotes_keep_their_level_and_parallel_risk_in_linear_extrapolation() {
+    let level = Dual::<1>::variable(0.25, 0);
+    let surface = DatedSwaptionVolMatrix::new(
+        reference(),
+        DayCounter::Act365Fixed,
+        vec![reference().add_days(365), reference().add_days(730)],
+        vec![Period::Years(1), Period::Years(2)],
+        vec![vec![level; 2]; 2],
+        SwaptionMatrixRegime::Normal,
+        false,
+    )
+    .unwrap();
+    for (t, l) in [(1e20, 1.), (1., 1e20), (1e20, 1e20)] {
+        let quote = surface.quote_at_time(t, l, Dual::zero(), true).unwrap();
+        assert_eq!(quote.volatility.into_parts(), level.into_parts());
+    }
+    let surface = DatedSwaptionVolMatrix::new(
+        reference(),
+        DayCounter::Act365Fixed,
+        vec![reference().add_days(365), reference().add_days(730)],
+        vec![Period::Years(1), Period::Years(2)],
+        vec![vec![0.25; 2], vec![1e-20; 2]],
+        SwaptionMatrixRegime::Normal,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        surface.quote_at_time(2., 3., 0., true).unwrap().volatility,
+        1e-20
+    );
+}
+
+#[test]
 fn direct_ql_atm_queries_and_domain_policy_with_independently_shaped_displacements() {
     // QuantLib deb55dc: (option time, swap years, linear annual vol/shift, flat annual vol/shift).
     #[rustfmt::skip]

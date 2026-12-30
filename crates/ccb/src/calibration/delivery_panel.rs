@@ -1,10 +1,11 @@
 use super::core_lm::{
-    CalibrationQuote, CbCalibrationObjective, QuoteConvention, model_quote_value,
+    CalibrationQuote, CbCalibrationObjective, QuoteConvention, contractual_quote,
     validate_joint_quote,
 };
 use super::hybrid_ah_panel::CbHybridDeliveryCalibrationConfig;
 use super::joint_and_svd::{
-    DataSvd, JumpCalibrationTermination, huber_loss, ordered_sum, prior_loss,
+    DataSvd, JumpCalibrationTermination, merge_delivery_status, ordered_sum, prior_loss,
+    standardized_difference, weighted_huber_loss,
 };
 use crate::errors::CbPricingError;
 use crate::market::ConvertibleMarketSnapshot;
@@ -194,6 +195,25 @@ pub(super) fn delivery_quote_inverse(
     {
         return None;
     }
+    scaled_quote_inverse(
+        fit,
+        quotes,
+        &cfg.scales,
+        &(0..n).collect::<Vec<_>>(),
+        cfg.rank_tolerance,
+    )
+}
+
+// A = W J D is the matrix used for rank. Solve on its free columns and
+// report D A^-1 W back in the caller's coordinates, one vector per quote.
+pub(super) fn scaled_quote_inverse(
+    fit: &CbDeliveryCalibrationReport,
+    quotes: &[DeliveryFitQuote],
+    scales: &[f64],
+    free: &[usize],
+    rank_tolerance: f64,
+) -> Option<Vec<Vec<f64>>> {
+    let n = free.len();
     let weights: Vec<_> = quotes
         .iter()
         .map(|q| q.data().1.sqrt() / q.data().2)
@@ -202,25 +222,17 @@ pub(super) fn delivery_quote_inverse(
         .quote_jacobian
         .iter()
         .zip(&weights)
-        .map(|(row, w)| {
-            row.iter()
-                .zip(&cfg.scales)
-                .map(|(j, d)| w * j * d)
-                .collect()
-        })
+        .map(|(row, w)| free.iter().map(|&j| w * row[j] * scales[j]).collect())
         .collect();
-    if a.iter().flatten().any(|v| !v.is_finite()) {
-        return None;
-    }
-    let svd = DataSvd::new(&a);
-    if svd.rank(cfg.rank_tolerance) != n {
+    let svd = DataSvd::checked(&a).ok()?;
+    if svd.rank(rank_tolerance) != n {
         return None;
     }
     let mut inverse = vec![];
     for k in 0..n {
         let mut rhs = vec![0.0; n];
         rhs[k] = weights[k];
-        let mut y = svd.solve(&rhs, cfg.rank_tolerance);
+        let mut y = svd.solve(&rhs, rank_tolerance);
         // Residual correction retains the scaled factorization and improves
         // quote-risk accuracy for moderately conditioned exact fits.
         for _ in 0..2 {
@@ -229,7 +241,7 @@ pub(super) fn delivery_quote_inverse(
                 .zip(&rhs)
                 .map(|(row, b)| b - ordered_sum(row.iter().zip(&y).map(|(a, y)| a * y)))
                 .collect();
-            let correction = svd.solve(&residual, cfg.rank_tolerance);
+            let correction = svd.solve(&residual, rank_tolerance);
             for (v, d) in y.iter_mut().zip(correction) {
                 *v += d;
             }
@@ -240,7 +252,10 @@ pub(super) fn delivery_quote_inverse(
             .map(|(row, b)| (ordered_sum(row.iter().zip(&y).map(|(a, y)| a * y)) - b).abs())
             .fold(0.0, f64::max)
             / weights[k].abs().max(1.0);
-        let g: Vec<_> = y.iter().zip(&cfg.scales).map(|(y, d)| y * d).collect();
+        let mut g = vec![0.0; scales.len()];
+        for (&j, v) in free.iter().zip(y) {
+            g[j] = v * scales[j];
+        }
         if residual > 1e-11 || !residual.is_finite() || g.iter().any(|v| !v.is_finite()) {
             return None;
         }
@@ -260,54 +275,108 @@ pub(super) fn zero_jump() -> CcbJumpModel {
     }
 }
 
-// Aggregate every primitive before validating: cancelling pillar/parallel shifts
-// must not depend on loading order.
+pub(super) type DeliveryTrial = (
+    ConvertibleMarketSnapshot,
+    CcbJumpModel,
+    ConversionDeliveryPolicy,
+    DeliverySpreads,
+);
+
+fn physical_parameters(row: &CbDeliveryPanelRow<'_>) -> Vec<DeliveryFitParameter> {
+    use DeliveryFitParameter::Market;
+    use JumpRiskParameter::{DiscountPillar, HazardPillar, ParallelHazard, ParallelRate};
+
+    let mut parameters = Vec::new();
+    for l in row.loadings {
+        if !parameters.contains(&l.parameter) {
+            parameters.push(l.parameter);
+        }
+    }
+    // With simultaneous parallel and pillar shifts apply each physical
+    // change once, before exponentiation or adding it to the base hazard.
+    if parameters.contains(&Market(ParallelRate))
+        && parameters
+            .iter()
+            .any(|p| matches!(p, Market(DiscountPillar(_))))
+    {
+        parameters.retain(|p| *p != Market(ParallelRate));
+        for i in 0..row.market.discount_curve.times.len() {
+            if !parameters.contains(&Market(DiscountPillar(i))) {
+                parameters.push(Market(DiscountPillar(i)));
+            }
+        }
+    }
+    if parameters.contains(&Market(ParallelHazard))
+        && parameters
+            .iter()
+            .any(|p| matches!(p, Market(HazardPillar(_))))
+    {
+        parameters.retain(|p| *p != Market(ParallelHazard));
+        let n = row
+            .market
+            .credit_curve
+            .as_ref()
+            .map_or(1, |c| c.hazard_rates.len());
+        for i in 0..n {
+            if !parameters.contains(&Market(HazardPillar(i))) {
+                parameters.push(Market(HazardPillar(i)));
+            }
+        }
+    }
+    parameters
+}
+
+fn affects(loading: DeliveryFitParameter, physical: DeliveryFitParameter) -> bool {
+    use DeliveryFitParameter::Market;
+    use JumpRiskParameter::{DiscountPillar, HazardPillar, ParallelHazard, ParallelRate};
+    loading == physical
+        || matches!(
+            (loading, physical),
+            (Market(ParallelRate), Market(DiscountPillar(_)))
+                | (Market(ParallelHazard), Market(HazardPillar(_)))
+        )
+}
+
 pub(super) fn delivery_trial(
     row: &CbDeliveryPanelRow<'_>,
     x: &[f64],
-) -> Result<
-    (
-        ConvertibleMarketSnapshot,
-        CcbJumpModel,
-        ConversionDeliveryPolicy,
-        DeliverySpreads,
-    ),
-    CbPricingError,
-> {
+) -> Result<DeliveryTrial, CbPricingError> {
     delivery_trial_checked(row, x, true)
 }
 pub(super) fn delivery_trial_checked(
     row: &CbDeliveryPanelRow<'_>,
     x: &[f64],
     validate: bool,
-) -> Result<
-    (
-        ConvertibleMarketSnapshot,
-        CcbJumpModel,
-        ConversionDeliveryPolicy,
-        DeliverySpreads,
-    ),
-    CbPricingError,
-> {
+) -> Result<DeliveryTrial, CbPricingError> {
+    if row.loadings.iter().any(|l| l.column >= x.len()) {
+        return Err(delivery_fit_error("delivery loading column out of range"));
+    }
+    let shifts = physical_parameters(row).into_iter().map(|p| {
+        let v = ordered_sum(
+            row.loadings
+                .iter()
+                .filter(|l| affects(l.parameter, p))
+                .map(|l| l.coefficient * x[l.column]),
+        );
+        (p, v)
+    });
+    apply_shifts(row, shifts, validate)
+}
+
+fn apply_shifts(
+    row: &CbDeliveryPanelRow<'_>,
+    shifts: impl IntoIterator<Item = (DeliveryFitParameter, f64)>,
+    validate: bool,
+) -> Result<DeliveryTrial, CbPricingError> {
     let mut m = row.market.clone();
     let mut law = row.jumps.unwrap_or_else(zero_jump);
     let mut policy = *row.delivery;
     let mut spreads = row.spreads;
-    let mut shifts: Vec<(DeliveryFitParameter, f64)> = Vec::new();
-    for l in row.loadings {
-        let value = l.coefficient * x[l.column];
-        if let Some((_, sum)) = shifts.iter_mut().find(|(p, _)| *p == l.parameter) {
-            *sum += value;
-        } else {
-            shifts.push((l.parameter, value));
-        }
-    }
-    if shifts.iter().any(|(p, _)| {
-        matches!(
-            p,
-            DeliveryFitParameter::Market(JumpRiskParameter::ParallelHazard)
-        )
-    }) && m.credit_curve.is_none()
+    if m.credit_curve.is_none()
+        && row
+            .loadings
+            .iter()
+            .any(|l| l.parameter == DeliveryFitParameter::Market(JumpRiskParameter::ParallelHazard))
     {
         m.credit_curve = Some(
             SurvivalProbabilityCurve::try_new(m.valuation_date, vec![1.0], vec![0.0])
@@ -315,6 +384,9 @@ pub(super) fn delivery_trial_checked(
         );
     }
     for (p, v) in shifts {
+        if !v.is_finite() {
+            return Err(CbPricingError::NonFiniteResult);
+        }
         match p {
             DeliveryFitParameter::LiquidityOas => spreads.liquidity_oas += v,
             DeliveryFitParameter::DeliveryBorrow => spreads.pending_borrow_shift += v,
@@ -349,7 +421,11 @@ pub(super) fn delivery_trial_checked(
                         .times
                         .get(i)
                         .ok_or_else(|| delivery_fit_error("discount pillar out of range"))?;
-                    m.discount_curve.discounts[i] *= (-v * t).exp();
+                    *m.discount_curve
+                        .discounts
+                        .get_mut(i)
+                        .ok_or_else(|| delivery_fit_error("discount pillar out of range"))? *=
+                        (-v * t).exp();
                 }
                 JumpRiskParameter::ParallelHazard => {
                     for h in &mut m.credit_curve.as_mut().unwrap().hazard_rates {
@@ -419,217 +495,73 @@ pub(super) fn delivery_trial_checked(
     Ok((m, law, policy, spreads))
 }
 
+// Each physical input is affine in the fitted coordinates. Its two extrema
+// determine the admissible box even when the coordinates are coupled.
+pub(super) fn loading_range(
+    bounds: &[(f64, f64)],
+    coefficients: impl Iterator<Item = (usize, f64)> + Clone,
+) -> Result<[f64; 2], CbPricingError> {
+    let checked = |x: f64| {
+        x.is_finite()
+            .then_some(x)
+            .ok_or(CbPricingError::NonFiniteResult)
+    };
+    let mut ends = [Vec::new(), Vec::new()];
+    for (j, &(lo, hi)) in bounds.iter().enumerate() {
+        let a = checked(ordered_sum(
+            coefficients
+                .clone()
+                .filter_map(|(k, a)| (k == j).then_some(a)),
+        ))?;
+        ends[0].push(a * if a >= 0.0 { lo } else { hi });
+        ends[1].push(a * if a >= 0.0 { hi } else { lo });
+    }
+    let [low, high] = ends.map(|v| ordered_sum(v.into_iter()));
+    Ok([checked(low)?, checked(high)?])
+}
+
 pub(super) fn delivery_geometry(
     row: &CbDeliveryPanelRow<'_>,
     cfg: &CbDeliveryCalibrationConfig,
-) -> Result<PreparedJumpGeometry, CbPricingError> {
-    // Coordinate extrema include coupled loadings, with a common frozen support
-    // for every live, notice and post-maturity pending rollback.
-    let mut low = row.jumps.unwrap_or_else(zero_jump);
-    let mut high = low;
-    let mut sigma = row
-        .market
+) -> Result<([DeliveryTrial; 2], PreparedJumpGeometry), CbPricingError> {
+    row.market.validate()?;
+    let mut lower = Vec::new();
+    let mut upper = Vec::new();
+    for p in physical_parameters(row) {
+        let [lo, hi] = loading_range(
+            &cfg.bounds,
+            row.loadings
+                .iter()
+                .filter(|l| affects(l.parameter, p))
+                .map(|l| (l.column, l.coefficient)),
+        )?;
+        lower.push((p, lo));
+        upper.push((p, hi));
+    }
+    let low = apply_shifts(row, lower, true)?;
+    let high = apply_shifts(row, upper, true)?;
+    let sigma = high
+        .0
         .equity_surface
         .ok_or_else(|| delivery_fit_error("missing volatility"))?
         .flat_volatility;
-    let mut primitives = Vec::new();
-    for l in row.loadings {
-        if !primitives.contains(&l.parameter) {
-            primitives.push(l.parameter);
-        }
+    let geometry = PreparedJumpGeometry::new(low.1, high.1, sigma, &cfg.pide)?;
+    Ok(([low, high], geometry))
+}
+
+pub(super) fn delivery_oas_root(
+    (lo, hi): (f64, f64),
+    residual: impl FnMut(f64) -> Result<f64, CbPricingError>,
+) -> Result<f64, CbPricingError> {
+    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+        return Err(delivery_fit_error("invalid delivery OAS bracket"));
     }
-    let mut physical = primitives.clone();
-    if primitives.contains(&DeliveryFitParameter::Market(
-        JumpRiskParameter::ParallelHazard,
-    )) {
-        let count = row
-            .market
-            .credit_curve
-            .as_ref()
-            .map_or(1, |c| c.hazard_rates.len());
-        physical.extend(
-            (0..count).map(|i| DeliveryFitParameter::Market(JumpRiskParameter::HazardPillar(i))),
-        );
-    }
-    if primitives.contains(&DeliveryFitParameter::Market(
-        JumpRiskParameter::ParallelRate,
-    )) {
-        physical.extend(
-            (0..row.market.discount_curve.times.len())
-                .map(|i| DeliveryFitParameter::Market(JumpRiskParameter::DiscountPillar(i))),
-        );
-    }
-    for p in physical {
-        // Check extrema of each physical input under the complete loading map,
-        // including cancellation of parallel and pillar shifts.
-        for upper in [false, true] {
-            let point: Vec<_> = (0..cfg.bounds.len())
-                .map(|j| {
-                    let coefficient: f64 = row
-                        .loadings
-                        .iter()
-                        .filter(|l| {
-                            l.column == j
-                                && (l.parameter == p
-                                    || matches!(
-                                        (p, l.parameter),
-                                        (
-                                            DeliveryFitParameter::Market(
-                                                JumpRiskParameter::HazardPillar(_)
-                                            ),
-                                            DeliveryFitParameter::Market(
-                                                JumpRiskParameter::ParallelHazard
-                                            )
-                                        ) | (
-                                            DeliveryFitParameter::Market(
-                                                JumpRiskParameter::DiscountPillar(_)
-                                            ),
-                                            DeliveryFitParameter::Market(
-                                                JumpRiskParameter::ParallelRate
-                                            )
-                                        )
-                                    ))
-                        })
-                        .map(|l| l.coefficient)
-                        .sum();
-                    if (coefficient >= 0.0) == upper {
-                        cfg.bounds[j].1
-                    } else {
-                        cfg.bounds[j].0
-                    }
-                })
-                .collect();
-            delivery_trial(row, &point)?;
+    ql_math::try_brent_solve(residual, lo, hi, 1e-13, 128, |e| match e {
+        ql_math::MathError::NotBracketed => {
+            delivery_fit_error("delivery OAS root is not bracketed")
         }
-    }
-    for p in primitives {
-        let mut min = vec![0.0; cfg.bounds.len()];
-        let mut max = min.clone();
-        for j in 0..min.len() {
-            let coefficient: f64 = row
-                .loadings
-                .iter()
-                .filter(|l| l.column == j && l.parameter == p)
-                .map(|l| l.coefficient)
-                .sum();
-            min[j] = if coefficient >= 0.0 {
-                cfg.bounds[j].0
-            } else {
-                cfg.bounds[j].1
-            };
-            max[j] = if coefficient >= 0.0 {
-                cfg.bounds[j].1
-            } else {
-                cfg.bounds[j].0
-            };
-        }
-        let only: Vec<_> = row
-            .loadings
-            .iter()
-            .copied()
-            .filter(|l| l.parameter == p)
-            .collect();
-        let restricted = CbDeliveryPanelRow {
-            loadings: &only,
-            ..*row
-        };
-        // Primitive extrema also validate physical domains and moment existence.
-        let (lo_m, lo, _, _) = delivery_trial_checked(&restricted, &min, false)?;
-        let (hi_m, hi, _, _) = delivery_trial_checked(&restricted, &max, false)?;
-        if p == DeliveryFitParameter::Market(JumpRiskParameter::FlatVolatility) {
-            sigma = hi_m
-                .equity_surface
-                .unwrap()
-                .flat_volatility
-                .max(lo_m.equity_surface.unwrap().flat_volatility);
-        }
-        match (&mut low, &mut high, lo, hi, p) {
-            (
-                CcbJumpModel::Merton {
-                    lambda: l,
-                    mu_j: m,
-                    sigma_j: s,
-                },
-                CcbJumpModel::Merton {
-                    lambda: h,
-                    mu_j: n,
-                    sigma_j: t,
-                },
-                CcbJumpModel::Merton {
-                    lambda: a,
-                    mu_j: b,
-                    sigma_j: c,
-                },
-                CcbJumpModel::Merton {
-                    lambda: d,
-                    mu_j: e,
-                    sigma_j: f,
-                },
-                DeliveryFitParameter::Market(p),
-            ) => match p {
-                JumpRiskParameter::JumpIntensity => {
-                    *l = a;
-                    *h = d;
-                }
-                JumpRiskParameter::MertonMean => {
-                    *m = b;
-                    *n = e;
-                }
-                JumpRiskParameter::MertonStdDev => {
-                    *s = c;
-                    *t = f;
-                }
-                _ => {}
-            },
-            (
-                CcbJumpModel::Kou {
-                    lambda: l,
-                    p_up: p,
-                    eta_up: u,
-                    eta_down: d,
-                },
-                CcbJumpModel::Kou {
-                    lambda: h,
-                    p_up: q,
-                    eta_up: v,
-                    eta_down: e,
-                },
-                CcbJumpModel::Kou {
-                    lambda: a,
-                    p_up: b,
-                    eta_up: c,
-                    eta_down: f,
-                },
-                CcbJumpModel::Kou {
-                    lambda: g,
-                    p_up: i,
-                    eta_up: j,
-                    eta_down: k,
-                },
-                DeliveryFitParameter::Market(r),
-            ) => match r {
-                JumpRiskParameter::JumpIntensity => {
-                    *l = a;
-                    *h = g;
-                }
-                JumpRiskParameter::KouUpProbability => {
-                    *p = b;
-                    *q = i;
-                }
-                JumpRiskParameter::KouUpDecay => {
-                    *u = c;
-                    *v = j;
-                }
-                JumpRiskParameter::KouDownDecay => {
-                    *d = f;
-                    *e = k;
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-    PreparedJumpGeometry::new(low, high, sigma, &cfg.pide)
+        _ => CbPricingError::Solver("delivery OAS inversion failed".into()),
+    })
 }
 
 pub(super) fn delivery_native_quote(
@@ -642,43 +574,11 @@ pub(super) fn delivery_native_quote(
         return Ok((price, 1.0));
     };
     if quote.convention != QuoteConvention::Oas {
-        let q = model_quote_value(row.contract, price, quote.convention);
-        let slope = if quote.convention == QuoteConvention::Yield {
-            let gross = 1.0 + q;
-            let duration = ordered_sum(
-                row.contract
-                    .event_book
-                    .events
-                    .iter()
-                    .filter(|e| {
-                        e.date > row.contract.valuation_date
-                            && matches!(
-                                e.kind,
-                                crate::events::EventKind::Coupon
-                                    | crate::events::EventKind::Redemption
-                            )
-                    })
-                    .map(|e| {
-                        let t = (e.date - row.contract.valuation_date) as f64 / 365.0;
-                        t * e.cash_amount * (-t * gross.ln()).exp()
-                    }),
-            );
-            -gross / duration
-        } else {
-            100.0 / row.contract.spec.spec.face_per_unit
-        };
-        if !q.is_finite() || !slope.is_finite() {
-            return Err(delivery_fit_error("undefined delivery native quote"));
-        }
-        return Ok((q, slope));
+        return contractual_quote(row.contract, price, quote.convention);
     }
     let reference = row
         .oas_reference
         .ok_or_else(|| delivery_fit_error("OAS quote needs immutable delivery reference"))?;
-    let (mut lo, mut hi) = reference.bracket;
-    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
-        return Err(delivery_fit_error("invalid delivery OAS bracket"));
-    }
     let model = reference.jumps.unwrap_or_else(zero_jump);
     let sigma = reference
         .market
@@ -686,7 +586,7 @@ pub(super) fn delivery_native_quote(
         .ok_or_else(|| delivery_fit_error("missing reference volatility"))?
         .flat_volatility;
     let geometry = PreparedJumpGeometry::new(model, model, sigma, &cfg.pide)?;
-    let mut value_at = |z| {
+    let mut value_at = |z, risk: &[DeliveryDirection]| {
         let r = prepared_delivery_value(
             row.contract,
             reference.market,
@@ -695,7 +595,7 @@ pub(super) fn delivery_native_quote(
             row.delivery,
             row.clauses,
             None,
-            &[],
+            risk,
             DeliverySpreads {
                 liquidity_oas: reference.spreads.liquidity_oas + z,
                 ..reference.spreads
@@ -704,52 +604,18 @@ pub(super) fn delivery_native_quote(
         )?;
         work[0] += r.rollbacks;
         work[1] += r.steps;
-        Ok::<_, CbPricingError>(r.price - price)
+        Ok::<_, CbPricingError>(r)
     };
-    let mut left = value_at(lo)?;
-    let right = value_at(hi)?;
-    if left * right > 0.0 {
-        return Err(delivery_fit_error("delivery OAS root is not bracketed"));
+    let root = delivery_oas_root(reference.bracket, |z| Ok(value_at(z, &[])?.price - price))?;
+    let result = value_at(root, &[DeliveryDirection::LiquidityOas])?;
+    let slope = result.jacobian[0];
+    if !slope.is_finite() || slope.abs() < 1e-12 {
+        return Err(delivery_fit_error("singular delivery OAS reference slope"));
     }
-    for _ in 0..80 {
-        let mid = (lo + hi) * 0.5;
-        let f = value_at(mid)?;
-        if f.abs() <= 1e-11 * (1.0 + price.abs()) || hi - lo <= 1e-13 {
-            let r = prepared_delivery_value(
-                row.contract,
-                reference.market,
-                reference.jumps,
-                &cfg.pide,
-                row.delivery,
-                row.clauses,
-                None,
-                &[DeliveryDirection::LiquidityOas],
-                DeliverySpreads {
-                    liquidity_oas: reference.spreads.liquidity_oas + mid,
-                    ..reference.spreads
-                },
-                &geometry,
-            )?;
-            work[0] += r.rollbacks;
-            work[1] += r.steps;
-            let slope = r.jacobian.first().copied().unwrap_or(f64::NAN);
-            if !slope.is_finite() || slope.abs() < 1e-12 {
-                return Err(delivery_fit_error("singular delivery OAS reference slope"));
-            }
-            return Ok((mid, 1.0 / slope));
-        }
-        if f.signum() == left.signum() {
-            lo = mid;
-            left = f;
-        } else {
-            hi = mid;
-        }
-    }
-    Err(CbPricingError::Solver(
-        "delivery OAS reference exhausted bracket iterations".into(),
-    ))
+    Ok((root, 1.0 / slope))
 }
 
+#[derive(Default)]
 pub(super) struct DeliveryEvaluation {
     pub(super) quotes: Vec<f64>,
     pub(super) residuals: Vec<f64>,
@@ -761,6 +627,124 @@ pub(super) struct DeliveryEvaluation {
     pub(super) status: Vec<DeliveryDerivativeStatus>,
     pub(super) objective: f64,
 }
+pub(super) struct PanelValue {
+    pub price: f64,
+    pub cash: f64,
+    pub status: DeliveryDerivativeStatus,
+    pub derivatives: Vec<(f64, f64)>,
+    pub work: usize,
+}
+
+impl PanelValue {
+    // The limit applies to a single tangent pass, not the number of curve
+    // pillars a fitted coordinate can load. Charge the whole row together.
+    pub(super) fn evaluate<P>(
+        parameters: &[P],
+        limit: usize,
+        mut run: impl FnMut(&[P]) -> Result<Self, CbPricingError>,
+    ) -> Result<Self, CbPricingError> {
+        let mut chunks = parameters.chunks(32);
+        let mut result = run(chunks.next().unwrap_or_default())?;
+        for chunk in chunks {
+            let other = run(chunk)?;
+            if (other.price - result.price).abs() > 1e-11 * (1.0 + result.price.abs())
+                || (other.cash - result.cash).abs() > 1e-11 * (1.0 + result.cash.abs())
+            {
+                return Err(delivery_fit_error("delivery tangent batch changed primal"));
+            }
+            result.work = result
+                .work
+                .checked_add(other.work)
+                .filter(|&n| n <= limit)
+                .ok_or_else(|| {
+                    CbPricingError::ResourceLimit(
+                        "delivery tangent batches exceed transport budget".into(),
+                    )
+                })?;
+            result.status = merge_delivery_status(result.status, other.status);
+            result.derivatives.extend(other.derivatives);
+        }
+        if result.derivatives.len() != parameters.len() {
+            return Err(delivery_fit_error("delivery tangent batch shape"));
+        }
+        Ok(result)
+    }
+}
+
+impl DeliveryEvaluation {
+    pub(super) fn record(
+        &mut self,
+        quote: f64,
+        value: &PanelValue,
+        n: usize,
+        terms: impl Iterator<Item = (usize, f64, f64)> + Clone,
+    ) {
+        self.quotes.push(quote);
+        self.cash.push(value.cash);
+        self.status.push(value.status);
+        let mut jac = Vec::with_capacity(n);
+        let mut cash = Vec::with_capacity(n);
+        for j in 0..n {
+            jac.push(ordered_sum(
+                terms
+                    .clone()
+                    .filter_map(|(k, dp, _)| (k == j).then_some(dp)),
+            ));
+            cash.push(ordered_sum(
+                terms
+                    .clone()
+                    .filter_map(|(k, _, dc)| (k == j).then_some(dc)),
+            ));
+        }
+        self.jac.push(jac);
+        self.cash_jac.push(cash);
+    }
+
+    pub(super) fn finish(
+        mut self,
+        quotes: impl Iterator<Item = DeliveryFitQuote>,
+        cfg: &CbDeliveryCalibrationConfig,
+        x: &[f64],
+    ) -> Self {
+        let delta = cfg.huber_delta.unwrap_or(f64::INFINITY);
+        let mut losses = Vec::with_capacity(self.quotes.len() + x.len());
+        for (i, q) in quotes.enumerate() {
+            let (target, weight, scale) = q.data();
+            let residual = standardized_difference(self.quotes[i], target, scale);
+            self.residuals.push(residual);
+            self.robust.push(if residual.abs() > delta {
+                delta / residual.abs()
+            } else {
+                1.0
+            });
+            if weight > 0.0 {
+                losses.push(weighted_huber_loss(residual, delta, weight, 1.0));
+            }
+            self.data.push(
+                self.jac[i]
+                    .iter()
+                    .zip(&cfg.scales)
+                    .map(|(j, d)| {
+                        super::bond_halt_queue_panel::panel_jacobian(weight.sqrt(), *j, *d, scale)
+                    })
+                    .collect(),
+            );
+        }
+        for (j, &v) in x.iter().enumerate() {
+            if cfg.prior_precision[j] > 0.0 {
+                losses.push(prior_loss(
+                    v,
+                    cfg.prior_center[j],
+                    cfg.prior_precision[j],
+                    cfg.scales[j],
+                ));
+            }
+        }
+        self.objective = ordered_sum(losses.into_iter());
+        self
+    }
+}
+
 fn delivery_evaluate(
     rows: &[CbDeliveryPanelRow<'_>],
     cfg: &CbDeliveryCalibrationConfig,
@@ -768,139 +752,100 @@ fn delivery_evaluate(
     x: &[f64],
     work: &mut [usize; 2],
 ) -> Result<DeliveryEvaluation, CbPricingError> {
-    let n = x.len();
-    let mut e = DeliveryEvaluation {
-        quotes: vec![],
-        residuals: vec![],
-        cash: vec![],
-        jac: vec![],
-        cash_jac: vec![],
-        data: vec![],
-        robust: vec![],
-        status: vec![],
-        objective: 0.0,
-    };
-    let mut losses = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
+    let mut e = DeliveryEvaluation::default();
+    for (row, grid) in rows.iter().zip(geometry) {
         let (m, law, policy, spreads) = delivery_trial(row, x)?;
-        let mut parameters = Vec::new();
-        for l in row.loadings {
-            let p = l.parameter.direction();
-            if !parameters.contains(&p) {
-                parameters.push(p);
-            }
-        }
+        let groups = row.loadings.chunk_by(|a, b| a.parameter == b.parameter);
+        let parameters: Vec<_> = groups.clone().map(|g| g[0].parameter.direction()).collect();
         let claim = match row.claim {
             DeliveryPanelClaim::LiveConvertible => None,
             DeliveryPanelClaim::FrozenDelivery(c) => Some(c),
         };
-        let r = prepared_delivery_value(
-            row.contract,
-            &m,
-            Some(law),
-            &cfg.pide,
-            &policy,
-            row.clauses,
-            claim,
-            &parameters,
-            spreads,
-            &geometry[i],
-        )?;
-        work[0] += r.rollbacks;
-        work[1] += r.steps;
-        let (quote, slope) = delivery_native_quote(row, cfg, r.price, work)?;
-        let (target, weight, scale) = row.quote.data();
-        let residual = (quote - target) / scale;
-        let mut jac = vec![0.0; n];
-        let mut cash_jac = jac.clone();
-        for l in row.loadings {
-            let k = parameters
+        let value = PanelValue::evaluate(&parameters, cfg.pide.max_jump_work, |risk| {
+            let r = prepared_delivery_value(
+                row.contract,
+                &m,
+                Some(law),
+                &cfg.pide,
+                &policy,
+                row.clauses,
+                claim,
+                risk,
+                spreads,
+                grid,
+            )?;
+            work[0] += r.rollbacks;
+            work[1] += r.steps;
+            Ok(PanelValue {
+                price: r.price,
+                cash: r.cash,
+                status: r.status,
+                derivatives: r.jacobian.into_iter().zip(r.cash_jacobian).collect(),
+                work: r.transport_work,
+            })
+        })?;
+        let (quote, slope) = delivery_native_quote(row, cfg, value.price, work)?;
+        let terms = groups.zip(&value.derivatives).flat_map(|(group, &(p, c))| {
+            group
                 .iter()
-                .position(|p| *p == l.parameter.direction())
-                .unwrap();
-            jac[l.column] += slope * r.jacobian[k] * l.coefficient;
-            cash_jac[l.column] += r.cash_jacobian[k] * l.coefficient;
-        }
-        let delta = cfg.huber_delta.unwrap_or(f64::INFINITY);
-        let robust = if residual.abs() > delta {
-            delta / residual.abs()
-        } else {
-            1.0
-        };
-        losses.push(weight * huber_loss(residual, delta));
-        e.data.push(
-            jac.iter()
-                .zip(&cfg.scales)
-                .map(|(j, a)| weight.sqrt() * j * a / scale)
-                .collect(),
-        );
-        e.quotes.push(quote);
-        e.residuals.push(residual);
-        e.cash.push(r.cash);
-        e.jac.push(jac);
-        e.cash_jac.push(cash_jac);
-        e.robust.push(robust);
-        e.status.push(r.status);
+                .map(move |l| (l.column, slope * p * l.coefficient, c * l.coefficient))
+        });
+        e.record(quote, &value, x.len(), terms);
     }
-    losses.extend((0..n).map(|j| {
-        prior_loss(
-            x[j],
-            cfg.prior_center[j],
-            cfg.prior_precision[j],
-            cfg.scales[j],
-        )
-    }));
-    e.objective = ordered_sum(losses.into_iter());
-    if !e.objective.is_finite() || e.data.iter().flatten().any(|x| !x.is_finite()) {
-        return Err(CbPricingError::NonFiniteResult);
-    }
-    Ok(e)
+    Ok(e.finish(rows.iter().map(|r| r.quote), cfg, x))
 }
 
 pub fn calibrate_cb_delivery_clause_panel_joint(
     rows: &[CbDeliveryPanelRow<'_>],
     cfg: &CbDeliveryCalibrationConfig,
 ) -> Result<CbDeliveryCalibrationReport, CbPricingError> {
-    let n = cfg.initial_shifts.len();
-    validate_delivery_fit_config(&rows.iter().map(|r| r.quote).collect::<Vec<_>>(), cfg)?;
+    let quotes: Vec<_> = rows.iter().map(|r| r.quote).collect();
+    validate_delivery_fit_config(&quotes, cfg)?;
+    let mut loadings = Vec::with_capacity(rows.len());
     for row in rows {
-        let (target, weight, scale) = row.quote.data();
-        if !target.is_finite()
-            || !weight.is_finite()
-            || weight < 0.0
-            || !scale.is_finite()
-            || scale <= 0.0
-            || row
-                .loadings
-                .iter()
-                .any(|l| l.column >= n || !l.coefficient.is_finite())
-            || matches!(
-                (row.claim, row.quote),
-                (
-                    DeliveryPanelClaim::FrozenDelivery(_),
-                    DeliveryFitQuote::Bond { .. }
-                )
+        if matches!(
+            (row.claim, row.quote),
+            (
+                DeliveryPanelClaim::FrozenDelivery(_),
+                DeliveryFitQuote::Bond { .. }
             )
-        {
+        ) {
             return Err(delivery_fit_error(
-                "invalid delivery row, loading or quote units",
+                "frozen claims require position cash quotes",
             ));
         }
-        if let DeliveryFitQuote::Bond { quote, .. } = row.quote {
-            validate_joint_quote(&quote, &CbCalibrationObjective::default())?;
-        }
+        let grouped = super::bond_halt_queue_panel::grouped_loadings(
+            row.loadings
+                .iter()
+                .map(|l| (l.column, l.parameter, l.coefficient)),
+            cfg.bounds.len(),
+        )
+        .map_err(|e| delivery_fit_error(&e.to_string()))?;
+        loadings.push(
+            grouped
+                .into_iter()
+                .map(
+                    |(column, parameter, coefficient)| DeliveryParameterLoading {
+                        column,
+                        parameter,
+                        coefficient,
+                    },
+                )
+                .collect::<Vec<_>>(),
+        );
     }
-    if !rows.iter().any(|r| r.quote.data().1 > 0.0) {
-        return Err(delivery_fit_error("empty delivery data information"));
-    }
+    let rows = rows
+        .iter()
+        .zip(&loadings)
+        .map(|(r, l)| CbDeliveryPanelRow { loadings: l, ..*r })
+        .collect::<Vec<_>>();
     let geometry = rows
         .iter()
-        .map(|r| delivery_geometry(r, cfg))
+        .map(|r| delivery_geometry(r, cfg).map(|(_, g)| g))
         .collect::<Result<Vec<_>, _>>()?;
-    let quotes: Vec<_> = rows.iter().map(|r| r.quote).collect();
     bounded_delivery_fit(&quotes, cfg, |x, refine, work| {
         if !refine {
-            return delivery_evaluate(rows, cfg, &geometry, x, work);
+            return delivery_evaluate(&rows, cfg, &geometry, x, work);
         }
         let mut fine = cfg.clone();
         fine.validate_refinement = false;
@@ -919,9 +864,9 @@ pub fn calibrate_cb_delivery_clause_panel_joint(
             .ok_or_else(|| delivery_fit_error("refinement overflow"))?;
         let fine_geometry = rows
             .iter()
-            .map(|r| delivery_geometry(r, &fine))
+            .map(|r| delivery_geometry(r, &fine).map(|(_, g)| g))
             .collect::<Result<Vec<_>, _>>()?;
-        delivery_evaluate(rows, &fine, &fine_geometry, x, work)
+        delivery_evaluate(&rows, &fine, &fine_geometry, x, work)
     })
 }
 
@@ -1083,13 +1028,19 @@ pub(super) fn bounded_delivery_fit_charted(
                 "unidentified delivery panel: independent quotes or nullspace prior precision required",
             ));
         }
+        let prior_distance = |j: usize| {
+            if cfg.prior_precision[j] > 0.0 {
+                physical[j] - cfg.prior_center[j]
+            } else {
+                0.0
+            }
+        };
         let mut gradient = vec![0.0; n];
         for j in 0..n {
             gradient[j] =
                 ordered_sum((0..quotes.len()).map(|i| {
                     e.data[i][j] * quotes[i].data().1.sqrt() * e.robust[i] * e.residuals[i]
-                })) + cfg.prior_precision[j] * (physical[j] - cfg.prior_center[j]) * derivative[j]
-                    / cfg.scales[j];
+                })) + cfg.prior_precision[j] * prior_distance(j) * derivative[j] / cfg.scales[j];
         }
         if gradient.iter().any(|v| !v.is_finite()) {
             return Err(CbPricingError::NonFiniteResult);
@@ -1129,10 +1080,7 @@ pub(super) fn bounded_delivery_fit_charted(
                 let mut row = vec![0.0; moving.len()];
                 row[k] = cfg.prior_precision[j].sqrt() * derivative[j];
                 a.push(row);
-                rhs.push(
-                    -cfg.prior_precision[j].sqrt() * (physical[j] - cfg.prior_center[j])
-                        / cfg.scales[j],
-                );
+                rhs.push(-cfg.prior_precision[j].sqrt() * prior_distance(j) / cfg.scales[j]);
                 let mut row = vec![0.0; moving.len()];
                 row[k] = damping.sqrt();
                 a.push(row);
@@ -1456,7 +1404,8 @@ fn solve_cb_delivery_oas_and_implied_borrow_with_jacobian(
     };
     for j in 0..2 {
         if let Some(x) = config.fixed[j] {
-            if !x.is_finite() || x < config.bounds[j].0 || x > config.bounds[j].1 {
+            let (lo, hi) = config.bounds[j];
+            if !x.is_finite() || !lo.is_finite() || !hi.is_finite() || x < lo || x > hi {
                 return Err(delivery_fit_error("fixed spread outside bounds"));
             }
             cfg.bounds[j] = (x, x);
@@ -1474,46 +1423,18 @@ fn solve_cb_delivery_oas_and_implied_borrow_with_jacobian(
         .branch_status
         .iter()
         .all(|s| *s == DeliveryDerivativeStatus::SmoothBranch);
-    let quote_sensitivities = if exact
+    let quote_sensitivities = if fit.converged
+        && exact
         && interior
         && smooth
         && fit.identifiable
+        && fit.condition_number <= 1.0e12
         && rows.len() == free.len()
         && !free.is_empty()
     {
-        let matrix: Vec<Vec<_>> = fit
-            .quote_jacobian
-            .iter()
-            .map(|r| free.iter().map(|&j| r[j]).collect())
-            .collect();
-        let svd = DataSvd::new(&matrix);
-        let singular = svd.singular_values();
-        let sigma_max = singular.first().copied().unwrap_or(0.0);
-        let sigma_min = singular.last().copied().unwrap_or(0.0);
-        let condition = if sigma_min > 0.0 {
-            sigma_max / sigma_min
-        } else {
-            f64::INFINITY
-        };
-        (svd.rank(config.rank_tolerance) == free.len()
-            && sigma_min.is_finite()
-            && sigma_max.is_finite()
-            && condition.is_finite()
-            && condition <= 1.0e12)
-            .then(|| {
-                (0..rows.len())
-                    .map(|i| {
-                        let mut rhs = vec![0.0; rows.len()];
-                        rhs[i] = 1.0;
-                        let x = svd.solve(&rhs, config.rank_tolerance);
-                        let mut result = [0.0; 2];
-                        for (k, &j) in free.iter().enumerate() {
-                            result[j] = x[k];
-                        }
-                        result
-                    })
-                    .collect::<Vec<_>>()
-            })
+        let quotes: Vec<_> = rows.iter().map(|row| row.quote).collect();
+        scaled_quote_inverse(&fit, &quotes, &cfg.scales, &free, cfg.rank_tolerance)
+            .map(|inverse| inverse.into_iter().map(|v| [v[0], v[1]]).collect())
     } else {
         None
     };

@@ -1,8 +1,39 @@
 //! CSA thresholds, minimum transfer amounts, multi-currency CTD collateral,
 //! margin period of risk (MPoR), break clauses, and collateral valuation adjustments.
 
+use super::{annuity, default_probability, diffusion, exposure_multiplier, probability_positive};
 use ql_ad::Real;
-use ql_math::norm_cdf;
+use std::f64::consts::TAU;
+
+// An optional opening mark has a zero-length interval.
+pub(super) fn exposure_intervals<'a, T: Real>(
+    times: &'a [T],
+    profile: &'a [T],
+) -> impl Iterator<Item = (T, T, T)> + 'a {
+    assert_eq!(times.len(), profile.len(), "unpaired exposure profile");
+    assert!(
+        times.iter().all(|t| t.all_lanes_finite() && t.val() >= 0.)
+            && times.windows(2).all(|pair| pair[0].val() < pair[1].val()),
+        "exposure grid must be nonnegative and strictly increasing"
+    );
+    std::iter::once(T::zero())
+        .chain(times.iter().copied())
+        .zip(times)
+        .zip(profile)
+        .map(|((start, &end), &value)| (start, end, value))
+}
+
+// Expected maximum, pure time value and gain over the first currency.
+// Price the out-of-the-money side to retain a small switch option.
+fn ctd_spread<T: Real>(first: T, second: T, sigma: T, t: T) -> (T, T, T) {
+    let (best, other) = if first.val() >= second.val() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let premium = ql_vol::bachelier_price(other, best, sigma, t, T::one(), true);
+    (best + premium, premium, (best - first) + premium)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GregoryCsaThresholdMtaCtdColvaSpec<T: Real = f64> {
@@ -32,46 +63,47 @@ pub struct GregoryCsaThresholdMtaCtdColvaReport<T: Real = f64> {
     pub ctd_collateral_switch_option_value: T,
 }
 
+/// Receive-side exposure proxy with threshold max(H + MTA/2 − IA, 0).
+/// Each mark applies to the interval ending on its date. An optional opening
+/// mark has no carry. The profile and strictly increasing grid must align.
 #[inline]
 pub fn evaluate_gregory_csa_threshold_mta_and_ctd_colva<T: Real>(
     s: &GregoryCsaThresholdMtaCtdColvaSpec<T>,
 ) -> GregoryCsaThresholdMtaCtdColvaReport<T> {
+    let intervals = exposure_intervals(&s.time_grid, &s.expected_mtm_profile);
     let threshold = (s.csa_threshold + s.minimum_transfer_amount / T::from_f64(2.0)
         - s.independent_amount)
         .max_val(T::zero());
-    let sigma = (s.exposure_vol * s.mpor_years.sqrt()).max_val(T::from_f64(1e-10));
+    let sigma = diffusion(s.exposure_vol, s.mpor_years);
+    let epe = |mu: T| crate::bachelier_pos_mean(mu, sigma);
     let mut ucva = T::zero();
     let mut ccva = T::zero();
     let mut single = T::zero();
     let mut ctd = T::zero();
-    let ctd_spread = s.ccy1_collateral_spread - s.ccy2_collateral_spread;
-    for i in 0..s.time_grid.len().min(s.expected_mtm_profile.len()) {
-        let t = s.time_grid[i];
-        let mu = s.expected_mtm_profile[i];
-        let epe0 = crate::bachelier_pos_mean(mu, sigma);
-        let epet = crate::bachelier_pos_mean(mu - threshold, sigma);
+    let mut option = T::zero();
+    for (previous, t, mu) in intervals {
+        let dt = t - previous;
+        if dt.val() == 0. {
+            continue;
+        }
         let disc = (-s.risk_free_rate * t).exp();
-        let dp = s.hazard_rate * (-s.hazard_rate * t).exp() * disc * s.lgd;
-        ucva += dp * epe0;
-        ccva += dp * epet;
-        let ds = s.collateral_spread_vol * t.sqrt();
-        let ds_safe = ds.max_val(T::from_f64(1e-10));
-        let zeta = ctd_spread / ds_safe;
-        let zeta_cdf = zeta.norm_cdf();
-        let max_spread = s.ccy1_collateral_spread * zeta_cdf
-            + s.ccy2_collateral_spread * (T::one() - zeta_cdf)
-            + ds * zeta.norm_pdf();
-        let dt = if i == 0 {
-            t.max_val(T::from_f64(1e-8))
-        } else {
-            (t - s.time_grid[i - 1]).max_val(T::from_f64(1e-8))
-        };
+        let survival = (-s.hazard_rate * previous).exp();
+        let dp = crate::metrics::default_mass(survival, s.hazard_rate * dt) * disc * s.lgd;
+        ucva += dp * epe(mu);
+        // The last margin call leaves at most the threshold before the MPoR move.
+        ccva += dp * epe(mu.min_val(threshold));
+        let (max_spread, _, pickup) = ctd_spread(
+            s.ccy1_collateral_spread,
+            s.ccy2_collateral_spread,
+            s.collateral_spread_vol,
+            t,
+        );
         let col_bal = (mu - threshold).max_val(T::zero());
         let disc_dt_bal = disc * dt * col_bal;
         single += disc_dt_bal * s.ccy1_collateral_spread;
         ctd += disc_dt_bal * max_spread;
+        option += disc_dt_bal * pickup;
     }
-    let option = (ctd - single).max_val(T::zero());
     GregoryCsaThresholdMtaCtdColvaReport {
         effective_csa_threshold: threshold,
         uncollateralized_cva: ucva,
@@ -112,73 +144,50 @@ pub struct GregoryPykhtinCsaThresholdMtaCvaReport<T: Real = f64> {
     pub csa_cva_reduction_ratio: T,
 }
 
+// Pykhtin, slides 19–22. Close out immediately in the unsecured band
+// and use an independent normal MPoR move outside it. Both tails add
+// the same time value by put-call parity.
+fn threshold_epe<T: Real>(mean: T, width: T, h: T, lag_width: T) -> T {
+    let capped = super::capped_epe(mean, width, h);
+    let margined = probability_positive(mean - h, width) + probability_positive(-mean - h, width);
+    capped + margined * crate::bachelier_pos_mean(-h, lag_width)
+}
+
+/// Gaussian marks at 25%, 55% and 85% of the horizon, weighted 30/40/30.
+/// Both margin thresholds use max(H + MTA/2 − IA, 0). The default loss
+/// uses the midpoint discount factor and the full-horizon probability.
+/// See [Pykhtin, slides 19–22](https://www.bayes.citystgeorges.ac.uk/__data/assets/pdf_file/0004/719383/Bayes-Workshop-2023Pykhtin.pdf#page=19).
 #[inline]
 pub fn evaluate_gregory_pykhtin_csa_threshold_mta_cva<T: Real>(
     spec: &GregoryPykhtinCsaThresholdMtaCvaSpec<T>,
 ) -> GregoryPykhtinCsaThresholdMtaCvaReport<T> {
     let sig_v = spec
         .uncollateralized_exposure_vol_sigma_v
-        .max_val(T::from_f64(1e-4));
+        .max_val(T::zero());
     let v0 = spec.current_mtm_value_v0;
-    let t = spec.horizon_years_t.max_val(T::from_f64(0.25));
-    let dt_mpor = spec.margin_period_of_risk_days.max_val(T::one()) / T::from_f64(252.0);
-    let s_mpor = sig_v * dt_mpor.sqrt();
-
-    // Smooth effective threshold H_eff = softplus(H + 0.5 * MTA - IA)
-    let raw_h = spec.csa_threshold_h + T::from_f64(0.5) * spec.minimum_transfer_amount_mta
-        - spec.independent_amount_ia;
-    // Use a capital-scale smoothing width so the leverage constraint remains
-    // differentiable even when the RWA leg is materially dominant.
-    let eps = T::from_f64(1.0);
-    let h_eff = T::from_f64(0.5) * (raw_h + (raw_h * raw_h + eps * eps).sqrt());
-    let raw_h_no_mta = spec.csa_threshold_h - spec.independent_amount_ia;
-    let h_no_mta =
-        T::from_f64(0.5) * (raw_h_no_mta + (raw_h_no_mta * raw_h_no_mta + eps * eps).sqrt());
-
-    let time_fracs = [0.25, 0.55, 0.85];
-    let weights = [0.30, 0.40, 0.30];
-    let inv_sqrt_2pi = T::from_f64(0.398_942_280_401_432_7);
-    let mpor_pdf_scale = s_mpor * inv_sqrt_2pi;
-
+    let t = spec.horizon_years_t.max_val(T::zero());
+    let dt = spec.margin_period_of_risk_days.max_val(T::zero()) / 252.;
+    let s_mpor = diffusion(sig_v, dt);
+    let h = spec.csa_threshold_h - spec.independent_amount_ia;
+    let h_eff = (h + spec.minimum_transfer_amount_mta * 0.5).max_val(T::zero());
+    let h_no_mta = h.max_val(T::zero());
     let mut epe_uncoll = T::zero();
     let mut epe_coll = T::zero();
     let mut epe_no_mta = T::zero();
-    let mut epe_mpor_only = T::zero();
-
-    for (&tf, &wf) in time_fracs.iter().zip(weights.iter()) {
-        let tk = t * T::from_f64(tf);
-        let wk = T::from_f64(wf);
-        let sk = sig_v * tk.sqrt();
-        let sk_pos = sk.max_val(T::from_f64(1e-6));
-
-        let ee_u = crate::bachelier_pos_mean(v0, sk_pos);
-        let p_above_h = norm_cdf((v0 - h_eff) / sk);
-        let p_above_h0 = norm_cdf((v0 - h_no_mta) / sk);
-        let p_above_0 = norm_cdf(v0 / sk);
-
-        let ee_c =
-            ee_u - crate::bachelier_pos_mean(v0 - h_eff, sk_pos) + p_above_h * mpor_pdf_scale;
-        let ee_c0 =
-            ee_u - crate::bachelier_pos_mean(v0 - h_no_mta, sk_pos) + p_above_h0 * mpor_pdf_scale;
-        let ee_mpor = p_above_0 * mpor_pdf_scale;
-
-        epe_uncoll += wk * ee_u;
-        epe_coll += wk * ee_c;
-        epe_no_mta += wk * ee_c0;
-        epe_mpor_only += wk * ee_mpor;
+    for (time, weight) in [(0.25, 0.30), (0.55, 0.40), (0.85, 0.30)] {
+        let sk = diffusion(sig_v, t * time);
+        epe_uncoll += crate::bachelier_pos_mean(v0, sk) * weight;
+        epe_coll += threshold_epe(v0, sk, h_eff, s_mpor) * weight;
+        epe_no_mta += threshold_epe(v0, sk, h_no_mta, s_mpor) * weight;
     }
-
+    let epe_mpor_only = s_mpor / TAU.sqrt();
     let mta_addon = (epe_coll - epe_no_mta).max_val(T::zero());
-    let lgd = (T::one() - spec.recovery_rate_r).max_val(T::from_f64(0.05));
-    let lam = spec
-        .counterparty_hazard_rate_lambda
-        .max_val(T::from_f64(1e-4));
-    let pd = T::one() - (-lam * t).exp();
-    let df = (-spec.ois_discount_rate_r * t * T::from_f64(0.5)).exp();
-
-    let cva_uncoll = lgd * pd * df * epe_uncoll;
-    let cva_coll = lgd * pd * df * epe_coll;
-    let red_ratio = (cva_uncoll - cva_coll) / cva_uncoll.max_val(T::from_f64(1e-6));
+    let lgd = (T::one() - spec.recovery_rate_r).max_val(T::zero());
+    let pd = default_probability(spec.counterparty_hazard_rate_lambda.max_val(T::zero()), t);
+    let loss = lgd * pd * (-spec.ois_discount_rate_r * t * 0.5).exp();
+    let cva_uncoll = loss * epe_uncoll;
+    let cva_coll = loss * epe_coll;
+    let red_ratio = T::one() - exposure_multiplier(epe_uncoll, epe_coll);
 
     GregoryPykhtinCsaThresholdMtaCvaReport {
         uncollateralized_epe: epe_uncoll,
@@ -222,55 +231,51 @@ pub struct GregoryBreakClauseExtinguishableCvaReport<T: Real = f64> {
 pub fn evaluate_gregory_break_clause_extinguishable_cva<T: Real>(
     spec: &GregoryBreakClauseExtinguishableCvaSpec<T>,
 ) -> GregoryBreakClauseExtinguishableCvaReport<T> {
-    let e0 = spec.unmitigated_swap_epe_profile[0].max_val(T::from_f64(1e-4));
-    let e1 = spec.unmitigated_swap_epe_profile[1].max_val(T::from_f64(1e-4));
-    let e2 = spec.unmitigated_swap_epe_profile[2].max_val(T::from_f64(1e-4));
-    let tb = spec.break_clause_date_years_tb.max_val(T::from_f64(0.25));
-    let t_mat = spec.final_maturity_years_t.max_val(tb + T::from_f64(0.5));
-    let lam = spec
-        .counterparty_hazard_rate_lambda
-        .max_val(T::from_f64(1e-4));
+    let [e0, e1, e2] = spec
+        .unmitigated_swap_epe_profile
+        .map(|v| v.max_val(T::zero()));
+    let t_mat = spec.final_maturity_years_t.max_val(T::zero());
+    let tb = spec
+        .break_clause_date_years_tb
+        .max_val(T::zero())
+        .min_val(t_mat);
+    let lam = spec.counterparty_hazard_rate_lambda.max_val(T::zero());
     let p_exec = spec
         .break_execution_probability_p_exec
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.99));
+        .max_val(T::zero())
+        .min_val(T::one());
     let slip = spec
         .break_settlement_slippage_fraction
         .max_val(T::zero())
-        .min_val(T::from_f64(0.50));
-    let lgd = (T::one() - spec.recovery_rate_r).max_val(T::from_f64(0.05));
-    let r = spec.ois_discount_rate_r.max_val(T::from_f64(1e-4));
-
-    let t1 = T::from_f64(0.5) * tb;
-    let t2 = tb;
-    let t3 = T::from_f64(0.5) * (tb + t_mat);
-
-    let s0 = T::one();
-    let s1 = (-lam * t1).exp();
-    let s2 = (-lam * t2).exp();
+        .min_val(T::from_f64(0.5));
+    let lgd = (T::one() - spec.recovery_rate_r).max_val(T::zero());
+    let r = spec.ois_discount_rate_r;
+    let half = tb * 0.5;
+    let s2 = (-lam * tb).exp();
     let s3 = (-lam * t_mat).exp();
+    let d1 = (-r * half).exp() * default_probability(lam, half);
+    let d2 = (-r * tb).exp() * (-lam * half).exp() * default_probability(lam, half);
+    let d3 = (-r * (half + t_mat * 0.5)).exp() * s2 * default_probability(lam, t_mat - tb);
+    let cva_pre_break = lgd * (e0 * d1 + e1 * d2);
+    let post = lgd * e2 * d3;
+    let cva_unmit = cva_pre_break + post;
 
-    let d1 = (-r * t1).exp() * (s0 - s1);
-    let d2 = (-r * t2).exp() * (s1 - s2);
-    let d3 = (-r * t3).exp() * (s2 - s3);
-
-    let cva_p1 = lgd * e0 * d1;
-    let cva_p2 = lgd * e1 * d2;
-    let cva_p3 = lgd * e2 * d3;
-
-    let cva_unmit = cva_p1 + cva_p2 + cva_p3;
-    let cva_pre_break = cva_p1 + cva_p2;
-
-    // Post-break exposure survives with probability (1 - p_exec) plus close-out settlement slippage scaled by EPE(tb)/EPE_post:
-    let closeout_ratio = (T::from_f64(2.0) * e1) / (e1 + e2);
-    let post_weight =
-        ((T::one() - p_exec) + p_exec * slip * closeout_ratio).min_val(T::from_f64(0.99));
-    let cva_post_leakage = cva_p3 * post_weight;
+    // Scale settlement slippage by the break exposure relative to the
+    // average of the two marks on either side of the break.
+    let avg = e1 * 0.5 + e2 * 0.5;
+    let leakage = if avg.val() == 0. {
+        T::zero()
+    } else {
+        slip * e1 / avg
+    };
+    let cva_post_leakage = post * (T::one() - p_exec + p_exec * leakage);
     let cva_mitigated = cva_pre_break + cva_post_leakage;
-
-    let cva_saved = cva_unmit - cva_mitigated;
-    let eff = cva_saved / cva_unmit.max_val(T::from_f64(1e-6));
-    // Exact risky OIS survival/extinguishment discount factor at T:
+    let cva_saved = post * p_exec * (T::one() - leakage);
+    let eff = if cva_unmit.val() == 0. {
+        T::zero()
+    } else {
+        cva_saved / cva_unmit
+    };
     let ext_surv = (-r * t_mat).exp() * (p_exec * s2 + (T::one() - p_exec) * s3);
 
     GregoryBreakClauseExtinguishableCvaReport {
@@ -293,6 +298,7 @@ pub struct PykhtinMporCashflowSpikeEpeSpec<T: Real = f64> {
     pub margin_period_of_risk_years_tau_mpor: T,
     pub csa_threshold_plus_mta: T,
     pub independent_amount_held_ia: T,
+    /// Outgoing payment from the bank before reciprocal margin can settle.
     pub contractual_cashflow_paid_in_mpor: T,
     pub post_payment_lookback_weight_theta: T,
     pub counterparty_hazard_rate_lambda: T,
@@ -317,37 +323,28 @@ pub fn evaluate_pykhtin_brownian_bridge_mpor_cashflow_spike_epe<T: Real>(
 ) -> PykhtinMporCashflowSpikeEpeReport<T> {
     let sig = spec
         .annualized_portfolio_mtm_volatility_sigma
-        .max_val(T::from_f64(0.1));
-    let tau = spec
-        .margin_period_of_risk_years_tau_mpor
-        .max_val(T::from_f64(1.0 / 365.0));
-    let h_mta = spec.csa_threshold_plus_mta;
-    let ia = spec.independent_amount_held_ia;
-    let cf_paid = spec.contractual_cashflow_paid_in_mpor.max_val(T::zero());
+        .max_val(T::zero());
+    let tau = spec.margin_period_of_risk_years_tau_mpor.max_val(T::zero());
     let theta = spec
         .post_payment_lookback_weight_theta
-        .max_val(T::from_f64(0.05))
+        .max_val(T::zero())
         .min_val(T::one());
-    let lam = spec
-        .counterparty_hazard_rate_lambda
-        .max_val(T::from_f64(1e-4));
-    let lgd = (T::one() - spec.counterparty_recovery_rate_r).max_val(T::from_f64(0.05));
-    let r = spec.ois_discount_rate_r;
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
-
-    let sig_mpor = sig * tau.sqrt();
-    let mu_classical = h_mta - ia;
-    let mu_spike = mu_classical + theta * cf_paid;
-
+    let lam = spec.counterparty_hazard_rate_lambda.max_val(T::zero());
+    let lgd = (T::one() - spec.counterparty_recovery_rate_r).max_val(T::zero());
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let sig_mpor = diffusion(sig, tau);
+    let mu_classical = spec.csa_threshold_plus_mta - spec.independent_amount_held_ia;
+    let mu_spike = if tau.val() == 0. {
+        mu_classical
+    } else {
+        mu_classical + theta * spec.contractual_cashflow_paid_in_mpor.max_val(T::zero())
+    };
     let epe_classical = crate::bachelier_pos_mean(mu_classical, sig_mpor);
     let epe_spike = crate::bachelier_pos_mean(mu_spike, sig_mpor);
-    let amp_ratio = epe_spike / epe_classical.max_val(T::from_f64(1e-4));
-
-    let pd = T::one() - (-lam * t).exp();
-    let df_mid = (-r * T::from_f64(0.5) * t).exp();
-    let cva_classical = lgd * pd * df_mid * epe_classical;
-    let cva_total = lgd * pd * df_mid * epe_spike;
-    let cva_spike_addon = cva_total - cva_classical;
+    let amp_ratio = exposure_multiplier(epe_classical, epe_spike);
+    let loss = lgd * default_probability(lam, t) * (-spec.ois_discount_rate_r * 0.5 * t).exp();
+    let cva_total = loss * epe_spike;
+    let cva_spike_addon = loss * (epe_spike - epe_classical);
 
     PykhtinMporCashflowSpikeEpeReport {
         mpor_exposure_volatility_sigma_mpor: sig_mpor,
@@ -410,7 +407,7 @@ pub fn evaluate_kenyon_green_asymmetric_csa_collateral_liquidity_lva<T: Real>(
 
     let r = spec.ois_discount_rate_r;
     let t = spec.maturity_years_t;
-    let annuity = (T::one() - (-r * t).exp()) / r;
+    let annuity = annuity(r, t);
 
     let post_lva = annuity * spec.posted_collateral_liquidity_spread * exp_post;
     let rec_lva = annuity * spec.received_collateral_remuneration_drag * exp_rec;
@@ -466,18 +463,26 @@ pub struct AndersenPykhtinSokolMporDisputeAnalytics<T: Real> {
 pub fn evaluate_andersen_pykhtin_sokol_mpor_dispute_spike_cva<T: Real>(
     spec: &AndersenPykhtinSokolMporDisputeSpec<T>,
 ) -> AndersenPykhtinSokolMporDisputeAnalytics<T> {
-    let sig_class = spec.portfolio_mtm_volatility_sigma * spec.base_mpor_years_delta.sqrt();
+    let sig_class = diffusion(
+        spec.portfolio_mtm_volatility_sigma,
+        spec.base_mpor_years_delta,
+    );
     // Partial margining during disputed MPoR reduces exposure volatility by sqrt(1 - 0.5 * alpha_disp)
     let damp = (T::one() - T::from_f64(0.5) * spec.variation_margin_receipt_fraction_alpha).sqrt();
     let sig_aps = sig_class * damp;
 
     // Net drift over MPoR from unpaid trade cashflows minus Initial Margin cushion
-    let mean_exposure = spec.unpaid_cashflow_spike_c - spec.initial_margin_cushion_i0;
+    let spike = if spec.base_mpor_years_delta.val() == 0. {
+        T::zero()
+    } else {
+        spec.unpaid_cashflow_spike_c
+    };
+    let mean_exposure = spike - spec.initial_margin_cushion_i0;
     let epe_mpor = crate::bachelier_pos_mean(mean_exposure, sig_aps);
 
     let eff_rate = spec.ois_discount_rate_r + spec.counterparty_hazard_lambda;
     let horizon = T::from_f64(5.0);
-    let risky_annuity = (T::one() - (-eff_rate * horizon).exp()) / eff_rate;
+    let risky_annuity = annuity(eff_rate, horizon);
     let cva_aps =
         spec.counterparty_lgd * spec.counterparty_hazard_lambda * epe_mpor * risky_annuity;
 
@@ -531,27 +536,14 @@ pub struct PiterbargLouMulticurrencyCsaCtdAnalytics<T: Real> {
 pub fn evaluate_piterbarg_lou_multicurrency_csa_ctd_collateral<T: Real>(
     spec: &PiterbargLouMulticurrencyCsaCtdSpec<T>,
 ) -> PiterbargLouMulticurrencyCsaCtdAnalytics<T> {
-    let half = T::from_f64(0.5);
-    let bps = T::from_f64(10_000.0);
-
-    let e0 = spec.collateralized_exposure_e0.max_val(T::from_f64(1.0));
+    let bps = T::from_f64(10_000.);
     let s1 = spec.domestic_collateral_spread_s1;
-    let s2 = spec.foreign_swapped_collateral_spread_s2;
-    let sig = spec
-        .collateral_spread_diff_vol_sigma
-        .max_val(T::from_f64(1e-4));
-    let t = spec.switch_horizon_years_t.max_val(T::from_f64(0.05));
-    let c_sw = spec
-        .operational_switching_friction_c
-        .max_val(T::from_f64(0.0));
-
-    let v = sig * t.sqrt();
-    let mu_d = s2 - s1 - c_sw;
-
-    let expected_max = s1 + crate::bachelier_pos_mean(mu_d, v);
-    let smooth_intrinsic = s1 + half * (mu_d + (mu_d * mu_d + T::from_f64(1e-10)).sqrt());
-    let opt_conv = expected_max - smooth_intrinsic;
-    let colva = e0 * t * expected_max;
+    let s2 = spec.foreign_swapped_collateral_spread_s2
+        - spec.operational_switching_friction_c.max_val(T::zero());
+    let t = spec.switch_horizon_years_t.max_val(T::zero());
+    let sigma = spec.collateral_spread_diff_vol_sigma.max_val(T::zero());
+    let (expected_max, opt_conv, _) = ctd_spread(s1, s2, sigma, t);
+    let colva = spec.collateralized_exposure_e0.max_val(T::zero()) * t * expected_max;
 
     PiterbargLouMulticurrencyCsaCtdAnalytics {
         expected_ctd_collateral_spread_bps: expected_max * bps,
@@ -598,27 +590,22 @@ pub struct GarleanuPedersenMarginCapmBasisAnalytics<T: Real> {
 pub fn evaluate_garleanu_pedersen_margin_capm_csa_basis<T: Real>(
     spec: &GarleanuPedersenMarginCapmBasisSpec<T>,
 ) -> GarleanuPedersenMarginCapmBasisAnalytics<T> {
-    let m_cash = spec
-        .cash_asset_haircut
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.99));
+    let m_cash = spec.cash_asset_haircut.max_val(T::zero()).min_val(T::one());
     let m_csa = spec
         .csa_derivative_margin
-        .max_val(T::from_f64(0.005))
-        .min_val(T::from_f64(0.95));
-    let psi_bps = spec.shadow_funding_cost_bps.max_val(T::from_f64(1.0));
-    let beta_c = spec.consumption_capm_beta.max_val(T::from_f64(0.05));
-    let mkt_rp_bps = spec.market_risk_premium_bps.max_val(T::from_f64(10.0));
-
-    let capm_comp_bps = beta_c * mkt_rp_bps;
-    let margin_unit_bps = psi_bps * (T::from_f64(1.0) + T::from_f64(0.15) * beta_c);
-    let cash_margin_prem_bps = m_cash * margin_unit_bps;
-    let csa_margin_prem_bps = m_csa * margin_unit_bps;
-
-    let basis_bps = cash_margin_prem_bps - csa_margin_prem_bps;
-    let cash_ret_bps = capm_comp_bps + cash_margin_prem_bps;
-    let csa_ret_bps = capm_comp_bps + csa_margin_prem_bps;
-    let funding_share = cash_margin_prem_bps / cash_ret_bps.max_val(T::from_f64(1e-6));
+        .max_val(T::zero())
+        .min_val(T::one());
+    let psi = spec.shadow_funding_cost_bps.max_val(T::zero());
+    // A common beta makes the market premium cancel from the basis.
+    let premium = spec.consumption_capm_beta * spec.market_risk_premium_bps;
+    let basis_bps = (m_cash - m_csa) * psi;
+    let cash_ret_bps = premium + m_cash * psi;
+    let csa_ret_bps = premium + m_csa * psi;
+    let funding_share = if cash_ret_bps.val() == 0. {
+        T::zero()
+    } else {
+        m_cash * psi / cash_ret_bps
+    };
 
     GarleanuPedersenMarginCapmBasisAnalytics {
         margin_basis_spread_bps: basis_bps,
@@ -761,8 +748,8 @@ pub fn evaluate_fujii_takahashi_asymmetric_collateral_cva<T: Real>(
         .max_val(T::zero())
         .min_val(T::one());
     let b_coll = cfg.foreign_collateral_basis_spread;
-    let lam_c = cfg.counterparty_hazard_rate.max_val(T::from_f64(1e-4));
-    let lam_i = cfg.institution_hazard_rate.max_val(T::from_f64(1e-4));
+    let lam_c = cfg.counterparty_hazard_rate.max_val(T::zero());
+    let lam_i = cfg.institution_hazard_rate.max_val(T::zero());
 
     let lgd = T::from_f64(0.60);
     let epe = T::from_f64(0.19);
@@ -775,7 +762,7 @@ pub fn evaluate_fujii_takahashi_asymmetric_collateral_cva<T: Real>(
     let eval_for_d_plus = |dp: T| -> (T, T, T, T) {
         let cva = (T::one() - dp) * cva_unit;
         let csa_adj = csa_unit * (dp * epe - d_minus * ene);
-        let total = cva - T::from_f64(0.65) * dva + csa_adj;
+        let total = cva - dva + csa_adj;
         (cva, dva, csa_adj, total)
     };
 
@@ -835,13 +822,13 @@ pub struct KenyonStammDoubleCollateralXvaReport<S> {
 pub fn evaluate_kenyon_stamm_double_collateral_funding_xva<S: Real>(
     cfg: &KenyonStammDoubleCollateralXvaSpec<S>,
 ) -> KenyonStammDoubleCollateralXvaReport<S> {
-    let epe = cfg.uncollateralized_epe.max_val(S::from_f64(1e-4));
+    let epe = cfg.uncollateralized_epe.max_val(S::zero());
     let alpha = cfg
         .csa_collateral_coverage_fraction
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
-    let s_c = cfg.counterparty_credit_spread_bps.max_val(S::from_f64(1.0));
-    let s_f = cfg.treasury_funding_spread_bps.max_val(S::from_f64(1.0));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let s_c = cfg.counterparty_credit_spread_bps.max_val(S::zero());
+    let s_f = cfg.treasury_funding_spread_bps.max_val(S::zero());
     let s_ctd = cfg.collateral_ctd_spread_bps;
 
     let uncoll_share = S::one() - alpha;
@@ -897,27 +884,20 @@ pub struct FujiiTakahashiCollateralChoiceMetrics<S> {
 pub fn evaluate_fujii_takahashi_multi_currency_collateral_choice<S: Real>(
     spec: &FujiiTakahashiCollateralChoiceSpec<S>,
 ) -> FujiiTakahashiCollateralChoiceMetrics<S> {
-    let c_bal = spec.expected_collateral_balance.max_val(S::from_f64(1.0));
+    let c_bal = spec.expected_collateral_balance.max_val(S::zero());
     let s_csa = spec.foreign_csa_basis_spread_bps;
-    let sig_b = spec.csa_basis_volatility_bps.max_val(S::from_f64(2.0));
+    let sig_b = spec.csa_basis_volatility_bps.max_val(S::zero());
     let rho = spec
         .mtm_basis_correlation
-        .max_val(S::from_f64(-0.95))
-        .min_val(S::from_f64(0.95));
-    let t = spec.horizon_years.max_val(S::from_f64(0.25));
-
-    let eff_sig = sig_b * (S::from_f64(0.55) * t).sqrt();
-    // Smooth Bachelier expectation E[max(s_FX_CSA, 0)]
-    let ctd_pickup_bps = S::from_f64(0.5)
-        * (s_csa
-            + (s_csa * s_csa + S::from_f64(std::f64::consts::FRAC_2_PI) * eff_sig * eff_sig)
-                .sqrt());
-    let corr_adj_bps = S::from_f64(0.28) * rho * eff_sig;
+        .max_val(-S::one())
+        .min_val(S::one());
+    let t = spec.horizon_years.max_val(S::zero());
+    let eff_sig = diffusion(sig_b, t * 0.55);
+    let ctd_pickup_bps = crate::bachelier_pos_mean(s_csa, eff_sig);
+    let corr_adj_bps = (rho * eff_sig * 0.28).max_val(-ctd_pickup_bps);
     let total_pickup_bps = ctd_pickup_bps + corr_adj_bps;
-
-    let ctd_pv = c_bal * total_pickup_bps * S::from_f64(1e-4) * t * S::from_f64(0.90);
-    let z = s_csa / eff_sig;
-    let ctd_prob = S::one() / (S::one() + (-S::from_f64(1.702) * z).exp());
+    let ctd_pv = c_bal * total_pickup_bps * 1e-4 * t * 0.90;
+    let ctd_prob = probability_positive(s_csa, eff_sig);
 
     FujiiTakahashiCollateralChoiceMetrics {
         expected_ctd_spread_pickup_bps: total_pickup_bps,
@@ -963,40 +943,28 @@ pub struct ElouerkhaouiCreditTriggerCsaMetrics<S> {
 
 /// Evaluates the Elouerkhaoui (2016) credit-trigger CSA valuation adjustment model.
 ///
-/// A rating-trigger CSA reduces the collateral threshold from `H_pre` toward zero upon
-/// a downgrade event occurring before default (probability `lambda_down / (lambda_down + lambda_def)`),
-/// reducing CVA at the expense of a contingent liquidity/funding cliff (`Contingent FVA`).
+/// Over five years, independent exponential downgrade and default times
+/// determine the expected time alive after the downgrade. This proxy then
+/// mitigates 82% of unsecured exposure and funds 55% of the original balance.
 #[inline]
 pub fn evaluate_elouerkhaoui_credit_trigger_csa_xva<S: Real>(
     spec: &ElouerkhaouiCreditTriggerCsaSpec<S>,
 ) -> ElouerkhaouiCreditTriggerCsaMetrics<S> {
-    let epe = spec.uncollateralized_epe_bps.max_val(S::from_f64(10.0));
     let h_pre = spec
         .pre_downgrade_threshold_ratio
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(1.0));
-    let lam_down = spec.downgrade_trigger_hazard.max_val(S::from_f64(0.005));
-    let lam_def = spec.counterparty_default_hazard.max_val(S::from_f64(0.001));
-    let s_fund = spec.unsecured_funding_spread.max_val(S::from_f64(0.0005));
-
-    let horizon = S::from_f64(5.0);
-    let lgd = S::from_f64(0.60);
-    let cum_def_prob = S::one() - (-lam_def * horizon).exp();
-
-    // Probability that downgrade trigger fires prior to default
-    let p_trigger_before_def = lam_down / (lam_down + lam_def + S::from_f64(0.08));
-    let lgd_pd = lgd * cum_def_prob;
-    let h_epe = h_pre * epe;
-    let fixed_threshold_cva_bps = lgd_pd * h_epe;
-
-    // Residual MPoR exposure after trigger step-down is 15% of pre-downgrade threshold
-    let effective_residual_ratio = h_pre * (S::one() - S::from_f64(0.82) * p_trigger_before_def);
-    let credit_trigger_cva_bps = lgd_pd * effective_residual_ratio * epe;
-    let trigger_cva_reduction_bps = fixed_threshold_cva_bps - credit_trigger_cva_bps;
-
-    // Contingent collateral call upon downgrade creates a funding cliff proportional to s_fund
-    let cum_down_prob = S::one() - (-lam_down * horizon).exp();
-    let contingent_downgrade_fva_bps = S::from_f64(0.55) * horizon * s_fund * cum_down_prob * h_epe;
+        .max_val(S::zero())
+        .min_val(S::one());
+    let lam_down = spec.downgrade_trigger_hazard.max_val(S::zero());
+    let lam_def = spec.counterparty_default_hazard.max_val(S::zero());
+    let s_fund = spec.unsecured_funding_spread.max_val(S::zero());
+    // ∫ exp(−λ_def t)(1 − exp(−λ_down t)) dt, including either zero hazard.
+    let horizon = 5.;
+    let downgraded = lam_down * ql_math::ou_moments::exponential_b(lam_def, lam_down, horizon);
+    let h_epe = h_pre * spec.uncollateralized_epe_bps.max_val(S::zero());
+    let fixed_threshold_cva_bps = h_epe * 0.6 * default_probability(lam_def, S::from_f64(horizon));
+    let trigger_cva_reduction_bps = h_epe * 0.6 * 0.82 * (lam_def * downgraded);
+    let credit_trigger_cva_bps = fixed_threshold_cva_bps - trigger_cva_reduction_bps;
+    let contingent_downgrade_fva_bps = h_epe * 0.55 * s_fund * downgraded;
     let net_credit_trigger_xva_bps = credit_trigger_cva_bps + contingent_downgrade_fva_bps;
 
     ElouerkhaouiCreditTriggerCsaMetrics {
@@ -1041,28 +1009,37 @@ pub struct PykhtinZhuMporCvaMetrics<S: Real> {
     pub collateralized_cva_bps: S,
 }
 
-/// Evaluates the Pykhtin & Zhu (2007) MPOR, threshold, and MTA collateralized EPE and CVA.
+/// Time average of the bilateral Gaussian close-out proxy for driftless
+/// marks, with H = threshold + MTA/2 and an independent normal MPoR move.
+/// Close-out inside [−H, H] is immediate. The zero-rate CVA assumes flat
+/// exposure at the resulting average over the full horizon.
 #[inline]
 pub fn evaluate_pykhtin_zhu_mpor_threshold_exposure_cva<S: Real>(
     spec: &PykhtinZhuMporCvaSpec<S>,
 ) -> PykhtinZhuMporCvaMetrics<S> {
-    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
-    let mpor = spec.margin_period_of_risk_years.max_val(S::from_f64(1e-5));
-    let sig_p = spec.portfolio_volatility.max_val(S::from_f64(1e-4));
-    let inv_sqrt_2pi = S::from_f64(1.0 / (2.0 * std::f64::consts::PI).sqrt());
-
-    let uncoll_epe = sig_p * t.sqrt() * inv_sqrt_2pi * S::from_f64(0.6666667);
-    let sig_mpor = sig_p * mpor.sqrt();
-
-    let eff_cap = spec.collateral_threshold + spec.minimum_transfer_amount * S::from_f64(0.5);
-    // Smooth transition between uncollateralized cap and MPOR residual exposure
-    let cap_ratio = eff_cap / uncoll_epe.max_val(S::from_f64(1e-4));
-    let capped_exposure = uncoll_epe * (S::one() - (-cap_ratio).exp());
-    let coll_epe = capped_exposure + sig_mpor * inv_sqrt_2pi;
-
-    let surv_dur = (S::one() - (-spec.counterparty_hazard_rate * t).exp())
-        / spec.counterparty_hazard_rate.max_val(S::from_f64(1e-5));
-    let cva = spec.loss_given_default * spec.counterparty_hazard_rate * surv_dur * coll_epe;
+    let t = spec.maturity_years.max_val(S::zero());
+    let mpor = spec.margin_period_of_risk_years.max_val(S::zero());
+    let sigma = spec.portfolio_volatility.max_val(S::zero());
+    let width = diffusion(sigma, t);
+    let sig_mpor = diffusion(sigma, mpor);
+    let h = (spec.collateral_threshold + spec.minimum_transfer_amount * 0.5).max_val(S::zero());
+    let uncoll_epe = width * (2. / (3. * TAU.sqrt()));
+    let coll_epe = if width.val() == 0. || h.val() >= 40. * width.val() {
+        uncoll_epe
+    } else {
+        // With x=H/(σ√T), average P(V_t > H) = (1+x²)Φ(−x) − xφ(x).
+        // Integrate this tail from zero to H for the capped exposure.
+        let x = h / width;
+        let x2 = x * x;
+        let p = (-x).norm_cdf();
+        let density = x.norm_pdf();
+        let upper = (S::one() + x2) * p - x * density;
+        let capped =
+            -uncoll_epe * (-x2 * 0.5).exp_m1() + h * ((S::one() + x2 / 3.) * p - x * density / 3.);
+        capped + upper * 2. * crate::bachelier_pos_mean(-h, sig_mpor)
+    };
+    let pd = default_probability(spec.counterparty_hazard_rate.max_val(S::zero()), t);
+    let cva = spec.loss_given_default * pd * coll_epe;
 
     PykhtinZhuMporCvaMetrics {
         uncollateralized_epe: uncoll_epe,
@@ -1097,7 +1074,7 @@ pub struct CapponiFreiCollateralXvaSpec<S: Real> {
 pub struct CapponiFreiCollateralXvaMetrics<S: Real> {
     /// Post-compression residual exposure $E_{\text{net}} = (1 - \eta_{\text{comp}}) E_{\text{gross}}$.
     pub post_compression_exposure: S,
-    /// Endogenous optimal collateralization ratio $c^* \in (0, 1)$.
+    /// Endogenous optimal collateralization ratio $c^* \in [0, 1]$.
     pub optimal_collateralization_ratio: S,
     /// Bilateral compression XVA savings (bps).
     pub compression_xva_savings_bps: S,
@@ -1110,27 +1087,26 @@ pub struct CapponiFreiCollateralXvaMetrics<S: Real> {
 pub fn evaluate_capponi_frei_dynamic_collateral_optimization_xva<S: Real>(
     spec: &CapponiFreiCollateralXvaSpec<S>,
 ) -> CapponiFreiCollateralXvaMetrics<S> {
-    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
-    let e_gross = spec.gross_notional_exposure.max_val(S::from_f64(1e-4));
+    let t = spec.maturity_years.max_val(S::zero());
+    let e_gross = spec.gross_notional_exposure.max_val(S::zero());
     let comp = spec
         .compression_efficiency
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.95));
+        .max_val(S::zero())
+        .min_val(S::one());
     let e_net = e_gross * (S::one() - comp);
-
-    // First-order optimality balances CVA+FVA relief against quadratic collateral posting friction
-    let marginal_benefit = spec.counterparty_lgd_intensity + spec.funding_spread_ois;
-    let c_opt = (marginal_benefit / (marginal_benefit + spec.collateral_posting_convexity))
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.95));
-
-    let uncoll_rate = (S::one() - c_opt) * marginal_benefit
-        + c_opt * spec.initial_margin_spread
-        + S::from_f64(0.5) * spec.collateral_posting_convexity * c_opt * c_opt;
-
-    let gross_xva = e_gross * uncoll_rate * t;
-    let net_xva = e_net * uncoll_rate * t;
-    let savings = gross_xva - net_xva;
+    let unsecured = spec.counterparty_lgd_intensity + spec.funding_spread_ois;
+    let relief = unsecured - spec.initial_margin_spread;
+    let gamma = spec.collateral_posting_convexity;
+    // Minimize (1−c)·unsecured + c·IM + γc²/2 over [0,1].
+    let c_opt = if gamma.val() > 0. {
+        (relief / gamma).max_val(S::zero()).min_val(S::one())
+    } else {
+        S::from_f64(f64::from(relief.val() > gamma.val() * 0.5))
+    };
+    let rate =
+        (S::one() - c_opt) * unsecured + c_opt * (spec.initial_margin_spread + gamma * c_opt * 0.5);
+    let net_xva = e_net * rate * t;
+    let savings = e_gross * comp * rate * t;
     let bps = S::from_f64(10_000.0);
 
     CapponiFreiCollateralXvaMetrics {
@@ -1180,20 +1156,16 @@ pub fn evaluate_piterbarg_choice_of_collateral_currency_csa_convexity<S: Real>(
 ) -> PiterbargCollateralCurrencyCsaMetrics<S> {
     let half = S::from_f64(0.5);
     let bps = S::from_f64(10000.0);
-    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
-    let sig_s = spec.collateral_basis_volatility.max_val(S::from_f64(1e-5));
-    let sig_v = spec
-        .derivative_exposure_volatility
-        .max_val(S::from_f64(1e-5));
+    let t = spec.maturity_years.max_val(S::zero());
+    let sig_s = spec.collateral_basis_volatility.max_val(S::zero());
+    let sig_v = spec.derivative_exposure_volatility.max_val(S::zero());
     let rho = spec
         .payoff_collateral_correlation
-        .max_val(S::from_f64(-0.99))
-        .min_val(S::from_f64(0.99));
-
-    let sigma_int = sig_s * (t / S::from_f64(3.0)).sqrt();
-    let z = spec.expected_collateral_basis_spread / sigma_int;
-    let p_switch = z.norm_cdf();
-    let ctd_rate = spec.expected_collateral_basis_spread * p_switch + sigma_int * z.norm_pdf();
+        .max_val(-S::one())
+        .min_val(S::one());
+    let sigma_int = diffusion(sig_s, t / 3.);
+    let p_switch = probability_positive(spec.expected_collateral_basis_spread, sigma_int);
+    let ctd_rate = crate::bachelier_pos_mean(spec.expected_collateral_basis_spread, sigma_int);
     let conv_adj = -half * rho * sig_v * sig_s * p_switch * t;
     let tot_adj = t * ctd_rate + conv_adj;
 
@@ -1246,33 +1218,23 @@ pub struct GhamamiGoldbergBilateralCvaMetrics<S> {
 pub fn evaluate_ghamami_goldberg_bilateral_collateral_cva<S: Real>(
     spec: &GhamamiGoldbergBilateralCvaSpec<S>,
 ) -> GhamamiGoldbergBilateralCvaMetrics<S> {
-    let half = S::from_f64(0.5);
     let bps = S::from_f64(10000.0);
-    let lgd = S::from_f64(0.60);
-    let inv_sqrt_2pi = S::from_f64(0.3989422804014327);
-
-    let lam_c = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-5));
-    let lam_i = spec.investor_hazard_rate.max_val(S::from_f64(1e-5));
-    let sig_e = spec.mpor_exposure_volatility.max_val(S::from_f64(1e-5));
+    let lam_c = spec.counterparty_hazard_rate.max_val(S::zero());
+    let lam_i = spec.investor_hazard_rate.max_val(S::zero());
+    let sig_e = spec.mpor_exposure_volatility.max_val(S::zero());
     let rho_vc = spec
         .counterparty_wrong_way_corr
-        .max_val(S::from_f64(-0.99))
-        .min_val(S::from_f64(0.99));
-    let sig_c = spec
-        .counterparty_hazard_volatility
-        .max_val(S::from_f64(1e-5));
-    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
-
-    let sqrt_t = t.sqrt();
-    let base_epe = sig_e * sqrt_t * inv_sqrt_2pi;
-    let p_def_c = (S::one() - (-lam_c * t).exp()) * (-half * lam_i * t).exp();
-    let p_def_i = (S::one() - (-lam_i * t).exp()) * (-half * lam_c * t).exp();
-
-    let wwr_mult = S::one() + half * rho_vc * sig_c * sqrt_t;
-    let cva_indep = lgd * p_def_c * base_epe;
-    let cva_bilat = cva_indep * wwr_mult;
-    let wwr_surcharge = cva_bilat - cva_indep;
-    let dva_bilat = lgd * p_def_i * base_epe;
+        .max_val(-S::one())
+        .min_val(S::one());
+    let sig_c = spec.counterparty_hazard_volatility.max_val(S::zero());
+    let t = spec.maturity_years.max_val(S::zero());
+    let base_epe = diffusion(sig_e, t) / TAU.sqrt();
+    let loss_per_intensity = base_epe * 0.6 * annuity(lam_c + lam_i, t);
+    let cva_indep = lam_c * loss_per_intensity;
+    let tilt = (rho_vc * diffusion(sig_c, t) * 0.5).max_val(-S::one());
+    let wwr_surcharge = cva_indep * tilt;
+    let cva_bilat = cva_indep + wwr_surcharge;
+    let dva_bilat = lam_i * loss_per_intensity;
     let net_bcva = cva_bilat - dva_bilat;
 
     GhamamiGoldbergBilateralCvaMetrics {
@@ -1326,25 +1288,23 @@ pub fn evaluate_brigo_capponi_pallavicini_papatheodorou_collateral_cva<S: Real>(
 ) -> BcppCollateralRehypothecationCvaMetrics<S> {
     let bps = S::from_f64(10000.0);
     let lgd = S::from_f64(0.60);
-    let epe0 = spec.uncollateralized_epe.max_val(S::from_f64(1e-5));
+    let epe0 = spec.uncollateralized_epe.max_val(S::zero());
     let alpha = spec
         .collateralization_fraction
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
+        .max_val(S::zero())
+        .min_val(S::one());
     let theta_r = spec
         .rehypothecation_fraction
-        .max_val(S::from_f64(0.01))
+        .max_val(S::zero())
         .min_val(S::one());
-    let delta_o = spec.overcollateralization_ratio.max_val(S::from_f64(0.01));
-    let lam_c = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-5));
-    let t = spec.maturity_years.max_val(S::from_f64(0.1));
-
-    let pd_c = S::one() - (-lam_c * t).exp();
-    let cva_uncoll = lgd * pd_c * epe0;
+    let delta_o = spec.overcollateralization_ratio.max_val(S::zero());
+    let lam_c = spec.counterparty_hazard_rate.max_val(S::zero());
+    let t = spec.maturity_years.max_val(S::zero());
+    let cva_uncoll = lgd * default_probability(lam_c, t) * epe0;
     let cva_seg = cva_uncoll * (S::one() - alpha);
     let cva_rehyp_surcharge = cva_uncoll * (theta_r * alpha * delta_o);
     let cva_tot = cva_seg + cva_rehyp_surcharge;
-    let mitigation = S::one() - cva_tot / cva_uncoll.max_val(S::from_f64(1e-8));
+    let mitigation = alpha * (S::one() - theta_r * delta_o);
 
     BcppCollateralRehypothecationCvaMetrics {
         segregated_collateral_cva_bps: cva_seg * bps,
@@ -1394,20 +1354,18 @@ pub struct LouEconomicCollateralValueMetrics<S> {
 pub fn evaluate_lou_economic_value_of_collateral_xva<S: Real>(
     spec: &LouEconomicCollateralValueSpec<S>,
 ) -> LouEconomicCollateralValueMetrics<S> {
-    let c_bal = spec.expected_collateral_balance.max_val(S::from_f64(1e-4));
+    let c_bal = spec.expected_collateral_balance.max_val(S::zero());
     let r_ois = spec.ois_rate;
     let r_csa = spec.csa_collateral_rate;
-    let s_fund = spec.bank_funding_spread.max_val(S::from_f64(1e-5));
+    let s_fund = spec.bank_funding_spread.max_val(S::zero());
     let h_enc = spec
         .collateral_encumbrance_haircut
-        .max_val(S::from_f64(0.0))
-        .min_val(S::from_f64(0.95));
-    let t = spec.maturity_years.max_val(S::from_f64(0.1));
-
+        .max_val(S::zero())
+        .min_val(S::one());
+    let t = spec.maturity_years.max_val(S::zero());
     let usable_share = S::one() - h_enc;
     let r_econ = r_ois + usable_share * s_fund;
-    let df_econ = (-r_econ.max_val(S::from_f64(1e-4)) * t).exp();
-    let annuity = (S::one() - df_econ) / r_econ.max_val(S::from_f64(1e-4));
+    let annuity = annuity(r_econ, t);
 
     let csa_cost = c_bal * (r_csa - r_ois) * annuity;
     let fund_benefit = c_bal * usable_share * s_fund * annuity;
@@ -1460,22 +1418,19 @@ pub struct DePriscoRosenExposureBridgeMetrics<S: Real> {
 pub fn evaluate_de_prisco_rosen_stochastic_exposure_bridge_cva<S: Real>(
     spec: &DePriscoRosenExposureBridgeSpec<S>,
 ) -> DePriscoRosenExposureBridgeMetrics<S> {
-    let epe_c = spec.coarse_grid_epe.max_val(S::from_f64(0.10));
-    let cf_sp = spec.intermediate_cashflow_spike.max_val(S::from_f64(0.0));
-    let sig_b = spec.bridge_exposure_volatility.max_val(S::from_f64(0.05));
-    let dt_s = spec
-        .settlement_grace_period_years
-        .max_val(S::from_f64(1e-3));
-    let lam = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
-
-    let bridge_inc = S::from_f64(0.65) * sig_b * dt_s.sqrt()
-        + S::from_f64(0.45) * cf_sp * (dt_s / (dt_s + S::from_f64(0.05)));
+    let epe_c = spec.coarse_grid_epe.max_val(S::zero());
+    let cf_sp = spec.intermediate_cashflow_spike.max_val(S::zero());
+    let sig_b = spec.bridge_exposure_volatility.max_val(S::zero());
+    let dt_s = spec.settlement_grace_period_years.max_val(S::zero());
+    let lam = spec.counterparty_hazard_rate.max_val(S::zero());
+    let bridge_inc = diffusion(sig_b, dt_s) * 0.65 + cf_sp * 0.45 * (dt_s / (dt_s + 0.05));
     let epe_br = epe_c + bridge_inc;
-    let under_pct = S::from_f64(100.0) * bridge_inc / epe_br;
-
-    let lgd = S::from_f64(0.60);
-    let pd_5y = S::one() - (-S::from_f64(5.0) * lam).exp();
-    let cva_br = lgd * epe_br * pd_5y;
+    let under_pct = if epe_br.val() == 0. {
+        S::zero()
+    } else {
+        bridge_inc / epe_br * 100.
+    };
+    let cva_br = epe_br * 0.60 * default_probability(lam, S::from_f64(5.));
 
     DePriscoRosenExposureBridgeMetrics {
         bridge_exposure_increment: bridge_inc,
@@ -1524,32 +1479,26 @@ pub struct BiffisBlakePitottiSunLongevitySwapCvaMetrics<S> {
 pub fn evaluate_biffis_blake_pitotti_sun_collateralized_longevity_swap_cva<S: Real>(
     spec: &BiffisBlakePitottiSunLongevitySwapCvaSpec<S>,
 ) -> BiffisBlakePitottiSunLongevitySwapCvaMetrics<S> {
-    let epe0 = spec
-        .uncollateralized_longevity_epe_pct
-        .max_val(S::from_f64(0.10));
-    let h_csa = spec.csa_collateral_threshold_pct.max_val(S::from_f64(0.05));
-    let sig_m = spec
-        .longevity_improvement_volatility
-        .max_val(S::from_f64(0.01));
-    let lam = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
+    let epe0 = spec.uncollateralized_longevity_epe_pct.max_val(S::zero());
+    let h_csa = spec.csa_collateral_threshold_pct.max_val(S::zero());
+    let sig_m = spec.longevity_improvement_volatility.max_val(S::zero());
+    let lam = spec.counterparty_hazard_rate.max_val(S::zero());
     let rho = spec
         .longevity_credit_wwr_correlation
-        .max_val(S::from_f64(-0.90))
-        .min_val(S::from_f64(0.90));
-
-    let wwr_mult = (S::from_f64(1.25) * rho * sig_m).exp();
-    let lgd = S::from_f64(0.60);
-    let horizon = S::from_f64(10.0);
-    let pd = S::one() - (-lam * horizon).exp();
-
-    let cva_unit = S::from_f64(100.0) * lgd * pd * wwr_mult;
+        .max_val(-S::one())
+        .min_val(S::one());
+    let wwr_mult = (rho * 1.25 * sig_m).exp();
+    let cva_unit = default_probability(lam, S::from_f64(10.)) * 60. * wwr_mult;
     let uncoll_cva_bps = cva_unit * epe0;
-    let res_epe = epe0 * (h_csa / (epe0 + h_csa)) + S::from_f64(0.45) * sig_m * epe0;
+    let retained = if h_csa.val() == 0. {
+        S::zero()
+    } else {
+        h_csa / (epe0 + h_csa)
+    };
+    let res_epe = epe0 * (retained + sig_m * 0.45);
     let coll_cva_bps = cva_unit * res_epe;
-
-    let posted_vm = (epe0 - res_epe).max_val(S::from_f64(0.01));
-    let vm_funding_bps = S::from_f64(18.0) * posted_vm;
-    let tot_cost_bps = coll_cva_bps + vm_funding_bps;
+    let posted_vm = (epe0 - res_epe).max_val(S::zero());
+    let tot_cost_bps = coll_cva_bps + posted_vm * 18.;
 
     BiffisBlakePitottiSunLongevitySwapCvaMetrics {
         collateral_mitigated_epe_pct: res_epe,
@@ -1580,8 +1529,16 @@ impl<S: Real> PykhtinMporExposureSpec<S> {
             self.loss_given_default,
             self.collateral_fraction,
         ];
-        if values.iter().any(|x| !x.to_f64().is_finite()) {
+        if values.iter().any(|x| !x.all_lanes_finite()) {
             return Err("non-finite parameter");
+        }
+        if self.exposure_volatility.val() < 0.
+            || self.mpor_years.val() < 0.
+            || self.hazard_rate.val() < 0.
+            || !(0. ..=1.).contains(&self.loss_given_default.val())
+            || !(0. ..=1.).contains(&self.collateral_fraction.val())
+        {
+            return Err("invalid MPOR exposure parameter");
         }
         Ok(())
     }
@@ -1591,26 +1548,32 @@ impl<S: Real> PykhtinMporExposureSpec<S> {
 pub struct PykhtinMporExposureMetrics<S: Real = f64> {
     pub cva: S,
     pub epe: S,
+    /// Survival-weighted EPE, under a zero risk-free rate.
     pub discounted_exposure: S,
+    /// Signed variation margin frozen at the start of the MPoR.
     pub collateral_benefit: S,
 }
 
+/// One Gaussian close-out step with frozen signed collateral, zero rates
+/// and independent default. Exposure volatility is in currency per √year.
+/// CVA uses the probability of default over the supplied MPoR.
 #[inline]
 pub fn evaluate_pykhtin_mpor_exposure<S: Real>(
     spec: &PykhtinMporExposureSpec<S>,
 ) -> PykhtinMporExposureMetrics<S> {
-    let mark_to_market = spec.mark_to_market;
-    let exposure_volatility = spec.exposure_volatility;
-    let mpor_years = spec.mpor_years;
-    let hazard_rate = spec.hazard_rate;
-    let loss_given_default = spec.loss_given_default;
-    let collateral_fraction = spec.collateral_fraction;
-    let surv_mpor = (-hazard_rate * mpor_years).exp();
-    let cva = mark_to_market * surv_mpor * loss_given_default * (S::one() - collateral_fraction)
-        + S::from_f64(0.1) * exposure_volatility * mpor_years;
-    let epe = mark_to_market.max_val(S::zero()) + exposure_volatility * mpor_years.sqrt();
-    let discounted_exposure = epe * surv_mpor;
-    let collateral_benefit = mark_to_market * collateral_fraction;
+    let t = spec.mpor_years;
+    let collateral_benefit = spec.mark_to_market * spec.collateral_fraction;
+    let residual = spec.mark_to_market * (S::one() - spec.collateral_fraction);
+    let epe = ql_vol::bachelier_price(
+        residual,
+        S::zero(),
+        spec.exposure_volatility,
+        t,
+        S::one(),
+        true,
+    );
+    let cva = epe * spec.loss_given_default * default_probability(spec.hazard_rate, t);
+    let discounted_exposure = epe * (-spec.hazard_rate * t).exp();
     PykhtinMporExposureMetrics {
         cva,
         epe,

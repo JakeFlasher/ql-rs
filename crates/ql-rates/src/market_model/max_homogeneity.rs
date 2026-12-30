@@ -1,8 +1,8 @@
 use super::{
     CoterminalFit, CoterminalFitError, MarketModelError, TenorCurve,
-    calibration::{FitMarket, finite, norm},
+    calibration::{FitMarket, finite, norm, residual_radius},
     profile_geometry::{
-        ProfileGeometry, ProfileGeometryError, closest_profile, orthant_extrema,
+        ProfileGeometry, ProfileGeometryError, closest_profile, extreme_rays,
         profile_cylinder_range,
     },
 };
@@ -425,42 +425,6 @@ fn geometry_error(p: usize, e: ProfileGeometryError) -> HomogeneityError {
         ProfileGeometryError::Numerical => MarketModelError::Numerical.into(),
     }
 }
-// Pair each extreme dot product c·v with its actual perpendicular norm.
-// Avoid subtracting squares when the local caplet is nearly deterministic.
-fn extreme_rays(c: &[f64]) -> [(f64, f64); 2] {
-    let (lo, hi) = orthant_extrema(c);
-    let perp = |z: f64, maximum: bool| {
-        if (maximum && z > 0.) || (!maximum && z < 0.) {
-            c.iter()
-                .filter(|&&x| if maximum { x < 0. } else { x > 0. })
-                .copied()
-                .fold(0., f64::hypot)
-        } else {
-            let mut used = false;
-            c.iter()
-                .copied()
-                .filter(|x| {
-                    if !used && *x == z {
-                        used = true;
-                        false
-                    } else {
-                        true
-                    }
-                })
-                .fold(0., f64::hypot)
-        }
-    };
-    [(lo, perp(lo, false)), (hi, perp(hi, true))]
-}
-
-fn sqrt_difference(a: f64, b: f64) -> f64 {
-    if a == 0. || a <= b {
-        0.
-    } else {
-        (a - b).sqrt() * a.sqrt() * (1. + b / a).sqrt()
-    }
-}
-
 // Select exact radii, or the boundary pair for a stated priority. For a fixed
 // early norm y, distances range from hypot(y−max c·v,peri) to the analogous
 // minimum-direction distance. The final coordinate permits every y in [0,R].
@@ -477,7 +441,7 @@ fn radii(
     if priority.is_none() && orth - target > tol * orth.max(target) {
         return Err(ProfileGeometryError::Infeasible);
     }
-    let mut s = sqrt_difference(target, orth) / w;
+    let mut s = residual_radius(target, orth) / w;
     if !s.is_finite() {
         return Err(ProfileGeometryError::Numerical);
     }
@@ -500,7 +464,7 @@ fn radii(
         if perp - s > tol * s.max(perp) {
             continue;
         }
-        let delta = sqrt_difference(s, perp);
+        let delta = residual_radius(s, perp);
         // All boundary radii are on the two extremal rays. Use the root
         // product for the small conjugate to avoid cancellation near zero.
         let large = proj + delta.copysign(proj);

@@ -6,7 +6,7 @@
 //! liquidity outflows. It is not a climate-economy model or a supervisory
 //! scenario calibration.
 
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff};
 use thiserror::Error;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,6 +53,7 @@ pub struct ClimateScenarioReport<T: Real = f64> {
     pub horizon_years: T,
     pub physical_loss: T,
     pub transition_loss: T,
+    /// Combined loss before rounding the two displayed components separately.
     pub total_loss: T,
     pub stressed_capital: T,
     pub stressed_capital_ratio: T,
@@ -101,10 +102,6 @@ fn validate_positive<T: Real>(value: T, name: &'static str) -> Result<(), Climat
     }
 }
 
-fn finite<T: Real>(value: &T) -> bool {
-    value.all_lanes_finite()
-}
-
 fn report_finite<T: Real>(report: &ClimateScenarioReport<T>) -> bool {
     [
         &report.horizon_years,
@@ -118,7 +115,122 @@ fn report_finite<T: Real>(report: &ClimateScenarioReport<T>) -> bool {
         &report.stressed_liquidity_ratio,
     ]
     .into_iter()
-    .all(finite)
+    .all(Real::all_lanes_finite)
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ClimateScale {
+    wide_values: bool,
+    wide_seeds: bool,
+}
+
+impl ClimateScale {
+    pub(crate) fn observe<T: Real>(&mut self, x: T) {
+        self.wide_values |= x.val() != 0. && !(1e-60..=1e60).contains(&x.val());
+        self.wide_seeds |= x.has_extreme_derivative_lanes();
+    }
+
+    pub(crate) fn evaluate<T: Real, const N: usize>(self, f: impl Fn(bool) -> [T; N]) -> [T; N] {
+        if self.wide_values || !self.wide_seeds {
+            return f(self.wide_values);
+        }
+        // A seed alone cannot change rounding or break scenario ties.
+        let primal = ql_ad::TapeScope::probe(|| f(false).map(|x| x.val()));
+        let wide = f(true);
+        std::array::from_fn(|i| {
+            let value = wide[i];
+            if value.val() == primal[i] {
+                value
+            } else {
+                (value - value.val()) + primal[i]
+            }
+        })
+    }
+}
+
+fn impacts<T: Real>(exposures: &[ClimateExposure<T>], scenario: &ClimateScenario<T>) -> [T; 4] {
+    let h = scenario.horizon_years;
+    let p = scenario.physical_shock;
+    let t = scenario.transition_shock;
+    // A dormant driver must not change the arithmetic of an unrelated
+    // impact. Retain active zero factors for derivatives, including mixed ones.
+    let mut scales = [ClimateScale::default(); 3];
+    for x in exposures {
+        for (i, sensitivity, shock) in [
+            (0, x.physical_loss_sensitivity, p),
+            (1, x.transition_loss_sensitivity, t),
+            (2, x.physical_liquidity_sensitivity, p),
+            (2, x.transition_liquidity_sensitivity, t),
+        ] {
+            let factors = [x.notional, sensitivity, shock, h];
+            if factors.iter().any(|v| v.val() == 0.) {
+                scales[i].wide_seeds |= factors
+                    .iter()
+                    .all(|v| v.val() != 0. || v.has_nonzero_derivative_lanes());
+            } else {
+                for v in factors {
+                    scales[i].observe(v);
+                }
+            }
+        }
+    }
+
+    let one = ScaledJetCoeff::from_f64(1.);
+    let loss = |scale: ClimateScale, shock: T, sensitivity: fn(&ClimateExposure<T>) -> T| {
+        let [sum] = scale.evaluate(|wide| {
+            if wide {
+                let terms = exposures
+                    .iter()
+                    .map(|x| (one, [x.notional, sensitivity(x), shock, h]))
+                    .collect::<Vec<_>>();
+                [T::sum_products(&terms)]
+            } else if shock.val() == 0. {
+                [T::zero()]
+            } else {
+                [exposures.iter().fold(T::zero(), |a, x| {
+                    a + x.notional * sensitivity(x) * shock * h
+                })]
+            }
+        });
+        sum
+    };
+    let physical = loss(scales[0], p, |x| x.physical_loss_sensitivity);
+    let transition = loss(scales[1], t, |x| x.transition_loss_sensitivity);
+    let combined = |sensitivities: fn(&ClimateExposure<T>) -> (T, T)| {
+        let mut terms = Vec::with_capacity(2 * exposures.len());
+        for x in exposures {
+            let (a, b) = sensitivities(x);
+            terms.push((one, [x.notional, a, p, h]));
+            terms.push((one, [x.notional, b, t, h]));
+        }
+        T::sum_products(&terms)
+    };
+    let total = if scales[0].wide_values || scales[1].wide_values {
+        combined(|x| (x.physical_loss_sensitivity, x.transition_loss_sensitivity))
+    } else {
+        physical + transition
+    };
+    let [liquidity] = scales[2].evaluate(|wide| {
+        if wide {
+            return [combined(|x| {
+                (
+                    x.physical_liquidity_sensitivity,
+                    x.transition_liquidity_sensitivity,
+                )
+            })];
+        }
+        let mut sum = T::zero();
+        for x in exposures {
+            if x.notional.val() != 0. {
+                sum += x.notional
+                    * (x.physical_liquidity_sensitivity * p
+                        + x.transition_liquidity_sensitivity * t)
+                    * h;
+            }
+        }
+        [sum]
+    });
+    [physical, transition, total, liquidity]
 }
 
 /// Evaluate physical/transition scenario impacts on capital and liquidity.
@@ -175,24 +287,8 @@ pub fn try_evaluate_climate_stress<T: Real>(
 
         let mut reports = Vec::with_capacity(spec.scenarios.len());
         for scenario in &spec.scenarios {
-            let mut physical_loss = T::zero();
-            let mut transition_loss = T::zero();
-            let mut liquidity_impact = T::zero();
-            for exposure in &spec.exposures {
-                physical_loss += exposure.notional
-                    * exposure.physical_loss_sensitivity
-                    * scenario.physical_shock
-                    * scenario.horizon_years;
-                transition_loss += exposure.notional
-                    * exposure.transition_loss_sensitivity
-                    * scenario.transition_shock
-                    * scenario.horizon_years;
-                liquidity_impact += exposure.notional
-                    * (exposure.physical_liquidity_sensitivity * scenario.physical_shock
-                        + exposure.transition_liquidity_sensitivity * scenario.transition_shock)
-                    * scenario.horizon_years;
-            }
-            let total_loss = physical_loss + transition_loss;
+            let [physical_loss, transition_loss, total_loss, liquidity_impact] =
+                impacts(&spec.exposures, scenario);
             let stressed_capital = spec.initial_capital - total_loss;
             let stressed_capital_ratio = stressed_capital / spec.risk_weighted_assets;
             let stressed_liquidity_outflows = spec.baseline_liquidity_outflows
@@ -234,17 +330,13 @@ pub fn try_evaluate_climate_stress<T: Real>(
                 worst_liquidity_scenario = i;
             }
         }
-        let report = ClimateStressReport {
+        Ok(ClimateStressReport {
             worst_capital_ratio: reports[worst_capital_scenario].stressed_capital_ratio,
             worst_liquidity_ratio: reports[worst_liquidity_scenario].stressed_liquidity_ratio,
             scenarios: reports,
             worst_capital_scenario,
             worst_liquidity_scenario,
-        };
-        if !finite(&report.worst_capital_ratio) || !finite(&report.worst_liquidity_ratio) {
-            return Err(ClimateStressError::NonFiniteResult);
-        }
-        Ok(report)
+        })
     })
 }
 

@@ -323,16 +323,71 @@ impl<T: Real> CallableTarnPrdcSpec<T> {
     }
 }
 
-/// Period coupon fraction $\tau_k \max(c_{\min}, \min(c_{\max}, g_f S / S_0 - g_d))$.
-#[inline]
-pub(crate) fn prdc_period_coupon_fraction<T: Real>(
-    period: &PrdcCouponPeriod<T>,
-    spot: T,
-    spot_fx_0: T,
-) -> T {
-    let raw = period.foreign_gearing * (spot / spot_fx_0) - period.domestic_gearing;
-    let clamped = raw.max_val(period.coupon_floor).min_val(period.coupon_cap);
-    clamped * period.accrual_factor
+impl<U: Real> PrdcCouponPeriod<U> {
+    fn coupon<T: Real>(&self, spot: T, reference: T, lift: impl Fn(U) -> T) -> T {
+        let raw = lift(self.foreign_gearing) * (spot / reference) - lift(self.domestic_gearing);
+        raw.max_val(lift(self.coupon_floor))
+            .min_val(lift(self.coupon_cap))
+            * self.accrual_factor
+    }
+}
+
+fn final_coupon<T: Real>(style: TargetRedemptionStyle, coupon: T, room: T) -> T {
+    match style {
+        TargetRedemptionStyle::ExactCap => room,
+        TargetRedemptionStyle::FullCoupon => coupon,
+        TargetRedemptionStyle::ZeroKnockout => T::zero(),
+    }
+}
+
+/// Accumulated coupon fraction along one realized path. Both regression
+/// training and policy evaluation must redeem on the same fixing.
+#[derive(Clone, Copy)]
+struct PrdcPath<T> {
+    accumulated: T,
+    rounding: f64,
+}
+
+impl<T: Real> PrdcPath<T> {
+    fn new<U: Real>(spec: &CallableTarnPrdcSpec<U>, lift: impl Fn(U) -> T) -> Self {
+        Self {
+            accumulated: spec.tarn.map_or(T::zero(), |t| lift(t.initial_accumulated)),
+            rounding: 0.,
+        }
+    }
+
+    fn state<U: Real>(&self, spec: &CallableTarnPrdcSpec<U>) -> f64 {
+        spec.tarn.map_or(0., |t| {
+            ((self.accumulated.val() + self.rounding) / t.target_cap.val()).clamp(0., 1.)
+        })
+    }
+
+    /// Paid coupon fraction and whether the note redeems, before any issuer call.
+    fn observe<U: Real>(
+        &mut self,
+        spec: &CallableTarnPrdcSpec<U>,
+        k: usize,
+        spot: T,
+        reference: T,
+        lift: impl Fn(U) -> T + Copy,
+    ) -> (T, bool) {
+        let p = &spec.periods[k];
+        let ko = p.fx_knockout_barrier.is_some_and(|h| spot.val() >= h.val());
+        if ko && spec.knockout_timing == PrdcKnockoutTiming::PreCoupon {
+            return (T::zero(), true);
+        }
+        let coupon = p.coupon(spot, reference, lift);
+        if let Some(tarn) = spec.tarn {
+            let prior = self.accumulated;
+            let correction = self.rounding;
+            let total = crate::tarf::accrue_gain(&mut self.accumulated, &mut self.rounding, coupon);
+            if total >= tarn.target_cap.val() {
+                let room = (lift(tarn.target_cap) - (prior + correction)).max_val(T::zero());
+                return (final_coupon(tarn.redemption_style, coupon, room), true);
+            }
+        }
+        (coupon, ko || k + 1 == spec.periods.len())
+    }
 }
 
 // =============================================================================

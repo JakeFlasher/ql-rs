@@ -867,17 +867,45 @@ pub fn benchmark_cirpp_jamshidian_cds_option_vs_pathwise_mc_ordered(
 // Suite 3: Regression DIM + MVA vs Per-Path Nested Empirical Sub-Simulation VaR
 // ============================================================================
 
-fn hw_swap_from_bonds(bonds: &[(f64, f64)], notional: f64, fixed_rate: f64, r_t: f64) -> f64 {
-    let (mut val, mut last_z) = (0.0, 0.0);
-    for &(a_c, b_c) in bonds {
-        let z = a_c * (-b_c * r_t).exp();
-        val -= fixed_rate * z;
-        last_z = z;
+// Model years, annual coupons, paid and reset before each integer observation.
+// A 10/252 closeout never crosses another payment on the half-year grid.
+struct DimSwapMark {
+    alpha: f64,
+    bonds: Vec<(f64, f64)>,
+}
+
+impl DimSwapMark {
+    fn new(hw: &HullWhite1F<f64>, curve: &FlatForwardCurve<f64>, t: f64, pays: &[f64]) -> Self {
+        let alpha = curve.instantaneous_forward(t) + 0.5 * (hw.sigma * hw.b_factor(0., t)).powi(2);
+        let bonds = pays
+            .iter()
+            .copied()
+            .filter(|&p| p > t)
+            .map(|p| hw.zcb_affine_coeffs(curve, t, p))
+            .collect();
+        Self { alpha, bonds }
     }
-    if !bonds.is_empty() {
-        val += 1.0 - last_z;
+
+    fn bond(&self, x: f64, (a, b): (f64, f64)) -> f64 {
+        a * (-b * (self.alpha + x)).exp()
     }
-    notional * val
+
+    fn gross_fixing(&self, x: f64) -> f64 {
+        1.0 / self.bond(x, self.bonds[0])
+    }
+
+    // The known coupon plus the floating leg from the next reset telescope
+    // to (1 + L_fixed) P(t, next) − P(t, final). Both marks keep that fixing.
+    fn price(&self, x: f64, gross: f64, notional: f64, fixed_rate: f64) -> f64 {
+        let mut dfs = self.bonds.iter().map(|&pair| self.bond(x, pair));
+        let first = dfs.next().expect("pending annual coupon");
+        let (mut value, mut last) = ((gross - fixed_rate) * first, first);
+        for df in dfs {
+            value -= fixed_rate * df;
+            last = df;
+        }
+        notional * (value - last)
+    }
 }
 
 struct DimNettingFixture {
@@ -895,9 +923,7 @@ struct DimNettingFixture {
     dfs: Vec<f64>,
     im_spreads: Vec<f64>,
     surv: Vec<f64>,
-    outer_x: Vec<Vec<f64>>,
-    outer_s1: Vec<Vec<f64>>,
-    outer_s2: Vec<Vec<f64>>,
+    gross_fixings: Vec<Vec<f64>>,
     default_cube: NpvCube<f64>,
     delta_npv: Vec<Vec<f64>>,
     regressors: Vec<Vec<Vec<f64>>>,
@@ -927,19 +953,11 @@ impl DimNettingFixture {
         let dfs: Vec<f64> = times.iter().map(|&t| (-r_flat * t).exp()).collect();
         let im_spreads = vec![0.0085; times.len()];
         let surv: Vec<f64> = times.iter().map(|&t| (-0.018 * t).exp()).collect();
-        let step_bonds: Vec<(f64, Vec<(f64, f64)>)> = times
+        let swap_at = |t| DimSwapMark::new(&hw, &curve, t, &pay_times);
+        let initial_gross = swap_at(0.).gross_fixing(0.);
+        let steps: Vec<_> = times
             .iter()
-            .map(|&t| {
-                let b0 = hw.b_factor(0.0, t);
-                let alpha_t = r_flat + 0.5 * hw.sigma * hw.sigma * b0 * b0;
-                let bonds = pay_times
-                    .iter()
-                    .copied()
-                    .filter(|&tm| tm > t + 1e-12)
-                    .map(|tm| hw.zcb_affine_coeffs(&curve, t, tm))
-                    .collect();
-                (alpha_t, bonds)
-            })
+            .map(|&t| (swap_at(t), swap_at(t + mpor)))
             .collect();
 
         let e_mpor = (-hw.a * mpor).exp();
@@ -948,14 +966,13 @@ impl DimNettingFixture {
         let rng = PhiloxRng::new(0x2026_1204);
 
         let nt = times.len();
-        let mut outer_x = vec![vec![0.0; n_paths]; nt];
-        let mut outer_s1 = vec![vec![0.0; n_paths]; nt];
-        let mut outer_s2 = vec![vec![0.0; n_paths]; nt];
+        let mut gross_fixings = vec![vec![0.; n_paths]; nt];
         let mut default_cube = NpvCube::<f64>::try_new(1, times.clone(), n_paths).expect("cube");
         let mut delta_npv = vec![vec![0.0; n_paths]; nt];
         let mut regressors = vec![vec![vec![0.0; 3]; n_paths]; nt];
 
         for p in 0..n_paths {
+            let mut gross = initial_gross;
             let (mut x, mut ls1, mut ls2, mut prev_t) = (0.0, s0.ln(), s0.ln(), 0.0);
             for (k, &t_k) in times.iter().enumerate() {
                 let dt = t_k - prev_t;
@@ -978,9 +995,13 @@ impl DimNettingFixture {
                 let s1_m = s1_t * (drift_fx_mpor + std_fx_mpor * zm1).exp();
                 let s2_m = s2_t * (drift_fx_mpor + std_fx_mpor * zm2).exp();
 
-                let (alpha_t, ref bonds) = step_bonds[k];
-                let v_s0 = hw_swap_from_bonds(bonds, swap_notional, fixed_rate, alpha_t + x);
-                let v_s1 = hw_swap_from_bonds(bonds, swap_notional, fixed_rate, alpha_t + x + dx);
+                let (at_default, at_closeout) = &steps[k];
+                if t_k.fract() == 0. {
+                    gross = at_default.gross_fixing(x);
+                }
+                gross_fixings[k][p] = gross;
+                let v_s0 = at_default.price(x, gross, swap_notional, fixed_rate);
+                let v_s1 = at_closeout.price(x + dx, gross, swap_notional, fixed_rate);
                 default_cube.set(
                     0,
                     k,
@@ -989,7 +1010,6 @@ impl DimNettingFixture {
                 );
                 delta_npv[k][p] =
                     (v_s1 - v_s0) + fx1_notional * (s1_m - s1_t) + fx2_notional * (s2_m - s2_t);
-                (outer_x[k][p], outer_s1[k][p], outer_s2[k][p]) = (x, s1_t, s2_t);
                 regressors[k][p] = vec![x, s1_t, s2_t];
                 prev_t = t_k;
             }
@@ -1010,9 +1030,7 @@ impl DimNettingFixture {
             dfs,
             im_spreads,
             surv,
-            outer_x,
-            outer_s1,
-            outer_s2,
+            gross_fixings,
             default_cube,
             delta_npv,
             regressors,
@@ -1095,22 +1113,18 @@ pub fn benchmark_regression_dim_and_mva_vs_nested_var_ordered(
             let mut inner_buf = vec![0.0_f64; m_inner];
 
             for (k, &t_k) in f.times.iter().enumerate() {
-                let b0 = f.hw.b_factor(0.0, t_k);
-                let alpha_t = f.r_flat + 0.5 * f.hw.sigma * f.hw.sigma * b0 * b0;
-                let bonds: Vec<(f64, f64)> = f
-                    .pay_times
-                    .iter()
-                    .copied()
-                    .filter(|&tm| tm > t_k + 1e-12)
-                    .map(|tm| f.hw.zcb_affine_coeffs(&curve, t_k, tm))
-                    .collect();
-
+                let at_default = DimSwapMark::new(&f.hw, &curve, t_k, &f.pay_times);
+                let at_closeout = DimSwapMark::new(&f.hw, &curve, t_k + f.mpor, &f.pay_times);
                 let mut dim_sum = 0.0_f64;
                 for p in 0..n_paths {
-                    let (x0, s1_0, s2_0) = (f.outer_x[k][p], f.outer_s1[k][p], f.outer_s2[k][p]);
-                    let v0 =
-                        hw_swap_from_bonds(&bonds, f.swap_notional, f.fixed_rate, alpha_t + x0);
-                    let r_base = alpha_t + e_mpor * x0;
+                    let &[x0, s1_0, s2_0] = f.regressors[k][p].as_slice() else {
+                        unreachable!("three state variables")
+                    };
+                    let gross = f.gross_fixings[k][p];
+                    let v0 = at_default.price(x0, gross, f.swap_notional, f.fixed_rate);
+                    let revalue =
+                        |x| at_closeout.price(x, gross, f.swap_notional, f.fixed_rate) - v0;
+                    let r_base = e_mpor * x0;
                     let mut mean_dv = 0.0_f64;
                     let path_key = ((k as u64) << 20) | (p as u64);
 
@@ -1119,20 +1133,10 @@ pub fn benchmark_regression_dim_and_mva_vs_nested_var_ordered(
                         let z0 = n4[0];
                         let z1 = f.chol3[1][0] * z0 + f.chol3[1][1] * n4[1];
                         let z2 = f.chol3[2][0] * z0 + f.chol3[2][1] * n4[1] + f.chol3[2][2] * n4[2];
-                        let dp = (hw_swap_from_bonds(
-                            &bonds,
-                            f.swap_notional,
-                            f.fixed_rate,
-                            r_base + std_x * z0,
-                        ) - v0)
+                        let dp = revalue(r_base + std_x * z0)
                             + f.fx1_notional * s1_0 * ((drift_fx + std_fx * z1).exp() - 1.0)
                             + f.fx2_notional * s2_0 * ((drift_fx + std_fx * z2).exp() - 1.0);
-                        let dn = (hw_swap_from_bonds(
-                            &bonds,
-                            f.swap_notional,
-                            f.fixed_rate,
-                            r_base - std_x * z0,
-                        ) - v0)
+                        let dn = revalue(r_base - std_x * z0)
                             + f.fx1_notional * s1_0 * ((drift_fx - std_fx * z1).exp() - 1.0)
                             + f.fx2_notional * s2_0 * ((drift_fx - std_fx * z2).exp() - 1.0);
                         (inner_buf[2 * pair], inner_buf[2 * pair + 1]) = (dp, dn);
@@ -1201,6 +1205,17 @@ pub fn benchmark_regression_dim_and_mva_vs_nested_var_ordered(
         },
     );
 
+    // Independent flat-curve control. With zero volatility each coupon has
+    // the same known floating rate, even midway through the coupon year.
+    let flat = FlatForwardCurve::new(ymd(2026, 1, 2), fx.r_flat);
+    let deterministic = HullWhite1F { sigma: 0., ..fx.hw };
+    let gross = DimSwapMark::new(&deterministic, &flat, 0., &fx.pay_times).gross_fixing(0.);
+    assert!((gross - fx.r_flat.exp()).abs() < 1e-14);
+    for t in [0.5, 0.5 + fx.mpor, 1.0, 1.0 + fx.mpor] {
+        let mark = DimSwapMark::new(&deterministic, &flat, t, &fx.pay_times);
+        let par = mark.price(0., gross, fx.swap_notional, fx.r_flat.exp_m1());
+        assert!(par.abs() < 1e-12, "annual par swap at {t} valued at {par}");
+    }
     let nested = last_nested;
     let mut max_diff = (reg.mva - nested.mva).abs();
     assert!(
@@ -1210,6 +1225,17 @@ pub fn benchmark_regression_dim_and_mva_vs_nested_var_ordered(
         nested.mva
     );
     for k in 0..nt {
+        if fx.times[k].fract() != 0. {
+            if k == 0 {
+                assert!(
+                    fx.gross_fixings[k]
+                        .iter()
+                        .all(|g| (g - gross).abs() < 1e-14)
+                );
+            } else {
+                assert_eq!(fx.gross_fixings[k], fx.gross_fixings[k - 1]);
+            }
+        }
         let raw_epe: f64 = fx
             .default_cube
             .time_slice(0, k)
@@ -1218,6 +1244,13 @@ pub fn benchmark_regression_dim_and_mva_vs_nested_var_ordered(
             .sum::<f64>()
             / (n_paths as f64);
         assert!(reg.dim_reduced_epe[k] < raw_epe);
+        assert!(nested.dim_reduced_epe[k] < raw_epe);
+        let epe_diff = (reg.dim_reduced_epe[k] - nested.dim_reduced_epe[k]).abs();
+        assert!(
+            epe_diff < tol,
+            "Suite 3 reduced EPE[{k}] diff={epe_diff:.3e}"
+        );
+        max_diff = max_diff.max(epe_diff);
         let d_dim = (reg.expected_dim[k] - nested.expected_dim[k]).abs();
         let rel = d_dim / nested.expected_dim[k].max(1e-12);
         assert!(

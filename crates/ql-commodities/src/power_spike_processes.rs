@@ -5,8 +5,60 @@
 //! - [`GemanRoncoroniParams`]: Geman–Roncoroni (2006) threshold jump-sign reversion electricity spot model (`GemanRoncoroniProcess`).
 
 use crate::CommodityError;
-use ql_math::ou_moments::{decay_moment2, decay_ratio, log_ratio};
-use ql_math::quadrature::gauss_legendre;
+use ql_ad::ScaledJetCoeff;
+use ql_math::ou_moments::{decay_ratio, log_ratio, mean_reverting_weights};
+
+// Match the two-factor storage solver's 256 MiB path budget. Include row
+// descriptors and the complete rectangular factor and spot buffers.
+pub(super) fn check_power_workspace(bytes: usize) -> Result<(), CommodityError> {
+    if bytes > 256 * 1024 * 1024 {
+        Err(CommodityError::InvalidInput(
+            "power model workspace exceeds 256 MiB".into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn finite(value: f64) -> Result<f64, CommodityError> {
+    value
+        .is_finite()
+        .then_some(value)
+        .ok_or_else(|| CommodityError::InvalidInput("power model result is non-finite".into()))
+}
+
+fn positive_exp(log_price: f64) -> Result<f64, CommodityError> {
+    let spot = finite(log_price.exp())?;
+    if spot == 0. {
+        return Err(CommodityError::InvalidInput("power price underflow".into()));
+    }
+    Ok(spot)
+}
+
+// Keep shot-noise cumulants in separate binary exponents until standardized.
+// The variance may underflow while the deviation and both ratios still fit.
+fn decay_time(speed: f64, t: f64, n: f64) -> ScaledJetCoeff {
+    let x = speed * t * n;
+    if x <= 1. {
+        ScaledJetCoeff::from_f64(t) * decay_ratio(x)
+    } else {
+        ScaledJetCoeff::from_f64(-(-x).exp_m1()) / speed / n
+    }
+}
+
+fn decay_time_scaled(rate: ScaledJetCoeff, t: f64) -> ScaledJetCoeff {
+    let x = (rate * t).to_f64();
+    if x <= 1. {
+        ScaledJetCoeff::from_f64(t) * decay_ratio(x)
+    } else {
+        ScaledJetCoeff::from_f64(-(-x).exp_m1()) / rate
+    }
+}
+
+fn deviation(v: ScaledJetCoeff) -> ScaledJetCoeff {
+    let e = v.exp2.div_euclid(2);
+    ScaledJetCoeff::from_f64(v.scale_exp2(-2 * e).to_f64().sqrt()).scale_exp2(e)
+}
 
 /// Deterministic SplitMix64 uniform generator in `(0, 1)` (strictly open interval).
 #[inline]
@@ -21,7 +73,8 @@ pub(crate) fn next_u64_splitmix(state: &mut u64) -> u64 {
 #[inline]
 pub(crate) fn next_open_uniform(state: &mut u64) -> f64 {
     let bits = next_u64_splitmix(state) >> 11;
-    (bits as f64 + 0.5) * (1.0 / 9_007_199_254_740_992.0)
+    // The highest 53-bit midpoint rounds to one.
+    ((bits as f64 + 0.5) * (1.0 / 9_007_199_254_740_992.0)).min(1.0_f64.next_down())
 }
 
 #[inline]
@@ -180,41 +233,60 @@ impl ExtendedOuParams {
         if dt <= 0.0 {
             return 0.0;
         }
-        self.sigma * self.sigma * dt * decay_ratio(2.0 * self.kappa * dt)
+        let v = self.sigma * self.sigma * dt * decay_ratio(2.0 * self.kappa * dt);
+        if v.is_normal() || self.sigma == 0. {
+            v
+        } else {
+            self.scaled_variance(dt).to_f64()
+        }
+    }
+
+    fn scaled_variance(&self, dt: f64) -> ScaledJetCoeff {
+        decay_time(self.kappa, dt, 2.) * self.sigma * self.sigma
     }
 
     #[inline]
     pub fn std_deviation(&self, dt: f64) -> f64 {
-        self.variance(dt).sqrt()
+        let v = self.variance(dt);
+        if v.is_normal() || self.sigma == 0. || dt <= 0. {
+            v.sqrt()
+        } else {
+            deviation(self.scaled_variance(dt)).to_f64()
+        }
     }
 
+    /// Conditional expectation under the selected quadrature. Midpoint
+    /// freezes a moving level, the other two rules integrate affine levels exactly.
     pub fn expectation(&self, t0: f64, u0: f64, dt: f64) -> f64 {
-        if dt <= 0.0 {
+        if dt <= 0.0 || self.kappa == 0. {
             return u0;
         }
         let k = self.kappa * dt;
-        let ex = (-k).exp();
-        let base = u0 * ex;
-        let forcing = match self.discretization {
-            ExtendedOuDiscretization::MidPoint => self.level_at(t0 + 0.5 * dt) * k * decay_ratio(k),
-            ExtendedOuDiscretization::Trapezoidal => {
-                let bu = self.level_at(t0);
-                let bt = self.level_at(t0 + dt);
-                bu * k * decay_ratio(k) + (bt - bu) * k * decay_moment2(k)
-            }
-            ExtendedOuDiscretization::GaussLobatto => {
-                let rule = gauss_legendre(16);
-                let mid = t0 + 0.5 * dt;
-                let half = 0.5 * dt;
-                let mut acc = 0.0;
-                for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
-                    let s = mid + half * node;
-                    acc += weight * self.level_at(s) * (-self.kappa * (t0 + dt - s)).exp();
-                }
-                self.kappa * half * acc
+        let base = u0 * (-k).exp();
+        let forcing = |level: f64| {
+            let weighted = level * k;
+            if weighted.is_finite() {
+                weighted * decay_ratio(k)
+            } else {
+                level * -(-k).exp_m1()
             }
         };
-        base + forcing
+        match self.discretization {
+            ExtendedOuDiscretization::MidPoint => base + forcing(self.level_at(t0 + 0.5 * dt)),
+            // For an affine level the exact convolution is available, even
+            // when the exponential kernel is too narrow for fixed quadrature.
+            ExtendedOuDiscretization::Trapezoidal | ExtendedOuDiscretization::GaussLobatto => {
+                base + forcing(self.level_at(t0)) + self.ou_slope * dt * mean_reverting_weights(k).1
+            }
+        }
+    }
+
+    fn exact_mean(&self, t0: f64, u0: f64, dt: f64) -> f64 {
+        Self {
+            discretization: ExtendedOuDiscretization::Trapezoidal,
+            ..*self
+        }
+        .expectation(t0, u0, dt)
     }
 
     #[inline]
@@ -229,9 +301,7 @@ impl ExtendedOuParams {
                 "forward maturity t >= 0 and shape_g_t must be finite".into(),
             ));
         }
-        let mean_u = self.expectation(0.0, self.u0, t);
-        let var_u = self.variance(t);
-        Ok((shape_g_t + mean_u + 0.5 * var_u).exp())
+        positive_exp(shape_g_t + self.exact_mean(0.0, self.u0, t) + 0.5 * self.variance(t))
     }
 
     pub fn calibrate_shape(&self, t: f64, market_forward: f64) -> Result<f64, CommodityError> {
@@ -241,7 +311,182 @@ impl ExtendedOuParams {
                 "market_forward must be strictly positive and t >= 0 finite".into(),
             ));
         }
-        Ok(market_forward.ln() - self.expectation(0.0, self.u0, t) - 0.5 * self.variance(t))
+        finite(market_forward.ln() - self.exact_mean(0.0, self.u0, t) - 0.5 * self.variance(t))
+    }
+}
+
+const SHOT_QUAD_ORDER: usize = 16;
+
+#[derive(Clone, Copy)]
+pub(super) struct SpikeLaw {
+    b: f64,
+    lambda: f64,
+    rate: f64,
+}
+
+impl SpikeLaw {
+    pub(super) fn new(p: &ExtOuWithJumpsParams, t: f64) -> Self {
+        Self {
+            b: p.beta * t,
+            lambda: p.jump_intensity * t,
+            rate: p.eta,
+        }
+    }
+
+    pub(super) fn tilt_by_power(&mut self, log_moment: f64) {
+        self.b += (-(-self.b).exp_m1() / (self.rate - 1.)).ln_1p();
+        self.lambda += log_moment;
+        self.rate -= 1.;
+    }
+
+    /// Evaluates `x * f(x)` for the scaled shot-noise density `f(x)` on `x > 0`.
+    fn density(self, x: f64) -> Result<f64, CommodityError> {
+        if x == 0. || self.lambda == 0. {
+            return Ok(0.);
+        }
+        if self.b == 0. {
+            // Poisson mixture of Erlang densities. Combine the two
+            // exponentials before evaluating the scaled Bessel function.
+            let (u, v) = (self.lambda.sqrt(), x.sqrt());
+            return finite(
+                u * v
+                    * ql_math::modified_bessel_i_exp_weighted(1., 2. * u * v)
+                    * (-(u - v).powi(2)).exp(),
+            );
+        }
+        let a = self.lambda / self.b;
+        let r = self.b.exp_m1();
+        let z = x * r;
+        // The negative-binomial Erlang mixture is proportional to
+        // M(1+a,2,z). Use its algebraic expansion after extracting exp(z).
+        let large = z > 64. + a;
+        let m = self.lambda * (r / self.b);
+        let mut log = if large {
+            let p = -(-self.b).exp_m1();
+            a * (p.ln() + x.ln()) - ql_math::lgamma_f64(a) - x
+        } else {
+            (m * x).ln() - self.lambda - x - z
+        };
+        let mut term = 1.;
+        let mut sum = 1.;
+        for j in 1..=65_536 {
+            let k = j as f64;
+            term *= if large {
+                ((k - a) / z) * (k - 1. - a) / k
+            } else {
+                x * (m + k * r) / (k * (k + 1.))
+            };
+            sum += term;
+            if term.abs() <= f64::EPSILON * sum.abs() {
+                return finite(sum * log.exp());
+            }
+            if sum > 1e150 {
+                sum *= 1e-150;
+                term *= 1e-150;
+                log += 150. * std::f64::consts::LN_10;
+            }
+        }
+        Err(CommodityError::InvalidInput(
+            "power spike density series did not converge".into(),
+        ))
+    }
+
+    // Split around the exercise threshold in log-price units.
+    pub(super) fn average<T: ql_ad::Real>(
+        self,
+        mut payoff: impl FnMut(f64) -> Result<T, CommodityError>,
+        threshold: f64,
+        width: f64,
+    ) -> Result<T, CommodityError> {
+        if self.lambda == 0. {
+            return payoff(0.);
+        }
+        let threshold = threshold * self.rate;
+        let width = width * self.rate;
+        let center = (self.lambda * ql_math::ou_moments::decay_ratio(self.b)).sqrt();
+        if !self.b.is_finite() || !center.is_finite() || center + 8. >= 2_f64.powi(53) {
+            return Err(CommodityError::InvalidInput(
+                "power spike integration range is not representable".into(),
+            ));
+        }
+        let lo = (center - 8.).max(0.);
+        let hi = center + 8.;
+        let mid = if self.b > 3. { 1. } else { 0. };
+        let mut mass = 0.;
+        let mut value = T::zero();
+        let rule = ql_math::quadrature::gauss_legendre(SHOT_QUAD_ORDER);
+        let mut integrate =
+            |left: f64, right: f64, maxlen: f64, log: bool| -> Result<(), CommodityError> {
+                let edges = [-10., -3., -1., 0., 1., 3., 10.].map(|n| {
+                    let v = threshold + width * n;
+                    if log { v.ln() } else { v.sqrt() }
+                });
+                let mut a = left;
+                while a < right {
+                    let mut end = right.min(a + maxlen);
+                    if end <= a {
+                        return Err(CommodityError::InvalidInput(
+                            "power spike quadrature step is not representable".into(),
+                        ));
+                    }
+                    for cut in edges {
+                        if cut > a && cut < end {
+                            end = cut;
+                        }
+                    }
+                    let h = (end - a) * 0.5;
+                    for (&q, &w) in rule.nodes().iter().zip(rule.weights()) {
+                        let u = a + h * (1. + q);
+                        let x = if log { u.exp() } else { u * u };
+                        let weight =
+                            finite(h * w * self.density(x)? * if log { 1. } else { 2. / u })?;
+                        if weight > 0. {
+                            mass += weight;
+                            value += payoff(x / self.rate)? * weight;
+                        }
+                    }
+                    a = end;
+                }
+                Ok(())
+            };
+        if width == 0. && self.b <= 3. && threshold > 0. {
+            // A deterministic leg can exercise wholly outside the central
+            // window. Include its boundary even for a subnormal premium.
+            let cut = threshold.sqrt();
+            if cut < center {
+                integrate((cut - 8.).max(0.), lo.min(cut), 0.25, false)?;
+            } else if cut < center + 28. {
+                integrate(hi.max(cut), cut + 8., 0.25, false)?;
+            }
+        }
+        if mid > 0. && lo < mid {
+            let lo_log = if lo > 0. {
+                (lo * lo).ln()
+            } else {
+                f64::NEG_INFINITY
+            };
+            integrate((self.rate.min(1.).ln() - 36.).max(lo_log), 0., 2., true)?;
+        }
+        integrate(lo.max(mid), hi, 1., false)?;
+        let atom = (-self.lambda).exp();
+        let continuous = -(-self.lambda).exp_m1();
+        if self.b <= 3. || lo > 0. {
+            // This range includes the continuous mass to quadrature accuracy.
+            // Numerical integration loss must never turn into a no-jump atom.
+            if (mass - continuous).abs() > 1e-8 * continuous {
+                return Err(CommodityError::InvalidInput(
+                    "power spike integration failed to recover jump probability".into(),
+                ));
+            }
+            if mass > 0. {
+                value = value * (continuous / mass);
+            }
+            return Ok(value + payoff(0.)? * atom);
+        }
+        // With fast decay, unresolved shots below exp(-36) have the
+        // same floating-point payoff as the atom.
+        let rest = (1. - mass).max(atom);
+        Ok((value + payoff(0.)? * rest) / (mass + rest))
     }
 }
 
@@ -347,23 +592,36 @@ impl ExtOuWithJumpsParams {
         if self.jump_intensity == 0.0 || t == 0.0 || u == 0.0 {
             return Ok(0.0);
         }
-        let ex_bt = (-self.beta * t).exp();
-        if u >= self.eta || u * ex_bt >= self.eta {
+        if u >= self.eta {
             return Err(CommodityError::InvalidInput(format!(
                 "spike exponential moment requires eta ({}) > u ({})",
                 self.eta, u
             )));
         }
-        let q = u / (self.eta - u);
+        let q = if u < -self.eta {
+            -1. / (1. - self.eta / u)
+        } else {
+            u / (self.eta - u)
+        };
         let bt = self.beta * t;
-        let d = decay_ratio(bt);
-        let z = bt * q * d;
-        Ok(self.jump_intensity * t * q * d * log_ratio(z))
+        let z = -(-bt).exp_m1() * q;
+        if z < -0.5 {
+            // Recover log(eta+|u|exp(-bt)) without subtracting nearly equal
+            // unit terms when the negative Laplace argument is very large.
+            let log_add = |x: f64, y: f64| x.max(y) + (-(x - y).abs()).exp().ln_1p();
+            let a = self.eta.ln();
+            let b = (-u).ln();
+            finite(self.jump_intensity / self.beta * (log_add(a, b - bt) - log_add(a, b)))
+        } else if bt > 1. {
+            finite(self.jump_intensity / self.beta * z.ln_1p())
+        } else {
+            finite(self.jump_intensity * t * q * decay_ratio(bt) * log_ratio(z))
+        }
     }
 
     /// Exact spike Laplace factor `((eta - exp(-beta * T)) / (eta - 1))^(lambda / beta)`.
     pub fn spike_laplace_factor(&self, t: f64) -> Result<f64, CommodityError> {
-        Ok(self.spike_laplace_log(1.0, t)?.exp())
+        positive_exp(self.spike_laplace_log(1.0, t)?)
     }
 
     /// Exact analytical forward price:
@@ -381,7 +639,7 @@ impl ExtOuWithJumpsParams {
         let half_var_x = 0.5 * ou.variance(t);
         let y_det = (-self.beta * t).exp() * self.y0;
         let spike_log = self.spike_laplace_log(1.0, t)?;
-        Ok((shape_f_t + mean_x + y_det + half_var_x + spike_log).exp())
+        positive_exp(shape_f_t + mean_x + y_det + half_var_x + spike_log)
     }
 
     /// Solves for the deterministic seasonal log-shape `f(T)` matching `market_forward = F(0, T)`.
@@ -397,7 +655,7 @@ impl ExtOuWithJumpsParams {
         let half_var_x = 0.5 * ou.variance(t);
         let y_det = (-self.beta * t).exp() * self.y0;
         let spike_log = self.spike_laplace_log(1.0, t)?;
-        Ok(market_forward.ln() - mean_x - y_det - half_var_x - spike_log)
+        finite(market_forward.ln() - mean_x - y_det - half_var_x - spike_log)
     }
 
     /// Exact analytical cumulants and standardized moments of `ln S_T = f(T) + X_T + Y_T`.
@@ -413,29 +671,32 @@ impl ExtOuWithJumpsParams {
             ));
         }
         let ou = self.ou_params();
-        let inv_eta = 1.0 / self.eta;
-        let inv_eta2 = inv_eta * inv_eta;
-        let inv_eta3 = inv_eta2 * inv_eta;
-        let inv_eta4 = inv_eta2 * inv_eta2;
-
-        // Cumulants of shot-noise jump component:
-        // k_n(Y_t) = (lambda / beta) * (n - 1)! / eta^n * (1 - exp(-n * beta * t))
-        //          = lambda * t * n! / eta^n * decay_ratio(n * beta * t).
+        // For exponential jumps, cumulant n of shot noise is
+        // lambda * n! * integral_0^t exp(-n beta s) ds / eta^n.
+        let mass = |n: f64| decay_time(self.beta, t, n) * self.jump_intensity;
+        let eta = self.eta;
         let k1 = shape_f_t
-            + ou.expectation(0.0, self.x0, t)
+            + ou.expectation(0., self.x0, t)
             + (-self.beta * t).exp() * self.y0
-            + self.jump_intensity * t * inv_eta * decay_ratio(self.beta * t);
-        let k2 = ou.variance(t)
-            + 2.0 * self.jump_intensity * t * inv_eta2 * decay_ratio(2.0 * self.beta * t);
-        let k3 = 6.0 * self.jump_intensity * t * inv_eta3 * decay_ratio(3.0 * self.beta * t);
-        let k4 = 24.0 * self.jump_intensity * t * inv_eta4 * decay_ratio(4.0 * self.beta * t);
-
-        let std_dev = k2.max(0.0).sqrt();
-        let (skewness, excess_kurtosis) = if std_dev > 0.0 {
-            (k3 / (k2 * std_dev), k4 / (k2 * k2))
+            + (mass(1.) / eta).to_f64();
+        let k2 = ou.scaled_variance(t) + mass(2.) * 2. / eta / eta;
+        let k3 = mass(3.) * 6. / eta / eta / eta;
+        let k4 = mass(4.) * 24. / eta / eta / eta / eta;
+        let sd = deviation(k2);
+        let (skewness, excess_kurtosis) = if k2.is_zero() {
+            (0., 0.)
         } else {
-            (0.0, 0.0)
+            ((k3 / k2 / sd).to_f64(), (k4 / k2 / k2).to_f64())
         };
+        let [k2, k3, k4, std_dev] = [k2, k3, k4, sd].map(ScaledJetCoeff::to_f64);
+        if [k1, k2, k3, k4, std_dev, skewness, excess_kurtosis]
+            .iter()
+            .any(|x| !x.is_finite())
+        {
+            return Err(CommodityError::InvalidInput(
+                "non-finite log-spot moment".into(),
+            ));
+        }
         Ok(ExtOuLogMoments {
             mean: k1,
             variance: k2,
@@ -463,21 +724,22 @@ impl ExtOuWithJumpsParams {
         let ou = self.ou_params();
         let det_loc =
             shape_f_t + ou.expectation(0.0, self.x0, t) + (-self.beta * t).exp() * self.y0;
-        let var_x = ou.variance(t);
-
-        let mut log_re = -0.5 * omega * omega * var_x;
+        let scaled_freq = omega * ou.std_deviation(t);
+        let mut log_re = -0.5 * scaled_freq * scaled_freq;
         let mut log_im = omega * det_loc;
 
         if self.jump_intensity > 0.0 && t > 0.0 && omega != 0.0 {
             // (eta - i * omega * exp(-beta*t)) / (eta - i * omega) = 1 + z
             // where Re(1 + z) = (eta^2 + omega^2 * exp(-beta*t)) / (eta^2 + omega^2) > 0 strictly.
-            let denom = self.eta * self.eta + omega * omega;
+            let scale = self.eta.max(omega.abs());
+            let (eta, freq) = (self.eta / scale, omega / scale);
+            let denom = eta * eta + freq * freq;
             let bt = self.beta * t;
             let d = decay_ratio(bt);
             if bt <= 1e-6 {
                 // Smooth small-(beta*t) expansion: (1/beta)*ln(1 + bt * w) where w = i*omega*d/(eta - i*omega)
-                let w_re = -omega * omega * d / denom;
-                let w_im = omega * self.eta * d / denom;
+                let w_re = -freq * freq * d / denom;
+                let w_im = freq * eta * d / denom;
                 // ln(1 + bt * w) / bt = w - 0.5 * bt * w^2 + (1/3) * bt^2 * w^3
                 let w2_re = w_re * w_re - w_im * w_im;
                 let w2_im = 2.0 * w_re * w_im;
@@ -489,11 +751,14 @@ impl ExtOuWithJumpsParams {
                 log_im += self.jump_intensity * t * ratio_im;
             } else {
                 let one_minus_ebt = -(-bt).exp_m1();
-                let z_re = -omega * omega * one_minus_ebt / denom;
-                let z_im = omega * self.eta * one_minus_ebt / denom;
-                let one_plus_re = 1.0 + z_re;
-                let ln_mod = 0.5 * (one_plus_re * one_plus_re + z_im * z_im).ln();
-                let arg = z_im.atan2(one_plus_re);
+                let e = (-bt).exp();
+                let delta = freq * freq * (-2. * bt).exp_m1() / denom;
+                let ln_mod = if delta < -0.5 {
+                    eta.hypot(freq * e).ln() - 0.5 * denom.ln()
+                } else {
+                    0.5 * delta.ln_1p()
+                };
+                let arg = (freq * eta * one_minus_ebt).atan2(eta * eta + freq * freq * e);
                 let scale = self.jump_intensity / self.beta;
                 log_re += scale * ln_mod;
                 log_im += scale * arg;
@@ -501,7 +766,10 @@ impl ExtOuWithJumpsParams {
         }
 
         let mag = log_re.exp();
-        Ok((mag * log_im.cos(), mag * log_im.sin()))
+        if mag == 0. {
+            return Ok((0., 0.));
+        }
+        Ok((finite(mag * log_im.cos())?, finite(mag * log_im.sin())?))
     }
 
     /// Exact transition step for `[X_t, Y_t]` over `[t0, t0 + dt]` with zero discretization bias:
@@ -527,19 +795,34 @@ impl ExtOuWithJumpsParams {
         if dt == 0.0 {
             return Ok(state);
         }
-        let ou = self.ou_params();
         let (z, _) = next_standard_normal_pair(rng_state);
-        let x_next = ou.evolve_step(t0, state[0], dt, z);
+        self.step_with_normal(t0, state, dt, z, rng_state)
+    }
 
+    fn step_with_normal(
+        &self,
+        t0: f64,
+        state: [f64; 2],
+        dt: f64,
+        z: f64,
+        rng_state: &mut u64,
+    ) -> Result<[f64; 2], CommodityError> {
+        let x_next = finite(self.ou_params().evolve_step(t0, state[0], dt, z))?;
         let mut y_next = state[1] * (-self.beta * dt).exp();
-        let n_jumps = sample_poisson(self.jump_intensity * dt, rng_state);
+        let intensity = self.jump_intensity * dt;
+        if intensity > 8_388_608. {
+            return Err(CommodityError::InvalidInput(
+                "more than 2^23 expected jumps in one step".into(),
+            ));
+        }
+        let n_jumps = sample_poisson(intensity, rng_state);
         for _ in 0..n_jumps {
             let u_offset = next_open_uniform(rng_state);
             let u_size = next_open_uniform(rng_state);
             let jump_size = -u_size.ln() / self.eta;
             y_next += (-self.beta * dt * u_offset).exp() * jump_size;
         }
-        Ok([x_next, y_next])
+        Ok([x_next, finite(y_next)?])
     }
 
     /// Simulates `n_paths` exact draws `[X_T, Y_T, S_T]` at horizon `maturity`.
@@ -558,11 +841,12 @@ impl ExtOuWithJumpsParams {
             ));
         }
         let mut rng_state = seed ^ 0xA5A5_5A5A_F0F0_0F0F;
+        check_power_workspace(n_paths.saturating_mul(size_of::<[f64; 3]>()))?;
         let mut out = Vec::with_capacity(n_paths);
         for _ in 0..n_paths {
             let [x, y] =
                 self.simulate_exact_step(0.0, [self.x0, self.y0], maturity, &mut rng_state)?;
-            let spot = (shape_f_t + x + y).exp();
+            let spot = positive_exp(shape_f_t + x + y)?;
             out.push([x, y, spot]);
         }
         Ok(out)
@@ -599,7 +883,7 @@ impl ExtOuWithJumpsParams {
             let dt = t - prev_t;
             state = self.simulate_exact_step(prev_t, state, dt, &mut rng_state)?;
             let f_t = shapes.map_or(0.0, |s| s[idx]);
-            path.push([state[0], state[1], (f_t + state[0] + state[1]).exp()]);
+            path.push([state[0], state[1], positive_exp(f_t + state[0] + state[1])?]);
             prev_t = t;
         }
         Ok(path)
@@ -651,30 +935,60 @@ impl KlugeExtOuParams {
     /// Exact conditional covariance `Cov(X_{t+dt}, U_{t+dt} | X_t, U_t)`.
     #[inline]
     pub fn covariance_xu(&self, dt: f64) -> f64 {
-        if dt <= 0.0 {
+        if dt <= 0.0 || self.rho == 0.0 || self.power.sigma == 0.0 || self.gas.sigma == 0.0 {
             return 0.0;
         }
-        self.rho
-            * self.power.sigma
-            * self.gas.sigma
-            * dt
-            * decay_ratio((self.power.alpha + self.gas.kappa) * dt)
+        let arg = (self.power.alpha + self.gas.kappa) * dt;
+        let power = self.rho * self.power.sigma;
+        let joint = power * self.gas.sigma;
+        let v = joint * dt * decay_ratio(arg);
+        if power.is_normal() && joint.is_normal() && v.is_normal() && arg.is_finite() {
+            v
+        } else {
+            let sum_rate = ScaledJetCoeff::from_f64(self.power.alpha)
+                + ScaledJetCoeff::from_f64(self.gas.kappa);
+            (decay_time_scaled(sum_rate, dt) * self.rho * self.power.sigma * self.gas.sigma)
+                .to_f64()
+        }
     }
 
     /// Exact discrete-step correlation between `X_{t+dt}` and `U_{t+dt}` for arbitrary `dt >= 0`.
     #[inline]
     pub fn effective_step_correlation(&self, dt: f64) -> f64 {
-        if dt <= 0.0 || self.power.sigma == 0.0 || self.gas.sigma == 0.0 {
+        if dt <= 0.0
+            || self.rho == 0.0
+            || self.power.sigma == 0.0
+            || self.gas.sigma == 0.0
+            || self.power.alpha == self.gas.kappa
+        {
             return self.rho;
         }
-        let d_sum = decay_ratio((self.power.alpha + self.gas.kappa) * dt);
-        let d_x = decay_ratio(2.0 * self.power.alpha * dt);
-        let d_u = decay_ratio(2.0 * self.gas.kappa * dt);
-        let denom = (d_x * d_u).sqrt();
-        if denom <= 0.0 {
-            self.rho
+        let sum_arg = (self.power.alpha + self.gas.kappa) * dt;
+        let x_arg = 2.0 * self.power.alpha * dt;
+        let u_arg = 2.0 * self.gas.kappa * dt;
+        let numerator = self.rho * decay_ratio(sum_arg);
+        let d_x = decay_ratio(x_arg);
+        let d_u = decay_ratio(u_arg);
+        let prod = d_x * d_u;
+        if sum_arg.is_finite()
+            && x_arg.is_finite()
+            && u_arg.is_finite()
+            && prod.is_normal()
+            && numerator.is_normal()
+        {
+            (numerator / prod.sqrt()).clamp(-1.0, 1.0)
         } else {
-            (self.rho * d_sum / denom).clamp(-1.0, 1.0)
+            let sum_rate = ScaledJetCoeff::from_f64(self.power.alpha)
+                + ScaledJetCoeff::from_f64(self.gas.kappa);
+            let t_sum = decay_time_scaled(sum_rate, dt);
+            let t_x = decay_time(self.power.alpha, dt, 2.0);
+            let t_u = decay_time(self.gas.kappa, dt, 2.0);
+            let denom = deviation(t_x * t_u);
+            if denom.is_zero() {
+                self.rho
+            } else {
+                ((t_sum * self.rho) / denom).to_f64().clamp(-1.0, 1.0)
+            }
         }
     }
 
@@ -724,19 +1038,11 @@ impl KlugeExtOuParams {
         let rho_dt = self.effective_step_correlation(dt);
         let z_u = rho_dt * z1 + ((1.0 - rho_dt) * (1.0 + rho_dt)).max(0.0).sqrt() * z2;
 
-        let ou_x = self.power.ou_params();
-        let x_next = ou_x.evolve_step(t0, state[0], dt, z1);
-        let u_next = self.gas.evolve_step(t0, state[2], dt, z_u);
-
-        let mut y_next = state[1] * (-self.power.beta * dt).exp();
-        let n_jumps = sample_poisson(self.power.jump_intensity * dt, rng_state);
-        for _ in 0..n_jumps {
-            let u_offset = next_open_uniform(rng_state);
-            let u_size = next_open_uniform(rng_state);
-            let jump_size = -u_size.ln() / self.power.eta;
-            y_next += (-self.power.beta * dt * u_offset).exp() * jump_size;
-        }
-        Ok([x_next, y_next, u_next])
+        let [x_next, y_next] =
+            self.power
+                .step_with_normal(t0, [state[0], state[1]], dt, z1, rng_state)?;
+        let u_next = self.gas.exact_mean(t0, state[2], dt) + self.gas.std_deviation(dt) * z_u;
+        Ok([x_next, y_next, finite(u_next)?])
     }
 
     /// Simulates `n_paths` coupled factor and spot paths along sorted `times >= 0`.
@@ -762,6 +1068,11 @@ impl KlugeExtOuParams {
                 "KlugeExtOuParams::simulate_paths requires valid sorted times, matching finite shapes, and n_paths > 0".into(),
             ));
         }
+        let row = times
+            .len()
+            .saturating_mul(size_of::<[f64; 5]>())
+            .saturating_add(2 * size_of::<Vec<f64>>());
+        check_power_workspace(n_paths.saturating_mul(row))?;
         let mut rng_state = seed ^ 0xD1B5_4A32_D192_ED03;
         let mut factor_paths = Vec::with_capacity(n_paths);
         let mut spot_paths = Vec::with_capacity(n_paths);
@@ -773,8 +1084,8 @@ impl KlugeExtOuParams {
             for (idx, &t) in times.iter().enumerate() {
                 st = self.simulate_exact_step(prev_t, st, t - prev_t, &mut rng_state)?;
                 f_path.push(st);
-                let p_spot = (power_shapes[idx] + st[0] + st[1]).exp();
-                let g_spot = (gas_shapes[idx] + st[2]).exp();
+                let p_spot = positive_exp(power_shapes[idx] + st[0] + st[1])?;
+                let g_spot = positive_exp(gas_shapes[idx] + st[2])?;
                 s_path.push([p_spot, g_spot]);
                 prev_t = t;
             }
@@ -916,13 +1227,72 @@ impl GemanRoncoroniParams {
         (self.sig2 + self.a * c * c).max(0.0).sqrt()
     }
 
+    /// Exact conditional standard deviation over `[t0, t0 + dt]` for the below-threshold OU
+    /// diffusion `dX = -theta1 * X dt + sqrt(sig2 + a * cos^2(pi * t + b)) dW`.
     #[inline]
     pub fn std_deviation(&self, t0: f64, dt: f64) -> f64 {
         if dt <= 0.0 {
             return 0.0;
         }
-        let sig = self.diffusion(t0);
-        sig * (dt * decay_ratio(2.0 * self.theta1 * dt)).sqrt()
+        use std::f64::consts::{FRAC_1_SQRT_2, PI};
+        let root_time = deviation(decay_time(self.theta1, dt, 2.)).to_f64();
+        let base = (self.sig2 + self.a.min(0.)).sqrt();
+        if self.a == 0. {
+            return base * root_time;
+        }
+        // Express both signs of a as a base plus a nonnegative sine
+        // square. Center the phase in years before adding short offsets.
+        let shift = if self.a > 0. { 0.5 } else { 0. };
+        let start = (t0 - t0.round()) + shift;
+        let start = start - start.round();
+        let phase = |offset: f64| {
+            let step = offset - offset.round();
+            let half = (start + step).round() * 0.5;
+            (PI * ((start - half) + (step - half)) + self.b).sin_cos()
+        };
+        let norm = self.theta1.hypot(PI);
+        let (u, v) = (self.theta1 / norm, PI / norm);
+        let x = self.theta1 * dt;
+        let h = PI * dt;
+        let rms = if x >= 0.5 {
+            // Difference of two infinite-horizon integrals. Their closed
+            // forms are sums of squares, even at a zero of the seasonality.
+            let tail = |offset| {
+                let (q, r) = phase(offset);
+                q.hypot(u * q - v * r) * FRAC_1_SQRT_2
+            };
+            let end = tail(dt);
+            let ratio = (-x).exp() * tail(0.) / end;
+            end * (((1. - ratio) * (1. + ratio)) / -(-2. * x).exp_m1())
+                .max(0.)
+                .sqrt()
+        } else if !h.is_finite() {
+            FRAC_1_SQRT_2
+        } else {
+            // Center the integral to avoid cancelling nearby endpoints.
+            // Retain 1-sinc(h) and x*coth(x)-1 through their quadratic terms.
+            let sinc_loss = if h < 0.05 {
+                let h2 = h * h;
+                h2 * (1. / 6. - h2 * (1. / 120. - h2 * (1. / 5040. - h2 / 362_880.)))
+            } else {
+                1. - h.sin() / h
+            };
+            let coth_excess = if x < 0.05 {
+                let x2 = x * x;
+                x2 * (1. / 3. - x2 * (1. / 45. - x2 * (2. / 945. - x2 / 4725.)))
+            } else {
+                x / x.tanh() - 1.
+            };
+            let a = 2. * (0.5 * h).sin().powi(2);
+            let b = sinc_loss - coth_excess * (1. - sinc_loss);
+            let one_minus_cos = u * u * a + v * v * b;
+            let sin = u * v * (a - b);
+            let (q, r) = phase(0.5 * dt);
+            (q * q + one_minus_cos * (0.5 - q * q) + sin * q * r)
+                .max(0.)
+                .sqrt()
+        };
+        root_time * base.hypot(self.a.abs().sqrt() * rms)
     }
 
     /// Seasonal spike arrival intensity `lambda(t) in [0, theta2]`.
@@ -935,9 +1305,16 @@ impl GemanRoncoroniParams {
     /// Inverse CDF of the truncated exponential jump magnitude `J in [0, psi]` for `u in (0, 1)`.
     #[inline]
     pub fn sample_jump_magnitude(&self, u: f64) -> f64 {
-        let u_clamped = u.clamp(1e-16, 1.0 - 1e-16);
-        let cap_exp = (-self.theta3 * self.psi).exp_m1();
-        -(1.0 + u_clamped * cap_exp).ln() / self.theta3
+        let u = u.clamp(0., 1.);
+        if u == 1. {
+            return self.psi;
+        }
+        let exponent = self.theta3 * self.psi;
+        if exponent <= f64::EPSILON {
+            u * self.psi
+        } else {
+            -(u * (-exponent).exp_m1()).ln_1p() / self.theta3
+        }
     }
 
     /// Evolves log-spot `E` over `[t0, t0 + dt]` using exact seasonal-OU transition below threshold
@@ -975,15 +1352,15 @@ impl GemanRoncoroniParams {
             let mu_end = self.seasonal_shape(t0 + dt);
             let mut x_next = mu_end
                 + (-self.theta1 * dt).exp() * (x0 - mu_start)
-                + self.std_deviation(t_mid, dt) * z_normal;
+                + self.std_deviation(t0, dt) * z_normal;
             let intensity = self.jump_intensity(t_mid);
             // Equivalent to -ln(u_arrival) / intensity < dt, safe when intensity == 0.
             if intensity > 0.0 && u_arrival.clamp(1e-16, 1.0) > (-intensity * dt).exp() {
                 x_next += j_mag;
             }
-            Ok(x_next)
+            finite(x_next)
         } else {
-            Ok(x0 - j_mag)
+            finite(x0 - j_mag)
         }
     }
 
@@ -1019,6 +1396,6 @@ impl GemanRoncoroniParams {
     /// Simulates an electricity spot price path `S(t_k) = exp(E(t_k))` on sorted grid `times >= 0`.
     pub fn simulate_spot_path(&self, times: &[f64], seed: u64) -> Result<Vec<f64>, CommodityError> {
         let log_path = self.simulate_log_path(times, seed)?;
-        Ok(log_path.into_iter().map(f64::exp).collect())
+        log_path.into_iter().map(positive_exp).collect()
     }
 }

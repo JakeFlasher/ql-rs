@@ -1853,6 +1853,20 @@ fn calibrate_cam_com_vols_repricing_ift_jacobians_and_tape_rollback() {
         ));
         assert_eq!(TapeScope::with_active(|t| t.len()), before_len);
 
+        let mut unchanged = cam_t.clone();
+        let quotes = [
+            ComOptionQuote::atm_black_vol(1., 1.6, TapeVar::from_f64(80.), v1),
+            ComOptionQuote::atm_black_vol(2., 2.6, TapeVar::from_f64(80.), v2),
+        ];
+        assert!(matches!(
+            calibrate_cam_com_vols_in_place(&mut unchanged, 0, &dom_t, &quotes),
+            Err(CrossAssetError::CalendarArbitrage { step: 1, .. })
+        ));
+        assert_eq!(unchanged.com, cam_t.com);
+        assert!(unchanged.com[0].kappa().shares_recorded_node(&k_t));
+        assert!(unchanged.com[0].vols()[0].shares_recorded_node(&v1));
+        assert_eq!(TapeScope::with_active(|t| t.len()), before_len);
+
         // (b) Forward curve rejects maturity < horizon and extreme non-representable state_z:
         assert!(fc_t.forward_price(0.5).is_err());
         assert_eq!(TapeScope::with_active(|t| t.len()), before_len);
@@ -2307,4 +2321,193 @@ fn cam_com_calibration_dip_zero_strip_high_kappa_and_nan_forward_regressions() {
     assert!(fc.forward(f64::NAN).is_nan());
     assert!(fc.forward(f64::INFINITY).is_nan());
     assert!(fc.forward(f64::NEG_INFINITY).is_nan());
+}
+
+#[test]
+fn commodity_price_quotes_preserve_cash_scale_and_small_timing_drift() {
+    // When κc=κr=0, αr=.25, and delivery=T+1, the log forward
+    // adjustment is ρ ασT. A Black–Scholes yield of −ρ ασ gives
+    // the same distribution independently of CAM calibration.
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let curve = ql_curves::FlatForwardCurve::new(Date(1), c(0.));
+    let ir = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.25)).unwrap();
+    for (forward, sigma) in [(1e-180, 0.2), (1., 1e-20), (1e180, 1e-100), (1., 1e-200)] {
+        for rho in [-0.5, 0.5] {
+            for call in [true, false] {
+                let v = D::variable(1., 0) * sigma;
+                let quotes = [1., 2.].map(|t| {
+                    let pv = ql_vol::black_scholes_price(
+                        c(forward),
+                        c(forward),
+                        v,
+                        c(t),
+                        c(0.),
+                        -v * (0.25 * rho),
+                        call,
+                    );
+                    ComOptionQuote::price(t, t + 1., c(forward), None, call, pv)
+                });
+                let com = calibrate_cam_com_vols(0, c(0.), &curve, &ir, c(rho), &quotes).unwrap();
+                for &width in com.vols() {
+                    let fit = width / sigma;
+                    assert!(
+                        (fit.val - 1.).abs() < 1e-12
+                            && (fit.d1[0] - 1.).abs() < 1e-12
+                            && fit.d2[0][0].abs() < 1e-11,
+                        "{forward} {sigma} {rho} {call} {fit:?}"
+                    );
+                }
+            }
+        }
+        let q = ComOptionQuote::atm_black_vol(1., 1., c(forward), D::variable(1., 0) * sigma);
+        let com = calibrate_cam_com_vols(0, c(0.), &curve, &ir, c(0.), &[q]).unwrap();
+        let fit = com.vols()[0] / sigma;
+        assert!((fit.val - 1.).abs() < 1e-14 && (fit.d1[0] - 1.).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn commodity_strip_and_forward_width_remain_finite_outside_variance_range() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let curve = ql_curves::FlatForwardCurve::new(Date(1), c(0.));
+    let ir = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.25)).unwrap();
+    // With no timing drift the Black quote is the RMS forward volatility.
+    // Two equal strips telescope into the same flat-sigma variance integral.
+    for scale in [1e-200, 1e160] {
+        for delay in [0., 1.] {
+            let k = D::variable(0.2, 0);
+            let sigma = D::variable(1., 1) * scale;
+            let vol = |t: f64| {
+                sigma * (-k * delay).exp() * ((-(-k * (2. * t)).exp_m1()) / (k * (2. * t))).sqrt()
+            };
+            let quotes =
+                [1., 2.].map(|t| ComOptionQuote::atm_black_vol(t, t + delay, c(1.), vol(t)));
+            let com = calibrate_cam_com_vols(0, k, &curve, &ir, c(0.), &quotes).unwrap();
+            let fitted = com.vols()[1] / scale;
+            assert!(
+                (fitted.val - 1.).abs() < 1e-13
+                    && fitted.d1[0].abs() < 1e-13
+                    && (fitted.d1[1] - 1.).abs() < 1e-13
+                    && fitted.d2.iter().flatten().all(|v| v.abs() < 1e-12),
+                "{scale} {delay} {fitted:?}"
+            );
+            let model = CrossAssetModel::try_new(
+                vec![ir.clone()],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![com],
+                CrossAssetModel::identity_correlation(2),
+            )
+            .unwrap();
+            let e = AnalyticCrossAssetLgmComEngine::try_native(model, 0).unwrap();
+            let actual = e
+                .implied_volatility(0., 2., 2. + delay, CrossAssetLgmComPayoffMode::Native)
+                .unwrap();
+            let err = (actual - vol(2.)) / scale;
+            assert!(
+                err.val.abs() < 1e-13
+                    && err.d1.iter().all(|v| v.abs() < 1e-13)
+                    && err.d2.iter().flatten().all(|v| v.abs() < 1e-12),
+                "{scale} {delay} {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn adjacent_commodity_quotes_retain_parallel_and_decay_risk() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let curve = ql_curves::FlatForwardCurve::new(Date(1), c(0.));
+    let ir = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.)).unwrap();
+    // Differentiate T v² − exp(−2κ ΔT) (T−ΔT) v² as ΔT ↓ 0.
+    for kappa in [-0.3, 0., 0.2, 1.3] {
+        let k = D::variable(kappa, 0);
+        let v = D::variable(1., 1) * 0.2;
+        let quotes = [1., 1_f64.next_up()].map(|t| ComOptionQuote::atm_black_vol(t, t, c(1.), v));
+        let com = calibrate_cam_com_vols(0, k, &curve, &ir, c(0.), &quotes).unwrap();
+        let err = com.vols()[1] - v * (k * 2. + 1.).sqrt();
+        assert!(
+            err.val.abs() < 1e-14
+                && err.d1.iter().all(|v| v.abs() < 1e-13)
+                && err.d2.iter().flatten().all(|v| v.abs() < 1e-12),
+            "{kappa} {err:?}"
+        );
+    }
+}
+
+#[test]
+fn commodity_variance_uses_discounted_loadings_and_the_requested_interval() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let ir = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.)).unwrap();
+    // At kappa = 400, variance is (sigma exp(-400))²/800 up to
+    // exp(-800) relative error. With zero kappa it is sigma² T.
+    let damped = 1e180 * (-400_f64).exp();
+    for (kappa, sigma, t, delivery, variance) in [
+        (400., 1e180, 1., 2., damped * damped / 800.),
+        (
+            -400.,
+            1e-180,
+            1.,
+            1.,
+            (1e-180 * 400_f64.exp()).powi(2) / 800.,
+        ),
+        (0., 1e160, 1e-40, 1., 1e280),
+        (0., 1e-170, 1e40, 1e40, 1e-300),
+    ] {
+        let v = D::variable(1., 0) * sigma;
+        let com = ComSchwartzComponent::constant(0, c(kappa), v).unwrap();
+        let direct = com.integrated_forward_variance(0., t, delivery);
+        let model = CrossAssetModel::try_new(
+            vec![ir.clone()],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![com],
+            CrossAssetModel::identity_correlation(2),
+        )
+        .unwrap();
+        let engine = AnalyticCrossAssetLgmComEngine::try_native(model, 0).unwrap();
+        for value in [
+            direct,
+            engine.forward_commodity_variance(0., t, delivery).unwrap(),
+            engine.composite_variance(0., t, delivery).unwrap(),
+        ] {
+            let x = value / variance;
+            assert!(
+                (x.val - 1.).abs() < 1e-13
+                    && (x.d1[0] - 2.).abs() < 1e-13
+                    && (x.d2[0][0] - 2.).abs() < 1e-13,
+                "{kappa} {sigma} {x:?}"
+            );
+        }
+        if kappa > 0. {
+            let av = engine.average_commodity_variance(0., t, delivery).unwrap();
+            assert!((av.val / variance - 1.).abs() < 1e-13);
+            let surface = CamImpliedComVol::try_new(engine.model(), 0, 0.).unwrap();
+            let inst = surface.forward_instantaneous_vol(delivery).unwrap();
+            assert!((inst.val / (damped * (-400_f64).exp()) - 1.).abs() < 1e-13);
+        }
+    }
+    let com = ComSchwartzComponent::piecewise(0, c(0.), vec![1.], vec![D::variable(0., 0), c(0.)])
+        .unwrap();
+    let model = CrossAssetModel::try_new(
+        vec![ir],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![com],
+        CrossAssetModel::identity_correlation(2),
+    )
+    .unwrap();
+    let surface = CamImpliedComVol::try_new(&model, 0, 0.).unwrap();
+    assert_eq!(surface.forward_variance(2.).unwrap().d2[0][0], 2.);
+    assert_eq!(surface.average_variance(2.).unwrap().d2[0][0], 1.);
 }

@@ -119,6 +119,41 @@ fn finite_nonnegative_time_starts_at_reference_not_first_grid_row() {
 }
 
 #[test]
+fn two_node_term_smile_is_linear_across_the_full_finite_strike_range() {
+    let term = CapTermVolSurface::new(
+        reference(),
+        DayCounter::Act365Fixed,
+        dates()[..2].to_vec(),
+        vec![-f64::MAX, f64::MAX],
+        vec![vec![0.1, 0.3]; 2],
+    )
+    .unwrap();
+    for (strike, expected) in [(-f64::MAX, 0.1), (0., 0.2), (f64::MAX, 0.3)] {
+        close(
+            term.volatility(dates()[0], strike, false).unwrap(),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn exact_term_expiry_does_not_extrapolate_unrelated_smiles() {
+    let term = CapTermVolSurface::new(
+        reference(),
+        DayCounter::Act365Fixed,
+        dates()[..2].to_vec(),
+        vec![-1., 0., 1.],
+        vec![vec![0., 1., 2.], vec![1e20, 1., 1e20]],
+    )
+    .unwrap();
+    assert_eq!(term.volatility(dates()[0], 1e100, true), Ok(1e100));
+    assert_eq!(
+        term.volatility(dates()[1], 1e100, true),
+        Err(OptionletSurfaceError::InvalidVolatility)
+    );
+}
+
+#[test]
 fn rectangular_independent_axes_and_finite_quotes_are_required() {
     use OptionletSurfaceError::{InvalidGrid, InvalidVolatility};
     let d1 = d(2025, 1, 2);

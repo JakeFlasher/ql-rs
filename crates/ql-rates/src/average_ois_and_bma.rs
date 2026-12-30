@@ -3,8 +3,8 @@
 //! timing convexity adjustment, plus Dated Fixed-vs-SIFMA/BMA Municipal Weekly Reset Swaps
 //! (`DatedFixedBmaSwap`) with weekly Wednesday reset averaging and `implied_bma_ratio`.
 
-use ql_ad::{Real, TapeScope};
-use ql_curves::YieldTermStructure;
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
+use ql_curves::{YieldTermStructure, curve_time, forecast_log_growth};
 use ql_instruments::SwapType;
 use ql_models::{CrossAssetError, IrLgm1fParametrization};
 use ql_time::{
@@ -51,7 +51,7 @@ macro_rules! ensure {
 #[inline]
 fn yf(dc: &DayCounter, a: Date, b: Date) -> Res<f64> {
     ensure!(b >= a, BadDate("target date precedes reference date"));
-    let t = dc.year_fraction(a, b, None, None);
+    let t = curve_time(dc, a, b);
     ensure!(
         t.is_finite() && t >= 0.0,
         BadDate("invalid curve year fraction")
@@ -67,9 +67,7 @@ fn checked_df<T: Real, C: YieldTermStructure<T> + ?Sized>(
     label: &'static str,
 ) -> Res<T> {
     let t = yf(clock, curve.reference_date(), target)?;
-    let df = curve.discount_factor(t);
-    ensure!(df.all_lanes_finite() && df.val() > 0.0, Num(label));
-    Ok(df)
+    crate::checked_discount_factor(curve, t, label, BadDate, Num)
 }
 
 #[inline]
@@ -91,28 +89,65 @@ fn fixed_sign<T: Real>(swap_type: SwapType) -> T {
     }
 }
 
+// A past fixing is mandatory. Today's fixing is optional and future fixings are forecasts.
+fn known_fixing<T: Real>(
+    date: Date,
+    as_of: Date,
+    lookup: &mut impl FnMut(Date) -> Option<T>,
+) -> Res<Option<T>> {
+    if date > as_of {
+        return Ok(None);
+    }
+    match lookup(date) {
+        Some(r) if !r.all_lanes_finite() => Err(Num("non-finite historical fixing")),
+        None if date < as_of => Err(MissingFixing(date)),
+        other => Ok(other),
+    }
+}
+
+fn valid_period<T: Real>(start: Date, end: Date, pay: Date, fraction: f64, notional: T) -> bool {
+    start < end
+        && pay >= end
+        && fraction.is_finite()
+        && fraction > 0.
+        && notional.all_lanes_finite()
+        && notional.val() > 0.
+}
+
+fn weighted_rate<T: Real>(mut terms: Vec<(Wide, [T; 1])>, total: f64) -> T {
+    for (weight, _) in &mut terms {
+        *weight = *weight / total;
+    }
+    T::sum_products(&terms)
+}
+
+// Keep the fixed rate, index, timing adjustment and spread separate
+// until opposite signed cashflows have been netted.
+type CashTerms<T> = Vec<(Wide, [T; 4])>;
+
 fn eval_fixed_coupons<T: Real, D: YieldTermStructure<T> + ?Sized>(
-    coupons: &[(Date, T, T, f64)], // (payment_date, notional, rate, accrual_fraction)
+    coupons: impl Iterator<Item = (Date, T, T, f64)>, // (payment_date, notional, rate, accrual_fraction)
     as_of: Date,
     discount: &D,
     df_d_asof: T,
     clock: &DayCounter,
-) -> Res<(T, T)> {
-    let (mut pv, mut ann) = (T::zero(), T::zero());
-    for &(pay, notional, rate, tau) in coupons {
+) -> Res<(T, T, CashTerms<T>)> {
+    let mut ann = T::zero();
+    let mut terms = Vec::new();
+    for (pay, notional, rate, tau) in coupons {
         if pay <= as_of {
             continue;
         }
         let df = rel_df(discount, df_d_asof, pay, clock, "fixed payment df")?;
-        let n_tau_df = notional * tau * df;
-        ann += n_tau_df;
-        pv += n_tau_df * rate;
+        ann += notional * tau * df;
+        terms.push((Wide::from_f64(tau), [notional, T::one(), rate, df]));
     }
+    let pv = T::sum_products(&terms);
     ensure!(
         pv.all_lanes_finite() && ann.all_lanes_finite(),
         Num("fixed leg PV")
     );
-    Ok((pv, ann))
+    Ok((pv, ann, terms))
 }
 
 // =============================================================================
@@ -258,38 +293,44 @@ impl<T: Real> DatedAverageOis<T> {
         index_day_counter: DayCounter,
     ) -> Res<Self> {
         TapeScope::rollback_on_err(|| {
-            ensure!(
-                !fixed_coupons.is_empty() && !overnight_coupons.is_empty(),
-                BadTerm("average OIS requires non-empty fixed and overnight legs")
-            );
-            for c in &fixed_coupons {
-                let ok = c.accrual_start < c.accrual_end
-                    && c.payment_date >= c.accrual_end
-                    && c.accrual_fraction.is_finite()
-                    && c.accrual_fraction > 0.0
-                    && c.notional.all_lanes_finite()
-                    && c.notional.val() > 0.0
-                    && c.fixed_rate.all_lanes_finite();
-                ensure!(ok, BadTerm("invalid average OIS fixed coupon"));
-            }
-            for c in &overnight_coupons {
-                let ok = c.accrual_start < c.accrual_end
-                    && c.payment_date >= c.accrual_end
-                    && c.accrual_fraction.is_finite()
-                    && c.accrual_fraction > 0.0
-                    && c.notional.all_lanes_finite()
-                    && c.notional.val() > 0.0
-                    && c.gearing.all_lanes_finite()
-                    && c.spread.all_lanes_finite();
-                ensure!(ok, BadTerm("invalid average OIS overnight coupon"));
-            }
-            Ok(Self {
+            let swap = Self {
                 swap_type,
                 fixed_coupons,
                 overnight_coupons,
                 index_day_counter,
-            })
+            };
+            swap.validate()?;
+            Ok(swap)
         })
+    }
+
+    fn validate(&self) -> Res<()> {
+        ensure!(
+            !self.fixed_coupons.is_empty() && !self.overnight_coupons.is_empty(),
+            BadTerm("average OIS requires non-empty fixed and overnight legs")
+        );
+        for c in &self.fixed_coupons {
+            let ok = valid_period(
+                c.accrual_start,
+                c.accrual_end,
+                c.payment_date,
+                c.accrual_fraction,
+                c.notional,
+            ) && c.fixed_rate.all_lanes_finite();
+            ensure!(ok, BadTerm("invalid average OIS fixed coupon"));
+        }
+        for c in &self.overnight_coupons {
+            let ok = valid_period(
+                c.accrual_start,
+                c.accrual_end,
+                c.payment_date,
+                c.accrual_fraction,
+                c.notional,
+            ) && c.gearing.all_lanes_finite()
+                && c.spread.all_lanes_finite();
+            ensure!(ok, BadTerm("invalid average OIS overnight coupon"));
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -396,6 +437,7 @@ impl<T: Real> DatedAverageOis<T> {
         mut historical_fixing: impl FnMut(Date) -> Option<T>,
     ) -> Res<AverageOisValuation<T>> {
         TapeScope::rollback_on_err(|| {
+            self.validate()?;
             ensure!(
                 as_of >= discount_curve.reference_date() && as_of >= forward_curve.reference_date(),
                 BadDate("as_of precedes curve reference_date")
@@ -403,16 +445,16 @@ impl<T: Real> DatedAverageOis<T> {
             let df_d_asof = checked_df(discount_curve, as_of, curve_clock, "discount as_of df")?;
             let lgm = convexity_model.map(|m| m.to_lgm()).transpose()?;
 
-            let fixed_tuples: Vec<(Date, T, T, f64)> = self
+            let fixed = self
                 .fixed_coupons
                 .iter()
-                .map(|c| (c.payment_date, c.notional, c.fixed_rate, c.accrual_fraction))
-                .collect();
-            let (fixed_pv_u, fixed_annuity) =
-                eval_fixed_coupons(&fixed_tuples, as_of, discount_curve, df_d_asof, curve_clock)?;
+                .map(|c| (c.payment_date, c.notional, c.fixed_rate, c.accrual_fraction));
+            let (fixed_pv_u, fixed_annuity, mut terms) =
+                eval_fixed_coupons(fixed, as_of, discount_curve, df_d_asof, curve_clock)?;
 
-            let (mut on_pv_u, mut on_idx_pv_u, mut on_annuity, mut conv_pv_u) =
-                (T::zero(), T::zero(), T::zero(), T::zero());
+            let fixed_count = terms.len();
+            let mut spreads = Vec::new();
+            let (mut on_annuity, mut conv_pv_u) = (T::zero(), T::zero());
             let mut coupon_valuations = Vec::with_capacity(self.overnight_coupons.len());
 
             for c in &self.overnight_coupons {
@@ -444,10 +486,10 @@ impl<T: Real> DatedAverageOis<T> {
                 );
                 let lock_idx = n_p - 1 - c.rate_cutoff;
                 let t_pay = yf(curve_clock, as_of, c.payment_date)?;
-                let h_pay = lgm.as_ref().map(|m| m.h(t_pay));
 
                 let mut sum_w = 0.0_f64;
-                let (mut sum_unadj, mut sum_conv) = (T::zero(), T::zero());
+                let mut rates = Vec::with_capacity(n_p);
+                let mut sum_conv = T::zero();
                 let (mut n_known, mut n_proj) = (0usize, 0usize);
                 let mut locked_rate = (T::zero(), T::zero());
 
@@ -465,31 +507,11 @@ impl<T: Real> DatedAverageOis<T> {
                     } else {
                         let fix_date =
                             fixing_calendar.try_adjust(v0, BusinessDayConvention::Preceding)?;
-                        let resolved = if fix_date < as_of {
-                            let r = historical_fixing(fix_date).ok_or(MissingFixing(fix_date))?;
-                            ensure!(
-                                r.all_lanes_finite(),
-                                Num("non-finite historical overnight fixing")
-                            );
-                            n_known += 1;
-                            Some((r, T::zero()))
-                        } else if fix_date == as_of {
-                            if let Some(r) = historical_fixing(fix_date) {
-                                ensure!(
-                                    r.all_lanes_finite(),
-                                    Num("non-finite as_of overnight fixing")
-                                );
+                        match known_fixing(fix_date, as_of, &mut historical_fixing)? {
+                            Some(r) => {
                                 n_known += 1;
-                                Some((r, T::zero()))
-                            } else {
-                                None
+                                (r, T::zero())
                             }
-                        } else {
-                            None
-                        };
-
-                        match resolved {
-                            Some(pair) => pair,
                             None => {
                                 n_proj += 1;
                                 let val_start = fix_date;
@@ -506,22 +528,23 @@ impl<T: Real> DatedAverageOis<T> {
                                     val_tau.is_finite() && val_tau > 0.0,
                                     BadDate("non-positive overnight deposit value-date accrual")
                                 );
-                                let df0 = checked_df(
-                                    forward_curve,
+                                let growth = forecast_log_growth(
                                     val_start,
+                                    val_end,
+                                    forward_curve,
                                     curve_clock,
-                                    "ON start df",
-                                )?;
-                                let df1 =
-                                    checked_df(forward_curve, val_end, curve_clock, "ON end df")?;
-                                let r_fwd = (df0 - df1) / (df1 * val_tau);
-                                let dr = if let (Some(m), Some(hp)) = (&lgm, h_pay) {
+                                )
+                                .map_err(|_| Num("invalid overnight projection"))?;
+                                let r_fwd = growth.exp_m1() / val_tau;
+                                let dr = if let Some(m) = &lgm {
                                     let t_s = yf(curve_clock, as_of, val_start)?;
                                     let t_e = yf(curve_clock, as_of, val_end)?;
-                                    if t_s > 0.0 {
-                                        let (hs, he) = (m.h(t_s), m.h(t_e));
-                                        let expo = -(he - hs) * (hp - he) * m.zeta(t_s);
-                                        (df0 / df1) * expo.exp_m1() / val_tau
+                                    if t_s > 0.0 && t_e != t_pay {
+                                        let first = m.h_increment(t_s, t_e);
+                                        let expo = crate::multileg_lgm_solvers::lgm_payment_delay(
+                                            m, 0., t_s, first, t_pay, t_e,
+                                        );
+                                        growth.exp() * expo.exp_m1() / val_tau
                                     } else {
                                         T::zero()
                                     }
@@ -536,15 +559,19 @@ impl<T: Real> DatedAverageOis<T> {
                     if j == lock_idx {
                         locked_rate = (r_unadj, dr_conv);
                     }
-                    sum_unadj += r_unadj * d_j;
+                    rates.push((Wide::from_f64(d_j), [r_unadj]));
                     sum_conv += dr_conv * d_j;
                 }
 
                 ensure!(sum_w > 0.0, Num("zero total overnight weight"));
-                let unadj_avg = sum_unadj / sum_w;
+                let unadj_avg = weighted_rate(rates, sum_w);
                 let conv_rate = sum_conv / sum_w;
                 let arith_avg = unadj_avg + conv_rate;
-                let cpn_rate = c.gearing * arith_avg + c.spread;
+                let cpn_rate = T::sum_products(&[
+                    (Wide::from_f64(1.), [c.gearing, unadj_avg]),
+                    (Wide::from_f64(1.), [c.gearing, conv_rate]),
+                    (Wide::from_f64(1.), [T::one(), c.spread]),
+                ]);
                 let df_pay = rel_df(
                     discount_curve,
                     df_d_asof,
@@ -558,8 +585,10 @@ impl<T: Real> DatedAverageOis<T> {
                 let c_conv_npv = n_tau * c.gearing * conv_rate * df_pay;
 
                 on_annuity += n_tau * df_pay;
-                on_idx_pv_u += n_tau * c.gearing * arith_avg * df_pay;
-                on_pv_u += c_npv;
+                let w = Wide::from_f64(-c.accrual_fraction);
+                terms.push((w, [c.notional, c.gearing, unadj_avg, df_pay]));
+                terms.push((w, [c.notional, c.gearing, conv_rate, df_pay]));
+                spreads.push((w, [c.notional, T::one(), c.spread, df_pay]));
                 conv_pv_u += c_conv_npv;
 
                 coupon_valuations.push(AverageOisCouponValuation {
@@ -579,15 +608,17 @@ impl<T: Real> DatedAverageOis<T> {
                 });
             }
 
+            let fair_overnight_spread =
+                (on_annuity.val() > 0.0).then(|| T::sum_products(&terms) / on_annuity);
+            terms.extend(spreads);
+            let on_pv_u = -T::sum_products(&terms[fixed_count..]);
             let sgn_fix = fixed_sign::<T>(self.swap_type);
             let fixed_leg_npv = sgn_fix * fixed_pv_u;
             let overnight_leg_npv = -sgn_fix * on_pv_u;
-            let npv = fixed_leg_npv + overnight_leg_npv;
+            let npv = sgn_fix * T::sum_products(&terms);
             let fixed_leg_bps = sgn_fix * fixed_annuity * 1e-4;
             let overnight_leg_bps = -sgn_fix * on_annuity * 1e-4;
             let fair_fixed_rate = (fixed_annuity.val() > 0.0).then(|| on_pv_u / fixed_annuity);
-            let fair_overnight_spread =
-                (on_annuity.val() > 0.0).then(|| (fixed_pv_u - on_idx_pv_u) / on_annuity);
 
             let ok = [
                 npv,
@@ -779,34 +810,37 @@ pub fn bma_weekly_resets(
         BadDate("BMA coupon requires accrual_start < accrual_end")
     );
     // Date::EPOCH (day 0) is Thursday, so `days().rem_euclid(7)` is the offset since Thursday.
-    let offset = accrual_start.days().rem_euclid(7);
-    let mut thu = Date::from_days(accrual_start.days() - offset);
-    let mut resets =
-        Vec::with_capacity(((accrual_end.days() - accrual_start.days()) / 7 + 2) as usize);
+    let first = accrual_start.days();
+    let last = accrual_end.days();
+    // Require complete effective weeks even when the coupon clips both endpoints.
+    let first_thu = first
+        .checked_sub(first.rem_euclid(7))
+        .ok_or(TimeError::OutOfRange)?;
+    let end_thu = last
+        .checked_add((7 - last.rem_euclid(7)) % 7)
+        .ok_or(TimeError::OutOfRange)?;
+    let span = end_thu
+        .checked_sub(first_thu)
+        .ok_or(TimeError::OutOfRange)?;
+    let mut resets = Vec::with_capacity((span / 7) as usize);
 
-    while thu < accrual_end {
+    for day in (first_thu..end_thu).step_by(7) {
+        let thu = Date::from_days(day);
         let next_thu = thu.add_days(7);
         let wed = thu.add_days(-1);
         let fixing_date = bma_calendar.try_adjust(wed, BusinessDayConvention::Preceding)?;
         let sub_start = accrual_start.max(thu);
         let sub_end = accrual_end.min(next_thu);
         let days = sub_end.days() - sub_start.days();
-        if days > 0 {
-            resets.push(BmaWeeklyReset {
-                fixing_date,
-                effective_start: thu,
-                effective_end: next_thu,
-                accrual_start: sub_start,
-                accrual_end: sub_end,
-                weight_days: days as u32,
-            });
-        }
-        thu = next_thu;
+        resets.push(BmaWeeklyReset {
+            fixing_date,
+            effective_start: thu,
+            effective_end: next_thu,
+            accrual_start: sub_start,
+            accrual_end: sub_end,
+            weight_days: days as u32,
+        });
     }
-    ensure!(
-        !resets.is_empty(),
-        BadDate("BMA coupon produced zero weekly resets")
-    );
     Ok(resets)
 }
 
@@ -891,38 +925,44 @@ impl<T: Real> DatedFixedBmaSwap<T> {
         bma_index_day_counter: DayCounter,
     ) -> Res<Self> {
         TapeScope::rollback_on_err(|| {
-            ensure!(
-                !fixed_coupons.is_empty() && !bma_coupons.is_empty(),
-                BadTerm("fixed-BMA swap requires non-empty fixed and BMA legs")
-            );
-            for c in &fixed_coupons {
-                let ok = c.accrual_start < c.accrual_end
-                    && c.payment_date >= c.accrual_end
-                    && c.accrual_fraction.is_finite()
-                    && c.accrual_fraction > 0.0
-                    && c.notional.all_lanes_finite()
-                    && c.notional.val() > 0.0
-                    && c.fixed_rate.all_lanes_finite();
-                ensure!(ok, BadTerm("invalid fixed-BMA fixed coupon"));
-            }
-            for c in &bma_coupons {
-                let ok = c.accrual_start < c.accrual_end
-                    && c.payment_date >= c.accrual_end
-                    && c.accrual_fraction.is_finite()
-                    && c.accrual_fraction > 0.0
-                    && c.notional.all_lanes_finite()
-                    && c.notional.val() > 0.0
-                    && c.gearing.all_lanes_finite()
-                    && c.spread.all_lanes_finite();
-                ensure!(ok, BadTerm("invalid fixed-BMA floating coupon"));
-            }
-            Ok(Self {
+            let swap = Self {
                 swap_type,
                 fixed_coupons,
                 bma_coupons,
                 bma_index_day_counter,
-            })
+            };
+            swap.validate()?;
+            Ok(swap)
         })
+    }
+
+    fn validate(&self) -> Res<()> {
+        ensure!(
+            !self.fixed_coupons.is_empty() && !self.bma_coupons.is_empty(),
+            BadTerm("fixed-BMA swap requires non-empty fixed and BMA legs")
+        );
+        for c in &self.fixed_coupons {
+            let ok = valid_period(
+                c.accrual_start,
+                c.accrual_end,
+                c.payment_date,
+                c.accrual_fraction,
+                c.notional,
+            ) && c.fixed_rate.all_lanes_finite();
+            ensure!(ok, BadTerm("invalid fixed-BMA fixed coupon"));
+        }
+        for c in &self.bma_coupons {
+            let ok = valid_period(
+                c.accrual_start,
+                c.accrual_end,
+                c.payment_date,
+                c.accrual_fraction,
+                c.notional,
+            ) && c.gearing.all_lanes_finite()
+                && c.spread.all_lanes_finite();
+            ensure!(ok, BadTerm("invalid fixed-BMA floating coupon"));
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1022,6 +1062,7 @@ impl<T: Real> DatedFixedBmaSwap<T> {
         mut historical_bma_fixing: impl FnMut(Date) -> Option<T>,
     ) -> Res<FixedBmaSwapValuation<T>> {
         TapeScope::rollback_on_err(|| {
+            self.validate()?;
             ensure!(
                 as_of >= discount_curve.reference_date()
                     && as_of >= bma_forward_curve.reference_date()
@@ -1030,16 +1071,16 @@ impl<T: Real> DatedFixedBmaSwap<T> {
             );
             let df_d_asof = checked_df(discount_curve, as_of, curve_clock, "discount as_of df")?;
 
-            let fixed_tuples: Vec<(Date, T, T, f64)> = self
+            let fixed = self
                 .fixed_coupons
                 .iter()
-                .map(|c| (c.payment_date, c.notional, c.fixed_rate, c.accrual_fraction))
-                .collect();
-            let (fixed_pv_u, fixed_annuity) =
-                eval_fixed_coupons(&fixed_tuples, as_of, discount_curve, df_d_asof, curve_clock)?;
+                .map(|c| (c.payment_date, c.notional, c.fixed_rate, c.accrual_fraction));
+            let (fixed_pv_u, fixed_annuity, mut terms) =
+                eval_fixed_coupons(fixed, as_of, discount_curve, df_d_asof, curve_clock)?;
 
-            let (mut bma_pv_u, mut bma_annuity, mut taxable_pv_u, mut taxable_annuity) =
-                (T::zero(), T::zero(), T::zero(), T::zero());
+            let fixed_count = terms.len();
+            let (mut bma_annuity, mut taxable_pv_u, mut taxable_annuity) =
+                (T::zero(), T::zero(), T::zero());
             let mut coupon_valuations = Vec::with_capacity(self.bma_coupons.len());
 
             for c in &self.bma_coupons {
@@ -1060,51 +1101,16 @@ impl<T: Real> DatedFixedBmaSwap<T> {
 
                 let resets = bma_weekly_resets(c.accrual_start, c.accrual_end, bma_calendar)?;
                 let mut total_days = 0u32;
-                let mut weighted_sum = T::zero();
+                let mut rates = Vec::with_capacity(resets.len());
                 let (mut n_known, mut n_proj) = (0usize, 0usize);
 
                 for r in &resets {
                     total_days += r.weight_days;
-                    let rate_w = if r.fixing_date < as_of {
-                        let fix = historical_bma_fixing(r.fixing_date)
-                            .ok_or(MissingFixing(r.fixing_date))?;
-                        ensure!(
-                            fix.all_lanes_finite(),
-                            Num("non-finite historical BMA fixing")
-                        );
+                    let rate_w = if let Some(fix) =
+                        known_fixing(r.fixing_date, as_of, &mut historical_bma_fixing)?
+                    {
                         n_known += 1;
                         fix
-                    } else if r.fixing_date == as_of {
-                        if let Some(fix) = historical_bma_fixing(r.fixing_date) {
-                            ensure!(fix.all_lanes_finite(), Num("non-finite as_of BMA fixing"));
-                            n_known += 1;
-                            fix
-                        } else {
-                            n_proj += 1;
-                            let w_tau = self.bma_index_day_counter.year_fraction(
-                                r.effective_start,
-                                r.effective_end,
-                                None,
-                                None,
-                            );
-                            ensure!(
-                                w_tau.is_finite() && w_tau > 0.0,
-                                BadDate("BMA weekly accrual")
-                            );
-                            let p0 = checked_df(
-                                bma_forward_curve,
-                                r.effective_start,
-                                curve_clock,
-                                "BMA df0",
-                            )?;
-                            let p1 = checked_df(
-                                bma_forward_curve,
-                                r.effective_end,
-                                curve_clock,
-                                "BMA df1",
-                            )?;
-                            (p0 - p1) / (p1 * w_tau)
-                        }
                     } else {
                         n_proj += 1;
                         let w_tau = self.bma_index_day_counter.year_fraction(
@@ -1117,22 +1123,22 @@ impl<T: Real> DatedFixedBmaSwap<T> {
                             w_tau.is_finite() && w_tau > 0.0,
                             BadDate("BMA weekly accrual")
                         );
-                        let p0 = checked_df(
-                            bma_forward_curve,
+                        forecast_log_growth(
                             r.effective_start,
+                            r.effective_end,
+                            bma_forward_curve,
                             curve_clock,
-                            "BMA df0",
-                        )?;
-                        let p1 =
-                            checked_df(bma_forward_curve, r.effective_end, curve_clock, "BMA df1")?;
-                        (p0 - p1) / (p1 * w_tau)
+                        )
+                        .map_err(|_| Num("invalid BMA projection"))?
+                        .exp_m1()
+                            / w_tau
                     };
-                    weighted_sum += rate_w * f64::from(r.weight_days);
+                    rates.push((Wide::from_f64(f64::from(r.weight_days)), [rate_w]));
                 }
 
                 ensure!(total_days > 0, Num("zero total BMA period days"));
-                let bma_avg = weighted_sum / f64::from(total_days);
-                let cpn_rate = c.gearing * bma_avg + c.spread;
+                let bma_avg = weighted_rate(rates, f64::from(total_days));
+                let cpn_rate = c.gearing.mul_add(bma_avg, c.spread);
                 let df_pay = rel_df(
                     discount_curve,
                     df_d_asof,
@@ -1147,14 +1153,14 @@ impl<T: Real> DatedFixedBmaSwap<T> {
                 // Equivalent taxable floating coupon on [max(accrual_start, as_of), accrual_end] for implied_bma_ratio.
                 let tax_start = c.accrual_start.max(as_of);
                 if c.accrual_end > tax_start {
-                    let pt0 =
-                        checked_df(taxable_forward_curve, tax_start, curve_clock, "taxable df0")?;
-                    let pt1 = checked_df(
-                        taxable_forward_curve,
+                    let growth = forecast_log_growth(
+                        tax_start,
                         c.accrual_end,
+                        taxable_forward_curve,
                         curve_clock,
-                        "taxable df1",
-                    )?;
+                    )
+                    .map_err(|_| Num("invalid taxable projection"))?
+                    .exp_m1();
                     let rem_tau = self.bma_index_day_counter.year_fraction(
                         tax_start,
                         c.accrual_end,
@@ -1170,12 +1176,14 @@ impl<T: Real> DatedFixedBmaSwap<T> {
                     if rem_tau > 0.0 && full_tau > 0.0 {
                         let w_tax = n_tau * (rem_tau / full_tau).clamp(0.0, 1.0) * df_pay;
                         taxable_annuity += w_tax;
-                        taxable_pv_u += w_tax * ((pt0 - pt1) / (pt1 * rem_tau));
+                        taxable_pv_u += w_tax * (growth / rem_tau);
                     }
                 }
 
                 bma_annuity += n_tau * df_pay;
-                bma_pv_u += c_npv;
+                let w = Wide::from_f64(-c.accrual_fraction);
+                terms.push((w, [c.notional, c.gearing, bma_avg, df_pay]));
+                terms.push((w, [c.notional, T::one(), c.spread, df_pay]));
                 coupon_valuations.push(FixedBmaCouponValuation {
                     bma_average_rate: bma_avg,
                     coupon_rate: cpn_rate,
@@ -1191,8 +1199,9 @@ impl<T: Real> DatedFixedBmaSwap<T> {
 
             let sgn_fix = fixed_sign::<T>(self.swap_type);
             let fixed_leg_npv = sgn_fix * fixed_pv_u;
+            let bma_pv_u = -T::sum_products(&terms[fixed_count..]);
             let bma_leg_npv = -sgn_fix * bma_pv_u;
-            let npv = fixed_leg_npv + bma_leg_npv;
+            let npv = sgn_fix * T::sum_products(&terms);
             let fixed_leg_bps = sgn_fix * fixed_annuity * 1e-4;
             let bma_leg_bps = -sgn_fix * bma_annuity * 1e-4;
             let fair_fixed_rate = (fixed_annuity.val() > 0.0).then(|| bma_pv_u / fixed_annuity);
@@ -1200,7 +1209,7 @@ impl<T: Real> DatedFixedBmaSwap<T> {
                 && taxable_annuity.val() > 0.0)
                 .then(|| (taxable_pv_u / taxable_annuity) * (bma_annuity / fixed_annuity));
             let implied_bma_ratio = match (fair_fixed_rate, taxable_fair_fixed_rate) {
-                (Some(bf), Some(tf)) if tf.val().abs() > 1e-14 => Some(bf / tf),
+                (Some(bf), Some(tf)) if tf.val() != 0. => Some(bf / tf),
                 _ => None,
             };
 

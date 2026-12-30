@@ -65,89 +65,6 @@ fn mandatory_conversion_ratios(payoff: &MandatoryConvertiblePayoffKind) -> (f64,
     }
 }
 
-fn mandatory_option_leg<T: Real>(
-    spot: T,
-    volatility: T,
-    maturity_years: f64,
-    risk_free_rate: f64,
-    dividend_yield: f64,
-    payoff: &MandatoryConvertiblePayoffKind,
-) -> T {
-    let strike_time = T::from_f64(maturity_years);
-    let rate = T::from_f64(risk_free_rate);
-    let dividend = T::from_f64(dividend_yield);
-    match *payoff {
-        MandatoryConvertiblePayoffKind::Percs {
-            conversion_ratio,
-            cap_price,
-        } => {
-            -T::from_f64(conversion_ratio)
-                * ql_vol::black_scholes_price(
-                    spot,
-                    T::from_f64(cap_price),
-                    volatility,
-                    strike_time,
-                    rate,
-                    dividend,
-                    true,
-                )
-        }
-        MandatoryConvertiblePayoffKind::Decs {
-            par_amount,
-            lower_conversion_price,
-            upper_conversion_price,
-        } => {
-            let r_high = par_amount / lower_conversion_price;
-            let r_low = par_amount / upper_conversion_price;
-            -T::from_f64(r_high)
-                * ql_vol::black_scholes_price(
-                    spot,
-                    T::from_f64(lower_conversion_price),
-                    volatility,
-                    strike_time,
-                    rate,
-                    dividend,
-                    true,
-                )
-                + T::from_f64(r_low)
-                    * ql_vol::black_scholes_price(
-                        spot,
-                        T::from_f64(upper_conversion_price),
-                        volatility,
-                        strike_time,
-                        rate,
-                        dividend,
-                        true,
-                    )
-        }
-    }
-}
-
-fn mandatory_total_value<T: Real>(spec: &MandatoryConvertibleSpec, spot: T, volatility: T) -> T {
-    let discount_rate = spec.risk_free_rate + spec.credit_spread;
-    let coupon_pv = spec
-        .coupon_schedule
-        .iter()
-        .copied()
-        .fold(T::zero(), |sum, (time, amount)| {
-            sum + T::from_f64(amount) * (-(T::from_f64(discount_rate) * time)).exp()
-        });
-    let (upper_ratio, _) = mandatory_conversion_ratios(&spec.payoff);
-    let equity_leg = T::from_f64(upper_ratio)
-        * spot
-        * (-(T::from_f64(spec.dividend_yield) * spec.maturity_years)).exp();
-    coupon_pv
-        + equity_leg
-        + mandatory_option_leg(
-            spot,
-            volatility,
-            spec.maturity_years,
-            spec.risk_free_rate,
-            spec.dividend_yield,
-            &spec.payoff,
-        )
-}
-
 /// Price a variable-ratio mandatory convertible (PERCS or DECS/PRIDES).
 pub fn price_mandatory_convertible_decs_percs(
     spec: &MandatoryConvertibleSpec,
@@ -216,34 +133,64 @@ pub fn price_mandatory_convertible_decs_percs(
         .coupon_schedule
         .iter()
         .copied()
+        .filter(|&(_, amount)| amount > 0.0)
         .map(|(time, amount)| amount * (-discount_rate * time).exp())
         .sum::<f64>();
-    let forward_equity_leg_pv =
-        upper_conversion_ratio * spec.spot * (-spec.dividend_yield * spec.maturity_years).exp();
-    let embedded_option_leg_pv = mandatory_option_leg::<f64>(
-        spec.spot,
-        spec.volatility,
-        spec.maturity_years,
-        spec.risk_free_rate,
-        spec.dividend_yield,
-        &spec.payoff,
-    );
-    let total_price = fixed_income_coupon_pv + forward_equity_leg_pv + embedded_option_leg_pv;
-
-    let spot_ad = Dual2::<1>::variable(spec.spot, 0);
-    let value_spot = mandatory_total_value(spec, spot_ad, Dual2::<1>::from_f64(spec.volatility));
-    let vol_ad = Dual::<1>::variable(spec.volatility, 0);
-    let value_vol = mandatory_total_value(spec, Dual::<1>::from_f64(spec.spot), vol_ad);
-    if !total_price.is_finite()
-        || !fixed_income_coupon_pv.is_finite()
-        || !forward_equity_leg_pv.is_finite()
-        || !embedded_option_leg_pv.is_finite()
-        || !upper_conversion_ratio.is_finite()
-        || !lower_conversion_ratio.is_finite()
-        || !value_spot.d1[0].is_finite()
-        || !value_spot.d2[0][0].is_finite()
-        || !value_vol.d[0].is_finite()
-    {
+    type D = Dual2<2>;
+    let spot = D::variable(spec.spot, 0);
+    let vol = D::variable(spec.volatility, 1);
+    let t = D::from_f64(spec.maturity_years);
+    let rate = D::from_f64(spec.risk_free_rate);
+    let dividend = D::from_f64(spec.dividend_yield);
+    let forward = spot * (-spec.dividend_yield * spec.maturity_years).exp();
+    let cap = D::from_f64(match spec.payoff {
+        MandatoryConvertiblePayoffKind::Percs { cap_price, .. } => cap_price,
+        MandatoryConvertiblePayoffKind::Decs {
+            lower_conversion_price,
+            ..
+        } => lower_conversion_price,
+    });
+    let pv_cap = cap * (-spec.risk_free_rate * spec.maturity_years).exp();
+    let call = |strike| ql_vol::black_scholes_price(spot, strike, vol, t, rate, dividend, true);
+    // min(S_T,K) is prepaid stock less a call, or cash less a put.
+    // Subtract only the OTM leg. At very high volatility even the OTM
+    // premium can absorb its entire base, so add the two digital legs.
+    let (mut capped, short_call) = if forward.val() <= pv_cap.val() {
+        let c = call(cap);
+        (forward - c, -c.val())
+    } else {
+        let v = pv_cap - ql_vol::black_scholes_price(spot, cap, vol, t, rate, dividend, false);
+        (v, v.val() - forward.val())
+    };
+    if capped.val() < 0.5 * forward.val().min(pv_cap.val()) {
+        capped = -spot * ql_vol::black_scholes_delta(spot, cap, vol, t, rate, dividend, false)
+            - cap * ql_vol::black_scholes_delta(cap, spot, vol, t, dividend, rate, false);
+    }
+    let upside = match spec.payoff {
+        MandatoryConvertiblePayoffKind::Percs { .. } => D::zero(),
+        MandatoryConvertiblePayoffKind::Decs {
+            upper_conversion_price,
+            ..
+        } => call(D::from_f64(upper_conversion_price)) * lower_conversion_ratio,
+    };
+    let equity = capped * upper_conversion_ratio + upside;
+    let forward_equity_leg_pv = upper_conversion_ratio * forward.val();
+    let embedded_option_leg_pv = upper_conversion_ratio * short_call + upside.val();
+    let total_price = fixed_income_coupon_pv + equity.val();
+    let delta = equity.d1[0];
+    let gamma = equity.d2[0][0];
+    let vega = equity.d1[1];
+    if !all_finite(&[
+        total_price,
+        fixed_income_coupon_pv,
+        forward_equity_leg_pv,
+        embedded_option_leg_pv,
+        upper_conversion_ratio,
+        lower_conversion_ratio,
+        delta,
+        gamma,
+        vega,
+    ]) {
         return Err(crate::errors::CbPricingError::NonFiniteResult);
     }
     Ok(MandatoryConvertibleValuationReport {
@@ -251,9 +198,9 @@ pub fn price_mandatory_convertible_decs_percs(
         forward_equity_leg_pv,
         embedded_option_leg_pv,
         total_price,
-        delta: value_spot.d1[0],
-        gamma: value_spot.d2[0][0],
-        vega: value_vol.d[0],
+        delta,
+        gamma,
+        vega,
         upper_conversion_ratio,
         lower_conversion_ratio,
     })
@@ -292,17 +239,92 @@ pub struct AccretingLyonReport {
     pub accreting_yield_dv01: f64,
 }
 
-fn lyon_max<T: Real>(left: T, right: T) -> T {
-    if left.val() >= right.val() {
-        left
-    } else {
-        right
+struct CrrGrid {
+    dt: f64,
+    jump: f64,
+    p: f64,
+    df: f64,
+}
+
+impl CrrGrid {
+    fn new(
+        steps: usize,
+        maturity: f64,
+        sigma: f64,
+        rate: f64,
+        yield_rate: f64,
+    ) -> Result<Self, crate::errors::CcbError> {
+        let dt = maturity / steps as f64;
+        let jump = sigma * dt.sqrt();
+        let carry = (rate - yield_rate) * dt;
+        if steps == 0
+            || !dt.is_finite()
+            || dt <= 0.0
+            || !jump.is_finite()
+            || jump <= 0.0
+            || !carry.is_finite()
+            || carry.abs() > jump
+        {
+            return Err(crate::errors::CcbError::InvalidRequest(
+                "inadmissible CRR step for structural convertible".into(),
+            ));
+        }
+        let p = ql_math::scaled_math::crr_probability(carry, jump);
+        let df = (-rate * dt).exp();
+        if !(0.0..=1.0).contains(&p) || !df.is_finite() {
+            return Err(crate::errors::CcbError::NonFiniteResult);
+        }
+        Ok(Self { dt, jump, p, df })
+    }
+    fn multiplier(&self, n: usize, j: usize) -> f64 {
+        ((2.0 * j as f64 - n as f64) * self.jump).exp()
+    }
+    fn expected<T: Real>(&self, down: T, up: T) -> T {
+        up * self.p + down * (1.0 - self.p)
     }
 }
 
-/// Evaluate the generic CRR/TF tree used by the accreting LYON report.
-/// `include_equity` toggles conversion and issuer-call features while
-/// `include_puts` toggles holder puts on their nearest tree dates.
+// Generic callers can supply dimensions outside the checked report's range.
+fn tree_row<T: Copy>(steps: usize, initial: T) -> Option<Vec<T>> {
+    let n = steps.checked_add(1)?;
+    let mut row = Vec::new();
+    row.try_reserve_exact(n).ok()?;
+    row.resize(n, initial);
+    Some(row)
+}
+
+fn lyon_puts(spec: &AccretingLyonSpec, steps: usize, dt: f64) -> [usize; 3] {
+    spec.put_dates_years.map(|t| {
+        let k = (t / dt).round() as usize;
+        if t > 0.0 && t < spec.maturity_years && k < steps {
+            k
+        } else {
+            0
+        }
+    })
+}
+
+// With no conversion or call the debt path is deterministic. Discount
+// each available exercise value to today and prefer continuation on ties.
+fn lyon_floor<T: Real>(spec: &AccretingLyonSpec, yield_rate: T, puts: [usize; 3], dt: f64) -> T {
+    let pv = |t: f64| {
+        T::from_f64(spec.issue_price)
+            * ((yield_rate - spec.risk_free_rate - spec.credit_spread) * t).exp()
+    };
+    let mut best = pv(spec.maturity_years);
+    for k in puts {
+        if k > 0 {
+            let exercise = pv(k as f64 * dt);
+            if exercise.val() > best.val() {
+                best = exercise;
+            }
+        }
+    }
+    best
+}
+
+/// Evaluate the generic CRR/TF tree for a LYON. Puts use the nearest
+/// interior tree dates. The scalar API returns NaN on an inadmissible grid.
 pub fn eval_lyon_tree<T: Real>(
     spot: T,
     accreting_yield: T,
@@ -311,95 +333,79 @@ pub fn eval_lyon_tree<T: Real>(
     include_puts: bool,
 ) -> T {
     let steps = spec.steps.max(8);
-    let dt = spec.maturity_years / steps as f64;
-    let up = (spec.volatility * dt.sqrt()).exp();
-    let down = 1.0 / up.max(1e-15);
-    let growth = ((spec.risk_free_rate - spec.dividend_yield) * dt).exp();
-    let probability = if (up - down).abs() <= 1e-15 {
-        0.5
-    } else {
-        ((growth - down) / (up - down)).clamp(0.0, 1.0)
+    let Ok(grid) = CrrGrid::new(
+        steps,
+        spec.maturity_years,
+        spec.volatility,
+        spec.risk_free_rate,
+        spec.dividend_yield,
+    ) else {
+        return T::from_f64(f64::NAN);
     };
-    let df_rf = (-spec.risk_free_rate * dt).exp();
-    let df_credit = (-(spec.risk_free_rate + spec.credit_spread) * dt).exp();
-    let mut put_steps = vec![false; steps + 1];
-    if include_puts {
-        for put_date in spec.put_dates_years.iter().copied() {
-            if put_date > 0.0 && put_date < spec.maturity_years {
-                let index = ((put_date / dt).round() as usize).min(steps);
-                if index > 0 && index < steps {
-                    put_steps[index] = true;
-                }
-            }
-        }
+    let puts = if include_puts {
+        lyon_puts(spec, steps, grid.dt)
+    } else {
+        [0; 3]
+    };
+    if !include_equity {
+        return lyon_floor(spec, accreting_yield, puts, grid.dt);
     }
+    lyon_rollback(spot, accreting_yield, spec, steps, &grid, puts)
+}
 
-    let mut values = vec![T::zero(); steps + 1];
-    let mut bonds = vec![T::zero(); steps + 1];
-    let terminal_accreted =
-        T::from_f64(spec.issue_price) * (accreting_yield * spec.maturity_years).exp();
-    for j in 0..=steps {
-        let stock_multiplier = up.powi(j as i32) * down.powi((steps - j) as i32);
-        let stock = spot * T::from_f64(stock_multiplier);
-        let conversion = T::from_f64(spec.conversion_ratio) * stock;
-        if include_equity && conversion.val() >= terminal_accreted.val() {
-            values[j] = conversion;
-            bonds[j] = T::zero();
+fn lyon_rollback<T: Real>(
+    spot: T,
+    accreting_yield: T,
+    spec: &AccretingLyonSpec,
+    steps: usize,
+    grid: &CrrGrid,
+    puts: [usize; 3],
+) -> T {
+    let Some(mut row) = tree_row(steps, (T::zero(), T::zero())) else {
+        return T::from_f64(f64::NAN);
+    };
+    let conversion = |n, j| (spot * grid.multiplier(n, j)) * spec.conversion_ratio;
+    let principal = |t: f64| T::from_f64(spec.issue_price) * (accreting_yield * t).exp();
+    let maturity = principal(spec.maturity_years);
+    for (j, pair) in row.iter_mut().enumerate() {
+        let shares = conversion(steps, j);
+        *pair = if shares.val() >= maturity.val() {
+            (shares, T::zero())
         } else {
-            values[j] = terminal_accreted;
-            bonds[j] = terminal_accreted;
-        }
+            (maturity, maturity)
+        };
     }
-
-    for index in (0..steps).rev() {
-        let time = index as f64 * dt;
-        let accreted = T::from_f64(spec.issue_price) * (accreting_yield * time).exp();
-        let mut next_values = vec![T::zero(); index + 1];
-        let mut next_bonds = vec![T::zero(); index + 1];
-        for node in 0..=index {
-            let expected_value = T::from_f64(probability) * values[node + 1]
-                + T::from_f64(1.0 - probability) * values[node];
-            let expected_bond = T::from_f64(probability) * bonds[node + 1]
-                + T::from_f64(1.0 - probability) * bonds[node];
-            let discounted_bond = T::from_f64(df_credit) * expected_bond;
-            let mut value = T::from_f64(df_rf) * (expected_value - expected_bond) + discounted_bond;
-            let mut bond = discounted_bond;
-
-            if include_puts && put_steps[index] && value.val() < accreted.val() {
+    let df_credit = (-(spec.risk_free_rate + spec.credit_spread) * grid.dt).exp();
+    for n in (0..steps).rev() {
+        let time = n as f64 * grid.dt;
+        let put = n > 0 && puts.contains(&n);
+        let accreted = principal(time);
+        let callable = time >= spec.call_protection_years;
+        let call = accreted * (1.0 + spec.call_premium_over_accreted_pct);
+        for j in 0..=n {
+            let expected = grid.expected(row[j].0, row[j + 1].0);
+            let expected_cash = grid.expected(row[j].1, row[j + 1].1);
+            let mut cash = expected_cash * df_credit;
+            let mut value = (expected - expected_cash) * grid.df + cash;
+            if put && value.val() < accreted.val() {
                 value = accreted;
-                bond = accreted;
+                cash = accreted;
             }
-
-            if include_equity {
-                let stock_multiplier = up.powi(node as i32) * down.powi((index - node) as i32);
-                let stock = spot * T::from_f64(stock_multiplier);
-                let conversion = T::from_f64(spec.conversion_ratio) * stock;
-                if index as f64 * dt + 1e-12 >= spec.call_protection_years {
-                    let call_price =
-                        accreted * T::from_f64(1.0 + spec.call_premium_over_accreted_pct);
-                    let cap = lyon_max(call_price, conversion);
-                    if value.val() > cap.val() {
-                        if conversion.val() >= call_price.val() {
-                            value = conversion;
-                            bond = T::zero();
-                        } else {
-                            value = call_price;
-                            bond = bond.min_val(call_price).max_val(T::zero());
-                        }
-                    }
-                }
-                if conversion.val() >= value.val() {
-                    value = conversion;
-                    bond = T::zero();
-                }
+            // On a cash call there is no remaining equity exposure. The
+            // holder can still take shares at or above the called value.
+            if callable && value.val() > call.val() {
+                value = call;
+                cash = call;
             }
-            next_values[node] = value;
-            next_bonds[node] = bond;
+            let shares = conversion(n, j);
+            row[j] = if shares.val() >= value.val() {
+                (shares, T::zero())
+            } else {
+                (value, cash)
+            };
         }
-        values = next_values;
-        bonds = next_bonds;
     }
-    values[0]
+    row[0].0
 }
 
 /// Price an accreting putable/callable LYON and report its decomposition.
@@ -441,47 +447,35 @@ pub fn price_accreting_lyon_convertible(
         ));
     }
 
+    let grid = CrrGrid::new(
+        spec.steps,
+        spec.maturity_years,
+        spec.volatility,
+        spec.risk_free_rate,
+        spec.dividend_yield,
+    )?;
+    let puts = lyon_puts(spec, spec.steps, grid.dt);
     let maturity_accreted_par =
         spec.issue_price * (spec.accreting_yield * spec.maturity_years).exp();
-    let straight_accreting_bond_floor = eval_lyon_tree(
-        Dual::<1>::from_f64(spec.spot),
-        Dual::<1>::from_f64(spec.accreting_yield),
+    let straight_accreting_bond_floor = lyon_floor(spec, spec.accreting_yield, [0; 3], grid.dt);
+    let putable_bond_floor = lyon_floor(spec, spec.accreting_yield, puts, grid.dt);
+    let value = lyon_rollback(
+        Dual::<2>::variable(spec.spot, 0),
+        Dual::<2>::variable(spec.accreting_yield, 1),
         spec,
-        false,
-        false,
-    )
-    .val();
-    let putable_bond_floor = eval_lyon_tree(
-        Dual::<1>::from_f64(spec.spot),
-        Dual::<1>::from_f64(spec.accreting_yield),
-        spec,
-        false,
-        true,
-    )
-    .val();
-    let spot_ad = Dual::<1>::variable(spec.spot, 0);
-    let value_ad = eval_lyon_tree(
-        spot_ad,
-        Dual::<1>::from_f64(spec.accreting_yield),
-        spec,
-        true,
-        true,
+        spec.steps,
+        &grid,
+        puts,
     );
-    let yield_ad = eval_lyon_tree(
-        Dual::<1>::from_f64(spec.spot),
-        Dual::<1>::variable(spec.accreting_yield, 0),
-        spec,
-        true,
-        true,
-    );
-    let total_lyon_price = value_ad.val();
-    let delta = value_ad.d[0];
-    let accreting_yield_dv01 = 1e-4 * yield_ad.d[0];
+    let total_lyon_price = value.val();
+    let delta = value.d[0];
+    let accreting_yield_dv01 = 1e-4 * value.d[1];
     let embedded_put_value = putable_bond_floor - straight_accreting_bond_floor;
     let conversion_and_call_option_value = total_lyon_price - putable_bond_floor;
     let initial_parity = spec.conversion_ratio * spec.spot;
     let yield_to_maturity_if_unconverted =
-        (maturity_accreted_par / total_lyon_price).ln() / spec.maturity_years;
+        ql_math::scaled_math::log_ratio(maturity_accreted_par, total_lyon_price)
+            / spec.maturity_years;
     let outputs = [
         maturity_accreted_par,
         straight_accreting_bond_floor,
@@ -540,105 +534,120 @@ pub struct BrennanSchwartzFirmCbReport {
     pub total_equity_value: f64,
     pub implied_stock_price_per_share: f64,
     pub endogenous_dilution_factor: f64,
+    /// Straight junior claim with the same issuer call price.
     pub straight_risky_cb_floor_per_bond: f64,
     pub conversion_option_value_per_bond: f64,
     pub risk_neutral_bankruptcy_probability: f64,
     pub firm_asset_delta_per_bond: f64,
+    /// The checked report fails when implied equity has zero local asset delta.
     pub implied_stock_delta_per_bond: f64,
 }
 
-/// Evaluate the AD-generic CRR firm-value tree.  The returned values are the
-/// total convertible issue value, senior-debt value, and terminal
-/// risk-neutral bankruptcy probability.
+/// Evaluate the AD-generic CRR firm-value tree. The false branch excludes
+/// conversion and call. The reported default probability concerns insolvency
+/// at contractual maturity, before any early exercise. Invalid grids yield NaNs.
 pub fn eval_bs_firm_tree<T: Real>(
     firm_value: T,
     spec: &BrennanSchwartzFirmCbSpec,
     allow_conversion_and_call: bool,
 ) -> (T, T, f64) {
-    let steps = spec.steps;
-    let dt = spec.maturity_years / steps as f64;
-    let up = (spec.asset_volatility * dt.sqrt()).exp();
-    let down = 1.0 / up.max(1e-15);
-    let growth = ((spec.risk_free_rate - spec.asset_payout_yield) * dt).exp();
-    let probability = ((growth - down) / (up - down).max(1e-15)).clamp(0.0, 1.0);
-    let one_minus_probability = 1.0 - probability;
-    let discount = (-spec.risk_free_rate * dt).exp();
-    let cb_issue_face = spec.cb_bonds_outstanding * spec.cb_par_per_bond;
-    let senior_face = spec.senior_debt_total_face;
-    let coupon_step = spec.cb_bonds_outstanding * spec.cb_annual_coupon_per_bond * dt;
-    let dilution = spec.cb_bonds_outstanding * spec.conversion_ratio_per_bond
-        / (spec.initial_shares_outstanding
-            + spec.cb_bonds_outstanding * spec.conversion_ratio_per_bond);
-
-    let mut values = vec![T::zero(); steps + 1];
-    let mut senior = vec![T::zero(); steps + 1];
-    let mut bankruptcy_probability = 0.0;
-    let mut terminal_probabilities = vec![0.0_f64; steps + 1];
-    if one_minus_probability <= 1e-14 {
-        terminal_probabilities[steps] = 1.0;
-    } else {
-        terminal_probabilities[0] = one_minus_probability.powi(steps as i32);
-        for j in 1..=steps {
-            terminal_probabilities[j] =
-                terminal_probabilities[j - 1] * (steps - j + 1) as f64 / j as f64 * probability
-                    / one_minus_probability;
-        }
-    }
-    for j in 0..=steps {
-        let asset = firm_value * T::from_f64(up.powi(j as i32) * down.powi((steps - j) as i32));
-        let liquidation = asset * (1.0 - spec.bankruptcy_cost_fraction);
-        let is_default = asset.val() < senior_face + cb_issue_face;
-        if is_default {
-            bankruptcy_probability += terminal_probabilities[j];
-            let debt = liquidation.min_val(T::from_f64(senior_face));
-            let cb = (liquidation - T::from_f64(senior_face)).max_val(T::zero());
-            senior[j] = debt;
-            values[j] = cb;
-        } else {
-            senior[j] = T::from_f64(senior_face);
-            let residual = asset - T::from_f64(senior_face);
-            let contractual = T::from_f64(cb_issue_face + coupon_step);
-            values[j] = if allow_conversion_and_call {
-                contractual.max_val(T::from_f64(dilution) * residual)
-            } else {
-                residual.min_val(contractual).max_val(T::zero())
-            };
-        }
-    }
-    bankruptcy_probability = bankruptcy_probability.clamp(0.0, 1.0);
-
-    for n in (0..steps).rev() {
-        let mut next_values = vec![T::zero(); n + 1];
-        let mut next_senior = vec![T::zero(); n + 1];
-        for j in 0..=n {
-            let expected_value = T::from_f64(probability) * values[j + 1]
-                + T::from_f64(one_minus_probability) * values[j];
-            let expected_senior = T::from_f64(probability) * senior[j + 1]
-                + T::from_f64(one_minus_probability) * senior[j];
-            let mut cb_value = T::from_f64(discount) * expected_value;
-            let debt_value = T::from_f64(discount) * expected_senior;
-            if n > 0 {
-                cb_value += T::from_f64(coupon_step);
-            }
-            let asset = firm_value * T::from_f64(up.powi(j as i32) * down.powi((n - j) as i32));
-            let residual = (asset - debt_value).max_val(T::zero());
+    let result = firm_tree(firm_value, spec, allow_conversion_and_call);
+    match result {
+        Ok(([cb, straight, senior], p, _)) => (
             if allow_conversion_and_call {
-                let conversion = T::from_f64(dilution) * residual;
-                if let Some(call_per_bond) = spec.call_price_per_bond {
-                    let call_total = spec.cb_bonds_outstanding * call_per_bond;
-                    cb_value = cb_value.min_val(T::from_f64(call_total).max_val(conversion));
-                }
-                cb_value = cb_value.max_val(conversion);
+                cb
             } else {
-                cb_value = cb_value.min_val(residual);
-            }
-            next_values[j] = cb_value.max_val(T::zero());
-            next_senior[j] = debt_value.max_val(T::zero());
-        }
-        values = next_values;
-        senior = next_senior;
+                straight
+            },
+            senior,
+            p,
+        ),
+        Err(_) => (T::from_f64(f64::NAN), T::from_f64(f64::NAN), f64::NAN),
     }
-    (values[0], senior[0], bankruptcy_probability)
+}
+
+// Roll the convertible, the straight comparator and the senior debt together.
+// Both junior claims use the same available assets and the same call schedule.
+fn firm_tree<T: Real>(
+    firm_value: T,
+    spec: &BrennanSchwartzFirmCbSpec,
+    allow_call: bool,
+) -> Result<([T; 3], f64, f64), crate::errors::CcbError> {
+    let steps = spec.steps;
+    let grid = CrrGrid::new(
+        steps,
+        spec.maturity_years,
+        spec.asset_volatility,
+        spec.risk_free_rate,
+        spec.asset_payout_yield,
+    )?;
+    let issue = spec.cb_bonds_outstanding * spec.cb_par_per_bond;
+    let face = spec.senior_debt_total_face;
+    let coupon = spec.cb_bonds_outstanding * spec.cb_annual_coupon_per_bond * grid.dt;
+    let dilution = share_fraction(
+        spec.cb_bonds_outstanding,
+        spec.conversion_ratio_per_bond,
+        spec.initial_shares_outstanding,
+    );
+    let call = spec
+        .call_price_per_bond
+        .filter(|_| allow_call)
+        .map(|p| spec.cb_bonds_outstanding * p);
+    if !all_finite(&[issue, face + issue, issue + coupon, dilution])
+        || call.is_some_and(|x| !x.is_finite())
+    {
+        return Err(crate::errors::CcbError::NonFiniteResult);
+    }
+    let mut row = tree_row(steps, [T::zero(); 3])
+        .ok_or_else(|| crate::errors::CcbError::ResourceLimit("firm tree allocation".into()))?;
+    let mut last_default = None;
+    let senior_face = T::from_f64(face);
+    let promised = T::from_f64(issue + coupon);
+    for (j, node) in row.iter_mut().enumerate() {
+        let asset = firm_value * grid.multiplier(steps, j);
+        if asset.val() < face + issue {
+            last_default = Some(j);
+            let liquidation = asset * (1. - spec.bankruptcy_cost_fraction);
+            let senior = liquidation.min_val(senior_face);
+            let junior = (liquidation - senior_face).max_val(T::zero());
+            *node = [junior, junior, senior];
+        } else {
+            let residual = asset - senior_face;
+            let straight = residual.min_val(promised);
+            *node = [straight.max_val(residual * dilution), straight, senior_face];
+        }
+    }
+    let probability = last_default.map_or(0.0, |j| {
+        ql_math::binomial_cdf(j as u64, steps as u64, grid.p)
+    });
+    for n in (0..steps).rev() {
+        for j in 0..=n {
+            let [mut cb, mut straight, senior] =
+                std::array::from_fn(|k| grid.expected(row[j][k], row[j + 1][k]) * grid.df);
+            let residual = (firm_value * grid.multiplier(n, j) - senior).max_val(T::zero());
+            let conversion = residual * dilution;
+            if n > 0 {
+                cb += T::from_f64(coupon);
+                straight += T::from_f64(coupon);
+            }
+            if let Some(call) = call {
+                let cap = T::from_f64(call);
+                cb = cb.min_val(cap.max_val(conversion));
+                straight = straight.min_val(cap);
+            }
+            row[j] = [
+                cb.max_val(conversion).min_val(residual),
+                straight.min_val(residual),
+                senior,
+            ];
+        }
+    }
+    Ok((row[0], probability, dilution))
+}
+
+fn share_fraction(bonds: f64, ratio: f64, existing: f64) -> f64 {
+    let issued = ql_ad::ScaledJetCoeff::from_f64(bonds) * ratio;
+    (issued / (issued + ql_ad::ScaledJetCoeff::from_f64(existing))).to_f64()
 }
 
 /// Price a Brennan--Schwartz structural firm-value convertible bond and
@@ -684,23 +693,29 @@ pub fn price_brennan_schwartz_firm_value_cb(
         ));
     }
 
-    let dilution = spec.cb_bonds_outstanding * spec.conversion_ratio_per_bond
-        / (spec.initial_shares_outstanding
-            + spec.cb_bonds_outstanding * spec.conversion_ratio_per_bond);
-    let value_ad = eval_bs_firm_tree(Dual::<1>::variable(spec.firm_value, 0), spec, true);
-    let straight = eval_bs_firm_tree(Dual::<1>::from_f64(spec.firm_value), spec, false);
-    let total_cb_issue_value = value_ad.0.val();
-    let senior_debt_value = value_ad.1.val();
-    let total_equity_value =
-        (spec.firm_value - senior_debt_value - total_cb_issue_value).max(1e-12);
+    let ([convertible, straight, senior], probability, dilution) =
+        firm_tree(Dual::<1>::variable(spec.firm_value, 0), spec, true)?;
+    let total_cb_issue_value = convertible.val();
+    let senior_debt_value = senior.val();
+    let total_equity_value = spec.firm_value - senior_debt_value - total_cb_issue_value;
     let implied_stock_price_per_share = total_equity_value / spec.initial_shares_outstanding;
-    let firm_asset_delta_per_bond = value_ad.0.d[0] / spec.cb_bonds_outstanding;
-    let equity_delta = (1.0 - value_ad.1.d[0] - value_ad.0.d[0]) / spec.initial_shares_outstanding;
-    let implied_stock_delta_per_bond = firm_asset_delta_per_bond / equity_delta.max(1e-12);
-    let straight_risky_cb_floor_per_bond = straight.0.val() / spec.cb_bonds_outstanding;
+    let firm_asset_delta_per_bond = convertible.d[0] / spec.cb_bonds_outstanding;
+    // dCB/dS = (dCB/dV)/(dS/dV). A locally flat equity claim cannot
+    // identify a stock delta. Keep every nonzero slope in its own units.
+    let equity_delta = 1. - senior.d[0] - convertible.d[0];
+    if equity_delta == 0.0 {
+        return Err(crate::errors::CcbError::Solver(
+            "implied stock delta is undefined for locally flat equity".into(),
+        ));
+    }
+    let implied_stock_delta_per_bond = (ql_ad::ScaledJetCoeff::from_f64(convertible.d[0])
+        * spec.initial_shares_outstanding
+        / spec.cb_bonds_outstanding
+        / equity_delta)
+        .to_f64();
+    let straight_risky_cb_floor_per_bond = straight.val() / spec.cb_bonds_outstanding;
     let per_bond_cb_price = total_cb_issue_value / spec.cb_bonds_outstanding;
-    let conversion_option_value_per_bond =
-        (per_bond_cb_price - straight_risky_cb_floor_per_bond).max(0.0);
+    let conversion_option_value_per_bond = per_bond_cb_price - straight_risky_cb_floor_per_bond;
     let outputs = [
         per_bond_cb_price,
         total_cb_issue_value,
@@ -710,7 +725,7 @@ pub fn price_brennan_schwartz_firm_value_cb(
         dilution,
         straight_risky_cb_floor_per_bond,
         conversion_option_value_per_bond,
-        value_ad.2,
+        probability,
         firm_asset_delta_per_bond,
         implied_stock_delta_per_bond,
     ];
@@ -726,7 +741,7 @@ pub fn price_brennan_schwartz_firm_value_cb(
         endogenous_dilution_factor: dilution,
         straight_risky_cb_floor_per_bond,
         conversion_option_value_per_bond,
-        risk_neutral_bankruptcy_probability: value_ad.2,
+        risk_neutral_bankruptcy_probability: probability,
         firm_asset_delta_per_bond,
         implied_stock_delta_per_bond,
     })
@@ -760,7 +775,6 @@ impl DetachableWarrantCbSpec {
     /// the single-warrant quote has a 0.01 floor. Expiry is at most three years,
     /// and missing equity volatility defaults to 30%.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
         let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
         let warrant_exercise_price = ctx
             .contract
@@ -868,11 +882,17 @@ pub fn evaluate_detachable_warrant_cb_and_stripping_arbitrage(
     stripped_straight_bond_theoretical_value_100 +=
         100.0 * (-spec.straight_bond_ytm * spec.bond_maturity_years).exp();
 
-    let total_certificates_million = spec.total_bond_issue_par_million_cny / 100.0;
     let total_new_shares_if_exercised_million =
-        total_certificates_million * spec.warrants_per_100_par_bond * spec.shares_per_warrant;
-    let galai_schneller_dilution_factor = spec.existing_shares_outstanding_million
-        / (spec.existing_shares_outstanding_million + total_new_shares_if_exercised_million);
+        (ql_ad::ScaledJetCoeff::from_f64(spec.total_bond_issue_par_million_cny)
+            * spec.warrants_per_100_par_bond
+            * spec.shares_per_warrant
+            / 100.)
+            .to_f64();
+    let galai_schneller_dilution_factor = share_fraction(
+        spec.existing_shares_outstanding_million,
+        1.,
+        total_new_shares_if_exercised_million,
+    );
     let call_per_share = ql_vol::black_scholes_price(
         spec.spot_price,
         spec.warrant_exercise_price,
@@ -996,27 +1016,19 @@ pub fn evaluate_cb_deep_otm_four_component_option_decomposition(
         ));
     }
 
-    let bs_call = |s: f64, k: f64, t: f64, r: f64, sigma: f64| {
-        let vol_sqrt_t = sigma * t.sqrt();
-        let d1 = ((s / k).ln() + (r + 0.5 * sigma * sigma) * t) / vol_sqrt_t;
-        let d2 = d1 - vol_sqrt_t;
-        s * ql_math::distributions::norm_cdf(d1)
-            - k * (-r * t).exp() * ql_math::distributions::norm_cdf(d2)
+    let call = |parity| {
+        ql_vol::black_scholes_price(
+            parity,
+            spec.pure_bond_floor_100,
+            spec.stock_volatility,
+            spec.remaining_maturity_years,
+            spec.risk_free_rate,
+            0.,
+            true,
+        )
     };
-    let unadjusted_deep_otm_call_value_100 = bs_call(
-        spec.current_conversion_parity_100,
-        spec.pure_bond_floor_100,
-        spec.remaining_maturity_years,
-        spec.risk_free_rate,
-        spec.stock_volatility,
-    );
-    let post_reset_atm_call_value_100 = bs_call(
-        spec.post_reset_target_parity_100,
-        spec.pure_bond_floor_100,
-        spec.remaining_maturity_years,
-        spec.risk_free_rate,
-        spec.stock_volatility,
-    );
+    let unadjusted_deep_otm_call_value_100 = call(spec.current_conversion_parity_100);
+    let post_reset_atm_call_value_100 = call(spec.post_reset_target_parity_100);
     let full_reset_option_uplift_100 =
         (post_reset_atm_call_value_100 - unadjusted_deep_otm_call_value_100).max(0.0);
     let expected_downward_reset_option_value_100 =
@@ -1033,14 +1045,16 @@ pub fn evaluate_cb_deep_otm_four_component_option_decomposition(
         + conditional_put_protection_value_100;
     let market_implied_total_embedded_optionality_100 =
         spec.cb_market_price_100 - spec.pure_bond_floor_100;
-    let total_modeled_optionality = unadjusted_deep_otm_call_value_100
-        + expected_downward_reset_option_value_100
-        + conditional_put_protection_value_100;
-    let reset_and_put_share_of_total_optionality_ratio = (expected_downward_reset_option_value_100
-        + conditional_put_protection_value_100)
-        / total_modeled_optionality.max(1e-12);
+    let reset_and_put =
+        expected_downward_reset_option_value_100 + conditional_put_protection_value_100;
+    let total_modeled_optionality = unadjusted_deep_otm_call_value_100 + reset_and_put;
+    let reset_and_put_share_of_total_optionality_ratio = if total_modeled_optionality > 0. {
+        reset_and_put / total_modeled_optionality
+    } else {
+        0.
+    };
     let theoretical_minus_market_mispricing_100 =
-        four_component_theoretical_cb_value_100 - spec.cb_market_price_100;
+        total_modeled_optionality - market_implied_total_embedded_optionality_100;
 
     let report = CbDeepOtmFourComponentDecompositionReport {
         unadjusted_deep_otm_call_value_100,
@@ -1092,7 +1106,7 @@ pub struct CbWarrantBondVsIntegratedCbComparisonSpec {
 }
 
 impl CbWarrantBondVsIntegratedCbComparisonSpec {
-    /// Bridge the integrated bond floor and embedded option from engine analytics.
+    /// Decompose the quoted integrated package against the engine floor.
     #[allow(clippy::too_many_arguments)]
     pub fn try_from_context(
         ctx: &CbAnalyticsContext<'_>,
@@ -1104,7 +1118,6 @@ impl CbWarrantBondVsIntegratedCbComparisonSpec {
         integrated_cb_conversion_probability: f64,
         separate_listing_liquidity_unlock_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
         let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
         let candidate = Self {
             issue_par_million_yuan,

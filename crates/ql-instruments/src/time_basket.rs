@@ -3,6 +3,7 @@
 use crate::{DatedFixedBond, ResolvedCouponLeg, ResolvedFixedRateBond, YieldCashflow};
 use ql_ad::{Real, TapeScope};
 use ql_curves::YieldTermStructure;
+use ql_math::{sample_moments::OrderedSum, scaled_math::mul_ratio};
 use ql_time::{Date, DayCounter};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -62,32 +63,40 @@ impl<T: Real> SwapPaymentEntry<T> for YieldCashflow<T> {
     }
 }
 
-fn validate_pillars_and_times(
-    pillars: &[Date],
-    dc: &DayCounter,
-) -> Result<Vec<f64>, TimeBasketError> {
-    if pillars.is_empty() {
-        return Err(TimeBasketError::EmptyPillars);
-    }
+fn validate_pillars(pillars: &[Date], dc: &DayCounter) -> Result<(), TimeBasketError> {
+    let &anchor = pillars.first().ok_or(TimeBasketError::EmptyPillars)?;
     if pillars.windows(2).any(|w| w[1] <= w[0]) {
         return Err(TimeBasketError::UnsortedOrDuplicatePillars);
     }
-    let anchor = pillars[0];
-    let mut times = Vec::with_capacity(pillars.len());
-    for &p in pillars {
-        let t = dc.year_fraction(anchor, p, None, None);
-        if !t.is_finite() {
-            return Err(TimeBasketError::InvalidDayCounter);
-        }
-        times.push(t);
+    let mut previous = dc.year_fraction(anchor, anchor, None, None);
+    if !previous.is_finite() {
+        return Err(TimeBasketError::InvalidDayCounter);
     }
-    for (idx, w) in pillars.windows(2).enumerate() {
+    for w in pillars.windows(2) {
+        let t = dc.year_fraction(anchor, w[1], None, None);
         let seg = dc.year_fraction(w[0], w[1], None, None);
-        if !seg.is_finite() || seg <= 0.0 || times[idx + 1] <= times[idx] {
+        if !seg.is_finite() || seg <= 0.0 || !t.is_finite() || t <= previous {
             return Err(TimeBasketError::InvalidDayCounter);
         }
+        previous = t;
     }
-    Ok(times)
+    Ok(())
+}
+
+fn discount_at<T: Real, C: YieldTermStructure<T> + ?Sized>(
+    curve: &C,
+    dc: &DayCounter,
+    date: Date,
+) -> Result<T, TimeBasketError> {
+    let origin = curve.reference_date();
+    let t = ql_curves::curve_time(dc, origin, date);
+    if date < origin || !t.is_finite() || t < 0.0 {
+        return Err(TimeBasketError::InvalidDayCounter);
+    }
+    let df = curve.discount_factor(t);
+    (df.all_lanes_finite() && df.val() > 0.0)
+        .then_some(df)
+        .ok_or(TimeBasketError::NonFiniteAmount)
 }
 
 fn bucket_weight(
@@ -134,42 +143,43 @@ impl<T: Real> TimeBasket<T> {
         I: IntoIterator<Item = (Date, T)>,
     {
         TapeScope::rollback_on_err(|| {
-            let mut basket = Self::new();
+            let mut totals: BTreeMap<Date, OrderedSum<T>> = BTreeMap::new();
             for (date, amount) in iter {
-                basket.insert_add(date, amount)?;
+                if !amount.all_lanes_finite() {
+                    return Err(TimeBasketError::NonFiniteAmount);
+                }
+                totals.entry(date).or_default().add(amount);
             }
-            Ok(basket)
+            let mut entries = BTreeMap::new();
+            for (date, sum) in totals {
+                let amount = sum.value();
+                if !amount.all_lanes_finite() {
+                    return Err(TimeBasketError::NonFiniteAmount);
+                }
+                entries.insert(date, amount);
+            }
+            Ok(Self { entries })
         })
     }
 
     pub fn from_swap_payments<P: SwapPaymentEntry<T>>(
         payments: &[P],
     ) -> Result<Self, TimeBasketError> {
-        TapeScope::rollback_on_err(|| {
-            let mut basket = Self::new();
-            for p in payments {
-                let (date, amount) = p.date_and_amount();
-                basket.insert_add(date, amount)?;
-            }
-            Ok(basket)
-        })
+        Self::try_from_entries(payments.iter().map(SwapPaymentEntry::date_and_amount))
     }
 
     pub fn from_coupon_leg(
         leg: &ResolvedCouponLeg,
         settlement: Option<Date>,
     ) -> Result<Self, TimeBasketError> {
-        TapeScope::rollback_on_err(|| {
-            let mut basket = Self::new();
-            for i in leg.entitled_rows(settlement) {
-                let raw = leg.notionals[i] * leg.year_fractions[i] * leg.rates_or_spreads[i];
-                if !raw.is_finite() {
-                    return Err(TimeBasketError::NonFiniteAmount);
-                }
-                basket.insert_add(leg.payment_dates[i], T::from_f64(raw))?;
-            }
-            Ok(basket)
-        })
+        Self::try_from_entries(leg.entitled_rows(settlement).map(|i| {
+            let raw = crate::overnight_coupon::scaled_cash(
+                leg.rates_or_spreads[i],
+                leg.year_fractions[i],
+                leg.notionals[i],
+            );
+            (leg.payment_dates[i], T::from_f64(raw))
+        }))
     }
 
     pub fn from_fixed_rate_bond(
@@ -185,7 +195,7 @@ impl<T: Real> TimeBasket<T> {
             if !freq.is_finite() || freq <= 0.0 {
                 return Err(TimeBasketError::NonFiniteAmount);
             }
-            let coupon = bond.notional * bond.coupon_rate / freq;
+            let coupon = mul_ratio(bond.notional, bond.coupon_rate, freq);
             let n = bond.payment_dates.len();
             let mut basket = Self::new();
             for (i, &pay_date) in bond.payment_dates.iter().enumerate() {
@@ -193,7 +203,7 @@ impl<T: Real> TimeBasket<T> {
                     continue;
                 }
                 let t = dc.year_fraction(reference_date, pay_date, None, None);
-                if !t.is_finite() || t <= 0.0 {
+                if !t.is_finite() || t < 0.0 {
                     return Err(TimeBasketError::InvalidDayCounter);
                 }
                 let cf = if i + 1 == n {
@@ -214,19 +224,10 @@ impl<T: Real> TimeBasket<T> {
         settlement: Date,
         bond: &DatedFixedBond,
     ) -> Result<Self, TimeBasketError> {
-        TapeScope::rollback_on_err(|| {
-            let flows = bond
-                .entitled_cashflows(settlement)
-                .map_err(|_| TimeBasketError::NonFiniteAmount)?;
-            let mut basket = Self::new();
-            for flow in flows {
-                if !flow.amount.is_finite() {
-                    return Err(TimeBasketError::NonFiniteAmount);
-                }
-                basket.insert_add(flow.payment_date, T::from_f64(flow.amount))?;
-            }
-            Ok(basket)
-        })
+        let flows = bond
+            .entitled_cashflows(settlement)
+            .map_err(|_| TimeBasketError::NonFiniteAmount)?;
+        Self::try_from_entries(flows.map(|flow| (flow.payment_date, T::from_f64(flow.amount))))
     }
 
     /// Add `amount` to the bucket on `date` (inserting a new entry when absent).
@@ -280,7 +281,11 @@ impl<T: Real> TimeBasket<T> {
     }
 
     pub fn total_amount(&self) -> T {
-        self.entries.values().copied().fold(T::zero(), |a, b| a + b)
+        let mut total = OrderedSum::default();
+        for &cash in self.entries.values() {
+            total.add(cash);
+        }
+        total.value()
     }
 
     pub fn checked_add(&self, other: &Self) -> Result<Self, TimeBasketError> {
@@ -333,25 +338,14 @@ impl<T: Real> TimeBasket<T> {
         dc: &DayCounter,
     ) -> Result<T, TimeBasketError> {
         TapeScope::rollback_on_err(|| {
-            let ref_date = curve.reference_date();
-            let mut pv = T::zero();
-            for (&date, &amt) in &self.entries {
-                if !amt.all_lanes_finite() {
+            let mut pv = OrderedSum::default();
+            for (&date, &amount) in &self.entries {
+                if !amount.all_lanes_finite() {
                     return Err(TimeBasketError::NonFiniteAmount);
                 }
-                if date < ref_date {
-                    return Err(TimeBasketError::InvalidDayCounter);
-                }
-                let t = dc.year_fraction(ref_date, date, None, None);
-                if !t.is_finite() || t < 0.0 {
-                    return Err(TimeBasketError::InvalidDayCounter);
-                }
-                let df = curve.discount_factor(t);
-                if !df.all_lanes_finite() || df.val() <= 0.0 {
-                    return Err(TimeBasketError::NonFiniteAmount);
-                }
-                pv += amt * df;
+                pv.add(amount * discount_at(curve, dc, date)?);
             }
+            let pv = pv.value();
             pv.all_lanes_finite()
                 .then_some(pv)
                 .ok_or(TimeBasketError::NonFiniteAmount)
@@ -360,45 +354,10 @@ impl<T: Real> TimeBasket<T> {
 
     /// Redistribute cashflows onto `pillars` using QuantLib's linear year-fraction weights.
     ///
-    /// Preserves total undiscounted cashflow across all dates and preserves the `dc`
-    /// time-weighted first moment identically for interior dates `pillars[0] <= d <= pillars[last]`.
+    /// Preserves total undiscounted cashflow. On additive clocks, the
+    /// first moment is also conserved for dates inside the pillar range.
     pub fn redistribute(&self, pillars: &[Date], dc: &DayCounter) -> Result<Self, TimeBasketError> {
-        TapeScope::rollback_on_err(|| {
-            let _ = validate_pillars_and_times(pillars, dc)?;
-            let mut buckets = vec![T::zero(); pillars.len()];
-            let first = pillars[0];
-            let last_idx = pillars.len() - 1;
-            let last = pillars[last_idx];
-
-            for (&date, &amt) in &self.entries {
-                if !amt.all_lanes_finite() {
-                    return Err(TimeBasketError::NonFiniteAmount);
-                }
-                if date <= first {
-                    buckets[0] += amt;
-                } else if date >= last {
-                    buckets[last_idx] += amt;
-                } else {
-                    let i = pillars.partition_point(|&p| p <= date) - 1;
-                    if date == pillars[i] {
-                        buckets[i] += amt;
-                    } else {
-                        let w = bucket_weight(pillars[i], pillars[i + 1], date, dc)?;
-                        buckets[i] += amt * (1.0 - w);
-                        buckets[i + 1] += amt * w;
-                    }
-                }
-            }
-
-            let mut out = BTreeMap::new();
-            for (&p, val) in pillars.iter().zip(buckets) {
-                if !val.all_lanes_finite() {
-                    return Err(TimeBasketError::NonFiniteAmount);
-                }
-                out.insert(p, val);
-            }
-            Ok(Self { entries: out })
-        })
+        self.redistribute_on(pillars, dc, None::<&dyn YieldTermStructure<T>>)
     }
 
     /// Redistribute discounted present values onto `pillars` using linear `dc` weights,
@@ -410,67 +369,66 @@ impl<T: Real> TimeBasket<T> {
         curve: &C,
         dc: &DayCounter,
     ) -> Result<Self, TimeBasketError> {
+        self.redistribute_on(pillars, dc, Some(curve))
+    }
+
+    fn redistribute_on<C: YieldTermStructure<T> + ?Sized>(
+        &self,
+        pillars: &[Date],
+        dc: &DayCounter,
+        curve: Option<&C>,
+    ) -> Result<Self, TimeBasketError> {
         TapeScope::rollback_on_err(|| {
-            let _ = validate_pillars_and_times(pillars, dc)?;
-            let ref_date = curve.reference_date();
-            let eval_df = |d: Date| -> Result<T, TimeBasketError> {
-                if d < ref_date {
-                    return Err(TimeBasketError::InvalidDayCounter);
-                }
-                let t = dc.year_fraction(ref_date, d, None, None);
-                if !t.is_finite() || t < 0.0 {
-                    return Err(TimeBasketError::InvalidDayCounter);
-                }
-                let df = curve.discount_factor(t);
-                if !df.all_lanes_finite() || df.val() <= 0.0 {
-                    return Err(TimeBasketError::NonFiniteAmount);
-                }
-                Ok(df)
-            };
-
-            let mut pillar_dfs = Vec::with_capacity(pillars.len());
-            for &p in pillars {
-                pillar_dfs.push(eval_df(p)?);
-            }
-
-            let mut pv_buckets = vec![T::zero(); pillars.len()];
-            let first = pillars[0];
-            let last_idx = pillars.len() - 1;
-            let last = pillars[last_idx];
-
-            for (&date, &amt) in &self.entries {
-                if !amt.all_lanes_finite() {
-                    return Err(TimeBasketError::NonFiniteAmount);
-                }
-                let pv = amt * eval_df(date)?;
-                if !pv.all_lanes_finite() {
-                    return Err(TimeBasketError::NonFiniteAmount);
-                }
-                if date <= first {
-                    pv_buckets[0] += pv;
-                } else if date >= last {
-                    pv_buckets[last_idx] += pv;
-                } else {
-                    let i = pillars.partition_point(|&p| p <= date) - 1;
-                    if date == pillars[i] {
-                        pv_buckets[i] += pv;
-                    } else {
-                        let w = bucket_weight(pillars[i], pillars[i + 1], date, dc)?;
-                        pv_buckets[i] += pv * (1.0 - w);
-                        pv_buckets[i + 1] += pv * w;
+            validate_pillars(pillars, dc)?;
+            let discounts = curve
+                .map(|c| {
+                    pillars
+                        .iter()
+                        .map(|&p| discount_at(c, dc, p))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?;
+            let mut buckets = vec![OrderedSum::default(); pillars.len()];
+            for (&date, &amount) in &self.entries {
+                let source = curve.map(|c| discount_at(c, dc, date)).transpose()?;
+                // Exact pillar dates need no conversion. Keep the usual
+                // PV ordering when the intermediate discounted cash fits.
+                let mut give = |i: usize, weight: f64| {
+                    let cash = match (&discounts, source) {
+                        (Some(df), Some(d)) if date != pillars[i] => {
+                            if (amount.val() * d.val() * weight).is_normal() {
+                                amount * d * weight / df[i]
+                            } else if (amount.val() * weight).is_normal() {
+                                mul_ratio(amount * weight, d, df[i])
+                            } else {
+                                mul_ratio(amount, d, df[i]) * weight
+                            }
+                        }
+                        _ => amount * weight,
+                    };
+                    buckets[i].add(cash);
+                };
+                match pillars.binary_search(&date) {
+                    Ok(i) => give(i, 1.),
+                    Err(0) => give(0, 1.),
+                    Err(i) if i == pillars.len() => give(i - 1, 1.),
+                    Err(i) => {
+                        let w = bucket_weight(pillars[i - 1], pillars[i], date, dc)?;
+                        give(i - 1, 1. - w);
+                        give(i, w);
                     }
                 }
             }
 
-            let mut out = BTreeMap::new();
-            for ((&p, pv_k), df_k) in pillars.iter().zip(pv_buckets).zip(pillar_dfs) {
-                let cash_k = pv_k / df_k;
-                if !cash_k.all_lanes_finite() {
+            let mut entries = BTreeMap::new();
+            for (&date, bucket) in pillars.iter().zip(buckets) {
+                let cash = bucket.value();
+                if !cash.all_lanes_finite() {
                     return Err(TimeBasketError::NonFiniteAmount);
                 }
-                out.insert(p, cash_k);
+                entries.insert(date, cash);
             }
-            Ok(Self { entries: out })
+            Ok(Self { entries })
         })
     }
 }

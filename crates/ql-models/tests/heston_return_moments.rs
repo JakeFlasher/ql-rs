@@ -1,5 +1,35 @@
 use ql_ad::{Dual2 as J, Real};
 use ql_models::{HestonReturnProjector, PiecewiseTimeDependentHestonModel, PtdHestonPiece};
+
+#[test]
+fn failed_projection_preserves_the_cursor_and_callers_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let guard = TapeScope::guard();
+    let k = TapeScope::with_active(|t| t.input(2.));
+    let c = TapeVar::from_f64;
+    let m = model(c(0.04), k, c(0.05), c(0.3), c(-0.7));
+    let mut projector = HestonReturnProjector::new(&m, 0., m.v0).unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(projector.next_return(f64::MAX).is_err());
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+    assert!(projector.advance_to(f64::MAX).is_err());
+    assert!(
+        projector
+            .expected_integrated_variance(1., f64::MAX)
+            .is_err()
+    );
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+    assert!(
+        projector
+            .next_return(0.5)
+            .unwrap()
+            .log_return_variance
+            .val()
+            > 0.
+    );
+    drop(guard.stop());
+}
+
 fn near(a: f64, b: f64, e: f64) {
     assert!((a - b).abs() <= e, "{a:e} vs {b:e}");
 }

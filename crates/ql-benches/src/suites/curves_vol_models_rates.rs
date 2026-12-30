@@ -1,12 +1,13 @@
 //! Suites 168–172: composite B-spline/step/turn multi-curve IFT Cross-Gamma,
 //! diamond-forest & magic-strike & shifted ZABR Dupire PDE, optimal angled-contour
-//! & certified COS option strips, 4-factor PDV joint SPX/VIX & rough OU spillover,
+//! & COS option strips with estimated errors, 4-factor PDV joint SPX/VIX & rough OU spillover,
 //! and 2F Cheyette / randomized Hull-White / affine `JCIR++` RFR derivatives.
 
 use crate::harness::{
-    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, run_comparison_ordered,
+    BenchConfig, ComparisonRow, def_ordered_forwarders, run_components_ordered,
+    run_diagonal_ordered, run_gradient_ordered,
 };
-use ql_ad::{Dual, Dual2, Real};
+use ql_ad::{Dual, Real};
 use ql_curves::{
     CompositeCurveTemplate, CompositeDiscountCurve, CompositeInstrumentSpec, DiscountCurve,
     GlobalCurveSolverConfig, MultiCurveStageSpec, StageCurveEntry, TurnWindowSpec,
@@ -331,14 +332,7 @@ pub fn benchmark_composite_spline_xccy_ift_gamma_ordered(
 ) -> ComparisonRow {
     let fix = composite_fixture(scale >= 5);
     let solver_cfg = GlobalCurveSolverConfig::default();
-    let (warmup_iters, samples) = configured_counts(2, 7);
-    let cfg = BenchConfig {
-        warmup_iters,
-        samples,
-        iters_per_sample: 1,
-    };
-
-    let baseline = || {
+    let baseline = |out: &mut Vec<f64>| {
         let q0 = black_box(fix.quotes.as_slice());
         let eval_pv = |qv: &[f64]| -> f64 {
             let stages = build_composite_stages(qv, fix.wide);
@@ -351,6 +345,7 @@ pub fn benchmark_composite_spline_xccy_ift_gamma_ordered(
         let mut q_buf = q0.to_vec();
         let mut diag_gamma = vec![0.0_f64; q0.len()];
         let mut summary = p0;
+        out.push(p0);
 
         for &a in &fix.active_quotes {
             let orig = q_buf[a];
@@ -364,6 +359,7 @@ pub fn benchmark_composite_spline_xccy_ift_gamma_ordered(
             let gamma_aa = (p_up - 2.0 * p0 + p_dn) / (h * h);
             diag_gamma[a] = gamma_aa;
             let w_a = 1.0 + 0.03 * (a as f64);
+            out.extend([delta_a, gamma_aa]);
             summary += w_a * delta_a + 0.05 * gamma_aa;
         }
 
@@ -382,12 +378,13 @@ pub fn benchmark_composite_spline_xccy_ift_gamma_ordered(
 
             let dir_ab = (p_pp - 2.0 * p0 + p_mm) / (h * h);
             let gamma_ab = 0.5 * (dir_ab - diag_gamma[a] - diag_gamma[b]);
+            out.push(gamma_ab);
             summary += 0.05 * gamma_ab;
         }
         summary
     };
 
-    let sota = || {
+    let sota = |out: &mut Vec<f64>| {
         let q0 = black_box(fix.quotes.as_slice());
         let stages = build_composite_stages(q0, fix.wide);
         let sys = solve_chained_multicurve_system(&stages, &solver_cfg).unwrap();
@@ -397,20 +394,23 @@ pub fn benchmark_composite_spline_xccy_ift_gamma_ordered(
             .unwrap();
 
         let mut summary = p0;
+        out.push(p0);
         for &a in &fix.active_quotes {
             let w_a = 1.0 + 0.03 * (a as f64);
+            out.extend([delta[a], gamma[a][a]]);
             summary += w_a * delta[a] + 0.05 * gamma[a][a];
         }
         for &(a, b) in &fix.cross_pairs {
+            out.push(gamma[a][b]);
             summary += 0.05 * gamma[a][b];
         }
         summary
     };
 
-    run_comparison_ordered(
+    run_components_ordered(
         "168_composite_spline_xccy_ift_gamma",
         "Multi-stage log-discount B-spline + FOMC/ECB step + turn XCCY quote Delta & Cross-Gamma: bumped re-solves vs 1-solve Dual2 adjoint IFT",
-        cfg,
+        BenchConfig::one_per_sample(2, 7),
         1e-4,
         reversed,
         baseline,
@@ -468,6 +468,7 @@ fn eval_forest_magic_zabr<T: Real, const P: usize>(
     forest_order: usize,
     unshared_forest: bool,
     table: &ForestPolynomialTable,
+    marks: &mut Vec<T>,
 ) -> T {
     let c0 = x[0];
     let c1 = x[1 % P];
@@ -494,6 +495,7 @@ fn eval_forest_magic_zabr<T: Real, const P: usize>(
                 table,
             )
             .unwrap()[0];
+            marks.push(iv);
             acc += iv;
         }
     } else {
@@ -502,11 +504,12 @@ fn eval_forest_magic_zabr<T: Real, const P: usize>(
             evaluate_forest_implied_vol(&b2f, T::from_f64(0.5), &ks_t, forest_order, table)
                 .unwrap();
         for iv in forest_ivs {
+            marks.push(iv);
             acc += iv;
         }
     }
 
-    // 2. Order-5 magic-strike variance and gamma swaps via IFT 1D root lifting.
+    // 2. Magic-strike variance and gamma swaps via IFT 1D root lifting.
     let a_svi = T::from_f64(0.022) + c0 * 0.004;
     let b_svi = T::from_f64(0.110) + c1 * 0.015;
     let rho_svi = T::from_f64(-0.45) + c0 * 0.03;
@@ -518,6 +521,7 @@ fn eval_forest_magic_zabr<T: Real, const P: usize>(
     let var_swap =
         solve_magic_strike_swap(smile_fn, MagicSwapKind::VarianceSwap, magic_ord, atm_guess)
             .unwrap();
+    marks.push(var_swap);
     acc += var_swap * 10.0;
 
     if wide {
@@ -530,6 +534,7 @@ fn eval_forest_magic_zabr<T: Real, const P: usize>(
             atm_guess,
         )
         .unwrap();
+        marks.extend([gam_swap, pow_swap]);
         acc += (gam_swap + pow_swap) * 10.0;
     }
 
@@ -545,11 +550,14 @@ fn eval_forest_magic_zabr<T: Real, const P: usize>(
     let fwd = T::from_f64(0.40) + c0 * 0.02;
     let strikes_t: Vec<T> = zabr_strikes.iter().map(|&k| T::from_f64(k)).collect();
     let zabr_res = solve_zabr_dupire_smile(&zabr, fwd, T::one(), &strikes_t, grid_n).unwrap();
+    assert_eq!(zabr_res.normal_vols.len(), zabr_strikes.len());
+    assert_eq!(zabr_res.shifted_black_vols.len(), zabr_strikes.len());
     for (&nv, &bv) in zabr_res
         .normal_vols
         .iter()
         .zip(zabr_res.shifted_black_vols.iter())
     {
+        marks.extend([nv, bv]);
         acc += nv + bv;
     }
     acc
@@ -562,18 +570,20 @@ fn run_suite_169<const P: usize>(wide: bool, reversed: bool) -> ComparisonRow {
     let x0: [f64; P] = std::array::from_fn(|i| seed[i % 2]);
     let h = 4e-4;
 
-    let (warmup_iters, samples) = configured_counts(2, 7);
-    let cfg = BenchConfig {
-        warmup_iters,
-        samples,
-        iters_per_sample: 1,
+    let desc = if wide {
+        "Diamond-forest Bergomi2F + order-5 magic-strike swaps + ZABR Dupire PDE: central FD vs strike-shared Dual2"
+    } else {
+        "Diamond-forest Bergomi2F + order-3 magic-strike variance swap + ZABR Dupire PDE: central FD vs Dual2"
     };
-
-    let baseline = || {
-        let base = black_box(x0);
-        let eval_f64 = |q: [f64; P]| -> f64 {
+    run_diagonal_ordered(
+        ("169_forest_magic_strike_zabr_pde", desc),
+        1e-4,
+        reversed,
+        x0,
+        (h, 0.05),
+        |x, marks| {
             eval_forest_magic_zabr(
-                q,
+                x,
                 wide,
                 &forest_ks,
                 &zabr_strikes,
@@ -581,52 +591,22 @@ fn run_suite_169<const P: usize>(wide: bool, reversed: bool) -> ComparisonRow {
                 forest_order,
                 wide,
                 table,
+                marks,
             )
-        };
-        let f0 = eval_f64(base);
-        let mut total = f0;
-        for i in 0..P {
-            let mut q_up = base;
-            let mut q_dn = base;
-            q_up[i] += h;
-            q_dn[i] -= h;
-            let f_up = eval_f64(q_up);
-            let f_dn = eval_f64(q_dn);
-            let d1 = (f_up - f_dn) / (2.0 * h);
-            let d2 = (f_up - 2.0 * f0 + f_dn) / (h * h);
-            total += d1 + 0.05 * d2;
-        }
-        total
-    };
-
-    let sota = || {
-        let base = black_box(x0);
-        let vars: [Dual2<P>; P] = std::array::from_fn(|i| Dual2::variable(base[i], i));
-        let jet = eval_forest_magic_zabr(
-            vars,
-            wide,
-            &forest_ks,
-            &zabr_strikes,
-            grid_n,
-            forest_order,
-            false,
-            table,
-        );
-        let mut total = jet.val;
-        for i in 0..P {
-            total += jet.d1[i] + 0.05 * jet.d2[i][i];
-        }
-        total
-    };
-
-    run_comparison_ordered(
-        "169_forest_magic_strike_zabr_pde",
-        "Diamond-forest Bergomi2F + order-5 IFT magic-strike swaps + ZABR Dupire Thomas PDE: central FD vs strike-shared Dual2",
-        cfg,
-        1e-4,
-        reversed,
-        baseline,
-        sota,
+        },
+        |x, marks| {
+            eval_forest_magic_zabr(
+                x,
+                wide,
+                &forest_ks,
+                &zabr_strikes,
+                grid_n,
+                forest_order,
+                false,
+                table,
+                marks,
+            )
+        },
     )
 }
 
@@ -684,16 +664,16 @@ fn run_suite_170<const P: usize>(wide: bool, reversed: bool) -> ComparisonRow {
     let div = 0.01_f64;
     let expiry = 0.25_f64;
 
-    let (warmup_iters, samples) = configured_counts(2, 7);
-    let cfg = BenchConfig {
-        warmup_iters,
-        samples,
-        iters_per_sample: 1,
-    };
-
-    let baseline = || {
-        let base = black_box(x0);
-        let eval_unshared = |q: [f64; P]| -> f64 {
+    run_gradient_ordered(
+        (
+            "170_optimal_contour_certified_cos",
+            "Andersen-Lake contour + COS strip with estimated series error: per-strike central FD vs strike-shared Dual",
+        ),
+        1e-4,
+        reversed,
+        x0,
+        h,
+        |q, marks| {
             let (bates, spot) = build_bates_from_coords(q);
             let mut sum = 0.0;
             for &k in &strikes {
@@ -712,61 +692,42 @@ fn run_suite_170<const P: usize>(wide: bool, reversed: bool) -> ComparisonRow {
                     &bates, spot, &single, rate, div, expiry, true, &cos_cfg,
                 )
                 .unwrap();
+                marks.extend([c_opt, c_cos[0]]);
                 sum += c_opt + c_cos[0];
             }
             sum
-        };
+        },
+        |vars, marks| {
+            let (bates_d, spot_d) = build_bates_from_coords(vars);
+            let strikes_d: Vec<Dual<P>> = strikes.iter().map(|&k| Dual::from_value(k)).collect();
+            let rate_d = Dual::from_value(rate);
+            let div_d = Dual::from_value(div);
+            let exp_d = Dual::from_value(expiry);
 
-        let mut total = eval_unshared(base);
-        for i in 0..P {
-            let mut q_up = base;
-            let mut q_dn = base;
-            q_up[i] += h;
-            q_dn[i] -= h;
-            total += (eval_unshared(q_up) - eval_unshared(q_dn)) / (2.0 * h);
-        }
-        total
-    };
+            let c_opt = price_optimal_contour_strip(
+                &bates_d,
+                spot_d,
+                &strikes_d,
+                rate_d,
+                div_d,
+                exp_d,
+                true,
+                &contour_cfg,
+            );
+            let (c_cos, _) = try_certified_cos_price_strip(
+                &bates_d, spot_d, &strikes_d, rate_d, div_d, exp_d, true, &cos_cfg,
+            )
+            .unwrap();
 
-    let sota = || {
-        let base = black_box(x0);
-        let vars: [Dual<P>; P] = std::array::from_fn(|i| Dual::variable(base[i], i));
-        let (bates_d, spot_d) = build_bates_from_coords(vars);
-        let strikes_d: Vec<Dual<P>> = strikes.iter().map(|&k| Dual::from_value(k)).collect();
-        let rate_d = Dual::from_value(rate);
-        let div_d = Dual::from_value(div);
-        let exp_d = Dual::from_value(expiry);
-
-        let c_opt = price_optimal_contour_strip(
-            &bates_d,
-            spot_d,
-            &strikes_d,
-            rate_d,
-            div_d,
-            exp_d,
-            true,
-            &contour_cfg,
-        );
-        let (c_cos, _) = try_certified_cos_price_strip(
-            &bates_d, spot_d, &strikes_d, rate_d, div_d, exp_d, true, &cos_cfg,
-        )
-        .unwrap();
-
-        let mut acc = Dual::<P>::zero();
-        for (&a, &b) in c_opt.iter().zip(c_cos.iter()) {
-            acc += a + b;
-        }
-        acc.val + acc.d.iter().sum::<f64>()
-    };
-
-    run_comparison_ordered(
-        "170_optimal_contour_certified_cos",
-        "Andersen-Lake optimal angled-contour ExpSinh + Junike-Pankrashkin certified COS strip: per-strike central FD vs strike-shared Dual",
-        cfg,
-        1e-4,
-        reversed,
-        baseline,
-        sota,
+            assert_eq!(c_opt.len(), strikes.len());
+            assert_eq!(c_cos.len(), strikes.len());
+            let mut acc = Dual::<P>::zero();
+            for (a, b) in c_opt.into_iter().zip(c_cos) {
+                marks.extend([a, b]);
+                acc += a + b;
+            }
+            acc
+        },
     )
 }
 
@@ -792,6 +753,7 @@ fn eval_pdv_and_mfou<T: Real, const P: usize>(
     lags: &[f64],
     wide: bool,
     pdv_cfg: &PdvPricingConfig,
+    marks: &mut Vec<T>,
 ) -> T {
     let pdv_params = FourFactorPdvParams {
         beta0: T::from_f64(0.045) + x[0] * 0.01,
@@ -832,12 +794,19 @@ fn eval_pdv_and_mfou<T: Real, const P: usize>(
         pdv_cfg,
     );
 
+    marks.extend([
+        rep.vix_future,
+        rep.vix_variance_swap_strike,
+        rep.instantaneous_vol_t0,
+    ]);
     let mut total =
         (rep.vix_future + rep.vix_variance_swap_strike + rep.instantaneous_vol_t0) * 10.0;
     for p in rep.spx_prices {
+        marks.push(p);
         total += p;
     }
     for p in rep.vix_prices {
+        marks.push(p);
         total += p * 10.0;
     }
 
@@ -898,10 +867,12 @@ fn eval_pdv_and_mfou<T: Real, const P: usize>(
     };
 
     let mfou_rep = mfou_cross_covariance_and_spillover(&mfou, lags);
+    marks.push(mfou_rep.total_spillover_index);
     total += mfou_rep.total_spillover_index * 10.0;
     for mat in &mfou_rep.cross_covariances {
         for row in mat {
             for &val in row {
+                marks.push(val);
                 total += val;
             }
         }
@@ -954,44 +925,19 @@ fn run_suite_171<const P: usize>(wide: bool, reversed: bool) -> ComparisonRow {
     let x0: [f64; P] = std::array::from_fn(|i| seed[i % 10]);
     let h = 1e-5;
 
-    let (warmup_iters, samples) = configured_counts(2, 7);
-    let cfg = BenchConfig {
-        warmup_iters,
-        samples,
-        iters_per_sample: 1,
+    let desc = if wide {
+        "4FPDV joint SPX/VIX L2 MC + rough OU covariance and spillover: central FD vs Dual, ten directions"
+    } else {
+        "4FPDV joint SPX/VIX L2 MC + rough OU covariance and spillover: central FD vs Dual, two directions"
     };
-
-    let baseline = || {
-        let base = black_box(x0);
-        let eval_f64 = |q: [f64; P]| -> f64 {
-            eval_pdv_and_mfou(q, &spx_strikes, &vix_strikes, &lags, wide, &pdv_cfg)
-        };
-        let mut total = eval_f64(base);
-        for i in 0..P {
-            let mut q_up = base;
-            let mut q_dn = base;
-            q_up[i] += h;
-            q_dn[i] -= h;
-            total += (eval_f64(q_up) - eval_f64(q_dn)) / (2.0 * h);
-        }
-        total
-    };
-
-    let sota = || {
-        let base = black_box(x0);
-        let vars: [Dual<P>; P] = std::array::from_fn(|i| Dual::variable(base[i], i));
-        let out = eval_pdv_and_mfou(vars, &spx_strikes, &vix_strikes, &lags, wide, &pdv_cfg);
-        out.val + out.d.iter().sum::<f64>()
-    };
-
-    run_comparison_ordered(
-        "171_pdv_four_factor_spx_vix_ift",
-        "10-parameter 4FPDV joint SPX/VIX non-nested L2 MC + rough OU cross-covariance & Diebold-Yilmaz spillover: central FD vs Dual",
-        cfg,
+    run_gradient_ordered(
+        ("171_pdv_four_factor_spx_vix_ift", desc),
         1e-4,
         reversed,
-        baseline,
-        sota,
+        x0,
+        h,
+        |x, marks| eval_pdv_and_mfou(x, &spx_strikes, &vix_strikes, &lags, wide, &pdv_cfg, marks),
+        |x, marks| eval_pdv_and_mfou(x, &spx_strikes, &vix_strikes, &lags, wide, &pdv_cfg, marks),
     )
 }
 
@@ -1031,6 +977,7 @@ fn eval_cheyette_rhw_rfr<T: Real, const P: usize>(
     bwd_rfr_strikes: &[f64],
     cheyette_ks: &[f64],
     per_strike_rfr: bool,
+    marks: &mut Vec<T>,
 ) -> T {
     let c0 = x[0];
     let c1 = x[1 % P];
@@ -1062,6 +1009,7 @@ fn eval_cheyette_rhw_rfr<T: Real, const P: usize>(
     let swpt_pvs = price_rhw_swaption_strip(&rhw, &curve, &swpt_spec).unwrap();
     let mut total = T::zero();
     for pv in swpt_pvs {
+        marks.push(pv);
         total += pv;
     }
 
@@ -1087,6 +1035,7 @@ fn eval_cheyette_rhw_rfr<T: Real, const P: usize>(
                 None,
             )
             .unwrap()[0];
+            marks.push(pv);
             total += pv * 100.0;
         }
     } else {
@@ -1103,6 +1052,7 @@ fn eval_cheyette_rhw_rfr<T: Real, const P: usize>(
         )
         .unwrap();
         for pv in bwd_pvs {
+            marks.push(pv);
             total += pv * 100.0;
         }
     }
@@ -1127,6 +1077,7 @@ fn eval_cheyette_rhw_rfr<T: Real, const P: usize>(
             T::from_f64(0.45),
         )
         .unwrap();
+        marks.extend([rep.total_local_variance, rep.conditional_y]);
         total += (rep.total_local_variance + rep.conditional_y) * 100.0;
     }
 
@@ -1156,67 +1107,37 @@ fn run_suite_172<const P: usize>(wide: bool, reversed: bool) -> ComparisonRow {
     let x0: [f64; P] = std::array::from_fn(|i| seed[i % 2]);
     let h = 2e-4;
 
-    let (warmup_iters, samples) = configured_counts(2, 7);
-    let cfg = BenchConfig {
-        warmup_iters,
-        samples,
-        iters_per_sample: 1,
-    };
-
-    let baseline = || {
-        let base = black_box(x0);
-        let eval_f64 = |q: [f64; P]| -> f64 {
+    run_diagonal_ordered(
+        (
+            "172_cheyette_rhw_affine_rfr",
+            "2F Cheyette 3rd-order local vol + rHW Jamshidian IFT smile + Fontana JCIR++ ExpSinh RFR caplets: central FD vs strike-shared Dual2",
+        ),
+        1e-4,
+        reversed,
+        x0,
+        (h, 0.05),
+        |x, marks| {
             eval_cheyette_rhw_rfr(
-                q,
+                x,
                 wide,
                 &swaption_strikes,
                 &bwd_rfr_strikes,
                 &cheyette_ks,
                 true,
+                marks,
             )
-        };
-        let f0 = eval_f64(base);
-        let mut total = f0;
-        for i in 0..P {
-            let mut q_up = base;
-            let mut q_dn = base;
-            q_up[i] += h;
-            q_dn[i] -= h;
-            let f_up = eval_f64(q_up);
-            let f_dn = eval_f64(q_dn);
-            let d1 = (f_up - f_dn) / (2.0 * h);
-            let d2 = (f_up - 2.0 * f0 + f_dn) / (h * h);
-            total += d1 + 0.05 * d2;
-        }
-        total
-    };
-
-    let sota = || {
-        let base = black_box(x0);
-        let vars: [Dual2<P>; P] = std::array::from_fn(|i| Dual2::variable(base[i], i));
-        let jet = eval_cheyette_rhw_rfr(
-            vars,
-            wide,
-            &swaption_strikes,
-            &bwd_rfr_strikes,
-            &cheyette_ks,
-            false,
-        );
-        let mut total = jet.val;
-        for i in 0..P {
-            total += jet.d1[i] + 0.05 * jet.d2[i][i];
-        }
-        total
-    };
-
-    run_comparison_ordered(
-        "172_cheyette_rhw_affine_rfr",
-        "2F Cheyette 3rd-order local vol + rHW Jamshidian IFT smile + Fontana JCIR++ ExpSinh RFR caplets: central FD vs strike-shared Dual2",
-        cfg,
-        1e-4,
-        reversed,
-        baseline,
-        sota,
+        },
+        |x, marks| {
+            eval_cheyette_rhw_rfr(
+                x,
+                wide,
+                &swaption_strikes,
+                &bwd_rfr_strikes,
+                &cheyette_ks,
+                false,
+                marks,
+            )
+        },
     )
 }
 

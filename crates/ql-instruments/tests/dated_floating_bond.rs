@@ -472,3 +472,190 @@ fn overnight_bond_zero_gearing_distinguishes_external_and_daily_spreads() {
         assert!(seeded.d1[0] > 0.);
     }
 }
+
+#[test]
+fn per_100_prices_and_discount_margin_do_not_require_a_representable_unit_multiplier() {
+    let cal = Arc::new(BitsetCalendar::null_calendar());
+    let tenor = Period::Years(1);
+    let dc = DayCounter::Act365Fixed;
+    let index = Arc::new(
+        RateIndex::ibor(
+            "annual",
+            tenor,
+            cal.clone(),
+            0,
+            Bdc::Unadjusted,
+            false,
+            dc.clone(),
+        )
+        .unwrap(),
+    );
+    let issue = d(2021, 1, 1);
+    let today = d(2021, 2, 1);
+    let end = d(2022, 1, 1);
+    let schedule = ScheduleBuilder::new(issue, end, tenor, cal.clone())
+        .try_build()
+        .unwrap();
+    let history = IndexFixings::empty(&index);
+    let c = Dual2::<1>::from_value;
+    let curve = FlatForwardCurve::new(today, Dual2::variable(0.03, 0));
+    let market = IndexMarket {
+        as_of: today,
+        history: &history,
+        policy: Default::default(),
+        forward: &curve,
+        curve_clock: &dc,
+    };
+    let t = 334. / 365.;
+    for face in [1., 1e-307, 1e305] {
+        let bond = DatedFloatingRateBond::from_ibor_schedule(
+            None,
+            &schedule,
+            tenor,
+            index.clone(),
+            dc.clone(),
+            &[face],
+            &[0.],
+            &[0.04],
+            IborCouponConvention::default(),
+            FloatingBondPayments::par(&cal, Bdc::Unadjusted),
+        )
+        .unwrap();
+        let mark = bond.price(today, &market, &curve, &dc).unwrap();
+        let exact = 104. * (-0.03_f64 * t).exp();
+        close(mark.dirty_per_100.val, exact, 3e-12);
+        close(mark.dirty_per_100.d1[0], -t * exact, 3e-12);
+        close(mark.accrued_per_100.val, 4. * 31. / 365., 5e-14);
+        close(
+            bond.clean_price(today, &market, &curve, &dc).unwrap().val,
+            mark.clean_per_100.val,
+            3e-12,
+        );
+        let y = 104. * (-0.05 * t).exp();
+        let inv = bond
+            .discount_margin(
+                today,
+                Dirty(c(y)),
+                &market,
+                &curve,
+                &dc,
+                Compounding::Continuous,
+            )
+            .unwrap();
+        close(inv.val, 0.02, 2e-13);
+        close(inv.d1[0], -1., 2e-13);
+        close(inv.d2[0][0], 0., 2e-12);
+        close(
+            bond.dirty_price_with_discount_margin(
+                today,
+                &market,
+                &curve,
+                &dc,
+                c(0.02),
+                Compounding::Continuous,
+            )
+            .unwrap()
+            .val,
+            y,
+            3e-12,
+        );
+    }
+}
+
+#[test]
+fn the_discount_origin_and_settlement_have_distinct_cash_entitlements() {
+    use ql_curves::InterestRate;
+    use ql_instruments::{DatedFixedBond, DatedFixedCoupon};
+    let cal = Arc::new(BitsetCalendar::null_calendar());
+    let tenor = Period::Years(1);
+    let dc = DayCounter::Act365Fixed;
+    let index = Arc::new(
+        RateIndex::ibor(
+            "annual",
+            tenor,
+            cal.clone(),
+            0,
+            Bdc::Unadjusted,
+            false,
+            dc.clone(),
+        )
+        .unwrap(),
+    );
+    let start = d(2021, 1, 1);
+    let first = d(2022, 1, 1);
+    let end = d(2023, 1, 1);
+    let schedule = ScheduleBuilder::new(start, end, tenor, cal.clone())
+        .try_build()
+        .unwrap();
+    let history = IndexFixings::empty(&index);
+    let mut pay = FloatingBondPayments::par(&cal, Bdc::Unadjusted);
+    pay.ex_coupon_days = Some((&cal, 5));
+    let bond = DatedFloatingRateBond::from_ibor_schedule(
+        None,
+        &schedule,
+        tenor,
+        index.clone(),
+        dc.clone(),
+        &[100., 70.],
+        &[0.],
+        &[0.05],
+        IborCouponConvention::default(),
+        pay,
+    )
+    .unwrap();
+    let fixed = DatedFixedBond::try_new(
+        start,
+        [(start, first, 100.), (first, end, 70.)]
+            .into_iter()
+            .map(|(a, b, n)| DatedFixedCoupon {
+                accrual_start: a,
+                accrual_end: b,
+                reference_start: a,
+                reference_end: b,
+                payment_date: b,
+                ex_coupon_date: Some(b.add_days(-5)),
+                notional: n,
+                rate: InterestRate::try_new(0.05, dc.clone(), Compounding::Simple).unwrap(),
+            })
+            .collect(),
+        bond.principal_payments().to_vec(),
+    )
+    .unwrap();
+    let curve = FlatForwardCurve::new(start, Dual2::<1>::variable(0.03, 0));
+    for (days, settle) in [(-6, -5), (-6, 1), (-5, 1), (0, 1)] {
+        let as_of = first.add_days(days);
+        let settlement = first.add_days(settle);
+        let market = IndexMarket {
+            as_of,
+            history: &history,
+            forward: &curve,
+            curve_clock: &dc,
+            policy: Default::default(),
+        };
+        let mark = bond.price(settlement, &market, &curve, &dc).unwrap();
+        let pv = |date, origin| {
+            fixed
+                .entitled_cashflows(date)
+                .unwrap()
+                .fold(Dual2::from_value(0.), |sum, row| {
+                    use ql_ad::Real;
+                    let t = dc.year_fraction(origin, row.payment_date, None, None);
+                    sum + (-Dual2::<1>::variable(0.03, 0) * t).exp() * row.amount
+                })
+        };
+        let unit = pv(as_of, start);
+        close(mark.currency_npv.val, unit.val, 2e-13);
+        close(mark.currency_npv.d1[0], unit.d1[0], 3e-13);
+        close(mark.currency_npv.d2[0][0], unit.d2[0][0], 5e-13);
+        let owned = pv(settlement, settlement);
+        let face = fixed.outstanding_face(settlement).unwrap();
+        let accrued = fixed.accrued_per_100(settlement).unwrap();
+        close(mark.settlement_value.val, owned.val, 2e-13);
+        close(mark.accrued_per_100.val, accrued, 1e-14);
+        close(
+            mark.clean_per_100.val,
+            owned.val * 100. / face - accrued,
+            3e-13,
+        );
+    }
+}

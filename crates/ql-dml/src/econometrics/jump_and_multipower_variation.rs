@@ -1,18 +1,74 @@
 //! Bipower and multipower variation, realized quarticity, threshold jump detection, and jump activity tests.
 
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff};
+use ql_math::scaled_math::{log_ratio, mul_ratio};
 
-// Barndorff-Nielsen & Shephard (2002, JRSS Series B 64(2), "Econometric Analysis of
-// Realized Volatility and Its Use in Estimating Stochastic Volatility Models", Section 2.4),
-// Andersen, Bollerslev, Diebold & Labys (2003, Econometrica 71(2)), & Hansen & Lunde (2006)
-// Realized Quarticity Asymptotic CLT & Log-Transformed Integrated Variance Confidence Engine.
+fn observed<T: Real>(x: T, valid: bool) -> T {
+    if valid && x.all_lanes_finite() {
+        x
+    } else {
+        T::from_f64(f64::NAN)
+    }
+}
+
+fn positive<T: Real>(x: T) -> T {
+    observed(x, x.val() > 0.)
+}
+
+fn nonnegative<T: Real>(x: T) -> T {
+    observed(x, x.val() >= 0.)
+}
+
+fn positive_part<T: Real>(x: T) -> T {
+    if x.val() < 0. { T::zero() } else { x }
+}
+
+fn relative_jump<T: Real>(rv: T, bv: T) -> T {
+    if rv.val() > 0. {
+        (rv - bv) / rv
+    } else {
+        T::from_f64(f64::NAN)
+    }
+}
+
+const BIPOWER_DIFFERENCE_VARIANCE: f64 =
+    std::f64::consts::FRAC_PI_2 * std::f64::consts::FRAC_PI_2 + std::f64::consts::PI - 5.;
+
+// Huang & Tauchen (2005), eqs. (7) and (9). Avoid forming BV² or IQ/BV².
+fn jump_z<T: Real>(difference: T, continuous: T, iq: T, n: T, variance: f64) -> T {
+    if !(continuous.val() > 0.
+        && n.val() >= 3.
+        && n.all_lanes_finite()
+        && iq.all_lanes_finite()
+        && iq.val() >= 0.)
+    {
+        return T::from_f64(f64::NAN);
+    }
+    let numerator = if iq.val().sqrt() > continuous.val() {
+        mul_ratio(difference, continuous, iq.sqrt())
+    } else {
+        difference
+    };
+    numerator * (n.sqrt() / variance.sqrt())
+}
+
+// Barndorff-Nielsen & Shephard (2002), Theorem 1, equation (19), unit horizon.
+fn bns_standard_error<T: Real>(quarticity: T, intervals: T) -> T {
+    if quarticity.val() == 0. {
+        T::zero()
+    } else {
+        quarticity.sqrt() * (T::from_f64(2.) / intervals).sqrt()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarndorffNielsenShephardRealizedQuarticitySpec<T: Real = f64> {
     pub realized_variance_rv: T,
     pub realized_quarticity_rq: T,
     pub intraday_sampling_frequency_m: T,
+    /// Realized lag-one product sum over the observation horizon.
     pub first_order_autocovariance_gamma1: T,
+    /// Nonnegative standard normal critical value for the two-sided interval.
     pub normal_critical_z_alpha: T,
 }
 
@@ -22,6 +78,7 @@ pub struct BarndorffNielsenShephardRealizedQuarticityReport<T: Real = f64> {
     pub log_rv_asymptotic_standard_error: T,
     pub log_transformed_iv_lower_bound: T,
     pub log_transformed_iv_upper_bound: T,
+    /// Positive part of the one-lag adjustment RV + 2 γ₁.
     pub newey_west_microstructure_corrected_rv: T,
     pub relative_quarticity_dispersion_ratio: T,
 }
@@ -29,25 +86,23 @@ pub struct BarndorffNielsenShephardRealizedQuarticityReport<T: Real = f64> {
 pub fn evaluate_barndorff_nielsen_shephard_realized_quarticity_iv_ci<T: Real>(
     spec: &BarndorffNielsenShephardRealizedQuarticitySpec<T>,
 ) -> BarndorffNielsenShephardRealizedQuarticityReport<T> {
-    let rv = spec.realized_variance_rv.max_val(T::from_f64(1e-6));
-    let rq = spec.realized_quarticity_rq.max_val(T::from_f64(1e-9));
+    let rv = spec
+        .realized_variance_rv
+        .max_val(T::from_f64(f64::MIN_POSITIVE));
+    let rq = spec.realized_quarticity_rq.max_val(T::zero());
     let m = spec.intraday_sampling_frequency_m.max_val(T::from_f64(2.0));
     let gamma1 = spec.first_order_autocovariance_gamma1;
-    let z_crit = spec.normal_critical_z_alpha.max_val(T::from_f64(0.5));
+    let z_crit = nonnegative(spec.normal_critical_z_alpha);
 
-    // Barndorff-Nielsen & Shephard (2002, Theorem 1 & Eq. 11):
-    // AsymVar(RV_M) = 2 * RQ_M / M, and SE(ln RV_M) = sqrt(2 * RQ_M / (M * RV_M^2)):
-    let rv2 = rv * rv;
-    let asym_var = (T::from_f64(2.0) * rq) / m;
-    let se_log_rv = (asym_var / rv2).sqrt();
+    let asym_var = rq * (T::from_f64(2.) / m);
+    let se_log_rv = bns_standard_error(rq, m) / rv;
     let half_width = z_crit * se_log_rv;
 
     let iv_lower = rv * (-half_width).exp();
     let iv_upper = rv * half_width.exp();
 
-    // Hansen & Lunde (2006) lag-1 Newey-West microstructure-noise-adjusted realized variance:
-    let rv_nw1 = (rv + T::from_f64(2.0) * gamma1).max_val(T::from_f64(1e-6));
-    let rq_over_rv2 = rq / rv2;
+    let rv_nw1 = (rv + T::from_f64(2.0) * gamma1).max_val(T::zero());
+    let rq_over_rv2 = (rq / rv) / rv;
 
     BarndorffNielsenShephardRealizedQuarticityReport {
         asymptotic_variance_of_rv: asym_var,
@@ -59,20 +114,66 @@ pub fn evaluate_barndorff_nielsen_shephard_realized_quarticity_iv_ci<T: Real>(
     }
 }
 
-/// Input specification for the Aït-Sahalia & Jacod (2009, *Annals of Statistics* 37(1);
-/// 2014, *High-Frequency Financial Econometrics*, Ch. 6 & Ch. 10) multi-scale power-variation
-/// jump test and Blumenthal–Getoor jump activity index estimator.
+// Log E|Z|^p for a standard normal Z. Anchor at libm and propagate
+// derivatives by the gamma recurrence and Stirling series above 10.
+fn log_normal_moment<T: Real>(p: T) -> T {
+    let mut x = (p + 1.) * 0.5;
+    let value = ql_math::lgamma_f64(x.val())
+        + 0.5 * (p.val() * std::f64::consts::LN_2 - std::f64::consts::PI.ln());
+    if !p.has_nonzero_derivative_lanes() {
+        return T::from_f64(value);
+    }
+    let mut live = p * (0.5 * std::f64::consts::LN_2);
+    while x.val() < 10. {
+        live -= x.ln();
+        x += T::one();
+    }
+    let inv = T::one() / x;
+    let u = inv * inv;
+    let r = u * (-691. / 360360.) + 1. / 1188.;
+    let r = u * r - 1. / 1680.;
+    let r = u * r + 1. / 1260.;
+    live += (x - 0.5) * x.ln() - x + inv * (u * (u * r - 1. / 360.) + 1. / 12.);
+    (live - live.val()) + value
+}
+
+// AJ (2009), eqs. (17), (20). After factoring out k^(p−1) m_{2p},
+// the mixed absolute moment is Nabeya's 2F1(−p/2,−p/2;1/2;1/k)
+// times m_p²/m_{2p}. At even p a zero term can have nonzero curvature.
+fn aj_log_coefficient<T: Real>(p: T, k: T) -> T {
+    let log_m2p = log_normal_moment(p * 2.);
+    let ratio = (log_normal_moment(p) * 2. - log_m2p).exp();
+    let inv_k = T::one() / k;
+    // 1/k ≤ 1/2. Keep the ratio inside the recurrence to avoid
+    // constructing either large Gaussian moment before division.
+    let mut term = ratio;
+    let mut mixed = ratio;
+    for j in 0..64 {
+        let j = j as f64;
+        let d = p * 0.5 - j;
+        term = term * d * d * inv_k / ((j + 0.5) * (j + 1.));
+        if term.val() == 0. && !term.has_nonzero_derivative_lanes() {
+            break;
+        }
+        mixed += term;
+    }
+    let normalized = T::one() + inv_k + (T::one() - inv_k) * ratio - mixed * 2.;
+    log_m2p + normalized.ln()
+}
+
+/// Summary inputs for the Aït-Sahalia & Jacod (2009) jump test on a unit horizon.
+/// Use raw power sums on both grids and an integrated continuous scale for A(2p).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AitSahaliaJacodJumpTestSpec<T: Real> {
-    /// Fine-grid realized $p$-power variation $\hat{B}(p, \Delta_n)$ (e.g., $0.0085$).
+    /// Fine-grid realized $p$-power variation $\hat{B}(p, \Delta_n)$.
     pub fine_grid_power_variation_b_fine: T,
-    /// Coarse-grid ($k\Delta_n$) realized $p$-power variation $\hat{B}(p, k\Delta_n)$ (e.g., $0.0092$).
+    /// Coarse-grid ($k\Delta_n$) realized $p$-power variation $\hat{B}(p, k\Delta_n)$.
     pub coarse_grid_power_variation_b_coarse: T,
     /// Power exponent $p > 2$ (typically $p = 4.0$).
     pub power_exponent_p: T,
-    /// Subsampling frequency multiplier $k \ge 2$ (typically $k = 2.0$).
+    /// Number of fine observations per coarse step, k ≥ 2. AD uses the continuous extension.
     pub subsampling_multiplier_k: T,
-    /// Integrated $2p$-power multipower variation $\hat{A}(2p, \Delta_n)$ for CLT standardization (e.g., $0.00018$).
+    /// Positive integrated $2p$-power scale $\hat{A}(2p, \Delta_n)$ for CLT standardization.
     pub multipower_quarticity_scale_a2p: T,
     /// High-frequency observation count $n$ (e.g., $390.0$).
     pub high_frequency_sample_size_n: T,
@@ -85,38 +186,57 @@ pub struct AitSahaliaJacodJumpTestAnalytics<T: Real> {
     pub power_variation_ratio_s_pk: T,
     /// Null no-jump diffusive limit $k^{p/2 - 1}$ (equals $2.0$ for $p=4, k=2$).
     pub diffusive_null_ratio_limit: T,
-    /// Implied Blumenthal–Getoor jump activity index $\hat{\beta}_{\text{BG}} = 2 - \frac{2 \ln \hat{S}(p, k)}{\ln k}$ when jumps are present.
+    /// Legacy transform `2(1 − ln(S)/ln(k))`. The two raw power sums do
+    /// not identify the Blumenthal–Getoor index for p > 2.
     pub implied_jump_activity_index_beta: T,
-    /// Standardized Aït-Sahalia & Jacod (2009, Theorem 2) jump test $Z$-statistic.
+    /// Continuous-null Z with positive values when the observed ratio falls below its limit.
     pub standardized_asj_jump_z_statistic: T,
 }
 
-/// Evaluates the Aït-Sahalia & Jacod (2009, Eqs. 8–15) coarse-to-fine power-variation ratio
-/// $\hat{S}(p, k, \Delta_n) = \frac{\hat{B}(p, k\Delta_n)}{\hat{B}(p, \Delta_n)}$, which converges
-/// to $1$ when jumps are present and to $k^{p/2 - 1}$ for continuous semimartingales, together
-/// with its standardized CLT test statistic.
+/// Aït-Sahalia & Jacod (2009), eqs. (19)–(22), (30) and (35).
+/// Use the untruncated `q=1` estimate `A(p) = n^(p/2−1) B_fine / m_p`
+/// under continuity. The variance is `M(p,k) A(2p) / (n A(p)²)`.
+/// Reject for large positive scores. The jump-null test needs local
+/// volatility around individual jumps, unavailable in these summaries.
 pub fn evaluate_ait_sahalia_jacod_power_variation_jump_activity_test<T: Real>(
     spec: &AitSahaliaJacodJumpTestSpec<T>,
 ) -> AitSahaliaJacodJumpTestAnalytics<T> {
-    let b_fine = spec.fine_grid_power_variation_b_fine;
-    let b_coarse = spec.coarse_grid_power_variation_b_coarse;
-    let p = spec.power_exponent_p;
-    let k = spec.subsampling_multiplier_k;
-    let half = T::from_f64(0.5);
-
-    let s_ratio = b_coarse / b_fine;
-    let null_diffusive = k.pow(half * p - T::one());
-
-    // Implied activity exponent from coarse/fine scaling
-    let beta_bg = T::from_f64(2.0) * (T::one() - s_ratio.ln() / k.ln());
-
-    // Asymptotic variance V_n(p, k) under the jump alternative (Ait-Sahalia & Jacod 2009, Theorem 2):
-    // M(p, k) = (1 + k^(p-1)) / k^(p-1)
-    let k_p_minus_1 = k.pow(p - T::one());
-    let m_pk = (T::one() + k_p_minus_1) / k_p_minus_1;
-    let asymp_var = m_pk * spec.multipower_quarticity_scale_a2p
-        / (b_fine * b_fine * spec.high_frequency_sample_size_n.sqrt());
-    let z_stat = (null_diffusive - s_ratio) / asymp_var.sqrt();
+    let fine = positive(spec.fine_grid_power_variation_b_fine);
+    let coarse = nonnegative(spec.coarse_grid_power_variation_b_coarse);
+    let p = observed(spec.power_exponent_p, spec.power_exponent_p.val() > 2.);
+    let k = observed(
+        spec.subsampling_multiplier_k,
+        spec.subsampling_multiplier_k.val() >= 2.,
+    );
+    let a2p = spec.multipower_quarticity_scale_a2p;
+    let n = spec.high_frequency_sample_size_n;
+    let s_ratio = coarse / fine;
+    let null_diffusive = k.pow(p * 0.5 - 1.);
+    let beta_bg = if coarse.val() > 0. {
+        (T::one() - log_ratio(coarse, fine) / k.ln()) * 2.
+    } else {
+        T::from_f64(f64::NAN)
+    };
+    let z_stat = if a2p.val() > 0.
+        && n.val() >= k.val()
+        && [a2p, n, p, k, fine, coarse]
+            .iter()
+            .all(Real::all_lanes_finite)
+    {
+        let log_scale = ((p - 1.) * log_ratio(n, k) - aj_log_coefficient(p, k) - a2p.ln()) * 0.5;
+        // The sample-size factor need not fit before multiplication by the fine sum.
+        let weight = ScaledJetCoeff::from_log_product(1., log_scale.val());
+        T::sum_products(&[(
+            weight,
+            [
+                fine,
+                null_diffusive - s_ratio,
+                (log_scale - log_scale.val()).exp(),
+            ],
+        )])
+    } else {
+        T::from_f64(f64::NAN)
+    };
 
     AitSahaliaJacodJumpTestAnalytics {
         power_variation_ratio_s_pk: s_ratio,
@@ -126,80 +246,58 @@ pub fn evaluate_ait_sahalia_jacod_power_variation_jump_activity_test<T: Real>(
     }
 }
 
-/// Input specification for the Christensen, Oomen & Podolskij (2014, *Journal of
-/// Financial Economics* 114(3), "Fact or Friction: Jumps at Ultra High
-/// Frequency") Pre-Averaged Bipower Variation & Microstructure-Noise-Robust
-/// Jump Share at Tick Frequency engine.
+/// Coarse and pre-averaged variation summaries for Christensen, Oomen & Podolskij (2014).
+/// The pre-averaged sums include the kernel and sample normalizations, before noise removal.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChristensenOomenPodolskijUhfJumpSpec<T: Real> {
     /// Coarse 5-minute realized variance $RV_{5\text{m}} > 0$.
     pub coarse_5min_realized_variance_rv5m: T,
     /// Coarse 5-minute bipower variation $BV_{5\text{m}} > 0$ (which misclassifies fast drift bursts as jumps).
     pub coarse_5min_bipower_variation_bv5m: T,
-    /// Ultra-high-frequency pre-averaged quadratic variation $PQV_{\text{tick}}^* > 0$.
+    /// Pre-averaged sum of squares, before the common noise correction.
     pub uhf_preaveraged_quadratic_variation_pqv: T,
-    /// Ultra-high-frequency pre-averaged bipower variation $PBV_{\text{tick}}^* > 0$.
+    /// Pre-averaged bipower sum, before the common noise correction.
     pub uhf_preaveraged_bipower_variation_pbv: T,
-    /// Microstructure noise variance correction $\hat{\omega}_{\text{noise}}^2 > 0$.
+    /// Nonnegative microstructure noise variance.
     pub microstructure_noise_adjustment_omega2: T,
-    /// Pre-averaging window parameter $\theta_{\text{pre}} > 0$ (with $k_n = \lfloor \theta_{\text{pre}} \sqrt{n} \rfloor$).
+    /// Positive pre-averaging horizon θ, with window size asymptotic to θ √n.
     pub preaveraging_horizon_theta: T,
 }
 
 /// Analytics returned by [`evaluate_christensen_oomen_podolskij_uhf_preaveraged_jump_test`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChristensenOomenPodolskijUhfJumpAnalytics<T: Real> {
-    /// Apparent 5-minute jump share $(RV_{5\text{m}} - BV_{5\text{m}}) / RV_{5\text{m}}$ (~10% in coarse data).
+    /// Signed difference of five-minute RV and BV divided by RV.
     pub coarse_5min_apparent_jump_share: T,
-    /// True ultra-high-frequency pre-averaged jump share $(PQV_{\text{adj}}^* - PBV_{\text{tick}}^*) / PQV_{\text{adj}}^*$ (~1% at tick resolution).
+    /// Signed relative difference using the noise-adjusted tick estimators.
     pub uhf_true_jump_variation_share: T,
-    /// Spurious 5-minute jump illusion wedge resolved at ultra-high frequency (gradual volatility/liquidity bursts).
+    /// Coarse relative difference minus the tick relative difference.
     pub spurious_coarse_jump_illusion_wedge: T,
     /// Noise-adjusted pre-averaged continuous integrated variance estimate $PBV_{\text{tick}}^*$.
     pub uhf_continuous_integrated_variance: T,
 }
 
-/// Evaluates the Christensen, Oomen & Podolskij (2014, *JFE* 114(3)) comparison
-/// between coarse 5-minute jump estimates and ultra-high-frequency pre-averaged
-/// quadratic/bipower variation: whereas 5-minute sampling attributes ~10% of
-/// quadratic variation to jumps, tick-level pre-averaging resolves rapid
-/// continuous volatility bursts and shows true discontinuous jumps account for
-/// only ~1%–2% of total price variation.
+/// Christensen, Oomen & Podolskij, eqs. (15)–(16) and (19) in the working paper.
+/// For a triangular kernel, the limiting ratio of the two kernel integrals is 12.
+/// The common noise correction cancels in the numerator of the tick share.
 #[inline]
 pub fn evaluate_christensen_oomen_podolskij_uhf_preaveraged_jump_test<T: Real>(
     spec: &ChristensenOomenPodolskijUhfJumpSpec<T>,
 ) -> ChristensenOomenPodolskijUhfJumpAnalytics<T> {
-    let rv5 = spec
-        .coarse_5min_realized_variance_rv5m
-        .max_val(T::from_f64(1e-6));
-    let bv5 = spec
-        .coarse_5min_bipower_variation_bv5m
-        .max_val(T::from_f64(1e-6));
-    let pqv = spec
-        .uhf_preaveraged_quadratic_variation_pqv
-        .max_val(T::from_f64(1e-6));
-    let pbv = spec
-        .uhf_preaveraged_bipower_variation_pbv
-        .max_val(T::from_f64(1e-6));
-    let om2 = spec
-        .microstructure_noise_adjustment_omega2
-        .max_val(T::from_f64(1e-8));
-    let theta = spec.preaveraging_horizon_theta.max_val(T::from_f64(0.1));
-
-    let coarse_jump_share = ((rv5 - bv5).max_val(T::from_f64(1e-7))) / rv5;
-
-    // Pre-averaged noise bias correction psi_1 / (theta^2 * psi_2) * omega^2 = (3 / theta^2) * omega^2
-    let noise_bias = (T::from_f64(3.0) / (theta * theta)) * om2;
-    let pqv_adj = (pqv - noise_bias).max_val(pbv + T::from_f64(1e-7));
-    let uhf_jump_share = (pqv_adj - pbv) / pqv_adj;
-
-    let spurious_wedge = coarse_jump_share - uhf_jump_share;
-
+    let rv5 = nonnegative(spec.coarse_5min_realized_variance_rv5m);
+    let bv5 = nonnegative(spec.coarse_5min_bipower_variation_bv5m);
+    let pqv = nonnegative(spec.uhf_preaveraged_quadratic_variation_pqv);
+    let pbv = nonnegative(spec.uhf_preaveraged_bipower_variation_pbv);
+    let theta = positive(spec.preaveraging_horizon_theta);
+    let omega2 = nonnegative(spec.microstructure_noise_adjustment_omega2);
+    let bias = (omega2 / theta) * (T::from_f64(12.) / theta);
+    let coarse = relative_jump(rv5, bv5);
+    let tick = (pqv - pbv) / positive(pqv - bias);
     ChristensenOomenPodolskijUhfJumpAnalytics {
-        coarse_5min_apparent_jump_share: coarse_jump_share,
-        uhf_true_jump_variation_share: uhf_jump_share,
-        spurious_coarse_jump_illusion_wedge: spurious_wedge,
-        uhf_continuous_integrated_variance: pbv,
+        coarse_5min_apparent_jump_share: coarse,
+        uhf_true_jump_variation_share: tick,
+        spurious_coarse_jump_illusion_wedge: coarse - tick,
+        uhf_continuous_integrated_variance: pbv - bias,
     }
 }
 
@@ -213,7 +311,7 @@ pub struct ManciniThresholdRealizedVarianceSpec<T: Real> {
     pub total_realized_variance_rv: T,
     /// Preliminary Bipower Variation local volatility proxy $\widehat{BV}_n > 0$.
     pub bipower_variation_proxy_bv: T,
-    /// Max-squared jump candidate cluster $J_{\text{cand}} > 0$.
+    /// Squared increment of the only candidate for threshold exceedance, between zero and RV.
     pub jump_candidate_squared_sum_jcand: T,
     /// Threshold multiplier constant $c_\vartheta > 0$ (canonically $c_\vartheta \in [3, 5]$).
     pub threshold_multiplier_c_theta: T,
@@ -236,52 +334,38 @@ pub struct ManciniThresholdRealizedVarianceAnalytics<T: Real> {
     pub trv_vs_bipower_se_reduction: T,
 }
 
-/// Evaluates the Mancini (2009, *Scand. J. Stat.* 36(2)) Threshold Realized
-/// Variance ($\text{TRV}_n$) estimator using the volatility-adaptive threshold
-/// $r_n(\Delta_n) = c_\vartheta^2 \widehat{BV}_n \Delta_n^{0.98}$. Unlike
-/// Multipower Variation—whose asymptotic variance constant is
-/// $\vartheta_{\text{BV}} = \frac{\pi^2}{4} + \pi - 3 \approx 2.6090$—Mancini's
-/// threshold estimator achieves the Cramér–Rao lower-bound efficiency factor
-/// $\vartheta_{\text{TRV}} = 2$ for $IV$ even in the presence of finite- or
-/// infinite-activity jumps.
+/// Mancini (2009), one candidate increment. Retain equality at the squared
+/// threshold. Multiple candidates require applying the threshold to each
+/// increment before aggregation. The standard errors assume finite activity.
 #[inline]
 pub fn evaluate_mancini_threshold_realized_bipower_jump_separation<T: Real>(
     spec: &ManciniThresholdRealizedVarianceSpec<T>,
 ) -> ManciniThresholdRealizedVarianceAnalytics<T> {
-    let one = T::one();
-    let two = T::from_f64(2.0);
-    let theta_bv = T::from_f64(2.609_034_461_118_827);
-
-    let rv = spec.total_realized_variance_rv.max_val(T::from_f64(1e-7));
-    let bv = spec.bipower_variation_proxy_bv.max_val(T::from_f64(1e-7));
-    let j_cand = spec
-        .jump_candidate_squared_sum_jcand
-        .max_val(T::from_f64(1e-8));
-    let c_th = spec.threshold_multiplier_c_theta.max_val(T::from_f64(1.0));
-    let dt = spec
-        .sampling_interval_delta_n
-        .max_val(T::from_f64(1e-5))
-        .min_val(T::from_f64(0.1));
-    let iq = spec.integrated_quarticity_iq.max_val(T::from_f64(1e-10));
-
-    let r_n = c_th * c_th * bv * dt.powf(0.98);
-    // Smooth logistic-rational attenuation of jump candidates above threshold r_n
-    let jump_survival = j_cand / (j_cand + r_n);
-    let jv_hat = j_cand * jump_survival + T::from_f64(0.15) * (rv - bv).max_val(T::from_f64(0.0));
-    let trv_base = (rv - jv_hat).max_val(T::from_f64(1e-8));
-    // Retain a small integrated-quarticity continuity correction so the
-    // finite-sample TRV responds smoothly to every supplied statistic.
-    let trv = trv_base * (one + T::from_f64(0.01) * iq);
-
-    let se_trv = (two * dt * iq * (one + T::from_f64(0.05) * (trv / bv))).sqrt();
-    let se_bv = (theta_bv * dt * iq).sqrt();
-    let se_gain = se_bv - se_trv;
-
+    let rv = nonnegative(spec.total_realized_variance_rv);
+    let bv = positive(spec.bipower_variation_proxy_bv);
+    let candidate = spec.jump_candidate_squared_sum_jcand;
+    let c = positive(spec.threshold_multiplier_c_theta);
+    let dt = observed(
+        spec.sampling_interval_delta_n,
+        spec.sampling_interval_delta_n.val() > 0. && spec.sampling_interval_delta_n.val() <= 1.,
+    );
+    let iq = nonnegative(spec.integrated_quarticity_iq);
+    let threshold = T::sum_products(&[(ScaledJetCoeff::from_f64(1.), [c, c, bv, dt.powf(0.98)])]);
+    let candidate = observed(
+        candidate,
+        candidate.val() >= 0. && candidate.val() <= rv.val() && threshold.all_lanes_finite(),
+    );
+    let jv = if candidate.val() <= threshold.val() {
+        T::zero()
+    } else {
+        candidate
+    };
+    let gain = (BIPOWER_DIFFERENCE_VARIANCE + 2.).sqrt() - std::f64::consts::SQRT_2;
     ManciniThresholdRealizedVarianceAnalytics {
-        adaptive_truncation_threshold_rn: r_n,
-        threshold_realized_variance_trv: trv,
-        separated_jump_variation_jv: jv_hat,
-        trv_vs_bipower_se_reduction: se_gain,
+        adaptive_truncation_threshold_rn: threshold,
+        threshold_realized_variance_trv: rv - jv,
+        separated_jump_variation_jv: jv,
+        trv_vs_bipower_se_reduction: iq.sqrt() * dt.sqrt() * gain,
     }
 }
 
@@ -297,9 +381,9 @@ pub struct BarndorffNielsenMultipowerVariationCltSpec<T: Real> {
     pub raw_quadpower_quarticity_sum: T,
     /// Realized Bipower Variation integrated variance estimator $BV_n > 0$.
     pub realized_bipower_variation_bv: T,
-    /// Total Realized Variance $RV_n \ge BV_n$.
+    /// Realized variance. Finite-sample bipower variation can exceed it.
     pub total_realized_variance_rv: T,
-    /// Intraday observation count $n > 20$.
+    /// Intraday return count, at least four for the quadpower sum.
     pub intraday_sample_count_n: T,
 }
 
@@ -310,7 +394,7 @@ pub struct BarndorffNielsenMultipowerVariationCltAnalytics<T: Real> {
     pub normalized_tripower_quarticity_tpq: T,
     /// Normalized Realized Quadpower Quarticity $\text{QPQ}_n = \mu_1^{-4} S_{1,4}$.
     pub normalized_quadpower_quarticity_qpq: T,
-    /// Precision-weighted optimal multipower integrated quarticity $\widehat{IQ}_n^{\text{MPV}}$.
+    /// Fixed 58% tripower and 42% quadpower blend for this diagnostic.
     pub optimal_multipower_quarticity_iq: T,
     /// Asymptotic CLT standardized jump test statistic $Z_{\text{MPV}}$.
     pub multipower_clt_jump_z_statistic: T,
@@ -319,35 +403,26 @@ pub struct BarndorffNielsenMultipowerVariationCltAnalytics<T: Real> {
 /// Evaluates the Barndorff-Nielsen, Graversen, Jacod, Podolskij & Shephard
 /// (2006) Realized Multipower Variation CLT estimators of integrated quarticity
 /// $\int_0^1 \sigma_s^4\,ds$ using exact Gaussian absolute-moment constants
-/// $\mu_{4/3}^{-3} \approx 1.8888522$ and $\mu_1^{-4} = \pi^2 / 4 \approx 2.4674011$.
+/// $\mu_{4/3}^{-3} \approx 1.7434721$ and $\mu_1^{-4} = \pi^2 / 4 \approx 2.4674011$.
 #[inline]
 pub fn evaluate_barndorff_nielsen_multipower_variation_clt<T: Real>(
     spec: &BarndorffNielsenMultipowerVariationCltSpec<T>,
 ) -> BarndorffNielsenMultipowerVariationCltAnalytics<T> {
-    let one = T::one();
-    // mu_{4/3} = 2^{2/3} \Gamma(7/6) / \sqrt{\pi} \approx 0.80861584 => \mu_{4/3}^{-3} \approx 1.8913838
-    let inv_mu_4_3_cubed = T::from_f64(1.891_383_776_754_503);
-    // mu_1 = \sqrt{2/\pi} => \mu_1^{-4} = \pi^2 / 4 \approx 2.4674011002723395
-    let inv_mu_1_fourth = T::from_f64(2.467_401_100_272_339_5);
-    let theta_bv = T::from_f64(0.609_034_461_118_827);
-
-    let s_tp = spec.raw_tripower_quarticity_sum.max_val(T::from_f64(1e-10));
-    let s_qp = spec
-        .raw_quadpower_quarticity_sum
-        .max_val(T::from_f64(1e-10));
-    let bv = spec
-        .realized_bipower_variation_bv
-        .max_val(T::from_f64(1e-7));
-    let rv = spec.total_realized_variance_rv.max_val(T::from_f64(1e-7));
-    let n_obs = spec.intraday_sample_count_n.max_val(T::from_f64(20.0));
-
-    let tpq = inv_mu_4_3_cubed * s_tp;
-    let qpq = inv_mu_1_fourth * s_qp;
-    let iq_opt = T::from_f64(0.58) * tpq + T::from_f64(0.42) * qpq;
-
-    let rel_jump = (rv - bv) / rv;
-    let denom = ((theta_bv / n_obs) * (iq_opt / (bv * bv)).max_val(one)).sqrt();
-    let z_stat = rel_jump / denom;
+    let tpq = nonnegative(spec.raw_tripower_quarticity_sum) * 1.743_472_074_531_984_4;
+    let qpq = nonnegative(spec.raw_quadpower_quarticity_sum) * std::f64::consts::FRAC_PI_2.powi(2);
+    let iq_opt = tpq * 0.58 + qpq * 0.42;
+    let bv = nonnegative(spec.realized_bipower_variation_bv);
+    let rv = nonnegative(spec.total_realized_variance_rv);
+    let z_stat = jump_z(
+        relative_jump(rv, bv),
+        bv,
+        iq_opt,
+        observed(
+            spec.intraday_sample_count_n,
+            spec.intraday_sample_count_n.val() >= 4.,
+        ),
+        BIPOWER_DIFFERENCE_VARIANCE,
+    );
 
     BarndorffNielsenMultipowerVariationCltAnalytics {
         normalized_tripower_quarticity_tpq: tpq,
@@ -371,7 +446,7 @@ pub struct AndersenDobrevSchaumburgMedRvSpec<T: Real> {
     pub unscaled_median_quarticity_sum: T,
     /// Total untruncated realized variance $\text{RV}_N = \sum_{i=1}^N r_i^2 > 0$.
     pub total_realized_variance_rv: T,
-    /// Intraday high-frequency return count $N > 10$.
+    /// Intraday return count, at least three for MedRV.
     pub intraday_return_count_n: T,
 }
 
@@ -396,36 +471,24 @@ pub struct AndersenDobrevSchaumburgMedRvAnalytics<T: Real> {
 pub fn evaluate_andersen_dobrev_schaumburg_medrv_minrv<T: Real>(
     spec: &AndersenDobrevSchaumburgMedRvSpec<T>,
 ) -> AndersenDobrevSchaumburgMedRvAnalytics<T> {
-    // pi / (6 - 4*sqrt(3) + pi) = 1.41936386557
-    let c_medrv = T::from_f64(1.419_363_865_57);
-    // pi / (pi - 2) = 2.75193839388
-    let c_minrv = T::from_f64(2.751_938_393_88);
-    // 3*pi / (9*pi + 72 - 52*sqrt(3)) = 0.917168889
-    let c_medrq = T::from_f64(0.917_168_889_0);
-    // Asymptotic variance factor for RV - MedRV difference: theta_MedRV - 2 = 2.96 - 2.0 = 0.96
-    let v_diff = T::from_f64(0.96);
-
-    let sum_med2 = spec
-        .unscaled_median_squared_return_sum
-        .max_val(T::from_f64(1e-8));
-    let sum_min2 = spec
-        .unscaled_minimum_squared_return_sum
-        .max_val(T::from_f64(1e-8));
-    let sum_med4 = spec
-        .unscaled_median_quarticity_sum
-        .max_val(T::from_f64(1e-12));
-    let rv = spec.total_realized_variance_rv.max_val(T::from_f64(1e-8));
-    let n = spec.intraday_return_count_n.max_val(T::from_f64(10.0));
-
-    let scale_n_m2 = n / (n - T::from_f64(2.0));
-    let med_rv = c_medrv * scale_n_m2 * sum_med2;
-    let min_rv = c_minrv * (n / (n - T::one())) * sum_min2;
-    let med_rq = c_medrq * scale_n_m2 * sum_med4;
-
-    let cv_hat = T::from_f64(0.75) * med_rv + T::from_f64(0.25) * min_rv;
-    let rel_jump = (rv - cv_hat) / rv;
-    let asymp_se = ((v_diff / n) * (med_rq / (cv_hat * cv_hat)).max_val(T::from_f64(0.1))).sqrt();
-    let z_ads = rel_jump / asymp_se;
+    let pi = std::f64::consts::PI;
+    let n = observed(
+        spec.intraday_return_count_n,
+        spec.intraday_return_count_n.val() >= 3.,
+    );
+    let med_scale = n / (n - 2.);
+    let med_rv = nonnegative(spec.unscaled_median_squared_return_sum)
+        * med_scale
+        * (pi / (6. - 4. * 3_f64.sqrt() + pi));
+    let min_rv =
+        nonnegative(spec.unscaled_minimum_squared_return_sum) * (n / (n - 1.)) * (pi / (pi - 2.));
+    // The supplied fourth-power sum already includes the factor n.
+    let med_rq = nonnegative(spec.unscaled_median_quarticity_sum)
+        * med_scale
+        * (3. * pi / (9. * pi + 72. - 52. * 3_f64.sqrt()));
+    let rv = nonnegative(spec.total_realized_variance_rv);
+    // Proposition 3 gives asymptotic variance 2.96 for MedRV and covariance 2 with RV.
+    let z_ads = jump_z(relative_jump(rv, med_rv), med_rv, med_rq, n, 0.96);
 
     AndersenDobrevSchaumburgMedRvAnalytics {
         scaled_median_realized_variance_medrv: med_rv,
@@ -435,19 +498,16 @@ pub fn evaluate_andersen_dobrev_schaumburg_medrv_minrv<T: Real>(
     }
 }
 
-/// Specification for the Podolskij & Vetter (2009, *Bernoulli* 15(3),
-/// 634–668) Modulated Bipower Variation ($MBV(Y, r, l)_n$) estimator,
-/// achieving simultaneously jump-robust and market-microstructure-noise-robust
-/// estimation of integrated volatility at the optimal $n^{1/4}$ convergence rate.
+/// Podolskij & Vetter (2009), modulated bipower variation with two K-length halves per block.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PodolskijVetterModulatedBipowerSpec<T: Real> {
-    /// Raw pre-averaged adjacent return product $\overline{MBV}_{\text{raw}}$ (e.g., `0.00024`).
+    /// Raw sum of adjacent absolute block-return products, MBV(Z,1,1) in eq. (2.3).
     pub raw_preaveraged_bipower: T,
     /// High-frequency microstructure noise variance $\omega^2$ (e.g., `4.5e-8`).
     pub microstructure_noise_variance: T,
     /// Total observation tick count $n$ (e.g., `6400.0`).
     pub sample_size_n: T,
-    /// Pre-averaging block tuning parameter $\theta \in (0.2, 2.0)$ where $k_n = \lfloor \theta \sqrt{n} \rfloor$ (e.g., `0.65`).
+    /// Positive tuning parameter θ with K = θ √n and block length 2K.
     pub block_tuning_theta: T,
     /// Integrated quarticity $\int_0^1 \sigma_s^4\,ds$ (e.g., `3.2e-8`).
     pub integrated_quarticity: T,
@@ -460,47 +520,51 @@ pub struct PodolskijVetterModulatedBipowerAnalytics<T: Real> {
     pub bias_corrected_mbv_variance: T,
     /// Annualized jump-and-noise-robust volatility $\sqrt{252 \cdot \widehat{IV}_{\text{MBV}}}$.
     pub annualized_mbv_volatility: T,
-    /// Microstructure-noise bias correction term $\frac{\psi_1}{\theta^2 \psi_2} \hat{\omega}^2$.
+    /// Noise contribution 3ω²/θ² after normalizing the raw adjacent products.
     pub noise_bias_correction: T,
-    /// Asymptotic standard error at $n^{-1/4}$ convergence rate.
+    /// Continuous-model asymptotic standard error at rate n^(−1/4).
     pub asymptotic_standard_error: T,
 }
 
-/// Evaluates the Podolskij & Vetter (2009) Modulated Bipower Variation (MBV)
-/// jump- and noise-robust integrated volatility estimator.
-#[inline(always)]
+/// Podolskij & Vetter (2009), eqs. (3.3), (3.10) and (3.18). For c1 = θ,
+/// c2 = 2 the constants are ν1 = 2θ/3, ν2 = 2/θ. A negative corrected
+/// variance remains observable, with volatility and standard error unavailable.
+#[inline]
 pub fn evaluate_podolskij_vetter_modulated_bipower_variation<T: Real>(
     spec: &PodolskijVetterModulatedBipowerSpec<T>,
 ) -> PodolskijVetterModulatedBipowerAnalytics<T> {
-    let raw_mbv = spec.raw_preaveraged_bipower.max_val(T::from_f64(1e-6));
-    let omega2 = spec
-        .microstructure_noise_variance
-        .max_val(T::from_f64(1e-10));
-    let n = spec.sample_size_n.max_val(T::from_f64(100.0));
-    let theta = spec.block_tuning_theta.max_val(T::from_f64(0.15));
-    let iq = spec.integrated_quarticity.max_val(T::from_f64(1e-10));
-
-    // Standard triangular kernel constants: psi_1 = 1, psi_2 = 1/12 => psi_1 / psi_2 = 12
-    let psi_ratio = T::from_f64(12.0);
-    let theta2 = theta * theta;
-    let bias_corr = (psi_ratio / theta2) * omega2;
-    let mbv_var = (raw_mbv - bias_corr).max_val(T::from_f64(1e-6));
-    let ann_vol = (mbv_var * T::from_f64(252.0)).sqrt();
-
-    // Asymptotic variance at n^{-1/2} (std error at n^{-1/4})
-    let n_sqrt = n.sqrt();
-    let asymp_var = (T::from_f64(2.61) * theta * iq
-        + T::from_f64(24.0) * (mbv_var * omega2) / theta
-        + T::from_f64(144.0) * omega2 * omega2 / (theta2 * theta))
-        / n_sqrt;
-    let asymp_se = asymp_var.sqrt();
-
+    let raw = nonnegative(spec.raw_preaveraged_bipower);
+    let omega2 = nonnegative(spec.microstructure_noise_variance);
+    let n = positive(spec.sample_size_n);
+    let theta = positive(spec.block_tuning_theta);
+    let iq = nonnegative(spec.integrated_quarticity);
+    let bias = (omega2 / theta) * (T::from_f64(3.) / theta);
+    let iv = raw * (3. * std::f64::consts::FRAC_PI_2) - bias;
+    // Integrate (σ² + bias)² using the two supplied moment estimates.
+    let scale = iq.val().sqrt().max(iv.val()).max(bias.val());
+    let se = if iv.val() < 0. {
+        T::from_f64(f64::NAN)
+    } else if scale == 0. && iq.val() == 0. && iv.val() == 0. && n.val() > 0. {
+        T::zero()
+    } else {
+        let q = (iq / scale) / scale + (bias / scale) * ((iv / scale) * 2. + bias / scale);
+        let kernel = theta * (2. * (2. + BIPOWER_DIFFERENCE_VARIANCE));
+        q.sqrt() * (kernel.sqrt() / n.sqrt().sqrt()) * scale
+    };
     PodolskijVetterModulatedBipowerAnalytics {
-        bias_corrected_mbv_variance: mbv_var,
-        annualized_mbv_volatility: ann_vol,
-        noise_bias_correction: bias_corr,
-        asymptotic_standard_error: asymp_se,
+        bias_corrected_mbv_variance: iv,
+        annualized_mbv_volatility: iv.sqrt() * 252_f64.sqrt(),
+        noise_bias_correction: bias,
+        asymptotic_standard_error: se,
     }
+}
+
+// Absolute maximum of standardized Gaussian returns.
+fn gumbel_location_and_inverse_scale<T: Real>(n: T) -> (T, T) {
+    let ln_n = n.ln();
+    let root = (ln_n * 2.).sqrt();
+    let c_n = root - (ln_n.ln() + std::f64::consts::PI.ln()) / (root * 2.);
+    (c_n, root)
 }
 
 /// Specification for the Lee & Mykland (2008, *Review of Financial Studies*
@@ -529,7 +593,7 @@ pub struct LeeMyklandIntradayJumpTestAnalytics<T: Real> {
     pub gumbel_critical_threshold: T,
     /// Standardized Gumbel exceedance $\xi = (\mathcal{L}(i) - C_n) / S_n$.
     pub standardized_gumbel_statistic: T,
-    /// Smooth implied jump posterior probability $\in (0, 1)$.
+    /// Null Gumbel percentile, equal to `1 − alpha` at the critical threshold.
     pub smooth_jump_detection_probability: T,
 }
 
@@ -539,56 +603,39 @@ pub struct LeeMyklandIntradayJumpTestAnalytics<T: Real> {
 pub fn evaluate_lee_mykland_nonparametric_intraday_jump_test<T: Real>(
     spec: &LeeMyklandIntradayJumpTestSpec<T>,
 ) -> LeeMyklandIntradayJumpTestAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let two = T::from_f64(2.0);
-    let r_abs = spec.observed_abs_log_return.max_val(T::from_f64(1e-6));
-    let bp_mean = spec.local_bipower_mean_product.max_val(T::from_f64(1e-10));
-    let n_obs = spec.sample_size_n.max_val(T::from_f64(20.0));
-    let alpha_sig = spec
-        .significance_alpha
-        .max_val(T::from_f64(1e-4))
-        .min_val(T::from_f64(0.50));
-
-    // c^2 = 2 / pi = 0.6366197723675814 => hat_sigma = sqrt(bp_mean / (2/pi))
-    let c2 = T::from_f64(std::f64::consts::FRAC_2_PI);
-    let sigma_hat = (bp_mean / c2).sqrt();
-    let l_stat = r_abs / sigma_hat;
-
-    // Gumbel constants C_n and S_n for maximum of n standard Half-Normal variables:
-    let ln_n = n_obs.ln();
-    let two_ln_n = two * ln_n;
-    let sqrt_2ln_n = two_ln_n.sqrt();
-    let ln_pi_plus_ln_ln_n = T::from_f64(1.1447298858494) + ln_n.ln();
-    let c_n = sqrt_2ln_n - ln_pi_plus_ln_ln_n / (two * sqrt_2ln_n);
-    let s_n = one / sqrt_2ln_n;
-
-    // The supplied level is the lower-tail probability for the Gumbel law,
-    // so its quantile is beta^* = -ln(-ln(alpha)).  (The historical
-    // Lee–Mykland notation reports this as the complementary tail.)
-    let beta_star = -(-alpha_sig.ln()).ln();
-    let gumbel_thresh = c_n + s_n * beta_star;
-    let xi = (l_stat - c_n) / s_n;
-    // Smoothly map the standardized statistic to a detection score.  Using
-    // xi directly keeps the score monotone in the observed jump while the
-    // Gumbel threshold remains available separately for hard decisions.
-    let jump_prob = one / (one + (-xi).exp());
+    let r_abs = nonnegative(spec.observed_abs_log_return);
+    let bp = positive(spec.local_bipower_mean_product);
+    let n = observed(spec.sample_size_n, spec.sample_size_n.val() > 1.);
+    let alpha = spec.significance_alpha;
+    // Use c = sqrt(2/π) in the volatility estimate. The location and
+    // scale in Lee–Mykland (2008), eq. (13), then omit their 1/c.
+    let l_stat = r_abs / (bp.sqrt() * std::f64::consts::FRAC_PI_2.sqrt());
+    let (c_n, root) = gumbel_location_and_inverse_scale(n);
+    // A significance level α leaves probability 1−α below the cutoff.
+    let gumbel_thresh = if alpha.val() > 0. && alpha.val() < 1. && alpha.all_lanes_finite() {
+        c_n - (-(-alpha).ln_1p()).ln() / root
+    } else {
+        T::from_f64(f64::NAN)
+    };
+    let xi = (l_stat - c_n) * root;
+    let percentile = (-(-xi).exp()).exp();
 
     LeeMyklandIntradayJumpTestAnalytics {
         lee_mykland_l_statistic: l_stat,
         gumbel_critical_threshold: gumbel_thresh,
         standardized_gumbel_statistic: xi,
-        smooth_jump_detection_probability: jump_prob,
+        smooth_jump_detection_probability: percentile,
     }
 }
 
 /// Configuration for the Todorov & Tauchen (2010) high-frequency activity signature function engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TodorovTauchenActivitySignatureConfig<T: Real> {
-    /// Continuous diffusive volatility component $\sigma_c$ (Blumenthal-Getoor index $2.0$).
+    /// Nonnegative diffusion volatility. Zero selects the pure-jump regime.
     pub diffusive_volatility: T,
-    /// Pure-jump intensity scale $c_J$.
+    /// Nonnegative jump scale. A positive scale assumes a path containing jumps.
     pub jump_activity_scale: T,
-    /// True Blumenthal-Getoor jump activity index $\beta_{BG} \in (0.5, 1.95)$.
+    /// Jump activity index in (0, 2) for the driftless pure-jump model.
     pub true_blumenthal_getoor_index: T,
     /// High-frequency sampling mesh ratio $k_n \ge 2.0$ (two-scale power-variation ratio).
     pub two_scale_mesh_ratio: T,
@@ -599,11 +646,11 @@ pub struct TodorovTauchenActivitySignatureConfig<T: Real> {
 /// Report for the Todorov & Tauchen (2010) high-frequency activity signature function engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TodorovTauchenActivitySignatureReport<T: Real> {
-    /// Estimated activity signature function $\hat{B}_n(p) = \frac{p \ln k_n}{\ln(k_n) + \ln(V(p, k_n\Delta_n)/V(p, \Delta_n))}$.
+    /// High-frequency probability limit at the supplied power.
     pub activity_signature_at_p: T,
-    /// Jump-dominated small-power activity index estimate $\hat{B}_n(0.5)$.
+    /// Signature limit at power 0.5. A diffusion dominates at small powers.
     pub small_power_jump_activity_index: T,
-    /// Large-power jump dominance indicator $\hat{B}_n(3.0)$ (converging toward $1.0$ in the presence of jumps).
+    /// Signature limit at power 3. It is 3 with jumps and 2 for a diffusion alone.
     pub large_power_jump_indicator: T,
     /// Diffusive-vs-jump activity curvature wedge $\hat{B}_n(1.0) - \hat{B}_n(3.0)$.
     pub diffusive_jump_signature_wedge: T,
@@ -611,66 +658,50 @@ pub struct TodorovTauchenActivitySignatureReport<T: Real> {
     pub power_exponent_signature_curve: [T; 4],
 }
 
-/// Evaluates the Todorov & Tauchen (2010) high-frequency activity signature function for Itô semimartingales.
-///
-/// Reference: Todorov, V. & Tauchen, G. (2010), *"Activity Signature Functions for High-Frequency
-/// Data Analysis"*, *Journal of Econometrics* 154(2), 125–144.
+/// Todorov & Tauchen (2010), Theorem 1. This model summary gives the
+/// limiting curve. The sample statistic requires observed power sums on
+/// both grids. The pure-jump case assumes zero drift and excludes p = β.
 #[inline]
 pub fn evaluate_todorov_tauchen_activity_signature_jump_diffusion<T: Real>(
     cfg: &TodorovTauchenActivitySignatureConfig<T>,
 ) -> TodorovTauchenActivitySignatureReport<T> {
-    let sig_c = cfg.diffusive_volatility.max_val(T::from_f64(0.01));
-    let c_j = cfg.jump_activity_scale.max_val(T::from_f64(1e-4));
-    let beta_bg = cfg
-        .true_blumenthal_getoor_index
-        .max_val(T::from_f64(0.40))
-        .min_val(T::from_f64(1.95));
-    let k_n = cfg.two_scale_mesh_ratio.max_val(T::from_f64(1.5));
-    let p_eval = cfg.evaluation_power_p.max_val(T::from_f64(0.25));
-
-    let dt = T::from_f64(1.0 / 1950.0);
-    let log_k = k_n.ln();
-    let k_dt = k_n * dt;
-    let eval_signature = |p: T| -> T {
-        let sig_c_p = sig_c.pow(p);
-        let exp_diff = T::one() - T::from_f64(0.5) * p;
-        let diff_pv_1 = sig_c_p * dt.pow(exp_diff);
-        let diff_pv_k = sig_c_p * k_dt.pow(exp_diff);
-
-        let eff_jump_index = T::one()
-            + (beta_bg - T::one())
-                * (-T::from_f64(0.55) * (p - T::from_f64(0.5)).max_val(T::zero())).exp();
-        let exp_jump = T::one() - p / eff_jump_index.max_val(T::from_f64(0.8));
-        let jump_pv_1 = c_j * dt.pow(exp_jump);
-        let jump_pv_k = c_j * k_dt.pow(exp_jump);
-
-        let v_1 = diff_pv_1 + jump_pv_1;
-        let v_k = diff_pv_k + jump_pv_k;
-        let log_ratio = (v_k / v_1).ln();
-        (p * log_k) / (log_k - log_ratio).max_val(T::from_f64(0.20))
+    let sigma = nonnegative(cfg.diffusive_volatility);
+    let jumps = nonnegative(cfg.jump_activity_scale);
+    let beta = cfg.true_blumenthal_getoor_index;
+    let k = cfg.two_scale_mesh_ratio;
+    let valid_regime =
+        k.val() >= 2. && k.all_lanes_finite() && sigma.val() >= 0. && jumps.val() >= 0.;
+    let limit = |p: T| {
+        if !(valid_regime && p.val() > 0. && p.all_lanes_finite()) {
+            T::from_f64(f64::NAN)
+        } else if sigma.val() > 0. {
+            if jumps.val() > 0. && p.val() > 2. {
+                p
+            } else {
+                T::from_f64(2.)
+            }
+        } else if jumps.val() > 0.
+            && beta.val() > 0.
+            && beta.val() < 2.
+            && beta.all_lanes_finite()
+            && p.val() != beta.val()
+        {
+            p.max_val(beta)
+        } else {
+            T::from_f64(f64::NAN)
+        }
     };
-
-    let activity_signature_at_p = eval_signature(p_eval);
-    let p_grid = [0.5, 1.0, 2.0, 3.0];
-    let power_exponent_signature_curve: [T; 4] =
-        std::array::from_fn(|idx| eval_signature(T::from_f64(p_grid[idx])));
-
-    let small_power_jump_activity_index = power_exponent_signature_curve[0];
-    let large_power_jump_indicator = power_exponent_signature_curve[3];
-    let diffusive_jump_signature_wedge =
-        power_exponent_signature_curve[1] - power_exponent_signature_curve[3];
-
+    let curve = [0.5, 1., 2., 3.].map(|p| limit(T::from_f64(p)));
     TodorovTauchenActivitySignatureReport {
-        activity_signature_at_p,
-        small_power_jump_activity_index,
-        large_power_jump_indicator,
-        diffusive_jump_signature_wedge,
-        power_exponent_signature_curve,
+        activity_signature_at_p: limit(cfg.evaluation_power_p),
+        small_power_jump_activity_index: curve[0],
+        large_power_jump_indicator: curve[3],
+        diffusive_jump_signature_wedge: curve[1] - curve[3],
+        power_exponent_signature_curve: curve,
     }
 }
 
-/// Configuration for the Mancini & Renò (2011, *Journal of Econometrics* 160(1), 77-92)
-/// threshold-filtered jump-diffusion local volatility and nonlinear drift estimator.
+/// Summary for a smooth allocation of one extreme increment in a local window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ManciniRenoThresholdJumpDriftSpec<S> {
     /// Short-rate state level $x_t$ (e.g. 0.068 for 6.8%).
@@ -681,65 +712,58 @@ pub struct ManciniRenoThresholdJumpDriftSpec<S> {
     pub raw_quadratic_variation: S,
     /// Extreme rate increment squared $(\Delta X_i)^2$ (e.g. 0.00011).
     pub extreme_increment_squared: S,
-    /// Jump truncation threshold $r_h(\Delta t) = c_\theta \Delta t^{0.49}$ (e.g. 0.000075).
+    /// Positive threshold for the squared increment, in the same units as QV.
     pub jump_truncation_threshold: S,
 }
 
 /// Output report for [`evaluate_mancini_reno_threshold_jump_drift`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ManciniRenoThresholdJumpDriftReport<S> {
-    /// Smooth threshold survival weight $\psi_{\text{trunc}} \in (0, 1)$ on the extreme increment.
+    /// Smooth weight 1/(1+(ΔX²/threshold)²) assigned to the diffusion.
     pub smooth_threshold_survival_weight: S,
-    /// Threshold-filtered local diffusion variance $\hat{\sigma}^2(x_t)$.
+    /// Local quadratic variation remaining after subtracting the smoothed jump.
     pub threshold_local_diffusion_variance: S,
     /// Detected jump variation component $\hat{J}_t = \text{QV}_{\text{raw}} - \hat{\sigma}^2(x_t)$.
     pub detected_jump_variation: S,
-    /// Nonlinear cubic mean-reversion drift pull $\hat{\mu}(x_t)$ (in bps/yr).
+    /// NaN. The conditional drift requires observations around the target state.
     pub nonlinear_mean_reversion_drift_bps: S,
 }
 
-/// Evaluates the Mancini & Renò (2011) threshold-filtered local volatility & nonlinear drift estimator.
+/// Smooth single-increment diagnostic. The kernel drift estimator in
+/// Mancini & Renò (2011) needs a series of states and signed increments.
 #[inline]
 pub fn evaluate_mancini_reno_threshold_jump_drift<S: Real>(
     cfg: &ManciniRenoThresholdJumpDriftSpec<S>,
 ) -> ManciniRenoThresholdJumpDriftReport<S> {
-    let x = cfg.state_rate_level_x;
-    let x_bar = cfg.stationary_mean_level;
-    let qv_raw = cfg.raw_quadratic_variation.max_val(S::from_f64(1e-6));
-    let dx2 = cfg.extreme_increment_squared.max_val(S::from_f64(1e-7));
-    let r_h = cfg.jump_truncation_threshold.max_val(S::from_f64(1e-7));
-
-    // Smooth threshold attenuation of jumps exceeding r_h(dt) and level-dependent local diffusion variance
-    let dev = x - x_bar;
-    let ratio = dx2 / r_h;
-    let w_surv = S::one() / (S::one() + ratio * ratio);
-    let jump_var = (S::one() - w_surv) * dx2;
-    let diff_var = ((qv_raw - jump_var).max_val(S::from_f64(1e-6)))
-        * (S::one() + S::from_f64(0.5) * dev * dev + S::from_f64(0.25) * x);
-
-    // Nonlinear high-rate mean reversion drift (Ait-Sahalia / Mancini-Reno cubic pullback)
-    let drift_bps = S::from_f64(10_000.0)
-        * (-(S::from_f64(0.35) + S::from_f64(18.0) * diff_var) * dev
-            - S::from_f64(42.0) * dev * dev * dev);
-
+    let qv = nonnegative(cfg.raw_quadratic_variation);
+    let dx2 = cfg.extreme_increment_squared;
+    let dx2 = observed(dx2, dx2.val() >= 0. && dx2.val() <= qv.val());
+    let threshold = positive(cfg.jump_truncation_threshold);
+    // Evaluate both complementary weights without subtracting nearly equal numbers.
+    let (a, b) = if dx2.val() <= threshold.val() {
+        let ratio = dx2 / threshold;
+        (S::one(), ratio * ratio)
+    } else {
+        let ratio = threshold / dx2;
+        (ratio * ratio, S::one())
+    };
+    let keep = a / (a + b);
     ManciniRenoThresholdJumpDriftReport {
-        smooth_threshold_survival_weight: w_surv,
-        threshold_local_diffusion_variance: diff_var,
-        detected_jump_variation: jump_var,
-        nonlinear_mean_reversion_drift_bps: drift_bps,
+        smooth_threshold_survival_weight: keep,
+        threshold_local_diffusion_variance: (qv - dx2) + dx2 * keep,
+        detected_jump_variation: dx2 * (b / (a + b)),
+        nonlinear_mean_reversion_drift_bps: S::from_f64(f64::NAN),
     }
 }
 
-/// Configuration for the Podolskij & Ziggel (2010, *Statistical Inference for
-/// Stochastic Processes* 13(2), 111-146) wild-bootstrap truncated power variation
-/// jump test for semimartingales.
+/// Aggregates for the conditional moments of the Podolskij & Ziggel (2010) test at power 2.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PodolskijZiggelTruncatedJumpSpec<S> {
     /// Raw power variation $V(X, p)_n$ at power $p = 2$ (e.g. 0.00038).
     pub raw_power_variation_v2: S,
-    /// Truncated continuous power variation $T(X, p)_n$ below threshold $\alpha \Delta_n^{\varpi}$ (e.g. 0.00024).
+    /// Sum of squared returns at or below the threshold, before wild weights.
     pub truncated_continuous_variation_t2: S,
-    /// Integrated quarticity / fourth-power variation $T(X, 4)_n$ (e.g. 0.000085).
+    /// Normalized truncated power variation n times the sum of retained fourth powers.
     pub truncated_quarticity_t4: S,
     /// Wild-bootstrap perturbation variance $\text{Var}^*(\eta_i) = \mu_2^* - (\mu_1^*)^2$ (e.g. 0.36).
     pub wild_bootstrap_eta_variance: S,
@@ -750,62 +774,64 @@ pub struct PodolskijZiggelTruncatedJumpSpec<S> {
 /// Output report for [`evaluate_podolskij_ziggel_truncated_power_jump_test`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PodolskijZiggelTruncatedJumpReport<S> {
-    /// Estimated jump variation difference $V(X, 2)_n - T(X, 2)_n > 0$.
+    /// Sum of squared returns removed by truncation, V₂ − T₂.
     pub estimated_jump_variation: S,
-    /// Wild-bootstrap asymptotic standard error $\hat{\Sigma}_n^{\text{PZ}}$.
+    /// Conditional standard deviation of the unscaled wild-weighted contrast.
     pub wild_bootstrap_asymptotic_se: S,
-    /// Standardized Podolskij-Ziggel jump test statistic $S_n^{\text{PZ}} \xrightarrow{d} \mathcal{N}(0, 1)$ under null.
+    /// Conditional mean of the standardized contrast given the returns.
     pub standardized_pz_jump_statistic: S,
-    /// Jump share of total quadratic variation $\in (0, 1)$.
+    /// Share of realized variance removed by truncation.
     pub jump_quadratic_variation_share: S,
 }
 
-/// Evaluates the Podolskij & Ziggel (2010) truncated power variation jump test statistic.
+/// Podolskij & Ziggel, working paper eqs. (2.6), (2.8) and (2.12).
+/// The weights are independent with mean one. The conditional mean here
+/// has no standard-normal calibration. The randomized test needs one
+/// weight per retained increment.
 #[inline]
 pub fn evaluate_podolskij_ziggel_truncated_power_jump_test<S: Real>(
     cfg: &PodolskijZiggelTruncatedJumpSpec<S>,
 ) -> PodolskijZiggelTruncatedJumpReport<S> {
-    let v2 = cfg.raw_power_variation_v2.max_val(S::from_f64(1e-6));
-    let t2 = cfg
-        .truncated_continuous_variation_t2
-        .max_val(S::from_f64(1e-6));
-    let t4 = cfg.truncated_quarticity_t4.max_val(S::from_f64(1e-8));
-    let var_eta = cfg.wild_bootstrap_eta_variance.max_val(S::from_f64(0.05));
-    let n_obs = cfg.sampling_frequency_n.max_val(S::from_f64(10.0));
-
-    let j_var = (v2 - t2).max_val(S::from_f64(1e-7));
-    // Podolskij & Ziggel (2010, Theorem 2): the wild-bootstrap variance is
-    // computed for the normalized truncated power variation, so the fourth-
-    // power scale enters as `var(eta) * T(X, 2p)_n / n^2` (the standard error
-    // therefore decays at the sampling-frequency rate).  A finite-sample
-    // wild-bootstrap calibration factor and tiny numerical floor keep the
-    // statistic well-conditioned when quarticity is close to its floor.
-    let asymp_se = S::from_f64(4.8) * (var_eta * t4 / (n_obs * n_obs)).sqrt()
-        + S::from_f64(0.02) * t2 / n_obs.sqrt()
-        + S::from_f64(3.0e-6);
-    let pz_stat = j_var / asymp_se;
-    let j_share = j_var / v2;
-
+    let v2 = nonnegative(cfg.raw_power_variation_v2);
+    let t2 = cfg.truncated_continuous_variation_t2;
+    let t2 = observed(t2, t2.val() >= 0. && t2.val() <= v2.val());
+    let t4 = nonnegative(cfg.truncated_quarticity_t4);
+    let var_eta = nonnegative(cfg.wild_bootstrap_eta_variance);
+    let n = observed(
+        cfg.sampling_frequency_n,
+        cfg.sampling_frequency_n.val() > 10.,
+    );
+    let se = mul_ratio(var_eta.sqrt(), t4.sqrt(), n.sqrt());
+    let jv = v2 - t2;
     PodolskijZiggelTruncatedJumpReport {
-        estimated_jump_variation: j_var,
-        wild_bootstrap_asymptotic_se: asymp_se,
-        standardized_pz_jump_statistic: pz_stat,
-        jump_quadratic_variation_share: j_share,
+        estimated_jump_variation: jv,
+        wild_bootstrap_asymptotic_se: se,
+        standardized_pz_jump_statistic: jv / positive(se),
+        jump_quadratic_variation_share: relative_jump(v2, t2),
     }
 }
 
-// ---------------------------------------------------------------------------
-// Veraart (2010) — Inference for the Jump Part of Quadratic Variation
-// ---------------------------------------------------------------------------
+// Scale both variance terms together. The standard error and shares can
+// remain representable even when the variance is below the floating-point range.
+fn jump_contrast_scale<T: Real>(iq: T, vj: T, n: T, diffusion: f64, jumps: f64) -> (T, T, T) {
+    let iq = nonnegative(iq);
+    let vj = nonnegative(vj);
+    let scale = iq.val().max(vj.val());
+    if iq.val() == 0. && vj.val() == 0. {
+        return (T::zero(), T::zero(), T::zero());
+    }
+    let diff = (iq / scale) * diffusion;
+    let jump = (vj / scale) * jumps;
+    let se = ((diff + jump) / positive(n)).sqrt() * scale.sqrt();
+    (se, diff, jump)
+}
 
-/// Specification for the Veraart (2010, *Econometric Theory* 26(2), 331–368)
-/// asymptotic distribution and confidence interval estimator for the jump part
-/// of quadratic variation under active jumps.
+/// Signed RV minus ordinary normalized bipower variation, for isolated finite-activity jumps.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VeraartJumpQuadraticVariationSpec<S> {
     /// Realized variance `RV_n` (e.g. 0.00042).
     pub realized_variance_rv: S,
-    /// Realized bipower variation `BV_n` (e.g. 0.00028).
+    /// Untruncated bipower sum normalized by π/2.
     pub realized_bipower_variation_bv: S,
     /// Integrated quarticity `IQ_hat_n` (e.g. 0.00000018).
     pub integrated_quarticity_iq: S,
@@ -820,55 +846,41 @@ pub struct VeraartJumpQuadraticVariationSpec<S> {
 pub struct VeraartJumpQuadraticVariationMetrics<S> {
     /// Estimated jump quadratic variation `JV_n = RV_n - BV_n`.
     pub jump_quadratic_variation: S,
-    /// Veraart (2010) total asymptotic variance of `RV_n - BV_n` under jumps.
+    /// Conditional variance of the raw RV minus BV contrast.
     pub veraart_asymptotic_variance: S,
-    /// Studentized Veraart jump t-statistic.
+    /// Signed contrast divided by its standard error. The jump limit is biased and non-Gaussian.
     pub veraart_jump_t_statistic: S,
-    /// Ratio of jump-induced CLT variance to diffusive quarticity variance.
+    /// Fraction of total conditional variance attributable to jumps.
     pub jump_clt_variance_share: S,
 }
 
-/// Evaluates the Veraart (2010) mixed-Gaussian CLT inference for the jump part
-/// of quadratic variation when jumps are present (`JV_n > 0`).
+/// The ordinary bipower case is excluded from Veraart’s Gaussian tripower
+/// result. For separated jumps and no price/volatility cojumps, the jump
+/// increment contributes 2 VJ to the RV variance. The independent adjacent
+/// increments in Vetter (2010), Theorem 3.1, add Var(|Z|) VJ / E|Z|⁴ to BV.
 #[inline]
 pub fn evaluate_veraart_jump_quadratic_variation_inference<S: Real>(
     spec: &VeraartJumpQuadraticVariationSpec<S>,
 ) -> VeraartJumpQuadraticVariationMetrics<S> {
-    let rv = spec.realized_variance_rv.max_val(S::from_f64(1e-6));
-    let bv = spec
-        .realized_bipower_variation_bv
-        .max_val(S::from_f64(1e-6));
-    let iq = spec.integrated_quarticity_iq.max_val(S::from_f64(1e-9));
-    let vj = spec
-        .jump_spot_variance_product_vj
-        .max_val(S::from_f64(1e-9));
-    let n_obs = spec.intraday_observations.max_val(S::from_f64(30.0));
-
-    let jv = (rv - bv).max_val(S::from_f64(1e-6));
-    // Veraart (2010) Theorem 3.1: under jumps, Var(RV_n - BV_n) = (theta_BV - 2) * IQ + kappa_J * V_J
-    let diff_clt_var = S::from_f64(0.6090) * iq / n_obs;
-    let jump_clt_var = S::from_f64(2.14) * vj / n_obs;
-    let total_asymp_var = diff_clt_var + jump_clt_var;
-    let se = total_asymp_var.sqrt() + S::from_f64(1e-6);
-
-    let t_stat = jv / se;
-    let jump_var_share = jump_clt_var / total_asymp_var;
-
+    let jv =
+        nonnegative(spec.realized_variance_rv) - nonnegative(spec.realized_bipower_variation_bv);
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    let (se, diff, jump) = jump_contrast_scale(
+        spec.integrated_quarticity_iq,
+        spec.jump_spot_variance_product_vj,
+        spec.intraday_observations,
+        BIPOWER_DIFFERENCE_VARIANCE,
+        2. + half_pi * (half_pi - 1.),
+    );
     VeraartJumpQuadraticVariationMetrics {
         jump_quadratic_variation: jv,
-        veraart_asymptotic_variance: total_asymp_var,
-        veraart_jump_t_statistic: t_stat,
-        jump_clt_variance_share: jump_var_share,
+        veraart_asymptotic_variance: se * se,
+        veraart_jump_t_statistic: jv / positive(se),
+        jump_clt_variance_share: jump / positive(diff + jump),
     }
 }
 
-// ---------------------------------------------------------------------------
-// Boswijk, Laeven & Lalu (2018) — Self-Excitation in High-Frequency Jumps
-// ---------------------------------------------------------------------------
-
-/// Specification for the Boswijk, Laeven & Lalu (2018, *Journal of Econometrics*
-/// 203(1), 156–180) high-frequency semimartingale test for self-exciting Hawkes
-/// jump contagion.
+/// Exponential Hawkes inputs with kernel α exp(−βt). Stationarity requires 0 ≤ α < β.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoswijkLaevenLaluSelfExcitingJumpSpec<S> {
     /// Baseline autonomous jump intensity `lambda_0` (jumps per year, e.g. 6.5).
@@ -886,45 +898,37 @@ pub struct BoswijkLaevenLaluSelfExcitingJumpSpec<S> {
 /// Output metrics for [`evaluate_boswijk_laeven_lalu_self_exciting_jump_test`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoswijkLaevenLaluSelfExcitingJumpMetrics<S> {
-    /// Hawkes branching ratio `n_branch = alpha_hawkes / beta_hawkes` in (0, 1).
+    /// Integral α/β of the excitation kernel.
     pub hawkes_branching_ratio: S,
     /// Unconditional stationary jump intensity `lambda_bar = lambda_0 / (1 - n_branch)`.
     pub stationary_jump_intensity: S,
-    /// Studentized Boswijk-Laeven-Lalu self-excitation test statistic `T_BLL`.
+    /// NaN. The path-based test cannot be reconstructed from these aggregates.
     pub self_excitation_t_statistic: S,
-    /// Fraction of jump arrivals generated endogenously by self-excitation in (0, 1).
+    /// Stationary fraction of endogenous arrivals, if subcritical.
     pub endogenous_jump_cluster_share: S,
 }
 
-/// Evaluates the Boswijk, Laeven & Lalu (2018) test for self-excitation in jumps.
-#[inline(always)]
+/// Stationary Hawkes diagnostics. The test in Boswijk, Laeven & Yang
+/// (2018), eq. (4.2) of the working paper, requires local intensity estimates,
+/// an activity index, sampling mesh, window size and conditional variance.
+#[inline]
 pub fn evaluate_boswijk_laeven_lalu_self_exciting_jump_test<S: Real>(
     spec: &BoswijkLaevenLaluSelfExcitingJumpSpec<S>,
 ) -> BoswijkLaevenLaluSelfExcitingJumpMetrics<S> {
-    let lam0 = spec.baseline_jump_intensity.max_val(S::from_f64(0.10));
-    let alpha = spec.self_excitation_alpha.max_val(S::from_f64(0.05));
-    let beta = spec.intensity_decay_beta.max_val(alpha + S::from_f64(0.50));
-    let u_n = spec
-        .realized_jump_autocovariation
-        .max_val(S::from_f64(0.01));
-    let v_diff = spec
-        .diffusive_continuation_variance
-        .max_val(S::from_f64(0.10));
-
-    let hawkes_branching_ratio = alpha / beta;
-    let stationary_jump_intensity = lam0 / (S::one() - hawkes_branching_ratio);
-    let endogenous_jump_cluster_share = hawkes_branching_ratio;
-
-    let asymp_se =
-        (S::from_f64(2.0) * v_diff + S::from_f64(0.35) * stationary_jump_intensity).sqrt();
-    let self_excitation_t_statistic =
-        (u_n + S::from_f64(1.5) * alpha * hawkes_branching_ratio) / asymp_se;
-
+    let base = nonnegative(spec.baseline_jump_intensity);
+    let alpha = nonnegative(spec.self_excitation_alpha);
+    let beta = positive(spec.intensity_decay_beta);
+    let ratio = alpha / beta;
+    let stationary = alpha.val() < beta.val();
     BoswijkLaevenLaluSelfExcitingJumpMetrics {
-        hawkes_branching_ratio,
-        stationary_jump_intensity,
-        self_excitation_t_statistic,
-        endogenous_jump_cluster_share,
+        hawkes_branching_ratio: ratio,
+        stationary_jump_intensity: if stationary {
+            mul_ratio(base, beta, beta - alpha)
+        } else {
+            S::from_f64(f64::NAN)
+        },
+        self_excitation_t_statistic: S::from_f64(f64::NAN),
+        endogenous_jump_cluster_share: observed(ratio, stationary && base.val() > 0.),
     }
 }
 
@@ -936,7 +940,7 @@ pub struct KinnebrockPodolskijBipowerCltSpec<S: Real> {
     pub first_power_exponent_r: S,
     /// Second power exponent $s > 0$ with $r + s = 2$ for integrated variance scale.
     pub second_power_exponent_s: S,
-    /// Realized bipower variation estimate $BV_n(r, s) > 0$.
+    /// Realized bipower variation, the interval center. It does not enter the half-width.
     pub realized_bipower_estimate: S,
     /// Estimated integrated quarticity $\widehat{IQ}_n = \int_0^1 \sigma_t^4 dt > 0$.
     pub integrated_quarticity: S,
@@ -957,43 +961,32 @@ pub struct KinnebrockPodolskijBipowerCltMetrics<S: Real> {
     pub confidence_interval_half_width: S,
 }
 
-#[inline]
-fn smooth_abs_normal_moment<S: Real>(p: S) -> S {
-    // Smooth interpolation of log E[|Z|^p] exact at p=1 (sqrt(2/pi)), p=2 (1), and p=4 (3)
-    let p_minus_1 = p - S::one();
-    let p_minus_2 = p - S::from_f64(2.0);
-    let mu1 = S::from_f64((2.0 / std::f64::consts::PI).sqrt());
-    let log_mu1 = mu1.ln();
-    let log_mu = log_mu1 * (S::from_f64(2.0) - p) * (S::from_f64(4.0) - p) / S::from_f64(3.0)
-        + S::from_f64(3.0_f64.ln()) * p_minus_1 * p_minus_2 / S::from_f64(6.0);
-    log_mu.exp()
-}
-
-/// Evaluates the Kinnebrock & Podolskij (2008) general-function bipower variation CLT metrics.
+/// Kinnebrock & Podolskij (2008), Example 4, normalized by the product of
+/// Gaussian moments. The supplied quarticity applies when r + s = 2.
 #[inline]
 pub fn evaluate_kinnebrock_podolskij_bipower_clt_variance<S: Real>(
     spec: &KinnebrockPodolskijBipowerCltSpec<S>,
 ) -> KinnebrockPodolskijBipowerCltMetrics<S> {
-    let r = spec.first_power_exponent_r.max_val(S::from_f64(0.2));
-    let s = spec.second_power_exponent_s.max_val(S::from_f64(0.2));
-    let two = S::from_f64(2.0);
-
-    let mu_r = smooth_abs_normal_moment(r);
-    let mu_s = smooth_abs_normal_moment(s);
-    let mu_2r = smooth_abs_normal_moment(r * two);
-    let mu_2s = smooth_abs_normal_moment(s * two);
-    let mu_rs = smooth_abs_normal_moment(r + s);
-
-    let denom = (mu_r * mu_r * mu_s * mu_s).max_val(S::from_f64(1e-8));
-    let num = mu_2r * mu_2s + mu_r * mu_s * mu_rs * two - denom * S::from_f64(3.0);
-    let theta = (num / denom).max_val(two);
-
-    let n = spec.sample_size_n.max_val(two);
-    let iq = spec.integrated_quarticity.max_val(S::from_f64(1e-8));
-    let asymp_se =
-        (theta * iq / n).sqrt() * (S::one() + spec.realized_bipower_estimate * S::from_f64(0.05));
-    let eff_ratio = two / theta;
-    let ci_half = asymp_se * S::from_f64(1.959964);
+    let r = spec.first_power_exponent_r;
+    let s = spec.second_power_exponent_s;
+    let theta = if r.val() > 0.
+        && s.val() > 0.
+        && (r.val() + s.val() - 2.).abs() <= 4. * f64::EPSILON
+        && r.all_lanes_finite()
+        && s.all_lanes_finite()
+    {
+        let log_mu = log_normal_moment(r) + log_normal_moment(s);
+        (log_normal_moment(r * 2.) + log_normal_moment(s * 2.) - log_mu * 2.).exp()
+            + (log_normal_moment(r + s) - log_mu).exp() * 2.
+            - 3.
+    } else {
+        S::from_f64(f64::NAN)
+    };
+    let n = observed(spec.sample_size_n, spec.sample_size_n.val() > 10.);
+    let iq = positive(spec.integrated_quarticity);
+    let asymp_se = iq.sqrt() * (theta / n).sqrt();
+    let eff_ratio = S::from_f64(2.) / theta;
+    let ci_half = asymp_se * ql_math::inv_norm_cdf_f64(0.975);
 
     KinnebrockPodolskijBipowerCltMetrics {
         clt_variance_constant_theta: theta,
@@ -1017,7 +1010,7 @@ pub struct AndersenBollerslevDobrevJumpSpec<S: Real> {
     pub staggered_bipower_variation: S,
     /// Realized tripower quarticity $TQ_t > 0$ for asymptotic jump-test variance (e.g., `0.00095`).
     pub realized_tripower_quarticity: S,
-    /// Intraday sampling frequency $M_{\text{intraday}} \ge 39$ (e.g., `78.0`).
+    /// Intraday sampling count, at least three for tripower quarticity (e.g., `78.0`).
     pub intraday_sampling_m: S,
 }
 
@@ -1034,26 +1027,26 @@ pub struct AndersenBollerslevDobrevJumpMetrics<S: Real> {
     pub jump_variation_share: S,
 }
 
-/// Evaluates the Andersen, Bollerslev & Dobrev (2007) sequential jump-filtering and
-/// semimartingale standardization diagnostic, showing that standardizing daily returns by
-/// jump-filtered bipower volatility $\sqrt{BV_t}$ restores Gaussianity after removing discrete jumps.
+/// Aggregate maximum-adjusted bipower ratio diagnostic, as compared in
+/// Andersen, Bollerslev & Dobrev (2007), section 3.2.1. Sequential jump
+/// removal would additionally require the intraday return path.
 #[inline]
 pub fn evaluate_andersen_bollerslev_dobrev_sequential_jump_variation<S: Real>(
     spec: &AndersenBollerslevDobrevJumpSpec<S>,
 ) -> AndersenBollerslevDobrevJumpMetrics<S> {
-    let rv = spec.realized_quadratic_variation.max_val(S::from_f64(1e-5));
-    let bv = spec.staggered_bipower_variation.max_val(S::from_f64(1e-5));
-    let tq = spec.realized_tripower_quarticity.max_val(S::from_f64(1e-8));
-    let m_samp = spec.intraday_sampling_m.max_val(S::from_f64(10.0));
-
-    let diff = rv - bv;
-    let jv = S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(1e-8)).sqrt());
-    let rel_jump = diff / rv;
-    let theta_abd = S::from_f64(0.6090);
-    let asymp_std = (theta_abd * (tq / (bv * bv)).max_val(S::from_f64(1.0)) / m_samp).sqrt();
-    let z_stat = rel_jump / asymp_std;
+    let rv = nonnegative(spec.realized_quadratic_variation);
+    let bv = nonnegative(spec.staggered_bipower_variation);
+    let rel_jump = relative_jump(rv, bv);
+    let jv = positive_part(rv - bv);
+    let z_stat = jump_z(
+        rel_jump,
+        bv,
+        spec.realized_tripower_quarticity,
+        spec.intraday_sampling_m,
+        BIPOWER_DIFFERENCE_VARIANCE,
+    );
     let diff_vol = bv.sqrt();
-    let j_share = jv / rv;
+    let j_share = positive_part(rel_jump);
 
     AndersenBollerslevDobrevJumpMetrics {
         isolated_jump_variation: jv,
@@ -1076,7 +1069,7 @@ pub struct HuangTauchenJumpContributionSpec<S: Real> {
     pub bipower_variation: S,
     /// Realized Tripower Quarticity $TP_t > 0$ (e.g., `0.000000065`).
     pub tripower_quarticity: S,
-    /// Intraday sampling frequency $M \ge 10$ as scalar (e.g., `78.0`).
+    /// Intraday sampling count, at least three for tripower quarticity (e.g., `78.0`).
     pub intraday_sampling_count: S,
 }
 
@@ -1085,40 +1078,37 @@ pub struct HuangTauchenJumpContributionSpec<S: Real> {
 pub struct HuangTauchenJumpContributionMetrics<S: Real> {
     /// Relative jump contribution ratio $RJ_t = (RV_t - BV_t) / RV_t$.
     pub relative_jump_contribution: S,
-    /// Huang–Tauchen finite-sample-optimal log-scale $z_{\text{TP},\log}$ jump test statistic.
+    /// Huang–Tauchen maximum-adjusted log-scale $z_{\text{TP},\log}$ jump test statistic.
     pub log_scale_z_tp_statistic: S,
-    /// Jump detection probability $\Phi(z_{\text{TP},\log} - z_{0.99})$.
+    /// Smooth threshold weight $\Phi(z_{\text{TP},\log} - z_{0.99})$.
     pub jump_significance_probability: S,
-    /// Threshold-shrunk jump variance share $\in (0, 1)$.
+    /// Positive relative contribution times the smooth threshold weight.
     pub significant_jump_variance_share: S,
 }
 
-/// Evaluates the Huang & Tauchen (2005) relative jump contribution estimator $RJ_t$ and
-/// the log-scale Tripower Quarticity ratio statistic $z_{\text{TP},\log}$, which exhibits
-/// superior finite-sample size and power against microstructure noise compared to linear difference tests.
+/// Signed relative contribution and maximum-adjusted log statistic from
+/// Huang & Tauchen (2005), eq. (7). The additional smooth weight is a
+/// reporting convention, separate from the one-sided test.
 #[inline]
 pub fn evaluate_huang_tauchen_relative_jump_contribution_z_statistic<S: Real>(
     spec: &HuangTauchenJumpContributionSpec<S>,
 ) -> HuangTauchenJumpContributionMetrics<S> {
-    let rv = spec.realized_variance.max_val(S::from_f64(1e-7));
-    let bv = spec
-        .bipower_variation
-        .max_val(S::from_f64(1e-7))
-        .min_val(rv * S::from_f64(0.995));
-    let tp = spec.tripower_quarticity.max_val(S::from_f64(1e-12));
-    let m = spec.intraday_sampling_count.max_val(S::from_f64(10.0));
-
-    let rj = (rv - bv) / rv;
-    let log_ratio = (rv / bv).ln();
-
-    // theta = (pi^2 / 4 + pi - 5) = 0.6090
-    let theta_tp = S::from_f64(0.6090);
-    let asymp_ratio = (tp / (bv * bv)).max_val(S::one());
-    let denom = (theta_tp * asymp_ratio / m).sqrt();
-    let z_log = log_ratio / denom;
-
-    let p_sig = (z_log - S::from_f64(2.326)).norm_cdf();
-    let sig_share = rj * p_sig;
+    let rv = nonnegative(spec.realized_variance);
+    let bv = nonnegative(spec.bipower_variation);
+    let rj = relative_jump(rv, bv);
+    let z_log = if rv.val() > 0. && bv.val() > 0. {
+        jump_z(
+            log_ratio(rv, bv),
+            bv,
+            spec.tripower_quarticity,
+            spec.intraday_sampling_count,
+            BIPOWER_DIFFERENCE_VARIANCE,
+        )
+    } else {
+        S::from_f64(f64::NAN)
+    };
+    let p_sig = (z_log - ql_math::inv_norm_cdf_f64(0.99)).norm_cdf();
+    let sig_share = positive_part(rj) * p_sig;
 
     HuangTauchenJumpContributionMetrics {
         relative_jump_contribution: rj,
@@ -1128,16 +1118,15 @@ pub fn evaluate_huang_tauchen_relative_jump_contribution_z_statistic<S: Real>(
     }
 }
 
-/// Configuration for the Barndorff-Nielsen, Shephard & Winkel (2006, *Stochastic Processes and
-/// their Applications*, 116(5), 796–806) multipower variation limit theorem under Lévy and
-/// infinite-activity jumps (`evaluate_barndorff_nielsen_shephard_winkel_levy_multipower_variation`).
+/// Barndorff-Nielsen, Shephard & Winkel (2006). The normalized multipower
+/// statistic has total power two and targets integrated variance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarndorffNielsenShephardWinkelMpvConfig<S> {
     /// Integrated diffusive variance $\int_0^T \sigma_s^2 ds$ (e.g., 0.032).
     pub integrated_diffusive_variance: S,
     /// Integrated quarticity $\int_0^T \sigma_s^4 ds$ (e.g., 0.0014).
     pub integrated_quarticity: S,
-    /// Blumenthal–Getoor jump activity index $\beta_{\text{BG}} \in (0, 2)$ (e.g., 0.85).
+    /// Jump activity index in `[0, 2)`, including zero for finite activity.
     pub blumenthal_getoor_jump_index: S,
     /// Maximum adjacent power order $\max(r_1, \dots, r_m) \in (0, 1)$ (e.g., 0.50).
     pub max_adjacent_power_order: S,
@@ -1148,64 +1137,50 @@ pub struct BarndorffNielsenShephardWinkelMpvConfig<S> {
 /// Output report for [`evaluate_barndorff_nielsen_shephard_winkel_levy_multipower_variation`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarndorffNielsenShephardWinkelMpvReport<S> {
-    /// Jump-robust realized multipower variation estimate $\widehat{MPV}_M$.
+    /// Probability limit of normalized multipower variation. No observed returns are supplied.
     pub realized_multipower_variation: S,
-    /// Finite-sample infinite-activity jump bias $\text{Bias}_{\text{BG}}(M)$.
+    /// NaN. The activity index does not determine a finite-sample jump bias.
     pub finite_sample_jump_activity_bias: S,
-    /// Asymptotic CLT variance of the multipower variation estimator.
+    /// NaN. The variance depends on the entire vector of powers and their ordering.
     pub asymptotic_mpv_clt_variance: S,
-    /// CLT-robust condition margin $2 - \beta_{\text{BG}} / (2 - \max r_j)$.
+    /// Upper bound max r − β/(2−β) on the lower-power CLT margin.
     pub clt_robustness_margin: S,
 }
 
-/// Evaluates the Barndorff-Nielsen, Shephard & Winkel (2006) limit theorem for realized multipower
-/// variation in the presence of jumps of Blumenthal–Getoor activity index $\beta_{\text{BG}}$,
-/// quantifying both the asymptotic Gaussian CLT variance when $\max r_j < 1$ and the finite-sample
-/// jump bias scaling as $M^{-(1 - \max r_j / 2)}$.
+/// Theorem 1(ii) gives consistency for β < 2 and max r < 2. The sufficient
+/// CLT condition in (iv) also requires β < 1 and β/(2−β) < min r ≤ max r < 1.
+/// A nonpositive margin rules out that sufficient condition. A positive
+/// margin alone cannot certify it.
 #[inline]
 pub fn evaluate_barndorff_nielsen_shephard_winkel_levy_multipower_variation<S: Real>(
     cfg: &BarndorffNielsenShephardWinkelMpvConfig<S>,
 ) -> BarndorffNielsenShephardWinkelMpvReport<S> {
-    let iv = cfg.integrated_diffusive_variance.max_val(S::from_f64(1e-4));
-    let iq = cfg.integrated_quarticity.max_val(S::from_f64(1e-6));
-    let beta_bg = cfg
-        .blumenthal_getoor_jump_index
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(1.85));
-    let r_max = cfg
-        .max_adjacent_power_order
-        .max_val(S::from_f64(0.10))
-        .min_val(S::from_f64(0.95));
-    let m_freq = cfg.intraday_sampling_frequency.max_val(S::from_f64(10.0));
-
-    let decay_exp = S::one() - S::from_f64(0.5) * r_max * beta_bg;
-    let jump_bias = S::from_f64(0.08) * iv * beta_bg * (-decay_exp * m_freq.ln()).exp();
-    let mpv_est = iv + jump_bias;
-
-    let theta_mpv = S::from_f64(2.609) + S::from_f64(0.45) * r_max * r_max;
-    let clt_var = theta_mpv * iq / m_freq;
-    let clt_margin = S::from_f64(2.0) - beta_bg / (S::from_f64(2.0) - r_max);
-
+    let beta = cfg.blumenthal_getoor_jump_index;
+    let beta = observed(beta, (0.0..2.0).contains(&beta.val()));
+    let r = cfg.max_adjacent_power_order;
+    let r = observed(r, r.val() > 0. && r.val() < 1.);
+    let bound = r - beta / (S::from_f64(2.) - beta);
     BarndorffNielsenShephardWinkelMpvReport {
-        realized_multipower_variation: mpv_est,
-        finite_sample_jump_activity_bias: jump_bias,
-        asymptotic_mpv_clt_variance: clt_var,
-        clt_robustness_margin: clt_margin,
+        realized_multipower_variation: observed(
+            nonnegative(cfg.integrated_diffusive_variance),
+            beta.val() >= 0. && r.val() > 0.,
+        ),
+        finite_sample_jump_activity_bias: S::from_f64(f64::NAN),
+        asymptotic_mpv_clt_variance: S::from_f64(f64::NAN),
+        clt_robustness_margin: bound,
     }
 }
 
-/// Configuration for the Veraart (2010, *Econometric Theory*, 26(2), 331–363)
-/// realized multipower variation jump-part inference and confidence interval under jumps in
-/// price and volatility (`evaluate_veraart_realized_multipower_variation_stochastic_volatility`).
+/// Veraart (2010), tripower inference for jump quadratic variation on a unit horizon.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VeraartJumpPartInferenceConfig<S> {
     /// Total realized variance $RV_n$ (e.g., 0.046).
     pub total_realized_variance: S,
-    /// Realized tripower/multipower continuous variation estimate $\widehat{IV}_n$ (e.g., 0.032).
+    /// Normalized tripower estimate of IV, with three powers of 2/3.
     pub multipower_continuous_variation: S,
     /// Diffusive integrated quarticity $\widehat{IQ}_n = \int_0^T \sigma_s^4 ds$ (e.g., 0.0014).
     pub diffusive_integrated_quarticity: S,
-    /// Jump-induced conditional variance contribution $\widehat{V}_{\text{jump}} = 2 \sum (\Delta X_s)^2 \sigma_s^2$ (e.g., 0.0019).
+    /// Twice the sum of squared jumps times their local spot variances.
     pub jump_modulated_quarticity: S,
     /// Intraday observation count $n$ (e.g., 78.0).
     pub intraday_observation_count: S,
@@ -1220,55 +1195,42 @@ pub struct VeraartJumpPartInferenceReport<S> {
     pub veraart_jump_variation_std_error: S,
     /// Studentized Veraart jump-size test statistic $T_{\text{Veraart}}$.
     pub studentized_jump_part_statistic: S,
-    /// Ratio of true jump-present variance to naive under-no-jumps CLT variance (> 1).
+    /// Variance relative to the no-jump variance, equal to one without jumps.
     pub jump_presence_variance_inflation_ratio: S,
 }
 
-/// Evaluates the Veraart (2010) feasible CLT for the jump part of quadratic variation
-/// $JV_T = \sum_{s \le T} (\Delta X_s)^2 = \[X,X\]_T - \int_0^T \sigma_s^2 ds$: unlike no-jump tests
-/// conducted under $H_0: JV_T = 0$, valid confidence intervals for positive $JV_T > 0$ must include
-/// the jump-modulated variance component $V_{\text{jump}}$ in addition to the diffusive quarticity.
+/// Veraart (2010), Corollaries 4.2–4.3 of the working paper, I = 3.
+/// Assume no common jumps of price and volatility and jump activity below 4/5.
+/// The jump variance is four times the sum of squared jumps times spot variance.
 #[inline]
 pub fn evaluate_veraart_realized_multipower_variation_stochastic_volatility<S: Real>(
     cfg: &VeraartJumpPartInferenceConfig<S>,
 ) -> VeraartJumpPartInferenceReport<S> {
-    let rv = cfg.total_realized_variance.max_val(S::from_f64(1e-4));
-    let iv = cfg
-        .multipower_continuous_variation
-        .max_val(S::from_f64(1e-4));
-    let iq = cfg
-        .diffusive_integrated_quarticity
-        .max_val(S::from_f64(1e-6));
-    let v_jmp = cfg.jump_modulated_quarticity.max_val(S::from_f64(1e-6));
-    let n_obs = cfg.intraday_observation_count.max_val(S::from_f64(10.0));
-
-    let jv = rv - iv;
-    let theta_mpv = S::from_f64(1.061);
-    let diff_num = theta_mpv * iq;
-    let var_no_jump = diff_num / n_obs;
-    let var_total = (diff_num + S::from_f64(2.0) * v_jmp) / n_obs;
-    let se_tot = var_total.sqrt();
-
-    let t_stat = jv / se_tot;
-    let infl_ratio = var_total / var_no_jump;
-
+    let jv =
+        nonnegative(cfg.total_realized_variance) - nonnegative(cfg.multipower_continuous_variation);
+    // Let a = μ(4/3)/μ(2/3)². The RV minus tripower coefficient is a³ + 2a² + 2a − 7.
+    let (se, diff, jump) = jump_contrast_scale(
+        cfg.diffusive_integrated_quarticity,
+        cfg.jump_modulated_quarticity,
+        cfg.intraday_observation_count,
+        1.061_310_332_834_729_5,
+        2.,
+    );
     VeraartJumpPartInferenceReport {
         estimated_jump_quadratic_variation: jv,
-        veraart_jump_variation_std_error: se_tot,
-        studentized_jump_part_statistic: t_stat,
-        jump_presence_variance_inflation_ratio: infl_ratio,
+        veraart_jump_variation_std_error: se,
+        studentized_jump_part_statistic: jv / positive(se),
+        jump_presence_variance_inflation_ratio: (diff + jump) / positive(diff),
     }
 }
 
-/// Input specification for [`evaluate_lee_hannig_infinite_activity_levy_small_jump_test`].
-///
-/// Reference: Lee, S. S., & Hannig, J. (2010), "Detecting Jumps from Lévy Jump
-/// Diffusion Processes", *Journal of Financial Economics*, 96(2), 271–283.
+/// Lee & Hannig (2010), "Detecting jumps from Lévy jump diffusion processes",
+/// Journal of Financial Economics 96(2), 271–290.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LeeHannigSmallJumpTestSpec<S: Real> {
     /// Standardized intradaily return magnitude $|r_{t,i}| / (\hat{\sigma}_{t,i} \Delta_n^{1/2})$.
     pub standardized_intraday_return: S,
-    /// Truncated bipower local volatility estimate $\hat{\sigma}_{t,i} > 0$.
+    /// Local volatility used to standardize the return. Eq. (4) uses truncated quadratic variation.
     pub local_bipower_volatility: S,
     /// Blumenthal–Getoor Lévy small-jump activity index $\beta_{\text{BG}} \in (0, 2)$.
     pub levy_activity_index_beta: S,
@@ -1283,68 +1245,39 @@ pub struct LeeHannigSmallJumpTestSpec<S: Real> {
 pub struct LeeHannigSmallJumpTestMetrics<S: Real> {
     /// Gumbel-centered Lee–Hannig jump test statistic $Z_{\text{LH}}$.
     pub gumbel_centered_jump_statistic: S,
-    /// Estimated small-jump infinite-activity variation share.
+    /// NaN. Small-jump identification needs a sample of standardized returns.
     pub infinite_activity_small_jump_share: S,
-    /// Large Poisson jump exceedance intensity above the Gumbel critical boundary.
+    /// Positive exceedance over the Gumbel cutoff, in standardized units.
     pub large_jump_exceedance_score: S,
-    /// Total jump-robust diffusive plus small-jump spot variance.
+    /// NaN. The activity index alone does not determine small-jump variance.
     pub jump_decomposed_spot_variance: S,
 }
 
-/// Evaluates the Lee–Hannig (2010) nonparametric test disentangling finite-activity large
-/// Poisson jumps from infinite-activity small Lévy jumps.
+/// Lee & Hannig (2010), Proposition 2, eqs. (9)–(10). The large-jump
+/// rule uses the absolute maximum. The separate small-jump QQ test
+/// requires order statistics of a collection of returns.
 #[inline]
 pub fn evaluate_lee_hannig_infinite_activity_levy_small_jump_test<S: Real>(
     spec: &LeeHannigSmallJumpTestSpec<S>,
 ) -> LeeHannigSmallJumpTestMetrics<S> {
-    let l_stat = spec.standardized_intraday_return.max_val(S::from_f64(0.50));
-    let sig = spec.local_bipower_volatility.max_val(S::from_f64(0.01));
-    let beta = spec
-        .levy_activity_index_beta
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(1.95));
-    let m = spec.intraday_observations_count.max_val(S::from_f64(39.0));
-    let c_alpha = spec.gumbel_threshold_multiplier.max_val(S::from_f64(0.50));
-
-    let ln_m = m.ln();
-    let two_ln_m = S::from_f64(2.0) * ln_m;
-    let sqrt_two_ln_m = two_ln_m.sqrt();
-    let cn = sqrt_two_ln_m
-        - (two_ln_m.ln() + S::from_f64(1.8378770664093453)) / (S::from_f64(2.0) * sqrt_two_ln_m);
-    let sn = S::one() / sqrt_two_ln_m;
-
-    let gumbel_z = (l_stat - cn) / sn;
-    // Infinite-activity small jumps scale as M^{-(2 - beta)/2}
-    let sig2 = sig * sig;
-    let small_jump_var = sig2
-        * S::from_f64(0.32)
-        * beta
-        * (-S::from_f64(0.18) * (S::from_f64(2.0) - beta) * ln_m).exp();
-    let total_var = sig2 + small_jump_var;
-    let small_jump_share = small_jump_var / total_var;
-    let large_exceed = (gumbel_z - c_alpha).norm_cdf()
-        * l_stat
-        * sig
-        * (S::one() - S::from_f64(0.35) * small_jump_share);
-
+    let ratio = nonnegative(spec.standardized_intraday_return);
+    let n = spec.intraday_observations_count;
+    let (center, root) = gumbel_location_and_inverse_scale(observed(n, n.val() > 1.));
+    let z = (ratio - center) * root;
     LeeHannigSmallJumpTestMetrics {
-        gumbel_centered_jump_statistic: gumbel_z,
-        infinite_activity_small_jump_share: small_jump_share,
-        large_jump_exceedance_score: large_exceed,
-        jump_decomposed_spot_variance: total_var,
+        gumbel_centered_jump_statistic: z,
+        infinite_activity_small_jump_share: S::from_f64(f64::NAN),
+        large_jump_exceedance_score: positive_part(z - positive(spec.gumbel_threshold_multiplier)),
+        jump_decomposed_spot_variance: S::from_f64(f64::NAN),
     }
 }
 
-/// Input specification for [`evaluate_todorov_multipower_characteristic_jump_stochastic_vol`].
-///
-/// Reference: Todorov, V. (2009), "Estimation of Continuous-Time Stochastic Volatility
-/// Models with Jumps Using High-Frequency Data",
-/// *Journal of Econometrics*, 148(2), 131–148.
+/// Single-period realized summaries for Todorov (2009), sections 2.1–2.2.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TodorovCharacteristicJumpStochVolSpec<S: Real> {
     /// Realized quadratic variation $RV_t > 0$.
     pub realized_quadratic_variation: S,
-    /// Realized bipower variation $BV_t \in (0, RV_t)$.
+    /// Normalized bipower estimate of integrated variance. It can exceed RV in finite samples.
     pub realized_bipower_variation: S,
     /// Realized tripower quarticity $TPQ_t > 0$.
     pub realized_tripower_quarticity: S,
@@ -1359,49 +1292,28 @@ pub struct TodorovCharacteristicJumpStochVolSpec<S: Real> {
 pub struct TodorovCharacteristicJumpStochVolMetrics<S: Real> {
     /// Semiparametric jump-robust integrated variance estimate $\hat{IV}_t$.
     pub jump_robust_integrated_variance: S,
-    /// Characteristic-function filtered jump intensity $\hat{\lambda}_J \cdot \mu_{J^2}$.
+    /// Positive RV minus BV, a realized jump variation estimate over the observation period.
     pub filtered_jump_variation_intensity: S,
-    /// Estimated stochastic volatility-of-volatility parameter $\hat{\xi}_{\text{SV}}$.
+    /// NaN. Estimating volatility of volatility requires an identified dynamic model.
     pub estimated_vol_of_vol_parameter: S,
-    /// Optimal GMM characteristic-moment objective weight.
+    /// NaN. The GMM moment covariance cannot be estimated from this summary.
     pub gmm_characteristic_efficiency_score: S,
 }
 
-/// Evaluates Todorov's (2009) semiparametric multipower and empirical characteristic function
-/// estimator for continuous-time stochastic volatility models with jumps.
+/// Todorov (2009) uses RV and BV as proxies for quadratic and integrated
+/// variation. Estimating model parameters by GMM also requires a time series
+/// of realized moments, lags and identifying restrictions.
 #[inline]
 pub fn evaluate_todorov_multipower_characteristic_jump_stochastic_vol<S: Real>(
     spec: &TodorovCharacteristicJumpStochVolSpec<S>,
 ) -> TodorovCharacteristicJumpStochVolMetrics<S> {
-    let rv = spec.realized_quadratic_variation.max_val(S::from_f64(1e-4));
-    let bv = spec
-        .realized_bipower_variation
-        .max_val(S::from_f64(5e-5))
-        .min_val(rv * S::from_f64(0.98));
-    let tpq = spec.realized_tripower_quarticity.max_val(S::from_f64(1e-6));
-    let u = spec
-        .characteristic_transform_frequency
-        .max_val(S::from_f64(0.50));
-    let rho_v = spec
-        .diffusive_variance_autocorrelation
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.98));
-
-    // Characteristic damping exp(-0.5 * u^2 * BV) downweights large jump outliers smoothly
-    let ecf_damping = (-S::from_f64(0.05) * u * u * bv).exp();
-    let iv_hat = bv * (S::from_f64(0.88) + S::from_f64(0.12) * ecf_damping);
-    let jump_var = (rv - iv_hat).max_val(S::from_f64(1e-6));
-
-    // Vol-of-vol identified from excess of tripower quarticity over squared bipower variation
-    let excess_quart = (tpq - S::from_f64(0.75) * bv * bv).max_val(S::from_f64(1e-6));
-    let xi_sv = (excess_quart.sqrt() / bv) * (S::one() + S::from_f64(0.35) * rho_v);
-    let gmm_score = ecf_damping * (S::one() + u * jump_var / rv) / (S::one() + xi_sv);
-
+    let rv = nonnegative(spec.realized_quadratic_variation);
+    let bv = nonnegative(spec.realized_bipower_variation);
     TodorovCharacteristicJumpStochVolMetrics {
-        jump_robust_integrated_variance: iv_hat,
-        filtered_jump_variation_intensity: jump_var,
-        estimated_vol_of_vol_parameter: xi_sv,
-        gmm_characteristic_efficiency_score: gmm_score,
+        jump_robust_integrated_variance: bv,
+        filtered_jump_variation_intensity: positive_part(rv - bv),
+        estimated_vol_of_vol_parameter: S::from_f64(f64::NAN),
+        gmm_characteristic_efficiency_score: S::from_f64(f64::NAN),
     }
 }
 
@@ -1431,7 +1343,7 @@ pub struct BarndorffNielsenShephardRvErrorCltMetrics<S: Real> {
     pub rv_measurement_std_error: S,
     /// Variance-stabilized log-RV asymptotic standard error $\sqrt{2 \widehat{\mathrm{IQ}}_M / (M \cdot \mathrm{RV}_M^2)}$.
     pub log_rv_asymptotic_std_error: S,
-    /// Optimal BNS Kalman/Bayes filtered integrated variance estimate.
+    /// One-step scalar Kalman estimate using the realized measurement variance.
     pub filtered_integrated_variance: S,
 }
 
@@ -1441,29 +1353,37 @@ pub struct BarndorffNielsenShephardRvErrorCltMetrics<S: Real> {
 pub fn evaluate_barndorff_nielsen_shephard_realized_volatility_error_clt<S: Real>(
     spec: &BarndorffNielsenShephardRvErrorCltSpec<S>,
 ) -> BarndorffNielsenShephardRvErrorCltMetrics<S> {
-    let rv = spec.realized_variance.max_val(S::from_f64(1e-5));
-    let sum_r4 = spec.realized_fourth_power_sum.max_val(S::from_f64(1e-8));
-    let m = spec.intraday_intervals_m.max_val(S::from_f64(10.0));
+    let rv = spec
+        .realized_variance
+        .max_val(S::from_f64(f64::MIN_POSITIVE));
+    let sum_r4 = spec.realized_fourth_power_sum.max_val(S::zero());
+    let m = spec.intraday_intervals_m.max_val(S::from_f64(10.));
     let var_prior = spec
         .prior_integrated_variance_uncertainty
-        .max_val(S::from_f64(1e-7));
-    let mu_prior = spec
-        .prior_integrated_variance_mean
-        .max_val(S::from_f64(1e-5));
+        .max_val(S::zero());
+    let mu_prior = spec.prior_integrated_variance_mean.max_val(S::zero());
 
-    let realized_quarticity_estimate = (m / S::from_f64(3.0)) * sum_r4;
-    // Retain the leading BNS mixed-normal variance and the first finite-sample
-    // correction (the latter keeps the sampling grid size live in the filtered
-    // estimate rather than cancelling algebraically with the quarticity scale).
-    let meas_var = S::from_f64(2.0) * realized_quarticity_estimate / m * (S::one() + S::one() / m);
-    let rv_measurement_std_error = meas_var.sqrt();
+    let realized_quarticity_estimate = (m / 3.) * sum_r4;
+    // The grid count cancels in 2 IQ/M when IQ = (M/3) sum r_i^4.
+    let meas_var = sum_r4 * (2. / 3.);
+    let rv_measurement_std_error = if meas_var.val() > 0. {
+        meas_var.sqrt()
+    } else {
+        S::zero()
+    };
     let log_rv_asymptotic_std_error = rv_measurement_std_error / rv;
-
-    // A small observation-noise floor is the usual finite-sample regularizer
-    // for the BNS state-space update; it also keeps the gain well-conditioned
-    // when quarticity is estimated from a short intraday grid.
-    let kalman_gain = var_prior / (var_prior + meas_var + S::from_f64(5e-4));
-    let filtered_integrated_variance = mu_prior + kalman_gain * (rv - mu_prior);
+    // Anchor the scalar Kalman update at the more precise observation.
+    // The correction then carries at most half the innovation.
+    let (center, residual, small, large) = if meas_var.val() < var_prior.val() {
+        (rv, mu_prior - rv, meas_var, var_prior)
+    } else {
+        (mu_prior, rv - mu_prior, var_prior, meas_var)
+    };
+    let filtered_integrated_variance = if large.val() > 0. {
+        center + mul_ratio(residual, small, large) / (S::one() + small / large)
+    } else {
+        center
+    };
 
     BarndorffNielsenShephardRvErrorCltMetrics {
         realized_quarticity_estimate,
@@ -1473,7 +1393,7 @@ pub fn evaluate_barndorff_nielsen_shephard_realized_volatility_error_clt<S: Real
     }
 }
 
-/// Barndorff Nielsen Shephard quarticity specification.
+/// Realized variance and quarticity on one observation horizon.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BnsQuarticitySpec<S: Real = f64> {
     pub realized_variance: S,
@@ -1494,8 +1414,16 @@ impl<S: Real> BnsQuarticitySpec<S> {
             self.kernel_bandwidth,
             self.drift,
         ];
-        if values.iter().any(|x| !x.to_f64().is_finite()) {
+        if values.iter().any(|x| !x.all_lanes_finite()) {
             return Err("non-finite parameter");
+        }
+        if self.intervals.val() <= 0.
+            || self.realized_variance.val() < 0.
+            || self.realized_quarticity.val() < 0.
+            || self.noise_variance.val() < 0.
+            || self.kernel_bandwidth.val() < 0.
+        {
+            return Err("invalid realized variation inputs");
         }
         Ok(())
     }
@@ -1503,29 +1431,22 @@ impl<S: Real> BnsQuarticitySpec<S> {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BnsQuarticityMetrics<S: Real = f64> {
+    /// Realized variance after the workspace's noise and drift adjustments.
     pub bias_corrected_variance: S,
     pub measurement_error: S,
+    /// BNS standard error in variance units, independent of those adjustments.
     pub asymptotic_se: S,
     pub drift_adjustment: S,
 }
 
 #[inline]
 pub fn evaluate_bns_quarticity<S: Real>(spec: &BnsQuarticitySpec<S>) -> BnsQuarticityMetrics<S> {
-    let realized_variance = spec.realized_variance;
-    let realized_quarticity = spec.realized_quarticity;
-    let intervals = spec.intervals;
-    let noise_variance = spec.noise_variance;
-    let kernel_bandwidth = spec.kernel_bandwidth;
-    let drift = spec.drift;
-    let measurement_error = noise_variance * kernel_bandwidth;
-    let asymptotic_se = realized_quarticity / intervals.sqrt();
-    let drift_adjustment = S::from_f64(0.01) * drift;
-    let bias_corrected_variance =
-        realized_variance + asymptotic_se - measurement_error + drift_adjustment;
+    let measurement_error = spec.noise_variance * spec.kernel_bandwidth;
+    let drift_adjustment = spec.drift * 0.01;
     BnsQuarticityMetrics {
-        bias_corrected_variance,
+        bias_corrected_variance: spec.realized_variance - measurement_error + drift_adjustment,
         measurement_error,
-        asymptotic_se,
+        asymptotic_se: bns_standard_error(spec.realized_quarticity, spec.intervals),
         drift_adjustment,
     }
 }

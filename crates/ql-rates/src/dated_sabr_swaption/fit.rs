@@ -47,9 +47,9 @@ pub(super) fn section(
     let marks = offsets
         .iter()
         .zip(vols)
-        .filter_map(|(&k, &v)| {
-            let k = f + k;
-            (k >= c.cutoff_shifted_strike).then_some((k, v))
+        .filter_map(|(&offset, &v)| {
+            let k = f + offset;
+            (k >= c.cutoff_shifted_strike).then_some((offset, k, v))
         })
         .collect::<Vec<_>>();
     if marks.len() < 3 || marks.windows(2).any(|v| v[0].0 >= v[1].0) {
@@ -57,12 +57,12 @@ pub(super) fn section(
     }
     if marks
         .iter()
-        .any(|&(k, v)| !k.is_finite() || !v.is_finite() || v <= 0.)
+        .any(|&(_, k, v)| !k.is_finite() || !v.is_finite() || v <= 0.)
     {
         return Err(SabrCubeError::InvalidInput);
     }
     if ((normal && c.beta == 0.) || (!normal && c.beta == 1.))
-        && marks.iter().all(|v| v.1 == marks[0].1)
+        && marks.iter().all(|v| v.2 == marks[0].2)
     {
         return Err(SabrCubeError::Unidentified);
     }
@@ -72,11 +72,12 @@ pub(super) fn section(
         let r = Dual::<3>::variable(x[2], 2).tanh();
         let mut err = DVector::zeros(marks.len());
         let mut jac = DMatrix::zeros(marks.len(), 3);
-        for (i, &(k, v)) in marks.iter().enumerate() {
+        for (i, &(offset, k, v)) in marks.iter().enumerate() {
             let z = annual(
                 normal,
                 Dual::from_value(f),
                 Dual::from_value(k),
+                Dual::from_value(-offset),
                 t,
                 a,
                 c.beta,
@@ -111,8 +112,9 @@ pub(super) fn section(
             }
             let n = x[1].exp();
             let r = x[2].tanh();
-            let err =
-                |log_alpha: f64| annual(normal, f, f, t, log_alpha.exp(), c.beta, n, r) - target;
+            let err = |log_alpha: f64| {
+                annual(normal, f, f, 0., t, log_alpha.exp(), c.beta, n, r) - target
+            };
             let Some(y) = atm_root(err, x[0], c) else {
                 continue;
             };
@@ -134,7 +136,7 @@ pub(super) fn section(
         };
         if q.max_error > c.max_quote_error
             || !q.rms_error.is_finite()
-            || err.iter().zip(&marks).any(|(e, (_, v))| e + v <= 0.)
+            || err.iter().zip(&marks).any(|(e, (_, _, v))| e + v <= 0.)
         {
             continue;
         }
@@ -177,6 +179,9 @@ fn atm_root(err: impl Fn(f64) -> f64, guess: f64, c: &SabrCubeFit) -> Option<f64
         let edges = [(guess - step).max(min), (guess + step).min(max)];
         for edge in edges {
             let y = err(edge);
+            if y == 0. {
+                return Some(edge);
+            }
             if y.is_finite() && y.signum() != center.signum() {
                 return ql_math::brent_solve(
                     &err,

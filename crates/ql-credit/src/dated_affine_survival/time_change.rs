@@ -1,7 +1,7 @@
 //! Deterministic operational time (Mbaye–Vrins): H_base(U(t))=H_market(t),
 //! λ_calendar(t)=U′(t)Y[U(t)]. This is not a deterministic additive spread.
 use super::*;
-use ql_math::scaled_math::{scaled_ln, scaled_ln_1p};
+use ql_math::scaled_math::{scaled_ln, scaled_ln_1p, scaled_sqrt};
 
 /// Which one-sided market hazard determines clock speed at a bucket boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,15 +28,6 @@ fn w(x: f64) -> Wide {
 fn abs(x: Wide) -> Wide {
     if x.hi < 0. { -x } else { x }
 }
-fn sqrt_w(x: Wide) -> Wide {
-    if x.is_zero() {
-        return x;
-    }
-    let n = x.exp2.div_euclid(2);
-    let z = x.scale_exp2(-2 * n);
-    let r = w(z.to_f64().sqrt());
-    (r + (z - r * r) / (r * 2.)).scale_exp2(n)
-}
 fn passive_zero<T: Real>(x: T) -> bool {
     x.val() == 0. && !x.has_nonzero_derivative_lanes()
 }
@@ -54,7 +45,7 @@ impl Prior {
         if p.x0 == 0. && drift.is_zero() {
             return Err(AffineSurvivalError::UnidentifiedClock);
         }
-        let g = sqrt_w(k * k + v * v * 2.);
+        let g = scaled_sqrt(k * k + v * v * 2.);
         Ok(Self {
             p,
             gamma: g,
@@ -174,7 +165,7 @@ impl Prior {
         };
         let h0 = self.hazard(s).0;
         let guess = if h0.is_zero() {
-            sqrt_w(h * 2. / self.drift)
+            scaled_sqrt(h * 2. / self.drift)
         } else {
             // The asymptotic drift keeps a tiny starting hazard from generating
             // an unrepresentably large first bracket on a rising curve.
@@ -363,34 +354,10 @@ impl<T: Real> TimeChange<T> {
         self.market.hazard_rates[i.min(self.market.hazard_rates.len() - 1)]
     }
     fn amount(&self, s: f64, t: f64, d: f64) -> Target<T> {
-        if d == 0. {
-            return Target {
-                live: T::zero(),
-                wide: Wide::ZERO,
-            };
-        }
-        let mut i = self.market.pillar_times.partition_point(|&v| v <= s);
-        let mut done = 0.;
-        let mut wide = Wide::ZERO;
-        let mut live = T::zero();
-        while done < d {
-            let end = if i < self.market.pillar_times.len() && self.market.pillar_times[i] < t {
-                (self.market.pillar_times[i] - s).min(d)
-            } else {
-                d
-            };
-            if end > done {
-                let h = self.level(i);
-                let width = w(end) - w(done);
-                wide = wide + w(h.val()) * width;
-                live += h * (end - done);
-                done = end;
-            }
-            i += 1;
-        }
+        let amount = market_integral(&self.market, s, t, d);
         Target {
-            wide,
-            live: with_value(live, wide),
+            wide: amount.value,
+            live: amount.resolved(),
         }
     }
     fn primal_time(&self, t: f64) -> Result<(f64, Wide)> {
@@ -411,7 +378,9 @@ impl<T: Real> TimeChange<T> {
             return Ok(0.);
         }
         let (u, m) = self.primal_time(s)?;
-        self.scalar_step(u, m, self.amount(s, t, d).wide)
+        let h = bucket_spans(&self.market.pillar_times, s, t, d)
+            .fold(Wide::ZERO, |sum, (i, _, dt)| sum + dt * self.level(i).val());
+        self.scalar_step(u, m, h)
     }
     fn lift(&self, p: CirIntensity<T>, s: T, h: Target<T>, d: f64, end_market: Wide) -> Result<T> {
         if h.wide.is_zero() && passive_zero(h.live) {
@@ -444,11 +413,29 @@ impl<T: Real> TimeChange<T> {
         if slope.is_zero() {
             return Err(AffineSurvivalError::SingularClock);
         }
+        let inv = w(1.) / slope;
+        if T::derivative_order() > 2 {
+            // Replay the local cumulative hazard at the solved clock. Scale
+            // before rounding, since even the inverse slope can overflow.
+            let rs = cir_riccati(p.kappa, p.sigma, s)?;
+            return ql_ad::try_ift_lift_1d_fallible(
+                d,
+                1.,
+                |dt| {
+                    let rd = cir_riccati(p.kappa, p.sigma, dt)?;
+                    let f = p.base(rd) + rd.b * p.tilted_mean(p.x0, s, rs, rd.b)?;
+                    Ok(T::sum_products(&[
+                        (inv, [f - f.val()]),
+                        (-inv, [h.live - h.live.val()]),
+                    ]))
+                },
+                |_| AffineSurvivalError::Numerical,
+            );
+        }
         let rd = cir_riccati(p.kappa, p.sigma, fixed)?;
         let rs = cir_riccati(p.kappa, p.sigma, s)?;
         let f = p.base(rd) + rd.b * p.tilted_mean(p.x0, s, rs, rd.b)?;
         let hz = p.mean(end, cir_riccati(p.kappa, p.sigma, end)?, p.x0)?;
-        let inv = w(1.) / slope;
         let rr = -curvature * inv * inv * inv;
         let rp = -inv * inv;
         // du=(dH_market−dH_base)/h. Differentiate again at fixed endpoint
@@ -602,6 +589,17 @@ fn ratio<T: Real>(m: T, mv: Wide, x: T, h: T, den: Wide) -> Result<T> {
     let b = w(x.val()) / den;
     let v = a * w(x.val());
     let dh = -v / den;
+    if T::derivative_order() > 2 {
+        let (dm, dx, dr) = (m - m.val(), x - x.val(), h - h.val());
+        let first = T::sum_products(&[
+            (b, [dm, T::one()]),
+            (a, [dx, T::one()]),
+            (w(1.) / den, [dm, dx]),
+            (dh, [dr, T::one()]),
+        ]);
+        let delta = crate::credit_curves::quotient_change(first, dr, den);
+        return finite(delta + v.to_f64());
+    }
     finite(T::lift_jet2_fn(
         &[m, x, h],
         v.to_f64(),
@@ -650,12 +648,16 @@ impl<T: Real> DatedAffineSurvival<T> {
     pub fn operational_time(&self, t: f64) -> Result<T> {
         self.clock_range(t)?;
         match &self.shift {
-            Shift::TimeChanged(tc) => tc.time(self.cir, t),
+            Shift::TimeChanged(tc) => TapeScope::rollback_on_err(|| tc.time(self.cir, t)),
             _ => Ok(T::from_f64(t)),
         }
     }
     /// Locally inverted elapsed operational years, not a difference of two rounded clocks.
     pub fn operational_span(&self, from: f64, to: f64) -> Result<T> {
+        self.operational_span_over(from, to, to - from)
+    }
+
+    pub(crate) fn operational_span_over(&self, from: f64, to: f64, elapsed: f64) -> Result<T> {
         self.clock_range(from)?;
         self.clock_range(to)?;
         if from > to {
@@ -665,10 +667,10 @@ impl<T: Real> DatedAffineSurvival<T> {
             return Ok(T::zero());
         }
         match &self.shift {
-            Shift::TimeChanged(tc) => {
-                tc.step(self.cir, tc.time(self.cir, from)?, from, to, to - from)
-            }
-            _ => Ok(T::from_f64(to - from)),
+            Shift::TimeChanged(tc) => TapeScope::rollback_on_err(|| {
+                tc.step(self.cir, tc.time(self.cir, from)?, from, to, elapsed)
+            }),
+            _ => Ok(T::from_f64(elapsed)),
         }
     }
     /// One-sided U′ in operational years per model year. At origin both sides
@@ -684,7 +686,9 @@ impl<T: Real> DatedAffineSurvival<T> {
             return Err(AffineSurvivalError::Range);
         }
         match &self.shift {
-            Shift::TimeChanged(tc) => tc.speed(self.cir, t, tc.market_rate(t, side)),
+            Shift::TimeChanged(tc) => {
+                TapeScope::rollback_on_err(|| tc.speed(self.cir, t, tc.market_rate(t, side)))
+            }
             _ => Ok(T::one()),
         }
     }

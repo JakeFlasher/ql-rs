@@ -16,6 +16,39 @@ fn close(x: f64, y: f64, t: f64) {
     near(x / y, 1., t);
 }
 #[test]
+fn holder_fee_smaller_than_one_strike_ulp_keeps_the_extension_decision() {
+    use ql_ad::TapeScope;
+    fn law<T: Real>(fee: T, s: f64, call: bool) -> EquityDecisionExpectation<T> {
+        let c = T::from_f64;
+        EquityDecisionLaw::HolderExtendible {
+            initial: van(call, c(1.), c(1.), c(1.), c(0.)),
+            extended: van(call, c(1.), c(1.), c(1.), c(s)),
+            fee: fee * s,
+        }
+        .expectation(c(s))
+        .unwrap()
+    }
+    // In the normal limit extension is optimal for |Z| < a, where
+    // phi(a) − a Phi(−a) = 0.2. The fee slope is minus that probability.
+    for s in [1e-12, 1e-20, 1e-100] {
+        for call in [true, false] {
+            let p = law(Dual2::<1>::variable(0.2, 0), s, call);
+            near(p.second_probability.val, 0.377_907_797_867_350_2, 2e-11);
+            near(p.value.val / s, 0.434_331_895_251_685_5, 2e-11);
+            near(p.value.d1[0] / s, -p.second_probability.val, 2e-11);
+            near(p.value.d2[0][0] / s, 2.271_757_660_240_504_5, 2e-10);
+            let _guard = TapeScope::guard_with_capacity(131072);
+            let x = TapeScope::with_active(|t| t.input(0.2));
+            near(
+                TapeScope::gradient_from(law(x, s, call).value).gradient(x) / s,
+                p.value.d1[0] / s,
+                2e-11,
+            );
+        }
+    }
+}
+
+#[test]
 fn normal_regions_can_include_two_disjoint_extension_rights() {
     let law = EquityDecisionLaw::HolderExtendible {
         initial: van(true, 100., 100., 1., 0.),
@@ -75,6 +108,57 @@ fn bounded_put_and_coincident_strikes_have_structural_regions() {
     assert_eq!(v.second_probability, 1.);
     assert!(v.indifference_at_atom);
 }
+#[test]
+fn chooser_with_one_recorded_strike_reduces_to_a_straddle_at_expiry() {
+    use ql_ad::{TapeScope, TapeVar};
+    let guard = TapeScope::guard();
+    let [f, k] = TapeScope::with_active(|t| [t.input(100.), t.input(100.)]);
+    let c = TapeVar::from_f64;
+    let choose = |call, put, s| {
+        EquityDecisionLaw::Chooser {
+            call: van(true, f, call, c(1.), c(0.)),
+            put: van(false, f, put, c(1.), c(0.)),
+        }
+        .expectation(c(s))
+    };
+    let complex = |put| {
+        ql_exotics::price_complex_chooser(&ql_exotics::ComplexChooserSpec {
+            spot: f,
+            strike_call: k,
+            strike_put: put,
+            choosing_time: c(1.),
+            call_expiry: c(1.),
+            put_expiry: c(1.),
+            rate: c(0.),
+            div_yield: c(0.),
+            vol: c(0.2),
+        })
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(complex(f).val().is_nan());
+    assert!(matches!(
+        choose(f, k, 0.2),
+        Err(EquityDecisionError::Boundary)
+    ));
+    assert!(matches!(
+        choose(k, k, 0.),
+        Err(EquityDecisionError::Boundary)
+    ));
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+    let atom = choose(f, f, 0.).unwrap();
+    assert!(atom.indifference_at_atom);
+    assert_eq!((atom.first_probability.val(), atom.value.val()), (1., 0.));
+    let values = [choose(k, k, 0.2).unwrap().value, complex(k)];
+    let delta = 2. * ql_math::norm_cdf(0.1) - 1.;
+    let tape = guard.stop().unwrap();
+    for value in values {
+        near(value.val(), 200. * delta, 1e-12);
+        let adj = tape.gradient_from(value);
+        near(adj.gradient(f), delta, 1e-13);
+        near(adj.gradient(k), delta, 1e-13);
+    }
+}
+
 #[test]
 fn both_wings_beyond_twelve_standard_deviations_are_not_an_empty_branch() {
     let s = 0.2;
@@ -215,4 +299,49 @@ fn tiny_positive_first_time_is_not_a_deterministic_writer_election() {
     }
     .expectation(Dual2::zero());
     assert_eq!(atm_kink_ad.unwrap_err(), EquityDecisionError::Boundary);
+}
+
+#[test]
+fn chooser_uses_relative_time_value_even_when_both_marks_underflow() {
+    // At M=100/95 Black(95 M,120,call) equals Black(114 M,100,put) by
+    // asset/strike symmetry. Every strictly positive residual gives the same cut.
+    let s = 0.3;
+    let z = (100_f64 / 95.).ln() / s + 0.5 * s;
+    let c = Dual2::<1>::from_value;
+    let f = Dual2::variable(1., 0);
+    for v in [0.2, 0.008, 0.004, 0.003, 0.0001] {
+        let q = EquityDecisionLaw::Chooser {
+            call: van(true, f * 95., c(120.), c(1.), c(v)),
+            put: van(false, f * 114., c(100.), c(1.), c(v)),
+        };
+        let observed = q.expectation(c(0.)).unwrap();
+        assert_eq!(observed.second_probability.val, 1.);
+        assert!(!observed.indifference_at_atom);
+        let x = q.expectation(c(s)).unwrap();
+        let p = x.first_probability;
+        near(p.val, ql_math::norm_cdf(-z), 2e-13);
+        near(p.d1[0], ql_math::norm_pdf(z) / s, 2e-9);
+        near(p.d2[0][0], ql_math::norm_pdf(z) / s * (z / s - 1.), 3e-7);
+        near(p.val + x.second_probability.val, 1., 2e-15);
+        assert!(x.value.all_lanes_finite());
+    }
+}
+
+#[test]
+fn failed_law_does_not_leave_the_chosen_kink_on_the_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(100.));
+    let c = TapeVar::from_f64;
+    let law = EquityDecisionLaw::Compound {
+        is_call: false,
+        underlying: van(true, x, c(100.), c(1.), c(0.)),
+        exercise_price: c(5.),
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        law.expectation(c(0.)).unwrap_err(),
+        EquityDecisionError::Boundary
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
 }

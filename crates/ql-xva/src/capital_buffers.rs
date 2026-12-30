@@ -4,9 +4,10 @@
 //! with the capital conservation, countercyclical, systemic and Pillar 2
 //! buffers.  Buffer rates are supplied as decimal ratios so jurisdictional
 //! settings remain explicit.  It implements the five conservation ranges in
-//! RBC30.4 and the G-SIB leverage buffer in LEV40.2.
+//! RBC30.4 and the G-SIB leverage limits in LEV40.2–40.5. TLAC allocations
+//! are outside the inputs of this calculator.
 
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff};
 use thiserror::Error;
 
 const CET1_MINIMUM: f64 = 0.045;
@@ -27,7 +28,8 @@ pub enum CapitalBufferError {
     NonFiniteResult,
 }
 
-/// Basel risk-based capital and leverage inputs.  Rates are decimal fractions.
+/// Basel risk-based capital and leverage inputs for one reporting group.
+/// Rates are decimal fractions.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CapitalBufferSpec<T: Real = f64> {
     pub cet1_capital: T,
@@ -39,7 +41,8 @@ pub struct CapitalBufferSpec<T: Real = f64> {
     pub countercyclical_buffer: T,
     /// G-SIB higher-loss-absorbency buffer (RBC40), in decimal form.
     pub gsib_buffer: T,
-    /// Domestic systemically important bank buffer, in decimal form.
+    /// D-SIB surcharge for the same group. RBC40.18–40.19 apply the higher
+    /// of the G-SIB and D-SIB rates to the risk-based requirement.
     pub dsib_buffer: T,
     /// Optional jurisdictional Pillar 2 add-on, included in the aggregate
     /// only when the caller treats it as distribution-binding.
@@ -75,13 +78,18 @@ pub struct CapitalBufferReport<T: Real = f64> {
     pub total_capital_ratio: T,
     pub leverage_ratio: T,
     pub bank_specific_buffer: T,
+    /// Nominal 4.5% CET1 minimum plus the bank-specific buffer.
     pub cet1_buffer_requirement: T,
     pub leverage_buffer_requirement: T,
+    /// Additional CET1 as a share of RWA needed to fill the buffer after
+    /// meeting the CET1, Tier 1 and total capital minima.
     pub cet1_shortfall: T,
     pub tier1_shortfall: T,
     pub total_capital_shortfall: T,
     pub leverage_shortfall: T,
-    /// Required earnings conservation: 1.0, 0.8, 0.6, 0.4 or 0.0.
+    /// Required earnings conservation under the applicable buffer schedules.
+    /// A zero-width buffer adds no distribution constraint. Minimum breaches
+    /// are still reported separately and may require supervisory action.
     pub conservation_ratio: T,
     pub maximum_distribution_ratio: T,
     pub maximum_distribution: T,
@@ -110,7 +118,116 @@ fn finite<T: Real>(values: &[T]) -> bool {
     values.iter().all(|x| x.all_lanes_finite())
 }
 
-/// Evaluate capital ratios, buffer headroom and the RBC30 conservation range.
+// Bank-specific weights can produce fractional basis points (RBC30.13).
+// With four rates up to 100%, 10^14 keeps all quarter units exactly within
+// binary64's 53-bit significand. Never snap a rate that fails to round-trip.
+const RATE_SCALE: f64 = 1e14;
+
+fn quoted_units(rate: f64) -> Option<f64> {
+    let units = (rate * RATE_SCALE).round();
+    (units / RATE_SCALE == rate).then_some(units)
+}
+
+// Preserve the low product bits for strict comparisons of nearby tranche
+// endpoints. Quoted decimal rates are exact only on a successful round trip.
+pub(crate) fn rate_units(rate: f64) -> ScaledJetCoeff {
+    if let Some(units) = quoted_units(rate) {
+        ScaledJetCoeff::from_f64(units)
+    } else {
+        ScaledJetCoeff::from_f64(rate) * RATE_SCALE
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BufferUnits {
+    Quoted(f64),
+    Weighted(ScaledJetCoeff),
+}
+
+impl BufferUnits {
+    fn new<T: Real>(rates: &[T], scale: f64) -> Self {
+        let quoted = rates
+            .iter()
+            .try_fold(0., |s, x| Some(s + quoted_units(x.val())?));
+        match quoted {
+            Some(total) => Self::Quoted(total * scale),
+            None => Self::Weighted(
+                rates
+                    .iter()
+                    .fold(ScaledJetCoeff::ZERO, |s, x| s + rate_units(x.val()))
+                    * scale,
+            ),
+        }
+    }
+
+    // All four quoted rates fit exactly even in quarter units. Keep the
+    // low parts of exposure-weighted fractions through the final rounding.
+    fn endpoint(self, minimum: f64, share: f64) -> f64 {
+        match self {
+            Self::Quoted(units) => (minimum * RATE_SCALE + units * share) / RATE_SCALE,
+            Self::Weighted(units) => ((rate_units(minimum) + units * share) / RATE_SCALE).to_f64(),
+        }
+    }
+}
+
+struct ConservationBuffer<T> {
+    rate: T,
+    units: BufferUnits,
+}
+
+impl<T: Real> ConservationBuffer<T> {
+    fn risk(rates: [T; 4]) -> Self {
+        let units = BufferUnits::new(&rates, 1.);
+        let mut rate = T::from_f64(units.endpoint(0., 1.));
+        if T::derivative_order() > 0 {
+            // At most two active terms already sum with one rounding.
+            let sum = if rates
+                .iter()
+                .filter(|x| x.has_nonzero_derivative_lanes())
+                .nth(2)
+                .is_some()
+            {
+                T::sum_products(&rates.map(|x| (ScaledJetCoeff::from_f64(1.), [x])))
+            } else {
+                rates.into_iter().fold(T::zero(), |a, b| a + b)
+            };
+            rate += sum - sum.val();
+        }
+        Self { rate, units }
+    }
+
+    fn leverage(gsib: T) -> Self {
+        Self {
+            rate: gsib * 0.5,
+            units: BufferUnits::new(&[gsib], 0.5),
+        }
+    }
+
+    fn limit(&self, ratio: T, minimum: f64) -> (T, T, f64) {
+        let threshold = |quartile: f64| self.units.endpoint(minimum, 0.25 * quartile);
+        let top = threshold(4.);
+        let conservation = if self.rate.val() == 0. || ratio.val() > top {
+            0.
+        } else if ratio.val() <= threshold(1.) {
+            1.
+        } else if ratio.val() <= threshold(2.) {
+            0.8
+        } else if ratio.val() <= threshold(3.) {
+            0.6
+        } else {
+            0.4
+        };
+        // Retain the width's tangent without scaling derivative lanes.
+        let requirement = T::from_f64(top) + (self.rate - T::from_f64(self.rate.val()));
+        (
+            requirement,
+            (requirement - ratio).max_val(T::zero()),
+            conservation,
+        )
+    }
+}
+
+/// Evaluate capital ratios, buffer headroom and RBC30/LEV40 distribution limits.
 pub fn try_evaluate_capital_buffers<T: Real>(
     spec: &CapitalBufferSpec<T>,
 ) -> Result<CapitalBufferReport<T>, CapitalBufferError> {
@@ -158,43 +275,30 @@ fn try_evaluate_capital_buffers_inner<T: Real>(
     let tier1_ratio = spec.tier1_capital / rwa;
     let total_capital_ratio = spec.total_capital / rwa;
     let leverage_ratio = spec.tier1_capital / exposure;
-    let bank_specific_buffer = spec.capital_conservation_buffer
-        + spec.countercyclical_buffer
-        + spec.gsib_buffer
-        + spec.dsib_buffer
-        + spec.pillar2_buffer;
-    let cet1_requirement = T::from_f64(CET1_MINIMUM) + bank_specific_buffer;
-    // LEV40.2: the G-SIB leverage buffer is 50% of the risk-based surcharge.
-    let leverage_requirement = T::from_f64(LEVERAGE_MINIMUM) + spec.gsib_buffer * 0.5;
-
-    let cet1_shortfall = (cet1_requirement - cet1_ratio).max_val(T::zero());
+    let risk = ConservationBuffer::risk([
+        spec.capital_conservation_buffer,
+        spec.countercyclical_buffer,
+        spec.gsib_buffer.max_val(spec.dsib_buffer),
+        spec.pillar2_buffer,
+    ]);
+    // RBC30.4 excludes CET1 already needed to satisfy either broader minimum.
+    // A unit of fresh CET1 increases all three ratios by the same amount.
+    let (cet1_requirement, cet1_gap, cet1_limit) = risk.limit(cet1_ratio, CET1_MINIMUM);
+    let (_, tier1_gap, tier1_limit) = risk.limit(tier1_ratio, TIER1_MINIMUM);
+    let (_, total_gap, total_limit) = risk.limit(total_capital_ratio, TOTAL_MINIMUM);
+    let cet1_shortfall = cet1_gap.max_val(tier1_gap).max_val(total_gap);
     let tier1_shortfall = (T::from_f64(TIER1_MINIMUM) - tier1_ratio).max_val(T::zero());
     let total_shortfall = (T::from_f64(TOTAL_MINIMUM) - total_capital_ratio).max_val(T::zero());
-    let leverage_shortfall = (leverage_requirement - leverage_ratio).max_val(T::zero());
 
-    // RBC30.4 divides the bank-specific buffer above the 4.5% minimum into
-    // four equal ranges.  Below the minimum is conservatively treated as the
-    // first range; above the top of the buffer permits full distribution.
-    let buffer_width = bank_specific_buffer;
-    let excess = (cet1_ratio - T::from_f64(CET1_MINIMUM)).max_val(T::zero());
-    // Keep the upper boundary stable under decimal-to-binary rounding (for
-    // example, 7% - 4.5% can be a few ulps above the 2.5% buffer).
-    let top_tolerance = 1e-12 * buffer_width.val().abs().max(1.0);
-    let conservation_ratio =
-        if buffer_width.val() <= 0.0 || excess.val() - buffer_width.val() > top_tolerance {
-            T::zero()
-        } else {
-            let quartile = buffer_width / 4.0;
-            if excess <= quartile {
-                T::one()
-            } else if excess <= quartile * 2.0 {
-                T::from_f64(0.8)
-            } else if excess <= quartile * 3.0 {
-                T::from_f64(0.6)
-            } else {
-                T::from_f64(0.4)
-            }
-        };
+    // LEV40.2–40.4 apply the stricter risk-based or G-SIB leverage constraint.
+    let (leverage_requirement, leverage_shortfall, leverage_limit) =
+        ConservationBuffer::leverage(spec.gsib_buffer).limit(leverage_ratio, LEVERAGE_MINIMUM);
+    let conservation_ratio = T::from_f64(
+        cet1_limit
+            .max(tier1_limit)
+            .max(total_limit)
+            .max(leverage_limit),
+    );
     let maximum_distribution_ratio = T::one() - conservation_ratio;
     let maximum_distribution = spec.distributable_earnings * maximum_distribution_ratio;
     let report = CapitalBufferReport {
@@ -202,7 +306,7 @@ fn try_evaluate_capital_buffers_inner<T: Real>(
         tier1_ratio,
         total_capital_ratio,
         leverage_ratio,
-        bank_specific_buffer,
+        bank_specific_buffer: risk.rate,
         cet1_buffer_requirement: cet1_requirement,
         leverage_buffer_requirement: leverage_requirement,
         cet1_shortfall,
@@ -212,8 +316,8 @@ fn try_evaluate_capital_buffers_inner<T: Real>(
         conservation_ratio,
         maximum_distribution_ratio,
         maximum_distribution,
-        cet1_buffer_breached: cet1_ratio < cet1_requirement,
-        leverage_buffer_breached: leverage_ratio < leverage_requirement,
+        cet1_buffer_breached: cet1_shortfall.val() > 0.,
+        leverage_buffer_breached: leverage_shortfall.val() > 0.,
         minimum_capital_breached: cet1_ratio < T::from_f64(CET1_MINIMUM)
             || tier1_ratio < T::from_f64(TIER1_MINIMUM)
             || total_capital_ratio < T::from_f64(TOTAL_MINIMUM)

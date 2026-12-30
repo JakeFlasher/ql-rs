@@ -1,9 +1,9 @@
 //! Quadratic exponential-twisting saddlepoint importance sampling and Lugannani-Rice tail quantiles.
 
-use ql_ad::{Real, ScaledJetCoeff as Wide};
+use ql_ad::{Dual2, Real, ScaledJetCoeff as Wide, try_ift_lift_1d};
 use ql_math::{
-    norm_cdf, norm_pdf,
-    scaled_math::{scaled_exp, scaled_exp_m1, scaled_ln, scaled_ln_1p},
+    normal_mills_ratio_ad,
+    scaled_math::{scaled_exp, scaled_exp_m1, scaled_ln, scaled_ln_1p, scaled_sqrt},
 };
 
 // ============================================================================
@@ -15,17 +15,17 @@ use ql_math::{
 /// importance-sampling tail risk and Value-at-Risk engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlassermanImportanceSamplingVaRSpec<T: Real> {
-    /// First-order systemic factor sensitivity $a_{\text{delta}} > 0$.
+    /// Signed linear exposure a.
     pub portfolio_linear_delta_exposure_a: T,
-    /// Second-order quadratic convexity / concentration exposure $b_{\text{gamma}} \in (0, 0.45)$.
+    /// Nonnegative quadratic exposure b.
     pub portfolio_quadratic_gamma_exposure_b: T,
-    /// Conditional idiosyncratic loss volatility $\sigma_\varepsilon > 0$.
+    /// Nonnegative idiosyncratic loss volatility σ.
     pub idiosyncratic_noise_volatility_sigma_e: T,
-    /// Extreme tail loss threshold $x > 0$ for $P(L > x)$ saddlepoint twisting.
+    /// Loss threshold x above the mean c + b for right-tail twisting.
     pub tail_loss_threshold_x: T,
     /// Constant portfolio loss drift offset $c_0$.
     pub constant_loss_drift_c0: T,
-    /// Value-at-Risk confidence level $\alpha \in (0.90, 0.999)$.
+    /// Confidence α in (0,1) with a right-tail saddlepoint quantile.
     pub confidence_level_alpha: T,
     /// Importance-sampling Monte Carlo path budget $N_{\text{IS}} > 0$.
     pub effective_sample_paths_n: T,
@@ -121,13 +121,13 @@ fn lugannani_rice_from_wide(
     if rate_i.exp2 > 13 {
         return Ok(0.0);
     }
-    let w_hat = wide_sqrt(rate_i * 2.);
-    let u_hat = theta * wide_sqrt(psi_pp);
+    let w_hat = scaled_sqrt(rate_i * 2.);
+    let u_hat = theta * scaled_sqrt(psi_pp);
     if !w_hat.hi.is_finite() || w_hat.hi <= 0. || !u_hat.hi.is_finite() || u_hat.hi <= 0. {
         return Err(QuadraticTiltError::NumericalFailure);
     }
     let tau = Wide::from_dd_exp2(std::f64::consts::TAU, 2.449_293_598_294_706_4e-16, 0);
-    let inv_sqrt_2pi = Wide::from_f64(1.) / wide_sqrt(tau);
+    let inv_sqrt_2pi = Wide::from_f64(1.) / scaled_sqrt(tau);
     let phi_w = inv_sqrt_2pi * scaled_exp(-rate_i);
     let prob = if (w_hat - Wide::from_f64(4.)).hi < 0. {
         let w2 = rate_i * 2.;
@@ -201,6 +201,15 @@ fn ordered_midpoint(a: f64, b: f64) -> f64 {
     }
 }
 
+// Prefer the lower threshold at an exact tie in log probability.
+fn nearest_tail(target: f64, (lo, pl): (f64, f64), (hi, ph): (f64, f64)) -> f64 {
+    if (pl / target).ln().abs() > (ph / target).ln().abs() {
+        hi
+    } else {
+        lo
+    }
+}
+
 #[doc(hidden)]
 pub fn solve_lugannani_rice_quantile(
     confidence_alpha: f64,
@@ -223,7 +232,7 @@ pub fn solve_lugannani_rice_quantile(
     {
         return Err(QuadraticTiltError::InvalidLoss);
     }
-    let sigma_q_w = wide_sqrt(kappa2);
+    let sigma_q_w = scaled_sqrt(kappa2);
     let skewness_gamma1 = (kappa3 / (kappa2 * sigma_q_w)).to_f64();
     if !skewness_gamma1.is_finite() {
         return Err(QuadraticTiltError::NumericalFailure);
@@ -558,11 +567,7 @@ pub fn solve_lugannani_rice_quantile(
         if ulp_gap > 64 && (x_hi - x_lo).abs() > 1e-10 * x_scale {
             return Err(QuadraticTiltError::NumericalFailure);
         }
-        if (p_lo / p_target).ln().abs() > (p_hi / p_target).ln().abs() {
-            Ok(x_hi)
-        } else {
-            Ok(x_lo)
-        }
+        Ok(nearest_tail(p_target, (x_lo, p_lo), (x_hi, p_hi)))
     }
 }
 
@@ -795,33 +800,73 @@ fn solve_linear_system_in_place(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option
     Some(x)
 }
 
+fn valid_pilot_floor(k: usize, floor: f64) -> bool {
+    k > 0 && floor > 0. && floor <= 1. / k as f64 && std::alloc::Layout::array::<f64>(k).is_ok()
+}
+
+fn pilot_probabilities<Z>(
+    k: usize,
+    draws: &[(usize, Z, f64)],
+    valid: impl Fn(&Z) -> bool,
+) -> Result<Vec<Wide>, QuadraticTiltError> {
+    if draws.is_empty() {
+        return Err(QuadraticTiltError::InvalidDraw);
+    }
+    let mut counts = vec![0_usize; k];
+    for (index, z, eps) in draws {
+        if *index >= k || !valid(z) || !eps.is_finite() {
+            return Err(QuadraticTiltError::InvalidDraw);
+        }
+        counts[*index] += 1;
+    }
+    let inv_n = 1. / draws.len() as f64;
+    Ok(counts
+        .into_iter()
+        .map(|n| Wide::from_f64(n as f64 * inv_n))
+        .collect())
+}
+
 #[doc(hidden)]
 pub fn optimize_pilot_mixture_masses(
     k: usize,
     min_component_mass: f64,
     active_samples: &[(Wide, Vec<f64>)],
 ) -> Result<Vec<f64>, QuadraticTiltError> {
-    if k == 0
-        || !min_component_mass.is_finite()
-        || min_component_mass <= 0.0
-        || (k as f64) * min_component_mass > 1.0
-    {
+    let floor = min_component_mass;
+    if !valid_pilot_floor(k, floor) {
         return Err(QuadraticTiltError::InvalidLoss);
     }
-    let floor = min_component_mass;
-    let uniform = project_lower_bounded_simplex(&vec![1.0 / (k as f64); k], floor);
+    for (w, r) in active_samples {
+        if r.len() != k || r.iter().any(|&v| !v.is_finite() || v < 0.) {
+            return Err(QuadraticTiltError::InvalidDraw);
+        }
+        if !(w.hi + w.lo).is_finite() || w.hi + w.lo < 0. {
+            return Err(QuadraticTiltError::NumericalFailure);
+        }
+    }
+    let mut initial = Vec::new();
+    initial
+        .try_reserve_exact(k)
+        .map_err(|_| QuadraticTiltError::InvalidLoss)?;
+    initial.resize(k, 1. / k as f64);
+    let uniform = project_lower_bounded_simplex(&initial, floor);
     if k == 1 || active_samples.is_empty() || 1.0 - (k as f64) * floor <= 2.0 * f64::EPSILON {
         return Ok(uniform);
     }
 
     let max_exp2 = active_samples
         .iter()
+        .filter(|(w, _)| !w.is_zero())
         .map(|(w, _)| w.exp2)
         .max()
         .unwrap_or(0);
     let mut samples = Vec::with_capacity(active_samples.len());
     for (w, r) in active_samples {
-        let c = w.scale_exp2(-max_exp2).to_f64();
+        let c = Wide {
+            exp2: w.exp2.saturating_sub(max_exp2),
+            ..*w
+        }
+        .to_f64();
         if !c.is_finite() || c < 0.0 {
             return Err(QuadraticTiltError::NumericalFailure);
         }
@@ -1006,67 +1051,37 @@ pub fn optimize_pilot_mixture_masses(
             None
         };
 
-        let mut newton_accepted = false;
-        if let Some(dm) = newton_dir {
-            let mut alpha = 1.0_f64;
-            for _ in 0..45 {
-                let trial_in: Vec<f64> = (0..k).map(|j| m[j] + alpha * dm[j]).collect();
-                let m_cand = project_lower_bounded_simplex(&trial_in, floor);
-                let dir_deriv: f64 = (0..k).map(|j| g[j] * (m_cand[j] - m[j])).sum();
-                if dir_deriv < 0.0
-                    && let Some((f_cand, g_cand, h_cand)) = eval_m2_f_g_h(&m_cand)
-                    && f_cand <= f + 1e-4 * dir_deriv
+        let search = |direction: &[f64], mut alpha: f64, attempts: usize| {
+            for _ in 0..attempts {
+                let trial: Vec<_> = (0..k).map(|j| m[j] + alpha * direction[j]).collect();
+                let next = project_lower_bounded_simplex(&trial, floor);
+                let deriv: f64 = (0..k).map(|j| g[j] * (next[j] - m[j])).sum();
+                if deriv < 0.
+                    && let Some((value, gradient, hessian)) = eval_m2_f_g_h(&next)
+                    && value <= f + 1e-4 * deriv
                 {
-                    let step = (0..k)
-                        .map(|j| (m_cand[j] - m[j]).abs())
-                        .fold(0.0_f64, f64::max);
-                    if step > 0.0 {
-                        newton_accepted = true;
-                        let better = match &best_cand {
-                            Some(bc) => f_cand < bc.f,
-                            None => true,
-                        };
-                        if better {
-                            best_cand = Some(MixtureCandidate {
-                                m: m_cand,
-                                f: f_cand,
-                                g: g_cand,
-                                h: h_cand,
-                            });
-                        }
-                    }
-                    break;
+                    return Some(MixtureCandidate {
+                        m: next,
+                        f: value,
+                        g: gradient,
+                        h: hessian,
+                    });
                 }
                 alpha *= 0.5;
             }
+            None
+        };
+        // Keep the multiplicative candidate on ties. Try steepest descent
+        // only if neither of the first two directions succeeded.
+        if let Some(dm) = newton_dir
+            && let Some(next) = search(&dm, 1., 45)
+            && best_cand.as_ref().is_none_or(|old| next.f < old.f)
+        {
+            best_cand = Some(next);
         }
-
-        if !newton_accepted && best_cand.is_none() {
+        if best_cand.is_none() {
             let max_h = (0..k).map(|j| h[j][j]).fold(0.0_f64, f64::max).max(1.0);
-            let mut alpha = 1.0 / max_h;
-            for _ in 0..50 {
-                let trial_in: Vec<f64> = (0..k).map(|j| m[j] - alpha * g[j]).collect();
-                let m_cand = project_lower_bounded_simplex(&trial_in, floor);
-                let dir_deriv: f64 = (0..k).map(|j| g[j] * (m_cand[j] - m[j])).sum();
-                if dir_deriv < 0.0
-                    && let Some((f_cand, g_cand, h_cand)) = eval_m2_f_g_h(&m_cand)
-                    && f_cand <= f + 1e-4 * dir_deriv
-                {
-                    let step = (0..k)
-                        .map(|j| (m_cand[j] - m[j]).abs())
-                        .fold(0.0_f64, f64::max);
-                    if step > 0.0 {
-                        best_cand = Some(MixtureCandidate {
-                            m: m_cand,
-                            f: f_cand,
-                            g: g_cand,
-                            h: h_cand,
-                        });
-                    }
-                    break;
-                }
-                alpha *= 0.5;
-            }
+            best_cand = search(&g, -1. / max_h, 50);
         }
 
         if let Some(next) = best_cand {
@@ -1099,6 +1114,11 @@ struct GaussianQuadraticTiltWide {
     rate_i: Wide,
     psi_pp: Wide,
     w2_minus_u2: Wide,
+}
+
+fn loss_unit(a: f64, b: f64, s: f64) -> f64 {
+    let magnitude = a.abs().max(b).max(s);
+    f64::from_bits(magnitude.to_bits() & f64::INFINITY.to_bits()).max(f64::MIN_POSITIVE)
 }
 
 impl GlassermanImportanceSamplingVaRSpec<f64> {
@@ -1214,7 +1234,7 @@ impl GlassermanImportanceSamplingVaRSpec<f64> {
         }
         // The variance can exceed f64::MAX with a representable standard
         // deviation. One Newton step retains its low part for strict ties.
-        let sd = wide_sqrt(w.v);
+        let sd = scaled_sqrt(w.v);
         Ok(GaussianQuadraticTilt {
             theta: w.theta,
             factor_mean: w.m,
@@ -1239,6 +1259,59 @@ impl GlassermanImportanceSamplingVaRSpec<f64> {
         self.tilt_at_threshold(self.tail_loss_threshold_x)
     }
 
+    // Predict in h directly. Only accept a one-ulp bracket certified
+    // by the wide solver. Defer flat ties and near-mean roots to the
+    // original full-range inversion (all convex Gaussian tail limits exceed 1/4).
+    fn predicted_quantile(&self, alpha: f64) -> Option<f64> {
+        if !(0.75..1.).contains(&alpha) {
+            return None;
+        }
+        let target = 1. - alpha;
+        let a = self.portfolio_linear_delta_exposure_a;
+        let b = self.portfolio_quadratic_gamma_exposure_b;
+        let s = self.idiosyncratic_noise_volatility_sigma_e;
+        let unit = loss_unit(a, b, s);
+        let params = [a / unit, b / unit, s / unit];
+        // This inexpensive trial interval never constrains the full solver.
+        let h = ql_math::brent_solve(
+            |h| {
+                let (i, r) = tilted_tail(params, h, 1.);
+                (-i).exp() * r - target
+            },
+            0.,
+            1024.,
+            0.,
+            100,
+        )
+        .ok()?;
+        let mut x = tilted_mean(params, h).mul_add(unit, self.constant_loss_drift_c0);
+        let mut p = self.eval_prob_wide(x).ok()?;
+        for _ in 0..5 {
+            if p == target {
+                return (self.eval_prob_wide(x.next_down()).ok()? > target
+                    && self.eval_prob_wide(x.next_up()).ok()? < target)
+                    .then_some(x);
+            }
+            let y = if p > target {
+                x.next_up()
+            } else {
+                x.next_down()
+            };
+            let q = self.eval_prob_wide(y).ok()?;
+            let ((lo, pl), (hi, ph)) = if p > target {
+                ((x, p), (y, q))
+            } else {
+                ((y, q), (x, p))
+            };
+            if pl > target && ph < target && ph > 0. {
+                return Some(nearest_tail(target, (lo, pl), (hi, ph)));
+            }
+            x = y;
+            p = q;
+        }
+        None
+    }
+
     /// Invert `lugannani_rice_tail_probability() == 1 - confidence_alpha` on `(c + b, +∞)`
     /// to obtain the automatic right-tail proxy quantile `x_α` without manual threshold tuning.
     pub fn try_lugannani_rice_quantile(
@@ -1256,6 +1329,9 @@ impl GlassermanImportanceSamplingVaRSpec<f64> {
             || (a == 0. && b == 0. && sigma == 0.)
         {
             return Err(InvalidLoss);
+        }
+        if let Some(q) = self.predicted_quantile(confidence_alpha) {
+            return Ok(q);
         }
         let [aw, bw, sw, cw] = [a, b, sigma, c].map(Wide::from_f64);
         let mu_q = cw + bw;
@@ -1583,7 +1659,7 @@ impl GaussianQuadraticMixture {
         mut loss_fn: impl FnMut(f64, f64) -> Result<f64, E>,
     ) -> Result<ImportanceTailRiskEstimate, E> {
         validate_var_es_params(confidence_alpha, ci_z_score, draws.len())?;
-        let mut atoms = Vec::with_capacity(draws.len());
+        let mut atoms = loss_buffer(draws.len(), 1)?;
         for (rep, &(index, z, eps)) in draws.iter().enumerate() {
             if index >= self.components.len() || !z.is_finite() || !eps.is_finite() {
                 return Err(QuadraticTiltError::InvalidDraw.into());
@@ -1618,7 +1694,7 @@ impl GaussianQuadraticMixture {
         mut loss_fn: impl FnMut(f64, f64) -> Result<f64, E>,
     ) -> Result<ImportanceTailRiskEstimate, E> {
         validate_var_es_params(confidence_alpha, ci_z_score, shocks.len())?;
-        let mut atoms = Vec::with_capacity(shocks.len() * self.components.len());
+        let mut atoms = loss_buffer(shocks.len(), self.components.len())?;
         for (rep, &(z, eps)) in shocks.iter().enumerate() {
             if !z.is_finite() || !eps.is_finite() {
                 return Err(QuadraticTiltError::InvalidDraw.into());
@@ -1656,34 +1732,14 @@ impl GaussianQuadraticMixture {
         mut payoff: impl FnMut(f64, f64) -> Result<f64, E>,
     ) -> Result<(Self, Vec<f64>), E> {
         let k = candidates.len();
-        if k == 0
-            || !candidates.iter().any(Option::is_none)
-            || !min_component_mass.is_finite()
-            || min_component_mass <= 0.0
-            || (k as f64) * min_component_mass > 1.0 + 4.0 * f64::EPSILON
-        {
+        if !valid_pilot_floor(k, min_component_mass) || !candidates.iter().any(Option::is_none) {
             return Err(QuadraticTiltError::InvalidLoss.into());
-        }
-        if pilot_draws.is_empty() {
-            return Err(QuadraticTiltError::InvalidDraw.into());
         }
         let uniform_specs: Vec<(f64, Option<GaussianQuadraticTilt>)> =
             candidates.iter().map(|&c| (1.0, c)).collect();
         let base_mix = Self::from_components(&uniform_specs).map_err(E::from)?;
 
-        let mut counts = vec![0_usize; k];
-        for &(index, z, eps) in pilot_draws {
-            if index >= k || !z.is_finite() || !eps.is_finite() {
-                return Err(QuadraticTiltError::InvalidDraw.into());
-            }
-            counts[index] += 1;
-        }
-        let inv_n = 1.0 / (pilot_draws.len() as f64);
-        let pi_w: Vec<Wide> = counts
-            .iter()
-            .map(|&c| Wide::from_f64((c as f64) * inv_n))
-            .collect();
-
+        let pi_w = pilot_probabilities(k, pilot_draws, |z| z.is_finite())?;
         let mut active_samples = Vec::new();
         for &(index, z, eps) in pilot_draws {
             let (z_w, eps_w) = (Wide::from_f64(z), Wide::from_f64(eps));
@@ -1702,7 +1758,7 @@ impl GaussianQuadraticMixture {
             }
             let sample = base_mix
                 .with_log_densities(index, z_w, eps_w, |us, u_max| {
-                    pilot_second_moment_sample(y, &counts, &pi_w, us, u_max)
+                    pilot_second_moment_sample(y, &pi_w, us, u_max)
                 })
                 .map_err(E::from)?;
             if !sample.0.is_zero() {
@@ -1796,7 +1852,6 @@ fn mixture_atom_weight<T>(
 
 fn pilot_second_moment_sample(
     y: f64,
-    counts: &[usize],
     pi_w: &[Wide],
     us: &[Wide],
     u_max: Wide,
@@ -1816,7 +1871,7 @@ fn pilot_second_moment_sample(
             return Err(QuadraticTiltError::NumericalFailure);
         }
         r_f64.push(rf);
-        if counts[j] > 0 {
+        if !pi_w[j].is_zero() {
             pi_denom = pi_denom + pi_w[j] * r_w;
         }
     }
@@ -1863,11 +1918,24 @@ fn validate_var_es_params(
     Ok(())
 }
 
+type WeightedLoss = (usize, f64, Wide);
+
+fn loss_buffer(n: usize, components: usize) -> Result<Vec<WeightedLoss>, QuadraticTiltError> {
+    let count = n
+        .checked_mul(components)
+        .ok_or(QuadraticTiltError::InvalidLoss)?;
+    let mut atoms = Vec::new();
+    atoms
+        .try_reserve_exact(count)
+        .map_err(|_| QuadraticTiltError::InvalidLoss)?;
+    Ok(atoms)
+}
+
 fn compute_importance_var_es(
     confidence_alpha: f64,
     ci_z_score: f64,
     n_replicates: usize,
-    mut atoms: Vec<(usize, f64, Wide)>,
+    mut atoms: Vec<WeightedLoss>,
 ) -> Result<ImportanceTailRiskEstimate, QuadraticTiltError> {
     validate_var_es_params(confidence_alpha, ci_z_score, n_replicates)?;
     let p_tail = Wide::from_f64(1.) - Wide::from_f64(confidence_alpha);
@@ -1913,24 +1981,19 @@ fn compute_importance_var_es(
     }
 
     let denom_se = n_w * Wide::from_f64((n_replicates - 1) as f64);
-    let excess_sum = rep_excess.iter().copied().fold(Wide::ZERO, |a, b| a + b);
-    let mean_excess = excess_sum / n_w;
+    let stats = |replicates: &[Wide]| {
+        let mean = replicates.iter().copied().fold(Wide::ZERO, |a, b| a + b) / n_w;
+        let mut sum = Wide::ZERO;
+        for &value in replicates {
+            let d = value - mean;
+            sum = sum + d * d;
+        }
+        (mean, scaled_sqrt(sum / denom_se))
+    };
+    let (mean_excess, excess_se) = stats(&rep_excess);
     let es_w = var_w + mean_excess / p_tail;
-    let mut excess_var_sum = Wide::ZERO;
-    for &y in &rep_excess {
-        let d = y - mean_excess;
-        excess_var_sum = excess_var_sum + d * d;
-    }
-    let es_se_w = wide_sqrt(excess_var_sum / denom_se) / p_tail;
-
-    let hit_sum = rep_hit.iter().copied().fold(Wide::ZERO, |a, b| a + b);
-    let p_hat_w = hit_sum / n_w;
-    let mut p_var_sum = Wide::ZERO;
-    for &h in &rep_hit {
-        let d = h - p_hat_w;
-        p_var_sum = p_var_sum + d * d;
-    }
-    let p_se_w = wide_sqrt(p_var_sum / denom_se);
+    let es_se_w = excess_se / p_tail;
+    let (p_hat_w, p_se_w) = stats(&rep_hit);
     let band = p_se_w * Wide::from_f64(ci_z_score) * n_w;
     let var_confidence_interval = match (
         quantile_for_tail_mass(target_mass + band),
@@ -2026,15 +2089,6 @@ fn wide_sum(terms: &mut [Wide]) -> Wide {
         acc = acc + t;
     }
     acc
-}
-
-fn wide_sqrt(v: Wide) -> Wide {
-    if v.is_zero() {
-        return Wide::ZERO;
-    }
-    let e = v.exp2.div_euclid(2);
-    let root = Wide::from_f64(v.scale_exp2(-2 * e).to_f64().sqrt()).scale_exp2(e);
-    (root + v / root) * 0.5
 }
 
 fn jacobi_symmetric_eigen(
@@ -2497,7 +2551,7 @@ impl PreparedMultiFactorSpec {
             let u_k = u_vec[k];
             let v_k = v_vec[k];
             let mean_k = self.eigen_delta[k] * u_k;
-            let sd_k = wide_sqrt(v_k);
+            let sd_k = scaled_sqrt(v_k);
             let t_k = self.eigenvalues[k] * u_k;
             let log_sd_k = if (t_k + Wide::from_f64(0.25)).hi > 0. {
                 scaled_ln_1p(t_k * 2.) * 0.5
@@ -3105,7 +3159,7 @@ impl MultiFactorQuadraticMixture {
         mut loss_fn: impl FnMut(&[f64], f64) -> Result<f64, E>,
     ) -> Result<ImportanceTailRiskEstimate, E> {
         validate_var_es_params(confidence_alpha, ci_z_score, draws.len())?;
-        let mut atoms = Vec::with_capacity(draws.len());
+        let mut atoms = loss_buffer(draws.len(), 1)?;
         for (rep, &(index, z, eps)) in draws.iter().enumerate() {
             if index >= self.components.len()
                 || z.len() != self.dimension
@@ -3145,7 +3199,7 @@ impl MultiFactorQuadraticMixture {
         mut loss_fn: impl FnMut(&[f64], f64) -> Result<f64, E>,
     ) -> Result<ImportanceTailRiskEstimate, E> {
         validate_var_es_params(confidence_alpha, ci_z_score, shocks.len())?;
-        let mut atoms = Vec::with_capacity(shocks.len() * self.components.len());
+        let mut atoms = loss_buffer(shocks.len(), self.components.len())?;
         for (rep, &(z, eps)) in shocks.iter().enumerate() {
             if z.len() != self.dimension || !z.iter().all(|v| v.is_finite()) || !eps.is_finite() {
                 return Err(QuadraticTiltError::InvalidDraw.into());
@@ -3186,38 +3240,18 @@ impl MultiFactorQuadraticMixture {
     ) -> Result<(Self, Vec<f64>), E> {
         let k = candidates.len();
         if dimension == 0
-            || k == 0
+            || !valid_pilot_floor(k, min_component_mass)
             || !candidates.iter().any(Option::is_none)
-            || !min_component_mass.is_finite()
-            || min_component_mass <= 0.0
-            || (k as f64) * min_component_mass > 1.0 + 4.0 * f64::EPSILON
         {
             return Err(QuadraticTiltError::InvalidLoss.into());
         }
         let uniform_specs: Vec<(f64, Option<MultiFactorQuadraticTilt>)> =
             candidates.iter().map(|c| (1.0, c.clone())).collect();
         let base_mix = Self::from_components(dimension, &uniform_specs).map_err(E::from)?;
-        if pilot_draws.is_empty() {
-            return Err(QuadraticTiltError::InvalidDraw.into());
-        }
 
-        let mut counts = vec![0_usize; k];
-        for &(index, z, eps) in pilot_draws {
-            if index >= k
-                || z.len() != dimension
-                || !z.iter().all(|v| v.is_finite())
-                || !eps.is_finite()
-            {
-                return Err(QuadraticTiltError::InvalidDraw.into());
-            }
-            counts[index] += 1;
-        }
-        let inv_n = 1.0 / (pilot_draws.len() as f64);
-        let pi_w: Vec<Wide> = counts
-            .iter()
-            .map(|&c| Wide::from_f64((c as f64) * inv_n))
-            .collect();
-
+        let pi_w = pilot_probabilities(k, pilot_draws, |z| {
+            z.len() == dimension && z.iter().all(|v| v.is_finite())
+        })?;
         let mut active_samples = Vec::new();
         for &(index, z, eps) in pilot_draws {
             let z_w: Vec<Wide> = z.iter().copied().map(Wide::from_f64).collect();
@@ -3237,7 +3271,7 @@ impl MultiFactorQuadraticMixture {
             }
             let sample = base_mix
                 .with_log_densities(index, &z_w, eps_w, &factors_w, |us, u_max| {
-                    pilot_second_moment_sample(y, &counts, &pi_w, us, u_max)
+                    pilot_second_moment_sample(y, &pi_w, us, u_max)
                 })
                 .map_err(E::from)?;
             if !sample.0.is_zero() {
@@ -3264,94 +3298,214 @@ pub struct GlassermanImportanceSamplingVaRAnalytics<T: Real> {
     pub optimal_exponential_twisting_theta: T,
     /// Lugannani-Rice / saddlepoint tail exceedance probability $P(L > x)$.
     pub saddlepoint_tail_exceedance_probability: T,
-    /// Importance-sampling estimator standard error $\text{SE}_{\text{IS}}(x)$ for $N_{\text{IS}}$ paths.
+    /// Lugannani–Rice estimate of probability standard error over N independent draws.
     pub importance_sampling_standard_error: T,
-    /// Saddlepoint-adjusted quadratic Value-at-Risk $\text{VaR}_\alpha^{\text{IS}}$.
+    /// Lugannani–Rice quantile at α, in loss units.
     pub saddlepoint_adjusted_quadratic_var: T,
 }
 
-/// Evaluates the Glasserman, Heidelberger & Shahabuddin (2000, Section 3; Glasserman 2004, Ch. 9.2)
-/// cumulant generating function $\psi(\theta)$, saddlepoint twisting parameter $\theta^*$,
-/// Lugannani-Rice tail probability, and importance-sampling-adjusted quadratic VaR.
-#[inline]
+// Write h = θ/(1−2bθ), t = bh and v = 1+2t. Both the tilted
+// mean and variance are regular functions of h, even close to the pole.
+fn tilted_mean<T: Real>([a, b, s]: [T; 3], h: T) -> T {
+    let t = b * h;
+    b + h * (a * a * (t + 1.) + b * b * 2. + s * s / (t * 2. + 1.))
+}
+
+// For j=1,2 return (I_j, exp(I_j) * LR_j) at the saddlepoint jθ
+// under the law tilted by (1−j)θ. At j=1 the original law is recovered.
+fn tilted_tail<T: Real>([a, b, s]: [T; 3], h: T, j: f64) -> (T, T) {
+    let v = b * h * 2. + 1.;
+    let t = b * h * j;
+    // F(t) = (t−log1p(2t)/2)/t², G(t)=(F(t)−1)/t. Expand
+    // G at zero to avoid subtracting the singular LR correction terms.
+    let (f, g) = if t.val() < 0.0625 {
+        let g = (3..=23)
+            .rev()
+            .fold(T::zero(), |p, k| -t * 2. * p - 4. / f64::from(k));
+        (t * g + 1., g)
+    } else {
+        let f = (t - (t * 2.).ln_1p() * 0.5) / t / t;
+        (f, (f - 1.) / t)
+    };
+    let k = if j == 1. { T::one() } else { v / (t * 2. + 1.) };
+    let noise = s / v;
+    let u = (a * a * v + b * b * 2. + noise * noise).sqrt();
+    let w = (a * a * k + b * b * f * 2. + noise * noise).sqrt();
+    let correction = (b * b * g - a * a * k) * b * 2. / (u * w * (w + u));
+    let z = h * w * j;
+    (
+        z * z * 0.5,
+        (normal_mills_ratio_ad(z) + correction) / std::f64::consts::TAU.sqrt(),
+    )
+}
+
+// Local variables are a, b, σ and h in common binary cash units.
+// Replace the fourth coordinate by x−c or α through the implicit equation.
+type LossJet = Dual2<4>;
+fn implicit_h(
+    h: f64,
+    mut equation: LossJet,
+    target_slope: f64,
+) -> Result<LossJet, QuadraticTiltError> {
+    let mut slope = LossJet::from_value(equation.d1[3]);
+    slope.d1[..3].copy_from_slice(&equation.d2[3][..3]);
+    let curvature = equation.d2[3][3];
+    // The checked wide solver supplies the converged primal.
+    equation.val = 0.;
+    equation.d1[3] = -target_slope;
+    equation.d2[3] = [0.; 4];
+    for row in &mut equation.d2 {
+        row[3] = 0.;
+    }
+    try_ift_lift_1d(h, |_| equation, slope, curvature)
+        .map_err(|_| QuadraticTiltError::NumericalFailure)
+}
+
+fn lift_loss<T: Real, const N: usize>(
+    inputs: [T; N],
+    units: [Wide; N],
+    output_unit: Wide,
+    value: f64,
+    jet: LossJet,
+) -> T {
+    T::lift_jet2_fn(
+        &inputs,
+        value,
+        |i| units[i] * output_unit * jet.d1[i.min(3)],
+        |i, j| units[i] * units[j] * output_unit * jet.d2[i.min(3)][j.min(3)],
+    )
+}
+
+// When the tail has vanished, even h² can overflow. Set r=h/h*, v=1+2bh*,
+// k=I*+1 and differentiate the tilted mean in units k/θ*. The variables
+// are (a h*/sqrt(k), b θ*, σ θ*/sqrt(k), r), all O(1) at the solution.
+fn deep_tail_theta<T: Real>(
+    inputs: [T; 5],
+    tilt: GaussianQuadraticTilt,
+) -> Result<T, QuadraticTiltError> {
+    if !inputs.iter().any(Real::has_nonzero_derivative_lanes) {
+        return Ok(T::from_f64(tilt.theta()));
+    }
+    let one = Wide::from_f64(1.);
+    let k = one + tilt.rate_i;
+    let v = tilt.factor_std_dev * tilt.factor_std_dev;
+    let inv_v = (one / v).to_f64();
+    let inv_k = (one / k).to_f64();
+    let sigma_unit = tilt.theta / scaled_sqrt(k);
+    let loss_unit = tilt.theta / k;
+    let units = [
+        sigma_unit * v,
+        tilt.theta,
+        sigma_unit,
+        loss_unit,
+        -loss_unit,
+    ];
+    let [a, b, s] =
+        std::array::from_fn(|i| LossJet::variable((units[i] * inputs[i].val()).to_f64(), i));
+    let r = LossJet::variable(1., 3);
+    let mean = b * inv_k
+        + r * (a * a * (b * r + inv_v)
+            + b * b * 2. * (v / k).to_f64()
+            + s * s / (b * r * 2. + inv_v));
+    let r = implicit_h(1., mean, 1.)?;
+    // Retain ∂θ/∂r even when 2bθ* rounds to one.
+    let relative = ((r - 1.) * inv_v - (b - b.val) * r * 2.) / (b * r * 2. + inv_v);
+    Ok(lift_loss(inputs, units, tilt.theta, tilt.theta(), relative))
+}
+
+/// Use the checked scalar tilt and Lugannani–Rice quantile solves for
+/// L = c + a Z + b Z² + σ ε with independent standard normals. Only
+/// the estimated probability standard error depends on the draw count.
+/// Invalid or unrepresentable fields return NaN independently.
 pub fn evaluate_glasserman_heidelberger_shahabuddin_importance_sampling_credit_var<T: Real>(
     spec: &GlassermanImportanceSamplingVaRSpec<T>,
 ) -> GlassermanImportanceSamplingVaRAnalytics<T> {
-    let a = spec
-        .portfolio_linear_delta_exposure_a
-        .max_val(T::from_f64(0.1));
-    let b = spec
-        .portfolio_quadratic_gamma_exposure_b
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.45));
-    let sig_e = spec
-        .idiosyncratic_noise_volatility_sigma_e
-        .max_val(T::from_f64(0.05));
-    let x_excess =
-        (spec.tail_loss_threshold_x - spec.constant_loss_drift_c0).max_val(b + T::from_f64(0.5));
+    let a = spec.portfolio_linear_delta_exposure_a;
+    let b = spec.portfolio_quadratic_gamma_exposure_b;
+    let s = spec.idiosyncratic_noise_volatility_sigma_e;
+    let c = spec.constant_loss_drift_c0;
+    let x = spec.tail_loss_threshold_x;
+    let alpha = spec.confidence_level_alpha;
+    let n = spec.effective_sample_paths_n;
+    let primal = GlassermanImportanceSamplingVaRSpec {
+        portfolio_linear_delta_exposure_a: a.val(),
+        portfolio_quadratic_gamma_exposure_b: b.val(),
+        idiosyncratic_noise_volatility_sigma_e: s.val(),
+        tail_loss_threshold_x: x.val(),
+        constant_loss_drift_c0: c.val(),
+        confidence_level_alpha: alpha.val(),
+        effective_sample_paths_n: n.val(),
+    };
+    let nan = T::from_f64(f64::NAN);
+    let one = Wide::from_f64(1.);
+    let scale = loss_unit(a.val(), b.val(), s.val());
+    let inv = one / scale;
+    let params = std::array::from_fn(|i| LossJet::variable([a, b, s][i].val() / scale, i));
+    let h_at = |tilt: GaussianQuadraticTilt| {
+        (tilt.theta * tilt.factor_std_dev * tilt.factor_std_dev * scale).to_f64()
+    };
 
-    // Exact root of E_theta[a*Z + b*Z^2 + sig_e*eps] = x_excess via 4 Newton steps on psi'(theta) = x
-    let theta_max = T::from_f64(0.44) / b;
-    let mut theta = ((x_excess - b) / (a * a + sig_e * sig_e + T::from_f64(2.0) * b * x_excess))
-        .max_val(T::from_f64(0.02))
-        .min_val(theta_max);
-
-    for _ in 0..4 {
-        let denom = (T::one() - T::from_f64(2.0) * theta * b).max_val(T::from_f64(0.08));
-        let psi_p = b / denom
-            + (theta * a * a * (T::one() - theta * b)) / (denom * denom)
-            + theta * sig_e * sig_e;
-        let psi_pp = (T::from_f64(2.0) * b * b) / (denom * denom)
-            + (a * a) / (denom * denom * denom)
-            + sig_e * sig_e;
-        theta = (theta - (psi_p - x_excess) / psi_pp)
-            .max_val(T::from_f64(0.01))
-            .min_val(theta_max);
-    }
-
-    let denom = (T::one() - T::from_f64(2.0) * theta * b).max_val(T::from_f64(0.08));
-    let psi = -T::from_f64(0.5) * denom.ln()
-        + (theta * theta * a * a) / (T::from_f64(2.0) * denom)
-        + T::from_f64(0.5) * theta * theta * sig_e * sig_e;
-    let psi_pp = (T::from_f64(2.0) * b * b) / (denom * denom)
-        + (a * a) / (denom * denom * denom)
-        + sig_e * sig_e;
-
-    let rate_fn = (theta * x_excess - psi).max_val(T::from_f64(1e-6));
-    let w_lr = (T::from_f64(2.0) * rate_fn).sqrt();
-    let u_lr = theta * psi_pp.sqrt();
-    let tail_prob = (T::one() - norm_cdf(w_lr)
-        + norm_pdf(w_lr) * (T::one() / u_lr - T::one() / w_lr))
-        .max_val(T::from_f64(1e-9));
-
-    // Asymptotic second moment M_2(theta*) of the importance-sampling likelihood ratio estimator
-    let n_paths = spec.effective_sample_paths_n.max_val(T::one());
-    let m2_is = (-T::from_f64(2.0) * rate_fn).exp()
-        / (T::from_f64(2.0) * T::from_f64(std::f64::consts::PI).sqrt() * u_lr);
-    let se_is = (m2_is / n_paths).sqrt();
-
-    // Smooth normal quantile approximation for alpha in (0.90, 0.999) + saddlepoint tail coupling
-    let p_tail = (T::one() - spec.confidence_level_alpha)
-        .max_val(T::from_f64(1e-4))
-        .min_val(T::from_f64(0.15));
-    let t_q = (-T::from_f64(2.0) * p_tail.ln()).sqrt();
-    let z_alpha = t_q
-        - (T::from_f64(2.515517) + T::from_f64(0.802853) * t_q + T::from_f64(0.010328) * t_q * t_q)
-            / (T::one()
-                + T::from_f64(1.432788) * t_q
-                + T::from_f64(0.189269) * t_q * t_q
-                + T::from_f64(0.001308) * t_q * t_q * t_q);
-
-    let var_quad = spec.constant_loss_drift_c0
-        + a * z_alpha
-        + b * z_alpha * z_alpha
-        + (sig_e * sig_e * z_alpha) / (T::from_f64(2.0) * (a * a + sig_e * sig_e).sqrt())
-        + T::from_f64(10.0) * se_is;
-
+    let threshold = || -> Result<_, QuadraticTiltError> {
+        let tilt = primal.try_quadratic_tilt()?;
+        let p = tilt.lugannani_rice_tail_probability()?;
+        let valid_n = n.all_lanes_finite() && n.val() > 0.;
+        // At I ≥ 2048 even dividing by sqrt(the smallest positive N)
+        // cannot restore a nonzero exceedance standard error.
+        if tilt.rate_i.exp2 >= 12 {
+            let theta = deep_tail_theta([a, b, s, x, c], tilt)?;
+            return Ok((theta, T::zero(), if valid_n { T::zero() } else { nan }));
+        }
+        let h0 = h_at(tilt);
+        let h = implicit_h(h0, tilted_mean(params, LossJet::variable(h0, 3)), 1.)?;
+        let lift = |unit, value, jet| {
+            lift_loss(
+                [a, b, s, x, c],
+                [inv, inv, inv, inv, -inv],
+                unit,
+                value,
+                jet,
+            )
+        };
+        let theta = lift(inv, tilt.theta(), h / (params[1] * h * 2. + 1.));
+        let (rate, r1) = tilted_tail(params, h, 1.);
+        let weight = (-rate).exp();
+        let prob = lift(one, p, weight * r1);
+        // E_Qθ[(1_{L>x} dP/dQθ)²] = exp(ψ(θ)+ψ(−θ)) Q_{−θ}(L>x).
+        // Factoring out exp(−2I₁) keeps the variance representable in deep tails.
+        let se = if valid_n {
+            let (_, r2) = tilted_tail(params, h, 2.);
+            let sd = weight * (r2 - r1 * r1).sqrt();
+            lift(one, sd.val, sd) / n.sqrt()
+        } else {
+            nan
+        };
+        Ok((theta, prob, se))
+    };
+    let quantile = || -> Result<T, QuadraticTiltError> {
+        let q = primal.try_lugannani_rice_quantile(alpha.val())?;
+        if ![a, b, s, alpha]
+            .iter()
+            .any(Real::has_nonzero_derivative_lanes)
+        {
+            return Ok(T::from_f64(q) + (c - c.val()));
+        }
+        let h0 = h_at(primal.tilt_at_threshold(q)?);
+        let (rate, r) = tilted_tail(params, LossJet::variable(h0, 3), 1.);
+        let h = implicit_h(h0, (-rate).exp() * r, -1.)?;
+        let excess = tilted_mean(params, h);
+        Ok(lift_loss(
+            [a, b, s, alpha],
+            [inv, inv, inv, one],
+            Wide::from_f64(scale),
+            q,
+            excess,
+        ) + (c - c.val()))
+    };
+    let (theta, prob, se) = threshold().unwrap_or((nan, nan, nan));
     GlassermanImportanceSamplingVaRAnalytics {
         optimal_exponential_twisting_theta: theta,
-        saddlepoint_tail_exceedance_probability: tail_prob,
-        importance_sampling_standard_error: se_is,
-        saddlepoint_adjusted_quadratic_var: var_quad,
+        saddlepoint_tail_exceedance_probability: prob,
+        importance_sampling_standard_error: se,
+        saddlepoint_adjusted_quadratic_var: quantile().unwrap_or(nan),
     }
 }

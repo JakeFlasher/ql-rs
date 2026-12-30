@@ -3,42 +3,15 @@
 //! piecewise-constant Hull–White volatility) and extended Bates jump-diffusion models
 //! (`BatesDoubleExpModel`, `BatesDetJumpModel`, `BatesDoubleExpDetJumpModel`).
 
+use crate::cos::{CosMarket, gaussian_at_variance};
+use crate::heston_small_sigma::{checked_heston_rule, lewis_price};
+use crate::hybrid::{AnalyticBsmHullWhiteEngine, HybridVariance, gaussian_base, go_sqrt_v_fit};
 use crate::short_rate::decay_integral_ratio;
 use crate::{BatesParams, Complex, CosHestonEngine, HestonParams, ModelsError};
 use ql_ad::Real;
-use ql_curves::YieldTermStructure;
+use ql_curves::{YieldTermStructure, curve_time};
 use ql_math::quadrature::gauss_legendre;
 use ql_time::{Date, DayCounter};
-
-/// Lanczos log-gamma $\ln \Gamma(z)$ valid for all $z > 0$ and generic over `T: Real`.
-fn ln_gamma_pos<T: Real>(z: T) -> T {
-    const COEFF: [f64; 9] = [
-        0.9999999999998099,
-        676.5203681218851,
-        -1259.1392167224028,
-        771.3234287776531,
-        -176.6150291621406,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.984369578019572e-6,
-        1.5056327351493116e-7,
-    ];
-    // Shift z < 1 upward via Gamma(z) = Gamma(z + k) / (z * (z+1) * ... * (z+k-1))
-    let mut zz = z;
-    let mut shift_ln = T::zero();
-    while zz.val() < 1.0 {
-        shift_ln += zz.ln();
-        zz += T::one();
-    }
-    let mut x = T::from_f64(COEFF[0]);
-    for (i, &c) in COEFF.iter().enumerate().skip(1) {
-        x += T::from_f64(c) / (zz + T::from_f64((i - 1) as f64));
-    }
-    let t = zz + T::from_f64(6.5);
-    T::from_f64(0.5 * (2.0 * std::f64::consts::PI).ln()) + (zz - T::from_f64(0.5)) * t.ln() - t
-        + x.ln()
-        - shift_ln
-}
 
 /// Dimensionless decay integral $\frac{1 - e^{-x}}{x}$, analytic at $x = 0$ ($\to 1$).
 #[inline]
@@ -50,75 +23,73 @@ pub fn hw_decay_ratio<T: Real>(x: T) -> T {
 /// analytic at $x = 0$ ($\to \frac{1}{2}$).
 #[inline]
 pub fn hw_b_integral_ratio<T: Real>(x: T) -> T {
-    if x.val().abs() < 1.0 {
-        let mut term = T::from_f64(0.5);
-        let mut sum = term;
-        for n in 1..=24 {
-            term *= -x / (n + 2) as f64;
-            sum += term;
-        }
-        sum
-    } else {
-        (x - T::one() + (-x).exp()) / (x * x)
-    }
+    ql_math::ou_moments::decay_moment2(x)
 }
 
 /// Dimensionless integral $\frac{1}{T^3} \int_0^T B(a, s)^2 ds = \frac{2x + 4e^{-x} - e^{-2x} - 3}{2x^3}$,
 /// analytic at $x = 0$ ($b_{\text{sq}}(0) = \frac{1}{3}$).
 #[inline]
 pub fn hw_b_squared_ratio<T: Real>(x: T) -> T {
-    if x.val().abs() < 1.0 {
-        let mut term = T::from_f64(1.0 / 6.0);
-        let mut two_power = 4.0;
-        let mut sum = term * (two_power - 2.0);
-        for n in 1..=24 {
-            term *= -x / (n + 3) as f64;
-            two_power *= 2.0;
-            sum += term * (two_power - 2.0);
-        }
-        sum
-    } else {
-        let e = (-x).exp();
-        (x * 2.0 + e * 4.0 - e * e - 3.0) / (x * x * x * 2.0)
-    }
+    ql_math::ou_moments::integrated_decay_square(x)
 }
 
 /// Divided-difference integral $\int_0^t e^{-c v} B(a, t - v)\, dv$, smooth across
 /// $a = 0$, $c = 0$, and $a = c$.
-fn hw_exp_b_integral<T: Real>(a: T, c: T, t: T) -> T {
+pub(crate) fn hw_exp_b_integral<T: Real>(a: T, c: T, t: T) -> T {
     let (x, y) = (a * t, c * t);
-    let ratio = if x.val().abs().max(y.val().abs()) < 1.0 {
-        let (mut previous, mut current) = (T::zero(), T::one());
-        let mut coefficient = 0.5;
-        let mut sum = current * coefficient;
-        for n in 1..=24 {
-            let next = (x + y) * current - x * y * previous;
-            previous = current;
-            current = next;
-            coefficient /= -((n + 2) as f64);
-            sum += current * coefficient;
-        }
-        sum
-    } else if (x - y).val().abs() < 0.5 {
-        let (anchor, diff) = if x.val().abs() >= y.val().abs() {
-            (x, y - x)
-        } else {
-            (y, x - y)
-        };
-        let e = (-anchor).exp();
-        let mut moment = decay_integral_ratio(anchor);
-        let mut term = T::one();
-        let mut sum = T::zero();
-        for n in 0..=24 {
-            moment = (moment * (n + 1) as f64 - e) / anchor;
-            sum += term * moment;
-            term *= -diff / (n + 2) as f64;
-        }
-        sum
+    let (base, gap) = if x.val() <= y.val() {
+        (x, y - x)
     } else {
-        (decay_integral_ratio(y) - decay_integral_ratio(x)) / (x - y)
+        (y, x - y)
     };
-    t * t * ratio
+    // [D(x)-D(y)]/(y-x) = integral exp(-x u) B(y-x,u) du.
+    ql_math::ou_moments::exponential_b(base, gap, 1.) * t * t
+}
+
+// For X = V / E[V], E[sqrt(X)] = integral (1 - E[exp(-u² X)]) / (sqrt(pi) u²) du.
+// Put u = y/(1-y)^3 to cover the full half-line, using the exact CIR Laplace law.
+fn cir_half_moment<T: Real>(h: &HestonParams<T>, t: f64) -> T {
+    let kt = h.kappa * t;
+    let initial = h.v0 * (-kt).exp();
+    let mean = initial - h.theta * (-kt).exp_m1();
+    if mean.val() <= 0. || h.sigma_v.val() == 0. {
+        return mean.sqrt();
+    }
+    let scale = h.sigma_v * h.sigma_v * decay_integral_ratio(kt) * (0.5 * t) / mean;
+    let p = initial / mean;
+    let shape = h.feller_ratio();
+    let rule = gauss_legendre(24);
+    let mut sum = T::zero();
+    for center in [0.25, 0.75] {
+        for (&node, &w) in rule.nodes().iter().zip(rule.weights()) {
+            let y = center + 0.25 * node;
+            let rem = (1. - y).powi(3);
+            let u2 = (y / rem).powi(2);
+            let z = scale * u2;
+            let log_laplace = -shape * z.ln_1p() - p * u2 / (T::one() + z);
+            sum -= log_laplace.exp_m1() * (w * 0.25 * (1. + 2. * y) * (1. - y).powi(2) / (y * y));
+        }
+    }
+    (mean / std::f64::consts::PI).sqrt() * sum
+}
+
+fn cir_bond_cross_moment<T: Real>(
+    h: &HestonParams<T>,
+    a: T,
+    expiry: f64,
+    start: f64,
+    end: f64,
+) -> T {
+    let rule = gauss_legendre(64);
+    let mut sum = T::zero();
+    for (&node, &w) in rule.nodes().iter().zip(rule.weights()) {
+        // Concentrate time nodes near the initial CIR transient.
+        let x = 0.5 * (1. + node);
+        let t = start + (end - start) * x.powi(3);
+        let b = decay_integral_ratio(a * (expiry - t)) * (expiry - t);
+        sum += b * cir_half_moment(h, t) * (w * x * x);
+    }
+    sum * (1.5 * (end - start))
 }
 
 /// Short-rate volatility term structure $\sigma_r(t)$ for Hull–White 1F models.
@@ -179,9 +150,16 @@ impl<T: Real> HullWhiteShortRateVol<T> {
         knot_dates: &[Date],
         volatilities: Vec<T>,
     ) -> Result<Self, ModelsError> {
+        if knot_dates.first().is_some_and(|&d| d <= reference_date)
+            || knot_dates.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(ModelsError::InvalidInput(
+                "Hull-White volatility dates must increase strictly after reference_date",
+            ));
+        }
         let times: Vec<f64> = knot_dates
             .iter()
-            .map(|&d| day_counter.year_fraction(reference_date, d, None, None))
+            .map(|&d| curve_time(&day_counter, reference_date, d))
             .collect();
         Self::try_piecewise(times, volatilities)
     }
@@ -279,109 +257,37 @@ impl<T: Real> HullWhiteShortRateVol<T> {
         if horizon <= 0.0 {
             return T::zero();
         }
+        self.integrated_variance(a, horizon, T::zero(), T::zero())
+    }
+
+    fn integrated_variance(&self, a: T, horizon: f64, base: T, rho: T) -> T {
+        let variance = AnalyticBsmHullWhiteEngine::effective_variance;
+        if let Self::Constant(sigma) = *self {
+            return variance(base, a, sigma, rho, T::from_f64(horizon));
+        }
+        // On each slab write B(t,T)=B(end,T)+exp(-a*(T-end)) B(t,end).
         let mut total = T::zero();
-        for (s0, s1, sig) in self.slabs_up_to(horizon) {
-            let ds = T::from_f64(s1 - s0);
-            let tau1 = T::from_f64(horizon - s1);
-            let b_tau1 = tau1 * decay_integral_ratio(a * tau1);
-            let e_tau1 = (-a * tau1).exp();
-            let int_b2 = b_tau1 * b_tau1 * ds
-                + b_tau1 * e_tau1 * ds * ds * hw_b_integral_ratio(a * ds) * T::from_f64(2.0)
-                + e_tau1 * e_tau1 * ds * ds * ds * hw_b_squared_ratio(a * ds);
-            total += sig * sig * int_b2;
+        for (start, end, sig) in self.slabs_up_to(horizon) {
+            let dt = T::from_f64(end - start);
+            let delay = horizon - end;
+            let x = a * delay;
+            let decay = (-x).exp();
+            if a.val() * dt.val() > 2. {
+                total += AnalyticBsmHullWhiteEngine::long_slab(base, a, sig, rho, dt, decay);
+                continue;
+            }
+            let projected = if x.val() > 2. {
+                AnalyticBsmHullWhiteEngine::long_loading(base, a, sig, rho) - (sig / a) * decay
+            } else {
+                rho.mul_add(base, sig * (decay_integral_ratio(x) * delay))
+            };
+            total += variance(projected, a, sig * decay, T::one(), dt)
+                + T::sum_products(&[(
+                    ql_ad::ScaledJetCoeff::from_f64(1.),
+                    [base, base, T::one() - rho, T::one() + rho, dt],
+                )]);
         }
         total
-    }
-}
-
-/// Grzelak–Oosterlee $(a, b, c)$ square-root variance moment approximation
-/// $\mathbb{E}[\sqrt{V_s}] \approx a + b e^{-c s}$ matching `QuantLib::AnalyticH1HWEngine`.
-fn grzelak_oosterlee_sqrt_v_params<T: Real>(h: &HestonParams<T>) -> (T, T, T) {
-    let v0 = h.v0.max_val(T::zero());
-    let kappa = h.kappa;
-    let theta = h.theta.max_val(T::zero());
-    let gamma = h.sigma_v;
-    let gamma2 = gamma * gamma;
-
-    if gamma.val().abs() <= 1e-7 || kappa.val() <= 1e-10 {
-        if v0.val() == 0.0
-            && theta.val() == 0.0
-            && !v0.has_nonzero_derivative_lanes()
-            && !theta.has_nonzero_derivative_lanes()
-        {
-            return (T::zero(), T::zero(), T::one());
-        }
-        let a = theta.sqrt();
-        let sv0 = v0.sqrt();
-        let b = sv0 - a;
-        if (sv0 + a).val() <= 1e-15 {
-            return (a, b, kappa);
-        }
-        let v1 = (theta + (v0 - theta) * (-kappa).exp())
-            .max_val(T::zero())
-            .sqrt();
-        // Exact rationalized identity:
-        // (v1 - a) / b == exp(-kappa) * (sqrt(v0) + a) / (v1 + a),
-        // singularity-free across both v0 == theta and kappa == 0 with exact AD tangents.
-        let c = kappa + (v1 + a).ln() - (sv0 + a).ln();
-        return (a, b, c);
-    }
-
-    let d = kappa * theta * T::from_f64(4.0) / gamma2;
-    if d.val() * 2.0 > 1.0 {
-        // 8 * kappa * theta / gamma^2 > 1
-        let a = (theta - gamma2 / (kappa * T::from_f64(8.0)))
-            .max_val(T::zero())
-            .sqrt();
-        let b = v0.sqrt() - a;
-        let exp_m_k = (-kappa).exp();
-        let one_m_exp = decay_integral_ratio(kappa) * kappa;
-        let c_1 = gamma2 * one_m_exp / (kappa * T::from_f64(4.0));
-        let lam_1 = kappa * v0 * exp_m_k * T::from_f64(4.0) / (gamma2 * one_m_exp);
-        let lam_approx = (c_1 * (lam_1 - T::one())
-            + c_1 * d * (T::one() + T::one() / ((d + lam_1) * T::from_f64(2.0))))
-        .max_val(T::zero())
-        .sqrt();
-        let c = if b.val().abs() <= 1e-11 || ((lam_approx - a) / b).val() <= 1e-11 {
-            kappa
-        } else {
-            -((lam_approx - a) / b).ln()
-        };
-        (a, b, c)
-    } else {
-        // 8 * kappa * theta / gamma^2 <= 1: exact noncentral chi-square series at t2 = 1/kappa.
-        // Factor Gamma(d/2 + 1) = (d/2) * Gamma(d/2) so d == 0 (theta == 0) is C^infty with no 0/0.
-        let half_d = d * T::from_f64(0.5);
-        let half_dp1 = (d + T::one()) * T::from_f64(0.5);
-        let r0 = (ln_gamma_pos(half_dp1) - ln_gamma_pos(half_d + T::one())).exp();
-        let ratio_gamma = half_d * r0;
-        let a = (gamma2 / (kappa * T::from_f64(2.0))).sqrt() * ratio_gamma;
-
-        let e_m1 = (-1.0_f64).exp();
-        let one_m_em1 = 1.0 - e_m1;
-        let c_t2 = gamma2 * T::from_f64(one_m_em1 / 4.0) / kappa;
-        let lam_t2 = kappa * v0 * T::from_f64(4.0 * e_m1 / one_m_em1) / gamma2;
-        let half_lam = lam_t2 * T::from_f64(0.5);
-
-        let mut sum = ratio_gamma;
-        let mut s_term = r0 * half_lam * half_dp1;
-        for k in 1..1000 {
-            sum += s_term;
-            if s_term.val().abs() <= (f32::EPSILON as f64) * sum.val().abs().max(1.0) {
-                break;
-            }
-            let kf = T::from_f64(k as f64);
-            s_term =
-                s_term * half_lam * (half_dp1 + kf) / (T::from_f64((k + 1) as f64) * (half_d + kf));
-        }
-        let lambda_t2 = sum * (c_t2 * T::from_f64(2.0)).sqrt() * (-half_lam).exp();
-        let b = v0.sqrt() - a;
-        let c = if b.val().abs() <= 1e-11 || ((lambda_t2 - a) / b).val() <= 1e-11 {
-            kappa
-        } else {
-            -kappa * ((lambda_t2 - a) / b).ln()
-        };
-        (a, b, c)
     }
 }
 
@@ -472,8 +378,7 @@ impl<T: Real> DatedAnalyticHestonHullWhite<T> {
             .any(|v| !v.all_lanes_finite())
             || !self.heston.is_valid()
             || self.hw_a.val() < 0.0
-            || self.rho_xr.val().abs() > 1.0
-            || (self.heston.rho.val().powi(2) + self.rho_xr.val().powi(2) > 1.0 + 1e-12)
+            || !ql_math::is_psd_correlation3(self.heston.rho.val(), self.rho_xr.val(), 0.)
         {
             return Err(ModelsError::InvalidInput(
                 "invalid DatedAnalyticHestonHullWhite parameters or non-PSD correlation",
@@ -484,39 +389,87 @@ impl<T: Real> DatedAnalyticHestonHullWhite<T> {
 
     /// Total Gaussian-Heston hybrid variance add-on $\Sigma_{\text{hyb}}^2(T)$ such that
     /// $\Phi_{\text{hyb}}(z, T) = \Phi_{\text{Heston}}(z, T) \exp\!\left(-\frac{1}{2}\Sigma_{\text{hyb}}^2(T)(z^2 + i z)\right)$.
+    /// The Grzelak–Oosterlee exponential fit is used when it decays. If the fit
+    /// grows or is undefined, the cross moment transitions to numerical integration
+    /// of the CIR law (64 time nodes × 48 Laplace nodes per rate-volatility slab).
+    /// Replacing random spot volatility by its mean remains an H1–HW approximation.
+    /// As the positive fit ratio approaches zero the fitted rate tends to infinity.
+    /// The integral then uses the stationary level. The ratio sensitivity is
+    /// singular at that limit, so use care when calibrating near a zero ratio.
     pub fn try_hybrid_variance_addon(&self, expiry_time: f64) -> Result<T, ModelsError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            self.validate()?;
-            if !expiry_time.is_finite() || expiry_time < 0.0 {
-                return Err(ModelsError::InvalidInput(
-                    "expiry_time must be finite and nonnegative",
-                ));
+        ql_ad::TapeScope::rollback_on_err(|| self.variance_adjustment(expiry_time, T::zero()))
+    }
+
+    fn hybrid_variance(&self, t: f64) -> Result<HybridVariance<T>, ModelsError> {
+        let base = gaussian_base(&self.heston, self.rho_xr);
+        let adjustment = self.variance_adjustment(t, base)?;
+        HybridVariance::new(&self.heston, adjustment, T::from_f64(t), base)
+    }
+
+    fn variance_adjustment(&self, expiry_time: f64, base: T) -> Result<T, ModelsError> {
+        self.validate()?;
+        if !expiry_time.is_finite() || expiry_time < 0.0 {
+            return Err(ModelsError::InvalidInput(
+                "expiry_time must be finite and nonnegative",
+            ));
+        }
+        if expiry_time == 0.0 {
+            return Ok(T::zero());
+        }
+        let checked = |variance: T| {
+            variance
+                .all_lanes_finite()
+                .then_some(variance)
+                .ok_or(ModelsError::InvalidInput(
+                    "non-finite Heston-Hull-White variance adjustment",
+                ))
+        };
+        let bond_var = self
+            .hw_vol
+            .integrated_variance(self.hw_a, expiry_time, base, self.rho_xr);
+        if crate::cos::passive_zero(self.rho_xr) {
+            return checked(bond_var);
+        }
+        let h = self.heston;
+        let ((a_go, b_go, c_go), weight) =
+            go_sqrt_v_fit(h.v0, h.kappa, h.theta, h.sigma_v, Some(expiry_time));
+        let mut cross = T::zero();
+        for (s0, s1, sig_r) in self.hw_vol.slabs_up_to(expiry_time) {
+            if weight.val() == 1. && !weight.has_nonzero_derivative_lanes() {
+                cross += sig_r * cir_bond_cross_moment(&h, self.hw_a, expiry_time, s0, s1);
+                continue;
             }
-            if expiry_time == 0.0 {
-                return Ok(T::zero());
+            let ds = T::from_f64(s1 - s0);
+            let tau1 = T::from_f64(expiry_time - s1);
+            let b_tau1 = tau1 * decay_integral_ratio(self.hw_a * tau1);
+            let e_tau1 = (-self.hw_a * tau1).exp();
+            // Integral over [s0, s1] of 1 * B(s, T) ds
+            let int_const = b_tau1 * ds + e_tau1 * hw_exp_b_integral(self.hw_a, T::zero(), ds);
+            let int_exp = |c: T| {
+                (-c * s0).exp()
+                    * (b_tau1 * ds * decay_integral_ratio(c * ds)
+                        + e_tau1 * hw_exp_b_integral(self.hw_a, c, ds))
+            };
+            let tilted = int_exp(c_go);
+            let mut moment = (a_go - base) * int_const + b_go * tilted;
+            // At the joint flat limit b=0. Initial variance risk decays
+            // at kappa, while the σv² coefficient decays at twice kappa.
+            if h.v0.val() == h.theta.val()
+                && h.theta.val() > 0.
+                && h.kappa.val() > 0.
+                && h.sigma_v.val() == 0.
+                && h.sigma_v.has_nonzero_derivative_lanes()
+            {
+                let shift = h.sigma_v * h.sigma_v / (h.kappa * h.theta.sqrt() * 16.);
+                moment += shift * (int_exp(h.kappa * 2.) - tilted);
             }
-            let bond_var = self.hw_vol.integrated_bond_variance(self.hw_a, expiry_time);
-            if self.rho_xr.val() == 0.0 && !self.rho_xr.has_nonzero_derivative_lanes() {
-                return Ok(bond_var);
+            if weight.val() > 0. {
+                let exact = cir_bond_cross_moment(&h, self.hw_a, expiry_time, s0, s1);
+                moment = exact * weight + moment * (T::one() - weight);
             }
-            let (a_go, b_go, c_go) = grzelak_oosterlee_sqrt_v_params(&self.heston);
-            let mut cross = T::zero();
-            for (s0, s1, sig_r) in self.hw_vol.slabs_up_to(expiry_time) {
-                let ds = T::from_f64(s1 - s0);
-                let tau1 = T::from_f64(expiry_time - s1);
-                let b_tau1 = tau1 * decay_integral_ratio(self.hw_a * tau1);
-                let e_tau1 = (-self.hw_a * tau1).exp();
-                // Integral over [s0, s1] of 1 * B(s, T) ds
-                let int_const = b_tau1 * ds + e_tau1 * hw_exp_b_integral(self.hw_a, T::zero(), ds);
-                // Integral over [s0, s1] of exp(-c_go * s) * B(s, T) ds
-                let e_cs0 = (-c_go * T::from_f64(s0)).exp();
-                let int_exp = e_cs0
-                    * (b_tau1 * ds * decay_integral_ratio(c_go * ds)
-                        + e_tau1 * hw_exp_b_integral(self.hw_a, c_go, ds));
-                cross += sig_r * (a_go * int_const + b_go * int_exp);
-            }
-            Ok(bond_var + self.rho_xr * cross * T::from_f64(2.0))
-        })
+            cross += sig_r * moment;
+        }
+        checked(bond_var + self.rho_xr * cross * T::from_f64(2.0))
     }
 
     /// Unit-forward characteristic function $\Phi(z, T)$ under the $T$-forward measure.
@@ -531,42 +484,12 @@ impl<T: Real> DatedAnalyticHestonHullWhite<T> {
                     "DatedAnalyticHestonHullWhite characteristic frequency z must be finite",
                 ));
             }
-            let hyb_var = self.try_hybrid_variance_addon(expiry_time)?;
+            let variance = self.hybrid_variance(expiry_time)?;
             if expiry_time == 0.0 {
                 return Ok(Complex::one());
             }
             let t_t = T::from_f64(expiry_time);
-            let psi = z * z + Complex::i() * z;
-            if self.heston.sigma_v.val() == 0.0
-                && !self.heston.sigma_v.has_nonzero_derivative_lanes()
-            {
-                let mean_heston_var = self.heston.theta * t_t
-                    + (self.heston.v0 - self.heston.theta)
-                        * t_t
-                        * decay_integral_ratio(self.heston.kappa * t_t);
-                let tot_var = mean_heston_var + hyb_var;
-                if tot_var.val() < 0.0 {
-                    return Err(ModelsError::InvalidInput(
-                        "negative total BSM-Hull-White variance",
-                    ));
-                }
-                let out = (-psi * (tot_var * T::from_f64(0.5))).exp();
-                if !out.re.all_lanes_finite() || !out.im.all_lanes_finite() {
-                    return Err(ModelsError::InvalidInput(
-                        "non-finite DatedAnalyticHestonHullWhite characteristic function",
-                    ));
-                }
-                return Ok(out);
-            }
-            if hyb_var.val() < 0.0 {
-                return Err(ModelsError::InvalidInput(
-                    "H1-HW Fourier integration is unstable when negative rho_xr makes hybrid variance negative",
-                ));
-            }
-            let phi_h = self
-                .heston
-                .char_func_unit_spot(z, T::zero(), T::zero(), t_t);
-            let out = phi_h * (-psi * (hyb_var * T::from_f64(0.5))).exp();
+            let out = variance.transform(&self.heston, z, t_t, T::zero());
             if !out.re.all_lanes_finite() || !out.im.all_lanes_finite() {
                 return Err(ModelsError::InvalidInput(
                     "non-finite DatedAnalyticHestonHullWhite characteristic function",
@@ -574,6 +497,31 @@ impl<T: Real> DatedAnalyticHestonHullWhite<T> {
             }
             Ok(out)
         })
+    }
+
+    fn market(
+        spot: T,
+        t: f64,
+        r_curve: &impl YieldTermStructure<T>,
+        q_curve: &impl YieldTermStructure<T>,
+        call: bool,
+    ) -> Result<CosMarket<T>, ModelsError> {
+        let yield_at = |curve: &dyn YieldTermStructure<T>| {
+            let df = curve.discount_factor(t);
+            if !df.all_lanes_finite() || df.val() <= 0. {
+                return Err(ModelsError::InvalidInput(
+                    "DatedAnalyticHestonHullWhite curves returned non-positive discount factor",
+                ));
+            }
+            Ok(ql_curves::log_discount_ratio(curve, 0., T::one(), t, df) / t)
+        };
+        Ok(CosMarket::new(
+            spot,
+            yield_at(r_curve)?,
+            yield_at(q_curve)?,
+            T::from_f64(t),
+            call,
+        ))
     }
 
     /// Price a European Call or Put at continuous maturity `expiry_time` over general
@@ -607,92 +555,24 @@ impl<T: Real> DatedAnalyticHestonHullWhite<T> {
                     (strike - spot).max_val(T::zero())
                 });
             }
-            let df_r = r_curve.discount_factor(expiry_time);
-            let df_q = q_curve.discount_factor(expiry_time);
-            if !df_r.all_lanes_finite()
-                || !df_q.all_lanes_finite()
-                || df_r.val() <= 0.0
-                || df_q.val() <= 0.0
-            {
-                return Err(ModelsError::InvalidInput(
-                    "DatedAnalyticHestonHullWhite curves returned non-positive discount factor",
-                ));
-            }
-            let fwd = spot * df_q / df_r;
+            let market = Self::market(spot, expiry_time, r_curve, q_curve, is_call)?;
             let t_t = T::from_f64(expiry_time);
-            let mean_heston_var = self.heston.theta * t_t
-                + (self.heston.v0 - self.heston.theta)
-                    * t_t
-                    * decay_integral_ratio(self.heston.kappa * t_t);
-            let hyb_var = self.try_hybrid_variance_addon(expiry_time)?;
-            if self.heston.sigma_v.val() == 0.0
-                && !self.heston.sigma_v.has_nonzero_derivative_lanes()
-            {
-                let tot_var = mean_heston_var + hyb_var;
-                if tot_var.val() < 0.0 {
-                    return Err(ModelsError::InvalidInput(
-                        "negative total BSM-Hull-White variance",
-                    ));
-                }
-                let call = if tot_var.val() == 0.0 && !tot_var.has_nonzero_derivative_lanes() {
-                    df_r * (fwd - strike).max_val(T::zero())
-                } else {
-                    let bs_vol = (tot_var / t_t).sqrt();
-                    df_r * ql_vol::black76_undiscounted(fwd, strike, bs_vol, t_t, true)
+            let variance = self.hybrid_variance(expiry_time)?;
+            let hyb_var =
+                match variance {
+                    HybridVariance::Fourier(extra) => extra,
+                    HybridVariance::Gaussian(total) => {
+                        let out = gaussian_at_variance(self.heston, total, market)(strike);
+                        return out.all_lanes_finite().then_some(out).ok_or(
+                            ModelsError::InvalidInput("non-finite BSM-Hull-White option price"),
+                        );
+                    }
                 };
-                let out = if is_call {
-                    call
-                } else {
-                    call - df_r * (fwd - strike)
-                };
-                if !out.all_lanes_finite() {
-                    return Err(ModelsError::InvalidInput(
-                        "non-finite BSM-Hull-White option price",
-                    ));
-                }
-                return Ok(out);
-            }
-            if hyb_var.val() < 0.0 {
-                return Err(ModelsError::InvalidInput(
-                    "H1-HW Fourier integration is unstable when negative rho_xr makes hybrid variance negative",
-                ));
-            }
-            let total_cv_var = (mean_heston_var + hyb_var).max_val(T::from_f64(1e-12));
-            let bs_vol = (total_cv_var / t_t).sqrt();
-            let bs_call = df_r * ql_vol::black76_undiscounted(fwd, strike, bs_vol, t_t, true);
-
-            let log_fk = (fwd / strike).ln();
-            let rule = gauss_legendre(self.quadrature_order.max(32));
-            let scale = 12.0 / total_cv_var.val().sqrt().max(0.05);
-            let mut integral = T::zero();
-            for (&node, &weight) in rule.nodes().iter().zip(rule.weights().iter()) {
-                let one_minus = 1.0 - node;
-                if one_minus <= 1e-15 {
-                    continue;
-                }
-                let u_val = scale * (1.0 + node) / one_minus;
-                let jac = 2.0 * scale / (one_minus * one_minus);
-                let u = T::from_f64(u_val);
-                let z = Complex::new(u, T::from_f64(-0.5));
-                let u2_qtr = u_val * u_val + 0.25;
-                let phi_bs = (-total_cv_var * T::from_f64(0.5 * u2_qtr)).exp();
-                let phi_h = self
-                    .heston
-                    .char_func_unit_spot(z, T::zero(), T::zero(), t_t);
-                let phi_hyb = phi_h * (-hyb_var * T::from_f64(0.5 * u2_qtr)).exp();
-                let diff = Complex::from_real(phi_bs) - phi_hyb;
-                let phase = Complex::new(T::zero(), u * log_fk).exp();
-                let integrand = (phase * diff).re / T::from_f64(u2_qtr);
-                integral += integrand * T::from_f64(weight * jac);
-            }
-
-            let call = bs_call
-                + (fwd * strike).sqrt() * df_r * integral / T::from_f64(std::f64::consts::PI);
-            let out = if is_call {
-                call
-            } else {
-                call - df_r * (fwd - strike)
-            };
+            let total_cv_var = self.heston.average_variance(t_t) * t_t + hyb_var;
+            let rule = checked_heston_rule(self.quadrature_order.max(32))?;
+            let out = lewis_price(market, strike, total_cv_var, &rule, |z| {
+                variance.transform(&self.heston, z, t_t, T::zero())
+            });
             if !out.all_lanes_finite() {
                 return Err(ModelsError::InvalidInput(
                     "non-finite DatedAnalyticHestonHullWhite option price",
@@ -700,6 +580,20 @@ impl<T: Real> DatedAnalyticHestonHullWhite<T> {
             }
             Ok(out)
         })
+    }
+
+    fn expiry_time(&self, date: Date) -> Result<f64, ModelsError> {
+        if date < self.reference_date {
+            return Err(ModelsError::InvalidInput(
+                "DatedAnalyticHestonHullWhite expiry_date precedes reference_date",
+            ));
+        }
+        let t = curve_time(&self.day_counter, self.reference_date, date);
+        (t.is_finite() && t >= 0.)
+            .then_some(t)
+            .ok_or(ModelsError::InvalidInput(
+                "invalid Heston-Hull-White expiry time",
+            ))
     }
 
     /// Dated European vanilla option pricing at `expiry_date` over `r_curve` and `q_curve`.
@@ -712,17 +606,14 @@ impl<T: Real> DatedAnalyticHestonHullWhite<T> {
         q_curve: &impl YieldTermStructure<T>,
         is_call: bool,
     ) -> Result<T, ModelsError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            let t = self
-                .day_counter
-                .year_fraction(self.reference_date, expiry_date, None, None);
-            if t < 0.0 {
-                return Err(ModelsError::InvalidInput(
-                    "DatedAnalyticHestonHullWhite expiry_date precedes reference_date",
-                ));
-            }
-            self.try_price_at_time(spot, strike, t, r_curve, q_curve, is_call)
-        })
+        self.try_price_at_time(
+            spot,
+            strike,
+            self.expiry_time(expiry_date)?,
+            r_curve,
+            q_curve,
+            is_call,
+        )
     }
 
     pub fn price_dated(
@@ -750,10 +641,8 @@ impl<T: Real> DatedAnalyticHestonHullWhite<T> {
     ) -> Result<Vec<T>, ModelsError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             self.validate()?;
-            let t = self
-                .day_counter
-                .year_fraction(self.reference_date, expiry_date, None, None);
-            if t < 0.0 || !spot.all_lanes_finite() || spot.val() <= 0.0 {
+            let t = self.expiry_time(expiry_date)?;
+            if !spot.all_lanes_finite() || spot.val() <= 0.0 {
                 return Err(ModelsError::InvalidInput(
                     "invalid inputs to DatedAnalyticHestonHullWhite::try_price_strip_dated",
                 ));
@@ -781,48 +670,22 @@ impl<T: Real> DatedAnalyticHestonHullWhite<T> {
                     })
                     .collect());
             }
-            let r = r_curve.zero_rate(t);
-            let q = q_curve.zero_rate(t);
-            if !r.all_lanes_finite() || !q.all_lanes_finite() {
-                return Err(ModelsError::InvalidInput(
-                    "DatedAnalyticHestonHullWhite curves returned non-finite zero rate",
-                ));
-            }
+            let market = Self::market(spot, t, r_curve, q_curve, is_call)?;
             let t_t = T::from_f64(t);
-            let hyb = self.try_hybrid_variance_addon(t)?;
-            if self.heston.sigma_v.val() == 0.0
-                && !self.heston.sigma_v.has_nonzero_derivative_lanes()
-            {
-                return strikes
-                    .iter()
-                    .map(|&k| self.try_price_at_time(spot, k, t, r_curve, q_curve, is_call))
-                    .collect();
-            }
-            if hyb.val() < 0.0 {
-                return Err(ModelsError::InvalidInput(
-                    "H1-HW COS integration is unstable when negative rho_xr makes hybrid variance negative",
-                ));
-            }
-            let prices = CosHestonEngine::default().price_impl_extra(
-                |u| {
-                    let z = self.heston.char_func_unit_spot(u, r, q, t_t);
-                    let psi = u * u + Complex::i() * u;
-                    z * (-psi * Complex::from_real(hyb * T::from_f64(0.5))).exp()
-                },
-                self.heston.v0,
-                self.heston.theta,
-                self.heston.sigma_v,
-                self.heston.kappa,
-                self.heston.rho,
-                spot,
-                r,
-                q,
-                t_t,
-                strikes,
-                is_call,
-                hyb,
-                -hyb * T::from_f64(0.5),
-            );
+            let variance = self.hybrid_variance(t)?;
+            let prices = match variance {
+                HybridVariance::Gaussian(total) => {
+                    let price = gaussian_at_variance(self.heston, total, market);
+                    strikes.iter().copied().map(price).collect()
+                }
+                HybridVariance::Fourier(hyb) => CosHestonEngine::default()
+                    .expansion(market, &self.heston, (-hyb * 0.5, hyb, T::zero()))
+                    .strip(
+                        strikes,
+                        |u| variance.transform(&self.heston, u, t_t, T::zero()),
+                        crate::cos::CosStripTermLimit::STANDARD,
+                    ),
+            };
             if prices.iter().any(|p| !p.all_lanes_finite()) {
                 return Err(ModelsError::InvalidInput(
                     "non-finite DatedAnalyticHestonHullWhite strip price",
@@ -844,34 +707,17 @@ impl<T: Real> DatedAnalyticHestonHullWhite<T> {
         is_call: bool,
     ) -> Result<T, ModelsError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            let t = self
-                .day_counter
-                .year_fraction(self.reference_date, expiry_date, None, None);
+            let t = self.expiry_time(expiry_date)?;
             if t <= 0.0 {
                 return Err(ModelsError::InvalidInput(
                     "implied_vol_dated requires strictly positive expiry time",
                 ));
             }
             let price = self.try_price_at_time(spot, strike, t, r_curve, q_curve, is_call)?;
-            let df_r = r_curve.discount_factor(t);
-            let df_q = q_curve.discount_factor(t);
-            let fwd = spot * df_q / df_r;
-            let undisc = price / df_r;
-            let iv0 = ql_vol::implied_black_vol(fwd.val(), strike.val(), t, undisc.val(), is_call)
-                .map_err(|_| ModelsError::CalibrationFailed("Black IV inversion failed"))?;
-            let t_t = T::from_f64(t);
-            let (_, _, _, vega_t, _, _, _, volga_t) =
-                ql_vol::black76_greeks(fwd, strike, T::from_f64(iv0), t_t, T::one(), is_call);
-            if vega_t.val() > 1e-14 {
-                Ok(ql_ad::ift_lift_1d(
-                    iv0,
-                    |v| ql_vol::black76_undiscounted(fwd, strike, v, t_t, is_call) - undisc,
-                    vega_t,
-                    volga_t.val(),
-                ))
-            } else {
-                Ok(T::from_f64(iv0))
-            }
+            let market = Self::market(spot, t, r_curve, q_curve, is_call)?;
+            let (asset, cash, gap) = market.prepaid(strike);
+            ql_vol::implied_black_with_difference(asset, cash, gap, T::from_f64(t), price, is_call)
+                .map_err(|_| ModelsError::CalibrationFailed("Black IV inversion failed"))
         })
     }
 }
@@ -942,7 +788,7 @@ impl<T: Real> DeterministicJumpIntensity<T> {
 
     /// Integrated jump arrival count $\Lambda(\tau) = \int_0^\tau \lambda(s)\, ds$.
     pub fn integrated_intensity(&self, tau: T) -> T {
-        if tau.val() <= 0.0 {
+        if tau.val() < 0.0 || crate::cos::passive_zero(tau) {
             return T::zero();
         }
         match self {
@@ -951,8 +797,11 @@ impl<T: Real> DeterministicJumpIntensity<T> {
                 kappa_lambda,
                 theta_lambda,
             } => {
-                tau * (*theta_lambda
-                    + (*lambda0 - *theta_lambda) * decay_integral_ratio(*kappa_lambda * tau))
+                tau * crate::heston::mean_reverting_average(
+                    *lambda0,
+                    *theta_lambda,
+                    *kappa_lambda * tau,
+                )
             }
             Self::PiecewiseConstant {
                 knot_times,
@@ -983,56 +832,126 @@ impl<T: Real> DeterministicJumpIntensity<T> {
     }
 }
 
-/// Shared Lewis Black–Scholes control-variate Fourier pricer for Heston + jump-exponent models.
-#[allow(clippy::too_many_arguments)]
-fn price_heston_jump_lewis<T: Real, F: Fn(Complex<T>) -> Complex<T>>(
-    heston: &HestonParams<T>,
-    jump_ln_cf: F,
-    extra_var: T,
-    spot: T,
-    strike: T,
-    df_r: T,
-    df_q: T,
-    expiry: T,
-    quadrature_order: usize,
-    is_call: bool,
-) -> T {
-    let fwd = spot * df_q / df_r;
-    let mean_h_var = heston.theta * expiry
-        + (heston.v0 - heston.theta) * expiry * decay_integral_ratio(heston.kappa * expiry);
-    let total_cv_var = (mean_h_var + extra_var).max_val(T::from_f64(1e-12));
-    let bs_vol = (total_cv_var / expiry).sqrt();
-    let bs_call = df_r * ql_vol::black76_undiscounted(fwd, strike, bs_vol, expiry, true);
+enum BatesMethod {
+    Fourier(usize),
+    Cos(CosHestonEngine),
+}
 
-    let log_fk = (fwd / strike).ln();
-    let rule = gauss_legendre(quadrature_order.max(32));
-    let scale = 12.0 / total_cv_var.val().sqrt().max(0.05);
-    let mut integral = T::zero();
-    for (&node, &weight) in rule.nodes().iter().zip(rule.weights().iter()) {
-        let one_minus = 1.0 - node;
-        if one_minus <= 1e-15 {
-            continue;
+struct BatesJumps<T: Real, F> {
+    variance: T,
+    drift: T,
+    fourth: T,
+    log_cf: F,
+    normal: Option<BatesParams<T>>,
+}
+
+impl BatesMethod {
+    // All extended Bates models differ only in the integrated jump law.
+    #[allow(clippy::too_many_arguments)]
+    fn price<T: Real, F: Fn(Complex<T>) -> Complex<T>>(
+        self,
+        heston: &HestonParams<T>,
+        spot: T,
+        strike: T,
+        rate: T,
+        div: T,
+        expiry: T,
+        is_call: bool,
+        jumps: impl FnOnce() -> Option<BatesJumps<T, F>>,
+    ) -> Result<T, ModelsError> {
+        if [spot, strike, rate, div, expiry]
+            .iter()
+            .any(|x| !x.all_lanes_finite())
+            || spot.val() <= 0.
+            || strike.val() <= 0.
+            || expiry.val() < 0.
+        {
+            return Err(ModelsError::InvalidInput("invalid Bates option inputs"));
         }
-        let u_val = scale * (1.0 + node) / one_minus;
-        let jac = 2.0 * scale / (one_minus * one_minus);
-        let u = T::from_f64(u_val);
-        let z = Complex::new(u, T::from_f64(-0.5));
-        let u2_qtr = u_val * u_val + 0.25;
-        let phi_bs = (-total_cv_var * T::from_f64(0.5 * u2_qtr)).exp();
-        let phi_h = heston.char_func_unit_spot(z, T::zero(), T::zero(), expiry);
-        let phi_total = phi_h * jump_ln_cf(z).exp();
-        let diff = Complex::from_real(phi_bs) - phi_total;
-        let phase = Complex::new(T::zero(), u * log_fk).exp();
-        let integrand = (phase * diff).re / T::from_f64(u2_qtr);
-        integral += integrand * T::from_f64(weight * jac);
-    }
-
-    let call =
-        bs_call + (fwd * strike).sqrt() * df_r * integral / T::from_f64(std::f64::consts::PI);
-    if is_call {
-        call
-    } else {
-        call - df_r * (fwd - strike)
+        // The two checked methods share the same admissible market. In
+        // particular a zero call at the edge cannot mask an infinite leg.
+        if expiry.val() > 0.
+            && [(spot, div), (strike, rate)]
+                .iter()
+                .any(|&(level, yield_)| {
+                    !(level.val() * (-yield_.val() * expiry.val()).exp()).is_finite()
+                })
+        {
+            return Err(ModelsError::InvalidInput("non-finite prepaid Bates cash"));
+        }
+        if expiry.val() > 0.
+            && let Self::Cos(engine) = self
+            && (!(1..=65_536).contains(&engine.n_terms)
+                || !engine.l_trunc.is_finite()
+                || engine.l_trunc <= 0.)
+        {
+            return Err(ModelsError::InvalidInput("invalid Bates COS grid"));
+        }
+        let price = if expiry.val() == 0. {
+            let gap = if is_call {
+                spot - strike
+            } else {
+                strike - spot
+            };
+            gap.max_val(T::zero())
+        } else if let Some(jumps) = jumps() {
+            if !jumps.variance.all_lanes_finite() || !jumps.drift.all_lanes_finite() {
+                return Err(ModelsError::InvalidInput("non-finite Bates jump cumulants"));
+            }
+            if let Some(p) = &jumps.normal
+                && let Some(price) =
+                    crate::cos::bates_analytic_payoff(p, spot, rate, div, expiry, is_call)
+            {
+                price(strike)
+            } else {
+                match self {
+                    Self::Fourier(order) => {
+                        let rule = checked_heston_rule(order.max(32))?;
+                        let variance = heston.average_variance(expiry) * expiry + jumps.variance;
+                        lewis_price(
+                            CosMarket::new(spot, rate, div, expiry, is_call),
+                            strike,
+                            variance,
+                            &rule,
+                            |z| {
+                                heston.char_func_unit_spot(z, T::zero(), T::zero(), expiry)
+                                    * (jumps.log_cf)(z).exp()
+                            },
+                        )
+                    }
+                    Self::Cos(engine) => {
+                        let market = crate::cos::CosMarket::new(spot, rate, div, expiry, is_call);
+                        engine
+                            .jump_expansion(
+                                market,
+                                heston,
+                                (jumps.drift, jumps.variance, jumps.fourth),
+                                jumps.normal.is_none(),
+                            )
+                            .single(
+                                strike,
+                                |u| {
+                                    heston.char_func_unit_spot(u, T::zero(), T::zero(), expiry)
+                                        * (jumps.log_cf)(u).exp()
+                                },
+                                None,
+                            )
+                    }
+                }
+            }
+        } else {
+            match self {
+                Self::Cos(engine) => engine.price(heston, spot, strike, rate, div, expiry, is_call),
+                Self::Fourier(order) => crate::AnalyticHestonEngine::new(order)
+                    .try_price(heston, spot, strike, rate, div, expiry, is_call)?,
+            }
+        };
+        price
+            .all_lanes_finite()
+            .then_some(price)
+            .ok_or(ModelsError::InvalidInput(
+                "non-finite Bates price or sensitivity",
+            ))
     }
 }
 
@@ -1118,38 +1037,40 @@ impl<T: Real> BatesDoubleExpModel<T> {
         Ok(())
     }
 
-    /// Martingale-compensated Kou log-characteristic exponent per unit integrated intensity
-    /// evaluated at Fourier argument `z` (where $g = i z$).
-    #[inline]
-    pub(crate) fn kou_unit_intensity_ln_cf(&self, z: Complex<T>) -> Complex<T> {
+    // E[exp(g J)] − 1 − g E[exp(J) − 1] has roots at g = 0 and 1.
+    // Apply the count before dividing twice by a large tail parameter.
+    fn kou_jump_ln_cf(&self, z: Complex<T>, count: T) -> Complex<T> {
         let g = Complex::i() * z;
-        let q_down = T::one() - self.p_up;
-        let up_cf =
-            Complex::from_real(self.p_up * self.eta_up) / (Complex::from_real(self.eta_up) - g);
-        let down_cf =
-            Complex::from_real(q_down * self.eta_down) / (Complex::from_real(self.eta_down) + g);
-        let comp = self.p_up * self.eta_up / (self.eta_up - T::one())
-            + q_down * self.eta_down / (self.eta_down + T::one())
-            - T::one();
-        up_cf + down_cf - Complex::one() - g * comp
+        let up = ql_math::scaled_math::mul_ratio(count, self.p_up, self.eta_up - 1.);
+        let down = ql_math::scaled_math::mul_ratio(count, T::one() - self.p_up, self.eta_down + 1.);
+        let term = g / (Complex::from_real(self.eta_up) - g) * up
+            + g / (Complex::from_real(self.eta_down) + g) * down;
+        term * (g - T::one())
     }
 
-    #[inline]
-    pub(crate) fn kou_cumulants(&self, int_lambda: T) -> (T, T) {
-        let q_down = T::one() - self.p_up;
-        let mean_y = self.p_up / self.eta_up - q_down / self.eta_down;
-        let comp = self.p_up * self.eta_up / (self.eta_up - T::one())
-            + q_down * self.eta_down / (self.eta_down + T::one())
-            - T::one();
-        let e_y2 = T::from_f64(2.0)
-            * (self.p_up / (self.eta_up * self.eta_up) + q_down / (self.eta_down * self.eta_down));
-        (int_lambda * e_y2, int_lambda * (mean_y - comp))
+    fn jumps(&self, intensity: T) -> Option<BatesJumps<T, impl Fn(Complex<T>) -> Complex<T> + '_>> {
+        if crate::cos::passive_zero(intensity) {
+            return None;
+        }
+        let up = ql_math::scaled_math::mul_ratio(intensity, self.p_up, self.eta_up);
+        let down = ql_math::scaled_math::mul_ratio(intensity, T::one() - self.p_up, self.eta_down);
+        let (up2, down2) = (up / self.eta_up, down / self.eta_down);
+        let var = (up2 + down2) * 2.;
+        let fourth =
+            (up2 / self.eta_up / self.eta_up + down2 / self.eta_down / self.eta_down) * 24.;
+        let drift = -up / (self.eta_up - 1.) - down / (self.eta_down + 1.);
+        Some(BatesJumps {
+            variance: var,
+            drift,
+            fourth,
+            log_cf: move |z| self.kou_jump_ln_cf(z, intensity),
+            normal: None,
+        })
     }
 
     pub fn char_func_unit_spot(&self, u: Complex<T>, rate: T, div: T, tau: T) -> Complex<T> {
         let int_lam = self.lambda * tau;
-        self.heston.char_func_unit_spot(u, rate, div, tau)
-            * (self.kou_unit_intensity_ln_cf(u) * int_lam).exp()
+        self.heston.char_func_unit_spot(u, rate, div, tau) * self.kou_jump_ln_cf(u, int_lam).exp()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1165,40 +1086,16 @@ impl<T: Real> BatesDoubleExpModel<T> {
     ) -> Result<T, ModelsError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             self.validate()?;
-            if [spot, strike, rate, div, expiry]
-                .iter()
-                .any(|x| !x.all_lanes_finite())
-                || spot.val() <= 0.0
-                || strike.val() <= 0.0
-                || expiry.val() < 0.0
-            {
-                return Err(ModelsError::InvalidInput(
-                    "invalid option inputs in BatesDoubleExpModel::try_price_fourier",
-                ));
-            }
-            if expiry.val() == 0.0 {
-                return Ok(if is_call {
-                    (spot - strike).max_val(T::zero())
-                } else {
-                    (strike - spot).max_val(T::zero())
-                });
-            }
-            let int_lam = self.lambda * expiry;
-            let (jump_var, _) = self.kou_cumulants(int_lam);
-            let df_r = (-rate * expiry).exp();
-            let df_q = (-div * expiry).exp();
-            Ok(price_heston_jump_lewis(
+            BatesMethod::Fourier(quadrature_order).price(
                 &self.heston,
-                |z| self.kou_unit_intensity_ln_cf(z) * int_lam,
-                jump_var,
                 spot,
                 strike,
-                df_r,
-                df_q,
+                rate,
+                div,
                 expiry,
-                quadrature_order,
                 is_call,
-            ))
+                || self.jumps(self.lambda * expiry),
+            )
         })
     }
 
@@ -1217,6 +1114,8 @@ impl<T: Real> BatesDoubleExpModel<T> {
             .expect("valid BatesDoubleExpModel Fourier inputs")
     }
 
+    /// The term count sets the initial frequency resolution. A wider Kou
+    /// fourth-cumulant window increases it proportionally up to 65,536.
     #[allow(clippy::too_many_arguments)]
     pub fn try_price_cos(
         &self,
@@ -1230,41 +1129,16 @@ impl<T: Real> BatesDoubleExpModel<T> {
     ) -> Result<T, ModelsError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             self.validate()?;
-            if [spot, strike, rate, div, expiry]
-                .iter()
-                .any(|x| !x.all_lanes_finite())
-                || spot.val() <= 0.0
-                || strike.val() <= 0.0
-                || expiry.val() < 0.0
-            {
-                return Err(ModelsError::InvalidInput(
-                    "invalid option inputs in BatesDoubleExpModel::try_price_cos",
-                ));
-            }
-            if expiry.val() == 0.0 {
-                return Ok(if is_call {
-                    (spot - strike).max_val(T::zero())
-                } else {
-                    (strike - spot).max_val(T::zero())
-                });
-            }
-            let (jump_var, jump_drift) = self.kou_cumulants(self.lambda * expiry);
-            Ok(engine.price_single_impl_extra(
-                |u| self.char_func_unit_spot(u, rate, div, expiry),
-                self.heston.v0,
-                self.heston.theta,
-                self.heston.sigma_v,
-                self.heston.kappa,
-                self.heston.rho,
+            BatesMethod::Cos(engine).price(
+                &self.heston,
                 spot,
+                strike,
                 rate,
                 div,
                 expiry,
-                strike,
                 is_call,
-                jump_var,
-                jump_drift,
-            ))
+                || self.jumps(self.lambda * expiry),
+            )
         })
     }
 
@@ -1295,18 +1169,25 @@ impl<T: Real> BatesDoubleExpModel<T> {
         is_call: bool,
     ) -> Result<T, ModelsError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            let t = day_counter.year_fraction(reference_date, expiry_date, None, None);
-            if t < 0.0 {
+            if expiry_date < reference_date {
                 return Err(ModelsError::InvalidInput(
                     "expiry_date precedes reference_date",
                 ));
             }
+            let t = curve_time(&day_counter, reference_date, expiry_date);
+            if !t.is_finite() || t < 0. {
+                return Err(ModelsError::InvalidInput("invalid Bates expiry time"));
+            }
             if t == 0.0 {
-                return Ok(if is_call {
-                    (spot - strike).max_val(T::zero())
-                } else {
-                    (strike - spot).max_val(T::zero())
-                });
+                return self.try_price_fourier(
+                    spot,
+                    strike,
+                    T::zero(),
+                    T::zero(),
+                    T::zero(),
+                    128,
+                    is_call,
+                );
             }
             let r = r_curve.zero_rate(t);
             let q = q_curve.zero_rate(t);
@@ -1384,20 +1265,34 @@ impl<T: Real> BatesDetJumpModel<T> {
         self.intensity.validate()
     }
 
-    #[inline]
-    fn merton_unit_intensity_ln_cf(&self, z: Complex<T>) -> Complex<T> {
-        let i = Complex::i();
-        let g = i * z;
-        let half_sig2 = self.sigma_j * self.sigma_j * T::from_f64(0.5);
-        let jump = (g * self.mu_j + g * g * half_sig2).exp();
-        let comp = (self.mu_j + half_sig2).exp() - T::one();
-        jump - Complex::one() - g * comp
+    fn jumps(&self, expiry: T) -> Option<BatesJumps<T, impl Fn(Complex<T>) -> Complex<T> + '_>> {
+        use crate::cos::passive_zero;
+        let intensity = self.intensity.integrated_intensity(expiry);
+        if passive_zero(intensity) || (passive_zero(self.mu_j) && passive_zero(self.sigma_j)) {
+            return None;
+        }
+        let [drift, var, _, fourth] =
+            crate::heston::merton_jump_cumulants(self.mu_j, self.sigma_j, intensity);
+        Some(BatesJumps {
+            variance: var,
+            drift,
+            fourth,
+            normal: Some(BatesParams {
+                heston: self.heston,
+                lambda: intensity / expiry,
+                mu_j: self.mu_j,
+                sigma_j: self.sigma_j,
+            }),
+            log_cf: move |z| {
+                crate::heston::merton_jump_ln_cf(self.mu_j, self.sigma_j, intensity, z)
+            },
+        })
     }
 
     pub fn char_func_unit_spot(&self, u: Complex<T>, rate: T, div: T, tau: T) -> Complex<T> {
         let int_lam = self.intensity.integrated_intensity(tau);
         self.heston.char_func_unit_spot(u, rate, div, tau)
-            * (self.merton_unit_intensity_ln_cf(u) * int_lam).exp()
+            * crate::heston::merton_jump_ln_cf(self.mu_j, self.sigma_j, int_lam, u).exp()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1413,40 +1308,16 @@ impl<T: Real> BatesDetJumpModel<T> {
     ) -> Result<T, ModelsError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             self.validate()?;
-            if [spot, strike, rate, div, expiry]
-                .iter()
-                .any(|x| !x.all_lanes_finite())
-                || spot.val() <= 0.0
-                || strike.val() <= 0.0
-                || expiry.val() < 0.0
-            {
-                return Err(ModelsError::InvalidInput(
-                    "invalid option inputs in BatesDetJumpModel::try_price_fourier",
-                ));
-            }
-            if expiry.val() == 0.0 {
-                return Ok(if is_call {
-                    (spot - strike).max_val(T::zero())
-                } else {
-                    (strike - spot).max_val(T::zero())
-                });
-            }
-            let int_lam = self.intensity.integrated_intensity(expiry);
-            let jump_var = int_lam * (self.mu_j * self.mu_j + self.sigma_j * self.sigma_j);
-            let df_r = (-rate * expiry).exp();
-            let df_q = (-div * expiry).exp();
-            Ok(price_heston_jump_lewis(
+            BatesMethod::Fourier(quadrature_order).price(
                 &self.heston,
-                |z| self.merton_unit_intensity_ln_cf(z) * int_lam,
-                jump_var,
                 spot,
                 strike,
-                df_r,
-                df_q,
+                rate,
+                div,
                 expiry,
-                quadrature_order,
                 is_call,
-            ))
+                || self.jumps(expiry),
+            )
         })
     }
 
@@ -1478,45 +1349,16 @@ impl<T: Real> BatesDetJumpModel<T> {
     ) -> Result<T, ModelsError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             self.validate()?;
-            if [spot, strike, rate, div, expiry]
-                .iter()
-                .any(|x| !x.all_lanes_finite())
-                || spot.val() <= 0.0
-                || strike.val() <= 0.0
-                || expiry.val() < 0.0
-            {
-                return Err(ModelsError::InvalidInput(
-                    "invalid option inputs in BatesDetJumpModel::try_price_cos",
-                ));
-            }
-            if expiry.val() == 0.0 {
-                return Ok(if is_call {
-                    (spot - strike).max_val(T::zero())
-                } else {
-                    (strike - spot).max_val(T::zero())
-                });
-            }
-            let int_lam = self.intensity.integrated_intensity(expiry);
-            let jump_var = int_lam * (self.mu_j * self.mu_j + self.sigma_j * self.sigma_j);
-            let jump_drift = int_lam
-                * (self.mu_j + T::one()
-                    - (self.mu_j + self.sigma_j * self.sigma_j * T::from_f64(0.5)).exp());
-            Ok(engine.price_single_impl_extra(
-                |u| self.char_func_unit_spot(u, rate, div, expiry),
-                self.heston.v0,
-                self.heston.theta,
-                self.heston.sigma_v,
-                self.heston.kappa,
-                self.heston.rho,
+            BatesMethod::Cos(engine).price(
+                &self.heston,
                 spot,
+                strike,
                 rate,
                 div,
                 expiry,
-                strike,
                 is_call,
-                jump_var,
-                jump_drift,
-            ))
+                || self.jumps(expiry),
+            )
         })
     }
 
@@ -1569,7 +1411,7 @@ impl<T: Real> BatesDoubleExpDetJumpModel<T> {
     pub fn char_func_unit_spot(&self, u: Complex<T>, rate: T, div: T, tau: T) -> Complex<T> {
         let int_lam = self.intensity.integrated_intensity(tau);
         self.base.heston.char_func_unit_spot(u, rate, div, tau)
-            * (self.base.kou_unit_intensity_ln_cf(u) * int_lam).exp()
+            * self.base.kou_jump_ln_cf(u, int_lam).exp()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1586,40 +1428,16 @@ impl<T: Real> BatesDoubleExpDetJumpModel<T> {
         ql_ad::TapeScope::rollback_on_err(|| {
             self.base.validate()?;
             self.intensity.validate()?;
-            if [spot, strike, rate, div, expiry]
-                .iter()
-                .any(|x| !x.all_lanes_finite())
-                || spot.val() <= 0.0
-                || strike.val() <= 0.0
-                || expiry.val() < 0.0
-            {
-                return Err(ModelsError::InvalidInput(
-                    "invalid option inputs in BatesDoubleExpDetJumpModel::try_price_fourier",
-                ));
-            }
-            if expiry.val() == 0.0 {
-                return Ok(if is_call {
-                    (spot - strike).max_val(T::zero())
-                } else {
-                    (strike - spot).max_val(T::zero())
-                });
-            }
-            let int_lam = self.intensity.integrated_intensity(expiry);
-            let (jump_var, _) = self.base.kou_cumulants(int_lam);
-            let df_r = (-rate * expiry).exp();
-            let df_q = (-div * expiry).exp();
-            Ok(price_heston_jump_lewis(
+            BatesMethod::Fourier(quadrature_order).price(
                 &self.base.heston,
-                |z| self.base.kou_unit_intensity_ln_cf(z) * int_lam,
-                jump_var,
                 spot,
                 strike,
-                df_r,
-                df_q,
+                rate,
+                div,
                 expiry,
-                quadrature_order,
                 is_call,
-            ))
+                || self.base.jumps(self.intensity.integrated_intensity(expiry)),
+            )
         })
     }
 
@@ -1637,42 +1455,16 @@ impl<T: Real> BatesDoubleExpDetJumpModel<T> {
         ql_ad::TapeScope::rollback_on_err(|| {
             self.base.validate()?;
             self.intensity.validate()?;
-            if [spot, strike, rate, div, expiry]
-                .iter()
-                .any(|x| !x.all_lanes_finite())
-                || spot.val() <= 0.0
-                || strike.val() <= 0.0
-                || expiry.val() < 0.0
-            {
-                return Err(ModelsError::InvalidInput(
-                    "invalid option inputs in BatesDoubleExpDetJumpModel::try_price_cos",
-                ));
-            }
-            if expiry.val() == 0.0 {
-                return Ok(if is_call {
-                    (spot - strike).max_val(T::zero())
-                } else {
-                    (strike - spot).max_val(T::zero())
-                });
-            }
-            let int_lam = self.intensity.integrated_intensity(expiry);
-            let (jump_var, jump_drift) = self.base.kou_cumulants(int_lam);
-            Ok(engine.price_single_impl_extra(
-                |u| self.char_func_unit_spot(u, rate, div, expiry),
-                self.base.heston.v0,
-                self.base.heston.theta,
-                self.base.heston.sigma_v,
-                self.base.heston.kappa,
-                self.base.heston.rho,
+            BatesMethod::Cos(engine).price(
+                &self.base.heston,
                 spot,
+                strike,
                 rate,
                 div,
                 expiry,
-                strike,
                 is_call,
-                jump_var,
-                jump_drift,
-            ))
+                || self.base.jumps(self.intensity.integrated_intensity(expiry)),
+            )
         })
     }
 }

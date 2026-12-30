@@ -1,8 +1,21 @@
 //! Exchangeable-bond share pledge maintenance and liquidation, CB-vs-EB capital structure arbitrage, and controlling-shareholder equity pledge analytics.
 
-use super::super::common::all_finite;
+use super::super::common::{all_finite, barrier_probabilities};
 use super::super::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use ql_ad::ScaledJetCoeff;
+use ql_math::scaled_math::mul_ratio;
 use serde::{Deserialize, Serialize};
+
+// A nearest-rounded release can consume the entire reserve when pledged
+// inventory dwarfs the remaining delivery or collateral requirement.
+fn releasable_shares(pledged: f64, reserve: f64) -> f64 {
+    let release = (pledged - reserve.max(0.)).max(0.);
+    if release > 0. && pledged - release < reserve {
+        release.next_down()
+    } else {
+        release
+    }
+}
 
 /// Exchangeable-bond share-pledge status buckets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,8 +63,9 @@ pub struct ExchangeablePledgeReport {
     pub first_passage_maintenance_breach_probability: f64,
 }
 
-/// Evaluate SSE/SZSE exchangeable-bond pledge coverage and maintenance
-/// margin top-up requirements.
+/// Compute monetary coverage including interest. Reserve enough shares
+/// to deliver principal on full exchange as well as satisfy the initial
+/// coverage ratio. Cash cures maintenance but cannot deliver stock.
 pub fn evaluate_exchangeable_bond_pledge_coverage(
     spec: &ExchangeablePledgeSpec,
 ) -> Result<ExchangeablePledgeReport, crate::errors::CcbError> {
@@ -96,15 +110,21 @@ pub fn evaluate_exchangeable_bond_pledge_coverage(
     let collateral_market_value = spec.pledged_shares * spec.spot_price + spec.escrow_cash;
     let current_coverage_ratio = collateral_market_value / secured_liability_amount;
     let required_exchange_shares = spec.outstanding_principal / spec.conversion_price;
-    let share_exchange_coverage_ratio = spec.pledged_shares / required_exchange_shares;
-    let warning_trigger_spot = ((spec.warning_coverage_ratio * secured_liability_amount
-        - spec.escrow_cash)
-        / spec.pledged_shares)
-        .max(0.0);
-    let maintenance_trigger_spot = ((spec.maintenance_coverage_ratio * secured_liability_amount
-        - spec.escrow_cash)
-        / spec.pledged_shares)
-        .max(0.0);
+    let share_exchange_coverage_ratio = mul_ratio(
+        spec.pledged_shares,
+        spec.conversion_price,
+        spec.outstanding_principal,
+    );
+    let wide = ScaledJetCoeff::from_f64;
+    let secured_value =
+        |ratio: f64| wide(secured_liability_amount) * ratio - wide(spec.escrow_cash);
+    let trigger = |ratio| {
+        (secured_value(ratio) / spec.pledged_shares)
+            .to_f64()
+            .max(0.)
+    };
+    let warning_trigger_spot = trigger(spec.warning_coverage_ratio);
+    let maintenance_trigger_spot = trigger(spec.maintenance_coverage_ratio);
     let status = if current_coverage_ratio >= spec.initial_coverage_ratio {
         ExchangeablePledgeStatus::ComfortableAboveInitial
     } else if current_coverage_ratio >= spec.warning_coverage_ratio {
@@ -114,62 +134,28 @@ pub fn evaluate_exchangeable_bond_pledge_coverage(
     } else {
         ExchangeablePledgeStatus::MaintenanceBreachTopUpRequired
     };
-    let required_top_up_cash = if current_coverage_ratio < spec.maintenance_coverage_ratio {
-        (spec.top_up_target_ratio * secured_liability_amount - collateral_market_value).max(0.0)
+    let top_up = if current_coverage_ratio < spec.maintenance_coverage_ratio {
+        wide(secured_liability_amount) * spec.top_up_target_ratio - wide(collateral_market_value)
     } else {
-        0.0
+        ScaledJetCoeff::ZERO
     };
-    let required_top_up_shares = required_top_up_cash / spec.spot_price;
-    let releasable_excess_shares = ((collateral_market_value
-        - spec.initial_coverage_ratio * secured_liability_amount)
-        / spec.spot_price)
-        .max(0.0)
-        .min((spec.pledged_shares - required_exchange_shares).max(0.0));
+    let required_top_up_cash = top_up.to_f64().max(0.);
+    let required_top_up_shares = (top_up / spec.spot_price).to_f64().max(0.);
+    let maintenance_shares =
+        (secured_value(spec.initial_coverage_ratio) / spec.spot_price).to_f64();
+    let releasable_excess_shares = releasable_shares(
+        spec.pledged_shares,
+        required_exchange_shares.max(maintenance_shares),
+    );
 
     let (terminal_probability, first_passage_probability) = if maintenance_trigger_spot <= 0.0 {
         (0.0, 0.0)
-    } else if spec.equity_volatility == 0.0 {
-        let terminal_spot = spec.spot_price
-            * ((spec.risk_free_rate - spec.dividend_yield) * spec.horizon_years).exp();
-        let terminal = if terminal_spot <= maintenance_trigger_spot {
-            1.0
-        } else {
-            0.0
-        };
-        let first = if spec.spot_price <= maintenance_trigger_spot || terminal > 0.0 {
-            1.0
-        } else {
-            0.0
-        };
-        (terminal, first)
     } else {
         let sigma = spec.equity_volatility;
-        let sigma_sqrt_t = sigma * spec.horizon_years.sqrt();
         let mu = spec.risk_free_rate - spec.dividend_yield - 0.5 * sigma * sigma;
-        let spot_ratio = maintenance_trigger_spot / spec.spot_price;
-        let b = if spot_ratio.is_finite() && spot_ratio > 0.0 {
-            spot_ratio.ln()
-        } else {
-            maintenance_trigger_spot.ln() - spec.spot_price.ln()
-        };
-        let terminal_z = (b - mu * spec.horizon_years) / sigma_sqrt_t;
-        let reflected_z = (b + mu * spec.horizon_years) / sigma_sqrt_t;
-        let terminal = ql_math::norm_cdf(terminal_z).clamp(0.0, 1.0);
-        let reflection_term = {
-            let n = ql_math::norm_cdf(reflected_z);
-            if n == 0.0 {
-                0.0
-            } else {
-                (2.0 * mu * b / (sigma * sigma) + n.ln()).exp()
-            }
-        };
-        let first = (terminal + reflection_term).clamp(0.0, 1.0);
-        let first = if spec.spot_price <= maintenance_trigger_spot {
-            1.0
-        } else {
-            first
-        };
-        (terminal, first)
+        let distance = ql_math::scaled_math::log_ratio(spec.spot_price, maintenance_trigger_spot);
+        let (terminal, hit, _) = barrier_probabilities(distance, mu, sigma, spec.horizon_years)?;
+        (terminal, hit)
     };
     let outputs = [
         collateral_market_value,
@@ -258,6 +244,7 @@ pub struct CbShareholderPledgeResetRescueReport {
     pub distance_to_liquidation_ratio: f64,
     pub is_below_warning_line: bool,
     pub is_below_liquidation_line: bool,
+    /// Cash used to repay debt until the warning coverage ratio is restored.
     pub required_cash_margin_cure_to_warning_million_cny: f64,
     pub issuer_cb_cash_shortfall_ratio: f64,
     pub pledge_distress_intensity: f64,
@@ -298,21 +285,22 @@ pub fn evaluate_cb_shareholder_pledge_margin_and_reset_rescue(
         spec.spot_stock_price * spec.pledged_shares_million;
     let current_maintenance_coverage_ratio =
         pledged_collateral_market_value_million_cny / spec.pledge_loan_principal_million_cny;
-    let warning_line_stock_price = (spec.pledge_loan_principal_million_cny
-        * spec.warning_line_maintenance_ratio)
-        / spec.pledged_shares_million;
-    let liquidation_line_stock_price = (spec.pledge_loan_principal_million_cny
-        * spec.liquidation_line_maintenance_ratio)
-        / spec.pledged_shares_million;
+    let trigger = |ratio| {
+        mul_ratio(
+            spec.pledge_loan_principal_million_cny,
+            ratio,
+            spec.pledged_shares_million,
+        )
+    };
+    let warning_line_stock_price = trigger(spec.warning_line_maintenance_ratio);
+    let liquidation_line_stock_price = trigger(spec.liquidation_line_maintenance_ratio);
     let distance_to_liquidation_ratio =
         (spec.spot_stock_price - liquidation_line_stock_price) / spec.spot_stock_price;
     let is_below_warning_line = spec.spot_stock_price < warning_line_stock_price;
     let is_below_liquidation_line = spec.spot_stock_price < liquidation_line_stock_price;
-    let required_cash_margin_cure_to_warning_million_cny = ((spec.warning_line_maintenance_ratio
-        * spec.pledge_loan_principal_million_cny
-        - pledged_collateral_market_value_million_cny)
-        / spec.warning_line_maintenance_ratio)
-        .max(0.0);
+    let required_cash_margin_cure_to_warning_million_cny = (spec.pledge_loan_principal_million_cny
+        - pledged_collateral_market_value_million_cny / spec.warning_line_maintenance_ratio)
+        .max(0.);
     let issuer_cb_cash_shortfall_ratio = ((spec.cb_outstanding_principal_million_cny
         - spec.issuer_unrestricted_cash_million_cny)
         .max(0.0)
@@ -784,8 +772,9 @@ pub struct CbExchangeableBondCollateralMaintenanceReport {
     pub releasable_excess_shares_million: f64,
 }
 
-/// Evaluate warning-line replenishment and above-threshold excess collateral
-/// release for a two-tier exchangeable-bond collateral arrangement.
+/// Evaluate replenishment and the release ceiling under the monetary
+/// covenant alone. For a full exchange reserve, evaluate
+/// [`evaluate_exchangeable_bond_pledge_coverage`] with the exchange price.
 pub fn evaluate_cb_exchangeable_bond_collateral_maintenance_and_release(
     spec: &CbExchangeableBondCollateralMaintenanceSpec,
 ) -> Result<CbExchangeableBondCollateralMaintenanceReport, crate::errors::CcbError> {
@@ -839,12 +828,10 @@ pub fn evaluate_cb_exchangeable_bond_collateral_maintenance_and_release(
     };
     let required_top_up_shares_million =
         required_top_up_collateral_million_yuan / spec.current_underlying_stock_price_yuan;
-    let releasable_excess_value_million_yuan = (total_collateral_market_value_million_yuan
-        - spec.excess_release_threshold_ratio * total_secured_obligation_million_yuan)
-        .max(0.0);
-    let releasable_excess_shares_million = (releasable_excess_value_million_yuan
-        / spec.current_underlying_stock_price_yuan)
-        .min(spec.pledged_shares_million);
+    let reserve = (spec.excess_release_threshold_ratio * total_secured_obligation_million_yuan
+        - spec.additional_cash_collateral_million_yuan)
+        / spec.current_underlying_stock_price_yuan;
+    let releasable_excess_shares_million = releasable_shares(spec.pledged_shares_million, reserve);
     let report = CbExchangeableBondCollateralMaintenanceReport {
         total_secured_obligation_million_yuan,
         total_collateral_market_value_million_yuan,
@@ -991,14 +978,16 @@ pub fn evaluate_cb_controlling_shareholder_pledge_and_reset_game(
         controller_shares / (spec.total_common_shares_million + pre_reset_new_shares);
     let post_reset_full_conversion_controller_stake =
         controller_shares / (spec.total_common_shares_million + post_reset_new_shares);
-    let additional_controller_dilution_from_reset =
-        pre_reset_full_conversion_controller_stake - post_reset_full_conversion_controller_stake;
-    let minimum_conversion_price_preserving_control_yuan = (spec.outstanding_cb_par_million_yuan
-        * spec.minimum_control_retention_ownership_floor)
-        / (spec.total_common_shares_million
-            * (spec.controller_ownership_fraction
-                - spec.minimum_control_retention_ownership_floor)
-                .max(1e-4));
+    let extra_shares = pre_reset_new_shares
+        * (spec.current_conversion_price_yuan - spec.proposed_reset_conversion_price_yuan)
+        / spec.proposed_reset_conversion_price_yuan;
+    let additional_controller_dilution_from_reset = pre_reset_full_conversion_controller_stake
+        * extra_shares
+        / (spec.total_common_shares_million + post_reset_new_shares);
+    let floor = spec.minimum_control_retention_ownership_floor;
+    let minimum_conversion_price_preserving_control_yuan = spec.outstanding_cb_par_million_yuan
+        * floor
+        / (spec.total_common_shares_million * (spec.controller_ownership_fraction - floor));
     let report = CbControllingShareholderPledgeResetGameReport {
         controller_pledged_shares_million,
         current_pledge_collateral_coverage_ratio,
@@ -1440,8 +1429,9 @@ impl CbExchangeableBondPledgedShareMaintenanceCoverageAndTopUpTriggerSpec {
 }
 
 /// Compute the mandatory-breach top-up and capped liquidation score. The warning
-/// ratio is validated but does not independently trigger a top-up in this model;
-/// the reset target is indicative, not an assertion of contractual reset rights.
+/// ratio does not independently trigger a top-up. Use continuous share and
+/// currency amounts, with the 10× sufficiency ceiling at zero requirement.
+/// The indicated reset target depends on contractual rights.
 pub fn evaluate_cb_exchangeable_bond_pledged_share_maintenance_coverage_and_top_up_trigger(
     spec: &CbExchangeableBondPledgedShareMaintenanceCoverageAndTopUpTriggerSpec,
 ) -> Result<
@@ -1500,7 +1490,7 @@ pub fn evaluate_cb_exchangeable_bond_pledged_share_maintenance_coverage_and_top_
     let required_additional_pledged_shares_million =
         collateral_top_up_shortfall_million_yuan / spec.current_underlying_stock_price_yuan;
     let unencumbered_share_top_up_sufficiency_ratio =
-        if required_additional_pledged_shares_million > 1e-6 {
+        if required_additional_pledged_shares_million > 0. {
             (spec.shareholder_unencumbered_free_shares_million
                 / required_additional_pledged_shares_million)
                 .clamp(0.0, 10.0)
@@ -1516,7 +1506,7 @@ pub fn evaluate_cb_exchangeable_bond_pledged_share_maintenance_coverage_and_top_
     let coverage_deficit = (spec.mandatory_top_up_coverage_ratio_threshold
         - current_maintenance_coverage_ratio)
         .max(0.0);
-    let capacity_deficit_ratio = if collateral_top_up_shortfall_million_yuan > 1e-6 {
+    let capacity_deficit_ratio = if collateral_top_up_shortfall_million_yuan > 0. {
         ((collateral_top_up_shortfall_million_yuan
             - cash_plus_share_total_top_up_capacity_million_yuan)
             / collateral_top_up_shortfall_million_yuan)

@@ -4,10 +4,12 @@
 
 use crate::cam_amc_cube::{
     CamAmcBasisKind, dense_cholesky_factor, dense_cholesky_solve, eval_poly_1d,
-    generate_multi_indices,
+    standardized_feature_moments,
 };
+use crate::sa_cva::net_sensitivities;
+use crate::simm::{exact_dot, margin_cash_product};
 use crate::{SimmBucket, compute_isda_simm, compute_isda_simm_6_risk_classes};
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
 use ql_math::{
     norm_cdf,
     sample_moments::{MonteCarloMoments, SampleError},
@@ -64,92 +66,135 @@ fn ensure_real_slice_finite<T: Real>(slice: &[T], label: &str) -> Result<(), Abs
     Ok(())
 }
 
+struct HermiteAxis {
+    column: usize,
+    origin: f64,
+    scale: f64,
+}
+
+impl HermiteAxis {
+    fn value(&self, x: f64) -> f64 {
+        let shifted = x - self.origin;
+        if shifted.is_finite() {
+            shifted / self.scale
+        } else {
+            x / self.scale - self.origin / self.scale
+        }
+    }
+}
+
 struct StandardizedHermiteBasis {
+    axes: Vec<HermiteAxis>,
     means: Vec<f64>,
     stds: Vec<f64>,
     multi_indices: Vec<Vec<usize>>,
     max_degree: usize,
 }
 
+fn regression_too_large() -> AbsdeSimmXvaError {
+    AbsdeSimmXvaError::DimensionMismatch("Hermite regression size overflow".into())
+}
+
+fn regression_buffer(n: usize, k: usize) -> Result<Vec<f64>, AbsdeSimmXvaError> {
+    let len = n.checked_mul(k).ok_or_else(regression_too_large)?;
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(len)
+        .map_err(|_| regression_too_large())?;
+    buffer.resize(len, 0.);
+    Ok(buffer)
+}
+
 impl StandardizedHermiteBasis {
     fn from_states(
-        states_slice: &[f64],
-        n_paths: usize,
-        state_dim: usize,
+        states: &[f64],
+        n: usize,
+        dim: usize,
         max_degree: usize,
-    ) -> Self {
-        let inv_p = 1.0 / n_paths as f64;
-        let mut means = vec![0.0; state_dim];
-        let mut stds = vec![0.0; state_dim];
-        let mut active = vec![false; state_dim];
-        for p in 0..n_paths {
-            let row = &states_slice[p * state_dim..(p + 1) * state_dim];
-            for j in 0..state_dim {
-                means[j] += row[j];
+        ridge: f64,
+    ) -> Result<Self, AbsdeSimmXvaError> {
+        // Remove constant columns before enumerating terms. Rescale only
+        // when squaring the spread would lose information or overflow.
+        let mut axes = Vec::new();
+        for j in 0..dim {
+            let (lo, hi) = states
+                .chunks_exact(dim)
+                .fold((states[j], states[j]), |(lo, hi), row| {
+                    (lo.min(row[j]), hi.max(row[j]))
+                });
+            if lo == hi {
+                continue;
             }
-        }
-        for m in &mut means {
-            *m *= inv_p;
-        }
-        for p in 0..n_paths {
-            let row = &states_slice[p * state_dim..(p + 1) * state_dim];
-            for j in 0..state_dim {
-                let diff = row[j] - means[j];
-                stds[j] += diff * diff;
-            }
-        }
-        for j in 0..state_dim {
-            let s = (stds[j] * inv_p).sqrt();
-            if s > 1e-12 {
-                stds[j] = s;
-                active[j] = true;
+            let peak = hi.abs().max(lo.abs());
+            let spread = hi - lo;
+            let (origin, scale) = if !spread.is_finite() {
+                (0., peak)
+            } else if peak > 1e140 || spread <= 1e-10 * (n as f64).sqrt().max(peak) {
+                (lo, spread)
             } else {
-                stds[j] = 1.0;
-                active[j] = false;
-            }
+                (0., 1.)
+            };
+            axes.push(HermiteAxis {
+                column: j,
+                origin,
+                scale,
+            });
         }
-        let multi_indices = generate_multi_indices(state_dim, max_degree, &active);
-        Self {
+        let d = axes.len();
+        let (means, stds, active) = standardized_feature_moments(n, d, |p, j| {
+            axes[j].value(states[p * dim + axes[j].column])
+        });
+        // There are C(d + degree, degree) columns including the intercept.
+        let nb =
+            ql_math::total_degree_basis_size(d, max_degree).ok_or_else(regression_too_large)?;
+        if ridge == 0. && nb > n {
+            return Err(AbsdeSimmXvaError::SingularRegressionBasis(
+                "more basis functions than paths".into(),
+            ));
+        }
+        std::alloc::Layout::array::<f64>(nb.checked_mul(nb).ok_or_else(regression_too_large)?)
+            .map_err(|_| regression_too_large())?;
+        let multi_indices = ql_math::total_degree_multi_indices(&active, max_degree)
+            .ok_or_else(regression_too_large)?;
+        Ok(Self {
+            axes,
             means,
             stds,
             multi_indices,
             max_degree,
-        }
+        })
     }
 
-    fn num_basis(&self) -> usize {
-        self.multi_indices.len()
-    }
-
-    /// Evaluates row-major design matrix `phi` of shape `(n_paths, num_basis)`.
-    fn eval_design_matrix(&self, states_slice: &[f64], n_paths: usize) -> Vec<f64> {
-        let d = self.means.len();
-        let nb = self.num_basis();
-        let mut design = vec![0.0; n_paths * nb];
-        let mut herm_1d = vec![0.0; (self.max_degree + 1) * d];
-        for p in 0..n_paths {
-            let row = &states_slice[p * d..(p + 1) * d];
-            for j in 0..d {
-                let z = (row[j] - self.means[j]) / self.stds[j];
+    fn eval_design_matrix(
+        &self,
+        states: &[f64],
+        dim: usize,
+    ) -> Result<Vec<f64>, AbsdeSimmXvaError> {
+        let nb = self.multi_indices.len();
+        let mut design = regression_buffer(states.len() / dim, nb)?;
+        let stride = self.max_degree + 1;
+        let mut herm = regression_buffer(self.axes.len(), stride)?;
+        for (row, out) in states.chunks_exact(dim).zip(design.chunks_exact_mut(nb)) {
+            for (j, axis) in self.axes.iter().enumerate() {
+                let z = (axis.value(row[axis.column]) - self.means[j]) / self.stds[j];
                 eval_poly_1d(
                     z,
                     self.max_degree,
                     CamAmcBasisKind::Hermite,
-                    &mut herm_1d[j * (self.max_degree + 1)..(j + 1) * (self.max_degree + 1)],
+                    &mut herm[j * stride..(j + 1) * stride],
                 );
             }
-            let out_row = &mut design[p * nb..(p + 1) * nb];
-            for (b, idx) in self.multi_indices.iter().enumerate() {
-                let mut prod = 1.0;
-                for (j, &deg_j) in idx.iter().enumerate() {
-                    if deg_j > 0 {
-                        prod *= herm_1d[j * (self.max_degree + 1) + deg_j];
+            for (v, index) in out.iter_mut().zip(&self.multi_indices) {
+                *v = 1.;
+                for (j, &degree) in index.iter().enumerate() {
+                    if degree > 0 {
+                        *v *= herm[j * stride + degree];
                     }
                 }
-                out_row[b] = prod;
             }
         }
-        design
+        ensure_all_finite(&design, "Hermite design")?;
+        Ok(design)
     }
 }
 
@@ -168,7 +213,7 @@ fn build_gram_cholesky(
     ridge_lambda: f64,
 ) -> Result<Vec<f64>, AbsdeSimmXvaError> {
     let inv_p = 1.0 / n_paths as f64;
-    let mut gram = vec![0.0; nb * nb];
+    let mut gram = regression_buffer(nb, nb)?;
     for p in 0..n_paths {
         let phi = &design[p * nb..(p + 1) * nb];
         for i in 0..nb {
@@ -191,27 +236,81 @@ fn build_gram_cholesky(
     cholesky_factorize(&gram, nb)
 }
 
-fn project_with_cholesky(
-    design: &[f64],
-    gram_lower: &[f64],
-    targets: &[f64],
-    n_paths: usize,
+struct PrecomputedStepRegression {
+    design: Vec<f64>,
+    gram_lower: Vec<f64>,
     nb: usize,
-) -> Vec<f64> {
-    let inv_p = 1.0 / n_paths as f64;
-    let mut rhs = vec![0.0; nb];
-    for p in 0..n_paths {
-        let y = targets[p];
-        let phi = &design[p * nb..(p + 1) * nb];
-        for b in 0..nb {
-            rhs[b] += phi[b] * y;
+}
+
+impl PrecomputedStepRegression {
+    fn new(
+        basis: &StandardizedHermiteBasis,
+        states: &[f64],
+        dim: usize,
+        ridge: f64,
+    ) -> Result<Self, AbsdeSimmXvaError> {
+        let nb = basis.multi_indices.len();
+        let design = basis.eval_design_matrix(states, dim)?;
+        let gram_lower = build_gram_cholesky(&design, states.len() / dim, nb, ridge)?;
+        Ok(Self {
+            design,
+            gram_lower,
+            nb,
+        })
+    }
+
+    fn project(&self, targets: &[f64]) -> Result<Vec<f64>, AbsdeSimmXvaError> {
+        self.predict(targets, &self.design)
+    }
+
+    fn predict(&self, targets: &[f64], eval: &[f64]) -> Result<Vec<f64>, AbsdeSimmXvaError> {
+        ensure_all_finite(targets, "Hermite response")?;
+        let n_eval = eval.len() / self.nb;
+        // The intercept is unpenalized. An exactly constant target is in
+        // its span, even on a grid with varying state variables.
+        if targets.iter().all(|&y| y == targets[0]) {
+            return Ok(vec![targets[0]; n_eval]);
         }
+        if self.nb == 1 {
+            return Ok(vec![checked_path_mean(targets)?; n_eval]);
+        }
+        let peak = targets.iter().fold(0_f64, |m, y| m.max(y.abs()));
+        // Leave headroom for the entire design column, without dividing
+        // small responses by an arbitrarily large offsetting cash amount.
+        let scale = if peak > 1e140 {
+            self.design.iter().fold(1_f64, |m, x| m.max(x.abs())) * targets.len() as f64
+        } else if peak < 1e-140 {
+            peak
+        } else {
+            1.
+        };
+        let mut rhs = vec![0.; self.nb];
+        for (row, &y) in self.design.chunks_exact(self.nb).zip(targets) {
+            let y = y / scale;
+            for (b, &x) in rhs.iter_mut().zip(row) {
+                *b += x * y;
+            }
+        }
+        let inv_p = 1. / targets.len() as f64;
+        for (j, v) in rhs.iter_mut().enumerate() {
+            if v.abs() <= f64::EPSILON.sqrt() * (peak / scale) {
+                *v = exact_dot(
+                    self.design
+                        .chunks_exact(self.nb)
+                        .zip(targets)
+                        .map(|(row, &y)| (row[j], y / scale)),
+                );
+            }
+            *v *= inv_p;
+        }
+        let beta = dense_cholesky_solve(&self.gram_lower, &rhs, self.nb);
+        let mut values = eval_linear_model(eval, &beta, n_eval, self.nb);
+        for v in &mut values {
+            *v *= scale;
+        }
+        ensure_all_finite(&values, "Hermite prediction")?;
+        Ok(values)
     }
-    for r in &mut rhs {
-        *r *= inv_p;
-    }
-    let beta = dense_cholesky_solve(gram_lower, &rhs, nb);
-    eval_linear_model(design, &beta, n_paths, nb)
 }
 
 fn eval_linear_model(design: &[f64], beta: &[f64], n_paths: usize, nb: usize) -> Vec<f64> {
@@ -239,6 +338,9 @@ fn empirical_quantile(values: &[f64], q: f64) -> f64 {
     let pos = q.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
     let lo = pos.floor() as usize;
     let hi = pos.ceil() as usize;
+    if sorted[lo] == sorted[hi] {
+        return sorted[lo];
+    }
     let frac = pos - lo as f64;
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
@@ -259,7 +361,7 @@ fn irls_pinball_quantile_regression(
     let mut beta = vec![0.0; nb];
     beta[0] = empirical_quantile(losses, alpha);
 
-    let max_iters = if nb == 1 { 8 } else { 18 };
+    let max_iters = 18;
     let mut w_gram = vec![0.0; nb * nb];
     let mut rhs = vec![0.0; nb];
 
@@ -297,6 +399,7 @@ fn irls_pinball_quantile_regression(
         }
         let lower = cholesky_factorize(&w_gram, nb)?;
         let next_beta = dense_cholesky_solve(&lower, &rhs, nb);
+        ensure_all_finite(&next_beta, "quantile coefficients")?;
         let max_step = beta
             .iter()
             .zip(&next_beta)
@@ -335,7 +438,9 @@ pub fn fit_hermite_ridge_regression(
             "regression requires at least 2 training paths".into(),
         ));
     }
-    if states_train.len() != n_train * state_dim || !states_eval.len().is_multiple_of(state_dim) {
+    if n_train.checked_mul(state_dim) != Some(states_train.len())
+        || !states_eval.len().is_multiple_of(state_dim)
+    {
         return Err(AbsdeSimmXvaError::DimensionMismatch(
             "state slice length must be a multiple of state_dim matching target count".into(),
         ));
@@ -350,34 +455,23 @@ pub fn fit_hermite_ridge_regression(
     ensure_all_finite(targets_train, "targets_train")?;
     ensure_all_finite(states_eval, "states_eval")?;
 
-    let basis =
-        StandardizedHermiteBasis::from_states(states_train, n_train, state_dim, polynomial_degree);
-    let nb = basis.num_basis();
-    let design_train = basis.eval_design_matrix(states_train, n_train);
-    let lower = build_gram_cholesky(&design_train, n_train, nb, ridge_lambda)?;
-
-    let inv_p = 1.0 / n_train as f64;
-    let mut rhs = vec![0.0; nb];
-    for p in 0..n_train {
-        let y = targets_train[p];
-        let phi = &design_train[p * nb..(p + 1) * nb];
-        for b in 0..nb {
-            rhs[b] += phi[b] * y;
-        }
-    }
-    for r in &mut rhs {
-        *r *= inv_p;
-    }
-    let beta = dense_cholesky_solve(&lower, &rhs, nb);
-    let design_eval = basis.eval_design_matrix(states_eval, n_eval);
-    Ok(eval_linear_model(&design_eval, &beta, n_eval, nb))
+    let basis = StandardizedHermiteBasis::from_states(
+        states_train,
+        n_train,
+        state_dim,
+        polynomial_degree,
+        ridge_lambda,
+    )?;
+    let fit = PrecomputedStepRegression::new(&basis, states_train, state_dim, ridge_lambda)?;
+    let eval = basis.eval_design_matrix(states_eval, state_dim)?;
+    fit.predict(targets_train, &eval)
 }
 
 // ---------------------------------------------------------------------------
-// Section 1: Abbas-Turki, Crépey & Saadeddine (arXiv:2401.13314) ABSDE XVA Solver
+// Section 1: Abbas-Turki, Crépey, Li and Saadeddine (arXiv:2401.13314) ABSDE XVA Solver
 // ---------------------------------------------------------------------------
 
-/// Specification for coupled `CA + KVA` pricing under the Abbas-Turki, Crépey & Saadeddine
+/// Specification for coupled `CA + KVA` pricing under the Abbas-Turki, Crépey, Li and Saadeddine
 /// (`arXiv:2401.13314`) explicit backward Anticipated BSDE (`ABSDE`) framework.
 ///
 /// Array layout convention for `(N + 1)` time grid points (`times.len() == N + 1`) and
@@ -394,6 +488,9 @@ pub struct AnticipatedBsdeXvaSpec {
     pub states: Vec<f64>,
     pub clean_mtm: Vec<f64>,
     pub collateral: Vec<f64>,
+    /// Nonnegative amount used for IM funding and as protection against
+    /// simulated default jumps in economic capital. The CVA/DVA drivers
+    /// use clean MTM less the separately supplied collateral balance.
     pub initial_margin: Vec<f64>,
     pub short_rates: Vec<f64>,
     pub bank_hazard_rates: Vec<f64>,
@@ -543,12 +640,6 @@ fn validate_absde_spec(spec: &AnticipatedBsdeXvaSpec) -> Result<(), AbsdeSimmXva
     Ok(())
 }
 
-struct PrecomputedStepRegression {
-    design: Vec<f64>,
-    gram_lower: Vec<f64>,
-    nb: usize,
-}
-
 fn precompute_step_regressions(
     spec: &AnticipatedBsdeXvaSpec,
 ) -> Result<Vec<PrecomputedStepRegression>, AbsdeSimmXvaError> {
@@ -558,16 +649,19 @@ fn precompute_step_regressions(
     let mut steps = Vec::with_capacity(n_steps);
     for k in 0..n_steps {
         let state_slice = &spec.states[k * p * d..(k + 1) * p * d];
-        let basis =
-            StandardizedHermiteBasis::from_states(state_slice, p, d, spec.polynomial_degree);
-        let nb = basis.num_basis();
-        let design = basis.eval_design_matrix(state_slice, p);
-        let gram_lower = build_gram_cholesky(&design, p, nb, spec.ridge_lambda)?;
-        steps.push(PrecomputedStepRegression {
-            design,
-            gram_lower,
-            nb,
-        });
+        let basis = StandardizedHermiteBasis::from_states(
+            state_slice,
+            p,
+            d,
+            spec.polynomial_degree,
+            spec.ridge_lambda,
+        )?;
+        steps.push(PrecomputedStepRegression::new(
+            &basis,
+            state_slice,
+            d,
+            spec.ridge_lambda,
+        )?);
     }
     Ok(steps)
 }
@@ -584,7 +678,7 @@ fn compute_lookahead_economic_capital(
 ) -> Result<Vec<f64>, AbsdeSimmXvaError> {
     let n_steps = spec.times.len() - 1;
     let p_count = spec.n_paths;
-    let k_hor = (k + spec.lookahead_steps_1y).min(n_steps);
+    let k_hor = k.saturating_add(spec.lookahead_steps_1y).min(n_steps);
 
     let mut raw_clean = vec![0.0; p_count];
     let mut raw_xva = vec![0.0; p_count];
@@ -612,7 +706,8 @@ fn compute_lookahead_economic_capital(
                 (spec.clean_mtm[idx] - spec.collateral[idx] - spec.initial_margin[idx]).max(0.0);
             let lam_dt = lc_j * dt_j;
             cum_lambda_c += lam_dt;
-            weighted_lgd_exp += risky_disc * lam_dt * spec.cpty_lgd * unmargined;
+            weighted_lgd_exp +=
+                margin_cash_product([risky_disc, lam_dt, spec.cpty_lgd, unmargined]);
 
             rf_disc *= (-r_j * dt_j).exp();
             risky_disc *= (-(r_j + lc_j + lb_j) * dt_j).exp();
@@ -629,40 +724,58 @@ fn compute_lookahead_economic_capital(
             + spec.bank_hazard_rates[idx_k])
             * dt_k)
             .exp();
-        raw_xva[p] =
-            risky_disc * ca_grid[idx_hor] + future_ca_cf + d_k * kva_grid[(k + 1) * p_count + p];
+        raw_xva[p] = net_sensitivities(
+            [
+                risky_disc * ca_grid[idx_hor],
+                future_ca_cf,
+                d_k * kva_grid[(k + 1) * p_count + p],
+            ]
+            .into_iter(),
+        );
 
-        if cum_lambda_c > 1e-14 {
+        if cum_lambda_c > 0. {
             let p_def = -(-cum_lambda_c).exp_m1();
-            let avg_lgd_loss = weighted_lgd_exp / cum_lambda_c;
             let u = norm_cdf(rng.normal4(p as u64, k as u32)[0]);
-            let indicator = if u < p_def { 1.0 } else { 0.0 };
-            jump_loss[p] = avg_lgd_loss * (indicator - p_def);
+            jump_loss[p] = if u < p_def {
+                (weighted_lgd_exp / cum_lambda_c) * (-cum_lambda_c).exp()
+            } else {
+                -weighted_lgd_exp * (p_def / cum_lambda_c)
+            };
         }
     }
 
-    let mean_clean = if spec.unhedged_clean_fraction > 0.0 {
-        project_with_cholesky(
-            &step_reg.design,
-            &step_reg.gram_lower,
-            &raw_clean,
-            p_count,
-            step_reg.nb,
-        )
-    } else {
-        vec![0.0; p_count]
-    };
-    let mean_xva = project_with_cholesky(
-        &step_reg.design,
-        &step_reg.gram_lower,
-        &raw_xva,
-        p_count,
-        step_reg.nb,
-    );
-
+    let mean_clean = step_reg.project(&raw_clean)?;
+    let mean_xva = step_reg.project(&raw_xva)?;
     let mut losses = vec![0.0; p_count];
     for p in 0..p_count {
-        losses[p] = (raw_clean[p] - mean_clean[p]) + (raw_xva[p] - mean_xva[p]) + jump_loss[p];
+        losses[p] = net_sensitivities(
+            [
+                (raw_clean[p] - mean_clean[p]),
+                (raw_xva[p] - mean_xva[p]),
+                jump_loss[p],
+            ]
+            .into_iter(),
+        );
+    }
+    ensure_all_finite(&losses, "anticipated losses")?;
+    if losses.iter().all(|&x| x == losses[0]) {
+        return Ok(vec![losses[0].max(0.); p_count]);
+    }
+    if step_reg.nb == 1 {
+        // At a constant state the empirical tail is observable directly.
+        // Include only the required mass at the quantile atom.
+        losses.sort_by(f64::total_cmp);
+        let weights = crate::empirical_es_weights(p_count, spec.kva_confidence_alpha)
+            .map_err(|e| AbsdeSimmXvaError::InvalidInput(e.to_string()))?;
+        let terms: Vec<_> = weights
+            .into_iter()
+            .zip(losses)
+            .filter(|(w, _)| *w != 0.)
+            .map(|(w, x)| (ql_ad::ScaledJetCoeff::from_f64(w), [x]))
+            .collect();
+        let es = ql_ad::sum_products(&terms);
+        ensure_all_finite(&[es], "unconditional expected shortfall")?;
+        return Ok(vec![es.max(0.); p_count]);
     }
 
     let q_hat = irls_pinball_quantile_regression(
@@ -675,18 +788,13 @@ fn compute_lookahead_economic_capital(
         spec.ridge_lambda,
     )?;
 
+    ensure_all_finite(&q_hat, "conditional quantile")?;
     let tail_scale = 1.0 / (1.0 - spec.kva_confidence_alpha);
     let mut excess = vec![0.0; p_count];
     for p in 0..p_count {
         excess[p] = q_hat[p] + tail_scale * (losses[p] - q_hat[p]).max(0.0);
     }
-    let es_hat = project_with_cholesky(
-        &step_reg.design,
-        &step_reg.gram_lower,
-        &excess,
-        p_count,
-        step_reg.nb,
-    );
+    let es_hat = step_reg.project(&excess)?;
     Ok(es_hat.into_iter().map(|v| v.max(0.0)).collect())
 }
 
@@ -701,49 +809,73 @@ struct BsdeSweepState {
     mva_slice0: Vec<f64>,
 }
 
+fn checked_path_mean(values: &[f64]) -> Result<f64, AbsdeSimmXvaError> {
+    let sum = net_sensitivities(values.iter().copied());
+    if sum.is_finite() {
+        return Ok(sum * (1. / values.len() as f64));
+    }
+    let invalid = |e: SampleError| AbsdeSimmXvaError::NonFiniteExposure(e.to_string());
+    let mut moments = MonteCarloMoments::default();
+    for &v in values {
+        moments.push(v).map_err(invalid)?;
+    }
+    moments.sample_mean().map_err(invalid)
+}
+
 fn build_absde_report(
-    nt: usize,
     p_count: usize,
     state: &BsdeSweepState,
     ec_grid: &[f64],
     backward_sweeps: usize,
     picard_max_diff_history: Vec<f64>,
-) -> AnticipatedBsdeXvaReport {
-    let inv_p = 1.0 / p_count as f64;
-    let mean_slice = |grid: &[f64], k: usize| -> f64 {
-        grid[k * p_count..(k + 1) * p_count].iter().sum::<f64>() * inv_p
+) -> Result<AnticipatedBsdeXvaReport, AbsdeSimmXvaError> {
+    let profile = |grid: &[f64]| {
+        grid.chunks_exact(p_count)
+            .map(checked_path_mean)
+            .collect::<Result<Vec<_>, _>>()
     };
-    let mean_ca_profile: Vec<f64> = (0..nt).map(|k| mean_slice(&state.ca_grid, k)).collect();
-    let mean_kva_profile: Vec<f64> = (0..nt).map(|k| mean_slice(&state.kva_grid, k)).collect();
-    let mean_ec_profile: Vec<f64> = (0..nt).map(|k| mean_slice(ec_grid, k)).collect();
-
+    let mean_ca_profile = profile(&state.ca_grid)?;
+    let mean_kva_profile = profile(&state.kva_grid)?;
+    let mean_ec_profile = profile(ec_grid)?;
     let ca_t0 = mean_ca_profile[0];
     let kva_t0 = mean_kva_profile[0];
-    let ec_t0 = mean_ec_profile[0];
-    let cva_t0 = state.cva_slice0.iter().sum::<f64>() * inv_p;
-    let dva_t0 = state.dva_slice0.iter().sum::<f64>() * inv_p;
-    let fca_t0 = state.fca_slice0.iter().sum::<f64>() * inv_p;
-    let fba_t0 = state.fba_slice0.iter().sum::<f64>() * inv_p;
-    let mva_t0 = state.mva_slice0.iter().sum::<f64>() * inv_p;
-    let fva_t0 = fca_t0 - fba_t0;
-
-    AnticipatedBsdeXvaReport {
+    let total_xva_t0 = ca_t0 + kva_t0;
+    let cva_t0 = checked_path_mean(&state.cva_slice0)?;
+    let dva_t0 = checked_path_mean(&state.dva_slice0)?;
+    let fca_t0 = checked_path_mean(&state.fca_slice0)?;
+    let fba_t0 = checked_path_mean(&state.fba_slice0)?;
+    let mva_t0 = checked_path_mean(&state.mva_slice0)?;
+    let mut fva_t0 = fca_t0 - fba_t0;
+    if fca_t0 != 0. && fva_t0.abs() <= f64::EPSILON.sqrt() * fca_t0.abs() {
+        // Gross funding means can each have rounded away the net spread.
+        let pairs = state
+            .fca_slice0
+            .iter()
+            .zip(&state.fba_slice0)
+            .flat_map(|(&a, &b)| [a, -b]);
+        let net = net_sensitivities(pairs);
+        if net.is_finite() {
+            fva_t0 = net * (1. / p_count as f64);
+        }
+    }
+    ensure_all_finite(&[total_xva_t0, fva_t0], "ABSDE totals")?;
+    Ok(AnticipatedBsdeXvaReport {
         ca_t0,
         kva_t0,
-        total_xva_t0: ca_t0 + kva_t0,
+        total_xva_t0,
         cva_t0,
         dva_t0,
         fca_t0,
         fba_t0,
         fva_t0,
         mva_t0,
-        ec_t0,
+        ec_t0: mean_ec_profile[0],
         mean_ca_profile,
         mean_kva_profile,
         mean_ec_profile,
         backward_sweeps,
         picard_max_diff_history,
-    }
+    })
 }
 
 fn run_bsde_backward_sweep(
@@ -800,25 +932,21 @@ fn run_bsde_backward_sweep(
         )?;
         ec_grid[k * p_count..(k + 1) * p_count].copy_from_slice(&ec_k);
 
-        let mut project_discounted = |slice: &[f64]| -> Vec<f64> {
+        ensure_all_finite(&disc_vec, "discount factors")?;
+        let mut project_discounted = |slice: &[f64]| {
             for p in 0..p_count {
                 disc_buf[p] = disc_vec[p] * slice[p];
             }
-            project_with_cholesky(
-                &step_reg.design,
-                &step_reg.gram_lower,
-                &disc_buf,
-                p_count,
-                step_reg.nb,
-            )
+            step_reg.project(&disc_buf)
         };
 
         let next_start = (k + 1) * p_count;
         let next_end = next_start + p_count;
 
-        let cont_kva_curr = project_discounted(&kva_curr[next_start..next_end]);
-        let cont_kva_prev =
-            frozen_prev.map(|(_, kva_prev, _)| project_discounted(&kva_prev[next_start..next_end]));
+        let cont_kva_curr = project_discounted(&kva_curr[next_start..next_end])?;
+        let cont_kva_prev = frozen_prev
+            .map(|(_, kva_prev, _)| project_discounted(&kva_prev[next_start..next_end]))
+            .transpose()?;
         let cont_kva_offset = cont_kva_prev.as_deref().unwrap_or(&cont_kva_curr);
 
         for p in 0..p_count {
@@ -827,19 +955,21 @@ fn run_bsde_backward_sweep(
             } else {
                 ec_k[p]
             };
-            kva_curr[k * p_count + p] = cont_kva_curr[p] + spec.hurdle_rate * cap_at_risk * dt_k;
+            kva_curr[k * p_count + p] =
+                cont_kva_curr[p] + margin_cash_product([spec.hurdle_rate, cap_at_risk, dt_k]);
         }
 
-        let cont_ca_curr = project_discounted(&ca_curr[next_start..next_end]);
-        let cont_ca_prev =
-            frozen_prev.map(|(ca_prev, _, _)| project_discounted(&ca_prev[next_start..next_end]));
+        let cont_ca_curr = project_discounted(&ca_curr[next_start..next_end])?;
+        let cont_ca_prev = frozen_prev
+            .map(|(ca_prev, _, _)| project_discounted(&ca_prev[next_start..next_end]))
+            .transpose()?;
         let cont_ca_offset = cont_ca_prev.as_deref().unwrap_or(&cont_ca_curr);
 
-        let mut cva_cur = project_discounted(&cva_next);
-        let mut dva_cur = project_discounted(&dva_next);
-        let mut fca_cur = project_discounted(&fca_next);
-        let mut fba_cur = project_discounted(&fba_next);
-        let mut mva_cur = project_discounted(&mva_next);
+        let mut cva_cur = project_discounted(&cva_next)?;
+        let mut dva_cur = project_discounted(&dva_next)?;
+        let mut fca_cur = project_discounted(&fca_next)?;
+        let mut fba_cur = project_discounted(&fba_next)?;
+        let mut mva_cur = project_discounted(&mva_next)?;
 
         let kva_for_reserve = match frozen_prev {
             Some((_, kva_prev, _)) => kva_prev,
@@ -849,23 +979,35 @@ fn run_bsde_backward_sweep(
         for p in 0..p_count {
             let idx = k * p_count + p;
             let net_uncoll = spec.clean_mtm[idx] - spec.collateral[idx];
-            let cva_inc = spec.cpty_hazard_rates[idx] * spec.cpty_lgd * net_uncoll.max(0.0) * dt_k;
+            let cva_inc = margin_cash_product([
+                spec.cpty_hazard_rates[idx],
+                spec.cpty_lgd,
+                net_uncoll.max(0.),
+                dt_k,
+            ]);
             let dva_inc = if spec.bilateral_default {
-                spec.bank_hazard_rates[idx] * spec.bank_lgd * (-net_uncoll).max(0.0) * dt_k
+                margin_cash_product([
+                    spec.bank_hazard_rates[idx],
+                    spec.bank_lgd,
+                    (-net_uncoll).max(0.),
+                    dt_k,
+                ])
             } else {
                 0.0
             };
-            let mva_inc = spec.im_funding_spread * spec.initial_margin[idx] * dt_k;
+            let mva_inc =
+                margin_cash_product([spec.im_funding_spread, spec.initial_margin[idx], dt_k]);
             let reserve_offset = if spec.fungible_capital_offset {
                 cont_ca_offset[p] + kva_for_reserve[idx]
             } else {
                 0.0
             };
             let f_req = net_uncoll - reserve_offset;
-            let fca_inc = spec.borrowing_spread * f_req.max(0.0) * dt_k;
-            let fba_inc = spec.lending_spread * (-f_req).max(0.0) * dt_k;
+            let fca_inc = margin_cash_product([spec.borrowing_spread, f_req.max(0.), dt_k]);
+            let fba_inc = margin_cash_product([spec.lending_spread, (-f_req).max(0.), dt_k]);
 
-            let driver_step = cva_inc - dva_inc + fca_inc - fba_inc + mva_inc;
+            let driver_step =
+                net_sensitivities([cva_inc, -dva_inc, fca_inc, -fba_inc, mva_inc].into_iter());
             ca_driver_curr[idx] = driver_step;
             ca_curr[idx] = cont_ca_curr[p] + driver_step;
 
@@ -874,6 +1016,21 @@ fn run_bsde_backward_sweep(
             fca_cur[p] += fca_inc;
             fba_cur[p] += fba_inc;
             mva_cur[p] += mva_inc;
+            ensure_all_finite(
+                &[
+                    net_uncoll,
+                    f_req,
+                    driver_step,
+                    ca_curr[idx],
+                    kva_curr[idx],
+                    cva_cur[p],
+                    dva_cur[p],
+                    fca_cur[p],
+                    fba_cur[p],
+                    mva_cur[p],
+                ],
+                "backward XVA sweep",
+            )?;
         }
 
         cva_next = cva_cur;
@@ -896,7 +1053,13 @@ fn run_bsde_backward_sweep(
 }
 
 /// Solves coupled `CA + KVA` in a **single explicit backward sweep** (`backward_sweeps == 1`)
-/// following Abbas-Turki, Crépey & Saadeddine (`arXiv:2401.13314`).
+/// following Abbas-Turki, Crépey, Li and Saadeddine (`arXiv:2401.13314`).
+/// This variant uses Hermite regression with Huber-smoothed conditional
+/// quantiles and exact empirical expected shortfall for a constant state.
+/// It discounts continuation values, applies current-step cash rates over
+/// the interval, and charges the hurdle rate on current economic capital
+/// after any continuation KVA offset. The lookahead loss includes one
+/// centered Bernoulli jump with probability derived from integrated hazard.
 pub fn solve_anticipated_bsde_xva(
     spec: &AnticipatedBsdeXvaSpec,
 ) -> Result<AnticipatedBsdeXvaReport, AbsdeSimmXvaError> {
@@ -908,14 +1071,7 @@ pub fn solve_anticipated_bsde_xva(
 
     let mut ec_grid = vec![0.0; nt * p_count];
     let state = run_bsde_backward_sweep(spec, &step_regs, &rng, None, &mut ec_grid)?;
-    Ok(build_absde_report(
-        nt,
-        p_count,
-        &state,
-        &ec_grid,
-        1,
-        Vec::new(),
-    ))
+    build_absde_report(p_count, &state, &ec_grid, 1, Vec::new())
 }
 
 /// Reference outer-Picard BSDE solver (`m = 1..=max_picard_iters`) freezing the anticipative
@@ -949,7 +1105,16 @@ pub fn solve_picard_reference_bsde_xva(
         mva_slice0: vec![0.0; p_count],
     };
     let mut ec_grid = vec![0.0; nt * p_count];
-    let mut picard_max_diff_history = Vec::with_capacity(max_picard_iters);
+    let mut picard_max_diff_history = Vec::new();
+    if picard_tol == 0.
+        && picard_max_diff_history
+            .try_reserve_exact(max_picard_iters)
+            .is_err()
+    {
+        return Err(AbsdeSimmXvaError::DimensionMismatch(
+            "Picard history too large".into(),
+        ));
+    }
     let mut sweeps = 0_usize;
 
     for _iter in 0..max_picard_iters {
@@ -973,6 +1138,7 @@ pub fn solve_picard_reference_bsde_xva(
             .zip(&state.kva_grid)
             .fold(0.0_f64, |acc, (a, b)| acc.max((a - b).abs()));
         let max_diff = max_ca_diff.max(max_kva_diff);
+        ensure_all_finite(&[max_diff], "Picard step")?;
         picard_max_diff_history.push(max_diff);
 
         state = next;
@@ -982,14 +1148,7 @@ pub fn solve_picard_reference_bsde_xva(
         }
     }
 
-    Ok(build_absde_report(
-        nt,
-        p_count,
-        &state,
-        &ec_grid,
-        sweeps,
-        picard_max_diff_history,
-    ))
+    build_absde_report(p_count, &state, &ec_grid, sweeps, picard_max_diff_history)
 }
 
 // ---------------------------------------------------------------------------
@@ -1112,100 +1271,79 @@ pub struct ZeroToParJacobian {
     tenors: Vec<f64>,
     jacobian: Vec<Vec<f64>>,
     lu: Vec<Vec<f64>>,
+    unit: f64,
     perm: Vec<usize>,
 }
 
-fn piecewise_linear_weights(tenors: &[f64], t: f64) -> Vec<(usize, f64)> {
-    let k = tenors.len();
-    if k == 1 || t <= tenors[0] {
-        return vec![(0, 1.0)];
+fn piecewise_linear_weights(tenors: &[f64], t: f64) -> [(usize, f64); 2] {
+    let i = tenors.partition_point(|&tau| tau < t);
+    if i == 0 || i == tenors.len() || t == tenors[i] {
+        let j = i.min(tenors.len() - 1);
+        return [(j, 1.), (j, 0.)];
     }
-    if t >= tenors[k - 1] {
-        return vec![(k - 1, 1.0)];
-    }
-    let idx = tenors.partition_point(|&tau| tau < t);
-    if (tenors[idx] - t).abs() <= 1e-14 {
-        return vec![(idx, 1.0)];
-    }
-    let lo = idx - 1;
-    let hi = idx;
-    let span = tenors[hi] - tenors[lo];
-    let w_hi = (t - tenors[lo]) / span;
-    vec![(lo, 1.0 - w_hi), (hi, w_hi)]
+    let w = (t - tenors[i - 1]) / (tenors[i] - tenors[i - 1]);
+    [(i - 1, 1. - w), (i, w)]
 }
 
-fn build_coupon_schedule(maturity: f64, tenors: &[f64], payments_per_year: usize) -> Vec<f64> {
+fn coupon_schedule(
+    maturity: f64,
+    tenors: &[f64],
+    payments_per_year: usize,
+) -> Result<Vec<f64>, AbsdeSimmXvaError> {
     if payments_per_year == 0 {
-        return tenors
-            .iter()
-            .copied()
-            .filter(|&tau| tau <= maturity + 1e-12)
-            .collect();
+        return Ok(tenors[..tenors.partition_point(|&tau| tau <= maturity)].to_vec());
     }
-    let dt = 1.0 / payments_per_year as f64;
+    let frequency = payments_per_year as f64;
+    let count = (maturity * frequency).ceil();
     let mut dates = Vec::new();
-    let mut step = 1_usize;
-    while (step as f64) * dt < maturity - 1e-10 {
-        dates.push((step as f64) * dt);
-        step += 1;
+    if count > (1_u64 << f64::MANTISSA_DIGITS) as f64
+        || dates.try_reserve_exact(count as usize).is_err()
+    {
+        return Err(AbsdeSimmXvaError::DimensionMismatch(
+            "coupon schedule too large".into(),
+        ));
+    }
+    for j in 1..count as usize {
+        let t = j as f64 / frequency;
+        if t < maturity {
+            dates.push(t);
+        }
     }
     dates.push(maturity);
-    dates
+    Ok(dates)
 }
 
-fn lu_factorize_partial_pivot(
-    matrix: &[Vec<f64>],
-) -> Result<(Vec<Vec<f64>>, Vec<usize>), AbsdeSimmXvaError> {
-    let n = matrix.len();
-    if n == 0 || matrix.iter().any(|r| r.len() != n) {
-        return Err(AbsdeSimmXvaError::DimensionMismatch(
-            "Jacobian must be a non-empty square matrix".into(),
+fn pillar_discount(
+    tenors: &[f64],
+    rates: &[f64],
+    t: f64,
+) -> Result<(f64, [(usize, f64); 2]), AbsdeSimmXvaError> {
+    let weights = piecewise_linear_weights(tenors, t);
+    let z: f64 = weights.iter().map(|&(j, w)| w * rates[j]).sum();
+    let df = (-z * t).exp();
+    if !df.is_finite() || df <= 0. {
+        return Err(AbsdeSimmXvaError::NonFiniteExposure(
+            "coupon discount factor".into(),
         ));
     }
-    let mut inf_norm = 0.0_f64;
-    for row in matrix {
-        ensure_all_finite(row, "ZeroToParJacobian row")?;
-        let row_sum: f64 = row.iter().map(|x| x.abs()).sum();
-        inf_norm = inf_norm.max(row_sum);
-    }
-    if inf_norm <= 1e-15 {
-        return Err(AbsdeSimmXvaError::SingularParJacobian(
-            "identically zero Jacobian matrix".into(),
-        ));
-    }
-    let pivot_tol = 1e-13 * inf_norm.max(1.0);
-    let mut lu = matrix.to_vec();
-    let mut perm: Vec<usize> = (0..n).collect();
+    Ok((df, weights))
+}
 
-    for col in 0..n {
-        let mut best_row = col;
-        let mut best_abs = lu[col][col].abs();
-        for (r, lu_row) in lu.iter().enumerate().skip(col + 1) {
-            let v = lu_row[col].abs();
-            if v > best_abs {
-                best_abs = v;
-                best_row = r;
-            }
+// Integrate each linear hat function, flat to the first pillar. A coupon
+// can straddle multiple knots or end partway through a hazard interval.
+fn integrated_hazard_weights(tenors: &[f64], t: f64, areas: &mut [f64]) {
+    areas.fill(0.);
+    areas[0] = t.min(tenors[0]);
+    for i in 1..tenors.len() {
+        if t <= tenors[i - 1] {
+            break;
         }
-        if !best_abs.is_finite() || best_abs <= pivot_tol {
-            return Err(AbsdeSimmXvaError::SingularParJacobian(format!(
-                "singular pivot {best_abs:.3e} at column {col}"
-            )));
-        }
-        if best_row != col {
-            lu.swap(col, best_row);
-            perm.swap(col, best_row);
-        }
-        let piv = lu[col][col];
-        for r in (col + 1)..n {
-            let factor = lu[r][col] / piv;
-            lu[r][col] = factor;
-            for c in (col + 1)..n {
-                lu[r][c] -= factor * lu[col][c];
-            }
-        }
+        let span = tenors[i] - tenors[i - 1];
+        let dt = t.min(tenors[i]) - tenors[i - 1];
+        let right = dt * (0.5 * (dt / span));
+        areas[i - 1] += dt - right;
+        areas[i] = right;
     }
-    Ok((lu, perm))
 }
 
 fn validate_tenors(tenors: &[f64]) -> Result<(), AbsdeSimmXvaError> {
@@ -1229,6 +1367,15 @@ pub fn par_swap_rates_from_zero_pillars(
     zero_rates: &[f64],
     payments_per_year: usize,
 ) -> Result<Vec<f64>, AbsdeSimmXvaError> {
+    swap_quotes(tenors, zero_rates, payments_per_year, None)
+}
+
+fn swap_quotes(
+    tenors: &[f64],
+    zero_rates: &[f64],
+    payments_per_year: usize,
+    mut jacobian: Option<&mut Vec<Vec<f64>>>,
+) -> Result<Vec<f64>, AbsdeSimmXvaError> {
     validate_tenors(tenors)?;
     if zero_rates.len() != tenors.len() {
         return Err(AbsdeSimmXvaError::DimensionMismatch(
@@ -1236,26 +1383,39 @@ pub fn par_swap_rates_from_zero_pillars(
         ));
     }
     ensure_all_finite(zero_rates, "zero_rates")?;
-
-    let eval_df = |t: f64| -> f64 {
-        let weights = piecewise_linear_weights(tenors, t);
-        let z: f64 = weights.iter().map(|&(j, w)| w * zero_rates[j]).sum();
-        (-z * t).exp()
-    };
-
-    let mut par_rates = Vec::with_capacity(tenors.len());
-    for &tau_m in tenors {
-        let sched = build_coupon_schedule(tau_m, tenors, payments_per_year);
-        let mut annuity = 0.0;
-        let mut prev = 0.0;
-        for &u in &sched {
-            annuity += (u - prev) * eval_df(u);
-            prev = u;
+    let mut rates = Vec::with_capacity(tenors.len());
+    for (m, &maturity) in tenors.iter().enumerate() {
+        let mut d_ann = jacobian.is_some().then(|| vec![0.; tenors.len()]);
+        let mut ann = 0.;
+        let mut prev = 0.;
+        for t in coupon_schedule(maturity, tenors, payments_per_year)? {
+            let (df, weights) = pillar_discount(tenors, zero_rates, t)?;
+            let accrual = (t - prev) * df;
+            ann += accrual;
+            if let Some(d) = &mut d_ann {
+                for (j, w) in weights {
+                    d[j] -= t * accrual * w;
+                }
+            }
+            prev = t;
         }
-        let p_end = eval_df(tau_m);
-        par_rates.push((1.0 - p_end) / annuity);
+        let log_df = -zero_rates[m] * maturity;
+        let rate = if log_df.abs() < f64::MIN_POSITIVE {
+            zero_rates[m] * (maturity / ann)
+        } else {
+            -log_df.exp_m1() / ann
+        };
+        ensure_all_finite(&[ann, rate], "par swap quote")?;
+        rates.push(rate);
+        if let (Some(rows), Some(mut d)) = (&mut jacobian, d_ann) {
+            for (j, v) in d.iter_mut().enumerate() {
+                let d_num = if j == m { maturity * log_df.exp() } else { 0. };
+                *v = (d_num - rate * *v) / ann;
+            }
+            rows.push(d);
+        }
     }
-    Ok(par_rates)
+    Ok(rates)
 }
 
 impl ZeroToParJacobian {
@@ -1265,16 +1425,74 @@ impl ZeroToParJacobian {
         jacobian: Vec<Vec<f64>>,
     ) -> Result<Self, AbsdeSimmXvaError> {
         validate_tenors(&tenors)?;
-        if jacobian.len() != tenors.len() {
+        let n = tenors.len();
+        if jacobian.len() != n || jacobian.iter().any(|row| row.len() != n) {
             return Err(AbsdeSimmXvaError::DimensionMismatch(
-                "jacobian row count must match tenors length".into(),
+                "jacobian dimensions must match tenors length".into(),
             ));
         }
-        let (lu, perm) = lu_factorize_partial_pivot(&jacobian)?;
+        let mut peak = 0_f64;
+        for row in &jacobian {
+            ensure_all_finite(row, "ZeroToParJacobian row")?;
+            peak = row.iter().fold(peak, |m, x| m.max(x.abs()));
+        }
+        if peak == 0. {
+            return Err(AbsdeSimmXvaError::SingularParJacobian(
+                "identically zero Jacobian matrix".into(),
+            ));
+        }
+        let unit = if (1e-140..=1e140).contains(&peak) {
+            1.
+        } else {
+            ql_ad::scalbn_bits(1., ql_ad::frexp_bits(peak).1 - 1)
+        };
+        let mut lu = jacobian.clone();
+        let mut inf_norm = 0_f64;
+        for row in &mut lu {
+            if unit != 1. {
+                for x in row.iter_mut() {
+                    *x /= unit;
+                }
+            }
+            inf_norm = inf_norm.max(row.iter().map(|x| x.abs()).sum());
+        }
+        let pivot_tol = 1e-13 * inf_norm;
+        let mut perm: Vec<usize> = (0..n).collect();
+
+        for col in 0..n {
+            let mut best_row = col;
+            let mut best_abs = lu[col][col].abs();
+            for (r, lu_row) in lu.iter().enumerate().skip(col + 1) {
+                let v = lu_row[col].abs();
+                if v > best_abs {
+                    best_abs = v;
+                    best_row = r;
+                }
+            }
+            if !best_abs.is_finite() || best_abs <= pivot_tol {
+                return Err(AbsdeSimmXvaError::SingularParJacobian(format!(
+                    "singular pivot {best_abs:.3e} at column {col}"
+                )));
+            }
+            if best_row != col {
+                lu.swap(col, best_row);
+                perm.swap(col, best_row);
+            }
+            let piv = lu[col][col];
+            for r in (col + 1)..n {
+                let factor = lu[r][col] / piv;
+                lu[r][col] = factor;
+                for c in (col + 1)..n {
+                    lu[r][c] -= factor * lu[col][c];
+                }
+            }
+        }
+
         Ok(Self {
             tenors,
             jacobian,
             lu,
+            unit,
             perm,
         })
     }
@@ -1286,48 +1504,8 @@ impl ZeroToParJacobian {
         zero_rates: &[f64],
         payments_per_year: usize,
     ) -> Result<Self, AbsdeSimmXvaError> {
-        validate_tenors(tenors)?;
-        let k = tenors.len();
-        if zero_rates.len() != k {
-            return Err(AbsdeSimmXvaError::DimensionMismatch(
-                "zero_rates length must match tenors length".into(),
-            ));
-        }
-        ensure_all_finite(zero_rates, "zero_rates")?;
-
-        let mut jac = vec![vec![0.0; k]; k];
-        for (m, &tau_m) in tenors.iter().enumerate() {
-            let sched = build_coupon_schedule(tau_m, tenors, payments_per_year);
-            let mut annuity = 0.0;
-            let mut d_annuity = vec![0.0; k];
-            let mut prev = 0.0;
-
-            for &u in &sched {
-                let alpha = u - prev;
-                let weights = piecewise_linear_weights(tenors, u);
-                let z_u: f64 = weights.iter().map(|&(j, w)| w * zero_rates[j]).sum();
-                let df_u = (-z_u * u).exp();
-                annuity += alpha * df_u;
-                for &(j, w) in &weights {
-                    d_annuity[j] -= alpha * u * df_u * w;
-                }
-                prev = u;
-            }
-
-            let end_weights = piecewise_linear_weights(tenors, tau_m);
-            let z_end: f64 = end_weights.iter().map(|&(j, w)| w * zero_rates[j]).sum();
-            let df_end = (-z_end * tau_m).exp();
-            let num = 1.0 - df_end;
-            let mut d_num = vec![0.0; k];
-            for &(j, w) in &end_weights {
-                d_num[j] += tau_m * df_end * w;
-            }
-
-            let inv_ann2 = 1.0 / (annuity * annuity);
-            for j in 0..k {
-                jac[m][j] = (d_num[j] * annuity - num * d_annuity[j]) * inv_ann2;
-            }
-        }
+        let mut jac = Vec::with_capacity(tenors.len());
+        swap_quotes(tenors, zero_rates, payments_per_year, Some(&mut jac))?;
         Self::from_jacobian_matrix(tenors.to_vec(), jac)
     }
 
@@ -1362,43 +1540,38 @@ impl ZeroToParJacobian {
 
         let mut jac = vec![vec![0.0; k]; k];
         for (m, &tau_m) in tenors.iter().enumerate() {
-            let sched = build_coupon_schedule(tau_m, tenors, payments_per_year);
-            let mut prot = 0.0;
-            let mut d_prot = vec![0.0; k];
-            let mut rpv01 = 0.0;
-            let mut d_rpv01 = vec![0.0; k];
-
-            let mut prev_u = 0.0;
-            let mut prev_surv = 1.0;
-            let mut d_prev_surv = vec![0.0; k];
-
-            for &u in &sched {
-                let alpha = u - prev_u;
-                let weights = piecewise_linear_weights(tenors, u);
-                let z_u: f64 = weights.iter().map(|&(j, w)| w * zero_rates[j]).sum();
-                let h_u: f64 = weights.iter().map(|&(j, w)| w * hazard_rates[j]).sum();
-                let df_u = (-z_u * u).exp();
-                let surv_u = (-h_u * u).exp();
-                let mut d_surv_u = vec![0.0; k];
-                for &(j, w) in &weights {
-                    d_surv_u[j] = -u * surv_u * w;
+            let mut prot = 0.;
+            let mut d_prot = vec![0.; k];
+            let mut rpv01 = 0.;
+            let mut d_rpv01 = vec![0.; k];
+            let mut areas = vec![0.; k];
+            let mut prev = 0.;
+            let mut prev_integral = 0.;
+            let mut prev_survival = 1.;
+            let mut prev_derivative = vec![0.; k];
+            for t in coupon_schedule(tau_m, tenors, payments_per_year)? {
+                let (df, _) = pillar_discount(tenors, zero_rates, t)?;
+                integrated_hazard_weights(tenors, t, &mut areas);
+                let integral: f64 = areas.iter().zip(hazard_rates).map(|(a, h)| a * h).sum();
+                ensure_all_finite(&[integral], "cumulative hazard")?;
+                let survival = (-integral).exp();
+                let accrual = (t - prev) * df;
+                prot += lgd * df * prev_survival * -(prev_integral - integral).exp_m1();
+                rpv01 += accrual * survival;
+                for j in 0..=m {
+                    let d_survival = -areas[j] * survival;
+                    d_prot[j] += lgd * df * (prev_derivative[j] - d_survival);
+                    d_rpv01[j] += accrual * d_survival;
+                    prev_derivative[j] = d_survival;
                 }
-
-                prot += lgd * df_u * (prev_surv - surv_u);
-                rpv01 += alpha * df_u * surv_u;
-                for j in 0..k {
-                    d_prot[j] += lgd * df_u * (d_prev_surv[j] - d_surv_u[j]);
-                    d_rpv01[j] += alpha * df_u * d_surv_u[j];
-                }
-
-                prev_u = u;
-                prev_surv = surv_u;
-                d_prev_surv = d_surv_u;
+                prev = t;
+                prev_integral = integral;
+                prev_survival = survival;
             }
-
-            let inv_rpv2 = 1.0 / (rpv01 * rpv01);
-            for j in 0..k {
-                jac[m][j] = (d_prot[j] * rpv01 - prot * d_rpv01[j]) * inv_rpv2;
+            let spread = prot / rpv01;
+            ensure_all_finite(&[rpv01, spread], "par CDS quote")?;
+            for j in 0..=m {
+                jac[m][j] = (d_prot[j] - spread * d_rpv01[j]) / rpv01;
             }
         }
         Self::from_jacobian_matrix(tenors.to_vec(), jac)
@@ -1521,7 +1694,7 @@ impl ZeroToParJacobian {
         ensure_all_finite(rhs, "rhs")?;
         let mut y = vec![0.0; n];
         for i in 0..n {
-            let mut s = rhs[self.perm[i]];
+            let mut s = rhs[self.perm[i]] / self.unit;
             for j in 0..i {
                 s -= self.lu[i][j] * y[j];
             }
@@ -1535,6 +1708,7 @@ impl ZeroToParJacobian {
             }
             x[i] = s / self.lu[i][i];
         }
+        ensure_all_finite(&x, "zero-to-par direct solution")?;
         Ok(x)
     }
 
@@ -1561,28 +1735,35 @@ impl ZeroToParJacobian {
         }
         ensure_real_slice_finite(zero_sensitivities, "zero_sensitivities")?;
 
-        // J = P^T L U => J^T = U^T L^T P. Solve U^T y = b, then L^T z = y, then x[perm[i]] = z[i].
-        let mut y = vec![T::zero(); n];
-        for i in 0..n {
-            let mut s = zero_sensitivities[i];
-            for m in 0..i {
-                s -= y[m] * self.lu[m][i];
+        TapeScope::rollback_on_err(|| {
+            // J = P^T L U => J^T = U^T L^T P. Solve U^T y = b, then L^T z = y, then x[perm[i]] = z[i].
+            let mut y = vec![T::zero(); n];
+            for i in 0..n {
+                let mut s = if self.unit == 1. {
+                    zero_sensitivities[i]
+                } else {
+                    zero_sensitivities[i] / self.unit
+                };
+                for m in 0..i {
+                    s -= y[m] * self.lu[m][i];
+                }
+                y[i] = s / self.lu[i][i];
             }
-            y[i] = s / self.lu[i][i];
-        }
-        let mut z = vec![T::zero(); n];
-        for i in (0..n).rev() {
-            let mut s = y[i];
-            for m in (i + 1)..n {
-                s -= z[m] * self.lu[m][i];
+            let mut z = vec![T::zero(); n];
+            for i in (0..n).rev() {
+                let mut s = y[i];
+                for m in (i + 1)..n {
+                    s -= z[m] * self.lu[m][i];
+                }
+                z[i] = s;
             }
-            z[i] = s;
-        }
-        let mut s_par = vec![T::zero(); n];
-        for i in 0..n {
-            s_par[self.perm[i]] = z[i];
-        }
-        Ok(s_par)
+            let mut s_par = vec![T::zero(); n];
+            for i in 0..n {
+                s_par[self.perm[i]] = z[i];
+            }
+            ensure_real_slice_finite(&s_par, "zero-to-par pullback")?;
+            Ok(s_par)
+        })
     }
 }
 
@@ -1679,29 +1860,51 @@ impl SimmRiskClassConfig {
     }
 }
 
-fn eval_single_class_simm<T: Real>(cfg: &SimmRiskClassConfig, par_sens: &[T]) -> T {
-    if cfg.buckets.is_empty() {
-        return T::zero();
+struct SimmClass<'a, T: Real> {
+    buckets: Vec<SimmBucket<T>>,
+    correlations: &'a [Vec<f64>],
+}
+
+impl<'a, T: Real> SimmClass<'a, T> {
+    fn new(cfg: &'a SimmRiskClassConfig) -> Self {
+        let buckets = cfg
+            .buckets
+            .iter()
+            .map(|b| SimmBucket {
+                sensitivities: vec![T::zero(); b.risk_weights.len()],
+                risk_weights: b.risk_weights.clone(),
+                concentration_threshold: b.concentration_threshold,
+                intra_corr: b.intra_corr.clone(),
+            })
+            .collect();
+        Self {
+            buckets,
+            correlations: &cfg.inter_bucket_corr,
+        }
     }
-    let mut offset = 0_usize;
-    let mut simm_buckets = Vec::with_capacity(cfg.buckets.len());
-    for b in &cfg.buckets {
-        let nf = b.risk_weights.len();
-        simm_buckets.push(SimmBucket {
-            sensitivities: par_sens[offset..offset + nf].to_vec(),
-            risk_weights: b.risk_weights.clone(),
-            concentration_threshold: b.concentration_threshold,
-            intra_corr: b.intra_corr.clone(),
-        });
-        offset += nf;
+
+    fn evaluate(&mut self, par: &[T]) -> T {
+        let mut offset = 0;
+        for b in &mut self.buckets {
+            let end = offset + b.sensitivities.len();
+            b.sensitivities.copy_from_slice(&par[offset..end]);
+            offset = end;
+        }
+        compute_isda_simm(&self.buckets, self.correlations)
     }
-    compute_isda_simm(&simm_buckets, &cfg.inter_bucket_corr)
+}
+
+fn total_margin<T: Real>(margins: &[T; 6]) -> Result<T, AbsdeSimmXvaError> {
+    let im = compute_isda_simm_6_risk_classes(margins);
+    ensure_real_slice_finite(&[im], "six-class margin")?;
+    Ok(im)
 }
 
 /// Pathwise dynamic 6-class ISDA SIMM `MVA` and MPoR exposure specification.
 ///
-/// Risk-class ordering follows ISDA SIMM v2.6 Table 2.2:
-/// `[InterestRate, CreditQualifying, CreditNonQualifying, Equity, Commodity, Fx]`.
+/// Uses caller-supplied bucket parameters and the v2.6 cross-class matrix.
+/// CVA and MVA use right-endpoint annual rates, joint survival and discounting.
+/// The order is `[InterestRate, CreditQualifying, CreditNonQualifying, Equity, Commodity, Fx]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PathwiseDynamicSimmMvaSpec {
     pub times: Vec<f64>,
@@ -1746,33 +1949,46 @@ pub struct PathwiseDynamicSimmMvaReport {
     pub mva: f64,
 }
 
-fn csa_variation_margin_balance(
-    v_call: f64,
-    regime: CsaMarginCallRegime,
-    threshold_cpty: f64,
-    threshold_bank: f64,
-    mta: f64,
-) -> f64 {
-    let cpty_post = if v_call - threshold_cpty > mta {
-        v_call - threshold_cpty
-    } else {
-        0.0
+fn csa_variation_margin_balance(spec: &PathwiseDynamicSimmMvaSpec, mark: f64, balance: f64) -> f64 {
+    use CsaMarginCallRegime::*;
+    let target = match spec.csa_regime {
+        BothPay | TheyPay if mark > spec.threshold_cpty => mark - spec.threshold_cpty,
+        BothPay | WePay if mark < -spec.threshold_bank => mark + spec.threshold_bank,
+        _ => 0.,
     };
-    let bank_post = if -v_call - threshold_bank > mta {
-        v_call + threshold_bank
+    if (target - balance).abs() >= spec.mta {
+        target
     } else {
-        0.0
-    };
-    match regime {
-        CsaMarginCallRegime::NonePay => 0.0,
-        CsaMarginCallRegime::TheyPay => cpty_post,
-        CsaMarginCallRegime::WePay => bank_post,
-        CsaMarginCallRegime::BothPay => {
-            if v_call >= 0.0 {
-                cpty_post
-            } else {
-                bank_post
-            }
+        balance
+    }
+}
+
+// Keep the original accumulation order. If a sum of nonnegative exposures
+// overflows, continue with an online mean from the previous partial sum.
+#[derive(Clone, Copy, Default)]
+struct ExposureSum {
+    value: f64,
+    online: bool,
+}
+
+impl ExposureSum {
+    fn push(&mut self, exposure: f64, previous: usize) {
+        if self.online {
+            self.value += (exposure - self.value) / (previous + 1) as f64;
+        } else if (self.value + exposure).is_finite() {
+            self.value += exposure;
+        } else {
+            self.online = true;
+            self.value /= previous as f64;
+            self.value += (exposure - self.value) / (previous + 1) as f64;
+        }
+    }
+
+    fn mean(self, inv_p: f64) -> f64 {
+        if self.online {
+            self.value
+        } else {
+            self.value * inv_p
         }
     }
 }
@@ -1785,6 +2001,31 @@ const SIMM_CLASS_NAMES: [&str; 6] = [
     "Commodity",
     "Fx",
 ];
+
+// A rounded discount can vanish before it multiplies the cash. When
+// subnormal or zero, lift spread × IM × dt × exp(-rate × t) jointly.
+fn discounted_funding<T: Real>(spread: T, im: T, rate: T, discount: T, t: f64, dt: f64) -> T {
+    if discount.val().is_normal() {
+        return margin_cash_product([spread, im, discount, T::from_f64(dt)]);
+    }
+    let w = ql_math::scaled_math::scaled_exp(-ScaledJetCoeff::from_f64(rate.val()) * t) * dt;
+    let cash = w * spread.val() * im.val();
+    let grad = [w * im.val(), w * spread.val(), -cash * t];
+    T::lift_jet2_fn(
+        &[spread, im, rate],
+        cash.to_f64(),
+        |i| grad[i],
+        |i, j| {
+            if i == 2 || j == 2 {
+                -grad[i.min(j)] * t
+            } else if i != j {
+                w
+            } else {
+                ScaledJetCoeff::ZERO
+            }
+        },
+    )
+}
 
 /// Evaluates dynamic pathwise 6-class ISDA SIMM `MVA`, zero-to-par Jacobian pullback,
 /// and collateralized `EPE`/`ENE`/`CVA` across all `CsaMarginCallRegime x MporCashflowMode` conventions.
@@ -1890,6 +2131,7 @@ pub fn compute_pathwise_dynamic_simm_mva(
     }
 
     let inv_p = 1.0 / p_count as f64;
+    let mut classes = spec.risk_classes.each_ref().map(SimmClass::new);
     let mut epe_profile = Vec::with_capacity(nt);
     let mut ene_profile = Vec::with_capacity(nt);
     let mut im_mean_profile = Vec::with_capacity(nt);
@@ -1900,26 +2142,36 @@ pub fn compute_pathwise_dynamic_simm_mva(
     let mut im_mitigated_cva = 0.0;
     let mut mva = 0.0;
     let mut im_slice = vec![0.0; p_count];
+    let opening_vm = csa_variation_margin_balance(spec, spec.initial_mtm_t0, 0.);
+    let mut vm = vec![opening_vm; p_count];
+    let mut next_call = 0;
+    let eff_rate = net_sensitivities(
+        [
+            spec.risk_free_rate,
+            spec.cpty_hazard_rate,
+            spec.bank_hazard_rate,
+        ]
+        .into_iter(),
+    );
 
     for k in 0..nt {
         let t_k = spec.times[k];
         let prev_t = if k == 0 { 0.0 } else { spec.times[k - 1] };
         let dt = t_k - prev_t;
-        let t_call_target = (t_k - spec.mpor_years).max(0.0);
-
-        // Last margin-call index m_call with times[m_call] <= t_k - mpor_years; None means t = 0.
-        let call_idx: Option<usize> = if spec.mpor_years <= 1e-14 {
-            Some(k)
-        } else {
-            let pos = spec.times[..=k].partition_point(|&u| u <= t_call_target + 1e-12);
-            pos.checked_sub(1)
-        };
-
-        let mut epe_sum = 0.0;
-        let mut ene_sum = 0.0;
-        let mut epe_after_im_sum = 0.0;
-        let mut im_sum = 0.0;
-        let mut class_sums = [0.0; 6];
+        // A call exactly at the MPoR cutoff is settled. Apply each call
+        // once per path, including any intervening dates on an uneven grid.
+        while next_call <= k && t_k - spec.times[next_call] >= spec.mpor_years {
+            for (p, balance) in vm.iter_mut().enumerate() {
+                let mark = spec.clean_mtm[next_call * p_count + p];
+                *balance = csa_variation_margin_balance(spec, mark, *balance);
+            }
+            next_call += 1;
+        }
+        let mut epe_sum = ExposureSum::default();
+        let mut ene_sum = ExposureSum::default();
+        let mut epe_after_im_sum = ExposureSum::default();
+        let mut im_sum = ExposureSum::default();
+        let mut class_sums = [ExposureSum::default(); 6];
 
         for p in 0..p_count {
             let mut class_margins = [0.0_f64; 6];
@@ -1930,80 +2182,83 @@ pub fn compute_pathwise_dynamic_simm_mva(
                 }
                 let base = (k * p_count + p) * fc;
                 let raw_sens = &spec.class_sensitivities[c][base..base + fc];
-                let par_cow: Vec<f64>;
-                let par_sens: &[f64] = if c == 0 {
-                    if let Some(jacs) = &spec.ir_zero_to_par_jacobians {
-                        par_cow = jacs[k].pullback_zero_to_par(raw_sens)?;
-                        &par_cow
-                    } else {
-                        raw_sens
-                    }
-                } else if c == 1 {
-                    if let Some(jacs) = &spec.credit_q_zero_to_par_jacobians {
-                        par_cow = jacs[k].pullback_zero_to_par(raw_sens)?;
-                        &par_cow
-                    } else {
-                        raw_sens
-                    }
-                } else {
-                    raw_sens
+                let jac = match c {
+                    0 => spec.ir_zero_to_par_jacobians.as_ref(),
+                    1 => spec.credit_q_zero_to_par_jacobians.as_ref(),
+                    _ => None,
                 };
-
-                let cm = eval_single_class_simm(&spec.risk_classes[c], par_sens);
+                let pulled = jac
+                    .map(|j| j[k].pullback_zero_to_par(raw_sens))
+                    .transpose()?;
+                let par_sens = pulled.as_deref().unwrap_or(raw_sens);
+                let cm = classes[c].evaluate(par_sens);
+                ensure_all_finite(&[cm], SIMM_CLASS_NAMES[c])?;
                 class_margins[c] = cm;
-                class_sums[c] += cm;
+                class_sums[c].push(cm, p);
             }
-            let im_pk = compute_isda_simm_6_risk_classes(&class_margins);
+            let im_pk = total_margin(&class_margins)?;
             im_slice[p] = im_pk;
-            im_sum += im_pk;
-
-            let v_call = match call_idx {
-                Some(mc) => spec.clean_mtm[mc * p_count + p],
-                None => spec.initial_mtm_t0,
+            let mark = spec.clean_mtm[k * p_count + p];
+            let gap = if spec.mpor_cashflow_mode == MporCashflowMode::StickyDate && next_call <= k {
+                let flows = (next_call..=k).map(|m| spec.scheduled_cashflows[m * p_count + p]);
+                net_sensitivities(std::iter::once(mark).chain(flows).chain([-vm[p]]))
+            } else {
+                mark - vm[p]
             };
-            let vm_bal = csa_variation_margin_balance(
-                v_call,
-                spec.csa_regime,
-                spec.threshold_cpty,
-                spec.threshold_bank,
-                spec.mta,
-            );
-
-            let mut v_closeout = spec.clean_mtm[k * p_count + p];
-            if spec.mpor_cashflow_mode == MporCashflowMode::StickyDate {
-                let start_cf = call_idx.map_or(0, |mc| mc + 1);
-                for m in start_cf..=k {
-                    v_closeout += spec.scheduled_cashflows[m * p_count + p];
-                }
-            }
-
-            let gap = v_closeout - vm_bal;
-            let pos_exp = gap.max(0.0);
-            let neg_exp = (-gap).max(0.0);
-            epe_sum += pos_exp;
-            ene_sum += neg_exp;
-            epe_after_im_sum += (gap - im_pk).max(0.0);
+            ensure_all_finite(&[im_pk, gap], "pathwise SIMM and collateral gap")?;
+            im_sum.push(im_pk, p);
+            epe_sum.push(gap.max(0.), p);
+            ene_sum.push((-gap).max(0.), p);
+            epe_after_im_sum.push((gap - im_pk).max(0.), p);
         }
 
-        let epe_k = epe_sum * inv_p;
-        let ene_k = ene_sum * inv_p;
-        let epe_im_k = epe_after_im_sum * inv_p;
-        let im_mean_k = im_sum * inv_p;
+        let epe_k = epe_sum.mean(inv_p);
+        let ene_k = ene_sum.mean(inv_p);
+        let epe_im_k = epe_after_im_sum.mean(inv_p);
+        let im_mean_k = im_sum.mean(inv_p);
 
         epe_profile.push(epe_k);
         ene_profile.push(ene_k);
         im_mean_profile.push(im_mean_k);
         im_quantile_95_profile.push(empirical_quantile(&im_slice, 0.95));
         for c in 0..6 {
-            class_im_mean_profiles[c].push(class_sums[c] * inv_p);
+            class_im_mean_profiles[c].push(class_sums[c].mean(inv_p));
         }
 
-        let df_joint =
-            (-(spec.risk_free_rate + spec.cpty_hazard_rate + spec.bank_hazard_rate) * t_k).exp();
-        let dp_cpty = spec.cpty_hazard_rate * df_joint * dt;
-        cva += spec.cpty_lgd * epe_k * dp_cpty;
-        im_mitigated_cva += spec.cpty_lgd * epe_im_k * dp_cpty;
-        mva += spec.im_funding_spread * im_mean_k * df_joint * dt;
+        let df_joint = (-eff_rate * t_k).exp();
+        let hazard_df = spec.cpty_hazard_rate * df_joint;
+        let dp_cpty = hazard_df * dt;
+        let loss = |epe: f64| {
+            if epe == 0. || spec.cpty_lgd == 0. || spec.cpty_hazard_rate == 0. {
+                return 0.;
+            }
+            let exposure = spec.cpty_lgd * epe;
+            if df_joint.is_normal()
+                && hazard_df.is_normal()
+                && dp_cpty.is_normal()
+                && exposure.is_normal()
+            {
+                exposure * dp_cpty
+            } else {
+                let df =
+                    ql_math::scaled_math::scaled_exp(-ScaledJetCoeff::from_f64(eff_rate) * t_k);
+                (df * spec.cpty_hazard_rate * dt * spec.cpty_lgd * epe).to_f64()
+            }
+        };
+        cva += loss(epe_k);
+        im_mitigated_cva += loss(epe_im_k);
+        mva += discounted_funding(
+            spec.im_funding_spread,
+            im_mean_k,
+            eff_rate,
+            df_joint,
+            t_k,
+            dt,
+        );
+        ensure_all_finite(
+            &[df_joint, cva, im_mitigated_cva, mva],
+            "pathwise CVA and MVA",
+        )?;
     }
 
     Ok(PathwiseDynamicSimmMvaReport {
@@ -2021,7 +2276,8 @@ pub fn compute_pathwise_dynamic_simm_mva(
 /// Naming alias matching [`compute_pathwise_dynamic_simm_mva`].
 pub use self::compute_pathwise_dynamic_simm_mva as compute_dynamic_simm_mva;
 
-/// Generic `T: Real` (`f64`, `Dual`, `Dual2`) 6-class SIMM MVA sensitivity specification.
+/// Six-class SIMM sensitivity MVA with the same v2.6 matrix and right-endpoint
+/// cash convention as [`PathwiseDynamicSimmMvaSpec`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimmMvaSensitivitySpec<T: Real = f64> {
     pub times: Vec<f64>,
@@ -2102,10 +2358,18 @@ fn compute_simm_mva_from_sensitivities_inner<T: Real>(
         ));
     }
 
+    let mut classes = spec.risk_classes.each_ref().map(SimmClass::new);
     let mut im_profile = Vec::with_capacity(nt);
     let mut class_im_profiles: [Vec<T>; 6] = std::array::from_fn(|_| Vec::with_capacity(nt));
     let mut mva = T::zero();
-    let eff_rate = spec.risk_free_rate + spec.cpty_hazard_rate + spec.bank_hazard_rate;
+    let eff_rate = net_sensitivities(
+        [
+            spec.risk_free_rate,
+            spec.cpty_hazard_rate,
+            spec.bank_hazard_rate,
+        ]
+        .into_iter(),
+    );
 
     for k in 0..nt {
         let t_k = spec.times[k];
@@ -2139,7 +2403,7 @@ fn compute_simm_mva_from_sensitivities_inner<T: Real>(
             } else {
                 raw
             };
-            let cm = eval_single_class_simm(&spec.risk_classes[c], par_sens);
+            let cm = classes[c].evaluate(par_sens);
             if !cm.all_lanes_finite() {
                 return Err(AbsdeSimmXvaError::NonFiniteExposure(format!(
                     "slice {k} class {} margin is non-finite",
@@ -2149,16 +2413,12 @@ fn compute_simm_mva_from_sensitivities_inner<T: Real>(
             class_margins[c] = cm;
             class_im_profiles[c].push(cm);
         }
-        let im_k = compute_isda_simm_6_risk_classes(&class_margins);
-        if !im_k.all_lanes_finite() {
-            return Err(AbsdeSimmXvaError::NonFiniteExposure(format!(
-                "slice {k} SIMM IM is non-finite"
-            )));
-        }
+        let im_k = total_margin(&class_margins)?;
         im_profile.push(im_k);
 
         let df_joint = (-eff_rate * t_k).exp();
-        mva += spec.im_funding_spread * im_k * df_joint * dt;
+        ensure_real_slice_finite(&[df_joint], "joint discount factor")?;
+        mva += discounted_funding(spec.im_funding_spread, im_k, eff_rate, df_joint, t_k, dt);
         if !mva.all_lanes_finite() {
             return Err(AbsdeSimmXvaError::NonFiniteExposure(format!(
                 "slice {k} MVA is non-finite"
@@ -2186,7 +2446,9 @@ pub struct PrudentValuationAvaSpec {
     /// Ensemble of candidate calibrated model valuations `V^{(1)}, ..., V^{(M_{mod})}`
     /// (e.g. Dupire LV, Heston SV, SLV, SABR/ZABR) evaluated at `90%` prudence (`Q_{0.10}`).
     pub candidate_model_valuations: Vec<f64>,
-    /// Parameter calibration uncertainty spread at the `90%` confidence interval (`>= 0`).
+    /// Additional model-calibration uncertainty at 90% confidence (nonnegative).
+    /// Exclude uncertainty already in the ensemble or captured by market price
+    /// uncertainty, including calibration from market-derived parameters.
     pub parameter_calibration_ci_spread: f64,
     /// Market Price Uncertainty (`AVA_MPU`, EBA RTS Art. 9) before diversification (`>= 0`).
     pub ava_mpu: f64,
@@ -2228,10 +2490,12 @@ pub struct PrudentValuationAvaReport {
     pub prudent_value: f64,
 }
 
-/// Computes category-level Additional Valuation Adjustments including `AVA_MoRi` from a
-/// model-ensemble valuation distribution at the 90% prudence quantile (`Q_{0.10}`), applying
-/// the statutory EBA RTS Art. 9–11 `\alpha = 0.5` aggregation weight on `MPU + CoC + MoRi`
-/// and `1.0` on non-diversifiable categories to obtain `total_cet1_ava_deduction`.
+/// Core approach, Annex Method 1 of EU 2016/101 with the post-2020 50% factor
+/// for market price uncertainty, close-out costs and model risk. Supply the
+/// remaining categories after any applicable adjustments. This model uses
+/// the interpolated lower decile of signed values (higher is better for the
+/// institution) and a separate calibration spread. The caller must establish
+/// that the alternatives support 90% exit-price confidence under Article 11.
 pub fn compute_crr_art105_ava_mori(
     spec: &PrudentValuationAvaSpec,
 ) -> Result<PrudentValuationAvaReport, AbsdeSimmXvaError> {
@@ -2282,11 +2546,20 @@ pub fn compute_crr_art105_ava_mori(
     let ava_mori = model_ensemble_dispersion_ava + spec.parameter_calibration_ci_spread;
 
     let diversification_alpha = 0.5;
-    let diversified_core_ava = diversification_alpha * (spec.ava_mpu + spec.ava_coc + ava_mori);
+    let core = spec.ava_mpu + spec.ava_coc + ava_mori;
+    let diversified_core_ava = if core.is_finite() {
+        (1. - diversification_alpha) * core
+    } else {
+        spec.ava_mpu.midpoint(spec.ava_coc) + 0.5 * ava_mori
+    };
     let non_diversifiable_ava =
         spec.ava_ucs + spec.ava_ifc + spec.ava_conc + spec.ava_fac + spec.ava_et + spec.ava_op_risk;
     let total_cet1_ava_deduction = diversified_core_ava + non_diversifiable_ava;
     let prudent_value = spec.fair_value - total_cet1_ava_deduction;
+    ensure_all_finite(
+        &[p10, ava_mori, total_cet1_ava_deduction, prudent_value],
+        "prudent valuation",
+    )?;
 
     Ok(PrudentValuationAvaReport {
         model_valuation_p10: p10,

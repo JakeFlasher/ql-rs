@@ -4,7 +4,7 @@ use super::{MarshallOlkinCopula, check_param_range, check_unit_prob, clamp_prob_
 use crate::{
     MathError,
     copula_ev::{Mode, decay, independent, loss, marker as barrier, wide_log1p},
-    scaled_math::{scaled_exp as dd_exp_coeff, scaled_ln as dd_log_coeff},
+    scaled_math::{scaled_exp as dd_exp_coeff, scaled_exp_m1, scaled_ln as dd_log_coeff},
 };
 use ql_ad::{Real, ScaledJetCoeff as W};
 use std::cmp::Ordering;
@@ -88,21 +88,22 @@ fn int_root(n: u128, k: u32) -> Option<u128> {
     }
     None
 }
-fn exact_power(p: f64, q: f64, a: W, b: W, upper: bool) -> bool {
-    if p == q {
-        return (a - b).is_zero();
-    }
-    let (Some((m, i)), Some((n, j))) = (rational(p, upper), rational(q, upper)) else {
-        return false;
-    };
-    if !(a * f64::from(i) - b * f64::from(j)).is_zero() {
-        return false;
-    }
+// The two logarithms are exact multiples i,j of the same logarithm if
+// their reduced odd numerators are matching powers of the same integer.
+fn log_multiplicities(p: f64, q: f64, upper: bool) -> Option<(f64, f64)> {
+    let (m, i) = rational(p, upper)?;
+    let (n, j) = rational(q, upper)?;
     let (mut x, mut y) = (i, j);
     while y != 0 {
         (x, y) = (y, x % y);
     }
-    matches!((int_root(m,i/x),int_root(n,j/x)),(Some(v),Some(w)) if v==w)
+    (int_root(m, i / x)? == int_root(n, j / x)?).then_some((f64::from(i), f64::from(j)))
+}
+fn exact_power(p: f64, q: f64, a: W, b: W, upper: bool) -> bool {
+    if p == q {
+        return (a - b).is_zero();
+    }
+    log_multiplicities(p, q, upper).is_some_and(|(i, j)| (a * i - b * j).is_zero())
 }
 fn sign(x: W) -> Ordering {
     if x.hi > 0. {
@@ -134,6 +135,17 @@ fn log_ratio(p: f64, q: f64) -> W {
     }
 }
 fn local_terms(p: f64, q: f64, a: W, b: W, upper: bool, x: W) -> (W, W) {
+    local_terms_with_difference(p, q, a, b, a - b, upper, x)
+}
+fn local_terms_with_difference(
+    p: f64,
+    q: f64,
+    a: W,
+    b: W,
+    difference: W,
+    upper: bool,
+    x: W,
+) -> (W, W) {
     let u = if upper { w(1.) - w(p) } else { w(p) };
     let inc = if upper {
         (w(p) - w(q)) / u
@@ -141,14 +153,14 @@ fn local_terms(p: f64, q: f64, a: W, b: W, upper: bool, x: W) -> (W, W) {
         (w(q) - w(p)) / u
     };
     if inc.to_f64().abs() < 0.125 {
-        ((a - b) * x, b * wide_log1p(inc))
+        (difference * x, b * wide_log1p(inc))
     } else {
         (a * x, -b * neglog(q, upper))
     }
 }
 // A close difference of two near-unit logarithms can be smaller than
 // the error of either log. Sum *differences* of their positive series.
-fn near_one_order(p: f64, q: f64, a: W, b: W, upper: bool) -> Option<Ordering> {
+fn near_one_gap(p: f64, q: f64, a: W, b: W, upper: bool) -> Option<W> {
     let x = if upper { w(p) } else { w(1.) - w(p) };
     let y = if upper { w(q) } else { w(1.) - w(q) };
     if x.to_f64().max(y.to_f64()) > 0.125 {
@@ -164,8 +176,8 @@ fn near_one_order(p: f64, q: f64, a: W, b: W, upper: bool) -> Option<Ordering> {
         u = u * x;
         v = v * y;
         let tail = scale(u).max(scale(v)) + 2;
-        if scale(sum) > tail && scale(sum) + 96 > err {
-            return Some(sign(sum));
+        if scale(sum) > tail + 55 && scale(sum) + 96 > err {
+            return Some(sum);
         }
     }
     None
@@ -225,7 +237,8 @@ fn order(p: f64, q: f64, a: W, b: W, upper: bool, x: f64, y: f64) -> Result<Orde
     if exact_power(p, q, a, b, upper) {
         return Ok(Ordering::Equal);
     }
-    near_one_order(p, q, a, b, upper)
+    near_one_gap(p, q, a, b, upper)
+        .map(sign)
         .or_else(|| integer_power(p, q, a, b, upper))
         .or_else(|| integer_power(q, p, b, a, upper).map(Ordering::reverse))
         .ok_or(MathError::Singular)
@@ -379,11 +392,25 @@ impl<T: Real> MarshallOlkinCopula<T> {
             } else {
                 (q, p, b, a, y, v, u)
             };
-            let n = 1. - k.val();
-            let z = n * xx;
-            let power = (-z).exp();
+            let dep = k.val() * xx;
+            let power = || (-(1. - k.val()) * xx).exp();
             let val = if mode == Mode::Joint {
-                (vv * power).clamp((c.min(d) - (1. - c.max(d))).max(0.), c.min(d))
+                // C = uv exp(min(a x,b y)). Add the dependence premium
+                // to the product near independence. A log/exp round trip
+                // can otherwise put C below uv for small positive loadings.
+                let product = c * d;
+                let joint = if dep <= 0.5 && product.is_normal() {
+                    c.mul_add(d, product * dep.exp_m1())
+                } else if dep <= 0.5 {
+                    let premium = scaled_exp_m1(w(k.val()) * neglog(r.val(), false));
+                    f64::sum_products(&[(w(1.), [c, d]), (premium, [c, d])])
+                } else if xx > 4. || !product.is_normal() {
+                    let e = (w(1.) - w(k.val())) * neglog(r.val(), false);
+                    (w(vv) * dd_exp_coeff(-e)).to_f64()
+                } else {
+                    vv * power()
+                };
+                joint.clamp(product, c.min(d))
             } else if mode == Mode::Conditional && side != Ordering::Less {
                 dd_exp_coeff(-(w(1.) - w(k.val())) * neglog(r.val(), false)).to_f64()
             } else if mode == Mode::Conditional {
@@ -392,9 +419,18 @@ impl<T: Real> MarshallOlkinCopula<T> {
                 .to_f64()
                 .clamp(0., 1.)
             } else {
-                let dep = k.val() * xx;
-                let cv = vv * power;
-                if dep < f64::MIN_POSITIVE && c * d < f64::MIN_POSITIVE {
+                let cv = vv * power();
+                if r.val().is_subnormal() {
+                    // J = r - (1-s)(1-(1-r)^(1-k)). A quadratic term
+                    // below the grid still resolves exact half-unit ties.
+                    let (u, v, a) = (r.val(), s.val(), w(k.val()));
+                    let b = w(1.) - a;
+                    f64::sum_products(&[
+                        (a, [u, 1., 1.]),
+                        (b, [u, v, 1.]),
+                        (-a * b * 0.5, [u, u, 1. - v]),
+                    ])
+                } else if dep < f64::MIN_POSITIVE && c * d < f64::MIN_POSITIVE {
                     (w(c) * d + w(k.val()) * xx * cv).to_f64()
                 } else {
                     c.mul_add(d, cv * (-(-dep).exp_m1()))
@@ -616,6 +652,57 @@ fn least(guess: W, pass: impl Fn(f64) -> Result<bool, MathError>) -> Result<f64,
     Ok(f64::from_bits(hi))
 }
 impl MarshallOlkinCopula<f64> {
+    /// Signed operational time of the first issuer less the second. Inputs
+    /// are cumulative default probabilities and nonnegative shock intensities
+    /// in units of the private shock rate. An unresolved ordering is singular.
+    #[doc(hidden)]
+    pub fn operational_clock_difference(
+        p: f64,
+        q: f64,
+        systemic: f64,
+        sector_p: f64,
+        sector_q: f64,
+    ) -> Result<W, MathError> {
+        check_unit_prob(p, q)?;
+        if p == 1. || q == 1. {
+            return Err(MathError::NotBracketed);
+        }
+        for rate in [systemic, sector_p, sector_q] {
+            check_param_range(rate, 0., f64::MAX)?;
+        }
+        let shared = w(1.) + w(systemic);
+        let (a, b) = (shared + w(sector_q), shared + w(sector_p));
+        let x = neglog(p, true);
+        if p == q {
+            return Ok(x * (w(sector_q) - w(sector_p)) / a / b);
+        }
+        if p == 0. || q == 0. {
+            return Ok(x / b - neglog(q, true) / a);
+        }
+        // (a x − b y)/(ab), retaining the small sector difference even
+        // when both total rates round to the same number.
+        let diff_rate = w(sector_q) - w(sector_p);
+        let (l, r) = local_terms_with_difference(p, q, a, b, diff_rate, true, x);
+        let d = l + r;
+        let diff = if resolved(d, scale(l).max(scale(r))).is_some() {
+            d
+        } else if let Some((i, j)) = log_multiplicities(p, q, true) {
+            // Cancel dominant terms before adding small intensities. A
+            // tiny additional shock can put a contact on either side.
+            let mut terms = [
+                w(i - j),
+                w(systemic) * (i - j),
+                w(sector_q) * i,
+                -w(sector_p) * j,
+            ];
+            terms.sort_by_key(|v| std::cmp::Reverse(scale(*v)));
+            terms.into_iter().fold(W::ZERO, |s, t| s + t) * x / i
+        } else {
+            near_one_gap(p, q, a, b, true).ok_or(MathError::Singular)?
+        };
+        Ok(diff / a / b)
+    }
+
     fn at(&self, u: f64, x: W) -> Result<MarshallOlkinAtom, MathError> {
         let (a, b) = (self.a1, self.a2);
         let k = w(a) * x / b;

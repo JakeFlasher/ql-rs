@@ -586,7 +586,7 @@ fn stochastic_sample_law_is_not_manufactured_from_hestons_two_moments() {
         0.02737962730221485,
         3e-11,
     );
-    // More than two unfinished stochastic returns remain declined for nonlinear claims,
+    // More than two unfinished stochastic returns use the CTMC approximation,
     // while the unbounded linear variance swap still prices exactly.
     let c3 = DatedVarianceSwap::new(
         index(),
@@ -960,4 +960,375 @@ fn small_explosion_radius_active_zero_variance_dual_and_deep_otm_centered_nonneg
         assert!(fl.floor_rate.unwrap() >= 0.0 && fl.npv >= 0.0);
         assert!(cp.cap_rate.unwrap() >= 0.0 && cp.npv >= 0.0);
     }
+}
+
+#[test]
+fn one_squared_return_keeps_small_floor_cash_and_density() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let dc = DayCounter::Act365Fixed;
+    let variance = EquityVarianceCurve::new(d(0), dc.clone(), vec![(d(365), c(0.04))]).unwrap();
+    let value = |drift, h, n| {
+        let trade = DatedVarianceSwap::new(
+            index(),
+            VarianceObservations::Sampled(vec![d(0), d(365)]),
+            d(365),
+            VarianceAnnualization::Elapsed(dc.clone()),
+            c(0.04),
+            c(n),
+        )
+        .unwrap();
+        let r = funding(0, D::variable(0.02 + drift, 1));
+        trade
+            .price_nonlinear(
+                d(0),
+                SwapValuationDates::at(d(0)),
+                &funding(0, c(0.)),
+                &VarianceSwapMarket {
+                    spot: Some(c(100.)),
+                    todays_close: VarianceTodayClose::SpotIfUnpublished,
+                    financing: Some(&r),
+                    dynamics: Some(VarianceDynamics::Deterministic(&variance)),
+                    ..market()
+                },
+                Floor {
+                    level: D::variable(h, 0),
+                },
+                Default::default(),
+            )
+            .unwrap()
+    };
+
+    // As h tends to zero, P(X² < h) ~ 2 sqrt(h) p_X(0) for X ~ N(mu, .04).
+    for (h, n) in [
+        (4e-22_f64, 1e100),
+        (4e-122, 1e100),
+        (4e-222, 1e100),
+        (4e-310, 1e152),
+        (f64::from_bits(1), 1e100),
+    ] {
+        let x = value(0., h, n);
+        let density = 1. / (0.2 * std::f64::consts::TAU.sqrt());
+        let delta = 2. * h.sqrt() * density;
+        let floor = x.floor_rate.unwrap();
+        close(floor.d1[0] / delta, 1., 1e-13);
+        close(floor.d2[0][0] / (density / h.sqrt()), 1., 1e-13);
+        let cash = h * n * delta * (2. / 3.);
+        close(x.npv.val, cash, cash * 1e-13 + f64::from_bits(1));
+        close(x.npv.d2[0][0] / (n * density / h.sqrt()), 1., 1e-13);
+        assert_eq!(x.evaluations, 0);
+    }
+
+    // Independent integration of (h−x²) p_X(x) between its two roots.
+    let f = value(0.1, 0.0016, 1.).floor_rate.unwrap();
+    close(f.val, 0.00014976523403558087, 2e-18);
+    close(f.d1[0], 0.14012492558797435, 2e-15);
+    close(f.d1[1], -0.0003714322800897382, 1e-17);
+    close(f.d2[0][0], 43.352609301705334, 5e-13);
+    close(f.d2[0][1], -0.34566941046881414, 5e-15);
+    close(f.d2[1][1], -0.002793151645034559, 5e-17);
+}
+
+#[test]
+fn deterministic_variance_hurdles_preserve_the_linear_cash_units() {
+    let c = DayCounter::Act365Fixed;
+    let zero = funding(0, 0.);
+    let curve =
+        EquityVarianceCurve::new(d(0), c.clone(), vec![(d(365), f64::from_bits(1))]).unwrap();
+    let model = cir(0.035, 800., 0., 0., 0.);
+    let n = 1e300_f64;
+    let dates = SwapValuationDates::at(d(0));
+    for (a, b, law, expected) in [
+        (
+            0,
+            1,
+            VarianceDynamics::Deterministic(&curve),
+            f64::from_bits(1) * n,
+        ),
+        (
+            365,
+            730,
+            VarianceDynamics::Heston {
+                model: &model,
+                origin: d(0),
+                clock: &c,
+                observed_variance: None,
+            },
+            (n.ln() - 800.).exp() * 0.035 / 800.,
+        ),
+    ] {
+        for sampled in [false, true] {
+            let observations = if sampled {
+                VarianceObservations::Sampled(vec![d(a), d(b)])
+            } else {
+                VarianceObservations::Continuous {
+                    start: d(a),
+                    end: d(b),
+                }
+            };
+            let trade = DatedVarianceSwap::new(
+                index(),
+                observations,
+                d(b),
+                VarianceAnnualization::Elapsed(c.clone()),
+                0.,
+                n,
+            )
+            .unwrap();
+            let m = VarianceSwapMarket {
+                dynamics: Some(law),
+                spot: Some(100.),
+                todays_close: VarianceTodayClose::SpotIfUnpublished,
+                financing: Some(&zero),
+                ..market()
+            };
+            let linear = trade.price(d(0), dates, &zero, &m).unwrap();
+            let value = |p| {
+                trade
+                    .price_nonlinear(d(0), dates, &zero, &m, p, Default::default())
+                    .unwrap()
+            };
+            for p in [
+                Cap { level: 0. },
+                CappedFlooredSwap {
+                    floor: Some(0.),
+                    cap: Some(1.),
+                },
+            ] {
+                let x = value(p);
+                assert_eq!(x.fair_variance, linear.fair_variance);
+                assert_eq!(x.payment_amount, linear.payment_amount);
+                close(x.npv / expected, 1., 6e-14);
+            }
+            let v = value(VolatilitySwap {
+                strike_vol: 0.,
+                signed_notional_per_decimal_vol: 1e160,
+            });
+            // The sampled volatility is the absolute Gaussian move. Its
+            // drift is negligible at these variance scales.
+            let ratio = if sampled {
+                (2. / std::f64::consts::PI).sqrt()
+            } else {
+                1.
+            };
+            close(v.npv / (expected.sqrt() * 1e10), ratio, 6e-14);
+            if sampled && a == 0 {
+                let at_money = value(Cap {
+                    level: f64::from_bits(1),
+                });
+                // E[(Z²−1)+] = 2 phi(1), though even the rate rounds to zero.
+                close(
+                    at_money.payment_amount / expected,
+                    2. * 1_f64.norm_pdf(),
+                    1e-14,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn subnormal_gaussian_hurdles_keep_absolute_and_relative_strike_slopes() {
+    use ql_ad::TapeScope;
+    fn price<T: Real>(h: T, cap: bool) -> T {
+        let c = T::from_f64;
+        let dc = DayCounter::Act365Fixed;
+        let curve = EquityVarianceCurve::new(d(0), dc.clone(), vec![(d(365), c(h.val()))]).unwrap();
+        let t = DatedVarianceSwap::new(
+            index(),
+            VarianceObservations::Sampled(vec![d(0), d(1)]),
+            d(1),
+            VarianceAnnualization::Elapsed(dc),
+            c(0.),
+            c(1e300),
+        )
+        .unwrap();
+        let zero = funding(0, c(0.));
+        t.price_nonlinear(
+            d(0),
+            SwapValuationDates::at(d(0)),
+            &zero,
+            &VarianceSwapMarket {
+                spot: Some(c(100.)),
+                todays_close: VarianceTodayClose::SpotIfUnpublished,
+                financing: Some(&zero),
+                dynamics: Some(VarianceDynamics::Deterministic(&curve)),
+                ..market()
+            },
+            if cap {
+                Cap { level: h }
+            } else {
+                Floor { level: h }
+            },
+            Default::default(),
+        )
+        .unwrap()
+        .npv
+    }
+
+    // At level h, RV/h tends to Z². The cap slope is −P(|Z|>1).
+    for cap in [false, true] {
+        let h = f64::from_bits(1);
+        let x = price(Dual { val: h, d: [1., h] }, cap);
+        let slope = if cap { 0. } else { 1. } - 2. * (-1_f64).norm_cdf();
+        close(x.d[0] / 1e300, slope, 2e-15);
+        close(x.d[1] / (h * 1e300), slope, 2e-15);
+        let guard = TapeScope::guard();
+        let k = TapeScope::with_active(|t| t.variable(h));
+        let y = price(k, cap);
+        let g = TapeScope::gradient_from(y);
+        close(g.get(k.idx as usize) / 1e300, slope, 2e-15);
+        drop(guard);
+    }
+}
+
+#[test]
+fn stiff_heston_reset_distinguishes_projected_and_observed_variance() {
+    let c = DayCounter::Act365Fixed;
+    let zero = funding(0, 0.);
+    let r = funding(0, 0.02);
+    let k = 1e20;
+    // At rho=1 and sigma=2*k the log martingale loading reduces to
+    // exp(−k(T−s)). The financing exactly offsets half the integrated mean.
+    let model = cir(0.04, k, 0.04, 2. * k, 1.);
+    let mark = |start, today, observed| {
+        let t = DatedVarianceSwap::new(
+            index(),
+            VarianceObservations::Sampled(vec![d(start), d(start + 365)]),
+            d(start + 365),
+            VarianceAnnualization::Elapsed(c.clone()),
+            0.,
+            k,
+        )
+        .unwrap();
+        let m = VarianceSwapMarket {
+            spot: Some(100.),
+            todays_close: VarianceTodayClose::SpotIfUnpublished,
+            financing: Some(&r),
+            dynamics: Some(VarianceDynamics::Heston {
+                model: &model,
+                origin: d(0),
+                clock: &c,
+                observed_variance: observed,
+            }),
+            ..market()
+        };
+        t.price(d(today), SwapValuationDates::at(d(today)), &zero, &m)
+            .unwrap()
+            .npv
+    };
+    close(mark(0, 0, None), 0.02, 1e-16);
+    // The projected reset contributes Var(V_start)/(4*k²), doubling the
+    // log-return variance. Observing the state removes that term.
+    close(mark(365, 0, None), 0.04, 1e-16);
+    close(mark(365, 365, Some(0.04)), 0.02, 1e-16);
+
+    let frozen = PiecewiseTimeDependentHestonModel::new(
+        0.04,
+        vec![0., 1., 2.],
+        vec![
+            PtdHestonPiece {
+                kappa: k,
+                theta: 0.04,
+                sigma_v: 0.5,
+                rho: 0.,
+            },
+            PtdHestonPiece {
+                kappa: 0.,
+                theta: 0.,
+                sigma_v: 0.,
+                rho: 0.,
+            },
+        ],
+    );
+    let t = DatedVarianceSwap::new(
+        index(),
+        VarianceObservations::Continuous {
+            start: d(365),
+            end: d(730),
+        },
+        d(730),
+        VarianceAnnualization::Elapsed(c.clone()),
+        0.04,
+        k.sqrt(),
+    )
+    .unwrap();
+    let m = VarianceSwapMarket {
+        dynamics: Some(VarianceDynamics::Heston {
+            model: &frozen,
+            origin: d(0),
+            clock: &c,
+            observed_variance: None,
+        }),
+        ..market()
+    };
+    let p = t
+        .price_nonlinear(
+            d(0),
+            SwapValuationDates::at(d(0)),
+            &zero,
+            &m,
+            Cap { level: 0.04 },
+            Default::default(),
+        )
+        .unwrap();
+    // Frozen I=V_start. For the stationary CIR gamma law the ATM call is
+    // sd/sqrt(2*pi) up to relative O(1/k), where sd²=0.04*0.5²/(2*k).
+    close(p.npv, (0.005 / std::f64::consts::TAU).sqrt(), 2e-15);
+}
+
+#[test]
+fn nonlinear_wing_trials_restore_the_tape_and_preserve_the_strike_hessian() {
+    use ql_ad::{TapeScope, TapeVar};
+    let guard = TapeScope::guard_with_hessian();
+    let [v, k] = TapeScope::with_active(|t| [t.input(0.04), t.input(0.07)]);
+    let c = TapeVar::from_f64;
+    let dc = DayCounter::Act365Fixed;
+    let zero = funding(0, c(0.));
+    let model = cir(v, c(1.3), c(0.04), c(0.04), c(-0.75));
+    let m = VarianceSwapMarket {
+        dynamics: Some(VarianceDynamics::Heston {
+            model: &model,
+            origin: d(0),
+            clock: &dc,
+            observed_variance: None,
+        }),
+        ..market()
+    };
+    let t = DatedVarianceSwap::new(
+        index(),
+        VarianceObservations::Continuous {
+            start: d(0),
+            end: d(365),
+        },
+        d(365),
+        VarianceAnnualization::Elapsed(dc.clone()),
+        c(0.04),
+        c(1e20),
+    )
+    .unwrap();
+    let price = |max_evaluations| {
+        t.price_nonlinear(
+            d(0),
+            SwapValuationDates::at(d(0)),
+            &zero,
+            &m,
+            Cap { level: k },
+            VarianceTransformOptions {
+                max_evaluations,
+                ..Default::default()
+            },
+        )
+    };
+    TapeScope::set_mark();
+    let before = TapeScope::with_active(|t| (t.len(), t.mark()));
+    assert!(matches!(price(32), Err(NonlinearVarianceError::WorkLimit)));
+    assert_eq!(before, TapeScope::with_active(|t| (t.len(), t.mark())));
+    let p = price(4096).unwrap();
+    let tape = guard.stop().unwrap();
+    assert_eq!(tape.mark(), before.1);
+    let (price, gradient, hessian) = tape.value_grad_and_hessian(&p.npv, &[v, k]);
+    close(price, 14.266645150508493, 3e-10);
+    close(gradient[1], -26607.936850152768, 1e-5);
+    close(hessian[1][1], 49171804.50697465, 0.01);
 }

@@ -38,7 +38,32 @@ fn build_quantlib_vpp_kluge_process() -> KlugeExtOuParams {
 }
 
 #[test]
-fn fd_kluge_ext_ou_spread_matches_quantlib_156c70ecb_and_monte_carlo() {
+fn spark_spread_expiring_today_is_intrinsic_with_an_inclusive_clock() {
+    let today = Date::EPOCH;
+    let value = FdKlugeExtOuSpreadEngine::new()
+        .price_dated(
+            &build_quantlib_vpp_kluge_process(),
+            OptionType::Call,
+            2.,
+            0.,
+            &[today],
+            false,
+            &FlatForwardCurve::new(today, 0.05),
+            &DayCounter::Act360IncludeLast,
+            None,
+            None,
+            5,
+            15,
+            10,
+            11,
+            FdSchemeConfig::hundsdorfer(),
+        )
+        .unwrap();
+    assert_eq!(value.npv, value.immediate_intrinsic);
+}
+
+#[test]
+fn kluge_spread_matches_fourier_europeans_quantlib_early_exercise_and_monte_carlo() {
     let process = build_quantlib_vpp_kluge_process();
     let engine = FdKlugeExtOuSpreadEngine::new();
     let dc = DayCounter::ActActIsda;
@@ -47,7 +72,9 @@ fn fd_kluge_ext_ou_spread_matches_quantlib_156c70ecb_and_monte_carlo() {
     let r_ts0 = FlatForwardCurve::with_day_counter(settle, 0.0, dc.clone());
     let r_ts5 = FlatForwardCurve::with_day_counter(settle, 0.05, dc.clone());
 
-    // 1. Exact `test-suite/vpp.cpp` European spark-spread Call (`K = 0, r = 0, 5x200x50x20`):
+    // QuantLib test-suite/vpp.cpp inputs. Independent European references
+    // condition on log gas, then invert E[P^s] (2G + K)^(1-s) / (s(s-1))
+    // on Re(s) = 1.25 and 1.65 using the Kluge spike MGF and 64 gas nodes.
     let eur_call = engine
         .price_dated(
             &process,
@@ -69,7 +96,7 @@ fn fd_kluge_ext_ou_spread_matches_quantlib_156c70ecb_and_monte_carlo() {
         .unwrap();
     assert_close(
         eur_call.npv,
-        26.466215075727629,
+        24.47907871131102,
         1e-7,
         "KLUGE_SPREAD_VPP_TEST",
     );
@@ -97,7 +124,7 @@ fn fd_kluge_ext_ou_spread_matches_quantlib_156c70ecb_and_monte_carlo() {
         .unwrap();
     assert_close(
         eur_put.npv,
-        27.741106262281502,
+        26.351129314563124,
         1e-7,
         "KLUGE_SPREAD_EUR_PUT_K5",
     );
@@ -162,7 +189,7 @@ fn fd_kluge_ext_ou_spread_matches_quantlib_156c70ecb_and_monte_carlo() {
         "KLUGE_SPREAD_AMER_CALL_K5",
     );
 
-    // European <= Bermudan <= American on identical `(K = 5, r = 0.05, 20x60x15x20)` grid:
+    // Exercise ordering for identical K = 5, r = 0.05.
     let eur_call_k5 = price_fd_kluge_ext_ou_spread(
         &process,
         &FdKlugeExtOuSpreadSpec::european(
@@ -210,7 +237,7 @@ fn fd_kluge_ext_ou_spread_matches_quantlib_156c70ecb_and_monte_carlo() {
 
     // Put-Call parity: C - P = exp(-r * T) * (F_power - H * F_gas - K) = exp(-0.02) * (55 - 44 - 10)
     let parity_rhs = (-r * mat).exp() * (55.0 - 2.0 * 22.0 - 10.0);
-    assert_close(fd_c - fd_p, parity_rhs, 1e-1, "3D PIDE Put-Call parity");
+    assert_close(fd_c - fd_p, parity_rhs, 1e-11, "European put-call parity");
 
     // Unbiased exact transition Monte Carlo (`100_000` paths):
     let n_mc = 100_000usize;
@@ -691,11 +718,72 @@ fn kirk_and_bjerksund_stensland_and_dated_spread_strips_match_quantlib_156c70ecb
 }
 
 #[test]
+fn dated_spread_with_one_fixed_leg_is_a_single_asset_option() {
+    // At F1=150, F2=100 and K=50 a call with the first leg fixed is an ATM put on F2.
+    let df = 0.97;
+    for (a, b, k, v1, v2, t1, t2, opt) in [
+        (150., 100., 50., 0.3, 0.6, 0., 1., OptionType::Call),
+        (100., 150., -50., 0.6, 0.3, 1., 0., OptionType::Put),
+    ] {
+        let expected = df * 100. * (2. * 0.3_f64.norm_cdf() - 1.);
+        for price in [
+            kirk_spread_option_dated::<f64>,
+            bjerksund_stensland_spread_option::<f64>,
+        ] {
+            let actual = price(a, b, k, v1, v2, 0.8, df, t1, t2, opt).unwrap();
+            assert_close(actual, expected, 3e-14, "one live Black leg");
+        }
+        let nx = if t1 == 0. { (1., 1e-200) } else { (1e-200, 1.) };
+        let actual = bachelier_spread_option(a, b, k, nx.0, nx.1, 0.8, df, t1, t2, opt).unwrap();
+        assert_close(
+            actual / 1e-200,
+            df * 0.0_f64.norm_pdf(),
+            1e-14,
+            "one live normal leg",
+        );
+    }
+}
+
+#[test]
 fn almost_matching_volatilities_retain_the_atm_spread_and_vega() {
     type D = Dual2<1>;
     let f = D::from_value(100.0);
     let v2 = D::variable(1.0 + 1e-8, 0);
     let sd = v2.val - 1.0;
+    for pv in [
+        ql_commodities::margrabe_exchange_option(
+            f,
+            f,
+            D::one(),
+            v2,
+            D::one(),
+            D::zero(),
+            D::one(),
+            D::one(),
+            D::one(),
+        ),
+        ql_commodities::kirk_spread_option(
+            f,
+            f,
+            D::zero(),
+            D::one(),
+            v2,
+            D::one(),
+            D::zero(),
+            D::one(),
+            OptionType::Call,
+        ),
+    ] {
+        let vega = 100.0 * (0.5 * sd).norm_pdf();
+        assert_close(pv.val, sd * vega, 1e-18, "same-date exchange");
+        assert_close(pv.d1[0], vega, 1e-12, "same-date exchange vega");
+        assert_close(
+            pv.d2[0][0],
+            -sd * vega / 4.0,
+            1e-13,
+            "same-date exchange volga",
+        );
+    }
     for opt in [OptionType::Call, OptionType::Put] {
         let normal = bachelier_spread_option(
             f,
@@ -806,7 +894,13 @@ fn dated_spread_checks_correlations_and_preserves_a_complete_hedge() {
                     today,
                     &dc,
                     model,
-                    |i, _, _, _| Ok(vols[i]),
+                    |i, _, t, _| {
+                        if t == 0. {
+                            Err(EnergyError::MissingMarket)
+                        } else {
+                            Ok(vols[i])
+                        }
+                    },
                     |i, j, _, _| {
                         Ok(D::from_value(match (i, j) {
                             (0, 1) => r01,
@@ -822,14 +916,63 @@ fn dated_spread_checks_correlations_and_preserves_a_complete_hedge() {
     let price = |strip: &DatedEnergySpreadStripOption<D>, model, rhos| {
         price_vols(strip, model, rhos, &[D::from_value(0.2); 3])
     };
+    let mut offset = strip.clone();
+    for (leg, weight) in offset.legs.iter_mut().zip([1e18, 0.01, -1e18]) {
+        leg.signed_weight = weight;
+    }
     for model in [
         EnergySpreadOptionModel::BjerksundStensland,
         EnergySpreadOptionModel::Kirk,
         EnergySpreadOptionModel::Bachelier,
     ] {
+        // The small middle fixing survives cancellation of the outer legs.
+        let fixed = price_vols(&offset, model, [1.; 3], &[D::zero(); 3]).unwrap();
+        assert_eq!(fixed.into_parts(), (1., [0.01], [[0.]]));
+        let vol = if model == EnergySpreadOptionModel::Bachelier {
+            1e-18
+        } else {
+            1e-20
+        };
+        // The first leg has a unit cash deviation. The Black price and
+        // its normal limit agree to machine precision at this log width.
+        for middle in [0., vol] {
+            let vols = [D::from_value(vol), D::from_value(middle), D::zero()];
+            let partial = price_vols(&offset, model, [1.; 3], &vols).unwrap();
+            assert_close(
+                partial.val,
+                1_f64.norm_cdf() + 1_f64.norm_pdf(),
+                1e-13,
+                "offset basket",
+            );
+        }
+        let all = price_vols(&offset, model, [1.; 3], &[D::from_value(vol); 3]).unwrap();
+        assert_close(all.val, 1., 1e-14, "co-moving basket");
+
         assert_eq!(
             price(&strip, model, [0.9, 0.9, -0.9]),
             Err(EnergyError::InvalidTerms)
+        );
+        for invalid in [
+            [1., 0.5, 0.5000001],
+            [0.5, 1., 0.5000001],
+            [0.5, 0.5000001, 1.],
+        ] {
+            assert_eq!(
+                price(&strip, model, invalid),
+                Err(EnergyError::InvalidTerms)
+            );
+        }
+        let tiny = price_vols(&strip, model, [1., 0.5, 0.5], &[D::from_value(1e-200); 3]).unwrap();
+        let scale = if model == EnergySpreadOptionModel::Bachelier {
+            1.
+        } else {
+            100.
+        };
+        assert_close(
+            tiny.val / 1e-200,
+            scale * 0.0_f64.norm_pdf(),
+            1e-12,
+            "tiny 3-leg spread",
         );
         let hedge = price(&strip, model, [1.0; 3]).unwrap();
         assert_eq!(hedge.val, 0.0);
@@ -850,6 +993,32 @@ fn dated_spread_checks_correlations_and_preserves_a_complete_hedge() {
             assert_close(pv.d2[0][0], 0.0, 1e-12, "exchange option gamma");
         }
     }
+
+    // Rounding the two sub-baskets to the same level does not make
+    // them identical. At a unit strike the projection retains time value.
+    let mut period = offset.periods()[0].clone();
+    period.strike.amount = D::one();
+    let residual = DatedEnergySpreadStripOption::new(
+        offset.legs,
+        "USD",
+        offset.strike_bridge,
+        offset.strike_fx,
+        vec![period],
+    )
+    .unwrap();
+    let p = price_vols(
+        &residual,
+        EnergySpreadOptionModel::BjerksundStensland,
+        [1.; 3],
+        &[D::one(); 3],
+    )
+    .unwrap();
+    assert_close(
+        p.val,
+        1_f64.norm_cdf() - 0.5,
+        1e-14,
+        "small basket residual",
+    );
 
     // At pairwise correlation -1/2, equal normal exposures sum to a constant.
     let mut atm = strip.periods()[0].clone();
@@ -935,6 +1104,26 @@ fn dated_spread_checks_correlations_and_preserves_a_complete_hedge() {
         )
         .unwrap()
     };
+    // A projected zero-time leg needs its forward but no volatility.
+    let dated = two_leg(0.0);
+    let mut period = dated.periods()[0].clone();
+    period.leg_fixing_dates[0] = today;
+    let spot_leg = DatedEnergySpreadStripOption::new(
+        dated.legs,
+        "USD",
+        dated.strike_bridge,
+        dated.strike_fx,
+        vec![period],
+    )
+    .unwrap();
+    let value = price(&spot_leg, EnergySpreadOptionModel::Kirk, [0.5; 3]).unwrap();
+    assert_close(
+        value.val,
+        100. * (2. * 0.1_f64.norm_cdf() - 1.),
+        1e-12,
+        "one live leg",
+    );
+
     let pv = price_vols(
         &two_leg(0.0),
         EnergySpreadOptionModel::Bachelier,
@@ -955,6 +1144,27 @@ fn dated_spread_checks_correlations_and_preserves_a_complete_hedge() {
         EnergySpreadOptionModel::Kirk,
         EnergySpreadOptionModel::BjerksundStensland,
     ] {
+        // The common forward seed moves both legs. The additional seed
+        // on a zero volatility changes the Margrabe width by -rho.
+        let first = D::variable(0., 0);
+        let second = D::from_value(0.2);
+        for vols in [[first, second], [second, first]] {
+            let price = price_vols(&two_leg(0.), model, [0.5; 3], &vols).unwrap();
+            let width = (first * first - first * 0.2 + 0.04).sqrt();
+            let expected = D::variable(100., 0) * ((width * 0.5).norm_cdf() * 2. - 1.);
+            assert_close(
+                price.d1[0],
+                expected.d1[0],
+                1e-12,
+                "zero lognormal volatility",
+            );
+            assert_close(
+                price.d2[0][0],
+                expected.d2[0][0],
+                1e-11,
+                "zero volatility curvature",
+            );
+        }
         let price_at = |vol| {
             price_vols(&shifted, model, [0.5; 3], &[vol, D::from_value(0.6)])
                 .unwrap()
@@ -1762,4 +1972,594 @@ fn red_team_heat_rate_subdims_small_vol_apo_hessian_and_swap_rollback() {
     let mut stopped: ArenaTape<f64> = guard.stop().expect("tape");
     stopped.clear();
     drop(stopped);
+}
+
+#[test]
+fn apo_zero_time_forecast_keeps_source_and_risk_but_has_no_variance() {
+    type D = Dual2<1>;
+    let today = Date::from_ymd(2025, 1, 1).unwrap();
+    let expiry = today.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    for spot in [100., -10.] {
+        let strike = (spot + 100.) / 2.;
+        let idx =
+            EnergyIndex::new("WTI", "USD", EnergyUnit::Barrel, EnergyPriceDomain::Signed).unwrap();
+        let bbl = StandardCommodityUnit::Native(EnergyUnit::Barrel);
+        let fwd = DatedCommodityPrices::new(
+            idx.clone(),
+            vec![today, expiry],
+            vec![D::variable(spot, 0), D::from_value(100.)],
+            EnergyExtrapolation::Reject,
+        )
+        .unwrap();
+        let history = EnergyFixings::new(idx.clone(), vec![(today, spot)]).unwrap();
+        let curve = FlatForwardCurve::new(today, D::zero());
+        let market = |policy| EnergyLegMarket {
+            index: Some(EnergyIndexMarket {
+                history: Some(&history),
+                forward: Some(&fwd),
+                today: policy,
+            }),
+            discount_currency: "USD",
+            discount: &curve,
+            discount_clock: &dc,
+        };
+        let trade = DatedEnergyAveragePriceOption::new(
+            idx,
+            None,
+            "USD",
+            EnergyFxTiming::Valuation,
+            CommodityPhysicalBridge::SameDimension,
+            CommodityPhysicalBridge::SameDimension,
+            vec![DatedEnergyApoPeriod {
+                start: today,
+                end: expiry,
+                payment_date: expiry,
+                quantity: 1.,
+                quantity_unit: bbl,
+                observations: [today, expiry]
+                    .map(|day| EnergyObservation {
+                        delivery_date: day,
+                        fixing_date: day,
+                        weight: 1.,
+                    })
+                    .to_vec(),
+                strike: CommodityMoneyQuote::new(D::from_value(strike), "USD", bbl).unwrap(),
+                option_type: OptionType::Call,
+            }],
+        )
+        .unwrap();
+        let price = |model, settle, market: &EnergyLegMarket<'_, D>| {
+            trade.price(
+                today,
+                "USD",
+                market,
+                SwapValuationDates::at(settle),
+                today,
+                &dc,
+                model,
+                |_, t, _| {
+                    if t == 0. {
+                        Err(EnergyError::MissingMarket)
+                    } else {
+                        Ok(D::from_value(0.8))
+                    }
+                },
+                |_| panic!("same currency"),
+            )
+        };
+        let mut expired = market(TodayFixing::Require);
+        expired.index = None;
+        let value = price(EnergyApoModel::turnbull_wakeman(), expiry, &expired).unwrap();
+        assert!(value.periods.is_empty());
+        assert_eq!(value.npv.into_parts(), D::zero().into_parts());
+        for model in [
+            EnergyApoModel::turnbull_wakeman(),
+            EnergyApoModel::vorst(),
+            EnergyApoModel::exact_moment_matched_lognormal(),
+            EnergyApoModel::bachelier(),
+        ] {
+            let known = price(model, today, &market(TodayFixing::Require)).unwrap();
+            let projected = price(model, today, &market(TodayFixing::Forecast)).unwrap();
+            let row = &projected.periods[0];
+            assert_eq!((row.realized_count, row.future_count), (0, 2));
+            assert_eq!(
+                (
+                    row.realized_prefix_average.val,
+                    row.future_expected_average.val,
+                    row.effective_strike.val
+                ),
+                (0., strike, strike)
+            );
+            // Half of one live ATM option. The zero-time forward shifts its strike.
+            let (expected, delta) = if matches!(model, EnergyApoModel::Bachelier { .. }) {
+                (0.4 * 0.0_f64.norm_pdf(), 0.25)
+            } else {
+                (
+                    50. * (2. * 0.4_f64.norm_cdf() - 1.),
+                    0.5 * (-0.4_f64).norm_cdf(),
+                )
+            };
+            assert_close(known.npv.val, expected, 1e-12, "published spot");
+            assert_close(projected.npv.val, expected, 1e-12, "projected spot");
+            assert_close(known.npv.d1[0], 0., 1e-14, "frozen fixing");
+            assert_close(projected.npv.d1[0], delta, 1e-13, "projected delta");
+        }
+    }
+}
+
+#[test]
+fn dated_average_and_spread_options_retain_positive_time_value_across_units() {
+    let today = Date::EPOCH;
+    let expiry = today.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let idx = EnergyIndex::new(
+        "WTI",
+        "USD",
+        EnergyUnit::Barrel,
+        EnergyPriceDomain::StrictlyPositive,
+    )
+    .unwrap();
+    let unit = StandardCommodityUnit::Native(EnergyUnit::Barrel);
+    let disc = FlatForwardCurve::with_day_counter(today, 0., dc.clone());
+    for (f, v) in [
+        (1e-150, 0.2),
+        (1e150, 0.2),
+        (100., 1e-20),
+        (100., 1e-200),
+        (100., 15.),
+        (100., 30.),
+        (100., 1e200),
+    ] {
+        let fwd = DatedCommodityPrices::new(
+            idx.clone(),
+            vec![today, expiry],
+            vec![f, f],
+            EnergyExtrapolation::Flat,
+        )
+        .unwrap();
+        let market = EnergyLegMarket {
+            index: Some(EnergyIndexMarket {
+                history: None,
+                forward: Some(&fwd),
+                today: TodayFixing::Forecast,
+            }),
+            discount_currency: "USD",
+            discount: &disc,
+            discount_clock: &dc,
+        };
+        let apo = DatedEnergyAveragePriceOption::new(
+            idx.clone(),
+            None,
+            "USD",
+            EnergyFxTiming::Valuation,
+            CommodityPhysicalBridge::SameDimension,
+            CommodityPhysicalBridge::SameDimension,
+            vec![DatedEnergyApoPeriod {
+                start: expiry.add_days(-1),
+                end: expiry,
+                payment_date: expiry,
+                quantity: 1.,
+                quantity_unit: unit,
+                observations: [expiry.add_days(-1), expiry]
+                    .map(|delivery_date| EnergyObservation {
+                        delivery_date,
+                        fixing_date: expiry,
+                        weight: 0.5,
+                    })
+                    .to_vec(),
+                strike: CommodityMoneyQuote::new(f, "USD", unit).unwrap(),
+                option_type: OptionType::Call,
+            }],
+        )
+        .unwrap();
+        let pv = |model| {
+            apo.price(
+                today,
+                "USD",
+                &market,
+                SwapValuationDates::at(today),
+                today,
+                &dc,
+                model,
+                |_, _, _| Ok(v),
+                |_| Ok(1.),
+            )
+            .unwrap()
+            .npv
+        };
+        // Two deliveries fixed on the same day have a single shock.
+        let black = ql_vol::black76_undiscounted(f, f, v, 1., true);
+        for model in [
+            EnergyApoModel::turnbull_wakeman(),
+            EnergyApoModel::vorst(),
+            EnergyApoModel::exact_moment_matched_lognormal(),
+        ] {
+            assert_close(pv(model) / black, 1., 1e-13, "one fixing");
+        }
+        assert_close(
+            pv(EnergyApoModel::bachelier()) / v,
+            0.0_f64.norm_pdf(),
+            1e-14,
+            "normal ATM",
+        );
+    }
+    for (f2, k, v) in [
+        (90., 10., 1e-20),
+        (100., 1e-17, 1e-20),
+        (100., -1e-17, 1e-20),
+        (90., 10., 1e-200),
+    ] {
+        let black = ql_vol::black76_with_difference(100., f2 + k, 100. - f2 - k, v, 1., true);
+        for price in [
+            kirk_spread_option_dated::<f64>,
+            bjerksund_stensland_spread_option::<f64>,
+        ] {
+            let actual = price(100., f2, k, v, 0., 0., 1., 1., 1., OptionType::Call).unwrap();
+            assert_close(actual / black, 1., 1e-12, "deterministic second leg");
+        }
+    }
+}
+
+#[test]
+fn energy_average_keeps_the_small_fixing_through_all_annual_volatility_models() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let today = Date::from_ymd(2025, 1, 1).unwrap();
+    let expiry = today.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let idx =
+        EnergyIndex::new("WTI", "USD", EnergyUnit::Barrel, EnergyPriceDomain::Signed).unwrap();
+    let bbl = StandardCommodityUnit::Native(EnergyUnit::Barrel);
+    let fwd = DatedCommodityPrices::new(
+        idx.clone(),
+        vec![today, expiry],
+        vec![D::variable(2., 0), c(2e20)],
+        EnergyExtrapolation::Reject,
+    )
+    .unwrap();
+    let history = EnergyFixings::new(idx.clone(), vec![(today, 2.)]).unwrap();
+    let curve = FlatForwardCurve::new(today, c(0.));
+    let trade = DatedEnergyAveragePriceOption::new(
+        idx,
+        None,
+        "USD",
+        EnergyFxTiming::Valuation,
+        CommodityPhysicalBridge::SameDimension,
+        CommodityPhysicalBridge::SameDimension,
+        vec![DatedEnergyApoPeriod {
+            start: today,
+            end: expiry,
+            payment_date: expiry,
+            quantity: 1.,
+            quantity_unit: bbl,
+            observations: [today, expiry]
+                .map(|day| EnergyObservation {
+                    delivery_date: day,
+                    fixing_date: day,
+                    weight: 1.,
+                })
+                .to_vec(),
+            strike: CommodityMoneyQuote::new(c(1e20), "USD", bbl).unwrap(),
+            option_type: OptionType::Call,
+        }],
+    )
+    .unwrap();
+    for policy in [TodayFixing::Require, TodayFixing::Forecast] {
+        let market = EnergyLegMarket {
+            index: Some(EnergyIndexMarket {
+                history: Some(&history),
+                forward: Some(&fwd),
+                today: policy,
+            }),
+            discount_currency: "USD",
+            discount: &curve,
+            discount_clock: &dc,
+        };
+        for model in [
+            EnergyApoModel::turnbull_wakeman(),
+            EnergyApoModel::vorst(),
+            EnergyApoModel::exact_moment_matched_lognormal(),
+            EnergyApoModel::bachelier(),
+        ] {
+            let value = trade
+                .price(
+                    today,
+                    "USD",
+                    &market,
+                    SwapValuationDates::at(today),
+                    today,
+                    &dc,
+                    model,
+                    |_, _, _| Ok(c(1e-22)),
+                    |_| panic!("same currency"),
+                )
+                .unwrap();
+            assert_close(value.npv.val, 1., 1e-14, "one-dollar exercise margin");
+            assert_close(
+                value.npv.d1[0],
+                if policy == TodayFixing::Forecast {
+                    0.5
+                } else {
+                    0.
+                },
+                1e-14,
+                "publication risk",
+            );
+        }
+    }
+}
+
+#[test]
+fn kluge_spread_identical_legs_keep_zero_value_and_tie_greeks() {
+    let p = ExtOuWithJumpsParams::new(0., 0., 1., 0.4, 0., 0., 0., 2.);
+    let engine = FdKlugeExtOuSpreadEngine::new();
+    let identical = KlugeExtOuParams::new(p, p.ou_params(), 1.);
+    for n in [10, 21, 30, 51] {
+        let eur = FdKlugeExtOuSpreadSpec::european(OptionType::Call, 1., 0., 1., 0.)
+            .with_grids(10, n, 3, n);
+        let amer = FdKlugeExtOuSpreadSpec {
+            exercise: FdExerciseStyle::American {
+                start_time: 0.,
+                maturity: 1.,
+            },
+            ..eur.clone()
+        };
+        let berm = FdKlugeExtOuSpreadSpec {
+            exercise: FdExerciseStyle::Bermudan {
+                exercise_times: vec![0.5, 1.],
+            },
+            ..eur.clone()
+        };
+        for spec in [&eur, &amer, &berm] {
+            let res = engine.price(&identical, spec).unwrap();
+            assert_eq!(res.npv, 0., "identical legs n={n}: {res:?}");
+            assert_eq!([res.d_dx0, res.d_dy0, res.d_du0], [0., 0., 0.]);
+        }
+    }
+}
+
+#[test]
+fn near_parallel_ou_factors_preserve_the_bermudan_exercise_bounds() {
+    let p = ExtOuWithJumpsParams::new(0., 0., 1., 0.4, 0., 0., 0., 2.);
+    let price = |power, rho: f64, kappa: f64, strike: f64, ng| {
+        let model = KlugeExtOuParams::new(power, ExtendedOuParams::new(0., kappa, 0.4, 0.), rho);
+        let spec = FdKlugeExtOuSpreadSpec {
+            exercise: FdExerciseStyle::Bermudan {
+                exercise_times: vec![0.5, 1.],
+            },
+            ..FdKlugeExtOuSpreadSpec::european(OptionType::Call, 1., strike, 1., 0.)
+                .with_grids(10, 21, 11, ng)
+        };
+        let report = FdKlugeExtOuSpreadEngine::new()
+            .price(&model, &spec)
+            .unwrap();
+        assert_eq!(
+            report.npv,
+            price_fd_kluge_ext_ou_spread(&model, &spec).unwrap()
+        );
+        report.npv
+    };
+    for rho in [
+        std::f64::consts::FRAC_1_SQRT_2,
+        0.99,
+        0.9999,
+        1_f64.next_down(),
+        -0.95,
+    ] {
+        let european = |t| {
+            let sd = p.ou_params().std_deviation(t);
+            let d = sd * ((1. - rho) / 2.).sqrt();
+            (0.5 * sd * sd).exp() * (2. * ql_math::norm_cdf(d) - 1.)
+        };
+        let a = european(0.5);
+        let b = european(1.);
+        // A single exercise can take either European, but never both.
+        for ng in [21, 41] {
+            let v = price(p, rho, 1., 0., ng);
+            assert!((a.max(b)..=a + b).contains(&v), "{rho} {ng}: {a} {b} {v}");
+        }
+    }
+    // Common Brownian motion with different decay speeds still leaves a spread.
+    let v = price(p, 1., 2., 0., 21);
+    assert!((0.04271685..=0.06657037).contains(&v), "{v}");
+    for (rho, kappa, strike) in [(0.9, 1., 0.75), (0.99, 2., 1.)] {
+        let v = price(p, rho, kappa, strike, 21);
+        assert!(v >= 0., "{rho} {kappa} {strike}: {v}");
+    }
+    // Independent two-date control. At the first date, condition on
+    // X-G and integrate the crossing of intrinsic and Margrabe
+    // continuation over the independent X+G. Then integrate X-G.
+    let boundary = std::f64::consts::FRAC_1_SQRT_2;
+    let no_jump = price(p, boundary, 1., 0., 21);
+    assert_close(no_jump, 0.09874665322, 8e-4, "two-date control");
+    let almost = ExtOuWithJumpsParams {
+        beta: 4.,
+        jump_intensity: 1e-10,
+        eta: 3.,
+        ..p
+    };
+    assert_close(
+        price(almost, boundary, 1., 0., 21),
+        no_jump,
+        1e-8,
+        "vanishing jumps",
+    );
+    let active = ExtOuWithJumpsParams {
+        jump_intensity: 0.5,
+        ..almost
+    };
+    for rho in [boundary, 0.75] {
+        let below = price(active, rho - 1e-9, 1., 0., 21);
+        let above = price(active, rho + 1e-9, 1., 0., 21);
+        assert_close(below, above, 1e-8, "continuous correlation");
+    }
+
+    // At rho=1 the payoff is exp(X) * (exp(Y)-1). At 0.5 the two
+    // exercise alternatives are exponentials in X with a single crossing.
+    // Integrate over X analytically, then over the first-date Erlang mixture.
+    let target = 0.08611706647048449;
+    let model = KlugeExtOuParams::new(active, active.ou_params(), 1.);
+    let mut previous = f64::INFINITY;
+    for (steps, n) in [(20, 21), (40, 41), (80, 61)] {
+        let spec = FdKlugeExtOuSpreadSpec {
+            exercise: FdExerciseStyle::Bermudan {
+                exercise_times: vec![0.5, 1.],
+            },
+            ..FdKlugeExtOuSpreadSpec::european(OptionType::Call, 1., 0., 1., 0.)
+                .with_grids(steps, n, n, n)
+        };
+        let v = price_fd_kluge_ext_ou_spread(&model, &spec).unwrap();
+        let error = (v - target).abs();
+        assert!(error < previous, "grid {n}, price {v}");
+        previous = error;
+    }
+    assert!(previous < 0.0025);
+}
+
+#[test]
+fn many_small_power_jumps_keep_their_continuous_probability_mass() {
+    // Condition on an Erlang count, Poisson for beta=0 or negative binomial
+    // with p=exp(-beta) and shape lambda/beta. Integrate each truncated
+    // Erlang payoff with rates eta*exp(beta) and eta*exp(beta)-1.
+    for (beta, eta, put, delta) in [
+        (0., 5000., 0.013463759748996, -0.9843940606762),
+        (1., 3160., 0.014077852700485, -0.98831491755535),
+    ] {
+        let power = ExtOuWithJumpsParams::new(0., 0., 0., 0., 0., beta, 5000., eta);
+        let model = KlugeExtOuParams::new(power, power.ou_params(), 0.);
+        let spec = FdKlugeExtOuSpreadSpec::european(OptionType::Put, 0., 2.7, 1., 0.);
+        let res = FdKlugeExtOuSpreadEngine::new()
+            .price(&model, &spec)
+            .unwrap();
+        assert_close(res.npv, put, 1e-10, "Erlang mixture put");
+        assert_close(res.d_dx0, delta, 1e-9, "Erlang mixture power sensitivity");
+    }
+    // A unit quadrature step cannot advance near sqrt(lambda)=1e16.
+    let power = ExtOuWithJumpsParams::new(0., 0., 0., 0., 0., 0., 1e32, 1e32);
+    let model = KlugeExtOuParams::new(power, power.ou_params(), 0.);
+    let spec = FdKlugeExtOuSpreadSpec::european(OptionType::Put, 0., 2.7, 1., 0.);
+    assert!(matches!(
+        price_fd_kluge_ext_ou_spread(&model, &spec),
+        Err(ql_commodities::CommodityError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn kluge_spread_shot_european_zero_jump_heavy_tail_and_tie_atom() {
+    let engine = FdKlugeExtOuSpreadEngine::new();
+
+    // 1. Zero-jump with eta <= 1.0 must succeed cleanly for both Call and Put.
+    for eta in [0.8, 1.0] {
+        let power = ExtOuWithJumpsParams::new(0., 0., 1., 0.3, 0., 2., 0., eta);
+        let gas = ExtendedOuParams::new(0., 1., 0.2, 0.);
+        let model = KlugeExtOuParams::new(power, gas, 0.4);
+        let call_spec = FdKlugeExtOuSpreadSpec::european(OptionType::Call, 1., 0.1, 1., 0.03);
+        let put_spec = FdKlugeExtOuSpreadSpec {
+            option_type: OptionType::Put,
+            ..call_spec.clone()
+        };
+        let call = engine.price(&model, &call_spec).unwrap();
+        let put = engine.price(&model, &put_spec).unwrap();
+        let fp = power.forward_price(1., 0.).unwrap();
+        let fg = gas.forward_price(1., 0.).unwrap();
+        let df = (-0.03_f64).exp();
+        assert!(call.npv.is_finite() && put.npv.is_finite());
+        assert_close(
+            call.npv - put.npv,
+            (fp - fg - 0.1) * df,
+            1e-12,
+            "zero-jump eta<=1 parity",
+        );
+    }
+
+    // 2. Active-jump with eta <= 1.0: Call is rejected, Put is finite and bounded.
+    let heavy_p = ExtOuWithJumpsParams::new(0., 0., 1., 0.2, 0., 2., 1., 0.8);
+    let heavy_g = ExtendedOuParams::new(0., 1., 0.2, 0.);
+    let heavy_m = KlugeExtOuParams::new(heavy_p, heavy_g, 0.3);
+    let heavy_call = FdKlugeExtOuSpreadSpec::european(OptionType::Call, 1., 0.5, 1., 0.);
+    assert!(matches!(
+        engine.price(&heavy_m, &heavy_call),
+        Err(ql_commodities::CommodityError::InvalidInput(_))
+    ));
+    let heavy_put = FdKlugeExtOuSpreadSpec {
+        option_type: OptionType::Put,
+        ..heavy_call
+    };
+    let put_res = engine.price(&heavy_m, &heavy_put).unwrap();
+    let put_cap = heavy_g.forward_price(1., 0.).unwrap() + 0.5;
+    assert!(
+        put_res.npv.is_finite() && (0. ..=put_cap).contains(&put_res.npv),
+        "heavy-tail put out of bounds: {put_res:?}"
+    );
+
+    // 3. Deterministic tie-atom (sigma_x == sigma_g == 0, K == 0, fp == fg): tie retains continuation.
+    let tie_p = ExtOuWithJumpsParams::new(0., 0., 1., 0., 0., 10., 5., 1.1);
+    let tie_g = ExtendedOuParams::new(0., 1., 0., 0.);
+    let tie_m = KlugeExtOuParams::new(tie_p, tie_g, 0.);
+    let tie_spec = FdKlugeExtOuSpreadSpec::european(OptionType::Call, 1., 0., 1., 0.);
+    let tie_res = engine.price(&tie_m, &tie_spec).unwrap();
+    assert_close(tie_res.npv, 2.316556346679846, 1e-12, "tie atom npv");
+    assert_close(tie_res.d_dx0, 1.2176141432535157, 1e-12, "tie atom d_dx0");
+    assert_close(
+        tie_res.d_dy0,
+        0.00015026552287208654,
+        1e-12,
+        "tie atom d_dy0",
+    );
+    assert_close(tie_res.d_du0, -0.36540068899477596, 1e-12, "tie atom d_du0");
+
+    // 4. Rank-1 Margrabe tie-atom (rho == 1, sigma_x == sigma_g > 0, K == 0, fp == fg) with jumps.
+    let mar_p = ExtOuWithJumpsParams::new(0., 0., 1., 0.4, 0., 4., 2., 2.5);
+    let mar_g = ExtendedOuParams::new(0., 1., 0.4, 0.);
+    let mar_m = KlugeExtOuParams::new(mar_p, mar_g, 1.);
+    let mar_call = engine.price(&mar_m, &tie_spec).unwrap();
+    let mar_put = engine
+        .price(
+            &mar_m,
+            &FdKlugeExtOuSpreadSpec {
+                option_type: OptionType::Put,
+                ..tie_spec.clone()
+            },
+        )
+        .unwrap();
+    let f_mar = mar_p.forward_price(1., 0.).unwrap();
+    let fg_mar = mar_g.forward_price(1., 0.).unwrap();
+    let atom = (-2.0_f64).exp();
+    assert_close(mar_call.npv, f_mar - fg_mar, 1e-12, "Margrabe jump call");
+    assert_close(mar_put.npv, 0., 1e-14, "Margrabe jump put");
+    assert_close(
+        mar_call.d_dx0,
+        (f_mar - atom * fg_mar) * (-1.0_f64).exp(),
+        1e-12,
+        "Margrabe tie d_dx0",
+    );
+    assert_close(
+        mar_call.d_du0,
+        -(1. - atom) * fg_mar * (-1.0_f64).exp(),
+        1e-12,
+        "Margrabe tie d_du0",
+    );
+
+    // 5. Negative strikes (including fg + k == 0 and fg + k < 0) preserve finite prices and parity.
+    let neg_m = build_quantlib_vpp_kluge_process();
+    let fp_neg = neg_m.power.forward_price(0.5, 0.).unwrap();
+    let fg_neg = 2. * neg_m.gas.forward_price(0.5, 0.).unwrap();
+    for k in [-fg_neg, -2. * fg_neg] {
+        let cs = FdKlugeExtOuSpreadSpec::european(OptionType::Call, 2., k, 0.5, 0.04);
+        let ps = FdKlugeExtOuSpreadSpec {
+            option_type: OptionType::Put,
+            ..cs.clone()
+        };
+        let cv = engine.price(&neg_m, &cs).unwrap();
+        let pv = engine.price(&neg_m, &ps).unwrap();
+        let df = (-0.02_f64).exp();
+        assert_close(
+            cv.npv - pv.npv,
+            (fp_neg - fg_neg - k) * df,
+            1e-11,
+            "neg-strike parity",
+        );
+        assert!(cv.d_dx0.is_finite() && pv.d_du0.is_finite());
+    }
 }

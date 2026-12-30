@@ -49,8 +49,8 @@ impl ArithmeticAsianRqmc {
                 self.scramble_seed + g,
             )
             .map_err(|_| ArithmeticAsianError::Invalid)?;
-            let mut average = 0.;
-            for j in 0..self.points_per_scramble {
+            let mut net = MonteCarloMoments::default();
+            for _ in 0..self.points_per_scramble {
                 genr.next_normal_point(&mut z)
                     .map_err(|_| ArithmeticAsianError::Numerical)?;
                 let normals = if let Some(b) = &bridge {
@@ -68,10 +68,11 @@ impl ArithmeticAsianRqmc {
                 let x = law.path(&mut observations, [1.], |k| {
                     [normals[2 * k], normals[2 * k + 1]]
                 })?;
-                average += (x - average) / f64::from(j + 1);
+                net.push(x[0])
+                    .map_err(|_| ArithmeticAsianError::Numerical)?;
             }
             replications
-                .push(average)
+                .push_replicate_mean(&net)
                 .map_err(|_| ArithmeticAsianError::Numerical)?;
         }
         replications

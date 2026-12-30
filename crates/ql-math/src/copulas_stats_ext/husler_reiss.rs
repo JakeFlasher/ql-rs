@@ -2,10 +2,10 @@
 //! QuantLib's strength θ is the reciprocal of the Gaussian-maxima parameter λ.
 use super::{HuslerReissCopula, check_param_range, check_unit_prob, clamp_prob_closed};
 use crate::copula_ev::{
-    EvMargins, Mode, boundary, centered_log, contact_ratio, decay, directional_geometry,
+    EvMargins, Family, Mode, boundary, centered_log, contact_ratio, decay, directional_geometry,
     independent, loss,
 };
-use crate::{MathError, copula_tangent::tangent_lift, normal_log_cdf, normal_mills_ratio};
+use crate::{MathError, normal_log_cdf, normal_mills_ratio};
 use ql_ad::{Real, ScaledJetCoeff as W};
 use std::f64::consts::FRAC_1_SQRT_2;
 
@@ -392,7 +392,7 @@ impl Geometry {
                 hh[3] = tang[3] - hh[1];
             }
         }
-        tangent_lift(args, value, g, hh, 1., tang)
+        Family::HuslerReiss(mass).lift(args, value, mode, g, hh, tang)
     }
 }
 
@@ -434,6 +434,12 @@ impl<T: Real> HuslerReissCopula<T> {
             return T::zero();
         }
         let k = 1. / x;
+        if T::derivative_order() > 2 {
+            return crate::copulas::at_value(
+                libm::erfc(k * FRAC_1_SQRT_2),
+                (-T::one() / t).norm_cdf() * 2.,
+            );
+        }
         let j = pdf(k) * 2. / x / x;
         let c = if (0.5..1.).contains(&x) {
             w((-2. * x).mul_add(x, 1.)) / x / x

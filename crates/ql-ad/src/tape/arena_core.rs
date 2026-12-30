@@ -1,6 +1,6 @@
-use super::checkpoint::checkpoints;
-use super::jet_hessian::{StaticMetadata, metadata, wide_propagate};
-use crate::scalar::WideVal;
+use super::checkpoint::{checkpoint_storage, checkpoints, plain_prefixes};
+use super::jet_hessian::{StaticMetadata, metadata, rounded_gradient, wide_propagate};
+use crate::scalar::{ScaledJetCoeff, WideVal};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -63,6 +63,173 @@ impl F64TapeView for f64 {
     #[inline]
     fn f64_adjoints(values: &mut [Self]) -> Option<&mut [f64]> {
         Some(values)
+    }
+}
+
+// Dual equality compares only primals, so a zero-valued weight or seed can
+// still carry derivatives through a forward-over-reverse sweep.
+trait AdjointWeight {
+    fn inactive(&self) -> bool;
+    fn cancel_opposites(&mut self, rhs: &mut Self);
+}
+
+impl<T: Default + PartialEq> AdjointWeight for T {
+    default fn inactive(&self) -> bool {
+        *self == T::default()
+    }
+    default fn cancel_opposites(&mut self, _rhs: &mut Self) {}
+}
+
+impl AdjointWeight for f64 {
+    #[inline]
+    fn cancel_opposites(&mut self, rhs: &mut Self) {
+        if self.is_sign_negative() != rhs.is_sign_negative() && self.is_finite() && rhs.is_finite()
+        {
+            (*self, *rhs) = crate::scalar::two_sum(*self, *rhs);
+        }
+    }
+}
+
+impl AdjointWeight for crate::F64x8 {
+    #[inline]
+    fn cancel_opposites(&mut self, rhs: &mut Self) {
+        use core::simd::{Select, prelude::SimdFloat};
+        let cancel =
+            self.is_finite() & rhs.is_finite() & (self.is_sign_negative() ^ rhs.is_sign_negative());
+        // Lane-wise TwoSum, retaining the low weight in the second edge.
+        let hi = *self + *rhs;
+        let b = hi - *self;
+        let lo = (*self - (hi - b)) + (*rhs - b);
+        *self = cancel.select(hi, *self);
+        *rhs = cancel.select(lo, *rhs);
+    }
+}
+
+impl<const N: usize> AdjointWeight for crate::Dual<N> {
+    fn inactive(&self) -> bool {
+        self.val == 0. && !crate::Real::has_nonzero_derivative_lanes(self)
+    }
+    fn cancel_opposites(&mut self, rhs: &mut Self) {
+        self.val.cancel_opposites(&mut rhs.val);
+        for i in 0..N {
+            self.d[i].cancel_opposites(&mut rhs.d[i]);
+        }
+    }
+}
+
+impl<const N: usize> AdjointWeight for crate::Dual2<N> {
+    fn inactive(&self) -> bool {
+        self.val == 0. && !crate::Real::has_nonzero_derivative_lanes(self)
+    }
+    fn cancel_opposites(&mut self, rhs: &mut Self) {
+        self.val.cancel_opposites(&mut rhs.val);
+        for i in 0..N {
+            self.d1[i].cancel_opposites(&mut rhs.d1[i]);
+            for j in 0..N {
+                self.d2[i][j].cancel_opposites(&mut rhs.d2[i][j]);
+            }
+        }
+    }
+}
+
+impl AdjointWeight for TapeVar<f64> {
+    fn inactive(&self) -> bool {
+        self.val == 0. && self.idx == CONST_IDX
+    }
+    fn cancel_opposites(&mut self, rhs: &mut Self) {
+        if self.idx == CONST_IDX && rhs.idx == CONST_IDX {
+            self.val.cancel_opposites(&mut rhs.val);
+        }
+    }
+}
+
+impl<T: crate::Real, const SECOND: bool> AdjointWeight for crate::Jet1<T, SECOND> {
+    fn inactive(&self) -> bool {
+        self.v.val() == 0. && !crate::Real::has_nonzero_derivative_lanes(self)
+    }
+    fn cancel_opposites(&mut self, rhs: &mut Self) {
+        self.v.cancel_opposites(&mut rhs.v);
+        self.dv.cancel_opposites(&mut rhs.dv);
+    }
+}
+
+// On the shared diagonal the partials are ll + 2lr + rr. Keep the
+// original edges if the result cannot be represented by two finite
+// weights. A later adjoint can still bring it back into range.
+fn shared_curvature([mut ll, lr, mut rr]: [f64; 3]) -> [f64; 3] {
+    ll.cancel_opposites(&mut rr);
+    if (lr < 0. && (ll > 0. || rr > 0.)) || (lr > 0. && (ll < 0. || rr < 0.)) {
+        let mut sum = WideVal::from_f64(ll);
+        sum.add_f64(lr);
+        sum.add_f64(lr);
+        sum.add_f64(rr);
+        let hi = sum.to_f64();
+        if hi.is_finite() {
+            sum.add_f64(-hi);
+            let lo = sum.to_f64();
+            sum.add_f64(-lo);
+            if sum.is_zero() {
+                return [hi, 0., lo];
+            }
+        }
+    }
+    [ll, lr, rr]
+}
+
+// If ordinary products leave range, replay with a separate binary exponent.
+// A bounded mantissa keeps long untagged tapes linear in time and space.
+// Tagged jets and their continuations still require exact WideVal contractions.
+pub(super) trait SweepScalar: Copy + Default + PartialEq {
+    fn seed(x: f64) -> Self;
+    fn rounded(self) -> f64;
+    fn plus(self, other: Self) -> Option<Self>;
+    fn weighted(self, other: Self) -> Option<Self>;
+    #[inline]
+    fn accumulate(self, seed: Self, weight: f64) -> Option<Self> {
+        self.plus(seed.weighted(Self::seed(weight))?)
+    }
+}
+
+impl SweepScalar for f64 {
+    #[inline]
+    fn seed(x: f64) -> Self {
+        x
+    }
+    #[inline]
+    fn rounded(self) -> f64 {
+        self
+    }
+    #[inline]
+    fn plus(self, b: Self) -> Option<Self> {
+        let sum = self + b;
+        (sum.is_finite() || !self.is_finite() || !b.is_finite()).then_some(sum)
+    }
+    #[inline]
+    fn weighted(self, b: Self) -> Option<Self> {
+        if self == 0. || b == 0. {
+            return Some(0.);
+        }
+        let p = self * b;
+        (p.is_normal() || !self.is_finite() || !b.is_finite()).then_some(p)
+    }
+}
+
+impl SweepScalar for ScaledJetCoeff {
+    fn seed(x: f64) -> Self {
+        Self::from_f64(x)
+    }
+    fn rounded(self) -> f64 {
+        self.to_f64()
+    }
+    fn plus(self, b: Self) -> Option<Self> {
+        Some(self + b)
+    }
+    fn weighted(self, b: Self) -> Option<Self> {
+        Some(if self.is_zero() || b.is_zero() {
+            Self::ZERO
+        } else {
+            self * b
+        })
     }
 }
 
@@ -152,6 +319,10 @@ impl AdjointResult {
     }
 }
 
+/// Clones share a tape ID and recorded prefix. Grow through the tape methods
+/// when identical prefixes have different Hessian modes or pending adjoints.
+/// Directly reallocating or replacing `ops` can make such branches
+/// indistinguishable, including before the first input is recorded.
 #[derive(Debug, PartialEq)]
 pub struct ArenaTape<T: Copy = f64> {
     pub ops: Vec<OpRecord<T>>,
@@ -174,7 +345,12 @@ impl<T: Copy> ArenaTape<T> {
     }
 
     fn addresses(&self) -> (usize, usize) {
-        (self as *const Self as usize, self.ops.as_ptr() as usize)
+        let buffer = if self.ops.capacity() == 0 {
+            0
+        } else {
+            self.ops.as_ptr() as usize
+        };
+        (self as *const Self as usize, buffer)
     }
 
     pub(super) fn is_active_scope(&self) -> bool {
@@ -205,28 +381,22 @@ impl<T: Copy> Clone for ArenaTape<T> {
             let mut metadata = metadata();
             let source_addr = self.ops.as_ptr() as usize;
             let recover = metadata.checkpoint_recovery(self.tape_id, source_addr, source);
-            let prefix = &source[..self.mark.min(source.len())];
+            if self.ops.capacity() == 0 {
+                metadata.last_empty_clone = metadata.last_empty_clone.max(self.tape_id);
+            }
             let checkpoint = {
-                let mut checkpoints = checkpoints();
-                // A clone allocation may reuse the source's pre-reserve address.
-                // Recover that proven-dead occupant before recycling the destination.
-                if recover
-                    && self.ops.capacity() > 0
-                    && ops.capacity() > 0
-                    && checkpoints
-                        .find_owned(self.tape_id, source.as_ptr() as usize, true)
-                        .is_none()
-                    && let Some(id) = checkpoints.find(ops.as_ptr() as usize)
-                    && {
-                        let slot = checkpoints.slots.get(id);
-                        slot.tape_id == self.tape_id
-                            && slot.boundary == prefix.len()
-                            && slot.last_key == prefix_last_key(prefix)
-                    }
-                {
-                    checkpoints.relocate_slot(id, source.as_ptr() as usize);
+                let mut table = checkpoints();
+                let id = table.saved_prefix(
+                    self.tape_id,
+                    source,
+                    self.ops.capacity() > 0,
+                    recover,
+                    (ops.capacity() > 0).then_some(ops.as_ptr() as usize),
+                );
+                if let Some(id) = id {
+                    table.relocate_slot(id, source_addr);
                 }
-                checkpoints.lookup(self.tape_id, prefix, self.ops.capacity() > 0, recover)
+                id
             };
             let branch = metadata.lookup(self.tape_id, source, self.ops.capacity() > 0, false);
             if self.ops.capacity() > 0 || branch.is_some() || checkpoint.is_some() {
@@ -320,6 +490,8 @@ where
             {
                 metadata.slots.get_mut(id).checkpoint_absent = true;
             }
+        } else if self.mark > 0 && plain_prefixes() && T::f64_ops(&self.ops).is_some() {
+            checkpoint_storage().clear_id(self.tape_id);
         }
         self.mark = self.ops.len();
     }
@@ -329,28 +501,56 @@ where
         self.truncate_to(self.mark, self.mark);
     }
     /// Restore an operation checkpoint, including any second-order records.
+    /// Changing the mark discards its pending accumulator.
     pub fn truncate_to(&mut self, len: usize, mark: usize) {
         flush_active_fast(self);
+        let previous_mark = self.mark;
         self.ops.truncate(len);
         self.mark = mark.min(self.ops.len());
+        let retired_mark = if previous_mark == self.mark {
+            0
+        } else {
+            previous_mark
+        };
         if optional_state_published()
             && let Some(ops) = T::f64_ops(&self.ops)
         {
             let mut metadata = metadata();
             let address = self.ops.as_ptr() as usize;
-            checkpoints().rewind(
-                self.tape_id,
-                address,
-                ops,
-                self.ops.capacity() > 0,
-                metadata.checkpoint_recovery(self.tape_id, address, ops),
-                ops.len(),
-            );
-            metadata.lookup(
+            let pending = {
+                let mut checkpoints = checkpoints();
+                checkpoints.rewind(
+                    self.tape_id,
+                    address,
+                    ops,
+                    self.ops.capacity() > 0,
+                    metadata.checkpoint_recovery(self.tape_id, address, ops),
+                    retired_mark,
+                );
+                checkpoints
+                    .find(address)
+                    .is_some_and(|id| checkpoints.slots.get(id).tape_id == self.tape_id)
+            };
+            if let Some(id) = metadata.lookup(
                 self.tape_id,
                 ops,
                 self.ops.capacity() > 0,
                 self.is_active_scope(),
+            ) {
+                // A discarded mark cannot inherit a same-prefix clone's sum.
+                metadata.slots.get_mut(id).checkpoint_absent = !pending;
+            }
+        } else if previous_mark > 0
+            && plain_prefixes()
+            && let Some(ops) = T::f64_ops(&self.ops)
+        {
+            checkpoint_storage().rewind(
+                self.tape_id,
+                ops.as_ptr() as usize,
+                ops,
+                self.ops.capacity() > 0,
+                true,
+                retired_mark,
             );
         }
     }
@@ -421,6 +621,8 @@ where
             if metadata.id_chain(self.tape_id).next().is_none() {
                 checkpoints.clear_id(self.tape_id);
             }
+        } else if self.mark > 0 && plain_prefixes() && T::f64_ops(&self.ops).is_some() {
+            checkpoint_storage().clear_id(self.tape_id);
         }
         self.ops = Vec::new();
         self.mark = 0;
@@ -457,8 +659,11 @@ where
         {
             return meta.slots.get(id).hessian_enabled;
         }
-        meta.id_chain(self.tape_id)
-            .any(|id| meta.slots.get(id).hessian_enabled)
+        let empty = self.ops.is_empty() && meta.needs_empty_owner(self.tape_id);
+        meta.id_chain(self.tape_id).any(|id| {
+            let slot = meta.slots.get(id);
+            slot.hessian_enabled && (!empty || slot.ops_len == 0)
+        })
     }
     pub fn variable(&mut self, v: T) -> TapeVar<T> {
         self.input(v)
@@ -514,12 +719,20 @@ where
     ) -> TapeVar<T> {
         self.check_parent(&a);
         self.check_parent(&b);
+        let [mut left, mut right] = weights;
+        // Cancel opposing weights before they can erase a smaller adjoint.
+        let hessian = if a.idx == b.idx && a.idx != CONST_IDX {
+            left.cancel_opposites(&mut right);
+            shared_curvature(hessian)
+        } else {
+            hessian
+        };
         self.push_op(
             OpRecord {
                 lhs: a.idx,
                 rhs: b.idx,
-                w_lhs: weights[0],
-                w_rhs: weights[1],
+                w_lhs: left,
+                w_rhs: right,
             },
             v,
             hessian,
@@ -604,7 +817,7 @@ where
                     metadata.checkpoint_recovery(self.tape_id, old_address, ops),
                 );
             }
-            let source = if !had_alloc {
+            let mut source = if !had_alloc {
                 None
             } else if let Some(id) = owned {
                 metadata.slots.get_mut(id).active_scope |= self.is_active_scope();
@@ -619,10 +832,17 @@ where
                 metadata.recycle_address(self.tape_id, address);
                 if had_alloc {
                     checkpoints().relocate(self.tape_id, old_address, address);
+                    if let Some(id) = source {
+                        metadata.relocate(id, address);
+                    }
                 }
-                if let Some(id) = source {
-                    metadata.relocate(id, address);
-                }
+            }
+            if idx == 0 && source.is_none() && self.tape_id <= metadata.last_empty_clone {
+                source = Some(metadata.create_empty_owner(
+                    self.tape_id,
+                    address,
+                    self.is_active_scope(),
+                ));
             }
             let key = T::f64_ops(&self.ops).unwrap()[idx as usize].key();
             if let Some(id) = source {
@@ -651,8 +871,15 @@ where
     }
     /// Propagate one reverse block. Wide Jet2 continuations match unchanged
     /// rounded prefix seeds, including sums accumulated between rewinds.
+    /// Pass a zeroed scratch prefix on each path for a separate accumulator,
+    /// or reuse the same rounded prefix in place after rewinding. Call
+    /// `set_mark` to reset a running sum, including one rounded entirely to zero.
     /// Exact snapshots have no fixed prefix, limb or pending-checkpoint limit.
     /// Clear the tape to release abandoned continuations and overflow storage.
+    /// Moves, clones and automatic growth during recording preserve snapshots.
+    /// Avoid direct reallocation (such as `ops.reserve`) or replacement of the
+    /// public `ops` buffer while same-prefix clones have pending sums. Different
+    /// continuations can have identical rounded seeds and become indistinguishable.
     pub fn propagate_range(&self, adjoints: &mut [T], from: usize, to: usize)
     where
         T: AddAssign + Mul<Output = T>,
@@ -663,14 +890,16 @@ where
         if start == end {
             return;
         }
-        if let Some(ops) = T::f64_ops(&self.ops)
-            && (optional_state_published() || ops.iter().any(|op| op.jet_uid().is_some()))
-            && let Some(adjoints) = T::f64_adjoints(adjoints)
-        {
-            let address = self.ops.as_ptr() as usize;
-            // A rewind can remove every Jet2 node while its wide prefix seed
-            // remains necessary. Recover that seed before checking for jets.
-            let (incoming, nodes, recover) = {
+        let Some(ops) = T::f64_ops(&self.ops) else {
+            self.propagate_plain(adjoints, end, start);
+            return;
+        };
+        let adjoints = T::f64_adjoints(adjoints).unwrap();
+        let address = self.ops.as_ptr() as usize;
+        let (incoming, nodes, recover) =
+            if optional_state_published() || ops.iter().any(|op| op.jet_uid().is_some()) {
+                // A rewind can remove every Jet2 node while its wide prefix seed
+                // remains necessary. Recover that seed before checking for jets.
                 let mut metadata = metadata();
                 let recover = metadata.checkpoint_recovery(self.tape_id, address, ops);
                 let incoming = checkpoints().take(
@@ -682,70 +911,113 @@ where
                     &adjoints[..end],
                 );
                 let nodes = metadata.jet_nodes(self.tape_id, ops, self.ops.capacity() > 0);
-                if incoming.is_some()
+                let saving_mark = start > 0 && start == self.mark;
+                if (incoming.is_some() || end == self.mark || saving_mark)
                     && let Some(id) = metadata.find(address)
+                    && metadata.slots.get(id).tape_id == self.tape_id
                 {
-                    metadata.slots.get_mut(id).checkpoint_absent = true;
+                    metadata.slots.get_mut(id).checkpoint_absent = !saving_mark;
                 }
                 (incoming, nodes, recover)
-            };
-            let has_local_jet = nodes.as_ref().is_some_and(|nodes| {
-                ops[start..end].iter().any(|op| {
-                    op.jet_uid()
-                        .is_some_and(|uid| nodes.nodes.contains_key(&uid))
-                })
-            });
-            if incoming.is_some() || has_local_jet {
-                let mut bar = incoming.unwrap_or_else(|| {
-                    adjoints[..end]
-                        .iter()
-                        .copied()
-                        .map(WideVal::from_f64)
-                        .collect()
-                });
-                let empty = HashMap::new();
-                wide_propagate(
-                    ops,
-                    &mut bar,
-                    end,
-                    start,
-                    nodes.as_ref().map_or(&empty, |nodes| &nodes.nodes),
-                );
-                for (adjoint, value) in adjoints[..end].iter_mut().zip(&bar) {
-                    *adjoint = value.to_f64();
+            } else {
+                if end == self.mark && plain_prefixes() {
+                    checkpoint_storage().clear_id(self.tape_id);
                 }
-                let mut metadata = metadata();
-                let mut checkpoints = checkpoints();
-                if start == 0 {
-                    checkpoints.clear(self.tape_id, address, self.ops.capacity() > 0);
-                } else {
-                    checkpoints.save(
+                (None, None, true)
+            };
+        let incoming = incoming.or_else(|| {
+            if start == 0
+                || start != self.mark
+                || !plain_prefixes()
+                || adjoints[..start].iter().all(|&x| x.to_bits() == 0)
+            {
+                return None;
+            }
+            let mut prefix = checkpoint_storage().resume_mark(
+                self.tape_id,
+                &ops[..start],
+                recover,
+                &adjoints[..start],
+            )?;
+            prefix.extend(adjoints[start..end].iter().copied().map(WideVal::from_f64));
+            Some(prefix)
+        });
+        let has_local_jet =
+            nodes.is_some() && depends_on_jet(&ops[..end], start, |k| adjoints[k] != 0.);
+        let bar = if incoming.is_none() && !has_local_jet {
+            let Some(restart) = reverse_block(ops, adjoints, end, start, f64::accumulate) else {
+                if start > 0 && start == self.mark {
+                    checkpoint_storage().save_prefix(
                         self.tape_id,
                         address,
                         &ops[..start],
                         recover,
-                        &bar[..start],
+                        None,
                         &adjoints[..start],
                     );
                 }
-                if let Some(id) = metadata.find(address) {
-                    metadata.slots.get_mut(id).checkpoint_absent = start == 0;
-                }
                 return;
+            };
+            let mut bar: Vec<_> = adjoints[..restart]
+                .iter()
+                .copied()
+                .map(ScaledJetCoeff::from_f64)
+                .collect();
+            reverse_block(ops, &mut bar, restart, start, ScaledJetCoeff::accumulate);
+            for (dst, x) in adjoints.iter_mut().zip(&bar) {
+                *dst = x.to_f64();
             }
+            bar[..start]
+                .iter()
+                .map(|&x| {
+                    let mut value = WideVal::default();
+                    value.add_coeff(x);
+                    value
+                })
+                .collect()
+        } else if start == 0 && incoming.is_none() {
+            let values = rounded_gradient(
+                &ops[..end],
+                &nodes.as_ref().unwrap().nodes,
+                &adjoints[..end],
+            );
+            adjoints[..end].copy_from_slice(&values);
+            Vec::new()
+        } else {
+            let mut bar = incoming.unwrap_or_else(|| {
+                adjoints[..end]
+                    .iter()
+                    .copied()
+                    .map(WideVal::from_f64)
+                    .collect()
+            });
+            let empty = HashMap::new();
+            wide_propagate(
+                ops,
+                &mut bar,
+                end,
+                start,
+                nodes.as_ref().map_or(&empty, |n| &n.nodes),
+                adjoints,
+            );
+            bar
+        };
+        let mut metadata = metadata();
+        let mut checkpoints = checkpoints();
+        if start == 0 {
+            checkpoints.clear(self.tape_id, address, self.ops.capacity() > 0);
+        } else {
+            checkpoints.save(
+                self.tape_id,
+                address,
+                &ops[..start],
+                recover,
+                &bar[..start],
+                &adjoints[..start],
+            );
         }
-        for (k, op) in self.ops[start..end].iter().enumerate().rev() {
-            let i = start + k;
-            let a = adjoints[i];
-            if a == T::default() {
-                continue;
-            }
-            if op.lhs != CONST_IDX {
-                adjoints[op.lhs as usize] += a * op.w_lhs;
-            }
-            if op.rhs != CONST_IDX {
-                adjoints[op.rhs as usize] += a * op.w_rhs;
-            }
+        if let Some(id) = metadata.find(address) {
+            metadata.slots.get_mut(id).checkpoint_absent = start == 0;
         }
     }
     pub fn propagate_to_mark(&self, adjoints: &mut [T])
@@ -762,6 +1034,92 @@ where
     }
 }
 
+// Only ancestors of a seeded output choose the sweep arithmetic. Trace
+// both operands even for a zero first partial, which can carry curvature.
+pub(super) fn depends_on_jet(
+    ops: &[OpRecord<f64>],
+    start: usize,
+    seeded: impl Fn(usize) -> bool,
+) -> bool {
+    let Some(offset) = ops[start..].iter().position(|op| op.jet_uid().is_some()) else {
+        return false;
+    };
+    let first = start + offset;
+    let mut needed = vec![false; ops.len() - first];
+    for k in (first..ops.len()).rev() {
+        if !needed[k - first] && !seeded(k) {
+            continue;
+        }
+        let op = &ops[k];
+        if op.jet_uid().is_some() {
+            return true;
+        }
+        for i in [op.lhs, op.rhs] {
+            let i = i as usize;
+            if (first..k).contains(&i) {
+                needed[i - first] = true;
+            }
+        }
+    }
+    false
+}
+
+trait PlainSweep<T> {
+    fn propagate_plain(&self, adjoints: &mut [T], end: usize, start: usize);
+}
+
+impl<T: Copy + Default + PartialEq + AddAssign + Mul<Output = T>> PlainSweep<T> for ArenaTape<T> {
+    default fn propagate_plain(&self, adjoints: &mut [T], end: usize, start: usize) {
+        reverse_block(&self.ops, adjoints, end, start, |mut old, seed, w| {
+            old += seed * w;
+            Some(old)
+        });
+    }
+}
+impl PlainSweep<crate::F64x8> for ArenaTape<crate::F64x8> {
+    fn propagate_plain(&self, adjoints: &mut [crate::F64x8], end: usize, start: usize) {
+        self.propagate_range_masked(adjoints, end, start);
+    }
+}
+
+// On range loss return the exclusive end of the remaining prefix.
+#[inline]
+pub(super) fn reverse_block<T: Copy + Default + PartialEq, S: Copy + Default + PartialEq>(
+    ops: &[OpRecord<T>],
+    adjoints: &mut [S],
+    end: usize,
+    start: usize,
+    accumulate: impl Fn(S, S, T) -> Option<S>,
+) -> Option<usize> {
+    for (k, op) in ops[start..end].iter().enumerate().rev() {
+        let i = start + k;
+        let a = adjoints[i];
+        if a.inactive() {
+            continue;
+        }
+        let previous = if op.lhs != CONST_IDX && !op.w_lhs.inactive() {
+            let lhs = &mut adjoints[op.lhs as usize];
+            let Some(next) = accumulate(*lhs, a, op.w_lhs) else {
+                return Some(i + 1);
+            };
+            Some(std::mem::replace(lhs, next))
+        } else {
+            None
+        };
+        if op.rhs != CONST_IDX && !op.w_rhs.inactive() {
+            let rhs = &mut adjoints[op.rhs as usize];
+            let Some(next) = accumulate(*rhs, a, op.w_rhs) else {
+                // Replay both contributions, even when the parents alias.
+                if let Some(old) = previous {
+                    adjoints[op.lhs as usize] = old;
+                }
+                return Some(i + 1);
+            };
+            *rhs = next;
+        }
+    }
+    None
+}
 pub(super) struct ActiveFastState {
     pub(super) tape_ptr: usize,
     tape_id: u32,
@@ -871,7 +1229,7 @@ impl Drop for ActiveFastBoundary<'_> {
                 return false;
             }
             stack.pop(self.0, ArenaTape::release_recording);
-            active_address(self.0);
+            resume_active(self.0);
             true
         }) {
             return;
@@ -896,7 +1254,7 @@ struct CheckpointRollbackGuard(Option<u32>);
 impl Drop for CheckpointRollbackGuard {
     fn drop(&mut self) {
         if let Some(id) = self.0.take() {
-            checkpoints().discard_snapshot(id);
+            checkpoint_storage().discard_snapshot(id);
         }
     }
 }
@@ -910,13 +1268,20 @@ thread_local! {
     pub(super) static ACTIVE_FAST: RefCell<ActiveFastState> = const { RefCell::new(ActiveFastState::EMPTY) };
 }
 
-fn active_address(slot: &Option<ArenaTape<f64>>) {
-    // Restored/publicly moved tapes are conservatively full order until an
-    // authenticated recording batch establishes their mode. No lookup here:
-    // checkpoint ownership must be recovered before prefix synchronization.
-    SECOND_ORDER_DEMAND.with(|d| d.set(slot.is_none() || optional_state_published()));
+fn set_active(slot: &Option<ArenaTape>, second_order: bool) {
+    SECOND_ORDER_DEMAND.set(second_order);
     ACTIVE_TAPE.set(slot.as_ref().map_or((0, 0), ArenaTape::addresses));
 }
+
+fn resume_active(slot: &Option<ArenaTape>) {
+    // Read the suspended mode without relocating its pending checkpoint.
+    set_active(
+        slot,
+        slot.as_ref()
+            .is_none_or(ArenaTape::hessian_enabled_readonly),
+    );
+}
+
 fn finish_recording(tape: &mut ArenaTape) {
     if optional_state_published() {
         metadata().finish(tape);
@@ -953,7 +1318,7 @@ impl TapeGuard {
     }
 
     fn close(&mut self, finish: fn(&mut ArenaTape)) -> Option<ArenaTape> {
-        super::GuardStack::close(&GUARDS, &ACTIVE, self.id.take()?, finish, active_address)
+        super::GuardStack::close(&GUARDS, &ACTIVE, self.id.take()?, finish, resume_active)
     }
 }
 impl Drop for TapeGuard {
@@ -978,14 +1343,28 @@ impl TapeScope {
         values: &[f64],
         evaluate: impl FnOnce(&[TapeVar]) -> TapeVar,
     ) -> (f64, Vec<f64>) {
+        Self::try_value_and_gradient(values, |x| Ok::<_, std::convert::Infallible>(evaluate(x)))
+            .unwrap_or_else(|never| match never {})
+    }
+
+    /// Record a fallible calculation in isolation. An error skips the reverse
+    /// sweep and restores the surrounding scope before reaching the caller.
+    ///
+    /// # Panics
+    /// On success the same recording and output requirements apply as for
+    /// [`Self::value_and_gradient`].
+    pub fn try_value_and_gradient<E>(
+        values: &[f64],
+        evaluate: impl FnOnce(&[TapeVar]) -> Result<TapeVar, E>,
+    ) -> Result<(f64, Vec<f64>), E> {
         let _scope = Self::guard_with_capacity(values.len());
         let inputs: Vec<_> = Self::with_active(|t| values.iter().map(|&v| t.input(v)).collect());
-        let output = evaluate(&inputs);
+        let output = evaluate(&inputs)?;
         let adjoints = Self::gradient_from(output);
-        (
+        Ok((
             output.val,
             inputs.into_iter().map(|x| adjoints.gradient(x)).collect(),
-        )
+        ))
     }
 
     /// Replace the active recording in the current scope with a fresh tape.
@@ -1012,8 +1391,7 @@ impl TapeScope {
                 previous.release_recording();
             }
             *slot = Some(tape);
-            active_address(&slot);
-            SECOND_ORDER_DEMAND.with(|d| d.set(false));
+            set_active(&slot, false);
         });
     }
     /// Stop and return the active recording in the current scope, if any.
@@ -1028,7 +1406,7 @@ impl TapeScope {
                 finish_recording(tape);
             }
             let tape = slot.take();
-            active_address(&slot);
+            set_active(&slot, true);
             tape
         })
     }
@@ -1047,7 +1425,7 @@ impl TapeScope {
             Some(f(boundary.0.as_mut()?))
         })
     }
-    /// Restore the mark, adjoints and recorded length on `Err` or unwinding
+    /// Restore the derivative order, mark, adjoints and length on `Err` or unwinding
     /// if the callback kept the same tape and its recorded prefix.
     pub fn rollback_on_err<R, E, F: FnOnce() -> Result<R, E>>(f: F) -> Result<R, E> {
         Self::with_checkpoint(f, Result::is_err)
@@ -1063,18 +1441,20 @@ impl TapeScope {
 
     fn with_checkpoint<R>(f: impl FnOnce() -> R, rollback: impl FnOnce(&R) -> bool) -> R {
         let mut cp_guard = CheckpointRollbackGuard(None);
-        let Some((tape_id, len, mark)) = ACTIVE.with(|a| {
+        let Some((tape_id, len, mark, second_order)) = ACTIVE.with(|a| {
             let slot = a.borrow();
             let t = slot.as_ref()?;
             let len = t.ops.len();
             let mark = t.mark;
-            if optional_state_published() && t.ops.capacity() > 0 {
+            if (optional_state_published() || (mark > 0 && plain_prefixes()))
+                && t.ops.capacity() > 0
+            {
                 let address = t.ops.as_ptr() as usize;
-                let recover = metadata().checkpoint_recovery(t.tape_id, address, &t.ops);
-                cp_guard.0 =
-                    checkpoints().snapshot_for_rollback(t.tape_id, address, &t.ops, true, recover);
+                let recover = !optional_state_published()
+                    || metadata().checkpoint_recovery(t.tape_id, address, &t.ops);
+                cp_guard.0 = checkpoint_storage().snapshot_for_rollback(t.tape_id, &t.ops, recover);
             }
-            Some((t.tape_id, len, mark))
+            Some((t.tape_id, len, mark, SECOND_ORDER_DEMAND.get()))
         }) else {
             return f();
         };
@@ -1093,8 +1473,17 @@ impl TapeScope {
                     if let Some(mid) = meta.find(address)
                         && meta.slots.get(mid).tape_id == t.tape_id
                     {
+                        if !second_order && meta.slots.get(mid).hessian_enabled {
+                            meta.undo_hessian_enable(mid);
+                        }
                         meta.slots.get_mut(mid).checkpoint_absent = saved.is_none();
                     }
+                } else if plain_prefixes() && t.ops.capacity() > 0 {
+                    checkpoint_storage().restore_snapshot(
+                        cp_guard.0.take(),
+                        t.tape_id,
+                        t.ops.as_ptr() as usize,
+                    );
                 }
             });
         })
@@ -1119,8 +1508,7 @@ impl TapeScope {
                 flush_active_fast(tape);
             }
             GUARDS.with_borrow_mut(|stack| stack.enter(slot, id, next));
-            active_address(slot);
-            SECOND_ORDER_DEMAND.with(|d| d.set(false));
+            set_active(slot, false);
         });
         let guard = TapeGuard {
             id: Some(id),

@@ -73,6 +73,70 @@ fn check_couplings<const M: usize>(
 }
 
 #[test]
+fn rescaling_a_large_discounted_mark_preserves_other_paths() {
+    // The costly path survives. All observed defaults are on the
+    // second path, whose discounted exposure can be very small.
+    for (lgd, high, low, df, actual, independent) in [
+        (1e-20, 1e20, 1e300, 1e-100, 5e179, 2.5e299),
+        (1e-300, 1e308, 1e200, 1e-200, 5e-301, 2.5e307),
+    ] {
+        let calc = calculator(lgd);
+        for order in [&[0, 1][..], &[1, 0], &[1, 0, 0, 1]] {
+            let paths = |values: [f64; 2]| {
+                let mut c = NpvCube::new(1, vec![1.], order.len());
+                for (x, &i) in c.data.iter_mut().zip(order) {
+                    *x = values[i];
+                }
+                c
+            };
+            let marks = paths([high, low]);
+            let dfs = paths([1e300, df]);
+            let surv = paths([1., 0.]);
+            let mut i = input(&marks, &surv, &[]);
+            i.stochastic_discount_cube = Some(&dfs);
+            let report = calc.calculate(&i).unwrap();
+            close(report.unilateral_cva / actual, 1.);
+            close(report.independent_cva / independent, 1.);
+            // Two groups preserve the full law, even with repeated rows.
+            let b = calc.unilateral_cva_enclosure(&i, 2).unwrap();
+            close(b.lower_outer / actual, 1.);
+            close(b.lower_inner / actual, 1.);
+            close(b.upper_inner / independent, 2.);
+            close(b.upper_outer / independent, 2.);
+        }
+    }
+}
+
+#[test]
+fn a_single_path_has_no_wrong_way_uplift_even_with_tiny_joint_weights() {
+    let marks = cube(&[[0.], [1e300]]);
+    let own = cube(&[[1e-200], [1e-200]]);
+    let cpty = cube(&[[1.], [0.]]);
+    let mut i = input(&marks, &cpty, &[1., 1.]);
+    i.own_survival_cube = Some(&own);
+    let r = calculator(1e-200).calculate(&i).unwrap();
+    close(r.bilateral_cva / 1e-100, 1.);
+    close(r.independent_cva / r.bilateral_cva, 1.);
+    close(r.cva_wwr_uplift / r.bilateral_cva, 0.);
+
+    // Financing holds until the end of each interval. Equal balances
+    // and spreads give equal funding charges on the joint survival event.
+    let calc = DynamicCreditXvaCalculator::new(DynamicCreditXvaConfig {
+        cpty_lgd: 0.,
+        funding_borrow_spread: 0.02,
+        im_funding_spread: 0.02,
+        ..Default::default()
+    })
+    .unwrap();
+    let cpty = cube(&[[1.], [1e-200]]);
+    i.cpty_survival_cube = &cpty;
+    i.dim_cube = Some(&marks);
+    let r = calc.calculate(&i).unwrap();
+    close(r.fca / 2e-102, 1.);
+    close(r.mva / 2e-102, 1.);
+}
+
+#[test]
 fn causal_bounds_tighten_as_less_path_information_is_revealed() {
     let e = cube(&[[1., 1.], [0., 4.]]);
     // The observed assignment knows at date one which path has the later loss.
@@ -270,6 +334,134 @@ fn rare_default_preserves_both_positive_tail_losses() {
 }
 
 #[test]
+fn negative_rates_do_not_overflow_before_loss_and_survival_weights() {
+    let e = cube(&[[f64::MAX]]);
+    let s = cube(&[[0.5]]);
+    let df = cube(&[[1.05]]);
+    let zero = cube(&[[0.]]);
+    let surviving = cube(&[[1.]]);
+    let mut i = input(&zero, &surviving, &[1.05]);
+    i.dim_cube = Some(&e);
+    i.im_funding_spreads = Some(&[0.01]);
+    let r = calculator(1.).calculate(&i).unwrap();
+    close(r.mva / f64::MAX, 0.0105);
+    for lgd in [0.5, 1e-300, 1.] {
+        let calc = calculator(lgd);
+        let i = input(&e, &s, &[1.05]);
+        let expected = lgd * 1.05 * 0.5 * f64::MAX;
+        for funding in [None, Some(&df)] {
+            let r = calc
+                .calculate(&DynamicCreditXvaInput {
+                    stochastic_discount_cube: funding,
+                    funding_borrow_spreads: Some(&[0.01]),
+                    ..i
+                })
+                .unwrap();
+            assert!((r.cva / expected - 1.).abs() < 1e-15);
+            assert_eq!(r.independent_cva, r.cva);
+            assert!((r.fca / f64::MAX - 0.00525).abs() < 1e-17);
+        }
+        if lgd < 1. {
+            let bounds = calc.unilateral_cva_bounds(&i).unwrap();
+            assert!((bounds.observed_cva / expected - 1.).abs() < 1e-15);
+        }
+    }
+}
+
+#[test]
+fn averaged_survival_is_a_valid_margin_curve_for_nonbinary_path_weights() {
+    use ql_xva::{MvaIntegrationRule, compute_mva_from_dim_profile};
+    let model = HazardIntensityModel::Lognormal {
+        initial_intensity: 1e-18,
+        kappa: 0.,
+        log_theta: 0.,
+        sigma: 0.,
+    };
+    let times = [0., 1.];
+    for n in [9, 49] {
+        let sim = simulate_joint_gaussian_exposure_and_credit(
+            &times, 1., 0., None, &model, 0., None, n, 1, 0,
+        )
+        .unwrap();
+        let report = calculator(1.)
+            .calculate(&input(
+                &sim.exposure_cube,
+                &sim.cpty_hazard.survival_cube,
+                &[1.; 2],
+            ))
+            .unwrap();
+        for s in [
+            &sim.cpty_hazard.average_survival,
+            &report.average_cpty_survival,
+            &report.average_own_survival,
+        ] {
+            assert_eq!(s.as_slice(), [1., 1.]);
+            assert_eq!(
+                compute_mva_from_dim_profile(
+                    &times,
+                    &[1.; 2],
+                    &[1.; 2],
+                    &[0.01; 2],
+                    Some(s),
+                    MvaIntegrationRule::RightEndpoint,
+                )
+                .unwrap(),
+                0.01
+            );
+        }
+    }
+}
+
+#[test]
+fn finite_path_averages_and_valid_margin_inputs() {
+    use ql_xva::{MvaIntegrationRule, apply_dim_exposure_reduction, compute_mva_from_dim_profile};
+    let e = cube(&[[f64::MAX; 2]]);
+    let s = cube(&[[0.5; 2]]);
+    let dim = cube(&[[0.; 2]]);
+    let calc = calculator(1.);
+    let report = calc.calculate(&input(&e, &s, &[1.])).unwrap();
+    assert_eq!(report.expected_positive_exposure, [f64::MAX]);
+    assert_eq!(report.cva, f64::MAX / 2.);
+    assert_eq!(report.independent_cva, report.cva);
+    let reduced = apply_dim_exposure_reduction(&e, 0, &dim, true).unwrap();
+    assert_eq!(reduced.expected_positive_exposure, [f64::MAX]);
+    let invalid = cube(&[[-1e-13, 0.]]);
+    assert!(apply_dim_exposure_reduction(&e, 0, &invalid, true).is_err());
+    assert!(
+        calc.calculate(&DynamicCreditXvaInput {
+            dim_cube: Some(&invalid),
+            ..input(&e, &s, &[1.])
+        })
+        .is_err()
+    );
+    for surv in [[0.9, 0.8, 0.7], [1., 0.9, 0.91], [1., 1.1, 0.7]] {
+        assert!(
+            compute_mva_from_dim_profile(
+                &[0., 0.5, 1.],
+                &[1.; 3],
+                &[1.; 3],
+                &[0.01; 3],
+                Some(&surv),
+                MvaIntegrationRule::RightEndpoint,
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn rare_default_does_not_create_wrong_way_risk_on_constant_exposure() {
+    let e = cube(&[[2.0_f64.powi(54); 2]]);
+    let s = cube(&[[1.0, 1.0_f64.next_down()]]);
+    let calc = calculator(1.);
+    let i = input(&e, &s, &[1.]);
+    let report = calc.calculate(&i).unwrap();
+    assert_eq!(report.cva, 1.);
+    assert_eq!(report.independent_cva, 1.);
+    assert_eq!(report.cva_wwr_uplift, 0.);
+}
+
+#[test]
 fn conditional_law_matches_unilateral_component_with_pathwise_discount_and_dim() {
     let mut e = cube(&[[10., 3.], [2., 12.]]);
     e.n_netting_sets = 2;
@@ -348,21 +540,28 @@ fn reject_invalid_conditional_mass_even_when_the_average_curve_is_valid() {
         (0.6, f64::NAN),
     ] {
         let s = cube(&[[a, 0.7], [b, 0.4]]);
-        assert!(
-            calc.unilateral_cva_bounds(&input(&e, &s, &[1., 1.]))
-                .is_err()
-        );
+        let i = input(&e, &s, &[1., 1.]);
+        assert!(calc.unilateral_cva_bounds(&i).is_err());
+        assert!(calc.calculate(&i).is_err());
     }
     let mut e = e;
     let mut s = cube(&[[0.9, 0.8], [0.7, 0.6]]);
     e.times[0] = 0.;
     s.times[0] = 0.;
-    assert!(
-        calc.unilateral_cva_bounds(&input(&e, &s, &[1., 1.]))
-            .is_err()
-    );
+    let i = input(&e, &s, &[1., 1.]);
+    assert!(calc.unilateral_cva_bounds(&i).is_err());
+    assert!(calc.calculate(&i).is_err());
+    let bad_own = s.clone();
     s.data[0..2].fill(1.);
     let mut i = input(&e, &s, &[1., 1.]);
+    assert!(calc.calculate(&i).is_ok());
+    assert!(
+        calc.calculate(&DynamicCreditXvaInput {
+            own_survival_cube: Some(&bad_own),
+            ..i
+        })
+        .is_err()
+    );
     i.discount_factors = &[1., f64::MAX];
     assert!(calc.unilateral_cva_bounds(&i).is_err());
     i.discount_factors = &[1.];

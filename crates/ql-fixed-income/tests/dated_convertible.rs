@@ -207,6 +207,40 @@ fn eligible_detached_cash_and_issuer_notice_ownership() {
     near(known.cash_pv, 111. * dff(90.), 3e-12);
 }
 #[test]
+fn called_redemption_retains_cash_at_a_deterministic_escrow_tie() {
+    let equity = eq(0., 0., 0.);
+    let spread = curve(0.10);
+    let dates = ConvertibleDates {
+        called_notice: Some(d(0)),
+        ..dates(0, 0)
+    };
+    let tr = DatedConvertible::new(
+        bond(100., 100., 0., 0),
+        0.8,
+        european(),
+        vec![ConvertibleCall {
+            conversion_on_call: true,
+            ..call(0, 365, 80.)
+        }],
+        vec![],
+    )
+    .unwrap();
+    // The later dividend only splits the year-one equity into free and
+    // reserved amounts. The stock still equals 100 at called redemption.
+    for dividend in [0., 3., 5.] {
+        let value = tr
+            .price(
+                dates,
+                &market(&equity, &spread, 100., &[(d(500), dividend)]),
+                16,
+            )
+            .unwrap();
+        near(value.cash_pv, 80. * (-0.1_f64).exp(), 1e-12);
+        assert_eq!(value.equity_pv, 0.);
+    }
+}
+
+#[test]
 fn soft_vs_hard_call_term_strike_and_holder_priority() {
     // Exact deterministic stock levels: 150 shares-vs-cash on called redemption,
     // continuation 150 at maturity. With positive carry, waiting can be better than converting now.
@@ -489,4 +523,104 @@ fn reachable_cash_put_replaces_equity_and_shares_reprice_the_forward() {
         .unwrap();
     near(fwd_val.cash_pv, 0., 1e-12);
     near(fwd_val.equity_pv, 1e5 * (-0.015_f64).exp(), 1e-9);
+}
+
+#[test]
+fn cash_before_first_decision_preserves_the_european_cash_and_stock_split() {
+    let equity = eq(0.03, 0.01, 0.25);
+    let spread = curve(0.08);
+    let m = market(&equity, &spread, 98., &[]);
+    let european_claim = |b| DatedConvertible::new(b, 1., european(), vec![], vec![]).unwrap();
+    let vanilla = european_claim(bond(100., 100., 0., 0));
+    let coupon_bond = bond(100., 100., 0.07, 0);
+    let early = european_claim(
+        DatedFixedBond::try_new(
+            d(-1),
+            coupon_bond.fixed_coupons()[..1].to_vec(),
+            coupon_bond.principal_payments().to_vec(),
+        )
+        .unwrap(),
+    );
+    let detached = european_claim(bond(100., 100., 0.07, 1));
+    let pv1 = 7.0 * (-0.11_f64).exp();
+    let pv2 = 7.0 * (-0.22_f64).exp();
+    for steps in [1, 50, 100] {
+        let terminal = vanilla.price(dates(0, 0), &m, steps).unwrap();
+        for (bond, extra) in [(&early, pv1), (&detached, pv1 + pv2)] {
+            let v = bond.price(dates(0, 0), &m, steps).unwrap();
+            near(v.cash_pv, terminal.cash_pv + extra, 1e-11);
+            near(v.equity_pv, terminal.equity_pv, 1e-11);
+            assert_eq!(v.retained_coupon_pv, 0.);
+        }
+    }
+}
+
+#[test]
+fn signed_log_carry_keeps_a_real_conversion_gain_separate_from_a_cash_tie() {
+    let claim =
+        DatedConvertible::new(bond(100., 100., 0., 0), 1., european(), vec![], vec![]).unwrap();
+    let spread = curve(0.08);
+    for growth in [-8e-17, 0., 8e-17] {
+        let mut equity = eq(0., 0., 0.);
+        equity.carry =
+            EquityDiscountCurve::from_log_discounts(d(0), days(), vec![(d(730), growth)]).unwrap();
+        let m = market(&equity, &spread, 100., &[]);
+        let v = claim.price(dates(0, 0), &m, 2).unwrap();
+        if growth > 0. {
+            // exp(growth) rounds to 1, but 100 exp(growth) rounds up.
+            assert_eq!(v.equity_pv, 100_f64.next_up());
+            assert_eq!(v.cash_pv, 0.);
+        } else {
+            assert_eq!(v.equity_pv, 0.);
+            near(v.cash_pv, 100. * (-0.16_f64).exp(), 1e-12);
+        }
+    }
+}
+
+#[test]
+fn exact_terminal_conversion_does_not_need_unreachable_truncated_stock_nodes() {
+    let claim =
+        DatedConvertible::new(bond(100., 100., 0., 0), 1., european(), vec![], vec![]).unwrap();
+    let spread = curve(0.08);
+    let equity = eq(0.03, 0., 5.);
+    let m = market(&equity, &spread, 100., &[]);
+    let v = claim.price(dates(0, 0), &m, 32).unwrap();
+    let fine = claim.price(dates(0, 0), &m, 4096).unwrap();
+    near(fine.cash_pv, v.cash_pv, 1e-12);
+    near(fine.equity_pv, v.equity_pv, 1e-12);
+}
+
+#[test]
+fn irrevocable_notice_stops_at_redemption_and_ignores_later_exercise() {
+    let spread = curve(0.08);
+    let equity = eq(0.03, 0., 5.);
+    let m = market(&equity, &spread, 100., &[]);
+    let called = ConvertibleDates {
+        called_notice: Some(d(0)),
+        ..dates(0, 0)
+    };
+    for conversion_on_call in [false, true] {
+        let known = ConvertibleCall {
+            conversion_on_call,
+            ..call(0, 30, 87.)
+        };
+        let claim = DatedConvertible::new(
+            bond(100., 100., 0., 0),
+            1.,
+            european(),
+            vec![known, call(680, 727, 80.)],
+            vec![],
+        )
+        .unwrap();
+        let fine = claim.price(called, &m, 4096).unwrap();
+        let compact = claim.price(called, &m, 32).unwrap();
+        near(fine.cash_pv, compact.cash_pv, 1e-12);
+        near(fine.equity_pv, compact.equity_pv, 1e-12);
+        if conversion_on_call {
+            assert!(fine.equity_pv > 0.);
+        } else {
+            near(fine.cash_pv, 87. * (-0.11_f64 * 30. / 365.).exp(), 1e-12);
+            assert_eq!(fine.equity_pv, 0.);
+        }
+    }
 }

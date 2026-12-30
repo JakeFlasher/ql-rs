@@ -42,6 +42,30 @@ pub struct SwaptionVolQuote<T: Real = f64> {
     pub volatility: T,
 }
 
+impl<T: Real> SwaptionVolQuote<T> {
+    fn premium(
+        self,
+        forward: T,
+        strike: T,
+        gap: Option<T>,
+        time: f64,
+        annuity: T,
+        payer: bool,
+    ) -> Result<T, DatedSwaptionError> {
+        let price = |cash| {
+            self.model
+                .discounted_price(forward, strike, gap, time, self.volatility, cash, payer)
+        };
+        match price(annuity) {
+            // Distinguish cash overflow from an invalid unit price only on failure.
+            Err(OptionletError::Numerical) if TapeScope::probe(|| price(T::one()).is_ok()) => {
+                Err(DatedSwaptionError::InvalidValue)
+            }
+            result => Ok(result?),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DatedEuropeanSwaption<T: Real = f64> {
     swap: DatedIborSwap,
@@ -118,6 +142,18 @@ fn frequency(t: Period) -> Result<Frequency, DatedSwaptionError> {
             _ => return Err(DatedSwaptionError::InvalidTerms),
         },
     })
+}
+
+pub(crate) fn swaption_premium<T: Real>(
+    model: OptionletModel<T>,
+    forward: T,
+    strike: T,
+    time: f64,
+    volatility: T,
+    payer: bool,
+    annuity: T,
+) -> Result<T, OptionletError> {
+    model.discounted_price(forward, strike, None, time, volatility, annuity, payer)
 }
 
 impl<T: Real> DatedEuropeanSwaption<T> {
@@ -288,7 +324,7 @@ impl<T: Real> DatedEuropeanSwaption<T> {
             if vol_reference > self.exercise {
                 return Err(InvalidDates);
             }
-            let t = vol_clock.year_fraction(vol_reference, self.exercise, None, None);
+            let t = ql_curves::curve_time(vol_clock, vol_reference, self.exercise);
             if !t.is_finite() || t < 0. {
                 return Err(InvalidDates);
             }
@@ -296,19 +332,40 @@ impl<T: Real> DatedEuropeanSwaption<T> {
         };
         let call = self.swap.side() == SwapType::Payer;
         let sign = if call { 1. } else { -1. };
-        let diff = (forward - strike) * sign;
-        let (unit, std_dev, implied_volatility, delta, vega) = if t == 0. {
+        // A spread-bearing swap can still have outstanding cash when its
+        // equivalent strike rounds to the forward. Net the original legs
+        // before conversion to rate units. Keep the zero-spread ATM tie.
+        let scale = forward
+            .val()
+            .abs()
+            .max(self.fixed_rate.val().abs())
+            .max(correction.val().abs());
+        let gap = (self.spread.val() != 0. && (forward.val() - strike.val()).abs() <= 1e-6 * scale)
+            .then(|| {
+                let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+                T::sum_products(&[
+                    (one, [u.floating_leg_npv, T::from_f64(sign)]),
+                    (one, [self.spread, u.floating_annuity]),
+                    (-one, [self.fixed_rate, u.fixed_annuity]),
+                ]) / u.fixed_annuity
+            });
+        let diff = gap.unwrap_or_else(|| forward - strike) * sign;
+        let (npv, std_dev, implied_volatility, delta, vega) = if t == 0. {
             if diff.val() == 0. && diff.has_nonzero_derivative_lanes() {
                 return Err(UndefinedRisk);
             }
             (
-                diff.max_val(T::zero()),
+                diff.max_val(T::zero()) * annuity,
                 T::zero(),
                 None,
                 if diff.val() == 0. {
                     None
                 } else {
-                    Some(if diff.val() > 0. { sign } else { 0. })
+                    Some(if diff.val() > 0. {
+                        sign * annuity.val()
+                    } else {
+                        0.
+                    })
                 },
                 0.,
             )
@@ -323,22 +380,30 @@ impl<T: Real> DatedEuropeanSwaption<T> {
             if kink && diff.has_nonzero_derivative_lanes() {
                 return Err(UndefinedRisk);
             }
-            let value = q.model.unit_price(forward, strike, t, q.volatility, call)?;
+            let value = q.premium(forward, strike, gap, t, annuity, call)?;
             let model = match q.model {
                 OptionletModel::Normal => OptionletModel::Normal,
                 OptionletModel::ShiftedLognormal { shift } => OptionletModel::ShiftedLognormal {
                     shift: Dual::from_value(shift.val()),
                 },
             };
-            let jet = model.unit_price(
+            let seed = |x: T| {
                 if kink {
-                    Dual::from_value(forward.val())
+                    Dual::from_value(x.val())
                 } else {
-                    Dual::<2>::variable(forward.val(), 0)
-                },
+                    Dual::<2>::variable(x.val(), 0)
+                }
+            };
+            let jet = SwaptionVolQuote {
+                model,
+                volatility: Dual::variable(q.volatility.val(), 1),
+            }
+            .premium(
+                seed(forward),
                 Dual::from_value(strike.val()),
+                gap.map(seed),
                 t,
-                Dual::variable(q.volatility.val(), 1),
+                Dual::from_value(annuity.val()),
                 call,
             )?;
             (
@@ -349,10 +414,7 @@ impl<T: Real> DatedEuropeanSwaption<T> {
                 jet.d[1],
             )
         };
-        let npv = unit * annuity;
         let forward_price = npv / disc.at(self.exercise)?;
-        let delta = delta.map(|x| x * annuity.val());
-        let vega = vega * annuity.val();
         if !npv.all_lanes_finite()
             || !forward_price.all_lanes_finite()
             || !std_dev.all_lanes_finite()

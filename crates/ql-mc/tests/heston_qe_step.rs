@@ -130,6 +130,21 @@ fn zero_speed_deterministic_variance_small_vol_of_vol_and_gaussian_tail() {
 }
 
 #[test]
+fn positive_integrated_volatility_can_survive_variance_underflow() {
+    let v = 1e-200;
+    let dt = 1e-125;
+    let step = HestonQeStep::new(&p(0., 0., 0., 0.), dt, 0.).unwrap();
+    let (r, next) = step.advance(v, 1., 0.).unwrap();
+    assert_eq!(next, v);
+    close(r / (v.sqrt() * dt.sqrt()), 1., 1e-15);
+
+    // From zero, V(s) = theta * s + O(s²) for unit reversion speed.
+    let step = HestonQeStep::new(&p(1., v, 0., 0.), 1e-100, 0.).unwrap();
+    let (r, _) = step.advance(0., 1., 0.).unwrap();
+    close(r / (1e-100 * (0.5 * v).sqrt()), 1., 1e-15);
+}
+
+#[test]
 fn missing_exponential_moment_never_falls_back_to_an_uncorrected_drift() {
     for model in [p(0.5, 0.0, 0.5, 0.85), p(1., 0.5, 1.0, 1.0)] {
         let s = HestonQeStep::new(&model, 10., 0.02).unwrap();
@@ -152,4 +167,51 @@ fn missing_exponential_moment_never_falls_back_to_an_uncorrected_drift() {
         step.advance(0., f64::NAN, 0.),
         Err(HestonQeError::InvalidInput)
     );
+}
+
+#[test]
+fn tiny_vol_of_vol_matches_the_integrated_clock_on_coarse_steps() {
+    let v = 0.065;
+    let carry = -0.013;
+    for rho in [-0.8_f64, 0., 0.8] {
+        for theta in [v, 0.01] {
+            let kappa = 20.;
+            let iv = theta + (v - theta) * -f64::exp_m1(-kappa) / kappa;
+            let (za, zv) = (-0.4, 0.71);
+            let expected = carry - 0.5 * iv + iv.sqrt() * (rho * zv + (1. - rho * rho).sqrt() * za);
+            for sigma in [1e-250, 1e-14, 1e-9, 1e-7] {
+                let step = HestonQeStep::new(&p(kappa, theta, sigma, rho), 1., carry).unwrap();
+                let (r, next) = step.advance(v, za, zv).unwrap();
+                close(r, expected, 2e-15 + sigma);
+                close(next, theta + (v - theta) * (-kappa).exp(), 2e-15 + sigma);
+            }
+        }
+    }
+}
+
+#[test]
+fn near_deterministic_qe_is_smooth_and_preserves_conditional_forward() {
+    let v: f64 = 0.065;
+    let k: f64 = 20.;
+    let carry = 0.017;
+    let pole = (2. * k * v * f64::EPSILON.sqrt() / -(-2. * k).exp_m1()).sqrt();
+    for rho in [-0.8_f64, 0., 0.8] {
+        let step = |sigma| HestonQeStep::new(&p(k, v, sigma, rho), 1., carry).unwrap();
+        let value = |ratio| step(pole * ratio).advance(v, 0.1, 0.6).unwrap().0;
+        let h = 1e-6;
+        close(value(1. + h) - value(1.), value(1.) - value(1. - h), 1e-12);
+        // Integrate over z_variance and recover the independent standard
+        // deviation from the two log returns at z_asset = 0, 1.
+        let step = step(pole / 2_f64.sqrt());
+        let mut forward = 0.;
+        let dx = 0.125;
+        for i in -80..=80 {
+            let z = i as f64 * dx;
+            let r = step.advance(v, 0., z).unwrap().0;
+            let sd = step.advance(v, 1., z).unwrap().0 - r;
+            forward +=
+                dx * (r - carry + 0.5 * (sd * sd - z * z)).exp() / std::f64::consts::TAU.sqrt();
+        }
+        close(forward, 1., 1e-13);
+    }
 }

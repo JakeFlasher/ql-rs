@@ -1,4 +1,5 @@
 use crate::errors::CbContractError;
+use ql_ad::ScaledJetCoeff as Wide;
 use ql_time::Date;
 use serde::{Deserialize, Serialize};
 
@@ -81,32 +82,61 @@ impl DilutionTerms {
         Ok(())
     }
 
+    /// Share of the post-conversion equity retained by existing shareholders.
     pub fn effective_ratio_multiplier(&self, conversion_ratio: f64) -> f64 {
-        if self.mode == DilutionMode::Undiluted
-            || conversion_ratio <= 0.0
-            || self.total_issue_units <= 0.0
-        {
-            return 1.0;
+        self.retained(conversion_ratio, 1.)
+    }
+
+    fn participation(&self, ratio: f64) -> f64 {
+        if ratio <= 0. || self.total_issue_units <= 0. {
+            return 0.;
         }
-        let gross_new_shares = (self.total_issue_units * conversion_ratio).max(0.0);
-        let net_new_shares = (gross_new_shares - self.treasury_shares.max(0.0)).max(0.0);
-        if net_new_shares <= 0.0 {
-            return 1.0;
-        }
-        let fraction = match self.mode {
-            DilutionMode::Undiluted => return 1.0,
-            DilutionMode::BlockDilution => 1.0,
+        match self.mode {
+            DilutionMode::Undiluted => 0.,
+            DilutionMode::BlockDilution => 1.,
             DilutionMode::CompetitiveStrategic => 0.5,
-        };
-        // The existing helper returns the retained fraction N0/(N0 + M*gamma),
-        // not the fraction lost to dilution; do not complement it.
-        ql_instruments::warrant_dilution_factor(self.existing_shares, fraction, net_new_shares)
-            .clamp(0.0, 1.0)
+        }
+    }
+
+    // Keep the active side at exact exhaustion of treasury shares.
+    fn issuance(&self, ratio: f64, fraction: f64) -> Option<Wide> {
+        let net = Wide::from_f64(self.total_issue_units) * ratio
+            - Wide::from_f64(self.treasury_shares.max(0.));
+        (fraction > 0. && net.hi >= 0.).then(|| net * fraction)
+    }
+
+    pub(crate) fn new_to_existing(&self, ratio: f64) -> f64 {
+        self.issuance(ratio, self.participation(ratio))
+            .map_or(0., |new| (new / self.existing_shares).to_f64())
+    }
+
+    pub(crate) fn retained(&self, ratio: f64, amount: f64) -> f64 {
+        let fraction = self.participation(ratio);
+        if fraction == 0. {
+            return amount;
+        }
+        let net = self
+            .total_issue_units
+            .mul_add(ratio, -self.treasury_shares.max(0.));
+        if net < 0. {
+            return amount;
+        }
+        let issued = net * fraction;
+        let multiplier = self.existing_shares / (self.existing_shares + issued);
+        if issued.is_normal() && multiplier.is_normal() {
+            return amount * multiplier;
+        }
+        // The gross shares or the retention factor may not fit in f64.
+        let old = Wide::from_f64(self.existing_shares);
+        self.issuance(ratio, fraction)
+            .map_or(amount, |new| (old * amount / (old + new)).to_f64())
     }
 }
 
 /// Variable-ratio mandatory conversion payoff schedule (Nelken 1999 Ch. 3;
 /// De Spiegeleer & Schoutens 2011 Ch. 2.3).
+/// Configuring this schedule replaces voluntary exercise. An earlier
+/// contractual mandatory date brings the forced election forward.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum MandatoryConversionTerms {
     /// PERCS (Preferred Equity Redemption Cumulative Stock): capped equity
@@ -145,36 +175,41 @@ impl MandatoryConversionTerms {
     }
 
     pub fn effective_conversion_ratio(&self, principal: f64, base_ratio: f64, spot: f64) -> f64 {
-        let principal = principal.max(0.0);
-        let base_ratio = base_ratio.max(0.0);
-        if spot <= 0.0 || !spot.is_finite() {
-            return match self {
-                Self::Percs { .. } => base_ratio,
-                Self::Decs {
-                    lower_conversion_price,
-                    ..
-                } => (principal / lower_conversion_price.max(1e-12)).max(0.0),
-            };
-        }
-        match self {
-            Self::Percs { cap_price } => base_ratio * (cap_price / spot).min(1.0),
-            Self::Decs {
-                lower_conversion_price,
-                upper_conversion_price,
-            } => {
-                let r_high = principal / lower_conversion_price.max(1e-12);
-                let r_low = principal / upper_conversion_price.max(1e-12);
-                if spot <= *lower_conversion_price {
-                    r_high
-                } else if spot >= *upper_conversion_price {
-                    r_low
+        let (num, den, _) = self.share_fraction(principal, base_ratio, spot);
+        (num / den).to_f64()
+    }
+
+    // Share count n/d. The last flag distinguishes a floating denominator
+    // d=S (fixed value) from a fixed share count, including at the strikes.
+    fn share_fraction(&self, principal: f64, base_ratio: f64, spot: f64) -> (Wide, f64, bool) {
+        let live = spot.is_finite() && spot > 0.;
+        match *self {
+            Self::Percs { cap_price } => {
+                let base = Wide::from_f64(base_ratio.max(0.));
+                if live && spot >= cap_price {
+                    (base * cap_price, spot, true)
                 } else {
-                    principal / spot
+                    (base, 1., false)
+                }
+            }
+            Self::Decs {
+                lower_conversion_price: low,
+                upper_conversion_price: high,
+            } => {
+                let amount = Wide::from_f64(principal.max(0.));
+                if !live || spot <= low {
+                    (amount, low, false)
+                } else if spot >= high {
+                    (amount, high, false)
+                } else {
+                    (amount, spot, true)
                 }
             }
         }
     }
 
+    /// Settlement on the remaining principal. DECS uses the contractual
+    /// strikes on the wings and the observed share price between them.
     pub fn mandatory_payoff(
         &self,
         principal: f64,
@@ -182,10 +217,54 @@ impl MandatoryConversionTerms {
         spot: f64,
         dilution: Option<&DilutionTerms>,
     ) -> f64 {
-        let spot = spot.max(0.0);
-        let raw_ratio = self.effective_conversion_ratio(principal, base_ratio, spot);
-        let diluted_ratio = crate::resolve::diluted_conversion_ratio(raw_ratio, dilution);
-        diluted_ratio * spot
+        mandatory_settlement(principal, base_ratio, spot.max(0.), Some(self), dilution).0
+    }
+}
+
+// Value and spot delta of a forced conversion. Keeping n and d separate
+// handles share counts outside f64 and avoids cancellation of the fixed
+// payment's delta. The derivative at treasury exhaustion uses issuance.
+pub(crate) fn mandatory_settlement(
+    principal: f64,
+    base_ratio: f64,
+    spot: f64,
+    terms: Option<&MandatoryConversionTerms>,
+    dilution: Option<&DilutionTerms>,
+) -> (f64, Wide) {
+    let (n, d, fixed_value) = terms.map_or_else(
+        || (Wide::from_f64(base_ratio), 1., false),
+        |t| t.share_fraction(principal, base_ratio, spot),
+    );
+    if let Some(t) = dilution {
+        let f = t.participation(n.hi);
+        let gross = n * t.total_issue_units;
+        // In the capped region the gross count has three factors.
+        // Subtract treasury holdings before rounding the small net issue.
+        let shift = gross.exp2;
+        let net = ql_ad::sum_products(&[
+            (n.scale_exp2(-shift), [t.total_issue_units]),
+            (
+                -Wide::from_f64(t.treasury_shares.max(0.)).scale_exp2(-shift),
+                [d],
+            ),
+        ]);
+        if f > 0. && net >= 0. {
+            let issued = Wide::from_f64(net).scale_exp2(shift);
+            let total = Wide::from_f64(t.existing_shares) * d + issued * f;
+            let shares = n * t.existing_shares / total;
+            let delta = if fixed_value {
+                shares * (gross * f / total)
+            } else {
+                shares
+            };
+            return ((shares * spot).to_f64(), delta);
+        }
+    }
+    if fixed_value {
+        (n.to_f64(), Wide::ZERO)
+    } else {
+        let shares = n / d;
+        ((shares * spot).to_f64(), shares)
     }
 }
 
@@ -286,6 +365,16 @@ pub enum DefaultResolutionPolicy {
 }
 
 impl DefaultResolutionPolicy {
+    /// Total and bond-floor payoff of a continuous credit jump. Scheduled
+    /// default settlements instead pay their resolved contractual cash.
+    pub(crate) fn continuous_payoffs<T: ql_ad::Real>(self, cash: T, equity: T) -> (T, T) {
+        if self == Self::StockSettlement {
+            (equity, T::zero())
+        } else {
+            (cash.max_val(equity), cash)
+        }
+    }
+
     /// Policies currently implemented by the deterministic TF/AFV event
     /// adapter. Other settlement forms remain explicit typed capabilities.
     pub fn deterministic_supported(&self) -> bool {
@@ -389,6 +478,19 @@ pub struct IssuerCallWindow {
     pub call_waivers: Vec<CallWaiverWindow>,
 }
 
+impl IssuerCallWindow {
+    /// A waiver discards all prior closes, including when it spans only a weekend.
+    pub(crate) fn observation_start(&self, as_of: Date) -> Date {
+        self.call_waivers
+            .iter()
+            .filter(|w| w.start_date <= as_of)
+            .map(|w| w.end_date)
+            .chain(self.hard_protection_until)
+            .max()
+            .map_or(self.start_date, |end| self.start_date.max(end.add_days(1)))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HolderPutWindow {
     pub start_date: Date,
@@ -451,6 +553,13 @@ impl Default for TriggerRule {
 }
 
 impl TriggerRule {
+    pub(crate) fn valid(&self) -> bool {
+        self.threshold.is_finite()
+            && self.threshold > 0.0
+            && self.required_days > 0
+            && self.required_days <= self.window_days
+    }
+
     pub fn qualifies(&self, close: f64, conversion_price: f64) -> bool {
         if !close.is_finite() || !conversion_price.is_finite() || conversion_price <= 0.0 {
             return false;
@@ -571,19 +680,23 @@ pub struct MakeWholeRule {
 }
 
 impl MakeWholeRule {
-    pub fn additional_ratio(&self, remaining_years: f64) -> Result<f64, CbContractError> {
-        if !remaining_years.is_finite()
-            || self.knots.is_empty()
-            || self.knots.iter().any(|knot| {
-                !knot.remaining_years.is_finite()
-                    || knot.remaining_years < 0.0
-                    || !knot.additional_ratio.is_finite()
-                    || knot.additional_ratio < 0.0
+    fn valid_knots(&self) -> bool {
+        !self.knots.is_empty()
+            && self.knots.iter().all(|knot| {
+                knot.remaining_years.is_finite()
+                    && knot.remaining_years >= 0.0
+                    && knot.additional_ratio.is_finite()
+                    && knot.additional_ratio >= 0.0
             })
-            || self
+            && self
                 .knots
                 .windows(2)
-                .any(|window| window[1].remaining_years <= window[0].remaining_years)
+                .all(|pair| pair[0].remaining_years < pair[1].remaining_years)
+    }
+
+    pub fn additional_ratio(&self, remaining_years: f64) -> Result<f64, CbContractError> {
+        if !remaining_years.is_finite()
+            || !self.valid_knots()
             || self
                 .ratio_cap
                 .is_some_and(|cap| !cap.is_finite() || cap < 0.0)
@@ -591,6 +704,15 @@ impl MakeWholeRule {
             return Err(CbContractError::InvalidMakeWholeTable);
         }
         let capped = |value: f64| self.ratio_cap.map_or(value, |cap| value.min(cap));
+        let upper_index = self
+            .knots
+            .partition_point(|knot| knot.remaining_years < remaining_years);
+        // A quoted knot always wins over another knot within the time tolerance.
+        if let Some(knot) = self.knots.get(upper_index)
+            && knot.remaining_years == remaining_years
+        {
+            return Ok(capped(knot.additional_ratio));
+        }
         if let Some(knot) = self
             .knots
             .iter()
@@ -617,9 +739,6 @@ impl MakeWholeRule {
                 )),
             };
         }
-        let upper_index = self
-            .knots
-            .partition_point(|knot| knot.remaining_years < remaining_years);
         let upper = &self.knots[upper_index];
         let lower = &self.knots[upper_index - 1];
         match self.interpolation {
@@ -704,7 +823,7 @@ impl CorporateAction {
     }
 
     /// Stable legal ordering rank for same-date state replay and event
-    /// lowering. Cash distributions occur after equity-ratio adjustments.
+    /// lowering. Cash distributions precede equity-ratio adjustments.
     pub fn canonical_rank(&self) -> u8 {
         match self {
             Self::Dividend { .. } | Self::EquityDistribution { .. } => 10,
@@ -1481,22 +1600,10 @@ impl ConvertibleBondSpec {
                 rule: "finite and positive".into(),
             });
         }
-        if let Some(rule) = &self.make_whole
-            && (rule.knots.is_empty()
-                || rule
-                    .knots
-                    .windows(2)
-                    .any(|w| w[1].remaining_years <= w[0].remaining_years)
-                || rule.knots.iter().any(|k| {
-                    !k.remaining_years.is_finite()
-                        || k.remaining_years < 0.0
-                        || !k.additional_ratio.is_finite()
-                        || k.additional_ratio < 0.0
-                }))
-        {
-            return Err(CbContractError::InvalidMakeWholeTable);
-        }
         if let Some(rule) = &self.make_whole {
+            if !rule.valid_knots() {
+                return Err(CbContractError::InvalidMakeWholeTable);
+            }
             if rule.effective_date < self.issue_date || rule.effective_date > self.maturity_date {
                 return Err(CbContractError::InvalidChronology {
                     field: "make-whole effective date".into(),
@@ -1540,12 +1647,7 @@ impl ConvertibleBondSpec {
 }
 
 fn validate_trigger_rule(rule: &TriggerRule) -> Result<(), CbContractError> {
-    if !rule.threshold.is_finite()
-        || rule.threshold <= 0.0
-        || rule.required_days == 0
-        || rule.window_days == 0
-        || rule.required_days > rule.window_days
-    {
+    if !rule.valid() {
         return Err(CbContractError::InvalidNumber {
             field: "trigger rule".into(),
             rule: "finite positive threshold and 1 <= required_days <= window_days".into(),

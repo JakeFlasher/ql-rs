@@ -34,13 +34,13 @@ pub use hurd_zhou_and_implied::{
 };
 
 use complex_gamma::{Cx, validate_hurd_zhou_contour};
-use factor_process::raw_unit_cumulants;
+use factor_process::pricing_unit_cumulants;
 use gaussian_conditional::{
     BsSpreadRates, ConditionalBsMoments, SeedWindow, apply_spread_parity, bs_small_cond_term,
-    build_bs_spread_nodes, build_graded_edges, build_halfline_gl16, conditional_bs_spread_quad,
-    gaussian_conditional_spread_price_exact, is_pure_gaussian, ln_ratio_near_one,
-    probe_without_tape, push_gl16_panel, spread_intrinsic,
+    build_bs_spread_nodes, build_graded_edges, conditional_bs_spread_quad,
+    gaussian_conditional_spread_price_exact, is_pure_gaussian, push_gl16_panel, spread_intrinsic,
 };
+pub(crate) use gaussian_conditional::{build_halfline_gl16, norm_cdf_diff_small};
 use gaussian_spread::GaussianSingularGap;
 use hurd_zhou_and_implied::gaussian_log_ratio_variance;
 

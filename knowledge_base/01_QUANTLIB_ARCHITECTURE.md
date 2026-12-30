@@ -1,4 +1,4 @@
-# C++ QuantLib and ORE architecture: contracts and trade-offs
+# C++ QuantLib and ORE architecture
 
 Design comparisons with [QuantLib at bf35b19a](https://github.com/lballabio/QuantLib/tree/bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b), Open Source Risk Engine (`ORE` / `QuantExt` / `OREAnalytics`), and OpenGamma `Strata`.
 
@@ -6,10 +6,17 @@ Design comparisons with [QuantLib at bf35b19a](https://github.com/lballabio/Quan
 
 QuantLib separates contractual instruments from pricing engines. Its time and
 cashflow layers encode schedules, business-day adjustment, stubs, fixing dates,
-ex-coupon periods and day-count conventions. Those conventions are substantive
-financial behavior, not incidental object-oriented plumbing. In particular,
-Actual/Actual ICMA needs reference periods; overnight coupons distinguish
-lookback, lockout and observation-shift rules.
+ex-coupon periods and day-count conventions. Actual/Actual ICMA needs reference
+periods. Overnight coupons distinguish lookback, lockout and observation shift.
+
+For example, QuantLib's [average BMA coupon](https://github.com/lballabio/QuantLib/blob/bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b/ql/cashflows/averagebmacoupon.cpp#L49-L80)
+uses consecutive index value dates to count the days each fixing covers.
+The [frozen coupon](../crates/ql-instruments/src/dated_swap_variants/frozen_bma_coupon.rs)
+also supports contractual resets with their own schedule. Around a holiday,
+rolling the determination date and then taking the next business day can
+produce a different cashflow from rolling the reset date independently.
+The [BMA tests](../crates/ql-instruments/tests/bma_calibration_and_frozen_coupon.rs)
+check the two schedules.
 
 The numerical layers separate term structures and calibration helpers from
 models, stochastic processes and engines. Finite-difference pricing separates
@@ -20,14 +27,14 @@ zero-to-par risk/stress conversion) from product pricers, while `QuantExt`
 and `Strata` keep regional, cross-asset, and structured conventions explicit
 (such as cross-asset factor models, regional OIS/CDI/BMA calendars and
 compounding rules, and path-dependent FX/equity/commodity schedules). See
-the [workspace blueprint](05_BLUEPRINT_MODERN_RUST_QUANTLIB.md) for the
-full crate-by-crate inventory.
+the [workspace architecture](05_BLUEPRINT_MODERN_RUST_QUANTLIB.md) for the
+corresponding pricing and exposure workflows.
 
 ## State and dispatch
 
 - [Observable/LazyObject](https://github.com/lballabio/QuantLib/tree/bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b/ql/patterns)
   supports lazy recalculation and notifications. Updates can invalidate a graph
-  of dependent objects; cost depends on graph shape and observer configuration.
+  of dependent objects. Cost depends on graph shape and observer configuration.
 - [Instrument and engine interfaces](https://github.com/lballabio/QuantLib/blob/bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b/ql/instrument.hpp)
   include cached results and runtime argument/result checks. A const valuation
   interface need not imply absence of internal mutation. Sharing mutable
@@ -41,11 +48,8 @@ full crate-by-crate inventory.
 - Polymorphic cashflow legs prioritize extensibility. Resolved contiguous arrays
   can reduce indirection in repeated pricing, at the cost of additional lowering
   logic and carefully maintained event/convention contracts.
-- Monolithic translation units slow incremental compilation and obscure domain
-  ownership. Keeping every Rust `src/*.rs` file below 5,000 lines across
-  focused domain submodules preserves clear module boundaries, while fallible
-  `<T: Real>` kernels guard active AD tape state with
-  `TapeScope::rollback_on_err`.
-
-These trade-offs motivate ql-rs's explicit resolved contracts, immutable market
-inputs, generic numerical kernels, modular crate layout and per-portfolio cache.
+- In ql-rs the [multi-curve portfolio](../crates/ql-portfolio/src/multicurve_dag.rs)
+  stages recalibrations and valuations before updating its cache. A failed
+  aggregation leaves the previous market, prices and counters together.
+  At a smaller scale, [`TapeScope::rollback_on_err`](../crates/ql-ad/src/tape/arena_core.rs)
+  discards records created by a failed differentiable calculation.

@@ -630,3 +630,30 @@ fn matches_compiled_cpp_terminal_qe_and_brownian_bridge_scrambled_means() {
         close(got.standard_error, se, 2e-9);
     }
 }
+
+#[test]
+fn zero_multiplier_put_never_needs_a_terminal_level() {
+    let curve = curve([1.; 4]);
+    let m = HestonEquityMarket {
+        spot: f64::NAN,
+        params: heston(),
+        funding: &curve,
+        dividends: &curve,
+        model_clock: &DayCounter::Act365Fixed,
+    };
+    let history = fix(&[]);
+    let p = trade(&[-40, 125], 0., 1., OptionType::Put);
+    for asof in [0, 210, 215, 223] {
+        let v = p
+            .price(
+                d(asof),
+                &m,
+                &history,
+                true,
+                skip(),
+                ForwardStartIntegration::default(),
+            )
+            .unwrap();
+        assert_eq!((v.price, v.pairs, v.evaluations), (0., 0, 0));
+    }
+}

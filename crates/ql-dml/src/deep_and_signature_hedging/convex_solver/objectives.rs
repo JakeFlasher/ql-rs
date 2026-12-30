@@ -1,13 +1,13 @@
 use super::driver::smooth_cvar_loss_scale;
 use super::{
-    add_rect_mat_outer, add_rect_sym_outer, add_sym_full_outer_lower, add_sym_mat_outer,
-    coord_sens_from_g_paths, dot_slice, mirror_lower_to_upper,
+    add_rect_mat_outer, add_sym_mat_outer_lower, coord_sens_from_g_paths, dot_slice,
+    mirror_lower_to_upper,
 };
 use crate::deep_and_signature_hedging::{
-    DeepHedgingError, HedgingPathBatch, OceRiskMeasure, SignatureFeatureLayout,
+    CvarAxis, DeepHedgingError, HedgingPathBatch, OceRiskMeasure, SignatureFeatureLayout,
     SignatureHedgingConfig, SignaturePolicyMode, block_off_len, compute_path_features_f64, dim_err,
-    evaluate_oce_risk_and_weights, smooth_abs_val_d1_d2, soft_box_val_d1_d2, softplus_val_d1_d2,
-    solve_optimal_smooth_cvar_w,
+    evaluate_oce_excess_risk_and_weights, evaluate_oce_risk_and_weights, policy_dimension,
+    smooth_abs_val_d1_d2, soft_box_val_d1_d2, soft_exceedance_curvature,
 };
 use nalgebra::DMatrix;
 
@@ -69,6 +69,15 @@ pub(super) struct MatrixFreeEval {
     pub(super) oce_op: OceHessOp,
 }
 
+fn check_objective_gradient(obj: f64, grad: &[f64]) -> Result<(), DeepHedgingError> {
+    if !obj.is_finite() || grad.iter().any(|v| !v.is_finite()) {
+        return Err(DeepHedgingError::NonFinite(
+            "signature objective or gradient",
+        ));
+    }
+    Ok(())
+}
+
 impl<'a> ConvexSignatureProblem<'a> {
     pub(in crate::deep_and_signature_hedging) fn new(
         batch: &HedgingPathBatch,
@@ -92,6 +101,13 @@ impl<'a> ConvexSignatureProblem<'a> {
         if disc_payoffs.iter().any(|z| !z.is_finite()) {
             return Err(DeepHedgingError::NonFinite("payoffs"));
         }
+        let f_dim = layout.feature_dim;
+        let theta_dim = policy_dimension(config.policy_mode, m, d, f_dim).ok_or_else(|| {
+            DeepHedgingError::SignatureError(format!(
+                "{:?} parameter dimension overflow",
+                config.policy_mode
+            ))
+        })?;
         let mut prop_coeff = Vec::with_capacity(n_paths);
         let mut features = Vec::with_capacity(n_paths);
         for p in 0..n_paths {
@@ -110,28 +126,8 @@ impl<'a> ConvexSignatureProblem<'a> {
                 &batch.times,
                 &batch.spots[p],
                 pv,
-                config.recurrent_inertia,
-                config.policy_mode,
             )?);
         }
-        let f_dim = layout.feature_dim;
-        let theta_dim = match config.policy_mode {
-            SignaturePolicyMode::TimeIndexed => m
-                .saturating_sub(1)
-                .checked_mul(d)
-                .and_then(|v| v.checked_mul(f_dim))
-                .and_then(|v| v.checked_add(d))
-                .ok_or_else(|| {
-                    DeepHedgingError::SignatureError(
-                        "TimeIndexed parameter dimension overflow".into(),
-                    )
-                })?,
-            SignaturePolicyMode::SharedWeights => d.checked_mul(f_dim).ok_or_else(|| {
-                DeepHedgingError::SignatureError(
-                    "SharedWeights parameter dimension overflow".into(),
-                )
-            })?,
-        };
         Ok(Self {
             n_paths,
             n_steps: m,
@@ -198,6 +194,7 @@ impl<'a> ConvexSignatureProblem<'a> {
         let mut dl_dd_all = vec![0.0_f64; self.n_paths * md];
         let mut deltas = vec![0.0_f64; md];
         let mut tc_d1 = vec![0.0_f64; (m + 1) * d];
+        let mut impact = vec![0.0; if has_quad { d } else { 0 }];
         let mut trade = vec![0.0_f64; d];
 
         for p in 0..self.n_paths {
@@ -223,14 +220,9 @@ impl<'a> ConvexSignatureProblem<'a> {
                     }
                 }
                 if has_quad {
-                    let df_k = self.dfs[k];
+                    fric.accrue_impact(&trade, self.dfs[k], &mut loss_p, &mut impact)?;
                     for i in 0..d {
-                        let mut row_dot = 0.0;
-                        for j in 0..d {
-                            row_dot += df_k * fric.quadratic_impact[i][j] * trade[j];
-                        }
-                        loss_p += 0.5 * trade[i] * row_dot;
-                        tc_d1[k * d + i] += row_dot;
+                        tc_d1[k * d + i] += impact[i];
                     }
                 }
             }
@@ -338,6 +330,7 @@ impl<'a> ConvexSignatureProblem<'a> {
 
         let mut deltas = vec![0.0_f64; m * d];
         let mut tc_d1 = vec![0.0_f64; (m + 1) * d];
+        let mut impact = vec![0.0; if has_quad { d } else { 0 }];
         let mut trade = vec![0.0_f64; d];
 
         for p in 0..self.n_paths {
@@ -377,18 +370,17 @@ impl<'a> ConvexSignatureProblem<'a> {
                     }
                 }
                 if has_quad {
-                    let df_k = self.dfs[k];
+                    fric.accrue_impact(&trade, self.dfs[k], &mut loss_p, &mut impact)?;
                     for i in 0..d {
-                        let mut row_dot = 0.0;
-                        for j in 0..d {
-                            let qij = df_k * fric.quadratic_impact[i][j];
-                            row_dot += qij * trade[j];
-                            if compute_hess {
-                                path_d2[k * d * d + i * d + j] += qij;
+                        tc_d1[k * d + i] += impact[i];
+                    }
+                    if compute_hess {
+                        for i in 0..d {
+                            for j in 0..d {
+                                path_d2[k * d * d + i * d + j] +=
+                                    self.dfs[k] * fric.quadratic_impact[i][j];
                             }
                         }
-                        loss_p += 0.5 * trade[i] * row_dot;
-                        tc_d1[k * d + i] += row_dot;
                     }
                 }
             }
@@ -471,7 +463,7 @@ impl<'a> ConvexSignatureProblem<'a> {
         eval: &PathLossEval,
         a_w: &[f64],
         risk_measure: OceRiskMeasure,
-        w_opt: Option<f64>,
+        active_paths: Vec<(usize, f64)>,
     ) -> OceHessOp {
         let p_dim = self.theta_dim;
         let inv_n = 1.0 / (self.n_paths as f64);
@@ -501,21 +493,8 @@ impl<'a> ConvexSignatureProblem<'a> {
                     g_bar,
                 }
             }
-            OceRiskMeasure::SmoothCvar {
-                alpha,
-                smoothing_eta: eta,
-            } => {
-                let w = w_opt.expect("w required for SmoothCvar OCE op");
-                let scale = inv_n / (1.0 - alpha);
-                let mut active_paths = Vec::new();
-                let mut h_ww = 0.0_f64;
-                for (p, &lp) in eval.losses.iter().enumerate() {
-                    let b_p = scale * softplus_val_d1_d2(lp - w, eta).2;
-                    if b_p > 0.0 {
-                        h_ww += b_p;
-                        active_paths.push((p, b_p));
-                    }
-                }
+            OceRiskMeasure::SmoothCvar { .. } => {
+                let h_ww: f64 = active_paths.iter().map(|&(_, b)| b).sum();
                 let mut g_bar = vec![0.0_f64; p_dim];
                 if h_ww > 0.0 && h_ww.is_finite() {
                     for &(p, b_p) in &active_paths {
@@ -579,7 +558,7 @@ impl<'a> ConvexSignatureProblem<'a> {
                                 if i1 == i2 && limits.is_some() {
                                     c_val += eval.box_curv[p][k * d + i1];
                                 }
-                                add_sym_mat_outer(hess, off1, off2, phi_k, a_p * c_val);
+                                add_sym_mat_outer_lower(hess, off1, off2, phi_k, a_p * c_val);
                             }
                         }
                         if k > 0 {
@@ -593,7 +572,7 @@ impl<'a> ConvexSignatureProblem<'a> {
                                 for i2 in 0..d {
                                     let (off2, _) =
                                         block_off_len(self.policy_mode, k - 1, i2, d, f_dim);
-                                    add_rect_sym_outer(
+                                    add_rect_mat_outer(
                                         hess,
                                         off1,
                                         phi_k,
@@ -622,7 +601,7 @@ impl<'a> ConvexSignatureProblem<'a> {
                         }
                         for i1 in 0..d {
                             for i2 in i1..d {
-                                add_sym_mat_outer(
+                                add_sym_mat_outer_lower(
                                     hess,
                                     i1 * f_dim,
                                     i2 * f_dim,
@@ -635,7 +614,7 @@ impl<'a> ConvexSignatureProblem<'a> {
                     if limits.is_some() {
                         for k in 0..m {
                             for i in 0..d {
-                                add_sym_mat_outer(
+                                add_sym_mat_outer_lower(
                                     hess,
                                     i * f_dim,
                                     i * f_dim,
@@ -648,6 +627,7 @@ impl<'a> ConvexSignatureProblem<'a> {
                 }
             }
         }
+        mirror_lower_to_upper(hess, p_dim);
     }
 
     pub(super) fn assemble_oce_hessian(
@@ -667,7 +647,7 @@ impl<'a> ConvexSignatureProblem<'a> {
                     for r in 0..p_dim {
                         g_diff[r] = eval.g_paths[p][r] - g_bar[r];
                     }
-                    add_sym_full_outer_lower(hess, &g_diff, wp);
+                    add_sym_mat_outer_lower(hess, 0, 0, &g_diff, wp);
                 }
                 mirror_lower_to_upper(hess, p_dim);
             }
@@ -680,7 +660,7 @@ impl<'a> ConvexSignatureProblem<'a> {
                     for r in 0..p_dim {
                         g_diff[r] = eval.g_paths[p][r] - g_bar[r];
                     }
-                    add_sym_full_outer_lower(hess, &g_diff, b_p);
+                    add_sym_mat_outer_lower(hess, 0, 0, &g_diff, b_p);
                 }
                 mirror_lower_to_upper(hess, p_dim);
             }
@@ -835,24 +815,38 @@ impl<'a> ConvexSignatureProblem<'a> {
         eta: f64,
         eps_override: Option<f64>,
     ) -> Result<MatrixFreeEval, DeepHedgingError> {
-        let eval = self.eval_paths_with_eps(theta, true, eps_override)?;
-        let w_star = solve_optimal_smooth_cvar_w(&eval.losses, alpha, eta);
-        if !w_star.is_finite() {
-            return Err(DeepHedgingError::NonFinite("SmoothCvar optimal shift w"));
-        }
         let risk = OceRiskMeasure::SmoothCvar {
             alpha,
             smoothing_eta: eta,
         };
-        let (risk_val, _, a_w, d_obj_dw) =
-            evaluate_oce_risk_and_weights(&eval.losses, risk, Some(w_star))?;
+        self.eval_matrix_free(theta, risk, eps_override)
+    }
+
+    pub(super) fn eval_matrix_free_convex(
+        &self,
+        theta: &[f64],
+        eps_override: Option<f64>,
+    ) -> Result<MatrixFreeEval, DeepHedgingError> {
+        self.eval_matrix_free(theta, self.config.risk_measure, eps_override)
+    }
+
+    fn eval_matrix_free(
+        &self,
+        theta: &[f64],
+        risk: OceRiskMeasure,
+        eps_override: Option<f64>,
+    ) -> Result<MatrixFreeEval, DeepHedgingError> {
+        let eval = self.eval_paths_with_eps(theta, true, eps_override)?;
+        let mut active_paths = Vec::new();
+        let (_, risk_val, w_star, a_w, d_obj_dw) = evaluate_oce_excess_risk_and_weights(
+            &eval.losses,
+            risk,
+            None,
+            Some(&mut active_paths),
+        )?;
         let (obj, grad) = self.weighted_obj_and_grad(theta, risk_val, &eval.g_paths, &a_w);
-        if !obj.is_finite() || grad.iter().any(|v| !v.is_finite()) {
-            return Err(DeepHedgingError::NonFinite(
-                "reduced SmoothCvar objective or gradient",
-            ));
-        }
-        let oce_op = self.build_oce_op(&eval, &a_w, risk, Some(w_star));
+        check_objective_gradient(obj, &grad)?;
+        let oce_op = self.build_oce_op(&eval, &a_w, risk, active_paths);
         Ok(MatrixFreeEval {
             obj,
             grad,
@@ -864,30 +858,25 @@ impl<'a> ConvexSignatureProblem<'a> {
         })
     }
 
-    pub(super) fn eval_matrix_free_convex(
+    fn eval_value_gradient(
         &self,
         theta: &[f64],
+        risk: OceRiskMeasure,
+        fixed_w: Option<f64>,
         eps_override: Option<f64>,
-    ) -> Result<MatrixFreeEval, DeepHedgingError> {
-        let eval = self.eval_paths_with_eps(theta, true, eps_override)?;
-        let (risk_val, shift_w, a_w, d_obj_dw) =
-            evaluate_oce_risk_and_weights(&eval.losses, self.config.risk_measure, None)?;
-        let (obj, grad) = self.weighted_obj_and_grad(theta, risk_val, &eval.g_paths, &a_w);
-        if !obj.is_finite() || grad.iter().any(|v| !v.is_finite()) {
-            return Err(DeepHedgingError::NonFinite(
-                "Newton-Krylov objective or gradient",
-            ));
+        include_w_derivative: bool,
+    ) -> Result<(f64, Vec<f64>, f64), DeepHedgingError> {
+        let (losses, dl_dd) = self.eval_losses_and_dl_dd(theta, eps_override)?;
+        let (risk_val, shift, a_w, d_obj_dw) =
+            evaluate_oce_risk_and_weights(&losses, risk, fixed_w)?;
+        let obj =
+            risk_val + 0.5 * self.config.ridge_lambda * theta.iter().map(|&v| v * v).sum::<f64>();
+        let mut grad = self.pullback_weighted_grad(theta, &dl_dd, &a_w);
+        if include_w_derivative {
+            grad.push(d_obj_dw);
         }
-        let oce_op = self.build_oce_op(&eval, &a_w, self.config.risk_measure, None);
-        Ok(MatrixFreeEval {
-            obj,
-            grad,
-            w_star: shift_w,
-            d_obj_dw,
-            a_w,
-            eval,
-            oce_op,
-        })
+        check_objective_gradient(obj, &grad)?;
+        Ok((obj, grad, shift))
     }
 
     pub(super) fn eval_reduced_smooth_cvar_with_eps(
@@ -898,25 +887,13 @@ impl<'a> ConvexSignatureProblem<'a> {
         eps_override: Option<f64>,
         compute_hess: bool,
     ) -> Result<ReducedSmoothCvarEval, DeepHedgingError> {
-        let risk = OceRiskMeasure::SmoothCvar {
-            alpha,
-            smoothing_eta: eta,
-        };
         if !compute_hess {
-            let (losses, dl_dd) = self.eval_losses_and_dl_dd(theta, eps_override)?;
-            let w_star = solve_optimal_smooth_cvar_w(&losses, alpha, eta);
-            if !w_star.is_finite() {
-                return Err(DeepHedgingError::NonFinite("SmoothCvar optimal shift w"));
-            }
-            let (risk_val, _, a_w, _) = evaluate_oce_risk_and_weights(&losses, risk, Some(w_star))?;
-            let obj = risk_val
-                + 0.5 * self.config.ridge_lambda * theta.iter().map(|&v| v * v).sum::<f64>();
-            let grad = self.pullback_weighted_grad(theta, &dl_dd, &a_w);
-            if !obj.is_finite() || grad.iter().any(|v| !v.is_finite()) {
-                return Err(DeepHedgingError::NonFinite(
-                    "reduced SmoothCvar objective or gradient",
-                ));
-            }
+            let risk = OceRiskMeasure::SmoothCvar {
+                alpha,
+                smoothing_eta: eta,
+            };
+            let (obj, grad, w_star) =
+                self.eval_value_gradient(theta, risk, None, eps_override, false)?;
             return Ok(ReducedSmoothCvarEval {
                 obj,
                 grad,
@@ -943,22 +920,11 @@ impl<'a> ConvexSignatureProblem<'a> {
         eta: f64,
         eps_override: Option<f64>,
     ) -> Result<(f64, Vec<f64>, f64), DeepHedgingError> {
-        let (losses, dl_dd) = self.eval_losses_and_dl_dd(theta, eps_override)?;
-        let w_cand = solve_optimal_smooth_cvar_w(&losses, alpha, eta);
-        if !w_cand.is_finite() {
-            return Err(DeepHedgingError::NonFinite("SmoothCvar optimal shift w"));
-        }
         let risk = OceRiskMeasure::SmoothCvar {
             alpha,
             smoothing_eta: eta,
         };
-        let (risk_val, _, a_w, d_obj_dw) =
-            evaluate_oce_risk_and_weights(&losses, risk, Some(w_cand))?;
-        let obj =
-            risk_val + 0.5 * self.config.ridge_lambda * theta.iter().map(|&v| v * v).sum::<f64>();
-        let mut grad = self.pullback_weighted_grad(theta, &dl_dd, &a_w);
-        grad.push(d_obj_dw);
-        Ok((obj, grad, w_cand))
+        self.eval_value_gradient(theta, risk, None, eps_override, true)
     }
 
     pub(super) fn eval_obj_grad_hess(
@@ -988,15 +954,13 @@ impl<'a> ConvexSignatureProblem<'a> {
         let fixed_w = self.has_cvar_w().then(|| z[p_dim]);
 
         if !compute_hess {
-            let (losses, dl_dd) = self.eval_losses_and_dl_dd(theta, eps_override)?;
-            let (risk_val, _, a_w, d_obj_dw) =
-                evaluate_oce_risk_and_weights(&losses, risk_measure, fixed_w)?;
-            let obj = risk_val
-                + 0.5 * self.config.ridge_lambda * theta.iter().map(|&v| v * v).sum::<f64>();
-            let mut grad = self.pullback_weighted_grad(theta, &dl_dd, &a_w);
-            if self.has_cvar_w() {
-                grad.push(d_obj_dw);
-            }
+            let (obj, grad, _) = self.eval_value_gradient(
+                theta,
+                risk_measure,
+                fixed_w,
+                eps_override,
+                self.has_cvar_w(),
+            )?;
             return Ok(ObjGradHess {
                 obj,
                 grad,
@@ -1012,6 +976,7 @@ impl<'a> ConvexSignatureProblem<'a> {
         if self.has_cvar_w() {
             grad.push(d_obj_dw);
         }
+        check_objective_gradient(obj, &grad)?;
         let coord_sens = coord_sens_from_g_paths(&eval.g_paths, p_dim);
         let mut hess = DMatrix::<f64>::zeros(tot_dim, tot_dim);
         self.assemble_pathwise_hessian(&eval, &a_w, &mut hess);
@@ -1024,13 +989,13 @@ impl<'a> ConvexSignatureProblem<'a> {
                 let (w, scale) = (z[p_dim], 1.0 / ((self.n_paths as f64) * (1.0 - alpha)));
                 let mut h_ww = 0.0;
                 for (p, &lp) in eval.losses.iter().enumerate() {
-                    let b_p = scale * softplus_val_d1_d2(lp - w, eta).2;
+                    let b_p = scale * soft_exceedance_curvature(lp, w, eta);
                     h_ww += b_p;
                     if b_p == 0.0 {
                         continue;
                     }
                     let gp = &eval.g_paths[p];
-                    add_sym_full_outer_lower(&mut hess, gp, b_p);
+                    add_sym_mat_outer_lower(&mut hess, 0, 0, gp, b_p);
                     for (r, &gr) in gp.iter().enumerate() {
                         hess[(r, p_dim)] -= b_p * gr;
                         hess[(p_dim, r)] -= b_p * gr;
@@ -1040,7 +1005,7 @@ impl<'a> ConvexSignatureProblem<'a> {
                 hess[(p_dim, p_dim)] = h_ww;
             }
             _ => {
-                let oce_op = self.build_oce_op(&eval, &a_w, risk_measure, None);
+                let oce_op = self.build_oce_op(&eval, &a_w, risk_measure, Vec::new());
                 self.assemble_oce_hessian(&eval, &oce_op, &mut hess);
             }
         }
@@ -1050,6 +1015,54 @@ impl<'a> ConvexSignatureProblem<'a> {
             hess: Some(hess),
             coord_sens,
         })
+    }
+
+    // Scale the shift coordinate by sqrt(eta) for broad smoothing to
+    // avoid a vanishing Hessian pivot. The original cash shift is reported.
+    pub(in crate::deep_and_signature_hedging) fn build_centered_smooth_cvar_ift_system(
+        &self,
+        theta_star: &[f64],
+        alpha: f64,
+        eta: f64,
+    ) -> Result<(CvarAxis, f64, f64, DMatrix<f64>), DeepHedgingError> {
+        let p_dim = self.theta_dim;
+        let tot_dim = p_dim + 1;
+        let eval = self.eval_paths_with_eps(theta_star, true, None)?;
+        let (axis, dw_star) = CvarAxis::locate(&eval.losses, alpha, eta, None);
+        let (_, _, w, a_w, _) = axis.evaluate(&eval.losses, dw_star, alpha, eta);
+        if !w.is_finite() {
+            return Err(DeepHedgingError::NonFinite("SmoothCvar IFT shift"));
+        }
+        let w_scale = eta.max(1.0).sqrt();
+        let inv_n = 1.0 / (self.n_paths as f64);
+        let mut hess = DMatrix::<f64>::zeros(tot_dim, tot_dim);
+        self.assemble_pathwise_hessian(&eval, &a_w, &mut hess);
+        let inv_eta = 1.0 / eta;
+        let cross_scale = if eta >= 1.0 { 1.0 / w_scale } else { inv_eta };
+        let ww_scale = if eta >= 1.0 { 1.0 } else { inv_eta };
+        let mut h_ww = 0.0_f64;
+        for (p, &l) in eval.losses.iter().enumerate() {
+            let tb_p = axis.curvature((l - axis.origin - dw_star) / eta, alpha, inv_n);
+            if tb_p == 0.0 {
+                continue;
+            }
+            h_ww += ww_scale * tb_p;
+            let gp = &eval.g_paths[p];
+            let b_tt = tb_p * inv_eta;
+            if b_tt != 0.0 {
+                add_sym_mat_outer_lower(&mut hess, 0, 0, gp, b_tt);
+            }
+            let b_tw = tb_p * cross_scale;
+            if b_tw != 0.0 {
+                for (r, &gr) in gp.iter().enumerate() {
+                    hess[(r, p_dim)] -= b_tw * gr;
+                    hess[(p_dim, r)] -= b_tw * gr;
+                }
+            }
+        }
+        mirror_lower_to_upper(&mut hess, p_dim);
+        hess[(p_dim, p_dim)] = h_ww;
+        Ok((axis, w_scale, dw_star / w_scale, hess))
     }
 
     pub(super) fn accumulate_pathwise_into_chains(
@@ -1100,7 +1113,7 @@ impl<'a> ConvexSignatureProblem<'a> {
                                 } else {
                                     (i1, 0, 0)
                                 };
-                                add_sym_mat_outer(
+                                add_sym_mat_outer_lower(
                                     &mut diag_mats[c_idx][k],
                                     o1,
                                     o2,
@@ -1162,7 +1175,7 @@ impl<'a> ConvexSignatureProblem<'a> {
                                 } else {
                                     (i1, 0, 0)
                                 };
-                                add_sym_mat_outer(
+                                add_sym_mat_outer_lower(
                                     &mut diag_mats[c_idx][0],
                                     o1,
                                     o2,
@@ -1180,7 +1193,7 @@ impl<'a> ConvexSignatureProblem<'a> {
                                 } else {
                                     (i, 0)
                                 };
-                                add_sym_mat_outer(
+                                add_sym_mat_outer_lower(
                                     &mut diag_mats[c_idx][0],
                                     o,
                                     o,
@@ -1214,7 +1227,7 @@ impl<'a> ConvexSignatureProblem<'a> {
             }
             for (c_idx, blks) in chain_blocks.iter().enumerate() {
                 for (k, &(off, len)) in blks.iter().enumerate() {
-                    add_sym_mat_outer(
+                    add_sym_mat_outer_lower(
                         &mut diag_mats[c_idx][k],
                         0,
                         0,

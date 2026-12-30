@@ -64,7 +64,7 @@ macro_rules! impl_from_err {
 impl_from_err!(
     CrossAssetError; KlsSabrError; CarrMadanError; DimDynamicCreditError; ScenarioStressError;
     MultiCurvePortfolioError; ParSensitivityError; CommodityOptionError; AccumulatorTarfError;
-    DatedEquityMarketError; IndexCdsError; AverageOisBmaError; ql_credit::CreditError; TimeError;
+    DatedEquityMarketError; IndexCdsError; AverageOisBmaError; ql_credit::CreditError; TimeError; VolError;
 );
 
 fn peak(xs: &[f64]) -> f64 {
@@ -107,6 +107,7 @@ pub struct KlsSabrSurfaceSummary {
     pub boundary_prob_right_1y: f64,
     pub atm_shifted_black_vol_1y: f64,
     pub atm_bachelier_vol_1y: f64,
+    /// Shifted Black volatility at F − 25 bp minus that at F + 25 bp.
     pub skew_25bp_1y: f64,
     pub atm_density_1y: f64,
     pub expiries: Vec<f64>,
@@ -314,7 +315,7 @@ impl CrossAssetDimTarfSnapshot {
 
         frame.sep('=');
         r!("CROSS-ASSET JY/CIR++ / KLS-SABR / DIM-WWR / PAR-STRESS / TARF DESK  |  {:04}-{:02}-{:02}"; y; m; d);
-        r!("SCENARIO: {:<22} |  TAB #152 LIVE METRIC: {:>+12.4}"; self.scenario.label(); self.composite_live_metric);
+        frame.metric(self.scenario, 152, self.composite_live_metric());
         frame.sep('=');
         r!("[1] JY 2F INFLATION / SHIFTED CIR++ CREDIT / PROJECTED CROSS-ASSET MODEL");
         r!("  JY 2F Infl      | ZCIIS 2Y:{:>6.3}% Cap:{:>8.2} | YoY Cvx:{:>+7.3}bp Cap:{:>8.2}";
@@ -358,9 +359,15 @@ impl CrossAssetDimTarfSnapshot {
         r!("  Idx CDS Opt FEP | Opt:{:>9.2} FEP:{:>8.2} Bas:{:>+5.2}bp CS01:{:>+8.2} Err:{:>7.1e}";
             sq.index_cds_option.npv; sq.index_cds_option.fep_pv; sq.index_cds_basis_spread * 1e4;
             sq.index_cds_decomposition.total_index_cs01; sq.index_cds_decomposition.cs01_conservation_error);
-        r!("  AvgOIS / BMA    | OIS Par:{:>6.3}% Cvx:{:>+7.2} | BMA Par:{:>6.3}% Ratio:{:>5.1}%";
-            sq.average_ois.fair_fixed_rate.unwrap_or(0.0) * 100.0; sq.average_ois.convexity_adjustment_npv;
-            sq.fixed_bma_swap.fair_fixed_rate.unwrap_or(0.0) * 100.0; sq.fixed_bma_swap.implied_bma_ratio.unwrap_or(0.0) * 100.0);
+        let percent = |value: Option<f64>, digits| {
+            value
+                .map(|v| v * 100.)
+                .filter(|v| v.is_finite())
+                .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.digits$}%"))
+        };
+        r!("  AvgOIS / BMA    | OIS Par:{:>7} Cvx:{:>+7.2} | BMA Par:{:>7} Ratio:{:>6}";
+            percent(sq.average_ois.fair_fixed_rate, 3); sq.average_ois.convexity_adjustment_npv;
+            percent(sq.fixed_bma_swap.fair_fixed_rate, 3); percent(sq.fixed_bma_swap.implied_bma_ratio, 1));
         frame.sep('=');
         frame.finish()
     }
@@ -503,7 +510,7 @@ impl CrossAssetDimTarfDesk {
         self.last_snapshot.as_ref()
     }
     pub fn scenario_market(&self) -> MultiCurveMarketSnapshot {
-        apply_scenario_shock(&self.base_market, self.scenario)
+        DeskShocks::DimTarf.apply(&self.base_market, self.scenario)
     }
 
     /// Evaluate the active scenario and cache the validated [`CrossAssetDimTarfSnapshot`].
@@ -518,14 +525,26 @@ impl CrossAssetDimTarfDesk {
         &mut self,
         market: &MultiCurveMarketSnapshot,
     ) -> Result<CrossAssetDimTarfSnapshot, CrossAssetDimTarfError> {
+        self.validate_layout(market)?;
+        eval_pipeline(
+            &mut self.dag,
+            market,
+            &self.trades,
+            self.scenario,
+            &self.cfg,
+            scenario_params_for(self.scenario),
+        )
+    }
+
+    fn validate_layout(
+        &self,
+        market: &MultiCurveMarketSnapshot,
+    ) -> Result<(), CrossAssetDimTarfError> {
         ensure(
             market.risk_factor_layout() == self.expected_layout,
             "market layout mismatch",
         )?;
-        let mut dag = std::mem::take(&mut self.dag);
-        let res = self.eval_dag(&mut dag, market);
-        self.dag = dag;
-        res
+        Ok(())
     }
 
     /// Render a deterministic plain-ASCII workstation frame without mutating state.
@@ -533,24 +552,17 @@ impl CrossAssetDimTarfDesk {
         if let Some(snap) = &self.last_snapshot {
             return snap.render_frame();
         }
-        let mut dag = MultiCurvePortfolioDag::new();
-        self.eval_dag(&mut dag, &self.scenario_market())?
-            .render_frame()
-    }
-
-    fn eval_dag(
-        &self,
-        dag: &mut MultiCurvePortfolioDag,
-        market: &MultiCurveMarketSnapshot,
-    ) -> Result<CrossAssetDimTarfSnapshot, CrossAssetDimTarfError> {
+        let market = self.scenario_market();
+        self.validate_layout(&market)?;
         eval_pipeline(
-            dag,
-            market,
+            &mut MultiCurvePortfolioDag::new(),
+            &market,
             &self.trades,
             self.scenario,
             &self.cfg,
             scenario_params_for(self.scenario),
-        )
+        )?
+        .render_frame()
     }
 }
 
@@ -562,7 +574,10 @@ fn eval_pipeline(
     cfg: &DeskEvalConfig,
     sp: DeskScenarioParams,
 ) -> Result<CrossAssetDimTarfSnapshot, CrossAssetDimTarfError> {
-    validate_market_parameters(market)?;
+    ensure(
+        valid_usd_eur_parameters(market),
+        "market snapshot missing or invalid USD/EUR/FX/EQ parameters",
+    )?;
     ensure(
         cfg.dim_paths >= 16 && cfg.migration_paths >= 32,
         "dim_paths >= 16 and migration_paths >= 32 required",
@@ -572,7 +587,6 @@ fn eval_pipeline(
     let curve0 = |g: usize, msg: &'static str| {
         dag.cached_curve_group(g)
             .and_then(|c| c.system.curves.first())
-            .cloned()
             .ok_or_else(|| CrossAssetDimTarfError::from(msg))
     };
     let (usd_disc, eur_disc) = (
@@ -580,12 +594,12 @@ fn eval_pipeline(
         curve0(1, "missing EUR OIS curve")?,
     );
 
-    let jy_cirpp_cam = evaluate_jy_cirpp_and_projection(market, &usd_disc, &eur_disc, sp)?;
-    let kls_sabr_surface = evaluate_kls_sabr_and_carr_madan(&usd_disc, sp, cfg.kls_grid_config)?;
-    let dim_wwr_migration = evaluate_dim_wwr_and_migration(market, &usd_disc, cfg, sp)?;
+    let jy_cirpp_cam = evaluate_jy_cirpp_and_projection(market, usd_disc, eur_disc, sp)?;
+    let kls_sabr_surface = evaluate_kls_sabr_and_carr_madan(usd_disc, sp, cfg.kls_grid_config)?;
+    let dim_wwr_migration = evaluate_dim_wwr_and_migration(market, usd_disc, cfg, sp)?;
+    let structured_quotes = evaluate_structured_quotes(market, usd_disc, cfg, sp)?;
     let historical_par_stress =
         evaluate_historical_and_par_stress(dag, trades, market, cfg.hist_days, sp)?;
-    let structured_quotes = evaluate_structured_quotes(market, &usd_disc, cfg, sp)?;
     let composite_live_metric = compute_composite_metric(
         &jy_cirpp_cam,
         &kls_sabr_surface,
@@ -607,16 +621,19 @@ fn eval_pipeline(
     Ok(snapshot)
 }
 
-/// Fast, deterministic live-metric evaluator for Workstation Tab `#152`.
-pub fn cross_asset_jy_cirpp_kls_dim_tarf_desk_live_metric(
+// Both live desks use all contractual USD maturities. EUR has no live quotes,
+// so retain the two-point proxy. FX volatility and credit differ by desk.
+pub(super) fn live_usd_eur_market(
     market: &MarketSnapshot,
     credit_bump: f64,
-) -> f64 {
+) -> (MultiCurveMarketSnapshot, f64, f64) {
     let as_of = market.ref_date;
     let r_ois_1y = finite_clamp(market.ois_quotes[0], 0.002, 0.20, 0.0445);
     let r_ois_2y = finite_clamp(market.ois_quotes[1], 0.002, 0.20, 0.0430);
+    let r_ois_5y = finite_clamp(market.ois_quotes[2], 0.002, 0.20, r_ois_2y);
     let r_fwd_1y = finite_clamp(market.fwd_quotes[0], 0.003, 0.22, r_ois_1y + 0.0025);
     let r_fwd_2y = finite_clamp(market.fwd_quotes[1], 0.003, 0.22, r_ois_2y + 0.0025);
+    let r_fwd_5y = finite_clamp(market.fwd_quotes[2], 0.003, 0.22, r_ois_5y + 0.0025);
     let eq_spot = finite_clamp(market.eq_spot, 15.0, 10_000.0, 100.0);
     let hvol = finite_clamp(market.heston_params.v0.max(0.0).sqrt(), 0.05, 0.90, 0.20);
     let eq_vol = finite_clamp(market.eq_vol, 0.05, 0.90, 0.20).max(hvol);
@@ -626,15 +643,40 @@ pub fn cross_asset_jy_cirpp_kls_dim_tarf_desk_live_metric(
         .map_or(0.023, |&(_, q)| finite_clamp(q, 0.002, 0.12, 0.023));
     let cb = finite_clamp(credit_bump, -0.015, 0.20, 0.0);
 
-    let mut mc = build_default_market(as_of);
-    mc.curve_groups[0].quotes = vec![r_ois_1y, r_ois_2y, r_fwd_1y, r_fwd_2y];
-    mc.curve_groups[1].quotes = vec![
-        (r_ois_1y - 0.0155).clamp(0.002, 0.20),
-        (r_ois_2y - 0.0150).clamp(0.002, 0.20),
-    ];
+    let mut mc = build_usd_eur_market(
+        as_of,
+        &[
+            (1, r_ois_1y, r_fwd_1y),
+            (2, r_ois_2y, r_fwd_2y),
+            (5, r_ois_5y, r_fwd_5y),
+        ],
+        [
+            (r_ois_1y - 0.0155).clamp(0.002, 0.20),
+            (r_ois_2y - 0.0150).clamp(0.002, 0.20),
+        ],
+    );
     mc.fx_spots[0] = (1.085 + 0.0012 * (eq_spot - 100.0)).clamp(0.5, 2.5);
-    mc.fx_vols[0] = (0.105 + 0.10 * (eq_vol - 0.20)).clamp(0.04, 0.50);
     (mc.eq_spots[0], mc.eq_vols[0]) = (eq_spot, eq_vol);
+    (mc, be_inf, cb)
+}
+
+/// Fast, deterministic live-metric evaluator for Workstation Tab `#152`.
+/// Uses USD 1Y/2Y/5Y quotes and the larger of equity IV and initial Heston
+/// volatility. The standalone scenario fixture has two USD maturities.
+/// Returns NaN for an unavailable mark, including an inversion producing
+/// negative Jamshidian weights in the CDS option decomposition.
+pub fn cross_asset_jy_cirpp_kls_dim_tarf_desk_live_metric(
+    market: &MarketSnapshot,
+    credit_bump: f64,
+) -> f64 {
+    let (mut mc, be_inf, cb) = live_usd_eur_market(market, credit_bump);
+    let (as_of, r_ois_1y, eq_spot, eq_vol) = (
+        mc.ref_date,
+        mc.curve_groups[0].quotes[0],
+        mc.eq_spots[0],
+        mc.eq_vols[0],
+    );
+    mc.fx_vols[0] = (0.105 + 0.10 * (eq_vol - 0.20)).clamp(0.04, 0.50);
 
     let (vr, inf_s, cbp) = ((eq_vol / 0.20 - 1.0).max(0.0), be_inf - 0.023, cb.max(0.0));
     let sp = DeskScenarioParams {
@@ -674,9 +716,11 @@ pub fn cross_asset_jy_cirpp_kls_dim_tarf_desk_live_metric(
         DeskEvalConfig::preset(true),
     );
     eval_pipeline(&mut dag, &mc, &tr, ScenarioKind::Normal, &cfg, sp)
-        .map_or(0.0, |snap| snap.composite_live_metric())
+        .map_or(f64::NAN, |snap| snap.composite_live_metric())
 }
 
+// A display score, in particular both the total and its WWR/FEP diagnostics
+// receive weight. It is not a sum of independent cash flows.
 fn compute_composite_metric(
     jc: &JyCirppCamSummary,
     ks: &KlsSabrSurfaceSummary,
@@ -684,7 +728,7 @@ fn compute_composite_metric(
     hp: &HistoricalParStressSummary,
     sq: &CrossAssetStructuredQuotes,
 ) -> f64 {
-    let v = 100.0 * jc.zciis_fair_rate_2y
+    100.0 * jc.zciis_fair_rate_2y
         + 1e-3 * (jc.zciis_caplet_2y + jc.yoy_caplet_1y2y + jc.cirpp_cds_option_payer_fep)
         + 10.0 * ks.atm_shifted_black_vol_1y
         + 1e-2 * (dm.regression_mva + dm.delta_gamma_mva)
@@ -699,9 +743,8 @@ fn compute_composite_metric(
                 + sq.accumulator_grid_npv
                 + sq.tarf_grid_npv)
         + 1e-3 * (sq.index_cds_option.npv + sq.index_cds_option.fep_pv)
-        + 50.0 * sq.average_ois.fair_fixed_rate.unwrap_or(0.0)
-        + 25.0 * sq.fixed_bma_swap.implied_bma_ratio.unwrap_or(0.0);
-    if v.is_finite() { v } else { 0.0 }
+        + 50.0 * sq.average_ois.fair_fixed_rate.unwrap_or(f64::NAN)
+        + 25.0 * sq.fixed_bma_swap.implied_bma_ratio.unwrap_or(f64::NAN)
 }
 
 fn evaluate_jy_cirpp_and_projection(
@@ -753,8 +796,25 @@ fn evaluate_jy_cirpp_and_projection(
     };
     let cirpp_cds = cirpp.cds_valuation(d, &cds, 0.0, y0, true)?;
     let cirpp_cds_option_payer_fep = cirpp.cds_option_price(d, &cds, true, false)?;
-    let cirpp_cds_option_payer_ko = cirpp.cds_option_price(d, &cds, true, true)?;
-    let cirpp_cds_implied_vol = cirpp.cds_option_implied_vol(d, &cds, true)?;
+    // The Black spread quote excludes front-end protection. Reuse the
+    // knockout premium per unit notional and the same risky annuity.
+    let unit_ko = cirpp.cds_option_price(
+        d,
+        &CdsContract {
+            notional: 1.0,
+            ..cds
+        },
+        true,
+        true,
+    )?;
+    let cirpp_cds_option_payer_ko = cds.notional * unit_ko;
+    let cirpp_cds_implied_vol = implied_black_vol(
+        cirpp_cds.fair_spread,
+        cds.spread,
+        cds.start_time,
+        unit_ko / cirpp_cds.risky_pv01,
+        true,
+    )?;
     let cirpp_survival_fit_error =
         (cirpp.survival_probability(0.0, 2.0, y0)? - cirpp.market_survival_probability(2.0)?).abs();
 
@@ -762,11 +822,10 @@ fn evaluate_jy_cirpp_and_projection(
         &m.correlations,
         CrossAssetModel::<f64>::identity_correlation(7),
     );
-    let cl = |x: f64| x.clamp(-0.65, 0.65);
     for (i, j, rho) in [
-        (0, 1, cl(c[0])),
-        (0, 2, cl(c[1])),
-        (1, 2, cl(c[2])),
+        (0, 1, c[0]),
+        (0, 2, c[1]),
+        (1, 2, c[2]),
         (0, 3, 0.25),
         (0, 4, -0.12),
         (0, 5, 0.10),
@@ -880,8 +939,9 @@ fn evaluate_kls_sabr_and_carr_madan(
     )?;
     let (pde_1y, f1) = (&densities[1], forwards[1]);
     let (p_left, p_right) = pde_1y.boundary_probs();
-    let v_lo = pde_1y.implied_shifted_black_vol((f1 - 0.005).max(-shift + 0.002))?;
-    let v_hi = pde_1y.implied_shifted_black_vol(f1 + 0.005)?;
+    let wing = 25e-4;
+    let v_lo = pde_1y.implied_shifted_black_vol(f1 - wing)?;
+    let v_hi = pde_1y.implied_shifted_black_vol(f1 + wing)?;
     let numerical_forward_1y = pde_1y.numerical_forward();
 
     Ok(KlsSabrSurfaceSummary {
@@ -1355,13 +1415,13 @@ fn evaluate_structured_quotes(
     })
 }
 
-fn build_dated_equity_market(
+pub(super) fn build_dated_equity_market(
     as_of: Date,
     disc: &DiscountCurve<f64>,
     dc: &DayCounter,
     div_yield: f64,
     vol: f64,
-) -> Result<DatedEquityMarket<f64>, CrossAssetDimTarfError> {
+) -> Result<DatedEquityMarket<f64>, DatedEquityMarketError> {
     let (mut rf, mut carry, mut var) = (
         Vec::with_capacity(4),
         Vec::with_capacity(4),
@@ -1419,88 +1479,127 @@ fn scenario_params_for(s: ScenarioKind) -> DeskScenarioParams {
     }
 }
 
-fn validate_market_parameters(m: &MultiCurveMarketSnapshot) -> Result<(), CrossAssetDimTarfError> {
+pub(super) fn valid_usd_eur_parameters(m: &MultiCurveMarketSnapshot) -> bool {
     let pos = |xs: &[f64]| !xs.is_empty() && xs.iter().all(|&x| x.is_finite() && x > 0.0);
-    ensure(
-        all_ok!(
+    all_ok!(
             m.curve_groups.len() >= 2; m.ir_lgm_reversions.len() >= 2;
             m.ir_lgm_alphas.len() >= 2; m.correlations.len() >= 3;
             pos(&m.fx_spots); pos(&m.fx_vols); pos(&m.eq_spots); pos(&m.eq_vols);
             pos(&m.ir_lgm_alphas); m.ir_lgm_reversions.iter().all(|x| x.is_finite());
             m.correlations.iter().all(|c| c.is_finite() && c.abs() < 1.0);
-        ),
-        "market snapshot missing or invalid USD/EUR/FX/EQ parameters",
-    )?;
-    Ok(())
+    )
 }
 
-fn apply_scenario_shock(
-    base: &MultiCurveMarketSnapshot,
-    s: ScenarioKind,
-) -> MultiCurveMarketSnapshot {
-    let mut m = base.clone();
-    let (dr, eq_s, eq_v, fx_s, fx_v, ir_a, fx_va) = match s {
-        ScenarioKind::Normal => (0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0),
-        ScenarioKind::RatesPlus50Bp => (0.0050, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0),
-        ScenarioKind::CurveInversion => (0.0, 0.98, 1.08, 1.01, 1.06, 1.08, 0.0),
-        ScenarioKind::EquityCrashMinus15Pct => (0.0, 0.85, 1.35, 0.97, 1.20, 1.15, 0.0),
-        ScenarioKind::CreditWideningPlus100Bp => (0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.015),
-        ScenarioKind::StagflationPlus150Bp => (0.0100, 0.92, 1.25, 1.0, 1.15, 1.20, 0.0),
+pub(super) fn shift_curve_quotes(
+    market: &mut MultiCurveMarketSnapshot,
+    rate_shift: f64,
+    basis_shift: f64,
+    inversion: bool,
+) {
+    use MultiCurveInstrument as I;
+    if !inversion && rate_shift == 0.0 && basis_shift == 0.0 {
+        return;
+    }
+    // The scenario clock is ACT/365F to maturity, regardless of coupon accrual.
+    let rate_at = |end: Date| {
+        if !inversion {
+            return rate_shift;
+        }
+        let years = DayCounter::Act365Fixed.year_fraction(market.ref_date, end, None, None);
+        if years <= 1.25 {
+            0.0100
+        } else if years <= 2.5 {
+            0.0040
+        } else {
+            -0.0025
+        }
     };
-    if s == ScenarioKind::CurveInversion {
-        let as_of = m.ref_date;
-        for g in &mut m.curve_groups {
-            for (inst, q) in g.instruments.iter().zip(&mut g.quotes) {
-                let shift = |end: Date| {
-                    let yrs = (end - as_of) as f64 / 365.0;
-                    if yrs <= 1.25 {
-                        0.0100
-                    } else if yrs <= 2.5 {
-                        0.0040
-                    } else {
-                        -0.0025
-                    }
-                };
-                match inst {
-                    MultiCurveInstrument::Deposit { end, .. }
-                    | MultiCurveInstrument::Fra {
-                        fixing_end: end, ..
-                    }
-                    | MultiCurveInstrument::OisSwap { end, .. }
-                    | MultiCurveInstrument::DiscountedIrs { end, .. } => *q += shift(*end),
-                    MultiCurveInstrument::OvernightFuture { .. } => *q -= 1.0,
-                    _ => {}
+    for g in &mut market.curve_groups {
+        for (inst, q) in g.instruments.iter().zip(&mut g.quotes) {
+            let shift = match inst {
+                I::Deposit { end, .. }
+                | I::Fra {
+                    fixing_end: end, ..
                 }
-            }
-        }
-    } else if dr != 0.0 {
-        for g in &mut m.curve_groups {
-            for (inst, q) in g.instruments.iter().zip(&mut g.quotes) {
-                match inst {
-                    MultiCurveInstrument::Deposit { .. }
-                    | MultiCurveInstrument::Fra { .. }
-                    | MultiCurveInstrument::OisSwap { .. }
-                    | MultiCurveInstrument::DiscountedIrs { .. } => *q += dr,
-                    MultiCurveInstrument::OvernightFuture { .. } => *q -= dr * 100.0,
-                    _ => {}
-                }
+                | I::OisSwap { end, .. }
+                | I::DiscountedIrs { end, .. } => rate_at(*end),
+                I::OvernightFuture { helper, .. } => rate_at(helper.future().maturity_date()),
+                I::XccyBasisFloat { .. } | I::TenorBasis { .. } => basis_shift,
+                I::Custom { .. } => continue,
+            };
+            if shift != 0.0 {
+                *q += inst.quote_transform().0 * shift;
             }
         }
     }
-    for (v, f) in [
-        (&mut m.eq_spots, eq_s),
-        (&mut m.eq_vols, eq_v),
-        (&mut m.fx_spots, fx_s),
-        (&mut m.fx_vols, fx_v),
-        (&mut m.ir_lgm_alphas, ir_a),
-    ] {
-        v.iter_mut().for_each(|x| *x *= f);
-    }
-    m.fx_vols.iter_mut().for_each(|x| *x += fx_va);
-    m
 }
 
-fn build_default_market(as_of: Date) -> MultiCurveMarketSnapshot {
+pub(super) enum DeskShocks {
+    OreaXva,
+    DimTarf,
+    CamSimm,
+}
+
+impl DeskShocks {
+    pub(super) fn apply(
+        self,
+        base: &MultiCurveMarketSnapshot,
+        scenario: ScenarioKind,
+    ) -> MultiCurveMarketSnapshot {
+        use ScenarioKind::*;
+        let mut m = base.clone();
+        let rate = match scenario {
+            Normal => return m,
+            RatesPlus50Bp => 0.005,
+            StagflationPlus150Bp => 0.01,
+            _ => 0.,
+        };
+        let basis = match (&self, scenario) {
+            (Self::OreaXva, CreditWideningPlus100Bp) => -0.001,
+            (Self::OreaXva, StagflationPlus150Bp) => -0.0008,
+            _ => 0.,
+        };
+        shift_curve_quotes(&mut m, rate, basis, scenario == CurveInversion);
+        let (eq_s, eq_v, fx_s, fx_v, ir_a) = match (self, scenario) {
+            (Self::OreaXva, CurveInversion) => return m,
+            (_, CurveInversion) => (0.98, 1.08, 1.01, 1.06, 1.08),
+            (Self::CamSimm, EquityCrashMinus15Pct) => (0.85, 1.35, 0.97, 1.22, 1.15),
+            (_, EquityCrashMinus15Pct) => (0.85, 1.35, 0.97, 1.20, 1.15),
+            (Self::CamSimm, CreditWideningPlus100Bp) => (0.97, 1.10, 0.99, 1.08, 1.06),
+            (_, CreditWideningPlus100Bp) => (1., 1., 1., 1., 1.),
+            (Self::CamSimm, StagflationPlus150Bp) => (0.92, 1.25, 0.94, 1.25, 1.20),
+            (_, StagflationPlus150Bp) => (0.92, 1.25, 1., 1.15, 1.20),
+            (_, Normal | RatesPlus50Bp) => return m,
+        };
+        for (values, scale) in [
+            (&mut m.eq_spots, eq_s),
+            (&mut m.eq_vols, eq_v),
+            (&mut m.fx_spots, fx_s),
+            (&mut m.fx_vols, fx_v),
+            (&mut m.ir_lgm_alphas, ir_a),
+        ] {
+            values.iter_mut().for_each(|x| *x *= scale);
+        }
+        if scenario == CreditWideningPlus100Bp {
+            m.fx_vols.iter_mut().for_each(|x| *x += 0.015);
+        }
+        m
+    }
+}
+
+pub(super) fn build_default_market(as_of: Date) -> MultiCurveMarketSnapshot {
+    build_usd_eur_market(
+        as_of,
+        &[(1, 0.0445, 0.0470), (2, 0.0430, 0.0455)],
+        [0.0285, 0.0275],
+    )
+}
+
+fn build_usd_eur_market(
+    as_of: Date,
+    usd_quotes: &[(i32, f64, f64)],
+    eur_ois: [f64; 2],
+) -> MultiCurveMarketSnapshot {
     let dc = DayCounter::Act365Fixed;
     let opts = GlobalBootstrapOptions {
         accuracy: 1e-13,
@@ -1526,16 +1625,17 @@ fn build_default_market(as_of: Date) -> MultiCurveMarketSnapshot {
         float_day_counter: Some(dc.clone()),
         curve_day_counter: Some(dc.clone()),
     };
-    let usd = MultiCurveGroupSpec::new("USD_SOFR_3M", 2)
-        .with_options(opts.clone())
-        .with_instrument(ois(1), 0.0445)
-        .with_instrument(ois(2), 0.0430)
-        .with_instrument(irs(1), 0.0470)
-        .with_instrument(irs(2), 0.0455);
+    let mut usd = MultiCurveGroupSpec::new("USD_SOFR_3M", 2).with_options(opts.clone());
+    for &(years, rate, _) in usd_quotes {
+        usd = usd.with_instrument(ois(years), rate);
+    }
+    for &(years, _, rate) in usd_quotes {
+        usd = usd.with_instrument(irs(years), rate);
+    }
     let eur = MultiCurveGroupSpec::new("EUR_ESTR", 1)
         .with_options(opts)
-        .with_instrument(ois(1), 0.0285)
-        .with_instrument(ois(2), 0.0275);
+        .with_instrument(ois(1), eur_ois[0])
+        .with_instrument(ois(2), eur_ois[1]);
     MultiCurveMarketSnapshot {
         ref_date: as_of,
         curve_groups: vec![usd, eur],

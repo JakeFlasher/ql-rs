@@ -4,20 +4,20 @@ use super::{
     DeepHedgingError, FrictionConfig, HedgingEvaluationReport, HedgingPathBatch, HedgingPayoff,
     IndifferenceBaselineMode, LelandBenchmarkReport, OceRiskMeasure, ProportionalCostBasis,
     compute_leland_benchmark, dim_err, evaluate_bsm_delta_hedge_benchmark_with_baseline,
-    evaluate_hedging_strategy, evaluate_oce_risk_and_weights, invalid, smooth_abs_val_d1_d2,
-    solve_optimal_smooth_cvar_w,
+    evaluate_hedging_strategy_with_excess_baseline, evaluate_oce_risk_and_weights, invalid,
+    sigmoid_and_tail_real, smooth_abs_val_d1_d2, validate_prediction_path,
 };
 use core::simd::Simd;
 use core::simd::prelude::SimdFloat;
 use ql_ad::{F64x8, SimdTapeScope, TapeVar8};
-use ql_math::{PhiloxRng, ProjectedLbfgsConfig, minimize_lbfgsb};
+use ql_math::{PhiloxRng, ProjectedLbfgsConfig, minimize_lbfgsb, scaled_math::log_ratio};
 
 /// Hidden-layer activation for [`DeepHedgingMlp`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum MlpActivation {
     #[default]
     Tanh,
-    /// Overflow-safe SiLU $x \cdot \frac{1}{2}(1 + \tanh(x / 2))$.
+    /// SiLU $x \cdot \operatorname{sigmoid}(x)$.
     Silu,
 }
 
@@ -80,7 +80,7 @@ impl DeepHedgingMlpConfig {
         risk_measure: OceRiskMeasure,
         friction: FrictionConfig,
     ) -> Self {
-        let width = (16 * asset_dim.max(1)).min(64);
+        let width = 16 * asset_dim.clamp(1, 4);
         Self {
             hidden_dims: vec![width, width],
             activation: MlpActivation::Tanh,
@@ -164,7 +164,7 @@ impl DeepHedgingMlpConfig {
 fn apply_act_f64(x: f64, act: MlpActivation) -> f64 {
     match act {
         MlpActivation::Tanh => x.tanh(),
-        MlpActivation::Silu => x * 0.5 * (1.0 + (0.5 * x).tanh()),
+        MlpActivation::Silu => x * sigmoid_and_tail_real(x).0,
     }
 }
 
@@ -172,7 +172,10 @@ fn apply_act_f64(x: f64, act: MlpActivation) -> f64 {
 fn apply_act_simd8(x: TapeVar8, act: MlpActivation) -> TapeVar8 {
     match act {
         MlpActivation::Tanh => x.tanh(),
-        MlpActivation::Silu => x * ((x * 0.5).tanh() + 1.0) * 0.5,
+        MlpActivation::Silu => {
+            let e = (-x.abs()).exp();
+            x * (x.select_ge_zero(TapeVar8::one(), e) / (1. + e))
+        }
     }
 }
 
@@ -212,41 +215,30 @@ impl DeepHedgingMlp {
         position_limits: Option<Vec<f64>>,
         seed: u64,
     ) -> Result<Self, DeepHedgingError> {
-        if asset_dim == 0
-            || hidden_dims.is_empty()
-            || hidden_dims.contains(&0)
-            || spot_anchor.len() != asset_dim
-            || reference_strikes.len() != asset_dim
-            || spot_anchor.iter().any(|&s| !s.is_finite() || s <= 0.0)
-            || reference_strikes
-                .iter()
-                .any(|&k| !k.is_finite() || k <= 0.0)
-        {
-            return Err(invalid(
-                "invalid DeepHedgingMlp initialization dimensions or anchors",
-            ));
-        }
-        if let Some(lims) = &position_limits {
-            if lims.len() != asset_dim {
-                return Err(dim_err(
-                    asset_dim,
-                    lims.len(),
-                    "DeepHedgingMlp::position_limits",
-                ));
-            }
-            if lims.iter().any(|&b| !b.is_finite() || b <= 0.0) {
-                return Err(invalid(
-                    "DeepHedgingMlp position_limits must be finite and > 0",
-                ));
-            }
-        }
         let mut layer_dims = Vec::with_capacity(hidden_dims.len() + 2);
-        layer_dims.push(1 + 3 * asset_dim);
+        layer_dims.push(Self::input_dim(asset_dim)?);
         layer_dims.extend_from_slice(hidden_dims);
         layer_dims.push(asset_dim);
 
+        let mut model = Self {
+            asset_dim,
+            layer_dims,
+            params: Vec::new(),
+            oce_shift_w: 0.0,
+            spot_anchor,
+            reference_strikes,
+            activation,
+            residual_trade_mode,
+            position_limits,
+        };
+        let count = model.expected_param_count()?;
+        model
+            .params
+            .try_reserve_exact(count)
+            .map_err(|_| invalid("MLP allocation too large"))?;
+        let layer_dims = &model.layer_dims;
+        let params = &mut model.params;
         let rng = PhiloxRng::new(seed);
-        let mut params = Vec::new();
         let n_layers = layer_dims.len() - 1;
         let mut draw_ctr = 0u64;
         for l in 0..n_layers {
@@ -269,17 +261,100 @@ impl DeepHedgingMlp {
             }
             params.extend(std::iter::repeat_n(0.0, fo));
         }
-        Ok(Self {
-            asset_dim,
-            layer_dims,
-            params,
-            oce_shift_w: 0.0,
-            spot_anchor,
-            reference_strikes,
-            activation,
-            residual_trade_mode,
-            position_limits,
-        })
+        Ok(model)
+    }
+
+    fn input_dim(asset_dim: usize) -> Result<usize, DeepHedgingError> {
+        asset_dim
+            .checked_mul(3)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| invalid("MLP input size overflow"))
+    }
+
+    fn expected_param_count(&self) -> Result<usize, DeepHedgingError> {
+        let asset_dim = self.asset_dim;
+        if asset_dim == 0
+            || self.layer_dims.len() < 3
+            || self.layer_dims.contains(&0)
+            || self.spot_anchor.len() != asset_dim
+            || self.reference_strikes.len() != asset_dim
+            || self.spot_anchor.iter().any(|&s| !s.is_finite() || s <= 0.0)
+            || self
+                .reference_strikes
+                .iter()
+                .any(|&k| !k.is_finite() || k <= 0.0)
+        {
+            return Err(invalid("invalid DeepHedgingMlp dimensions or anchors"));
+        }
+        if let Some(lims) = &self.position_limits {
+            if lims.len() != asset_dim {
+                return Err(dim_err(
+                    asset_dim,
+                    lims.len(),
+                    "DeepHedgingMlp::position_limits",
+                ));
+            }
+            if lims.iter().any(|&b| !b.is_finite() || b <= 0.0) {
+                return Err(invalid(
+                    "DeepHedgingMlp position_limits must be finite and > 0",
+                ));
+            }
+        }
+        if self.layer_dims[0] != Self::input_dim(asset_dim)?
+            || self.layer_dims.last() != Some(&asset_dim)
+        {
+            return Err(invalid("MLP input or output width mismatch"));
+        }
+        self.layer_dims
+            .windows(2)
+            .try_fold(0usize, |total, dims| {
+                let count = dims[0].checked_add(1)?.checked_mul(dims[1])?;
+                total.checked_add(count)
+            })
+            .ok_or_else(|| invalid("MLP parameter count overflow"))
+    }
+
+    fn validate_params(&self, n: usize) -> Result<(), DeepHedgingError> {
+        let expected = self.expected_param_count()?;
+        if expected != self.params.len() {
+            return Err(dim_err(expected, self.params.len(), "MLP params"));
+        }
+        if n != expected {
+            return Err(dim_err(expected, n, "MLP supplied params"));
+        }
+        Ok(())
+    }
+
+    fn forward_layers<T>(
+        &self,
+        mut h: Vec<T>,
+        params: &[T],
+        activate: fn(T, MlpActivation) -> T,
+    ) -> Vec<T>
+    where
+        T: Copy + std::ops::AddAssign + std::ops::Mul<Output = T>,
+    {
+        let mut offset = 0;
+        for (i, dims) in self.layer_dims.windows(2).enumerate() {
+            let (inputs, outputs) = (dims[0], dims[1]);
+            let bias = offset + inputs * outputs;
+            let last = i + 2 == self.layer_dims.len();
+            let mut next = Vec::with_capacity(outputs);
+            for row in 0..outputs {
+                let mut acc = params[bias + row];
+                for col in 0..inputs {
+                    acc += params[offset + row * inputs + col] * h[col];
+                }
+                next.push(if last {
+                    acc
+                } else {
+                    activate(acc, self.activation)
+                });
+            }
+            offset = bias + outputs;
+            h = next;
+        }
+        h
     }
 
     pub fn param_count(&self) -> usize {
@@ -294,14 +369,15 @@ impl DeepHedgingMlp {
         prev_delta: &[f64],
     ) -> Result<Vec<f64>, DeepHedgingError> {
         let d = self.asset_dim;
-        if params.len() != self.params.len() {
-            return Err(dim_err(self.params.len(), params.len(), "MLP params"));
-        }
+        self.validate_params(params.len())?;
         if !tau.is_finite() || params.iter().any(|p| !p.is_finite()) {
             return Err(DeepHedgingError::NonFinite("MLP step tau or params"));
         }
-        if spots_k.len() != d || prev_delta.len() != d {
+        if spots_k.len() != d {
             return Err(dim_err(d, spots_k.len(), "MLP step state"));
+        }
+        if prev_delta.len() != d {
+            return Err(dim_err(d, prev_delta.len(), "MLP previous hedge"));
         }
         let mut h = Vec::with_capacity(1 + 3 * d);
         h.push(tau);
@@ -309,31 +385,11 @@ impl DeepHedgingMlp {
             if !spots_k[i].is_finite() || spots_k[i] <= 0.0 || !prev_delta[i].is_finite() {
                 return Err(invalid("spots_k must be finite > 0 and prev_delta finite"));
             }
-            h.push((spots_k[i] / self.spot_anchor[i]).ln());
-            h.push((spots_k[i] / self.reference_strikes[i]).ln());
+            h.push(log_ratio(spots_k[i], self.spot_anchor[i]));
+            h.push(log_ratio(spots_k[i], self.reference_strikes[i]));
             h.push(prev_delta[i]);
         }
-        let n_layers = self.layer_dims.len() - 1;
-        let mut cur = 0usize;
-        for l in 0..n_layers {
-            let (fi, fo) = (self.layer_dims[l], self.layer_dims[l + 1]);
-            let (w_off, b_off) = (cur, cur + fo * fi);
-            cur = b_off + fo;
-            let last = l + 1 == n_layers;
-            let mut next = Vec::with_capacity(fo);
-            for r in 0..fo {
-                let mut acc = params[b_off + r];
-                for c in 0..fi {
-                    acc += params[w_off + r * fi + c] * h[c];
-                }
-                next.push(if last {
-                    acc
-                } else {
-                    apply_act_f64(acc, self.activation)
-                });
-            }
-            h = next;
-        }
+        let mut h = self.forward_layers(h, params, apply_act_f64);
         for i in 0..d {
             let raw = if self.residual_trade_mode {
                 prev_delta[i] + h[i]
@@ -344,6 +400,9 @@ impl DeepHedgingMlp {
                 Some(lims) => lims[i] * (raw / lims[i]).tanh(),
                 None => raw,
             };
+        }
+        if h.iter().any(|v| !v.is_finite()) {
+            return Err(DeepHedgingError::NonFinite("MLP hedge"));
         }
         Ok(h)
     }
@@ -362,13 +421,9 @@ impl DeepHedgingMlp {
         times: &[f64],
         path_spots: &[Vec<f64>],
     ) -> Result<Vec<Vec<f64>>, DeepHedgingError> {
-        if times.len() < 2 || path_spots.len() != times.len() {
-            return Err(invalid(
-                "times and path_spots must have matching length >= 2",
-            ));
-        }
+        validate_prediction_path(times, path_spots, self.asset_dim)?;
         let m = times.len() - 1;
-        let (t0, span) = (times[0], (times[m] - times[0]).max(1e-12));
+        let (t0, span) = (times[0], times[m] - times[0]);
         let mut prev = vec![0.0_f64; self.asset_dim];
         let mut hedges = Vec::with_capacity(m);
         for k in 0..m {
@@ -396,39 +451,38 @@ impl DeepHedgingMlp {
         SimdTapeScope::rollback_on_err(|| {
             let d = self.asset_dim;
             friction.validate(d)?;
-            if param_vars.len() != self.params.len() {
-                return Err(dim_err(
-                    self.params.len(),
-                    param_vars.len(),
-                    "try_forward_simd8_chunk param_vars",
-                ));
-            }
+            self.validate_params(param_vars.len())?;
             if param_vars.iter().any(|p| !p.all_lanes_finite()) {
                 return Err(DeepHedgingError::NonFinite("TapeVar8 MLP parameters"));
             }
             if norm_times.len() < 2 || dfs.len() != norm_times.len() {
                 return Err(invalid("norm_times and dfs must have matching length >= 2"));
             }
-            if norm_times.iter().any(|t| !t.is_finite())
-                || dfs.iter().any(|&df| !df.is_finite() || df < 0.0)
-            {
-                return Err(DeepHedgingError::NonFinite("norm_times or dfs"));
+            if dfs.iter().any(|&df| !df.is_finite() || df < 0.0) {
+                return Err(DeepHedgingError::NonFinite("dfs"));
             }
             let m = norm_times.len() - 1;
             if disc_payoffs_chunk.iter().any(|v| !v.is_finite()) {
                 return Err(DeepHedgingError::NonFinite("disc_payoffs_chunk"));
             }
             for lane in 0..8 {
-                if spots_chunk[lane].len() != m + 1 || ds_chunk[lane].len() != m {
+                validate_prediction_path(norm_times, spots_chunk[lane], d)?;
+                if ds_chunk[lane].len() != m {
                     return Err(dim_err(m, ds_chunk[lane].len(), "SIMD8 chunk steps"));
+                }
+                for row in ds_chunk[lane] {
+                    if row.len() != d {
+                        return Err(dim_err(d, row.len(), "SIMD8 chunk asset_dim"));
+                    }
+                    if row.iter().any(|v| !v.is_finite()) {
+                        return Err(DeepHedgingError::NonFinite("SIMD8 chunk ds"));
+                    }
                 }
             }
 
-            let n_layers = self.layer_dims.len() - 1;
             let (has_quad, eps) = (friction.has_quadratic(), friction.smoothing_eps);
             let mut loss = TapeVar8::from_array(disc_payoffs_chunk);
             let mut prev_delta = vec![TapeVar8::zero(); d];
-            let mut h_in = Vec::with_capacity(1 + 3 * d);
 
             for k in 0..=m {
                 if k == m && !friction.terminal_liquidation {
@@ -436,36 +490,20 @@ impl DeepHedgingMlp {
                 }
                 let mut s_k_lanes = Vec::with_capacity(d);
                 let mut ds_k_lanes = Vec::with_capacity(d);
+                let mut h_in = Vec::with_capacity(1 + 3 * d);
                 if k < m {
-                    h_in.clear();
                     h_in.push(TapeVar8::from_f64(norm_times[k]));
                 }
                 for i in 0..d {
                     let (mut s_arr, mut ds_arr, mut lr_arr, mut mn_arr) =
                         ([0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8]);
                     for lane in 0..8 {
-                        if spots_chunk[lane][k].len() != d
-                            || (k < m && ds_chunk[lane][k].len() != d)
-                        {
-                            return Err(dim_err(
-                                d,
-                                spots_chunk[lane][k].len(),
-                                "SIMD8 chunk asset_dim",
-                            ));
-                        }
                         let sv = spots_chunk[lane][k][i];
-                        if !sv.is_finite() || sv <= 0.0 {
-                            return Err(DeepHedgingError::NonFinite("SIMD8 chunk spot"));
-                        }
                         s_arr[lane] = sv;
                         if k < m {
-                            let dsv = ds_chunk[lane][k][i];
-                            if !dsv.is_finite() {
-                                return Err(DeepHedgingError::NonFinite("SIMD8 chunk ds"));
-                            }
-                            ds_arr[lane] = dsv;
-                            lr_arr[lane] = (sv / self.spot_anchor[i]).ln();
-                            mn_arr[lane] = (sv / self.reference_strikes[i]).ln();
+                            ds_arr[lane] = ds_chunk[lane][k][i];
+                            lr_arr[lane] = log_ratio(sv, self.spot_anchor[i]);
+                            mn_arr[lane] = log_ratio(sv, self.reference_strikes[i]);
                         }
                     }
                     s_k_lanes.push(F64x8::from_array(s_arr));
@@ -478,27 +516,7 @@ impl DeepHedgingMlp {
                 }
 
                 let delta_k: Vec<TapeVar8> = if k < m {
-                    let mut h_curr = h_in.clone();
-                    let mut cur = 0usize;
-                    for l in 0..n_layers {
-                        let (fi, fo) = (self.layer_dims[l], self.layer_dims[l + 1]);
-                        let (w_off, b_off) = (cur, cur + fo * fi);
-                        cur = b_off + fo;
-                        let last = l + 1 == n_layers;
-                        let mut next = Vec::with_capacity(fo);
-                        for r in 0..fo {
-                            let mut acc = param_vars[b_off + r];
-                            for c in 0..fi {
-                                acc += param_vars[w_off + r * fi + c] * h_curr[c];
-                            }
-                            next.push(if last {
-                                acc
-                            } else {
-                                apply_act_simd8(acc, self.activation)
-                            });
-                        }
-                        h_curr = next;
-                    }
+                    let h_curr = self.forward_layers(h_in, param_vars, apply_act_simd8);
                     (0..d)
                         .map(|i| {
                             let raw = if self.residual_trade_mode {
@@ -536,12 +554,30 @@ impl DeepHedgingMlp {
                     trade_k.push(du);
                 }
                 if has_quad {
-                    for i in 0..d {
-                        for j in 0..d {
-                            let qij = 0.5 * df_k * friction.quadratic_impact[i][j];
-                            if qij != 0.0 {
-                                loss += trade_k[i] * trade_k[j] * qij;
+                    if d == 1 {
+                        let amount = trade_k[0]
+                            * (trade_k[0] * (df_k * friction.quadratic_impact[0][0]))
+                            * 0.5;
+                        loss += amount;
+                    } else {
+                        // The SIMD tape is first order. Record the value and Q u
+                        // from the same contraction, even on a near-null spread.
+                        let mut costs = [0.0; 8];
+                        let mut slopes = vec![[0.0; 8]; d];
+                        let mut row = vec![0.0; d];
+                        let mut grad = vec![0.0; d];
+                        for lane in 0..8 {
+                            for i in 0..d {
+                                row[i] = trade_k[i].val()[lane];
                             }
+                            friction.accrue_impact(&row, df_k, &mut costs[lane], &mut grad)?;
+                            for i in 0..d {
+                                slopes[i][lane] = grad[i];
+                            }
+                        }
+                        loss += TapeVar8::from_array(costs);
+                        for (x, g) in trade_k.iter().zip(slopes) {
+                            loss += (*x - x.val()) * F64x8::from_array(g);
                         }
                     }
                 }
@@ -565,6 +601,25 @@ impl DeepHedgingMlp {
         risk_measure: OceRiskMeasure,
         baseline_risk: f64,
     ) -> Result<HedgingEvaluationReport, DeepHedgingError> {
+        self.evaluate_with_excess_baseline(
+            eval_paths,
+            payoffs,
+            friction,
+            risk_measure,
+            baseline_risk,
+            None,
+        )
+    }
+
+    fn evaluate_with_excess_baseline(
+        &self,
+        eval_paths: &HedgingPathBatch,
+        payoffs: &[f64],
+        friction: &FrictionConfig,
+        risk_measure: OceRiskMeasure,
+        baseline_risk: f64,
+        excess_baseline_risk: Option<f64>,
+    ) -> Result<HedgingEvaluationReport, DeepHedgingError> {
         let (n_paths, _, d) = eval_paths.validate()?;
         if d != self.asset_dim {
             return Err(dim_err(
@@ -577,13 +632,14 @@ impl DeepHedgingMlp {
         for p in 0..n_paths {
             hedges.push(self.predict_path_hedges(&eval_paths.times, &eval_paths.spots[p])?);
         }
-        evaluate_hedging_strategy(
+        evaluate_hedging_strategy_with_excess_baseline(
             eval_paths,
             payoffs,
             &hedges,
             friction,
             risk_measure,
             baseline_risk,
+            excess_baseline_risk,
         )
     }
 }
@@ -627,7 +683,7 @@ impl<'a> MlpTrainingContext<'a> {
         if payoffs.iter().any(|z| !z.is_finite()) {
             return Err(DeepHedgingError::NonFinite("payoffs"));
         }
-        let (t0, span) = (batch.times[0], (batch.times[m] - batch.times[0]).max(1e-12));
+        let (t0, span) = (batch.times[0], batch.times[m] - batch.times[0]);
         let norm_times = batch.times.iter().map(|&t| (t - t0) / span).collect();
         let (dfs, ds) = batch.discounted_increments_and_dfs();
         let disc_payoffs: Vec<f64> = payoffs.iter().map(|&z| dfs[m] * z).collect();
@@ -693,14 +749,7 @@ impl<'a> MlpTrainingContext<'a> {
                     }
                 }
                 if has_quad {
-                    let q_term: f64 = (0..d)
-                        .map(|i| {
-                            (0..d)
-                                .map(|j| trade[i] * fric.quadratic_impact[i][j] * trade[j])
-                                .sum::<f64>()
-                        })
-                        .sum();
-                    loss_p += 0.5 * self.dfs[k] * q_term;
+                    fric.accrue_impact(&trade, self.dfs[k], &mut loss_p, &mut [])?;
                 }
             }
             if !loss_p.is_finite() {
@@ -722,7 +771,7 @@ impl<'a> MlpTrainingContext<'a> {
         let (risk_val, _, path_seeds, d_obj_dw) =
             evaluate_oce_risk_and_weights(&losses, self.config.risk_measure, fixed_w)?;
         let wd = self.config.weight_decay;
-        let total_obj = risk_val + 0.5 * wd * params.iter().map(|&v| v * v).sum::<f64>();
+        let total_obj = risk_val + params.iter().map(|&v| (wd * v) * (0.5 * v)).sum::<f64>();
         if !total_obj.is_finite() {
             return Err(DeepHedgingError::NonFinite("MLP training objective"));
         }
@@ -847,13 +896,9 @@ impl DeepHedgingMlpEngine {
         )?;
         let ctx = MlpTrainingContext::new(&model, train_paths, payoffs, config)?;
         let mut x = model.params.clone();
-        if let OceRiskMeasure::SmoothCvar {
-            alpha,
-            smoothing_eta,
-        } = config.risk_measure
-        {
-            let init_l = ctx.eval_primal_losses(&model.params)?;
-            x.push(solve_optimal_smooth_cvar_w(&init_l, alpha, smoothing_eta));
+        if ctx.has_cvar_w() {
+            let losses = ctx.eval_primal_losses(&model.params)?;
+            x.push(evaluate_oce_risk_and_weights(&losses, config.risk_measure, None)?.1);
         }
         let dim = x.len();
         let mut hist = Vec::new();
@@ -877,13 +922,7 @@ impl DeepHedgingMlpEngine {
                     best_obj = obj;
                     best_x.copy_from_slice(xv);
                 }
-                let gn = g.iter().map(|&v| v * v).sum::<f64>().sqrt();
-                if gn > clip && gn > 0.0 {
-                    let sc = clip / gn;
-                    for v in &mut g {
-                        *v *= sc;
-                    }
-                }
+                crate::regression::clip_gradient(&mut g, clip);
                 b1p *= b1;
                 b2p *= b2;
                 let lr_t = lr
@@ -1039,6 +1078,15 @@ impl DeepHedgingMlpEngine {
         payoff: &HedgingPayoff,
         config: &DeepHedgingMlpConfig,
     ) -> Result<DeepHedgingMlpReport, DeepHedgingError> {
+        Ok(Self::train_and_evaluate_with_baseline(train_paths, eval_paths, payoff, config)?.0)
+    }
+
+    fn train_and_evaluate_with_baseline(
+        train_paths: &HedgingPathBatch,
+        eval_paths: &HedgingPathBatch,
+        payoff: &HedgingPayoff,
+        config: &DeepHedgingMlpConfig,
+    ) -> Result<(DeepHedgingMlpReport, f64), DeepHedgingError> {
         let mut cfg = config.clone();
         if cfg.reference_strike.is_none() && payoff.reference_strike() > 0.0 {
             cfg.reference_strike = Some(payoff.reference_strike());
@@ -1048,24 +1096,31 @@ impl DeepHedgingMlpEngine {
             eval_paths.evaluate_payoff(payoff)?,
         );
         let (model, train_loss_history) = Self::train_with_payoffs(train_paths, &train_z, &cfg)?;
-        let baseline_risk = match cfg.baseline_mode {
-            IndifferenceBaselineMode::ZeroHedge => cfg.risk_measure.zero_wealth_risk(),
+        let (baseline_risk, excess_baseline_risk) = match cfg.baseline_mode {
+            IndifferenceBaselineMode::ZeroHedge => (cfg.risk_measure.zero_wealth_risk(), 0.0),
             IndifferenceBaselineMode::OptimalTrading => {
                 let (tz, ez) = (
                     vec![0.0; train_paths.spots.len()],
                     vec![0.0; eval_paths.spots.len()],
                 );
                 let (bm, _) = Self::train_with_payoffs(train_paths, &tz, &cfg)?;
-                bm.evaluate(eval_paths, &ez, &cfg.friction, cfg.risk_measure, 0.0)?
-                    .hedged_risk
+                let base_rep = bm.evaluate(
+                    eval_paths,
+                    &ez,
+                    &cfg.friction,
+                    cfg.risk_measure,
+                    cfg.risk_measure.zero_wealth_risk(),
+                )?;
+                (base_rep.hedged_risk, base_rep.indifference_price)
             }
         };
-        let evaluation = model.evaluate(
+        let evaluation = model.evaluate_with_excess_baseline(
             eval_paths,
             &eval_z,
             &cfg.friction,
             cfg.risk_measure,
             baseline_risk,
+            Some(excess_baseline_risk),
         )?;
         let train_objective = {
             let ctx = MlpTrainingContext::new(&model, train_paths, &train_z, &cfg)?;
@@ -1075,14 +1130,17 @@ impl DeepHedgingMlpEngine {
             }
             ctx.eval_objective_only(&x)?
         };
-        Ok(DeepHedgingMlpReport {
-            train_objective,
-            model,
-            train_loss_history,
-            evaluation,
-            bsm_delta_benchmark: None,
-            leland_benchmark: None,
-        })
+        Ok((
+            DeepHedgingMlpReport {
+                train_objective,
+                model,
+                train_loss_history,
+                evaluation,
+                bsm_delta_benchmark: None,
+                leland_benchmark: None,
+            },
+            excess_baseline_risk,
+        ))
     }
 
     pub fn train_and_evaluate_with_bsm_benchmark(
@@ -1107,7 +1165,8 @@ impl DeepHedgingMlpEngine {
                 ));
             }
         };
-        let mut rep = Self::train_and_evaluate(train_paths, eval_paths, payoff, config)?;
+        let (mut rep, excess_baseline) =
+            Self::train_and_evaluate_with_baseline(train_paths, eval_paths, payoff, config)?;
         let bsm_bench = evaluate_bsm_delta_hedge_benchmark_with_baseline(
             eval_paths,
             strike,
@@ -1115,7 +1174,7 @@ impl DeepHedgingMlpEngine {
             is_call,
             &config.friction,
             config.risk_measure,
-            rep.evaluation.baseline_risk,
+            (rep.evaluation.baseline_risk, excess_baseline),
         )?;
         let s0 = eval_paths.spots[0][0][0];
         let m = eval_paths.times.len() - 1;

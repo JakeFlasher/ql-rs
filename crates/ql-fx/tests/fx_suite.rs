@@ -2,11 +2,802 @@ mod fx_suite {
     use ql_ad::Dual;
     use ql_fx::*;
 
+    #[test]
+    fn predicted_return_keeps_a_sub_ulp_carry_and_its_risk() {
+        let c = Dual::<1>::from_value;
+        let mut spec = BekaertHodrickFxPredictabilitySpec {
+            spot_fx: c(1.1),
+            domestic_rate: c(0.02),
+            foreign_rate: c(0.02),
+            carry: Dual::variable(-1e-20, 0),
+            risk_premium: c(0.),
+            horizon: c(1.5),
+        };
+        assert!(spec.validate().is_ok());
+        let r = evaluate_bekaert_hodrick_fx_predictability(&spec);
+        assert_eq!(r.predicted_forward.val, 1.1);
+        assert_eq!(r.excess_return.val, spec.carry.val * 1.5);
+        assert_eq!(r.excess_return.d, [1.5]);
+        spec.spot_fx.d[0] = f64::NAN;
+        assert!(spec.validate().is_err());
+        spec.spot_fx = c(0.);
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn fx_excess_is_relative_to_the_covered_forward_in_either_quote() {
+        let c = ql_ad::Dual2::<2>::from_value;
+        let mut s = BekaertHodrickFxPredictabilitySpec {
+            spot_fx: c(1.1),
+            domestic_rate: ql_ad::Dual2::variable(0.045, 0),
+            foreign_rate: c(0.025),
+            carry: c(0.),
+            risk_premium: c(0.),
+            horizon: c(1.5),
+        };
+        let covered = evaluate_bekaert_hodrick_fx_predictability(&s);
+        assert_eq!(covered.excess_return.val, 0.);
+        assert_eq!(covered.excess_return.d1, [0.; 2]);
+        s.carry = ql_ad::Dual2::variable(0.012, 1);
+        s.risk_premium = c(0.008);
+        let r = evaluate_bekaert_hodrick_fx_predictability(&s);
+        let forward = 1.1 * (0.045_f64 * 1.5).exp() / (0.025_f64 * 1.5).exp();
+        let gross = 1. + r.excess_return.val;
+        assert!((r.predicted_forward.val / forward - gross).abs() < 5e-16);
+        assert!((gross - 0.03_f64.exp()).abs() < 5e-16);
+        assert_eq!(r.excess_return.d1[0], 0.);
+        assert!((r.excess_return.d1[1] - gross * 1.5).abs() < 1e-15);
+        assert!((r.predicted_forward.d2[0][1] - r.predicted_forward.val * 2.25).abs() < 1e-15);
+        let inverse =
+            evaluate_bekaert_hodrick_fx_predictability(&BekaertHodrickFxPredictabilitySpec {
+                spot_fx: c(1.) / s.spot_fx,
+                domestic_rate: s.foreign_rate,
+                foreign_rate: s.domestic_rate,
+                carry: -s.carry,
+                risk_premium: -s.risk_premium,
+                ..s
+            });
+        assert!((inverse.predicted_forward.val * r.predicted_forward.val - 1.).abs() < 5e-16);
+        assert!(((1. + inverse.excess_return.val) * gross - 1.).abs() < 5e-16);
+    }
+
+    #[test]
+    fn fx_forecast_keeps_representable_levels_when_the_growth_factor_underflows() {
+        let r = evaluate_bekaert_hodrick_fx_predictability(&BekaertHodrickFxPredictabilitySpec {
+            spot_fx: 1e200,
+            domestic_rate: -0.8,
+            foreign_rate: 0.,
+            carry: 0.,
+            risk_premium: 0.,
+            horizon: 1000.,
+        });
+        let expected = 1e200 * (-400_f64).exp() * (-400_f64).exp();
+        assert!((r.predicted_forward / expected - 1.).abs() < 5e-14);
+    }
+
+    #[test]
+    fn us_japan_var_projects_then_sums_monthly_log_returns() {
+        let forecast = |rate, months| {
+            evaluate_bekaert_hodrick_predictable_fx_forward_excess_return(
+                &BekaertHodrickPredictableFxSpec {
+                    forward_interest_differential: rate,
+                    dividend_yield_differential: Dual::from_value(0.015),
+                    lagged_fx_excess_return: Dual::from_value(0.008),
+                    cross_market_covariance_beta: Dual::variable(0.65, 1),
+                    var_forecast_horizon_months: Dual::from_value(months),
+                },
+            )
+        };
+        let rate = Dual::<2>::variable(0.024, 0);
+        let one = forecast(rate, 1.);
+        let fx = one.one_step_expected_fx_excess_return;
+        let total = one.multi_step_cumulative_fx_excess_return;
+        assert_eq!((fx.val, fx.d), (total.val, total.d));
+        assert_eq!(
+            forecast(rate, 0.)
+                .multi_step_cumulative_fx_excess_return
+                .val,
+            0.
+        );
+        assert!(
+            forecast(rate, 1.5)
+                .multi_step_cumulative_fx_excess_return
+                .val
+                .is_nan()
+        );
+        let six = forecast(rate, 6.);
+        // Independent monthly iteration of Tables III A and V A. Table V B
+        // gives a univariate forward-bias slope of −6.634 before rounding.
+        assert!((six.one_step_expected_fx_excess_return.val - 0.014753934749819).abs() < 1e-14);
+        assert!((six.multi_step_cumulative_fx_excess_return.val - 0.060856485399613).abs() < 1e-14);
+        assert!((six.implied_fama_forward_bias_slope.val - 1. + 6.634).abs() < 0.01);
+        assert!((six.conditional_sharpe_ratio_bound.val - 1.379136614174345).abs() < 1e-13);
+        let outputs = |r: BekaertHodrickPredictableFxMetrics<_>| {
+            [
+                r.multi_step_cumulative_fx_excess_return,
+                r.conditional_sharpe_ratio_bound,
+            ]
+        };
+        let h = 1e-6;
+        let up = outputs(forecast(rate + h, 6.));
+        let dn = outputs(forecast(rate - h, 6.));
+        for (i, y) in outputs(six).iter().enumerate() {
+            assert_eq!(y.d[1], 0.);
+            let fd = (up[i].val - dn[i].val) / (2. * h);
+            assert!((y.d[0] - fd).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn fx_vrp_uses_the_supplied_swap_rate_once_and_honors_short_horizons() {
+        let c = Dual::<2>::from_value;
+        let mut s = DellaCorteRamadoraiSarnoFxVolatilityPremiumSpec {
+            realized_fx_volatility_rv: c(0.11),
+            model_free_implied_fx_vol_iv: Dual::variable(0.11, 0),
+            butterfly_25d_smile_convexity_bf: Dual::variable(0.01, 1),
+            forward_discount_carry_idiff: c(-0.02),
+            vrp_spot_predictability_beta: c(0.65),
+            volatility_insurance_hedging_gamma: c(0.40),
+            horizon_years_tau: c(1. / 252.),
+        };
+        let r = evaluate_della_corte_ramadorai_sarno_fx_volatility_premium(&s);
+        assert_eq!(r.fx_volatility_risk_premium_vrp.val, 0.);
+        let rx = r.vrp_strategy_expected_excess_return;
+        assert!((rx.val + 0.02 / 252.).abs() < 1e-18);
+        assert!((rx.d[0] + 0.65 / 252.).abs() < 1e-18);
+        assert_eq!(rx.d[1], 0.);
+        s.horizon_years_tau = c(0.);
+        assert_eq!(
+            evaluate_della_corte_ramadorai_sarno_fx_volatility_premium(&s)
+                .vrp_strategy_expected_excess_return
+                .val,
+            0.
+        );
+    }
+
+    #[test]
+    fn dollar_carry_uses_the_discount_for_direction_and_log_sdf_risk_for_size() {
+        let c = Dual::<1>::from_value;
+        for (rate, w) in [(0.04, 1.), (0.03, 0.), (0.02, -1.)] {
+            let r = evaluate_lustig_roussanov_verdelhan_countercyclical_dollar_carry(
+                &LustigRoussanovVerdelhanDollarCarrySpec {
+                    us_short_rate_r_usd: c(0.03),
+                    basket_foreign_short_rate_r_star: c(rate),
+                    us_sdf_volatility_sigma_us: Dual::variable(0.42, 0),
+                    foreign_sdf_volatility_sigma_star: c(0.34),
+                    us_recession_macro_slowdown_z: c(0.65),
+                    afd_predictability_slope_beta: c(1.85),
+                },
+            );
+            assert_eq!(r.dollar_carry_position_weight.val, w);
+            let rx = r.conditional_dollar_carry_expected_return;
+            assert!((rx.val - w * 0.0304).abs() < 1e-16);
+            assert_eq!(rx.d, [w * 0.42]);
+        }
+    }
+
+    #[test]
+    fn peso_carry_prices_unhedged_cashflows_and_uses_total_hedged_variance() {
+        let c = Dual::<2>::from_value;
+        let mut s = BurnsideEichenbaumRebeloPesoCarrySpec {
+            interest_rate_differential_carry: c(0.04),
+            peso_disaster_probability_p: c(0.02),
+            disaster_currency_depreciation_d: c(0.30),
+            otm_put_option_premium_cost: Dual::variable(0.01, 0),
+            otm_put_moneyness_floor_loss: Dual::variable(0.10, 1),
+            normal_fx_volatility_sigma: c(0.10),
+        };
+        let r = evaluate_burnside_eichenbaum_rebelo_hedged_carry_peso_sdf(&s);
+        let sdf = r.implied_peso_state_sdf_jump_ratio;
+        assert!((0.98 * 0.04 + 0.02 * sdf.val * (0.04 - 0.30)).abs() < 1e-16);
+        assert_eq!(sdf.d, [0., 0.]);
+        let mean = 0.98 * 0.03 - 0.02 * 0.07;
+        let variance = 0.98 * (0.1_f64.powi(2) + (0.03_f64 - mean).powi(2))
+            + 0.02 * (-0.07_f64 - mean).powi(2);
+        let sr = r.peso_adjusted_carry_sharpe_ratio;
+        assert!((sr.val - mean / variance.sqrt()).abs() < 1e-15);
+        assert!((sr.d[0] + 1. / variance.sqrt()).abs() < 1e-14);
+        assert_eq!(r.put_protected_hedged_carry_return_bps.d, [-10_000., -200.]);
+        s.otm_put_moneyness_floor_loss = c(0.4);
+        let no_exercise = evaluate_burnside_eichenbaum_rebelo_hedged_carry_peso_sdf(&s);
+        assert!((no_exercise.put_protected_hedged_carry_return_bps.val - 240.).abs() < 1e-12);
+        s.otm_put_moneyness_floor_loss = c(0.10);
+        s.peso_disaster_probability_p = Dual::variable(0., 1);
+        let no_crash = evaluate_burnside_eichenbaum_rebelo_hedged_carry_peso_sdf(&s);
+        assert!(no_crash.implied_peso_state_sdf_jump_ratio.val.is_nan());
+        assert_eq!(no_crash.unhedged_carry_expected_return_bps.val, 400.);
+        // Sharpe(p) = (0.3 - p) / sqrt(1 - p²).
+        assert!((no_crash.peso_adjusted_carry_sharpe_ratio.d[1] + 1.).abs() <= 2. * f64::EPSILON);
+    }
+
+    #[test]
+    fn feer_positions_change_direction_without_additional_returns() {
+        let c = Dual::<1>::from_value;
+        let trade = |gap| {
+            evaluate_jorda_taylor_feer_conditioned_fx_carry(
+                &JordaTaylorFeerConditionedFxCarryConfig {
+                    nominal_interest_carry_spread: c(0.02),
+                    feer_real_overvaluation_gap: Dual::variable(gap, 0),
+                    feer_error_correction_speed: c(0.25),
+                    fundamental_equilibrium_drift: c(0.005),
+                    fx_return_volatility: c(0.10),
+                },
+            )
+        };
+        assert_eq!(trade(0.10).feer_conditioned_expected_return.val, 0.);
+        let r = trade(0.12);
+        assert!(r.crash_skewness_shield_improvement.val.is_nan());
+        assert_eq!(r.pair_profile[3].naive_carry_signal.val, 1.);
+        assert_eq!(r.pair_profile[3].feer_conditioned_signal.val, -1.);
+        assert_eq!(
+            r.naive_carry_expected_return.val,
+            -r.feer_conditioned_expected_return.val
+        );
+        assert!((r.feer_conditioned_sharpe_ratio.val - 0.05).abs() < 1e-14);
+        assert_eq!(r.feer_conditioned_sharpe_ratio.d, [2.5]);
+    }
+
+    #[test]
+    fn downside_beta_prices_risk_without_changing_observed_carry() {
+        let c = Dual::<1>::from_value;
+        let r = evaluate_lettau_maggiori_weber_downside_risk_fx_carry(
+            &LettauMaggioriWeberDownsideFxSpec {
+                interest_rate_differential: c(0.052),
+                expected_spot_change: c(-0.052),
+                unconditional_market_beta: c(0.24),
+                conditional_downside_beta: Dual::variable(0.68, 0),
+                market_risk_price: c(0.045),
+                downside_beta_risk_price: c(0.072),
+                downside_fx_volatility: c(0.115),
+            },
+        );
+        assert_eq!(r.carry_to_downside_vol_ratio.val, 0.);
+        assert_eq!(r.carry_to_downside_vol_ratio.d, [0.]);
+        assert!((r.dr_capm_pricing_alpha_bps.val + 424.8).abs() < 1e-12);
+        assert!((r.dr_capm_pricing_alpha_bps.d[0] + 720.).abs() < 1e-12);
+    }
+
+    #[test]
+    fn fomc_uncertainty_loadings_keep_the_zero_level_and_its_slope() {
+        let c = Dual::<1>::from_value;
+        let r = evaluate_mueller_tahbaz_salehi_vedolin_fomc_fx_uncertainty(
+            &MuellerTahbazSalehiVedolinFomcFxSpec {
+                monetary_policy_uncertainty_sigma_mpu: Dual::variable(0., 0),
+                foreign_minus_us_rate_differential_di: c(0.02),
+                baseline_fomc_drift_alpha: c(0.),
+                mpu_return_loading_beta_mpu: c(0.1),
+                carry_mpu_interaction_slope_beta_c: c(0.065),
+                dealer_intermediary_risk_aversion_gamma: c(1.35),
+            },
+        );
+        let y = r.total_fomc_announcement_fx_premium_bps;
+        assert_eq!(y.val, 0.);
+        assert!((y.d[0] - 13500. * (0.1 + 0.02 * 0.065)).abs() < 1e-11);
+    }
+
+    #[test]
+    fn fundamental_forecast_rmse_matches_the_innovation_recurrence() {
+        let c = Dual::<1>::from_value;
+        let forecast = |speed| {
+            evaluate_mark_exchange_rate_fundamentals_long_horizon_predictability(
+                &MarkLongHorizonFxPredictabilitySpec {
+                    log_monetary_fundamental: c(0.14),
+                    log_spot_exchange_rate: c(0.05),
+                    quarterly_mean_reversion_speed: Dual::variable(speed, 0),
+                    forecast_horizon_quarters: c(16.),
+                    quarterly_exchange_rate_volatility: c(0.048),
+                },
+            )
+        };
+        let rw = forecast(0.);
+        assert_eq!(rw.expected_cumulative_fx_return.val, 0.);
+        assert_eq!(rw.long_horizon_slope_beta_k.d, [16.]);
+        assert_eq!(rw.random_walk_rmse_reduction_share.val, 0.);
+        let r = forecast(0.075);
+        let mut variance = 0.;
+        let mut gap = 0.09;
+        for _ in 0..16 {
+            gap *= (-0.075_f64).exp();
+            variance = variance * (-0.15_f64).exp() + 0.048_f64.powi(2);
+        }
+        let rmse = variance.sqrt();
+        assert!((r.expected_cumulative_fx_return.val - (0.09 - gap)).abs() < 1e-15);
+        assert!(
+            (r.random_walk_rmse_reduction_share.val + rmse / rmse.hypot(0.09 - gap) - 1.).abs()
+                < 1e-15
+        );
+    }
+
+    #[test]
+    fn svensson_drift_and_exact_credibility_ceiling() {
+        let c = Dual::<1>::from_value;
+        for (rate, breach) in [(0.01, 0.), (0.02, 0.), (0.03, 0.01)] {
+            let r = evaluate_svensson_target_zone_realignment_expected_depreciation_drift(
+                &SvenssonTargetZoneRealignmentDriftSpec {
+                    interest_rate_differential: c(rate),
+                    band_deviation_from_parity: c(0.01),
+                    within_band_mean_reversion: Dual::variable(0., 0),
+                    band_half_width: c(0.02),
+                    forecast_horizon_years: c(0.5),
+                },
+            );
+            assert_eq!(r.expected_realignment_devaluation_rate.val, rate);
+            assert_eq!(r.expected_realignment_devaluation_rate.d, [0.01]);
+            assert!((r.realignment_credibility_breach.val - breach).abs() < 1e-16);
+        }
+    }
+
+    #[test]
+    fn target_zone_satisfies_the_drifted_ode_and_smooth_pasting() {
+        let c = ql_ad::Dual2::<1>::from_value;
+        for (b, sigma, alpha, mu) in [
+            (0.08, 0.06, 2.5, 0.005),
+            (0.08, 0.06, 2.5, -0.005),
+            (0.08, 0.00001, 0.1, 0.),
+            (0.001, 0.50, 5., 0.),
+            (0.08, 0.06, 2.5, 20.),
+        ] {
+            for f in [-b, b * 0.25, b] {
+                let r = evaluate_krugman_target_zone_honeymoon_smooth_pasting_fx_band(
+                    &KrugmanTargetZoneHoneymoonFxSpec {
+                        current_fundamental: ql_ad::Dual2::variable(f, 0),
+                        upper_fundamental_boundary: c(b),
+                        fundamental_volatility: c(sigma),
+                        interest_rate_semi_elasticity: c(alpha),
+                        fundamental_drift: c(mu),
+                    },
+                );
+                let y = r.target_zone_exchange_rate;
+                let drift = mu * y.d1[0] + 0.5 * sigma * sigma * y.d2[0][0];
+                assert!((y.val - f - alpha * drift).abs() < b * 1e-13);
+                assert!((r.conditional_fx_volatility.val - sigma * y.d1[0]).abs() < sigma * 1e-14);
+                assert!(r.honeymoon_stabilization_wedge.val >= 0.);
+                if f.abs() == b {
+                    assert_eq!(r.conditional_fx_volatility.val, 0.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn implied_sdf_triangle_and_premium_are_consistent_under_quote_inversion() {
+        let eval = |d, f, s| {
+            evaluate_brennan_xia_international_stochastic_discount_factor_fx(
+                &BrennanXiaInternationalSdfSpec {
+                    domestic_sdf_volatility: d,
+                    foreign_sdf_volatility: f,
+                    exchange_rate_volatility: s,
+                    corr_domestic_sdf_fx: -0.35,
+                    interest_rate_differential: 0.015,
+                },
+            )
+        };
+        let r = eval(0.45, 0.38, 0.11);
+        let inv = eval(0.38, 0.45, 0.11);
+        assert!(
+            r.market_incompleteness_volatility.is_nan() && r.implied_fama_forward_beta.is_nan()
+        );
+        assert!((r.currency_risk_premium_bps - 290.5).abs() < 1e-12);
+        assert_eq!(inv.currency_risk_premium_bps, -r.currency_risk_premium_bps);
+        assert_eq!(
+            inv.implied_international_sdf_correlation,
+            r.implied_international_sdf_correlation
+        );
+        assert_eq!(eval(0.1, 0.1, 0.).currency_risk_premium_bps, 0.);
+        for scale in [1e-180, 1., 1e150] {
+            let corr =
+                |s| eval(3. * scale, 4. * scale, s * scale).implied_international_sdf_correlation;
+            assert!(corr(5.).abs() < 1e-15);
+        }
+        let corr = |s| eval(0.1, 0.1, s).implied_international_sdf_correlation;
+        assert_eq!(corr(0.), 1.);
+        assert_eq!(corr(0.2), -1.);
+        assert!(corr(0.21).is_nan() && corr(f64::NAN).is_nan());
+        let (a, b) = (1e-6, 32.13);
+        assert_eq!(eval(a, b, a + b).implied_international_sdf_correlation, -1.);
+        assert_eq!(eval(a, b, b - a).implied_international_sdf_correlation, 1.);
+        assert!(
+            eval(0., 0.1, 0.1)
+                .implied_international_sdf_correlation
+                .is_nan()
+        );
+        assert!(
+            eval(0.2, 0.1, 0.09)
+                .implied_international_sdf_correlation
+                .is_nan()
+        );
+    }
+
+    #[test]
+    fn short_correlation_payoff_retains_the_nearly_flat_cross_and_its_risk() {
+        let c = Dual::<1>::from_value;
+        let s = MuellerStathopoulosVedolinFxCorrSpec {
+            pair1_implied_vol: c(0.1),
+            pair2_implied_vol: c(0.1),
+            cross_pair_implied_vol: Dual::variable(1e-12, 0),
+            physical_realized_correlation: c(1.),
+            global_sdf_crash_price: c(0.45),
+        };
+        let r = evaluate_mueller_stathopoulos_vedolin_fx_correlation_risk(&s);
+        assert_eq!(r.triangle_implied_correlation_q.val, 1.);
+        let y = r.fx_dispersion_strategy_return_pct;
+        assert!((y.val + 5e-21).abs() < 1e-35);
+        assert!((y.d[0] + 1e-8).abs() < 1e-22);
+        let r = evaluate_mueller_stathopoulos_vedolin_fx_correlation_risk(
+            &MuellerStathopoulosVedolinFxCorrSpec {
+                cross_pair_implied_vol: c(0.1),
+                physical_realized_correlation: c(0.25),
+                ..s
+            },
+        );
+        assert_eq!(r.fx_dispersion_strategy_return_pct.val, 25.);
+        assert!((r.cross_country_sdf_dispersion.val - 0.1 / 3_f64.sqrt()).abs() < 1e-16);
+    }
+
+    #[test]
+    fn outside_band_call_bounds_realignment_without_a_probability_floor() {
+        let c = Dual::<1>::from_value;
+        let s = CampaChangTargetZoneSpec {
+            forward_exchange_rate: c(1.),
+            upper_band_ceiling: c(1.1),
+            observed_outside_band_call: Dual::variable(0., 0),
+            outside_band_strike: c(1.1),
+            conditional_realignment_jump: c(0.2),
+            domestic_rate: c(0.04),
+            maturity_years: c(0.5),
+        };
+        let free = evaluate_campa_chang_target_zone_credibility_option(&s);
+        assert_eq!(free.minimal_realignment_probability.val, 0.);
+        assert_eq!(free.target_zone_credibility_index.val, 1.);
+        assert!((free.minimal_realignment_probability.d[0] - 0.02_f64.exp() / 0.2).abs() < 1e-14);
+        // Terminal spot 1.30 with probability 0.25 and 0.90 otherwise.
+        let quote = |price| {
+            evaluate_campa_chang_target_zone_credibility_option(&CampaChangTargetZoneSpec {
+                observed_outside_band_call: c(price * (-0.02_f64).exp()),
+                ..s
+            })
+        };
+        assert!((quote(0.05).minimal_realignment_probability.val - 0.25).abs() < 1e-15);
+        assert!((quote(0.05).realignment_forward_premium_bps.val - 500.).abs() < 1e-12);
+        assert!(quote(0.19).minimal_realignment_probability.val.is_nan());
+    }
+
+    #[test]
+    fn home_liquidity_raises_the_foreign_deposit_premium_and_lowers_its_level() {
+        let c = Dual::<1>::from_value;
+        let s = EngelFxInterestRateRiskPremiumSpec {
+            real_interest_differential: c(0.),
+            interest_differential_persistence: c(0.25),
+            home_liquidity_yield: Dual::variable(0.01, 0),
+            liquidity_persistence: c(0.5),
+            short_horizon_carry_loading: c(1.4),
+        };
+        let r = evaluate_engel_exchange_rate_interest_rate_risk_premium(&s);
+        assert_eq!(r.short_run_fx_risk_premium_bps.val, 100.);
+        assert_eq!(r.equilibrium_real_exchange_rate_deviation.val, -0.02);
+        assert_eq!(r.equilibrium_real_exchange_rate_deviation.d, [-2.]);
+        let flat = evaluate_engel_exchange_rate_interest_rate_risk_premium(
+            &EngelFxInterestRateRiskPremiumSpec {
+                real_interest_differential: c(0.02),
+                interest_differential_persistence: c(0.),
+                liquidity_persistence: c(0.),
+                ..s
+            },
+        );
+        assert!(
+            (flat.cumulative_risk_premium_level.val + flat.short_run_fx_risk_premium_bps.val / 1e4)
+                .abs()
+                < 1e-16
+        );
+    }
+
+    #[test]
+    fn zero_crash_hazard_or_zero_intensity_tilt_has_no_premium() {
+        let c = Dual::<1>::from_value;
+        let r = |carry, gamma| {
+            evaluate_chernov_graveline_zviadadze_fx_crash_jump_intensity(
+                &ChernovGravelineZviadadzeFxCrashSpec {
+                    interest_rate_differential: c(carry),
+                    diffusive_fx_volatility: c(0.1),
+                    baseline_jump_intensity: c(0.),
+                    carry_jump_intensity_slope: c(4.5),
+                    mean_crash_jump_size: c(0.14),
+                    jump_risk_aversion: Dual::variable(gamma, 0),
+                },
+            )
+        };
+        for carry in [-0.01, 0.] {
+            assert_eq!(r(carry, 5.5).crash_jump_risk_premium_bps.val, 0.);
+        }
+        let y = r(0.04, 0.);
+        assert!(y.implied_risk_reversal_skew.val.is_nan());
+        assert_eq!(
+            y.risk_neutral_crash_intensity.val,
+            y.physical_crash_intensity.val
+        );
+        assert_eq!(y.crash_jump_risk_premium_bps.val, 0.);
+        let sensitivity = 10_000. * 0.18 * 0.14 * (1. - (-0.14_f64).exp());
+        assert!((y.crash_jump_risk_premium_bps.d[0] - sensitivity).abs() < 1e-13);
+        assert!(
+            (r(0.04, 1e-18).crash_jump_risk_premium_bps.val / 1e-18 - sensitivity).abs() < 1e-13
+        );
+    }
+
+    #[test]
+    fn bond_carry_adds_the_local_spread_and_rolls_each_bond_one_month() {
+        let c = Dual::<1>::from_value;
+        for speed in [0., 0.28] {
+            let r = evaluate_lustig_stathopoulos_verdelhan_term_structure_fx_carry(
+                &LustigStathopoulosVerdelhanTermCarryConfig {
+                    short_horizon_fx_carry_premium: c(0.048),
+                    funding_currency_bond_term_premium: c(0.024),
+                    investment_currency_bond_term_premium: c(-0.012),
+                    country_factor_mean_reversion: Dual::variable(speed, 0),
+                    permanent_sdf_component_share: c(0.78),
+                },
+            );
+            let ten = r.ten_year_bond_carry_excess_return;
+            assert!((ten.val - 0.012).abs() < 1e-16);
+            assert_eq!(ten.d, [0.]);
+            assert!((r.long_horizon_urp_convergence_ratio.val - 0.75).abs() < 1e-15);
+            // Monthly loading recurrence in Appendix D.1.
+            let rho = (-speed / 12.).exp();
+            let b = |n| (1..n).fold(0., |acc, _| 1. + rho * acc);
+            for (months, y) in [12, 24, 60, 120]
+                .into_iter()
+                .zip(r.maturity_carry_excess_returns)
+            {
+                let expected = 0.048 - 0.036 * b(months) / b(120);
+                assert!((y.val - expected).abs() < 1e-15);
+            }
+            if speed == 0. {
+                let expected = -0.036 * 11. / 119. * 4.5;
+                assert!((r.short_minus_long_carry_slope.d[0] - expected).abs() < 1e-15);
+            }
+        }
+    }
+
+    #[test]
+    fn regime_carry_uses_signed_rate_differentials_and_blends_only_at_the_threshold() {
+        let c = Dual::<1>::from_value;
+        let eval = |carry, vol| {
+            evaluate_clarida_davis_pedersen_fx_carry_vol_regime(
+                &ClaridaDavisPedersenCarryRegimeConfig {
+                    interest_rate_differential: Dual::variable(carry, 0),
+                    fx_volatility_level: c(vol),
+                    regime_threshold_volatility: c(0.135),
+                    low_vol_fama_beta: c(-0.62),
+                    high_vol_unwind_beta: c(1.52),
+                },
+            )
+        };
+        assert_eq!(eval(0., 0.10).expected_carry_excess_return_bps.val, 0.);
+        for (vol, weight, db) in [(0.10, 0., 16200.), (0.135, 0.5, 5500.), (0.18, 1., -5200.)] {
+            let r = eval(0.044, vol);
+            let y = r.expected_carry_excess_return_bps;
+            assert!(r.implied_risk_reversal_skew_vol_pts.val.is_nan());
+            assert_eq!(r.high_volatility_regime_prob.val, weight);
+            assert_eq!(
+                eval(-0.044, vol).expected_carry_excess_return_bps.val,
+                -y.val
+            );
+            assert!((y.d[0] - db).abs() < 1e-11);
+        }
+    }
+
     fn quote() -> FxSmileQuote<f64> {
         FxSmileQuote {
             atm_vol: 0.10,
             rr_25d: 0.01,
             bf_25d: 0.005,
+        }
+    }
+
+    fn convertible<T: ql_ad::Real>(corr: T) -> CrossCurrencyConvertibleWarrantSpec<T> {
+        let c = T::from_f64;
+        CrossCurrencyConvertibleWarrantSpec {
+            domestic_stock_spot: c(100.),
+            domestic_conversion_strike: c(100.),
+            spot_fx_for_per_dom: c(1.1),
+            fixed_contractual_fx_for_per_dom: c(1.1),
+            foreign_bond_par: c(100.),
+            foreign_coupon_rate: c(0.),
+            r_domestic: c(0.03),
+            r_foreign: c(0.02),
+            stock_dividend_yield: c(0.01),
+            credit_spread: c(0.),
+            stock_vol: c(0.2),
+            fx_vol: c(0.1),
+            corr_stock_fx: corr,
+            maturity: c(1.),
+        }
+    }
+
+    #[test]
+    fn convertible_quanto_and_composite_have_opposite_correlation_risk() {
+        let spec = convertible(Dual::<1>::variable(0.5, 0));
+        let r = price_cross_currency_convertible_and_warrant_bond(&spec);
+        // The translated stock must earn the bond rate less dividends. Its
+        // covariance with FX therefore enters the local stock drift negatively.
+        let carry = 0.03_f64 - 0.01 - 0.5 * 0.2 * 0.1;
+        let forward = 100. * carry.exp();
+        let df = (-0.02_f64).exp();
+        let call = ql_vol::black76_price(forward, 100., 0.2, 1., df, true);
+        let d1 = (carry + 0.5 * 0.2 * 0.2) / 0.2;
+        let rho = -0.2 * 0.1 * df * forward * ql_math::norm_cdf(d1);
+        let quanto = r.quanto_detachable_warrant_bond_price;
+        assert!((r.quanto_adjusted_dividend_yield.val - (0.02 - carry)).abs() < 1e-14);
+        assert!((quanto.val - 100. * df - call).abs() < 1e-12);
+        assert!((quanto.d[0] - rho).abs() < 1e-12);
+        assert!(r.composite_detachable_warrant_bond_price.d[0] > 0.);
+    }
+
+    #[test]
+    fn convertible_books_each_coupon_once_and_honors_conversion_parity() {
+        let mut s = CrossCurrencyConvertibleWarrantSpec {
+            domestic_stock_spot: 80.,
+            r_foreign: 0.,
+            stock_dividend_yield: 0.,
+            fx_vol: 0.,
+            ..convertible(0.)
+        };
+        let price = |s: &CrossCurrencyConvertibleWarrantSpec| {
+            price_cross_currency_convertible_and_warrant_bond(s).embedded_cross_currency_cb_price
+        };
+        let zero = price(&s);
+        s.foreign_coupon_rate = 0.001;
+        let gain = price(&s) - zero;
+        assert!(gain > 0. && gain <= 0.1 + 1e-12, "coupon gain {gain}");
+
+        s.domestic_stock_spot = 100.;
+        s.stock_dividend_yield = 0.04;
+        s.r_foreign = 0.02;
+        s.credit_spread = 0.03;
+        s.maturity = 5.;
+        assert!(price(&s) >= 100. - 1e-12);
+    }
+
+    #[test]
+    fn convertible_early_conversion_respects_units_and_an_intermediate_election() {
+        let s = CrossCurrencyConvertibleWarrantSpec {
+            domestic_stock_spot: 95.,
+            r_foreign: 0.,
+            stock_dividend_yield: 0.1,
+            fx_vol: 0.,
+            maturity: 5.,
+            ..convertible(0.)
+        };
+        let price = price_cross_currency_convertible_and_warrant_bond(&s);
+        // Convert after five steps if ITM, otherwise keep the face amount.
+        // With zero rates this policy alone beats waiting until year five.
+        let policy =
+            100. + ql_vol::black_scholes_price(95., 100., 0.2, 5. * 5. / 16., 0., 0.1, true);
+        assert!(policy > price.composite_detachable_warrant_bond_price);
+        assert!(price.embedded_cross_currency_cb_price >= policy);
+        let scaled = price_cross_currency_convertible_and_warrant_bond(
+            &CrossCurrencyConvertibleWarrantSpec {
+                spot_fx_for_per_dom: 1.1e-12,
+                fixed_contractual_fx_for_per_dom: 1.1e-12,
+                foreign_bond_par: 1e-10,
+                ..s
+            },
+        );
+        for (original, tiny) in [
+            (
+                price.composite_detachable_warrant_bond_price,
+                scaled.composite_detachable_warrant_bond_price,
+            ),
+            (
+                price.quanto_detachable_warrant_bond_price,
+                scaled.quanto_detachable_warrant_bond_price,
+            ),
+            (
+                price.embedded_cross_currency_cb_price,
+                scaled.embedded_cross_currency_cb_price,
+            ),
+        ] {
+            assert!((original - tiny * 1e12).abs() < 1e-11);
+        }
+    }
+
+    #[test]
+    fn convertible_single_risk_factor_retains_atm_vega_at_zero() {
+        type D = Dual<1>;
+        let c = D::from_value;
+        for sigma in [0., 1e-200, 1e-12] {
+            let v = D::variable(sigma, 0);
+            for (stock_vol, fx_vol) in [(v, c(0.)), (c(0.), v)] {
+                let spec = CrossCurrencyConvertibleWarrantSpec {
+                    spot_fx_for_per_dom: c(1.),
+                    fixed_contractual_fx_for_per_dom: c(1.),
+                    stock_vol,
+                    fx_vol,
+                    r_domestic: c(0.),
+                    r_foreign: c(0.),
+                    stock_dividend_yield: c(0.),
+                    ..convertible(c(0.))
+                };
+                let report = price_cross_currency_convertible_and_warrant_bond(&spec);
+                assert_eq!(report.composite_fx_equity_vol.into_parts(), v.into_parts());
+                let vega = 100. / std::f64::consts::TAU.sqrt();
+                assert!((report.composite_detachable_warrant_bond_price.d[0] - vega).abs() < 1e-12);
+                if fx_vol.d[0] == 0. {
+                    assert_eq!(
+                        report.composite_vs_quanto_warrant_spread.into_parts(),
+                        c(0.).into_parts()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn convertible_composite_vol_preserves_joint_scale_and_offsetting_risk() {
+        type D = ql_ad::Dual2<2>;
+        for scale in [1., 1e-200] {
+            let spec = CrossCurrencyConvertibleWarrantSpec {
+                stock_vol: D::variable(3. * scale, 0),
+                fx_vol: D::variable(4. * scale, 1),
+                ..convertible(D::from_value(0.))
+            };
+            let out = price_cross_currency_convertible_and_warrant_bond(&spec);
+            let v = out.composite_fx_equity_vol;
+            assert!((v.val / scale - 5.).abs() < 1e-14);
+            assert!((v.d1[0] - 0.6).abs() < 1e-14);
+            assert!((v.d1[1] - 0.8).abs() < 1e-14);
+            assert!((v.d2[0][1] * scale + 12. / 125.).abs() < 1e-14);
+        }
+        let spec = CrossCurrencyConvertibleWarrantSpec {
+            stock_vol: 0.1,
+            fx_vol: 0.1_f64.next_down(),
+            ..convertible(-1.)
+        };
+        let out = price_cross_currency_convertible_and_warrant_bond(&spec);
+        assert_eq!(out.composite_fx_equity_vol, spec.stock_vol - spec.fx_vol);
+
+        // A change of stock volatility in relative units has finite
+        // curvature even if the square of its absolute seed underflows.
+        let stock = D::variable(3., 0) * 1e-200;
+        let spec = CrossCurrencyConvertibleWarrantSpec {
+            stock_vol: stock,
+            fx_vol: D::from_value(4e-200),
+            ..convertible(D::from_value(0.))
+        };
+        let out = price_cross_currency_convertible_and_warrant_bond(&spec);
+        assert!((out.composite_fx_equity_vol.d2[0][0] / 1e-200 - 16. / 125.).abs() < 1e-14);
+    }
+
+    #[test]
+    fn convertible_low_volatility_rolls_at_the_forward_with_valid_probabilities() {
+        let s = CrossCurrencyConvertibleWarrantSpec {
+            domestic_stock_spot: 95.,
+            r_foreign: 0.08,
+            stock_dividend_yield: 0.,
+            foreign_coupon_rate: 0.02,
+            stock_vol: 0.001,
+            fx_vol: 0.,
+            ..convertible(0.)
+        };
+        // Conversion at maturity wins at every terminal node. The holder
+        // receives the preceding 15 coupons and the converted stock.
+        let coupons: f64 = (1..16)
+            .map(|i| 2. / 16. * (-0.08 * i as f64 / 16.).exp())
+            .sum();
+        let r = price_cross_currency_convertible_and_warrant_bond(&s);
+        assert!((r.embedded_cross_currency_cb_price - 95. - coupons).abs() < 1e-7);
+        for (t, vol) in [(0., 0.2), (1., 0.)] {
+            let s = CrossCurrencyConvertibleWarrantSpec {
+                domestic_stock_spot: 100.,
+                r_foreign: 0.,
+                foreign_coupon_rate: 0.,
+                maturity: t,
+                stock_vol: vol,
+                ..s
+            };
+            let r = price_cross_currency_convertible_and_warrant_bond(&s);
+            assert_eq!(r.composite_fx_equity_vol, vol);
+            assert_eq!(r.composite_detachable_warrant_bond_price, 100.);
+            assert_eq!(r.embedded_cross_currency_cb_price, 100.);
         }
     }
 
@@ -419,8 +1210,8 @@ mod fx_suite {
 }
 
 mod xccs_suite {
-    use ql_ad::{Real, TapeVar};
-    use ql_curves::{DiscountCurve, YieldTermStructure};
+    use ql_ad::{Dual2, Real, TapeVar};
+    use ql_curves::{DiscountCurve, FlatForwardCurve, YieldTermStructure};
     use ql_fx::*;
     use ql_time::Date;
 
@@ -460,6 +1251,317 @@ mod xccs_suite {
             for_basis_spread: quote.basis_spread,
             dom_spread: 0.0,
             receive_foreign: true,
+        }
+    }
+
+    fn near(actual: f64, expected: f64, tol: f64) {
+        assert!(
+            (actual - expected).abs() <= tol,
+            "{actual:.16e} vs {expected:.16e} (tol {tol:.2e})"
+        );
+    }
+    fn report<T: Real>(n: f64, corr: T, spread: T) -> BaranBianchettiMtmXccyBasisSpec<T> {
+        let c = T::from_f64;
+        BaranBianchettiMtmXccyBasisSpec {
+            spot_fx_dom_per_for: c(1.25),
+            foreign_notional: c(n),
+            payment_times: vec![c(0.5), c(1.)],
+            dom_ois_discount_factors: vec![c(0.98), c(0.95)],
+            for_xccy_discount_factors: vec![c(0.99), c(0.975)],
+            dom_forward_rates: vec![c(0.04 / 0.98), c(0.06 / 0.95)],
+            for_forward_rates: vec![c(0.02 / 0.99), c(0.03 / 0.975)],
+            quoted_dom_basis_spread: spread,
+            dom_rate_vol: c(0.2),
+            fx_spot_vol: c(0.1),
+            corr_dom_rate_fx: corr,
+        }
+    }
+    #[test]
+    fn reset_exchange_signs_and_par_legs_are_independent_of_face() {
+        for n in [1., 1e-200, 1e200] {
+            let q = report(n, 0., 0.);
+            let r = evaluate_baran_bianchetti_mtm_xccy_basis_swap(&q);
+            near(r.foreign_leg_pv_in_dom / n, 0., 2e-15);
+            near(r.mtm_domestic_leg_pv / n, 0., 2e-15);
+            near(r.interim_notional_reset_pv / n, 1.25 * (0.98 - 0.99), 2e-15);
+            near(r.par_mtm_basis_spread_bps, 0., 1e-11);
+            near(r.par_constant_notional_basis_spread_bps, 0., 1e-11);
+            let mut first = report(n, 0.6, 0.003);
+            first.payment_times.truncate(1);
+            first.dom_ois_discount_factors.truncate(1);
+            first.for_xccy_discount_factors.truncate(1);
+            first.dom_forward_rates.truncate(1);
+            first.for_forward_rates.truncate(1);
+            let r = evaluate_baran_bianchetti_mtm_xccy_basis_swap(&first);
+            near(r.interim_notional_reset_pv, 0., 0.);
+            near(r.fx_reset_convexity_adjustment_pv, 0., 0.);
+            near(r.mtm_swap_npv_in_dom / n, 1.25 * 0.003 * 0.5 * 0.98, 2e-15);
+        }
+    }
+    #[test]
+    fn reset_convexity_and_quote_risk_match_the_frozen_funding_drift() {
+        type D = Dual2<2>;
+        let mut q = report(100., D::variable(0.6, 0), D::variable(0.003, 1));
+        let r = evaluate_baran_bianchetti_mtm_xccy_basis_swap(&q);
+        // Reset at t=1/2, paid at t=1. The first reset is already known.
+        let x = 0.1 * 0.2 * 0.5;
+        let a = 0.03 / 0.98;
+        let g = (-0.6_f64 * x * a).exp();
+        let h = (0.6_f64 * x * (1. - a)).exp();
+        let n = 125. * 0.99 / 0.98;
+        let adjustment = n * ((g - 1.) * 0.95 * (1. + 0.5 * 0.003) + 0.03 * (h - 1.));
+        let annuity = 0.5 * (125. * 0.98 + n * g * 0.95);
+        let price = adjustment + 0.003 * 0.5 * (125. * 0.98 + n * 0.95);
+        near(r.fx_reset_convexity_adjustment_pv.val, adjustment, 2e-14);
+        near(r.mtm_swap_npv_in_dom.val, price, 3e-14);
+        near(r.mtm_swap_npv_in_dom.d1[1], annuity, 2e-13);
+        near(
+            r.mtm_swap_npv_in_dom.d2[0][1],
+            -0.5 * n * g * 0.95 * x * a,
+            1e-14,
+        );
+        q.quoted_dom_basis_spread = r.par_mtm_basis_spread_bps / 10000.;
+        let par = evaluate_baran_bianchetti_mtm_xccy_basis_swap(&q).mtm_swap_npv_in_dom;
+        near(par.val, 0., 1e-13);
+        near(par.d1[0], 0., 1e-13);
+        near(par.d2[0][0], 0., 1e-13);
+    }
+    #[test]
+    fn resetting_swap_small_forwards_and_fair_basis_keep_their_currency_units() {
+        let f = FlatForwardCurve::new(Date::EPOCH, 0.03);
+        let d = FlatForwardCurve::new(Date::EPOCH, 0.05);
+        for n in [1., 1e-200, 1e200] {
+            for t in [1., 1e-10] {
+                let swap = MtmResettingXccs {
+                    for_notional: n,
+                    spot_fx: 1.2,
+                    payment_times: vec![t],
+                    accrual_fractions: vec![t],
+                    for_basis_spread: 0.,
+                    dom_spread: 1e-20,
+                    receive_foreign: true,
+                };
+                let v = price_mtm_resetting_xccs(&swap, &d, &f, &f);
+                let dd = d.discount_factor(t);
+                let df = f.discount_factor(t);
+                near(v.npv / n / t / 1e-20, -1.2 * dd, 5e-14);
+                near(v.fair_foreign_basis_spread / 1e-20, dd / df, 5e-14);
+                let ordinary = ConstNotionalXccs {
+                    dom_notional: n * 1.2,
+                    for_notional: n,
+                    spot_fx: 1.2,
+                    payment_times: vec![t],
+                    accrual_fractions: vec![t],
+                    for_basis_spread: 0.,
+                    dom_spread: 1e-20,
+                    receive_foreign: true,
+                };
+                near(ordinary.npv(&d, &f, &f) / n / t / 1e-20, -1.2 * dd, 5e-14);
+                near(
+                    ordinary.fair_foreign_basis_spread(&d, &f, &f) / 1e-20,
+                    dd / df,
+                    5e-14,
+                );
+            }
+        }
+    }
+    #[test]
+    fn flat_basis_keeps_stub_carry_and_distinct_projection_and_collateral_risk() {
+        type D = Dual2<2>;
+        let domestic = FlatForwardCurve::new(Date::EPOCH, D::from_f64(0.05));
+        for (rp, rc, t) in [
+            (0.03, 0.045, 1e-15),
+            (0.045, 0.03, 1e-10),
+            (0.035, 0.035_f64.next_up(), 1.),
+            (0.035, 0.035, 1.),
+        ] {
+            let p = FlatForwardCurve::new(Date::EPOCH, D::variable(rp, 0));
+            let c = FlatForwardCurve::new(Date::EPOCH, D::variable(rc, 1));
+            // Coupon accrual and discount time need not use the same clock.
+            let tau = t * 365. / 360.;
+            let s = MtmResettingXccs {
+                for_notional: D::from_f64(1.),
+                spot_fx: D::from_f64(1.2),
+                payment_times: vec![t],
+                accrual_fractions: vec![tau],
+                for_basis_spread: D::zero(),
+                dom_spread: D::zero(),
+                receive_foreign: true,
+            };
+            let q = ConstNotionalXccs {
+                dom_notional: 1.2,
+                for_notional: 1.,
+                spot_fx: 1.2,
+                payment_times: vec![t],
+                accrual_fractions: vec![tau],
+                for_basis_spread: 0.,
+                dom_spread: 0.,
+                receive_foreign: true,
+            };
+            let v = price_mtm_resetting_xccs(&s, &domestic, &p, &c);
+            let carry = (rp - rc) * t;
+            let expected = 1.2 * carry.exp_m1();
+            let fair = -carry.exp_m1() * (rc * t).exp() / tau;
+            for (pv, basis) in [
+                (v.npv, v.fair_foreign_basis_spread),
+                (
+                    q.npv(&domestic, &p, &c),
+                    q.fair_foreign_basis_spread(&domestic, &p, &c),
+                ),
+            ] {
+                near(pv.val, expected, 3e-15 * expected.abs());
+                near(basis.val, fair, 3e-15 * fair.abs());
+                for (i, sign, r) in [(0, 1., rp), (1, -1., rc)] {
+                    near(pv.d1[i] / t, sign * 1.2 * carry.exp(), 3e-15);
+                    near(pv.d2[i][i] / (t * t), 1.2 * carry.exp(), 3e-15);
+                    near(basis.d1[i] * tau / t, -sign * (r * t).exp(), 3e-15);
+                    near(basis.d2[i][i] * tau / (t * t), -sign * (r * t).exp(), 3e-15);
+                }
+                near(pv.d2[0][1] / (t * t), -1.2 * carry.exp(), 3e-15);
+                near(basis.d2[0][1] * tau / (t * t), 0., 3e-15);
+            }
+            // Reverse the direction and extend by a short final stub.
+            let mut s = s;
+            s.receive_foreign = false;
+            s.payment_times.push(1.5 * t);
+            s.accrual_fractions.push(0.5 * tau);
+            let q = ConstNotionalXccs {
+                receive_foreign: false,
+                payment_times: s.payment_times.clone(),
+                accrual_fractions: s.accrual_fractions.clone(),
+                ..q
+            };
+            let reverse = -expected - 1.2 * (-rc * t).exp() * (0.5 * carry).exp_m1();
+            let v = price_mtm_resetting_xccs(&s, &domestic, &p, &c);
+            for pv in [v.npv, q.npv(&domestic, &p, &c)] {
+                near(pv.val, reverse, 3e-15 * reverse.abs());
+            }
+        }
+    }
+
+    #[test]
+    fn resetting_swap_covers_stubs_and_preserves_explicit_accruals() {
+        let d = FlatForwardCurve::new(Date::EPOCH, 0.03);
+        let f = FlatForwardCurve::new(Date::EPOCH, 0.01);
+        let c = FlatForwardCurve::new(Date::EPOCH, 0.02);
+        let swap = MtmResettingXccs {
+            for_notional: 100.,
+            spot_fx: 1.2,
+            payment_times: vec![0.5, 0.75],
+            accrual_fractions: vec![0.51],
+            for_basis_spread: 0.001,
+            dom_spread: 0.002,
+            receive_foreign: true,
+        };
+        let r = price_mtm_resetting_xccs(&swap, &d, &f, &c);
+        let n1 = 120. * c.discount_factor(0.5) / d.discount_factor(0.5);
+        assert_eq!(r.reset_notional_profile.len(), 2);
+        near(r.reset_notional_profile[1], n1, 3e-14);
+        let dom_ann = 120. * 0.51 * d.discount_factor(0.5) + n1 * 0.25 * d.discount_factor(0.75);
+        let for_ann = 120. * (0.51 * c.discount_factor(0.5) + 0.25 * c.discount_factor(0.75));
+        let floating =
+            120. * ((-0.005_f64).exp_m1() + c.discount_factor(0.5) * (-0.0025_f64).exp_m1());
+        near(r.npv, floating + 0.001 * for_ann - 0.002 * dom_ann, 5e-15);
+        near(
+            r.fair_foreign_basis_spread,
+            (0.002 * dom_ann - floating) / for_ann,
+            1e-16,
+        );
+        let pay = MtmResettingXccs {
+            receive_foreign: false,
+            accrual_fractions: vec![0.51, 0.25],
+            ..swap
+        };
+        near(price_mtm_resetting_xccs(&pay, &d, &f, &c).npv, -r.npv, 0.);
+    }
+
+    #[test]
+    fn matching_spread_coupons_leave_the_projection_basis_and_its_risk() {
+        type D = Dual2<2>;
+        let c = D::from_value;
+        let rate = 0.03_f64.next_up();
+        let d = FlatForwardCurve::new(Date::EPOCH, c(0.03));
+        let f = FlatForwardCurve::new(Date::EPOCH, D::variable(rate, 0));
+        let spread = D::variable(0.05, 1);
+        let swap = MtmResettingXccs {
+            for_notional: c(1e18),
+            spot_fx: c(1.),
+            payment_times: vec![1.],
+            accrual_fractions: vec![1.],
+            for_basis_spread: spread,
+            dom_spread: spread,
+            receive_foreign: true,
+        };
+        let npv = price_mtm_resetting_xccs(&swap, &d, &f, &d).npv;
+        near(npv.val, 1e18 * (rate - 0.03).exp_m1(), 1e-14);
+        near(npv.d1[0] / 1e18, (rate - 0.03).exp(), 1e-15);
+        near(npv.d1[1], 0., 0.);
+        near(npv.d2[0][1], 0., 0.);
+    }
+
+    #[test]
+    fn invalid_xccs_inputs_do_not_allocate_impossible_schedules_or_panic() {
+        let t = Date::EPOCH;
+        let flat = DiscountCurve::new(t, vec![1.], vec![1.]);
+        let quote = |maturity_years| XccsQuote {
+            maturity_years,
+            basis_spread: 0.,
+        };
+        let bootstrap = |s, foreign, m| {
+            CalibratedXccsCurve::bootstrap(t, s, flat.clone(), foreign, &[quote(m)])
+        };
+        let max = ql_time::MAX_SCHEDULE_PERIODS;
+        let excessive = (max as f64).sqrt() as usize + 1;
+        let grid: Vec<_> = (1..=excessive).map(|i| quote(i as f64 / 4.)).collect();
+        assert!(matches!(
+            CalibratedXccsCurve::bootstrap(t, 1., flat.clone(), flat.clone(), &grid),
+            Err(FxError::InvalidQuote)
+        ));
+        for m in [max as f64 + 1., max as f64 * 0.25 + 0.125, 1e300, f64::MAX] {
+            assert!(matches!(
+                bootstrap(1., flat.clone(), m),
+                Err(FxError::InvalidQuote)
+            ));
+        }
+        for s in [-1., 0., f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                bootstrap(s, flat.clone(), 1.),
+                Err(FxError::InvalidQuote)
+            ));
+        }
+        let mut foreign = flat.clone();
+        foreign.discounts.clear();
+        assert!(matches!(
+            bootstrap(1., foreign, 1.),
+            Err(FxError::InvalidQuote)
+        ));
+        let underflow = DiscountCurve::new(t, vec![1.], vec![1e-300]);
+        assert!(matches!(
+            bootstrap(1., underflow, 2.),
+            Err(FxError::InvalidQuote)
+        ));
+    }
+
+    #[test]
+    fn xccs_quote_jacobian_is_independent_of_spot_scale() {
+        let t = Date::EPOCH;
+        let flat = DiscountCurve::new(t, vec![1.], vec![1.]);
+        let b = 0.001;
+        for s in [1e-320, 1., 1e308] {
+            let c = CalibratedXccsCurve::bootstrap(
+                t,
+                s,
+                flat.clone(),
+                flat.clone(),
+                &[XccsQuote {
+                    maturity_years: 1.,
+                    basis_spread: b,
+                }],
+            )
+            .unwrap();
+            let df = 1. / (1. + b);
+            near(c.for_csa_curve.discounts[0], df, 1e-14);
+            near(c.basis_jacobian[(0, 0)], -df * df, 1e-14);
         }
     }
 
@@ -831,8 +1933,9 @@ fn zero_volatility_gk_fixed_atm_right_jets_do_not_extend_to_moving_moneyness() {
     let f = 100.0 * (0.02_f64).exp();
     let carry_vega = garman_kohlhagen_vega(100.0, f, 0.0, 1.0, 0.03, 0.01);
     assert!((carry_vega - expected * (-0.01_f64).exp()).abs() < 1e-13);
-    TapeScope::start_recording();
-    let v = TapeScope::with_active(|t| t.input(0.0));
+    let guard = TapeScope::guard_with_hessian();
+    let [v, s, k, r, other] =
+        TapeScope::with_active(|t| [0., 100., 100., 0.03, 0.03].map(|x| t.input(x)));
     let price = garman_kohlhagen_price(
         TapeVar::from_f64(100.0),
         TapeVar::from_f64(100.0),
@@ -842,8 +1945,19 @@ fn zero_volatility_gk_fixed_atm_right_jets_do_not_extend_to_moving_moneyness() {
         TapeVar::zero(),
         true,
     );
-    assert!((TapeScope::gradient_from(price).gradient(v) - expected).abs() < 1e-13);
-    TapeScope::stop_recording();
+    let mark = |strike, dom| garman_kohlhagen_price(s, strike, v, TapeVar::one(), dom, r, true);
+    let fixed = mark(s, r);
+    let moving = [mark(k, r), mark(s, other)];
+    let tape = guard.stop().unwrap();
+    assert!((tape.gradient_from(price).gradient(v) - expected).abs() < 1e-13);
+    for pv in moving {
+        assert_eq!(tape.gradient_from(pv).gradient(v), 0.);
+    }
+    let (_, g, h) = tape.value_grad_and_hessian(&fixed, &[s, r, v]);
+    let discounted = expected * (-0.03_f64).exp();
+    assert!((g[2] - discounted).abs() < 1e-13);
+    assert!((h[0][2] - discounted / 100.).abs() < 1e-13);
+    assert!((h[1][2] + discounted).abs() < 1e-13);
 }
 
 #[test]
@@ -899,53 +2013,60 @@ fn checked_accumulator_rejects_an_overflowing_barrier_and_restores_the_tape() {
 
 #[test]
 fn accumulator_nonlinear_root_annuls_all_mixed_residual_jets() {
-    use ql_ad::{Dual2, Real};
+    use ql_ad::{Dual2, Jet1, Real};
     use ql_fx::{
         WystupFxStructuredProductSpec, garman_kohlhagen_price,
         try_evaluate_wystup_fx_accumulator_and_dcd,
     };
-    type D = Dual2<2>;
-    let c = D::from_value;
-    let s = WystupFxStructuredProductSpec {
-        spot: D::variable(1.1, 0),
-        accumulator_strike: c(1.05),
-        knockout_barrier: c(1.5),
-        downside_gearing: c(2.0),
-        domestic_rate: c(0.04),
-        foreign_rate: c(0.02),
-        volatility: D::variable(0.18, 1),
-        fixing_times: vec![c(0.5), c(1.0)],
-        guaranteed_fixings: 2,
-        dcd_conversion_strike: c(1.0),
-        dcd_tenor: c(1.0),
-    };
-    let r = try_evaluate_wystup_fx_accumulator_and_dcd(&s).unwrap();
-    let mut residual = D::zero();
-    for &t in &s.fixing_times {
-        residual += garman_kohlhagen_price(
-            s.spot,
-            r.fair_zero_cost_accumulator_strike,
-            s.volatility,
-            t,
-            s.domestic_rate,
-            s.foreign_rate,
-            true,
-        ) - s.downside_gearing
-            * garman_kohlhagen_price(
+    fn repriced<T: Real>(spot: T, volatility: T) -> T {
+        let c = T::from_f64;
+        let s = WystupFxStructuredProductSpec {
+            spot,
+            accumulator_strike: c(1.05),
+            knockout_barrier: c(1.5),
+            downside_gearing: c(2.0),
+            domestic_rate: c(0.04),
+            foreign_rate: c(0.02),
+            volatility,
+            fixing_times: vec![c(0.5), c(1.0)],
+            guaranteed_fixings: 2,
+            dcd_conversion_strike: c(1.0),
+            dcd_tenor: c(1.0),
+        };
+        let r = try_evaluate_wystup_fx_accumulator_and_dcd(&s).unwrap();
+        let mut residual = T::zero();
+        for &t in &s.fixing_times {
+            residual += garman_kohlhagen_price(
                 s.spot,
                 r.fair_zero_cost_accumulator_strike,
                 s.volatility,
                 t,
                 s.domestic_rate,
                 s.foreign_rate,
-                false,
-            );
+                true,
+            ) - s.downside_gearing
+                * garman_kohlhagen_price(
+                    s.spot,
+                    r.fair_zero_cost_accumulator_strike,
+                    s.volatility,
+                    t,
+                    s.domestic_rate,
+                    s.foreign_rate,
+                    false,
+                );
+        }
+        residual
     }
-    assert!(residual.val.abs() < 1e-12);
-    for i in 0..2 {
-        assert!(residual.d1[i].abs() < 1e-11);
-        for j in 0..2 {
-            assert!(residual.d2[i][j].abs() < 1e-10, "{residual:?}");
+    let spot = Dual2::<2>::variable(1.1, 0);
+    let vol = Dual2::variable(0.18, 1);
+    let nested = repriced(Jet1::<Dual2<2>>::variable(spot), Jet1::constant(vol));
+    for residual in [repriced(spot, vol), nested.v, nested.dv] {
+        assert!(residual.val.abs() < 1e-12);
+        for i in 0..2 {
+            assert!(residual.d1[i].abs() < 1e-11);
+            for j in 0..2 {
+                assert!(residual.d2[i][j].abs() < 1e-10, "{residual:?}");
+            }
         }
     }
 }
@@ -1267,6 +2388,118 @@ fn vanna_volga_smile_degenerate_and_long_dated_em_regimes_are_finite() {
     assert!(try_evaluate_castagna_full_vanna_volga_hedge_and_barrier(&singular).is_err());
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
+}
+
+fn two_fixing_tarf() -> ql_fx::FxTarfSpec<f64> {
+    ql_fx::FxTarfSpec {
+        notional: 1.,
+        spot: 1.5,
+        strike: 1.,
+        r_dom: 0.,
+        r_for: 0.,
+        vol: 0.,
+        fixing_times: vec![1., 2.],
+        target_profit: 0.5,
+        downside_leverage: 2.,
+        is_exporter_call: true,
+        cap_convention: ql_fx::FxTarfCapConvention::ExactCap,
+        smoothing_eps: 0.,
+    }
+}
+
+#[test]
+fn tarf_zero_smoothing_redeems_on_a_tie_without_an_extra_coupon() {
+    use ql_fx::{FxTarfCapConvention, try_price_fx_tarf_mc_ad};
+    let mut s = two_fixing_tarf();
+    for mode in [
+        FxTarfCapConvention::FullCouponAtKnockOut,
+        FxTarfCapConvention::ExactCap,
+    ] {
+        s.cap_convention = mode;
+        let out = try_price_fx_tarf_mc_ad(&s, 3, 42).unwrap();
+        assert_eq!(out.npv, 0.5);
+        assert_eq!(out.expected_accumulated_profit, 0.5);
+        assert_eq!(out.expected_knockout_time, 1.);
+    }
+    s.spot = s.strike;
+    assert_eq!(try_price_fx_tarf_mc_ad(&s, 3, 42).unwrap().npv, 0.);
+}
+
+#[test]
+fn tarf_decimal_gains_redeem_on_the_correct_fixing() {
+    use ql_fx::{FxTarfCapConvention, FxTarfSpec, try_price_fx_tarf_mc_ad};
+    for (cap_convention, final_gain) in [
+        (FxTarfCapConvention::ExactCap, 1_f64.next_up()),
+        (FxTarfCapConvention::FullCouponAtKnockOut, 1.1),
+    ] {
+        let three = 3. * 0.1_f64;
+        let four = if cap_convention == FxTarfCapConvention::ExactCap {
+            three.next_up()
+        } else {
+            0.4
+        };
+        for (target_profit, time, cash) in [
+            (1., 10., 1.),
+            (1_f64.next_up(), 11., final_gain),
+            (three.next_down(), 3., 0.3),
+            (three, 3., 0.3),
+            (three.next_up(), 4., four),
+        ] {
+            let s = FxTarfSpec {
+                spot: 0.2,
+                strike: 0.1,
+                target_profit,
+                cap_convention,
+                fixing_times: (1..=11).map(f64::from).collect(),
+                ..two_fixing_tarf()
+            };
+            let out = try_price_fx_tarf_mc_ad(&s, 1, 42).unwrap();
+            assert_eq!(out.expected_knockout_time, time);
+            assert!((out.npv - cash).abs() < 1e-15);
+            assert!((out.expected_accumulated_profit - cash).abs() < 1e-15);
+        }
+    }
+}
+
+#[test]
+fn tarf_unreachable_cap_preserves_small_positive_cashflows() {
+    use ql_fx::{FxTarfSpec, try_price_fx_tarf_mc_ad};
+    let s = FxTarfSpec {
+        target_profit: 1e20,
+        smoothing_eps: 1e-4,
+        ..two_fixing_tarf()
+    };
+    let out = try_price_fx_tarf_mc_ad(&s, 3, 42).unwrap();
+    assert_eq!(out.npv, 1.);
+    assert_eq!(out.expected_accumulated_profit, 1.);
+    assert_eq!(out.expected_knockout_time, 2.);
+    let narrow = FxTarfSpec {
+        spot: 1.,
+        smoothing_eps: 1e-10,
+        ..s
+    };
+    let out = try_price_fx_tarf_mc_ad(&narrow, 3, 42).unwrap();
+    assert!((out.npv + 2. * 1e-10 * std::f64::consts::LN_2).abs() < 1e-23);
+}
+
+#[test]
+fn tarf_smooth_cap_keeps_tiny_tail_gains() {
+    // At this scale the second order term in the gain is below rounding.
+    for (strike, notional) in [(40., 1.), (42., 1e18), (92., 1e40)] {
+        let s = ql_fx::FxTarfSpec {
+            spot: 1.,
+            strike,
+            notional,
+            smoothing_eps: 1.,
+            target_profit: 1.,
+            downside_leverage: 0.,
+            fixing_times: vec![1.],
+            ..two_fixing_tarf()
+        };
+        let out = ql_fx::try_price_fx_tarf_mc_ad(&s, 1, 42).unwrap();
+        let expected = notional * (1. - strike).exp().ln_1p() / (1. + (-1_f64).exp());
+        assert!((out.npv / expected - 1.).abs() < 1e-14);
+    }
 }
 
 #[test]
@@ -2123,4 +3356,1187 @@ fn clark_fx_forward_volatility_agreement_uses_foreign_df_and_pct_of_spot_convent
     let grad = tape.gradient_from(tv.forward_start_atm_straddle_pct);
     assert!((grad.gradient(rf_tv) - d1.forward_start_atm_straddle_pct.d[0]).abs() < 1e-14);
     assert!((grad.gradient(v2_tv) - d1.forward_start_atm_straddle_pct.d[1]).abs() < 1e-14);
+}
+
+mod vanilla_smile_reports {
+    use ql_ad::{Dual2, Real};
+    use ql_fx::{
+        ClarkWystupFxVannaVolgaSmileSpec, FxSmileQuote, FxVannaVolgaSmile,
+        evaluate_clark_wystup_fx_vanna_volga_smile, garman_kohlhagen_price,
+        garman_kohlhagen_spot_delta,
+    };
+    fn near(a: f64, b: f64, e: f64) {
+        assert!((a - b).abs() <= e, "{a:.17e} vs {b:.17e}");
+    }
+    fn smile<T: Real>(spot: T, t: T, rr: T) -> FxVannaVolgaSmile<T> {
+        let c = T::from_f64;
+        FxVannaVolgaSmile::new(
+            spot,
+            c(0.053),
+            c(0.012),
+            t,
+            FxSmileQuote {
+                atm_vol: c(0.17),
+                rr_25d: rr,
+                bf_25d: c(0.009),
+            },
+        )
+    }
+
+    #[test]
+    fn flat_quote_reuses_atm_but_an_independent_wing_keeps_its_sensitivity() {
+        use ql_ad::{TapeScope, TapeVar};
+        let guard = TapeScope::guard();
+        let [atm, wing] = TapeScope::with_active(|g| [g.input(0.2), g.input(0.2)]);
+        let c = TapeVar::from_f64;
+        let mut s = FxVannaVolgaSmile::new(
+            c(1.),
+            c(0.),
+            c(0.),
+            c(1.),
+            FxSmileQuote {
+                atm_vol: atm,
+                rr_25d: c(0.),
+                bf_25d: c(0.),
+            },
+        );
+        // Hold the three strike coordinates fixed and quote one shared volatility.
+        s.sigma1 = atm;
+        s.sigma3 = atm;
+        let before = TapeScope::with_active(|t| t.len());
+        let flat = s.implied_vol_first_order(c(0.98));
+        assert_eq!(before, TapeScope::with_active(|t| t.len()));
+        s.sigma3 = wing;
+        let high = s.implied_vol_first_order(s.k3);
+        let tape = guard.stop().unwrap();
+        assert_eq!(tape.gradient_from(flat).gradient(atm), 1.);
+        assert_eq!(tape.gradient_from(high).gradient(wing), 1.);
+    }
+
+    #[test]
+    fn vv_wings_use_total_width_even_when_annual_variance_overflows() {
+        type D = Dual2<1>;
+        let c = D::from_value;
+        let priced = |t: f64| {
+            let root = t.sqrt();
+            let m = FxVannaVolgaSmile::new(
+                c(1.),
+                c(0.),
+                c(0.),
+                c(t),
+                FxSmileQuote {
+                    atm_vol: c(0.2 / root),
+                    rr_25d: D::variable(0.01, 0) / root,
+                    bf_25d: c(0.003 / root),
+                },
+            );
+            let (vol, slope) = m.implied_vol_and_strike_slope(c(1.05));
+            [
+                m.k1,
+                m.k2,
+                m.k3,
+                vol * root,
+                slope * root,
+                m.price_vanna_volga(c(1.05), true),
+            ]
+        };
+        for t in [1e-320, 1e300] {
+            for (x, y) in priced(t).into_iter().zip(priced(1.)) {
+                near(x.val, y.val, 5e-14);
+                near(x.d1[0], y.d1[0], 5e-12);
+                near(x.d2[0][0], y.d2[0][0], 5e-10);
+            }
+        }
+    }
+
+    #[test]
+    fn vv_wings_combine_offsetting_spot_and_carry_exponents() {
+        let spot = 1e-200;
+        let f = (spot * 380f64.exp()) * 380f64.exp();
+        let m = FxVannaVolgaSmile::new(
+            spot,
+            380.,
+            -380.,
+            1.,
+            FxSmileQuote {
+                atm_vol: 0.2,
+                rr_25d: 0.01,
+                bf_25d: 0.003,
+            },
+        );
+        near(m.k2 / f, 0.02_f64.exp(), 2e-13);
+        for (k, v) in [(m.k1, m.sigma1), (m.k2, m.sigma2), (m.k3, m.sigma3)] {
+            assert!(k > 0. && k.is_finite());
+            near(m.implied_vol_first_order(k), v, 2e-15);
+            assert!(m.price_vanna_volga(k, true).is_finite());
+        }
+    }
+
+    #[test]
+    fn vv_cash_digital_uses_the_log_strike_slope_before_restoring_currency_units() {
+        type D = Dual2<1>;
+        let c = D::from_value;
+        let quote = |spot, t: f64| {
+            let root = t.sqrt();
+            FxVannaVolgaSmile::new(
+                c(spot),
+                c(0.),
+                c(0.),
+                c(t),
+                FxSmileQuote {
+                    atm_vol: c(0.2 / root),
+                    rr_25d: D::variable(-0.025, 0) / root,
+                    bf_25d: c(0.005 / root),
+                },
+            )
+        };
+        let m = quote(1., 1.);
+        let put =
+            |k: f64| garman_kohlhagen_price(1., k, m.implied_vol(c(k)).val, 1., 0., 0., false);
+        let h = 1e-5;
+        let digital = (put(1. + h) - put(1. - h)) / (2. * h);
+        let baseline = m.price_digital_cash_dom(c(1.), false);
+        near(baseline.val, digital, 1e-9);
+        for (s, t) in [(1e-200, 1e-320), (1e200, 1e300)] {
+            let q = quote(s, t);
+            let p = q.price_digital_cash_dom(c(s), false);
+            near(p.val, baseline.val, 2e-13);
+            near(p.d1[0], baseline.d1[0], 2e-12);
+            near(p.d2[0][0], baseline.d2[0][0], 2e-10);
+            near(q.price_digital_cash_dom(c(s), true).val + p.val, 1., 2e-15);
+        }
+    }
+
+    #[test]
+    fn vv_cash_digital_retains_the_remote_put_probability() {
+        let m = FxVannaVolgaSmile::new(
+            1.,
+            0.,
+            0.,
+            1.,
+            FxSmileQuote {
+                atm_vol: 0.2,
+                rr_25d: 0.,
+                bf_25d: 0.,
+            },
+        );
+        for z in [8., 11., 25.] {
+            let k = (0.2_f64 * (-z - 0.1)).exp();
+            let p = m.price_digital_cash_dom(k, false);
+            near(p / (-z).norm_cdf(), 1., 5e-13);
+        }
+    }
+
+    #[test]
+    fn price_space_vv_reprices_pillars_regardless_of_currency_unit() {
+        let base = smile(1., 1.4, -0.047);
+        for s in [1e-180, 1e-60, 1., 1e160] {
+            let m = smile(s, 1.4, -0.047);
+            for (k, v, call) in [(m.k1, m.sigma1, false), (m.k3, m.sigma3, true)] {
+                let expected = garman_kohlhagen_price(1., k / s, v, 1.4, 0.053, 0.012, call);
+                near(m.price_vanna_volga(k, call) / s, expected, 1e-14);
+            }
+            let k = 1.07;
+            near(
+                m.price_vanna_volga(k * s, true) / s,
+                base.price_vanna_volga(k, true),
+                3e-14,
+            );
+        }
+    }
+    #[test]
+    fn negative_foreign_carry_does_not_clip_attainable_spot_deltas() {
+        let m = FxVannaVolgaSmile::new(
+            1.,
+            -4.05,
+            -4.,
+            1.,
+            FxSmileQuote {
+                atm_vol: 0.2,
+                rr_25d: 0.01,
+                bf_25d: 0.005,
+            },
+        );
+        near(
+            garman_kohlhagen_spot_delta(1., m.k1, m.sigma1, 1., -4.05, -4., false),
+            -0.25,
+            2e-14,
+        );
+        near(
+            garman_kohlhagen_spot_delta(1., m.k3, m.sigma3, 1., -4.05, -4., true),
+            0.25,
+            2e-14,
+        );
+    }
+    #[test]
+    fn first_order_smile_report_preserves_short_and_flat_limits() {
+        let report = |t, rr, bf, k| {
+            evaluate_clark_wystup_fx_vanna_volga_smile(&ClarkWystupFxVannaVolgaSmileSpec {
+                spot_fx: 1.,
+                domestic_rate: 0.,
+                foreign_rate: 0.,
+                expiry_years: t,
+                atm_vol: 0.125,
+                risk_reversal_25d: rr,
+                butterfly_25d: bf,
+                target_strike: k,
+            })
+        };
+        let flat = report(1e-9, 0., 0., 1.);
+        let fair = garman_kohlhagen_price(1., 1., 0.125, 1e-9, 0., 0., true);
+        near(flat.vanna_volga_call_price / fair, 1., 2e-14);
+        near(flat.pillar_reconstruction_error, 0., 0.);
+        near(flat.smile_overhedge_adjustment, 0., 0.);
+        let expiry = report(0., 0., 0., 1.);
+        near(expiry.flat_atm_bs_call_price, 0., 0.);
+        near(expiry.vanna_volga_implied_vol, 0.125, 0.);
+        assert_eq!(expiry.vanna_volga_weights, [0., 1., 0.]);
+        let knot = report(1., 0.01, 0.005, 1.);
+        for (k, v) in [
+            (knot.strike_25d_put, knot.vol_25d_put),
+            (knot.strike_atm_dns, 0.125),
+            (knot.strike_25d_call, knot.vol_25d_call),
+        ] {
+            let x = report(1., 0.01, 0.005, k);
+            near(x.vanna_volga_implied_vol, v, 1e-15);
+            near(x.weights_partition_of_unity_error, 0., 0.);
+        }
+    }
+}
+
+mod fx_funding_reports {
+    use ql_ad::{Dual2, Real};
+    use ql_fx::*;
+    fn near(x: f64, y: f64, tol: f64) {
+        assert!((x - y).abs() <= tol, "{x:.16e} vs {y:.16e}");
+    }
+    fn cip(s: f64, f: f64, t: f64, fee: f64) -> BabaPackerCipCrossCurrencyBasisWedgeReport {
+        evaluate_baba_packer_cip_cross_currency_basis_wedge(
+            &BabaPackerCipCrossCurrencyBasisWedgeSpec {
+                spot_fx_s0: s,
+                market_outright_forward_fx_f: f,
+                domestic_usd_ois_rate_rd: 0.03,
+                foreign_ois_rate_rf: 0.03,
+                gsib_leverage_ratio_capital_charge_bps: fee,
+                fx_swap_bid_ask_and_funding_haircut_bps: 0.,
+                maturity_years_t: t,
+            },
+        )
+    }
+    fn dtv<T: Real>(s: T, f: T, t: T, ust: T) -> DuTepperVerdelhanCipBasisAnalytics<T> {
+        let c = T::from_f64;
+        evaluate_du_tepper_verdelhan_cip_treasury_basis_arb(&DuTepperVerdelhanCipBasisSpec {
+            spot_fx_s0: s,
+            outright_forward_fx_f0: f,
+            domestic_usd_ois_rate_rd: c(0.03),
+            foreign_ois_rate_rf: c(0.03),
+            domestic_ust_yield: ust,
+            foreign_gov_yield: c(0.04),
+            dealer_slr_balance_sheet_cost: c(0.0007),
+            dealer_funding_spread_delta_s: c(0.),
+            maturity_years_tau: t,
+        })
+    }
+    #[test]
+    fn short_tenor_cip_uses_the_same_annual_log_premium_at_all_fx_scales() {
+        let t = 1. / 365.;
+        for s in [1e-50, 0.008, 1., 1e150] {
+            let f = s * (0.002_f64 * t).exp();
+            let bp = cip(s, f, t, 7.);
+            let du = dtv(s, f, t, 0.01);
+            let funding = evaluate_baba_packer_nagano_fx_swap_implied_dollar_funding_basis(
+                &BabaPackerFxSwapDollarBasisSpec {
+                    spot_fx_s0: s,
+                    outright_forward_fx_f: f,
+                    usd_ois_rate_r_usd: 0.03,
+                    foreign_ois_rate_r_for: 0.03,
+                    dealer_balance_sheet_leverage_cost_lambda_bs: 0.,
+                    foreign_dollar_funding_demand_pressure_d_usd: 0.,
+                    swap_tenor_years_t: t,
+                },
+            );
+            near(bp.theoretical_cip_forward_fx / s, 1., 2e-15);
+            for b in [
+                bp.covered_interest_parity_basis_bps,
+                du.implied_cip_cross_currency_basis_bps,
+                1e4 * funding.market_cip_cross_currency_basis,
+            ] {
+                near(b, -20., 2e-9);
+            }
+            near(bp.net_executable_cip_arbitrage_bps, 13., 2e-9);
+            near(du.net_actionable_cip_arbitrage_alpha_bps, 13., 2e-9);
+            near(du.swapped_treasury_convenience_premium_bps, 320., 2e-9);
+            let inverse = evaluate_du_im_schreger_us_treasury_cip_convenience(
+                &DuImSchregerTreasuryPremiumSpec {
+                    foreign_sovereign_yield_bps: 400.,
+                    us_treasury_yield_bps: 100.,
+                    fx_swap_implied_rate_diff_bps: (s / f).ln() * 1e4 / t,
+                    sovereign_cds_differential_bps: 0.,
+                    cip_intermediary_friction_bps: 0.,
+                },
+            );
+            near(
+                inverse.raw_us_treasury_premium_bps,
+                du.swapped_treasury_convenience_premium_bps,
+                2e-9,
+            );
+            near(
+                funding.balance_sheet_adjusted_dollar_funding_pv / t,
+                0.002 * (-0.03 * t).exp(),
+                2e-13,
+            );
+        }
+    }
+    #[test]
+    fn no_cip_execution_inside_the_band_or_at_parity() {
+        for fee in [0., 1., 100.] {
+            let r = cip(1., 1., 1., fee);
+            near(r.net_executable_cip_arbitrage_bps, 0., 0.);
+        }
+        let r = cip(1., 0.9999, 1., 2.);
+        near(r.net_executable_cip_arbitrage_bps, 0., 0.);
+        type D = Dual2<2>;
+        let c = D::from_value;
+        let v = dtv(c(1.), D::variable(1.002, 0), c(1.), D::variable(0.02, 1));
+        near(v.net_actionable_cip_arbitrage_alpha_bps.d1[1], 0., 0.);
+        near(v.swapped_treasury_convenience_premium_bps.d1[1], -1e4, 0.);
+        near(
+            v.net_actionable_cip_arbitrage_alpha_bps.d1[0],
+            1e4 / 1.002,
+            1e-10,
+        );
+        near(
+            v.net_actionable_cip_arbitrage_alpha_bps.d2[0][0],
+            -1e4 / 1.002_f64.powi(2),
+            1e-10,
+        );
+    }
+    #[test]
+    fn log_funding_basis_reverses_under_currency_inversion() {
+        type D = Dual2<1>;
+        let c = D::from_value;
+        let report = |s, f, rd, rf| {
+            evaluate_baba_packer_cip_cross_currency_basis_wedge(
+                &BabaPackerCipCrossCurrencyBasisWedgeSpec {
+                    spot_fx_s0: s,
+                    market_outright_forward_fx_f: f,
+                    domestic_usd_ois_rate_rd: c(rd),
+                    foreign_ois_rate_rf: c(rf),
+                    gsib_leverage_ratio_capital_charge_bps: c(1.),
+                    fx_swap_bid_ask_and_funding_haircut_bps: c(2.),
+                    maturity_years_t: c(2.),
+                },
+            )
+        };
+        let f = D::variable(1.51, 0);
+        let a = report(c(1.5), f, 0.03, 0.01);
+        let b = report(c(1. / 1.5), c(1.) / f, 0.01, 0.03);
+        let sum = a.covered_interest_parity_basis_bps + b.covered_interest_parity_basis_bps;
+        near(sum.val, 0., 1e-12);
+        near(sum.d1[0], 0., 1e-11);
+        near(sum.d2[0][0], 0., 1e-11);
+        near(
+            a.theoretical_cip_forward_fx.val * b.theoretical_cip_forward_fx.val,
+            1.,
+            2e-15,
+        );
+        near(
+            a.net_executable_cip_arbitrage_bps.val,
+            b.net_executable_cip_arbitrage_bps.val,
+            1e-12,
+        );
+    }
+
+    #[test]
+    fn dollar_funding_reconciles_in_inverse_quotes_and_under_redenomination() {
+        type D = Dual2<2>;
+        let c = D::from_value;
+        for (s, t) in [
+            (1.08, 0.5),
+            (108., 0.5),
+            (1.08e-5, 0.5),
+            (1.08, 1. / 87600.),
+        ] {
+            let spot = D::variable(s, 0);
+            let shock = D::variable(1e-6, 1);
+            let r = evaluate_ivashina_scharfstein_stein_dollar_funding_cip_basis(
+                &IvashinaScharfsteinSteinDollarFundingCipSpec {
+                    direct_usd_commercial_paper_rate_r_usd: c(0.05),
+                    foreign_domestic_deposit_rate_r_for: c(0.03),
+                    wholesale_usd_deposit_outflow_shock_delta: shock,
+                    dollar_loan_book_rigidity_theta: c(0.55),
+                    fx_swap_dealer_balance_sheet_cost_eta: c(0.018),
+                    spot_fx_s0: spot,
+                    credit_worthiness_haircut_alpha: c(0.012),
+                    tenor_years_t: c(t),
+                },
+            );
+            let f = r.segmented_fx_forward_rate;
+            let implied = 0.03 + (s / f.val).ln() / t;
+            near(implied, r.synthetic_usd_funding_rate.val, 2e-11);
+            near(f.d1[0], f.val / s, 2e-15);
+            near(r.dollar_lending_contraction_rate.d1[0], 0., 0.);
+            near(
+                r.dollar_lending_contraction_rate.val,
+                0.55 * r.equilibrium_cip_basis_wedge.val,
+                1e-23,
+            );
+            near(
+                r.synthetic_fx_swap_dollar_demand.d1[1],
+                0.55 * (1. + 2. * 0.012e-6),
+                1e-15,
+            );
+            near(
+                r.synthetic_fx_swap_dollar_demand.d2[1][1],
+                1.1 * 0.012,
+                1e-16,
+            );
+        }
+    }
+
+    #[test]
+    fn capital_cost_and_swap_relief_use_the_same_smoothed_funding_gap() {
+        type D = Dual2<2>;
+        let c = D::from_value;
+        let quote = |gap, draw, cost, cds| {
+            evaluate_coffey_hrung_sarkar_capital_constraint_cip(&CoffeyHrungSarkarCipBasisSpec {
+                dealer_shadow_capital_cost_bps: c(cost),
+                counterparty_cds_differential_bps: c(cds),
+                foreign_dollar_funding_gap: D::variable(gap, 0),
+                central_bank_swap_allotment: D::variable(draw, 1),
+                arbitrageur_balance_sheet_elasticity: c(0.48),
+            })
+        };
+        let free = quote(2.4, 1.1, 0., 0.);
+        near(free.equilibrium_cip_deviation_bps.val, 0., 0.);
+        near(free.capital_constraint_basis_share.val, 0., 0.);
+        for (gap, draw) in [
+            (0.001, 0.12),
+            (0.65, 1.),
+            (2.4, 1.1),
+            (2.4, 1e9),
+            (2.4, 1e-18),
+        ] {
+            let r = quote(gap, draw, 68., 42.);
+            let no = quote(gap, 0., 68., 42.);
+            let g = gap - 0.65 * draw;
+            let radius = g.hypot(0.3);
+            let p = r.residual_dollar_funding_pressure;
+            near(4. * p.val * (p.val - g), 0.09, 1e-14);
+            near(p.d1[0], p.val / radius, 1e-13 * p.val / radius);
+            let cross = -0.65 * 0.045 / radius.powi(3);
+            near(p.d2[0][1], cross, 1e-13 * cross.abs());
+            let relief = r.swap_line_compression_bps;
+            near(
+                relief.val + r.equilibrium_cip_deviation_bps.val,
+                no.equilibrium_cip_deviation_bps.val,
+                1e-12,
+            );
+            if draw < 1e-10 {
+                near(
+                    relief.val / draw,
+                    -no.equilibrium_cip_deviation_bps.d1[1],
+                    1e-13,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn swap_line_caps_only_the_excess_including_at_zero_stress() {
+        type D = Dual2<2>;
+        let c = D::from_value;
+        for x in [-2., 0., 40., 43., 85., 1e30] {
+            let r =
+                evaluate_bahaj_reis_central_bank_swap_line_cip_ceiling(&BahajReisSwapLineCipSpec {
+                    unconstrained_cip_deviation_bps: D::variable(x, 0),
+                    swap_line_penalty_spread_bps: D::variable(25., 1),
+                    collateral_stigma_cost_bps: c(12.),
+                    auction_settlement_friction_bps: c(6.),
+                    dealer_arbitrage_elasticity: c(1.8),
+                });
+            let cap = r.capped_equilibrium_cip_bps;
+            near(cap.val, x.min(43.), 0.);
+            near(r.swap_line_tail_relief_bps.val, x - cap.val, 0.);
+            near(
+                r.swap_line_utilization_intensity.val,
+                1.8 * ((x - 43.).max(0.) / 1e4),
+                0.,
+            );
+            if x != 43. {
+                assert_eq!(cap.d1, if x < 43. { [1., 0.] } else { [0., 1.] });
+            }
+        }
+    }
+
+    #[test]
+    fn usd_funded_ibor_trade_earns_foreign_spread_and_pays_usd_spread() {
+        type D = Dual2<2>;
+        let c = D::from_value;
+        for (usd, foreign, repo) in [
+            (45., 28., 32.),
+            (28., 45., 32.),
+            (33.372, 0., 32.), // Credit offsets the entire OIS gain.
+            (28., 28., 32.),
+            (0.5, 0.2, 0.),
+            (0., 0., 0.),
+        ] {
+            let r = evaluate_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip(
+                &ManciniGriffoliRanaldoCipSpec {
+                    usd_libor_ois_spread_bps: D::variable(usd, 0),
+                    foreign_ibor_ois_spread_bps: D::variable(foreign, 1),
+                    repo_funding_scarcity_bps: c(repo),
+                    central_bank_swap_line_relief: c(0.35),
+                    fx_spot_volatility: c(0.14),
+                },
+            );
+            let ois = r.ois_funding_liquidity_cip_wedge_bps.val;
+            if repo == 0. {
+                near(ois, 0., 0.);
+            }
+            let net = r.total_libor_cip_deviation_bps;
+            near(net.val, ois + (foreign - usd), 1e-13);
+            assert_eq!(net.d1, [-1., 1.]);
+            near(r.unsecured_credit_differential_bps.val, foreign - usd, 0.);
+            let gross = ois + (foreign - usd).abs();
+            let share = if gross == 0. { 0. } else { ois / gross };
+            near(r.funding_liquidity_explanation_share.val, share, 1e-15);
+        }
+    }
+
+    #[test]
+    fn small_hedges_and_weekly_dealer_quotes_use_their_own_demand_and_tenor() {
+        type D = Dual2<1>;
+        let c = D::from_value;
+        for demand in [0.01, 0.02, 1.85] {
+            let r = evaluate_borio_iqbal_mccauley_fx_hedging_demand_cip_basis(
+                &BorioIqbalMcCauleyCipBasisSpec {
+                    net_usd_hedging_demand: D::variable(demand, 0),
+                    dealer_balance_sheet_shadow_cost_bps: c(18.),
+                    fx_volatility: c(0.105),
+                    interest_rate_differential: c(0.026),
+                },
+            );
+            let width = r.cip_basis_widening_bps;
+            near(width.d1[0] * demand, width.val, 1e-14);
+            near(width.d1[0], r.intermediary_supply_inelasticity.val, 1e-14);
+            near(
+                r.synthetic_usd_funding_rate.val,
+                0.056 - r.signed_cross_currency_basis_bps.val / 1e4,
+                1e-16,
+            );
+        }
+        let spike = |t, demand| {
+            evaluate_cenedese_della_corte_wang_dealer_leverage_cip(
+                &CenedeseDellaCorteWangDealerCipSpec {
+                    dealer_leverage_buffer_pct: c(1.15),
+                    client_dollar_demand_imbalance: c(demand),
+                    quarter_end_window_dressing_intensity: c(0.85),
+                    forward_maturity_years: D::variable(t, 0),
+                    dealer_funding_spread_bps: c(38.),
+                },
+            )
+            .quarter_end_cip_spike_bps
+        };
+        let week = spike(1. / 52., 1.65);
+        near(week.val, 2. * spike(4. / 52., 1.65).val, 1e-12);
+        near(week.val, spike(1. / 52., -1.65).val, 0.);
+        near(spike(1. / 52., 0.).val, 0., 0.);
+        near(week.d1[0] / 52., -0.5 * week.val, 1e-12);
+    }
+
+    #[test]
+    fn dornbusch_reversion_starts_at_impact_and_uses_elapsed_time() {
+        type D = Dual2<1>;
+        let c = D::from_value;
+        for t in [0., 1. / 365., 1.] {
+            let r = evaluate_dornbusch_sticky_price_exchange_rate_overshooting(
+                &DornbuschExchangeRateOvershootingSpec {
+                    permanent_monetary_expansion: c(0.05),
+                    money_demand_interest_semi_elasticity: c(1.8),
+                    goods_price_adjustment_speed: c(0.45),
+                    real_exchange_rate_demand_sensitivity: c(0.60),
+                    elapsed_horizon_years: D::variable(t, 0),
+                },
+            );
+            let theta = r.saddle_path_convergence_rate.val;
+            let y = r.horizon_exchange_rate_response;
+            let delta = (r.impact_exchange_rate_jump.val - 0.05) * (-theta * t).exp();
+            near(y.val, 0.05 + delta, 1e-16);
+            near(y.d1[0], -theta * delta, 1e-16);
+            near(y.d2[0][0], theta * theta * delta, 1e-16);
+        }
+    }
+
+    #[test]
+    fn real_fx_shipping_band_preserves_symmetry_and_boundary_risk() {
+        type D = Dual2<1>;
+        let c = D::from_value;
+        for (state, band) in [
+            (1.5, 0.015),
+            (0.05, 0.005),
+            (1e-12, 0.12),
+            (1., 0.12),
+            (0., 0.12),
+        ] {
+            let report = |x| {
+                evaluate_dumas_spatially_separated_shipping_cost_real_fx(
+                    &DumasSpatiallySeparatedRealFxSpec {
+                        log_capital_stock_imbalance: D::variable(x, 0),
+                        iceberg_shipping_cost_rate: c(band),
+                        relative_risk_aversion: c(4.5),
+                        productivity_shock_volatility: c(0.085),
+                        capital_productivity_drift: c(0.075),
+                    },
+                )
+            };
+            let (a, b) = (report(state), report(-state));
+            let (q, m) = (
+                a.equilibrium_log_real_exchange_rate,
+                b.equilibrium_log_real_exchange_rate,
+            );
+            assert!(q.all_lanes_finite() && q.val.abs() <= band);
+            near(q.val, -m.val, 1e-15);
+            near(q.d1[0], m.d1[0], 1e-14);
+            near(q.d2[0][0], -m.d2[0][0], 1e-12);
+            let v = a.conditional_real_fx_volatility;
+            assert!(v.all_lanes_finite());
+            near(v.val, b.conditional_real_fx_volatility.val, 1e-15);
+            let response = (1. + 0.2 * 0.085 + 0.15 * 0.075) / 0.085;
+            near(q.d1[0], response * v.val, 1e-13 * v.val);
+            if state == 1. {
+                assert!(v.val > 0.);
+            }
+            let activity = a.boundary_trade_reflection_intensity.val;
+            let expected = 0.085_f64.powi(2) * (q.val / band).powi(2) / band;
+            near(activity, expected, 2e-14 * expected);
+        }
+    }
+
+    #[test]
+    fn frictionless_and_small_costs_in_the_neutral_band_use_the_actual_horizon() {
+        type D = Dual2<1>;
+        let c = D::from_value;
+        let report = |fee, t| {
+            evaluate_frenkel_levich_covered_interest_arbitrage_neutral_band(
+                &FrenkelLevichNeutralBandSpec {
+                    observed_cip_deviation_bps: c(0.),
+                    spot_fx_transaction_cost: D::variable(fee, 0),
+                    forward_fx_transaction_cost: c(0.),
+                    domestic_security_transaction_cost: c(0.),
+                    foreign_security_transaction_cost: c(0.),
+                    horizon_years: c(t),
+                },
+            )
+        };
+        let frictionless = report(0., 1.);
+        near(frictionless.round_trip_retention_factor.val, 1., 0.);
+        near(frictionless.neutral_band_half_width_bps.val, 0., 0.);
+        // The existing smooth positive-part metric has epsilon = 0.25 bp.
+        near(frictionless.exploitable_arbitrage_profit_bps.val, 0.125, 0.);
+        for (fee, t) in [(1e-20_f64, 1e-8), (0.1, 1e-15), (0.75, 0.25)] {
+            let r = report(fee, t);
+            let b = r.neutral_band_half_width_bps;
+            near(b.val / (-(-fee).ln_1p() * 1e4 / t), 1., 1e-14);
+            near(b.d1[0] * (1. - fee) * t, 1e4, 1e-10);
+            near(b.d2[0][0] * (1. - fee).powi(2) * t, 1e4, 1e-10);
+            let p = r.exploitable_arbitrage_profit_bps.val;
+            near(4. * p * (p + b.val), 0.25f64.powi(2), 1e-15);
+        }
+    }
+
+    #[test]
+    fn segmented_cip_share_resolves_the_funding_spread_and_dispersion_in_rate_units() {
+        type D = Dual2<1>;
+        let c = D::from_value;
+        let report = |basis, sd| {
+            evaluate_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage(
+                &RimeSchrimpfSyrstadCipSpec {
+                    ois_cip_basis_magnitude: D::variable(basis, 0),
+                    marginal_usd_cp_funding_spread: c(1e-6),
+                    foreign_cb_deposit_spread: c(0.),
+                    balance_sheet_leverage_charge: c(0.),
+                    bank_funding_dispersion: c(sd),
+                },
+            )
+        };
+        let r = report(0., 0.);
+        near(r.net_actionable_arbitrage_bps.val, -0.01, 0.);
+        near(r.active_arbitrageur_bank_share.val, 0., 0.);
+        near(report(2e-6, 0.).active_arbitrageur_bank_share.val, 1., 0.);
+        near(report(1e-6, 0.).active_arbitrageur_bank_share.val, 0.5, 0.);
+        let p = report(2e-6, 1e-6).active_arbitrageur_bank_share;
+        near(p.val, 1f64.norm_cdf(), 1e-15);
+        near(p.d1[0] * 1e-6, 1f64.norm_pdf(), 1e-15);
+        near(p.d2[0][0] * 1e-12, -1f64.norm_pdf(), 1e-15);
+    }
+
+    #[test]
+    fn high_frequency_cip_gain_requires_covering_the_spread() {
+        type D = Dual2<1>;
+        let c = D::from_value;
+        let report = |mid, cost| {
+            evaluate_akram_rime_sarno_high_frequency_cip_arbitrage(
+                &AkramRimeSarnoHighFrequencyCipSpec {
+                    midpoint_cip_deviation_bps: D::variable(mid, 0),
+                    round_trip_bid_ask_cost_bps: c(cost),
+                    quote_update_frequency_hz: c(4.5),
+                    arbitrageur_arrival_intensity: c(1.8),
+                    intraday_fx_volatility: c(0.095),
+                },
+            )
+        };
+        for (mid, cost) in [(0., 0.), (0.1, 0.5), (2., 2.)] {
+            let r = report(mid, cost);
+            near(r.executable_net_cip_gain_bps.val, 0., 0.);
+            near(r.expected_realized_arbitrage_bps.val, 0., 0.);
+        }
+        let r = report(0.01, 0.);
+        near(r.executable_net_cip_gain_bps.val, 0.01, 0.);
+        near(
+            r.expected_realized_arbitrage_bps.d1[0],
+            r.execution_fill_capture_probability.val,
+            1e-15,
+        );
+        near(r.expected_realized_arbitrage_bps.d2[0][0], 0., 0.);
+    }
+
+    #[test]
+    fn deposit_percentage_and_vega_are_invariant_to_the_currency_unit() {
+        type D = Dual2<1>;
+        let c = D::from_value;
+        let report = |s, k, r| {
+            evaluate_wystup_dual_currency_deposit_yield_enhancement(
+                &WystupDualCurrencyDepositYieldSpec {
+                    spot_fx_s0: c(s),
+                    conversion_strike_fx_k: c(k),
+                    domestic_deposit_rate_rd: c(r),
+                    foreign_deposit_rate_rf: c(r),
+                    fx_volatility_sigma: D::variable(0.2, 0),
+                    deposit_tenor_years_t: c(1.),
+                    bank_structuring_margin_pct: c(0.),
+                },
+            )
+        };
+        for (s, k, r) in [(1e-320, 1e-320, 0.04), (1e307, 1e308, -1.)] {
+            let v = report(s, k, r);
+            let unit = report(s / k, 1., r);
+            let a = v.embedded_foreign_put_pv_pct;
+            let b = unit.embedded_foreign_put_pv_pct;
+            near(a.val, b.val, 1e-12);
+            near(a.d1[0], b.d1[0], 1e-12);
+            near(a.d2[0][0], b.d2[0][0], 1e-12);
+            near(
+                v.risk_neutral_conversion_prob.val,
+                unit.risk_neutral_conversion_prob.val,
+                1e-15,
+            );
+        }
+    }
+
+    #[test]
+    fn deposit_redemption_converts_principal_only_and_reconciles_with_collected_margin() {
+        for scale in [1e-8, 1., 1e100] {
+            let r = |strike: f64, vol, fee| {
+                evaluate_wystup_dual_currency_deposit_yield_enhancement(
+                    &WystupDualCurrencyDepositYieldSpec {
+                        spot_fx_s0: scale,
+                        conversion_strike_fx_k: scale * strike,
+                        domestic_deposit_rate_rd: 0.04,
+                        foreign_deposit_rate_rf: 0.04,
+                        fx_volatility_sigma: vol,
+                        deposit_tenor_years_t: 0.25,
+                        bank_structuring_margin_pct: fee,
+                    },
+                )
+            };
+            let df = (-0.01_f64).exp();
+            let safe = r(0.9, 0., 0.);
+            near(safe.risk_neutral_conversion_prob, 0., 0.);
+            near(safe.net_investor_option_premium_pct, 0., 0.);
+            near(safe.annualized_yield_enhancement_bps, 0., 0.);
+            near(1. + safe.enhanced_dcd_coupon_rate * 0.25, 1. / df, 2e-15);
+            let converted = r(1.25, 0., 0.);
+            near(converted.risk_neutral_conversion_prob, 1., 0.);
+            near(converted.embedded_foreign_put_pv_pct, 20. * df, 2e-13);
+            near(converted.expected_redemption_value_pct * df, 100., 2e-13);
+            let paid = r(1., 0.2, 0.15);
+            near(paid.expected_redemption_value_pct * df, 99.85, 2e-13);
+            let fee = r(1., 0.2, 10.);
+            near(fee.net_investor_option_premium_pct, 0., 0.);
+            near(
+                fee.expected_redemption_value_pct * df,
+                100. - fee.embedded_foreign_put_pv_pct,
+                2e-13,
+            );
+        }
+    }
+    fn extra(s: f64, b: f64, sig: f64, xi: f64) -> WystupFxForwardExtraCollarReport {
+        evaluate_wystup_fx_forward_extra_participating_collar(&WystupFxForwardExtraCollarSpec {
+            spot_fx_s0: s,
+            worst_case_strike_k: 1.1,
+            downside_trigger_barrier_b: b,
+            domestic_rate_rd: 0.03,
+            foreign_rate_rf: 0.03,
+            strike_vol_sigma_k: sig,
+            put_wing_skew_slope_xi: xi,
+            expiry_years_t: 0.75,
+        })
+    }
+    #[test]
+    fn forward_extra_prices_the_european_downside_trigger_from_the_put_slope() {
+        let b = 1.;
+        let df = (-0.03_f64 * 0.75).exp();
+        for xi in [-0.08, 0., 0.04] {
+            let v = extra(1.05, b, 0.15, xi);
+            let put = |k: f64| {
+                garman_kohlhagen_price(1.05, k, 0.15 + xi * (k / 1.1).ln(), 0.75, 0.03, 0.03, false)
+            };
+            let h = 1e-5;
+            let digital = (put(b + h) - put(b - h)) / (2. * h);
+            near(
+                v.knock_in_short_put_value,
+                put(b) + (1.1 - b) * digital,
+                5e-11,
+            );
+            near(
+                v.forward_extra_client_npv,
+                df * (1.05 - 1.1) + v.participation_pickup_over_outright_fwd,
+                2e-14,
+            );
+        }
+        for (s, pay) in [(0.9, -0.2), (1., -0.1), (1.05, 0.), (1.25, 0.15)] {
+            near(
+                extra(s, 1., 0., 0.).forward_extra_client_npv,
+                pay * df,
+                1e-15,
+            );
+        }
+        near(
+            extra(1.05, 1.1, 0.15, 0.).participation_pickup_over_outright_fwd,
+            0.,
+            0.,
+        );
+    }
+    #[test]
+    fn collateralized_foreign_fixed_leg_balances_the_par_domestic_floater() {
+        type D = Dual2<2>;
+        let c = D::from_value;
+        let price = |b: D, coupon| {
+            evaluate_fujii_shimada_takahashi_collateralized_xccs_curve_discount(
+                &FujiiShimadaTakahashiXccsSpec {
+                    spot_fx_s0: c(0.008),
+                    domestic_ois_rate_rd: D::variable(0.055, 0),
+                    foreign_ois_rate_rf: c(0.02),
+                    xccy_collateral_basis_spread_b: b,
+                    foreign_swap_coupon_cf: D::variable(coupon, 1),
+                    foreign_rate_volatility_sigma_f: c(0.),
+                    fx_volatility_sigma_fx: c(0.11),
+                    foreign_fx_correlation_rho: c(0.35),
+                    maturity_years_t: c(4.),
+                },
+            )
+        };
+        let r = price(c(0.), 0.02_f64.exp_m1());
+        let v = r.collateralized_xccs_present_value;
+        near(v.val, 0., 2e-18);
+        near(v.d1[0], 0., 0.);
+        near(v.d2[0][1], 0., 0.);
+        near(
+            v.d1[1],
+            (1..=4).map(|i| 0.008 * (-0.02_f64 * i as f64).exp()).sum(),
+            1e-15,
+        );
+        near(
+            r.csa_implied_fx_forward.d1[0],
+            4. * r.csa_implied_fx_forward.val,
+            1e-15,
+        );
+        let tiny = price(c(1e-20), 0.);
+        near(
+            tiny.collateral_basis_discount_wedge.val / 1e-20,
+            -4. * (-0.08_f64).exp(),
+            1e-14,
+        );
+    }
+}
+
+mod target_cashflows {
+    use ql_ad::{Dual2, Real};
+    use ql_fx::{
+        FxAccumulatorSpec, FxTarfCapConvention, FxTarfSpec, WystupFxStructuredProductSpec,
+        WystupPivotTarfCorridorSpec, evaluate_wystup_pivot_tarf_and_corridor_strip as pivot,
+        price_fx_accumulator_mc_ad, try_evaluate_wystup_fx_accumulator_and_dcd,
+        try_price_fx_tarf_mc_ad,
+    };
+
+    fn close(x: f64, want: f64, tol: f64) {
+        assert!((x - want).abs() <= tol, "{x} vs {want} (tol {tol})");
+    }
+
+    fn accumulator() -> FxAccumulatorSpec {
+        FxAccumulatorSpec {
+            base_notional_per_fixing: 1.,
+            spot: 1.125,
+            strike: 1.,
+            knockout_barrier: 1.125,
+            r_dom: 0.,
+            r_for: 0.,
+            vol: 0.,
+            fixing_times: vec![0., 1.],
+            guaranteed_fixings: 0,
+            downside_gearing: 2.,
+            is_accumulator: true,
+            smoothing_eps: 0.,
+        }
+    }
+
+    #[test]
+    fn inclusive_touch_stops_only_unguaranteed_fixings_on_both_sides() {
+        let mut s = accumulator();
+        for (buy, k, cash) in [
+            (true, 1., 0.125),
+            (true, 1.25, -0.25),
+            (false, 1., -0.25),
+            (false, 1.25, 0.125),
+        ] {
+            s.is_accumulator = buy;
+            s.strike = k;
+            for n in 0..=2 {
+                s.guaranteed_fixings = n;
+                let r = price_fx_accumulator_mc_ad(&s, 1, 7);
+                assert_eq!(r.expected_active_fixings, n as f64);
+                close(r.npv, n as f64 * cash, 1e-14);
+                close(r.no_knockout_strip_npv, 2. * cash, 1e-14);
+            }
+        }
+        // The second spot is back below the upper barrier after a touch today.
+        let mut s = accumulator();
+        s.r_dom = -0.2;
+        s.guaranteed_fixings = 1;
+        let r = price_fx_accumulator_mc_ad(&s, 3, 7);
+        close(r.npv, 0.125, 1e-14);
+        assert_eq!(r.expected_active_fixings, 1.);
+    }
+
+    #[test]
+    fn accumulator_respects_path_count_time_and_smoothing_width() {
+        let mut s = accumulator();
+        s.guaranteed_fixings = 1;
+        s.strike = s.spot;
+        s.vol = 0.15;
+        let rng = ql_mc::PhiloxRng::new(7);
+        for t in [1., 1e-14] {
+            s.fixing_times = vec![t];
+            for paths in [1, 3, 7] {
+                let exact = (0..paths)
+                    .map(|p| {
+                        let sign = if p % 2 == 0 { 1. } else { -1. };
+                        let z = sign * rng.normal4((p / 2) as u64, 0)[0];
+                        let w = s.vol * t.sqrt();
+                        let gap = s.spot * (w * (z - w * 0.5)).exp_m1();
+                        gap.max(0.) + 2. * gap.min(0.)
+                    })
+                    .sum::<f64>()
+                    / paths as f64;
+                close(price_fx_accumulator_mc_ad(&s, paths, 7).npv, exact, 5e-16);
+            }
+        }
+        s.vol = 0.;
+        s.guaranteed_fixings = 0;
+        s.knockout_barrier = s.spot + 1e-8;
+        s.smoothing_eps = 1e-9;
+        let gap = s.knockout_barrier - s.spot;
+        let p = 0.5 * (1. + gap / gap.hypot(s.smoothing_eps));
+        let r = price_fx_accumulator_mc_ad(&s, 1, 7);
+        close(r.expected_active_fixings, p, 1e-15);
+        close(r.npv, -0.5 * s.smoothing_eps * p, 1e-24);
+    }
+
+    #[test]
+    fn tarf_path_mean_and_tiny_carry_remain_in_scale() {
+        let mut s = FxTarfSpec {
+            notional: 1e308,
+            spot: 2.,
+            strike: 1.,
+            r_dom: 0.,
+            r_for: 0.,
+            vol: 0.,
+            fixing_times: vec![1.],
+            target_profit: 2.,
+            downside_leverage: 1.,
+            is_exporter_call: true,
+            cap_convention: FxTarfCapConvention::ExactCap,
+            smoothing_eps: 0.,
+        };
+        let r = try_price_fx_tarf_mc_ad(&s, 7, 7).unwrap();
+        close(r.npv / 1e308, 1., 1e-15);
+        s.notional = 1.;
+        s.spot = s.strike;
+        s.r_dom = 1e-19;
+        s.fixing_times = vec![1., 2., 3.];
+        let r = try_price_fx_tarf_mc_ad(&s, 3, 7).unwrap();
+        close(r.npv, 6e-19, 2e-33);
+        let mut a = accumulator();
+        a.r_dom = -1e-19;
+        a.fixing_times = vec![1., 2., 3.];
+        assert_eq!(
+            price_fx_accumulator_mc_ad(&a, 1, 7).expected_active_fixings,
+            3.
+        );
+    }
+
+    #[test]
+    fn fair_strike_reprices_after_a_change_of_quote_units() {
+        let mut s = WystupFxStructuredProductSpec {
+            spot: 1.1,
+            accumulator_strike: 1.05,
+            knockout_barrier: 1.5,
+            downside_gearing: 2.,
+            domestic_rate: 0.04,
+            foreign_rate: 0.02,
+            volatility: 0.18,
+            fixing_times: vec![0.5, 1.],
+            guaranteed_fixings: 1,
+            dcd_conversion_strike: 1.1,
+            dcd_tenor: 1e-18,
+        };
+        let eval = |s: &_| try_evaluate_wystup_fx_accumulator_and_dcd(s).unwrap();
+        let k = eval(&s).fair_zero_cost_accumulator_strike;
+        for scale in [1e-170, 1e170] {
+            s.spot = 1.1 * scale;
+            s.accumulator_strike = k * scale;
+            s.knockout_barrier = 1.5 * scale;
+            s.dcd_conversion_strike = s.spot;
+            let r = eval(&s);
+            close(r.fair_zero_cost_accumulator_strike / scale, k, 1e-12);
+            close(r.total_accumulator_npv / scale, 0., 1e-12);
+            let prem = r.dcd_yield_pickup_bps
+                * 1e-4
+                * s.dcd_tenor
+                * (-s.domestic_rate * s.dcd_tenor).exp();
+            close(prem, r.dcd_embedded_put_premium_pct, 1e-24);
+        }
+    }
+
+    fn contract<T: Real>(spot: T, times: &[f64]) -> WystupPivotTarfCorridorSpec<T> {
+        let c = T::from_f64;
+        WystupPivotTarfCorridorSpec {
+            spot,
+            strike_low: c(1.),
+            strike_pivot: c(1.1),
+            strike_high: c(1.2),
+            downside_gearing: c(1.2),
+            upside_gearing: c(1.1),
+            target_redemption_cap: c(0.09),
+            domestic_rate: c(0.),
+            foreign_rate: c(0.),
+            volatility: c(0.125),
+            fixing_times: times.iter().copied().map(c).collect(),
+        }
+    }
+
+    #[test]
+    fn pivot_pays_both_corridor_branches_and_both_loss_tails() {
+        let mut s = contract(1., &[0., 0.5, 1., 1.5]);
+        s.volatility = 0.;
+        s.strike_pivot = 1.125;
+        s.strike_high = 1.375;
+        s.upside_gearing = 2.;
+        s.downside_gearing = 1.5;
+        s.target_redemption_cap = 0.25;
+        for (spot, cash, n) in [
+            (0.875, -0.1875, 4),
+            (1., 0., 4),
+            (1.0625, 0.125, 2),
+            (1.125f64.next_down(), 0.25 - 2. * f64::EPSILON, 2),
+            (1.125, 0.5, 1),
+            (1.125f64.next_up(), 0.5 - 2. * f64::EPSILON, 1),
+            (1.3125, 0.125, 2),
+            (1.375, 0., 4),
+            (1.5, -0.1875, 4),
+        ] {
+            s.spot = spot;
+            let r = pivot(&s);
+            let client = (4. * cash).min(s.target_redemption_cap);
+            assert_eq!(r.pivot_tarf_client_npv, client);
+            assert_eq!(r.unbarriered_pivot_strip_npv, 4. * cash);
+            assert_eq!(r.target_knockout_giveup_value, 4. * cash - client);
+            assert_eq!(r.single_fixing_expected_pivot_gain, cash.max(0.));
+            assert_eq!(r.single_fixing_expected_tail_loss, (-cash).max(0.));
+            assert_eq!(
+                r.corridor_in_range_probabilities,
+                vec![f64::from(cash > 0.); 4]
+            );
+            assert_eq!(r.fixing_survival_probabilities.len(), 4);
+            for (i, &p) in r.fixing_survival_probabilities.iter().enumerate() {
+                assert_eq!(p, f64::from(i < n));
+            }
+        }
+        // The target can protect the client from subsequent losses.
+        s.spot = 1.0625;
+        s.fixing_times = vec![0., 1.];
+        s.foreign_rate = std::f64::consts::LN_2;
+        s.target_redemption_cap = 0.125;
+        let r = pivot(&s);
+        close(
+            r.target_knockout_giveup_value,
+            1.5 * (s.spot * 0.5 - 1.),
+            1e-14,
+        );
+
+        s.target_redemption_cap = 0.;
+        let r = pivot(&s);
+        assert_eq!(r.expected_active_fixings, 0.);
+        assert_eq!(r.pivot_tarf_client_npv, 0.);
+    }
+
+    #[test]
+    fn repeated_pivot_dates_share_a_single_lognormal_draw() {
+        // Integrate min(4*gain,cap) - 4*loss in spot, with survival at
+        // fixing j+1 equal to the probability of j*gain < cap.
+        let r = pivot(&contract(1.123, &[1.; 4]));
+        close(r.pivot_tarf_client_npv, -0.14826834254013627, 3e-15);
+        close(r.unbarriered_pivot_strip_npv, -0.07008437117804903, 3e-15);
+        close(r.expected_active_fixings, 3.163463010688127, 3e-15);
+        for p in r.corridor_in_range_probabilities {
+            close(p, 0.5300496868707902, 1e-15);
+        }
+    }
+
+    #[test]
+    fn almost_deterministic_pivot_redeems_only_on_the_fourth_gain() {
+        let mut s = contract(1.1056, &[0.25, 0.5, 0.75, 1., 1.25]);
+        s.volatility = 1e-10;
+        s.strike_pivot = 1.55;
+        s.strike_high = 1.66;
+        s.upside_gearing = 1.;
+        s.target_redemption_cap = 0.33;
+        let r = pivot(&s);
+        close(r.pivot_tarf_client_npv, 0.33, 1e-14);
+        close(r.expected_active_fixings, 4., 1e-14);
+        close(r.fixing_survival_probabilities[3], 1., 1e-14);
+
+        s.fixing_times.truncate(3);
+        let r = pivot(&s);
+        close(r.pivot_tarf_client_npv, 3. * 0.1056, 1e-14);
+    }
+
+    #[test]
+    fn pivot_two_fixings_match_conditional_price_and_spot_score_derivatives() {
+        // Integrate the second capped gain and both tails conditionally
+        // on S1. Weight by 1, z/(S*w) and ((z*z-1)/w²-z/w)/S² where
+        // z is the first shock and w its log standard deviation.
+        let x = Dual2::<1>::variable(1.123, 0);
+        let r = pivot(&contract(x, &[0.5, 1.]));
+        let p = r.pivot_tarf_client_npv;
+        close(p.val, -0.012059513658435864, 1e-8);
+        close(p.d1[0], -0.4465832334907416, 2e-7);
+        close(p.d2[0][0], -14.34109513288146, 1e-5);
+        close(
+            r.fixing_survival_probabilities[1].val,
+            0.854308275632702,
+            1e-8,
+        );
+    }
 }

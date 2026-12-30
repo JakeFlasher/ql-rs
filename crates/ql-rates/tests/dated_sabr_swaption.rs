@@ -10,6 +10,43 @@ use std::sync::Arc;
 fn reference() -> Date {
     Date::from_ymd(2024, 2, 28).unwrap()
 }
+#[test]
+fn dated_quotes_keep_pre_shift_differences_and_normal_cash_units() {
+    let shifted = DatedSabrSection {
+        alpha: 1e-16,
+        beta: 1.,
+        rho: -0.35,
+        nu: 0.4,
+        expiry_time: 1.,
+        forward: 0.,
+        model: OptionletModel::ShiftedLognormal { shift: 1e16 },
+    };
+    for (strike, expected) in [(-1., 1.0996086072728993), (1., 0.9655173118924518)] {
+        near(
+            shifted.quote(strike).unwrap().volatility * 1e16,
+            expected,
+            3e-14,
+        );
+    }
+    // Scale F and K by x, alpha by sqrt(x). Normal volatility scales by x.
+    for f in [1e-180_f64, 1., 1e200] {
+        let section = DatedSabrSection {
+            alpha: 0.2 * f.sqrt(),
+            beta: 0.5,
+            forward: f,
+            model: OptionletModel::Normal,
+            ..shifted
+        };
+        for (m, expected) in [
+            (0.8, 0.2083378531532692),
+            (1., 0.20122666666666666),
+            (1.3, 0.20522827446803804),
+        ] {
+            let vol = section.quote(m * f).unwrap().volatility;
+            near(vol / f, expected, 3e-13);
+        }
+    }
+}
 fn expiries() -> Vec<Date> {
     [
         Date::from_ymd(2024, 8, 28).unwrap(),
@@ -321,6 +358,88 @@ fn cutoff_fit_quality_and_rank_are_checked() {
             ),
             Err(SabrCubeError::Unidentified)
         ));
+    });
+}
+
+#[test]
+fn dense_sabr_keeps_sub_ulp_offsets_and_accepts_an_exact_atm_bracket_endpoint() {
+    let shift = 1e16;
+    let seed = SabrCubeGuess {
+        alpha: 1e-16,
+        nu: 0.4,
+        rho: -0.35,
+    };
+    let cfg = SabrCubeFit {
+        beta: 1.,
+        guesses: vec![seed],
+        optimizer_tolerance: 1e-27,
+        max_quote_error: 2e-17,
+        max_iterations: 1,
+        ..Default::default()
+    };
+    let offsets = [-0.75, -0.5, 0., 0.5, 0.75];
+    let vol = |d, k: f64, alpha| {
+        DatedSabrSection {
+            expiry_time: Dc::Act365Fixed.year_fraction(reference(), d, None, None),
+            forward: 0.,
+            alpha,
+            beta: cfg.beta,
+            nu: seed.nu,
+            rho: seed.rho,
+            model: OptionletModel::ShiftedLognormal { shift },
+        }
+        .quote(k)
+        .unwrap()
+        .volatility
+    };
+    // The raw smile uses the seed. Pick a separate ATM mark exactly
+    // at the lower end of the first log-alpha bracket.
+    let anchor = (seed.alpha.ln() - 0.1).exp();
+    let mid = Period::Years(2);
+    let atm = DatedSwaptionVolMatrix::new(
+        reference(),
+        Dc::Act365Fixed,
+        expiries(),
+        vec![tenors()[0], mid, tenors()[1]],
+        expiries()
+            .into_iter()
+            .map(|d| vec![vol(d, 0., anchor); 3])
+            .collect(),
+        SwaptionMatrixRegime::ShiftedLognormal {
+            shifts: vec![vec![shift; 3]; 2],
+        },
+        false,
+    )
+    .unwrap();
+    let spreads = offsets
+        .iter()
+        .map(|&k| {
+            expiries()
+                .into_iter()
+                .map(|d| vec![vol(d, k, seed.alpha) - vol(d, 0., anchor); 2])
+                .collect()
+        })
+        .collect();
+    let quotes =
+        DatedSwaptionSmileCube::new(atm, expiries(), tenors(), offsets.to_vec(), spreads).unwrap();
+    markets(0, |s, l| {
+        for (mode, alpha) in [
+            (
+                SabrDenseFill::MarketSpreads { anchor_atm: false },
+                seed.alpha,
+            ),
+            (SabrDenseFill::FittedSmiles, seed.alpha),
+            (SabrDenseFill::MarketSpreads { anchor_atm: true }, anchor),
+        ] {
+            let dense = DatedSabrSwaptionCube::fit_dense(&quotes, s, l, &cfg, mode).unwrap();
+            for d in expiries() {
+                let node = dense.smile(d, mid, false).unwrap();
+                for k in [-0.6, 0., 0.6] {
+                    let q = node.quote(node.forward + k).unwrap().volatility;
+                    near(q / vol(d, k, alpha), 1., 1e-11);
+                }
+            }
+        }
     });
 }
 

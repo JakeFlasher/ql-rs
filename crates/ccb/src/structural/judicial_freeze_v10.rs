@@ -387,6 +387,9 @@ fn eb10_partition(
     p: &[EbPropertyIntervalV10],
     max: usize,
 ) -> Result<(), CbPricingError> {
+    if p.is_empty() {
+        return Ok(());
+    }
     let mut legacy = eb10_legacy(s);
     for a in p {
         let ids = legacy
@@ -510,21 +513,8 @@ fn eb10_validate(
             "V10 slice/award budget".into(),
         ));
     }
-    for (i, a) in s.orders.iter().enumerate() {
-        for b in &s.orders[..i] {
-            if let (
-                EbOrderStatusV10::Waiting { queue_order: x },
-                EbOrderStatusV10::Waiting { queue_order: y },
-            ) = (&a.initial_status, &b.initial_status)
-                && x == y
-                && a.registered_at == b.registered_at
-                && a.scope
-                    .iter()
-                    .any(|p| b.scope.iter().any(|q| eb10_overlap(p, q)))
-            {
-                return Err(invalid("ambiguous overlapping waiting freeze priority"));
-            }
-        }
+    if equal_waiting_priority(&s.orders) {
+        return Err(invalid("ambiguous overlapping waiting freeze priority"));
     }
     for r in &s.pool.dividend_receivables {
         if r.event_index >= cfg.base.pool.dividends.len() || r.holder_cash_minor_units.len() != n {
@@ -654,40 +644,23 @@ fn eb13_promote(
     at: &InstitutionalInstant,
     rows: &[EbActivationExpiryRowV10],
 ) -> Result<(), CbPricingError> {
-    let mut waiting = s
-        .activations
-        .iter()
-        .filter(|a| matches!(a.status, EbOrderStatusV10::Waiting { .. }))
-        .cloned()
-        .collect::<Vec<_>>();
-    if waiting
-        .iter()
-        .any(|a| !s.orders.iter().any(|o| o.order_id == a.order_id))
-    {
-        return Err(invalid("waiting activation names unknown registration"));
-    }
-    s.activations
-        .retain(|a| !matches!(a.status, EbOrderStatusV10::Waiting { .. }));
-    waiting.sort_by(|a, b| {
-        let key = |a: &EbOrderActivationV10| {
-            let registered_at = s
+    let mut waiting = Vec::new();
+    for a in &s.activations {
+        if let EbOrderStatusV10::Waiting { queue_order } = a.status {
+            let order = s
                 .orders
                 .iter()
                 .find(|o| o.order_id == a.order_id)
-                .map(|order| order.registered_at.clone())
-                .unwrap_or_else(|| at.clone());
-            (
-                match a.status {
-                    EbOrderStatusV10::Waiting { queue_order } => queue_order,
-                    _ => 0,
-                },
-                registered_at,
-                a.property.clone(),
-            )
-        };
-        key(a).cmp(&key(b))
+                .ok_or_else(|| invalid("waiting activation names unknown registration"))?;
+            waiting.push((queue_order, order, a.clone()));
+        }
+    }
+    s.activations
+        .retain(|a| !matches!(a.status, EbOrderStatusV10::Waiting { .. }));
+    waiting.sort_by(|(qa, oa, a), (qb, ob, b)| {
+        (qa, &oa.registered_at, &a.property).cmp(&(qb, &ob.registered_at, &b.property))
     });
-    for a in waiting {
+    for (_, o, a) in waiting {
         let occupied = s
             .activations
             .iter()
@@ -700,11 +673,6 @@ fn eb13_promote(
             .map(|x| x.property.clone())
             .collect::<Vec<_>>();
         let mut free = eb10_subtract(std::slice::from_ref(&a.property), &occupied);
-        let o = s
-            .orders
-            .iter()
-            .find(|o| o.order_id == a.order_id)
-            .ok_or_else(|| invalid("missing waiting order"))?;
         let active = s
             .activations
             .iter()
@@ -738,6 +706,19 @@ fn eb13_promote(
         }
     }
     Ok(())
+}
+fn equal_waiting_priority(orders: &[EbJudicialOrderV10]) -> bool {
+    for (i, a) in orders.iter().enumerate() {
+        if let EbOrderStatusV10::Waiting { queue_order } = a.initial_status
+            && orders[..i].iter().any(|b| {
+                matches!(b.initial_status, EbOrderStatusV10::Waiting { queue_order:q } if q == queue_order)
+                && a.registered_at == b.registered_at
+                && a.scope.iter().any(|p| b.scope.iter().any(|q| eb10_overlap(p,q)))
+            }) {
+            return true;
+        }
+    }
+    false
 }
 fn eb13_validate_issue(
     s: &EbJudicialRegistryCoreV13,
@@ -796,37 +777,26 @@ pub(crate) fn advance_eb_judicial_registry_core_v13(
     events: &[EbJudicialLegalEventV10],
     expire: bool,
 ) -> Result<EbJudicialRegistryCoreV13, CbPricingError> {
-    let mut state = input.clone();
+    advance_registry(input.clone(), at, rows, events, expire, |s, o| {
+        eb13_validate_issue(s, at, physical, claims, o)
+    })
+}
+fn advance_registry(
+    mut state: EbJudicialRegistryCoreV13,
+    at: &InstitutionalInstant,
+    rows: &[EbActivationExpiryRowV10],
+    events: &[EbJudicialLegalEventV10],
+    expire: bool,
+    mut before_issue: impl FnMut(
+        &EbJudicialRegistryCoreV13,
+        &EbJudicialOrderV10,
+    ) -> Result<(), CbPricingError>,
+) -> Result<EbJudicialRegistryCoreV13, CbPricingError> {
     let s = &mut state;
-    let waiting = s
-        .orders
-        .iter()
-        .filter_map(|o| match &o.initial_status {
-            EbOrderStatusV10::Waiting { queue_order } => Some((
-                o.order_id.as_str(),
-                *queue_order,
-                o.registered_at.clone(),
-                o.scope.clone(),
-            )),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    for (i, (_, queue, at_i, scope_i)) in waiting.iter().enumerate() {
-        if waiting
-            .iter()
-            .skip(i + 1)
-            .any(|(_, other_queue, at_j, scope_j)| {
-                queue == other_queue
-                    && at_i == at_j
-                    && scope_i
-                        .iter()
-                        .any(|p| scope_j.iter().any(|q| eb10_overlap(p, q)))
-            })
-        {
-            return Err(invalid(
-                "overlapping waiting orders have unresolved equal priority",
-            ));
-        }
+    if equal_waiting_priority(&s.orders) {
+        return Err(invalid(
+            "overlapping waiting orders have unresolved equal priority",
+        ));
     }
     if expire {
         s.activations
@@ -836,18 +806,16 @@ pub(crate) fn advance_eb_judicial_registry_core_v13(
     for event in events {
         match event {
             EbJudicialLegalEventV10::Issue(o) => {
-                eb13_validate_issue(s, at, physical, claims, o)?;
-                let scope = if matches!(o.initial_status, EbOrderStatusV10::Waiting { .. }) {
-                    o.scope.clone()
+                before_issue(s, o)?;
+                let waiting = matches!(o.initial_status, EbOrderStatusV10::Waiting { .. });
+                let (scope, (legal, release)) = if waiting {
+                    (o.scope.clone(), (None, None))
                 } else {
-                    eb10_take(&o.scope, o.requested_shares)?
+                    (
+                        eb10_take(&o.scope, o.requested_shares)?,
+                        eb10_expiry(&o.expiry, at, rows)?,
+                    )
                 };
-                let (legal, release) =
-                    if matches!(o.initial_status, EbOrderStatusV10::Waiting { .. }) {
-                        (None, None)
-                    } else {
-                        eb10_expiry(&o.expiry, at, rows)?
-                    };
                 for p in scope {
                     if matches!(o.initial_status, EbOrderStatusV10::EffectiveFreeze)
                         && s.activations.iter().any(|a| {
@@ -861,11 +829,7 @@ pub(crate) fn advance_eb_judicial_registry_core_v13(
                         order_id: o.order_id.clone(),
                         property: p,
                         status: o.initial_status.clone(),
-                        activated_at: (!matches!(
-                            o.initial_status,
-                            EbOrderStatusV10::Waiting { .. }
-                        ))
-                        .then(|| at.clone()),
+                        activated_at: (!waiting).then(|| at.clone()),
                         legal_through: legal,
                         registry_release_at: release.clone(),
                     });
@@ -978,21 +942,25 @@ fn eb10_registry(
     events: &[EbJudicialLegalEventV10],
     expire: bool,
 ) -> Result<(), CbPricingError> {
+    // The outer V10 transition owns a trial state and discards it on error.
     let core = EbJudicialRegistryCoreV13 {
-        orders: s.orders.clone(),
-        activations: s.activations.clone(),
+        orders: std::mem::take(&mut s.orders),
+        activations: std::mem::take(&mut s.activations),
         last_processed: None,
     };
-    let physical = s.slices.iter().map(eb10_property).collect::<Vec<_>>();
-    let claims = s.court_claims.keys().cloned().collect();
-    let core = advance_eb_judicial_registry_core_v13(
-        &core,
+    let core = advance_registry(
+        core,
         at,
         &cfg.activation_expiry_table,
-        &physical,
-        &claims,
         events,
         expire,
+        |registry, o| {
+            let physical = s.slices.iter().map(eb10_property).collect::<Vec<_>>();
+            let claims = s.court_claims.keys().cloned().collect();
+            eb13_validate_issue(registry, at, &physical, &claims, o)?;
+            // Preserve validation, then partition, then activation error order.
+            eb10_partition(s, &o.scope, cfg.base.max_slices)
+        },
     )?;
     s.orders = core.orders;
     s.activations = core.activations;
@@ -1308,21 +1276,7 @@ fn eb10_legal(
     eb10_clip_permissions(s, at);
     for event in &node.legal_events {
         match event {
-            EbJudicialLegalEventV10::Issue(o) => {
-                let core = EbJudicialRegistryCoreV13 {
-                    orders: s.orders.clone(),
-                    activations: s.activations.clone(),
-                    last_processed: None,
-                };
-                eb13_validate_issue(
-                    &core,
-                    at,
-                    &s.slices.iter().map(eb10_property).collect::<Vec<_>>(),
-                    &s.court_claims.keys().cloned().collect(),
-                    o,
-                )?;
-                // Preserve the original partition-before-activation error ordering.
-                eb10_partition(s, &o.scope, cfg.base.max_slices)?;
+            EbJudicialLegalEventV10::Issue(_) => {
                 eb10_registry(s, at, cfg, std::slice::from_ref(event), false)?;
                 eb10_validate(s, cfg)?;
             }
@@ -1923,6 +1877,21 @@ fn eb10_package(
     // Rollover replaces debt without a cash leg; record both sides of substitution.
     Ok((old_replaced, new_debt))
 }
+fn eb10_marker(
+    event_id: String,
+    record_at: InstitutionalInstant,
+    payment_at: InstitutionalInstant,
+) -> EbFruitEntitlementV10 {
+    EbFruitEntitlementV10 {
+        event_id,
+        record_at,
+        payment_at,
+        property: vec![],
+        amount_fen: 0,
+        restraining_orders: vec![],
+        proceeds_rule: None,
+    }
+}
 fn eb10_fruits(
     s: &mut EbJudicialFreezeRolloverStateV10,
     cfg: &EbJudicialFreezeRolloverGameConfigV10,
@@ -1938,25 +1907,22 @@ fn eb10_fruits(
     eb10_partition(s, &endpoints, cfg.base.max_slices)?;
     for (i, e) in cfg.base.pool.dividends.iter().enumerate() {
         let id = format!("dividend:{i}");
-        if e.record_date < node.at.date
-            && e.payment_date >= node.at.date
+        if e.record_date == node.at.date
             && !s.fruit_entitlements.iter().any(|f| f.event_id == id)
             && !s
                 .pool
                 .dividend_receivables
                 .iter()
                 .any(|r| r.event_index == i)
-        {
-            return Err(invalid("past fruit record requires a seeded entitlement"));
-        }
-
-        if e.record_date == node.at.date
-            && !s.fruit_entitlements.iter().any(|x| x.event_id == id)
             && !s
                 .court_cash
                 .iter()
                 .any(|x| x.cash_id.starts_with(&format!("{id}:")))
         {
+            let payment_at = InstitutionalInstant {
+                date: e.payment_date,
+                ..node.at.clone()
+            };
             for p in s
                 .slices
                 .iter()
@@ -1985,11 +1951,7 @@ fn eb10_fruits(
                 s.fruit_entitlements.push(EbFruitEntitlementV10 {
                     event_id: id.clone(),
                     record_at: node.at.clone(),
-                    payment_at: InstitutionalInstant {
-                        date: e.payment_date,
-                        phase: node.at.phase,
-                        sequence: node.at.sequence,
-                    },
+                    payment_at: payment_at.clone(),
                     property: vec![p],
                     amount_fen: amount,
                     restraining_orders: restraints,
@@ -2074,15 +2036,8 @@ fn eb10_fruits(
             }
             // A zero-amount record still prevents a later phase from taking a new snapshot.
             if !s.fruit_entitlements.iter().any(|f| f.event_id == id) {
-                s.fruit_entitlements.push(EbFruitEntitlementV10 {
-                    event_id: id.clone(),
-                    record_at: node.at.clone(),
-                    payment_at: node.at.clone(),
-                    property: vec![],
-                    amount_fen: 0,
-                    restraining_orders: vec![],
-                    proceeds_rule: None,
-                });
+                s.fruit_entitlements
+                    .push(eb10_marker(id, node.at.clone(), payment_at));
             }
         }
         let ex_id = format!("ex:{i}");
@@ -2099,15 +2054,8 @@ fn eb10_fruits(
                         s.pool.exchange_prices_minor_units[k];
                 }
             }
-            s.fruit_entitlements.push(EbFruitEntitlementV10 {
-                event_id: ex_id,
-                record_at: node.at.clone(),
-                payment_at: node.at.clone(),
-                property: vec![],
-                amount_fen: 0,
-                restraining_orders: vec![],
-                proceeds_rule: None,
-            });
+            s.fruit_entitlements
+                .push(eb10_marker(ex_id, node.at.clone(), node.at.clone()));
         }
     }
     for (i, fruit) in s.fruit_entitlements.iter_mut().enumerate() {
@@ -2142,9 +2090,24 @@ fn eb10_fruits(
     }
     let receipts = std::mem::take(&mut s.pool.dividend_receivables);
     for r in receipts {
-        if cfg.base.pool.dividends[r.event_index].payment_date <= node.at.date
-            && node.cash_settlement_open
-        {
+        let e = &cfg.base.pool.dividends[r.event_index];
+        let id = format!("dividend:{}", r.event_index);
+        let record = s.fruit_entitlements.iter().find(|f| f.event_id == id);
+        let due = record.map_or_else(
+            || e.payment_date <= node.at.date,
+            |f| f.payment_at <= node.at,
+        );
+        if due && node.cash_settlement_open {
+            // Imported date-only receivables retain their first open payment phase.
+            if record.is_none() {
+                let at = InstitutionalInstant {
+                    date: e.record_date,
+                    phase: 0,
+                    sequence: 0,
+                };
+                s.fruit_entitlements
+                    .push(eb10_marker(id, at, node.at.clone()));
+            }
             for (k, q) in r.holder_cash_minor_units.into_iter().enumerate() {
                 if q == 0 {
                     continue;
@@ -2253,25 +2216,22 @@ pub fn advance_eb_judicial_freeze_rollover_state_v10(
         }
     }
     for (i, e) in config.base.pool.dividends.iter().enumerate() {
-        let record = input
-            .fruit_entitlements
+        let id = format!("dividend:{i}");
+        let ex_id = format!("ex:{i}");
+        let record = input.fruit_entitlements.iter().find(|f| f.event_id == id);
+        let detached = input
+            .pool
+            .dividend_receivables
             .iter()
-            .any(|f| f.event_id == format!("dividend:{i}"))
-            || input
-                .pool
-                .dividend_receivables
-                .iter()
-                .any(|r| r.event_index == i);
-        let ex = input
-            .fruit_entitlements
-            .iter()
-            .any(|f| f.event_id == format!("ex:{i}"));
-        if (e.record_date < node.at.date && !record)
+            .any(|r| r.event_index == i);
+        let ex = input.fruit_entitlements.iter().any(|f| f.event_id == ex_id);
+        if (e.record_date < node.at.date && record.is_none() && !detached)
             || (e.ex_date < node.at.date && !ex)
             || input.last_processed.as_ref().is_some_and(|last| {
-                [e.record_date, e.ex_date, e.payment_date]
-                    .iter()
-                    .any(|d| last.date < *d && *d < node.at.date)
+                detached && record.is_some_and(|f| last < &f.payment_at && f.payment_at < node.at)
+                    || [e.record_date, e.ex_date, e.payment_date]
+                        .iter()
+                        .any(|d| last.date < *d && *d < node.at.date)
             })
         {
             return Err(invalid(

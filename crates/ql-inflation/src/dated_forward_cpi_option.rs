@@ -7,30 +7,21 @@
 //! 3. Forward-starting ($T_{\text{start}}$ and $T_{\text{end}}$ both future) -> forward-ratio Black,
 //!    displaced-Black, or Bachelier law under explicit forward vol or correlated term variances.
 
+use crate::dated_zciis::CpiProjection;
 use crate::{
     CpiInterpolation, CpiMonthQuote, CpiObservation, CpiOptionBase, DatedCpiError, DatedCpiOption,
     DatedCpiOptionError, DatedCpiOptionTerms, DatedCpiOptionValue, MonthlyCpiHistory,
     MonthlyCpiIndex, MonthlyZeroError, cpi_month_offset, cpi_month_start, yoy_vol_base_date,
     yoy_vol_observation_date,
 };
-use ql_ad::{Real, TapeScope};
-use ql_curves::{CashflowDiscount, DatedCashflowError, SwapValuationDates, YieldTermStructure};
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
+use ql_curves::{
+    CashflowDiscount, DatedCashflowError, SwapValuationDates, YieldTermStructure, curve_time,
+};
+use ql_math::LinearInterpolator;
 use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Period, TimeError};
 use ql_vol::{OptionletError, OptionletModel};
 use thiserror::Error;
-
-#[inline]
-fn locate_cell(xs: &[f64], z: f64) -> usize {
-    if xs.len() < 2 || z <= xs[0] {
-        0
-    } else if z >= xs[xs.len() - 1] {
-        xs.len() - 2
-    } else {
-        xs.partition_point(|&v| v <= z)
-            .saturating_sub(1)
-            .min(xs.len() - 2)
-    }
-}
 
 /// Volatility surface base date matching QuantLib `CPIVolatilitySurface::baseDate()`.
 pub fn cpi_vol_base_date(
@@ -102,33 +93,48 @@ impl<T: Real> CpiRatioVolModel<T> {
         })
     }
 
-    pub(crate) fn unit_price_with_std_dev(
+    pub(crate) fn price_ratio(
         self,
-        forward_ratio: T,
-        ratio_strike: T,
-        diff: T,
-        total_std_dev: T,
+        raw: T,
+        strike: T,
+        raw_gap: T,
+        std_dev: T,
+        log_jensen: Option<T>,
         is_cap: bool,
-    ) -> Result<T, OptionletError> {
-        if !total_std_dev.all_lanes_finite() || total_std_dev.val() < 0. {
-            return Err(OptionletError::InvalidInput);
-        }
-        if total_std_dev.val() == 0. && !total_std_dev.has_nonzero_derivative_lanes() {
-            // Still validate displaced domain coordinates before returning intrinsic.
-            let _ = self.to_optionlet_model().unit_price(
-                forward_ratio,
-                ratio_strike,
-                0.,
-                T::zero(),
-                is_cap,
-            )?;
-            let intrinsic = (if is_cap { diff } else { -diff }).max_val(T::zero());
-            return (intrinsic.all_lanes_finite() && intrinsic.val() >= 0.)
-                .then_some(intrinsic)
-                .ok_or(OptionletError::Numerical);
-        }
-        self.to_optionlet_model()
-            .unit_price(forward_ratio, ratio_strike, 1., total_std_dev, is_cap)
+    ) -> Result<(T, T), OptionletError> {
+        let (forward, gap) = if let Some(log) = log_jensen {
+            let shift = match self {
+                Self::ShiftedBlack { shift } => shift,
+                _ => T::zero(),
+            };
+            let displaced = raw + shift;
+            if log.val() < -0.5 {
+                let multiplier = log.exp();
+                (
+                    displaced.mul_add(multiplier, -shift),
+                    displaced.mul_add(multiplier, -(strike + shift)),
+                )
+            } else {
+                // Add only the change in the displaced forward. Even when
+                // exp(log) rounds to one, it can alter the undisplaced ratio.
+                let delta = log.exp_m1();
+                (
+                    displaced.mul_add(delta, raw),
+                    displaced.mul_add(delta, raw_gap),
+                )
+            }
+        } else {
+            (raw, raw_gap)
+        };
+        let time = if std_dev.val() == 0. && !std_dev.has_nonzero_derivative_lanes() {
+            0.
+        } else {
+            1.
+        };
+        let price = self
+            .to_optionlet_model()
+            .unit_price_with_difference(forward, strike, gap, time, std_dev, is_cap)?;
+        Ok((forward, price))
     }
 }
 
@@ -276,8 +282,63 @@ pub(crate) fn observation_is_fixed(
     Ok(first_ok && second_ok)
 }
 
+pub(crate) fn cpi_ratio_regime(
+    start: Option<CpiObservation>,
+    end: CpiObservation,
+    index: &MonthlyCpiIndex,
+    as_of: Date,
+    history: &MonthlyCpiHistory,
+    entitled: bool,
+) -> Result<ForwardCpiLifecycleRegime, DatedCpiError> {
+    let fixed = |obs: CpiObservation| {
+        if entitled {
+            return observation_is_fixed(obs, index, as_of, history);
+        }
+        // For skipped payments, classify publication without requiring old prints.
+        // Only the availability month can be either published or projected.
+        let last = obs.latest_month();
+        let boundary = index.availability_month(as_of)?;
+        Ok(last < boundary
+            || (last == boundary && index.historical_level(last, as_of, history)?.is_some()))
+    };
+    let start_fixed = start.map(fixed).transpose()?.unwrap_or(true);
+    let end_fixed = fixed(end)?;
+    Ok(if !start_fixed {
+        ForwardCpiLifecycleRegime::ForwardStarting
+    } else if end_fixed {
+        ForwardCpiLifecycleRegime::Historical
+    } else {
+        ForwardCpiLifecycleRegime::SpotBase
+    })
+}
+
+pub(crate) fn cpi_term_vols<T: Real>(
+    regime: ForwardCpiLifecycleRegime,
+    start: Option<Date>,
+    end: Date,
+    base: Date,
+    clock: &DayCounter,
+    quote: impl Fn(Date) -> Result<T, OptionletError>,
+) -> Result<(T, f64, T, f64), OptionletError> {
+    let point = |date| -> Result<(T, f64), OptionletError> {
+        let time = curve_time(clock, base, date);
+        if !time.is_finite() {
+            return Err(OptionletError::InvalidInput);
+        }
+        let t = time.max(0.);
+        let vol = if t > 0. { quote(date)? } else { T::zero() };
+        Ok((vol, t))
+    };
+    let (s_start, t_start) = match (regime, start) {
+        (ForwardCpiLifecycleRegime::ForwardStarting, Some(d)) => point(d)?,
+        _ => (T::zero(), 0.),
+    };
+    let (s_end, t_end) = point(end)?;
+    Ok((s_start, t_start, s_end, t_end))
+}
+
 /// Compute forward-ratio total standard deviation, total variance, and optional
-/// lognormal Jensen convexity factor from spot-base term volatilities.
+/// log Jensen multiplier from spot-base term volatilities.
 pub(crate) fn compute_term_forward_std_dev<T: Real>(
     sigma_start: T,
     t_start: f64,
@@ -298,36 +359,46 @@ pub(crate) fn compute_term_forward_std_dev<T: Real>(
     {
         return Err(E::InvalidDates);
     }
-    if t_end == 0. {
-        return Ok((T::zero(), T::zero(), None));
-    }
-    if t_start == 0. {
-        let std_dev = sigma_end * t_end.sqrt();
-        let var = std_dev * std_dev;
-        return Ok((std_dev, var, None));
-    }
     let a = sigma_start * t_start.sqrt();
     let b = sigma_end * t_end.sqrt();
-    let v1 = a * a;
-    let v2 = b * b;
-    match correlation {
+    if !a.all_lanes_finite() || !b.all_lanes_finite() {
+        return Err(E::InvalidValue);
+    }
+    if t_start == 0. {
+        let var = b * b;
+        if !var.all_lanes_finite() {
+            return Err(E::InvalidValue);
+        }
+        return Ok((b, var, None));
+    }
+    // Squaring tiny annual quotes can underflow even though their total
+    // deviation and the corresponding ATM premium are representable.
+    let scale = a.val().max(b.val());
+    let norm = if scale > 0.
+        && (scale < f64::MIN_POSITIVE.sqrt() / f64::EPSILON || scale > f64::MAX.sqrt())
+    {
+        scale
+    } else {
+        1.
+    };
+    let (u, v, delta) = if norm == 1. {
+        (a, b, b - a)
+    } else {
+        (a / norm, b / norm, (b - a) / norm)
+    };
+    let (variance, jensen) = match correlation {
         ForwardCpiCorrelation::IndependentIncrements => {
-            let tol = 64. * f64::EPSILON * (1. + v1.val().max(v2.val()));
-            if v2.val() + tol < v1.val() {
+            if u.val() - v.val() > 32. * f64::EPSILON * u.val().max(v.val()) {
                 return Err(E::NegativeForwardVariance);
             }
-            let diff = v2 - v1;
-            if diff.val() <= 0. {
-                if !diff.has_nonzero_derivative_lanes() {
-                    return Ok((T::zero(), T::zero(), None));
+            let variance = delta * (v + u);
+            if variance.val() <= 0. {
+                if variance.has_nonzero_derivative_lanes() {
+                    return Err(E::NegativeForwardVariance);
                 }
-                return Err(E::NegativeForwardVariance);
+                return Ok((T::zero(), T::zero(), None));
             }
-            let std_dev = diff.sqrt();
-            if !std_dev.all_lanes_finite() {
-                return Err(E::InvalidValue);
-            }
-            Ok((std_dev, diff, None))
+            (variance, None)
         }
         ForwardCpiCorrelation::Correlated {
             rho,
@@ -336,29 +407,28 @@ pub(crate) fn compute_term_forward_std_dev<T: Real>(
             if !rho.all_lanes_finite() || rho.val().abs() > 1. {
                 return Err(E::InvalidTerms);
             }
-            let diff_ab = b - a;
-            // (b - a)^2 + 2(1 - rho)ab == b^2 - 2*rho*a*b + a^2 without cancellation near rho = 1.
-            let var = diff_ab * diff_ab + (T::one() - rho) * a * b * 2.;
-            let std_dev = if var.val() <= 0. {
-                if !var.has_nonzero_derivative_lanes() {
-                    T::zero()
-                } else {
-                    return Err(E::InvalidValue);
-                }
-            } else {
-                var.sqrt()
-            };
-            let jensen = if jensen_convexity && !matches!(model, CpiRatioVolModel::Bachelier) {
-                Some((v1 - rho * a * b).exp())
-            } else {
-                None
-            };
-            if !std_dev.all_lanes_finite() || !var.all_lanes_finite() {
-                return Err(E::InvalidValue);
-            }
-            Ok((std_dev, var, jensen))
+            let variance = delta * delta + (T::one() - rho) * u * v * 2.;
+            let log = (jensen_convexity && !matches!(model, CpiRatioVolModel::Bachelier))
+                .then(|| a * (-rho).mul_add(b, a));
+            (variance, log)
         }
+    };
+    let std_dev = if variance.val() == 0. && !variance.has_nonzero_derivative_lanes() {
+        T::zero()
+    } else if variance.val() > 0. {
+        variance.sqrt() * norm
+    } else {
+        return Err(E::InvalidValue);
+    };
+    let var = if norm == 1. {
+        variance
+    } else {
+        std_dev * std_dev
+    };
+    if !std_dev.all_lanes_finite() || !var.all_lanes_finite() {
+        return Err(E::InvalidValue);
     }
+    Ok((std_dev, var, jensen))
 }
 
 #[derive(Clone, Debug)]
@@ -535,7 +605,7 @@ impl<T: Real> DatedForwardCpiCapFloor<T> {
         })
     }
 
-    fn strike_coordinates(&self) -> Result<(T, T, T), ForwardCpiCapFloorError> {
+    pub(crate) fn strike_coordinates(&self) -> Result<(T, T, T), ForwardCpiCapFloorError> {
         match self.strike {
             CpiRatioStrike::AnnualRate(r) => {
                 let log_k = r.ln_1p() * self.years;
@@ -562,20 +632,14 @@ impl<T: Real> DatedForwardCpiCapFloor<T> {
         as_of: Date,
         history: &MonthlyCpiHistory,
     ) -> Result<ForwardCpiLifecycleRegime, ForwardCpiCapFloorError> {
-        TapeScope::rollback_on_err(|| {
-            let start_fixed = match self.start_obs {
-                None => true,
-                Some(obs) => observation_is_fixed(obs, &self.index, as_of, history)?,
-            };
-            let end_fixed = observation_is_fixed(self.end_obs, &self.index, as_of, history)?;
-            Ok(if start_fixed && end_fixed {
-                ForwardCpiLifecycleRegime::Historical
-            } else if start_fixed {
-                ForwardCpiLifecycleRegime::SpotBase
-            } else {
-                ForwardCpiLifecycleRegime::ForwardStarting
-            })
-        })
+        Ok(cpi_ratio_regime(
+            self.start_obs,
+            self.end_obs,
+            &self.index,
+            as_of,
+            history,
+            true,
+        )?)
     }
 
     /// Convert to an exact spot-base [`DatedCpiOption`] once $T_{\text{start}}$ is known.
@@ -630,6 +694,15 @@ impl<T: Real> DatedForwardCpiCapFloor<T> {
         quote: impl FnMut(Date) -> Result<CpiMonthQuote<T>, DatedCpiOptionError>,
     ) -> Result<DatedCpiOptionValue<T>, ForwardCpiCapFloorError> {
         TapeScope::rollback_on_err(|| {
+            if !dates.valid(as_of, discount.reference_date()) {
+                return Err(DatedCpiOptionError::InvalidTerms.into());
+            }
+            if !dates.entitled(self.payment) {
+                return Ok(DatedCpiOptionValue {
+                    projection: None,
+                    npv: T::zero(),
+                });
+            }
             let spot = self.to_spot_cpi_option(as_of, history)?;
             Ok(spot.price(
                 history,
@@ -661,8 +734,16 @@ impl<T: Real> DatedForwardCpiCapFloor<T> {
             if !dates.valid(as_of, discount.reference_date()) {
                 return Err(E::InvalidDates);
             }
-            let regime = self.regime(as_of, history)?;
-            if !dates.entitled(self.payment) {
+            let entitled = dates.entitled(self.payment);
+            let regime = cpi_ratio_regime(
+                self.start_obs,
+                self.end_obs,
+                &self.index,
+                as_of,
+                history,
+                entitled,
+            )?;
+            if !entitled {
                 return Ok(DatedForwardCpiCapFloorValue {
                     regime,
                     projection: None,
@@ -674,51 +755,34 @@ impl<T: Real> DatedForwardCpiCapFloor<T> {
             let df =
                 CashflowDiscount::new(discount, discount_clock, dates.npv_date)?.at(self.payment)?;
 
-            let start_cpi = match (self.base, self.start_obs) {
-                (CpiForwardBase::ExplicitBase(b), _) => b,
-                (CpiForwardBase::ObservedStart, Some(obs)) => match regime {
-                    ForwardCpiLifecycleRegime::Historical | ForwardCpiLifecycleRegime::SpotBase => {
-                        obs.level(&self.index, as_of, history, |_| Err(E::InvalidTerms))?
-                    }
-                    ForwardCpiLifecycleRegime::ForwardStarting => {
-                        obs.level(&self.index, as_of, history, &mut forecast_cpi)?
-                    }
-                },
+            let mut observe = |obs| {
+                CpiProjection::observe(obs, &self.index, as_of, history, |m| {
+                    forecast_cpi(m).map(CpiProjection::exact)
+                })
+            };
+            let start = match (self.base, self.start_obs) {
+                (CpiForwardBase::ExplicitBase(b), _) => CpiProjection::exact(b),
+                (CpiForwardBase::ObservedStart, Some(obs)) => observe(obs)?,
                 _ => unreachable!(),
             };
-
-            let end_cpi = match regime {
-                ForwardCpiLifecycleRegime::Historical => {
-                    self.end_obs
-                        .level(&self.index, as_of, history, |_| Err(E::InvalidTerms))?
-                }
-                ForwardCpiLifecycleRegime::SpotBase
-                | ForwardCpiLifecycleRegime::ForwardStarting => {
-                    self.end_obs
-                        .level(&self.index, as_of, history, &mut forecast_cpi)?
-                }
+            let end = if self.start_obs == Some(self.end_obs) {
+                start
+            } else {
+                observe(self.end_obs)?
             };
-
-            let raw_ratio = end_cpi / start_cpi;
-            let near_unit = (end_cpi.val() - start_cpi.val()).abs() <= 0.5 * start_cpi.val()
-                && net_strike.val().abs() <= 0.5;
-            let exact_diff = |r: T, jensen_applied: bool| {
-                if near_unit && !jensen_applied {
-                    (end_cpi - start_cpi) / start_cpi - net_strike
-                } else {
-                    r - gross_strike
-                }
-            };
+            let (start_cpi, end_cpi) = (start.level, end.level);
+            let growth = start.growth_to(end);
+            let raw_ratio = growth.gross;
+            let raw_gap = growth.strike_gap(gross_strike, net_strike);
 
             let (forward_ratio, total_var, option_rate) = match regime {
                 ForwardCpiLifecycleRegime::Historical => {
-                    let diff = exact_diff(raw_ratio, false);
-                    let opt = (if self.is_cap { diff } else { -diff }).max_val(T::zero());
+                    let opt = (if self.is_cap { raw_gap } else { -raw_gap }).max_val(T::zero());
                     (raw_ratio, T::zero(), opt)
                 }
                 ForwardCpiLifecycleRegime::SpotBase
                 | ForwardCpiLifecycleRegime::ForwardStarting => {
-                    if self.start_obs.is_some() && self.start_obs == Some(self.end_obs) {
+                    if self.start_obs == Some(self.end_obs) {
                         let diff = -net_strike;
                         let opt = (if self.is_cap { diff } else { -diff }).max_val(T::zero());
                         (T::one(), T::zero(), opt)
@@ -734,15 +798,15 @@ impl<T: Real> DatedForwardCpiCapFloor<T> {
                                 }
                                 let tau = match regime {
                                     ForwardCpiLifecycleRegime::ForwardStarting => self.years,
-                                    ForwardCpiLifecycleRegime::SpotBase => discount_clock
-                                        .year_fraction(as_of, self.maturity_date, None, None)
-                                        .max(0.),
+                                    ForwardCpiLifecycleRegime::SpotBase => {
+                                        curve_time(discount_clock, as_of, self.maturity_date)
+                                    }
                                     ForwardCpiLifecycleRegime::Historical => 0.,
                                 };
                                 if !tau.is_finite() {
                                     return Err(E::InvalidDates);
                                 }
-                                let s = sigma * tau.sqrt();
+                                let s = sigma * tau.max(0.).sqrt();
                                 (s, s * s, None)
                             }
                             ForwardCpiVolSource::ExplicitTotalVariance(v) => {
@@ -764,27 +828,14 @@ impl<T: Real> DatedForwardCpiCapFloor<T> {
                                 correlation,
                                 term_vol,
                             } => {
-                                let t_end = vol_clock
-                                    .year_fraction(vol_base_date, self.vol_end_date, None, None)
-                                    .max(0.);
-                                let t_start = match (regime, self.vol_start_date) {
-                                    (ForwardCpiLifecycleRegime::ForwardStarting, Some(vs)) => {
-                                        vol_clock
-                                            .year_fraction(vol_base_date, vs, None, None)
-                                            .max(0.)
-                                    }
-                                    _ => 0.,
-                                };
-                                let s_start = if t_start > 0. {
-                                    term_vol(self.vol_start_date.unwrap(), query)?
-                                } else {
-                                    T::zero()
-                                };
-                                let s_end = if t_end > 0. {
-                                    term_vol(self.vol_end_date, query)?
-                                } else {
-                                    T::zero()
-                                };
+                                let (s_start, t_start, s_end, t_end) = cpi_term_vols(
+                                    regime,
+                                    self.vol_start_date,
+                                    self.vol_end_date,
+                                    vol_base_date,
+                                    vol_clock,
+                                    |d| term_vol(d, query),
+                                )?;
                                 compute_term_forward_std_dev(
                                     s_start,
                                     t_start,
@@ -795,19 +846,12 @@ impl<T: Real> DatedForwardCpiCapFloor<T> {
                                 )?
                             }
                         };
-                        let (fwd, jensen_applied) = match (jensen, model) {
-                            (Some(jf), CpiRatioVolModel::Black) => (raw_ratio * jf, true),
-                            (Some(jf), CpiRatioVolModel::ShiftedBlack { shift }) => {
-                                ((raw_ratio + shift) * jf - shift, true)
-                            }
-                            _ => (raw_ratio, false),
-                        };
-                        let diff = exact_diff(fwd, jensen_applied);
-                        let opt = model.unit_price_with_std_dev(
-                            fwd,
+                        let (fwd, opt) = model.price_ratio(
+                            raw_ratio,
                             gross_strike,
-                            diff,
+                            raw_gap,
                             std_dev,
+                            jensen,
                             self.is_cap,
                         )?;
                         (fwd, var, opt)
@@ -870,18 +914,27 @@ fn period_years(p: Period) -> Result<f64, ForwardCpiCapFloorError> {
     }
 }
 
-fn eval_bilinear_grid<T: Real>(xs: &[f64], ys: &[f64], grid: &[Vec<T>], x: f64, y: T) -> T {
-    let j = locate_cell(xs, x);
-    let i = locate_cell(ys, y.val());
-    let tx = (x - xs[j]) / (xs[j + 1] - xs[j]);
-    let ty = (y - T::from_f64(ys[i])) / (ys[i + 1] - ys[i]);
-    let z00 = grid[i][j];
-    let z01 = grid[i][j + 1];
-    let z10 = grid[i + 1][j];
-    let z11 = grid[i + 1][j + 1];
-    let r0 = z00 + (z01 - z00) * tx;
-    let r1 = z10 + (z11 - z10) * tx;
-    r0 + (r1 - r0) * ty
+impl InterpolatingCpiCapFloorPriceBasis {
+    fn log_atm<T: Real>(
+        &self,
+        reference: Date,
+        maturity: Date,
+        start: CpiProjection<T>,
+        end: CpiProjection<T>,
+        base_rate: T,
+    ) -> Result<T, ForwardCpiCapFloorError> {
+        let shifted =
+            |d| cpi_vol_observation_date(d, self.observation_lag_months, self.interpolation);
+        let t = curve_time(&self.clock, shifted(reference)?, shifted(maturity)?);
+        if !t.is_finite() {
+            return Err(ForwardCpiCapFloorError::InvalidDates);
+        }
+        Ok(if t > 0. {
+            start.log_growth_to(end) / t
+        } else {
+            base_rate.ln_1p()
+        })
+    }
 }
 
 /// Bilinear `(maturity, strike)` CPI cap/floor term-price surface with ZCIIS parity extension,
@@ -891,7 +944,7 @@ pub struct InterpolatingCpiCapFloorPriceSurface<T: Real = f64> {
     basis: InterpolatingCpiCapFloorPriceBasis,
     reference_date: Date,
     base_rate: T,
-    start_cpi: T,
+    start_cpi: CpiProjection<T>,
     strikes: Vec<f64>,
     cap_strikes: Vec<f64>,
     floor_strikes: Vec<f64>,
@@ -951,7 +1004,7 @@ impl<T: Real> InterpolatingCpiCapFloorPriceSurface<T> {
                     return Err(E::InvalidSurface);
                 }
                 let d_opt = basis.calendar.try_adjust(
-                    reference_date.add_period(maturities[j], false),
+                    reference_date.try_add_period(maturities[j], false)?,
                     basis.convention,
                 )?;
                 let t_opt = basis.clock.year_fraction(reference_date, d_opt, None, None);
@@ -998,11 +1051,13 @@ impl<T: Real> InterpolatingCpiCapFloorPriceSurface<T> {
                 basis.observation_lag_months,
                 basis.interpolation,
             )?;
-            let start_cpi =
-                start_obs.level(&basis.index, reference_date, history, &mut forecast_cpi)?;
+            let mut observe = |obs| {
+                CpiProjection::observe(obs, &basis.index, reference_date, history, |m| {
+                    forecast_cpi(m).map(CpiProjection::exact)
+                })
+            };
+            let start_cpi = observe(start_obs)?;
             let disc = CashflowDiscount::new(discount, &basis.clock, reference_date)?;
-            let back = -i32::try_from(basis.observation_lag_months)
-                .map_err(|_| DatedCpiError::InvalidConvention)?;
 
             let ns = strikes.len();
             let mut cap_grid = vec![vec![T::zero(); m]; ns];
@@ -1016,33 +1071,27 @@ impl<T: Real> InterpolatingCpiCapFloorPriceSurface<T> {
                     basis.observation_lag_months,
                     basis.interpolation,
                 )?;
-                let f1 = end_obs.level(&basis.index, reference_date, history, &mut forecast_cpi)?;
-                let t_inf = match basis.interpolation {
-                    CpiInterpolation::Flat => basis.clock.year_fraction(
-                        cpi_month_offset(reference_date, back)?,
-                        cpi_month_offset(d_opt, back)?,
-                        None,
-                        None,
-                    ),
-                    CpiInterpolation::Linear => basis.clock.year_fraction(
-                        reference_date.add_months(back, false),
-                        d_opt.add_months(back, false),
-                        None,
-                        None,
-                    ),
-                };
-                let atm_quote = if t_inf > 0. {
-                    ((f1 / start_cpi).ln() / t_inf).exp_m1()
-                } else {
-                    base_rate
-                };
                 let len = tenor_lengths[j];
-                let atm = (T::one() + atm_quote).powf(len);
-                let s_pv = atm * df * basis.nominal;
+                let log_f = basis.log_atm(
+                    reference_date,
+                    d_opt,
+                    start_cpi,
+                    observe(end_obs)?,
+                    base_rate,
+                )? * len;
 
                 for (i, &k_quote) in strikes.iter().enumerate() {
-                    let k_gross = (1. + k_quote).powf(len);
-                    let k_pv = df * (k_gross * basis.nominal);
+                    let parity = || {
+                        // Price the swap spread first. Subtracting the gross legs
+                        // after adding a small OTM premium would erase that quote.
+                        let log_k = k_quote.ln_1p() * len;
+                        let gap = if log_f.val() >= log_k {
+                            -log_f.exp() * (T::from_f64(log_k) - log_f).exp_m1()
+                        } else {
+                            (log_f - log_k).exp_m1() * log_k.exp()
+                        };
+                        T::sum_products(&[(ScaledJetCoeff::from_f64(basis.nominal), [df, gap])])
+                    };
                     let ind_f = floor_strikes
                         .iter()
                         .position(|&fk| (fk - k_quote).abs() <= 1e-7);
@@ -1057,12 +1106,12 @@ impl<T: Real> InterpolatingCpiCapFloorPriceSurface<T> {
                         (Some(fi), None) => {
                             let fp = floor_prices[fi][j];
                             floor_grid[i][j] = fp;
-                            cap_grid[i][j] = fp + s_pv - k_pv;
+                            cap_grid[i][j] = fp + parity();
                         }
                         (None, Some(ci)) => {
                             let cp = cap_prices[ci][j];
                             cap_grid[i][j] = cp;
-                            floor_grid[i][j] = cp + k_pv - s_pv;
+                            floor_grid[i][j] = cp - parity();
                         }
                         (None, None) => return Err(E::InvalidSurface),
                     }
@@ -1102,7 +1151,7 @@ impl<T: Real> InterpolatingCpiCapFloorPriceSurface<T> {
         self.basis.observation_lag_months
     }
     pub fn start_cpi(&self) -> T {
-        self.start_cpi
+        self.start_cpi.level
     }
     pub fn strikes(&self) -> &[f64] {
         &self.strikes
@@ -1122,7 +1171,7 @@ impl<T: Real> InterpolatingCpiCapFloorPriceSurface<T> {
 
     pub fn option_date_from_tenor(&self, tenor: Period) -> Result<Date, ForwardCpiCapFloorError> {
         Ok(self.basis.calendar.try_adjust(
-            self.reference_date.add_period(tenor, false),
+            self.reference_date.try_add_period(tenor, false)?,
             self.basis.convention,
         )?)
     }
@@ -1139,33 +1188,23 @@ impl<T: Real> InterpolatingCpiCapFloorPriceSurface<T> {
                 self.basis.observation_lag_months,
                 self.basis.interpolation,
             )?;
-            let f1 = end_obs.level(
+            let end = CpiProjection::observe(
+                end_obs,
                 &self.basis.index,
                 self.reference_date,
                 history,
-                &mut forecast_cpi,
+                |m| forecast_cpi(m).map(CpiProjection::exact),
             )?;
-            let back = -i32::try_from(self.basis.observation_lag_months)
-                .map_err(|_| DatedCpiError::InvalidConvention)?;
-            let t_inf = match self.basis.interpolation {
-                CpiInterpolation::Flat => self.basis.clock.year_fraction(
-                    cpi_month_offset(self.reference_date, back)?,
-                    cpi_month_offset(maturity, back)?,
-                    None,
-                    None,
-                ),
-                CpiInterpolation::Linear => self.basis.clock.year_fraction(
-                    self.reference_date.add_months(back, false),
-                    maturity.add_months(back, false),
-                    None,
-                    None,
-                ),
-            };
-            let r = if t_inf > 0. {
-                ((f1 / self.start_cpi).ln() / t_inf).exp_m1()
-            } else {
-                self.base_rate
-            };
+            let r = self
+                .basis
+                .log_atm(
+                    self.reference_date,
+                    maturity,
+                    self.start_cpi,
+                    end,
+                    self.base_rate,
+                )?
+                .exp_m1();
             r.all_lanes_finite()
                 .then_some(r)
                 .ok_or(ForwardCpiCapFloorError::InvalidValue)
@@ -1177,28 +1216,7 @@ impl<T: Real> InterpolatingCpiCapFloorPriceSurface<T> {
         maturity: Date,
         annual_strike: T,
     ) -> Result<T, ForwardCpiCapFloorError> {
-        TapeScope::rollback_on_err(|| {
-            if !annual_strike.all_lanes_finite() {
-                return Err(ForwardCpiCapFloorError::InvalidTerms);
-            }
-            let t = self
-                .basis
-                .clock
-                .year_fraction(self.reference_date, maturity, None, None);
-            if !t.is_finite() {
-                return Err(ForwardCpiCapFloorError::InvalidDates);
-            }
-            let v = eval_bilinear_grid(
-                &self.maturity_times,
-                &self.strikes,
-                &self.cap_grid,
-                t,
-                annual_strike,
-            );
-            v.all_lanes_finite()
-                .then_some(v)
-                .ok_or(ForwardCpiCapFloorError::InvalidValue)
-        })
+        self.premium(maturity, annual_strike, &self.cap_grid)
     }
 
     pub fn floor_price(
@@ -1206,24 +1224,26 @@ impl<T: Real> InterpolatingCpiCapFloorPriceSurface<T> {
         maturity: Date,
         annual_strike: T,
     ) -> Result<T, ForwardCpiCapFloorError> {
+        self.premium(maturity, annual_strike, &self.floor_grid)
+    }
+
+    fn premium(
+        &self,
+        maturity: Date,
+        annual_strike: T,
+        grid: &[Vec<T>],
+    ) -> Result<T, ForwardCpiCapFloorError> {
         TapeScope::rollback_on_err(|| {
-            if !annual_strike.all_lanes_finite() {
+            if !annual_strike.all_lanes_finite() || annual_strike.val() <= -1. {
                 return Err(ForwardCpiCapFloorError::InvalidTerms);
             }
-            let t = self
-                .basis
-                .clock
-                .year_fraction(self.reference_date, maturity, None, None);
+            let t = curve_time(&self.basis.clock, self.reference_date, maturity);
             if !t.is_finite() {
                 return Err(ForwardCpiCapFloorError::InvalidDates);
             }
-            let v = eval_bilinear_grid(
-                &self.maturity_times,
-                &self.strikes,
-                &self.floor_grid,
-                t,
-                annual_strike,
-            );
+            let v = LinearInterpolator::eval_with(&self.strikes, annual_strike, |i| {
+                LinearInterpolator::eval_with(&self.maturity_times, T::from_f64(t), |j| grid[i][j])
+            });
             v.all_lanes_finite()
                 .then_some(v)
                 .ok_or(ForwardCpiCapFloorError::InvalidValue)
@@ -1342,31 +1362,28 @@ impl<'a, T: Real> InterpolatingCpiCapFloorEngine<'a, T> {
                 .lag_months()
                 .checked_sub(self.surface.observation_lag_months())
                 .ok_or(E::LagShorterThanSurface)?;
-            let eff_mat = trade.payment().add_months(
-                -i32::try_from(lag_diff).map_err(|_| E::InvalidTerms)?,
+            let eff_mat = trade.payment().try_add_period(
+                Period::Months(-i32::try_from(lag_diff).map_err(|_| E::InvalidTerms)?),
                 false,
-            );
+            )?;
 
             let trade_base = match (trade.base(), trade.start_observation()) {
-                (CpiForwardBase::ExplicitBase(b), _) => b,
+                (CpiForwardBase::ExplicitBase(b), _) => CpiProjection::exact(b),
                 (CpiForwardBase::ObservedStart, Some(obs)) => {
-                    obs.level(trade.index(), as_of, history, |_| {
+                    CpiProjection::observe(obs, trade.index(), as_of, history, |_| {
                         Err(E::SpotLawRequiresKnownBase)
                     })?
                 }
                 _ => unreachable!(),
             };
-            let surf_base = self.surface.start_cpi();
-            let base_diff = trade_base - surf_base;
+            let surf_base = self.surface.start_cpi;
+            let log_rebase = surf_base.log_growth_to(trade_base);
             let same_base = trade.start() == self.surface.reference_date()
-                && base_diff.val().abs() <= 32. * f64::EPSILON * surf_base.val()
-                && !base_diff.has_nonzero_derivative_lanes();
+                && log_rebase.val() == 0.
+                && !log_rebase.has_nonzero_derivative_lanes();
 
-            let (strike, scale) = if same_base {
-                (
-                    trade.equivalent_annual_strike()?,
-                    trade.notional() / self.surface.nominal(),
-                )
+            let strike = if same_base {
+                trade.equivalent_annual_strike()?
             } else {
                 let surf_years = self.surface.basis().clock.year_fraction(
                     self.surface.reference_date(),
@@ -1377,10 +1394,11 @@ impl<'a, T: Real> InterpolatingCpiCapFloorEngine<'a, T> {
                 if !surf_years.is_finite() || surf_years <= 0. {
                     return Err(E::InvalidDates);
                 }
-                let k_ratio = trade.gross_strike()? * (trade_base / surf_base);
-                let k_eff = (k_ratio.ln() / surf_years).exp_m1();
-                let sc = (trade.notional() / self.surface.nominal()) * (surf_base / trade_base);
-                (k_eff, sc)
+                let log_strike = match trade.strike() {
+                    CpiRatioStrike::AnnualRate(k) => k.ln_1p() * trade.years(),
+                    CpiRatioStrike::DirectRatio(gross) => gross.ln(),
+                };
+                ((log_strike + log_rebase) / surf_years).exp_m1()
             };
 
             let first = cpi_month_start(eff_mat)?;
@@ -1396,7 +1414,14 @@ impl<'a, T: Real> InterpolatingCpiCapFloorEngine<'a, T> {
             };
             let report_df =
                 CashflowDiscount::new(discount, discount_clock, as_of)?.at(dates.npv_date)?;
-            let npv = (raw_pv * scale) / report_df;
+            let npv = crate::seasoned_cpi_premium::transfer_premium(
+                raw_pv,
+                self.surface.nominal(),
+                trade.notional(),
+                surf_base.level,
+                trade_base.level,
+                report_df,
+            );
             npv.all_lanes_finite().then_some(npv).ok_or(E::InvalidValue)
         })
     }

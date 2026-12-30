@@ -415,6 +415,146 @@ fn assert_symmetric_bitwise_parity<const Q: usize>(
     }
 }
 
+fn single_ima_decision() -> FrtbCtpImaBnbSpec<2> {
+    let mut s = base_fixture::<2>();
+    s.axes.routes.truncate(1);
+    s.axes.desk_ima_masks = vec![3];
+    s.axes.nmrf_subscription_masks.truncate(1);
+    s.axes.quote_hedges.truncate(1);
+    s.axes.ctp_hedge_lots.truncate(1);
+    s.axes.client_account_routes.truncate(1);
+    s.axes.default_fund_routes.truncate(1);
+    s
+}
+
+#[test]
+fn mar32_backtest_count_is_validated_before_preparing_ima_masks() {
+    let mut spec = single_ima_decision();
+    spec.bank_wide_var_99_exceptions = 250;
+    prepare_frtb_ctp_ima_bnb(&spec).unwrap();
+    spec.bank_wide_var_99_exceptions = 251;
+    assert!(matches!(
+        prepare_frtb_ctp_ima_bnb(&spec),
+        Err(FrtbCtpImaBnbError::ImaError(
+            BaselFrtbImaError::InvalidParameter(_)
+        ))
+    ));
+}
+
+#[test]
+fn capital_cap_is_inclusive_at_the_exact_leaf_charge() {
+    let mut s = single_ima_decision();
+    let p = prepare_frtb_ctp_ima_bnb(&s).unwrap();
+    let w = evaluate_frtb_ctp_ima_decision(&p, 0).unwrap().unwrap();
+    let charge = w.total_regulatory_capital.val;
+    for (cap, feasible) in [(charge, true), (charge.next_down(), false)] {
+        s.capital_cap = Some(cap);
+        let p = prepare_frtb_ctp_ima_bnb(&s).unwrap();
+        let leaf = evaluate_frtb_ctp_ima_decision(&p, 0).unwrap();
+        let ex = solve_frtb_ctp_ima_exhaustive(&p).unwrap();
+        let bnb = solve_frtb_ctp_ima_bnb(&p).unwrap();
+        assert_eq!(leaf.is_some(), feasible);
+        assert_symmetric_bitwise_parity(&ex, &bnb);
+        assert_eq!(bnb.winner.is_some(), feasible);
+        p.validate_report_cap(&bnb).unwrap();
+        if let Some(w) = &bnb.winner {
+            assert_eq!(w.cap_status, QccpClearingFrtbCapStatus::NotApplicable);
+            assert_eq!(bnb.cap_status, QccpClearingFrtbCapStatus::NotCapped);
+            let mut bad = bnb.clone();
+            bad.cap_status = w.cap_status;
+            assert!(p.validate_report_cap(&bad).is_err());
+            let mut bad = bnb.clone();
+            bad.winner.as_mut().unwrap().total_regulatory_capital.val = cap.next_up();
+            assert!(p.validate_report_cap(&bad).is_err());
+        }
+    }
+}
+
+#[test]
+fn finite_discrete_hedges_use_their_prepared_charges() {
+    let mut s = single_ima_decision();
+    s.ctp_hedge_unit_costs[0] = 1e-307;
+    s.ctp_hedges[0].unit_drc_positions.clear();
+    let delta = &mut s.ctp_hedges[0].unit_sbm_deltas[0];
+    delta.delta_per_lot.fill(-1e-307);
+    delta.vega_per_lot.clear();
+    delta.curvature_up_pnl_per_lot.clear();
+    delta.curvature_down_pnl_per_lot.clear();
+    s.axes.ctp_hedge_lots = vec![vec![1e308, 0.], vec![1.2e308, 0.]];
+    let p = prepare_frtb_ctp_ima_bnb(&s).unwrap();
+    let ex = solve_frtb_ctp_ima_exhaustive(&p).unwrap();
+    let bnb = solve_frtb_ctp_ima_bnb(&p).unwrap();
+    assert_symmetric_bitwise_parity(&ex, &bnb);
+    assert_eq!(bnb.winner.unwrap().decision.rank, 0);
+}
+
+#[test]
+fn large_ima_charges_allow_roundoff_and_compare_all_attributions() {
+    let mut s = single_ima_decision();
+    let scale = 1e7;
+    for loss in s
+        .risk_class_blocks
+        .iter_mut()
+        .flatten()
+        .flatten()
+        .flatten()
+        .flatten()
+    {
+        *loss *= scale;
+    }
+    for desk in &mut s.desks {
+        desk.standalone_sa_capital *= scale;
+        desk.drc_ima_contribution *= scale;
+    }
+    for option in &mut s.nmrf_options {
+        let (TradeNmrfContribution::NonIdiosyncratic(v)
+        | TradeNmrfContribution::IdiosyncraticCsr(v)
+        | TradeNmrfContribution::IdiosyncraticEquity(v)) = &mut option.contribution;
+        for value in v {
+            *value *= scale;
+        }
+    }
+    let p = prepare_frtb_ctp_ima_bnb(&s).unwrap();
+    let ex = solve_frtb_ctp_ima_exhaustive(&p).unwrap();
+    let mut bnb = solve_frtb_ctp_ima_bnb(&p).unwrap();
+    assert_symmetric_bitwise_parity(&ex, &bnb);
+    let dag = &mut bnb.winner.as_mut().unwrap().ima_dag_attribution;
+    assert!(dag.euler_conservation_residual <= 4.0 * f64::EPSILON * dag.acr_total);
+    dag.scenario_date_adjoints[0][0][0][0] += 1.;
+    assert!(
+        !compare_frtb_ctp_ima_reports(&ex, &bnb)
+            .unwrap()
+            .financial_bits_equal
+    );
+    bnb.winner
+        .as_mut()
+        .unwrap()
+        .ima_dag_attribution
+        .euler_conservation_residual = -1.;
+    assert!(compare_frtb_ctp_ima_reports(&ex, &bnb).is_err());
+}
+
+#[test]
+fn rolling_average_at_large_finite_charge_keeps_enclosure_and_euler_sum() {
+    let mut spec = single_ima_decision();
+    let amount = 4e306;
+    spec.prior_59_days_imcc_ses = Some(vec![(amount, amount); 59]);
+    spec.bank_wide_var_99_exceptions = 7;
+    let p = prepare_frtb_ctp_ima_bnb(&spec).unwrap();
+    let ex = solve_frtb_ctp_ima_exhaustive(&p).unwrap();
+    let bnb = solve_frtb_ctp_ima_bnb(&p).unwrap();
+    assert_symmetric_bitwise_parity(&ex, &bnb);
+    let winner = bnb.winner.unwrap();
+    let expected = (59. / 60.) * (1.83 + 1.);
+    assert!((winner.ima_acr_capital.val / amount - expected).abs() < 2e-14);
+    assert!(
+        winner
+            .ima_acr_enclosure
+            .contains(winner.ima_acr_capital.val)
+    );
+    assert!(winner.ima_dag_attribution.euler_conservation_residual / amount < 2e-14);
+}
+
 #[test]
 fn unconstrained_cap_binding_cap_infeasible_and_tie_breaking_parity() {
     // 1. Unconstrained fixture (also verifies Red & BacktestDisqualified mask deduplication:
@@ -567,22 +707,8 @@ fn unconstrained_cap_binding_cap_infeasible_and_tie_breaking_parity() {
 
 #[test]
 fn mar33_43_amber_plat_cliff_selects_sa_for_amber_desk_and_keeps_green_on_ima() {
-    // Construct a 3-desk book:
-    // - Desk 0 (`Green`): large standalone SA = 90.0, low IMCC (~18.0) -> strong IMA savings!
-    // - Desk 1 (`Amber`): standalone SA = 28.0, positive correlation with Desk 0 so pooling
-    //   Desk 1 into IMA gives small incremental C_A savings relative to the discontinuous
-    //   MAR33.43 Amber PLAT surcharge `H = 0.5 * (28 / 118) * (118 - C_A)` PLUS DRC_IMA = 8.0!
-    //   Wait — even with `drc_ima_contribution = 0.0`, let's verify the pure MAR33.43 H cliff:
-    //   Suppose Desk 0 (`Green`) has `SA_G = 140.0`, `C_A({0}) = 25.0`.
-    //   Desk 1 (`Amber`) has `SA_A = 30.0`, `drc_ima = 0.0`, and adds `20.0` to `C_A` so
-    //   `C_A({0, 1}) = 45.0`:
-    //   - Electing `Green=IMA, Amber=SA` (`0b01`):
-    //     `C_A = 25.0`, `H = 0.0` (`x_amber = 0`), `SA_fallback = 30.0` -> `ACR = 55.0`!
-    //   - Electing `Green=IMA, Amber=IMA` (`0b11`):
-    //     `C_A = 45.0`, `SA_elig = 170.0`, `x_amber = 30 / 170`,
-    //     `H = 0.5 * (30 / 170) * (170 - 45) = 15 * 125 / 170 = 11.0294`,
-    //     so `ACR = 45.0 + 11.0294 = 56.0294 > 55.0` (even though `C_A` rose by only `20 < 30` = `SA_A`,
-    //     the Amber surcharge `H` taxes the `Green` desk's `140 - 25 = 115` diversification surplus!!)!
+    // The aligned Amber desk increases C_A by less than its standalone charge.
+    // Including its share of the Green desk savings in H reverses that ranking.
     let mut spec = base_fixture::<2>();
     spec.num_trades = 3;
     let s_count = 40;
@@ -682,7 +808,7 @@ fn mar33_43_amber_plat_cliff_selects_sa_for_amber_desk_and_keeps_green_on_ima() 
 }
 
 #[test]
-fn mar31_12_nmrf_vendor_feed_subscription_flips_between_low_and_high_data_fees() {
+fn mar31_13_nmrf_vendor_feed_subscription_flips_between_low_and_high_data_fees() {
     // Two systematic `NonIdiosyncratic` NMRF buckets (`rho_SES = 0.6` -> punitive cross-bucket charge):
     let mut low_fee_spec = base_fixture::<2>();
     low_fee_spec.nmrf_options = vec![
@@ -785,7 +911,14 @@ fn dual2_4_winner_gradients_and_hessians_match_central_fd_and_euler_conservation
     assert!(w.ctp_drc_capital.val > 0.0);
     assert!(w.ctp_sbm_capital.val > 0.0);
     assert!(w.ima_acr_capital.val > 0.0);
-    assert!(w.amber_plat_surcharge_h.val > 0.0);
+    // Both eligible desks share the same quote scale as their DRC (4+3).
+    let eligible_sa = w.drc_ima_capital.val * (210.0 / 7.0);
+    let ima = w.ima_c_a.val + w.drc_ima_capital.val;
+    let h = 0.5 * (90.0 / 210.0) * (eligible_sa - ima);
+    assert!(h > 0.0);
+    assert!((w.amber_plat_surcharge_h.val - h).abs() < 1e-11);
+    assert!((w.ima_acr_capital.val - (ima + h + w.sa_fallback_capital.val)).abs() < 1e-11);
+    assert!((w.ima_dag_attribution.acr_total - w.ima_acr_capital.val).abs() < 1e-10);
     assert!(w.nmrf_ses_capital.val > 0.0);
     assert!(w.qccp_capital.as_ref().unwrap().val > 0.0);
 
@@ -951,6 +1084,12 @@ fn validation_guards_cover_all_frtb_ctp_ima_bnb_error_variants() {
         prepare_frtb_ctp_ima_bnb(&overlap_trade).unwrap_err(),
         FrtbCtpImaBnbError::InvalidInput(_)
     ));
+    let mut missing_trade = base.clone();
+    missing_trade.desks[0].trade_indices.pop();
+    assert!(matches!(
+        prepare_frtb_ctp_ima_bnb(&missing_trade),
+        Err(FrtbCtpImaBnbError::InvalidInput(_))
+    ));
 
     let mut oob_desk_mask = base.clone();
     oob_desk_mask.axes.desk_ima_masks.push(1 << 6);
@@ -1000,6 +1139,13 @@ fn validation_guards_cover_all_frtb_ctp_ima_bnb_error_variants() {
     assert!(matches!(
         prepare_frtb_ctp_ima_bnb(&nan_nmrf_cost).unwrap_err(),
         FrtbCtpImaBnbError::NonFinite(_)
+    ));
+    let mut overflowing_nmrf = base.clone();
+    overflowing_nmrf.nmrf_options[0].contribution =
+        TradeNmrfContribution::NonIdiosyncratic(vec![f64::MAX; 6]);
+    assert!(matches!(
+        prepare_frtb_ctp_ima_bnb(&overflowing_nmrf),
+        Err(FrtbCtpImaBnbError::NonFinite(_))
     ));
 
     // 3. CtpError cases (and std::error::Error::source()).
@@ -1107,4 +1253,194 @@ fn validation_guards_cover_all_frtb_ctp_ima_bnb_error_variants() {
         compare_frtb_ctp_ima_reports(&r1, &r2).unwrap_err(),
         FrtbCtpImaBnbError::InvalidInput(_)
     ));
+}
+
+#[test]
+fn ctp_certificate_reconciles_routing_capital_and_execution_cost() {
+    let grid = prepare_frtb_ctp_ima_bnb(&single_ima_decision()).unwrap();
+    let report = solve_frtb_ctp_ima_bnb(&grid).unwrap();
+    compare_frtb_ctp_ima_reports(&report, &report).unwrap();
+    for case in 0..5 {
+        let mut bad = report.clone();
+        let winner = bad.winner.as_mut().unwrap();
+        match case {
+            0 => winner.decision.rank = bad.full_cardinality,
+            1 => winner.total_regulatory_capital.val += 1.,
+            2 => winner.execution_and_vendor_cost.val += 1.,
+            3 => winner.decision.quote_hedge_coordinates.clear(),
+            _ => bad.incumbent_enclosure = None,
+        }
+        assert!(
+            compare_frtb_ctp_ima_reports(&bad, &bad).is_err(),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn large_normalized_quote_retains_finite_ima_scale_and_hedge_penalty() {
+    let mut s = single_ima_decision();
+    s.axes.desk_ima_masks = vec![0];
+    s.axes.quote_hedges = vec![vec![0., 0.]];
+    for q in &mut s.context.quotes {
+        q.raw_value = 0.;
+        q.unit = 1.;
+    }
+    s.context.quotes[0].raw_value = 1e155;
+    s.ctp_drc.positions.clear();
+    s.ctp_sbm.buckets.clear();
+    s.ctp_sbm.custom_inter_bucket_corr = None;
+    s.ctp_hedges.clear();
+    s.ctp_hedge_unit_costs.clear();
+    s.axes.ctp_hedge_lots = vec![vec![]];
+    for d in &mut s.desks {
+        d.standalone_sa_capital = 0.25;
+    }
+    let p = prepare_frtb_ctp_ima_bnb(&s).unwrap();
+    let ex = solve_frtb_ctp_ima_exhaustive(&p).unwrap();
+    let opt = solve_frtb_ctp_ima_bnb(&p).unwrap();
+    assert_symmetric_bitwise_parity(&ex, &opt);
+    let w = opt.winner.unwrap();
+    // One dollar of fallback capital receives the direct diagonal and
+    // squared linear IMA shocks on the first of two quote coordinates.
+    let rate = 0.9 * 1.4 + 0.11 * 0.56 * 0.56;
+    assert!((w.ima_acr_capital.val / 1e304 - rate).abs() < 2e-15);
+    assert!((w.objective.val / 1e304 - 1. - rate).abs() < 2e-15);
+    assert!((w.objective.d2[0][0] / 2e-6 - 1. - rate).abs() < 2e-15);
+}
+
+#[test]
+fn desk_splits_and_quote_loading_preserve_an_offsetting_scenario_book() {
+    for shock in [0., 0.015] {
+        let solve = |large: f64| {
+            let mut s = single_ima_decision();
+            s.axes.quote_hedges[0][0] += shock;
+            for mat in s.risk_class_blocks.iter_mut().flatten().flatten() {
+                for row in mat {
+                    row.copy_from_slice(&[large, 25., -large, 0., 0., 0.]);
+                }
+            }
+            let p = prepare_frtb_ctp_ima_bnb(&s).unwrap();
+            let a = solve_frtb_ctp_ima_exhaustive(&p).unwrap();
+            let b = solve_frtb_ctp_ima_bnb(&p).unwrap();
+            assert_symmetric_bitwise_parity(&a, &b);
+            b.winner.unwrap()
+        };
+        let direct = solve(0.);
+        let hedged = solve(1e17);
+        assert_eq!(
+            hedged.ima_acr_capital.into_parts(),
+            direct.ima_acr_capital.into_parts()
+        );
+        assert!((hedged.ima_acr_capital.val - hedged.ima_dag_attribution.acr_total).abs() < 2e-11);
+        assert!(hedged.has_valid_euler_residual());
+        let mut bad = hedged;
+        bad.ima_dag_attribution.trade_acr_attributions[1] += 1e6;
+        assert!(!bad.has_valid_euler_residual());
+    }
+}
+
+#[test]
+fn signed_nmrf_is_validated_on_each_actual_elected_mask() {
+    let make = |values: Vec<f64>| {
+        let mut s = single_ima_decision();
+        s.nmrf_options[0].contribution = TradeNmrfContribution::NonIdiosyncratic(values);
+        prepare_frtb_ctp_ima_bnb(&s)
+    };
+    for row in [
+        vec![1e26, 1., -1e26, -2., 0., 0.],
+        vec![-1e-15, 0., 0., 0., 0., 0.],
+    ] {
+        assert!(matches!(
+            make(row),
+            Err(FrtbCtpImaBnbError::ImaError(
+                BaselFrtbImaError::InvalidParameter(_)
+            ))
+        ));
+    }
+    let p = make(vec![1e26, 1., -1e26, 0., 0., 0.]).unwrap();
+    let ex = solve_frtb_ctp_ima_exhaustive(&p).unwrap();
+    let opt = solve_frtb_ctp_ima_bnb(&p).unwrap();
+    assert_symmetric_bitwise_parity(&ex, &opt);
+    let winner = opt.winner.unwrap();
+    // The remaining non-idiosyncratic dollar adds to nine standalone CSR.
+    assert_eq!(winner.nmrf_ses_capital.val, 10.);
+    assert_eq!(winner.ima_dag_attribution.ses_current, 10.);
+    assert!(winner.has_valid_euler_residual());
+}
+
+#[test]
+fn signed_nmrf_migration_preserves_base_scenarios_and_derivatives() {
+    let solve = |large: f64, net: f64| {
+        let mut s = single_ima_decision();
+        s.axes.nmrf_subscription_masks = vec![1];
+        s.axes.quote_hedges[0][0] += 0.015;
+        s.nmrf_options[0].contribution =
+            TradeNmrfContribution::NonIdiosyncratic(vec![large, net, -large, 0., 0., 0.]);
+        let p = prepare_frtb_ctp_ima_bnb(&s).unwrap();
+        let ex = solve_frtb_ctp_ima_exhaustive(&p).unwrap();
+        let opt = solve_frtb_ctp_ima_bnb(&p).unwrap();
+        assert_symmetric_bitwise_parity(&ex, &opt);
+        let w = opt.winner.unwrap();
+        assert!(w.has_valid_euler_residual());
+        assert_eq!(
+            w.ima_dag_attribution.trade_acr_attributions.len(),
+            s.num_trades
+        );
+        w
+    };
+    for net in [0., 1.] {
+        let direct = solve(0., net);
+        let hedged = solve(1e26, net);
+        assert_eq!(
+            direct.ima_acr_capital.into_parts(),
+            hedged.ima_acr_capital.into_parts()
+        );
+        assert!((hedged.ima_dag_attribution.acr_total - direct.ima_acr_capital.val).abs() < 2e-11);
+        let euler = hedged.ima_dag_attribution.trade_acr_attributions;
+        assert_eq!(euler[0], -euler[2]);
+        let bump = 1e-4;
+        let up = solve(0., net + bump);
+        let slope = (up.ima_acr_capital.val - direct.ima_acr_capital.val) / bump;
+        assert!(slope.abs() > 1e-6);
+        assert!((euler[0] / 1e26 - slope).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn an_overflowing_trial_enclosure_defers_to_checked_ima_prices() {
+    let make = |row: [f64; 6]| {
+        let mut s = single_ima_decision();
+        s.axes.quote_hedges.push(vec![0., 0.]);
+        for (i, rc) in s.risk_class_blocks.iter_mut().enumerate() {
+            for mat in rc.iter_mut().flatten() {
+                for x in mat {
+                    x.fill(0.);
+                    if i == 0 {
+                        x.copy_from_slice(&row);
+                    }
+                }
+            }
+        }
+        prepare_frtb_ctp_ima_bnb(&s).unwrap()
+    };
+    let zero = solve_frtb_ctp_ima_bnb(&make([0.; 6]))
+        .unwrap()
+        .winner
+        .unwrap();
+    let p = make([1e308, 1e308, -1e308, -1e308, 0., 0.]);
+    let ex = solve_frtb_ctp_ima_exhaustive(&p).unwrap();
+    let bnb = solve_frtb_ctp_ima_bnb(&p).unwrap();
+    assert_symmetric_bitwise_parity(&ex, &bnb);
+    assert_eq!(
+        bnb.winner.unwrap().objective.into_parts(),
+        zero.objective.into_parts()
+    );
+    let p = make([1e308, 0., 0., 0., 0., 0.]);
+    let ex = solve_frtb_ctp_ima_exhaustive(&p).unwrap_err();
+    assert!(matches!(
+        ex,
+        FrtbCtpImaBnbError::ImaError(BaselFrtbImaError::NonFiniteInput(_))
+    ));
+    assert_eq!(solve_frtb_ctp_ima_bnb(&p).unwrap_err(), ex);
 }

@@ -11,10 +11,11 @@
 use ql_ad::Real;
 use ql_curves::{
     CashflowDiscount, DatedCashflowError, RateIndex, SwapValuationDates, YieldTermStructure,
+    curve_time, ex_coupon_accrual_fraction,
 };
 use ql_instruments::{DatedPrincipal, IborCoupon, IborCouponConvention, IborCouponError};
-use ql_math::brent_solve_ad;
-use ql_math::ou_moments::decay_ratio;
+use ql_math::brent_solve_ad_analytic;
+use ql_math::ou_moments::{decay_moment2, decay_ratio};
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, DayCounter, Period, Schedule,
     ScheduleBuilder, TimeError,
@@ -299,7 +300,7 @@ impl CmsSwapIndex {
             .map_err(|_| DatedCmsBondError::InvalidTerms("settlement_days overflow"))?;
         let adjusted_fix = self
             .fixing_calendar
-            .adjust(fixing_date, BusinessDayConvention::Following);
+            .try_adjust(fixing_date, BusinessDayConvention::Following)?;
         Ok(self.fixing_calendar.try_advance(
             adjusted_fix,
             Period::Days(lag),
@@ -313,7 +314,12 @@ impl CmsSwapIndex {
         fixing_date: Date,
     ) -> Result<ResolvedUnderlyingSwap, DatedCmsBondError> {
         let start = self.value_date(fixing_date)?;
-        let end = advance_period_unadjusted(start, self.swap_tenor)?;
+        let end = self.fixing_calendar.try_advance(
+            start,
+            self.swap_tenor,
+            BusinessDayConvention::Unadjusted,
+            false,
+        )?;
         let fixed_sched = ScheduleBuilder::new(
             start,
             end,
@@ -376,8 +382,7 @@ impl CmsSwapIndex {
             None
         };
 
-        let fixed_freq = 12 / period_to_months(self.fixed_leg_tenor).unwrap_or(12).max(1);
-        let swap_years = period_to_months(self.swap_tenor).unwrap_or(12) as f64 / 12.0;
+        let fixed_months = period_to_months(self.fixed_leg_tenor).expect("validated CMS tenor");
 
         Ok(ResolvedUnderlyingSwap {
             start_date: f_dates[0],
@@ -386,8 +391,8 @@ impl CmsSwapIndex {
             fixed_day_counter: self.fixed_leg_day_counter.clone(),
             fixed_periods,
             float_coupons,
-            fixed_frequency: fixed_freq.max(1) as f64,
-            swap_length_years: swap_years,
+            fixed_frequency: 12. / f64::from(fixed_months),
+            fixing_date,
         })
     }
 
@@ -404,7 +409,9 @@ impl CmsSwapIndex {
         curve_clock: &DayCounter,
     ) -> Result<T, DatedCmsBondError> {
         let swap = self.resolve_underlying_swap(fixing_date)?;
-        Ok(swap.evaluate(forward, swap_discount, curve_clock)?.0)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            Ok(swap.evaluate(forward, swap_discount, curve_clock)?.0)
+        })
     }
 }
 
@@ -417,7 +424,22 @@ struct ResolvedUnderlyingSwap {
     fixed_periods: Vec<(Date, f64)>,
     float_coupons: Option<Vec<IborCoupon>>,
     fixed_frequency: f64,
-    swap_length_years: f64,
+    fixing_date: Date,
+}
+
+fn discount_on<T: Real, C: YieldTermStructure<T> + ?Sized>(
+    curve: &C,
+    clock: &DayCounter,
+    date: Date,
+) -> Result<T, DatedCmsBondError> {
+    let t = curve_time(clock, curve.reference_date(), date);
+    if !t.is_finite() || t < 0. {
+        return Err(DatedCmsBondError::NonFiniteValue);
+    }
+    let df = curve.discount_factor(t);
+    (df.all_lanes_finite() && df.val() > 0.)
+        .then_some(df)
+        .ok_or(DatedCmsBondError::NonFiniteValue)
 }
 
 impl ResolvedUnderlyingSwap {
@@ -435,22 +457,8 @@ impl ResolvedUnderlyingSwap {
             ));
         }
 
-        let df_disc = |d: Date| -> Result<T, DatedCmsBondError> {
-            let t = curve_clock.year_fraction(ref_disc, d, None, None);
-            let v = swap_discount.discount_factor(t);
-            if !t.is_finite() || t < 0.0 || !v.all_lanes_finite() || v.val() <= 0.0 {
-                return Err(DatedCmsBondError::NonFiniteValue);
-            }
-            Ok(v)
-        };
-        let df_fwd = |d: Date| -> Result<T, DatedCmsBondError> {
-            let t = curve_clock.year_fraction(ref_fwd, d, None, None);
-            let v = forward.discount_factor(t);
-            if !t.is_finite() || t < 0.0 || !v.all_lanes_finite() || v.val() <= 0.0 {
-                return Err(DatedCmsBondError::NonFiniteValue);
-            }
-            Ok(v)
-        };
+        let df_disc = |d| discount_on(swap_discount, curve_clock, d);
+        let df_fwd = |d| discount_on(forward, curve_clock, d);
 
         let mut annuity = T::zero();
         let mut fixed_dfs = Vec::with_capacity(self.fixed_periods.len());
@@ -504,16 +512,9 @@ impl ResolvedUnderlyingSwap {
 fn period_to_months(p: Period) -> Option<i32> {
     match p {
         Period::Months(m) if m > 0 => Some(m),
-        Period::Years(y) if y > 0 => Some(12 * y),
+        Period::Years(y) if y > 0 => y.checked_mul(12),
         _ => None,
     }
-}
-
-fn advance_period_unadjusted(d: Date, p: Period) -> Result<Date, DatedCmsBondError> {
-    let months = period_to_months(p).ok_or(DatedCmsBondError::InvalidTerms(
-        "swap tenor must be positive months or years",
-    ))?;
-    Ok(d.add_months(months, false))
 }
 
 /// Resolved dated CMS coupon (`gearing * S_cms + spread`, optional `cap` and `floor`).
@@ -557,41 +558,8 @@ impl DatedCmsBondCoupon {
         in_arrears: bool,
     ) -> Result<Self, DatedCmsBondError> {
         let (ref_start, ref_end) = reference_period.unwrap_or((accrual_start, accrual_end));
-        if accrual_start >= accrual_end
-            || payment_date < accrual_start
-            || ref_start >= ref_end
-            || ex_coupon_date.is_some_and(|ex| ex > payment_date)
-        {
-            return Err(DatedCmsBondError::InvalidTerms(
-                "invalid CMS coupon accrual, reference, or payment dates",
-            ));
-        }
-        if !notional.is_finite()
-            || notional <= 0.0
-            || !gearing.is_finite()
-            || !spread.is_finite()
-            || cap.is_some_and(|c| !c.is_finite())
-            || floor.is_some_and(|f| !f.is_finite())
-        {
-            return Err(DatedCmsBondError::InvalidTerms(
-                "non-finite or non-positive CMS coupon notional/gearing/spread/cap/floor",
-            ));
-        }
-        if let (Some(c), Some(f)) = (cap, floor)
-            && c < f
-        {
-            return Err(DatedCmsBondError::InvalidTerms(
-                "CMS coupon cap cannot be strictly below floor",
-            ));
-        }
         let accrual_fraction =
             day_counter.year_fraction(accrual_start, accrual_end, Some(ref_start), Some(ref_end));
-        if !accrual_fraction.is_finite() || accrual_fraction <= 0.0 {
-            return Err(DatedCmsBondError::InvalidTerms(
-                "CMS coupon accrual fraction must be strictly positive",
-            ));
-        }
-
         let lag = i32::try_from(fixing_days.unwrap_or(swap_index.settlement_days()))
             .map_err(|_| DatedCmsBondError::InvalidTerms("fixing_days overflow"))?;
         let anchor = if in_arrears {
@@ -607,7 +575,7 @@ impl DatedCmsBondCoupon {
         )?;
         let underlying_swap = swap_index.resolve_underlying_swap(fixing_date)?;
 
-        Ok(Self {
+        let coupon = Self {
             accrual_start,
             accrual_end,
             reference_start: ref_start,
@@ -624,27 +592,73 @@ impl DatedCmsBondCoupon {
             floor,
             in_arrears,
             underlying_swap,
-        })
+        };
+        coupon.validate()?;
+        Ok(coupon)
+    }
+
+    fn validate(&self) -> Result<(), DatedCmsBondError> {
+        if self.accrual_start >= self.accrual_end
+            || self.payment_date < self.accrual_start
+            || self.reference_start >= self.reference_end
+            || self.fixing_date != self.underlying_swap.fixing_date
+            || (self.gearing != 0. && self.fixing_date > self.payment_date)
+            || self.ex_coupon_date.is_some_and(|ex| ex > self.payment_date)
+        {
+            return Err(DatedCmsBondError::InvalidTerms(
+                "invalid CMS coupon accrual, reference, or payment dates",
+            ));
+        }
+        if !self.notional.is_finite()
+            || self.notional <= 0.0
+            || !self.gearing.is_finite()
+            || !self.spread.is_finite()
+            || self.cap.is_some_and(|c| !c.is_finite())
+            || self.floor.is_some_and(|f| !f.is_finite())
+        {
+            return Err(DatedCmsBondError::InvalidTerms(
+                "invalid CMS coupon notional, gearing, spread, cap or floor",
+            ));
+        }
+        if let (Some(c), Some(f)) = (self.cap, self.floor)
+            && c < f
+        {
+            return Err(DatedCmsBondError::InvalidTerms(
+                "CMS coupon cap cannot be strictly below floor",
+            ));
+        }
+        if !self.accrual_fraction.is_finite() || self.accrual_fraction <= 0.0 {
+            return Err(DatedCmsBondError::InvalidTerms(
+                "CMS coupon accrual fraction must be strictly positive",
+            ));
+        }
+
+        Ok(())
     }
 
     pub fn accrued_period(&self, settlement: Date) -> f64 {
+        self.checked_accrued_period(settlement).unwrap_or(f64::NAN)
+    }
+
+    fn checked_accrued_period(&self, settlement: Date) -> Result<f64, DatedCmsBondError> {
         if settlement <= self.accrual_start || settlement > self.payment_date {
-            0.0
-        } else if self.ex_coupon_date.is_some_and(|ex| settlement >= ex) {
-            -self.day_counter.year_fraction(
-                settlement,
-                settlement.max(self.accrual_end),
-                Some(self.reference_start),
-                Some(self.reference_end),
-            )
-        } else {
-            self.day_counter.year_fraction(
-                self.accrual_start,
-                settlement.min(self.accrual_end),
-                Some(self.reference_start),
-                Some(self.reference_end),
-            )
+            return Ok(0.);
         }
+        Ok(ex_coupon_accrual_fraction(
+            settlement,
+            self.accrual_start,
+            self.accrual_end,
+            self.payment_date,
+            self.ex_coupon_date,
+            &self.day_counter,
+            (self.reference_start, self.reference_end),
+        )?
+        .unwrap_or(0.))
+    }
+
+    fn cash_amount<T: Real>(&self, rate: T, period: f64) -> T {
+        let scale = ql_ad::ScaledJetCoeff::from_f64(self.notional) * period;
+        T::sum_products(&[(scale, [rate])])
     }
 
     /// Evaluate unadjusted forward swap rate, convexity-adjusted swaplet rate, optionlet rates,
@@ -667,6 +681,7 @@ impl DatedCmsBondCoupon {
         pricer: &CmsCouponPricer<T>,
     ) -> Result<DatedCmsBondCouponValuation<T>, DatedCmsBondError> {
         ql_ad::TapeScope::rollback_on_err(|| {
+            self.validate()?;
             pricer.vol.validate()?;
             let disc_helper = CashflowDiscount::new(coupon_discount, curve_clock, npv_date)?;
             let pay_df_npv = if self.payment_date >= coupon_discount.reference_date() {
@@ -675,7 +690,49 @@ impl DatedCmsBondCoupon {
                 T::one()
             };
 
-            if self.fixing_date <= as_of {
+            let valuation = |s0: T,
+                             convexity_adj: T,
+                             adjusted_swap_rate: T,
+                             swaplet_rate: T,
+                             caplet_rate: T,
+                             floorlet_rate: T,
+                             coupon_rate: T| {
+                let expected_amount = self.cash_amount(coupon_rate, self.accrual_fraction);
+                let discounted_pv = expected_amount * pay_df_npv;
+                if ![
+                    s0,
+                    convexity_adj,
+                    adjusted_swap_rate,
+                    swaplet_rate,
+                    caplet_rate,
+                    floorlet_rate,
+                    coupon_rate,
+                    expected_amount,
+                    discounted_pv,
+                ]
+                .iter()
+                .all(|x| x.all_lanes_finite())
+                {
+                    return Err(DatedCmsBondError::NonFiniteValue);
+                }
+
+                Ok(DatedCmsBondCouponValuation {
+                    fixing_date: self.fixing_date,
+                    payment_date: self.payment_date,
+                    forward_swap_rate: s0,
+                    convexity_adjustment: convexity_adj,
+                    adjusted_swap_rate,
+                    swaplet_rate,
+                    caplet_rate,
+                    floorlet_rate,
+                    coupon_rate,
+                    expected_amount,
+                    discounted_pv,
+                })
+            };
+
+            // Zero gearing is a fixed coupon, including before the scheduled reset.
+            if self.gearing == 0. || self.fixing_date <= as_of {
                 let raw_fix = if self.gearing == 0.0 {
                     0.0
                 } else {
@@ -688,21 +745,16 @@ impl DatedCmsBondCoupon {
                 }
                 let unfloored = self.gearing * raw_fix + self.spread;
                 let eff_rate = clamp_coupon_rate(T::from_f64(unfloored), self.cap, self.floor);
-                let amount = eff_rate * (self.notional * self.accrual_fraction);
-                let pv = amount * pay_df_npv;
-                return Ok(DatedCmsBondCouponValuation {
-                    fixing_date: self.fixing_date,
-                    payment_date: self.payment_date,
-                    forward_swap_rate: T::from_f64(raw_fix),
-                    convexity_adjustment: T::zero(),
-                    adjusted_swap_rate: T::from_f64(raw_fix),
-                    swaplet_rate: T::from_f64(unfloored),
-                    caplet_rate: T::from_f64((unfloored - eff_rate.val()).max(0.0)),
-                    floorlet_rate: T::from_f64((eff_rate.val() - unfloored).max(0.0)),
-                    coupon_rate: eff_rate,
-                    expected_amount: amount,
-                    discounted_pv: pv,
-                });
+                let fixing = T::from_f64(raw_fix);
+                return valuation(
+                    fixing,
+                    T::zero(),
+                    fixing,
+                    T::from_f64(unfloored),
+                    T::from_f64((unfloored - eff_rate.val()).max(0.0)),
+                    T::from_f64((eff_rate.val() - unfloored).max(0.0)),
+                    eff_rate,
+                );
             }
 
             let (s0, annuity, fixed_dfs, start_disc) =
@@ -710,18 +762,10 @@ impl DatedCmsBondCoupon {
                     .evaluate(forward, swap_discount, curve_clock)?;
 
             let ref_swap_disc = swap_discount.reference_date();
-            let t_pay_swap_disc =
-                curve_clock.year_fraction(ref_swap_disc, self.payment_date, None, None);
-            let p_pay_swap = swap_discount.discount_factor(t_pay_swap_disc);
-            if !p_pay_swap.all_lanes_finite() || p_pay_swap.val() <= 0.0 {
-                return Err(DatedCmsBondError::NonFiniteValue);
-            }
+            let p_pay_swap = discount_on(swap_discount, curve_clock, self.payment_date)?;
 
-            let t_fix_vol =
-                pricer
-                    .vol
-                    .day_counter()
-                    .year_fraction(as_of, self.fixing_date, None, None);
+            let vol_clock = pricer.vol.day_counter();
+            let t_fix_vol = curve_time(vol_clock, as_of, self.fixing_date);
             if !t_fix_vol.is_finite() || t_fix_vol < 0.0 {
                 return Err(DatedCmsBondError::InvalidTerms(
                     "fixing date precedes valuation as_of date",
@@ -746,11 +790,7 @@ impl DatedCmsBondCoupon {
                         ));
                     }
                     let gsr_g = |d: Date| -> T {
-                        let yf =
-                            pricer
-                                .vol
-                                .day_counter()
-                                .year_fraction(self.fixing_date, d, None, None);
+                        let yf = curve_time(vol_clock, self.fixing_date, d);
                         decay_ratio(mean_reversion * yf) * yf
                     };
                     let mut gx = T::zero();
@@ -785,13 +825,7 @@ impl DatedCmsBondCoupon {
                         ));
                     }
                     let variance = *vol * *vol * t_fix_vol;
-                    // exp(v) - 1 via accurate Taylor expansion when v is tiny.
-                    let exp_m1 = if variance.val().abs() < 1e-6 {
-                        variance * (T::one() + variance * (T::from_f64(0.5) + variance / 6.0))
-                    } else {
-                        variance.exp() - T::one()
-                    };
-                    ratio * s_shifted * s_shifted * exp_m1
+                    ratio * s_shifted * s_shifted * variance.exp_m1()
                 }
             };
 
@@ -826,30 +860,12 @@ impl DatedCmsBondCoupon {
                     let eff_strike = (f - self.spread) / self.gearing;
                     caplet_rate = unit_optionlet_rate(eff_strike, true)? * self.gearing;
                 }
-            } else {
-                let fixed_clamped =
-                    clamp_coupon_rate(T::from_f64(self.spread), self.cap, self.floor);
-                let expected_amount = fixed_clamped * (self.notional * self.accrual_fraction);
-                return Ok(DatedCmsBondCouponValuation {
-                    fixing_date: self.fixing_date,
-                    payment_date: self.payment_date,
-                    forward_swap_rate: s0,
-                    convexity_adjustment: convexity_adj,
-                    adjusted_swap_rate,
-                    swaplet_rate,
-                    caplet_rate: T::zero(),
-                    floorlet_rate: T::zero(),
-                    coupon_rate: fixed_clamped,
-                    expected_amount,
-                    discounted_pv: expected_amount * pay_df_npv,
-                });
             }
-
-            let coupon_rate = swaplet_rate + floorlet_rate - caplet_rate;
-            let expected_amount = coupon_rate * (self.notional * self.accrual_fraction);
-            let discounted_pv = expected_amount * pay_df_npv;
-
-            if ![
+            let coupon_rate = match (self.cap, self.floor) {
+                (Some(cap), Some(floor)) if cap == floor => T::from_f64(cap),
+                _ => swaplet_rate + floorlet_rate - caplet_rate,
+            };
+            valuation(
                 s0,
                 convexity_adj,
                 adjusted_swap_rate,
@@ -857,28 +873,7 @@ impl DatedCmsBondCoupon {
                 caplet_rate,
                 floorlet_rate,
                 coupon_rate,
-                expected_amount,
-                discounted_pv,
-            ]
-            .iter()
-            .all(|x| x.all_lanes_finite())
-            {
-                return Err(DatedCmsBondError::NonFiniteValue);
-            }
-
-            Ok(DatedCmsBondCouponValuation {
-                fixing_date: self.fixing_date,
-                payment_date: self.payment_date,
-                forward_swap_rate: s0,
-                convexity_adjustment: convexity_adj,
-                adjusted_swap_rate,
-                swaplet_rate,
-                caplet_rate,
-                floorlet_rate,
-                coupon_rate,
-                expected_amount,
-                discounted_pv,
-            })
+            )
         })
     }
 
@@ -910,33 +905,42 @@ impl DatedCmsBondCoupon {
         match yc_model {
             HaganYieldCurveModel::Standard => {
                 let q = self.underlying_swap.fixed_frequency;
-                let n = self.underlying_swap.swap_length_years * q;
-                let a = T::one() + s0 / q;
-                if a.val() <= 0.0 {
+                let n = self.underlying_swap.fixed_periods.len() as f64;
+                let z = s0 / q;
+                if z.val() <= -1. {
                     return Err(DatedCmsBondError::NonFiniteValue);
                 }
-                let aa = a - s0 * (delta / q);
-                let a_pow_n = a.powf(n);
-                let denom = a_pow_n - T::one();
-                let b = a.powf(n - delta - 1.0) / denom;
-                let sec_num = s0 * n * a.powf(n - 1.0);
-                let sec_den = a.powf(delta) * denom * denom * q;
-                Ok(aa * b - sec_num / sec_den)
+                // With y=log(1+S/q) and E(x)=∫exp(-xu)du on [0,1],
+                // G = (q/n) exp(-δy) E(-y)/E(ny). Both ratios are regular at S=0.
+                let y = z.ln_1p();
+                let a = decay_ratio(-y);
+                let b = decay_ratio(y * n);
+                let mean_a = T::one() - decay_moment2(-y) / a;
+                let mean_b = T::one() - decay_moment2(y * n) / b;
+                let g = (-y * delta).exp() * (a / b) * (q / n);
+                Ok(g * (mean_a + mean_b * n - delta) / ((T::one() + z) * q))
             }
             HaganYieldCurveModel::ExactYield => {
-                let mut c = -T::one();
-                let mut der_c = T::zero();
-                let tau0 = self.underlying_swap.fixed_periods[0].1;
-                let b0 = T::one() / (T::one() + s0 * tau0);
+                // G is the payment discount divided by the cash annuity.
+                let mut discount = T::one();
+                let mut duration = T::zero();
+                let mut annuity = T::zero();
+                let mut weighted = T::zero();
                 for &(_, tau) in &self.underlying_swap.fixed_periods {
-                    let temp = T::one() / (T::one() + s0 * tau);
-                    c *= temp;
-                    der_c += temp * tau;
+                    let den = T::one() + s0 * tau;
+                    if den.val() <= 0. {
+                        return Err(DatedCmsBondError::NonFiniteValue);
+                    }
+                    discount /= den;
+                    duration += T::from_f64(tau) / den;
+                    let weight = discount * tau;
+                    annuity += weight;
+                    weighted += weight * duration;
                 }
-                c = T::one() / (c + T::one());
-                der_c *= c - c * c;
-                let b0_d = b0.powf(delta);
-                Ok(-b0_d * b0 * s0 * c * (delta * tau0) + b0_d * c + b0_d * s0 * der_c)
+                let tau = self.underlying_swap.fixed_periods[0].1;
+                let g = (-(s0 * tau).ln_1p() * delta).exp() / annuity;
+                let pay_duration = T::from_f64(delta * tau) / (T::one() + s0 * tau);
+                Ok(g * (weighted / annuity - pay_duration))
             }
             HaganYieldCurveModel::ParallelShifts => {
                 self.hagan_g_prime_shifts(T::zero(), s0, fixed_dfs, start_disc, ref_date)
@@ -967,82 +971,64 @@ impl DatedCmsBondCoupon {
             decay_ratio(mean_reversion * x) * x
         };
         let shaped_pay = shape(self.payment_date);
-        let shaped_swap: Vec<T> = self
-            .underlying_swap
-            .fixed_periods
-            .iter()
-            .map(|&(d, _)| shape(d))
-            .collect();
-        let last_df = *fixed_dfs.last().unwrap();
-        let last_shaped = *shaped_swap.last().unwrap();
-        let discount_ratio = last_df / start_disc;
-
-        // Solve sum_i s0 * tau_i * df_i * exp(-shaped_i * x) + df_N * exp(-shaped_N * x) - start_disc = 0.
-        // For single-curve swaps this root is identically x = 0.
-        let res_at_zero = {
-            let mut sum = T::zero();
-            for ((&(_, tau), &df), _) in self
-                .underlying_swap
-                .fixed_periods
-                .iter()
-                .zip(fixed_dfs)
-                .zip(&shaped_swap)
-            {
-                sum += df * tau;
-            }
-            s0 * sum + last_df - start_disc
-        };
-        let x_shift =
-            if res_at_zero.val().abs() <= 1e-14 && !res_at_zero.has_nonzero_derivative_lanes() {
-                T::zero()
-            } else {
-                brent_solve_ad(
-                    |x: T| {
-                        let mut sum = T::zero();
-                        for ((&(_, tau), &df), &sh) in self
-                            .underlying_swap
-                            .fixed_periods
-                            .iter()
-                            .zip(fixed_dfs)
-                            .zip(&shaped_swap)
-                        {
-                            sum += df * tau * (-sh * x).exp();
-                        }
-                        s0 * sum + last_df * (-last_shaped * x).exp() - start_disc
-                    },
-                    -20.0,
-                    20.0,
-                    1e-13,
-                    128,
-                )
-                .map_err(|_| DatedCmsBondError::NonFiniteValue)?
-            };
-
-        let exp_last = (-last_shaped * x_shift).exp();
-        let exp_pay = (-shaped_pay * x_shift).exp();
-        let z_den = T::one() - discount_ratio * exp_last;
-        let func_z = exp_pay / z_den;
-        let der_z = (-shaped_pay * exp_pay * z_den - last_shaped * exp_pay * (T::one() - z_den))
-            / (z_den * z_den);
-
-        let mut sqrt_den = T::zero();
-        let mut der_sqrt_den = T::zero();
-        for ((&(_, tau), &df), &sh) in self
+        let fixed: Vec<_> = self
             .underlying_swap
             .fixed_periods
             .iter()
             .zip(fixed_dfs)
-            .zip(&shaped_swap)
-        {
-            let term = df * tau * (-sh * x_shift).exp();
-            sqrt_den += term;
-            der_sqrt_den -= sh * term;
-        }
-        let num_rs = last_shaped * last_df * exp_last * sqrt_den
-            - (start_disc - last_df * exp_last) * der_sqrt_den;
-        let der_rs = num_rs / (sqrt_den * sqrt_den);
+            .map(|(&(d, tau), &df)| (shape(d), df * tau))
+            .collect();
+        let last_df = *fixed_dfs.last().unwrap();
+        let last_shape = fixed.last().unwrap().0;
 
-        Ok(func_z + s0 * der_z / der_rs)
+        // F(x) = S A(x) + D_N(x) - D_0. Scale all terms by exp(anchor*x)
+        // so neither endpoint of a long swap overflows the shift bracket.
+        let moments = |x: T| {
+            let anchor = if x.val() < 0. { last_shape } else { T::zero() };
+            let mut a = T::zero();
+            let mut da = T::zero();
+            let mut dda = 0.;
+            for &(h, weight) in &fixed {
+                let b = anchor - h;
+                let p = weight * (b * x).exp();
+                a += p;
+                da += b * p;
+                dda += b.val().powi(2) * p.val();
+            }
+            let start = start_disc * (anchor * x).exp();
+            let end_b = anchor - last_shape;
+            let end = last_df * (end_b * x).exp();
+            let f = s0 * a + end - start;
+            let df = s0 * da + end_b * end - anchor * start;
+            let ddf = s0.val() * dda + end_b.val().powi(2) * end.val()
+                - anchor.val().powi(2) * start.val();
+            (f, df, ddf, a, da, anchor)
+        };
+        let unshifted = ql_ad::TapeScope::probe(|| {
+            let f = moments(T::zero()).0;
+            f.val().abs() <= 1e-14 && !f.has_nonzero_derivative_lanes()
+        });
+        let x = if unshifted {
+            T::zero()
+        } else {
+            brent_solve_ad_analytic(
+                |x| moments(x).0,
+                |x| {
+                    let (_, slope, curvature, ..) = moments(T::from_f64(x));
+                    (slope, curvature)
+                },
+                -20.,
+                20.,
+                1e-13,
+                128,
+            )
+            .map_err(|_| DatedCmsBondError::NonFiniteValue)?
+        };
+        // At the root G(x) = D_pay(x)/A(x) and dS/dx = -F′(x)/A(x).
+        let (_, slope, _, a, da, anchor) = moments(x);
+        let b = anchor - shaped_pay;
+        let pay = start_disc * (b * x).exp();
+        Ok(pay * (da / a - b) / slope)
     }
 }
 
@@ -1066,18 +1052,26 @@ fn cms_unit_optionlet_rate<T: Real>(
 ) -> Result<T, DatedCmsBondError> {
     let k = T::from_f64(strike);
     let sign = if is_call { 1.0 } else { -1.0 };
+    let intrinsic_weight = || {
+        let signed_gap = (s0.val() - strike) * sign;
+        if signed_gap == 0. {
+            0.5
+        } else {
+            f64::from(signed_gap > 0.)
+        }
+    };
 
     match vol {
         CmsSwaptionVol::Normal { vol: sigma, .. } => {
             let t = T::from_f64(expiry);
             let vanilla = bachelier_price(s0, k, *sigma, t, T::one(), is_call);
-            if expiry <= 0.0 || sigma.val() <= 0.0 {
-                return Ok(vanilla);
-            }
             let variance = *sigma * *sigma * expiry;
             let std_dev = *sigma * expiry.sqrt();
-            let d = (s0 - k) / std_dev;
-            let prob = (d * sign).norm_cdf();
+            let prob = if std_dev.val() == 0. {
+                T::from_f64(intrinsic_weight())
+            } else {
+                ((s0 - k) / std_dev * sign).norm_cdf()
+            };
             Ok(vanilla + slope_over_df * variance * prob * sign)
         }
         CmsSwaptionVol::ShiftedLognormal {
@@ -1091,11 +1085,7 @@ fn cms_unit_optionlet_rate<T: Real>(
                 ));
             }
             let variance = *sigma * *sigma * expiry;
-            let exp_m1 = if variance.val().abs() < 1e-6 {
-                variance * (T::one() + variance * (T::from_f64(0.5) + variance / 6.0))
-            } else {
-                variance.exp() - T::one()
-            };
+            let exp_m1 = variance.exp_m1();
 
             // Strike at or below the displacement lower bound: S_T + shift > 0 almost surely.
             if k_tilde <= 0.0 {
@@ -1116,12 +1106,31 @@ fn cms_unit_optionlet_rate<T: Real>(
                 T::from_f64(expiry),
                 is_call,
             );
-            if expiry <= 0.0 || sigma.val() <= 0.0 {
-                return Ok(vanilla);
-            }
-
             let std_dev = *sigma * expiry.sqrt();
-            let ln_ratio = (s_tilde / k_tilde_t).ln();
+            if std_dev.val() == 0. {
+                let adjustment = slope_over_df * s_tilde * s_tilde * exp_m1;
+                return Ok(vanilla + adjustment * (sign * intrinsic_weight()));
+            }
+            let ln_ratio = if (diff.val() / k_tilde).abs() <= 0.5 {
+                (diff / k_tilde_t).ln_1p()
+            } else {
+                (s_tilde / k_tilde_t).ln()
+            };
+            if std_dev.val() < 0.02 {
+                // The correction is S times the option-price change when the
+                // forward moves from S to S exp(v). Integrate delta directly
+                // when subtracting the two truncated moments loses the change.
+                let rule = ql_math::quadrature::gauss_legendre(16);
+                let d = ln_ratio / std_dev;
+                let mut integral = T::zero();
+                for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+                    let u = (1. + node) * 0.5;
+                    let d1 = d + std_dev * (0.5 + u);
+                    integral += (d1 * sign).norm_cdf() * (variance * u).exp() * (0.5 * weight);
+                }
+                let correction = s_tilde * s_tilde * variance * integral * sign;
+                return Ok(vanilla + slope_over_df * correction);
+            }
             let d32 = (ln_ratio + variance * 1.5) / std_dev;
             let d12 = (ln_ratio + variance * 0.5) / std_dev;
             let dm12 = (ln_ratio - variance * 0.5) / std_dev;
@@ -1300,7 +1309,16 @@ impl DatedCmsRateBond {
                 ));
             }
         }
+        if !principal
+            .iter()
+            .map(|p| p.face_repaid)
+            .sum::<f64>()
+            .is_finite()
+        {
+            return Err(DatedCmsBondError::NonFiniteValue);
+        }
         for c in &coupons {
+            c.validate()?;
             if c.payment_date <= issue_date || c.payment_date > maturity {
                 return Err(DatedCmsBondError::InvalidTerms(
                     "CMS coupon payment_date must lie in (issue_date, maturity]",
@@ -1410,9 +1428,17 @@ impl DatedCmsRateBond {
     }
 
     pub fn outstanding_face(&self, settlement: Date) -> Result<f64, DatedCmsBondError> {
-        let idx = self
-            .principal
-            .partition_point(|p| p.payment_date <= settlement);
+        self.face_for_settlement(settlement, false)
+    }
+
+    fn face_for_settlement(
+        &self,
+        settlement: Date,
+        include_today: bool,
+    ) -> Result<f64, DatedCmsBondError> {
+        let idx = self.principal.partition_point(|p| {
+            p.payment_date < settlement || (!include_today && p.payment_date == settlement)
+        });
         if settlement < self.issue_date || idx == self.principal.len() {
             return Err(DatedCmsBondError::NotTradable(settlement));
         }
@@ -1495,7 +1521,8 @@ impl DatedCmsRateBond {
                     "invalid SwapValuationDates relative to as_of or discount reference_date",
                 ));
             }
-            let face = self.outstanding_face(dates.settlement)?;
+            let face =
+                self.face_for_settlement(dates.settlement, dates.include_settlement_payments)?;
             let disc = CashflowDiscount::new(bond_discount, curve_clock, dates.npv_date)?;
             let settle_df = disc.at(dates.settlement)?;
 
@@ -1518,7 +1545,7 @@ impl DatedCmsRateBond {
                 let ex_detached = c.ex_coupon_date.is_some_and(|ex| dates.settlement >= ex);
                 let is_next_pay = next_coupon_pay == Some(c.payment_date);
                 let acc_period = if is_next_pay {
-                    c.accrued_period(dates.settlement)
+                    c.checked_accrued_period(dates.settlement)?
                 } else {
                     0.0
                 };
@@ -1540,7 +1567,7 @@ impl DatedCmsRateBond {
                 )?;
 
                 if acc_period != 0.0 {
-                    accrued_amount += c_val.coupon_rate * (c.notional * acc_period);
+                    accrued_amount += c.cash_amount(c_val.coupon_rate, acc_period);
                 }
                 if entitled_date && !ex_detached {
                     npv += c_val.discounted_pv;

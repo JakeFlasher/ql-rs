@@ -152,6 +152,91 @@ fn implied_and_spliced_discounts_cancel_extreme_common_carry() {
 }
 
 #[test]
+fn offsetting_spreads_preserve_discount_values_and_risk_at_extreme_carry() {
+    let c = Dual2::<1>::from_value;
+    for r in [-800., 800.] {
+        let base = FlatForwardCurve::new(Date::EPOCH, Dual2::variable(r, 0));
+        let other = FlatForwardCurve::new(Date::EPOCH, c(r));
+        let flat = FlatForwardCurve::new(Date::EPOCH, c(0.));
+        let zero = ZeroSpreadedCurve::try_continuous(&base, c(-r)).unwrap();
+        let fwd = ForwardSpreadedCurve::try_new(&base, c(-r)).unwrap();
+        let quanto =
+            QuantoYieldCurve::try_with_rates(&flat, &base, &other, c(0.), c(0.2), c(0.1)).unwrap();
+        for df in [
+            zero.discount_factor(1.),
+            fwd.discount_factor(1.),
+            quanto.discount_factor(1.),
+        ] {
+            assert_eq!(df.val, 1.);
+            assert_eq!(df.d1[0], -1.);
+            assert_eq!(df.d2[0][0], 1.);
+        }
+    }
+    let tail = FlatForwardCurve::new(Date::EPOCH, Dual2::variable(710., 0));
+    let ufr = UltimateForwardCurve::try_with_llfr(tail, 1., c(-710.), c(-710.), c(0.1)).unwrap();
+    let df = ufr.discount_factor(2.);
+    assert_eq!(df.val, 1.);
+    assert_eq!(df.d1, [-1.]);
+    assert_eq!(df.d2, [[1.]]);
+}
+
+#[test]
+fn adapter_validation_does_not_leave_trial_nodes_on_success() {
+    use ql_ad::{TapeScope, TapeVar};
+    use ql_curves::{CompositeZeroCurve, ShiftedYieldCurve, SplicedYieldCurve};
+    let _guard = TapeScope::guard();
+    let rate = TapeScope::with_active(|t| t.input(0.04));
+    let base = FlatForwardCurve::new(Date::EPOCH, rate);
+    let n = TapeScope::with_active(|t| t.len());
+    let c = TapeVar::from_f64;
+    let comp = Compounding::Compounded(Frequency::Annual);
+    let s = ZeroSpreadedCurve::try_new(&base, c(0.01), comp).unwrap();
+    let p = PiecewiseZeroSpreadedCurve::try_new(
+        &base,
+        vec![1., 5.],
+        vec![c(0.01), c(0.02)],
+        comp,
+        SpreadExtrapolation::Flat,
+    )
+    .unwrap();
+    let u = UltimateForwardCurve::try_new(&base, 2., c(0.03), c(0.1)).unwrap();
+    let splice = SplicedYieldCurve::try_new(&base, &base, 1.).unwrap();
+    let shifted = ShiftedYieldCurve::try_new(&base, Date(1)).unwrap();
+    let sum = CompositeZeroCurve::try_new(&base, &base, |a, b| a + b).unwrap();
+    assert_eq!(TapeScope::with_active(|t| t.len()), n);
+    for df in [
+        s.discount_factor(1.),
+        p.discount_factor(1.),
+        u.discount_factor(1.),
+        splice.discount_factor(2.),
+        shifted.discount_factor(1.),
+        sum.discount_factor(1.),
+    ] {
+        assert!(TapeScope::gradient_from(df).gradient(rate) < 0.);
+    }
+}
+
+#[test]
+fn switch_must_follow_both_reference_dates_even_if_clock_collapses() {
+    let front = FlatForwardCurve::new(d(2025, 1, 1), 0.02);
+    let tail = FlatForwardCurve::new(d(2025, 1, 31), 0.03);
+    let splice = |day| {
+        ql_curves::SplicedYieldCurve::try_from_switch_date(
+            &front,
+            &tail,
+            d(2025, 1, day),
+            &DayCounter::Thirty360Euro,
+        )
+    };
+    assert_eq!(
+        splice(30).unwrap_err(),
+        YieldAdapterError::InvalidPillarTime
+    );
+    let curve = splice(31).unwrap();
+    assert_eq!(curve.switch_time(), curve.offset());
+}
+
+#[test]
 fn implied_yield_curve_matches_cpp_quantlib_and_dual2() {
     let ref_date = d(2024, 6, 9);
     let base = sample_zero_curve(ref_date, 0.0_f64);
@@ -474,6 +559,92 @@ fn forward_spreaded_curve_constant_and_piecewise_integral_identities() {
 }
 
 #[test]
+fn zero_quanto_shift_retains_the_dividend_pillar_and_tiny_yields() {
+    let c = Dual2::<1>::from_value;
+    let quote = Dual2::variable(1e-200, 0);
+    let dividend = DiscountCurve::new(Date(0), vec![1.], vec![quote]);
+    let equal = FlatForwardCurve::new(Date(0), c(0.03));
+    let quanto =
+        QuantoYieldCurve::try_with_rates(&dividend, &equal, &equal, c(0.), c(0.2), c(0.12))
+            .unwrap();
+    let df = quanto.discount_factor(1.);
+    assert_eq!((df.val, df.d1, df.d2), (quote.val, quote.d1, quote.d2));
+    let tiny = FlatForwardCurve::new(Date(0), 1e-20);
+    let rate = FlatForwardCurve::new(Date(0), 0.03);
+    let quanto = QuantoYieldCurve::try_with_rates(tiny, &rate, &rate, 0., 0.2, 0.12).unwrap();
+    assert_eq!(quanto.zero_rate(1.), 1e-20);
+    assert_eq!(quanto.instantaneous_forward(1.), 1e-20);
+}
+
+#[test]
+fn short_positive_rate_and_spread_knots_remain_distinct() {
+    let base = ZeroCurve::new(Date(0), vec![1e-15, 2e-15], vec![0.01, 0.02]);
+    let adapter = PiecewiseZeroSpreadedCurve::try_continuous(
+        &base,
+        vec![1e-15, 1.5e-15, 2e-15],
+        vec![0.; 3],
+        true,
+    )
+    .unwrap();
+    assert_eq!(adapter.integration_knots(), &[1e-15, 1.5e-15, 2e-15]);
+    assert_eq!(adapter.zero_rate(2e-15), 0.02);
+    let implied = ImpliedYieldCurve::try_new(&base, Date(0), DayCounter::Act365Fixed).unwrap();
+    assert_eq!(implied.zero_rate(2e-15), 0.02);
+
+    // Not all short simple rates have a small integrated spread.
+    let spread = ZeroSpreadedCurve::try_new(
+        FlatForwardCurve::new(Date(0), 0.),
+        1e15,
+        Compounding::Simple,
+    )
+    .unwrap();
+    assert!((spread.zero_rate(1e-15) * 1e-15 - 2_f64.ln()).abs() < 2e-16);
+}
+
+#[test]
+fn short_forward_spread_buckets_integrate_only_their_own_quotes() {
+    let base = FlatForwardCurve::new(Date(0), Dual2::<3>::from_value(0.));
+    for (mode, weight) in [
+        (ForwardSpreadInterpolation::ForwardFlat, [2., 0.5, 0.]),
+        (ForwardSpreadInterpolation::BackwardFlat, [1., 1., 0.5]),
+        (ForwardSpreadInterpolation::Linear, [1.5, 0.875, 0.125]),
+    ] {
+        let t = 2_f64.powi(-50);
+        let curve = ForwardSpreadedCurve::try_piecewise(
+            &base,
+            vec![t, 2. * t, 3. * t],
+            (0..3).map(|i| Dual2::variable((i + 1) as f64, i)).collect(),
+            mode,
+        )
+        .unwrap();
+        let integrated = curve.integrated_spread(2.5 * t);
+        assert_eq!(integrated.d1, weight.map(|w| w * t));
+        let z = curve.zero_rate(2.5 * t);
+        assert!((z.val - integrated.val / (2.5 * t)).abs() < 1e-15);
+        for (dz, w) in z.d1.into_iter().zip(weight) {
+            assert!((dz - w / 2.5).abs() <= f64::EPSILON * dz.abs());
+        }
+    }
+}
+
+#[test]
+fn last_liquid_point_must_be_a_representable_date() {
+    let curve = FlatForwardCurve::new(Date::MAX.add_days(-1), 0.);
+    let ufr = UltimateForwardCurve::try_from_period(
+        &curve,
+        Period::Days(2),
+        None,
+        0.04,
+        0.12,
+        &DayCounter::Act365Fixed,
+    );
+    assert!(matches!(
+        ufr,
+        Err(YieldAdapterError::Time(ql_time::TimeError::OutOfRange))
+    ));
+}
+
+#[test]
 fn quanto_yield_curve_pure_and_three_curve_match_cpp_quantlib() {
     let ref_date = d(2024, 6, 9);
     let div = sample_zero_curve(ref_date, 0.0_f64);
@@ -594,6 +765,59 @@ fn ultimate_forward_curve_continuity_convergence_and_cpp_parity() {
             5e-7,
             1e-5,
         );
+    }
+}
+
+#[test]
+fn market_context_cancels_opposing_carry_without_poisoning_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let c = TapeVar::from_f64;
+    for r in [-800., -710., 0.03, 710., 800.] {
+        let _guard = TapeScope::guard();
+        let (rate, dividend, spread) =
+            TapeScope::with_active(|t| (t.input(r), t.input(r), t.input(-r)));
+        let ctx = MarketContext::new()
+            .with_discount("rate", Arc::new(FlatForwardCurve::new(Date(0), rate)))
+            .with_spot("stock", c(100.))
+            .with_dividend_yield("stock", dividend)
+            .with_credit_spread("stock", spread);
+        let fwd = ctx.equity_forward_price("stock", "rate", 1.).unwrap();
+        let risky = ctx.risky_discount_factor("rate", "stock", 1.).unwrap();
+        assert!((fwd.val() - 100.).abs() < 1e-12);
+        assert!((risky.val() - 1.).abs() < 1e-13);
+        let df = TapeScope::gradient_from(fwd);
+        assert!((df.gradient(rate) - 100.).abs() < 1e-12);
+        assert!((df.gradient(dividend) + 100.).abs() < 1e-12);
+        let dr = TapeScope::gradient_from(risky);
+        assert!((dr.gradient(rate) + 1.).abs() < 1e-12);
+        assert!((dr.gradient(spread) + 1.).abs() < 1e-12);
+        assert!(TapeScope::with_active(|t| t
+            .ops
+            .iter()
+            .all(|op| op.w_lhs.is_finite() && op.w_rhs.is_finite())));
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            ctx.equity_forward_price("stock", "rate", f64::NAN)
+                .is_none()
+        );
+        assert!(
+            ctx.risky_discount_factor("rate", "stock", f64::INFINITY)
+                .is_none()
+        );
+        let invalid = ctx
+            .with_credit_spread("stock", c(f64::INFINITY))
+            .with_dividend_yield("stock", c(f64::INFINITY));
+        assert!(invalid.equity_forward_price("stock", "rate", 1.).is_none());
+        assert!(invalid.risky_discount_factor("rate", "stock", 1.).is_none());
+        assert_eq!(before, TapeScope::with_active(|t| t.len()));
+    }
+
+    for r in [-800_f64, 800.] {
+        let ctx = MarketContext::new()
+            .with_discount("rate", Arc::new(FlatForwardCurve::new(Date(0), r)))
+            .with_spot("stock", (-r / 2.).exp());
+        let fwd = ctx.equity_forward_price("stock", "rate", 1.).unwrap();
+        assert!((fwd / (r / 2.).exp() - 1.).abs() < 1e-12);
     }
 }
 
@@ -956,6 +1180,254 @@ fn spliced_shifted_and_composite_zero_curves_match_cpp_quantlib_and_dual2() {
 }
 
 #[test]
+fn simple_spreads_fit_short_negative_and_long_positive_quotes() {
+    use ql_curves::{DepositInstrument, bootstrap_piecewise_spread_curve_with_conventions};
+    let base = FlatForwardCurve::new(Date(0), 0.);
+    let short = DepositInstrument::new(Date(0), Date(365), -0.04, DayCounter::Act365Fixed);
+    let long = DepositInstrument::new(Date(0), Date(30 * 365), 0.01, DayCounter::Act365Fixed);
+    let sys = bootstrap_piecewise_spread_curve_with_conventions(
+        &base,
+        &[&short, &long],
+        Compounding::Simple,
+        SpreadExtrapolation::Flat,
+    )
+    .unwrap();
+    // Applying the first spread at 30Y would make the simple growth factor negative.
+    for (i, q) in [-0.04, 0.01].into_iter().enumerate() {
+        assert!((sys.spreads[i] - q).abs() < 1e-14);
+    }
+    let (price, delta, gamma) = sys
+        .try_value_par_dv01_and_gamma(|vars| sys.to_ad_spread_curve(vars).discount_factor(1.))
+        .unwrap();
+    assert!((price - 1. / 0.96).abs() < 1e-14);
+    assert!((delta[0] + price * price).abs() < 1e-13);
+    assert!((gamma[(0, 0)] - 2. * price.powi(3)).abs() < 1e-12);
+    assert_eq!(delta[1], 0.);
+
+    // At 20Y the valid 1Y/40Y interpolation differs from either a flat or zero trial tail.
+    let base = DiscountCurve::new(Date(0), vec![20., 40.], vec![1., 1.]);
+    let short = DepositInstrument::new(Date(0), Date(365), -0.06, DayCounter::Act365Fixed);
+    let long = DepositInstrument::new(Date(0), Date(40 * 365), 0.01, DayCounter::Act365Fixed);
+    let sys = bootstrap_piecewise_spread_curve_with_conventions(
+        &base,
+        &[&short, &long],
+        Compounding::Simple,
+        SpreadExtrapolation::Flat,
+    )
+    .unwrap();
+    assert!((short.par_rate(&sys) - short.quote).abs() < 1e-13);
+    assert!((long.par_rate(&sys) - long.quote).abs() < 1e-13);
+    assert!(sys.discount_factor(20.) > 0.);
+}
+
+#[test]
+fn simple_spreads_cannot_cross_a_pole_between_valid_pillars() {
+    for (r, times, spreads) in [
+        (0., vec![1., 30.], vec![-0.2, 0.1]),
+        (0.03, vec![100.], vec![-0.09]),
+        (0.03, vec![0., 150.], vec![0., -0.3]),
+    ] {
+        let base = FlatForwardCurve::new(Date(0), r);
+        for (&t, &s) in times.iter().zip(&spreads) {
+            assert!(1. + s * t * base.discount_factor(t) > 0.);
+        }
+        assert!(matches!(
+            PiecewiseZeroSpreadedCurve::try_new(
+                base,
+                times,
+                spreads,
+                Compounding::Simple,
+                SpreadExtrapolation::Flat
+            ),
+            Err(YieldAdapterError::NonPositiveCompoundingBase)
+        ));
+    }
+}
+
+#[test]
+fn nominal_spreads_keep_the_distance_from_the_compounding_pole() {
+    use ql_curves::CompositeZeroCurve;
+    let m = 12.;
+    let comp = Compounding::Compounded(Frequency::Monthly);
+    let y = (-12_f64).next_up();
+    let s = Dual2::<1>::variable(y, 0);
+    let flat = FlatForwardCurve::new(Date::EPOCH, Dual2::from_value(0.));
+    let fixed = ZeroSpreadedCurve::try_new(&flat, s, comp).unwrap();
+    let composite = CompositeZeroCurve::try_with_compounding(&flat, &flat, |_, _| s, comp).unwrap();
+    let piecewise = PiecewiseZeroSpreadedCurve::try_new(
+        &flat,
+        vec![0., 0.1, 0.2],
+        vec![s, s, s + 0.01],
+        comp,
+        SpreadExtrapolation::Flat,
+    )
+    .unwrap();
+    let z = m * ((m + y) / m).ln();
+    for r in [
+        fixed.zero_rate(0.1),
+        fixed.instantaneous_forward(0.1),
+        composite.zero_rate(0.1),
+        piecewise.zero_rate(0.1),
+    ] {
+        assert!((r.val - z).abs() < 1e-12);
+        assert!((r.d1[0] * (m + y) - m).abs() < 1e-12);
+        assert!((r.d2[0][0] * (m + y).powi(2) + m).abs() < 1e-12);
+    }
+    let forward = piecewise.instantaneous_forward(0.1);
+    let slope = piecewise.spread_at(0.2).val - y;
+    assert!(((forward.val - z) * (m + y) - slope * m).abs() < 1e-12);
+    // At nominal spread −m the whole factor comes from the tiny base zero.
+    let base = FlatForwardCurve::new(Date::EPOCH, 1e-18);
+    let curve = ZeroSpreadedCurve::try_new(&base, -m, comp).unwrap();
+    assert!((curve.zero_rate(1.) - m * (1e-18 / m).exp_m1().ln()).abs() < 1e-12);
+    assert_eq!(
+        ZeroSpreadedCurve::try_new(&base, (-m).next_down(), comp).unwrap_err(),
+        YieldAdapterError::NonPositiveCompoundingBase,
+    );
+}
+
+#[test]
+fn constant_and_periodic_spreads_check_interior_compounding_factors() {
+    // At t = 1/r the simple factor reaches 1+s/(er), below zero.
+    let base = DiscountCurve::new(Date(0), vec![100.], vec![(-3_f64).exp()]);
+    assert_eq!(
+        ZeroSpreadedCurve::try_new(base, -0.09, Compounding::Simple).unwrap_err(),
+        YieldAdapterError::NonPositiveCompoundingBase
+    );
+    // exp(z(t)) + s(t) is positive at both ends but negative at t=1.5.
+    let base = ZeroCurve::new(Date(0), vec![1., 2.], vec![0., 2.]);
+    assert_eq!(
+        PiecewiseZeroSpreadedCurve::try_new(
+            base,
+            vec![0., 1., 2.],
+            vec![0., -0.99, -7.3],
+            Compounding::Compounded(Frequency::Annual),
+            SpreadExtrapolation::Flat,
+        )
+        .unwrap_err(),
+        YieldAdapterError::NonPositiveCompoundingBase
+    );
+}
+
+#[test]
+fn spread_jacobian_uses_direct_quote_derivative_without_retained_evaluator() {
+    use ql_curves::{SingleCurveHelper, bootstrap_piecewise_spread_curve};
+    struct Scaled(bool);
+    impl SingleCurveHelper for Scaled {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn pillar_time(&self, _: Date) -> f64 {
+            1.
+        }
+        fn quote_value(&self) -> f64 {
+            0.05
+        }
+        fn residual_curve(&self, c: &DiscountCurve) -> f64 {
+            self.residual_yts(c).unwrap()
+        }
+        fn residual_yts(&self, c: &dyn YieldTermStructure) -> Option<f64> {
+            Some(2. * (c.zero_rate(1.) - self.quote_value()))
+        }
+        fn residual_yts_dual(&self, c: &dyn YieldTermStructure<Dual<1>>) -> Option<Dual<1>> {
+            Some((c.zero_rate(1.) - self.quote_value()) * 2.)
+        }
+        fn residual_yts_jet2(
+            &self,
+            c: &dyn YieldTermStructure<Dual2<2>>,
+            q: Dual2<2>,
+        ) -> Option<Dual2<2>> {
+            let mut r = (c.zero_rate(1.) - q) * 2.;
+            if self.0 {
+                r.d1[0] = f64::NAN;
+            }
+            Some(r)
+        }
+    }
+    let base = FlatForwardCurve::new(Date(0), 0.03);
+    let sys = bootstrap_piecewise_spread_curve(&base, &[&Scaled(false)]).unwrap();
+    let (_, delta) = sys.try_value_and_par_dv01(|v| v[0]).unwrap();
+    assert_eq!(delta, [1.]);
+    assert!(sys.try_value_par_dv01_and_gamma(|v| v[0]).is_err());
+    assert!(bootstrap_piecewise_spread_curve(&base, &[&Scaled(true)]).is_err());
+}
+
+#[test]
+fn spread_snapshot_rejects_replaced_base_and_conventions_before_pricing() {
+    use ql_curves::{
+        DepositInstrument, PiecewiseSpreadYieldCurve, bootstrap_piecewise_spread_curve,
+    };
+    let dep = DepositInstrument::new(Date(0), Date(365), 0.06, DayCounter::Act365Fixed);
+    let base = FlatForwardCurve::new(Date(0), 0.03);
+    let original = bootstrap_piecewise_spread_curve(base.clone(), &[&dep]).unwrap();
+    let mut sys = original.clone();
+    assert!(sys.matches_snapshot());
+    for (market, comp, extrapolation) in [
+        (
+            FlatForwardCurve::new(Date(0), 0.09),
+            sys.compounding,
+            sys.extrapolation,
+        ),
+        (
+            FlatForwardCurve::new(Date(7), 0.03),
+            sys.compounding,
+            sys.extrapolation,
+        ),
+        (base.clone(), Compounding::Simple, sys.extrapolation),
+        (base, sys.compounding, SpreadExtrapolation::Linear),
+    ] {
+        sys.curve = PiecewiseSpreadYieldCurve::try_new(
+            market,
+            sys.times.clone(),
+            sys.spreads.clone(),
+            comp,
+            extrapolation,
+        )
+        .unwrap();
+        assert!(!sys.matches_snapshot());
+        assert!(
+            sys.try_value_and_par_dv01(|_| panic!("stale pricer called"))
+                .is_err()
+        );
+        assert!(
+            sys.try_value_par_dv01_and_gamma(|_| panic!("stale pricer called"))
+                .is_err()
+        );
+    }
+    sys.curve = original.curve.clone();
+    assert!(sys.matches_snapshot());
+}
+
+#[test]
+fn spread_snapshot_checks_live_base_pillars_and_reference_date() {
+    use ql_curves::{DepositInstrument, bootstrap_piecewise_spread_curve};
+    use std::sync::RwLock;
+    struct Live(RwLock<FlatForwardCurve>);
+    impl YieldTermStructure for Live {
+        fn reference_date(&self) -> Date {
+            self.0.read().unwrap().reference_date
+        }
+        fn discount_factor(&self, t: f64) -> f64 {
+            self.0.read().unwrap().discount_factor(t)
+        }
+        fn zero_rate(&self, _: f64) -> f64 {
+            self.0.read().unwrap().rate
+        }
+        fn instantaneous_forward(&self, t: f64) -> f64 {
+            self.zero_rate(t)
+        }
+    }
+    let dep = DepositInstrument::new(Date(0), Date(365), 0.06, DayCounter::Act365Fixed);
+    let market = Live(RwLock::new(FlatForwardCurve::new(Date(0), 0.03)));
+    let sys = bootstrap_piecewise_spread_curve(&market, &[&dep]).unwrap();
+    for (date, rate, expected) in [(0, 0.09, false), (1, 0.03, false), (0, 0.03, true)] {
+        *market.0.write().unwrap() = FlatForwardCurve::new(Date(date), rate);
+        assert_eq!(sys.matches_snapshot(), expected);
+        assert_eq!(sys.try_value_and_par_dv01(|v| v[0]).is_ok(), expected);
+    }
+}
+
+#[test]
 fn piecewise_spread_yield_curve_bootstrap_and_par_quote_sensitivities_match_rebuilds() {
     use ql_curves::{
         CalibrationHelper, DepositInstrument, OisSwapInstrument, PiecewiseSpreadYieldCurve,
@@ -1166,5 +1638,147 @@ fn piecewise_spread_yield_curve_bootstrap_and_par_quote_sensitivities_match_rebu
     assert_eq!(TapeScope::with_active(|t| t.len()), len_before_pzs);
     if let Some(mut tape) = guard.stop() {
         tape.clear();
+    }
+}
+
+#[test]
+fn spread_snapshot_observes_off_pillar_base_cash_and_restores_quote_risk() {
+    use ql_curves::{OisSwapInstrument, bootstrap_piecewise_spread_curve};
+    use std::sync::RwLock;
+    struct Live(RwLock<f64>);
+    impl YieldTermStructure for Live {
+        fn reference_date(&self) -> Date {
+            Date::EPOCH
+        }
+        fn discount_factor(&self, t: f64) -> f64 {
+            (-self.zero_rate(t) * t).exp()
+        }
+        fn zero_rate(&self, t: f64) -> f64 {
+            0.03 + t * (2. - t) * *self.0.read().unwrap()
+        }
+        fn instantaneous_forward(&self, t: f64) -> f64 {
+            0.03 + t * (4. - 3. * t) * *self.0.read().unwrap()
+        }
+    }
+    let h = OisSwapInstrument {
+        start: Date::EPOCH,
+        end: Date::EPOCH.add_days(730),
+        fixed_rate: 0.067,
+        frequency: Frequency::Annual,
+        day_counter: DayCounter::Act365Fixed,
+    };
+    let market = Live(RwLock::new(0.));
+    let sys = bootstrap_piecewise_spread_curve(&market, &[&h]).unwrap();
+    let delta = sys.jacobian_ds_dq();
+    assert!(delta[(0, 0)].is_finite());
+    *market.0.write().unwrap() = 0.1;
+    // The two-year discount is unchanged. The earlier coupon uses a new base rate.
+    assert!(!sys.matches_snapshot());
+    assert!(
+        sys.try_value_and_par_dv01(|_| panic!("stale pricer"))
+            .is_err()
+    );
+    assert!(
+        sys.try_value_par_dv01_and_gamma(|_| panic!("stale pricer"))
+            .is_err()
+    );
+    assert!(sys.vjp(&[1.])[0].is_nan());
+    assert!(sys.jvp(&[1.])[0].is_nan());
+    assert!(sys.jacobian_ds_dq()[(0, 0)].is_nan());
+    *market.0.write().unwrap() = 0.;
+    assert!(sys.matches_snapshot());
+    assert_eq!(sys.jacobian_ds_dq(), delta);
+}
+
+#[test]
+fn a_zero_base_keeps_small_signed_spreads_even_when_the_discount_is_one() {
+    use ql_curves::{DepositInstrument, bootstrap_piecewise_spread_curve};
+    for quote in [-1e-20, 1e-20] {
+        let dep = DepositInstrument::new(Date(0), Date(365), quote, DayCounter::Act365Fixed);
+        let s =
+            bootstrap_piecewise_spread_curve(FlatForwardCurve::new(Date(0), 0.), &[&dep]).unwrap();
+        assert_eq!(s.spreads[0], quote.ln_1p());
+        assert_eq!(s.zero_rate(1.), quote.ln_1p());
+        let (_, g, h) = s.try_value_par_dv01_and_gamma(|x| x[0]).unwrap();
+        assert_eq!(g, [1.]);
+        assert_eq!(h[(0, 0)], -1.);
+    }
+}
+
+#[test]
+fn splice_keeps_tiny_front_carry_across_a_zero_tail() {
+    use ql_curves::SplicedYieldCurve;
+    let flat = FlatForwardCurve::new(Date(0), Dual2::<1>::from_value(0.));
+    for r in [-1e-20, 1e-20] {
+        let start = FlatForwardCurve::new(Date(0), Dual2::<1>::variable(r, 0));
+        let curve = SplicedYieldCurve::try_new(start, &flat, 1.).unwrap();
+        let zero = curve.zero_rate(2.);
+        assert_eq!(zero.val, 0.5 * r);
+        assert_eq!(zero.d1, [0.5]);
+        assert_eq!(zero.d2, [[0.]]);
+    }
+}
+
+#[test]
+fn composite_simple_rate_uses_integrated_carry_at_short_positive_times() {
+    use ql_curves::CompositeZeroCurve;
+    let t = 1e-15;
+    let flat = FlatForwardCurve::new(Date(0), 1e15);
+    let curve =
+        CompositeZeroCurve::try_with_compounding(&flat, &flat, |x, y| x + y, Compounding::Simple)
+            .unwrap();
+    let expected = (2. * 1_f64.exp_m1()).ln_1p();
+    assert!((curve.zero_rate(t) * t - expected).abs() < 2e-15);
+    assert!(
+        (curve.instantaneous_forward(t) * t - 2. * 1_f64.exp() / (2. * 1_f64.exp() - 1.)).abs()
+            < 1e-9
+    );
+}
+
+#[test]
+fn short_composite_forwards_follow_the_underlying_knot_side() {
+    use ql_curves::CompositeZeroCurve;
+    let flat = FlatForwardCurve::new(Date(0), Dual2::<1>::from_value(0.));
+    for (a, b) in [(1e-15, 2e-15), (1., 1_f64.next_up())] {
+        let rates = vec![
+            Dual2::variable(0.02, 0),
+            Dual2::from_value(0.03),
+            Dual2::from_value(0.01),
+        ];
+        let base = ZeroCurve::new(Date(0), vec![a, b, b * 2.], rates);
+        let curve = CompositeZeroCurve::try_new(&base, &flat, |x, y| x + y).unwrap();
+        for t in [a, a.midpoint(b), b] {
+            let f = curve.instantaneous_forward(t);
+            let want = base.instantaneous_forward(t);
+            assert!(
+                (f.val - want.val).abs() < 1e-10 * want.val.abs().max(1.),
+                "t={t} {f:?} {want:?}"
+            );
+            assert!((f.d1[0] - want.d1[0]).abs() < 1e-10 * want.d1[0].abs().max(1.));
+        }
+    }
+}
+
+#[test]
+fn forward_spreads_integrate_signed_buckets_before_rounding() {
+    let base = FlatForwardCurve::new(Date(0), 0.);
+    let signed = ForwardSpreadedCurve::try_piecewise(
+        &base,
+        vec![1., 2., 3.],
+        vec![0.125, -1e-20, -0.125],
+        ForwardSpreadInterpolation::BackwardFlat,
+    )
+    .unwrap();
+    assert_eq!(signed.integrated_spread(3.), -1e-20);
+    let curve = ForwardSpreadedCurve::try_piecewise(
+        &base,
+        vec![0., 1e-305],
+        vec![1e15, 3e15],
+        ForwardSpreadInterpolation::Linear,
+    )
+    .unwrap();
+    for t in [0.5e-305, 1e-305] {
+        let expected = 1e15 * (1. + t / 1e-305);
+        assert!((curve.zero_rate(t) / expected - 1.).abs() < 1e-14);
     }
 }

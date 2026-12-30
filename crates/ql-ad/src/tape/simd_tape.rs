@@ -162,6 +162,7 @@ impl SimdAdjointAccumulator {
             .expect("invalid output or tape mark for SIMD adjoint accumulation");
     }
     /// Fallible propagation from `out` with custom per-lane `seed` back to `tape.mark()`.
+    /// Invalid outputs and marks leave the accumulator unchanged.
     pub fn try_propagate_to_mark_with_seed(
         &mut self,
         tape: &ArenaTape<F64x8>,
@@ -169,23 +170,31 @@ impl SimdAdjointAccumulator {
         seed: F64x8,
     ) -> Result<(), &'static str> {
         let out = out.into();
+        if self.result.tape_id != 0 {
+            if self.result.tape_id != tape.tape_id {
+                return Err("SIMD adjoint accumulator belongs to a different tape");
+            }
+            if self.mark != tape.mark() {
+                return Err("SIMD tape mark changed since accumulator reset");
+            }
+        }
+        if tape.mark() > tape.len() {
+            return Err("SIMD tape mark out of bounds");
+        }
+        if !tape.contains_var(&out) {
+            return Err(if out.tape_id != tape.tape_id {
+                "cross-tape variable"
+            } else {
+                "output variable index out of bounds for tape"
+            });
+        }
         if self.result.tape_id == 0 {
             self.reset_for_mark(tape);
-        } else if self.result.tape_id != tape.tape_id {
-            return Err("SIMD adjoint accumulator belongs to a different tape");
-        } else if self.mark != tape.mark() {
-            return Err("SIMD tape mark changed since accumulator reset");
         }
         if out.idx == CONST_IDX {
             return Ok(());
         }
-        if out.tape_id != tape.tape_id {
-            return Err("cross-tape variable");
-        }
         let idx = out.idx as usize;
-        if idx >= tape.len() {
-            return Err("output variable index out of bounds for tape");
-        }
         if idx < self.mark {
             let cur = self.result.adjoints[idx];
             self.result.adjoints[idx] = seed.simd_ne(ZERO).select(cur + seed, cur);
@@ -311,6 +320,9 @@ struct ActiveSimdTape {
 
 impl ActiveSimdTape {
     fn sync_mark(&mut self) {
+        if self.tape.mark() > self.tape.len() {
+            return;
+        }
         if self.acc.result.tape_id != self.tape.tape_id || self.acc.mark != self.tape.mark() {
             self.acc.reset_for_mark(&self.tape);
         }
@@ -507,7 +519,6 @@ impl SimdTapeScope {
     ) -> Result<(), &'static str> {
         let out = out.into();
         with_active_mut(|state| {
-            state.sync_mark();
             state
                 .acc
                 .try_propagate_to_mark_with_seed(&state.tape, out, seed)
@@ -842,6 +853,25 @@ fn simd_pow(x: F64x8, y: F64x8) -> F64x8 {
     res
 }
 
+// Apply q before the final product when x^(q−1) is subnormal. Recover
+// parity from x^q and x since q−1 may round back to q.
+#[inline]
+fn simd_power_slope(x: F64x8, q: F64x8, g: F64x8, x_qm1: F64x8) -> F64x8 {
+    let slope = q * x_qm1;
+    let tiny = x_qm1.abs().simd_lt(F64x8::splat(f64::MIN_POSITIVE))
+        & x.simd_ne(ZERO)
+        & x.is_finite()
+        & q.is_finite()
+        & g.is_finite();
+    if !tiny.any() {
+        return slope;
+    }
+    let half = simd_pow(x.abs(), (q - ONE) * F64x8::splat(0.5));
+    let scaled = (q * half) * half;
+    let negative = g.is_sign_negative() ^ x.is_sign_negative();
+    tiny.select(negative.select(-scaled, scaled), slope)
+}
+
 /// Pure-SIMD `atan(x)` (`<= 2 ULP`) using exact 4-interval reduction onto `|z| <= 2 - sqrt(3)`.
 #[inline(always)]
 fn simd_atan(x: F64x8) -> F64x8 {
@@ -1075,17 +1105,20 @@ fn norm_pdf_simd(x: F64x8) -> F64x8 {
 
 #[inline(always)]
 fn div_wb(num: F64x8, den: F64x8) -> F64x8 {
-    let square = den * den;
-    let normal = square.is_normal();
-    let direct = -num / square;
-    // The partial can be representable even when the square overflows or underflows.
-    let partial = if normal.all() {
-        direct
-    } else {
-        normal.select(direct, -(num / den) / den)
-    };
+    // Reuse the quotient so an exact rescaling of the denominator
+    // has the same reciprocal factor in both partials.
+    let q = num / den;
+    let partial = q.is_normal().select(-q / den, -num / (den * den));
     let safe_zero = num.simd_eq(ZERO) & den.simd_ne(ZERO) & den.is_finite();
     safe_zero.select(ZERO, partial)
+}
+
+fn record_simd_div(a: TapeVar8, b: TapeVar8, v: F64x8, wa: F64x8, wb: F64x8) -> TapeVar8 {
+    if a.idx == b.idx && a.tape_id == b.tape_id {
+        let equal = a.val.simd_eq(b.val) & b.val.simd_ne(ZERO) & b.val.is_finite();
+        return active_binary(a, b, v, equal.select(ZERO, wa), equal.select(ZERO, wb));
+    }
+    active_binary(a, b, v, wa, wb)
 }
 
 impl TapeVar8 {
@@ -1129,13 +1162,14 @@ impl TapeVar8 {
     pub fn all_lanes_finite(self) -> bool {
         self.0.val.is_finite().all()
     }
-    /// Lane-wise `self * a + b`.
+    /// Lane-wise `self * a + b` with a single rounding of the primal.
     pub fn mul_add(self, a: Self, b: Self) -> Self {
         if b.idx != CONST_IDX {
             with_active_ref(|s| s.tape.check_parent(&b.0))
                 .expect("attempted to operate on TapeVar8 without an active SIMD tape");
         }
-        self * a + b
+        let value = StdFloat::mul_add(self.0.val, a.0.val, b.0.val);
+        active_binary(self * a, b, value, ONE, ONE)
     }
     /// Lane-wise exponential `exp(x)`.
     pub fn exp(self) -> Self {
@@ -1168,24 +1202,38 @@ impl TapeVar8 {
     }
     /// Lane-wise integer power `x^n` using `O(log |n|)` SIMD squarings and one tape node.
     pub fn powi(self, n: i32) -> Self {
+        let x = self.0.val;
+        let nf = F64x8::splat(f64::from(n));
         match n {
             0 => Self::one(),
             1 => self,
             -1 => 1.0 / self,
             n if n > 0 => {
-                let x_nm1 = simd_powu(self.0.val, (n - 1) as u32);
-                active_unary(self, x_nm1 * self.0.val, F64x8::splat(f64::from(n)) * x_nm1)
+                let x_nm1 = simd_powu(x, (n - 1) as u32);
+                let mut w = nf * x_nm1;
+                let tiny = x_nm1.abs().simd_lt(F64x8::splat(f64::MIN_POSITIVE)) & x.simd_ne(ZERO);
+                if n > 2 && tiny.any() {
+                    // Apply n before the final product can underflow.
+                    let half = simd_powu(x, (n - 1) as u32 / 2);
+                    let rest = if n % 2 == 0 { half * x } else { half };
+                    w = tiny.select((nf * half) * rest, w);
+                }
+                active_unary(self, x_nm1 * x, w)
             }
             n => {
-                let p = simd_powu(self.0.val, n.unsigned_abs());
-                let v = ONE / p;
-                let px = p * self.0.val;
-                let nf = F64x8::splat(f64::from(n));
-                active_unary(
-                    self,
-                    v,
-                    px.is_finite().select(nf / px, nf * (v / self.0.val)),
-                )
+                let p = simd_powu(x, n.unsigned_abs());
+                let mut v = ONE / p;
+                let px = p * x;
+                let mut w = px.is_finite().select(nf / px, (nf * v) / x);
+                let overflow = p.is_infinite() & x.is_finite();
+                if overflow.any() {
+                    // The reciprocal and its derivative can still be representable.
+                    let half = ONE / simd_powu(x, n.unsigned_abs() / 2);
+                    let rest = if n % 2 == 0 { half } else { half / x };
+                    v = overflow.select(half * rest, v);
+                    w = overflow.select((nf * rest) * (half / x), w);
+                }
+                active_unary(self, v, w)
             }
         }
     }
@@ -1214,7 +1262,7 @@ impl TapeVar8 {
             safe_div.select(g / x, simd_pow(x, F64x8::splat(p - 1.0)))
         };
         let zero_smooth = x.simd_eq(ZERO) & Mask::splat(p > 1.0);
-        let w = zero_smooth.select(ZERO, pv * x_pm1);
+        let w = zero_smooth.select(ZERO, simd_power_slope(x, pv, g, x_pm1));
         active_unary(self, g, w)
     }
     /// Lane-wise variable power `self^p` with pure-SIMD primal and reverse-mode adjoints.
@@ -1234,12 +1282,17 @@ impl TapeVar8 {
         let q_eq_0 = q.simd_eq(ZERO);
         let q_eq_1 = q.simd_eq(ONE);
         let x_eq_0 = x.simd_eq(ZERO);
-        let wx_raw = (x_eq_0 & q.simd_gt(ONE)).select(ZERO, q * x_qm1);
+        let wx_raw = (x_eq_0 & q.simd_gt(ONE)).select(ZERO, simd_power_slope(x, q, g, x_qm1));
         let wx = q_eq_0.select(ZERO, q_eq_1.select(ONE, wx_raw));
 
         let x_pos = x.simd_gt(ZERO);
         let ln_x = <F64x8 as SimdReal>::ln(x_pos.select(x, ONE));
-        let wp_pos = g.simd_eq(ZERO).select(ZERO, g * ln_x);
+        let mut wp_pos = g.simd_eq(ZERO).select(ZERO, g * ln_x);
+        let tiny = x_pos & x.is_finite() & q.is_finite() & g.abs().simd_lt(min_pos);
+        if tiny.any() {
+            let half = simd_pow(x, q * F64x8::splat(0.5));
+            wp_pos = tiny.select((ln_x * half) * half, wp_pos);
+        }
         let wp_zero = (q.simd_gt(ZERO) & q.is_finite()).select(
             ZERO,
             q_eq_0.select(
@@ -1341,26 +1394,14 @@ impl TapeVar8 {
     }
     /// Lane-wise C2 quintic smooth Heaviside step centered at `threshold` with half-width
     /// `half_width`, matching [`crate::Real::smooth_heaviside_c2`].
+    #[inline]
     pub fn smooth_heaviside_c2(self, threshold: Self, half_width: f64) -> Self {
         let diff = self.0.val - threshold.0.val;
         if half_width <= 0.0 {
             return Self::from_simd(diff.simd_ge(ZERO).select(ONE, ZERO));
         }
-        let hw = F64x8::splat(half_width);
-        let u = diff / hw;
-        let le_m1 = u.simd_le(NEG_ONE);
-        let ge_p1 = u.simd_ge(ONE);
-        let in_band = !(le_m1 | ge_p1);
-        let u_band = in_band.select(u, ZERO);
-        let u2 = u_band * u_band;
-        let poly = F64x8::splat(0.5)
-            + u_band
-                * (F64x8::splat(15.0 / 16.0)
-                    + u2 * (F64x8::splat(-5.0 / 8.0) + u2 * F64x8::splat(3.0 / 16.0)));
-        let one_m_u2 = ONE - u2;
-        let slope = (F64x8::splat(15.0 / 16.0) * (one_m_u2 * one_m_u2)) / hw;
-        let v = le_m1.select(ZERO, ge_p1.select(ONE, poly));
-        let w = in_band.select(slope, ZERO);
+        let (v, g) = crate::smooth_c2_simd(diff, half_width);
+        let w = g / F64x8::splat(half_width);
         active_binary(self, threshold, v, w, -w)
     }
     /// Branchless lane-wise minimum matching IEEE-754 `f64::min` (`minNum`) semantics.
@@ -1420,13 +1461,13 @@ impl Neg for TapeVar8 {
 }
 
 macro_rules! impl_binary_ops {
-    ($($trait:ident::$method:ident, $assign:ident::$amethod:ident => ($v:expr, $wa:expr, $wb:expr));+ $(;)?) => {
+    ($($trait:ident::$method:ident, $assign:ident::$amethod:ident => ($record:ident, $v:expr, $wa:expr, $wb:expr));+ $(;)?) => {
         $(
             impl $trait for TapeVar8 {
                 type Output = Self;
                 fn $method(self, o: Self) -> Self {
                     let (a, b) = (self.0.val, o.0.val);
-                    active_binary(self, o, ($v)(a, b), ($wa)(a, b), ($wb)(a, b))
+                    $record(self, o, ($v)(a, b), ($wa)(a, b), ($wb)(a, b))
                 }
             }
             impl $trait<F64x8> for TapeVar8 {
@@ -1463,8 +1504,8 @@ macro_rules! impl_binary_ops {
 }
 
 impl_binary_ops!(
-    Add::add, AddAssign::add_assign => (|a, b| a + b, |_, _| ONE,     |_, _| ONE);
-    Sub::sub, SubAssign::sub_assign => (|a, b| a - b, |_, _| ONE,     |_, _| NEG_ONE);
-    Mul::mul, MulAssign::mul_assign => (|a, b| a * b, |_, b| b,       |a, _| a);
-    Div::div, DivAssign::div_assign => (|a, b| a / b, |_, b| ONE / b, div_wb);
+    Add::add, AddAssign::add_assign => (active_binary, |a, b| a + b, |_, _| ONE,     |_, _| ONE);
+    Sub::sub, SubAssign::sub_assign => (active_binary, |a, b| a - b, |_, _| ONE,     |_, _| NEG_ONE);
+    Mul::mul, MulAssign::mul_assign => (active_binary, |a, b| a * b, |_, b| b,       |a, _| a);
+    Div::div, DivAssign::div_assign => (record_simd_div, |a, b| a / b, |_, b| ONE / b, div_wb);
 );

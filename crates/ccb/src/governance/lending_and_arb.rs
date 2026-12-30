@@ -340,6 +340,84 @@ pub(super) fn lending_resolved_cash(quantity: u64, amount: f64) -> Result<u128, 
     )
 }
 
+pub(super) fn lending_repayment(principal: Fen, fraction: f64) -> Result<Fen, CbPricingError> {
+    inst_decimal(fraction)?.scaled_floor(principal)
+}
+
+fn lending_principal(contract: &ResolvedConvertibleBond) -> Result<Fen, CbPricingError> {
+    let history = contract.principal_history();
+    let basis = if history.is_empty() {
+        contract.state.outstanding_principal
+    } else {
+        contract.spec.spec.face_per_unit
+    };
+    let mut principal = crate::state::cash_proceeds_fen(1, basis, 0.)
+        .ok_or_else(|| invalid("CB principal overflow"))?;
+    for (_, fraction) in history {
+        principal = inst_sub(principal, lending_repayment(principal, fraction)?)?;
+    }
+    Ok(principal)
+}
+
+/// Scale a quote by the live principal before rounding once to fen.
+pub(super) fn lending_bond_cash(
+    units: u64,
+    principal: Fen,
+    quote: f64,
+    basis: f64,
+) -> Result<Fen, CbPricingError> {
+    let price = inst_decimal(quote)?;
+    let basis = inst_decimal(basis)?;
+    crate::state::rational_product_floor(
+        &[
+            u128::from(units),
+            principal,
+            price.numerator,
+            basis.denominator,
+        ],
+        &[price.denominator, basis.numerator],
+    )
+    .ok_or_else(|| invalid("bond cash overflow"))
+}
+
+fn lending_exercise_cash(
+    contract: &ResolvedConvertibleBond,
+    event: &crate::events::ResolvedEvent,
+    principal: Fen,
+    units: u64,
+) -> Result<Fen, CbPricingError> {
+    use crate::resolve::ClauseOwner;
+    let spec = &contract.spec.spec;
+    let quote = match crate::resolve::clause_owner(contract, event)? {
+        ClauseOwner::Call(i) => spec.issuer_calls.get(i).map(|call| call.price),
+        ClauseOwner::Put(i) => spec.holder_puts.get(i).map(|put| put.price),
+        ClauseOwner::Reset(_) => None,
+    }
+    .ok_or_else(|| invalid("no live exercise quote"))?;
+    lending_bond_cash(units, principal, quote, spec.face_per_unit)
+}
+
+fn lending_coupon_cash(
+    contract: &ResolvedConvertibleBond,
+    state: &CbInstitutionalLendingState,
+    date: Date,
+) -> Result<(u128, u128), CbPricingError> {
+    let (mut owned, mut outside) = (0, 0);
+    for event in contract.events_on(date) {
+        if matches!(event.kind, EventKind::Coupon) {
+            owned = lending_add(
+                owned,
+                lending_resolved_cash(state.active_bonds, event.cash_amount)?,
+            )?;
+            outside = lending_add(
+                outside,
+                lending_resolved_cash(state.external_bonds, event.cash_amount)?,
+            )?;
+        }
+    }
+    Ok((owned, outside))
+}
+
 pub(super) fn lending_maturity(
     contract: &ResolvedConvertibleBond,
 ) -> Result<(Date, f64), CbPricingError> {
@@ -431,6 +509,7 @@ pub(super) fn lending_nominal_ratio(
 /// One immutable session transaction. Trading precedes after-close governance;
 /// announcements can change tomorrow's recall, never today's elapsed execution.
 /// The node supplies resolved rights and a finite executable quote book.
+/// Future principal repayments require the multi-block ownership and payment schedules.
 pub fn advance_cb_institutional_lending_state(
     contract: &ResolvedConvertibleBond,
     terms: &CbInstitutionalLendingTerms,
@@ -480,10 +559,10 @@ pub fn advance_cb_institutional_lending_state(
     }
     if contract.event_book.events.iter().any(|e| {
         e.date >= contract.valuation_date
-            && matches!(
+            && (matches!(
                 e.kind,
                 EventKind::CorporateAction(_) | EventKind::MandatoryConversion
-            )
+            ) || is_partial_redemption(contract, e))
     }) {
         return Err(CbPricingError::UnsupportedClause("normalize corporate/mandatory events into lending titles before using this session kernel".into()));
     }
@@ -506,8 +585,7 @@ pub fn advance_cb_institutional_lending_state(
     {
         return Err(invalid("borrow offer identities must be unique"));
     }
-    let principal = crate::state::cash_proceeds_fen(1, contract.state.outstanding_principal, 0.0)
-        .ok_or_else(|| invalid("CB principal overflow"))?;
+    let principal = lending_principal(contract)?;
     if principal == 0 {
         return Err(invalid("lending kernel requires live principal"));
     }
@@ -642,25 +720,15 @@ pub fn advance_cb_institutional_lending_state(
             let owned_principal_recovery =
                 crate::state::rational_product_floor(&[owned_debt, rn], &[rd])
                     .ok_or_else(|| invalid("default recovery overflow"))?;
-            let mut due_coupon = 0;
-            let mut owned_coupon = 0;
-            if spec.default_terms.accrued_coupon {
-                for e in contract
-                    .events_on(date)
-                    .iter()
-                    .filter(|e| matches!(e.kind, EventKind::Coupon))
-                {
-                    owned_coupon = lending_add(
-                        owned_coupon,
-                        lending_resolved_cash(state.active_bonds, e.cash_amount)?,
-                    )?;
-                    due_coupon = lending_add(
-                        due_coupon,
-                        lending_resolved_cash(before_bonds, e.cash_amount)?,
-                    )?;
-                }
-            }
-            let claim = lending_add(principal_recovery, due_coupon)?;
+            let (owned_coupon, outside_coupon) = if spec.default_terms.accrued_coupon {
+                lending_coupon_cash(contract, &state, date)?
+            } else {
+                (0, 0)
+            };
+            let claim = lending_add(
+                principal_recovery,
+                lending_add(owned_coupon, outside_coupon)?,
+            )?;
             let owned_claim = lending_add(owned_principal_recovery, owned_coupon)?;
             let recovery = claim.min(state.issuer_cash_fen);
             let owned_recovery = if claim == 0 {
@@ -696,19 +764,10 @@ pub fn advance_cb_institutional_lending_state(
         }
     }
     if !state.issuer_defaulted {
-        for e in contract.events_on(date) {
-            if matches!(e.kind, EventKind::Coupon) {
-                let coupon =
-                    crate::state::cash_proceeds_fen(state.active_bonds, e.cash_amount, 0.0)
-                        .ok_or_else(|| invalid("coupon overflow"))?;
-                lending_issuer_pay(&mut state, coupon)?;
-                let external_coupon =
-                    crate::state::cash_proceeds_fen(state.external_bonds, e.cash_amount, 0.0)
-                        .ok_or_else(|| invalid("outside coupon overflow"))?;
-                lending_issuer_debit(&mut state, external_coupon)?;
-                paid = lending_add(paid, external_coupon)?;
-            }
-        }
+        let (owned, outside) = lending_coupon_cash(contract, &state, date)?;
+        lending_issuer_pay(&mut state, owned)?;
+        lending_issuer_debit(&mut state, outside)?;
+        paid = lending_add(paid, outside)?;
     }
     let actual_dividend = lending_cash(
         lending_shares(
@@ -919,23 +978,21 @@ pub fn advance_cb_institutional_lending_state(
     }
     if action.holder_put_bonds > 0 {
         let put = contract
-            .spec
-            .spec
-            .holder_puts
+            .live_events_on(date)
             .iter()
-            .find(|p| date >= p.start_date && date <= p.end_date)
+            .find(|e| matches!(e.kind, EventKind::HolderPut { .. }))
             .ok_or_else(|| invalid("no live put clause"))?;
         if !node.put_eligible
             || action.holder_put_bonds > state.active_bonds
-            || put.notice_days != 0
-            || (state.call_notice_deadline.is_some() && !put_precedes_call(contract))
+            || contract.exercise_settlement_date(put) != date
+            || (state.call_notice_deadline.is_some()
+                && !contract.event_book.conflict_policy.put_precedes_call())
         {
             return Err(invalid(
                 "put unavailable; delayed cash puts require a separate pending cash claim",
             ));
         }
-        let amount = crate::state::cash_proceeds_fen(action.holder_put_bonds, put.price, 0.0)
-            .ok_or_else(|| invalid("put cash overflow"))?;
+        let amount = lending_exercise_cash(contract, put, principal, action.holder_put_bonds)?;
         lending_issuer_pay(&mut state, amount)?;
         state.active_bonds -= action.holder_put_bonds;
         retired_bonds = lending_shares(retired_bonds, action.holder_put_bonds)?;
@@ -1025,32 +1082,21 @@ pub fn advance_cb_institutional_lending_state(
         CbLendingBoardAction::Hold => None,
         CbLendingBoardAction::Call { deadline } => {
             let call = contract
-                .spec
-                .spec
-                .issuer_calls
+                .live_events_on(date)
                 .iter()
-                .find(|c| date >= c.start_date && date <= c.end_date)
+                .find(|e| matches!(e.kind, EventKind::IssuerCall { .. }))
                 .ok_or_else(|| invalid("no live call clause"))?;
             if !node.call_eligible
                 || state.call_notice_deadline.is_some()
                 || deadline <= date
                 || deadline > maturity_date
-                || deadline
-                    < contract
-                        .calendar
-                        .advance_business_days(date, call.notice_days)?
-                || call.hard_protection_until.is_some_and(|d| date < d)
-                || call
-                    .call_waivers
-                    .iter()
-                    .any(|w| date >= w.start_date && date <= w.end_date)
+                || deadline < contract.exercise_settlement_date(call)
                 || !contract.calendar.is_business_day(deadline)?
             {
                 return Err(invalid("call needs a resolved future session deadline"));
             }
             state.call_notice_deadline = Some(deadline);
-            state.call_cash_per_bond_fen = crate::state::cash_proceeds_fen(1, call.price, 0.0)
-                .ok_or_else(|| invalid("call cash overflow"))?;
+            state.call_cash_per_bond_fen = lending_exercise_cash(contract, call, principal, 1)?;
             if terms.call_triggers_lender_recall {
                 lending_recall_all(
                     &mut state,
@@ -1126,8 +1172,12 @@ pub fn advance_cb_institutional_lending_state(
             if state.call_notice_deadline == Some(date) {
                 lending_cash(quantity, state.call_cash_per_bond_fen)
             } else {
-                crate::state::cash_proceeds_fen(quantity, maturity_cash, 0.0)
-                    .ok_or_else(|| invalid("resolved redemption overflow"))
+                lending_bond_cash(
+                    quantity,
+                    principal,
+                    maturity_cash,
+                    contract.state.outstanding_principal,
+                )
             }
         };
         let amount = amount_for(state.active_bonds)?;
@@ -1971,6 +2021,7 @@ pub struct CbLoanCorporateRuleV10 {
 }
 #[derive(Clone, Debug)]
 pub struct CbCouponRecordV10 {
+    /// Index in the resolved coupon schedule, including historical payments.
     pub coupon_index: usize,
     pub record_at: InstitutionalInstant,
 }
@@ -2048,6 +2099,8 @@ pub struct CbMultiBlockLendingGameConfig {
     pub legal: CbLendingLegalTermsV10,
     pub initial: CbMultiBlockLendingState,
     pub corporate_actions: Vec<CbCorporateActionScheduleV10>,
+    /// Optional entitlement times, at most one per coupon and no later than
+    /// the payment open. The payment open is the default record time.
     pub coupon_records: Vec<CbCouponRecordV10>,
     pub loan_corporate_rules: Vec<CbLoanCorporateRuleV10>,
     pub max_actions_per_stage: usize,
@@ -2129,6 +2182,12 @@ impl ExactRatio {
     pub fn checked(&self) -> Result<Self, CbPricingError> {
         Self::new(self.numerator, self.denominator)
     }
+    // Only the settled cash has to fit in Fen, even when the unreduced
+    // product or the numerator of the exact rational exceeds that range.
+    pub(super) fn scaled_floor(&self, amount: Fen) -> Result<Fen, CbPricingError> {
+        crate::state::rational_product_floor(&[amount, self.numerator], &[self.denominator])
+            .ok_or_else(|| invalid("invalid ratio or cash overflow"))
+    }
     pub fn times(&self, other: &Self) -> Result<Self, CbPricingError> {
         let a = self.checked()?;
         let b = other.checked()?;
@@ -2139,32 +2198,57 @@ impl ExactRatio {
             inst_mul(a.denominator / h, b.denominator / g)?,
         )
     }
+    // Combine reduced nonnegative magnitudes, returning the result's sign.
+    // The common denominator and cross products can overflow even when
+    // the reduced amount fits the public ledger.
+    pub(super) fn net(&self, b: &Self, subtract: bool) -> Option<(bool, Self)> {
+        use num_traits::{Signed, ToPrimitive};
+        let g = inst_gcd(self.denominator, b.denominator);
+        let x = self.numerator.checked_mul(b.denominator / g);
+        let y = b.numerator.checked_mul(self.denominator / g);
+        let d = self.denominator.checked_mul(b.denominator / g);
+        if let (Some(x), Some(y), Some(d)) = (x, y, d)
+            && let Some(n) = if subtract {
+                Some(x.abs_diff(y))
+            } else {
+                x.checked_add(y)
+            }
+        {
+            return Some((subtract && x < y, Self::new(n, d).ok()?));
+        }
+        let a = self.wide();
+        let b = b.wide();
+        let net = if subtract { a - b } else { a + b };
+        Some((
+            net.is_negative(),
+            Self {
+                numerator: net.numer().abs().to_u128()?,
+                denominator: net.denom().to_u128()?,
+            },
+        ))
+    }
+    pub(crate) fn wide(&self) -> num_rational::BigRational {
+        num_rational::BigRational::new(self.numerator.into(), self.denominator.into())
+    }
     pub fn plus(&self, other: &Self) -> Result<Self, CbPricingError> {
-        let a = self.checked()?;
-        let b = other.checked()?;
-        let g = inst_gcd(a.denominator, b.denominator);
-        Self::new(
-            inst_add(
-                inst_mul(a.numerator, b.denominator / g)?,
-                inst_mul(b.numerator, a.denominator / g)?,
-            )?,
-            inst_mul(a.denominator, b.denominator / g)?,
-        )
+        self.checked()?
+            .net(&other.checked()?, false)
+            .map(|(_, x)| x)
+            .ok_or_else(|| invalid("lending money overflow"))
     }
     pub fn minus(&self, other: &Self) -> Result<Self, CbPricingError> {
-        let a = self.checked()?;
-        let b = other.checked()?;
-        let g = inst_gcd(a.denominator, b.denominator);
-        Self::new(
-            inst_sub(
-                inst_mul(a.numerator, b.denominator / g)?,
-                inst_mul(b.numerator, a.denominator / g)?,
-            )?,
-            inst_mul(a.denominator, b.denominator / g)?,
-        )
+        let (negative, value) = self
+            .checked()?
+            .net(&other.checked()?, true)
+            .ok_or_else(|| invalid("lending money overflow"))?;
+        if negative {
+            return Err(inst_action("unfunded cash or inventory"));
+        }
+        Ok(value)
     }
     pub fn floor(&self) -> Result<u128, CbPricingError> {
-        Ok(self.checked()?.numerator / self.checked()?.denominator)
+        let r = self.checked()?;
+        Ok(r.numerator / r.denominator)
     }
     pub fn whole(&self) -> Result<u64, CbPricingError> {
         let r = self.checked()?;
@@ -2176,7 +2260,7 @@ impl ExactRatio {
         u64::try_from(r.numerator).map_err(|_| invalid("share quantity overflow"))
     }
 }
-pub(super) fn inst_decimal(x: f64) -> Result<ExactRatio, CbPricingError> {
+pub(crate) fn inst_decimal(x: f64) -> Result<ExactRatio, CbPricingError> {
     let (n, d) = crate::state::decimal_ratio(x).ok_or_else(|| invalid("invalid exact decimal"))?;
     ExactRatio::new(n, d)
 }

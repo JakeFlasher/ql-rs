@@ -1,8 +1,6 @@
 //! Dated arithmetic average-price and average-strike Heston options with matched geometric controls.
-use crate::{
-    DatedForwardStartError, HestonEquityMarket,
-    dated_heston_forward_start::{log_ratio, per_unit},
-};
+use crate::{DatedForwardStartError, HestonEquityMarket, dated_heston_forward_start::per_unit};
+use ql_ad::{ScaledJetCoeff as Wide, sum_products};
 use ql_instruments::{DatedEquityIndex, EquityFixings, EquityReturnType, OptionType};
 use ql_mc::{
     BridgeOrdering, HestonQeError, HestonQeStep, MonteCarloMoments, PhiloxRng, SobolFamily,
@@ -288,14 +286,18 @@ impl DatedArithmeticHestonAsian {
         let total = self.fixings.len() as f64;
         let known = self.fixings.partition_point(|&d| d <= t);
         let remaining = &self.fixings[known..];
-        let mut past = Sum::default();
+        // Sum the observations against a single strike before division.
+        // Individually subtracting K can erase an entire small fixing.
+        let share = Wide::from_f64(1.) / total;
+        let mut cash = Vec::with_capacity(known + 1);
         for &date in &self.fixings[..known] {
-            past.add((m.observation(t, date, history)? - self.strike) / total);
+            cash.push((share, [m.observation(t, date, history)?, 1.]));
         }
-        let past = finite(past.value())?;
+        cash.push((-share, [self.strike, known as f64]));
+        let past = finite(sum_products(&cash))?;
         let fraction = remaining.len() as f64 / total;
-        // fraction*K_eff = fraction*K − Σ_fixed(S_fix − K)/N.
-        let k_budget = fraction.mul_add(self.strike, -past);
+        cash[known] = (-share, [self.strike, total]);
+        let k_budget = finite(-sum_products(&cash))?;
         if k_budget <= 0. && !self.side.is_call() {
             return fixed(0.);
         }
@@ -306,7 +308,7 @@ impl DatedArithmeticHestonAsian {
                 .relative_discount(t, self.payment)
                 .map_err(DatedForwardStartError::from)?
         };
-        let discounted = |x: f64| self.notional * (df * x);
+        let discounted = |x: f64| (Wide::from_f64(x) * df * self.notional).to_f64();
         let side = if self.side.is_call() { 1. } else { -1. };
         if remaining.is_empty() {
             return fixed(discounted((side * past).max(0.)));
@@ -322,17 +324,11 @@ impl DatedArithmeticHestonAsian {
         let mut net = Sum::default();
         net.add(past);
         for &(date, mult) in &dates {
-            let df = m
-                .funding
-                .relative_discount(t, date)
-                .map_err(DatedForwardStartError::from)?;
-            let dq = m
-                .dividends
-                .relative_discount(t, date)
-                .map_err(DatedForwardStartError::from)?;
-            let ell = log_ratio(dq, df);
+            let (df, dq, ell) = m.carry(t, date)?;
             let kd = self.strike * df;
-            let forward_minus_strike = if kd.is_normal() {
+            let forward_minus_strike = if ell.abs() < 0.01 {
+                m.spot.mul_add(ell.exp_m1(), m.spot - self.strike)
+            } else if kd.is_normal() {
                 // Preserve a small S0*Q - K*P before dividing by P.
                 (m.spot.mul_add(dq, -kd) - self.strike.mul_add(df, -kd)) / df
             } else if ell.abs() < 0.5 {
@@ -359,10 +355,8 @@ impl DatedArithmeticHestonAsian {
             }
             return fixed(discounted((side * finite(net.value())?).max(0.)));
         }
-        let scale = finite(self.notional * k_budget)?;
-        if scale <= 0. {
-            return Err(ArithmeticAsianError::Numerical);
-        }
+        // The control and path residual share one payment-date discount.
+        let scale = Wide::from_f64(self.notional) * k_budget * df;
         let years = |d| m.model_clock.year_fraction(t, d, None, None);
         let times: Vec<_> = dates.iter().map(|&(d, _)| years(d)).collect();
         if times.iter().any(|&v| !v.is_finite() || v <= 0.)
@@ -373,7 +367,7 @@ impl DatedArithmeticHestonAsian {
         if dates.len() > 1 {
             sampling.validate(dates.len())?;
         }
-        let (mut center, mut numerical, mut evaluations) = (0., 0., 0);
+        let (mut center, mut numerical, mut evaluations) = (Wide::ZERO, 0., 0);
         if control || dates.len() == 1 {
             let mut ts = Vec::with_capacity(remaining.len());
             let mut forwards = Vec::with_capacity(ts.capacity());
@@ -386,11 +380,8 @@ impl DatedArithmeticHestonAsian {
                 strike: 1.,
                 expiry_time: years(self.exercise),
                 payment_time: years(self.payment),
-                discount_expiry: m
-                    .funding
-                    .relative_discount(t, self.exercise)
-                    .map_err(DatedForwardStartError::from)?,
-                discount_payment: df,
+                discount_expiry: 1.,
+                discount_payment: 1.,
                 observed_count: 0,
                 observed_log_sum: 0.,
                 fixing_times: &ts,
@@ -399,12 +390,12 @@ impl DatedArithmeticHestonAsian {
             let v = asian
                 .price(p, self.side.is_call(), per_unit(integration, scale)?)
                 .map_err(DatedForwardStartError::from)?;
-            center = finite(scale * v.price)?;
-            numerical = finite(scale * v.estimated_error)?;
+            center = scale * v.price;
+            numerical = finite((scale * v.estimated_error).to_f64())?;
             evaluations = v.evaluations;
             if dates.len() == 1 {
                 return Ok(Estimate {
-                    price: center,
+                    price: finite(center.to_f64())?,
                     standard_error: 0.,
                     estimated_integration_error: numerical,
                     evaluations,
@@ -441,8 +432,8 @@ impl DatedArithmeticHestonAsian {
         };
         let (mean, stderr, groups) = sampling.sample(&times, &law)?;
         Ok(Estimate {
-            price: finite(center + scale * (df * mean))?,
-            standard_error: finite(scale * (df * stderr))?,
+            price: finite((center + scale * mean).to_f64())?,
+            standard_error: finite((scale * stderr).to_f64())?,
             estimated_integration_error: numerical,
             evaluations,
             groups,
@@ -487,7 +478,7 @@ impl ResidualLaw<'_> {
                 [z[0], z[1]]
             })?;
             stats
-                .push(value)
+                .push_pair(value[0], value[1])
                 .map_err(|_| ArithmeticAsianError::Numerical)?;
         }
         stats
@@ -499,7 +490,7 @@ impl ResidualLaw<'_> {
         observations: &mut [[f64; P]],
         signs: [f64; P],
         mut normals: impl FnMut(usize) -> [f64; 2],
-    ) -> Result<f64> {
+    ) -> Result<[f64; P]> {
         let (mut v, mut log_price, mut first) =
             ([self.initial_variance; P], [Sum::default(); P], [0.; P]);
         let mut ctr = 0;
@@ -528,10 +519,10 @@ impl ResidualLaw<'_> {
                 observations[h][i] = log_price[i].value() + relative;
             }
         }
-        let mut paired = 0.;
+        let mut payouts = [0.; P];
         for i in 0..P {
             if let Some(f) = &self.floating {
-                paired += f.cash(self, observations, i)? / P as f64;
+                payouts[i] = f.cash(self, observations, i)?;
                 continue;
             }
             let mut mu = Sum::default();
@@ -560,10 +551,10 @@ impl ResidualLaw<'_> {
             } else {
                 -(-g).max(0.).min(gap)
             };
-            paired += (1.0 / P as f64) * cash;
+            payouts[i] = finite(cash)?;
         }
 
-        finite(paired)
+        Ok(payouts)
     }
 }
 

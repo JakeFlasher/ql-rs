@@ -3,8 +3,8 @@
 
 use super::bs_call_put;
 use crate::bond::InstrumentError;
-use ql_ad::Real;
-use ql_curves::YieldTermStructure;
+use ql_ad::{Real, ScaledJetCoeff as Wide};
+use ql_curves::{YieldTermStructure, log_discount_ratio};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -16,7 +16,41 @@ pub struct CashOrProportionalDividend<T: Real = f64> {
     pub proportional_yield: T,
 }
 
+fn apply_carry<T: Real>(value: T, growth: T) -> T {
+    if growth.val().abs() < 700. {
+        value * growth.exp()
+    } else {
+        let w = Wide::from_log_product(1., growth.val());
+        T::sum_products(&[(w, [value, (growth - growth.val()).exp()])])
+    }
+}
+
 impl<T: Real> CashOrProportionalDividend<T> {
+    fn ex_spot(&self, cum: T, cash: T) -> T {
+        let p = self.proportional_yield;
+        if p.val() == 0. || cash.val() == 0. {
+            return cum * (T::one() - p) - cash;
+        }
+        // A combined distribution can leave less than a tick of equity.
+        let w = Wide::from_f64(1.);
+        T::sum_products(&[(w, [cum, T::one()]), (-w, [cum, p]), (-w, [cash, T::one()])])
+    }
+
+    fn discounted(&self, valuation_time: f64, df0: T, curve: &impl YieldTermStructure<T>) -> T {
+        if self.cash_amount.val() == 0. && !self.cash_amount.has_nonzero_derivative_lanes() {
+            return T::zero();
+        }
+        let df = curve.discount_factor(self.ex_time);
+        if df.val().is_normal() && df0.val().is_normal() {
+            ql_math::scaled_math::mul_ratio(self.cash_amount, df, df0)
+        } else {
+            apply_carry(
+                self.cash_amount,
+                log_discount_ratio(curve, self.ex_time, df, valuation_time, df0),
+            )
+        }
+    }
+
     pub fn cash(ex_time: f64, cash_amount: T) -> Self {
         Self {
             ex_time,
@@ -57,7 +91,7 @@ impl<T: Real> DividendSchedule<T> {
             .iter()
             .filter(|ev| ev.ex_time > valuation_time && ev.ex_time <= horizon_time)
             .fold(T::zero(), |acc, ev| {
-                acc + ev.cash_amount * discount_curve.discount_factor(ev.ex_time) / df0
+                acc + ev.discounted(valuation_time, df0, discount_curve)
             })
     }
 
@@ -68,6 +102,8 @@ impl<T: Real> DividendSchedule<T> {
             .fold(T::one(), |acc, ev| acc * (T::one() - ev.proportional_yield))
     }
 
+    /// Apply each event in ex-date order. A combined event pays its
+    /// percentage of the cum value followed by cash. Ties keep input order.
     pub fn prepaid_forward_spot(
         &self,
         spot: T,
@@ -75,9 +111,15 @@ impl<T: Real> DividendSchedule<T> {
         horizon_time: f64,
         discount_curve: &impl YieldTermStructure<T>,
     ) -> T {
-        (spot * self.cumulative_proportional_factor(valuation_time, horizon_time)
-            - self.escrowed_pv(valuation_time, horizon_time, discount_curve))
-        .max_val(T::zero())
+        let df0 = discount_curve.discount_factor(valuation_time);
+        self.events
+            .iter()
+            .filter(|ev| ev.ex_time > valuation_time && ev.ex_time <= horizon_time)
+            .fold(spot, |cum, ev| {
+                let cash = ev.discounted(valuation_time, df0, discount_curve);
+                ev.ex_spot(cum, cash)
+            })
+            .max_val(T::zero())
     }
 }
 
@@ -109,6 +151,8 @@ impl<T: Real> EquitySpec<T> {
         risk_free_rate - self.continuous_dividend_yield - self.borrow_rate
     }
 
+    /// Escrowed model. Continuous dividends and borrow apply to the net
+    /// prepaid equity after accounting for the ordered discrete events.
     pub fn forward_price(
         &self,
         valuation_time: f64,
@@ -122,9 +166,189 @@ impl<T: Real> EquitySpec<T> {
             maturity_time,
             discount_curve,
         );
-        let df_ratio = discount_curve.discount_factor(maturity_time)
-            / discount_curve.discount_factor(valuation_time);
-        prepaid / df_ratio * (-(self.continuous_dividend_yield + self.borrow_rate) * dt).exp()
+        let growth = log_discount_ratio(
+            discount_curve,
+            valuation_time,
+            discount_curve.discount_factor(valuation_time),
+            maturity_time,
+            discount_curve.discount_factor(maturity_time),
+        ) - (self.continuous_dividend_yield + self.borrow_rate) * dt;
+        apply_carry(prepaid, growth)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ShareIssue<T> {
+    old: T,
+    units: T,
+    ratio: T,
+}
+
+impl<T: Real> ShareIssue<T> {
+    fn new(old: T, units: T, ratio: T) -> Self {
+        Self { old, units, ratio }
+    }
+
+    fn terms(self) -> [T; 3] {
+        [self.old, self.units, self.ratio]
+    }
+
+    fn inverse_shares(self) -> Wide {
+        Wide::from_f64(1.)
+            / (Wide::from_f64(self.old.val()) + Wide::from_f64(self.units.val()) * self.ratio.val())
+    }
+
+    // (N S + N g C + M (B + K)) / (N + M g). Keep contributions in
+    // share units until the final division, including the option multiplier.
+    #[cold]
+    fn per_share(self, stock: T, call: T, cash: T, debt: T) -> T {
+        let [n, m, g] = self.terms();
+        let [n0, m0, g0, s0, c0, b0, k0] =
+            [n, m, g, stock, call, cash, debt].map(|x| Wide::from_f64(x.val()));
+        let w = self.inverse_shares();
+        let base = ((n0 * s0 + n0 * g0 * c0 + m0 * b0 + m0 * k0) * w).to_f64();
+        if T::derivative_order() == 0 {
+            return T::from_f64(base);
+        }
+        let [dn, dm, dg, ds, dc, db, dk] = [n, m, g, stock, call, cash, debt].map(|x| x - x.val());
+        let one = T::one();
+        // Subtract the base quote symbolically. A rounded retention of
+        // one must still have a live sensitivity to existing shares.
+        let z = w * w;
+        let transfer = z * (g0 * s0 - b0 - k0);
+        let option = z * g0 * c0;
+        let rhs = T::sum_products(&[
+            (w, [n, one, ds]),
+            (w, [n, g, dc]),
+            (w, [m, one, db]),
+            (w, [m, one, dk]),
+            (transfer * m0, [dn, one, one]),
+            (-transfer * n0, [dm, one, one]),
+            (option * m0, [dn, g, one]),
+            (-option * n0, [dm, g, one]),
+            (z * n0 * c0, [dg, n, one]),
+            (-z * (n0 * s0 + m0 * (b0 + k0)), [dg, m, one]),
+        ]);
+        self.project_change(base, w, rhs)
+    }
+
+    // Multiply the change by D₀/D, where D = N + M g. Each correction
+    // restores one derivative order without forming the reciprocal as T.
+    fn project_change(self, base: f64, w: Wide, rhs: T) -> T {
+        let [n, m, g] = self.terms();
+        let [dn, dm, dg] = [n, m, g].map(|x| x - x.val());
+        let one = T::one();
+        let m0 = m.val();
+        let mut delta = rhs;
+        for _ in 1..T::derivative_order() {
+            delta = rhs
+                - T::sum_products(&[
+                    (w, [delta, dn, one]),
+                    (w, [delta, dm, g]),
+                    (w * m0, [delta, dg, one]),
+                ]);
+        }
+        T::from_f64(base) + delta
+    }
+
+    fn issue_value(self, call: T) -> T {
+        let [n, m, g] = self.terms();
+        let [n0, m0, g0, c0] = [n, m, g, call].map(|x| Wide::from_f64(x.val()));
+        let w = self.inverse_shares();
+        let base = (w * n0 * m0 * g0 * c0).to_f64();
+        // D times the change in N M g C / D, with the two share counts
+        // entering symmetrically as N and U = M g.
+        let z = w * w * c0;
+        let [dn, dm, dg, dc] = [n, m, g, call].map(|x| x - x.val());
+        let rhs = T::sum_products(&[
+            (w, [n, m, g, dc]),
+            (z * m0 * g0, [m, g, dn, T::one()]),
+            (z * n0, [n, m, dg, T::one()]),
+            (z * n0 * g0, [n, dm, T::one(), T::one()]),
+        ]);
+        self.project_change(base, w, rhs)
+    }
+
+    // Keep headroom for products of up to five factors and their variations.
+    fn regular(self) -> bool {
+        !T::has_nested_derivatives()
+            && self
+                .terms()
+                .into_iter()
+                .all(|x| (1e-60..=1e60).contains(&x.val()))
+    }
+
+    // Subtract the complementary weight near saturation, where rounding
+    // the total share count first can hide a representable dilution.
+    fn weights(self) -> Option<(T, T)> {
+        if !self.regular() {
+            return None;
+        }
+        let issued = self.units * self.ratio;
+        let total = self.old + issued;
+        if !total.all_lanes_finite() {
+            return None;
+        }
+        // Limit cancellation in either weight to a few binary digits.
+        Some(if self.old.val() > 8. * issued.val() {
+            let lost = issued / total;
+            (T::one() - lost, lost)
+        } else {
+            let retained = self.old / total;
+            (retained, T::one() - retained)
+        })
+    }
+
+    #[inline]
+    fn fraction(self) -> T {
+        let issued = self.units.val() * self.ratio.val();
+        if (self.old.val() + issued).is_normal()
+            && self.old.val() <= 8. * issued
+            && !T::has_nested_derivatives()
+        {
+            let total = self.old + self.units * self.ratio;
+            if total.all_lanes_finite() {
+                return self.old / total;
+            }
+        } else if let Some((retained, _)) = self.weights() {
+            return retained;
+        }
+        self.per_share(T::one(), T::zero(), T::zero(), T::zero())
+    }
+
+    fn warrant(self, call: T) -> T {
+        if self.regular() && call.val().abs() <= 1e60 {
+            let price = call / (T::one() / self.ratio + self.units / self.old);
+            if price.all_lanes_finite() {
+                return price;
+            }
+        }
+        self.per_share(T::zero(), call, T::zero(), T::zero())
+    }
+
+    fn warrant_values(self, call: T, undiluted: T) -> (T, T, T, T) {
+        let [n, m, g] = self.terms();
+        if (1e-60..=1e60).contains(&call.val())
+            && let Some((retained, lost)) = self.weights()
+        {
+            let (price, total) = if retained.val() > 0.5 {
+                let price = retained * undiluted;
+                (price, price * m)
+            } else {
+                (self.warrant(call), lost * n * call)
+            };
+            return (retained, price, lost * undiluted, total);
+        }
+        let retained = self.fraction();
+        let price = self.warrant(call);
+        let drag = if retained.val() > 0.5 {
+            let w = self.inverse_shares();
+            T::sum_products(&[(w, [m, g, g, call])])
+                / T::sum_products(&[(w, [n, T::one()]), (w, [m, g])])
+        } else {
+            undiluted - price
+        };
+        (retained, price, drag, self.issue_value(call))
     }
 }
 
@@ -134,7 +358,7 @@ pub fn warrant_dilution_factor<T: Real>(
     new_shares_issued: T,
     exercise_fraction: T,
 ) -> T {
-    existing_shares / (existing_shares + new_shares_issued * exercise_fraction)
+    ShareIssue::new(existing_shares, new_shares_issued, exercise_fraction).fraction()
 }
 
 /// Equity spot immediately after a conversion and debt extinguishment.
@@ -146,10 +370,29 @@ pub fn post_conversion_equity_spot<T: Real>(
     cash_exercise_paid_per_bond: T,
     debt_liability_extinguished_per_bond: T,
 ) -> T {
-    let n_conv = bonds_converted * conversion_ratio;
-    (existing_shares * pre_conversion_spot
-        + bonds_converted * (cash_exercise_paid_per_bond + debt_liability_extinguished_per_bond))
-        / (existing_shares + n_conv)
+    let issue = ShareIssue::new(existing_shares, bonds_converted, conversion_ratio);
+    let (s, c, b) = (
+        pre_conversion_spot,
+        cash_exercise_paid_per_bond,
+        debt_liability_extinguished_per_bond,
+    );
+    if issue.regular()
+        && [s, c, b]
+            .into_iter()
+            .all(|x| x.val() == 0. || (1e-60..=1e60).contains(&x.val()))
+    {
+        let value = if existing_shares.val() > bonds_converted.val() * conversion_ratio.val() {
+            let newly = bonds_converted / (existing_shares + bonds_converted * conversion_ratio);
+            s + newly * (c + b - s * conversion_ratio)
+        } else {
+            let strike = (c + b) / conversion_ratio;
+            strike + issue.fraction() * (s - strike)
+        };
+        if value.all_lanes_finite() {
+            return value;
+        }
+    }
+    issue.per_share(s, T::zero(), c, b)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -165,12 +408,9 @@ pub fn diluted_black_scholes_warrant_price<T: Real>(
     conversion_ratio: T,
     is_call: bool,
 ) -> T {
-    warrant_dilution_factor(
-        existing_shares,
-        warrants_outstanding * conversion_ratio,
-        T::one(),
-    ) * conversion_ratio
-        * ql_vol::black_scholes_price(spot, strike, vol, expiry, rate, div_yield, is_call)
+    ShareIssue::new(existing_shares, warrants_outstanding, conversion_ratio).warrant(
+        ql_vol::black_scholes_price(spot, strike, vol, expiry, rate, div_yield, is_call),
+    )
 }
 
 /// Inputs for the stock-borrow/short-sale recall risk adjustment used by
@@ -241,19 +481,17 @@ pub fn evaluate_stock_borrow_and_recall_risk<T: Real>(
         let maturity = spec.maturity_years;
         let lambda_t = spec.recall_intensity * maturity;
         let survival_of_borrow_facility = (-lambda_t).exp();
-        let w_recall = if (lambda_t.val()).abs() < 1e-6 {
-            let x = lambda_t;
-            T::from_f64(0.5) * x - T::from_f64(1.0 / 6.0) * x * x
-                + T::from_f64(1.0 / 24.0) * x * x * x
-        } else {
-            T::one() - (T::one() - (-lambda_t).exp()) / lambda_t
-        };
-        let effective_borrow_rate =
-            spec.base_borrow_fee + spec.recall_replacement_spread * w_recall;
-        let expected_recall_surcharge_pv = spec.spot
-            * (effective_borrow_rate - spec.base_borrow_fee)
-            * maturity
-            * (-(spec.risk_free_rate * maturity)).exp();
+        let (_, w_recall) = ql_math::ou_moments::mean_reverting_weights(lambda_t);
+        let surcharge = spec.recall_replacement_spread * w_recall;
+        let effective_borrow_rate = spec.base_borrow_fee + surcharge;
+        let expected_recall_surcharge_pv = T::sum_products(&[(
+            Wide::from_f64(maturity),
+            [
+                spec.spot,
+                surcharge,
+                (-spec.risk_free_rate * maturity).exp(),
+            ],
+        )]);
         let borrow_adjusted_forward = spec.spot
             * ((spec.risk_free_rate - spec.dividend_yield - effective_borrow_rate) * maturity)
                 .exp();
@@ -287,7 +525,26 @@ pub fn evaluate_stock_borrow_and_recall_risk<T: Real>(
             base_dividend,
             true,
         );
-        let short_squeeze_call_drag = base_call - borrow_adjusted_call_price;
+        let increment = surcharge * maturity;
+        let width = spec.volatility.val() * maturity.sqrt();
+        let short_squeeze_call_drag = if width == 0. {
+            (-spec.spot * (-base_dividend * maturity).exp() * (-increment).exp_m1())
+                .min_val(base_call)
+        } else if increment.val().abs() <= 1e-5 * width.min(1.) {
+            // Integrate −dC/dq = T S Δ over a small change in borrow.
+            let delta = ql_vol::black_scholes_delta(
+                spec.spot,
+                spec.strike,
+                spec.volatility,
+                expiry,
+                spec.risk_free_rate,
+                base_dividend + surcharge * 0.5,
+                true,
+            );
+            spec.spot * increment * delta
+        } else {
+            base_call - borrow_adjusted_call_price
+        };
         let report = StockBorrowRecallReport {
             effective_borrow_rate,
             survival_of_borrow_facility,
@@ -352,15 +609,61 @@ pub enum EquityCorporateAction {
     },
 }
 
-/// Decimal half-up rounding.  Conversion prices are normally positive, but
-/// signed handling keeps this helper unsurprising for standalone callers.
+/// Round the shortest decimal representation, with half-ticks away from zero.
 pub fn round_half_up_decimals(value: f64, decimals: u32) -> f64 {
-    let scale = 10_f64.powi(decimals as i32);
-    if value >= 0.0 {
-        ((value * scale) + 0.5).floor() / scale
-    } else {
-        ((value * scale) - 0.5).ceil() / scale
+    round_price(value, decimals, PriceRounding::Nearest)
+}
+
+enum PriceRounding {
+    Nearest,
+    Up,
+    Down,
+}
+
+fn round_price(value: f64, decimals: u32, mode: PriceRounding) -> f64 {
+    if !value.is_finite() || value == 0. {
+        return value;
     }
+    let text = value.abs().to_string();
+    let (mantissa, exponent) = text.split_once('e').map_or((text.as_str(), 0), |(m, e)| {
+        (m, e.parse::<i64>().expect("float decimal exponent"))
+    });
+    let places = mantissa.split_once('.').map_or(0, |(_, f)| f.len() as i64);
+    let mut digits = mantissa.replace('.', "").into_bytes();
+    let keep = digits.len() as i64 - places + exponent + i64::from(decimals);
+    if keep >= digits.len() as i64 {
+        return value;
+    }
+    let up = match mode {
+        PriceRounding::Nearest => keep >= 0 && digits[keep as usize] >= b'5',
+        PriceRounding::Up => digits[keep.max(0) as usize..].iter().any(|&d| d != b'0'),
+        PriceRounding::Down => false,
+    };
+    digits.truncate(keep.max(0) as usize);
+    if up {
+        let mut carry = true;
+        for digit in digits.iter_mut().rev() {
+            if *digit < b'9' {
+                *digit += 1;
+                carry = false;
+                break;
+            }
+            *digit = b'0';
+        }
+        if carry {
+            digits.insert(0, b'1');
+        }
+    }
+    if digits.is_empty() {
+        return 0.0f64.copysign(value);
+    }
+    let rounded = format!(
+        "{}e-{decimals}",
+        String::from_utf8(digits).expect("decimal digits")
+    )
+    .parse::<f64>()
+    .expect("rounded decimal float");
+    rounded.copysign(value)
 }
 
 pub fn apply_corporate_action_conversion_price(
@@ -368,14 +671,33 @@ pub fn apply_corporate_action_conversion_price(
     action: EquityCorporateAction,
     rounding_decimals: Option<u32>,
 ) -> f64 {
+    let distribution = |bonus: f64, transfer: f64, issue: f64, price: f64, cash: f64| {
+        let shares = 1. + bonus + transfer + issue;
+        let proceeds = current_price - cash + price * issue;
+        if shares <= 0. {
+            return current_price;
+        }
+        if shares.is_finite() && proceeds.is_finite() {
+            return proceeds / shares;
+        }
+        let w = Wide::from_f64;
+        ((w(current_price) - w(cash) + w(price) * issue)
+            / (w(1.) + w(bonus) + w(transfer) + w(issue)))
+        .to_f64()
+    };
     let raw = match action {
         EquityCorporateAction::CashDividend {
             cash_dividend_per_share,
             cum_dividend_spot,
             policy,
         } => match (policy, cum_dividend_spot) {
-            (DividendAdjustmentPolicy::ProportionalSpot, Some(s)) if s.abs() > 1e-14 => {
-                current_price * ((s - cash_dividend_per_share) / s).max(0.0)
+            (DividendAdjustmentPolicy::ProportionalSpot, Some(s)) if s.is_finite() && s > 0. => {
+                let factor = if cash_dividend_per_share <= 0.5 * s {
+                    1. - cash_dividend_per_share / s
+                } else {
+                    (s - cash_dividend_per_share) / s
+                };
+                current_price * factor.max(0.)
             }
             _ => (current_price - cash_dividend_per_share).max(0.0),
         },
@@ -385,30 +707,20 @@ pub fn apply_corporate_action_conversion_price(
         EquityCorporateAction::NewShareOrRightsIssue {
             issue_ratio,
             issue_price,
-        } => {
-            let denominator = 1.0 + issue_ratio;
-            if denominator > 0.0 {
-                (current_price + issue_price * issue_ratio) / denominator
-            } else {
-                current_price
-            }
-        }
+        } => distribution(0., 0., issue_ratio, issue_price, 0.),
         EquityCorporateAction::CombinedDistribution {
             bonus_share_ratio,
             transfer_share_ratio,
             new_issue_ratio,
             new_issue_price,
             cash_dividend_per_share,
-        } => {
-            let denominator = 1.0 + bonus_share_ratio + transfer_share_ratio + new_issue_ratio;
-            if denominator > 0.0 {
-                (current_price - cash_dividend_per_share + new_issue_price * new_issue_ratio)
-                    .max(0.0)
-                    / denominator
-            } else {
-                current_price
-            }
-        }
+        } => distribution(
+            bonus_share_ratio,
+            transfer_share_ratio,
+            new_issue_ratio,
+            new_issue_price,
+            cash_dividend_per_share,
+        ),
         EquityCorporateAction::DownwardReset {
             proposed_price,
             avg_20d_spot,
@@ -416,16 +728,36 @@ pub fn apply_corporate_action_conversion_price(
             audited_bps,
             par_floor,
             minimum_conversion_price,
-        } => proposed_price
-            .max(avg_20d_spot)
-            .max(prev_1d_spot)
-            .max(audited_bps)
-            .max(par_floor)
-            .max(minimum_conversion_price),
+        } => {
+            let floor = avg_20d_spot
+                .max(prev_1d_spot)
+                .max(audited_bps)
+                .max(par_floor)
+                .max(minimum_conversion_price)
+                .max(1e-6);
+            let mut candidate = proposed_price.max(floor);
+            if let Some(d) = rounding_decimals {
+                candidate = round_half_up_decimals(candidate, d);
+                if candidate < floor {
+                    candidate = round_price(floor, d, PriceRounding::Up);
+                } else if candidate > current_price {
+                    candidate = round_price(current_price, d, PriceRounding::Down);
+                }
+            }
+            // Retain the prevailing price if no lower tick satisfies the contractual floors.
+            return if candidate >= floor && candidate < current_price {
+                candidate
+            } else {
+                current_price
+            };
+        }
     };
     let positive = raw.max(1e-6);
     rounding_decimals
-        .map(|decimals| round_half_up_decimals(positive, decimals))
+        .map(|decimals| {
+            let minimum = 10_f64.powi(-(decimals.min(6) as i32));
+            round_half_up_decimals(positive, decimals).max(minimum)
+        })
         .unwrap_or(positive)
 }
 
@@ -469,37 +801,31 @@ impl<T: Real> BootstrappedEquityCarryCurve<T> {
     /// horizon, interpolating by the bootstrapped piecewise-constant forwards
     /// and extrapolating the final forward rate beyond the last pillar.
     pub fn implied_zero_borrow_rate(&self, horizon: f64) -> T {
-        let Some(&first_expiry) = self.expiries.first() else {
+        if self.expiries.is_empty() {
             return T::zero();
-        };
-        if horizon <= first_expiry {
-            return self.zero_borrow_rates[0];
         }
-        let Some(&last_expiry) = self.expiries.last() else {
-            return T::zero();
-        };
-        if horizon >= last_expiry {
-            let last_zero = *self.zero_borrow_rates.last().unwrap_or(&T::zero());
-            let last_forward = *self.forward_borrow_rates.last().unwrap_or(&last_zero);
-            return (last_zero * last_expiry + last_forward * (horizon - last_expiry)) / horizon;
+        let index = self.expiries.partition_point(|&expiry| expiry < horizon);
+        if index == 0 || self.expiries.get(index) == Some(&horizon) {
+            return self.zero_borrow_rates[index];
         }
-        let upper = self
-            .expiries
-            .iter()
-            .position(|expiry| horizon <= *expiry)
-            .unwrap_or(self.expiries.len().saturating_sub(1));
-        if upper == 0 {
-            return self.zero_borrow_rates[0];
-        }
-        let previous_expiry = self.expiries[upper - 1];
-        let previous_zero = self.zero_borrow_rates[upper - 1];
-        let forward = self.forward_borrow_rates[upper];
-        (previous_zero * previous_expiry + forward * (horizon - previous_expiry)) / horizon
+        let previous_expiry = self.expiries[index - 1];
+        let previous_zero = self.zero_borrow_rates[index - 1];
+        let forward = self
+            .forward_borrow_rates
+            .get(index.min(self.expiries.len() - 1))
+            .copied()
+            .unwrap_or(previous_zero);
+        let w = Wide::from_f64(1.) / horizon;
+        T::sum_products(&[
+            (w * previous_expiry, [previous_zero]),
+            (w * (horizon - previous_expiry), [forward]),
+        ])
     }
 }
 
-/// Bootstrap discrete-dividend prepaid forwards and implied stock-borrow
-/// rates from European put--call parity quotes.
+/// Bootstrap prepaid forwards and implied stock-borrow rates from European parity quotes.
+/// Ex-times must be finite and ordered. Cash is nonnegative and each yield lies in
+/// `[0, 1)`. The ex-date interval is `(0, expiry]`, with ties in input order.
 pub fn bootstrap_equity_dividend_and_borrow_curve<T: Real>(
     spot: T,
     continuous_dividend_yield: T,
@@ -539,6 +865,20 @@ pub fn bootstrap_equity_dividend_and_borrow_curve<T: Real>(
             }
         }
 
+        for (index, ev) in dividends.events.iter().enumerate() {
+            if !ev.ex_time.is_finite()
+                || index > 0 && ev.ex_time < dividends.events[index - 1].ex_time
+                || !ev.cash_amount.all_lanes_finite()
+                || ev.cash_amount.val() < 0.
+                || !ev.proportional_yield.all_lanes_finite()
+                || !(0.0..1.0).contains(&ev.proportional_yield.val())
+            {
+                return Err(format!(
+                    "invalid dividend or ex-time order at event {index}"
+                ));
+            }
+        }
+
         let mut expiries = Vec::with_capacity(quotes.len());
         let mut escrowed_dividend_pvs = Vec::with_capacity(quotes.len());
         let mut prepaid_forward_spots = Vec::with_capacity(quotes.len());
@@ -546,6 +886,17 @@ pub fn bootstrap_equity_dividend_and_borrow_curve<T: Real>(
         let mut zero_borrow_rates = Vec::with_capacity(quotes.len());
         let mut forward_borrow_rates = Vec::with_capacity(quotes.len());
 
+        let df0 = discount_curve.discount_factor(0.);
+        if !df0.all_lanes_finite() || df0.val() <= 0. {
+            return Err("invalid discount factor at the reference time".into());
+        }
+        let mut future = dividends
+            .events
+            .iter()
+            .filter(|ev| ev.ex_time > 0.)
+            .peekable();
+        let (mut escrowed_pv, mut prepaid_spot) = (T::zero(), spot);
+        let (mut previous_time, mut previous_drain) = (0., T::zero());
         for quote in quotes {
             let expiry = quote.expiry;
             let discount = discount_curve.discount_factor(expiry);
@@ -554,55 +905,68 @@ pub fn bootstrap_equity_dividend_and_borrow_curve<T: Real>(
                     "discount factor at expiry {expiry} must be finite and positive"
                 ));
             }
-            let escrowed_pv = dividends.escrowed_pv(0.0, expiry, discount_curve);
+            while let Some(ev) = future.next_if(|ev| ev.ex_time <= expiry) {
+                let cash = ev.discounted(0., df0, discount_curve);
+                if !cash.all_lanes_finite() || cash.val() < 0. {
+                    return Err(format!(
+                        "invalid discounted dividend at ex-time {}",
+                        ev.ex_time
+                    ));
+                }
+                escrowed_pv += cash;
+                prepaid_spot = ev.ex_spot(prepaid_spot, cash);
+            }
             if !escrowed_pv.all_lanes_finite() {
                 return Err(format!(
                     "escrowed dividend PV at expiry {expiry} is non-finite"
                 ));
             }
-            let prepaid_spot = dividends.prepaid_forward_spot(spot, 0.0, expiry, discount_curve);
             if !prepaid_spot.all_lanes_finite() || prepaid_spot.val() <= 0.0 {
                 return Err(format!(
                     "prepaid forward spot at expiry {expiry} must be finite and positive"
                 ));
             }
-            let implied_forward = quote.strike + (quote.call_price - quote.put_price) / discount;
+            let change = if (discount.val() - 1.).abs() < 1e-8 {
+                log_discount_ratio(discount_curve, expiry, discount, 0., T::one()).exp_m1()
+            } else {
+                discount - T::one()
+            };
+            let (prepaid, drain) = crate::options::parity_prepaid(
+                prepaid_spot,
+                quote.strike,
+                quote.call_price,
+                quote.put_price,
+                discount,
+                change,
+            );
+            let implied_forward = prepaid / discount;
             if !implied_forward.all_lanes_finite() || implied_forward.val() <= 0.0 {
                 return Err(format!(
                     "implied forward at expiry {expiry} must be finite and positive"
                 ));
             }
-            let ratio = implied_forward * discount / prepaid_spot;
-            if !ratio.all_lanes_finite() || ratio.val() <= 0.0 {
-                return Err(format!(
-                    "forward/prepaid ratio at expiry {expiry} must be finite and positive"
-                ));
-            }
-            let zero_borrow = -(ratio.ln() / T::from_f64(expiry)) - continuous_dividend_yield;
+            let zero_borrow = drain / expiry - continuous_dividend_yield;
             if !zero_borrow.all_lanes_finite() {
                 return Err(format!(
                     "implied zero borrow at expiry {expiry} is non-finite"
                 ));
             }
+            // Difference the cumulative log carry before annualizing it.
+            let forward =
+                (drain - previous_drain) / (expiry - previous_time) - continuous_dividend_yield;
+            if !forward.all_lanes_finite() {
+                return Err(format!(
+                    "forward borrow rate ending at expiry {expiry} is non-finite"
+                ));
+            }
+            previous_time = expiry;
+            previous_drain = drain;
+            forward_borrow_rates.push(forward);
             expiries.push(expiry);
             escrowed_dividend_pvs.push(escrowed_pv);
             prepaid_forward_spots.push(prepaid_spot);
             implied_forwards.push(implied_forward);
             zero_borrow_rates.push(zero_borrow);
-        }
-
-        forward_borrow_rates.push(zero_borrow_rates[0]);
-        for index in 1..expiries.len() {
-            let delta_t = expiries[index] - expiries[index - 1];
-            let forward = (zero_borrow_rates[index] * expiries[index]
-                - zero_borrow_rates[index - 1] * expiries[index - 1])
-                / delta_t;
-            if !forward.all_lanes_finite() {
-                return Err(format!(
-                    "forward borrow rate over pillar interval {index} is non-finite"
-                ));
-            }
-            forward_borrow_rates.push(forward);
         }
 
         Ok(BootstrappedEquityCarryCurve {
@@ -632,7 +996,7 @@ pub enum EquityBootstrapError {
 pub struct DilutiveWarrantSpec<T: Real> {
     /// Current pre-dilution stock price (`> 0`).
     pub spot: T,
-    /// Warrant exercise strike price (`> 0`).
+    /// Warrant strike per delivered share (`> 0`).
     pub strike: T,
     /// Number of existing common shares (`> 0`).
     pub existing_shares: T,
@@ -658,6 +1022,8 @@ pub struct DilutiveWarrantSpec<T: Real> {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DilutiveWarrantValuationReport<T: Real> {
     /// Galai--Schneller share dilution factor `N / (N + M * gamma)`.
+    /// May round to an endpoint for extreme share counts. The dilution
+    /// cost and issue total still use the full inputs.
     pub share_dilution_factor: T,
     /// Undiluted Black--Scholes call value per warrant.
     pub undiluted_warrant_value: T,
@@ -715,21 +1081,11 @@ pub fn price_dilutive_warrant_and_rights_issue<T: Real>(
             ));
         }
 
-        let new_warrant_shares = spec.warrants_issued * spec.shares_per_warrant;
-        let share_count_after_warrants = spec.existing_shares + new_warrant_shares;
-        if !new_warrant_shares.all_lanes_finite()
-            || !share_count_after_warrants.all_lanes_finite()
-            || share_count_after_warrants.to_f64() <= 0.0
-        {
-            return Err(EquityBootstrapError::NonFiniteResult);
-        }
-        let share_dilution_factor = spec.existing_shares / share_count_after_warrants;
-        if !share_dilution_factor.all_lanes_finite()
-            || share_dilution_factor.to_f64() <= 0.0
-            || share_dilution_factor.to_f64() >= 1.0
-        {
-            return Err(EquityBootstrapError::NonFiniteResult);
-        }
+        let issue = ShareIssue::new(
+            spec.existing_shares,
+            spec.warrants_issued,
+            spec.shares_per_warrant,
+        );
         let call_warrant = ql_vol::black_scholes_price(
             spec.spot,
             spec.strike,
@@ -740,14 +1096,12 @@ pub fn price_dilutive_warrant_and_rights_issue<T: Real>(
             true,
         );
         let undiluted_warrant_value = spec.shares_per_warrant * call_warrant;
-        let diluted_warrant_value = share_dilution_factor * undiluted_warrant_value;
-        let dilution_value_drag_per_warrant = undiluted_warrant_value - diluted_warrant_value;
-        let total_warrant_issue_value = spec.warrants_issued * diluted_warrant_value;
-        let one = T::from_f64(1.0);
-        let theoretical_ex_rights_price = (spec.spot
-            + spec.rights_ratio_per_share * spec.rights_subscription_price)
-            / (one + spec.rights_ratio_per_share);
-        let intrinsic_right_value_per_share = spec.spot - theoretical_ex_rights_price;
+        let (
+            share_dilution_factor,
+            diluted_warrant_value,
+            dilution_value_drag_per_warrant,
+            total_warrant_issue_value,
+        ) = issue.warrant_values(call_warrant, undiluted_warrant_value);
         let call_rights = ql_vol::black_scholes_price(
             spec.spot,
             spec.rights_subscription_price,
@@ -757,8 +1111,28 @@ pub fn price_dilutive_warrant_and_rights_issue<T: Real>(
             spec.dividend_yield,
             true,
         );
-        let option_adjusted_right_value_per_share =
-            (spec.rights_ratio_per_share / (one + spec.rights_ratio_per_share)) * call_rights;
+        let one = T::one();
+        let ratio = spec.rights_ratio_per_share;
+        let rights = ShareIssue::new(one, ratio, one);
+        let spread = spec.spot - spec.rights_subscription_price;
+        let (theoretical_ex_rights_price, ex_discount, option_adjusted_right_value_per_share) =
+            if let Some((retained, lost)) = rights.weights() {
+                let discount = spread * lost;
+                let terp = if ratio.val() <= 1. {
+                    spec.spot - discount
+                } else {
+                    spec.rights_subscription_price + retained * spread
+                };
+                (terp, discount, call_rights * lost)
+            } else {
+                let value = |spot, cash| rights.per_share(spot, T::zero(), cash, T::zero());
+                (
+                    value(spec.spot, spec.rights_subscription_price),
+                    value(T::zero(), spread),
+                    value(T::zero(), call_rights),
+                )
+            };
+        let intrinsic_right_value_per_share = ex_discount.max_val(T::zero());
         let report = DilutiveWarrantValuationReport {
             share_dilution_factor,
             undiluted_warrant_value,
@@ -891,24 +1265,43 @@ pub fn evaluate_put_call_parity_box_and_implied_repo_arbitrage(
     let df = spec.risk_free_discount_factor;
     let t = spec.maturity_years;
     let r_rf = -df.ln() / t;
-    let prepaid_forward_spot = spec.spot_price - spec.dividend_present_value;
-    if !r_rf.is_finite() || !prepaid_forward_spot.is_finite() || prepaid_forward_spot <= 0.0 {
+    let prepaid_forward_spot =
+        Wide::from_f64(spec.spot_price) - Wide::from_f64(spec.dividend_present_value);
+    if !r_rf.is_finite() {
         return Err(InstrumentError::Valuation(
-            "risk-free rate or prepaid forward spot is non-finite".into(),
+            "risk-free rate is non-finite".into(),
         ));
     }
+    // Preserve the difference from par before rounding each cash leg.
+    let rate = |par: Wide, cash: Wide| {
+        let deviation = ((cash - par) / par).to_f64();
+        if deviation.abs() < 0.5 {
+            -deviation.ln_1p() / t
+        } else {
+            ql_math::scaled_math::log_ratio(par.to_f64(), cash.to_f64()) / t
+        }
+    };
+    let legs = |q: PutCallParityBoxStrikeQuote| {
+        let bid = Wide::from_f64(q.call_bid) - Wide::from_f64(q.put_ask);
+        let ask = Wide::from_f64(q.call_ask) - Wide::from_f64(q.put_bid);
+        (bid, ask, (bid + ask) * 0.5)
+    };
+    let fee = Wide::from_f64(spec.option_fee_per_leg);
 
     let mut strike_diagnostics = Vec::with_capacity(spec.strikes.len());
-    let mut synthetic_forward_sum = 0.0_f64;
-    let mut implied_repo_sum = 0.0_f64;
+    let mut synthetic_forward_sum = Wide::ZERO;
+    let mut implied_repo_sum = Wide::ZERO;
     let mut max_conversion_arbitrage_profit = 0.0_f64;
     let mut max_reversal_arbitrage_profit = 0.0_f64;
     for quote in &spec.strikes {
-        let call_mid = 0.5 * (quote.call_bid + quote.call_ask);
-        let put_mid = 0.5 * (quote.put_bid + quote.put_ask);
-        let synthetic_forward_ask = quote.strike + (quote.call_ask - quote.put_bid) / df;
-        let synthetic_forward_bid = quote.strike + (quote.call_bid - quote.put_ask) / df;
-        let synthetic_forward_mid = quote.strike + (call_mid - put_mid) / df;
+        let (bid, ask, mid) = legs(*quote);
+        let strike_pv = Wide::from_f64(quote.strike) * df;
+        let bid_cash = strike_pv + bid;
+        let ask_cash = strike_pv + ask;
+        let mid_cash = strike_pv + mid;
+        let synthetic_forward_ask = (ask_cash / df).to_f64();
+        let synthetic_forward_bid = (bid_cash / df).to_f64();
+        let synthetic_forward_mid = (mid_cash / df).to_f64();
         if !synthetic_forward_bid.is_finite()
             || !synthetic_forward_ask.is_finite()
             || !synthetic_forward_mid.is_finite()
@@ -918,20 +1311,18 @@ pub fn evaluate_put_call_parity_box_and_implied_repo_arbitrage(
                 "synthetic forward midpoint must be finite and positive".into(),
             ));
         }
-        let implied_repo_rate_mid = r_rf - (synthetic_forward_mid / prepaid_forward_spot).ln() / t;
+        let implied_repo_rate_mid = rate(prepaid_forward_spot, mid_cash);
         if !implied_repo_rate_mid.is_finite() {
             return Err(InstrumentError::Valuation(
                 "implied repo rate is non-finite".into(),
             ));
         }
-        let conversion_arbitrage_net_profit =
-            (quote.call_bid - quote.put_ask - 2.0 * spec.option_fee_per_leg + quote.strike * df
-                - prepaid_forward_spot)
-                .max(0.0);
-        let reversal_arbitrage_net_profit = (prepaid_forward_spot
-            - quote.strike * df
-            - (quote.call_ask - quote.put_bid + 2.0 * spec.option_fee_per_leg))
-            .max(0.0);
+        let conversion_arbitrage_net_profit = (bid_cash - prepaid_forward_spot - fee * 2.)
+            .to_f64()
+            .max(0.);
+        let reversal_arbitrage_net_profit = (prepaid_forward_spot - ask_cash - fee * 2.)
+            .to_f64()
+            .max(0.);
         if !conversion_arbitrage_net_profit.is_finite()
             || !reversal_arbitrage_net_profit.is_finite()
         {
@@ -939,8 +1330,8 @@ pub fn evaluate_put_call_parity_box_and_implied_repo_arbitrage(
                 "conversion or reversal arbitrage result is non-finite".into(),
             ));
         }
-        synthetic_forward_sum += synthetic_forward_mid;
-        implied_repo_sum += implied_repo_rate_mid;
+        synthetic_forward_sum = synthetic_forward_sum + Wide::from_f64(synthetic_forward_mid);
+        implied_repo_sum = implied_repo_sum + Wide::from_f64(implied_repo_rate_mid);
         max_conversion_arbitrage_profit =
             max_conversion_arbitrage_profit.max(conversion_arbitrage_net_profit);
         max_reversal_arbitrage_profit =
@@ -957,8 +1348,8 @@ pub fn evaluate_put_call_parity_box_and_implied_repo_arbitrage(
     }
 
     let strike_count = spec.strikes.len() as f64;
-    let consensus_synthetic_forward_mid = synthetic_forward_sum / strike_count;
-    let consensus_implied_repo_rate = implied_repo_sum / strike_count;
+    let consensus_synthetic_forward_mid = (synthetic_forward_sum / strike_count).to_f64();
+    let consensus_implied_repo_rate = (implied_repo_sum / strike_count).to_f64();
     if !consensus_synthetic_forward_mid.is_finite() || !consensus_implied_repo_rate.is_finite() {
         return Err(InstrumentError::Valuation(
             "consensus parity result is non-finite".into(),
@@ -974,33 +1365,28 @@ pub fn evaluate_put_call_parity_box_and_implied_repo_arbitrage(
         for j in (i + 1)..spec.strikes.len() {
             let k_low = spec.strikes[i];
             let k_high = spec.strikes[j];
-            let dk = k_high.strike - k_low.strike;
-            if !dk.is_finite() || dk <= 0.0 {
-                return Err(InstrumentError::InvalidRequest(
-                    "strike pair width must be finite and positive".into(),
-                ));
-            }
+            let dk = Wide::from_f64(k_high.strike) - Wide::from_f64(k_low.strike);
+            let (low_bid, low_ask, low_mid) = legs(k_low);
+            let (high_bid, high_ask, high_mid) = legs(k_high);
             let box_pv = dk * df;
-            let box_ask = (k_low.call_ask - k_low.put_bid) - (k_high.call_bid - k_high.put_ask)
-                + 4.0 * spec.option_fee_per_leg;
-            let box_bid = (k_low.call_bid - k_low.put_ask)
-                - (k_high.call_ask - k_high.put_bid)
-                - 4.0 * spec.option_fee_per_leg;
-            let box_mid = 0.5
-                * ((k_low.call_bid + k_low.call_ask) - (k_low.put_bid + k_low.put_ask))
-                - 0.5 * ((k_high.call_bid + k_high.call_ask) - (k_high.put_bid + k_high.put_ask));
-            if !box_pv.is_finite()
-                || !box_ask.is_finite()
-                || !box_bid.is_finite()
-                || !box_mid.is_finite()
-                || box_mid <= 0.0
+            let box_ask = low_ask - high_bid + fee * 4.;
+            let box_bid = low_bid - high_ask - fee * 4.;
+            let box_mid = low_mid - high_mid;
+            if !box_pv.to_f64().is_finite()
+                || !box_ask.to_f64().is_finite()
+                || !box_bid.to_f64().is_finite()
+                || !box_mid.to_f64().is_finite()
+                || box_mid.to_f64() <= 0.0
             {
                 return Err(InstrumentError::Valuation(
                     "box midpoint must be finite and positive".into(),
                 ));
             }
-            let pair_box_arb = (box_pv - box_ask).max(box_bid - box_pv).max(0.0);
-            let pair_box_zero_rate = -(box_mid / dk).ln() / t;
+            let pair_box_arb = (box_pv - box_ask)
+                .to_f64()
+                .max((box_bid - box_pv).to_f64())
+                .max(0.);
+            let pair_box_zero_rate = rate(dk, box_mid);
             if !pair_box_arb.is_finite() || !pair_box_zero_rate.is_finite() {
                 return Err(InstrumentError::Valuation(
                     "box arbitrage result is non-finite".into(),
@@ -1061,7 +1447,9 @@ pub struct DividendAdjustedOptionValuationReport {
     pub escrowed_spot_price: f64,
     pub escrowed_european_call_price: f64,
     pub escrowed_european_put_price: f64,
+    /// Near component of risk-free dividend PV, before financing adjustments.
     pub bos_vandermark_near_dividend_pv: f64,
+    /// Far component of risk-free dividend PV, before financing adjustments.
     pub bos_vandermark_far_dividend_pv: f64,
     pub bos_vandermark_adjusted_spot: f64,
     pub bos_vandermark_adjusted_strike: f64,
@@ -1072,6 +1460,9 @@ pub struct DividendAdjustedOptionValuationReport {
     pub is_early_call_exercise_optimal_before_last_dividend: bool,
 }
 
+/// The escrowed control charges borrow on net prepaid equity. Bos–Vandermark
+/// carries each payment from its own ex-date (Le Floc’h, 2021, equations 40–42).
+/// The Black approximation compares expiry and the last positive distribution.
 pub fn evaluate_discrete_dividend_escrowed_vs_bos_vandermark_and_early_call_boundary(
     spec: &DividendAdjustedOptionValuationSpec,
 ) -> Result<DividendAdjustedOptionValuationReport, InstrumentError> {
@@ -1129,13 +1520,33 @@ pub fn evaluate_discrete_dividend_escrowed_vs_bos_vandermark_and_early_call_boun
         ));
     }
 
-    let total_present_value_of_dividends = spec
+    let mut total_present_value_of_dividends = 0.;
+    let mut pv_divs_before_last = 0.;
+    let mut bos_vandermark_near_dividend_pv = 0.;
+    let mut bos_vandermark_far_dividend_pv = 0.;
+    let carry = spec.risk_free_rate - spec.borrow_cost_rate;
+    let mut near_spot = 0.;
+    let mut far_strike = 0.;
+    let mut last_time = None;
+    for div in spec
         .dividends
         .iter()
-        .map(|div| {
-            div.cash_dividend_amount * (-spec.risk_free_rate * div.ex_dividend_time_years).exp()
-        })
-        .sum::<f64>();
+        .filter(|div| div.cash_dividend_amount > 0.)
+    {
+        let t = div.ex_dividend_time_years;
+        let remaining = spec.expiry_time_years - t;
+        let near = remaining / spec.expiry_time_years;
+        let far = t / spec.expiry_time_years;
+        let pv = div.cash_dividend_amount * (-spec.risk_free_rate * t).exp();
+        pv_divs_before_last = total_present_value_of_dividends;
+        total_present_value_of_dividends += pv;
+        bos_vandermark_near_dividend_pv += near * pv;
+        bos_vandermark_far_dividend_pv += far * pv;
+        // The shifted option must replicate cash carried from each ex-date.
+        near_spot += near * div.cash_dividend_amount * (-carry * t).exp();
+        far_strike += far * div.cash_dividend_amount * (carry * remaining).exp();
+        last_time = Some(t);
+    }
     if !total_present_value_of_dividends.is_finite()
         || total_present_value_of_dividends >= spec.spot_price
     {
@@ -1152,33 +1563,13 @@ pub fn evaluate_discrete_dividend_escrowed_vs_bos_vandermark_and_early_call_boun
         spec.borrow_cost_rate,
         spec.volatility,
     );
-    let bos_vandermark_near_dividend_pv = spec
-        .dividends
-        .iter()
-        .map(|div| {
-            ((spec.expiry_time_years - div.ex_dividend_time_years) / spec.expiry_time_years)
-                * div.cash_dividend_amount
-                * (-spec.risk_free_rate * div.ex_dividend_time_years).exp()
-        })
-        .sum::<f64>();
-    let bos_vandermark_far_dividend_pv = spec
-        .dividends
-        .iter()
-        .map(|div| {
-            (div.ex_dividend_time_years / spec.expiry_time_years)
-                * div.cash_dividend_amount
-                * (-spec.risk_free_rate * div.ex_dividend_time_years).exp()
-        })
-        .sum::<f64>();
-    let bos_vandermark_adjusted_spot = spec.spot_price - bos_vandermark_near_dividend_pv;
+    let bos_vandermark_adjusted_spot = spec.spot_price - near_spot;
     if !bos_vandermark_adjusted_spot.is_finite() || bos_vandermark_adjusted_spot <= 0.0 {
         return Err(InstrumentError::InvalidRequest(
             "Bos-Vandermark adjusted spot must be finite and positive".into(),
         ));
     }
-    let bos_vandermark_adjusted_strike = spec.strike_price
-        + bos_vandermark_far_dividend_pv
-            * ((spec.risk_free_rate - spec.borrow_cost_rate) * spec.expiry_time_years).exp();
+    let bos_vandermark_adjusted_strike = spec.strike_price + far_strike;
     if !bos_vandermark_adjusted_strike.is_finite() || bos_vandermark_adjusted_strike <= 0.0 {
         return Err(InstrumentError::InvalidRequest(
             "Bos-Vandermark adjusted strike must be finite and positive".into(),
@@ -1197,22 +1588,12 @@ pub fn evaluate_discrete_dividend_escrowed_vs_bos_vandermark_and_early_call_boun
         black_pseudo_american_call_price,
         last_ex_dividend_early_exercise_advantage,
         is_early_call_exercise_optimal_before_last_dividend,
-    ) = if spec.dividends.is_empty() {
-        (escrowed_european_call_price, 0.0, false)
-    } else {
-        let last_idx = spec.dividends.len() - 1;
-        let last_div = spec.dividends[last_idx];
-        let pv_divs_before_last = spec.dividends[..last_idx]
-            .iter()
-            .map(|div| {
-                div.cash_dividend_amount * (-spec.risk_free_rate * div.ex_dividend_time_years).exp()
-            })
-            .sum::<f64>();
+    ) = if let Some(t) = last_time {
         let spot_before_last_div = spec.spot_price - pv_divs_before_last;
         let (early_call_to_last_div, _) = bs_call_put(
             spot_before_last_div,
             spec.strike_price,
-            last_div.ex_dividend_time_years,
+            t,
             spec.risk_free_rate,
             spec.borrow_cost_rate,
             spec.volatility,
@@ -1220,8 +1601,10 @@ pub fn evaluate_discrete_dividend_escrowed_vs_bos_vandermark_and_early_call_boun
         (
             escrowed_european_call_price.max(early_call_to_last_div),
             (early_call_to_last_div - escrowed_european_call_price).max(0.0),
-            early_call_to_last_div > escrowed_european_call_price + 1e-12,
+            early_call_to_last_div > escrowed_european_call_price,
         )
+    } else {
+        (escrowed_european_call_price, 0.0, false)
     };
 
     crate::checked_instrument_report!(

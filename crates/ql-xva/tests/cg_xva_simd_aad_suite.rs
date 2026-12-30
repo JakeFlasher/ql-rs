@@ -2183,6 +2183,43 @@ fn test9_clean_pnl_cashflow_addback_eliminates_mva_jump_spike() {
     );
 }
 
+#[test]
+fn late_forward_swap_vega_survives_equal_rounded_lgm_loadings() {
+    let mut market = usd_eur_market(None);
+    market.zero_curves[0].zero_rates.fill(0.);
+    market.ir_reversions[0] = 20.;
+    let config = CgXvaConfig::default()
+        .with_paths(9)
+        .with_seed(0x5506)
+        .with_mpor_years(0.);
+    // The tiny fixed coupon keeps CVA on its active branch. The floating
+    // coupon loads on H(3) - H(2), even though both endpoints round to 0.05.
+    let trades = [CgXvaTradeSpec::VanillaSwap(CamVanillaSwap {
+        ccy_idx: 0,
+        notional: 1e6,
+        fixed_rate: -1e-18,
+        start_time: 2.,
+        payment_times: vec![3.],
+        accruals: vec![1.],
+        is_payer: true,
+    })];
+    for vol in [0., 1e-25] {
+        market.ir_vols[0] = vol;
+        let scalar =
+            try_compute_cg_xva_checkpointed_aad_greeks(&config, &market, &trades, &[2.]).unwrap();
+        let tiled = try_compute_cg_xva_simd_aad_greeks(&config, &market, &trades, &[2.]).unwrap();
+        let expected = scalar.cva_gradients.d_ir_vols[0];
+        assert!(expected.abs() > 0.1);
+        assert_close(
+            tiled.cva_gradients.d_ir_vols[0],
+            expected,
+            1e-11,
+            0.,
+            "late reset vega",
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Test 10: 8-Lane SIMD AAD IR/FX Vegas (< 1e-12 vs Scalar & Monolithic, < 1e-8 vs Central FD)
 // ---------------------------------------------------------------------------

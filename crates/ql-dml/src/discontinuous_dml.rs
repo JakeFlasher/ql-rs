@@ -7,9 +7,13 @@
 //! `GammaDiffPolynomialRegressor` (Glasserman & Karmarkar, `arXiv:2512.05301`;
 //! Chen & Glasserman, *Stoch. Proc. Appl.* 2007; Huge & Savine, *Risk* 2020).
 
+use crate::regression::{ColumnScale, standardized_value};
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Dual2, Real};
-use ql_math::PhiloxRng;
+use ql_ad::{Dual2, Real, ScaledJetCoeff as Wide};
+use ql_math::{
+    PhiloxRng,
+    scaled_math::{log_ratio, scaled_exp},
+};
 
 /// Predicted `(value, delta, gamma)` tuple over scalar or AD type `T`.
 pub type ValueDeltaGamma<T> = (T, Vec<T>, Vec<Vec<T>>);
@@ -192,6 +196,26 @@ pub struct DiscontinuousTrainingDataset {
 }
 
 impl DiscontinuousTrainingDataset {
+    fn checked(self) -> Result<Self, DiscontinuousDmlError> {
+        if self
+            .states
+            .iter()
+            .chain(&self.delta_labels)
+            .chain(&self.uncontrolled_delta_labels)
+            .chain(&self.naive_pathwise_delta_labels)
+            .chain(self.gamma_labels.iter().flatten())
+            .chain(self.uncontrolled_gamma_labels.iter().flatten())
+            .flatten()
+            .chain(&self.payoffs)
+            .any(|x| !x.is_finite())
+        {
+            return Err(DiscontinuousDmlError::InvalidInput(
+                "non-finite sample, payoff or differential label".into(),
+            ));
+        }
+        Ok(self)
+    }
+
     /// Sample mean of discounted payoffs.
     pub fn mean_payoff(&self) -> f64 {
         if self.payoffs.is_empty() {
@@ -242,34 +266,41 @@ impl DiscontinuousTrainingDataset {
 
     /// Ratio `Var(uncontrolled_delta_j) / Var(delta_j)` per coordinate `j`.
     pub fn delta_variance_reduction_ratios(&self) -> Vec<f64> {
-        let raw = self.uncontrolled_delta_label_variance();
-        let cv = self.delta_label_variance();
-        raw.into_iter()
-            .zip(cv)
-            .map(|(r, c)| if c > 1e-30 { r / c } else { 1.0 })
+        let raw = column_standard_errors(&self.uncontrolled_delta_labels);
+        let cv = column_standard_errors(&self.delta_labels);
+        raw.zip(cv)
+            .map(|(r, c)| {
+                if c > 0. {
+                    (r / c).powi(2)
+                        * (self.uncontrolled_delta_labels.len() as f64
+                            / self.delta_labels.len() as f64)
+                } else {
+                    1.
+                }
+            })
             .collect()
     }
 }
 
+// Take ratios before squaring to avoid overflow or underflow in label units.
+fn column_standard_errors(rows: &[Vec<f64>]) -> impl Iterator<Item = f64> + '_ {
+    (0..rows.first().map_or(0, Vec::len)).map(move |j| {
+        if rows.len() < 2 {
+            return 0.;
+        }
+        let mut moments = ql_math::sample_moments::MonteCarloMoments::default();
+        for row in rows {
+            if row.get(j).is_none_or(|&v| moments.push(v).is_err()) {
+                return f64::NAN;
+            }
+        }
+        moments.estimate().map_or(f64::NAN, |(_, se)| se)
+    })
+}
+
 fn column_sample_variance(rows: &[Vec<f64>]) -> Vec<f64> {
-    let m = rows.len();
-    if m < 2 {
-        return vec![0.0; rows.first().map_or(0, Vec::len)];
-    }
-    let d = rows[0].len();
-    let means: Vec<f64> = (0..d)
-        .map(|j| rows.iter().map(|r| r[j]).sum::<f64>() / (m as f64))
-        .collect();
-    (0..d)
-        .map(|j| {
-            rows.iter()
-                .map(|r| {
-                    let diff = r[j] - means[j];
-                    diff * diff
-                })
-                .sum::<f64>()
-                / ((m - 1) as f64)
-        })
+    column_standard_errors(rows)
+        .map(|se| se * (se * rows.len() as f64))
         .collect()
 }
 
@@ -428,72 +459,7 @@ fn draw_uniforms(rng: &PhiloxRng, path: u64, base_step: u32, count: usize, out: 
 /// sums minus sample `i` runs in `O(M)` total operations and guarantees strict
 /// unbiasedness `E[\ell_i] = E[g_i s_i]`.
 pub fn loo_scalar_cv_1d(payoffs: &[f64], score_col: &[f64]) -> Vec<f64> {
-    let m = payoffs.len();
-    if m < 2 {
-        return payoffs
-            .iter()
-            .zip(score_col.iter())
-            .map(|(g, s)| g * s)
-            .collect();
-    }
-    let mut sum_gs2 = 0.0;
-    let mut sum_s2 = 0.0;
-    for (&g, &s) in payoffs.iter().zip(score_col.iter()) {
-        let s2 = s * s;
-        sum_gs2 += g * s2;
-        sum_s2 += s2;
-    }
-    payoffs
-        .iter()
-        .zip(score_col.iter())
-        .map(|(&g, &s)| {
-            let s2 = s * s;
-            let denom = sum_s2 - s2;
-            let beta_minus_i = if denom > 1e-30 {
-                (sum_gs2 - g * s2) / denom
-            } else {
-                0.0
-            };
-            (g - beta_minus_i) * s
-        })
-        .collect()
-}
-
-fn loo_general_cv_1d(states: &[Vec<f64>], raw_y: &[f64], zero_mean_c: &[f64]) -> Vec<f64> {
-    let m = raw_y.len();
-    if m < 16 || states[0].is_empty() {
-        let mut sum_yc = 0.0;
-        let mut sum_c2 = 0.0;
-        for (&y, &c) in raw_y.iter().zip(zero_mean_c.iter()) {
-            sum_yc += y * c;
-            sum_c2 += c * c;
-        }
-        return raw_y
-            .iter()
-            .zip(zero_mean_c.iter())
-            .map(|(&y, &c)| {
-                let denom = sum_c2 - c * c;
-                let beta = if denom > 1e-30 {
-                    (sum_yc - y * c) / denom
-                } else {
-                    0.0
-                };
-                y - beta * c
-            })
-            .collect();
-    }
-    let pseudo_g: Vec<f64> = raw_y
-        .iter()
-        .zip(zero_mean_c.iter())
-        .map(|(&y, &c)| if c.abs() > 1e-15 { y / c } else { 0.0 })
-        .collect();
-    let adjusted = loo_spatial_cv_1d(states, &pseudo_g, zero_mean_c, true);
-    raw_y
-        .iter()
-        .zip(zero_mean_c.iter())
-        .zip(adjusted.iter())
-        .map(|((&y, &c), &adj)| if c.abs() > 1e-15 { adj } else { y })
-        .collect()
+    loo_cv(&[], payoffs, score_col, None)
 }
 
 /// Computes exact `O(M)` leave-one-out spatial Sherman-Morrison control-variate
@@ -501,6 +467,7 @@ fn loo_general_cv_1d(states: &[Vec<f64>], raw_y: &[f64], zero_mean_c: &[f64]) ->
 /// `x_i` vary across space, reducing identically to [`loo_scalar_cv_1d`] when
 /// states are constant or `spatial_basis == false`.
 ///
+/// Compute the ridge from the remaining scores for each omission.
 /// By the Sherman-Morrison identity on `A_{-i} = A - s_i^2 \psi(x_i)\psi(x_i)^T`
 /// and `b_{-i} = b - s_i^2 \psi(x_i) g_i`, `\hat{\beta}_{-i}(x_i) = (\hat{y}_i - h_i g_i)/(1 - h_i)`
 /// depends solely on `x_i` and `{(x_k, g_k, s_k)}_{k != i}`, preserving exact
@@ -511,32 +478,89 @@ pub fn loo_spatial_cv_1d(
     score_col: &[f64],
     spatial_basis: bool,
 ) -> Vec<f64> {
-    let m = states.len();
-    if !spatial_basis || m < 16 || states[0].is_empty() {
-        return loo_scalar_cv_1d(payoffs, score_col);
-    }
-    let d = states[0].len();
-    let mut active_cols = Vec::new();
-    let mut means = vec![0.0; d];
-    let mut stds = vec![1.0; d];
-    for j in 0..d {
-        let mu = states.iter().map(|x| x[j]).sum::<f64>() / (m as f64);
-        let var = states
-            .iter()
-            .map(|x| {
-                let u = x[j] - mu;
-                u * u
-            })
-            .sum::<f64>()
-            / (m as f64);
-        means[j] = mu;
-        if var > 1e-18 {
-            stds[j] = var.sqrt();
-            active_cols.push(j);
+    loo_cv(
+        if spatial_basis { states } else { &[] },
+        payoffs,
+        score_col,
+        None,
+    )
+}
+
+// For paired draws the raw label is already a payoff-score product. Fit it
+// directly, without dividing by the control, which can be exactly zero.
+fn loo_cv(
+    states: &[Vec<f64>],
+    labels: &[f64],
+    scores: &[f64],
+    paired_center: Option<f64>,
+) -> Vec<f64> {
+    let m = labels.len().min(scores.len());
+    let peak_except = |omit: usize| {
+        (0..m)
+            .filter(|&j| j != omit)
+            .map(|j| scores[j].abs())
+            .fold(0., f64::max)
+    };
+    let peak = peak_except(m);
+    let adjust = |i: usize, baseline: f64, scale: f64| {
+        if let Some(center) = paired_center {
+            if scale == 0. {
+                // With no remaining control preserve the original raw product.
+                labels[i] + center * scores[i]
+            } else {
+                labels[i] - (scores[i] / scale) * baseline
+            }
+        } else {
+            (labels[i] - baseline) * scores[i]
         }
+    };
+    if m < 2 || peak == 0. {
+        return (0..m).map(|i| adjust(i, 0., 0.)).collect();
     }
+    let observation = |i: usize, scale: f64| {
+        let c = scores[i] / scale;
+        (
+            c * c,
+            labels[i] * if paired_center.is_some() { c } else { c * c },
+        )
+    };
+    let (weights, targets): (Vec<_>, Vec<_>) = (0..m).map(|i| observation(i, peak)).unzip();
+    let mass = weights.iter().sum::<f64>();
+    let scalar = || {
+        let sum = targets.iter().sum::<f64>();
+        (0..m)
+            .map(|i| {
+                let den = mass - weights[i];
+                if den > weights[i] {
+                    return adjust(i, (sum - targets[i]) / den, peak);
+                }
+                // A dominant omitted score can absorb every other squared
+                // weight. Renormalize the remaining rows before summing.
+                let scale = peak_except(i);
+                if scale == 0. {
+                    return adjust(i, 0., 0.);
+                }
+                let (mut num, mut denom) = (0., 0.);
+                for k in 0..m {
+                    if k != i {
+                        let (w, t) = observation(k, scale);
+                        num += t;
+                        denom += w;
+                    }
+                }
+                adjust(i, num / denom, scale)
+            })
+            .collect()
+    };
+    let d = states.first().map_or(0, Vec::len);
+    if m < 16 || states.len() != m || d == 0 || states.iter().any(|row| row.len() != d) {
+        return scalar();
+    }
+    let active_cols: Vec<_> = (0..d)
+        .filter_map(|j| ColumnScale::fit(states.iter().map(|x| x[j])).map(|scale| (j, scale)))
+        .collect();
     if active_cols.is_empty() {
-        return loo_scalar_cv_1d(payoffs, score_col);
+        return scalar();
     }
 
     // Bounded smooth basis \psi(x) in [-1, 1]^r so leverage h_i stays strictly < 1.
@@ -550,8 +574,8 @@ pub fn loo_spatial_cv_1d(
     for i in 0..m {
         psi[i][0] = 1.0;
         let mut idx = 1;
-        for &col in &active_cols {
-            let u = (states[i][col] - means[col]) / stds[col];
+        for (col, scale) in &active_cols {
+            let u = scale.normalize(states[i][*col]);
             psi[i][idx] = (0.75 * u).tanh();
             idx += 1;
             for &sh in shifts {
@@ -561,57 +585,74 @@ pub fn loo_spatial_cv_1d(
         }
     }
 
-    let mean_s2 = score_col.iter().map(|s| s * s).sum::<f64>() / (m as f64);
-    if mean_s2 <= 1e-30 {
-        return vec![0.0; m];
-    }
-    let reg = 1e-4 * mean_s2 * (r as f64);
-    let mut a_mat = vec![vec![0.0; r]; r];
-    let mut b_vec = vec![0.0; r];
-    for i in 0..m {
-        let w = score_col[i] * score_col[i];
-        let wg = w * payoffs[i];
-        let row_psi = &psi[i];
-        for p in 0..r {
-            b_vec[p] += wg * row_psi[p];
-            let wp = w * row_psi[p];
-            for q in p..r {
-                a_mat[p][q] += wp * row_psi[q];
+    // The ridge depends on the scores *excluding* i. One eigendecomposition
+    // handles all diagonal shifts before the Sherman-Morrison downdate.
+    let normal_system = |omit: usize, scale: f64| {
+        let mut gram = DMatrix::<f64>::zeros(r, r);
+        let mut rhs = DVector::<f64>::zeros(r);
+        let mut sum = 0.;
+        for (i, row) in psi.iter().enumerate() {
+            if i == omit {
+                continue;
+            }
+            let (w, t) = observation(i, scale);
+            sum += w;
+            for p in 0..r {
+                rhs[p] += t * row[p];
+                let wp = w * row[p];
+                for q in 0..=p {
+                    gram[(p, q)] += wp * row[q];
+                }
             }
         }
-    }
-    for p in 0..r {
-        a_mat[p][p] += reg;
-        for q in 0..p {
-            a_mat[p][q] = a_mat[q][p];
-        }
-    }
-
-    let Some(chol) = cholesky_spd(&a_mat, 1e-14) else {
-        return loo_scalar_cv_1d(payoffs, score_col);
+        (gram, rhs, sum)
     };
-    let a_inv = cholesky_invert(&chol);
-    let c_hat = cholesky_solve(&chol, &b_vec);
-
+    let (gram, rhs, _) = normal_system(m, peak);
+    if gram.iter().chain(rhs.iter()).any(|x: &f64| !x.is_finite()) {
+        return scalar();
+    }
+    let eig = gram.symmetric_eigen();
+    let rhs = eig.eigenvectors.tr_mul(&rhs);
     let mut out = Vec::with_capacity(m);
     for i in 0..m {
-        let s = score_col[i];
-        let w = s * s;
-        let row_psi = &psi[i];
-        let mut y_hat = 0.0;
-        let mut quad = 0.0;
-        for p in 0..r {
-            y_hat += row_psi[p] * c_hat[p];
-            let mut inv_p = 0.0;
-            for q in 0..r {
-                inv_p += a_inv[p][q] * row_psi[q];
+        let remaining = mass - weights[i];
+        let ridge = 1e-4 * (r as f64) * remaining / ((m - 1) as f64);
+        let mut y_hat = 0.;
+        let mut leverage = 0.;
+        // Avoid subtracting a dominant row from the full normal system.
+        if remaining > weights[i] {
+            for j in 0..r {
+                let projection = eig
+                    .eigenvectors
+                    .column(j)
+                    .iter()
+                    .zip(&psi[i])
+                    .map(|(a, b)| a * b)
+                    .sum::<f64>();
+                let inv = projection / (eig.eigenvalues[j].max(0.) + ridge);
+                y_hat += inv * rhs[j];
+                leverage += inv * projection;
             }
-            quad += row_psi[p] * inv_p;
+            let den = 1. - weights[i] * leverage;
+            if den > 1e-6 {
+                out.push(adjust(i, (y_hat - targets[i] * leverage) / den, peak));
+                continue;
+            }
         }
-        let h_i = w * quad;
-        let one_minus_h = (1.0 - h_i).max(1e-12);
-        let beta_minus_i = (y_hat - h_i * payoffs[i]) / one_minus_h;
-        out.push((payoffs[i] - beta_minus_i) * s);
+        // Refit an exceptional row explicitly near unit leverage.
+        let scale = peak_except(i);
+        if scale == 0. {
+            out.push(adjust(i, 0., 0.));
+            continue;
+        }
+        let (mut a, b, sum) = normal_system(i, scale);
+        for j in 0..r {
+            a[(j, j)] += 1e-4 * r as f64 * sum / (m - 1) as f64;
+        }
+        let baseline = a.cholesky().map_or(0., |c| {
+            c.solve(&b).dot(&DVector::from_column_slice(&psi[i]))
+        });
+        out.push(adjust(i, baseline, scale));
     }
     out
 }
@@ -648,18 +689,20 @@ pub fn apply_loo_control_variate_1st_order(
         ));
     }
 
-    let mut cols = Vec::with_capacity(d);
+    let mut out = vec![vec![0.0; d]; m];
     let mut s_col = vec![0.0; m];
     for j in 0..d {
         for (slot, row) in s_col.iter_mut().zip(scores.iter()) {
             *slot = row[j];
         }
-        cols.push(loo_spatial_cv_1d(states, payoffs, &s_col, spatial_basis));
-    }
-    let mut out = vec![vec![0.0; d]; m];
-    for i in 0..m {
-        for j in 0..d {
-            out[i][j] = cols[j][i];
+        let controlled = loo_spatial_cv_1d(states, payoffs, &s_col, spatial_basis);
+        if controlled.iter().any(|v| !v.is_finite()) {
+            return Err(DiscontinuousDmlError::InvalidInput(
+                "non-finite controlled Delta".into(),
+            ));
+        }
+        for (row, value) in out.iter_mut().zip(controlled) {
+            row[j] = value;
         }
     }
     Ok(out)
@@ -686,12 +729,21 @@ pub fn apply_loo_control_variate_2nd_order(
     }
     let d = states[0].len();
     if d == 0
+        || states
+            .iter()
+            .any(|x| x.len() != d || x.iter().any(|s| !s.is_finite()))
+        || payoffs.iter().any(|p| !p.is_finite())
+        || hess_scores
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|s| !s.is_finite())
         || hess_scores
             .iter()
             .any(|h| h.len() != d || h.iter().any(|r| r.len() != d))
     {
         return Err(DiscontinuousDmlError::InvalidInput(
-            "Hessian score dimensions must be d x d".to_string(),
+            "non-finite or dimension-mismatched Hessian LRM inputs".to_string(),
         ));
     }
 
@@ -700,9 +752,14 @@ pub fn apply_loo_control_variate_2nd_order(
     for j in 0..d {
         for l in j..d {
             for i in 0..m {
-                q_col[i] = 0.5 * (hess_scores[i][j][l] + hess_scores[i][l][j]);
+                q_col[i] = hess_scores[i][j][l].midpoint(hess_scores[i][l][j]);
             }
             let controlled = loo_spatial_cv_1d(states, payoffs, &q_col, spatial_basis);
+            if controlled.iter().any(|v| !v.is_finite()) {
+                return Err(DiscontinuousDmlError::InvalidInput(
+                    "non-finite controlled Gamma".into(),
+                ));
+            }
             for i in 0..m {
                 out[i][j][l] = controlled[i];
                 out[i][l][j] = controlled[i];
@@ -720,25 +777,40 @@ fn scaled_covariance_inverse_from_factor(
     l_corr: &[Vec<f64>],
     vols: &[f64],
     maturity: f64,
-) -> Vec<Vec<f64>> {
+) -> Result<Vec<Vec<f64>>, DiscontinuousDmlError> {
     let mut omega_inv = cholesky_invert(l_corr);
-    for (row, &v) in omega_inv.iter_mut().zip(vols) {
+    for (i, (row, &v)) in omega_inv.iter_mut().zip(vols).enumerate() {
         for (entry, &w) in row.iter_mut().zip(vols) {
-            *entry /= v * w * maturity;
+            let variance = v * w * maturity;
+            *entry /= if variance.is_normal() {
+                variance
+            } else {
+                (v * maturity.sqrt()) * (w * maturity.sqrt())
+            };
+        }
+        if row[i] <= 0. || row.iter().any(|x| !x.is_finite()) {
+            return Err(DiscontinuousDmlError::InvalidInput(
+                "unrepresentable terminal precision matrix".into(),
+            ));
         }
     }
-    omega_inv
+    Ok(omega_inv)
 }
 
-fn scaled_covariance_inverse(
-    correlation: &[Vec<f64>],
-    vols: &[f64],
-    maturity: f64,
-) -> Result<Vec<Vec<f64>>, DiscontinuousDmlError> {
-    let l_corr = validate_and_factor_correlation(correlation, vols.len())?;
-    Ok(scaled_covariance_inverse_from_factor(
-        &l_corr, vols, maturity,
-    ))
+fn checked_scores(
+    scores: (Vec<f64>, Vec<Vec<f64>>),
+) -> Result<(Vec<f64>, Vec<Vec<f64>>), DiscontinuousDmlError> {
+    if scores
+        .0
+        .iter()
+        .chain(scores.1.iter().flatten())
+        .any(|x| !x.is_finite())
+    {
+        return Err(DiscontinuousDmlError::InvalidInput(
+            "non-finite terminal likelihood score".into(),
+        ));
+    }
+    Ok(scores)
 }
 
 /// Evaluates the exact first-order score `\nabla_{S_0} \log p_{BS}(S_T | S_0)`
@@ -775,46 +847,20 @@ pub fn black_scholes_terminal_scores(
             "spots and volatilities must be finite and strictly positive".to_string(),
         ));
     }
-    let omega_inv = scaled_covariance_inverse(correlation, vols, maturity)?;
-    Ok(bs_scores_from_omega_inv(
-        spot, terminal, rate, div_yields, vols, &omega_inv, maturity,
+    let l_corr = validate_and_factor_correlation(correlation, d)?;
+    let omega_inv = scaled_covariance_inverse_from_factor(&l_corr, vols, maturity)?;
+    let w: Vec<_> = (0..d)
+        .map(|j| {
+            let drift = (rate - div_yields[j] - 0.5 * vols[j] * vols[j]) * maturity;
+            log_ratio(terminal[j], spot[j]) - drift
+        })
+        .collect();
+    checked_scores(terminal_scores_from_innovation(
+        &w,
+        1.,
+        &omega_inv,
+        Some(spot),
     ))
-}
-
-fn bs_scores_from_omega_inv(
-    spot: &[f64],
-    terminal: &[f64],
-    rate: f64,
-    div_yields: &[f64],
-    vols: &[f64],
-    omega_inv: &[Vec<f64>],
-    maturity: f64,
-) -> (Vec<f64>, Vec<Vec<f64>>) {
-    let d = spot.len();
-    let mut w = vec![0.0; d];
-    for j in 0..d {
-        let drift = (rate - div_yields[j] - 0.5 * vols[j] * vols[j]) * maturity;
-        w[j] = (terminal[j] / spot[j]).ln() - drift;
-    }
-    let mut score1 = vec![0.0; d];
-    for j in 0..d {
-        let mut u_j = 0.0;
-        for l in 0..d {
-            u_j += omega_inv[j][l] * w[l];
-        }
-        score1[j] = u_j / spot[j];
-    }
-    let mut score2 = vec![vec![0.0; d]; d];
-    for j in 0..d {
-        for l in 0..d {
-            let mut val = score1[j] * score1[l] - omega_inv[j][l] / (spot[j] * spot[l]);
-            if j == l {
-                val -= score1[j] / spot[j];
-            }
-            score2[j][l] = val;
-        }
-    }
-    (score1, score2)
 }
 
 /// Evaluates the exact first-order score `\nabla_{X_0} \log p_{Bach}(X_T | X_0)`
@@ -849,36 +895,45 @@ pub fn bachelier_terminal_scores(
             "Bachelier spots/drifts must be finite and volatilities strictly positive".to_string(),
         ));
     }
-    let omega_inv = scaled_covariance_inverse(correlation, vols, maturity)?;
-    Ok(bachelier_scores_from_omega_inv(
-        spot, terminal, drifts, &omega_inv, maturity,
-    ))
+    let l_corr = validate_and_factor_correlation(correlation, d)?;
+    let omega_inv = scaled_covariance_inverse_from_factor(&l_corr, vols, maturity)?;
+    let w: Vec<_> = (0..d)
+        .map(|j| terminal[j] - spot[j] - drifts[j] * maturity)
+        .collect();
+    checked_scores(terminal_scores_from_innovation(&w, 1., &omega_inv, None))
 }
 
-fn bachelier_scores_from_omega_inv(
-    spot: &[f64],
-    terminal: &[f64],
-    drifts: &[f64],
+fn terminal_scores_from_innovation(
+    shock: &[f64],
+    sign: f64,
     omega_inv: &[Vec<f64>],
-    maturity: f64,
+    log_spots: Option<&[f64]>,
 ) -> (Vec<f64>, Vec<Vec<f64>>) {
-    let d = spot.len();
-    let mut w = vec![0.0; d];
+    let d = shock.len();
+    let mut score1 = vec![0.; d];
     for j in 0..d {
-        w[j] = terminal[j] - spot[j] - drifts[j] * maturity;
+        let u = omega_inv[j]
+            .iter()
+            .zip(shock)
+            .map(|(a, w)| a * w)
+            .sum::<f64>();
+        score1[j] = sign * u / log_spots.map_or(1., |x| x[j]);
     }
-    let mut score1 = vec![0.0; d];
+    let mut score2 = vec![vec![0.; d]; d];
     for j in 0..d {
-        let mut s = 0.0;
         for l in 0..d {
-            s += omega_inv[j][l] * w[l];
+            let precision = log_spots.map_or(omega_inv[j][l], |x| {
+                let scale = x[j] * x[l];
+                if scale.is_normal() {
+                    omega_inv[j][l] / scale
+                } else {
+                    (Wide::from_f64(omega_inv[j][l]) / x[j] / x[l]).to_f64()
+                }
+            });
+            score2[j][l] = score1[j] * score1[l] - precision;
         }
-        score1[j] = s;
-    }
-    let mut score2 = vec![vec![0.0; d]; d];
-    for j in 0..d {
-        for l in 0..d {
-            score2[j][l] = score1[j] * score1[l] - omega_inv[j][l];
+        if let Some(spot) = log_spots {
+            score2[j][j] -= score1[j] / spot[j];
         }
     }
     (score1, score2)
@@ -911,12 +966,28 @@ pub fn black_scholes_digital_call_analytical(
     }
     let df = (-rate * maturity).exp();
     let vol_sqrt_t = vol * maturity.sqrt();
-    let d2 = ((spot / strike).ln() + (rate - div_yield - 0.5 * vol * vol) * maturity) / vol_sqrt_t;
+    let d2 =
+        (log_ratio(spot, strike) + (rate - div_yield - 0.5 * vol * vol) * maturity) / vol_sqrt_t;
     let d1 = d2 + vol_sqrt_t;
     let price = df * d2.norm_cdf();
-    let pdf = d2.norm_pdf();
-    let delta = df * pdf / (spot * vol_sqrt_t);
-    let gamma = -df * pdf * d1 / (spot * spot * vol * vol * maturity);
+    let density = df * d2.norm_pdf();
+    let denominator = spot * spot * vol * vol * maturity;
+    let (delta, gamma) = if density.is_normal() && denominator.is_normal() {
+        (density / (spot * vol_sqrt_t), -density * d1 / denominator)
+    } else if d2.is_infinite() {
+        (0.0, 0.0)
+    } else {
+        // Either the Gaussian density or the spot square can leave the binary64
+        // range before the final sensitivity is expressed in spot units.
+        let log_density = Wide::from_f64(-rate) * maturity - Wide::from_f64(0.5) * d2 * d2;
+        let delta = scaled_exp(log_density) / std::f64::consts::TAU.sqrt() / spot / vol_sqrt_t;
+        (delta.to_f64(), (-delta * d1 / spot / vol_sqrt_t).to_f64())
+    };
+    if !price.is_finite() || !delta.is_finite() || !gamma.is_finite() {
+        return Err(DiscontinuousDmlError::InvalidInput(
+            "non-finite analytical digital price or risk".into(),
+        ));
+    }
     Ok((price, delta, gamma))
 }
 
@@ -1004,7 +1075,7 @@ pub fn generate_terminal_lrm_dataset(
     }
     spec.payoff.validate(d)?;
     let l_corr = validate_and_factor_correlation(&spec.correlation, d)?;
-    let omega_inv = scaled_covariance_inverse_from_factor(&l_corr, &spec.vols, spec.maturity);
+    let omega_inv = scaled_covariance_inverse_from_factor(&l_corr, &spec.vols, spec.maturity)?;
 
     let df = (-spec.rate * spec.maturity).exp();
     let sqrt_t = spec.maturity.sqrt();
@@ -1022,6 +1093,7 @@ pub fn generate_terminal_lrm_dataset(
     let mut draws = vec![0.0; d];
     let mut corr_z = vec![0.0; d];
     let mut x_term = vec![0.0; d];
+    let mut paired_center = 0.;
 
     for i in 0..m {
         draw_uniforms(&rng, i as u64, 0, d, &mut draws);
@@ -1036,61 +1108,52 @@ pub fn generate_terminal_lrm_dataset(
                 for k in 0..=j {
                     s += l_corr[j][k] * draws[k];
                 }
-                shock[j] = s;
+                shock[j] = spec.vols[j] * sqrt_t * s;
             }
         };
 
-        let eval_draw = |sign: f64,
-                         shock: &[f64],
-                         x_out: &mut [f64]|
-         -> (f64, Vec<f64>, Vec<f64>, Vec<Vec<f64>>) {
-            match spec.law {
-                TerminalDiffusionLaw::BlackScholes => {
-                    for j in 0..d {
-                        let drift =
-                            (spec.rate - spec.div_yields[j] - 0.5 * spec.vols[j] * spec.vols[j])
-                                * spec.maturity;
-                        x_out[j] = x0[j] * (drift + spec.vols[j] * sqrt_t * sign * shock[j]).exp();
-                    }
-                    let (raw_pay, pw_grad) = spec.payoff.evaluate_and_naive_pathwise(x_out);
-                    let g = df * raw_pay;
-                    let pw: Vec<f64> = (0..d)
-                        .map(|j| df * pw_grad[j] * (x_out[j] / x0[j]))
-                        .collect();
-                    let (s1, s2) = bs_scores_from_omega_inv(
-                        &x0,
-                        x_out,
-                        spec.rate,
-                        &spec.div_yields,
-                        &spec.vols,
-                        &omega_inv,
-                        spec.maturity,
-                    );
-                    (g, pw, s1, s2)
-                }
-                TerminalDiffusionLaw::Bachelier => {
-                    for j in 0..d {
-                        x_out[j] = x0[j]
-                            + spec.div_yields[j] * spec.maturity
-                            + spec.vols[j] * sqrt_t * sign * shock[j];
-                    }
-                    let (raw_pay, pw_grad) = spec.payoff.evaluate_and_naive_pathwise(x_out);
-                    let g = df * raw_pay;
-                    let pw: Vec<f64> = pw_grad.into_iter().map(|v| df * v).collect();
-                    let (s1, s2) = bachelier_scores_from_omega_inv(
-                        &x0,
-                        x_out,
-                        &spec.div_yields,
-                        &omega_inv,
-                        spec.maturity,
-                    );
-                    (g, pw, s1, s2)
+        // Scores use the actual Gaussian increment. Recovering it from a rounded
+        // terminal state breaks antithetic cancellation at short expiries.
+        let lognormal = spec.law == TerminalDiffusionLaw::BlackScholes;
+        let eval_draw = |sign: f64, shock: &[f64], x_out: &mut [f64]| {
+            for j in 0..d {
+                x_out[j] = if lognormal {
+                    let drift =
+                        (spec.rate - spec.div_yields[j] - 0.5 * spec.vols[j] * spec.vols[j])
+                            * spec.maturity;
+                    x0[j] * (drift + sign * shock[j]).exp()
+                } else {
+                    x0[j] + spec.div_yields[j] * spec.maturity + sign * shock[j]
+                };
+                if !x_out[j].is_finite() || (lognormal && x_out[j] <= 0.) {
+                    return Err(DiscontinuousDmlError::InvalidInput(
+                        "invalid simulated terminal state".into(),
+                    ));
                 }
             }
+            let (raw_pay, mut pw) = spec.payoff.evaluate_and_naive_pathwise(x_out);
+            for (j, v) in pw.iter_mut().enumerate() {
+                *v *= df;
+                if lognormal {
+                    *v *= x_out[j] / x0[j];
+                }
+            }
+            let (s1, s2) = terminal_scores_from_innovation(
+                shock,
+                sign,
+                &omega_inv,
+                lognormal.then_some(x0.as_slice()),
+            );
+            Ok((df * raw_pay, pw, s1, s2))
         };
 
         draw_correlated(stride, &mut corr_z);
-        let (g_pos, pw_pos, s1_pos, s2_pos) = eval_draw(1.0, &corr_z, &mut x_term);
+        // A scalar control fit is invariant to a common cash shift. Subtract
+        // the deterministic payoff before multiplying by short-expiry scores.
+        if i == 0 && spec.antithetic_subpaths && spec.spot_lower == spec.spot_upper {
+            paired_center = eval_draw(0., &corr_z, &mut x_term)?.0;
+        }
+        let (g_pos, pw_pos, s1_pos, s2_pos) = eval_draw(1.0, &corr_z, &mut x_term)?;
         // Uncontrolled single-draw baseline always records the primary +Z_i draw
         // for direct apples-to-apples comparison against single-draw LRM.
         unctrl_d.push(s1_pos.iter().map(|&s| g_pos * s).collect());
@@ -1102,10 +1165,10 @@ pub fn generate_terminal_lrm_dataset(
         );
 
         if spec.antithetic_subpaths {
-            let (g_neg, pw_neg, s1_neg, s2_neg) = eval_draw(-1.0, &corr_z, &mut x_term);
+            let (g_neg, pw_neg, _, s2_neg) = eval_draw(-1.0, &corr_z, &mut x_term)?;
             draw_correlated(2 * stride, &mut corr_z);
-            let (g_pos2, pw_pos2, s1_pos2, s2_pos2) = eval_draw(1.0, &corr_z, &mut x_term);
-            let (g_neg2, pw_neg2, s1_neg2, s2_neg2) = eval_draw(-1.0, &corr_z, &mut x_term);
+            let (g_pos2, pw_pos2, s1_pos2, s2_pos2) = eval_draw(1.0, &corr_z, &mut x_term)?;
+            let (g_neg2, pw_neg2, _, s2_neg2) = eval_draw(-1.0, &corr_z, &mut x_term)?;
 
             let g_avg = 0.25 * (g_pos + g_neg + g_pos2 + g_neg2);
             let pw_avg: Vec<f64> = (0..d)
@@ -1115,12 +1178,7 @@ pub fn generate_terminal_lrm_dataset(
             naive_pw.push(pw_avg);
             raw_s1.push(
                 (0..d)
-                    .map(|j| {
-                        0.25 * (g_pos * s1_pos[j]
-                            + g_neg * s1_neg[j]
-                            + g_pos2 * s1_pos2[j]
-                            + g_neg2 * s1_neg2[j])
-                    })
+                    .map(|j| 0.25 * ((g_pos - g_neg) * s1_pos[j] + (g_pos2 - g_neg2) * s1_pos2[j]))
                     .collect(),
             );
             raw_s2.push(
@@ -1128,10 +1186,10 @@ pub fn generate_terminal_lrm_dataset(
                     .map(|j| {
                         (0..d)
                             .map(|l| {
-                                0.25 * (g_pos * s2_pos[j][l]
-                                    + g_neg * s2_neg[j][l]
-                                    + g_pos2 * s2_pos2[j][l]
-                                    + g_neg2 * s2_neg2[j][l])
+                                0.25 * ((g_pos - paired_center) * s2_pos[j][l]
+                                    + (g_neg - paired_center) * s2_neg[j][l]
+                                    + (g_pos2 - paired_center) * s2_pos2[j][l]
+                                    + (g_neg2 - paired_center) * s2_neg2[j][l])
                             })
                             .collect()
                     })
@@ -1166,7 +1224,7 @@ pub fn generate_terminal_lrm_dataset(
             for l in j..d {
                 let y_col: Vec<f64> = (0..m).map(|i| s2_ctrl[i][j][l]).collect();
                 let c_col: Vec<f64> = (0..m).map(|i| pair_c2[i][j][l]).collect();
-                let adj = loo_general_cv_1d(&states, &y_col, &c_col);
+                let adj = loo_cv(&states, &y_col, &c_col, Some(paired_center));
                 for i in 0..m {
                     s2_ctrl[i][j][l] = adj[i];
                     s2_ctrl[i][l][j] = adj[i];
@@ -1180,7 +1238,7 @@ pub fn generate_terminal_lrm_dataset(
         (d_lbl, g_lbl)
     };
 
-    Ok(DiscontinuousTrainingDataset {
+    DiscontinuousTrainingDataset {
         states,
         payoffs,
         delta_labels,
@@ -1188,7 +1246,8 @@ pub fn generate_terminal_lrm_dataset(
         uncontrolled_delta_labels: unctrl_d,
         uncontrolled_gamma_labels: unctrl_g,
         naive_pathwise_delta_labels: naive_pw,
-    })
+    }
+    .checked()
 }
 
 // ============================================================================
@@ -1268,6 +1327,19 @@ impl DiscreteBarrierLrmSpec {
     }
 }
 
+fn validate_path_shape(samples: usize, steps: usize) -> Result<(), DiscontinuousDmlError> {
+    // The second Heston stream starts at 16 + steps, consuming ceil(steps / 4) counters.
+    if samples > isize::MAX as usize / size_of::<Vec<f64>>()
+        || steps > isize::MAX as usize / size_of::<f64>()
+        || steps.saturating_add(steps.div_ceil(4)) > u32::MAX as usize - 16
+    {
+        return Err(DiscontinuousDmlError::InvalidInput(
+            "sample shape exceeds storage or counter range".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn simulate_barrier_lrm_dataset(
     spec: &DiscreteBarrierLrmSpec,
     dts: &[f64],
@@ -1344,7 +1416,7 @@ fn simulate_barrier_lrm_dataset(
     let delta_labels = apply_loo_control_variate_1st_order(&states, &payoffs, &s1_vec, true)?;
     let gamma_labels = apply_loo_control_variate_2nd_order(&states, &payoffs, &s2_vec, true)?;
 
-    Ok(DiscontinuousTrainingDataset {
+    DiscontinuousTrainingDataset {
         states,
         payoffs,
         delta_labels,
@@ -1352,7 +1424,8 @@ fn simulate_barrier_lrm_dataset(
         uncontrolled_delta_labels: unctrl_d,
         uncontrolled_gamma_labels: unctrl_g,
         naive_pathwise_delta_labels: naive_pw,
-    })
+    }
+    .checked()
 }
 
 /// Generates unbiased first- and second-order differential labels for a discrete
@@ -1364,6 +1437,7 @@ pub fn generate_first_step_barrier_lrm_dataset(
 ) -> Result<DiscontinuousTrainingDataset, DiscontinuousDmlError> {
     spec.validate()?;
     let m_steps = spec.monitoring_times.len();
+    validate_path_shape(spec.n_samples, m_steps)?;
     let mut dts = Vec::with_capacity(m_steps);
     let mut prev_t = 0.0;
     for &t in &spec.monitoring_times {
@@ -1389,6 +1463,7 @@ pub fn generate_naive_substep_barrier_lrm_dataset(
         ));
     }
     let maturity = *spec.monitoring_times.last().unwrap_or(&1.0);
+    validate_path_shape(spec.n_samples, n_grid_steps)?;
     let dt = maturity / (n_grid_steps as f64);
     let dts = vec![dt; n_grid_steps];
     // Map each monitoring time to its nearest grid step index 1..=n_grid_steps.
@@ -1646,6 +1721,7 @@ pub fn generate_euler_discontinuous_dataset(
         )));
     }
 
+    validate_path_shape(spec.n_samples, spec.n_steps)?;
     match spec.mode {
         DiscontinuousScoreMode::MalliavinEulerLrm => generate_malliavin_euler_dataset(spec),
         DiscontinuousScoreMode::HybridPwLr => generate_hybrid_pw_lr_dataset(spec),
@@ -1655,13 +1731,32 @@ pub fn generate_euler_discontinuous_dataset(
     }
 }
 
-fn build_localized_weights(n_steps: usize, maturity: f64, power: f64) -> Vec<f64> {
-    let dt = maturity / (n_steps as f64);
-    let raw: Vec<f64> = (0..n_steps)
-        .map(|k| (((k + 1) as f64) / (n_steps as f64)).powf(power))
+fn build_localized_weights(n_steps: usize, power: f64) -> Vec<f64> {
+    let mut weights: Vec<f64> = (1..=n_steps)
+        .map(|k| (k as f64 / n_steps as f64).powf(power))
         .collect();
-    let integral: f64 = raw.iter().sum::<f64>() * dt;
-    raw.into_iter().map(|w| w / integral).collect()
+    let sum: f64 = weights.iter().sum();
+    for w in &mut weights {
+        *w /= sum;
+    }
+    weights
+}
+
+// For X' = m + s Z, differentiate the Gaussian log density at fixed X'.
+// Return the score and its pathwise derivative at fixed Z for the split Gamma.
+fn gaussian_step_score(m: Dual2<1>, s: Dual2<1>, z: f64) -> (f64, f64) {
+    let q = z * z - 1.;
+    let score = (m.d1[0] * z + s.d1[0] * q) / s.val;
+    let derivative = (m.d2[0][0] * z + s.d2[0][0] * q - s.d1[0] * score) / s.val;
+    (score, derivative)
+}
+
+// The second likelihood ratio holds the endpoint fixed, so Z also changes.
+fn gaussian_likelihood_ratios(m: Dual2<1>, s: Dual2<1>, z: f64) -> (f64, f64) {
+    let (score, derivative) = gaussian_step_score(m, s, z);
+    let dz = -(m.d1[0] + s.d1[0] * z) / s.val;
+    let ds_dz = (m.d1[0] + 2. * s.d1[0] * z) / s.val;
+    (score, score * score + derivative + ds_dz * dz)
 }
 
 fn generate_malliavin_euler_dataset(
@@ -1716,7 +1811,7 @@ fn generate_malliavin_euler_dataset(
                 stoch_perp += rho_perp * sv * dw_p;
                 v += kappa * (theta - v_pos) * dt + xi * sv * dw_v;
             }
-            let sigma_cond = var_perp_sum.max(1e-14).sqrt();
+            let sigma_cond = var_perp_sum.sqrt();
             let z_bridge = stoch_perp / sigma_cond;
             let s_t = s0 * (mu_cond + stoch_perp).exp();
 
@@ -1736,13 +1831,10 @@ fn generate_malliavin_euler_dataset(
             naive_pw.push(vec![pw]);
         }
     } else {
-        // General 1D SDE: localized BEL tangent Malliavin weight + split-horizon BEL Gamma!
-        let a_full = build_localized_weights(n_steps, spec.maturity, spec.localization_power);
-        let half = (n_steps / 2).max(1);
-        let t1 = (half as f64) * dt;
-        let t2 = ((n_steps - half) as f64) * dt;
-        let a_first = build_localized_weights(half, t1, spec.localization_power);
-        let a_second = build_localized_weights(n_steps - half, t2, spec.localization_power);
+        let half = n_steps / 2;
+        let a_full = build_localized_weights(n_steps, spec.localization_power);
+        let a_first = build_localized_weights(half, spec.localization_power);
+        let a_second = build_localized_weights(n_steps - half, spec.localization_power);
 
         let mut z_steps = vec![0.0; n_steps];
         for i in 0..m_samples {
@@ -1750,66 +1842,28 @@ fn generate_malliavin_euler_dataset(
             let s0 = spec.spot_lower + u0 * (spec.spot_upper - spec.spot_lower);
             draw_normals(&rng, i as u64, 16, n_steps, &mut z_steps);
 
-            // Propagate Dual<1> wrt X_0 across [0, T] to obtain exact tangent Y_k = dX_k/dX_0
-            // and d(\pi_{[0, T_1]}) / dX_0 simultaneously!
-            let mut x_d = Dual::<1>::variable(s0, 0);
-            let mut pi_full = 0.0;
-            let mut pi_first_dual = Dual::<1>::zero();
-
-            for k in 0..half {
-                let dw = sqrt_dt * z_steps[k];
-                let (mu_d, sig_d) = spec.model.drift_and_diff(x_d);
-                let y_k = Dual::<1> {
-                    val: x_d.d[0],
-                    d: [0.0], // Wait: we need dY_k / dX_0 for d(\pi_{[0, T_1]})/dX_0 -> use Dual2<1>!
-                };
-                let _ = y_k;
-                pi_full += a_full[k] * (x_d.d[0] / sig_d.val) * dw;
-                x_d = x_d + mu_d * dt + sig_d * dw;
-                let _ = &mut pi_first_dual;
+            // Average the discrete transition scores (Glasserman–Karmarkar,
+            // §3.6). For Gamma, differentiate the first-half weight and use
+            // an independent second-half score for the remaining payoff.
+            let mut x = Dual2::<1>::variable(s0, 0);
+            let (mut pi_full, mut pi_first, mut dpi_first, mut pi_second) = (0., 0., 0., 0.);
+            for (k, &z) in z_steps.iter().enumerate() {
+                let (mu, sigma) = spec.model.drift_and_diff(x);
+                let mean = x + mu * dt;
+                let (score, dscore) = gaussian_step_score(mean, sigma * sqrt_dt, z);
+                pi_full += a_full[k] * score;
+                if k < half {
+                    pi_first += a_first[k] * score;
+                    dpi_first += a_first[k] * dscore;
+                } else {
+                    pi_second += a_second[k - half] * score;
+                }
+                x = mean + sigma * (sqrt_dt * z);
             }
-
-            // Re-run [0, half) with Dual2<1> so Y_k = x.d1[0] and dY_k/dX_0 = x.d2[0][0] are exact!
-            let mut x2 = Dual2::<1>::variable(s0, 0);
-            let mut pi_first_val = 0.0;
-            let mut dpi_first_dx0 = 0.0;
-            for k in 0..half {
-                let dw = sqrt_dt * z_steps[k];
-                let (mu2, sig2) = spec.model.drift_and_diff(x2);
-                let y_k = x2.d1[0];
-                let dy_k = x2.d2[0][0];
-                let sig_val = sig2.val;
-                let dsig_dx0 = sig2.d1[0];
-                // eta_k = Y_k / sig(X_k), d(eta_k)/dX_0 = (dy_k * sig - y_k * dsig_dx0) / sig^2
-                let eta_k = y_k / sig_val;
-                let deta_k = (dy_k * sig_val - y_k * dsig_dx0) / (sig_val * sig_val);
-                pi_first_val += a_first[k] * eta_k * dw;
-                dpi_first_dx0 += a_first[k] * deta_k * dw;
-                x2 = x2 + mu2 * dt + sig2 * dw;
-            }
-            let x_mid = x2.val;
-            let y_mid = x2.d1[0];
-
-            // Propagate [half, n_steps) with Dual<1> seeded at X_{T_1} = x_mid (Y^{mid}_half = 1),
-            // while total tangent wrt X_0 is Y_k = y_mid * Y^{mid}_k!
-            let mut x_sec = Dual::<1>::variable(x_mid, 0);
-            let mut pi_second_val = 0.0;
-            for k in half..n_steps {
-                let dw = sqrt_dt * z_steps[k];
-                let (mu_s, sig_s) = spec.model.drift_and_diff(x_sec);
-                let y_rel = x_sec.d[0];
-                let y_total = y_mid * y_rel;
-                pi_full += a_full[k] * (y_total / sig_s.val) * dw;
-                pi_second_val += a_second[k - half] * (y_rel / sig_s.val) * dw;
-                x_sec = x_sec + mu_s * dt + sig_s * dw;
-            }
-
-            let s_t = x_sec.val;
-            let y_end = y_mid * x_sec.d[0];
-            let (raw_pay, pw_grad) = spec.payoff.evaluate_and_naive_pathwise(&[s_t]);
+            let (raw_pay, pw_grad) = spec.payoff.evaluate_and_naive_pathwise(&[x.val]);
             let g = df * raw_pay;
-            let pw = df * pw_grad[0] * y_end;
-            let score2 = pi_first_val * y_mid * pi_second_val + dpi_first_dx0;
+            let pw = df * pw_grad[0] * x.d1[0];
+            let score2 = pi_first * pi_second + dpi_first;
 
             states.push(vec![s0]);
             payoffs.push(g);
@@ -1824,7 +1878,7 @@ fn generate_malliavin_euler_dataset(
     let delta_labels = apply_loo_control_variate_1st_order(&states, &payoffs, &s1_vec, true)?;
     let gamma_labels = apply_loo_control_variate_2nd_order(&states, &payoffs, &s2_vec, true)?;
 
-    Ok(DiscontinuousTrainingDataset {
+    DiscontinuousTrainingDataset {
         states,
         payoffs,
         delta_labels,
@@ -1832,7 +1886,8 @@ fn generate_malliavin_euler_dataset(
         uncontrolled_delta_labels: unctrl_d,
         uncontrolled_gamma_labels: unctrl_g,
         naive_pathwise_delta_labels: naive_pw,
-    })
+    }
+    .checked()
 }
 
 fn conditional_gaussian_step_payoff<T: Real>(
@@ -1841,20 +1896,19 @@ fn conditional_gaussian_step_payoff<T: Real>(
     df: f64,
     payoff: &DiscontinuousPayoffKind,
 ) -> T {
-    let std_safe = std_t.max_val(T::from_f64(1e-12));
     match *payoff {
         DiscontinuousPayoffKind::DigitalCall { strike } => {
-            let d = (mean_t - strike) / std_safe;
+            let d = (mean_t - strike) / std_t;
             d.norm_cdf() * df
         }
         DiscontinuousPayoffKind::DigitalPut { strike } => {
-            let d = (T::from_f64(strike) - mean_t) / std_safe;
+            let d = (T::from_f64(strike) - mean_t) / std_t;
             d.norm_cdf() * df
         }
         DiscontinuousPayoffKind::VanillaCall { strike } => {
             let diff = mean_t - strike;
-            let d = diff / std_safe;
-            (diff * d.norm_cdf() + std_safe * d.norm_pdf()) * df
+            let d = diff / std_t;
+            (diff * d.norm_cdf() + std_t * d.norm_pdf()) * df
         }
         _ => T::zero(),
     }
@@ -1866,20 +1920,24 @@ fn conditional_lognormal_step_payoff<T: Real>(
     df: f64,
     payoff: &DiscontinuousPayoffKind,
 ) -> T {
-    let std_safe = log_std.max_val(T::from_f64(1e-12));
     match *payoff {
+        DiscontinuousPayoffKind::DigitalCall { strike } if strike <= 0. => T::from_f64(df),
+        DiscontinuousPayoffKind::DigitalPut { strike } if strike <= 0. => T::zero(),
+        DiscontinuousPayoffKind::VanillaCall { strike } if strike <= 0. => {
+            ((log_mean + log_std * log_std * 0.5).exp() - strike) * df
+        }
         DiscontinuousPayoffKind::DigitalCall { strike } => {
-            let d2 = (log_mean - strike.ln()) / std_safe;
+            let d2 = (log_mean - strike.ln()) / log_std;
             d2.norm_cdf() * df
         }
         DiscontinuousPayoffKind::DigitalPut { strike } => {
-            let d2 = (T::from_f64(strike.ln()) - log_mean) / std_safe;
+            let d2 = (T::from_f64(strike.ln()) - log_mean) / log_std;
             d2.norm_cdf() * df
         }
         DiscontinuousPayoffKind::VanillaCall { strike } => {
-            let forward = (log_mean + std_safe * std_safe * 0.5).exp();
-            let d2 = (log_mean - strike.ln()) / std_safe;
-            let d1 = d2 + std_safe;
+            let forward = (log_mean + log_std * log_std * 0.5).exp();
+            let d2 = (log_mean - strike.ln()) / log_std;
+            let d1 = d2 + log_std;
             (forward * d1.norm_cdf() - d2.norm_cdf() * strike) * df
         }
         _ => T::zero(),
@@ -1943,7 +2001,7 @@ fn generate_hybrid_pw_lr_dataset(
             let dw_v_last = sqrt_dt * zv[n_steps - 1];
             let log_mean =
                 s_prev.ln() + (rate - div_yield - 0.5 * v_last) * dt + rho * sv_last * dw_v_last;
-            let log_std = Dual2::<1>::from_f64((rho_perp * sv_last * sqrt_dt).max(1e-12));
+            let log_std = Dual2::<1>::from_f64(rho_perp * sv_last * sqrt_dt);
             let cond_val = conditional_lognormal_step_payoff(log_mean, log_std, df, &spec.payoff);
 
             let s_t = s_prev.val
@@ -1951,15 +2009,14 @@ fn generate_hybrid_pw_lr_dataset(
                     + sv_last * (rho * dw_v_last + rho_perp * sqrt_dt * zp[n_steps - 1]))
                     .exp();
             let (raw_pay, pw_grad) = spec.payoff.evaluate_and_naive_pathwise(&[s_t]);
-            let z_last = zp[n_steps - 1];
-            let raw_lr = df * raw_pay * z_last / (s0 * (rho_perp * sv_last * sqrt_dt).max(1e-12));
+            let (s1, s2) = gaussian_likelihood_ratios(log_mean, log_std, zp[n_steps - 1]);
 
             states.push(vec![s0]);
             payoffs.push(cond_val.val);
             delta_labels.push(vec![cond_val.d1[0]]);
             gamma_labels.push(vec![vec![cond_val.d2[0][0]]]);
-            unctrl_d.push(vec![raw_lr]);
-            unctrl_g.push(vec![vec![0.0]]);
+            unctrl_d.push(vec![df * raw_pay * s1]);
+            unctrl_g.push(vec![vec![df * raw_pay * s2]]);
             naive_pw.push(vec![df * pw_grad[0] * (s_t / s0)]);
         }
     } else {
@@ -1984,19 +2041,20 @@ fn generate_hybrid_pw_lr_dataset(
 
             let s_t = mean_t.val + std_t.val * z_steps[n_steps - 1];
             let (raw_pay, pw_grad) = spec.payoff.evaluate_and_naive_pathwise(&[s_t]);
-            let raw_lr = df * raw_pay * z_steps[n_steps - 1] / std_t.val.max(1e-12) * x.d1[0];
+            let (s1, s2) = gaussian_likelihood_ratios(mean_t, std_t, z_steps[n_steps - 1]);
 
             states.push(vec![s0]);
             payoffs.push(cond_jet.val);
             delta_labels.push(vec![cond_jet.d1[0]]);
             gamma_labels.push(vec![vec![cond_jet.d2[0][0]]]);
-            unctrl_d.push(vec![raw_lr]);
-            unctrl_g.push(vec![vec![0.0]]);
-            naive_pw.push(vec![df * pw_grad[0] * x.d1[0]]);
+            unctrl_d.push(vec![df * raw_pay * s1]);
+            unctrl_g.push(vec![vec![df * raw_pay * s2]]);
+            let dx_t = mean_t.d1[0] + std_t.d1[0] * z_steps[n_steps - 1];
+            naive_pw.push(vec![df * pw_grad[0] * dx_t]);
         }
     }
 
-    Ok(DiscontinuousTrainingDataset {
+    DiscontinuousTrainingDataset {
         states,
         payoffs,
         delta_labels,
@@ -2004,7 +2062,8 @@ fn generate_hybrid_pw_lr_dataset(
         uncontrolled_delta_labels: unctrl_d,
         uncontrolled_gamma_labels: unctrl_g,
         naive_pathwise_delta_labels: naive_pw,
-    })
+    }
+    .checked()
 }
 
 /// Evaluates common-random-number central finite-difference `(price, delta, gamma)`
@@ -2040,7 +2099,7 @@ pub fn benchmark_euler_central_fd(
     // finite differences of discontinuous payoffs are smooth, unbiased wrt the
     // discretized process, and low-variance!
     let eval_at = |s_init: f64| -> Result<f64, DiscontinuousDmlError> {
-        let ds = generate_hybrid_pw_lr_dataset(&EulerDiscontinuousSpec {
+        let ds = generate_euler_discontinuous_dataset(&EulerDiscontinuousSpec {
             model: *model,
             mode: DiscontinuousScoreMode::HybridPwLr,
             spot_lower: s_init,
@@ -2060,6 +2119,11 @@ pub fn benchmark_euler_central_fd(
     let vm = eval_at(spot - bump)?;
     let delta = (vp - vm) / (2.0 * bump);
     let gamma = (vp - 2.0 * v0 + vm) / (bump * bump);
+    if !v0.is_finite() || !delta.is_finite() || !gamma.is_finite() {
+        return Err(DiscontinuousDmlError::InvalidInput(
+            "non-finite Euler finite difference".into(),
+        ));
+    }
     Ok((v0, delta, gamma))
 }
 
@@ -2084,15 +2148,13 @@ impl SmoothActivation {
     pub fn eval_jet3(self, z: f64) -> (f64, f64, f64, f64) {
         match self {
             Self::Softplus => {
-                let s = stable_sigmoid_f64(z);
-                let s1 = s * (1.0 - s);
+                let (s, s1, e) = sigmoid_and_slope(z);
                 let s2 = s1 * (1.0 - 2.0 * s);
-                let v = z.max(0.0) + (-z.abs()).exp().ln_1p();
+                let v = z.max(0.0) + e.ln_1p();
                 (v, s, s1, s2)
             }
             Self::Silu => {
-                let s = stable_sigmoid_f64(z);
-                let ds = s * (1.0 - s);
+                let (s, ds, _) = sigmoid_and_slope(z);
                 let d2s = ds * (1.0 - 2.0 * s);
                 let d3s = ds * (1.0 - 6.0 * s + 6.0 * s * s);
                 let v = z * s;
@@ -2102,8 +2164,7 @@ impl SmoothActivation {
                 (v, d1, d2, d3)
             }
             Self::Tanh => {
-                let t = z.tanh();
-                let u = 1.0 - t * t;
+                let (t, u) = tanh_and_slope(z);
                 let d2 = -2.0 * t * u;
                 let d3 = -2.0 * u * (1.0 - 3.0 * t * t);
                 (t, u, d2, d3)
@@ -2117,50 +2178,48 @@ impl SmoothActivation {
     pub fn eval_jet2_generic<T: Real>(self, z: T) -> (T, T, T) {
         match self {
             Self::Softplus => {
-                let s = stable_sigmoid_real(z);
-                let s1 = s * (T::one() - s);
+                let (s, s1, e) = sigmoid_and_slope(z);
                 let v = if z.val() >= 0.0 {
-                    z + (-z).exp().ln_1p()
+                    z + e.ln_1p()
                 } else {
-                    z.exp().ln_1p()
+                    e.ln_1p()
                 };
                 (v, s, s1)
             }
             Self::Silu => {
-                let s = stable_sigmoid_real(z);
-                let ds = s * (T::one() - s);
+                let (s, ds, _) = sigmoid_and_slope(z);
                 let d2s = ds * (T::one() - s * 2.0);
                 (z * s, s + z * ds, ds * 2.0 + z * d2s)
             }
             Self::Tanh => {
-                let t = z.tanh();
-                let u = T::one() - t * t;
+                let (t, u) = tanh_and_slope(z);
                 (t, u, u * t * (-2.0))
             }
         }
     }
 }
 
+// Keep the small exponential even when the activation rounds to one.
 #[inline]
-fn stable_sigmoid_f64(z: f64) -> f64 {
-    if z >= 0.0 {
-        let ez = (-z).exp();
-        1.0 / (1.0 + ez)
-    } else {
-        let ez = z.exp();
-        ez / (1.0 + ez)
-    }
+fn sigmoid_and_slope<T: Real>(z: T) -> (T, T, T) {
+    let positive = z.val() >= 0.0;
+    let e = if positive { -z } else { z }.exp();
+    let den = T::one() + e;
+    let s = if positive { T::one() } else { e } / den;
+    (s, e / (den * den), e)
 }
 
 #[inline]
-fn stable_sigmoid_real<T: Real>(z: T) -> T {
-    if z.val() >= 0.0 {
-        let ez = (-z).exp();
-        T::one() / (T::one() + ez)
+pub(crate) fn tanh_and_slope<T: Real>(z: T) -> (T, T) {
+    let t = z.tanh();
+    let slope = if z.val().abs() < 2. {
+        T::one() - t * t
     } else {
-        let ez = z.exp();
-        ez / (T::one() + ez)
-    }
+        let e = (-z.abs()).exp();
+        let sech = (e * 2.) / (T::one() + e * e);
+        sech * sech
+    };
+    (t, slope)
 }
 
 /// Training hyperparameters for [`SecondOrderTwinNet`].
@@ -2186,8 +2245,9 @@ pub struct SecondOrderTwinNetConfig {
     pub epochs: usize,
     /// Mini-batch size (`0` or `>= M` uses full-batch updates).
     pub batch_size: usize,
-    /// If `true`, normalizes differential loss weights by empirical standardized label
-    /// second moments (Huge & Savine 2020) so high-variance LRM scores remain balanced.
+    /// Train on standardized values and derivatives (Huge & Savine 2020).
+    /// Each Delta and Gamma residual is divided by its own standardized label
+    /// RMS, floored at one. With `false`, all residuals are in physical units.
     pub balance_label_scales: bool,
     /// Deterministic Philox seed for Xavier initialization and mini-batch shuffling.
     pub seed: u64,
@@ -2241,7 +2301,214 @@ pub struct SecondOrderTwinNet {
     pub y_std: f64,
 }
 
+fn network_parameters(d: usize, hidden: &[usize]) -> Option<usize> {
+    if d == 0 || hidden.is_empty() || hidden.contains(&0) {
+        return None;
+    }
+    let limit = isize::MAX as usize / size_of::<f64>();
+    let (mut count, mut prev) = (0usize, d);
+    for &width in hidden {
+        // Each row needs a representable last Philox block and per-unit Hessian.
+        if u32::try_from((width - 1) / 4).is_err()
+            || width > limit / d / d
+            || width > isize::MAX as usize / size_of::<Vec<f64>>()
+        {
+            return None;
+        }
+        count = count.checked_add(width.checked_mul(prev.checked_add(1)?)?)?;
+        prev = width;
+    }
+    count.checked_add(prev + 1).filter(|n| *n <= limit)
+}
+
+// Rescale an output derivative or its adjoint in one step if forming the
+// physical-unit conversion first would erase a finite result.
+fn physical_derivative<T: Real>(v: T, y: f64, x1: f64, x2: f64) -> T {
+    let area = x1 * x2;
+    let factor = y / area;
+    if area.is_normal() && factor.is_normal() {
+        v * factor
+    } else {
+        T::sum_products(&[(Wide::from_f64(y) / x1 / x2, [v])])
+    }
+}
+
+// In physical units the prediction is D * sy/(sx_i sx_j). Balancing divides
+// both sides by max(sy/(sx_i sx_j), RMS(label)), separately for each pair.
+#[derive(Clone, Copy)]
+enum DerivativeUnits {
+    Physical { y: f64, x1: f64, x2: f64 },
+    Balanced { prediction: f64, label: Wide },
+}
+
+fn label_rms(labels: impl ExactSizeIterator<Item = f64> + Clone) -> Wide {
+    let peak = labels.clone().map(f64::abs).fold(0., f64::max);
+    if peak == 0. {
+        return Wide::ZERO;
+    }
+    let n = labels.len() as f64;
+    Wide::from_f64(peak) * (labels.map(|z| (z / peak).powi(2)).sum::<f64>() / n).sqrt()
+}
+
+// Measure the active derivative targets in cash units at payoff roots.
+fn derivative_cash_scale(
+    delta: &[Vec<f64>],
+    gamma: &[Vec<Vec<f64>>],
+    scales: &[f64],
+    config: &SecondOrderTwinNetConfig,
+) -> Wide {
+    let mut scale = Wide::ZERO;
+    let mut include = |v: Wide| {
+        if (v - scale).hi > 0. {
+            scale = v;
+        }
+    };
+    for (i, &xi) in scales.iter().enumerate() {
+        if config.w_delta > 0. {
+            include(label_rms(delta.iter().map(|z| z[i])) * xi);
+        }
+        if config.w_gamma > 0. {
+            for (j, &xj) in scales.iter().enumerate() {
+                include(label_rms(gamma.iter().map(|z| z[i][j])) * xi * xj);
+            }
+        }
+    }
+    scale
+}
+
+impl DerivativeUnits {
+    fn new(
+        y: f64,
+        x1: f64,
+        x2: f64,
+        labels: impl ExactSizeIterator<Item = f64> + Clone,
+        balance: bool,
+    ) -> Self {
+        if !balance {
+            return Self::Physical { y, x1, x2 };
+        }
+        let unit = Wide::from_f64(y) / x1 / x2;
+        let one = Wide::from_f64(1.);
+        let rms = label_rms(labels);
+        if (rms - unit).hi > 0. {
+            return Self::Balanced {
+                prediction: (unit / rms).to_f64(),
+                label: one / rms,
+            };
+        }
+        Self::Balanced {
+            prediction: 1.,
+            label: one / unit,
+        }
+    }
+
+    fn accumulate(self, predicted: f64, target: f64, weight: f64, loss: &mut f64) -> f64 {
+        let convert = |value| match self {
+            Self::Physical { y, x1, x2 } => physical_derivative(value, y, x1, x2),
+            Self::Balanced { prediction, .. } => value * prediction,
+        };
+        let target = match self {
+            Self::Physical { .. } => target,
+            Self::Balanced { label, .. } => {
+                let f = label.to_f64();
+                if f.is_normal() {
+                    f * target
+                } else {
+                    (label * target).to_f64()
+                }
+            }
+        };
+        let error = convert(predicted) - target;
+        *loss += weight * error * error;
+        convert(2. * (weight * error))
+    }
+}
+
+struct TwinLoss {
+    weights: [f64; 3],
+    ridge: f64,
+    balance: bool,
+    delta: Vec<DerivativeUnits>,
+    gamma: Vec<DerivativeUnits>,
+}
+
 impl SecondOrderTwinNet {
+    fn loss_units(
+        &self,
+        delta: &[Vec<f64>],
+        gamma: &[Vec<Vec<f64>>],
+        weights: [f64; 3],
+        ridge: f64,
+        balance: bool,
+    ) -> TwinLoss {
+        let d = self.input_dim;
+        let mut d_units = Vec::with_capacity(d);
+        let mut g_units = Vec::with_capacity(d * d);
+        for (i, &x1) in self.x_std.iter().enumerate() {
+            d_units.push(DerivativeUnits::new(
+                self.y_std,
+                x1,
+                1.,
+                delta.iter().map(|z| z[i]),
+                balance,
+            ));
+            for (j, &x2) in self.x_std.iter().enumerate() {
+                g_units.push(DerivativeUnits::new(
+                    self.y_std,
+                    x1,
+                    x2,
+                    gamma.iter().map(|z| z[i][j]),
+                    balance,
+                ));
+            }
+        }
+        TwinLoss {
+            weights,
+            ridge,
+            balance,
+            delta: d_units,
+            gamma: g_units,
+        }
+    }
+
+    fn validate_shape(&self) -> Result<(), DiscontinuousDmlError> {
+        let d = self.input_dim;
+        let mut prev = d;
+        if network_parameters(d, &self.hidden_dims).is_none()
+            || self.hidden_dims.len() != self.weights.len()
+            || self.hidden_dims.len() != self.biases.len()
+            || self.x_mean.len() != d
+            || self.x_std.len() != d
+            || self.x_mean.iter().any(|v| !v.is_finite())
+            || self.x_std.iter().any(|v| !v.is_finite() || *v <= 0.)
+            || !self.y_mean.is_finite()
+            || !self.y_std.is_finite()
+            || self.y_std <= 0.
+        {
+            return Err(DiscontinuousDmlError::InvalidNetworkArchitecture(
+                "invalid network shape or normalization".into(),
+            ));
+        }
+        for ((&width, layer), bias) in self.hidden_dims.iter().zip(&self.weights).zip(&self.biases)
+        {
+            if layer.len() != width
+                || bias.len() != width
+                || layer.iter().any(|row| row.len() != prev)
+            {
+                return Err(DiscontinuousDmlError::InvalidNetworkArchitecture(
+                    "layer shape mismatch".into(),
+                ));
+            }
+            prev = width;
+        }
+        if self.out_weights.len() != prev {
+            return Err(DiscontinuousDmlError::InvalidNetworkArchitecture(
+                "output shape mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Initializes a [`SecondOrderTwinNet`] with deterministic Xavier-normal weights.
     pub fn new(
         input_dim: usize,
@@ -2249,12 +2516,14 @@ impl SecondOrderTwinNet {
         activation: SmoothActivation,
         seed: u64,
     ) -> Result<Self, DiscontinuousDmlError> {
-        if input_dim == 0 || hidden_dims.is_empty() || hidden_dims.contains(&0) {
+        if network_parameters(input_dim, &hidden_dims).is_none() {
             return Err(DiscontinuousDmlError::InvalidNetworkArchitecture(
-                "input_dim and all hidden_dims must be >= 1".to_string(),
+                "invalid or unrepresentable input and hidden dimensions".into(),
             ));
         }
         let rng = PhiloxRng::new(seed);
+        const OUTPUT_STREAM: u64 = 999_999;
+        let mut extra_stream = 1_u64 << 63;
         let mut weights = Vec::with_capacity(hidden_dims.len());
         let mut biases = Vec::with_capacity(hidden_dims.len());
         let mut prev_dim = input_dim;
@@ -2263,13 +2532,19 @@ impl SecondOrderTwinNet {
             let mut w_mat = vec![vec![0.0; prev_dim]; out_dim];
             let mut buf = vec![0.0; prev_dim];
             for (r, row) in w_mat.iter_mut().enumerate() {
-                draw_normals(
-                    &rng,
-                    (layer_idx as u64) * 10_000 + (r as u64),
-                    0,
-                    prev_dim,
-                    &mut buf,
-                );
+                // Keep the original layer streams. Reserve a separate range for
+                // rows that would spill into the next layer or the output stream.
+                let id = (layer_idx as u64)
+                    .saturating_mul(10_000)
+                    .saturating_add(r as u64);
+                let stream = if r < 10_000 && id != OUTPUT_STREAM && id < (1_u64 << 63) {
+                    id
+                } else {
+                    let stream = extra_stream;
+                    extra_stream += 1;
+                    stream
+                };
+                draw_normals(&rng, stream, 0, prev_dim, &mut buf);
                 for c in 0..prev_dim {
                     row[c] = buf[c] * scale;
                 }
@@ -2281,7 +2556,7 @@ impl SecondOrderTwinNet {
         let last_dim = *hidden_dims.last().unwrap_or(&1);
         let out_scale = (1.0 / (last_dim as f64)).sqrt();
         let mut out_weights = vec![0.0; last_dim];
-        draw_normals(&rng, 999_999, 0, last_dim, &mut out_weights);
+        draw_normals(&rng, OUTPUT_STREAM, 0, last_dim, &mut out_weights);
         for w in &mut out_weights {
             *w *= out_scale;
         }
@@ -2303,13 +2578,7 @@ impl SecondOrderTwinNet {
 
     /// Total count of trainable scalar parameters `(W_l, b_l, w_{out}, b_{out})`.
     pub fn num_parameters(&self) -> usize {
-        let mut count = 0;
-        let mut prev = self.input_dim;
-        for &h in &self.hidden_dims {
-            count += h * prev + h;
-            prev = h;
-        }
-        count + prev + 1
+        network_parameters(self.input_dim, &self.hidden_dims).unwrap_or(0)
     }
 
     /// Flattens all trainable weights and biases into a deterministic parameter vector `\theta`.
@@ -2331,6 +2600,7 @@ impl SecondOrderTwinNet {
         &mut self,
         theta: &[f64],
     ) -> Result<(), DiscontinuousDmlError> {
+        self.validate_shape()?;
         if theta.len() != self.num_parameters() || theta.iter().any(|v| !v.is_finite()) {
             return Err(DiscontinuousDmlError::InvalidInput(format!(
                 "parameter slice length mismatch or non-finite entry (expected {}, got {})",
@@ -2363,6 +2633,7 @@ impl SecondOrderTwinNet {
         x: &[T],
     ) -> Result<ValueDeltaGamma<T>, DiscontinuousDmlError> {
         ql_ad::TapeScope::rollback_on_err(|| {
+            self.validate_shape()?;
             let d = self.input_dim;
             if x.len() != d || x.iter().any(|v| !v.all_lanes_finite()) {
                 return Err(DiscontinuousDmlError::InvalidInput(
@@ -2371,13 +2642,10 @@ impl SecondOrderTwinNet {
             }
 
             let mut a: Vec<T> = (0..d)
-                .map(|p| (x[p] - self.x_mean[p]) / self.x_std[p])
+                .map(|p| standardized_value(x[p], self.x_mean[p], self.x_std[p]))
                 .collect();
-            let mut j_mat = vec![vec![T::zero(); d]; d];
-            for (p, row) in j_mat.iter_mut().enumerate() {
-                row[p] = T::one();
-            }
-            let mut k_ten = vec![vec![vec![T::zero(); d]; d]; d];
+            let mut j_mat: Vec<Vec<T>> = Vec::new();
+            let mut k_ten: Vec<Vec<Vec<T>>> = Vec::new();
 
             for (w_mat, b_vec) in self.weights.iter().zip(self.biases.iter()) {
                 let n_in = a.len();
@@ -2394,6 +2662,10 @@ impl SecondOrderTwinNet {
                     for u in 0..n_in {
                         let w_vu = w_row[u];
                         z += a[u] * w_vu;
+                        if j_mat.is_empty() {
+                            dz[u] = T::from_f64(w_vu);
+                            continue;
+                        }
                         for p in 0..d {
                             dz[p] += j_mat[u][p] * w_vu;
                             for q in p..d {
@@ -2434,12 +2706,13 @@ impl SecondOrderTwinNet {
 
             let val = f_std * self.y_std + self.y_mean;
             let delta: Vec<T> = (0..d)
-                .map(|p| g_std[p] * (self.y_std / self.x_std[p]))
+                .map(|p| physical_derivative(g_std[p], self.y_std, self.x_std[p], 1.))
                 .collect();
             let mut gamma = vec![vec![T::zero(); d]; d];
             for p in 0..d {
                 for q in p..d {
-                    let g_pq = h_std[p][q] * (self.y_std / (self.x_std[p] * self.x_std[q]));
+                    let g_pq =
+                        physical_derivative(h_std[p][q], self.y_std, self.x_std[p], self.x_std[q]);
                     gamma[p][q] = g_pq;
                     gamma[q][p] = g_pq;
                 }
@@ -2456,7 +2729,8 @@ impl SecondOrderTwinNet {
         })
     }
 
-    /// Evaluates the exact tri-objective Differential ML loss
+    /// Evaluates the exact tri-objective Differential ML loss in physical units
+    /// regardless of the scale balancing used during fitting.
     /// `L(\theta) = (1/M) \sum_i [w_0 (\hat{V}(x_i) - y_i)^2 + w_1 ||\hat{\Delta}(x_i) - z_{1,i}||_2^2 + w_2 ||\hat{\Gamma}(x_i) - Z_{2,i}||_F^2] + \rho ||\theta||_2^2`
     /// and its exact analytical gradient `\nabla_\theta L(\theta)` wrt all network weights and biases.
     #[allow(clippy::too_many_arguments)]
@@ -2471,6 +2745,7 @@ impl SecondOrderTwinNet {
         w2: f64,
         ridge: f64,
     ) -> Result<(f64, Vec<f64>), DiscontinuousDmlError> {
+        self.validate_shape()?;
         let m = states.len();
         let d = self.input_dim;
         if m == 0
@@ -2497,16 +2772,15 @@ impl SecondOrderTwinNet {
         }
 
         let indices: Vec<usize> = (0..m).collect();
+        let loss = self.loss_units(delta_labels, gamma_labels, [w0, w1, w2], ridge, false);
         self.compute_subset_loss_and_gradients(
             states,
             payoffs,
             delta_labels,
             gamma_labels,
             &indices,
-            w0,
-            w1,
-            w2,
-            ridge,
+            &loss,
+            true,
         )
     }
 
@@ -2518,11 +2792,11 @@ impl SecondOrderTwinNet {
         delta_labels: &[Vec<f64>],
         gamma_labels: &[Vec<Vec<f64>>],
         batch_indices: &[usize],
-        w0: f64,
-        w1: f64,
-        w2: f64,
-        ridge: f64,
+        loss: &TwinLoss,
+        compute_gradients: bool,
     ) -> Result<(f64, Vec<f64>), DiscontinuousDmlError> {
+        let [w0, w1, w2] = loss.weights;
+        let ridge = loss.ridge;
         let b_len = batch_indices.len();
         let d = self.input_dim;
         let num_layers = self.hidden_dims.len();
@@ -2541,8 +2815,9 @@ impl SecondOrderTwinNet {
         let mut layer_j: Vec<Vec<f64>> = Vec::with_capacity(num_layers + 1);
         let mut layer_k: Vec<Vec<f64>> = Vec::with_capacity(num_layers + 1);
         layer_a.push(vec![0.0; d]);
-        layer_j.push(vec![0.0; d * d]);
-        layer_k.push(vec![0.0; d * d * d]);
+        // The input Jacobian is the identity and the input Hessian is zero.
+        layer_j.push(Vec::new());
+        layer_k.push(Vec::new());
         for &h in &self.hidden_dims {
             layer_a.push(vec![0.0; h]);
             layer_j.push(vec![0.0; h * d]);
@@ -2565,6 +2840,8 @@ impl SecondOrderTwinNet {
 
         let d2 = d * d;
         let mut data_loss = 0.0;
+        let mut g_std = vec![0.0; d];
+        let mut h_std = vec![0.0; d2];
 
         for &sample_idx in batch_indices {
             let x = &states[sample_idx];
@@ -2574,13 +2851,8 @@ impl SecondOrderTwinNet {
 
             // Layer 0 initialization: standardized x, J^(0) = I_d, K^(0) = 0.
             for p in 0..d {
-                layer_a[0][p] = (x[p] - self.x_mean[p]) / self.x_std[p];
+                layer_a[0][p] = standardized_value(x[p], self.x_mean[p], self.x_std[p]);
             }
-            layer_j[0].fill(0.0);
-            for p in 0..d {
-                layer_j[0][p * d + p] = 1.0;
-            }
-            layer_k[0].fill(0.0);
 
             // Forward 3-pass sweep across hidden layers l = 0..num_layers.
             for l in 0..num_layers {
@@ -2612,15 +2884,17 @@ impl SecondOrderTwinNet {
                     for u in 0..n_in {
                         let w_vu = w_row[u];
                         z += w_vu * a_in[u];
+                        if l == 0 {
+                            dz_v[u] = w_vu;
+                            continue;
+                        }
                         let j_u = &j_in[u * d..(u + 1) * d];
                         for p in 0..d {
                             dz_v[p] += w_vu * j_u[p];
                         }
-                        if l > 0 {
-                            let k_u = &k_in[u * d2..(u + 1) * d2];
-                            for pq in 0..d2 {
-                                ddz_v[pq] += w_vu * k_u[pq];
-                            }
+                        let k_u = &k_in[u * d2..(u + 1) * d2];
+                        for pq in 0..d2 {
+                            ddz_v[pq] += w_vu * k_u[pq];
                         }
                     }
 
@@ -2636,8 +2910,10 @@ impl SecondOrderTwinNet {
                     }
                     let k_v = &mut k_out[v * d2..(v + 1) * d2];
                     for p in 0..d {
-                        for q in 0..d {
-                            k_v[p * d + q] = s2 * dz_v[p] * dz_v[q] + s1 * ddz_v[p * d + q];
+                        for q in p..d {
+                            let h = s2 * dz_v[p] * dz_v[q] + s1 * ddz_v[p * d + q];
+                            k_v[p * d + q] = h;
+                            k_v[q * d + p] = h;
                         }
                     }
                 }
@@ -2650,8 +2926,8 @@ impl SecondOrderTwinNet {
             let k_last = &layer_k[num_layers];
 
             let mut f_std = self.out_bias;
-            let mut g_std = vec![0.0; d];
-            let mut h_std = vec![0.0; d2];
+            g_std.fill(0.);
+            h_std.fill(0.);
             for u in 0..n_last {
                 let wu = self.out_weights[u];
                 f_std += wu * a_last[u];
@@ -2663,34 +2939,35 @@ impl SecondOrderTwinNet {
                 }
             }
 
-            let v_hat = self.y_mean + self.y_std * f_std;
-            let err_v = v_hat - y_true;
+            let (err_v, value_scale) = if loss.balance {
+                (
+                    f_std - standardized_value(y_true, self.y_mean, self.y_std),
+                    1.,
+                )
+            } else {
+                (self.y_mean + self.y_std * f_std - y_true, self.y_std)
+            };
             data_loss += w0 * err_v * err_v;
-            let bar_f = 2.0 * w0 * err_v * self.y_std;
+            let bar_f = 2.0 * (w0 * err_v) * value_scale;
 
-            let mut bar_g = vec![0.0; d];
+            // Reuse the output buffers for adjoints once each residual is scored.
+            let bar_g = &mut g_std;
             for p in 0..d {
-                let scale_p = self.y_std / self.x_std[p];
-                let d_hat_p = g_std[p] * scale_p;
-                let err_d = d_hat_p - z1_true[p];
-                data_loss += w1 * err_d * err_d;
-                bar_g[p] = 2.0 * w1 * err_d * scale_p;
+                bar_g[p] = loss.delta[p].accumulate(bar_g[p], z1_true[p], w1, &mut data_loss);
             }
 
-            let mut bar_h_raw = vec![0.0; d2];
-            for p in 0..d {
-                for q in 0..d {
-                    let scale_pq = self.y_std / (self.x_std[p] * self.x_std[q]);
-                    let g_hat_pq = h_std[p * d + q] * scale_pq;
-                    let err_g = g_hat_pq - z2_true[p][q];
-                    data_loss += w2 * err_g * err_g;
-                    bar_h_raw[p * d + q] = 2.0 * w2 * err_g * scale_pq;
-                }
+            let bar_h = &mut h_std;
+            for (pq, &target) in z2_true.iter().flatten().enumerate() {
+                bar_h[pq] = loss.gamma[pq].accumulate(bar_h[pq], target, w2, &mut data_loss);
             }
-            let mut bar_h = vec![0.0; d2];
+            if !compute_gradients {
+                continue;
+            }
             for p in 0..d {
-                for q in 0..d {
-                    bar_h[p * d + q] = 0.5 * (bar_h_raw[p * d + q] + bar_h_raw[q * d + p]);
+                for q in p + 1..d {
+                    let mean = bar_h[p * d + q].midpoint(bar_h[q * d + p]);
+                    bar_h[p * d + q] = mean;
+                    bar_h[q * d + p] = mean;
                 }
             }
 
@@ -2765,15 +3042,17 @@ impl SecondOrderTwinNet {
                     let gw_row = &mut grad_w[l][v];
                     for u in 0..n_in {
                         let mut g_vu = bz * a_in[u];
+                        if l == 0 {
+                            gw_row[u] += g_vu + bdz_v[u];
+                            continue;
+                        }
                         let j_u = &j_in[u * d..(u + 1) * d];
                         for p in 0..d {
                             g_vu += bdz_v[p] * j_u[p];
                         }
-                        if l > 0 {
-                            let k_u = &k_in[u * d2..(u + 1) * d2];
-                            for pq in 0..d2 {
-                                g_vu += bddz_v[pq] * k_u[pq];
-                            }
+                        let k_u = &k_in[u * d2..(u + 1) * d2];
+                        for pq in 0..d2 {
+                            g_vu += bddz_v[pq] * k_u[pq];
                         }
                         gw_row[u] += g_vu;
                     }
@@ -2808,6 +3087,16 @@ impl SecondOrderTwinNet {
 
         let inv_b = 1.0 / (b_len as f64);
         let theta = self.flatten_parameters();
+        let penalty = theta.iter().map(|&t| ridge * t * t).sum::<f64>();
+        let total_loss = data_loss * inv_b + penalty;
+        if !total_loss.is_finite() {
+            return Err(DiscontinuousDmlError::InvalidInput(
+                "non-finite network loss".into(),
+            ));
+        }
+        if !compute_gradients {
+            return Ok((total_loss, Vec::new()));
+        }
         let mut flat_grad = Vec::with_capacity(theta.len());
         for (w_mat, b_vec) in grad_w.iter().zip(grad_b.iter()) {
             for row in w_mat {
@@ -2824,17 +3113,22 @@ impl SecondOrderTwinNet {
         }
         flat_grad.push(grad_out_b * inv_b);
 
-        let mut reg_sq = 0.0;
         for (g, &th) in flat_grad.iter_mut().zip(theta.iter()) {
-            reg_sq += th * th;
-            *g += 2.0 * ridge * th;
+            *g += 2.0 * (ridge * th);
         }
-        let total_loss = data_loss * inv_b + ridge * reg_sq;
+        if flat_grad.iter().any(|v| !v.is_finite()) {
+            return Err(DiscontinuousDmlError::InvalidInput(
+                "non-finite network gradient".into(),
+            ));
+        }
         Ok((total_loss, flat_grad))
     }
 
     /// Trains a [`SecondOrderTwinNet`] using deterministic mini-batch / full-batch Adam
     /// with cosine learning-rate annealing and z-score feature/target scaling.
+    /// Constant payoffs use the largest active derivative RMS in normalized
+    /// state units as their output scale. Flat targets have an exact constant fit.
+    /// Returns the lowest full-sample loss among initialization and completed epochs.
     pub fn fit(
         states: &[Vec<f64>],
         payoffs: &[f64],
@@ -2860,44 +3154,54 @@ impl SecondOrderTwinNet {
             ));
         }
 
+        let batch_sz = if config.batch_size == 0 {
+            m
+        } else {
+            config.batch_size.min(m)
+        };
+        let epochs = config.epochs.max(1);
+        if epochs > i32::MAX as usize / m.div_ceil(batch_sz) {
+            return Err(DiscontinuousDmlError::InvalidInput(
+                "Adam step counter overflow".into(),
+            ));
+        }
         let mut net = Self::new(
             d,
             config.hidden_dims.clone(),
             config.activation,
             config.seed,
         )?;
-        let (x_mean, x_std) = state_mean_and_std(states, d);
-        let (y_mean, y_std) = mean_and_std_1d(payoffs.iter().copied(), m);
-
-        net.x_mean = x_mean;
-        net.x_std = x_std.clone();
-        net.y_mean = y_mean;
-        net.y_std = y_std;
-
-        // Compute effective physical weights so standardized value, gradient, and Hessian
-        // terms contribute on unit-free comparable scales.
-        let (eff_w0, eff_w1, eff_w2) = if config.balance_label_scales {
-            let mean_sx2 = x_std.iter().map(|s| s * s).sum::<f64>() / (d as f64);
-            let mut z1_std_sq = 0.0;
-            let mut z2_std_sq = 0.0;
-            for i in 0..m {
-                for p in 0..d {
-                    let zp = delta_labels[i][p] * (x_std[p] / y_std);
-                    z1_std_sq += zp * zp;
-                    for q in 0..d {
-                        let zpq = gamma_labels[i][p][q] * (x_std[p] * x_std[q] / y_std);
-                        z2_std_sq += zpq * zpq;
-                    }
-                }
-            }
-            z1_std_sq /= (m * d) as f64;
-            z2_std_sq /= (m * d * d) as f64;
-            let w0 = config.w_value / (y_std * y_std);
-            let w1 = config.w_delta * mean_sx2 / (y_std * y_std * z1_std_sq.max(1.0));
-            let w2 = config.w_gamma * mean_sx2 * mean_sx2 / (y_std * y_std * z2_std_sq.max(1.0));
-            (w0, w1, w2)
+        (net.x_mean, net.x_std) = state_mean_and_std(states, d);
+        if let Some(scale) = ColumnScale::fit(payoffs.iter().copied()) {
+            (net.y_mean, net.y_std) = scale.moments();
         } else {
-            (config.w_value, config.w_delta, config.w_gamma)
+            net.y_mean = payoffs[0];
+            // Equal values at the sample points do not imply zero Greeks.
+            let size = derivative_cash_scale(delta_labels, gamma_labels, &net.x_std, config);
+            if size.is_zero() {
+                net.set_parameters_from_slice(&vec![0.; net.num_parameters()])?;
+                return Ok(net);
+            }
+            net.y_std = size.to_f64();
+            net.validate_shape()?;
+        }
+        let loss = net.loss_units(
+            delta_labels,
+            gamma_labels,
+            [config.w_value, config.w_delta, config.w_gamma],
+            config.ridge,
+            config.balance_label_scales,
+        );
+        let evaluate = |model: &Self, indices: &[usize], gradients| {
+            model.compute_subset_loss_and_gradients(
+                states,
+                payoffs,
+                delta_labels,
+                gamma_labels,
+                indices,
+                &loss,
+                gradients,
+            )
         };
 
         let n_params = net.num_parameters();
@@ -2909,29 +3213,32 @@ impl SecondOrderTwinNet {
         let eps = 1e-8_f64;
         let mut step_t = 0_i32;
 
-        let batch_sz = if config.batch_size == 0 || config.batch_size >= m {
-            m
-        } else {
-            config.batch_size
-        };
-        let mut order: Vec<usize> = (0..m).collect();
+        let all: Vec<usize> = (0..m).collect();
+        let mut order = all.clone();
         let shuffle_rng = PhiloxRng::new(config.seed.wrapping_add(0x9E37_79B9));
-        let epochs = config.epochs.max(1);
 
         let mut best_loss = f64::INFINITY;
         let mut best_theta = theta.clone();
+        let mut checkpoint = |loss: f64, parameters: &[f64]| {
+            if loss < best_loss {
+                best_loss = loss;
+                best_theta.copy_from_slice(parameters);
+            }
+        };
 
         for epoch in 0..epochs {
             let progress = if epochs > 1 {
                 (epoch as f64) / ((epochs - 1) as f64)
             } else {
-                1.0
+                0.0
             };
             let cosine = 0.5 * (1.0 + (std::f64::consts::PI * progress).cos());
             let lr = config.min_learning_rate
                 + (config.learning_rate - config.min_learning_rate) * cosine;
 
             if batch_sz < m {
+                // A shuffled epoch mixes losses from several parameter vectors.
+                checkpoint(evaluate(&net, &all, false)?.0, &theta);
                 // Deterministic Fisher-Yates shuffle via Philox uniforms.
                 for idx in (1..m).rev() {
                     let u = shuffle_rng.uniform4(epoch as u64, idx as u32)[0];
@@ -2940,33 +3247,14 @@ impl SecondOrderTwinNet {
                 }
             }
 
-            let mut epoch_loss_accum = 0.0;
-            let mut seen = 0;
             for chunk in order.chunks(batch_sz) {
                 step_t += 1;
-                let (b_loss, mut grad) = net.compute_subset_loss_and_gradients(
-                    states,
-                    payoffs,
-                    delta_labels,
-                    gamma_labels,
-                    chunk,
-                    eff_w0,
-                    eff_w1,
-                    eff_w2,
-                    config.ridge,
-                )?;
-                epoch_loss_accum += b_loss * (chunk.len() as f64);
-                seen += chunk.len();
-
-                // Mild global norm clip prevents spike instabilities from heavy-tailed LRM outliers.
-                let gnorm = grad.iter().map(|g| g * g).sum::<f64>().sqrt();
-                if gnorm > 10.0 {
-                    let scale = 10.0 / gnorm;
-                    for g in &mut grad {
-                        *g *= scale;
-                    }
+                let (batch_loss, mut grad) = evaluate(&net, chunk, true)?;
+                if batch_sz == m {
+                    checkpoint(batch_loss, &theta);
                 }
 
+                crate::regression::clip_gradient(&mut grad, 10.0);
                 let bc1 = 1.0 - beta1.powi(step_t);
                 let bc2 = 1.0 - beta2.powi(step_t);
                 for k in 0..n_params {
@@ -2979,14 +3267,8 @@ impl SecondOrderTwinNet {
                 }
                 net.set_parameters_from_slice(&theta)?;
             }
-
-            let epoch_loss = epoch_loss_accum / (seen.max(1) as f64);
-            if epoch_loss < best_loss {
-                best_loss = epoch_loss;
-                best_theta.copy_from_slice(&theta);
-            }
         }
-
+        checkpoint(evaluate(&net, &all, false)?.0, &theta);
         net.set_parameters_from_slice(&best_theta)?;
         Ok(net)
     }
@@ -3062,8 +3344,8 @@ pub struct GammaDiffPolynomialConfig {
     pub w_gamma: f64,
     /// Tikhonov ridge regularization `\rho >= 0`.
     pub ridge: f64,
-    /// If `true`, multiplies `w_delta` by `\bar{s}_x^2` and `w_gamma` by `\bar{s}_x^4`
-    /// so `w_value, w_delta, w_gamma` act as dimensionless weights.
+    /// Scale Delta residual `i` by its domain scale `s_i` and Gamma residual
+    /// `ij` by `s_i s_j`. With `false`, use physical derivative units.
     pub scale_weights_by_domain: bool,
 }
 
@@ -3108,10 +3390,23 @@ impl GammaDiffPolynomialRegressor {
         &self,
         x: &[T],
     ) -> Result<BasisJet2<T>, DiscontinuousDmlError> {
+        self.basis_jet(x, true)
+    }
+
+    fn basis_jet<T: Real>(
+        &self,
+        x: &[T],
+        physical: bool,
+    ) -> Result<BasisJet2<T>, DiscontinuousDmlError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             let d = self.input_dim;
             if d == 0
                 || x.len() != d
+                || self
+                    .degree
+                    .checked_add(1)
+                    .is_none_or(|n| n > isize::MAX as usize / size_of::<T>())
+                || self.multi_indices.is_empty()
                 || self.mean.len() != d
                 || self.scale.len() != d
                 || self.mean.iter().any(|m| !m.is_finite())
@@ -3132,7 +3427,7 @@ impl GammaDiffPolynomialRegressor {
             let mut b1_1d = Vec::with_capacity(d);
             let mut b2_1d = Vec::with_capacity(d);
             for r in 0..d {
-                let u = (x[r] - self.mean[r]) / self.scale[r];
+                let u = standardized_value(x[r], self.mean[r], self.scale[r]);
                 let (v0, v1, v2) = self.basis.eval_1d_jet2(u, self.degree);
                 b0_1d.push(v0);
                 b1_1d.push(v1);
@@ -3142,6 +3437,7 @@ impl GammaDiffPolynomialRegressor {
             let mut phi0 = vec![T::zero(); k_len];
             let mut phi1 = vec![vec![T::zero(); k_len]; d];
             let mut phi2 = vec![vec![vec![T::zero(); k_len]; d]; d];
+            let unit = |j| if physical { self.scale[j] } else { 1. };
 
             for (k, alpha) in self.multi_indices.iter().enumerate() {
                 let mut val = T::one();
@@ -3157,9 +3453,8 @@ impl GammaDiffPolynomialRegressor {
                             prod_other *= b0_1d[r][alpha[r]];
                         }
                     }
-                    phi1[j][k] = b1_1d[j][alpha[j]] * prod_other / self.scale[j];
-                    phi2[j][j][k] =
-                        b2_1d[j][alpha[j]] * prod_other / (self.scale[j] * self.scale[j]);
+                    phi1[j][k] = b1_1d[j][alpha[j]] * prod_other / unit(j);
+                    phi2[j][j][k] = b2_1d[j][alpha[j]] * prod_other / unit(j) / unit(j);
 
                     for l in (j + 1)..d {
                         let mut prod_rem = T::one();
@@ -3168,8 +3463,8 @@ impl GammaDiffPolynomialRegressor {
                                 prod_rem *= b0_1d[r][alpha[r]];
                             }
                         }
-                        let cross = b1_1d[j][alpha[j]] * b1_1d[l][alpha[l]] * prod_rem
-                            / (self.scale[j] * self.scale[l]);
+                        let cross =
+                            b1_1d[j][alpha[j]] * b1_1d[l][alpha[l]] * prod_rem / unit(j) / unit(l);
                         phi2[j][l][k] = cross;
                         phi2[l][j][k] = cross;
                     }
@@ -3224,98 +3519,144 @@ impl GammaDiffPolynomialRegressor {
         let scale: Vec<f64> = match config.basis {
             PolynomialBasisKind::Chebyshev => (0..d)
                 .map(|j| {
-                    states
+                    let distance = states
                         .iter()
                         .map(|x| (x[j] - mean[j]).abs())
-                        .fold(0.0_f64, f64::max)
-                        .max(1e-6)
+                        .fold(0.0_f64, f64::max);
+                    if distance == 0. || !distance.is_finite() {
+                        std[j]
+                    } else {
+                        distance
+                    }
                 })
                 .collect(),
             PolynomialBasisKind::Monomial | PolynomialBasisKind::Hermite => std,
         };
 
-        let multi_indices = crate::regression::enumerate_total_degree(d, config.degree);
-        let k_len = multi_indices.len();
+        // Check C(d + degree, degree) before enumerating terms or allocating a dense Gram matrix.
+        let k_len =
+            crate::regression::dense_polynomial_size(d, config.degree).ok_or_else(|| {
+                DiscontinuousDmlError::InvalidInput("polynomial design too large".into())
+            })?;
         let total_scalar_constraints = m
-            * (1 + if config.w_delta > 0.0 { d } else { 0 }
-                + if config.w_gamma > 0.0 { d * d } else { 0 });
+            * (usize::from(config.w_value > 0.)
+                + if config.w_delta > 0.0 { d } else { 0 }
+                + if config.w_gamma > 0.0 {
+                    d * (d + 1) / 2
+                } else {
+                    0
+                });
         if config.ridge == 0.0 && total_scalar_constraints < k_len {
             return Err(DiscontinuousDmlError::InsufficientSamples(format!(
                 "underdetermined unregularized polynomial system: {total_scalar_constraints} constraints < {k_len} basis terms"
             )));
         }
 
-        let (w0, w1, w2) = if config.scale_weights_by_domain {
-            let mean_s2 = scale.iter().map(|s| s * s).sum::<f64>() / (d as f64);
-            (
-                config.w_value,
-                config.w_delta * mean_s2,
-                config.w_gamma * mean_s2 * mean_s2,
-            )
-        } else {
-            (config.w_value, config.w_delta, config.w_gamma)
-        };
-
         let proto = Self {
             input_dim: d,
             degree: config.degree,
             basis: config.basis,
-            mean: mean.clone(),
-            scale: scale.clone(),
-            multi_indices: multi_indices.clone(),
-            coefficients: vec![0.0; k_len],
+            mean,
+            scale,
+            multi_indices: crate::regression::enumerate_total_degree(d, config.degree).ok_or_else(
+                || DiscontinuousDmlError::InvalidInput("polynomial design too large".into()),
+            )?,
+            coefficients: Vec::new(),
         };
 
         let mut gram = DMatrix::<f64>::zeros(k_len, k_len);
         let mut rhs = DVector::<f64>::zeros(k_len);
+        let mut wide_rhs = None;
+        // A common positive multiplier cannot change the minimizer or rank.
+        let weight_unit = config
+            .w_value
+            .max(config.w_delta)
+            .max(config.w_gamma)
+            .max(config.ridge);
 
+        // A derivative in normalized coordinates already includes its own
+        // domain factors. Transform only its target, before forming products.
+        let unit = |j| {
+            if config.scale_weights_by_domain {
+                proto.scale[j]
+            } else {
+                1.
+            }
+        };
+        let mut add_row = |row: &[f64], label: f64, weight: f64, s1: f64, s2: f64| {
+            let weight = weight / weight_unit;
+            if weight == 0. {
+                return;
+            }
+            // Stay in caller order. Promote the partial sums only when a
+            // response, product or running sum would lose its range.
+            if label != 0. {
+                let first = label * s1;
+                let target = first * s2 * weight;
+                let mut p = 0;
+                if wide_rhs.is_none() && first.is_normal() && target.is_normal() {
+                    while p < k_len {
+                        let term = target * row[p];
+                        let next = rhs[p] + term;
+                        if !next.is_finite() || (row[p] != 0. && !term.is_normal()) {
+                            break;
+                        }
+                        rhs[p] = next;
+                        p += 1;
+                    }
+                }
+                if p < k_len {
+                    let extended: &mut Vec<Wide> = wide_rhs
+                        .get_or_insert_with(|| rhs.iter().copied().map(Wide::from_f64).collect());
+                    let target = Wide::from_f64(label) * s1 * s2 * weight;
+                    for j in p..k_len {
+                        extended[j] = extended[j] + target * row[j];
+                    }
+                }
+            }
+            for p in 0..k_len {
+                let wp = weight * row[p];
+                for q in p..k_len {
+                    gram[(p, q)] += wp * row[q];
+                }
+            }
+        };
         for i in 0..m {
-            let (phi0, phi1, phi2) = proto.evaluate_basis_jet2(&states[i])?;
-            if w0 > 0.0 {
-                let wy = w0 * payoffs[i];
-                for p in 0..k_len {
-                    rhs[p] += wy * phi0[p];
-                    let wp = w0 * phi0[p];
-                    for q in p..k_len {
-                        gram[(p, q)] += wp * phi0[q];
-                    }
-                }
-            }
-            if w1 > 0.0 {
-                for j in 0..d {
-                    let row = &phi1[j];
-                    let wz = w1 * delta_labels[i][j];
-                    for p in 0..k_len {
-                        rhs[p] += wz * row[p];
-                        let wp = w1 * row[p];
-                        for q in p..k_len {
-                            gram[(p, q)] += wp * row[q];
-                        }
-                    }
-                }
-            }
-            if w2 > 0.0 {
-                for j in 0..d {
-                    for l in 0..d {
-                        let row = &phi2[j][l];
-                        let wz2 = w2 * gamma_labels[i][j][l];
-                        for p in 0..k_len {
-                            rhs[p] += wz2 * row[p];
-                            let wp = w2 * row[p];
-                            for q in p..k_len {
-                                gram[(p, q)] += wp * row[q];
-                            }
-                        }
-                    }
+            let (value, delta, gamma) =
+                proto.basis_jet(&states[i], !config.scale_weights_by_domain)?;
+            add_row(&value, payoffs[i], config.w_value, 1., 1.);
+            for j in 0..d {
+                add_row(&delta[j], delta_labels[i][j], config.w_delta, unit(j), 1.);
+                for l in 0..d {
+                    add_row(
+                        &gamma[j][l],
+                        gamma_labels[i][j][l],
+                        config.w_gamma,
+                        unit(j),
+                        unit(l),
+                    );
                 }
             }
         }
 
         let inv_m = 1.0 / (m as f64);
         gram *= inv_m;
-        rhs *= inv_m;
+        // Average before rounding. Shift only an oversized response so a
+        // large intercept does not erase smaller, independent sensitivities.
+        let mut shift = 0;
+        if let Some(mut extended) = wide_rhs {
+            for value in &mut extended {
+                *value = *value / (m as f64);
+                shift = shift.max(value.exp2 - i64::from(f64::MAX_EXP - 1));
+            }
+            for (v, term) in rhs.iter_mut().zip(extended) {
+                *v = term.scale_exp2(-shift).to_f64();
+            }
+        } else {
+            rhs *= inv_m;
+        }
         for p in 0..k_len {
-            gram[(p, p)] += config.ridge;
+            gram[(p, p)] += config.ridge / weight_unit;
             for q in 0..p {
                 gram[(p, q)] = gram[(q, p)];
             }
@@ -3327,30 +3668,31 @@ impl GammaDiffPolynomialRegressor {
             )
         })?;
         let min_l_diag = (0..k_len)
-            .map(|p| chol.l()[(p, p)])
+            .map(|p| chol.l_dirty()[(p, p)])
             .fold(f64::INFINITY, f64::min);
-        let max_l_diag = (0..k_len).map(|p| chol.l()[(p, p)]).fold(0.0_f64, f64::max);
+        let max_l_diag = (0..k_len)
+            .map(|p| chol.l_dirty()[(p, p)])
+            .fold(0.0_f64, f64::max);
         if !min_l_diag.is_finite() || min_l_diag <= 1e-12 * max_l_diag.max(1.0) {
             return Err(DiscontinuousDmlError::SingularDesignMatrix(
                 "tri-objective Cholesky factor is ill-conditioned".to_string(),
             ));
         }
 
-        let sol = chol.solve(&rhs);
-        if sol.iter().any(|c| !c.is_finite()) {
+        let coefficients: Vec<_> = chol
+            .solve(&rhs)
+            .iter()
+            .map(|&v| Wide::from_f64(v).scale_exp2(shift).to_f64())
+            .collect();
+        if coefficients.iter().any(|c| !c.is_finite()) {
             return Err(DiscontinuousDmlError::SingularDesignMatrix(
                 "non-finite polynomial solution vector".to_string(),
             ));
         }
 
         Ok(Self {
-            input_dim: d,
-            degree: config.degree,
-            basis: config.basis,
-            mean,
-            scale,
-            multi_indices,
-            coefficients: sol.iter().copied().collect(),
+            coefficients,
+            ..proto
         })
     }
 
@@ -3369,7 +3711,7 @@ impl GammaDiffPolynomialRegressor {
                         .to_string(),
                 ));
             }
-            let (phi0, phi1, phi2) = self.evaluate_basis_jet2(x)?;
+            let (phi0, phi1, phi2) = self.basis_jet(x, false)?;
             let d = self.input_dim;
             let k_len = self.coefficients.len();
 
@@ -3384,14 +3726,15 @@ impl GammaDiffPolynomialRegressor {
                 for k in 0..k_len {
                     dj += phi1[j][k] * self.coefficients[k];
                 }
-                delta[j] = dj;
+                delta[j] = physical_derivative(dj, 1., self.scale[j], 1.);
                 for l in j..d {
                     let mut gjl = T::zero();
                     for k in 0..k_len {
                         gjl += phi2[j][l][k] * self.coefficients[k];
                     }
-                    gamma[j][l] = gjl;
-                    gamma[l][j] = gjl;
+                    let g = physical_derivative(gjl, 1., self.scale[j], self.scale[l]);
+                    gamma[j][l] = g;
+                    gamma[l][j] = g;
                 }
             }
             if !val.all_lanes_finite()
@@ -3462,26 +3805,15 @@ fn valid_loss_weights(w_value: f64, w_delta: f64, w_gamma: f64, ridge: f64) -> b
         && ridge >= 0.0
 }
 
-fn mean_and_std_1d(vals: impl Iterator<Item = f64> + Clone, m: usize) -> (f64, f64) {
-    let mean = vals.clone().sum::<f64>() / (m as f64);
-    let var = vals
-        .map(|v| {
-            let u = v - mean;
-            u * u
-        })
-        .sum::<f64>()
-        / (m as f64);
-    (mean, var.sqrt().max(1e-6))
-}
-
 fn state_mean_and_std(states: &[Vec<f64>], d: usize) -> (Vec<f64>, Vec<f64>) {
-    let m = states.len();
-    let mut means = Vec::with_capacity(d);
-    let mut stds = Vec::with_capacity(d);
-    for j in 0..d {
-        let (mean, std) = mean_and_std_1d(states.iter().map(|x| x[j]), m);
-        means.push(mean);
-        stds.push(std);
-    }
-    (means, stds)
+    (0..d)
+        .map(|j| {
+            // A constant nonzero column still carries the quote's units.
+            let x = states[0][j];
+            ColumnScale::fit(states.iter().map(|x| x[j]))
+                .map_or((x, if x == 0. { 1. } else { x.abs() }), |scale| {
+                    scale.moments()
+                })
+        })
+        .unzip()
 }

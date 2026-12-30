@@ -4,21 +4,21 @@
 //! at `156c70ecb` and generalizing to contractual multi-curve IBOR/OIS tails, wrong-way scalar
 //! adjustments, and Black / Shifted-Black / Bachelier / 1F Hull–White / GSR swaptionlet models.
 
-use ql_ad::{Real, TapeScope, try_ift_lift_1d};
+use ql_ad::{Real, TapeScope};
 use ql_credit::{CreditError, DefaultProbabilityTermStructure};
 use ql_curves::{
     CashflowDiscount, DatedCashflowError, FixedCouponPeriod, RateIndex, SwapPayment,
-    SwapValuationDates, YieldTermStructure,
+    SwapValuationDates, YieldTermStructure, forecast_log_growth,
 };
 use ql_instruments::{
     BuiltOisSwap, DatedIborError, DatedIborSwap, DatedIborSwapTerms, DatedOisError, DatedOisSwap,
     IborCoupon, IborCouponConvention, IborCouponError, IndexMarket, OvernightCouponError,
     OvernightMarket, SwapType,
 };
-use ql_math::brent_solve;
-use ql_models::hull_white::forward_bond_option::CashSum;
-use ql_models::{HullWhite1F, HwBondCashflow, HwBondOptionError};
-use ql_rates::{DatedGsrError, DatedGsrModel, OptionletError, OptionletModel};
+use ql_models::{HullWhite1F, HwBondOptionError};
+use ql_rates::{
+    DatedGsrError, DatedGsrModel, GsrSwaptionCashflows, OptionletError, OptionletModel,
+};
 use ql_time::{
     BusinessDayConvention, Date, DateGenerationRule, DayCounter, Period, ScheduleBuilder, TimeError,
 };
@@ -137,9 +137,11 @@ pub enum CvaSwaptionletModel<T: Real = f64> {
         vol_reference: Option<Date>,
         vol_clock: DayCounter,
     },
-    /// Constant-parameter 1-factor Hull–White Gaussian short-rate swaptionlet
-    /// (`QuantLib::JamshidianSwaptionEngine` on single-curve telescoping swaps, and exact
-    /// $Q^{t_e}$-forward Gaussian 1D integration on multi-curve/spreaded/OIS swaps).
+    /// Constant-parameter Gaussian swaptionlet. Integrates signed cash
+    /// flows in the exercise-forward measure. Includes payment-delay
+    /// covariance through the deposit fixings. Non-telescoping coupons
+    /// (e.g. daily spreads and lockouts) apply their actual weights to
+    /// conditional forwards, a projection of their future joint payoff.
     HullWhite1F {
         a: T,
         sigma: T,
@@ -214,6 +216,10 @@ impl<'a, T: Real, C: DefaultProbabilityTermStructure<T> + ?Sized> CvaCreditLeg<'
     pub fn with_wwr_scale(mut self, wwr_scale: T) -> Self {
         self.wwr_scale = wwr_scale;
         self
+    }
+
+    fn loss(&self, exposure: T) -> T {
+        (T::one() - self.recovery_rate) * self.wwr_scale * exposure
     }
 
     fn validate(&self) -> Result<(), CvaSwapEngineError> {
@@ -351,21 +357,21 @@ impl<T: Real> CounterpartyAdjSwapEngine<T> {
                 .fair_fixed_rate
                 .ok_or(CvaSwapEngineError::InvalidInput)?;
 
-            let price_date = counterparty.curve.reference_date();
-            if let Some(inv) = investor
-                && inv.curve.reference_date() > price_date
-            {
-                return Err(CvaSwapEngineError::InvalidInput);
-            }
-
             let fixed_leg = swap.fixed_leg();
             let floating_leg = swap.floating_leg();
-            if fixed_leg.is_empty() || floating_leg.is_empty() {
-                return Err(CvaSwapEngineError::InvalidInput);
-            }
-
-            let bucket_ends = self.resolve_ibor_bucket_ends(fixed_leg, price_date)?;
-            let term_date = fixed_leg.last().unwrap().payment_date;
+            let last_fixed = fixed_leg
+                .last()
+                .ok_or(CvaSwapEngineError::InvalidInput)?
+                .payment_date;
+            let term_date = match self.convention {
+                CvaSwapletConvention::QuantLibMakeVanillaSwap { .. } => last_fixed,
+                CvaSwapletConvention::ContractualTail => last_fixed.max(
+                    floating_leg
+                        .last()
+                        .ok_or(CvaSwapEngineError::InvalidInput)?
+                        .payment_date(),
+                ),
+            };
             let gsr_cache = build_gsr_model_if_needed(
                 &self.swaptionlet_model,
                 discount,
@@ -373,33 +379,15 @@ impl<T: Real> CounterpartyAdjSwapEngine<T> {
                 swap.latest_relevant_date().max(term_date),
             )?;
 
-            let mut swaplet_start = price_date;
-            let mut cum_ctpty = T::zero();
-            let mut cum_inv = T::zero();
-            let mut buckets = Vec::with_capacity(bucket_ends.len());
             let is_payer = swap.side() == SwapType::Payer;
-
-            for &next_fd in &bucket_ends {
-                if next_fd < swaplet_start {
-                    return Err(CvaSwapEngineError::InvalidInput);
-                }
-                let dp_c = default_prob_dates(
-                    counterparty.curve,
-                    counterparty.clock,
-                    swaplet_start,
-                    next_fd,
-                )?;
-                let dp_i = match investor {
-                    Some(inv) => default_prob_dates(inv.curve, inv.clock, swaplet_start, next_fd)?,
-                    None => T::zero(),
-                };
-
-                let expired = swaplet_start < market.as_of
-                    || (swaplet_start == market.as_of && !self.include_exercise_today);
-                let (ctpty_opt, inv_opt) = if expired || swaplet_start >= term_date {
-                    (T::zero(), T::zero())
-                } else {
-                    match &self.convention {
+            let exposures = self.integrate_exposure(
+                fixed_leg,
+                term_date,
+                market.as_of,
+                counterparty,
+                investor,
+                |swaplet_start| {
+                    Ok(match &self.convention {
                         CvaSwapletConvention::QuantLibMakeVanillaSwap {
                             index,
                             fixed_tenor,
@@ -440,8 +428,8 @@ impl<T: Real> CounterpartyAdjSwapEngine<T> {
                             )?
                         }
                         CvaSwapletConvention::ContractualTail => {
-                            let f_tail = tail_fixed_periods(fixed_leg, swaplet_start);
-                            let fl_tail = tail_ibor_coupons(floating_leg, swaplet_start);
+                            let f_tail = tail_fixed_periods(fixed_leg, swaplet_start, dates);
+                            let fl_tail = tail_ibor_coupons(floating_leg, swaplet_start, dates);
                             if f_tail.is_empty() || fl_tail.is_empty() {
                                 (T::zero(), T::zero())
                             } else {
@@ -464,44 +452,19 @@ impl<T: Real> CounterpartyAdjSwapEngine<T> {
                                 )?
                             }
                         }
-                    }
-                };
-
-                cum_ctpty += ctpty_opt * dp_c;
-                cum_inv += inv_opt * dp_i;
-                let cva_inc = (T::one() - counterparty.recovery_rate)
-                    * counterparty.wwr_scale
-                    * ctpty_opt
-                    * dp_c;
-                let dva_inc = match investor {
-                    Some(inv) => (T::one() - inv.recovery_rate) * inv.wwr_scale * inv_opt * dp_i,
-                    None => T::zero(),
-                };
-                buckets.push(CvaSwapBucket {
-                    bucket_start: swaplet_start,
-                    bucket_end: next_fd,
-                    ctpty_swaptionlet_npv: ctpty_opt,
-                    investor_swaptionlet_npv: inv_opt,
-                    ctpty_default_prob: dp_c,
-                    investor_default_prob: dp_i,
-                    cva_increment: cva_inc,
-                    dva_increment: dva_inc,
-                });
-                swaplet_start = next_fd;
-            }
-
+                    })
+                },
+            )?;
             finalize_cva_result(
-                is_payer,
                 base.npv,
                 base.fixed_leg_npv,
                 base.floating_leg_npv,
                 base.fixed_annuity,
                 base_fair_rate,
-                cum_ctpty,
-                cum_inv,
+                exposures,
                 counterparty,
                 investor,
-                buckets,
+                |bcva| Ok(base_fair_rate + if is_payer { -bcva } else { bcva } / base.fixed_annuity),
             )
         })
     }
@@ -541,8 +504,8 @@ impl<T: Real> CounterpartyAdjSwapEngine<T> {
     /// Price a dated fixed-vs-OIS swap (`DatedOisSwap` or `BuiltOisSwap`) with unilateral or
     /// bilateral counterparty valuation adjustment.
     ///
-    /// Accepts optional explicit `fixed_periods` (`None` recovers exact fixed payment dates and
-    /// unit coupon amounts directly from `swap`).
+    /// Optional `fixed_periods` must match the resolved fixed leg, including
+    /// payment dates and day-count fractions. Pass `None` to use it directly.
     #[allow(clippy::too_many_arguments)]
     pub fn price_ois_swap<
         F: YieldTermStructure<T> + ?Sized,
@@ -589,180 +552,89 @@ impl<T: Real> CounterpartyAdjSwapEngine<T> {
                 .fair_fixed_rate
                 .ok_or(CvaSwapEngineError::InvalidInput)?;
 
-            // Determine Payer vs Receiver direction from a unit-rate, zero-gearing probe on `swap`.
-            let probe = swap.price(
-                market,
-                discount,
-                discount_clock,
-                dates,
-                T::one(),
-                T::zero(),
-                T::zero(),
-            )?;
-            let is_payer = probe.fixed_leg_npv.val() < 0.0;
-
+            let fixed_leg = swap.fixed_leg();
+            // The risk-free price and exposure tails must describe the same
+            // trade. The optional schedule is a resolved copy of its fixed leg.
+            if fixed_periods.is_some_and(|p| p != fixed_leg) {
+                return Err(CvaSwapEngineError::InvalidInput);
+            }
             let overnight_leg = swap.overnight_leg();
-            if overnight_leg.is_empty() {
-                return Err(CvaSwapEngineError::InvalidInput);
-            }
-
-            let price_date = counterparty.curve.reference_date();
-            if let Some(inv) = investor
-                && inv.curve.reference_date() > price_date
-            {
-                return Err(CvaSwapEngineError::InvalidInput);
-            }
-
-            // Extract `(accrual_start_lb, payment_date, notional_times_fraction)` on the fixed leg.
-            let unit_fixed_flows = match fixed_periods {
-                Some(fp) => {
-                    if fp.is_empty() {
-                        return Err(CvaSwapEngineError::InvalidInput);
-                    }
-                    // Recover notional from total undiscounted unit fixed cashflows.
-                    let notional = infer_ois_notional(swap, market, fp)?;
-                    fp.iter()
-                        .map(|p| (Some(p.accrual_start), p.payment_date, notional * p.fraction))
-                        .collect::<Vec<_>>()
-                }
-                None => recover_ois_unit_fixed_flows(swap, market)?,
-            };
-            if unit_fixed_flows.is_empty() {
-                return Err(CvaSwapEngineError::InvalidInput);
-            }
-            let inferred_notional =
-                infer_ois_notional_from_overnight(swap, market, discount, discount_clock, dates)?;
-
-            // Build exposure grid: use explicit `exposure_dates`, else overnight accrual boundaries
-            // `>= price_date` (so payment-lagged OIS swaps exercise cleanly on reset boundaries!).
-            let bucket_ends: Vec<Date> = if let Some(custom) = &self.exposure_dates {
-                custom
-                    .iter()
-                    .copied()
-                    .filter(|&d| d >= price_date)
-                    .collect()
-            } else {
-                let mut bounds: Vec<Date> = overnight_leg
-                    .iter()
-                    .skip(1)
-                    .map(|c| c.accrual_start())
-                    .filter(|&d| d >= price_date)
-                    .collect();
-                let last_end = overnight_leg.last().unwrap().accrual_end();
-                if last_end >= price_date && bounds.last().copied() != Some(last_end) {
-                    bounds.push(last_end);
-                }
-                bounds
-            };
-
-            let horizon = swap.latest_relevant_date();
-            let gsr_cache = build_gsr_model_if_needed(
+            let last_fixed = fixed_leg
+                .last()
+                .ok_or(CvaSwapEngineError::InvalidInput)?
+                .payment_date;
+            let last_float = overnight_leg
+                .last()
+                .ok_or(CvaSwapEngineError::InvalidInput)?
+                .payment_date();
+            let term_date = last_fixed.max(last_float);
+            let gsr = build_gsr_model_if_needed(
                 &self.swaptionlet_model,
                 discount,
                 discount_clock,
-                horizon,
+                swap.latest_relevant_date().max(term_date),
             )?;
-
-            let mut swaplet_start = price_date;
-            let mut cum_ctpty = T::zero();
-            let mut cum_inv = T::zero();
-            let mut buckets = Vec::with_capacity(bucket_ends.len());
-            let last_boundary = overnight_leg.last().unwrap().accrual_end();
-
-            for &next_d in &bucket_ends {
-                if next_d < swaplet_start {
-                    return Err(CvaSwapEngineError::InvalidInput);
+            let mut fixed = Vec::with_capacity(fixed_leg.len());
+            for (i, p) in fixed_leg.iter().enumerate() {
+                if dates.entitled(p.payment_date) {
+                    fixed.push(OisFixedCash {
+                        start: p.accrual_start,
+                        pay: p.payment_date,
+                        unit: swap.notional() * p.fraction,
+                        amount: swap.fixed_coupon_amount(Some(fixed_leg), i, fixed_rate)?,
+                    });
                 }
-                let dp_c = default_prob_dates(
-                    counterparty.curve,
-                    counterparty.clock,
-                    swaplet_start,
-                    next_d,
-                )?;
-                let dp_i = match investor {
-                    Some(inv) => default_prob_dates(inv.curve, inv.clock, swaplet_start, next_d)?,
-                    None => T::zero(),
-                };
-
-                let expired = swaplet_start < market.as_of
-                    || (swaplet_start == market.as_of && !self.include_exercise_today);
-                let (ctpty_opt, inv_opt) = if expired || swaplet_start >= last_boundary {
-                    (T::zero(), T::zero())
-                } else {
-                    let prev_on_pay = overnight_leg
-                        .iter()
-                        .rfind(|c| c.accrual_start() < swaplet_start)
-                        .map(|c| c.payment_date());
-                    let on_tail: Vec<_> = overnight_leg
-                        .iter()
-                        .filter(|c| c.accrual_start() >= swaplet_start)
-                        .collect();
-                    let f_tail: Vec<(Date, f64)> = unit_fixed_flows
-                        .iter()
-                        .filter(|&&(opt_s, pay, _)| match opt_s {
-                            Some(s) => s >= swaplet_start,
-                            None => pay > prev_on_pay.unwrap_or(swaplet_start),
-                        })
-                        .map(|&(_, pay, unit_amt)| (pay, unit_amt))
-                        .collect();
-                    if on_tail.is_empty() || f_tail.is_empty() {
-                        (T::zero(), T::zero())
-                    } else {
-                        price_ois_tail_pair(
-                            inferred_notional,
-                            is_payer,
-                            &f_tail,
-                            &on_tail,
-                            swaplet_start,
-                            dates.npv_date,
-                            fixed_rate,
-                            gearing,
-                            spread,
-                            market,
-                            discount,
-                            discount_clock,
-                            &self.swaptionlet_model,
-                            gsr_cache.as_ref(),
-                            investor.is_some(),
-                        )?
-                    }
-                };
-
-                cum_ctpty += ctpty_opt * dp_c;
-                cum_inv += inv_opt * dp_i;
-                let cva_inc = (T::one() - counterparty.recovery_rate)
-                    * counterparty.wwr_scale
-                    * ctpty_opt
-                    * dp_c;
-                let dva_inc = match investor {
-                    Some(inv) => (T::one() - inv.recovery_rate) * inv.wwr_scale * inv_opt * dp_i,
-                    None => T::zero(),
-                };
-                buckets.push(CvaSwapBucket {
-                    bucket_start: swaplet_start,
-                    bucket_end: next_d,
-                    ctpty_swaptionlet_npv: ctpty_opt,
-                    investor_swaptionlet_npv: inv_opt,
-                    ctpty_default_prob: dp_c,
-                    investor_default_prob: dp_i,
-                    cva_increment: cva_inc,
-                    dva_increment: dva_inc,
-                });
-                swaplet_start = next_d;
             }
-
+            let exposures = self.integrate_exposure(
+                fixed_leg,
+                term_date,
+                market.as_of,
+                counterparty,
+                investor,
+                |exercise| {
+                    let fixed_tail = &fixed[fixed.partition_point(|p| p.start < exercise)..];
+                    let overnight_tail = &overnight_leg[overnight_leg.partition_point(|c| {
+                        c.accrual_start() < exercise
+                            || !dates.entitled_coupon(c.payment_date(), c.ex_coupon_date())
+                    })..];
+                    if fixed_tail.is_empty() || overnight_tail.is_empty() {
+                        return Ok((T::zero(), T::zero()));
+                    }
+                    price_ois_tail_pair(
+                        swap.notional(),
+                        swap.side() == SwapType::Payer,
+                        fixed_tail,
+                        overnight_tail,
+                        exercise,
+                        dates.npv_date,
+                        gearing,
+                        spread,
+                        market,
+                        discount,
+                        discount_clock,
+                        &self.swaptionlet_model,
+                        gsr.as_ref(),
+                        investor.is_some(),
+                    )
+                },
+            )?;
             finalize_cva_result(
-                is_payer,
                 base.npv,
                 base.fixed_leg_npv,
                 base.overnight_leg_npv,
                 base.fixed_annuity,
                 base_fair_rate,
-                cum_ctpty,
-                cum_inv,
+                exposures,
                 counterparty,
                 investor,
-                buckets,
+                |bcva| {
+                    Ok(swap.implied_fixed_rate(
+                        discount,
+                        discount_clock,
+                        dates,
+                        bcva - base.overnight_leg_npv,
+                    )?)
+                },
             )
         })
     }
@@ -802,49 +674,93 @@ impl<T: Real> CounterpartyAdjSwapEngine<T> {
         )
     }
 
-    fn resolve_ibor_bucket_ends(
+    fn integrate_exposure<
+        Cc: DefaultProbabilityTermStructure<T> + ?Sized,
+        Ci: DefaultProbabilityTermStructure<T> + ?Sized,
+    >(
         &self,
-        fixed_leg: &[FixedCouponPeriod],
-        price_date: Date,
-    ) -> Result<Vec<Date>, CvaSwapEngineError> {
-        let ends: Vec<Date> = if let Some(custom) = &self.exposure_dates {
-            for w in custom.windows(2) {
-                if w[1] <= w[0] {
-                    return Err(CvaSwapEngineError::InvalidInput);
-                }
+        fixed: &[FixedCouponPeriod],
+        last_payment: Date,
+        as_of: Date,
+        counterparty: &CvaCreditLeg<'_, T, Cc>,
+        investor: Option<&CvaCreditLeg<'_, T, Ci>>,
+        mut tail: impl FnMut(Date) -> Result<(T, T), CvaSwapEngineError>,
+    ) -> Result<Exposures<T>, CvaSwapEngineError> {
+        let price_date = counterparty.curve.reference_date();
+        if investor.is_some_and(|i| i.curve.reference_date() > price_date) {
+            return Err(CvaSwapEngineError::InvalidInput);
+        }
+        let ends: Vec<_> = if let Some(grid) = &self.exposure_dates {
+            if grid.windows(2).any(|w| w[0] >= w[1]) {
+                return Err(CvaSwapEngineError::InvalidInput);
             }
-            custom
-                .iter()
-                .copied()
-                .filter(|&d| d >= price_date)
-                .collect()
+            grid.clone()
         } else {
-            match &self.convention {
-                CvaSwapletConvention::QuantLibMakeVanillaSwap { .. } => fixed_leg
-                    .iter()
-                    .map(|p| p.payment_date)
-                    .filter(|&d| d >= price_date)
-                    .collect(),
-                CvaSwapletConvention::ContractualTail => {
-                    // Use reset boundaries `fixed_leg[1..].accrual_start` + final `payment_date`
-                    // (which equal `fixedPayDates` when payment lag is 0, and stay aligned with
-                    // coupon starts when payment lag > 0).
-                    let mut v: Vec<Date> = fixed_leg
-                        .iter()
-                        .skip(1)
-                        .map(|p| p.accrual_start)
-                        .filter(|&d| d >= price_date)
-                        .collect();
-                    let last_pay = fixed_leg.last().unwrap().payment_date;
-                    if last_pay >= price_date && v.last().copied() != Some(last_pay) {
-                        v.push(last_pay);
-                    }
-                    v
+            match self.convention {
+                CvaSwapletConvention::QuantLibMakeVanillaSwap { .. } => {
+                    fixed.iter().map(|p| p.payment_date).collect()
                 }
+                CvaSwapletConvention::ContractualTail => fixed
+                    .iter()
+                    .skip(1)
+                    .map(|p| p.accrual_start)
+                    .chain([last_payment])
+                    .collect(),
             }
         };
-        Ok(ends)
+        let mut start = price_date;
+        let mut out = Exposures {
+            counterparty: T::zero(),
+            investor: T::zero(),
+            buckets: Vec::with_capacity(ends.len()),
+        };
+        for end in ends.into_iter().filter(|d| *d >= price_date) {
+            if start >= last_payment {
+                break;
+            }
+            let end = end.min(last_payment);
+            let dp_c = default_prob_dates(counterparty.curve, counterparty.clock, start, end)?;
+            let dp_i = match investor {
+                Some(i) => default_prob_dates(i.curve, i.clock, start, end)?,
+                None => T::zero(),
+            };
+            let (call, put) = if start < as_of || (start == as_of && !self.include_exercise_today) {
+                (T::zero(), T::zero())
+            } else {
+                tail(start)?
+            };
+            let c = call * dp_c;
+            let i = put * dp_i;
+            out.counterparty += c;
+            out.investor += i;
+            let cva_increment = counterparty.loss(c);
+            let dva_increment = investor.map_or(T::zero(), |leg| leg.loss(i));
+            if ![call, put, cva_increment, dva_increment]
+                .iter()
+                .all(|x| x.all_lanes_finite())
+            {
+                return Err(CvaSwapEngineError::Numerical);
+            }
+            out.buckets.push(CvaSwapBucket {
+                bucket_start: start,
+                bucket_end: end,
+                ctpty_swaptionlet_npv: call,
+                investor_swaptionlet_npv: put,
+                ctpty_default_prob: dp_c,
+                investor_default_prob: dp_i,
+                cva_increment,
+                dva_increment,
+            });
+            start = end;
+        }
+        Ok(out)
     }
+}
+
+struct Exposures<T: Real> {
+    counterparty: T,
+    investor: T,
+    buckets: Vec<CvaSwapBucket<T>>,
 }
 
 fn validate_swaptionlet_model<T: Real>(
@@ -998,13 +914,24 @@ fn build_ql_make_vanilla_swap(
     )?)
 }
 
-fn tail_fixed_periods(fixed: &[FixedCouponPeriod], exercise: Date) -> &[FixedCouponPeriod] {
-    let idx = fixed.partition_point(|p| p.accrual_start < exercise);
+fn tail_fixed_periods(
+    fixed: &[FixedCouponPeriod],
+    exercise: Date,
+    dates: SwapValuationDates,
+) -> &[FixedCouponPeriod] {
+    let idx =
+        fixed.partition_point(|p| p.accrual_start < exercise || !dates.entitled(p.payment_date));
     &fixed[idx..]
 }
 
-fn tail_ibor_coupons(floating: &[IborCoupon], exercise: Date) -> &[IborCoupon] {
-    let idx = floating.partition_point(|c| c.accrual_start() < exercise);
+fn tail_ibor_coupons(
+    floating: &[IborCoupon],
+    exercise: Date,
+    dates: SwapValuationDates,
+) -> &[IborCoupon] {
+    let idx = floating.partition_point(|c| {
+        c.accrual_start() < exercise || !dates.entitled_coupon(c.payment_date(), c.ex_coupon_date())
+    });
     &floating[idx..]
 }
 
@@ -1119,7 +1046,6 @@ fn price_ibor_tail_pair<
             fixed_tail,
             float_tail,
             exercise,
-            npv_date,
             strike,
             gearing,
             spread,
@@ -1175,7 +1101,6 @@ fn price_ibor_tail_gsr_pair<
     fixed_tail: &[FixedCouponPeriod],
     float_tail: &[IborCoupon],
     exercise: Date,
-    npv_date: Date,
     strike: T,
     gearing: T,
     spread: T,
@@ -1184,157 +1109,61 @@ fn price_ibor_tail_gsr_pair<
     gsr: &DatedGsrModel<T>,
     need_investor: bool,
 ) -> Result<(T, T), CvaSwapEngineError> {
-    let disc_f = CashflowDiscount::new(
-        market.forward,
-        market.curve_clock,
-        npv_date.max(market.forward.reference_date()),
-    )?;
-    let start = fixed_tail[0]
-        .accrual_start
-        .min(float_tail[0].accrual_start());
-    let end = fixed_tail
-        .last()
-        .unwrap()
-        .payment_date
-        .max(float_tail.last().unwrap().payment_date());
-    if start < exercise || end <= start {
-        return Err(CvaSwapEngineError::InvalidInput);
-    }
-    let t_exp = gsr.time_from_reference(exercise)?;
-    let t_start = gsr.time_from_reference(start)?;
-
-    // Check single-curve Jamshidian bond-option equivalence (`JamshidianSwaptionEngine`).
-    let unit_gearing =
-        (gearing.val() - 1.0).abs() <= 1e-15 && !gearing.has_nonzero_derivative_lanes();
-    let zero_spread = spread.val() == 0.0 && !spread.has_nonzero_derivative_lanes();
-    let mut telescopes = unit_gearing
-        && zero_spread
-        && fixed_tail[0].accrual_start == start
-        && fixed_tail.last().unwrap().payment_date == end
-        && float_tail[0].fixing_value_date() == start;
-
-    let mut cursor = start;
-    for c in float_tail {
-        if !telescopes {
-            break;
-        }
-        let s = c.fixing_value_date();
-        let e = c.fixing_end_date();
-        let tau_idx = c.index().day_counter().year_fraction(s, e, None, None);
-        let ds_f = disc_f.at(s)?;
-        let de_f = disc_f.at(e)?;
-        let ds_d = disc_d.at(s)?;
-        let de_d = disc_d.at(e)?;
-        let ratio_diff = ds_f * de_d - ds_d * de_f;
-        let same_curve =
-            ratio_diff.val().abs() <= 1e-15 && !ratio_diff.has_nonzero_derivative_lanes();
-        if s != cursor
-            || e != c.payment_date()
-            || (c.accrual_fraction() - tau_idx).abs() > 1e-15
-            || !same_curve
-        {
-            telescopes = false;
-        }
-        cursor = e;
-    }
-    if cursor != end {
-        telescopes = false;
-    }
-
-    if telescopes {
-        let mut flows = Vec::with_capacity(fixed_tail.len());
-        let last_i = fixed_tail.len() - 1;
-        let mut all_nonneg = true;
-        for (i, f) in fixed_tail.iter().enumerate() {
-            let amt = strike * f.fraction + if i == last_i { T::one() } else { T::zero() };
-            if !amt.all_lanes_finite() || amt.val() < 0.0 {
-                all_nonneg = false;
-                break;
-            }
-            flows.push(HwBondCashflow {
-                payment_time: gsr.time_from_reference(f.payment_date)?,
-                discount: disc_d.at(f.payment_date)?,
-                amount: amt,
-            });
-        }
-        if all_nonneg {
-            let start_df = disc_d.at(start)?;
-            let ctpty = gsr.forward_coupon_bond_option(
-                t_exp,
-                t_start,
-                start_df,
-                &flows,
-                T::one(),
-                !is_payer,
-            )? * notional;
-            let inv = if need_investor {
-                gsr.forward_coupon_bond_option(
-                    t_exp,
-                    t_start,
-                    start_df,
-                    &flows,
-                    T::one(),
-                    is_payer,
-                )? * notional
-            } else {
-                T::zero()
-            };
-            return Ok((ctpty, inv));
-        }
-    }
-
-    // General multi-curve / spreaded / non-telescoping Gaussian 1D Q^{t_exp} valuation.
-    let mut payer_terms: Vec<GsrPayerTerm<T>> =
-        Vec::with_capacity(fixed_tail.len() + 2 * float_tail.len());
+    let expiry = gsr.time_from_reference(exercise)?;
+    let mut flows = GsrSwaptionCashflows::default();
     for f in fixed_tail {
-        let tp = gsr.time_from_reference(f.payment_date)?;
         let pv = -strike * (notional * f.fraction) * disc_d.at(f.payment_date)?;
-        payer_terms.push((pv, None, tp));
+        flows.payment(pv, gsr.time_from_reference(f.payment_date)?);
     }
     for c in float_tail {
-        let s = c.fixing_value_date();
-        let e = c.fixing_end_date();
-        let p = c.payment_date();
-        let tp = gsr.time_from_reference(p)?;
-        let dp = disc_d.at(p)?;
-        if spread.val() != 0.0 || spread.has_nonzero_derivative_lanes() {
-            payer_terms.push((spread * (notional * c.accrual_fraction()) * dp, None, tp));
+        let payment = gsr.time_from_reference(c.payment_date())?;
+        let annuity = disc_d.at(c.payment_date())? * (notional * c.accrual_fraction());
+        if spread.val() != 0. || spread.has_nonzero_derivative_lanes() {
+            flows.payment(spread * annuity, payment);
         }
-        if gearing.val() != 0.0 || gearing.has_nonzero_derivative_lanes() {
-            if s < exercise {
-                let adj = c.value(market, 1.0, T::one(), T::zero())?.adjusted_fixing;
-                payer_terms.push((
-                    gearing * adj * (notional * c.accrual_fraction()) * dp,
-                    None,
-                    tp,
-                ));
-            } else {
-                let ts = gsr.time_from_reference(s)?;
-                let te = gsr.time_from_reference(e)?;
-                let tau_idx = c.index().day_counter().year_fraction(s, e, None, None);
-                if !tau_idx.is_finite() || tau_idx <= 0.0 {
-                    return Err(CvaSwapEngineError::InvalidInput);
-                }
-                let scale = gearing * (notional * c.accrual_fraction() / tau_idx);
-                let ratio_f = disc_f.at(s)? / disc_f.at(e)?;
-                if p == e {
-                    payer_terms.push((scale * ratio_f * dp, None, ts));
-                    payer_terms.push((-scale * dp, None, te));
-                } else {
-                    payer_terms.push((scale * ratio_f * dp, Some((ts, te)), tp));
-                    payer_terms.push((-scale * dp, None, tp));
-                }
+        if gearing.val() == 0. && !gearing.has_nonzero_derivative_lanes() {
+            continue;
+        }
+        // A published fixing is cash even when the deposit starts after exercise.
+        let known = c
+            .index()
+            .historical_fixing(c.fixing_date(), market.as_of, market.policy, market.history)
+            .map_err(IborCouponError::from)?;
+        let start = c.fixing_value_date();
+        let end = c.fixing_end_date();
+        if let Some(rate) = known {
+            flows.payment(gearing * rate * annuity, payment);
+        } else if start < exercise {
+            let rate = c.value(market, 1., T::one(), T::zero())?.adjusted_fixing;
+            flows.payment(gearing * rate * annuity, payment);
+        } else {
+            let tau = c
+                .index()
+                .day_counter()
+                .year_fraction(start, end, None, None);
+            if !tau.is_finite() || tau <= 0. {
+                return Err(CvaSwapEngineError::InvalidInput);
             }
+            let growth = forecast_log_growth(start, end, market.forward, market.curve_clock)
+                .map_err(IborCouponError::from)?;
+            flows.deposit(
+                gearing * (annuity / tau),
+                growth,
+                gsr.time_from_reference(c.fixing_date().max(exercise))?,
+                gsr.time_from_reference(start)?,
+                gsr.time_from_reference(end)?,
+                payment,
+            );
         }
     }
+    exposure_sides(flows.exposure_pair(gsr, expiry), is_payer, need_investor)
+}
 
-    let ctpty = price_general_gsr_terms(gsr, t_exp, t_start, &payer_terms, is_payer)?;
-    let inv = if need_investor {
-        price_general_gsr_terms(gsr, t_exp, t_start, &payer_terms, !is_payer)?
-    } else {
-        T::zero()
-    };
-    Ok((ctpty, inv))
+struct OisFixedCash<T> {
+    start: Date,
+    pay: Date,
+    unit: f64,
+    amount: T,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1345,11 +1174,10 @@ fn price_ois_tail_pair<
 >(
     notional: f64,
     is_payer: bool,
-    fixed_tail: &[(Date, f64)],
-    overnight_tail: &[&ql_instruments::OvernightCoupon],
+    fixed_tail: &[OisFixedCash<T>],
+    overnight_tail: &[ql_instruments::OvernightCoupon],
     exercise: Date,
     npv_date: Date,
-    strike: T,
     gearing: T,
     spread: T,
     market: &OvernightMarket<'_, F>,
@@ -1365,89 +1193,127 @@ fn price_ois_tail_pair<
     }
     let disc_d = CashflowDiscount::new(discount, discount_clock, npv_date)?;
 
+    let live_gearing = gearing.val() != 0. || gearing.has_nonzero_derivative_lanes();
     if let Some(gsr_model) = gsr {
-        let disc_f = CashflowDiscount::new(
-            market.forward,
-            market.curve_clock,
-            npv_date.max(market.forward.reference_date()),
-        )?;
         let t_exp = gsr_model.time_from_reference(exercise)?;
-        let start = overnight_tail[0].accrual_start().max(exercise);
-        let t_start = gsr_model.time_from_reference(start)?;
-        let mut payer_terms: Vec<GsrPayerTerm<T>> =
-            Vec::with_capacity(fixed_tail.len() + 2 * overnight_tail.len());
-        for &(pay, unit_amt) in fixed_tail {
-            let tp = gsr_model.time_from_reference(pay)?;
-            payer_terms.push((-strike * unit_amt * disc_d.at(pay)?, None, tp));
+        let sd = gsr_model.deviation(0., t_exp);
+        if !sd.all_lanes_finite() {
+            return Err(CvaSwapEngineError::Numerical);
+        }
+        let needs_resets = live_gearing
+            && overnight_tail.iter().any(|c| {
+                c.projected_growth_dates(market.as_of)
+                    .is_none_or(|(s, _)| s < exercise)
+            });
+        if needs_resets {
+            let mut exposure = OvernightExposure {
+                sd,
+                notional,
+                gearing,
+                fixed: Vec::with_capacity(fixed_tail.len()),
+                floating: Vec::with_capacity(overnight_tail.len()),
+            };
+            let loading = |date| -> Result<T, CvaSwapEngineError> {
+                let t = gsr_model.time_from_reference(date)?;
+                if t < t_exp {
+                    return Err(CvaSwapEngineError::InvalidInput);
+                }
+                Ok(gsr_model.g_factor(t_exp, t) * sd)
+            };
+            for p in fixed_tail {
+                exposure
+                    .fixed
+                    .push((-p.amount * disc_d.at(p.pay)?, loading(p.pay)?));
+            }
+            for c in overnight_tail {
+                let pay = c.payment_date();
+                let df = disc_d.at(pay)?;
+                let w = loading(pay)?;
+                let daily = c.convention().daily_spread;
+                if !daily && (spread.val() != 0. || spread.has_nonzero_derivative_lanes()) {
+                    exposure
+                        .fixed
+                        .push((spread * (notional * c.accrual_fraction()) * df, w));
+                }
+                let plan = gsr_model.overnight_projection(c, market, exercise, true)?;
+                exposure.floating.push(ProjectedOvernightCash {
+                    plan,
+                    discount: df,
+                    loading: w,
+                    daily_spread: if daily { spread } else { T::zero() },
+                });
+            }
+            let (call, put) = exposure.integrate()?;
+            let (c, i) = if is_payer { (call, put) } else { (put, call) };
+            return Ok((c, if need_investor { i } else { T::zero() }));
+        }
+        let mut flows = GsrSwaptionCashflows::default();
+        for p in fixed_tail {
+            flows.payment(
+                -p.amount * disc_d.at(p.pay)?,
+                gsr_model.time_from_reference(p.pay)?,
+            );
         }
         for c in overnight_tail {
-            let resets = c.resets();
-            let first = resets.first().ok_or(CvaSwapEngineError::InvalidInput)?;
-            let last = resets.last().unwrap();
-            let shift_obs =
-                c.convention().observation_shift && c.convention().lookback_days.unwrap_or(0) > 0;
-            let rate_start = if shift_obs {
-                first.observation.value_date
-            } else {
-                first.interest_start
-            };
-            let rate_end = if shift_obs {
-                last.observation.maturity_date
-            } else {
-                last.interest_end
-            };
-            let pay = c.payment_date();
-            let tp = gsr_model.time_from_reference(pay)?;
-            let dp = disc_d.at(pay)?;
-            if spread.val() != 0.0 || spread.has_nonzero_derivative_lanes() {
-                payer_terms.push((spread * (notional * c.accrual_fraction()) * dp, None, tp));
+            let tp = gsr_model.time_from_reference(c.payment_date())?;
+            let annuity = disc_d.at(c.payment_date())? * (notional * c.accrual_fraction());
+            if !c.convention().daily_spread
+                && (spread.val() != 0. || spread.has_nonzero_derivative_lanes())
+            {
+                flows.payment(spread * annuity, tp);
             }
-            if gearing.val() != 0.0 || gearing.has_nonzero_derivative_lanes() {
-                let tau_comp = c.compounding_fraction()?;
-                let scale = gearing * (notional * c.accrual_fraction() / tau_comp);
-                let ts = gsr_model.time_from_reference(rate_start.max(exercise))?;
-                let te = gsr_model.time_from_reference(rate_end)?;
-                let ratio_f = disc_f.at(rate_start)? / disc_f.at(rate_end)?;
-                if pay == rate_end && rate_start >= exercise {
-                    payer_terms.push((scale * ratio_f * dp, None, ts));
-                    payer_terms.push((-scale * dp, None, te));
-                } else {
-                    payer_terms.push((scale * ratio_f * dp, Some((ts, te)), tp));
-                    payer_terms.push((-scale * dp, None, tp));
-                }
+            if live_gearing {
+                let (start, end) = c
+                    .projected_growth_dates(market.as_of)
+                    .ok_or(CvaSwapEngineError::InvalidInput)?;
+                let growth = forecast_log_growth(start, end, market.forward, market.curve_clock)
+                    .map_err(OvernightCouponError::from)?;
+                // The exchange accounts for covariance up to exercise.
+                // Subsequent fixings still have exposure to payment lag.
+                let delay = gsr_model.overnight_payment_delay(c, exercise, start, end)?;
+                flows.deposit(
+                    gearing * (annuity / c.compounding_fraction()?),
+                    growth + delay,
+                    t_exp,
+                    gsr_model.time_from_reference(start)?,
+                    gsr_model.time_from_reference(end)?,
+                    tp,
+                );
             }
         }
-        let ctpty = price_general_gsr_terms(gsr_model, t_exp, t_start, &payer_terms, is_payer)?;
-        let inv = if need_investor {
-            price_general_gsr_terms(gsr_model, t_exp, t_start, &payer_terms, !is_payer)?
-        } else {
-            T::zero()
-        };
-        return Ok((ctpty, inv));
+        return exposure_sides(
+            flows.exposure_pair(gsr_model, t_exp),
+            is_payer,
+            need_investor,
+        );
     }
 
     let mut fixed_annuity = T::zero();
-    for &(pay, unit_amt) in fixed_tail {
-        fixed_annuity += disc_d.at(pay)? * unit_amt;
+    let mut fixed_pv = T::zero();
+    for p in fixed_tail {
+        let df = disc_d.at(p.pay)?;
+        fixed_annuity += df * p.unit;
+        fixed_pv += p.amount * df;
     }
     if !fixed_annuity.all_lanes_finite() || fixed_annuity.val() <= 0.0 {
         return Err(CvaSwapEngineError::Numerical);
     }
 
     let mut float_base = T::zero();
-    let mut spread_annuity = T::zero();
+    let mut spread_pv = T::zero();
     for c in overnight_tail {
         let dp = disc_d.at(c.payment_date())?;
-        if gearing.val() != 0.0 || gearing.has_nonzero_derivative_lanes() {
-            let cv = c.value(market, notional, gearing, T::zero())?;
-            float_base += cv.amount * dp;
+        let daily = c.convention().daily_spread;
+        if live_gearing {
+            let inside = if daily { spread } else { T::zero() };
+            float_base += c.value(market, notional, gearing, inside)?.amount * dp;
         }
-        spread_annuity += dp * (notional * c.accrual_fraction());
+        if !daily {
+            spread_pv += spread * (notional * c.accrual_fraction()) * dp;
+        }
     }
-
     let forward = float_base / fixed_annuity;
-    let spread_corr = spread * (spread_annuity / fixed_annuity);
-    let adj_strike = strike - spread_corr;
+    let adj_strike = (fixed_pv - spread_pv) / fixed_annuity;
     price_black_or_bachelier_pair(
         forward,
         adj_strike,
@@ -1460,148 +1326,162 @@ fn price_ois_tail_pair<
     )
 }
 
-type GsrPayerTerm<T> = (T, Option<(f64, f64)>, f64);
+// Daily spreads, arithmetic averages, lockouts and known fixings require a
+// full coupon calculation. Prepare the dated coefficients once, then use
+// the same calculation for the mark and for its Gaussian state derivative.
+struct ProjectedOvernightCash<'a, T: Real> {
+    plan: ql_instruments::OvernightProjection<'a, (T, T)>,
+    discount: T,
+    loading: T,
+    daily_spread: T,
+}
 
-fn price_general_gsr_terms<T: Real>(
-    model: &DatedGsrModel<T>,
-    t_exp: f64,
-    t_start: f64,
-    payer_terms: &[GsrPayerTerm<T>],
-    payer: bool,
-) -> Result<T, CvaSwapEngineError> {
-    let y_e = model.state_variance(t_exp);
-    let sign = if payer { 1.0 } else { -1.0 };
-    let sd = if y_e.val() <= 0.0 {
-        T::zero()
-    } else {
-        y_e.sqrt()
-    };
+struct OvernightExposure<'a, T: Real> {
+    fixed: Vec<(T, T)>,
+    floating: Vec<ProjectedOvernightCash<'a, T>>,
+    sd: T,
+    notional: f64,
+    gearing: T,
+}
 
-    #[derive(Clone, Copy)]
-    struct ExpTerm<U: Real> {
-        w: U,
-        alpha: U,
-    }
-    let mut pieces = Vec::with_capacity(payer_terms.len());
-    let mut net = CashSum::new(T::zero());
-    for &(pv, ratio_times, tp) in payer_terms {
-        let gp = model.g_factor(t_exp, tp);
-        let (g_load, convexity) = if let Some((ts, t_end)) = ratio_times {
-            let gs = model.g_factor(t_exp, ts);
-            let ge = model.g_factor(t_exp, t_end);
-            let gl = gs - ge + gp;
-            let g2 = gs * gs - ge * ge + gp * gp;
-            (gl, (gl * gl - g2) * y_e * 0.5)
-        } else {
-            (gp, T::zero())
-        };
-        let w = pv * sign * convexity.exp();
-        let alpha = g_load * sd;
-        net.add(w);
-        pieces.push(ExpTerm { w, alpha });
-    }
-    let diff = net.value();
-    if sd.val() <= 0.0 || pieces.iter().all(|p| p.alpha.val() == 0.0) {
-        return Ok(diff.max_val(T::zero()));
-    }
-
-    let alpha0 = model.g_factor(t_exp, t_start) * sd;
-    let eval_u = |z: f64| -> f64 {
-        let mut val = 0.0;
-        for p in &pieces {
-            let da = p.alpha.val() - alpha0.val();
-            let arg = -da * z - 0.5 * (p.alpha.val().powi(2) - alpha0.val().powi(2));
-            val += p.w.val() * arg.clamp(-700.0, 700.0).exp();
-        }
-        val
-    };
-
-    let mut crossings = Vec::new();
-    let n_scan = 64;
-    let mut prev_z = -12.0;
-    let mut prev_v = eval_u(prev_z);
-    for k in 1..=n_scan {
-        let z = -12.0 + 24.0 * (k as f64) / (n_scan as f64);
-        let v = eval_u(z);
-        if ((prev_v <= 0.0 && v >= 0.0) || (prev_v >= 0.0 && v <= 0.0)) && prev_v != v {
-            crossings.push((prev_z, z, prev_v));
-        }
-        prev_z = z;
-        prev_v = v;
-    }
-
-    if crossings.is_empty() {
-        return if eval_u(0.0) > 0.0 {
-            Ok(diff.max_val(T::zero()))
-        } else {
-            Ok(T::zero())
-        };
-    }
-
-    if crossings.len() == 1 {
-        let (a, b, fa) = crossings[0];
-        let upper_tail = fa < 0.0;
-        let root =
-            brent_solve(eval_u, a, b, 1e-14, 200).map_err(|_| CvaSwapEngineError::Numerical)?;
-        let mut slope = T::zero();
-        let mut curv = 0.0;
-        for p in &pieces {
-            let da = p.alpha - alpha0;
-            let arg = -da * root - (p.alpha * p.alpha - alpha0 * alpha0) * 0.5;
-            let term = p.w * arg.exp();
-            slope -= term * da;
-            curv += term.val() * da.val().powi(2);
-        }
-        let z_star = try_ift_lift_1d(
-            root,
-            |z| {
-                pieces.iter().fold(T::zero(), |acc, p| {
-                    let da = p.alpha - alpha0;
-                    let arg = -da * z - (p.alpha * p.alpha - alpha0 * alpha0) * 0.5;
-                    acc + p.w * arg.exp()
-                })
-            },
-            slope,
-            curv,
-        )
-        .map_err(|_| CvaSwapEngineError::Numerical)?;
-
-        let mut total = T::zero();
-        for p in &pieces {
-            let prob = if upper_tail {
-                (-z_star - p.alpha).norm_cdf()
+impl<T: Real> OvernightExposure<'_, T> {
+    fn mark<U: Real>(&self, z: U, cast: impl Fn(T) -> U) -> Result<U, CvaSwapEngineError> {
+        let mut pv = ql_math::sample_moments::OrderedRiskSum::default();
+        let state = z * cast(self.sd);
+        let exponent = |w: T| -cast(w) * (z + cast(w) * 0.5);
+        for &(amount, w) in &self.fixed {
+            let e = exponent(w);
+            if e.val().abs() < 0.25 {
+                pv.add(cast(amount));
+                pv.add(cast(amount) * e.exp_m1());
             } else {
-                (z_star + p.alpha).norm_cdf()
-            };
-            total += p.w * prob;
+                pv.add(cast(amount) * e.exp());
+            }
         }
-        return Ok(total.max_val(T::zero()));
+        for c in &self.floating {
+            let cash = c.plan.value(
+                self.notional,
+                cast(self.gearing),
+                cast(c.daily_spread),
+                |(base, dg)| cast(dg).mul_add(state, cast(base)),
+            )?;
+            pv.add(cash.amount * cast(c.discount) * exponent(c.loading).exp());
+        }
+        let value = pv.value();
+        value
+            .all_lanes_finite()
+            .then_some(value)
+            .ok_or(CvaSwapEngineError::Numerical)
     }
 
-    // Fallback composite Simpson quadrature on [-10, 10] when multiple crossings exist.
-    let n_quad = 200usize;
-    let z_lo = -10.0;
-    let z_hi = 10.0;
-    let dz = (z_hi - z_lo) / (n_quad as f64);
-    let inv_sqrt_2pi = std::f64::consts::TAU.sqrt().recip();
-    let mut sum = T::zero();
-    for i in 0..=n_quad {
-        let z = z_lo + (i as f64) * dz;
-        let weight = if i == 0 || i == n_quad {
-            1.0
-        } else if i % 2 == 1 {
-            4.0
-        } else {
-            2.0
-        };
-        let phi = inv_sqrt_2pi * (-0.5 * z * z).exp();
-        let mut v_z = T::zero();
-        for p in &pieces {
-            v_z += p.w * (-p.alpha * z - p.alpha * p.alpha * 0.5).exp();
-        }
-        sum += v_z.max_val(T::zero()) * (phi * weight * dz / 3.0);
+    fn slope(&self, z: f64) -> Result<f64, CvaSwapEngineError> {
+        use ql_ad::Dual;
+        Ok(self
+            .mark(Dual::<1>::variable(z, 0), |x| Dual::from_value(x.val()))?
+            .d[0])
     }
-    Ok(sum)
+
+    fn crossings(&self) -> Result<Vec<f64>, CvaSwapEngineError> {
+        // Bracket local extrema too. Two crossings in the same panel
+        // can enclose a short exercise window with matching endpoint signs.
+        let error = |_| CvaSwapEngineError::Numerical;
+        let mut grid = vec![-40.];
+        let mut left = self.slope(-40.)?;
+        for i in -39..=40 {
+            let b = f64::from(i);
+            let right = self.slope(b)?;
+            if left != 0. && right != 0. && left.is_sign_positive() != right.is_sign_positive() {
+                let x = ql_math::try_brent_solve(|z| self.slope(z), b - 1., b, 1e-13, 100, error)?;
+                if x > b - 1. && x < b {
+                    grid.push(x)
+                }
+            }
+            grid.push(b);
+            left = right;
+        }
+        let mark = |z| self.mark(z, |x| x.val());
+        let mut roots = Vec::new();
+        let mut a = grid[0];
+        let mut fa = mark(a)?;
+        for &b in &grid[1..] {
+            let fb = mark(b)?;
+            if fa == 0. && self.slope(a)? != 0. {
+                roots.push(a);
+            } else if fa != 0. && fb != 0. && fa.is_sign_positive() != fb.is_sign_positive() {
+                roots.push(ql_math::try_brent_solve(mark, a, b, 1e-14, 100, error)?);
+            }
+            a = b;
+            fa = fb;
+        }
+        Ok(roots)
+    }
+
+    fn integrate(&self) -> Result<(T, T), CvaSwapEngineError> {
+        use ql_ad::ScaledJetCoeff as Wide;
+        if self.sd.val() == 0. {
+            let mark = self.mark(T::zero(), std::convert::identity)?;
+            return Ok((mark.max_val(T::zero()), (-mark).max_val(T::zero())));
+        }
+        let roots = self.crossings()?;
+        // At fixed integration limits the first boundary term vanishes.
+        // Both positive parts have the same second derivative contribution
+        // phi(z) dV dV' / |V_z|, including a root exactly on a panel edge.
+        let mut convexity = T::zero();
+        if T::needs_second_order() {
+            for &z in &roots {
+                let p = self.mark(T::from_f64(z), std::convert::identity)?;
+                if p.has_nonzero_derivative_lanes() {
+                    let slope = self.slope(z)?.abs();
+                    if slope == 0. {
+                        return Err(CvaSwapEngineError::Numerical);
+                    }
+                    let gamma =
+                        Wide::from_log_product(1. / std::f64::consts::TAU.sqrt(), -0.5 * z * z)
+                            / Wide::from_f64(slope);
+                    convexity += T::lift_jet2_fn(&[p], 0., |_| Wide::ZERO, |_, _| gamma);
+                }
+            }
+        }
+        let rule = ql_math::quadrature::gauss_legendre(24);
+        let mut cuts: Vec<_> = (-10..=10).map(|k| f64::from(4 * k)).collect();
+        cuts.extend(roots);
+        cuts.sort_unstable_by(f64::total_cmp);
+        cuts.dedup();
+        let mut positive = Vec::new();
+        let mut negative = Vec::new();
+        for interval in cuts.windows(2) {
+            let h = (interval[1] - interval[0]) * 0.5;
+            let mid = interval[0] + h;
+            for (&x, &w) in rule.nodes().iter().zip(rule.weights()) {
+                let z = h.mul_add(x, mid);
+                let value = self.mark(T::from_f64(z), std::convert::identity)?;
+                let weight =
+                    Wide::from_log_product(h * w / std::f64::consts::TAU.sqrt(), -0.5 * z * z);
+                if value.val() >= 0. {
+                    positive.push((weight, [value]));
+                } else {
+                    negative.push((-weight, [value]));
+                }
+            }
+        }
+        Ok((
+            T::sum_products(&positive) + convexity,
+            T::sum_products(&negative) + convexity,
+        ))
+    }
+}
+
+fn exposure_sides<T: Real>(
+    pair: Result<(T, T), DatedGsrError>,
+    payer: bool,
+    need_investor: bool,
+) -> Result<(T, T), CvaSwapEngineError> {
+    let (call, put) = pair.map_err(|e| match e {
+        DatedGsrError::BondOption(error) => CvaSwapEngineError::BondOption(error),
+        error => CvaSwapEngineError::Gsr(error),
+    })?;
+    let (c, i) = if payer { (call, put) } else { (put, call) };
+    Ok((c, if need_investor { i } else { T::zero() }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1610,27 +1490,26 @@ fn finalize_cva_result<
     Cc: DefaultProbabilityTermStructure<T> + ?Sized,
     Ci: DefaultProbabilityTermStructure<T> + ?Sized,
 >(
-    is_payer: bool,
     base_swap_npv: T,
     base_fixed_leg_npv: T,
     base_floating_leg_npv: T,
     base_fixed_annuity: T,
     base_fair_rate: T,
-    cum_ctpty_exposure: T,
-    cum_investor_exposure: T,
+    exposures: Exposures<T>,
     counterparty: &CvaCreditLeg<'_, T, Cc>,
     investor: Option<&CvaCreditLeg<'_, T, Ci>>,
-    buckets: Vec<CvaSwapBucket<T>>,
+    adjusted_rate: impl FnOnce(T) -> Result<T, CvaSwapEngineError>,
 ) -> Result<CounterpartyAdjSwapResult<T>, CvaSwapEngineError> {
-    let cva = (T::one() - counterparty.recovery_rate) * counterparty.wwr_scale * cum_ctpty_exposure;
-    let dva = match investor {
-        Some(inv) => (T::one() - inv.recovery_rate) * inv.wwr_scale * cum_investor_exposure,
-        None => T::zero(),
-    };
+    let Exposures {
+        counterparty: cum_ctpty_exposure,
+        investor: cum_investor_exposure,
+        buckets,
+    } = exposures;
+    let cva = counterparty.loss(cum_ctpty_exposure);
+    let dva = investor.map_or(T::zero(), |leg| leg.loss(cum_investor_exposure));
     let bcva = cva - dva;
     let npv = base_swap_npv - bcva;
-    let sign = if is_payer { 1.0 } else { -1.0 };
-    let fair_rate = base_fair_rate + (-bcva * sign) / base_fixed_annuity;
+    let fair_rate = adjusted_rate(bcva)?;
 
     if ![
         npv,
@@ -1667,176 +1546,4 @@ fn finalize_cva_result<
         cum_investor_exposure,
         buckets,
     })
-}
-
-fn infer_ois_notional<T: Real, F: YieldTermStructure<T> + ?Sized>(
-    swap: &DatedOisSwap,
-    market: &OvernightMarket<'_, F>,
-    fixed_periods: &[FixedCouponPeriod],
-) -> Result<f64, CvaSwapEngineError> {
-    let flat_unit = ql_curves::FlatForwardCurve::new(market.as_of, T::zero());
-    let mut include_today = false;
-    let mut sum_frac: f64 = fixed_periods
-        .iter()
-        .filter(|p| p.payment_date > market.as_of)
-        .map(|p| p.fraction)
-        .sum();
-    if sum_frac <= 0.0 {
-        include_today = true;
-        sum_frac = fixed_periods
-            .iter()
-            .filter(|p| p.payment_date >= market.as_of)
-            .map(|p| p.fraction)
-            .sum();
-    }
-    if sum_frac <= 0.0 {
-        return Err(CvaSwapEngineError::InvalidInput);
-    }
-    let val = swap.price(
-        market,
-        &flat_unit,
-        &DayCounter::Act365Fixed,
-        SwapValuationDates {
-            settlement: market.as_of,
-            npv_date: market.as_of,
-            include_settlement_payments: include_today,
-        },
-        T::one(),
-        T::zero(),
-        T::zero(),
-    )?;
-    if !val.fixed_annuity.val().is_finite() || val.fixed_annuity.val() <= 0.0 {
-        return Err(CvaSwapEngineError::InvalidInput);
-    }
-    Ok(val.fixed_annuity.val() / sum_frac)
-}
-
-fn infer_ois_notional_from_overnight<
-    T: Real,
-    F: YieldTermStructure<T> + ?Sized,
-    D: YieldTermStructure<T> + ?Sized,
->(
-    swap: &DatedOisSwap,
-    market: &OvernightMarket<'_, F>,
-    discount: &D,
-    discount_clock: &DayCounter,
-    dates: SwapValuationDates,
-) -> Result<f64, CvaSwapEngineError> {
-    // Evaluate with `gearing = 0, spread = 1`: for external-spread OIS, `overnight_leg_npv = sign * N * sum DF * alpha`.
-    let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
-    let sum_unit_on: f64 = swap
-        .overnight_leg()
-        .iter()
-        .filter(|c| {
-            dates.entitled(c.payment_date())
-                && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
-        })
-        .map(|c| {
-            disc.at(c.payment_date())
-                .map(|df| df.val() * c.accrual_fraction())
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .sum();
-    if sum_unit_on <= 0.0 {
-        return Err(CvaSwapEngineError::InvalidInput);
-    }
-    let val_g1 = swap.price(
-        market,
-        discount,
-        discount_clock,
-        dates,
-        T::zero(),
-        T::one(),
-        T::zero(),
-    )?;
-    let sum_unit_g1: f64 = swap
-        .overnight_leg()
-        .iter()
-        .filter(|c| {
-            dates.entitled(c.payment_date())
-                && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
-        })
-        .map(|c| {
-            let cv = c.value(market, 1.0, T::one(), T::zero())?;
-            let df = disc.at(c.payment_date())?;
-            Ok::<f64, CvaSwapEngineError>(cv.amount.val() * df.val())
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .sum();
-    if sum_unit_g1.abs() > 1e-14 {
-        return Ok((val_g1.overnight_leg_npv.val() / sum_unit_g1).abs());
-    }
-    let val_sp1 = swap.price(
-        market,
-        discount,
-        discount_clock,
-        dates,
-        T::zero(),
-        T::zero(),
-        T::one(),
-    )?;
-    Ok((val_sp1.overnight_leg_npv.val() / sum_unit_on).abs())
-}
-
-/// Recover `(None, payment_date, notional * fraction)` for every fixed-leg payment on `swap`
-/// in $O(K \log D)$ evaluations via binary search on undiscounted entitlement jumps.
-fn recover_ois_unit_fixed_flows<T: Real, F: YieldTermStructure<T> + ?Sized>(
-    swap: &DatedOisSwap,
-    market: &OvernightMarket<'_, F>,
-) -> Result<Vec<(Option<Date>, Date, f64)>, CvaSwapEngineError> {
-    let origin = market.as_of;
-    let last = swap.latest_relevant_date();
-    if last < origin {
-        return Ok(Vec::new());
-    }
-    let flat_unit = ql_curves::FlatForwardCurve::new(origin, T::zero());
-    let clk = DayCounter::Act365Fixed;
-    let rem_at = |d: Date, incl: bool| -> Result<f64, CvaSwapEngineError> {
-        let v = swap.price(
-            market,
-            &flat_unit,
-            &clk,
-            SwapValuationDates {
-                settlement: d,
-                npv_date: origin,
-                include_settlement_payments: incl,
-            },
-            T::zero(),
-            T::zero(),
-            T::zero(),
-        )?;
-        Ok(v.fixed_annuity.val())
-    };
-
-    let mut out = Vec::new();
-    let mut lo_days = origin.days();
-    let hi_max = last.days();
-    let mut cur_rem = rem_at(origin, true)?;
-
-    while cur_rem > 1e-12 && lo_days <= hi_max {
-        // Find earliest date `d >= lo_days` where `rem_at(d, false) < cur_rem` (meaning `d` has a payment!).
-        let mut a = lo_days;
-        let mut b = hi_max;
-        while a < b {
-            let mid = a + (b - a) / 2;
-            let r_after = rem_at(Date::from_days(mid), false)?;
-            if (cur_rem - r_after) > 1e-12 {
-                b = mid;
-            } else {
-                a = mid + 1;
-            }
-        }
-        let pay_date = Date::from_days(a);
-        let r_after = rem_at(pay_date, false)?;
-        let jump = cur_rem - r_after;
-        if jump <= 1e-12 {
-            break;
-        }
-        out.push((None, pay_date, jump));
-        cur_rem = r_after;
-        lo_days = a.saturating_add(1);
-    }
-    Ok(out)
 }

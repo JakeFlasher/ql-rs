@@ -61,6 +61,85 @@ fn close(x: f64, y: f64, t: f64) {
 }
 
 #[test]
+fn heston_asian_settlement_uses_the_funding_clock_after_exercise() {
+    use ql_exotics::DatedGeometricHestonAsian;
+    use ql_time::Thirty360Convention;
+
+    let exercise = d(21); // Jan 30
+    let pay = d(22); // Jan 31 has the same 30E/360 time.
+    let funding = EquityDiscountCurve::new(
+        d(0),
+        DayCounter::Act365Fixed,
+        vec![(exercise, 0.997), (pay, 0.9969)],
+    )
+    .unwrap();
+    let m = HestonEquityMarket {
+        spot: 100.,
+        params: p(),
+        model_clock: &DayCounter::Thirty360(Thirty360Convention::European),
+        funding: &funding,
+        dividends: &funding,
+    };
+    let sim = ArithmeticAsianMonteCarlo {
+        steps_per_interval: 4,
+        pairs: 128,
+        seed: 56,
+        use_geometric_control: true,
+    };
+    let past = fix(&[(-2, 96.)]);
+    for dates in [vec![d(9)], vec![d(-2), d(9), d(16), exercise]] {
+        for floating in [false, true] {
+            let arithmetic = if floating {
+                DatedArithmeticHestonAsian::new_average_strike
+            } else {
+                DatedArithmeticHestonAsian::new
+            };
+            let geometric = if floating {
+                DatedGeometricHestonAsian::new_average_strike
+            } else {
+                DatedGeometricHestonAsian::new
+            };
+            let k = if floating { 1. } else { 100. };
+            let at = |payment| {
+                let a = arithmetic(
+                    index(),
+                    dates.clone(),
+                    exercise,
+                    payment,
+                    k,
+                    2.,
+                    OptionType::Call,
+                )
+                .unwrap()
+                .price(d(0), &m, &past, true, sim, Default::default())
+                .unwrap();
+                let g = geometric(
+                    index(),
+                    dates.clone(),
+                    exercise,
+                    payment,
+                    k,
+                    2.,
+                    OptionType::Call,
+                )
+                .unwrap()
+                .price(d(0), &m, &past, true, Default::default())
+                .unwrap();
+                (a, g)
+            };
+            let (a, g) = at(exercise);
+            let (b, h) = at(pay);
+            let df = 0.9969 / 0.997;
+            close(b.price, a.price * df, 2e-11);
+            close(h.price, g.price * df, 2e-11);
+            close(b.standard_error, a.standard_error * df, 1e-13);
+            assert!(a.price > 0. && g.price > 0.);
+            assert_eq!(h.expected_average, g.expected_average);
+        }
+    }
+}
+
+#[test]
 fn seasoned_matched_adjusted_control_and_pair_standard_errors() {
     let df = curve([0.992, 0.997, 0.981, 0.956, 0.953]);
     let dq = curve([0.987, 0.986, 0.991, 0.992, 0.991]);
@@ -261,6 +340,74 @@ fn current_print_and_centered_arithmetic_surplus_survive_a_round_to_strike() {
         .price,
         0.
     );
+}
+
+#[test]
+fn log_carry_below_a_discount_ulp_survives_fixed_and_floating_strikes() {
+    use ql_exotics::DatedGeometricHestonAsian;
+    let flat = curve([1.; 5]);
+    let empty = fix(&[]);
+    let cfg = ForwardStartIntegration::default();
+    let n = 1e18;
+    for (r, side) in [(1e-20, OptionType::Call), (-1e-16, OptionType::Put)] {
+        let df = EquityDiscountCurve::from_log_discounts(
+            d(0),
+            DayCounter::Act365Fixed,
+            vec![(d(365), -r), (d(383), -r)],
+        )
+        .unwrap();
+        let m = HestonEquityMarket {
+            spot: 100.,
+            params: HestonParams {
+                v0: 0.,
+                theta: 0.,
+                ..p()
+            },
+            model_clock: &DayCounter::Act365Fixed,
+            funding: &df,
+            dividends: &flat,
+        };
+        let fixed = trade(&[365], m.spot, n, side);
+        let geometric =
+            DatedGeometricHestonAsian::new(index(), vec![d(365)], d(370), d(383), m.spot, n, side)
+                .unwrap();
+        let arithmetic = |x: &DatedArithmeticHestonAsian| {
+            x.price(d(0), &m, &empty, true, no_paths(), cfg)
+                .unwrap()
+                .price
+        };
+        let geom =
+            |x: &DatedGeometricHestonAsian| x.price(d(0), &m, &empty, true, cfg).unwrap().price;
+        let want = |fraction: f64| m.spot * n * (-r * fraction).exp_m1().abs();
+        for price in [arithmetic(&fixed), geom(&geometric)] {
+            close(price / want(1.), 1., 1e-14);
+        }
+        for day in [0, 73] {
+            let a = DatedArithmeticHestonAsian::new_average_strike(
+                index(),
+                vec![d(day)],
+                d(370),
+                d(383),
+                1.,
+                n,
+                side,
+            )
+            .unwrap();
+            let g = DatedGeometricHestonAsian::new_average_strike(
+                index(),
+                vec![d(day)],
+                d(370),
+                d(383),
+                1.,
+                n,
+                side,
+            )
+            .unwrap();
+            for price in [arithmetic(&a), geom(&g)] {
+                close(price / want(1. - day as f64 / 365.), 1., 1e-14);
+            }
+        }
+    }
 }
 
 #[test]
@@ -572,5 +719,74 @@ fn randomized_asian_budgets_are_validated_only_for_live_sampling() {
             ),
             (0., 0., 0, 0)
         );
+    }
+}
+
+#[test]
+fn observed_arithmetic_fixings_net_against_the_total_strike() {
+    let flat = curve([1.; 5]);
+    let m = HestonEquityMarket {
+        spot: f64::NAN,
+        params: p(),
+        funding: &flat,
+        dividends: &flat,
+        model_clock: &DayCounter::Act365Fixed,
+    };
+    let history = fix(&[(-1, 2.), (0, 1e-20)]);
+    let deal = trade(&[-1, 0], 1., 1., OptionType::Call);
+    let price = deal
+        .price(
+            d(0),
+            &m,
+            &history,
+            true,
+            no_paths(),
+            ForwardStartIntegration::default(),
+        )
+        .unwrap();
+    assert_eq!(price.price, 5e-21);
+    assert_eq!(price.pairs, 0);
+}
+
+#[test]
+fn large_arithmetic_contract_scales_after_the_control_and_pair_moments() {
+    let flat = curve([1.; 5]);
+    let m = HestonEquityMarket {
+        spot: 100.,
+        params: HestonParams {
+            sigma_v: 0.,
+            v0: 0.01,
+            theta: 0.01,
+            ..p()
+        },
+        funding: &flat,
+        dividends: &flat,
+        model_clock: &DayCounter::Act365Fixed,
+    };
+    let history = fix(&[]);
+    for control in [true, false] {
+        let sim = ArithmeticAsianMonteCarlo {
+            steps_per_interval: 2,
+            pairs: 11,
+            seed: 3,
+            use_geometric_control: control,
+        };
+        let price = |n| {
+            trade(&[43, 142], 100., n, OptionType::Call)
+                .price(
+                    d(0),
+                    &m,
+                    &history,
+                    true,
+                    sim,
+                    ForwardStartIntegration::default(),
+                )
+                .unwrap()
+        };
+        let reference = price(1.);
+        let big = price(1e307);
+        close(big.price / 1e307, reference.price, 1e-12);
+        close(big.standard_error / 1e307, reference.standard_error, 1e-12);
+        assert!(big.standard_error > 0.);
     }
 }

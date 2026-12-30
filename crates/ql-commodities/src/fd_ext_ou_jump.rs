@@ -4,13 +4,18 @@
 //! - [`price_fd_ext_ou_storage`] (`QuantLib::FdSimpleExtOUStorageEngine` + inventory ratchets)
 //! - [`price_fd_ext_ou_jump_storage`] (3D `(X, Y, Inventory)` jump-OU storage engine with ratchets)
 
+use ql_curves::YieldTermStructure;
 use ql_instruments::OptionType;
 use ql_math::{
     Interpolator1D, NaturalCubicSpline, gauss_laguerre, inv_norm_cdf_f64, solve_tridiagonal,
 };
 
 use crate::CommodityError;
-use crate::power_spike_processes::{ExtOuWithJumpsParams, ExtendedOuParams};
+use crate::power_spike_processes::{
+    ExtOuWithJumpsParams, ExtendedOuDiscretization, ExtendedOuParams, KlugeExtOuParams, SpikeLaw,
+    check_power_workspace, finite,
+};
+use crate::swing_storage::{include_rate_knots, inventory_grid, storage_value};
 
 /// ADI time-stepping scheme configuration matching `QuantLib::FdmSchemeDesc`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,6 +69,86 @@ impl FdSchemeConfig {
     }
 }
 
+const MAX_FD_STEPS: usize = 1 << 23;
+
+// The largest live arrays are the value slices, seven ADI work buffers, a mixed derivative,
+// the dense jump matrix and the one-dimensional stencils and solvers.
+pub(super) fn check_fd_grid(
+    steps: usize,
+    x: usize,
+    y: usize,
+    g: usize,
+    slices: usize,
+    scheme: FdSchemeConfig,
+) -> Result<(), CommodityError> {
+    if steps == 0 || steps > MAX_FD_STEPS || !scheme.theta.is_finite() || !scheme.mu.is_finite() {
+        return Err(CommodityError::InvalidInput(
+            "FD scheme must be finite and use 1..=2^23 steps".into(),
+        ));
+    }
+    let points = x.saturating_mul(y).saturating_mul(g);
+    let stencils = x.saturating_add(y).saturating_add(g).saturating_mul(26);
+    let cells = points
+        .saturating_mul(slices.saturating_add(7 + usize::from(g > 1)))
+        .saturating_add(y.saturating_mul(y))
+        .saturating_add(stencils);
+    check_power_workspace(cells.saturating_mul(size_of::<f64>()))
+}
+
+pub(super) fn extract_maturity(exercise: &FdExerciseStyle) -> Result<f64, CommodityError> {
+    match exercise {
+        FdExerciseStyle::European { maturity } => {
+            if !maturity.is_finite() || *maturity < 0.0 {
+                return Err(CommodityError::InvalidInput(
+                    "European maturity must be >= 0 and finite".into(),
+                ));
+            }
+            Ok(*maturity)
+        }
+        FdExerciseStyle::Bermudan { exercise_times } => {
+            if exercise_times.is_empty()
+                || exercise_times.iter().any(|t| !t.is_finite() || *t < 0.0)
+                || exercise_times.windows(2).any(|w| w[1] < w[0])
+            {
+                return Err(CommodityError::InvalidInput(
+                    "Bermudan exercise_times must be non-empty, finite, and sorted >= 0".into(),
+                ));
+            }
+            Ok(*exercise_times.last().unwrap_or(&0.0))
+        }
+        FdExerciseStyle::American {
+            start_time,
+            maturity,
+        } => {
+            if !start_time.is_finite()
+                || !maturity.is_finite()
+                || *start_time < 0.0
+                || *maturity < *start_time
+            {
+                return Err(CommodityError::InvalidInput(
+                    "American requires 0 <= start_time <= maturity".into(),
+                ));
+            }
+            Ok(*maturity)
+        }
+    }
+}
+
+pub(super) fn validate_shape(
+    shape: Option<&[(f64, f64)]>,
+    name: &str,
+) -> Result<(), CommodityError> {
+    if let Some(sh) = shape
+        && (sh.iter().any(|(t, v)| !t.is_finite() || !v.is_finite())
+            || sh.windows(2).any(|w| w[1].0 < w[0].0))
+    {
+        return Err(CommodityError::InvalidInput(format!(
+            "{name} schedule must have sorted finite times and values"
+        )));
+    }
+    Ok(())
+}
+
 /// Evaluates QuantLib's piecewise-right-constant shape `vector<pair<Time, Real>>` lookup:
 /// `lower_bound(t - sqrt(DBL_EPSILON))`.
 #[inline]
@@ -74,123 +159,121 @@ pub(crate) fn eval_shape_schedule(shape: Option<&[(f64, f64)]>, t: f64) -> f64 {
     if sh.is_empty() {
         return 0.0;
     }
+    // Distinct contractual knots can be closer than QuantLib's query tolerance.
+    let exact = sh.partition_point(|&(ts, _)| ts < t);
+    if exact < sh.len() && sh[exact].0 == t {
+        return sh[exact].1;
+    }
     let query = t - f64::EPSILON.sqrt();
     let idx = sh.partition_point(|&(ts, _)| ts < query);
     sh[idx.min(sh.len() - 1)].1
 }
 
-/// Builds QuantLib's `FdmSimpleProcess1dMesher` for an [`ExtendedOuParams`] process,
-/// with non-degenerate spacing fallback when `sigma == 0` or `maturity == 0`.
-pub(crate) fn build_ou_1d_mesher(size: usize, ou: &ExtendedOuParams, maturity: f64) -> Vec<f64> {
-    let n = size.max(2);
-    let t_avg_steps = 10usize;
-    let eps = 1e-4_f64;
-
-    if maturity <= 0.0 || ou.sigma == 0.0 {
-        // Deterministic trajectory range over [0, maturity]; keep u0 exact on node 0 when stationary.
-        let end_val = ou.expectation(0.0, ou.u0, maturity.max(0.0));
-        let mid_val = ou.expectation(0.0, ou.u0, 0.5 * maturity.max(0.0));
-        let lo_det = ou.u0.min(end_val).min(mid_val);
-        let hi_det = ou.u0.max(end_val).max(mid_val);
-        if (hi_det - lo_det) < 1e-8 {
-            // Place u0 exactly at the center node (or node 0 if n == 2) with tiny symmetric padding.
-            let half_span = 1e-4;
-            let mid_idx = n / 2;
-            let step = (2.0 * half_span) / ((n - 1) as f64);
-            return (0..n)
-                .map(|i| ou.u0 + ((i as isize - mid_idx as isize) as f64) * step)
-                .collect();
-        }
-        let pad = 0.05 * (hi_det - lo_det);
-        let start = lo_det - pad;
-        let step = (hi_det - lo_det + 2.0 * pad) / ((n - 1) as f64);
-        return (0..n).map(|i| start + (i as f64) * step).collect();
+// QuantLib averages OU quantiles over ten maturities. After centering and
+// scaling, only the time-averaged standard deviation depends on the OU.
+fn ou_axis(size: usize, ou: ExtendedOuParams, t: f64) -> Vec<f64> {
+    if t == 0. || ou.sigma == 0. {
+        return vec![0.];
     }
-
-    let z_min = inv_norm_cdf_f64(eps);
-    let z_max = inv_norm_cdf_f64(1.0 - eps);
-    let dp = (1.0 - 2.0 * eps) / ((n - 1) as f64);
-    let z_interior: Vec<f64> = (1..n - 1)
-        .map(|i| inv_norm_cdf_f64(eps + (i as f64) * dp))
-        .collect();
-
-    let mut locations = vec![0.0; n];
-    for l in 1..=t_avg_steps {
-        let t = maturity * (l as f64) / (t_avg_steps as f64);
-        let ev_min = ou.evolve_step(0.0, ou.u0, t, z_min);
-        let ev_max = ou.evolve_step(0.0, ou.u0, t, z_max);
-        let q_min = ou.u0.min(ev_min);
-        let q_max = ou.u0.max(ev_max);
-        locations[0] += q_min;
-        for (idx, &z) in z_interior.iter().enumerate() {
-            locations[idx + 1] += ou.evolve_step(0.0, ou.u0, t, z);
-        }
-        locations[n - 1] += q_max;
-    }
-    let inv_steps = 1.0 / (t_avg_steps as f64);
-    for loc in &mut locations {
-        *loc *= inv_steps;
-    }
-    for i in 1..n {
-        if locations[i] <= locations[i - 1] + 1e-12 {
-            locations[i] = locations[i - 1] + 1e-8;
-        }
-    }
-    locations
+    let unit = ExtendedOuParams::new(0., ou.kappa, 1., 0.);
+    let width = (1..=10)
+        .map(|i| unit.std_deviation(t * (i as f64 / 10.)))
+        .sum::<f64>()
+        / 10.;
+    let eps = 1e-4;
+    let dp = (1. - 2. * eps) / (size - 1) as f64;
+    (0..size)
+        .map(|i| width * inv_norm_cdf_f64(eps + (i as f64) * dp))
+        .collect()
 }
 
-/// Builds QuantLib's `ExponentialJump1dMesher(steps, beta, jumpIntensity, eta, eps = 1e-3)`,
-/// handling `jump_intensity == 0` and large `y0` smoothly.
-pub(crate) fn build_exp_jump_1d_mesher(
-    steps: usize,
-    beta: f64,
-    jump_intensity: f64,
-    eta: f64,
-    y0: f64,
-    eps: f64,
-) -> Vec<f64> {
-    let n = steps.max(2);
-    let eps_clamped = eps.clamp(1e-8, 0.5);
-    let scale = if jump_intensity > 0.0 && beta > 0.0 {
-        let ratio = beta / jump_intensity;
-        if ratio > 1e-6 {
-            1.0 / (-(-ratio).exp_m1())
-        } else {
-            (1.0 / ratio).min(1e6)
-        }
+// In centered unit-volatility coordinates write G = a X + R. Without
+// jumps take a=rho, eliminating the mixed derivative. Transition back
+// to the jump mesher over its first half quantile cell. Bound the
+// residual instantaneous correlation by 1/sqrt(2) on every mesh.
+fn gas_projection(rho: f64, jump_probability: f64, ny: usize) -> f64 {
+    let independent = (1. - rho) * (1. + rho);
+    let cross = if rho * rho > independent {
+        independent / rho
     } else {
-        1.0
+        rho
     };
-    let dx = (1.0 - eps_clamped) / ((n - 1) as f64);
-    let mut locations: Vec<f64> = (0..n)
-        .map(|i| {
-            let p = (i as f64) * dx;
-            scale * (-(1.0 - p).ln() / eta.max(1e-8))
-        })
-        .collect();
-    if y0 > locations[n - 1] {
-        let stretch = (y0 * 1.05) / locations[n - 1].max(1e-8);
-        for loc in &mut locations {
-            *loc *= stretch;
-        }
-    } else if y0 < locations[0] {
-        let shift = y0;
-        for loc in &mut locations {
-            *loc += shift;
-        }
+    let weight = (2. * (ny - 1) as f64 * jump_probability).min(1.);
+    rho - weight * cross
+}
+
+fn residual_axis(
+    n: usize,
+    alpha: f64,
+    gas: ExtendedOuParams,
+    rho: f64,
+    a: f64,
+    t: f64,
+) -> Vec<f64> {
+    if a.abs() == 1. && alpha == gas.kappa {
+        return vec![0.];
     }
-    for i in 1..n {
-        if locations[i] <= locations[i - 1] + 1e-12 {
-            locations[i] = locations[i - 1] + 1e-8;
-        }
+    let mut grid = ou_axis(n, gas, t);
+    if a == 0. {
+        return grid;
     }
-    locations
+    // At |rho|=1 the residual is still random if the decay speeds
+    // differ. Integrate the squared loadings without subtracting variances.
+    let k = gas.kappa;
+    let slow = alpha.min(k);
+    let mut variance = 0.;
+    ql_math::ou_moments::integrate_loadings(slow, t, |u, w| {
+        let diff = (alpha - k).signum() * (-slow * u).exp() * -(-(alpha - k).abs() * u).exp_m1();
+        let g = (-k * u).exp();
+        variance += w * (((rho - a) * g + a * diff).powi(2) + (1. - rho) * (1. + rho) * g * g);
+    });
+    // A regular grid resolves the wide residual tails when transport
+    // dominates diffusion. Interpolate from the original quantile mesh.
+    let weight = a.abs();
+    for (i, z) in grid.iter_mut().enumerate() {
+        let q = 2. * i as f64 / (n - 1) as f64 - 1.;
+        *z = (1. - weight) * *z + weight * 4. * variance.sqrt() * q;
+    }
+    grid
+}
+
+// Mesh eta * Y so even very small jump sizes have a resolved grid.
+// Limit the stationary width at small decay. Once four standard
+// deviations exceed the single-jump tail, the grid must resolve the
+// accumulated jumps around their mean. Blend towards uniform spacing.
+fn spike_axis(steps: usize, beta: f64, lambda: f64, t: f64) -> Vec<f64> {
+    let eps = 1e-3_f64;
+    let bt = beta * t;
+    let expected = if bt <= 1. {
+        lambda * t * ql_math::ou_moments::decay_ratio(bt)
+    } else {
+        (lambda / beta) * -(-bt).exp_m1()
+    };
+    let stationary = 1. / -(-beta / lambda).exp_m1();
+    let dx = (1. - eps) / (steps - 1) as f64;
+    let tail = -eps.ln();
+    let buffer = 4. * (expected * (1. + (-bt).exp())).sqrt();
+    if buffer > tail {
+        let w = (tail / buffer).powi(2);
+        let last = expected + buffer;
+        return (0..steps)
+            .map(|i| {
+                let q = -(-(i as f64) * dx).ln_1p() / tail;
+                let uniform = i as f64 / (steps - 1) as f64;
+                last * (uniform + w * (q - uniform))
+            })
+            .collect();
+    }
+    let scale = stationary.min(1. + expected / tail);
+    (0..steps)
+        .map(|i| -scale * (-(i as f64) * dx).ln_1p())
+        .collect()
 }
 
 /// 1D finite-difference first and second derivative stencils matching QuantLib
 /// `FirstDerivativeOp` and `SecondDerivativeOp`.
 #[derive(Clone, Debug)]
-pub(crate) struct Stencil1D {
+struct Stencil1D {
     pub dx_low: Vec<f64>,
     pub dx_diag: Vec<f64>,
     pub dx_up: Vec<f64>,
@@ -246,7 +329,7 @@ impl Stencil1D {
 
 /// 1D tridiagonal operator `L` of dimension `n`, supporting `L * v` and `(I + a * L) u = rhs`.
 #[derive(Clone, Debug)]
-pub(crate) struct Tridiag1D {
+struct Tridiag1D {
     pub n: usize,
     pub low: Vec<f64>,  // length n (low[0] == 0)
     pub diag: Vec<f64>, // length n
@@ -279,6 +362,13 @@ impl Tridiag1D {
             op.diag[k] =
                 drift * stencil.dx_diag[k] + half_sig2 * stencil.dxx_diag[k] - discount_rate;
             op.up[k] = drift * stencil.dx_up[k] + half_sig2 * stencil.dxx_up[k];
+            // A projected residual can have pure drift, even with both
+            // physical volatilities nonzero. Upwind if central drift wins.
+            if k > 0 && k + 1 < n && ou.sigma < 1. && (op.low[k] < 0. || op.up[k] < 0.) {
+                op.low[k] = (-drift).max(0.) / (loc[k] - loc[k - 1]);
+                op.up[k] = drift.max(0.) / (loc[k + 1] - loc[k]);
+                op.diag[k] = -op.low[k] - op.up[k] - discount_rate;
+            }
         }
         op
     }
@@ -316,17 +406,18 @@ impl Tridiag1D {
 }
 
 /// Dense `ny x ny` Gauss-Laguerre exponential spike integral matrix matching `QuantLib::FdmExtOUJumpOp`.
-pub(crate) fn build_spike_integro_matrix(
+///
+/// For bounded payoffs (`clamp_tail = true`), jumps past `y_last` clamp `s <= 1.0` so every
+/// off-diagonal transition weight stays non-negative.
+fn build_spike_integro_matrix(
     y_loc: &[f64],
     jump_intensity: f64,
-    eta: f64,
+    fit: f64,
     quad_order: usize,
+    clamp_tail: bool,
 ) -> Vec<f64> {
     let ny = y_loc.len();
     let mut mat = vec![0.0; ny * ny];
-    if jump_intensity == 0.0 {
-        return mat;
-    }
     let rule = gauss_laguerre(quad_order, 0.0)
         .expect("Gauss-Laguerre quadrature with s = 0.0 is always valid");
     let y_last = y_loc[ny - 1];
@@ -334,7 +425,7 @@ pub(crate) fn build_spike_integro_matrix(
         mat[iy * ny + iy] -= jump_intensity;
         let y = y_loc[iy];
         for (&z_i, &w_i) in rule.nodes().iter().zip(rule.weights()) {
-            let ys = y + z_i / eta;
+            let ys = y + z_i;
             let l = if ys > y_last {
                 ny - 2
             } else {
@@ -343,7 +434,16 @@ pub(crate) fn build_spike_integro_matrix(
                     .saturating_sub(1)
                     .min(ny - 2)
             };
-            let s = (ys - y_loc[l]) / (y_loc[l + 1] - y_loc[l]);
+            let h = y_loc[l + 1] - y_loc[l];
+            let u = ys - y_loc[l];
+            let mut s = if fit == 0. {
+                u / h
+            } else {
+                (fit * u).exp_m1() / (fit * h).exp_m1()
+            };
+            if clamp_tail {
+                s = s.min(1.0);
+            }
             mat[iy * ny + l] += w_i * jump_intensity * (1.0 - s);
             mat[iy * ny + l + 1] += w_i * jump_intensity * s;
         }
@@ -351,31 +451,31 @@ pub(crate) fn build_spike_integro_matrix(
     mat
 }
 
-/// Abstract spatial PDE/PIDE operator interface for ADI rollback.
-pub(crate) trait FdmSpatialOp {
-    fn num_directions(&self) -> usize;
-    fn set_time(&mut self, t1: f64, t2: f64);
-    fn apply(&self, u: &[f64], out: &mut [f64]);
-    fn apply_direction(&self, dir: usize, u: &[f64], out: &mut [f64]);
-    fn solve_splitting(&self, dir: usize, rhs: &[f64], a: f64, out: &mut [f64]);
-}
-
-/// Performs one ADI time step from `t` back to `t - dt` on a batch of independent state slices.
-pub(crate) fn adi_step_slices<O: FdmSpatialOp>(
-    op: &mut O,
+/// Performs one ADI time step from `t` back to `t - dt` on a batch of independent state slices,
+/// substepping for the explicit jump and drift terms.
+fn adi_step_slices(
+    op: &mut PowerOp<'_>,
     slices: &mut [Vec<f64>],
     t: f64,
     dt: f64,
     scheme: FdSchemeConfig,
-) {
-    if dt <= 0.0 || slices.is_empty() {
-        return;
+) -> Result<(), CommodityError> {
+    if dt <= 0.0 || slices.is_empty() || op.directions.is_empty() {
+        return Ok(());
     }
-    let t_low = (t - dt).max(0.0);
-    op.set_time(t_low, t);
-    let n_pts = slices[0].len();
-    let n_dirs = op.num_directions();
+    // Keep dt * (jump rate + maximum outgoing transport rate) <= 1/2.
+    // Capping the subdivision count would run an unstable explicit step.
+    let needed = (dt * op.explicit_rate * 2.).ceil();
+    if !needed.is_finite() || needed.max(1.) > op.remaining_steps as f64 {
+        return Err(CommodityError::InvalidInput(
+            "FD rollback including CFL subdivisions exceeds 2^23 steps".into(),
+        ));
+    }
+    let substeps = (needed as usize).max(1);
+    op.remaining_steps -= substeps;
 
+    let n_pts = slices[0].len();
+    let n_dirs = op.directions.len();
     let mut l_a = vec![0.0; n_pts];
     let mut y0 = vec![0.0; n_pts];
     let mut y = vec![0.0; n_pts];
@@ -384,75 +484,89 @@ pub(crate) fn adi_step_slices<O: FdmSpatialOp>(
     let mut diff = vec![0.0; n_pts];
     let mut yt = vec![0.0; n_pts];
 
-    if scheme.theta == 1.0 && !scheme.two_stage_predictor_corrector {
-        // Implicit Euler ADI pass: (I - dt * L_0) ... (I - dt * L_{d-1}) u_next = u + dt * L_mixed u
+    let sub_dt = dt / substeps as f64;
+    let t_end = (t - dt).max(0.0);
+
+    for sub in 0..substeps {
+        let cur_t = t - sub as f64 * sub_dt;
+        let cur_low = if sub + 1 == substeps {
+            t_end
+        } else {
+            (t - (sub + 1) as f64 * sub_dt).max(t_end)
+        };
+        op.set_time(cur_low, cur_t)?;
+
+        if scheme.theta == 1.0 && !scheme.two_stage_predictor_corrector {
+            // Implicit Euler ADI pass: (I - dt * L_0) ... (I - dt * L_{d-1}) u_next = u + dt * L_mixed u
+            for a in slices.iter_mut() {
+                op.apply(a, &mut l_a);
+                for d in 0..n_dirs {
+                    op.apply_direction(d, a, &mut dir_buf);
+                    for idx in 0..n_pts {
+                        l_a[idx] -= dir_buf[idx];
+                    }
+                }
+                for idx in 0..n_pts {
+                    y[idx] = a[idx] + sub_dt * l_a[idx];
+                }
+                for d in 0..n_dirs {
+                    op.solve_splitting(d, &y, -sub_dt, &mut yt);
+                    std::mem::swap(&mut y, &mut yt);
+                }
+                a.copy_from_slice(&y);
+            }
+            continue;
+        }
+
         for a in slices.iter_mut() {
             op.apply(a, &mut l_a);
+            for idx in 0..n_pts {
+                y0[idx] = a[idx] + sub_dt * l_a[idx];
+            }
+            y.copy_from_slice(&y0);
+
             for d in 0..n_dirs {
                 op.apply_direction(d, a, &mut dir_buf);
+                let scale = scheme.theta * sub_dt;
                 for idx in 0..n_pts {
-                    l_a[idx] -= dir_buf[idx];
+                    rhs[idx] = y[idx] - scale * dir_buf[idx];
                 }
-            }
-            for idx in 0..n_pts {
-                y[idx] = a[idx] + dt * l_a[idx];
-            }
-            for d in 0..n_dirs {
-                op.solve_splitting(d, &y, -dt, &mut yt);
+                op.solve_splitting(d, &rhs, -scale, &mut yt);
                 std::mem::swap(&mut y, &mut yt);
             }
-            a.copy_from_slice(&y);
-        }
-        return;
-    }
 
-    for a in slices.iter_mut() {
-        op.apply(a, &mut l_a);
-        for idx in 0..n_pts {
-            y0[idx] = a[idx] + dt * l_a[idx];
-        }
-        y.copy_from_slice(&y0);
-
-        for d in 0..n_dirs {
-            op.apply_direction(d, a, &mut dir_buf);
-            let scale = scheme.theta * dt;
-            for idx in 0..n_pts {
-                rhs[idx] = y[idx] - scale * dir_buf[idx];
-            }
-            op.solve_splitting(d, &rhs, -scale, &mut yt);
-            std::mem::swap(&mut y, &mut yt);
-        }
-
-        if scheme.two_stage_predictor_corrector {
-            for idx in 0..n_pts {
-                diff[idx] = y[idx] - a[idx];
-            }
-            op.apply(&diff, &mut l_a);
-            let mu_dt = scheme.mu * dt;
-            for idx in 0..n_pts {
-                yt[idx] = y0[idx] + mu_dt * l_a[idx];
-            }
-            for d in 0..n_dirs {
-                op.apply_direction(d, &y, &mut dir_buf);
-                let scale = scheme.theta * dt;
+            if scheme.two_stage_predictor_corrector {
                 for idx in 0..n_pts {
-                    rhs[idx] = yt[idx] - scale * dir_buf[idx];
+                    diff[idx] = y[idx] - a[idx];
                 }
-                op.solve_splitting(d, &rhs, -scale, &mut y0);
-                std::mem::swap(&mut yt, &mut y0);
+                op.apply(&diff, &mut l_a);
+                let mu_dt = scheme.mu * sub_dt;
+                for idx in 0..n_pts {
+                    yt[idx] = y0[idx] + mu_dt * l_a[idx];
+                }
+                for d in 0..n_dirs {
+                    op.apply_direction(d, &y, &mut dir_buf);
+                    let scale = scheme.theta * sub_dt;
+                    for idx in 0..n_pts {
+                        rhs[idx] = yt[idx] - scale * dir_buf[idx];
+                    }
+                    op.solve_splitting(d, &rhs, -scale, &mut y0);
+                    std::mem::swap(&mut yt, &mut y0);
+                }
+                a.copy_from_slice(&yt);
+            } else {
+                a.copy_from_slice(&y);
             }
-            a.copy_from_slice(&yt);
-        } else {
-            a.copy_from_slice(&y);
         }
     }
+    Ok(())
 }
 
 /// Backward rollback from `from` to `to` hitting sorted `stopping_times` exactly
 /// (matching `QuantLib::FiniteDifferenceModel::rollbackImpl`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn rollback_slices<O, F>(
-    op: &mut O,
+pub(super) fn rollback_slices<F>(
+    op: &mut PowerOp<'_>,
     slices: &mut [Vec<f64>],
     from: f64,
     to: f64,
@@ -460,134 +574,64 @@ pub(crate) fn rollback_slices<O, F>(
     stopping_times: &[f64],
     scheme: FdSchemeConfig,
     mut on_step_or_stop: F,
-) where
-    O: FdmSpatialOp,
-    F: FnMut(&mut [Vec<f64>], f64, bool),
+) -> Result<(), CommodityError>
+where
+    F: FnMut(&mut [Vec<f64>], f64, bool) -> Result<(), CommodityError>,
 {
-    let n_steps = steps.max(1);
-    let mut user_stops: Vec<f64> = stopping_times
+    // Keep distinct contractual observations, including adjacent floats.
+    // A grid point is an exercise only when the corresponding stop is consumed.
+    let mut stops: Vec<_> = stopping_times
         .iter()
         .copied()
-        .filter(|&t| t >= to - 1e-12 && t <= from + 1e-12)
-        .map(|t| t.clamp(to, from))
+        .filter(|&t| to <= t && t <= from)
+        .map(|t| (t, true))
         .collect();
-    user_stops.sort_by(f64::total_cmp);
-    user_stops.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
-
-    // Match QuantLib `Fdm2DimSolver`/`Fdm3DimSolver`/`FdmNdimSolver` theta snapshot split point.
-    let theta_snap = 0.99
-        * (1.0_f64 / 365.0).min(if user_stops.is_empty() {
-            from
-        } else {
-            user_stops[0]
-        });
-    let mut stops = user_stops.clone();
-    if theta_snap > to + 1e-13 && theta_snap < from - 1e-13 {
-        stops.push(theta_snap);
-        stops.sort_by(f64::total_cmp);
-        stops.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    stops.dedup_by(|a, b| a.0 == b.0);
+    let theta = 0.99 * (1. / 365_f64).min(stops.first().map_or(from, |s| s.0));
+    if theta > to && theta < from {
+        stops.insert(0, (theta, false));
     }
-
-    let is_user_stop = |t: f64| -> Option<f64> {
-        user_stops
-            .iter()
-            .copied()
-            .find(|&st| (st - t).abs() <= 1e-12)
-    };
-
-    if let Some(st_from) = is_user_stop(from) {
-        on_step_or_stop(slices, st_from, true);
+    if stops.last().is_some_and(|s| s.0 == from) {
+        stops.pop();
+        on_step_or_stop(slices, from, true)?;
     }
-    if from <= to + 1e-14 {
-        return;
-    }
-
-    let dt_default = (from - to) / (n_steps as f64);
-    let sq_eps = f64::EPSILON.sqrt();
-    let mut t = from;
-
-    for i in 0..n_steps {
-        let mut now = t;
-        let mut next = if i + 1 < n_steps { t - dt_default } else { to };
-        if (to - next).abs() < sq_eps {
-            next = to;
+    let dt = (from - to) / steps as f64;
+    let mut now = from;
+    for i in 1..=steps {
+        if now <= to {
+            break;
         }
-        let mut hit = false;
-        for &st in stops.iter().rev() {
-            if next <= st && st < now - 1e-13 {
-                hit = true;
-                adi_step_slices(op, slices, now, now - st, scheme);
-                let user_hit = is_user_stop(st);
-                on_step_or_stop(slices, user_hit.unwrap_or(st), user_hit.is_some());
-                now = st;
-            }
+        let next = if i == steps { to } else { (now - dt).max(to) };
+        while let Some(&(t, user_stop)) = stops.last()
+            && t >= next
+        {
+            stops.pop();
+            adi_step_slices(op, slices, now, now - t, scheme)?;
+            on_step_or_stop(slices, t, user_stop)?;
+            now = t;
         }
-        if hit {
-            if now > next + 1e-13 {
-                adi_step_slices(op, slices, now, now - next, scheme);
-                let hit_next = is_user_stop(next);
-                on_step_or_stop(slices, hit_next.unwrap_or(next), hit_next.is_some());
-            }
-        } else {
-            adi_step_slices(op, slices, now, now - next, scheme);
-            let hit_next = is_user_stop(next);
-            on_step_or_stop(slices, hit_next.unwrap_or(next), hit_next.is_some());
+        if next < now {
+            adi_step_slices(op, slices, now, now - next, scheme)?;
+            on_step_or_stop(slices, next, false)?;
+            now = next;
         }
-        t -= dt_default;
     }
+    Ok(())
 }
 
-/// 2D natural bicubic spline evaluation at `(x, y)` on layout `u[ix + nx * iy]`.
-pub(crate) fn interpolate_2d_cubic(
-    x_grid: &[f64],
-    y_grid: &[f64],
-    values: &[f64],
-    x: f64,
-    y: f64,
-) -> f64 {
-    let nx = x_grid.len();
-    let ny = y_grid.len();
-    let x_clamped = x.clamp(x_grid[0], x_grid[nx - 1]);
-    let y_clamped = y.clamp(y_grid[0], y_grid[ny - 1]);
-
-    let mut col_vals = Vec::with_capacity(ny);
-    let mut row_buf = vec![0.0; nx];
-    for iy in 0..ny {
-        let offset = iy * nx;
-        row_buf.copy_from_slice(&values[offset..offset + nx]);
-        let spline_x = NaturalCubicSpline::new(x_grid.to_vec(), row_buf.clone());
-        col_vals.push(spline_x.eval(x_clamped));
+fn at_zero(grid: &[f64], values: Vec<f64>) -> Result<f64, CommodityError> {
+    if grid.len() == 1 {
+        return finite(values[0]);
     }
-    let spline_y = NaturalCubicSpline::new(y_grid.to_vec(), col_vals);
-    spline_y.eval(y_clamped)
-}
-
-/// 3D natural tricubic spline evaluation at `(x, y, z)` on layout `u[ix + nx * (iy + ny * iz)]`.
-pub(crate) fn interpolate_3d_cubic(
-    x_grid: &[f64],
-    y_grid: &[f64],
-    z_grid: &[f64],
-    values: &[f64],
-    x: f64,
-    y: f64,
-    z: f64,
-) -> f64 {
-    let nx = x_grid.len();
-    let ny = y_grid.len();
-    let nz = z_grid.len();
-    let z_clamped = z.clamp(z_grid[0], z_grid[nz - 1]);
-    let slab = nx * ny;
-    let mut z_vals = Vec::with_capacity(nz);
-    for iz in 0..nz {
-        let v2d = &values[iz * slab..(iz + 1) * slab];
-        z_vals.push(interpolate_2d_cubic(x_grid, y_grid, v2d, x, y));
-    }
-    let spline_z = NaturalCubicSpline::new(z_grid.to_vec(), z_vals);
-    spline_z.eval(z_clamped)
+    let spline = NaturalCubicSpline::try_new(grid.to_vec(), values).map_err(|_| {
+        CommodityError::InvalidInput("invalid FD interpolation grid or values".into())
+    })?;
+    finite(spline.eval(0.))
 }
 
 /// Applies a 1D tridiagonal operator (with optional dense integro matrix) along a strided axis.
-pub(crate) fn apply_fiber_1d_integro(
+fn apply_fiber_1d_integro(
     op: &Tridiag1D,
     integro: Option<&[f64]>,
     stride: usize,
@@ -637,25 +681,8 @@ pub(crate) fn apply_fiber_1d_integro(
     }
 }
 
-/// Applies a 1D tridiagonal operator along a strided axis.
-pub(crate) fn apply_fiber_1d(
-    op: &Tridiag1D,
-    stride: usize,
-    u: &[f64],
-    out: &mut [f64],
-    add_into: bool,
-) {
-    apply_fiber_1d_integro(op, None, stride, u, out, add_into);
-}
-
 /// Solves `(I + a * op) out = rhs` along a strided 1D axis.
-pub(crate) fn solve_fiber_tridiag(
-    op: &Tridiag1D,
-    a: f64,
-    stride: usize,
-    rhs: &[f64],
-    out: &mut [f64],
-) {
+fn solve_fiber_tridiag(op: &Tridiag1D, a: f64, stride: usize, rhs: &[f64], out: &mut [f64]) {
     let (low, diag, up) = op.system_bands(a);
     let len = op.n;
     let block = len * stride;
@@ -691,157 +718,447 @@ pub(crate) fn solve_fiber_tridiag(
     }
 }
 
-/// Returns the index in `ex_times` aligned with stop time `t` within `1e-12`, if any.
+/// Returns the exact contractual index only at a consumed stop.
 #[inline]
 pub(crate) fn match_exercise_time(ex_times: &[f64], t: f64, is_stop: bool) -> Option<usize> {
-    is_stop
-        .then(|| ex_times.iter().position(|&et| (et - t).abs() <= 1e-12))
-        .flatten()
+    if !is_stop {
+        return None;
+    }
+    let i = ex_times.partition_point(|&et| et < t);
+    (ex_times.get(i) == Some(&t)).then_some(i)
 }
 
-/// 2D PIDE operator on `(X, Y)` for [`ExtOuWithJumpsParams`] (`QuantLib::FdmExtOUJumpOp`).
-pub(crate) struct ExtOuJump2dOp {
-    pub nx: usize,
-    pub x_loc: Vec<f64>,
-    pub x_stencil: Stencil1D,
-    pub ou_x: ExtendedOuParams,
-    pub discount_rate: f64,
-    pub op_x: Tridiag1D,
-    pub op_y: Tridiag1D,
-    pub integro_y: Vec<f64>,
-    pub has_jumps: bool,
+fn ou_mean(ou: ExtendedOuParams, t: f64) -> f64 {
+    ExtendedOuParams {
+        discretization: ExtendedOuDiscretization::Trapezoidal,
+        ..ou
+    }
+    .expectation(0., ou.u0, t)
 }
 
-impl ExtOuJump2dOp {
-    pub fn new(
-        x_loc: Vec<f64>,
-        y_loc: &[f64],
-        process: &ExtOuWithJumpsParams,
-        discount_rate: f64,
-        quad_order: usize,
-    ) -> Self {
-        let nx = x_loc.len();
-        let x_stencil = Stencil1D::from_locations(&x_loc);
-        let y_stencil = Stencil1D::from_locations(y_loc);
-        let ou_x = process.ou_params();
-        let op_x = Tridiag1D::from_ou(&x_loc, &x_stencil, &ou_x, 0.0, discount_rate);
-        let op_y = Tridiag1D::from_spike_decay(y_loc, &y_stencil, process.beta);
-        let integro_y =
-            build_spike_integro_matrix(y_loc, process.jump_intensity, process.eta, quad_order);
-        Self {
-            nx,
-            x_loc,
-            x_stencil,
-            ou_x,
-            discount_rate,
-            op_x,
-            op_y,
-            integro_y,
-            has_jumps: process.jump_intensity > 0.0,
+pub(super) fn check_spot_moment(
+    power: &ExtOuWithJumpsParams,
+    t: f64,
+) -> Result<(), CommodityError> {
+    if t > 0. && power.jump_intensity > 0. && power.eta <= 1. {
+        return Err(CommodityError::InvalidInput(
+            "unbounded power payoff requires exponential spike rate eta > 1".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Discount<'a> {
+    pub rate: f64,
+    pub curve: Option<&'a dyn YieldTermStructure<f64>>,
+}
+
+impl Discount<'_> {
+    pub fn flat(rate: f64) -> Self {
+        Self { rate, curve: None }
+    }
+    pub fn df(self, t: f64) -> Result<f64, CommodityError> {
+        let df = if t == 0. {
+            1.
+        } else {
+            self.curve
+                .map_or_else(|| (-self.rate * t).exp(), |c| c.discount_factor(t))
+        };
+        if df > 0. && df.is_finite() {
+            Ok(df)
+        } else {
+            Err(CommodityError::InvalidInput(
+                "power discount factor must be finite and positive".into(),
+            ))
         }
     }
 }
 
-impl FdmSpatialOp for ExtOuJump2dOp {
-    fn num_directions(&self) -> usize {
-        2
+// X(t) = m(t) + sigma Z(t), Y(t) = exp(-beta t) Y(0) + J(t).
+// The residual factors start at zero. The same mesh works as volatility
+// tends to zero, independent of how far the deterministic trajectory moves.
+pub(super) struct PowerGrid<'a> {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    g: Vec<f64>,
+    ou: ExtendedOuParams,
+    gas: Option<ExtendedOuParams>,
+    gas_loading: f64,
+    spike: f64,
+    decay: f64,
+    cash: Discount<'a>,
+}
+
+impl<'a> PowerGrid<'a> {
+    pub fn coupled(
+        model: &KlugeExtOuParams,
+        shape: [usize; 3],
+        t: f64,
+        discount: Discount<'a>,
+    ) -> (Self, PowerOp<'a>) {
+        Self::coupled_with_tail_clamp(model, shape, t, discount, false)
     }
 
-    fn set_time(&mut self, t1: f64, t2: f64) {
-        self.op_x = Tridiag1D::from_ou(
-            &self.x_loc,
-            &self.x_stencil,
-            &self.ou_x,
-            0.5 * (t1 + t2),
-            self.discount_rate,
+    pub fn coupled_with_tail_clamp(
+        model: &KlugeExtOuParams,
+        shape: [usize; 3],
+        t: f64,
+        discount: Discount<'a>,
+        clamp_jump_tail: bool,
+    ) -> (Self, PowerOp<'a>) {
+        Self::new(
+            model.power.ou_params(),
+            Some(&model.power),
+            Some((model.gas, model.rho)),
+            shape,
+            t,
+            16,
+            discount,
+            clamp_jump_tail,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ou: ExtendedOuParams,
+        spikes: Option<&ExtOuWithJumpsParams>,
+        coupled: Option<(ExtendedOuParams, f64)>,
+        [nx, ny, ng]: [usize; 3],
+        t: f64,
+        order: usize,
+        discount: Discount<'a>,
+        clamp_jump_tail: bool,
+    ) -> (Self, PowerOp<'a>) {
+        let jumps = spikes.filter(|p| p.jump_intensity > 0. && t > 0.);
+        let gas = coupled.map(|(g, _)| g);
+        let jump_probability = jumps.map_or(0., |p| -(-p.jump_intensity * t).exp_m1());
+        let gas_loading = coupled
+            .filter(|(v, _)| ou.sigma > 0. && v.sigma > 0. && t > 0.)
+            .map_or(0., |(_, rho)| gas_projection(rho, jump_probability, ny));
+        let g = coupled.map_or_else(
+            || vec![0.],
+            |(v, rho)| residual_axis(ng, ou.kappa, v, rho, gas_loading, t),
         );
+        let rank_one = gas_loading != 0. && g.len() == 1;
+        let mut x = ou_axis(if rank_one { nx.max(ng) } else { nx }, ou, t);
+        let mut y = jumps.map_or_else(|| vec![0.], |p| spike_axis(ny, p.beta, p.jump_intensity, t));
+        // Preserve the QuantLib discount splitting on the x direction
+        // for the active-jump PIDE. Otherwise discount each exercise directly.
+        if jumps.is_some() && x.len() == 1 {
+            x.push(1.);
+        }
+        let mut op = PowerOp {
+            directions: Vec::new(),
+            jump_matrix: Vec::new(),
+            explicit_rate: 0.,
+            remaining_steps: MAX_FD_STEPS,
+            mixed: None,
+            discount: None,
+        };
+        let axis = |z: &[f64], p: ExtendedOuParams, sigma: f64, r: f64| {
+            let unit = ExtendedOuParams::new(0., p.kappa, sigma, 0.);
+            let stencil = Stencil1D::from_locations(z);
+            let dir = if p.sigma > 0. {
+                Tridiag1D::from_ou(z, &stencil, &unit, 0., r)
+            } else {
+                let mut d = Tridiag1D::zero(z.len());
+                d.diag.fill(-r);
+                d
+            };
+            (dir, stencil)
+        };
+        let mut x_stencil = None;
+        if x.len() > 1 {
+            let r = if jumps.is_some() && discount.curve.is_none() {
+                discount.rate
+            } else {
+                0.
+            };
+            let (xt, stencil) = axis(&x, ou, 1., r);
+            if jumps.is_some() && discount.curve.is_some() {
+                op.discount = Some((discount, xt.diag.clone()));
+            }
+            op.directions.push((xt, 1));
+            x_stencil = Some(stencil);
+        }
+        if let Some(p) = jumps {
+            // The spot-weighted jump intensity is lambda * E[exp(J)].
+            // Retain log interpolation for fast reversion. As decay slows,
+            // fit the stencil and jump integral in (exp(fit * y) - 1)/fit,
+            // reaching spot-linear interpolation at zero decay.
+            let fit = if p.eta > 1. {
+                (1. - p.beta / p.jump_intensity * (1. - 1. / p.eta)).max(0.) / p.eta
+            } else {
+                0.
+            };
+            // Stencil denominators multiply two mesh spacings. A bounded
+            // put can stay in log coordinates when spot spacings overflow.
+            let fit = if clamp_jump_tail
+                && fit > 0.
+                && (fit * y[y.len() - 1]).exp_m1() / fit > f64::MAX.sqrt()
+            {
+                0.
+            } else {
+                fit
+            };
+            let coord: Vec<_> = y
+                .iter()
+                .map(|&v| {
+                    if fit == 0. {
+                        v
+                    } else {
+                        (fit * v).exp_m1() / fit
+                    }
+                })
+                .collect();
+            let mut yt =
+                Tridiag1D::from_spike_decay(&y, &Stencil1D::from_locations(&coord), p.beta);
+            for (i, &v) in y.iter().enumerate() {
+                let scale = (fit * v).exp();
+                yt.low[i] *= scale;
+                yt.diag[i] *= scale;
+                yt.up[i] *= scale;
+            }
+            op.directions.push((yt, x.len()));
+            op.jump_matrix =
+                build_spike_integro_matrix(&y, p.jump_intensity, fit, order, clamp_jump_tail);
+            op.explicit_rate = p.jump_intensity;
+            for z in &mut y {
+                *z /= p.eta;
+            }
+        }
+        if let Some((v, rho)) = coupled.filter(|_| g.len() > 1) {
+            let cross = rho - gas_loading;
+            let sigma = if gas_loading == 0. {
+                1.
+            } else {
+                cross.hypot(((1. - rho) * (1. + rho)).sqrt())
+            };
+            let (gt, g_stencil) = axis(&g, v, sigma, 0.);
+            op.directions.push((gt, x.len() * y.len()));
+            if rho != 0.
+                && ou.sigma > 0.
+                && let Some(x_stencil) = x_stencil
+            {
+                // dR has the extra drift a (alpha - kappa) X dt.
+                let speed = gas_loading * (ou.kappa - v.kappa);
+                let drift = (speed != 0.).then(|| {
+                    let rates: Vec<_> = x.iter().map(|z| speed * z).collect();
+                    let inverse: Vec<_> = g.windows(2).map(|w| 1. / (w[1] - w[0])).collect();
+                    op.explicit_rate += rates.iter().map(|v| v.abs()).fold(0., f64::max)
+                        * inverse.iter().copied().fold(0., f64::max);
+                    (rates, inverse)
+                });
+                op.mixed = Some(Mixed {
+                    nx: x.len(),
+                    ny: y.len(),
+                    ng: g.len(),
+                    x_stencil,
+                    g_stencil,
+                    corr_coeff: cross,
+                    drift,
+                });
+            }
+        }
+        let cash = if jumps.is_some() {
+            Discount::flat(0.)
+        } else {
+            discount
+        };
+        let (spike, decay) = spikes.map_or((0., 0.), |p| (p.y0, p.beta));
+        (
+            Self {
+                x,
+                y,
+                g,
+                ou,
+                gas,
+                gas_loading,
+                spike,
+                decay,
+                cash,
+            },
+            op,
+        )
     }
 
-    fn apply(&self, u: &[f64], out: &mut [f64]) {
-        apply_fiber_1d(&self.op_x, 1, u, out, false);
-        apply_fiber_1d_integro(
-            &self.op_y,
-            self.has_jumps.then_some(self.integro_y.as_slice()),
-            self.nx,
-            u,
-            out,
-            true,
-        );
+    pub fn len(&self) -> usize {
+        self.x.len() * self.y.len() * self.g.len()
     }
 
-    fn apply_direction(&self, dir: usize, u: &[f64], out: &mut [f64]) {
-        match dir {
-            0 => apply_fiber_1d(&self.op_x, 1, u, out, false),
-            1 => apply_fiber_1d(&self.op_y, self.nx, u, out, false),
-            _ => out.fill(0.0),
+    pub fn df(&self, t: f64) -> Result<f64, CommodityError> {
+        self.cash.df(t)
+    }
+
+    pub fn spots(
+        &self,
+        t: f64,
+        p_shape: f64,
+        g_shape: f64,
+        mut visit: impl FnMut(usize, f64, f64),
+    ) {
+        let m = p_shape + ou_mean(self.ou, t) + self.spike * (-self.decay * t).exp();
+        let mut prices = Vec::with_capacity(self.x.len() * self.y.len());
+        for &j in &self.y {
+            prices.extend(self.x.iter().map(|z| (m + self.ou.sigma * z + j).exp()));
+        }
+        let gas_mean = self.gas.map_or(0., |p| g_shape + ou_mean(p, t));
+        let mut gas_prices = vec![
+            0.;
+            if self.gas_loading == 0. {
+                1
+            } else {
+                self.x.len()
+            }
+        ];
+        for (ig, &g) in self.g.iter().enumerate() {
+            if let Some(p) = self.gas {
+                for (price, &x) in gas_prices.iter_mut().zip(&self.x) {
+                    *price = (gas_mean + p.sigma * (g + self.gas_loading * x)).exp();
+                }
+            }
+            for (i, (&power, &gas)) in prices.iter().zip(gas_prices.iter().cycle()).enumerate() {
+                visit(ig * prices.len() + i, power, gas);
+            }
         }
     }
 
-    fn solve_splitting(&self, dir: usize, rhs: &[f64], a: f64, out: &mut [f64]) {
-        match dir {
-            0 => solve_fiber_tridiag(&self.op_x, a, 1, rhs, out),
-            1 => solve_fiber_tridiag(&self.op_y, a, self.nx, rhs, out),
-            _ => out.copy_from_slice(rhs),
-        }
+    pub fn value(&self, values: &[f64]) -> Result<f64, CommodityError> {
+        // The residual spike starts exactly at the first y node.
+        let layers = values
+            .chunks_exact(self.x.len() * self.y.len())
+            .map(|layer| at_zero(&self.x, layer[..self.x.len()].to_vec()))
+            .collect::<Result<_, _>>()?;
+        at_zero(&self.g, layers)
     }
 }
 
-/// 1D PDE operator on `X` (replicated across discrete inventory slices) for `FdSimpleExtOUStorageEngine`.
-struct ExtOu1dOp {
-    x_loc: Vec<f64>,
+struct Mixed {
+    nx: usize,
+    ny: usize,
+    ng: usize,
     x_stencil: Stencil1D,
-    ou_x: ExtendedOuParams,
-    discount_rate: f64,
-    op_x: Tridiag1D,
+    g_stencil: Stencil1D,
+    corr_coeff: f64,
+    drift: Option<(Vec<f64>, Vec<f64>)>,
 }
 
-impl ExtOu1dOp {
-    fn new(x_loc: Vec<f64>, ou_x: ExtendedOuParams, discount_rate: f64) -> Self {
-        let x_stencil = Stencil1D::from_locations(&x_loc);
-        let op_x = Tridiag1D::from_ou(&x_loc, &x_stencil, &ou_x, 0.0, discount_rate);
-        Self {
-            x_loc,
-            x_stencil,
-            ou_x,
-            discount_rate,
-            op_x,
+impl Mixed {
+    fn add_mixed(&self, u: &[f64], out: &mut [f64]) {
+        let nx = self.nx;
+        let ny = self.ny;
+        let ng = self.ng;
+        let slab = nx * ny;
+        if let Some((rates, inverse)) = &self.drift {
+            // Upwind each edge of R. At the two truncation boundaries
+            // only inward drift contributes.
+            for (ig, &inv_h) in inverse.iter().enumerate() {
+                for iy in 0..ny {
+                    let row = ig * slab + iy * nx;
+                    for (ix, &speed) in rates.iter().enumerate() {
+                        let lo = row + ix;
+                        let hi = lo + slab;
+                        let target = if speed >= 0. { lo } else { hi };
+                        out[target] += speed * inv_h * (u[hi] - u[lo]);
+                    }
+                }
+            }
+        }
+        if self.corr_coeff == 0. {
+            return;
+        }
+
+        let mut du_dx = vec![0.0; nx * ng];
+
+        for iy in 0..ny {
+            // 1. First derivative along X for each ig
+            for ig in 0..ng {
+                let base = iy * nx + ig * slab;
+                let row_u = &u[base..base + nx];
+                let dst = &mut du_dx[ig * nx..(ig + 1) * nx];
+                dst[0] = self.x_stencil.dx_diag[0] * row_u[0] + self.x_stencil.dx_up[0] * row_u[1];
+                for ix in 1..nx - 1 {
+                    dst[ix] = self.x_stencil.dx_low[ix] * row_u[ix - 1]
+                        + self.x_stencil.dx_diag[ix] * row_u[ix]
+                        + self.x_stencil.dx_up[ix] * row_u[ix + 1];
+                }
+                dst[nx - 1] = self.x_stencil.dx_low[nx - 1] * row_u[nx - 2]
+                    + self.x_stencil.dx_diag[nx - 1] * row_u[nx - 1];
+            }
+            // 2. First derivative along G scaled by corr_coeff
+            let c = self.corr_coeff;
+            for ix in 0..nx {
+                out[iy * nx + ix] += c
+                    * (self.g_stencil.dx_diag[0] * du_dx[ix]
+                        + self.g_stencil.dx_up[0] * du_dx[nx + ix]);
+                for ig in 1..ng - 1 {
+                    let dg = self.g_stencil.dx_low[ig] * du_dx[(ig - 1) * nx + ix]
+                        + self.g_stencil.dx_diag[ig] * du_dx[ig * nx + ix]
+                        + self.g_stencil.dx_up[ig] * du_dx[(ig + 1) * nx + ix];
+                    out[ig * slab + iy * nx + ix] += c * dg;
+                }
+                let last = ng - 1;
+                let dg_last = self.g_stencil.dx_low[last] * du_dx[(last - 1) * nx + ix]
+                    + self.g_stencil.dx_diag[last] * du_dx[last * nx + ix];
+                out[last * slab + iy * nx + ix] += c * dg_last;
+            }
         }
     }
 }
 
-impl FdmSpatialOp for ExtOu1dOp {
-    fn num_directions(&self) -> usize {
-        2
-    }
+pub(super) struct PowerOp<'a> {
+    directions: Vec<(Tridiag1D, usize)>,
+    jump_matrix: Vec<f64>,
+    explicit_rate: f64,
+    remaining_steps: usize,
+    mixed: Option<Mixed>,
+    discount: Option<(Discount<'a>, Vec<f64>)>,
+}
 
-    fn set_time(&mut self, t1: f64, t2: f64) {
-        self.op_x = Tridiag1D::from_ou(
-            &self.x_loc,
-            &self.x_stencil,
-            &self.ou_x,
-            0.5 * (t1 + t2),
-            self.discount_rate,
-        );
+impl PowerOp<'_> {
+    fn set_time(&mut self, lo: f64, hi: f64) -> Result<(), CommodityError> {
+        if let Some((d, diagonal)) = &self.discount
+            && let Some(c) = d.curve
+        {
+            let r = if hi - lo > 1e-12 {
+                (d.df(lo)? / d.df(hi)?).ln() / (hi - lo)
+            } else {
+                c.instantaneous_forward(0.5 * (lo + hi))
+            };
+            finite(r)?;
+            for (v, &base) in self.directions[0].0.diag.iter_mut().zip(diagonal) {
+                *v = base - r;
+            }
+        }
+        Ok(())
     }
 
     fn apply(&self, u: &[f64], out: &mut [f64]) {
-        self.apply_direction(0, u, out);
+        for (dir, (op, stride)) in self.directions.iter().enumerate() {
+            let jump = dir == 1 && !self.jump_matrix.is_empty();
+            apply_fiber_1d_integro(
+                op,
+                jump.then_some(self.jump_matrix.as_slice()),
+                *stride,
+                u,
+                out,
+                dir > 0,
+            );
+        }
+        if let Some(m) = &self.mixed {
+            m.add_mixed(u, out);
+        }
     }
 
     fn apply_direction(&self, dir: usize, u: &[f64], out: &mut [f64]) {
-        if dir == 0 {
-            apply_fiber_1d(&self.op_x, 1, u, out, false);
-        } else {
-            out.fill(0.0);
-        }
+        let (op, stride) = &self.directions[dir];
+        apply_fiber_1d_integro(op, None, *stride, u, out, false);
     }
 
     fn solve_splitting(&self, dir: usize, rhs: &[f64], a: f64, out: &mut [f64]) {
-        if dir == 0 {
-            solve_fiber_tridiag(&self.op_x, a, 1, rhs, out);
-        } else {
-            out.copy_from_slice(rhs);
-        }
+        let (op, stride) = &self.directions[dir];
+        solve_fiber_tridiag(op, a, *stride, rhs, out);
     }
 }
 
@@ -851,6 +1168,16 @@ pub enum FdExerciseStyle {
     European { maturity: f64 },
     Bermudan { exercise_times: Vec<f64> },
     American { start_time: f64, maturity: f64 },
+}
+
+impl FdExerciseStyle {
+    pub(super) fn terminal_only(&self, maturity: f64) -> bool {
+        match self {
+            Self::European { .. } => true,
+            Self::Bermudan { exercise_times } => exercise_times[0] == maturity,
+            Self::American { start_time, .. } => *start_time == maturity,
+        }
+    }
 }
 
 /// Specification for [`price_fd_ext_ou_jump_vanilla`] (`QuantLib::FdExtOUJumpVanillaEngine`).
@@ -897,8 +1224,32 @@ fn vanilla_payoff(option_type: OptionType, strike: f64, spot: f64) -> f64 {
     }
 }
 
+// With deterministic OU diffusion, a terminal put exercises up to a
+// single spike threshold. Its payoff is bounded even when eta <= 1.
+fn spike_put(p: &ExtOuWithJumpsParams, t: f64, shape: f64, k: f64) -> Result<f64, CommodityError> {
+    let base = ExtOuWithJumpsParams {
+        jump_intensity: 0.,
+        ..*p
+    }
+    .forward_price(t, shape)?;
+    if k <= base {
+        return Ok(0.);
+    }
+    let cut = ql_math::scaled_math::log_ratio(k, base);
+    SpikeLaw::new(p, t).average(|y| Ok(-k * (y - cut).min(0.).exp_m1()), cut, 0.)
+}
+
 /// Prices a European, Bermudan, or American option under the 2D Kluge jump-OU model
 /// (`QuantLib::FdExtOUJumpVanillaEngine`).
+///
+/// With no incoming jumps, European exercise uses Black's formula with
+/// the exact OU terminal mean and variance. A zero-strike European call
+/// always uses the discounted forward. A European put with deterministic
+/// diffusion integrates the spike density. The jump PIDE uses the QuantLib
+/// log-price interpolation for fast reversion, moving to spot-linear
+/// interpolation as decay tends to zero. Check time and jump-grid
+/// convergence. The finite tail extrapolation can leave a material
+/// put-call parity residual, especially near the moment boundary.
 pub fn price_fd_ext_ou_jump_vanilla(
     process: &ExtOuWithJumpsParams,
     spec: &FdExtOuJumpVanillaSpec,
@@ -915,118 +1266,99 @@ pub fn price_fd_ext_ou_jump_vanilla(
             "FdExtOuJumpVanillaSpec requires finite strike >= 0, finite discount_rate, t_grid >= 1, x_grid >= 2, y_grid >= 2".into(),
         ));
     }
-    if let Some(sh) = &spec.shape
-        && (sh.iter().any(|(t, v)| !t.is_finite() || !v.is_finite())
-            || sh.windows(2).any(|w| w[1].0 < w[0].0))
-    {
-        return Err(CommodityError::InvalidInput(
-            "shape schedule must have sorted finite times and values".into(),
-        ));
-    }
-
-    let (maturity, bermudan_stops, american_start): (f64, Vec<f64>, Option<f64>) =
-        match &spec.exercise {
-            FdExerciseStyle::European { maturity } => {
-                if !maturity.is_finite() || *maturity < 0.0 {
-                    return Err(CommodityError::InvalidInput(
-                        "European maturity must be >= 0 and finite".into(),
-                    ));
-                }
-                (*maturity, Vec::new(), None)
-            }
-            FdExerciseStyle::Bermudan { exercise_times } => {
-                if exercise_times.is_empty()
-                    || exercise_times.iter().any(|t| !t.is_finite() || *t < 0.0)
-                    || exercise_times.windows(2).any(|w| w[1] < w[0])
-                {
-                    return Err(CommodityError::InvalidInput(
-                        "Bermudan exercise_times must be non-empty, finite, and sorted >= 0".into(),
-                    ));
-                }
-                let mat = *exercise_times.last().unwrap_or(&0.0);
-                (mat, exercise_times.clone(), None)
-            }
-            FdExerciseStyle::American {
-                start_time,
-                maturity,
-            } => {
-                if !start_time.is_finite()
-                    || !maturity.is_finite()
-                    || *start_time < 0.0
-                    || *maturity < *start_time
-                {
-                    return Err(CommodityError::InvalidInput(
-                        "American requires 0 <= start_time <= maturity".into(),
-                    ));
-                }
-                (*maturity, vec![*start_time], Some(*start_time))
-            }
-        };
+    validate_shape(spec.shape.as_deref(), "shape")?;
+    check_fd_grid(spec.t_grid, spec.x_grid, spec.y_grid, 1, 1, spec.scheme)?;
+    let maturity = extract_maturity(&spec.exercise)?;
+    let (bermudan_stops, american_start): (&[f64], _) = match &spec.exercise {
+        FdExerciseStyle::European { .. } => (&[], None),
+        FdExerciseStyle::Bermudan { exercise_times } => (exercise_times, None),
+        FdExerciseStyle::American { start_time, .. } => {
+            (std::slice::from_ref(start_time), Some(*start_time))
+        }
+    };
 
     if maturity == 0.0 {
         let f0 = eval_shape_schedule(spec.shape.as_deref(), 0.0);
         let s0 = (f0 + process.x0 + process.y0).exp();
-        return Ok(vanilla_payoff(spec.option_type, spec.strike, s0));
+        return s0
+            .is_finite()
+            .then(|| vanilla_payoff(spec.option_type, spec.strike, s0))
+            .ok_or_else(|| CommodityError::InvalidInput("non-finite exercise spot".into()));
     }
 
-    let ou_x = process.ou_params();
-    let x_loc = build_ou_1d_mesher(spec.x_grid, &ou_x, maturity);
-    let y_loc = build_exp_jump_1d_mesher(
-        spec.y_grid,
-        process.beta,
-        process.jump_intensity,
-        process.eta,
-        process.y0,
-        1e-3,
+    let shape = spec.shape.as_deref();
+    if spec.option_type == OptionType::Call {
+        check_spot_moment(process, maturity)?;
+    }
+    if spec.option_type == OptionType::Put && spec.strike == 0. {
+        return Ok(0.);
+    }
+    if spec.exercise.terminal_only(maturity) && (process.jump_intensity == 0. || spec.strike == 0.)
+    {
+        let f = process.forward_price(maturity, eval_shape_schedule(shape, maturity))?;
+        let df = (-spec.discount_rate * maturity).exp();
+        return finite(ql_vol::black76_price(
+            f,
+            spec.strike,
+            process.ou_params().std_deviation(maturity),
+            1.,
+            df,
+            spec.option_type.is_call(),
+        ));
+    }
+    if spec.exercise.terminal_only(maturity)
+        && spec.option_type == OptionType::Put
+        && process.sigma == 0.
+    {
+        let df = Discount::flat(spec.discount_rate).df(maturity)?;
+        return finite(
+            df * spike_put(
+                process,
+                maturity,
+                eval_shape_schedule(shape, maturity),
+                spec.strike,
+            )?,
+        );
+    }
+    let (mesh, mut op) = PowerGrid::new(
+        process.ou_params(),
+        Some(process),
+        None,
+        [spec.x_grid, spec.y_grid, 1],
+        maturity,
+        32,
+        Discount::flat(spec.discount_rate),
+        spec.option_type == OptionType::Put,
     );
-    let nx = x_loc.len();
-    let ny = y_loc.len();
-
-    let f_mat = eval_shape_schedule(spec.shape.as_deref(), maturity);
-    let mut values = vec![0.0; nx * ny];
-    for iy in 0..ny {
-        for ix in 0..nx {
-            let spot = (f_mat + x_loc[ix] + y_loc[iy]).exp();
-            values[ix + nx * iy] = vanilla_payoff(spec.option_type, spec.strike, spot);
-        }
-    }
-
-    let mut op = ExtOuJump2dOp::new(x_loc.clone(), &y_loc, process, spec.discount_rate, 32);
-    let mut slices = vec![values];
-    let shape_ref = spec.shape.as_deref();
-
+    let exercise = |t: f64, values: &mut [f64]| -> Result<(), CommodityError> {
+        let df = mesh.df(t)?;
+        mesh.spots(t, eval_shape_schedule(shape, t), 0., |i, spot, _| {
+            let payoff = vanilla_payoff(spec.option_type, spec.strike, spot);
+            let take = df * payoff;
+            if take > values[i] || !take.is_finite() {
+                values[i] = take;
+            }
+        });
+        Ok(())
+    };
+    let mut slices = vec![vec![0.; mesh.len()]];
+    exercise(maturity, &mut slices[0])?;
     rollback_slices(
         &mut op,
         &mut slices,
         maturity,
-        0.0,
+        0.,
         spec.t_grid,
-        &bermudan_stops,
+        bermudan_stops,
         spec.scheme,
-        |sl, t, is_stop| {
-            let apply_early = match american_start {
-                Some(t_start) => t >= t_start - 1e-12,
-                None => is_stop && !bermudan_stops.is_empty(),
-            };
-            if apply_early {
-                let ft = eval_shape_schedule(shape_ref, t);
-                let v = &mut sl[0];
-                for iy in 0..ny {
-                    for ix in 0..nx {
-                        let spot = (ft + x_loc[ix] + y_loc[iy]).exp();
-                        let ex_val = vanilla_payoff(spec.option_type, spec.strike, spot);
-                        if ex_val > v[ix + nx * iy] {
-                            v[ix + nx * iy] = ex_val;
-                        }
-                    }
-                }
+        |v, t, stop| {
+            if american_start.map_or(stop, |start| t >= start) {
+                exercise(t, &mut v[0])?;
             }
+            Ok(())
         },
-    );
-
-    Ok(interpolate_2d_cubic(
-        &x_loc, &y_loc, &slices[0], process.x0, process.y0,
-    ))
+    )?;
+    mesh.value(&slices[0])
 }
 
 /// Payoff convention at each swing exercise date.
@@ -1082,85 +1414,129 @@ pub fn price_fd_ext_ou_jump_swing(
             "invalid FdExtOuJumpSwingSpec: check exercise_times, 0 <= min_exercises <= max_exercises <= N, and grid sizes".into(),
         ));
     }
+    validate_shape(spec.shape.as_deref(), "shape")?;
+    check_fd_grid(
+        spec.t_grid,
+        spec.x_grid,
+        spec.y_grid,
+        1,
+        spec.max_exercises,
+        spec.scheme,
+    )?;
     if spec.max_exercises == 0 {
         return Ok(0.0);
     }
-    if let Some(sh) = &spec.shape
-        && (sh.iter().any(|(t, v)| !t.is_finite() || !v.is_finite())
-            || sh.windows(2).any(|w| w[1].0 < w[0].0))
+
+    let ex_times = &spec.exercise_times;
+    let maturity = ex_times[ex_times.len() - 1];
+    let unbounded = process.jump_intensity > 0. && process.eta <= 1. && maturity > 0.;
+    let forward = spec.payoff_style == SwingPayoffStyle::Forward;
+    let call = spec.option_type == OptionType::Call;
+    let first_today = ex_times[0] == 0.;
+    if call || (forward && spec.min_exercises > usize::from(first_today)) {
+        check_spot_moment(process, maturity)?;
+    }
+    // With an infinite first moment a required forward put cannot be
+    // left to a future date. At most one can be settled immediately.
+    let force_today = unbounded && forward && spec.min_exercises == 1;
+    let shape = spec.shape.as_deref();
+    let mandatory_strip = forward && spec.min_exercises == ex_times.len();
+    let independent = spec.max_exercises == ex_times.len() && (!forward || spec.min_exercises == 0);
+    if !call && spec.strike <= 0. && (!forward || spec.min_exercises == 0) {
+        return Ok(0.);
+    }
+    // A strip without a joint volume constraint is a sum of forwards
+    // or individual option prices. Either sign of the strike is allowed.
+    let pure_puts = independent && !call && process.sigma == 0. && process.jump_intensity > 0.;
+    if pure_puts
+        || mandatory_strip
+        || (independent && (process.jump_intensity == 0. || spec.strike <= 0.))
     {
-        return Err(CommodityError::InvalidInput(
-            "shape schedule must have sorted finite times and values".into(),
-        ));
+        let sign = if call { 1. } else { -1. };
+        let mut total = 0.;
+        for &t in ex_times {
+            let shift = eval_shape_schedule(shape, t);
+            if pure_puts {
+                total += Discount::flat(spec.discount_rate).df(t)?
+                    * spike_put(process, t, shift, spec.strike)?;
+                continue;
+            }
+            let f = process.forward_price(t, shift)?;
+            let df = (-spec.discount_rate * t).exp();
+            total += if mandatory_strip || spec.strike <= 0. {
+                df * sign * (f - spec.strike)
+            } else {
+                ql_vol::black76_price(
+                    f,
+                    spec.strike,
+                    process.ou_params().std_deviation(t),
+                    1.,
+                    df,
+                    call,
+                )
+            };
+        }
+        return finite(total);
     }
 
-    let maturity = *spec.exercise_times.last().unwrap_or(&0.0);
-    let ou_x = process.ou_params();
-    let x_loc = build_ou_1d_mesher(spec.x_grid, &ou_x, maturity);
-    let y_loc = build_exp_jump_1d_mesher(
-        spec.y_grid,
-        process.beta,
-        process.jump_intensity,
-        process.eta,
-        process.y0,
-        1e-3,
+    let (mesh, mut op) = PowerGrid::new(
+        process.ou_params(),
+        Some(process),
+        None,
+        [spec.x_grid, spec.y_grid, 1],
+        maturity,
+        32,
+        Discount::flat(spec.discount_rate),
+        // One optional right is a Bermudan vanilla. Keep QuantLib's
+        // multi-right extrapolation and mandatory forward penalties.
+        !call && spec.max_exercises == 1 && (!forward || spec.min_exercises == 0),
     );
-    let nx = x_loc.len();
-    let ny = y_loc.len();
-    let n_pts = nx * ny;
     let max_ex = spec.max_exercises;
-
-    // Slice k in 0..max_ex represents continuation value with `k` rights already used;
-    // k == max_ex has identically zero continuation value, so evolving 0..max_ex suffices!
-    let mut slices = vec![vec![0.0; n_pts]; max_ex];
-    let mut op = ExtOuJump2dOp::new(x_loc.clone(), &y_loc, process, spec.discount_rate, 32);
-    let ex_times = &spec.exercise_times;
-    let shape_ref = spec.shape.as_deref();
-
+    let mut slices = vec![vec![0.; mesh.len()]; max_ex];
     rollback_slices(
         &mut op,
         &mut slices,
         maturity,
-        0.0,
+        0.,
         spec.t_grid,
         ex_times,
         spec.scheme,
-        |sl, t, is_stop| {
-            let Some(pos) = match_exercise_time(ex_times, t, is_stop) else {
-                return;
+        |sl, t, stop| {
+            let Some(i) = match_exercise_time(ex_times, t, stop) else {
+                return Ok(());
             };
-            // Number of remaining exercise opportunities including `t` (QuantLib `d`).
-            let d = ex_times.len() - pos;
-            let ft = eval_shape_schedule(shape_ref, t);
 
-            for (iy, &yv) in y_loc.iter().enumerate() {
-                for (ix, &xv) in x_loc.iter().enumerate() {
-                    let idx = ix + nx * iy;
-                    let spot = (ft + xv + yv).exp();
-                    let cashflow = match (spec.payoff_style, spec.option_type) {
-                        (SwingPayoffStyle::Forward, OptionType::Call) => spot - spec.strike,
-                        (SwingPayoffStyle::Forward, OptionType::Put) => spec.strike - spot,
-                        (SwingPayoffStyle::VanillaOption, opt) => {
-                            vanilla_payoff(opt, spec.strike, spot)
-                        }
+            let df = mesh.df(t)?;
+            mesh.spots(t, eval_shape_schedule(shape, t), 0., |idx, spot, _| {
+                let intrinsic = if call {
+                    spot - spec.strike
+                } else {
+                    spec.strike - spot
+                };
+                let cash = df
+                    * if forward {
+                        intrinsic
+                    } else {
+                        intrinsic.max(0.)
                     };
-                    // Update k = 0..max_ex in ascending order so sl[k] reads pre-update sl[k + 1]!
-                    for k in 0..max_ex {
-                        let cur = sl[k][idx];
-                        let plus_one = if k + 1 < max_ex { sl[k + 1][idx] } else { 0.0 };
-                        let ex_total = plus_one + cashflow;
-                        if cur < ex_total || k + d <= spec.min_exercises {
-                            sl[k][idx] = ex_total;
-                        }
+                // Ascending usage reads the unmodified next-right slice.
+                for k in 0..max_ex {
+                    let future = if k + 1 < max_ex { sl[k + 1][idx] } else { 0. };
+                    let take = future + cash;
+                    let mandatory = if force_today {
+                        i == 0 && k == 0
+                    } else {
+                        k + ex_times.len() - i <= spec.min_exercises
+                    };
+                    if mandatory || take > sl[k][idx] || take.is_nan() {
+                        sl[k][idx] = take;
                     }
                 }
-            }
+            });
+            Ok(())
         },
-    );
-
-    Ok(interpolate_2d_cubic(
-        &x_loc, &y_loc, &slices[0], process.x0, process.y0,
-    ))
+    )?;
+    mesh.value(&slices[0])
 }
 
 /// Piecewise-linear inventory ratchet constraint point `(inventory, max_injection, max_withdrawal)`.
@@ -1194,7 +1570,8 @@ pub struct FdExtOuStorageSpec {
     pub shape: Option<Vec<(f64, f64)>>,
     pub t_grid: usize,
     pub x_grid: usize,
-    /// Inventory grid size (`None` uses QuantLib's exact elevator mesher when injection == withdrawal rate).
+    /// Initial node count. The automatic mesh adds reachable inventory kinks
+    /// (up to 256), ratchet knots and the exact opening load.
     pub inventory_grid: Option<usize>,
     pub scheme: FdSchemeConfig,
 }
@@ -1286,7 +1663,7 @@ impl FdExtOuStorageSpec {
         if let Some(ratchets) = &self.ratchets
             && (ratchets.len() < 2
                 || ratchets.iter().any(|r| {
-                    !r.inventory.is_finite()
+                    !(0. ..=self.capacity).contains(&r.inventory)
                         || !r.max_injection.is_finite()
                         || !r.max_withdrawal.is_finite()
                         || r.max_injection < 0.0
@@ -1300,15 +1677,7 @@ impl FdExtOuStorageSpec {
                 "ratchets must have >= 2 strictly increasing inventory points with non-negative rates".into(),
             ));
         }
-        if let Some(sh) = &self.shape
-            && (sh.iter().any(|(t, v)| !t.is_finite() || !v.is_finite())
-                || sh.windows(2).any(|w| w[1].0 < w[0].0))
-        {
-            return Err(CommodityError::InvalidInput(
-                "shape schedule must have sorted finite times and values".into(),
-            ));
-        }
-        Ok(())
+        validate_shape(self.shape.as_deref(), "shape")
     }
 
     #[inline]
@@ -1336,273 +1705,237 @@ impl FdExtOuStorageSpec {
         )
     }
 
-    fn build_inventory_grid(&self) -> Vec<f64> {
-        if let Some(nv) = self.inventory_grid {
-            let step = self.capacity / ((nv - 1) as f64);
-            return (0..nv).map(|i| (i as f64) * step).collect();
+    fn build_inventory_grid(&self) -> Result<Vec<f64>, CommodityError> {
+        // Keep the opening load and the physical breakpoints as exact nodes.
+        // Match the work limit of the two-factor inventory solver.
+        const LIMIT: usize = 4096;
+        let err = || {
+            CommodityError::InvalidInput(
+                "storage inventory grid exceeds 4096 slices or is unrepresentable".into(),
+            )
+        };
+        let points = self.inventory_grid.unwrap_or(2);
+        if points > LIMIT {
+            return Err(err());
         }
-        let rate = self
-            .max_injection_rate
-            .min(self.max_withdrawal_rate)
-            .max(self.capacity / 50.0);
-        if rate <= 0.0 {
-            return vec![0.0, self.capacity];
-        }
-        // QuantLib elevator mesher: {level, capacity - level} deduplicated within machine tolerance.
-        let mut vals = vec![0.0, self.capacity];
-        let mut level = 0.0;
-        let max_iters = ((self.capacity / rate).ceil() as usize).min(2000) + 1;
-        for _ in 0..max_iters {
-            if level > self.capacity {
-                break;
+        let mut anchors = Vec::new();
+        if let Some(ratchets) = &self.ratchets {
+            if ratchets.len() > LIMIT {
+                return Err(err());
             }
-            vals.push(level);
-            vals.push((self.capacity - level).max(0.0));
-            level += rate;
-        }
-        vals.sort_by(f64::total_cmp);
-        let tol = 100.0 * f64::EPSILON * self.capacity.max(1.0);
-        vals.dedup_by(|a, b| (*a - *b).abs() <= tol);
-        if vals.len() < 2 {
-            vec![0.0, self.capacity]
+            anchors.extend(ratchets.iter().map(|r| r.inventory));
         } else {
-            vals
+            let rates = std::iter::repeat_n(
+                (self.max_injection_rate, self.max_withdrawal_rate),
+                self.exercise_times.len(),
+            );
+            include_rate_knots(
+                &mut anchors,
+                self.capacity,
+                rates,
+                LIMIT.saturating_sub(points + 1).min(256),
+            );
         }
+        // Keep a useful uniform background for ratchets or incommensurate
+        // limits without changing the exact symmetric elevator grid.
+        let points = if self.inventory_grid.is_none()
+            && (self.ratchets.is_some() || self.max_injection_rate != self.max_withdrawal_rate)
+        {
+            51
+        } else {
+            points
+        };
+        anchors.push(self.initial_load);
+        inventory_grid(self.capacity, points, &anchors, LIMIT).ok_or_else(err)
     }
 }
 
-#[inline]
-fn interp_1d_linear(xs: &[f64], ys: &[f64], target: f64) -> f64 {
-    let n = xs.len();
-    if target <= xs[0] {
-        return ys[0];
-    }
-    if target >= xs[n - 1] {
-        return ys[n - 1];
-    }
-    let idx = xs
-        .partition_point(|&v| v <= target)
-        .saturating_sub(1)
-        .min(n - 2);
-    let w = (target - xs[idx]) / (xs[idx + 1] - xs[idx]);
-    ys[idx] + w * (ys[idx + 1] - ys[idx])
-}
-
-#[inline]
-fn storage_cashflow(spec: &FdExtOuStorageSpec, spot: f64, delta_inv: f64) -> f64 {
-    if delta_inv >= 0.0 {
-        // Inject `delta_inv` into cavern: purchase `delta_inv * (1 + injection_loss)` + variable cost.
-        -delta_inv * (spot * (1.0 + spec.injection_loss) + spec.injection_cost)
-    } else {
-        let wd = -delta_inv;
-        wd * (spot * (1.0 - spec.withdrawal_loss) - spec.withdrawal_cost)
-    }
-}
-
-fn optimize_storage_fiber(
-    spec: &FdExtOuStorageSpec,
-    inv_grid: &[f64],
-    spot: f64,
-    cont_values: &[f64],
-    out_values: &mut [f64],
-) {
-    let nv = inv_grid.len();
-    let v_min = inv_grid[0];
-    let v_max = inv_grid[nv - 1];
-
-    for iv in 0..nv {
-        let v = inv_grid[iv];
-        let (r_inj, r_wd) = spec.rates_at_inventory(v);
-        let max_wd = (v - v_min).min(r_wd).max(0.0);
-        let max_inj = (v_max - v).min(r_inj).max(0.0);
-
-        let mut best = cont_values[iv];
-        if max_inj > 0.0 {
-            let buy_val = interp_1d_linear(inv_grid, cont_values, v + max_inj)
-                + storage_cashflow(spec, spot, max_inj);
-            best = best.max(buy_val);
-        }
-        if max_wd > 0.0 {
-            let sell_val = interp_1d_linear(inv_grid, cont_values, v - max_wd)
-                + storage_cashflow(spec, spot, -max_wd);
-            best = best.max(sell_val);
-        }
-
-        // Check all intermediate inventory grid nodes inside (v - max_wd, v + max_inj)
-        let lo = v - max_wd;
-        let hi = v + max_inj;
-        let start_k = inv_grid.partition_point(|&vk| vk <= lo);
-        for k in start_k..nv {
-            let vk = inv_grid[k];
-            if vk >= hi {
-                break;
-            }
-            if k != iv {
-                let candidate = cont_values[k] + storage_cashflow(spec, spot, vk - v);
-                best = best.max(candidate);
-            }
-        }
-        out_values[iv] = best;
-    }
-}
-
-/// Prices a gas/commodity storage facility under an extended Ornstein–Uhlenbeck process
-/// (`QuantLib::FdSimpleExtOUStorageEngine`) with optional cavern-pressure ratchet constraints.
+/// Prices an extended-OU storage facility with optional cavern-pressure ratchets.
 pub fn price_fd_ext_ou_storage(
     process: &ExtendedOuParams,
     spec: &FdExtOuStorageSpec,
 ) -> Result<f64, CommodityError> {
     process.validate()?;
-    spec.validate()?;
-
-    let maturity = *spec.exercise_times.last().unwrap_or(&0.0);
-    let x_loc = build_ou_1d_mesher(spec.x_grid, process, maturity);
-    let inv_grid = spec.build_inventory_grid();
-    let nx = x_loc.len();
-    let nv = inv_grid.len();
-
-    let f_mat = eval_shape_schedule(spec.shape.as_deref(), maturity);
-    let mut values = vec![0.0; nx * nv];
-    if spec.liquidate_terminal_inventory {
-        let liq_factor = 1.0 - spec.withdrawal_loss;
-        for iv in 0..nv {
-            for ix in 0..nx {
-                let spot = (f_mat + x_loc[ix]).exp();
-                values[ix + nx * iv] = spot * inv_grid[iv] * liq_factor;
-            }
-        }
-    }
-
-    let mut op = ExtOu1dOp::new(x_loc.clone(), *process, spec.discount_rate);
-    let mut slices = vec![values];
-    let ex_times = &spec.exercise_times;
-    let shape_ref = spec.shape.as_deref();
-
-    rollback_slices(
-        &mut op,
-        &mut slices,
-        maturity,
-        0.0,
-        spec.t_grid,
-        ex_times,
-        spec.scheme,
-        |sl, t, is_stop| {
-            if match_exercise_time(ex_times, t, is_stop).is_none() {
-                return;
-            }
-            let ft = eval_shape_schedule(shape_ref, t);
-            let grid_vals = &mut sl[0];
-            let mut cont_fiber = vec![0.0; nv];
-            let mut next_fiber = vec![0.0; nv];
-            for ix in 0..nx {
-                let spot = (ft + x_loc[ix]).exp();
-                for iv in 0..nv {
-                    cont_fiber[iv] = grid_vals[ix + nx * iv];
-                }
-                optimize_storage_fiber(spec, &inv_grid, spot, &cont_fiber, &mut next_fiber);
-                for iv in 0..nv {
-                    grid_vals[ix + nx * iv] = next_fiber[iv];
-                }
-            }
-        },
-    );
-
-    Ok(interpolate_2d_cubic(
-        &x_loc,
-        &inv_grid,
-        &slices[0],
-        process.u0,
-        spec.initial_load,
-    ))
+    price_storage(*process, None, spec, 1)
 }
 
-/// Prices a storage facility under the full 2-factor Kluge jump-OU spot process
-/// (`ln S_t = f(t) + X_t + Y_t`) on a 3D `(X, Y, Inventory)` lattice with ratchet constraints.
+/// Storage under a Kluge jump-OU process. A reachable future sale or
+/// positive terminal liquidation requires the first spot moment.
 pub fn price_fd_ext_ou_jump_storage(
     process: &ExtOuWithJumpsParams,
     spec: &FdExtOuStorageSpec,
     y_grid: usize,
 ) -> Result<f64, CommodityError> {
     process.validate()?;
-    spec.validate()?;
     if y_grid < 2 {
         return Err(CommodityError::InvalidInput(
             "price_fd_ext_ou_jump_storage requires y_grid >= 2".into(),
         ));
     }
+    price_storage(process.ou_params(), Some(process), spec, y_grid)
+}
 
-    let maturity = *spec.exercise_times.last().unwrap_or(&0.0);
-    let ou_x = process.ou_params();
-    let x_loc = build_ou_1d_mesher(spec.x_grid, &ou_x, maturity);
-    let y_loc = build_exp_jump_1d_mesher(
-        y_grid,
-        process.beta,
-        process.jump_intensity,
-        process.eta,
-        process.y0,
-        1e-3,
+fn price_storage(
+    ou: ExtendedOuParams,
+    power: Option<&ExtOuWithJumpsParams>,
+    spec: &FdExtOuStorageSpec,
+    ny: usize,
+) -> Result<f64, CommodityError> {
+    spec.validate()?;
+    let inventory = spec.build_inventory_grid()?;
+    check_fd_grid(
+        spec.t_grid,
+        spec.x_grid,
+        ny,
+        1,
+        inventory.len(),
+        spec.scheme,
+    )?;
+    let maturity = spec.exercise_times[spec.exercise_times.len() - 1];
+    let shape = spec.shape.as_deref();
+    let idle = spec.ratchets.as_ref().map_or(
+        spec.max_injection_rate == 0. && spec.max_withdrawal_rate == 0.,
+        |r| {
+            r.iter()
+                .all(|q| q.max_injection == 0. && q.max_withdrawal == 0.)
+        },
     );
-    let inv_grid = spec.build_inventory_grid();
-    let nx = x_loc.len();
-    let ny = y_loc.len();
-    let nv = inv_grid.len();
-    let n_pts = nx * ny;
-
-    let f_mat = eval_shape_schedule(spec.shape.as_deref(), maturity);
-    let mut slices = vec![vec![0.0; n_pts]; nv];
-    if spec.liquidate_terminal_inventory {
-        let liq_factor = 1.0 - spec.withdrawal_loss;
-        for iv in 0..nv {
-            for iy in 0..ny {
-                for ix in 0..nx {
-                    let spot = (f_mat + x_loc[ix] + y_loc[iy]).exp();
-                    slices[iv][ix + nx * iy] = spot * inv_grid[iv] * liq_factor;
-                }
-            }
-        }
+    let single = spec.exercise_times.len() == 1;
+    let liquidation = spec.liquidate_terminal_inventory;
+    if idle && !liquidation {
+        return Ok(0.);
     }
-
-    let mut op = ExtOuJump2dOp::new(x_loc.clone(), &y_loc, process, spec.discount_rate, 16);
-    let ex_times = &spec.exercise_times;
-    let shape_ref = spec.shape.as_deref();
-
+    // One withdrawal opportunity with no terminal credit is a call
+    // on the recoverable spot. A terminal credit dominates paid withdrawal.
+    let no_jumps = power.is_none_or(|p| p.jump_intensity == 0.);
+    if idle || (single && (liquidation || no_jumps || spec.withdrawal_cost == 0.)) {
+        let (units, cost) = if liquidation {
+            (spec.initial_load, 0.)
+        } else {
+            (
+                spec.initial_load
+                    .min(spec.rates_at_inventory(spec.initial_load).1),
+                spec.withdrawal_cost,
+            )
+        };
+        if units == 0. {
+            return Ok(0.);
+        }
+        let f = eval_shape_schedule(shape, maturity);
+        let forward = match power {
+            Some(p) => p.forward_price(maturity, f)?,
+            None => ou.forward_price(maturity, f)?,
+        } * (1. - spec.withdrawal_loss);
+        let df = (-spec.discount_rate * maturity).exp();
+        return finite(
+            units * ql_vol::black76_price(forward, cost, ou.std_deviation(maturity), 1., df, true),
+        );
+    }
+    if let Some(p) = power
+        && p.jump_intensity > 0.
+        && p.eta <= 1.
+    {
+        return spec.no_future_sale(p);
+    }
+    let (mesh, mut op) = PowerGrid::new(
+        ou,
+        power,
+        None,
+        [spec.x_grid, ny, 1],
+        maturity,
+        16,
+        Discount::flat(spec.discount_rate),
+        false,
+    );
+    let mut slices = vec![vec![0.; mesh.len()]; inventory.len()];
+    let bounds: Vec<_> = inventory
+        .iter()
+        .map(|&v| {
+            let (buy, sell) = spec.rates_at_inventory(v);
+            ((v - sell).max(0.), (v + buy).min(spec.capacity))
+        })
+        .collect();
+    let mut continuation = vec![0.; inventory.len()];
     rollback_slices(
         &mut op,
         &mut slices,
         maturity,
-        0.0,
+        0.,
         spec.t_grid,
-        ex_times,
+        &spec.exercise_times,
         spec.scheme,
-        |sl, t, is_stop| {
-            if match_exercise_time(ex_times, t, is_stop).is_none() {
-                return;
+        |sl, t, stop| {
+            if !stop {
+                return Ok(());
             }
-            let ft = eval_shape_schedule(shape_ref, t);
-            let mut cont_fiber = vec![0.0; nv];
-            let mut next_fiber = vec![0.0; nv];
-            for (iy, &yv) in y_loc.iter().enumerate() {
-                for (ix, &xv) in x_loc.iter().enumerate() {
-                    let idx = ix + nx * iy;
-                    let spot = (ft + xv + yv).exp();
-                    for iv in 0..nv {
-                        cont_fiber[iv] = sl[iv][idx];
-                    }
-                    optimize_storage_fiber(spec, &inv_grid, spot, &cont_fiber, &mut next_fiber);
-                    for iv in 0..nv {
-                        sl[iv][idx] = next_fiber[iv];
-                    }
-                }
-            }
-        },
-    );
 
-    let mut inv_vals = Vec::with_capacity(nv);
-    for slice in &slices {
-        inv_vals.push(interpolate_2d_cubic(
-            &x_loc, &y_loc, slice, process.x0, process.y0,
-        ));
+            let df = mesh.df(t)?;
+            mesh.spots(t, eval_shape_schedule(shape, t), 0., |k, spot, _| {
+                let buy = df * (spot * (1. + spec.injection_loss) + spec.injection_cost);
+                let sell = df * (spot * (1. - spec.withdrawal_loss) - spec.withdrawal_cost);
+                for (l, dest) in continuation.iter_mut().enumerate() {
+                    *dest = if t == maturity && spec.liquidate_terminal_inventory {
+                        df * spot * inventory[l] * (1. - spec.withdrawal_loss)
+                    } else {
+                        sl[l][k]
+                    };
+                }
+                for (l, &v) in inventory.iter().enumerate() {
+                    sl[l][k] =
+                        storage_value(&continuation, &inventory, v, bounds[l], (buy, sell), 0.);
+                }
+            });
+            Ok(())
+        },
+    )?;
+    let opening = inventory.partition_point(|&v| v < spec.initial_load);
+    mesh.value(&slices[opening])
+}
+
+impl FdExtOuStorageSpec {
+    // At a positive date, any attainable positive withdrawal has an
+    // infinite expected price. Piecewise affine ratchets attain extrema
+    // at endpoints or knots of the reachable interval.
+    fn no_future_sale(&self, p: &ExtOuWithJumpsParams) -> Result<f64, CommodityError> {
+        let mut lo = self.initial_load;
+        let mut hi = lo;
+        let mut cash = 0.;
+        for &t in &self.exercise_times {
+            if self.liquidate_terminal_inventory && Some(&t) == self.exercise_times.last() {
+                if hi > 0. {
+                    check_spot_moment(p, t)?;
+                }
+                return if t > 0. {
+                    Ok(cash)
+                } else {
+                    finite(
+                        hi * (1. - self.withdrawal_loss)
+                            * p.forward_price(t, eval_shape_schedule(self.shape.as_deref(), t))?,
+                    )
+                };
+            }
+            let mut next_lo = lo;
+            let mut next_hi = hi;
+            let knots = self
+                .ratchets
+                .iter()
+                .flatten()
+                .map(|r| r.inventory)
+                .filter(|&x| x > lo && x < hi);
+            for e in [lo, hi].into_iter().chain(knots) {
+                let (buy, sell) = self.rates_at_inventory(e);
+                if sell > 0. && hi > 0. {
+                    check_spot_moment(p, t)?;
+                    let spot =
+                        p.forward_price(0., eval_shape_schedule(self.shape.as_deref(), 0.))?;
+                    cash = e.min(sell)
+                        * (spot * (1. - self.withdrawal_loss) - self.withdrawal_cost).max(0.);
+                }
+                next_lo = next_lo.min((e - sell).max(0.));
+                next_hi = next_hi.max((e + buy).min(self.capacity));
+            }
+            (lo, hi) = (next_lo, next_hi);
+        }
+        finite(cash)
     }
-    let spline_inv = NaturalCubicSpline::new(inv_grid, inv_vals);
-    Ok(spline_inv.eval(spec.initial_load))
 }

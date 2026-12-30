@@ -1,3 +1,4 @@
+use super::calibration::{norm, residual_radius};
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -36,25 +37,18 @@ pub struct ProfileSolution {
     pub optimality_gap: f64,
 }
 
-fn norm(x: &[f64]) -> f64 {
-    x.iter().fold(0., |a, &v| f64::hypot(a, v))
-}
 fn dot(x: &[f64], y: &[f64]) -> f64 {
     x.iter().zip(y).fold(0., |v, (&a, &b)| a.mul_add(b, v))
 }
 fn distance(x: &[f64], y: &[f64]) -> f64 {
     x.iter().zip(y).fold(0., |r, (&a, &b)| f64::hypot(r, a - b))
 }
-// Difference of squares without underflowing a representable square root.
-fn residual_radius(r: f64, q: f64) -> f64 {
-    (r - q).max(0.).sqrt() * (r + q).sqrt()
-}
 
 fn nonnegative(v: f64) -> bool {
     v >= 0. && v.is_finite()
 }
 
-pub(super) fn orthant_extrema(c: &[f64]) -> (f64, f64) {
+fn orthant_extrema(c: &[f64]) -> (f64, f64) {
     let high = |s: f64| {
         let p = c.iter().fold(0., |z, &a| f64::hypot(z, (s * a).max(0.)));
         if p > 0. {
@@ -92,22 +86,30 @@ fn axis(c: &[f64], u: &[f64], s: f64) -> Vec<f64> {
             return x;
         }
     }
+    if !r.is_normal() {
+        let scale = x.iter().copied().fold(0., f64::max);
+        for p in &mut x {
+            *p /= scale;
+        }
+        r = norm(&x);
+    }
     for p in &mut x {
         *p /= r;
     }
     x
 }
 
-fn extreme_points(c: &[f64], u: &[f64], r: f64, free: bool) -> (Vec<f64>, Vec<f64>) {
-    let mut a = axis(c, u, 1.);
+fn extreme_points(c: &[f64], u: &[f64], r: f64, free: bool) -> (Vec<f64>, Vec<f64>, f64) {
+    let mut a: Vec<_> = c.iter().map(|&v| v.max(0.)).collect();
     let mut b = axis(c, u, -1.);
-    let ra = if free {
-        r.min(c.iter().fold(0., |q, &v| f64::hypot(q, v.max(0.))))
-    } else {
-        r
-    };
-    for x in &mut a {
-        *x *= ra;
+    // Inside the ball the orthant projection is already the closest
+    // point. Normalizing and rescaling can lose a zero cylinder radius.
+    let ra = norm(&a);
+    if ra > r || (!free && ra < r) {
+        a = axis(c, u, 1.);
+        for x in &mut a {
+            *x *= r;
+        }
     }
     for x in &mut b {
         *x *= r;
@@ -115,7 +117,46 @@ fn extreme_points(c: &[f64], u: &[f64], r: f64, free: bool) -> (Vec<f64>, Vec<f6
     if free && distance(&b, c) < norm(c) {
         b.fill(0.);
     }
-    (a, b)
+    let z = if free { residual_radius(r, ra) } else { 0. };
+    (a, b, z)
+}
+
+// Pair each extreme dot product c·v with its actual perpendicular norm.
+// Avoid subtracting squares when the local caplet is nearly deterministic.
+pub(super) fn extreme_rays(c: &[f64]) -> [(f64, f64); 2] {
+    let (lo, hi) = orthant_extrema(c);
+    // With both signs present the extrema are the norms of the two
+    // disjoint coordinate sets. Otherwise one ray lies on a single axis.
+    if lo <= 0. && hi >= 0. {
+        return [(lo, hi), (hi, -lo)];
+    }
+    let axis = if lo > 0. { lo } else { hi };
+    let i = c.iter().position(|&x| x == axis).unwrap();
+    let side = c[..i]
+        .iter()
+        .chain(&c[i + 1..])
+        .copied()
+        .fold(0., f64::hypot);
+    if lo > 0. {
+        [(lo, side), (hi, 0.)]
+    } else {
+        [(lo, 0.), (hi, side)]
+    }
+}
+
+// Work in the projection plane. Normalizing the optimal direction and
+// then measuring its length can reverse the bounds for a very small offset.
+fn cylinder_range(c: &[f64], r: f64, free: bool) -> (f64, f64) {
+    if r == 0. {
+        let d = norm(c);
+        return (d, d);
+    }
+    let [(min, side_min), (max, side_max)] = extreme_rays(c);
+    let q = if free { max.clamp(0., r) } else { r };
+    let lo = (q - max).hypot(side_max);
+    let rim = (r - min).hypot(side_min);
+    let hi = if free { rim.max(norm(c)) } else { rim };
+    (lo.min(hi), hi.max(lo))
 }
 
 /// Smallest and largest attainable cylinder radii at fixed sphere radius.
@@ -134,14 +175,7 @@ pub fn profile_cylinder_range(
             Err(ProfileGeometryError::Infeasible)
         };
     }
-    let sc = center.iter().fold(sphere_radius, |v, x| v.max(x.abs()));
-    if sc == 0. {
-        return Ok((0., 0.));
-    }
-    let c: Vec<_> = center.iter().map(|x| x / sc).collect();
-    let (a, b) = extreme_points(&c, &vec![0.; c.len()], sphere_radius / sc, final_allowed);
-    let lo = distance(&a, &c) * sc;
-    let hi = distance(&b, &c) * sc;
+    let (lo, hi) = cylinder_range(center, sphere_radius, final_allowed);
     if lo.is_finite() && hi.is_finite() {
         Ok((lo, hi))
     } else {
@@ -181,21 +215,22 @@ impl Search {
         self.eps * (32. * self.s).min(1.)
     }
 
-    fn consider(&mut self, x: Vec<f64>, z: f64) {
+    fn consider(&mut self, x: &[f64], z: f64) {
         if !nonnegative(z) || (!self.free && z != 0.) || x.iter().any(|&v| !nonnegative(v)) {
             return;
         }
-        if (norm(&x).hypot(z) - self.r).abs() > self.eps * self.r
-            || (distance(&x, &self.c) - self.s).abs() > self.cylinder_roundoff()
+        if (norm(x).hypot(z) - self.r).abs() > self.eps * self.r
+            || (distance(x, &self.c) - self.s).abs() > self.cylinder_roundoff()
         {
             return;
         }
-        let score = self.w * dot(&x, &self.h)
-            + (self.wz - self.w) * self.geom_to_prior * dot(&x, &self.c)
+        let score = self.w * dot(x, &self.h)
+            + (self.wz - self.w) * self.geom_to_prior * dot(x, &self.c)
             + self.wz * self.v * z;
         if score > self.best {
             self.best = score;
-            self.x = x;
+            self.x.clear();
+            self.x.extend_from_slice(x);
             self.z = z;
         }
     }
@@ -206,22 +241,36 @@ impl Search {
             0.
         }
     }
-    fn seed(&mut self) -> Result<bool> {
-        let (a, b) = extreme_points(&self.c, &self.h, self.r, self.free);
-        let (low, high) = (distance(&a, &self.c), distance(&b, &self.c));
+    fn seed(&mut self, p: ProfileGeometry<'_>, scale: f64) -> Result<bool> {
+        // Locate tangencies in the caller's coordinates, as in
+        // profile_cylinder_range. Separately scaling S can move an endpoint.
+        let (low, high) = cylinder_range(p.center, p.sphere_radius, self.free);
         // Permit only rounding noise in the actual radius, not the optimization tolerance.
-        if self.s < low - self.eps || self.s > high + self.eps {
+        if self.s < low / scale - self.eps || self.s > high / scale + self.eps {
             return Err(ProfileGeometryError::Infeasible);
         }
         let mut l = 0.;
         let mut h = 1.;
-        let cp = self.c.iter().fold(0., |r, &v| f64::hypot(r, v.max(0.)));
-        self.consider(a.clone(), if cp >= self.r { 0. } else { self.height(cp) });
-        self.consider(b.clone(), if norm(&b) == 0. { self.height(0.) } else { 0. });
-        if self.s == low || self.s == high {
+        let (mut a, mut b, z) = extreme_points(p.center, &self.h, p.sphere_radius, self.free);
+        for v in a.iter_mut().chain(&mut b) {
+            *v /= scale;
+        }
+        self.consider(&a, z / scale);
+        self.consider(&b, if norm(&b) == 0. { self.height(0.) } else { 0. });
+        // A rounded tangency or chord can miss all admissible points
+        // when a single coordinate ULP exceeds the cylinder tolerance.
+        let close = 32. * self.s <= 1. && self.cylinder_roundoff() <= f64::EPSILON * self.r;
+        if p.cylinder_radius == low
+            || p.cylinder_radius == high
+            || self.s == distance(&a, &self.c)
+            || self.s == distance(&b, &self.c)
+        {
             // At maximum distance the origin may tie a point on the rim.
-            if self.free && self.s == norm(&self.c) {
-                self.consider(vec![0.; self.c.len()], self.r);
+            if self.free && p.cylinder_radius == norm(p.center) {
+                self.consider(&vec![0.; self.c.len()], self.r);
+            }
+            if close && self.s > 0. && !self.best.is_finite() {
+                return Ok(false);
             }
             return self
                 .best
@@ -256,19 +305,87 @@ impl Search {
             if d < self.s { l = t } else { h = t }
         }
         let z = self.height(norm(&nearest.1));
-        self.consider(nearest.1, z);
-        if self.best.is_finite() {
+        self.consider(&nearest.1, z);
+        if self.best.is_finite() || close {
             Ok(false)
         } else {
             Err(ProfileGeometryError::Numerical)
         }
     }
+    // On a narrow cylinder the analytic maximum can miss by one coordinate
+    // ULP. Solve for the smallest displacement, whose rounding has the least
+    // first-order effect on the radius for a given absolute coordinate error.
+    fn try_nearby_points(&mut self, root: &[f64], bound: f64) -> Result<()> {
+        if root.iter().any(|&v| !nonnegative(v)) {
+            return Ok(());
+        }
+        // Above this lower bound all coordinates are multiples of one ULP.
+        // In these units the squared distance must round to an integer,
+        // allowing for the original tolerance and the successive hypots.
+        let tol = self.cylinder_roundoff();
+        let least = self.c.iter().copied().fold(f64::INFINITY, f64::min);
+        let floor = (least - (self.s + tol)).next_down();
+        if floor > 0. && self.s > 0. {
+            let units = (self.s / (floor.next_up() - floor)).powi(2);
+            let error = tol / self.s + (root.len() as f64 + 2.) * f64::EPSILON;
+            if (units - units.round()).abs() > 4. * error * units {
+                return Ok(());
+            }
+        }
+        let offset = |i: usize| root[i] - self.c[i];
+        let axis = (1..root.len()).fold(0, |j, i| {
+            if offset(i).abs() < offset(j).abs() {
+                i
+            } else {
+                j
+            }
+        });
+        let sign = offset(axis);
+        let mut x = self.c.clone();
+        // Try all single-ULP corrections first, then double the width up to
+        // 32768 ULPs. Charge each new point against the caller's budget.
+        for width in (0..=15).map(|p| 1_usize << p) {
+            let radix = 2 * width + 1;
+            let count = (1..root.len()).fold(1_usize, |n, _| n.saturating_mul(radix));
+            for trial in 0..count {
+                let mut k = trial;
+                let mut new_point = width == 1;
+                for (i, &v) in root.iter().enumerate() {
+                    if i == axis {
+                        continue;
+                    }
+                    // Digits 0,1,2,... encode offsets 0,-1,+1,... .
+                    let d = k % radix;
+                    k /= radix;
+                    new_point |= d > width;
+                    let shift = d.div_ceil(2) as i64;
+                    let shift = if d.is_multiple_of(2) { shift } else { -shift };
+                    x[i] = f64::from_bits(v.abs().to_bits().saturating_add_signed(shift));
+                }
+                if !new_point {
+                    continue;
+                }
+                self.charge()?;
+                x[axis] = self.c[axis];
+                let side = distance(&x, &self.c);
+                if side <= self.s + tol {
+                    x[axis] += residual_radius(self.s, side).copysign(sign);
+                    self.consider(&x, self.height(norm(&x)));
+                    if self.best + self.tol >= bound {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn record(&mut self, f: &[usize], xs: impl Iterator<Item = f64>, z: f64) {
         let mut x = vec![0.; self.c.len()];
         for (&j, u) in f.iter().zip(xs) {
             x[j] = u;
         }
-        self.consider(x, z)
+        self.consider(&x, z)
     }
 
     // True means the unrestricted optimum on this face is already bounded by
@@ -287,8 +404,17 @@ impl Search {
             return Ok(true);
         }
         if f.len() == 1 {
-            for v in [c[0] - sf, c[0] + sf] {
-                self.record(f, std::iter::once(v), self.height(v.abs()));
+            if self.free {
+                for v in [c[0] - sf, c[0] + sf] {
+                    if v >= 0. && v <= self.r + self.eps {
+                        let x = v.min(self.r);
+                        self.record(f, std::iter::once(x), self.height(x));
+                    }
+                }
+            } else {
+                // There is only one possible nonnegative point on the
+                // sphere. Test its distance directly, without c - sf.
+                self.record(f, std::iter::once(self.r), 0.);
             }
             return Ok(true);
         }
@@ -309,8 +435,13 @@ impl Search {
         if t0.abs() > self.r + self.eps || (!self.free && outer < self.r - self.eps) {
             return Ok(true);
         }
+        let close = 32. * sf <= alpha;
         let delta = if self.r >= outer {
             2. * sf
+        } else if close {
+            // Project the offset from the center directly. Subtracting
+            // the rounded endpoint alpha - sf loses part of a small sf.
+            (sf + ((self.r - alpha) * (self.r + alpha) - sf * sf) / (2. * alpha)).clamp(0., 2. * sf)
         } else {
             ((self.r - t0.abs()).max(0.) * (self.r + t0.abs()) / (2. * alpha)).min(2. * sf)
         };
@@ -321,10 +452,17 @@ impl Search {
         };
         let n: Vec<_> = c.iter().map(|v| v / alpha).collect();
         let par = dot(&n, &h);
-        let mut e: Vec<_> = n
+        // On a narrow cylinder, normalizing the center first can rotate
+        // the tiny perpendicular component by several coordinate ULPs.
+        let (direction, multiplier) = if close && (par / alpha).is_finite() {
+            (&c, par / alpha)
+        } else {
+            (&n, par)
+        };
+        let mut e: Vec<_> = direction
             .iter()
             .zip(&h)
-            .map(|(&q, &v)| (-par).mul_add(q, v))
+            .map(|(&q, &v)| (-multiplier).mul_add(q, v))
             .collect();
         let p = dot(&n, &e);
         for (v, q) in e.iter_mut().zip(&n) {
@@ -332,9 +470,23 @@ impl Search {
         }
         let amp = norm(&e);
         let tiny = amp <= 32. * f64::EPSILON * norm(&h);
-        if !tiny {
+        let mut aligned = !tiny;
+        if aligned {
             for x in &mut e {
                 *x /= amp;
+            }
+        } else if close && c.iter().all(|q| *q >= 0.) {
+            // A collinear target has no preferred perpendicular direction.
+            // Rotate any two axes, putting the negative component on one
+            // that stays nonnegative over the entire cylinder.
+            let i = (1..c.len()).fold(0, |i, j| if c[j] > c[i] { j } else { i });
+            if c[i] >= sf {
+                let j = usize::from(i == 0);
+                let length = n[i].hypot(n[j]);
+                e.fill(0.);
+                e[i] = -n[j] / length;
+                e[j] = n[i] / length;
+                aligned = true;
             }
         }
         let arc = Arc {
@@ -349,7 +501,7 @@ impl Search {
         };
         let eval = |this: &mut Self, u: f64, sign: f64| -> Result<()> {
             let (t, y, z) = arc.point(u);
-            if tiny {
+            if !aligned {
                 let rad = t.hypot(y);
                 if rad == 0. {
                     this.record(f, c.iter().map(|_| 0.), z);
@@ -364,6 +516,13 @@ impl Search {
                 let b = axis(&n, &h, 1.);
                 let d = direction_with_dot(&n, &a, &b, desired);
                 this.record(f, d.iter().map(|q| rad * q), z);
+            } else if close {
+                let w = delta.mul_add(u, -sf);
+                this.record(
+                    f,
+                    (0..n.len()).map(|i| c[i] + (n[i] * w + sign * e[i] * y)),
+                    z,
+                );
             } else {
                 this.record(f, n.iter().zip(&e).map(|(v, k)| v * t + sign * k * y), z);
             }
@@ -396,6 +555,20 @@ impl Search {
         }
         if bounded {
             return Ok(true);
+        }
+        if close && f.len() == self.c.len() {
+            let u = (lo + hi) * 0.5;
+            let (_, y, _) = arc.point(u);
+            let d = delta.mul_add(u, -sf);
+            let root: Vec<_> = (0..n.len()).map(|i| c[i] + (n[i] * d + e[i] * y)).collect();
+            let bound = arc.upper(lo, hi, 1.);
+            self.try_nearby_points(&root, bound)?;
+            if self.best + self.tol >= bound {
+                return Ok(true);
+            }
+        }
+        if !self.best.is_finite() {
+            return Err(ProfileGeometryError::Numerical);
         }
         // If a nonnegative maximizer has all these coordinates positive, its
         // perpendicular direction must align with the prior; the only negative
@@ -559,7 +732,8 @@ impl Arc {
 
 /// Global least deformation, with tolerance relative to max input amplitude
 /// squared times max(1,final_weight). Radius feasibility is checked separately
-/// at floating-point precision. Each examined face/interval consumes work.
+/// at floating-point precision. Each face, interval or neighboring coordinate
+/// trial consumes work. An unresolved represented point is a numerical error.
 pub fn closest_profile(
     p: ProfileGeometry<'_>,
     relative_tolerance: f64,
@@ -596,20 +770,28 @@ pub fn closest_profile(
     // Keep constraint geometry independent of the objective scale: a large
     // prior must not make a tiny radius (or its squared norm) disappear.
     let g = if geom_scale > 0. { geom_scale } else { sc };
-    let geom_to_prior = g / sc;
+    // Scale a narrow cylinder and its prior in exact binary units. Keep
+    // the requested objective tolerance in the original amplitude units.
+    let unit = |v: f64| f64::from_bits(v.to_bits() & f64::INFINITY.to_bits());
+    let (g, target) = if unit(g) > 0. && 32. * p.cylinder_radius <= unit(g) {
+        (unit(g), unit(sc))
+    } else {
+        (g, sc)
+    };
+    let geom_to_prior = g / target;
     let eps = 32. * f64::EPSILON * (n.max(1) as f64).sqrt();
     let mut s = Search {
         c: p.center.iter().map(|x| x / g).collect(),
-        h: p.prior.iter().map(|x| x / sc).collect(),
+        h: p.prior.iter().map(|x| x / target).collect(),
         r: p.sphere_radius / g,
         s: p.cylinder_radius / g,
-        v: p.final_prior / sc,
+        v: p.final_prior / target,
         w: 1. / dw,
         wz: p.final_weight / dw,
         geom_to_prior,
         free: p.final_allowed,
         eps,
-        tol: (0.5 * relative_tolerance) / geom_to_prior,
+        tol: (0.5 * relative_tolerance) / geom_to_prior * (sc / target).powi(2),
         left: max_work,
         best: f64::NEG_INFINITY,
         unresolved: f64::NEG_INFINITY,
@@ -620,13 +802,13 @@ pub fn closest_profile(
         if p.cylinder_radius != 0. || (!p.final_allowed && p.sphere_radius != 0.) {
             return Err(E::Infeasible);
         }
-        s.consider(Vec::new(), s.r);
+        s.consider(&[], s.r);
     } else {
         if p.prior.iter().all(|v| *v <= p.sphere_radius)
             && (!s.free || p.final_prior <= p.sphere_radius)
         {
             s.consider(
-                p.prior.iter().map(|v| v / g).collect(),
+                &p.prior.iter().map(|v| v / g).collect::<Vec<_>>(),
                 if s.free { p.final_prior / g } else { 0. },
             );
             if s.best.is_finite() {
@@ -640,7 +822,7 @@ pub fn closest_profile(
             }
             return s.finish(p, g, sc, dw, 0.);
         }
-        if s.seed()? {
+        if s.seed(p, g)? {
             return s.finish(p, g, sc, dw, 0.);
         }
         let score_scale =
@@ -688,11 +870,19 @@ impl Search {
         dw: f64,
         tol: f64,
     ) -> Result<ProfileSolution> {
-        let early: Vec<_> = self.x.iter().map(|&v| v * g).collect();
+        let early: Vec<_> = if p.cylinder_radius == 0. {
+            p.center.to_vec()
+        } else {
+            self.x.iter().map(|&v| v * g).collect()
+        };
         let final_loading = self.z * g;
-        let rounded: Vec<_> = early.iter().map(|v| v / g).collect();
-        if (norm(&rounded).hypot(final_loading / g) - self.r).abs() > self.eps * self.r
-            || (distance(&rounded, &self.c) - self.s).abs() > self.cylinder_roundoff()
+        // Check the coordinates we return. Dividing by the geometry
+        // scale a second time can erase a positive input radius.
+        if early.iter().any(|&v| !nonnegative(v))
+            || (norm(&early).hypot(final_loading) - p.sphere_radius).abs()
+                > self.eps * p.sphere_radius
+            || (distance(&early, p.center) - p.cylinder_radius).abs()
+                > self.eps * (32. * p.cylinder_radius).min(g)
         {
             return Err(ProfileGeometryError::Numerical);
         }

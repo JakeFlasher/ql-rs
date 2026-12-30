@@ -1,6 +1,28 @@
 //! Bid-ask spread decomposition, adverse selection, insider Kyle equilibria, trade duration, and price discovery models.
 
-use ql_ad::Real;
+use super::transient_impact_and_blocks::positive_or;
+use ql_ad::{Real, ScaledJetCoeff};
+use ql_math::scaled_math::{hypot, log_ratio};
+
+fn nonnegative<T: Real>(x: T) -> bool {
+    x.all_lanes_finite() && x.val() >= 0.
+}
+
+fn positive<T: Real>(x: T) -> bool {
+    x.all_lanes_finite() && x.val() > 0.
+}
+
+fn probability<T: Real>(x: T) -> bool {
+    nonnegative(x) && x.val() <= 1.
+}
+
+fn joint_standard_deviation<T: Real>(v: T, w: T) -> T {
+    if (v.val() + w.val()).is_finite() {
+        (v + w).sqrt()
+    } else {
+        hypot(v.sqrt(), w.sqrt())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HarrisRollCorwinSchultzMicrostructureSpec<T: Real = f64> {
@@ -22,6 +44,7 @@ pub struct HarrisRollCorwinSchultzMicrostructureReport<T: Real = f64> {
     pub roll_serial_cov_effective_spread: T,
     pub corwin_schultz_high_low_spread: T,
     pub parkinson_high_low_volatility: T,
+    /// High–low proxy for the absolute return per dollar of positive volume.
     pub amihud_illiquidity_ratio: T,
     pub perold_delay_cost: T,
     pub perold_market_impact_cost: T,
@@ -31,89 +54,127 @@ pub struct HarrisRollCorwinSchultzMicrostructureReport<T: Real = f64> {
     pub perold_identity_conservation_error: T,
 }
 
+fn log_range<T: Real>(high: T, low: T) -> T {
+    if (high.val() - low.val()).abs() < low.val() * 0.5 {
+        ((high - low) / low).ln_1p()
+    } else {
+        high.ln() - low.ln()
+    }
+}
+
+fn roll_spread<T: Real>(prices: &[T]) -> T {
+    if prices.len() < 3 {
+        return T::zero();
+    }
+    let pairs = (prices.len() - 2) as f64;
+    let covariance = |unit: f64| {
+        let mut previous = prices[1] - prices[0];
+        let mut sum = T::zero();
+        for pair in prices[1..].windows(2) {
+            let change = pair[1] - pair[0];
+            sum += if unit == 1. {
+                previous * change
+            } else {
+                // Scale one factor to keep the covariance and its curvature in range.
+                previous / unit / pairs * change
+            };
+            previous = change;
+        }
+        if unit == 1. { sum / pairs } else { sum }
+    };
+    // Keep a single pass on ordinary series. If later changes overflow,
+    // discard the trial before replaying with a scale from the whole path.
+    let first = prices[0].val().abs();
+    if first != 0. && crate::allocation::extreme_unit(first) == 1. {
+        let raw = || {
+            let v = covariance(1.);
+            v.val().is_finite().then_some(v).ok_or(())
+        };
+        let trial = if T::derivative_order() == 0 {
+            raw()
+        } else {
+            ql_ad::TapeScope::rollback_on_err(raw)
+        };
+        if let Ok(v) = trial {
+            return if v.val() < 0. {
+                (-v).sqrt() * 2.
+            } else {
+                T::zero()
+            };
+        }
+    }
+    let unit =
+        crate::allocation::extreme_unit(prices.iter().fold(0_f64, |m, p| m.max(p.val().abs())));
+    let sum = covariance(unit);
+    if sum.val() >= 0. {
+        return T::zero();
+    }
+    if T::derivative_order() > 2 {
+        return (-sum).sqrt() * unit.sqrt() * 2.;
+    }
+    // Lift 2 sqrt(-sum * unit) without squaring the price scale.
+    let root = (-sum.val()).sqrt() * unit.sqrt();
+    let slope = ScaledJetCoeff::from_f64(-unit) / root;
+    T::lift_jet2_fn(
+        &[sum],
+        2. * root,
+        |_| slope,
+        |_, _| -slope * 0.5 / sum.val(),
+    )
+}
+
+/// Roll uses successive price changes under zero drift. Only matched child
+/// quantities and prices count as fills in the implementation shortfall.
 pub fn analyze_harris_roll_corwin_schultz_microstructure<T: Real>(
     s: &HarrisRollCorwinSchultzMicrostructureSpec<T>,
 ) -> HarrisRollCorwinSchultzMicrostructureReport<T> {
-    let mut diff_count = 0usize;
-    let mut prev_diff = T::zero();
-    let mut cov_sum = T::zero();
-    for w in s.trade_prices.windows(2) {
-        let diff = w[1] - w[0];
-        if diff_count > 0 {
-            cov_sum += prev_diff * diff;
-        }
-        prev_diff = diff;
-        diff_count += 1;
-    }
-    let cov = if diff_count > 1 {
-        cov_sum / T::from_f64((diff_count - 1) as f64)
-    } else {
-        T::from_f64(-1e-8)
-    };
-    let roll = T::from_f64(2.0) * (-cov).max_val(T::from_f64(1e-16)).sqrt();
+    let roll = roll_spread(&s.trade_prices);
     let d_len = s.daily_highs.len().min(s.daily_lows.len());
     let mut cs = T::zero();
     let mut sum_hl2 = T::zero();
     let mut amihud = T::zero();
     let mut prev_hl2 = T::zero();
-    let cs_den = T::from_f64(3.0 - 2.0 * 2.0_f64.sqrt());
-    let cs_sqrt2m1 = T::from_f64(2.0_f64.sqrt() - 1.0);
+    let mut volume_count = 0usize;
     for i in 0..d_len {
-        let hl = (s.daily_highs[i] / s.daily_lows[i].max_val(T::from_f64(1e-8)))
-            .ln()
-            .abs();
+        let hl = log_range(s.daily_highs[i], s.daily_lows[i]).abs();
         let hl2 = hl * hl;
         if i > 0 {
-            let b = prev_hl2 + hl2;
-            let g_log = (s.daily_highs[i - 1].max_val(s.daily_highs[i])
-                / s.daily_lows[i - 1]
-                    .min_val(s.daily_lows[i])
-                    .max_val(T::from_f64(1e-8)))
-            .ln();
-            let g = g_log * g_log;
-            let al = cs_sqrt2m1 * b.sqrt() / cs_den - (g / cs_den).sqrt();
-            let e = al.max_val(T::zero()).exp();
-            cs += T::from_f64(2.0) * (e - T::one()) / (e + T::one());
+            let both = log_range(
+                s.daily_highs[i - 1].max_val(s.daily_highs[i]),
+                s.daily_lows[i - 1].min_val(s.daily_lows[i]),
+            )
+            .abs();
+            let alpha = ((prev_hl2 + hl2).sqrt() - both) / (std::f64::consts::SQRT_2 - 1.);
+            cs += (alpha.max_val(T::zero()) * 0.5).tanh() * 2.;
         }
         sum_hl2 += hl2;
-        let dv = s
-            .daily_dollar_volumes
-            .get(i)
-            .copied()
-            .unwrap_or(T::one())
-            .max_val(T::from_f64(1e-8));
-        amihud += hl / dv;
+        if let Some(&v) = s.daily_dollar_volumes.get(i)
+            && v.val() > 0.
+        {
+            amihud += hl / v;
+            volume_count += 1;
+        }
         prev_hl2 = hl2;
     }
     if d_len > 1 {
         cs /= T::from_f64((d_len - 1) as f64);
     }
     let park = (sum_hl2 / T::from_f64(4.0 * d_len.max(1) as f64 * 2.0_f64.ln())).sqrt();
-    let amihud = amihud / T::from_f64(d_len.max(1) as f64);
-    let qexec = s
-        .child_fill_quantities
-        .iter()
-        .copied()
-        .fold(T::zero(), |a, b| a + b);
-    let impact = s
-        .child_fill_quantities
-        .iter()
-        .zip(s.child_fill_prices.iter())
-        .map(|(&q, &p)| q * (p - s.arrival_price))
-        .fold(T::zero(), |a, b| a + b);
+    let amihud = amihud / volume_count.max(1) as f64;
+    let mut qexec = T::zero();
+    let mut impact = T::zero();
+    let mut actual_ret = T::zero();
+    for (&q, &p) in s.child_fill_quantities.iter().zip(&s.child_fill_prices) {
+        qexec += q;
+        impact += q * (p - s.arrival_price);
+        actual_ret += q * (s.post_trade_benchmark_price - p);
+    }
     let delay = qexec * (s.arrival_price - s.decision_price);
     let opp = (s.total_order_quantity - qexec) * (s.post_trade_benchmark_price - s.decision_price);
     let fees = s.explicit_commissions;
     let total = delay + impact + fees + opp;
     let paper_ret = s.total_order_quantity * (s.post_trade_benchmark_price - s.decision_price);
-    let actual_ret = s
-        .child_fill_quantities
-        .iter()
-        .zip(s.child_fill_prices.iter())
-        .map(|(&q, &p)| q * (s.post_trade_benchmark_price - p))
-        .fold(T::zero(), |a, b| a + b)
-        - s.explicit_commissions;
-    let sum_parts = delay + impact + fees + opp;
+    actual_ret -= fees;
     HarrisRollCorwinSchultzMicrostructureReport {
         roll_serial_cov_effective_spread: roll,
         corwin_schultz_high_low_spread: cs,
@@ -124,7 +185,7 @@ pub fn analyze_harris_roll_corwin_schultz_microstructure<T: Real>(
         perold_explicit_fee_cost: fees,
         perold_opportunity_cost: opp,
         perold_total_implementation_shortfall: total,
-        perold_identity_conservation_error: (paper_ret - actual_ret - sum_parts).abs(),
+        perold_identity_conservation_error: (paper_ret - actual_ret - total).abs(),
     }
 }
 
@@ -157,76 +218,129 @@ pub struct EngleRussellAcdTradeDurationReport<T: Real = f64> {
 pub fn evaluate_engle_russell_acd_trade_duration_and_hazard<T: Real>(
     s: &EngleRussellAcdTradeDurationSpec<T>,
 ) -> EngleRussellAcdTradeDurationReport<T> {
+    trade_durations(s, false)
+}
+
+fn trade_durations<T: Real>(
+    s: &EngleRussellAcdTradeDurationSpec<T>,
+    checked: bool,
+) -> EngleRussellAcdTradeDurationReport<T> {
+    let duration = |x: T| {
+        if checked {
+            x
+        } else {
+            x.max_val(T::from_f64(1e-8))
+        }
+    };
     let mut psi = Vec::with_capacity(s.inter_trade_durations.len());
-    let mut std = Vec::with_capacity(s.inter_trade_durations.len());
-    let mut prev = s.initial_expected_duration.max_val(T::from_f64(1e-8));
+    let mut standardized = Vec::with_capacity(s.inter_trade_durations.len());
+    let mut last = s.initial_expected_duration;
+    let mut previous = duration(last);
     let mut ll = T::zero();
-    for (i, &x) in s.inter_trade_durations.iter().enumerate() {
-        let p = (s.omega
-            + s.alpha
-                * if i == 0 {
-                    s.initial_expected_duration
-                } else {
-                    s.inter_trade_durations[i - 1]
-                }
-            + s.beta * prev)
-            .max_val(T::from_f64(1e-8));
+    for &x in &s.inter_trade_durations {
+        let p = duration(s.omega + s.alpha * last + s.beta * previous);
+        let z = x / p;
         psi.push(p);
-        std.push(x / p);
-        ll += -p.ln() - x / p;
-        prev = p;
+        standardized.push(z);
+        ll += -p.ln() - z;
+        previous = p;
+        last = x;
     }
-    let pnext = (s.omega
-        + s.alpha
-            * s.inter_trade_durations
-                .last()
-                .copied()
-                .unwrap_or(s.initial_expected_duration)
-        + s.beta * prev)
-        .max_val(T::from_f64(1e-8));
-    let g = s.weibull_shape_gamma.max_val(T::from_f64(1e-8));
-    let u_g = T::one() / g;
-    let du = u_g - T::one();
-    let gamma_1_inv = T::one() + du * (T::from_f64(0.422784335) + du * T::from_f64(0.41184033));
-    let phi_n1 = pnext / gamma_1_inv.max_val(T::from_f64(1e-8));
-    let elapsed = s.elapsed_time_since_last_trade.max_val(T::from_f64(1e-8));
-    let hazard = g / phi_n1 * (elapsed / phi_n1).pow(g - T::one());
+    let next = duration(s.omega + s.alpha * last + s.beta * previous);
+    let g = duration(s.weibull_shape_gamma);
+    let elapsed = duration(s.elapsed_time_since_last_trade);
+    let hazard = if checked {
+        weibull_hazard(next, elapsed, g)
+    } else {
+        // Preserve the local Gamma approximation of the original report.
+        let du = T::one() / g - T::one();
+        let gamma = T::one() + du * (T::from_f64(0.422784335) + du * 0.41184033);
+        let phi = next / duration(gamma);
+        g / phi * (elapsed / phi).pow(g - T::one())
+    };
+    let base = s.base_price_impact_bps;
+    let impact = if checked {
+        let exponent = log_ratio(next, elapsed) * s.duration_impact_elasticity;
+        if exponent.val().abs() < 600. {
+            base * exponent.exp()
+        } else if base.val() == 0. && !base.has_nonzero_derivative_lanes() {
+            T::zero()
+        } else if exponent.val().is_finite() {
+            // The multiplier can leave the floating-point range before
+            // scaling by the baseline impact.
+            let weight = ScaledJetCoeff::from_log_product(1., exponent.val());
+            T::sum_products(&[(weight, [base, (exponent - exponent.val()).exp()])])
+        } else {
+            base * exponent.exp()
+        }
+    } else {
+        base * (next / elapsed).pow(s.duration_impact_elasticity)
+    };
     EngleRussellAcdTradeDurationReport {
         conditional_durations_psi: psi,
-        standardized_durations: std,
+        standardized_durations: standardized,
         acd_persistence: s.alpha + s.beta,
-        unconditional_mean_duration: s.omega
-            / (T::one() - s.alpha - s.beta).max_val(T::from_f64(1e-8)),
-        next_expected_duration_psi_n1: pnext,
+        unconditional_mean_duration: s.omega / duration(T::one() - s.alpha - s.beta),
+        next_expected_duration_psi_n1: next,
         eacd_log_likelihood: ll,
         wacd_instantaneous_hazard_rate: hazard,
-        duration_adjusted_price_impact_bps: s.base_price_impact_bps
-            * (pnext / elapsed).pow(s.duration_impact_elasticity),
+        duration_adjusted_price_impact_bps: impact,
     }
 }
 
-// Stirling expansion after recurrence to x >= 16. The omitted B16 term
-// is below 2e-19 there; all recurrence/series arithmetic retains AD lanes.
-fn log_gamma_positive_v16<T: Real>(mut x: T) -> T {
+// log h = log(g / elapsed) + g log(elapsed / next) + g log Gamma(1 + 1/g).
+// For small g cancel the Stirling term -log(g) analytically. For large g
+// keep the small argument 1/g separate from one.
+fn weibull_hazard<T: Real>(next: T, elapsed: T, g: T) -> T {
+    let time = log_ratio(elapsed, next);
+    if g.val() <= 1. / 16. {
+        // g log(g) has curvature 1/g even when 1/g² overflows.
+        let g_log_g = if T::derivative_order() <= 2 {
+            let ln = g.val().ln();
+            T::lift_jet2_fn(
+                &[g],
+                g.val() * ln,
+                |_| ScaledJetCoeff::from_f64(ln + 1.),
+                |_, _| ScaledJetCoeff::from_f64(1.) / g.val(),
+            )
+        } else {
+            g * g.ln()
+        };
+        let series = time + 0.5 * std::f64::consts::TAU.ln() + stirling_remainder(g);
+        return (g * series - g_log_g * 0.5 - 1. - elapsed.ln()).exp();
+    }
+    let inv = T::one() / g;
+    let adjust = if g.val() >= 16. {
+        ql_math::log_gamma1p_ratio(inv)
+    } else {
+        g * log_gamma_positive_v16(T::one() + inv)
+    };
+    (log_ratio(g, next) + (g - T::one()) * time + adjust).exp()
+}
+
+// Stirling expansion for x >= 16. The omitted B16 term is below 2e-19.
+fn stirling_remainder<T: Real>(inv: T) -> T {
+    let z = inv * inv;
+    inv * (T::from_f64(1.0 / 12.0)
+        + z * (T::from_f64(-1.0 / 360.0)
+            + z * (T::from_f64(1.0 / 1260.0)
+                + z * (T::from_f64(-1.0 / 1680.0)
+                    + z * (T::from_f64(1.0 / 1188.0)
+                        + z * (T::from_f64(-691.0 / 360360.0) + z * T::from_f64(1.0 / 156.0)))))))
+}
+
+pub(crate) fn log_gamma_positive_v16<T: Real>(mut x: T) -> T {
     let mut correction = T::zero();
     while x.val() < 16.0 {
         correction -= x.ln();
         x += T::one();
     }
-    let inv = T::one() / x;
-    let z = inv * inv;
-    let series = inv
-        * (T::from_f64(1.0 / 12.0)
-            + z * (T::from_f64(-1.0 / 360.0)
-                + z * (T::from_f64(1.0 / 1260.0)
-                    + z * (T::from_f64(-1.0 / 1680.0)
-                        + z * (T::from_f64(1.0 / 1188.0)
-                            + z * (T::from_f64(-691.0 / 360360.0)
-                                + z * T::from_f64(1.0 / 156.0)))))));
-    correction + (x - 0.5) * x.ln() - x + 0.5 * std::f64::consts::TAU.ln() + series
+    correction + (x - 0.5) * x.ln() - x
+        + 0.5 * std::f64::consts::TAU.ln()
+        + stirling_remainder(T::one() / x)
 }
 
-/// Checked Weibull ACD; the legacy evaluator retains its local Gamma approximation.
+/// Checked Weibull ACD. The legacy evaluator retains its local Gamma approximation.
 #[inline]
 pub fn try_evaluate_engle_russell_acd_v16<T: Real>(
     s: &EngleRussellAcdTradeDurationSpec<T>,
@@ -262,46 +376,18 @@ pub fn try_evaluate_engle_russell_acd_v16<T: Real>(
         {
             return Err("invalid ACD input");
         }
-        let mut report = evaluate_engle_russell_acd_trade_duration_and_hazard(s);
-        let mut prev = s.initial_expected_duration;
-        report.eacd_log_likelihood = T::zero();
-        for (i, &x) in s.inter_trade_durations.iter().enumerate() {
-            let p = s.omega
-                + s.alpha
-                    * if i == 0 {
-                        s.initial_expected_duration
-                    } else {
-                        s.inter_trade_durations[i - 1]
-                    }
-                + s.beta * prev;
-            report.conditional_durations_psi[i] = p;
-            report.standardized_durations[i] = x / p;
-            report.eacd_log_likelihood += -p.ln() - x / p;
-            prev = p;
-        }
-        let next = s.omega
-            + s.alpha
-                * s.inter_trade_durations
-                    .last()
-                    .copied()
-                    .unwrap_or(s.initial_expected_duration)
-            + s.beta * prev;
-        let g = s.weibull_shape_gamma;
-        let log_phi = next.ln() - log_gamma_positive_v16(T::one() + T::one() / g);
-        report.next_expected_duration_psi_n1 = next;
-        report.unconditional_mean_duration = s.omega / (T::one() - s.alpha - s.beta);
-        report.wacd_instantaneous_hazard_rate = (g.ln() - log_phi
-            + (g - T::one()) * (s.elapsed_time_since_last_trade.ln() - log_phi))
-            .exp();
-        report.duration_adjusted_price_impact_bps = s.base_price_impact_bps
-            * (next / s.elapsed_time_since_last_trade).pow(s.duration_impact_elasticity);
+        let report = trade_durations(s, true);
         if [
             report.wacd_instantaneous_hazard_rate,
             report.unconditional_mean_duration,
+            report.next_expected_duration_psi_n1,
+            report.acd_persistence,
             report.eacd_log_likelihood,
             report.duration_adjusted_price_impact_bps,
         ]
         .iter()
+        .chain(&report.conditional_durations_psi)
+        .chain(&report.standardized_durations)
         .any(|x| !x.all_lanes_finite())
         {
             return Err("non-finite ACD output");
@@ -349,40 +435,53 @@ pub struct OharaEkopKyleMicrostructureReport<T: Real = f64> {
     pub etf_net_arb_profit_bps: T,
 }
 
+/// Condition quotes on the incoming side. With no news the value is the
+/// midpoint. A side with zero arrival rate keeps the unconditional prior.
 #[inline]
 pub fn evaluate_ohara_ekop_kyle_microstructure_and_etf_band<T: Real>(
     s: &OharaEkopKyleMicrostructureSpec<T>,
 ) -> OharaEkopKyleMicrostructureReport<T> {
-    let lam = s.fundamental_value_std
-        / (T::from_f64(2.0) * s.noise_trader_volume_std.max_val(T::from_f64(1e-12)));
-    let beta = s.noise_trader_volume_std / s.fundamental_value_std.max_val(T::from_f64(1e-12));
-    let pin = s.alpha_info_event_prob * s.mu_informed_arrival_rate
-        / (s.alpha_info_event_prob * s.mu_informed_arrival_rate
-            + s.epsilon_uninformed_buy_rate
-            + s.epsilon_uninformed_sell_rate)
-            .max_val(T::from_f64(1e-12));
-    let v0 = (s.fundamental_low + s.fundamental_high) / T::from_f64(2.0)
-        + (T::from_f64(0.5) - s.delta_bad_news_prob)
-            * s.alpha_info_event_prob
-            * (s.fundamental_high - s.fundamental_low);
-    let spr = pin * (s.fundamental_high - s.fundamental_low);
-    let ask = v0 + spr / T::from_f64(2.0);
-    let bid = v0 - spr / T::from_f64(2.0);
-    let var = s.position_value * (T::one() - (-s.z_score_alpha * s.return_vol_daily).exp());
+    let lam = s.fundamental_value_std * 0.5 / positive_or(s.noise_trader_volume_std, 1e-12);
+    let beta = s.noise_trader_volume_std / positive_or(s.fundamental_value_std, 1e-12);
+    let unit = crate::allocation::extreme_unit(
+        s.mu_informed_arrival_rate
+            .val()
+            .max(s.epsilon_uninformed_buy_rate.val())
+            .max(s.epsilon_uninformed_sell_rate.val()),
+    );
+    let informed = s.alpha_info_event_prob * (s.mu_informed_arrival_rate / unit);
+    let buys = s.epsilon_uninformed_buy_rate / unit;
+    let sells = s.epsilon_uninformed_sell_rate / unit;
+    let share = |news: T, noise: T| {
+        let total = news + noise;
+        if total.val() > 0. {
+            news / total
+        } else {
+            T::zero()
+        }
+    };
+    let pin = share(informed, buys + sells);
+    let bad = s.delta_bad_news_prob;
+    let high_weight = T::from_f64(0.5) + (T::from_f64(0.5) - bad) * s.alpha_info_event_prob;
+    let range = s.fundamental_high - s.fundamental_low;
+    let v0 = s.fundamental_low + high_weight * range;
+    let up = share(informed * (T::one() - bad), buys) * (T::one() - high_weight) * range;
+    let down = share(informed * bad, sells) * high_weight * range;
+    let var = -s.position_value * (-s.z_score_alpha * s.return_vol_daily).exp_m1();
     let lc = s.position_value / T::from_f64(2.0)
         * (s.mean_relative_spread + s.z_score_alpha * s.std_relative_spread);
     let band = s.ap_creation_fee_bps + (s.basket_spread_bps + s.etf_spread_bps) / T::from_f64(2.0);
-    let mis = (s.etf_price - s.etf_inav).abs() / s.etf_inav.max_val(T::from_f64(1e-12))
-        * T::from_f64(10000.0);
+    let mis =
+        (s.etf_price - s.etf_inav).abs() / positive_or(s.etf_inav, 1e-12) * T::from_f64(10000.0);
     OharaEkopKyleMicrostructureReport {
         kyle_lambda: lam,
         kyle_insider_intensity_beta: beta,
         kyle_expected_insider_profit: s.fundamental_value_std * s.noise_trader_volume_std
             / T::from_f64(2.0),
         ekop_pin: pin,
-        glosten_milgrom_ask: ask,
-        glosten_milgrom_bid: bid,
-        glosten_milgrom_spread: spr,
+        glosten_milgrom_ask: v0 + up,
+        glosten_milgrom_bid: v0 - down,
+        glosten_milgrom_spread: up + down,
         bangia_market_var: var,
         bangia_liquidity_cost_addon: lc,
         bangia_total_lvar: var + lc,
@@ -398,11 +497,16 @@ pub struct HasbrouckDsswPriceDiscoverySpec<T: Real = f64> {
     pub sigma_venue1: T,
     pub sigma_venue2: T,
     pub venue_innovation_corr: T,
+    /// Constant cash dividend per period for one unit of the risky asset.
     pub fundamental_dividend: T,
+    /// Positive simple rate per period.
     pub risk_free_rate: T,
     pub noise_trader_share_mu: T,
+    /// Mean misperception of the next resale price, in price units.
     pub noise_trader_sentiment_mean: T,
+    /// Variance of the misperception, in squared price units.
     pub noise_trader_sentiment_var: T,
+    /// DSSW utility convention `-exp(-2 gamma W)`.
     pub arbitrageur_risk_aversion_gamma: T,
 }
 
@@ -420,34 +524,65 @@ pub struct HasbrouckDsswPriceDiscoveryReport<T: Real = f64> {
     pub dssw_noise_trader_risk_discount: T,
 }
 
+/// Two-venue innovation shares and the stationary price at mean sentiment
+/// from De Long et al. (1990), equations (9)–(12), for a unit asset supply.
+/// Invalid sentiment terms leave the separate venue diagnostics available.
 #[inline]
 pub fn evaluate_hasbrouck_information_share_and_dssw_limits_to_arb<T: Real>(
     s: &HasbrouckDsswPriceDiscoverySpec<T>,
 ) -> HasbrouckDsswPriceDiscoveryReport<T> {
-    let den = (s.alpha_venue1.abs() + s.alpha_venue2.abs()).max_val(T::from_f64(1e-14));
-    let psi1 = s.alpha_venue2.abs() / den;
-    let psi2 = s.alpha_venue1.abs() / den;
-    let cs1 = psi1;
-    let cs2 = psi2;
-    let sig1 = s.sigma_venue1;
-    let sig2 = s.sigma_venue2;
+    let den = s.alpha_venue1.abs() + s.alpha_venue2.abs();
+    let den = if den.val() == 0. { T::one() } else { den };
+    let cs1 = s.alpha_venue2.abs() / den;
+    let cs2 = s.alpha_venue1.abs() / den;
+    let units = s.sigma_venue1.val().abs().max(s.sigma_venue2.val().abs());
+    let units = if units == 0. { 1. } else { units };
+    let a = cs1 * (s.sigma_venue1 / units);
+    let b = cs2 * (s.sigma_venue2 / units);
     let rho = s.venue_innovation_corr;
-    let evar = (psi1 * psi1 * sig1 * sig1
-        + T::from_f64(2.0) * psi1 * psi2 * rho * sig1 * sig2
-        + psi2 * psi2 * sig2 * sig2)
-        .max_val(T::from_f64(1e-14));
-    let num12 = psi1 * sig1 + psi2 * rho * sig2;
-    let s1_12 = (num12 * num12) / evar;
-    let s1_21 = psi1 * psi1 * sig1 * sig1 * (T::one() - rho * rho) / evar;
-    let s2_12 = psi2 * psi2 * sig2 * sig2 * (T::one() - rho * rho) / evar;
-    let num21 = psi2 * sig2 + psi1 * rho * sig1;
-    let s2_21 = (num21 * num21) / evar;
+    // Squared loadings of the two triangular innovation factorizations.
+    let independent = (T::one() - rho) * (T::one() + rho);
+    let first = a + rho * b;
+    let second = b + rho * a;
+    let variance = first * first + b * b * independent;
+    let evar = variance * units * units;
+    let share = |x: T| {
+        if variance.val() == 0. {
+            T::zero()
+        } else {
+            x / variance
+        }
+    };
+    let s1_12 = share(first * first);
+    let s1_21 = share(a * a * independent);
+    let s2_12 = share(b * b * independent);
+    let s2_21 = share(second * second);
     let up = s1_12.max_val(s1_21);
     let low = s1_12.min_val(s1_21);
-    let fundamental = s.fundamental_dividend / (s.risk_free_rate + T::from_f64(1e-8));
-    let sent = s.noise_trader_share_mu * s.noise_trader_sentiment_mean;
-    let risk =
-        s.arbitrageur_risk_aversion_gamma * s.noise_trader_share_mu * s.noise_trader_sentiment_var;
+    let rate = s.risk_free_rate;
+    let nan = T::from_f64(f64::NAN);
+    let fundamental = if positive(rate) && s.fundamental_dividend.all_lanes_finite() {
+        s.fundamental_dividend / rate
+    } else {
+        nan
+    };
+    let mu = s.noise_trader_share_mu;
+    let (price, risk) = if positive(rate)
+        && probability(mu)
+        && nonnegative(s.arbitrageur_risk_aversion_gamma)
+        && nonnegative(s.noise_trader_sentiment_var)
+        && s.noise_trader_sentiment_mean.all_lanes_finite()
+    {
+        let loading = mu / (T::one() + rate);
+        let resale_var = loading * s.noise_trader_sentiment_var * loading;
+        let discount = s.arbitrageur_risk_aversion_gamma * resale_var * 2. / rate;
+        (
+            fundamental + mu * s.noise_trader_sentiment_mean / rate - discount,
+            discount,
+        )
+    } else {
+        (nan, nan)
+    };
     HasbrouckDsswPriceDiscoveryReport {
         gonzalo_granger_cs_venue1: cs1,
         gonzalo_granger_cs_venue2: cs2,
@@ -457,7 +592,7 @@ pub fn evaluate_hasbrouck_information_share_and_dssw_limits_to_arb<T: Real>(
         hasbrouck_is_midpoint_venue2: T::from_f64(0.5) * (s2_12 + s2_21),
         efficient_price_innovation_var: evar,
         dssw_fundamental_price: fundamental,
-        dssw_equilibrium_price: fundamental + sent - risk,
+        dssw_equilibrium_price: price,
         dssw_noise_trader_risk_discount: risk,
     }
 }
@@ -491,12 +626,8 @@ pub fn evaluate_holden_subrahmanyam_multi_insider_kyle_equilibrium<T: Real>(
     spec: &HoldenSubrahmanyamMultiInsiderKyleSpec<T>,
 ) -> HoldenSubrahmanyamMultiInsiderKyleReport<T> {
     let n = spec.number_of_insiders_n.max_val(T::one());
-    let sig_v = spec
-        .fundamental_value_vol_sigma_v
-        .max_val(T::from_f64(1e-3));
-    let sig_u = spec
-        .noise_trader_volume_vol_sigma_u
-        .max_val(T::from_f64(1e-3));
+    let sig_v = positive_or(spec.fundamental_value_vol_sigma_v, 1e-3);
+    let sig_u = positive_or(spec.noise_trader_volume_vol_sigma_u, 1e-3);
     let dv = spec.private_valuation_surprise_dv;
     let p0 = spec.prior_reference_price_p0;
 
@@ -558,13 +689,9 @@ pub struct KyleMultiPeriodEquilibriumAnalytics<T: Real> {
 pub fn evaluate_kyle_multi_period_insider_market_depth_equilibrium<T: Real>(
     spec: &KyleMultiPeriodEquilibriumSpec<T>,
 ) -> KyleMultiPeriodEquilibriumAnalytics<T> {
-    let sig0 = spec
-        .prior_fundamental_variance_sigma0
-        .max_val(T::from_f64(1e-6));
-    let sig_u = spec
-        .noise_trader_volatility_sigma_u
-        .max_val(T::from_f64(1e-5));
-    let dt = spec.auction_step_dt.max_val(T::from_f64(1e-4));
+    let sig0 = positive_or(spec.prior_fundamental_variance_sigma0, 1e-6);
+    let sig_u = positive_or(spec.noise_trader_volatility_sigma_u, 1e-5);
+    let dt = positive_or(spec.auction_step_dt, 1e-4);
 
     // In the 2-period Kyle (1985, Theorem 2) sequential auction equilibrium, let k = lambda_1 / lambda_2.
     // Period 2 (final auction): lambda_2 = sqrt(Sigma_1) / (2 * sigma_u * sqrt(dt)),
@@ -578,18 +705,16 @@ pub fn evaluate_kyle_multi_period_insider_market_depth_equilibrium<T: Real>(
     let sigma1_ratio = T::from_f64(2.0) / (T::from_f64(4.0) - k_star);
     let sig1 = sig0 * sigma1_ratio;
 
-    let denom_u = T::from_f64(2.0) * sig_u * dt.sqrt();
-    let lam2 = sig1.sqrt() / denom_u;
+    let noise = sig_u * dt.sqrt();
+    let residual = sig1.sqrt();
+    let lam2 = residual * 0.5 / noise;
     let lam1 = k_star * lam2;
 
-    // Value function parameters entering period 1: E[Profit | v] = alpha_0 * (v - p_0)^2 + delta_0,
-    // where terminal continuation after period 2 is zero (delta_1 = 0), so delta_0 = alpha_1 * lambda_1^2 * sigma_u^2 * dt.
-    let alpha1 = T::one() / (T::from_f64(4.0) * lam2);
-    let alpha0 = T::one() / (T::from_f64(4.0) * lam1 * (T::one() - alpha1 * lam1));
-    let delta0 = alpha1 * lam1 * lam1 * sig_u * sig_u * dt;
-
+    // Equations (3.15)–(3.16) in units of one auction's noise.
     let wedge = spec.insider_valuation_wedge_v_minus_p0;
-    let expected_profit = alpha0 * wedge * wedge + delta0;
+    let signal = (wedge / residual) * (sigma1_ratio / k_star) * wedge;
+    let continuation = k_star * k_star * 0.125 * residual;
+    let expected_profit = (signal + continuation) * noise;
 
     KyleMultiPeriodEquilibriumAnalytics {
         period1_kyle_lambda_impact: lam1,
@@ -607,11 +732,11 @@ pub fn evaluate_kyle_multi_period_insider_market_depth_equilibrium<T: Real>(
 pub struct BackBaruchGlostenMilgromKyleSpec<T: Real> {
     /// Market maker posterior probability that asset liquidation value is high $p_t \in (0, 1)$.
     pub posterior_high_value_belief_p: T,
-    /// Poisson arrival intensity of uninformed noise traders $\beta_{\text{noise}} > 0$.
+    /// Poisson arrival rate per side, $\beta>0$ for buys and for sells.
     pub noise_trader_arrival_intensity_beta: T,
     /// Discrete specialist order lot size $\Delta q > 0$.
     pub discrete_order_lot_size_dq: T,
-    /// Remaining trading horizon to public revelation $\tau = T - t > 0$.
+    /// Mean remaining time to exponential public disclosure, $\tau = 1/r > 0$.
     pub remaining_horizon_tau: T,
     /// High-minus-low fundamental asset value spread $\Delta V = V_H - V_L > 0$.
     pub fundamental_value_spread_dv: T,
@@ -622,45 +747,66 @@ pub struct BackBaruchGlostenMilgromKyleSpec<T: Real> {
 pub struct BackBaruchGlostenMilgromKyleAnalytics<T: Real> {
     /// Limiting continuous-time Kyle–Back–Baruch price impact slope $\lambda_{\text{BB}}(p_t, \tau)$.
     pub limiting_kyle_lambda_price_impact: T,
-    /// Instantaneous Glosten–Milgrom bid-ask spread for discrete order size $\Delta q$.
+    /// Leading small-lot bid-ask spread in price units. NaN when the
+    /// linearized quotes would leave the liquidation-value range.
     pub glosten_milgrom_instantaneous_bid_ask_spread: T,
-    /// Equilibrium mixed-strategy informed trading intensity $\theta_{\text{inf}}(p_t, \tau)$.
+    /// Belief-weighted absolute net informed flow in shares per unit time.
     pub informed_mixing_trading_intensity: T,
-    /// Informed trader expected continuation value function $J(p_t, \tau)$.
+    /// Expected continuation profit before observing the informed type.
     pub informed_trader_expected_value_function: T,
 }
 
-/// Evaluates the Back & Baruch (2004, *Econometrica* 72(2)) structural
-/// equivalence between the sequential Glosten–Milgrom specialist market with
-/// Poisson noise-trade intensity $\beta_{\text{noise}}$ and the continuous-time
-/// Kyle auction as order size $\Delta q \to 0$.
+/// Back & Baruch (2004), Theorem 1 and Theorem 3(b). The diffusion limit
+/// holds $\sigma^2 = 2\beta (\Delta q)^2$ fixed. The discrete spread uses
+/// the first-order quote displacements. Gross bluffing intensities require
+/// a separate finite-lot equilibrium. Invalid inputs return NaNs.
 #[inline]
 pub fn evaluate_back_baruch_glosten_milgrom_kyle_equivalence<T: Real>(
     spec: &BackBaruchGlostenMilgromKyleSpec<T>,
 ) -> BackBaruchGlostenMilgromKyleAnalytics<T> {
-    let one = T::one();
-    let inv_sqrt_2pi = T::from_f64(0.398_942_280_401_432_7);
+    let p = spec.posterior_high_value_belief_p;
+    let beta = spec.noise_trader_arrival_intensity_beta;
+    let dq = spec.discrete_order_lot_size_dq;
+    let tau = spec.remaining_horizon_tau;
+    let dv = spec.fundamental_value_spread_dv;
+    let nan = T::from_f64(f64::NAN);
+    if p.val() >= 1. || ![p, beta, dq, tau, dv].into_iter().all(positive) {
+        return BackBaruchGlostenMilgromKyleAnalytics {
+            limiting_kyle_lambda_price_impact: nan,
+            glosten_milgrom_instantaneous_bid_ask_spread: nan,
+            informed_mixing_trading_intensity: nan,
+            informed_trader_expected_value_function: nan,
+        };
+    }
 
-    let p = spec
-        .posterior_high_value_belief_p
-        .max_val(T::from_f64(0.02))
-        .min_val(T::from_f64(0.98));
-    let beta_n = spec
-        .noise_trader_arrival_intensity_beta
-        .max_val(T::from_f64(0.1));
-    let dq = spec.discrete_order_lot_size_dq.max_val(T::from_f64(0.01));
-    let tau = spec.remaining_horizon_tau.max_val(T::from_f64(0.02));
-    let dv = spec.fundamental_value_spread_dv.max_val(T::from_f64(0.1));
-
-    let sigma_p = (p * (one - p)).sqrt();
-    let sqrt_tau = tau.sqrt();
-
-    // Limiting Kyle price impact and finite-lot Glosten-Milgrom correction
-    let kyle_lambda = (dv * sigma_p) / (beta_n * dq * sqrt_tau * inv_sqrt_2pi);
-    let gm_spread = kyle_lambda * dq * (one + T::from_f64(0.25) * dq * sigma_p);
-    let theta_inf = (beta_n * inv_sqrt_2pi) / (sigma_p * sqrt_tau);
-    let val_fn =
-        dv * sigma_p * beta_n * dq * sqrt_tau * inv_sqrt_2pi * (one - T::from_f64(0.12) * dq);
+    // dφ(Φ⁻¹(p))/dp = -Φ⁻¹(p). Form the composite curvature directly
+    // since the second derivative of the quantile can overflow first.
+    let density = if T::derivative_order() <= 2 {
+        let z = ql_math::inv_norm_cdf_f64(p.val());
+        let f = z.norm_pdf();
+        T::lift_jet2_fn(
+            &[p],
+            f,
+            |_| ScaledJetCoeff::from_f64(-z),
+            |_, _| ScaledJetCoeff::from_f64(-1.) / f,
+        )
+    } else {
+        ql_math::inv_norm_cdf(p).norm_pdf()
+    };
+    let root_beta = beta.sqrt();
+    let root_tau = tau.sqrt();
+    let scale = root_beta * root_tau;
+    let shift = density / scale;
+    let kyle_lambda = dv * shift / dq;
+    let gm_spread = if shift.val() <= p.val().min(1. - p.val()) {
+        dv * (shift * 2.)
+    } else {
+        nan
+    };
+    // Weight (1.11)–(1.14) by p and 1-p. Changing variables to the
+    // normal quantile cancels the type-specific terms in expected profit.
+    let theta_inf = (dq * root_beta) * (density * 4.) / root_tau;
+    let val_fn = (dv * density) * (dq * scale);
 
     BackBaruchGlostenMilgromKyleAnalytics {
         limiting_kyle_lambda_price_impact: kyle_lambda,
@@ -670,11 +816,12 @@ pub fn evaluate_back_baruch_glosten_milgrom_kyle_equivalence<T: Real>(
     }
 }
 
-/// Specification for the Madhavan & Smidt (1993) Bayesian asymmetric-information
-/// and specialist inventory-control quote revision model (*Journal of Finance* 48(5), 1595–1628).
+/// Gaussian signal and linear inventory scenario following Madhavan &
+/// Smidt (1991, 1993). Order flow is standardized by the signal standard
+/// deviation. Inventory is in shares and costs are in price per share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MadhavanSmidtInventoryQuoteSpec<S: Real> {
-    /// Signed incoming order flow $q_t$ (positive = buyer-initiated).
+    /// Standardized signed order flow $q_t$ (positive = buyer-initiated).
     pub signed_order_flow: S,
     /// Unexpected order-flow surprise $q_t - \mathbb{E}\[q_t\]$.
     pub order_flow_surprise: S,
@@ -682,11 +829,11 @@ pub struct MadhavanSmidtInventoryQuoteSpec<S: Real> {
     pub inventory_deviation: S,
     /// Prior variance of fundamental asset value $\sigma_v^2 > 0$.
     pub fundamental_prior_variance: S,
-    /// Variance of informed signal noise $\sigma_\eta^2 > 0$.
+    /// Variance of informed signal noise $\sigma_\eta^2 \ge 0$.
     pub signal_noise_variance: S,
-    /// Specialist inventory carrying risk aversion $\gamma_{\text{inv}} > 0$.
+    /// Absolute inventory risk aversion in inverse currency units.
     pub inventory_risk_aversion: S,
-    /// Fixed order-processing cost per unit $\phi_{\text{cost}} > 0$.
+    /// Fixed order-processing cost per unit $\phi_{\text{cost}} \ge 0$.
     pub order_processing_cost: S,
 }
 
@@ -699,31 +846,44 @@ pub struct MadhavanSmidtInventoryQuoteMetrics<S: Real> {
     pub inventory_quote_shading: S,
     /// Total mid-quote revision $\Delta \mu_t$.
     pub total_quote_revision: S,
-    /// Implied effective half-spread (price units).
+    /// Half the quote difference for opposite orders of the given magnitude.
     pub effective_half_spread: S,
 }
 
-/// Evaluates the Madhavan & Smidt (1993) specialist inventory and asymmetric-information quote revision.
+/// A standardized noisy signal updates the prior. Following Madhavan &
+/// Smidt (1991), equations (1) and (4), inventory shifts both sides of
+/// the quote. The scenario sets the per-share loading to risk aversion
+/// times prior variance. Invalid inputs return NaNs.
 #[inline]
 pub fn evaluate_madhavan_smidt_specialist_inventory_quote_revision<S: Real>(
     spec: &MadhavanSmidtInventoryQuoteSpec<S>,
 ) -> MadhavanSmidtInventoryQuoteMetrics<S> {
-    let prior_v = spec.fundamental_prior_variance.max_val(S::from_f64(1e-6));
-    let noise_v = spec.signal_noise_variance.max_val(S::from_f64(1e-6));
-    let half = S::from_f64(0.5);
+    let prior_v = spec.fundamental_prior_variance;
+    let noise_v = spec.signal_noise_variance;
+    if !positive(prior_v)
+        || !nonnegative(noise_v)
+        || !nonnegative(spec.inventory_risk_aversion)
+        || !nonnegative(spec.order_processing_cost)
+        || !spec.signed_order_flow.all_lanes_finite()
+        || !spec.order_flow_surprise.all_lanes_finite()
+        || !spec.inventory_deviation.all_lanes_finite()
+    {
+        let nan = S::from_f64(f64::NAN);
+        return MadhavanSmidtInventoryQuoteMetrics {
+            bayesian_adverse_selection_lambda: nan,
+            inventory_quote_shading: nan,
+            total_quote_revision: nan,
+            effective_half_spread: nan,
+        };
+    }
 
-    // Bayesian signal-to-noise weight pi = sigma_v^2 / (sigma_v^2 + sigma_eta^2)
-    let bayesian_weight = prior_v / (prior_v + noise_v);
-    let lambda_info = bayesian_weight * prior_v.sqrt() * half;
+    // The usual V/(V+N) weight multiplies a signal in units of sqrt(V+N).
+    let lambda_info = prior_v / joint_standard_deviation(prior_v, noise_v);
 
     let inv_shading = -spec.inventory_risk_aversion * prior_v * spec.inventory_deviation;
     let quote_rev = lambda_info * spec.order_flow_surprise + inv_shading;
 
-    let q_abs = (spec.signed_order_flow * spec.signed_order_flow + S::from_f64(0.01)).sqrt();
-    let inv_abs = (spec.inventory_deviation * spec.inventory_deviation + S::from_f64(0.01)).sqrt();
-    let half_spread = spec.order_processing_cost
-        + lambda_info * q_abs
-        + spec.inventory_risk_aversion * prior_v * inv_abs * half;
+    let half_spread = spec.order_processing_cost + lambda_info * spec.signed_order_flow.abs();
 
     MadhavanSmidtInventoryQuoteMetrics {
         bayesian_adverse_selection_lambda: lambda_info,
@@ -768,12 +928,16 @@ pub struct GlostenHarrisSpreadMetrics<S: Real> {
 pub fn evaluate_glosten_harris_asymmetric_spread_decomposition<S: Real>(
     spec: &GlostenHarrisSpreadSpec<S>,
 ) -> GlostenHarrisSpreadMetrics<S> {
-    let v = spec.trade_volume_lots.max_val(S::from_f64(1e-4));
+    let v = spec.trade_volume_lots.max_val(S::zero());
     let c_trans = spec.fixed_transitory_cost_c0 + spec.size_transitory_slope_c1 * v;
     let z_perm = spec.fixed_adverse_selection_z0 + spec.size_adverse_selection_slope_z1 * v;
-    let half_tot = (c_trans + z_perm).max_val(S::from_f64(1e-8));
+    let half_tot = c_trans + z_perm;
     let full_spread = half_tot * S::from_f64(2.0);
-    let adv_share = z_perm / half_tot;
+    let adv_share = if half_tot.val() == 0. {
+        S::zero()
+    } else {
+        z_perm / half_tot
+    };
 
     GlostenHarrisSpreadMetrics {
         transitory_half_spread: c_trans,
@@ -810,7 +974,7 @@ pub struct StollDealerInventorySpreadMetrics<S: Real> {
     pub inventory_midquote_shading_bps: S,
     /// Total Stoll proportional bid-ask spread including adverse/order costs (bps).
     pub total_stoll_proportional_spread_bps: S,
-    /// Dealerreservation ask markup above true value (bps).
+    /// Dealer reservation ask markup above true value (bps).
     pub dealer_ask_markup_bps: S,
 }
 
@@ -819,8 +983,8 @@ pub struct StollDealerInventorySpreadMetrics<S: Real> {
 pub fn evaluate_stoll_dealer_inventory_holding_cost_spread<S: Real>(
     spec: &StollDealerInventorySpreadSpec<S>,
 ) -> StollDealerInventorySpreadMetrics<S> {
-    let w0 = spec.dealer_initial_wealth.max_val(S::from_f64(1e-4));
-    let q = spec.transaction_dollar_size.max_val(S::from_f64(1e-4));
+    let w0 = positive_or(spec.dealer_initial_wealth, 1e-4);
+    let q = spec.transaction_dollar_size.abs();
     let bps = S::from_f64(10_000.0);
 
     // Stoll (1978) Eq. (13): proportional holding cost = (z / W_0) * sigma_i^2 * Q_i
@@ -828,7 +992,7 @@ pub fn evaluate_stoll_dealer_inventory_holding_cost_spread<S: Real>(
     let hold_spread = risk_coeff * q;
     let mid_shading = -risk_coeff * spec.current_dollar_inventory;
     let tot_spread = hold_spread + spec.adverse_order_cost_ratio;
-    let ask_markup = tot_spread * S::from_f64(0.5) - mid_shading;
+    let ask_markup = tot_spread * 0.5 + mid_shading;
 
     StollDealerInventorySpreadMetrics {
         inventory_holding_spread_bps: hold_spread * bps,
@@ -859,7 +1023,7 @@ pub struct MadhavanRichardsonRoomansSpec<S: Real> {
 pub struct MadhavanRichardsonRoomansMetrics<S: Real> {
     /// Implied quoted bid-ask spread $S_{\text{quoted}} = 2(\phi_{\text{cost}} + \theta_{\text{info}})$.
     pub implied_quoted_spread: S,
-    /// Effective spread accounting for midquote executions and trade autocorrelation.
+    /// Expected round-trip spread (1−λ)(2φ+θ) accounting for midquote executions.
     pub effective_realized_spread: S,
     /// Variance of transaction-to-transaction price changes $\text{Var}(\Delta p_t)$.
     pub price_change_variance: S,
@@ -872,26 +1036,32 @@ pub struct MadhavanRichardsonRoomansMetrics<S: Real> {
 pub fn evaluate_madhavan_richardson_roomans_structural_order_flow_spread<S: Real>(
     spec: &MadhavanRichardsonRoomansSpec<S>,
 ) -> MadhavanRichardsonRoomansMetrics<S> {
-    let theta = spec.information_asymmetry_theta.max_val(S::from_f64(1e-5));
-    let phi = spec.order_processing_cost_phi.max_val(S::from_f64(1e-5));
+    let theta = spec.information_asymmetry_theta.max_val(S::zero());
+    let phi = spec.order_processing_cost_phi.max_val(S::zero());
     let rho = spec
         .trade_sign_autocorrelation
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.95));
+        .max_val(-S::one())
+        .min_val(S::one());
     let lam = spec
         .midquote_execution_prob
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.95));
+        .max_val(S::zero())
+        .min_val(S::one());
     let two = S::from_f64(2.0);
 
     let quoted_spread = two * (phi + theta);
-    let eff_spread = two * (S::one() - lam) * (phi + theta * (S::one() - rho));
+    let eff_spread = (S::one() - lam) * (two * phi + theta);
 
     let var_q = S::one() - lam;
-    let info_var = theta * theta * (S::one() - rho * rho) * var_q;
+    // MRR (11) includes the interaction of information and dealer costs.
+    let innovation = theta * (S::one() - rho) * (S::one() + rho) * var_q;
+    let info_var = theta * innovation;
     let trans_var = two * phi * phi * (S::one() - rho) * var_q;
-    let tot_var = (spec.public_news_variance + info_var + trans_var).max_val(S::from_f64(1e-8));
-    let info_share = info_var / tot_var;
+    let tot_var = spec.public_news_variance + info_var + trans_var + two * phi * innovation;
+    let info_share = if tot_var.val() == 0. {
+        S::zero()
+    } else {
+        info_var / tot_var
+    };
 
     MadhavanRichardsonRoomansMetrics {
         implied_quoted_spread: quoted_spread,
@@ -908,13 +1078,13 @@ pub fn evaluate_madhavan_richardson_roomans_structural_order_flow_spread<S: Real
 /// Bid-Ask Spread: A General Approach," *Review of Financial Studies* 10(4), 995-1034.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HuangStollThreeWaySpreadSpec<S> {
-    /// Traded half-spread $h = S / 2 > 0$ (in currency units).
+    /// Traded half-spread $h = S / 2 \ge 0$ (in currency units).
     pub traded_half_spread: S,
-    /// Adverse-selection share of the half-spread $\alpha \in (0, 1)$.
+    /// Adverse-selection share of the half-spread $\alpha \in [0, 1]$.
     pub adverse_selection_share: S,
-    /// Inventory holding-cost share of the half-spread $\beta \in (0, 1)$.
+    /// Inventory holding-cost share $0 \le \beta \le 1 - \alpha$.
     pub inventory_holding_share: S,
-    /// Probability of a trade-sign reversal $\pi \in (0, 1)$.
+    /// Probability of a trade-sign reversal $\pi \in [0, 1]$.
     pub trade_reversal_probability: S,
     /// Reference midquote price $P_0 > 0$.
     pub reference_price: S,
@@ -925,54 +1095,63 @@ pub struct HuangStollThreeWaySpreadSpec<S> {
 pub struct HuangStollThreeWaySpreadMetrics<S> {
     /// Pure order-processing half-spread component $(1 - \alpha - \beta) h / P_0$ (in bps).
     pub order_processing_half_spread_bps: S,
-    /// Expected midpoint quote revision on a surprise trade innovation $[\alpha(2\pi) + \beta] h / P_0$ (in bps).
+    /// Midpoint revision after consecutive buys $[\alpha(2\pi) + \beta] h / P_0$ (in bps).
     pub surprise_quote_revision_bps: S,
     /// Negative serial covariance of transaction price changes $-\text{Cov}(\Delta P_t, \Delta P_{t-1})$ (in squared currency units).
     pub negative_price_change_serial_covariance: S,
-    /// Serial-correlation-adjusted effective total spread cost (in bps).
+    /// Twice the processing cost plus twice the consecutive-buy revision (bps).
     pub effective_three_way_spread_bps: S,
 }
 
-/// Evaluates the Huang & Stoll (1997) three-way bid-ask spread decomposition.
+/// Huang & Stoll (1997), equations (21)–(25), with stationary binary trade
+/// signs and independent public news. The spread cost uses consecutive buys.
+/// Invalid probabilities, costs exceeding the spread or an invalid price return NaNs.
 #[inline]
 pub fn evaluate_huang_stoll_three_way_spread_decomposition<S: Real>(
     spec: &HuangStollThreeWaySpreadSpec<S>,
 ) -> HuangStollThreeWaySpreadMetrics<S> {
-    let two = S::from_f64(2.0);
-    let bps = S::from_f64(10000.0);
-    let h = spec.traded_half_spread.max_val(S::from_f64(1e-5));
-    let alpha = spec
-        .adverse_selection_share
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.85));
-    let beta = spec
-        .inventory_holding_share
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.95) - alpha);
-    let pi = spec
-        .trade_reversal_probability
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.95));
-    let p0 = spec.reference_price.max_val(S::from_f64(1.0));
+    let h = spec.traded_half_spread;
+    let alpha = spec.adverse_selection_share;
+    let beta = spec.inventory_holding_share;
+    let pi = spec.trade_reversal_probability;
+    let p0 = spec.reference_price;
+    if !nonnegative(h)
+        || ![alpha, beta, pi].into_iter().all(probability)
+        || alpha.val() + beta.val() > 1.
+        || !positive(p0)
+    {
+        let nan = S::from_f64(f64::NAN);
+        return HuangStollThreeWaySpreadMetrics {
+            order_processing_half_spread_bps: nan,
+            surprise_quote_revision_bps: nan,
+            negative_price_change_serial_covariance: nan,
+            effective_three_way_spread_bps: nan,
+        };
+    }
 
-    let order_proc_share = S::one() - alpha - beta;
-    let order_proc_bps = bps * (order_proc_share * h) / p0;
-    let quote_rev_bps = bps * ((two * pi * alpha + beta) * h) / p0;
-    let neg_cov =
-        h * h * (two * pi * order_proc_share + beta * (two * pi - S::one()) * (S::one() - alpha));
-    let eff_spread_bps = two * bps * (h * (order_proc_share + two * pi * alpha + beta)) / p0;
+    let cost = alpha + beta;
+    let reversal = pi * 2.;
+    let rho = S::one() - reversal;
+    let half_bps = h / p0 * 10_000.;
+    let order_proc_bps = (S::one() - cost) * half_bps;
+    let quote_rev_bps = (alpha * reversal + beta) * half_bps;
+    // With X_t = ΔP_t / h, equation (25) gives E[X_t | past] =
+    // (cost - 2π) Q_{t-1} - αρ Q_{t-2}. Contract with X_{t-1}.
+    let revision = beta + alpha * reversal * (S::one() + rho);
+    let lag_one = reversal + rho * revision;
+    let lag_two = revision - reversal;
+    let neg_cov = (alpha * rho * lag_two - (cost - reversal) * lag_one) * h * h;
 
     HuangStollThreeWaySpreadMetrics {
         order_processing_half_spread_bps: order_proc_bps,
         surprise_quote_revision_bps: quote_rev_bps,
         negative_price_change_serial_covariance: neg_cov,
-        effective_three_way_spread_bps: eff_spread_bps,
+        effective_three_way_spread_bps: (order_proc_bps + quote_rev_bps) * 2.,
     }
 }
 
-/// Input specification for the Admati & Pfleiderer (1988) intraday volume and
-/// volatility concentration equilibrium with discretionary liquidity traders
-/// and endogenous informed entry.
+/// Concentrated period with perfect shared information and a given number
+/// of informed traders. The two liquidity orders are independent and Gaussian.
 ///
 /// Reference: Admati, A. R., & Pfleiderer, P. (1988), "A Theory of Intraday
 /// Patterns: Volume and Price Variability," *Review of Financial Studies*
@@ -981,13 +1160,15 @@ pub fn evaluate_huang_stoll_three_way_spread_decomposition<S: Real>(
 pub struct AdmatiPfleidererIntradaySpec<S> {
     /// Fundamental asset payoff innovation variance $\Sigma_0 > 0$.
     pub fundamental_innovation_variance: S,
-    /// Non-discretionary noise-trader order-flow variance $\sigma_{u,\text{base}}^2 > 0$.
+    /// Non-discretionary order-flow variance $\sigma_{u,\text{base}}^2 \ge 0$.
     pub baseline_noise_variance: S,
-    /// Discretionary liquidity-trader order-flow variance pooled into the active period $\sigma_{u,\text{disc}}^2 > 0$.
+    /// Pooled discretionary variance $\sigma_{u,\text{disc}}^2 \ge 0$.
     pub discretionary_clustered_variance: S,
-    /// Number of strategic informed traders $n_{\text{inf}} \ge 1$.
+    /// Given informed trader count $n \ge 1$. Real values extend the
+    /// fixed-count formulas for sensitivities.
     pub informed_trader_count: S,
-    /// Cost of acquiring private information $c_{\text{info}} > 0$.
+    /// Information cost. It affects entry decisions only, so conditional
+    /// on the supplied count its sensitivity is zero.
     pub information_acquisition_cost: S,
 }
 
@@ -996,7 +1177,8 @@ pub struct AdmatiPfleidererIntradaySpec<S> {
 pub struct AdmatiPfleidererIntradayMetrics<S> {
     /// Equilibrium Kyle price-impact slope $\lambda^*$ in the concentrated trading period.
     pub concentrated_kyle_lambda: S,
-    /// Expected execution cost per unit of discretionary liquidity demand.
+    /// Expected discretionary execution cost divided by expected absolute
+    /// quantity, using the zero limit without discretionary demand.
     pub discretionary_liquidity_cost: S,
     /// Total expected trading volume in the concentrated period.
     pub concentrated_period_volume: S,
@@ -1004,39 +1186,52 @@ pub struct AdmatiPfleidererIntradayMetrics<S> {
     pub revealed_price_variance: S,
 }
 
-/// Evaluates the Admati & Pfleiderer (1988) concentrated-trading equilibrium
-/// Kyle lambda, discretionary liquidity cost, and price-change variance.
+/// Admati & Pfleiderer (1988), Lemma 1 and equation (7). With the number of
+/// informed traders fixed, liquidity demand influences depth and volume.
+/// Invalid variances, trader counts or information costs return NaNs.
 #[inline]
 pub fn evaluate_admati_pfleiderer_intraday_concentrated_trading<S: Real>(
     spec: &AdmatiPfleidererIntradaySpec<S>,
 ) -> AdmatiPfleidererIntradayMetrics<S> {
-    let sig_v2 = spec
-        .fundamental_innovation_variance
-        .max_val(S::from_f64(1e-6));
-    let u_base = spec.baseline_noise_variance.max_val(S::from_f64(1e-4));
-    let u_disc = spec
-        .discretionary_clustered_variance
-        .max_val(S::from_f64(1e-4));
-    let n_inf = spec.informed_trader_count.max_val(S::from_f64(1.0));
-    let c_info = spec.information_acquisition_cost.max_val(S::from_f64(1e-5));
+    let sig_v2 = spec.fundamental_innovation_variance;
+    let u_base = spec.baseline_noise_variance;
+    let u_disc = spec.discretionary_clustered_variance;
+    let n = spec.informed_trader_count;
+    if !positive(sig_v2)
+        || !nonnegative(u_base)
+        || !nonnegative(u_disc)
+        || u_base.val().max(u_disc.val()) == 0.
+        || !n.all_lanes_finite()
+        || n.val() < 1.
+        || !nonnegative(spec.information_acquisition_cost)
+    {
+        let nan = S::from_f64(f64::NAN);
+        return AdmatiPfleidererIntradayMetrics {
+            concentrated_kyle_lambda: nan,
+            discretionary_liquidity_cost: nan,
+            concentrated_period_volume: nan,
+            revealed_price_variance: nan,
+        };
+    }
 
-    let u_tot = u_base + u_disc;
-    // Endogenous effective number of informed traders boosted when noise variance u_tot is high relative to c_info
-    let n_eff = n_inf + S::from_f64(0.15) * (sig_v2 * u_tot / c_info).sqrt();
-    let np1 = n_eff + S::one();
-
-    // Multi-insider Kyle lambda: sqrt(n * Sigma_0 / u_tot) / (n + 1)
-    let lam = (n_eff * sig_v2 / u_tot).sqrt() / np1;
-    let liq_cost = lam * u_disc;
-
-    let vol_tot = (u_tot * (S::one() + n_eff / np1)).sqrt();
-    let rev_var = (n_eff / np1) * sig_v2;
+    let np1 = n + S::one();
+    let root_n = n.sqrt();
+    let sigma_disc = u_disc.sqrt();
+    let sigma_base = u_base.sqrt();
+    let sigma_u = joint_standard_deviation(u_base, u_disc);
+    let lam = (root_n / np1) * sig_v2.sqrt() / sigma_u;
+    // Expected cost is λ Var(u_disc). Divide by its mean absolute size.
+    let liq_cost = lam * sigma_disc * std::f64::consts::FRAC_PI_2.sqrt();
+    // Gross volume includes crossed orders within the trader population
+    // and the market maker's residual trade.
+    let vol_tot =
+        (sigma_base + sigma_disc + (root_n + np1.sqrt()) * sigma_u) / std::f64::consts::TAU.sqrt();
 
     AdmatiPfleidererIntradayMetrics {
         concentrated_kyle_lambda: lam,
         discretionary_liquidity_cost: liq_cost,
         concentrated_period_volume: vol_tot,
-        revealed_price_variance: rev_var,
+        revealed_price_variance: (n / np1) * sig_v2,
     }
 }
 
@@ -1049,9 +1244,9 @@ pub struct ChordiaSubrahmanyamOrderImbalanceConfig<S> {
     pub current_order_imbalance: S,
     /// Lagged day standardized order imbalance $OIB_{t-1}$ (e.g., 1.15).
     pub lagged_order_imbalance: S,
-    /// Institutional order-splitting first-order autocorrelation $\rho_{\text{OIB}} \in (0, 0.9)$ (e.g., 0.36).
+    /// Institutional order-splitting autocorrelation $0 \le \rho < 1$.
     pub order_imbalance_autocorrelation: S,
-    /// Market-maker risk aversion and inventory holding cost $\gamma_{\text{MM}}$ (bps, e.g., 28.0).
+    /// Inventory pressure per standardized imbalance unit, in bps.
     pub market_maker_inventory_cost_bps: S,
 }
 
@@ -1068,32 +1263,38 @@ pub struct ChordiaSubrahmanyamOrderImbalanceReport<S> {
     pub net_conditional_return_bps: S,
 }
 
-/// Evaluates the Chordia & Subrahmanyam (2004) dynamic inventory and order-splitting equilibrium:
-/// because large traders split orders across days ($\rho_{\text{OIB}} > 0$), unconditional lagged
-/// order imbalance positively predicts returns, whereas in a multiple regression controlling for
-/// current $OIB_t$, lagged $OIB_{t-1}$ enters with a negative sign due to inventory price pressure
-/// reversal.
+/// One-step inventory-pressure scenario illustrating the signs in Chordia
+/// & Subrahmanyam (2004), Proposition 1. The quote reflects cumulative
+/// imbalance plus the forecast of the next order. The full equilibrium
+/// also needs supply and information variances. Invalid terms return NaNs.
 #[inline]
 pub fn evaluate_chordia_subrahmanyam_order_imbalance_autocorrelation_return<S: Real>(
     cfg: &ChordiaSubrahmanyamOrderImbalanceConfig<S>,
 ) -> ChordiaSubrahmanyamOrderImbalanceReport<S> {
     let oib_t = cfg.current_order_imbalance;
     let oib_lag = cfg.lagged_order_imbalance;
-    let rho = cfg
-        .order_imbalance_autocorrelation
-        .max_val(S::from_f64(0.02))
-        .min_val(S::from_f64(0.90));
-    let gam_mm = cfg
-        .market_maker_inventory_cost_bps
-        .max_val(S::from_f64(1.0));
+    let rho = cfg.order_imbalance_autocorrelation;
+    let gam_mm = cfg.market_maker_inventory_cost_bps;
+    if !oib_t.all_lanes_finite()
+        || !oib_lag.all_lanes_finite()
+        || !nonnegative(gam_mm)
+        || !nonnegative(rho)
+        || rho.val() >= 1.
+    {
+        let nan = S::from_f64(f64::NAN);
+        return ChordiaSubrahmanyamOrderImbalanceReport {
+            contemporaneous_imbalance_impact_bps: nan,
+            conditional_lagged_imbalance_reversal_bps: nan,
+            unconditional_order_splitting_drift_bps: nan,
+            net_conditional_return_bps: nan,
+        };
+    }
 
-    let beta0 = gam_mm * (S::one() + S::from_f64(0.45) * rho);
-    let beta1 = -S::from_f64(0.55) * gam_mm * (S::one() - S::from_f64(0.30) * rho);
-
-    let contemp_bps = beta0 * oib_t;
-    let lag_rev_bps = beta1 * oib_lag;
+    // Δ pressure = γ (Q_t + ρ Q_t - ρ Q_{t-1}).
+    let contemp_bps = gam_mm * (S::one() + rho) * oib_t;
+    let lag_rev_bps = -gam_mm * rho * oib_lag;
     let net_ret_bps = contemp_bps + lag_rev_bps;
-    let uncond_drift_bps = (rho * beta0 + beta1) * oib_lag;
+    let uncond_drift_bps = -rho * lag_rev_bps;
 
     ChordiaSubrahmanyamOrderImbalanceReport {
         contemporaneous_imbalance_impact_bps: contemp_bps,
@@ -1115,7 +1316,7 @@ pub struct DufourEngleDurationPriceImpactSpec<S: Real> {
     pub baseline_volume_impact_bps: S,
     /// Duration-sensitivity of private information intensity $\gamma_\tau > 0$.
     pub duration_information_sensitivity: S,
-    /// Signed trade volume $Q_t > 0$ (standardized lots).
+    /// Signed trade volume in standardized lots, positive for buys.
     pub signed_trade_volume: S,
     /// Quote-revision VAR persistence coefficient $\rho_{\text{quote}} \in (0, 0.90)$.
     pub quote_revision_var_persistence: S,
@@ -1134,31 +1335,32 @@ pub struct DufourEngleDurationPriceImpactMetrics<S: Real> {
     pub accelerated_trading_spread_surcharge_bps: S,
 }
 
-/// Evaluates the Dufour–Engle (2000) ACD-VAR transaction-duration price impact model where
-/// shorter waiting times between trades signal higher informed trading and amplify price impact.
+/// Duration-impact scenario inspired by Dufour & Engle (2000). The four-second
+/// reference interval, inverse log-duration response, signed log-volume and
+/// 65% surcharge multiplier are local assumptions. No VAR is fitted here.
 #[inline]
 pub fn evaluate_dufour_engle_waiting_time_duration_price_impact<S: Real>(
     spec: &DufourEngleDurationPriceImpactSpec<S>,
 ) -> DufourEngleDurationPriceImpactMetrics<S> {
-    let dt = spec
-        .inter_trade_waiting_duration_sec
-        .max_val(S::from_f64(0.10));
-    let g0 = spec.baseline_volume_impact_bps.max_val(S::from_f64(0.20));
-    let g_tau = spec
-        .duration_information_sensitivity
-        .max_val(S::from_f64(0.05));
-    let q = spec.signed_trade_volume.max_val(S::from_f64(0.10));
+    let dt = positive_or(spec.inter_trade_waiting_duration_sec, 0.1);
+    let g0 = spec.baseline_volume_impact_bps.max_val(S::zero());
+    let g_tau = spec.duration_information_sensitivity.max_val(S::zero());
+    let q = spec.signed_trade_volume;
     let rho_q = spec
         .quote_revision_var_persistence
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.88));
+        .max_val(S::zero())
+        .min_val(S::from_f64(0.9));
 
     // Shorter inter-trade duration dt increases information multiplier via smooth log/exponential decay
-    let info_mult = S::one() + g_tau / (S::one() + S::from_f64(0.25) * dt).ln();
-    let vol_factor = (q + S::one()).ln();
+    let info_mult = S::one() + g_tau / (dt * 0.25).ln_1p();
+    let vol_factor = if q.val() < 0. {
+        -(-q).ln_1p()
+    } else {
+        q.ln_1p()
+    };
     let inst_rev = g0 * vol_factor * info_mult;
     let perm_impact = inst_rev / (S::one() - rho_q);
-    let spread_surcharge = inst_rev * (info_mult - S::one()) * S::from_f64(0.65);
+    let spread_surcharge = inst_rev.abs() * (info_mult - S::one()) * 0.65;
 
     DufourEngleDurationPriceImpactMetrics {
         instantaneous_quote_revision_bps: inst_rev,
@@ -1178,11 +1380,11 @@ pub struct JonesKaulLipsonTradeFrequencyVolSpec<S: Real> {
     pub daily_transaction_count_k: S,
     /// Average trade size $\bar{q}$ (in hundreds of shares).
     pub average_trade_size_hundreds: S,
-    /// Unconditional baseline return volatility $\sigma_0 > 0$ (bps/day).
+    /// Unconditional baseline return volatility $\sigma_0 \ge 0$ (bps/day).
     pub baseline_return_volatility_bps: S,
-    /// Information content per transaction arrival $\alpha_N > 0$.
+    /// Frequency loading in bps per square root of a thousand trades.
     pub transaction_frequency_sensitivity: S,
-    /// Residual trade-size sensitivity when controlling for $N_{\text{trades}}$, $\alpha_q \ll \alpha_N$.
+    /// Conditional size loading in bps per square root of a hundred shares.
     pub conditional_trade_size_sensitivity: S,
 }
 
@@ -1195,33 +1397,55 @@ pub struct JonesKaulLipsonTradeFrequencyVolMetrics<S: Real> {
     pub transaction_frequency_volatility_bps: S,
     /// Share of volume-volatility relation explained by trade count $N_{\text{trades}}$ vs size $\bar{q}$.
     pub frequency_explanatory_share: S,
-    /// Implied per-trade information price impact (bps).
+    /// RMS price movement per trade if independent trades explain all daily variance (bps).
     pub per_trade_information_impact_bps: S,
 }
 
-/// Evaluates the Jones–Kaul–Lipson (1994) decomposition of the volume–volatility relationship
-/// showing that transaction frequency $N_{\text{trades}}$ dominates average trade size $\bar{q}$.
+/// Scenario inspired by Jones, Kaul & Lipson (1994). The supplied loadings
+/// multiply square roots of count and size separately. Their relative
+/// importance depends on the inputs. With no trades, only the baseline
+/// contributes and per-trade impact is undefined. The frequency share
+/// requires a nonzero trading contribution. Invalid terms return NaNs.
 #[inline]
 pub fn evaluate_jones_kaul_lipson_trade_frequency_versus_size_volatility<S: Real>(
     spec: &JonesKaulLipsonTradeFrequencyVolSpec<S>,
 ) -> JonesKaulLipsonTradeFrequencyVolMetrics<S> {
-    let n_tr = spec.daily_transaction_count_k.max_val(S::from_f64(0.20));
-    let q_avg = spec.average_trade_size_hundreds.max_val(S::from_f64(0.50));
-    let sig0 = spec
-        .baseline_return_volatility_bps
-        .max_val(S::from_f64(10.0));
-    let a_n = spec
-        .transaction_frequency_sensitivity
-        .max_val(S::from_f64(1.0));
-    let a_q = spec
-        .conditional_trade_size_sensitivity
-        .max_val(S::from_f64(0.05));
+    let n_tr = spec.daily_transaction_count_k;
+    let q_avg = spec.average_trade_size_hundreds;
+    let sig0 = spec.baseline_return_volatility_bps;
+    let a_n = spec.transaction_frequency_sensitivity;
+    let a_q = spec.conditional_trade_size_sensitivity;
+    let nan = S::from_f64(f64::NAN);
+    if ![n_tr, q_avg, sig0, a_n, a_q].into_iter().all(nonnegative)
+        || (n_tr.val() > 0. && q_avg.val() == 0.)
+    {
+        return JonesKaulLipsonTradeFrequencyVolMetrics {
+            total_daily_volatility_bps: nan,
+            transaction_frequency_volatility_bps: nan,
+            frequency_explanatory_share: nan,
+            per_trade_information_impact_bps: nan,
+        };
+    }
 
-    let freq_comp = a_n * n_tr.sqrt() * (S::one() + S::from_f64(0.08) * q_avg.ln());
+    if n_tr.val() == 0. {
+        return JonesKaulLipsonTradeFrequencyVolMetrics {
+            total_daily_volatility_bps: sig0,
+            transaction_frequency_volatility_bps: S::zero(),
+            frequency_explanatory_share: nan,
+            per_trade_information_impact_bps: nan,
+        };
+    }
+    let root_count = n_tr.sqrt();
+    let freq_comp = a_n * root_count;
     let size_comp = a_q * q_avg.sqrt();
     let total_vol = sig0 + freq_comp + size_comp;
-    let freq_share = freq_comp / (freq_comp + size_comp);
-    let per_trade_impact = total_vol / ((S::from_f64(1000.0) * n_tr).sqrt());
+    let trading = freq_comp + size_comp;
+    let freq_share = if trading.val() > 0. {
+        freq_comp / trading
+    } else {
+        nan
+    };
+    let per_trade_impact = total_vol / (root_count * 1000_f64.sqrt());
 
     JonesKaulLipsonTradeFrequencyVolMetrics {
         total_daily_volatility_bps: total_vol,
@@ -1260,32 +1484,35 @@ pub struct HasbrouckVarTradeInformationMetrics<S: Real> {
     pub hasbrouck_trade_information_share_r2: S,
 }
 
-/// Evaluates the Hasbrouck (1991) structural VAR permanent trade impact and random-walk
-/// information share $R_w^2$ (*Journal of Finance* 46(1), 179-207).
+/// Supplied-response scenario for Hasbrouck (1991) permanent impact and
+/// information share. The local rule discounts the cumulative response by
+/// half the inventory damping input. Orthogonal public shocks enter directly.
 #[inline]
 pub fn evaluate_hasbrouck_var_trade_innovation_information_share<S: Real>(
     spec: &HasbrouckVarTradeInformationSpec<S>,
 ) -> HasbrouckVarTradeInformationMetrics<S> {
-    let b0 = spec
-        .contemporaneous_trade_impact_bps
-        .max_val(S::from_f64(0.05));
-    let lag_mult = spec.lagged_var_impulse_multiplier.max_val(S::from_f64(0.1));
-    let var_v = spec.trade_innovation_variance.max_val(S::from_f64(0.01));
+    let b0 = spec.contemporaneous_trade_impact_bps.max_val(S::zero());
+    let lag_mult = spec.lagged_var_impulse_multiplier.max_val(S::zero());
+    let var_v = spec.trade_innovation_variance.max_val(S::zero());
     let var_eps = spec
         .public_quote_innovation_variance_bps2
-        .max_val(S::from_f64(0.1));
+        .max_val(S::zero());
     let inv_damp = spec
         .inventory_reversal_damping
-        .max_val(S::from_f64(0.01))
+        .max_val(S::zero())
         .min_val(S::from_f64(0.85));
 
     let long_run_permanent_impact_bps =
         b0 * (S::one() + lag_mult) * (S::one() - S::from_f64(0.5) * inv_damp);
+    // Absorb the innovation units before the second impact multiplication.
     let trade_correlated_random_walk_variance_bps2 =
-        long_run_permanent_impact_bps * long_run_permanent_impact_bps * var_v;
+        long_run_permanent_impact_bps * var_v * long_run_permanent_impact_bps;
     let total_efficient_price_variance_bps2 = trade_correlated_random_walk_variance_bps2 + var_eps;
-    let hasbrouck_trade_information_share_r2 =
-        trade_correlated_random_walk_variance_bps2 / total_efficient_price_variance_bps2;
+    let hasbrouck_trade_information_share_r2 = if total_efficient_price_variance_bps2.val() == 0. {
+        S::zero()
+    } else {
+        trade_correlated_random_walk_variance_bps2 / total_efficient_price_variance_bps2
+    };
 
     HasbrouckVarTradeInformationMetrics {
         long_run_permanent_impact_bps,
@@ -1316,7 +1543,7 @@ pub struct BreenHodrickKorajczykTurnoverImpactSpec<S: Real> {
 pub struct BreenHodrickKorajczykTurnoverImpactMetrics<S: Real> {
     /// Predicted BHK price-impact elasticity $\beta_{\text{BHK}}$ (bps per $0.1\%$ net turnover).
     pub predicted_turnover_impact_slope: S,
-    /// Expected execution price impact in bps for the given net turnover block.
+    /// Signed execution impact in bps including one half-spread. Zero for no trade.
     pub expected_price_impact_bps: S,
     /// Maximum zero-threshold trade size (in $\%$ of shares outstanding) keeping impact below $25$ bps.
     pub twenty_five_bps_capacity_turnover_pct: S,
@@ -1324,32 +1551,42 @@ pub struct BreenHodrickKorajczykTurnoverImpactMetrics<S: Real> {
     pub adverse_selection_cost_share: S,
 }
 
-/// Evaluates the Breen, Hodrick & Korajczyk (2002) cross-sectional equity net turnover and
-/// price impact prediction model (*Journal of Financial Markets* 5(2), 155-186).
+/// Net turnover scenario inspired by Breen, Hodrick & Korajczyk (2002),
+/// *Management Science* 48(4), 470–483. The weights 145, 0.38 and 0.45
+/// are illustrative inputs to the local slope rule. It adds a half-spread
+/// separately to signed execution costs.
 #[inline]
 pub fn evaluate_breen_hodrick_korajczyk_equity_turnover_net_order_flow_impact<S: Real>(
     spec: &BreenHodrickKorajczykTurnoverImpactSpec<S>,
 ) -> BreenHodrickKorajczykTurnoverImpactMetrics<S> {
-    let nto = spec.net_share_turnover_pct.max_val(S::from_f64(0.005));
-    let ln_cap = spec.log_market_capitalization.max_val(S::from_f64(1.0));
+    let nto = spec.net_share_turnover_pct;
+    let ln_cap = positive_or(spec.log_market_capitalization, 1.);
     let inst = spec
         .institutional_ownership_fraction
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.95));
-    let sig = spec.recent_return_volatility.max_val(S::from_f64(0.02));
-    let q_spread = spec.quoted_spread_bps.max_val(S::from_f64(0.5));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let sig = spec.recent_return_volatility.max_val(S::zero());
+    let q_spread = spec.quoted_spread_bps.max_val(S::zero());
 
     // Larger market cap and higher institutional ownership deepen book resilience and reduce beta_BHK:
     let predicted_turnover_impact_slope = (S::from_f64(145.0) * sig / ln_cap)
         * (S::one() - S::from_f64(0.38) * inst)
         + S::from_f64(0.45) * q_spread;
-    let expected_price_impact_bps =
-        S::from_f64(0.5) * q_spread + predicted_turnover_impact_slope * (nto * S::from_f64(10.0));
-    let twenty_five_bps_capacity_turnover_pct = (S::from_f64(25.0) - S::from_f64(0.5) * q_spread)
-        .max_val(S::from_f64(1.0))
-        / (predicted_turnover_impact_slope * S::from_f64(10.0));
-    let adverse_selection_cost_share =
-        (expected_price_impact_bps - S::from_f64(0.5) * q_spread) / expected_price_impact_bps;
+    let half = q_spread * 0.5;
+    let slope = predicted_turnover_impact_slope * 10.;
+    let impact = slope * nto;
+    let expected_price_impact_bps = if nto.val() == 0. {
+        S::zero()
+    } else {
+        impact + half * nto.val().signum()
+    };
+    let twenty_five_bps_capacity_turnover_pct =
+        (S::from_f64(25.) - half).max_val(S::zero()) / slope;
+    let adverse_selection_cost_share = if expected_price_impact_bps.val() == 0. {
+        S::zero()
+    } else {
+        impact / expected_price_impact_bps
+    };
 
     BreenHodrickKorajczykTurnoverImpactMetrics {
         predicted_turnover_impact_slope,
@@ -1364,9 +1601,9 @@ pub fn evaluate_breen_hodrick_korajczyk_equity_turnover_net_order_flow_impact<S:
 /// (`evaluate_easley_ohara_trade_size_adverse_selection_separating_equilibrium`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EasleyOHaraTradeSizeAdverseSelectionSpec<S: Real> {
-    /// Probability of an information event occurring ($\alpha_{\text{event}} \in (0, 1)$).
+    /// Probability of an information event occurring ($\alpha_{\text{event}} \in [0, 1]$).
     pub information_event_probability: S,
-    /// Conditional fraction of informed traders when an event occurs ($\mu_{\text{inf}} \in (0, 1)$).
+    /// Conditional fraction of informed traders when an event occurs ($\mu_{\text{inf}} \in [0, 1]$).
     pub informed_trader_fraction: S,
     /// Fraction of uninformed liquidity traders who submit large blocks ($\xi_L \in (0, 1)$).
     pub uninformed_large_trade_fraction: S,
@@ -1389,38 +1626,49 @@ pub struct EasleyOHaraTradeSizeAdverseSelectionMetrics<S: Real> {
     pub trade_size_spread_slope_bps: S,
 }
 
-/// Evaluates the Easley & O'Hara (1987) trade-size adverse selection model showing why market
-/// makers quote wider spreads for large blocks (*Journal of Financial Economics* 19(1), 69-90).
+/// Easley & O'Hara (1987), Propositions 1 and 2, for the first trade with
+/// equally likely good and bad news and symmetric liquidity demand.
+/// The informed trade only blocks at the separating boundary. In pooling
+/// they earn the same expected profit at either size. Both liquidity sizes
+/// must occur with positive probability. Invalid terms return NaNs.
 #[inline]
 pub fn evaluate_easley_ohara_trade_size_adverse_selection_separating_equilibrium<S: Real>(
     spec: &EasleyOHaraTradeSizeAdverseSelectionSpec<S>,
 ) -> EasleyOHaraTradeSizeAdverseSelectionMetrics<S> {
-    let alpha = spec
-        .information_event_probability
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
-    let mu = spec
-        .informed_trader_fraction
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
-    let xi_l = spec
-        .uninformed_large_trade_fraction
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
-    let dv_bps = spec.fundamental_value_range_bps.max_val(S::from_f64(1.0));
-    let q_ratio = spec.block_to_small_size_ratio.max_val(S::from_f64(1.2));
+    let alpha = spec.information_event_probability;
+    let mu = spec.informed_trader_fraction;
+    let xi = spec.uninformed_large_trade_fraction;
+    let dv_bps = spec.fundamental_value_range_bps;
+    let q_ratio = spec.block_to_small_size_ratio;
+    if !probability(alpha)
+        || !probability(mu)
+        || alpha.val() * mu.val() >= 1.
+        || !positive(xi)
+        || xi.val() >= 1.
+        || !positive(dv_bps)
+        || !q_ratio.all_lanes_finite()
+        || q_ratio.val() <= 1.
+    {
+        let nan = S::from_f64(f64::NAN);
+        return EasleyOHaraTradeSizeAdverseSelectionMetrics {
+            large_block_informed_posterior: nan,
+            large_block_bid_ask_spread_bps: nan,
+            small_trade_bid_ask_spread_bps: nan,
+            trade_size_spread_slope_bps: nan,
+        };
+    }
 
-    // Informed traders prefer large blocks with intensity increasing in q_ratio:
-    let inf_large_share = S::one() - S::from_f64(0.35) / q_ratio;
-    let inf_small_share = S::one() - inf_large_share;
-
-    let prob_large_inf = alpha * mu * inf_large_share;
-    let prob_large_uninf = (S::one() - alpha * mu) * xi_l;
-    let large_block_informed_posterior = prob_large_inf / (prob_large_inf + prob_large_uninf);
-
-    let prob_small_inf = alpha * mu * inf_small_share;
-    let prob_small_uninf = (S::one() - alpha * mu) * (S::one() - xi_l);
-    let small_trade_informed_posterior = prob_small_inf / (prob_small_inf + prob_small_uninf);
+    let informed = alpha * mu;
+    let large_noise = (S::one() - informed) * xi;
+    let (large_block_informed_posterior, small_trade_informed_posterior) =
+        if (q_ratio.val() - 1.) * large_noise.val() >= informed.val() {
+            (informed / (informed + large_noise), S::zero())
+        } else {
+            // Dealer break-even and r(1 - p_large) = 1 - p_small.
+            let extra = q_ratio - S::one();
+            let small = informed - extra * large_noise;
+            ((extra + small) / q_ratio, small)
+        };
 
     let large_block_bid_ask_spread_bps = large_block_informed_posterior * dv_bps;
     let small_trade_bid_ask_spread_bps = small_trade_informed_posterior * dv_bps;

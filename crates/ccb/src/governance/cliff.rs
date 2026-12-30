@@ -442,7 +442,10 @@ fn cash_total(s: &CbCliffStateV12) -> Result<ExactRatio, CbPricingError> {
             .plus(&c.clearing)
     })
 }
-fn residuals(s: &CbCliffStateV12) -> Result<(i128, i128, i128), CbPricingError> {
+fn residuals(
+    s: &CbCliffStateV12,
+    initial: &CbCliffStateV12,
+) -> Result<(i128, i128, i128), CbPricingError> {
     let pending = v11_sum(
         s.conversions
             .iter()
@@ -483,30 +486,40 @@ fn residuals(s: &CbCliffStateV12) -> Result<(i128, i128, i128), CbPricingError> 
     // Every borrow creates loan-sourced lots and every return preserves that
     // provenance; compare the recorded loan title with the complete source
     // inventory instead of the tautology shares-returned-remaining.
-    let loans = s.loans.iter().try_fold(0i128, |a, l| {
-        if l.returned > l.shares {
+    let mut tagged = BTreeMap::<&str, u64>::new();
+    for lot in &s.share_lots {
+        if let Some(id) = lot.source.strip_prefix("loan:") {
+            let count = tagged.entry(id).or_default();
+            *count = count.checked_add(lot.shares).ok_or_else(v11_numeric)?;
+        }
+    }
+    for loan in &s.loans {
+        if loan.returned > loan.shares {
             return Err(invalid("over-returned loan"));
         }
-        let source = format!("loan:{}", l.loan_id);
-        let tagged = s
-            .share_lots
-            .iter()
-            .filter(|lot| lot.source == source)
-            .collect::<Vec<_>>();
-        // Legacy states may predate source provenance.  They are valid open
-        // obligations; once any loan-tagged lot exists, however, its quantity
-        // must close exactly against the recorded loan title.
-        let mismatch = if tagged.is_empty() {
-            0
-        } else {
-            let backed = tagged.iter().try_fold(0u64, |n, lot| {
-                n.checked_add(lot.shares).ok_or_else(v11_numeric)
-            })?;
-            i128::from(l.shares) - i128::from(backed)
+        // Only an agreement that was already untagged at inception may
+        // have no source inventory. A checkpoint cannot erase all its tags.
+        let id = loan.loan_id.as_str();
+        let closes = match tagged.remove(id) {
+            Some(qty) => qty == loan.shares,
+            None => {
+                initial.loans.iter().any(|l| l.loan_id == id)
+                    && !initial
+                        .share_lots
+                        .iter()
+                        .any(|l| l.source.strip_prefix("loan:") == Some(id))
+            }
         };
-        a.checked_add(mismatch).ok_or_else(v11_numeric)
-    })?;
-    Ok((title, bonds, loans))
+        if !closes {
+            return Err(invalid(
+                "cliff loan conservation failed for source quantity",
+            ));
+        }
+    }
+    if !tagged.is_empty() {
+        return Err(invalid("cliff title conservation failed for unknown loan"));
+    }
+    Ok((title, bonds, 0))
 }
 fn conversion_clocks<'a>(
     c: &ResolvedConvertibleBond,
@@ -612,6 +625,8 @@ fn check(
         .iter()
         .chain([&cfg.issuer, &cfg.fee_recipient])
         .chain(s.active_units.keys())
+        .chain(s.conversions.iter().map(|c| &c.owner))
+        .chain(s.redemptions.iter().map(|r| &r.owner))
         .chain(
             s.share_lots
                 .iter()
@@ -636,12 +651,17 @@ fn check(
     for pending in &s.conversions {
         conversion_clocks(c, cfg, &pending.accepted_at)?;
         let c = pending;
-        if cfg.conversion_clocks.get(&c.accepted_at)
-            != Some(&(
-                c.registration_at.clone(),
-                c.sale_eligible_at.clone(),
-                c.return_eligible_at.clone(),
-            ))
+        if c.units == 0
+            || !c.units.is_multiple_of(cfg.rules.conversion_lot)
+            || s.last_at.as_ref().is_some_and(|at| {
+                c.accepted_at > *at || ((c.registered || c.cash_paid) && c.registration_at > *at)
+            })
+            || cfg.conversion_clocks.get(&c.accepted_at)
+                != Some(&(
+                    c.registration_at.clone(),
+                    c.sale_eligible_at.clone(),
+                    c.return_eligible_at.clone(),
+                ))
             || c.principal_fen.checked()?
                 != cfg.principal_per_unit_fen.times(&q(u128::from(c.units)))?
             || c.strike_fen.checked()? != cfg.strike_fen.checked()?
@@ -704,7 +724,22 @@ fn check(
             a.checked()?;
         }
     }
+    for (borrower, (lender, limit)) in &cfg.credit_lines {
+        limit.checked()?;
+        if borrower == lender || !s.cash.contains_key(borrower) || !s.cash.contains_key(lender) {
+            return Err(invalid("invalid funded credit line"));
+        }
+    }
     for (actor, cash) in &s.cash {
+        if cash.credit_principal.numerator != 0 {
+            let (_, limit) = cfg
+                .credit_lines
+                .get(actor)
+                .ok_or_else(|| invalid("credit debt lacks its line"))?;
+            if v11_ratio_cmp(&cash.credit_principal, limit)?.is_gt() {
+                return Err(invalid("credit debt exceeds its line"));
+            }
+        }
         let restricted = s
             .loans
             .iter()
@@ -737,7 +772,10 @@ fn check(
         return Err(invalid("cliff retirement/provenance does not close"));
     }
     for r in &s.redemptions {
-        if r.gross_fen.checked()? != cfg.redemption_per_unit_fen.times(&q(u128::from(r.units)))?
+        if r.units == 0
+            || v11_ratio_cmp(&r.tax_fee_fen, &r.gross_fen)?.is_gt()
+            || r.gross_fen.checked()?
+                != cfg.redemption_per_unit_fen.times(&q(u128::from(r.units)))?
             || r.tax_fee_fen.checked()?
                 != cfg
                     .redemption_tax_fee_per_unit_fen
@@ -759,7 +797,7 @@ fn check(
             a.checked()?;
         }
     }
-    if residuals(s)? != (0, 0, 0) {
+    if residuals(s, &cfg.initial)? != (0, 0, 0) {
         return Err(invalid("cliff bond/title/loan conservation"));
     }
     if !cash_total(s)?
@@ -839,27 +877,27 @@ fn transfer(
     Ok(())
 }
 
-fn cliff_calendar(
-    regime: CbCliffRegimeV12,
-) -> Result<crate::calendar::ChinaExchangeCalendar, CbPricingError> {
-    match regime {
-        CbCliffRegimeV12::SsePublic2022 | CbCliffRegimeV12::SsePublic2025 => {
-            crate::calendar::ChinaExchangeCalendar::sse_2005_2035().map_err(CbPricingError::from)
-        }
-        CbCliffRegimeV12::SzsePublic2022 | CbCliffRegimeV12::SzsePublic2025 => {
-            crate::calendar::ChinaExchangeCalendar::szse_2005_2035().map_err(CbPricingError::from)
-        }
-    }
-}
-
 struct TitleRequest<'a> {
     from: &'a ActorIdV11,
     to: &'a ActorIdV11,
     qty: u64,
     at: &'a CbCliffInstantV12,
     returning: bool,
-    borrowed: bool,
-    calendar: &'a crate::calendar::ChinaExchangeCalendar,
+    sale_calendar: Option<&'a crate::calendar::ChinaExchangeCalendar>,
+}
+
+fn eligible_title(
+    lot: &CbCliffShareLotV12,
+    owner: &ActorIdV11,
+    at: &CbCliffInstantV12,
+    returning: bool,
+) -> bool {
+    let eligible = if returning {
+        &lot.return_eligible_at
+    } else {
+        &lot.sale_eligible_at
+    };
+    &lot.owner == owner && !lot.encumbered && lot.registered_at <= *at && eligible <= at
 }
 
 fn title(s: &mut CbCliffStateV12, request: &TitleRequest<'_>) -> Result<(), CbPricingError> {
@@ -870,16 +908,10 @@ fn title(s: &mut CbCliffStateV12, request: &TitleRequest<'_>) -> Result<(), CbPr
     let mut moved = vec![];
     for i in indices {
         let l = &mut s.share_lots[i];
-        let eligible = if request.returning {
-            &l.return_eligible_at
-        } else {
-            &l.sale_eligible_at
-        };
-        if &l.owner != request.from
-            || l.encumbered
-            || l.registered_at > *request.at
-            || eligible > request.at
-        {
+        if left == 0 {
+            break;
+        }
+        if !eligible_title(l, request.from, request.at, request.returning) {
             continue;
         }
         let take = left.min(l.shares);
@@ -893,9 +925,8 @@ fn title(s: &mut CbCliffStateV12, request: &TitleRequest<'_>) -> Result<(), CbPr
         lot.owner = request.to.clone();
         lot.beneficial_owner = request.to.clone();
         lot.lot_id = format!("{}:move:{}:{}", l.lot_id, base_len, moved.len());
-        if !request.borrowed {
-            let next_session = request
-                .calendar
+        if let Some(calendar) = request.sale_calendar {
+            let next_session = calendar
                 .advance_business_days(request.at.date, 1)
                 .map_err(CbPricingError::from)?;
             lot.sale_eligible_at = CbCliffInstantV12 {
@@ -976,11 +1007,12 @@ fn price_check(
     }
     let mut bid = None;
     let mut ask = None;
-    for quote in n
-        .quotes
-        .iter()
-        .filter(|x| x.bond && x.from <= n.at && x.through >= n.at)
-    {
+    for quote in n.quotes.iter().filter(|x| {
+        x.bond
+            && x.from <= n.at
+            && x.through >= n.at
+            && s.quote_filled.get(&x.quote_id).copied().unwrap_or_default() < x.depth
+    }) {
         let dest = if quote.ask { &mut ask } else { &mut bid };
         if dest.as_ref().is_none_or(|x| {
             v11_ratio_cmp(&quote.price_fen, x)
@@ -1085,21 +1117,6 @@ fn fill(
     actor: &ActorIdV11,
     id: &str,
     units: u64,
-    forced: bool,
-) -> Result<(), CbPricingError> {
-    fill_inner(c, cfg, s, n, actor, id, units, forced, None)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fill_inner(
-    c: &ResolvedConvertibleBond,
-    cfg: &CbCliffConfigV12,
-    s: &mut CbCliffStateV12,
-    n: &CbCliffNodeV12,
-    actor: &ActorIdV11,
-    id: &str,
-    units: u64,
-    forced: bool,
     forced_loan_id: Option<&str>,
 ) -> Result<(), CbPricingError> {
     let quote = n
@@ -1159,9 +1176,7 @@ fn fill_inner(
         return Err(inst_action("invalid bond lot/odd-lot sale"));
     }
     let amount = quote.price_fen.times(&q(u128::from(units)))?;
-    if forced {
-        let loan_id = forced_loan_id
-            .ok_or_else(|| invalid("compulsory buy-in must identify the due loan"))?;
+    if let Some(loan_id) = forced_loan_id {
         let loan_index = s
             .loans
             .iter()
@@ -1199,18 +1214,7 @@ fn fill_inner(
         *b = b.checked_add(units).ok_or_else(v11_numeric)?;
         halt(c, cfg, s, n, &quote.price_fen)?;
     } else {
-        let calendar = cliff_calendar(cfg.rules.regime)?;
-        let loan_titles = |state: &CbCliffStateV12| {
-            let mut quantities = BTreeMap::<String, u64>::new();
-            for lot in &state.share_lots {
-                if lot.owner == *seller && lot.source.starts_with("loan:") {
-                    let q = quantities.entry(lot.source.clone()).or_default();
-                    *q = q.checked_add(lot.shares).ok_or_else(v11_numeric)?;
-                }
-            }
-            Ok::<_, CbPricingError>(quantities)
-        };
-        let before_titles = loan_titles(s)?;
+        let before = s.share_lots.len();
         title(
             s,
             &TitleRequest {
@@ -1219,25 +1223,23 @@ fn fill_inner(
                 qty: units,
                 at: &n.at,
                 returning: false,
-                borrowed: false,
-                calendar: &calendar,
+                sale_calendar: Some(&c.calendar),
             },
         )?;
-        let after_titles = loan_titles(s)?;
-        for (source, before) in before_titles {
-            let consumed = before
-                .checked_sub(after_titles.get(&source).copied().unwrap_or(0))
-                .ok_or_else(|| invalid("loan title increased during sale"))?;
-            if consumed == 0 {
+        // A loan source follows the shares, but only the original borrower
+        // has to restrict short-sale proceeds. Later owners sell ordinary stock.
+        for lot in &s.share_lots[before..] {
+            let Some(id) = lot.source.strip_prefix("loan:") else {
                 continue;
-            }
-            let loan_id = source.strip_prefix("loan:").expect("filtered loan source");
-            let loan = s
+            };
+            let Some(loan) = s
                 .loans
                 .iter_mut()
-                .find(|loan| loan.loan_id == loan_id && &loan.borrower == seller)
-                .ok_or_else(|| invalid("sold loan title lacks its loan"))?;
-            let restricted = quote.price_fen.times(&q(u128::from(consumed)))?;
+                .find(|l| l.loan_id == id && &l.borrower == seller && l.returned < l.shares)
+            else {
+                continue;
+            };
+            let restricted = quote.price_fen.times(&q(u128::from(lot.shares)))?;
             let cash = s.cash.get_mut(seller).expect("validated seller");
             cash.free = cash.free.minus(&restricted)?;
             cash.restricted = cash.restricted.plus(&restricted)?;
@@ -1449,17 +1451,7 @@ fn return_loan(
     n: &CbCliffNodeV12,
     i: usize,
     shares: u64,
-    regime: CbCliffRegimeV12,
-) -> Result<(), CbPricingError> {
-    return_loan_release(s, n, i, shares, None, regime)
-}
-fn return_loan_release(
-    s: &mut CbCliffStateV12,
-    n: &CbCliffNodeV12,
-    i: usize,
-    shares: u64,
     proceeds_release: Option<ExactRatio>,
-    regime: CbCliffRegimeV12,
 ) -> Result<(), CbPricingError> {
     let l = s.loans[i].clone();
     let left = l.shares - l.returned;
@@ -1471,7 +1463,6 @@ fn return_loan_release(
     {
         return Err(inst_action("unavailable loan return"));
     }
-    let calendar = cliff_calendar(regime)?;
     title(
         s,
         &TitleRequest {
@@ -1480,12 +1471,14 @@ fn return_loan_release(
             qty: shares,
             at: &n.at,
             returning: true,
-            borrowed: true,
-            calendar: &calendar,
+            sale_calendar: None,
         },
     )?;
     let f = ExactRatio::new(u128::from(shares), u128::from(left))?;
-    let r = proceeds_release.unwrap_or(l.restricted_proceeds_fen.times(&f)?);
+    let r = match proceeds_release {
+        Some(release) => release,
+        None => l.restricted_proceeds_fen.times(&f)?,
+    };
     let m = l.margin_fen.times(&f)?;
     let a = s.cash.get_mut(&l.borrower).expect("validated borrower");
     a.restricted = a.restricted.minus(&r)?;
@@ -1530,7 +1523,7 @@ fn act(
     match action {
         CbCliffActionV12::Wait => {}
         CbCliffActionV12::HitQuote { quote_id, units } => {
-            fill(c, cfg, s, n, a, quote_id, *units, false)?
+            fill(c, cfg, s, n, a, quote_id, *units, None)?
         }
         CbCliffActionV12::SubmitOrder(o) => {
             if &o.actor != a
@@ -1573,7 +1566,7 @@ fn act(
                 exec_units -= exec_units % cfg.rules.bond_buy_lot;
             }
             if exec_units > 0 {
-                fill(c, cfg, s, n, a, &o.quote_id, exec_units, false)?;
+                fill(c, cfg, s, n, a, &o.quote_id, exec_units, None)?;
             }
             let mut done = o.clone();
             // A cancelled IOC retains its unfilled quantity; it is never a live order.
@@ -1616,7 +1609,7 @@ fn act(
             cash.restricted = cash.restricted.minus(&take)?;
             cash.free = cash.free.plus(&take)?;
             s.loans[i].restricted_proceeds_fen = l.restricted_proceeds_fen.minus(&take)?;
-            fill(c, cfg, s, n, a, quote_id, *shares, false)?;
+            fill(c, cfg, s, n, a, quote_id, *shares, None)?;
             let allocation = l.restricted_proceeds_fen.times(&ExactRatio::new(
                 u128::from(*shares),
                 u128::from(l.shares - l.returned),
@@ -1626,7 +1619,7 @@ fn act(
             } else {
                 z()
             };
-            return_loan_release(s, n, i, *shares, Some(release), cfg.rules.regime)?;
+            return_loan(s, n, i, *shares, Some(release))?;
         }
         CbCliffActionV12::CancelOrder { .. } => {
             return Err(inst_action("IOC order has no live cancellation"));
@@ -1708,7 +1701,6 @@ fn act(
                 return Err(inst_action("stock-loan source suspended"));
             }
             let before_lots = s.share_lots.len();
-            let calendar = cliff_calendar(cfg.rules.regime)?;
             title(
                 s,
                 &TitleRequest {
@@ -1717,8 +1709,7 @@ fn act(
                     qty: l.shares,
                     at: &n.at,
                     returning: false,
-                    borrowed: true,
-                    calendar: &calendar,
+                    sale_calendar: None,
                 },
             )?;
             for lot in &mut s.share_lots[before_lots..] {
@@ -1733,7 +1724,12 @@ fn act(
                 .position(|x| &x.loan_id == loan_id)
                 .ok_or_else(|| invalid("unknown loan"))?;
             let l = s.loans[i].clone();
-            if &l.lender != a || l.decision_at != n.at || l.recalled || l.extended {
+            if &l.lender != a
+                || l.decision_at != n.at
+                || l.returned == l.shares
+                || l.recalled
+                || l.extended
+            {
                 return Err(inst_action("unavailable recall/extension"));
             }
             if matches!(action, CbCliffActionV12::Recall { .. }) {
@@ -1755,7 +1751,7 @@ fn act(
                 .iter()
                 .position(|x| &x.loan_id == loan_id && &x.borrower == a)
                 .ok_or_else(|| inst_action("unknown borrower loan"))?;
-            return_loan(s, n, i, *shares, cfg.rules.regime)?;
+            return_loan(s, n, i, *shares, None)?;
         }
         CbCliffActionV12::PostMargin {
             loan_id,
@@ -1801,6 +1797,13 @@ fn act(
     }
     Ok(())
 }
+fn mandatory(result: Result<(), CbPricingError>, message: &str) -> Result<(), CbPricingError> {
+    match result {
+        Err(e) if is_infeasible_institutional(&e) => Err(v11_tail(message)),
+        other => other,
+    }
+}
+
 fn finish(
     c: &ResolvedConvertibleBond,
     cfg: &CbCliffConfigV12,
@@ -1855,40 +1858,49 @@ fn finish(
             continue;
         }
         let qty = l.shares - l.returned;
-        let mut attempt = s.clone();
-        if return_loan(&mut attempt, n, i, qty, cfg.rules.regime).is_ok() {
-            s = attempt;
-            continue;
-        }
-        let id = n
-            .buyin_quote_id
-            .as_deref()
-            .ok_or_else(|| v11_tail("due stock loan lacks funded buy-in continuation"))?;
-        let quote = n
-            .quotes
+        let shortfall = s
+            .share_lots
             .iter()
-            .find(|q| q.quote_id == id)
-            .ok_or_else(|| invalid("unknown buy-in book"))?;
-        if quote.bond || !quote.ask {
-            return Err(invalid("buy-in requires stock ask"));
+            .filter(|lot| eligible_title(lot, &l.borrower, &n.at, true))
+            .fold(qty, |left, lot| left.saturating_sub(lot.shares));
+        if shortfall > 0 {
+            let id = n
+                .buyin_quote_id
+                .as_deref()
+                .ok_or_else(|| v11_tail("due stock loan lacks funded buy-in continuation"))?;
+            let quote = n
+                .quotes
+                .iter()
+                .find(|q| q.quote_id == id)
+                .ok_or_else(|| invalid("unknown buy-in book"))?;
+            if quote.bond || !quote.ask {
+                return Err(invalid("buy-in requires stock ask"));
+            }
+            mandatory(
+                fill(
+                    c,
+                    cfg,
+                    &mut s,
+                    n,
+                    &l.borrower,
+                    id,
+                    shortfall,
+                    Some(&l.loan_id),
+                ),
+                "unfunded/exhausted mandatory buy-in",
+            )?;
         }
-        fill_inner(
-            c,
-            cfg,
-            &mut s,
-            n,
-            &l.borrower,
-            id,
-            qty,
-            true,
-            Some(&l.loan_id),
-        )
-        .map_err(|_| v11_tail("unfunded/exhausted mandatory buy-in"))?;
-        return_loan(&mut s, n, i, qty, cfg.rules.regime)
-            .map_err(|_| v11_tail("buy-in title cannot meet return"))?;
-        transfer(&mut s, &l.borrower, &l.service_actor, &l.buyin_charge_fen)
-            .map_err(|_| v11_tail("unfunded buy-in charge"))?;
-        s.loans[i].forced_buyin = true;
+        mandatory(
+            return_loan(&mut s, n, i, qty, None),
+            "buy-in title cannot meet return",
+        )?;
+        if shortfall > 0 {
+            mandatory(
+                transfer(&mut s, &l.borrower, &l.service_actor, &l.buyin_charge_fen),
+                "unfunded buy-in charge",
+            )?;
+            s.loans[i].forced_buyin = true;
+        }
     }
     s.last_at = Some(n.at.clone());
     normalize(&mut s)?;
@@ -1914,15 +1926,14 @@ pub fn advance_cb_redemption_cliff_state_v12(
         act(c, cfg, &mut s, n, a, action)?;
     }
     let state = finish(c, cfg, &s, n)?;
-    let cash_residual_fen = cv(&cash_total(&state)?)?.checked_sub(&cv(&before)?)?;
-    let (title_residual, bond_residual, loan_residual) = residuals(&state)?;
-    if cash_residual_fen.numerator != 0 {
+    let (title_residual, bond_residual, loan_residual) = residuals(&state, &cfg.initial)?;
+    if !cash_total(&state)?.checked_cmp(&before)?.is_eq() {
         return Err(invalid("cliff cash conservation"));
     }
     Ok(CbCliffTransitionV12 {
         passive_loss_fen: state.passive_loss_fen.clone(),
         state,
-        cash_residual_fen,
+        cash_residual_fen: ExactValueV11::from_fen(0)?,
         title_residual,
         bond_residual,
         loan_residual,
@@ -2053,10 +2064,8 @@ fn game<'a>(
     let ats = nodes
         .iter()
         .map(|n| {
-            let index = times
-                .iter()
-                .filter(|t| t.date == n.at.date && *t < &n.at)
-                .count();
+            let index = times.partition_point(|t| *t < n.at)
+                - times.partition_point(|t| t.date < n.at.date);
             Ok(InstitutionalInstant {
                 date: n.at.date,
                 phase: 0,

@@ -1,7 +1,70 @@
 //! Black's option on a forward CDS spread, including front-end protection.
-use crate::{SurvivalProbabilityCurve, discounted_annuity};
-use ql_ad::Real;
+//!
+//! Invalid inputs to the time-only spread reports produce NaN in affected
+//! amounts. Misaligned profile arrays give empty projected vectors. Signed
+//! notionals scale the cash marks. Discount rates may have either sign
+//! unless a stochastic rate model explicitly requires a nonnegative state.
+use crate::{
+    SurvivalProbabilityCurve, discounted_annuity, structural_and_migration::discounted_fraction,
+};
+use ql_ad::{Real, ScaledJetCoeff, sum_products};
 use ql_curves::YieldTermStructure;
+
+// Compact reports have no error channel. Keep valid zero boundaries and
+// propagate unavailable quantities instead of inventing a market quote.
+fn within<T: Real>(x: T, low: f64, high: f64) -> bool {
+    x.all_lanes_finite() && (low..=high).contains(&x.val())
+}
+
+fn bounded<T: Real>(x: T, low: f64, high: f64) -> T {
+    if within(x, low, high) {
+        x
+    } else {
+        T::from_f64(f64::NAN)
+    }
+}
+
+fn positive<T: Real>(x: T) -> T {
+    if x.val() > 0. && x.all_lanes_finite() {
+        x
+    } else {
+        T::from_f64(f64::NAN)
+    }
+}
+
+fn finite<T: Real>(x: T) -> T {
+    bounded(x, f64::MIN, f64::MAX)
+}
+
+fn nonnegative<T: Real>(x: T) -> T {
+    bounded(x, 0., f64::MAX)
+}
+
+fn fraction<T: Real>(x: T) -> T {
+    bounded(x, 0., 1.)
+}
+
+fn ordered_times<T: Real>(times: &[T]) -> bool {
+    !times.is_empty()
+        && times.iter().all(Real::all_lanes_finite)
+        && times.windows(2).all(|w| w[0].val() <= w[1].val())
+}
+
+fn aligned_profile<T: Real>(times: &[T], profiles: &[&[T]]) -> bool {
+    ordered_times(times)
+        && times[0].val() >= 0.
+        && profiles.iter().all(|values| {
+            values.len() == times.len()
+                && values.iter().all(|x| x.all_lanes_finite() && x.val() >= 0.)
+        })
+}
+
+fn compatible_curve<T: Real>(
+    discount: &impl YieldTermStructure<T>,
+    credit: &SurvivalProbabilityCurve<T>,
+) -> bool {
+    discount.reference_date() == credit.reference_date && credit.validate_nodes().is_ok()
+}
 
 /// Black (1976) CDS option.  `risky_annuity` is the PV of one unit of
 /// running spread, `default_prob_to_expiry` is the cumulative default
@@ -21,42 +84,127 @@ pub fn black_cds_option_price<T: Real>(
     is_payer: bool,
     knocks_out: bool,
 ) -> T {
-    let sqrt_t = expiry.max_val(T::zero()).sqrt();
-    let std = vol.abs() * sqrt_t;
-    let intrinsic = if is_payer {
-        (forward_spread - strike_spread).max_val(T::zero())
-    } else {
-        (strike_spread - forward_spread).max_val(T::zero())
-    };
-    let option = if std.val() == 0.0 || forward_spread.val() <= 0.0 || strike_spread.val() <= 0.0 {
-        let moneyness = forward_spread - strike_spread;
-        if vol.val() == 0.0
-            && expiry.val() > 0.0
-            && forward_spread.val() > 0.0
-            && strike_spread.val() > 0.0
-            && moneyness.val() == 0.0
-            && !moneyness.has_nonzero_derivative_lanes()
-        {
-            // Fixed-ATM right vega of the spread leg; FEP is unchanged below.
-            risky_annuity * vol * forward_spread * (expiry / std::f64::consts::TAU).sqrt()
-        } else {
-            risky_annuity * intrinsic
-        }
-    } else {
-        let d1 = ((forward_spread / strike_spread).ln() + std * std * 0.5) / std;
-        let d2 = d1 - std;
-        if is_payer {
-            risky_annuity * (forward_spread * d1.norm_cdf() - strike_spread * d2.norm_cdf())
-        } else {
-            risky_annuity * (strike_spread * (-d2).norm_cdf() - forward_spread * (-d1).norm_cdf())
-        }
-    } * notional;
-    let fep = if !knocks_out && is_payer {
-        notional * (T::one() - recovery) * default_prob_to_expiry * discount_to_expiry
+    let add_protection = !knocks_out && is_payer;
+    if !notional.all_lanes_finite()
+        || (add_protection
+            && (!within(recovery, 0., 1.)
+                || !within(default_prob_to_expiry, 0., 1.)
+                || !within(discount_to_expiry, 0., f64::MAX)))
+        || [risky_annuity, forward_spread, strike_spread, vol, expiry]
+            .into_iter()
+            .any(|x| !within(x, 0., f64::MAX))
+    {
+        return T::from_f64(f64::NAN);
+    }
+    let option = cash_spread_payoff(
+        forward_spread,
+        strike_spread,
+        risky_annuity,
+        vol,
+        expiry,
+        is_payer,
+        notional,
+    );
+    let fep = if add_protection {
+        exercise_protection(
+            notional,
+            recovery,
+            default_prob_to_expiry,
+            discount_to_expiry,
+        )
     } else {
         T::zero()
     };
     option + fep
+}
+
+pub(super) fn exercise_protection<T: Real>(notional: T, recovery: T, pd: T, df: T) -> T {
+    sum_products(&[(
+        ScaledJetCoeff::from_f64(1.),
+        [notional, T::one() - recovery, pd, df],
+    )])
+}
+
+// Supply the cash annuity to Black so a small tail can survive in currency.
+// Keep the unit calculation if the cash annuity itself is out of range.
+pub(super) fn cash_spread_payoff<T: Real>(
+    forward: T,
+    strike: T,
+    annuity: T,
+    vol: T,
+    expiry: T,
+    payer: bool,
+    notional: T,
+) -> T {
+    if (annuity.val() * notional.val()).is_normal() {
+        black_spread_payoff(forward, strike, annuity * notional, vol, expiry, payer)
+    } else {
+        black_spread_payoff(forward, strike, annuity, vol, expiry, payer) * notional
+    }
+}
+
+pub(super) fn black_spread_payoff<T: Real>(
+    forward_spread: T,
+    strike_spread: T,
+    risky_annuity: T,
+    vol: T,
+    expiry: T,
+    is_payer: bool,
+) -> T {
+    black_spread_with_gap(
+        forward_spread,
+        strike_spread,
+        forward_spread - strike_spread,
+        risky_annuity,
+        vol,
+        expiry,
+        is_payer,
+    )
+}
+
+fn black_spread_with_gap<T: Real>(
+    forward_spread: T,
+    strike_spread: T,
+    gap: T,
+    risky_annuity: T,
+    vol: T,
+    expiry: T,
+    is_payer: bool,
+) -> T {
+    if vol.val() == 0.
+        && expiry.val() > 0.
+        && gap.val() == 0.
+        && (forward_spread.val() <= 0. || !forward_spread.same_value_and_risk(&strike_spread))
+    {
+        return risky_annuity * (if is_payer { gap } else { -gap }).max_val(T::zero());
+    }
+    ql_vol::black76_price_with_difference(
+        forward_spread,
+        strike_spread,
+        gap,
+        if vol.val() < 0. { -vol } else { vol },
+        expiry,
+        risky_annuity,
+        is_payer,
+    )
+}
+
+// At par the loss and surviving-notional adjustment can both be smaller
+// than one ulp of spread. Net all four amounts before rounding to cash.
+pub(super) fn index_exercise_cash<T: Real>(
+    protection: T,
+    fep: T,
+    annuity: T,
+    strike: T,
+    adjustment: T,
+) -> T {
+    let one = ScaledJetCoeff::from_f64(1.);
+    sum_products(&[
+        (one, [protection, T::one()]),
+        (one, [fep, T::one()]),
+        (-one, [strike, annuity]),
+        (-one, [adjustment, annuity]),
+    ])
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,8 +214,12 @@ pub struct CdsSwaptionSpec<T: Real = f64> {
     pub option_expiry: f64,
     pub maturity: f64,
     pub recovery: T,
+    /// Underlying coupon for identification. This running-spread option
+    /// uses the contractual strike directly in the payoff.
     pub running_spread: T,
     pub vol: T,
+    /// Nondecreasing absolute curve times. Only payments strictly after exercise
+    /// through maturity enter the forward. A duplicate date adds no accrual.
     pub payment_times: Vec<f64>,
     pub knocks_out_on_default: bool,
     pub is_payer: bool,
@@ -75,10 +227,52 @@ pub struct CdsSwaptionSpec<T: Real = f64> {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CdsSwaptionValuation<T: Real> {
     pub npv: T,
+    /// Includes the loss adjustment for a non-knockout payer. The option
+    /// itself uses the unadjusted spread plus a separate default payment.
     pub forward_spread: T,
     pub risky_annuity: T,
     pub protection_pv: T,
+    /// Discounted front-end protection per unit notional, zero for a receiver.
     pub fep: T,
+}
+
+fn forward_payments<'a, T: Real>(
+    times: &'a [f64],
+    expiry: f64,
+    maturity: f64,
+    discount: &'a impl YieldTermStructure<T>,
+) -> impl Iterator<Item = (f64, T)> + 'a {
+    times
+        .iter()
+        .copied()
+        .filter(move |&t| t > expiry && t <= maturity)
+        .map(move |t| (t, discount.discount_factor(t)))
+}
+
+fn swaption_legs<T: Real>(
+    expiry: f64,
+    recovery: T,
+    credit: &SurvivalProbabilityCurve<T>,
+    payments: impl Iterator<Item = (f64, T)>,
+) -> (T, T, T) {
+    let survival = credit.survival_probability(expiry);
+    let (mut prev_t, mut prev_surv) = (expiry, survival);
+    let (mut prot, mut ann) = (T::zero(), T::zero());
+    for (t, df) in payments {
+        let surv = credit.survival_probability(t);
+        prot += (T::one() - recovery) * df * credit.default_probability(prev_t, t);
+        ann += df * (t - prev_t) * (prev_surv + surv) * 0.5;
+        (prev_t, prev_surv) = (t, surv);
+    }
+    (prot, ann, survival)
+}
+
+pub(crate) fn unit_spread<T: Real>(cash: T, annuity: T) -> T {
+    if annuity.val() > 0.0 {
+        cash / annuity
+    } else {
+        T::zero()
+    }
 }
 
 pub fn price_cds_swaption_from_curves<T: Real>(
@@ -87,43 +281,44 @@ pub fn price_cds_swaption_from_curves<T: Real>(
     credit: &crate::SurvivalProbabilityCurve<T>,
 ) -> CdsSwaptionValuation<T> {
     let te = s.option_expiry;
-    let mut prot = T::zero();
-    let mut ann = T::zero();
-    let surv_te = credit.survival_probability(te);
-    let df_te = discount.discount_factor(te);
-    let mut prev_surv = surv_te;
-    let mut prev_t = te;
-    for &t in &s.payment_times {
-        if t <= te || t > s.maturity + 1e-12 {
-            continue;
-        }
-        let dt = (t - prev_t).max(0.0);
-        let surv = credit.survival_probability(t);
-        let df = discount.discount_factor(t);
-        prot += (T::one() - s.recovery) * df * (prev_surv - surv);
-        ann += df * T::from_f64(dt) * (prev_surv + surv) * 0.5;
-        prev_surv = surv;
-        prev_t = t;
+    if !te.is_finite()
+        || te < 0.
+        || !s.maturity.is_finite()
+        || s.maturity <= te
+        || !ordered_times(&s.payment_times)
+        || !compatible_curve(discount, credit)
+        || !within(s.recovery, 0., 1.)
+    {
+        let nan = T::from_f64(f64::NAN);
+        return CdsSwaptionValuation {
+            npv: nan,
+            forward_spread: nan,
+            risky_annuity: nan,
+            protection_pv: nan,
+            fep: nan,
+        };
     }
-    let fep = if s.knocks_out_on_default {
+    let payments = forward_payments(&s.payment_times, te, s.maturity, discount);
+    let (prot, ann, _) = swaption_legs(te, s.recovery, credit, payments);
+    let pd = credit.default_probability(0.0, te);
+    let df_te = discount.discount_factor(te);
+    let fep = if s.knocks_out_on_default || !s.is_payer {
         T::zero()
     } else {
-        (T::one() - s.recovery) * df_te * (T::one() - surv_te)
+        exercise_protection(T::one(), s.recovery, pd, df_te)
     };
 
-    let ann_safe = ann.max_val(T::from_f64(1e-14));
-    let eff_fwd = (prot + fep) / ann_safe;
     // Black is written on the survival-conditional spread.  Front-end
     // protection is an additive payoff for a non-knockout payer; putting it
     // into the forward and then also treating the option as knockout would
     // incorrectly truncate that payoff at the strike.
     let npv = black_cds_option_price(
-        prot / ann_safe,
+        unit_spread(prot, ann),
         s.strike_spread,
         ann,
         s.vol,
         T::from_f64(te),
-        T::one() - surv_te,
+        pd,
         df_te,
         s.recovery,
         s.notional,
@@ -132,7 +327,7 @@ pub fn price_cds_swaption_from_curves<T: Real>(
     );
     CdsSwaptionValuation {
         npv,
-        forward_spread: eff_fwd,
+        forward_spread: unit_spread(prot + fep, ann),
         risky_annuity: ann,
         protection_pv: prot,
         fep,
@@ -146,7 +341,9 @@ pub struct IndexCdsSwaptionSpec<T: Real = f64> {
     pub strike_spread: T,
     pub option_expiry: f64,
     pub maturity: f64,
+    /// Absolute curve times, as in [`CdsSwaptionSpec`].
     pub payment_times: Vec<f64>,
+    /// One strictly positive weight and one recovery for each survival curve.
     pub constituent_weights: Vec<f64>,
     pub constituent_recoveries: Vec<T>,
     pub vol: T,
@@ -156,6 +353,7 @@ pub struct IndexCdsSwaptionSpec<T: Real = f64> {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct IndexCdsSwaptionValuation<T: Real> {
     pub npv: T,
+    /// Zero if the annuity vanishes. The cash valuation still includes any loss at exercise.
     pub fep_adjusted_forward_spread: T,
     pub adjusted_strike_spread: T,
     pub pool_risky_annuity: T,
@@ -163,87 +361,87 @@ pub struct IndexCdsSwaptionValuation<T: Real> {
     pub pool_fep_pv: T,
     pub expected_surviving_factor: T,
 }
+/// Market Black approximation on the loss-adjusted index spread. Front-end
+/// protection enters the exercise decision for both payer and receiver.
+/// For a separate all-name default event use [`price_morini_brigo_credit_index_option`].
 pub fn price_index_cds_swaption<T: Real>(
     s: &IndexCdsSwaptionSpec<T>,
     discount: &impl ql_curves::YieldTermStructure<T>,
     curves: &[crate::SurvivalProbabilityCurve<T>],
 ) -> IndexCdsSwaptionValuation<T> {
-    let n = curves
-        .len()
-        .min(s.constituent_weights.len())
-        .min(s.constituent_recoveries.len());
-    if n == 0 {
+    let weights = &s.constituent_weights;
+    if curves.len() != weights.len()
+        || curves.len() != s.constituent_recoveries.len()
+        || curves.is_empty()
+        || !ordered_times(&s.payment_times)
+        || !s.option_expiry.is_finite()
+        || s.option_expiry < 0.
+        || !s.maturity.is_finite()
+        || s.maturity <= s.option_expiry
+        || weights.iter().any(|w| !w.is_finite() || *w <= 0.)
+        || s.constituent_recoveries.iter().any(|&r| !within(r, 0., 1.))
+        || curves
+            .iter()
+            .any(|curve| !compatible_curve(discount, curve))
+    {
+        let nan = T::from_f64(f64::NAN);
         return IndexCdsSwaptionValuation {
-            npv: T::zero(),
-            fep_adjusted_forward_spread: T::zero(),
-            adjusted_strike_spread: s.strike_spread,
-            pool_risky_annuity: T::zero(),
-            pool_protection_pv: T::zero(),
-            pool_fep_pv: T::zero(),
-            expected_surviving_factor: T::zero(),
+            npv: nan,
+            fep_adjusted_forward_spread: nan,
+            adjusted_strike_spread: nan,
+            pool_risky_annuity: nan,
+            pool_protection_pv: nan,
+            pool_fep_pv: nan,
+            expected_surviving_factor: nan,
         };
     }
-    let wsum = s.constituent_weights[..n].iter().sum::<f64>().max(1e-14);
+    let mut wsum = weights.iter().sum::<f64>();
+    let mut scale = 1.0;
+    if wsum.is_infinite() {
+        scale = weights.iter().copied().fold(0.0, f64::max);
+        wsum = weights.iter().map(|w| w / scale).sum();
+    }
     let mut ann = T::zero();
     let mut prot = T::zero();
     let mut fep = T::zero();
     let mut surv = T::zero();
+    let mut defaults = T::zero();
     let te = s.option_expiry;
     let df_te = discount.discount_factor(te);
-    let mut payment_data = Vec::new();
-    let mut prev_t = te;
-    for &t in &s.payment_times {
-        if t <= te || t > s.maturity + 1e-12 {
-            continue;
-        }
-        let dt = (t - prev_t).max(0.0);
-        payment_data.push((t, dt, discount.discount_factor(t)));
-        prev_t = t;
-    }
-    for i in 0..n {
-        let w = T::from_f64(s.constituent_weights[i] / wsum);
-        let rec = s.constituent_recoveries[i];
-        let one_minus_rec = T::one() - rec;
-        let q_te = curves[i].survival_probability(te);
-        let mut c_prot = T::zero();
-        let mut c_ann = T::zero();
-        let mut prev_surv = q_te;
-        for &(t, dt, df) in &payment_data {
-            let surv_t = curves[i].survival_probability(t);
-            c_prot += one_minus_rec * df * (prev_surv - surv_t);
-            c_ann += df * T::from_f64(dt) * (prev_surv + surv_t) * 0.5;
-            prev_surv = surv_t;
-        }
+    let payment_data: Vec<_> =
+        forward_payments(&s.payment_times, te, s.maturity, discount).collect();
+    for ((curve, &weight), &rec) in curves.iter().zip(weights).zip(&s.constituent_recoveries) {
+        let w = T::from_f64(weight / scale / wsum);
+        let (c_prot, c_ann, q_te) = swaption_legs(te, rec, curve, payment_data.iter().copied());
         ann += w * c_ann;
         prot += w * c_prot;
         surv += w * q_te;
+        let pd = curve.default_probability(0.0, te);
+        defaults += w * pd;
         if s.include_fep {
-            fep += w * one_minus_rec * df_te * (T::one() - q_te);
+            fep += w * (T::one() - rec) * df_te * pd;
         }
     }
-    let ann_safe = ann.max_val(T::from_f64(1e-14));
-    let fwd = (prot + fep) / ann_safe;
-    let kadj = s.index_coupon + (s.strike_spread - s.index_coupon) * surv;
-    let npv = crate::black_cds_option_price(
-        prot / ann_safe,
-        kadj,
-        ann,
-        s.vol,
-        T::from_f64(s.option_expiry),
-        T::one() - surv,
-        df_te,
-        T::from_f64(0.4),
-        s.notional,
-        s.is_payer,
-        true,
-    ) + if s.include_fep && s.is_payer {
-        s.notional * fep
+    let k = finite(s.strike_spread);
+    let c = nonnegative(s.index_coupon);
+    let (base, adjustment) = if defaults.val() <= 0.5 {
+        (k, (c - k) * defaults)
     } else {
-        T::zero()
+        (c, (k - c) * surv)
     };
+    let kadj = base + adjustment;
+    let npv = black_spread_with_gap(
+        prot + fep,
+        kadj * ann,
+        index_exercise_cash(prot, fep, ann, base, adjustment),
+        finite(s.notional),
+        nonnegative(s.vol),
+        T::from_f64(s.option_expiry),
+        s.is_payer,
+    );
     IndexCdsSwaptionValuation {
         npv,
-        fep_adjusted_forward_spread: fwd,
+        fep_adjusted_forward_spread: unit_spread(prot + fep, ann),
         adjusted_strike_spread: kadj,
         pool_risky_annuity: ann,
         pool_protection_pv: prot,
@@ -255,12 +453,14 @@ pub fn price_index_cds_swaption<T: Real>(
 #[derive(Clone, Debug, PartialEq)]
 pub struct CmCdsMarketModelSpec<T: Real = f64> {
     pub notional: T,
+    /// Strictly increasing through every reset and its projected payments.
     pub grid_times: Vec<f64>,
     pub start_idx: usize,
     pub end_idx: usize,
     pub cm_tenor_periods: usize,
     pub participation_rate: T,
     pub lgd: T,
+    /// Indexed by the starting grid point of each projected interval.
     pub forward_cds_vols: Vec<T>,
     pub forward_cds_corr: T,
 }
@@ -275,6 +475,8 @@ pub struct CmCdsValuation<T: Real> {
     pub projected_cm_rates: Vec<T>,
 }
 
+/// Brigo's frozen-drift approximation (Proposition 2.4). The reset at
+/// grid point j−1 references payments j through j + cm_tenor_periods.
 pub fn price_cmcds_market_model<T: Real>(
     spec: &CmCdsMarketModelSpec<T>,
     discount: &impl ql_curves::YieldTermStructure<T>,
@@ -283,76 +485,93 @@ pub fn price_cmcds_market_model<T: Real>(
     let a = spec.start_idx;
     let b = spec.end_idx;
     let c = spec.cm_tenor_periods;
-    let max_idx = b + c;
-    if b <= a || spec.grid_times.len() <= max_idx || spec.forward_cds_vols.len() < max_idx {
+    let max_idx = b.saturating_add(c);
+    if b <= a
+        || spec.grid_times.len() <= max_idx
+        || spec.forward_cds_vols.len() < max_idx
+        || !compatible_curve(discount, credit)
+        || !within(spec.lgd, 0., 1.)
+        || !within(spec.forward_cds_corr, -1., 1.)
+        || spec.grid_times[a..=max_idx]
+            .iter()
+            .any(|&t| !t.is_finite() || t < 0.)
+        || spec.grid_times[a..=max_idx]
+            .windows(2)
+            .any(|w| w[1] <= w[0])
+        || spec.forward_cds_vols[a..max_idx]
+            .iter()
+            .any(|&v| !within(v, 0., f64::MAX))
+    {
+        let nan = T::from_f64(f64::NAN);
         return CmCdsValuation {
-            seller_npv: T::zero(),
-            cmcds_premium_leg_pv: T::zero(),
-            protection_leg_pv: T::zero(),
-            fair_participation_rate: T::one(),
-            convexity_adjustment_pv: T::zero(),
+            seller_npv: nan,
+            cmcds_premium_leg_pv: nan,
+            protection_leg_pv: nan,
+            fair_participation_rate: nan,
+            convexity_adjustment_pv: nan,
             projected_cm_rates: Vec::new(),
         };
     }
 
-    let mut alphas = vec![0.0; max_idx + 1];
-    let mut p_def = vec![T::one(); max_idx + 1];
-    let mut r_one = vec![T::zero(); max_idx + 1];
-    p_def[0] = discount.discount_factor(spec.grid_times[0])
-        * credit.survival_probability(spec.grid_times[0]);
-
-    let mut q_prev = credit.survival_probability(spec.grid_times[0]);
-    for k in 1..=max_idx {
-        let t_prev = spec.grid_times[k - 1];
-        let t_curr = spec.grid_times[k];
-        let alpha_k = (t_curr - t_prev).max(1e-8);
-        alphas[k] = alpha_k;
-        let q_curr_raw = credit.survival_probability(t_curr);
-        let q_curr = q_curr_raw.max_val(T::from_f64(1e-12));
-        p_def[k] = discount.discount_factor(t_curr) * q_curr;
-        r_one[k] = spec.lgd * ((q_prev.ln() - q_curr.ln()).exp_m1()) / alpha_k;
-        q_prev = q_curr_raw;
-    }
+    // Conditional on survival at the previous reset, the one-period
+    // spread times its annuity is the discounted loss. The drift ratio
+    // R / (R + LGD / alpha) equals the conditional default probability.
+    let periods: Vec<_> = (a..max_idx)
+        .map(|k| {
+            let from = spec.grid_times[k];
+            let to = spec.grid_times[k + 1];
+            let df = discount.discount_factor(to);
+            let log_survival = -credit.integrated_hazard(from, to);
+            let pd = -log_survival.exp_m1();
+            let annuity = df * (to - from);
+            (
+                annuity,
+                df * spec.lgd * pd,
+                log_survival.exp(),
+                pd,
+                spec.forward_cds_vols[k],
+            )
+        })
+        .collect();
 
     let mut prem_unscaled = T::zero();
-    let mut prem_zero_vol = T::zero();
     let mut prot_pv = T::zero();
+    let mut convexity = T::zero();
     let mut cm_rates = Vec::with_capacity(b - a);
+    let mut survival = credit.survival_probability(spec.grid_times[a]);
 
-    for j in (a + 1)..=b {
-        let t_reset = spec.grid_times[j - 1].max(0.0);
-        let mut denom = T::zero();
-        for h in j..=(j + c) {
-            denom += p_def[h] * alphas[h];
-        }
-        let denom_safe = denom.max_val(T::from_f64(1e-14));
-        let mut e_cm = T::zero();
-        let mut e_cm0 = T::zero();
+    for j in 0..b - a {
+        let t_reset = spec.grid_times[a + j];
+        let (ann_j, loss_j, q_j, _, _) = periods[j];
+        // Factor survival to the first payment out of the annuity
+        // weights, so projection still works on a distressed name.
+        let mut annuity = ann_j;
+        let mut adjusted_loss = loss_j;
+        let mut uplift = T::zero();
         let mut drift_sum = T::zero();
-        for i in j..=(j + c) {
-            let w_ji = (p_def[i] * alphas[i]) / denom_safe;
-            let sig_i = spec.forward_cds_vols[i - 1];
-            if i > j {
-                let sig_k = spec.forward_cds_vols[i - 1];
-                let r_k = r_one[i];
-                let ratio = r_k / (r_k + spec.lgd / alphas[i]).max_val(T::from_f64(1e-12));
-                drift_sum += spec.forward_cds_corr * sig_k * ratio;
-            }
-            let conv_factor = (sig_i * drift_sum * t_reset).exp();
-            e_cm += w_ji * r_one[i] * conv_factor;
-            e_cm0 += w_ji * r_one[i];
+        let mut relative = T::one();
+        for &(ann, loss, q, pd, sigma) in &periods[j + 1..=j + c] {
+            drift_sum += spec.forward_cds_corr * sigma * pd;
+            let drift = sigma * drift_sum * t_reset;
+            let cash = q_j * relative * loss;
+            adjusted_loss += cash * drift.exp();
+            uplift += cash * drift.exp_m1();
+            relative *= q;
+            annuity += relative * ann;
         }
-        cm_rates.push(e_cm);
-        let annuity_j = p_def[j] * alphas[j];
-        prem_unscaled += annuity_j * e_cm;
-        prem_zero_vol += annuity_j * e_cm0;
-        prot_pv += annuity_j * r_one[j];
+        let weight = survival * unit_spread(ann_j, annuity);
+        cm_rates.push(unit_spread(adjusted_loss, q_j * annuity));
+        prem_unscaled += weight * adjusted_loss;
+        convexity += weight * uplift;
+        prot_pv += survival * loss_j;
+        survival *= q_j;
     }
 
-    let fair_phi = prot_pv / prem_unscaled.max_val(T::from_f64(1e-14));
-    let prem_pv = spec.notional * spec.participation_rate * prem_unscaled;
-    let prot_total = spec.notional * prot_pv;
-    let conv_adj = spec.notional * (prem_unscaled - prem_zero_vol);
+    let fair_phi = unit_spread(prot_pv, prem_unscaled);
+    let notional = finite(spec.notional);
+    let prem_pv = notional * finite(spec.participation_rate) * prem_unscaled;
+    let prot_total = notional * prot_pv;
+    let conv_adj = notional * convexity;
 
     CmCdsValuation {
         seller_npv: prem_pv - prot_total,
@@ -367,12 +586,18 @@ pub fn price_cmcds_market_model<T: Real>(
 #[derive(Clone, Debug, PartialEq)]
 pub struct SchonbucherDefaultableRangeAccrualCapSpec<T: Real = f64> {
     pub notional: T,
+    /// Nondecreasing payment times in years from valuation. Repeated
+    /// dates have zero accrual and zero incremental default mass.
     pub payment_times: Vec<T>,
     pub risk_free_rate: T,
+    /// Forward hazard over each interval ending at the corresponding payment.
     pub initial_hazard_rates: Vec<T>,
     pub base_recovery_rate: T,
+    /// One volatility per payment. Use explicit zeros for deterministic spreads.
     pub spread_volatilities: Vec<T>,
     pub spread_cap_strike: T,
+    /// Equal barriers define an empty range. Reversed barriers invalidate
+    /// the in-range probability and range coupon only.
     pub accrual_spread_lower: T,
     pub accrual_spread_upper: T,
     pub range_accrual_coupon_rate: T,
@@ -386,12 +611,58 @@ pub struct SchonbucherDefaultableRangeAccrualCapReport<T: Real = f64> {
     pub credit_spread_floor_npv: T,
     pub survival_range_accrual_probabilities: Vec<T>,
     pub defaultable_range_accrual_note_npv: T,
+    /// Scenario charge on losses paid at each bucket end, scaled by
+    /// 1% times the absolute recovery/spread stress multiplier.
     pub stochastic_recovery_markdown_pv: T,
 }
+fn spread_range_probability<T: Real>(f: T, lo: T, hi: T, std_dev: T) -> T {
+    use ql_math::scaled_math::log_ratio;
+    if !lo.all_lanes_finite() || !hi.all_lanes_finite() || hi.val() < lo.val() {
+        return T::from_f64(f64::NAN);
+    }
+    if hi.val() <= 0. || hi.val() == lo.val() {
+        return T::zero();
+    }
+    let below = |k| ql_vol::black76_digital_with_difference(f, k, f - k, std_dev, T::one(), false);
+    if lo.val() <= 0. {
+        return below(hi);
+    }
+    if f.val() <= 0. || std_dev.val() == 0. {
+        return below(hi) - below(lo);
+    }
+    let z = |k| log_ratio(k, f) / std_dev + std_dev * 0.5;
+    let left = z(lo);
+    let width = log_ratio(hi, lo) / std_dev;
+    if width.val() * (1. + left.val().abs()) < 0.01 {
+        ql_math::normal_cdf_increment(left, width)
+    } else if left.val() > 0. {
+        (-left).norm_cdf() - (-z(hi)).norm_cdf()
+    } else {
+        z(hi).norm_cdf() - left.norm_cdf()
+    }
+}
+
 pub fn evaluate_schonbucher_defaultable_range_accrual_and_spread_cap<T: Real>(
     s: &SchonbucherDefaultableRangeAccrualCapSpec<T>,
 ) -> SchonbucherDefaultableRangeAccrualCapReport<T> {
-    let n = s.payment_times.len().min(s.initial_hazard_rates.len());
+    if !aligned_profile(
+        &s.payment_times,
+        &[&s.initial_hazard_rates, &s.spread_volatilities],
+    ) || !within(s.base_recovery_rate, 0., 1.)
+        || !s.risk_free_rate.all_lanes_finite()
+    {
+        let nan = T::from_f64(f64::NAN);
+        return SchonbucherDefaultableRangeAccrualCapReport {
+            forward_credit_spreads: Vec::new(),
+            survival_discount_factors: Vec::new(),
+            credit_spread_cap_npv: nan,
+            credit_spread_floor_npv: nan,
+            survival_range_accrual_probabilities: Vec::new(),
+            defaultable_range_accrual_note_npv: nan,
+            stochastic_recovery_markdown_pv: nan,
+        };
+    }
+    let n = s.payment_times.len();
     let mut spreads = Vec::with_capacity(n);
     let mut dfs = Vec::with_capacity(n);
     let mut probs = Vec::with_capacity(n);
@@ -400,51 +671,42 @@ pub fn evaluate_schonbucher_defaultable_range_accrual_and_spread_cap<T: Real>(
     let mut note = T::zero();
     let mut markdown = T::zero();
     let mut prev = T::zero();
-    let rec = s.base_recovery_rate.max_val(T::zero()).min_val(T::one());
-    let one_minus_rec = T::one() - rec;
-    let lgd = one_minus_rec.max_val(T::from_f64(1e-8));
-    let strike_safe = s.spread_cap_strike.max_val(T::from_f64(1e-8));
-    let upper_safe = s.accrual_spread_upper.max_val(T::from_f64(1e-8));
-    for i in 0..n {
-        let t = s.payment_times[i];
-        let dt = (t - prev).max_val(T::from_f64(1e-8));
+    let mut hazard = T::zero();
+    let lgd = T::one() - s.base_recovery_rate;
+    let notional = finite(s.notional);
+    let coupon = finite(s.range_accrual_coupon_rate);
+    let strike = nonnegative(s.spread_cap_strike);
+    let corr = bounded(s.recovery_spread_correlation, -1., 1.);
+    for ((&t, &hz), &vol) in s
+        .payment_times
+        .iter()
+        .zip(&s.initial_hazard_rates)
+        .zip(&s.spread_volatilities)
+    {
+        let dt = t - prev;
         prev = t;
-        let hz = s.initial_hazard_rates[i].max_val(T::from_f64(1e-10));
         let sp = hz * lgd;
-        let df = (-s.risk_free_rate * t).exp();
-        let surv = (-hz * t).exp();
-        let vol = s
-            .spread_volatilities
-            .get(i)
-            .copied()
-            .unwrap_or_else(T::zero)
-            .abs();
-        let st = (vol * t.sqrt()).max_val(T::from_f64(1e-8));
-        let d1 = ((sp / strike_safe).ln() + T::from_f64(0.5) * st * st) / st;
-        let d2 = d1 - st;
-        let ann = s.notional * df * surv * dt;
-        cap += ann * (sp * d1.norm_cdf() - s.spread_cap_strike * d2.norm_cdf());
-        floor += ann * (s.spread_cap_strike * (-d2).norm_cdf() - sp * (-d1).norm_cdf());
-        let zhigh = ((upper_safe / sp).ln() + T::from_f64(0.5) * st * st) / st;
-        let cdf_low = if s.accrual_spread_lower.val() <= 1e-10 {
+        let step = hz * dt;
+        let log_df = -s.risk_free_rate * t - hazard;
+        let survival_discount = (log_df - step).exp();
+        hazard += step;
+        let ann = notional * survival_discount * dt;
+        let option = |call| black_spread_payoff(sp, strike, ann, vol, t, call);
+        cap += option(true);
+        floor += option(false);
+        let std_dev = if t.val() == 0. {
             T::zero()
         } else {
-            let zlow = ((s.accrual_spread_lower / sp).ln() + T::from_f64(0.5) * st * st) / st;
-            zlow.norm_cdf()
+            vol * t.sqrt()
         };
-        let pr = (zhigh.norm_cdf() - cdf_low)
-            .max_val(T::from_f64(1e-12))
-            .min_val(T::one() - T::from_f64(1e-12));
+        let pr =
+            spread_range_probability(sp, s.accrual_spread_lower, s.accrual_spread_upper, std_dev);
         spreads.push(sp);
-        dfs.push(df * surv);
+        dfs.push(survival_discount);
         probs.push(pr);
-        note += s.notional * s.range_accrual_coupon_rate * dt * df * surv * pr;
-        markdown += s.notional
-            * one_minus_rec
-            * df
-            * (T::one() - surv)
-            * (T::one() + s.recovery_spread_correlation * vol).abs()
-            * T::from_f64(0.01);
+        note += ann * coupon * pr;
+        let loss = discounted_fraction(log_df, notional, -(-step).exp_m1());
+        markdown += loss * lgd * (T::one() + corr * vol).abs() * 0.01;
     }
     SchonbucherDefaultableRangeAccrualCapReport {
         forward_credit_spreads: spreads,
@@ -462,6 +724,7 @@ pub struct MoriniBrigoIndexOptionSpec<T: Real = f64> {
     pub notional: T,
     pub strike_spread: T,
     pub option_expiry: f64,
+    /// Nondecreasing absolute times. Payments on or before expiry are excluded.
     pub payment_times: Vec<f64>,
     pub recovery_rate: T,
     pub spread_vol: T,
@@ -481,43 +744,6 @@ pub struct MoriniBrigoIndexOptionValuation<T: Real = f64> {
     pub risky_annuity: T,
 }
 
-const GH16_X: [f64; 16] = [
-    -4.688_738_939_305_818,
-    -3.869447904860123,
-    -3.176_999_161_979_956,
-    -2.5462021578474814,
-    -1.951_787_990_916_254,
-    -1.3802585391988809,
-    -0.822_951_449_144_655_9,
-    -0.27348104613815244,
-    0.27348104613815244,
-    0.822_951_449_144_655_9,
-    1.3802585391988809,
-    1.951_787_990_916_254,
-    2.5462021578474814,
-    3.176_999_161_979_956,
-    3.869447904860123,
-    4.688_738_939_305_818,
-];
-const GH16_W: [f64; 16] = [
-    2.654_807_474_011_182e-10,
-    2.320_980_844_865_211e-7,
-    2.7118600925378814e-05,
-    9.322_840_086_241_805e-4,
-    0.012880311535509973,
-    0.083_810_041_398_985_83,
-    0.280_647_458_528_533_7,
-    0.507_929_479_016_613_7,
-    0.507_929_479_016_613_7,
-    0.280_647_458_528_533_7,
-    0.083_810_041_398_985_83,
-    0.012880311535509973,
-    9.322_840_086_241_805e-4,
-    2.7118600925378814e-05,
-    2.320_980_844_865_211e-7,
-    2.654_807_474_011_182e-10,
-];
-
 fn integer_power<T: Real>(mut x: T, mut n: usize) -> T {
     let mut out = T::one();
     while n != 0 {
@@ -532,6 +758,201 @@ fn integer_power<T: Real>(mut x: T, mut n: usize) -> T {
     out
 }
 
+fn integrate_normal(n: usize, mut add: impl FnMut(f64, f64)) {
+    let rule = ql_math::quadrature::gauss_legendre(24);
+    // The width of the maximum of n normals shrinks as 1 / sqrt(2 log n).
+    let panels = ((2.0 * (n as f64).ln()).sqrt() / 4.0).ceil() as i32;
+    let central = (-12 * panels..=12 * panels).map(|i| f64::from(i) / f64::from(panels));
+    let mut left = -39.0;
+    for right in [-34., -29., -24., -19., -14.]
+        .into_iter()
+        .chain(central)
+        .chain([14., 19., 24., 29., 34., 39.])
+    {
+        let half = 0.5 * (right - left);
+        for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+            let z = node.mul_add(half, left + half);
+            add(z, weight * half);
+        }
+        left = right;
+    }
+}
+
+// n(1−p) − (1−p^n), the expected excess over the first survivor.
+// The linear terms of the two exponentials cancel analytically.
+fn survivor_overlap<T: Real>(log_p: T, n: usize) -> T {
+    use ql_math::ou_moments::decay_moment2;
+    let r = -log_p;
+    let nr = r * n as f64;
+    if nr.val() < 0.5 {
+        nr * (nr * decay_moment2(nr) - r * decay_moment2(r))
+    } else {
+        (-nr).exp_m1() - log_p.exp_m1() * n as f64
+    }
+}
+
+// For X normal and F(x) = Phi(x)^n, Price's theorem gives
+// d_mean^i d_variance^j E[F(X)] = 2^(-j) E[F^(i+2j)(X)].
+// This also gives the right derivatives at independence without sqrt(0) risk.
+fn normal_max_expectation<T: Real>(n: usize, p: T, survival: Option<T>, mean: T, variance: T) -> T {
+    let order = T::derivative_order();
+    let mut moments = vec![0.; 2 * order + 1];
+    let mut terms = vec![(0., 0.); moments.len()];
+    let sigma = variance.val().sqrt();
+    let mut add = |z: f64, weight: f64| {
+        let x = mean.val() - sigma * z;
+        let log_p = ql_math::normal_log_cdf(x);
+        let phi = x.norm_pdf();
+        // u_k = (n falling k) Phi^(n-k) phi^k. Differentiate
+        // u'_k = u_(k+1) - k x u_k, retaining just two successive orders.
+        let mut scale = 1.;
+        for (k, pair) in terms.iter_mut().enumerate() {
+            let remaining = n.saturating_sub(k) as f64;
+            let log_power = remaining * log_p;
+            // In the upper tail evaluate the overlap and its derivatives.
+            // The omitted first moment nQ is independent of correlation.
+            let power = match (survival, k) {
+                (Some(_), 0) => survivor_overlap(log_p, n),
+                (Some(_), 1) => log_power.exp_m1(),
+                _ => log_power.exp(),
+            };
+            *pair = (scale * power, 0.);
+            scale *= remaining * phi;
+        }
+        for (m, moment) in moments.iter_mut().enumerate() {
+            *moment += weight * terms[0].0;
+            for k in 0..terms.len() - m - 1 {
+                let (current, previous) = terms[k];
+                let next = terms[k + 1].0 - k as f64 * (x * current + m as f64 * previous);
+                terms[k] = (next, current);
+            }
+        }
+    };
+    if sigma == 0. {
+        add(0., 1.);
+        moments[0] = match survival {
+            Some(q) => survivor_overlap((-q.val()).ln_1p(), n),
+            None => integer_power(p.val(), n),
+        };
+    } else {
+        integrate_normal(n, |z, w| add(z, w * z.norm_pdf()));
+    }
+
+    let dm = mean - mean.val();
+    let dv = (variance - variance.val()) * 0.5;
+    let mut sum = T::zero();
+    let mut mean_weight = T::one();
+    for i in 0..=order {
+        if i != 0 {
+            mean_weight *= dm / i as f64;
+        }
+        let mut weight = mean_weight;
+        sum += weight * moments[i];
+        for j in 1..=order - i {
+            weight *= dv / j as f64;
+            sum += weight * moments[i + 2 * j];
+        }
+    }
+    sum
+}
+
+// Return Pr(all default) and the remaining front-end loss probability
+// per unit of single-name survival. Both cash legs use that same unit.
+fn index_default_probabilities<T: Real>(p: T, log_q: T, rho: T, n: usize) -> (T, T) {
+    use ql_math::normal_mills_ratio_ad;
+    if n == 1 || rho.val() == 1.0 {
+        return (p, T::zero());
+    }
+    let q = log_q.exp();
+    let count = n as f64;
+    let tail = q.val() * count < 0.5;
+    let rare = q.val() < f64::MIN_POSITIVE;
+    if rare && (rho.val() <= 0.5 || log_q.val() == f64::NEG_INFINITY) {
+        // With barrier a > 37, each pair's survival is bounded by
+        // Φ(−a√(4/3)). Even all pairs among usize::MAX names cannot affect nQ.
+        let any = discounted_fraction(log_q, T::from_f64(count), T::one());
+        return (T::one() - any, T::from_f64(count - 1.));
+    }
+    if rho.val() == 0. && (!rho.has_nonzero_derivative_lanes() || p.val() == 0.) {
+        if tail {
+            let log_p = (-q).ln_1p();
+            let partial = T::from_f64(count - 1.) - survivor_overlap(log_p, n) / q;
+            return ((log_p * count).exp(), partial);
+        }
+        let all = integer_power(p, n);
+        return (all, (p - all) / q);
+    }
+    if p.val() == 0. {
+        return (T::zero(), p);
+    }
+    let barrier = if rare {
+        // Solve log Φ(−a) = log Q without rounding Q to a probability grid.
+        let mut a = (-log_q).sqrt() * std::f64::consts::SQRT_2;
+        for _ in 0..4 {
+            let m = normal_mills_ratio_ad(a);
+            a -= (a * 0.5 * a + log_q + 0.5 * std::f64::consts::TAU.ln() - m.ln()) * m;
+        }
+        a
+    } else if p.val() > 0.5 {
+        -ql_math::inv_norm_cdf(q)
+    } else {
+        ql_math::inv_norm_cdf(p)
+    };
+    let individual = (T::one() - rho).sqrt();
+    // All defaults require sqrt(rho) Z + sqrt(1-rho) max_i X_i <= barrier.
+    // Integrate over the smaller factor so the conditional CDF stays smooth.
+    let mut sum = T::zero();
+    if rho.val() > 0.5 {
+        let common = rho.sqrt();
+        let u = barrier * individual;
+        // When simultaneous survivors are rare, separate their overlap
+        // from nQ before differentiation to keep small correlation risk.
+        let overlap = tail && (-u.val() / (1. + rho.val()).sqrt()).norm_cdf() * count < 0.5;
+        let mills = if tail {
+            normal_mills_ratio_ad(barrier)
+        } else {
+            T::one()
+        };
+        integrate_normal(n, |z, weight| {
+            let log_p = ql_math::normal_log_cdf(z);
+            let log_rest = (count - 1.) * log_p;
+            let x = (barrier - individual * z) / common;
+            if overlap {
+                // φ(z) Φ(−x) / Q = φ((z−u)/√ρ) M(x) / M(a).
+                let density = ((u - z) / common).norm_pdf() * normal_mills_ratio_ad(x) / mills;
+                sum += density * (weight * count * -log_rest.exp_m1());
+            } else if tail {
+                // Integrate Φ(z) (1 − Φ(z)^(n−1)) against φ(x) / Q.
+                let exponent = (u * z - (u * u + (T::one() - rho) * (z * z)) * 0.5) / rho;
+                sum += exponent.exp() * (weight * log_p.exp() * -log_rest.exp_m1());
+            } else {
+                sum += x.norm_cdf() * (weight * z.norm_pdf() * count * log_rest.exp());
+            }
+        });
+        if tail {
+            let partial = if overlap {
+                T::from_f64(count - 1.) - sum
+            } else {
+                sum * individual / (common * mills)
+            };
+            let any = discounted_fraction(log_q, T::one() + partial, T::one());
+            return (T::one() - any, partial);
+        }
+    } else {
+        let mean = barrier / individual;
+        let variance = rho / (T::one() - rho);
+        sum = normal_max_expectation(n, p, tail.then_some(q), mean, variance);
+        if tail {
+            return (
+                T::one() - (q * count - sum),
+                T::from_f64(count - 1.) - sum / q,
+            );
+        }
+    }
+    let all = sum.min_val(p).max_val(T::zero());
+    (all, (p - all) / q)
+}
+
 /// Morini & Brigo (2008 / 2011) Arbitrage-Free "No-Armageddon" Credit Index Option engine
 /// (Eqs. 3-4, 8, 21, 22, 25).
 pub fn price_morini_brigo_credit_index_option<T: Real>(
@@ -539,127 +960,91 @@ pub fn price_morini_brigo_credit_index_option<T: Real>(
     discount_curve: &impl YieldTermStructure<T>,
     survival_curve: &SurvivalProbabilityCurve<T>,
 ) -> MoriniBrigoIndexOptionValuation<T> {
-    let ta = spec.option_expiry.max(1e-6);
-    let lgd = (T::one() - spec.recovery_rate).max_val(T::from_f64(1e-8));
-    let n_names = spec.num_constituents;
-    let rho = spec
-        .systemic_copula_corr
-        .max_val(T::zero())
-        .min_val(T::from_f64(0.999_9));
-
+    let ta = spec.option_expiry;
+    if !ta.is_finite()
+        || ta < 0.
+        || !ordered_times(&spec.payment_times)
+        || spec.num_constituents == 0
+        || !within(spec.systemic_copula_corr, 0., 1.)
+        || !within(spec.recovery_rate, 0., 1.)
+        || !compatible_curve(discount_curve, survival_curve)
+    {
+        let nan = T::from_f64(f64::NAN);
+        return MoriniBrigoIndexOptionValuation {
+            npv: nan,
+            standard_market_npv: nan,
+            armageddon_probability: nan,
+            armageddon_pv_term_o2: nan,
+            loss_adjusted_forward_spread: nan,
+            no_armageddon_forward_spread: nan,
+            risky_annuity: nan,
+        };
+    }
+    let lgd = T::one() - spec.recovery_rate;
+    // Accumulate both forward legs conditional on survival to exercise.
     let mut annuity = T::zero();
-    let mut prot_leg = T::zero();
+    let mut protection = T::zero();
     let mut prev_t = ta;
-    let q_ta = survival_curve.survival_probability(ta);
-    let mut prev_q = q_ta;
-    for &tj in &spec.payment_times {
-        if tj <= ta + 1e-8 {
-            continue;
-        }
-        let dt = tj - prev_t;
-        let df = discount_curve.discount_factor(tj);
-        let qj = survival_curve.survival_probability(tj);
-        annuity += df * qj * dt;
-        prot_leg += df * lgd * (prev_q - qj);
+    let mut prev_q = T::one();
+    for (tj, df) in forward_payments(&spec.payment_times, ta, f64::INFINITY, discount_curve) {
+        let step = -survival_curve.integrated_hazard(prev_t, tj);
+        protection += df * lgd * prev_q * -step.exp_m1();
+        prev_q *= step.exp();
+        annuity += df * prev_q * (tj - prev_t);
         prev_t = tj;
-        prev_q = qj;
     }
-    let annuity_safe = annuity.max_val(T::from_f64(1e-12));
     let df_ta = discount_curve.discount_factor(ta);
-    let def_prob_ta = (T::one() - q_ta).max_val(T::zero()).min_val(T::one());
+    let log_survival = -survival_curve.integrated_hazard(0.0, ta);
+    let def_prob_ta = -log_survival.exp_m1();
     let fep_pv = lgd * df_ta * def_prob_ta;
-    let s_tilde = (prot_leg + fep_pv) / annuity_safe;
-
-    // 1-Factor Gaussian copula Armageddon probability P(tau_hat <= T_A) via 16-pt Gauss-Hermite
-    let c_thresh = ql_math::inv_norm_cdf(def_prob_ta);
-    let sqrt_rho = if rho.val() == 0.0 {
-        T::zero()
-    } else {
-        rho.sqrt()
-    };
-    let sqrt_1m_rho = (T::one() - rho).max_val(T::from_f64(1e-12)).sqrt();
-    let inv_sqrt_pi = 1.0 / std::f64::consts::PI.sqrt();
-    let mut p_arm = if n_names == 0 {
-        T::one()
-    } else if n_names == 1 {
-        def_prob_ta
-    } else if rho.val() == 0.0 {
-        let mut probability = integer_power(def_prob_ta, n_names);
-        if c_thresh.val().is_finite() {
-            let n = n_names as f64;
-            let phi = c_thresh.norm_pdf();
-            let pair = phi * phi * integer_power(def_prob_ta, n_names - 2) * (n * (n - 1.0) / 2.0);
-            let mut second = pair * c_thresh * c_thresh * 0.5;
-            if n_names >= 3 {
-                second -= c_thresh
-                    * phi
-                    * phi
-                    * phi
-                    * integer_power(def_prob_ta, n_names - 3)
-                    * (n * (n - 1.0) * (n - 2.0) / 2.0);
-            }
-            if n_names >= 4 {
-                second += phi
-                    * phi
-                    * phi
-                    * phi
-                    * integer_power(def_prob_ta, n_names - 4)
-                    * (n * (n - 1.0) * (n - 2.0) * (n - 3.0) / 8.0);
-            }
-            probability += rho * pair + rho * rho * second;
-        }
-        probability
-    } else {
-        let mut sum = T::zero();
-        for m in 0..16 {
-            let z = T::from_f64(GH16_X[m] * std::f64::consts::SQRT_2);
-            let cond_p = ((c_thresh - sqrt_rho * z) / sqrt_1m_rho)
-                .norm_cdf()
-                .max_val(T::zero());
-            let prod_n = integer_power(cond_p, n_names);
-            sum += prod_n * (GH16_W[m] * inv_sqrt_pi);
-        }
-        sum
-    };
-    if n_names != 0 {
-        p_arm = p_arm.min_val(def_prob_ta).max_val(T::zero());
-    }
-
+    let (p_arm, partial) = index_default_probabilities(
+        def_prob_ta,
+        log_survival,
+        spec.systemic_copula_corr,
+        spec.num_constituents,
+    );
     let o2_arm = lgd * df_ta * p_arm;
-    let s_hat = ((prot_leg + fep_pv - o2_arm) / annuity_safe).max_val(T::from_f64(1e-10));
-    let k = spec.strike_spread.max_val(T::from_f64(1e-10));
-    let st = (spec.spread_vol * ta.sqrt()).max_val(T::from_f64(1e-8));
-
-    let d1_hat = (s_hat / k).ln() / st + st * 0.5;
-    let d2_hat = d1_hat - st;
-    let npv = if spec.is_payer {
-        spec.notional
-            * (annuity_safe * (s_hat * d1_hat.norm_cdf() - k * d2_hat.norm_cdf()) + o2_arm)
-    } else {
-        spec.notional * annuity_safe * (k * (-d2_hat).norm_cdf() - s_hat * (-d1_hat).norm_cdf())
+    let protected_fep = lgd * df_ta * partial;
+    let protected_cash = protection + protected_fep;
+    let s_hat = unit_spread(protected_cash, annuity);
+    let strike = finite(spec.strike_spread);
+    let notional = finite(spec.notional);
+    let vol = nonnegative(spec.spread_vol);
+    let option = |prot: T, fep: T, annuity, face| {
+        black_spread_with_gap(
+            prot + fep,
+            strike * annuity,
+            index_exercise_cash(prot, fep, annuity, strike, T::zero()),
+            face,
+            vol,
+            T::from_f64(ta),
+            spec.is_payer,
+        )
     };
-
-    let d1_std = (s_tilde / k).ln() / st + st * 0.5;
-    let d2_std = d1_std - st;
-    let standard_market_npv = if spec.is_payer {
-        spec.notional * annuity_safe * (s_tilde * d1_std.norm_cdf() - k * d2_std.norm_cdf())
-    } else {
-        spec.notional * annuity_safe * (k * (-d2_std).norm_cdf() - s_tilde * (-d1_std).norm_cdf())
-    };
-
+    let surviving = |x| discounted_fraction(log_survival, x, T::one());
+    let npv = option(protection, protected_fep, annuity, surviving(notional))
+        + if spec.is_payer {
+            notional * o2_arm
+        } else {
+            T::zero()
+        };
+    let risky_annuity = surviving(annuity);
+    let standard_prot = surviving(protection);
     MoriniBrigoIndexOptionValuation {
         npv,
-        standard_market_npv,
+        standard_market_npv: option(standard_prot, fep_pv, risky_annuity, notional),
         armageddon_probability: p_arm,
         armageddon_pv_term_o2: o2_arm,
-        loss_adjusted_forward_spread: s_tilde,
+        loss_adjusted_forward_spread: unit_spread(standard_prot + fep_pv, risky_annuity),
         no_armageddon_forward_spread: s_hat,
-        risky_annuity: annuity_safe,
+        risky_annuity,
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrigoMoriniCmcdsCreditOptionSpec<T: Real = f64> {
+    /// Nondecreasing end times of the illustrative reset intervals. Each interval
+    /// requires one nonnegative forward spread.
     pub reset_times: Vec<T>,
     pub forward_cds_spreads: Vec<T>,
     pub spread_volatility: T,
@@ -667,6 +1052,7 @@ pub struct BrigoMoriniCmcdsCreditOptionSpec<T: Real = f64> {
     pub flat_par_cds_spread: T,
     pub option_expiry: T,
     pub option_strike_spread: T,
+    /// Present value per unit of running spread on the forward CDS.
     pub risky_pv01_annuity: T,
     pub hazard_rate: T,
     pub recovery_rate: T,
@@ -674,6 +1060,7 @@ pub struct BrigoMoriniCmcdsCreditOptionSpec<T: Real = f64> {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrigoMoriniCmcdsCreditOptionReport<T: Real = f64> {
+    /// Convexity change in the annuity-weighted spread, in basis points.
     pub cmcds_convexity_uplift_bps: T,
     pub cmcds_equilibrium_participation_rate: T,
     pub front_end_protection_pv: T,
@@ -682,56 +1069,62 @@ pub struct BrigoMoriniCmcdsCreditOptionReport<T: Real = f64> {
     pub morini_brigo_payer_swaption_pv: T,
     pub naive_unadjusted_swaption_pv: T,
 }
+/// Illustrative convexity adjustment and a common shift of forward and strike.
+/// Missing reset spreads invalidate only the CMCDS results. The supplied
+/// option annuity must be positive. The shift leaves intrinsic value unchanged.
+/// For exercise with index losses and a separate all-default event use
+/// [`price_morini_brigo_credit_index_option`].
 pub fn evaluate_brigo_morini_cmcds_and_credit_index_option<T: Real>(
     s: &BrigoMoriniCmcdsCreditOptionSpec<T>,
 ) -> BrigoMoriniCmcdsCreditOptionReport<T> {
-    let mut den = T::zero();
-    let mut num = T::zero();
-    let mut up = T::zero();
-    let conv_rate = s.annuity_convexity_gamma * s.spread_volatility * s.spread_volatility;
-    for i in 0..s.reset_times.len().min(s.forward_cds_spreads.len()) {
-        let t = s.reset_times[i];
-        let dt = if i == 0 { t } else { t - s.reset_times[i - 1] };
-        let w = dt * (-s.risk_free_rate * t).exp() * (-s.hazard_rate * t).exp();
-        let u = (conv_rate * t).exp();
-        den += w * s.forward_cds_spreads[i] * u;
-        num += w * s.flat_par_cds_spread;
-        up += w * s.forward_cds_spreads[i] * (u - T::one());
-    }
-    let part = (num / den.max_val(T::from_f64(1e-8))).min_val(T::one());
-    let df = (-s.risk_free_rate * s.option_expiry).exp();
-    let surv = (-s.hazard_rate * s.option_expiry).exp();
-    let fep = (T::one() - s.recovery_rate) * (T::one() - surv) * df;
-    let fep_annuity_adjustment = fep / s.risky_pv01_annuity.max_val(T::from_f64(1e-8));
-    let adjf = s.flat_par_cds_spread + fep_annuity_adjustment;
-    let adjk = s.option_strike_spread + fep_annuity_adjustment;
-    let vol = s.spread_volatility * s.option_expiry.sqrt();
-    let half_vol2 = T::from_f64(0.5) * vol * vol;
-    let vol_safe = vol.max_val(T::from_f64(1e-8));
-    let d1 = ((adjf / adjk.max_val(T::from_f64(1e-8))).ln() + half_vol2) / vol_safe;
-    let d2 = d1 - vol;
-    let pv = s.risky_pv01_annuity * (adjf * d1.norm_cdf() - adjk * d2.norm_cdf()) * df;
-    let d1_naive = ((s.flat_par_cds_spread / s.option_strike_spread.max_val(T::from_f64(1e-8)))
-        .ln()
-        + half_vol2)
-        / vol_safe;
-    let d2_naive = d1_naive - vol;
-    let naive = s.risky_pv01_annuity
-        * (s.flat_par_cds_spread * d1_naive.norm_cdf()
-            - s.option_strike_spread * d2_naive.norm_cdf())
-        * df;
+    let hazard = nonnegative(s.hazard_rate);
+    let vol = nonnegative(s.spread_volatility);
+    let flat = nonnegative(s.flat_par_cds_spread);
+    let r = finite(s.risk_free_rate);
+    let (uplift, part) = if aligned_profile(&s.reset_times, &[&s.forward_cds_spreads]) {
+        let mut den = T::zero();
+        let mut annuity = T::zero();
+        let mut up = T::zero();
+        let mut prev = T::zero();
+        let conv_rate = finite(s.annuity_convexity_gamma) * vol * vol;
+        for (&t, &forward) in s.reset_times.iter().zip(&s.forward_cds_spreads) {
+            let w = (t - prev) * (-r * t).exp() * (-hazard * t).exp();
+            prev = t;
+            let unit = w * forward;
+            let adjustment = conv_rate * t;
+            den += unit * adjustment.exp();
+            annuity += w;
+            up += unit * adjustment.exp_m1();
+        }
+        (up / positive(annuity) * 1e4, annuity * flat / positive(den))
+    } else {
+        (T::from_f64(f64::NAN), T::from_f64(f64::NAN))
+    };
+    let expiry = nonnegative(s.option_expiry);
+    let df = (-r * expiry).exp();
+    let pd = -(-hazard * expiry).exp_m1();
+    let fep = (T::one() - fraction(s.recovery_rate)) * pd * df;
+    let pv01 = positive(s.risky_pv01_annuity);
+    let adjustment = fep / pv01;
+    let strike = nonnegative(s.option_strike_spread);
+    let adjf = flat + adjustment;
+    let adjk = strike + adjustment;
+    let gap = flat - strike;
+    let payer = |f, k| ql_vol::black76_price_with_difference(f, k, gap, vol, expiry, pv01, true);
     BrigoMoriniCmcdsCreditOptionReport {
-        cmcds_convexity_uplift_bps: up / den.max_val(T::from_f64(1e-8)) * T::from_f64(1e4),
+        cmcds_convexity_uplift_bps: uplift,
         cmcds_equilibrium_participation_rate: part,
         front_end_protection_pv: fep,
         fep_adjusted_forward_spread: adjf,
         fep_adjusted_strike_spread: adjk,
-        morini_brigo_payer_swaption_pv: pv,
-        naive_unadjusted_swaption_pv: naive,
+        morini_brigo_payer_swaption_pv: payer(adjf, adjk),
+        naive_unadjusted_swaption_pv: payer(flat, strike),
     }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct CrepeyBurgardKjaerBilateralFvaSpec<T: Real = f64> {
+    /// Nondecreasing interval end times. EPE and ENE are undiscounted nonnegative magnitudes
+    /// held constant over each interval, starting at time zero.
     pub time_grid: Vec<T>,
     pub epe_profile: Vec<T>,
     pub ene_profile: Vec<T>,
@@ -753,6 +1146,8 @@ pub struct CrepeyBurgardKjaerBilateralFvaReport<T: Real = f64> {
     pub dva_fca_double_counting_overlap: T,
     pub total_burgard_kjaer_xva_charge: T,
 }
+/// Independent constant default intensities. Both exposure and funding
+/// contributions stop at the first default.
 pub fn evaluate_crepey_burgard_kjaer_bilateral_xva_and_fva<T: Real>(
     s: &CrepeyBurgardKjaerBilateralFvaSpec<T>,
 ) -> CrepeyBurgardKjaerBilateralFvaReport<T> {
@@ -760,23 +1155,37 @@ pub fn evaluate_crepey_burgard_kjaer_bilateral_xva_and_fva<T: Real>(
     let mut d = T::zero();
     let mut f = T::zero();
     let mut b = T::zero();
-    let lgd_cpty_h = (T::one() - s.cpty_recovery_rate) * s.cpty_hazard_rate;
-    let lgd_bank_h = (T::one() - s.bank_recovery_rate) * s.bank_hazard_rate;
-    let eff = s.liquidity_funding_spread + s.burgard_kjaer_alpha * lgd_bank_h;
-    let tot_rate = s.risk_free_rate + s.bank_hazard_rate + s.cpty_hazard_rate;
-    for i in 0..s
-        .time_grid
-        .len()
-        .min(s.epe_profile.len())
-        .min(s.ene_profile.len())
+    let bank = nonnegative(s.bank_hazard_rate);
+    let lgd_bank_h = (T::one() - fraction(s.bank_recovery_rate)) * bank;
+    let alpha = fraction(s.burgard_kjaer_alpha);
+    let funding = finite(s.liquidity_funding_spread);
+    let eff = funding + alpha * lgd_bank_h;
+    if !aligned_profile(&s.time_grid, &[&s.epe_profile, &s.ene_profile])
+        || !s.risk_free_rate.all_lanes_finite()
+        || !within(s.cpty_hazard_rate, 0., f64::MAX)
+        || bank.val().is_nan()
     {
-        let t = s.time_grid[i];
-        let dt = if i == 0 { t } else { t - s.time_grid[i - 1] };
-        let w = dt * (-tot_rate * t).exp();
-        c += w * lgd_cpty_h * s.epe_profile[i];
-        d += w * lgd_bank_h * s.ene_profile[i];
-        f += w * eff * s.epe_profile[i];
-        b += w * s.liquidity_funding_spread * s.ene_profile[i];
+        let nan = T::from_f64(f64::NAN);
+        return CrepeyBurgardKjaerBilateralFvaReport {
+            bilateral_cva: nan,
+            bilateral_dva: nan,
+            burgard_kjaer_effective_funding_spread: eff,
+            funding_cost_adjustment_fca: nan,
+            funding_benefit_adjustment_fba: nan,
+            dva_fca_double_counting_overlap: nan,
+            total_burgard_kjaer_xva_charge: nan,
+        };
+    }
+    let lgd_cpty_h = (T::one() - fraction(s.cpty_recovery_rate)) * s.cpty_hazard_rate;
+    let tot_rate = s.risk_free_rate + bank + s.cpty_hazard_rate;
+    let mut prev = T::zero();
+    for ((&t, &epe), &ene) in s.time_grid.iter().zip(&s.epe_profile).zip(&s.ene_profile) {
+        let w = (-tot_rate * prev).exp() * discounted_annuity(tot_rate, t - prev);
+        prev = t;
+        c += w * lgd_cpty_h * epe;
+        d += w * lgd_bank_h * ene;
+        f += w * eff * epe;
+        b += w * funding * ene;
     }
     CrepeyBurgardKjaerBilateralFvaReport {
         bilateral_cva: c,
@@ -784,7 +1193,7 @@ pub fn evaluate_crepey_burgard_kjaer_bilateral_xva_and_fva<T: Real>(
         burgard_kjaer_effective_funding_spread: eff,
         funding_cost_adjustment_fca: f,
         funding_benefit_adjustment_fba: b,
-        dva_fca_double_counting_overlap: s.burgard_kjaer_alpha * d,
+        dva_fca_double_counting_overlap: alpha * d,
         total_burgard_kjaer_xva_charge: c - d + f - b,
     }
 }
@@ -819,44 +1228,41 @@ pub struct SchonbucherCdsSwaptionFepReport<T: Real = f64> {
 pub fn evaluate_schonbucher_cds_swaption_and_fep<T: Real>(
     spec: &SchonbucherCdsSwaptionFepSpec<T>,
 ) -> SchonbucherCdsSwaptionFepReport<T> {
-    let lam = spec.hazard_rate_lambda.max_val(T::zero());
-    let r = spec.risk_free_rate;
-    let lgd = T::one() - spec.recovery_rate;
-    let te = spec.option_expiry_te.max_val(T::from_f64(0.05));
-    let tm = spec.swap_tenor_tm.max_val(T::from_f64(0.5));
-    let k = spec.strike_spread_k.max_val(T::from_f64(1e-5));
-    let sig = spec.spread_lognormal_vol_sigma.max_val(T::from_f64(1e-4));
-
-    // Forward survival-contingent risky annuity A(0; T_e, T_e + T_M):
+    let lam = nonnegative(spec.hazard_rate_lambda);
+    let r = finite(spec.risk_free_rate);
+    let lgd = T::one() - fraction(spec.recovery_rate);
+    let te = nonnegative(spec.option_expiry_te);
+    let tm = positive(spec.swap_tenor_tm);
+    let k = nonnegative(spec.strike_spread_k);
+    let sig = nonnegative(spec.spread_lognormal_vol_sigma);
     let u = r + lam;
-    let df_surv_te = (-u * te).exp();
-    let fwd_rpv01 = df_surv_te * discounted_annuity(u, tm);
-
-    // Knockout forward CDS par spread S_fwd = (1 - R) * lambda:
+    let fwd_rpv01 = (-u * te).exp() * discounted_annuity(u, tm);
     let s_fwd = lgd * lam;
-
-    // Front-End Protection (FEP) PV for default prior to option expiry T_e:
-    let fep_pv = lgd * lam * discounted_annuity(u, te);
-    let s_fep = s_fwd + fep_pv / fwd_rpv01.max_val(T::from_f64(1e-8));
-
-    // Black-76 under risky annuity numéraire for knockout payer/receiver swaption:
-    let std = sig * te.sqrt();
-    let half_std2 = T::from_f64(0.5) * std * std;
-    let black_prices = |s_adj: T| {
-        if s_adj.val() <= 0.0 {
-            return (T::zero(), fwd_rpv01 * k);
-        }
-        let d1 = ((s_adj / k).ln() + half_std2) / std;
-        let d2 = d1 - std;
-        (
-            fwd_rpv01 * (s_adj * norm_cdf(d1) - k * norm_cdf(d2)),
-            fwd_rpv01 * (k * norm_cdf(-d2) - s_adj * norm_cdf(-d1)),
-        )
+    let fep_pv = s_fwd * discounted_annuity(u, te);
+    let s_fep = if fwd_rpv01.val() == 0. {
+        s_fwd
+    } else {
+        s_fwd + fep_pv / fwd_rpv01
     };
-    let (payer_ko, receiver_ko) = black_prices(s_fwd);
 
-    // Non-knockout payer swaption using FEP-adjusted forward spread S_FEP:
-    let (payer_fep, _) = black_prices(s_fep);
+    let payer_ko = black_spread_payoff(s_fwd, k, fwd_rpv01, sig, te, true);
+    // At zero strike a positive spread can only increase the payer.
+    let receiver_ko = if k.same_value_and_risk(&T::zero()) && payer_ko.all_lanes_finite() {
+        T::zero()
+    } else {
+        black_spread_payoff(s_fwd, k, fwd_rpv01, sig, te, false)
+    };
+    // Here exercise includes accrued front-end losses. If all the future
+    // annuity has vanished, those losses still have a cash value.
+    let payer_fep = black_spread_with_gap(
+        s_fwd.mul_add(fwd_rpv01, fep_pv),
+        k * fwd_rpv01,
+        (s_fwd - k).mul_add(fwd_rpv01, fep_pv),
+        T::one(),
+        sig,
+        te,
+        true,
+    );
 
     // Risky-annuity Put-Call Parity: Payer_KO - Receiver_KO == A(0; T_e, T_M) * (S_fwd - K)
     let pcp_err = ((payer_ko - receiver_ko) - fwd_rpv01 * (s_fwd - k)).abs();
@@ -883,6 +1289,7 @@ pub struct OKaneIsdaStandardCdsUpfrontSpec<T: Real = f64> {
     pub recovery_rate_r: T,
     pub ois_zero_rate_r: T,
     pub maturity_years_t: T,
+    /// Elapsed fraction of the current quarter, between zero and one.
     pub accrued_fraction_alpha: T,
 }
 
@@ -898,41 +1305,54 @@ pub struct OKaneIsdaStandardCdsUpfrontReport<T: Real = f64> {
     pub jump_to_default_jtd_exposure: T,
 }
 
+/// Continuous-premium credit triangle with a quarterly settlement rebate.
+/// The positive annuities are per unit running spread and notional.
 pub fn evaluate_okane_isda_standard_cds_upfront_triangle<T: Real>(
     spec: &OKaneIsdaStandardCdsUpfrontSpec<T>,
 ) -> OKaneIsdaStandardCdsUpfrontReport<T> {
-    let lgd = (T::one() - spec.recovery_rate_r).max_val(T::from_f64(0.05));
-    let s = spec.market_par_spread_s.max_val(T::zero());
-    let c = spec.standard_running_coupon_c;
-    let r = spec.ois_zero_rate_r;
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
-    let alpha = spec
-        .accrued_fraction_alpha
-        .max_val(T::zero())
-        .min_val(T::one());
+    let lgd = positive(T::one() - fraction(spec.recovery_rate_r));
+    let s = nonnegative(spec.market_par_spread_s);
+    let c = nonnegative(spec.standard_running_coupon_c);
+    let r = finite(spec.ois_zero_rate_r);
+    let t = nonnegative(spec.maturity_years_t);
+    let alpha = fraction(spec.accrued_fraction_alpha);
 
     // Credit triangle hazard rate lambda = S / (1 - R):
     let lam = s / lgd;
     let rpv01_clean = discounted_annuity(r + lam, t);
-    let accrual_on_default = T::from_f64(0.5) * T::from_f64(0.25) * lam * rpv01_clean;
-    let rpv01_dirty = rpv01_clean + accrual_on_default;
+    let accrued = alpha * 0.25;
+    let rpv01_dirty = rpv01_clean + accrued;
 
     let clean_upfront_frac = (s - c) * rpv01_clean;
-    let accrued_coupon = c * T::from_f64(0.25) * alpha;
-    let cash_upfront = spec.notional_amount * (clean_upfront_frac - accrued_coupon);
+    let accrued_coupon = c * accrued;
+    let notional = finite(spec.notional_amount);
+    let cash_upfront = notional * (clean_upfront_frac - accrued_coupon);
 
-    // Analytic finite-step CS01 and IR01 sensitivities per 1bp (1e-4):
+    // A(u)−A(u+δ) is the transform of (1−exp(−δt))/δ times δ.
+    // Avoid subtracting equal rounded annuities for a one-basis-point bump.
+    let x = (r + lam) * t;
+    let q = (-x).exp();
     let bp = T::from_f64(1e-4);
-    let s_up = s + bp;
-    let lam_up = s_up / lgd;
-    let uf_s_up = (s_up - c) * discounted_annuity(r + lam_up, t);
-    let cs01 = spec.notional_amount * (uf_s_up - clean_upfront_frac);
-
-    let uf_r_up = (s - c) * discounted_annuity(r + bp + lam, t);
-    let ir01 = spec.notional_amount * (uf_r_up - clean_upfront_frac);
-
-    // Jump-to-default (JTD) net protection-buyer exposure = N * (LGD - CleanUpfrontFrac):
-    let jtd = spec.notional_amount * (lgd - clean_upfront_frac);
+    let shift = bp / lgd;
+    let annuity_drop = |du: T| {
+        let y = du * t;
+        if (x.val() + y.val()).abs() > 0.125 {
+            (du * rpv01_clean + q * (-y).exp_m1()) / (r + lam + du)
+        } else {
+            t * y * ql_math::ou_moments::exponential_b(x, y, 1.)
+        }
+    };
+    let ir01 = -notional * (s - c) * annuity_drop(bp);
+    // Write upfront as LGD(1−q) − (LGD r + c) A. The residual stays
+    // representable long after the upfront has rounded to the full LGD.
+    let carry = lgd * r + c;
+    let cs01 = notional * (carry * annuity_drop(shift) + q * bp * discounted_annuity(shift, t));
+    let jtd = notional
+        * if x.val() > 0. && clean_upfront_frac.val() > 0.5 * lgd.val() {
+            lgd * q + carry * rpv01_clean
+        } else {
+            lgd - clean_upfront_frac
+        };
 
     OKaneIsdaStandardCdsUpfrontReport {
         credit_triangle_hazard_lambda: lam,
@@ -972,10 +1392,10 @@ pub struct OKaneCdsIndexIntrinsicSkewReport<T: Real = f64> {
 pub fn evaluate_okane_cds_index_intrinsic_skew_basis<T: Real>(
     spec: &OKaneCdsIndexIntrinsicSkewSpec<T>,
 ) -> OKaneCdsIndexIntrinsicSkewReport<T> {
-    let lgd = (T::one() - spec.recovery_rate_r).max_val(T::from_f64(0.05));
-    let r = spec.ois_discount_rate_r;
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
-    let c = spec.standard_index_coupon_c;
+    let lgd = positive(T::one() - fraction(spec.recovery_rate_r));
+    let r = finite(spec.ois_discount_rate_r);
+    let t = nonnegative(spec.maturity_years_t);
+    let c = nonnegative(spec.standard_index_coupon_c);
     let third = T::from_f64(1.0 / 3.0);
 
     let mut avg_s = T::zero();
@@ -983,25 +1403,26 @@ pub fn evaluate_okane_cds_index_intrinsic_skew_basis<T: Real>(
     let mut den_rpv = T::zero();
     let mut intr_upfront = T::zero();
 
-    for spread in spec.constituent_spreads_s.iter() {
-        let si = spread.max_val(T::from_f64(1e-5));
+    for spread in spec.constituent_spreads_s {
+        let si = nonnegative(spread);
         let lami = si / lgd;
-        let rpvi = discounted_annuity(r + lami, t);
+        // Cancel the common maturity in the spread ratio before evaluating
+        // the zero-tenor limit. Monetary upfront still uses the full annuity.
+        let weight = ql_math::ou_moments::decay_ratio((r + lami) * t);
         avg_s += third * si;
-        num_s += third * si * rpvi;
-        den_rpv += third * rpvi;
-        intr_upfront += third * (si - c) * rpvi;
+        num_s += third * si * weight;
+        den_rpv += third * weight;
+        intr_upfront += third * (si - c) * (t * weight);
     }
 
-    // Because RPV01(S_i) is decreasing and convex in S_i, RPV01-weighted intrinsic spread
-    // is strictly below the simple average spread when constituents have dispersion:
-    let s_intr = num_s / den_rpv.max_val(T::from_f64(1e-8));
+    let s_intr = num_s / den_rpv;
     let disp_wedge_bps = (avg_s - s_intr) * T::from_f64(1e4);
-    let mkt_skew_bps = (spec.market_quoted_index_spread - s_intr) * T::from_f64(1e4);
+    let market = nonnegative(spec.market_quoted_index_spread);
+    let mkt_skew_bps = (market - s_intr) * T::from_f64(1e4);
 
-    let lam_mkt = spec.market_quoted_index_spread.max_val(T::from_f64(1e-5)) / lgd;
+    let lam_mkt = market / lgd;
     let rpv_mkt = discounted_annuity(r + lam_mkt, t);
-    let mkt_upfront = (spec.market_quoted_index_spread - c) * rpv_mkt;
+    let mkt_upfront = (market - c) * rpv_mkt;
     let basis_pv_bps = (mkt_upfront - intr_upfront) * T::from_f64(1e4);
 
     OKaneCdsIndexIntrinsicSkewReport {
@@ -1040,53 +1461,117 @@ pub struct MertonKmvDistanceToDefaultHedgeReport<T: Real = f64> {
     pub debt_to_equity_hedge_ratio_delta: T,
 }
 
+// Zero-coupon debt is a riskless bond minus the corresponding equity put.
+// A small loss is measured from the put, a large one from the two positive
+// cash contributions to min(asset, face) at maturity.
+struct StructuralDebt<T> {
+    discounted_face: T,
+    put: T,
+    debt: T,
+    spread_bps: T,
+    d1: T,
+}
+
+fn structural_debt<T: Real>(asset: T, face: T, r: T, sigma: T, t: T) -> StructuralDebt<T> {
+    use ql_math::scaled_math::{log_ratio, mul_ratio};
+    let discounted_face = discounted_fraction(-finite(r) * t, face, T::one());
+    let width = sigma * t.sqrt();
+    let d1 = if width.val().is_nan() || asset.val().is_nan() || discounted_face.val().is_nan() {
+        T::from_f64(f64::NAN)
+    } else if width.val() > 0. {
+        log_ratio(asset, discounted_face) / width + width * 0.5
+    } else if asset.val() == discounted_face.val() {
+        T::zero()
+    } else {
+        T::from_f64(f64::INFINITY.copysign(asset.val() - discounted_face.val()))
+    };
+    let put = ql_vol::black76_undiscounted(asset, discounted_face, sigma, t, false);
+    let (debt, log_price) = if put.val() <= 0.5 * discounted_face.val() {
+        let loss = mul_ratio(T::one(), put, discounted_face);
+        (discounted_face - put, (-loss).ln_1p())
+    } else {
+        let d2 = d1 - width;
+        if d1.val() > 8. && d2.val() < -8. {
+            // The common normal density can vanish before the log price.
+            let mills = ql_math::normal_mills_ratio_ad(d1) + ql_math::normal_mills_ratio_ad(-d2);
+            let log = mills.ln() - d2 * d2 * 0.5 - std::f64::consts::TAU.ln() * 0.5;
+            (discounted_fraction(log, discounted_face, T::one()), log)
+        } else {
+            let debt = asset * (-d1).norm_cdf() + discounted_face * d2.norm_cdf();
+            (debt, log_ratio(debt, discounted_face))
+        }
+    };
+    StructuralDebt {
+        discounted_face,
+        put,
+        debt,
+        spread_bps: -log_price * 1e4 / t,
+        d1,
+    }
+}
+
+/// Lognormal physical default probability at the supplied debt point and
+/// risk-neutral zero-coupon Merton claims. The EDF is a model probability,
+/// without the empirical KMV mapping. The hedge is d(debt)/d(equity).
 pub fn evaluate_merton_kmv_distance_to_default_credit_equity_hedge<T: Real>(
     spec: &MertonKmvDistanceToDefaultHedgeSpec<T>,
 ) -> MertonKmvDistanceToDefaultHedgeReport<T> {
-    let va = spec.asset_value_v_a.max_val(T::from_f64(1.0));
-    let std_debt = spec.short_term_debt_std.max_val(T::from_f64(0.1));
-    let ltd_debt = spec.long_term_debt_ltd.max_val(T::zero());
-    let mu_a = spec.physical_asset_drift_mu_a;
-    let r = spec.risk_free_rate_r;
-    let sig_a = spec.asset_volatility_sigma_a.max_val(T::from_f64(0.02));
-    let t = spec.horizon_years_t.max_val(T::from_f64(0.1));
+    use ql_math::scaled_math::{log_ratio, mul_ratio};
+    let va = positive(spec.asset_value_v_a);
+    let dp = nonnegative(spec.short_term_debt_std) + nonnegative(spec.long_term_debt_ltd) * 0.5;
+    let sigma = nonnegative(spec.asset_volatility_sigma_a);
+    let t = positive(spec.horizon_years_t);
+    if dp.val() == 0. {
+        return MertonKmvDistanceToDefaultHedgeReport {
+            kmv_default_point_dp: dp,
+            physical_distance_to_default_dd: T::from_f64(f64::INFINITY),
+            physical_expected_default_freq_edf: T::zero(),
+            merton_equity_value: va,
+            merton_risky_debt_value: T::zero(),
+            structural_credit_spread_bps: T::zero(),
+            implied_equity_volatility_sigma_e: sigma,
+            debt_to_equity_hedge_ratio_delta: T::zero(),
+        };
+    }
 
-    // Crosbie-Bohn (2003) Moody's KMV default point DP = STD + 0.5 * LTD:
-    let dp = std_debt + T::from_f64(0.5) * ltd_debt;
-    let vol_sqrt_t = sig_a * t.sqrt();
-    let ln_va_dp = (va / dp).ln();
-    let half_sig2 = T::from_f64(0.5) * sig_a * sig_a;
+    let asset_drift = finite(spec.physical_asset_drift_mu_a) - sigma * sigma * 0.5;
+    let distance = log_ratio(va, dp) + asset_drift * t;
+    let dd = if distance.val().is_nan() {
+        T::from_f64(f64::NAN)
+    } else if sigma.val() > 0. {
+        distance / (sigma * t.sqrt())
+    } else if distance.val() == 0. {
+        T::zero()
+    } else {
+        T::from_f64(f64::INFINITY.copysign(distance.val()))
+    };
 
-    let dd_phys = (ln_va_dp + (mu_a - half_sig2) * t) / vol_sqrt_t;
-    let edf_phys = norm_cdf(-dd_phys);
-
-    let d2 = (ln_va_dp + (r - half_sig2) * t) / vol_sqrt_t;
-    let d1 = d2 + vol_sqrt_t;
-    let nd1 = norm_cdf(d1);
-    let nd2 = norm_cdf(d2);
-
-    let df = (-r * t).exp();
-    let eq_val = (va * nd1 - dp * df * nd2).max_val(T::from_f64(1e-4));
-    let debt_val = va - eq_val;
-
-    // Merton (1974) structural credit spread s_M = -(1/T) * ln(D / (DP * e^{-rT})):
-    let risky_df_ratio = (debt_val / (dp * df))
-        .min_val(T::one())
-        .max_val(T::from_f64(1e-6));
-    let credit_spread_bps = (-risky_df_ratio.ln() / t) * T::from_f64(10_000.0);
-
-    let sig_e = (va / eq_val) * nd1 * sig_a;
-    let hedge_ratio = (T::one() - nd1) / nd1.max_val(T::from_f64(1e-4));
-
+    let claim = structural_debt(va, dp, spec.risk_free_rate_r, sigma, t);
+    let equity = if va.val() > claim.discounted_face.val() {
+        (va - claim.discounted_face) + claim.put
+    } else {
+        ql_vol::black76_undiscounted(va, claim.discounted_face, sigma, t, true)
+    };
+    let d1 = claim.d1;
+    let delta = d1.norm_cdf();
+    let sig_e = if sigma.val() == 0. && !d1.val().is_nan() {
+        T::zero()
+    } else if d1.val() < -4. {
+        // Factor the common density out of delta and the tiny call price.
+        let slope = ql_math::normal_mills_tail_slope(-d1, sigma * t.sqrt() - d1);
+        ql_math::normal_mills_ratio_ad(-d1) / (t.sqrt() * slope)
+    } else {
+        mul_ratio(sigma * delta, va, equity)
+    };
     MertonKmvDistanceToDefaultHedgeReport {
         kmv_default_point_dp: dp,
-        physical_distance_to_default_dd: dd_phys,
-        physical_expected_default_freq_edf: edf_phys,
-        merton_equity_value: eq_val,
-        merton_risky_debt_value: debt_val,
-        structural_credit_spread_bps: credit_spread_bps,
+        physical_distance_to_default_dd: dd,
+        physical_expected_default_freq_edf: (-dd).norm_cdf(),
+        merton_equity_value: equity,
+        merton_risky_debt_value: claim.debt,
+        structural_credit_spread_bps: claim.spread_bps,
         implied_equity_volatility_sigma_e: sig_e,
-        debt_to_equity_hedge_ratio_delta: hedge_ratio,
+        debt_to_equity_hedge_ratio_delta: (-d1).norm_cdf() / delta,
     }
 }
 // Duffie & Singleton (1999, Review of Financial Studies 12(4), "Modeling Term Structures
@@ -1118,40 +1603,48 @@ pub struct DuffieSingletonRmvRfvBasisReport<T: Real = f64> {
 pub fn evaluate_duffie_singleton_rmv_rfv_credit_triangle_basis<T: Real>(
     spec: &DuffieSingletonRmvRfvBasisSpec<T>,
 ) -> DuffieSingletonRmvRfvBasisReport<T> {
-    let r = spec.risk_free_rate_r.max_val(T::from_f64(0.001));
-    let lam = spec.hazard_rate_lambda.max_val(T::from_f64(1e-4));
-    let rec = spec
-        .recovery_rate_rec
-        .max_val(T::from_f64(0.02))
-        .min_val(T::from_f64(0.95));
-    let c = spec.bond_coupon_rate_c;
-    let sig_r = spec
-        .deliverable_recovery_dispersion_sigma_r
-        .max_val(T::from_f64(0.0));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
-
-    // 1. Duffie-Singleton (1999) Recovery of Market Value (RMV):
-    let s_rmv = lam * (T::one() - rec);
+    use ql_math::ou_moments::{decay_ratio, exponential_b, log_ratio};
+    let r = finite(spec.risk_free_rate_r);
+    let lam = nonnegative(spec.hazard_rate_lambda);
+    let rec = fraction(spec.recovery_rate_rec);
+    let c = finite(spec.bond_coupon_rate_c);
+    let t = nonnegative(spec.maturity_years_t);
+    let lgd = T::one() - rec;
+    let s_rmv = lam * lgd;
     let y_rmv = r + s_rmv;
-    let df_rmv = (-y_rmv * t).exp();
-    let b_rmv = (c / y_rmv) * (T::one() - df_rmv) + df_rmv;
-
-    // 2. Jarrow-Turnbull (1995) Recovery of Treasury (RT) zero-coupon credit spread:
-    let surv = (-lam * t).exp();
-    let rt_survival_adj = surv + rec * (T::one() - surv);
-    let s_rt = -rt_survival_adj.max_val(T::from_f64(1e-8)).ln() / t;
-
-    // 3. Lando (2004) / ISDA Recovery of Face Value (RFV) coupon bond price:
     let y_rfv = r + lam;
-    let df_rfv = (-y_rfv * t).exp();
-    let b_rfv = ((c + lam * rec) / y_rfv) * (T::one() - df_rfv) + df_rfv;
-    let rfv_rmv_basis_pts = (b_rfv - b_rmv) * T::from_f64(100.0);
+    let a_rmv = discounted_annuity(y_rmv, t);
+    let a_rfv = discounted_annuity(y_rfv, t);
+    let b_rmv = (-y_rmv * t).exp() + c * a_rmv;
+    let b_rfv = (-y_rfv * t).exp() + (c + lam * rec) * a_rfv;
 
-    // 4. O'Kane (2008, Ch. 6) Mod-R / Mod-Mod-R Cheapest-to-Deliver (CTD) restructuring recovery & CDS basis:
-    // Expected minimum of two Gaussian deliverable recoveries with dispersion sigma_r is E[min(R1, R2)] = R - sigma_r / sqrt(pi):
-    let inv_sqrt_pi = T::from_f64(0.564_189_583_547_756_3);
-    let rec_ctd = (rec - sig_r * inv_sqrt_pi).max_val(T::from_f64(0.01));
-    let mod_r_basis_bps = lam * (rec - rec_ctd) * T::from_f64(10_000.0);
+    // Both prices are 1 + (coupon − RMV yield) times their own annuity.
+    // Use the divided difference of the annuities even at zero hazard.
+    let x = lam * t;
+    let gap = if (a_rmv.val() - a_rfv.val()).abs() < 0.001 * a_rmv.val() || t.val() == 0. {
+        t * (rec * x) * exponential_b(y_rmv * t, rec * x, 1.)
+    } else {
+        a_rmv - a_rfv
+    };
+    let rfv_rmv_basis_pts = (y_rmv - c) * gap * 100.;
+    let loss = lgd * decay_ratio(x);
+    let s_rt = if (x * loss).val() <= 0.5 {
+        lam * loss * log_ratio(-x * loss)
+    } else if rec.val() == 0. && !rec.has_nonzero_derivative_lanes() {
+        lam
+    } else {
+        -((-x).exp() + rec * -(-x).exp_m1()).ln() / t
+    };
+
+    // Mean minimum of two independent Gaussian deliverables, floored at zero.
+    let dispersion = nonnegative(spec.deliverable_recovery_dispersion_sigma_r);
+    let markdown = if dispersion.val().is_nan() || rec.val().is_nan() {
+        T::from_f64(f64::NAN)
+    } else {
+        (dispersion / std::f64::consts::PI.sqrt()).min_val(rec)
+    };
+    let rec_ctd = rec - markdown;
+    let mod_r_basis_bps = lam * markdown * 1e4;
 
     DuffieSingletonRmvRfvBasisReport {
         rmv_credit_spread: s_rmv,
@@ -1192,97 +1685,122 @@ pub struct BrigoAlfonsiShiftedCirStochasticIntensityReport<T: Real = f64> {
     pub default_protection_leg_pv: T,
 }
 
-/// Legacy four-interval illustration with clipped inputs and a heuristic
-/// correlation multiplier. It is not a calibrated two-factor SSRD model or an
-/// issued CDS price. For independent rates and actual cash dates use
-/// [`crate::price_dated_affine_cds`].
+// Standalone log survival and its negative time derivative. Integrate the
+// Riccati loading directly, including zero volatility and fast reversion.
+fn cir_credit<T: Real>(p: crate::CirIntensity<T>, t: T) -> (T, T) {
+    let Ok(a) = ql_math::cir_riccati(p.kappa, p.sigma, t) else {
+        return (T::from_f64(f64::NAN), T::from_f64(f64::NAN));
+    };
+    (
+        -p.x0 * a.b - p.theta * (p.kappa * a.integral),
+        p.x0 * a.b_prime + p.theta * (p.kappa * a.b),
+    )
+}
+
+// Normalized integrals of Bκ(u) and (1−u)Bκ(u), 0 ≤ u ≤ 1.
+fn credit_loadings<T: Real>(x: T) -> (T, T) {
+    use ql_math::ou_moments::{INV_FACTORIAL, decay_moment2, lift_maclaurin};
+    let c = decay_moment2(x);
+    let i = if x.val() <= 0.5 {
+        lift_maclaurin(-x, &INV_FACTORIAL[3..])
+    } else {
+        (T::from_f64(0.5) - c) / x
+    };
+    (c, i)
+}
+
+/// Four-interval illustration with an additive intensity shift, midpoint
+/// discounting, endpoint-average premium survival and a frozen correlation
+/// multiplier. The short-rate volatility is absolute. A negative shift is
+/// admissible only for a deterministic factor that remains nonnegative
+/// after shifting. Otherwise the report is NaN. For independent rates and
+/// actual cash dates use [`crate::price_dated_affine_cds`].
 pub fn evaluate_brigo_alfonsi_shifted_cir_stochastic_intensity_cds<T: Real>(
     spec: &BrigoAlfonsiShiftedCirStochasticIntensitySpec<T>,
 ) -> BrigoAlfonsiShiftedCirStochasticIntensityReport<T> {
-    let y0 = spec.initial_intensity_y0.max_val(T::from_f64(1e-4));
-    let kappa = spec.mean_reversion_speed_kappa.max_val(T::from_f64(0.02));
-    let theta = spec.long_run_intensity_theta.max_val(T::from_f64(1e-4));
-    let sigma = spec.intensity_volatility_sigma.max_val(T::from_f64(0.01));
-    let psi = spec.deterministic_shift_psi;
-    let rho = spec
-        .rates_credit_correlation_rho
-        .max_val(T::from_f64(-0.95))
-        .min_val(T::from_f64(0.95));
-    let sig_r = spec
-        .short_rate_volatility_sigma_r
-        .max_val(T::from_f64(1e-4));
-    let r = spec.risk_free_rate_r.max_val(T::from_f64(0.001));
-    let rec = spec
-        .recovery_rate_rec
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.90));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
-
-    let lgd = T::one() - rec;
-    let sig2 = sigma * sigma;
-    let gamma = (kappa * kappa + T::from_f64(2.0) * sig2).sqrt();
-    let two_k_theta_over_sig2 = (T::from_f64(2.0) * kappa * theta) / sig2;
-
-    let cir_surv = |u: T| -> T {
-        let e_gu = (gamma * u).exp();
-        let denom = (kappa + gamma) * (e_gu - T::one()) + T::from_f64(2.0) * gamma;
-        let base =
-            (T::from_f64(2.0) * gamma * (T::from_f64(0.5) * (kappa + gamma) * u).exp()) / denom;
-        let ln_a = two_k_theta_over_sig2 * base.ln();
-        let b_u = (T::from_f64(2.0) * (e_gu - T::one())) / denom;
-        (ln_a - b_u * y0 - psi * u).exp()
+    let p = crate::CirIntensity {
+        x0: nonnegative(spec.initial_intensity_y0),
+        kappa: nonnegative(spec.mean_reversion_speed_kappa),
+        theta: nonnegative(spec.long_run_intensity_theta),
+        sigma: nonnegative(spec.intensity_volatility_sigma),
     };
-
-    // 4-step midpoint integration of CDS protection leg and risky annuity:
-    let dt = t / T::from_f64(4.0);
+    let psi = finite(spec.deterministic_shift_psi);
+    let rho = bounded(spec.rates_credit_correlation_rho, -1., 1.);
+    let sig_r = nonnegative(spec.short_rate_volatility_sigma_r);
+    let r = finite(spec.risk_free_rate_r);
+    let lgd = T::one() - fraction(spec.recovery_rate_rec);
+    let dt = positive(spec.maturity_years_t) * 0.25;
+    let mut prev_log = T::zero();
     let mut prev_q = T::one();
     let mut prot_uncorr = T::zero();
     let mut rpv01_uncorr = T::zero();
     let mut prot_corr = T::zero();
     let mut rpv01_corr = T::zero();
-    let sqrt_y0 = y0.sqrt();
-    let rho_sigr_sig_sqrty0 = rho * sig_r * sigma * sqrt_y0;
-    let lam_init = (y0 + psi).max_val(T::from_f64(1e-4));
+    let cov = if p.x0.val() == 0. {
+        T::zero()
+    } else {
+        rho * sig_r * p.sigma * p.x0.sqrt()
+    };
+    let initial = p.x0 + psi;
 
     for step in 1..=4 {
-        let tj = dt * T::from_f64(step as f64);
-        let t_mid = tj - T::from_f64(0.5) * dt;
-        let q_j = cir_surv(tj);
-        let df_mid = (-r * t_mid).exp();
-
-        // Historical frozen-state score, not a joint rates/credit covariance.
-        let b_kappa = (T::one() - (-kappa * t_mid).exp()) / kappa;
-        let c_kappa = (t_mid - b_kappa) / kappa;
-        let i_kappa = (T::from_f64(0.5) * t_mid * t_mid - c_kappa) / kappa;
-        let surv_cov = (rho_sigr_sig_sqrty0 * i_kappa).exp();
-        let prot_girsanov_mult = (-rho_sigr_sig_sqrty0 * c_kappa / lam_init).exp();
-
-        let dq = prev_q - q_j;
-        let q_avg = T::from_f64(0.5) * (prev_q + q_j);
-
-        prot_uncorr += lgd * df_mid * dq;
-        rpv01_uncorr += dt * df_mid * q_avg;
-
-        prot_corr += lgd * df_mid * surv_cov * prot_girsanov_mult * dq;
-        rpv01_corr += dt * df_mid * surv_cov * q_avg;
-
-        prev_q = q_j;
+        let tj = dt * step as f64;
+        let mid = tj - dt * 0.5;
+        let (log, hazard) = cir_credit(p, tj);
+        let mut log_q = log - psi * tj;
+        let mut rate = (hazard + psi).val();
+        if psi.val() < 0. && p.sigma.val() == 0. {
+            // Shift the deterministic levels before averaging. Recenter
+            // the value only, retaining the zero-volatility curvature.
+            let x = p.kappa.val() * tj.val();
+            let target = p.theta.val() + psi.val();
+            let (w, v) = ql_math::ou_moments::mean_reverting_weights(x);
+            let exact = -(initial.val() * w + target * v) * tj.val();
+            log_q = (log_q - log_q.val()) + exact;
+            rate = initial.val() * (-x).exp() - target * (-x).exp_m1();
+        }
+        if (psi.val() < 0. && p.sigma.val() > 0.)
+            || initial.val() < 0.
+            || rate < 0.
+            || log_q.val() > prev_log.val()
+        {
+            let nan = T::from_f64(f64::NAN);
+            return BrigoAlfonsiShiftedCirStochasticIntensityReport {
+                terminal_cir_survival_probability: nan,
+                uncorrelated_cds_fair_spread_bps: nan,
+                correlated_ssrd_cds_fair_spread_bps: nan,
+                credit_rates_correlation_convexity_bps: nan,
+                risky_pv01_annuity: nan,
+                default_protection_leg_pv: nan,
+            };
+        }
+        let q = log_q.exp();
+        let df = (-r * mid).exp();
+        let (c, i) = credit_loadings(p.kappa * mid);
+        let shift = cov * mid * mid;
+        let surv_cov = shift * mid * i;
+        let prot_cov = unit_spread(shift * c, initial);
+        let loss = lgd * df * prev_q * -(log_q - prev_log).exp_m1();
+        let premium = dt * df * (prev_q + q) * 0.5;
+        prot_uncorr += loss;
+        rpv01_uncorr += premium;
+        prot_corr += loss * (surv_cov - prot_cov).exp();
+        rpv01_corr += premium * surv_cov.exp();
+        prev_log = log_q;
+        prev_q = q;
     }
-
-    let s_uncorr_bps =
-        (prot_uncorr / rpv01_uncorr.max_val(T::from_f64(1e-6))) * T::from_f64(10_000.0);
-    let s_corr_bps = (prot_corr / rpv01_corr.max_val(T::from_f64(1e-6))) * T::from_f64(10_000.0);
-    let conv_bps = s_corr_bps - s_uncorr_bps;
-
+    let uncorrelated = prot_uncorr / rpv01_uncorr * 1e4;
+    let correlated = prot_corr / rpv01_corr * 1e4;
     BrigoAlfonsiShiftedCirStochasticIntensityReport {
         terminal_cir_survival_probability: prev_q,
-        uncorrelated_cds_fair_spread_bps: s_uncorr_bps,
-        correlated_ssrd_cds_fair_spread_bps: s_corr_bps,
-        credit_rates_correlation_convexity_bps: conv_bps,
+        uncorrelated_cds_fair_spread_bps: uncorrelated,
+        correlated_ssrd_cds_fair_spread_bps: correlated,
+        credit_rates_correlation_convexity_bps: correlated - uncorrelated,
         risky_pv01_annuity: rpv01_corr,
         default_protection_leg_pv: prot_corr,
     }
 }
+
 /// Specification for the Schönbucher (2000, 2003) / Jamshidian (2004) survival-measure
 /// knock-out and non-knock-out (FEP-inclusive) payer CDS swaption engine.
 ///
@@ -1328,33 +1846,20 @@ pub struct SchonbucherJamshidianCdsSwaptionAnalytics<T: Real> {
 pub fn evaluate_schonbucher_jamshidian_survival_measure_payer_cds_swaption<T: Real>(
     spec: &SchonbucherJamshidianCdsSwaptionSpec<T>,
 ) -> SchonbucherJamshidianCdsSwaptionAnalytics<T> {
-    let ta = spec.option_expiry_years_ta.max_val(T::from_f64(1e-4));
-    let tenor = (spec.cds_maturity_years_tb - ta).max_val(T::from_f64(0.25));
-    let lam0 = spec
-        .short_term_hazard_rate_lambda0
-        .max_val(T::from_f64(1e-5));
-    let lam_f = spec
-        .forward_hazard_rate_lambda_fwd
-        .max_val(T::from_f64(1e-5));
-    let lgd = (T::one() - spec.recovery_rate_rec).max_val(T::from_f64(1e-4));
-    let r = spec.risk_free_rate_r;
-
-    // Forward risky annuity C(0; T_a, T_b) = exp(-(r + lam0)*T_a) * (1 - exp(-(r + lam_f)*(T_b - T_a))) / (r + lam_f)
-    let surv_df_ta = (-(r + lam0) * ta).exp();
-    let fwd_rpv01 = surv_df_ta * discounted_annuity(r + lam_f, tenor);
-
-    // Forward par CDS spread S_0(T_a, T_b) = (1 - R) * lam_f
-    let s0 = lgd * lam_f;
-    let k = spec.strike_spread_k.max_val(T::from_f64(1e-5));
-    let sig_s = spec.spread_volatility_sigma_s.max_val(T::from_f64(1e-4));
-    let v_sqrt = sig_s * ta.sqrt();
-
-    let d1 = ((s0 / k).ln() + T::from_f64(0.5) * sig_s * sig_s * ta) / v_sqrt;
-    let d2 = d1 - v_sqrt;
-    let ko_pv = spec.notional_n * fwd_rpv01 * (s0 * norm_cdf(d1) - k * norm_cdf(d2));
+    let ta = nonnegative(spec.option_expiry_years_ta);
+    let tenor = positive(spec.cds_maturity_years_tb - ta);
+    let lam0 = nonnegative(spec.short_term_hazard_rate_lambda0);
+    let lam_f = nonnegative(spec.forward_hazard_rate_lambda_fwd);
+    let lgd = T::one() - fraction(spec.recovery_rate_rec);
+    let r = finite(spec.risk_free_rate_r);
+    let fwd_rpv01 = (-(r + lam0) * ta).exp() * discounted_annuity(r + lam_f, tenor);
+    let k = nonnegative(spec.strike_spread_k);
+    let sig = nonnegative(spec.spread_volatility_sigma_s);
+    let notional = finite(spec.notional_n);
+    let ko_pv = cash_spread_payoff(lgd * lam_f, k, fwd_rpv01, sig, ta, true, notional);
 
     // Front-End Protection (FEP) PV over [0, T_a]
-    let fep_pv = spec.notional_n * lgd * lam0 * discounted_annuity(r + lam0, ta);
+    let fep_pv = notional * lgd * lam0 * discounted_annuity(r + lam0, ta);
     let full_pv = ko_pv + fep_pv;
 
     SchonbucherJamshidianCdsSwaptionAnalytics {
@@ -1368,9 +1873,9 @@ pub fn evaluate_schonbucher_jamshidian_survival_measure_payer_cds_swaption<T: Re
 /// Constant Maturity CDS (CMCDS) participation rate, credit annuity convexity, and cap engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrigoMoriniCmcdsSpec<T: Real> {
-    /// Contract notional $N > 0$.
+    /// Signed contract notional.
     pub notional_n: T,
-    /// Forward par reference CDS spread $S_0 > 0$ (e.g. 5Y rolling CDS spread).
+    /// Nonnegative forward par reference CDS spread $S_0$ (e.g. 5Y rolling CDS spread).
     pub forward_reference_cds_spread_s0: T,
     /// Constant maturity reference CDS tenor $\tau_{\text{cm}} > 0$ (years, e.g. 5.0).
     pub reference_cds_tenor_tau_cm: T,
@@ -1397,7 +1902,8 @@ pub struct BrigoMoriniCmcdsAnalytics<T: Real> {
     pub credit_annuity_convexity_wedge_pv: T,
     /// Capped CMCDS floating premium leg PV at 100% participation.
     pub capped_cmcds_floating_leg_pv: T,
-    /// Fair breakeven participation rate $\phi^* = \text{PV}_{\text{prot}} / \text{PV}_{\text{CMCDS}}^{\text{conv}}$.
+    /// Undefined when the floating leg vanishes. Otherwise the breakeven
+    /// participation rate is $\phi^* = \text{PV}_{\text{prot}} / \text{PV}_{\text{CMCDS}}^{\text{conv}}$.
     pub fair_cmcds_participation_rate: T,
 }
 
@@ -1406,66 +1912,52 @@ pub struct BrigoMoriniCmcdsAnalytics<T: Real> {
 pub fn evaluate_brigo_morini_constant_maturity_cds_convexity<T: Real>(
     spec: &BrigoMoriniCmcdsSpec<T>,
 ) -> BrigoMoriniCmcdsAnalytics<T> {
+    use ql_math::ou_moments::{decay_moment2, decay_ratio};
     const PERIODS: usize = 4;
-    let t_mat = spec.contract_maturity_years_t.max_val(T::from_f64(0.25));
-    let dt = t_mat / T::from_f64(PERIODS as f64);
-    let s0 = spec
-        .forward_reference_cds_spread_s0
-        .max_val(T::from_f64(1e-5));
-    let tau_cm = spec.reference_cds_tenor_tau_cm.max_val(T::from_f64(0.5));
-    let sig_s = spec
-        .cds_spread_volatility_sigma_s
-        .max_val(T::from_f64(1e-5));
-    let lam = spec.survival_hazard_rate_lambda.max_val(T::from_f64(1e-5));
-    let r_tot = (spec.risk_free_rate_r + lam).max_val(T::from_f64(1e-4));
-    let k_cap = spec.cmcds_cap_strike_k.max_val(T::from_f64(1e-5));
+    let maturity = positive(spec.contract_maturity_years_t);
+    let dt = maturity / PERIODS as f64;
+    let s0 = nonnegative(spec.forward_reference_cds_spread_s0);
+    let tenor = positive(spec.reference_cds_tenor_tau_cm);
+    let vol = nonnegative(spec.cds_spread_volatility_sigma_s);
+    let hazard = nonnegative(spec.survival_hazard_rate_lambda);
+    let rate = finite(spec.risk_free_rate_r) + hazard;
+    let strike = nonnegative(spec.cmcds_cap_strike_k);
 
-    // Elasticity q_ann of the tau_cm-year risky annuity C(T_i, T_i + tau_cm) with respect to hazard rate:
-    // -d ln C / d ln lambda = lambda * (1/r_tot - tau_cm * e^{-r_tot * tau_cm} / (1 - e^{-r_tot * tau_cm}))
-    let e_cm = (-r_tot * tau_cm).exp();
-    let q_ann = lam * (T::one() / r_tot - (tau_cm * e_cm) / (T::one() - e_cm));
-    let q_ann_sig2 = q_ann * sig_s * sig_s;
-    let accrual_factor = T::one() + T::from_f64(0.5) * lam * dt;
-    let notional_dt = spec.notional_n * dt;
-
-    let mut unadj_pv = T::zero();
-    let mut conv_pv = T::zero();
-    let mut capped_pv = T::zero();
-
-    for m in 1..=PERIODS {
-        let tm = T::from_f64(m as f64) * dt;
-        let df_surv = (-r_tot * tm).exp();
-
-        // Brigo (2006): E^{T_m}[S_{T_m}] = S_0 * exp(q_ann * sigma_s^2 * T_m)
-        let s_conv = s0 * (q_ann_sig2 * tm).exp();
-
-        // Caplet at strike k_cap on S_{T_m}: E[min(S, K)] = s_conv - Call_Black(s_conv, k_cap)
-        let v_sqrt = sig_s * tm.sqrt();
-        let d1 = ((s_conv / k_cap).ln() + T::from_f64(0.5) * v_sqrt * v_sqrt) / v_sqrt;
-        let d2 = d1 - v_sqrt;
-        let caplet = s_conv * norm_cdf(d1) - k_cap * norm_cdf(d2);
-        let s_capped = s_conv - caplet;
-
-        // Include the standard half-period accrual-on-default correction in
-        // each premium leg.  Without it, the coarse four-period schedule
-        // understates the premium annuity enough to make a fair
-        // participation rate marginally exceed one for the par input case.
-        let notional_dt_df = notional_dt * df_surv;
-        unadj_pv += notional_dt_df * s0 * accrual_factor;
-        conv_pv += notional_dt_df * s_conv * accrual_factor;
-        capped_pv += notional_dt_df * s_capped * accrual_factor;
+    // Annuity elasticity is hazard times the mean discounted payment
+    // time. At zero combined rate this time is half the reference tenor.
+    let x = rate * tenor;
+    let duration = if x.val().abs() <= 0.5 {
+        tenor * (T::one() - decay_moment2(x) / decay_ratio(x))
+    } else if x.val() < 0. {
+        T::one() / rate - tenor / x.exp_m1()
+    } else {
+        let df = (-x).exp();
+        T::one() / rate - tenor * df / (T::one() - df)
+    };
+    let convexity = hazard * duration * vol * vol;
+    let accrual = dt * (T::one() + hazard * dt * 0.5);
+    let (mut floating, mut wedge, mut capped) = (T::zero(), T::zero(), T::zero());
+    for i in 1..=PERIODS {
+        let time = dt * i as f64;
+        let annuity = accrual * (-rate * time).exp();
+        let adjustment = (convexity * time).exp_m1();
+        let forward = s0 * (T::one() + adjustment);
+        // min(S,K) is S minus a call or K minus a put. Price the OTM side.
+        let call = forward.val() <= strike.val();
+        let option = black_spread_payoff(forward, strike, T::one(), vol, time, call);
+        let limit = if call { forward } else { strike };
+        floating += annuity * s0;
+        wedge += annuity * s0 * adjustment;
+        capped += annuity * (limit - option);
     }
-
-    let prot_pv = spec.notional_n
-        * spec.loss_given_default_lgd
-        * (lam / r_tot)
-        * (T::one() - (-r_tot * t_mat).exp());
-
+    let protection =
+        fraction(spec.loss_given_default_lgd) * hazard * discounted_annuity(rate, maturity);
+    let notional = finite(spec.notional_n);
     BrigoMoriniCmcdsAnalytics {
-        unadjusted_cmcds_floating_leg_pv: unadj_pv,
-        credit_annuity_convexity_wedge_pv: conv_pv - unadj_pv,
-        capped_cmcds_floating_leg_pv: capped_pv,
-        fair_cmcds_participation_rate: prot_pv / conv_pv.max_val(T::from_f64(1e-6)),
+        unadjusted_cmcds_floating_leg_pv: notional * floating,
+        credit_annuity_convexity_wedge_pv: notional * wedge,
+        capped_cmcds_floating_leg_pv: notional * capped,
+        fair_cmcds_participation_rate: protection / positive(floating + wedge),
     }
 }
 // ============================================================================
@@ -1479,7 +1971,7 @@ pub struct HullBrigoWwrCdsSpec<T: Real> {
     pub reference_entity_hazard_lambda_ref: T,
     /// Protection seller standalone default hazard rate $\lambda_{\text{cp}} > 0$.
     pub protection_seller_hazard_lambda_cp: T,
-    /// Wrong-way default correlation $\rho_{\text{WWR}} \in [0, 0.95)$ between reference and seller.
+    /// Instantaneous correlation. The common intensity $\rho\sqrt{\lambda_{ref}\lambda_{cp}}$ must be nonnegative and no larger than either marginal.
     pub default_correlation_rho_wwr: T,
     /// Reference entity recovery rate $R_{\text{ref}} \in (0, 1)$.
     pub reference_recovery_rate_r_ref: T,
@@ -1500,69 +1992,151 @@ pub struct HullBrigoWwrCdsAnalytics<T: Real> {
     pub clean_risk_free_cds_spread: T,
     /// Marshall-Olkin systemic joint default hazard intensity $\lambda_{\text{sys}}$.
     pub systemic_joint_default_intensity: T,
-    /// Wrong-way CVA spread haircut $S_{\text{clean}} - S_{\text{WWR}} > 0$.
+    /// Wrong-way CVA spread haircut $S_{\text{clean}} - S_{\text{WWR}} \ge 0$.
     pub wrong_way_cva_spread_haircut: T,
     /// Counterparty-risk-adjusted fair CDS par spread $S_{\text{WWR}}$.
     pub wrong_way_adjusted_cds_par_spread: T,
 }
 
-/// Evaluates the Hull & White (2001) / Brigo & Chourdakis (2009) counterparty-risk-adjusted
-/// CDS par spread under correlated protection-seller default and replacement-cost CVA.
+// With haircut fraction h the normalized replacement call equals h plus
+// a put struck at 1−h. Move the linear term to the left before solving.
+fn seller_put<T: Real>(h: T, log_ratio: T, width: T) -> T {
+    // All nodes have the same log strike. Use the CDF interval when the
+    // arguments are close, including small volatilities near the money.
+    if width.val() == 0. {
+        return T::zero();
+    }
+    let center = -log_ratio / width;
+    let d = width * 0.5;
+    let upper = (center + d).norm_cdf();
+    if width.val() * (1. + center.val().abs()) < 0.01 {
+        ql_math::normal_cdf_increment(center - d, width) - h * upper
+    } else {
+        (T::one() - h) * upper - (center - d).norm_cdf()
+    }
+}
+
+fn seller_haircut<T: Real>(joint: T, nodes: &[(T, T)]) -> T {
+    let residual = |h: f64| {
+        let mut f = h - joint.val();
+        if h < 1. {
+            let log = -(-h).ln_1p();
+            for &(width, weight) in nodes {
+                f -= weight.val() * seller_put(h, log, width.val());
+            }
+        }
+        f
+    };
+    let Ok(root) = ql_math::brent_solve(residual, 0., 1., 0., 128) else {
+        return T::from_f64(f64::NAN);
+    };
+    if root == 1. {
+        return joint;
+    }
+    let mut h = T::from_f64(root);
+    let order = T::derivative_order();
+    if order > 0 {
+        let mut slope = 1.;
+        let log = (-root).ln_1p();
+        for &(width, weight) in nodes {
+            let s = width.val();
+            if s == 0. {
+                continue;
+            }
+            slope += weight.val() * (log / s + s * 0.5).norm_cdf();
+        }
+        // Each update fixes one more derivative order at the scalar root.
+        for _ in 0..order {
+            let mut f = h - joint;
+            let log = -(-h).ln_1p();
+            for &(width, weight) in nodes {
+                f -= weight * seller_put(h, log, width);
+            }
+            h -= (f - f.val()) / slope;
+        }
+    }
+    h
+}
+
+/// Continuous premiums, Marshall–Olkin default shocks and unilateral clean
+/// closeout. A simultaneous default pays seller recovery on the credit loss.
+/// For a seller-only default the replacement spread is lognormal with its
+/// clean mean and a deterministic remaining risky annuity. Solve the coupon
+/// including the positive replacement exposure at that coupon.
+///
+/// Correlation is instantaneous default-indicator correlation. An infeasible
+/// joint intensity gives NaN for the joint rate and adjusted spread fields.
 pub fn evaluate_hull_white_brigo_cds_counterparty_wrong_way_spread<T: Real>(
     spec: &HullBrigoWwrCdsSpec<T>,
 ) -> HullBrigoWwrCdsAnalytics<T> {
-    let lam_ref = spec
-        .reference_entity_hazard_lambda_ref
-        .max_val(T::from_f64(1e-4));
-    let lam_cp = spec
-        .protection_seller_hazard_lambda_cp
-        .max_val(T::from_f64(1e-4));
-    let rho = spec
-        .default_correlation_rho_wwr
-        .max_val(T::zero())
-        .min_val(T::from_f64(0.95));
-    let lgd_ref = (T::one() - spec.reference_recovery_rate_r_ref)
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
-    let r_cp = spec
-        .counterparty_recovery_rate_r_cp
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
-    let sig_s = spec
-        .cds_spread_volatility_sigma_s
-        .max_val(T::from_f64(1e-4));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
-
-    // Systemic joint default shock intensity under Marshall-Olkin / Hull-White correlation
-    let lam_sys = rho * (lam_ref * lam_cp).sqrt();
-    let lam_ref_only = (lam_ref - lam_sys).max_val(T::from_f64(1e-5));
-    let lam_cp_only = (lam_cp - lam_sys).max_val(T::from_f64(1e-5));
-    let lam_tot = lam_ref + lam_cp - lam_sys;
-
-    let s_clean = lgd_ref * lam_ref;
-
-    // Effective protection payout intensity:
-    // 1. Reference defaults prior to seller (rate lam_ref_only): full payout lgd_ref
-    // 2. Simultaneous systemic default (rate lam_sys): fractional recovery r_cp * lgd_ref
-    // 3. Seller defaults prior to reference (rate lam_cp_only): loss of positive MTM replacement value
-    let inv_sqrt_2pi = T::from_f64(0.398_942_280_401_432_7);
-    let half_t = T::from_f64(0.5) * t;
-    let replacement_epe_rate =
-        (T::one() - r_cp) * lam_cp_only * inv_sqrt_2pi * sig_s * s_clean * half_t.sqrt() * half_t;
-
-    let effective_prot_intensity = (lgd_ref * (lam_ref_only + r_cp * lam_sys)
-        - replacement_epe_rate)
-        .max_val(T::from_f64(1e-5));
-
-    let dt_accrual = t / T::from_f64(20.0);
-    let accrual_adj = T::one() + T::from_f64(0.5) * (spec.risk_free_rate_r + lam_tot) * dt_accrual;
-    let s_wwr = effective_prot_intensity / accrual_adj;
-
+    let reference = spec.reference_entity_hazard_lambda_ref;
+    let seller = spec.protection_seller_hazard_lambda_cp;
+    let rho = spec.default_correlation_rho_wwr;
+    let rec = spec.counterparty_recovery_rate_r_cp;
+    let vol = spec.cds_spread_volatility_sigma_s;
+    let t = spec.maturity_years_t;
+    let clean = nonnegative(reference) * (T::one() - fraction(spec.reference_recovery_rate_r_ref));
+    let min_rate = reference.min_val(seller);
+    let max_rate = reference.max_val(seller);
+    let limit = if min_rate.val() > 0. {
+        min_rate.val().sqrt() / max_rate.val().sqrt()
+    } else {
+        0.
+    };
+    if !within(rho, 0., limit)
+        || !within(reference, 0., f64::MAX)
+        || !within(seller, 0., f64::MAX)
+        || !within(rec, 0., 1.)
+        || !within(spec.reference_recovery_rate_r_ref, 0., 1.)
+        || !within(vol, 0., f64::MAX)
+        || !spec.risk_free_rate_r.all_lanes_finite()
+        || !t.all_lanes_finite()
+        || t.val() <= 0.
+    {
+        let nan = T::from_f64(f64::NAN);
+        return HullBrigoWwrCdsAnalytics {
+            clean_risk_free_cds_spread: clean,
+            systemic_joint_default_intensity: nan,
+            wrong_way_cva_spread_haircut: nan,
+            wrong_way_adjusted_cds_par_spread: nan,
+        };
+    }
+    let joint = if min_rate.val() == 0. {
+        T::zero()
+    } else {
+        (rho * reference.sqrt() * seller.sqrt()).min_val(min_rate)
+    };
+    let seller_only = seller - joint;
+    let y = spec.risk_free_rate_r + reference;
+    let z = y + seller_only;
+    let live = discounted_annuity(z, t);
+    let lgd = T::one() - rec;
+    // The integral of the replacement annuity against seller-only default
+    // equals A(y,T)−A(z,T), with z the first-event discount rate.
+    let denominator = rec * discounted_annuity(y, t) + lgd * live;
+    let common = unit_spread(joint, reference) * (lgd * live / denominator);
+    let scale = lgd * seller_only / denominator;
+    let h = if vol.val() == 0. || (scale.val() == 0. && !scale.has_nonzero_derivative_lanes()) {
+        common
+    } else {
+        // t = T u^4 resolves both the square-root clock and short exposure.
+        let mut nodes = [(T::zero(), T::zero()); 32];
+        for (node, (u, w)) in nodes
+            .iter_mut()
+            .zip(ql_math::quadrature::gauss_legendre(32).unit_interval())
+        {
+            let time = t * u.powi(4);
+            let weight =
+                t * (4. * u.powi(3) * w) * (-z * time).exp() * discounted_annuity(y, t - time);
+            *node = (vol * time.sqrt(), scale * weight);
+        }
+        seller_haircut(common, &nodes)
+    };
     HullBrigoWwrCdsAnalytics {
-        clean_risk_free_cds_spread: s_clean,
-        systemic_joint_default_intensity: lam_sys,
-        wrong_way_cva_spread_haircut: s_clean - s_wwr,
-        wrong_way_adjusted_cds_par_spread: s_wwr,
+        clean_risk_free_cds_spread: clean,
+        systemic_joint_default_intensity: joint,
+        wrong_way_cva_spread_haircut: clean * h,
+        wrong_way_adjusted_cds_par_spread: clean * (T::one() - h),
     }
 }
 /// Input specification for the O'Kane (2008, Ch. 6) / Brigo & Mercurio (2006, Ch. 21)
@@ -1717,7 +2291,7 @@ pub struct PedersenBrigoCdsIndexOptionFepSpec<T: Real> {
     pub strike_spread_k: T,
     /// Contractual index running coupon $C_{\text{idx}} > 0$ (e.g., $0.0100$ for 100 bps).
     pub index_running_coupon_c: T,
-    /// Forward risky PV01 annuity $A_0 = \text{RPV01}(T_e, T_M) > 0$ (e.g., $4.15$).
+    /// Present value per unit running spread, $A_0 = \text{RPV01}(T_e, T_M) > 0$ (e.g., $4.15$).
     pub forward_rpv01_annuity_a0: T,
     /// Black spread volatility $\sigma_S > 0$ (e.g., $0.48$).
     pub spread_volatility_sigma_s: T,
@@ -1749,32 +2323,38 @@ pub struct PedersenBrigoCdsIndexOptionFepAnalytics<T: Real> {
 pub fn evaluate_pedersen_brigo_cds_index_option_fep_swaption<T: Real>(
     spec: &PedersenBrigoCdsIndexOptionFepSpec<T>,
 ) -> PedersenBrigoCdsIndexOptionFepAnalytics<T> {
-    let s0 = spec.current_index_spread_s0;
-    let k = spec.strike_spread_k;
-    let c_idx = spec.index_running_coupon_c;
-    let a0 = spec.forward_rpv01_annuity_a0;
-    let sig_s = spec.spread_volatility_sigma_s;
-    let rec = spec.recovery_rate_r;
-    let rf = spec.risk_free_rate_rf;
-    let te = spec.option_expiry_years_te;
+    let s0 = nonnegative(spec.current_index_spread_s0);
+    let k = nonnegative(spec.strike_spread_k);
+    let c_idx = nonnegative(spec.index_running_coupon_c);
+    let a0 = positive(spec.forward_rpv01_annuity_a0);
+    let sig_s = nonnegative(spec.spread_volatility_sigma_s);
+    let rec = fraction(spec.recovery_rate_r);
+    let rf = finite(spec.risk_free_rate_rf);
+    let te = nonnegative(spec.option_expiry_years_te);
 
-    let lgd = T::one() - rec;
+    let lgd = positive(T::one() - rec);
     let lambda_idx = s0 / lgd;
-    let surv_te = (-lambda_idx * te).exp();
-    let df_half = (-T::from_f64(0.5) * rf * te).exp();
-    let df_te = (-rf * te).exp();
-
-    let fep_0 = lgd * (T::one() - surv_te) * df_half;
-    let f_adj = s0 + fep_0 / a0;
-    let k_adj = c_idx + (k - c_idx) * surv_te;
-
-    let std_s = sig_s * te.sqrt();
-    let d1 = ((f_adj / k_adj).ln() + T::from_f64(0.5) * std_s * std_s) / std_s;
-    let d2 = d1 - std_s;
-    let nd1 = norm_cdf(d1);
-    let nd2 = norm_cdf(d2);
-
-    let payer_pv = T::from_f64(100.0) * df_te * a0 * (f_adj * nd1 - k_adj * nd2);
+    let log_survival = -lambda_idx * te;
+    let pd = -log_survival.exp_m1();
+    let df_half = (-rf * te * 0.5).exp();
+    let fep_0 = lgd * pd * df_half;
+    let uplift = fep_0 / a0;
+    let f_adj = s0 + uplift;
+    let (k_adj, gap) = if pd.val() <= 0.5 {
+        let change = (c_idx - k) * pd;
+        (k + change, (s0 - k) + (uplift - change))
+    } else {
+        let change = (k - c_idx) * log_survival.exp();
+        (c_idx + change, (s0 - c_idx) + (uplift - change))
+    };
+    let std_s = if te.val() == 0. && sig_s.all_lanes_finite() {
+        T::zero()
+    } else {
+        sig_s * te.sqrt()
+    };
+    let nd2 = ql_vol::black76_digital_with_difference(f_adj, k_adj, gap, std_s, T::one(), true);
+    let payer_pv =
+        ql_vol::black76_price_with_difference(f_adj, k_adj, gap, sig_s, te, a0 * 100., true);
 
     PedersenBrigoCdsIndexOptionFepAnalytics {
         front_end_protection_pv_pct: T::from_f64(100.0) * fep_0,
@@ -1788,7 +2368,8 @@ pub fn evaluate_pedersen_brigo_cds_index_option_fep_swaption<T: Real>(
 /// engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrigoAlfonsiCorrelatedCirCdsSpec<T: Real> {
-    /// Initial risk-free short rate $r_0 > 0$.
+    /// Initial short rate. Signed rates are allowed for a fixed zero
+    /// short-rate volatility. The square-root diffusion needs a nonnegative state.
     pub initial_short_rate_r0: T,
     /// Initial CIR default intensity $\lambda_0 > 0$.
     pub initial_default_intensity_lambda0: T,
@@ -1811,7 +2392,7 @@ pub struct BrigoAlfonsiCorrelatedCirCdsSpec<T: Real> {
 pub struct BrigoAlfonsiCorrelatedCirCdsAnalytics<T: Real> {
     /// Standalone CIR 5-year survival probability $Q_{\text{CIR}}(0,T)$.
     pub standalone_cir_survival_probability: T,
-    /// Brigo-Alfonsi Gaussian-mapped correlation decoupling factor $\mathcal{C}_{r\lambda}(T)$.
+    /// Frozen-diffusion covariance multiplier $\mathcal{C}_{r\lambda}(T)$.
     pub rate_intensity_correlation_correction: T,
     /// Correlated SSRD risky RPV01 annuity $A_{\text{SSRD}}(0,T)$.
     pub correlated_risky_rpv01_annuity: T,
@@ -1819,59 +2400,105 @@ pub struct BrigoAlfonsiCorrelatedCirCdsAnalytics<T: Real> {
     pub correlated_ssrd_par_cds_spread_bps: T,
 }
 
-/// Evaluates the Brigo & Alfonsi (2005, *Finance and Stochastics* 9(1)) two-factor
-/// Shifted Square-Root Diffusion (SSRD) correlated stochastic interest-rate and
-/// stochastic default-intensity CDS valuation model.
+/// Five-year continuous-premium scenario inspired by Brigo and Alfonsi
+/// (2005), §3.6. No rate reversion, target or market shift curves are
+/// supplied. Use zero rate drift and freeze the two diffusion coefficients
+/// at their initial levels for the covariance, retaining exact marginal CIR
+/// survival. The par spread is NaN if this approximation would give negative
+/// discounted default density. A negative stochastic short-rate state
+/// invalidates the correlated outputs. The standalone survival remains available.
 pub fn evaluate_brigo_alfonsi_correlated_cir_stochastic_intensity_cds<T: Real>(
     spec: &BrigoAlfonsiCorrelatedCirCdsSpec<T>,
 ) -> BrigoAlfonsiCorrelatedCirCdsAnalytics<T> {
-    let one = T::one();
-    let two = T::from_f64(2.0);
-    let half = T::from_f64(0.5);
-    let t = T::from_f64(5.0);
-    let bps = T::from_f64(10_000.0);
+    use ql_math::ou_moments::decay_ratio;
+    const END: f64 = 5.;
+    let p = crate::CirIntensity {
+        x0: nonnegative(spec.initial_default_intensity_lambda0),
+        kappa: nonnegative(spec.intensity_mean_reversion_kappa),
+        theta: nonnegative(spec.intensity_long_run_theta),
+        sigma: nonnegative(spec.intensity_volatility_sigma_lambda),
+    };
+    let r = spec.initial_short_rate_r0;
+    let sr = nonnegative(spec.rate_volatility_sigma_r);
+    let rho = bounded(spec.rate_intensity_correlation_rho, -1., 1.);
+    let lgd = fraction(spec.loss_given_default_lgd);
+    if ![p.x0, p.kappa, p.theta, p.sigma, r, sr, rho]
+        .iter()
+        .all(Real::all_lanes_finite)
+        || (r.val() < 0. && (sr.val() != 0. || sr.has_nonzero_derivative_lanes()))
+    {
+        let nan = T::from_f64(f64::NAN);
+        return BrigoAlfonsiCorrelatedCirCdsAnalytics {
+            standalone_cir_survival_probability: cir_credit(p, T::from_f64(END)).0.exp(),
+            rate_intensity_correlation_correction: nan,
+            correlated_risky_rpv01_annuity: nan,
+            correlated_ssrd_par_cds_spread_bps: nan,
+        };
+    }
+    let variance = r * sr * sr;
+    let cov = if r.val() <= 0. || p.x0.val() == 0. {
+        T::zero()
+    } else {
+        rho * sr * p.sigma * r.sqrt() * p.x0.sqrt()
+    };
+    let point = |t: f64| {
+        let x = p.kappa * t;
+        let (log_q, h) = cir_credit(p, T::from_f64(t));
+        let (c, i) = credit_loadings(x);
+        // Covariances of the integrated rate with integrated intensity
+        // and with terminal intensity use ∫u Bκ(u)du and ∫u exp(−κu)du.
+        let log_mult = cov * (t * t * t) * (c - i);
+        let moment = if x.val() <= 0.5 {
+            decay_ratio(x) - c
+        } else {
+            (decay_ratio(x) - (-x).exp()) / x
+        };
+        let hazard = h - cov * (t * t) * moment;
+        (log_q, log_mult, hazard)
+    };
 
-    let r0 = spec.initial_short_rate_r0.max_val(T::from_f64(1e-4));
-    let lam0 = spec
-        .initial_default_intensity_lambda0
-        .max_val(T::from_f64(1e-4));
-    let kappa = spec
-        .intensity_mean_reversion_kappa
-        .max_val(T::from_f64(0.05));
-    let theta = spec.intensity_long_run_theta.max_val(T::from_f64(1e-4));
-    let sig_l = spec
-        .intensity_volatility_sigma_lambda
-        .max_val(T::from_f64(1e-4));
-    let sig_r = spec.rate_volatility_sigma_r.max_val(T::from_f64(1e-4));
-    let rho = spec
-        .rate_intensity_correlation_rho
-        .min_val(T::from_f64(0.99))
-        .max_val(T::from_f64(-0.99));
-    let lgd = spec.loss_given_default_lgd.max_val(T::from_f64(0.05));
-
-    let gam = (kappa * kappa + two * sig_l * sig_l).sqrt();
-    let eg = (gam * t).exp();
-    let denom = (gam + kappa) * (eg - one) + two * gam;
-    let b_cir = two * (eg - one) / denom;
-    let log_a_cir = (two * kappa * theta / (sig_l * sig_l))
-        * (two * gam * (half * (kappa + gam) * t).exp() / denom).ln();
-    let q_cir = (log_a_cir - b_cir * lam0).exp();
-
-    let cov_exponent =
-        -rho * sig_r * sig_l * (r0 * lam0).sqrt() * (t * t) / (two * (one + kappa * t));
-    let corr_factor = cov_exponent.exp();
-
-    let h_eff = -(q_cir * corr_factor).ln() / t;
-    let r_eff = r0 + half * sig_r * sig_r * t * T::from_f64(0.1);
-    let rpv01 = (one - (-(r_eff + h_eff) * t).exp()) / (r_eff + h_eff);
-    let protection_leg = lgd * h_eff * rpv01 * (one + T::from_f64(0.02) * r_eff);
-    let par_cds_bps = (protection_leg / rpv01) * bps;
-
+    let (log_q, log_mult, terminal_hazard) = point(END);
+    let mut annuity = T::zero();
+    let mut protection = T::zero();
+    // Resolve the initial reversion and discount layers separately when stiff.
+    let reversion = p
+        .kappa
+        .val()
+        .hypot(std::f64::consts::SQRT_2 * p.sigma.val());
+    let discount = r.val().abs() + p.x0.val().max(p.theta.val());
+    let rate = reversion.max(discount);
+    let rule = ql_math::quadrature::gauss_legendre(if rate * END > 8. { 24 } else { 16 });
+    let mut start = 0.;
+    for end in [
+        (32. / rate).min(END),
+        (32. / reversion.min(discount)).min(END),
+        END,
+    ] {
+        if end == start {
+            continue;
+        }
+        for (u, w) in rule.unit_interval() {
+            let t = start + (end - start) * u;
+            let (log, shift, hazard) = point(t);
+            let log_df = -r * t + variance * (t * t * t / 6.);
+            let weight = (log_df + log + shift).exp() * ((end - start) * w);
+            annuity += weight;
+            protection += weight * hazard;
+        }
+        start = end;
+    }
+    // The corrected hazard has no interior minimum. Its derivative times
+    // exp(κt) is nonincreasing while positive. The initial value is λ₀.
+    let spread = if terminal_hazard.val() < 0. || protection.val() < 0. {
+        T::from_f64(f64::NAN)
+    } else {
+        lgd * protection / annuity * 1e4
+    };
     BrigoAlfonsiCorrelatedCirCdsAnalytics {
-        standalone_cir_survival_probability: q_cir,
-        rate_intensity_correlation_correction: corr_factor,
-        correlated_risky_rpv01_annuity: rpv01,
-        correlated_ssrd_par_cds_spread_bps: par_cds_bps,
+        standalone_cir_survival_probability: log_q.exp(),
+        rate_intensity_correlation_correction: log_mult.exp(),
+        correlated_risky_rpv01_annuity: annuity,
+        correlated_ssrd_par_cds_spread_bps: spread,
     }
 }
 
@@ -1966,23 +2593,21 @@ pub fn evaluate_pan_singleton_sovereign_cds_distress_risk_premium<T: Real>(
     }
 }
 
-/// Input specification for the Collin-Dufresne, Goldstein & Martin (2001,
-/// *Journal of Finance* 56(6), "The Determinants of Credit Spread Changes")
-/// Latent Common Credit-Market Factor vs. Structural Merton Determinants of
-/// Credit Spread Changes engine.
+/// Single credit-factor scenario. All market changes and the supplied
+/// common shock are signed decimals. The loading is dimensionless.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CollinDufresneGoldsteinMartinCreditDeterminantsSpec<T: Real> {
-    /// Firm quasi-market leverage change $\Delta L_{i,t} > 0$.
+    /// Firm quasi-market leverage change $\Delta L_{i,t}$.
     pub firm_leverage_change_dl: T,
     /// 10-year Treasury spot rate change $\Delta r_{10,t}$ (negative in flight-to-quality episodes).
     pub treasury_rate_change_dr: T,
     /// Treasury yield curve slope change $\Delta(\text{Slope}_t) = \Delta(y_{10} - y_2)$.
     pub yield_curve_slope_change_dslope: T,
-    /// S&P 500 VIX implied volatility change $\Delta \text{VIX}_t > 0$.
+    /// S&P 500 VIX implied volatility change in decimal volatility.
     pub vix_volatility_change_dvix: T,
-    /// S&P 500 option smirk / jump-fear change $\Delta \text{Jump}_t > 0$.
+    /// S&P 500 option smirk change.
     pub equity_jump_skew_change_djump: T,
-    /// Latent aggregate credit-market supply/demand liquidity shock $F_{\text{CDGM},t} > 0$.
+    /// Latent aggregate credit-market supply/demand liquidity shock $F_{\text{CDGM},t}$.
     pub latent_common_credit_factor_f_cdgm: T,
     /// Firm credit beta $\beta_{i,\text{CDGM}} > 0$ on the latent systemic factor.
     pub latent_factor_loading_beta_cdgm: T,
@@ -1997,16 +2622,15 @@ pub struct CollinDufresneGoldsteinMartinCreditDeterminantsAnalytics<T: Real> {
     pub latent_common_factor_spread_change_bps: T,
     /// Total corporate credit spread change $\Delta CS_{i,t}^{\text{total}}$ (in bps).
     pub total_credit_spread_change_bps: T,
-    /// Variance/amplitude share explained by the latent common credit factor vs. structural variables.
+    /// Squared common shock divided by the sum of squared contributions.
+    /// NaN if both contributions vanish.
     pub latent_common_factor_dominance_share: T,
 }
 
-/// Evaluates the Collin-Dufresne, Goldstein & Martin (2001, *JF* 56(6))
-/// decomposition of corporate credit spread changes into theoretical structural
-/// Merton determinants ($\Delta L_i$, $\Delta r_{10}$, $\Delta \text{Slope}$,
-/// $\Delta \text{VIX}$, $\Delta \text{Jump}$) and the dominant single latent
-/// common credit-market factor $F_{\text{CDGM},t}$:
-/// $$\Delta CS_{i,t} = \underbrace{\left(\gamma_L \Delta L_{i,t} - \gamma_r \Delta r_{10,t} - \gamma_s \Delta \text{Slope}_t + \gamma_v \Delta \text{VIX}_t + \gamma_j \Delta \text{Jump}_t\right)}_{\Delta CS_{i,t}^{\text{struct}}} + \underbrace{\beta_{i,\text{CDGM}} F_{\text{CDGM},t}}_{\Delta CS_{i,t}^{\text{latent}}}.$$
+/// Illustrative credit-spread shocks in the spirit of Collin-Dufresne,
+/// Goldstein and Martin (2001). The five structural coefficients below
+/// are fixed scenario assumptions. A single shock supplies no residual
+/// time series for the paper’s principal component analysis.
 #[inline]
 pub fn evaluate_collin_dufresne_goldstein_martin_credit_spread_determinants<T: Real>(
     spec: &CollinDufresneGoldsteinMartinCreditDeterminantsSpec<T>,
@@ -2019,20 +2643,22 @@ pub fn evaluate_collin_dufresne_goldstein_martin_credit_spread_determinants<T: R
     let dvix = spec.vix_volatility_change_dvix;
     let djump = spec.equity_jump_skew_change_djump;
     let f_lat = spec.latent_common_credit_factor_f_cdgm;
-    let beta_lat = spec
-        .latent_factor_loading_beta_cdgm
-        .max_val(T::from_f64(0.1));
-
-    // Structural Merton sensitivities (Collin-Dufresne, Goldstein & Martin 2001, Table II)
+    let beta_lat = spec.latent_factor_loading_beta_cdgm;
     let d_struct = T::from_f64(0.032) * dl - T::from_f64(0.18) * dr - T::from_f64(0.06) * dslope
         + T::from_f64(0.045) * dvix
         + T::from_f64(0.038) * djump;
     let d_latent = beta_lat * f_lat;
     let d_total = d_struct + d_latent;
 
-    let var_struct = d_struct * d_struct + T::from_f64(1e-10);
-    let var_latent = d_latent * d_latent + T::from_f64(1e-10);
-    let latent_share = var_latent / (var_struct + var_latent);
+    // Scale before squaring to keep attribution invariant to shock size.
+    let scale = d_struct.val().abs().max(d_latent.val().abs());
+    let latent_share = if scale > 0. {
+        let a = d_struct / scale;
+        let b = d_latent / scale;
+        b * b / (a * a + b * b)
+    } else {
+        T::from_f64(f64::NAN)
+    };
 
     CollinDufresneGoldsteinMartinCreditDeterminantsAnalytics {
         structural_merton_spread_change_bps: d_struct * bps,
@@ -2081,39 +2707,19 @@ pub struct CulpNozawaVeronesiPseudoFirmCreditAnalytics<T: Real> {
 pub fn evaluate_culp_nozawa_veronesi_pseudo_firm_credit_spread<T: Real>(
     spec: &CulpNozawaVeronesiPseudoFirmCreditSpec<T>,
 ) -> CulpNozawaVeronesiPseudoFirmCreditAnalytics<T> {
-    let one = T::one();
-    let half = T::from_f64(0.5);
-    let bps = T::from_f64(10_000.0);
-
-    let a0 = spec.asset_spot_value_a0.max_val(T::from_f64(10.0));
-    let k = spec.pseudo_debt_face_value_k.max_val(T::from_f64(1.0));
-    let r = spec.risk_free_rate_r.max_val(T::from_f64(1e-4));
-    let sigma = spec
-        .left_tail_put_implied_vol_sigma
-        .max_val(T::from_f64(0.02));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.1));
-    let s_corp = spec.observed_corporate_spread_bps;
-
-    let vol_sqrt_t = sigma * t.sqrt();
-    let df = (-(r * t)).exp();
-    let k_df = k * df;
-
-    let d1 = ((a0 / k).ln() + (r + half * sigma * sigma) * t) / vol_sqrt_t;
-    let d2 = d1 - vol_sqrt_t;
-    let n_minus_d1 = (-d1).norm_cdf();
-    let n_minus_d2 = (-d2).norm_cdf();
-
-    let put_val = k_df * n_minus_d2 - a0 * n_minus_d1;
-    let b_pseudo = (k_df - put_val).max_val(T::from_f64(1e-6));
-    let loss_ratio = (put_val / k_df).min_val(T::from_f64(0.95));
-    let s_pseudo_bps = -(bps / t) * (one - loss_ratio).ln();
-    let wedge_bps = s_corp - s_pseudo_bps;
-
+    let claim = structural_debt(
+        positive(spec.asset_spot_value_a0),
+        positive(spec.pseudo_debt_face_value_k),
+        spec.risk_free_rate_r,
+        nonnegative(spec.left_tail_put_implied_vol_sigma),
+        positive(spec.maturity_years_t),
+    );
     CulpNozawaVeronesiPseudoFirmCreditAnalytics {
-        pseudo_debt_default_put_value: put_val,
-        pseudo_bond_price: b_pseudo,
-        pseudo_firm_credit_spread_bps: s_pseudo_bps,
-        illiquidity_and_bankruptcy_friction_wedge_bps: wedge_bps,
+        pseudo_debt_default_put_value: claim.put,
+        pseudo_bond_price: claim.debt,
+        pseudo_firm_credit_spread_bps: claim.spread_bps,
+        illiquidity_and_bankruptcy_friction_wedge_bps: spec.observed_corporate_spread_bps
+            - claim.spread_bps,
     }
 }
 
@@ -2427,12 +3033,7 @@ pub fn evaluate_friewald_jankowitsch_subrahmanyam_crisis_bond_illiquidity<T: Rea
         illiquidity_spread_share: illiq_share,
     }
 }
-/// Specification for the Feldhütter & Schaefer (2018, *Review of Financial
-/// Studies* 31(8), 2897–2942) structural Black–Cox credit spread model
-/// ("The Myth of the Credit Spread Puzzle"), showing that cross-sectional
-/// heterogeneity in firm leverage and asset volatility raises the cohort
-/// average credit spread via Jensen's inequality on the nonlinear barrier
-/// survival function.
+/// Inputs for a heterogeneous first-passage credit scenario.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FeldhutterSchaeferCreditSpreadSpec<T: Real> {
     /// Representative mean market leverage ratio $L / V_0 \in (0, 1)$ (e.g., `0.34`).
@@ -2456,74 +3057,122 @@ pub struct FeldhutterSchaeferCreditSpreadAnalytics<T: Real> {
     pub representative_firm_spread_bps: T,
     /// Cross-sectionally integrated heterogeneous Black–Cox cohort spread in bps.
     pub heterogeneous_cohort_spread_bps: T,
-    /// Jensen convexity spread amplification from firm heterogeneity in bps.
+    /// Signed pooled minus representative spread in bps.
     pub heterogeneity_jensen_wedge_bps: T,
-    /// Implied physical-to-risk-neutral 5-year cumulative default probability ratio $PD^{\mathbb{Q}} / PD^{\mathbb{P}}$.
+    /// Risk-neutral to physical cumulative default probability ratio at the given maturity $PD^{\mathbb{Q}} / PD^{\mathbb{P}}$.
     pub risk_neutral_default_multiplier: T,
 }
 
-#[inline]
-fn feldhutter_schaefer_credit_spread_mod_norm_cdf_smooth<T: Real>(x: T) -> T {
-    let one = T::from_f64(1.0);
-    let z = T::from_f64(1.5957691216) * x + T::from_f64(0.0713548) * x * x * x;
-    one / (one + (-z).exp())
-}
-
-/// Evaluates the Feldhütter & Schaefer (2018) heterogeneous Black–Cox
-/// credit spread and Jensen dispersion wedge.
-#[inline]
+/// Black–Cox first-passage scenario using Feldhütter and Schaefer (2018),
+/// Appendix equation (12). The inputs do not identify a fitted boundary,
+/// interest rate or payout rate. Set the boundary to debt and the risk-neutral
+/// log-asset drift to zero. The physical log drift adds Sharpe times volatility.
+///
+/// Initial distance in horizon standard deviations is Gaussian with the given
+/// dispersion and mean chosen to match mean leverage. Names at or below zero
+/// default immediately. Pool the probabilities before pricing a zero coupon
+/// with fractional recovery at maturity. Invalid leverage, loss fraction,
+/// volatility, dispersion or horizon gives NaN.
 pub fn evaluate_feldhutter_schaefer_heterogeneous_black_cox_credit_spread<T: Real>(
     spec: &FeldhutterSchaeferCreditSpreadSpec<T>,
 ) -> FeldhutterSchaeferCreditSpreadAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let two = T::from_f64(2.0);
-    let lev = spec
-        .mean_leverage_ratio
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.92));
-    let sig_v = spec.mean_asset_volatility.max_val(T::from_f64(0.05));
-    let sig_het = spec
-        .cross_sectional_dd_dispersion
-        .max_val(T::from_f64(0.02));
-    let sr_v = spec.asset_sharpe_ratio.max_val(T::from_f64(0.02));
-    let lgd = spec
-        .loss_given_default
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
-    let t_mat = spec.maturity_years.max_val(T::from_f64(0.5));
+    use ql_math::{bivariate_normal_cdf, normal_cdf_increment, normal_mills_ratio_ad};
+    let t = spec.maturity_years;
+    let s = spec.cross_sectional_dd_dispersion;
+    let lgd = spec.loss_given_default;
+    if !(0. < spec.mean_leverage_ratio.val() && spec.mean_leverage_ratio.val() < 1.)
+        || !(0.0..=1.0).contains(&lgd.val())
+        || s.val() < 0.
+        || spec.mean_asset_volatility.val() <= 0.
+        || t.val() <= 0.
+    {
+        let nan = T::from_f64(f64::NAN);
+        return FeldhutterSchaeferCreditSpreadAnalytics {
+            representative_firm_spread_bps: nan,
+            heterogeneous_cohort_spread_bps: nan,
+            heterogeneity_jensen_wedge_bps: nan,
+            risk_neutral_default_multiplier: nan,
+        };
+    }
+    let width = spec.mean_asset_volatility * t.sqrt();
+    let x = -spec.mean_leverage_ratio.ln() / width;
+    let a = spec.asset_sharpe_ratio * t.sqrt();
+    let mean = x + width * s * s * 0.5;
+    let scale = (T::one() + s * s).sqrt();
+    let rep = (-x).norm_cdf() * 2.;
 
-    let sqrt_t = t_mat.sqrt();
-    let dd_q = (-lev.ln()) / (sig_v * sqrt_t);
-    let dd_p = dd_q + sr_v * sqrt_t;
+    // E[1_{D>0} Φ(c−D)] with D ~ N(m,s²). Avoid an infinite standardized
+    // boundary at zero dispersion, retaining scale derivatives there.
+    let live = |m: T, c: T| {
+        let z = (c - m) / scale;
+        if m.val() >= 40. * s.val() {
+            z.norm_cdf()
+        } else {
+            bivariate_normal_cdf(m / s, z, -s / scale)
+        }
+    };
+    let defaulted = if mean.val() >= 40. * s.val() {
+        T::zero()
+    } else {
+        (-mean / s).norm_cdf()
+    };
+    let q = defaulted + live(mean, T::zero()) * 2.;
+    // On the surviving half-line the physical probability is
+    // Φ(−D−a) + exp(−2aD) Φ(a−D). Tilt the normal for the second term.
+    let shifted = mean - a * s * s * 2.;
+    let log_tilt = -a * (mean + shifted);
+    let reflected = if log_tilt.val() > 500. && a.val() < 0. {
+        ((mean + a) / scale).norm_pdf() * normal_mills_ratio_ad((shifted - a) / scale)
+    } else if log_tilt.val() > 500. {
+        // The shifted half-line probability can underflow on its own.
+        // Integrate in D/s with the original density factored at D = 0.
+        let decay = -shifted / s;
+        let end = (40. / decay.val()).min((a.val() + 12.) / s.val());
+        let mut sum = T::zero();
+        for (u, w) in ql_math::quadrature::gauss_legendre(24).unit_interval() {
+            let z = end * u;
+            sum += ((-decay - 0.5 * z) * z).exp() * (a - s * z).norm_cdf() * w;
+        }
+        (mean / s).norm_pdf() * end * sum
+    } else {
+        discounted_fraction(log_tilt, T::one(), live(shifted, a))
+    };
+    let physical = defaulted + (live(mean, -a) + reflected);
+    let tail = (mean.val() + a.val().max(0.)) / scale.val();
+    let ratio = if physical.val() < 1e-250
+        && shifted.val() > a.val()
+        && mean.val() > s.val() * tail.hypot(9.)
+    {
+        // The omitted D≤0 mass is smaller than the terms retained by
+        // a factor exp(−9²/2) or less, also after the Gaussian tilt.
+        // Divide out the common density before the denominator vanishes.
+        let z = mean / scale;
+        let m = normal_mills_ratio_ad(z) * 2.;
+        let n = normal_mills_ratio_ad((mean + a) / scale)
+            + normal_mills_ratio_ad((shifted - a) / scale);
+        ((a / scale) * (z + a / scale * 0.5)).exp() * m / n
+    } else {
+        q / physical
+    };
 
-    // First-passage reflection factor ~ 1.85 * Phi(-dd)
-    let pd_q_rep = (T::from_f64(1.85)
-        * feldhutter_schaefer_credit_spread_mod_norm_cdf_smooth(-dd_q))
-    .min_val(T::from_f64(0.95));
-    // Integrating Phi(-dd) over Gaussian cross-sectional heterogeneity N(dd_q, sig_het^2)
-    // yields Phi(-dd_q / sqrt(1 + sig_het^2))!
-    let eff_scale = (one + sig_het * sig_het).sqrt();
-    let pd_q_het = (T::from_f64(1.85)
-        * feldhutter_schaefer_credit_spread_mod_norm_cdf_smooth(-dd_q / eff_scale))
-    .min_val(T::from_f64(0.95));
-    let pd_p_het = (T::from_f64(1.85)
-        * feldhutter_schaefer_credit_spread_mod_norm_cdf_smooth(-dd_p / eff_scale))
-    .max_val(T::from_f64(1e-5));
-
-    let bps = T::from_f64(10_000.0);
-    let s_rep_bps = -(one - lgd * pd_q_rep).ln() / t_mat * bps;
-    let s_het_bps = -(one - lgd * pd_q_het).ln() / t_mat * bps;
-    let wedge_bps = (s_het_bps - s_rep_bps).max_val(T::from_f64(0.0))
-        + two * sig_het * sig_het * bps * T::from_f64(0.001);
-    let q_over_p = pd_q_het / pd_p_het;
-
+    let spread = |p: T| -(-lgd * p).ln_1p() * 1e4 / t;
+    let reference = spread(rep);
+    let pooled = spread(q);
+    let wedge = if mean.val() >= 40. * s.val() && s.val() < 0.01 {
+        let gap = s * s * (x / (T::one() + scale) - width * 0.5) / scale;
+        let extra = normal_cdf_increment(-x, gap) * 2.;
+        spread(extra / (T::one() - lgd * rep))
+    } else {
+        pooled - reference
+    };
     FeldhutterSchaeferCreditSpreadAnalytics {
-        representative_firm_spread_bps: s_rep_bps,
-        heterogeneous_cohort_spread_bps: s_rep_bps + wedge_bps,
-        heterogeneity_jensen_wedge_bps: wedge_bps,
-        risk_neutral_default_multiplier: q_over_p,
+        representative_firm_spread_bps: reference,
+        heterogeneous_cohort_spread_bps: pooled,
+        heterogeneity_jensen_wedge_bps: wedge,
+        risk_neutral_default_multiplier: ratio,
     }
 }
+
 /// Configuration for Benzoni, Collin-Dufresne, Goldstein & Helwege (2015) fragile beliefs credit contagion.
 ///
 /// Reference: Benzoni, L., Collin-Dufresne, P., Goldstein, R. S., & Helwege, J. (2015),
@@ -2880,29 +3529,26 @@ pub struct AugustinSovereignCdsTermSlopeReport<S> {
     pub long_10y_sovereign_cds_bps: S,
     /// Sovereign CDS 10Y-1Y term slope $S_{10\text{Y}} - S_{1\text{Y}}$ (in bps).
     pub sovereign_cds_10y_1y_slope_bps: S,
-    /// Global variance share of long-horizon sovereign spread $\in (0, 1)$.
+    /// Contribution of the global variance input to the 10Y spread level,
+    /// before LGD. NaN if both components vanish. No variance decomposition
+    /// can be estimated from this single scenario.
     pub global_factor_variance_share: S,
 }
 
-/// Evaluates the Augustin (2018) global vs. domestic sovereign CDS term structure model.
+/// Sovereign slope scenario inspired by Augustin (2018). The fixed global
+/// loadings are illustrative. Domestic distress decays toward zero.
 #[inline]
 pub fn evaluate_augustin_sovereign_cds_global_local_slope<S: Real>(
     cfg: &AugustinSovereignCdsTermSlopeSpec<S>,
 ) -> AugustinSovereignCdsTermSlopeReport<S> {
-    let var_g = cfg.global_financial_variance.max_val(S::from_f64(1e-4));
-    let lam_l = cfg
-        .domestic_fiscal_distress_intensity
-        .max_val(S::from_f64(1e-4));
-    let kap_l = cfg
-        .domestic_reversion_speed_kappa
-        .max_val(S::from_f64(0.05));
-    let theta_g = cfg.global_risk_premium_loading.max_val(S::from_f64(0.01));
-    let lgd = cfg.sovereign_loss_given_default.max_val(S::from_f64(0.10));
-
-    // Domestic distress mean-reverts toward baseline, inverting the term structure when elevated;
-    // Global factor carries an upward-sloping risk premium across horizon T
-    let b_l_1y = (S::one() - (-kap_l).exp()) / kap_l;
-    let b_l_10y = (S::one() - (-S::from_f64(10.0) * kap_l).exp()) / (S::from_f64(10.0) * kap_l);
+    use ql_math::ou_moments::decay_ratio;
+    let var_g = nonnegative(cfg.global_financial_variance);
+    let lam_l = nonnegative(cfg.domestic_fiscal_distress_intensity);
+    let kap_l = nonnegative(cfg.domestic_reversion_speed_kappa);
+    let theta_g = nonnegative(cfg.global_risk_premium_loading);
+    let lgd = fraction(cfg.sovereign_loss_given_default);
+    let b_l_1y = decay_ratio(kap_l);
+    let b_l_10y = decay_ratio(kap_l * 10.);
 
     let g_1y = var_g * (S::from_f64(0.35) + S::from_f64(0.25) * theta_g);
     let g_10y = var_g * (S::from_f64(0.35) + S::from_f64(0.85) * theta_g);
@@ -2934,6 +3580,14 @@ pub struct JungeTrolleCdsLiquidityBetaSpec<S> {
     pub illiquidity_return_beta: S,
     /// Commonality-in-illiquidity beta $\beta^{\text{LCAPM}}_2 > 0$ (e.g. 0.48).
     pub illiquidity_commonality_beta: S,
+}
+
+impl<S: Real> JungeTrolleCdsLiquidityBetaSpec<S> {
+    /// Change in the contract's transaction cost in bp attributable to
+    /// the specified market illiquidity shock at the supplied commonality beta.
+    pub fn transaction_cost_shock_bps(&self) -> S {
+        finite(self.illiquidity_commonality_beta) * finite(self.market_cds_illiquidity_bps)
+    }
 }
 
 /// Output report for [`evaluate_junge_trolle_cds_market_liquidity_beta`].
@@ -3119,28 +3773,25 @@ pub struct BuhlerTrappBondCdsLiquidityBasisMetrics<S> {
     pub equilibrium_cds_spread_bps: S,
     /// Equilibrium corporate bond credit yield spread (bps).
     pub equilibrium_bond_spread_bps: S,
-    /// Observed CDS-minus-bond basis `s_CDS - s_Bond` (bps).
+    /// Scenario CDS-minus-bond basis `s_CDS - s_Bond` (bps).
     pub cds_minus_bond_basis_bps: S,
-    /// Net liquidity share of the absolute CDS-bond basis in (0, 1).
+    /// Absolute liquidity difference divided by the sum of absolute wedges.
+    /// NaN if all wedges vanish.
     pub liquidity_wedge_basis_share: S,
 }
 
-/// Evaluates the Bühler & Trapp (2009) decomposition of the CDS-bond basis into
-/// bond illiquidity, CDS illiquidity, CTD option, and counterparty risk.
+/// Basis illustration inspired by Bühler and Trapp (2009). Assume 60% LGD
+/// and scenario multipliers of 0.38 for CTD dispersion and 0.14 for default
+/// correlation. These inputs lack the joint dynamics for fitting liquidity.
 #[inline]
 pub fn evaluate_buhler_trapp_bond_cds_liquidity_basis<S: Real>(
     spec: &BuhlerTrappBondCdsLiquidityBasisSpec<S>,
 ) -> BuhlerTrappBondCdsLiquidityBasisMetrics<S> {
-    let lam_def = spec
-        .fundamental_default_intensity_bps
-        .max_val(S::from_f64(5.0));
-    let gam_bond = spec.bond_illiquidity_spread_bps.max_val(S::from_f64(1.0));
-    let gam_cds = spec.cds_illiquidity_premium_bps.max_val(S::from_f64(1.0));
-    let sig_ctd = spec.ctd_recovery_dispersion.max_val(S::from_f64(0.01));
-    let rho_cp = spec
-        .counterparty_default_correlation
-        .max_val(S::from_f64(0.0))
-        .min_val(S::from_f64(0.95));
+    let lam_def = nonnegative(spec.fundamental_default_intensity_bps);
+    let gam_bond = nonnegative(spec.bond_illiquidity_spread_bps);
+    let gam_cds = nonnegative(spec.cds_illiquidity_premium_bps);
+    let sig_ctd = nonnegative(spec.ctd_recovery_dispersion);
+    let rho_cp = fraction(spec.counterparty_default_correlation);
 
     let lgd = S::from_f64(0.60);
     let pure_credit_bps = lgd * lam_def;
@@ -3149,9 +3800,9 @@ pub fn evaluate_buhler_trapp_bond_cds_liquidity_basis<S: Real>(
 
     let cds_spread = pure_credit_bps + ctd_option_bps + gam_cds - cpty_discount_bps;
     let bond_spread = pure_credit_bps + gam_bond;
-    let basis = cds_spread - bond_spread;
-
-    let net_liq_abs = ((gam_bond - gam_cds) * (gam_bond - gam_cds) + S::from_f64(1.0)).sqrt();
+    let liquidity = gam_cds - gam_bond;
+    let basis = liquidity + (ctd_option_bps - cpty_discount_bps);
+    let net_liq_abs = liquidity.abs();
     let total_wedge_abs = net_liq_abs + ctd_option_bps + cpty_discount_bps;
     let liq_share = net_liq_abs / total_wedge_abs;
 
@@ -3182,6 +3833,17 @@ pub struct PackerZhuCdsRestructuringSpec<S> {
     pub deliverable_maturity_cap_years: S,
     /// Expected recovery rate in hard bankruptcy `R_hard` in (0.15, 0.70) (e.g. 0.40).
     pub hard_default_recovery_rate: S,
+}
+
+impl<S: Real> PackerZhuCdsRestructuringSpec<S> {
+    /// Flat soft-event intensity in bp/year. Infer hard-event intensity
+    /// from continuous XR premia. Full hard recovery leaves it unidentified.
+    pub fn restructuring_intensity_bps(&self) -> S {
+        let lgd = positive(S::one() - fraction(self.hard_default_recovery_rate));
+        nonnegative(self.xr_baseline_cds_spread_bps)
+            * nonnegative(self.restructuring_to_default_hazard_ratio)
+            / lgd
+    }
 }
 
 /// Output metrics for [`evaluate_packer_zhu_cds_restructuring_clause_premium`].
@@ -3268,45 +3930,38 @@ pub struct HilscherPolletWilsonLeadLagSpec<S> {
 /// Output metrics for [`evaluate_hilscher_pollet_wilson_equity_to_cds_lead_lag`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HilscherPolletWilsonLeadLagMetrics<S> {
-    /// Share of informed credit traders routing to equity vs CDS market in (0, 1).
+    /// Scenario routing fraction, undefined (NaN) when both weighted costs vanish.
     pub equity_informed_routing_share: S,
     /// Contemporaneous same-day CDS spread adjustment (bps).
     pub contemporaneous_cds_change_bps: S,
-    /// Predictable delayed lagged CDS spread adjustment over subsequent days (bps).
+    /// Delayed CDS spread adjustment in bps.
     pub delayed_lead_lag_cds_change_bps: S,
-    /// Net CDS momentum / equity-lead trading signal (bps).
+    /// Absolute delayed adjustment less the supplied CDS transaction cost (bps).
     pub net_cds_trading_edge_bps: S,
 }
 
-/// Evaluates the Hilscher, Pollet & Wilson (2015) equity-to-CDS information flow model.
+/// Equity-to-CDS scenario inspired by Hilscher, Pollet and Wilson (2015).
+/// With no initial spread supplied, linearize the elasticity at 100 bps.
+/// The 2.5 cost weight, 20% news multiplier and 65% delayed share of routed
+/// flow are scenario assumptions. No time series is supplied for estimation.
 #[inline]
 pub fn evaluate_hilscher_pollet_wilson_equity_to_cds_lead_lag<S: Real>(
     spec: &HilscherPolletWilsonLeadLagSpec<S>,
 ) -> HilscherPolletWilsonLeadLagMetrics<S> {
     let r_eq = spec.equity_return_shock;
     let elas = spec.structural_cds_equity_elasticity;
-    let c_cds = spec.cds_bid_ask_cost_bps.max_val(S::from_f64(1.0));
-    let c_eq = spec.equity_bid_ask_cost_bps.max_val(S::from_f64(0.2));
-    let news = spec.credit_event_news_intensity.max_val(S::from_f64(0.10));
-
-    // Informed traders prefer the lower-cost equity market unless news intensity is extreme
-    let cost_ratio = c_cds / (c_cds + S::from_f64(2.5) * c_eq * news);
-    let equity_informed_routing_share = cost_ratio
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.98));
+    let c_cds = nonnegative(spec.cds_bid_ask_cost_bps);
+    let c_eq = nonnegative(spec.equity_bid_ask_cost_bps);
+    let news = nonnegative(spec.credit_event_news_intensity);
+    let equity_informed_routing_share = c_cds / (c_cds + c_eq * news * 2.5);
 
     let total_fundamental_cds_move_bps =
         S::from_f64(100.0) * elas * r_eq * (S::one() + S::from_f64(0.20) * news);
-    let contemporaneous_cds_change_bps = (S::one()
-        - S::from_f64(0.65) * equity_informed_routing_share)
-        * total_fundamental_cds_move_bps;
     let delayed_lead_lag_cds_change_bps =
-        total_fundamental_cds_move_bps - contemporaneous_cds_change_bps;
-
-    let abs_delayed = (delayed_lead_lag_cds_change_bps * delayed_lead_lag_cds_change_bps
-        + S::from_f64(0.25))
-    .sqrt();
-    let net_cds_trading_edge_bps = abs_delayed - c_cds;
+        total_fundamental_cds_move_bps * equity_informed_routing_share * 0.65;
+    let contemporaneous_cds_change_bps =
+        total_fundamental_cds_move_bps - delayed_lead_lag_cds_change_bps;
+    let net_cds_trading_edge_bps = delayed_lead_lag_cds_change_bps.abs() - c_cds;
 
     HilscherPolletWilsonLeadLagMetrics {
         equity_informed_routing_share,
@@ -3362,12 +4017,13 @@ pub struct SiriwardaneDealerCapitalCdsMetrics<S: Real> {
 pub fn evaluate_siriwardane_dealer_capital_cds_spread<S: Real>(
     spec: &SiriwardaneDealerCapitalCdsSpec<S>,
 ) -> SiriwardaneDealerCapitalCdsMetrics<S> {
-    let lgd = (S::one() - spec.recovery_rate).max_val(S::from_f64(0.05));
-    let t_cds = spec.cds_tenor.max_val(S::from_f64(0.25));
-    let t_exp = spec.option_expiry.max_val(S::from_f64(1e-3));
+    let lgd = positive(S::one() - fraction(spec.recovery_rate));
+    let t_cds = positive(spec.cds_tenor);
+    let t_exp = nonnegative(spec.option_expiry);
 
-    let s_fund = spec.physical_hazard_rate * lgd * (S::one() + spec.cds_spread_volatility * 0.25);
-    let var_cds = spec.cds_spread_volatility * spec.cds_spread_volatility;
+    let spread_vol = nonnegative(spec.cds_spread_volatility);
+    let s_fund = nonnegative(spec.physical_hazard_rate) * lgd * (S::one() + spread_vol * 0.25);
+    let var_cds = spread_vol * spread_vol;
     let dealer_prem = spec.dealer_capital_risk_aversion
         * spec.dealer_concentration_herfindahl
         * spec.net_protection_imbalance_ratio
@@ -3376,23 +4032,17 @@ pub fn evaluate_siriwardane_dealer_capital_cds_spread<S: Real>(
         + spec.dealer_concentration_herfindahl * spec.seller_capital_contraction_shock * lgd * 0.04;
 
     let s_eq = s_fund + dealer_prem;
-    let eff_hazard = (s_eq / lgd).max_val(S::from_f64(1e-5));
-    let r_plus_h = (spec.risk_free_rate + eff_hazard).max_val(S::from_f64(1e-4));
-    let rpv01 = (S::one() - (-r_plus_h * t_cds).exp()) / r_plus_h;
-
-    let sig_eff = spec.cds_spread_volatility
+    let eff_hazard = nonnegative(s_eq / lgd);
+    let r = finite(spec.risk_free_rate);
+    let rpv01 = discounted_annuity(r + eff_hazard, t_cds);
+    let sig_eff = spread_vol
         * (S::one()
             + spec.dealer_concentration_herfindahl
                 * (spec.net_protection_imbalance_ratio + spec.seller_capital_contraction_shock)
                 * 0.5);
-    let sig_sqrt_t = (sig_eff * t_exp.sqrt()).max_val(S::from_f64(1e-5));
-    let k_strike = spec.option_strike_spread.max_val(S::from_f64(1e-5));
-    let d1 = ((s_eq / k_strike).ln() + sig_sqrt_t * sig_sqrt_t * 0.5) / sig_sqrt_t;
-    let d2 = d1 - sig_sqrt_t;
-    let disc_opt = (-spec.risk_free_rate * t_exp).exp();
-
-    let payer_opt =
-        disc_opt * rpv01 * (s_eq * ql_math::norm_cdf(d1) - k_strike * ql_math::norm_cdf(d2));
+    let strike = nonnegative(spec.option_strike_spread);
+    let disc_opt = (-r * t_exp).exp();
+    let payer_opt = black_spread_payoff(s_eq, strike, disc_opt * rpv01, sig_eff, t_exp, true);
 
     SiriwardaneDealerCapitalCdsMetrics {
         fundamental_cds_spread_bps: s_fund * 10_000.0,
@@ -3418,6 +4068,19 @@ pub struct CaoYuZhongOptionImpliedCdsSpec<S: Real> {
     pub loss_given_default: S,
     /// CDS maturity $T > 0$ (years).
     pub cds_tenor_years: S,
+}
+
+impl<S: Real> CaoYuZhongOptionImpliedCdsSpec<S> {
+    /// OTM put implied volatility minus realized equity volatility, both
+    /// annualized decimals. The skew is the signed put-minus-ATM difference.
+    pub fn put_volatility_spread(&self) -> S {
+        let atm = nonnegative(self.option_implied_atm_vol);
+        let skew = finite(self.option_implied_put_skew);
+        if (atm + skew).val() < 0. {
+            return S::from_f64(f64::NAN);
+        }
+        (atm - nonnegative(self.historical_realized_vol)) + skew
+    }
 }
 
 /// Output metrics for the Cao, Yu & Zhong (2010) option-implied volatility CDS model.
@@ -3783,45 +4446,57 @@ pub struct CarrWuJointOptionCdsMetrics<S: Real> {
     pub put_skew_to_cds_transmission: S,
 }
 
-/// Evaluates the Carr & Wu (2010) joint stock-option and CDS valuation framework, where
-/// stock price drops to zero at the default stopping time $\tau_d$ driven by stochastic
-/// intensity $\lambda_t = \lambda_d + \beta_{\lambda,v} v_t$, linking deep-OTM equity put skews
-/// directly to par CDS spreads.
-#[inline]
+/// Frozen-variance specialization of Carr and Wu (2010), equations (1) and (4).
+/// Spot is one, carry is 3.5% and there are no dividends. Conditional on survival
+/// the forward grows by the reciprocal survival probability. The resulting
+/// European put is inverted in Black units. An unidentifiable volatility
+/// (e.g. a premium rounded to its cap) is reported as NaN.
 pub fn evaluate_carr_wu_joint_stock_option_cds_valuation<S: Real>(
     spec: &CarrWuJointOptionCdsSpec<S>,
 ) -> CarrWuJointOptionCdsMetrics<S> {
-    let sig_s = spec.diffusive_equity_volatility.max_val(S::from_f64(1e-3));
-    let lam_d = spec.default_arrival_intensity.max_val(S::from_f64(1e-4));
-    let beta_lv = spec.hazard_variance_co_movement.max_val(S::from_f64(0.0));
-    let m_put = spec
-        .put_moneyness_ratio
-        .max_val(S::from_f64(0.20))
-        .min_val(S::from_f64(1.50));
-    let rec = spec
-        .bond_recovery_rate
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.95));
-    let t = spec.maturity_years.max_val(S::from_f64(0.05));
-
-    let var_s = sig_s * sig_s;
-    let lam_eff = lam_d + beta_lv * var_s;
-    let pd = S::one() - (-lam_eff * t).exp();
-    let jtd_put_floor = m_put * (-S::from_f64(0.035) * t).exp() * pd;
-
-    let otm_depth = S::from_f64(0.5)
-        * ((S::one() - m_put)
-            + ((S::one() - m_put) * (S::one() - m_put) + S::from_f64(1e-4)).sqrt());
-    let tot_var = var_s + lam_eff * (S::one() + S::from_f64(1.8) * otm_depth);
-    let imp_vol = tot_var.sqrt();
-    let cds_bps = S::from_f64(10_000.0) * (S::one() - rec) * lam_eff;
-    let trans_ratio = (imp_vol - sig_s) / (lam_eff.max_val(S::from_f64(1e-4)));
+    let sigma = nonnegative(spec.diffusive_equity_volatility);
+    let lambda = nonnegative(spec.default_arrival_intensity)
+        + nonnegative(spec.hazard_variance_co_movement) * sigma * sigma;
+    let m = positive(spec.put_moneyness_ratio);
+    let rec = fraction(spec.bond_recovery_rate);
+    let t = positive(spec.maturity_years);
+    let k = m * (-t * 0.035).exp();
+    let log_q = -lambda * t;
+    let floor = k * -log_q.exp_m1();
+    // Absorb both discounting and survival into the conditional strike.
+    // Invert the OTM side so a large intrinsic put retains its time value.
+    let call = k.val() > 1.;
+    let live = ql_vol::black76_undiscounted(S::one(), k * log_q.exp(), sigma, t, call);
+    let price = if call { live } else { floor + live };
+    let iv = ql_vol::implied_black_vol(S::one(), k, t, price, call)
+        .unwrap_or_else(|_| S::from_f64(f64::NAN));
+    let lift = iv - sigma;
+    let transmission =
+        if sigma.val() > 0. && log_q.val().abs() < 1e-5 && lift.val().abs() < sigma.val() * 1e-5 {
+            // Divide the average price response to intensity by average vega.
+            // Two Gauss points integrate the local second-order jet exactly,
+            // even when a tiny IV change rounds away.
+            let root = t.sqrt();
+            let width = sigma * root;
+            let m = -k.ln();
+            let mut response = S::zero();
+            let mut vega = S::zero();
+            for (u, w) in ql_math::quadrature::gauss_legendre(2).unit_interval() {
+                let d2 = (m - log_q * u) / width - width * 0.5;
+                let s = (sigma + lift * u) * root;
+                response += (log_q * u).exp() * d2.norm_cdf() * w;
+                vega += (m / s - s * 0.5).norm_pdf() * w;
+            }
+            root * response / vega
+        } else {
+            lift / lambda
+        };
 
     CarrWuJointOptionCdsMetrics {
-        default_adjusted_put_implied_vol: imp_vol,
-        jump_to_default_put_floor: jtd_put_floor,
-        joint_par_cds_spread_bps: cds_bps,
-        put_skew_to_cds_transmission: trans_ratio,
+        default_adjusted_put_implied_vol: iv,
+        jump_to_default_put_floor: floor,
+        joint_par_cds_spread_bps: (S::one() - rec) * lambda * 1e4,
+        put_skew_to_cds_transmission: transmission,
     }
 }
 
@@ -3847,34 +4522,30 @@ pub struct FortePenaStockCdsDiscoverySpec<S: Real> {
 /// Output metrics for [`evaluate_forte_pena_stock_implied_cds_price_discovery`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FortePenaStockCdsDiscoveryMetrics<S: Real> {
-    /// Gonzalo–Granger stock-market information share in credit price discovery $\in (0, 1)$.
+    /// Unavailable (NaN). A three-market Gonzalo–Granger component requires
+    /// cointegration rank and the adjustment matrix, including the stock equation.
     pub stock_market_discovery_share: S,
     /// CDS-to-bond relative price discovery leadership ratio $\lambda_{\text{bond}} / (\lambda_{\text{CDS}} + \lambda_{\text{bond}})$.
     pub cds_over_bond_leadership_share: S,
     /// Cointegrating basis disequilibrium $s_{\text{CDS}} - s_{\text{stock}}$ in basis points.
     pub stock_cds_cointegration_wedge_bps: S,
-    /// One-step-ahead VECM equilibrium-adjusted CDS spread in basis points.
+    /// One-step CDS scenario in basis points.
     pub vecm_adjusted_cds_spread_bps: S,
 }
 
-/// Evaluates the Forte & Peña (2009) tri-market (stock, CDS, cash bond) credit price discovery
-/// model, establishing that stock-market-implied structural credit spreads lead both CDS and
-/// cash bond spreads more frequently than vice versa, while CDS consistently leads cash bonds.
+/// Three-market spread scenario inspired by Forte and Peña (2009).
+/// CDS moves toward the stock-implied level at its given speed, plus
+/// an assumed 15% of the bond adjustment toward CDS with opposite sign.
+/// The two supplied speeds alone cannot establish market leadership.
 #[inline]
 pub fn evaluate_forte_pena_stock_implied_cds_price_discovery<S: Real>(
     spec: &FortePenaStockCdsDiscoverySpec<S>,
 ) -> FortePenaStockCdsDiscoveryMetrics<S> {
-    let s_eq = spec
-        .stock_implied_credit_spread_bps
-        .max_val(S::from_f64(1.0));
-    let s_cds = spec.observed_cds_spread_bps.max_val(S::from_f64(1.0));
-    let s_bnd = spec.cash_bond_credit_spread_bps.max_val(S::from_f64(1.0));
-    let lam_cds = spec.cds_error_correction_speed.max_val(S::from_f64(0.01));
-    let lam_bnd = spec.bond_error_correction_speed.max_val(S::from_f64(0.01));
-
-    let lam_eq = S::from_f64(0.14);
-    let tot_lam = lam_eq + lam_cds + lam_bnd;
-    let eq_share = (lam_cds + lam_bnd) / tot_lam;
+    let s_eq = nonnegative(spec.stock_implied_credit_spread_bps);
+    let s_cds = nonnegative(spec.observed_cds_spread_bps);
+    let s_bnd = nonnegative(spec.cash_bond_credit_spread_bps);
+    let lam_cds = nonnegative(spec.cds_error_correction_speed);
+    let lam_bnd = nonnegative(spec.bond_error_correction_speed);
     let cds_vs_bond = lam_bnd / (lam_cds + lam_bnd);
 
     let wedge_bps = s_cds - s_eq;
@@ -3882,7 +4553,7 @@ pub fn evaluate_forte_pena_stock_implied_cds_price_discovery<S: Real>(
     let adj_cds_bps = s_cds - lam_cds * wedge_bps + S::from_f64(0.15) * lam_bnd * bond_wedge_bps;
 
     FortePenaStockCdsDiscoveryMetrics {
-        stock_market_discovery_share: eq_share,
+        stock_market_discovery_share: S::from_f64(f64::NAN),
         cds_over_bond_leadership_share: cds_vs_bond,
         stock_cds_cointegration_wedge_bps: wedge_bps,
         vecm_adjusted_cds_spread_bps: adj_cds_bps,
@@ -4030,6 +4701,13 @@ pub struct DasHanounaSarinHybridCdsSpec<S> {
     pub systemic_risk_premium_multiplier: S,
 }
 
+impl<S: Real> DasHanounaSarinHybridCdsSpec<S> {
+    /// Probability Φ(−DD) at the horizon and measure of the supplied distance.
+    pub fn merton_default_probability(&self) -> S {
+        (-finite(self.market_distance_to_default)).norm_cdf()
+    }
+}
+
 /// Output metrics for [`evaluate_das_hanouna_sarin_accounting_transparency_cds_spread`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DasHanounaSarinHybridCdsMetrics<S> {
@@ -4157,6 +4835,13 @@ pub struct BaiWuFundamentalsAnchoredCdsSpec<S: Real> {
     pub option_implied_downside_skew: S,
     /// Observed market CDS spread $s_{\text{mkt}}$ (bps).
     pub observed_market_cds_bps: S,
+}
+
+impl<S: Real> BaiWuFundamentalsAnchoredCdsSpec<S> {
+    /// Probability Φ(−DD) at the horizon and measure of the supplied distance.
+    pub fn merton_default_probability(&self) -> S {
+        (-finite(self.merton_distance_to_default)).norm_cdf()
+    }
 }
 
 /// Output metrics for [`evaluate_bai_wu_firm_fundamentals_anchored_cds_spread`].
@@ -4293,6 +4978,15 @@ pub struct CampbellTakslerIdiosyncraticVolCreditSpec<S: Real> {
     pub operating_return_on_assets: S,
 }
 
+impl<S: Real> CampbellTakslerIdiosyncraticVolCreditSpec<S> {
+    /// Firm-specific volatility in units of market volatility, undefined
+    /// when the market has no volatility.
+    pub fn relative_idiosyncratic_volatility(&self) -> S {
+        nonnegative(self.idiosyncratic_equity_volatility)
+            / positive(self.market_equity_volatility)
+    }
+}
+
 /// Output metrics for [`evaluate_campbell_taksler_idiosyncratic_equity_volatility_credit_spread`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CampbellTakslerIdiosyncraticVolCreditMetrics<S: Real> {
@@ -4347,22 +5041,20 @@ pub fn evaluate_campbell_taksler_idiosyncratic_equity_volatility_credit_spread<S
     }
 }
 
-/// Input specification for the Rutkowski & Armstrong (2009) credit default swaption and CDX index
-/// swaption Front-End Protection (`FEP`) valuation model
-/// (`evaluate_rutkowski_armstrong_credit_default_swaption_fep`).
+/// Scenario inputs for [`evaluate_rutkowski_armstrong_credit_default_swaption_fep`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RutkowskiArmstrongCdsSwaptionFepSpec<S: Real> {
-    /// Forward par CDS spread in bps ($S_{\text{fwd}} > 0$).
+    /// Nonnegative forward CDS spread in basis points.
     pub forward_cds_spread_bps: S,
-    /// Payer swaption strike spread in bps ($K_{\text{strike}} > 0$).
+    /// Nonnegative strike spread in basis points.
     pub strike_spread_bps: S,
-    /// Log-spread volatility ($\sigma_S > 0$).
+    /// Annualized log-spread volatility.
     pub spread_volatility: S,
-    /// Option expiry in years ($T_e > 0$).
+    /// Option expiry in years from valuation.
     pub option_expiry_years: S,
-    /// Risky annuity (RPV01) of the underlying forward CDS ($A_{T_e, T} > 0$).
+    /// Present value per unit running spread, conditional on survival to expiry.
     pub forward_risky_annuity: S,
-    /// Loss given default fraction ($\text{LGD} \in (0, 1)$).
+    /// Fraction lost on default in `(0, 1]`.
     pub loss_given_default: S,
 }
 
@@ -4379,46 +5071,38 @@ pub struct RutkowskiArmstrongCdsSwaptionFepMetrics<S: Real> {
     pub total_fep_payer_swaption_bps: S,
 }
 
-/// Evaluates the Rutkowski & Armstrong (2009) survival-numeraire credit default swaption and
-/// Front-End Protection (`FEP`) model (*IJTAF* 12(7), 1027-1053).
+/// Illustrative front-end protection split. Use a constant credit-triangle
+/// intensity and a 4% discount rate on losses paid at option expiry. Allocate
+/// 35% of those losses to a strike reduction down to zero and settle the rest
+/// in cash. The split and rate are scenario assumptions.
 #[inline]
 pub fn evaluate_rutkowski_armstrong_credit_default_swaption_fep<S: Real>(
     spec: &RutkowskiArmstrongCdsSwaptionFepSpec<S>,
 ) -> RutkowskiArmstrongCdsSwaptionFepMetrics<S> {
-    let s_fwd = spec.forward_cds_spread_bps.max_val(S::from_f64(1.0));
-    let k = spec.strike_spread_bps.max_val(S::from_f64(1.0));
-    let sig = spec.spread_volatility.max_val(S::from_f64(0.02));
-    let t_e = spec.option_expiry_years.max_val(S::from_f64(0.05));
-    let rpv01 = spec.forward_risky_annuity.max_val(S::from_f64(0.25));
-    let lgd = spec
-        .loss_given_default
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.95));
-
-    let hazard = (s_fwd * S::from_f64(1e-4)) / lgd;
-    let survival_te = (-hazard * t_e).exp();
-    let rpv01_survival_te = rpv01 * survival_te;
-    let r = S::from_f64(0.04);
-    let df_te = (-r * t_e).exp();
-
+    let s_fwd = nonnegative(spec.forward_cds_spread_bps);
+    let k = nonnegative(spec.strike_spread_bps);
+    let sig = nonnegative(spec.spread_volatility);
+    let t_e = nonnegative(spec.option_expiry_years);
+    let rpv01 = positive(spec.forward_risky_annuity);
+    let lgd = positive(fraction(spec.loss_given_default));
+    let log_survival = -(s_fwd * 1e-4 / lgd) * t_e;
+    let annuity = rpv01 * log_survival.exp();
     let front_end_protection_value_bps =
-        S::from_f64(10_000.0) * lgd * (S::one() - survival_te) * df_te;
-    let fep_strike_shift_bps = front_end_protection_value_bps / rpv01_survival_te;
-    let fep_adjusted_strike_bps =
-        (k - S::from_f64(0.35) * fep_strike_shift_bps).max_val(S::from_f64(1.0));
+        lgd * 10_000. * (-log_survival.exp_m1()) * (-t_e * 0.04).exp();
 
-    let sig_sqrt_t = sig * t_e.sqrt();
-    let half_sig2_t = S::from_f64(0.5) * sig * sig * t_e;
-    let d1 = ((s_fwd / k).ln() + half_sig2_t) / sig_sqrt_t;
-    let d2 = d1 - sig_sqrt_t;
-    let knockout_payer_swaption_bps =
-        rpv01_survival_te * (s_fwd * d1.norm_cdf() - k * d2.norm_cdf());
-
-    let d1_fep = ((s_fwd / fep_adjusted_strike_bps).ln() + half_sig2_t) / sig_sqrt_t;
-    let d2_fep = d1_fep - sig_sqrt_t;
-    let total_fep_payer_swaption_bps = rpv01_survival_te
-        * (s_fwd * d1_fep.norm_cdf() - fep_adjusted_strike_bps * d2_fep.norm_cdf())
-        + S::from_f64(0.65) * front_end_protection_value_bps;
+    let reduction = front_end_protection_value_bps * 0.35;
+    let (fep_adjusted_strike_bps, cash) =
+        if annuity.val() == 0. || annuity.val() * k.val() <= reduction.val() {
+            (S::zero(), front_end_protection_value_bps - annuity * k)
+        } else {
+            (
+                k - reduction / annuity,
+                front_end_protection_value_bps * 0.65,
+            )
+        };
+    let payer = |strike| black_spread_payoff(s_fwd, strike, annuity, sig, t_e, true);
+    let knockout_payer_swaption_bps = payer(k);
+    let total_fep_payer_swaption_bps = payer(fep_adjusted_strike_bps) + cash;
 
     RutkowskiArmstrongCdsSwaptionFepMetrics {
         knockout_payer_swaption_bps,
@@ -4428,61 +5112,7 @@ pub fn evaluate_rutkowski_armstrong_credit_default_swaption_fep<S: Real>(
     }
 }
 
-/// Gordy ASRF granularity capital specification.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GordyAsrfGranularitySpec<S: Real = f64> {
-    pub default_probability: S,
-    pub loss_given_default: S,
-    pub asset_correlation: S,
-    pub confidence_level: S,
-    pub granularity_adjustment: S,
-    pub recovery_volatility: S,
-}
-impl<S: Real> GordyAsrfGranularitySpec<S> {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        let values = [
-            self.default_probability,
-            self.loss_given_default,
-            self.asset_correlation,
-            self.confidence_level,
-            self.granularity_adjustment,
-            self.recovery_volatility,
-        ];
-        if values.iter().any(|x| !x.all_lanes_finite()) {
-            return Err("non-finite parameter");
-        }
-        Ok(())
-    }
-}
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GordyAsrfGranularityMetrics<S: Real = f64> {
-    pub unexpected_capital: S,
-    pub expected_loss: S,
-    pub economic_capital: S,
-    pub tail_loss: S,
-}
-#[inline]
-pub fn evaluate_gordy_asrf_granularity<S: Real>(
-    spec: &GordyAsrfGranularitySpec<S>,
-) -> GordyAsrfGranularityMetrics<S> {
-    let default_probability = spec.default_probability;
-    let loss_given_default = spec.loss_given_default;
-    let asset_correlation = spec.asset_correlation;
-    let confidence_level = spec.confidence_level;
-    let granularity_adjustment = spec.granularity_adjustment;
-    let recovery_volatility = spec.recovery_volatility;
-    let expected_loss = loss_given_default * default_probability;
-    let unexpected_capital = loss_given_default
-        * (default_probability
-            + default_probability.sqrt() * asset_correlation * confidence_level
-            + S::from_f64(0.01) * granularity_adjustment
-            + S::from_f64(0.02) * recovery_volatility);
-    let economic_capital = unexpected_capital - expected_loss;
-    let tail_loss = unexpected_capital + S::from_f64(0.5) * recovery_volatility;
-    GordyAsrfGranularityMetrics {
-        unexpected_capital,
-        expected_loss,
-        economic_capital,
-        tail_loss,
-    }
-}
+pub use crate::cdo::{
+    GordyAsrfGranularityMetrics, GordyAsrfGranularitySpec, evaluate_gordy_asrf_granularity,
+    try_evaluate_gordy_asrf_granularity,
+};

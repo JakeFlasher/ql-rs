@@ -1,27 +1,14 @@
 //! Transport scaled local derivatives when marginal directions nearly coincide.
 use ql_ad::{Jet2Term, Real, ScaledJetCoeff as W};
 
-fn lift<T: Real>(args: [T; 3], value: f64, g: [W; 3], h: [W; 6]) -> T {
-    let [uu, uv, ut, vv, vt, tt] = h;
-    T::lift_jet2(
-        &args,
-        value,
-        &Jet2Term {
-            grad: g,
-            hess: [[uu, uv, ut], [uv, vv, vt], [ut, vt, tt]],
-        },
-    )
-}
-
-// If ordinary marginal partials nearly cancel on (du,dv)=(1,σ), use
-// the analytic tangent derivative. For curvature use
-//   Ftt·du² + 2 Fuv·du·(dv−σdu) + Fvv·(dv−σdu)(dv+σdu),
-// retaining both a tiny cross-partial and a tiny tangent curvature.
+// Preserve small derivatives along (1, sig) as separate additive terms.
+// Forming v ± u in the input type can overflow one seed, and halving
+// the whole input to compensate can underflow an unrelated lane.
 pub(crate) fn tangent_lift<T: Real>(
-    [u, v, t]: [T; 3],
+    args: [T; 3],
     value: f64,
     g: [W; 3],
-    h: [W; 6],
+    [uu, uv, ut, vv, vt, tt]: [W; 6],
     sig: f64,
     [gt, htt, hut, hvt, htp]: [W; 5],
 ) -> T {
@@ -29,96 +16,56 @@ pub(crate) fn tangent_lift<T: Real>(
         if x.is_zero() { i64::MIN / 2 } else { x.exp2 }
     };
     let grade = exp(gt) + 4 < exp(g[0]).max(exp(g[1]));
-    let curve = exp(htt) + 4 < exp(h[0]).max(exp(h[1])).max(exp(h[3]));
-    let cross = exp(htp) + 4 < exp(h[2]).max(exp(h[4]));
-    let mix_v = exp(hvt) + 4 < exp(h[1]).max(exp(h[3]));
-    let mix_u = exp(hut) + 4 < exp(h[0]).max(exp(h[1]));
-    if !(grade || curve || cross || mix_v || mix_u) {
-        return lift([u, v, t], value, g, h);
-    }
-    let axis = |s: f64| {
-        let a = if s > 0. { v + u } else { v - u };
-        if a.all_lanes_finite() {
-            (a, 1.)
-        } else {
-            (v * 0.5 + u * (0.5 * s), 2.)
-        }
+    let curve = exp(htt) + 4 < exp(uu).max(exp(uv)).max(exp(vv));
+    let cross = exp(htp) + 4 < exp(ut).max(exp(vt));
+    let mix_v = exp(hvt) + 4 < exp(uv).max(exp(vv));
+    let mix_u = exp(hut) + 4 < exp(uu).max(exp(uv));
+    let mut base = Jet2Term {
+        grad: g,
+        hess: [[uu, uv, ut], [uv, vv, vt], [ut, vt, tt]],
     };
-    let (n, nscale) = axis(-sig);
-    let (sum, sscale) = if curve { axis(sig) } else { (T::zero(), 1.) };
-    let zero = W::ZERO;
-    let mut grad = [g[0], g[1], g[2], zero, zero];
-    let mut mat = [[zero; 5]; 5];
-    mat[0][0] = h[0];
-    mat[0][1] = h[1];
-    mat[0][2] = h[2];
-    mat[1][1] = h[3];
-    mat[1][2] = h[4];
-    mat[2][2] = h[5];
+    if !(grade || curve || cross || mix_v || mix_u) {
+        return T::lift_jet2(&args, value, &base);
+    }
+    // Flip signs and shift exponents exactly, even for a subnormal low limb.
+    let orient = |x: W| if sig > 0. { x } else { -x };
+    let mut first = Jet2Term::zero();
+    let mut second = Jet2Term::zero();
     if grade {
-        grad[0] = gt;
-        grad[1] = zero;
-        grad[3] = g[1] * nscale;
+        base.grad[0] = gt;
+        first.grad[0] = -orient(g[1]);
     }
     if cross {
-        mat[0][2] = htp;
-        mat[1][2] = zero;
-        mat[2][3] = h[4] * nscale;
+        base.hess[0][2] = htp;
+        first.hess[0][2] = -orient(vt);
     }
-    let mut correction = None;
+    // hut=uu+sig*uv, hvt=uv+sig*vv, htt=uu+2*sig*uv+vv.
+    // Replace the cancelling entry without rounding the sum back to W.
     if mix_v && (!mix_u || exp(hvt) <= exp(hut)) {
-        mat[1][1] = zero;
-        mat[3][3] = h[3] * (nscale * nscale);
+        base.hess[0][1] = hvt;
+        first.hess[0][1] = -orient(vv);
         if curve {
-            mat[0][0] = htt;
-            mat[0][1] = zero;
-            mat[0][3] = hvt * nscale;
-        } else {
-            mat[0][1] = hvt;
-            correction = Some((0, -h[3]));
+            base.hess[0][0] = htt;
+            first.hess[0][0] = vv;
+            second.hess[0][0] = -orient(hvt).scale_exp2(1);
         }
     } else if mix_u {
-        mat[0][0] = zero;
-        mat[3][3] = h[0] * (nscale * nscale);
+        base.hess[0][1] = orient(hut);
+        first.hess[0][1] = -orient(uu);
         if curve {
-            mat[1][1] = htt;
-            mat[0][1] = zero;
-            mat[1][3] = hut * (-nscale);
-        } else {
-            mat[0][1] = hut * sig;
-            correction = Some((1, -h[0]));
+            base.hess[1][1] = htt;
+            first.hess[1][1] = uu;
+            second.hess[1][1] = -hut.scale_exp2(1);
         }
     } else if curve {
-        mat[0][1] = zero;
-        if exp(h[0]) >= exp(h[3]) {
-            mat[0][0] = htt;
-            mat[1][1] = zero;
-            mat[0][3] = h[1] * nscale;
-            mat[3][4] = h[3] * (0.5 * nscale * sscale);
-        } else {
-            mat[1][1] = htt;
-            mat[0][0] = zero;
-            mat[1][3] = h[1] * (-sig * nscale);
-            mat[3][4] = h[0] * (-0.5 * nscale * sscale);
-        }
+        let i = usize::from(exp(uu) < exp(vv));
+        base.hess[i][i] = htt;
+        first.hess[i][i] = -orient(uv).scale_exp2(1);
+        second.hess[i][i] = if i == 0 { -vv } else { -uu };
     }
-    if let Some((i, c)) = correction {
-        let mut term = Jet2Term::zero();
-        term.grad = grad;
-        for (i, row) in term.hess.iter_mut().enumerate() {
-            for (j, q) in row.iter_mut().enumerate() {
-                *q = mat[i.min(j)][i.max(j)];
-            }
-        }
-        let mut extra = Jet2Term::zero();
-        extra.hess[i][i] = c;
-        return T::lift_jet2_terms(&[u, v, t, n, sum], value, &[term, extra]);
+    for term in [&mut base, &mut first] {
+        term.hess[1][0] = term.hess[0][1];
+        term.hess[2][0] = term.hess[0][2];
     }
-
-    T::lift_jet2_fn(
-        &[u, v, t, n, sum],
-        value,
-        |i| grad[i],
-        |i, j| mat[i.min(j)][i.max(j)],
-    )
+    T::lift_jet2_terms(&args, value, &[base, first, second])
 }

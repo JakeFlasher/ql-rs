@@ -10,11 +10,12 @@
 //! `Real`-generic Envelope/Danskin sensitivities.
 
 use crate::{
-    MonteCarloMoments, PhiloxRng, SampleError, paths::PayoffSum, sample_moments::AntitheticStats,
+    MonteCarloMoments, PhiloxRng, SampleError,
+    sample_moments::{AntitheticMean, AntitheticStats},
 };
 use core::fmt;
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Real, ScaledJetCoeff};
+use ql_ad::{Real, smooth_min_slice, smooth_positive_part};
 
 /// Maximum supported signature and log-signature truncation level.
 pub const MAX_SIGNATURE_LEVEL: usize = 16;
@@ -1184,84 +1185,84 @@ pub fn simulate_fbm_cholesky(
     })
 }
 
-/// 16-point Gauss--Legendre nodes and weights on `[-1, 1]`.
-const GL16_NODES: [f64; 16] = [
-    -0.989_400_934_991_649_9,
-    -0.944_575_023_073_232_6,
-    -0.865_631_202_387_831_8,
-    -0.755_404_408_355_003,
-    -0.617_876_244_402_643_8,
-    -0.458_016_777_657_227_37,
-    -0.281_603_550_779_258_9,
-    -0.095_012_509_837_637_44,
-    0.095_012_509_837_637_44,
-    0.281_603_550_779_258_9,
-    0.458_016_777_657_227_37,
-    0.617_876_244_402_643_8,
-    0.755_404_408_355_003,
-    0.865_631_202_387_831_8,
-    0.944_575_023_073_232_6,
-    0.989_400_934_991_649_9,
-];
-
-const GL16_WEIGHTS: [f64; 16] = [
-    0.027_152_459_411_754_095,
-    0.062_253_523_938_647_894,
-    0.095_158_511_682_492_78,
-    0.124_628_971_255_533_87,
-    0.149_595_988_816_576_73,
-    0.169_156_519_395_002_54,
-    0.182_603_415_044_923_58,
-    0.189_450_610_455_068_5,
-    0.189_450_610_455_068_5,
-    0.182_603_415_044_923_58,
-    0.169_156_519_395_002_54,
-    0.149_595_988_816_576_73,
-    0.124_628_971_255_533_87,
-    0.095_158_511_682_492_78,
-    0.062_253_523_938_647_894,
-    0.027_152_459_411_754_095,
-];
-
-/// Exact Riemann--Liouville / Volterra fBm covariance
-/// $\text{Cov}(\widetilde{W}^H_s, \widetilde{W}^H_t) = \int_0^{\min(s,t)} 2H (t - r)^{H - 1/2}(s - r)^{H - 1/2}\,dr$.
-fn rl_fbm_covariance(s: f64, t: f64, hurst: f64) -> f64 {
-    let (s_lo, t_hi) = if s <= t { (s, t) } else { (t, s) };
-    if s_lo <= 0.0 {
-        return 0.0;
-    }
-    if (t_hi - s_lo).abs() <= 1e-15 * t_hi {
-        return t_hi.powf(2.0 * hurst);
-    }
-    let x = s_lo / t_hi;
+// Project the unit-cell kernels K_j(x) = sqrt(2H) (j + x)^(H - 1/2)
+// onto the independent spot shocks. Factor only the remaining covariance.
+// See Bayer et al., https://arxiv.org/pdf/1703.05132#page=11, Lemma 4.1.
+fn volterra_factors(
+    n: usize,
+    hurst: f64,
+    rho: f64,
+) -> Result<(Vec<f64>, DMatrix<f64>), SignatureStoppingError> {
     let alpha = hurst + 0.5;
-    let inv_alpha = 1.0 / alpha;
     let beta = hurst - 0.5;
-    let one_minus_x = 1.0 - x;
-    let split = one_minus_x.powf(alpha).clamp(1e-6, 1.0 - 1e-6);
+    let norm = (2. * hurst).sqrt();
+    let mut means = vec![norm / alpha; n];
+    let mut first = vec![(beta / alpha).powi(2); n];
+    let rule = ql_math::quadrature::gauss_legendre(16);
+    let mut centered = vec![[0.; 16]; n];
 
-    let integrate_panel = |a: f64, b: f64| -> f64 {
-        let mid = 0.5 * (a + b);
-        let half = 0.5 * (b - a);
-        let mut sum = 0.0;
-        for (&node, &weight) in GL16_NODES.iter().zip(GL16_WEIGHTS.iter()) {
-            let u = mid + half * node;
-            let z = u.powf(inv_alpha);
-            sum += weight * (one_minus_x + x * z).powf(beta);
+    for j in 1..n {
+        // Expand (1 - (1-x)/(j+1))^beta in powers of (1-x).
+        // Integrate K_0 analytically at its singular endpoint. Track
+        // d_k = integral (alpha x^beta - 1) (1-x)^k dx by recurrence,
+        // avoiding cancellation as H tends to the Brownian value 1/2.
+        // The series ratio is at most 1/2 for all j >= 1.
+        let end = (j + 1) as f64;
+        let scale = norm * end.powf(beta);
+        let mut coefficient = 1.;
+        let mut d = 0.;
+        let mut mean = 0.;
+        let mut cross = 0.;
+        for k in 1..=64 {
+            let k = k as f64;
+            coefficient *= (k - 1. - beta) / (k * end);
+            d = (k * d - beta / (k + 1.)) / (k + alpha);
+            mean += coefficient / (k + 1.);
+            cross += coefficient * d;
+            if coefficient.abs() <= f64::EPSILON * mean.abs() {
+                break;
+            }
         }
-        sum * half
-    };
+        means[j] = scale * (1. + mean);
+        first[j] = means[0] * scale * cross;
+        for (k, val) in centered[j].iter_mut().enumerate() {
+            let u = (1. + rule.nodes()[k]) * 0.5;
+            let shift = (beta * (-u / end).ln_1p()).exp_m1();
+            *val = scale * (shift - mean) * (0.5 * rule.weights()[k]).sqrt();
+        }
+    }
 
-    let integral = (integrate_panel(0.0, split) + integrate_panel(split, 1.0)) * inv_alpha;
-    2.0 * hurst * t_hi.powf(beta) * s_lo.powf(alpha) * integral
+    // Successive entries on a diagonal add one earlier, independent
+    // cell. The centered kernels retain the residual for |rho| = 1.
+    let mut cov = DMatrix::zeros(n, n);
+    let orthogonal = (1. - rho) * (1. + rho);
+    for lag in 0..n {
+        let mut total = first[lag] + orthogonal * means[0] * means[lag];
+        cov[(lag, 0)] = total;
+        for j in 1..n - lag {
+            let i = j + lag;
+            let centered_cov = centered[i]
+                .iter()
+                .zip(&centered[j])
+                .map(|(x, y)| x * y)
+                .sum::<f64>();
+            total += centered_cov + orthogonal * means[i] * means[j];
+            cov[(i, j)] = total;
+        }
+    }
+    for mean in &mut means {
+        *mean *= rho;
+    }
+    Ok((means, lower_cholesky_psd(&cov)?))
 }
 
-/// Simulate the rough Bergomi model via an exact $2L \times 2L$ causal block-Cholesky
-/// factorization of $(\Delta W^{(S)}_u, \widetilde{W}^H_{t_{u+1}})_{u=0}^{L-1}$.
+/// Simulate the rough Bergomi model via a causal block-Cholesky factorization
+/// of the joint Gaussian spot increments and Volterra driver on the grid.
 ///
 /// State vector at each step is `[S_t, v_t]`, and `brownian_increments` has dimension 2
 /// containing the orthogonal adapted Brownian increments $(\Delta B^{(1)}_u, \Delta B^{(2)}_u)$
-/// generating the exact discrete filtration of $(S, v)$.
+/// used at each step. For $H = 1/2$ and $|\rho| = 1$ only the first shock
+/// enters the state, while both increments remain available to the caller.
 #[allow(clippy::too_many_arguments)]
 pub fn simulate_rough_bergomi(
     s0: f64,
@@ -1294,80 +1295,40 @@ pub fn simulate_rough_bergomi(
         ));
     }
 
-    let dim = covariance_dimension(n_steps, 2)?;
+    covariance_dimension(n_steps, 2)?;
     let (dt, times) = uniform_time_grid(maturity, n_steps, n_paths)?;
-    let mut cov = DMatrix::zeros(dim, dim);
     let sqrt_dt = dt.sqrt();
-
-    let alpha = hurst + 0.5;
-    let cross_prefactor = rho * (2.0 * hurst).sqrt() / alpha;
-
-    for u in 0..n_steps {
-        // Variable 2*u: correlated spot Brownian increment \Delta W^{(S)}_u on [t_u, t_{u+1}]
-        cov[(2 * u, 2 * u)] = dt;
-        let tu = times[u];
-        let tu1 = times[u + 1];
-
-        // Cross-covariance with future/current Volterra drivers \widetilde{W}^H_{t_{j+1}} (j >= u)
-        for j in u..n_steps {
-            let tj1 = times[j + 1];
-            let cross = cross_prefactor * ((tj1 - tu).powf(alpha) - (tj1 - tu1).powf(alpha));
-            cov[(2 * u, 2 * j + 1)] = cross;
-            cov[(2 * j + 1, 2 * u)] = cross;
-        }
-
-        // Volterra fBm covariance Cov(\widetilde{W}^H_{t_{u+1}}, \widetilde{W}^H_{t_{j+1}})
-        cov[(2 * u + 1, 2 * u + 1)] = tu1.powf(2.0 * hurst);
-        for j in 0..u {
-            let tj1 = times[j + 1];
-            let c_vv = rl_fbm_covariance(tj1, tu1, hurst);
-            cov[(2 * u + 1, 2 * j + 1)] = c_vv;
-            cov[(2 * j + 1, 2 * u + 1)] = c_vv;
-        }
-    }
-
-    let chol = lower_cholesky_psd(&cov)?;
+    let dt_h = dt.powf(hurst);
+    let (spot_loadings, chol) = volterra_factors(n_steps, hurst, rho)?;
     let rng = PhiloxRng::new(seed);
     let log_s0 = s0.ln();
     let two_h = 2.0 * hurst;
 
     let mut states = Vec::with_capacity(n_paths);
     let mut brownian_increments = Vec::with_capacity(n_paths);
-    let mut z_vec = vec![0.0; dim];
-
+    let mut drivers = vec![[0.; 2]; n_steps];
     for p in 0..n_paths {
         let (base_idx, sign) = antithetic_draw_index(p, antithetic);
         let mut p_inc = Vec::with_capacity(n_steps);
-        for u in 0..n_steps {
-            let draws = rng.normal4(base_idx, u as u32);
-            let z0 = draws[0] * sign;
-            let z1 = draws[1] * sign;
-            z_vec[2 * u] = z0;
-            z_vec[2 * u + 1] = z1;
-            p_inc.push(vec![sqrt_dt * z0, sqrt_dt * z1]);
-        }
-
         let mut p_states = Vec::with_capacity(n_steps + 1);
         p_states.push(vec![s0, v0]);
         let mut log_s = log_s0;
         let mut v_curr = v0;
-
         for u in 0..n_steps {
-            let row_dw = 2 * u;
-            let row_wt = 2 * u + 1;
-            let mut dw_spot = 0.0;
-            for (k, &zk) in z_vec.iter().enumerate().take(row_dw + 1) {
-                dw_spot += chol[(row_dw, k)] * zk;
+            let draws = rng.normal4(base_idx, u as u32);
+            drivers[u] = [draws[0] * sign, draws[1] * sign];
+            let dw_spot = sqrt_dt * drivers[u][0];
+            p_inc.push(vec![dw_spot, sqrt_dt * drivers[u][1]]);
+            let mut w_tilde = 0.;
+            for (k, &[z0, z1]) in drivers[..=u].iter().enumerate() {
+                w_tilde += spot_loadings[u - k] * z0;
+                w_tilde += chol[(u, k)] * z1;
             }
-            let mut w_tilde = 0.0;
-            for (k, &zk) in z_vec.iter().enumerate().take(row_wt + 1) {
-                w_tilde += chol[(row_wt, k)] * zk;
-            }
+            w_tilde *= dt_h;
             log_s += (rate - 0.5 * v_curr) * dt + v_curr.sqrt() * dw_spot;
             let t_next = times[u + 1];
-            let v_next = v0 * (eta * w_tilde - 0.5 * eta * eta * t_next.powf(two_h)).exp();
-            v_curr = v_next;
-            let state = vec![log_s.exp(), v_next];
+            v_curr = v0 * (eta * w_tilde - 0.5 * eta * eta * t_next.powf(two_h)).exp();
+            let state = vec![log_s.exp(), v_curr];
             check_signature_values(&state, "rough Bergomi path")?;
             p_states.push(state);
         }
@@ -1396,6 +1357,24 @@ pub fn simulate_gbm_batch(
     antithetic: bool,
     seed: u64,
 ) -> Result<NonMarkovianPathBatch, SignatureStoppingError> {
+    gbm_batch_from_origin(
+        s0, vol, rate, div, n_steps, maturity, n_paths, antithetic, seed, 0.,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gbm_batch_from_origin(
+    s0: f64,
+    vol: f64,
+    rate: f64,
+    div: f64,
+    n_steps: usize,
+    maturity: f64,
+    n_paths: usize,
+    antithetic: bool,
+    seed: u64,
+    origin: f64,
+) -> Result<NonMarkovianPathBatch, SignatureStoppingError> {
     if !s0.is_finite()
         || s0 <= 0.0
         || !vol.is_finite()
@@ -1409,22 +1388,29 @@ pub fn simulate_gbm_batch(
     }
     let (dt, times) = uniform_time_grid(maturity, n_steps, n_paths)?;
     let sqrt_dt = dt.sqrt();
-    let drift_dt = (rate - div - 0.5 * vol * vol) * dt;
+    let drift_dt = crate::paths::gbm_drift(rate, div, vol, dt);
     let rng = PhiloxRng::new(seed);
     let mut states = Vec::with_capacity(n_paths);
     let mut brownian_increments = Vec::with_capacity(n_paths);
 
     for p in 0..n_paths {
         let (base_idx, sign) = antithetic_draw_index(p, antithetic);
-        let mut s = s0;
+        let mut s = s0 - origin;
+        let mut log_growth = 0.0;
         let mut p_states = Vec::with_capacity(n_steps + 1);
         let mut p_inc = Vec::with_capacity(n_steps);
-        p_states.push(vec![s0]);
+        p_states.push(vec![s]);
         for u in 0..n_steps {
             let z = rng.normal4(base_idx, u as u32)[0] * sign;
             let dw = sqrt_dt * z;
-            s *= (drift_dt + vol * dw).exp();
-            check_signature_values(&[s], "geometric Brownian path")?;
+            let step = drift_dt + vol * dw;
+            log_growth += step;
+            s = if origin != 0. || s.is_normal() {
+                crate::paths::gbm_step(s, step, origin)
+            } else {
+                crate::paths::spot_from_log_return(s0, log_growth)
+            };
+            check_signature_values(&[s + origin], "geometric Brownian path")?;
             p_inc.push(vec![dw]);
             p_states.push(vec![s]);
         }
@@ -1502,26 +1488,27 @@ struct AugmentationScaler {
     payoff_scale: f64,
 }
 
-// Keep the ordinary reduction order. Only rescale if the intermediate sum overflows.
-fn mean(values: impl ExactSizeIterator<Item = f64> + Clone) -> f64 {
-    let count = values.len() as f64;
-    let sum = values.clone().sum::<f64>();
-    if sum.is_finite() {
-        return sum / count;
+fn mean(values: impl Iterator<Item = f64>) -> Result<f64, SignatureStoppingError> {
+    let mut stats = MonteCarloMoments::in_path_order();
+    for v in values {
+        stats.push(v).map_err(invalid_sample)?;
     }
-    let scale = values.clone().map(f64::abs).fold(0.0, f64::max);
-    (values.map(|v| v / scale).sum::<f64>() / count) * scale
+    stats.sample_mean().map_err(invalid_sample)
 }
 
 fn rms(
     values: impl Iterator<Item = f64> + Clone,
     count: usize,
 ) -> Result<f64, SignatureStoppingError> {
-    let sum = values.clone().map(|x| x * x).sum::<f64>();
-    let norm = if sum.is_finite() {
-        (sum / count as f64).sqrt()
+    let mean_square = values.clone().map(|x| x * x).sum::<f64>() / count as f64;
+    let norm = if mean_square.is_normal() {
+        mean_square.sqrt()
     } else {
+        // The channel may be small enough that every unscaled square underflows.
         let scale = values.clone().map(f64::abs).fold(0.0, f64::max);
+        if scale == 0. && mean_square == 0. {
+            return Ok(0.);
+        }
         let squares = values.map(|x| (x / scale).powi(2)).sum::<f64>();
         scale * (squares / count as f64).sqrt()
     };
@@ -1538,9 +1525,9 @@ impl AugmentationScaler {
         let state_dim = states[0][0].len();
         let mut state_center = Vec::with_capacity(state_dim);
         let mut state_scale = Vec::with_capacity(state_dim);
-        let scale = |rms: f64| if rms > 1e-8 { rms } else { 1.0 };
+        let scale = |rms: f64| if rms > 0. { rms } else { 1. };
         for d in 0..state_dim {
-            let center = mean(states.iter().map(|path| path[0][d]));
+            let center = mean(states.iter().map(|path| path[0][d]))?;
             let values = states.iter().flatten().map(|x| x[d] - center);
             state_center.push(center);
             state_scale.push(scale(rms(values, count)?));
@@ -1783,11 +1770,11 @@ fn fit_standardized_ridge(
         return Ok(Vec::new());
     }
     let inv_m = 1.0 / (m as f64);
-    let values = sample_indices.iter().map(|&p| targets[p]);
-    let mut y_mean = values.clone().sum::<f64>() * inv_m;
-    if !y_mean.is_finite() {
-        y_mean = mean(values);
+    let mut values = AntitheticMean::new(false);
+    for &p in sample_indices {
+        values.push(targets[p]);
     }
+    let y_mean = values.finish_with_reciprocal().map_err(invalid_sample)?;
     if m == 1 || feat_dim <= 1 {
         let mut w = vec![0.0; feat_dim.max(1)];
         w[0] = y_mean;
@@ -1898,15 +1885,15 @@ fn invalid_sample(error: SampleError) -> SignatureStoppingError {
 fn mean_and_stderr(values: &[f64], antithetic: bool) -> Result<(f64, f64), SignatureStoppingError> {
     // Preserve pair-order summation for complete runs. An odd run needs the
     // individual draws to estimate the singleton contribution to variance.
-    let full_pairs = antithetic && values.len().is_multiple_of(2);
-    let mut stats = AntitheticStats::new(antithetic && !full_pairs);
-    let observations = values.chunks_exact(if full_pairs { 2 } else { 1 });
-    for sample in observations {
-        let value = if full_pairs {
-            sample[0].midpoint(sample[1])
-        } else {
-            sample[0]
-        };
+    if antithetic && values.len().is_multiple_of(2) && values.len() >= 4 {
+        let mut pairs = MonteCarloMoments::in_path_order();
+        for &[a, b] in values.as_chunks::<2>().0 {
+            pairs.push_pair(a, b).map_err(invalid_sample)?;
+        }
+        return pairs.estimate().map_err(invalid_sample);
+    }
+    let mut stats = AntitheticStats::new(antithetic);
+    for &value in values {
         stats.push(value).map_err(invalid_sample)?;
     }
     stats.finish().map_err(invalid_sample)
@@ -1981,7 +1968,8 @@ fn validate_train_eval_batches(
 }
 
 /// Solve optimal stopping on `train_paths` by backward signature Ridge regression and
-/// evaluate the learned stopping policy strictly out-of-sample on `eval_paths`.
+/// evaluate the frozen policy on `eval_paths`. Supply independent evaluation
+/// paths for an out-of-sample estimate.
 pub fn solve_signature_primal_stopping<F>(
     train_paths: &NonMarkovianPathBatch,
     eval_paths: &NonMarkovianPathBatch,
@@ -1992,6 +1980,19 @@ where
     F: Fn(usize, f64, &[f64]) -> f64,
 {
     let (state_dim, _) = validate_train_eval_batches(train_paths, eval_paths, false)?;
+    Ok(solve_primal_and_data(train_paths, eval_paths, state_dim, config, intrinsic_payoff)?.0)
+}
+
+fn solve_primal_and_data<F>(
+    train_paths: &NonMarkovianPathBatch,
+    eval_paths: &NonMarkovianPathBatch,
+    state_dim: usize,
+    config: &SignaturePrimalConfig,
+    intrinsic_payoff: F,
+) -> Result<(SignaturePrimalReport, PreparedFeatureData), SignatureStoppingError>
+where
+    F: Fn(usize, f64, &[f64]) -> f64,
+{
     if !config.discount_rate.is_finite()
         || !config.ridge_lambda.is_finite()
         || config.ridge_lambda < MIN_RIDGE_LAMBDA
@@ -2014,13 +2015,14 @@ where
         config.discount_rate,
         &intrinsic_payoff,
     )?;
-    solve_primal_from_prepared(
+    let report = solve_primal_from_prepared(
         train_paths,
         eval_paths,
         config,
         &prepared,
         |_step, _t, _st, raw_payoff| raw_payoff > 0.0,
-    )
+    )?;
+    Ok((report, prepared))
 }
 
 fn solve_primal_from_prepared<G>(
@@ -2092,7 +2094,7 @@ where
     }
 
     if config.allow_exercise_at_zero {
-        let cont_zero = mean(cf.iter().copied());
+        let cont_zero = mean(cf.iter().copied())?;
         let mut w0 = vec![0.0; feat_dim];
         w0[0] = cont_zero;
         step_weights[0] = w0;
@@ -2137,7 +2139,7 @@ where
         .iter()
         .map(|&c| (c as f64) / (n_eval as f64))
         .collect::<Vec<_>>();
-    let mean_stopping_time = mean(eval_stopping_steps.iter().map(|&s| eval_paths.times[s]));
+    let mean_stopping_time = mean(eval_stopping_steps.iter().map(|&s| eval_paths.times[s]))?;
 
     Ok(SignaturePrimalReport {
         lower_bound,
@@ -2293,7 +2295,7 @@ fn eval_lse_objective_and_grad(
     let inv_paths = 1.0 / (n_paths as f64);
     let inv_tau = 1.0 / tau;
     let stride_path = (n_steps + 1) * p_act;
-    let mut total_lse = 0.0;
+    let mut lse = AntitheticMean::new(false);
 
     for (p, z_row) in payoffs_disc.iter().enumerate().take(n_paths) {
         let p_base = p * stride_path;
@@ -2312,11 +2314,16 @@ fn eval_lse_objective_and_grad(
         }
         let mut sum_exp = 0.0;
         for n in start_step..=n_steps {
-            let e = ((a_buf[n] - a_max) * inv_tau).exp();
+            let gap = a_buf[n] - a_max;
+            let e = if inv_tau.is_finite() {
+                (gap * inv_tau).exp()
+            } else {
+                (gap / tau).exp()
+            };
             weights_buf[n] = e;
             sum_exp += e;
         }
-        total_lse += a_max + tau * sum_exp.ln();
+        lse.push(a_max + tau * sum_exp.ln());
         let inv_sum = inv_paths / sum_exp;
         for n in start_step..=n_steps {
             let coeff = weights_buf[n] * inv_sum;
@@ -2332,7 +2339,7 @@ fn eval_lse_objective_and_grad(
         reg += w_scaled[j] * w_scaled[j];
         grad_out[j] += lambda_dual * w_scaled[j];
     }
-    total_lse * inv_paths + 0.5 * lambda_dual * reg
+    lse.finish_with_reciprocal().expect("nonempty training set") + 0.5 * lambda_dual * reg
 }
 
 /// Optimize the strictly convex smooth LSE dual objective across the homotopy temperature schedule
@@ -2501,8 +2508,9 @@ fn optimize_dual_lse_homotopy(
 }
 
 /// Solve Rogers' non-nested discrete Itô signature martingale dual problem via smooth LSE homotopy
-/// on `dual_train_paths` and evaluate the exact discrete pathwise maximum strictly out-of-sample
-/// on `dual_eval_paths`.
+/// on `dual_train_paths` and evaluate the exact discrete pathwise maximum
+/// on `dual_eval_paths`. An out-of-sample bound requires independent evaluation paths
+/// and martingale increments relative to the simulated path history.
 pub fn solve_signature_dual_stopping<F>(
     dual_train_paths: &NonMarkovianPathBatch,
     dual_eval_paths: &NonMarkovianPathBatch,
@@ -2513,6 +2521,23 @@ where
     F: Fn(usize, f64, &[f64]) -> f64,
 {
     let (state_dim, bm_dim) = validate_train_eval_batches(dual_train_paths, dual_eval_paths, true)?;
+    validate_dual_config(config)?;
+    let prepared = SignatureBasisSetup::new(
+        state_dim,
+        config.basis_kind,
+        config.truncation_level,
+        config.augmentation,
+    )?
+    .prepare(
+        dual_train_paths,
+        dual_eval_paths,
+        config.discount_rate,
+        &intrinsic_payoff,
+    )?;
+    solve_dual_from_prepared(dual_train_paths, dual_eval_paths, config, bm_dim, &prepared)
+}
+
+fn validate_dual_config(config: &SignatureDualConfig) -> Result<(), SignatureStoppingError> {
     if !config.discount_rate.is_finite()
         || !config.dual_lambda.is_finite()
         || config.dual_lambda < 0.0
@@ -2532,19 +2557,7 @@ where
         ));
     }
 
-    let prepared = SignatureBasisSetup::new(
-        state_dim,
-        config.basis_kind,
-        config.truncation_level,
-        config.augmentation,
-    )?
-    .prepare(
-        dual_train_paths,
-        dual_eval_paths,
-        config.discount_rate,
-        &intrinsic_payoff,
-    )?;
-    solve_dual_from_prepared(dual_train_paths, dual_eval_paths, config, bm_dim, &prepared)
+    Ok(())
 }
 
 fn solve_dual_from_prepared(
@@ -2579,7 +2592,8 @@ fn solve_dual_from_prepared(
     for j in 0..n_params {
         let terminal = (0..n_train).map(|p| train_m_raw[p * stride_raw + n_steps * n_params + j]);
         let rms = rms(terminal, n_train)?;
-        if rms > 1e-12 {
+        // The intercept integrand tracks the scale of its Brownian driver.
+        if rms > 1e-12 * col_scales[j % bm_dim] {
             col_scales[j] = rms;
             active_indices.push(j);
         }
@@ -2604,17 +2618,16 @@ fn solve_dual_from_prepared(
         .iter()
         .map(|row| {
             row.iter()
-                .map(|&v| v * inv_payoff_scale)
+                .map(|&v| {
+                    if inv_payoff_scale.is_finite() {
+                        v * inv_payoff_scale
+                    } else {
+                        v / scaler.payoff_scale
+                    }
+                })
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    let temps = config
-        .lse_temperatures
-        .iter()
-        .map(|&t| t.max(1e-7))
-        .collect::<Vec<_>>();
-    let max_iters = config.max_iters_per_stage.max(10);
-
     let (w_unit, train_smooth_obj_norm) = optimize_dual_lse_homotopy(
         &train_m_scaled,
         &train_disc_norm,
@@ -2622,16 +2635,17 @@ fn solve_dual_from_prepared(
         n_steps,
         start_step,
         &active_indices,
-        &temps,
+        &config.lse_temperatures,
         config.dual_lambda,
-        max_iters,
+        config.max_iters_per_stage,
     )?;
     let train_smooth_objective = train_smooth_obj_norm * scaler.payoff_scale;
 
     // Fold deterministic training scales into raw weights \hat{\alpha}^\star.
     let mut weights = vec![0.0; n_params];
     for (a, &col_j) in active_indices.iter().enumerate() {
-        weights[col_j] = w_unit[a] * (scaler.payoff_scale / col_scales[col_j]);
+        weights[col_j] =
+            ql_math::scaled_math::mul_ratio(w_unit[a], scaler.payoff_scale, col_scales[col_j]);
     }
 
     if !train_smooth_objective.is_finite() || weights.iter().any(|w| !w.is_finite()) {
@@ -2696,8 +2710,9 @@ fn solve_dual_from_prepared(
     })
 }
 
-/// Compute certified out-of-sample signature primal-dual bounds $(\hat{y}_0^L, \hat{y}_0^U)$ on
-/// common training and evaluation path batches.
+/// Compute signature primal-dual bounds on common evaluation paths. Supply
+/// independent training and evaluation batches. The bounds hold in expectation
+/// and finite-sample estimates can cross.
 pub fn solve_signature_primal_dual_bounds<F>(
     train_paths: &NonMarkovianPathBatch,
     eval_paths: &NonMarkovianPathBatch,
@@ -2716,10 +2731,42 @@ where
                 .into(),
         ));
     }
-    let primal =
-        solve_signature_primal_stopping(train_paths, eval_paths, primal_config, &intrinsic_payoff)?;
-    let dual =
-        solve_signature_dual_stopping(train_paths, eval_paths, dual_config, &intrinsic_payoff)?;
+    let (state_dim, bm_dim) = validate_train_eval_batches(train_paths, eval_paths, true)?;
+    validate_dual_config(dual_config)?;
+    let (primal, mut prepared) = solve_primal_and_data(
+        train_paths,
+        eval_paths,
+        state_dim,
+        primal_config,
+        intrinsic_payoff,
+    )?;
+    // Both bounds must use the same path cashflows. Only the features may differ.
+    if primal_config.basis_kind != dual_config.basis_kind
+        || primal_config.truncation_level != dual_config.truncation_level
+        || primal_config.augmentation != dual_config.augmentation
+    {
+        prepared.basis = SignatureBasisSetup::new(
+            state_dim,
+            dual_config.basis_kind,
+            dual_config.truncation_level,
+            dual_config.augmentation,
+        )?;
+        prepared.train_feats.clear();
+        prepared.eval_feats.clear();
+        prepared.train_feats = compute_batch_features(
+            train_paths,
+            &prepared.train_raw,
+            &prepared.scaler,
+            &prepared.basis,
+        )?;
+        prepared.eval_feats = compute_batch_features(
+            eval_paths,
+            &prepared.eval_raw,
+            &prepared.scaler,
+            &prepared.basis,
+        )?;
+    }
+    let dual = solve_dual_from_prepared(train_paths, eval_paths, dual_config, bm_dim, &prepared)?;
     let lower_bound = primal.lower_bound;
     let lower_se = primal.lower_se;
     let upper_bound = dual.upper_bound;
@@ -2816,36 +2863,45 @@ fn intrinsic_real<T: Real>(spot: T, strike: T, is_call: bool, smoothing_width: f
         strike - spot
     };
     if smoothing_width > 0.0 {
-        let eps2 = smoothing_width * smoothing_width;
-        if !eps2.is_normal() || !(diff.val() * diff.val() + eps2).is_finite() {
-            // For f = (x + R)/2 with R = hypot(x, width), f' = f/R and
-            // f'' = (width/R)^2 / (2R). Scale before squaring either input.
-            let scale = diff.val().abs().max(smoothing_width);
-            let x = diff.val() / scale;
-            let r = x.hypot(smoothing_width / scale);
-            let ratio = ScaledJetCoeff::from_f64(smoothing_width) / scale / r;
-            let slope = if x >= 0.0 {
-                ScaledJetCoeff::from_f64(0.5 * (1.0 + x / r))
-            } else {
-                ratio * ratio * 0.5 / (1.0 - x / r)
-            };
-            return T::lift_jet2_fn(
-                &[diff],
-                (slope * r * scale).to_f64(),
-                |_| slope,
-                |_, _| ratio * ratio * 0.5 / r / scale,
-            );
-        }
-        let eps2 = T::from_f64(eps2);
-        let root = (diff * diff + eps2).sqrt();
-        if diff.val() >= 0.0 {
-            (diff + root) * 0.5
-        } else {
-            eps2 / ((root - diff) * 2.0)
-        }
+        smooth_positive_part(diff, smoothing_width).0
     } else {
         diff.max_val(T::zero())
     }
+}
+
+fn smooth_envelope<T: Real>(scores: &[T], anchor_idx: usize, tau: f64) -> T {
+    let anchor = scores[anchor_idx];
+    let ordinary = (tau * tau).is_normal();
+    if T::derivative_order() > 0 && (T::derivative_order() > 2 || !ordinary) {
+        // The normalized soft minimum has the same derivatives after changing
+        // signs. Keep the unnormalized scalar calculation in the same order.
+        let primal: Vec<_> = scores.iter().map(|x| x.val()).collect();
+        let value = smooth_envelope(&primal, anchor_idx, tau);
+        let neg: Vec<_> = scores.iter().map(|&x| -x).collect();
+        let normalized = smooth_min_slice(&neg, tau);
+        return T::from_f64(value) - (normalized - normalized.val());
+    }
+    if ordinary {
+        let mut sum_exp = T::zero();
+        for &score in scores {
+            sum_exp += ((score - anchor) / tau).exp();
+        }
+        return anchor + sum_exp.ln() * tau;
+    }
+
+    let mut tail = 0.;
+    for (i, &score) in scores.iter().enumerate() {
+        if i != anchor_idx {
+            let gap = score.val() - anchor.val();
+            let exponent = if gap.is_finite() {
+                gap / tau
+            } else {
+                score.val() / tau - anchor.val() / tau
+            };
+            tail += exponent.exp();
+        }
+    }
+    T::from_f64(tau.mul_add(tail.ln_1p(), anchor.val()))
 }
 
 /// Value a Bermudan option and propagate `Real`-generic (`f64`, `Dual<N>`, `Dual2<N>`, `TapeVar`)
@@ -2904,29 +2960,33 @@ fn price_signature_bermudan_option_inner<T: Real>(
         ));
     }
 
-    let eval_seed = spec.seed.wrapping_add(1_000_000);
-    let train_batch = simulate_gbm_batch(
-        s0_f,
-        vol_f,
-        r_f,
-        q_f,
+    let dt_f = mat_f / spec.n_steps as f64;
+    let drift_f = crate::paths::gbm_drift(r_f, q_f, vol_f, dt_f);
+    let origin = crate::paths::gbm_origin(
+        spec.spot,
+        spec.strike,
+        drift_f,
+        vol_f * dt_f.sqrt(),
         spec.n_steps,
-        mat_f,
-        spec.n_train_paths,
-        spec.antithetic,
-        spec.seed,
-    )?;
-    let eval_batch = simulate_gbm_batch(
-        s0_f,
-        vol_f,
-        r_f,
-        q_f,
-        spec.n_steps,
-        mat_f,
-        spec.n_eval_paths,
-        spec.antithetic,
-        eval_seed,
-    )?;
+    );
+    let shifted_strike = spec.strike - origin;
+    let k_f = shifted_strike.val();
+    let simulate = |count, seed| {
+        gbm_batch_from_origin(
+            s0_f,
+            vol_f,
+            r_f,
+            q_f,
+            spec.n_steps,
+            mat_f,
+            count,
+            spec.antithetic,
+            seed,
+            origin.val(),
+        )
+    };
+    let train_batch = simulate(spec.n_train_paths, spec.seed)?;
+    let eval_batch = simulate(spec.n_eval_paths, spec.seed.wrapping_add(1_000_000))?;
 
     let is_call = spec.is_call;
     let smooth_w = spec.payoff_smoothing_width;
@@ -2987,24 +3047,27 @@ fn price_signature_bermudan_option_inner<T: Real>(
     // Retain only the frozen basis metadata & training scaler for generic T: Real propagation.
     let PreparedFeatureData { basis, scaler, .. } = prepared;
 
-    // Propagate T: Real along exact common-random-number evaluation paths at frozen \hat{\tau}_p.
+    // The stored increments already include sqrt(dt) at the valuation maturity.
     let n_steps = spec.n_steps;
     let dt = spec.maturity / T::from_f64(n_steps as f64);
     let sqrt_dt = dt.sqrt();
-    let drift_dt = (spec.rate - spec.dividend - spec.vol * spec.vol * 0.5) * dt;
-    let exp_drift = drift_dt.exp();
-    let vol_sqrt_dt = spec.vol * sqrt_dt;
+    let time_scale = sqrt_dt / sqrt_dt.val();
+    let drift_dt = crate::paths::gbm_drift(spec.rate, spec.dividend, spec.vol, dt);
+    let diffusion = spec.vol * time_scale;
+    let spot_at = |level: f64, k: usize, w: f64| {
+        let log_return = drift_dt * (k as f64) + diffusion * w;
+        crate::paths::replay_gbm(spec.spot, log_return, level, origin)
+    };
     let mut disc_factors = Vec::with_capacity(n_steps + 1);
     disc_factors.push(T::one());
-    for k in 1..=n_steps {
-        disc_factors.push((-spec.rate * dt * (k as f64)).exp());
+    for k in 1..n_steps {
+        disc_factors.push((-spec.rate * (dt * (k as f64))).exp());
     }
+    disc_factors.push((-spec.rate * spec.maturity).exp());
 
-    let rng = PhiloxRng::new(eval_seed);
-    let mut primal_sum = PayoffSum::new();
-    let mut dual_sum = PayoffSum::new();
-    let tau_floor = 1e-8 * s0_f.max(k_f).max(f64::MIN_POSITIVE);
-    let tau_smooth = T::from_f64(spec.dual_smooth_tau.max(tau_floor));
+    let g0 = intrinsic_real(spec.spot, spec.strike, is_call, smooth_w);
+    let mut primal_sum = AntitheticMean::new(false);
+    let mut dual_sum = AntitheticMean::new(false);
     let mut a_steps = Vec::with_capacity(n_steps + 1);
 
     let mut dual_state = dual_rep.as_ref().map(|_| {
@@ -3014,36 +3077,23 @@ fn price_signature_bermudan_option_inner<T: Real>(
         )
     });
 
-    for (p, &tau_idx) in primal_rep
-        .eval_stopping_steps
-        .iter()
-        .enumerate()
-        .take(spec.n_eval_paths)
-    {
-        let (base_idx, sign) = antithetic_draw_index(p, spec.antithetic);
-        let max_step_needed = if dual_rep.is_some() { n_steps } else { tau_idx };
-
-        let mut s = spec.spot;
-        let g0 = intrinsic_real(s, spec.strike, is_call, smooth_w);
-        let mut chosen_payoff = if tau_idx == 0 { g0 } else { T::zero() };
-
+    for (p, &tau_idx) in primal_rep.eval_stopping_steps.iter().enumerate() {
+        let increments = &eval_batch.brownian_increments[p];
+        let states = &eval_batch.states[p];
+        let mut chosen_payoff = g0;
         if let (Some(dual_rep), Some((stepper, phi))) = (dual_rep.as_ref(), dual_state.as_mut()) {
             a_steps.clear();
             a_steps.push(g0);
-            stepper.reset(0.0, &[s], g0);
+            stepper.reset(0.0, &[spec.spot - origin], g0);
             phi.fill(T::zero());
             phi[0] = T::one();
             let mut m_acc = T::zero();
             let weights = &dual_rep.weights;
+            let mut w = 0.0;
 
-            for (k, &df_k) in disc_factors
-                .iter()
-                .enumerate()
-                .take(max_step_needed + 1)
-                .skip(1)
-            {
-                let z_draw = rng.normal4(base_idx, (k - 1) as u32)[0] * sign;
-                let dw = sqrt_dt * z_draw;
+            for (k, &df_k) in disc_factors.iter().enumerate().skip(1) {
+                let dw = increments[k - 1][0];
+                w += dw;
                 let mut integrand = T::zero();
                 for d in 0..basis.feat_dim {
                     let w = weights[d];
@@ -3051,18 +3101,18 @@ fn price_signature_bermudan_option_inner<T: Real>(
                         integrand += phi[d] * w;
                     }
                 }
-                m_acc += integrand * dw;
+                m_acc += integrand * (time_scale * dw);
 
-                s = s * exp_drift * (vol_sqrt_dt * z_draw).exp();
-                let gk = intrinsic_real(s, spec.strike, is_call, smooth_w);
+                let s = spot_at(states[k][0], k, w);
+                let gk = intrinsic_real(s, shifted_strike, is_call, smooth_w);
                 let zk = df_k * gk;
                 if k == tau_idx {
                     chosen_payoff = zk;
                 }
                 a_steps.push(zk - m_acc);
 
-                if k < max_step_needed {
-                    stepper.advance((k as f64) / (n_steps as f64), &[s], gk, phi);
+                if k < n_steps {
+                    stepper.advance(eval_batch.times[k] / mat_f, &[s], gk, phi);
                 }
             }
             let mut a_max_val = f64::NEG_INFINITY;
@@ -3073,38 +3123,26 @@ fn price_signature_bermudan_option_inner<T: Real>(
                     a_max_idx = idx;
                 }
             }
-            let a_anchor = a_steps[a_max_idx];
-            let mut sum_exp = T::zero();
-            for &ak in &a_steps {
-                sum_exp += ((ak - a_anchor) / tau_smooth).exp();
-            }
-            dual_sum.add(a_anchor + tau_smooth * sum_exp.ln());
-        } else {
-            for (k, &df_k) in disc_factors
-                .iter()
-                .enumerate()
-                .take(max_step_needed + 1)
-                .skip(1)
-            {
-                let z_draw = rng.normal4(base_idx, (k - 1) as u32)[0] * sign;
-                s = s * exp_drift * (vol_sqrt_dt * z_draw).exp();
-                if k == tau_idx {
-                    chosen_payoff = df_k * intrinsic_real(s, spec.strike, is_call, smooth_w);
-                }
-            }
+            dual_sum.push(smooth_envelope(&a_steps, a_max_idx, spec.dual_smooth_tau));
+        } else if tau_idx > 0 {
+            let w = increments[..tau_idx].iter().map(|dw| dw[0]).sum();
+            let s = spot_at(states[tau_idx][0], tau_idx, w);
+            chosen_payoff =
+                disc_factors[tau_idx] * intrinsic_real(s, shifted_strike, is_call, smooth_w);
         }
-        primal_sum.add(chosen_payoff);
+        primal_sum.push(chosen_payoff);
     }
 
-    let inv_eval = 1.0 / (spec.n_eval_paths as f64);
-    let primal_value = primal_sum.finish(|total| total * inv_eval);
+    let primal_value = primal_sum
+        .finish_with_reciprocal()
+        .map_err(invalid_sample)?;
     if !primal_value.all_lanes_finite() {
         return Err(SignatureStoppingError::RegressionFailed(
             "non-finite primal signature stopping value".into(),
         ));
     }
     let (dual_smooth_value, dual_exact_upper_bound, dual_se) = if let Some(dual_rep) = dual_rep {
-        let dv = dual_sum.finish(|total| total * inv_eval);
+        let dv = dual_sum.finish_with_reciprocal().map_err(invalid_sample)?;
         if !dv.all_lanes_finite() {
             return Err(SignatureStoppingError::DualOptimizationFailed(
                 "non-finite dual signature stopping value".into(),

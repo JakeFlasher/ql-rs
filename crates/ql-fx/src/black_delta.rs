@@ -2,8 +2,10 @@
 //! Spot and strike are domestic currency per unit foreign; discounts correspond to delivery.
 mod anchors;
 pub use anchors::FxVvAnchors;
+pub(crate) use anchors::{vv_premium, vv_weight};
 use ql_ad::{Real, try_ift_lift_1d};
-use ql_math::try_inv_norm_cdf;
+pub(crate) use ql_math::scaled_math::log_ratio;
+use ql_math::{normal_inverse_mills_ratio_ad as hazard, normal_mills_ratio_ad, try_inv_norm_cdf};
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,62 +81,42 @@ fn checked<T: Real>(v: T) -> Result<T, FxDeltaError> {
         Err(FxDeltaError::Numerical)
     }
 }
-pub(crate) fn log_ratio<T: Real>(a: T, b: T) -> T {
-    if (a.val() - b.val()).abs() < 0.25 * b.val() {
-        ((a - b) / b).ln_1p()
+pub(crate) fn forward_level<T: Real>(spot: T, growth: T) -> T {
+    if growth.val().abs() < 700. {
+        spot * growth.exp()
     } else {
-        a.ln() - b.ln()
+        (spot.ln() + growth).exp()
     }
 }
-fn strike_at<T: Real>(f: T, x: T) -> Result<T, FxDeltaError> {
-    let k = if x.val().abs() < 700. {
-        f * x.exp()
-    } else {
-        (f.ln() + x).exp()
-    };
+pub(crate) fn strike_at<T: Real>(f: T, x: T) -> Result<T, FxDeltaError> {
+    let k = forward_level(f, x);
     if positive(k) {
         Ok(k)
     } else {
         Err(FxDeltaError::Numerical)
     }
 }
-// Phi(-y)/phi(y), for y >= 12. The terms of the Mills expansion decrease
-// to below machine precision in this region.
-fn mills<T: Real>(y: T) -> T {
-    let inv = T::one() / y;
-    let inv2 = inv * inv;
-    let mut term = T::one();
-    let mut sum = term;
-    for j in 1..48 {
-        term = term * inv2 * (-((2 * j - 1) as f64));
-        sum += term;
-        if term.val().abs() <= f64::EPSILON * sum.val().abs() {
-            break;
-        }
-    }
-    inv * sum
-}
+// Combine exponents where the Mills continued fraction replaces the direct CDF.
+const LOG_PA_TAIL: f64 = -4.;
 fn log_phi<T: Real>(z: T) -> T {
-    if z.val() < -12. {
-        -z * z * 0.5 - 0.5 * std::f64::consts::TAU.ln() + mills(-z).ln()
-    } else if z.val() >= 0. {
+    if z.val() >= 0. {
         (-(-z).norm_cdf()).ln_1p()
     } else {
         z.norm_cdf().ln()
     }
 }
-fn hazard<T: Real>(z: T) -> T {
-    if z.val() < -12. {
-        T::one() / mills(-z)
+pub(crate) fn log_pa_at_strike<T: Real>(x: T, z: T, s: T, phi: f64) -> T {
+    if z.val() <= LOG_PA_TAIL {
+        log_pa(z, s, phi)
     } else {
-        z.norm_pdf() / z.norm_cdf()
+        x + log_phi(z)
     }
 }
 fn log_pa<T: Real>(z: T, s: T, phi: f64) -> T {
     // z = phi*d2; combine the exponents before evaluating in the far Gaussian tail.
-    if z.val() < -12. {
+    if z.val() <= LOG_PA_TAIL {
         let h = z + s * phi;
-        -h * h * 0.5 - 0.5 * std::f64::consts::TAU.ln() + mills(-z).ln()
+        -h * h * 0.5 - 0.5 * std::f64::consts::TAU.ln() + normal_mills_ratio_ad(-z).ln()
     } else {
         log_phi(z) - s * (z * phi + s * 0.5)
     }
@@ -189,6 +171,56 @@ fn peak_z(s: f64) -> Result<f64, FxDeltaError> {
     root(-s.max(1.) - 1., 40., |z| s - hazard(z))
 }
 
+// In standardized normal units the premium adjustment adds
+// −s(φz + s/2) to log Φ(z). Keep the scaled analytic lift for
+// gradients and Hessians, then correct only higher derivative orders.
+fn lift_quantile<T: Real>(
+    z0: f64,
+    lp: T,
+    adjustment: Option<(T, f64)>,
+) -> Result<T, ql_ad::AdError> {
+    let (s, phi) = adjustment.unwrap_or((T::zero(), 1.));
+    let h = hazard(z0);
+    let slope = T::from_f64(h) - s * phi;
+    let mut z = try_ift_lift_1d(
+        z0,
+        |z| {
+            if adjustment.is_some() {
+                log_pa(z, s, phi) - lp
+            } else {
+                T::from_f64(ql_math::normal_log_cdf(z0)) - lp
+            }
+        },
+        slope,
+        -h * (z0 + h),
+    )?;
+    for _ in 2..T::derivative_order() {
+        let r = log_pa(z, s, phi) - lp;
+        z -= (r - r.val()) / slope.val();
+        if !z.all_lanes_finite() {
+            return Err(ql_ad::AdError::NonFiniteJacobian);
+        }
+    }
+    Ok(z)
+}
+
+pub(crate) fn unadjusted_quantile<T: Real>(target: T, weight: T) -> Result<T, FxDeltaError> {
+    if !positive(target) || !positive(weight) || target.val() >= weight.val() {
+        return Err(FxDeltaError::UnattainableDelta);
+    }
+    let z = if target.val() / weight.val() < f64::MIN_POSITIVE {
+        // Invert log Phi directly when the unit delta loses precision.
+        let lp = log_ratio(target, weight);
+        let z0 = root(-(-2. * lp.val()).sqrt(), 0., |z| {
+            ql_math::normal_log_cdf(z) - lp.val()
+        })?;
+        lift_quantile(z0, lp, None).map_err(|_| FxDeltaError::Numerical)?
+    } else {
+        try_inv_norm_cdf(target / weight).map_err(|_| FxDeltaError::Numerical)?
+    };
+    Ok(z)
+}
+
 impl<T: Real> FxDeltaCalculator<T> {
     pub fn new(
         side: FxOptionSide,
@@ -205,12 +237,10 @@ impl<T: Real> FxDeltaCalculator<T> {
             {
                 return Err(FxDeltaError::InvalidInput);
             }
-            let direct = spot * (foreign_df / domestic_df);
-            let forward = if positive(direct) {
-                direct
-            } else {
-                strike_at(spot, log_ratio(foreign_df, domestic_df))?
-            };
+            let forward = crate::fx_forward_rate(spot, domestic_df, foreign_df);
+            if !positive(forward) {
+                return Err(FxDeltaError::Numerical);
+            }
             Ok(Self {
                 side,
                 convention,
@@ -266,21 +296,21 @@ impl<T: Real> FxDeltaCalculator<T> {
                     self.weight * prob * phi
                 });
             }
+            if !pa {
+                // d1(F,K) = -d2(K,F). The cash digital keeps the discount
+                // inside the tail calculation, including both derivative orders.
+                return checked(
+                    ql_vol::black76_digital_with_difference(k, f, k - f, s, self.weight, phi < 0.)
+                        * phi,
+                );
+            }
             let x = log_ratio(k, f);
             let z = (-x / s - s * 0.5) * phi;
-            if pa {
-                if self.side == FxOptionSide::Put && z.val() > 48. {
-                    return Ok(-strike_at(self.weight, x)?);
-                }
-                let v = if z.val() < -12. {
-                    log_pa(z, s, phi) + self.weight.ln()
-                } else {
-                    self.weight.ln() + x + log_phi(z)
-                };
-                checked(v.exp() * phi)
-            } else {
-                checked(self.weight * ((-x / s + s * 0.5) * phi).norm_cdf() * phi)
+            if self.side == FxOptionSide::Put && z.val() > 48. {
+                return Ok(-strike_at(self.weight, x)?);
             }
+            let v = log_pa_at_strike(x, z, s, phi) + self.weight.ln();
+            checked(v.exp() * phi)
         })
     }
     // A mathematical root can round onto F (or onto a much different tail
@@ -316,24 +346,18 @@ impl<T: Real> FxDeltaCalculator<T> {
             if target.val() <= 0. {
                 return Err(FxDeltaError::UnattainableDelta);
             }
-            let p = target / self.weight;
             let s = self.std_dev;
             let v = s.val();
             if v == 0. {
-                return if self.convention.premium() && phi < 0. && p.val() > 1. {
+                return if self.convention.premium() && phi < 0. && target.val() > self.weight.val()
+                {
                     self.quoted_strike(log_ratio(target, self.weight), delta)
                 } else {
                     Err(FxDeltaError::NotIdentified)
                 };
             }
             if !self.convention.premium() {
-                if target.val() >= self.weight.val() {
-                    return Err(FxDeltaError::UnattainableDelta);
-                }
-                if !(p.val() > 0. && p.val() < 1.) {
-                    return Err(FxDeltaError::Numerical);
-                }
-                let z = try_inv_norm_cdf(p).map_err(|_| FxDeltaError::Numerical)?;
+                let z = unadjusted_quantile(target, self.weight)?;
                 return self.quoted_strike(s * (s * 0.5 - z * phi), delta);
             }
             let lp = log_ratio(target, self.weight);
@@ -356,12 +380,7 @@ impl<T: Real> FxDeltaCalculator<T> {
             };
             let residual = |x: f64| {
                 let z = (-x / v - 0.5 * v) * phi;
-                let log = if z < -12. {
-                    log_pa(z, v, phi)
-                } else {
-                    x + log_phi(z)
-                };
-                (lp.val() - log) * phi
+                (lp.val() - log_pa_at_strike(x, z, v, phi)) * phi
             };
             let x = root(xlo, upper, residual)?;
             // Work in standardized d2 units for the implicit derivatives; a small
@@ -370,10 +389,8 @@ impl<T: Real> FxDeltaCalculator<T> {
             if z0 > 48. && phi < 0. {
                 return self.quoted_strike(lp, delta);
             }
-            let hz = hazard(z0);
-            let slope = T::from_f64(hz) - s * phi;
-            let z = try_ift_lift_1d(z0, |z| log_pa(z, s, phi) - lp, slope, -hz * (z0 + hz))
-                .map_err(|_| FxDeltaError::SingularInverse)?;
+            let z =
+                lift_quantile(z0, lp, Some((s, phi))).map_err(|_| FxDeltaError::SingularInverse)?;
             self.quoted_strike(-s * (z * phi + s * 0.5), delta)
         })
     }

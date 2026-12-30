@@ -28,6 +28,16 @@ fn swap(multi: bool) -> BermudanSwaption {
 }
 
 #[test]
+fn a_bond_pays_exactly_one_at_maturity() {
+    let curve = FlatForwardCurve::new(Date(0), 0.03);
+    assert_eq!(model().a_factor(&curve, 0.25, 0.25), 1.0);
+    let curve = FlatForwardCurve::new(Date(0), Dual::<1>::variable(0.03, 0));
+    let active = model().a_factor(&curve, 0.25, 0.25);
+    assert_eq!(active.val, 1.0);
+    assert_eq!(active.d[0], 0.0);
+}
+
+#[test]
 fn short_positions_preserve_the_holders_exercise_policy() {
     let rates = [Dual::<1>::variable(0.02, 0), Dual::from_value(0.026)];
     for multi in [false, true] {
@@ -1100,4 +1110,115 @@ fn zero_coupon_boundary_keeps_the_outer_quadrature_rule() {
     let below = price([0.03, forward - 1e-10], &s, false, 5);
     let above = price([0.03, forward + 1e-10], &s, false, 5);
     close(above, below, 0.002, 0.0);
+}
+
+#[test]
+fn gaussian_bond_levels_and_standard_deviations_keep_small_scales() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let m = G2PlusPlus {
+        a: c(0.),
+        b: c(0.3),
+        sigma: D::variable(1e-200, 0),
+        eta: c(0.),
+        rho: c(0.),
+    };
+    let curve = FlatForwardCurve::new(Date(0), c(200. * 10_f64.ln()));
+    let p = m.discount_bond(&curve, 0., 1., c(-720.), c(0.));
+    assert!((p.val.ln() - (720. - 200. * 10_f64.ln())).abs() < 1e-13);
+    let at_maturity = m.discount_bond(&curve, 2., 2., c(0.), c(0.));
+    assert_eq!(at_maturity.into_parts(), c(1.).into_parts());
+    for sd in [m.sigma_x(1.), m.sigma_p(1., 2.)] {
+        assert!((sd.val / 1e-200 - 1.).abs() < 1e-14, "{sd:?}");
+        assert!((sd.d1[0] - 1.).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn inserting_zero_physical_coupons_preserves_bond_payoff_and_risk() {
+    let mut option = european(&swap(false));
+    option.notional = 1.;
+    option.strike = 0.;
+    let c = Dual2::<1>::from_value;
+    let flat = FlatForwardCurve::new(Date(0), c(0.));
+    for v in [1e-200, 1e-16, 0.01] {
+        let m = G2PlusPlus {
+            a: c(0.),
+            sigma: Dual2::variable(v, 0),
+            b: c(0.),
+            eta: c(0.),
+            rho: c(0.),
+        };
+        let pv = m.swaption_price(&flat, &option, 24);
+        let bond = m.discount_bond_option(&flat, false, 1., 1., 3.);
+        close(pv.val, bond.val, 0., 1e-12);
+        close(pv.d1[0], bond.d1[0], 0., 1e-12);
+    }
+    let m = G2PlusPlus {
+        a: c(0.),
+        sigma: c(0.),
+        b: c(0.),
+        eta: c(0.),
+        rho: c(0.),
+    };
+    for r in [-1e-20, 1e-20] {
+        let curve = FlatForwardCurve::new(Date(0), Dual2::variable(r, 0));
+        option.is_payer = r > 0.;
+        let bond = m.discount_bond_option(&curve, !option.is_payer, 1., 1., 3.);
+        close(bond.val, 2. * r.abs(), 0., 1e-14);
+        for dates in [vec![1., 2., 3.], vec![1., 3.]] {
+            option.swap_times = dates;
+            let pv = m.swaption_price(&curve, &option, 24);
+            close(pv.val, bond.val, 0., 1e-14);
+            close(pv.d1[0], 2. * r.signum(), 0., 1e-14);
+            close(pv.d2[0][0], -8. * r.signum(), 0., 1e-14);
+        }
+    }
+    let curve = FlatForwardCurve::new(Date(0), 730.);
+    let option = EuropeanSwaption {
+        expiry: 0.,
+        swap_times: vec![0., 1.],
+        is_payer: true,
+        ..option
+    };
+    assert_eq!(model().swaption_price(&curve, &option, 24), 1.);
+}
+
+#[test]
+fn physical_g2_integrates_signed_coupons_when_the_factors_almost_cancel() {
+    let h = 1e-12;
+    let m = G2PlusPlus {
+        a: 0.,
+        sigma: 0.01 / h,
+        b: h,
+        eta: 0.01 / h,
+        rho: -1.,
+    };
+    let c = FlatForwardCurve::new(Date(0), 0.);
+    let mut s = european(&swap(false));
+    s.swap_times = vec![1., 2., 3., 4., 5.];
+    s.notional = 1.;
+    for k in [0.01, -0.01] {
+        s.strike = k;
+        s.is_payer = true;
+        let p = m.swaption_price(&c, &s, 40);
+        s.is_payer = false;
+        let q = m.swaption_price(&c, &s, 40);
+        close(p - q, -4. * k, 1e-14, 0.);
+        let y = ql_rates::price_brigo_mercurio_g2_twist_and_swaption(
+            &ql_rates::BrigoMercurioG2TwistSwaptionSpec {
+                a: m.a,
+                b: m.b,
+                sigma: m.sigma,
+                eta: m.eta,
+                rho: m.rho,
+                flat_zero_rate: 0.,
+                option_expiry: 1.,
+                swap_payment_times: s.swap_times.clone(),
+                fixed_strike: k,
+                notional: 1.,
+            },
+        );
+        close(p, y.payer_swaption_pv, 1e-12, 0.);
+    }
 }

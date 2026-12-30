@@ -4,10 +4,13 @@ use super::{
     JointSpxVixTopology, SpxSmileSpec, TwoRegimeSpxVixSpec, bregman_log_contract,
     checked_grid_triples, validate_joint_spx_vix_marginals,
 };
-use crate::bass_lv_and_multiperiod_mot::DiscreteMarginal;
+use crate::bass_lv_and_multiperiod_mot::{DiscreteMarginal, transport_grid::PayoffRange};
+use crate::black::black76_undiscounted;
+use crate::essvi_global_and_sinkhorn_mot::{essvi_density_terms, essvi_within_caps};
 use microlp::{ComparisonOp::Eq, OptimizationDirection, Problem, SolutionStatus, SolveOptions};
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff};
 use ql_math::probabilist_gauss_hermite;
+use ql_math::scaled_math::log_ratio;
 
 // ============================================================================
 // Exact Zero-Regularization microlp LP Sub-/Super-Replication Certification
@@ -23,134 +26,206 @@ struct LpDirectionCert {
     hedge: JointSpxVixDualHedge<f64>,
 }
 
+struct GridSolution {
+    sol: microlp::Solution,
+    vars: Vec<Option<microlp::Variable>>,
+    s1_con: Vec<Option<microlp::Constraint>>,
+    v1_con: Vec<Option<microlp::Constraint>>,
+    s2_con: Vec<Option<microlp::Constraint>>,
+    mart_con: Vec<Option<(microlp::Constraint, f64)>>,
+    vix_con: Vec<Option<(microlp::Constraint, f64)>>,
+}
+
+// A zero-cost phase-I solve is restricted to the bridge support.
+// Price bounds require all active triples for pointwise domination.
+fn solve_grid(
+    topo: &JointSpxVixTopology,
+    m: &JointSpxVixMarginals<f64>,
+    lp_feas: f64,
+    cost: Option<&dyn Fn(usize) -> f64>,
+) -> Result<GridSolution, JointSpxVixMotError> {
+    let total = topo.n1 * topo.nv * topo.n2;
+    let mut lp = Problem::new(OptimizationDirection::Minimize);
+    let mut vars: Vec<Option<microlp::Variable>> = vec![None; total];
+    let mut s1_buckets: Vec<Vec<(microlp::Variable, f64)>> = vec![Vec::new(); topo.n1];
+    let mut v1_buckets: Vec<Vec<(microlp::Variable, f64)>> = vec![Vec::new(); topo.nv];
+    let mut s2_buckets: Vec<Vec<(microlp::Variable, f64)>> = vec![Vec::new(); topo.n2];
+
+    let mut mart_con = vec![None; topo.n1 * topo.nv];
+    let mut vix_con = vec![None; topo.n1 * topo.nv];
+    for &i in &topo.active_i {
+        let fi = m.forward_spx_t1(i);
+        let ks = if cost.is_some() {
+            &topo.active_k
+        } else {
+            &topo.allowed_k[i]
+        };
+        let ss = ks
+            .iter()
+            .map(|&k| (m.spx_t2.support[k] - fi).abs())
+            .fold(0.0_f64, f64::max);
+        for &j in &topo.active_j {
+            let cid = i * topo.nv + j;
+            if cost.is_none() && matches!(topo.cells[cid], super::CellKind::Infeasible) {
+                continue;
+            }
+            let base = cid * topo.n2;
+            let v2 = m.vix_t1.support[j] * m.vix_t1.support[j];
+            let sv = ks
+                .iter()
+                .map(|&k| (bregman_log_contract(m.spx_t2.support[k], fi, m.tau) - v2).abs())
+                .fold(0.0_f64, f64::max);
+            let mut m_row = Vec::with_capacity(ks.len());
+            let mut v_row = Vec::with_capacity(ks.len());
+            for &k in ks {
+                let idx = base + k;
+                let var = lp.add_var(cost.map_or(0., |cost| cost(idx)), (0.0, f64::INFINITY));
+                vars[idx] = Some(var);
+                s1_buckets[i].push((var, 1.0));
+                v1_buckets[j].push((var, 1.0));
+                s2_buckets[k].push((var, 1.0));
+                let s2 = m.spx_t2.support[k];
+                if ss > 0.0 {
+                    let ds = (s2 - fi) / ss;
+                    if ds != 0.0 {
+                        m_row.push((var, ds));
+                    }
+                }
+                if sv > 0.0 {
+                    let dv = (bregman_log_contract(s2, fi, m.tau) - v2) / sv;
+                    if dv != 0.0 {
+                        v_row.push((var, dv));
+                    }
+                }
+            }
+            if !m_row.is_empty() {
+                mart_con[cid] = Some((lp.add_constraint(m_row, Eq, 0.0), ss));
+            }
+            if !v_row.is_empty() {
+                vix_con[cid] = Some((lp.add_constraint(v_row, Eq, 0.0), sv));
+            }
+        }
+    }
+
+    let mut constrain = |buckets: Vec<Vec<(microlp::Variable, f64)>>, p: &[f64]| {
+        buckets
+            .into_iter()
+            .zip(p)
+            .map(|(row, &mass)| (mass > 0.).then(|| lp.add_constraint(row, Eq, mass)))
+            .collect::<Vec<_>>()
+    };
+    let s1_con = constrain(s1_buckets, &m.spx_t1.probabilities);
+    let v1_con = constrain(v1_buckets, &m.vix_t1.probabilities);
+    let s2_con = constrain(s2_buckets, &m.spx_t2.probabilities);
+
+    let mut options = SolveOptions::default();
+    options.tolerances.feasibility = lp_feas;
+    options.tolerances.prune_epsilon = 1e-14;
+    let sol = lp
+        .solve_with(options)
+        .map_err(|e| match e {
+            microlp::Error::Infeasible => JointSpxVixMotError::InfeasibleJointMarginals,
+            _ => JointSpxVixMotError::Numerical("microlp solver error"),
+        })?
+        .into_solution()
+        .map_err(|_| JointSpxVixMotError::NotConverged)?;
+    if sol.status() != SolutionStatus::Optimal {
+        return Err(JointSpxVixMotError::NotConverged);
+    }
+
+    Ok(GridSolution {
+        sol,
+        vars,
+        s1_con,
+        v1_con,
+        s2_con,
+        mart_con,
+        vix_con,
+    })
+}
+
+pub(super) fn classify_bridge_failure(
+    topo: &JointSpxVixTopology,
+    m: &JointSpxVixMarginals<f64>,
+) -> JointSpxVixMotError {
+    let feasibility = (1e-9_f64)
+        .max(4.0 * (topo.input_prob_mismatch + topo.input_mean_mismatch + topo.input_vix_mismatch));
+    solve_grid(topo, m, feasibility, None)
+        .err()
+        .unwrap_or(JointSpxVixMotError::NotConverged)
+}
+
 /// Solves exact zero-regularization primal/dual joint SPX–VIX MOT LPs via `microlp`
 /// over the **full active product grid** $\operatorname{supp}(\mu_1) \times \operatorname{supp}(\mu_V) \times \operatorname{supp}(\mu_2)$,
 /// certifying strong duality and pointwise sub-/super-replication on EVERY grid triple $(i, j, k)$.
 pub(super) fn certify_lp_on_grid(
     topo: &JointSpxVixTopology,
     m: &JointSpxVixMarginals<f64>,
-    full_payoffs: &[f64],
+    payoff: impl Fn(f64, f64, f64) -> f64,
 ) -> Result<JointSpxVixLpCertification, JointSpxVixMotError> {
-    let mut c_scale = 1.0_f64;
+    let total = topo.n1 * topo.nv * topo.n2;
+    let mut full_payoffs = vec![0.0; total];
+    for i in 0..topo.n1 {
+        let s1 = m.spx_t1.support[i];
+        for j in 0..topo.nv {
+            let v = m.vix_t1.support[j];
+            let base = (i * topo.nv + j) * topo.n2;
+            for k in 0..topo.n2 {
+                let g = payoff(s1, v, m.spx_t2.support[k]);
+                if !g.is_finite() {
+                    return Err(JointSpxVixMotError::NonFinite);
+                }
+                full_payoffs[base + k] = g;
+            }
+        }
+    }
+    let mut range = PayoffRange::new();
     for &i in &topo.active_i {
         for &j in &topo.active_j {
             let base = (i * topo.nv + j) * topo.n2;
             for &k in &topo.active_k {
-                c_scale = c_scale.max(full_payoffs[base + k].abs());
+                range.add(full_payoffs[base + k]);
             }
         }
     }
+    let c_scale = range.lp_scale();
+    let cash = range.cash();
     let lp_feas = (1e-10_f64)
         .max(4.0 * (topo.input_prob_mismatch + topo.input_mean_mismatch + topo.input_vix_mismatch));
 
     let solve_dir = |sign: f64| -> Result<LpDirectionCert, JointSpxVixMotError> {
-        let mut lp = Problem::new(OptimizationDirection::Minimize);
-        let total = topo.n1 * topo.nv * topo.n2;
-        let mut vars: Vec<Option<microlp::Variable>> = vec![None; total];
-        let mut s1_buckets: Vec<Vec<(microlp::Variable, f64)>> = vec![Vec::new(); topo.n1];
-        let mut v1_buckets: Vec<Vec<(microlp::Variable, f64)>> = vec![Vec::new(); topo.nv];
-        let mut s2_buckets: Vec<Vec<(microlp::Variable, f64)>> = vec![Vec::new(); topo.n2];
-
-        let mut scale_s_full = vec![0.0_f64; topo.n1 * topo.nv];
-        let mut scale_v_full = vec![0.0_f64; topo.n1 * topo.nv];
-        let mut mart_con: Vec<Option<microlp::Constraint>> = vec![None; topo.n1 * topo.nv];
-        let mut vix_con: Vec<Option<microlp::Constraint>> = vec![None; topo.n1 * topo.nv];
-
-        for &i in &topo.active_i {
-            let fi = m.forward_spx_t1(i);
-            let ss = topo
-                .active_k
-                .iter()
-                .map(|&k| (m.spx_t2.support[k] - fi).abs())
-                .fold(0.0_f64, f64::max);
-            for &j in &topo.active_j {
-                let cid = i * topo.nv + j;
-                let base = cid * topo.n2;
-                let v2 = m.vix_t1.support[j] * m.vix_t1.support[j];
-                let sv = topo
-                    .active_k
-                    .iter()
-                    .map(|&k| (bregman_log_contract(m.spx_t2.support[k], fi, m.tau) - v2).abs())
-                    .fold(0.0_f64, f64::max);
-                scale_s_full[cid] = ss;
-                scale_v_full[cid] = sv;
-                let mut m_row = Vec::with_capacity(topo.active_k.len());
-                let mut v_row = Vec::with_capacity(topo.active_k.len());
-                for &k in &topo.active_k {
-                    let idx = base + k;
-                    let var = lp.add_var(sign * full_payoffs[idx] / c_scale, (0.0, f64::INFINITY));
-                    vars[idx] = Some(var);
-                    s1_buckets[i].push((var, 1.0));
-                    v1_buckets[j].push((var, 1.0));
-                    s2_buckets[k].push((var, 1.0));
-                    let s2 = m.spx_t2.support[k];
-                    if ss > 0.0 {
-                        let ds = (s2 - fi) / ss;
-                        if ds != 0.0 {
-                            m_row.push((var, ds));
-                        }
-                    }
-                    if sv > 0.0 {
-                        let dv = (bregman_log_contract(s2, fi, m.tau) - v2) / sv;
-                        if dv != 0.0 {
-                            v_row.push((var, dv));
-                        }
-                    }
-                }
-                if !m_row.is_empty() {
-                    mart_con[cid] = Some(lp.add_constraint(m_row, Eq, 0.0));
-                }
-                if !v_row.is_empty() {
-                    vix_con[cid] = Some(lp.add_constraint(v_row, Eq, 0.0));
-                }
-            }
+        if topo.n1 == 1 && topo.nv == 1 && topo.fixed_terminal_law() {
+            let hedge = JointSpxVixDualHedge::terminal(topo, full_payoffs.clone());
+            return Ok(LpDirectionCert {
+                value: hedge.static_cost(m),
+                duality_gap: 0.,
+                max_marg_err: topo.input_prob_mismatch,
+                max_mart_err: topo.summary.martingale_mean_mismatch,
+                max_vix_err: topo.summary.log_contract_mismatch,
+                max_viol: 0.,
+                hedge,
+            });
         }
-
-        let mut s1_con = vec![None; topo.n1];
-        for &i in &topo.active_i {
-            s1_con[i] = Some(lp.add_constraint(
-                std::mem::take(&mut s1_buckets[i]),
-                Eq,
-                m.spx_t1.probabilities[i],
-            ));
-        }
-        let mut v1_con = vec![None; topo.nv];
-        for &j in &topo.active_j {
-            v1_con[j] = Some(lp.add_constraint(
-                std::mem::take(&mut v1_buckets[j]),
-                Eq,
-                m.vix_t1.probabilities[j],
-            ));
-        }
-        let mut s2_con = vec![None; topo.n2];
-        for &k in &topo.active_k {
-            s2_con[k] = Some(lp.add_constraint(
-                std::mem::take(&mut s2_buckets[k]),
-                Eq,
-                m.spx_t2.probabilities[k],
-            ));
-        }
-
-        let mut options = SolveOptions::default();
-        options.tolerances.feasibility = lp_feas;
-        options.tolerances.prune_epsilon = 1e-14;
-        let sol = lp
-            .solve_with(options)
-            .map_err(|e| match e {
-                microlp::Error::Infeasible => JointSpxVixMotError::InfeasibleJointMarginals,
-                _ => JointSpxVixMotError::Numerical("microlp solver error"),
-            })?
-            .into_solution()
-            .map_err(|_| JointSpxVixMotError::NotConverged)?;
-        if sol.status() != SolutionStatus::Optimal {
-            return Err(JointSpxVixMotError::NotConverged);
-        }
+        let GridSolution {
+            sol,
+            vars,
+            s1_con,
+            v1_con,
+            s2_con,
+            mart_con,
+            vix_con,
+        } = solve_grid(
+            topo,
+            m,
+            lp_feas,
+            Some(&|idx| sign * (full_payoffs[idx] - cash) / c_scale),
+        )?;
 
         // Extract primal coupling and check primal constraints.
         let mut sum1 = vec![0.0; topo.n1];
         let mut sumv = vec![0.0; topo.nv];
         let mut sum2 = vec![0.0; topo.n2];
-        let mut primal_val = 0.0;
+        let mut primal_terms = Vec::new();
         let mut max_mart = 0.0_f64;
         let mut max_vix = 0.0_f64;
         for &i in &topo.active_i {
@@ -159,7 +234,7 @@ pub(super) fn certify_lp_on_grid(
                 let base = (i * topo.nv + j) * topo.n2;
                 let v2 = m.vix_t1.support[j] * m.vix_t1.support[j];
                 let mut cm = 0.0;
-                let mut cv = 0.0;
+                let mut cv = ScaledJetCoeff::ZERO;
                 for &k in &topo.active_k {
                     let w = sol[vars[base + k].unwrap()].max(0.0);
                     if !w.is_finite() {
@@ -168,13 +243,18 @@ pub(super) fn certify_lp_on_grid(
                     sum1[i] += w;
                     sumv[j] += w;
                     sum2[k] += w;
-                    primal_val += w * full_payoffs[base + k];
+                    if w > 0. {
+                        primal_terms.push((
+                            ScaledJetCoeff::from_f64(1.),
+                            [w, full_payoffs[base + k] - cash],
+                        ));
+                    }
                     let s2 = m.spx_t2.support[k];
                     cm += w * (s2 - fi);
-                    cv += w * (-(2.0 / m.tau) * (s2 / fi).ln() - v2);
+                    cv = cv + super::dispersion_gap(s2, fi, m.tau, v2) * w;
                 }
                 max_mart = max_mart.max(cm.abs());
-                max_vix = max_vix.max(cv.abs());
+                max_vix = max_vix.max(cv.to_f64().abs());
             }
         }
         let max_marg = sum1
@@ -196,7 +276,7 @@ pub(super) fn certify_lp_on_grid(
         let mut static_spx_t1 = vec![0.0; topo.n1];
         for (i, c_opt) in s1_con.iter().enumerate() {
             if let Some(c) = *c_opt {
-                static_spx_t1[i] = get_dual(c, "non-finite LP SPX(T1) dual")?;
+                static_spx_t1[i] = get_dual(c, "non-finite LP SPX(T1) dual")? + cash;
             }
         }
         let mut static_vix_t1 = vec![0.0; topo.nv];
@@ -218,11 +298,11 @@ pub(super) fn certify_lp_on_grid(
             for &j in &topo.active_j {
                 let cid = i * topo.nv + j;
                 let hat_ds = match mart_con[cid] {
-                    Some(c) => get_dual(c, "non-finite LP martingale dual")? / scale_s_full[cid],
+                    Some((c, scale)) => get_dual(c, "non-finite LP martingale dual")? / scale,
                     None => 0.0,
                 };
                 let hat_dv = match vix_con[cid] {
-                    Some(c) => get_dual(c, "non-finite LP dispersion dual")? / scale_v_full[cid],
+                    Some((c, scale)) => get_dual(c, "non-finite LP dispersion dual")? / scale,
                     None => 0.0,
                 };
                 dynamic_spx_delta[cid] = hat_ds + (2.0 / (m.tau * fi)) * hat_dv;
@@ -248,7 +328,7 @@ pub(super) fn certify_lp_on_grid(
             let mut bound = init_env;
             for &i in &topo.active_i {
                 let fi = m.forward_spx_t1(i);
-                let (ds, lc) = (s2 - fi, -two_over_tau * (s2 / fi).ln());
+                let (ds, lc) = (s2 - fi, -two_over_tau * log_ratio(s2, fi));
                 for &j in &topo.active_j {
                     let cid = i * topo.nv + j;
                     let v2 = m.vix_t1.support[j] * m.vix_t1.support[j];
@@ -288,7 +368,7 @@ pub(super) fn certify_lp_on_grid(
             *s1_u = bound;
         }
 
-        let hedge = JointSpxVixDualHedge {
+        let mut hedge = JointSpxVixDualHedge {
             static_spx_t1,
             static_vix_t1,
             static_spx_t2,
@@ -299,23 +379,47 @@ pub(super) fn certify_lp_on_grid(
             n_spx_t2: topo.n2,
         };
         let dual_val = hedge.static_cost(m);
-        // Audit pointwise sub-/super-replication on EVERY grid triple (i, j, k).
+        // Audit the public physical delta, including every zero-mass
+        // triple. Its last rounding can spoil a tight inequality when
+        // the delta and the log hedge nearly cancel. The adjacent delta
+        // has the same cost. Accept only if the entire cell improves.
         let mut max_viol = 0.0_f64;
         for i in 0..topo.n1 {
             for j in 0..topo.nv {
-                let base = (i * topo.nv + j) * topo.n2;
-                for k in 0..topo.n2 {
-                    let hv = hedge.evaluate_triple(m, i, j, k);
-                    let g = full_payoffs[base + k];
-                    let viol = if sign > 0.0 {
-                        (hv - g).max(0.0)
-                    } else {
-                        (g - hv).max(0.0)
-                    };
-                    max_viol = max_viol.max(viol);
+                let cell = i * topo.nv + j;
+                let violation = |h: &JointSpxVixDualHedge<f64>| {
+                    let mut worst = 0.0_f64;
+                    for k in 0..topo.n2 {
+                        let hv = h.evaluate_triple(m, i, j, k);
+                        if !hv.is_finite() {
+                            return f64::INFINITY;
+                        }
+                        let g = full_payoffs[cell * topo.n2 + k];
+                        worst = worst.max(sign * (hv - g));
+                    }
+                    worst
+                };
+                let delta = hedge.dynamic_spx_delta[cell];
+                let mut worst = violation(&hedge);
+                if worst > range.tolerance(10. * lp_feas) && delta.is_finite() {
+                    let mut best = delta;
+                    for candidate in [delta.next_down(), delta.next_up()] {
+                        hedge.dynamic_spx_delta[cell] = candidate;
+                        let next = violation(&hedge);
+                        if next < worst {
+                            best = candidate;
+                            worst = next;
+                        }
+                    }
+                    hedge.dynamic_spx_delta[cell] = best;
                 }
+                max_viol = max_viol.max(worst);
             }
         }
+        if !max_viol.is_finite() {
+            return Err(JointSpxVixMotError::Numerical("non-finite LP hedge"));
+        }
+        let primal_val = ql_ad::sum_products(&primal_terms) + cash;
         Ok(LpDirectionCert {
             value: primal_val,
             duality_gap: (primal_val - dual_val).abs(),
@@ -329,8 +433,26 @@ pub(super) fn certify_lp_on_grid(
 
     let low = solve_dir(1.0)?;
     let up = solve_dir(-1.0)?;
-    let lower_vanilla_portfolios = low.hedge.vanilla_portfolios(m);
-    let upper_vanilla_portfolios = up.hedge.vanilla_portfolios(m);
+    for plan in [&low, &up] {
+        let limit = 10. * lp_feas;
+        if !plan.value.is_finite()
+            || !plan.duality_gap.is_finite()
+            || plan.duality_gap > range.tolerance(limit)
+            || plan.max_viol > range.tolerance(limit)
+            || plan.max_marg_err > limit
+            || plan.max_mart_err / topo.x_scale > limit
+            || plan.max_vix_err / topo.v_var_scale > limit
+        {
+            return Err(JointSpxVixMotError::Numerical(
+                "LP certificate outside tolerance",
+            ));
+        }
+    }
+    if low.value - up.value > range.tolerance(10. * lp_feas) {
+        return Err(JointSpxVixMotError::Numerical("inverted LP bounds"));
+    }
+    let lower_vanilla_portfolios = low.hedge.checked_vanilla_portfolios(m, low.value)?;
+    let upper_vanilla_portfolios = up.hedge.checked_vanilla_portfolios(m, up.value)?;
     Ok(JointSpxVixLpCertification {
         exact_lower_bound: low.value,
         exact_upper_bound: up.value,
@@ -358,23 +480,7 @@ where
     F: Fn(f64, f64, f64) -> f64,
 {
     let topo = JointSpxVixTopology::build(marginals)?;
-    let total = topo.n1 * topo.nv * topo.n2;
-    let mut full_payoffs = vec![0.0; total];
-    for i in 0..topo.n1 {
-        let s1 = marginals.spx_t1.support[i];
-        for j in 0..topo.nv {
-            let v = marginals.vix_t1.support[j];
-            let base = (i * topo.nv + j) * topo.n2;
-            for k in 0..topo.n2 {
-                let g = payoff(s1, v, marginals.spx_t2.support[k]);
-                if !g.is_finite() {
-                    return Err(JointSpxVixMotError::NonFinite);
-                }
-                full_payoffs[base + k] = g;
-            }
-        }
-    }
-    certify_lp_on_grid(&topo, marginals, &full_payoffs)
+    ql_ad::TapeScope::probe(|| certify_lp_on_grid(&topo, marginals, payoff))
 }
 
 // ============================================================================
@@ -398,7 +504,7 @@ fn exponential_mean_tilt(
             "mean tilt target must lie strictly inside support",
         ));
     }
-    let scale = (support[n - 1] - support[0]).max(1e-12);
+    let scale = support[n - 1] - support[0];
     let a: Vec<f64> = support.iter().map(|&x| (x - target_mean) / scale).collect();
     let log_w: Vec<f64> = base_weights.iter().map(|&w| w.max(1e-300).ln()).collect();
     let mut lam = 0.0_f64;
@@ -439,17 +545,6 @@ fn exponential_mean_tilt(
     Err(JointSpxVixMotError::NotConverged)
 }
 
-/// Evaluates an eSSVI slice total variance $w(k)$, first derivative $w'(k)$, and second derivative $w''(k)$.
-fn essvi_jet2(theta: f64, rho: f64, psi: f64, k: f64) -> (f64, f64, f64) {
-    let u = psi * k + rho * theta;
-    let omr2 = (1.0 - rho) * (1.0 + rho);
-    let r = (u * u + omr2 * theta * theta).sqrt();
-    let w = 0.5 * (theta + rho * psi * k + r);
-    let dw = 0.5 * psi * (rho + u / r);
-    let d2w = 0.5 * psi * psi * omr2 * theta * theta / (r * r * r);
-    (w, dw, d2w)
-}
-
 /// Validates a parametric [`SpxSmileSpec`] and returns `(expiry, atm_std)`.
 fn validate_spx_smile(smile: SpxSmileSpec) -> Result<(f64, f64), JointSpxVixMotError> {
     match smile {
@@ -477,8 +572,7 @@ fn validate_spx_smile(smile: SpxSmileSpec) -> Result<(f64, f64), JointSpxVixMotE
                     "Essvi smile requires expiry > 0, theta > 0, psi > 0, |rho| < 1",
                 ));
             }
-            let d = 1.0 + rho.abs();
-            if psi * d >= 4.0 || psi * psi * d > 4.0 * theta + 1e-12 {
+            if !essvi_within_caps(theta, rho, psi) {
                 return Err(JointSpxVixMotError::InvalidInput(
                     "Essvi smile violates static butterfly no-arbitrage bounds",
                 ));
@@ -494,16 +588,13 @@ fn smile_call_put_cdf(
     smile: SpxSmileSpec,
     strike: f64,
 ) -> Result<(f64, f64, f64, f64), JointSpxVixMotError> {
-    const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
-    let k = (strike / forward).ln();
+    let k = log_ratio(strike, forward);
     let (w, dw) = match smile {
-        SpxSmileSpec::FlatVol { expiry, vol } => (vol * vol * expiry, 0.0),
+        SpxSmileSpec::FlatVol { expiry, vol } => ((vol * expiry.sqrt()).powi(2), 0.0),
         SpxSmileSpec::Essvi {
             theta, rho, psi, ..
         } => {
-            let (w, dw, d2w) = essvi_jet2(theta, rho, psi, k);
-            let t1 = 1.0 - (k * dw) / (2.0 * w);
-            let g = t1 * t1 - 0.25 * dw * dw * (1.0 / w + 0.25) + 0.5 * d2w;
+            let (w, dw, g) = essvi_density_terms(theta, rho, psi, k);
             if !g.is_finite() || g <= 0.0 {
                 return Err(JointSpxVixMotError::InvalidInput(
                     "Essvi smile has non-positive risk-neutral density",
@@ -513,16 +604,14 @@ fn smile_call_put_cdf(
         }
     };
     let s = w.sqrt();
-    let d1 = -k / s + 0.5 * s;
-    let d2 = d1 - s;
+    let d2 = -k / s - 0.5 * s;
+    let otm = black76_undiscounted(forward, strike, s, 1., strike >= forward);
     let (call, put) = if strike >= forward {
-        let c = (forward * d1.norm_cdf() - strike * d2.norm_cdf()).max(0.0);
-        (c, c + (strike - forward))
+        (otm, otm + (strike - forward))
     } else {
-        let p = (strike * (-d2).norm_cdf() - forward * (-d1).norm_cdf()).max(0.0);
-        (p + (forward - strike), p)
+        (otm + (forward - strike), otm)
     };
-    let skew = INV_SQRT_2PI * (-0.5 * d2 * d2).exp() * (dw / (2.0 * s));
+    let skew = d2.norm_pdf() * (dw / (2.0 * s));
     let cdf = ((-d2).norm_cdf() + skew).clamp(0.0, 1.0);
     let surv = (d2.norm_cdf() - skew).clamp(0.0, 1.0);
     if !call.is_finite() || !put.is_finite() || cdf <= 0.0 || surv <= 0.0 {
@@ -562,17 +651,13 @@ fn discretize_spx_smile_barycenter(
                 bs[n_nodes - 2] + vals[n_nodes - 2].0 / vals[n_nodes - 2].3,
             )
         } else if bs[m] <= forward {
-            let (p, mom) = (
-                vals[m].2 - vals[m - 1].2,
-                (bs[m] * vals[m].2 - vals[m].1) - (bs[m - 1] * vals[m - 1].2 - vals[m - 1].1),
-            );
-            (p, mom / p)
+            let p = vals[m].2 - vals[m - 1].2;
+            let put = vals[m].1 - vals[m - 1].1 - (bs[m] - bs[m - 1]) * vals[m - 1].2;
+            (p, bs[m] - put / p)
         } else {
-            let (p, mom) = (
-                vals[m - 1].3 - vals[m].3,
-                (vals[m - 1].0 + bs[m - 1] * vals[m - 1].3) - (vals[m].0 + bs[m] * vals[m].3),
-            );
-            (p, mom / p)
+            let p = vals[m - 1].3 - vals[m].3;
+            let call = vals[m - 1].0 - vals[m].0 - (bs[m] - bs[m - 1]) * vals[m].3;
+            (p, bs[m - 1] + call / p)
         };
         if !prob.is_finite() || prob <= 0.0 || !x.is_finite() || x <= 0.0 {
             return Err(JointSpxVixMotError::InvalidInput(
@@ -587,6 +672,9 @@ fn discretize_spx_smile_barycenter(
             "smile discretization produced non-increasing atoms",
         ));
     }
+    // Rounding each barycenter to a spot can lose a material fraction of
+    // the width of a tight smile. Restore the mean in centered units.
+    let probabilities = exponential_mean_tilt(&support, &probabilities, forward)?;
     Ok(DiscreteMarginal {
         support,
         probabilities,
@@ -655,6 +743,9 @@ fn discretize_spx_smile_chord(
     support.push(interior_knots[0] - p_first / one_plus_d1);
     support.extend_from_slice(interior_knots);
     support.push(interior_knots[n_int - 1] + c_last / neg_d_last);
+    // Use the rounded endpoint distances in the two boundary spreads.
+    let one_plus_d1 = p_first / (support[1] - support[0]);
+    let neg_d_last = c_last / (support[n_int + 1] - support[n_int]);
 
     let mut probabilities = Vec::with_capacity(n_int + 2);
     probabilities.push(one_plus_d1);
@@ -687,12 +778,17 @@ fn discretize_spx_smile_chord(
     })
 }
 
-/// Builds `n_target >= fwd1.len()` strictly increasing log-spaced SPX($T_2$) atoms enclosing
-/// `[ln_lo, ln_hi]` and containing every `fwd1` atom (with `ln_lo < fwd1[0].ln()` and `ln_hi > fwd1.last().ln()`).
+// Apply log distances to the original levels. A log/exp round trip can
+// erase most of a tight grid when the spot unit is very large or small.
+fn log_step(level: f64, step: f64) -> f64 {
+    ScaledJetCoeff::from_log_product(level, step).to_f64()
+}
+
+/// Log-spaced SPX(T2) grid including each forward knot bit-for-bit.
 fn build_enclosing_spx_t2_log_grid(
     fwd1: &[f64],
-    ln_lo: f64,
-    ln_hi: f64,
+    left_pad: f64,
+    right_pad: f64,
     n_target: usize,
 ) -> Result<Vec<f64>, JointSpxVixMotError> {
     let n1 = fwd1.len();
@@ -706,29 +802,29 @@ fn build_enclosing_spx_t2_log_grid(
             (nl, nr, extra - nl - nr)
         }
     };
-    let mut ln_nodes = Vec::with_capacity(n_target);
-    for idx in 0..n_left {
-        ln_nodes.push(ln_lo + (idx as f64) / (n_left as f64) * (fwd1[0].ln() - ln_lo));
+    let mut nodes = Vec::with_capacity(n_target);
+    for i in (1..=n_left).rev() {
+        nodes.push(log_step(fwd1[0], -left_pad * (i as f64 / n_left as f64)));
     }
-    ln_nodes.extend(fwd1.iter().map(|&fi| fi.ln()));
-    if n_mid > 0 {
-        let gaps = n1 - 1;
-        for g in 0..gaps {
-            let count = n_mid / gaps + usize::from(g < n_mid % gaps);
-            let (a, b) = (fwd1[g].ln(), fwd1[g + 1].ln());
-            for c in 1..=count {
-                ln_nodes.push(a + (b - a) * (c as f64) / ((count + 1) as f64));
-            }
+    let gaps = n1 - 1;
+    for (g, levels) in fwd1.windows(2).enumerate() {
+        nodes.push(levels[0]);
+        let count = n_mid / gaps + usize::from(g < n_mid % gaps);
+        let step = log_ratio(levels[1], levels[0]) / (count + 1) as f64;
+        for i in 1..=count {
+            nodes.push(log_step(levels[0], step * i as f64));
         }
     }
-    for idx in 1..=n_right {
-        let last = fwd1[n1 - 1].ln();
-        ln_nodes.push(last + (idx as f64) / (n_right as f64) * (ln_hi - last));
+    let last = fwd1[n1 - 1];
+    nodes.push(last);
+    for i in 1..=n_right {
+        nodes.push(log_step(last, right_pad * (i as f64 / n_right as f64)));
     }
-    ln_nodes.sort_by(f64::total_cmp);
-    let nodes: Vec<f64> = ln_nodes.into_iter().map(f64::exp).collect();
     if nodes.iter().any(|&v| !v.is_finite() || v <= 0.0) {
         return Err(JointSpxVixMotError::NonFinite);
+    }
+    if nodes.windows(2).any(|p| p[0] >= p[1]) {
+        return Err(JointSpxVixMotError::Numerical("SPX log knots coincide"));
     }
     Ok(nodes)
 }
@@ -757,7 +853,7 @@ pub fn build_two_regime_spx_vix_marginals(
         || !spec.spx_t2_z_max.is_finite()
         || spec.spx_t2_z_max <= 1.5
         || spec.n_spx_t1 < 3
-        || spec.n_spx_t2 < spec.n_spx_t1 + 2
+        || spec.n_spx_t2.saturating_sub(spec.n_spx_t1) < 2
         || spec.vix_levels.len() < 2
     {
         return Err(JointSpxVixMotError::InvalidInput(
@@ -791,28 +887,22 @@ pub fn build_two_regime_spx_vix_marginals(
     let v_max = *spec.vix_levels.last().unwrap();
     let tail_pad =
         (spec.spx_t2_z_max * v_max * spec.tau.sqrt()).max(0.65 * v_max * v_max * spec.tau + 0.5);
-    let s2_support = build_enclosing_spx_t2_log_grid(
-        &fwd1,
-        fwd1[0].ln() - tail_pad,
-        fwd1[n1 - 1].ln() + tail_pad,
-        n2,
-    )?;
+    let s2_support = build_enclosing_spx_t2_log_grid(&fwd1, tail_pad, tail_pad, n2)?;
 
     // 3. Build regime probabilities P(V = v_j | S_1 = s_1^{(i)}) with leverage correlation,
     //    and solve exact conditional martingale + CBOE dispersion transitions w_{ijk}^0.
-    let v_mid = 0.5 * (spec.vix_levels[0] + v_max);
-    let v_span = (v_max - spec.vix_levels[0]).max(1e-6);
+    let v_span = v_max - spec.vix_levels[0];
     let mut coupling = vec![0.0; n1 * nv * n2];
     let mut q_vix = vec![0.0; nv];
     let mut r_t2 = vec![0.0; n2];
 
     for i in 0..n1 {
         let fi = fwd1[i];
-        let z_spot = (s1_support[i] / spec.forward_t1).ln() / s1_std.max(1e-6);
+        let z_spot = log_ratio(s1_support[i], spec.forward_t1) / s1_std.max(1e-6);
         let mut cond_v = vec![0.0; nv];
         let mut max_lv = f64::NEG_INFINITY;
         for j in 0..nv {
-            let z_v = (spec.vix_levels[j] - v_mid) / v_span;
+            let z_v = (spec.vix_levels[j] - spec.vix_levels[0]) / v_span - 0.5;
             let lv = spec.spot_vol_leverage * z_spot * z_v;
             cond_v[j] = lv;
             if lv > max_lv {
@@ -831,8 +921,12 @@ pub fn build_two_regime_spx_vix_marginals(
         let scale_s = s2_support
             .iter()
             .map(|&s2| (s2 - fi).abs())
-            .fold(0.0_f64, f64::max)
-            .max(1e-12);
+            .fold(0.0_f64, f64::max);
+        if !scale_s.is_finite() || scale_s == 0. {
+            return Err(JointSpxVixMotError::Numerical(
+                "degenerate SPX transition grid",
+            ));
+        }
         let a0: Vec<f64> = s2_support.iter().map(|&s2| (s2 - fi) / scale_s).collect();
 
         for j in 0..nv {
@@ -842,8 +936,12 @@ pub fn build_two_regime_spx_vix_marginals(
             let scale_v = s2_support
                 .iter()
                 .map(|&s2| (bregman_log_contract(s2, fi, spec.tau) - v2).abs())
-                .fold(0.0_f64, f64::max)
-                .max(1e-12);
+                .fold(0.0_f64, f64::max);
+            if !scale_v.is_finite() || scale_v == 0. || !var_tau.is_finite() || var_tau == 0. {
+                return Err(JointSpxVixMotError::Numerical(
+                    "unrepresentable transition variance",
+                ));
+            }
             let a1: Vec<f64> = s2_support
                 .iter()
                 .map(|&s2| (bregman_log_contract(s2, fi, spec.tau) - v2) / scale_v)
@@ -851,9 +949,9 @@ pub fn build_two_regime_spx_vix_marginals(
             let mut eta: Vec<f64> = s2_support
                 .iter()
                 .map(|&s2| {
-                    let lr = (s2 / fi).ln();
+                    let lr = log_ratio(s2, fi);
                     let z = lr + 0.5 * var_tau;
-                    -0.5 * z * z / var_tau - s2.ln()
+                    -0.5 * z * z / var_tau - lr
                 })
                 .collect();
             let max_eta = eta.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -897,6 +995,7 @@ pub fn build_two_regime_spx_vix_marginals(
 /// Discretizes parametric SPX($T_1$) and SPX($T_2$) smiles (`FlatVol` or `Essvi`) together with a
 /// lognormal VIX($T_1$) vol-of-vol smile into a mean-exact, log-contract-exact discrete
 /// [`JointSpxVixMarginals`] triple ready for Schrödinger bridge calibration or MOT bounds.
+/// The two SPX expiries must differ by the VIX horizon `tau` in years, up to rounding.
 #[allow(clippy::too_many_arguments)]
 pub fn discretize_parametric_spx_vix_marginals(
     forward_t1: f64,
@@ -931,9 +1030,11 @@ pub fn discretize_parametric_spx_vix_marginals(
     checked_grid_triples(n_spx_t1, n_vix_t1, n_spx_t2)?;
     let (t1_expiry, _) = validate_spx_smile(spx_t1_smile)?;
     let (t2_expiry, s2_std) = validate_spx_smile(spx_t2_smile)?;
-    if t2_expiry <= t1_expiry {
+    if t2_expiry <= t1_expiry
+        || ((t2_expiry - t1_expiry) - tau).abs() > 4. * f64::EPSILON * t2_expiry
+    {
         return Err(JointSpxVixMotError::InvalidInput(
-            "SPX(T2) smile expiry must exceed SPX(T1) smile expiry",
+            "SPX smile expiries must span the positive VIX horizon tau",
         ));
     }
 
@@ -943,44 +1044,30 @@ pub fn discretize_parametric_spx_vix_marginals(
 
     // Interior SPX(T2) knots K_1..K_{n2-2} include all fwd1 atoms when n_spx_t2 >= n_spx_t1 + 2.
     let n_int = n_spx_t2 - 2;
-    let ln_f2 = forward_t2.ln();
-    let span_lo = ln_f2 - 0.5 * s2_std * s2_std - z_max * s2_std;
-    let span_hi = ln_f2 - 0.5 * s2_std * s2_std + z_max * s2_std;
+    let span_lo = -0.5 * s2_std * s2_std - z_max * s2_std;
+    let span_hi = -0.5 * s2_std * s2_std + z_max * s2_std;
+    let lo = log_ratio(fwd1[0], forward_t2);
+    let hi = log_ratio(fwd1[n_spx_t1 - 1], forward_t2);
     let interior_knots: Vec<f64> = if n_spx_t2 >= n_spx_t1 + 2 {
         build_enclosing_spx_t2_log_grid(
             &fwd1,
-            span_lo.min(fwd1[0].ln() - 0.5 * s2_std),
-            span_hi.max(fwd1[n_spx_t1 - 1].ln() + 0.5 * s2_std),
+            (lo - span_lo).max(0.5 * s2_std),
+            (span_hi - hi).max(0.5 * s2_std),
             n_int,
         )?
     } else if n_int == 1 {
         vec![forward_t2]
     } else {
-        let (ln_lo, ln_hi) = (
-            span_lo.min(fwd1[0].ln()),
-            span_hi.max(fwd1[n_spx_t1 - 1].ln()),
-        );
+        let (ln_lo, ln_hi) = (span_lo.min(lo), span_hi.max(hi));
         let step = (ln_hi - ln_lo) / ((n_int - 1) as f64);
         (0..n_int)
-            .map(|m| (ln_lo + (m as f64) * step).exp())
+            .map(|m| log_step(forward_t2, ln_lo + (m as f64) * step))
             .collect()
     };
     let spx_t2 = discretize_spx_smile_chord(forward_t2, spx_t2_smile, &interior_knots)?;
 
     // Compute exact discrete implied forward log-contract variance from discretized SPX slices.
-    let e_ln_f1: f64 = spx_t1
-        .support
-        .iter()
-        .zip(&spx_t1.probabilities)
-        .map(|(&s1, &p)| p * (s1 * carry_factor).ln())
-        .sum();
-    let e_ln_s2: f64 = spx_t2
-        .support
-        .iter()
-        .zip(&spx_t2.probabilities)
-        .map(|(&s2, &r)| r * s2.ln())
-        .sum();
-    let target_v2 = (2.0 / tau) * (e_ln_f1 - e_ln_s2);
+    let target_v2 = super::forward_log_variance(&spx_t1, &spx_t2, carry_factor, tau);
     if !target_v2.is_finite() || target_v2 <= 0.0 {
         return Err(JointSpxVixMotError::ConvexOrderViolation);
     }

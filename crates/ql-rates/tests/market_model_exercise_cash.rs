@@ -239,3 +239,128 @@ fn known_fixings_under_ad_and_cash_exercise_boundaries() {
         E::Index
     );
 }
+
+#[test]
+fn cancelling_coupons_keep_their_sign_risk_and_payment_clock() {
+    type A = Dual2<1>;
+    let t = [0., 0.5, 1., 1.5];
+    let tau = [0.5; 3];
+    let path = MarketModelPath::new(&t, &tau, &[A::zero(); 3], A::one()).unwrap();
+    let coupons = [
+        A::from_value(-0.01),
+        A::variable(-0.02, 0),
+        A::from_value(0.03),
+    ]
+    .map(|fixed_rate| ql_rates::ExerciseSwapCoupon {
+        notional: A::one(),
+        fixed_rate,
+        fixed_accrual: 0.5,
+        floating_accrual: 0.5,
+    });
+    let rights = [R {
+        notice: 0,
+        effective: 0,
+        fee: A::zero(),
+    }];
+    // The exact binary64 quotes satisfy (.01 + .02 - .03)/2 = 2^-60.
+    let expected = 2f64.powi(-60);
+    for kind in [K::EnterCash, K::EnterPhysical, K::Cancel] {
+        let swap = S::from_coupons(kind, true, 0, coupons.to_vec(), &rights).unwrap();
+        let signed = if kind == K::Cancel {
+            swap.base_pv(&path)
+        } else {
+            swap.reward(&path, 0)
+        }
+        .unwrap();
+        assert_eq!(
+            (signed.val, signed.d1, signed.d2),
+            (expected, [-0.5], [[0.]])
+        );
+        if kind == K::Cancel {
+            assert_eq!(swap.exercise_pv(&path, 0).unwrap().val, -expected);
+        }
+        for invalid in [
+            [0., 0.5, 0.5, 1.],
+            [0., 2., 1., 1.5],
+            [-1., 0., 1., 2.],
+            [0., 0.5, 1., f64::NAN],
+        ] {
+            assert_eq!(swap.validate_dates(&invalid), Err(E::Domain));
+        }
+    }
+}
+
+#[test]
+fn a_small_fee_survives_later_offsetting_delivery_cash() {
+    let t = [0., 0.5, 1.];
+    let tau = [0.5; 2];
+    let mut path = MarketModelPath::new(&t, &tau, &[0.; 2], 1.).unwrap();
+    let fee = 2f64.powi(-61);
+    let coupons = [-0.25, 0.25].map(|fixed_rate| ql_rates::ExerciseSwapCoupon {
+        notional: 1.,
+        fixed_rate,
+        fixed_accrual: 0.5,
+        floating_accrual: 0.5,
+    });
+    let swap = S::from_coupons(
+        K::EnterPhysical,
+        true,
+        0,
+        coupons.to_vec(),
+        &[R {
+            notice: 0,
+            effective: 0,
+            fee,
+        }],
+    )
+    .unwrap();
+    assert_eq!(swap.exercise_pv(&path, 0).unwrap(), -fee);
+    let mut state = swap.cash_state();
+    state.step(&path, 0, true).unwrap();
+    let step = ForwardStep::new(&tau, ForwardDynamics::Normal, 1, &[0.; 2], 1, 2).unwrap();
+    path.advance(t[1], &step, &[0.], ForwardScheme::Euler)
+        .unwrap();
+    state.step(&path, 1, false).unwrap();
+    assert_eq!(state.pv(), -fee);
+}
+
+#[test]
+fn discounting_can_keep_large_swap_and_optionlet_cash_representable() {
+    use ql_rates::{ForwardCoupon, ForwardCouponKind, TenorPayment};
+    type A = Dual2<1>;
+    let path = MarketModelPath::new(&[0., 1.], &[1.], &[A::variable(2., 0)], A::one()).unwrap();
+    let n = 1e308;
+    for pay in [true, false] {
+        let q = T {
+            notional: A::from_value(n),
+            ..terms(K::Cancel, pay, A::zero())
+        };
+        let swap = S::new(q, &[1.], &[1.], &[]).unwrap();
+        let sign = if pay { 1. } else { -1. };
+        let coupon = ForwardCoupon {
+            fixing: 0,
+            payment: TenorPayment::Bond(1),
+            kind: ForwardCouponKind::Caplet,
+            face: A::from_value(n * sign),
+            accrual: 1.,
+            strike: A::zero(),
+        };
+        // N F / (1 + F) has finite cash, slope and curvature at F=2.
+        for value in [
+            swap.base_pv(&path).unwrap(),
+            coupon.fixing_pv(&path).unwrap(),
+        ] {
+            near(value.val / n, sign * 2. / 3., 1e-15);
+            near(value.d1[0] / n, sign / 9., 1e-15);
+            near(value.d2[0][0] / n, -sign * 2. / 27., 1e-15);
+        }
+        let floor = ForwardCoupon {
+            kind: ForwardCouponKind::Floorlet,
+            strike: A::from_value(4.),
+            ..coupon
+        };
+        let value = floor.fixing_pv(&path).unwrap();
+        near(value.val / n, sign * 2. / 3., 1e-15);
+        near(value.d1[0] / n, -sign * 5. / 9., 1e-15);
+    }
+}

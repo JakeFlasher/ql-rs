@@ -9,24 +9,26 @@ use super::{
     smooth_sqrt_pos, sqrt_v_pair_covariance,
 };
 use crate::contour_and_certified_cos::{
-    CertifiedCosConfig, CertifiedCosDiagnostics, ComplexUnitLogCharFunc,
-    try_certified_cos_price_strip,
+    CertifiedCosConfig, CertifiedCosDiagnostics, ComplexUnitLogCharFunc, OptimalContourConfig,
+    try_certified_cos_by_side, try_price_optimal_contour_strip,
 };
-use crate::cross_asset_model::implied_ts_and_lgm_eq::{
-    CamImpliedYieldCurve, CrossAssetLgmEqPayoffMode,
-};
+use crate::cross_asset_model::implied_ts_and_lgm_eq::CrossAssetLgmEqPayoffMode;
 use crate::cross_asset_model::lgm1f::{IrLgm1fParametrization, merge_sorted_knots};
 use crate::cross_asset_model::{
-    CrossAssetCurveProvider, CrossAssetError, integrate_piecewise_1d, validate_correlation_matrix,
+    CamForward, CrossAssetCurveProvider, CrossAssetError, HwMoments, HwProjection, IntegrationNode,
+    conditional_fx_forward, fx_residual, integrate_piecewise_1d, validate_correlation_matrix,
 };
 use crate::ptd_heston_and_asian::{PtdHestonPiece, ptd_riccati_forcing_step};
 use crate::{Complex, HestonParams, ModelsError};
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
 use ql_curves::YieldTermStructure;
-use ql_math::quadrature::gauss_legendre;
-use ql_vol::{black76_undiscounted, implied_black_vol};
+use ql_math::quadrature::{GaussLegendreRule, gauss_legendre};
+use ql_vol::implied_black_with_difference;
+use std::sync::LazyLock;
 
 pub(super) const DEFAULT_SLABS: usize = 16;
+static LEWIS_RULE: LazyLock<GaussLegendreRule> = LazyLock::new(|| gauss_legendre(144));
+static SLOW_RULE: LazyLock<GaussLegendreRule> = LazyLock::new(|| gauss_legendre(256));
 
 /// 4-point Gauss–Legendre nodes and half-weights on $[-1, 1]$ shared across slab assembly
 /// in both analytic pricing and smile calibration.
@@ -76,17 +78,106 @@ pub(super) fn shift_cir_mean_and_sqrt_v<T: Real>(
     }
 }
 
-/// Pre-averaged single-SV Grzelak–Oosterlee slab densities for [`assemble_single_sv_slabs`].
+// Allocate the nonnegative total between the two tangent contributions.
+// Shrink a near-zero leg smoothly and give the remainder to the other.
+fn split_variance<T: Real>(total: T, sv: T, gauss: T) -> (T, T) {
+    if total.val() <= 0. {
+        return (T::zero(), T::zero());
+    }
+    let width = 0.05 * total.val();
+    let shrink = |x: T| x * smooth_quintic(x, 0., width);
+    if sv.val() < gauss.val() {
+        let small = shrink(sv).min_val(total);
+        (small, total - small)
+    } else {
+        let small = shrink(gauss).min_val(total);
+        (total - small, small)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) struct SingleSvSlabAvg<T: Real> {
-    pub dt: f64,
-    pub u_rel: f64,
-    pub eta_sq: T,
-    pub eta: T,
-    pub vg: T,
-    pub bgx: T,
-    pub bgv: T,
-    pub muv: T,
-    pub qs: T,
+    dt: f64,
+    u_rel: f64,
+    eta: T,
+    residual: T,
+    bgx: T,
+    bgx_low: f64,
+    bgv: T,
+    muv: T,
+    qs: T,
+}
+
+impl<T: Real> SingleSvSlabAvg<T> {
+    // All the volatility scale knots delimit slabs. Keep the exact level
+    // and integrate the spot projection around a local reference.
+    pub(super) fn new(
+        dt: f64,
+        u_rel: f64,
+        hw: Option<HwMoments<T>>,
+        pts: [(T, T, T, T, T, T); 4],
+    ) -> Self {
+        let (eta, _, base, _, _, _) = pts[0];
+        let (mut residual, mut bgx, mut bgv, mut muv, mut qs) =
+            (T::zero(), T::zero(), T::zero(), T::zero(), T::zero());
+        let mut bgx_low = 0.;
+        if let Some(h) = hw {
+            (bgx, bgv, muv, residual, bgx_low) = (h.spot, h.var, h.drift, h.residual, h.spot_low);
+        } else {
+            for ((_, r, x, v, m, q), w) in pts.into_iter().zip(GL4_W_HALF) {
+                let delta = x - base;
+                residual += (r + delta * delta) * w;
+                bgx += delta * w;
+                bgv += v * w;
+                muv += m * w;
+                qs += q * w;
+            }
+            residual -= bgx * bgx;
+            bgx += base;
+        }
+        Self {
+            dt,
+            u_rel,
+            eta,
+            residual,
+            bgx,
+            bgx_low,
+            bgv,
+            muv,
+            qs,
+        }
+    }
+
+    pub(super) fn map<U: Real>(&self, f: impl Fn(T) -> U) -> SingleSvSlabAvg<U> {
+        SingleSvSlabAvg {
+            dt: self.dt,
+            u_rel: self.u_rel,
+            eta: f(self.eta),
+            residual: f(self.residual),
+            bgx: f(self.bgx),
+            bgx_low: self.bgx_low,
+            bgv: f(self.bgv),
+            muv: f(self.muv),
+            qs: f(self.qs),
+        }
+    }
+}
+
+// Zero vol-of-vol. Integrate the initial level and the reverting target
+// separately so a slowly rising variance survives a short slab.
+fn add_deterministic_variance<T: Real>(
+    mut total: T,
+    mut v: T,
+    kappa: T,
+    theta: T,
+    slabs: &[HybridRiccatiSlab<T>],
+) -> T {
+    for slab in slabs {
+        let avg = ql_math::ou_moments::mean_reverting_average(v, theta, kappa * slab.dt);
+        total += slab.eta_eff_sq * (avg * slab.dt);
+        v = cir_mean_variance(v, kappa, theta, slab.dt);
+    }
+    total
 }
 
 /// Shared single-SV Grzelak–Oosterlee hybrid Riccati slab assembly used by both
@@ -118,22 +209,18 @@ pub(super) fn assemble_single_sv_slabs<T: Real>(
         let (v_bar, lam) =
             shift_cir_mean_and_sqrt_v(v_bar_0, lam_0, kappa, sigma_v, avg.muv, avg.u_rel);
 
-        let s_sv = avg.eta_sq * v_bar;
-        let v_hyb = avg.vg + avg.eta * avg.bgx * lam * 2.0;
-        let v_tot = (s_sv + v_hyb).max_val(T::zero());
-
-        // First-order Tangent Grzelak-Oosterlee split with disjoint C^2 quintic positivity blends.
-        let (eta_eff_sq, v_gauss) = if v_bar.val() <= 1e-16 || v_tot.val() <= 1e-16 {
-            (avg.eta_sq, v_hyb.max_val(T::zero()))
+        let eta_sq = avg.eta * avg.eta;
+        let s_sv = eta_sq * v_bar;
+        let cross = avg.eta * avg.bgx * lam;
+        let root = smooth_sqrt_pos(v_bar);
+        let projected = avg.eta * root + avg.bgx + avg.bgx_low;
+        let v_tot = projected * projected + avg.residual + avg.eta * avg.bgx * (lam - root) * 2.;
+        let vg = avg.bgx * avg.bgx + avg.residual;
+        let (eta_eff_sq, v_gauss) = if v_bar.val() <= 0. {
+            (eta_sq, vg)
         } else {
-            let s_tan = avg.eta_sq * v_bar + avg.eta * avg.bgx * lam;
-            let v_tan = avg.vg + avg.eta * avg.bgx * lam;
-            let eps_s = 0.05 * v_tot.val();
-            let w_v = smooth_quintic(-v_tan, -eps_s, 0.0);
-            let w_e = smooth_quintic(-s_tan, -eps_s, 0.0);
-            let s_eff = s_tan * (T::one() - w_v - w_e) + v_tot * w_v;
-            let v_g = v_tan * (T::one() - w_v - w_e) + v_tot * w_e;
-            ((s_eff / v_bar).max_val(T::zero()), v_g.max_val(T::zero()))
+            let (s, g) = split_variance(v_tot, s_sv + cross, vg + cross);
+            (s / v_bar, g)
         };
 
         let eta_eff = smooth_sqrt_pos(eta_eff_sq);
@@ -176,14 +263,7 @@ pub(super) fn assemble_single_sv_slabs<T: Real>(
 
     // Exact passive-Gaussian total variance matched to the exact slab Riccati limit as sigma_v -> 0+.
     let passive_gaussian_var = if compute_passive_var && passive_zero(sigma_v) {
-        let mut tot = total_gauss_var;
-        let mut v_cur = v_start;
-        for slab in &slabs {
-            let k_dt = kappa * slab.dt;
-            let v_int = theta * slab.dt + (v_cur - theta) * (decay_ratio_exact(k_dt) * slab.dt);
-            tot += slab.eta_eff_sq * v_int;
-            v_cur = cir_mean_variance(v_cur, kappa, theta, slab.dt);
-        }
+        let tot = add_deterministic_variance(total_gauss_var, v_start, kappa, theta, &slabs);
         Some(tot.max_val(T::zero()))
     } else {
         None
@@ -225,7 +305,7 @@ pub(super) fn assemble_single_sv_slabs<T: Real>(
     };
 
     let quanto_log_total = if has_quanto_drift {
-        let ln_neg_i = cf.ln_cf_raw(Complex::new(T::zero(), -T::one()), T::from_f64(tau));
+        let ln_neg_i = cf.ln_cf_raw(Complex::new(T::zero(), -T::one()), T::from_f64(tau), |x| x);
         cf.quanto_log_shift = ln_neg_i.re;
         ln_neg_i.re - quanto_const_integral
     } else {
@@ -408,24 +488,41 @@ pub(super) struct HybridSvFactor<T: Real> {
 }
 
 impl<T: Real> HybridSvFactor<T> {
-    fn ln_cf(&self, z: Complex<T>, expiry: T, time_scale: Option<T>) -> Complex<T> {
-        if let Some(ref h) = self.pure_single_heston {
-            return h.ln_char_func_unit_forward(z, expiry);
+    fn ln_cf<U: Real>(
+        &self,
+        z: Complex<U>,
+        expiry: U,
+        time_scale: Option<U>,
+        lift: impl Fn(T) -> U,
+    ) -> Complex<U> {
+        if let Some(h) = self.pure_single_heston {
+            return HestonParams {
+                v0: lift(h.v0),
+                theta: lift(h.theta),
+                kappa: lift(h.kappa),
+                sigma_v: lift(h.sigma_v),
+                rho: lift(h.rho),
+            }
+            .ln_char_func_unit_forward(z, expiry);
         }
         let i = Complex::i();
         let psi_base = z * z + i * z;
         let iz = i * z;
-        let sig_abs = self.sigma_v.val().abs();
+        let sigma_v = lift(self.sigma_v);
+        let sig_abs = sigma_v.val().abs();
         let z_norm = z.re.val().hypot(z.im.val());
 
-        let mut d: Complex<T> = Complex::zero();
-        let mut c: Complex<T> = Complex::zero();
+        let mut d: Complex<U> = Complex::zero();
+        let mut c: Complex<U> = Complex::zero();
         for slab in self.slabs.iter().rev() {
             let tau_t = match time_scale {
                 Some(s) => s * slab.dt,
-                None => T::from_f64(slab.dt),
+                None => U::from_f64(slab.dt),
             };
-            let psi_eff = psi_base * slab.eta_eff_sq + iz * slab.quanto_lin;
+            let kappa_eff = lift(slab.kappa_eff);
+            let kappa_theta = lift(slab.kappa_theta);
+            let rho_eta_eff = lift(slab.rho_eta_eff);
+            let psi_eff = psi_base * lift(slab.eta_eff_sq) + iz * lift(slab.quanto_lin);
             let d_norm = d.re.val().hypot(d.im.val());
             let (d_new, c_inc) = if sig_abs == 0.0
                 || (sig_abs < 1e-11 && sig_abs * (z_norm + d_norm.sqrt()) <= 1e-2)
@@ -434,32 +531,31 @@ impl<T: Real> HybridSvFactor<T> {
                     && sig_abs * (z_norm + d_norm.sqrt()) <= 1e-2)
             {
                 general_small_sigma_riccati_step(
-                    slab.kappa_eff,
-                    slab.kappa_theta,
-                    self.sigma_v,
-                    iz * slab.rho_eta_eff,
+                    kappa_eff,
+                    kappa_theta,
+                    sigma_v,
+                    iz * rho_eta_eff,
                     psi_eff,
                     tau_t,
                     d,
                 )
             } else {
                 // ptd_riccati_forcing_step uses piece.kappa * piece.theta as the constant drift
-                // multiplying int D; pass kappa = 1.0, theta = slab.kappa_theta to avoid any
-                // division by slab.kappa_eff (preserving smoothness at kappa_eff == 0).
-                let xi =
-                    Complex::from_real(slab.kappa_eff) - iz * (slab.rho_eta_eff * self.sigma_v);
+                // multiplying int D; pass kappa = 1.0, theta = kappa_theta to avoid any
+                // division by kappa_eff (preserving smoothness at kappa_eff == 0).
+                let xi = Complex::from_real(kappa_eff) - iz * (rho_eta_eff * sigma_v);
                 let piece = PtdHestonPiece {
-                    kappa: T::one(),
-                    theta: slab.kappa_theta,
-                    sigma_v: self.sigma_v,
-                    rho: T::zero(),
+                    kappa: U::one(),
+                    theta: kappa_theta,
+                    sigma_v,
+                    rho: U::zero(),
                 };
                 ptd_riccati_forcing_step(&piece, tau_t, psi_eff, xi, d)
             };
             d = d_new;
             c = c + c_inc;
         }
-        d * self.v_start + c
+        d * lift(self.v_start) + c
     }
 }
 
@@ -490,30 +586,50 @@ impl<T: Real> CamHybridHestonCharFunc<T> {
     }
 
     #[inline]
-    fn expiry_scale(&self, expiry: T) -> Option<T> {
-        if self.tau > 0.0
-            && ((expiry.val() - self.tau).abs() > 1e-14 || expiry.has_nonzero_derivative_lanes())
-        {
-            Some(expiry / T::from_f64(self.tau))
-        } else {
-            None
-        }
+    fn expiry_scale<U: Real>(&self, expiry: U) -> Option<U> {
+        (self.tau > 0. && (expiry.val() != self.tau || expiry.has_nonzero_derivative_lanes()))
+            .then(|| expiry / self.tau)
     }
 
-    /// Raw unnormalized log-CF $\ln \widetilde{\Phi}(z)$ prior to quanto forward centering.
-    pub(super) fn ln_cf_raw(&self, z: Complex<T>, expiry: T) -> Complex<T> {
+    // Grid selection and active pricing share the Riccati solver. The
+    // scalar projection discards derivative lanes before frequency probes.
+    fn ln_cf_raw<U: Real>(
+        &self,
+        z: Complex<U>,
+        expiry: U,
+        lift: impl Copy + Fn(T) -> U,
+    ) -> Complex<U> {
         let scale = self.expiry_scale(expiry);
-        let i = Complex::i();
-        let psi = z * z + i * z;
-        let gvar = match scale {
-            Some(s) => self.gauss_var_addon * s,
-            None => self.gauss_var_addon,
-        };
+        let psi = z * z + Complex::i() * z;
+        let g = lift(self.gauss_var_addon);
+        let gvar = scale.map_or(g, |s| g * s);
         let mut acc = -psi * (gvar * 0.5);
         for f in &self.factors {
-            acc = acc + f.ln_cf(z, expiry, scale);
+            acc = acc + f.ln_cf(z, expiry, scale, lift);
         }
         acc
+    }
+
+    fn centered_ln_cf<U: Real>(
+        &self,
+        z: Complex<U>,
+        expiry: U,
+        lift: impl Copy + Fn(T) -> U,
+    ) -> Complex<U> {
+        if expiry.val() <= 0. {
+            return Complex::zero();
+        }
+        let raw = self.ln_cf_raw(z, expiry, lift);
+        if passive_zero(self.quanto_log_shift) {
+            return raw;
+        }
+        let shift = if self.expiry_scale(expiry).is_some() {
+            self.ln_cf_raw(Complex::new(U::zero(), -U::one()), expiry, lift)
+                .re
+        } else {
+            lift(self.quanto_log_shift)
+        };
+        raw - Complex::i() * z * shift
     }
 
     /// Evaluates the exact primal log-CF at complex frequency `z` for `expiry = self.tau`.
@@ -538,45 +654,57 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for CamHybridHestonCharFunc<T> {
 
     fn gaussian_total_variance(&self, expiry: T) -> Option<T> {
         self.passive_gaussian_var
-            .map(|v| match self.expiry_scale(expiry) {
-                Some(s) => v * s,
-                None => v,
+            .or_else(|| {
+                self.factors
+                    .iter()
+                    .all(|h| crate::cos::zero_variance(&h.cumulant_heston))
+                    .then_some(self.gauss_var_addon)
+            })
+            .map(|v| {
+                // A stretched slab changes the mean-reversion clock as well
+                // as the Gaussian variance. The real log-CF at z=1 is -V/2.
+                if self.expiry_scale(expiry).is_some() {
+                    self.ln_cf_raw(Complex::one(), expiry, |x| x).re * (-2.)
+                } else {
+                    v
+                }
             })
     }
 
     fn ln_char_func_unit_forward(&self, z: Complex<T>, expiry: T) -> Complex<T> {
-        if expiry.val() <= 0.0 {
-            return Complex::zero();
-        }
-        let raw = self.ln_cf_raw(z, expiry);
-        if passive_zero(self.quanto_log_shift) {
-            raw
-        } else if self.expiry_scale(expiry).is_some() {
-            let q_shift = self
-                .ln_cf_raw(Complex::new(T::zero(), -T::one()), expiry)
-                .re;
-            raw - Complex::i() * z * q_shift
-        } else {
-            raw - Complex::i() * z * self.quanto_log_shift
-        }
+        self.centered_ln_cf(z, expiry, |x| x)
+    }
+
+    fn primal_ln_char_func_unit_forward(&self, z: Complex<f64>, expiry: f64) -> Complex<f64> {
+        self.centered_ln_cf(z, expiry, Real::val)
     }
 
     fn log_return_cumulants_8(&self, expiry: T) -> [T; 8] {
         let mut c = [T::zero(); 8];
+        if let Some(var) = self.gaussian_total_variance(expiry) {
+            c[0] = var * (-0.5);
+            c[1] = var;
+            return c;
+        }
         for f in &self.factors {
             let fc = f.cumulant_heston.log_return_cumulants_8(expiry);
             for k in 0..8 {
                 c[k] += fc[k];
             }
         }
-        c[0] -= self.gauss_var_addon * 0.5;
-        c[1] += self.gauss_var_addon;
+        let g = self
+            .expiry_scale(expiry)
+            .map_or(self.gauss_var_addon, |s| self.gauss_var_addon * s);
+        c[0] -= g * 0.5;
+        c[1] += g;
         c
     }
 
     fn control_variate_variance(&self, expiry: T) -> T {
         let tau = expiry.max_val(T::from_f64(1e-12));
-        let mut tot = self.gauss_var_addon;
+        let mut tot = self
+            .expiry_scale(tau)
+            .map_or(self.gauss_var_addon, |s| self.gauss_var_addon * s);
         for f in &self.factors {
             tot += f.cumulant_heston.average_variance(tau) * tau;
         }
@@ -584,49 +712,313 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for CamHybridHestonCharFunc<T> {
     }
 }
 
-/// Prices a strip of European options using [`try_certified_cos_price_strip`] with smooth
+impl<T: Real> CamHybridHestonCharFunc<T> {
+    // At positive maturity this is also the exact Black smile. Inverting
+    // rounded wing prices can lose every bit of an otherwise known vol.
+    fn passive_vol(&self) -> CamResult<Option<T>> {
+        self.gaussian_total_variance(T::from_f64(self.tau))
+            .map(|var| {
+                cnneg(var, "passive Gaussian variance")?;
+                if var.val() > 0. {
+                    cfin((var / self.tau()).sqrt(), "passive Gaussian volatility")
+                } else {
+                    Ok(T::zero())
+                }
+            })
+            .transpose()
+    }
+}
+
+// Crossing a pole and evaluating the complex log on another branch can
+// produce a finite, spurious moment. Propagate the real Riccati denominator
+// through the same backward slabs as ln_cf, stopping at its first zero.
+impl<T: Real> HybridSvFactor<T> {
+    fn admits_moment(&self, p: f64, tau: f64) -> bool {
+        let mut d = 0.;
+        let sigma = self.sigma_v.val();
+        let mut step = |dt: f64, kappa: f64, rho_eta: f64, eta2: f64, quanto: f64| {
+            let psi = p * (quanto - (p - 1.) * eta2);
+            let xi = kappa - p * rho_eta * sigma;
+            // Isolate the vanishing quadratic at perfect correlation.
+            let discr = kappa * kappa
+                + p * sigma
+                    * (sigma * (eta2 + quanto - p * (eta2 - rho_eta * rho_eta))
+                        - 2. * kappa * rho_eta);
+            let root = discr.abs().sqrt();
+            let x = root * (dt * 0.5);
+            // Common exp(-x) or 1/cosh(x) factors cancel.
+            let (ch, sh) = if root == 0. {
+                (1., dt * 0.5)
+            } else if discr > 0. {
+                (1., x.tanh() / root)
+            } else if x < std::f64::consts::PI {
+                (x.cos(), x.sin() / root)
+            } else {
+                return false;
+            };
+            let den = ch + (xi - sigma * sigma * d) * sh;
+            if den <= 0. {
+                return false;
+            }
+            d = (d * (ch - xi * sh) - psi * sh) / den;
+            d.is_finite()
+        };
+        if let Some(h) = self.pure_single_heston {
+            step(tau, h.kappa.val(), h.rho.val(), 1., 0.)
+        } else {
+            self.slabs.iter().rev().all(|s| {
+                step(
+                    s.dt,
+                    s.kappa_eff.val(),
+                    s.rho_eta_eff.val(),
+                    s.eta_eff_sq.val(),
+                    s.quanto_lin.val(),
+                )
+            })
+        }
+    }
+}
+
+impl<T: Real> CamHybridHestonCharFunc<T> {
+    // Minimise the absolute integrand at u=0 (Andersen–Lake), holding
+    // both the contour and quadrature fixed during differentiation.
+    fn wing_shift(&self, lf: f64, sd: f64) -> Option<(f64, f64)> {
+        let power = |q: f64| if lf <= 0. { 1. + q } else { -q };
+        let score = |q: f64| {
+            let p = power(q);
+            if !self.factors.iter().all(|h| h.admits_moment(p, self.tau)) {
+                return f64::INFINITY;
+            }
+            let m = self
+                .primal_ln_char_func_unit_forward(Complex::new(0., -p), self.tau)
+                .re;
+            m + p * lf - (q * (q + 1.)).ln()
+        };
+        let mut q = 0_f64;
+        let mut best = f64::INFINITY;
+        let mut step = sd.recip();
+        for _ in 0..64 {
+            if step < q / 256. || step < 1e-4 || best + 2. * q.ln_1p() < -1e4 {
+                break;
+            }
+            let up = score(q + step);
+            if up < best {
+                q += step;
+                best = up;
+                step *= 2.;
+                continue;
+            }
+            step *= 0.5;
+            if q > step {
+                let down = score(q - step);
+                if down < best {
+                    q -= step;
+                    best = down;
+                }
+            }
+        }
+        // A narrow moment strip pins the contour against a payoff pole.
+        (q >= 0.1 && q * sd >= 0.04 && best.is_finite())
+            .then(|| (power(q), best + (q * (q + 1.)).ln()))
+    }
+
+    fn contour_premium(
+        &self,
+        fwd: CamForward<T>,
+        df: T,
+        k: T,
+        sd: f64,
+        decay: f64,
+        pivot: f64,
+    ) -> CamResult<T> {
+        let lf = ql_math::scaled_math::forward_log_ratio(fwd.spot, k, fwd.growth);
+        let phase = lf.val() - pivot;
+        let tilt = (std::f64::consts::PI / 12.).tan().copysign(phase);
+        let otm_call = lf.val() <= 0.;
+        // At perfect correlation X=log(S/F) is affine in terminal and
+        // integrated variance. Both terms have the same sign here.
+        if let [factor] = self.factors.as_slice()
+            && let Some(h) = factor.pure_single_heston
+            && h.sigma_v.val() > 0.
+            && h.rho.val().abs() == 1.
+        {
+            let bound = (h.v0.val() + self.tau * h.kappa.val() * h.theta.val()) / h.sigma_v.val();
+            let edge = super::super::apply_log_growth(
+                fwd.spot.val(),
+                fwd.growth.val() - h.rho.val() * bound,
+            );
+            if h.rho.val() == -1. && k.val() >= edge
+                || h.rho.val() == 1. && 2. * h.kappa.val() >= h.sigma_v.val() && k.val() <= edge
+            {
+                return Ok(T::zero());
+            }
+        }
+        let premium = if let Some((p, shift)) = self.wing_shift(lf.val(), sd) {
+            // Markov bounds the entire OTM premium by D K exp(shift).
+            // At this depth even the largest cash scales round to zero.
+            if shift < -1e4 {
+                return Ok(T::zero());
+            }
+            // Evaluate the OTM payoff directly, without cancelling a Black
+            // control variate against a potentially much smaller premium.
+            // The asymptotic phase on the tilted ray contributes damping.
+            // Widen the frequency grid when even this tail decays slowly.
+            let rate = decay + tilt * phase;
+            let (rule, scale, tilt) = if rate < sd {
+                let q = if otm_call { p - 1. } else { -p };
+                let scale = (sd * rate.max(0.001 * sd)).sqrt().recip().max(q);
+                (&*SLOW_RULE, scale, 0.5_f64.copysign(phase))
+            } else {
+                (&*LEWIS_RULE, sd.recip(), tilt)
+            };
+            let slope = Complex::from_f64(scale, tilt * scale);
+            let mut sum = T::zero();
+            for (&x, &w) in rule.nodes().iter().zip(rule.weights()) {
+                let z = slope * T::from_f64((1. + x) / (1. - x)) - Complex::from_f64(0., p);
+                let exponent = self.eval_ln_char_func(z) + Complex::i() * z * lf
+                    - Complex::from_f64(shift, 0.);
+                let kernel = exponent.exp() * slope / (z * (z + Complex::i()));
+                sum += kernel.re * (2. * w / ((1. - x) * (1. - x)));
+            }
+            let weight = ScaledJetCoeff::from_log_product(-std::f64::consts::FRAC_1_PI, shift);
+            T::sum_products(&[(weight, [k, df, sum])])
+        } else {
+            let config = OptimalContourConfig {
+                tan_gamma_override: Some(tilt),
+                ..Default::default()
+            };
+            df * try_price_optimal_contour_strip(
+                self,
+                fwd.level,
+                &[k],
+                T::zero(),
+                T::zero(),
+                T::from_f64(self.tau),
+                otm_call,
+                &config,
+            )
+            .map_err(|_| CrossAssetError::NonFiniteInput("hybrid contour quadrature"))?[0]
+        };
+        cnneg(premium, "hybrid contour premium")?;
+        req(
+            premium.val() <= df.val() * k.val().min(fwd.level.val()),
+            CrossAssetError::NonFiniteInput("hybrid premium exceeds payoff bound"),
+        )?;
+        Ok(premium)
+    }
+}
+
+fn from_otm<T: Real>(premium: T, gap: T, df: T, call: bool) -> T {
+    if call == (gap.val() <= 0.) {
+        premium
+    } else if call {
+        gap.mul_add(df, premium)
+    } else {
+        (-gap).mul_add(df, premium)
+    }
+}
+
+// COS uses a fixed cash error budget. The common Lewis grid is also
+// inaccurate once the strike phase oscillates faster than the CF decays.
+pub(super) fn price_hybrid_strip<T: Real>(
+    cf: &CamHybridHestonCharFunc<T>,
+    forward: impl Into<CamForward<T>>,
+    df: T,
+    strikes: &[T],
+    is_call: impl Fn(usize) -> bool,
+    config: &CertifiedCosConfig,
+) -> CamResult<Vec<T>> {
+    if strikes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fwd = forward.into();
+    let mut pivot = 0.;
+    let mut variance = cf.gauss_var_addon.val();
+    let mut decay = cf.gauss_var_addon.val().sqrt();
+    for h in &cf.factors {
+        let p = h.cumulant_heston;
+        variance += ql_math::ou_moments::mean_reverting_average(
+            p.v0.val(),
+            p.theta.val(),
+            p.kappa.val() * cf.tau,
+        ) * cf.tau;
+        if let Some((v, s, rho)) = p.primal_contour_angle_params(cf.tau) {
+            decay += v / s * (1. - rho * rho).sqrt();
+            pivot += v / s * rho;
+        } else {
+            decay = f64::INFINITY;
+        }
+    }
+    let sd = variance.sqrt();
+    let stochastic =
+        cf.tau > 0. && sd > 0. && cf.gaussian_total_variance(T::from_f64(cf.tau)).is_none();
+    if stochastic {
+        config
+            .validate()
+            .map_err(|_| CrossAssetError::NonFiniteInput("invalid certified COS configuration"))?;
+    }
+    let mut out = vec![T::zero(); strikes.len()];
+    let mut central = Vec::with_capacity(strikes.len());
+    for (i, &k) in strikes.iter().enumerate() {
+        let call = is_call(i);
+        let lf = ql_math::scaled_math::forward_log_ratio(fwd.spot.val(), k.val(), fwd.growth.val());
+        if stochastic && (lf.abs() > 2.5 * sd || sd < 1e-4 || decay < 0.6 * sd) {
+            let p = cf.contour_premium(fwd, df, k, sd, decay, pivot)?;
+            out[i] = cfin(from_otm(p, fwd.gap(k), df, call), "hybrid contour price")?;
+        } else {
+            central.push(i);
+        }
+    }
+    if central.len() == strikes.len() {
+        return Ok(price_strip_from_hybrid_cf(cf, fwd, df, strikes, &is_call, config, false)?.0);
+    }
+    if !central.is_empty() {
+        let ks: Vec<_> = central.iter().map(|&i| strikes[i]).collect();
+        let (prices, _) =
+            price_strip_from_hybrid_cf(cf, fwd, df, &ks, &|i| is_call(central[i]), config, false)?;
+        for (i, price) in central.into_iter().zip(prices) {
+            out[i] = price;
+        }
+    }
+    Ok(out)
+}
+
+/// Prices a strip of European options using [`crate::try_certified_cos_price_strip`] with smooth
 /// passive-Gaussian exact Black76 shortcut and automatic Lewis control-variate fallback if
 /// an extreme parameter point exceeds `cos_config.max_terms`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn price_strip_from_hybrid_cf<T: Real>(
+fn price_strip_from_hybrid_cf<T: Real>(
     cf: &CamHybridHestonCharFunc<T>,
-    eff_fwd: T,
+    forward: impl Into<CamForward<T>>,
     df: T,
     strikes: &[T],
-    is_call: bool,
+    is_call: &dyn Fn(usize) -> bool,
     cos_config: &CertifiedCosConfig,
     strict_certified: bool,
 ) -> CamResult<(Vec<T>, Option<CertifiedCosDiagnostics>)> {
     if strikes.is_empty() {
         return Ok((Vec::new(), None));
     }
+    let fwd = forward.into();
     let tau = cf.tau();
-    if tau <= 0.0 {
-        let out = strikes
+    let tau_t = T::from_f64(tau);
+    let gaussian = if tau <= 0. {
+        Some(T::zero())
+    } else {
+        cf.passive_vol()?
+    };
+    if let Some(vol) = gaussian {
+        let prices = strikes
             .iter()
-            .map(|&k| {
-                let gap = if is_call { eff_fwd - k } else { k - eff_fwd };
-                df * gap.max_val(T::zero())
+            .enumerate()
+            .map(|(i, &k)| {
+                cfin(
+                    fwd.black(k, vol, tau_t, df, is_call(i)),
+                    "passive-Gaussian hybrid option price",
+                )
             })
-            .collect();
-        return Ok((out, None));
-    }
-
-    // Exact passive-Gaussian shortcut: matches AnalyticCcLgmFxOptionEngine and
-    // AnalyticCrossAssetLgmEqEngine to < 1e-14 while preserving active sigma_v = 0 AD lanes.
-    if let Some(tot_var) = cf.passive_gaussian_var {
-        let tau_t = T::from_f64(tau);
-        let vol = if tot_var.val() > 0.0 {
-            (tot_var / tau_t).sqrt()
-        } else {
-            T::zero()
-        };
-        let mut out = Vec::with_capacity(strikes.len());
-        for &k in strikes {
-            let p = df * black76_undiscounted(eff_fwd, k, vol, tau_t, is_call);
-            out.push(cfin(p, "passive-Gaussian hybrid option price")?);
-        }
-        return Ok((out, None));
+            .collect::<CamResult<Vec<_>>>()?;
+        return Ok((prices, None));
     }
 
     // Scale certified tolerances by 1 / df_0 because try_certified_cos_price_strip runs undiscounted.
@@ -637,27 +1029,56 @@ pub(super) fn price_strip_from_hybrid_cf<T: Real>(
         ..*cos_config
     };
 
-    let tau_t = T::from_f64(tau);
-    match try_certified_cos_price_strip(
-        cf,
-        eff_fwd,
-        strikes,
-        T::zero(),
-        T::zero(),
-        tau_t,
-        is_call,
-        &scaled_cfg,
-    ) {
-        Ok((undisc, diag)) => {
-            let mut out = Vec::with_capacity(undisc.len());
-            for p in undisc {
-                out.push(cfin(df * p, "certified COS hybrid option price")?);
+    // A fixed cash tolerance can exceed the whole premium for small
+    // currencies. Work in units of the largest level, then restore both
+    // prices and bounds. Strict mode can still use the original cash budget.
+    let unit = strikes
+        .iter()
+        .fold(fwd.level.val(), |a, k| a.max(k.val()))
+        .min(1.);
+    let run_cos = |forward, ks: &[T]| {
+        try_certified_cos_by_side(
+            cf,
+            forward,
+            ks,
+            T::zero(),
+            T::zero(),
+            tau_t,
+            is_call,
+            &scaled_cfg,
+        )
+    };
+    let result = if unit < 1. {
+        let scaled = TapeScope::rollback_on_err(|| {
+            let norm = |x| ql_math::scaled_math::mul_ratio(T::one(), x, T::from_f64(unit));
+            let ks: Vec<_> = strikes.iter().copied().map(norm).collect();
+            let (mut prices, mut diag) = run_cos(norm(fwd.level), &ks)?;
+            for p in &mut prices {
+                *p = *p * unit;
             }
+            diag.certified_trunc_error *= unit;
+            diag.certified_series_error *= unit;
+            Ok((prices, diag))
+        });
+        if strict_certified && matches!(scaled, Err(ModelsError::CertifiedBoundExceeded { .. })) {
+            run_cos(fwd.level, strikes)
+        } else {
+            scaled
+        }
+    } else {
+        run_cos(fwd.level, strikes)
+    };
+    match result {
+        Ok((undisc, diag)) => {
+            let out = undisc
+                .into_iter()
+                .map(|p| cfin(df * p, "certified COS hybrid option price"))
+                .collect::<CamResult<Vec<_>>>()?;
             Ok((out, Some(diag)))
         }
         Err(ModelsError::CertifiedBoundExceeded { .. }) if !strict_certified => {
             // Smooth Lewis / Andersen–Piterbarg control-variate quadrature fallback.
-            let prices = price_strip_lewis_cv(cf, eff_fwd, df, strikes, is_call)?;
+            let prices = price_strip_lewis_cv(cf, fwd, df, strikes, is_call)?;
             Ok((prices, None))
         }
         Err(_) => Err(CrossAssetError::NonFiniteInput(
@@ -669,16 +1090,16 @@ pub(super) fn price_strip_from_hybrid_cf<T: Real>(
 /// Andersen–Piterbarg / Lewis control-variate Gauss–Legendre strip pricer along `z = u - i/2`.
 fn price_strip_lewis_cv<T: Real>(
     cf: &CamHybridHestonCharFunc<T>,
-    eff_fwd: T,
+    fwd: CamForward<T>,
     df: T,
     strikes: &[T],
-    is_call: bool,
+    is_call: &dyn Fn(usize) -> bool,
 ) -> CamResult<Vec<T>> {
     let tau = cf.tau();
     let tau_t = T::from_f64(tau);
     let mean_var = (cf.control_variate_variance(tau_t) * tau_t).max_val(T::from_f64(1e-12));
     let bs_vol = (mean_var / tau_t).sqrt();
-    let rule = gauss_legendre(144);
+    let rule = &*LEWIS_RULE;
     let scale = 12.0 / mean_var.val().sqrt().max(0.05);
 
     // Precompute frequency evaluations shared across all strikes.
@@ -701,23 +1122,62 @@ fn price_strip_lewis_cv<T: Real>(
     }
 
     let mut out = Vec::with_capacity(strikes.len());
-    for &k in strikes {
-        let bs_call = df * black76_undiscounted(eff_fwd, k, bs_vol, tau_t, true);
-        let log_fk = (eff_fwd / k).ln();
+    for (i, &k) in strikes.iter().enumerate() {
+        let bs = fwd.black(k, bs_vol, tau_t, df, is_call(i));
+        let log_fk = ql_math::scaled_math::forward_log_ratio(fwd.spot, k, fwd.growth);
         let mut integral = T::zero();
         for &(u, coeff) in &nodes_eval {
             let phase = Complex::new(T::zero(), u * log_fk).exp();
             integral += (phase * coeff).re;
         }
-        let call = bs_call + (eff_fwd * k).sqrt() * df * (integral * std::f64::consts::FRAC_1_PI);
-        let price = if is_call {
-            call
-        } else {
-            call - df * (eff_fwd - k)
-        };
+        // Both payoff sides have the same characteristic-function correction.
+        let price =
+            bs + fwd.level.sqrt() * k.sqrt() * df * (integral * std::f64::consts::FRAC_1_PI);
         out.push(cfin(price, "Lewis CV hybrid option price")?);
     }
     Ok(out)
+}
+
+fn implied_strip<T: Real>(
+    cf: &CamHybridHestonCharFunc<T>,
+    fwd: CamForward<T>,
+    df: T,
+    strikes: &[T],
+    config: &CertifiedCosConfig,
+    reason: &'static str,
+) -> CamResult<Vec<T>> {
+    if let Some(vol) = cf.passive_vol()? {
+        return Ok(vec![vol; strikes.len()]);
+    }
+    let call = |i: usize| {
+        ql_math::scaled_math::forward_gap(
+            fwd.spot.val(),
+            strikes[i].val(),
+            fwd.growth.val(),
+            fwd.level.val(),
+        ) <= 0.
+    };
+    let prices = price_hybrid_strip(cf, fwd, df, strikes, call, config)?;
+    prices
+        .into_iter()
+        .enumerate()
+        .map(|(i, pv)| implied_hybrid_vol(fwd, df, strikes[i], cf.tau(), pv, call(i), reason))
+        .collect()
+}
+
+fn implied_hybrid_vol<T: Real>(
+    fwd: CamForward<T>,
+    df: T,
+    k: T,
+    tau: f64,
+    pv: T,
+    call: bool,
+    reason: &'static str,
+) -> CamResult<T> {
+    let vol =
+        implied_black_with_difference(fwd.level, k, fwd.gap(k), T::from_f64(tau), pv / df, call)
+            .map_err(|_| CrossAssetError::CalibrationFailed { step: 0, reason })?;
+    cfin(vol, "hybrid smile implied vol")
 }
 
 /// Builds subdivision panels on `[t0, expiry]` respecting `knots` with target panel count `n_target`.
@@ -730,39 +1190,22 @@ pub(super) fn build_slab_panels(
     if expiry <= t0 {
         return Vec::new();
     }
-    let mut bounds = Vec::with_capacity(knots.len() + 2);
-    bounds.push(t0);
-    for &k in knots {
-        if k > t0 + 1e-13 && k < expiry - 1e-13 && k - *bounds.last().unwrap() > 1e-13 {
-            bounds.push(k);
-        }
-    }
-    bounds.push(expiry);
-
-    let total_dt = expiry - t0;
-    let target_step = total_dt / (n_target.max(1) as f64);
-    let mut panels = Vec::with_capacity(n_target + bounds.len());
-    for pair in bounds.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let span = b - a;
-        if span <= 1e-15 {
-            continue;
-        }
-        let n_sub = ((span / target_step).ceil() as usize).clamp(1, 32);
-        let h = span / (n_sub as f64);
-        for s in 0..n_sub {
-            let sa = a + (s as f64) * h;
-            let sb = if s + 1 == n_sub { b } else { sa + h };
-            panels.push((sa, sb));
-        }
-    }
+    let target_step = (expiry - t0) / n_target.max(1) as f64;
+    let mut panels = Vec::with_capacity(n_target + knots.len() + 1);
+    super::super::for_each_panel(
+        t0,
+        expiry,
+        knots,
+        |span| ((span / target_step).ceil() as usize).clamp(1, 32),
+        |a, b| panels.push((a, b)),
+    );
     panels
 }
 
 /// Builds a single-SV hybrid characteristic function over `[t0, expiry]` from panel callbacks
 /// providing `(eta(u), v_g(u), b_gx(u), b_gv(u), mu_v(u), q_s(u))` where:
 /// - `eta(u)`: SV volatility scale $\eta(u) \ge 0$,
-/// - `v_g(u)`: Gaussian variance density $\langle dM_{\mathrm{G}}, dM_{\mathrm{G}}\rangle/dt \ge 0$,
+/// - `v_g(u)`: residual Gaussian variance density $\langle dM_{\mathrm{G}}, dM_{\mathrm{G}}\rangle/dt \ge 0$,
 /// - `b_gx(u)`: Gaussian–spot covariance density $\langle dM_{\mathrm{G}}, dW_y\rangle/dt$,
 /// - `b_gv(u)`: Gaussian–variance covariance density $\langle dM_{\mathrm{G}}, dW_v\rangle/dt$,
 /// - `mu_v(u)`: variance $\mathbb{Q}^T$ Girsanov drift factor entering $-\sigma_v\mu_v(u)\sqrt{v}$,
@@ -779,7 +1222,8 @@ fn build_single_sv_hybrid_cf<T: Real>(
     knots: &[f64],
     is_pure_constant_heston: bool,
     has_quanto_drift: bool,
-    mut eval_at: impl FnMut(f64) -> (T, T, T, T, T, T),
+    hw: Option<HwProjection<T>>,
+    mut eval_at: impl FnMut(IntegrationNode) -> (T, T, T, T, T, T),
 ) -> CamResult<(CamHybridHestonCharFunc<T>, T)> {
     let tau = expiry - t0;
     if tau <= 0.0 {
@@ -833,39 +1277,9 @@ fn build_single_sv_hybrid_cf<T: Real>(
     let panels = build_slab_panels(t0, expiry, knots, DEFAULT_SLABS);
     let slab_avgs = panels.into_iter().map(|(a, b)| {
         let dt = b - a;
-        let mid = 0.5 * (a + b);
-        let half = 0.5 * dt;
-        let (mut eta_sq, mut eta, mut vg, mut bgx, mut bgv, mut muv, mut qs) = (
-            T::zero(),
-            T::zero(),
-            T::zero(),
-            T::zero(),
-            T::zero(),
-            T::zero(),
-            T::zero(),
-        );
-        for (&qx, &qw) in GL4_X.iter().zip(&GL4_W_HALF) {
-            let u = mid + half * qx;
-            let (e_u, vg_u, bgx_u, bgv_u, muv_u, qs_u) = eval_at(u);
-            eta_sq += e_u * e_u * qw;
-            eta += e_u * qw;
-            vg += vg_u * qw;
-            bgx += bgx_u * qw;
-            bgv += bgv_u * qw;
-            muv += muv_u * qw;
-            qs += qs_u * qw;
-        }
-        SingleSvSlabAvg {
-            dt,
-            u_rel: mid - t0,
-            eta_sq,
-            eta,
-            vg,
-            bgx,
-            bgv,
-            muv,
-            qs,
-        }
+
+        let pts = GL4_X.map(|qx| eval_at(IntegrationNode::new(a, b, qx)));
+        SingleSvSlabAvg::new(dt, (a - t0) + dt * 0.5, hw.map(|h| h.moments(a, b)), pts)
     });
 
     Ok(assemble_single_sv_slabs(
@@ -1033,8 +1447,8 @@ impl<'a, T: Real> AnalyticCcLgmFxHestonEngine<'a, T> {
                 &merge_sorted_knots(self.ir_dom.knot_times(), self.ir_for.knot_times()),
                 self.fx.knot_times(),
             );
-            let h0_t = self.ir_dom.h(expiry);
-            let hc_t = self.ir_for.h(expiry);
+            let dom_loading = self.ir_dom.bond_loading(expiry);
+            let c_loading = self.ir_for.bond_loading(expiry);
 
             let (cf, _) = build_single_sv_hybrid_cf(
                 t0,
@@ -1047,10 +1461,19 @@ impl<'a, T: Real> AnalyticCcLgmFxHestonEngine<'a, T> {
                 &knots,
                 is_pure,
                 false,
-                |u| {
-                    let g0 = (h0_t - self.ir_dom.h(u)) * self.ir_dom.alpha(u);
-                    let gc = (hc_t - self.ir_for.h(u)) * self.ir_for.alpha(u);
-                    let vg = g0 * g0 + gc * gc - self.rho_dom_for * g0 * gc * 2.0;
+                HwProjection::fx(
+                    (self.ir_dom, self.rho_dom_fx, self.rho_dom_var),
+                    (self.ir_for, self.rho_for_fx, self.rho_for_var),
+                    self.rho_dom_for,
+                    t0,
+                    expiry,
+                ),
+                |node| {
+                    let u = node.time;
+                    let g0 = dom_loading(node);
+                    let gc = c_loading(node);
+                    let vg =
+                        fx_residual(g0, gc, self.rho_dom_for, self.rho_dom_fx, self.rho_for_fx);
                     let bgx = self.rho_dom_fx * g0 - self.rho_for_fx * gc;
                     let bgv = self.rho_dom_var * g0 - self.rho_for_var * gc;
                     let muv = self.rho_dom_var * g0;
@@ -1109,25 +1532,16 @@ impl<'a, T: Real> AnalyticCcLgmFxHestonEngine<'a, T> {
             for &k in strikes {
                 cpos(k, "FX option strike > 0")?;
             }
-            let pd = CamImpliedYieldCurve::try_new(self.ir_dom, dom_curve, t0, z_dom)?
-                .discount_bond(expiry)?;
-            let pf = CamImpliedYieldCurve::try_new(self.ir_for, for_curve, t0, z_for)?
-                .discount_bond(expiry)?;
-            let spot = cpos(log_fx_spot.exp(), "FX spot > 0")?;
-            let fwd = cpos(spot * pf / pd, "FX forward > 0")?;
+            let (fwd, pd) = conditional_fx_forward(
+                (self.ir_dom, dom_curve, z_dom),
+                (self.ir_for, for_curve, z_for),
+                t0,
+                expiry,
+                self.fx.spot0(),
+                log_fx_spot,
+            )?;
             let cf = self.hybrid_char_func(t0, expiry, v_fx)?;
-            Ok(
-                price_strip_from_hybrid_cf(
-                    &cf,
-                    fwd,
-                    pd,
-                    strikes,
-                    is_call,
-                    &self.cos_config,
-                    false,
-                )?
-                .0,
-            )
+            price_hybrid_strip(&cf, fwd, pd, strikes, |_| is_call, &self.cos_config)
         })
     }
 
@@ -1199,11 +1613,16 @@ impl<'a, T: Real> AnalyticCcLgmFxHestonEngine<'a, T> {
             for &k in strikes {
                 cpos(k, "FX option strike > 0")?;
             }
-            let pd = cpos(dom_curve.discount_factor(expiry), "dom DF > 0")?;
-            let pf = cpos(for_curve.discount_factor(expiry), "for DF > 0")?;
-            let fwd = cpos(self.fx.spot0() * pf / pd, "FX forward > 0")?;
+            let (fwd, pd) = conditional_fx_forward(
+                (self.ir_dom, dom_curve, T::zero()),
+                (self.ir_for, for_curve, T::zero()),
+                0.,
+                expiry,
+                self.fx.spot0(),
+                self.fx.spot0().ln(),
+            )?;
             let cf = self.hybrid_char_func(0.0, expiry, self.fx.v0())?;
-            price_strip_from_hybrid_cf(&cf, fwd, pd, strikes, is_call, &self.cos_config, true)
+            price_strip_from_hybrid_cf(&cf, fwd, pd, strikes, &|_| is_call, &self.cos_config, true)
         })
     }
 
@@ -1230,17 +1649,23 @@ impl<'a, T: Real> AnalyticCcLgmFxHestonEngine<'a, T> {
         TapeScope::rollback_on_err(|| {
             cwin(0.0, expiry, true, "FX implied vol requires expiry > 0")?;
             cpos(strike, "FX strike > 0")?;
-            let pd = cpos(dom_curve.discount_factor(expiry), "dom DF > 0")?;
-            let pf = cpos(for_curve.discount_factor(expiry), "for DF > 0")?;
-            let fwd = cpos(self.fx.spot0() * pf / pd, "FX forward > 0")?;
-            let is_call = strike.val() >= fwd.val();
-            let pv = self.price(dom_curve, for_curve, expiry, strike, is_call)?;
-            implied_black_vol(fwd, strike, T::from_f64(expiry), pv / pd, is_call).map_err(|_| {
-                CrossAssetError::CalibrationFailed {
-                    step: 0,
-                    reason: "FX Heston implied Black vol inversion failed",
-                }
-            })
+            let (fwd, pd) = conditional_fx_forward(
+                (self.ir_dom, dom_curve, T::zero()),
+                (self.ir_for, for_curve, T::zero()),
+                0.,
+                expiry,
+                self.fx.spot0(),
+                self.fx.spot0().ln(),
+            )?;
+            let cf = self.hybrid_char_func(0., expiry, self.fx.v0())?;
+            Ok(implied_strip(
+                &cf,
+                fwd,
+                pd,
+                &[strike],
+                &self.cos_config,
+                "FX Heston implied Black vol inversion failed",
+            )?[0])
         })
     }
 }
@@ -1270,6 +1695,8 @@ pub struct AnalyticCrossAssetLgmEqHestonEngine<'a, T: Real = f64> {
     settlement_ccy_idx: usize,
     cos_config: CertifiedCosConfig,
 }
+
+type EquitySetup<T> = (CamHybridHestonCharFunc<T>, CamForward<T>, T, T, T);
 
 impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
     pub fn try_new(
@@ -1365,17 +1792,6 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
             .expect("validated EqHestonComponent")
     }
 
-    #[inline]
-    pub(super) fn sparse_inner(&self, a: &[(usize, T)], b: &[(usize, T)]) -> T {
-        let mut acc = T::zero();
-        for &(fa, va) in a {
-            for &(fb, vb) in b {
-                acc += va * self.model.corr[fa][fb] * vb;
-            }
-        }
-        acc
-    }
-
     /// Evaluates the FX volatility proxy $\bar{\sigma}_{\mathrm{FX}, j}(u)$ under $\mathbb{Q}^{T, d}$
     /// (exact $\sigma_{\mathrm{FX}, j}(u)$ for `Bs`; Grzelak–Oosterlee $\eta_j(u)\bar{\Lambda}_j(u)$
     /// for `Heston`), including the exact foreign-settlement $\mathbb{Q}^{B_0}\to\mathbb{Q}^{B_d}\to\mathbb{Q}^{T,d}$
@@ -1384,21 +1800,20 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
         &self,
         fx_idx: usize,
         t0: f64,
-        expiry: f64,
-        u: f64,
+        gd: T,
+        node: IntegrationNode,
         state: &[T],
         go_cache: &[(usize, (T, T, T))],
     ) -> (T, Option<(T, T, usize, T)>) {
+        let u = node.time;
         match &self.model.fx[fx_idx] {
             CamFxComponent::Bs(bs) => (bs.sigma(u), None),
             CamFxComponent::Heston(fh) => {
                 let v_fx0 = state[self.model.fx_var_state_idx(fx_idx).unwrap()];
-                let tau_u = u - t0;
+                let tau_u = node.since(t0);
                 let d = self.settlement_ccy_idx;
                 let f_vf = self.model.fx_var_factor_idx(fx_idx).unwrap();
                 let eta_f = fh.vol_scale(u);
-                let gd = (self.model.ir[d].h(expiry) - self.model.ir[d].h(u))
-                    * self.model.ir[d].alpha(u);
                 let rho_zd_vf = self.model.corr[self.model.ir_factor_idx(d)][f_vf];
 
                 if d > 0 && fx_idx == d - 1 {
@@ -1457,7 +1872,7 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                         let fx_d = d - 1;
                         let f_xd = self.model.fx_spot_factor_idx(fx_d);
                         let (sig_fx_d, _) =
-                            self.fx_vol_proxy_at(fx_d, t0, expiry, u, state, go_cache);
+                            self.fx_vol_proxy_at(fx_d, t0, gd, node, state, go_cache);
                         muv -= self.model.corr[f_xd][f_vf] * sig_fx_d;
                     }
                     let lam = if tau_u > 0.0
@@ -1490,6 +1905,19 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
         mode: CrossAssetLgmEqPayoffMode<T>,
     ) -> CamResult<(CamHybridHestonCharFunc<T>, T)> {
         TapeScope::rollback_on_err(|| {
+            let (cf, log_q) = self.hybrid_log_quanto(t0, expiry, state, mode)?;
+            Ok((cf, cpos(log_q.exp(), "quanto adj > 0")?))
+        })
+    }
+
+    fn hybrid_log_quanto(
+        &self,
+        t0: f64,
+        expiry: f64,
+        state: &[T],
+        mode: CrossAssetLgmEqPayoffMode<T>,
+    ) -> CamResult<(CamHybridHestonCharFunc<T>, T)> {
+        TapeScope::rollback_on_err(|| {
             cwin(t0, expiry, false, "EQ Heston requires 0 <= t0 <= expiry")?;
             req(
                 state.len() == self.model.state_dim(),
@@ -1515,7 +1943,7 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                         quanto_log_shift: T::zero(),
                         passive_gaussian_var: Some(T::zero()),
                     },
-                    T::one(),
+                    T::zero(),
                 ));
             }
 
@@ -1551,7 +1979,7 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                     let ir_c = &self.model.ir[c];
                     let ir_zero = ir_c.is_passive_zero_on(t0, expiry);
                     let is_pure = ir_zero && eq.has_unit_vol_scale();
-                    let hc_t = ir_c.h(expiry);
+                    let c_loading = ir_c.bond_loading(expiry);
                     let f_zc = self.model.ir_factor_idx(c);
                     let rho_zc_s = self.model.corr[f_zc][f_s];
                     let rho_zc_v = self.model.corr[f_zc][f_v];
@@ -1567,11 +1995,13 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                         &knots,
                         is_pure,
                         false,
-                        |u| {
-                            let gc = (hc_t - ir_c.h(u)) * ir_c.alpha(u);
+                        HwProjection::equity(ir_c, rho_zc_s, rho_zc_v, t0, expiry),
+                        |node| {
+                            let u = node.time;
+                            let gc = c_loading(node);
                             (
                                 eq.vol_scale(u),
-                                gc * gc,
+                                gc * gc * (T::one() - rho_zc_s) * (T::one() + rho_zc_s),
                                 rho_zc_s * gc,
                                 rho_zc_v * gc,
                                 rho_zc_v * gc,
@@ -1579,12 +2009,12 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                             )
                         },
                     )?;
-                    Ok((cf, T::one()))
+                    Ok((cf, T::zero()))
                 }
 
                 CrossAssetLgmEqPayoffMode::Quanto { .. } => {
                     if c == d {
-                        return self.hybrid_char_func(
+                        return self.hybrid_log_quanto(
                             t0,
                             expiry,
                             state,
@@ -1593,8 +2023,8 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                     }
                     let ir_c = &self.model.ir[c];
                     let ir_d = &self.model.ir[d];
-                    let hc_t = ir_c.h(expiry);
-                    let hd_t = ir_d.h(expiry);
+                    let c_loading = ir_c.bond_loading(expiry);
+                    let d_loading = ir_d.bond_loading(expiry);
                     let f_zc = self.model.ir_factor_idx(c);
                     let f_zd = self.model.ir_factor_idx(d);
                     let rho_zc_s = self.model.corr[f_zc][f_s];
@@ -1606,56 +2036,58 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                     // Deterministic IR-to-FX quanto drift integral -int g_c(u) * q_{z_c}(u) du
                     // and SV covariance correction for Cov(sqrt(v_eq), sqrt(v_fx)):
                     let rate = self.model.max_rate_scale();
-                    let extra_quanto_log = integrate_piecewise_1d(t0, expiry, &knots, rate, |u| {
-                        let gc = (hc_t - ir_c.h(u)) * ir_c.alpha(u);
-                        let gd = (hd_t - ir_d.h(u)) * ir_d.alpha(u);
-                        let mut q_zc = rho_zc_zd * gd - gc;
-                        let mut cov_term = T::zero();
-                        let tau_u = u - t0;
-                        if c > 0 {
-                            let fx_c = c - 1;
-                            let f_xc = self.model.fx_spot_factor_idx(fx_c);
-                            let (sig_fx, sv_info) =
-                                self.fx_vol_proxy_at(fx_c, t0, expiry, u, state, &fx_go_cache);
-                            q_zc += self.model.corr[f_zc][f_xc] * sig_fx;
-                            if let Some((kf, svf, f_vf, eta_f)) = sv_info {
-                                let rho_vv = self.model.corr[f_v][f_vf];
-                                cov_term += self.model.corr[f_s][f_xc]
-                                    * eq.vol_scale(u)
-                                    * eta_f
-                                    * sqrt_v_pair_covariance(
-                                        eq.kappa(),
-                                        eq.sigma_v(),
-                                        kf,
-                                        svf,
-                                        rho_vv,
-                                        tau_u,
-                                    );
+                    let extra_quanto_log =
+                        integrate_piecewise_1d(t0, expiry, &knots, rate, |node| {
+                            let u = node.time;
+                            let gc = c_loading(node);
+                            let gd = d_loading(node);
+                            let mut q_zc = rho_zc_zd * gd - gc;
+                            let mut cov_term = T::zero();
+                            let tau_u = node.since(t0);
+                            if c > 0 {
+                                let fx_c = c - 1;
+                                let f_xc = self.model.fx_spot_factor_idx(fx_c);
+                                let (sig_fx, sv_info) =
+                                    self.fx_vol_proxy_at(fx_c, t0, gd, node, state, &fx_go_cache);
+                                q_zc += self.model.corr[f_zc][f_xc] * sig_fx;
+                                if let Some((kf, svf, f_vf, eta_f)) = sv_info {
+                                    let rho_vv = self.model.corr[f_v][f_vf];
+                                    cov_term += self.model.corr[f_s][f_xc]
+                                        * eq.vol_scale(u)
+                                        * eta_f
+                                        * sqrt_v_pair_covariance(
+                                            eq.kappa(),
+                                            eq.sigma_v(),
+                                            kf,
+                                            svf,
+                                            rho_vv,
+                                            tau_u,
+                                        );
+                                }
                             }
-                        }
-                        if d > 0 {
-                            let fx_d = d - 1;
-                            let f_xd = self.model.fx_spot_factor_idx(fx_d);
-                            let (sig_fx, sv_info) =
-                                self.fx_vol_proxy_at(fx_d, t0, expiry, u, state, &fx_go_cache);
-                            q_zc -= self.model.corr[f_zc][f_xd] * sig_fx;
-                            if let Some((kf, svf, f_vf, eta_f)) = sv_info {
-                                let rho_vv = self.model.corr[f_v][f_vf];
-                                cov_term -= self.model.corr[f_s][f_xd]
-                                    * eq.vol_scale(u)
-                                    * eta_f
-                                    * sqrt_v_pair_covariance(
-                                        eq.kappa(),
-                                        eq.sigma_v(),
-                                        kf,
-                                        svf,
-                                        rho_vv,
-                                        tau_u,
-                                    );
+                            if d > 0 {
+                                let fx_d = d - 1;
+                                let f_xd = self.model.fx_spot_factor_idx(fx_d);
+                                let (sig_fx, sv_info) =
+                                    self.fx_vol_proxy_at(fx_d, t0, gd, node, state, &fx_go_cache);
+                                q_zc -= self.model.corr[f_zc][f_xd] * sig_fx;
+                                if let Some((kf, svf, f_vf, eta_f)) = sv_info {
+                                    let rho_vv = self.model.corr[f_v][f_vf];
+                                    cov_term -= self.model.corr[f_s][f_xd]
+                                        * eq.vol_scale(u)
+                                        * eta_f
+                                        * sqrt_v_pair_covariance(
+                                            eq.kappa(),
+                                            eq.sigma_v(),
+                                            kf,
+                                            svf,
+                                            rho_vv,
+                                            tau_u,
+                                        );
+                                }
                             }
-                        }
-                        -(gc * q_zc + cov_term)
-                    });
+                            -(gc * q_zc + cov_term)
+                        });
 
                     let (cf, sv_quanto_log) = build_single_sv_hybrid_cf(
                         t0,
@@ -1668,16 +2100,18 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                         &knots,
                         false,
                         true,
-                        |u| {
-                            let gc = (hc_t - ir_c.h(u)) * ir_c.alpha(u);
-                            let gd = (hd_t - ir_d.h(u)) * ir_d.alpha(u);
+                        None,
+                        |node| {
+                            let u = node.time;
+                            let gc = c_loading(node);
+                            let gd = d_loading(node);
                             let mut q_s = rho_zd_s * gd - rho_zc_s * gc;
                             let mut mu_v = rho_zd_v * gd;
                             if c > 0 {
                                 let fx_c = c - 1;
                                 let f_xc = self.model.fx_spot_factor_idx(fx_c);
                                 let (sig_fx, _) =
-                                    self.fx_vol_proxy_at(fx_c, t0, expiry, u, state, &fx_go_cache);
+                                    self.fx_vol_proxy_at(fx_c, t0, gd, node, state, &fx_go_cache);
                                 q_s += self.model.corr[f_s][f_xc] * sig_fx;
                                 mu_v += self.model.corr[f_v][f_xc] * sig_fx;
                             }
@@ -1685,13 +2119,13 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                                 let fx_d = d - 1;
                                 let f_xd = self.model.fx_spot_factor_idx(fx_d);
                                 let (sig_fx, _) =
-                                    self.fx_vol_proxy_at(fx_d, t0, expiry, u, state, &fx_go_cache);
+                                    self.fx_vol_proxy_at(fx_d, t0, gd, node, state, &fx_go_cache);
                                 q_s -= self.model.corr[f_s][f_xd] * sig_fx;
                                 mu_v -= self.model.corr[f_v][f_xd] * sig_fx;
                             }
                             (
                                 eq.vol_scale(u),
-                                gc * gc,
+                                gc * gc * (T::one() - rho_zc_s) * (T::one() + rho_zc_s),
                                 rho_zc_s * gc,
                                 rho_zc_v * gc,
                                 mu_v,
@@ -1699,13 +2133,12 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                             )
                         },
                     )?;
-                    let q_adj = cpos((sv_quanto_log + extra_quanto_log).exp(), "quanto adj > 0")?;
-                    Ok((cf, q_adj))
+                    Ok((cf, sv_quanto_log + extra_quanto_log))
                 }
 
                 CrossAssetLgmEqPayoffMode::Composite => {
                     if c == d {
-                        return self.hybrid_char_func(
+                        return self.hybrid_log_quanto(
                             t0,
                             expiry,
                             state,
@@ -1717,8 +2150,7 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                     if !has_heston_fx_c && !has_heston_fx_d {
                         // Single-SV Composite (EqHeston + Bs FX + LGM1F settlement IR):
                         let ir_d = &self.model.ir[d];
-                        let hd_t = ir_d.h(expiry);
-                        let f_zd = self.model.ir_factor_idx(d);
+                        let d_loading = ir_d.bond_loading(expiry);
                         let (cf, _) = build_single_sv_hybrid_cf(
                             t0,
                             expiry,
@@ -1730,34 +2162,15 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                             &knots,
                             false,
                             false,
-                            |u| {
-                                let gd = (hd_t - ir_d.h(u)) * ir_d.alpha(u);
-                                let mut g_loads = [(0usize, T::zero()); 3];
-                                g_loads[0] = (f_zd, gd);
-                                let mut g_len = 1;
-                                if c > 0 {
-                                    let fx_c = c - 1;
-                                    g_loads[g_len] = (
-                                        self.model.fx_spot_factor_idx(fx_c),
-                                        self.model.fx[fx_c].as_bs().unwrap().sigma(u),
-                                    );
-                                    g_len += 1;
-                                }
-                                if d > 0 {
-                                    let fx_d = d - 1;
-                                    g_loads[g_len] = (
-                                        self.model.fx_spot_factor_idx(fx_d),
-                                        -self.model.fx[fx_d].as_bs().unwrap().sigma(u),
-                                    );
-                                    g_len += 1;
-                                }
-                                let vg = self.sparse_inner(&g_loads[..g_len], &g_loads[..g_len]);
-                                let bgx = self.sparse_inner(&g_loads[..g_len], &[(f_s, T::one())]);
-                                let bgv = self.sparse_inner(&g_loads[..g_len], &[(f_v, T::one())]);
+                            None,
+                            |node| {
+                                let u = node.time;
+                                let gd = d_loading(node);
+                                let (vg, bgx, bgv) = self.composite_projection(u, gd);
                                 (eq.vol_scale(u), vg, bgx, bgv, bgv, T::zero())
                             },
                         )?;
-                        Ok((cf, T::one()))
+                        Ok((cf, T::zero()))
                     } else {
                         // Multi-SV Composite (EqHeston + 1 or 2 Heston FX legs + settlement IR):
                         let cf = self.build_multi_sv_composite_cf(
@@ -1767,11 +2180,39 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                             &knots,
                             &fx_go_cache,
                         )?;
-                        Ok((cf, T::one()))
+                        Ok((cf, T::zero()))
                     }
                 }
             }
         })
+    }
+
+    fn gaussian_loadings(&self, u: f64, gd: T) -> ([(usize, T); 4], usize) {
+        let (c, d) = (self.equity_ccy_idx(), self.settlement_ccy_idx);
+        let mut loads = [(0usize, T::zero()); 4];
+        loads[0] = (self.model.ir_factor_idx(d), gd);
+        let mut n = 1;
+        for (ccy, sign) in [(c, 1.), (d, -1.)] {
+            if ccy > 0
+                && let CamFxComponent::Bs(bs) = &self.model.fx[ccy - 1]
+            {
+                loads[n] = (self.model.fx_spot_factor_idx(ccy - 1), bs.sigma(u) * sign);
+                n += 1;
+            }
+        }
+        (loads, n)
+    }
+
+    pub(super) fn composite_projection(&self, u: f64, gd: T) -> (T, T, T) {
+        let (mut loads, n) = self.gaussian_loadings(u, gd);
+        let spot = self.model.eq_spot_factor_idx(self.eq_idx);
+        let var = self.model.eq_var_factor_idx(self.eq_idx).unwrap();
+        let corr = &self.model.corr;
+        let x = super::super::sparse_inner(corr, &loads[..n], &[(spot, T::one())]);
+        let v = super::super::sparse_inner(corr, &loads[..n], &[(var, T::one())]);
+        loads[n] = (spot, -x);
+        let residual = super::super::sparse_inner(corr, &loads[..=n], &loads[..=n]);
+        (residual, x, v)
     }
 
     /// Multi-factor Grzelak–Oosterlee affine characteristic function for `Composite` mode when
@@ -1788,7 +2229,7 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
         let eq = self.eq_heston();
         let (c, d) = (eq.currency_idx(), self.settlement_ccy_idx);
         let ir_d = &self.model.ir[d];
-        let hd_t = ir_d.h(expiry);
+        let d_loading = ir_d.bond_loading(expiry);
         let f_zd = self.model.ir_factor_idx(d);
 
         // Descriptor for each active SV leg (up to 3: EQ, FX_c, FX_d).
@@ -1869,64 +2310,48 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
 
         for (a, b) in panels {
             let dt = b - a;
-            let mid = 0.5 * (a + b);
-            let half = 0.5 * dt;
-            let u_rel = mid - t0;
 
-            // 4-point Gauss-Legendre averages across the sub-panel for < 1e-15 integration accuracy:
+            let u_rel = (a - t0) + dt * 0.5;
+
+            // Four-point Gauss–Legendre averages on the current slab.
             let mut gd_avg = T::zero();
             let mut vg_avg = T::zero();
             let mut sig_fx_c_avg = T::zero();
             let mut sig_fx_d_avg = T::zero();
-            let mut eta_avg = vec![T::zero(); n_sv];
-            let mut eta_sq_avg = vec![T::zero(); n_sv];
-            let mut eta_pq_avg = vec![vec![T::zero(); n_sv]; n_sv];
+            let eta_avg: Vec<_> = legs.iter().map(|l| l.eta(a)).collect();
             let mut bgx_avg = vec![T::zero(); n_sv];
             let mut bgv_avg = vec![T::zero(); n_sv];
 
             for (&qx, &qw) in GL4_X.iter().zip(&GL4_W_HALF) {
-                let u = mid + half * qx;
-                let gd = (hd_t - ir_d.h(u)) * ir_d.alpha(u);
+                let node = IntegrationNode::new(a, b, qx);
+                let u = node.time;
+                let gd = d_loading(node);
                 gd_avg += gd * qw;
-                let mut g_loads = [(0usize, T::zero()); 3];
-                g_loads[0] = (f_zd, gd);
-                let mut g_len = 1;
-                if c > 0
-                    && let CamFxComponent::Bs(bs) = &self.model.fx[c - 1]
-                {
-                    g_loads[g_len] = (self.model.fx_spot_factor_idx(c - 1), bs.sigma(u));
-                    g_len += 1;
-                }
-                if d > 0
-                    && let CamFxComponent::Bs(bs) = &self.model.fx[d - 1]
-                {
-                    g_loads[g_len] = (self.model.fx_spot_factor_idx(d - 1), -bs.sigma(u));
-                    g_len += 1;
-                }
-                vg_avg += self.sparse_inner(&g_loads[..g_len], &g_loads[..g_len]) * qw;
+                let (g_loads, g_len) = self.gaussian_loadings(u, gd);
+                vg_avg += super::super::sparse_inner(
+                    &self.model.corr,
+                    &g_loads[..g_len],
+                    &g_loads[..g_len],
+                ) * qw;
                 if c > 0 {
-                    let (sf, _) = self.fx_vol_proxy_at(c - 1, t0, expiry, u, state, fx_go_cache);
+                    let (sf, _) = self.fx_vol_proxy_at(c - 1, t0, gd, node, state, fx_go_cache);
                     sig_fx_c_avg += sf * qw;
                 }
                 if d > 0 {
-                    let (sf, _) = self.fx_vol_proxy_at(d - 1, t0, expiry, u, state, fx_go_cache);
+                    let (sf, _) = self.fx_vol_proxy_at(d - 1, t0, gd, node, state, fx_go_cache);
                     sig_fx_d_avg += sf * qw;
                 }
-                let mut et_u = [T::zero(); 3];
                 for p in 0..n_sv {
-                    let et = legs[p].eta(u);
-                    et_u[p] = et;
-                    eta_avg[p] += et * qw;
-                    eta_sq_avg[p] += et * et * qw;
-                    bgx_avg[p] +=
-                        self.sparse_inner(&g_loads[..g_len], &[(legs[p].f_spot, T::one())]) * qw;
-                    bgv_avg[p] +=
-                        self.sparse_inner(&g_loads[..g_len], &[(legs[p].f_var, T::one())]) * qw;
-                }
-                for p in 0..n_sv {
-                    for q in (p + 1)..n_sv {
-                        eta_pq_avg[p][q] += et_u[p] * et_u[q] * qw;
-                    }
+                    bgx_avg[p] += super::super::sparse_inner(
+                        &self.model.corr,
+                        &g_loads[..g_len],
+                        &[(legs[p].f_spot, T::one())],
+                    ) * qw;
+                    bgv_avg[p] += super::super::sparse_inner(
+                        &self.model.corr,
+                        &g_loads[..g_len],
+                        &[(legs[p].f_var, T::one())],
+                    ) * qw;
                 }
             }
 
@@ -1977,7 +2402,7 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                 let (vb, lm) =
                     shift_cir_mean_and_sqrt_v(vb0, lm0, kappa_base_p, leg.sigma_v, muv_p, u_rel);
 
-                s_sv += eta_sq_avg[p] * vb;
+                s_sv += eta_avg[p] * eta_avg[p] * vb;
                 kappa_bases.push(kappa_base_p);
                 muvs.push(muv_p);
                 v_bars.push(vb);
@@ -1987,6 +2412,7 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
 
             // Separate degree-1 SV-SV cross-variance (100% SV-scaling for both signs) from
             // degree-1/2 SV-Gaussian cross-variance (50/50 SV/Gaussian tangent split):
+            let mut pair_moments = [[T::zero(); 3]; 3];
             let mut v_ir_cross = T::zero();
             let mut v_sv_cross = T::zero();
             for p in 0..n_sv {
@@ -2003,35 +2429,61 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                             rho_vv,
                             u_rel,
                         );
+                    pair_moments[p][q] = e_sqrt_prod;
+                    pair_moments[q][p] = e_sqrt_prod;
                     v_sv_cross += rho_pq
-                        * eta_pq_avg[p][q]
+                        * eta_avg[p]
+                        * eta_avg[q]
                         * e_sqrt_prod
                         * (2.0 * legs[p].sign * legs[q].sign);
                 }
             }
 
-            let tot_var_inst = (s_sv + v_sv_cross + v_ir_cross + vg_avg).max_val(T::zero());
-            let (lam_scale, v_gauss) = if s_sv.val() <= 1e-16 || tot_var_inst.val() <= 1e-16 {
-                (
-                    T::one(),
-                    (v_sv_cross + v_ir_cross + vg_avg).max_val(T::zero()),
-                )
+            let mut tot_var_inst = s_sv + v_sv_cross + v_ir_cross + vg_avg;
+            if tot_var_inst.val().abs() < 1e-8 * (s_sv.val() + vg_avg.val()) {
+                // Factor the deterministic part of the near-cancellation
+                // before adding the GO corrections to the square-root moments.
+                let roots: Vec<_> = v_bars.iter().copied().map(smooth_sqrt_pos).collect();
+                let mut corrected = T::zero();
+                for (&qx, &qw) in GL4_X.iter().zip(&GL4_W_HALF) {
+                    let node = IntegrationNode::new(a, b, qx);
+                    let (mut loads, n) = self.gaussian_loadings(node.time, d_loading(node));
+                    for (p, l) in legs.iter().enumerate() {
+                        loads[n + p] = (l.f_spot, roots[p] * eta_avg[p] * l.sign);
+                    }
+                    let row = &loads[..n + n_sv];
+                    corrected += super::super::sparse_inner(&self.model.corr, row, row) * qw;
+                }
+                for p in 0..n_sv {
+                    let cp = eta_avg[p] * (2. * legs[p].sign);
+                    corrected += cp * bgx_avg[p] * (lams[p] - roots[p]);
+                    for q in p + 1..n_sv {
+                        let rho = self.model.corr[legs[p].f_spot][legs[q].f_spot];
+                        corrected += cp
+                            * eta_avg[q]
+                            * legs[q].sign
+                            * rho
+                            * (pair_moments[p][q] - roots[p] * roots[q]);
+                    }
+                }
+                tot_var_inst = corrected;
+            }
+            let (lam_scale, v_gauss) = if s_sv.val() <= 0. {
+                (T::one(), vg_avg)
             } else {
-                let s_tan = s_sv + v_sv_cross + v_ir_cross * 0.5;
-                let v_tan = vg_avg + v_ir_cross * 0.5;
-                let eps_s = (0.05 * tot_var_inst.val()).max(1e-12);
-                let w_v = smooth_quintic(-v_tan, -eps_s, 0.0);
-                let w_e = smooth_quintic(-s_tan, -eps_s, 0.0);
-                let s_eff = s_tan * (T::one() - w_v - w_e) + tot_var_inst * w_v;
-                let v_g = v_tan * (T::one() - w_v - w_e) + tot_var_inst * w_e;
-                ((s_eff / s_sv).max_val(T::zero()), v_g.max_val(T::zero()))
+                let (s, g) = split_variance(
+                    tot_var_inst,
+                    s_sv + v_sv_cross + v_ir_cross * 0.5,
+                    vg_avg + v_ir_cross * 0.5,
+                );
+                (s / s_sv, g)
             };
             total_gauss_var += v_gauss * dt;
 
             // Variance-of-variance matching weights for correlated CIR factors (rho_{v_p, v_q} != 0):
             let mut eta_eff_sqs = Vec::with_capacity(n_sv);
             for p in 0..n_sv {
-                let e2 = (eta_sq_avg[p] * lam_scale).max_val(T::zero());
+                let e2 = (eta_avg[p] * eta_avg[p] * lam_scale).max_val(T::zero());
                 eta_eff_sqs.push(e2);
                 let diag = e2 * e2 * legs[p].sigma_v * legs[p].sigma_v * v_bars[p];
                 vv_den_acc += diag * dt;
@@ -2040,15 +2492,7 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
             for p in 0..n_sv {
                 for q in (p + 1)..n_sv {
                     let rho_vv = self.model.corr[legs[p].f_var][legs[q].f_var];
-                    let e_sqrt_prod = lams[p] * lams[q]
-                        + sqrt_v_pair_covariance(
-                            kappa_bases[p],
-                            legs[p].sigma_v,
-                            kappa_bases[q],
-                            legs[q].sigma_v,
-                            rho_vv,
-                            u_rel,
-                        );
+                    let e_sqrt_prod = pair_moments[p][q];
                     let cross = rho_vv
                         * eta_eff_sqs[p]
                         * eta_eff_sqs[q]
@@ -2074,16 +2518,7 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                     if q == p {
                         cov_x_vp += rho_yq_vp * eta_avg[q] * v_bars[p] * legs[q].sign;
                     } else {
-                        let rho_vv = self.model.corr[legs[q].f_var][leg.f_var];
-                        let e_prod = lams[q] * lams[p]
-                            + sqrt_v_pair_covariance(
-                                kappa_bases[q],
-                                legs[q].sigma_v,
-                                kappa_bases[p],
-                                leg.sigma_v,
-                                rho_vv,
-                                u_rel,
-                            );
+                        let e_prod = pair_moments[q][p];
                         cov_x_vp += rho_yq_vp * eta_avg[q] * e_prod * legs[q].sign;
                     }
                 }
@@ -2128,14 +2563,13 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
             // price::<Dual>().val() == price::<f64>() and FD is smooth at sigma_v = 0, v0 != theta.
             let mut tot = total_gauss_var;
             for (p, leg) in legs.iter().enumerate() {
-                let mut v_cur = leg.v_start;
-                for slab in &factor_slabs[p] {
-                    let k_dt = leg.kappa * slab.dt;
-                    let v_int = leg.theta * slab.dt
-                        + (v_cur - leg.theta) * (decay_ratio_exact(k_dt) * slab.dt);
-                    tot += slab.eta_eff_sq * v_int;
-                    v_cur = cir_mean_variance(v_cur, leg.kappa, leg.theta, slab.dt);
-                }
+                tot = add_deterministic_variance(
+                    tot,
+                    leg.v_start,
+                    leg.kappa,
+                    leg.theta,
+                    &factor_slabs[p],
+                );
             }
             Some(tot.max_val(T::zero()))
         } else {
@@ -2227,27 +2661,19 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
             );
             len += 1;
         }
-        self.sparse_inner(&loads[..len], &loads[..len])
+        super::super::sparse_inner(&self.model.corr, &loads[..len], &loads[..len])
             .max_val(T::zero())
             .sqrt()
     }
 
     pub(super) fn fx_spot_c_to_d(&self, state: &[T]) -> CamResult<T> {
         let (c, d) = (self.equity_ccy_idx(), self.settlement_ccy_idx);
-        if c == d {
-            return Ok(T::one());
-        }
-        let mut log_fx = T::zero();
-        if c > 0 {
-            log_fx += cfin(state[self.model.fx_spot_state_idx(c - 1)], "eq-ccy log FX")?;
-        }
-        if d > 0 {
-            log_fx -= cfin(
-                state[self.model.fx_spot_state_idx(d - 1)],
-                "settle-ccy log FX",
-            )?;
-        }
-        cpos(log_fx.exp(), "FX spot > 0")
+        super::super::cross_fx_spot(c, d, |j| {
+            (
+                self.model.fx[j].spot0(),
+                state[self.model.fx_spot_state_idx(j)],
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2258,7 +2684,7 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
         expiry: f64,
         state: &[T],
         mode: CrossAssetLgmEqPayoffMode<T>,
-    ) -> CamResult<(CamHybridHestonCharFunc<T>, T, T, T, T)> {
+    ) -> CamResult<EquitySetup<T>> {
         cwin(
             t0,
             expiry,
@@ -2274,47 +2700,28 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
             CrossAssetError::ParameterLengthMismatch("state length must equal state_dim"),
         )?;
         let eq = self.eq_heston();
-        let (c, d, dt) = (eq.currency_idx(), self.settlement_ccy_idx, expiry - t0);
-        let spot_eq = cpos(
-            state[self.model.eq_spot_state_idx(self.eq_idx)].exp(),
-            "equity spot > 0",
+        let (c, d) = (eq.currency_idx(), self.settlement_ccy_idx);
+        let spot_eq = super::super::conditional_spot(
+            eq.spot0().val(),
+            state[self.model.eq_spot_state_idx(self.eq_idx)],
         )?;
         let z_c = cfin(state[self.model.ir_state_idx(c)], "eq-ccy IR state")?;
         let z_d = cfin(state[self.model.ir_state_idx(d)], "settle-ccy IR state")?;
         let fx_spot = self.fx_spot_c_to_d(state)?;
 
-        let cond_df = |ccy: usize, zc: T| -> CamResult<T> {
-            let pt = cpos(curves.ir_discount_factor(ccy, t0), "P(0, t0) > 0")?;
-            let pm = cpos(curves.ir_discount_factor(ccy, expiry), "P(0, T) > 0")?;
-            if dt == 0.0 {
-                return Ok(T::one());
-            }
-            let ir = &self.model.ir[ccy];
-            let (ht, hm) = (ir.h(t0), ir.h(expiry));
-            let dh = hm - ht;
-            cpos(
-                (pm / pt) * (-dh * zc - dh * (hm + ht) * ir.zeta(t0) * 0.5).exp(),
-                "conditional discount factor > 0",
-            )
+        let cond_df = |ccy: usize, zc: T| {
+            super::super::conditional_bond(&self.model.ir[ccy], curves, ccy, t0, expiry, zc)
         };
 
         let p_c = cond_df(c, z_c)?;
         let p_d = if d == c { p_c } else { cond_df(d, z_d)? };
-        let q_fwd = cpos(eq.dividend_discount(expiry), "Q(0, T) > 0")?
-            / cpos(eq.dividend_discount(t0), "Q(0, t0) > 0")?;
-
-        let (cf, q_adj) = self.hybrid_char_func(t0, expiry, state, mode)?;
-        let (eff_fwd, df, scale) = match mode {
-            CrossAssetLgmEqPayoffMode::Native => (spot_eq * q_fwd / p_c, p_c, fx_spot),
-            CrossAssetLgmEqPayoffMode::Composite => {
-                (fx_spot * spot_eq * q_fwd / p_d, p_d, T::one())
-            }
-            CrossAssetLgmEqPayoffMode::Quanto { fx_conversion_rate } => {
-                cpos(fx_conversion_rate, "quanto fx_conversion_rate > 0")?;
-                ((spot_eq * q_fwd / p_c) * q_adj, p_d, fx_conversion_rate)
-            }
-        };
-        cpos(eff_fwd, "effective equity forward > 0")?;
+        let mut q = eq.dividend_curve().log_growth(t0, expiry)?;
+        if let Some(repo) = eq.repo_curve() {
+            q += repo.log_growth(t0, expiry)?;
+        }
+        let (cf, log_q) = self.hybrid_log_quanto(t0, expiry, state, mode)?;
+        let (eff_fwd, df, q_adj, scale) =
+            super::super::equity_forward(spot_eq, fx_spot, p_c, p_d, q, log_q, mode)?;
         Ok((cf, eff_fwd, df, q_adj, scale))
     }
 
@@ -2336,16 +2743,10 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
             }
             let (cf, eff_fwd, df, _, scale) =
                 self.forward_and_df_setup(curves, t0, expiry, state, mode)?;
-            let (raw, _) = price_strip_from_hybrid_cf(
-                &cf,
-                eff_fwd,
-                df,
-                strikes,
-                is_call,
-                &self.cos_config,
-                false,
-            )?;
-            Ok(raw.into_iter().map(|p| scale * p).collect())
+            let raw = price_hybrid_strip(&cf, eff_fwd, df, strikes, |_| is_call, &self.cos_config)?;
+            raw.into_iter()
+                .map(|p| cfin(scale * p, "equity option price"))
+                .collect()
         })
     }
 
@@ -2385,11 +2786,15 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                 eff_fwd,
                 df,
                 strikes,
-                is_call,
+                &|_| is_call,
                 &self.cos_config,
                 true,
             )?;
-            Ok((raw.into_iter().map(|p| scale * p).collect(), diag))
+            let prices = raw
+                .into_iter()
+                .map(|p| cfin(scale * p, "equity option price"))
+                .collect::<CamResult<_>>()?;
+            Ok((prices, diag))
         })
     }
 
@@ -2410,39 +2815,38 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
             let (cf, eff_fwd, df, q_adj, scale) =
                 self.forward_and_df_setup(curves, t0, expiry, state, mode)?;
             let dt = expiry - t0;
-            let (raw_prices, _) = price_strip_from_hybrid_cf(
-                &cf,
-                eff_fwd,
-                df,
-                &[strike],
-                is_call,
-                &self.cos_config,
-                false,
-            )?;
-            let price = cfin(scale * raw_prices[0], "equity option price")?;
-            let implied_vol = if dt <= 0.0 {
-                self.instantaneous_vol_for_mode(t0, state, mode)
+            let known_vol = if dt <= 0. {
+                Some(self.instantaneous_vol_for_mode(t0, state, mode))
             } else {
-                let otm_call = strike.val() >= eff_fwd.val();
-                let otm_undisc = if otm_call == is_call {
-                    raw_prices[0] / df
-                } else if otm_call {
-                    raw_prices[0] / df + (eff_fwd - strike)
-                } else {
-                    raw_prices[0] / df - (eff_fwd - strike)
-                };
-                if otm_undisc.val() <= 0.0 {
-                    T::zero()
-                } else {
-                    implied_black_vol(eff_fwd, strike, T::from_f64(dt), otm_undisc, otm_call)
-                        .unwrap_or_else(|_| T::zero())
-                }
+                cf.passive_vol()?
             };
+            let (raw, implied_vol) = if let Some(vol) = known_vol {
+                (
+                    eff_fwd.black(strike, vol, T::from_f64(dt), df, is_call),
+                    vol,
+                )
+            } else {
+                let gap = eff_fwd.gap(strike);
+                let call = gap.val() <= 0.;
+                let otm =
+                    price_hybrid_strip(&cf, eff_fwd, df, &[strike], |_| call, &self.cos_config)?[0];
+                let vol = implied_hybrid_vol(
+                    eff_fwd,
+                    df,
+                    strike,
+                    dt,
+                    otm,
+                    call,
+                    "EQ smile implied Black vol inversion failed",
+                )?;
+                (from_otm(otm, gap, df, is_call), vol)
+            };
+            let price = cfin(scale * raw, "equity option price")?;
             Ok(CrossAssetLgmEqHestonValuation {
                 price,
-                effective_forward: eff_fwd,
+                effective_forward: eff_fwd.level,
                 discount_factor: df,
-                implied_vol,
+                implied_vol: cfin(implied_vol, "equity implied vol")?,
                 quanto_adjustment: q_adj,
             })
         })
@@ -2652,24 +3056,16 @@ impl<'a, T: Real> CamImpliedFxHestonSmile<'a, T> {
         maturity: f64,
     ) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
-            let pd = CamImpliedYieldCurve::try_new(
-                &self.model.ir[0],
-                dom_curve,
+            Ok(conditional_fx_forward(
+                (&self.model.ir[0], dom_curve, self.z_dom),
+                (&self.model.ir[self.fx_idx + 1], for_curve, self.z_for),
                 self.horizon,
-                self.z_dom,
+                maturity,
+                self.model.fx[self.fx_idx].spot0(),
+                self.log_fx_spot,
             )?
-            .discount_bond(maturity)?;
-            let pf = CamImpliedYieldCurve::try_new(
-                &self.model.ir[self.fx_idx + 1],
-                for_curve,
-                self.horizon,
-                self.z_for,
-            )?
-            .discount_bond(maturity)?;
-            cpos(
-                self.log_fx_spot.exp() * pf / pd,
-                "conditional FX forward > 0",
-            )
+            .0
+            .level)
         })
     }
 
@@ -2743,52 +3139,31 @@ impl<'a, T: Real> CamImpliedFxHestonSmile<'a, T> {
                 return Ok(Vec::new());
             }
             let dt = maturity - self.horizon;
-            if dt <= 1e-14 {
+            if dt <= 0. {
                 return Ok(vec![self.spot_vol(); strikes.len()]);
             }
-            let pd = CamImpliedYieldCurve::try_new(
-                &self.model.ir[0],
-                dom_curve,
+            let (fwd, pd) = conditional_fx_forward(
+                (&self.model.ir[0], dom_curve, self.z_dom),
+                (&self.model.ir[self.fx_idx + 1], for_curve, self.z_for),
                 self.horizon,
-                self.z_dom,
-            )?
-            .discount_bond(maturity)?;
-            let fwd = self.conditional_forward(dom_curve, for_curve, maturity)?;
+                maturity,
+                self.model.fx[self.fx_idx].spot0(),
+                self.log_fx_spot,
+            )?;
             let eng = AnalyticCcLgmFxHestonEngine::from_validated_model(
                 self.model,
                 self.fx_idx,
                 self.cos_config,
             );
-            let call_prices = eng.price_strip_conditional(
-                dom_curve,
-                for_curve,
-                self.horizon,
-                maturity,
-                self.z_dom,
-                self.z_for,
-                self.log_fx_spot,
-                self.v_fx,
+            let cf = eng.hybrid_char_func(self.horizon, maturity, self.v_fx)?;
+            implied_strip(
+                &cf,
+                fwd,
+                pd,
                 strikes,
-                true,
-            )?;
-            let dt_t = T::from_f64(dt);
-            let mut vols = Vec::with_capacity(strikes.len());
-            for (&k, &call_pv) in strikes.iter().zip(&call_prices) {
-                let is_call = k.val() >= fwd.val();
-                let undisc = if is_call {
-                    call_pv / pd
-                } else {
-                    call_pv / pd - (fwd - k)
-                };
-                let v = implied_black_vol(fwd, k, dt_t, undisc, is_call).map_err(|_| {
-                    CrossAssetError::CalibrationFailed {
-                        step: 0,
-                        reason: "FX smile implied Black vol inversion failed",
-                    }
-                })?;
-                vols.push(cfin(v, "FX smile implied vol")?);
-            }
-            Ok(vols)
+                &self.cos_config,
+                "FX smile implied Black vol inversion failed",
+            )
         })
     }
 
@@ -3015,7 +3390,7 @@ impl<'a, T: Real> CamImpliedEqHestonSmile<'a, T> {
                 self.settlement_ccy_idx,
                 self.cos_config,
             );
-            if dt <= 1e-14 {
+            if dt <= 0. {
                 return Ok(vec![
                     eng.instantaneous_vol_for_mode(
                         self.horizon,
@@ -3027,33 +3402,14 @@ impl<'a, T: Real> CamImpliedEqHestonSmile<'a, T> {
             }
             let (cf, eff_fwd, df, _, _) =
                 eng.forward_and_df_setup(curves, self.horizon, maturity, &self.state, mode)?;
-            let (call_prices, _) = price_strip_from_hybrid_cf(
+            implied_strip(
                 &cf,
                 eff_fwd,
                 df,
                 strikes,
-                true,
                 &self.cos_config,
-                false,
-            )?;
-            let dt_t = T::from_f64(dt);
-            let mut vols = Vec::with_capacity(strikes.len());
-            for (&k, &call_pv) in strikes.iter().zip(&call_prices) {
-                let is_call = k.val() >= eff_fwd.val();
-                let undisc = if is_call {
-                    call_pv / df
-                } else {
-                    call_pv / df - (eff_fwd - k)
-                };
-                let v = implied_black_vol(eff_fwd, k, dt_t, undisc, is_call).map_err(|_| {
-                    CrossAssetError::CalibrationFailed {
-                        step: 0,
-                        reason: "EQ smile implied Black vol inversion failed",
-                    }
-                })?;
-                vols.push(cfin(v, "EQ smile implied vol")?);
-            }
-            Ok(vols)
+                "EQ smile implied Black vol inversion failed",
+            )
         })
     }
 

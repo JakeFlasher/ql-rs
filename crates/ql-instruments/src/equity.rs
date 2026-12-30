@@ -12,15 +12,7 @@ pub use dividends_dilution_and_parity::*;
 pub use smile_replication_and_varswap::*;
 pub use stochastic_vol_jump_and_fourier::*;
 
-fn bs_call_put(s: f64, k: f64, t: f64, r: f64, b: f64, sigma: f64) -> (f64, f64) {
-    let df = (-r * t).exp();
-    let fwd = s * ((r - b) * t).exp();
-    let vol_sqrt_t = sigma * t.sqrt();
-    let d1 = ((fwd / k).ln() + 0.5 * sigma * sigma * t) / vol_sqrt_t;
-    let d2 = d1 - vol_sqrt_t;
-    let call = df
-        * (fwd * ql_math::distributions::norm_cdf(d1) - k * ql_math::distributions::norm_cdf(d2));
-    let put = df
-        * (k * ql_math::distributions::norm_cdf(-d2) - fwd * ql_math::distributions::norm_cdf(-d1));
-    (call, put)
+fn bs_call_put(s: f64, k: f64, t: f64, r: f64, q: f64, sigma: f64) -> (f64, f64) {
+    let price = |call| ql_vol::black_scholes_price(s, k, sigma, t, r, q, call);
+    (price(true), price(false))
 }

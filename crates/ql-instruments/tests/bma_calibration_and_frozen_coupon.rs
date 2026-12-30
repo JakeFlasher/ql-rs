@@ -614,6 +614,37 @@ fn dated_bma_swap_rate_helper_rejects_invalid_quotes_daily_spread_all_fixed_and_
 }
 
 #[test]
+fn frozen_bma_trigger_cannot_be_fixed_after_payment() {
+    let start = Date::from_ymd(2025, 1, 2).unwrap();
+    let payment = Date::from_ymd(2025, 2, 6).unwrap();
+    let resolve = |trigger_fixing_date| {
+        DatedFrozenBmaCoupon::resolve(
+            BmaIndex::sifma(),
+            start,
+            payment,
+            payment,
+            1e6,
+            DayCounter::Act360,
+            None,
+            6,
+            FrozenBmaPayoff::RatioTriggered(BmaRatioTriggerTerms {
+                trigger_index: Arc::new(RateIndex::sofr()),
+                trigger_fixing_date,
+                unconditional_trigger_cap: Some(0.0335),
+                max_bma_to_trigger_ratio: 0.72,
+                coupon_rate: 0.05,
+                fallback_rate: 0.0,
+            }),
+        )
+    };
+    assert!(resolve(payment).is_ok());
+    assert!(matches!(
+        resolve(payment.add_days(1)),
+        Err(DatedSwapVariantError::InvalidTerms)
+    ));
+}
+
+#[test]
 fn fannie_mae_31398acb6_suspended_bma_coupon_and_joint_law_controls() {
     let bma = BmaIndex::sifma();
     let usd_libor = Arc::new(RateIndex::usd_libor(Period::Months(3)).unwrap());
@@ -653,6 +684,82 @@ fn fannie_mae_31398acb6_suspended_bma_coupon_and_joint_law_controls() {
         Date::from_ymd(2007, 8, 29).unwrap()
     );
     assert!((frozen_coupon.accrual_fraction() - 0.25).abs() < 1e-15);
+
+    // §8(d) rolls Thursday resets independently of Wednesday determinations.
+    // July 4 was closed, so July 5 both sets the rate and starts its seven days.
+    let july5 = Date::from_ymd(2007, 7, 5).unwrap();
+    let reset = frozen_coupon
+        .resets()
+        .iter()
+        .find(|r| r.raw_fixing_date == july5)
+        .unwrap();
+    assert_eq!((reset.active_start, reset.days), (july5, 7));
+    let tie = 0.72 * 0.0375_f64;
+    let pay = 3_388_000.;
+    for (libor, base, on_july5, expected) in [
+        (0.05, 0.0357, 0.04, 0.), // (85 * 0.0357 + 7 * 0.04) / 92 > 0.036
+        (0.0375, tie, tie, pay),
+        (0.0375, tie, tie.next_down(), pay),
+        (0.0375, tie, tie.next_up(), 0.),
+        (0.0375, f64::MAX, f64::MAX, 0.),
+    ] {
+        let th = IndexFixings::try_new(&usd_libor, vec![(libor_fix_date, libor)]).unwrap();
+        let history = IndexFixings::try_new(
+            bma.as_rate_index(),
+            frozen_coupon
+                .resets()
+                .iter()
+                .map(|r| {
+                    (
+                        r.raw_fixing_date,
+                        if r.raw_fixing_date == july5 {
+                            on_july5
+                        } else {
+                            base
+                        },
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+        let policy = FixingPolicy::default();
+        let trigger = Some((&th, policy));
+        let realized = frozen_coupon
+            .realized_value(end, &history, policy, trigger)
+            .unwrap();
+        assert_eq!(realized.amount, expected);
+        if base == on_july5 {
+            let market = IndexMarket {
+                as_of: end,
+                history: &history,
+                forward: &FlatForwardCurve::new(end, 0.),
+                policy,
+                curve_clock: &DayCounter::Act365Fixed,
+            };
+            let ordinary = ql_instruments::AverageBmaCoupon::resolve(
+                bma.clone(),
+                start,
+                end,
+                end,
+                dc.clone(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(ordinary.average_rate(&market), Ok(base));
+            assert_eq!(frozen_coupon.frozen_average_rate(&market), Ok(base));
+        }
+        let state = BmaTriggerJointState {
+            probability: 1.,
+            trigger_rate: libor,
+            unfixed_bma_rate: base,
+        };
+        for date in [july5.add_days(1), end] {
+            let v = frozen_coupon
+                .expected_value_with_joint_law(date, &history, policy, trigger, &[state])
+                .unwrap();
+            assert_eq!(v, realized);
+        }
+    }
 
     let unfrozen_coupon = DatedFrozenBmaCoupon::resolve(
         bma.clone(),
@@ -1029,4 +1136,237 @@ fn overnight_future_ois_ibor_swap_and_fixed_bond_helpers_deliver_exact_quote_hes
         + eval_mix([q_mix[0] - s0, q_mix[1] - s1]))
         / (4.0 * s0 * s1);
     assert!((g_mix[(0, 1)] - mix_fd01).abs() < 5e-2);
+}
+
+#[test]
+fn direct_ratio_trigger_rejects_nonfinite_terms_and_preserves_inclusive_boundaries() {
+    let mut terms = BmaRatioTriggerTerms {
+        trigger_index: Arc::new(RateIndex::sofr()),
+        trigger_fixing_date: Date::from_ymd(2025, 2, 6).unwrap(),
+        unconditional_trigger_cap: Some(0.0335),
+        max_bma_to_trigger_ratio: 0.72,
+        coupon_rate: 0.077,
+        fallback_rate: 0.,
+    };
+    assert_eq!(terms.evaluate_annual_rate(0.40, 0.0335).unwrap(), 0.077);
+    let trigger = 0.05;
+    let threshold = terms.max_bma_to_trigger_ratio * trigger;
+    assert_eq!(
+        terms.evaluate_annual_rate(threshold, trigger).unwrap(),
+        0.077
+    );
+    assert_eq!(
+        terms
+            .evaluate_annual_rate(threshold.next_up(), trigger)
+            .unwrap(),
+        0.
+    );
+    terms.coupon_rate = f64::NAN;
+    assert!(terms.evaluate_annual_rate(0., trigger).is_err());
+    terms.coupon_rate = 0.077;
+    terms.max_bma_to_trigger_ratio = -1.;
+    assert!(terms.evaluate_annual_rate(0., trigger).is_err());
+}
+
+#[test]
+fn averaging_and_suspending_keep_small_spreads_in_currency_units() {
+    use ql_instruments::AverageBmaCoupon;
+    let a = Date::from_ymd(2025, 1, 16).unwrap();
+    let b = Date::from_ymd(2025, 2, 13).unwrap();
+    let index = BmaIndex::sifma();
+    let dc = DayCounter::Act360;
+    let average = AverageBmaCoupon::resolve(index.clone(), a, b, b, dc.clone(), None).unwrap();
+    let fixings = IndexFixings::try_new(
+        index.as_rate_index(),
+        average
+            .resets()
+            .iter()
+            .map(|reset| (reset.fixing_date, 0.))
+            .collect(),
+    )
+    .unwrap();
+    let curve = FlatForwardCurve::new(b, 0.);
+    let market = IndexMarket {
+        as_of: b,
+        history: &fixings,
+        forward: &curve,
+        curve_clock: &dc,
+        policy: Default::default(),
+    };
+    let n = 1e300;
+    for s in [f64::from_bits(1), -f64::from_bits(1)] {
+        let cash = n * s * 28. / 360.;
+        let frozen = DatedFrozenBmaCoupon::resolve(
+            index.clone(),
+            a,
+            b,
+            b,
+            n,
+            dc.clone(),
+            None,
+            6,
+            FrozenBmaPayoff::Linear {
+                gearing: 1.,
+                spread: s,
+            },
+        )
+        .unwrap();
+        let state = BmaTriggerJointState {
+            probability: 0.5,
+            trigger_rate: 0.,
+            unfixed_bma_rate: 0.,
+        };
+        for amount in [
+            average.value(&market, n, 1., s).unwrap().amount,
+            frozen
+                .realized_value(b, &fixings, Default::default(), None)
+                .unwrap()
+                .amount,
+            frozen
+                .value_from_marginal_markets::<f64, _, FlatForwardCurve<f64>>(&market, None)
+                .unwrap()
+                .amount,
+            frozen
+                .expected_value_with_joint_law(
+                    b,
+                    &fixings,
+                    Default::default(),
+                    None,
+                    &[state, state],
+                )
+                .unwrap()
+                .amount,
+        ] {
+            assert!((amount / cash - 1.).abs() < 3e-15, "{amount} vs {cash}");
+        }
+    }
+}
+
+#[test]
+fn municipal_reset_dates_and_index_value_dates_across_holidays() {
+    use ql_instruments::AverageBmaCoupon;
+    let d = |y, m, day| Date::from_ymd(y, m, day).unwrap();
+    let index = BmaIndex::sifma();
+    let dc = DayCounter::Act360;
+    let notional = 360.;
+    // In each case the new fixing's index value date is Friday. Only
+    // Thanksgiving postpones the contractual Thursday reset to Friday.
+    for (start, end, fix0, fix1, thursday, reset) in [
+        (
+            d(2024, 6, 13),
+            d(2024, 6, 27),
+            d(2024, 6, 12),
+            d(2024, 6, 20),
+            d(2024, 6, 20),
+            d(2024, 6, 20),
+        ),
+        (
+            d(2025, 1, 2),
+            d(2025, 1, 9),
+            d(2024, 12, 26),
+            d(2025, 1, 2),
+            d(2025, 1, 2),
+            d(2025, 1, 2),
+        ),
+        (
+            d(2025, 11, 20),
+            d(2025, 12, 4),
+            d(2025, 11, 19),
+            d(2025, 11, 26),
+            d(2025, 11, 27),
+            d(2025, 11, 28),
+        ),
+    ] {
+        let friday = thursday.add_days(1);
+        let (r0, r1) = (0.030, 0.044);
+        let history =
+            IndexFixings::try_new(index.as_rate_index(), vec![(fix0, r0), (fix1, r1)]).unwrap();
+        let curve = FlatForwardCurve::new(end, 0.);
+        let market = IndexMarket {
+            as_of: end,
+            history: &history,
+            forward: &curve,
+            curve_clock: &dc,
+            policy: FixingPolicy::default(),
+        };
+        let contract = |from, to, freeze| {
+            DatedFrozenBmaCoupon::resolve(
+                index.clone(),
+                from,
+                to,
+                to,
+                notional,
+                dc.clone(),
+                None,
+                freeze,
+                FrozenBmaPayoff::Linear {
+                    gearing: 1.,
+                    spread: 0.,
+                },
+            )
+            .unwrap()
+        };
+        for (from, to) in [(start, end), (thursday, friday)] {
+            let average =
+                AverageBmaCoupon::resolve(index.clone(), from, to, to, dc.clone(), None).unwrap();
+            let plain = contract(from, to, 0);
+            let expected = |cut: Date| {
+                [(fix0, from, cut), (fix1, cut, to)]
+                    .into_iter()
+                    .filter(|&(_, a, b)| a < b)
+                    .map(|(f, a, b)| (f, a, b, b - a))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                average
+                    .resets()
+                    .iter()
+                    .map(|r| (r.fixing_date, r.active_start, r.active_end, r.days))
+                    .collect::<Vec<_>>(),
+                expected(friday)
+            );
+            assert_eq!(
+                plain
+                    .resets()
+                    .iter()
+                    .map(|r| {
+                        assert!(!r.is_suspended);
+                        assert_eq!(r.raw_fixing_date, r.effective_fixing_date);
+                        (r.raw_fixing_date, r.active_start, r.active_end, r.days)
+                    })
+                    .collect::<Vec<_>>(),
+                expected(reset)
+            );
+            let amount = |cut: Date| f64::from(cut - from) * r0 + f64::from(to - cut) * r1;
+            let value = average.value(&market, notional, 1., 0.).unwrap();
+            let realized = plain
+                .realized_value(end, &history, market.policy, None)
+                .unwrap();
+            let projected = plain
+                .value_from_marginal_markets::<f64, _, FlatForwardCurve<f64>>(&market, None)
+                .unwrap();
+            assert!((value.amount - amount(friday)).abs() < 1e-14);
+            assert!((value.average_bma_rate - amount(friday) / f64::from(to - from)).abs() < 1e-15);
+            assert!((realized.amount - amount(reset)).abs() < 1e-14);
+            assert!(
+                (realized.average_bma_rate - amount(reset) / f64::from(to - from)).abs() < 1e-15
+            );
+            assert!((projected.amount - realized.amount).abs() < 1e-14);
+        }
+        let frozen = contract(start, end, 4);
+        let last = if reset == friday { fix0 } else { fix1 };
+        assert_eq!(frozen.suspension_start(), friday);
+        assert_eq!(frozen.last_pre_suspension_fixing_date(), last);
+        let tail = frozen.resets().last().unwrap();
+        assert_eq!(tail.is_suspended, reset == friday);
+        assert_eq!(tail.raw_fixing_date, fix1);
+        assert_eq!(tail.effective_fixing_date, last);
+        let realized = frozen
+            .realized_value(end, &history, market.policy, None)
+            .unwrap();
+        let expected = f64::from(reset - start) * r0
+            + f64::from(end - reset) * if last == fix0 { r0 } else { r1 };
+        assert!((realized.amount - expected).abs() < 1e-14);
+        assert!((realized.average_bma_rate - expected / f64::from(end - start)).abs() < 1e-15);
+    }
 }

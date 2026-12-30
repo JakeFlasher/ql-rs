@@ -1,4 +1,5 @@
 use crate::LevyModel;
+use crate::time_changed_and_sato::PricingExponent;
 use ql_ad::Real;
 use ql_instruments::OptionType;
 
@@ -21,6 +22,72 @@ impl std::fmt::Display for QlError {
 }
 impl std::error::Error for QlError {}
 
+// An individual discount factor can overflow or underflow while the
+// discounted leg remains representable. Split only outside the normal range.
+pub(crate) fn discount<T: Real>(rate: T, expiry: T) -> impl Fn(T) -> T {
+    let log_df = -rate * expiry;
+    let split = log_df.val().abs() > 700.;
+    let factor = if split { log_df * 0.25 } else { log_df }.exp();
+    move |amount| {
+        if split {
+            amount * factor * factor * factor * factor
+        } else {
+            amount * factor
+        }
+    }
+}
+
+// A finite grid can miss the no-jump atom or narrow conditional densities.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conditional_jump_strip<T: Real>(
+    model: &impl LevyModel<T>,
+    spot: T,
+    strikes: &[T],
+    rate: T,
+    div: T,
+    expiry: T,
+    kind: impl Fn(usize) -> OptionType,
+    last_frequency: f64,
+) -> Option<Result<Vec<T>, crate::QlError>> {
+    let m = match model.conditional_component()? {
+        crate::LevyComponent::Kou(kou) => {
+            return kou.conditional_strip(spot, strikes, rate, div, expiry, kind);
+        }
+        crate::LevyComponent::VarianceGamma(vg) => {
+            return vg.narrow_atm(spot, strikes, rate, div, expiry, kind);
+        }
+        crate::LevyComponent::Merton(m) => m,
+        _ => return None,
+    };
+    let sd = m.sigma.val() * expiry.val().sqrt();
+    let mean = m.lambda_j.val() * expiry.val();
+    let jump = m.mu_j.val().hypot(m.delta_j.val());
+    // Resolve the diffusion through at least six standard deviations
+    // and avoid a moving COS window dominated by a single rare jump.
+    if m.gaussian_diffusion_vol().is_some()
+        || (sd * last_frequency >= 6. && 2. * sd >= jump && mean > f64::EPSILON.sqrt().sqrt())
+    {
+        return None;
+    }
+    // Bound the series under both measures, retaining the Fourier method
+    // for the high-intensity diffusion limit.
+    let tilted = mean * (m.mu_j.val() + m.delta_j.val().powi(2) * 0.5).exp();
+    if mean.max(tilted) > 4096. {
+        return None;
+    }
+    let budget = (8_388_608 / strikes.len().max(1)).min(2048);
+    Some(
+        strikes
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| {
+                m.try_merton_series_price(spot, k, rate, div, expiry, kind(i), budget)
+                    .map_err(Into::into)
+            })
+            .collect(),
+    )
+}
+
 // Pure diffusion can retain a right vega even when its variance is exactly zero.
 pub(crate) fn gaussian_strip<T: Real>(
     spot: T,
@@ -28,22 +95,18 @@ pub(crate) fn gaussian_strip<T: Real>(
     rate: T,
     div: T,
     expiry: T,
-    kind: OptionType,
+    kind: impl Fn(usize) -> OptionType,
     sigma: T,
 ) -> Result<Vec<T>, QlError> {
-    let forward = spot * ((rate - div) * expiry).exp();
-    let discount = (-rate * expiry).exp();
-    if !forward.all_lanes_finite()
-        || !discount.all_lanes_finite()
-        || !sigma.all_lanes_finite()
-        || sigma.val() < 0.
-    {
+    if !sigma.all_lanes_finite() || sigma.val() < 0. {
         return Err(QlError::InvalidArgument("invalid Gaussian strip inputs"));
     }
     strikes
         .iter()
-        .map(|&k| {
-            let value = ql_vol::black76_price(forward, k, sigma, expiry, discount, kind.is_call());
+        .enumerate()
+        .map(|(i, &k)| {
+            let value =
+                ql_vol::black_scholes_price(spot, k, sigma, expiry, rate, div, kind(i).is_call());
             value
                 .all_lanes_finite()
                 .then_some(value)
@@ -80,19 +143,40 @@ pub fn lewis_levy_price_strip<T: Real, M: LevyModel<T>>(
     if c2.val() <= f64::EPSILON.sqrt()
         && let Some(sigma) = model.gaussian_diffusion_vol()
     {
-        return gaussian_strip(spot, strikes, rate, div_yield, expiry, option_type, sigma)
-            .expect("invalid Lewis Gaussian strip");
+        return gaussian_strip(
+            spot,
+            strikes,
+            rate,
+            div_yield,
+            expiry,
+            |_| option_type,
+            sigma,
+        )
+        .expect("invalid Lewis Gaussian strip");
+    }
+    if let Some(prices) = conditional_jump_strip(
+        model,
+        spot,
+        strikes,
+        rate,
+        div_yield,
+        expiry,
+        |_| option_type,
+        f64::MAX,
+    ) {
+        return prices.expect("invalid Lewis conditional jump price");
     }
     let c_u = if c2.val().is_finite() {
         (1.0 / c2.val().max(1e-12).sqrt()).clamp(0.5, 1e5)
     } else {
         10.0
     };
-    let drift = rate - div_yield + model.martingale_compensator();
+    let carry = (rate - div_yield) * expiry;
+    let drift = model.pricing_compensator();
     let beta = T::from_f64(0.5);
     // Map u(s) = 0.5 * sinh(s), where du / (u^2 + 1/4) = 2 * sech(s) * ds has a smooth O(1)
     // kernel across both the u ~ O(1) Lorentzian peak and exponentially wide high-frequency tails.
-    let (re_probe, _) = model.char_exponent_shifted(T::from_f64(20.0 * c_u), beta);
+    let (re_probe, _) = model.pricing_exponent(T::from_f64(20.0 * c_u), beta);
     let fast_decay = ((drift * 0.5 + re_probe) * expiry).val() < -36.0;
     let s_max = if fast_decay {
         (40.0 * c_u).asinh().clamp(6.0, 24.0)
@@ -105,7 +189,7 @@ pub fn lewis_levy_price_strip<T: Real, M: LevyModel<T>>(
         let s = (j as f64 + 0.5) * ds;
         let u_f = 0.5 * s.sinh();
         let u = T::from_f64(u_f);
-        let (re_psi, im_psi) = model.char_exponent_shifted(u, beta);
+        let (re_psi, im_psi) = model.pricing_exponent(u, beta);
         assert!(
             re_psi.all_lanes_finite() && im_psi.all_lanes_finite(),
             "invalid Levy characteristic exponent"
@@ -119,30 +203,33 @@ pub fn lewis_levy_price_strip<T: Real, M: LevyModel<T>>(
         );
         phi.push((u, amp * ph.cos(), amp * ph.sin()));
     }
-    let df_r = (-rate * expiry).exp();
-    let df_q = (-div_yield * expiry).exp();
+    // Factor the forward out of the half-shift transform. The common
+    // integral is the discounted expectation of min(S_T, K).
+    let df_r = discount(rate, expiry);
+    let asset = discount(div_yield, expiry)(spot);
     assert!(
-        df_r.all_lanes_finite() && df_q.all_lanes_finite(),
-        "non-finite Lewis-Levy discount factors"
+        asset.all_lanes_finite(),
+        "non-finite Lewis-Levy discounted spot"
     );
-    let spot_df_q = spot * df_q;
-    let inv_pi = T::from_f64(1.0 / std::f64::consts::PI);
-    let df_r_inv_pi = df_r * inv_pi;
+    let scale = discount(div_yield, expiry * 0.5)(spot.sqrt()) / std::f64::consts::PI;
+    let half_df_r = discount(rate, expiry * 0.5);
     strikes
         .iter()
         .map(|&k| {
-            let x = (spot / k).ln();
+            let x = ql_math::scaled_math::forward_log_ratio(spot, k, carry);
             let mut integral = T::zero();
             for &(u, pr, pi) in &phi {
                 let ux = u * x;
                 integral += pr * ux.cos() - pi * ux.sin();
             }
-            let call = (spot_df_q - (spot * k).sqrt() * df_r_inv_pi * integral).max_val(T::zero());
-            if option_type.is_call() {
-                call
+            let leg = if option_type.is_call() {
+                asset
             } else {
-                (call - spot_df_q + k * df_r).max_val(T::zero())
-            }
+                df_r(k)
+            };
+            let price = leg - scale * half_df_r(k.sqrt()) * integral;
+            assert!(price.all_lanes_finite(), "non-finite Lewis-Levy price");
+            price.max_val(T::zero())
         })
         .collect()
 }
@@ -198,7 +285,7 @@ pub(crate) fn radix2_fft_in_place<T: Real>(buf: &mut [(T, T)], inverse: bool) {
 }
 
 // Sum_j f_j exp(-i * spacing * j * m), with independent Fourier/strike spacing.
-fn chirp_z_in_place<T: Real>(values: &mut [(T, T)], spacing: f64) {
+pub(crate) fn chirp_z_in_place<T: Real>(values: &mut [(T, T)], spacing: f64) {
     let n = values.len();
     let size = (2 * n - 1).next_power_of_two();
     let mut a = vec![(T::zero(), T::zero()); size];
@@ -397,7 +484,7 @@ pub(crate) fn try_carr_madan_on_grid<T: Real, M: LevyModel<T>>(
             || !lower.is_finite()
             || !upper.is_finite()
             || strikes.iter().any(|k| {
-                let x = k.val().ln() - spot.val().ln();
+                let x = ql_math::scaled_math::log_ratio(k.val(), spot.val());
                 !x.is_finite() || x < lower || x > upper
             })
         {
@@ -406,17 +493,17 @@ pub(crate) fn try_carr_madan_on_grid<T: Real, M: LevyModel<T>>(
             ));
         }
 
-        let drift = rate - div_yield + model.martingale_compensator();
+        let compensator = model.pricing_compensator();
+        let drift = rate - div_yield + compensator;
         if !drift.all_lanes_finite() {
             return Err(QlError::InvalidArgument("non-finite Levy drift"));
         }
         let beta = T::from_f64(alpha + 1.0);
-        let drift_beta = drift * beta;
-        let df_r = (-rate * expiry).exp();
-        let df_q = (-div_yield * expiry).exp();
-        let spot_df_q = spot * df_q;
-        if !spot_df_q.all_lanes_finite() || strikes.iter().any(|&k| !(k * df_r).all_lanes_finite())
-        {
+        // Normalize the damped transform by the prepaid underlying.
+        let drift_beta = (rate - div_yield) * alpha + compensator * beta;
+        let df_r = discount(rate, expiry);
+        let spot_df_q = discount(div_yield, expiry)(spot);
+        if !spot_df_q.all_lanes_finite() || strikes.iter().any(|&k| !df_r(k).all_lanes_finite()) {
             return Err(QlError::InvalidArgument(
                 "non-finite discounted spot or strike",
             ));
@@ -425,14 +512,34 @@ pub(crate) fn try_carr_madan_on_grid<T: Real, M: LevyModel<T>>(
         if let Some(sigma) = model.gaussian_diffusion_vol()
             && sigma.val() * expiry.val().sqrt() * (n - 1) as f64 * eta < 6.
         {
-            return gaussian_strip(spot, strikes, rate, div_yield, expiry, option_type, sigma);
+            return gaussian_strip(
+                spot,
+                strikes,
+                rate,
+                div_yield,
+                expiry,
+                |_| option_type,
+                sigma,
+            );
+        }
+        if let Some(prices) = conditional_jump_strip(
+            model,
+            spot,
+            strikes,
+            rate,
+            div_yield,
+            expiry,
+            |_| option_type,
+            (n - 1) as f64 * eta,
+        ) {
+            return prices;
         }
         let mut buf = vec![(T::zero(), T::zero()); n];
         for (j, slot) in buf.iter_mut().enumerate() {
             let v_f = j as f64 * eta;
             let v = T::from_f64(v_f);
-            let (re_psi, im_psi) = model.char_exponent_shifted(v, beta);
-            let amp = df_r * ((drift_beta + re_psi) * expiry).exp();
+            let (re_psi, im_psi) = model.pricing_exponent(v, beta);
+            let amp = ((drift_beta + re_psi) * expiry).exp();
             let ph = (v * drift + im_psi) * expiry + T::from_f64(b * v_f);
             if !amp.all_lanes_finite() || !ph.all_lanes_finite() {
                 return Err(QlError::InvalidArgument("non-finite Carr-Madan transform"));
@@ -469,7 +576,7 @@ pub(crate) fn try_carr_madan_on_grid<T: Real, M: LevyModel<T>>(
         strikes
             .iter()
             .map(|&k| {
-                let log_k = k.ln() - spot.ln();
+                let log_k = ql_math::scaled_math::log_ratio(k, spot);
                 let u = (log_k + T::from_f64(b)) / T::from_f64(lambda);
                 let idx = (u.val().floor() as isize).clamp(1, n as isize - 3) as usize;
                 let t = u - T::from_f64(idx as f64);
@@ -481,8 +588,8 @@ pub(crate) fn try_carr_madan_on_grid<T: Real, M: LevyModel<T>>(
                 let c1 = (y2 - y0) * 0.5;
                 let c2 = y0 - y1 * 2.5 + y2 * 2.0 - y3 * 0.5;
                 let c3 = (y3 - y0) * 0.5 + (y1 - y2) * 1.5;
-                let call = spot * (c0 + t * (c1 + t * (c2 + t * c3)));
-                let strike_df_r = k * df_r;
+                let call = spot_df_q * (c0 + t * (c1 + t * (c2 + t * c3)));
+                let strike_df_r = df_r(k);
                 let (price, lower, upper) = if option_type.is_call() {
                     (
                         call,
@@ -498,7 +605,7 @@ pub(crate) fn try_carr_madan_on_grid<T: Real, M: LevyModel<T>>(
                 };
                 // Admission, not an accuracy certificate. Never scale by the
                 // computed price, the undamping factor, or an unrelated payoff.
-                let tolerance = 1e-8 * upper.max(1.0);
+                let tolerance = 1e-8 * upper;
                 if !price.all_lanes_finite()
                     || price.val() < lower - tolerance
                     || price.val() > upper + tolerance

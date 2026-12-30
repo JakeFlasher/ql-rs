@@ -3,17 +3,16 @@
 //! sensitivities across single-curve, spread-curve, and simultaneous multi-curve systems.
 
 use crate::{
-    DatedOvernightFuture, OvernightAveraging, OvernightConvention, OvernightCoupon,
-    OvernightCouponError, OvernightFutureError, OvernightMarket,
+    DatedOvernightFuture, OvernightAveraging, OvernightCouponError, OvernightFutureError,
+    OvernightMarket,
 };
 use ql_ad::{Dual, Dual2, Real, TapeScope};
 use ql_curves::{
     DiscountCurve, FixingPolicy, IndexFixings, MultiCurveHelper, MultiCurveJet2Evaluator,
-    RateIndexError, SingleCurveHelper, SingleCurveJet2Evaluator, SingleCurveYtsJet2Evaluator,
-    TodayFixing, YieldTermStructure,
+    RateIndexError, SingleCurveHelper, TodayFixing, YieldTermStructure,
 };
+use ql_math::ou_moments::{decay_moment2, decay_ratio, integrated_decay_square};
 use ql_time::{Date, DayCounter};
-use std::any::Any;
 use std::sync::Arc;
 
 /// Convexity adjustment specification for an overnight index future.
@@ -29,110 +28,6 @@ pub enum OvernightFutureConvexity<T: Real = f64> {
 impl<T: Real> Default for OvernightFutureConvexity<T> {
     fn default() -> Self {
         Self::Constant(T::zero())
-    }
-}
-
-/// Evaluates $\varphi_1(x) = \frac{1 - e^{-x}}{x} = \sum_{n=0}^{\infty} \frac{(-x)^n}{(n+1)!}$
-/// smoothly across $x = 0$ while preserving `Dual`/`Dual2`/`TapeVar` derivative lanes.
-#[inline]
-fn phi1<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.25 {
-        // 16-term Horner series; truncation error at |x| = 0.25 is < 4e-26 (and < 2e-22 in d2).
-        const C: [f64; 17] = [
-            1.0,
-            -1.0 / 2.0,
-            1.0 / 6.0,
-            -1.0 / 24.0,
-            1.0 / 120.0,
-            -1.0 / 720.0,
-            1.0 / 5_040.0,
-            -1.0 / 40_320.0,
-            1.0 / 362_880.0,
-            -1.0 / 3_628_800.0,
-            1.0 / 39_916_800.0,
-            -1.0 / 479_001_600.0,
-            1.0 / 6_227_020_800.0,
-            -1.0 / 87_178_291_200.0,
-            1.0 / 1_307_674_368_000.0,
-            -1.0 / 20_922_789_888_000.0,
-            1.0 / 355_687_428_096_000.0,
-        ];
-        let mut acc = T::from_f64(C[16]);
-        for &c in C[..16].iter().rev() {
-            acc = acc * x + c;
-        }
-        acc
-    } else {
-        -(-x).exp_m1() / x
-    }
-}
-
-/// Evaluates $\varphi_2(x) = \frac{x - (1 - e^{-x})}{x^2} = \sum_{n=0}^{\infty} \frac{(-x)^n}{(n+2)!}$
-/// smoothly across $x = 0$ while preserving `Dual`/`Dual2`/`TapeVar` derivative lanes.
-#[inline]
-fn phi2<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.25 {
-        const C: [f64; 17] = [
-            1.0 / 2.0,
-            -1.0 / 6.0,
-            1.0 / 24.0,
-            -1.0 / 120.0,
-            1.0 / 720.0,
-            -1.0 / 5_040.0,
-            1.0 / 40_320.0,
-            -1.0 / 362_880.0,
-            1.0 / 3_628_800.0,
-            -1.0 / 39_916_800.0,
-            1.0 / 479_001_600.0,
-            -1.0 / 6_227_020_800.0,
-            1.0 / 87_178_291_200.0,
-            -1.0 / 1_307_674_368_000.0,
-            1.0 / 20_922_789_888_000.0,
-            -1.0 / 355_687_428_096_000.0,
-            1.0 / 6_402_373_705_728_000.0,
-        ];
-        let mut acc = T::from_f64(C[16]);
-        for &c in C[..16].iter().rev() {
-            acc = acc * x + c;
-        }
-        acc
-    } else {
-        (x + (-x).exp_m1()) / (x * x)
-    }
-}
-
-/// Evaluates $\psi_3(x) = \int_0^1 v^2 \varphi_1(x v)^2\,dv = \frac{2x + 4(e^{-x}-1) - (e^{-2x}-1)}{2x^3}$
-/// smoothly across $x = 0$ via $\sum_{n=0}^{\infty} \frac{(-1)^n (2^{n+2} - 2)}{(n+3)!} x^n$.
-#[inline]
-fn psi3<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.25 {
-        const C: [f64; 17] = [
-            2.0 / 6.0,
-            -6.0 / 24.0,
-            14.0 / 120.0,
-            -30.0 / 720.0,
-            62.0 / 5_040.0,
-            -126.0 / 40_320.0,
-            254.0 / 362_880.0,
-            -510.0 / 3_628_800.0,
-            1_022.0 / 39_916_800.0,
-            -2_046.0 / 479_001_600.0,
-            4_094.0 / 6_227_020_800.0,
-            -8_190.0 / 87_178_291_200.0,
-            16_382.0 / 1_307_674_368_000.0,
-            -32_766.0 / 20_922_789_888_000.0,
-            65_534.0 / 355_687_428_096_000.0,
-            -131_070.0 / 6_402_373_705_728_000.0,
-            262_142.0 / 121_645_100_408_832_000.0,
-        ];
-        let mut acc = T::from_f64(C[16]);
-        for &c in C[..16].iter().rev() {
-            acc = acc * x + c;
-        }
-        acc
-    } else {
-        let two_x = x * 2.0;
-        (two_x + (-x).exp_m1() * 4.0 - (-two_x).exp_m1()) / (two_x * x * x)
     }
 }
 
@@ -201,13 +96,12 @@ impl<T: Real> OvernightFutureConvexity<T> {
             if delta == 0.0 {
                 return Ok(T::zero());
             }
-            let a = mean_reversion;
-            let b1 = phi1(a * t1) * t1;
-            let b_delta = phi1(a * delta) * delta;
-            let two_t1_phi = phi1(a * (2.0 * t1)) * t1;
-            let gamma_fwd = b_delta * (b1 * b1 * 0.5 + b_delta * two_t1_phi);
-            let gamma_arrears = psi3(a * delta) * (delta * delta * delta);
-            let gamma = sigma * sigma * (gamma_fwd + gamma_arrears);
+            let gamma = ql_curves::hull_white_compounded_log_convexity_per_year(
+                mean_reversion,
+                sigma,
+                T::from_f64(t1),
+                T::from_f64(delta),
+            ) * delta;
             gamma
                 .all_lanes_finite()
                 .then_some(gamma)
@@ -239,12 +133,12 @@ impl<T: Real> OvernightFutureConvexity<T> {
                 return Ok(T::zero());
             }
             let a = mean_reversion;
-            let b1 = phi1(a * t1) * t1;
+            let b1 = decay_ratio(a * t1) * t1;
             let e1 = (-a * t1).exp();
             let e2 = e1 * e1;
             let term = b1 * b1 * delta
-                + e1 * b1 * phi2(a * delta) * (2.0 * delta * delta)
-                + e2 * psi3(a * delta) * (delta * delta * delta);
+                + e1 * b1 * decay_moment2(a * delta) * (2.0 * delta * delta)
+                + e2 * integrated_decay_square(a * delta) * (delta * delta * delta);
             let integral = sigma * sigma * term * 0.5;
             integral
                 .all_lanes_finite()
@@ -323,12 +217,10 @@ impl<T: Real> OvernightFutureConvexity<T> {
 #[derive(Clone, Debug)]
 pub struct DatedOvernightFutureRateHelper {
     future: DatedOvernightFuture,
-    averaging: OvernightAveraging,
     rate_tau: f64,
     as_of: Date,
     fixings: Arc<IndexFixings>,
     fixing_policy: FixingPolicy,
-    today_fixing: TodayFixing,
     curve_dc: DayCounter,
     price_quote: f64,
     convexity: OvernightFutureConvexity<f64>,
@@ -336,6 +228,13 @@ pub struct DatedOvernightFutureRateHelper {
 }
 
 impl DatedOvernightFutureRateHelper {
+    fn validate_quote<T: Real>(price: T) -> Result<(), OvernightFutureError> {
+        if !price.all_lanes_finite() || !(0.0..200.0).contains(&price.val()) {
+            return Err(OvernightFutureError::InvalidQuote);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn try_new(
         future: DatedOvernightFuture,
@@ -347,9 +246,7 @@ impl DatedOvernightFutureRateHelper {
         price_quote: f64,
         convexity: OvernightFutureConvexity<f64>,
     ) -> Result<Self, OvernightFutureError> {
-        if !price_quote.is_finite() || !(0.0..200.0).contains(&price_quote) {
-            return Err(OvernightFutureError::InvalidQuote);
-        }
+        Self::validate_quote(price_quote)?;
         convexity.validate()?;
         if as_of >= future.maturity_date() {
             return Err(OvernightFutureError::Expired);
@@ -361,55 +258,24 @@ impl DatedOvernightFutureRateHelper {
             return Err(OvernightFutureError::InvalidQuote);
         }
 
-        let index = Arc::new(fixings.index().clone());
-        let start = future.start_date();
-        let end = future.maturity_date();
-        let comp_candidate = DatedOvernightFuture::try_new(
-            index.clone(),
-            start,
-            end,
-            OvernightAveraging::Compounded,
-        )?;
-        let averaging = if future == comp_candidate {
-            OvernightAveraging::Compounded
-        } else {
-            let arith_candidate = DatedOvernightFuture::try_new(
-                index.clone(),
-                start,
-                end,
-                OvernightAveraging::Arithmetic,
-            )?;
-            if future == arith_candidate {
-                OvernightAveraging::Arithmetic
-            } else {
-                return Err(OvernightCouponError::Index(RateIndexError::WrongHistory).into());
-            }
-        };
-
-        let coupon = OvernightCoupon::resolve(
-            index.clone(),
-            start,
-            end,
-            end,
-            index.day_counter().clone(),
-            OvernightConvention {
-                averaging,
-                ..Default::default()
-            },
-        )?;
-        let rate_tau = match averaging {
+        let coupon = &future.coupon;
+        if coupon.index() != fixings.index() {
+            return Err(OvernightCouponError::Index(RateIndexError::WrongHistory).into());
+        }
+        let rate_tau = match coupon.convention().averaging {
             OvernightAveraging::Compounded => coupon.compounding_fraction()?,
             OvernightAveraging::Arithmetic => coupon.accrual_fraction(),
         };
 
         Ok(Self {
             future,
-            averaging,
             rate_tau,
             as_of,
             fixings,
-            fixing_policy,
-            today_fixing,
+            fixing_policy: FixingPolicy {
+                today: today_fixing,
+                ..fixing_policy
+            },
             curve_dc,
             price_quote,
             convexity,
@@ -448,9 +314,7 @@ impl DatedOvernightFutureRateHelper {
 
     /// Return a copy with an updated futures price quote (`100 * (1 - R_fut)`).
     pub fn with_price_quote(mut self, price_quote: f64) -> Result<Self, OvernightFutureError> {
-        if !price_quote.is_finite() || !(0.0..200.0).contains(&price_quote) {
-            return Err(OvernightFutureError::InvalidQuote);
-        }
+        Self::validate_quote(price_quote)?;
         self.price_quote = price_quote;
         Ok(self)
     }
@@ -470,7 +334,7 @@ impl DatedOvernightFutureRateHelper {
     }
 
     pub fn averaging(&self) -> OvernightAveraging {
-        self.averaging
+        self.future.coupon.convention().averaging
     }
 
     pub fn as_of(&self) -> Date {
@@ -482,14 +346,11 @@ impl DatedOvernightFutureRateHelper {
     }
 
     pub fn fixing_policy(&self) -> FixingPolicy {
-        FixingPolicy {
-            today: self.today_fixing,
-            ..self.fixing_policy
-        }
+        self.fixing_policy
     }
 
     pub fn today_fixing(&self) -> TodayFixing {
-        self.today_fixing
+        self.fixing_policy.today
     }
 
     pub fn curve_dc(&self) -> &DayCounter {
@@ -530,7 +391,33 @@ impl DatedOvernightFutureRateHelper {
         })
     }
 
+    // A known Friday fixing can cover the whole weekend. Earlier observations
+    // end by as_of, and later fixing dates cannot yet be known.
+    fn model_start(&self) -> Result<Date, OvernightFutureError> {
+        let coupon = &self.future.coupon;
+        let resets = coupon.resets();
+        let cut = resets.partition_point(|r| r.observation.fixing_date <= self.as_of);
+        if let Some(r) = resets[..cut].last()
+            && r.interest_end > self.as_of
+            && coupon
+                .index()
+                .historical_fixing(
+                    r.observation.fixing_date,
+                    self.as_of,
+                    self.fixing_policy,
+                    &self.fixings,
+                )
+                .map_err(OvernightCouponError::from)?
+                .is_some()
+        {
+            return Ok(r.interest_end);
+        }
+        Ok(self.future.start_date().max(self.as_of))
+    }
+
     /// Convexity-adjusted futures rate `R_fut = R_fwd + convexity_adjustment` on `curve`.
+    /// Hull-White covers only the unfixed interval, using the full contract's
+    /// annualization. An explicit constant adjustment is applied as supplied.
     pub fn implied_futures_rate<T: Real, C: YieldTermStructure<T> + ?Sized>(
         &self,
         curve: &C,
@@ -539,14 +426,19 @@ impl DatedOvernightFutureRateHelper {
         TapeScope::rollback_on_err(|| {
             convexity.validate()?;
             let fwd_rate = self.forward_rate(curve)?;
-            let t1 = self
-                .curve_dc
-                .year_fraction(self.as_of, self.future.start_date(), None, None)
-                .max(0.0);
-            let t2 =
-                self.curve_dc
-                    .year_fraction(self.as_of, self.future.maturity_date(), None, None);
-            let adj = convexity.rate_adjustment(t1, t2, self.rate_tau, fwd_rate, self.averaging)?;
+            let adj = match convexity {
+                OvernightFutureConvexity::Constant(c) => c,
+                OvernightFutureConvexity::HullWhite { .. } => {
+                    let time = |d| ql_curves::curve_time(&self.curve_dc, self.as_of, d);
+                    convexity.rate_adjustment(
+                        time(self.model_start()?),
+                        time(self.future.maturity_date()),
+                        self.rate_tau,
+                        fwd_rate,
+                        self.averaging(),
+                    )?
+                }
+            };
             let r_fut = fwd_rate + adj;
             r_fut
                 .all_lanes_finite()
@@ -579,9 +471,7 @@ impl DatedOvernightFutureRateHelper {
         quote: T,
     ) -> Result<T, OvernightFutureError> {
         TapeScope::rollback_on_err(|| {
-            if !quote.all_lanes_finite() {
-                return Err(OvernightFutureError::InvalidQuote);
-            }
+            Self::validate_quote(quote)?;
             let r_fut = self.implied_futures_rate(curve, self.convexity.lift::<T>())?;
             let target_rate = (T::from_f64(100.0) - quote) * 0.01;
             let res = r_fut - target_rate;
@@ -600,78 +490,13 @@ impl DatedOvernightFutureRateHelper {
     }
 }
 
-impl SingleCurveHelper for DatedOvernightFutureRateHelper {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn pillar_time(&self, reference_date: Date) -> f64 {
-        self.curve_dc
-            .year_fraction(reference_date, self.latest_relevant_date(), None, None)
-    }
-
-    fn quote_value(&self) -> f64 {
-        self.price_quote
-    }
-
-    fn residual_curve(&self, curve: &DiscountCurve<f64>) -> f64 {
-        self.residual(curve).unwrap_or(f64::NAN)
-    }
-
-    fn residual_curve_dual(&self, curve: &DiscountCurve<Dual<1>>) -> Dual<1> {
-        self.residual(curve)
-            .unwrap_or_else(|_| Dual::from_value(f64::NAN))
-    }
-
-    fn residual_curve_jet2(
-        &self,
-        curve: &DiscountCurve<Dual2<2>>,
-        quote: Dual2<2>,
-    ) -> Option<Dual2<2>> {
-        Some(
-            self.residual_generic(curve, quote)
-                .unwrap_or_else(|_| Dual2::from_value(f64::NAN)),
-        )
-    }
-
-    fn boxed_jet2_evaluator(&self) -> Option<SingleCurveJet2Evaluator> {
-        let this = self.clone();
-        Some(Arc::new(move |curve, quote| {
-            this.residual_generic(curve, quote)
-                .unwrap_or_else(|_| Dual2::from_value(f64::NAN))
-        }))
-    }
-
-    fn residual_yts(&self, curve: &dyn YieldTermStructure<f64>) -> Option<f64> {
-        Some(self.residual(curve).unwrap_or(f64::NAN))
-    }
-
-    fn residual_yts_dual(&self, curve: &dyn YieldTermStructure<Dual<1>>) -> Option<Dual<1>> {
-        Some(
-            self.residual(curve)
-                .unwrap_or_else(|_| Dual::from_value(f64::NAN)),
-        )
-    }
-
-    fn residual_yts_jet2(
-        &self,
-        curve: &dyn YieldTermStructure<Dual2<2>>,
-        quote: Dual2<2>,
-    ) -> Option<Dual2<2>> {
-        Some(
-            self.residual_generic(curve, quote)
-                .unwrap_or_else(|_| Dual2::from_value(f64::NAN)),
-        )
-    }
-
-    fn boxed_yts_jet2_evaluator(&self) -> Option<SingleCurveYtsJet2Evaluator> {
-        let this = self.clone();
-        Some(Arc::new(move |curve, quote| {
-            this.residual_generic(curve, quote)
-                .unwrap_or_else(|_| Dual2::from_value(f64::NAN))
-        }))
-    }
-}
+ql_curves::impl_single_curve_helper!(
+    DatedOvernightFutureRateHelper,
+    |h| (&h.curve_dc, h.latest_relevant_date(), h.price_quote),
+    |h, c, q| h
+        .residual_generic(c, q)
+        .unwrap_or_else(|_| ql_ad::Real::from_f64(f64::NAN))
+);
 
 impl MultiCurveHelper for DatedOvernightFutureRateHelper {
     fn curve_index(&self) -> usize {

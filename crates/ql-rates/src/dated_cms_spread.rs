@@ -269,17 +269,23 @@ impl<T: Real> DatedCmsSpreadCoupon<T> {
         mut lookup: impl FnMut(usize, SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError>,
     ) -> Result<DatedCmsSpreadCash<T>, Error> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            if self.gearing.val() == 0. {
-                let r = self.payoff_with(self.spread, true, |_, _, _| Err(Error::Incompatible))?;
+            let fixed = self.gearing.val() == 0.;
+            let linear = match self.payoff {
+                DatedCmsSpreadPayoff::Rate(CmsPayoff::Covered(st))
+                    if let Some(k) = st.common_strike() =>
+                {
+                    return self.report(None, fixed.then_some(self.spread), k);
+                }
+                DatedCmsSpreadPayoff::Rate(CmsPayoff::Naked(st)) => st.common_strike(),
+                _ => None,
+            };
+            if fixed {
+                let r = if let Some(k) = linear {
+                    self.spread - k
+                } else {
+                    self.payoff_with(self.spread, true, |_, _, _| Err(Error::Incompatible))?
+                };
                 return self.report(None, Some(self.spread), r);
-            }
-            if let DatedCmsSpreadPayoff::Rate(CmsPayoff::Covered(Strike::Collar { cap, floor })) =
-                self.payoff
-                && cap.val() == floor.val()
-                && !cap.has_nonzero_derivative_lanes()
-                && !floor.has_nonzero_derivative_lanes()
-            {
-                return self.report(None, None, cap);
             }
             if markets[0].ibor.as_of != markets[1].ibor.as_of {
                 return Err(Error::Incompatible);
@@ -307,7 +313,7 @@ impl<T: Real> DatedCmsSpreadCoupon<T> {
                     ),
                 };
                 let total_deviation = atm.map_or(T::zero(), |q| {
-                    q.volatility * dc.year_fraction(refd, fix, None, None).sqrt()
+                    q.volatility * ql_curves::curve_time(dc, refd, fix).sqrt()
                 });
                 Ok(CmsSpreadFixing {
                     index_rate: c.index_fixing.ok_or(CmsError::InvalidValue)?,
@@ -322,6 +328,18 @@ impl<T: Real> DatedCmsSpreadCoupon<T> {
                 self.weights[0] * means[0] + self.weights[1] * means[1],
                 self.spread,
             );
+            if let Some(k) = linear {
+                // Cap minus floor is the signed spread minus K. Net the
+                // contractual cash before the two index legs round together.
+                let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+                let net = T::sum_products(&[
+                    (one, [self.gearing, self.weights[0], means[0]]),
+                    (one, [self.gearing, self.weights[1], means[1]]),
+                    (one, [self.spread, T::one(), T::one()]),
+                    (-one, [k, T::one(), T::one()]),
+                ]);
+                return self.report(Some(components), Some(mean), net);
+            }
             let known = components.iter().all(|c| c.atm.is_none());
             let rate = self.payoff_with(mean, known, |k, is_call, include_atm| {
                 let mut normal = None;
@@ -376,7 +394,7 @@ impl<T: Real> DatedCmsSpreadCoupon<T> {
                 return Err(CmsError::InvalidDates.into());
             }
             let payment = self.payment_date();
-            if !dates.entitled(payment) || self.ex.is_some_and(|e| dates.settlement >= e) {
+            if !dates.entitled_coupon(payment, self.ex) {
                 return Ok(DatedCmsSpreadValue {
                     cash: None,
                     npv: T::zero(),

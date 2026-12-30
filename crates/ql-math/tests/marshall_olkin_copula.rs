@@ -176,3 +176,75 @@ fn survival_marks_price_the_right_two_default_and_tie_events() {
     assert!(c.conditional_atom(1.).is_err());
     assert!(c.try_conditional_cdf_v_given_u(0., 0.5).is_err());
 }
+
+#[test]
+fn operational_clocks_resolve_contacts_in_original_probability_units() {
+    use MarshallOlkinCopula as Mo;
+    let edge = 0.1_f64;
+    let delta = Mo::operational_clock_difference(edge, edge.next_up(), 10., 0., 0.).unwrap();
+    assert!(delta.hi < 0.);
+    let tie = Mo::operational_clock_difference(0.75, 0.5, 1., 2., 0.).unwrap();
+    assert!(tie.is_zero(), "{tie:?}");
+    let side = Mo::operational_clock_difference(0.75, 0.5_f64.next_up(), 1., 2., 0.).unwrap();
+    assert!(side.hi < 0.);
+    let tie = Mo::operational_clock_difference(0.4375, 0.25, 1., 2., 0.).unwrap();
+    assert!(tie.is_zero(), "{tie:?}");
+    let x = 1e-250;
+    let side = Mo::operational_clock_difference(2. * x, x, 1., 2., 0.).unwrap();
+    assert!(side.hi > 0.);
+    let lower = Mo::operational_clock_difference(0.1, 0.1, 1e200, 0., 1.).unwrap();
+    assert!(lower.hi > 0.);
+    // A rate perturbation can disappear in the sum of rates while
+    // still resolving an otherwise exact dyadic contact.
+    let d = Mo::operational_clock_difference(0.75, 0.5, 1e-200, 3., 1.).unwrap();
+    near(d.to_f64() / 1e-200, std::f64::consts::LN_2 / 8.);
+    let d = Mo::operational_clock_difference(0.75, 0.5, 1., 2., 1e-200).unwrap();
+    near(d.to_f64() / 1e-200, std::f64::consts::LN_2 / 4.);
+    assert!(Mo::operational_clock_difference(0.1, 0.2, 0., -1., 0.).is_err());
+    assert!(Mo::operational_clock_difference(0.1, 0.2, f64::INFINITY, 0., 0.).is_err());
+    assert_eq!(
+        Mo::operational_clock_difference(0.1, 1., 0., 0., 0.),
+        Err(MathError::NotBracketed)
+    );
+}
+
+#[test]
+fn positive_dependence_reaches_the_independence_limit_from_above() {
+    // At vanishing shock loading the difference from p q is far below
+    // half an ulp, even in the far tail.
+    for (a, b, p, q) in [
+        (0.8, 1e-80, 0.404_891_485_507_962_94, 1e-8),
+        (1e-32, 0.99, 1e-120, 0.5),
+        (1e-310, 0.625, 1e-80, 1.0_f64.next_down()),
+    ] {
+        let c = MarshallOlkinCopula { a1: a, a2: b };
+        assert_eq!(c.try_cdf(p, q), Ok(p * q));
+        let c = MarshallOlkinCopula { a1: b, a2: a };
+        assert_eq!(c.try_cdf(q, p), Ok(p * q));
+    }
+    let c = MarshallOlkinCopula {
+        a1: 1e-8,
+        a2: 1. / std::f64::consts::E,
+    };
+    let p = 1e-250;
+    let q = 2.0_f64.powi(-55);
+    let z = c.try_cdf(p, q).unwrap();
+    let expected = 2.775_573_539_002_543_3e-267_f64;
+    assert!(z >= p * q);
+    assert!(z.to_bits().abs_diff(expected.to_bits()) <= 2);
+}
+
+#[test]
+fn positive_dependence_resolves_subnormal_midpoints() {
+    let m = f64::from_bits(1);
+    let z = MarshallOlkinCopula { a1: 0.125, a2: 0.5 };
+    let q = 2. * m;
+    // q-(1/2)(1-sqrt(1-q)) = 3q/4 - q²/16 + O(q³).
+    assert_eq!(z.try_joint_exceedance(0.5, q), Ok(m));
+    for a1 in [m, 1e-300, 1e-80, 1e-19] {
+        let z = MarshallOlkinCopula { a1, a2: 0.5 };
+        // uv is exactly half a unit. Any positive dependence pushes
+        // the mathematical joint probability above that midpoint.
+        assert_eq!(z.try_cdf(0.25, q), Ok(m));
+    }
+}

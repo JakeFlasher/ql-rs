@@ -20,15 +20,19 @@ pub struct TenorEvolutionGrid {
     alive: Vec<usize>,
 }
 
+pub(super) fn check_rate_times(tenor: &[f64]) -> Result<(), MarketModelError> {
+    if tenor.iter().any(|t| !t.is_finite() || *t < 0.) || tenor.windows(2).any(|p| p[0] >= p[1]) {
+        return Err(MarketModelError::Domain);
+    }
+    Ok(())
+}
+
 impl TenorEvolutionGrid {
     pub fn new(tenor: &[f64], observations: &[f64]) -> Result<Self, MarketModelError> {
         if tenor.len() < 2 || observations.is_empty() {
             return Err(MarketModelError::Shape);
         }
-        if tenor.iter().any(|t| !t.is_finite() || *t < 0.) || tenor.windows(2).any(|p| p[0] >= p[1])
-        {
-            return Err(MarketModelError::Domain);
-        }
+        check_rate_times(tenor)?;
         let (mut begin, mut i) = (0., 0);
         let mut alive = Vec::with_capacity(observations.len());
         for &end in observations {

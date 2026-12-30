@@ -97,29 +97,67 @@ impl SwaptionGrid {
         }
         let (i, u) = bracket(&self.times, t, flat);
         let (j, v) = bracket(&self.lengths, length, flat);
-        GridCell { i, j, u, v }
+        // Reuse the same four interior weights for every strike or parameter layer.
+        let weights = if u > 0. && u < 1. && v > 0. && v < 1. {
+            Weights::Bilinear(corner_weights(u, v))
+        } else {
+            Weights::Axes(u, v)
+        };
+        GridCell { i, j, weights }
     }
+}
+#[derive(Clone, Copy)]
+enum Weights {
+    Bilinear([f64; 4]),
+    Axes(f64, f64),
+}
+fn corner_weights(u: f64, v: f64) -> [f64; 4] {
+    [(1. - u) * (1. - v), v * (1. - u), (1. - v) * u, u * v]
 }
 #[derive(Clone, Copy)]
 pub(crate) struct GridCell {
     i: usize,
     j: usize,
-    u: f64,
-    v: f64,
+    weights: Weights,
 }
 impl GridCell {
     pub(crate) fn corners(self) -> [(usize, usize, f64); 4] {
-        let Self { i, j, u, v } = self;
-        [
-            (i, j, (1. - u) * (1. - v)),
-            (i, j + 1, v * (1. - u)),
-            (i + 1, j, (1. - v) * u),
-            (i + 1, j + 1, u * v),
-        ]
+        let Self { i, j, weights } = self;
+        let [a, b, c, d] = match weights {
+            Weights::Bilinear(w) => w,
+            Weights::Axes(u, v) => corner_weights(u, v),
+        };
+        [(i, j, a), (i, j + 1, b), (i + 1, j, c), (i + 1, j + 1, d)]
     }
+    #[inline]
     pub fn interpolate<T: Real>(self, z: &[Vec<T>]) -> T {
-        self.corners()
-            .into_iter()
-            .fold(T::zero(), |value, (i, j, w)| value + z[i][j] * w)
+        let Self { i, j, weights } = self;
+        let (u, v) = match weights {
+            Weights::Bilinear([a, b, c, d]) => {
+                return z[i][j] * a + z[i][j + 1] * b + z[i + 1][j] * c + z[i + 1][j + 1] * d;
+            }
+            Weights::Axes(u, v) => (u, v),
+        };
+        let linear = |a: T, b: T, w: f64| {
+            if w == 0. {
+                a
+            } else if w == 1. {
+                b
+            } else if (0. ..=1.).contains(&w) {
+                a * (1. - w) + b * w
+            } else {
+                (b - a).mul_add(T::from_f64(w), a)
+            }
+        };
+        let row = |r: usize| linear(z[r][j], z[r][j + 1], v);
+        if u == 0. {
+            return row(i);
+        }
+        if u == 1. {
+            return row(i + 1);
+        }
+        // Extrapolate slopes. Large opposite corner weights can cancel
+        // even the level of a constant surface.
+        linear(row(i), row(i + 1), u)
     }
 }

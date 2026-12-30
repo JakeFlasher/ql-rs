@@ -40,15 +40,27 @@ impl DeskBoxFrame {
     pub(crate) fn put(&mut self, args: fmt::Arguments<'_>) {
         self.buf.clear();
         let _ = self.buf.write_fmt(args);
-        self.out.push_str("| ");
-        let mut written = 0usize;
-        for ch in self.buf.chars().take(DESK_FRAME_WIDTH - 4) {
-            self.out.push(ch);
-            written += 1;
+        const WIDTH: usize = DESK_FRAME_WIDTH - 4;
+        if self.buf.len() > WIDTH {
+            // Never leave part of a number looking like a complete quote.
+            const MARK: &str = " [truncated]";
+            let end = self.buf.floor_char_boundary(WIDTH - MARK.len());
+            self.buf
+                .truncate(self.buf[..end].rfind(char::is_whitespace).unwrap_or(0));
+            self.buf.push_str(MARK);
         }
+        self.out.push_str("| ");
+        self.out.push_str(&self.buf);
         self.out
-            .extend(std::iter::repeat_n(' ', (DESK_FRAME_WIDTH - 4) - written));
+            .extend(std::iter::repeat_n(' ', WIDTH - self.buf.len()));
         self.out.push_str(" |\n");
+    }
+
+    pub(crate) fn metric(&mut self, scenario: ScenarioKind, tab: usize, score: f64) {
+        self.put(format_args!(
+            "SCENARIO: {:<22} |  TAB #{tab} LIVE METRIC: {score:>+12.4} (mixed units)",
+            scenario.label()
+        ));
     }
 
     pub(crate) fn finish<E: From<&'static str>>(self) -> Result<String, E> {
@@ -138,10 +150,6 @@ impl CrossAssetDeskInputs {
         fast_mode: bool,
     ) -> Self {
         let fc = finite_clamp;
-        let ref_date = match (Date::from_ymd(1975, 1, 1), Date::from_ymd(2140, 1, 1)) {
-            (Ok(lo), Ok(hi)) if (lo..=hi).contains(&market.ref_date) => market.ref_date,
-            _ => DEFAULT_REF_DATE,
-        };
         let ois0 = fc(market.ois_quotes[0], 0.005, 0.18, rate_fallbacks[0]);
         let ois1 = fc(market.ois_quotes[1], 0.005, 0.18, rate_fallbacks[1]);
         let ois2 = fc(market.ois_quotes[2], 0.005, 0.18, rate_fallbacks[2]);
@@ -173,7 +181,7 @@ impl CrossAssetDeskInputs {
             .map_or(0.024, |&(_, q)| fc(q, 0.004, 0.10, 0.024));
         let corr = (0.35 + 1.2 * (eq_vol - 0.20) + 4.0 * cb.max(0.0)).clamp(0.15, 0.72);
         Self {
-            ref_date,
+            ref_date: market.ref_date,
             r_dom,
             r_for,
             slope,

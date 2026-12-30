@@ -1,8 +1,12 @@
 //! Cause-specific rank cash in the hierarchical shock copula. Operational hazard
 //! clocks are affine between the supplied endpoints, not re-sampled by interval.
-use super::{BespokeCopulaError as E, FactorCopulaFamily, MoSetup, prepare_marshall_olkin};
-use ql_ad::Real;
+use super::{
+    BespokeCopulaError as E, FactorCopulaFamily, MoLayout, MoMarks, MoSetup, prepare_marshall_olkin,
+};
+use ql_ad::{Real, ScaledJetCoeff as W, TapeScope};
+use ql_math::MarshallOlkinCopula;
 use ql_math::quadrature::{GaussLegendreRule, gauss_legendre};
+use std::{cmp::Ordering, collections::BTreeMap};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum MoRankSettlement {
@@ -29,68 +33,225 @@ fn invalid() -> E {
 fn risk() -> E {
     E::InvalidInput("unidentified Marshall-Olkin risk on coincident operational clocks")
 }
+
+// Resolve near contacts in the supplied probability units. An exact common
+// operational clock is a tie, whereas a single shared endpoint is not.
+fn separation<T: Real>(
+    q: &[T],
+    marks: &[MoMarks<T>],
+    mo: &MoSetup<T>,
+    i: usize,
+    j: usize,
+) -> Result<W, E> {
+    let (a, b) = (marks[i].private, marks[j].private);
+    let delta = a.val() - b.val();
+    if delta.is_normal() && delta.abs() > 1e-8 * a.val().max(b.val()) {
+        return Ok(W::from_f64(delta));
+    }
+    let s = |k: usize| mo.sec_intensities[mo.sec_assignments[k]];
+    let (p, r) = (q[i], q[j]);
+    if p.val() == r.val() && (p.val() == 0. || s(i).val() == s(j).val()) {
+        let same_prob = p.same_value_and_risk(&r);
+        let same_rate = p.val() == 0. || s(i).same_value_and_risk(&s(j));
+        if same_prob && same_rate {
+            return Ok(W::ZERO);
+        }
+        // A transverse perturbation remains transverse even if dividing
+        // by the squared total rate rounds its clock derivative to zero.
+        if same_prob || same_rate {
+            return Err(risk());
+        }
+    }
+    let actual = MarshallOlkinCopula::operational_clock_difference(
+        p.val(),
+        r.val(),
+        mo.sys_intensity.val(),
+        s(i).val(),
+        s(j).val(),
+    )
+    .map_err(|_| risk())?;
+    if actual.is_zero() && (a - b).has_nonzero_derivative_lanes() {
+        return Err(risk());
+    }
+    Ok(actual)
+}
+
+// The crossing is a ratio of two signed clock gaps. Cancel the smaller
+// total rate at both endpoints before differentiating. In particular a
+// common rate has no influence on the crossing of same-sector names.
+fn crossing<T: Real>(
+    q0: &[T],
+    q1: &[T],
+    d: [W; 2],
+    mo: &MoSetup<T>,
+    i: usize,
+    j: usize,
+) -> Result<T, E> {
+    let (a, b) = (
+        mo.sec_intensities[mo.sec_assignments[i]],
+        mo.sec_intensities[mo.sec_assignments[j]],
+    );
+    let t = (d[0] / (d[0] - d[1])).to_f64();
+    let same = a.same_value_and_risk(&b);
+    let common = mo.sys_intensity;
+    if ![q0[i], q0[j], q1[i], q1[j]]
+        .iter()
+        .any(Real::has_nonzero_derivative_lanes)
+        && (same
+            || ![common, a, b]
+                .iter()
+                .any(Real::has_nonzero_derivative_lanes))
+    {
+        return Ok(T::from_f64(t));
+    }
+    let delta = |q: &[T]| {
+        let (p, r) = (q[i], q[j]);
+        let gap = if p.val() >= r.val() {
+            ((p - r) / (T::one() - p)).ln_1p()
+        } else {
+            -((r - p) / (T::one() - r)).ln_1p()
+        };
+        if same {
+            return gap;
+        }
+        let (base, rate) = if a.val() >= b.val() { (p, a) } else { (r, b) };
+        gap + ql_math::scaled_math::mul_ratio(-(-base).ln_1p(), b - a, T::one() + common + rate)
+    };
+    let scale = W::from_f64(1.) + W::from_f64(common.val()) + W::from_f64(a.val().min(b.val()));
+    let [l, r] = d.map(|v| v * scale);
+    let inv = W::from_f64(1.) / (l - r);
+    let d2 = inv * inv;
+    let d3 = d2 * inv;
+    let cut = T::lift_jet2_fn(
+        &[delta(q0), delta(q1)],
+        t,
+        |i| [-r * d2, l * d2][i],
+        |i, j| match (i, j) {
+            (0, 0) => r * d3 * 2.,
+            (1, 1) => l * d3 * 2.,
+            _ => -(l + r) * d3,
+        },
+    );
+    if cut.all_lanes_finite() {
+        Ok(cut)
+    } else {
+        Err(risk())
+    }
+}
+
 struct Clock<'a, T: Real> {
-    start: &'a [T],
-    end: &'a [T],
-    increment: &'a [T],
+    start: &'a [MoMarks<T>],
+    increment: &'a [MoMarks<T>],
+    trigger: &'a [MoMarks<T>],
     mo: &'a MoSetup<T>,
     lgd: &'a [T],
     rank: usize,
-    tie: MoRankSettlement,
-    uniform: GaussLegendreRule,
+    uniform: Option<GaussLegendreRule>,
+    close: BTreeMap<(usize, usize), [W; 2]>,
 }
 impl<T: Real> Clock<'_, T> {
-    fn aligned(&self, i: usize, j: usize) -> bool {
-        self.start[i].val() == self.start[j].val() && self.end[i].val() == self.end[j].val()
-    }
-    fn delta(&self, i: usize, j: usize, u: T) -> T {
-        (self.end[i] - self.end[j]) * u + (self.start[i] - self.start[j]) * (T::one() - u)
-    }
-    fn flux(&self, order: &[usize], u: T) -> [T; 2] {
-        let n = order.len();
-        let mut pos = vec![0; n];
-        let mut sectors = vec![vec![]; self.mo.n_sectors];
-        for (j, &i) in order.iter().enumerate() {
-            pos[i] = j;
-            sectors[self.mo.sec_assignments[i]].push(i);
+    fn gap(&self, i: usize, j: usize) -> Option<[W; 2]> {
+        if i > j {
+            self.close.get(&(i, j)).copied()
+        } else {
+            self.close.get(&(j, i)).map(|d| [-d[0], -d[1]])
         }
+    }
+    fn aligned(&self, i: usize, j: usize) -> bool {
+        if let Some(d) = self.gap(i, j) {
+            d[0].is_zero() && d[1].is_zero()
+        } else {
+            self.start[i].private.val() == self.start[j].private.val()
+                && self.mo.marks[i].private.val() == self.mo.marks[j].private.val()
+        }
+    }
+    fn compare(&self, i: usize, j: usize, u: f64) -> Ordering {
+        if let Some([a, b]) = self.gap(i, j) {
+            return (a * (1. - u) + b * u)
+                .hi
+                .partial_cmp(&0.)
+                .unwrap_or(Ordering::Equal);
+        }
+        let a = self.start[i].private.val() - self.start[j].private.val();
+        let b = self.mo.marks[i].private.val() - self.mo.marks[j].private.val();
+        (a * (1. - u) + b * u)
+            .partial_cmp(&0.)
+            .unwrap_or(Ordering::Equal)
+    }
+    fn layout(&self, mid: f64) -> MoLayout {
+        let n = self.start.len();
+        let mut order: Vec<_> = (0..n).collect();
+        let grouped = zero(self.mo.sys_intensity) && !self.close.is_empty();
+        order.sort_by(|&i, &j| {
+            if grouped && self.mo.sec_assignments[i] != self.mo.sec_assignments[j] {
+                self.mo.sec_assignments[i].cmp(&self.mo.sec_assignments[j])
+            } else {
+                self.compare(i, j, mid)
+            }
+        });
+        MoLayout::new(
+            order,
+            &self.mo.sec_assignments,
+            self.mo.sec_intensities.len(),
+        )
+    }
+    fn flux(&self, layout: &MoLayout, u: T) -> [T; 2] {
+        let MoLayout {
+            order,
+            pos,
+            sectors,
+        } = layout;
+        let n = order.len();
         let x: Vec<_> = (0..n)
-            .map(|i| self.start[i] + self.increment[i] * u)
+            .map(|i| self.start[i].advance(self.increment[i], u))
             .collect();
-        let probs: Vec<_> = x.iter().map(|&v| ((-v).exp(), -(-v).exp_m1())).collect();
+        let probs: Vec<_> = x
+            .iter()
+            .map(|m| ((-m.private).exp(), -(-m.private).exp_m1()))
+            .collect();
         let mut cash = T::zero();
         let mut trigger = T::zero();
         for i in 0..n {
             let gi = self.mo.sec_assignments[i];
             let sys = self.mo.sys_intensity;
-            let sec = self.mo.sec_intensities[gi];
-            let dx = self.increment[i];
-            if zero(dx) {
+            let dx = self.trigger[i];
+            if zero(dx.hazard) {
                 continue;
             }
-            // Conditional on source c firing at x_i, its other drivers survive
-            // x_i and retain independent, memoryless exponential residual marks.
-            let density = (-(T::one() + sys + sec) * x[i]).exp() * dx;
-            for (cause, rate) in [
-                (Cause::Idio, T::one()),
-                (Cause::Sector, sec),
-                (Cause::System, sys),
+            // The first cause's density is survival times its own hazard
+            // increment. Keep this product in the units of the paying clock.
+            let survival = (-x[i].hazard).exp();
+            for (cause, change) in [
+                (Cause::Idio, dx.private),
+                (Cause::Sector, dx.sector),
+                (Cause::System, dx.system),
             ] {
-                if zero(rate) {
+                if zero(change) {
                     continue;
                 }
-                let bands = |members: &[usize], lam: T, floor: Option<usize>, fixed: bool| {
-                    if fixed {
+                let bands = |members: &[usize],
+                             driver: Cause,
+                             lam: T,
+                             floor: Option<usize>,
+                             fixed: bool| {
+                    if fixed || zero(lam) {
                         return vec![(n, T::one())];
                     }
-                    if zero(lam) {
-                        return vec![(n, T::one())];
-                    }
-                    let distance = |to, from| {
-                        if let Some(j) = from {
-                            self.delta(to, j, u)
+                    let at = |i: usize| {
+                        if driver == Cause::System {
+                            x[i].system
                         } else {
-                            x[to]
+                            x[i].sector
+                        }
+                    };
+                    let distance = |to: usize, from: Option<usize>| {
+                        let Some(j) = from else { return at(to) };
+                        let delta = at(to) - at(j);
+                        if let Some([a, b]) = self.gap(to, j) {
+                            let d = (a * (1. - u.val()) + b * u.val()) * lam.val();
+                            (delta - delta.val()) + d.to_f64()
+                        } else {
+                            delta
                         }
                     };
                     let mut v = Vec::new();
@@ -101,27 +262,42 @@ impl<T: Real> Clock<'_, T> {
                             continue;
                         }
                         let d = distance(j, last);
-                        let mass = alive * (-(-lam * d).exp_m1());
+                        let mass = alive * (-(-d).exp_m1());
                         if !zero(mass) {
                             v.push((pos[j], mass))
                         }
-                        alive = (-lam * distance(j, floor)).exp();
+                        alive = (-distance(j, floor)).exp();
                         last = Some(j);
                     }
                     v.push((n, alive));
                     v
                 };
-                let system = bands(order, sys, Some(i), cause == Cause::System);
+                let system = bands(order, Cause::System, sys, Some(i), cause == Cause::System);
                 let sector: Vec<_> = sectors
                     .iter()
                     .enumerate()
-                    .map(|(g, row)| {
-                        bands(
+                    .filter_map(|(g, row)| {
+                        let positions: Vec<_> = row
+                            .iter()
+                            .copied()
+                            .filter(|&j| j != i)
+                            .map(|j| pos[j])
+                            .collect();
+                        if positions.is_empty() {
+                            return None;
+                        }
+                        let mut weights = vec![T::zero(); positions.len() + 1];
+                        let forced = cause == Cause::Sector && g == gi;
+                        for (cut, w) in bands(
                             row,
+                            Cause::Sector,
                             self.mo.sec_intensities[g],
                             (g == gi).then_some(i),
-                            cause == Cause::Sector && g == gi,
-                        )
+                            forced,
+                        ) {
+                            weights[positions.partition_point(|&j| j < cut)] += w;
+                        }
+                        Some((positions, weights, forced || cause == Cause::System))
                     })
                     .collect();
                 let tied = |j: usize| {
@@ -130,35 +306,29 @@ impl<T: Real> Clock<'_, T> {
                         && (cause == Cause::System
                             || cause == Cause::Sector && self.mo.sec_assignments[j] == gi)
                 };
-                let uniform = self.tie == MoRankSettlement::UniformTie && (0..n).any(tied);
+                let uniform = self.uniform.as_ref().filter(|_| (0..n).any(tied));
                 let count = |q: f64| {
-                    let mut tables = Vec::with_capacity(sectors.len());
-                    for (g, row) in sectors.iter().enumerate() {
-                        let names: Vec<_> = row.iter().copied().filter(|&j| j != i).collect();
-                        if names.is_empty() {
-                            continue;
-                        }
-                        let probs: Vec<_> = names
+                    let mut tables = Vec::with_capacity(sector.len());
+                    for (positions, weights, fixed) in &sector {
+                        let probs: Vec<_> = positions
                             .iter()
-                            .map(|&j| {
-                                let fixed =
-                                    cause == Cause::System || (cause == Cause::Sector && g == gi);
-                                if fixed && !self.aligned(i, j) && pos[j] > pos[i] {
+                            .map(|&k| {
+                                let j = order[k];
+                                if *fixed && !self.aligned(i, j) && k > pos[i] {
                                     (T::zero(), T::one())
                                 } else if tied(j) {
-                                    let u = if uniform { q } else { f64::from(j < i) };
+                                    let u = if uniform.is_some() {
+                                        q
+                                    } else {
+                                        f64::from(j < i)
+                                    };
                                     (probs[j].0 * (1. - u), probs[j].0 * u + probs[j].1)
                                 } else {
                                     probs[j]
                                 }
                             })
                             .collect();
-                        let positions: Vec<_> = names.iter().map(|&j| pos[j]).collect();
-                        let mut weights = vec![T::zero(); names.len() + 1];
-                        for &(cut, w) in &sector[g] {
-                            weights[positions.partition_point(|&j| j < cut)] += w;
-                        }
-                        tables.push((positions, sector_counts(self.rank, &probs, &weights)));
+                        tables.push((positions, sector_counts(self.rank, &probs, weights)));
                     }
                     let mut prob = T::zero();
                     for &(global, wp) in &system {
@@ -177,18 +347,17 @@ impl<T: Real> Clock<'_, T> {
                     }
                     prob
                 };
-                let prob = if uniform {
-                    self.uniform
-                        .nodes()
+                let prob = if let Some(rule) = uniform {
+                    rule.nodes()
                         .iter()
-                        .zip(self.uniform.weights())
+                        .zip(rule.weights())
                         .fold(T::zero(), |s, (&z, &w)| {
                             s + count(0.5 * (z + 1.)) * (w * 0.5)
                         })
                 } else {
                     count(0.)
                 };
-                let event = rate * density * prob;
+                let event = change * survival * prob;
                 trigger += event;
                 cash += event * self.lgd[i];
             }
@@ -268,40 +437,38 @@ pub(super) fn interval<T: Real>(
         sector_intensities,
         sector_assignments,
     )?;
-    let rate = |i: usize| T::one() + mo.sys_intensity + mo.sec_intensities[mo.sec_assignments[i]];
-    if (0..n).any(|i| !rate(i).all_lanes_finite()) {
-        return Err(invalid());
+    let mut start = Vec::with_capacity(n);
+    let mut increment = Vec::with_capacity(n);
+    for (i, (&a, &b)) in q0.iter().zip(q1).enumerate() {
+        start.push(mo.clocks(i, -(-a).ln_1p())?);
+        // Keep a small change between large cumulative hazards.
+        let dh = ((b - a) / (T::one() - b)).ln_1p();
+        increment.push(mo.clocks(i, dh)?);
     }
-    let clock = |i: usize, q: T| {
-        if zero(q) {
-            T::zero()
-        } else {
-            -(-q).ln_1p() / rate(i)
-        }
+    let steep = increment.iter().map(|m| m.hazard.val()).sum::<f64>();
+    // Integrate small cause probabilities before rounding individual
+    // quadrature terms to subnormals. The clocks themselves stay unchanged.
+    let scaled;
+    let (trigger, scale) = if steep < 1e-140 && steep > 0. {
+        let scale = 2.0_f64.powi(512);
+        scaled = increment
+            .iter()
+            .enumerate()
+            .map(|(i, m)| mo.clocks(i, m.hazard * scale))
+            .collect::<Result<Vec<_>, _>>()?;
+        (&scaled, scale)
+    } else {
+        (&increment, 1.)
     };
-    let s0: Vec<_> = q0.iter().enumerate().map(|(i, &q)| clock(i, q)).collect();
-    let s1: Vec<_> = q1.iter().enumerate().map(|(i, &q)| clock(i, q)).collect();
-    // log((1-q0)/(1-q1)), retaining small increments between two large clocks.
-    let dx: Vec<_> = (0..n)
-        .map(|i| ((q1[i] - q0[i]) / (T::one() - q1[i])).ln_1p() / rate(i))
-        .collect();
-    if s0
-        .iter()
-        .chain(&s1)
-        .chain(&dx)
-        .any(|x| !x.all_lanes_finite())
-    {
-        return Err(invalid());
-    }
-    let frame = Clock {
-        increment: &dx,
-        start: &s0,
-        end: &s1,
+    let mut frame = Clock {
+        trigger,
+        increment: &increment,
+        start: &start,
         mo: &mo,
         lgd,
         rank,
-        tie,
-        uniform: gauss_legendre(n.div_ceil(2)),
+        uniform: (tie == MoRankSettlement::UniformTie).then(|| gauss_legendre(n.div_ceil(2))),
+        close: BTreeMap::new(),
     };
     let mut cuts = vec![T::zero(), T::one()];
     for i in 0..n {
@@ -312,53 +479,39 @@ pub(super) fn interval<T: Real>(
             {
                 continue;
             }
-            let a = s0[i] - s0[j];
-            let b = s1[i] - s1[j];
-            if a.val() == 0. && a.has_nonzero_derivative_lanes()
-                || b.val() == 0. && b.has_nonzero_derivative_lanes()
-            {
-                return Err(risk());
+            let d = [
+                separation(q0, &start, &mo, i, j)?,
+                separation(q1, &mo.marks, &mo, i, j)?,
+            ];
+            if d[0].hi.signum() != d[1].hi.signum() && !d[0].is_zero() && !d[1].is_zero() {
+                cuts.push(crossing(q0, q1, d, &mo, i, j)?);
             }
-            if a.val().signum() != b.val().signum() && a.val() != 0. && b.val() != 0. {
-                cuts.push(a / (a - b));
+            if d[0] != W::from_f64(start[i].private.val() - start[j].private.val())
+                || d[1] != W::from_f64(mo.marks[i].private.val() - mo.marks[j].private.val())
+            {
+                frame.close.insert((i, j), d);
             }
         }
     }
     cuts.sort_by(|a, b| a.val().total_cmp(&b.val()));
     if cuts
         .windows(2)
-        .any(|c| c[0].val() == c[1].val() && (c[1] - c[0]).has_nonzero_derivative_lanes())
+        .any(|c| c[0].val() == c[1].val() && !c[0].same_value_and_risk(&c[1]))
     {
         return Err(risk());
     }
     cuts.dedup_by(|a, b| a.val() == b.val());
-    let steep = s0
-        .iter()
-        .zip(&s1)
-        .enumerate()
-        .map(|(i, (a, b))| {
-            (b.val() - a.val())
-                * (1. + mo.sys_intensity.val() + mo.sec_intensities[mo.sec_assignments[i]].val())
-        })
-        .sum::<f64>();
     let low = gauss_legendre(8);
     let high = gauss_legendre(16);
     let mut out = [T::zero(); 2];
     for c in cuts.windows(2) {
-        let mid = (c[0] + c[1]) * 0.5;
-        let mut order: Vec<_> = (0..n).collect();
-        order.sort_by(|&i, &j| {
-            frame
-                .delta(i, j, mid)
-                .val()
-                .partial_cmp(&0.)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        let mid = c[0].val().midpoint(c[1].val());
+        let layout = frame.layout(mid);
         let quad = |l: T, h: T, rule: &GaussLegendreRule| {
             let half = (h - l) * 0.5;
             let mut z = [T::zero(); 2];
             for (&p, &w) in rule.nodes().iter().zip(rule.weights()) {
-                let v = frame.flux(&order, l + half * (p + 1.));
+                let v = frame.flux(&layout, l + half * (p + 1.));
                 for i in 0..2 {
                     z[i] += v[i] * w;
                 }
@@ -368,18 +521,29 @@ pub(super) fn interval<T: Real>(
         let mut todo = vec![(c[0], c[1], 0)];
         while let Some((l, h, depth)) = todo.pop() {
             if (h.val() - l.val()) * steep <= 8. {
-                let a = quad(l, h, &low);
-                let b = quad(l, h, &high);
-                if b.iter().any(|v| !v.all_lanes_finite() || v.val() < 0.) {
-                    return Err(invalid());
-                }
-                if (0..2).all(|j| {
-                    (a[j].val() - b[j].val()).abs() <= 5e-12 * b[j].val() + f64::from_bits(16)
-                }) {
-                    for j in 0..2 {
-                        out[j] += b[j]
+                let a = TapeScope::probe(|| quad(l, h, &low).map(|x| x.val()));
+                let accepted = TapeScope::rollback_on_err(|| {
+                    let b = quad(l, h, &high);
+                    if b.iter().any(|v| !v.all_lanes_finite() || v.val() < 0.) {
+                        return Err(Some(invalid()));
                     }
-                    continue;
+                    if (0..2).all(|j| {
+                        (a[j] - b[j].val()).abs() <= 5e-12 * b[j].val() + f64::from_bits(16)
+                    }) {
+                        Ok(b)
+                    } else {
+                        Err(None)
+                    }
+                });
+                match accepted {
+                    Ok(b) => {
+                        for j in 0..2 {
+                            out[j] += b[j];
+                        }
+                        continue;
+                    }
+                    Err(Some(e)) => return Err(e),
+                    Err(None) => (),
                 }
             }
             let m = (l + h) * 0.5;
@@ -394,6 +558,9 @@ pub(super) fn interval<T: Real>(
     }
     if !out.iter().all(Real::all_lanes_finite) {
         return Err(invalid());
+    }
+    if scale != 1. {
+        out = out.map(|z| z * (1. / scale));
     }
     Ok((out[0], out[1]))
 }

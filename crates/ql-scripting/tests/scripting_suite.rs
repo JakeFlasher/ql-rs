@@ -84,6 +84,32 @@ fn tarn_target_knocks_out_at_the_cap() {
 }
 
 #[test]
+fn checked_vm_uses_the_same_quotient_at_a_step_boundary_for_all_scalars() {
+    let program = BytecodeProgram {
+        ops: vec![
+            OpCode::BeginStep { step_idx: 0 },
+            OpCode::LoadSpot,
+            OpCode::LoadConst(3.),
+            OpCode::Div,
+            OpCode::LoadConst(5. / 3.),
+            OpCode::SmoothStep(0.),
+            OpCode::Pay { discount_time: 1. },
+        ],
+        num_vars: 0,
+        times: vec![1.],
+    };
+    fn check<T: Real>(p: &BytecodeProgram, x: T) {
+        let v = p
+            .try_eval_path(&[x], T::zero(), &mut [], &mut vec![])
+            .unwrap();
+        assert_eq!(v.val(), 1.);
+    }
+    check(&program, 5.);
+    check(&program, Dual::<1>::variable(5., 0));
+    check(&program, Dual2::<1>::variable(5., 0));
+}
+
+#[test]
 fn checked_vm_rejects_invalid_intermediates_but_preserves_unchecked_nan_floor() {
     let program = BytecodeProgram {
         ops: vec![
@@ -513,5 +539,215 @@ fn autocallable_principal_protected_put_zero_is_finite_and_ad_smooth() {
         assert!((tv_price.val() - dual.val).abs() < 1e-12);
         assert!((grad[0] - dual.d[0]).abs() < 1e-10);
         assert!((grad[1] - dual.d[1]).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn checked_vm_rejects_unrepresentable_discounts_and_gbm_states() {
+    let mut program = BytecodeProgram {
+        ops: vec![
+            OpCode::BeginStep { step_idx: 0 },
+            OpCode::LoadConst(1e308),
+            OpCode::Pay { discount_time: 1. },
+        ],
+        times: vec![0.],
+        num_vars: 0,
+    };
+    let engine = ScriptMcEngine {
+        n_paths: 1,
+        seed: 12,
+    };
+    // exp(-1000) rounds to zero. A zero PV would silently lose a nonzero discounted cashflow.
+    assert!(
+        program
+            .try_eval_path(&[1.], 1000., &mut [], &mut Vec::new())
+            .is_err()
+    );
+    assert!(engine.try_price_gbm(&program, 1., 0., 1000., 0.).is_err());
+    assert_eq!(engine.price_gbm(&program, 1., 0., 1000., 0.), 0.);
+
+    // Every simulated observation must be finite even for constant cashflows.
+    program.times[0] = 1.;
+    assert!(
+        engine
+            .try_price_gbm(&program, 1e308, 0., 0., 2000.)
+            .is_err()
+    );
+    let _guard = TapeScope::guard();
+    let div = TapeScope::with_active(|t| t.input(-1000.));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        engine
+            .try_price_gbm(
+                &program,
+                TapeVar::one(),
+                TapeVar::zero(),
+                TapeVar::zero(),
+                div
+            )
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn checked_gbm_scales_the_move_before_rejecting_a_finite_observation() {
+    let program = BytecodeProgram::compile(&ScriptedProduct::asian_call(vec![1.], 0., 1.));
+    let engine = ScriptMcEngine {
+        n_paths: 3,
+        seed: 3,
+    };
+    for (spot, div) in [(1e308_f64, 1000_f64), (1e-300, -800.)] {
+        let half = (-0.5 * div).exp();
+        let reference = (spot * half) * half;
+        let c = Dual2::<1>::from_value;
+        let y = engine
+            .try_price_gbm(&program, c(spot), c(0.), c(0.), Dual2::variable(div, 0))
+            .unwrap();
+        for value in [y.val, -y.d1[0], y.d2[0][0]] {
+            assert!(
+                (value / reference - 1.).abs() < 5e-14,
+                "{value:e} vs {reference:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tarn_tiny_width_pays_the_entire_redemption_at_the_cap() {
+    for width in [0., 1e-17, 0.5] {
+        let p = BytecodeProgram::try_compile(&ScriptedProduct::tarn(vec![1.], 100., 5., 1., width))
+            .unwrap();
+        let x = Dual::<1>::variable(110., 0);
+        let value = p
+            .try_eval_path(&[x], Dual::zero(), &mut [Dual::zero(); 2], &mut vec![])
+            .unwrap();
+        assert_eq!(value.into_parts(), Dual::from_value(6.).into_parts());
+    }
+}
+
+#[test]
+fn tiny_gbm_steps_match_the_normalized_time_grid_and_stream() {
+    let engine = ScriptMcEngine {
+        n_paths: 7,
+        seed: 42,
+    };
+    for (dt, vol, r, div) in [(1e-320_f64, 1e160, 0., 0.), (1e-308, 0., 1e308, -1e308)] {
+        let p = BytecodeProgram::compile(&ScriptedProduct::asian_call(vec![dt], 0., 1.));
+        let standard = BytecodeProgram::compile(&ScriptedProduct::asian_call(vec![1.], 0., 1.));
+        let x = Dual::<1>::variable(1., 0);
+        let price = |p: &_, v: f64, r: f64, d: f64| {
+            engine
+                .try_price_gbm(
+                    p,
+                    x,
+                    Dual::from_value(v),
+                    Dual::from_value(r),
+                    Dual::from_value(d),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            price(&p, vol, r, div).into_parts(),
+            price(&standard, vol * dt.sqrt(), r * dt, div * dt).into_parts()
+        );
+    }
+}
+
+#[test]
+fn curved_gbm_keeps_the_flat_stream_at_repeated_and_subnormal_dates() {
+    let engine = ScriptMcEngine {
+        n_paths: 7,
+        seed: 125,
+    };
+    for (times, vol, rate) in [
+        (vec![0., 0.125, 0.125, 0.75], 0.25, 0.03),
+        (vec![0., 1e-320, 1e-320], 1e160, 0.),
+    ] {
+        let p = BytecodeProgram::compile(&ScriptedProduct::asian_call(times, 95., 1.));
+        let d = Dual2::<2>::variable;
+        let (s, v, r) = (d(100., 0), Dual2::from_value(vol), d(rate, 1));
+        let flat = engine.try_price_gbm(&p, s, v, r, Dual2::zero()).unwrap();
+        let curved = engine
+            .price_gbm_on_curve::<_, true>(&p, s, v, |t| (-r * t).exp())
+            .unwrap();
+        let jet = |x: Dual2<2>| [x.val, x.d1[0], x.d1[1], x.d2[0][0], x.d2[0][1], x.d2[1][1]];
+        for (x, y) in jet(curved).into_iter().zip(jet(flat)) {
+            assert!((x - y).abs() <= 2e-12 * (1. + y.abs()), "{x:e} vs {y:e}");
+        }
+    }
+}
+
+#[test]
+fn curved_gbm_validates_structure_before_replay_and_rolls_back_bad_discounts() {
+    let engine = ScriptMcEngine {
+        n_paths: 2,
+        seed: 8,
+    };
+    let mut p = BytecodeProgram::compile(&ScriptedProduct::asian_call(vec![0.5, 1.], 0., 1.));
+    let _guard = TapeScope::guard_with_hessian();
+    let rate = TapeScope::with_active(|t| t.input(0.03));
+    let before = TapeScope::with_active(|t| t.len());
+    for bad in [0., -1., f64::NAN, f64::INFINITY] {
+        let result =
+            engine.price_gbm_on_curve::<_, true>(&p, TapeVar::one(), TapeVar::zero(), |t| {
+                if t == 1. {
+                    TapeVar::from_f64(bad)
+                } else {
+                    (-rate * t).exp()
+                }
+            });
+        assert!(result.is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    }
+    p.ops.insert(0, OpCode::Add);
+    assert!(
+        engine
+            .price_gbm_on_curve::<_, false>(&p, 1., 0., |_| 1.)
+            .is_err()
+    );
+    p.ops.remove(0);
+    p.num_vars = usize::MAX;
+    assert!(
+        engine
+            .price_gbm_on_curve::<_, false>(&p, 1., 0., |_| 1.)
+            .is_err()
+    );
+}
+
+#[test]
+fn legacy_autocall_keeps_cubic_survival_as_a_separate_cashflow_weight() {
+    type D = Dual2<1>;
+    let p = BytecodeProgram {
+        ops: vec![
+            OpCode::BeginStep { step_idx: 0 },
+            OpCode::LoadSpot,
+            OpCode::LoadConst(0.),
+            OpCode::Autocall {
+                barrier: 100.,
+                half_width: 1.,
+                discount_time: 0.,
+            },
+            OpCode::LoadConst(1e20),
+            OpCode::Pay { discount_time: 0. },
+        ],
+        times: vec![0.],
+        num_vars: 0,
+    };
+    let x = D::variable(101_f64.next_down(), 0);
+    let mark = p
+        .try_eval_path(&[x], D::zero(), &mut [], &mut Vec::new())
+        .unwrap();
+    // Remaining mass = 3t²−2t³ where t is half the distance from the edge.
+    let t = (101. - x.val) * 0.5;
+    for (got, reference) in [
+        (mark.val, 1e20 * t * t * (3. - 2. * t)),
+        (mark.d1[0], -3e20 * t * (1. - t)),
+        (mark.d2[0][0], 1.5e20 * (1. - 2. * t)),
+    ] {
+        assert!(
+            (got / reference - 1.).abs() < 1e-14,
+            "{got:e} vs {reference:e}"
+        );
     }
 }

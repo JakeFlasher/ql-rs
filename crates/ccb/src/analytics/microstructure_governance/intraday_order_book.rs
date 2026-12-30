@@ -1,5 +1,6 @@
-use crate::analytics::common::all_finite;
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use crate::analytics::CbAnalyticsContext;
+use crate::analytics::common::{all_finite, validated_bridge};
+use ql_ad::ScaledJetCoeff as Wide;
 use serde::{Deserialize, Serialize};
 
 /// Shanghai and Shenzhen convertible-bond trading venues.
@@ -47,8 +48,7 @@ impl CbMicrostructureSpec {
         equity_stamp_duty_rate: f64,
         overnight_equity_volatility_daily: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             venue,
             is_ipo_first_day,
@@ -84,12 +84,21 @@ pub struct CbMicrostructureReport {
     pub unhedged_t1_delivery_var95_bps: f64,
 }
 
-/// Evaluate Chinese CB price cages, temporary suspensions, and conversion
-/// arbitrage frictions for an SSE or SZSE quote.
+/// Continuous-session snapshot under the March 2025 SSE/SZSE CB rules,
+/// arts. 15–17. The listing reference is the issue price. With no bid,
+/// ask, clock or crossing history, use the last print on both sides and
+/// assume the first qualifying print before 14:57. Daily locks take priority.
+/// For a mark outside the full-day order limits, anchor the continuous
+/// cage to the nearest admissible print.
+///
+/// Both exchanges accept full-price orders (art. 5). This clean-price
+/// scenario lacks prior accrual, so the bands and round-trip proxy use
+/// clean quotes rounded to 0.001 for the price limits. Conversion uses the
+/// dirty purchase, with stock fees and stamp duty on the parity proceeds.
 pub fn evaluate_chinese_cb_trading_microstructure(
     spec: &CbMicrostructureSpec,
 ) -> Result<CbMicrostructureReport, crate::errors::CcbError> {
-    let finite = [
+    let finite = all_finite(&[
         spec.previous_close_clean_price,
         spec.current_clean_price,
         spec.accrued_interest,
@@ -99,9 +108,7 @@ pub fn evaluate_chinese_cb_trading_microstructure(
         spec.equity_commission_rate,
         spec.equity_stamp_duty_rate,
         spec.overnight_equity_volatility_daily,
-    ]
-    .iter()
-    .all(|value| value.is_finite());
+    ]);
     if !finite
         || spec.previous_close_clean_price <= 0.0
         || spec.current_clean_price <= 0.0
@@ -117,55 +124,73 @@ pub fn evaluate_chinese_cb_trading_microstructure(
             "Chinese CB microstructure inputs are outside their finite domain".into(),
         ));
     }
-    let round_tick = |value: f64| (value * 1_000.0).round() / 1_000.0;
-    let first_upward_suspension_price = round_tick(spec.previous_close_clean_price * 1.20);
-    let second_upward_suspension_price = round_tick(spec.previous_close_clean_price * 1.30);
-    let first_downward_suspension_price = round_tick(spec.previous_close_clean_price * 0.80);
-    let second_downward_suspension_price = round_tick(spec.previous_close_clean_price * 0.70);
-    let (daily_upper_limit_price, daily_lower_limit_price) = if spec.is_ipo_first_day {
+    let ticks = |value: f64| {
+        if value <= 0.001 {
+            return Ok(1);
+        }
+        let (q, r, d) = crate::state::tick_quotient(value, 3)
+            .ok_or(crate::errors::CbPricingError::NonFiniteResult)?;
+        i64::try_from((q + u128::from(r >= d.div_ceil(2))).max(1))
+            .map_err(|_| crate::errors::CbPricingError::NonFiniteResult)
+    };
+    let reference = ticks(spec.previous_close_clean_price)?;
+    let [low, high] = crate::w16_daily_band(reference, spec.is_ipo_first_day, None)
+        .map_err(|_| crate::errors::CbPricingError::NonFiniteResult)?;
+    let price = |v: u128| v.max(1) as f64 / 1000.;
+    let issue = reference as u128;
+    let first_upward_suspension_price = price((issue * 12).div_ceil(10));
+    let second_upward_suspension_price = price((issue * 13).div_ceil(10));
+    let first_downward_suspension_price = price(issue * 8 / 10);
+    let second_downward_suspension_price = price(issue * 7 / 10);
+    let daily_lower_limit_price = price(low as u128);
+    let daily_upper_limit_price = price(high as u128);
+    let (order_cage_lower_price, order_cage_upper_price) = if spec.is_ipo_first_day {
+        let (mut floor, mut cap) = (low as u128, high as u128);
+        if spec.venue == ChineseCbExchangeVenue::ShenzhenSzse {
+            // The unrounded full-day order limits also apply at SZSE.
+            floor = floor.max((issue * 567).div_ceil(1000));
+            cap = cap.min(issue * 1573 / 1000);
+        }
+        let last = ticks(spec.current_clean_price.clamp(price(floor), price(cap)))? as u128;
         (
-            round_tick(spec.previous_close_clean_price * 1.573),
-            round_tick(spec.previous_close_clean_price * 0.567),
+            price(floor.max((last * 9).div_ceil(10))),
+            price(cap.min(last * 11 / 10)),
         )
     } else {
-        (
-            first_upward_suspension_price,
-            first_downward_suspension_price,
-        )
+        (daily_lower_limit_price, daily_upper_limit_price)
     };
-    let order_cage_lower_price =
-        round_tick(spec.current_clean_price * 0.90).max(daily_lower_limit_price);
-    let order_cage_upper_price =
-        round_tick(spec.current_clean_price * 1.10).min(daily_upper_limit_price);
-    let trading_regime_status = if spec.current_clean_price >= daily_upper_limit_price - 1e-6
-        || spec.current_clean_price <= daily_lower_limit_price + 1e-6
+    let trading_regime_status = if spec.current_clean_price >= daily_upper_limit_price
+        || spec.current_clean_price <= daily_lower_limit_price
     {
         CbTradingRegimeStatus::LockedAtDailyLimit
     } else if spec.is_ipo_first_day
-        && (spec.current_clean_price >= second_upward_suspension_price - 1e-6
-            || spec.current_clean_price <= second_downward_suspension_price + 1e-6)
+        && (spec.current_clean_price >= second_upward_suspension_price
+            || spec.current_clean_price <= second_downward_suspension_price)
     {
         CbTradingRegimeStatus::SuspendedUntil1457At30Pct
     } else if spec.is_ipo_first_day
-        && (spec.current_clean_price >= first_upward_suspension_price - 1e-6
-            || spec.current_clean_price <= first_downward_suspension_price + 1e-6)
+        && (spec.current_clean_price >= first_upward_suspension_price
+            || spec.current_clean_price <= first_downward_suspension_price)
     {
         CbTradingRegimeStatus::FirstSuspension30MinAt20Pct
     } else {
         CbTradingRegimeStatus::NormalContinuousTrading
     };
     let t0_round_trip_breakeven_rmb =
-        2.0 * spec.current_clean_price * spec.cb_commission_rate + 0.001;
-    let parity = (100.0 / spec.conversion_price) * spec.current_spot_price;
-    let raw_conversion_discount_bps =
-        (parity - spec.current_clean_price) / spec.current_clean_price * 1e4;
-    let total_cost_bps =
-        (spec.cb_commission_rate + spec.equity_commission_rate + spec.equity_stamp_duty_rate) * 1e4;
-    let net_locked_conversion_arb_edge_bps = raw_conversion_discount_bps - total_cost_bps;
-    let unhedged_t1_delivery_var95_bps = 1.6448536269514722
-        * spec.overnight_equity_volatility_daily
-        * (parity / spec.current_clean_price)
-        * 1e4;
+        2.0 * (spec.current_clean_price * spec.cb_commission_rate) + 0.001;
+    let purchase = Wide::from_f64(spec.current_clean_price) + Wide::from_f64(spec.accrued_interest);
+    let proceeds =
+        Wide::from_f64(100.) * spec.current_spot_price / spec.conversion_price / purchase;
+    let gross = proceeds - Wide::from_f64(1.);
+    let raw_conversion_discount_bps = (gross * 1e4).to_f64();
+    let net_locked_conversion_arb_edge_bps = ((gross
+        - Wide::from_f64(spec.cb_commission_rate)
+        - proceeds * spec.equity_commission_rate
+        - proceeds * spec.equity_stamp_duty_rate)
+        * 1e4)
+        .to_f64();
+    let unhedged_t1_delivery_var95_bps =
+        (proceeds * spec.overnight_equity_volatility_daily * 1.6448536269514722 * 1e4).to_f64();
     let outputs = [
         daily_lower_limit_price,
         daily_upper_limit_price,
@@ -231,6 +256,20 @@ pub struct CbIntradayMicrostructureReport {
     pub net_t0_stat_arb_edge_bps: f64,
 }
 
+// Signed depth over total depth. Gross depth can exceed f64 even though
+// each volume is finite and the imbalance lies in [-1,1].
+fn imbalance(book: impl IntoIterator<Item = (f64, f64)>) -> f64 {
+    let (mut net, mut gross) = (Wide::ZERO, Wide::ZERO);
+    for (bid, ask) in book {
+        let (b, a) = (Wide::from_f64(bid), Wide::from_f64(ask));
+        net = net + (b - a);
+        gross = gross + (b + a);
+    }
+    (net / gross).to_f64()
+}
+
+/// Two marginal slopes with intercept, fitted separately on the current and
+/// lagged stock return. A constant predictor has no identifiable slope.
 pub fn evaluate_cb_intraday_lead_lag_and_t0_stat_arb(
     spec: &CbIntradayMicrostructureSpec,
 ) -> Result<CbIntradayMicrostructureReport, crate::errors::CcbError> {
@@ -283,52 +322,32 @@ pub fn evaluate_cb_intraday_lead_lag_and_t0_stat_arb(
     }
 
     let n = spec.observations.len() as f64;
-    let mut mean_lagged_stock = 0.0;
-    let mut mean_current_stock = 0.0;
-    let mut mean_current_cb = 0.0;
-    let mut total_bid = 0.0;
-    let mut total_ask = 0.0;
-    for observation in &spec.observations {
-        mean_lagged_stock += observation.lagged_stock_return;
-        mean_current_stock += observation.current_stock_return;
-        mean_current_cb += observation.current_cb_return;
-        total_bid += observation.cb_bid_volume;
-        total_ask += observation.cb_ask_volume;
-    }
-    mean_lagged_stock /= n;
-    mean_current_stock /= n;
-    mean_current_cb /= n;
-    let mut lagged_variance_sum = 0.0;
-    let mut current_variance_sum = 0.0;
-    let mut lagged_covariance_sum = 0.0;
-    let mut contemporaneous_covariance_sum = 0.0;
-    for observation in &spec.observations {
-        let lagged_centered = observation.lagged_stock_return - mean_lagged_stock;
-        let current_centered = observation.current_stock_return - mean_current_stock;
-        let cb_centered = observation.current_cb_return - mean_current_cb;
-        lagged_variance_sum += lagged_centered * lagged_centered;
-        current_variance_sum += current_centered * current_centered;
-        lagged_covariance_sum += lagged_centered * cb_centered;
-        contemporaneous_covariance_sum += current_centered * cb_centered;
-    }
-    let sample_denominator = n - 1.0;
-    let lagged_sample_variance = lagged_variance_sum / sample_denominator;
-    let current_sample_variance = current_variance_sum / sample_denominator;
-    let lagged_sample_covariance = lagged_covariance_sum / sample_denominator;
-    let contemporaneous_sample_covariance = contemporaneous_covariance_sum / sample_denominator;
-    if !lagged_sample_variance.is_finite()
-        || !current_sample_variance.is_finite()
-        || lagged_sample_variance <= 1e-12
-        || current_sample_variance <= 1e-12
-    {
-        return Err(crate::errors::CcbError::InvalidRequest(
-            "intraday stock return sample variance must be positive".into(),
-        ));
-    }
-    let contemporaneous_pass_through_beta =
-        contemporaneous_sample_covariance / current_sample_variance;
-    let lagged_stock_lead_beta = lagged_sample_covariance / lagged_sample_variance;
-    let aggregate_order_book_imbalance = (total_bid - total_ask) / (total_bid + total_ask);
+    let slope = |feature: fn(&CbIntradayLeadLagObservation) -> f64| {
+        let start = &spec.observations[0];
+        let (mut sx, mut sy, mut xx, mut xy) = (Wide::ZERO, Wide::ZERO, Wide::ZERO, Wide::ZERO);
+        for obs in &spec.observations {
+            let x = Wide::from_f64(feature(obs)) - Wide::from_f64(feature(start));
+            let y = Wide::from_f64(obs.current_cb_return) - Wide::from_f64(start.current_cb_return);
+            sx = sx + x;
+            sy = sy + y;
+            xx = xx + x * x;
+            xy = xy + x * y;
+        }
+        let variance = xx * n - sx * sx;
+        if variance.is_zero() {
+            return Err(crate::errors::CcbError::InvalidRequest(
+                "intraday stock return sample variance must be positive".into(),
+            ));
+        }
+        Ok(((xy * n - sx * sy) / variance).to_f64())
+    };
+    let contemporaneous_pass_through_beta = slope(|o| o.current_stock_return)?;
+    let lagged_stock_lead_beta = slope(|o| o.lagged_stock_return)?;
+    let aggregate_order_book_imbalance = imbalance(
+        spec.observations
+            .iter()
+            .map(|o| (o.cb_bid_volume, o.cb_ask_volume)),
+    );
     let is_stock_at_limit_up_lock =
         spec.latest_stock_intraday_return >= spec.stock_daily_limit_up_pct - 0.002;
     let limit_up_spillover_premium_expansion_bps = if is_stock_at_limit_up_lock {
@@ -345,7 +364,8 @@ pub fn evaluate_cb_intraday_lead_lag_and_t0_stat_arb(
         .expect("observation count validated above");
     let latest_basis_dislocation_bps = 10_000.0
         * (last.current_cb_return - spec.theoretical_equity_delta * last.current_stock_return);
-    let lead_lag_momentum_bps = 10_000.0 * lagged_stock_lead_beta * last.current_stock_return;
+    let lead_lag_momentum_bps =
+        (Wide::from_f64(lagged_stock_lead_beta) * last.current_stock_return * 10_000.).to_f64();
     let obi_pressure_bps = 15.0 * aggregate_order_book_imbalance;
     let mean_reversion_pull_bps = -0.35 * latest_basis_dislocation_bps;
     let expected_next_bar_cb_return_bps = lead_lag_momentum_bps
@@ -364,7 +384,7 @@ pub fn evaluate_cb_intraday_lead_lag_and_t0_stat_arb(
         expected_next_bar_cb_return_bps,
         net_t0_stat_arb_edge_bps,
     };
-    if [
+    if !all_finite(&[
         report.contemporaneous_pass_through_beta,
         report.lagged_stock_lead_beta,
         report.aggregate_order_book_imbalance,
@@ -372,10 +392,7 @@ pub fn evaluate_cb_intraday_lead_lag_and_t0_stat_arb(
         report.latest_basis_dislocation_bps,
         report.expected_next_bar_cb_return_bps,
         report.net_t0_stat_arb_edge_bps,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidRequest(
             "intraday microstructure result is non-finite".into(),
         ));
@@ -414,26 +431,17 @@ pub struct CbIntradayT0VsOvernightCarryReport {
 pub fn evaluate_cb_intraday_t0_vs_overnight_gap_carry_attribution(
     spec: &CbIntradayT0VsOvernightCarrySpec,
 ) -> Result<CbIntradayT0VsOvernightCarryReport, crate::errors::CcbError> {
-    if !spec.previous_close_cb_price_100.is_finite()
-        || !(70.0..=400.0).contains(&spec.previous_close_cb_price_100)
-        || !spec.today_open_cb_price_100.is_finite()
+    if !(70.0..=400.0).contains(&spec.previous_close_cb_price_100)
         || !(70.0..=400.0).contains(&spec.today_open_cb_price_100)
         || !spec.intraday_peak_cb_price_100.is_finite()
         || !(spec.today_open_cb_price_100..=500.0).contains(&spec.intraday_peak_cb_price_100)
         || !spec.today_close_cb_price_100.is_finite()
         || !(70.0..=spec.intraday_peak_cb_price_100).contains(&spec.today_close_cb_price_100)
-        || !spec.stock_limit_up_seal_success_probability.is_finite()
         || !(0.0..=1.0).contains(&spec.stock_limit_up_seal_success_probability)
-        || !spec.cb_return_if_stock_seals_limit_up.is_finite()
         || !(0.0..=0.30).contains(&spec.cb_return_if_stock_seals_limit_up)
-        || !spec.cb_drawdown_if_stock_limit_up_breaks.is_finite()
         || !(0.0..=0.30).contains(&spec.cb_drawdown_if_stock_limit_up_breaks)
         || spec.cb_drawdown_if_stock_limit_up_breaks <= 0.0
-        || !spec.t0_round_trip_commission_and_slippage_ratio.is_finite()
         || !(0.0..=0.02).contains(&spec.t0_round_trip_commission_and_slippage_ratio)
-        || !spec
-            .late_session_1450_liquidation_discount_ratio
-            .is_finite()
         || !(0.0..=0.05).contains(&spec.late_session_1450_liquidation_discount_ratio)
     {
         return Err(crate::errors::CcbError::InvalidMarketData(
@@ -480,7 +488,7 @@ pub fn evaluate_cb_intraday_t0_vs_overnight_gap_carry_attribution(
         closing_auction_discount_capture_expected_net_return,
         is_limit_up_t0_chase_positive_ev: limit_up_chase_expected_net_t0_return > 0.0,
     };
-    if [
+    if !all_finite(&[
         report.realized_overnight_gap_return,
         report.realized_intraday_open_to_close_return,
         report.realized_close_to_close_total_return,
@@ -491,10 +499,7 @@ pub fn evaluate_cb_intraday_t0_vs_overnight_gap_carry_attribution(
         report.limit_up_chase_expected_net_t0_return,
         report.breakeven_stock_seal_probability,
         report.closing_auction_discount_capture_expected_net_return,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "intraday T+0 versus overnight carry result is non-finite".into(),
         ));
@@ -527,17 +532,14 @@ pub struct CbIntradaySuspensionCircuitBreakerReport {
     pub suspension_tier_code: u8,
 }
 
+/// Stylized hedge stress. A 20% move imposes a 30-minute hedge gap even
+/// on an ordinary day. The listing-day 30% scenario assumes a 120-minute
+/// gap without an observation clock. See [`evaluate_chinese_cb_trading_microstructure`]
+/// for the listing-only suspension rule.
 pub fn evaluate_cb_intraday_suspension_circuit_breaker_and_hedging_gap(
     spec: &CbIntradaySuspensionCircuitBreakerSpec,
 ) -> Result<CbIntradaySuspensionCircuitBreakerReport, crate::errors::CcbError> {
-    let valid = spec.prev_close_cb_price_yuan.is_finite()
-        && spec.intraday_cb_price_yuan.is_finite()
-        && spec.cb_effective_delta.is_finite()
-        && spec.cb_effective_gamma.is_finite()
-        && spec.underlying_stock_price_yuan.is_finite()
-        && spec.underlying_annualized_volatility.is_finite()
-        && spec.reopening_auction_bid_ask_widening_bps.is_finite()
-        && (50.0..=500.0).contains(&spec.prev_close_cb_price_yuan)
+    let valid = (50.0..=500.0).contains(&spec.prev_close_cb_price_yuan)
         && (50.0..=700.0).contains(&spec.intraday_cb_price_yuan)
         && (0.05..=1.0).contains(&spec.cb_effective_delta)
         && (0.0..=0.10).contains(&spec.cb_effective_gamma)
@@ -638,18 +640,7 @@ pub struct CbStockLimitUpSpilloverReport {
 pub fn evaluate_cb_stock_limit_up_spillover_and_t0_elasticity(
     spec: &CbStockLimitUpSpilloverSpec,
 ) -> Result<CbStockLimitUpSpilloverReport, crate::errors::CcbError> {
-    let finite_fields = [
-        spec.prev_close_stock_price_yuan,
-        spec.stock_daily_limit_up_rate,
-        spec.conversion_price_yuan,
-        spec.prev_close_cb_price_yuan,
-        spec.cb_daily_limit_up_rate,
-        spec.baseline_conversion_premium_rate,
-        spec.limit_up_seal_order_to_float_ratio,
-        spec.cb_to_stock_float_size_ratio,
-    ];
-    let valid = all_finite(&finite_fields)
-        && (1.0..=500.0).contains(&spec.prev_close_stock_price_yuan)
+    let valid = (1.0..=500.0).contains(&spec.prev_close_stock_price_yuan)
         && (0.05..=0.30).contains(&spec.stock_daily_limit_up_rate)
         && (1.0..=500.0).contains(&spec.conversion_price_yuan)
         && (70.0..=400.0).contains(&spec.prev_close_cb_price_yuan)
@@ -735,8 +726,7 @@ impl CbIntradayT0MicrostructureAlphaSpec {
         cb_intraday_return: f64,
         round_trip_execution_cost_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             current_cb_price_yuan: bridge.effective_dirty_price_per_100,
             intraday_cb_vwap_yuan,
@@ -795,8 +785,8 @@ pub fn evaluate_cb_intraday_t0_order_book_and_lead_lag_alpha(
         ));
     }
 
-    let order_book_imbalance_ratio = (spec.top5_bid_depth_lots - spec.top5_ask_depth_lots)
-        / (spec.top5_bid_depth_lots + spec.top5_ask_depth_lots);
+    let order_book_imbalance_ratio =
+        imbalance([(spec.top5_bid_depth_lots, spec.top5_ask_depth_lots)]);
     let stock_lead_cb_lag_basis_bps = (spec.theoretical_cb_delta
         * spec.underlying_stock_intraday_return
         - spec.cb_intraday_return)
@@ -869,8 +859,7 @@ impl CbIntradayVolatilityInterruptionAndOrderBookRefillSpec {
         resumption_imbalance_price_impact_slope: f64,
         round_trip_t0_friction_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             previous_close_dirty_price_per_100: bridge.effective_dirty_price_per_100,
             minutes_from_open_at_first_halt,
@@ -902,8 +891,9 @@ pub struct CbIntradayVolatilityInterruptionAndOrderBookRefillReport {
     pub net_post_halt_t0_continuation_edge_bps: f64,
 }
 
-/// Truncate the first halt at minute 237 and bound the resumption auction
-/// between 80% and 130% of the previous close, before deducting T+0 friction.
+/// The first halt lasts 30 clock minutes, with trading resuming after
+/// lunch or no later than 14:57. Trading minute 120 denotes 13:00.
+/// The supplied shock is applied in full to the bounded resumption auction.
 pub fn evaluate_cb_intraday_volatility_interruption_and_order_book_refill(
     spec: &CbIntradayVolatilityInterruptionAndOrderBookRefillSpec,
 ) -> Result<CbIntradayVolatilityInterruptionAndOrderBookRefillReport, crate::errors::CcbError> {
@@ -912,19 +902,7 @@ pub fn evaluate_cb_intraday_volatility_interruption_and_order_book_refill(
             "CB intraday volatility interruption and order book refill input is invalid".into(),
         )
     };
-    let valid = [
-        spec.previous_close_dirty_price_per_100,
-        spec.initial_halt_sealed_buy_par_million_yuan,
-        spec.halt_window_buy_order_cancellation_rate,
-        spec.queued_resumption_sell_par_million_yuan,
-        spec.stock_return_during_30min_halt,
-        spec.cb_to_stock_halt_pass_through_beta,
-        spec.resumption_imbalance_price_impact_slope,
-        spec.round_trip_t0_friction_bps,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (50.0..=400.0).contains(&spec.previous_close_dirty_price_per_100)
+    let valid = (50.0..=400.0).contains(&spec.previous_close_dirty_price_per_100)
         && (1..=230).contains(&spec.minutes_from_open_at_first_halt)
         && (1.0..=5_000.0).contains(&spec.initial_halt_sealed_buy_par_million_yuan)
         && (0.0..=0.99).contains(&spec.halt_window_buy_order_cancellation_rate)
@@ -938,7 +916,12 @@ pub fn evaluate_cb_intraday_volatility_interruption_and_order_book_refill(
     }
     let first_halt_20pct_price_per_100 = 1.20 * spec.previous_close_dirty_price_per_100;
     let second_halt_30pct_price_per_100 = 1.30 * spec.previous_close_dirty_price_per_100;
-    let resume_min = (spec.minutes_from_open_at_first_halt + 30).min(237);
+    let end = if spec.minutes_from_open_at_first_halt < 120 {
+        120
+    } else {
+        237
+    };
+    let resume_min = (spec.minutes_from_open_at_first_halt + 30).min(end);
     let first_halt_lost_trading_minutes = resume_min - spec.minutes_from_open_at_first_halt;
     let post_resumption_continuous_minutes_before_1457 = 237usize.saturating_sub(resume_min);
     let surviving_resumption_buy_par_million_yuan = spec.initial_halt_sealed_buy_par_million_yuan
@@ -956,8 +939,8 @@ pub fn evaluate_cb_intraday_volatility_interruption_and_order_book_refill(
         );
     let resumption_return_from_first_halt =
         expected_resumption_auction_price_per_100 / first_halt_20pct_price_per_100 - 1.0;
-    let triggers_immediate_30pct_second_halt_to_1457 =
-        expected_resumption_auction_price_per_100 >= second_halt_30pct_price_per_100 - 1e-9;
+    let triggers_immediate_30pct_second_halt_to_1457 = resume_min < 237
+        && expected_resumption_auction_price_per_100 >= second_halt_30pct_price_per_100 - 1e-9;
     let suffers_resumption_order_vacuum_gap_down = resumption_return_from_first_halt <= -0.03;
     let net_post_halt_t0_continuation_edge_bps =
         10_000.0 * resumption_return_from_first_halt - spec.round_trip_t0_friction_bps;
@@ -974,7 +957,7 @@ pub fn evaluate_cb_intraday_volatility_interruption_and_order_book_refill(
         suffers_resumption_order_vacuum_gap_down,
         net_post_halt_t0_continuation_edge_bps,
     };
-    if [
+    if !all_finite(&[
         report.first_halt_20pct_price_per_100,
         report.second_halt_30pct_price_per_100,
         report.surviving_resumption_buy_par_million_yuan,
@@ -982,10 +965,7 @@ pub fn evaluate_cb_intraday_volatility_interruption_and_order_book_refill(
         report.expected_resumption_auction_price_per_100,
         report.resumption_return_from_first_halt,
         report.net_post_halt_t0_continuation_edge_bps,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)
@@ -1020,8 +1000,7 @@ impl CbClosingCallAuctionTailSnipingAndVwapAnchorGameSpec {
         stakeholder_protected_clause_economic_value_million_yuan: f64,
         tail_sniping_t1_reversal_haircut_pct: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let candidate = Self {
             pre_auction_1457_stock_price_yuan: ctx.market.spot,
             pre_auction_intraday_vwap_yuan,
@@ -1063,20 +1042,7 @@ pub fn evaluate_cb_closing_call_auction_tail_sniping_and_vwap_anchor_game(
             "CB closing call auction tail sniping and VWAP anchor game input is invalid".into(),
         )
     };
-    let valid = [
-        spec.pre_auction_1457_stock_price_yuan,
-        spec.pre_auction_intraday_vwap_yuan,
-        spec.pre_auction_cumulative_volume_million_shares,
-        spec.current_conversion_price_yuan,
-        spec.clause_trigger_ratio_of_conversion_price,
-        spec.closing_auction_unpaired_book_depth_million_shares,
-        spec.auction_clearing_price_impact_elasticity,
-        spec.stakeholder_protected_clause_economic_value_million_yuan,
-        spec.tail_sniping_t1_reversal_haircut_pct,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (0.5..=500.0).contains(&spec.pre_auction_1457_stock_price_yuan)
+    let valid = (0.5..=500.0).contains(&spec.pre_auction_1457_stock_price_yuan)
         && (0.5..=500.0).contains(&spec.pre_auction_intraday_vwap_yuan)
         && (0.5..=10_000.0).contains(&spec.pre_auction_cumulative_volume_million_shares)
         && (0.5..=500.0).contains(&spec.current_conversion_price_yuan)
@@ -1133,7 +1099,7 @@ pub fn evaluate_cb_closing_call_auction_tail_sniping_and_vwap_anchor_game(
         net_clause_defense_benefit_to_cost_ratio,
         is_tail_sniping_incentive_rational,
     };
-    if ![
+    if !all_finite(&[
         report.clause_target_closing_stock_price_yuan,
         report.pre_auction_price_gap_to_target_pct,
         report.required_closing_auction_order_million_shares,
@@ -1143,10 +1109,7 @@ pub fn evaluate_cb_closing_call_auction_tail_sniping_and_vwap_anchor_game(
         report.vwap_reset_floor_distortion_yuan,
         report.expected_t1_reversal_execution_cost_million_yuan,
         report.net_clause_defense_benefit_to_cost_ratio,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)
@@ -1181,8 +1144,7 @@ pub struct CbCrossDayTPlus0CarryOvernightGapRiskAndPositionSizingReport {
 impl CbCrossDayTPlus0CarryOvernightGapRiskAndPositionSizingSpec {
     /// Build a validated carry scenario using the market's annualized equity volatility.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let eod_cb_dirty_price_per_100 = bridge.effective_dirty_price_per_100.clamp(70.0, 350.0);
         let eod_parity_per_100 = bridge.parity_per_100.clamp(30.0, 320.0);
         let excess_prem = (eod_cb_dirty_price_per_100 - eod_parity_per_100).max(0.0);
@@ -1337,8 +1299,7 @@ impl CbIntradayLevel2OrderBookImbalanceAndHiddenIcebergSweepExecutionSpec {
     /// iceberg, order, cancellation and alpha inputs are illustrative defaults,
     /// not a live order book or verified exchange fee schedule.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             cb_mid_price_per_100: bridge.effective_dirty_price_per_100.clamp(60.0, 500.0),
             bid_ask_spread_bps: 5.0,
@@ -1385,20 +1346,7 @@ pub fn evaluate_cb_intraday_level2_order_book_imbalance_and_hidden_iceberg_sweep
             "CB intraday Level-2 order book imbalance and iceberg sweep input is invalid".into(),
         )
     };
-    let valid = [
-        spec.cb_mid_price_per_100,
-        spec.bid_ask_spread_bps,
-        spec.top10_visible_bid_depth_lots,
-        spec.top10_visible_ask_depth_lots,
-        spec.estimated_hidden_iceberg_replenishment_ratio,
-        spec.target_parent_order_lots,
-        spec.account_intraday_order_cancellation_rate,
-        spec.exchange_cancellation_fee_surcharge_threshold,
-        spec.intraday_short_term_alpha_decay_bps_per_slice,
-    ]
-    .iter()
-    .all(|v| v.is_finite())
-        && (60.0..=500.0).contains(&spec.cb_mid_price_per_100)
+    let valid = (60.0..=500.0).contains(&spec.cb_mid_price_per_100)
         && (0.5..=150.0).contains(&spec.bid_ask_spread_bps)
         && (10.0..=500_000.0).contains(&spec.top10_visible_bid_depth_lots)
         && (10.0..=500_000.0).contains(&spec.top10_visible_ask_depth_lots)
@@ -1457,7 +1405,7 @@ pub fn evaluate_cb_intraday_level2_order_book_imbalance_and_hidden_iceberg_sweep
         total_sliced_execution_implementation_shortfall_bps,
         recommends_sliced_twap_over_immediate_sweep,
     };
-    if ![
+    if !all_finite(&[
         report.top10_order_book_imbalance_ratio,
         report.effective_liquidity_depth_with_iceberg_lots,
         report.immediate_sweep_book_walk_slippage_bps,
@@ -1465,10 +1413,7 @@ pub fn evaluate_cb_intraday_level2_order_book_imbalance_and_hidden_iceberg_sweep
         report.sliced_execution_alpha_decay_cost_bps,
         report.programmatic_differential_fee_surcharge_bps,
         report.total_sliced_execution_implementation_shortfall_bps,
-    ]
-    .iter()
-    .all(|v| v.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)

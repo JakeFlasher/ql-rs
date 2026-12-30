@@ -2,6 +2,7 @@
 //! with exact Cholesky normal-equation reverse-mode VJP (`FrozenSurrogate` & `FullRegressionVjp`).
 
 use super::*;
+use crate::metrics::ExposureSum;
 
 // ===========================================================================
 // 3. Basis Derivatives & Differential Ridge Surrogate (Huge–Savine 2020)
@@ -55,66 +56,6 @@ pub(crate) fn eval_poly_1d_jet2<T: Real>(
     }
 }
 
-pub(crate) fn standardized_moments<T: Real>(
-    states: &[T],
-    n_paths: usize,
-    dim: usize,
-) -> (Vec<T>, Vec<T>, Vec<bool>) {
-    let inv_p = T::from_f64(1.0 / n_paths as f64);
-    let mut means = vec![T::zero(); dim];
-    for p in 0..n_paths {
-        let row = &states[p * dim..(p + 1) * dim];
-        for j in 0..dim {
-            means[j] += row[j];
-        }
-    }
-    for m in &mut means {
-        *m *= inv_p;
-    }
-    let mut vars = vec![T::zero(); dim];
-    for p in 0..n_paths {
-        let row = &states[p * dim..(p + 1) * dim];
-        for j in 0..dim {
-            let d = row[j] - means[j];
-            vars[j] += d * d;
-        }
-    }
-    let mut stds = vec![T::one(); dim];
-    let mut active = vec![false; dim];
-    for j in 0..dim {
-        let v = vars[j] * inv_p;
-        if v.val() > 1e-24 {
-            stds[j] = v.sqrt();
-            active[j] = true;
-        }
-    }
-    (means, stds, active)
-}
-
-pub(crate) fn cholesky_ridge_factor<T: Real>(
-    gram: &[T],
-    nb: usize,
-    ridge_nu: f64,
-    label: &str,
-) -> DynResult<(Vec<T>, f64)> {
-    let base_ridge = ridge_nu.max(1e-12);
-    let mut rg = vec![T::zero(); nb * nb];
-    for scale in [1.0, 1e2, 1e4, 1e6] {
-        let lam = base_ridge * scale;
-        let trial = TapeScope::rollback_on_err(|| {
-            rg.copy_from_slice(gram);
-            for i in 1..nb {
-                rg[i * nb + i] += T::from_f64(lam);
-            }
-            dense_cholesky_factor(&rg, nb, 1e-18)
-        });
-        if let Ok(lower) = trial {
-            return Ok((lower, lam));
-        }
-    }
-    Err(DynamicCapitalKvaError::SingularSurrogate(label.into()))
-}
-
 pub(crate) struct DiffSurrogateFit<T: Real> {
     pub(crate) means: Vec<T>,
     pub(crate) stds: Vec<T>,
@@ -157,9 +98,9 @@ pub fn try_fit_differential_cva_surrogate<T: Real>(
                 "n_paths and state_dim must be >= 1".into(),
             ));
         }
-        if states.len() != n_paths * state_dim
+        if n_paths.checked_mul(state_dim) != Some(states.len())
             || targets_y.len() != n_paths
-            || gradients_z.len() != n_paths * state_dim
+            || gradients_z.len() != states.len()
         {
             return Err(DynamicCapitalKvaError::InvalidInput(
                 "differential surrogate slice dimension mismatch".into(),
@@ -202,6 +143,19 @@ pub fn try_fit_differential_cva_surrogate<T: Real>(
             cfg,
             false,
         )?;
+        if fit
+            .means
+            .iter()
+            .chain(&fit.stds)
+            .chain(&fit.beta)
+            .chain(&fit.y_hat)
+            .chain(&fit.g_hat)
+            .any(|x| !x.all_lanes_finite())
+        {
+            return Err(DynamicCapitalKvaError::NonFinite(
+                "differential surrogate output".into(),
+            ));
+        }
         Ok(DifferentialSurrogateResult {
             means: fit.means,
             stds: fit.stds,
@@ -214,6 +168,18 @@ pub fn try_fit_differential_cva_surrogate<T: Real>(
     })
 }
 
+fn column_means<T: Real>(rows: &[T], dim: usize, inv_p: T) -> Vec<T> {
+    let mut sums = vec![ExposureSum::new(); dim];
+    for row in rows.chunks_exact(dim) {
+        for (sum, &v) in sums.iter_mut().zip(row) {
+            sum.push(v);
+        }
+    }
+    sums.into_iter()
+        .map(|s| s.per_path(inv_p, T::one()))
+        .collect()
+}
+
 pub(crate) fn fit_diff_surrogate_internal<T: Real>(
     states: &[T],
     n_paths: usize,
@@ -224,7 +190,8 @@ pub(crate) fn fit_diff_surrogate_internal<T: Real>(
     also_factor_primal: bool,
 ) -> DynResult<DiffSurrogateFit<T>> {
     let inv_p = T::from_f64(1.0 / n_paths as f64);
-    let (means, stds, active) = standardized_moments(states, n_paths, dim);
+    let (means, stds, active) =
+        standardized_feature_moments(n_paths, dim, |p, j| states[p * dim + j]);
     let any_active = active.iter().any(|&a| a);
     let alpha_w: Vec<f64> = (0..dim)
         .map(|j| {
@@ -236,21 +203,8 @@ pub(crate) fn fit_diff_surrogate_internal<T: Real>(
         .collect();
 
     if !any_active {
-        let y_mean = targets_y.iter().copied().fold(T::zero(), |a, x| a + x) * inv_p;
-        let mut g_mean = vec![T::zero(); dim];
-        for p in 0..n_paths {
-            let row = &gradients_z[p * dim..(p + 1) * dim];
-            for j in 0..dim {
-                g_mean[j] += row[j];
-            }
-        }
-        for g in &mut g_mean {
-            *g *= inv_p;
-        }
-        let mut g_hat = vec![T::zero(); n_paths * dim];
-        for p in 0..n_paths {
-            g_hat[p * dim..(p + 1) * dim].copy_from_slice(&g_mean);
-        }
+        let y_mean = path_mean(targets_y, inv_p);
+        let g_hat = column_means(gradients_z, dim, inv_p).repeat(n_paths);
         return Ok(DiffSurrogateFit {
             means,
             stds,
@@ -272,7 +226,8 @@ pub(crate) fn fit_diff_surrogate_internal<T: Real>(
         });
     }
 
-    let multi_indices = generate_multi_indices(dim, cfg.degree, &active);
+    let multi_indices =
+        generate_multi_indices::<T>(cfg.degree, &active, states.len(), states.len())?;
     let nb = multi_indices.len();
     let stride = cfg.degree + 1;
     let mut z_std = vec![T::zero(); n_paths * dim];
@@ -287,14 +242,15 @@ pub(crate) fn fit_diff_surrogate_internal<T: Real>(
     } else {
         Vec::new()
     };
-    let mut rhs = vec![T::zero(); nb];
+    let mut rhs = vec![ExposureSum::new(); nb];
 
     for p in 0..n_paths {
         let s_off = p * dim;
         for j in 0..dim {
             let p_off = (p * dim + j) * stride;
             if active[j] {
-                let z = (states[s_off + j] - means[j]) / stds[j];
+                let z =
+                    crate::cam_amc_cube::standardized_value(states[s_off + j], means[j], stds[j]);
                 z_std[s_off + j] = z;
                 eval_poly_1d_jet2(
                     z,
@@ -336,7 +292,7 @@ pub(crate) fn fit_diff_surrogate_internal<T: Real>(
         let yp = targets_y[p];
         for i in 0..nb {
             let pi = phi_row[i];
-            rhs[i] += pi * yp;
+            rhs[i].push(pi * yp);
             for k in 0..=i {
                 let g_ik = pi * phi_row[k];
                 gram[i * nb + k] += g_ik;
@@ -365,7 +321,7 @@ pub(crate) fn fit_diff_surrogate_internal<T: Real>(
                     if di.val() == 0.0 && !di.has_nonzero_derivative_lanes() {
                         continue;
                     }
-                    rhs[i] += w_r * di * zp;
+                    rhs[i].push(w_r * di * zp);
                     for k in 0..=i {
                         let dk = d_row[k];
                         if dk.val() != 0.0 || dk.has_nonzero_derivative_lanes() {
@@ -378,7 +334,6 @@ pub(crate) fn fit_diff_surrogate_internal<T: Real>(
     }
 
     for i in 0..nb {
-        rhs[i] *= inv_p;
         for k in 0..=i {
             let v = gram[i * nb + k] * inv_p;
             gram[i * nb + k] = v;
@@ -391,24 +346,21 @@ pub(crate) fn fit_diff_surrogate_internal<T: Real>(
         }
     }
 
-    let (lower, _) = cholesky_ridge_factor(
-        &gram,
-        nb,
-        cfg.ridge_nu,
-        "differential surrogate Gram matrix not SPD",
-    )?;
+    let factor = |matrix: &[T], label: &str| {
+        cholesky_with_ridge_ladder(matrix, nb, cfg.ridge_nu)
+            .ok_or_else(|| DynamicCapitalKvaError::SingularSurrogate(label.into()))
+    };
+    let lower = factor(&gram, "differential surrogate Gram matrix not SPD")?;
     let lower_primal = if also_factor_primal {
-        cholesky_ridge_factor(
-            &gram_primal,
-            nb,
-            cfg.ridge_nu,
-            "primal surrogate Gram matrix not SPD",
-        )?
-        .0
+        factor(&gram_primal, "primal surrogate Gram matrix not SPD")?
     } else {
         Vec::new()
     };
-    let beta = dense_cholesky_solve(&lower, &rhs, nb);
+    let values: Vec<_> = rhs
+        .into_iter()
+        .map(|s| s.per_path_with_zeros(inv_p))
+        .collect();
+    let beta = dense_cholesky_solve(&lower, &values, nb);
 
     let mut y_hat = vec![T::zero(); n_paths];
     let mut g_hat = vec![T::zero(); n_paths * dim];
@@ -462,22 +414,23 @@ pub(crate) fn project_on_primal_basis<T: Real>(
 ) -> (Vec<T>, Vec<T>) {
     let inv_p = T::from_f64(1.0 / n_paths as f64);
     if fit.deterministic {
-        let m = targets.iter().copied().fold(T::zero(), |a, x| a + x) * inv_p;
+        let m = path_mean(targets, inv_p);
         return (vec![m], vec![m; n_paths]);
     }
     let nb = fit.multi_indices.len();
-    let mut rhs = vec![T::zero(); nb];
+    let mut rhs = vec![ExposureSum::new(); nb];
     for p in 0..n_paths {
         let row = &fit.phi[p * nb..(p + 1) * nb];
         let yp = targets[p];
         for b in 0..nb {
-            rhs[b] += row[b] * yp;
+            rhs[b].push(row[b] * yp);
         }
     }
-    for r in &mut rhs {
-        *r *= inv_p;
-    }
-    let coeffs = dense_cholesky_solve(&fit.lower_primal, &rhs, nb);
+    let values: Vec<_> = rhs
+        .into_iter()
+        .map(|s| s.per_path(inv_p, T::one()))
+        .collect();
+    let coeffs = dense_cholesky_solve(&fit.lower_primal, &values, nb);
     let mut fitted = vec![T::zero(); n_paths];
     for p in 0..n_paths {
         let row = &fit.phi[p * nb..(p + 1) * nb];
@@ -512,7 +465,7 @@ pub(crate) fn vjp_diff_surrogate_f64(
 
     if fit.deterministic {
         if mode == SurrogateAdjointMode::FullRegressionVjp {
-            let sy: f64 = bar_y_hat.iter().sum::<f64>() * inv_p;
+            let sy = path_mean(bar_y_hat, inv_p);
             bar_y.fill(sy);
             let mut sg = vec![0.0; dim];
             for p in 0..n_paths {
@@ -728,7 +681,7 @@ pub(crate) fn vjp_primal_projection_f64(
     let inv_p = 1.0 / n_paths as f64;
     if fit.deterministic {
         if mode == SurrogateAdjointMode::FullRegressionVjp {
-            let s = bar_fitted.iter().sum::<f64>() * inv_p;
+            let s = path_mean(bar_fitted, inv_p);
             for bt in bar_targets_out.iter_mut() {
                 *bt += s;
             }
@@ -864,26 +817,11 @@ pub(crate) fn project_trade_cva_surrogates<T: Real>(
 
     if fit.deterministic {
         for ti in 0..total_tr {
-            let mut ym = T::zero();
-            let mut gm = vec![T::zero(); dim];
-            let mut csm = [T::zero(); 5];
-            for p in 0..np {
-                let idx = (ti * nt + m) * np + p;
-                ym += y_tr[idx];
-                for j in 0..dim {
-                    gm[j] += z_tr[idx * dim + j];
-                }
-                for b in 0..5 {
-                    csm[b] += cs_tr[idx * 5 + b];
-                }
-            }
-            ym *= inv_p;
-            for g in &mut gm {
-                *g *= inv_p;
-            }
-            for c_s in &mut csm {
-                *c_s *= inv_p;
-            }
+            let start = (ti * nt + m) * np;
+            let end = start + np;
+            let ym = path_mean(&y_tr[start..end], inv_p);
+            let gm = column_means(&z_tr[start * dim..end * dim], dim, inv_p);
+            let csm = column_means(&cs_tr[start * 5..end * 5], 5, inv_p);
             for p in 0..np {
                 ty[ti * np + p] = ym;
                 tg[(ti * np + p) * dim..(ti * np + p + 1) * dim].copy_from_slice(&gm);
@@ -894,16 +832,17 @@ pub(crate) fn project_trade_cva_surrogates<T: Real>(
     }
 
     let nb = fit.multi_indices.len();
-    let mut rhs = vec![T::zero(); nb];
+    let mut rhs = vec![ExposureSum::new(); nb];
+    let mut values = vec![T::zero(); nb];
     let mut cs_buf = vec![T::zero(); np];
     for ti in 0..total_tr {
-        rhs.fill(T::zero());
+        rhs.fill(ExposureSum::new());
         for p in 0..np {
             let idx = (ti * nt + m) * np + p;
             let yp = y_tr[idx];
             let phi_row = &fit.phi[p * nb..(p + 1) * nb];
             for i in 0..nb {
-                rhs[i] += phi_row[i] * yp;
+                rhs[i].push(phi_row[i] * yp);
             }
             if cfg.lambda_diff > 0.0 {
                 for j in 0..dim {
@@ -918,15 +857,15 @@ pub(crate) fn project_trade_cva_surrogates<T: Real>(
                     let zp = z_tr[idx * dim + j];
                     let d_row = &fit.dphi_std[(p * dim + j) * nb..(p * dim + j + 1) * nb];
                     for i in 0..nb {
-                        rhs[i] += w_r * d_row[i] * zp;
+                        rhs[i].push(w_r * d_row[i] * zp);
                     }
                 }
             }
         }
-        for r in &mut rhs {
-            *r *= inv_p;
+        for (r, &sum) in values.iter_mut().zip(&rhs) {
+            *r = sum.per_path_with_zeros(inv_p);
         }
-        let bi = dense_cholesky_solve(&fit.lower, &rhs, nb);
+        let bi = dense_cholesky_solve(&fit.lower, &values, nb);
         for p in 0..np {
             let phi_row = &fit.phi[p * nb..(p + 1) * nb];
             let mut yh = T::zero();

@@ -205,21 +205,23 @@ impl DatedBondForward {
         income_clock: &DayCounter,
         npv_date: Option<Date>,
     ) -> Result<DatedBondForwardValuation<T>, DatedBondForwardError> {
-        let v = self
-            .contract
-            .price_from_spot_quote(
-                &mut &self.bond,
-                side.into(),
-                BondForwardQuote::Nominal(strike),
-                BondForwardQuote::Nominal(spot_quote),
-                repo_discount,
-                repo_clock,
-                income_discount,
-                income_clock,
-                npv_date,
-            )
-            .map_err(fixed_error)?;
-        self.legacy_value(v)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let v = self
+                .contract
+                .price_from_spot_quote(
+                    &mut &self.bond,
+                    side.into(),
+                    BondForwardQuote::Nominal(strike),
+                    BondForwardQuote::Nominal(spot_quote),
+                    repo_discount,
+                    repo_clock,
+                    income_discount,
+                    income_clock,
+                    npv_date,
+                )
+                .map_err(fixed_error)?;
+            self.legacy_value(v)
+        })
     }
 
     /// Price the bond forward when the underlying spot bond is valued on `bond_discount`,
@@ -242,22 +244,24 @@ impl DatedBondForward {
         income_clock: &DayCounter,
         npv_date: Option<Date>,
     ) -> Result<DatedBondForwardValuation<T>, DatedBondForwardError> {
-        let v = self
-            .contract
-            .price_multi_curve(
-                &mut &self.bond,
-                side.into(),
-                BondForwardQuote::Nominal(strike),
-                bond_discount,
-                bond_clock,
-                repo_discount,
-                repo_clock,
-                income_discount,
-                income_clock,
-                npv_date,
-            )
-            .map_err(fixed_error)?;
-        self.legacy_value(v)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let v = self
+                .contract
+                .price_multi_curve(
+                    &mut &self.bond,
+                    side.into(),
+                    BondForwardQuote::Nominal(strike),
+                    bond_discount,
+                    bond_clock,
+                    repo_discount,
+                    repo_clock,
+                    income_discount,
+                    income_clock,
+                    npv_date,
+                )
+                .map_err(fixed_error)?;
+            self.legacy_value(v)
+        })
     }
 
     /// Single-curve valuation (`bond_discount == repo_discount == income_discount`) at

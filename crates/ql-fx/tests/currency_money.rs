@@ -585,3 +585,14 @@ fn dual2_cross_rate_triangulation_gradients_and_hessians_match_central_fd() {
         }
     }
 }
+
+#[test]
+fn inverse_chain_retains_representable_rate_when_direct_product_overflows() {
+    let a = ExchangeRate::new(Currency::USD, Currency::EUR, 1e155).unwrap();
+    let b = ExchangeRate::new(Currency::JPY, Currency::USD, 1e155).unwrap();
+    let c = ExchangeRate::chain(&a, &b).unwrap();
+    assert_eq!((c.source(), c.target()), (Currency::EUR, Currency::JPY));
+    assert_eq!(c.rate(), 1e-310);
+    let amount = c.exchange(&Currency::EUR.amount(1e300)).unwrap();
+    assert!((amount.value() / 1e-10 - 1.).abs() < 5e-14);
+}

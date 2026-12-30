@@ -42,7 +42,7 @@ impl<T: Real> Pair<T> {
     // P(l < U <= h, V <= v), or V > v for an upper strip. Constant corners
     // need no inverse CDF. A zero-width *moving* strip still carries risk.
     fn strip(&self, l: T, h: T, v: T, upper: bool) -> Result<T, E> {
-        if (h - l).val() == 0. && !(h - l).has_nonzero_derivative_lanes() {
+        if h.same_value_and_risk(&l) {
             return Ok(T::zero());
         }
         if v.val() == 0. || v.val() == 1. {
@@ -84,6 +84,38 @@ fn log1p_over_x<T: Real>(x: T) -> T {
         x.ln_1p() / x
     }
 }
+// Factor out the smallest marginal in (sum q_i^-theta - n + 1)^(-1/theta).
+// The two expm1/log1p ratios retain the independence limit and both derivatives.
+pub(super) fn clayton_joint<T: Real>(probs: &[T], survival: &[T], theta: T) -> Result<(T, T), E> {
+    if !theta.all_lanes_finite() || theta.val() < 0.0 {
+        return Err(E::InvalidInput("invalid Clayton parameter"));
+    }
+    if probs.len() == 1 {
+        return Ok((probs[0], survival[0]));
+    }
+    if probs.iter().any(|q| q.val() == 0.0) {
+        return Ok((T::zero(), T::one()));
+    }
+    let logs: Vec<_> = probs
+        .iter()
+        .zip(survival)
+        .map(|(&p, &s)| if p.val() < 0.5 { p.ln() } else { (-s).ln_1p() })
+        .collect();
+    let (i, &min) = logs
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.val().total_cmp(&b.1.val()))
+        .unwrap();
+    let mut w = T::zero();
+    for (j, &l) in logs.iter().enumerate() {
+        if j != i {
+            w -= (theta * (min - l)).exp() * l * expm1_over_x_ad(theta * l);
+        }
+    }
+    let log_p = min - w * log1p_over_x(theta * w);
+    Ok((log_p.exp(), -log_p.exp_m1()))
+}
+
 fn softplus<T: Real>(x: T) -> T {
     if x.val() > 0. {
         x + (-x).exp().ln_1p()

@@ -1,6 +1,6 @@
 use ql_time::{
-    BitsetCalendar, BusinessDayConvention::Unadjusted, Date, DayCounter, IsmaSchedule, Period,
-    Schedule, ScheduleBuilder, TimeError,
+    BitsetCalendar, BusinessDayConvention, BusinessDayConvention::Unadjusted, Date,
+    DateGenerationRule, DayCounter, IsmaSchedule, Period, Schedule, ScheduleBuilder, TimeError,
 };
 use std::sync::Arc;
 fn d(y: i32, m: u8, k: u8) -> Date {
@@ -54,6 +54,102 @@ fn quasi_periods_cover_mixed_first_and_last_stubs() {
     assert!(dc.year_fraction(dates[3], outside, None, None).is_nan());
     assert_eq!(dc.year_fraction(outside, outside, None, None), 0.);
 }
+
+#[test]
+fn quarterly_schedule_covers_three_period_first_or_last_coupon() {
+    let start = d(2025, 1, 3);
+    let end = d(2026, 1, 3);
+    let tenor = Period::Months(3);
+    let builder = ScheduleBuilder::new(start, end, tenor, Arc::new(BitsetCalendar::weekend_only()))
+        .convention(Unadjusted);
+    for schedule in [
+        builder
+            .clone()
+            .first_date(Some(d(2025, 10, 3)))
+            .rule(DateGenerationRule::Forward),
+        builder
+            .next_to_last_date(Some(d(2025, 4, 3)))
+            .rule(DateGenerationRule::Backward),
+    ] {
+        let schedule = schedule.try_build().unwrap();
+        let dc = DayCounter::try_isma_schedule(&schedule, tenor).unwrap();
+        close(dc.try_year_fraction(start, end, None, None).unwrap(), 1.);
+        close(dc.year_fraction(end, start, None, None), -1.);
+        assert_eq!(dc.year_fraction_to_date(start, 0.75), Ok(d(2025, 10, 3)));
+        assert_eq!(dc.year_fraction_to_date(end, -0.75), Ok(d(2025, 4, 3)));
+    }
+}
+
+#[test]
+fn long_stubs_on_both_sides_keep_calendar_month_ends() {
+    let start = d(2023, 12, 10);
+    let end = d(2025, 8, 15);
+    let s = Schedule {
+        dates: [start, d(2024, 9, 30), d(2024, 12, 31), end]
+            .into_iter()
+            .collect(),
+        is_regular: [false, true, false].into_iter().collect(),
+        calendar: Arc::new(BitsetCalendar::weekend_only()),
+        convention: Unadjusted,
+        end_of_month: true,
+    };
+    let q = IsmaSchedule::from_schedule(&s, Period::Months(3)).unwrap();
+    let dates: Vec<_> = (0..=8)
+        .map(|k| d(2023, 9, 30).add_months(3 * k, true))
+        .collect();
+    assert_eq!(q.reference_dates(), dates);
+    let dc = DayCounter::ActActIsmaSchedule(q);
+    close(
+        dc.year_fraction(start, end, None, None),
+        21. / 368. + 1.5 + 46. / 368.,
+    );
+}
+
+#[test]
+fn quasi_coupons_must_progress_and_stay_within_schedule_limits() {
+    let mut calendar = BitsetCalendar::weekend_only();
+    for day in 3..10 {
+        calendar.add_holiday(d(2025, 1, day)).unwrap();
+    }
+    let mut s = Schedule {
+        dates: [d(2025, 1, 2), d(2025, 1, 10), d(2025, 1, 17)]
+            .into_iter()
+            .collect(),
+        is_regular: [false, true].into_iter().collect(),
+        calendar: Arc::new(calendar),
+        convention: BusinessDayConvention::Following,
+        end_of_month: false,
+    };
+    // The January 3 notional roll adjusts back onto its January 10 anchor.
+    let weeks = Period::Weeks(1);
+    assert!(matches!(
+        IsmaSchedule::from_schedule(&s, weeks),
+        Err(TimeError::InvalidSchedule(_))
+    ));
+    s.convention = Unadjusted;
+    // One million weekly periods plus the last scheduled week.
+    s.dates[0] = s.dates[1].add_days(-7_000_000);
+    assert!(matches!(
+        IsmaSchedule::from_schedule(&s, weeks),
+        Err(TimeError::InvalidSchedule(_))
+    ));
+
+    // Without an interior date a single double-length stub has one shared midpoint.
+    s.dates = [d(2025, 1, 3), d(2025, 7, 3)].into_iter().collect();
+    s.is_regular = [false].into_iter().collect();
+    let tenor = Period::Months(3);
+    let q = IsmaSchedule::from_schedule(&s, tenor).unwrap();
+    assert_eq!(
+        q.reference_dates(),
+        &[s.dates[0], d(2025, 4, 3), s.dates[1]]
+    );
+    s.dates[1] = d(2025, 10, 3);
+    assert!(matches!(
+        IsmaSchedule::from_schedule(&s, tenor),
+        Err(TimeError::InvalidSchedule(_))
+    ));
+}
+
 #[test]
 fn sub_month_period_uses_overlap_start_anniversary() {
     let cal = Arc::new(BitsetCalendar::weekend_only());

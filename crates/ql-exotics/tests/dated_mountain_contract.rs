@@ -314,6 +314,57 @@ fn invalid_units_duplicate_id_clock_and_publication_are_checked() {
 }
 
 #[test]
+fn log_projection_preserves_the_small_excess_over_a_rounded_reference() {
+    // exp(1) minus the nearest binary64, evaluated to 60 decimal digits.
+    let excess = 1.4456468917292501e-16;
+    for payoff in [
+        h(std::f64::consts::E),
+        Pay::Everest {
+            notional: 1.,
+            guarantee: -std::f64::consts::E,
+        },
+    ] {
+        let p = trade(1, 1, payoff);
+        let mut s = p.resolve(d(0), true, Today::Path, &[]).unwrap();
+        s.start_projection(&[1.]).unwrap();
+        s.observe_log_step(d(0), &[0.]).unwrap();
+        s.observe_log_step(d(1), &[1.]).unwrap();
+        close(s.fixed_cash().unwrap(), excess);
+    }
+
+    // exp(x) + exp(-x) - 2 = x² + O(x⁴).
+    let p = trade(
+        1,
+        2,
+        Pay::Pagoda {
+            roof: 1.,
+            participation: 1e40,
+        },
+    );
+    let mut s = p.resolve(d(0), true, Today::Path, &[]).unwrap();
+    s.start_projection(&[1.]).unwrap();
+    s.observe_log_step(d(0), &[0.]).unwrap();
+    s.observe_log_step(d(1), &[1e-20]).unwrap();
+    s.observe_log_step(d(2), &[-1e-20]).unwrap();
+    close(s.fixed_cash().unwrap(), 1.);
+}
+
+#[test]
+fn the_larger_seasoned_growth_wins_even_when_its_rounded_level_ties() {
+    let p = Trade::new(assets(2), d(0), vec![d(2)], d(3), h(0.)).unwrap();
+    let histories: Vec<_> = p
+        .assets()
+        .iter()
+        .map(|a| EquityFixings::try_new(&a.index, vec![(d(0), 1.)]).unwrap())
+        .collect();
+    let mut s = p.resolve(d(1), true, Today::Published, &histories).unwrap();
+    // The first quote exceeds exp(1.2000000000000002) by 4.6936e-17.
+    s.start_projection(&[3.320116922736548, 1.]).unwrap();
+    s.observe_log_step(d(2), &[0., 1.2000000000000002]).unwrap();
+    assert_eq!(s.locked_assets(), [0]);
+}
+
+#[test]
 fn log_projection_preserves_a_small_late_fixing_return_without_reskipping_history() {
     let p = trade(
         2,

@@ -38,6 +38,7 @@ use crate::sample_moments::AntitheticStats;
 use crate::{BridgeOrdering, SobolFamily};
 use core::fmt;
 use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
+use core::simd::num::SimdFloat;
 use ql_ad::{
     AdjointResult, CONST_IDX, F64x8, Real, SimdAdjointAccumulator, SimdAdjointResult, SimdReal,
     SimdTapeScope, TapeScope, TapeVar, TapeVar8,
@@ -548,9 +549,11 @@ trait AdNum:
     fn max_val(self, other: Self) -> Self;
     fn min_val(self, other: Self) -> Self;
     fn mul_f64(self, c: f64) -> Self;
-    fn add_f64(self, c: f64) -> Self;
     fn sub_f64(self, c: f64) -> Self;
     fn mul_shock(self, z: Self::Shock) -> Self;
+    fn lane(self, i: usize) -> f64;
+    fn local(self, f: impl Fn(usize, f64) -> (f64, f64)) -> Self;
+    fn apply_return(self, change: Self) -> Self;
     fn select_ge_zero_shock(cond: Self::Shock, pos: Self, neg: Self) -> Self;
 }
 
@@ -593,16 +596,21 @@ impl AdNum for f64 {
         self * c
     }
     #[inline(always)]
-    fn add_f64(self, c: f64) -> Self {
-        self + c
-    }
-    #[inline(always)]
     fn sub_f64(self, c: f64) -> Self {
         self - c
     }
     #[inline(always)]
     fn mul_shock(self, z: f64) -> Self {
         self * z
+    }
+    fn lane(self, _: usize) -> f64 {
+        self
+    }
+    fn local(self, f: impl Fn(usize, f64) -> (f64, f64)) -> Self {
+        f(0, self).0
+    }
+    fn apply_return(self, change: Self) -> Self {
+        crate::paths::spot_from_log_return(self, change)
     }
     #[inline(always)]
     fn select_ge_zero_shock(c: f64, p: Self, n: Self) -> Self {
@@ -649,16 +657,25 @@ impl AdNum for TapeVar<f64> {
         self * c
     }
     #[inline(always)]
-    fn add_f64(self, c: f64) -> Self {
-        self + c
-    }
-    #[inline(always)]
     fn sub_f64(self, c: f64) -> Self {
         self - c
     }
     #[inline(always)]
     fn mul_shock(self, z: f64) -> Self {
         self * z
+    }
+    fn lane(self, _: usize) -> f64 {
+        self.val
+    }
+    fn local(self, f: impl Fn(usize, f64) -> (f64, f64)) -> Self {
+        let (v, d) = f(0, self.val);
+        if self.idx == CONST_IDX {
+            return <Self as Real>::from_f64(v);
+        }
+        TapeScope::with_active(|t| t.record_unary(self, v, d))
+    }
+    fn apply_return(self, change: Self) -> Self {
+        crate::paths::spot_from_log_return(self, change)
     }
     #[inline(always)]
     fn select_ge_zero_shock(c: f64, p: Self, n: Self) -> Self {
@@ -705,16 +722,37 @@ impl AdNum for TapeVar8 {
         self * c
     }
     #[inline(always)]
-    fn add_f64(self, c: f64) -> Self {
-        self + c
-    }
-    #[inline(always)]
     fn sub_f64(self, c: f64) -> Self {
         self - c
     }
     #[inline(always)]
     fn mul_shock(self, z: F64x8) -> Self {
         self * z
+    }
+    fn lane(self, i: usize) -> f64 {
+        self.val[i]
+    }
+    fn local(self, f: impl Fn(usize, f64) -> (f64, f64)) -> Self {
+        let mut v = F64x8::splat(0.);
+        let mut d = v;
+        for i in 0..SIMD_AAD_MC_LANES {
+            (v[i], d[i]) = f(i, self.val[i]);
+        }
+        if self.idx == CONST_IDX {
+            return Self::from_simd(v);
+        }
+        SimdTapeScope::with_active(|t| Self(t.record_unary(self.0, v, d)))
+    }
+    fn apply_return(self, change: Self) -> Self {
+        let growth = change.exp();
+        if growth.val.is_normal().all() {
+            self * growth
+        } else {
+            // Scale the growth before multiplying, so the spot and its
+            // carry sensitivity can survive underflow of exp(change).
+            let quarter = (change * 0.25).exp();
+            self * quarter * quarter * quarter * quarter
+        }
     }
     #[inline(always)]
     fn select_ge_zero_shock(c: F64x8, p: Self, n: Self) -> Self {
@@ -823,7 +861,7 @@ impl TapeBackend for SimdBackend {
                 .iter()
                 .map(|r| r.iter().map(|&v| g(v)).collect())
                 .collect(),
-            prefix.rates.iter().map(|&v| g(v)).collect(),
+            prefix.rate_greeks(&g),
             prefix.divs.iter().map(|&v| g(v)).collect(),
             prefix.corr_lower.iter().map(|&v| g(v)).collect(),
         )
@@ -929,7 +967,7 @@ impl TapeBackend for ScalarBackend {
                 .iter()
                 .map(|r| r.iter().map(|&v| g(v)).collect())
                 .collect(),
-            prefix.rates.iter().map(|&v| g(v)).collect(),
+            prefix.rate_greeks(&g),
             prefix.divs.iter().map(|&v| g(v)).collect(),
             prefix.corr_lower.iter().map(|&v| g(v)).collect(),
         )
@@ -958,52 +996,43 @@ impl TapeBackend for ScalarBackend {
 // C^2 Quintic Hermite Smooth Steps, Dense SPD Cholesky & Market Prefix
 // ---------------------------------------------------------------------------
 
+// Evaluate the shorter tail directly. Differentiating the expanded
+// quintic near one loses the same information as subtracting it from one.
 #[inline]
-fn hermite_step_ad<T: AdNum>(x: T, eps: f64) -> T {
-    let u = x
-        .mul_f64(0.5 / eps)
-        .add_f64(0.5)
-        .max_val(T::zero())
-        .min_val(T::one());
-    let u2 = u * u;
-    let poly = (u * u.mul_f64(6.0).sub_f64(15.0)).add_f64(10.0);
-    (u2 * u) * poly
-}
-
-#[inline]
-fn hermite_pos_step_ad<T: AdNum>(x: T, eps: f64) -> T {
-    let u = x.mul_f64(1.0 / eps).max_val(T::zero()).min_val(T::one());
-    let u2 = u * u;
-    let poly = (u * u.mul_f64(6.0).sub_f64(15.0)).add_f64(10.0);
-    (u2 * u) * poly
-}
-
-#[inline]
-fn hermite_step_f64_with_deriv(x: f64, eps: f64) -> (f64, f64) {
-    let u = (x * (0.5 / eps) + 0.5).clamp(0.0, 1.0);
-    if u == 0.0 || u == 1.0 {
-        return (u, 0.0);
+fn hermite(x: f64, eps: f64, positive: bool) -> (f64, f64, f64) {
+    if x <= if positive { 0. } else { -eps } {
+        return (0., 1., 0.);
     }
-    let u2 = u * u;
-    let om = 1.0 - u;
-    (
-        (u2 * u) * (u * (6.0 * u - 15.0) + 10.0),
-        (15.0 / eps) * u2 * om * om,
-    )
+    if x >= eps {
+        return (1., 0., 0.);
+    }
+    let high = x > if positive { 0.5 * eps } else { 0. };
+    let t = if positive {
+        if high { (eps - x) / eps } else { x / eps }
+    } else {
+        0.5 * ((eps - x.abs()) / eps)
+    };
+    let u = 1. - t;
+    let small = (t * t * t) * (t * (6. * t - 15.) + 10.);
+    let slope = ((if positive { 30. } else { 15. }) / eps) * t * t * u * u;
+    if high {
+        (1. - small, small, slope)
+    } else {
+        (small, 1. - small, slope)
+    }
 }
 
 #[inline]
-fn hermite_pos_step_f64_with_deriv(x: f64, eps: f64) -> (f64, f64) {
-    let u = (x / eps).clamp(0.0, 1.0);
-    if u == 0.0 || u == 1.0 {
-        return (u, 0.0);
-    }
-    let u2 = u * u;
-    let om = 1.0 - u;
-    (
-        (u2 * u) * (u * (6.0 * u - 15.0) + 10.0),
-        (30.0 / eps) * u2 * om * om,
-    )
+fn smooth<T: AdNum>(x: T, eps: f64, positive: bool) -> (T, T) {
+    let yes = x.local(|_, x| {
+        let (p, _, d) = hermite(x, eps, positive);
+        (p, d)
+    });
+    let no = x.local(|_, x| {
+        let (_, q, d) = hermite(x, eps, positive);
+        (q, -d)
+    });
+    (yes, no)
 }
 
 #[derive(Clone, Debug)]
@@ -1113,6 +1142,7 @@ struct MarketTapePrefix<T: AdNum> {
     vols: Vec<Vec<T>>,
     divs: Vec<T>,
     rates: Vec<T>,
+    dts: Vec<f64>,
     corr_lower: Vec<T>,
     chol_l: Vec<Vec<T>>,
     drifts: Vec<Vec<T>>,
@@ -1194,6 +1224,7 @@ impl<T: AdNum> MarketTapePrefix<T> {
             vols,
             divs,
             rates,
+            dts: val.dts.clone(),
             corr_lower,
             chol_l,
             drifts,
@@ -1201,6 +1232,32 @@ impl<T: AdNum> MarketTapePrefix<T> {
             step_dfs,
             cum_dfs,
         }
+    }
+
+    fn rate_greeks(&self, gradient: &impl Fn(T) -> f64) -> Vec<f64> {
+        self.rates
+            .iter()
+            .enumerate()
+            .map(|(k, &rate)| {
+                let rho = gradient(rate);
+                let dt = self.dts[k];
+                let drifts = &self.drifts[k];
+                if rho.is_finite()
+                    && !drifts
+                        .iter()
+                        .any(|&x| rho.abs() < 1e-8 * gradient(x).abs() * dt)
+                {
+                    return rho;
+                }
+                // Restore the common rate sensitivity from the drift and
+                // discount adjoints before signed asset legs cancel.
+                let dt = ql_ad::ScaledJetCoeff::from_f64(dt);
+                let mut terms: Vec<_> = drifts.iter().map(|&x| (dt, [gradient(x)])).collect();
+                let df = self.step_dfs[k];
+                terms.push((dt * df.lane(0), [-gradient(df)]));
+                ql_ad::sum_products(&terms)
+            })
+            .collect()
     }
 
     #[inline]
@@ -1211,7 +1268,7 @@ impl<T: AdNum> MarketTapePrefix<T> {
                 dz += self.chol_l[i][col].mul_shock(z_step[col]);
             }
             let log_step = self.drifts[step_k][i] + self.vol_sqrt_dts[step_k][i] * dz;
-            curr_s[i] *= log_step.exp();
+            curr_s[i] = curr_s[i].apply_return(log_step);
         }
     }
 }
@@ -1244,7 +1301,13 @@ fn simulate_paths_primal_simd(
                 }
                 let log_step =
                     F64x8::splat(val.drifts[k][i]) + F64x8::splat(val.vol_sqrt_dts[k][i]) * dz;
-                curr_s[i] *= <F64x8 as SimdReal>::exp(log_step);
+                let growth = <F64x8 as SimdReal>::exp(log_step);
+                if growth.is_normal().all() {
+                    curr_s[i] *= growth;
+                } else {
+                    let quarter = <F64x8 as SimdReal>::exp(log_step * F64x8::splat(0.25));
+                    curr_s[i] = curr_s[i] * quarter * quarter * quarter * quarter;
+                }
                 let arr = curr_s[i].to_array();
                 for (lane, &s_val) in arr.iter().enumerate().take(valid) {
                     states[((base_path + lane) * m + k) * d + i] = s_val;
@@ -1332,6 +1395,37 @@ fn dot_ad_var<T: AdNum>(xs: &[T], ws: &[T]) -> T {
         acc += x * w;
     }
     acc
+}
+
+// On a nearly cancelled lane, repair the signed value before the exercise
+// comparison. The linear map on the tape already has the correct partials.
+fn weighted_value<T: AdNum>(xs: &[T], weight: impl Fn(usize) -> f64) -> T {
+    let mut total = xs[0].mul_f64(weight(0));
+    let mut signed = weight(0) < 0.;
+    for (i, &x) in xs.iter().enumerate().skip(1) {
+        let w = weight(i);
+        total += x.mul_f64(w);
+        signed |= w < 0.;
+    }
+    if !signed {
+        return total;
+    }
+    total.local(|lane, value| {
+        if value.is_finite()
+            && !xs
+                .iter()
+                .enumerate()
+                .any(|(i, x)| value.abs() < 1e-8 * (x.lane(lane) * weight(i)).abs())
+        {
+            return (value, 1.);
+        }
+        let terms: Vec<_> = xs
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (ql_ad::ScaledJetCoeff::from_f64(weight(i)), [x.lane(lane)]))
+            .collect();
+        (ql_ad::sum_products(&terms), 1.)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1440,17 +1534,13 @@ impl SimdBasketPayoff {
 
 #[inline]
 fn eval_basket_payoff_ad<T: AdNum>(payoff: &SimdBasketPayoff, spots: &[T]) -> T {
-    let lin = |w: &[f64]| dot_ad_f64(spots, w);
+    let lin = |w: &[f64]| weighted_value(spots, |i| w[i]);
     let spr = |w: &[f64]| {
         if !w.is_empty() {
             lin(w)
         } else {
             let inv = -1.0 / ((spots.len() - 1) as f64);
-            let mut acc = spots[0];
-            for &s in &spots[1..] {
-                acc += s.mul_f64(inv);
-            }
-            acc
+            weighted_value(spots, |i| if i == 0 { 1. } else { inv })
         }
     };
     let geom = |w: &[f64]| {
@@ -1559,7 +1649,7 @@ pub struct SimdBasketBermudanSpec {
     /// Deterministic RNG / QMC generator packed into 8-lane chunks.
     pub generator: SimdPathGenerator,
     /// Optional fixed contract reference scale $K_{\text{ref}} > 0$ for basis normalization.
-    /// Defaults to `|strike|` when `|strike| > 1e-12`, else `100.0` (never reads live `market.spots`).
+    /// Defaults to `|strike|` for nonzero strikes and `100.0` otherwise (never reads live `market.spots`).
     pub basis_scale: Option<f64>,
 }
 
@@ -1611,10 +1701,10 @@ impl SimdBasketBermudanSpec {
             }
             None => {
                 let k = self.payoff.strike().abs();
-                if k > 1e-12 { k } else { 100.0 }
+                if k > 0. { k } else { 100.0 }
             }
         };
-        Ok(1.0 / denom)
+        Ok(denom.recip().min(f64::MAX))
     }
 }
 
@@ -1688,7 +1778,7 @@ struct Stage1BasketStepData {
     y_disc: Vec<f64>,
     y_next: Vec<f64>,
     c_hat: Vec<f64>,
-    u_ex: Vec<f64>,
+    u_ex: Vec<(f64, f64)>,
     du_dg: Vec<f64>,
     du_dc: Vec<f64>,
 }
@@ -1770,7 +1860,8 @@ fn fit_stage1_basket_lsmc(
             g_step[p] = g;
             let (mw, dmw) = if spec.use_itm_weighting {
                 if smooth_stage1 {
-                    hermite_pos_step_f64_with_deriv(g, eps)
+                    let (p, _, d) = hermite(g, eps, true);
+                    (p, d)
                 } else {
                     (if g > 0.0 { 1.0 } else { 0.0 }, 0.0)
                 }
@@ -1823,7 +1914,7 @@ fn fit_stage1_basket_lsmc(
         }
 
         let mut c_hat = vec![0.0_f64; if keep_vjp { n_train } else { 0 }];
-        let mut u_ex = vec![0.0_f64; if keep_vjp { n_train } else { 0 }];
+        let mut u_ex = vec![(0., 0.); if keep_vjp { n_train } else { 0 }];
         let mut du_dg = vec![0.0_f64; if keep_vjp { n_train } else { 0 }];
         let mut du_dc = vec![0.0_f64; if keep_vjp { n_train } else { 0 }];
 
@@ -1842,13 +1933,14 @@ fn fit_stage1_basket_lsmc(
             );
             let cont: f64 = beta.iter().zip(&phi).map(|(b, f)| b * f).sum();
             if smooth_stage1 {
-                let (h1, dh1) = hermite_step_f64_with_deriv(g - cont, eps);
-                let (h2, dh2) = hermite_pos_step_f64_with_deriv(g, eps);
+                let (h1, q1, dh1) = hermite(g - cont, eps, false);
+                let (h2, q2, dh2) = hermite(g, eps, true);
                 let u = h1 * h2;
-                y_curr[p] = u * g + (1.0 - u) * y_disc[p];
+                let q = q1 + h1 * q2;
+                y_curr[p] = u * g + q * y_disc[p];
                 if keep_vjp {
                     c_hat[p] = cont;
-                    u_ex[p] = u;
+                    u_ex[p] = (u, q);
                     du_dg[p] = dh1 * h2 + h1 * dh2;
                     du_dc[p] = -dh1 * h2;
                 }
@@ -1922,10 +2014,10 @@ fn compute_basket_stage1_adjoints(
             let by = bar_y_curr[p];
             if by != 0.0 {
                 let bu = by * (sd.g[p] - sd.y_disc[p]);
-                bar_g[p * m + k] = by * sd.u_ex[p] + bu * sd.du_dg[p];
+                bar_g[p * m + k] = by * sd.u_ex[p].0 + bu * sd.du_dg[p];
                 let bc = bu * sd.du_dc[p];
                 bar_c_step[p] = bc;
-                bar_y_from_update[p] = by * (1.0 - sd.u_ex[p]);
+                bar_y_from_update[p] = by * sd.u_ex[p].1;
                 if bc != 0.0 {
                     let s = &fit.train_states[(p * m + k) * d..(p * m + k + 1) * d];
                     let extra = fit
@@ -2026,6 +2118,7 @@ fn eval_basket_eval_chunk<B: TapeBackend>(
         let eps = spec.exercise_smoothing_eps;
         let mut survival = B::Var::one();
         let mut pv = B::Var::zero();
+        let mut early = [0.; SIMD_AAD_MC_LANES];
         for k in 0..m {
             prefix.advance_step(k, &z_chunk[k * d..(k + 1) * d], s_curr);
             let g_k = eval_basket_payoff_ad(&spec.payoff, s_curr);
@@ -2046,17 +2139,17 @@ fn eval_basket_eval_chunk<B: TapeBackend>(
                     Some(bv) => dot_ad_var(phi_buf, &bv[k]),
                     None => dot_ad_f64(phi_buf, &policy.coeffs[k]),
                 };
-                let u_k = hermite_step_ad(g_k - c_k, eps) * hermite_pos_step_ad(g_k, eps);
-                pv += survival * u_k * g_k * prefix.cum_dfs[k];
-                survival *= B::Var::one() - u_k;
+                let (p1, q1) = smooth(g_k - c_k, eps, false);
+                let (p2, q2) = smooth(g_k, eps, true);
+                let exercise = survival * (p1 * p2);
+                for (e, x) in early.iter_mut().zip(B::var_to_lanes(exercise)) {
+                    *e += x;
+                }
+                pv += exercise * g_k * prefix.cum_dfs[k];
+                survival *= q1 + p1 * q2;
             } else {
                 pv += survival * g_k * prefix.cum_dfs[k];
             }
-        }
-        let surv = B::var_to_lanes(survival);
-        let mut early = [0.0_f64; SIMD_AAD_MC_LANES];
-        for lane in 0..B::LANES {
-            early[lane] = 1.0 - surv[lane];
         }
         return (pv, early);
     }
@@ -2473,6 +2566,7 @@ pub struct SimdAutocallableSpec {
     /// Optional maturity knock-in put protection loss.
     pub knock_in: Option<KnockInPutSpec>,
     /// $C^2$ Hermite fuzzy barrier half-width $\varepsilon > 0$ in performance units.
+    /// All performance thresholds on a date share the same smoothed observation.
     pub barrier_smoothing_eps: f64,
     /// Number of Monte Carlo evaluation paths (`>= 1`, arbitrary non-multiples of 8 supported).
     pub n_paths: usize,
@@ -2704,34 +2798,34 @@ fn eval_autocall_perf_ad<T: AdNum>(
             }
             m
         }
-        AutocallUnderlyingKind::Weighted(w) => {
-            let mut acc = spots[0].mul_f64(w[0] * inv_fixings[0]);
-            for ((&s, &inv), &wi) in spots[1..].iter().zip(&inv_fixings[1..]).zip(&w[1..]) {
-                acc += s.mul_f64(wi * inv);
-            }
-            acc
-        }
+        AutocallUnderlyingKind::Weighted(w) => weighted_value(spots, |i| w[i] * inv_fixings[i]),
     }
 }
 
 #[inline]
-fn eval_cpn_indicator_ad<T: AdNum>(perf: T, barrier: f64, eps: f64) -> T {
+fn trigger<T: AdNum>(perf: T, barrier: f64, eps: f64) -> (T, T) {
     if barrier.is_infinite() {
         if barrier.is_sign_negative() {
-            T::one()
+            (T::one(), T::zero())
         } else {
-            T::zero()
+            (T::zero(), T::one())
         }
     } else {
-        hermite_step_ad(perf.sub_f64(barrier), eps)
+        smooth(perf.sub_f64(barrier), eps, false)
     }
+}
+
+// P(lo <= performance < hi), using the nearer tail at either endpoint.
+fn interval<B: TapeBackend>(lo: (B::Var, B::Var), hi: (B::Var, B::Var)) -> B::Var {
+    let side = B::var_to_lanes(lo.0).map(|x| x - 0.5);
+    B::Var::select_ge_zero_shock(B::shock_from_lanes(side), hi.1 - lo.1, lo.0 - hi.0)
 }
 
 #[inline]
 fn eval_put_loss_ad<T: AdNum>(
     knock_in: Option<&KnockInPutSpec>,
     perf_term: T,
-    q_no_ki: T,
+    q_ki: T,
     notional: f64,
     eps: f64,
 ) -> (T, T) {
@@ -2739,13 +2833,17 @@ fn eval_put_loss_ad<T: AdNum>(
         return (T::zero(), T::zero());
     };
     let k_in = if ki.monitor_all_dates {
-        T::one() - q_no_ki
+        q_ki
     } else {
-        hermite_step_ad(T::from_f64(ki.barrier) - perf_term, eps)
+        trigger(perf_term, ki.barrier, eps).1
     };
-    let eff_perf = perf_term.max_val(T::from_f64(ki.floor));
+    (k_in, weighted_put_loss(ki, perf_term, k_in, notional))
+}
+
+fn weighted_put_loss<T: AdNum>(ki: &KnockInPutSpec, perf: T, weight: T, notional: f64) -> T {
+    let eff_perf = perf.max_val(T::from_f64(ki.floor));
     let raw_put = (T::from_f64(ki.put_strike) - eff_perf).max_val(T::zero());
-    (k_in, (k_in * raw_put).mul_f64(notional))
+    (weight * raw_put).mul_f64(notional)
 }
 
 struct CallableStage1StepData {
@@ -2753,7 +2851,7 @@ struct CallableStage1StepData {
     v_disc: Vec<f64>,
     v_next: Vec<f64>,
     c_hat: Vec<f64>,
-    u_call: Vec<f64>,
+    q_continue: Vec<f64>,
     du_dc: Vec<f64>,
 }
 
@@ -2835,21 +2933,23 @@ fn fit_stage1_bermudan_callable(
 
     for p in 0..n_train {
         let mut q_no_ki = 1.0_f64;
+        let mut q_ki = 0.;
         for k in 0..m {
             let s = &states[(p * m + k) * d..(p * m + k + 1) * d];
             let perf = eval_autocall_perf_ad(&spec.underlying, s, inv_fixings);
             if let Some(ki) = &spec.knock_in
                 && ki.monitor_all_dates
             {
-                let (local_ki, _) = hermite_step_f64_with_deriv(ki.barrier - perf, eps);
-                q_no_ki *= 1.0 - local_ki;
+                let (miss, hit) = trigger(perf, ki.barrier, eps);
+                q_ki += q_no_ki * hit;
+                q_no_ki *= miss;
             }
             q_no_ki_mat[p * m + k] = q_no_ki;
-            let q_cpn = eval_cpn_indicator_ad(perf, coupon_barriers[k], eps);
+            let q_cpn = trigger(perf, coupon_barriers[k], eps).0;
             cpn_mat[p * m + k] = spec.notional * (*coupon_rate) * q_cpn;
             if k == m - 1 {
                 let (_, put_loss) =
-                    eval_put_loss_ad(spec.knock_in.as_ref(), perf, q_no_ki, spec.notional, eps);
+                    eval_put_loss_ad(spec.knock_in.as_ref(), perf, q_ki, spec.notional, eps);
                 v_curr[p] = cpn_mat[p * m + k] + spec.notional - put_loss;
             }
         }
@@ -2915,7 +3015,7 @@ fn fit_stage1_bermudan_callable(
 
             let k_call = spec.notional * call_prices[k];
             let mut c_hat_vec = vec![0.0_f64; if keep_vjp { n_train } else { 0 }];
-            let mut u_call_vec = vec![0.0_f64; if keep_vjp { n_train } else { 0 }];
+            let mut q_continue = vec![0.0_f64; if keep_vjp { n_train } else { 0 }];
             let mut du_dc_vec = vec![0.0_f64; if keep_vjp { n_train } else { 0 }];
 
             for p in 0..n_train {
@@ -2932,11 +3032,11 @@ fn fit_stage1_bermudan_callable(
                 );
                 let cont: f64 = beta.iter().zip(&phi).map(|(b, f)| b * f).sum();
                 if *ad_mode == LsmcAdMode::FullRegressionVjp {
-                    let (u, du) = hermite_step_f64_with_deriv(cont - k_call, eps_v);
-                    v_curr[p] = cpn_mat[p * m + k] + u * k_call + (1.0 - u) * v_disc[p];
+                    let (u, q, du) = hermite(cont - k_call, eps_v, false);
+                    v_curr[p] = cpn_mat[p * m + k] + u * k_call + q * v_disc[p];
                     if keep_vjp {
                         c_hat_vec[p] = cont;
-                        u_call_vec[p] = u;
+                        q_continue[p] = q;
                         du_dc_vec[p] = du;
                     }
                 } else {
@@ -2951,7 +3051,7 @@ fn fit_stage1_bermudan_callable(
                     v_disc: v_disc.clone(),
                     v_next: v_next_buf.clone(),
                     c_hat: c_hat_vec,
-                    u_call: u_call_vec,
+                    q_continue,
                     du_dc: du_dc_vec,
                 });
             }
@@ -3075,7 +3175,7 @@ fn compute_callable_stage1_adjoints(
                 let ep = sd.v_disc[p] - sd.c_hat[p];
                 coeff_w[p * n_reg + k] = ep;
                 coeff_beta[p * n_reg + k] = bar_c_step[p] - qp;
-                let bar_v_disc = bar_v[p] * (1.0 - sd.u_call[p]) + qp;
+                let bar_v_disc = bar_v[p] * sd.q_continue[p] + qp;
                 d_df_acc += bar_v_disc * sd.v_next[p];
                 bar_v[p] = step_df * bar_v_disc;
             }
@@ -3140,7 +3240,11 @@ fn eval_autocall_chunk<B: TapeBackend>(
 
     s_curr.copy_from_slice(&prefix.spots);
     let mut survival = B::Var::one();
+    let mut alive_ki = B::Var::zero();
+    let mut clean = B::Var::one();
+    let mut call_prob = [0.; SIMD_AAD_MC_LANES];
     let mut q_no_ki = B::Var::one();
+    let mut q_ki = B::Var::zero();
     let mut pv = B::Var::zero();
     let mut mem_cpn = B::Var::zero();
     let mut perf_last = B::Var::one();
@@ -3155,54 +3259,54 @@ fn eval_autocall_chunk<B: TapeBackend>(
         prefix.advance_step(k, &z_chunk[k * d..(k + 1) * d], s_curr);
         let perf_k = eval_autocall_perf_ad(&spec.underlying, s_curr, inv_fixings);
         perf_last = perf_k;
-        if monitor_all {
-            let local_ki = hermite_step_ad(B::Var::from_f64(ki_barrier) - perf_k, eps);
-            q_no_ki *= B::Var::one() - local_ki;
-        }
-
-        match &spec.payoff {
+        let df = prefix.cum_dfs[k];
+        let observe = |barrier| trigger(perf_k, barrier, eps);
+        let redeem = |pv: &mut B::Var, barrier: f64, coupon: f64| {
+            if barrier.is_infinite() {
+                return (B::Var::zero(), B::Var::one());
+            }
+            let call = observe(barrier);
+            *pv += (survival * call.0 * df).mul_f64(n_amt * (1. + coupon));
+            call
+        };
+        // All thresholds at this observation act on one performance. Nested
+        // events use the lower threshold, and an interval is a CDF difference.
+        let (call_barrier, call) = match &spec.payoff {
             AutocallPayoffKind::StepDownAutocall {
                 autocall_barriers,
                 call_coupons,
                 ..
             } => {
-                let b_call = autocall_barriers[k];
-                if b_call.is_finite() {
-                    let c_k = hermite_step_ad(perf_k.sub_f64(b_call), eps);
-                    pv += (survival * c_k * prefix.cum_dfs[k])
-                        .mul_f64(n_amt * (1.0 + call_coupons[k]));
-                    survival *= B::Var::one() - c_k;
-                }
+                let b = autocall_barriers[k];
+                (b, redeem(&mut pv, b, call_coupons[k]))
             }
             AutocallPayoffKind::PhoenixMemory {
                 autocall_barriers,
                 coupon_barriers,
                 coupon_rate,
             } => {
-                let avail = mem_cpn.add_f64(*coupon_rate);
-                let q_k = eval_cpn_indicator_ad(perf_k, coupon_barriers[k], eps);
-                let paid = q_k * avail;
-                mem_cpn = (B::Var::one() - q_k) * avail;
-                pv += (survival * paid * prefix.cum_dfs[k]).mul_f64(n_amt);
-                let b_call = autocall_barriers[k];
-                if b_call.is_finite() {
-                    let c_k = hermite_step_ad(perf_k.sub_f64(b_call), eps);
-                    pv += (survival * c_k * prefix.cum_dfs[k]).mul_f64(n_amt);
-                    survival *= B::Var::one() - c_k;
-                }
+                let b = autocall_barriers[k];
+                let call = observe(b);
+                let coupon = observe(coupon_barriers[k]);
+                // Memory is the unpaid amount on surviving paths only.
+                let available = mem_cpn + survival.mul_f64(*coupon_rate);
+                let reset = if coupon_barriers[k] <= b {
+                    coupon
+                } else {
+                    call
+                };
+                mem_cpn = reset.1 * available;
+                pv += (coupon.0 * available * df).mul_f64(n_amt);
+                pv += (survival * call.0 * df).mul_f64(n_amt);
+                (b, call)
             }
             AutocallPayoffKind::Snowball {
                 knock_out_barriers,
                 coupon_annual_rate,
                 ..
             } => {
-                let b_ko = knock_out_barriers[k];
-                if b_ko.is_finite() {
-                    let c_k = hermite_step_ad(perf_k.sub_f64(b_ko), eps);
-                    pv += (survival * c_k * prefix.cum_dfs[k])
-                        .mul_f64(n_amt * (1.0 + coupon_annual_rate * market.times[k]));
-                    survival *= B::Var::one() - c_k;
-                }
+                let b = knock_out_barriers[k];
+                (b, redeem(&mut pv, b, coupon_annual_rate * market.times[k]))
             }
             AutocallPayoffKind::Lizard {
                 autocall_barriers,
@@ -3212,31 +3316,23 @@ fn eval_autocall_chunk<B: TapeBackend>(
                 lizard_end_index,
                 lizard_terminates,
             } => {
-                let b_call = autocall_barriers[k];
-                let c_k = if b_call.is_finite() {
-                    let c = hermite_step_ad(perf_k.sub_f64(b_call), eps);
-                    pv +=
-                        (survival * c * prefix.cum_dfs[k]).mul_f64(n_amt * (1.0 + call_coupons[k]));
-                    c
-                } else {
-                    B::Var::zero()
-                };
-                if k <= *lizard_end_index {
-                    let l_k = hermite_step_ad(perf_k.sub_f64(*lizard_barrier), eps);
-                    let excl_l = (B::Var::one() - c_k) * l_k;
-                    let liz_amt = if *lizard_terminates {
-                        n_amt * (1.0 + lizard_coupon)
+                let b = autocall_barriers[k];
+                let call = redeem(&mut pv, b, call_coupons[k]);
+                if k <= *lizard_end_index && *lizard_barrier < b {
+                    let liz = observe(*lizard_barrier);
+                    let amount = if *lizard_terminates {
+                        1. + lizard_coupon
                     } else {
-                        n_amt * lizard_coupon
+                        *lizard_coupon
                     };
-                    pv += (survival * excl_l * prefix.cum_dfs[k]).mul_f64(liz_amt);
+                    pv += (survival * interval::<B>(liz, call) * df).mul_f64(n_amt * amount);
                     if *lizard_terminates {
-                        survival *= (B::Var::one() - c_k) * (B::Var::one() - l_k);
-                    } else if b_call.is_finite() {
-                        survival *= B::Var::one() - c_k;
+                        (*lizard_barrier, liz)
+                    } else {
+                        (b, call)
                     }
-                } else if b_call.is_finite() {
-                    survival *= B::Var::one() - c_k;
+                } else {
+                    (b, call)
                 }
             }
             AutocallPayoffKind::BermudanCallable {
@@ -3246,7 +3342,12 @@ fn eval_autocall_chunk<B: TapeBackend>(
                 ad_mode,
                 ..
             } => {
-                let q_cpn = eval_cpn_indicator_ad(perf_k, coupon_barriers[k], eps);
+                if monitor_all {
+                    let (miss, hit) = observe(ki_barrier);
+                    q_ki += q_no_ki * hit;
+                    q_no_ki *= miss;
+                }
+                let q_cpn = trigger(perf_k, coupon_barriers[k], eps).0;
                 let cpn_disc = q_cpn.mul_f64(n_amt * (*coupon_rate)) * prefix.cum_dfs[k];
                 let fit = callable_fit.expect("BermudanCallable Stage-1 fit present");
 
@@ -3268,9 +3369,13 @@ fn eval_autocall_chunk<B: TapeBackend>(
                             None => dot_ad_f64(phi_buf, &fit.coeffs[k]),
                         };
                         let k_call = n_amt * call_prices[k];
-                        let c_k = hermite_step_ad(c_hat.sub_f64(k_call), n_amt * eps);
-                        pv += (survival * c_k * prefix.cum_dfs[k]).mul_f64(k_call);
-                        survival *= B::Var::one() - c_k;
+                        let (call, keep) = trigger(c_hat, k_call, n_amt * eps);
+                        let called = survival * call;
+                        for (p, x) in call_prob.iter_mut().zip(B::var_to_lanes(called)) {
+                            *p += x;
+                        }
+                        pv += (called * prefix.cum_dfs[k]).mul_f64(k_call);
+                        survival *= keep;
                     }
                 } else {
                     pv += B::Var::select_ge_zero_shock(
@@ -3316,55 +3421,65 @@ fn eval_autocall_chunk<B: TapeBackend>(
                         );
                     }
                 }
+                continue;
             }
-        }
-    }
-
-    let (k_in, put_loss) = eval_put_loss_ad(spec.knock_in.as_ref(), perf_last, q_no_ki, n_amt, eps);
-    let mat_redemption = match &spec.payoff {
-        AutocallPayoffKind::StepDownAutocall {
-            maturity_coupon, ..
-        } => {
-            let bonus = (B::Var::one() - k_in).mul_f64(n_amt * (*maturity_coupon));
-            B::Var::from_f64(n_amt) + bonus - put_loss
-        }
-        AutocallPayoffKind::Snowball {
-            coupon_annual_rate,
-            maturity_bonus_rate,
-            ..
-        } => {
-            let bonus_r = maturity_bonus_rate.unwrap_or(*coupon_annual_rate);
-            let bonus = (B::Var::one() - k_in).mul_f64(n_amt * bonus_r * market.times[m - 1]);
-            B::Var::from_f64(n_amt) + bonus - put_loss
-        }
-        AutocallPayoffKind::PhoenixMemory { .. }
-        | AutocallPayoffKind::Lizard { .. }
-        | AutocallPayoffKind::BermudanCallable { .. } => B::Var::from_f64(n_amt) - put_loss,
-    };
-    let mat_disc = mat_redemption * prefix.cum_dfs[m - 1];
-    let surv_arr = if is_danskin_callable {
-        pv += B::Var::select_ge_zero_shock(
-            B::shock_from_lanes(alive_crisp),
-            mat_disc,
-            B::Var::zero(),
-        );
-        let mut s = [0.0_f64; SIMD_AAD_MC_LANES];
+        };
+        let s = B::var_to_lanes(survival);
+        let called = B::var_to_lanes(call.0);
         for lane in 0..B::LANES {
-            s[lane] = if alive_crisp[lane] > 0.0 { 1.0 } else { 0.0 };
+            call_prob[lane] += s[lane] * called[lane];
         }
-        s
-    } else {
-        pv += survival * mat_disc;
-        B::var_to_lanes(survival)
-    };
-
-    let ki_arr = B::var_to_lanes(k_in);
-    let mut call_prob = [0.0_f64; SIMD_AAD_MC_LANES];
-    let mut ki_prob = [0.0_f64; SIMD_AAD_MC_LANES];
-    for lane in 0..B::LANES {
-        call_prob[lane] = 1.0 - surv_arr[lane];
-        ki_prob[lane] = surv_arr[lane] * ki_arr[lane];
+        survival *= call.1;
+        if spec.knock_in.is_some() && (monitor_all || k + 1 == m) {
+            if ki_barrier >= call_barrier {
+                alive_ki = survival;
+                clean = B::Var::zero();
+            } else {
+                let ki = observe(ki_barrier);
+                alive_ki = alive_ki * call.1 + clean * ki.1;
+                clean *= interval::<B>(ki, call);
+            }
+        } else {
+            clean = survival;
+        }
     }
+
+    let df = prefix.cum_dfs[m - 1];
+    if callable_fit.is_some() {
+        // Issuer calls use a continuation estimate rather than a performance trigger.
+        let (k_in, loss) = eval_put_loss_ad(spec.knock_in.as_ref(), perf_last, q_ki, n_amt, eps);
+        if is_danskin_callable {
+            survival = B::Var::select_ge_zero_shock(
+                B::shock_from_lanes(alive_crisp),
+                B::Var::one(),
+                B::Var::zero(),
+            );
+        }
+        pv += survival * ((B::Var::from_f64(n_amt) - loss) * df);
+        alive_ki = survival * k_in;
+    } else {
+        let bonus = match &spec.payoff {
+            AutocallPayoffKind::StepDownAutocall {
+                maturity_coupon, ..
+            } => *maturity_coupon,
+            AutocallPayoffKind::Snowball {
+                coupon_annual_rate,
+                maturity_bonus_rate,
+                ..
+            } => maturity_bonus_rate.unwrap_or(*coupon_annual_rate) * market.times[m - 1],
+            _ => 0.,
+        };
+        let loss = spec.knock_in.as_ref().map_or_else(B::Var::zero, |ki| {
+            weighted_put_loss(ki, perf_last, alive_ki, n_amt)
+        });
+        let redemption = survival.mul_f64(n_amt) + clean.mul_f64(n_amt * bonus) - loss;
+        pv += redemption * df;
+    }
+
+    if is_danskin_callable {
+        call_prob = B::var_to_lanes(survival).map(|p| 1. - p);
+    }
+    let ki_prob = B::var_to_lanes(alive_ki);
     (pv, call_prob, ki_prob)
 }
 
@@ -3396,6 +3511,7 @@ fn eval_callable_train_pullback_chunk<B: TapeBackend>(
 
     s_curr.copy_from_slice(&prefix.spots);
     let mut q_no_ki = B::Var::one();
+    let mut q_ki = B::Var::zero();
     let mut obj = B::Var::zero();
     let mut perf_last = B::Var::one();
 
@@ -3404,10 +3520,11 @@ fn eval_callable_train_pullback_chunk<B: TapeBackend>(
         let perf_k = eval_autocall_perf_ad(&spec.underlying, s_curr, inv_fixings);
         perf_last = perf_k;
         if monitor_all {
-            let local_ki = hermite_step_ad(B::Var::from_f64(ki_barrier) - perf_k, eps);
-            q_no_ki *= B::Var::one() - local_ki;
+            let (miss, hit) = trigger(perf_k, ki_barrier, eps);
+            q_ki += q_no_ki * hit;
+            q_no_ki *= miss;
         }
-        let q_cpn = eval_cpn_indicator_ad(perf_k, coupon_barriers[k], eps);
+        let q_cpn = trigger(perf_k, coupon_barriers[k], eps).0;
         let cpn_k = q_cpn.mul_f64(n_amt * coupon_rate);
         let mut bc = [0.0_f64; SIMD_AAD_MC_LANES];
         for lane in 0..valid_lanes {
@@ -3440,7 +3557,7 @@ fn eval_callable_train_pullback_chunk<B: TapeBackend>(
         }
     }
 
-    let (_, put_loss) = eval_put_loss_ad(spec.knock_in.as_ref(), perf_last, q_no_ki, n_amt, eps);
+    let (_, put_loss) = eval_put_loss_ad(spec.knock_in.as_ref(), perf_last, q_ki, n_amt, eps);
     let mut bp = [0.0_f64; SIMD_AAD_MC_LANES];
     bp[..valid_lanes].copy_from_slice(&adj.bar_put_loss[base_path..base_path + valid_lanes]);
     obj += put_loss.mul_shock(B::shock_from_lanes(bp));

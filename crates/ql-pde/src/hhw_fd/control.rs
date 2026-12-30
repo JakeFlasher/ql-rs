@@ -12,11 +12,11 @@ use ql_models::{CosHestonEngine, HestonParams};
 pub struct HhwControlledGreeks {
     /// Uncorrected FD sensitivity with respect to initial variance `v0` (`dV/dv0`).
     pub raw_dv0: f64,
-    /// European deterministic-rate Heston reference delta minus its FD delta.
+    /// Applied change from the raw FD delta, including any exercise projection.
     pub delta_correction: f64,
-    /// European deterministic-rate Heston reference gamma minus its FD gamma.
+    /// Applied change from the raw FD gamma, including any exercise projection.
     pub gamma_correction: f64,
-    /// European deterministic-rate Heston reference `dV/dv0` minus its FD `dV/dv0`.
+    /// Applied change from the raw FD `dV/dv0`, including any exercise projection.
     pub dv0_correction: f64,
     pub delta: f64,
     pub gamma: f64,
@@ -30,7 +30,7 @@ pub struct HhwControlledGreeks {
 pub struct HhwControlledValue {
     /// Uncorrected rollback, including all spatial and calendar Greeks.
     pub raw: HhwFdValue,
-    /// European deterministic-rate Heston reference minus its FD price.
+    /// European control adjustment, net of any immediate exercise projection.
     pub correction: f64,
     pub price: f64,
     /// Control-variate corrected spatial and variance Greeks.
@@ -66,18 +66,10 @@ fn reference(
     if !s.is_finite() || s <= 0. || strikes.iter().any(|&k| !kpv(k).is_finite() || kpv(k) <= 0.) {
         return Err(err);
     }
+    let var_mean = ql_math::ou_moments::mean_reverting_average(m.v0, m.theta, m.kappa * t) * t;
     if m.vol_of_vol == 0. || (m.v0 == 0. && (m.kappa == 0. || m.theta == 0.)) {
-        // Integrated deterministic variance: T [v0 phi1(kT) + theta (1-phi1(kT))].
-        // Form both nonnegative weights without subtracting near-equal numbers.
-        let x = m.kappa * t;
         let b = super::decay_integral(m.kappa, t);
-        let complement = if x < 1e-4 {
-            t * (x * (0.5 + x * (-1. / 6. + x / 24.)))
-        } else {
-            t - b
-        };
-        let var = m.v0 * b + m.theta * complement;
-        let sd = var.sqrt();
+        let sd = var_mean.sqrt();
         if !sd.is_finite() {
             return Err(err);
         }
@@ -145,8 +137,6 @@ fn reference(
     let t_ad = Dual2::from_value(t);
     let strikes_ad: Vec<_> = strikes.iter().map(|&k| Dual2::from_value(k)).collect();
     let v_scale = m.v0.max(m.theta).max(1e-4);
-    let b_decay = super::decay_integral(m.kappa, t);
-    let var_mean = m.v0 * b_decay + m.theta * (t - b_decay).max(0.);
     let mut prev: Option<Vec<ReferenceGreeks>> = None;
     // Vary both truncation width and Fourier resolution. This is a numerical
     // convergence check, not a rigorous error certificate.
@@ -213,7 +203,8 @@ fn correct(
     dividend: &impl YieldTermStructure<f64>,
     raw: Vec<(HhwFdValue, f64, Option<f64>)>,
 ) -> Result<Vec<HhwControlledValue>, PdeError> {
-    if option.expiry == 0. {
+    let ex_spot = m.spot - option.cash_at(0.);
+    if option.expiry == 0. || ex_spot <= 0. {
         return Ok(raw
             .into_iter()
             .map(|(v, _, _)| HhwControlledValue {
@@ -233,8 +224,13 @@ fn correct(
             })
             .collect());
     }
+    let control = HhwDynamics {
+        spot: ex_spot,
+        rate_vol: 0.,
+        ..*m
+    };
     let analytic = reference(
-        m,
+        &control,
         option,
         strikes,
         curve_df(risk_free, option.expiry)?,
@@ -248,12 +244,15 @@ fn correct(
     let fd_owned;
     let fd: &[(HhwFdValue, f64, Option<f64>)] = if m.rate_vol == 0.
         && matches!(option.exercise, HhwExercise::European)
-        && option.dividends.is_empty()
+        && option
+            .dividends
+            .iter()
+            .all(|d| d.time == 0. || d.amount == 0.)
     {
         &raw
     } else {
         fd_owned = solve_with_dv0(
-            &HhwDynamics { rate_vol: 0., ..*m },
+            &control,
             cfg,
             &euro,
             strikes,
@@ -267,109 +266,100 @@ fn correct(
     raw.iter()
         .zip(fd)
         .zip(analytic)
-        .map(|((&(raw, raw_dv0, raw_vega), &(fd, fd_dv0, _)), value)| {
-            // When the European deterministic-rate control took the exact
-            // deterministic path (`grid_nodes == 0`), it has zero FD error.
-            let (
-                correction,
-                price,
-                delta_correction,
-                delta,
-                gamma_correction,
-                gamma,
-                dv0_correction,
-                dv0,
-            ) = if fd.grid_nodes == 0 {
-                (0., raw.price, 0., raw.delta, 0., raw.gamma, 0., raw_dv0)
-            } else {
-                let correction = value.price - fd.price;
-                // Preserve the reference when the two computed quantities cancel exactly.
-                let price = if raw.price == fd.price {
-                    value.price
-                } else {
-                    raw.price + correction
-                };
-                let delta_correction = value.delta - fd.delta;
-                let delta = if raw.delta == fd.delta {
-                    value.delta
-                } else {
-                    raw.delta + delta_correction
-                };
-                let (gamma_correction, gamma) = if value.gamma.is_finite() && fd.gamma.is_finite() {
-                    let gc = value.gamma - fd.gamma;
-                    let g = if raw.gamma == fd.gamma {
-                        value.gamma
-                    } else {
-                        raw.gamma + gc
-                    };
-                    (gc, g)
-                } else {
-                    (0., raw.gamma)
-                };
-                let (dv0_correction, dv0) =
-                    if value.dv0.is_finite() && fd_dv0.is_finite() && raw_dv0.is_finite() {
-                        let dc = value.dv0 - fd_dv0;
-                        let d = if raw_dv0 == fd_dv0 {
-                            value.dv0
+        .zip(strikes)
+        .map(
+            |(((&(raw, raw_dv0, raw_vega), &(fd, fd_dv0, _)), value), &k)| {
+                let adjust = |base: f64, exact: f64, grid: f64| {
+                    if fd.grid_nodes == 0
+                        || !exact.is_finite()
+                        || !grid.is_finite()
+                        || !base.is_finite()
+                    {
+                        return (0., base);
+                    }
+                    let correction = exact - grid;
+                    // Preserve the reference when the two grid values cancel exactly.
+                    (
+                        correction,
+                        if base == grid {
+                            exact
                         } else {
-                            raw_dv0 + dc
-                        };
-                        (dc, d)
-                    } else {
-                        (0., raw_dv0)
-                    };
-                (
+                            base + correction
+                        },
+                    )
+                };
+                let (correction, price) = adjust(raw.price, value.price, fd.price);
+                let (delta_correction, delta) = adjust(raw.delta, value.delta, fd.delta);
+                let (gamma_correction, gamma) = adjust(raw.gamma, value.gamma, fd.gamma);
+                let (dv0_correction, dv0) = adjust(raw_dv0, value.dv0, fd_dv0);
+                // The control estimates continuation error. It cannot change the
+                // cash amount available on immediate exercise.
+                if let Some((intrinsic, delta)) = option.intrinsic_now(m.spot, k, 0.)
+                    && price.is_finite()
+                    && intrinsic > 0.
+                    && (price < intrinsic || raw.price == intrinsic)
+                {
+                    let gamma = 0.;
+                    return Ok(HhwControlledValue {
+                        raw,
+                        correction: intrinsic - raw.price,
+                        price: intrinsic,
+                        greeks: HhwControlledGreeks {
+                            raw_dv0,
+                            delta_correction: delta - raw.delta,
+                            gamma_correction: gamma - raw.gamma,
+                            dv0_correction: -raw_dv0,
+                            delta,
+                            gamma,
+                            dv0: 0.,
+                            vega: 0.,
+                        },
+                    });
+                }
+                let vega = if let Some(rv) = raw_vega {
+                    rv
+                } else if m.v0 == 0. && (m.rate_vol == 0. || m.rho_sr == 0.) {
+                    0.
+                } else if dv0.is_finite() {
+                    two_sqrt_v0 * dv0
+                } else {
+                    f64::NAN
+                };
+                if !price.is_finite()
+                    || price < 0.
+                    || !delta.is_finite()
+                    || (raw_dv0.is_finite() && !dv0.is_finite())
+                    || (raw_vega.is_some() && !vega.is_finite())
+                    || (dv0.is_finite() && !vega.is_finite())
+                    || (raw.gamma.is_finite() && !gamma.is_finite())
+                {
+                    return Err(PdeError::SolverFailed("invalid control-corrected price"));
+                }
+                Ok(HhwControlledValue {
+                    raw,
                     correction,
                     price,
-                    delta_correction,
-                    delta,
-                    gamma_correction,
-                    gamma,
-                    dv0_correction,
-                    dv0,
-                )
-            };
-            let vega = if let Some(rv) = raw_vega {
-                rv
-            } else if m.v0 == 0. && (m.rate_vol == 0. || m.rho_sr == 0.) {
-                0.
-            } else if dv0.is_finite() {
-                two_sqrt_v0 * dv0
-            } else {
-                f64::NAN
-            };
-            if !price.is_finite()
-                || price < 0.
-                || !delta.is_finite()
-                || (raw_dv0.is_finite() && !dv0.is_finite())
-                || (raw_vega.is_some() && !vega.is_finite())
-                || (dv0.is_finite() && !vega.is_finite())
-                || (raw.gamma.is_finite() && !gamma.is_finite())
-            {
-                return Err(PdeError::SolverFailed("invalid control-corrected price"));
-            }
-            Ok(HhwControlledValue {
-                raw,
-                correction,
-                price,
-                greeks: HhwControlledGreeks {
-                    raw_dv0,
-                    delta_correction,
-                    gamma_correction,
-                    dv0_correction,
-                    delta,
-                    gamma,
-                    dv0,
-                    vega,
-                },
-            })
-        })
+                    greeks: HhwControlledGreeks {
+                        raw_dv0,
+                        delta_correction,
+                        gamma_correction,
+                        dv0_correction,
+                        delta,
+                        gamma,
+                        dv0,
+                        vega,
+                    },
+                })
+            },
+        )
         .collect()
 }
 
 /// Control-variate corrected price and Greeks (`delta`, `gamma`, `dv0`, `vega`).
 /// The European control has the target's strike, expiry, and option type,
-/// with deterministic rates, no cash dividends, and no early exercise.
+/// at the valuation-time ex-dividend spot, with deterministic rates,
+/// no future cash dividends and no early exercise. The raw variance Greek
+/// differentiates the rollback at fixed mesh coordinates.
 pub fn price_hhw_controlled_option(
     m: &HhwDynamics,
     cfg: &HhwFdConfig,

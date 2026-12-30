@@ -165,6 +165,51 @@ fn quote_spot_and_foreign_curve_move_the_strikes_as_well_as_volatility() {
     }
 }
 #[test]
+fn inclusive_clock_counts_no_option_time_at_the_surface_reference_date() {
+    let c = DatedFxDeltaSurface::new(
+        FxSurfaceTerms {
+            reference: start(),
+            clock: Dc::Act360IncludeLast,
+            short: regimes().0,
+            switch: None,
+            strike_interpolation: FxSmileInterpolation::Linear,
+            flat_wings: true,
+            time_tail: FxSmileTimeTail::FlatVolatility,
+        },
+        vec![
+            quote_date(start().add_days(1)),
+            quote_date(start().add_days(7)),
+        ],
+        vec![
+            FxDeltaBucket::Put(-0.25),
+            FxDeltaBucket::Atm,
+            FxDeltaBucket::Call(0.25),
+        ],
+        vec![vec![0.18, 0.15, 0.16]; 2],
+    )
+    .unwrap();
+    let flat = FlatForwardCurve::new(start(), 0.);
+    let m = FxSmileMarket {
+        spot: 1.11,
+        spot_date: start(),
+        domestic: &flat,
+        domestic_clock: &Dc::Act365Fixed,
+        foreign: &flat,
+        foreign_clock: &Dc::Act365Fixed,
+    };
+    assert_eq!(
+        c.volatility(quote_date(start()), None, &m, false).unwrap(),
+        0.15
+    );
+    assert!(c.vv_anchors(quote_date(start()), &m, false).is_err());
+    assert!(c.smile(quote_date(start()), &m, false).is_err());
+    assert!(
+        c.vv_anchors(quote_date(start().add_days(1)), &m, false)
+            .is_ok()
+    );
+}
+
+#[test]
 fn dated_delivery_and_holder_curve_origins_are_not_the_volatility_clock() {
     let c = surface(
         FxSmileInterpolation::Linear,
@@ -417,4 +462,111 @@ fn dated_delta_surface_rolls_back_tape_on_err() {
     if let Some(mut tape) = guard.stop() {
         tape.clear();
     }
+}
+
+#[test]
+fn dated_conventions_switch_on_the_first_long_date_even_with_equal_curve_times() {
+    let (short, long) = regimes();
+    let before = d(2025, 1, 30);
+    let switch = d(2025, 1, 31);
+    let clock = Dc::Thirty360(ql_time::Thirty360Convention::European);
+    let t = clock.year_fraction(start(), switch, None, None);
+    assert_eq!(t, clock.year_fraction(start(), before, None, None));
+    let s = DatedFxDeltaSurface::new(
+        FxSurfaceTerms {
+            reference: start(),
+            clock,
+            short,
+            switch: Some((switch, long)),
+            strike_interpolation: FxSmileInterpolation::Linear,
+            flat_wings: true,
+            time_tail: FxSmileTimeTail::FlatVolatility,
+        },
+        vec![
+            quote_date(start().add_days(1)),
+            quote_date(start().add_days(365)),
+        ],
+        vec![
+            FxDeltaBucket::Put(-0.25),
+            FxDeltaBucket::Atm,
+            FxDeltaBucket::Call(0.25),
+        ],
+        vec![vec![0.18, 0.15, 0.16]; 2],
+    )
+    .unwrap();
+    let curve = FlatForwardCurve::new(start(), 0.);
+    let m = FxSmileMarket {
+        spot: 1.,
+        spot_date: start(),
+        domestic: &curve,
+        domestic_clock: &Dc::Act365Fixed,
+        foreign: &curve,
+        foreign_clock: &Dc::Act365Fixed,
+    };
+    for (date, atm) in [(before, (0.5 * 0.15 * 0.15 * t).exp()), (switch, 1.)] {
+        let q = quote_date(date);
+        let section = s.smile(q, &m, false).unwrap();
+        near(section.knots()[1].0, atm, 1e-15);
+        near(s.vv_anchors(q, &m, false).unwrap().strikes()[1], atm, 1e-15);
+        near(s.volatility(q, Some(atm), &m, false).unwrap(), 0.15, 1e-14);
+    }
+    near(
+        s.volatility_at_time(t, Some(1.), 1., &curve, &curve, false)
+            .unwrap(),
+        0.15,
+        1e-14,
+    );
+}
+fn atm_variance_surface<T: Real>(a: T, b: T) -> DatedFxDeltaSurface<T> {
+    DatedFxDeltaSurface::new(
+        FxSurfaceTerms {
+            reference: start(),
+            clock: Dc::Act365Fixed,
+            short: regimes().0,
+            switch: None,
+            strike_interpolation: FxSmileInterpolation::Linear,
+            flat_wings: true,
+            time_tail: FxSmileTimeTail::LinearVariance,
+        },
+        vec![
+            quote_date(start().add_days(365)),
+            quote_date(start().add_days(4 * 365)),
+        ],
+        vec![FxDeltaBucket::Atm],
+        vec![vec![a], vec![b]],
+    )
+    .unwrap()
+}
+#[test]
+fn annual_volatility_interpolates_across_extreme_scales_and_remote_tails() {
+    type D = ql_ad::Dual2<2>;
+    let z = FlatForwardCurve::new(start(), D::from_value(0.));
+    let one = D::from_value(1.);
+    for scale in [1e-200_f64, 1., 1e200] {
+        let a = D::variable(1., 0);
+        let b = D::variable(0.75, 1);
+        let s = atm_variance_surface(a * scale, b * scale);
+        for t in [2., 7., 1000.] {
+            let v = s.volatility_at_time(t, None, one, &z, &z, true).unwrap();
+            let e = ((a * a * (4. - t) + b * b * (4. * (t - 1.))) / (3. * t)).sqrt();
+            near(v.val / scale, e.val, 2e-15);
+            for i in 0..2 {
+                near(v.d1[i] / scale, e.d1[i], 3e-15);
+                for j in 0..2 {
+                    near(v.d2[i][j] / scale, e.d2[i][j], 2e-14);
+                }
+            }
+        }
+        let fall = atm_variance_surface(a * scale, b * (0.5 * scale));
+        assert!(matches!(
+            fall.volatility_at_time(5., None, one, &z, &z, true),
+            Err(FxSurfaceError::InvalidValue)
+        ));
+    }
+    let flat = atm_variance_surface(0.2, 0.1);
+    let z = FlatForwardCurve::new(start(), 0.);
+    let v = flat
+        .volatility_at_time(f64::MAX, None, 1., &z, &z, true)
+        .unwrap();
+    near(v / (0.2 / f64::MAX.sqrt()), 1., 1e-14);
 }

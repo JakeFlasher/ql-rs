@@ -2,20 +2,22 @@
 //! (`QuantExt::CrossCcyBasisMtMResetSwap`, `CrossCcyFixFloatMtMResetSwap`,
 //! `CrossCcyBasisMtMResetSwapHelper`), dated FX KIKO barrier options
 //! (`OREData::FxKikoBarrierOption` plus sequential double-trigger KIKO/KOKI),
-//! and calendar/event FX volatility time weighting (`QuantExt::FxVolatilityTimeWeighting`).
+//! and a weighted FX variance clock with additive calendar events.
 
 use crate::black_delta::log_ratio;
-use crate::vv_barrier::{FlatOut, touched};
-use crate::{FxDoubleBarrier, FxOptionSide};
-use ql_ad::{Dual, Dual2, Real, TapeScope, try_ift_lift_1d};
-use ql_curves::{DiscountCurve, DiscountCurveSlice, TodayFixing, YieldTermStructure};
+use crate::fx_double_barrier::{
+    FxDoubleBarrierValue, exp_neg, payment_weight, split, terminal_density, terminal_forward,
+    terminal_integral,
+};
+use crate::vv_barrier::touched;
+use crate::{FxDoubleBarrier, FxOptionSide, fx_forward_rate};
+use ql_ad::{Dual, Jet2Term, Real, ScaledJetCoeff as Wide, TapeScope};
+use ql_curves::{DiscountCurve, DiscountCurveSlice, TodayFixing, YieldTermStructure, curve_time};
+use ql_math::scaled_math::{mul_ratio, scaled_sqrt};
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DayCounter, Period, Schedule, TimeError,
 };
-use ql_vol::black76_undiscounted;
 use std::collections::BTreeMap;
-use std::fmt;
-use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use thiserror::Error;
 
 // ============================================================================
@@ -219,7 +221,7 @@ fn curve_df<T: Real>(
     if target == anchor {
         return Ok(T::one());
     }
-    let tt = dc.year_fraction(r, target, None, None);
+    let tt = curve_time(dc, r, target);
     if !tt.is_finite() || tt < 0.0 {
         return Err(InvalidMarket("invalid curve year fraction"));
     }
@@ -227,7 +229,7 @@ fn curve_df<T: Real>(
     if anchor == r {
         return Ok(df_t);
     }
-    let ta = dc.year_fraction(r, anchor, None, None);
+    let ta = curve_time(dc, r, anchor);
     if !ta.is_finite() || ta < 0.0 {
         return Err(InvalidMarket("invalid anchor year fraction"));
     }
@@ -316,9 +318,45 @@ impl<T: Real> MtmResetXccyMarket<'_, T> {
         if d == self.spot_date {
             return Ok(self.spot_fx);
         }
-        check_positive(
-            self.spot_fx * (self.df_for(self.spot_date, d)? / self.df_dom(self.spot_date, d)?),
-        )
+        let foreign = self.df_for(self.spot_date, d)?;
+        let domestic = self.df_dom(self.spot_date, d)?;
+        check_positive(fx_forward_rate(self.spot_fx, domestic, foreign))
+    }
+
+    fn has_fixed_reset(&self, core: &MtmResetScheduleCore) -> bool {
+        let fixed = |p: &MtmResetXccyPeriod| {
+            let live = self.entitled(p.accrual_start)
+                || self.entitled(p.accrual_end)
+                || self.entitled(p.payment_date);
+            live && p.fx_fixing_date.is_some_and(|d| {
+                (d < self.as_of || d == self.as_of && self.today_fixing != TodayFixing::Forecast)
+                    && self.fx_fixings.contains_key(&d)
+            })
+        };
+        !self.fx_fixings.is_empty() && core.domestic_periods.iter().any(fixed)
+    }
+
+    // Every projected reset and the domestic value of the foreign
+    // leg have the same FX factor. A fixed reset breaks this identity.
+    fn unit_spot_view(&self, core: &MtmResetScheduleCore) -> Option<MtmResetXccyMarket<'_, T>> {
+        if self.spot_fx.val() == 1.
+            && !self.spot_fx.has_nonzero_derivative_lanes()
+            && !T::has_nested_derivatives()
+        {
+            return None;
+        }
+        if self.has_fixed_reset(core) {
+            return None;
+        }
+        Some(self.view(
+            T::one(),
+            [
+                self.domestic_discount,
+                self.domestic_projection,
+                self.foreign_xccy_discount,
+                self.foreign_projection,
+            ],
+        ))
     }
 
     fn reset_fx(&self, fix: Date, val: Date) -> Result<T, MtmResetXccyError> {
@@ -346,7 +384,7 @@ impl<T: Real> MtmResetXccyMarket<'_, T> {
         }
         let s = curve_df(proj, dc, self.as_of, p.accrual_start)?;
         let e = curve_df(proj, dc, self.as_of, p.accrual_end)?;
-        check_finite((s / e - T::one()) / p.accrual_fraction)
+        check_finite((s - e) / e / p.accrual_fraction)
     }
 }
 
@@ -354,6 +392,7 @@ fn resolve_periods(
     sched: &Schedule,
     cfg: &MtmResetLegScheduleConfig<'_>,
     fx: Option<(u32, &BitsetCalendar)>,
+    fixed: bool,
 ) -> Result<Vec<MtmResetXccyPeriod>, MtmResetXccyError> {
     use BusinessDayConvention::Preceding;
     use MtmResetXccyError::InvalidTerms;
@@ -373,19 +412,36 @@ fn resolve_periods(
             cal.try_advance(d, Period::Days(lag), bdc, false)?
         })
     };
+    // A stub accrues over part of its nominal ICMA period. The day
+    // counter supplies the tenor that the resolved schedule no longer holds.
+    let references = match cfg.accrual_dc {
+        DayCounter::ActActIcma { frequency } => Some(if fixed {
+            sched.coupon_reference_periods(frequency.into())?
+        } else {
+            sched.floating_coupon_reference_periods(frequency.into(), sched.convention)?
+        }),
+        _ => None,
+    };
     sched
         .dates()
         .windows(2)
-        .map(|w| {
+        .enumerate()
+        .map(|(i, w)| {
             let (s, e) = (w[0], w[1]);
             if e <= s {
                 return Err(InvalidTerms("schedule dates must increase"));
             }
-            let tau = cfg.accrual_dc.year_fraction(s, e, Some(s), Some(e));
+            let (a, b) = references.as_ref().map_or((s, e), |r| r[i]);
+            let tau = cfg.accrual_dc.year_fraction(s, e, Some(a), Some(b));
             if !tau.is_finite() || tau <= 0.0 {
                 return Err(InvalidTerms("invalid accrual fraction"));
             }
-            let payment_date = shift(cfg.payment_calendar, e, p_lag, cfg.payment_bdc)?;
+            let payment_date =
+                cfg.payment_calendar
+                    .try_advance(e, Period::Days(p_lag), cfg.payment_bdc, false)?;
+            if payment_date <= s {
+                return Err(InvalidTerms("payment date must follow accrual start"));
+            }
             let rate_fixing_date = shift(cfg.rate_fixing_calendar, s, -r_lag, Preceding)?;
             let (fx_fixing_date, fx_value_date) = match fx_cfg {
                 Some((lag, cal)) => (Some(shift(cal, s, -lag, Preceding)?), Some(s)),
@@ -418,6 +474,7 @@ impl MtmResetScheduleCore {
         p1: T,
         p2: T,
         spec: &MtmResetSwapScheduleSpec<'_>,
+        fixed: Option<MtmResetFixedLegRole>,
     ) -> Result<Self, MtmResetXccyError> {
         if !notional.all_lanes_finite()
             || notional.val() <= 0.0
@@ -426,11 +483,17 @@ impl MtmResetScheduleCore {
         {
             return Err(MtmResetXccyError::InvalidTerms("invalid notional or rates"));
         }
-        let foreign_periods = resolve_periods(spec.foreign_schedule, spec.foreign_cfg, None)?;
+        let foreign_periods = resolve_periods(
+            spec.foreign_schedule,
+            spec.foreign_cfg,
+            None,
+            fixed == Some(MtmResetFixedLegRole::ConstantForeign),
+        )?;
         let domestic_periods = resolve_periods(
             spec.domestic_schedule,
             spec.domestic_cfg,
             Some((spec.fx_fixing_days, spec.fx_fixing_calendar)),
+            fixed == Some(MtmResetFixedLegRole::ResettableDomestic),
         )?;
         Ok(Self {
             initial_exchange_foreign: foreign_periods[0].accrual_start,
@@ -465,6 +528,15 @@ enum MtmLegKind<T: Real> {
     Fixed(T),
 }
 
+impl<T: Real> MtmLegKind<T> {
+    fn valid(self) -> bool {
+        match self {
+            Self::Float(gearing, spread) => gearing.is_finite() && spread.all_lanes_finite(),
+            Self::Fixed(rate) => rate.all_lanes_finite(),
+        }
+    }
+}
+
 fn evaluate_mtm_reset_swap<T: Real>(
     core: &MtmResetScheduleCore,
     direction: MtmResetXccyDirection,
@@ -473,26 +545,46 @@ fn evaluate_mtm_reset_swap<T: Real>(
     dom_leg: MtmLegKind<T>,
     mkt: &MtmResetXccyMarket<'_, T>,
 ) -> Result<MtmResetXccyValuation<T>, MtmResetXccyError> {
+    if !n_f.all_lanes_finite() || n_f.val() <= 0. || !for_leg.valid() || !dom_leg.valid() {
+        return Err(MtmResetXccyError::InvalidTerms("invalid notional or rates"));
+    }
     mkt.validate()?;
+    // Fair rates are per foreign unit. Apply foreign notional and,
+    // where homogeneous, spot FX only to the reported cash amounts.
+    let unit = mkt.unit_spot_view(core);
+    let domestic = |per_unit: T| {
+        if unit.is_some() {
+            T::sum_products(&[(Wide::from_f64(1.), [per_unit, n_f, mkt.spot_fx])])
+        } else {
+            per_unit * n_f
+        }
+    };
+    let original_spot = mkt.spot_fx;
+    let mkt = unit.as_ref().unwrap_or(mkt);
     let (s_for, s_dom) = direction.signs();
     let fx_as_of = mkt.forward_fx_inner(mkt.as_of)?;
+    if unit.is_some() {
+        check_positive(fx_as_of * original_spot)?;
+    }
     let df_for = |d| mkt.df_for(mkt.as_of, d);
     let df_dom = |d| mkt.df_dom(mkt.as_of, d);
 
     // Leg 0: constant-notional foreign leg (-N_f at t_0, +N_f at t_n, foreign coupons).
     let mut c_prin = T::zero();
     if mkt.entitled(core.initial_exchange_foreign) {
-        c_prin -= n_f * df_for(core.initial_exchange_foreign)?;
+        c_prin -= df_for(core.initial_exchange_foreign)?;
     }
     if mkt.entitled(core.final_exchange_foreign) {
-        c_prin += n_f * df_for(core.final_exchange_foreign)?;
+        c_prin += df_for(core.final_exchange_foreign)?;
     }
     let (mut c_flt, mut a_for) = (T::zero(), T::zero());
     for p in &core.foreign_periods {
         if mkt.entitled(p.payment_date) {
-            let unit = n_f * p.accrual_fraction * df_for(p.payment_date)?;
+            let unit = df_for(p.payment_date)? * p.accrual_fraction;
             a_for += unit;
-            if let MtmLegKind::Float(g, _) = for_leg {
+            if let MtmLegKind::Float(g, _) = for_leg
+                && g != 0.
+            {
                 let l = mkt.fwd_rate(
                     mkt.foreign_projection,
                     &mkt.foreign_projection_dc,
@@ -530,18 +622,28 @@ fn evaluate_mtm_reset_swap<T: Real>(
         let fx_val = p
             .fx_value_date
             .ok_or(MtmResetXccyError::InvalidTerms("missing FX value"))?;
-        let n_d = check_positive(n_f * mkt.reset_fx(fx_fix, fx_val)?)?;
-        reset_notionals.push(n_d);
-        if se {
-            r_not -= n_d * df_dom(p.accrual_start)?;
+        let n_d = mkt.reset_fx(fx_fix, fx_val)?;
+        if unit.is_some() {
+            check_positive(n_d * original_spot)?;
         }
-        if ee {
-            r_not += n_d * df_dom(p.accrual_end)?;
-        }
+        reset_notionals.push(check_positive(domestic(n_d))?);
+        let start = if se {
+            df_dom(p.accrual_start)?
+        } else {
+            T::zero()
+        };
+        let end = if ee {
+            df_dom(p.accrual_end)?
+        } else {
+            T::zero()
+        };
+        r_not += n_d * (end - start);
         if pe {
             let unit = n_d * p.accrual_fraction * df_dom(p.payment_date)?;
             a_dom += unit;
-            if let MtmLegKind::Float(g, _) = dom_leg {
+            if let MtmLegKind::Float(g, _) = dom_leg
+                && g != 0.
+            {
                 let l = mkt.fwd_rate(
                     mkt.domestic_projection,
                     &mkt.domestic_projection_dc,
@@ -584,6 +686,12 @@ fn evaluate_mtm_reset_swap<T: Real>(
         (MtmLegKind::Fixed(..), MtmLegKind::Fixed(..)) => (None, None, solve_for),
     };
 
+    let npv_domestic = domestic(npv_domestic);
+    let constant_leg_npv = domestic(constant_leg_npv);
+    let resettable_coupon_leg_npv = domestic(resettable_coupon_leg_npv);
+    let resettable_notional_leg_npv = domestic(resettable_notional_leg_npv);
+    let constant_leg_native_npv = constant_leg_native_npv * n_f;
+    let npv_foreign = npv_foreign * n_f;
     let vals = [
         npv_domestic,
         npv_foreign,
@@ -636,6 +744,7 @@ impl<T: Real> DatedMtmResetXccyBasisSwap<T> {
                 foreign_spread,
                 domestic_spread,
                 spec,
+                None,
             )?;
             Ok(Self {
                 direction,
@@ -764,6 +873,7 @@ impl<T: Real> DatedMtmResetXccyFixFloatSwap<T> {
                 fixed_rate,
                 floating_spread,
                 spec,
+                Some(fixed_leg_role),
             )?;
             Ok(Self {
                 direction,
@@ -830,158 +940,6 @@ impl<T: Real> DatedMtmResetXccyFixFloatSwap<T> {
     }
 }
 
-/// 1D first-order scalar jet `(value, d/dy)` over `T: Real` for AD-active IFT slope lifting.
-#[derive(Copy, Clone, Debug, Default)]
-struct Jet1<T: Real>(T, T);
-
-impl<T: Real> Jet1<T> {
-    #[inline]
-    fn c(v: T) -> Self {
-        Self(v, T::zero())
-    }
-    #[inline]
-    fn var(v: T) -> Self {
-        Self(v, T::one())
-    }
-}
-
-macro_rules! impl_jet1_ops {
-    ($($tr:ident::$fn:ident($a:ident, $b:ident) => $body:expr;)*) => {
-        $(impl<T: Real> $tr for Jet1<T> {
-            type Output = Self;
-            fn $fn(self, $b: Self) -> Self { let $a = self; $body }
-        })*
-    };
-}
-macro_rules! impl_jet1_f64_ops {
-    ($($tr:ident::$fn:ident($a:ident, $b:ident) => $body:expr;)*) => {
-        $(impl<T: Real> $tr<f64> for Jet1<T> {
-            type Output = Self;
-            fn $fn(self, $b: f64) -> Self { let $a = self; $body }
-        })*
-    };
-}
-macro_rules! impl_jet1_assign {
-    ($($tr:ident::$fn:ident => $op:tt;)*) => {
-        $(impl<T: Real> $tr for Jet1<T> {
-            fn $fn(&mut self, o: Self) { *self = *self $op o; }
-        })*
-    };
-}
-impl_jet1_ops! {
-    Add::add(a, b) => Self(a.0 + b.0, a.1 + b.1);
-    Sub::sub(a, b) => Self(a.0 - b.0, a.1 - b.1);
-    Mul::mul(a, b) => Self(a.0 * b.0, a.1 * b.0 + a.0 * b.1);
-    Div::div(a, b) => { let q = a.0 / b.0; Self(q, (a.1 - q * b.1) / b.0) };
-}
-impl_jet1_f64_ops! {
-    Add::add(a, b) => Self(a.0 + b, a.1);
-    Sub::sub(a, b) => Self(a.0 - b, a.1);
-    Mul::mul(a, b) => Self(a.0 * b, a.1 * b);
-    Div::div(a, b) => Self(a.0 / b, a.1 / b);
-}
-impl_jet1_assign! { AddAssign::add_assign => +; SubAssign::sub_assign => -; MulAssign::mul_assign => *; DivAssign::div_assign => /; }
-impl<T: Real> Neg for Jet1<T> {
-    type Output = Self;
-    fn neg(self) -> Self {
-        Self(-self.0, -self.1)
-    }
-}
-impl<T: Real> PartialEq for Jet1<T> {
-    fn eq(&self, o: &Self) -> bool {
-        self.0 == o.0
-    }
-}
-impl<T: Real> PartialOrd for Jet1<T> {
-    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
-        self.0.partial_cmp(&o.0)
-    }
-}
-impl<T: Real> fmt::Display for Jet1<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
-}
-
-macro_rules! jet1_unary {
-    ($($fn:ident($s:ident) => $body:expr;)*) => { $(fn $fn(self) -> Self { let $s = self; $body })* };
-}
-impl<T: Real> Real for Jet1<T> {
-    fn needs_second_order() -> bool {
-        false
-    }
-    fn from_f64(v: f64) -> Self {
-        Self(T::from_f64(v), T::zero())
-    }
-    fn val(self) -> f64 {
-        self.0.val()
-    }
-    fn all_lanes_finite(&self) -> bool {
-        self.0.all_lanes_finite() && self.1.all_lanes_finite()
-    }
-    fn has_nonzero_derivative_lanes(&self) -> bool {
-        self.0.has_nonzero_derivative_lanes() || self.1.has_nonzero_derivative_lanes()
-    }
-    fn powf(self, p: f64) -> Self {
-        Self(
-            self.0.powf(p),
-            if p == 0.0 {
-                T::zero()
-            } else {
-                self.0.powf(p - 1.0) * p * self.1
-            },
-        )
-    }
-    fn pow(self, p: Self) -> Self {
-        let v = self.0.pow(p.0);
-        Self(v, v * (p.1 * self.0.ln() + p.0 * self.1 / self.0))
-    }
-    fn mul_add(self, a: Self, b: Self) -> Self {
-        self * a + b
-    }
-    fn min_val(self, o: Self) -> Self {
-        if self.0.val() <= o.0.val() { self } else { o }
-    }
-    fn max_val(self, o: Self) -> Self {
-        if self.0.val() >= o.0.val() { self } else { o }
-    }
-    jet1_unary! {
-        abs(s) => if s.0.val() >= 0.0 { s } else { -s };
-        sqrt(s) => { let g = s.0.sqrt(); Self(g, if g.val() == 0.0 { T::zero() } else { s.1 / (g * 2.0) }) };
-        exp(s) => { let e = s.0.exp(); Self(e, e * s.1) };
-        ln(s) => Self(s.0.ln(), s.1 / s.0);
-        sin(s) => Self(s.0.sin(), s.0.cos() * s.1);
-        cos(s) => Self(s.0.cos(), -s.0.sin() * s.1);
-        tan(s) => { let c = s.0.cos(); Self(s.0.tan(), s.1 / (c * c)) };
-        atan(s) => Self(s.0.atan(), s.1 / (T::one() + s.0 * s.0));
-        sinh(s) => Self(s.0.sinh(), s.0.cosh() * s.1);
-        cosh(s) => Self(s.0.cosh(), s.0.sinh() * s.1);
-        tanh(s) => { let th = s.0.tanh(); Self(th, (T::one() - th * th) * s.1) };
-        erf(s) => Self(s.0.erf(), (-s.0 * s.0).exp() * std::f64::consts::FRAC_2_SQRT_PI * s.1);
-        norm_cdf(s) => Self(s.0.norm_cdf(), s.0.norm_pdf() * s.1);
-        norm_pdf(s) => { let p = s.0.norm_pdf(); Self(p, -s.0 * p * s.1) };
-    }
-}
-
-struct ConstJetYts<'a, T: Real>(&'a dyn YieldTermStructure<T>);
-impl<T: Real> YieldTermStructure<Jet1<T>> for ConstJetYts<'_, T> {
-    fn reference_date(&self) -> Date {
-        self.0.reference_date()
-    }
-    fn discount_factor(&self, t: f64) -> Jet1<T> {
-        Jet1::c(self.0.discount_factor(t))
-    }
-    fn zero_rate(&self, t: f64) -> Jet1<T> {
-        Jet1::c(self.0.zero_rate(t))
-    }
-    fn instantaneous_forward(&self, t: f64) -> Jet1<T> {
-        Jet1::c(self.0.instantaneous_forward(t))
-    }
-    fn integration_knots(&self) -> &[f64] {
-        self.0.integration_knots()
-    }
-}
-
 struct ConstValueYts<'a, T: Real>(&'a dyn YieldTermStructure<T>);
 impl<T: Real, U: Real> YieldTermStructure<U> for ConstValueYts<'_, T> {
     fn reference_date(&self) -> Date {
@@ -999,15 +957,6 @@ impl<T: Real, U: Real> YieldTermStructure<U> for ConstValueYts<'_, T> {
     fn integration_knots(&self) -> &[f64] {
         self.0.integration_knots()
     }
-}
-
-fn run_primal_without_tape<R, E, F: FnOnce() -> Result<R, E>>(f: F) -> Result<R, E> {
-    let mut out: Option<Result<R, E>> = None;
-    let _: Result<(), ()> = TapeScope::rollback_on_err(|| {
-        out = Some(f());
-        Err(())
-    });
-    out.expect("closure executes unconditionally")
 }
 
 fn eval_trial_npv<T: Real, U: Real>(
@@ -1033,86 +982,52 @@ fn solve_pillar_primal_and_slope<T: Real>(
     market: &MtmResetXccyMarket<'_, T>,
     times: &[f64],
     prev_dfs: &[f64],
-    tm: f64,
-    need_second_order: bool,
-) -> Result<(f64, f64, f64), MtmResetXccyError> {
+    pillar: Date,
+) -> Result<(f64, f64), MtmResetXccyError> {
     use MtmResetXccyError::BootstrapFailed;
+    let scale = market.spot_fx.val();
+    let primal = swap.map_scalar(Real::val);
+    let eval = |y| eval_trial_npv(&primal, market, times, prev_dfs, y);
+    let guess = curve_df(
+        market.foreign_projection,
+        &market.foreign_projection_dc,
+        market.as_of,
+        pillar,
+    )?
+    .val()
+    .ln();
+    let f0 = eval(guess)?;
+    let y = if f0.abs() <= 1e-15 * scale {
+        guess
+    } else {
+        // Expand in log discount up to the representable positive range.
+        let lower = f64::from_bits(1).ln();
+        let upper = f64::MAX.ln();
+        let mut step = 0.05;
+        let endpoint = 'search: loop {
+            let lo = (guess - step).max(lower);
+            let hi = (guess + step).min(upper);
+            for x in [lo, hi] {
+                let v = eval(x)?;
+                if v == 0. || v.is_sign_positive() != f0.is_sign_positive() {
+                    break 'search x;
+                }
+            }
+            if lo == lower && hi == upper {
+                return Err(BootstrapFailed("could not bracket pillar DF"));
+            }
+            step *= 2.;
+        };
+        ql_math::try_brent_solve(eval, guess, endpoint, 1e-14, 100, |_| {
+            BootstrapFailed("pillar did not converge")
+        })?
+    };
     let swap_d1 = swap.map_scalar(|x| Dual::<1>::from_value(x.val()));
-    let scale = (swap.foreign_notional.val() * market.spot_fx.val()).max(1.0);
-    let eval_d = |y: f64| eval_trial_npv(&swap_d1, market, times, prev_dfs, Dual::variable(y, 0));
-
-    let y0 = market
-        .foreign_projection
-        .discount_factor(tm)
-        .val()
-        .clamp(1e-6, 1e3)
-        .ln()
-        .clamp(-10.0, 2.0);
-    let f0 = eval_d(y0)?.val;
-    let (mut lo, mut hi, mut f_lo) = (y0, y0, f0);
-    if f0.abs() > 1e-15 * scale {
-        let mut br = None;
-        for k in 0..24u32 {
-            let span = 0.05 * 2.0_f64.powi(k as i32);
-            let (cl, ch) = ((y0 - span).max(-18.0), (y0 + span).min(6.0));
-            let (vl, vh) = (eval_d(cl)?.val, eval_d(ch)?.val);
-            if vl * f0 <= 0.0 {
-                br = Some((cl, y0, vl));
-                break;
-            } else if f0 * vh <= 0.0 {
-                br = Some((y0, ch, f0));
-                break;
-            } else if vl * vh <= 0.0 {
-                br = Some((cl, ch, vl));
-                break;
-            }
-        }
-        (lo, hi, f_lo) = br.ok_or(BootstrapFailed("could not bracket pillar DF"))?;
-    }
-
-    let mut y = 0.5 * (lo + hi);
-    for _ in 0..80 {
-        let r = eval_d(y)?;
-        if !r.all_lanes_finite() {
-            return Err(BootstrapFailed("non-finite residual"));
-        }
-        if r.val.abs() <= 1e-14 * scale || (hi - lo).abs() <= 1e-14 * (1.0 + y.abs()) {
-            break;
-        }
-        if f_lo * r.val <= 0.0 {
-            hi = y;
-        } else {
-            lo = y;
-            f_lo = r.val;
-        }
-        let mut next = 0.5 * (lo + hi);
-        if r.d[0].abs() > 1e-15 * scale {
-            let cand = y - r.val / r.d[0];
-            if cand > lo && cand < hi {
-                next = cand;
-            }
-        }
-        if (next - y).abs() <= 1e-15 * (1.0 + y.abs()) && r.val.abs() <= 1e-12 * scale {
-            y = next;
-            break;
-        }
-        y = next;
-    }
-    let fin = eval_d(y)?;
+    let fin = eval_trial_npv(&swap_d1, market, times, prev_dfs, Dual::variable(y, 0))?;
     if !fin.all_lanes_finite() || fin.val.abs() > 1e-10 * scale || fin.d[0].abs() <= 1e-14 * scale {
         return Err(BootstrapFailed("pillar did not converge"));
     }
-    let f_yy = if need_second_order {
-        let swap_d2 = swap.map_scalar(|x| Dual2::<1>::from_value(x.val()));
-        let fin2 = eval_trial_npv(&swap_d2, market, times, prev_dfs, Dual2::variable(y, 0))?;
-        if !fin2.all_lanes_finite() {
-            return Err(BootstrapFailed("non-finite second derivative"));
-        }
-        fin2.d2[0][0]
-    } else {
-        0.0
-    };
-    Ok((y, fin.d[0], f_yy))
+    Ok((y, fin.d[0]))
 }
 
 /// Sequential foreign XCCY collateral discount-curve bootstrap helper from quoted MtM-reset
@@ -1164,11 +1079,21 @@ impl<T: Real> MtmResetXccyBasisHelper<T> {
     pub fn quote(&self) -> T {
         self.quote
     }
+    /// Contractual last payment. A fixed reset can extend the effective
+    /// discount pillar to the market spot value date.
     pub fn pillar_date(&self) -> Date {
         self.pillar_date
     }
     pub fn pillar_time(&self, as_of: Date, dc: &DayCounter) -> f64 {
-        dc.year_fraction(as_of, self.pillar_date, None, None)
+        curve_time(dc, as_of, self.pillar_date)
+    }
+
+    fn discount_pillar(&self, market: &MtmResetXccyMarket<'_, T>) -> Date {
+        if self.pillar_date < market.spot_date && market.has_fixed_reset(&self.swap.core) {
+            market.spot_date
+        } else {
+            self.pillar_date
+        }
     }
 
     pub fn npv_residual(
@@ -1195,7 +1120,9 @@ impl<T: Real> MtmResetXccyBasisHelper<T> {
     }
 
     /// Sequentially bootstrap `P_{f,xccy}(0, T_m)` across strictly increasing pillars with
-    /// exact AD IFT tangent/adjoint propagation in `T`.
+    /// exact AD IFT tangent/adjoint propagation in `T`. With a live known FX
+    /// reset the first calibrated segment must include spot settlement. Otherwise
+    /// later deposits can change the conversion of the already fitted trade.
     pub fn bootstrap_foreign_xccy_curve(
         helpers: &[Self],
         market: &MtmResetXccyMarket<'_, T>,
@@ -1213,52 +1140,63 @@ impl<T: Real> MtmResetXccyBasisHelper<T> {
         market.validate()?;
         let mut times = Vec::with_capacity(helpers.len());
         for h in helpers {
-            let tm = h.pillar_time(market.as_of, &market.foreign_xccy_discount_dc);
+            let tm = curve_time(
+                &market.foreign_xccy_discount_dc,
+                market.as_of,
+                h.discount_pillar(market),
+            );
             if !tm.is_finite() || tm <= 0.0 || times.last().is_some_and(|&p| tm <= p) {
                 return Err(MtmResetXccyError::InvalidPillarSchedule);
+            }
+            let coupons = match h.quote_side {
+                MtmResetXccyBasisQuoteSide::ForeignLeg => h.swap.foreign_periods(),
+                MtmResetXccyBasisQuoteSide::DomesticLeg => h.swap.domestic_periods(),
+            };
+            if !coupons.iter().any(|p| market.entitled(p.payment_date)) {
+                return Err(MtmResetXccyError::NoEntitledAnnuity);
             }
             times.push(tm);
         }
 
-        let need_2nd = T::needs_second_order();
-        let (mut s_times, mut s_f64, mut s_t) = (
-            Vec::with_capacity(helpers.len()),
-            Vec::with_capacity(helpers.len()),
-            Vec::with_capacity(helpers.len()),
-        );
+        let mut primals = Vec::with_capacity(helpers.len());
+        let mut dfs = Vec::with_capacity(helpers.len());
         for (m, h) in helpers.iter().enumerate() {
-            let tm = times[m];
-            s_times.push(tm);
-            let (y_star, j_m, f_yy) = run_primal_without_tape(|| {
-                solve_pillar_primal_and_slope(&h.swap, market, &s_times, &s_f64, tm, need_2nd)
+            let pillar_times = &times[..=m];
+            // Strip the common notional and any homogeneous FX factor
+            // from both the root equation and its implicit derivatives.
+            let mut swap = h.swap.clone();
+            if !swap.foreign_notional.all_lanes_finite() || swap.foreign_notional.val() <= 0. {
+                return Err(MtmResetXccyError::InvalidTerms("invalid foreign notional"));
+            }
+            swap.foreign_notional = T::one();
+            let unit = market.unit_spot_view(&swap.core);
+            let market = unit.as_ref().unwrap_or(market);
+            let (root, slope) = TapeScope::probe(|| {
+                solve_pillar_primal_and_slope(
+                    &swap,
+                    market,
+                    pillar_times,
+                    &primals,
+                    h.discount_pillar(market),
+                )
             })?;
-            let (r_t, f_y_t) = if need_2nd {
-                let mut trial_j: Vec<Jet1<T>> = s_t.iter().copied().map(Jet1::c).collect();
-                trial_j.push(Jet1::var(T::from_f64(y_star)).exp());
-                let curve_j = DiscountCurveSlice::new(market.as_of, &s_times, &trial_j);
-                let (dd_j, dp_j, fp_j) = (
-                    ConstJetYts(market.domestic_discount),
-                    ConstJetYts(market.domestic_projection),
-                    ConstJetYts(market.foreign_projection),
-                );
-                let mkt_j = market.view(Jet1::c(market.spot_fx), [&dd_j, &dp_j, &curve_j, &fp_j]);
-                let swap_j = h.swap.map_scalar(Jet1::c);
-                let res_j = swap_j.npv_domestic(&mkt_j)?;
-                (res_j.0, res_j.1)
-            } else {
-                let mut trial_t = s_t.clone();
-                trial_t.push(T::from_f64(y_star.exp()));
-                let curve_t = DiscountCurveSlice::new(market.as_of, &s_times, &trial_t);
-                let r_t = h.swap.npv_domestic(&market.with_foreign_xccy(&curve_t))?;
-                (r_t, T::from_f64(j_m))
-            };
-            let y_t = try_ift_lift_1d(y_star, |_| r_t, f_y_t, f_yy)
-                .map_err(|_| MtmResetXccyError::BootstrapFailed("IFT lift failed"))?;
-            let p_t = check_positive(y_t.exp())?;
-            s_f64.push(p_t.val());
-            s_t.push(p_t);
+            let y = ql_ad::try_ift_lift_1d_fallible(
+                root,
+                slope,
+                |y: T| {
+                    dfs.push(check_positive(y.exp())?);
+                    let curve = DiscountCurveSlice::new(market.as_of, pillar_times, &dfs);
+                    let residual = swap.npv_domestic(&market.with_foreign_xccy(&curve));
+                    dfs.pop();
+                    residual
+                },
+                |_| MtmResetXccyError::BootstrapFailed("pillar derivative lift failed"),
+            )?;
+            let df = check_positive(y.exp())?;
+            primals.push(df.val());
+            dfs.push(df);
         }
-        DiscountCurve::try_new(market.as_of, s_times, s_t)
+        DiscountCurve::try_new(market.as_of, times, dfs)
             .map_err(|_| MtmResetXccyError::BootstrapFailed("invalid bootstrapped curve nodes"))
     }
 }
@@ -1281,9 +1219,9 @@ pub enum FxKikoTriggerStyle {
     /// Simultaneous KIKO (`OREData::FxKikoBarrierOption`): pays iff KI is hit in `[0, T]` and
     /// KO is never hit in `[0, T]` (`SingleKO(KO) - DoubleKO(L, U)`).
     IndependentKiAndKo,
-    /// Sequential KIKO: starts inactive with only KI active; KO activates only after KI is hit.
+    /// Starts inactive. KO activates and tests its inclusive trigger when KI is hit.
     SequentialKiThenKo,
-    /// Sequential KOKI (resurrection): starts active with KO active; KI activates only after KO.
+    /// Starts active. On KO, KI activates and can immediately restore the option.
     SequentialKoThenKi,
 }
 
@@ -1319,159 +1257,100 @@ pub struct FxKikoValuation<T: Real = f64> {
     pub double_knock_in_price: T,
 }
 
-const GL16_HALF: [(f64, f64); 8] = [
-    (0.095_012_509_837_637_44, 0.189_450_610_455_068_5),
-    (0.281_603_550_779_258_9, 0.182_603_415_044_923_58),
-    (0.458_016_777_657_227_37, 0.169_156_519_395_002_54),
-    (0.617_876_244_402_643_8, 0.149_595_988_816_576_74),
-    (0.755_404_408_355_003, 0.124_628_971_255_533_88),
-    (0.865_631_202_387_831_8, 0.095_158_511_682_492_78),
-    (0.944_575_023_073_232_6, 0.062_253_523_938_647_89),
-    (0.989_400_934_991_649_9, 0.027_152_459_411_754_095),
-];
-
-#[derive(Clone, Copy)]
-struct KikoKernel<T: Real> {
-    strike: T,
-    vol: T,
-    is_call: bool,
+// A large cash amount can leave representable payoffs after the
+// unscaled image itself underflows.
+fn weighted_image<T: Real>(a: T, b: T, mass: T) -> (T, T) {
+    if mass.val() > 1. && a.val() * b.val() > 700. {
+        if a.val() * b.val() > 1500. {
+            return (T::zero(), mass);
+        }
+        let hit = (mass.ln() - a * b).exp();
+        return (hit, mass - hit);
+    }
+    let (hit, miss) = exp_neg(a, b);
+    (mass * hit, mass * miss)
 }
 
-impl<T: Real> KikoKernel<T> {
-    fn single_ko(
-        self,
-        spot: T,
-        barrier: T,
-        time: T,
-        dd: T,
-        df: T,
-        is_up: bool,
-    ) -> Result<T, FxKikoError> {
-        if touched(spot, barrier, is_up) {
-            return Ok(T::zero());
-        }
-        if time.val() <= 0.0 {
-            return Ok(if self.is_call {
-                spot - self.strike
-            } else {
-                self.strike - spot
-            }
-            .max_val(T::zero()));
-        }
-        let flat = FlatOut {
-            dd,
-            df,
-            t: time,
-            k: self.strike,
-            h: barrier,
-            up: is_up,
-            call: self.is_call,
-        };
-        flat.price_and_survival(spot, self.vol)
-            .map(|(price, _)| price)
-            .map_err(|_| FxKikoError::Numerical)
-    }
-
-    /// Strong-Markov reflection-density quadrature for first-hit `b1` followed by survival
-    /// against `b2` on `[tau_1, T]`.
-    #[allow(clippy::too_many_arguments)]
-    fn seq_first_then_survive(
-        self,
-        spot: T,
-        b1: T,
-        b2: T,
-        time: f64,
-        dd: T,
-        df: T,
-        explicit_is_up_2: Option<bool>,
-    ) -> Result<T, FxKikoError> {
-        let is_up_2 = explicit_is_up_2.unwrap_or_else(|| b2.val() > b1.val());
-        if touched(b1, b2, is_up_2) {
-            return Ok(T::zero());
-        }
-        let eta1 = if b1.val() > spot.val() { 1.0 } else { -1.0 };
-        let a = log_ratio(b1, spot) * eta1;
-        let sd_total = self.vol * time.sqrt();
-        let z_min = a / sd_total;
-        let alpha =
-            (log_ratio(df, dd) - sd_total * sd_total * 0.5) * eta1 * a / (sd_total * sd_total);
-
-        let (z_min_v, alpha_v) = (z_min.val(), alpha.val());
-        let z_peak_v = z_min_v.max(alpha_v.abs().sqrt());
-        let z_max_v = if alpha_v >= 0.0 {
-            z_peak_v + 12.0
-        } else {
-            let abs_a = -alpha_v;
-            let c = z_peak_v + abs_a / z_peak_v + 12.0;
-            0.5 * (c + (c * c - 4.0 * abs_a).max(0.0).sqrt())
-        };
-        let u_max = (z_max_v - z_min_v).max(1e-6).sqrt();
-        let u_peak = (z_peak_v - z_min_v).max(0.0).sqrt();
-
-        let mut cuts = vec![0.0, u_max];
-        cuts.extend(
-            [0.005, 0.02, 0.06, 0.15, 0.35, 0.7, 1.2, 2.0, 3.0]
-                .into_iter()
-                .filter(|&c| c < u_max),
-        );
-        if u_peak > 0.0 {
-            cuts.extend(
-                [
-                    -2.0, -1.0, -0.4, -0.15, -0.04, 0.0, 0.04, 0.15, 0.4, 1.0, 2.0,
-                ]
-                .into_iter()
-                .map(|off| u_peak + off)
-                .filter(|&c| c > 0.0 && c < u_max),
-            );
-        }
-        cuts.sort_by(f64::total_cmp);
-        cuts.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * (1.0 + b.abs()));
-
-        let inv_2pi_x4 = 4.0 / std::f64::consts::TAU.sqrt();
-        let (ln_pd, ln_pf, t_c) = (dd.ln(), df.ln(), T::from_f64(time));
-        let integrand = |u: f64| -> Result<T, FxKikoError> {
-            let u2 = u * u;
-            let z = z_min + u2;
-            let arg = z - alpha / z;
-            let expo = arg * arg * (-0.5);
-            if expo.val() < -720.0 {
-                return Ok(T::zero());
-            }
-            let z2 = z * z;
-            let f_el = (z_min * z_min) / z2;
-            let f_rem = (z_min * 2.0 + u2) * u2 / z2;
-            if f_rem.val() <= 0.0 {
-                return Ok(T::zero());
-            }
-            let s2 = self.single_ko(
-                b1,
-                b2,
-                t_c * f_rem,
-                (ln_pd * f_rem).exp(),
-                (ln_pf * f_rem).exp(),
-                is_up_2,
-            )?;
-            let term = T::from_f64(inv_2pi_x4 * u) * expo.exp() * (ln_pd * f_el).exp() * s2;
-            term.all_lanes_finite()
-                .then_some(term)
-                .ok_or(FxKikoError::Numerical)
-        };
-
-        let mut total = T::zero();
-        for panel in cuts.windows(2) {
-            let (half, mid) = (0.5 * (panel[1] - panel[0]), 0.5 * (panel[1] + panel[0]));
-            let mut s = T::zero();
-            for &(node, w) in &GL16_HALF {
-                s += (integrand(mid - half * node)? + integrand(mid + half * node)?) * w;
-            }
-            total += s * half;
-        }
-        if total.all_lanes_finite() && total.val() >= -1e-14 {
-            Ok(total.max_val(T::zero()))
-        } else {
-            Err(FxKikoError::Numerical)
+// Reflection conditional on the terminal log return. Distances are in
+// total standard deviations, positive on the live side of each wall.
+#[derive(Clone, Copy)]
+struct KikoWall<T: Real> {
+    distance: T,
+    hit: bool,
+    up: bool,
+    level: T,
+}
+impl<T: Real> KikoWall<T> {
+    fn new(s: T, h: T, up: bool, hit: bool, sd: T) -> Self {
+        Self {
+            distance: log_ratio(h, s).abs() / sd,
+            hit,
+            up,
+            level: h,
         }
     }
+    fn layer(self) -> T {
+        if self.up {
+            self.distance
+        } else {
+            -self.distance
+        }
+    }
+    fn tail(self, end: T, mass: T) -> (T, T) {
+        if self.hit || end.val() <= 0. {
+            (mass, T::zero())
+        } else {
+            weighted_image(self.distance * 2., end, mass)
+        }
+    }
+}
+// Conditioning the strong Markov first-passage integral on the terminal
+// value gives the Gaussian reflection at distance a+|x-A|. The image
+// for visits to A then B has distance a+|A-B|+|x-B|. Factor their
+// difference of squares to retain a tiny surviving premium.
+fn sequential<T: Real>(
+    first: KikoWall<T>,
+    second: KikoWall<T>,
+    gap: T,
+    end: T,
+    tail: (T, T),
+) -> (T, T) {
+    if end.val() <= 0. || touched(first.level, second.level, second.up) {
+        return (T::zero(), tail.0 + tail.1);
+    }
+    let small = gap.min_val(end);
+    let far = first.distance + gap.max_val(end);
+    let (dead, live) = weighted_image(small * 2., far, tail.0);
+    (live, tail.1 + dead)
+}
+
+// Conditional probability of hitting KI without hitting the opposite KO.
+// Pair the reflected densities before summation. The n=0 image has the
+// single KI exponent, including when both marginal KOs round to vanilla.
+pub(super) fn independent<T: Real>(x: T, r: T, y: T, q: T, ko: T, mass: T) -> T {
+    if q.val() <= 0. {
+        return T::zero();
+    }
+    if y.val() <= 0. {
+        return ko;
+    }
+    let width = x + r;
+    let mut total = T::zero();
+    // width > 1 in this image expansion, with image n bounded by
+    // exp(-2 n² width²) times the leading density.
+    let (_, cl) = exp_neg(r * 4., q);
+    for n in 0..32 {
+        let d = width * (n as f64);
+        let (image, _) = weighted_image((x + d) * 2., y + d, mass);
+        if image.val() <= f64::EPSILON * total.val() {
+            break;
+        }
+        let w = width + d;
+        let (a, al) = exp_neg(q * 2., w + x + d);
+        let (b, bl) = exp_neg(r * 2., w + y + d);
+        total += image * (al * bl - a * b * cl);
+    }
+    total
 }
 
 impl<T: Real> DatedFxKikoBarrierOption<T> {
@@ -1484,6 +1363,12 @@ impl<T: Real> DatedFxKikoBarrierOption<T> {
             let t = self.time_to_expiry()?;
             self.domestic_df = (-r_dom * t).exp();
             self.foreign_df = (-r_for * t).exp();
+            if [self.domestic_df, self.foreign_df]
+                .iter()
+                .any(|df| !df.all_lanes_finite() || df.val() <= 0.)
+            {
+                return Err(FxKikoError::Numerical);
+            }
             Ok(self)
         })
     }
@@ -1492,9 +1377,7 @@ impl<T: Real> DatedFxKikoBarrierOption<T> {
         if self.expiry_date < self.as_of {
             return Err(FxKikoError::InvalidTerms("expiry_date precedes as_of"));
         }
-        let t = self
-            .day_counter
-            .year_fraction(self.as_of, self.expiry_date, None, None);
+        let t = curve_time(&self.day_counter, self.as_of, self.expiry_date);
         if !t.is_finite() || t < 0.0 {
             return Err(FxKikoError::InvalidTerms("invalid time to expiry"));
         }
@@ -1502,22 +1385,103 @@ impl<T: Real> DatedFxKikoBarrierOption<T> {
     }
 
     /// Prices the KIKO/KOKI barrier option inferring barrier directions from `barrier > spot`
-    /// (assumes spot is on the unbreached side unless `already_knocked_*` is set; for seasoned
-    /// options where spot may have crossed a barrier, use [`Self::price_with_barrier_directions`]).
+    /// for both levels. The directions are fixed before any future activation.
+    /// Use [`Self::price_with_barrier_directions`] for a seasoned option whose
+    /// spot may have crossed either level.
     pub fn price(&self) -> Result<FxKikoValuation<T>, FxKikoError> {
         TapeScope::rollback_on_err(|| self.price_inner(None))
     }
 
     /// Prices the KIKO/KOKI barrier option with explicit barrier breach directions
     /// (`ki_is_up`: KI triggers for `spot >= knock_in_barrier`; `ko_is_up`: KO triggers for
-    /// `spot >= knock_out_barrier`), so seasoned options whose spot has crossed KO immediately
-    /// evaluate to knocked-out `0.0`.
+    /// `spot >= knock_out_barrier`). A sequential second barrier is tested
+    /// only from its activation, including the instant it activates.
     pub fn price_with_barrier_directions(
         &self,
         ki_is_up: bool,
         ko_is_up: bool,
     ) -> Result<FxKikoValuation<T>, FxKikoError> {
         TapeScope::rollback_on_err(|| self.price_inner(Some((ki_is_up, ko_is_up))))
+    }
+
+    fn live_prices(
+        &self,
+        x: KikoWall<T>,
+        r: KikoWall<T>,
+        sd: T,
+        dbl: FxDoubleBarrierValue<T>,
+    ) -> Result<[T; 5], FxKikoError> {
+        use FxKikoError::Numerical;
+        use FxKikoTriggerStyle::*;
+        let (s, dd, df) = (self.spot, self.domestic_df, self.foreign_df);
+        let (ki, ko, ki_up, ko_up) = (x.level, r.level, x.up, r.up);
+        let opposite = ki_up != ko_up;
+        let vanilla_u = dbl.vanilla;
+        let call = self.side == FxOptionSide::Call;
+        let gap = log_ratio(ki, ko).abs() / sd;
+        let (_, forward) = terminal_forward(s, dd, df);
+        let z = |level: T| {
+            let k = if let Some(f) = forward {
+                log_ratio(level, f)
+            } else {
+                log_ratio(level, s) - log_ratio(df, dd)
+            };
+            k / sd + if call { -sd * 0.5 } else { sd * 0.5 }
+        };
+        let (weight, post) = payment_weight(if call { s * df } else { self.strike * dd });
+        let layers = Some((-x.layer(), r.layer()));
+        // Center near the payoff kink to retain the full width of
+        // surviving strikes only a few ULPs from the barrier.
+        let strike = z(self.strike);
+        let (levels, k, center) = if strike.val().abs() <= 65. {
+            (
+                (
+                    log_ratio(ki, self.strike) / sd,
+                    log_ratio(ko, self.strike) / sd,
+                ),
+                T::zero(),
+                strike,
+            )
+        } else {
+            ((z(ki), z(ko)), strike, T::zero())
+        };
+        let density = |z: T, from_ki: T, to_ko: T| {
+            let y = if ki_up { -from_ki } else { from_ki };
+            let q = if ko_up { to_ko } else { -to_ko };
+            let mass = terminal_density(z, weight);
+            let a = x.tail(y, mass);
+            let b = r.tail(q, mass);
+            let price = match self.trigger_style {
+                IndependentKiAndKo if x.hit || r.hit || opposite && gap.val() <= 1. => T::zero(),
+                IndependentKiAndKo if opposite => {
+                    independent(x.distance, r.distance, y, q, b.1, mass)
+                }
+                IndependentKiAndKo | SequentialKiThenKo => sequential(x, r, gap, q, a).0,
+                SequentialKoThenKi => sequential(r, x, gap, y, b).1,
+            };
+            Ok([a.0, a.1, b.1, b.0, price])
+        };
+        let p = terminal_integral(
+            levels,
+            sd,
+            Some((k, call)),
+            weight,
+            layers,
+            Some(center),
+            density,
+        )
+        .map_err(|_| Numerical)?
+        .map(|v| v * post);
+        let (i, a) = split([p[0], p[1]], vanilla_u).map_err(|_| Numerical)?;
+        let (o, b) = split([p[2], p[3]], vanilla_u).map_err(|_| Numerical)?;
+        let primary = if self.trigger_style == IndependentKiAndKo && opposite && gap.val() <= 1. {
+            // In a narrow corridor the double KO is a small fraction
+            // of the surviving single KO, so direct replication is stable.
+            o - dbl.knock_out
+        } else {
+            p[4]
+        };
+        Ok([i, a, o, b, primary.max_val(T::zero()).min_val(vanilla_u)])
     }
 
     fn price_inner(
@@ -1551,19 +1515,7 @@ impl<T: Real> DatedFxKikoBarrierOption<T> {
             return Err(InvalidTerms("discount factors must be 1.0 at expiry"));
         }
 
-        let is_call = self.side == FxOptionSide::Call;
-        let kernel = KikoKernel {
-            strike: self.strike,
-            vol: self.volatility,
-            is_call,
-        };
-        let fwd = self.spot * (self.foreign_df / self.domestic_df);
-        let vanilla_u = self.domestic_df
-            * black76_undiscounted(fwd, self.strike, self.volatility, T::from_f64(t), is_call);
-        if !vanilla_u.all_lanes_finite() || vanilla_u.val() < 0.0 {
-            return Err(Numerical);
-        }
-
+        use FxKikoTriggerStyle::*;
         let (ki, ko, s, dd, df) = (
             self.knock_in_barrier,
             self.knock_out_barrier,
@@ -1571,111 +1523,70 @@ impl<T: Real> DatedFxKikoBarrierOption<T> {
             self.domestic_df,
             self.foreign_df,
         );
-        let (lower, upper) = if ki.val() < ko.val() {
-            (ki, ko)
-        } else {
-            (ko, ki)
-        };
-        let (ki_up, ko_up) = match explicit_dirs {
-            Some((k_i, k_o)) => (k_i, k_o),
-            None => (ki.val() > s.val(), ko.val() > s.val()),
-        };
-        let (hit_ki, hit_ko) = (
-            self.already_knocked_in || touched(s, ki, ki_up),
-            self.already_knocked_out || touched(s, ko, ko_up),
-        );
-        let opposite = s.val() > lower.val() && s.val() < upper.val();
-        let (d_ki, d_ko) = ((ki.val() - s.val()).abs(), (ko.val() - s.val()).abs());
-        let t_ad = T::from_f64(t);
+        let (ki_up, ko_up) = explicit_dirs.unwrap_or((ki.val() > s.val(), ko.val() > s.val()));
+        let hit_ki = self.already_knocked_in || touched(s, ki, ki_up);
+        let hit_ko = self.already_knocked_out || touched(s, ko, ko_up);
+        let opposite = ki_up != ko_up;
+        let ki_nearer = (ki.val() < ko.val()) == ki_up;
+        let dbl = FxDoubleBarrier {
+            side: self.side,
+            spot: s,
+            strike: self.strike,
+            lower: ki.min_val(ko),
+            upper: ki.max_val(ko),
+            time: t,
+            domestic_df: dd,
+            foreign_df: df,
+            volatility: self.volatility,
+            previously_touched: hit_ki || hit_ko,
+        }
+        .price()
+        .map_err(|_| Numerical)?;
+        let vanilla_u = dbl.vanilla;
 
-        let sko = |b: T, is_up: bool, hit: bool| -> Result<T, FxKikoError> {
-            if hit {
-                Ok(T::zero())
-            } else {
-                kernel.single_ko(s, b, t_ad, dd, df, is_up)
-            }
+        let sd = self.volatility * t.sqrt();
+        let remote = |h: T, up: bool| {
+            let sign = if up { 1. } else { -1. };
+            let start = log_ratio(h.val(), s.val()) * sign;
+            let end = start - log_ratio(df.val(), dd.val()) * sign;
+            start > 80. * sd.val() && end > (80. + 0.5 * sd.val()) * sd.val()
         };
-        let single_ko_u = sko(ko, ko_up, hit_ko)?;
-        let single_ki_ko_u = sko(ki, ki_up, hit_ki)?;
-        let single_ki_u = (vanilla_u - single_ki_ko_u).max_val(T::zero());
-
-        let dko_u = if hit_ki || hit_ko {
-            T::zero()
-        } else if opposite {
-            FxDoubleBarrier {
-                side: self.side,
-                spot: s,
-                strike: self.strike,
-                lower,
-                upper,
-                time: t,
-                domestic_df: dd,
-                foreign_df: df,
-                volatility: self.volatility,
-                previously_touched: false,
-            }
-            .price()
-            .map_err(|_| Numerical)?
-            .knock_out
-        } else if d_ki < d_ko {
-            single_ki_ko_u
-        } else {
-            single_ko_u
-        };
-        let dki_u = (vanilla_u - dko_u).max_val(T::zero());
-
-        let price_u = match self.trigger_style {
-            FxKikoTriggerStyle::IndependentKiAndKo => match (hit_ko, hit_ki, opposite, d_ki < d_ko)
-            {
-                (true, _, _, _) => T::zero(),
-                (false, true, _, _) => single_ko_u,
-                (false, false, true, _) => (single_ko_u - dko_u).max_val(T::zero()),
-                (false, false, false, true) => (single_ko_u - single_ki_ko_u).max_val(T::zero()),
-                (false, false, false, false) => T::zero(),
-            },
-            FxKikoTriggerStyle::SequentialKiThenKo => {
-                if hit_ki {
-                    if hit_ko { T::zero() } else { single_ko_u }
-                } else if t == 0.0 {
-                    T::zero()
-                } else if !hit_ko && !opposite && d_ki < d_ko {
-                    (single_ko_u - single_ki_ko_u).max_val(T::zero())
-                } else {
-                    kernel.seq_first_then_survive(
-                        s,
-                        ki,
-                        ko,
-                        t,
-                        dd,
-                        df,
-                        explicit_dirs.map(|(_, k)| k),
-                    )?
-                }
-            }
-            FxKikoTriggerStyle::SequentialKoThenKi => {
-                if hit_ko {
-                    if hit_ki { vanilla_u } else { single_ki_u }
-                } else if t == 0.0 {
+        let [single_ki_u, ki_out, single_ko_u, ko_in, trigger] =
+            if t == 0. || (hit_ki || remote(ki, ki_up)) && (hit_ko || remote(ko, ko_up)) {
+                let pair = |hit| {
+                    if hit {
+                        [vanilla_u, T::zero()]
+                    } else {
+                        [T::zero(), vanilla_u]
+                    }
+                };
+                let [i, a] = pair(hit_ki);
+                let [b, o] = pair(hit_ko);
+                let p = if self.trigger_style == SequentialKoThenKi {
                     vanilla_u
                 } else {
-                    let dead = if !hit_ki && !opposite && d_ko < d_ki {
-                        (single_ki_ko_u - single_ko_u).max_val(T::zero())
-                    } else {
-                        kernel.seq_first_then_survive(
-                            s,
-                            ko,
-                            ki,
-                            t,
-                            dd,
-                            df,
-                            explicit_dirs.map(|(k, _)| k),
-                        )?
-                    };
-                    (vanilla_u - dead).max_val(T::zero())
-                }
-            }
+                    T::zero()
+                };
+                [i, a, o, b, p]
+            } else {
+                let x = KikoWall::new(s, ki, ki_up, hit_ki, sd);
+                let r = KikoWall::new(s, ko, ko_up, hit_ko, sd);
+                self.live_prices(x, r, sd, dbl)?
+            };
+        let (dko_u, dki_u) = if hit_ki || hit_ko || opposite {
+            (dbl.knock_out, dbl.knock_in)
+        } else if ki_nearer {
+            (ki_out, single_ki_u)
+        } else {
+            (single_ko_u, ko_in)
         };
-
+        let price_u = match self.trigger_style {
+            IndependentKiAndKo if hit_ko => T::zero(),
+            IndependentKiAndKo | SequentialKiThenKo if hit_ki => single_ko_u,
+            SequentialKoThenKi if hit_ko => single_ki_u,
+            SequentialKoThenKi if touched(ko, ki, ki_up) => vanilla_u,
+            _ => trigger,
+        };
         let n = self.notional_foreign;
         let scaled = [
             price_u * n,
@@ -1702,7 +1613,7 @@ impl<T: Real> DatedFxKikoBarrierOption<T> {
 }
 
 // ============================================================================
-// Part 3: FX Volatility Time Weighting (`QuantExt::FxVolatilityTimeWeighting`)
+// Part 3: FX Volatility Time Weighting
 // ============================================================================
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -1715,8 +1626,9 @@ pub enum FxVolTimeWeightingError {
     InvalidVolatility(&'static str),
 }
 
-/// Calendar-day, trading-center holiday, and macro/central-bank event variance time weighting
-/// (`QuantExt::FxVolatilityTimeWeighting`).
+/// Calendar-day variance clock. Weekday weights are Monday through Sunday.
+/// On a trading-center holiday, prorate the base amount by open center
+/// weight. Weekends keep their base weight. Add any event jump last.
 #[derive(Clone, Debug)]
 pub struct FxVolTimeWeighting {
     as_of: Date,
@@ -1791,7 +1703,7 @@ impl FxVolTimeWeighting {
                 .filter(|(cal, _)| cal.is_business_day(date) || cal.is_weekend(wd))
                 .map(|(_, w)| *w)
                 .sum();
-            base * (active / self.total_center_weight)
+            mul_ratio(base, active, self.total_center_weight)
         };
         scaled + self.events.get(&date).copied().unwrap_or(0.0)
     }
@@ -1836,69 +1748,69 @@ impl FxVolTimeWeighting {
     /// Effective variance time in day-counter years. Civil dates sharing a year fraction
     /// (e.g. 30/360 month ends) contribute only once.
     pub fn effective_time(&self, date: Date) -> Result<f64, FxVolTimeWeightingError> {
-        let mut acc = 0.0;
-        let mut prev_t = 0.0;
-        for k in 1..=self.day_span(date)? {
-            let d = self.as_of.add_days(k);
-            let cur_t = self.year_fraction(d)?;
-            if cur_t > prev_t {
-                acc += self.daily_weight(d) * (cur_t - prev_t);
-                prev_t = cur_t;
-            }
-        }
-        Self::finite_weight(acc)
+        self.day_span(date)?;
+        let ([w], _) = self.weight_intervals([self.year_fraction(date)?])?;
+        Ok(w.to_f64())
     }
 
-    /// Continuous piecewise-linear effective variance time `w(t)` for calendar year fraction `t >= 0`.
+    /// Continuous piecewise-linear effective variance time for a calendar year fraction.
     pub fn effective_time_fraction(&self, t: f64) -> Result<f64, FxVolTimeWeightingError> {
-        let ([w], _) = self.effective_fractions([t])?;
-        Ok(w)
+        if !(0.0..=1000.0).contains(&t) {
+            return Err(FxVolTimeWeightingError::InvalidQuery("t out of [0, 1000]"));
+        }
+        let ([w], _) = self.weight_intervals([t])?;
+        Ok(w.to_f64())
     }
 
-    // Visit each civil day once, even when both pillars and the query fall in the same interval.
-    fn effective_fractions<const N: usize>(
+    // Visit dates once for ordered queries. Accumulate each interval
+    // directly so a large earlier event cannot erase a later increment.
+    fn weight_intervals<const N: usize>(
         &self,
         times: [f64; N],
-    ) -> Result<([f64; N], f64), FxVolTimeWeightingError> {
-        use FxVolTimeWeightingError::InvalidQuery;
-        if times.iter().any(|t| !(0.0..=1000.0).contains(t)) {
-            return Err(InvalidQuery("t out of [0, 1000]"));
+    ) -> Result<([Wide; N], f64), FxVolTimeWeightingError> {
+        let mut out = [Wide::ZERO; N];
+        let mut i = times.partition_point(|&t| t == 0.);
+        if i == N {
+            return Ok((out, 0.));
         }
-        let mut order: [usize; N] = std::array::from_fn(|i| i);
-        order.sort_unstable_by(|&a, &b| times[a].total_cmp(&times[b]));
-        let mut out = [0.0; N];
-        let mut next = order.partition_point(|&i| times[i] == 0.0);
-        if next == N {
-            return Ok((out, 0.0));
-        }
-
-        let (mut prev_t, mut acc, mut initial_slope) = (0.0, 0.0, 0.0);
+        let (mut prev, mut start, mut rate, mut initial) = (0., 0., 0., 0.);
         for k in 1..=400_000 {
             let d = self.as_of.add_days(k);
-            let cur_t = self.year_fraction(d)?;
-            if cur_t <= prev_t {
+            let t = self.year_fraction(d)?;
+            if t <= prev {
                 continue;
             }
-            let weight = self.daily_weight(d);
-            if prev_t == 0.0 {
-                initial_slope = weight;
+            let slope = self.daily_weight(d);
+            if prev == 0. {
+                initial = slope;
             }
-            while times[order[next]] <= cur_t {
-                let i = order[next];
-                out[i] = Self::finite_weight(acc + (times[i] - prev_t) * weight)?;
-                next += 1;
-                if next == N {
-                    return Ok((out, initial_slope));
+            // Integrate a run of equal daily weights in one step.
+            if slope != rate {
+                out[i] = out[i] + Wide::from_f64(rate) * (prev - start);
+                start = prev;
+                rate = slope;
+            }
+            while times[i] <= t {
+                out[i] = out[i] + Wide::from_f64(rate) * (times[i] - start);
+                start = times[i];
+                i += 1;
+                if i == N {
+                    Self::finite_weight(
+                        out.iter().copied().fold(Wide::ZERO, |a, b| a + b).to_f64(),
+                    )?;
+                    return Ok((out, initial));
                 }
             }
-            acc += weight * (cur_t - prev_t);
-            prev_t = cur_t;
+            prev = t;
         }
-        Err(InvalidQuery("t exceeds horizon"))
+        Err(FxVolTimeWeightingError::InvalidQuery("t exceeds horizon"))
     }
 
-    /// Interpolate FX Black volatility linearly in weighted total variance:
-    /// `sigma(t)^2 * t = sigma_1^2 * t_1 + ((w(t) - w(t_1)) / (w(t_2) - w(t_1))) * (sigma_2^2 * t_2 - sigma_1^2 * t_1)`.
+    /// Interpolate FX Black volatility linearly in weighted total variance.
+    /// The weight of the second total variance is the fraction of variance
+    /// time elapsed between the pillars. If this clock stands still, use
+    /// the calendar fraction. Beyond the second pillar, extend the last
+    /// forward variance, treating accepted roundoff-sized negatives as zero.
     pub fn interpolate_fx_black_vol<T: Real>(
         &self,
         t1: f64,
@@ -1932,67 +1844,98 @@ impl FxVolTimeWeighting {
                 "pillar vols must be finite and non-negative",
             ));
         }
-        let (v1, v2) = (sigma1 * sigma1 * t1, sigma2 * sigma2 * t2);
-        if !v1.all_lanes_finite() || !v2.all_lanes_finite() {
+        let coeff = Wide::from_f64;
+        let (x, y) = (coeff(sigma1.val()), coeff(sigma2.val()));
+        let (v1, v2) = (x * x * t1, y * y * t2);
+        let valid = |vol: T, t| T::sum_products(&[(coeff(t), [vol, vol])]).all_lanes_finite();
+        if !valid(sigma1, t1) || !valid(sigma2, t2) {
             return Err(InvalidVolatility("non-finite total variance"));
         }
-        let variance_tol = 8.0 * f64::EPSILON * v1.val().max(v2.val());
-        if v1.val() - v2.val() > variance_tol {
+        // Factor the time increment before subtraction. Adjacent knots
+        // can differ by less than an ULP of total variance.
+        let dv = (y - x) * (y + x) * t1 + y * y * (coeff(t2) - coeff(t1));
+        if (dv + v1 * (8. * f64::EPSILON)).hi < 0. {
             return Err(InvalidVolatility(
                 "negative forward variance between pillars",
             ));
         }
-        let ([w1, w2, wq], initial_slope) = self.effective_fractions([t1, t2, tq])?;
-        let dw = w2 - w1;
-        let sqrt_var = |v: T| {
-            if v.val() <= 0.0 {
-                T::zero()
+        if tq.max(t2) > 1000. {
+            return Err(InvalidQuery("t out of [0, 1000]"));
+        }
+        let ([a, b, c], initial) =
+            self.weight_intervals([tq.min(t1), tq.clamp(t1, t2), tq.max(t2)])?;
+        let linear = |vol: T, factor: Wide| T::sum_products(&[(scaled_sqrt(factor), [vol])]);
+        let out = if tq <= t1 {
+            let (sig, t, total) = if t1 > 0. {
+                (sigma1, t1, a + b)
             } else {
-                (v / tq).sqrt()
-            }
-        };
-        let out = if tq <= 1e-14 && (t1 == 0.0 || tq < t1) {
-            let (sig, tr, wr) = if t1 > 0.0 {
-                (sigma1, t1, w1)
-            } else {
-                (sigma2, t2, w2)
+                (sigma2, t2, c)
             };
-            if wr > 0.0 {
-                sig * (initial_slope * tr / wr).max(0.0).sqrt()
-            } else {
+            if total.is_zero() || tq == t {
                 sig
-            }
-        } else if tq < t1 {
-            if w1 > 0.0 {
-                sigma1 * T::from_f64(((t1 / tq) * (wq / w1)).max(0.0).sqrt())
+            } else if tq == 0. {
+                linear(sig, coeff(initial) * t / total)
             } else {
-                sigma1
+                linear(sig, a * t / total / tq)
             }
         } else if tq <= t2 {
-            let alpha = if dw > 0.0 {
-                ((wq - w1) / dw).clamp(0.0, 1.0)
+            let (left, right) = if (b + c).is_zero() {
+                (coeff(tq) - coeff(t1), coeff(t2) - coeff(tq))
             } else {
-                ((tq - t1) / (t2 - t1)).clamp(0.0, 1.0)
+                (b, c)
             };
-            if alpha == 0.0 {
-                sigma1 * T::from_f64((t1 / tq).sqrt())
-            } else if alpha == 1.0 {
-                sigma2 * T::from_f64((t2 / tq).sqrt())
-            } else if t1 == 0.0 {
-                sigma2 * T::from_f64(((t2 / tq) * alpha).max(0.0).sqrt())
+            let k1 = right * t1 / (left + right) / tq;
+            let k2 = left * t2 / (left + right) / tq;
+            if k1.is_zero() {
+                linear(sigma2, k2)
+            } else if k2.is_zero() {
+                linear(sigma1, k1)
+            } else if x.is_zero() && y.is_zero() {
+                T::zero()
             } else {
-                sqrt_var(v1 * (1.0 - alpha) + v2 * alpha)
+                ql_math::scaled_math::hypot(linear(sigma1, k1), linear(sigma2, k2))
             }
-        } else if dw > 0.0 {
-            if t1 == 0.0 {
-                sigma2 * T::from_f64(((t2 / tq) * (wq / w2)).max(0.0).sqrt())
+        } else if b.is_zero() {
+            if a.is_zero() {
+                sigma2
             } else {
-                sqrt_var(v2 + (v2 - v1) * ((wq - w2) / dw))
+                linear(sigma2, (a + c) * t2 / a / tq)
             }
-        } else if w2 > 0.0 {
-            sigma2 * T::from_f64(((t2 / tq) * (wq / w2)).max(0.0).sqrt())
+        } else if c.is_zero() || dv.hi < 0. {
+            linear(sigma2, coeff(t2) / tq)
+        } else if t1 == 0. {
+            linear(sigma2, (b + c) * t2 / b / tq)
         } else {
-            sigma2
+            // The final forward variance is applied over the remaining
+            // weighted time. Keep the two signed coefficients on a common
+            // scale even when the annualized result is very small.
+            let ratio = c / b;
+            let level = (v2 + dv * ratio) / tq;
+            if level.hi <= 0. {
+                T::zero()
+            } else if T::has_nested_derivatives() {
+                let u = ratio / level / tq;
+                let normalized = T::sum_products(&[
+                    (coeff(t2) / tq / level, [sigma2, sigma2]),
+                    (u * t2, [sigma2, sigma2]),
+                    (-(u * t1), [sigma1, sigma1]),
+                ]);
+                normalized.sqrt() * scaled_sqrt(level).to_f64()
+            } else {
+                let root = scaled_sqrt(level);
+                let u = -(ratio * t1 / tq);
+                let v = (coeff(1.) + ratio) * t2 / tq;
+                let h = u * v / (level * root);
+                let cross = -(h * x * y);
+                T::lift_jet2(
+                    &[sigma1, sigma2],
+                    root.to_f64(),
+                    &Jet2Term {
+                        grad: [u * x / root, v * y / root],
+                        hess: [[h * y * y, cross], [cross, h * x * x]],
+                    },
+                )
+            }
         };
         out.all_lanes_finite()
             .then_some(out)

@@ -811,6 +811,22 @@ fn bass_lv_ift_ad_parity_dual_dual2_and_tapevar() {
     // 1) Forward Dual<2> (and micro-step FD of exact Dual<2> first derivatives to verify
     //    local Dual2 curvature without straddling C^1 PCHIP knots)
     let h_d1 = 1e-6;
+    // Cover both convolution directions without crossing PCHIP knots.
+    type J = ql_ad::Jet1<Dual2<1>>;
+    for theta in [th0, 0.051] {
+        let nested = eval_bass(J::variable(Dual2::variable(theta, 0)), J::from_f64(rh0));
+        let [up, dn] = [theta + h_d1, theta - h_d1]
+            .map(|th| eval_bass(Dual2::<1>::variable(th, 0), Dual2::from_value(rh0)));
+        for i in 0..3 {
+            let third = nested[i].dv.d2[0][0];
+            let fd = (up[i].d2[0][0] - dn[i].d2[0][0]) / (2. * h_d1);
+            assert!(
+                (third - fd).abs() < 1e-5 * (1. + fd.abs()),
+                "{theta} {i} {third} {fd}"
+            );
+        }
+    }
+
     let d_out = eval_bass(Dual::<2>::variable(th0, 0), Dual::<2>::variable(rh0, 1));
     let d_th_up = eval_bass(
         Dual::<2>::variable(th0 + h_d1, 0),
@@ -902,6 +918,30 @@ fn bass_lv_ift_ad_parity_dual_dual2_and_tapevar() {
             "Bass TapeVar d/drho[{i}]: tape={g_rh}, dual={}",
             d_out[i].d[1]
         );
+    }
+}
+
+#[test]
+fn changing_middle_mass_preserves_terminal_call_through_third_order() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let shift = J::variable(Dual2::variable(0., 0));
+    let spec = MultiPeriodMotSpec {
+        marginals: strict_convex_order_marginals_3p(J::from_f64(100.), shift),
+        epsilon: J::one(),
+        max_iterations: 200,
+        tolerance: 1e-12,
+        certify_lp: false,
+    };
+    let report =
+        solve_multiperiod_mot_bounds_with_payoff(&spec, |path| (path[2] - 100.).max_val(J::zero()))
+            .unwrap();
+    // The terminal call is worth 20 × .23 + 45 × .12 under every plan.
+    for pv in [
+        report.lower_primal_expectation,
+        report.upper_primal_expectation,
+    ] {
+        assert!((pv.val() - 10.).abs() < 1e-10);
+        assert!(pv.dv.d2[0][0].abs() < 1e-8, "{pv:?}");
     }
 }
 
@@ -1931,6 +1971,121 @@ fn regression_f4_bass_variance_scale_convolution_switching_and_w_grid() {
         assert!(diag.max_call_repricing_error < 1e-3);
         assert!(diag.max_martingale_error < 1e-9);
     }
+}
+
+#[test]
+fn essvi_bass_requires_strict_calendar_order_between_and_beyond_grid_knots() {
+    let cfg = BassCalibrationConfig {
+        grid_size: 15,
+        quad_order: 17,
+        z_max: 4.,
+        ..Default::default()
+    };
+    let smile = |expiry, theta, rho, psi| BassMarginalSlice::Essvi {
+        expiry,
+        theta,
+        rho,
+        psi,
+    };
+    let flat = |expiry: f64, theta: f64| BassMarginalSlice::FlatVol {
+        expiry,
+        vol: (theta / expiry).sqrt(),
+    };
+    let calibrate = |a, b| BassLocalVolSurface::calibrate(1., &[a, b], &cfg);
+    // At k = -0.162 the second slice is below the first by 7.98e-8,
+    // despite increasing ATM variance and both asymptotic wing slopes.
+    let rho = 0.256_730_226_302_825_6;
+    let w = |theta: f64, rho: f64, x: f64| {
+        0.5 * (theta
+            + rho * x
+            + ((x + rho * theta).powi(2) + (1. - rho * rho) * theta * theta).sqrt())
+    };
+    assert!(w(0.044, rho, -0.162 * 0.2) < w(0.04, 0., -0.162 * 0.1) - 7e-8);
+    let first = smile(0.5, 1. / 32., 0.5, 1. / 256.);
+    let second = |rho| smile(1., 1. / 16., rho, 10. / 256.);
+    // Θ = 2 and Φ = 5. At rho2 = 3/4 the squared skew change is
+    // (10 rho2 - 1/2)^2 = (Θ - 1)(Θ Φ² - 1) = 49, a tangency.
+    calibrate(first.clone(), second(0.75_f64.next_down())).unwrap();
+    calibrate(flat(0.5, 0.04), smile(1., 0.08, 0.3, 0.002)).unwrap();
+    for (a, b) in [
+        (smile(0.5, 0.04, 0., 0.1), smile(1., 0.044, rho, 0.2)),
+        (first.clone(), second(0.75)),
+        (first, second(0.75_f64.next_up())),
+        // A flat terminal smile cannot dominate a positive wing slope.
+        (smile(0.5, 0.04, 0., 0.002), flat(1., 0.08)),
+        // The second smile reaches theta (1-rho²) = 0.0728 at k = -24.
+        (flat(0.5, 0.0729), smile(1., 0.08, 0.3, 0.002)),
+    ] {
+        assert_eq!(
+            calibrate(a, b).unwrap_err(),
+            BassMotError::ConvexOrderViolation
+        );
+    }
+}
+
+#[test]
+fn bass_strip_calendars_check_interior_minima_and_tail_orders() {
+    let cfg = BassCalibrationConfig {
+        grid_size: 15,
+        quad_order: 17,
+        z_max: 4.,
+        ..Default::default()
+    };
+    let calibrate = |a, b| BassLocalVolSurface::calibrate(1., &[a, b], &cfg);
+    let strip = |expiry, strikes: Vec<f64>| BassMarginalSlice::ImpliedVolStrip {
+        expiry,
+        implied_vols: vec![0.2; strikes.len()],
+        strikes,
+    };
+    let strikes = vec![0.7, 0.8, 0.9, 1., 1.1, 1.2, 1.3];
+    let prices = vec![
+        0.30322095009684724,
+        0.21109114475890522,
+        0.12007245728652217,
+        0.056709814709169575,
+        0.02890568957030766,
+        0.015204125178557341,
+        0.00499700106318703,
+    ];
+    for (&k, &c) in strikes.iter().zip(&prices) {
+        assert!(c > black76_undiscounted(1., k, 0.2, 0.5, true));
+    }
+    // Integrating the two linear CDFs to their intersection at 0.9749000147
+    // gives a negative calendar spread of -3.01224e-7.
+    let earlier = strip(0.5, strikes.clone());
+    let later = BassMarginalSlice::CallPriceStrip {
+        expiry: 1.,
+        strikes,
+        call_prices: prices,
+    };
+    assert_eq!(
+        calibrate(earlier, later).unwrap_err(),
+        BassMotError::ConvexOrderViolation
+    );
+
+    let flat = |expiry| BassMarginalSlice::FlatVol { expiry, vol: 0.2 };
+    let smile = |expiry, psi| BassMarginalSlice::Essvi {
+        expiry,
+        theta: expiry * 0.04,
+        rho: -0.2,
+        psi,
+    };
+    let wide = |expiry| strip(expiry, vec![0.6, 0.8, 1., 1.2, 1.4]);
+    // At K=50 the earlier Black log-call is -390.16, the later exponential
+    // wing is -463.63. At K=0.01 the earlier power-law log-put is -207.73
+    // and the later Black log-put is -276.21.
+    for (a, b) in [
+        (flat(0.5), wide(1.)),
+        (wide(0.5), flat(1.)),
+        (smile(0.5, 0.001), wide(1.)),
+        (wide(0.5), smile(1., 0.001)),
+    ] {
+        assert_eq!(
+            calibrate(a, b).unwrap_err(),
+            BassMotError::ConvexOrderViolation
+        );
+    }
+    calibrate(wide(0.5), smile(1., 0.1)).unwrap();
 }
 
 #[test]
@@ -3522,4 +3677,341 @@ fn heat_kernel_small_tau_dual2_has_zero_blowup() {
             lv.d2[0][0]
         );
     }
+}
+#[test]
+fn transport_support_units_preserve_the_unique_law_and_reject_wrong_means() {
+    // At 2 or 4 a martingale on {1, 5} has conditional up probability 1/4 or 3/4.
+    for scale in [1., 1e-10, 1e-80, 1e80] {
+        let marginal = |x: [f64; 2]| DiscreteMarginal {
+            support: x.map(|a| a * scale).to_vec(),
+            probabilities: vec![0.5; 2],
+        };
+        let mut spec = MultiPeriodMotSpec {
+            marginals: vec![marginal([2., 4.]), marginal([1., 5.])],
+            epsilon: 0.1,
+            max_iterations: 200,
+            tolerance: 1e-11,
+            certify_lp: true,
+        };
+        let payoff = |x: &[f64]| f64::from(x[0] < 3. * scale && x[1] > 3. * scale);
+        let price = solve_multiperiod_mot_bounds_with_payoff(&spec, payoff).unwrap();
+        let entropy = -0.75 * 0.375_f64.ln() - 0.25 * 0.125_f64.ln();
+        assert!((price.lower_primal_expectation - 0.125).abs() < 1e-11);
+        assert!((price.upper_primal_expectation - 0.125).abs() < 1e-11);
+        assert!((price.entropic_lower_bound - 0.125 + spec.epsilon * entropy).abs() < 1e-11);
+        assert!((price.entropic_upper_bound - 0.125 - spec.epsilon * entropy).abs() < 1e-11);
+        let lp = price.lp_certification.unwrap();
+        assert!((lp.exact_lower_bound - 0.125).abs() < 1e-11);
+        assert!((lp.exact_upper_bound - 0.125).abs() < 1e-11);
+        check_all_path_hedges(
+            &spec.marginals,
+            &payoff,
+            &lp.lower_hedge,
+            &lp.upper_hedge,
+            1e-11,
+        );
+        spec.marginals[1] = marginal([1., 4.]);
+        assert_eq!(
+            solve_multiperiod_mot_bounds_with_payoff(&spec, payoff).unwrap_err(),
+            BassMotError::ConvexOrderViolation
+        );
+    }
+}
+
+#[test]
+fn transport_certificate_covers_zero_probability_paths_and_dense_prefix_limits() {
+    let a = DiscreteMarginal {
+        support: vec![1., 2., 3.],
+        probabilities: vec![0.5, 0., 0.5],
+    };
+    let mut spec = MultiPeriodMotSpec {
+        marginals: vec![a.clone(); 3],
+        epsilon: 0.1,
+        max_iterations: 100,
+        tolerance: 1e-11,
+        certify_lp: true,
+    };
+    for periods in [3, 2] {
+        spec.marginals.truncate(periods);
+        let payoff = |x: &[f64]| if x.contains(&2.) { x[0] - x[1] } else { 0. };
+        let price = solve_multiperiod_mot_bounds_with_payoff(&spec, payoff).unwrap();
+        let lp = price.lp_certification.unwrap();
+        assert_eq!(lp.exact_lower_bound, 0.);
+        assert_eq!(lp.exact_upper_bound, 0.);
+        check_all_path_hedges(
+            &spec.marginals,
+            &payoff,
+            &lp.lower_hedge,
+            &lp.upper_hedge,
+            1e-11,
+        );
+    }
+    spec.certify_lp = false;
+    spec.marginals = vec![a; usize::BITS as usize + 1];
+    assert!(matches!(
+        solve_multiperiod_mot_bounds_with_payoff(&spec, |_| 0.),
+        Err(BassMotError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn positive_one_tick_mass_crosses_the_adjacent_contact_exactly() {
+    // All states except X=1 are absorbing. The tiny wing increments
+    // are exactly representable and fix both prices and entropy.
+    let a = 2_f64.powi(-7);
+    for e in [a * f64::EPSILON, 2_f64.powi(-45)] {
+        let m = |w| DiscreteMarginal {
+            support: vec![0., 1., 2., 3.],
+            probabilities: vec![a + w, 2. * a - 2. * w, a + w, 1. - 4. * a],
+        };
+        let spec = MultiPeriodMotSpec {
+            marginals: vec![m(0.), m(e)],
+            epsilon: 0.1,
+            max_iterations: 300,
+            tolerance: 1e-12,
+            certify_lp: true,
+        };
+        let payoff = |x: &[f64]| if x[0] == 1. { (x[1] - 1.).abs() } else { 0. };
+        let r = solve_multiperiod_mot_bounds_with_payoff(&spec, payoff).unwrap();
+        let lp = r.lp_certification.unwrap();
+        for price in [
+            lp.exact_lower_bound,
+            lp.exact_upper_bound,
+            r.lower_primal_expectation,
+            r.upper_primal_expectation,
+        ] {
+            assert!((price / e - 2.).abs() < 1e-10, "price={price}, e={e}");
+        }
+        check_all_path_hedges(
+            &spec.marginals,
+            &payoff,
+            &lp.lower_hedge,
+            &lp.upper_hedge,
+            1e-12,
+        );
+    }
+}
+
+#[test]
+fn flat_bass_uses_total_variance_increments_and_the_original_philox_pairs() {
+    // Uneven adjacent times distinguish forward vol from the quoted terminal vol.
+    let f = 100.;
+    let times = [0.125, 0.75, 1.25, 1.5, 2.];
+    let vols = [0.16, 0.19, 0.21, 0.20, 0.22];
+    let slices = std::array::from_fn::<_, 5, _>(|i| BassMarginalSlice::FlatVol {
+        expiry: times[i],
+        vol: vols[i],
+    });
+    let surface =
+        BassLocalVolSurface::calibrate(f, &slices, &BassCalibrationConfig::default()).unwrap();
+    let mut previous_time = 0.;
+    let mut previous_var = 0.;
+    let mut stds = Vec::new();
+    for (i, (&t, &vol)) in times.iter().zip(&vols).enumerate() {
+        let v = t * vol * vol;
+        let dt: f64 = t - previous_time;
+        let std = (v - previous_var).sqrt();
+        stds.push(std);
+        let sigma = std / dt.sqrt();
+        let actual = surface.local_vol(t, f * 1.2).unwrap();
+        assert!((actual - sigma).abs() < 1e-14);
+        if i > 0 {
+            let price = surface.price_forward_start_call(i - 1, i, 1.).unwrap();
+            assert!((price - black76_undiscounted(1., 1., sigma, dt, true)).abs() < 1e-14);
+        }
+        previous_time = t;
+        previous_var = v;
+    }
+    let seed = 431;
+    let rng = ql_math::PhiloxRng::new(seed);
+    let count = std::cell::Cell::new(0);
+    surface
+        .price_payoff_mc(
+            |path| {
+                let n = count.get();
+                let mut spot = f;
+                for (k, &std) in stds.iter().enumerate() {
+                    let z = rng.normal4(n / 2, (k / 4) as u32)[k % 4]
+                        * if n % 2 == 0 { 1. } else { -1. };
+                    spot *= (std * z - 0.5 * std * std).exp();
+                    assert!((path[k] / spot - 1.).abs() < 1e-14);
+                }
+                count.set(n + 1);
+                spot
+            },
+            5,
+            seed,
+        )
+        .unwrap();
+    assert_eq!(count.get(), 5);
+    assert_eq!(surface.price_forward_start_call(1, 4, 0.).unwrap(), 1.);
+}
+
+#[test]
+fn flat_bass_preserves_tiny_positive_variance_and_wide_gap_zero_strike_risk() {
+    let c = Dual2::<1>::from_value;
+    let slices = [0.25, 0.5, 1.].map(|t| BassMarginalSlice::FlatVol {
+        expiry: c(t),
+        vol: c(1e-8),
+    });
+    let f = c(1e150);
+    let config = BassCalibrationConfig::default();
+    let result = BassLocalVolSurface::calibrate(f, &slices, &config).unwrap();
+    assert!((result.local_vol(c(0.75), f).unwrap().val / 1e-8 - 1.).abs() < 1e-13);
+    let c_atm = result.marginal_call_price(2, f).unwrap().val;
+    let expected = 1e142 / (2. * std::f64::consts::PI).sqrt();
+    assert!((c_atm / expected - 1.).abs() < 1e-14);
+    let price = result
+        .price_forward_start_call(0, 2, Dual2::variable(0., 0))
+        .unwrap();
+    assert_eq!((price.val, price.d1[0], price.d2[0][0]), (1., -1., 0.));
+    let huge = BassCalibrationConfig {
+        grid_size: usize::MAX,
+        ..config
+    };
+    assert!(matches!(
+        BassLocalVolSurface::calibrate(f, &slices, &huge),
+        Err(BassMotError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn transport_sure_cash_keeps_the_coupling_and_unit_delta() {
+    let c = Dual::<1>::from_value;
+    let m = |x: &[f64], p: &[f64]| DiscreteMarginal {
+        support: x.iter().copied().map(c).collect(),
+        probabilities: p.iter().copied().map(c).collect(),
+    };
+    let spec = MultiPeriodMotSpec {
+        marginals: vec![
+            m(&[2., 4.], &[0.5; 2]),
+            m(&[1., 3., 5.], &[0.375, 0.25, 0.375]),
+        ],
+        epsilon: c(0.1),
+        max_iterations: 250,
+        tolerance: 1e-11,
+        certify_lp: true,
+    };
+    let value = |cash: f64| {
+        solve_multiperiod_mot_bounds_with_payoff(&spec, |x| {
+            Dual::variable(cash, 0) + f64::from(x[0].val < 3. && x[1].val > 3.)
+        })
+        .unwrap()
+    };
+    let base = value(0.);
+    for cash in [1e10, -1e10] {
+        let shifted = value(cash);
+        for (u, v) in [
+            (shifted.entropic_lower_bound, base.entropic_lower_bound),
+            (shifted.entropic_upper_bound, base.entropic_upper_bound),
+            (
+                shifted.lower_primal_expectation,
+                base.lower_primal_expectation,
+            ),
+            (
+                shifted.upper_primal_expectation,
+                base.upper_primal_expectation,
+            ),
+        ] {
+            assert!((u.val - cash - v.val).abs() < 3e-6);
+            assert!((u.d[0] - 1.).abs() < 1e-9);
+        }
+        let lp = shifted.lp_certification.unwrap();
+        assert_eq!(lp.exact_lower_bound, cash);
+        assert_eq!(lp.exact_upper_bound, cash + 0.125);
+    }
+}
+
+#[test]
+fn unresolved_one_sided_lp_residue_has_no_certificate() {
+    // Decimal rounding leaves a negative smaller-wing charge at 2.
+    // A one-sided transfer from this absorbing state would drop the
+    // lower price to zero while meeting an absolute LP tolerance.
+    let a = 2_f64.powi(-7);
+    let m = |w| DiscreteMarginal {
+        support: vec![0., 1., 2., 3.],
+        probabilities: vec![a + w, 2. * a - 2. * w, a + w, 1. - 4. * a],
+    };
+    let spec = MultiPeriodMotSpec {
+        marginals: vec![m(0.), m(1e-15)],
+        epsilon: 0.1,
+        max_iterations: 300,
+        tolerance: 1e-12,
+        certify_lp: true,
+    };
+    let payoff = |x: &[f64]| if x[0] == 1. { (x[1] - 1.).abs() } else { 0. };
+    match solve_multiperiod_mot_bounds_with_payoff(&spec, payoff) {
+        Ok(r) => {
+            let lp = r.lp_certification.unwrap();
+            assert!(lp.exact_lower_bound > 1.99e-15 && lp.max_martingale_error < 1e-17);
+        }
+        Err(BassMotError::Numerical(_) | BassMotError::ConvexOrderViolation) => {}
+        other => panic!("unexpected failure {other:?}"),
+    }
+}
+
+#[test]
+fn forward_start_one_tick_price_and_active_strike_are_scale_invariant() {
+    let c = Dual2::<1>::from_value;
+    for s in [100., 100. * 2_f64.powi(-750)] {
+        let dx = s.next_up() - s;
+        let mut spec = MultiPeriodMotSpec {
+            marginals: vec![
+                DiscreteMarginal {
+                    support: vec![c(s), c(2. * s)],
+                    probabilities: vec![c(1.), c(0.)],
+                },
+                DiscreteMarginal {
+                    support: vec![c(s - dx), c(s + dx)],
+                    probabilities: vec![c(0.5); 2],
+                },
+            ],
+            epsilon: c(0.01),
+            max_iterations: 100,
+            tolerance: 1e-11,
+            certify_lp: true,
+        };
+        let payoff = MultiPeriodMotPayoff::ForwardStartCall {
+            start_period: 0,
+            end_period: 1,
+            rel_strike: Dual2::variable(1., 0),
+        };
+        for expected in [0.5 * dx / s, 1.] {
+            let r = solve_multiperiod_mot_bounds(&spec, &payoff).unwrap();
+            let lp = r.lp_certification.unwrap();
+            assert!((lp.exact_lower_bound / expected - 1.).abs() < 1e-13);
+            assert!((lp.exact_upper_bound / expected - 1.).abs() < 1e-13);
+            for p in [r.lower_primal_expectation, r.upper_primal_expectation] {
+                assert!((p.val / expected - 1.).abs() < 1e-13);
+                assert_eq!((p.d1[0], p.d2[0][0]), (-0.5, 0.));
+            }
+            spec.marginals[1].support = vec![c(-s), c(3. * s)];
+        }
+    }
+}
+
+#[test]
+fn flat_bass_local_vol_has_the_forward_variance_mixed_partial() {
+    let c = Dual2::<2>::from_value;
+    let (a, b) = (0.25, 0.75);
+    let slices = [
+        BassMarginalSlice::FlatVol {
+            expiry: c(a),
+            vol: Dual2::variable(0.20, 0),
+        },
+        BassMarginalSlice::FlatVol {
+            expiry: c(b),
+            vol: Dual2::variable(0.23, 1),
+        },
+    ];
+    let surface =
+        BassLocalVolSurface::calibrate(c(100.), &slices, &BassCalibrationConfig::default())
+            .unwrap();
+    let x = surface.local_vol(c(0.5), c(95.)).unwrap();
+    let f = ((b * 0.23_f64.powi(2) - a * 0.20_f64.powi(2)) / (b - a)).sqrt();
+    let expected = a * b * 0.20 * 0.23 / ((b - a).powi(2) * f.powi(3));
+    assert!((x.d1[0] + a * 0.20 / ((b - a) * f)).abs() < 1e-13);
+    assert!((x.d1[1] - b * 0.23 / ((b - a) * f)).abs() < 1e-13);
+    assert!((x.d2[0][1] - expected).abs() < 1e-12);
+    assert_eq!(x.d2[0][1], x.d2[1][0]);
 }

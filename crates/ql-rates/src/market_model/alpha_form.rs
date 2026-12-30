@@ -2,6 +2,8 @@ use super::{
     CoterminalFit, CoterminalFitError, MarketModelError, TenorCurve,
     calibration::{FitMarket, finite, fraction_roots, norm},
 };
+use ql_ad::ScaledJetCoeff;
+use ql_math::scaled_math::mul_ratio;
 use std::cmp::Ordering;
 use thiserror::Error;
 
@@ -138,10 +140,11 @@ impl AlphaFormCalibration {
                     .collect()
             })
             .collect();
+        let support = |i: usize| levels[i][..i].iter().filter(|&&s| s > 0.).take(2).count();
         let adjustable = |p: usize| {
             let i = p + 1;
             let sd = &levels[i];
-            let count = sd[..i].iter().filter(|&&s| s > 0.).take(2).count();
+            let count = support(i);
             m.w[p * n + i] != 0.
                 && count > 0
                 && (sd[i] > 0. || (count > 1 && bounds[i].min != bounds[i].max))
@@ -154,7 +157,7 @@ impl AlphaFormCalibration {
                 let w0 = iw[i + 1..].iter().fold(iw[p], |a, b| a + b);
                 let row = i * k..(i + 1) * k;
                 let sd = &levels[i];
-                let count = sd[..i].iter().filter(|&&s| s > 0.).take(2).count();
+                let count = support(i);
                 // No shape or scale can move this row. All its old loadings
                 // remain admissible; later rows can still move the full caplet.
                 if count == 0 || (count == 1 && sd[i] == 0.) {
@@ -168,7 +171,7 @@ impl AlphaFormCalibration {
                     for j in 0..k {
                         let m = finite(w0 * roots[h][p * k + j])?;
                         let v = if sd[h] > 0. {
-                            finite(iw[i] * ((swap_roots[h][i * k + j] / sd[h]) * total))?
+                            finite(iw[i] * mul_ratio(total, swap_roots[h][i * k + j], sd[h]))?
                         } else {
                             0.
                         };
@@ -271,12 +274,35 @@ impl AlphaFormCalibration {
                     .ok_or(AlphaFormFitError::NoFeasibleShape { caplet: p })?;
                 alpha[i] = best.alpha;
                 let mut shapes = direction(best.alpha);
+                let anchor = shapes
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0;
+                let unit = shapes[anchor];
                 shapes.iter_mut().for_each(|s| *s *= x);
                 shapes.push(((1. - x) * (1. + x)).sqrt());
                 for (h, &portion) in shapes.iter().enumerate() {
                     if sd[h] > 0. {
-                        for j in row.clone() {
-                            roots[h][j] = finite((swap_roots[h][j] / sd[h]) * (total * portion))?;
+                        // A normalized direction can vanish even when the
+                        // signed loading is representable. Recover its scale
+                        // from the largest early slab before projecting it.
+                        if h < i && x > 0. && !portion.is_normal() {
+                            let form = |j| self.form.log_value(best.alpha, reset_times[j]);
+                            let factor =
+                                ScaledJetCoeff::from_log_product(unit, form(h) - form(anchor))
+                                    * total
+                                    * x
+                                    / sd[anchor];
+                            for j in row.clone() {
+                                roots[h][j] = finite((factor * swap_roots[h][j]).to_f64())?;
+                            }
+                        } else {
+                            for j in row.clone() {
+                                roots[h][j] =
+                                    finite(mul_ratio(total * portion, swap_roots[h][j], sd[h]))?;
+                            }
                         }
                     }
                 }

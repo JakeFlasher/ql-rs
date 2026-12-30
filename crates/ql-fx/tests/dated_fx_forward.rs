@@ -507,233 +507,521 @@ fn spot_lags_t0_t1_t2_and_joint_calendar_holiday_rolls_match_quantlib() {
 }
 
 #[test]
-fn dual_and_dual2_ift_sensitivities_match_central_finite_differences() {
-    // Joint 6-parameter 2nd-order AD / IFT test with T+2 spot lag (`t_spot > 0`, coupling pillar 0
-    // into all subsequent pillars!):
-    //   p[0] = spot_fx
-    //   p[1] = 1M fwd_points
-    //   p[2] = 3M fwd_points
-    //   p[3] = 1Y fwd_points
-    //   p[4] = base curve 2M zero rate
-    //   p[5] = base curve 1Y zero rate
-    let as_of = Date::from_ymd(2024, 5, 15).unwrap();
-    let spot_date = Date::from_ymd(2024, 5, 17).unwrap();
-    let d_1m = Date::from_ymd(2024, 6, 17).unwrap();
-    let d_3m = Date::from_ymd(2024, 8, 19).unwrap();
-    let d_1y = Date::from_ymd(2025, 5, 19).unwrap();
-    let d_eval = Date::from_ymd(2024, 11, 18).unwrap(); // off-pillar 6M forward date!
-    let dc = Dc::Act365Fixed;
-    let base_times = vec![60.0 / 365.0, 1.0];
-
-    let p0 = [1.0850_f64, 0.00150, 0.00455, 0.01880, 0.0365, 0.0340];
-
-    for collateral_leg in [XccyLeg::Base, XccyLeg::Quote] {
-        // Test scalar output = off-pillar 6M zero rate of bootstrapped curve + off-pillar FX forward NPV!
-        let eval_f64 = |p: [f64; 6]| -> (f64, [f64; 3]) {
-            let base_curve = ZeroCurve::new(as_of, base_times.clone(), vec![p[4], p[5]]);
-            let quotes = [
-                DatedFxSwapQuote::spot_starting(d_1m, p[1]),
-                DatedFxSwapQuote::spot_starting(d_3m, p[2]),
-                DatedFxSwapQuote::spot_starting(d_1y, p[3]),
-            ];
-            let booted = bootstrap_dated_fx_swap_curve(
-                &FxSwapBootstrapSpec {
-                    reference_date: as_of,
-                    spot_date,
-                    spot_fx: p[0],
-                    collateral_leg,
-                    collateral_curve: &base_curve,
-                    collateral_clock: &dc,
-                    target_clock: &dc,
-                },
-                &quotes,
-            )
-            .unwrap();
-            let (bd, qd): (&dyn YieldTermStructure<f64>, &dyn YieldTermStructure<f64>) =
-                match collateral_leg {
-                    XccyLeg::Base => (&base_curve, &booted),
-                    XccyLeg::Quote => (&booted, &base_curve),
-                };
-            let mkt = DatedFxForwardMarket {
-                base_discount: bd,
-                base_discount_clock: &dc,
-                quote_discount: qd,
-                quote_discount_clock: &dc,
-                spot_fx: p[0],
-                spot_date,
+fn spot_start_uses_unit_discount_even_when_the_clock_counts_both_endpoints() {
+    let today = Date::from_ymd(2024, 6, 3).unwrap();
+    let end = today.add_days(29);
+    let dc = Dc::Act360IncludeLast;
+    let spot = 1.25;
+    let points = 0.003;
+    let collateral = FlatForwardCurve::new(today, 0.037);
+    for leg in [XccyLeg::Base, XccyLeg::Quote] {
+        let curve = bootstrap_dated_fx_swap_curve(
+            &FxSwapBootstrapSpec {
+                reference_date: today,
+                spot_date: today,
+                spot_fx: spot,
+                collateral_leg: leg,
+                collateral_curve: &collateral,
+                collateral_clock: &dc,
+                target_clock: &dc,
+            },
+            &[DatedFxSwapQuote::spot_starting(end, points)],
+        )
+        .unwrap();
+        let ratio = (spot + points) / spot;
+        let expected = (-0.037_f64 * 30. / 360.).exp()
+            * match leg {
+                XccyLeg::Base => 1. / ratio,
+                XccyLeg::Quote => ratio,
             };
-            let fwd = DatedFxForward::from_rate(
-                1_000_000.0,
-                Currency::EUR,
-                Currency::USD,
-                1.0920,
-                d_eval,
-                true,
+        assert!(
+            (curve.discounts[0] - expected).abs() < 5e-15,
+            "{leg:?} {:?} vs {expected}",
+            curve.discounts
+        );
+        let helper = DatedFxSwapHelper::new(
+            today,
+            end,
+            points,
+            spot,
+            leg,
+            Arc::new(collateral.clone()),
+            dc.clone(),
+            dc.clone(),
+        )
+        .unwrap();
+        assert!(helper.residual(&curve).unwrap().abs() < 5e-15);
+    }
+}
+
+#[test]
+fn near_equal_discounts_preserve_forward_points_and_reprice_both_helper_sides() {
+    let start = Date::from_ymd(2025, 5, 19).unwrap();
+    let end = start.add_days(365);
+    let dc = Dc::Act365Fixed;
+    let (b, q) = (0.88_f64.next_up(), 0.88_f64);
+    let spot = 1.1;
+    let base = DiscountCurve::try_new(start, vec![1.], vec![b]).unwrap();
+    let quote = DiscountCurve::try_new(start, vec![1.], vec![q]).unwrap();
+    let market = DatedFxForwardMarket {
+        base_discount: &base,
+        base_discount_clock: &dc,
+        quote_discount: &quote,
+        quote_discount_clock: &dc,
+        spot_fx: spot,
+        spot_date: start,
+    };
+    let trade =
+        DatedFxForward::from_rate(1., Currency::EUR, Currency::USD, spot, end, true).unwrap();
+    let pv = trade
+        .price(&market, SwapValuationDates::at(start), Currency::USD)
+        .unwrap();
+    assert!((pv.npv / ((q - b) * spot) - 1.).abs() < 1e-14);
+    assert!((pv.npv_source_currency / (q - b) - 1.).abs() < 1e-14);
+    let expected = spot * (b - q) / q;
+    for points in [
+        market.forward_points(end).unwrap(),
+        market.swap_points(start, end).unwrap(),
+        pv.fair_forward_points,
+        pv.fair_swap_points,
+        fx_swap_points(spot, q, b),
+    ] {
+        assert!(
+            (points / expected - 1.).abs() < 5e-16,
+            "{points:e} vs {expected:e}"
+        );
+    }
+    for (leg, collateral, trial) in [
+        (XccyLeg::Base, &base, &quote),
+        (XccyLeg::Quote, &quote, &base),
+    ] {
+        let helper = DatedFxSwapHelper::new(
+            start,
+            end,
+            expected,
+            spot,
+            leg,
+            Arc::new(collateral.clone()),
+            dc.clone(),
+            dc.clone(),
+        )
+        .unwrap();
+        assert!(helper.residual(trial).unwrap().abs() < 5e-32);
+    }
+}
+
+#[test]
+fn tiny_forward_carry_remains_visible_with_flat_contracts() {
+    let start = Date::from_ymd(2025, 5, 19).unwrap();
+    let end = start.add_days(365);
+    for (r, rb) in [(1e-20, 0.), (0.03_f64.next_up(), 0.03)] {
+        let base = FlatForwardCurve::new(start, rb);
+        let quote = FlatForwardCurve::new(start, r);
+        let dc = Dc::Act365Fixed;
+        let spot = 1.25;
+        let market = DatedFxForwardMarket {
+            base_discount: &base,
+            base_discount_clock: &dc,
+            quote_discount: &quote,
+            quote_discount_clock: &dc,
+            spot_fx: spot,
+            spot_date: start,
+        };
+        let pts = spot * (r - rb).exp_m1();
+        assert!((market.forward_points(end).unwrap() / pts - 1.).abs() < 1e-14);
+        assert!((market.swap_points(start, end).unwrap() / pts - 1.).abs() < 1e-14);
+        for (leg, coll, trial) in [
+            (XccyLeg::Base, &base, &quote),
+            (XccyLeg::Quote, &quote, &base),
+        ] {
+            let helper = DatedFxSwapHelper::new(
+                start,
+                end,
+                pts,
+                spot,
+                leg,
+                Arc::new(coll.clone()),
+                dc.clone(),
+                dc.clone(),
             )
             .unwrap();
-            let npv = fwd
-                .price(&mkt, SwapValuationDates::at(as_of), Currency::USD)
-                .unwrap()
-                .npv;
-            (
-                npv,
-                [
-                    booted.discounts[0],
-                    booted.discounts[1],
-                    booted.discounts[2],
-                ],
-            )
+            assert!(helper.residual(trial).unwrap().abs() < 1e-30);
+        }
+        let dates = SwapValuationDates {
+            include_settlement_payments: true,
+            ..SwapValuationDates::at(start)
         };
-
-        // 1st-order `Dual<6>` check
-        let vars_d1: [Dual<6>; 6] = core::array::from_fn(|i| {
-            let mut d = [0.0; 6];
-            d[i] = 1.0;
-            Dual { val: p0[i], d }
-        });
-        let base_d1 = ZeroCurve::new(as_of, base_times.clone(), vec![vars_d1[4], vars_d1[5]]);
-        let quotes_d1 = [
-            DatedFxSwapQuote::spot_starting(d_1m, vars_d1[1]),
-            DatedFxSwapQuote::spot_starting(d_3m, vars_d1[2]),
-            DatedFxSwapQuote::spot_starting(d_1y, vars_d1[3]),
-        ];
-        let booted_d1 = bootstrap_dated_fx_swap_curve(
-            &FxSwapBootstrapSpec {
-                reference_date: as_of,
-                spot_date,
-                spot_fx: vars_d1[0],
-                collateral_leg,
-                collateral_curve: &base_d1,
-                collateral_clock: &dc,
-                target_clock: &dc,
-            },
-            &quotes_d1,
-        )
+        for trade in [
+            DatedFxForward::from_rate(1., Currency::EUR, Currency::USD, spot, end, true).unwrap(),
+            DatedFxForward::fx_swap(1., Currency::EUR, Currency::USD, start, spot, end, 0., true)
+                .unwrap(),
+        ] {
+            let v = trade.price(&market, dates, Currency::USD).unwrap();
+            let expected = -pts * (-r).exp();
+            assert!((v.npv / expected - 1.).abs() < 1e-14, "{v:?}");
+        }
+    }
+}
+#[test]
+fn forward_starting_swap_uses_its_own_near_date_in_the_spot_margin() {
+    let today = Date::from_ymd(2025, 5, 19).unwrap();
+    let spot_date = today.add_days(2);
+    let near = today.add_days(7);
+    let far = today.add_days(365);
+    let dc = Dc::Act365Fixed;
+    let rb = 0.03_f64;
+    let rq = rb.next_up();
+    let base = FlatForwardCurve::new(today, rb);
+    let quote = FlatForwardCurve::new(today, rq);
+    let spot = 1.25;
+    let m = DatedFxForwardMarket {
+        base_discount: &base,
+        base_discount_clock: &dc,
+        quote_discount: &quote,
+        quote_discount_clock: &dc,
+        spot_fx: spot,
+        spot_date,
+    };
+    let swap = DatedFxForward::fx_swap(
+        1e20,
+        Currency::EUR,
+        Currency::USD,
+        near,
+        spot,
+        far,
+        0.,
+        true,
+    )
+    .unwrap();
+    let v = swap
+        .price(&m, SwapValuationDates::at(today), Currency::USD)
         .unwrap();
+    // Independently discount the two forwards, both struck at today's spot.
+    let margin = |t: f64| 1e20 * spot * ((rq - rb) * (t - 2. / 365.)).exp_m1() * (-rq * t).exp();
+    let expected = margin(7. / 365.) - margin(1.);
+    assert!((v.npv / expected - 1.).abs() < 1e-14);
+}
 
-        // 2nd-order `Dual2<6>` check
-        let vars_d2: [Dual2<6>; 6] = core::array::from_fn(|i| Dual2::<6>::variable(p0[i], i));
-        let base_d2 = ZeroCurve::new(as_of, base_times.clone(), vec![vars_d2[4], vars_d2[5]]);
-        let quotes_d2 = [
-            DatedFxSwapQuote::spot_starting(d_1m, vars_d2[1]),
-            DatedFxSwapQuote::spot_starting(d_3m, vars_d2[2]),
-            DatedFxSwapQuote::spot_starting(d_1y, vars_d2[3]),
-        ];
-        let booted_d2 = bootstrap_dated_fx_swap_curve(
-            &FxSwapBootstrapSpec {
-                reference_date: as_of,
-                spot_date,
-                spot_fx: vars_d2[0],
-                collateral_leg,
-                collateral_curve: &base_d2,
-                collateral_clock: &dc,
-                target_clock: &dc,
-            },
-            &quotes_d2,
-        )
-        .unwrap();
-        let (bd2, qd2): (
-            &dyn YieldTermStructure<Dual2<6>>,
-            &dyn YieldTermStructure<Dual2<6>>,
-        ) = match collateral_leg {
-            XccyLeg::Base => (&base_d2, &booted_d2),
-            XccyLeg::Quote => (&booted_d2, &base_d2),
+#[test]
+fn sub_ulp_swap_points_are_preserved_before_and_after_the_near_exchange() {
+    type D = Dual2<2>;
+    let start = Date::from_ymd(2025, 5, 19).unwrap();
+    let end = start.add_days(365);
+    let dc = Dc::Act365Fixed;
+    let r = D::variable(1e-20, 0);
+    let points = D::variable(1.7e-20, 1);
+    let spot = D::from_f64(1.25);
+    let zero = D::from_f64(0.);
+    let base = FlatForwardCurve::new(start, zero);
+    let quote = FlatForwardCurve::new(start, r);
+    let market = DatedFxForwardMarket {
+        base_discount: &base,
+        base_discount_clock: &dc,
+        quote_discount: &quote,
+        quote_discount_clock: &dc,
+        spot_fx: spot,
+        spot_date: start,
+    };
+    let trade = DatedFxForward::fx_swap(
+        D::from_f64(1e20),
+        Currency::EUR,
+        Currency::USD,
+        start,
+        spot,
+        end,
+        points,
+        true,
+    )
+    .unwrap();
+    let contracted = trade.contracted_forward_points().unwrap();
+    assert_eq!(contracted.val, points.val);
+    assert_eq!(contracted.d1, points.d1);
+    assert_eq!(contracted.d2, points.d2);
+    for include_settlement_payments in [true, false] {
+        let dates = SwapValuationDates {
+            include_settlement_payments,
+            ..SwapValuationDates::at(start)
         };
-        let mkt_d2 = DatedFxForwardMarket {
-            base_discount: bd2,
+        let v = trade.price(&market, dates, Currency::USD).unwrap();
+        assert!((v.npv.val - 0.45).abs() < 2e-15, "{v:?}");
+        assert!((v.npv_source_currency.val - 0.36).abs() < 2e-15);
+        assert!((v.npv.d1[0] / 1e20 + 1.25).abs() < 1e-15);
+        assert!((v.npv.d1[1] / 1e20 - 1.).abs() < 1e-15);
+        assert!((v.npv.d2[0][1] / 1e20 + 1.).abs() < 1e-15);
+        if include_settlement_payments {
+            assert_eq!(v.source_leg_pv.val, 0.);
+            assert!((v.target_leg_pv.val - 0.45).abs() < 2e-15);
+        }
+    }
+}
+#[test]
+fn one_day_collateral_carry_scales_to_the_first_pillar() {
+    let today = Date::from_ymd(2024, 6, 3).unwrap();
+    let end = today.add_days(10000);
+    let dc = Dc::Act360;
+    let rate = 3e-15;
+    let curve = bootstrap_dated_fx_swap_curve(
+        &FxSwapBootstrapSpec {
+            reference_date: today,
+            spot_date: today,
+            spot_fx: 1.,
+            collateral_leg: XccyLeg::Base,
+            collateral_curve: &FlatForwardCurve::new(today, rate),
+            collateral_clock: &dc,
+            target_clock: &dc,
+        },
+        &[DatedFxSwapQuote::between(end.add_days(-1), end, 0.)],
+    )
+    .unwrap();
+    let expected = (-rate * 10000. / 360.).exp();
+    assert!(
+        (curve.discounts[0] - expected).abs() < 3e-16,
+        "{} vs {expected}",
+        curve.discounts[0]
+    );
+}
+#[test]
+fn exact_swap_point_and_nominal_constructions_are_equal() {
+    let start = Date::from_ymd(2025, 5, 19).unwrap();
+    let end = start.add_days(365);
+    let quoted = |p| {
+        DatedFxForward::fx_swap(16., Currency::EUR, Currency::USD, start, 1.25, end, p, true)
+            .unwrap()
+    };
+    let nominal = DatedFxForward::fx_swap_from_nominals(
+        DatedFxSwapNearLeg {
+            settlement_date: start,
+            source_nominal: 16.,
+            target_nominal: 20.,
+        },
+        16.,
+        Currency::EUR,
+        22.,
+        Currency::USD,
+        end,
+        true,
+    )
+    .unwrap();
+    assert_eq!(quoted(0.125), nominal);
+    assert_eq!(nominal.contracted_forward_points(), Some(0.125));
+    assert_ne!(quoted(1e-20), quoted(0.));
+    assert_eq!(quoted(1e-20).contracted_forward_points(), Some(1e-20));
+    assert_eq!(quoted(1e-20).contracted_forward_rate(), 1.25 + 1e-20);
+}
+
+#[test]
+fn parity_scales_the_full_product_and_its_mixed_greeks() {
+    let start = Date::from_ymd(2025, 5, 19).unwrap();
+    let end = start.add_days(365);
+    let dc = Dc::Act365Fixed;
+    for (s, b, q, expected) in [
+        (1e-200, 1e200, 1e-200, 1e200),
+        (1e200, 1e-200, 1e200, 1e-200),
+        (1e200, 1e200, 1e200, 1e200),
+        (1e-200, 1e-200, 1e-200, 1e-200),
+    ] {
+        let base = DiscountCurve::try_new(start, vec![1.], vec![b]).unwrap();
+        let quote = DiscountCurve::try_new(start, vec![1.], vec![q]).unwrap();
+        let m = DatedFxForwardMarket {
+            base_discount: &base,
             base_discount_clock: &dc,
-            quote_discount: qd2,
+            quote_discount: &quote,
             quote_discount_clock: &dc,
-            spot_fx: vars_d2[0],
+            spot_fx: s,
+            spot_date: start,
+        };
+        let from_curves = if b == q {
+            s
+        } else {
+            s * base.discount_factor(1.) / quote.discount_factor(1.)
+        };
+        assert!((m.forward_fx(end).unwrap() / from_curves - 1.).abs() < 1e-15);
+        assert!((implied_foreign_csa_df_from_fx_forward(s, expected, q) / b - 1.).abs() < 1e-15);
+        type J = Dual2<3>;
+        let bump = |x, i| J::variable(1., i) * x;
+        let fwd = fx_forward_rate(bump(s, 0), bump(q, 1), bump(b, 2));
+        assert!(fwd.all_lanes_finite());
+        for value in [
+            fwd.val,
+            fwd.d1[0],
+            -fwd.d1[1],
+            fwd.d1[2],
+            -fwd.d2[0][1],
+            fwd.d2[0][2],
+            -fwd.d2[1][2],
+            0.5 * fwd.d2[1][1],
+        ] {
+            assert!((value / expected - 1.).abs() < 1e-15, "{fwd:?}");
+        }
+    }
+}
+
+#[test]
+fn finite_spot_and_points_must_also_define_a_finite_outright() {
+    let start = Date::from_ymd(2025, 5, 19).unwrap();
+    assert!(matches!(
+        DatedFxSwapHelper::new(
+            start,
+            start.add_days(365),
+            f64::MAX,
+            f64::MAX,
+            XccyLeg::Quote,
+            Arc::new(FlatForwardCurve::new(start, 0.03)),
+            Dc::Act365Fixed,
+            Dc::Act365Fixed,
+        ),
+        Err(DatedFxForwardError::InvalidMarket(_))
+    ));
+}
+
+#[test]
+fn distant_short_swap_preserves_collateral_discount_changes() {
+    let today = Date::from_ymd(2024, 6, 3).unwrap();
+    let end = today.add_days(10_000);
+    let dc = Dc::Act360;
+    let (a, b) = (0.2_f64, 0.2_f64.next_down());
+    let collateral =
+        DiscountCurve::try_new(today, vec![9999. / 360., 10_000. / 360.], vec![a, b]).unwrap();
+    let curve = bootstrap_dated_fx_swap_curve(
+        &FxSwapBootstrapSpec {
+            reference_date: today,
+            spot_date: today,
+            spot_fx: 1.,
+            collateral_leg: XccyLeg::Base,
+            collateral_curve: &collateral,
+            collateral_clock: &dc,
+            target_clock: &dc,
+        },
+        &[DatedFxSwapQuote::between(end.add_days(-1), end, 0.)],
+    )
+    .unwrap();
+    let expected = (10_000. * ((b - a) / a).ln_1p()).exp();
+    assert!(
+        (curve.discounts[0] - expected).abs() < 5e-16,
+        "{:?}",
+        curve.discounts
+    );
+}
+
+#[test]
+fn one_day_quote_on_a_long_first_interval_preserves_small_points_and_curvature() {
+    let today = Date::from_ymd(2024, 6, 3).unwrap();
+    let end = today.add_days(10_000);
+    let dc = Dc::Act360;
+    let zero = Dual2::<1>::from_value(0.);
+    let pts = Dual2::variable(1e-17, 0);
+    let curve = bootstrap_dated_fx_swap_curve(
+        &FxSwapBootstrapSpec {
+            reference_date: today,
+            spot_date: today,
+            spot_fx: Dual2::from_value(1.),
+            collateral_leg: XccyLeg::Base,
+            collateral_curve: &FlatForwardCurve::new(today, zero),
+            collateral_clock: &dc,
+            target_clock: &dc,
+        },
+        &[DatedFxSwapQuote::between(end.add_days(-1), end, pts)],
+    )
+    .unwrap();
+    // D(9999)/D(10000) = 1 + p and log D(t) has a constant slope.
+    let d = curve.discounts[0];
+    let expected = (-10_000. * 1e-17_f64.ln_1p()).exp();
+    assert!((d.val - expected).abs() < 1e-15, "{d:?}");
+    assert!((d.d1[0] + 10_000. * expected).abs() < 5e-8, "{d:?}");
+    assert!(
+        (d.d2[0][0] - 10_000. * 10_001. * expected).abs() < 1e-3,
+        "{d:?}"
+    );
+}
+
+#[test]
+fn fx_swap_curve_sensitivities_match_central_finite_differences() {
+    // T+2 couples the first discount factor to every subsequent pillar.
+    fn evaluate<T: Real>(p: [T; 6], leg: XccyLeg) -> (T, [T; 3]) {
+        let as_of = Date::from_ymd(2024, 5, 15).unwrap();
+        let spot_date = Date::from_ymd(2024, 5, 17).unwrap();
+        let dc = Dc::Act365Fixed;
+        let collateral = ZeroCurve::new(as_of, vec![60. / 365., 1.], vec![p[4], p[5]]);
+        let points = [
+            DatedFxSwapQuote::spot_starting(Date::from_ymd(2024, 6, 17).unwrap(), p[1]),
+            DatedFxSwapQuote::spot_starting(Date::from_ymd(2024, 8, 19).unwrap(), p[2]),
+            DatedFxSwapQuote::spot_starting(Date::from_ymd(2025, 5, 19).unwrap(), p[3]),
+        ];
+        let curve = bootstrap_dated_fx_swap_curve(
+            &FxSwapBootstrapSpec {
+                reference_date: as_of,
+                spot_date,
+                spot_fx: p[0],
+                collateral_leg: leg,
+                collateral_curve: &collateral,
+                collateral_clock: &dc,
+                target_clock: &dc,
+            },
+            &points,
+        )
+        .unwrap();
+        let (base, quote): (&dyn YieldTermStructure<T>, &dyn YieldTermStructure<T>) = match leg {
+            XccyLeg::Base => (&collateral, &curve),
+            XccyLeg::Quote => (&curve, &collateral),
+        };
+        let market = DatedFxForwardMarket {
+            base_discount: base,
+            base_discount_clock: &dc,
+            quote_discount: quote,
+            quote_discount_clock: &dc,
+            spot_fx: p[0],
             spot_date,
         };
-        let fwd_d2 = DatedFxForward::from_rate(
-            Dual2::<6>::from_value(1_000_000.0),
+        let forward = DatedFxForward::from_rate(
+            T::from_f64(1_000_000.),
             Currency::EUR,
             Currency::USD,
-            Dual2::<6>::from_value(1.0920),
-            d_eval,
+            T::from_f64(1.092),
+            Date::from_ymd(2024, 11, 18).unwrap(),
             true,
         )
         .unwrap();
-        let npv_d2 = fwd_d2
-            .price(&mkt_d2, SwapValuationDates::at(as_of), Currency::USD)
+        let npv = forward
+            .price(&market, SwapValuationDates::at(as_of), Currency::USD)
             .unwrap()
             .npv;
+        (npv, curve.discounts.try_into().unwrap())
+    }
 
+    let p0 = [1.0850, 0.00150, 0.00455, 0.01880, 0.0365, 0.0340];
+    for collateral_leg in [XccyLeg::Base, XccyLeg::Quote] {
+        let eval_f64 = |p| evaluate(p, collateral_leg);
+        let eval_dual1 = |p: [f64; 6]| {
+            evaluate(
+                core::array::from_fn(|i| Dual::<6>::variable(p[i], i)),
+                collateral_leg,
+            )
+        };
         let (npv_0, dfs_0) = eval_f64(p0);
+        let (_, dfs_d1) = eval_dual1(p0);
+        let (npv_d2, dfs_d2) = evaluate(
+            core::array::from_fn(|i| Dual2::<6>::variable(p0[i], i)),
+            collateral_leg,
+        );
         assert!((npv_d2.val - npv_0).abs() <= 1e-9);
         for k in 0..3 {
-            assert!((booted_d1.discounts[k].val - dfs_0[k]).abs() <= 1e-14);
-            assert!((booted_d2.discounts[k].val - dfs_0[k]).abs() <= 1e-14);
+            assert!((dfs_d1[k].val - dfs_0[k]).abs() <= 1e-14);
+            assert!((dfs_d2[k].val - dfs_0[k]).abs() <= 1e-14);
             for lane in 0..6 {
-                assert!(
-                    (booted_d1.discounts[k].d[lane] - booted_d2.discounts[k].d1[lane]).abs()
-                        <= 1e-14
-                );
+                assert!((dfs_d1[k].d[lane] - dfs_d2[k].d1[lane]).abs() <= 1e-14);
             }
         }
 
-        // Helper evaluating exact 1st-order `Dual<6>` gradients at any parameter point `p`
-        // so 2nd-order `Dual2<6>` Hessians are cross-checked against BOTH value central FD
-        // AND O(h^2) central FD of exact 1st-order `Dual<6>` gradients to ~1e-9!
-        let eval_dual1 = |p: [f64; 6]| -> (Dual<6>, [Dual<6>; 3]) {
-            let v: [Dual<6>; 6] = core::array::from_fn(|idx| {
-                let mut d = [0.0; 6];
-                d[idx] = 1.0;
-                Dual { val: p[idx], d }
-            });
-            let bc = ZeroCurve::new(as_of, base_times.clone(), vec![v[4], v[5]]);
-            let qs = [
-                DatedFxSwapQuote::spot_starting(d_1m, v[1]),
-                DatedFxSwapQuote::spot_starting(d_3m, v[2]),
-                DatedFxSwapQuote::spot_starting(d_1y, v[3]),
-            ];
-            let bt = bootstrap_dated_fx_swap_curve(
-                &FxSwapBootstrapSpec {
-                    reference_date: as_of,
-                    spot_date,
-                    spot_fx: v[0],
-                    collateral_leg,
-                    collateral_curve: &bc,
-                    collateral_clock: &dc,
-                    target_clock: &dc,
-                },
-                &qs,
-            )
-            .unwrap();
-            let (b_ref, q_ref): (
-                &dyn YieldTermStructure<Dual<6>>,
-                &dyn YieldTermStructure<Dual<6>>,
-            ) = match collateral_leg {
-                XccyLeg::Base => (&bc, &bt),
-                XccyLeg::Quote => (&bt, &bc),
-            };
-            let m = DatedFxForwardMarket {
-                base_discount: b_ref,
-                base_discount_clock: &dc,
-                quote_discount: q_ref,
-                quote_discount_clock: &dc,
-                spot_fx: v[0],
-                spot_date,
-            };
-            let f = DatedFxForward::from_rate(
-                Dual::<6>::from_value(1_000_000.0),
-                Currency::EUR,
-                Currency::USD,
-                Dual::<6>::from_value(1.0920),
-                d_eval,
-                true,
-            )
-            .unwrap();
-            let npv = f
-                .price(&m, SwapValuationDates::at(as_of), Currency::USD)
-                .unwrap()
-                .npv;
-            (npv, [bt.discounts[0], bt.discounts[1], bt.discounts[2]])
-        };
+        if collateral_leg == XccyLeg::Quote {
+            // At 6M the spot DF factor from the 1M pillar cancels between
+            // the log-interpolated base DF and the spot date conversion.
+            assert!(npv_d2.d1[1].abs() < 1e-9);
+            assert!(npv_d2.d2[1].iter().all(|v| v.abs() < 1e-9));
+        }
 
-        let step = 1e-5_f64;
+        // At a million face, a single ulp of delta divided by 2e-5 exceeds
+        // the absolute tolerance on mixed derivatives that vanish exactly.
+        let step = 5e-5_f64;
         for j in 0..6 {
             let (mut up, mut dn) = (p0, p0);
             up[j] += step;
@@ -752,9 +1040,9 @@ fn dual_and_dual2_ift_sensitivities_match_central_finite_differences() {
             for k in 0..3 {
                 let fd_g_df = (dfs_f_up[k] - dfs_f_dn[k]) / (2.0 * step);
                 assert!(
-                    (booted_d2.discounts[k].d1[j] - fd_g_df).abs() <= 1e-8,
+                    (dfs_d2[k].d1[j] - fd_g_df).abs() <= 1e-8,
                     "leg={collateral_leg:?} df[{k}] grad[{j}] AD={} vs FD={fd_g_df}",
-                    booted_d2.discounts[k].d1[j]
+                    dfs_d2[k].d1[j]
                 );
             }
 
@@ -770,10 +1058,9 @@ fn dual_and_dual2_ift_sensitivities_match_central_finite_differences() {
                 for k in 0..3 {
                     let fd_hess_df = (dfs_d_up[k].d[i] - dfs_d_dn[k].d[i]) / (2.0 * step);
                     assert!(
-                        (booted_d2.discounts[k].d2[i][j] - fd_hess_df).abs()
-                            <= 5e-7 * fd_hess_df.abs().max(1.0),
+                        (dfs_d2[k].d2[i][j] - fd_hess_df).abs() <= 5e-7 * fd_hess_df.abs().max(1.0),
                         "leg={collateral_leg:?} df[{k}] hess[{i}][{j}] AD={} vs FD={fd_hess_df}",
-                        booted_d2.discounts[k].d2[i][j]
+                        dfs_d2[k].d2[i][j]
                     );
                 }
             }
@@ -782,7 +1069,7 @@ fn dual_and_dual2_ift_sensitivities_match_central_finite_differences() {
 }
 
 #[test]
-fn dual2_ift_handles_pre_spot_overnight_followed_by_spot_starting_swap() {
+fn dual2_handles_pre_spot_overnight_followed_by_spot_starting_swap() {
     // Exercises the `k >= 1 && times[k - 1] < t_start < times[k]` branch (`O/N` T+0->T+1 followed
     // directly by spot-starting T+2->1M without T/N).
     let as_of = Date::from_ymd(2024, 5, 15).unwrap();

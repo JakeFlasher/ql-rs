@@ -362,3 +362,113 @@ fn cpp_catbonds_floating_proportional_parity_and_par_fair_spread_round_trip() {
         near(v_rebuilt.dirty_per_100.unwrap(), 100.0, 1e-10);
     }
 }
+
+#[test]
+fn scaled_beta_moments_and_unrepresentable_path_clocks_are_checked() {
+    let a = Date::from_ymd(2023, 1, 1).unwrap();
+    let b = Date::from_ymd(2024, 1, 1).unwrap();
+    for scale in [1e-200, 1., 1e200] {
+        let risk = BetaCatRisk::new(100. * scale, 100., 10. * scale, 15. * scale).unwrap();
+        near(risk.alpha(), 0.3, 2e-15);
+        near(risk.beta(), 2.7, 5e-15);
+        near(
+            risk.single_event_expected_loss(CatLossRule::AggregateLayer {
+                attachment: 0.,
+                exhaustion: 100. * scale,
+            })
+            .unwrap(),
+            0.1,
+            1e-14,
+        );
+    }
+    let risk = BetaCatRisk::new(1e201, 1e200, 1e200, 1e200).unwrap();
+    let m = risk.window_aggregate_moments(a, b).unwrap();
+    near(m.expected_aggregate_loss, 1., 1e-15);
+    near(m.variance_aggregate_loss / 1e200, 2., 1e-15);
+    assert!(BetaCatRisk::new(100., f64::from_bits(1), 10., 15.).is_err());
+    let risk = BetaCatRisk::new(100., 1e-307, 10., 15.).unwrap();
+    assert!(risk.window_aggregate_moments(a, b).is_err());
+    assert!(
+        risk.simulate_scenario_book(a, b, CatMeasure::Physical, 0, 1, 1)
+            .is_err()
+    );
+    let risk = BetaCatRisk::new(100., 100., 10., 15.).unwrap();
+    assert!(
+        risk.simulate_scenario_book(a, b, CatMeasure::Physical, 0, usize::MAX, 1)
+            .is_err()
+    );
+}
+
+#[test]
+fn analytical_beta_layers_retain_narrow_bands_and_both_tails() {
+    for (m, a, b) in [
+        (1., 0.6_f64, 0.6_f64.next_up()),
+        (1., 0.99999999, 1.),
+        (100., 100_f64.next_down(), 100.),
+        (100., 99., 101.),
+    ] {
+        // Uniform severity gives the trapezoid under the linear survival function.
+        let risk = BetaCatRisk::new(m, 100., m / 2., m / 12.0_f64.sqrt()).unwrap();
+        let capped = b.min(m);
+        let expected = 0.5 * ((m - a) + (m - capped)) / m * ((capped - a) / (b - a));
+        let el = risk
+            .single_event_expected_loss(CatLossRule::AggregateLayer {
+                attachment: a,
+                exhaustion: b,
+            })
+            .unwrap();
+        near(el / expected, 1., 1e-12);
+        near(risk.single_event_survival(a) / ((m - a) / m), 1., 1e-12);
+    }
+    let beta22 = BetaCatRisk::new(1., 10., 0.5, 0.05_f64.sqrt()).unwrap();
+    let k = 0.6_f64;
+    let el = beta22
+        .single_event_expected_loss(CatLossRule::OccurrenceLayer {
+            attachment: k,
+            exhaustion: k.next_up(),
+        })
+        .unwrap();
+    near(el, 1. - 3. * k * k + 2. * k * k * k, 1e-14);
+}
+
+#[test]
+fn concentrated_symmetric_beta_retains_density_and_positive_part_at_the_mean() {
+    // At this concentration the O(σ²) relative correction to the Gaussian
+    // limits of both the density and the centered positive part is below one ulp.
+    let sigma = 1e-10;
+    let risk = BetaCatRisk::new(1., 10., 0.5, sigma).unwrap();
+    let phi = 1. / std::f64::consts::TAU.sqrt();
+    near(risk.single_event_pdf(0.5) * sigma, phi, 1e-13);
+    let loss = risk
+        .single_event_expected_loss(CatLossRule::OccurrenceLayer {
+            attachment: 0.5,
+            exhaustion: 1.,
+        })
+        .unwrap();
+    near(loss / (2. * sigma), phi, 1e-13);
+}
+
+#[test]
+fn beta_severity_retains_a_representable_density_at_subnormal_scaled_loss() {
+    let m = 1e200;
+    let x = 1e-200;
+    let uniform = BetaCatRisk::new(m, 2., m / 2., m / 12.0_f64.sqrt()).unwrap();
+    near(uniform.single_event_pdf(x) * m, 1., 2e-12);
+    near(
+        uniform
+            .single_event_expected_loss(CatLossRule::OccurrenceLayer {
+                attachment: x,
+                exhaustion: m,
+            })
+            .unwrap(),
+        0.5,
+        1e-13,
+    );
+    // The arcsine CDF at x/M=10⁻⁴⁰⁰ is still representable.
+    let arcsine = BetaCatRisk::new(m, 2., m / 2., m / 8.0_f64.sqrt()).unwrap();
+    near(
+        arcsine.single_event_cdf(x) * m,
+        2. / std::f64::consts::PI,
+        1e-12,
+    );
+}

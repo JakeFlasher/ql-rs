@@ -113,6 +113,8 @@ type Term<T> = (Wide, [T; 2]);
 struct Variations<T> {
     fixed: Vec<Term<T>>,
     projected: Vec<Term<T>>,
+    unfinished: Vec<UnfinishedReturn<T>>,
+    unit: Wide,
 }
 pub(super) struct UnfinishedReturn<T> {
     pub from: Date,
@@ -197,6 +199,13 @@ enum Projection<'a, T: Real> {
     Deterministic(&'a EquityVarianceCurve<T>, Wide),
     Heston(HestonReturnProjector<'a, T>, Date, &'a DayCounter),
 }
+
+fn heston_state<T: Real>(asof: Date, origin: Date, initial: T, observed: Option<T>) -> Result<T> {
+    observed
+        .or_else(|| (origin == asof).then_some(initial))
+        .ok_or(ErrKind::MissingMarket)
+}
+
 impl<'a, T: Real> Projection<'a, T> {
     fn new(asof: Date, spec: Option<VarianceDynamics<'a, T>>, scale: Wide) -> Result<Self> {
         match spec.ok_or(ErrKind::MissingMarket)? {
@@ -210,9 +219,7 @@ impl<'a, T: Real> Projection<'a, T> {
                 if origin > asof || clock.year_fraction(origin, origin, None, None) != 0. {
                     return Err(ErrKind::Terms);
                 }
-                let v = observed_variance
-                    .or_else(|| (origin == asof).then_some(model.v0))
-                    .ok_or(ErrKind::MissingMarket)?;
+                let v = heston_state(asof, origin, model.v0, observed_variance)?;
                 Ok(Self::Heston(
                     HestonReturnProjector::in_moment_units(
                         model,
@@ -318,25 +325,47 @@ impl<T: Real> DatedVarianceSwap<T> {
     pub fn observations(&self) -> &VarianceObservations {
         &self.observations
     }
+    // A unit variation can round to zero even with representable currency
+    // cash. Back off the common binary scale if intermediate risk overflows.
+    fn cash_variations(
+        &self,
+        asof: Date,
+        market: &VarianceSwapMarket<'_, T>,
+        discount: Wide,
+        volatility: bool,
+        collect_returns: bool,
+    ) -> Result<Variations<T>> {
+        let face = self.quote.unit_scale() * self.annualizer;
+        let mut power = if volatility {
+            // The square root can restore a whole extra binary64 exponent range.
+            1022
+        } else {
+            (face.exp2 - 1).max((face * discount).exp2 - 1).max(0)
+        };
+        loop {
+            match ql_ad::TapeScope::rollback_on_err(|| {
+                self.variations(asof, market, w(1.).scale_exp2(power), collect_returns)
+            }) {
+                Err(
+                    ErrKind::Numerical
+                    | ErrKind::EquityMarket(_)
+                    | ErrKind::Heston(HestonMomentError::Numerical),
+                ) if power > 0 => power /= 2,
+                v => return v,
+            }
+        }
+    }
     fn variations(
         &self,
         asof: Date,
         market: &VarianceSwapMarket<'_, T>,
         scale: Wide,
-    ) -> Result<Variations<T>> {
-        self.variations_observing(asof, market, scale, |_| {})
-    }
-    fn variations_observing(
-        &self,
-        asof: Date,
-        market: &VarianceSwapMarket<'_, T>,
-        scale: Wide,
-        mut on_unfinished: impl FnMut(UnfinishedReturn<T>),
+        collect_returns: bool,
     ) -> Result<Variations<T>> {
         let zero = T::zero();
         let one = T::one();
         let inv = w(1.) / scale;
-        let (mut fixed, mut projected) = (Vec::new(), Vec::new());
+        let (mut fixed, mut projected, mut unfinished) = (Vec::new(), Vec::new(), Vec::new());
         match &self.observations {
             VarianceObservations::Continuous { start, end } => {
                 if asof > *start {
@@ -455,20 +484,27 @@ impl<T: Real> DatedVarianceSwap<T> {
                     }
                     residual[5] = (-scale, [mu.val()]);
                     let low = w(sum_products(&residual)) / scale;
-                    on_unfinished(UnfinishedReturn {
-                        from,
-                        to: b,
-                        log_shift,
-                        mean: mu,
-                        mean_low: low,
-                        variance: var,
-                    });
+                    if collect_returns {
+                        unfinished.push(UnfinishedReturn {
+                            from,
+                            to: b,
+                            log_shift,
+                            mean: mu,
+                            mean_low: low,
+                            variance: var,
+                        });
+                    }
                     projected.push((inv, [var, one]));
                     square(&mut projected, mu, low);
                 }
             }
         }
-        Ok(Variations { fixed, projected })
+        Ok(Variations {
+            fixed,
+            projected,
+            unfinished,
+            unit: inv,
+        })
     }
     /// Risk-neutral mark given today's observations and state. A published
     /// as-of close takes priority for fixing the contract; a distinct live
@@ -496,27 +532,11 @@ impl<T: Real> DatedVarianceSwap<T> {
                 });
             }
             let (scale, df) = variance_discount_parts(discount, dates.npv_date, self.payment)?;
-            let e = scale * df.val();
-            // A displayed unit variance may round to zero while the held cash does
-            // not. Compute live moments in monetary units, reducing the common
-            // power of two only if intermediate risk would not fit in those units.
-            let face = self.quote.unit_scale() * self.annualizer;
-            let mut power = (face.exp2 - 1).max((face * e).exp2 - 1).max(0);
             let Variations {
                 mut fixed,
                 projected,
-            } = loop {
-                match ql_ad::TapeScope::rollback_on_err(|| {
-                    self.variations(asof, market, w(1.).scale_exp2(power))
-                }) {
-                    Err(
-                        ErrKind::Numerical
-                        | ErrKind::EquityMarket(_)
-                        | ErrKind::Heston(HestonMomentError::Numerical),
-                    ) if power > 0 => power /= 2,
-                    v => break v?,
-                }
-            };
+                ..
+            } = self.cash_variations(asof, market, scale * df.val(), false, false)?;
             let fixed_variation = finite(sum_products(&fixed))?;
             let projected_variation = finite(sum_products(&projected))?;
             fixed.extend(projected);

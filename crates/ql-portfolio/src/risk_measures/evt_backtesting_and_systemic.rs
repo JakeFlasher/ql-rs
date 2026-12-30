@@ -1,5 +1,6 @@
 //! EVT/POT, VaR/ES backtesting, systemic risk measures, and distributionally robust/dynamic VaR bounds.
 
+use crate::execution::positive_or;
 use ql_ad::Real;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25,123 +26,154 @@ pub struct McNeilEmbrechtsPotGpdBacktestReport<T: Real = f64> {
     pub transition_counts_n00_n01_n10_n11: [usize; 4],
 }
 
+/// Hosking–Wallis unbiased PWM fit for sorted strict exceedances.
+/// L1 = L2 + 2 M1. Positive spacings keep L2 accurate for tightly clustered data.
+fn fit_pot<T: Real>(losses: &[T], u: T) -> Option<(T, T, T)> {
+    let last = losses.last()?.val();
+    if losses.len() < 2 || last == losses[0].val() {
+        return None;
+    }
+    let n = losses.len() as f64;
+    let scale = ql_ad::scalbn_bits(1., ql_ad::frexp_bits(last.abs().max(u.val().abs())).1 - 1);
+    let u = u / scale;
+    let mut previous = losses[0] / scale;
+    let mut m1 = T::zero();
+    let mut l2 = T::zero();
+    for (j, loss) in losses.iter().enumerate().skip(1) {
+        let j = j as f64;
+        let current = *loss / scale;
+        m1 += (previous - u) * (n - j);
+        l2 += (current - previous) * (j * (n - j));
+        previous = current;
+    }
+    let mean = (l2 + m1 * 2.) / (n * (n - 1.));
+    let one_minus_xi = (m1 * 2.) / l2;
+    Some((
+        T::one() - one_minus_xi,
+        mean * one_minus_xi * scale,
+        mean * scale,
+    ))
+}
+
+// Conditional GPD quantile. The exponential limit at xi = 0 includes both derivatives.
+pub(super) fn gpd_quantile<T: Real>(u: T, beta: T, xi: T, log_ratio: T) -> T {
+    u + beta * (log_ratio * ql_math::ou_moments::decay_ratio(-xi * log_ratio))
+}
+
+pub(super) fn gpd_tail<T: Real>(u: T, beta: T, xi: T, log_ratio: T) -> (T, T) {
+    if !beta.val().is_finite()
+        || beta.val() <= 0.
+        || !xi.val().is_finite()
+        || !log_ratio.val().is_finite()
+        || log_ratio.val() < 0.
+    {
+        return (T::from_f64(f64::NAN), T::from_f64(f64::NAN));
+    }
+    let var = gpd_quantile(u, beta, xi, log_ratio);
+    let es = if xi.val() < 1. {
+        var + (beta / (T::one() - xi)) * (xi * log_ratio).exp()
+    } else {
+        T::from_f64(f64::INFINITY)
+    };
+    (var, es)
+}
+
+fn exponential_spectrum<T: Real>(sorted: &[T], k: T) -> T {
+    use ql_math::ou_moments::decay_ratio;
+    let n = sorted.len() as f64;
+    let reverse = k.val() < 0.;
+    let rate = if reverse { -k } else { k };
+    // Integrate over each rank bin, anchoring the largest weight at exponent zero.
+    let peak = decay_ratio(rate / n) / decay_ratio(rate) / n;
+    let mut risk = T::zero();
+    for (i, &x) in sorted.iter().enumerate() {
+        let rank = if reverse { i } else { sorted.len() - 1 - i };
+        risk += (peak * (-rate * (rank as f64 / n)).exp()) * x;
+    }
+    risk
+}
+
+/// Fit the two-parameter GPD to losses strictly above the threshold. For negative shape
+/// the fitted upper endpoint is `u - beta / xi`. The unadjusted PWM fit can place that
+/// endpoint below an observed loss. The first moment exists for `xi < 1`.
+///
+/// Fewer than two distinct excesses give NaN fit and tail fields. A confidence below
+/// the empirical threshold CDF gives NaN VaR and ES. Spectrum and coverage are independent
+/// of the fit. Kupiec uses every observation. Christoffersen conditions
+/// on the first observation in both likelihoods and uses adjacent pairs.
 #[inline]
 pub fn evaluate_mcneil_embrechts_pot_gpd_and_christoffersen_backtest<T: Real>(
     s: &McNeilEmbrechtsPotGpdBacktestSpec<T>,
 ) -> McNeilEmbrechtsPotGpdBacktestReport<T> {
-    let mut ex = s
-        .historical_losses
-        .iter()
-        .copied()
-        .filter(|x| x.val() > s.threshold_u.val())
-        .map(|x| x - s.threshold_u)
-        .collect::<Vec<_>>();
-    ex.sort_by(|a, b| a.val().total_cmp(&b.val()));
-    let n = ex.len();
-    let mut m0 = T::zero();
-    let mut m1 = T::zero();
-    for (j, y) in ex.iter().enumerate() {
-        m0 += *y;
-        if n > 1 {
-            m1 += T::from_f64((n - j - 1) as f64 / (n - 1) as f64) * *y;
-        }
-    }
-    let n_safe = T::from_f64(n.max(1) as f64);
-    m0 /= n_safe;
-    m1 /= n_safe;
-    let den = m0 - T::from_f64(2.0) * m1;
-    let xi = (T::from_f64(2.0) - m0 / den.max_val(T::from_f64(1e-12)))
-        .max_val(T::from_f64(-0.45))
-        .min_val(T::from_f64(0.85));
-    let beta =
-        (T::from_f64(2.0) * m0 * m1 / den.max_val(T::from_f64(1e-12))).max_val(T::from_f64(1e-12));
-    let nn = s.historical_losses.len().max(1) as f64;
-    let tail = (T::from_f64(nn / n.max(1) as f64) * (T::one() - s.confidence_alpha))
-        .max_val(T::from_f64(1e-12));
-    let var = s.threshold_u
-        + if xi.val().abs() < 1e-10 {
-            beta * (-tail.ln())
-        } else {
-            beta / xi * ((-xi * tail.ln()).exp() - T::one())
-        };
-    let es = (var + beta - xi * s.threshold_u) / (T::one() - xi).max_val(T::from_f64(1e-12));
+    use crate::market_risk_backtest::{exception_counts, independence_lr, kupiec_lr};
+    let missing = T::from_f64(f64::NAN);
     let mut sorted = s.historical_losses.clone();
     sorted.sort_by(|a, b| a.val().total_cmp(&b.val()));
-    let k = s.spectral_risk_aversion_k;
-    let mut spec = T::zero();
-    let exp_neg_k = (-k).exp();
-    let inv_one_m_ek = T::one() / (T::one() - exp_neg_k);
-    let mut prev_exp = exp_neg_k;
-    for (i, x) in sorted.iter().enumerate() {
-        let i1 = (i + 1) as f64 / nn;
-        let w = if k.val().abs() < 1e-12 {
-            T::from_f64(1.0 / nn)
-        } else {
-            let next_exp = (-k * (T::one() - T::from_f64(i1))).exp();
-            let weight = (next_exp - prev_exp) * inv_one_m_ek;
-            prev_exp = next_exp;
-            weight
-        };
-        spec += w * *x;
-    }
-    let mut c = [0usize; 4];
-    for w in s.historical_losses.windows(2) {
-        let prev = w[0].val() > s.backtest_var_threshold.val();
-        let cur = w[1].val() > s.backtest_var_threshold.val();
-        c[(prev as usize) * 2 + (cur as usize)] += 1;
-    }
-    let nt = c.iter().sum::<usize>().max(1);
-    let n_ex = c[1] + c[3];
-    let p0 = (T::one() - s.confidence_alpha)
-        .max_val(T::from_f64(1e-12))
-        .min_val(T::one() - T::from_f64(1e-12));
-    let ph = T::from_f64(n_ex as f64 / nt as f64)
-        .max_val(T::from_f64(1e-12))
-        .min_val(T::one() - T::from_f64(1e-12));
-    let ll = |n0: usize, n1: usize, p: T| {
-        T::from_f64(n0 as f64) * (T::one() - p).ln() + T::from_f64(n1 as f64) * p.ln()
+    let n = sorted.len();
+    let valid_sample = n > 0 && sorted.iter().all(|x| x.val().is_finite());
+    let start = if valid_sample && s.threshold_u.val().is_finite() {
+        sorted.partition_point(|x| x.val() <= s.threshold_u.val())
+    } else {
+        n
     };
-    let kupiec = T::from_f64(2.0) * (ll(nt - n_ex, n_ex, ph) - ll(nt - n_ex, n_ex, p0));
-    let pi0 = T::from_f64(c[1] as f64 / (c[0] + c[1]).max(1) as f64)
-        .max_val(T::from_f64(1e-12))
-        .min_val(T::one() - T::from_f64(1e-12));
-    let pi1 = T::from_f64(c[3] as f64 / (c[2] + c[3]).max(1) as f64)
-        .max_val(T::from_f64(1e-12))
-        .min_val(T::one() - T::from_f64(1e-12));
-    let pall = T::from_f64((c[1] + c[3]) as f64 / nt as f64)
-        .max_val(T::from_f64(1e-12))
-        .min_val(T::one() - T::from_f64(1e-12));
-    let ind = T::from_f64(2.0)
-        * (ll(c[0], c[1], pi0) + ll(c[2], c[3], pi1) - ll(c[0] + c[2], c[1] + c[3], pall));
+    let alpha = s.confidence_alpha;
+    let valid_alpha = alpha.val() > 0. && alpha.val() < 1.;
+    let fit = fit_pot(&sorted[start..], s.threshold_u);
+    let (xi, beta, mean) = fit.unwrap_or((missing, missing, missing));
+    let (var, es) = if fit.is_some() && valid_alpha && alpha.val() >= start as f64 / n as f64 {
+        let pu = (n - start) as f64 / n as f64;
+        let l = T::from_f64(pu.ln()) - (-alpha).ln_1p();
+        let l = if alpha.val() == start as f64 / n as f64 {
+            l - l.val()
+        } else {
+            l
+        };
+        let var = gpd_quantile(s.threshold_u, beta, xi, l);
+        // Keep the fitted mean even if a heavy tail rounds xi to one.
+        (var, var + mean * (xi * l).exp())
+    } else {
+        (missing, missing)
+    };
+    let spec = if valid_sample && s.spectral_risk_aversion_k.val().is_finite() {
+        exponential_spectrum(&sorted, s.spectral_risk_aversion_k)
+    } else {
+        missing
+    };
+    let (counts, kupiec, ind, cc) = if valid_sample && s.backtest_var_threshold.val().is_finite() {
+        let (hits, counts) = exception_counts(
+            s.historical_losses
+                .iter()
+                .map(|x| x.val() > s.backtest_var_threshold.val()),
+        );
+        let ind = T::from_f64(independence_lr(counts.map(|x| x as f64)));
+        let (lr, cc) = if valid_alpha {
+            let transitions = kupiec_lr(n - 1, counts[1] + counts[3], alpha);
+            (kupiec_lr(n, hits, alpha), transitions + ind)
+        } else {
+            (missing, missing)
+        };
+        (counts, lr, ind, cc)
+    } else {
+        ([0; 4], missing, missing, missing)
+    };
     McNeilEmbrechtsPotGpdBacktestReport {
-        exceedance_count: n,
+        exceedance_count: n - start,
         fitted_gpd_xi: xi,
         fitted_gpd_beta: beta,
         pot_gpd_var: var,
         pot_gpd_expected_shortfall: es,
         spectral_risk_measure: spec,
-        kupiec_lr_uc: kupiec.max_val(T::zero()),
-        christoffersen_lr_ind: ind.max_val(T::zero()),
-        christoffersen_lr_cc: (kupiec + ind).max_val(T::zero()),
-        transition_counts_n00_n01_n10_n11: c,
+        kupiec_lr_uc: kupiec,
+        christoffersen_lr_ind: ind,
+        christoffersen_lr_cc: cc,
+        transition_counts_n00_n01_n10_n11: counts,
     }
 }
-
-trait InvNormCdf: Real {
-    fn inv_norm_cdf(self) -> Self {
-        let target = self;
-        let mut q = Self::zero();
-        for _ in 0..8 {
-            q -= (q.norm_cdf() - target) / q.norm_pdf().max_val(Self::from_f64(1e-12));
-        }
-        q
-    }
-}
-
-impl<T: Real> InvNormCdf for T {}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ChristoffersenBouchaudVarBacktestAndCumulantSpec<T: Real = f64> {
+    /// Number of classified transitions, equal to the sum of the four counts.
+    /// The initial state precedes these forecasts.
     pub total_days_t: usize,
     pub count_n00: T,
     pub count_n01: T,
@@ -168,48 +200,55 @@ pub struct ChristoffersenBouchaudVarBacktestAndCumulantReport<T: Real = f64> {
     pub gram_charlier_expected_shortfall: T,
 }
 
+/// The quantile and tail-mean approximations keep skewness, excess
+/// kurtosis and squared skewness terms in the same expansion. Integrate
+/// the quantile adjustment over the tail for expected shortfall.
 #[inline]
 pub fn evaluate_christoffersen_bouchaud_var_backtest_and_cumulant_es<T: Real>(
     s: &ChristoffersenBouchaudVarBacktestAndCumulantSpec<T>,
 ) -> ChristoffersenBouchaudVarBacktestAndCumulantReport<T> {
-    let n = s.count_n01 + s.count_n11;
-    let t = T::from_f64(s.total_days_t.max(1) as f64);
-    let hit = n / t;
-    let pi01 = s.count_n01 / (s.count_n00 + s.count_n01).max_val(T::from_f64(1e-12));
-    let pi11 = s.count_n11 / (s.count_n10 + s.count_n11).max_val(T::from_f64(1e-12));
-    let p = s
-        .var_tail_probability_p
-        .max_val(T::from_f64(1e-12))
-        .min_val(T::one() - T::from_f64(1e-12));
-    let loglik = |q: T| {
-        n * q.max_val(T::from_f64(1e-12)).ln()
-            + (s.count_n00 + s.count_n10) * (T::one() - q).max_val(T::from_f64(1e-12)).ln()
+    let p = if s.var_tail_probability_p.val() > 0. && s.var_tail_probability_p.val() < 1. {
+        s.var_tail_probability_p
+    } else {
+        T::from_f64(f64::NAN)
     };
-    let ll_hit = loglik(hit);
-    let lr_uc = T::from_f64(2.0)
-        * (ll_hit - (n * p.ln() + (t - n) * (T::one() - p).max_val(T::from_f64(1e-12)).ln()));
-    let lr_ind = T::from_f64(2.0)
-        * (s.count_n01 * pi01.max_val(T::from_f64(1e-12)).ln()
-            + s.count_n00 * (T::one() - pi01).max_val(T::from_f64(1e-12)).ln()
-            + s.count_n11 * pi11.max_val(T::from_f64(1e-12)).ln()
-            + s.count_n10 * (T::one() - pi11).max_val(T::from_f64(1e-12)).ln()
-            - ll_hit);
+    let hits = s.count_n01 + s.count_n11;
+    let misses = s.count_n00 + s.count_n10;
+    let rate = |k: T, total: T| {
+        if total.val() == 0. {
+            T::zero()
+        } else {
+            k / total
+        }
+    };
+    let hit = rate(hits, hits + misses);
+    let pi01 = rate(s.count_n01, s.count_n00 + s.count_n01);
+    let pi11 = rate(s.count_n11, s.count_n10 + s.count_n11);
+    let counts = [s.count_n00, s.count_n01, s.count_n10, s.count_n11];
+    let valid_counts = counts.iter().all(|c| c.all_lanes_finite() && c.val() >= 0.);
+    let missing = T::from_f64(f64::NAN);
+    let lr_uc =
+        if valid_counts && s.total_days_t > 0 && (hits + misses).val() == s.total_days_t as f64 {
+            crate::market_risk_backtest::coverage_lr(hits, misses, p, T::one() - p)
+        } else {
+            missing
+        };
+    let lr_ind = if valid_counts {
+        crate::market_risk_backtest::independence_lr(counts)
+    } else {
+        missing
+    };
     let cc = lr_uc + lr_ind;
-    let z = (-p.inv_norm_cdf()).max_val(T::from_f64(1e-6));
+    let z = -ql_math::inv_norm_cdf(p);
     let gaussian = s.portfolio_mean_loss + s.portfolio_std_loss * z;
-    let cf_base = T::from_f64(1.0 / 6.0) * (z * z - T::one()) * s.loss_skewness_gamma1
-        + T::from_f64(1.0 / 24.0)
-            * (z * z * z - T::from_f64(3.0) * z)
-            * s.loss_excess_kurtosis_gamma2;
-    let cf = gaussian
-        + s.portfolio_std_loss
-            * (cf_base
-                - T::from_f64(1.0 / 36.0)
-                    * (T::from_f64(2.0) * z * z * z - T::from_f64(5.0) * z)
-                    * s.loss_skewness_gamma1
-                    * s.loss_skewness_gamma1);
-    let es =
-        s.portfolio_mean_loss + s.portfolio_std_loss * (z.norm_pdf() / p) * (T::one() + cf_base);
+    use super::coherent_spectral_and_expectiles::{
+        cornish_fisher_es_factor, cornish_fisher_quantile,
+    };
+    let skew = -s.loss_skewness_gamma1;
+    let kurt = s.loss_excess_kurtosis_gamma2;
+    let cf = s.portfolio_mean_loss + s.portfolio_std_loss * cornish_fisher_quantile(z, skew, kurt);
+    let es = s.portfolio_mean_loss
+        + s.portfolio_std_loss * (z.norm_pdf() / p) * cornish_fisher_es_factor(z, skew, kurt);
     ChristoffersenBouchaudVarBacktestAndCumulantReport {
         empirical_hit_rate: hit,
         transition_prob_pi01: pi01,
@@ -240,81 +279,121 @@ pub struct EmbrechtsHillPickandsSubexponentialReport<T: Real = f64> {
     pub hill_asymptotic_std_error: T,
     pub weissman_extreme_var: T,
     pub weissman_extreme_es: T,
+    /// Asymptotic quantile of the sum divided by one marginal quantile, m^ξ.
     pub subexponential_sum_to_single_tail_multiplier: T,
+    /// Asymptotic VaR divided by the sum of m standalone VaRs, m^(ξ−1).
     pub superadditive_var_excess_ratio: T,
 }
 
-#[inline]
-fn eval_embrechts_hill_pickands_unchecked<T: Real>(
+fn hill_pickands<T: Real>(
     s: &EmbrechtsHillPickandsSubexponentialSpec<T>,
-) -> EmbrechtsHillPickandsSubexponentialReport<T> {
+) -> Result<EmbrechtsHillPickandsSubexponentialReport<T>, &'static str> {
+    let k = s.tail_order_k;
+    let i4 = k.checked_mul(4).ok_or("tail_order_k overflow")?;
+    if k == 0 || s.loss_samples.len() < i4 || s.portfolio_positions_count == 0 {
+        return Err("invalid Embrechts-Hill-Pickands tail specification");
+    }
+    let p = s.extreme_tail_prob;
+    let fraction = k as f64 / s.loss_samples.len() as f64;
+    if !p.all_lanes_finite() || s.loss_samples.iter().any(|v| !v.all_lanes_finite()) {
+        return Err("non-finite Embrechts-Hill-Pickands input");
+    }
+    if p.val() <= 0. || p.val() > fraction {
+        return Err("Weissman probability must lie in (0, k/n]");
+    }
     let mut x = s.loss_samples.clone();
     x.sort_by(|a, b| b.val().total_cmp(&a.val()));
-    let k = s.tail_order_k.max(1).min(x.len() - 1);
     let threshold = x[k];
-    let thresh_ln = threshold.abs().max_val(T::from_f64(1e-12)).ln();
-    let mut sum_log = T::zero();
-    for value in x.iter().take(k) {
-        sum_log += value.abs().max_val(T::from_f64(1e-12)).ln() - thresh_ln;
+    let mid = x[2 * k - 1];
+    let upper = x[k - 1] - mid;
+    let lower = mid - x[i4 - 1];
+    if threshold.val() <= 0. || upper.val() <= 0. || lower.val() <= 0. {
+        return Err("Hill threshold and Pickands spacings must be positive");
     }
-    let xi = sum_log / T::from_f64(k as f64);
-    let alpha = T::one() / xi.abs().max_val(T::from_f64(1e-12));
-    let i2 = 2 * k;
-    let i4 = 4 * k;
-    let pick_ratio = (x[k - 1] - x[i2 - 1]).abs().max_val(T::from_f64(1e-12))
-        / (x[i2 - 1] - x[i4 - 1]).abs().max_val(T::from_f64(1e-12));
-    let pick = pick_ratio.ln() / T::from_f64(2.0).ln();
-    let p = s.extreme_tail_prob.max_val(T::from_f64(1e-12));
-    let n = T::from_f64(x.len() as f64);
-    let var = threshold * (T::from_f64(k as f64) / (n * p)).pow(xi);
-    let es = var / (T::one() - xi.min_val(T::from_f64(0.95)).max_val(T::from_f64(-10.0)));
-    let m = T::from_f64(s.portfolio_positions_count.max(1) as f64);
-    let multiplier = m.pow(xi.max_val(T::zero()));
-    let excess = multiplier / m.sqrt();
-    EmbrechtsHillPickandsSubexponentialReport {
+    let mut sum_log = T::zero();
+    for &value in &x[..k] {
+        sum_log += if (value.val() / threshold.val()).is_finite() {
+            ((value - threshold) / threshold).ln_1p()
+        } else {
+            value.ln() - threshold.ln()
+        };
+    }
+    let xi = sum_log / k as f64;
+    if xi.val() <= 0. {
+        return Err("Hill tail index must be positive");
+    }
+    let ratio = upper.val() / lower.val();
+    let pick = if ratio.is_normal() {
+        (upper / lower).ln()
+    } else {
+        upper.ln() - lower.ln()
+    } / std::f64::consts::LN_2;
+    let growth = xi * (T::from_f64(fraction.ln()) - p.ln());
+    let var = if growth.val() > f64::MAX.ln() {
+        (threshold.ln() + growth).exp()
+    } else {
+        threshold * growth.exp()
+    };
+    let es = if xi.val() < 1. {
+        var / (T::one() - xi)
+    } else {
+        T::from_f64(f64::INFINITY)
+    };
+    let m = T::from_f64(s.portfolio_positions_count as f64);
+    let multiplier = m.pow(xi);
+    Ok(EmbrechtsHillPickandsSubexponentialReport {
         hill_xi_tail_index: xi,
-        hill_alpha_pareto_exponent: alpha,
+        hill_alpha_pareto_exponent: T::one() / xi,
         pickands_xi_tail_index: pick,
-        hill_asymptotic_std_error: xi.abs() / T::from_f64((k as f64).sqrt()),
+        hill_asymptotic_std_error: xi / (k as f64).sqrt(),
         weissman_extreme_var: var,
         weissman_extreme_es: es,
         subexponential_sum_to_single_tail_multiplier: multiplier,
-        superadditive_var_excess_ratio: excess,
-    }
+        superadditive_var_excess_ratio: multiplier / m,
+    })
 }
 
-/// Checked Embrechts-Hill-Pickands & subexponential tail evaluator with AD tape rollback on error.
+/// Checked Hill, Pickands and Weissman estimates. The threshold is the (k+1)th
+/// largest observation. The target tail probability must lie in (0, k/n].
+/// A finite Pareto mean requires the estimated tail index to be below one.
+/// The aggregation ratios assume iid regularly varying losses at high
+/// confidence (Degen, Lambrigger & Segers, equation 1).
 #[inline]
 pub fn try_evaluate_embrechts_hill_pickands_and_subexponential_tail<T: Real>(
     s: &EmbrechtsHillPickandsSubexponentialSpec<T>,
 ) -> Result<EmbrechtsHillPickandsSubexponentialReport<T>, &'static str> {
     ql_ad::TapeScope::rollback_on_err(|| {
-        let min_len = s
-            .tail_order_k
-            .checked_mul(4)
-            .ok_or("tail_order_k overflow")?;
-        if s.tail_order_k == 0 || s.loss_samples.len() < min_len {
-            return Err("invalid Embrechts-Hill-Pickands tail specification");
+        let r = hill_pickands(s)?;
+        if r.hill_xi_tail_index.val() >= 1. {
+            return Err("the fitted Pareto tail has infinite expected shortfall");
         }
-        if !s.extreme_tail_prob.all_lanes_finite()
-            || s.loss_samples.iter().any(|v| !v.all_lanes_finite())
+        if [
+            r.hill_xi_tail_index,
+            r.hill_alpha_pareto_exponent,
+            r.pickands_xi_tail_index,
+            r.hill_asymptotic_std_error,
+            r.weissman_extreme_var,
+            r.weissman_extreme_es,
+            r.subexponential_sum_to_single_tail_multiplier,
+            r.superadditive_var_excess_ratio,
+        ]
+        .iter()
+        .any(|v| !v.all_lanes_finite())
         {
-            return Err("non-finite Embrechts-Hill-Pickands input");
+            return Err("non-finite Embrechts-Hill-Pickands estimate");
         }
-        Ok(eval_embrechts_hill_pickands_unchecked(s))
+        Ok(r)
     })
 }
 
+/// Compatibility evaluator. Invalid inputs give the zero report. If the Pareto
+/// mean diverges the ES field is positive infinity and the other estimates remain available.
 #[inline]
 pub fn evaluate_embrechts_hill_pickands_and_subexponential_tail<T: Real>(
     s: &EmbrechtsHillPickandsSubexponentialSpec<T>,
 ) -> EmbrechtsHillPickandsSubexponentialReport<T> {
-    if s.tail_order_k == 0
-        || s.tail_order_k
-            .checked_mul(4)
-            .is_none_or(|min_len| s.loss_samples.len() < min_len)
-    {
-        return EmbrechtsHillPickandsSubexponentialReport {
+    ql_ad::TapeScope::rollback_on_err(|| hill_pickands(s)).unwrap_or_else(|_| {
+        EmbrechtsHillPickandsSubexponentialReport {
             hill_xi_tail_index: T::zero(),
             hill_alpha_pareto_exponent: T::zero(),
             pickands_xi_tail_index: T::zero(),
@@ -323,18 +402,22 @@ pub fn evaluate_embrechts_hill_pickands_and_subexponential_tail<T: Real>(
             weissman_extreme_es: T::zero(),
             subexponential_sum_to_single_tail_multiplier: T::zero(),
             superadditive_var_excess_ratio: T::zero(),
-        };
-    }
-    eval_embrechts_hill_pickands_unchecked(s)
+        }
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BouchaudPottersCumulantSmileSpec<T: Real = f64> {
+    /// Return standard deviation over one step of the horizon.
     pub single_period_vol: T,
     pub single_period_skewness: T,
+    /// Full excess kurtosis of one return, including contemporaneous variation.
     pub single_period_excess_kurtosis: T,
+    /// Covariance amplitude C₂(0) for exponentially decaying squared-return dependence.
     pub vol_of_vol_kurtosis_component: T,
+    /// Exponential decay time in steps. Zero means no serial dependence.
     pub vol_decorrelation_steps: T,
+    /// Number of steps in the return horizon, at least one.
     pub horizon_steps_n: T,
     pub log_moneyness: T,
     pub confidence_z: T,
@@ -345,7 +428,9 @@ pub struct BouchaudPottersCumulantSmileReport<T: Real = f64> {
     pub horizon_skewness_k3: T,
     pub iid_clt_kurtosis_k4: T,
     pub bouchaud_potters_persistent_kurtosis_k4: T,
+    /// Ratio to iid excess kurtosis, with IEEE division at zero.
     pub kurtosis_persistence_amplification: T,
+    /// At-the-money implied volatility minus the single-period volatility.
     pub atm_implied_vol_kurtosis_shift: T,
     pub cumulant_smile_implied_vol: T,
     pub naive_sqrt_t_gaussian_var: T,
@@ -353,43 +438,60 @@ pub struct BouchaudPottersCumulantSmileReport<T: Real = f64> {
     pub sqrt_time_var_underestimation_ratio: T,
 }
 
-#[inline]
+// Sum (n−j) exp(−j/τ) for j=1..n−1, divided by n². At slow decay
+// use the second exponential moment to cancel the common constant term.
+fn lagged_volatility_pairs<T: Real>(n: T, tau: T) -> T {
+    use ql_math::ou_moments::{decay_moment2, decay_ratio};
+    if tau.val() < 0. || !tau.all_lanes_finite() {
+        return T::from_f64(f64::NAN);
+    }
+    if tau.val() == 0. || (-1. / tau.val()).exp() == 0. {
+        return T::zero();
+    }
+    let x = T::one() / tau;
+    let r = (-x).exp();
+    if x.val() <= 0.5 {
+        let scale = decay_ratio(x);
+        r * (decay_moment2(n * x) - decay_moment2(x) / n) / (scale * scale)
+    } else {
+        let denom = -(-x).exp_m1() * n;
+        r * (T::one() + (-n * x).exp_m1() / denom) / denom
+    }
+}
+
+/// Bouchaud (1998), equations (7) and (17), with exponential serial
+/// dependence and a first-order skew term. Count only distinct time
+/// pairs. The geometric sum extends continuously to fractional horizons.
 pub fn evaluate_bouchaud_potters_power_law_cumulant_and_smile_scaling<T: Real>(
     s: &BouchaudPottersCumulantSmileSpec<T>,
 ) -> BouchaudPottersCumulantSmileReport<T> {
-    let n = s.horizon_steps_n.max_val(T::from_f64(1e-8));
-    let nc = s.vol_decorrelation_steps.max_val(T::from_f64(1e-8));
-    let k3 = s.single_period_skewness / n.sqrt();
+    use super::coherent_spectral_and_expectiles::cornish_fisher_quantile;
+    let n = if s.horizon_steps_n.val() >= 1. && s.horizon_steps_n.all_lanes_finite() {
+        s.horizon_steps_n
+    } else {
+        T::from_f64(f64::NAN)
+    };
+    let sigma = s.single_period_vol;
+    let root = n.sqrt();
+    let k3 = s.single_period_skewness / root;
     let iid = s.single_period_excess_kurtosis / n;
-    let persistent = iid
-        + T::from_f64(6.0) * s.vol_of_vol_kurtosis_component / (n * n)
-            * (n * nc - nc * nc * (T::one() - (-n / nc).exp()));
-    let amp = persistent / iid.abs().max_val(T::from_f64(1e-12));
-    let v = n * s.single_period_vol * s.single_period_vol;
-    let sqrt_v = v.sqrt();
-    let smile = s.single_period_vol
-        * (T::one()
-            + k3 / T::from_f64(6.0) * s.log_moneyness / sqrt_v
-            + persistent / T::from_f64(24.0) * (s.log_moneyness * s.log_moneyness / v - T::one()));
-    let naive = s.confidence_z * sqrt_v;
+    let pairs = lagged_volatility_pairs(n, s.vol_decorrelation_steps);
+    let persistent = iid + s.vol_of_vol_kurtosis_component * pairs * 6.;
+    let horizon_vol = sigma * root;
+    let m = s.log_moneyness / horizon_vol;
+    let smile = sigma * (T::one() + k3 * m / 6. + persistent * ((m * m - 1.) / 24.));
     let z = s.confidence_z;
-    let loss_k3 = -k3;
-    let cf = z
-        + loss_k3 / T::from_f64(6.0) * (z * z - T::one())
-        + persistent / T::from_f64(24.0) * (z * z * z - T::from_f64(3.0) * z)
-        - loss_k3 * loss_k3 / T::from_f64(36.0)
-            * (T::from_f64(2.0) * z * z * z - T::from_f64(5.0) * z);
-    let non_gaussian = sqrt_v * cf;
+    let cf = cornish_fisher_quantile(z, k3, persistent);
     BouchaudPottersCumulantSmileReport {
         horizon_skewness_k3: k3,
         iid_clt_kurtosis_k4: iid,
         bouchaud_potters_persistent_kurtosis_k4: persistent,
-        kurtosis_persistence_amplification: amp,
-        atm_implied_vol_kurtosis_shift: s.single_period_vol * persistent / T::from_f64(24.0),
+        kurtosis_persistence_amplification: persistent / iid,
+        atm_implied_vol_kurtosis_shift: -sigma * (persistent / 24.),
         cumulant_smile_implied_vol: smile,
-        naive_sqrt_t_gaussian_var: naive,
-        bouchaud_potters_non_gaussian_var: non_gaussian,
-        sqrt_time_var_underestimation_ratio: non_gaussian / naive.abs().max_val(T::from_f64(1e-12)),
+        naive_sqrt_t_gaussian_var: z * horizon_vol,
+        bouchaud_potters_non_gaussian_var: cf * horizon_vol,
+        sqrt_time_var_underestimation_ratio: cf / z,
     }
 }
 
@@ -411,7 +513,8 @@ pub struct McNeilFreyConditionalEvtGarchRiskSpec<T: Real> {
     pub standardized_pot_threshold_u: T,
     /// Tail exceedance fraction $p_u = N_u / n \in (1 - q, 1)$ above $u_z$ (e.g., $0.060$).
     pub threshold_exceedance_rate_pu: T,
-    /// GPD tail shape index $\xi \in (0, 1)$ on standardized residuals (e.g., $0.22$).
+    /// Shape of the residual tail. Zero gives an exponential tail, negative
+    /// shapes give finite upper endpoints and shapes at least one give infinite ES.
     pub gpd_shape_index_xi: T,
     /// GPD scale parameter $\beta_{\text{GPD}} > 0$ on standardized residuals (e.g., $0.52$).
     pub gpd_scale_beta: T,
@@ -445,10 +548,11 @@ pub fn evaluate_mcneil_frey_garch_filtered_evt_pot_tail_risk<T: Real>(
     let xi = spec.gpd_shape_index_xi;
     let beta = spec.gpd_scale_beta;
 
-    // 99% tail probability 1 - q = 0.01
-    let tail_ratio = p_u / T::from_f64(0.01);
-    let z_q = u_z + (beta / xi) * (tail_ratio.pow(xi) - T::one());
-    let s_q = (z_q + beta - xi * u_z) / (T::one() - xi);
+    let (z_q, s_q) = if (0.01..=1.).contains(&p_u.val()) {
+        gpd_tail(u_z, beta, xi, (p_u / 0.01).ln())
+    } else {
+        (T::from_f64(f64::NAN), T::from_f64(f64::NAN))
+    };
 
     let var99 = spec.conditional_loss_mean_mu + sig_next * z_q;
     let es99 = spec.conditional_loss_mean_mu + sig_next * s_q;
@@ -476,9 +580,9 @@ pub struct AdrianBrunnermeierSystemicCoVarSpec<T: Real> {
     pub system_volatility_sigma_s: T,
     /// Baseline linear correlation between institution $i$ and system $\rho_0 \in (-1,1)$.
     pub normal_correlation_rho: T,
-    /// State-dependent tail quantile amplification slope $\Delta\beta_q > 0$.
+    /// Optional scenario increment $\Delta\beta_q$ per unit of mismatch. Zero selects the Gaussian model.
     pub distress_quantile_slope_delta_beta: T,
-    /// Institution leverage and wholesale maturity mismatch factor $M_i > 0$.
+    /// Nonnegative mismatch factor $M_i$, applied only to the scenario increment.
     pub leverage_maturity_mismatch_m: T,
     /// Tail quantile score $z_q > 0$ (e.g. $2.3263$ for $99\%$ quantile).
     pub tail_quantile_z_q: T,
@@ -502,30 +606,32 @@ pub struct AdrianBrunnermeierSystemicCoVarAnalytics<T: Real> {
 /// Evaluates the Adrian & Brunnermeier (2016, *AER* 106(7)) Conditional
 /// Value-at-Risk ($\text{CoVaR}_q^{\text{sys}|i}$) and marginal systemic risk
 /// contribution ($\Delta\text{CoVaR}_q^i$).
+///
+/// On a loss scale, the Gaussian model gives ΔCoVaR = z ρ σ_sys
+/// ([Adrian & Brunnermeier, Appendix B, eqs. 20–25](https://www.newyorkfed.org/medialibrary/media/research/staff_reports/sr348.pdf)).
+/// The optional scenario adds M Δβ to the conditional slope. It leaves
+/// standalone VaR and the median-state conditional distribution unchanged.
 #[inline]
 pub fn evaluate_adrian_brunnermeier_systemic_delta_covar<T: Real>(
     spec: &AdrianBrunnermeierSystemicCoVarSpec<T>,
 ) -> AdrianBrunnermeierSystemicCoVarAnalytics<T> {
     let one = T::one();
-    let sig_i = spec
-        .institution_volatility_sigma_i
-        .max_val(T::from_f64(1e-4));
-    let sig_s = spec.system_volatility_sigma_s.max_val(T::from_f64(1e-4));
-    let rho = spec
-        .normal_correlation_rho
-        .min_val(T::from_f64(0.99))
-        .max_val(T::from_f64(-0.99));
+    let sig_i = positive_or(spec.institution_volatility_sigma_i, 1e-4);
+    let sig_s = spec.system_volatility_sigma_s.max_val(T::zero());
+    let rho = spec.normal_correlation_rho.max_val(-one).min_val(one);
     let m_i = spec.leverage_maturity_mismatch_m.max_val(T::zero());
-    let zq = spec.tail_quantile_z_q.max_val(T::from_f64(0.1));
+    let zq = spec.tail_quantile_z_q;
 
-    let var_i_excess = sig_i * (one + T::from_f64(0.15) * m_i) * zq;
-    let var_i_q = spec.institution_mean_loss_mu_i + var_i_excess;
-
-    let beta_q = (sig_s / sig_i) * rho + spec.distress_quantile_slope_delta_beta * m_i;
-    let covar_median = spec.system_mean_loss_mu_s
-        + sig_s * (one - rho * rho).max_val(T::from_f64(1e-6)).sqrt() * zq
-        + T::from_f64(0.05) * spec.institution_mean_loss_mu_i;
-    let delta_covar = beta_q * var_i_excess;
+    let var_i_q = sig_i.mul_add(zq, spec.institution_mean_loss_mu_i);
+    let slope = spec.distress_quantile_slope_delta_beta;
+    let beta_q = ql_math::scaled_math::mul_ratio(rho, sig_s, sig_i) + slope * m_i;
+    let covar_median = spec.system_mean_loss_mu_s + sig_s * ((one - rho) * (one + rho)).sqrt() * zq;
+    // Cancel σ_i in the Gaussian term before differentiation.
+    let unit = ql_ad::ScaledJetCoeff::from_f64(1.);
+    let delta_covar = T::sum_products(&[
+        (unit, [rho, sig_s, zq, one]),
+        (unit, [slope, m_i, sig_i, zq]),
+    ]);
     let covar_distress = covar_median + delta_covar;
 
     AdrianBrunnermeierSystemicCoVarAnalytics {
@@ -572,34 +678,42 @@ pub struct BrownleesEngleSystemicSriskCapitalShortfallAnalytics<T: Real> {
     pub conditional_capital_shortfall_srisk: T,
 }
 
-/// Evaluates the Brownlees & Engle (2017, *RFS* 30(1)) Long-Run Marginal
-/// Expected Shortfall ($\text{LRMES}_{i,t}$) and Conditional Capital Shortfall
-/// ($\text{SRISK}_{i,t} = k D_{i,t} - (1 - k) W_{i,t}(1 - \text{LRMES}_{i,t})$).
+/// Brownlees–Engle SRISK with an optional funding-run stress on debt.
+/// The signed shortfall is k D (1+ψ) − (1−k) W (1−LRMES).
+/// The conditional beta is multiplied by 1+θ on the crisis log return.
 #[inline]
 pub fn evaluate_brownlees_engle_srisk_capital_shortfall<T: Real>(
     spec: &BrownleesEngleSystemicSriskCapitalShortfallSpec<T>,
 ) -> BrownleesEngleSystemicSriskCapitalShortfallAnalytics<T> {
     let one = T::one();
-    let d_debt = spec.book_value_of_debt_d.max_val(T::from_f64(1.0));
-    let w_eq = spec.market_value_of_equity_w.max_val(T::from_f64(0.1));
+    let d_debt = spec.book_value_of_debt_d.max_val(T::zero());
+    let w_eq = positive_or(spec.market_value_of_equity_w, 0.1);
     let k_prud = spec
         .prudential_capital_ratio_k
-        .min_val(T::from_f64(0.50))
-        .max_val(T::from_f64(0.01));
-    let beta_dcc = spec.dynamic_conditional_beta_rho.max_val(T::from_f64(0.05));
+        .max_val(T::zero())
+        .min_val(one);
+    let beta_dcc = spec.dynamic_conditional_beta_rho.max_val(T::zero());
     let c_crisis = spec
         .systemic_crisis_market_decline_c
-        .min_val(T::from_f64(0.95))
-        .max_val(T::from_f64(0.05));
+        .max_val(T::zero())
+        .min_val(one);
     let theta = spec
         .idiosyncratic_tail_amplification_theta
         .max_val(T::zero());
     let psi_run = spec.funding_run_haircut_psi.max_val(T::zero());
 
-    let log_drop = -(one - c_crisis).ln();
-    let lrmes = one - (-beta_dcc * (one + theta) * log_drop).exp();
-    let lev = (d_debt + w_eq) / w_eq;
-    let w_stressed = w_eq * (one - lrmes);
+    let beta = beta_dcc * (one + theta);
+    let (lrmes, w_stressed) = if c_crisis.val() == 1. {
+        if beta.val() == 0. {
+            (T::zero(), w_eq)
+        } else {
+            (one, T::zero())
+        }
+    } else {
+        let log_ret = beta * (-c_crisis).ln_1p();
+        (-log_ret.exp_m1(), w_eq * log_ret.exp())
+    };
+    let lev = one + d_debt / w_eq;
     let srisk = k_prud * d_debt * (one + psi_run) - (one - k_prud) * w_stressed;
 
     BrownleesEngleSystemicSriskCapitalShortfallAnalytics {
@@ -639,44 +753,36 @@ pub struct AcharyaPedersenPhilipponRichardsonSesAnalytics<T: Real> {
     pub crisis_equity_loss_fraction: T,
     /// Systemic Expected Shortfall per unit of initial equity $\text{SES}^i / w_0^i$.
     pub normalized_ses_per_equity: T,
-    /// Dollar Systemic Expected Shortfall $\text{SES}^i = \mathbb{E}[z_{\text{req}} A_1^i - w_1^i \mid \text{crisis}]$.
+    /// Signed shortfall $\text{SES}^i = \mathbb{E}[z_{\text{req}} A_0^i - w_1^i \mid \text{crisis}]$.
     pub dollar_systemic_expected_shortfall_ses: T,
-    /// OptimalAPPR ex-ante Pigouvian systemic risk tax / insurance premium $T_{\text{Pigou}}^i$.
+    /// Signed ex-ante Pigouvian systemic risk charge $\pi_{\text{crisis}} \tau_{\text{ext}} \text{SES}^i$.
     pub pigouvian_systemic_risk_tax: T,
 }
 
-/// Evaluates the Acharya, Pedersen, Philippon & Richardson (2017, *RFS* 30(1))
-/// Systemic Expected Shortfall (SES) structural formula:
-/// $$\frac{\text{SES}^i}{w_0^i} = z_{\text{req}} L_0^i - 1 + k_{\text{EVT}} (1 - z_{\text{req}}) \text{MES}_{5\%}^i,$$
-/// and the corresponding ex-ante Pigouvian systemic risk charge $\pi_{\text{crisis}} \tau_{\text{ext}} \text{SES}^i$.
+/// Acharya, Pedersen, Philippon & Richardson (2017, Proposition 2) target
+/// capital on initial assets. Here $\text{SES}/w_0 = z L_0 - 1 + k\,\text{MES}_{5\%}$
+/// assumes $\Delta=0$ because the inputs omit distress and funding adjustments.
 #[inline]
 pub fn evaluate_acharya_pedersen_philippon_richardson_ses<T: Real>(
     spec: &AcharyaPedersenPhilipponRichardsonSesSpec<T>,
 ) -> AcharyaPedersenPhilipponRichardsonSesAnalytics<T> {
     let one = T::one();
-    let w0 = spec.initial_equity_capital_w0.max_val(T::from_f64(1.0));
-    let l0 = spec
-        .quasi_market_leverage_ratio_l0
-        .max_val(T::from_f64(1.5));
+    let w0 = spec.initial_equity_capital_w0.max_val(T::zero());
+    let l0 = spec.quasi_market_leverage_ratio_l0.max_val(one);
     let z_req = spec
         .required_capital_ratio_z
-        .min_val(T::from_f64(0.30))
-        .max_val(T::from_f64(0.02));
-    let mes5 = spec.normal_tail_mes_5pct.max_val(T::from_f64(1e-4));
-    let k_evt = spec
-        .systemic_crisis_tail_multiplier_k
-        .max_val(T::from_f64(1.1));
+        .max_val(T::zero())
+        .min_val(one);
+    let mes5 = spec.normal_tail_mes_5pct.max_val(T::zero());
+    let k_evt = spec.systemic_crisis_tail_multiplier_k.max_val(one);
     let pi_cr = spec
         .systemic_crisis_probability_pi
-        .min_val(T::from_f64(0.50))
-        .max_val(T::from_f64(1e-4));
-    let tau_ext = spec
-        .systemic_externality_weight_tau
-        .max_val(T::from_f64(1e-4));
+        .max_val(T::zero())
+        .min_val(one);
+    let tau_ext = spec.systemic_externality_weight_tau.max_val(T::zero());
 
     let crisis_loss_frac = k_evt * mes5;
-    // APPR (2017, Proposition 2 / Eq. 11)
-    let ses_per_w0 = z_req * l0 - one + (one - z_req) * crisis_loss_frac;
+    let ses_per_w0 = z_req * l0 - one + crisis_loss_frac;
     let dollar_ses = w0 * ses_per_w0;
     let pigou_tax = pi_cr * tau_ext * dollar_ses;
 
@@ -688,8 +794,8 @@ pub fn evaluate_acharya_pedersen_philippon_richardson_ses<T: Real>(
     }
 }
 
-/// Input specification for the Kelly & Jiang (2014, *Journal of Finance* 69(5),
-/// 2141–2178, "Tail Risk and Asset Prices") Cross-Sectional Power-Law Dynamic
+/// Input specification for the Kelly & Jiang (2014, *Review of Financial Studies* 27(10),
+/// 2841–2871, "Tail Risk and Asset Prices") Cross-Sectional Power-Law Dynamic
 /// Tail Exponent $\lambda_t^{\text{KJ}}$ and Tail Risk Beta Pricing Model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KellyJiangTailRiskFactorSpec<T: Real> {
@@ -712,53 +818,43 @@ pub struct KellyJiangTailRiskFactorSpec<T: Real> {
 pub struct KellyJiangTailRiskFactorAnalytics<T: Real> {
     /// Implied Pareto power-law tail index $\alpha_t^{\text{Pareto}} = 1 / \lambda_t^{\text{KJ}}$.
     pub implied_pareto_tail_index: T,
-    /// Finite-sample bias-adjusted dynamic tail risk index $\tilde{\lambda}_t^{\text{KJ}}$.
+    /// Local pricing index with the scenario’s count and threshold adjustments.
     pub adjusted_dynamic_tail_risk_index: T,
-    /// Conditional 1% cross-sectional Expected Tail Loss $\text{ETL}_{0.01}$.
+    /// Expected loss in the most severe 1% of threshold exceedances.
     pub conditional_expected_tail_loss: T,
     /// Required cross-sectional tail risk premium on asset $i$, $\text{RP}_{i,\text{KJ}}$.
     pub required_tail_risk_premium: T,
 }
 
-/// Evaluates the Kelly & Jiang (2014, *JF* 69(5)) dynamic power-law tail factor
-/// $\lambda_t^{\text{KJ}}$ estimated from pooled cross-sectional firm crash
-/// exceedances $R_{k,t} < u_t < 0$:
-/// $$\mathbb{P}(R_{i,t+1} < r \mid R_{i,t+1} < u_t) = \left(\frac{r}{u_t}\right)^{-a_i / \lambda_t^{\text{KJ}}}, \qquad \tilde{\lambda}_t^{\text{KJ}} = \lambda_t^{\text{KJ}}\left(1 + \frac{1}{2 K_t}\right)(1 + 0.5|u_t|),$$
-/// and maps asset tail beta $\beta_{i,\text{tail}}$ into the required cross-sectional
-/// tail risk premium $\text{RP}_{i,\text{KJ}} = \beta_{i,\text{tail}} \gamma_{\text{KJ}} \tilde{\lambda}_t^{\text{KJ}} / (1 - 0.25\rho_\lambda)$.
-#[inline]
+/// Kelly–Jiang (2014), eq. (1), with asset exponent scale aᵢ=1.
+/// Conditional on exceeding u the survival probability is (x/u)^(−1/λ)
+/// for Hill estimate λ. The 1% conditional tail starts at u·100^λ and
+/// its expected loss diverges for λ≥1.
+///
+/// The pricing fields retain the local scenario index
+/// A=λ(1+1/(2K))(1+u/2) and premium βγA/(1−ρ/4). Use decimal returns.
+/// These are illustrative adjustments. The conditional Pareto model
+/// alone implies neither this rescaling nor this market price of risk.
 pub fn evaluate_kelly_jiang_cross_sectional_tail_risk_factor<T: Real>(
     spec: &KellyJiangTailRiskFactorSpec<T>,
 ) -> KellyJiangTailRiskFactorAnalytics<T> {
-    let one = T::one();
-    let half = T::from_f64(0.5);
-
-    let lam_kj = spec
-        .mean_log_exceedance_ratio_hill
-        .max_val(T::from_f64(0.05));
-    let u_mag = spec.tail_threshold_magnitude_u.max_val(T::from_f64(0.005));
-    let k_cnt = spec.exceedance_count_k.max_val(T::from_f64(5.0));
-    let beta_t = spec.asset_tail_beta_loading_beta_tail;
-    let gamma_kj = spec
-        .tail_factor_market_price_of_risk_gamma_kj
-        .max_val(T::from_f64(0.01));
-    let rho_l = spec
-        .tail_persistence_rho_lambda
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.99));
-
-    let alpha_pareto = one / lam_kj;
-    let lam_adj = lam_kj * (one + one / (T::from_f64(2.0) * k_cnt)) * (one + half * u_mag);
-    let persistence_mult = one / (one - T::from_f64(0.25) * rho_l);
-
-    let etl = u_mag * lam_adj.exp() * persistence_mult;
-    let rp_kj = beta_t * gamma_kj * lam_adj * persistence_mult;
-
+    let lambda = spec.mean_log_exceedance_ratio_hill;
+    let u = spec.tail_threshold_magnitude_u;
+    let k = spec.exceedance_count_k;
+    let index = lambda * (T::one() + T::from_f64(0.5) / k) * (T::one() + u * 0.5);
+    let loss = if lambda.val() >= 1. {
+        T::from_f64(f64::INFINITY)
+    } else {
+        u * (lambda * 100_f64.ln()).exp() / (T::one() - lambda)
+    };
     KellyJiangTailRiskFactorAnalytics {
-        implied_pareto_tail_index: alpha_pareto,
-        adjusted_dynamic_tail_risk_index: lam_adj,
-        conditional_expected_tail_loss: etl,
-        required_tail_risk_premium: rp_kj,
+        implied_pareto_tail_index: T::one() / lambda,
+        adjusted_dynamic_tail_risk_index: index,
+        conditional_expected_tail_loss: loss,
+        required_tail_risk_premium: spec.asset_tail_beta_loading_beta_tail
+            * spec.tail_factor_market_price_of_risk_gamma_kj
+            * index
+            / (T::one() - spec.tail_persistence_rho_lambda * 0.25),
     }
 }
 
@@ -795,41 +891,34 @@ pub struct GiglioKellyPruittSystemicDownsideAnalytics<T: Real> {
     pub downside_asymmetry_entropy_wedge: T,
 }
 
-/// Evaluates the Giglio, Kelly & Pruitt (2016, *JFE* 119(3)) Partial Quantile
-/// Regression (PQR) systemic risk aggregation and macroeconomic downside
-/// quantile forecast. Financial systemic risk $F_t^{\text{PQR}}$ strongly shifts
-/// the lower 5th percentile $Q_{0.05}(y_{t+1} \mid F_t^{\text{PQR}})$ of future
-/// macroeconomic output while leaving the upper 95th percentile nearly invariant:
-/// $$F_t^{\text{PQR}} = 0.42\,s_{1,t} + 0.35\,s_{2,t} + 0.23\,s_{3,t},$$
-/// $$Q_{0.05}(y_{t+1} \mid F_t^{\text{PQR}}) = \mu_y - \beta_{\text{PQR}} F_t^{\text{PQR}} - 1.64485\,\sigma_y\left(1 + 0.45\,F_t^{\text{PQR}}\right).$$
-#[inline]
+/// Illustrative forecasts inspired by Giglio, Kelly & Pruitt (2016).
+/// The inputs supply one observation, so the index weights (42, 35, 23)%
+/// and responses are scenario assumptions. For index F, reduce the lower
+/// quantile by βF and scale its volatility by 1+0.45F. Reduce the upper
+/// quantile by 0.1βF. Pool crossing forecasts at their least-squares
+/// midpoint. The wedge reports asymmetry around unconditional growth.
 pub fn evaluate_giglio_kelly_pruitt_partial_quantile_macro_downside<T: Real>(
     spec: &GiglioKellyPruittSystemicDownsideSpec<T>,
 ) -> GiglioKellyPruittSystemicDownsideAnalytics<T> {
-    let one = T::one();
-    let z95 = T::from_f64(1.644_853_626_951_472_2);
-
-    let s1 = spec.covar_mes_tail_indicator_s1;
-    let s2 = spec.srisk_capital_shortfall_indicator_s2;
-    let s3 = spec.credit_funding_illiquidity_indicator_s3;
-    let mu_y = spec.unconditional_macro_growth_mean_mu;
-    let sig_y = spec
-        .baseline_macro_volatility_sigma_y
-        .max_val(T::from_f64(1e-4));
-    let beta = spec
-        .pqr_downside_quantile_slope_beta
-        .max_val(T::from_f64(1e-4));
-
-    let f_pqr = T::from_f64(0.42) * s1 + T::from_f64(0.35) * s2 + T::from_f64(0.23) * s3;
-    let q05 = mu_y - beta * f_pqr - z95 * sig_y * (one + T::from_f64(0.45) * f_pqr);
-    let q95 = mu_y - T::from_f64(0.10) * beta * f_pqr + z95 * sig_y;
-    let asym_wedge = (mu_y - q05) - (q95 - mu_y);
-
+    let factor = spec.covar_mes_tail_indicator_s1 * 0.42
+        + spec.srisk_capital_shortfall_indicator_s2 * 0.35
+        + spec.credit_funding_illiquidity_indicator_s3 * 0.23;
+    let mu = spec.unconditional_macro_growth_mean_mu;
+    let width = spec.baseline_macro_volatility_sigma_y * -ql_math::inv_norm_cdf(0.05);
+    let response = spec.pqr_downside_quantile_slope_beta * factor;
+    let lo = -response - width * (T::one() + factor * 0.45);
+    let hi = width - response * 0.10;
+    let (a, b) = if lo.val() > hi.val() {
+        let mid = lo * 0.5 + hi * 0.5;
+        (mid, mid)
+    } else {
+        (lo, hi)
+    };
     GiglioKellyPruittSystemicDownsideAnalytics {
-        pqr_composite_systemic_risk_index: f_pqr,
-        conditional_5pct_macro_growth_quantile: q05,
-        conditional_95pct_macro_growth_quantile: q95,
-        downside_asymmetry_entropy_wedge: asym_wedge,
+        pqr_composite_systemic_risk_index: factor,
+        conditional_5pct_macro_growth_quantile: mu + a,
+        conditional_95pct_macro_growth_quantile: mu + b,
+        downside_asymmetry_entropy_wedge: -(a + b),
     }
 }
 
@@ -861,51 +950,38 @@ pub struct EngleManganelliAsymmetricCaviarAnalytics<T: Real> {
     pub stationary_unconditional_caviar_var: T,
     /// Asymmetric downside-to-upside news response ratio $\beta_3 / \beta_2$.
     pub downside_asymmetry_leverage_ratio: T,
-    /// Implied tail Expected Shortfall $ES_t(\alpha)$ under Manganelli–Engle extreme-value tail scaling.
+    /// Gaussian 99% expected shortfall matching the reported conditional VaR.
     pub implied_caviar_expected_shortfall: T,
 }
 
-/// Evaluates the Engle & Manganelli (2004, *JBES* 22(4)) Asymmetric Slope
-/// CAViaR quantile specification using a smooth $C^\infty$ hyperbolic
-/// decomposition of positive and negative return shocks:
-/// $$q_t(\alpha) = \beta_0 + \beta_1 q_{t-1}(\alpha) + \beta_2 r_{t-1}^+ + \beta_3 r_{t-1}^-, \qquad r^\pm = \frac{\sqrt{r^2 + \epsilon^2} \pm r}{2}.$$
-#[inline]
+/// Engle–Manganelli asymmetric slope with the local smoothing
+/// r±=(√(r²+ε²) ± r)/2 at ε=0.001 in decimal return units. The
+/// stationary scenario assumes E[r⁺]=E[r⁻]=0.004 and persistence below
+/// one. For the separate ES illustration assume a zero-mean normal
+/// with 99% VaR equal to the forecast. A quantile alone does not
+/// determine ES. The slope ratio uses IEEE division at zero.
 pub fn evaluate_engle_manganelli_asymmetric_slope_caviar_quantile<T: Real>(
     spec: &EngleManganelliAsymmetricCaviarSpec<T>,
 ) -> EngleManganelliAsymmetricCaviarAnalytics<T> {
-    let one = T::one();
-    let half = T::from_f64(0.5);
-    let eps2 = T::from_f64(1e-6);
-
-    let q_prev = spec.lagged_var_quantile_q_prev.max_val(T::from_f64(1e-4));
-    let r_prev = spec.lagged_portfolio_return_r_prev;
-    let b0 = spec.caviar_intercept_beta0.max_val(T::from_f64(1e-5));
-    let b1 = spec
-        .autoregressive_persistence_beta1
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.98));
-    let b2 = spec.positive_return_slope_beta2.max_val(T::from_f64(0.01));
-    let b3 = spec.negative_return_slope_beta3.max_val(T::from_f64(0.01));
-
-    let abs_r = (r_prev * r_prev + eps2).sqrt();
-    let r_pos = half * (abs_r + r_prev);
-    let r_neg = half * (abs_r - r_prev);
-
-    let q_t = b0 + b1 * q_prev + b2 * r_pos + b3 * r_neg;
-    let q_stat = (b0 + T::from_f64(0.004) * (b2 + b3)) / (one - b1);
-    let asym_ratio = b3 / b2;
-    let es_t = q_t * (T::from_f64(1.28) + T::from_f64(0.04) * asym_ratio);
-
+    let r = spec.lagged_portfolio_return_r_prev;
+    let b0 = spec.caviar_intercept_beta0;
+    let b1 = spec.autoregressive_persistence_beta1;
+    let b2 = spec.positive_return_slope_beta2;
+    let b3 = spec.negative_return_slope_beta3;
+    let unit = r.val().abs().max(1.);
+    let shock =
+        |x: T| crate::allocation::smooth_hinge(x / unit, T::from_f64(0.001 / unit)).0 * unit;
+    let forecast = b0 + b1 * spec.lagged_var_quantile_q_prev + b2 * shock(r) + b3 * shock(-r);
+    let z = -ql_math::inv_norm_cdf(0.01);
     EngleManganelliAsymmetricCaviarAnalytics {
-        asymmetric_slope_caviar_var: q_t,
-        stationary_unconditional_caviar_var: q_stat,
-        downside_asymmetry_leverage_ratio: asym_ratio,
-        implied_caviar_expected_shortfall: es_t,
+        asymmetric_slope_caviar_var: forecast,
+        stationary_unconditional_caviar_var: (b0 + (b2 + b3) * 0.004) / (T::one() - b1),
+        downside_asymmetry_leverage_ratio: b3 / b2,
+        implied_caviar_expected_shortfall: forecast * (ql_math::norm_pdf(z) / (0.01 * z)),
     }
 }
 
-/// Configuration for Natarajan, Pachamanova & Sim (2008) partitioned
-/// directional-deviation asymmetric robust Value-at-Risk.
+/// Aggregate portfolio moments for an asymmetric robust VaR comparison.
 ///
 /// Reference: Natarajan, K., Pachamanova, D., & Sim, M. (2008),
 /// "Incorporating Asymmetric Distributional Information in Robust Value-at-Risk
@@ -914,13 +990,13 @@ pub fn evaluate_engle_manganelli_asymmetric_slope_caviar_quantile<T: Real>(
 pub struct NatarajanPachamanovaSimAsymmetricVarConfig<T: Real> {
     /// Expected portfolio return $\mu_p$.
     pub expected_portfolio_return: T,
-    /// Downside (backward) semideviation $\sigma_b > 0$.
+    /// Portfolio downside root second partial moment about the mean.
     pub backward_downside_deviation: T,
-    /// Upside (forward) semideviation $\sigma_f > 0$.
+    /// Portfolio upside root second partial moment about the mean.
     pub forward_upside_deviation: T,
     /// Tail exceedance probability $\epsilon \in (0, 0.25)$ (e.g., 0.05 for 95% VaR).
     pub tail_probability_epsilon: T,
-    /// Cross-asset downside correlation concentration $\rho_{\text{down}} \in (0, 1)$.
+    /// Cross-asset downside correlation. Informational for aggregate inputs.
     pub downside_correlation_concentration: T,
 }
 
@@ -939,7 +1015,7 @@ impl Default for NatarajanPachamanovaSimAsymmetricVarConfig<f64> {
 /// Output report for [`evaluate_natarajan_pachamanova_sim_asymmetric_robust_var`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NatarajanPachamanovaSimAsymmetricVarReport<T: Real> {
-    /// Partitioned asymmetric second-order cone robust VaR bound.
+    /// Sharp scalar bound from the two portfolio semideviations.
     pub asymmetric_robust_var: T,
     /// Symmetric Cantelli/Chebyshev worst-case VaR bound (ignoring directional asymmetry).
     pub symmetric_cantelli_worst_case_var: T,
@@ -953,55 +1029,46 @@ pub struct NatarajanPachamanovaSimAsymmetricVarReport<T: Real> {
     pub tail_tolerance_asymmetric_vars: [T; 4],
 }
 
-/// Evaluates the Natarajan, Pachamanova & Sim (2008) asymmetric robust VaR
-/// bound using partitioned forward and backward directional deviations.
-#[inline]
+/// Scalar alternative to the Natarajan–Pachamanova–Sim portfolio program.
+/// The supplied root second partial moments b, f already describe the
+/// whole portfolio. There are no asset exposures to aggregate using ρ.
+///
+/// For a centered loss exceeding x ≥ 0 with probability p, p x² ≤ b²
+/// and p x ≤ f √(1−p) by centering and Cauchy–Schwarz. With moment
+/// upper bounds the smaller limit is sharp. Put mass p just above ε
+/// on x and the rest on −px/(1−p). At a tie use the downside limit.
+/// The asymmetry ratio uses IEEE division when f = 0.
 pub fn evaluate_natarajan_pachamanova_sim_asymmetric_robust_var<T: Real>(
     cfg: &NatarajanPachamanovaSimAsymmetricVarConfig<T>,
 ) -> NatarajanPachamanovaSimAsymmetricVarReport<T> {
     let mu = cfg.expected_portfolio_return;
-    let sig_b = cfg.backward_downside_deviation;
-    let sig_f = cfg.forward_upside_deviation;
+    let b = cfg.backward_downside_deviation;
+    let f = cfg.forward_upside_deviation;
     let eps = cfg.tail_probability_epsilon;
-    let rho_dn = cfg.downside_correlation_concentration;
-
-    let tot_sig = (sig_b * sig_b + sig_f * sig_f).sqrt();
-    let cantelli_k = ((T::one() - eps) / eps).sqrt();
-    let sym_cantelli_var = -mu + cantelli_k * tot_sig * (T::one() + T::from_f64(0.15) * rho_dn);
-
-    // Partitioned asymmetric SOCP norm replaces full variance with directional downside norm
-    let asym_eff_sig = (T::from_f64(0.55) * sig_b * sig_b + T::from_f64(0.20) * sig_f * sig_f)
-        .sqrt()
-        * (T::one() + T::from_f64(0.15) * rho_dn);
-    let asym_var = -mu + cantelli_k * asym_eff_sig;
-
-    // Parametric Gaussian quantile approximation
-    let z_gauss = T::from_f64(1.25) + T::from_f64(0.28) * (T::one() / eps).ln();
-    let gauss_var = -mu + z_gauss * tot_sig * T::from_f64(std::f64::consts::FRAC_1_SQRT_2);
-
-    let asym_ratio = sig_b / sig_f;
-    let cons_red = sym_cantelli_var - asym_var;
-
-    let eps_grid = [0.10_f64, 0.05, 0.025, 0.01];
-    let vars = core::array::from_fn(|idx| {
-        let e_val = eps_grid[idx];
-        let et = T::from_f64(e_val);
-        let kt = ((T::one() - et) / et).sqrt();
-        -mu + kt * asym_eff_sig
-    });
-
+    let limit = |p: T| {
+        let down = b / p.sqrt();
+        let up = f * (T::one() - p).sqrt() / p;
+        if down.val() <= up.val() { down } else { up }
+    };
+    let vol = if b.val() == 0. && f.val() == 0. {
+        T::zero()
+    } else {
+        ql_math::scaled_math::hypot(b, f)
+    };
+    let symmetric = vol * (T::one() - eps).sqrt() / eps.sqrt();
+    let directional = limit(eps);
     NatarajanPachamanovaSimAsymmetricVarReport {
-        asymmetric_robust_var: asym_var,
-        symmetric_cantelli_worst_case_var: sym_cantelli_var,
-        parametric_gaussian_var: gauss_var,
-        directional_asymmetry_ratio: asym_ratio,
-        cantelli_conservatism_reduction: cons_red,
-        tail_tolerance_asymmetric_vars: vars,
+        asymmetric_robust_var: directional - mu,
+        symmetric_cantelli_worst_case_var: symmetric - mu,
+        parametric_gaussian_var: -ql_math::inv_norm_cdf(eps) * vol - mu,
+        directional_asymmetry_ratio: b / f,
+        cantelli_conservatism_reduction: symmetric - directional,
+        tail_tolerance_asymmetric_vars: [0.1, 0.05, 0.025, 0.01]
+            .map(|p| limit(T::from_f64(p)) - mu),
     }
 }
 
-/// Configuration for the Goh–Sim (2010) distributionally robust optimization (DRO)
-/// with directional positive/negative deviation ambiguity sets and linear decision rules.
+/// First partial moment bounds for a single centered shock.
 ///
 /// Reference: Goh, J. & Sim, M. (2010), *"Distributionally Robust Optimization and Its
 /// Tractable Approximations"*, *Operations Research* 58(4), 902–917.
@@ -1013,57 +1080,75 @@ pub struct GohSimDistributionallyRobustRiskConfig<T> {
     pub positive_deviation_bound: T,
     /// Upper bound on negative semi-deviation $\sigma_- = \mathbb{E}[(-z)^+] > 0$.
     pub negative_deviation_bound: T,
-    /// Support upper bound $b > \sigma_+$ on standardized factor shock.
+    /// Upper support bound b on the centered loss shock, in loss units.
     pub support_upper_bound: T,
-    /// Entropic / ambiguity aversion parameter $\theta > 0$.
+    /// Nonnegative entropic aversion θ in inverse loss units.
     pub ambiguity_aversion_theta: T,
 }
 
-/// Output report for the Goh–Sim (2010) tractable distributionally robust risk engine.
+/// Robust premium and reserve for the single-shock scenario.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GohSimDistributionallyRobustRiskReport<T> {
     /// Asymmetry ratio between positive and negative semi-deviations.
     pub directional_deviation_asymmetry: T,
-    /// Worst-case distributionally robust expectation penalty over $\mu_L$.
+    /// Worst-case entropic premium over the mean loss.
     pub worst_case_ambiguity_penalty: T,
-    /// Tractable linear-decision-rule (LDR) robust risk bound.
+    /// Robust entropic risk of the scalar affine loss μ + z.
     pub tractable_ldr_robust_risk: T,
     /// Implied robust capital reserve buffer.
     pub robust_capital_buffer: T,
 }
 
-/// Evaluates the Goh–Sim (2010) directional-deviation distributionally robust risk model.
-#[inline]
+/// Scalar support and first-moment scenario inspired by Goh–Sim.
+/// For loss μ+z, `E[z] = 0` forces equal positive and negative first
+/// moments, bounded by m=min(σ₊, σ₋, b). On `[0, b]` use the chord of
+/// exp(θz), and below zero bound it by one. The supremum for θ>0
+/// is 1+(m/b)expm1(θb), approached by mass m/b at b, a vanishing
+/// probability of a large negative offset, and the rest at zero.
+///
+/// Without a lower support bound the premium tends to m as θ↓0,
+/// while risk-neutral evaluation at θ=0 gives the mean itself. The
+/// diagnostic ratio compares the supplied bounds using IEEE division.
 pub fn evaluate_goh_sim_tractable_distributionally_robust_risk<T: Real>(
     cfg: &GohSimDistributionallyRobustRiskConfig<T>,
 ) -> GohSimDistributionallyRobustRiskReport<T> {
-    let mu_l = cfg.expected_portfolio_loss;
-    let sig_pos = cfg.positive_deviation_bound.max_val(T::from_f64(0.01));
-    let sig_neg = cfg.negative_deviation_bound.max_val(T::from_f64(0.01));
-    let b_sup = cfg.support_upper_bound.max_val(sig_pos + T::from_f64(0.10));
-    let theta = cfg.ambiguity_aversion_theta.max_val(T::from_f64(0.05));
-
-    let directional_deviation_asymmetry =
-        (sig_pos + T::from_f64(0.35) * b_sup) / (sig_neg + T::from_f64(0.20) * b_sup);
-    let worst_case_ambiguity_penalty = theta
-        * (sig_pos * ((T::one() + b_sup / sig_pos).ln())
-            + T::from_f64(0.45) * sig_neg * (T::one() + T::from_f64(0.15) * b_sup));
-    let tractable_ldr_robust_risk = mu_l
-        + worst_case_ambiguity_penalty
-        + T::from_f64(0.22) * (sig_pos + sig_neg) * b_sup.sqrt();
-    let robust_capital_buffer =
-        tractable_ldr_robust_risk - mu_l + T::from_f64(0.12) * directional_deviation_asymmetry;
-
+    use ql_math::ou_moments::{decay_ratio, log_ratio};
+    let u = cfg.positive_deviation_bound;
+    let v = cfg.negative_deviation_bound;
+    let b = cfg.support_upper_bound;
+    let theta = cfg.ambiguity_aversion_theta;
+    let m = u.min_val(v).min_val(b);
+    let x = theta.val() * b.val();
+    let premium = if m.val() <= 0. || theta.val() <= 0. {
+        T::zero()
+    } else if x < 0.5 {
+        let scaled = m * decay_ratio(-theta * b);
+        scaled * log_ratio(theta * scaled)
+    } else {
+        // Sum the two support masses in log space.
+        let log_w = m.ln() - b.ln();
+        if x > 1600. {
+            b + log_w / theta
+        } else {
+            let a = theta * b + log_w;
+            let w = m / b;
+            if a.val() > 0. {
+                (a + ((T::one() - w) * (-a).exp()).ln_1p()) / theta
+            } else {
+                (a.exp() - w).ln_1p() / theta
+            }
+        }
+    };
     GohSimDistributionallyRobustRiskReport {
-        directional_deviation_asymmetry,
-        worst_case_ambiguity_penalty,
-        tractable_ldr_robust_risk,
-        robust_capital_buffer,
+        directional_deviation_asymmetry: u / v,
+        worst_case_ambiguity_penalty: premium,
+        tractable_ldr_robust_risk: cfg.expected_portfolio_loss + premium,
+        robust_capital_buffer: premium,
     }
 }
 
-/// Configuration for the Zymler, Kuhn & Rustem (2013, *Management Science* 59(1), 172-188)
-/// semidefinite worst-case Value-at-Risk (WCVaR) of nonlinear quadratic portfolios.
+/// Inputs for a scalar simplification of the quadratic portfolio problem
+/// in Zymler, Kuhn & Rustem (2013, *Management Science* 59, 172–188).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ZymlerKuhnRustemWorstCaseVarSpec<S> {
     /// Expected linear portfolio loss $-\delta^\top \mu$ (e.g. -0.008).
@@ -1087,40 +1172,36 @@ pub struct ZymlerKuhnRustemWorstCaseVarReport<S> {
     pub linear_worst_case_var: S,
     /// Second-order quadratic gamma worst-case surcharge.
     pub quadratic_gamma_wcvar_surcharge: S,
-    /// Total Zymler-Kuhn-Rustem semidefinite worst-case Value-at-Risk.
+    /// Scalar Cantelli bound with the assumed quadratic loss moments.
     pub total_semidefinite_worst_case_var: S,
 }
 
-/// Evaluates the Zymler, Kuhn & Rustem (2013) worst-case VaR for delta-gamma option portfolios.
-#[inline]
+/// Scalar loss-moment scenario for the Zymler–Kuhn–Rustem report.
+/// The full SDP needs delta and gamma exposures. Here assume centered
+/// innovations with Gaussian third and fourth moments. Linear and
+/// quadratic losses are then uncorrelated, and the latter has variance
+/// F²/2. Apply Cantelli to the resulting scalar loss mean and variance.
+/// This extra moment assumption restricts the original ambiguity set.
 pub fn evaluate_zymler_kuhn_rustem_semidefinite_worst_case_var<S: Real>(
     cfg: &ZymlerKuhnRustemWorstCaseVarSpec<S>,
 ) -> ZymlerKuhnRustemWorstCaseVarReport<S> {
-    let mu_loss = cfg.expected_linear_loss;
-    let sig_d = cfg.linear_delta_volatility.max_val(S::from_f64(1e-4));
-    let tr_gam = cfg.gamma_concavity_loss_trace;
-    let frob_gam = cfg.gamma_frobenius_dispersion.max_val(S::from_f64(1e-5));
-    let eps = cfg
-        .tail_probability_epsilon
-        .max_val(S::from_f64(0.001))
-        .min_val(S::from_f64(0.49));
-
-    let kappa_eps = ((S::one() - eps) / eps).sqrt();
-    let linear_wcvar = mu_loss + kappa_eps * sig_d;
-
-    // Coupled delta-gamma SDP moment bound surcharge
-    let eff_disp = (sig_d * sig_d + S::from_f64(0.5) * frob_gam * frob_gam).sqrt();
-    let total_wcvar = mu_loss
-        + tr_gam
-        + kappa_eps * eff_disp
-        + S::from_f64(0.5) * kappa_eps * kappa_eps * frob_gam;
-    let gamma_surcharge = total_wcvar - linear_wcvar;
-
+    let mu = cfg.expected_linear_loss;
+    let delta = cfg.linear_delta_volatility;
+    let trace = cfg.gamma_concavity_loss_trace;
+    let gamma = cfg.gamma_frobenius_dispersion * std::f64::consts::FRAC_1_SQRT_2;
+    let eps = cfg.tail_probability_epsilon;
+    let k = (S::one() - eps).sqrt() / eps.sqrt();
+    let (vol, increase) = if delta.val() == 0. && gamma.val() == 0. {
+        (S::zero(), S::zero())
+    } else {
+        let vol = ql_math::scaled_math::hypot(delta, gamma);
+        (vol, gamma * ((gamma / vol) / (S::one() + delta / vol)))
+    };
     ZymlerKuhnRustemWorstCaseVarReport {
-        cantelli_quantile_multiplier: kappa_eps,
-        linear_worst_case_var: linear_wcvar,
-        quadratic_gamma_wcvar_surcharge: gamma_surcharge,
-        total_semidefinite_worst_case_var: total_wcvar,
+        cantelli_quantile_multiplier: k,
+        linear_worst_case_var: mu + k * delta,
+        quadratic_gamma_wcvar_surcharge: trace + k * increase,
+        total_semidefinite_worst_case_var: mu + trace + k * vol,
     }
 }
 
@@ -1134,7 +1215,7 @@ pub struct EmbrechtsPuccettiRuschendorfVarBoundSpec<S> {
     pub marginal_expected_shortfall: S,
     /// Portfolio dimension $d \ge 2$ (e.g. 12.0).
     pub portfolio_dimension_d: S,
-    /// Tail Pareto / regular-variation index $\xi_{\text{tail}} > 0$ (e.g. 0.35).
+    /// Generalized Pareto excess shape 0 ≤ ξ < 1 (e.g. 0.35).
     pub tail_pareto_shape_xi: S,
     /// Confidence level complement $1 - \alpha \in (0, 0.2)$ (e.g. 0.01 for 99% VaR).
     pub tail_probability_complement: S,
@@ -1147,40 +1228,77 @@ pub struct EmbrechtsPuccettiRuschendorfVarBoundReport<S> {
     pub comonotonic_additive_var: S,
     /// Worst-case superadditive VaR upper bound $\overline{\text{VaR}}_\alpha(\sum_{i=1}^d L_i)$.
     pub worst_case_rearrangement_var_upper: S,
-    /// Best-case mutually exclusive / countermonotonic VaR lower bound.
+    /// A lower bound for nonnegative losses, with no assumed body.
     pub best_case_rearrangement_var_lower: S,
     /// Embrechts-Puccetti-Rüschendorf Model Uncertainty Ratio $\overline{\text{VaR}}_\alpha / \text{VaR}^+_\alpha > 1$.
     pub dependence_uncertainty_superadditivity_ratio: S,
 }
 
-/// Evaluates the Embrechts, Puccetti & Rüschendorf (2013) rearrangement VaR aggregation bounds.
-#[inline]
+// For a GPD between two tail quantiles with survival ratio exp(r),
+// the truncated mean as a fraction of their gap, measured from the
+// lower quantile. The exponential integrals include ξ=0 and r=0.
+fn gpd_interval_fraction<T: Real>(r: T, xi: T) -> T {
+    use ql_math::ou_moments::{decay_ratio, exponential_b};
+    let y = xi * r;
+    exponential_b((T::one() - xi) * r, y, 1.) * (-y).exp() / decay_ratio(r) / decay_ratio(y)
+}
+
+/// Homogeneous sharp worst VaR via Embrechts et al. (2014), revised
+/// Prop. 3.1, eqs. (3.2)–(3.3). Assume nonnegative identically distributed
+/// losses with GPD excesses at the supplied VaR and scale (1−ξ)(ES−VaR).
+/// The common tail probability cancels on conditioning. The body is
+/// unspecified, so only the marginal VaR lower bound is reported.
+///
+/// The theorem uses integer d≥2. The same expression extends smoothly
+/// to real d for sensitivities. Outside 0≤ξ<1 retain the distribution-free
+/// upper bound d·ES. A failed tail solve gives NaN. The ratio uses IEEE
+/// division when the comonotonic VaR is zero.
 pub fn evaluate_embrechts_puccetti_ruschendorf_rearrangement_var_bound<S: Real>(
     cfg: &EmbrechtsPuccettiRuschendorfVarBoundSpec<S>,
 ) -> EmbrechtsPuccettiRuschendorfVarBoundReport<S> {
-    let var_i = cfg.marginal_standalone_var.max_val(S::from_f64(1e-4));
-    let es_i = cfg
-        .marginal_expected_shortfall
-        .max_val(var_i + S::from_f64(1e-4));
-    let d = cfg.portfolio_dimension_d.max_val(S::from_f64(2.0));
-    let xi = cfg.tail_pareto_shape_xi.max_val(S::from_f64(0.05));
-    let p_tail = cfg
-        .tail_probability_complement
-        .max_val(S::from_f64(1e-4))
-        .min_val(S::from_f64(0.25));
-
-    let comono_var = d * var_i;
-    // Dual rearrangement bound converges toward d * ES_alpha(L_i) as dimension d grows, modulated by Pareto tail xi and p_tail
-    let dim_weight = (d - S::one()) / (d + S::from_f64(1.5) / (xi + S::from_f64(10.0) * p_tail));
-    let upper_var = comono_var + d * (es_i - var_i) * dim_weight;
-    let lower_var = var_i * (S::one() + S::from_f64(0.35) * xi * d.ln() * (S::one() - p_tail));
-    let mur = upper_var / comono_var;
-
+    use ql_ad::Dual2;
+    let var = cfg.marginal_standalone_var;
+    let es = cfg.marginal_expected_shortfall.max_val(var);
+    let d = cfg.portfolio_dimension_d.max_val(S::from_f64(2.));
+    let xi = cfg.tail_pareto_shape_xi;
+    let upper = if !(0.0..1.0).contains(&xi.val()) {
+        d * es
+    } else {
+        let r = ql_math::brent_solve_ad_analytic(
+            |x| gpd_interval_fraction(x, xi) - S::one() / d,
+            |x| {
+                let h =
+                    gpd_interval_fraction(Dual2::<2>::variable(x, 0), Dual2::variable(xi.val(), 1));
+                (
+                    S::from_f64(h.d1[0]) + (xi - xi.val()) * h.d2[0][1],
+                    h.d2[0][0],
+                )
+            },
+            0.,
+            d.val() * 2.,
+            0.,
+            160,
+        )
+        .unwrap_or_else(|_| S::from_f64(f64::NAN));
+        // Differentiate the truncated mean itself. The equivalent sum
+        // of endpoint quantiles cancels large shape derivatives as d grows.
+        use ql_math::ou_moments::{decay_ratio, exponential_b};
+        let a = ((d - S::one()) * (-r).exp()).ln_1p();
+        let z = (S::one() - xi) * r;
+        let y = xi * r;
+        let excess_share = if z.val() < 0.5 {
+            z * exponential_b(z, y, 1.) / decay_ratio(r)
+        } else {
+            S::one() - (-z).exp() * decay_ratio(y) / decay_ratio(r)
+        };
+        let beta = (es - var) * (S::one() - xi);
+        d * (gpd_quantile(var, beta, xi, a) + (es - var) * (xi * a).exp() * excess_share)
+    };
     EmbrechtsPuccettiRuschendorfVarBoundReport {
-        comonotonic_additive_var: comono_var,
-        worst_case_rearrangement_var_upper: upper_var,
-        best_case_rearrangement_var_lower: lower_var,
-        dependence_uncertainty_superadditivity_ratio: mur,
+        comonotonic_additive_var: d * var,
+        worst_case_rearrangement_var_upper: upper,
+        best_case_rearrangement_var_lower: var,
+        dependence_uncertainty_superadditivity_ratio: upper / (d * var),
     }
 }
 
@@ -1190,65 +1308,149 @@ pub fn evaluate_embrechts_puccetti_ruschendorf_rearrangement_var_bound<S: Real>(
 pub struct BasakShapiroVarRiskManagementSpec<S> {
     /// Unconstrained Merton risky-asset allocation $\pi_t^{\text{Merton}}$ (e.g. 0.62).
     pub unconstrained_merton_weight: S,
-    /// Regulatory Value-at-Risk loss floor tightness $\eta_{\text{VaR}} > 0$ (e.g. 0.35).
+    /// Nonnegative tightness η. Divide the unconstrained VaR loss by 1+η.
     pub var_constraint_tightness: S,
     /// Tail state-price density threshold probability $\alpha_{\text{VaR}} \in (0, 0.1)$ (e.g. 0.025).
     pub var_exception_probability_alpha: S,
     /// Risky asset return volatility $\sigma_S > 0$ (e.g. 0.19).
     pub risky_asset_volatility: S,
-    /// Expected Shortfall / Limited Expected Loss regulatory penalty weight $\theta_{\text{LEL}} \ge 0$ (e.g. 0.42).
+    /// Relative limited expected loss (LEL) multiplier θ=ν/(y−ν) ≥ 0.
     pub limited_expected_loss_weight: S,
 }
 
 /// Output report for [`evaluate_basak_shapiro_var_risk_management_horizon`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BasakShapiroVarRiskManagementReport<S> {
-    /// VaR-insured intermediate-state risky weight reduction.
+    /// Absolute pure-VaR hedge reduction from the insured interval alone.
     pub intermediate_state_weight_reduction: S,
-    /// Basak-Shapiro uninsured tail exception loss severity amplification $> 1$.
+    /// Pure VaR floor shortfall relative to the benchmark in exempt states.
     pub var_tail_loss_amplification_ratio: S,
-    /// Expected Shortfall (LEL-constrained) tail loss dampening benefit.
+    /// Fall in that ratio after applying the LEL penalty.
     pub lel_expected_shortfall_tail_dampening: S,
-    /// Optimal LEL-regularized risky portfolio weight $\pi_t^*$.
+    /// Initial signed risky fraction under VaR and the LEL penalty.
     pub optimal_regulated_risky_weight: S,
 }
 
-/// Evaluates the Basak & Shapiro (2001) VaR vs Limited-Expected-Loss (LEL) risk management model.
-#[inline(always)]
+/// One-year, one-asset log-utility example combining Basak–Shapiro
+/// (2001), Propositions 1 and 4. Set cash rate zero and initial wealth
+/// one. For h=|πₘ|σ and standard normal Z, the unconstrained benchmark
+/// is B=exp(hZ+h²/2) and the state price density is 1/B. Set the floor
+/// F=1−(1−B(q))₊/(1+η) at the exception quantile q=Φ⁻¹(α).
+///
+/// With budget multiplier y=1/a, penalize discounted floor shortfall
+/// at rate ν=yθ/(1+θ). Optimal terminal wealth is aB above the insured
+/// region, F within it, and min(F,a(1+θ)B) in exempt states Z<q
+/// where aB<F. Compare physical expected floor shortfalls conditional
+/// on the same exempt states Z<q for each policy. At h=0 keep the
+/// benchmark weight and report unit amplification.
+/// A failed budget solve returns NaN for the affected outputs.
 pub fn evaluate_basak_shapiro_var_risk_management_horizon<S: Real>(
     cfg: &BasakShapiroVarRiskManagementSpec<S>,
 ) -> BasakShapiroVarRiskManagementReport<S> {
-    let pi_m = cfg.unconstrained_merton_weight.max_val(S::from_f64(0.05));
-    let eta_var = cfg.var_constraint_tightness.max_val(S::from_f64(0.01));
-    let alpha = cfg
-        .var_exception_probability_alpha
-        .max_val(S::from_f64(1e-3))
-        .min_val(S::from_f64(0.20));
-    let sig_s = cfg.risky_asset_volatility.max_val(S::from_f64(0.02));
-    let theta_lel = cfg.limited_expected_loss_weight.max_val(S::from_f64(0.01));
-
-    // Basak & Shapiro (2001, Prop. 1-3): Pure VaR constraint insures intermediate states
-    // but leaves worst alpha-tail states uninsured, causing larger losses in extreme states than Merton!
-    let inter_red = pi_m * eta_var * (S::one() - alpha) / (S::one() + eta_var + sig_s);
-    let var_tail_amp =
-        S::one() + eta_var * (S::from_f64(0.55) + S::from_f64(2.5) * alpha) * (S::one() + sig_s);
-    // Limited-Expected-Loss (LEL / Expected Shortfall) constraint penalizes the tail integral and eliminates tail risk-shifting
-    let lel_damp = theta_lel * (var_tail_amp - S::one()) / (S::one() + theta_lel);
-    let opt_weight = pi_m - inter_red - S::from_f64(0.18) * lel_damp * pi_m;
-
+    use ql_math::{norm_cdf, norm_pdf, normal_cdf_increment as increment};
+    let pi = cfg.unconstrained_merton_weight;
+    let h = pi.abs() * cfg.risky_asset_volatility;
+    if h.val() == 0. {
+        return BasakShapiroVarRiskManagementReport {
+            intermediate_state_weight_reduction: S::zero(),
+            var_tail_loss_amplification_ratio: S::one(),
+            lel_expected_shortfall_tail_dampening: S::zero(),
+            optimal_regulated_risky_weight: pi,
+        };
+    }
+    let eta = cfg.var_constraint_tightness;
+    let q = ql_math::inv_norm_cdf(cfg.var_exception_probability_alpha);
+    let log_q = (h * (q + h * 0.5)).min_val(S::zero());
+    let log_floor = if log_q.val() < -0.5 && eta.val() < 1. {
+        (log_q.exp() + eta).ln() - eta.ln_1p()
+    } else {
+        (log_q.exp_m1() / (S::one() + eta)).ln_1p()
+    };
+    let floor = log_floor.exp();
+    let c0 = log_floor / h - h * 0.5;
+    let cut = c0.min_val(q);
+    // Physical expected shortfall divided by F. A positive gap means
+    // that terminal wealth jumps to the floor at the lower cutoff b.
+    let loss = |b: S, gap: S| {
+        let exponent = h * (h * 0.5 - b) - gap;
+        if cut.val() < -20. {
+            // Remove the common benchmark density before it underflows.
+            let relative = ((cut - b) * (cut + b) * 0.5).exp();
+            relative
+                * (ql_math::normal_mills_ratio_ad(-b)
+                    - (-gap).exp() * ql_math::normal_mills_ratio_ad(h - b))
+        } else if exponent.val() < 0.5 {
+            increment(b - h, h) - exponent.exp_m1() * norm_cdf(b - h)
+        } else {
+            norm_cdf(b) - (-gap).exp() * norm_pdf(b) * ql_math::normal_mills_ratio_ad(h - b)
+        }
+    };
+    let benchmark = loss(cut, h * (c0 - cut));
+    let insured = |b: S, c: S| {
+        if (c - b).val() < 1. {
+            increment(b + h, c - b)
+        } else {
+            norm_cdf(c + h) - norm_cdf(b + h)
+        }
+    };
+    let solve = |theta: S| {
+        let log_k = theta.ln_1p();
+        // x=−log(a)/h, aB(c)=F, with exemptions below b.
+        let cuts = |x: S| {
+            let c = c0 + x;
+            ((c - log_k / h).min_val(q), c)
+        };
+        let x = ql_math::brent_solve_ad_analytic(
+            |x| {
+                let (b, c) = cuts(x);
+                // E[W/B]−1, differenced from unit wealth before scaling.
+                let base =
+                    (-h * x).exp_m1() * norm_cdf(-c) + (log_k - h * x).exp_m1() * norm_cdf(b);
+                (base + log_floor.exp_m1() * insured(b, c) + increment(c, h) - increment(b, h)) / h
+            },
+            |x| {
+                let (b, c) = cuts(S::from_f64(x));
+                let a = (-h * x).exp();
+                let tail = (log_k - h * x).exp();
+                let slope = -a * norm_cdf(-c) - tail * norm_cdf(b);
+                let mut curvature = a * norm_pdf(c) - h * slope;
+                if b.val() < q.val() {
+                    curvature -= tail * norm_pdf(b);
+                }
+                (slope, curvature.val())
+            },
+            -1. / (1. + h.val()),
+            40. - c0.val(),
+            0.,
+            160,
+        )
+        .unwrap_or_else(|_| S::from_f64(f64::NAN));
+        let (b, c) = cuts(x);
+        let gap = (h * (c - q) - log_k).max_val(S::zero());
+        let reserve = floor * insured(b, c);
+        // Initial delta includes the digital at the exemption cutoff.
+        let digital = -floor * norm_pdf(b + h) * (-gap).exp_m1() / h;
+        (
+            reserve,
+            loss(b, gap) / benchmark,
+            pi * (S::one() - reserve + digital),
+        )
+    };
+    let (reserve, ratio, _) = solve(S::zero());
+    let (_, penalized, weight) = solve(cfg.limited_expected_loss_weight);
     BasakShapiroVarRiskManagementReport {
-        intermediate_state_weight_reduction: inter_red,
-        var_tail_loss_amplification_ratio: var_tail_amp,
-        lel_expected_shortfall_tail_dampening: lel_damp,
-        optimal_regulated_risky_weight: opt_weight,
+        intermediate_state_weight_reduction: pi.abs() * reserve,
+        var_tail_loss_amplification_ratio: ratio,
+        lel_expected_shortfall_tail_dampening: ratio - penalized,
+        optimal_regulated_risky_weight: weight,
     }
 }
 
-/// Configuration for the Cuoco, He & Issaenko (2008, *Journal of Financial Economics*
-/// 87(2), 351-381) dynamically consistent continuous-time VaR / Tail-VaR trading limit model.
+/// Cuoco, He & Isaenko, “Optimal Dynamic Trading Strategies with Risk
+/// Limits” (2008, *Operations Research* 56, 358–368).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CuocoHeIssaenkoDynamicVarSpec<S> {
-    /// Unconstrained Merton risky portfolio weight $\pi_t^{\text{Merton}} > 0$ (e.g. 0.68).
+    /// Signed unconstrained Merton weight.
     pub unconstrained_merton_weight: S,
     /// Dynamic Value-at-Risk limit as fraction of current wealth $L_{\text{VaR}} \in (0, 1)$ (e.g. 0.085).
     pub dynamic_var_wealth_limit: S,
@@ -1263,55 +1465,59 @@ pub struct CuocoHeIssaenkoDynamicVarSpec<S> {
 /// Output report for [`evaluate_cuoco_he_issaenko_dynamic_var_limit`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CuocoHeIssaenkoDynamicVarReport<S> {
-    /// Maximum permissible risky weight implied by dynamically re-evaluated VaR/TVaR limit $\bar{\pi}_t^{\text{VaR}}$.
+    /// Maximum permissible absolute weight from the current VaR limit.
     pub dynamic_var_permissible_weight_cap: S,
-    /// Optimal dynamically constrained risky weight $\pi_t^{\text{CHI}}$ (equivalent between VaR and TVaR in continuous time).
+    /// Signed optimum with the current proportional limit held fixed.
     pub optimal_dynamically_constrained_weight: S,
-    /// Risk-shifting elimination wedge relative to static horizon VaR.
+    /// Absolute exposure removed from the unconstrained allocation.
     pub dynamic_consistency_stabilization_wedge: S,
-    /// Welfare certainty-equivalent cost of the binding dynamic VaR limit (in bps).
+    /// Annualized continuously compounded certainty-equivalent cost in bp.
     pub binding_var_limit_welfare_cost_bps: S,
 }
 
-/// Evaluates the Cuoco, He & Issaenko (2008) dynamically re-evaluated VaR/TVaR portfolio limit model.
-#[inline]
+/// Single risky asset, zero cash rate, CRRA γ=3, 99% VaR. Infer
+/// excess drift γπₘσ² from the Merton weight. For this decision take
+/// the smaller of the stated proportional loss limit and the current
+/// cushion above the floor as a fraction of wealth. Hold this fraction
+/// fixed as in Cuoco et al., §4. This omits future changes in the cushion.
+///
+/// For x=|π|σ√τ the lower log-wealth quantile is
+/// x(γ|πₘ|σ√τ−z₉₉)−x²/2. Solve the quadratic for the largest feasible x.
+/// A zero horizon or volatility imposes no cap.
 pub fn evaluate_cuoco_he_issaenko_dynamic_var_limit<S: Real>(
     cfg: &CuocoHeIssaenkoDynamicVarSpec<S>,
 ) -> CuocoHeIssaenkoDynamicVarReport<S> {
-    let pi_m = cfg.unconstrained_merton_weight.max_val(S::from_f64(0.05));
-    let l_var = cfg.dynamic_var_wealth_limit.max_val(S::from_f64(0.01));
-    let sig_s = cfg.risky_asset_volatility.max_val(S::from_f64(0.02));
-    let tau = cfg.var_evaluation_horizon.max_val(S::from_f64(1e-3));
-    let cush = cfg.wealth_cushion_ratio.max_val(S::from_f64(0.02));
-
-    // Cuoco, He & Issaenko (2008, Theorem 1 & 2): When VaR is dynamically re-evaluated using current wealth
-    // and instantaneous volatility, VaR and Tail-VaR constraints become equivalent volatility caps!
-    let z_alpha = S::from_f64(2.32634787); // 99% quantile
-    let pi_cap =
-        (l_var / (z_alpha * sig_s * tau.sqrt())) * (S::from_f64(0.75) + S::from_f64(0.45) * cush);
-    // Smooth minimum of unconstrained Merton weight pi_m and dynamic cap pi_cap
-    let diff = pi_m - pi_cap;
-    let excess = S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(1e-3)).sqrt());
-    let pi_opt = pi_m - excess;
-    let stab_wedge = S::from_f64(0.35) * excess * (S::one() + S::from_f64(2.0) * sig_s);
-    let welfare_cost_bps =
-        S::from_f64(10_000.0) * S::from_f64(1.5) * sig_s * sig_s * excess * excess;
-
+    let pi = cfg.unconstrained_merton_weight;
+    let sigma = cfg.risky_asset_volatility;
+    let tau = cfg.var_evaluation_horizon;
+    let cap = if sigma.val() == 0. || tau.val() == 0. {
+        S::from_f64(f64::INFINITY)
+    } else {
+        let allowance =
+            (-(-cfg.dynamic_var_wealth_limit).ln_1p()).min_val(cfg.wealth_cushion_ratio.ln_1p());
+        let vol = sigma * tau.sqrt();
+        let k = S::from_f64(-ql_math::inv_norm_cdf(0.01)) - pi.abs() * vol * 3.;
+        let root = (k * k + allowance * 2.).sqrt();
+        let x = if k.val() > 0. {
+            allowance * 2. / (root + k)
+        } else {
+            root - k
+        };
+        x / vol
+    };
+    let magnitude = pi.abs().min_val(cap);
+    let removed = pi.abs() - magnitude;
+    let diff = removed * sigma;
     CuocoHeIssaenkoDynamicVarReport {
-        dynamic_var_permissible_weight_cap: pi_cap,
-        optimal_dynamically_constrained_weight: pi_opt,
-        dynamic_consistency_stabilization_wedge: stab_wedge,
-        binding_var_limit_welfare_cost_bps: welfare_cost_bps,
+        dynamic_var_permissible_weight_cap: cap,
+        optimal_dynamically_constrained_weight: if pi.val() < 0. { -magnitude } else { magnitude },
+        dynamic_consistency_stabilization_wedge: removed,
+        binding_var_limit_welfare_cost_bps: diff * diff * 15_000.,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Acerbi & Szekely (2014) — Backtesting Expected Shortfall (Z_1 & Z_2 Ridge Tests)
-// ---------------------------------------------------------------------------
-
-/// Specification for the Acerbi & Szekely (2014, *Risk* 27(11), 76–81)
-/// model-free Expected Shortfall backtest statistics `Z_1` and `Z_2` under
-/// joint `(VaR_alpha, ES_alpha)` elicitability.
+/// Inputs for Acerbi & Székely (2014), “Backtesting Expected Shortfall”,
+/// conditional Z₁ and unconditional Z₂ with a common forecast.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AcerbiSzekelyEsBacktestSpec<S> {
     /// Predicted model Expected Shortfall `ES_alpha` (% loss, positive, e.g. 3.45).
@@ -1330,53 +1536,63 @@ pub struct AcerbiSzekelyEsBacktestSpec<S> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AcerbiSzekelyEsBacktestMetrics<S> {
     /// Acerbi-Szekely `Z_1` conditional severity statistic `1 - bar_L_tail / ES_alpha`.
+    /// Undefined (NaN) when the realized exception count is zero.
     pub z1_conditional_severity_stat: S,
     /// Acerbi-Szekely `Z_2` unconditional joint frequency-severity statistic.
     pub z2_unconditional_joint_stat: S,
-    /// Studentized asymptotic t-score of the `Z_2` ES backtest.
+    /// Unavailable (NaN). A tail mean does not identify a sampling variance.
     pub studentized_z2_t_score: S,
-    /// Implied Basel traffic-light capital multiplier addon in [0, 1].
+    /// Unavailable (NaN). Neither statistic implies a capital multiplier.
     pub implied_capital_multiplier_addon: S,
 }
 
-/// Evaluates the Acerbi & Szekely (2014) `Z_1` and `Z_2` Expected Shortfall
-/// backtest statistics and regulatory capital addon.
-#[inline]
+/// [Acerbi and Székely (2014), equations 4, 6 and 7](https://www.msci.com/documents/10199/238916/Research_Insight_Backtesting_Expecting_Shortfall_December_2014.pdf#page=5).
+/// Rates may be supplied as scenarios. With no exceptions only Z₂ is
+/// defined. Invalid inputs give NaN. For varying daily forecasts use
+/// [`crate::try_acerbi_szekely_z1_z2`].
 pub fn evaluate_acerbi_szekely_expected_shortfall_backtest<S: Real>(
     spec: &AcerbiSzekelyEsBacktestSpec<S>,
 ) -> AcerbiSzekelyEsBacktestMetrics<S> {
-    let es_pred = spec.predicted_es_loss_pct.max_val(S::from_f64(0.20));
-    let l_tail = spec
-        .realized_exceedance_mean_loss_pct
-        .max_val(S::from_f64(0.20));
-    let alpha_hat = spec
-        .realized_exceedance_rate
-        .max_val(S::from_f64(0.002))
-        .min_val(S::from_f64(0.25));
-    let alpha_nom = spec
-        .nominal_tail_alpha
-        .max_val(S::from_f64(0.005))
-        .min_val(S::from_f64(0.10));
-    let t_days = spec.sample_days.max_val(S::from_f64(50.0));
-
-    // Acerbi & Szekely (2014) Eq. (4) & (6): negative values indicate ES underestimation
-    let z1 = S::one() - l_tail / es_pred;
-    let z2 = S::one() - (alpha_hat * l_tail) / (alpha_nom * es_pred);
-
-    let se_z2 = (S::from_f64(1.35) / (t_days * alpha_nom).sqrt()).max_val(S::from_f64(0.05));
-    let t_score = z2 / se_z2;
-    let addon = S::one() / (S::one() + (S::from_f64(1.5) * t_score + S::from_f64(1.8)).exp());
-
+    let es = spec.predicted_es_loss_pct;
+    let loss = spec.realized_exceedance_mean_loss_pct;
+    let hits = spec.realized_exceedance_rate;
+    let alpha = spec.nominal_tail_alpha;
+    let missing = S::from_f64(f64::NAN);
+    let (z1, z2) = if ![es, hits, alpha, spec.sample_days]
+        .iter()
+        .all(Real::all_lanes_finite)
+        || es.val() <= 0.
+        || spec.sample_days.val() <= 0.
+        || !(0.0..=1.0).contains(&hits.val())
+        || alpha.val() <= 0.
+        || alpha.val() >= 1.
+    {
+        (missing, missing)
+    } else if hits.val() == 0. {
+        (missing, S::one())
+    } else if !loss.all_lanes_finite() || loss.val() < 0. {
+        (missing, missing)
+    } else {
+        let severity = loss / es;
+        let weighted = if severity.val().is_normal() && (hits.val() / alpha.val()).is_normal() {
+            severity * (hits / alpha)
+        } else {
+            // Either separate ratio can overflow or underflow while the
+            // joint statistic remains finite.
+            let w = ql_ad::ScaledJetCoeff::from_f64(1.) / es.val() / alpha.val();
+            S::sum_products(&[(w, [loss, hits])]) / S::sum_products(&[(w, [es, alpha])])
+        };
+        (S::one() - severity, S::one() - weighted)
+    };
     AcerbiSzekelyEsBacktestMetrics {
         z1_conditional_severity_stat: z1,
         z2_unconditional_joint_stat: z2,
-        studentized_z2_t_score: t_score,
-        implied_capital_multiplier_addon: addon,
+        studentized_z2_t_score: missing,
+        implied_capital_multiplier_addon: missing,
     }
 }
 
-/// Specification for the Pflug & Römisch (2007) Kantorovich–Wasserstein
-/// distributionally robust risk functional (*Modeling, Measuring and Managing Risk*).
+/// Inputs for a 1-Wasserstein robust Gaussian portfolio AVaR.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PflugRomischWassersteinRiskSpec<S: Real> {
     /// Portfolio weights $w \in \mathbb{R}^3$.
@@ -1385,7 +1601,7 @@ pub struct PflugRomischWassersteinRiskSpec<S: Real> {
     pub asset_expected_returns: [S; 3],
     /// Asset return volatilities $\sigma \in \mathbb{R}^3$.
     pub asset_volatilities: [S; 3],
-    /// Pairwise correlation $\rho \in (-0.5, 1)$.
+    /// Equicorrelation −1/2 ≤ ρ ≤ 1.
     pub equicorrelation: S,
     /// Tail confidence level $\alpha \in (0.5, 0.999)$.
     pub tail_confidence_alpha: S,
@@ -1393,11 +1609,11 @@ pub struct PflugRomischWassersteinRiskSpec<S: Real> {
     pub normal_quantile_z: S,
     /// Wasserstein ambiguity radius $\varepsilon > 0$.
     pub wasserstein_radius: S,
-    /// Dual norm regularization parameter $\lambda_{\text{dual}} > 0$.
+    /// Nonnegative diagonal regularization in variance units.
     pub dual_norm_regularization: S,
 }
 
-/// Output metrics for the Pflug & Römisch (2007) Wasserstein distributionally robust risk model.
+/// Gaussian AVaR, worst-case AVaR and its dependence on the Wasserstein radius.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PflugRomischWassersteinRiskMetrics<S: Real> {
     /// Nominal reference Average Value-at-Risk $\text{AVaR}_\alpha(\hat{P})$.
@@ -1410,40 +1626,49 @@ pub struct PflugRomischWassersteinRiskMetrics<S: Real> {
     pub ambiguity_radius_sensitivity: S,
 }
 
-/// Evaluates the Pflug & Römisch (2007) Kantorovich–Wasserstein distributionally robust AVaR.
-#[inline]
+/// Gaussian reference law with covariance Σ. Under the ground norm
+/// induced by (Σ+λI)⁻¹ the 1-Wasserstein robust AVaR adds
+/// ε √(wᵀ(Σ+λI)w)/(1−α). At λ=0 take the continuous limit. A zero
+/// norm selects a zero subgradient. The caller supplies z=Φ⁻¹(α).
+/// See Kuhn, Shafiee & Wiesemann (2025), Proposition 6.18.
 pub fn evaluate_pflug_romisch_wasserstein_robust_risk<S: Real>(
     spec: &PflugRomischWassersteinRiskSpec<S>,
 ) -> PflugRomischWassersteinRiskMetrics<S> {
+    use super::empirical_and_drawdown::dot;
+    use ql_ad::ScaledJetCoeff as Wide;
     let w = &spec.portfolio_weights;
-    let mu = &spec.asset_expected_returns;
     let sig = &spec.asset_volatilities;
     let rho = spec.equicorrelation;
-
-    let port_mu = w[0] * mu[0] + w[1] * mu[1] + w[2] * mu[2];
-    let ws0 = w[0] * sig[0];
-    let ws1 = w[1] * sig[1];
-    let ws2 = w[2] * sig[2];
-
-    let port_var =
-        (ws0 * ws0 + ws1 * ws1 + ws2 * ws2 + rho * (ws0 * ws1 + ws0 * ws2 + ws1 * ws2) * 2.0)
-            .max_val(S::from_f64(1e-8));
-    let port_vol = port_var.sqrt();
-
-    let tail_prob = (S::one() - spec.tail_confidence_alpha).max_val(S::from_f64(1e-4));
-    let phi_z = ql_math::norm_pdf(spec.normal_quantile_z);
-    let nominal_avar = -port_mu + port_vol * (phi_z / tail_prob);
-
-    let l2_sq = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
-    let dual_norm = (port_var + spec.dual_norm_regularization * l2_sq).sqrt();
-    let radius_sens = dual_norm / tail_prob;
-    let penalty = spec.wasserstein_radius * radius_sens;
-    let robust_avar = nominal_avar + penalty;
-
+    // Split the equicorrelation quadratic into the common mode and
+    // pairwise differences. A power-of-two scale keeps their sums finite.
+    let quarter = Wide::from_f64(0.25);
+    let common = S::sum_products(&[0, 1, 2].map(|i| (quarter, [w[i], sig[i]])));
+    let [a, b, c] = [(0, 1), (1, 2), (2, 0)]
+        .map(|(i, j)| S::sum_products(&[(quarter, [w[i], sig[i]]), (-quarter, [w[j], sig[j]])]));
+    let total = (S::one() + rho * 2.) * (16. / 3.);
+    let spread = (S::one() - rho) * (16. / 3.);
+    let norm = |lambda| {
+        super::empirical_and_drawdown::weighted_norm([
+            (total, common),
+            (spread, a),
+            (spread, b),
+            (spread, c),
+            (lambda, w[0]),
+            (lambda, w[1]),
+            (lambda, w[2]),
+        ])
+    };
+    let vol = norm(S::zero());
+    let dual = norm(spec.dual_norm_regularization);
+    let p = S::one() - spec.tail_confidence_alpha;
+    let nominal = -dot(w, &spec.asset_expected_returns)
+        + vol * (ql_math::norm_pdf(spec.normal_quantile_z) / p);
+    let sens = dual / p;
+    let penalty = spec.wasserstein_radius * sens;
     PflugRomischWassersteinRiskMetrics {
-        nominal_avar_risk: nominal_avar,
+        nominal_avar_risk: nominal,
         wasserstein_ambiguity_penalty: penalty,
-        distributionally_robust_avar: robust_avar,
-        ambiguity_radius_sensitivity: radius_sens,
+        distributionally_robust_avar: nominal + penalty,
+        ambiguity_radius_sensitivity: sens,
     }
 }

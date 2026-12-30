@@ -1,9 +1,10 @@
 # Domain bibliography
 
-Mathematical background by domain. The implementation pointers below connect
-these topics to workspace modules.
+Use these books for background. The [paper references](06_LITERATURE_AND_REFERENCES.md)
+and [model assumptions](../docs/ANALYTICAL_APPROXIMATIONS.md) identify the
+equations, conventions and restrictions used by particular calculations.
 
-| Domain | Representative Monographs & Authors | Core Quantitative / Institutional Domain |
+| Domain | Books and authors | Topics |
 |---|---|---|
 | quantitative methods | Hastie–Tibshirani–Friedman (2009) *ESL II*; Tsay (2010) *Analysis of Financial Time Series*; Tsay (2014) *Multivariate Time Series Analysis*; Greene (2019); Wooldridge (2023) | GARCH / EGARCH / GJR-GARCH, Heston–Nandi GARCH option pricing, DCC-GARCH, BEKK-GARCH, state-space Kalman filtering, Johansen cointegration |
 | economics | Cochrane (2023) *Fiscal Theory of the Price Level*; Mas-Colell–Whinston–Green (1995); Romer (2019); Hart & Mas-Colell (2000) | Campbell–Shiller fiscal valuation identity, Arrow–Debreu state prices, regret-matching equilibria |
@@ -23,7 +24,11 @@ these topics to workspace modules.
 
 ## Implementation pointers
 
-See the [architecture map](05_BLUEPRINT_MODERN_RUST_QUANTLIB.md) for fixed-income,
-credit, XVA, model, volatility and portfolio modules. Read local API assumptions
-for mandatory convertibles, dilution, prepayment, recovery conventions,
-common-shock XVA, signatures, GARCH, tail risk, execution and attribution.
+- Follow [dated cashflows and portfolio risk](05_BLUEPRINT_MODERN_RUST_QUANTLIB.md)
+  from schedule construction through calibration and sensitivity aggregation.
+- Check [prices, dates and exercise](08_MODEL_VALIDATION.md#prices-dates-and-exercise)
+  for convertible payment, exercise, dilution and recovery examples.
+- For risk reports, start with the [capital and collateral](08_MODEL_VALIDATION.md#capital-and-collateral)
+  and [statistical diagnostics](08_MODEL_VALIDATION.md#statistical-diagnostics)
+  examples. The [failure contracts](../docs/API_FAILURE_CONTRACTS.md) describe
+  how the public entry points handle missing or invalid inputs.

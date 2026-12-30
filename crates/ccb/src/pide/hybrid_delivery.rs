@@ -1,3 +1,6 @@
+use super::cross_currency_ah::{
+    conversion_cash, domestic_quotes, require_ah_currency, validate_ah_correlations,
+};
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +16,9 @@ pub struct ResolvedDeliveryDates {
     pub first_sellable_date: Date,
     pub cash_settlement_date: Date,
 }
+/// Supplied share and cash settlement dates for each authorized election.
+/// Optional elections also require an exchange session. The schedule can
+/// be empty when no elections remain, even ahead of a final cash payment.
 #[derive(Clone, Debug)]
 pub struct ResolvedHybridDeliverySchedule {
     pub route: StockConnectRoute,
@@ -70,6 +76,7 @@ pub struct CrossCurrencyDeliveryConfig<'a> {
 pub struct ResolvedHConversionTerms {
     pub effective_date: Date,
     pub shares_per_unit: f64,
+    /// Contractual cash in addition to any coupon interest earned on election.
     pub fixed_domestic_cash_per_unit: f64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +85,7 @@ pub enum AhDualConversionChoice {
     HOnly,
     BestOfAOrH,
 }
+/// Two-factor delivery for a CNY contract, with H shares quoted in HKD.
 pub struct AhDeliveryConfig<'a> {
     pub h_spot_hkd: f64,
     pub h_volatility: f64,
@@ -238,9 +246,10 @@ impl HybridContext<'_> {
                 }
             }
         };
+        let relative = value / root.val;
         JumpJet {
             val: value,
-            d: root.d.map(|d| d * value / root.val),
+            d: root.d.map(|d| d * relative),
         }
     }
     fn node(&self, i: usize) -> (JumpJet, JumpJet) {
@@ -250,9 +259,7 @@ impl HybridContext<'_> {
         )
     }
     fn election_schedule(&self) -> &ResolvedHybridDeliverySchedule {
-        self.schedule(usize::from(
-            matches!(self.kind,HybridKind::Ah(c) if c.choice==AhDualConversionChoice::HOnly),
-        ))
+        self.schedule(usize::from(!self.uses_primary_conversion()))
     }
     fn has_election(&self, date: Date) -> bool {
         self.election_schedule()
@@ -283,13 +290,13 @@ impl HybridContext<'_> {
         if self.homogeneous && matches!(self.kind, HybridKind::Ah(_)) && s.val > 0.0 {
             let row = self.axes[0].len() / 2;
             let anchor = self.axis_jet(0, row);
-            let target = x * anchor / s;
+            let target = x * (anchor / s);
             let (lo, hi) = bracket(&self.axes[1], target.val);
             let w = (target - self.axis_jet(1, lo)) / (self.axis_jet(1, hi) - self.axis_jet(1, lo));
             let left = values[row * self.axes[1].len() + lo];
             let right = values[row * self.axes[1].len() + hi];
             let at = left + w * (right - left);
-            return values[0] + (at - values[0]) * s / anchor;
+            return values[0] + (at - values[0]) * (s / anchor);
         }
         let (a, b) = bracket(&self.axes[0], s.val);
         let (c, d) = bracket(&self.axes[1], x.val);
@@ -362,21 +369,30 @@ impl HybridContext<'_> {
                 let sh = self.seed(c.h_volatility, HVolatility);
                 let sx = self.seed(c.fx_volatility, FxVolatility);
                 let rhx = self.seed(c.correlations[1][2], HFxCorrelation);
-                let mut proxy = m.clone();
-                proxy.borrow_curve = Some(c.h_carry_curve.clone());
-                let qh = self.seed(proxy.average_borrow_rate(left, right), HCarry);
+                let qh = self.seed(c.h_carry_curve.average_borrow_rate(left, right), HCarry);
                 let bh = self.seed(c.h_delivery_borrow, HDeliveryBorrow);
                 let covariance = if self.fixed_h() {
                     sigma * sh * self.seed(c.correlations[0][1], AhCorrelation)
                 } else {
-                    sigma
-                        * (sh * self.seed(c.correlations[0][1], AhCorrelation)
-                            + sx * self.seed(c.correlations[0][2], AFxCorrelation))
+                    let unit = ql_ad::ScaledJetCoeff::from_f64(1.);
+                    ql_ad::sum_products(&[
+                        (
+                            unit,
+                            [sigma, sh, self.seed(c.correlations[0][1], AhCorrelation)],
+                        ),
+                        (
+                            unit,
+                            [sigma, sx, self.seed(c.correlations[0][2], AFxCorrelation)],
+                        ),
+                    ])
                 };
                 let var = if self.fixed_h() {
                     sh * sh
                 } else {
-                    sh * sh + sx * sx + rhx * sh * sx * 2.0
+                    // Work in variance so the correlation derivative survives
+                    // even at exact H / FX cancellation.
+                    let gap = sh - sx;
+                    gap * gap + (jc(1.) + rhx) * sh * sx * 2.
                 };
                 (
                     [
@@ -420,7 +436,7 @@ impl HybridContext<'_> {
         let (drift, var, cov, rd, h) = self.dynamics(m, left, right, pending)?;
         let dt = right - left;
         let mut p = [[jc(0.0); 3]; 2];
-        let mut factors = [[1.0; 3]; 2];
+        let mut moves = [[0.0; 3]; 2];
         for k in 0..2 {
             if var[k].val < -1e-12 || var[k].val > self.cfg.axis_volatility_caps[k].powi(2) + 1e-12
             {
@@ -430,19 +446,19 @@ impl HybridContext<'_> {
             let width = (3.0 * cap * cap * dt).sqrt().max(1e-5);
             let up = width.exp_m1();
             let down = (-width).exp_m1();
-            let second = (var[k] * dt).exp() - 1.0;
+            let second = (var[k] * dt).exp_m1();
             p[k][2] = second / (up * (up - down));
             p[k][0] = second / (down * (down - up));
             p[k][1] = jc(1.0) - p[k][0] - p[k][2];
-            factors[k] = [1.0 + down, 1.0, 1.0 + up];
+            moves[k] = [down, 0.0, up];
             if p[k].iter().any(|v| v.val < -1e-12 || !v.val.is_finite()) {
                 return Err(invalid("hybrid marginal support is not positive"));
             }
         }
         let weights = if cov.val == 0.0 && cov.d.iter().any(|d| *d != 0.0) {
             self.covariance_knot.set(true);
-            let mut positive = hybrid_joint_row(p, factors, cov * dt, &self.kink, false)?;
-            let negative = hybrid_joint_row(p, factors, cov * dt, &self.kink, true)?;
+            let mut positive = hybrid_joint_row(p, moves, cov * dt, &self.kink, false)?;
+            let negative = hybrid_joint_row(p, moves, cov * dt, &self.kink, true)?;
             for i in 0..3 {
                 for j in 0..3 {
                     for lane in 0..32 {
@@ -454,13 +470,10 @@ impl HybridContext<'_> {
             }
             positive
         } else {
-            hybrid_joint_row(p, factors, cov * dt, &self.kink, cov.val < 0.0)?
+            hybrid_joint_row(p, moves, cov * dt, &self.kink, cov.val < 0.0)?
         };
-        let z = if share_oas {
-            self.seed(self.spreads().liquidity_oas, LiquidityOas)
-        } else {
-            jc(0.0)
-        };
+        let cash_oas = self.seed(self.spreads().liquidity_oas, LiquidityOas);
+        let z = if share_oas { cash_oas } else { jc(0.0) };
         let recovery = crate::resolve::effective_recovery_rate_jet(
             self.seed(
                 m.credit_recovery.unwrap_or(self.recovery_base),
@@ -472,6 +485,11 @@ impl HybridContext<'_> {
         .0;
         let forward = drift.map(|d| (d * dt).exp());
         let discount = (-(rd + h + z) * dt).exp();
+        let cash_discount = if share_oas {
+            discount
+        } else {
+            (-(rd + h + cash_oas) * dt).exp()
+        };
         let source = h * recovery * principal * jet_annuity(rd + h + z, dt);
         let mut out = vec![jc(0.0); v.len()];
         let mut cash = out.clone();
@@ -479,14 +497,14 @@ impl HybridContext<'_> {
             let (s, x) = self.node(i);
             for a in 0..3 {
                 for d in 0..3 {
-                    let target_s = forward[0] * (s * factors[0][a]);
-                    let target_x = forward[1] * (x * factors[1][d]);
+                    let target_s = forward[0] * (s * (1.0 + moves[0][a]));
+                    let target_x = forward[1] * (x * (1.0 + moves[1][d]));
                     out[i] += weights[a][d] * self.interp(v, target_s, target_x);
                     cash[i] += weights[a][d] * self.interp(b, target_s, target_x);
                 }
             }
             out[i] = discount * out[i] + source;
-            cash[i] = discount * cash[i] + source;
+            cash[i] = cash_discount * cash[i] + source;
         }
         if out
             .iter()
@@ -554,12 +572,12 @@ impl HybridContext<'_> {
         let mut recovery = jc(0.0);
         let start = (date - engine.market.valuation_date) as f64 / 365.0;
         let end = (settlement - engine.market.valuation_date) as f64 / 365.0;
-        let mut times = vec![start, end];
         let count = ((end - start) * self.cfg.time_steps as f64).ceil().max(1.0) as usize;
         if count > self.cfg.max_transport_work {
             return Err(limit("hybrid pending mesh too large"));
         }
-        times.extend((1..count).map(|i| start + (end - start) * i as f64 / count as f64));
+        let mut times =
+            crate::afv::uniform_pde_times(start, end, count, 1, self.cfg.max_working_cells)?;
         times.extend(
             engine
                 .market
@@ -692,35 +710,32 @@ impl HybridContext<'_> {
                     }
                 }
             }
-            let effective_pending = Some(leg);
-            let stock: Vec<_> = shares
-                .iter()
-                .zip(&share_cash)
-                .map(|(v, b)| *v - *b)
-                .collect();
-            let (stock, _) = self.transport(
+            // Share and dividend legs share a transition law. Only the cash
+            // leg always carries the liquidity spread.
+            for (v, b) in shares.iter_mut().zip(&share_cash) {
+                *v -= *b;
+            }
+            (shares, share_cash) = self.transport(
                 engine.market,
-                &stock,
-                &vec![jc(0.0); shares.len()],
+                &shares,
+                &share_cash,
                 left,
                 t,
                 0.0,
-                effective_pending,
+                Some(leg),
                 self.spreads().include_pending_share_oas,
             )?;
-            let (paid, _) = self.transport(
-                engine.market,
-                &share_cash,
-                &share_cash,
-                left,
-                t,
-                0.0,
-                effective_pending,
-                true,
-            )?;
-            shares = stock.iter().zip(&paid).map(|(s, b)| *s + *b).collect();
-            share_cash = paid;
-            let (_, _, _, rd, h) = self.dynamics(engine.market, left, t, effective_pending)?;
+            for (v, b) in shares.iter_mut().zip(&share_cash) {
+                *v += *b;
+            }
+            let rd = self.seed(
+                engine.market.instantaneous_rate(left, t),
+                HybridDeliveryRiskParameter::DomesticParallelRate,
+            );
+            let h = self.seed(
+                engine.market.average_hazard_rate(left, t),
+                HybridDeliveryRiskParameter::ParallelHazard,
+            );
             let z = self.seed(
                 self.spreads().liquidity_oas,
                 HybridDeliveryRiskParameter::LiquidityOas,
@@ -792,6 +807,7 @@ impl HybridContext<'_> {
         };
         let mut value = vec![jc(0.0); self.dimensions()];
         let mut cash = value.clone();
+        let accrued = engine.contract.conversion_accrual(date);
         for (leg_index, leg) in legs.into_iter().enumerate() {
             let b = self.pending_basis(engine, date, leg)?;
             let (shares, fixed) = match self.kind {
@@ -810,6 +826,7 @@ impl HybridContext<'_> {
                     }
                 }
             };
+            let fixed = fixed + accrued;
             if matches!(self.kind, HybridKind::Cross(_)) && shares.fract() != 0.0 {
                 return Err(CbPricingError::UnsupportedClause(
                     "foreign fractional cash-in-lieu needs explicit foreign cash terms".into(),
@@ -867,61 +884,47 @@ pub(super) fn jets_differ(a: JumpJet, b: JumpJet) -> bool {
 
 fn hybrid_joint_row(
     p: [[JumpJet; 3]; 2],
-    f: [[f64; 3]; 2],
+    moves: [[f64; 3]; 2],
     cov: JumpJet,
     kink: &std::cell::Cell<bool>,
     negative: bool,
 ) -> Result<[[JumpJet; 3]; 3], CbPricingError> {
-    let base =
-        std::array::from_fn::<_, 3, _>(|i| std::array::from_fn::<_, 3, _>(|j| p[0][i] * p[1][j]));
-    let mean = |row: &[[JumpJet; 3]; 3]| {
-        let mut out = jc(0.0);
-        for i in 0..3 {
-            for j in 0..3 {
-                out += row[i][j] * (f[0][i] * f[1][j]);
+    let mut row = super::cross_currency_ah::coupled_row(
+        p,
+        moves,
+        negative,
+        |left, right| {
+            if jets_differ(left, right) {
+                kink.set(true);
             }
-        }
-        out
-    };
-    let mut extreme = [[jc(0.0); 3]; 3];
-    let mut left = p[0];
-    let mut right = p[1];
-    let (mut i, mut jj) = (0, 0);
-    while i < 3 && jj < 3 {
-        let j = if !negative { jj } else { 2 - jj };
-        if (left[i].val - right[j].val).abs() < 1e-14 && jets_differ(left[i], right[j]) {
-            kink.set(true);
-        }
-        let mass = left[i].min_val(right[j]);
-        extreme[i][j] += mass;
-        left[i] -= mass;
-        right[j] -= mass;
-        if left[i].val <= 1e-15 {
-            i += 1;
-        }
-        if right[j].val <= 1e-15 {
-            jj += 1;
-        }
+        },
+        |span| {
+            if span.val == 0.0 {
+                if cov.val.abs() > 1e-14 || cov.d.iter().any(|d| d.abs() > 1e-14) {
+                    return Err(invalid(
+                        "hybrid covariance has no feasible finite-stencil direction",
+                    ));
+                }
+                return Ok(jc(0.0));
+            }
+            // Each delivery marginal is already centered at a unit stock multiplier.
+            let weight = cov.exp_m1() / span;
+            if !weight.all_lanes_finite() || weight.val < -1e-10 || weight.val > 1.0 + 1e-10 {
+                return Err(invalid(
+                    "hybrid covariance outside positive fixed transport support",
+                ));
+            }
+            Ok(weight)
+        },
+    )?;
+    // At a tie, moving probability between the central cells must preserve
+    // both marginals. Only the four corners enter the centered covariance.
+    for i in [0, 2] {
+        row[i][1].d = (p[0][i] - row[i][0] - row[i][2]).d;
+        row[1][i].d = (p[1][i] - row[0][i] - row[2][i]).d;
     }
-    let baseline = mean(&base);
-    let span = mean(&extreme) - baseline;
-    if span.val.abs() < 1e-15 {
-        if cov.val.abs() > 1e-14 || cov.d.iter().any(|d| d.abs() > 1e-14) {
-            return Err(invalid(
-                "hybrid covariance has no feasible finite-stencil direction",
-            ));
-        }
-        return Ok(base);
-    }
-    let weight = baseline * (cov.exp() - 1.0) / span;
-    if !weight.val.is_finite() || weight.val < -1e-10 || weight.val > 1.0 + 1e-10 {
-        return Err(invalid(
-            "hybrid covariance outside positive fixed transport support",
-        ));
-    }
-    Ok(std::array::from_fn(|i| {
-        std::array::from_fn(|j| base[i][j] * (jc(1.0) - weight) + extreme[i][j] * weight)
-    }))
+    row[1][1].d = (p[0][1] - row[1][0] - row[1][2]).d;
+    Ok(row)
 }
 
 pub(super) fn validate_hybrid_schedule(
@@ -929,12 +932,12 @@ pub(super) fn validate_hybrid_schedule(
     s: &ResolvedHybridDeliverySchedule,
     clauses: &DeliveryClauseConfig,
 ) -> Result<(), CbPricingError> {
-    if s.dates.is_empty()
-        || s.dates
-            .windows(2)
-            .any(|w| w[0].election_date >= w[1].election_date)
+    let closed = c.closed_lifecycle();
+    if s.dates
+        .windows(2)
+        .any(|w| w[0].election_date >= w[1].election_date)
         || s.dates.iter().any(|r| {
-            r.election_date < c.valuation_date
+            (!closed && r.election_date < c.valuation_date)
                 || r.share_delivery_date < r.election_date
                 || r.first_sellable_date < r.share_delivery_date
                 || r.cash_settlement_date < r.first_sellable_date
@@ -943,6 +946,11 @@ pub(super) fn validate_hybrid_schedule(
         return Err(invalid(
             "hybrid delivery dates must be ordered, covered and chronological",
         ));
+    }
+    // A settled ledger can retain historical rows. Empty schedules are
+    // also valid between the last election and an adjusted redemption.
+    if closed {
+        return Ok(());
     }
     let mut elections = Vec::new();
     for day in 0..=(c.spec.spec.maturity_date - c.valuation_date) {
@@ -961,10 +969,11 @@ pub(super) fn validate_hybrid_schedule(
         }
     }
     let default = pending_default_date(c)?;
-    if elections
-        .iter()
-        .any(|e| default.is_none_or(|d| *e < d) && !s.dates.iter().any(|r| r.election_date == *e))
-    {
+    if elections.iter().any(|e| {
+        *e >= c.valuation_date
+            && default.is_none_or(|d| *e < d)
+            && !s.dates.iter().any(|r| r.election_date == *e)
+    }) {
         return Err(invalid(
             "hybrid schedule missing authorized election/deadline",
         ));
@@ -995,13 +1004,57 @@ pub(super) fn validate_hybrid_numerics(n: &HybridDeliveryPideConfig) -> Result<(
     Ok(())
 }
 pub(super) fn hybrid_axis(root: f64, n: usize, width: f64) -> Result<Vec<f64>, CbPricingError> {
-    let mut out = vec![0.0];
-    out.extend((0..n).map(|i| root * (-width + 2.0 * width * i as f64 / (n - 1) as f64).exp()));
-    if out.iter().skip(1).any(|x| !positive(*x)) {
-        return Err(invalid("hybrid axis overflows"));
-    }
-    Ok(out)
+    crate::afv::spot_axis(
+        root,
+        (0..n).map(|i| -width + 2.0 * width * i as f64 / (n - 1) as f64),
+        true,
+    )
 }
+impl DeliveryFxSettlement {
+    pub(super) fn mark(self, spot: f64) -> f64 {
+        match self {
+            Self::ContractualFixed {
+                domestic_per_foreign,
+            } => domestic_per_foreign,
+            _ => spot,
+        }
+    }
+}
+
+pub(super) fn ah_delivery_parity(
+    c: &ResolvedConvertibleBond,
+    a_spot: f64,
+    choice: AhDualConversionChoice,
+    h_terms: &[ResolvedHConversionTerms],
+    h_spot: f64,
+    fx: f64,
+) -> Result<f64, CbPricingError> {
+    if c.closed_lifecycle() {
+        return Ok(0.);
+    }
+    let a = if choice == AhDualConversionChoice::HOnly {
+        0.
+    } else {
+        let (shares, cash) = crate::resolve::conversion_entitlement(
+            c,
+            c.valuation_date,
+            1.,
+            c.state.conversion_price,
+        )?;
+        shares * a_spot + cash
+    };
+    if choice == AhDualConversionChoice::AOnly {
+        return Ok(a);
+    }
+    let h = h_terms
+        .iter()
+        .rev()
+        .find(|t| t.effective_date <= c.valuation_date)
+        .ok_or_else(|| invalid("missing H conversion terms"))?;
+    let mark = conversion_cash(h.shares_per_unit, h_spot, fx, 1.) + h.fixed_domestic_cash_per_unit;
+    Ok(a.max(mark))
+}
+
 fn hybrid_report(
     c: &ResolvedConvertibleBond,
     m: &ConvertibleMarketSnapshot,
@@ -1075,25 +1128,8 @@ fn hybrid_report(
         max_jump_work: context.cfg.max_transport_work,
         ..Default::default()
     };
-    let result = delivery_engine_full(
-        c,
-        m,
-        None,
-        &cfg,
-        delivery,
-        clauses,
-        &[],
-        context.spreads(),
-        None,
-        Some(context),
-    )?;
-    let price = context.root(m, &result.value);
-    let cash = context.root(m, &result.cash);
-    let mut directional_kinks = [false; 32];
-    if context.covariance_knot.get() {
-        context.left_direction.set(true);
-        context.bases.borrow_mut().clear();
-        let left = delivery_engine_full(
+    let run = || {
+        delivery_engine_full(
             c,
             m,
             None,
@@ -1104,7 +1140,28 @@ fn hybrid_report(
             context.spreads(),
             None,
             Some(context),
-        )?;
+        )
+    };
+    let mut result = run()?;
+    let settled = c.closed_lifecycle();
+    let (price, cash) = if settled {
+        (jc(0.), jc(0.))
+    } else {
+        (
+            context.root(m, &result.value),
+            context.root(m, &result.cash),
+        )
+    };
+    if !price.all_lanes_finite() || !cash.all_lanes_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    let mut directional_kinks = [false; 32];
+    if context.covariance_knot.get() {
+        context.left_direction.set(true);
+        context.bases.borrow_mut().clear();
+        let left = run()?;
+        result.rollbacks += left.rollbacks;
+        result.steps = context.steps.get();
         let lp = context.root(m, &left.value);
         let lc = context.root(m, &left.cash);
         for j in 0..context.risk.len() {
@@ -1119,59 +1176,32 @@ fn hybrid_report(
         ..Default::default()
     };
     let mut valuation = price_with_callback(c, m, &request, &|c, _, d| {
-        let mut components = delivery_components(c, d, &result);
-        components.0 = price.val;
-        components.1 = cash.val;
-        components.2 = price.val - cash.val;
-        components.3.capability.mode =
-            "two-factor delivery transport with common-default domestic measure".into();
-        Ok(components)
+        Ok(result.components_at(
+            c,
+            d,
+            price,
+            cash,
+            "two-factor delivery transport with common-default domestic measure",
+        ))
     })?;
-    let domestic_parity = match context.kind {
-        HybridKind::Cross(x) => {
-            c.state.conversion_ratio / x.conversion_fx_dom_per_for
-                * m.spot
-                * match x.fx_settlement {
-                    DeliveryFxSettlement::ContractualFixed {
-                        domestic_per_foreign,
-                    } => domestic_per_foreign,
-                    _ => x.fx_spot_dom_per_for,
-                }
-        }
-        HybridKind::Ah(x) => {
-            let (shares, cash) = crate::resolve::conversion_entitlement(
-                c,
-                c.valuation_date,
-                1.0,
-                c.state.conversion_price,
-            )?;
-            let a = shares * m.spot + cash;
-            let h = x
-                .h_conversion_terms
-                .iter()
-                .rev()
-                .find(|t| t.effective_date <= c.valuation_date)
-                .map_or(0.0, |t| {
-                    t.shares_per_unit
-                        * x.h_spot_hkd
-                        * match x.h_fx_settlement {
-                            DeliveryFxSettlement::ContractualFixed {
-                                domestic_per_foreign,
-                            } => domestic_per_foreign,
-                            _ => x.fx_spot_cny_per_hkd,
-                        }
-                        + t.fixed_domestic_cash_per_unit
-                });
-            match x.choice {
-                AhDualConversionChoice::AOnly => a,
-                AhDualConversionChoice::HOnly => h,
-                AhDualConversionChoice::BestOfAOrH => a.max(h),
-            }
-        }
+    let conversion = match context.kind {
+        HybridKind::Cross(_) if settled => 0.,
+        HybridKind::Cross(x) => conversion_cash(
+            c.state.conversion_ratio,
+            m.spot,
+            x.fx_settlement.mark(x.fx_spot_dom_per_for),
+            x.conversion_fx_dom_per_for,
+        ),
+        HybridKind::Ah(x) => ah_delivery_parity(
+            c,
+            m.spot,
+            x.choice,
+            x.h_conversion_terms,
+            x.h_spot_hkd,
+            x.h_fx_settlement.mark(x.fx_spot_cny_per_hkd),
+        )?,
     };
-    valuation.parity = domestic_parity * 100.0 / c.spec.spec.face_per_unit;
-    valuation.premium =
-        valuation.model_price * 100.0 / c.spec.spec.face_per_unit - valuation.parity;
+    domestic_quotes(&mut valuation, c, conversion)?;
     use HybridDeliveryRiskParameter::*;
     for (p, field) in [
         (PrimarySpot, &mut valuation.greeks.delta),
@@ -1193,6 +1223,9 @@ fn hybrid_report(
             .iter()
             .enumerate()
             .map(|(j, p)| {
+                if settled {
+                    return DeliveryDerivativeStatus::SmoothBranch;
+                }
                 let boundary = match p {
                     PrimaryVolatility => m
                         .equity_surface
@@ -1308,36 +1341,15 @@ pub fn price_ah_dual_listed_cb_with_delivery_and_tangents(
 ) -> Result<HybridDeliveryTangentReport, CbPricingError> {
     validate_hybrid_numerics(config.numerics)?;
     validate_curve(config.hkd_discount_curve, m.valuation_date)?;
+    require_ah_currency(c)?;
     if config.choice != AhDualConversionChoice::HOnly {
         validate_hybrid_schedule(c, config.a_schedule, clauses)?;
     }
     if config.choice != AhDualConversionChoice::AOnly {
         validate_hybrid_schedule(c, config.h_schedule, clauses)?;
     }
-    let r = &config.correlations;
-    for i in 0..3 {
-        for j in 0..3 {
-            if !r[i][j].is_finite()
-                || r[i][j].abs() > 1.0
-                || (r[i][j] - r[j][i]).abs() > 1e-12
-                || (i == j && r[i][j] != 1.0)
-            {
-                return Err(invalid(
-                    "A/H/FX matrix must be symmetric with unit diagonal",
-                ));
-            }
-        }
-    }
-    let determinant = 1.0 + 2.0 * r[0][1] * r[0][2] * r[1][2]
-        - r[0][1].powi(2)
-        - r[0][2].powi(2)
-        - r[1][2].powi(2);
-    if determinant < -1e-12 {
-        return Err(invalid("A/H/FX correlation matrix is not PSD"));
-    }
-    let mut proxy = m.clone();
-    proxy.borrow_curve = Some(config.h_carry_curve.clone());
-    proxy.validate()?;
+    let determinant = validate_ah_correlations(&config.correlations, 1e-12)?;
+    config.h_carry_curve.validate_nodes()?;
     if !positive(config.h_spot_hkd)
         || !positive(config.fx_spot_cny_per_hkd)
         || !nonnegative(config.h_volatility)
@@ -1710,6 +1722,12 @@ pub(super) fn action_floor_shadow(
 }
 
 pub(super) trait DeliveryTransport {
+    fn valuation_quote(&self) -> Option<rolling_delivery::ValuationQuote<'_>> {
+        None
+    }
+    fn uses_primary_conversion(&self) -> bool {
+        true
+    }
     fn conversion_enabled(&self) -> bool {
         true
     }
@@ -1789,6 +1807,9 @@ pub(super) trait DeliveryTransport {
     }
 }
 impl DeliveryTransport for HybridContext<'_> {
+    fn uses_primary_conversion(&self) -> bool {
+        !matches!(self.kind, HybridKind::Ah(c) if c.choice == AhDualConversionChoice::HOnly)
+    }
     fn dimensions(&self) -> usize {
         self.dimensions()
     }

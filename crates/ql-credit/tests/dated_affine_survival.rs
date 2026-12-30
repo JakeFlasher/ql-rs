@@ -51,6 +51,35 @@ fn close(x: f64, y: f64, tol: f64) {
     assert!((x - y).abs() <= tol, "{x:.17e} vs {y:.17e} ({tol:.2e})");
 }
 #[test]
+fn flat_shift_third_derivatives_match_survival_density_and_weighted_interval_cash() {
+    use ql_ad::{Jet1, Real};
+    type J = Jet1<Dual2<1>>;
+    let z = J::zero();
+    let h = J::variable(Dual2::variable(0.02, 0));
+    let model = DatedAffineSurvival::from_shift(
+        origin(),
+        DayCounter::Act365Fixed,
+        CirIntensity {
+            x0: z,
+            kappa: z,
+            theta: z,
+            sigma: z,
+        },
+        vec![(origin(), h)],
+        AffineTail::Flat,
+    )
+    .unwrap();
+    let at = model.at_times(0., 3., Alive).unwrap();
+    let s = (-0.06_f64).exp();
+    close(at.survival.dv.d2[0][0], -27. * s, 2e-14);
+    close(at.default_probability.dv.d2[0][0], 27. * s, 2e-14);
+    close(at.default_density.dv.d2[0][0], 9. * (3. - 0.06) * s, 2e-14);
+    let leg = model.interval_times(0., 1., 3., Alive).unwrap();
+    let amount = leg.weighted_mass(J::from_f64(1e8)).unwrap();
+    close(amount.dv.d2[0][0] / 1e8, 27. * s - (-0.02_f64).exp(), 2e-14);
+}
+
+#[test]
 fn raw_state_survival_tower_spot_hazard_and_timed_cash() {
     let p = explicit();
     let a = origin();
@@ -483,4 +512,103 @@ fn underflowed_survival_transports_density_and_interval_mass_risk() {
     let f = later.default_probability(1., 2.);
     let root = (-400.5_f64).exp() * huge;
     close(f.d2[0][0], -root * root, 2e-14 * root * root);
+}
+
+#[test]
+fn adjacent_market_knots_do_not_change_width_after_conditioning() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let end = 1_f64;
+    let knot = end.next_down();
+    let rate = J::variable(1., 0) / (end - knot);
+    let market = SurvivalProbabilityCurve::new(origin(), vec![knot, end], vec![c(0.), rate]);
+    let p = CirIntensity {
+        x0: c(0.),
+        theta: c(0.),
+        kappa: c(0.),
+        sigma: c(0.),
+    };
+    let fit = DatedAffineSurvival::fit_market(
+        DayCounter::Act365Fixed,
+        p,
+        market.clone(),
+        AffineTail::Reject,
+    )
+    .unwrap();
+    let tc = DatedAffineSurvival::time_changed_market(
+        DayCounter::Act365Fixed,
+        CirIntensity { x0: c(1.), ..p },
+        market,
+        AffineTail::Reject,
+    )
+    .unwrap();
+    for start in [0., f64::EPSILON / 4., 0.5, knot] {
+        assert_eq!(
+            tc.operational_span(start, end).unwrap().into_parts(),
+            J::variable(1., 0).into_parts()
+        );
+        for law in [&fit, &tc] {
+            let at = law.at_times(start, end, Alive).unwrap();
+            assert_eq!(
+                at.log_survival.into_parts(),
+                (-J::variable(1., 0)).into_parts()
+            );
+            let pd = law
+                .interval_times(start, start, end, Alive)
+                .unwrap()
+                .mass()
+                .unwrap();
+            close(pd.val, -(-1_f64).exp_m1(), 1e-15);
+            close(pd.d1[0], (-1_f64).exp(), 1e-15);
+            close(pd.d2[0][0], -(-1_f64).exp(), 1e-15);
+        }
+    }
+}
+
+#[test]
+fn failed_affine_fit_and_interval_preserve_the_callers_tape() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    let _guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(0.1));
+    let c = TapeVar::from_f64;
+    let p = CirIntensity {
+        x0: c(0.),
+        kappa: c(0.5),
+        theta: c(0.04),
+        sigma: c(0.25),
+    };
+    let market = SurvivalProbabilityCurve::new(origin(), vec![1., 2.], vec![x, c(0.)]);
+    TapeScope::set_mark();
+    let state = || TapeScope::with_active(|t| (t.len(), t.mark()));
+    let before = state();
+    assert!(matches!(
+        DatedAffineSurvival::fit_market(DayCounter::Act365Fixed, p, market, AffineTail::Reject),
+        Err(E::NegativeShift)
+    ));
+    assert_eq!(state(), before);
+    let a = origin();
+    let law = DatedAffineSurvival::from_shift(
+        a,
+        DayCounter::Act365Fixed,
+        p,
+        vec![(a, x), (a.add_days(365), c(0.05))],
+        AffineTail::Reject,
+    )
+    .unwrap();
+    let price = law.at_times(0., 1., Alive).unwrap().survival;
+    let before = state();
+    assert!(matches!(
+        law.interval_times(0., 0.5, 2., Alive),
+        Err(E::Range)
+    ));
+    assert_eq!(state(), before);
+    assert!(matches!(
+        law.interval_dates(a, a.add_days(180), a.add_days(366), Alive),
+        Err(E::Range)
+    ));
+    assert_eq!(state(), before);
+    assert!(law.default_probability(0.5, 2.).val().is_nan());
+    assert_eq!(state(), before);
+    let g = TapeScope::gradient_from(price);
+    close(g.gradient(x), -0.5 * price.val(), 2e-15);
 }

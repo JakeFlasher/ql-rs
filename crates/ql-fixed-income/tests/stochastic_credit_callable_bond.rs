@@ -5,7 +5,8 @@ use ql_fixed_income::{
     LgmCallableBondCallPutEvent, LgmCallableBondCoupon, LgmCallableBondCreditMode,
     LgmCallableBondModel, LgmCallableBondRollbackMethod, LgmCallableBondSpec,
     NumericLgmCallableBondConfig, NumericLgmCallableBondEngine, SsrdRateCreditModel,
-    StochasticCreditBondError, StochasticCreditCallPutEvent, StochasticCreditCallableBondEngine,
+    StochasticCreditBondError, StochasticCreditBondOasReport, StochasticCreditBondValuation,
+    StochasticCreditCallPutEvent, StochasticCreditCallableBondEngine,
     StochasticCreditCallableBondSpec, StochasticCreditMcConfig, StochasticCreditPdeConfig,
     StochasticCreditRecoveryMode, SurvivalCalibrationMode,
     price_stochastic_credit_bond_analytical_zero_corr, price_stochastic_credit_bond_mc,
@@ -2830,5 +2831,580 @@ fn immediate_cash_k0_exercise_kexp0_option_and_cross_dc_survival() {
         0.0,
         1e-10,
         "m>1 FRT OTM collapsed future call must not spuriously exercise",
+    );
+}
+
+fn one_cash(date: Date, amount: f64) -> StochasticCreditCallableBondSpec<f64> {
+    StochasticCreditCallableBondSpec::new(
+        vec![],
+        date,
+        amount,
+        amount,
+        DayCounter::Act365Fixed,
+        vec![],
+    )
+    .unwrap()
+}
+
+fn deterministic_engine(
+    mode: StochasticCreditRecoveryMode,
+) -> StochasticCreditCallableBondEngine<f64> {
+    StochasticCreditCallableBondEngine::new(
+        SsrdRateCreditModel::new_constant(0.05, 0., 0.3, 0., 0., 0., 0.).unwrap(),
+        StochasticCreditPdeConfig {
+            nx: 21,
+            ny: 19,
+            steps_per_year: 8,
+            recovery_mode: mode,
+            ..StochasticCreditPdeConfig::default()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn ssrd_discount_and_recovery_follow_their_own_dated_curves() {
+    let origin = d(2025, 1, 1);
+    let include_last = DayCounter::Act360IncludeLast;
+    let european = DayCounter::Thirty360(Thirty360Convention::European);
+    for (dc, start, end, rate, expected) in [
+        (
+            include_last,
+            d(2025, 1, 2),
+            d(2025, 1, 3),
+            0.10,
+            100. * (-0.1_f64 / 360.).exp(),
+        ),
+        (
+            DayCounter::Act365Fixed,
+            d(2025, 1, 30),
+            d(2025, 1, 31),
+            0.,
+            100.,
+        ),
+    ] {
+        let bond = one_cash(end, 100.);
+        let rf = FlatForwardCurve::with_day_counter(origin, rate, dc.clone());
+        let credit = BondCreditCurve::FlatHazardRate {
+            reference_date: start,
+            hazard_rate: 1.,
+            day_counter: european.clone(),
+        };
+        // The second interval has no default risk, despite a positive discount time.
+        let cc = if rate == 0. { Some(&credit) } else { None };
+        for mode in [
+            StochasticCreditRecoveryMode::RecoveryOfTreasury,
+            StochasticCreditRecoveryMode::RecoveryOfPar,
+        ] {
+            let engine = deterministic_engine(mode);
+            let analytical = price_stochastic_credit_bond_analytical_zero_corr(
+                &engine.model,
+                &bond,
+                start,
+                &rf,
+                &dc,
+                0.,
+                cc,
+                1.,
+                mode,
+            )
+            .unwrap();
+            let pde = engine.price(&bond, start, &rf, &dc, 0., cc, 1.).unwrap();
+            let mc = price_stochastic_credit_bond_mc(
+                &engine.model,
+                &bond,
+                start,
+                &rf,
+                &dc,
+                0.,
+                cc,
+                1.,
+                &StochasticCreditMcConfig {
+                    num_paths: 17,
+                    recovery_mode: mode,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for price in [analytical.dirty_npv, pde.dirty_npv, mc.dirty_npv] {
+                assert_close(price, expected, 1e-10, "independent market clocks");
+            }
+        }
+    }
+}
+
+#[test]
+fn ssrd_same_model_time_preserves_the_coupon_exercise_order() {
+    let start = d(2025, 1, 29);
+    let end = d(2025, 1, 31);
+    let dc = DayCounter::Thirty360(Thirty360Convention::European);
+    let rf = FlatForwardCurve::with_day_counter(start, 0., dc.clone());
+    let engine = deterministic_engine(StochasticCreditRecoveryMode::RecoveryOfPar);
+    let mut bond = one_cash(end, 100.);
+    bond.coupons.push(LgmCallableBondCoupon {
+        accrual_start: d(2024, 1, 31),
+        accrual_end: end,
+        payment_date: end,
+        amount: 5.,
+        notional: 100.,
+    });
+    for (call_date, expected) in [(d(2025, 1, 30), 70.), (end, 75.)] {
+        bond.events = vec![StochasticCreditCallPutEvent::bermudan_call(
+            call_date,
+            LgmCallPutPriceQuote::Dirty(70.),
+        )];
+        let value = engine.price(&bond, start, &rf, &dc, 0., None, 0.).unwrap();
+        assert_close(
+            value.dirty_npv,
+            expected,
+            1e-10,
+            "call in chronological order",
+        );
+        assert_close(
+            value.straight_bond_dirty_npv,
+            105.,
+            1e-10,
+            "coupon payable at redemption",
+        );
+    }
+}
+
+#[test]
+fn ssrd_expiry_without_rate_time_still_knocks_out_before_payment_of_strike() {
+    let start = d(2025, 1, 30);
+    let expiry = d(2025, 1, 31);
+    let end = d(2025, 2, 28);
+    let dc = DayCounter::Thirty360(Thirty360Convention::European);
+    let rf = FlatForwardCurve::with_day_counter(start, 0., dc.clone());
+    let credit = piecewise_credit(start, vec![1. / 365., 1.], vec![2., 0.]);
+    let engine = deterministic_engine(StochasticCreditRecoveryMode::RecoveryOfPar);
+    let config = StochasticCreditMcConfig {
+        num_paths: 17,
+        ..Default::default()
+    };
+    let expected = 20. * (-2.0_f64 / 365.).exp();
+    for (call, strike) in [(true, 80.), (false, 120.)] {
+        let option = EuropeanRiskyBondOptionSpec::new(
+            one_cash(end, 100.),
+            expiry,
+            LgmCallPutPriceQuote::Dirty(strike),
+            call,
+        )
+        .unwrap();
+        let pde = engine
+            .price_european_option(&option, start, &rf, &dc, 0., Some(&credit), 0.)
+            .unwrap();
+        let mc = price_stochastic_credit_bond_option_mc(
+            &engine.model,
+            &option,
+            start,
+            &rf,
+            &dc,
+            0.,
+            Some(&credit),
+            0.,
+            &config,
+        )
+        .unwrap();
+        assert_close(pde, expected, 1e-10, "PDE knockout");
+        assert_close(mc.dirty_npv, expected, 1e-10, "MC knockout");
+        assert_eq!(mc.num_paths, 17);
+    }
+    let model = SsrdRateCreditModel::new_constant(0.05, 0.01, 0.3, 0.02, 0.1, 0.02, 0.2).unwrap();
+    let mut bond = one_cash(end, 100.);
+    let price = |b: &StochasticCreditCallableBondSpec<f64>| {
+        price_stochastic_credit_bond_mc(&model, b, start, &rf, &dc, 0., None, 0., &config).unwrap()
+    };
+    let base = price(&bond);
+    bond.coupons.push(LgmCallableBondCoupon {
+        accrual_start: start,
+        accrual_end: expiry,
+        payment_date: expiry,
+        amount: 0.,
+        notional: 100.,
+    });
+    assert_eq!(price(&bond), base, "a zero-time node consumes no RNG draws");
+}
+
+#[test]
+fn ssrd_single_redemption_oas_is_independent_of_face_units() {
+    let start = d(2025, 1, 1);
+    let end = d(2026, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let rf = flat_rf(start, 0.);
+    let engine = deterministic_engine(StochasticCreditRecoveryMode::RecoveryOfPar);
+    for face in [100., 1e-20] {
+        let bond = one_cash(end, face);
+        let target = face * (-0.0125_f64).exp();
+        let p = solve_stochastic_credit_bond_oas(
+            &engine,
+            &bond,
+            start,
+            &rf,
+            &dc,
+            None,
+            0.,
+            LgmCallPutPriceQuote::Dirty(target),
+            (-0.2, 0.2),
+        )
+        .unwrap();
+        assert_close(p.oas, 0.0125, 1e-12, "single redemption spread");
+        assert_close(p.oad, 1., 1e-7, "single redemption duration");
+        assert_close(p.oac, 1., 1e-5, "single redemption convexity");
+    }
+}
+
+#[test]
+fn ssrd_zero_rate_recovery_of_par_preserves_default_mass_at_high_hazard() {
+    let start = d(2025, 1, 1);
+    let bond = one_cash(d(2026, 1, 1), 100.);
+    let dc = DayCounter::Act365Fixed;
+    let rf = flat_rf(start, 0.);
+    let mode = StochasticCreditRecoveryMode::RecoveryOfPar;
+    let engine = deterministic_engine(mode);
+    for hazard in [50., 100., 500.] {
+        let cc = flat_credit(start, hazard);
+        let price = price_stochastic_credit_bond_analytical_zero_corr(
+            &engine.model,
+            &bond,
+            start,
+            &rf,
+            &dc,
+            0.,
+            Some(&cc),
+            0.4,
+            mode,
+        )
+        .unwrap()
+        .dirty_npv;
+        assert_close(price, 40. + 60. * (-hazard).exp(), 2e-11, "zero-rate FRP");
+    }
+}
+
+#[test]
+fn ssrd_exercise_preserves_scaled_strikes_and_rejects_crossed_terms() {
+    let as_of = d(2025, 1, 2);
+    let maturity = d(2026, 1, 2);
+    let dc = DayCounter::Act365Fixed;
+    let curve = flat_rf(as_of, 0.);
+    let mut engine = deterministic_engine(StochasticCreditRecoveryMode::RecoveryOfPar);
+    let mut bond = make_ssrd_bond(as_of, maturity, 1e-20, 0., vec![]);
+    bond.coupons[0].amount = -1.;
+    assert!(bond.accrued_interest_at(d(2025, 3, 5)).is_err());
+    bond.coupons[0].amount = 0.;
+    bond.events = vec![
+        StochasticCreditCallPutEvent::bermudan_call(maturity, LgmCallPutPriceQuote::Clean(0.8e-20)),
+        StochasticCreditCallPutEvent::bermudan_put(maturity, LgmCallPutPriceQuote::Clean(0.9e-20)),
+    ];
+    assert!(
+        engine
+            .price(&bond, as_of, &curve, &dc, 0., None, 0.)
+            .is_err()
+    );
+    for face in [1e-200, 1., 1e200] {
+        let bond = make_ssrd_bond(
+            as_of,
+            maturity,
+            face,
+            0.,
+            vec![StochasticCreditCallPutEvent::bermudan_call(
+                maturity,
+                LgmCallPutPriceQuote::Clean(0.8 * face),
+            )],
+        );
+        engine.config.smooth_exercise_eps = Some(0.1 * face);
+        let price = engine
+            .price(&bond, as_of, &curve, &dc, 0., None, 0.)
+            .unwrap();
+        assert_close(
+            price.dirty_npv / face,
+            0.5 * (1.8 - 0.2_f64.hypot(0.1)),
+            1e-12,
+            "smoothed redemption",
+        );
+    }
+}
+
+#[test]
+fn market_value_recovery_retains_small_representable_credit_losses() {
+    let a = d(2025, 1, 1);
+    let h = 2.0_f64.powi(-50);
+    let face = 2.0_f64.powi(54);
+    let mode = StochasticCreditRecoveryMode::RecoveryOfMarketValue;
+    let pv = price_stochastic_credit_bond_analytical_zero_corr(
+        &deterministic_engine(mode).model,
+        &one_cash(a.add_days(365), face),
+        a,
+        &flat_rf(a, 0.),
+        &DayCounter::Act365Fixed,
+        0.,
+        Some(&flat_credit(a, h)),
+        0.5,
+        mode,
+    )
+    .unwrap();
+    assert_eq!(face - pv.dirty_npv, face - face * (-0.5 * h).exp());
+}
+
+fn close(observed: f64, expected: f64, tol: f64) {
+    assert!(
+        (observed - expected).abs() <= tol,
+        "{observed:.16e} != {expected:.16e}"
+    );
+}
+
+struct Issue<T: Real> {
+    as_of: Date,
+    exercise: Date,
+    engine: StochasticCreditCallableBondEngine<T>,
+    bond: StochasticCreditCallableBondSpec<T>,
+    rf: FlatForwardCurve<T>,
+    hazard: BondCreditCurve<T>,
+}
+
+impl<T: Real> Issue<T> {
+    fn new(rate: T, h: f64, rho: f64, face: f64, strike: f64, call: bool) -> Self {
+        let as_of = Date::from_ymd(2024, 1, 1).unwrap();
+        let maturity = Date::from_ymd(2027, 1, 1).unwrap();
+        let exercise = Date::from_ymd(2025, 7, 1).unwrap();
+        let c = T::from_f64;
+        let model = SsrdRateCreditModel::new_constant(
+            c(0.05),
+            c(0.012),
+            c(0.35),
+            c(h),
+            c(0.12),
+            c(h),
+            c(rho),
+        )
+        .unwrap();
+        let engine = StochasticCreditCallableBondEngine::new(
+            model,
+            StochasticCreditPdeConfig {
+                nx: 19,
+                ny: 15,
+                steps_per_year: 8,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let right = if call {
+            StochasticCreditCallPutEvent::bermudan_call
+        } else {
+            StochasticCreditCallPutEvent::bermudan_put
+        };
+        let bond = StochasticCreditCallableBondSpec::from_fixed_schedule(
+            as_of,
+            maturity,
+            c(face),
+            c(0.058),
+            Frequency::Semiannual,
+            Arc::new(BitsetCalendar::null_calendar()),
+            BusinessDayConvention::Unadjusted,
+            DayCounter::Act365Fixed,
+            vec![right(
+                exercise,
+                LgmCallPutPriceQuote::Clean(c(face * strike / 100.0)),
+            )],
+        )
+        .unwrap();
+        let rf = FlatForwardCurve::new(as_of, rate);
+        let hazard = BondCreditCurve::FlatHazardRate {
+            reference_date: as_of,
+            hazard_rate: c(h),
+            day_counter: DayCounter::Act365Fixed,
+        };
+        Self {
+            as_of,
+            exercise,
+            engine,
+            bond,
+            rf,
+            hazard,
+        }
+    }
+
+    fn price(&self, spread: T) -> StochasticCreditBondValuation<T> {
+        self.engine
+            .price(
+                &self.bond,
+                self.as_of,
+                &self.rf,
+                &DayCounter::Act365Fixed,
+                spread,
+                Some(&self.hazard),
+                T::from_f64(0.4),
+            )
+            .unwrap()
+    }
+
+    fn standalone(&self, spread: T) -> T {
+        let mut bond = self.bond.clone();
+        let (strike, call) = match bond.events.pop().unwrap() {
+            StochasticCreditCallPutEvent::Call { strike, .. } => (strike, true),
+            StochasticCreditCallPutEvent::Put { strike, .. } => (strike, false),
+            _ => unreachable!(),
+        };
+        let option = EuropeanRiskyBondOptionSpec::new(bond, self.exercise, strike, call).unwrap();
+        self.engine
+            .price_european_option(
+                &option,
+                self.as_of,
+                &self.rf,
+                &DayCounter::Act365Fixed,
+                spread,
+                Some(&self.hazard),
+                T::from_f64(0.4),
+            )
+            .unwrap()
+    }
+
+    fn oas(&self, target: T, bracket: (f64, f64)) -> StochasticCreditBondOasReport<T> {
+        solve_stochastic_credit_bond_oas(
+            &self.engine,
+            &self.bond,
+            self.as_of,
+            &self.rf,
+            &DayCounter::Act365Fixed,
+            Some(&self.hazard),
+            T::from_f64(0.4),
+            LgmCallPutPriceQuote::Dirty(target),
+            bracket,
+        )
+        .unwrap()
+    }
+}
+
+#[test]
+fn inactive_right_leaves_the_straight_bond_and_its_risk_unchanged() {
+    let r = Dual2::<1>::variable(0.042, 0);
+    let mut issue = Issue::new(r, 0.018, -0.25, 100., 200., true);
+    let spread = Dual2::from_value(0.004);
+    let callable = issue.price(spread);
+    issue.bond.events.clear();
+    let plain = issue.price(spread).dirty_npv.into_parts();
+    assert_eq!(
+        callable.call_option_value.into_parts(),
+        Dual2::<1>::zero().into_parts()
+    );
+    assert_eq!(callable.straight_bond_dirty_npv.into_parts(), plain);
+    assert_eq!(callable.dirty_npv.into_parts(), plain);
+}
+
+#[test]
+fn one_coupon_date_right_matches_the_standalone_option_in_payment_units() {
+    for (r, h, rho, k, call) in [
+        (0.01, 0.168, -0.25, 100.5, true),
+        (0.042, 0.018, -0.75, 105., true),
+        (0.04, 0.12, -0.25, 75., false),
+        (0.01, 0.168, -0.25, 1., true),
+        (0.01, 0.168, -0.25, 200., false),
+    ] {
+        let issue = Issue::new(r, h, rho, 100., k, call);
+        let v = issue.price(0.004);
+        let isolated = issue.standalone(0.004);
+        let premium = if call {
+            v.call_option_value
+        } else {
+            v.put_option_value
+        };
+        assert!(premium >= -1e-8 && isolated >= -1e-8, "{v:?} {isolated}");
+        close(premium, isolated, 1e-10);
+        assert!(v.max_survival_calibration_error < 1e-12);
+        if k == 100.5 {
+            // Out-of-sample exercise on independent OU/Milstein paths, 1.57M paths.
+            close(premium, 0.00049, 0.00013);
+        }
+    }
+}
+
+#[test]
+fn stressed_call_reprices_its_oas_and_scales_with_the_cashflows() {
+    let mut normal = None;
+    for face in [100., 1e-5, 1e7] {
+        let issue = Issue::new(0.01, 0.168, -0.25, face, 100.5, true);
+        let v = issue.price(0.004);
+        let per_100 = v.call_option_value * 100. / face;
+        assert!(per_100 > 0.);
+        close(per_100, *normal.get_or_insert(per_100), 1e-10);
+        if face == 100. {
+            let quote = issue.oas(v.dirty_npv, (-0.02, 0.12));
+            close(quote.oas, 0.004, 1e-11);
+            close(quote.call_option_value, v.call_option_value, 1e-10);
+            close(quote.dirty_npv, v.dirty_npv, 1e-10);
+            // The same spread must also be admissible at the bracket endpoint.
+            let endpoint = issue.oas(v.dirty_npv, (-0.02, 0.004));
+            close(endpoint.oas, 0.004, 1e-12);
+            close(endpoint.call_option_value, v.call_option_value, 1e-10);
+            let shifted = |r| {
+                Issue::new(r, 0.168, -0.25, face, 100.5, true)
+                    .price(quote.oas)
+                    .dirty_npv
+            };
+            close(
+                quote.oad,
+                (shifted(0.0099) - shifted(0.0101)) / (0.0002 * v.dirty_npv),
+                1e-8,
+            );
+        }
+    }
+}
+
+#[test]
+fn stressed_call_derivatives_follow_the_final_mesh() {
+    let r = 0.01;
+    let h = 2e-6;
+    let price = |x| Issue::new(x, 0.168, -0.25, 100., 100.5, true).standalone(0.004);
+    let (dn, mid, up) = (price(r - h), price(r), price(r + h));
+    let issue = Issue::new(Dual2::<1>::variable(r, 0), 0.168, -0.25, 100., 100.5, true);
+    let result = issue.standalone(Dual2::from_value(0.004));
+    assert!(result.val > 0.);
+    close(result.val, mid, 1e-12);
+    close(result.d1[0], (up - dn) / (2. * h), 1e-7);
+    close(result.d2[0][0], (up + dn - 2. * mid) / (h * h), 1e-4);
+}
+
+#[test]
+fn isolated_rights_preserve_strike_order_and_discounted_put_call_parity() {
+    // At a coupon date the strike leg is killed on default before exercise.
+    let spread = 0.004;
+    for (rate, hazard, rho, strikes) in [
+        (0.01, 0.168, -0.25, [65., 85., 92., 95., 100.5, 120.]),
+        (
+            0.042,
+            0.018,
+            -0.75,
+            [90., 100., 103.275, 103.28, 105., 115.],
+        ),
+    ] {
+        let issue = |strike, call| Issue::new(rate, hazard, rho, 100., strike, call);
+        let reference = issue(0., true).standalone(spread);
+        let df = (-(rate + hazard + spread) * (547. / 365.)).exp();
+        let mut previous = reference;
+        for strike in strikes {
+            let call = issue(strike, true).standalone(spread);
+            let put = issue(strike, false).standalone(spread);
+            assert!(
+                call <= previous + 1e-12 && call >= -1e-12,
+                "K={strike}, {call} > {previous}"
+            );
+            close(call - put, reference - strike * df, 1e-10);
+            previous = call;
+        }
+    }
+}
+
+#[test]
+fn single_right_oas_inverts_price_slope_and_curvature() {
+    type D = Dual2<1>;
+    let issue = Issue::new(D::from_value(0.01), 0.168, -0.25, 100., 92., true);
+    let price = issue.price(D::variable(0.004, 0)).dirty_npv;
+    let spread = issue.oas(D::variable(price.val, 0), (-0.02, 0.12)).oas;
+    close(spread.val, 0.004, 1e-11);
+    close(spread.d1[0] * price.d1[0], 1., 1e-11);
+    close(
+        spread.d2[0][0] * price.d1[0] + spread.d1[0].powi(2) * price.d2[0][0],
+        0.,
+        1e-11,
     );
 }

@@ -6,22 +6,29 @@
 //! `pairwisevarianceswapengine.{hpp,cpp}`, `outperformanceoption.{hpp,cpp}`, and
 //! `analyticoutperformanceoptionengine.{hpp,cpp}`.
 
-use crate::variance_swap::{VarianceSwapStrikeQuote, replicate_variance_swap_fair_strike};
+use crate::dated_forward_quanto_vanilla::surface_time;
+use crate::variance_swap::{
+    VarianceSwapStrikeQuote, quoted_vega_amount, replicate_variance_swap_fair_strike,
+};
 use nalgebra::{DMatrix, Matrix4};
-use ql_ad::{Real, TapeScope, ift_lift_1d};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope, ift_lift_1d, sum_products};
 use ql_instruments::{
     CashflowDiscount, DatedCashflowError, DatedEquityMarketError, EquityVarianceCurve, OptionType,
 };
 use ql_math::quadrature::gauss_legendre;
-use ql_math::{brent_solve, probabilist_gauss_hermite};
-use ql_models::ql_curves::YieldTermStructure;
+use ql_math::scaled_math::{log_ratio, mul_ratio};
+use ql_math::{
+    brent_solve, correlated_difference_std_dev, normal_cdf_increment, probabilist_gauss_hermite,
+};
+use ql_models::ql_curves::{YieldTermStructure, curve_time};
 use ql_time::{Date, DayCounter};
-use ql_vol::{PiecewiseBlackVarianceSurface, PiecewiseSurfaceError, black76_undiscounted};
+use ql_vol::{
+    PiecewiseBlackVarianceSurface, PiecewiseSurfaceError, black76_undiscounted,
+    black76_with_difference,
+};
 use thiserror::Error;
 
 const PSD_EIG_TOL: f64 = 1e-10;
-const ZERO_VAR_TOL: f64 = 1e-30;
-const ONE_MINUS_RHO2_TOL: f64 = 1e-24;
 
 /// Errors returned by pairwise variance swap, dispersion swap, and outperformance option pricers.
 #[derive(Clone, Debug, PartialEq, Error)]
@@ -75,11 +82,7 @@ fn req_num<T: Real>(xs: &[T]) -> Result<()> {
         .ok_or(ErrKind::Numerical)
 }
 fn safe_sqrt<T: Real>(v: T) -> T {
-    if v.val() <= ZERO_VAR_TOL {
-        T::zero()
-    } else {
-        v.sqrt()
-    }
+    if v.val() <= 0. { T::zero() } else { v.sqrt() }
 }
 fn signed_abs<T: Real>(x: T) -> T {
     if x.val() >= 0.0 { x } else { -x }
@@ -87,15 +90,13 @@ fn signed_abs<T: Real>(x: T) -> T {
 
 fn surface_fwd_var<T: Real>(
     surf: &PiecewiseBlackVarianceSurface<T>,
+    start: Date,
+    end: Date,
     t1: f64,
     t2: f64,
 ) -> Result<T> {
-    let w2 = surf.total_variance_at_log_moneyness(T::from_f64(t2), T::zero())?;
-    let w1 = if t1 == 0.0 {
-        T::zero()
-    } else {
-        surf.total_variance_at_log_moneyness(T::from_f64(t1), T::zero())?
-    };
+    let w2 = surf.total_variance_at_log_moneyness(surface_time(surf, end, t2)?, T::zero())?;
+    let w1 = surf.total_variance_at_log_moneyness(surface_time(surf, start, t1)?, T::zero())?;
     let diff = w2 - w1;
     if !diff.all_lanes_finite() || diff.val() < -1e-12 {
         return Err(inv("negative surface forward variance"));
@@ -213,6 +214,10 @@ impl<T: Real> DatedPairwiseVarianceSwap<T> {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_and_check_gaps().map(|_| ())
+    }
+
+    fn validate_and_check_gaps(&self) -> Result<bool> {
         TapeScope::rollback_on_err(|| {
             let pos = [
                 self.strike_1,
@@ -246,14 +251,19 @@ impl<T: Real> DatedPairwiseVarianceSwap<T> {
                 || self.annualization_days <= 0.0
                 || vs.is_empty()
                 || vs.len() != lvs.len()
-                || vs.windows(2).any(|w| w[0] >= w[1])
-                || lvs.windows(2).any(|w| w[0] >= w[1])
-                || vs.iter().zip(lvs).any(|(&vd, &lvd)| lvd <= vd)
+                || vs[0] >= lvs[0]
                 || self.settlement_date < *lvs.last().unwrap();
             if bad_sched {
                 return Err(inv("invalid schedules, lag, or settlement_date"));
             }
-            Ok(())
+            let mut gaps = false;
+            for (s, e) in vs.windows(2).zip(lvs.windows(2)) {
+                if s[1] <= s[0] || e[1] <= e[0] || s[1] >= e[1] {
+                    return Err(inv("invalid schedules, lag, or settlement_date"));
+                }
+                gaps |= s[1] > e[0];
+            }
+            Ok(gaps)
         })
     }
 
@@ -275,6 +285,9 @@ impl<T: Real> DatedPairwiseVarianceSwap<T> {
 }
 
 /// Forward annualized variance source for [`AnalyticPairwiseVarianceSwapEngine`].
+/// Curves and ATM surfaces accrue over the union of unfinished windows.
+/// A smile strip quotes that whole remaining tenor once. Each contractual
+/// pair keeps its weight in the blend with the completed pairs.
 #[derive(Clone, Copy, Debug)]
 pub enum PairwiseForwardVolSource<'a, T: Real = f64> {
     ConstantVol(T),
@@ -289,37 +302,79 @@ pub enum PairwiseForwardVolSource<'a, T: Real = f64> {
     },
 }
 
-impl<'a, T: Real> PairwiseForwardVolSource<'a, T> {
-    fn annualized_var_and_vol(
-        &self,
-        as_of: Date,
-        start: Date,
-        end: Date,
-        clock: &DayCounter,
-    ) -> Result<(T, T)> {
-        if end <= start || start < as_of {
-            return Err(inv("invalid forward variance window"));
+struct ForwardWindow {
+    start: Date,
+    end: Date,
+    t1: f64,
+    t2: f64,
+}
+
+// The usual overlapping or contiguous schedule needs no allocation.
+struct ForwardWindows {
+    earlier: Vec<ForwardWindow>,
+    last: ForwardWindow,
+    tau: f64,
+}
+
+fn forward_windows<T: Real>(
+    swap: &DatedPairwiseVarianceSwap<T>,
+    as_of: Date,
+    clock: &DayCounter,
+    mut first: usize,
+    gaps: bool,
+) -> Result<ForwardWindows> {
+    let starts = &swap.valuation_schedule;
+    let ends = &swap.lagged_valuation_schedule;
+    let mut earlier = Vec::new();
+    let mut tau = 0.;
+    loop {
+        let start = starts[first].max(as_of);
+        if gaps {
+            first += 1;
+            while first < starts.len() && starts[first] <= ends[first - 1] {
+                first += 1;
+            }
+        } else {
+            first = starts.len();
         }
-        let t1 = clock.year_fraction(as_of, start, None, None);
-        let t2 = clock.year_fraction(as_of, end, None, None);
-        let tau = t2 - t1;
-        if !t1.is_finite() || !t2.is_finite() || tau <= 0.0 {
+        let end = ends[first - 1];
+        let t1 = curve_time(clock, as_of, start);
+        let t2 = curve_time(clock, as_of, end);
+        if !t1.is_finite() || !t2.is_finite() || t2 <= t1 {
             return Err(inv("non-positive forward variance tau"));
         }
+        tau += t2 - t1;
+        let last = ForwardWindow { start, end, t1, t2 };
+        if first == starts.len() {
+            return Ok(ForwardWindows { earlier, last, tau });
+        }
+        earlier.push(last);
+    }
+}
+
+impl<T: Real> PairwiseForwardVolSource<'_, T> {
+    fn annualized_var_and_vol(&self, windows: &ForwardWindows) -> Result<(T, T)> {
+        let tau = windows.tau;
         match *self {
             Self::ConstantVol(vol) => {
                 req_nonneg(&[vol], "constant volatility >= 0")?;
                 Ok((vol * vol, vol))
             }
-            Self::VarianceCurve(vc) => {
-                let var = vc.variance_increment(start, end)? / tau;
+            Self::VarianceCurve(_) | Self::AtmVolSurface(_) => {
+                let mut total = T::zero();
+                for &ForwardWindow { start, end, t1, t2 } in
+                    windows.earlier.iter().chain([&windows.last])
+                {
+                    total += match *self {
+                        Self::VarianceCurve(vc) => vc.variance_increment(start, end)?,
+                        Self::AtmVolSurface(surf) => surface_fwd_var(surf, start, end, t1, t2)?,
+                        _ => unreachable!(),
+                    };
+                }
+                let var = total / tau;
                 if !var.all_lanes_finite() || var.val() < 0.0 {
                     return Err(ErrKind::Numerical);
                 }
-                Ok((var, safe_sqrt(var)))
-            }
-            Self::AtmVolSurface(surf) => {
-                let var = surface_fwd_var(surf, t1, t2)? / tau;
                 Ok((var, safe_sqrt(var)))
             }
             Self::CarrMadanStrip {
@@ -450,6 +505,34 @@ fn lookup_fixing<T: Real>(
     Err(ErrKind::MissingFixing(d))
 }
 
+// Price baskets can overflow in quotation units even when their return is
+// small. Keep the two dates in the same binary units for a near-zero move.
+fn basket_return<T: Real>(w: [T; 2], p: [T; 2], q: [T; 2]) -> T {
+    let value = |x: [T; 2]| w[0].val() * x[0].val() + w[1].val() * x[1].val();
+    let (a, b) = (value(p), value(q));
+    if a.is_normal() && b.is_normal() && (b - a).abs() > 1e-8 * a {
+        return log_ratio(w[0] * q[0] + w[1] * q[1], w[0] * p[0] + w[1] * p[1]);
+    }
+    let unit = |x: [T; 2]| {
+        let e = |i: usize| (Wide::from_f64(w[i].val()) * x[i].val()).exp2;
+        Wide::from_f64(1.).scale_exp2(-e(0).max(e(1)))
+    };
+    let (u, v) = (unit(p), unit(q));
+    let denom = sum_products(&[(u, [w[0], p[0]]), (u, [w[1], p[1]])]);
+    if (u.exp2 - v.exp2).abs() <= 1 {
+        let diff = sum_products(&[
+            (u, [w[0], q[0]]),
+            (u, [w[1], q[1]]),
+            (-u, [w[0], p[0]]),
+            (-u, [w[1], p[1]]),
+        ]);
+        (diff / denom).ln_1p()
+    } else {
+        let num = sum_products(&[(v, [w[0], q[0]]), (v, [w[1], q[1]])]);
+        log_ratio(num, denom) + (u.exp2 - v.exp2) as f64 * std::f64::consts::LN_2
+    }
+}
+
 /// Analytical pricing engine for [`DatedPairwiseVarianceSwap`] (`QuantExt::PairwiseVarianceSwapEngine`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AnalyticPairwiseVarianceSwapEngine;
@@ -463,7 +546,7 @@ impl AnalyticPairwiseVarianceSwapEngine {
         market: &PairwiseVarianceSwapMarket<'_, T>,
     ) -> Result<PairwiseVarianceSwapValuation<T>> {
         TapeScope::rollback_on_err(|| {
-            swap.validate()?;
+            let gaps = swap.validate_and_check_gaps()?;
             req_finite(&[market.correlation], "pairwise correlation finite")?;
             if market.correlation.val().abs() > 1.0 {
                 return Err(noarb("pairwise correlation outside [-1, 1]"));
@@ -478,26 +561,27 @@ impl AnalyticPairwiseVarianceSwapEngine {
                 CashflowDiscount::new(discount_curve, clock, as_of)?.at(swap.settlement_date)?;
 
             let (mut sq, mut realized_obs) = (z3, 0usize);
+            let mut cross = T::zero();
             for (&vd, &lvd) in swap
                 .valuation_schedule
                 .iter()
                 .zip(&swap.lagged_valuation_schedule)
             {
                 if lvd > as_of {
-                    continue;
+                    break;
                 }
                 let p1 = lookup_fixing(market.fixings_1, vd, as_of, market.spot_1)?;
                 let lp1 = lookup_fixing(market.fixings_1, lvd, as_of, market.spot_1)?;
                 let p2 = lookup_fixing(market.fixings_2, vd, as_of, market.spot_2)?;
                 let lp2 = lookup_fixing(market.fixings_2, lvd, as_of, market.spot_2)?;
-                let (r1, r2) = ((lp1 / p1).ln(), (lp2 / p2).ln());
+                let (r1, r2) = (log_ratio(lp1, p1), log_ratio(lp2, p2));
                 let rb = match swap.basket_convention {
                     PairwiseBasketReturnConvention::WeightedLogReturn => {
+                        cross += r1 * r2;
                         swap.weight_1 * r1 + swap.weight_2 * r2
                     }
                     PairwiseBasketReturnConvention::WeightedPriceLogReturn => {
-                        let num = swap.weight_1 * lp1 + swap.weight_2 * lp2;
-                        (num / (swap.weight_1 * p1 + swap.weight_2 * p2)).ln()
+                        basket_return([swap.weight_1, swap.weight_2], [p1, p2], [lp1, lp2])
                     }
                 };
                 sq[0] += r1 * r1;
@@ -513,20 +597,15 @@ impl AnalyticPairwiseVarianceSwapEngine {
             };
 
             let (fut, fut_v1, fut_v2) = if realized_obs < total_obs {
-                let fwd_start = as_of.max(swap.valuation_schedule[0]);
-                let fwd_end = *swap.lagged_valuation_schedule.last().unwrap();
-                let (fv1, s1) = market
-                    .forward_vol_1
-                    .annualized_var_and_vol(as_of, fwd_start, fwd_end, clock)?;
-                let (fv2, s2) = market
-                    .forward_vol_2
-                    .annualized_var_and_vol(as_of, fwd_start, fwd_end, clock)?;
+                let windows = forward_windows(swap, as_of, clock, realized_obs, gaps)?;
+                let (fv1, s1) = market.forward_vol_1.annualized_var_and_vol(&windows)?;
+                let (fv2, s2) = market.forward_vol_2.annualized_var_and_vol(&windows)?;
                 let fvb = if let Some(bsk) = market.basket_forward_vol {
-                    let (bv, _) = bsk.annualized_var_and_vol(as_of, fwd_start, fwd_end, clock)?;
+                    let (bv, _) = bsk.annualized_var_and_vol(&windows)?;
                     let u1v = swap.weight_1.val() * s1.val();
                     let u2v = swap.weight_2.val() * s2.val();
                     let (lo, hi) = ((u1v - u2v).powi(2), (u1v + u2v).powi(2));
-                    let tol = 1e-9 * (1.0 + hi);
+                    let tol = 1e-9 * hi;
                     if bv.val() < lo - tol || bv.val() > hi + tol {
                         return Err(noarb("basket forward var outside [-1, 1]"));
                     }
@@ -548,21 +627,33 @@ impl AnalyticPairwiseVarianceSwapEngine {
             } else {
                 (safe_sqrt(tot[0]), safe_sqrt(tot[1]))
             };
-            let denom = swap.weight_1 * swap.weight_2 * tv1 * tv2 * 2.0;
-            let rho_hat = if denom.val() <= ZERO_VAR_TOL {
+            let weighted_logs =
+                swap.basket_convention == PairwiseBasketReturnConvention::WeightedLogReturn;
+            let rho_hat = if tv1.val() == 0. || tv2.val() == 0. {
                 if realized_obs == total_obs {
                     z
                 } else {
                     market.correlation
                 }
+            } else if weighted_logs
+                && (market.basket_forward_vol.is_none() || realized_obs == total_obs)
+            {
+                // Inverting basket variance subtracts diagonal squares and
+                // can discard all covariance when a leg is small.
+                if realized_obs == 0 {
+                    market.correlation
+                } else {
+                    let annual =
+                        swap.annualization_days / (swap.accrual_lag as f64 * total_obs as f64);
+                    let accrued = cross * annual / tv1 / tv2;
+                    accrued + (fut_v1 / tv1) * (fut_v2 / tv2) * market.correlation * fut_w
+                }
             } else {
+                let denom = swap.weight_1 * swap.weight_2 * tv1 * tv2 * 2.0;
                 let (w1_sq, w2_sq) = (swap.weight_1 * swap.weight_1, swap.weight_2 * swap.weight_2);
                 (tot[2] - w1_sq * tot[0] - w2_sq * tot[1]) / denom
             };
-            if swap.basket_convention == PairwiseBasketReturnConvention::WeightedLogReturn
-                && denom.val() > ZERO_VAR_TOL
-                && rho_hat.val().abs() > 1.0 + 1e-8
-            {
+            if weighted_logs && rho_hat.val().abs() > 1.0 + 1e-8 {
                 return Err(noarb("implied pairwise correlation outside [-1, 1]"));
             }
             let fair_bsk_k = safe_sqrt(tot[2]);
@@ -571,24 +662,55 @@ impl AnalyticPairwiseVarianceSwapEngine {
             let notionals = [swap.notional_1, swap.notional_2, swap.basket_notional];
             let (mut fin, mut eq) = (z3, z3);
             for i in 0..3 {
-                let k_sq = strikes[i] * strikes[i];
+                let (n, k) = (notionals[i], strikes[i]);
+                let k_sq = k.val() * k.val();
+                let bound = |multiple: T| {
+                    if k_sq.is_normal() && (multiple.val() * multiple.val()).is_normal() {
+                        multiple * multiple * (k * k)
+                    } else {
+                        sum_products(&[(Wide::from_f64(1.), [multiple, multiple, k, k])])
+                    }
+                };
                 let mut v = tot[i];
                 if let Some(f) = swap.floor {
-                    v = v.max_val(f * f * k_sq);
+                    v = v.max_val(bound(f));
                 }
                 if let Some(c) = swap.cap {
-                    v = v.min_val(c * c * k_sq);
+                    v = v.min_val(bound(c));
                 }
                 fin[i] = v;
-                eq[i] = (notionals[i] * 50.0 / strikes[i]) * (v - k_sq);
+                let multiplier = n.val() * 50. / k.val();
+                eq[i] = if !n.has_nonzero_derivative_lanes()
+                    && !k.has_nonzero_derivative_lanes()
+                    && k_sq.is_normal()
+                    && (multiplier.is_normal() || n.val() == 0.)
+                {
+                    (v - k_sq) * multiplier
+                } else {
+                    quoted_vega_amount(n, k, v, T::from_f64(100.))
+                };
             }
-            let pw_eq = eq[0] + eq[1] + eq[2];
+            let pw_eq = if (eq[0].val() + eq[1].val()).is_finite() {
+                eq[0] + eq[1] + eq[2]
+            } else {
+                sum_products(&eq.map(|v| (Wide::from_f64(1.), [v])))
+            };
             let fin_eq = swap.payoff_limit.map_or(pw_eq, |limit| {
-                let cap = limit * (signed_abs(swap.notional_1) + signed_abs(swap.notional_2));
+                let a = signed_abs(swap.notional_1);
+                let b = signed_abs(swap.notional_2);
+                let cap = if (a.val() + b.val()).is_finite() {
+                    limit * (a + b)
+                } else {
+                    let one = Wide::from_f64(1.);
+                    sum_products(&[(one, [limit, a]), (one, [limit, b])])
+                };
                 pw_eq.max_val(-cap).min_val(cap)
             });
             let npv = df * fin_eq * swap.position.sign();
-            req_num(&[npv, rho_hat, fair_bsk_k])?;
+            for row in [accr, fut, tot, fin, eq] {
+                req_num(&row)?;
+            }
+            req_num(&[npv, rho_hat, fair_bsk_k, pw_eq, fin_eq])?;
             Ok(build_pairwise_val(
                 [accr, fut, tot, fin, eq],
                 [fair_bsk_k, rho_hat, pw_eq, fin_eq, df, npv],
@@ -661,6 +783,22 @@ impl<T: Real> DispersionSwapSpec<T> {
     }
 }
 
+// A common multiplier cancels from a correlation average. Choose one
+// from the largest nonzero pair only when direct products lose range.
+fn pair_unit<T: Real>(w: &[T]) -> Option<Wide> {
+    let (mut first, mut second) = (0_f64, 0_f64);
+    for x in w {
+        second = second.max(first.min(x.val()));
+        first = first.max(x.val());
+    }
+    let pair = first * second;
+    if second == 0. || pair.is_normal() && pair < f64::MAX / (w.len() as f64).powi(2) {
+        None
+    } else {
+        Some(Wide::from_f64(1.).scale_exp2(-(Wide::from_f64(first) * second).exp2))
+    }
+}
+
 /// Evaluates an $N$-constituent dispersion or correlation swap with exact PSD no-arbitrage checks.
 pub fn price_dispersion_swap<T: Real>(
     spec: &DispersionSwapSpec<T>,
@@ -702,16 +840,16 @@ pub fn price_dispersion_swap<T: Real>(
             match &spec.index_input {
                 DispersionIndexInput::IndexVariance(v) => {
                     req_nonneg(&[*v], "index variance >= 0")?;
-                    let tol = 1e-9 * (1.0 + upper_var);
+                    let tol = 1e-9 * upper_var;
                     if v.val() < lower_var - tol || v.val() > upper_var + tol {
                         return Err(noarb("index variance outside PSD bounds"));
                     }
-                    let rho_hat = if cross_denom.val() <= ZERO_VAR_TOL {
+                    let rho_hat = if cross_denom.val() <= 0. {
                         T::zero()
                     } else {
                         (*v - sum_u2) / cross_denom
                     };
-                    if cross_denom.val() > ZERO_VAR_TOL && rho_hat.val().abs() > 1.0 + 1e-8 {
+                    if cross_denom.val() > 0. && rho_hat.val().abs() > 1.0 + 1e-8 {
                         return Err(noarb("implied correlation outside [-1, 1]"));
                     }
                     (
@@ -727,6 +865,8 @@ pub fn price_dispersion_swap<T: Real>(
                     }
                     req_finite(mat, "correlation entries finite")?;
                     let (mut cross_cov, mut w_num, mut w_den) = (T::zero(), T::zero(), T::zero());
+                    let (u_unit, w_unit) = (pair_unit(&u), pair_unit(&spec.weights));
+                    let (mut scaled_num, mut scaled_den) = (T::zero(), T::zero());
                     for i in 0..n {
                         if (mat[i * n + i].val() - 1.0).abs() > 1e-12 {
                             return Err(noarb("diagonal must equal 1"));
@@ -738,7 +878,16 @@ pub fn price_dispersion_swap<T: Real>(
                             }
                             let cij = (a + b) * 0.5;
                             cross_cov += u[i] * u[j] * cij * 2.0;
-                            let wij = spec.weights[i] * spec.weights[j];
+                            if let Some(unit) = u_unit {
+                                let pair = sum_products(&[(unit, [u[i], u[j]])]);
+                                scaled_num += pair * cij;
+                                scaled_den += pair;
+                            }
+                            let wij = if let Some(unit) = w_unit {
+                                sum_products(&[(unit, [spec.weights[i], spec.weights[j]])])
+                            } else {
+                                spec.weights[i] * spec.weights[j]
+                            };
                             w_num += wij * cij;
                             w_den += wij;
                         }
@@ -750,12 +899,27 @@ pub fn price_dispersion_swap<T: Real>(
                     if !min_eig.is_finite() || min_eig < -PSD_EIG_TOL {
                         return Err(noarb("correlation matrix is not PSD"));
                     }
-                    let rho_hat = if cross_denom.val() <= ZERO_VAR_TOL {
+                    let rho_hat = if u_unit.is_some() {
+                        scaled_num / scaled_den
+                    } else if cross_denom.val() <= 0. {
                         T::zero()
                     } else {
                         cross_cov / cross_denom
                     };
-                    (sum_u2 + cross_cov, rho_hat, Some(w_num / w_den), min_eig)
+                    let mut index = sum_u2 + cross_cov;
+                    if index.val() < 1e-6 * sum_u2.val() {
+                        // Near a singular matrix the diagonal and off-diagonal
+                        // portfolios must cancel before either is rounded.
+                        let mut terms = Vec::with_capacity(n * n);
+                        for i in 0..n {
+                            for j in 0..n {
+                                let r = if i == j { T::one() } else { mat[i * n + j] };
+                                terms.push((Wide::from_f64(1.), [u[i], u[j], r]));
+                            }
+                        }
+                        index = sum_products(&terms);
+                    }
+                    (index, rho_hat, Some(w_num / w_den), min_eig)
                 }
                 DispersionIndexInput::Equicorrelation(rho) => {
                     req_finite(&[*rho], "equicorrelation finite")?;
@@ -763,10 +927,29 @@ pub fn price_dispersion_swap<T: Real>(
                     if min_eig < -PSD_EIG_TOL {
                         return Err(noarb("equicorrelation below -1/(N-1)"));
                     }
-                    (sum_u2 + cross_denom * *rho, *rho, Some(*rho), min_eig)
+                    let mut index = sum_u2 + cross_denom * *rho;
+                    if index.val() < 1e-6 * sum_u2.val() {
+                        // At rho = −1/(n−1) only differences in exposures survive.
+                        let mut residual = T::zero();
+                        for i in 0..n {
+                            for j in i + 1..n {
+                                let d = u[i] - u[j];
+                                residual += d * d;
+                            }
+                        }
+                        let scale = 1. / (n as f64 - 1.);
+                        index = residual * scale + cross_denom * (*rho + scale);
+                    }
+                    (index, *rho, Some(*rho), min_eig)
                 }
             };
 
+        // A PSD boundary may be quoted a fraction of an ulp below zero.
+        let index_variance = if index_variance.val() < 0. {
+            index_variance - index_variance.val()
+        } else {
+            index_variance
+        };
         let variance_dispersion = index_variance - w_const_var;
         let fair_strike = match spec.payoff_kind {
             DispersionPayoffKind::VarianceDispersion => variance_dispersion,
@@ -776,7 +959,16 @@ pub fn price_dispersion_swap<T: Real>(
             * spec.notional
             * (fair_strike - spec.strike)
             * spec.position.sign();
-        req_num(&[npv, index_variance, implied_correlation])?;
+        req_num(&[
+            npv,
+            index_variance,
+            implied_correlation,
+            w_const_var,
+            variance_dispersion,
+        ])?;
+        if let Some(average) = weighted_average_correlation {
+            req_num(&[average])?;
+        }
         Ok(DispersionSwapValuation {
             index_variance,
             weighted_constituent_variance: w_const_var,
@@ -819,6 +1011,13 @@ pub enum OutperformanceFxAdjustment<T: Real = f64> {
 }
 
 impl<T: Real> OutperformanceFxAdjustment<T> {
+    fn composite_correlation(self) -> Option<T> {
+        match self {
+            Self::Composite { rho_asset_fx, .. } => Some(rho_asset_fx),
+            _ => None,
+        }
+    }
+
     fn validate(self) -> Result<()> {
         match self {
             Self::None => Ok(()),
@@ -873,8 +1072,10 @@ impl<T: Real> OutperformanceCorrelations<T> {
     }
 }
 
-/// European two-asset outperformance option (`QuantExt::OutperformanceOption`):
-/// $N \cdot \mathbf{1}_{\{B_{\text{in}} \le S_2^{\text{eff}}(T) \le B_{\text{out}}\}}
+/// European two-asset outperformance option (`QuantExt::OutperformanceOption`).
+/// Both inclusive barriers are quoted in the units of the second initial
+/// price. An FX conversion of that price also converts both barrier levels.
+/// $N \cdot \mathbf{1}_{\{B_{\text{in}}/I_2 \le S_2^{\text{eff}}(T)/I_2^{\text{eff}} \le B_{\text{out}}/I_2\}}
 /// \cdot \max\!\bigl(0,\, \eta [S_1^{\text{eff}}(T)/I_1^{\text{eff}} - S_2^{\text{eff}}(T)/I_2^{\text{eff}} - k]\bigr)$.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DatedOutperformanceOption<T: Real = f64> {
@@ -982,7 +1183,9 @@ impl<'a, T: Real> OutperformanceVolInput<'a, T> {
             Self::VarianceCurve(vc) => {
                 Ok(safe_sqrt(vc.variance_increment(as_of, expiry)?) / tau.sqrt())
             }
-            Self::VolSurface(surf) => Ok(safe_sqrt(surface_fwd_var(surf, 0.0, tau)?) / tau.sqrt()),
+            Self::VolSurface(surf) => {
+                Ok(safe_sqrt(surface_fwd_var(surf, as_of, expiry, 0.0, tau)?) / tau.sqrt())
+            }
         }
     }
 }
@@ -1096,7 +1299,7 @@ impl AnalyticOutperformanceOptionEngine {
                 (one, l, z)
             } else {
                 let d_exp = option.expiry_date;
-                let t = clock.year_fraction(as_of, d_exp, None, None);
+                let t = curve_time(clock, as_of, d_exp);
                 if !t.is_finite() || t <= 0.0 {
                     return Err(inv("non-positive time to expiry"));
                 }
@@ -1198,18 +1401,27 @@ impl AnalyticOutperformanceOptionEngine {
 
         let raw_rho = match (leg1.is_composite, leg2.is_composite) {
             (false, false) => Some(corrs.rho_s1_s2),
-            (true, false) if leg1.eff_vol.val() > ZERO_VAR_TOL => Some(
+            (true, false) if leg1.eff_vol.val() > 0. => Some(
                 (corrs.rho_s1_s2 * legs[0].3 + corrs.rho_x1_s2 * leg1.comp_fx_vol) / leg1.eff_vol,
             ),
-            (false, true) if leg2.eff_vol.val() > ZERO_VAR_TOL => Some(
+            (false, true) if leg2.eff_vol.val() > 0. => Some(
                 (corrs.rho_s1_s2 * legs[1].3 + corrs.rho_s1_x2 * leg2.comp_fx_vol) / leg2.eff_vol,
             ),
-            (true, true) if (leg1.eff_vol * leg2.eff_vol).val() > ZERO_VAR_TOL => {
-                Some(cov_12 / (leg1.eff_vol * leg2.eff_vol))
+            (true, true) if leg1.eff_vol.val() > 0. && leg2.eff_vol.val() > 0. => {
+                if (leg1.eff_vol.val() * leg2.eff_vol.val()).is_normal() {
+                    Some(cov_12 / (leg1.eff_vol * leg2.eff_vol))
+                } else {
+                    let (a, b) = (legs[0].3 / leg1.eff_vol, leg1.comp_fx_vol / leg1.eff_vol);
+                    let (c, d) = (legs[1].3 / leg2.eff_vol, leg2.comp_fx_vol / leg2.eff_vol);
+                    Some(
+                        a * (corrs.rho_s1_s2 * c + corrs.rho_s1_x2 * d)
+                            + b * (corrs.rho_x1_s2 * c + corrs.rho_x1_x2 * d),
+                    )
+                }
             }
             _ => None,
         };
-        let eff_rho = match raw_rho {
+        let mut eff_rho = match raw_rho {
             None => T::zero(),
             Some(raw) => {
                 if raw.val().abs() > 1.0 + 1e-8 {
@@ -1223,8 +1435,35 @@ impl AnalyticOutperformanceOptionEngine {
             }
         };
 
-        let rel_var_rate = if leg1.is_composite || leg2.is_composite {
-            let raw = leg1.eff_var_rate + leg2.eff_var_rate - cov_12 * 2.0;
+        let composite = leg1.is_composite || leg2.is_composite;
+        let rel_var_rate = if composite {
+            let diagonal = leg1.eff_var_rate + leg2.eff_var_rate;
+            let mut raw = diagonal - cov_12 * 2.0;
+            if raw.val().abs() <= 1e-8 * diagonal.val() {
+                // Contract [S1, X1, -S2, -X2] before rounding the two
+                // marginal variances. Common currency exposure cancels.
+                let (s1, s2, x1, x2) = (legs[0].3, legs[1].3, leg1.comp_fx_vol, leg2.comp_fx_vol);
+                let r1 = option.fx_1.composite_correlation().unwrap_or_else(T::zero);
+                let r2 = option.fx_2.composite_correlation().unwrap_or_else(T::zero);
+                let (one, two) = (Wide::from_f64(1.), Wide::from_f64(2.));
+                raw = sum_products(&[
+                    (one, [s1, s1, T::one()]),
+                    (one, [s2, s2, T::one()]),
+                    (one, [x1, x1, T::one()]),
+                    (one, [x2, x2, T::one()]),
+                    (two, [s1, x1, r1]),
+                    (two, [s2, x2, r2]),
+                    (-two, [s1, s2, corrs.rho_s1_s2]),
+                    (-two, [s1, x2, corrs.rho_s1_x2]),
+                    (-two, [x1, s2, corrs.rho_x1_s2]),
+                    (-two, [x1, x2, corrs.rho_x1_x2]),
+                ]);
+                if leg1.eff_vol.val() > 0. && leg2.eff_vol.val() > 0. && diagonal.val().is_normal()
+                {
+                    let gap = leg1.eff_vol - leg2.eff_vol;
+                    eff_rho = T::one() - (raw - gap * gap) / (leg1.eff_vol * leg2.eff_vol * 2.);
+                }
+            }
             if raw.val() < 0.0 && raw.val() > -1e-13 && !raw.has_nonzero_derivative_lanes() {
                 T::zero()
             } else {
@@ -1235,9 +1474,13 @@ impl AnalyticOutperformanceOptionEngine {
                 + leg1.eff_vol * leg2.eff_vol * (T::one() - eff_rho) * 2.0
         };
         let var_rel = rel_var_rate * tau;
-        let std_dev = safe_sqrt(var_rel);
         let live = tau.val() > 0.0;
         let st = if live { tau.sqrt() } else { T::zero() };
+        let std_dev = if var_rel.val().is_normal() {
+            safe_sqrt(var_rel)
+        } else {
+            correlated_difference_std_dev(leg1.eff_vol, leg2.eff_vol, eff_rho) * st
+        };
         let (eff_v1, eff_v2) = if live {
             (leg1.eff_vol, leg2.eff_vol)
         } else {
@@ -1251,13 +1494,23 @@ impl AnalyticOutperformanceOptionEngine {
             s1: leg1.eff_vol * st,
             s2: leg2.eff_vol * st,
             rho: eff_rho,
-            var_rel,
+            std_dev,
+            active_zero_var: var_rel.has_nonzero_derivative_lanes(),
             b_in: option.knock_in_price.map(|b| b / option.initial_value_2),
             b_out: option.knock_out_price.map(|b| b / option.initial_value_2),
             active_zero_tau: !live && tau.has_nonzero_derivative_lanes(),
         };
         let npv = df_pay * option.notional * price_normalized_outperformance(&norm, self.method)?;
-        req_num(&[npv, std_dev, eff_rho])?;
+        req_num(&[
+            npv,
+            std_dev,
+            eff_rho,
+            leg1.fwd_return,
+            leg2.fwd_return,
+            eff_v1,
+            eff_v2,
+            df_pay,
+        ])?;
         Ok(OutperformanceValuation {
             npv,
             standard_deviation: std_dev,
@@ -1291,7 +1544,8 @@ struct NormalizedOutperformance<T: Real> {
     s1: T,
     s2: T,
     rho: T,
-    var_rel: T,
+    std_dev: T,
+    active_zero_var: bool,
     b_in: Option<T>,
     b_out: Option<T>,
     active_zero_tau: bool,
@@ -1312,18 +1566,34 @@ fn resolve_leg<T: Real>(
         initial_value_in_foreign_ccy,
     } = fx
     {
-        let num = if initial_value_in_foreign_ccy {
-            spot
+        let num_val = if initial_value_in_foreign_ccy {
+            spot.val()
         } else {
-            spot * fx_spot
+            spot.val() * fx_spot.val()
         };
-        let fwd_return = (num * (p_q / df_exp_d)) / initial;
+        let fwd_return = if (num_val * (p_q.val() / df_exp_d.val())).is_normal() {
+            let num = if initial_value_in_foreign_ccy {
+                spot
+            } else {
+                spot * fx_spot
+            };
+            (num * (p_q / df_exp_d)) / initial
+        } else {
+            let f = mul_ratio(spot / initial, p_q, df_exp_d);
+            if initial_value_in_foreign_ccy {
+                f
+            } else {
+                f * fx_spot
+            }
+        };
         let var_rate =
             (vol_s - fx_vol) * (vol_s - fx_vol) + vol_s * fx_vol * (T::one() + rho_asset_fx) * 2.0;
         let eff_vol = if fx_vol.val() == 0.0 && !fx_vol.has_nonzero_derivative_lanes() {
             vol_s
         } else if vol_s.val() == 0.0 && !vol_s.has_nonzero_derivative_lanes() {
             fx_vol
+        } else if !var_rate.val().is_normal() {
+            correlated_difference_std_dev(vol_s, fx_vol, -rho_asset_fx)
         } else {
             safe_sqrt(var_rate)
         };
@@ -1335,7 +1605,12 @@ fn resolve_leg<T: Real>(
             is_composite: true,
         };
     }
-    let base_fwd = spot * (p_q / p_r);
+    let normalized = !(spot.val() * (p_q.val() / p_r.val())).is_normal();
+    let (base_fwd, initial) = if normalized {
+        (mul_ratio(spot / initial, p_q, p_r), T::one())
+    } else {
+        (spot * (p_q / p_r), initial)
+    };
     let fwd_return = match fx {
         OutperformanceFxAdjustment::None => base_fwd / initial,
         OutperformanceFxAdjustment::StaticInitialConversion { fx_spot } => {
@@ -1380,10 +1655,7 @@ fn validate_correlations<T: Real>(
     if entries.iter().any(|c| c.val().abs() > 1.0) {
         return Err(noarb("correlations must lie in [-1, 1]"));
     }
-    let comp = |fx: OutperformanceFxAdjustment<T>| match fx {
-        OutperformanceFxAdjustment::Composite { rho_asset_fx, .. } => Some(rho_asset_fx.val()),
-        _ => None,
-    };
+    let comp = |fx: OutperformanceFxAdjustment<T>| fx.composite_correlation().map(Real::val);
     let (c1, c2) = (comp(fx_1), comp(fx_2));
     let r12 = corrs.rho_s1_s2.val();
     let r1x1 = c1.unwrap_or(0.0);
@@ -1395,9 +1667,11 @@ fn validate_correlations<T: Real>(
         1.0, r12, r1x1, r1x2, r12, 1.0, r2x1, r2x2, r1x1, r2x1, 1.0, rx1x2, r1x2, r2x2, rx1x2, 1.0,
     );
     let min_eig = m.symmetric_eigenvalues().min();
-    (min_eig.is_finite() && min_eig >= -PSD_EIG_TOL)
-        .then_some(())
-        .ok_or(noarb("factor correlation matrix is not PSD"))
+    (min_eig.is_finite()
+        && min_eig >= -PSD_EIG_TOL
+        && ql_math::consistent_correlation_loadings(4, |i, j| m[(i, j)]))
+    .then_some(())
+    .ok_or(noarb("factor correlation matrix is not PSD"))
 }
 
 // =============================================================================
@@ -1408,8 +1682,8 @@ fn barrier_z_bounds<T: Real>(
     p: &NormalizedOutperformance<T>,
     half_v2: T,
 ) -> Result<(Option<T>, Option<T>)> {
-    let z_lo = p.b_in.map(|bi| ((bi / p.f2).ln() + half_v2) / p.s2);
-    let z_hi = p.b_out.map(|bo| ((bo / p.f2).ln() + half_v2) / p.s2);
+    let z_lo = p.b_in.map(|bi| (log_ratio(bi, p.f2) + half_v2) / p.s2);
+    let z_hi = p.b_out.map(|bo| (log_ratio(bo, p.f2) + half_v2) / p.s2);
     if let (Some(lo), Some(hi)) = (z_lo, z_hi)
         && lo.val() >= hi.val()
     {
@@ -1429,7 +1703,7 @@ fn check_det_barriers<T: Real>(
             let active = extra_active
                 || f2.has_nonzero_derivative_lanes()
                 || b.has_nonzero_derivative_lanes();
-            if (f2.val() - b.val()).abs() <= 1e-12 && active {
+            if f2.val() == b.val() && active {
                 return Err(ErrKind::DeterministicKink);
             }
             if (is_lower && f2.val() < b.val()) || (!is_lower && f2.val() > b.val()) {
@@ -1449,7 +1723,7 @@ fn eval_deterministic<T: Real>(
         return Ok(T::zero());
     }
     let diff = p.f1 - p.f2 - p.k;
-    if diff.val().abs() <= 1e-12 && (active || diff.has_nonzero_derivative_lanes()) {
+    if diff.val() == 0. && (active || diff.has_nonzero_derivative_lanes()) {
         return Err(ErrKind::DeterministicKink);
     }
     Ok(if p.is_call {
@@ -1460,13 +1734,13 @@ fn eval_deterministic<T: Real>(
 }
 
 fn margrabe_undiscounted<T: Real>(p: &NormalizedOutperformance<T>) -> Result<T> {
-    if p.var_rel.val() <= ZERO_VAR_TOL {
-        return eval_deterministic(p, p.var_rel.has_nonzero_derivative_lanes());
+    if p.std_dev.val() == 0. {
+        return eval_deterministic(p, p.active_zero_var);
     }
     Ok(black76_undiscounted(
         p.f1,
         p.f2,
-        p.var_rel.sqrt(),
+        p.std_dev,
         T::one(),
         p.is_call,
     ))
@@ -1480,12 +1754,19 @@ fn price_normalized_outperformance<T: Real>(
     let has_barrier = p.b_in.is_some() || p.b_out.is_some();
     match method {
         M::Margrabe => {
-            if has_barrier || p.k.val().abs() > 1e-15 || p.k.has_nonzero_derivative_lanes() {
+            if has_barrier || p.k.val() != 0. || p.k.has_nonzero_derivative_lanes() {
                 return Err(inv("Margrabe requires k == 0 and no barriers"));
             }
             return margrabe_undiscounted(p);
         }
-        M::CompositeGaussLegendre { panels, order } if panels == 0 || order < 4 => {
+        M::CompositeGaussLegendre { panels, order }
+            if panels == 0
+                || order < 4
+                || panels
+                    .checked_add(16)
+                    .is_none_or(|n| std::alloc::Layout::array::<f64>(n).is_err())
+                || std::alloc::Layout::array::<f64>(order).is_err() =>
+        {
             return Err(inv("CompositeGaussLegendre needs panels>=1, order>=4"));
         }
         M::GaussHermite { order } if order < 4 => {
@@ -1497,12 +1778,12 @@ fn price_normalized_outperformance<T: Real>(
         _ => {}
     }
 
-    if p.s1.val() <= 1e-15 && p.s2.val() <= 1e-15 {
+    if p.s1.val() == 0. && p.s2.val() == 0. {
         let act = p.s1.has_nonzero_derivative_lanes() || p.s2.has_nonzero_derivative_lanes();
         return eval_deterministic(p, act);
     }
     let one_minus_rho2 = (T::one() - p.rho) * (T::one() + p.rho);
-    if p.s2.val() <= 1e-14 {
+    if p.s2.val() == 0. {
         if !check_det_barriers(p.f2, p.b_in, p.b_out, p.s2.has_nonzero_derivative_lanes())? {
             return Ok(T::zero());
         }
@@ -1511,10 +1792,10 @@ fn price_normalized_outperformance<T: Real>(
             return Ok(if h.val() <= 0.0 {
                 if p.is_call { p.f1 - h } else { T::zero() }
             } else {
-                black76_undiscounted(p.f1, h, p.s1, T::one(), p.is_call)
+                black76_with_difference(p.f1, h, p.f1 - p.f2 - p.k, p.s1, T::one(), p.is_call)
             });
         }
-        if one_minus_rho2.val() <= ONE_MINUS_RHO2_TOL {
+        if one_minus_rho2.val() <= 0. {
             if p.rho.has_nonzero_derivative_lanes() {
                 return Err(ErrKind::DeterministicKink);
             }
@@ -1538,8 +1819,8 @@ fn price_normalized_outperformance<T: Real>(
         };
         return integrate_conditional(&unbounded, method);
     }
-    if p.s1.val() <= 1e-14 {
-        if !has_barrier && one_minus_rho2.val() > ONE_MINUS_RHO2_TOL {
+    if p.s1.val() == 0. {
+        if !has_barrier && one_minus_rho2.val() > 0. {
             let swapped = NormalizedOutperformance {
                 is_call: !p.is_call,
                 f1: p.f2,
@@ -1553,7 +1834,7 @@ fn price_normalized_outperformance<T: Real>(
             };
             return integrate_conditional(&swapped, method);
         }
-        if p.s1.has_nonzero_derivative_lanes() && one_minus_rho2.val() <= ONE_MINUS_RHO2_TOL {
+        if p.s1.has_nonzero_derivative_lanes() && one_minus_rho2.val() <= 0. {
             if p.rho.has_nonzero_derivative_lanes() {
                 return Err(ErrKind::DeterministicKink);
             }
@@ -1561,7 +1842,7 @@ fn price_normalized_outperformance<T: Real>(
         }
         return price_zero_vol1_truncated(p);
     }
-    if one_minus_rho2.val() <= ONE_MINUS_RHO2_TOL {
+    if one_minus_rho2.val() <= 0. {
         if p.rho.has_nonzero_derivative_lanes() {
             return Err(ErrKind::DeterministicKink);
         }
@@ -1580,7 +1861,7 @@ fn price_zero_vol1_truncated<T: Real>(p: &NormalizedOutperformance<T>) -> Result
         }
         (z_lo, z_hi)
     } else {
-        let z_star = ((k2 / p.f2).ln() + half_v2) / p.s2;
+        let z_star = (log_ratio(k2, p.f2) + half_v2) / p.s2;
         if p.is_call {
             (z_lo, Some(z_hi.map_or(z_star, |h| h.min_val(z_star))))
         } else {
@@ -1601,83 +1882,117 @@ fn closed_form_interval<T: Real>(
     u: Option<T>,
     v: Option<T>,
 ) -> T {
-    let cdf_diff = |shift: T| {
-        v.map_or_else(T::one, |hi| (hi - shift).norm_cdf())
-            - u.map_or_else(T::zero, |lo| (lo - shift).norm_cdf())
+    let cdf_diff = |shift: T| match (u, v) {
+        (None, None) => T::one(),
+        (None, Some(hi)) => (hi - shift).norm_cdf(),
+        (Some(lo), None) => (shift - lo).norm_cdf(),
+        (Some(lo), Some(hi)) => normal_cdf_increment(lo - shift, hi - lo),
     };
-    let val = p.f1 * cdf_diff(a1) - p.f2 * cdf_diff(p.s2) - p.k * cdf_diff(T::zero());
+    let val = if (a1.val() - p.s2.val()).abs() < 1e-5 {
+        let shift = |base: T, delta: T| {
+            let increment = |z: T| normal_cdf_increment(z - base, -delta);
+            v.map_or_else(T::zero, increment) - u.map_or_else(T::zero, increment)
+        };
+        (p.f1 - p.f2 - p.k) * cdf_diff(T::zero())
+            + (p.f1 - p.f2) * shift(T::zero(), p.s2)
+            + p.f1 * shift(p.s2, a1 - p.s2)
+    } else {
+        p.f1 * cdf_diff(a1) - p.f2 * cdf_diff(p.s2) - p.k * cdf_diff(T::zero())
+    };
     if p.is_call { val } else { -val }
 }
 
-/// Finds all real roots (0, 1, or 2) of $A e^{\alpha z} - B e^{\beta z} - k = 0$ ($A, B, \beta > 0$).
-fn find_exp_diff_roots(a: f64, alpha: f64, b: f64, beta: f64, k: f64) -> Vec<f64> {
-    if (alpha - beta).abs() <= 1e-14 {
-        let diff = a - b;
-        return if diff.abs() > 1e-30 && (k / diff) > 0.0 {
-            vec![(k / diff).ln() / beta]
+// A exp(alpha z) - B exp(beta z) - k. Use a log ratio for the
+// sign so large individual exponentials never enter the root search.
+struct Spread {
+    alpha: f64,
+    beta: f64,
+    log_a: f64,
+    log_b: f64,
+    log_forwards: f64,
+    k: f64,
+}
+
+impl Spread {
+    fn new<T: Real>(p: &NormalizedOutperformance<T>) -> Self {
+        let alpha = p.s1.val() * p.rho.val();
+        let beta = p.s2.val();
+        Self {
+            alpha,
+            beta,
+            log_a: p.f1.val().ln() - 0.5 * alpha * alpha,
+            log_b: p.f2.val().ln() - 0.5 * beta * beta,
+            log_forwards: log_ratio(p.f1.val(), p.f2.val()),
+            k: p.k.val(),
+        }
+    }
+
+    fn sign_test(&self, z: f64) -> f64 {
+        let gap =
+            (self.alpha - self.beta).mul_add(z - 0.5 * (self.alpha + self.beta), self.log_forwards);
+        let softplus = |x: f64| x.max(0.) + (-x.abs()).exp().ln_1p();
+        if self.k > 0. {
+            gap - softplus(self.k.ln() - self.log_b - self.beta * z)
+        } else if self.k < 0. {
+            gap + softplus((-self.k).ln() - self.log_a - self.alpha * z)
         } else {
-            Vec::new()
+            gap
+        }
+    }
+
+    // Outside these bounds all three Gaussian masses round to zero.
+    fn support(&self) -> (f64, f64) {
+        (self.alpha.min(0.) - 40., self.alpha.max(self.beta) + 40.)
+    }
+
+    fn roots(&self) -> Result<Vec<f64>> {
+        let (lo, hi) = self.support();
+        let (a, b) = (self.alpha, self.beta);
+        if self.k == 0. {
+            if a == b {
+                return Ok(Vec::new());
+            }
+            let root = self.log_forwards / (b - a) + 0.5 * (a + b);
+            return Ok((root > lo && root < hi)
+                .then_some(root)
+                .into_iter()
+                .collect());
+        }
+        let turn = if a > 0. && b > 0. && a != b {
+            ((log_ratio(b, a) - self.log_forwards) / (a - b) + 0.5 * (a + b)).clamp(lo, hi)
+        } else {
+            lo
         };
-    }
-    if k == 0.0 {
-        return vec![(b / a).ln() / (alpha - beta)];
-    }
-    let eval = |z: f64| {
-        a * (alpha * z).clamp(-700.0, 700.0).exp() - b * (beta * z).clamp(-700.0, 700.0).exp() - k
-    };
-    let bracket_side = |anchor: f64, dir: f64, sign: f64| -> Option<f64> {
-        let mut span = 1.0;
-        while span < 512.0 {
-            let x = anchor + dir * span;
-            if eval(x) * sign >= 0.0 {
-                let (lo, hi) = if dir < 0.0 { (x, anchor) } else { (anchor, x) };
-                return brent_solve(eval, lo, hi, 1e-14, 128).ok();
+        let mut roots = Vec::with_capacity(2);
+        for (u, v) in [(lo, turn), (turn, hi)] {
+            if u >= v {
+                continue;
             }
-            span *= 2.0;
-        }
-        None
-    };
-    if alpha <= 0.0 {
-        if alpha < 0.0 || a > k {
-            let f0 = eval(0.0);
-            if f0 == 0.0 {
-                return vec![0.0];
+            let (left, right) = (self.sign_test(u), self.sign_test(v));
+            if !left.is_finite() || !right.is_finite() {
+                return Err(ErrKind::Numerical);
             }
-            let r = if f0 > 0.0 {
-                bracket_side(0.0, 1.0, -1.0)
-            } else {
-                bracket_side(0.0, -1.0, 1.0)
-            };
-            return r.into_iter().collect();
+            if left == 0. && u > lo {
+                roots.push(u);
+            } else if left != 0.
+                && right != 0.
+                && left.is_sign_positive() != right.is_sign_positive()
+            {
+                let r = brent_solve(|z| self.sign_test(z), u, v, 1e-14, 128)
+                    .map_err(|_| ErrKind::Numerical)?;
+                roots.push(r);
+            }
         }
-        return Vec::new();
+        Ok(roots)
     }
-    let z_c = ((beta * b) / (alpha * a)).ln() / (alpha - beta);
-    let f_c = eval(z_c);
-    let s = if alpha > beta { 1.0 } else { -1.0 };
-    let mut roots = Vec::with_capacity(2);
-    if f_c * s < 0.0 {
-        if (-k) * s > 0.0
-            && let Some(r) = bracket_side(z_c, -1.0, s)
-        {
-            roots.push(r);
-        }
-        if let Some(r) = bracket_side(z_c, 1.0, s) {
-            roots.push(r);
-        }
-    }
-    roots.sort_by(f64::total_cmp);
-    roots
 }
 
 /// Exact root-split closed-form $\Phi$ pricing at $|\rho| = 1$ with IFT root lifting for `Dual`/`Dual2`.
 fn price_comonotonic<T: Real>(p: &NormalizedOutperformance<T>) -> Result<T> {
     let (half_v1, half_v2, a1) = (p.s1 * p.s1 * 0.5, p.s2 * p.s2 * 0.5, p.rho * p.s1);
     let (z_lo, z_hi) = barrier_z_bounds(p, half_v2)?;
-    let (a_val, b_val) = (
-        p.f1.val() * (-half_v1.val()).exp(),
-        p.f2.val() * (-half_v2.val()).exp(),
-    );
+    let spread = Spread::new(p);
+    let (min_z, max_z) = spread.support();
     let lift_root = |z_star: f64| -> T {
         let z0 = T::from_f64(z_star);
         let t1 = p.f1 * (a1 * z0 - half_v1).exp();
@@ -1692,9 +2007,8 @@ fn price_comonotonic<T: Real>(p: &NormalizedOutperformance<T>) -> Result<T> {
         ift_lift_1d(z_star, resid, f_z, f_zz)
     };
     let mut knots: Vec<Option<T>> = vec![z_lo];
-    for r in find_exp_diff_roots(a_val, a1.val(), b_val, p.s2.val(), p.k.val()) {
-        if z_lo.is_none_or(|lo| r > lo.val() + 1e-13) && z_hi.is_none_or(|hi| r < hi.val() - 1e-13)
-        {
+    for r in spread.roots()? {
+        if z_lo.is_none_or(|lo| r > lo.val()) && z_hi.is_none_or(|hi| r < hi.val()) {
             knots.push(Some(lift_root(r)));
         }
     }
@@ -1703,15 +2017,12 @@ fn price_comonotonic<T: Real>(p: &NormalizedOutperformance<T>) -> Result<T> {
     let mut total = T::zero();
     for pair in knots.windows(2) {
         let (u, v) = (pair[0], pair[1]);
-        let z_mid = match (u, v) {
-            (Some(lo), Some(hi)) => 0.5 * (lo.val() + hi.val()),
-            (Some(lo), None) => lo.val() + 1.0,
-            (None, Some(hi)) => hi.val() - 1.0,
-            (None, None) => 0.0,
-        };
-        let f_mid = a_val * (a1.val() * z_mid).clamp(-700.0, 700.0).exp()
-            - b_val * (p.s2.val() * z_mid).clamp(-700.0, 700.0).exp()
-            - p.k.val();
+        let lo = u.map_or(min_z, |x| x.val().max(min_z));
+        let hi = v.map_or(max_z, |x| x.val().min(max_z));
+        if lo >= hi {
+            continue;
+        }
+        let f_mid = spread.sign_test(lo.midpoint(hi));
         if (p.is_call && f_mid > 0.0) || (!p.is_call && f_mid < 0.0) {
             total += closed_form_interval(p, a1, u, v);
         }
@@ -1726,10 +2037,17 @@ fn integrate_conditional<T: Real>(
     let s1_cond = p.s1 * ((T::one() - p.rho) * (T::one() + p.rho)).sqrt();
     let (half_rho2_v1, half_v2) = (p.rho * p.rho * p.s1 * p.s1 * 0.5, p.s2 * p.s2 * 0.5);
     let cond_payoff = |z: T| -> T {
-        let h = p.f2 * (p.s2 * z - half_v2).exp() + p.k;
-        let f1_cond = p.f1 * (p.rho * p.s1 * z - half_rho2_v1).exp();
-        if h.val() <= 1e-100 * f1_cond.val().max(1.0) {
+        let a = p.rho * p.s1;
+        let y = p.s2 * z - half_v2;
+        let h = p.f2 * y.exp() + p.k;
+        let f1_cond = p.f1 * (a * z - half_rho2_v1).exp();
+        if h.val() <= 0. {
             if p.is_call { f1_cond - h } else { T::zero() }
+        } else if (a.val() - p.s2.val()).abs() < 1e-5 && y.val().abs() < 0.5 {
+            let change = (a - p.s2) * (z - (a + p.s2) * 0.5);
+            let gap =
+                (p.f1 - p.f2 - p.k) + (p.f1 - p.f2) * y.exp_m1() + p.f1 * y.exp() * change.exp_m1();
+            black76_with_difference(f1_cond, h, gap, s1_cond, T::one(), p.is_call)
         } else {
             black76_undiscounted(f1_cond, h, s1_cond, T::one(), p.is_call)
         }
@@ -1754,13 +2072,23 @@ fn integrate_conditional<T: Real>(
         _ => (16, 32),
     };
     let (z_lo_opt, z_hi_opt) = barrier_z_bounds(p, half_v2)?;
-    let s_shift = p.s1.val().max(p.s2.val()).clamp(0.0, 8.0);
-    let lo_cap = z_hi_opt.map_or(-12.0, |hi| (-12.0_f64).min(hi.val() - 12.0));
-    let hi_cap = z_lo_opt.map_or(12.0 + s_shift, |lo| (12.0 + s_shift).max(lo.val() + 12.0));
-    let (a, b) = (
-        z_lo_opt.unwrap_or_else(|| T::from_f64(lo_cap)),
-        z_hi_opt.unwrap_or_else(|| T::from_f64(hi_cap)),
-    );
+    // Cover the Gaussian density and both shifted first moments. A
+    // remote barrier must not dilute all panels over an empty tail.
+    let spread = Spread::new(p);
+    let (min_z, max_z) = spread.support();
+    if z_lo_opt.is_some_and(|x| x.val() >= max_z) || z_hi_opt.is_some_and(|x| x.val() <= min_z) {
+        return Ok(T::zero());
+    }
+    let low = spread.alpha.min(0.) - 12.;
+    let high = spread.alpha.max(spread.beta) + 12.;
+    let lo_cap = z_hi_opt.map_or(low, |hi| low.min(hi.val() - 12.));
+    let hi_cap = z_lo_opt.map_or(high, |lo| high.max(lo.val() + 12.));
+    let a = z_lo_opt
+        .filter(|x| x.val() >= lo_cap)
+        .unwrap_or_else(|| T::from_f64(lo_cap));
+    let b = z_hi_opt
+        .filter(|x| x.val() <= hi_cap)
+        .unwrap_or_else(|| T::from_f64(hi_cap));
     let (a_val, b_val) = (a.val(), b.val());
     let span = b_val - a_val;
     if !span.is_finite() || span <= 0.0 {
@@ -1777,12 +2105,10 @@ fn integrate_conditional<T: Real>(
     for idx in 1..base_panels {
         push_knot(a_val + span * (idx as f64 / base_panels as f64));
     }
-    if p.s2.val() > 1e-14 {
-        let a_c = p.f1.val() * (-half_rho2_v1.val()).exp();
-        let b_c = p.f2.val() * (-half_v2.val()).exp();
+    if p.s2.val() > 0. {
         let width = (s1_cond.val() / (p.s2.val() - p.rho.val() * p.s1.val()).abs().max(0.05))
             .clamp(1e-4, 1.0);
-        for r in find_exp_diff_roots(a_c, p.rho.val() * p.s1.val(), b_c, p.s2.val(), p.k.val()) {
+        for r in spread.roots()? {
             for &m in &[-12.0, -4.0, -1.0, 0.0, 1.0, 4.0, 12.0] {
                 push_knot(r + m * width);
             }

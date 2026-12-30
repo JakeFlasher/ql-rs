@@ -36,6 +36,7 @@ repository = "https://github.com/JakeFlasher/ql-rs"
 [workspace.dependencies]
 thiserror = "=2.0.18"
 serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 smallvec = { version = "1", features = ["serde"] }
 nalgebra = "0.34"
 libm = "0.2.16"
@@ -73,6 +74,14 @@ rayon = "1.11"
 [patch.crates-io]
 implied-vol = { path = "repos/implied-vol" }
 
-# The matrix-free hedging tests exercise full-size numerical solves.
+# Hundreds of integration binaries otherwise duplicate debug data and caches.
+[profile.test]
+debug = 0
+incremental = false
+
+# Calibration and matrix-free hedging tests exercise full-size numerical solves.
+[profile.test.package.ql-credit]
+opt-level = 2
+
 [profile.test.package.ql-dml]
 opt-level = 2

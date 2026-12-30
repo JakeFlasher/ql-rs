@@ -6,34 +6,15 @@
 //! under [`AnalyticCcLgmFxOptionEngine`], converting between model instantaneous FX volatility
 //! sensitivities $\delta_{\sigma}$ and par market ATMF implied-volatility vegas $\delta_{\mathrm{par}}$.
 
-use super::calibration::AnalyticCcLgmFxOptionEngine;
+use super::calibration::{
+    AnalyticCcLgmFxOptionEngine, collect_cc_lgm_fx_knots, inverse_vega_jacobian,
+    max_pair_rate_scale, vega_pullback,
+};
 use super::fx_eq_com::FxBsComponent;
-use super::lgm1f::{IrLgm1fParametrization, merge_sorted_knots};
+use super::lgm1f::IrLgm1fParametrization;
 use super::{CrossAssetError, CrossAssetModel, integrate_piecewise_1d};
 use nalgebra::DMatrix;
 use ql_ad::Real;
-
-fn collect_knots<T: Real>(
-    ir_dom: &IrLgm1fParametrization<T>,
-    ir_for: &IrLgm1fParametrization<T>,
-    fx_knots: &[f64],
-) -> Vec<f64> {
-    let ir_merged = merge_sorted_knots(ir_dom.knot_times(), ir_for.knot_times());
-    merge_sorted_knots(&ir_merged, fx_knots)
-}
-
-fn max_ir_rate_scale<T: Real>(
-    ir_dom: &IrLgm1fParametrization<T>,
-    ir_for: &IrLgm1fParametrization<T>,
-) -> f64 {
-    let mut rate = 1.0_f64;
-    for seg in ir_dom.segments.iter().chain(ir_for.segments.iter()) {
-        rate = rate
-            .max(seg.kappa.val().abs() * 2.0)
-            .max(seg.alpha_rate.val().abs() * 2.0);
-    }
-    rate
-}
 
 /// Cross-Currency LGM FX option vega-par converter (`QuantExt::CcLgmFxOptionVegaParConverter`).
 ///
@@ -97,8 +78,8 @@ impl<T: Real> CcLgmFxOptionVegaParConverter<T> {
             )?;
 
             let n = option_times.len();
-            let knots = collect_knots(ir_dom, ir_for, fx.knot_times());
-            let rate = max_ir_rate_scale(ir_dom, ir_for);
+            let knots = collect_cc_lgm_fx_knots(ir_dom, ir_for, fx.knot_times());
+            let rate = max_pair_rate_scale(ir_dom, ir_for);
 
             let mut base_implied_vols = Vec::with_capacity(n);
             let mut dpardzero = vec![vec![T::zero(); n]; n];
@@ -114,30 +95,60 @@ impl<T: Real> CcLgmFxOptionVegaParConverter<T> {
                 }
                 base_implied_vols.push(imp_vol);
 
-                let h0_ti = ir_dom.h(ti);
-                let hf_ti = ir_for.h(ti);
-                let denom = imp_vol * ti;
-                let mut row_max = 0.0_f64;
-
+                let dom = ir_dom.bond_loading(ti);
+                let foreign = ir_for.bond_loading(ti);
+                let projection = super::HwProjection::fx(
+                    (ir_dom, rho_dom_fx, T::zero()),
+                    (ir_for, rho_for_fx, T::zero()),
+                    rho_dom_for,
+                    0.,
+                    ti,
+                );
+                let standalone =
+                    ir_dom.is_passive_zero_on(0., ti) && ir_for.is_passive_zero_on(0., ti);
                 for j in 0..=i {
                     let t_start = if j == 0 { 0.0 } else { option_times[j - 1] };
                     let t_end = option_times[j];
-                    let half_dvar = integrate_piecewise_1d(t_start, t_end, &knots, rate, |u| {
-                        let g0 = (h0_ti - ir_dom.h(u)) * ir_dom.alpha(u);
-                        let gf = (hf_ti - ir_for.h(u)) * ir_for.alpha(u);
-                        fx.sigma(u) + rho_dom_fx * g0 - rho_for_fx * gf
-                    });
-                    let entry = half_dvar / denom;
+                    let entry = if standalone || projection.is_some() {
+                        // Price and vega need the same endpoint layers. A late
+                        // transient can be narrower than an ulp of expiry.
+                        let mut result = T::zero();
+                        let mut start = t_start;
+                        for end in fx
+                            .knot_times()
+                            .iter()
+                            .copied()
+                            .filter(|&t| t > t_start && t < t_end)
+                            .chain([t_end])
+                        {
+                            let sigma = fx.sigma(start);
+                            let loading = if let Some(hw) = projection {
+                                let m = hw.moments(start, end);
+                                sigma + m.spot + m.spot_low
+                            } else {
+                                sigma
+                            };
+                            result += (loading / imp_vol) * ((end - start) / ti);
+                            start = end;
+                        }
+                        result
+                    } else {
+                        let half_dvar = integrate_piecewise_1d(t_start, t_end, &knots, rate, |u| {
+                            let g0 = dom(u);
+                            let gf = foreign(u);
+                            fx.sigma(u.time) + rho_dom_fx * g0 - rho_for_fx * gf
+                        });
+                        half_dvar / (imp_vol * ti)
+                    };
                     if !entry.all_lanes_finite() {
                         return Err(CrossAssetError::NonFiniteInput(
                             "non-finite FX vega-par Jacobian entry",
                         ));
                     }
-                    row_max = row_max.max(entry.val().abs());
                     dpardzero[i][j] = entry;
                 }
 
-                if dpardzero[i][i].val().abs() <= 1e-14 * row_max.max(1.0) {
+                if dpardzero[i][i].val() == 0. {
                     return Err(CrossAssetError::CalibrationFailed {
                         step: i,
                         reason: "singular lower-triangular FX vega-par Jacobian",
@@ -145,33 +156,11 @@ impl<T: Real> CcLgmFxOptionVegaParConverter<T> {
                 }
             }
 
-            // Exact lower-triangular inversion by forward substitution:
-            // L * M = I => M[j][j] = 1 / L[j][j], M[i][j] = -(sum_{k=j}^{i-1} L[i][k] * M[k][j]) / L[i][i].
-            let mut dzerodpar = vec![vec![T::zero(); n]; n];
-            for j in 0..n {
-                let diag_inv = T::one() / dpardzero[j][j];
-                if !diag_inv.all_lanes_finite() {
-                    return Err(CrossAssetError::CalibrationFailed {
-                        step: j,
-                        reason: "non-finite inverse diagonal in FX vega-par Jacobian",
-                    });
-                }
-                dzerodpar[j][j] = diag_inv;
-                for i in (j + 1)..n {
-                    let mut acc = T::zero();
-                    for k in j..i {
-                        acc += dpardzero[i][k] * dzerodpar[k][j];
-                    }
-                    let inv_ij = -acc / dpardzero[i][i];
-                    if !inv_ij.all_lanes_finite() {
-                        return Err(CrossAssetError::CalibrationFailed {
-                            step: i,
-                            reason: "non-finite inverse entry in FX vega-par Jacobian",
-                        });
-                    }
-                    dzerodpar[i][j] = inv_ij;
-                }
-            }
+            let dzerodpar = inverse_vega_jacobian(
+                &dpardzero,
+                "non-finite inverse diagonal in FX vega-par Jacobian",
+                "non-finite inverse entry in FX vega-par Jacobian",
+            )?;
 
             Ok(Self {
                 option_times: option_times.to_vec(),
@@ -255,29 +244,14 @@ impl<T: Real> CcLgmFxOptionVegaParConverter<T> {
         &self,
         model_sigma_sensi: &[T],
     ) -> Result<Vec<T>, CrossAssetError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            let n = self.option_times.len();
-            if model_sigma_sensi.len() != n {
-                return Err(CrossAssetError::ParameterLengthMismatch(
-                    "model_sigma_sensi length must equal option_times.len()",
-                ));
-            }
-            if model_sigma_sensi.iter().any(|v| !v.all_lanes_finite()) {
-                return Err(CrossAssetError::NonFiniteInput("model_sigma_sensi"));
-            }
-            let mut par_vega = vec![T::zero(); n];
-            for (j, out) in par_vega.iter_mut().enumerate() {
-                let mut acc = T::zero();
-                for (k, &sens) in model_sigma_sensi.iter().enumerate().skip(j) {
-                    acc += self.dzerodpar[k][j] * sens;
-                }
-                if !acc.all_lanes_finite() {
-                    return Err(CrossAssetError::NonFiniteInput("par_vega output"));
-                }
-                *out = acc;
-            }
-            Ok(par_vega)
-        })
+        vega_pullback(
+            &self.dzerodpar,
+            &self.option_times,
+            model_sigma_sensi,
+            "model_sigma_sensi length must equal option_times.len()",
+            "model_sigma_sensi",
+            "par_vega output",
+        )
     }
 
     /// Converts par market implied-volatility vegas $\delta_{\mathrm{par}} = \nabla_{\sigma_{\mathrm{par}}} V$
@@ -286,28 +260,13 @@ impl<T: Real> CcLgmFxOptionVegaParConverter<T> {
         &self,
         par_vega: &[T],
     ) -> Result<Vec<T>, CrossAssetError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            let n = self.option_times.len();
-            if par_vega.len() != n {
-                return Err(CrossAssetError::ParameterLengthMismatch(
-                    "par_vega length must equal option_times.len()",
-                ));
-            }
-            if par_vega.iter().any(|v| !v.all_lanes_finite()) {
-                return Err(CrossAssetError::NonFiniteInput("par_vega"));
-            }
-            let mut sigma_sensi = vec![T::zero(); n];
-            for (k, out) in sigma_sensi.iter_mut().enumerate() {
-                let mut acc = T::zero();
-                for (i, &vega) in par_vega.iter().enumerate().skip(k) {
-                    acc += self.dpardzero[i][k] * vega;
-                }
-                if !acc.all_lanes_finite() {
-                    return Err(CrossAssetError::NonFiniteInput("model_sigma_sensi output"));
-                }
-                *out = acc;
-            }
-            Ok(sigma_sensi)
-        })
+        vega_pullback(
+            &self.dpardzero,
+            &self.option_times,
+            par_vega,
+            "par_vega length must equal option_times.len()",
+            "par_vega",
+            "model_sigma_sensi output",
+        )
     }
 }

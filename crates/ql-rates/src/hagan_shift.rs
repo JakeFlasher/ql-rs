@@ -88,14 +88,20 @@ impl<T: Real> HaganShiftMapping<T> {
         let t0 = time(swap_start);
         let shape = |date| {
             let dt = time(date) - t0;
-            let h = crate::g2::decay_ratio(mean_reversion * dt) * dt;
+            let u = mean_reversion * dt;
+            let h = if u.val().abs() <= 0.5 {
+                ql_math::ou_moments::decay_ratio(u) * dt
+            } else {
+                // Divide once so saturated loadings stay equal for all tenors.
+                -(-u).exp_m1() / mean_reversion
+            };
             if !h.all_lanes_finite() {
                 return Err(InvalidTerms);
             }
             Ok(h)
         };
         let payment_shape = shape(coupon_payment)?;
-        let mut nodes = Vec::with_capacity(fixed_leg.len());
+        let mut nodes: Vec<Node<T>> = Vec::with_capacity(fixed_leg.len());
         let mut start = swap_start;
         let mut last = swap_start;
         let mut prev_h = 0.;
@@ -110,6 +116,18 @@ impl<T: Real> HaganShiftMapping<T> {
                 || p.fraction <= 0.
             {
                 return Err(InvalidTerms);
+            }
+            // Coincident coupons share one shifted discount and one rate bound.
+            if p.payment_date == last
+                && let Some(n) = nodes.last_mut()
+            {
+                n.fraction += p.fraction;
+                if !n.fraction.is_finite() {
+                    return Err(InvalidTerms);
+                }
+                n.log_weight = n.log_df + n.fraction.ln();
+                start = p.accrual_end;
+                continue;
             }
             let h = shape(p.payment_date)?;
             let log_df = d.at(p.payment_date)?.ln();
@@ -146,42 +164,29 @@ impl<T: Real> HaganShiftMapping<T> {
             if z.val() <= 0. {
                 return Err(HaganShiftError::RateDomain);
             }
+            if self.payment_shape.val() == 0. {
+                return checked(z / n.fraction, T::one(), T::zero());
+            }
+            // Hagan (A.15) gives G = D^(-p) z^(1-p) / fraction.
+            // Keep the exponent of z exactly zero at a common payment date.
+            let q = (n.shape - self.payment_shape) / n.shape;
             let p = self.payment_shape / n.shape;
-            let scale = (-p * (n.log_df + z.ln())).exp();
-            let g = scale * z / n.fraction;
-            let d = (T::one() - p) * scale;
+            let g = (q * z.ln() - p * n.log_df - n.fraction.ln()).exp();
+            let d = q * g / z * n.fraction;
             let dd = -p * d / z * n.fraction;
             return checked(g, d, dd);
         }
         let x = self.solve(rate.val())?;
+        let n = self.nodes.last().unwrap();
+        if rate.val() < 0. && n.log_df.val() - n.shape.val() * x > 1. {
+            return self.lower_rate(x, rate);
+        }
         let fixed = self.moments(T::from_f64(x))?;
         let m = if rate.has_nonzero_derivative_lanes() || fixed.rate.has_nonzero_derivative_lanes()
         {
-            let res = if rate.val() < 0. {
-                // Near the lower rate limit R and the target are almost equal
-                // constants. Remove the dominant terminal term analytically.
-                let n = self.nodes.last().unwrap();
-                let y = n.log_df - n.shape * x;
-                if y.val() > 1. {
-                    let (mut tail, mut rest) = (T::zero(), T::zero());
-                    for c in &self.nodes {
-                        let z =
-                            ((c.log_df - n.log_df) + (n.shape - c.shape) * x).exp() * c.fraction;
-                        if c.shape.val() == n.shape.val() {
-                            tail += z;
-                        } else {
-                            rest += z;
-                        }
-                    }
-                    ((-y).exp() - rate * rest - rate.mul_add(tail, T::one())) / (tail + rest)
-                } else {
-                    fixed.rate - rate
-                }
-            } else {
-                fixed.rate - rate
-            };
-            let shift = try_ift_lift_1d(x, |_| res, fixed.slope, fixed.curvature.val())
-                .map_err(|_| HaganShiftError::Numerical)?;
+            let shift =
+                try_ift_lift_1d(x, |_| fixed.rate - rate, fixed.slope, fixed.curvature.val())
+                    .map_err(|_| HaganShiftError::Numerical)?;
             self.moments(shift)?
         } else {
             fixed
@@ -189,6 +194,66 @@ impl<T: Real> HaganShiftMapping<T> {
         let d = (m.g / m.slope) * m.mean_diff;
         let dd = (m.g / m.slope) * (m.second_numerator / m.slope) / m.slope;
         checked(m.g, d, dd)
+    }
+
+    // Divide Hagan (A.15) by the terminal discount. Near the open lower
+    // bound the leading remaining term is proportional to exp(gap*x).
+    // Use u = exp(gap * (shift - x)) - 1 so the leading term is linear.
+    fn lower_rate(&self, x: f64, rate: T) -> Result<(T, T, T), HaganShiftError> {
+        let n = self.nodes.last().unwrap();
+        let gap = self
+            .nodes
+            .iter()
+            .rev()
+            .find(|c| c.shape.val() < n.shape.val())
+            .map_or(n.shape.val(), |c| n.shape.val() - c.shape.val());
+        // Derivatives at u=0 of value * (1+u)^p. Two additional orders
+        // carry both AD derivatives of the reported curvature.
+        let power = |value: T, dh: T| {
+            let p = dh / gap;
+            let mut term = [value; 5];
+            for j in 1..5 {
+                term[j] = term[j - 1] * (p - (j - 1) as f64);
+            }
+            term
+        };
+        let principal = power((n.shape * x - n.log_df).exp(), n.shape);
+        let pay_gap = n.shape - self.payment_shape;
+        let payment = power((pay_gap * x - n.log_df).exp(), pay_gap);
+        let mut ann = [T::zero(); 5];
+        let (mut tail, mut rest) = (T::zero(), T::zero());
+        for c in &self.nodes {
+            let dh = n.shape - c.shape;
+            let weight = (c.log_df - n.log_df + dh * x).exp() * c.fraction;
+            if dh.val() == 0. {
+                tail += weight;
+            } else {
+                rest += weight;
+            }
+            for (a, v) in ann.iter_mut().zip(power(weight, dh)) {
+                *a += v;
+            }
+        }
+        let residual = principal[0] - rate * rest - rate.mul_add(tail, T::one());
+        let u = try_ift_lift_1d(
+            0.,
+            |_| residual,
+            principal[1] - rate * ann[1],
+            (principal[2] - rate * ann[2]).val(),
+        )
+        .map_err(|_| HaganShiftError::Numerical)?;
+        let lift = |v: [T; 5]| -> [T; 3] {
+            std::array::from_fn(|i| v[i] + u * (v[i + 1] + u * v[i + 2] * 0.5))
+        };
+        let [a, a1, a2] = lift(ann);
+        let [p, p1, p2] = lift(payment);
+        let [_, b1, b2] = lift(principal);
+        // R = (B - 1) / A and G = P / A. Here slope = A dR/du.
+        let slope = b1 - rate * a1;
+        let g = p / a;
+        let d = (p1 - g * a1) / slope;
+        let dd = ((p2 - g * a2 - d * (b2 - rate * a2)) / slope) * (a / slope);
+        checked(g, d, dd)
     }
 
     fn moments(&self, x: T) -> Result<Moments<T>, HaganShiftError> {

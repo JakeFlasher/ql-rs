@@ -107,7 +107,10 @@ fn one_live_swap_is_one_forward_and_old_swaps_are_not_rebootstrapped() {
         1,
     )
     .unwrap();
-    assert_eq!(c.advance(&s, &[0.0], PredictorCorrector).unwrap()[0], s[0]);
+    assert_eq!(
+        c.advance(&s, &[0.0], PredictorCorrector).unwrap()[0].into_parts(),
+        s[0].into_parts()
+    );
 }
 
 #[test]

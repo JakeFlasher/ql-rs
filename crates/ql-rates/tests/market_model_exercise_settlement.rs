@@ -121,3 +121,63 @@ fn invalid_payment_time_is_not_priced_on_an_earlier_or_extrapolated_bond() {
             .is_err()
     );
 }
+
+#[test]
+fn delayed_cash_preserves_a_finite_payment_when_the_bond_ratio_overflows() {
+    use ql_ad::{Dual, Real};
+    type D = Dual<1>;
+    // Each next bond is 2^52 times the previous one. The middle bond
+    // keeps both individual PVs representable in the chosen numeraire.
+    let times: Vec<_> = (0..=20).map(|i| i as f64 + 0.125).collect();
+    let tau = [1.; 20];
+    let f = -1. + 2f64.powi(-52);
+    let mut path = MarketModelPath::new(
+        &times,
+        &tau,
+        &[D::from_f64(f); 20],
+        D::from_f64(f64::from_bits(1 << 14)),
+    )
+    .unwrap();
+    let step = ForwardStep::new(&tau, ForwardDynamics::Normal, 1, &[D::zero(); 20], 0, 10).unwrap();
+    path.advance(times[0], &step, &[0.], ForwardScheme::Euler)
+        .unwrap();
+    let trade = |small: f64, last: f64, fee: f64| {
+        let coupons = [small, last].map(|notional| ExerciseSwapCoupon {
+            notional: D::from_f64(notional),
+            fixed_rate: D::variable(f - 1., 0),
+            fixed_accrual: 1.,
+            floating_accrual: 1.,
+        });
+        MarketExerciseSwap::from_coupons(
+            MarketExerciseKind::EnterCash,
+            true,
+            18,
+            coupons.to_vec(),
+            &[MarketExerciseRight {
+                notice: 0,
+                effective: 18,
+                fee: D::from_f64(fee),
+            }],
+        )
+        .unwrap()
+        .with_settlements(vec![MarketExerciseSettlement {
+            cash: TenorPayment::Bond(20),
+            fee: TenorPayment::Bond(20),
+        }])
+        .unwrap()
+    };
+    // Mark is 2^-20. Discounting the frozen cash equivalent from bond
+    // 20 multiplies by 2^1040, and a unit strike bump reverses the mark.
+    let pv = trade(0., 1., 0.).exercise_pv(&path, 0).unwrap();
+    assert_eq!(pv.val, 2f64.powi(1020));
+    assert_eq!(pv.d, [-pv.val]);
+    // The fee exactly offsets the last coupon, leaving just the preceding one.
+    let swap = trade(2f64.powi(-59), 2f64.powi(-50), 2f64.powi(990));
+    let residual = swap.exercise_pv(&path, 0).unwrap();
+    assert_eq!(residual.val, 2f64.powi(909));
+    assert_eq!(residual.d, [-2f64.powi(970)]);
+    assert_eq!(
+        swap.reward(&path, 0).unwrap().into_parts(),
+        residual.into_parts()
+    );
+}

@@ -1,4 +1,50 @@
-use ql_ad::Real;
+//! Stylized mortgage analytics. The coefficients and effective durations
+//! below are reduced-form proxies inspired by the cited work.
+
+use super::{logistic_sigmoid, per_unit};
+use crate::convertible_bond::annuity as continuous_annuity;
+use ql_ad::{Real, smooth_positive_part};
+use ql_math::{
+    ou_moments::{decay_ratio, exponential_b},
+    scaled_math::hypot,
+};
+use ql_vol::bachelier_price;
+
+// These legacy, non-fallible reports substitute defaults for inputs outside
+// their domains. Positive quotes and the zero-risk limit need no minimum.
+fn nonnegative_or<T: Real>(x: T, fallback: f64) -> T {
+    if x.val() >= 0. {
+        x
+    } else {
+        T::from_f64(fallback)
+    }
+}
+
+fn normal_probability<T: Real>(gap: T, width: T) -> T {
+    if width.val() > 0. {
+        (gap / width).norm_cdf()
+    } else if gap.val() == 0. {
+        T::from_f64(0.5)
+    } else {
+        T::from_f64(f64::from(gap.val() > 0.))
+    }
+}
+
+// Return both the annual fraction and the change from the original CPR.
+fn tilted_cpr<T: Real>(base: T, log_tilt: T) -> (T, T) {
+    if base.val() > 0. && log_tilt.val() > -base.val().ln() {
+        (T::one(), T::one() - base)
+    } else if log_tilt.val() > 700. {
+        let q = if base.val() == 0. {
+            T::zero()
+        } else {
+            (base.ln() + log_tilt).exp()
+        };
+        (q, q - base)
+    } else {
+        (base * log_tilt.exp(), base * log_tilt.exp_m1())
+    }
+}
 
 /// Input specification for the Gabaix, Krishnamurthy & Vigneron (2007, *Journal
 /// of Finance* 62(2)) & Boyarchenko, Fuster & Lucca (2019, *JFE* 133(2)) MBS
@@ -43,20 +89,12 @@ pub struct GabaixKrishnamurthyVigneronMbsOasAnalytics<T: Real> {
 pub fn evaluate_gabaix_krishnamurthy_vigneron_mbs_intermediary_oas<T: Real>(
     spec: &GabaixKrishnamurthyVigneronMbsOasSpec<T>,
 ) -> GabaixKrishnamurthyVigneronMbsOasAnalytics<T> {
-    let one = T::one();
     let half = T::from_f64(0.5);
-    let bps = T::from_f64(10_000.0);
-
-    let beta = spec.prepayment_s_curve_slope_beta.max_val(T::from_f64(1.0));
-    let inc = spec.mortgage_coupon_wac - spec.current_refi_rate_r;
-    let z = (beta * inc)
-        .min_val(T::from_f64(20.0))
-        .max_val(T::from_f64(-20.0));
-    let ez = z.exp();
-    let denom = one + ez;
-    let phi_refi = beta * ez / (denom * denom);
-
-    let d0 = spec.pass_through_duration_d0.max_val(T::from_f64(0.5));
+    let bps = T::from_f64(10_000.);
+    let beta = nonnegative_or(spec.prepayment_s_curve_slope_beta, 1.);
+    let z = beta * (spec.mortgage_coupon_wac - spec.current_refi_rate_r);
+    let phi_refi = beta * logistic_sigmoid(z) * logistic_sigmoid(-z);
+    let d0 = nonnegative_or(spec.pass_through_duration_d0, 0.5);
     let abs_gamma_mbs = d0 * d0 * phi_refi;
     let gamma_mbs = -abs_gamma_mbs;
 
@@ -123,25 +161,13 @@ pub fn evaluate_boyarchenko_fuster_lucca_mortgage_spread_oas<T: Real>(
 ) -> BoyarchenkoFusterLuccaMortgageSpreadOasAnalytics<T> {
     let one = T::one();
     let m = spec.coupon_moneyness_m;
-    let sig_r = spec
-        .interest_rate_volatility_sigma_r
-        .max_val(T::from_f64(1e-4));
-    let gam_p = spec
-        .prepayment_incentive_slope_gamma
-        .max_val(T::from_f64(0.1));
-    let xi_sm = spec
-        .prepayment_risk_smile_factor_xi
-        .max_val(T::from_f64(1e-4));
-    let s_cap = spec
-        .dealer_balance_sheet_cost_s_cap
-        .max_val(T::from_f64(1e-5));
-    let s_orig = spec
-        .originator_pipeline_markup_s_orig
-        .max_val(T::from_f64(1e-5));
-    let d_mbs = spec.effective_mbs_duration_d.max_val(T::from_f64(0.5));
-
-    // Prepayment option cost increases with rate vol and S-curve moneyness activation
-    let s_curve_weight = one / (one + (-gam_p * m).exp());
+    let sig_r = nonnegative_or(spec.interest_rate_volatility_sigma_r, 1e-4);
+    let gam_p = nonnegative_or(spec.prepayment_incentive_slope_gamma, 0.1);
+    let xi_sm = nonnegative_or(spec.prepayment_risk_smile_factor_xi, 1e-4);
+    let s_cap = nonnegative_or(spec.dealer_balance_sheet_cost_s_cap, 1e-5);
+    let s_orig = nonnegative_or(spec.originator_pipeline_markup_s_orig, 1e-5);
+    let d_mbs = nonnegative_or(spec.effective_mbs_duration_d, 0.5);
+    let s_curve_weight = logistic_sigmoid(gam_p * m);
     let opt_spread = sig_r * s_curve_weight * (one + T::from_f64(0.15) * d_mbs);
 
     // BFL (2019): OAS exhibits a convex smile in moneyness m due to unspanned prepayment risk + balance-sheet cost
@@ -198,17 +224,15 @@ pub fn evaluate_deng_quigley_van_order_competing_risks_mbs_hazard<T: Real>(
     spec: &DengQuigleyVanOrderCompetingRisksMbsSpec<T>,
 ) -> DengQuigleyVanOrderCompetingRisksMbsAnalytics<T> {
     let one = T::from_f64(1.0);
-    let hp0 = spec.baseline_prepayment_hazard.max_val(T::from_f64(0.002));
-    let hd0 = spec.baseline_default_hazard.max_val(T::from_f64(0.0005));
+    let hp0 = nonnegative_or(spec.baseline_prepayment_hazard, 0.002);
+    let hd0 = nonnegative_or(spec.baseline_default_hazard, 0.0005);
     let call_m = spec.call_option_moneyness;
     let put_p = spec
         .negative_equity_probability
-        .max_val(T::from_f64(0.005))
-        .min_val(T::from_f64(0.95));
-    let sig_eta = spec
-        .borrower_heterogeneity_dispersion
-        .max_val(T::from_f64(0.02));
-    let age = spec.pool_age_years.max_val(T::from_f64(0.25));
+        .max_val(T::zero())
+        .min_val(one);
+    let sig_eta = nonnegative_or(spec.borrower_heterogeneity_dispersion, 0.02);
+    let age = nonnegative_or(spec.pool_age_years, 0.25);
 
     let burnout_damping = one / (one + sig_eta * sig_eta * age * T::from_f64(0.4));
     let lam_p =
@@ -228,7 +252,7 @@ pub fn evaluate_deng_quigley_van_order_competing_risks_mbs_hazard<T: Real>(
 }
 /// Specification for the Stanton (1995, *Review of Financial Studies* 8(3),
 /// 677–708) rational mortgage prepayment model with heterogeneous
-/// refinancing transaction costs $X_i \sim \text{Beta}(\alpha, \beta)$ and
+/// refinancing transaction costs (logistic approximation to the cost CDF) and
 /// Poisson refinancing decision arrival intensity $\lambda$, generating
 /// S-shaped CPR response and endogenous pool burnout.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -266,25 +290,23 @@ pub struct StantonHeterogeneousMbsBurnoutAnalytics<T: Real> {
 pub fn evaluate_stanton_heterogeneous_transaction_cost_mbs_burnout<T: Real>(
     spec: &StantonHeterogeneousMbsBurnoutSpec<T>,
 ) -> StantonHeterogeneousMbsBurnoutAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let inc = spec.refinancing_rate_incentive;
-    let x_bar = spec.mean_transaction_cost.max_val(T::from_f64(0.002));
-    let sig_x = spec.transaction_cost_dispersion.max_val(T::from_f64(0.002));
-    let lam = spec.decision_arrival_intensity.max_val(T::from_f64(0.05));
-    let burn = spec.cumulative_burnout_exposure.max_val(T::from_f64(0.01));
-    let mu_mob = spec.exogenous_turnover_hazard.max_val(T::from_f64(0.005));
-
-    // Present value gain per unit principal from refinancing (~ effective annuity duration 5.4)
-    let pv_gain = T::from_f64(5.4) * inc;
-    let z = (pv_gain - x_bar) / sig_x;
-    let in_the_money_frac = one / (one + (-T::from_f64(1.7) * z).exp());
-    let x_star = pv_gain.max_val(T::from_f64(0.001));
-
-    // Burnout shifts pool distribution toward high transaction-cost borrowers
-    let active_share = in_the_money_frac * (-T::from_f64(0.45) * burn * lam).exp();
+    let gain = spec.refinancing_rate_incentive * 5.4;
+    let mean = nonnegative_or(spec.mean_transaction_cost, 0.002);
+    let dispersion = nonnegative_or(spec.transaction_cost_dispersion, 0.002);
+    let lam = nonnegative_or(spec.decision_arrival_intensity, 0.05);
+    let burn = nonnegative_or(spec.cumulative_burnout_exposure, 0.01);
+    let mu_mob = nonnegative_or(spec.exogenous_turnover_hazard, 0.005);
+    let in_the_money_frac = if dispersion.val() == 0. {
+        normal_probability(gain - mean, dispersion)
+    } else {
+        logistic_sigmoid((gain - mean) * 1.7 / dispersion)
+    };
+    let x_star = gain.max_val(T::zero());
+    let decay = -burn * lam * 0.45;
+    let active_share = in_the_money_frac * decay.exp();
     let total_hazard = mu_mob + lam * active_share;
-    let cpr = one - (-total_hazard).exp();
-    let oas_atten_bps = (in_the_money_frac - active_share) * lam * T::from_f64(185.0);
+    let cpr = -(-total_hazard).exp_m1();
+    let oas_atten_bps = in_the_money_frac * (-decay.exp_m1()) * lam * 185.;
 
     StantonHeterogeneousMbsBurnoutAnalytics {
         critical_transaction_cost_threshold: x_star,
@@ -293,10 +315,8 @@ pub fn evaluate_stanton_heterogeneous_transaction_cost_mbs_burnout<T: Real>(
         burnout_oas_attenuation_bps: oas_atten_bps,
     }
 }
-/// Specification for the Dunn & McConnell (1981, *Journal of Finance* 36(3),
-/// 599–616) rational GNMA Mortgage-Backed Security (MBS) valuation model
-/// with an optimal interest-rate refinancing call boundary $r^*(t)$ and
-/// exogenous Poisson demographic mobility prepayment hazard $\lambda_{\text{mob}}$.
+/// GNMA level-payment illustration with Poisson mobility, inspired by
+/// [Dunn & McConnell (1981)](https://business.purdue.edu/faculty/mcconnell/publications/Valuation-of-GNMA-Mortgage-Backed-Securities.pdf).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DunnMcconnellGnmaMbsPrepaymentSpec<T: Real> {
     /// Pass-through mortgage coupon rate $c_{\text{MBS}}$ in decimal (e.g., `0.065`).
@@ -318,47 +338,68 @@ pub struct DunnMcconnellGnmaMbsPrepaymentSpec<T: Real> {
 pub struct DunnMcconnellGnmaMbsPrepaymentAnalytics<T: Real> {
     /// Non-callable straight amortizing bond price per 100 par.
     pub straight_amortizing_price: T,
-    /// Embedded rational refinancing call option value per 100 par.
+    /// Estimated refinancing call value per 100 par.
     pub refinancing_call_option_value: T,
-    /// Dunn–McConnell GNMA MBS market price per 100 par (capped near par as $r_t \to r^*$).
+    /// Straight price less the estimated call value per 100 par.
     pub gnma_mbs_fair_price: T,
-    /// Critical refinancing threshold rate $r^*$ in basis points.
+    /// Illustrative refinancing threshold rate in basis points.
     pub optimal_refinancing_rate_bps: T,
 }
 
-/// Evaluates the Dunn & McConnell (1981) rational GNMA MBS price, embedded
-/// refinancing call value, and critical prepayment threshold rate $r^*$.
+/// Prices continuous level payments and repayment of the remaining balance
+/// at mobility. The note and pass-through coupons coincide. The discount
+/// rate is constant at 65% current rate plus 35% long-run mean. See
+/// [Cheng & Robertson, (2.3)–(2.7)](https://arxiv.org/pdf/1510.02010#page=4).
+/// The call and threshold use reduced-form estimates. The report does
+/// not solve the stochastic optimal-stopping problem.
 #[inline]
 pub fn evaluate_dunn_mcconnell_gnma_mbs_rational_prepayment<T: Real>(
     spec: &DunnMcconnellGnmaMbsPrepaymentSpec<T>,
 ) -> DunnMcconnellGnmaMbsPrepaymentAnalytics<T> {
     let one = T::from_f64(1.0);
     let par = T::from_f64(100.0);
-    let c = spec.mortgage_coupon_rate.max_val(T::from_f64(0.01));
-    let r = spec.current_market_rate.max_val(T::from_f64(0.005));
-    let theta = spec.long_run_rate_mean.max_val(T::from_f64(0.005));
-    let sig_r = spec.rate_volatility.max_val(T::from_f64(0.002));
-    let lam_m = spec.mobility_prepayment_hazard.max_val(T::from_f64(0.005));
-    let t_rem = spec.remaining_maturity_years.max_val(T::from_f64(1.0));
+    let c = nonnegative_or(spec.mortgage_coupon_rate, 0.01);
+    let r = spec.current_market_rate;
+    let theta = spec.long_run_rate_mean;
+    let sig_r = nonnegative_or(spec.rate_volatility, 0.002);
+    let lam_m = nonnegative_or(spec.mobility_prepayment_hazard, 0.005);
+    let t_rem = nonnegative_or(spec.remaining_maturity_years, 1.);
+    let blended = r + (theta - r) * 0.35;
+    let active = blended + lam_m;
+    let x = c * t_rem;
+    // Payment times term per unit face. Use the same series region as
+    // decay_ratio and avoid a double reciprocal for large coupons.
+    let payment = if x.val() > 0.5 {
+        x / -(-x).exp_m1()
+    } else {
+        one / decay_ratio(x)
+    };
+    // Discounted years of scheduled balance per unit face. The divided
+    // difference also covers zero coupons and active == c.
+    let balance = t_rem * exponential_b(x, (active - c) * t_rem, 1.) * payment;
+    let excess = par * (c - blended) * balance;
+    // The premium form retains zero mobility risk at par. Use positive
+    // payment and payoff terms when the spread over the term is large.
+    let p_straight = if (c - blended).val().abs() * t_rem.val() <= 0.5 {
+        par + excess
+    } else {
+        par * (decay_ratio(active * t_rem) * payment + lam_m * balance)
+    };
 
-    // Effective discount + mobility turnover rate
-    let r_eff = T::from_f64(0.65) * r + T::from_f64(0.35) * theta + lam_m;
-    let c_eff = c + lam_m;
-    let df_eff = (-r_eff * t_rem).exp();
-    let ann_factor = (one - df_eff) / r_eff;
-    let p_straight = par * (c_eff * ann_factor + df_eff);
-
-    // Optimal refinancing boundary r^* < c due to option value of waiting
+    // Waiting-cost adjustment to the refinancing threshold.
     let waiting_wedge = T::from_f64(1.35) * sig_r * (one + T::from_f64(0.04) * t_rem).sqrt()
         / (one + T::from_f64(2.5) * lam_m);
-    let r_star = (c - waiting_wedge).max_val(T::from_f64(0.005));
+    let r_star = c - waiting_wedge;
 
     // Smooth rational prepayment call option value
     let par_sig_sqrt_t = par * sig_r * t_rem.sqrt();
-    let refi_moneyness = (p_straight - par) / par_sig_sqrt_t.max_val(T::from_f64(0.5));
-    let logistic_weight = one / (one + (-T::from_f64(1.8) * refi_moneyness).exp());
+    let refi_moneyness = excess / par_sig_sqrt_t.max_val(T::from_f64(0.5));
+    let logistic_weight = logistic_sigmoid(refi_moneyness * 1.8);
     let time_val = par_sig_sqrt_t * T::from_f64(0.42) / (one + lam_m * t_rem * T::from_f64(0.25));
-    let call_val = ((p_straight - par).max_val(T::from_f64(0.0)) + time_val) * logistic_weight;
+    let intrinsic = excess.max_val(T::zero());
+    let call_val = ((intrinsic + time_val) * logistic_weight)
+        .max_val(intrinsic)
+        .min_val(p_straight);
     let p_mbs = p_straight - call_val;
 
     DunnMcconnellGnmaMbsPrepaymentAnalytics {
@@ -389,7 +430,7 @@ pub struct ChernovDunnLongstaffMacroPrepaymentMbsConfig<T: Real> {
 /// Coupon stack point for [`ChernovDunnLongstaffMacroPrepaymentMbsReport`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChernovDunnLongstaffCouponPoint<T: Real> {
-    /// Coupon moneyness spread `c_k - r_mtg` in percentage points.
+    /// Coupon moneyness spread `c_k - r_mtg` in decimal rate units.
     pub coupon_refi_incentive: T,
     /// Physical CPR prepayment speed `CPR^P(c_k)`.
     pub physical_cpr_speed: T,
@@ -412,7 +453,9 @@ pub struct ChernovDunnLongstaffMacroPrepaymentMbsReport<T: Real> {
     pub coupon_profile: [ChernovDunnLongstaffCouponPoint<T>; 4],
 }
 
-/// Evaluates Chernov, Dunn & Longstaff (2018) macroeconomic-driven prepayment risk MBS valuation.
+/// Chernov, Dunn & Longstaff (2018) macro-prepayment proxy. Physical and
+/// pricing CPR are annual fractions capped at one. The effective discount
+/// rate uses pricing CPR directly as an approximation to the hazard.
 #[inline]
 pub fn evaluate_chernov_dunn_longstaff_macro_prepayment_mbs<T: Real>(
     cfg: &ChernovDunnLongstaffMacroPrepaymentMbsConfig<T>,
@@ -424,35 +467,33 @@ pub fn evaluate_chernov_dunn_longstaff_macro_prepayment_mbs<T: Real>(
     let t_mat = cfg.maturity_years;
 
     let incentive = c - r_m;
-    // Smooth S-curve refinancing response: 0.06 + 0.28 * 0.5 * (1 + tanh(35 * incentive)) * x_mac
-    let s_curve = T::from_f64(0.5) * (T::from_f64(1.0) + (T::from_f64(35.0) * incentive).tanh());
-    let physical_cpr_rate = T::from_f64(0.06) + T::from_f64(0.26) * s_curve * x_mac;
-
-    // Under Q, investors attach high marginal utility to high-prepayment / low-rate states,
-    // amplifying effective risk-neutral prepayment speed by exp(lam_p * (0.5 + s_curve))
-    let q_tilt = (lam_p * (T::from_f64(0.5) + s_curve)).exp();
-    let risk_neutral_cpr_rate = physical_cpr_rate * q_tilt;
-    let prepayment_risk_premium_cpr_wedge = risk_neutral_cpr_rate - physical_cpr_rate;
-
-    // Effective discounted cash flow valuation with prepayment hazard risk_neutral_cpr_rate
-    let eff_rate = r_m + risk_neutral_cpr_rate;
-    let df_eff = (-eff_rate * t_mat).exp();
-    let annuity = (T::from_f64(1.0) - df_eff) / eff_rate;
-    let macro_kernel_mbs_price =
-        T::from_f64(100.0) * ((c + risk_neutral_cpr_rate) * annuity + df_eff);
-
-    let offsets = [-0.01, 0.0, 0.01, 0.02];
-    let coupon_profile = core::array::from_fn(|i| {
-        let inc_k = incentive + T::from_f64(offsets[i]);
-        let sc_k = T::from_f64(0.5) * (T::from_f64(1.0) + (T::from_f64(35.0) * inc_k).tanh());
-        let cpr_p = T::from_f64(0.06) + T::from_f64(0.26) * sc_k * x_mac;
-        let cpr_q = cpr_p * (lam_p * (T::from_f64(0.5) + sc_k)).exp();
-        ChernovDunnLongstaffCouponPoint {
-            coupon_refi_incentive: inc_k,
-            physical_cpr_speed: cpr_p,
-            risk_neutral_cpr_speed: cpr_q,
-        }
-    });
+    let speeds = |gap: T| {
+        let activation = logistic_sigmoid(gap * 70.);
+        let physical = (T::from_f64(0.06) + activation * x_mac * 0.26)
+            .max_val(T::zero())
+            .min_val(T::one());
+        let (pricing, wedge) = tilted_cpr(physical, lam_p * (activation + 0.5));
+        (
+            ChernovDunnLongstaffCouponPoint {
+                coupon_refi_incentive: gap,
+                physical_cpr_speed: physical,
+                risk_neutral_cpr_speed: pricing,
+            },
+            wedge,
+        )
+    };
+    let (atm, prepayment_risk_premium_cpr_wedge) = speeds(incentive);
+    let physical_cpr_rate = atm.physical_cpr_speed;
+    let risk_neutral_cpr_rate = atm.risk_neutral_cpr_speed;
+    // The proxy adds quoted annual CPR directly to the effective rate.
+    let annuity = continuous_annuity(r_m + risk_neutral_cpr_rate, t_mat);
+    let macro_kernel_mbs_price = (T::one() + incentive * annuity) * 100.;
+    let coupon_profile = [
+        speeds(incentive - 0.01).0,
+        atm,
+        speeds(incentive + 0.01).0,
+        speeds(incentive + 0.02).0,
+    ];
 
     ChernovDunnLongstaffMacroPrepaymentMbsReport {
         physical_cpr_rate,
@@ -500,21 +541,30 @@ pub struct SchwartzTorousProportionalHazardsMbsReport<T> {
 pub fn evaluate_schwartz_torous_proportional_hazards_mbs<T: Real>(
     cfg: &SchwartzTorousProportionalHazardsMbsConfig<T>,
 ) -> SchwartzTorousProportionalHazardsMbsReport<T> {
-    let age = cfg.pool_age_years.max_val(T::from_f64(0.25));
+    let age = nonnegative_or(cfg.pool_age_years, 0.25);
     let refi = cfg.refinancing_incentive_spread;
     let burnout = cfg.burnout_log_balance_ratio;
-    let p = cfg.log_logistic_shape_p.max_val(T::from_f64(1.10));
-    let gamma = cfg.log_logistic_scale_gamma.max_val(T::from_f64(0.05));
-
+    let p = if cfg.log_logistic_shape_p.val() > 1. {
+        cfg.log_logistic_shape_p
+    } else {
+        T::from_f64(1.10)
+    };
+    let gamma = nonnegative_or(cfg.log_logistic_scale_gamma, 0.05);
     let gt = gamma * age;
-    let gt_p = gt.pow(p);
-    let baseline_seasoning_hazard = gamma * p * gt.pow(p - T::one()) / (T::one() + gt_p);
+    let baseline_seasoning_hazard = if gt.val() > 1. {
+        // Use the reciprocal power on the far side of the scale.
+        p / age * logistic_sigmoid(p * (gamma.ln() + age.ln()))
+    } else if gt.val() == 0. {
+        T::zero()
+    } else {
+        gamma * p * gt.pow(p - T::one()) / (T::one() + gt.pow(p))
+    };
     let covariate_arg = T::from_f64(18.5) * refi
         + T::from_f64(6.2) * refi * refi * refi
         + T::from_f64(0.45) * burnout;
     let covariate_prepayment_multiplier = covariate_arg.exp();
     let total_hazard = baseline_seasoning_hazard * covariate_prepayment_multiplier;
-    let annualized_cpr = T::one() - (-total_hazard).exp();
+    let annualized_cpr = -(-total_hazard).exp_m1();
     let mbs_passthrough_price = T::from_f64(100.0)
         * (T::one() + T::from_f64(3.8) * refi * (T::one() - T::from_f64(0.55) * annualized_cpr))
         * (-T::from_f64(0.04) * annualized_cpr).exp();
@@ -561,30 +611,17 @@ pub struct KauKeenanMullerEppersonMortgageReport<S> {
 pub fn evaluate_kau_keenan_muller_epperson_two_state_mortgage<S: Real>(
     cfg: &KauKeenanMullerEppersonMortgageSpec<S>,
 ) -> KauKeenanMullerEppersonMortgageReport<S> {
-    let v_str = cfg
-        .straight_mortgage_present_value
-        .max_val(S::from_f64(50.0));
-    let ltv = cfg.current_loan_to_value_ratio.max_val(S::from_f64(0.10));
-    let refi_inc = cfg.refinancing_rate_incentive;
-    let sig_h = cfg.house_price_volatility.max_val(S::from_f64(0.02));
-    let sig_r = cfg.interest_rate_volatility.max_val(S::from_f64(0.001));
-
-    // Smooth prepayment call value driven by refinancing incentive and rate vol
-    let z_refi = S::from_f64(45.0) * refi_inc + S::from_f64(35.0) * sig_r;
-    let p_refi = S::one() / (S::one() + (-z_refi).exp());
-    let call_val = v_str
-        * (S::from_f64(0.015) + S::from_f64(0.065) * p_refi)
-        * (S::one() + S::from_f64(8.0) * sig_r);
-
-    // Smooth ruthless default put driven by LTV and house price volatility
-    let z_def = S::from_f64(6.0) * (ltv - S::from_f64(0.95)) + S::from_f64(4.5) * sig_h;
-    let p_def = S::one() / (S::one() + (-z_def).exp());
-    let put_val = v_str
-        * (S::from_f64(0.004) + S::from_f64(0.055) * p_def)
-        * (S::one() + S::from_f64(1.8) * sig_h);
-
-    // Compound interaction: exercising default extinguishes future prepayment call and vice versa
-    let interaction = S::from_f64(0.32) * call_val * put_val / v_str;
+    let v_str = nonnegative_or(cfg.straight_mortgage_present_value, 50.);
+    let ltv = nonnegative_or(cfg.current_loan_to_value_ratio, 0.1);
+    let sig_h = nonnegative_or(cfg.house_price_volatility, 0.02);
+    let sig_r = nonnegative_or(cfg.interest_rate_volatility, 0.001);
+    let p_refi = logistic_sigmoid(cfg.refinancing_rate_incentive * 45. + sig_r * 35.);
+    let p_def = logistic_sigmoid((ltv - 0.95) * 6. + sig_h * 4.5);
+    let call_fraction = (p_refi * 0.065 + 0.015) * (S::one() + sig_r * 8.);
+    let put_fraction = (p_def * 0.055 + 0.004) * (S::one() + sig_h * 1.8);
+    let call_val = v_str * call_fraction;
+    let put_val = v_str * put_fraction;
+    let interaction = call_val * put_fraction * 0.32;
     let net_option_cost = call_val + put_val - interaction;
     let v_mort = v_str - net_option_cost;
 
@@ -621,7 +658,7 @@ pub struct DowningStantonWallaceMbsOasReport<S> {
     pub collateral_lockout_refi_dampening_bps: S,
     /// True two-factor option-adjusted spread $\text{OAS}_{2F}$ (in bps).
     pub true_two_factor_mbs_oas_bps: S,
-    /// House-price explanatory share of single-factor OAS $\in (0, 1)$.
+    /// Normalized house-price proxy, wedge / (single-factor OAS + wedge).
     pub house_price_oas_explanatory_share: S,
 }
 
@@ -630,16 +667,14 @@ pub struct DowningStantonWallaceMbsOasReport<S> {
 pub fn evaluate_downing_stanton_wallace_two_factor_mbs_oas<S: Real>(
     cfg: &DowningStantonWallaceMbsOasSpec<S>,
 ) -> DowningStantonWallaceMbsOasReport<S> {
-    let oas_1f = cfg
-        .single_factor_interest_rate_oas_bps
-        .max_val(S::from_f64(5.0));
-    let ltv = cfg.borrower_loan_to_value_ratio.max_val(S::from_f64(0.10));
-    let sig_h = cfg.house_price_volatility.max_val(S::from_f64(0.02));
+    let oas_1f = nonnegative_or(cfg.single_factor_interest_rate_oas_bps, 5.);
+    let ltv = nonnegative_or(cfg.borrower_loan_to_value_ratio, 0.10);
+    let sig_h = nonnegative_or(cfg.house_price_volatility, 0.02);
     let refi_spr = cfg.refinancing_rate_spread;
     let rho_rh = cfg
         .rate_house_price_correlation
-        .max_val(S::from_f64(-0.90))
-        .min_val(S::from_f64(0.90));
+        .max_val(-S::one())
+        .min_val(S::one());
 
     // Omitted house-price default spread rises with LTV, house price vol, and negative rate-house correlation
     let def_spr_bps = S::from_f64(48.0)
@@ -649,9 +684,9 @@ pub fn evaluate_downing_stanton_wallace_two_factor_mbs_oas<S: Real>(
         * (S::one() - S::from_f64(0.35) * rho_rh);
     // High LTV locks borrowers out of refinancing when rates fall (reducing prepayment cost to MBS holder)
     let lockout_bps = S::from_f64(220.0) * ltv * sig_h * (S::from_f64(0.02) + refi_spr.abs());
-    let net_hp_wedge = (def_spr_bps - S::from_f64(0.35) * lockout_bps).max_val(S::from_f64(1.0));
+    let net_hp_wedge = (def_spr_bps - lockout_bps * 0.35).max_val(S::zero());
     let oas_2f = oas_1f - net_hp_wedge;
-    let share = net_hp_wedge / (oas_1f + net_hp_wedge);
+    let share = per_unit(net_hp_wedge, oas_1f + net_hp_wedge);
 
     DowningStantonWallaceMbsOasReport {
         omitted_house_price_default_spread_bps: def_spr_bps,
@@ -695,27 +730,21 @@ pub struct DuarteMortgageConvexityVolReport<S> {
 pub fn evaluate_duarte_mortgage_convexity_hedging_volatility<S: Real>(
     cfg: &DuarteMortgageConvexityVolSpec<S>,
 ) -> DuarteMortgageConvexityVolReport<S> {
-    let sig0 = cfg
-        .fundamental_rate_volatility_bps
-        .max_val(S::from_f64(5.0));
-    let gamma_mbs = cfg
-        .aggregate_mbs_negative_convexity
-        .max_val(S::from_f64(0.05));
+    let sig0 = nonnegative_or(cfg.fundamental_rate_volatility_bps, 5.);
+    let gamma_mbs = nonnegative_or(cfg.aggregate_mbs_negative_convexity, 0.05);
     let h_share = cfg
         .active_dealer_hedging_share
-        .max_val(S::from_f64(0.02))
-        .min_val(S::from_f64(0.95));
-    let friction = cfg
-        .dealer_risk_absorption_friction
-        .max_val(S::from_f64(0.02));
-    let dist = cfg.refinancing_cusp_distance.max_val(S::from_f64(0.02));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let friction = nonnegative_or(cfg.dealer_risk_absorption_friction, 0.02);
+    let dist = cfg.refinancing_cusp_distance;
 
     // Negative convexity peaks near the refinancing cusp (small |r_t - c_WAC|)
     let cusp_mult = (-S::from_f64(1.2) * dist * dist).exp() * gamma_mbs;
     let feedback_intensity = S::from_f64(0.55) * h_share * friction * cusp_mult;
     let amp_ratio = S::one() + feedback_intensity;
     let eq_vol_bps = sig0 * amp_ratio;
-    let surcharge_bps = eq_vol_bps - sig0;
+    let surcharge_bps = sig0 * feedback_intensity;
 
     DuarteMortgageConvexityVolReport {
         refinancing_cusp_gamma_multiplier: cusp_mult,
@@ -725,8 +754,8 @@ pub fn evaluate_duarte_mortgage_convexity_hedging_volatility<S: Real>(
     }
 }
 
-/// Configuration for the Boudoukh, Whitelaw, Richardson & Stanton (1997, *Review of
-/// Financial Studies* 10(2), 405-446) multifactor interest-rate level & slope MBS pricing model.
+/// Level, slope and burnout illustration inspired by
+/// [Boudoukh, Richardson, Stanton & Whitelaw (1997)](https://pages.stern.nyu.edu/~rwhitela/papers/mbs.pdf).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoudoukhWhitelawRichardsonStantonMbsSpec<S> {
     /// Mortgage coupon minus 10Y benchmark rate refinancing incentive $c_{\text{WAC}} - y_{10,t}$ (e.g. 0.012).
@@ -748,33 +777,38 @@ pub struct BoudoukhWhitelawRichardsonStantonMbsReport<S> {
     pub multifactor_prepayment_cpr: S,
     /// Embedded homeowner prepayment option value (per 100 par).
     pub embedded_prepayment_option_value: S,
-    /// Equilibrium multifactor MBS pass-through price (per 100 par).
+    /// Option-free price less the estimated prepayment cost (per 100 par).
     pub equilibrium_mbs_passthrough_price: S,
-    /// Effective MBS negative convexity wrt parallel yield shifts.
+    /// Negative convexity indicator, zero where the price floor binds.
     pub effective_mbs_negative_convexity: S,
 }
 
-/// Evaluates the Boudoukh, Whitelaw, Richardson & Stanton (1997) multifactor MBS pricing model.
+/// Applies a fixed logistic response. The coefficients are illustrative
+/// and do not estimate the paper's empirical conditional distribution.
 #[inline]
 pub fn evaluate_boudoukh_whitelaw_richardson_stanton_mbs_pricing<S: Real>(
     cfg: &BoudoukhWhitelawRichardsonStantonMbsSpec<S>,
 ) -> BoudoukhWhitelawRichardsonStantonMbsReport<S> {
     let refi = cfg.coupon_minus_long_rate_spread;
     let slope = cfg.yield_curve_slope_factor;
-    let burn = cfg.historical_burnout_state.max_val(S::from_f64(0.01));
-    let sig_l = cfg.interest_rate_level_vol.max_val(S::from_f64(1e-4));
-    let pv_free = cfg.option_free_mortgage_pv.max_val(S::from_f64(70.0));
+    let burn = nonnegative_or(cfg.historical_burnout_state, 0.01);
+    let sig_l = nonnegative_or(cfg.interest_rate_level_vol, 1e-4);
+    let pv_free = nonnegative_or(cfg.option_free_mortgage_pv, 70.);
 
     // Smooth logistic refinancing S-curve attenuated by burnout and steep curve slope
     let z = S::from_f64(95.0) * refi - S::from_f64(25.0) * slope - S::from_f64(1.4) * burn;
-    let sig_z = S::one() / (S::one() + (-z).exp());
+    let sig_z = logistic_sigmoid(z);
     let cpr = S::from_f64(0.05) + S::from_f64(0.45) * sig_z / (S::one() + S::from_f64(0.8) * burn);
 
-    let opt_val = (S::from_f64(6.5) * cpr + S::from_f64(180.0) * sig_l)
+    let estimate = (S::from_f64(6.5) * cpr + S::from_f64(180.0) * sig_l)
         * (S::one() + S::from_f64(0.3) * slope.abs());
+    let opt_val = estimate.min_val(pv_free);
     let mbs_price = pv_free - opt_val;
-    let neg_conv =
-        -S::from_f64(45.0) * sig_z * (S::one() - sig_z) * (S::one() + S::from_f64(30.0) * sig_l);
+    let neg_conv = if estimate.val() > pv_free.val() {
+        S::zero()
+    } else {
+        -S::from_f64(45.0) * sig_z * logistic_sigmoid(-z) * (S::one() + S::from_f64(30.0) * sig_l)
+    };
 
     BoudoukhWhitelawRichardsonStantonMbsReport {
         multifactor_prepayment_cpr: cpr,
@@ -823,20 +857,14 @@ pub struct DunnSpattMortgageContractingMetrics<S> {
 pub fn evaluate_dunn_spatt_due_on_sale_prepayment_penalty<S: Real>(
     spec: &DunnSpattMortgageContractingSpec<S>,
 ) -> DunnSpattMortgageContractingMetrics<S> {
-    let c_par = spec.frictionless_par_coupon.max_val(S::from_f64(0.01));
-    let p_pen = spec
-        .prepayment_penalty_fraction
-        .max_val(S::from_f64(0.001))
-        .min_val(S::from_f64(0.10));
-    let mu_move = spec
-        .borrower_mobility_hazard
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.50));
+    let c_par = nonnegative_or(spec.frictionless_par_coupon, 0.01);
+    let p_pen = nonnegative_or(spec.prepayment_penalty_fraction, 0.001).min_val(S::from_f64(0.10));
+    let mu_move = nonnegative_or(spec.borrower_mobility_hazard, 0.01).min_val(S::from_f64(0.5));
     let theta_dos = spec
         .due_on_sale_strictness
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.99));
-    let sig_r = spec.rate_volatility.max_val(S::from_f64(0.002));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let sig_r = nonnegative_or(spec.rate_volatility, 0.002);
 
     let refi_thresh_bps = S::from_f64(10000.0)
         * (S::from_f64(0.85) * sig_r
@@ -899,21 +927,17 @@ pub struct FusterLoWillenMortgageSpreadMetrics<S> {
 pub fn evaluate_fuster_lo_willen_intermediary_mortgage_spread<S: Real>(
     spec: &FusterLoWillenMortgageSpreadSpec<S>,
 ) -> FusterLoWillenMortgageSpreadMetrics<S> {
-    let y_mbs = spec.secondary_mbs_yield_bps.max_val(S::from_f64(100.0));
-    let v_pipe = spec
-        .application_pipeline_utilization
-        .max_val(S::from_f64(0.20));
-    let s_serv = spec.contractual_servicing_fee_bps.max_val(S::from_f64(5.0));
-    let l_msr = spec.expected_msr_duration_years.max_val(S::from_f64(1.0));
-    let g_cap = spec
-        .originator_capacity_elasticity
-        .max_val(S::from_f64(0.05));
-
-    // Capitalized MSR multiple discounted by MBS yield and servicing regulatory capital drag
-    let y_dec = y_mbs / S::from_f64(10_000.0);
-    let capitalized_msr_multiple = (S::one() - (-(y_dec + S::from_f64(0.035)) * l_msr).exp())
-        / (y_dec + S::from_f64(0.035))
-        * (S::one() - S::from_f64(0.14) * g_cap);
+    let y_mbs = spec.secondary_mbs_yield_bps;
+    let v_pipe = nonnegative_or(spec.application_pipeline_utilization, 0.20);
+    let s_serv = nonnegative_or(spec.contractual_servicing_fee_bps, 5.);
+    let l_msr = if spec.expected_msr_duration_years.val() > 0. {
+        spec.expected_msr_duration_years
+    } else {
+        S::one()
+    };
+    let g_cap = nonnegative_or(spec.originator_capacity_elasticity, 0.05);
+    let capitalized_msr_multiple =
+        continuous_annuity((y_mbs + 350.) / 10_000., l_msr) * (S::one() - g_cap * 0.14);
 
     // Convex pipeline congestion rent + base origination/hedging cost - MSR value pass-through
     let base_origination_cost_bps =
@@ -975,30 +999,19 @@ pub struct BoudoukhRichardsonMbsDensityMetrics<S: Real> {
 pub fn evaluate_boudoukh_richardson_smith_whitelaw_mbs_convexity_density<S: Real>(
     spec: &BoudoukhRichardsonMbsDensitySpec<S>,
 ) -> BoudoukhRichardsonMbsDensityMetrics<S> {
-    let t = spec.effective_maturity_years.max_val(S::from_f64(0.5));
-    let y10 = spec.ten_year_yield_level.max_val(S::from_f64(1e-4));
-    let par = S::from_f64(100.0);
-
-    let disc = (-y10 * t).exp();
-    let annuity_factor = (S::one() - disc) / y10;
-    let straight_val = par * (spec.mortgage_coupon_rate * annuity_factor + disc);
-
-    // Refinancing incentive increases when y10 < mortgage_coupon_rate and when curve is steep (ARMs cheaper)
-    let refi_gap =
-        spec.mortgage_coupon_rate - y10 + spec.burnout_slope_sensitivity * spec.yield_curve_slope;
-    let comp_vol = (spec.level_volatility * spec.level_volatility
-        + spec.slope_volatility
-            * spec.slope_volatility
-            * spec.burnout_slope_sensitivity
-            * spec.burnout_slope_sensitivity)
-        .sqrt()
-        .max_val(S::from_f64(1e-4));
-    let sig_y = comp_vol * S::from_f64(0.5);
-    let z_refi = refi_gap / sig_y;
-    let cdf_z = z_refi.norm_cdf();
-
-    // Smooth expected prepayment option value via Gaussian integral E[max(refi_gap + Z, 0)]
-    let expected_refi = sig_y * (z_refi * cdf_z + z_refi.norm_pdf());
+    let t = nonnegative_or(spec.effective_maturity_years, 0.5);
+    let y10 = spec.ten_year_yield_level;
+    let par = S::from_f64(100.);
+    let annuity_factor = continuous_annuity(y10, t);
+    let gap = spec.mortgage_coupon_rate - y10;
+    let straight_val = par * (S::one() + gap * annuity_factor);
+    let refi_gap = gap + spec.burnout_slope_sensitivity * spec.yield_curve_slope;
+    let sig_y = hypot(
+        spec.level_volatility,
+        spec.slope_volatility * spec.burnout_slope_sensitivity,
+    ) * 0.5;
+    let cdf_z = normal_probability(refi_gap, sig_y);
+    let expected_refi = bachelier_price(refi_gap, S::zero(), sig_y, S::one(), S::one(), true);
     let prepay_cost = par * annuity_factor * expected_refi * S::from_f64(0.65);
 
     let mbs_price = straight_val - prepay_cost;
@@ -1054,23 +1067,18 @@ pub fn evaluate_stanton_rational_prepayment_heterogeneous_mbs<S: Real>(
 ) -> StantonRationalPrepaymentMbsMetrics<S> {
     let par = S::from_f64(100.0);
     let lam_turn = S::from_f64(0.06);
-    let cm = spec.mortgage_coupon_rate.max_val(S::from_f64(1e-4));
-    let r_refi = spec.current_refinancing_rate.max_val(S::from_f64(1e-4));
-    let x_bar = spec.mean_transaction_cost.max_val(S::from_f64(1e-4));
-    let sig_x = spec.transaction_cost_dispersion.max_val(S::from_f64(1e-4));
-    let rho_dec = spec.decision_attention_hazard.max_val(S::from_f64(1e-4));
-    let t = spec.remaining_maturity_years.max_val(S::from_f64(0.5));
-
-    let annuity = (S::one() - (-r_refi * t).exp()) / r_refi;
-    let g_refi = (cm - r_refi) * annuity;
-    let z = (g_refi - x_bar) / sig_x;
-    let p_opt = z.norm_cdf();
-
+    let cm = nonnegative_or(spec.mortgage_coupon_rate, 1e-4);
+    let r_refi = spec.current_refinancing_rate;
+    let x_bar = nonnegative_or(spec.mean_transaction_cost, 1e-4);
+    let sig_x = nonnegative_or(spec.transaction_cost_dispersion, 1e-4);
+    let rho_dec = nonnegative_or(spec.decision_attention_hazard, 1e-4);
+    let t = nonnegative_or(spec.remaining_maturity_years, 0.5);
+    let incentive = cm - r_refi;
+    let g_refi = incentive * continuous_annuity(r_refi, t);
+    let p_opt = normal_probability(g_refi - x_bar, sig_x);
     let h_prep = lam_turn + rho_dec * p_opt;
-    let cpr = S::one() - (-h_prep).exp();
-    let eff_disc = r_refi + h_prep;
-    let mbs_price =
-        par * (S::one() + ((cm - r_refi) / eff_disc) * (S::one() - (-eff_disc * t).exp()));
+    let cpr = -(-h_prep).exp_m1();
+    let mbs_price = par * (S::one() + incentive * continuous_annuity(r_refi + h_prep, t));
 
     StantonRationalPrepaymentMbsMetrics {
         refinancing_incentive_ratio: g_refi,
@@ -1122,20 +1130,20 @@ pub fn evaluate_archer_ling_mcgill_collateral_income_constrained_mbs<S: Real>(
     let inc = spec.refinancing_rate_incentive;
     let ltv = spec.current_ltv_ratio.max_val(S::from_f64(0.10));
     let pti = spec.payment_to_income_ratio.max_val(S::from_f64(0.05));
-    let h0 = spec.baseline_mobility_turnover.max_val(S::from_f64(0.01));
-    let t_rem = spec.remaining_maturity_years.max_val(S::from_f64(0.50));
+    let h0 = nonnegative_or(spec.baseline_mobility_turnover, 0.01);
+    let t_rem = nonnegative_or(spec.remaining_maturity_years, 0.50);
 
-    let inc_pos = S::from_f64(0.5) * (inc + (inc * inc + S::from_f64(1e-6)).sqrt());
+    let inc_pos = smooth_positive_part(inc, 0.001).0;
     let cpr_uncon = (h0 + S::from_f64(12.5) * inc_pos).min_val(S::from_f64(0.65));
 
-    let ltv_penalty = S::one() / (S::one() + (S::from_f64(8.0) * (ltv - S::from_f64(0.85))).exp());
-    let pti_penalty = S::one() / (S::one() + (S::from_f64(10.0) * (pti - S::from_f64(0.33))).exp());
+    let ltv_penalty = logistic_sigmoid((S::from_f64(0.85) - ltv) * 8.);
+    let pti_penalty = logistic_sigmoid((S::from_f64(0.33) - pti) * 10.);
     let p_qual = ltv_penalty * pti_penalty;
 
     let h0_floor = S::from_f64(0.35) * h0;
     let cpr_eff = h0_floor + p_qual * (cpr_uncon - h0_floor);
     let denom_dur = S::from_f64(0.12) * (S::one() + S::from_f64(2.0) * cpr_eff);
-    let eff_dur = (S::one() - (-denom_dur * t_rem).exp()) / denom_dur;
+    let eff_dur = continuous_annuity(denom_dur, t_rem);
     let pool_price = S::from_f64(100.0) * (S::one() + inc * eff_dur - S::from_f64(0.18) * cpr_eff);
 
     ArcherLingMcGillConstrainedMbsMetrics {
@@ -1187,21 +1195,20 @@ pub fn evaluate_mattey_wallace_housing_price_dispersion_mbs_burnout<S: Real>(
 ) -> MatteyWallaceHousingMbsMetrics<S> {
     let refi = spec.refinancing_coupon_spread;
     let h_grow = spec.cumulative_house_price_growth;
-    let sig_h = spec.regional_price_dispersion.max_val(S::from_f64(0.02));
+    let sig_h = nonnegative_or(spec.regional_price_dispersion, 0.02);
     let burn = spec
         .cumulative_pool_burnout
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.95));
-    let dur = spec.effective_duration_years.max_val(S::from_f64(0.50));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let dur = nonnegative_or(spec.effective_duration_years, 0.5);
 
-    let z_eq = (h_grow + S::from_f64(0.10)) / sig_h;
-    let elig_share = z_eq.norm_cdf();
-    let unconstrained_cpr = S::from_f64(0.06)
-        + S::from_f64(0.38)
-            / (S::one() + (-S::from_f64(140.0) * (refi - S::from_f64(0.006))).exp());
-    let burnout_mult = (-S::from_f64(0.85) * burn).exp();
-    let adj_cpr = unconstrained_cpr * elig_share * burnout_mult;
-    let atten = unconstrained_cpr - adj_cpr;
+    let gap = h_grow + 0.10;
+    let elig_share = normal_probability(gap, sig_h);
+    let unconstrained_cpr = logistic_sigmoid((refi - 0.006) * 140.) * 0.38 + 0.06;
+    let log_burn = -burn * 0.85;
+    let adj_cpr = unconstrained_cpr * elig_share * log_burn.exp();
+    let atten =
+        unconstrained_cpr * (normal_probability(-gap, sig_h) - elig_share * log_burn.exp_m1());
 
     let price = S::from_f64(100.0)
         + S::from_f64(100.0)
@@ -1255,27 +1262,28 @@ pub struct AmbroseButtimerMortgageOptionsMetrics<S: Real> {
 pub fn evaluate_ambrose_buttimer_embedded_mortgage_default_prepayment<S: Real>(
     spec: &AmbroseButtimerMortgageOptionsSpec<S>,
 ) -> AmbroseButtimerMortgageOptionsMetrics<S> {
-    let ltv = spec.current_loan_to_value.max_val(S::from_f64(0.20));
+    let ltv = nonnegative_or(spec.current_loan_to_value, 0.20);
     let inc = spec.refinancing_rate_incentive;
-    let sig_h = spec.house_price_volatility.max_val(S::from_f64(1e-3));
-    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(1e-4));
-    let dur = spec.remaining_duration_years.max_val(S::from_f64(0.50));
+    let sig_h = nonnegative_or(spec.house_price_volatility, 1e-3);
+    let sig_r = nonnegative_or(spec.interest_rate_volatility, 1e-4);
+    let dur = nonnegative_or(spec.remaining_duration_years, 0.5);
 
-    let sig_h_sqrt_dur = sig_h * dur.sqrt();
-    let d_def = (ltv - S::from_f64(1.05)) / (sig_h_sqrt_dur * S::from_f64(0.5));
-    let put_val = S::from_f64(100.0) * ltv * sig_h_sqrt_dur * S::from_f64(0.35) * d_def.norm_cdf();
-
-    let standalone_call = S::from_f64(100.0)
-        * dur
-        * (sig_r * S::from_f64(0.35)
-            + S::from_f64(0.40) * (inc + (inc * inc + sig_r * sig_r).sqrt()));
+    let house_width = sig_h * dur.sqrt();
+    let default_probability = normal_probability(ltv - 1.05, house_width * 0.5);
+    let put_val = ltv * house_width * default_probability * 35.;
+    let radius = hypot(inc, sig_r);
+    let call_gain = if inc.val() < 0. {
+        sig_r * (sig_r / (radius - inc))
+    } else {
+        inc + radius
+    };
+    let standalone_call = dur * 100. * (sig_r * 0.35 + call_gain * 0.40);
 
     let ltv_excess = ltv - S::from_f64(0.70);
-    let smooth_ltv_ex =
-        S::from_f64(0.5) * (ltv_excess + (ltv_excess * ltv_excess + S::from_f64(1e-4)).sqrt());
-    let lock_in = (-S::from_f64(1.8) * smooth_ltv_ex).exp();
-    let call_val = standalone_call * lock_in;
-    let inter_disc = standalone_call - call_val;
+    let smooth_ltv_ex = smooth_positive_part(ltv_excess, 0.01).0;
+    let log_lock = -smooth_ltv_ex * 1.8;
+    let call_val = standalone_call * log_lock.exp();
+    let inter_disc = standalone_call * (-log_lock.exp_m1());
     let straight_val = S::from_f64(100.0) * (S::one() + dur * inc);
     let contract_val = straight_val - call_val - S::from_f64(0.45) * put_val;
 
@@ -1287,11 +1295,8 @@ pub fn evaluate_ambrose_buttimer_embedded_mortgage_default_prepayment<S: Real>(
     }
 }
 
-/// Input specification for the LaCour-Little (2008) borrower credit migration and
-/// credit-cure mortgage prepayment model (`evaluate_lacour_little_borrower_credit_migration_prepayment`).
-///
-/// Reference: LaCour-Little, M. (2008), "Prepayment risk and the evolution of mortgage
-/// borrower credit," *Journal of Fixed Income* 18(2), 5–21.
+/// Borrower credit and rate incentives. For background on borrower
+/// characteristics see [LaCour-Little (1999)](https://doi.org/10.1080/10835547.1999.12091944).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LaCourLittleCreditMigrationMbsSpec<S: Real> {
     /// Positive borrower FICO / credit-score upgrade change $\Delta C_t$ normalized in z-units (e.g., `0.55`).
@@ -1300,7 +1305,7 @@ pub struct LaCourLittleCreditMigrationMbsSpec<S: Real> {
     pub rate_refinancing_incentive: S,
     /// Subprime / Alt-A initial credit spread premium Paid at origination $s_{\text{orig}} > 0$ (annualized decimal, e.g., `0.024`).
     pub origination_credit_spread_premium: S,
-    /// Cumulative home price appreciation since origination $HPA_t > 0$ (decimal, e.g., `0.14`).
+    /// Signed cumulative home price change since origination, in decimals.
     pub home_price_appreciation: S,
 }
 
@@ -1317,20 +1322,16 @@ pub struct LaCourLittleCreditMigrationMbsMetrics<S: Real> {
     pub credit_cure_prepayment_share: S,
 }
 
-/// Evaluates the LaCour-Little (2008) borrower credit evolution prepayment model, demonstrating
-/// that non-prime and near-prime borrowers who experience positive credit score migration ("credit cure")
-/// and home price appreciation prepay rapidly to refinance out of high-spread loans even when
-/// market benchmark rates have not fallen.
+/// Two illustrative normal scores drive refinancing through the rate and
+/// credit channels. Both are reduced proportionally above 85% total CPR.
 #[inline]
 pub fn evaluate_lacour_little_borrower_credit_migration_prepayment<S: Real>(
     spec: &LaCourLittleCreditMigrationMbsSpec<S>,
 ) -> LaCourLittleCreditMigrationMbsMetrics<S> {
     let dz_cr = spec.credit_score_upgrade_z;
     let inc_r = spec.rate_refinancing_incentive;
-    let s_orig = spec
-        .origination_credit_spread_premium
-        .max_val(S::from_f64(1e-4));
-    let hpa = spec.home_price_appreciation.max_val(S::from_f64(0.01));
+    let s_orig = spec.origination_credit_spread_premium.max_val(S::zero());
+    let hpa = spec.home_price_appreciation;
 
     let z_rate = S::from_f64(45.0) * inc_r - S::from_f64(0.35);
     let cpr_rate = S::from_f64(0.06) + S::from_f64(0.28) * z_rate.norm_cdf();
@@ -1339,12 +1340,18 @@ pub fn evaluate_lacour_little_borrower_credit_migration_prepayment<S: Real>(
         - S::from_f64(0.8);
     let cpr_cure = S::from_f64(0.32) * z_cure.norm_cdf() * (S::one() + S::from_f64(8.0) * s_orig);
 
-    let cpr_tot = (cpr_rate + cpr_cure).min_val(S::from_f64(0.85));
-    let cure_share = cpr_cure / cpr_tot;
+    let raw = cpr_rate + cpr_cure;
+    let cure_share = cpr_cure / raw;
+    let cpr_tot = raw.min_val(S::from_f64(0.85));
+    let allocation = if raw.val() > 0.85 {
+        cpr_tot / raw
+    } else {
+        S::one()
+    };
 
     LaCourLittleCreditMigrationMbsMetrics {
-        rate_driven_refinancing_cpr: cpr_rate,
-        credit_cure_prepayment_cpr: cpr_cure,
+        rate_driven_refinancing_cpr: cpr_rate * allocation,
+        credit_cure_prepayment_cpr: cpr_cure * allocation,
         total_credit_migration_cpr: cpr_tot,
         credit_cure_prepayment_share: cure_share,
     }
@@ -1383,25 +1390,24 @@ pub struct GreenShovenMortgageLockInMetrics<S> {
 /// Evaluates the Green & Shoven (1986) due-on-sale interest-rate lock-in model, showing that when
 /// market mortgage rates $r_{\text{mkt}}$ rise above seasoned contract coupons $c_{\text{orig}}$,
 /// borrowers face an implicit capital loss upon moving and sharply curtail housing turnover,
-/// extending effective MBS duration.
+/// extending effective MBS duration. The duration proxy adds annual CPR
+/// (capped at one) directly to the effective discount rate.
 #[inline]
 pub fn evaluate_green_shoven_interest_rate_lock_in_mortgage_duration<S: Real>(
     spec: &GreenShovenMortgageLockInSpec<S>,
 ) -> GreenShovenMortgageLockInMetrics<S> {
-    let c0 = spec.contract_coupon_rate.max_val(S::from_f64(0.005));
-    let r_m = spec
-        .current_market_mortgage_rate
-        .max_val(S::from_f64(0.005));
-    let cpr0 = spec.baseline_mobility_cpr.max_val(S::from_f64(0.005));
-    let beta = spec.lock_in_sensitivity_beta.max_val(S::from_f64(0.5));
-    let t_rem = spec.remaining_amortization_years.max_val(S::from_f64(1.0));
-
+    let c0 = nonnegative_or(spec.contract_coupon_rate, 0.005);
+    let r_m = spec.current_market_mortgage_rate;
+    let cpr0 = spec
+        .baseline_mobility_cpr
+        .max_val(S::zero())
+        .min_val(S::one());
+    let beta = nonnegative_or(spec.lock_in_sensitivity_beta, 0.5);
+    let t_rem = nonnegative_or(spec.remaining_amortization_years, 1.);
     let rate_gap = r_m - c0;
-    let smooth_lock_gap =
-        S::from_f64(0.5) * (rate_gap + (rate_gap * rate_gap + S::from_f64(1e-6)).sqrt());
-    let cpr_lock = cpr0 * (-beta * rate_gap).exp();
-    let eff_hazard = r_m + cpr_lock + S::one() / t_rem;
-    let eff_dur = (S::one() - (-eff_hazard * t_rem).exp()) / eff_hazard;
+    let smooth_lock_gap = smooth_positive_part(rate_gap, 0.001).0;
+    let (cpr_lock, _) = tilted_cpr(cpr0, -beta * rate_gap);
+    let eff_dur = t_rem * decay_ratio(S::one() + (r_m + cpr_lock) * t_rem);
 
     let cap_gain_pct = S::from_f64(100.0) * smooth_lock_gap * eff_dur;
     let pool_val_pct = S::from_f64(100.0) * (S::one() - rate_gap * eff_dur);
@@ -1444,33 +1450,39 @@ pub struct TitmanTorousCommercialMortgageMetrics<S> {
     pub total_commercial_mortgage_spread_bps: S,
 }
 
-/// Evaluates the Titman & Torous (1989) two-factor contingent-claims valuation of commercial
-/// mortgages, pricing the borrower's ruthless default option Driven by property value volatility
-/// $\sigma_V$ and NOI cash-flow drain $\delta_{\text{NOI}}$ alongside interest-rate volatility $\sigma_r$.
+/// Commercial default proxy inspired by Titman & Torous (1989). Their sample
+/// was nonprepayable. The additional spread here depends only on rate volatility
+/// and survival. When both volatilities vanish, the distance calculation keeps
+/// the legacy 10 bp property and 1 bp rate scales.
 #[inline]
 pub fn evaluate_titman_torous_commercial_mortgage_contingent_claims<S: Real>(
     spec: &TitmanTorousCommercialMortgageSpec<S>,
 ) -> TitmanTorousCommercialMortgageMetrics<S> {
-    let ltv = spec.commercial_property_ltv.max_val(S::from_f64(0.20));
-    let sig_v = spec.property_asset_volatility.max_val(S::from_f64(1e-3));
-    let noi = spec.net_operating_income_yield.max_val(S::from_f64(0.01));
-    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(1e-4));
-    let t_mat = spec
-        .remaining_balloon_maturity_years
-        .max_val(S::from_f64(0.5));
-
-    let r_f = S::from_f64(0.045);
-    let tot_var_rate = sig_v * sig_v + sig_r * sig_r;
-    let tot_var = tot_var_rate * t_mat;
-    let tot_vol = tot_var.sqrt();
-
-    let d_def =
-        ((S::one() / ltv).ln() + (r_f - noi - S::from_f64(0.5) * tot_var_rate) * t_mat) / tot_vol;
+    let ltv = if spec.commercial_property_ltv.val() > 0. {
+        spec.commercial_property_ltv
+    } else {
+        S::from_f64(0.20)
+    };
+    let sig_v = nonnegative_or(spec.property_asset_volatility, 1e-3);
+    let noi = nonnegative_or(spec.net_operating_income_yield, 0.01);
+    let sig_r = nonnegative_or(spec.interest_rate_volatility, 1e-4);
+    let t_mat = if spec.remaining_balloon_maturity_years.val() > 0. {
+        spec.remaining_balloon_maturity_years
+    } else {
+        S::from_f64(0.5)
+    };
+    let vol = if sig_v.val() == 0. && sig_r.val() == 0. {
+        S::from_f64(1e-3_f64.hypot(1e-4))
+    } else {
+        hypot(sig_v, sig_r)
+    };
+    let tot_vol = vol * t_mat.sqrt();
+    let d_def = ((S::from_f64(0.045) - noi) * t_mat - ltv.ln()) / tot_vol - tot_vol * 0.5;
     let pd = (-d_def).norm_cdf();
     let lgd = S::from_f64(0.35) + S::from_f64(0.25) * ltv;
 
     let def_spread_bps = S::from_f64(10_000.0) * (lgd * pd) / t_mat;
-    let prep_spread_bps = S::from_f64(10_000.0) * S::from_f64(0.18) * sig_r * (S::one() - pd);
+    let prep_spread_bps = S::from_f64(10_000.0) * S::from_f64(0.18) * sig_r * d_def.norm_cdf();
     let total_spread_bps = def_spread_bps + prep_spread_bps;
 
     TitmanTorousCommercialMortgageMetrics {
@@ -1505,6 +1517,7 @@ pub struct CaplinFreemanTracyCollateralMbsMetrics<S> {
     pub mark_to_market_regional_ltv: S,
     /// Probability that a borrower meets the collateral underwriting cap $\Phi((LTV_{\max} - LTV_t)/\sigma_H)$.
     pub collateral_qualification_probability: S,
+    /// Background turnover is the smaller of 4% and unconstrained CPR.
     /// Collateral-constrained realized pool prepayment speed $CPR_{\text{realized}}$.
     pub collateral_constrained_cpr: S,
     /// Collateral-damage MBS premium extension surcharge (% of par).
@@ -1521,18 +1534,23 @@ pub fn evaluate_caplin_freeman_tracy_collateral_damage_regional_mbs_refinancing<
 ) -> CaplinFreemanTracyCollateralMbsMetrics<S> {
     let cpr_u = spec
         .unconstrained_refinancing_cpr
-        .max_val(S::from_f64(0.01));
-    let dh = spec.regional_house_price_change.max_val(S::from_f64(-0.50));
-    let ltv0 = spec.initial_pool_ltv.max_val(S::from_f64(0.20));
-    let sig_h = spec.regional_equity_dispersion.max_val(S::from_f64(0.02));
-    let ltv_cap = spec.underwriting_ltv_cap.max_val(S::from_f64(0.50));
-
+        .max_val(S::zero())
+        .min_val(S::one());
+    let dh = if spec.regional_house_price_change.val() > -1. {
+        spec.regional_house_price_change
+    } else {
+        S::from_f64(-0.5)
+    };
+    let ltv0 = nonnegative_or(spec.initial_pool_ltv, 0.2);
+    let sig_h = nonnegative_or(spec.regional_equity_dispersion, 0.02);
+    let ltv_cap = nonnegative_or(spec.underwriting_ltv_cap, 0.5);
     let mtm_ltv = ltv0 / (S::one() + dh);
-    let z_qual = (ltv_cap - mtm_ltv) / sig_h;
-    let p_qual = z_qual.norm_cdf();
-
-    let cpr_real = S::from_f64(0.04) + (cpr_u - S::from_f64(0.04)) * p_qual;
-    let cpr_drop = cpr_u - cpr_real;
+    let gap = ltv_cap - mtm_ltv;
+    let p_qual = normal_probability(gap, sig_h);
+    let background = cpr_u.min_val(S::from_f64(0.04));
+    let refi = cpr_u - background;
+    let cpr_real = background + refi * p_qual;
+    let cpr_drop = refi * normal_probability(-gap, sig_h);
     let surcharge_pct = S::from_f64(14.5) * cpr_drop;
 
     CaplinFreemanTracyCollateralMbsMetrics {
@@ -1567,45 +1585,49 @@ pub struct HendershottVanOrderMortgageSpec<S: Real> {
 pub struct HendershottVanOrderMortgageMetrics<S: Real> {
     /// Non-callable straight amortizing mortgage value (% of par).
     pub straight_noncallable_value_pct: S,
-    /// Embedded American prepayment call option value (% of par).
+    /// Normal approximation to the embedded prepayment call (% of par).
     pub embedded_prepayment_call_value_pct: S,
     /// Contingent-claims callable mortgage price (% of par).
     pub callable_mortgage_price_pct: S,
-    /// Option-adjusted effective mortgage duration (years, can turn negative in low-rate regimes).
+    /// Exercise-weighted duration proxy in years. It can turn negative near the refinancing boundary.
     pub effective_option_adjusted_duration: S,
 }
 
 /// Evaluates the Hendershott–Van Order (1987) contingent-claims mortgage valuation model
-/// with refinancing transaction costs and negative convexity near the exercise boundary.
+/// using a Gaussian incentive and exercise-weighted duration proxy. The
+/// duration ratio uses 20 bp for a nonpositive transaction-cost denominator.
 #[inline]
 pub fn evaluate_hendershott_van_order_contingent_claims_mortgage_refinancing<S: Real>(
     spec: &HendershottVanOrderMortgageSpec<S>,
 ) -> HendershottVanOrderMortgageMetrics<S> {
-    let c = spec.contract_coupon_rate.max_val(S::from_f64(0.01));
-    let r = spec
-        .current_market_mortgage_rate
-        .max_val(S::from_f64(0.005));
-    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(0.002));
-    let k_cost = spec
-        .refinancing_transaction_cost_pct
-        .max_val(S::from_f64(0.002))
-        .min_val(S::from_f64(0.10));
-    let turn = spec.exogenous_turnover_hazard.max_val(S::from_f64(0.01));
-
-    let eff_maturity = S::from_f64(8.5) / (S::one() + S::from_f64(3.5) * turn);
-    let r_p_turn = r + turn;
-    let annuity = (S::one() - (-r_p_turn * eff_maturity).exp()) / r_p_turn;
+    let c = nonnegative_or(spec.contract_coupon_rate, 0.01);
+    let r = spec.current_market_mortgage_rate;
+    let sig_r = nonnegative_or(spec.interest_rate_volatility, 0.002);
+    let cost = spec.refinancing_transaction_cost_pct;
+    let k_cost = if cost.val() > 0. {
+        cost.min_val(S::from_f64(0.10))
+    } else {
+        S::from_f64(0.002)
+    };
+    let turn = nonnegative_or(spec.exogenous_turnover_hazard, 0.01);
+    let eff_maturity = S::from_f64(8.5) / (S::one() + turn * 3.5);
+    let annuity = continuous_annuity(r + turn, eff_maturity);
     let c_m_r_ann = (c - r) * annuity;
     let straight_pct = S::from_f64(100.0) * (S::one() + c_m_r_ann);
 
     // Refinancing incentive net of annualized transaction cost
     let net_incentive = c_m_r_ann - k_cost;
     let vol_scale = sig_r * eff_maturity.sqrt() * annuity;
-    let d_refi = net_incentive / vol_scale.max_val(S::from_f64(1e-4));
-    let call_prob = d_refi.norm_cdf();
-    let call_val_pct = S::from_f64(100.0)
-        * (net_incentive * call_prob + vol_scale * d_refi.norm_pdf())
-        * (S::one() - S::from_f64(0.25) * turn);
+    let call_prob = normal_probability(net_incentive, vol_scale);
+    let call_val_pct = bachelier_price(
+        net_incentive,
+        S::zero(),
+        vol_scale,
+        S::one(),
+        S::one(),
+        true,
+    ) * 100.
+        * (S::one() - turn * 0.25).max_val(S::zero());
 
     let callable_pct = straight_pct - call_val_pct;
     let eff_dur =
@@ -1619,18 +1641,17 @@ pub fn evaluate_hendershott_van_order_contingent_claims_mortgage_refinancing<S: 
     }
 }
 
-/// Input specification for the McConnell & Singh (1994) rational prepayment and Collateralized
-/// Mortgage Obligation (`CMO`) PAC vs companion tranche valuation model
-/// (`evaluate_mcconnell_singh_rational_prepayment_cmo_tranche_valuation`).
+/// PAC and companion spread illustration inspired by
+/// [McConnell & Singh (1994)](https://business.purdue.edu/faculty/mcconnell/publications/Rational-Prepayments-and-the-Valuation-of-Collateralized-Mortgage-Obligations.pdf).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct McConnellSinghRationalCmoSpec<S: Real> {
-    /// Underlying mortgage pool WAC coupon rate ($c_{\text{WAC}} > 0$).
+    /// Nonnegative pool coupon rate in decimals.
     pub mortgage_pool_coupon_rate: S,
-    /// Current prevailing refinancing mortgage rate ($r_{\text{mtg}} > 0$).
+    /// Current refinancing rate in decimals.
     pub prevailing_mortgage_rate: S,
-    /// Interest-rate volatility ($\sigma_r > 0$).
+    /// Nonnegative interest rate volatility in decimals.
     pub interest_rate_volatility: S,
-    /// Suboptimal background turnover/relocation prepayment rate ($\lambda_{\text{turn}} > 0$).
+    /// Background turnover CPR in [0, 1].
     pub background_turnover_cpr: S,
     /// Companion support tranche subordination share ($s_{\text{comp}} \in (0.05, 0.6)$).
     pub companion_support_share: S,
@@ -1641,32 +1662,42 @@ pub struct McConnellSinghRationalCmoSpec<S: Real> {
 pub struct McConnellSinghRationalCmoMetrics<S: Real> {
     /// Endogenous rational pool conditional prepayment rate (`CPR`).
     pub rational_pool_cpr: S,
-    /// Option-adjusted spread (`OAS`) required on the PAC tranche in bps.
+    /// Illustrative PAC spread in bps.
     pub pac_tranche_oas_bps: S,
-    /// Option-adjusted spread (`OAS`) required on the companion support tranche in bps.
+    /// Illustrative companion spread in bps.
     pub companion_tranche_oas_bps: S,
-    /// Companion-minus-PAC convexity risk premium spread in bps ($> 0$).
+    /// Companion-minus-PAC convexity premium in bps.
     pub companion_convexity_surcharge_bps: S,
 }
 
-/// Evaluates the McConnell & Singh (1994) rational mortgage prepayment and CMO PAC/companion
-/// tranche valuation model (*Journal of Finance* 49(3), 891-921).
+/// A Gaussian refinancing response adds to background CPR up to 45%.
+/// The spread diagnostics allocate a fixed convexity cost. These inputs
+/// omit the borrower cost distribution, tranche schedules and market marks
+/// needed for optimal exercise or calibrated option-adjusted spreads.
 #[inline]
 pub fn evaluate_mcconnell_singh_rational_prepayment_cmo_tranche_valuation<S: Real>(
     spec: &McConnellSinghRationalCmoSpec<S>,
 ) -> McConnellSinghRationalCmoMetrics<S> {
-    let wac = spec.mortgage_pool_coupon_rate.max_val(S::from_f64(0.01));
-    let r_m = spec.prevailing_mortgage_rate.max_val(S::from_f64(0.01));
-    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(0.002));
-    let turn = spec.background_turnover_cpr.max_val(S::from_f64(0.01));
+    let wac = spec.mortgage_pool_coupon_rate.max_val(S::zero());
+    let r_m = spec.prevailing_mortgage_rate;
+    let sig_r = spec.interest_rate_volatility.max_val(S::zero());
+    let turn = spec
+        .background_turnover_cpr
+        .max_val(S::zero())
+        .min_val(S::one());
     let s_comp = spec
         .companion_support_share
         .max_val(S::from_f64(0.05))
         .min_val(S::from_f64(0.60));
 
-    let refi_incentive = (wac - r_m - S::from_f64(0.5) * sig_r) / sig_r;
-    let refi_prob = refi_incentive.norm_cdf();
-    let rational_pool_cpr = turn + (S::from_f64(0.45) - turn) * refi_prob;
+    let gap = wac - r_m;
+    let refi_prob = if sig_r.val() == 0. && gap.val() == 0. {
+        // The shifted normal score stays at -1/2 as volatility tends to zero.
+        S::from_f64(-0.5).norm_cdf()
+    } else {
+        normal_probability(gap - sig_r * 0.5, sig_r)
+    };
+    let rational_pool_cpr = turn + (S::from_f64(0.45) - turn).max_val(S::zero()) * refi_prob;
     // PAC collar absorbs prepayment variability up to companion exhaustion:
     let collar_protection = s_comp / (S::from_f64(0.15) + s_comp);
     let pool_convexity_cost_bps =

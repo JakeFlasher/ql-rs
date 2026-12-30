@@ -1737,3 +1737,98 @@ fn vol_of_vol_gaussian_limit_seasoned_120_fixings_absorbing_atom_and_gt2_rejecti
         ));
     }
 }
+
+#[test]
+fn ctmc_local_gradients_distinguish_equal_values_from_shared_state() {
+    fn price<T: Real>(x: [T; 3], mode: usize, vol: bool) -> (T, usize) {
+        let c = T::from_f64;
+        let dc = DayCounter::Act365Fixed;
+        let zero = flat_curve(c(0.));
+        let theta = match mode {
+            0 => x[1],
+            1 => x[0],
+            2 => x[0] + x[1] * 1e-4,
+            _ => x[1] + 1e-6,
+        };
+        let model = ptd_heston(x[0], c(1.5), theta, c(0.45), c(-0.65));
+        let market = VarianceSwapMarket {
+            spot: Some(c(100.)),
+            history: VarianceHistory::None,
+            todays_close: VarianceTodayClose::SpotIfUnpublished,
+            dynamics: Some(VarianceDynamics::Heston {
+                model: &model,
+                origin: origin(),
+                clock: &dc,
+                observed_variance: Some(x[0]),
+            }),
+            financing: Some(&zero),
+            dividend_yield: None,
+        };
+        let trade = DatedVarianceSwap::new(
+            index(),
+            VarianceObservations::Sampled([0, 120, 240, 360].map(d).to_vec()),
+            d(360),
+            VarianceAnnualization::ReturnsPerYear(3.),
+            c(0.04),
+            c(1.),
+        )
+        .unwrap();
+        let claim = if vol {
+            VolatilitySwap {
+                strike_vol: c(0.),
+                signed_notional_per_decimal_vol: c(1.),
+            }
+        } else {
+            Cap {
+                level: if mode == 2 { x[0] } else { x[2] },
+            }
+        };
+        let report = trade
+            .price_nonlinear_ctmc(
+                origin(),
+                SwapValuationDates::at(origin()),
+                &zero,
+                &market,
+                claim,
+                Default::default(),
+                CtmcSampledHestonConfig {
+                    grid_states: 12,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        (report.npv, report.evaluations)
+    }
+
+    let x = [0.04, 0.04, 0.045];
+    let dual = core::array::from_fn(|i| Dual::<3>::variable(x[i], i));
+    for mode in 0..4 {
+        for vol in [false, true] {
+            let (expected, count) = price(dual, mode, vol);
+            let guard = TapeScope::guard();
+            let [a, b, k, outside] =
+                TapeScope::with_active(|t| [x[0], x[1], x[2], 3.].map(|v| t.input(v)));
+            let unrelated = outside * outside;
+            TapeScope::set_mark();
+            let before = TapeScope::with_active(|t| t.mark());
+            let (actual, used) = price([a, b, k], mode, vol);
+            assert_eq!(count, used);
+            assert_eq!(before, TapeScope::with_active(|t| t.mark()));
+            close(actual.val(), expected.val, 1e-12, "first-order price");
+            let gradient = TapeScope::gradient_from(actual + unrelated);
+            assert_eq!(gradient.get(outside.idx as usize), 6.);
+            for (p, want) in [a, b, k].into_iter().zip(expected.d) {
+                close(
+                    gradient.get(p.idx as usize),
+                    want,
+                    2e-10 * (1. + want.abs()),
+                    "local derivative",
+                );
+            }
+            if mode == 1 {
+                assert_eq!(gradient.get(b.idx as usize), 0.);
+            }
+            drop(guard);
+        }
+    }
+}

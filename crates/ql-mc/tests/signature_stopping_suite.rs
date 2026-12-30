@@ -471,6 +471,48 @@ fn black_scholes_bermudan_put_brackets_crr_reference() {
 }
 
 #[test]
+fn rough_bergomi_reproduces_the_two_date_volterra_covariance() {
+    // At H = 0.1, the covariance between times 1/2 and 1 is
+    // 0.2 * (1/2)^0.2 * integral_0^1 (x (1 + x))^(-0.4) dx.
+    let covariance = 0.258_801_519_398_313_86;
+    let (h, dt, rho) = (0.1_f64, 0.5_f64, -0.7);
+    let paths = simulate_rough_bergomi(100., 0.04, 1., rho, h, 0.03, 2, 1., 4, true, 42).unwrap();
+    let g0 = rho * (2. * h).sqrt() * dt.powf(h) / (h + 0.5);
+    let g1 = g0 * (2_f64.powf(h + 0.5) - 1.);
+    let l11 = (dt.powf(2. * h) - g0 * g0).sqrt();
+    let l21 = (covariance - g0 * g1) / l11;
+    let l22 = (1. - g0 * g0 - g1 * g1 - l21 * l21).sqrt();
+    for (dw, states) in paths.brownian_increments.iter().zip(&paths.states) {
+        let expected =
+            (g1 * dw[0][0] + l21 * dw[0][1] + g0 * dw[1][0] + l22 * dw[1][1]) / dt.sqrt();
+        let actual = (states[2][1] / 0.04).ln() + 0.5;
+        assert!((actual - expected).abs() < 5e-14, "{actual} vs {expected}");
+    }
+}
+
+#[test]
+fn rough_bergomi_dense_grids_preserve_singular_drivers_and_philox_pairs() {
+    let (n, seed) = (252, 42);
+    let rng = PhiloxRng::new(seed);
+    for (h, rho) in [(0.49, -1.), (0.95, -0.7), (0.5, 1.), (0.5, -1.)] {
+        let batch =
+            simulate_rough_bergomi(100., 0.04, 1., rho, h, 0.03, n, 1., 2, true, seed).unwrap();
+        let mut w = 0.;
+        for i in 0..n {
+            let z = rng.normal4(0, i as u32);
+            let dw = [z[0], z[1]].map(|x| (1. / n as f64).sqrt() * x);
+            assert_eq!(batch.brownian_increments[0][i], dw);
+            assert_eq!(batch.brownian_increments[1][i], dw.map(|x| -x));
+            w += dw[0];
+            if h == 0.5 {
+                let expected = 0.04 * (rho * w - 0.5 * batch.times[i + 1]).exp();
+                assert!((batch.states[0][i + 1][1] / expected - 1.).abs() < 5e-14);
+            }
+        }
+    }
+}
+
+#[test]
 fn rough_bergomi_bermudan_put_primal_dual_and_log_signature_compression() {
     let s0 = 100.0;
     let strike = 100.0;
@@ -748,6 +790,31 @@ fn envelope_ad_dual_dual2_and_arena_tape_greeks_match_crn_fd() {
     );
     let dual_env = dual2_res.dual_smooth_value.unwrap();
     assert!(dual_env.all_lanes_finite() && dual_env.d2[0][0] > 0.0);
+    // At a two-date tie the smooth maximum has curvature 1/(4 tau)
+    // in the payoff difference. Only the contracted curvature fits f64.
+    let sharp = SignatureBermudanSpec {
+        spot: Dual2::from_f64(1e-150),
+        strike: Dual2::zero(),
+        rate: Dual2::zero(),
+        dividend: Dual2::zero(),
+        vol: Dual2::variable(0., 1),
+        is_call: true,
+        n_steps: 1,
+        n_train_paths: 4,
+        n_eval_paths: 2,
+        seed: 0,
+        dual_smooth_tau: 1e-310,
+        payoff_smoothing_width: 0.,
+        ..dual2_spec.clone()
+    };
+    let value = price_signature_bermudan_option(&sharp)
+        .unwrap()
+        .dual_smooth_value
+        .unwrap();
+    let z = PhiloxRng::new(1_000_000).normal4(0, 0)[0];
+    let s = sharp.spot.val;
+    let expected = 0.5 * s * (z * z - 1.) + 0.25 * s * s * z * z / sharp.dual_smooth_tau;
+    assert!((value.d2[1][1] / expected - 1.).abs() < 1e-14);
     for width in [1e-170, 1e160, 1e308] {
         let flat = SignatureBermudanSpec {
             rate: Dual2::zero(),
@@ -813,6 +880,45 @@ fn terminal_batch(payoffs: &[f64]) -> NonMarkovianPathBatch {
 }
 
 #[test]
+fn signature_bounds_share_path_cashflows_even_with_different_bases() {
+    let train = simulate_gbm_batch(100., 0.2, 0.02, 0., 4, 20., 16, true, 1).unwrap();
+    let eval = simulate_gbm_batch(100., 0.2, 0.02, 0., 4, 20., 10, true, 2).unwrap();
+    let payoff = |_: usize, _: f64, x: &[f64]| (100. - x[0]).max(0.);
+    let primal = SignaturePrimalConfig {
+        discount_rate: 0.02,
+        ..Default::default()
+    };
+    for kind in [
+        SignatureBasisKind::TruncatedSignature,
+        SignatureBasisKind::TruncatedLogSignature,
+    ] {
+        let dual = SignatureDualConfig {
+            basis_kind: kind,
+            discount_rate: primal.discount_rate,
+            truncation_level: primal.truncation_level,
+            augmentation: primal.augmentation,
+            max_iters_per_stage: 5,
+            ..Default::default()
+        };
+        let calls = std::cell::Cell::new(0);
+        let both = solve_signature_primal_dual_bounds(&train, &eval, &primal, &dual, |j, t, x| {
+            calls.set(calls.get() + 1);
+            payoff(j, t, x)
+        })
+        .unwrap();
+        assert_eq!(calls.get(), (16 + 10) * 5);
+        assert_eq!(
+            both.primal,
+            solve_signature_primal_stopping(&train, &eval, &primal, payoff).unwrap()
+        );
+        assert_eq!(
+            both.dual,
+            solve_signature_dual_stopping(&train, &eval, &dual, payoff).unwrap()
+        );
+    }
+}
+
+#[test]
 fn signature_stopping_weights_every_evaluation_path_once() {
     let train = terminal_batch(&[0.0, 1.0, 2.0, 3.0]);
     let primal = SignaturePrimalConfig {
@@ -827,6 +933,9 @@ fn signature_stopping_weights_every_evaluation_path_once() {
         (&[1.0, 3.0, 8.0][..], 4.0, (88.5_f64 / 9.0).sqrt()),
         (&[1.0, 3.0, 5.0, 7.0, 9.0], 5.0, (73.0_f64 / 25.0).sqrt()),
         (&[1e308, 1e308], 1e308, 0.0),
+        // Pair means 10^16 and 10^16 + 1 have standard error 1/2.
+        (&[1e16, 1e16, 1e16, 1e16 + 2.], 1e16, 0.5),
+        (&[1e20, 1., -1e20, 0.], 0.25, 5e19),
     ] {
         let report = solve_signature_primal_dual_bounds(
             &train,
@@ -870,6 +979,31 @@ fn one_in_the_money_path_fits_a_constant_instead_of_skipping_exercise() {
 }
 
 #[test]
+fn signature_dual_honors_the_temperature_schedule_and_iteration_cap() {
+    let mut paths = terminal_batch(&[1., 3., 1., 3.]);
+    for (p, noise) in paths.brownian_increments.iter_mut().enumerate() {
+        noise[0][0] = if p % 2 == 0 { -1. } else { 1. };
+    }
+    let config = SignatureDualConfig {
+        max_iters_per_stage: 0,
+        ..Default::default()
+    };
+    let frozen = solve_signature_dual_stopping(&paths, &paths, &config, |_, _, x| x[0]).unwrap();
+    assert!(frozen.weights.iter().all(|&x| x == 0.));
+    for tau in [1e-10, f64::from_bits(1), 1e308] {
+        let config = SignatureDualConfig {
+            lse_temperatures: vec![0.1, tau],
+            ..Default::default()
+        };
+        let tied = solve_signature_dual_stopping(&paths, &paths, &config, |_, _, _| 1.).unwrap();
+        assert_eq!(
+            tied.train_smooth_objective,
+            1. + tau * std::f64::consts::LN_2
+        );
+    }
+}
+
+#[test]
 fn signature_reports_preserve_units_and_reject_incompatible_bounds() {
     let mut paths = terminal_batch(&[1.0, 3.0, 1.0, 3.0]);
     let mut primal = SignaturePrimalConfig::default();
@@ -886,6 +1020,19 @@ fn signature_reports_preserve_units_and_reject_incompatible_bounds() {
         solve_signature_primal_dual_bounds(&paths, &paths, p, d, |_, _, x| x[0] * scale)
     };
     let unit = solve(&primal, &dual, 1.0).unwrap();
+    let mut tiny_noise = paths.clone();
+    for noise in &mut tiny_noise.brownian_increments {
+        noise[0][0] *= 1e-14;
+    }
+    let rescaled =
+        solve_signature_dual_stopping(&tiny_noise, &tiny_noise, &dual, |_, _, x| x[0]).unwrap();
+    assert!((rescaled.weights[0] * 1e-14 - unit.dual.weights[0]).abs() < 1e-12);
+    assert_eq!(
+        rescaled.train_smooth_objective,
+        unit.dual.train_smooth_objective
+    );
+    let tiny = solve(&primal, &dual, 1e-310).unwrap();
+    assert!((tiny.dual.weights[0] / 1e-310 - unit.dual.weights[0]).abs() < 1e-11);
     let scale = 1e160;
     let large = solve(&primal, &dual, scale).unwrap();
     assert_eq!(large.lower_bound / scale, unit.lower_bound);
@@ -1054,6 +1201,233 @@ fn signature_stopping_input_validation_guards() {
 }
 
 #[test]
+fn gbm_path_preserves_finite_spot_when_growth_exceeds_binary64_range() {
+    for (spot, dividend) in [(1e-300, -720.0_f64), (1e300, 750.0)] {
+        let paths = simulate_gbm_batch(spot, 0.0, 0.0, dividend, 1, 1.0, 1, false, 42).unwrap();
+        let half = (-0.5 * dividend).exp();
+        let expected = spot * half * half;
+        assert!((paths.states[0][1][0] / expected - 1.0).abs() < 1e-15);
+    }
+}
+
+#[test]
+fn signature_bermudan_averages_primal_and_smooth_dual_tangents() {
+    let d = Dual::<1>::from_value;
+    let spec = SignatureBermudanSpec {
+        spot: Dual {
+            val: 100.,
+            d: [1e308],
+        },
+        strike: d(1.),
+        rate: d(0.),
+        dividend: d(0.),
+        vol: d(0.),
+        maturity: d(1.),
+        is_call: true,
+        n_steps: 1,
+        n_train_paths: 4,
+        n_eval_paths: 4,
+        antithetic: true,
+        seed: 0,
+        basis_kind: SignatureBasisKind::TruncatedSignature,
+        truncation_level: 1,
+        augmentation: StateAugmentationMode::TimeState,
+        ridge_lambda: 1e-8,
+        compute_dual: true,
+        dual_lambda: 1e-4,
+        dual_smooth_tau: 1e-8,
+        payoff_smoothing_width: 0.,
+    };
+    let result = price_signature_bermudan_option(&spec).unwrap();
+    assert_eq!(result.primal_value.d[0], 1e308);
+    assert_eq!(result.dual_smooth_value.unwrap().d[0], 1e308);
+    assert_eq!(
+        result.dual_smooth_value.unwrap().val,
+        99. + spec.dual_smooth_tau * std::f64::consts::LN_2
+    );
+    let mut sharp = SignatureBermudanSpec {
+        vol: d(0.2),
+        spot: Dual {
+            val: 100.,
+            d: [1e5],
+        },
+        ..spec
+    };
+    let reference = price_signature_bermudan_option(&sharp).unwrap();
+    sharp.dual_smooth_tau = 1e-310;
+    let narrow = price_signature_bermudan_option(&sharp).unwrap();
+    assert_eq!(
+        narrow.dual_smooth_value.map(Dual::into_parts),
+        reference.dual_smooth_value.map(Dual::into_parts)
+    );
+}
+
+#[test]
+fn signature_gbm_rescales_drift_before_squaring_extreme_volatility() {
+    let normal = simulate_gbm_batch(100., 2.5, 0., 0., 2, 1., 4, true, 7).unwrap();
+    let short = simulate_gbm_batch(100., 2.5e154, 0., 0., 2, 1e-308, 4, true, 7).unwrap();
+    for (a, b) in normal
+        .states
+        .iter()
+        .flatten()
+        .zip(short.states.iter().flatten())
+    {
+        assert!((b[0] / a[0] - 1.).abs() < 1e-13);
+    }
+}
+
+fn one_step_signature_call<T: Real>(dividend: T) -> SignatureBermudanSpec<T> {
+    let c = T::from_f64;
+    SignatureBermudanSpec {
+        spot: c(110.),
+        strike: c(100.),
+        rate: c(0.),
+        dividend,
+        vol: c(0.),
+        maturity: c(1.),
+        is_call: true,
+        n_steps: 1,
+        n_train_paths: 32,
+        n_eval_paths: 12,
+        antithetic: true,
+        seed: 7,
+        basis_kind: SignatureBasisKind::TruncatedSignature,
+        truncation_level: 1,
+        augmentation: StateAugmentationMode::TimeState,
+        ridge_lambda: 1e-4,
+        compute_dual: true,
+        dual_lambda: 1e-4,
+        dual_smooth_tau: 1e-2,
+        payoff_smoothing_width: 0.,
+    }
+}
+
+#[test]
+fn signature_stopping_keeps_third_order_carry_in_both_estimates() {
+    let q = ql_ad::Jet1::<Dual2<1>>::variable(Dual2::variable(-0.1, 0));
+    let m = price_signature_bermudan_option(&one_step_signature_call(q)).unwrap();
+    // Zero volatility and negative dividend yield make continuation certain.
+    // The soft maximum differs by less than exp(-1000).
+    for pv in [m.primal_value, m.dual_smooth_value.unwrap()] {
+        assert!((pv.dv.d2[0][0] + 110. * 0.1_f64.exp()).abs() < 2e-12);
+    }
+}
+
+#[test]
+fn sub_ulp_atm_movements_select_the_correct_signature_payoff() {
+    let c = Dual::<1>::from_value;
+    let vol = 1e-20;
+    let m = price_signature_bermudan_option(&SignatureBermudanSpec {
+        spot: Dual::variable(1., 0),
+        strike: c(1.),
+        vol: c(vol),
+        n_eval_paths: 256,
+        ..one_step_signature_call(c(0.))
+    })
+    .unwrap();
+    let rng = PhiloxRng::new(7 + 1_000_000);
+    let expected = (0..128).map(|p| rng.normal4(p, 0)[0].abs()).sum::<f64>() / 256.;
+    assert!((m.primal_value.val / vol - expected).abs() < 1e-14);
+    assert_eq!(m.primal_value.d[0], 0.5);
+}
+
+#[test]
+fn nested_signature_risk_keeps_the_scalar_dual_value() {
+    fn envelope<T: Real>(dividend: T) -> f64 {
+        let c = T::from_f64;
+        price_signature_bermudan_option(&SignatureBermudanSpec {
+            spot: c(113.),
+            rate: c(0.05_f64.next_down()),
+            vol: c(0.205_f64.next_up()),
+            n_steps: 3,
+            n_train_paths: 8,
+            n_eval_paths: 4,
+            seed: 14,
+            dual_smooth_tau: 16.384,
+            ..one_step_signature_call(dividend)
+        })
+        .unwrap()
+        .dual_smooth_value
+        .unwrap()
+        .val()
+    }
+    let dividend = ql_ad::Jet1::<Dual2<1>>::variable(Dual2::variable(0.095, 0));
+    assert_eq!(envelope(dividend), envelope(0.095));
+}
+
+#[test]
+fn signature_smoothing_retains_curvature_inside_the_money() {
+    let c = Dual2::<1>::from_value;
+    let m = price_signature_bermudan_option(&SignatureBermudanSpec {
+        spot: Dual2::variable(2., 0),
+        strike: c(1.),
+        payoff_smoothing_width: 1e-8,
+        ..one_step_signature_call(c(0.))
+    })
+    .unwrap();
+    for pv in [m.primal_value, m.dual_smooth_value.unwrap()] {
+        assert!((pv.d2[0][0] / 5e-17 - 1.).abs() < 1e-13, "{pv:?}");
+    }
+}
+
+#[test]
+fn signature_envelope_preserves_large_and_small_cash_derivatives_at_a_tie() {
+    use ql_ad::Jet1;
+    type J = Jet1<Jet1<Dual2<1>>>;
+    let q = J::variable(Jet1::variable(Dual2::variable(0., 0)));
+    for unit in [1., 1e160, 1e-160] {
+        let m = price_signature_bermudan_option(&SignatureBermudanSpec {
+            spot: J::from_f64(2. * unit),
+            strike: J::from_f64(unit),
+            dual_smooth_tau: unit,
+            ..one_step_signature_call(q)
+        })
+        .unwrap();
+        // Per unit the dual is 1 + ln(1 + exp(2(exp(−q) − 1))).
+        let v = m.dual_smooth_value.unwrap();
+        assert!(
+            (v.dv.dv.d2[0][0] / unit - 6.).abs() < 1e-12,
+            "{unit:e} {v:?}"
+        );
+    }
+}
+
+#[test]
+fn signature_bermudan_replays_the_held_out_terminal_contact() {
+    // At the higher terminal point the exact call payoff keeps its left operand
+    // on equality. A second GBM simulation can move this contact by one ulp.
+    let paths = simulate_gbm_batch(100.0, 0.2, 0.05, 0.01, 1, 1.0, 2, true, 1_000_004).unwrap();
+    let strike = paths.states[0][1][0].max(paths.states[1][1][0]);
+    for compute_dual in [false, true] {
+        let result = price_signature_bermudan_option(&SignatureBermudanSpec {
+            spot: Dual::<1>::from_f64(100.0),
+            strike: Dual::variable(strike, 0),
+            rate: Dual::from_f64(0.05),
+            dividend: Dual::from_f64(0.01),
+            vol: Dual::from_f64(0.2),
+            maturity: Dual::one(),
+            is_call: true,
+            n_steps: 1,
+            n_train_paths: 32,
+            n_eval_paths: 2,
+            antithetic: true,
+            seed: 4,
+            basis_kind: SignatureBasisKind::TruncatedSignature,
+            truncation_level: 1,
+            augmentation: StateAugmentationMode::TimeState,
+            ridge_lambda: 1e-3,
+            compute_dual,
+            dual_lambda: 1e-4,
+            dual_smooth_tau: 0.25,
+            payoff_smoothing_width: 0.0,
+        })
+        .unwrap();
+        assert_eq!(result.primal_value.val, 0.0);
+        assert_eq!(result.primal_value.d[0], -0.5 * (-0.05_f64).exp());
+    }
+}
+
+#[test]
 fn signature_bermudan_weak_duality_scale_invariance_and_dual_ad() {
     // 1. OTM put with smooth_w = 2.0 must satisfy weak duality (primal <= dual_exact_upper_bound).
     let otm_spec = SignatureBermudanSpec {
@@ -1089,7 +1463,7 @@ fn signature_bermudan_weak_duality_scale_invariance_and_dual_ad() {
         otm_se
     );
 
-    // 2. Scale invariance when scaling (S, K, smooth_w, dual_smooth_tau) by 1e-6.
+    // 2. Scaling spot and all cash-valued inputs preserves the exercise policy and bounds.
     let unit_spec = SignatureBermudanSpec {
         spot: 100.0_f64,
         strike: 100.0,
@@ -1112,36 +1486,38 @@ fn signature_bermudan_weak_duality_scale_invariance_and_dual_ad() {
         dual_smooth_tau: 0.25,
         payoff_smoothing_width: 0.5,
     };
-    let scale = 1e-6;
-    let scaled_spec = SignatureBermudanSpec {
-        spot: unit_spec.spot * scale,
-        strike: unit_spec.strike * scale,
-        dual_smooth_tau: unit_spec.dual_smooth_tau * scale,
-        payoff_smoothing_width: unit_spec.payoff_smoothing_width * scale,
-        ..unit_spec.clone()
-    };
     let u_res = price_signature_bermudan_option(&unit_spec).unwrap();
-    let s_res = price_signature_bermudan_option(&scaled_spec).unwrap();
-    assert!(
-        (s_res.primal_value / scale - u_res.primal_value).abs() < 1e-6,
-        "primal scale drift: {} vs {}",
-        s_res.primal_value / scale,
-        u_res.primal_value
-    );
-    assert!(
-        (s_res.dual_smooth_value.unwrap() / scale - u_res.dual_smooth_value.unwrap()).abs() < 1e-5,
-        "dual_smooth scale drift: {} vs {}",
-        s_res.dual_smooth_value.unwrap() / scale,
-        u_res.dual_smooth_value.unwrap()
-    );
-    assert!(
-        (s_res.dual_exact_upper_bound.unwrap() / scale - u_res.dual_exact_upper_bound.unwrap())
-            .abs()
-            < 1e-5,
-        "dual_exact scale drift: {} vs {}",
-        s_res.dual_exact_upper_bound.unwrap() / scale,
-        u_res.dual_exact_upper_bound.unwrap()
-    );
+    for scale in [1e-6, 1e-14, 1e-170] {
+        let scaled_spec = SignatureBermudanSpec {
+            spot: unit_spec.spot * scale,
+            strike: unit_spec.strike * scale,
+            dual_smooth_tau: unit_spec.dual_smooth_tau * scale,
+            payoff_smoothing_width: unit_spec.payoff_smoothing_width * scale,
+            ..unit_spec.clone()
+        };
+        let s_res = price_signature_bermudan_option(&scaled_spec).unwrap();
+        assert!(
+            (s_res.primal_value / scale - u_res.primal_value).abs() < 1e-6,
+            "primal scale drift: {} vs {}",
+            s_res.primal_value / scale,
+            u_res.primal_value
+        );
+        assert!(
+            (s_res.dual_smooth_value.unwrap() / scale - u_res.dual_smooth_value.unwrap()).abs()
+                < 1e-5,
+            "dual_smooth scale drift: {} vs {}",
+            s_res.dual_smooth_value.unwrap() / scale,
+            u_res.dual_smooth_value.unwrap()
+        );
+        assert!(
+            (s_res.dual_exact_upper_bound.unwrap() / scale - u_res.dual_exact_upper_bound.unwrap())
+                .abs()
+                < 1e-5,
+            "dual_exact scale drift: {} vs {}",
+            s_res.dual_exact_upper_bound.unwrap() / scale,
+            u_res.dual_exact_upper_bound.unwrap()
+        );
+    }
 
     // 3. ATM put dual_smooth_value AD vs CRN FD & TapeVar parity (both TruncatedSignature and TruncatedLogSignature).
     let (s0, k0, r0, q0, v0, t0) = (100.0, 100.0, 0.05, 0.0, 0.25, 1.0);

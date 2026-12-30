@@ -9,7 +9,7 @@
 //! constant $O(N_{\mathrm{prefix}} + N_{\mathrm{chunk}})$ peak tape memory across arbitrary
 //! `n_paths` (including non-multiples of 8).
 
-use super::calibration::split_quote_pullback;
+use super::calibration::pullback_lambda;
 use super::{
     JACOBI_CLAMP_MAX, JACOBI_SMOOTH_START, LSC_SIMD_LANES, LscAutocallStyle, LscCalibratedModel,
     LscDispersionMetric, LscExoticError, LscExoticPayoff, LscMarketGreeks, LscMcConfig,
@@ -27,7 +27,7 @@ use ql_ad::{
 };
 use ql_instruments::OptionType;
 use ql_math::PhiloxRng;
-use ql_math::sample_moments::AntitheticStats;
+use ql_math::sample_moments::{AntitheticMean, AntitheticStats};
 use std::simd::StdFloat;
 
 // =============================================================================
@@ -52,7 +52,9 @@ pub(crate) trait LscAdNum:
     fn one() -> Self;
     fn from_f64(v: f64) -> Self;
     fn exp(self) -> Self;
+    fn exp_m1(self) -> Self;
     fn ln(self) -> Self;
+    fn ln_1p(self) -> Self;
     fn sqrt(self) -> Self;
     fn tanh(self) -> Self;
     fn abs(self) -> Self;
@@ -66,13 +68,62 @@ pub(crate) trait LscAdNum:
     fn select_ge_zero(self, pos: Self, neg: Self) -> Self;
     fn smooth_heaviside_c2(self, threshold: Self, half_width: f64) -> Self;
     fn val_lanes(self) -> [f64; LSC_SIMD_LANES];
+    fn finite(self) -> bool {
+        self.val_lanes()[..Self::LANES]
+            .iter()
+            .all(|v| v.is_finite())
+    }
     fn shock_from_lanes(lanes: [f64; LSC_SIMD_LANES]) -> Self::Shock;
+
+    #[inline]
+    fn step_pair(self, barrier: Self, width: f64) -> (Self, Self) {
+        let p = self.smooth_heaviside_c2(barrier, width);
+        if width <= 0. {
+            return (p, Self::one() - p);
+        }
+        if Self::LANES == 1 {
+            let distance = self.val_lanes()[0] - barrier.val_lanes()[0];
+            if distance <= 0. || distance >= width {
+                return (p, Self::one() - p);
+            }
+        }
+        (p, barrier.smooth_heaviside_c2(self, width))
+    }
+
+    // SIMD reverse mode needs only the normalized weights. Keep the
+    // reciprocal temperature out of the tape on extreme scales.
+    fn extreme_min(xs: &[Self], temp: f64) -> Self {
+        let constant = |v| Self::one().mul_shock(Self::shock_from_lanes(v));
+        let mut weights = vec![[0.; LSC_SIMD_LANES]; xs.len()];
+        let mut levels = vec![0.; xs.len()];
+        let mut values = [0.; LSC_SIMD_LANES];
+        for (lane, value) in values.iter_mut().enumerate().take(Self::LANES) {
+            for (v, x) in levels.iter_mut().zip(xs) {
+                *v = x.val_lanes()[lane];
+            }
+            *value = ql_ad::smooth_min_slice(&levels, temp);
+            let m = levels.iter().copied().fold(f64::INFINITY, f64::min);
+            let mut sum = 0.;
+            for (w, &v) in weights.iter_mut().zip(&levels) {
+                w[lane] = ((m - v) / temp).exp();
+                sum += w[lane];
+            }
+            for w in &mut weights {
+                w[lane] /= sum;
+            }
+        }
+        let mut result = constant(values);
+        for (&x, w) in xs.iter().zip(weights) {
+            result += (x - constant(x.val_lanes())).mul_shock(Self::shock_from_lanes(w));
+        }
+        result
+    }
 
     #[inline(always)]
     fn safe_sqrt_nonneg(self) -> Self {
-        let cond = self.sub_f64(1e-30);
-        let safe_arg = cond.select_ge_zero(self, Self::one());
-        cond.select_ge_zero(safe_arg.sqrt(), Self::zero())
+        let nonpositive = -self;
+        let safe_arg = nonpositive.select_ge_zero(Self::one(), self);
+        nonpositive.select_ge_zero(Self::zero(), safe_arg.sqrt())
     }
 }
 
@@ -123,8 +174,16 @@ impl<T: Real> LscAdNum for RealAd<T> {
         Self(T::from_f64(v))
     }
     #[inline(always)]
+    fn exp_m1(self) -> Self {
+        Self(self.0.exp_m1())
+    }
+    #[inline(always)]
     fn exp(self) -> Self {
         Self(self.0.exp())
+    }
+    #[inline(always)]
+    fn ln_1p(self) -> Self {
+        Self(self.0.ln_1p())
     }
     #[inline(always)]
     fn ln(self) -> Self {
@@ -178,7 +237,14 @@ impl<T: Real> LscAdNum for RealAd<T> {
     fn smooth_heaviside_c2(self, threshold: Self, half_width: f64) -> Self {
         Self(self.0.smooth_heaviside_c2(threshold.0, half_width))
     }
+    fn extreme_min(xs: &[Self], temp: f64) -> Self {
+        let levels: Vec<_> = xs.iter().map(|x| x.0).collect();
+        Self(ql_ad::smooth_min_slice(&levels, temp))
+    }
     #[inline(always)]
+    fn finite(self) -> bool {
+        self.0.all_lanes_finite()
+    }
     fn val_lanes(self) -> [f64; LSC_SIMD_LANES] {
         let mut arr = [0.0; LSC_SIMD_LANES];
         arr[0] = self.0.val();
@@ -206,8 +272,16 @@ impl LscAdNum for F64x8 {
         F64x8::splat(v)
     }
     #[inline(always)]
+    fn exp_m1(self) -> Self {
+        TapeVar8::from_simd(self).exp_m1().val()
+    }
+    #[inline(always)]
     fn exp(self) -> Self {
         <F64x8 as SimdReal>::exp(self)
+    }
+    #[inline(always)]
+    fn ln_1p(self) -> Self {
+        TapeVar8::from_simd(self).ln_1p().val()
     }
     #[inline(always)]
     fn ln(self) -> Self {
@@ -259,21 +333,24 @@ impl LscAdNum for F64x8 {
     }
     #[inline(always)]
     fn smooth_heaviside_c2(self, threshold: Self, half_width: f64) -> Self {
-        let diff = self - threshold;
-        let zero = F64x8::splat(0.0);
-        let one = F64x8::splat(1.0);
-        if half_width <= 0.0 {
-            return diff.simd_ge(zero).select(one, zero);
-        }
-        let u = diff / F64x8::splat(half_width);
-        let le_m1 = u.simd_le(F64x8::splat(-1.0));
-        let ge_p1 = u.simd_ge(one);
-        let ub = (!(le_m1 | ge_p1)).select(u, zero);
-        let u2 = ub * ub;
-        let poly = F64x8::splat(0.5)
-            + ub * (F64x8::splat(15.0 / 16.0)
-                + u2 * (F64x8::splat(-5.0 / 8.0) + u2 * F64x8::splat(3.0 / 16.0)));
-        le_m1.select(zero, ge_p1.select(one, poly))
+        TapeVar8::from_simd(self)
+            .smooth_heaviside_c2(TapeVar8::from_simd(threshold), half_width)
+            .val()
+    }
+    #[inline]
+    fn step_pair(self, barrier: Self, width: f64) -> (Self, Self) {
+        let d = self - barrier;
+        let upper = d.simd_ge(Self::zero());
+        let tail = if width > 0. {
+            (-SimdFloat::abs(d)).smooth_heaviside_c2(Self::zero(), width)
+        } else {
+            Self::zero()
+        };
+        let complement = Self::one() - tail;
+        (
+            upper.select(complement, tail),
+            upper.select(tail, complement),
+        )
     }
     #[inline(always)]
     fn val_lanes(self) -> [f64; LSC_SIMD_LANES] {
@@ -301,8 +378,16 @@ impl LscAdNum for TapeVar8 {
         TapeVar8::from_f64(v)
     }
     #[inline(always)]
+    fn exp_m1(self) -> Self {
+        TapeVar8::exp_m1(self)
+    }
+    #[inline(always)]
     fn exp(self) -> Self {
         TapeVar8::exp(self)
+    }
+    #[inline(always)]
+    fn ln_1p(self) -> Self {
+        TapeVar8::ln_1p(self)
     }
     #[inline(always)]
     fn ln(self) -> Self {
@@ -376,15 +461,25 @@ fn smooth_min_ad<V: LscAdNum>(xs: &[V], temp: f64) -> V {
     for &x in &xs[1..] {
         m = m.min_val(x);
     }
-    if temp <= 1e-12 || xs.len() == 1 {
+    if temp <= 0. || xs.len() == 1 {
         return m;
+    }
+    if !(f64::MIN_POSITIVE.sqrt()..=f64::MAX.sqrt()).contains(&temp) {
+        return V::extreme_min(xs, temp);
     }
     let inv_tau = 1.0 / temp;
     let mut sum = V::zero();
+    let inv_n = 1. / xs.len() as f64;
+    if temp > 1. {
+        for &x in xs {
+            sum += (m - x).mul_f64(inv_tau).exp_m1();
+        }
+        return m - sum.mul_f64(inv_n).ln_1p().mul_f64(temp);
+    }
     for &x in xs {
         sum += (m - x).mul_f64(inv_tau).exp();
     }
-    m - sum.mul_f64(1.0 / xs.len() as f64).ln().mul_f64(temp)
+    m - sum.mul_f64(inv_n).ln().mul_f64(temp)
 }
 
 #[inline]
@@ -523,7 +618,7 @@ enum AdSmileSurface<V: LscAdNum> {
 }
 
 impl<V: LscAdNum> AdSmileSurface<V> {
-    fn from_quotes(template: &LscSmileSurface<f64>, quotes: &[V]) -> Self {
+    fn from_quotes<T: Real>(template: &LscSmileSurface<T>, quotes: &[V]) -> Self {
         match template {
             LscSmileSurface::Flat(_) => Self::Flat(quotes[0]),
             LscSmileSurface::ParametricSmile { .. } => Self::ParametricSmile {
@@ -583,73 +678,98 @@ impl<V: LscAdNum> AdSmileSurface<V> {
                 var_slices,
             } => {
                 let y = (spot / fwd).ln();
-                if t <= expiries[0] {
-                    let inv_t0 = 1.0 / expiries[0];
-                    let (w0, w0_y, w0_yy) = var_slices[0].eval_jet(y);
-                    let v0 = w0
-                        .mul_f64(inv_t0)
-                        .max_val(V::from_f64(MIN_VOL_FLOOR * MIN_VOL_FLOOR));
-                    let v0_y = w0_y.mul_f64(inv_t0);
-                    let v0_yy = w0_yy.mul_f64(inv_t0);
-                    let one_m = V::one() - (y * v0_y) / v0.mul_f64(2.0);
-                    let v0_y2 = v0_y * v0_y;
-                    let g = one_m * one_m
-                        + (v0_yy.mul_f64(0.5) - v0_y2 / v0.mul_f64(4.0)).mul_f64(t)
-                        - v0_y2.mul_f64(0.0625 * t * t);
-                    return (v0 / g.max_val(V::from_f64(MIN_DUPIRE_DENOM)))
-                        .sqrt()
-                        .max_val(V::from_f64(MIN_VOL_FLOOR))
-                        .min_val(V::from_f64(MAX_VOL_CAP));
+                if t < expiries[0] {
+                    return first_slice_dupire(t, y, expiries[0], var_slices[0].eval_jet(y));
                 }
-                let m_len = expiries.len();
-                let (w, w_t, w_y, w_yy) = if m_len == 1 || t >= expiries[m_len - 1] {
-                    let t_last = expiries[m_len - 1];
-                    let (wl, wly, wlyy) = var_slices[m_len - 1].eval_jet(y);
-                    let sc = t / t_last;
-                    (
-                        wl.mul_f64(sc),
-                        wl.mul_f64(1.0 / t_last),
-                        wly.mul_f64(sc),
-                        wlyy.mul_f64(sc),
-                    )
-                } else {
-                    let idx = expiries.partition_point(|&tk| tk <= t).saturating_sub(1);
-                    let (t0, t1) = (expiries[idx], expiries[idx + 1]);
-                    let dt = t1 - t0;
-                    let a = (t - t0) / dt;
-                    let (w0, w0y, w0yy) = var_slices[idx].eval_jet(y);
-                    let (w1, w1y, w1yy) = var_slices[idx + 1].eval_jet(y);
-                    (
-                        w0.mul_f64(1.0 - a) + w1.mul_f64(a),
-                        (w1 - w0).mul_f64(1.0 / dt),
-                        w0y.mul_f64(1.0 - a) + w1y.mul_f64(a),
-                        w0yy.mul_f64(1.0 - a) + w1yy.mul_f64(a),
-                    )
-                };
-                let w_safe = w.max_val(V::from_f64(1e-12));
-                let term1 = V::one() - (y * w_y) / w_safe.mul_f64(2.0);
-                let g = term1 * term1
-                    - (w_y * w_y) * (V::from_f64(0.25) / w_safe + V::from_f64(0.0625))
-                    + w_yy.mul_f64(0.5);
-                let num = w_t.max_val(V::from_f64(MIN_VOL_FLOOR * MIN_VOL_FLOOR));
-                (num / g.max_val(V::from_f64(MIN_DUPIRE_DENOM)))
-                    .sqrt()
-                    .max_val(V::from_f64(MIN_VOL_FLOOR))
-                    .min_val(V::from_f64(MAX_VOL_CAP))
+                let jet = quoted_variance_jet(
+                    expiries,
+                    t,
+                    |i| Ok::<_, std::convert::Infallible>(var_slices[i].eval_jet(y)),
+                    |v, dt| v.mul_f64(1.0 / dt),
+                );
+                let Ok((w, wt, wy, wyy)) = jet;
+                dupire_vol(
+                    wt.max_val(V::from_f64(MIN_VOL_FLOOR * MIN_VOL_FLOOR)),
+                    gatheral_denom(y, w, wy, wyy),
+                )
             }
         }
     }
 }
 
+// A simulation step starting at a knot uses the variance slope to its right.
+// Point evaluations divide by dt directly. The path kernels reuse 1/dt.
+pub(super) fn quoted_variance_jet<V: LscAdNum, E>(
+    expiries: &[f64],
+    t: f64,
+    slice: impl Fn(usize) -> Result<(V, V, V), E>,
+    slope: impl Fn(V, f64) -> V,
+) -> Result<(V, V, V, V), E> {
+    let i = expiries.partition_point(|&tk| tk <= t).saturating_sub(1);
+    let t0 = expiries[i];
+    let (w0, w0y, w0yy) = slice(i)?;
+    if t < t0 || i + 1 == expiries.len() {
+        let scale = t / t0;
+        return Ok((
+            w0.mul_f64(scale),
+            slope(w0, t0),
+            w0y.mul_f64(scale),
+            w0yy.mul_f64(scale),
+        ));
+    }
+    let dt = expiries[i + 1] - t0;
+    let a = (t - t0) / dt;
+    let (w1, w1y, w1yy) = slice(i + 1)?;
+    let interpolate = |l: V, r: V| l.mul_f64(1. - a) + r.mul_f64(a);
+    Ok((
+        interpolate(w0, w1),
+        slope(w1 - w0, dt),
+        interpolate(w0y, w1y),
+        interpolate(w0yy, w1yy),
+    ))
+}
+
 #[inline]
-fn dupire_from_sigma_jet<V: LscAdNum>(t: f64, y: V, sig: V, sig_y: V, sig_yy: V) -> V {
-    let one_m = V::one() - y * sig_y / sig;
-    let s_sy = sig * sig_y;
-    let g = one_m * one_m + (sig * sig_yy).mul_f64(t) - (s_sy * s_sy).mul_f64(0.25 * t * t);
-    ((sig * sig) / g.max_val(V::from_f64(MIN_DUPIRE_DENOM)))
+pub(super) fn gatheral_denom<V: LscAdNum>(y: V, w: V, wy: V, wyy: V) -> V {
+    let term1 = V::one() - (y * wy) / w.mul_f64(2.);
+    term1 * term1 - (wy * wy) * (V::from_f64(0.25) / w + V::from_f64(0.0625)) + wyy.mul_f64(0.5)
+}
+
+#[inline]
+pub(super) fn dupire_vol<V: LscAdNum>(numerator: V, g: V) -> V {
+    (numerator / g.max_val(V::from_f64(MIN_DUPIRE_DENOM)))
         .sqrt()
         .max_val(V::from_f64(MIN_VOL_FLOOR))
         .min_val(V::from_f64(MAX_VOL_CAP))
+}
+
+// Cancel t analytically for w(t,y) = t v(y), including t=0.
+#[inline]
+pub(super) fn first_slice_dupire<V: LscAdNum>(
+    t: f64,
+    y: V,
+    expiry: f64,
+    (w, wy, wyy): (V, V, V),
+) -> V {
+    let inv_t = 1.0 / expiry;
+    let v = w
+        .mul_f64(inv_t)
+        .max_val(V::from_f64(MIN_VOL_FLOOR * MIN_VOL_FLOOR));
+    let vy = wy.mul_f64(inv_t);
+    let vyy = wyy.mul_f64(inv_t);
+    let one_m = V::one() - (y * vy) / v.mul_f64(2.0);
+    let vy2 = vy * vy;
+    let g = one_m * one_m + (vyy.mul_f64(0.5) - vy2 / v.mul_f64(4.0)).mul_f64(t)
+        - vy2.mul_f64(0.0625 * t * t);
+    dupire_vol(v, g)
+}
+
+#[inline]
+pub(super) fn dupire_from_sigma_jet<V: LscAdNum>(t: f64, y: V, sig: V, sig_y: V, sig_yy: V) -> V {
+    let one_m = V::one() - y * sig_y / sig;
+    let s_sy = sig * sig_y;
+    let g = one_m * one_m + (sig * sig_yy).mul_f64(t) - (s_sy * s_sy).mul_f64(0.25 * t * t);
+    dupire_vol(sig * sig, g)
 }
 
 // =============================================================================
@@ -661,7 +781,48 @@ struct SimSchedule {
     dts: Vec<f64>,
     sqrt_dts: Vec<f64>,
     obs_idx: Vec<Option<usize>>,
+    keep_moves: Vec<bool>,
+    corr_scale: f64,
     obs_times: Vec<f64>,
+    correlation_weights: Vec<f64>,
+    pair_weight_sum: f64,
+}
+
+// These weights are fixed across all paths. Preserve the ordinary reduction,
+// using the largest pair as unit when products would overflow or underflow.
+fn correlation_weights(weights: &[f64], convention: LscRealizedCorrConvention) -> (Vec<f64>, f64) {
+    let (mut largest, mut second) = (0.0_f64, 0.0_f64);
+    for &w in weights {
+        second = second.max(largest.min(w));
+        largest = largest.max(w);
+    }
+    if convention == LscRealizedCorrConvention::IndexVarianceProxy {
+        let sum: f64 = weights.iter().sum();
+        let normalized = if sum.is_finite() {
+            weights.iter().map(|w| w / sum).collect()
+        } else {
+            let scaled_sum: f64 = weights.iter().map(|w| w / largest).sum();
+            weights.iter().map(|w| (w / largest) / scaled_sum).collect()
+        };
+        return (normalized, 0.);
+    }
+    let count = weights.len() * (weights.len() - 1) / 2;
+    let largest_pair = largest * second;
+    let rescale = !largest_pair.is_normal() || largest_pair > f64::MAX / (count as f64 + 1.);
+    let mut pairs = Vec::with_capacity(count);
+    let mut sum = 0.;
+    for (i, &wi) in weights.iter().enumerate() {
+        for &wj in &weights[..i] {
+            let weight = if rescale {
+                (wi.max(wj) / largest) * (wi.min(wj) / second)
+            } else {
+                wi * wj
+            };
+            pairs.push(weight);
+            sum += weight;
+        }
+    }
+    (pairs, sum)
 }
 
 fn validate_and_build_schedule(
@@ -876,7 +1037,7 @@ fn validate_and_build_schedule(
             }
             if let Some(ts) = &s.simulation_times {
                 check_times(ts, "basket European simulation_times")?;
-                if (*ts.last().unwrap() - s.maturity).abs() > 1e-10 {
+                if (*ts.last().unwrap() - s.maturity).abs() > 1e-10 * s.maturity.min(1.) {
                     return Err(LscExoticError::InvalidInput(
                         "basket European simulation_times must end at maturity".into(),
                     ));
@@ -903,28 +1064,63 @@ fn validate_and_build_schedule(
     let mut dts = Vec::with_capacity(total_steps);
     let mut sqrt_dts = Vec::with_capacity(total_steps);
     let mut obs_idx = Vec::with_capacity(total_steps);
+    let mut keep_moves = Vec::with_capacity(total_steps);
+    // Tiny Euler increments can disappear when rounded into absolute marks.
+    // Preserve the usual price ratios on longer observation intervals.
+    let short = |t| t <= f64::EPSILON.sqrt();
+    let maturity = *obs_times.last().unwrap();
+    let corr_scale = if matches!(payoff, LscExoticPayoff::RealizedCorrelation(_)) && short(maturity)
+    {
+        1. / maturity.sqrt()
+    } else {
+        1.
+    };
     times.push(0.0);
     let mut prev = 0.0;
     for (k, &tk) in obs_times.iter().enumerate() {
+        let keep = match payoff {
+            LscExoticPayoff::Dispersion(_) | LscExoticPayoff::RealizedCorrelation(_) => {
+                short(tk - prev)
+            }
+            LscExoticPayoff::BasketEuropean(_) => short(maturity),
+            _ => false,
+        };
         let dt_sub = (tk - prev) / sub as f64;
         let sqrt_dt_sub = dt_sub.sqrt();
         for s in 0..sub {
-            times.push(if s + 1 == sub {
+            let t = if s + 1 == sub {
                 tk
             } else {
                 prev + dt_sub * (s + 1) as f64
-            });
+            };
+            if !(1. / dt_sub).is_finite() || t <= *times.last().unwrap() {
+                return Err(LscExoticError::Numerical(
+                    "unrepresentable LSC simulation substep".into(),
+                ));
+            }
+            times.push(t);
+            keep_moves.push(keep);
             dts.push(dt_sub);
             sqrt_dts.push(sqrt_dt_sub);
             obs_idx.push((s + 1 == sub).then_some(k));
         }
         prev = tk;
     }
+    let (correlation_weights, pair_weight_sum) = match payoff {
+        LscExoticPayoff::RealizedCorrelation(s) => {
+            correlation_weights(&s.constituent_weights, s.convention)
+        }
+        _ => (Vec::new(), 0.),
+    };
     Ok(SimSchedule {
+        correlation_weights,
+        pair_weight_sum,
         times,
         dts,
         sqrt_dts,
         obs_idx,
+        keep_moves,
+        corr_scale,
         obs_times,
     })
 }
@@ -941,25 +1137,26 @@ struct PrefixVars<V: LscAdNum> {
     jacobi: [V; 6],
 }
 
-fn collect_lower_corr<V>(corr: &[Vec<f64>], mut map: impl FnMut(f64) -> V) -> Vec<V> {
+fn collect_lower_corr<T: Real, V>(corr: &[Vec<T>], mut map: impl FnMut(T) -> V) -> Vec<V> {
     let d = corr.len();
     let mut out = Vec::with_capacity(d * (d - 1) / 2);
     for (i, row) in corr.iter().enumerate() {
-        for &c in row.iter().take(i) {
-            out.push(map(c));
+        for (j, &c) in row.iter().take(i).enumerate() {
+            out.push(map((c + corr[j][i]) * 0.5));
         }
     }
     out
 }
 
-fn build_prefix_vars_f64<V: LscAdNum>(
-    model: &LscCalibratedModel<f64>,
-    mut input: impl FnMut(f64) -> V,
+fn build_prefix_vars<T: Real, V: LscAdNum>(
+    model: &LscCalibratedModel<T>,
+    mut input: impl FnMut(T) -> V,
+    weight: impl FnMut(T) -> V,
 ) -> PrefixVars<V> {
     let m = &model.market;
     PrefixVars {
         spots: m.spots.iter().map(|&v| input(v)).collect(),
-        index_weights: m.index_weights.iter().map(|&v| V::from_f64(v)).collect(),
+        index_weights: m.index_weights.iter().copied().map(weight).collect(),
         const_quotes: m
             .constituent_surfaces
             .iter()
@@ -1020,49 +1217,20 @@ struct LscTapePrefix<V: LscAdNum> {
     obs_dfs: Vec<V>,
 }
 
-fn eval_rate_integrated<V: LscAdNum>(template: &LscRateSchedule<f64>, buckets: &[V], t: f64) -> V {
-    if t <= 0.0 {
-        return V::zero();
-    }
-    match template {
-        LscRateSchedule::Flat(_) => buckets[0].mul_f64(t),
-        LscRateSchedule::PiecewiseConstant { times, .. } => {
-            let mut acc = V::zero();
-            let mut prev = 0.0;
-            for (&tk, &rk) in times.iter().zip(buckets) {
-                if t <= tk {
-                    return acc + rk.mul_f64(t - prev);
-                }
-                acc += rk.mul_f64(tk - prev);
-                prev = tk;
-            }
-            acc + buckets[buckets.len() - 1].mul_f64(t - prev)
-        }
-    }
-}
-
-fn build_cholesky_ad<V: LscAdNum>(d: usize, corr_lower: &[V]) -> Result<Vec<V>, LscExoticError> {
+pub(super) fn build_cholesky_ad<V: LscAdNum>(
+    d: usize,
+    lower: impl Fn(usize, usize) -> V,
+) -> Result<Vec<V>, LscExoticError> {
     let mut l = vec![V::zero(); d * d];
-    let mut corr_mat = vec![V::zero(); d * d];
-    let mut pair_idx = 0usize;
-    for i in 0..d {
-        corr_mat[i * d + i] = V::one();
-        for j in 0..i {
-            let c = corr_lower[pair_idx];
-            corr_mat[i * d + j] = c;
-            corr_mat[j * d + i] = c;
-            pair_idx += 1;
-        }
-    }
     for i in 0..d {
         for j in 0..=i {
-            let mut sum = corr_mat[i * d + j];
+            let mut sum = if i == j { V::one() } else { lower(i, j) };
             for k in 0..j {
                 sum -= l[i * d + k] * l[j * d + k];
             }
             if i == j {
                 let pivot = sum.val_lanes()[0];
-                if !pivot.is_finite() || pivot <= MIN_CHOLESKY_PIVOT {
+                if !sum.finite() || pivot <= MIN_CHOLESKY_PIVOT {
                     return Err(LscExoticError::InvalidCorrelation(format!(
                         "AD Cholesky pivot {i} = {pivot} not strictly positive"
                     )));
@@ -1077,21 +1245,21 @@ fn build_cholesky_ad<V: LscAdNum>(d: usize, corr_lower: &[V]) -> Result<Vec<V>, 
 }
 
 impl<V: LscAdNum> LscTapePrefix<V> {
-    fn build(
-        model_f64: &LscCalibratedModel<f64>,
+    fn build<T: Real>(
+        model: &LscCalibratedModel<T>,
         sched: &SimSchedule,
         vars: PrefixVars<V>,
     ) -> Result<Self, LscExoticError> {
-        let d = model_f64.market.num_assets();
-        let chol_l0 = build_cholesky_ad(d, &vars.corr_lower)?;
-        let const_surfaces = model_f64
+        let d = model.market.num_assets();
+        let chol_l0 = build_cholesky_ad(d, |i, j| vars.corr_lower[i * (i - 1) / 2 + j])?;
+        let const_surfaces = model
             .market
             .constituent_surfaces
             .iter()
             .zip(&vars.const_quotes)
             .map(|(tmpl, qs)| AdSmileSurface::from_quotes(tmpl, qs))
             .collect();
-        let lc_slices = model_f64
+        let lc_slices = model
             .local_correlation
             .strikes
             .iter()
@@ -1107,21 +1275,23 @@ impl<V: LscAdNum> LscTapePrefix<V> {
             coupling_scale,
         ] = vars.jacobi;
         let sqrt_1m_eta2 = (V::one() - eta_rho_index * eta_rho_index).sqrt();
-        let stoch_active = model_f64.market.jacobi.is_stochastic_active()
+        let stoch_active = model.market.jacobi.is_stochastic_active()
             || xi_rho.val_lanes()[0] > 0.0
             || coupling_scale.val_lanes()[0] > 0.0
             || alpha_0.val_lanes()[0].abs() > 0.0
             || alpha_bar.val_lanes()[0].abs() > 0.0;
 
         let n_steps = sched.dts.len();
+        let rate = &model.market.rate;
+        let bucket = |i: usize| vars.rate_buckets[i];
+        let integrated = |t| rate.rate_over(0., t, bucket, false);
         let mut step_rates = Vec::with_capacity(n_steps);
         let mut step_fwds = Vec::with_capacity(n_steps);
         let mut step_exp_kappa = Vec::with_capacity(n_steps);
         for s in 0..n_steps {
             let (t0, t1, dt) = (sched.times[s], sched.times[s + 1], sched.dts[s]);
-            let int0 = eval_rate_integrated(&model_f64.market.rate, &vars.rate_buckets, t0);
-            let int1 = eval_rate_integrated(&model_f64.market.rate, &vars.rate_buckets, t1);
-            step_rates.push((int1 - int0).mul_f64(1.0 / dt));
+            let int0 = integrated(t0);
+            step_rates.push(rate.rate_over(t0, t1, bucket, true));
             step_fwds.push(
                 (0..d)
                     .map(|i| vars.spots[i] * (int0 - vars.divs[i].mul_f64(t0)).exp())
@@ -1132,7 +1302,7 @@ impl<V: LscAdNum> LscTapePrefix<V> {
         let obs_dfs = sched
             .obs_times
             .iter()
-            .map(|&t| (-eval_rate_integrated(&model_f64.market.rate, &vars.rate_buckets, t)).exp())
+            .map(|&t| (-integrated(t)).exp())
             .collect();
 
         Ok(Self {
@@ -1145,11 +1315,11 @@ impl<V: LscAdNum> LscTapePrefix<V> {
             divs: vars.divs,
             corr_lower: vars.corr_lower,
             chol_l0,
-            lc_times: model_f64.local_correlation.times.clone(),
+            lc_times: model.local_correlation.times.clone(),
             lc_lambdas: vars.lc_lambdas,
             lc_slices,
             lambda_shift: vars.lambda_shift,
-            lambda_max: model_f64.local_correlation.lambda_max,
+            lambda_max: model.local_correlation.lambda_max,
             alpha_0,
             kappa_rho,
             alpha_bar,
@@ -1199,6 +1369,55 @@ impl<V: LscAdNum> ChunkScratch<V> {
             sum_r2: vec![V::zero(); d],
             sum_rij: vec![V::zero(); d * (d - 1) / 2],
         }
+    }
+
+    fn worst_performance(&mut self, fixings: &[f64], temp: f64) -> V {
+        for (i, &f) in fixings.iter().enumerate() {
+            let inv = 1. / f;
+            self.rel_buf[i] = if inv.is_finite() {
+                self.s_curr[i].mul_f64(inv)
+            } else {
+                let scale = 2f64.powi(512);
+                self.s_curr[i].mul_f64(scale).mul_f64(1. / (scale * f))
+            };
+        }
+        smooth_min_ad(&self.rel_buf, temp)
+    }
+
+    fn index_move(&self, weights: &[V]) -> V {
+        weights.iter().enumerate().fold(V::zero(), |a, (i, &w)| {
+            a + (w * self.s_obs_prev[i]) * self.rel_buf[i].exp_m1()
+        })
+    }
+
+    fn observe_returns(
+        &mut self,
+        weights: &[V],
+        index: V,
+        previous: V,
+        keep: bool,
+        scale: f64,
+    ) -> V {
+        let r = if keep {
+            // A large downside move can round expm1 to -1 even on a short step.
+            let close = index - previous.mul_f64(0.5);
+            let change = close.select_ge_zero(self.index_move(weights), V::zero());
+            close.select_ge_zero((change / previous).ln_1p(), (index / previous).ln())
+        } else {
+            for i in 0..self.s_curr.len() {
+                self.rel_buf[i] = (self.s_curr[i] / self.s_obs_prev[i]).ln();
+            }
+            (index / previous).ln()
+        };
+        self.s_obs_prev.copy_from_slice(&self.s_curr);
+        // Correlation is invariant to a common rescaling of all returns.
+        if scale == 1. {
+            return r;
+        }
+        for x in &mut self.rel_buf {
+            *x = x.mul_f64(scale);
+        }
+        r.mul_f64(scale)
     }
 }
 
@@ -1273,6 +1492,9 @@ fn eval_lsc_chunk<V: LscAdNum>(
 
     sc.s_curr.copy_from_slice(&prefix.spots);
     sc.s_obs_prev.copy_from_slice(&prefix.spots);
+    if sched.keep_moves[0] {
+        sc.rel_buf.fill(V::zero());
+    }
     let mut index_curr = (0..d).fold(V::zero(), |a, i| a + prefix.index_weights[i] * sc.s_curr[i]);
     let mut index_obs_prev = index_curr;
     let mut alpha_curr = prefix.alpha_0;
@@ -1285,7 +1507,10 @@ fn eval_lsc_chunk<V: LscAdNum>(
     let mut mem_cpn = V::zero();
     let mut pv_acc = V::zero();
     let mut ki_acc = V::zero();
+    let mut no_ki = V::one();
     let mut q_surv = V::one();
+    let mut q_hit = V::zero();
+    let mut autocall_prob = [0.; LSC_SIMD_LANES];
     let mut worst_last = V::zero();
 
     for step in 0..n_steps {
@@ -1314,6 +1539,7 @@ fn eval_lsc_chunk<V: LscAdNum>(
             *yc = acc;
         }
 
+        let keep_moves = sched.keep_moves[step];
         let r_step = prefix.step_rates[step];
         let fwds = &prefix.step_fwds[step];
         let mut next_index = V::zero();
@@ -1324,7 +1550,11 @@ fn eval_lsc_chunk<V: LscAdNum>(
                 .mul_add(sc.y_corr[i], sqrt_lam.mul_shock(eps_sys))
                 .mul_f64(sqrt_dt);
             let drift = (r_step - prefix.divs[i] - (lv * lv).mul_f64(0.5)).mul_f64(dt);
-            let s_next = si * (drift + lv * dw_i).exp();
+            let log_move = drift + lv * dw_i;
+            if keep_moves {
+                sc.rel_buf[i] += log_move;
+            }
+            let s_next = si * log_move.exp();
             sc.s_curr[i] = s_next;
             next_index += prefix.index_weights[i] * s_next;
         }
@@ -1344,6 +1574,22 @@ fn eval_lsc_chunk<V: LscAdNum>(
         }
 
         if let Some(k) = sched.obs_idx[step] {
+            let r_idx = if matches!(
+                payoff,
+                LscExoticPayoff::Dispersion(_) | LscExoticPayoff::RealizedCorrelation(_)
+            ) {
+                let r = sc.observe_returns(
+                    &prefix.index_weights,
+                    index_curr,
+                    index_obs_prev,
+                    keep_moves,
+                    sched.corr_scale,
+                );
+                index_obs_prev = index_curr;
+                r
+            } else {
+                V::zero()
+            };
             match payoff {
                 LscExoticPayoff::Dispersion(spec) => {
                     let c_m = match spec.metric {
@@ -1375,134 +1621,127 @@ fn eval_lsc_chunk<V: LscAdNum>(
                             lo_ok * hi_ok
                         }
                     };
-                    let r_idx = (index_curr / index_obs_prev).ln();
                     sum_ri2 += c_m * r_idx * r_idx;
-                    for i in 0..d {
-                        let r_i = (sc.s_curr[i] / sc.s_obs_prev[i]).ln();
-                        sc.sum_r2[i] += c_m * r_i * r_i;
+                    for (s, &r_i) in sc.sum_r2.iter_mut().zip(&sc.rel_buf) {
+                        *s += c_m * r_i * r_i;
                     }
-                    sc.s_obs_prev.copy_from_slice(&sc.s_curr);
-                    index_obs_prev = index_curr;
                 }
-                LscExoticPayoff::RealizedCorrelation(_) => {
-                    let r_idx = (index_curr / index_obs_prev).ln();
+                LscExoticPayoff::RealizedCorrelation(spec) => {
                     sum_ri2 += r_idx * r_idx;
-                    for i in 0..d {
-                        let r_i = (sc.s_curr[i] / sc.s_obs_prev[i]).ln();
-                        sc.rel_buf[i] = r_i;
-                        sc.sum_r2[i] += r_i * r_i;
+                    for (s, &r_i) in sc.sum_r2.iter_mut().zip(&sc.rel_buf) {
+                        *s += r_i * r_i;
                     }
-                    sc.s_obs_prev.copy_from_slice(&sc.s_curr);
-                    let mut p_idx = 0usize;
-                    for i in 0..d {
-                        for j in 0..i {
-                            sc.sum_rij[p_idx] += sc.rel_buf[i] * sc.rel_buf[j];
-                            p_idx += 1;
+                    if spec.convention == LscRealizedCorrConvention::WeightedPairwise {
+                        let mut p_idx = 0usize;
+                        for i in 0..d {
+                            for j in 0..i {
+                                sc.sum_rij[p_idx] += sc.rel_buf[i] * sc.rel_buf[j];
+                                p_idx += 1;
+                            }
                         }
                     }
-                    index_obs_prev = index_curr;
                 }
                 LscExoticPayoff::WorstOfAutocall(spec) => {
-                    for i in 0..d {
-                        sc.rel_buf[i] = sc.s_curr[i].mul_f64(1.0 / spec.initial_fixings[i]);
-                    }
-                    let w = smooth_min_ad(&sc.rel_buf, spec.smooth_min_temp);
+                    let w = sc.worst_performance(&spec.initial_fixings, spec.smooth_min_temp);
                     worst_last = w;
                     let df_k = prefix.obs_dfs[k];
-                    match &spec.style {
+                    let (barrier, bonus) = match &spec.style {
                         LscAutocallStyle::StepDown {
                             autocall_barriers,
                             redemption_bonuses,
                             ..
-                        } => {
-                            let b_call = autocall_barriers[k];
-                            if b_call.is_finite() {
-                                let call = w.smooth_heaviside_c2(
-                                    V::from_f64(b_call),
-                                    spec.barrier_smoothing_eps,
-                                );
-                                pv_acc +=
-                                    (alive * df_k * call).mul_f64(1.0 + redemption_bonuses[k]);
-                                alive *= V::one() - call;
-                            }
                         }
-                        LscAutocallStyle::PhoenixMemory {
+                        | LscAutocallStyle::PhoenixMemory {
                             autocall_barriers,
                             redemption_bonuses,
-                            coupon_barriers,
-                            coupon_rates,
-                            memory_coupon,
-                        } => {
-                            let b_cpn = coupon_barriers[k];
-                            let cp = if b_cpn.is_infinite() {
-                                if b_cpn.is_sign_negative() {
-                                    V::one()
-                                } else {
-                                    V::zero()
-                                }
+                            ..
+                        } => (autocall_barriers[k], redemption_bonuses[k]),
+                    };
+                    let trigger = |b: f64| {
+                        if b.is_finite() {
+                            w.step_pair(V::from_f64(b), spec.barrier_smoothing_eps)
+                        } else if b.is_sign_negative() {
+                            (V::one(), V::zero())
+                        } else {
+                            (V::zero(), V::one())
+                        }
+                    };
+                    let (call, no_call) = trigger(barrier);
+                    let (survival, trigger_prob) = (alive.val_lanes(), call.val_lanes());
+                    for lane in 0..V::LANES {
+                        autocall_prob[lane] += survival[lane] * trigger_prob[lane];
+                    }
+                    if let LscAutocallStyle::PhoenixMemory {
+                        coupon_barriers,
+                        coupon_rates,
+                        memory_coupon,
+                        ..
+                    } = &spec.style
+                    {
+                        let (coupon, no_coupon) = trigger(coupon_barriers[k]);
+                        let available = mem_cpn + alive.mul_f64(coupon_rates[k]);
+                        pv_acc += df_k * coupon * available;
+                        if *memory_coupon {
+                            // Memory survives only below both thresholds on this date.
+                            let no_reset = if coupon_barriers[k] <= barrier {
+                                no_coupon
                             } else {
-                                w.smooth_heaviside_c2(
-                                    V::from_f64(b_cpn),
-                                    spec.barrier_smoothing_eps,
-                                )
+                                no_call
                             };
-                            let cpn = mem_cpn.add_f64(coupon_rates[k]);
-                            pv_acc += alive * df_k * cp * cpn;
-                            mem_cpn = if *memory_coupon {
-                                (V::one() - cp) * cpn
-                            } else {
-                                V::zero()
-                            };
-                            let b_call = autocall_barriers[k];
-                            if b_call.is_finite() {
-                                let call = w.smooth_heaviside_c2(
-                                    V::from_f64(b_call),
-                                    spec.barrier_smoothing_eps,
-                                );
-                                pv_acc +=
-                                    (alive * df_k * call).mul_f64(1.0 + redemption_bonuses[k]);
-                                alive *= V::one() - call;
-                            }
+                            mem_cpn = no_reset * available;
                         }
                     }
-                    if spec.knock_in_barrier > 0.0 {
-                        let hit = V::from_f64(spec.knock_in_barrier)
-                            .smooth_heaviside_c2(w, spec.barrier_smoothing_eps);
-                        ki_acc = if spec.observe_ki_all_dates {
-                            ki_acc + (V::one() - ki_acc) * hit
+                    pv_acc += (alive * df_k * call).mul_f64(1.0 + bonus);
+                    let remaining = alive * no_call;
+                    if spec.knock_in_barrier > 0.
+                        && (spec.observe_ki_all_dates || k + 1 == spec.observation_times.len())
+                    {
+                        // Keep both outstanding states. The same performance
+                        // determines the call, the knock-in, and the gap between.
+                        let ki = spec.knock_in_barrier;
+                        if ki >= barrier {
+                            (ki_acc, no_ki) = (remaining, V::zero());
                         } else {
-                            hit
-                        };
+                            let (hit, miss) =
+                                V::from_f64(ki).step_pair(w, spec.barrier_smoothing_eps);
+                            ki_acc = ki_acc * no_call + no_ki * hit;
+                            let center = 0.5 * ki + 0.5 * barrier;
+                            no_ki *= w.sub_f64(center).select_ge_zero(no_call - hit, miss - call);
+                        }
+                    } else {
+                        no_ki = remaining;
                     }
+                    alive = remaining;
                 }
                 LscExoticPayoff::WorstOfBarrier(spec) => {
-                    for i in 0..d {
-                        sc.rel_buf[i] = sc.s_curr[i].mul_f64(1.0 / spec.initial_fixings[i]);
-                    }
-                    let w = smooth_min_ad(&sc.rel_buf, spec.smooth_min_temp);
+                    let w = sc.worst_performance(&spec.initial_fixings, spec.smooth_min_temp);
                     worst_last = w;
-                    let breach = match spec.barrier_kind {
-                        LscWorstOfBarrierKind::Vanilla => V::zero(),
+                    let b = V::from_f64(spec.barrier);
+                    let width = spec.barrier_smoothing_eps;
+                    let (breach, survive) = match spec.barrier_kind {
+                        LscWorstOfBarrierKind::Vanilla => continue,
                         LscWorstOfBarrierKind::DownAndIn | LscWorstOfBarrierKind::DownAndOut => {
-                            V::from_f64(spec.barrier)
-                                .smooth_heaviside_c2(w, spec.barrier_smoothing_eps)
+                            b.step_pair(w, width)
                         }
-                        LscWorstOfBarrierKind::UpAndIn | LscWorstOfBarrierKind::UpAndOut => w
-                            .smooth_heaviside_c2(
-                                V::from_f64(spec.barrier),
-                                spec.barrier_smoothing_eps,
-                            ),
+                        LscWorstOfBarrierKind::UpAndIn | LscWorstOfBarrierKind::UpAndOut => {
+                            w.step_pair(b, width)
+                        }
                     };
-                    q_surv *= V::one() - breach;
+                    // A tiny first hit may leave survival rounded to one.
+                    q_hit += q_surv * breach;
+                    q_surv *= survive;
                 }
-                LscExoticPayoff::BasketEuropean(_) => {}
+                LscExoticPayoff::BasketEuropean(_) => continue,
+            }
+            if sched.keep_moves.get(step + 1) == Some(&true) {
+                sc.rel_buf.fill(V::zero());
             }
         }
     }
 
     let df_t = prefix.obs_dfs[m_obs - 1];
     let mut aux = PathAuxMetrics {
-        autocall_prob: [0.0; LSC_SIMD_LANES],
+        autocall_prob,
         ki_prob: [0.0; LSC_SIMD_LANES],
         fair_metric: [0.0; LSC_SIMD_LANES],
         has_autocall: false,
@@ -1542,31 +1781,32 @@ fn eval_lsc_chunk<V: LscAdNum>(
             (df_t * pay).mul_f64(spec.notional)
         }
         LscExoticPayoff::RealizedCorrelation(spec) => {
+            for (sd, &var) in sc.rel_buf.iter_mut().zip(&sc.sum_r2) {
+                *sd = var.max_val(V::from_f64(1e-30)).sqrt();
+            }
             let rho_hat = match spec.convention {
                 LscRealizedCorrConvention::WeightedPairwise => {
-                    let (mut num, mut den_w, mut p_idx) = (V::zero(), 0.0_f64, 0usize);
+                    let (mut num, mut p_idx) = (V::zero(), 0usize);
                     for i in 0..d {
-                        let sd_i = sc.sum_r2[i].max_val(V::from_f64(1e-30)).sqrt();
+                        let sd_i = sc.rel_buf[i];
                         for j in 0..i {
-                            let sd_j = sc.sum_r2[j].max_val(V::from_f64(1e-30)).sqrt();
-                            let wij = spec.constituent_weights[i] * spec.constituent_weights[j];
+                            let sd_j = sc.rel_buf[j];
+                            let wij = sched.correlation_weights[p_idx];
                             num += (sc.sum_rij[p_idx] / (sd_i * sd_j)).mul_f64(wij);
-                            den_w += wij;
                             p_idx += 1;
                         }
                     }
-                    num.mul_f64(1.0 / den_w)
+                    num.mul_f64(1.0 / sched.pair_weight_sum)
                 }
                 LscRealizedCorrConvention::IndexVarianceProxy => {
-                    let w_sum: f64 = spec.constituent_weights.iter().sum();
                     let (mut diag, mut cross_den) = (V::zero(), V::zero());
                     for i in 0..d {
-                        let wi = spec.constituent_weights[i] / w_sum;
+                        let wi = sched.correlation_weights[i];
                         diag += sc.sum_r2[i].mul_f64(wi * wi);
-                        let sd_i = sc.sum_r2[i].max_val(V::from_f64(1e-30)).sqrt();
+                        let sd_i = sc.rel_buf[i];
                         for j in 0..i {
-                            let wj = spec.constituent_weights[j] / w_sum;
-                            let sd_j = sc.sum_r2[j].max_val(V::from_f64(1e-30)).sqrt();
+                            let wj = sched.correlation_weights[j];
+                            let sd_j = sc.rel_buf[j];
                             cross_den += (sd_i * sd_j).mul_f64(2.0 * wi * wj);
                         }
                     }
@@ -1583,20 +1823,21 @@ fn eval_lsc_chunk<V: LscAdNum>(
             (df_t * pay).mul_f64(spec.notional)
         }
         LscExoticPayoff::WorstOfAutocall(spec) => {
-            let put_loss = ki_acc * (V::from_f64(spec.put_strike) - worst_last).max_val(V::zero());
-            let mat_red = match &spec.style {
+            let ki_redemption = if (0.5..=2.).contains(&spec.put_strike) {
+                worst_last.add_f64(1. - spec.put_strike).min_val(V::one())
+            } else {
+                V::one() - (V::from_f64(spec.put_strike) - worst_last).max_val(V::zero())
+            };
+            let protected = match &spec.style {
                 LscAutocallStyle::StepDown {
                     maturity_coupon, ..
-                } => V::one() + (V::one() - ki_acc).mul_f64(*maturity_coupon) - put_loss,
-                LscAutocallStyle::PhoenixMemory { .. } => V::one() - put_loss,
+                } => no_ki + no_ki.mul_f64(*maturity_coupon),
+                LscAutocallStyle::PhoenixMemory { .. } => no_ki,
             };
-            let total_unit = pv_acc + alive * df_t * mat_red;
+            let mat_red = protected + ki_acc * ki_redemption;
+            let total_unit = pv_acc + df_t * mat_red;
             aux.has_autocall = true;
-            let (surv_l, ki_l) = (alive.val_lanes(), ki_acc.val_lanes());
-            for l in 0..V::LANES {
-                aux.autocall_prob[l] = 1.0 - surv_l[l];
-                aux.ki_prob[l] = surv_l[l] * ki_l[l];
-            }
+            aux.ki_prob = ki_acc.val_lanes();
             total_unit.mul_f64(spec.notional)
         }
         LscExoticPayoff::WorstOfBarrier(spec) => {
@@ -1607,22 +1848,33 @@ fn eval_lsc_chunk<V: LscAdNum>(
             let pay = match spec.barrier_kind {
                 LscWorstOfBarrierKind::Vanilla => intrinsic,
                 LscWorstOfBarrierKind::DownAndOut | LscWorstOfBarrierKind::UpAndOut => {
-                    q_surv * intrinsic + (V::one() - q_surv).mul_f64(spec.rebate)
+                    q_surv * intrinsic + q_hit.mul_f64(spec.rebate)
                 }
                 LscWorstOfBarrierKind::DownAndIn | LscWorstOfBarrierKind::UpAndIn => {
-                    (V::one() - q_surv) * intrinsic + q_surv.mul_f64(spec.rebate)
+                    q_hit * intrinsic + q_surv.mul_f64(spec.rebate)
                 }
             };
             (df_t * pay).mul_f64(spec.notional)
         }
         LscExoticPayoff::BasketEuropean(spec) => {
-            let und = match spec.single_asset_index {
-                Some(idx) => sc.s_curr[idx],
-                None => index_curr,
+            let (initial, terminal) = match spec.single_asset_index {
+                Some(i) => (prefix.spots[i], sc.s_curr[i]),
+                None => (index_obs_prev, index_curr),
+            };
+            let direct = terminal.sub_f64(spec.strike);
+            let gap = if sched.keep_moves[0] {
+                let change = match spec.single_asset_index {
+                    Some(i) => initial * sc.rel_buf[i].exp_m1(),
+                    None => sc.index_move(&prefix.index_weights),
+                };
+                (terminal - initial.mul_f64(0.5))
+                    .select_ge_zero(initial.sub_f64(spec.strike) + change, direct)
+            } else {
+                direct
             };
             let pay = match spec.option_type {
-                OptionType::Call => und.sub_f64(spec.strike).max_val(V::zero()),
-                OptionType::Put => (V::from_f64(spec.strike) - und).max_val(V::zero()),
+                OptionType::Call => gap.max_val(V::zero()),
+                OptionType::Put => (-gap).max_val(V::zero()),
             };
             (df_t * pay).mul_f64(spec.notional)
         }
@@ -1819,20 +2071,14 @@ fn assemble_greeks<V: LscAdNum>(
                 .flatten()
                 .copied()
                 .collect();
-            if flat_lam.len() == ift.j_theta.nrows() {
-                let pb = split_quote_pullback(&ift.vjp(&flat_lam), layout)?;
-                let mut total_const = constituent_vol_vegas.clone();
-                for (i, pb_row) in pb.constituent_quote_adjoints.iter().enumerate() {
-                    if i < total_const.len() && pb_row.len() == total_const[i].len() {
-                        for (q, &pb_v) in pb_row.iter().enumerate() {
-                            total_const[i][q] += pb_v;
-                        }
-                    }
+            let pb = pullback_lambda(ift, layout, &flat_lam)?;
+            let mut total_const = constituent_vol_vegas.clone();
+            for (row, increments) in total_const.iter_mut().zip(pb.constituent_quote_adjoints) {
+                for (vega, recalibration) in row.iter_mut().zip(increments) {
+                    *vega += recalibration;
                 }
-                (Some(pb.index_quote_adjoints), Some(total_const))
-            } else {
-                (None, None)
             }
+            (Some(pb.index_quote_adjoints), Some(total_const))
         } else {
             (None, None)
         };
@@ -1884,7 +2130,8 @@ fn stream_mc_chunks<V: LscAdNum>(
     let mut scratch = ChunkScratch::<V>::new(d);
 
     let mut stats = AntitheticStats::new(antithetic);
-    let (mut sum_ac, mut sum_ki, mut sum_metric) = (0.0, 0.0, 0.0);
+    let (mut sum_ac, mut sum_ki) = (0.0, 0.0);
+    let mut metric_mean = AntitheticMean::new(false);
     let (mut has_ac, mut has_metric) = (false, false);
     let mut peak_tape_len = prefix_tape_len;
     let mut n_chunks = 0usize;
@@ -1912,7 +2159,7 @@ fn stream_mc_chunks<V: LscAdNum>(
                 sum_ki += aux.ki_prob[l];
             }
             if aux.has_fair_metric {
-                sum_metric += aux.fair_metric[l];
+                metric_mean.push(aux.fair_metric[l]);
             }
         }
         on_chunk(pv_var, valid_lanes, inv_n, &mut peak_tape_len)?;
@@ -1923,6 +2170,18 @@ fn stream_mc_chunks<V: LscAdNum>(
     let (price, std_error) = stats
         .finish()
         .map_err(|e| LscExoticError::Numerical(e.to_string()))?;
+    let fair_metric_expectation = has_metric
+        .then(|| metric_mean.finish_with_reciprocal())
+        .transpose()
+        .map_err(|e| LscExoticError::Numerical(e.to_string()))?;
+    if fair_metric_expectation.is_some_and(|v| !v.is_finite())
+        || !sum_ac.is_finite()
+        || !sum_ki.is_finite()
+    {
+        return Err(LscExoticError::Numerical(
+            "non-finite path diagnostics".into(),
+        ));
+    }
     let diagnostics = LscSimdDiagnostics {
         simd_lanes: V::LANES,
         n_chunks,
@@ -1930,7 +2189,7 @@ fn stream_mc_chunks<V: LscAdNum>(
         peak_tape_len,
         autocall_probability: has_ac.then_some(sum_ac * inv_n),
         knock_in_probability: has_ac.then_some(sum_ki * inv_n),
-        fair_metric_expectation: has_metric.then_some(sum_metric * inv_n),
+        fair_metric_expectation,
     };
     Ok((price, std_error, diagnostics))
 }
@@ -1944,7 +2203,7 @@ fn run_reverse_aad_engine<B: LscReverseBackend>(
     let sched = validate_and_build_schedule(model.market.num_assets(), payoff, mc)?;
 
     let mut backend = B::new_active();
-    let vars = build_prefix_vars_f64(model, |v| backend.input_splat(v));
+    let vars = build_prefix_vars(model, |v| backend.input_splat(v), B::Var::from_f64);
     let prefix = LscTapePrefix::build(model, &sched, vars)?;
     let prefix_tape_len = backend.set_mark();
 
@@ -2018,7 +2277,7 @@ pub fn try_price_lsc_exotic_primal_simd(
 ) -> Result<(f64, f64, LscSimdDiagnostics), LscExoticError> {
     model.validate()?;
     let sched = validate_and_build_schedule(model.market.num_assets(), payoff, mc)?;
-    let vars = build_prefix_vars_f64(model, F64x8::splat);
+    let vars = build_prefix_vars(model, F64x8::splat, F64x8::splat);
     let prefix = LscTapePrefix::build(model, &sched, vars)?;
     stream_mc_chunks(&prefix, &sched, payoff, mc, 0, |_, _, _, _| Ok(()))
 }
@@ -2032,50 +2291,12 @@ pub fn try_price_lsc_exotic_generic<T: Real>(
 ) -> Result<T, LscExoticError> {
     TapeScope::rollback_on_err(|| {
         model.validate()?;
-        let model_f64 = model.to_f64();
         let d = model.market.num_assets();
         let sched = validate_and_build_schedule(d, payoff, mc)?;
 
         let m = &model.market;
-        let mut corr_lower = Vec::with_capacity(d * (d - 1) / 2);
-        for (i, row) in m.base_correlation.iter().enumerate() {
-            for (j, &c_ij) in row.iter().enumerate().take(i) {
-                corr_lower.push(RealAd((c_ij + m.base_correlation[j][i]) * 0.5));
-            }
-        }
-        let vars = PrefixVars {
-            spots: m.spots.iter().copied().map(RealAd).collect(),
-            index_weights: m.index_weights.iter().copied().map(RealAd).collect(),
-            const_quotes: m
-                .constituent_surfaces
-                .iter()
-                .map(|s| s.quote_values().into_iter().map(RealAd).collect())
-                .collect(),
-            rate_buckets: match &m.rate {
-                LscRateSchedule::Flat(r) => vec![RealAd(*r)],
-                LscRateSchedule::PiecewiseConstant { rates, .. } => {
-                    rates.iter().copied().map(RealAd).collect()
-                }
-            },
-            divs: m.div_yields.iter().copied().map(RealAd).collect(),
-            corr_lower,
-            lc_lambdas: model
-                .local_correlation
-                .lambdas
-                .iter()
-                .map(|row| row.iter().copied().map(RealAd).collect())
-                .collect(),
-            lambda_shift: RealAd(model.local_correlation.lambda_shift),
-            jacobi: [
-                RealAd(m.jacobi.alpha_0),
-                RealAd(m.jacobi.kappa_rho),
-                RealAd(m.jacobi.alpha_bar),
-                RealAd(m.jacobi.xi_rho),
-                RealAd(m.jacobi.eta_rho_index),
-                RealAd(m.jacobi.coupling_scale),
-            ],
-        };
-        let mut prefix = LscTapePrefix::build(&model_f64, &sched, vars)?;
+        let vars = build_prefix_vars(model, RealAd, RealAd);
+        let mut prefix = LscTapePrefix::build(model, &sched, vars)?;
         if m.jacobi.coupling_scale.has_nonzero_derivative_lanes()
             && (m.jacobi.alpha_0.has_nonzero_derivative_lanes()
                 || m.jacobi.alpha_bar.has_nonzero_derivative_lanes()
@@ -2090,7 +2311,8 @@ pub fn try_price_lsc_exotic_generic<T: Real>(
         let mut shocks_by_step = vec![0.0_f64; n_steps * n_factors];
         let mut scratch = ChunkScratch::<RealAd<T>>::new(d);
 
-        let mut total = T::zero();
+        // Preserve the generic path-by-path reduction, including a final singleton.
+        let mut mean = AntitheticMean::new(false);
         for p in 0..mc.n_paths {
             filler.fill::<RealAd<T>>(p, 1, &mut shocks_by_step);
             let (pv, _) = eval_lsc_chunk(&prefix, &sched, payoff, &shocks_by_step, &mut scratch);
@@ -2099,9 +2321,11 @@ pub fn try_price_lsc_exotic_generic<T: Real>(
                     "non-finite generic path present value".into(),
                 ));
             }
-            total += pv.0;
+            mean.push(pv.0);
         }
-        let price = total / (mc.n_paths as f64);
+        let price = mean
+            .finish()
+            .map_err(|e| LscExoticError::Numerical(e.to_string()))?;
         if !price.all_lanes_finite() {
             return Err(LscExoticError::Numerical(
                 "non-finite generic valuation output".into(),

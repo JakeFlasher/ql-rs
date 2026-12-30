@@ -5,13 +5,17 @@ pub use build::*;
 
 use crate::{
     OvernightConvention, OvernightCoupon, OvernightCouponError, OvernightMarket, SwapType,
+    dated_swap_helper::discounted_accrual, overnight_coupon::scaled_cash,
 };
-use ql_ad::{Real, try_ift_lift_1d};
+use ql_ad::{Real, ScaledJetCoeff as Wide};
 use ql_curves::{
     CashflowDiscount, Compounding, DatedCashflowError, InterestRate, InterestRateError, RateIndex,
     YieldTermStructure,
 };
-use ql_math::brent_solve;
+use ql_math::{
+    scaled_math::{log_ratio, scaled_exp, scaled_ln_1p, scaled_mul_ratio},
+    solve_monotone_spread_brent,
+};
 use ql_time::{Date, DayCounter, Period, Schedule, TimeError};
 use std::sync::Arc;
 use thiserror::Error;
@@ -93,33 +97,126 @@ pub(crate) fn resolved_fixed_coupon_compounding(
     }
 }
 
+// Leave room for short accrual fractions and compounding frequencies
+// before any intermediate rate becomes subnormal.
+const TINY_RATE: f64 = f64::MIN_POSITIVE / f64::EPSILON;
+
 #[inline]
-pub(crate) fn fixed_coupon_growth_minus_one<T: Real>(
+pub(crate) fn fixed_cash<T: Real>(
     rate: T,
     tau: f64,
+    notional: f64,
     clock: &DayCounter,
     compounding: Compounding,
 ) -> Result<T, InterestRateError> {
-    let _ = InterestRate::try_new(rate, clock.clone(), compounding)?;
-    let g = match compounding {
-        Compounding::Simple => rate * tau,
-        Compounding::Continuous => (rate * tau).exp_m1(),
+    let cash = if compounding == Compounding::Simple {
+        scaled_cash(rate, tau, notional)
+    } else {
+        discounted_fixed_cash(rate, tau, notional, T::one(), clock, compounding)?
+    };
+    cash.all_lanes_finite()
+        .then_some(cash)
+        .ok_or(InterestRateError::NonFinite)
+}
+
+fn discounted_fixed_cash<T: Real>(
+    rate: T,
+    tau: f64,
+    notional: f64,
+    df: T,
+    clock: &DayCounter,
+    compounding: Compounding,
+) -> Result<T, InterestRateError> {
+    let face = Wide::from_f64(notional);
+    let simple = |r| T::sum_products(&[(face * tau, [df, r])]);
+    if compounding == Compounding::Simple {
+        return Ok(simple(rate));
+    }
+    let quote = InterestRate::try_new(rate, clock.clone(), compounding)?;
+    if rate.val().abs() < TINY_RATE {
+        // Form cash in annual-rate units before a short accrual can
+        // underflow. Equivalent rates preserve the curvature at zero.
+        let annual = quote
+            .equivalent_rate(Compounding::Simple, T::from_f64(tau))?
+            .rate();
+        return Ok(simple(annual));
+    }
+    let (log, periods) = match compounding {
+        Compounding::Continuous => (rate * tau, None),
         Compounding::Compounded(freq) => {
             let m = freq.periods_per_year() as f64;
+            if tau.mul_add(m, -1.) == 0. {
+                return Ok(simple(rate));
+            }
             let log_base = if (rate.val() / m) < -0.5 {
                 ((rate + m) / m).ln()
             } else {
                 (rate / m).ln_1p()
             };
-            (log_base * (m * tau)).exp_m1()
+            (log_base * (m * tau), Some(m))
         }
-        Compounding::SimpleThenCompounded(_) | Compounding::CompoundedThenSimple(_) => {
-            return Err(InterestRateError::MixedCompounding);
-        }
+        _ => return Err(InterestRateError::MixedCompounding),
     };
-    g.all_lanes_finite()
-        .then_some(g)
-        .ok_or(InterestRateError::NonFinite)
+    if log.val().abs() <= 350. && rate.val().abs() <= 1e100 {
+        return Ok(T::sum_products(&[(face, [df, log.exp_m1()])]));
+    }
+
+    // A unit growth factor or one of its quote derivatives can leave
+    // binary64 range while the actual discounted payment remains finite.
+    let one = Wide::from_f64(1.);
+    let r = Wide::from_f64(rate.val());
+    let (z, base, interval) = if let Some(m) = periods {
+        (scaled_ln_1p(r / m) * m * tau, one + r / m, 1. / m)
+    } else {
+        (r * tau, one, 0.)
+    };
+    let gross = scaled_exp(z);
+    // Expand at the live quote through every requested derivative order.
+    // For (1+r/m)^(m*tau), c[n+1]/c[n] = (tau-n/m)/((n+1)*(1+r/m)).
+    // The continuous limit has interval zero and base one.
+    let mut terms = vec![((gross - one) * face, vec![df])];
+    let mut coefficient = gross * face;
+    let delta = rate - rate.val();
+    for n in 0..T::derivative_order() {
+        coefficient = coefficient * (tau - n as f64 * interval) / base / (n + 1) as f64;
+        let mut factors = vec![delta; n + 2];
+        factors[0] = df;
+        terms.push((coefficient, factors));
+    }
+    Ok(T::sum_product_terms(&terms))
+}
+
+// Both legs share a face. Keep the annuity and the larger simple
+// payment normal until the two quotes have been determined.
+// Compounded cash can already be large despite a tiny annuity.
+fn fixed_basis<T: Real>(
+    active: &[(T, f64, Compounding)],
+    notional: f64,
+    largest_quote: f64,
+) -> (f64, T) {
+    let annuity = |face| {
+        active.iter().fold(T::zero(), |a, &(df, tau, _)| {
+            a + discounted_accrual(df, tau, face)
+        })
+    };
+    let pv = annuity(notional);
+    let minimum = if largest_quote > 0. && largest_quote < 1. {
+        f64::MIN_POSITIVE / largest_quote
+    } else {
+        f64::MIN_POSITIVE
+    };
+    if active.is_empty()
+        || pv.val() >= minimum
+        || active.iter().any(|&(_, _, c)| c != Compounding::Simple)
+    {
+        return (notional, pv);
+    }
+    let unit = active
+        .iter()
+        .map(|(df, tau, _)| df.val() * tau)
+        .sum::<f64>();
+    let face = (minimum / unit).min(f64::MAX);
+    (face, annuity(face))
 }
 
 #[inline]
@@ -139,7 +236,11 @@ fn scalar_coupon_jet(rate: f64, tau: f64, compounding: Compounding) -> Option<(f
         }
         Compounding::Compounded(freq) => {
             let m = freq.periods_per_year() as f64;
-            let base = 1.0 + rate / m;
+            let base = if rate / m < -0.5 {
+                (rate + m) / m
+            } else {
+                1. + rate / m
+            };
             if !base.is_finite() || base <= 0.0 {
                 return None;
             }
@@ -178,10 +279,55 @@ pub struct DatedOisValue<T: Real = f64> {
     pub npv: T,
     /// Positive (unsigned) discounted accrual amount per unit of fixed rate.
     pub fixed_annuity: T,
+    /// Absent when settled or when no admissible fixed quote can reprice the leg.
     pub fair_fixed_rate: Option<T>,
     /// Exact par spread when applied outside the average; daily compounded
     /// spread is nonlinear and does not have a spread-BPS inversion.
     pub fair_external_spread: Option<T>,
+}
+
+pub(crate) fn resolve_overnight_leg<E>(
+    schedule: &Schedule,
+    tenor: Period,
+    clock: &DayCounter,
+    payment: OisPayment<'_>,
+    index: Arc<RateIndex>,
+    convention: OvernightConvention,
+) -> Result<Vec<OvernightCoupon>, E>
+where
+    E: From<TimeError> + From<DatedCashflowError> + From<OvernightCouponError>,
+{
+    let refs = schedule.floating_coupon_reference_periods(tenor, payment.convention)?;
+    let mut coupons = Vec::with_capacity(refs.len());
+    for (w, reference) in schedule.dates().windows(2).zip(refs) {
+        let pay = payment.pay(w[1])?;
+        coupons.push(OvernightCoupon::resolve_with_periods(
+            index.clone(),
+            w[0],
+            w[1],
+            pay,
+            clock.clone(),
+            convention,
+            Some(reference),
+            None,
+        )?);
+    }
+    Ok(coupons)
+}
+
+pub(crate) fn latest_ois_date(
+    fixed: &[ql_curves::FixedCouponPeriod],
+    overnight: &[OvernightCoupon],
+) -> Option<Date> {
+    fixed
+        .iter()
+        .map(|p| p.payment_date.max(p.accrual_end))
+        .chain(
+            overnight
+                .iter()
+                .map(|c| c.payment_date().max(c.latest_observation_maturity())),
+        )
+        .max()
 }
 
 impl DatedOisSwap {
@@ -208,33 +354,15 @@ impl DatedOisSwap {
             terms
                 .fixed_payment
                 .fixed_accruals(fixed, terms.fixed_tenor, &terms.fixed_clock)?;
-        let overnight_periods = overnight.floating_coupon_reference_periods(
+        let coupons = resolve_overnight_leg::<DatedOisError>(
+            overnight,
             terms.overnight_tenor,
-            terms.overnight_payment.convention,
+            &terms.overnight_clock,
+            terms.overnight_payment,
+            terms.index,
+            terms.overnight_convention,
         )?;
-        let mut latest = fixed_flows
-            .iter()
-            .map(|p| p.payment_date)
-            .chain(fixed.dates().last().copied())
-            .chain(overnight.dates().last().copied())
-            .max()
-            .ok_or(DatedOisError::InvalidTerms)?;
-        let mut coupons = Vec::with_capacity(overnight_periods.len());
-        for (w, reference) in overnight.dates().windows(2).zip(overnight_periods) {
-            let pay = terms.overnight_payment.pay(w[1])?;
-            let c = OvernightCoupon::resolve_with_periods(
-                terms.index.clone(),
-                w[0],
-                w[1],
-                pay,
-                terms.overnight_clock.clone(),
-                terms.overnight_convention,
-                Some(reference),
-                None,
-            )?;
-            latest = latest.max(pay).max(c.latest_observation_maturity());
-            coupons.push(c);
-        }
+        let latest = latest_ois_date(&fixed_flows, &coupons).ok_or(DatedOisError::InvalidTerms)?;
         Ok(Self {
             side: terms.side,
             notional: terms.notional,
@@ -272,6 +400,39 @@ impl DatedOisSwap {
     pub fn fixed_leg(&self) -> &[ql_curves::FixedCouponPeriod] {
         &self.fixed
     }
+
+    /// Undiscounted fixed coupon before the payer/receiver sign. The index
+    /// refers to the full schedule, including settled periods, so mixed
+    /// compounding keeps its first/last-coupon convention on a residual swap.
+    pub fn fixed_coupon_amount<T: Real>(
+        &self,
+        fixed_periods: Option<&[ql_curves::FixedCouponPeriod]>,
+        index: usize,
+        fixed_rate: T,
+    ) -> Result<T, DatedOisError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let periods = fixed_periods.unwrap_or(&self.fixed);
+            let period = periods.get(index).ok_or(DatedOisError::InvalidTerms)?;
+            if period.accrual_start >= period.accrual_end
+                || period.payment_date <= period.accrual_start
+                || !period.fraction.is_finite()
+                || period.fraction <= 0.
+            {
+                return Err(DatedOisError::InvalidTerms);
+            }
+            let comp =
+                resolved_fixed_coupon_compounding(index, periods.len(), self.fixed_compounding);
+            let amount = fixed_cash(
+                fixed_rate,
+                period.fraction,
+                self.notional,
+                &self.fixed_clock,
+                comp,
+            )?;
+            Ok(amount)
+        })
+    }
+
     pub fn latest_relevant_date(&self) -> Date {
         self.latest
     }
@@ -299,30 +460,18 @@ impl DatedOisSwap {
         Ok(active)
     }
 
-    fn unit_fixed_cash_from_entitled<T: Real>(
+    fn fixed_cash_from_entitled<T: Real>(
         &self,
         active: &[(T, f64, Compounding)],
         fixed_rate: T,
+        notional: f64,
     ) -> Result<T, DatedOisError> {
-        if self.fixed_compounding == Compounding::Simple {
-            let mut unit_annuity = T::zero();
-            for &(df, tau, _) in active {
-                unit_annuity += df * tau;
-            }
-            let cash = fixed_rate * unit_annuity;
-            return cash
-                .all_lanes_finite()
-                .then_some(cash)
-                .ok_or(DatedOisError::InvalidValue);
-        }
-        let mut unit_cash = T::zero();
+        let mut cash = T::zero();
         for &(df, tau, comp) in active {
-            let g = fixed_coupon_growth_minus_one(fixed_rate, tau, &self.fixed_clock, comp)?;
-            unit_cash += df * g;
+            cash += discounted_fixed_cash(fixed_rate, tau, notional, df, &self.fixed_clock, comp)?;
         }
-        unit_cash
-            .all_lanes_finite()
-            .then_some(unit_cash)
+        cash.all_lanes_finite()
+            .then_some(cash)
             .ok_or(DatedOisError::InvalidValue)
     }
 
@@ -332,11 +481,56 @@ impl DatedOisSwap {
         target_cash: T,
         fixed_annuity: T,
     ) -> Result<Option<T>, DatedOisError> {
-        if active.is_empty() || fixed_annuity.val() <= 0.0 {
+        if active.is_empty() {
             return Ok(None);
         }
-        if !target_cash.all_lanes_finite() {
+        if !target_cash.all_lanes_finite() || !fixed_annuity.all_lanes_finite() {
             return Err(DatedOisError::InvalidValue);
+        }
+        if active.len() == 1 && active[0].2 != Compounding::Simple {
+            let (df, tau, comp) = active[0];
+            let quote = ql_ad::TapeScope::rollback_on_err(|| {
+                let t = T::from_f64(tau);
+                // A short accrual can round the annuity to zero while
+                // the gain relative to discounted principal is finite.
+                let unit = Wide::from_f64(1.) / self.notional;
+                let gain = unit * target_cash.val() / df.val();
+                if target_cash.val() > 0. && (gain / tau).to_f64().is_infinite() {
+                    // In this tail the unit term in 1 + cash / PV(face)
+                    // is below rounding, but its log and quote still fit.
+                    let log_gain = log_ratio(target_cash, df) - self.notional.ln();
+                    InterestRate::try_new(
+                        log_gain / tau,
+                        self.fixed_clock.clone(),
+                        Compounding::Continuous,
+                    )?
+                    .equivalent_rate(comp, t)
+                } else if gain.to_f64() > -0.5 {
+                    let simple = if fixed_annuity.val().is_normal() {
+                        target_cash / fixed_annuity
+                    } else {
+                        scaled_mul_ratio(target_cash, T::one(), df, unit / tau)
+                    };
+                    InterestRate::try_new(simple, self.fixed_clock.clone(), Compounding::Simple)?
+                        .equivalent_rate(comp, t)
+                } else {
+                    let gain = if (df.val() * self.notional).is_normal() {
+                        target_cash / (df * self.notional)
+                    } else {
+                        scaled_mul_ratio(target_cash, T::one(), df, unit)
+                    };
+                    InterestRate::implied_rate(T::one() + gain, self.fixed_clock.clone(), comp, t)
+                }
+            });
+            return match quote {
+                Ok(q) => Ok(Some(q.rate())),
+                Err(InterestRateError::InvalidFactor) => Ok(None),
+                Err(e) => Err(e.into()),
+            };
+        }
+
+        if fixed_annuity.val() <= 0. {
+            return Ok(None);
         }
         let all_simple = active.iter().all(|&(_, _, c)| c == Compounding::Simple);
         if all_simple {
@@ -346,203 +540,91 @@ impl DatedOisSwap {
                 .then_some(Some(r))
                 .ok_or(DatedOisError::InvalidValue);
         }
-        if active.len() == 1 {
-            let (df, tau, comp) = active[0];
-            let compound = T::one() + target_cash / (df * self.notional);
-            if !compound.all_lanes_finite() {
-                return Err(DatedOisError::InvalidValue);
-            }
-            if compound.val() <= 0.0 {
-                return Ok(None);
-            }
-            let r = InterestRate::implied_rate(
-                compound,
-                self.fixed_clock.clone(),
-                comp,
-                T::from_f64(tau),
-            )?
-            .rate();
-            return r
-                .all_lanes_finite()
-                .then_some(Some(r))
-                .ok_or(DatedOisError::InvalidValue);
-        }
-
-        // Determine the positive-base lower bound of r across all entitled coupons.
-        let mut domain_lower = f64::NEG_INFINITY;
-        let mut has_simple = false;
-        for &(_, _, comp) in active {
-            match comp {
-                Compounding::Simple => has_simple = true,
-                Compounding::Compounded(f) => {
-                    domain_lower = domain_lower.max(-(f.periods_per_year() as f64));
-                }
-                Compounding::Continuous => {}
-                Compounding::SimpleThenCompounded(_) | Compounding::CompoundedThenSimple(_) => {
-                    return Err(DatedOisError::InvalidTerms);
-                }
-            }
-        }
-
-        let target_0 = target_cash.val();
-        let infimum = if domain_lower.is_finite() {
-            let mut sum = 0.0;
-            for &(df, tau, comp) in active {
-                let g_lim = match comp {
-                    Compounding::Simple => domain_lower * tau,
-                    Compounding::Continuous => (domain_lower * tau).exp_m1(),
-                    Compounding::Compounded(f) => {
-                        let m = f.periods_per_year() as f64;
-                        let b = 1.0 + domain_lower / m;
-                        if b <= 0.0 {
-                            -1.0
-                        } else {
-                            b.powf(m * tau) - 1.0
-                        }
-                    }
-                    _ => -1.0,
-                };
-                sum += self.notional * df.val() * g_lim;
-            }
-            sum
-        } else if !has_simple {
-            // All coupons are Continuous: g_k(r) -> -1 as r -> -infinity.
-            -active
-                .iter()
-                .map(|&(df, _, _)| self.notional * df.val())
-                .sum::<f64>()
-        } else {
-            f64::NEG_INFINITY
+        // A hybrid leg has at most one simple coupon. All other coupons
+        // share the same lower bound and approach a loss of unit principal.
+        let lower = match self.fixed_compounding {
+            Compounding::Continuous => f64::NEG_INFINITY,
+            Compounding::Compounded(f)
+            | Compounding::SimpleThenCompounded(f)
+            | Compounding::CompoundedThenSimple(f) => -(f.periods_per_year() as f64),
+            Compounding::Simple => return Err(DatedOisError::InvalidTerms),
         };
-
-        if target_0 <= infimum {
+        let unit = active.iter().map(|(df, _, _)| df.val()).fold(0., f64::max);
+        let norm = Wide::from_f64(1.) / self.notional / unit;
+        let infimum = active
+            .iter()
+            .map(|&(df, tau, comp)| {
+                (df.val() / unit)
+                    * if comp == Compounding::Simple {
+                        lower * tau
+                    } else {
+                        -1.
+                    }
+            })
+            .sum::<f64>();
+        let target = (norm * target_cash.val()).to_f64();
+        if !target.is_finite() || target <= infimum {
             return Ok(None);
         }
-
-        let scalar_eval = |r: f64| -> Option<(f64, f64)> {
-            let mut val = 0.0;
-            let mut slope = 0.0;
-            for &(df, tau, comp) in active {
-                let (g, d1, _) = scalar_coupon_jet(r, tau, comp)?;
-                let w = self.notional * df.val();
-                val += w * g;
-                slope += w * d1;
-            }
-            let diff = val - target_0;
-            (diff.is_finite() && slope.is_finite() && slope > 0.0).then_some((diff, slope))
-        };
-
-        let r_star = if target_0 == 0.0 {
-            0.0
+        let tiny = (target_cash.val() / fixed_annuity.val()).abs() < TINY_RATE;
+        // Solve in unit cash. A linearized initial guess can overflow a
+        // continuous factor even when the quote is well inside the domain.
+        let root = if tiny {
+            0.
         } else {
-            let linear_guess = target_0 / fixed_annuity.val();
-            let (mut lo, mut hi) = if target_0 > 0.0 {
-                let mut lo = 0.0_f64;
-                let mut hi = linear_guess.max(1e-4);
-                let mut found = false;
-                for _ in 0..1024 {
-                    if let Some((f_hi, _)) = scalar_eval(hi) {
-                        if f_hi >= 0.0 {
-                            found = true;
-                            break;
-                        }
-                        lo = hi;
-                        hi *= 2.0;
-                    } else {
+            let solve = solve_monotone_spread_brent(-target, target.signum(), 160, (), |r| {
+                let mut value = 0.;
+                for &(df, tau, comp) in active {
+                    let Some((g, _, _)) = scalar_coupon_jet(r, tau, comp) else {
                         return Ok(None);
-                    }
+                    };
+                    value += (df.val() / unit) * g;
                 }
-                if !found {
-                    return Ok(None);
-                }
-                (lo, hi)
-            } else {
-                let mut hi = 0.0_f64;
-                let mut lo = if domain_lower.is_finite() {
-                    linear_guess.max(0.5 * domain_lower)
-                } else {
-                    linear_guess.min(-1e-4)
-                };
-                let mut found = false;
-                for _ in 0..1024 {
-                    if let Some((f_lo, _)) = scalar_eval(lo) {
-                        if f_lo <= 0.0 {
-                            found = true;
-                            break;
-                        }
-                        hi = lo;
-                        lo = if domain_lower.is_finite() {
-                            0.5 * (lo + domain_lower)
-                        } else {
-                            2.0 * lo
-                        };
-                    } else if domain_lower.is_finite() {
-                        lo = 0.5 * (lo + hi);
-                    } else {
-                        return Ok(None);
-                    }
-                }
-                if !found {
-                    return Ok(None);
-                }
-                (lo, hi)
-            };
-
-            let mut root = brent_solve(
-                |r| scalar_eval(r).map_or(f64::NAN, |(f, _)| f),
-                lo,
-                hi,
-                1e-14,
-                160,
-            )
-            .map_err(|_| DatedOisError::InvalidValue)?;
-
-            for _ in 0..6 {
-                let Some((f, df)) = scalar_eval(root) else {
-                    break;
-                };
-                if f == 0.0 {
-                    break;
-                }
-                if f < 0.0 {
-                    lo = lo.max(root);
-                } else {
-                    hi = hi.min(root);
-                }
-                let next = root - f / df;
-                if next > lo && next < hi && next != root {
-                    root = next;
-                } else {
-                    break;
-                }
-            }
+                Ok(Some(value - target))
+            });
+            let Ok(root) = solve else { return Ok(None) };
             root
         };
 
-        let mut val_t = T::zero();
-        let mut d1_t = T::zero();
-        let mut d2_0 = 0.0;
+        let mut value = T::zero();
+        let mut slope = T::zero();
+        let mut curvature = 0.;
         for &(df, tau, comp) in active {
             let (g, d1, d2) =
-                scalar_coupon_jet(r_star, tau, comp).ok_or(DatedOisError::InvalidValue)?;
-            let scale = df * self.notional;
-            val_t += scale * g;
-            d1_t += scale * d1;
-            d2_0 += scale.val() * d2;
+                scalar_coupon_jet(root, tau, comp).ok_or(DatedOisError::InvalidValue)?;
+            let weight = df / unit;
+            value += weight * g;
+            slope += weight * d1;
+            curvature += weight.val() * d2;
         }
-        let slope = d1_t.val().abs();
-        let tol = 1e-10 * target_0.abs().max(fixed_annuity.val()).max(1.0);
-        if slope == 0.0 || (val_t.val() - target_0).abs() > tol {
+        let scale = slope.val();
+        if scale <= 0. || !scale.is_finite() {
             return Err(DatedOisError::InvalidValue);
         }
-        let inv = 1.0 / slope;
-        let lifted = try_ift_lift_1d(
-            r_star,
-            |_| (val_t - target_cash) * inv,
-            d1_t * inv,
-            d2_0 * inv,
-        )
-        .map_err(|_| DatedOisError::InvalidValue)?;
+        let residual = if tiny {
+            // Differentiate the equation at zero. The first correction
+            // also recovers annual quotes smaller than one unit-cash ULP.
+            -target_cash / fixed_annuity.val()
+        } else {
+            (value - ql_ad::sum_products(&[(norm, [target_cash])])) / scale
+        };
+        if !residual.all_lanes_finite() || residual.val().abs() > 1e-10 * root.abs().max(1.) {
+            return Err(DatedOisError::InvalidValue);
+        }
+        let lifted = crate::try_lift_cashflow_rate(
+            root,
+            || residual,
+            slope / scale,
+            curvature / scale,
+            |r| {
+                let mut cash = T::zero();
+                for &(df, tau, comp) in active {
+                    cash += discounted_fixed_cash(r, tau, 1., df / unit, &self.fixed_clock, comp)?;
+                }
+                Ok((cash - ql_ad::sum_products(&[(norm, [target_cash])])) / scale)
+            },
+            |_| DatedOisError::InvalidValue,
+        )?;
         Ok(Some(lifted))
     }
 
@@ -567,16 +649,20 @@ impl DatedOisSwap {
             if active.is_empty() {
                 return Err(DatedOisError::InvalidTerms);
             }
-            let mut fixed_annuity = T::zero();
-            for &(df, tau, _) in &active {
-                fixed_annuity += df * (tau * self.notional);
-            }
+            let (notional, fixed_annuity) = fixed_basis(&active, self.notional, 0.);
             let payer_sign = if self.side == SwapType::Payer {
                 -1.0
             } else {
                 1.0
             };
-            let target_cash = target_fixed_leg_npv * payer_sign;
+            let target_cash = if notional == self.notional {
+                target_fixed_leg_npv * payer_sign
+            } else {
+                T::sum_products(&[(
+                    Wide::from_f64(notional) / self.notional * payer_sign,
+                    [target_fixed_leg_npv],
+                )])
+            };
             self.solve_unsigned_fixed_rate(&active, target_cash, fixed_annuity)?
                 .ok_or(DatedOisError::InvalidValue)
         })
@@ -605,40 +691,47 @@ impl DatedOisSwap {
             }
             let discounting = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
             let active_fixed = self.entitled_fixed_coupons(&discounting, dates)?;
-            let mut fixed_annuity = T::zero();
-            for &(df, tau, _) in &active_fixed {
-                fixed_annuity += df * (tau * self.notional);
-            }
-            let fixed_cash =
-                self.unit_fixed_cash_from_entitled(&active_fixed, fixed_rate)? * self.notional;
+            let (notional, fixed_annuity) = fixed_basis(
+                &active_fixed,
+                self.notional,
+                fixed_rate.val().abs().max(spread.val().abs()),
+            );
+            let fixed_cash = self.fixed_cash_from_entitled(&active_fixed, fixed_rate, notional)?;
 
             let mut floating = T::zero();
             let mut spread_annuity = T::zero();
             let mut floating_without_spread = T::zero();
             for c in self.overnight_leg() {
-                if dates.entitled(c.payment_date())
-                    && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
-                {
+                if dates.entitled_coupon(c.payment_date(), c.ex_coupon_date()) {
                     let d = discounting.at(c.payment_date())?;
+                    let unit = discounted_accrual(d, c.accrual_fraction(), notional);
                     if gearing.val() != 0. || gearing.has_nonzero_derivative_lanes() {
-                        let coupon = c.value(market, self.notional, gearing, spread)?;
-                        floating += coupon.amount * d;
+                        // Balance opposite scales before asking for coupon cash.
+                        // Restore the entire discount sensitivity at the same face.
+                        let face = if (notional > 1.) != (d.val() > 1.) {
+                            notional * d.val()
+                        } else {
+                            notional
+                        };
+                        let coupon = c.value(market, face, gearing, spread)?;
+                        floating += T::sum_products(&[(
+                            Wide::from_f64(notional) / face,
+                            [coupon.amount, d],
+                        )]);
                         if !self.daily_spread {
                             // The fair external spread is independent of the trial spread.
-                            floating_without_spread += ((gearing * coupon.effective_index_rate)
-                                * c.accrual_fraction()
-                                * self.notional)
-                                * d;
+                            floating_without_spread += T::sum_products(&[(
+                                Wide::from_f64(c.accrual_fraction()) * notional,
+                                [gearing, coupon.effective_index_rate, d],
+                            )]);
                         }
-                    } else {
-                        let amount = if self.daily_spread {
-                            T::zero()
-                        } else {
-                            spread * (c.accrual_fraction() * self.notional)
-                        };
-                        floating += amount * d;
+                    } else if !self.daily_spread {
+                        floating += T::sum_products(&[(
+                            Wide::from_f64(notional) * c.accrual_fraction(),
+                            [d, spread],
+                        )]);
                     }
-                    spread_annuity += d * c.accrual_fraction() * self.notional;
+                    spread_annuity += unit;
                 }
             }
             let sign = if self.side == SwapType::Payer {
@@ -650,7 +743,18 @@ impl DatedOisSwap {
                 self.solve_unsigned_fixed_rate(&active_fixed, floating, fixed_annuity)?;
             let fair_external_spread = (!self.daily_spread && spread_annuity.val() > 0.)
                 .then(|| (fixed_cash - floating_without_spread) / spread_annuity);
-            let npv = (floating - fixed_cash) * sign;
+            let npv = if self.fixed_compounding == Compounding::Simple
+                && !self.daily_spread
+                && spread_annuity.val().is_normal()
+                && (spread.val() != 0. || spread.has_nonzero_derivative_lanes())
+            {
+                crate::dated_swap_helper::net_coupon_cash(
+                    (floating_without_spread, spread, spread_annuity),
+                    (T::zero(), fixed_rate, fixed_annuity),
+                )
+            } else {
+                floating - fixed_cash
+            } * sign;
             if ![npv, fixed_cash, floating, fixed_annuity, spread_annuity]
                 .iter()
                 .all(|v| v.all_lanes_finite())
@@ -659,11 +763,18 @@ impl DatedOisSwap {
             {
                 return Err(DatedOisError::InvalidValue);
             }
+            let cash = |x: T| {
+                if notional == self.notional {
+                    x
+                } else {
+                    T::sum_products(&[(Wide::from_f64(self.notional) / notional, [x])])
+                }
+            };
             Ok(DatedOisValue {
-                fixed_leg_npv: fixed_cash * (-sign),
-                overnight_leg_npv: floating * sign,
-                npv,
-                fixed_annuity,
+                fixed_leg_npv: cash(fixed_cash * (-sign)),
+                overnight_leg_npv: cash(floating * sign),
+                npv: cash(npv),
+                fixed_annuity: cash(fixed_annuity),
                 fair_fixed_rate,
                 fair_external_spread,
             })
@@ -726,15 +837,16 @@ impl DatedOisSwap {
             let active_fixed = self.entitled_fixed_coupons(&df, dates)?;
             // Both legs of this OIS have the same notional; cancel it before
             // asking for a spread, rather than dividing rounded currency annuities.
-            let cash = self.unit_fixed_cash_from_entitled(&active_fixed, fixed_rate)?;
+            let cash = self.fixed_cash_from_entitled(&active_fixed, fixed_rate, 1.)?;
             if gearing.val() == 0. {
                 return Err(DatedOisError::NoParSpread);
             }
             let mut periods = Vec::new();
-            for c in self.overnight.iter().filter(|c| {
-                dates.entitled(c.payment_date())
-                    && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
-            }) {
+            for c in self
+                .overnight
+                .iter()
+                .filter(|c| dates.entitled_coupon(c.payment_date(), c.ex_coupon_date()))
+            {
                 periods.push((df.at(c.payment_date())?, c.daily_spread_accrual(market)?));
             }
             let target = if cash.all_lanes_finite() {

@@ -12,5 +12,10 @@ pub use dynamic_and_strategic_allocation::*;
 pub use hierarchical_and_covariance_shrinkage::*;
 pub use markowitz_and_risk_budgeting::*;
 
-pub(crate) use hierarchical_and_covariance_shrinkage::correlation_profile_distances;
-pub(crate) use markowitz_and_risk_budgeting::checked_dense_solve;
+pub(crate) use hierarchical_and_covariance_shrinkage::{
+    correlation_profile_distances, ledoit_wolf_intensity, single_link_order,
+};
+pub(crate) use markowitz_and_risk_budgeting::{
+    CovarianceFactors, checked_dense_solve, hedge_factors, smooth_cvar_threshold, smooth_hinge,
+    validate_covariance,
+};

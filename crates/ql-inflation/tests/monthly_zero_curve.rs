@@ -426,6 +426,71 @@ fn two_legs_exposed_to_the_same_cpi_ratio_cannot_determine_two_nodes() {
 }
 
 #[test]
+fn shared_calibration_rejects_bad_shapes_and_unrepresentable_sensitivities() {
+    use nalgebra::DMatrix;
+    use ql_inflation::curve_calibration::{
+        lift_multivariate_ift_knots, project_quote_seeds, quote_lu,
+    };
+    let lift = |sensitivity: &DMatrix<f64>, tol| {
+        lift_multivariate_ift_knots(
+            &[0.03],
+            sensitivity,
+            || MonthlyZeroError::InvalidValue,
+            |x: &[f64]| Ok(x[0]),
+            |x, _| Ok((x - 0.03, tol)),
+        )
+    };
+    for (matrix, tol) in [
+        (DMatrix::identity(2, 2), 0.),
+        (DMatrix::from_element(1, 1, f64::NAN), 0.),
+        (DMatrix::identity(1, 1), f64::NAN),
+    ] {
+        assert!(matches!(
+            lift(&matrix, tol),
+            Err(MonthlyZeroError::InvalidValue)
+        ));
+    }
+    let huge = DMatrix::from_element(1, 1, f64::MAX);
+    assert!(project_quote_seeds(&[0.03], &huge, &[[2.]]).is_none());
+    assert!(quote_lu(DMatrix::identity(1, 2)).is_none());
+    assert!(quote_lu(DMatrix::zeros(0, 0)).is_none());
+}
+
+#[test]
+fn scalar_discount_probes_and_final_ift_checks_preserve_the_tape() {
+    use nalgebra::DMatrix;
+    use ql_ad::{TapeScope, TapeVar};
+    use ql_curves::YieldTermStructure;
+    use ql_inflation::curve_calibration::{PrimalYieldCurve, lift_multivariate_ift_knots};
+    let _guard = TapeScope::guard();
+    let q = TapeScope::with_active(|t| t.input(0.03));
+    let curve = FlatForwardCurve::new(ref_date(), q);
+    let len = || TapeScope::with_active(|t| t.len());
+    let before = len();
+    close(
+        PrimalYieldCurve::new(&curve).discount_factor(2.),
+        (-0.06_f64).exp(),
+        1e-14,
+    );
+    assert_eq!(len(), before);
+
+    let validation_start = std::cell::Cell::new(0);
+    let root = lift_multivariate_ift_knots(
+        &[0.03],
+        &DMatrix::identity(1, 1),
+        || MonthlyZeroError::InvalidValue,
+        |x: &[TapeVar]| Ok(x[0]),
+        |x, _| {
+            validation_start.set(len());
+            Ok((*x - q, 1e-14))
+        },
+    )
+    .unwrap();
+    assert_eq!(len(), validation_start.get());
+    assert_eq!(TapeScope::gradient_from(root).gradient(q), 1.);
+}
+
+#[test]
 fn monthly_zero_curve_and_bootstrap_tape_rollback_on_err_zero_leak() {
     use ql_ad::{Real, TapeScope, TapeVar};
     use ql_inflation::{DatedZciisAdHelper, bootstrap_monthly_zero_curve};
@@ -519,5 +584,132 @@ fn monthly_zero_curve_and_bootstrap_tape_rollback_on_err_zero_leak() {
 
     if let Some(mut tape) = guard.stop() {
         tape.clear();
+    }
+}
+
+#[test]
+fn nested_monthly_level_keeps_fourth_order_risk_when_seasonality_offsets_growth() {
+    use ql_ad::{Dual2, Jet1};
+    type J = Jet1<Jet1<Dual2<1>>>;
+    let end = d(2024, 7, 1);
+    let mut factors = [1.; 12];
+    factors[6] = 1. / 1.02;
+    factors[7] = 1.02;
+    let terms = MonthlyZeroTerms {
+        clock: DayCounter::Thirty360Euro,
+        seasonality: Some(MultiplicativeSeasonality::new(factors).unwrap()),
+        ..terms(false)
+    };
+    let rate = J::variable(Jet1::variable(Dual2::variable(0.0404, 0)));
+    let curve = MonthlyZeroCurve::new(terms, vec![base_month(), end], vec![rate; 2]).unwrap();
+    let level = curve.monthly_level(end).unwrap();
+    // 124 sqrt(1 + r) / 1.02 is flat in value at this quote.
+    close(level.v.v.val, 124., 1e-12);
+    close(
+        level.dv.dv.d2[0][0],
+        -124. * 15. / 16. / 1.0404_f64.powi(4),
+        1e-11,
+    );
+}
+
+#[test]
+fn nested_zero_quote_risk_matches_annual_growth_across_clocks() {
+    use ql_ad::{Dual2, Jet1, Real};
+    use ql_inflation::{DatedZciisAdHelper, bootstrap_monthly_zero_curve};
+
+    type J = Jet1<Dual2<1>>;
+    let start = d(2025, 1, 1);
+    let end = d(2026, 1, 1);
+    let base = d(2024, 10, 1);
+    let history =
+        MonthlyCpiHistory::try_new(&MonthlyCpiIndex::uk_rpi(), vec![(base, 124.)]).unwrap();
+    let helper = DatedZciisAdHelper::new(
+        trade(start, end, end, end, CpiInterpolation::Flat),
+        J::variable(Dual2::variable(0.03, 0)),
+        MonthlyZeroPillar::LastUsed,
+    )
+    .unwrap();
+    let disc = FlatForwardCurve::new(start, J::zero());
+    let dc = DayCounter::Act365Fixed;
+    let dates = SwapValuationDates::at(start);
+    let curve = bootstrap_monthly_zero_curve(
+        MonthlyZeroTerms {
+            reference_date: start,
+            base_month: base,
+            clock: DayCounter::Act360,
+            ..terms(false)
+        },
+        start,
+        &history,
+        &disc,
+        &dc,
+        dates,
+        std::slice::from_ref(&helper),
+        None,
+    )
+    .unwrap();
+    // (1 + z)^(365/360) = 1 + q.
+    let a = 360. / 365.;
+    let z = curve.rates()[1];
+    close(z.val(), 1.03_f64.powf(a) - 1., 1e-13);
+    close(
+        z.dv.d2[0][0],
+        a * (a - 1.) * (a - 2.) * 1.03_f64.powf(a - 3.),
+        1e-12,
+    );
+    let implied = helper
+        .implied_quote(&curve, start, &history, &disc, &dc, dates)
+        .unwrap();
+    close(implied.dv.val, 1., 1e-12);
+    close(implied.dv.d1[0], 0., 1e-12);
+    close(implied.dv.d2[0][0], 0., 1e-12);
+}
+
+#[test]
+fn a_one_year_flat_cpi_helper_reprices_tiny_growth_and_its_quote_delta() {
+    let as_of = d(2025, 1, 1);
+    let last = d(2026, 1, 1);
+    let base = d(2024, 10, 1);
+    let idx = MonthlyCpiIndex::uk_rpi();
+    let h = MonthlyCpiHistory::try_new(&idx, vec![(base, 100.)]).unwrap();
+    let z = DatedZciis::resolve(
+        idx,
+        DatedZciisTerms {
+            side: ZciisSide::PayFixed,
+            notional: 1.,
+            start: as_of,
+            maturity: last,
+            fixed_payment: last,
+            inflation_payment: last,
+            day_counter: DayCounter::Act365Fixed,
+            observation_lag_months: 3,
+            interpolation: CpiInterpolation::Flat,
+        },
+    )
+    .unwrap();
+    let m = MonthlyZciisMarket {
+        as_of,
+        history: &h,
+        discount: &FlatForwardCurve::new(as_of, 0.),
+        discount_clock: &DayCounter::Act365Fixed,
+        dates: SwapValuationDates::at(as_of),
+    };
+    let terms = MonthlyZeroTerms {
+        reference_date: as_of,
+        base_month: base,
+        base_cpi: 100.,
+        clock: DayCounter::Act365Fixed,
+        seasonality: None,
+        extrapolation: MonthlyZeroExtrapolation::Flat,
+    };
+    for quote in [-1e-20, 1e-20] {
+        let helper =
+            [DatedZciisRateHelper::new(z.clone(), quote, MonthlyZeroPillar::LastUsed).unwrap()];
+        let fit = MonthlyZciisCalibration::fit(terms.clone(), &m, &helper).unwrap();
+        close(fit.curve.rates()[1] / quote, 1., 1e-13);
+        let c = fit.with_quote_seeds(&[[1.]]).unwrap();
+        let implied = helper[0].implied_quote(&c, &m).unwrap();
+        close(implied.val / quote, 1., 1e-13);
+        close(implied.d[0], 1., 1e-13);
     }
 }

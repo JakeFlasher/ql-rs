@@ -129,7 +129,7 @@ impl<const F: usize> ConvertibleCrossFactorCurvatureReport<F> {
         }
     }
 }
-fn identities<T: SensitivityImScalar>(v: &mut [T; 10]) {
+pub(super) fn identities<T: SensitivityImScalar>(v: &mut [T; 10]) {
     v[5] = v[2] - v[3] + v[4];
     v[8] = v[0] - v[1] + v[5] + v[6];
     v[9] = v[7] - v[8];
@@ -564,6 +564,23 @@ pub(super) fn contract<T: SensitivityImScalar>(
     (value, gradient)
 }
 impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
+    // The joint sampler uses the longest law per entity, with the first
+    // trade retained on equal maturities.
+    fn longest_trade(&self, matches: impl Fn(usize) -> bool) -> Option<usize> {
+        let trades = &self.owner.trades;
+        (0..trades.len()).filter(|&i| matches(i)).reduce(|a, b| {
+            if trades[b].prepared.times().last() > trades[a].prepared.times().last() {
+                b
+            } else {
+                a
+            }
+        })
+    }
+
+    pub(super) fn equity_representative(&self, equity_id: &str) -> Option<usize> {
+        self.longest_trade(|i| self.owner.trades[i].equity_id == equity_id)
+    }
+
     fn path<T: SensitivityImScalar>(
         &self,
         p: usize,
@@ -574,21 +591,7 @@ impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
         let ne = outer[0].equity_states.len();
         let ni = outer[0].issuer_defaulted.len();
         let equities: Vec<_> = (0..ne)
-            .map(|e| {
-                o.trades
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| o.equity_indices[*i] == e)
-                    .reduce(|a, b| {
-                        if b.1.prepared.times().last() > a.1.prepared.times().last() {
-                            b
-                        } else {
-                            a
-                        }
-                    })
-                    .unwrap()
-                    .0
-            })
+            .map(|e| self.longest_trade(|i| o.equity_indices[i] == e).unwrap())
             .collect();
         let issuers: Vec<_> = (0..ni)
             .map(|m| {
@@ -1092,6 +1095,8 @@ pub struct ConvertibleHedgeInstrumentSpec {
     /// Positive cash paid per positive unit at inception.
     pub purchase_cash_per_unit: f64,
     pub execution: ConvertibleHedgeExecutionCost,
+    /// Stock and credit hedges must fit the matching equity or issuer's
+    /// simulation horizon. Rate hedges may use the full netting-set grid.
     pub maturity: f64,
     /// Payment times and accrual weights; final payment must be at maturity.
     pub payments: Vec<(f64, f64)>,
@@ -1102,23 +1107,18 @@ pub struct ConvertibleHedgeAxisSpec {
     pub quantities: Vec<f64>,
 }
 impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
-    fn hedge_equity(&self, h: &ConvertibleHedgeInstrumentSpec) -> Result<usize, AscotXvaError> {
-        let index = match &h.instrument {
+    fn hedge_source(&self, h: &ConvertibleHedgeInstrumentSpec) -> Result<usize, AscotXvaError> {
+        match &h.instrument {
             ConvertibleCrossFactorHedgeInstrument::EquitySpotUnit { equity_id }
-            | ConvertibleCrossFactorHedgeInstrument::EquityForwardProxy { equity_id, .. } => self
-                .owner
-                .trades
-                .iter()
-                .position(|t| t.equity_id == equity_id),
-            ConvertibleCrossFactorHedgeInstrument::IssuerHazardCdsProxy { issuer_id, .. } => self
-                .owner
-                .trades
-                .iter()
-                .position(|t| t.issuer_id == issuer_id),
+            | ConvertibleCrossFactorHedgeInstrument::EquityForwardProxy { equity_id, .. } => {
+                self.equity_representative(equity_id)
+            }
+            ConvertibleCrossFactorHedgeInstrument::IssuerHazardCdsProxy { issuer_id, .. } => {
+                self.longest_trade(|i| self.owner.trades[i].issuer_id == issuer_id)
+            }
             ConvertibleCrossFactorHedgeInstrument::DomesticRateSwapProxy { .. } => Some(0),
         }
-        .ok_or(netting_input("unknown hedge entity"))?;
-        Ok(index)
+        .ok_or(netting_input("unknown hedge entity"))
     }
     fn add_hedge<T: SensitivityImScalar>(
         &self,
@@ -1128,7 +1128,7 @@ impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
         h: &ConvertibleHedgeInstrumentSpec,
         quantity: f64,
     ) -> Result<(), AscotXvaError> {
-        let i = self.hedge_equity(h)?;
+        let i = self.hedge_source(h)?;
         let e = self.owner.equity_indices[i];
         let t = &self.owner.trades[i];
         let retained = |sim: usize| {
@@ -1156,9 +1156,10 @@ impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
                     loss_given_default,
                     ..
                 } => {
+                    // Settle at the intensity just before the hedge expires.
                     (q[2].exp()
                         * t.prepared
-                            .hazard_scale_at(self.owner.times[sim].min(h.maturity - f64::EPSILON))
+                            .hazard_scale_at(self.owner.times[sim].min(h.maturity.next_down()))
                         - strike_intensity)
                         * loss_given_default
                 }
@@ -1190,42 +1191,44 @@ impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
                 .map(|(_, w)| w)
                 .sum();
             let value = payoff(sim) * remaining;
-            let native = match &h.instrument {
+            // These proxies are linear in the levels. Derive log risk from
+            // the level slopes so zero intensity never requires a division.
+            let (spot_slope, rate_slope, intensity_slope) = match h.instrument {
                 ConvertibleCrossFactorHedgeInstrument::EquitySpotUnit { .. }
-                | ConvertibleCrossFactorHedgeInstrument::EquityForwardProxy { .. } => [
-                    q[0].exp() * (remaining * retained(sim)),
-                    T::zero(),
-                    T::zero(),
-                ],
+                | ConvertibleCrossFactorHedgeInstrument::EquityForwardProxy { .. } => {
+                    (retained(sim), 0., 0.)
+                }
                 ConvertibleCrossFactorHedgeInstrument::DomesticRateSwapProxy {
                     dv01_scale, ..
-                } => [T::zero(), T::from_f64(dv01_scale * remaining), T::zero()],
+                } => (0., dv01_scale, 0.),
                 ConvertibleCrossFactorHedgeInstrument::IssuerHazardCdsProxy {
                     loss_given_default,
                     ..
-                } => [
-                    T::zero(),
-                    T::zero(),
-                    q[2].exp()
-                        * (t.prepared.hazard_scale_at(time) * loss_given_default * remaining),
-                ],
+                } => (0., 0., loss_given_default),
             };
             let factors = self
                 .mapping
                 .iter()
                 .map(|f| match f {
-                    ConvertibleImFactorMapping::EquityLogSpot(id) if id == t.equity_id => native[0],
-                    ConvertibleImFactorMapping::EquitySpotDelta(id) if id == t.equity_id => {
-                        native[0] / q[0].exp()
-                    }
-                    ConvertibleImFactorMapping::DomesticRateState => native[1],
-                    ConvertibleImFactorMapping::IssuerLogHazard(id) if id == t.issuer_id => {
-                        native[2]
-                    }
-                    ConvertibleImFactorMapping::IssuerHazardIntensity(id)
-                        if id == t.issuer_id && remaining != 0.0 =>
+                    ConvertibleImFactorMapping::EquityLogSpot(id)
+                        if id == t.equity_id && spot_slope != 0. =>
                     {
-                        native[2] / (q[2].exp() * t.prepared.hazard_scale_at(time))
+                        q[0].exp() * (remaining * spot_slope)
+                    }
+                    ConvertibleImFactorMapping::EquitySpotDelta(id) if id == t.equity_id => {
+                        T::from_f64(remaining * spot_slope)
+                    }
+                    ConvertibleImFactorMapping::DomesticRateState => {
+                        T::from_f64(rate_slope * remaining)
+                    }
+                    ConvertibleImFactorMapping::IssuerLogHazard(id)
+                        if id == t.issuer_id && intensity_slope != 0. =>
+                    {
+                        q[2].exp()
+                            * (t.prepared.hazard_scale_at(time) * intensity_slope * remaining)
+                    }
+                    ConvertibleImFactorMapping::IssuerHazardIntensity(id) if id == t.issuer_id => {
+                        T::from_f64(intensity_slope * remaining)
                     }
                     _ => T::zero(),
                 })
@@ -1246,6 +1249,8 @@ impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
         Ok(())
     }
 }
+/// Scenarios may stress market data and models while retaining each
+/// trade's legal set, issuer, equity, payoff and face amount.
 pub struct ConvertibleCompressionHedgeScenario<'a, const F: usize> {
     pub scenario_id: &'a str,
     pub sets: &'a [PreparedConvertibleCrossFactorCache<'a, F>],
@@ -1548,6 +1553,9 @@ pub fn prepare_convertible_compression_and_hedge_grid<'a, const F: usize>(
                     .zip(&sets[k].owner.trades)
                     .any(|(a, b)| {
                         a.trade_id != b.trade_id
+                            || a.issuer_id != b.issuer_id
+                            || a.equity_id != b.equity_id
+                            || a.payoff != b.payoff
                             || a.signed_face_notional != b.signed_face_notional
                             || a.prepared.contract() != b.prepared.contract()
                     })
@@ -1656,7 +1664,14 @@ pub fn prepare_convertible_compression_and_hedge_grid<'a, const F: usize>(
             .ok_or(netting_input("unknown hedge legal set"))?;
         for scene in scenes {
             let set = &scene.sets[s];
-            set.hedge_equity(h)?;
+            let source = set.hedge_source(h)?;
+            if !matches!(
+                h.instrument,
+                ConvertibleCrossFactorHedgeInstrument::DomesticRateSwapProxy { .. }
+            ) && h.maturity > *set.owner.trades[source].prepared.times().last().unwrap()
+            {
+                return Err(netting_input("hedge exceeds prepared entity horizon"));
+            }
             if h.payments.iter().any(|(t, _)| !set.owner.times.contains(t)) {
                 return Err(netting_input(
                     "hedge payments require prepared native times",
@@ -1814,16 +1829,13 @@ fn solve_grid<const F: usize>(
             lots[j] = (index % n) as u64;
             index /= n;
         }
-        let mut used = original
-            .iter()
-            .map(|r| vec![0.0; r.len()])
-            .collect::<Vec<_>>();
+        let mut used = empty_orders(&original);
         let (mut cash, mut fees, mut gross) = (0.0, 0.0, 0.0);
         let mut unwinds = Vec::new();
         for (i, l) in g.legs.iter().enumerate() {
             let (s, t) = g.bindings[i];
             let face = lots[i] as f64 * l.face_per_lot * original[s][t].signum();
-            used[s][t] += face;
+            used[s][t].add(face);
             let settlement = face * l.cash_price_per_face;
             cash += settlement;
             fees += l.execution.at(-face);
@@ -1842,23 +1854,14 @@ fn solve_grid<const F: usize>(
             fees += h.hedge.execution.at(q);
         }
         if [cash, fees, gross, purchase].iter().any(|x| !x.is_finite())
-            || used.iter().flatten().any(|x| !x.is_finite())
+            || used.iter().flatten().any(|x| !x.total.is_finite())
         {
             return Err(netting_input("compression/hedge cash overflow"));
         }
-        if used
-            .iter()
-            .zip(&original)
-            .any(|(a, b)| a.iter().zip(b).any(|(u, q)| u.abs() > q.abs()))
-            || g.groups.iter().any(|gr| !preserves_claim(gr, &unwinds))
-        {
+        let (remaining, feasible) = retained_positions(&used, &original);
+        if !feasible || g.groups.iter().any(|gr| !preserves_claim(gr, &unwinds)) {
             continue;
         }
-        let remaining: Vec<Vec<_>> = original
-            .iter()
-            .zip(&used)
-            .map(|(r, u)| r.iter().zip(u).map(|(r, u)| r - u).collect())
-            .collect();
         let mut profiles = Vec::new();
         let mut values = Vec::new();
         for (scenario_idx, scene) in g.scenes.iter().enumerate() {

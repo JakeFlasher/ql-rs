@@ -15,15 +15,20 @@
 //!    subordinated / kicker fees, expected losses, fair spreads, and exact cashflow conservation.
 
 use crate::{DefaultProbabilityTermStructure, SurvivalProbabilityCurve};
-use ql_ad::{Jet2Term, Real, ScaledJetCoeff, TapeScope, try_ift_lift_1d};
-use ql_curves::YieldTermStructure;
+use ql_ad::{
+    Dual, Jet2Term, Real, ScaledJetCoeff, TapeScope, try_ift_lift_1d_fallible,
+    try_ift_lift_1d_iterated,
+};
+use ql_curves::{YieldTermStructure, curve_time};
+use ql_instruments::try_lift_cashflow_rate;
 use ql_math::quadrature::gauss_legendre;
-use ql_math::sample_moments::AntitheticStats;
+use ql_math::sample_moments::{AntitheticMean, AntitheticStats, OrderedSum};
 use ql_math::{
     PhiloxRng, brent_solve, inv_norm_cdf_f64, normal_log_cdf, normal_mills_ratio,
-    probabilist_gauss_hermite,
+    probabilist_gauss_hermite, solve_monotone_spread_brent, try_brent_solve,
 };
-use ql_time::{Date, DayCounter};
+use ql_time::{Date, DayCounter, MAX_SCHEDULE_PERIODS};
+use ql_vol::gaussian_exposure::{GaussianTerm, gaussian_exposure_pair, net_value};
 use thiserror::Error;
 
 const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
@@ -69,7 +74,7 @@ fn yf(dc: &DayCounter, a: Date, b: Date) -> f64 {
     dc.year_fraction(a, b, None, None)
 }
 fn mid_date(a: Date, b: Date) -> Date {
-    Date::from_days(a.days() + (b.days() - a.days()) / 2)
+    Date::from_days(a.days() + (a.days().abs_diff(b.days()) / 2) as i32)
 }
 fn is_inc(d: &[Date]) -> bool {
     d.windows(2).all(|w| w[1] > w[0])
@@ -107,172 +112,63 @@ fn hw_sigma_x<T: Real>(a: T, sigma: T, t: f64) -> T {
     }
 }
 
-/// Exact Bachelier call `E[max(mean + std_dev * Z, 0)]`, AD-safe at `std_dev == 0`.
 fn bachelier_call_zero_strike<T: Real>(mean: T, std_dev: T) -> T {
-    let (m, s) = (mean.val(), std_dev.val());
-    if s <= 0.0 {
-        return if m > 0.0 {
-            mean
-        } else if m < 0.0 {
-            T::zero()
-        } else {
-            std_dev * INV_SQRT_2PI
-        };
-    }
-    let d = mean / std_dev;
-    if d.val() > 38.0 {
-        mean
-    } else if d.val() < -38.0 {
-        T::zero()
-    } else {
-        mean * d.norm_cdf() + std_dev * d.norm_pdf()
-    }
+    ql_vol::bachelier_price(mean, T::zero(), std_dev, T::one(), T::one(), true)
 }
 
-fn coalesce_hw_terms<T: Real>(mut raw: Vec<HwTerm<T>>) -> Vec<HwTerm<T>> {
-    raw.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut out: Vec<HwTerm<T>> = Vec::with_capacity(raw.len());
-    for (t, c, sig) in raw {
-        if let Some(last) = out.last_mut()
-            && (t - last.0).abs() <= 1e-12 * last.0.abs().max(1.0)
-        {
-            last.1 += c;
-        } else {
-            out.push((t, c, sig));
+// Keep the first date and its metadata when coincident cashflows are
+// netted. A zero CLS bucket still identifies the end of a protection period.
+fn coalesce<T: Real, U>(mut rows: Vec<(f64, T, U)>) -> Vec<(f64, T, U)> {
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = Vec::with_capacity(rows.len());
+    let mut rows = rows.into_iter().peekable();
+    while let Some((t, c, meta)) = rows.next() {
+        let mut sum = OrderedSum::default();
+        sum.add(c);
+        while let Some((_, v, _)) = rows.next_if(|x| (x.0 - t).abs() <= 1e-12 * t.abs().max(1.)) {
+            sum.add(v);
         }
+        out.push((t, sum.value(), meta));
     }
+    out
+}
+
+fn coalesce_hw_terms<T: Real>(raw: Vec<HwTerm<T>>) -> Vec<HwTerm<T>> {
+    let mut out = coalesce(raw);
     out.retain(|(_, c, _)| {
-        c.val() != 0.0 || c.has_nonzero_derivative_lanes() || !c.all_lanes_finite()
+        c.val() != 0. || c.has_nonzero_derivative_lanes() || !c.all_lanes_finite()
     });
     out
 }
 
-/// Exact Jamshidian (and multi-root piecewise Jamshidian) evaluator for
-/// `E[max(sum_k c_k * exp(-sigma_k * Z - 0.5 * sigma_k^2), 0)]`, smoothly reducing to
-/// exact Bachelier as `max(sigma_k) -> 0`.
+/// Positive exposure of discounted Gaussian bond cashflows.
 fn eval_jamshidian_positive_part<T: Real>(terms: &[HwTerm<T>]) -> Res<T> {
-    if terms.is_empty() {
+    let cash: Vec<_> = terms
+        .iter()
+        .map(|&(_, pv, vol)| GaussianTerm { pv, vol })
+        .collect();
+    ensure!(
+        cash.iter()
+            .all(|t| t.pv.all_lanes_finite() && t.vol.all_lanes_finite()),
+        NonFin("non-finite Jamshidian term")
+    );
+    if cash.iter().all(|t| t.pv.val() >= 0.) {
+        return Ok(net_value(&cash));
+    }
+    if cash.iter().all(|t| t.pv.val() <= 0.) {
         return Ok(T::zero());
     }
-    let (mut fwd_val, mut lin_vol) = (T::zero(), T::zero());
-    let (mut max_sig, mut min_sig, mut all_ge, mut all_le) = (0.0_f64, f64::INFINITY, true, true);
-    let mut first_nz: Option<usize> = None;
-    for (i, &(_, c, s)) in terms.iter().enumerate() {
-        ensure!(
-            c.all_lanes_finite() && s.all_lanes_finite(),
-            NonFin("non-finite Jamshidian term")
-        );
-        fwd_val += c;
-        lin_vol += c * s;
-        let cv = c.val();
-        if cv != 0.0 {
-            first_nz.get_or_insert(i);
-            max_sig = max_sig.max(s.val());
-            min_sig = min_sig.min(s.val());
-        }
-        all_ge &= cv >= 0.0;
-        all_le &= cv <= 0.0;
+    if cash.iter().all(|t| t.vol.val() == 0.) {
+        // At the deterministic ATM tie retain the RPA right-hand vega.
+        let linear = cash.iter().fold(T::zero(), |v, t| v + t.pv * t.vol);
+        return Ok(bachelier_call_zero_strike(net_value(&cash), linear.abs()));
     }
-    if all_ge {
-        return Ok(fwd_val);
-    }
-    if all_le {
-        return Ok(T::zero());
-    }
-    let span = (max_sig - min_sig).max(0.0);
-    if max_sig < 1e-8 || span < 1e-12 {
-        return Ok(bachelier_call_zero_strike(fwd_val, lin_vol.abs()));
-    }
-
-    let i0 = first_nz.unwrap();
-    let (s0, s0_v) = (terms[i0].2, terms[i0].2.val());
-    let z_bound = 38.0_f64.min(300.0 / span.max(1e-6));
-    let eval_f64 = |z: f64| {
-        terms.iter().fold(0.0, |acc, &(_, c, s)| {
-            let cv = c.val();
-            if cv == 0.0 {
-                return acc;
-            }
-            let sv = s.val();
-            acc + cv * (-(sv - s0_v) * z - 0.5 * (sv * sv - s0_v * s0_v)).exp()
-        })
-    };
-    let eval_ad = |z: T| {
-        terms
-            .iter()
-            .fold((T::zero(), T::zero(), 0.0), |(v, d1, d2), &(_, c, s)| {
-                let ds = s - s0;
-                let tm = c * (-ds * z - (s * s - s0 * s0) * 0.5).exp();
-                (v + tm, d1 - tm * ds, d2 + tm.val() * ds.val() * ds.val())
-            })
-    };
-    let lift = |zs: f64| {
-        let zc = T::from_f64(zs);
-        let (_, sl, cv) = eval_ad(zc);
-        try_ift_lift_1d(zs, |zt| eval_ad(zt).0, sl, cv).unwrap_or(zc)
-    };
-
-    let c0_v = terms[i0].1.val();
-    let mono = (c0_v > 0.0 && terms[i0 + 1..].iter().all(|(_, c, _)| c.val() <= 0.0))
-        || (c0_v < 0.0 && terms[i0 + 1..].iter().all(|(_, c, _)| c.val() >= 0.0));
-    let mut roots: Vec<(f64, T)> = Vec::new();
-    if mono {
-        let (rl, rh) = (eval_f64(-z_bound), eval_f64(z_bound));
-        if rl >= 0.0 && rh >= 0.0 {
-            return Ok(fwd_val);
-        }
-        if rl <= 0.0 && rh <= 0.0 {
-            return Ok(T::zero());
-        }
-        let zs = brent_solve(eval_f64, -z_bound, z_bound, 1e-14, 200)
-            .map_err(|e| Solv(e.to_string()))?;
-        roots.push((zs, lift(zs)));
-    } else {
-        const N_SCAN: usize = 160;
-        let dz = (2.0 * z_bound) / N_SCAN as f64;
-        let (mut pz, mut pv) = (-z_bound, eval_f64(-z_bound));
-        for i in 1..=N_SCAN {
-            let (cz, cv) = (-z_bound + i as f64 * dz, eval_f64(-z_bound + i as f64 * dz));
-            if pv == 0.0 {
-                roots.push((pz, lift(pz)));
-            } else if (pv > 0.0) != (cv > 0.0) {
-                let zs =
-                    brent_solve(eval_f64, pz, cz, 1e-14, 200).map_err(|e| Solv(e.to_string()))?;
-                roots.push((zs, lift(zs)));
-            }
-            (pz, pv) = (cz, cv);
-        }
-        if roots.is_empty() {
-            return Ok(if eval_f64(0.0) > 0.0 {
-                fwd_val
-            } else {
-                T::zero()
-            });
-        }
-    }
-
-    let mut total = T::zero();
-    for seg in 0..=roots.len() {
-        let probe = match seg {
-            0 => roots[0].0 - 0.5,
-            s if s == roots.len() => roots[s - 1].0 + 0.5,
-            s => 0.5 * (roots[s - 1].0 + roots[s].0),
-        };
-        if eval_f64(probe) <= 0.0 {
-            continue;
-        }
-        for &(_, c, s) in terms {
-            let hi = roots.get(seg).map_or(T::one(), |r| (r.1 + s).norm_cdf());
-            let lo = seg
-                .checked_sub(1)
-                .map_or(T::zero(), |i| (roots[i].1 + s).norm_cdf());
-            total += c * (hi - lo);
-        }
-    }
-    Ok(total)
+    gaussian_exposure_pair(&cash)
+        .map(|p| p.0)
+        .map_err(|e| Solv(e.to_string()))
 }
 
-/// Solve fixed-rate bond yield `y` (compounded `freq`/yr) via Brent + `try_ift_lift_1d`.
+/// Solve fixed-rate bond yield `y` compounded `freq` times per year.
 fn solve_bond_yield_and_dv01<T: Real>(
     taus: &[f64],
     unit_cfs: &[T],
@@ -287,35 +183,42 @@ fn solve_bond_yield_and_dv01<T: Real>(
     ensure!(ok_pos(dirty_price), NonFin("non-positive bond dirty price"));
     let f = f64::from(freq);
     let pv_f64 = |y: f64| {
-        let base = 1.0 + y / f;
-        taus.iter()
-            .zip(unit_cfs)
-            .fold(0.0, |s, (&tau, &cf)| s + cf.val() * base.powf(-f * tau))
-            - dirty_price.val()
+        let growth = (y / f).ln_1p();
+        taus.iter().zip(unit_cfs).fold(0.0, |s, (&tau, &cf)| {
+            s + cf.val() * (growth * (-f * tau)).exp()
+        }) - dirty_price.val()
     };
-    let (lo, mut hi) = (-f + 1e-4, 1.0_f64);
-    while hi < 100.0 && pv_f64(hi) > 0.0 {
-        hi *= 2.0;
-    }
-    ensure!(
-        pv_f64(lo) >= 0.0 && pv_f64(hi) <= 0.0,
-        Solv("bond yield root not bracketed".into())
-    );
-    let y_star = brent_solve(pv_f64, lo, hi, 1e-14, 200).map_err(|e| Solv(e.to_string()))?;
+    // Expand from par. Trial prices near the pole at -f overflow for long bonds.
+    let at_zero = pv_f64(0.);
+    let y_star = solve_monotone_spread_brent(
+        at_zero,
+        at_zero.signum(),
+        200,
+        Solv("bond yield root not bracketed".into()),
+        |y| Ok((y > -f).then(|| pv_f64(y))),
+    )?;
 
     let eval_pv = |y: T| {
         let base = T::one() + y / f;
+        let growth = (y / f).ln_1p();
         let (mut pv, mut dp, mut d2p) = (T::zero(), T::zero(), 0.0_f64);
         for (&tau, &cf) in taus.iter().zip(unit_cfs) {
-            let tm = cf * base.powf(-f * tau);
+            let tm = cf * (growth * (-f * tau)).exp();
             pv += tm;
             dp -= tm * (T::from_f64(tau) / base);
             d2p += tm.val() * tau * (tau + 1.0 / f) / (base.val() * base.val());
         }
         (pv - dirty_price, dp, d2p)
     };
-    let (_, sl, cv) = eval_pv(T::from_f64(y_star));
-    let y_t = try_ift_lift_1d(y_star, |y| eval_pv(y).0, sl, cv).map_err(|e| Solv(e.to_string()))?;
+    let (residual, sl, cv) = eval_pv(T::from_f64(y_star));
+    let y_t = try_lift_cashflow_rate(
+        y_star,
+        || residual,
+        sl,
+        cv,
+        |y| Ok(eval_pv(y).0),
+        |e| Solv(e.to_string()),
+    )?;
     let dv01 = (dirty_price - T::from_f64(accrued_per_unit)) * (-eval_pv(y_t).1 / dirty_price);
     Ok((y_t, dv01))
 }
@@ -384,6 +287,7 @@ fn validate_rpa_common<T: Real>(
 /// Configuration for RPA monitoring-grid discretization and curve day-count clock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RpaEngineConfig {
+    /// Refine long gaps by inserting at most one million extra monitoring dates.
     pub max_gap_days: Option<u32>,
     pub expiry_position: RpaOptionExpiryPosition,
     pub day_counter: DayCounter,
@@ -418,6 +322,7 @@ pub enum RpaUnderlyingCashflow<T: Real = f64> {
         gearing: T,
         spread: T,
         accrual_fraction: f64,
+        /// Required for live index exposure once the accrual period ended before valuation.
         known_fixing: Option<T>,
     },
     Simple {
@@ -646,7 +551,7 @@ fn price_rpa_fees<
         if c.payment_date <= as_of {
             continue;
         }
-        let tp = yf(dc, as_of, c.payment_date);
+        let tp = curve_time(dc, as_of, c.payment_date);
         let us = c.notional
             * yf(&c.day_counter, c.accrual_start, c.accrual_end)
             * checked_df(disc, tp)?
@@ -658,8 +563,12 @@ fn price_rpa_fees<
             let m = mid_date(es, c.accrual_end);
             let ua = c.notional
                 * yf(&c.day_counter, c.accrual_start, m)
-                * checked_df(disc, yf(dc, as_of, m))?
-                * checked_dp(cred, yf(dc, as_of, es), yf(dc, as_of, c.accrual_end))?;
+                * checked_df(disc, curve_time(dc, as_of, m))?
+                * checked_dp(
+                    cred,
+                    curve_time(dc, as_of, es),
+                    curve_time(dc, as_of, c.accrual_end),
+                )?;
             acc += ua * c.fee_rate;
             ann += ua;
         }
@@ -668,7 +577,7 @@ fn price_rpa_fees<
     if let Some((ud, ua)) = upfront {
         ensure!(ua.all_lanes_finite(), Inv("non-finite upfront fee"));
         if ud >= as_of {
-            let tu = yf(dc, as_of, ud);
+            let tu = curve_time(dc, as_of, ud);
             let su = if tu > 0.0 {
                 checked_surv(cred, tu)?
             } else {
@@ -690,34 +599,38 @@ fn build_rpa_grid<T: Real>(
         return Ok(Vec::new());
     }
     let mut dates = vec![s, pe];
-    dates.extend(
-        rpa.underlying_legs
-            .iter()
-            .flat_map(|l| &l.cashflows)
-            .filter_map(|cf| {
-                let d = cf.dates().1;
-                (d > s && d < pe).then_some(d)
-            }),
-    );
+    for cf in rpa.underlying_legs.iter().flat_map(|l| &l.cashflows) {
+        let (payment, end) = cf.dates();
+        dates.extend([payment, end].into_iter().filter(|&d| d > s && d < pe));
+    }
+    if let Some(ex) = rpa.exercise
+        && ex.exercise_date > s
+        && ex.exercise_date < pe
+    {
+        dates.push(ex.exercise_date);
+    }
     dates.sort();
     dates.dedup();
     if let Some(gap) = max_gap {
         ensure!(gap > 0, Inv("max_gap_days must be >= 1"));
-        let mg = i32::try_from(gap).map_err(|_| Inv("max_gap_days overflow"))?;
-        for _ in 0..100 {
-            let (mut refd, mut ins) = (Vec::with_capacity(dates.len() * 2), false);
+        ensure!(i32::try_from(gap).is_ok(), Inv("max_gap_days overflow"));
+        let mut budget = MAX_SCHEDULE_PERIODS;
+        while dates
+            .windows(2)
+            .any(|w| w[1].days().abs_diff(w[0].days()) > gap)
+        {
+            let mut refined = Vec::with_capacity(dates.len() + dates.len().min(budget));
             for w in dates.windows(2) {
-                refd.push(w[0]);
-                if w[1].days() - w[0].days() > mg {
-                    refd.push(mid_date(w[0], w[1]));
-                    ins = true;
+                refined.push(w[0]);
+                if w[1].days().abs_diff(w[0].days()) > gap {
+                    budget = budget
+                        .checked_sub(1)
+                        .ok_or(Inv("too many RPA monitoring dates"))?;
+                    refined.push(mid_date(w[0], w[1]));
                 }
             }
-            refd.extend(dates.last().copied());
-            dates = refd;
-            if !ins {
-                break;
-            }
+            refined.push(pe);
+            dates = refined;
         }
     }
     Ok(dates)
@@ -742,7 +655,7 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
         for leg in self.legs {
             let sgn = if leg.is_payer { -T::one() } else { T::one() };
             for cf in &leg.cashflows {
-                let tp = yf(self.dc, self.as_of, cf.dates().0);
+                let tp = curve_time(self.dc, self.as_of, cf.dates().0);
                 if tp <= t_exp + 1e-12 {
                     continue;
                 }
@@ -763,7 +676,7 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
                         let c = sgn * n * r * af * dfp;
                         let a_cf = n * af * dfp;
                         terms.push((tp, c, sig(tp)));
-                        ann_terms.push((tp, -sgn * a_cf));
+                        ann_terms.push((tp, -sgn * a_cf, ()));
                     }
                     FloatingCoupon {
                         accrual_start: s,
@@ -787,8 +700,17 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
                             ensure!(fix.all_lanes_finite(), Inv("non-finite floating fixing"));
                             let c = sgn * n * (g * fix + sp) * af * dfp;
                             terms.push((tp, c, sig(tp)));
+                        } else if g.val() == 0. && !g.has_nonzero_derivative_lanes() {
+                            terms.push((tp, sgn * n * sp * af * dfp, sig(tp)));
                         } else {
-                            let (ts, te) = (yf(self.dc, self.as_of, s), yf(self.dc, self.as_of, e));
+                            ensure!(
+                                e >= self.as_of,
+                                Inv("missing realized floating coupon fixing")
+                            );
+                            let (ts, te) = (
+                                curve_time(self.dc, self.as_of, s),
+                                curve_time(self.dc, self.as_of, e),
+                            );
                             let r = checked_df(self.fwd, ts.max(0.0))?
                                 / checked_df(self.fwd, te.max(0.0))?;
                             let (cs, ce) = (sgn * n * g * r * dfp, sgn * n * (sp * af - g) * dfp);
@@ -806,41 +728,24 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
             }
         }
         let terms = coalesce_hw_terms(terms);
-        let fpv = terms.iter().fold(T::zero(), |acc, &(_, c, _)| acc + c);
-        ann_terms.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut ann_s = T::zero();
-        let mut i = 0;
-        while i < ann_terms.len() {
-            let t0 = ann_terms[i].0;
-            let mut sum_t = ann_terms[i].1;
-            i += 1;
-            while i < ann_terms.len() && (ann_terms[i].0 - t0).abs() <= 1e-12 * t0.abs().max(1.0) {
-                sum_t += ann_terms[i].1;
-                i += 1;
+        let sum = |rows: &[(f64, T, T)]| {
+            let mut s = OrderedSum::default();
+            for &(_, v, _) in rows {
+                s.add(v);
             }
-            ann_s += sum_t;
+            s.value()
+        };
+        let fpv = sum(&terms);
+        let mut ann = OrderedSum::default();
+        for (_, v, _) in coalesce(ann_terms) {
+            ann.add(v);
         }
+        let ann_s = ann.value();
         Ok((terms, fpv, ann_s))
     }
 
-    fn exercise_hw(
-        &self,
-        t_exp: f64,
-        ex: RpaEuropeanExercise<T>,
-        naked: bool,
-        a: T,
-        sig: T,
-    ) -> Res<T> {
-        let t_ex = yf(self.dc, self.as_of, ex.exercise_date);
-        if naked {
-            if t_exp > t_ex + 1e-12 || t_ex <= 0.0 || !ex.is_long {
-                return Ok(T::zero());
-            }
-            let (mut t, _, _) = self.terms(t_ex, Some((a, sig)))?;
-            let df_ex = checked_df(self.disc, t_ex)?;
-            t.push((t_ex, ex.rebate * df_ex, T::zero()));
-            return eval_jamshidian_positive_part(&coalesce_hw_terms(t));
-        }
+    fn exercise_hw(&self, t_exp: f64, ex: RpaEuropeanExercise<T>, a: T, sig: T) -> Res<T> {
+        let t_ex = curve_time(self.dc, self.as_of, ex.exercise_date);
         if t_exp >= t_ex - 1e-12 {
             let (t, _, _) = self.terms(t_exp, Some((a, sig)))?;
             return eval_jamshidian_positive_part(&t);
@@ -890,7 +795,7 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
     }
 
     fn exercise_bachelier(&self, t_exp: f64, ex: RpaEuropeanExercise<T>, normal_vol: T) -> Res<T> {
-        let t_ex = yf(self.dc, self.as_of, ex.exercise_date);
+        let t_ex = curve_time(self.dc, self.as_of, ex.exercise_date);
         let te = t_exp.max(0.0);
         if t_exp >= t_ex - 1e-12 {
             let (_, fpv, ann_s) = self.terms(te, None)?;
@@ -924,21 +829,6 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
             let cm = -ls * (fpv_ex + a2_s1 * z) + reb_pv;
             sv + ls * bachelier_call_zero_strike(cm, std2)
         };
-        let eval_h_derivs = |z: T| -> (T, f64) {
-            let d = (-ls * (fpv_ex + a2_s1 * z) + reb_pv) / std2;
-            let dv = d.val();
-            let (cdf, pdf_f) = if dv > 38.0 {
-                (T::one(), 0.0)
-            } else if dv < -38.0 {
-                (T::zero(), 0.0)
-            } else {
-                (d.norm_cdf(), d.norm_pdf().val())
-            };
-            let hp = a1_s1 - a2_s1 * cdf;
-            let hpp = ls_f * (a2_s1.val() * a2_s1.val() / std2.val()) * pdf_f;
-            (hp, hpp)
-        };
-
         let (fpv1_v, fpv2_v, reb_v) = (fpv_exp.val(), fpv_ex.val(), reb_pv.val());
         let (a1s1_v, a2s1_v, std2_v) = (a1_s1.val(), a2_s1.val(), std2.val());
         let h_f64 = |z: f64| -> f64 {
@@ -975,9 +865,8 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
             let (hl, hr) = (h_f64(l), h_f64(r));
             if (hl > 0.0 && hr < 0.0) || (hl < 0.0 && hr > 0.0) {
                 let zs = brent_solve(h_f64, l, r, 1e-14, 200).map_err(|e| Solv(e.to_string()))?;
-                let zc = T::from_f64(zs);
-                let (hp, hpp) = eval_h_derivs(zc);
-                let zt = try_ift_lift_1d(zs, eval_h, hp, hpp).unwrap_or(zc);
+                let zt = try_ift_lift_1d_iterated(zs, hp_f64(zs), eval_h)
+                    .map_err(|e| Solv(e.to_string()))?;
                 knots.push((zs, zt));
             }
         }
@@ -1066,7 +955,7 @@ where
             (discount, credit, dc),
         )?;
         let gdates = build_rpa_grid(as_of, rpa, config.max_gap_days)?;
-        let gtimes: Vec<f64> = gdates.iter().map(|&d| yf(dc, as_of, d)).collect();
+        let gtimes: Vec<f64> = gdates.iter().map(|&d| curve_time(dc, as_of, d)).collect();
         let env = SwapEnv {
             as_of,
             legs: &rpa.underlying_legs,
@@ -1075,6 +964,35 @@ where
             dc,
         };
 
+        // Before exercise the time-zero value of a standalone long option is
+        // constant. A default in an interval starting at exercise sees no option.
+        let mut naked = (0., T::zero());
+        if rpa.naked_option
+            && let Some(ex) = rpa.exercise.filter(|ex| ex.is_long)
+        {
+            let t = curve_time(dc, as_of, ex.exercise_date);
+            if gtimes.first().is_some_and(|&start| start < t) {
+                let rebate = ex.rebate * checked_df(discount, t)?;
+                let value = match *model {
+                    RpaModel::HullWhite1F {
+                        mean_reversion,
+                        volatility,
+                    } => {
+                        let (mut terms, _, _) = env.terms(t, Some((mean_reversion, volatility)))?;
+                        terms.push((t, rebate, T::zero()));
+                        eval_jamshidian_positive_part(&coalesce_hw_terms(terms))?
+                    }
+                    RpaModel::BachelierNormal { normal_vol } => {
+                        let (_, fpv, ann_s) = env.terms(t, None)?;
+                        bachelier_call_zero_strike(
+                            fpv + rebate,
+                            ann_s.abs() * normal_vol * t.sqrt(),
+                        )
+                    }
+                };
+                naked = (t, value);
+            }
+        }
         let (mut opt_pvs, mut int_dps, mut ee_sum) = (Vec::new(), Vec::new(), T::zero());
         for w in gtimes.windows(2) {
             let t_exp = match config.expiry_position {
@@ -1082,43 +1000,25 @@ where
                 RpaOptionExpiryPosition::Left => w[0],
             };
             let dp = checked_dp(credit, w[0], w[1])?;
-            let v_opt = if rpa.naked_option && rpa.exercise.is_none() {
-                T::zero()
+            let v_opt = if rpa.naked_option {
+                if w[0] < naked.0 { naked.1 } else { T::zero() }
             } else {
                 match *model {
                     RpaModel::HullWhite1F {
                         mean_reversion: a,
                         volatility: v,
                     } => match rpa.exercise {
-                        Some(ex) => env.exercise_hw(t_exp, ex, rpa.naked_option, a, v)?,
+                        Some(ex) => env.exercise_hw(t_exp, ex, a, v)?,
                         None => eval_jamshidian_positive_part(&env.terms(t_exp, Some((a, v)))?.0)?,
                     },
-                    RpaModel::BachelierNormal { normal_vol } => {
-                        match (rpa.naked_option, rpa.exercise) {
-                            (false, Some(ex)) => env.exercise_bachelier(t_exp, ex, normal_vol)?,
-                            (true, Some(ex)) => {
-                                let t = yf(dc, as_of, ex.exercise_date);
-                                if t_exp > t + 1e-12 || t <= 0.0 || !ex.is_long {
-                                    T::zero()
-                                } else {
-                                    let reb_pv = ex.rebate * checked_df(discount, t)?;
-                                    let (_, fpv, ann_s) = env.terms(t, None)?;
-                                    bachelier_call_zero_strike(
-                                        fpv + reb_pv,
-                                        ann_s.abs() * normal_vol * t.sqrt(),
-                                    )
-                                }
-                            }
-                            _ => {
-                                let te = t_exp.max(0.0);
-                                let (_, fpv, ann_s) = env.terms(te, None)?;
-                                bachelier_call_zero_strike(
-                                    fpv,
-                                    ann_s.abs() * normal_vol * te.sqrt(),
-                                )
-                            }
+                    RpaModel::BachelierNormal { normal_vol } => match rpa.exercise {
+                        Some(ex) => env.exercise_bachelier(t_exp, ex, normal_vol)?,
+                        None => {
+                            let te = t_exp.max(0.);
+                            let (_, fpv, ann_s) = env.terms(te, None)?;
+                            bachelier_call_zero_strike(fpv, ann_s.abs() * normal_vol * te.sqrt())
                         }
-                    }
+                    },
                 }
             };
             ensure!(
@@ -1180,7 +1080,7 @@ pub struct TreasuryLockRpa<T: Real = f64> {
 }
 
 impl<T: Real> TreasuryLockRpa<T> {
-    /// Construct a Treasury-Lock RPA referencing a semiannual fixed-rate Treasury bond.
+    /// Construct a Treasury-Lock RPA with up to one million semiannual bond coupons.
     #[allow(clippy::too_many_arguments)]
     pub fn from_semiannual_treasury(
         bond_notional: T,
@@ -1201,12 +1101,23 @@ impl<T: Real> TreasuryLockRpa<T> {
         day_counter: DayCounter,
     ) -> Res<Self> {
         ensure!(
-            bond_tenor_years > 0 && fee_dates.len() >= 2,
+            bond_tenor_years > 0
+                && bond_tenor_years as usize <= MAX_SCHEDULE_PERIODS / 2
+                && fee_dates.len() >= 2
+                && is_inc(fee_dates),
             Inv("invalid Treasury-Lock bond tenor or fee schedule")
         );
         let (mut dates, mut alphas, mut prev) = (Vec::new(), Vec::new(), termination_date);
-        for k in 1..=(bond_tenor_years * 2) as usize {
-            let d = termination_date.add_months((k * 6) as i32, false);
+        let cal = ql_time::BitsetCalendar::null_calendar();
+        for k in 1..=bond_tenor_years * 2 {
+            let d = cal
+                .try_advance(
+                    termination_date,
+                    ql_time::Period::Months((k * 6) as i32),
+                    ql_time::BusinessDayConvention::Unadjusted,
+                    false,
+                )
+                .map_err(|_| Inv("Treasury-Lock coupon date out of range"))?;
             alphas.push(yf(&day_counter, prev, d));
             dates.push(d);
             prev = d;
@@ -1241,27 +1152,40 @@ impl<T: Real> TreasuryLockRpa<T> {
 
 struct TLockCtx<'a, T: Real> {
     taus: &'a [f64],
-    cfs: &'a [T],
-    tsy_dfs: &'a [T],
-    b_ks: &'a [T],
+    cfs: Vec<T>,
+    tsy_dfs: Vec<T>,
+    b_ks: Vec<T>,
     s: [T; 5], // [b_pay, var_term, fwd_pay_ratio, dir_notional, reference_rate]
     accrued: f64,
     freq: u32,
 }
 
 impl<T: Real> TLockCtx<'_, T> {
+    fn detached<U: Real>(&self) -> TLockCtx<'_, U> {
+        let c = |x: T| U::from_f64(x.val());
+        TLockCtx {
+            taus: self.taus,
+            cfs: self.cfs.iter().copied().map(c).collect(),
+            tsy_dfs: self.tsy_dfs.iter().copied().map(c).collect(),
+            b_ks: self.b_ks.iter().copied().map(c).collect(),
+            s: self.s.map(c),
+            accrued: self.accrued,
+            freq: self.freq,
+        }
+    }
+
     fn payoff(&self, y: T) -> Res<T> {
         let [b_pay, var_t, pay_r, dir_n, ref_r] = self.s;
         let dirty = self
             .cfs
             .iter()
-            .zip(self.tsy_dfs)
-            .zip(self.b_ks)
+            .zip(&self.tsy_dfs)
+            .zip(&self.b_ks)
             .fold(T::zero(), |a, ((&c, &d), &bk)| {
                 a + c * d * (-bk * y - bk * bk * var_t * 0.5).exp()
             });
         let (y_b, dv01) =
-            solve_bond_yield_and_dv01(self.taus, self.cfs, dirty, self.accrued, self.freq)?;
+            solve_bond_yield_and_dv01(self.taus, &self.cfs, dirty, self.accrued, self.freq)?;
         Ok(dir_n * (ref_r - y_b) * dv01 * pay_r * (-b_pay * y - b_pay * b_pay * var_t * 0.5).exp())
     }
 
@@ -1279,28 +1203,33 @@ impl<T: Real> TLockCtx<'_, T> {
 
 fn integrate_pos_monotone<T: Real>(
     mut f_t: impl FnMut(T) -> Res<T>,
-    f_scalar: impl Fn(f64) -> f64,
+    f_scalar: impl Fn(f64) -> Res<f64>,
+    slope: impl FnOnce(f64) -> Res<f64>,
     gl_x: &[f64],
     gl_w: &[f64],
 ) -> Res<T> {
     let z_max = 8.5_f64;
-    let (h_lo, h_hi) = (f_scalar(-z_max), f_scalar(z_max));
+    let (h_lo, h_hi) = (f_scalar(-z_max)?, f_scalar(z_max)?);
     if h_lo <= 0.0 && h_hi <= 0.0 {
         return Ok(T::zero());
     }
     let (a_z, b_z) = if h_lo >= 0.0 && h_hi >= 0.0 {
         (T::from_f64(-z_max), T::from_f64(z_max))
     } else {
-        let z_star =
-            brent_solve(&f_scalar, -z_max, z_max, 1e-12, 100).map_err(|e| Solv(e.to_string()))?;
-        let eps = 1e-6_f64;
-        let f_c = f_t(T::from_f64(z_star))?;
-        let f_p = f_t(T::from_f64(z_star + eps))?;
-        let f_m = f_t(T::from_f64(z_star - eps))?;
-        let f_z = (f_p - f_m) / (2.0 * eps);
-        let f_zz = (f_p.val() - 2.0 * f_c.val() + f_m.val()) / (eps * eps);
-        let z_t =
-            try_ift_lift_1d(z_star, |_| f_c, f_z, f_zz).unwrap_or_else(|_| T::from_f64(z_star));
+        let z_star = try_brent_solve(f_scalar, -z_max, z_max, 1e-12, 100, |e| Solv(e.to_string()))?;
+        let z_t = if T::derivative_order() == 0 {
+            T::from_f64(z_star)
+        } else {
+            try_ift_lift_1d_fallible(
+                z_star,
+                slope(z_star)?,
+                |z| {
+                    let f = f_t(z)?;
+                    Ok(f - f.val())
+                },
+                |e| Solv(e.to_string()),
+            )?
+        };
         if h_hi > h_lo {
             (z_t, T::from_f64(z_max))
         } else {
@@ -1323,6 +1252,7 @@ fn integrate_pos_monotone<T: Real>(
 
 /// Price a [`TreasuryLockRpa`] under Hull-White 1F (exact `Q^{T_term}` conditional expectation
 /// with root-split Gauss-Legendre + inner Gauss-Hermite) or Bachelier normal yield volatility.
+/// At most one million uniform monitoring intervals may be generated.
 pub fn try_price_treasury_lock_rpa<T, D, Y, C>(
     tlock: &TreasuryLockRpa<T>,
     discount: &D,
@@ -1376,12 +1306,12 @@ where
             ),
             (discount, credit, dc),
         )?;
-        let t_ps = yf(dc, as_of, tlock.protection_start.max(as_of)).max(0.0);
+        let t_ps = curve_time(dc, as_of, tlock.protection_start.max(as_of)).max(0.0);
         let (t_term, t_pay) = (
-            yf(dc, as_of, tlock.termination_date),
-            yf(dc, as_of, tlock.payment_date),
+            curve_time(dc, as_of, tlock.termination_date),
+            curve_time(dc, as_of, tlock.payment_date),
         );
-        let t_hor = yf(dc, as_of, tlock.protection_end).min(t_pay);
+        let t_hor = curve_time(dc, as_of, tlock.protection_end).min(t_pay);
         if t_hor <= t_ps || t_term < 0.0 {
             return finalize_rpa(
                 tlock.protection_fee_payer,
@@ -1409,7 +1339,7 @@ where
             .zip(&tlock.bond_accrual_fractions)
             .enumerate()
         {
-            let tk = yf(dc, as_of, d);
+            let tk = curve_time(dc, as_of, d);
             taus.push(tk - t_term);
             cfs.push(
                 tlock.bond_coupon_rate * a + if i + 1 == n_cpns { T::one() } else { T::zero() },
@@ -1420,6 +1350,10 @@ where
         let n_st = ((time_steps_per_year.max(1) as f64) * (t_hor - t_ps))
             .round()
             .max(1.0) as usize;
+        ensure!(
+            n_st <= MAX_SCHEDULE_PERIODS,
+            Inv("too many Treasury-Lock monitoring intervals")
+        );
         let mut grid: Vec<f64> = (0..=n_st)
             .map(|k| t_ps + (k as f64 / n_st as f64) * (t_hor - t_ps))
             .collect();
@@ -1469,33 +1403,18 @@ where
                     dir_not,
                     tlock.reference_rate,
                 ];
-                let (accr, freq) = (
-                    tlock.bond_accrued_at_termination,
-                    tlock.bond_compounding_frequency,
-                );
                 let ctx = TLockCtx {
                     taus: &taus,
-                    cfs: &cfs,
-                    tsy_dfs: &fwd_tsy,
-                    b_ks: &b_ks,
+                    cfs,
+                    tsy_dfs: fwd_tsy,
+                    b_ks,
                     s: s_vec,
-                    accrued: accr,
-                    freq,
+                    accrued: tlock.bond_accrued_at_termination,
+                    freq: tlock.bond_compounding_frequency,
                 };
-                let (cfs_f, tsy_f, bks_f): (Vec<f64>, Vec<f64>, Vec<f64>) = (
-                    cfs.iter().map(|v| v.val()).collect(),
-                    fwd_tsy.iter().map(|v| v.val()).collect(),
-                    b_ks.iter().map(|v| v.val()).collect(),
-                );
-                let ctx_f = TLockCtx {
-                    taus: &taus,
-                    cfs: &cfs_f,
-                    tsy_dfs: &tsy_f,
-                    b_ks: &bks_f,
-                    s: s_vec.map(|v| v.val()),
-                    accrued: accr,
-                    freq,
-                };
+                // Trial prices and the exercise slope must stay off the active tape.
+                let ctx_f = ctx.detached::<f64>();
+                let ctx_d = std::cell::LazyCell::new(|| ctx.detached::<Dual<1>>());
                 let gh = probabilist_gauss_hermite(15).map_err(|e| Solv(e.to_string()))?;
                 let gl = gauss_legendre(24);
                 let (gh_n, gh_w, gl_x, gl_w) = (gh.nodes(), gh.weights(), gl.nodes(), gl.weights());
@@ -1514,10 +1433,16 @@ where
                             df_dsc_t
                                 * integrate_pos_monotone(
                                     |z| ctx.expected_z1(z, s1, s2, gh_n, gh_w),
+                                    |z| ctx_f.expected_z1(z, s1.val(), s2.val(), gh_n, gh_w),
                                     |z| {
-                                        ctx_f
-                                            .expected_z1(z, s1.val(), s2.val(), gh_n, gh_w)
-                                            .unwrap_or(f64::NAN)
+                                        let d = ctx_d.expected_z1(
+                                            Dual::variable(z, 0),
+                                            Dual::from_value(s1.val()),
+                                            Dual::from_value(s2.val()),
+                                            gh_n,
+                                            gh_w,
+                                        )?;
+                                        Ok(d.d[0])
                                     },
                                     gl_x,
                                     gl_w,
@@ -1646,47 +1571,33 @@ pub struct ClsValuation<T: Real = f64> {
     pub effective_recovery_rate: T,
 }
 
-fn build_cls_grid(mandatory: &[f64], steps_per_year: usize) -> Vec<f64> {
-    if mandatory.is_empty() {
-        return Vec::new();
-    }
-    if steps_per_year == 0 {
-        return std::iter::once(0.0)
+fn build_cls_grid(mandatory: &[f64], steps_per_year: usize) -> Res<Vec<f64>> {
+    if mandatory.is_empty() || steps_per_year == 0 {
+        return Ok(std::iter::once(0.0)
             .chain(mandatory.iter().copied())
-            .collect();
+            .collect());
     }
+    let mut budget = MAX_SCHEDULE_PERIODS;
     let last = *mandatory.last().unwrap();
     let dt_max = last / ((0.5 + steps_per_year as f64 * last) as usize).max(1) as f64;
     let (mut grid, mut begin) = (vec![0.0], 0.0);
     for &end in mandatory {
         if end > begin {
             let n = (((end - begin) / dt_max).round() as usize).max(1);
+            budget = budget
+                .checked_sub(n - 1)
+                .ok_or(Inv("too many CLS monitoring intervals"))?;
             let dt = (end - begin) / n as f64;
             grid.extend((1..=n).map(|k| if k == n { end } else { begin + k as f64 * dt }));
             begin = end;
         }
     }
-    grid
-}
-
-fn coalesce_buckets<T: Real>(mut items: Vec<(f64, T)>) -> (Vec<f64>, Vec<T>) {
-    items.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (mut ts, mut amts) = (Vec::<f64>::new(), Vec::<T>::new());
-    for (t, a) in items {
-        if let Some(&lt) = ts.last()
-            && (t - lt).abs() <= 1e-12 * lt.abs().max(1.0)
-        {
-            *amts.last_mut().unwrap() += a;
-        } else {
-            ts.push(t);
-            amts.push(a);
-        }
-    }
-    (ts, amts)
+    Ok(grid)
 }
 
 /// Price a [`CreditLinkedSwap`] using `QuantExt::DiscountingCreditLinkedSwapEngine` conventions
 /// with full `<T: Real>` IR + hazard AD and `TapeScope::rollback_on_err` safety.
+/// Grid refinement may add up to one million points between mandatory dates.
 pub fn try_price_credit_linked_swap<T, D, C>(
     cls: &CreditLinkedSwap<T>,
     discount: &D,
@@ -1713,7 +1624,13 @@ where
         );
 
         let dc = &day_counter;
-        let (mut npv_ind, mut npv_cont, mut npv_acc) = (T::zero(), T::zero(), T::zero());
+        let [
+            mut npv_ind,
+            mut npv_cont,
+            mut npv_acc,
+            mut npv_def,
+            mut npv_rec,
+        ] = [OrderedSum::default(); 5];
         let (mut mat_d, mut raw_def, mut raw_rec) = (Date::MIN, Vec::new(), Vec::new());
 
         for leg in &cls.legs {
@@ -1728,16 +1645,17 @@ where
                 if cf.payment_date <= as_of {
                     continue;
                 }
-                let tp = yf(dc, as_of, cf.payment_date);
+                let tp = curve_time(dc, as_of, cf.payment_date);
                 match leg.leg_type {
                     ClsLegType::IndependentPayments => {
-                        npv_ind += mult * cf.amount * checked_df(discount, tp)?
+                        npv_ind.add(mult * cf.amount * checked_df(discount, tp)?)
                     }
                     ClsLegType::ContingentPayments => {
-                        npv_cont += mult
-                            * cf.amount
-                            * checked_df(discount, tp)?
-                            * checked_surv(credit, tp)?;
+                        npv_cont.add(
+                            mult * cf.amount
+                                * checked_df(discount, tp)?
+                                * checked_surv(credit, tp)?,
+                        );
                         if cls.settles_accrual
                             && let Some((s, e, ref adc)) = cf.accrual_period
                             && e > as_of
@@ -1745,66 +1663,74 @@ where
                             let (es, fa) = (s.max(as_of), yf(adc, s, e));
                             if es < e && fa > 0.0 {
                                 let m = mid_date(es, e);
-                                let pd = checked_dp(credit, yf(dc, as_of, es), yf(dc, as_of, e))?;
-                                npv_acc += mult
-                                    * cf.amount
-                                    * (yf(adc, s, m) / fa)
-                                    * pd
-                                    * checked_df(discount, yf(dc, as_of, m))?;
+                                let pd = checked_dp(
+                                    credit,
+                                    curve_time(dc, as_of, es),
+                                    curve_time(dc, as_of, e),
+                                )?;
+                                npv_acc.add(
+                                    mult * cf.amount
+                                        * (yf(adc, s, m) / fa)
+                                        * pd
+                                        * checked_df(discount, curve_time(dc, as_of, m))?,
+                                );
                             }
                         }
                     }
-                    ClsLegType::DefaultPayments => raw_def.push((tp, mult * cf.amount)),
-                    ClsLegType::RecoveryPayments => raw_rec.push((tp, mult * cf.amount)),
+                    ClsLegType::DefaultPayments => raw_def.push((tp, mult * cf.amount, ())),
+                    ClsLegType::RecoveryPayments => raw_rec.push((tp, mult * cf.amount, ())),
                 }
             }
         }
 
-        let ((def_ts, def_amts), (rec_ts, rec_amts)) =
-            (coalesce_buckets(raw_def), coalesce_buckets(raw_rec));
-        let mut all_ts = [def_ts.as_slice(), rec_ts.as_slice()].concat();
+        let (def, rec) = (coalesce(raw_def), coalesce(raw_rec));
+        let mut all_ts: Vec<_> = def.iter().chain(&rec).map(|p| p.0).collect();
         all_ts.sort_by(f64::total_cmp);
         all_ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * a.abs().max(1.0));
 
-        let (mut npv_def, mut npv_rec) = (T::zero(), T::zero());
         if !all_ts.is_empty() {
-            let grid = build_cls_grid(&all_ts, time_steps_per_year);
+            let grid = build_cls_grid(&all_ts, time_steps_per_year)?;
             let lgd = T::one() - rr;
             let df_mat =
                 if cls.default_payment_time == ProtectionPaymentTime::AtMaturity && mat_d > as_of {
-                    checked_df(discount, yf(dc, as_of, mat_d))?
+                    checked_df(discount, curve_time(dc, as_of, mat_d))?
                 } else {
                     T::one()
                 };
             for w in grid.windows(2) {
                 let pd = checked_dp(credit, w[0], w[1])?;
-                let id = def_ts.partition_point(|&t| t + 1e-12 < w[1]);
-                let ir = rec_ts.partition_point(|&t| t + 1e-12 < w[1]);
+                let id = def.partition_point(|&(t, _, _)| t + 1e-12 < w[1]);
+                let ir = rec.partition_point(|&(t, _, _)| t + 1e-12 < w[1]);
                 let (df_d, df_r) = match cls.default_payment_time {
                     ProtectionPaymentTime::AtDefault => {
                         let df = checked_df(discount, 0.5 * (w[0] + w[1]))?;
                         (df, df)
                     }
                     ProtectionPaymentTime::AtPeriodEnd => (
-                        def_ts
-                            .get(id)
-                            .map_or(Ok(T::zero()), |&t| checked_df(discount, t))?,
-                        rec_ts
-                            .get(ir)
-                            .map_or(Ok(T::zero()), |&t| checked_df(discount, t))?,
+                        def.get(id)
+                            .map_or(Ok(T::zero()), |&(t, _, _)| checked_df(discount, t))?,
+                        rec.get(ir)
+                            .map_or(Ok(T::zero()), |&(t, _, _)| checked_df(discount, t))?,
                     ),
                     ProtectionPaymentTime::AtMaturity => (df_mat, df_mat),
                 };
-                if id < def_amts.len() {
-                    npv_def += def_amts[id] * pd * lgd * df_d;
+                if let Some(&(_, amount, _)) = def.get(id) {
+                    npv_def.add(amount * pd * lgd * df_d);
                 }
-                if ir < rec_amts.len() {
-                    npv_rec += rec_amts[ir] * pd * rr * df_r;
+                if let Some(&(_, amount, _)) = rec.get(ir) {
+                    npv_rec.add(amount * pd * rr * df_r);
                 }
             }
         }
 
-        let npv = npv_ind + npv_cont + npv_acc + npv_def + npv_rec;
+        let mut net = OrderedSum::default();
+        let [npv_ind, npv_cont, npv_acc, npv_def, npv_rec] =
+            [npv_ind, npv_cont, npv_acc, npv_def, npv_rec].map(|s| {
+                let v = s.value();
+                net.add(v);
+                v
+            });
+        let npv = net.value();
         ensure!(
             all_ok(&[npv, npv_ind, npv_cont, npv_acc, npv_def, npv_rec, rr]),
             NonFin("non-finite CLS valuation")
@@ -1997,6 +1923,10 @@ fn validate_cbo_spec<T: Real>(spec: &DatedCboSpec<T>, ref_d: Date, cfg: &CboMcCo
             && !spec.collateral_bonds.is_empty()
             && !spec.tranches.is_empty()
             && cfg.num_paths > 0
+            && cfg
+                .num_paths
+                .checked_mul(spec.payment_dates.len())
+                .is_some()
             && ok_nonneg(spec.senior_fee_rate)
             && ok_nonneg(spec.subordinated_fee_rate)
             && ok_unit(spec.equity_kicker),
@@ -2068,7 +1998,7 @@ fn run_cbo_waterfall_period<T: Real>(
         let mut cure = T::zero();
         if let Some(oc) = tr.oc_ratio {
             let ex = cum_b - b_not / oc;
-            if ex.val() > 1e-12 {
+            if ex.val() > 8. * f64::EPSILON * cum_b.val() {
                 oc_hit = true;
                 cure = cure.max_val(ex);
             }
@@ -2077,12 +2007,12 @@ fn run_cbo_waterfall_period<T: Real>(
             let allow = net_int / ic;
             let ex = if p_rates[k].val() > 0.0 {
                 bals[k] - ((allow - sr_int) / p_rates[k]).max_val(T::zero())
-            } else if sr_int.val() > allow.val() + 1e-12 {
+            } else if sr_int.val() - allow.val() > 8. * f64::EPSILON * sr_int.val() {
                 cum_b
             } else {
                 T::zero()
             };
-            if ex.val() > 1e-12 {
+            if ex.val() > 8. * f64::EPSILON * cum_b.val() {
                 ic_hit = true;
                 cure = cure.max_val(ex);
             }
@@ -2128,12 +2058,22 @@ fn mills_cf_tail(u: f64) -> f64 {
     1.0 / (u + b)
 }
 
-/// Exact `<T: Real>` log standard-normal CDF $\ln \Phi(z)$ with analytic 1st & 2nd jets.
+/// Log standard-normal CDF $\ln \Phi(z)$, including both tails.
 pub(crate) fn ln_norm_cdf<T: Real>(z: T) -> T {
     let z0 = z.val();
     let val = normal_log_cdf(z0);
     if !z.has_nonzero_derivative_lanes() {
         return T::from_f64(val);
+    }
+    if T::derivative_order() > 2 {
+        let live = if z0 <= -2. {
+            ql_math::normal_mills_ratio_ad(-z).ln() - z * 0.5 * z
+        } else if z0 > 0. {
+            (-(-z).norm_cdf()).ln_1p()
+        } else {
+            z.norm_cdf().ln()
+        };
+        return (live - live.val()) + val;
     }
     let (g, h) = if z0 <= -4.0 {
         let u = -z0;
@@ -2165,8 +2105,20 @@ pub(crate) fn ln_norm_cdf<T: Real>(z: T) -> T {
     )
 }
 
-/// Exact `<T: Real>` normal default threshold $x(H) = \Phi^{-1}(1 - e^{-H})$ for $H > 0$,
-/// using $\Phi(-x) = e^{-H}$ in the upper tail and exact 1st & 2nd jets via `lift_jet2`.
+// Differentiate log Φ(−x) = −H at the engine's scalar threshold. Keep
+// the log equation when exp(−H) would lose the entire survival tail.
+pub(crate) fn nested_hazard_threshold<T: Real>(h: T, x: f64) -> T {
+    if h.val() <= 0.5 {
+        return ql_math::inv_norm_cdf(-(-h).exp_m1());
+    }
+    try_ift_lift_1d_iterated(x, -1. / normal_mills_ratio(x), |z: T| {
+        let log_s = ln_norm_cdf(-z);
+        (log_s - log_s.val()) + (h - h.val())
+    })
+    .unwrap_or_else(|_| T::from_f64(f64::NAN))
+}
+
+/// Normal default threshold $x(H) = \Phi^{-1}(1 - e^{-H})$ for $H > 0$.
 pub(crate) fn cum_h_to_normal_quantile<T: Real>(h: T) -> T {
     let h0 = h.val();
     let x0 = if h0 <= 0.5 {
@@ -2185,6 +2137,9 @@ pub(crate) fn cum_h_to_normal_quantile<T: Real>(h: T) -> T {
     };
     if !h.has_nonzero_derivative_lanes() {
         return T::from_f64(x0);
+    }
+    if T::derivative_order() > 2 {
+        return nested_hazard_threshold(h, x0);
     }
     let (g, h2) = if x0 >= 4.0 {
         let a = mills_cf_tail(x0);
@@ -2325,6 +2280,14 @@ impl<T: Real> BondLrmPrecomp<T> {
             let x_hi = self.x_over_idio[0]?;
             Some(ln_norm_cdf(x_hi - shift))
         } else if idx == k_len {
+            // With a passive zero loading log survival is exactly −H. A
+            // round trip through the probit can magnify rare-event risk.
+            if T::derivative_order() > 2
+                && self.beta_val == 0.
+                && !self.beta_over_idio.has_nonzero_derivative_lanes()
+            {
+                return Some(-self.cum_h[k_len - 1]);
+            }
             if let Some(x_lo) = self.x_over_idio[k_len - 1] {
                 Some(ln_norm_cdf(-(x_lo - shift)))
             } else if self.beta_val == 0.0 {
@@ -2397,7 +2360,7 @@ where
         let (mut grid, mut dts, mut dfs, mut prev_d) =
             (vec![0.0], Vec::new(), Vec::new(), spec.as_of);
         for &d in &spec.payment_dates {
-            let t = yf(dc, spec.as_of, d);
+            let t = curve_time(dc, spec.as_of, d);
             let dt = yf(dc, prev_d, d);
             ensure!(
                 t.is_finite() && t >= *grid.last().unwrap() && dt.is_finite() && dt >= 0.0,
@@ -2416,7 +2379,7 @@ where
             let mut cpns = Vec::with_capacity(b.payment_dates.len());
             let mut prev_t = 0.0;
             for (&d, &a) in b.payment_dates.iter().zip(&b.accrual_fractions) {
-                let t = yf(dc, spec.as_of, d);
+                let t = curve_time(dc, spec.as_of, d);
                 let bucket = spec.payment_dates.partition_point(|&wd| wd < d);
                 ensure!(
                     t >= prev_t && t <= grid[bucket + 1],
@@ -2434,14 +2397,22 @@ where
         }
 
         let (rng, n_paths) = (PhiloxRng::new(config.seed), config.num_paths);
-        let (mut sum_pool, mut sum_loss) = (T::zero(), T::zero());
-        let (mut sum_sr, mut sum_sub, mut sum_w) = (T::zero(), T::zero(), T::zero());
+        // Preserve the original single-path ordering of cash means. Only
+        // standard errors group adjacent antithetic paths into pairs.
+        let mut totals: [AntitheticMean<T>; 4] =
+            std::array::from_fn(|_| AntitheticMean::new(false));
+        let mut sum_w = T::zero();
         let (mut oc_n, mut ic_n) = (0usize, 0usize);
         let sample_error = |_| NonFin("invalid CBO Monte Carlo statistic");
         let mut pool_stats = AntitheticStats::new(config.antithetic);
         let z_acc = [T::zero(); 6];
         let mut tr_acc: Vec<_> = (0..n_tr)
-            .map(|_| (z_acc, AntitheticStats::new(config.antithetic)))
+            .map(|_| {
+                (
+                    std::array::from_fn::<_, 6, _>(|_| AntitheticMean::new(false)),
+                    AntitheticStats::new(config.antithetic),
+                )
+            })
             .collect();
         let mut p_tr = vec![z_acc; n_tr];
         let (mut i_cash, mut p_cash) = (vec![T::zero(); n_dates], vec![T::zero(); n_dates]);
@@ -2536,15 +2507,9 @@ where
             };
             if use_lrm {
                 sum_w += w;
-                sum_pool += path_pv * w;
-                sum_loss += path_loss * w;
-                sum_sr += p_sr * w;
-                sum_sub += p_sub * w;
-            } else {
-                sum_pool += path_pv;
-                sum_loss += path_loss;
-                sum_sr += p_sr;
-                sum_sub += p_sub;
+            }
+            for (s, v) in totals.iter_mut().zip([path_pv, path_loss, p_sr, p_sub]) {
+                s.push(if use_lrm { v * w } else { v });
             }
             pool_stats.push(path_pv.val()).map_err(sample_error)?;
             for k in 0..n_tr {
@@ -2552,20 +2517,22 @@ where
                 let pvk = ip + pp;
                 let (sums, stats) = &mut tr_acc[k];
                 for (a, v) in sums.iter_mut().zip([pvk, ip, pp, bals[k], pv01, div_pv]) {
-                    *a += if use_lrm { v * w } else { v };
+                    a.push(if use_lrm { v * w } else { v });
                 }
                 stats.push(pvk.val()).map_err(sample_error)?;
             }
         }
 
-        let inv_n = 1.0 / n_paths as f64;
-        let inv_w = if use_lrm {
-            T::one() / sum_w
-        } else {
-            T::from_f64(inv_n)
+        let norm = |s: AntitheticMean<T>| {
+            if use_lrm {
+                s.finish_by(|sum, n| sum * (T::one() / (sum_w * (n / n_paths as f64))))
+            } else {
+                s.finish_with_reciprocal()
+            }
+            .map_err(sample_error)
         };
-        let norm = |x: T| if use_lrm { x * inv_w } else { x * inv_n };
-        let (pool_pv, sr_pv, sub_pv) = (norm(sum_pool), norm(sum_sr), norm(sum_sub));
+        let [pool, loss, sr, sub] = totals.map(norm);
+        let (pool_pv, exp_loss, sr_pv, sub_pv) = (pool?, loss?, sr?, sub?);
         let fee_pv = sr_pv + sub_pv;
         let rf_ann = dts
             .iter()
@@ -2577,6 +2544,8 @@ where
         for (k, (sums, stats)) in tr_acc.into_iter().enumerate() {
             let face = spec.tranches[k].face_amount;
             let [pv, int_pv, prin, loss, pv01, div_pv] = sums.map(norm);
+            let (pv, int_pv, prin, loss, pv01, div_pv) =
+                (pv?, int_pv?, prin?, loss?, pv01?, div_pv?);
             let par = (pv01.val() > 0.0).then(|| (face - prin) / pv01);
             tot_tr += pv;
             tranches.push(CboTrancheValuation {
@@ -2595,18 +2564,22 @@ where
             });
         }
 
-        let (cons_err, exp_loss) = ((tot_tr + fee_pv - pool_pv).abs(), norm(sum_loss));
+        let cons_err = (tot_tr + fee_pv - pool_pv).abs();
         ensure!(
             all_ok(&[pool_pv, sr_pv, sub_pv, fee_pv, cons_err, exp_loss])
-                && tranches.iter().all(|t| all_ok(&[
-                    t.pv,
-                    t.interest_pv,
-                    t.principal_pv,
-                    t.expected_principal_loss,
-                    t.expected_loss_rate,
-                    t.risky_pv01,
-                    t.oc_ic_diversion_received_pv,
-                ])),
+                && tranches
+                    .iter()
+                    .all(|t| t.par_coupon_rate.is_none_or(|x| x.all_lanes_finite())
+                        && t.fair_spread.is_none_or(|x| x.all_lanes_finite())
+                        && all_ok(&[
+                            t.pv,
+                            t.interest_pv,
+                            t.principal_pv,
+                            t.expected_principal_loss,
+                            t.expected_loss_rate,
+                            t.risky_pv01,
+                            t.oc_ic_diversion_received_pv,
+                        ])),
             NonFin("non-finite CBO waterfall valuation")
         );
         Ok(CboWaterfallReport {

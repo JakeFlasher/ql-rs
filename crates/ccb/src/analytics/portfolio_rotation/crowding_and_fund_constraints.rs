@@ -1,7 +1,10 @@
 //! Investor crowding, herding, redemption stampedes, fund style drift, mutual/bond/private fund mandate caps, and bank wealth-management NAV valuation analytics.
 
+use super::portfolio_bridge;
+use crate::analytics::CbAnalyticsContext;
 use crate::analytics::common::all_finite;
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use ql_ad::ScaledJetCoeff as Wide;
+use ql_math::scaled_math::{mul_ratio, scaled_sqrt};
 use serde::{Deserialize, Serialize};
 
 /// Specification for Chinese convertible bond holder structure, crowding, and fire-sale liquidity impact.
@@ -57,8 +60,7 @@ impl CbInvestorCrowdingSpec {
         stress_fund_redemption_shock: f64,
         square_root_impact_coeff: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let candidate = Self {
             outstanding_par_rmb,
             locked_strategic_holder_share,
@@ -108,7 +110,8 @@ pub struct CbInvestorCrowdingReport {
 }
 
 /// Evaluate holder concentration, participation-constrained liquidation, and a
-/// correlated fund-redemption fire-sale scenario.
+/// correlated fund-redemption fire-sale scenario. Total stressed selling
+/// is bounded by the free float after reserving the investor's own order.
 pub fn evaluate_cb_investor_crowding_and_liquidation_impact(
     spec: &CbInvestorCrowdingSpec,
 ) -> Result<CbInvestorCrowdingReport, crate::errors::CbPricingError> {
@@ -133,8 +136,8 @@ pub fn evaluate_cb_investor_crowding_and_liquidation_impact(
             "investor crowding inputs must be finite".into(),
         ));
     }
-    let category_sum = spec.locked_strategic_holder_share
-        + spec.mutual_fund_share
+    let free_float_share = 1. - spec.locked_strategic_holder_share;
+    let institutions = spec.mutual_fund_share
         + spec.pension_and_insurance_share
         + spec.broker_and_hedge_fund_share;
     if spec.outstanding_par_rmb <= 0.0
@@ -142,7 +145,7 @@ pub fn evaluate_cb_investor_crowding_and_liquidation_impact(
         || !(0.0..=1.0).contains(&spec.mutual_fund_share)
         || !(0.0..=1.0).contains(&spec.pension_and_insurance_share)
         || !(0.0..=1.0).contains(&spec.broker_and_hedge_fund_share)
-        || category_sum > 1.0 + 1e-12
+        || institutions > free_float_share * (1.0 + 1e-12)
         || !(0.0..=1.0).contains(&spec.top_ten_holder_ratio)
         || spec.top_ten_holder_ratio <= 0.0
         || spec.top_ten_holder_ratio + 1e-12 < spec.locked_strategic_holder_share
@@ -151,8 +154,7 @@ pub fn evaluate_cb_investor_crowding_and_liquidation_impact(
         || spec.daily_return_volatility <= 0.0
         || spec.bid_ask_spread_bps < 0.0
         || spec.own_position_par_rmb <= 0.0
-        || spec.own_position_par_rmb
-            > spec.outstanding_par_rmb * (1.0 - spec.locked_strategic_holder_share) + 1e-9
+        || spec.own_position_par_rmb > spec.outstanding_par_rmb * free_float_share
         || !(0.0..=1.0).contains(&spec.max_daily_participation_rate)
         || spec.max_daily_participation_rate <= 0.0
         || !(0.0..=1.0).contains(&spec.stress_fund_redemption_shock)
@@ -164,14 +166,8 @@ pub fn evaluate_cb_investor_crowding_and_liquidation_impact(
         ));
     }
 
-    let implied_retail_share = (1.0 - category_sum).max(0.0);
-    let free_float_share = 1.0 - spec.locked_strategic_holder_share;
-    let total_market_value_rmb = spec.outstanding_par_rmb * (spec.clean_price_100 / 100.0);
-    let free_float_market_value_rmb = total_market_value_rmb * free_float_share;
-    let institutional_free_float_share = (spec.mutual_fund_share
-        + spec.pension_and_insurance_share
-        + spec.broker_and_hedge_fund_share)
-        / free_float_share;
+    let implied_retail_share = (free_float_share - institutions).max(0.0);
+    let institutional_free_float_share = (institutions / free_float_share).min(1.0);
     let holder_crowding_hhi = 0.5
         * (spec.locked_strategic_holder_share.powi(2)
             + spec.mutual_fund_share.powi(2)
@@ -179,31 +175,44 @@ pub fn evaluate_cb_investor_crowding_and_liquidation_impact(
             + spec.broker_and_hedge_fund_share.powi(2)
             + implied_retail_share.powi(2))
         + 0.5 * spec.top_ten_holder_ratio.powi(2);
-    let free_float_daily_turnover_rate =
-        spec.average_daily_turnover_rmb / free_float_market_value_rmb;
-    let own_position_market_value_rmb = spec.own_position_par_rmb * (spec.clean_price_100 / 100.0);
-    let days_to_liquidate_own_position = own_position_market_value_rmb
-        / (spec.average_daily_turnover_rmb * spec.max_daily_participation_rate);
-    let normal_liquidation_slippage_bps = 0.5 * spec.bid_ask_spread_bps
-        + 10_000.0
+
+    let w = Wide::from_f64;
+    let price = w(spec.clean_price_100) / 100.;
+    let outstanding = price * spec.outstanding_par_rmb;
+    let free = outstanding * free_float_share;
+    let own = price * spec.own_position_par_rmb;
+    let adv = spec.average_daily_turnover_rmb;
+    let free_float_market_value_rmb = free.to_f64();
+    let own_position_market_value_rmb = own.to_f64();
+    let free_float_daily_turnover_rate = (w(adv) / free).to_f64();
+    let days_to_liquidate_own_position = (own / adv / spec.max_daily_participation_rate).to_f64();
+
+    // The scenario has no investor-level crosswalk. Count the own order
+    // first, then cap co-holder sales by the inventory still available.
+    let other_orders = outstanding
+        * (spec.mutual_fund_share + 0.5 * spec.broker_and_hedge_fund_share)
+        * spec.stress_fund_redemption_shock;
+    let coholders = if (free - own).hi <= 0. {
+        Wide::ZERO
+    } else if (own + other_orders - free).hi > 0. {
+        free - own
+    } else {
+        other_orders
+    };
+    let stress_coholder_fire_sale_rmb = coholders.to_f64();
+    let slippage = |orders: Wide, crowding: f64| {
+        let impact = w(spec.daily_return_volatility)
             * spec.square_root_impact_coeff
-            * spec.daily_return_volatility
-            * (own_position_market_value_rmb / spec.average_daily_turnover_rmb).sqrt();
-    let stress_coholder_fire_sale_rmb = total_market_value_rmb
-        * (spec.mutual_fund_share * spec.stress_fund_redemption_shock
-            + 0.5 * spec.broker_and_hedge_fund_share * spec.stress_fund_redemption_shock);
-    let total_stress_order_rmb = own_position_market_value_rmb + stress_coholder_fire_sale_rmb;
-    let crowding_multiplier = 1.0 + holder_crowding_hhi;
-    let stress_fire_sale_slippage_bps = 0.5 * spec.bid_ask_spread_bps * crowding_multiplier
-        + 10_000.0
-            * spec.square_root_impact_coeff
-            * spec.daily_return_volatility
-            * crowding_multiplier
-            * (total_stress_order_rmb / spec.average_daily_turnover_rmb).sqrt();
+            * 10_000.
+            * scaled_sqrt(orders / adv);
+        ((w(spec.bid_ask_spread_bps) * 0.5 + impact) * crowding).to_f64()
+    };
+    let normal_liquidation_slippage_bps = slippage(own, 1.);
+    let stress_fire_sale_slippage_bps = slippage(own + coholders, 1. + holder_crowding_hhi);
     let effective_horizon_days = days_to_liquidate_own_position.max(1.0) / 3.0;
-    let liquidity_adjusted_var_99_pct =
-        2.3263478740408408 * spec.daily_return_volatility * effective_horizon_days.sqrt()
-            + 1e-4 * stress_fire_sale_slippage_bps;
+    let liquidity_adjusted_var_99_pct = (2.3263478740408408 * effective_horizon_days.sqrt())
+        * spec.daily_return_volatility
+        + 1e-4 * stress_fire_sale_slippage_bps;
     let report = CbInvestorCrowdingReport {
         free_float_market_value_rmb,
         implied_retail_share,
@@ -217,7 +226,7 @@ pub fn evaluate_cb_investor_crowding_and_liquidation_impact(
         stress_fire_sale_slippage_bps,
         liquidity_adjusted_var_99_pct,
     };
-    if [
+    if !all_finite(&[
         report.free_float_market_value_rmb,
         report.implied_retail_share,
         report.institutional_free_float_share,
@@ -229,10 +238,7 @@ pub fn evaluate_cb_investor_crowding_and_liquidation_impact(
         report.stress_coholder_fire_sale_rmb,
         report.stress_fire_sale_slippage_bps,
         report.liquidity_adjusted_var_99_pct,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CbPricingError::NonFiniteResult);
     }
     Ok(report)
@@ -263,7 +269,7 @@ pub struct CbInstitutionalCrowdingAndHerdingReport {
 pub fn evaluate_cb_institutional_crowding_herding_and_decrowding_risk(
     spec: &CbInstitutionalCrowdingAndHerdingSpec,
 ) -> Result<CbInstitutionalCrowdingAndHerdingReport, crate::errors::CcbError> {
-    let valid = [
+    let valid = all_finite(&[
         spec.mutual_fund_holding_fraction_of_float,
         spec.top_three_fund_families_share_of_fund_holdings,
         spec.quarterly_institutional_net_inflow_fraction_of_float,
@@ -271,10 +277,7 @@ pub fn evaluate_cb_institutional_crowding_herding_and_decrowding_risk(
         spec.peer_baseline_conversion_premium_rate,
         spec.float_market_value_to_adv_days_to_liquidate,
         spec.price_impact_bps_per_day_of_adv_liquidated,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (0.0..=0.90).contains(&spec.mutual_fund_holding_fraction_of_float)
+    ]) && (0.0..=0.90).contains(&spec.mutual_fund_holding_fraction_of_float)
         && (0.0..=1.0).contains(&spec.top_three_fund_families_share_of_fund_holdings)
         && (-0.50..=0.50).contains(&spec.quarterly_institutional_net_inflow_fraction_of_float)
         && (-0.05..=1.50).contains(&spec.observed_conversion_premium_rate)
@@ -370,8 +373,7 @@ impl CbInstitutionalCrowdingAndRedemptionStampedeSpec {
         fire_sale_price_impact_coeff: f64,
         post_stampede_mean_reversion_capture_ratio: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let spec = Self {
             outstanding_cb_par_million_yuan: ctx
                 .contract
@@ -393,7 +395,7 @@ impl CbInstitutionalCrowdingAndRedemptionStampedeSpec {
             fire_sale_price_impact_coeff,
             post_stampede_mean_reversion_capture_ratio,
         };
-        let _ = evaluate_cb_institutional_crowding_and_redemption_stampede(&spec)?;
+        evaluate_cb_institutional_crowding_and_redemption_stampede(&spec)?;
         Ok(spec)
     }
 }
@@ -416,7 +418,7 @@ pub struct CbInstitutionalCrowdingAndRedemptionStampedeReport {
 fn cb_institutional_crowding_stampede_inputs_valid(
     spec: &CbInstitutionalCrowdingAndRedemptionStampedeSpec,
 ) -> bool {
-    [
+    all_finite(&[
         spec.outstanding_cb_par_million_yuan,
         spec.pre_shock_cb_dirty_price_per_100,
         spec.fundamental_fair_cb_price_per_100,
@@ -427,10 +429,7 @@ fn cb_institutional_crowding_stampede_inputs_valid(
         spec.stress_liquidity_dryup_haircut,
         spec.fire_sale_price_impact_coeff,
         spec.post_stampede_mean_reversion_capture_ratio,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (30.0..=50_000.0).contains(&spec.outstanding_cb_par_million_yuan)
+    ]) && (30.0..=50_000.0).contains(&spec.outstanding_cb_par_million_yuan)
         && (60.0..=300.0).contains(&spec.pre_shock_cb_dirty_price_per_100)
         && (60.0..=300.0).contains(&spec.fundamental_fair_cb_price_per_100)
         && (0.05..=0.95).contains(&spec.institutional_holding_share_of_par)
@@ -491,7 +490,7 @@ pub fn evaluate_cb_institutional_crowding_and_redemption_stampede(
         expected_post_stampede_rebound_return_pct,
         is_severe_redemption_stampede_overshoot,
     };
-    if [
+    if !all_finite(&[
         report.institutional_held_market_value_million_yuan,
         report.normal_institutional_days_to_clear,
         report.forced_daily_liquidation_flow_million_yuan,
@@ -500,10 +499,7 @@ pub fn evaluate_cb_institutional_crowding_and_redemption_stampede(
         report.stampede_fire_sale_discount_pct,
         report.trough_dislocated_cb_price_per_100,
         report.expected_post_stampede_rebound_return_pct,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "CB institutional crowding and redemption stampede result is non-finite".into(),
         ));
@@ -541,8 +537,7 @@ impl CbFundQuarterEndStyleDriftAndConversionSwitchSpec {
         converted_stock_t1_disposal_slippage_bps: f64,
         quarter_end_crowding_multiplier: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let spec = Self {
             fund_total_net_assets_million_yuan,
             current_cb_portfolio_weight,
@@ -565,7 +560,7 @@ impl CbFundQuarterEndStyleDriftAndConversionSwitchSpec {
 }
 
 /// Rebalance costs under the prescribed squared cost-ratio allocation rule.
-/// The named optimal/minimum fields retain that rule, not a general optimizer.
+/// The named optimal/minimum fields retain that rule.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CbFundQuarterEndStyleDriftAndConversionSwitchReport {
     pub excess_cb_weight_over_mandate: f64,
@@ -585,7 +580,7 @@ pub struct CbFundQuarterEndStyleDriftAndConversionSwitchReport {
 fn cb_fund_quarter_end_style_drift_inputs_valid(
     spec: &CbFundQuarterEndStyleDriftAndConversionSwitchSpec,
 ) -> bool {
-    [
+    all_finite(&[
         spec.fund_total_net_assets_million_yuan,
         spec.current_cb_portfolio_weight,
         spec.mandate_max_cb_portfolio_weight,
@@ -595,10 +590,7 @@ fn cb_fund_quarter_end_style_drift_inputs_valid(
         spec.cb_secondary_market_impact_coeff_bps,
         spec.converted_stock_t1_disposal_slippage_bps,
         spec.quarter_end_crowding_multiplier,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (50.0..=500_000.0).contains(&spec.fund_total_net_assets_million_yuan)
+    ]) && (50.0..=500_000.0).contains(&spec.fund_total_net_assets_million_yuan)
         && (0.01..=0.95).contains(&spec.current_cb_portfolio_weight)
         && (0.0..=0.80).contains(&spec.mandate_max_cb_portfolio_weight)
         && spec.mandate_max_cb_portfolio_weight <= spec.current_cb_portfolio_weight
@@ -612,7 +604,10 @@ fn cb_fund_quarter_end_style_drift_inputs_valid(
 }
 
 /// Compare secondary-market impact with conversion premium forfeiture and T+1
-/// disposal slippage. No stock-mandate capacity or execution guarantee is implied.
+/// disposal slippage. The specified split equalizes per-unit route costs when
+/// both routes are active. The reported cost is calculated at this split.
+/// This criterion differs from minimizing the blended total cost.
+/// Stock-mandate capacity and execution remain external assumptions.
 pub fn evaluate_cb_fund_quarter_end_style_drift_and_conversion_switch(
     spec: &CbFundQuarterEndStyleDriftAndConversionSwitchSpec,
 ) -> Result<CbFundQuarterEndStyleDriftAndConversionSwitchReport, crate::errors::CcbError> {
@@ -680,7 +675,7 @@ pub fn evaluate_cb_fund_quarter_end_style_drift_and_conversion_switch(
         fund_nav_window_dressing_drag_bps,
         recommends_conversion_switch_over_secondary_sale,
     };
-    if [
+    if !all_finite(&[
         report.excess_cb_weight_over_mandate,
         report.mandatory_cb_reduction_market_value_million_yuan,
         report.mandatory_cb_reduction_par_million_yuan,
@@ -692,10 +687,7 @@ pub fn evaluate_cb_fund_quarter_end_style_drift_and_conversion_switch(
         report.optimal_conversion_switch_share_of_reduction,
         report.minimum_compliance_rebalance_cost_million_yuan,
         report.fund_nav_window_dressing_drag_bps,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "CB fund quarter-end style drift and conversion switch result is non-finite".into(),
         ));
@@ -740,8 +732,7 @@ impl CbMutualFundMandateConcentrationAndLeverageCapSpec {
         mandate_equity_exposure_cap_ratio: f64,
         statutory_remediation_trading_days: usize,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let target_cb_holding_market_value_yuan =
             target_cb_holding_par_yuan * bridge.effective_dirty_price_per_100 / 100.0;
         let same_issuer_equity_holding_market_value_yuan =
@@ -801,7 +792,7 @@ pub fn evaluate_cb_mutual_fund_mandate_concentration_and_leverage_cap(
             "invalid cb mutual fund mandate concentration and leverage cap spec".to_string(),
         )
     };
-    if [
+    if !all_finite(&[
         spec.fund_nav_yuan,
         spec.fund_total_gross_assets_yuan,
         spec.statutory_max_leverage_ratio,
@@ -813,10 +804,7 @@ pub fn evaluate_cb_mutual_fund_mandate_concentration_and_leverage_cap(
         spec.single_manager_issue_cap_ratio,
         spec.portfolio_total_equity_and_cb_delta_exposure_yuan,
         spec.mandate_equity_exposure_cap_ratio,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || spec.fund_nav_yuan <= 0.0
+    ]) || spec.fund_nav_yuan <= 0.0
         || spec.fund_total_gross_assets_yuan < spec.fund_nav_yuan
         || !(1.0..=2.5).contains(&spec.statutory_max_leverage_ratio)
         || spec.target_cb_holding_market_value_yuan < 0.0
@@ -856,9 +844,11 @@ pub fn evaluate_cb_mutual_fund_mandate_concentration_and_leverage_cap(
         - spec.fund_nav_yuan * spec.mandate_equity_exposure_cap_ratio)
         .max(0.0);
     let fund_share_of_manager_excess = if spec.manager_complex_aggregate_cb_holding_yuan > 0.0 {
-        manager_complex_excess_holding_yuan
-            * (spec.target_cb_holding_market_value_yuan
-                / spec.manager_complex_aggregate_cb_holding_yuan)
+        mul_ratio(
+            manager_complex_excess_holding_yuan,
+            spec.target_cb_holding_market_value_yuan,
+            spec.manager_complex_aggregate_cb_holding_yuan,
+        )
     } else {
         0.0
     };
@@ -885,7 +875,7 @@ pub fn evaluate_cb_mutual_fund_mandate_concentration_and_leverage_cap(
         daily_remediation_liquidation_pace_yuan,
         breaches_double_ten_or_mandate_cap,
     };
-    if [
+    if !all_finite(&[
         report.current_leverage_ratio,
         report.excess_leverage_deleverage_required_yuan,
         report.single_issuer_combined_nav_weight,
@@ -896,10 +886,7 @@ pub fn evaluate_cb_mutual_fund_mandate_concentration_and_leverage_cap(
         report.mandate_equity_delta_excess_yuan,
         report.binding_forced_cb_sell_down_yuan,
         report.daily_remediation_liquidation_pace_yuan,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)
@@ -940,8 +927,7 @@ impl CbBankWealthManagementAmcNavSmoothingAndRedemptionFeedbackSpec {
         cb_basket_average_daily_turnover_million_yuan: f64,
         cb_fire_sale_impact_coeff: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let candidate = Self {
             wmp_total_aum_million_yuan,
             cb_sleeve_portfolio_weight,
@@ -992,7 +978,7 @@ pub fn evaluate_cb_bank_wealth_management_amc_nav_smoothing_and_redemption_feedb
             "CB bank WMP NAV smoothing and redemption feedback input is invalid".into(),
         )
     };
-    let valid = [
+    let valid = all_finite(&[
         spec.wmp_total_aum_million_yuan,
         spec.cb_sleeve_portfolio_weight,
         spec.amortized_cost_smoothing_bucket_weight,
@@ -1005,10 +991,7 @@ pub fn evaluate_cb_bank_wealth_management_amc_nav_smoothing_and_redemption_feedb
         spec.cb_priority_liquidation_multiplier,
         spec.cb_basket_average_daily_turnover_million_yuan,
         spec.cb_fire_sale_impact_coeff,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (50.0..=500_000.0).contains(&spec.wmp_total_aum_million_yuan)
+    ]) && (50.0..=500_000.0).contains(&spec.wmp_total_aum_million_yuan)
         && (0.01..=0.30).contains(&spec.cb_sleeve_portfolio_weight)
         && (0.0..=0.50).contains(&spec.amortized_cost_smoothing_bucket_weight)
         && spec.cb_sleeve_portfolio_weight + spec.amortized_cost_smoothing_bucket_weight <= 0.90
@@ -1078,7 +1061,7 @@ pub fn evaluate_cb_bank_wealth_management_amc_nav_smoothing_and_redemption_feedb
         second_round_feedback_nav_drag_bps,
         triggers_self_reinforcing_wmp_redemption_spiral,
     };
-    if [
+    if !all_finite(&[
         report.mtm_straight_bond_sleeve_weight,
         report.unsmoothed_full_mtm_portfolio_return,
         report.reported_smoothed_portfolio_return,
@@ -1089,10 +1072,7 @@ pub fn evaluate_cb_bank_wealth_management_amc_nav_smoothing_and_redemption_feedb
         report.wmp_redemption_cb_fire_sale_discount_per_100,
         report.post_feedback_cb_dirty_price_per_100,
         report.second_round_feedback_nav_drag_bps,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)
@@ -1127,7 +1107,7 @@ impl CbBondFundLeverageTierCapAndShadowNavDeviationSqueezeSpec {
         cb_market_depth_million_yuan_per_100bps_impact: f64,
         expected_post_quarter_rebound_capture_fraction: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let spec = Self {
             initial_fund_net_assets_million_yuan,
             initial_total_assets_million_yuan,
@@ -1140,7 +1120,7 @@ impl CbBondFundLeverageTierCapAndShadowNavDeviationSqueezeSpec {
             pre_squeeze_cb_price_yuan: bridge.effective_dirty_price_per_100.clamp(60.0, 350.0),
             expected_post_quarter_rebound_capture_fraction,
         };
-        let _ = evaluate_cb_bond_fund_leverage_tier_cap_and_shadow_nav_deviation_squeeze(&spec)?;
+        evaluate_cb_bond_fund_leverage_tier_cap_and_shadow_nav_deviation_squeeze(&spec)?;
         Ok(spec)
     }
 }
@@ -1165,7 +1145,7 @@ pub struct CbBondFundLeverageTierCapAndShadowNavDeviationSqueezeReport {
 pub fn evaluate_cb_bond_fund_leverage_tier_cap_and_shadow_nav_deviation_squeeze(
     spec: &CbBondFundLeverageTierCapAndShadowNavDeviationSqueezeSpec,
 ) -> Result<CbBondFundLeverageTierCapAndShadowNavDeviationSqueezeReport, crate::errors::CcbError> {
-    let valid = [
+    let valid = all_finite(&[
         spec.initial_fund_net_assets_million_yuan,
         spec.initial_total_assets_million_yuan,
         spec.cb_sleeve_allocation_of_total_assets_fraction,
@@ -1175,10 +1155,7 @@ pub fn evaluate_cb_bond_fund_leverage_tier_cap_and_shadow_nav_deviation_squeeze(
         spec.cb_market_depth_million_yuan_per_100bps_impact,
         spec.pre_squeeze_cb_price_yuan,
         spec.expected_post_quarter_rebound_capture_fraction,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (50.0..=200_000.0).contains(&spec.initial_fund_net_assets_million_yuan)
+    ]) && (50.0..=200_000.0).contains(&spec.initial_fund_net_assets_million_yuan)
         && (spec.initial_fund_net_assets_million_yuan
             ..=2.2 * spec.initial_fund_net_assets_million_yuan)
             .contains(&spec.initial_total_assets_million_yuan)
@@ -1250,7 +1227,7 @@ pub fn evaluate_cb_bond_fund_leverage_tier_cap_and_shadow_nav_deviation_squeeze(
         fire_sale_trough_cb_price_yuan,
         expected_liquidity_provider_rebound_return_bps,
     };
-    if [
+    if !all_finite(&[
         report.statutory_max_leverage_ratio,
         report.initial_leverage_ratio,
         report.post_redemption_net_assets_million_yuan,
@@ -1262,10 +1239,7 @@ pub fn evaluate_cb_bond_fund_leverage_tier_cap_and_shadow_nav_deviation_squeeze(
         report.post_squeeze_shadow_nav_deviation_bps,
         report.fire_sale_trough_cb_price_yuan,
         report.expected_liquidity_provider_rebound_return_bps,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "non-finite cb bond fund leverage tier cap and shadow nav deviation squeeze report"
                 .into(),
@@ -1306,7 +1280,7 @@ impl CbPrivateFundNavDrawdownStopLossAndMandatoryDeleveragingSpec {
         fire_sale_linear_impact_bps_per_pct_adv: f64,
         custodian_forced_execution_fee_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        portfolio_bridge(ctx)?;
         let underlying_cb_portfolio_daily_turnover_million_yuan =
             (ctx.contract.state.outstanding_principal * 0.25).clamp(5.0, 50_000.0);
         Ok(Self {
@@ -1435,7 +1409,7 @@ pub fn evaluate_cb_private_fund_nav_drawdown_stop_loss_and_mandatory_deleveragin
         breaches_warning_line,
         triggers_mandatory_full_fund_liquidation,
     };
-    if [
+    if !all_finite(&[
         report.pre_shock_fund_nav_million_yuan,
         report.pre_shock_cb_position_million_yuan,
         report.direct_mark_to_market_loss_million_yuan,
@@ -1446,10 +1420,7 @@ pub fn evaluate_cb_private_fund_nav_drawdown_stop_loss_and_mandatory_deleveragin
         report.fire_sale_slippage_and_fee_cost_bps,
         report.fire_sale_execution_loss_million_yuan,
         report.post_deleveraging_unit_nav,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "private-fund NAV stop-loss result is non-finite".into(),
         ));
@@ -1476,8 +1447,7 @@ pub struct CbBankWealthManagementSubsidiaryAmortizedCostValuationTransitionAndNe
 
 impl CbBankWealthManagementSubsidiaryAmortizedCostValuationTransitionAndNetWorthVolatilitySpec {
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let cb_exchange_closing_clean_price_per_100 =
             bridge.effective_clean_price_per_100.clamp(55.0, 280.0);
         let spec = Self {
@@ -1494,7 +1464,7 @@ impl CbBankWealthManagementSubsidiaryAmortizedCostValuationTransitionAndNetWorth
             retail_redemption_sensitivity_per_10bps_excess_drawdown: 0.08,
             market_daily_turnover_capacity_million_yuan: 180.0,
         };
-        let _ = evaluate_cb_bank_wealth_management_subsidiary_amortized_cost_valuation_transition_and_net_worth_volatility(&spec)?;
+        evaluate_cb_bank_wealth_management_subsidiary_amortized_cost_valuation_transition_and_net_worth_volatility(&spec)?;
         Ok(spec)
     }
 }

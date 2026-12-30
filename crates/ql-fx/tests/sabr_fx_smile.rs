@@ -25,7 +25,7 @@ fn sabr_lognormal_vol_is_c_infinity_across_atm_and_zero_nu_for_f64_dual_dual2_ta
     let f = 1.12_f64;
     let t = 1.25_f64;
 
-    // 1. Exact Hagan ATM formula Eq. (2.17b) at K = F for beta in {0.0, 0.5, 1.0}.
+    // 1. Exact Hagan ATM formula Eq. (2.18) at K = F for beta in {0.0, 0.5, 1.0}.
     for &beta in &[0.0_f64, 0.5, 1.0] {
         let alpha = 0.14 * f.powf(1.0 - beta);
         let rho = -0.32;
@@ -164,6 +164,386 @@ fn sabr_lognormal_vol_is_c_infinity_across_atm_and_zero_nu_for_f64_dual_dual2_ta
             );
         }
     }
+}
+
+#[test]
+fn hagan_endpoint_correlation_preserves_volatility_slope_and_curvature() {
+    // 95-digit references using chi(z)=asinh((z-rho)/sqrt(1-rho²))+atanh(rho).
+    type D = Dual2<1>;
+    let c = D::from_value;
+    for (sign, k, vol, slope, curvature) in [
+        (
+            1.,
+            0.36787944485023677,
+            0.011104259096319312,
+            92999.30532935736,
+            -6292036983267.898,
+        ),
+        (
+            -1.,
+            2.7182818556418633,
+            0.010278920968974111,
+            -10893.143014329878,
+            147523231395.75378,
+        ),
+    ] {
+        let p =
+            SabrFxSmileParams::try_new(c(0.2), c(1.), c(sign * 1_f64.next_down()), c(0.2)).unwrap();
+        let k = D::variable(k, 0);
+        let s = SabrFxDeltaSmileSection::try_new(
+            c(1.),
+            c(0.),
+            c(0.),
+            c(0.5),
+            p,
+            SabrFxDeltaConvention::ForwardUnadjusted,
+        )
+        .unwrap();
+        let v = s.try_implied_vol(k).unwrap();
+        let (w, deriv) = s.try_implied_vol_and_strike_slope(k).unwrap();
+        assert_eq!(v.val, w.val);
+        for (x, y) in [
+            (v.val, vol),
+            (v.d1[0], slope),
+            (v.d2[0][0], curvature),
+            (deriv.val, slope),
+            (deriv.d1[0], curvature),
+        ] {
+            assert_close(x / y, 1., 2e-14, "Hagan normalized comparison");
+        }
+    }
+}
+
+#[test]
+fn hagan_wing_is_finite_when_the_square_of_z_overflows() {
+    for (a, b, r, n, expected) in [
+        (1e-200, 1., 0.3, 0.2, 0.0003024788848004392),
+        (1e-300, 0.5, -0.9, 0.5, 0.0004965800858404259),
+    ] {
+        let p = SabrFxSmileParams::try_new(a, b, r, n).unwrap();
+        let v = try_sabr_lognormal_vol(2., 1., 0.5, &p).unwrap();
+        assert_close(v / expected, 1., 2e-15, "extreme wing");
+    }
+}
+
+#[test]
+fn sabr_delta_rejects_strikes_that_round_to_the_wrong_probability() {
+    let guard = TapeScope::guard();
+    let t = TapeVar::from_f64;
+    let a = TapeScope::with_active(|tp| tp.input(1e-20));
+    let p = SabrFxSmileParams::try_new(a, t(1.), t(0.), t(0.)).unwrap();
+    let s = SabrFxDeltaSmileSection::try_new(
+        t(1.),
+        t(0.),
+        t(0.),
+        t(1.),
+        p,
+        SabrFxDeltaConvention::ForwardUnadjusted,
+    )
+    .unwrap();
+    let len = TapeScope::with_active(|tp| tp.len());
+    assert!(
+        s.try_strike_from_delta(FxOptionSide::Call, t(0.25))
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|tp| tp.len()), len);
+    assert!(
+        s.try_strike_and_vol_from_delta(FxOptionSide::Call, t(0.25))
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|tp| tp.len()), len);
+    drop(guard);
+}
+
+#[test]
+fn high_total_black_volatility_is_not_bounded_by_a_fixed_log_strike() {
+    let vol = 7.;
+    let p = SabrFxSmileParams::try_new(vol, 1., 0., 0.).unwrap();
+    let conv = SabrFxDeltaConvention::ForwardUnadjusted;
+    let m = SabrFxDeltaSmileSection::try_new(1., 0., 0., 1., p, conv).unwrap();
+    let (atm, v) = m.try_atm_dns_strike_and_vol().unwrap();
+    assert_close(atm.ln(), 24.5, 1e-13, "ATM log strike");
+    assert_eq!(v, vol);
+    let k = m.try_strike_from_delta(FxOptionSide::Call, 0.25).unwrap();
+    assert_close(
+        k.ln(),
+        24.5 + 7. * 0.6744897501960817,
+        1e-13,
+        "call log strike",
+    );
+    assert_close(
+        m.try_delta_from_strike(FxOptionSide::Call, k).unwrap(),
+        0.25,
+        2e-14,
+        "recovered call delta",
+    );
+}
+
+#[test]
+fn rescaling_both_currencies_leaves_sabr_calibration_and_quote_risk_invariant() {
+    let c = SabrFxDeltaConvention::SpotUnadjusted;
+    let beta = 0.5;
+    let section = |s: f64| {
+        SabrFxDeltaSmileSection::try_new(
+            s,
+            0.,
+            0.,
+            1.4,
+            SabrFxSmileParams::try_new(0.15 * s.sqrt(), beta, -0.25, 0.6).unwrap(),
+            c,
+        )
+        .unwrap()
+    };
+    let ref_j = section(1.).try_quote_jacobian().unwrap();
+    for s in [1e-80_f64, 1e80_f64] {
+        let j = section(s).try_quote_jacobian().unwrap();
+        for i in 0..3 {
+            for col in 0..3 {
+                let scale = if col == 0 { s.sqrt() } else { 1. };
+                assert_close(
+                    j.dquote_dparam[i][col] * scale,
+                    ref_j.dquote_dparam[i][col],
+                    2e-13,
+                    "scaled quote derivative",
+                );
+                assert_close(
+                    j.dparam_dquote[col][i] / scale,
+                    ref_j.dparam_dquote[col][i],
+                    5e-10,
+                    "scaled inverse",
+                );
+            }
+        }
+        for five in [false, true] {
+            let quotes = section(1.).try_implied_market_quotes(five).unwrap();
+            let fit = try_calibrate_sabr_fx_smile(s, 0., 0., 1.4, beta, c, &quotes).unwrap();
+            let y = fit.fitted_quotes;
+            let mut rss = (y.atm_dns_vol - quotes.atm_dns_vol).powi(2)
+                + (y.rr_25d - quotes.rr_25d).powi(2)
+                + (y.bf_25d - quotes.bf_25d).powi(2);
+            if five {
+                rss += (y.rr_10d.unwrap() - quotes.rr_10d.unwrap()).powi(2);
+                rss += (y.bf_10d.unwrap() - quotes.bf_10d.unwrap()).powi(2);
+            }
+            assert_eq!(fit.rms_error, (rss / if five { 5. } else { 3. }).sqrt());
+            assert_close(
+                fit.smile.params.alpha / s.sqrt(),
+                0.15,
+                5e-12,
+                "scaled alpha",
+            );
+            assert_close(fit.smile.params.rho, -0.25, 1e-10, "scaled rho");
+            assert_close(fit.smile.params.nu, 0.6, 1e-10, "scaled nu");
+        }
+    }
+}
+
+#[test]
+fn scaled_unadjusted_fx_tail_delta_survives_the_unit_probability_underflow() {
+    let vol = 0.2;
+    let rate = -300.;
+    let conv = SabrFxDeltaConvention::SpotUnadjusted;
+    let p = SabrFxSmileParams::try_new(vol, 1., 0., 0.).unwrap();
+    let m = SabrFxDeltaSmileSection::try_new(1., rate, rate, 1., p, conv).unwrap();
+    let calc = FxDeltaCalculator::new(
+        FxOptionSide::Call,
+        conv.into(),
+        1.,
+        m.domestic_df(),
+        m.foreign_df(),
+        vol,
+    )
+    .unwrap();
+    let delta = 1e-280;
+    let expected = calc.strike_from_delta(delta).unwrap();
+    let actual = m.try_strike_from_delta(FxOptionSide::Call, delta).unwrap();
+    assert_close(actual / expected, 1., 1e-12, "scaled Black strike");
+    assert_close(
+        m.try_delta_from_strike(FxOptionSide::Call, actual).unwrap() / delta,
+        1.,
+        1e-10,
+        "tail probability",
+    );
+}
+
+#[test]
+fn sabr_fitted_level_and_greeks_have_the_correct_forward_units() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let m = SabrFxDeltaSmileSection::try_new(
+        1.,
+        0.,
+        0.,
+        1.4,
+        SabrFxSmileParams::try_new(0.15, 0.5, -0.25, 0.6).unwrap(),
+        SabrFxDeltaConvention::ForwardUnadjusted,
+    )
+    .unwrap();
+    for five in [false, true] {
+        let q = m.try_implied_market_quotes(five).unwrap();
+        let quotes = FxMarketSmileQuotes {
+            atm_dns_vol: c(q.atm_dns_vol),
+            rr_25d: c(q.rr_25d),
+            bf_25d: c(q.bf_25d),
+            rr_10d: q.rr_10d.map(c),
+            bf_10d: q.bf_10d.map(c),
+        };
+        let spot = D::variable(1., 0) * 1e80;
+        let rate = D::variable(0.05, 1);
+        let fit = try_calibrate_sabr_fx_smile(
+            spot,
+            rate,
+            c(0.),
+            c(1.4),
+            c(0.5),
+            m.delta_convention,
+            &quotes,
+        )
+        .unwrap();
+        let a = fit.smile.params.alpha;
+        assert_close(a.d1[0] / a.val, 0.5, 1e-12, "spot derivative");
+        assert_close(a.d1[1] / a.val, 0.7, 1e-12, "carry derivative");
+        assert_close(a.d2[0][0] / a.val, -0.25, 1e-12, "spot curvature");
+        assert_close(a.d2[0][1] / a.val, 0.35, 1e-12, "mixed derivative");
+        assert_close(a.d2[1][1] / a.val, 0.49, 1e-12, "carry curvature");
+    }
+}
+
+#[test]
+fn requesting_a_strike_slope_preserves_the_quoted_volatility() {
+    let c = Dual2::<1>::from_value;
+    for (beta, nu) in [(0., 0.), (0.5, 0.1), (1., 0.85)] {
+        let parameters = SabrFxSmileParams::try_new(c(0.1), c(beta), c(-0.5), c(nu)).unwrap();
+        let smile = SabrFxDeltaSmileSection::try_new(
+            c(1.15),
+            c(0.042),
+            c(0.018),
+            c(1.25),
+            parameters,
+            SabrFxDeltaConvention::ForwardPremiumAdjusted,
+        )
+        .unwrap();
+        for strike in [0.17, 1., 1.15, 1.185, 1.2, 12.5] {
+            let k = Dual2::variable(strike, 0);
+            let expected = smile.try_implied_vol(k).unwrap();
+            let (vol, slope) = smile.try_implied_vol_and_strike_slope(k).unwrap();
+            assert_eq!(vol.val, expected.val);
+            assert_close(slope.val, expected.d1[0], 1e-12, "strike slope");
+            assert_close(slope.d1[0], expected.d2[0][0], 1e-10, "strike curvature");
+        }
+    }
+}
+
+#[test]
+fn premium_adjusted_call_accepts_the_flat_volatility_wing_root() {
+    let c = Dual2::<1>::from_value;
+    let convention = SabrFxDeltaConvention::ForwardPremiumAdjusted;
+    for (vol, delta) in [
+        (0.01, 1e-30),
+        (1., 1e-35),
+        (0.5, 1e-150),
+        (3.5, 1e-3),
+        (1.5, 1e-120),
+    ] {
+        let sigma = Dual2::variable(vol, 0);
+        let params = SabrFxSmileParams::try_new(sigma, c(1.), c(0.), c(0.)).unwrap();
+        let section =
+            SabrFxDeltaSmileSection::try_new(c(1.), c(0.), c(0.), c(1.), params, convention)
+                .unwrap();
+        let side = FxOptionSide::Call;
+        let black =
+            FxDeltaCalculator::new(side, convention.into(), c(1.), c(1.), c(1.), sigma).unwrap();
+        let expected = black.strike_from_delta(c(delta)).unwrap();
+        let strike = section.try_strike_from_delta(side, c(delta)).unwrap();
+        assert_close(strike.val / expected.val, 1., 2e-13, "strike");
+        assert_close(strike.d1[0] / expected.d1[0], 1., 2e-13, "strike vega");
+        assert_close(strike.d2[0][0] / expected.d2[0][0], 1., 2e-12, "curvature");
+        let observed = section.try_delta_from_strike(side, strike).unwrap();
+        assert_close(observed.val / delta, 1., 2e-12, "delta round trip");
+    }
+}
+
+#[test]
+fn nested_delta_strikes_leave_the_quoted_deltas_constant() {
+    use FxOptionSide::{Call, Put};
+    use ql_ad::Jet1;
+    type J = Jet1<Dual<1>>;
+    let c = J::from_f64;
+    let alpha = J::variable(Dual::variable(0.15, 0));
+    let params = SabrFxSmileParams::try_new(alpha, c(0.65), c(-0.4), c(0.8)).unwrap();
+    for conv in ALL_CONVENTIONS {
+        let s = SabrFxDeltaSmileSection::try_new(c(1.12), c(0.04), c(0.01), c(1.25), params, conv)
+            .unwrap();
+        let (atm, _) = s.try_atm_dns_strike_and_vol().unwrap();
+        let straddle = s.try_delta_from_strike(Call, atm).unwrap()
+            + s.try_delta_from_strike(Put, atm).unwrap();
+        assert_close(straddle.dv.d[0], 0., 1e-10, "nested ATM neutrality");
+        for (side, delta) in [(Call, 0.25), (Put, -0.25)] {
+            let k = s.try_strike_from_delta(side, c(delta)).unwrap();
+            let restored = s.try_delta_from_strike(side, k).unwrap();
+            assert_close(restored.dv.val, 0., 1e-11, "nested wing first derivative");
+            assert_close(restored.dv.d[0], 0., 1e-10, "nested wing curvature");
+        }
+    }
+}
+
+#[test]
+fn nested_three_and_five_quote_fits_preserve_parameter_curvature() {
+    use ql_ad::Jet1;
+    fn roundtrip<T: Real>(alpha: T, five: bool) -> SabrFxSmileParams<T> {
+        let c = T::from_f64;
+        let params = SabrFxSmileParams::try_new(alpha, c(0.65), c(-0.4), c(0.8)).unwrap();
+        let conv = SabrFxDeltaConvention::SpotPremiumAdjusted;
+        let smile =
+            SabrFxDeltaSmileSection::try_new(c(1.12), c(0.04), c(0.01), c(1.25), params, conv)
+                .unwrap();
+        let quotes = smile.try_implied_market_quotes(five).unwrap();
+        try_calibrate_sabr_fx_smile(c(1.12), c(0.04), c(0.01), c(1.25), c(0.65), conv, &quotes)
+            .unwrap()
+            .smile
+            .params
+    }
+    let alpha = Jet1::<Dual2<1>>::variable(Dual2::variable(0.15, 0));
+    for five in [false, true] {
+        let p = roundtrip(alpha, five);
+        let base = roundtrip(0.15, five);
+        for (fitted, primal, expected) in [
+            (p.alpha, base.alpha, 1.),
+            (p.rho, base.rho, 0.),
+            (p.nu, base.nu, 0.),
+        ] {
+            assert_eq!(fitted.v.val, primal);
+            assert_close(fitted.dv.val, expected, 1e-10, "roundtrip slope");
+            assert_close(fitted.dv.d1[0], 0., 1e-9, "roundtrip curvature");
+            assert_close(fitted.dv.d2[0][0], 0., 1e-8, "roundtrip third derivative");
+        }
+    }
+}
+
+#[test]
+fn five_point_fit_rejects_a_stationary_saddle_and_restores_the_tape() {
+    // At alpha ≈ 0.195995, rho ≈ nu ≈ 0 the gradient vanishes.
+    // Moving to rho = 0.02 and nu = 0.0015 lowers the least-squares loss.
+    let _guard = TapeScope::guard_with_hessian();
+    let atm = TapeScope::with_active(|tx| tx.input(0.19));
+    let c = TapeVar::from_f64;
+    let quotes = FxMarketSmileQuotes::five_point(atm, c(-0.05), c(0.0005), c(-0.114), c(0.0005));
+    let mark = || TapeScope::with_active(|tx| (tx.len(), tx.mark()));
+    let before = mark();
+    let result = try_calibrate_sabr_fx_smile(
+        c(1.),
+        c(0.),
+        c(0.),
+        c(5.),
+        c(0.),
+        SabrFxDeltaConvention::ForwardUnadjusted,
+        &quotes,
+    );
+    assert!(matches!(
+        result,
+        Err(SabrFxSmileError::CalibrationFailed(_))
+    ));
+    assert_eq!(mark(), before);
 }
 
 #[test]

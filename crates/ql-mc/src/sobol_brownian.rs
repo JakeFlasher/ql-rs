@@ -117,6 +117,15 @@ impl SobolBrownianGenerator {
         self.step = self.plan.times().len();
         Ok(())
     }
+
+    pub(crate) fn reseed_burley(&mut self, seed: u32, skip: u32) -> Result<(), SobolPathError> {
+        let Source::Burley(src) = &mut self.source else {
+            return Err(QmcError::InvalidState.into());
+        };
+        src.reseed(seed)?;
+        self.seek(skip)
+    }
+
     /// Discards previous unread steps. On failure no new path is drawable
     /// and the ordinal remains unchanged.
     pub fn next_path(&mut self) -> Result<&[f64], SobolPathError> {

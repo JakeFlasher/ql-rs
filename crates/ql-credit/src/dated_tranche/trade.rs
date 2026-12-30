@@ -1,6 +1,6 @@
 use super::{TrancheError, TrancheHistory, TrancheLossLaw, finite};
 use crate::ProtectionSide;
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Real, ScaledJetCoeff as Scaled, TapeScope};
 use ql_curves::{
     CashflowDiscount, FixedCouponPeriod, SwapPayment, SwapValuationDates, YieldTermStructure,
 };
@@ -186,15 +186,14 @@ impl<T: Real> DatedSyntheticTranche<T> {
             let a = tr.attachment;
             let d = tr.detachment;
             let width = d - a;
-            let scale = history.pool_notional() * tr.participation;
-            let cash = |x: T| {
-                finite(if scale.val().is_normal() && scale.all_lanes_finite() {
-                    scale * x
-                } else {
-                    (history.pool_notional() * x) * tr.participation
-                })
+            // Work in larger units for subnormal layer widths so that
+            // discounting or prorating a coupon preserves its fractional cash.
+            let scale = if width.val().is_subnormal() {
+                f64::from_bits((1023 + 128) << 52)
+            } else {
+                1.
             };
-            let original = cash(width)?;
+            let expand = |v: T| if scale == 1. { v } else { v * scale };
             let (lo, hi) = history.residual_strikes(t, a, d)?;
             let balance = remaining_width(width, lo, hi);
             let mut losses = FutureLoss {
@@ -244,7 +243,7 @@ impl<T: Real> DatedSyntheticTranche<T> {
                     continue;
                 }
                 let alloc = history.event_allocation(i, a, d)?;
-                let claim = discount.at(e.settlement)? * alloc;
+                let claim = discount.at(e.settlement)? * expand(alloc);
                 known += claim;
                 if tr.accrual_on_default
                     && let Some(p) = self.period_containing(e.event)
@@ -280,8 +279,8 @@ impl<T: Real> DatedSyntheticTranche<T> {
                             return Ok(());
                         }
                         let before = losses.at(l)?;
-                        let increment = losses.at(r)? - before;
-                        let claim = discount.at(event)? * increment;
+                        let increment = loss_increment(before, losses.at(r)?);
+                        let claim = discount.at(event)? * expand(increment);
                         projected += claim;
                         if tr.accrual_on_default
                             && let Some(p) = self.period_containing(r)
@@ -308,7 +307,7 @@ impl<T: Real> DatedSyntheticTranche<T> {
                     let (l, h) = history.residual_strikes(date, a, d)?;
                     Ok(remaining_width(width, l, h))
                 } else {
-                    Ok(balance - losses.at(date)?)
+                    Ok(losses.at(date)?.1)
                 }
             };
             for p in &self.periods {
@@ -317,8 +316,9 @@ impl<T: Real> DatedSyntheticTranche<T> {
                 }
                 match grid.premium {
                     TranchePremiumTiming::Scheduled => {
-                        scheduled +=
-                            discount.at(p.payment_date)? * outstanding(p.accrual_end)? * p.fraction;
+                        scheduled += discount.at(p.payment_date)?
+                            * expand(outstanding(p.accrual_end)?)
+                            * p.fraction;
                     }
                     TranchePremiumTiming::CellEnd => visit_cells(
                         p.accrual_start,
@@ -336,7 +336,7 @@ impl<T: Real> DatedSyntheticTranche<T> {
                                 if fraction < 0. {
                                     return Err(TrancheError::Date);
                                 }
-                                scheduled += discount.at(pay)? * outstanding(r)? * fraction;
+                                scheduled += discount.at(pay)? * expand(outstanding(r)?) * fraction;
                             }
                             Ok(())
                         },
@@ -348,27 +348,39 @@ impl<T: Real> DatedSyntheticTranche<T> {
             } else {
                 None
             };
-            let upfront_base = upfront_df.map_or(T::zero(), |df| width * df);
-            let unit_fee = finite(upfront_base * tr.upfront_fraction)?;
-            let unit_protection = finite(known + projected)?;
-            let unit_annuity = finite(scheduled + accrual)?;
-            let before_fee = finite((-tr.running_spread).mul_add(unit_annuity, unit_protection))?;
-            let net = cash((-tr.upfront_fraction).mul_add(upfront_base, before_fee))?;
-            // Fair quotes are scale-free; extremely small notionals do not make
-            // an otherwise identifiable, entitled cash leg disappear.
-            let fair_running_spread = if unit_annuity.val() > 0. {
-                Some(finite((unit_protection - unit_fee) / unit_annuity)?)
-            } else {
-                None
+            // Form the signed claim from separate protection and premium
+            // terms. A fee can offset only one of the two protection amounts.
+            let face = history.pool_notional();
+            let part = tr.participation;
+            let (one, zero) = (T::one(), T::zero());
+            let unit = Scaled::from_f64(1. / scale);
+            let width = expand(width);
+            let annuity = finite(scheduled + accrual)?;
+            let df = upfront_df.unwrap_or(zero);
+            let flows = |k: Scaled, rate: T, fee: T| {
+                [
+                    (k, [known, one, one]),
+                    (k, [projected, one, one]),
+                    (-k, [scheduled, rate, one]),
+                    (-k, [accrual, rate, one]),
+                    (-k, [width, df, fee]),
+                ]
             };
+            let with_face = |(k, [x, y, z]): (Scaled, [T; 3])| (k, [face, part, x, y, z]);
+            let cash = |x, y, z| finite(T::sum_products(&[with_face((unit, [x, y, z]))]));
+            let net = finite(T::sum_products(
+                &flows(unit, tr.running_spread, tr.upfront_fraction).map(with_face),
+            ))?;
+            // Normalize numerator and denominator together before division.
+            let quote = |x: T, y: T, rate, fee| {
+                let k = Scaled::from_f64(1.) / x.val() / y.val();
+                finite(T::sum_products(&flows(k, rate, fee)) / T::sum_products(&[(k, [x, y])]))
+            };
+            let fair_running_spread = (annuity.val() > 0.)
+                .then(|| quote(annuity, one, zero, tr.upfront_fraction))
+                .transpose()?;
             let fair_upfront_fraction = upfront_df
-                .map(|df| {
-                    finite(if upfront_base.val().is_normal() {
-                        before_fee / upfront_base
-                    } else {
-                        (before_fee / width) / df
-                    })
-                })
+                .map(|df| quote(width, df, tr.running_spread, zero))
                 .transpose()?;
             Ok(DatedTrancheValue {
                 npv: if tr.side == ProtectionSide::Buyer {
@@ -376,16 +388,16 @@ impl<T: Real> DatedSyntheticTranche<T> {
                 } else {
                     -net
                 },
-                original_notional: original,
-                remaining_notional: cash(balance)?,
-                known_protection_pv: cash(known)?,
-                projected_protection_pv: cash(projected)?,
-                scheduled_annuity: cash(scheduled)?,
-                default_accrual_annuity: cash(accrual)?,
-                risky_annuity: cash(unit_annuity)?,
-                scheduled_premium_pv: cash(scheduled * tr.running_spread)?,
-                accrual_on_default_pv: cash(accrual * tr.running_spread)?,
-                upfront_pv: cash(unit_fee)?,
+                original_notional: cash(width, one, one)?,
+                remaining_notional: cash(expand(balance), one, one)?,
+                known_protection_pv: cash(known, one, one)?,
+                projected_protection_pv: cash(projected, one, one)?,
+                scheduled_annuity: cash(scheduled, one, one)?,
+                default_accrual_annuity: cash(accrual, one, one)?,
+                risky_annuity: cash(annuity, one, one)?,
+                scheduled_premium_pv: cash(scheduled, tr.running_spread, one)?,
+                accrual_on_default_pv: cash(accrual, tr.running_spread, one)?,
+                upfront_pv: cash(width, df, tr.upfront_fraction)?,
                 fair_running_spread,
                 fair_upfront_fraction,
             })
@@ -430,15 +442,24 @@ struct FutureLoss<'a, T: Real, L: ?Sized> {
     lo: T,
     hi: T,
     balance: T,
-    values: BTreeMap<Date, T>,
+    values: BTreeMap<Date, (T, T)>,
+}
+// Both reported losses can equal the full width while the surviving
+// notionals still differ. Use the smaller of the two cumulative amounts.
+fn loss_increment<T: Real>(before: (T, T), after: (T, T)) -> T {
+    if before.1.val() < after.0.val() {
+        before.1 - after.1
+    } else {
+        after.0 - before.0
+    }
 }
 impl<T: Real, L: TrancheLossLaw<T> + ?Sized> FutureLoss<'_, T, L> {
-    fn at(&mut self, date: Date) -> Result<T> {
+    fn at(&mut self, date: Date) -> Result<(T, T)> {
         if date < self.date {
             return Err(TrancheError::Date);
         }
         if self.balance.val() == 0. || date == self.date {
-            return Ok(T::zero());
+            return Ok((T::zero(), self.balance));
         }
         if let Some(&v) = self.values.get(&date) {
             return Ok(v);
@@ -449,19 +470,39 @@ impl<T: Real, L: TrancheLossLaw<T> + ?Sized> FutureLoss<'_, T, L> {
                 return Err(TrancheError::InconsistentLoss);
             }
         }
-        let v = finite(self.law.expected_layer_loss(date, self.lo, self.hi)?)?;
-        if v.val() < 0.
-            || v.val() > self.balance.val()
-            || self
-                .values
-                .range(..date)
-                .next_back()
-                .is_some_and(|(_, before)| before.val() > v.val())
+        let (loss, remaining) = self
+            .law
+            .expected_layer_loss_and_balance(date, self.lo, self.hi)?;
+        let (loss, remaining) = (finite(loss)?, finite(remaining)?);
+        let width = self.hi.val() - self.lo.val();
+        if loss.val() < 0.
+            || loss.val() > self.balance.val()
+            || remaining.val() < 0.
+            || ((loss.val() + remaining.val()) - width).abs() > 64. * f64::EPSILON * width
+        {
+            return Err(TrancheError::InconsistentLoss);
+        }
+        let v = (
+            loss,
+            if loss.val() <= 0.5 * self.balance.val() {
+                self.balance - loss
+            } else {
+                remaining
+            },
+        );
+        let decreasing = |(l0, r0): (T, T), (l1, r1): (T, T)| {
+            l0.val() > l1.val() || (r0.val() < l1.val() && r0.val() < r1.val())
+        };
+        if self
+            .values
+            .range(..date)
+            .next_back()
+            .is_some_and(|(_, &before)| decreasing(before, v))
             || self
                 .values
                 .range(date..)
                 .next()
-                .is_some_and(|(_, after)| after.val() < v.val())
+                .is_some_and(|(_, &after)| decreasing(v, after))
         {
             return Err(TrancheError::InconsistentLoss);
         }

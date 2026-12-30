@@ -22,8 +22,13 @@ use ql_ad::{Dual, Real, TapeScope};
 use ql_instruments::OptionType;
 use ql_math::PhiloxRng;
 use ql_math::ou_moments::decay_ratio;
+use ql_math::sample_moments::AntitheticMean;
 use thiserror::Error;
 
+use crate::swing_storage::{
+    InventoryValue, antithetic_mean_and_se, include_rate_knots, interp_linear, inventory_grid,
+    storage_cashflow,
+};
 use crate::{
     CalibratedSchwartzSmith2F, CommodityFuturesCurve, SchwartzSmith2F, SeasonalParams,
     StorageRatchetPoint,
@@ -31,7 +36,9 @@ use crate::{
 
 const MAX_STATE_SLICES: usize = 4096;
 const MAX_STATE_CELLS: usize = 8_388_608;
-const GRID_TOL: f64 = 1e-10;
+const MAX_LSMC_TRAIN_CELLS: usize = 33_554_432;
+// Only absorb roundoff from scaling and subtracting the mandatory volume.
+const GRID_TOL: f64 = 8. * f64::EPSILON;
 
 /// Typed errors returned by the 2-factor Schwartz–Smith gas storage and swing engines.
 #[derive(Clone, Debug, Error, PartialEq)]
@@ -646,15 +653,18 @@ impl<T: Real> Swing2fSpec<T> {
             ));
         }
         let m = self.decision_times.len() as f64;
-        let max_possible = m * self.q_max;
-        let tol = 1e-10 * self.v_max.abs().max(max_possible).max(1.0);
-        if m * self.q_min > self.v_max + tol {
+        // Compare each bound with its own achievable volume. A loose cap
+        // must not make an impossible minimum appear attainable.
+        let exceeds = |required: f64, available: f64| {
+            !required.is_finite() || required - available > GRID_TOL * required
+        };
+        if exceeds(m * self.q_min, self.v_max) {
             return Err(StorageSwing2fError::InfeasibleConstraint(
                 "M * q_min exceeds global cap v_max",
             ));
         }
         if matches!(self.take_or_pay_penalty, TakeOrPayPenalty::HardConstraint)
-            && self.v_min > max_possible + tol
+            && exceeds(self.v_min, m * self.q_max)
         {
             return Err(StorageSwing2fError::InfeasibleConstraint(
                 "hard v_min exceeds M * q_max",
@@ -853,6 +863,8 @@ pub struct Storage2fPdeReport<T: Real = f64> {
     pub total_value: T,
     pub intrinsic_value: T,
     pub extrinsic_value: T,
+    /// Uniform reporting nodes. The solver also retains the opening
+    /// inventory and exercise thresholds between these nodes.
     pub inventory_grid: Vec<f64>,
     pub initial_value_profile: Vec<T>,
 }
@@ -929,17 +941,34 @@ fn validate_curve_at_times<T: Real>(
     Ok(fwds)
 }
 
-fn build_inventory_grid(max_capacity: f64, points: usize) -> Vec<f64> {
-    let step = max_capacity / ((points - 1) as f64);
-    (0..points)
-        .map(|i| {
-            if i + 1 == points {
-                max_capacity
-            } else {
-                (i as f64) * step
-            }
-        })
-        .collect()
+fn storage_grid<T: Real>(spec: &Storage2fSpec<T>, points: usize, limit: usize) -> Res<Vec<f64>> {
+    let mut anchors = Vec::new();
+    if let TerminalInventoryRule::TargetPenalty {
+        target_inventory, ..
+    } = spec.terminal_rule
+    {
+        anchors.push(target_inventory);
+    }
+    let limit = limit.min(MAX_STATE_SLICES);
+    if spec.ratchets.is_none() {
+        let rates = std::iter::repeat_n(
+            (spec.max_injection, spec.max_withdrawal),
+            spec.decision_times.len(),
+        );
+        let budget = limit
+            .saturating_sub(points + anchors.len() + 1)
+            .min(4 * points);
+        include_rate_knots(&mut anchors, spec.max_capacity, rates, budget);
+    }
+    anchors.push(spec.initial_inventory);
+    inventory_grid(spec.max_capacity, points, &anchors, limit).ok_or(
+        StorageSwing2fError::InvalidGrid("storage inventory resolution is not representable"),
+    )
+}
+
+// Opening inventory is explicitly inserted into both physical grids.
+fn opening_value<T: Real>(grid: &[f64], values: &[T], opening: f64) -> T {
+    values[grid.partition_point(|&x| x < opening)]
 }
 
 struct SwingVolumeLattice {
@@ -957,7 +986,7 @@ impl SwingVolumeLattice {
         let dq = (spec.q_max - spec.q_min).max(0.0);
         let u_max = (m * dq).min((spec.v_max - m * spec.q_min).max(0.0));
         let u_min = (spec.v_min - m * spec.q_min).max(0.0);
-        if dq <= 1e-15 || u_max <= 1e-15 {
+        if dq == 0.0 || u_max == 0.0 {
             return Ok(Self {
                 grid: vec![0.0],
                 q_min: spec.q_min,
@@ -971,17 +1000,16 @@ impl SwingVolumeLattice {
         let tol_max = GRID_TOL * ratio_max.max(1.0);
         let max_is_int = (ratio_max - ratio_max.round()).abs() <= tol_max;
         let ratio_min = u_min / dq;
-        let min_is_int = u_min <= GRID_TOL
-            || (ratio_min - ratio_min.round()).abs() <= GRID_TOL * ratio_min.max(1.0);
+        let min_is_int = (ratio_min - ratio_min.round()).abs() <= GRID_TOL * ratio_min;
         let step = dq / (substeps as f64);
-        let n_intervals = (u_max / step).ceil() as usize;
-        if n_intervals + 1 > MAX_STATE_SLICES {
+        let n_intervals = (ratio_max * substeps as f64).ceil().max(1.) as usize;
+        if step == 0.0 || n_intervals >= MAX_STATE_SLICES {
             return Err(StorageSwing2fError::InvalidGrid(
                 "swing volume lattice exceeds 4096 slices",
             ));
         }
         let m_usize = spec.decision_times.len();
-        let dedup_tol = GRID_TOL * u_max.max(1.0);
+        let dedup_tol = GRID_TOL * u_max;
         let mut raw = Vec::with_capacity(n_intervals + 2 + 2 * (m_usize + 1));
         for k in 0..n_intervals {
             let v = (k as f64) * step;
@@ -1005,8 +1033,9 @@ impl SwingVolumeLattice {
         raw.sort_by(f64::total_cmp);
         let mut grid: Vec<f64> = Vec::with_capacity(raw.len());
         for v in raw {
+            // A small positive minimum near zero is still a mandatory take.
             if let Some(&last) = grid.last()
-                && (v - last).abs() <= dedup_tol
+                && (v - last).abs() <= GRID_TOL * v
             {
                 continue;
             }
@@ -1036,20 +1065,6 @@ impl SwingVolumeLattice {
             u_min,
         })
     }
-}
-
-#[inline]
-fn interp_linear<T: Real>(xs: &[f64], ys: &[T], x: f64) -> T {
-    let n = xs.len();
-    if n == 1 || x <= xs[0] {
-        return ys[0];
-    }
-    if x >= xs[n - 1] {
-        return ys[n - 1];
-    }
-    let idx = xs.partition_point(|&v| v <= x).saturating_sub(1).min(n - 2);
-    let w = (x - xs[idx]) / (xs[idx + 1] - xs[idx]);
-    ys[idx] * T::from_f64(1.0 - w) + ys[idx + 1] * T::from_f64(w)
 }
 
 /// Generic `<T: Real>` shape-preserving monotone-concave cubic Hermite (PCHIP) interpolator.
@@ -1196,25 +1211,27 @@ impl<'a, T: Real> MonotoneCubic1D<'a, T> {
         let a = (y0 - y1) * T::from_f64(6.0) + hk * (m0 + m1) * T::from_f64(3.0);
         let b = (y1 - y0) * T::from_f64(6.0) - hk * (m0 * T::from_f64(2.0) + m1) * T::from_f64(2.0);
         let c = hk * (m0 + slope);
-        let (av, bv, cv) = (a.val(), b.val(), c.val());
-        let s_star = if av.abs() > 1e-14 {
-            if bv * bv - 4.0 * av * cv <= 0.0 {
-                return None;
-            }
-            let disc = (b * b - a * c * T::from_f64(4.0)).sqrt();
-            let two_a = a * T::from_f64(2.0);
-            [(-b - disc) / two_a, (-b + disc) / two_a]
-                .into_iter()
-                .find(|r| {
-                    let rv = r.val();
-                    rv > s_lo + 1e-12 && rv < s_hi - 1e-12 && (2.0 * av * rv + bv) < 0.0
-                })?
-        } else if bv < -1e-14 {
-            let r = -c / b;
-            (r.val() > s_lo + 1e-12 && r.val() < s_hi - 1e-12).then_some(r)?
+        let scale = a.val().abs().max(b.val().abs()).max(c.val().abs());
+        if scale == 0.0 {
+            return None;
+        }
+        let (a, b, c) = (a / scale, b / scale, c / scale);
+        let disc = b * b - a * c * 4.0;
+        if disc.val() <= 0.0 {
+            return None;
+        }
+        // Only the root with negative curvature is a maximum. Rationalize
+        // it for b < 0, including the linear limit a = 0.
+        let s_star = if b.val() < 0.0 {
+            c * 2.0 / (disc.sqrt() - b)
+        } else if a.val() != 0.0 {
+            (-b - disc.sqrt()) / (a * 2.0)
         } else {
             return None;
         };
+        if !(s_lo < s_star.val() && s_star.val() < s_hi) {
+            return None;
+        }
         let target_t = T::from_f64(self.xs[k]) + hk * s_star;
         Some((
             self.eval_seg(k, s_star) + slope * (target_t - T::from_f64(inv)),
@@ -1242,17 +1259,6 @@ fn storage_unit_prices<T: Real>(spec: &Storage2fSpec<T>, spot: T) -> (T, T) {
         (T::one() + spec.injection_loss) * spot + spec.injection_fee,
         (T::one() - spec.withdrawal_loss) * spot - spec.withdrawal_fee,
     )
-}
-
-#[inline]
-fn storage_cashflow_real<T: Real>(buy: T, sell: T, delta_inv: f64) -> T {
-    if delta_inv > 0.0 {
-        -buy * T::from_f64(delta_inv)
-    } else if delta_inv < 0.0 {
-        sell * T::from_f64(-delta_inv)
-    } else {
-        T::zero()
-    }
 }
 
 #[inline]
@@ -1300,21 +1306,21 @@ fn optimize_storage_single<T: Real>(
     let mut best_val = eval_c(inv);
     let mut best_target = inv;
     for target in [lo, hi] {
-        if (target - inv).abs() > 1e-14 {
-            let cand = storage_cashflow_real(buy, sell, target - inv) + eval_c(target);
+        if target != inv {
+            let cand = storage_cashflow(buy, sell, target - inv) + eval_c(target);
             if cand.val() > best_val.val() {
                 best_val = cand;
                 best_target = target;
             }
         }
     }
-    let start_k = inv_grid.partition_point(|&v| v <= lo + 1e-14);
+    let start_k = inv_grid.partition_point(|&v| v <= lo);
     for (k, &vk) in inv_grid.iter().enumerate().skip(start_k) {
-        if vk >= hi - 1e-14 {
+        if vk >= hi {
             break;
         }
-        if (vk - inv).abs() > 1e-14 {
-            let cand = storage_cashflow_real(buy, sell, vk - inv) + cont_values[k];
+        if vk != inv {
+            let cand = storage_cashflow(buy, sell, vk - inv) + cont_values[k];
             if cand.val() > best_val.val() {
                 best_val = cand;
                 best_target = vk;
@@ -1336,7 +1342,7 @@ fn optimize_storage_single<T: Real>(
                 (lo.max(x0), inv.min(x1), -sell),
                 (inv.max(x0), hi.min(x1), -buy),
             ] {
-                if seg_hi > seg_lo + 1e-12
+                if seg_hi > seg_lo
                     && let Some((cand, tgt)) = c.interior_max_on_segment(
                         k,
                         (seg_lo - x0) / h,
@@ -1448,16 +1454,16 @@ fn optimize_swing_single<T: Real>(
     };
     let mut best_val = eval_at(lo_u);
     let mut best_u = lo_u;
-    if hi_u > lo_u + 1e-14 {
+    if hi_u > lo_u {
         let cand = eval_at(hi_u);
         if cand.val() > best_val.val() {
             best_val = cand;
             best_u = hi_u;
         }
         if !lattice.exact_unit_lattice {
-            let start_k = lattice.grid.partition_point(|&v| v <= lo_u + 1e-14);
+            let start_k = lattice.grid.partition_point(|&v| v <= lo_u);
             for (k, &uk) in lattice.grid.iter().enumerate().skip(start_k) {
-                if uk >= hi_u - 1e-14 {
+                if uk >= hi_u {
                     break;
                 }
                 let cand = unit_payoff * T::from_f64(lattice.q_min + (uk - u)) + cont_values[k];
@@ -1508,36 +1514,78 @@ fn optimize_swing_fiber_real<T: Real>(
     }
 }
 
+fn intrinsic_rollback<T: Real>(
+    times: &[f64],
+    rate: T,
+    mut continuation: Vec<T>,
+    mut decide: impl FnMut(usize, &[T], &mut [T]),
+) -> Vec<T> {
+    let mut current = vec![T::zero(); continuation.len()];
+    for m in (0..times.len()).rev() {
+        decide(m, &continuation, &mut current);
+        let dt = times[m] - if m == 0 { 0.0 } else { times[m - 1] };
+        let df = (-rate * T::from_f64(dt)).exp();
+        for (next, &value) in continuation.iter_mut().zip(&current) {
+            *next = value * df;
+        }
+    }
+    continuation
+}
+
 fn eval_storage_intrinsic_profile<T: Real>(
     spec: &Storage2fSpec<T>,
     fwds: &[T],
     inv_grid: &[f64],
     interpolation: InventoryInterpolation,
 ) -> Vec<T> {
-    let m_len = spec.decision_times.len();
-    let n_inv = inv_grid.len();
-    let mut cont: Vec<T> = inv_grid
-        .iter()
-        .map(|&inv| storage_terminal_value(spec, fwds[m_len - 1], inv))
-        .collect();
-    let mut curr = vec![T::zero(); n_inv];
-    for m in (0..m_len).rev() {
-        optimize_storage_fiber_real(spec, inv_grid, &cont, fwds[m], interpolation, &mut curr);
-        let dt = spec.decision_times[m]
-            - if m == 0 {
-                0.0
+    if spec.ratchets.is_none()
+        && !matches!(
+            spec.terminal_rule,
+            TerminalInventoryRule::TargetPenalty { .. }
+        )
+    {
+        let cap = T::from_f64(spec.max_capacity);
+        let rates = (
+            T::from_f64(spec.max_injection.min(spec.max_capacity)),
+            T::from_f64(spec.max_withdrawal.min(spec.max_capacity)),
+        );
+        let salvage = storage_terminal_value(spec, fwds[fwds.len() - 1], 1.);
+        let mut profile = InventoryValue::new(cap, salvage);
+        for m in (0..fwds.len()).rev() {
+            let start = if m == 0 {
+                0.
             } else {
                 spec.decision_times[m - 1]
             };
-        let df = (-spec.discount_rate * T::from_f64(dt)).exp();
-        for g in 0..n_inv {
-            cont[g] = curr[g] * df;
+            let dt = spec.decision_times[m] - start;
+            profile.exercise(cap, rates, storage_unit_prices(spec, fwds[m]), true);
+            profile.discount((-spec.discount_rate * dt).exp());
         }
+        return inv_grid
+            .iter()
+            .map(|&x| profile.value(T::from_f64(x)))
+            .collect();
     }
-    cont
+    let terminal = inv_grid
+        .iter()
+        .map(|&inv| storage_terminal_value(spec, fwds[fwds.len() - 1], inv))
+        .collect();
+    intrinsic_rollback(
+        &spec.decision_times,
+        spec.discount_rate,
+        terminal,
+        |m, cont, curr| {
+            let interp = if m + 1 == fwds.len() {
+                InventoryInterpolation::Linear
+            } else {
+                interpolation
+            };
+            optimize_storage_fiber_real(spec, inv_grid, cont, fwds[m], interp, curr);
+        },
+    )
 }
 
-/// Computes exact deterministic intrinsic gas storage value along $F_{\mathrm{mkt}}(0, t_m)$.
+/// Deterministic intrinsic gas storage DP on the selected inventory grid along $F_{\mathrm{mkt}}(0, t_m)$.
 pub fn price_storage_2f_intrinsic<T: Real>(
     spec: &Storage2fSpec<T>,
     curve: &CommodityFuturesCurve<T>,
@@ -1552,10 +1600,10 @@ pub fn price_storage_2f_intrinsic<T: Real>(
             ));
         }
         let fwds = validate_curve_at_times(curve, &spec.decision_times)?;
-        let inv_grid = build_inventory_grid(spec.max_capacity, inventory_grid_points);
+        let inv_grid = storage_grid(spec, inventory_grid_points, MAX_STATE_SLICES)?;
         let profile = eval_storage_intrinsic_profile(spec, &fwds, &inv_grid, interpolation);
         ensure_finite(
-            eval_inventory_interp(&inv_grid, &profile, spec.initial_inventory, interpolation),
+            opening_value(&inv_grid, &profile, spec.initial_inventory),
             "non-finite intrinsic storage value",
         )
     })
@@ -1584,35 +1632,27 @@ fn eval_swing_intrinsic_inner<T: Real>(
     lattice: &SwingVolumeLattice,
 ) -> T {
     let m_len = spec.decision_times.len();
-    let n_u = lattice.grid.len();
-    let mut cont: Vec<T> = lattice
+    let terminal = lattice
         .grid
         .iter()
         .map(|&u| swing_terminal_penalty(spec, lattice.u_min, u, fwds[m_len - 1]))
         .collect();
-    let mut curr = vec![T::zero(); n_u];
-    for m in (0..m_len).rev() {
-        let strike = match &spec.strike {
-            SwingStrike::Fixed(k) => *k,
-            SwingStrike::Schedule(ks) => ks[m],
-            SwingStrike::IndexedForward {
-                multiplier, spread, ..
-            } => *multiplier * indexed_fwds.expect("validated indexed forwards")[m] + *spread,
-        };
-        let unit_pay = swing_unit_payoff(spec.option_type, fwds[m], strike);
-        optimize_swing_fiber_real(spec, lattice, &cont, m_len - 1 - m, unit_pay, &mut curr);
-        let dt = spec.decision_times[m]
-            - if m == 0 {
-                0.0
-            } else {
-                spec.decision_times[m - 1]
+    intrinsic_rollback(
+        &spec.decision_times,
+        spec.discount_rate,
+        terminal,
+        |m, cont, curr| {
+            let strike = match &spec.strike {
+                SwingStrike::Fixed(k) => *k,
+                SwingStrike::Schedule(ks) => ks[m],
+                SwingStrike::IndexedForward {
+                    multiplier, spread, ..
+                } => *multiplier * indexed_fwds.expect("validated indexed forwards")[m] + *spread,
             };
-        let df = (-spec.discount_rate * T::from_f64(dt)).exp();
-        for k in 0..n_u {
-            cont[k] = curr[k] * df;
-        }
-    }
-    cont[0]
+            let unit_pay = swing_unit_payoff(spec.option_type, fwds[m], strike);
+            optimize_swing_fiber_real(spec, lattice, cont, m_len - 1 - m, unit_pay, curr);
+        },
+    )[0]
 }
 
 /// Computes exact deterministic intrinsic swing value along $F_{\mathrm{mkt}}(0, t_m)$.
@@ -2288,26 +2328,35 @@ pub fn price_storage_2f_pde<T: Real>(
         spec.validate()?;
         config.validate()?;
         let fwds = validate_curve_at_times(curve, &spec.decision_times)?;
-        let inv_grid = build_inventory_grid(spec.max_capacity, config.inventory_grid_points);
+        let limit = MAX_STATE_CELLS / (config.n_chi * config.n_xi);
+        let inv_grid = storage_grid(spec, config.inventory_grid_points, limit)?;
+        // Keep the requested uniform reporting grid distinct from the
+        // physical states needed to price the actual opening inventory.
+        let report = |profile: &[T], total: T, intrinsic: T| {
+            let grid = inventory_grid(spec.max_capacity, config.inventory_grid_points, &[], limit)
+                .ok_or(StorageSwing2fError::InvalidGrid(
+                    "storage reporting grid is not representable",
+                ))?;
+            let values = grid
+                .iter()
+                .map(|&x| interp_linear(&inv_grid, profile, x))
+                .collect();
+            Ok(Storage2fPdeReport {
+                total_value: total,
+                intrinsic_value: intrinsic,
+                extrinsic_value: total - intrinsic,
+                inventory_grid: grid,
+                initial_value_profile: values,
+            })
+        };
         let det_profile =
             eval_storage_intrinsic_profile(spec, &fwds, &inv_grid, config.inventory_interpolation);
-        let intrinsic_value = eval_inventory_interp(
-            &inv_grid,
-            &det_profile,
-            spec.initial_inventory,
-            config.inventory_interpolation,
-        );
+        let intrinsic_value = opening_value(&inv_grid, &det_profile, spec.initial_inventory);
         let m_len = spec.decision_times.len();
         let horizon = spec.decision_times[m_len - 1];
         if is_deterministic_shortcut(model, horizon) {
             ensure_all_finite(&det_profile, "non-finite deterministic storage profile")?;
-            return Ok(Storage2fPdeReport {
-                total_value: intrinsic_value,
-                intrinsic_value,
-                extrinsic_value: T::zero(),
-                inventory_grid: inv_grid,
-                initial_value_profile: det_profile,
-            });
+            return report(&det_profile, intrinsic_value, intrinsic_value);
         }
 
         let initial_value_profile = solve_2f_pde_backward(
@@ -2332,37 +2381,24 @@ pub fn price_storage_2f_pde<T: Real>(
                     }
                 }
             },
-            |_m, spot, _u_i, _v_j, _s_chi, _s_xi, cont_fiber, next_fiber| {
-                optimize_storage_fiber_real(
-                    spec,
-                    &inv_grid,
-                    cont_fiber,
-                    spot,
-                    config.inventory_interpolation,
-                    next_fiber,
-                );
+            |m, spot, _u_i, _v_j, _s_chi, _s_xi, cont_fiber, next_fiber| {
+                let interp = if m + 1 == m_len {
+                    InventoryInterpolation::Linear
+                } else {
+                    config.inventory_interpolation
+                };
+                optimize_storage_fiber_real(spec, &inv_grid, cont_fiber, spot, interp, next_fiber);
             },
         )?;
 
-        let total_value = eval_inventory_interp(
-            &inv_grid,
-            &initial_value_profile,
-            spec.initial_inventory,
-            config.inventory_interpolation,
-        );
+        let total_value = opening_value(&inv_grid, &initial_value_profile, spec.initial_inventory);
         let extrinsic_value = total_value - intrinsic_value;
         ensure_all_finite(&initial_value_profile, "non-finite PDE storage profile")?;
         ensure_all_finite(
             &[total_value, intrinsic_value, extrinsic_value],
             "non-finite PDE storage valuation",
         )?;
-        Ok(Storage2fPdeReport {
-            total_value,
-            intrinsic_value,
-            extrinsic_value,
-            inventory_grid: inv_grid,
-            initial_value_profile,
-        })
+        report(&initial_value_profile, total_value, intrinsic_value)
     })
 }
 
@@ -2575,41 +2611,9 @@ impl QuadraticBasisModel {
     }
 }
 
-fn antithetic_mean_and_se<T: Real>(vals: &[T]) -> (T, T) {
-    let n = vals.len();
-    let mean = vals.iter().copied().fold(T::zero(), |a, b| a + b) * T::from_f64(1.0 / (n as f64));
-    let n_pairs = n / 2;
-    let var_mean = if n % 2 == 0 {
-        if n_pairs < 2 {
-            T::zero()
-        } else {
-            let ss = (0..n_pairs).fold(T::zero(), |acc, k| {
-                let d = (vals[2 * k] + vals[2 * k + 1]) * T::from_f64(0.5) - mean;
-                acc + d * d
-            });
-            ss / T::from_f64((n_pairs * (n_pairs - 1)) as f64)
-        }
-    } else {
-        let mut ss = (0..n_pairs).fold(T::zero(), |acc, k| {
-            let d = (vals[2 * k] + vals[2 * k + 1]) * T::from_f64(0.5) - mean;
-            acc + d * d * T::from_f64(4.0)
-        });
-        let d_last = vals[n - 1] - mean;
-        ss += d_last * d_last;
-        let blocks = n_pairs + 1;
-        let dof = if blocks > 1 {
-            (blocks as f64) / ((blocks - 1) as f64)
-        } else {
-            1.0
-        };
-        ss * T::from_f64(dof / ((n * n) as f64))
-    };
-    let se = if var_mean.val() > 1e-30 {
-        var_mean.sqrt()
-    } else {
-        T::zero()
-    };
-    (mean, se)
+fn path_average<T: Real>(sum: AntitheticMean<T>) -> Res<T> {
+    sum.finish_with_reciprocal()
+        .map_err(|_| StorageSwing2fError::NumericalFailure("empty path average"))
 }
 
 struct StepSchedule<T: Real> {
@@ -2707,22 +2711,22 @@ fn eval_nested_cond_exp<T: Real>(
     mut eval_one: impl FnMut(T, T, &mut [T]),
     proxy_buf: &mut [T],
     out_expected: &mut [T],
-) {
-    out_expected.fill(T::zero());
+    sums: &mut [AntitheticMean<T>],
+) -> Res<()> {
     for k in 0..n_inner {
         let kp = inner_base.wrapping_add((k / 2) as u64);
         let ksgn = if k % 2 == 1 { -1.0 } else { 1.0 };
         let z = rng.normal4(kp, step_tag);
         let (cn, xn) = evolve_bivariate_real(tr, chi_m, xi_m, ksgn * z[0], ksgn * z[1]);
         eval_one(cn, xn, proxy_buf);
-        for (acc, &v) in out_expected.iter_mut().zip(proxy_buf.iter()) {
-            *acc += v;
+        for (acc, &v) in sums.iter_mut().zip(proxy_buf.iter()) {
+            acc.push(v);
         }
     }
-    let inv_n = T::from_f64(1.0 / (n_inner as f64));
-    for acc in out_expected.iter_mut() {
-        *acc *= inv_n;
+    for (out, acc) in out_expected.iter_mut().zip(sums) {
+        *out = path_average(std::mem::replace(acc, AntitheticMean::new(false)))?;
     }
+    Ok(())
 }
 
 /// Evaluates an independent zero-mean step-0 control variate
@@ -2736,18 +2740,18 @@ fn eval_step0_dual_cv<T: Real>(
     chi0: T,
     xi0: T,
     mut eval_scalar: impl FnMut(T, T) -> T,
-) -> T {
+) -> Res<T> {
     let v0_real = eval_scalar(chi0, xi0);
     let inner_base0 = ((p as u64) + 1).wrapping_mul((n_inner as u64 / 2).max(1) + 1);
-    let mut sum_v0 = T::zero();
+    let mut sum_v0 = AntitheticMean::new(false);
     for k in 0..n_inner {
         let kp = inner_base0.wrapping_add((k / 2) as u64);
         let ksgn = if k % 2 == 1 { -1.0 } else { 1.0 };
         let z = rng.normal4(kp, u32::MAX - 1);
         let (c0, x0) = evolve_bivariate_real(tr0, T::zero(), T::zero(), ksgn * z[0], ksgn * z[1]);
-        sum_v0 += eval_scalar(c0, x0);
+        sum_v0.push(eval_scalar(c0, x0));
     }
-    v0_real - sum_v0 * T::from_f64(1.0 / (n_inner as f64))
+    Ok(v0_real - path_average(sum_v0)?)
 }
 
 /// Shared contract hook for the 3-stage LSMC + Rogers Martingale Dual driver.
@@ -2789,7 +2793,6 @@ fn run_lsmc_rogers_2f<T: Real, C: Lsmc2fContract<T>>(
     let m_len = decision_times.len();
     let (grid, dual_grid) = (contract.grid(), contract.dual_grid());
     let (n_slices, n_dual_slices) = (grid.len(), dual_grid.len());
-    const MAX_LSMC_TRAIN_CELLS: usize = 33_554_432;
     let n_train = config.n_train_paths;
     if n_train
         .checked_mul(n_slices)
@@ -2880,7 +2883,8 @@ fn run_lsmc_rogers_2f<T: Real, C: Lsmc2fContract<T>>(
         path_pv += sched_real.cum_dfs[m_len - 1] * contract.terminal_real(last_spot, state);
         primal_samples.push(path_pv);
     }
-    let (primal_lower, primal_std_error) = antithetic_mean_and_se(&primal_samples);
+    let (primal_lower, primal_std_error) = antithetic_mean_and_se(&primal_samples)
+        .map_err(|_| StorageSwing2fError::NumericalFailure(err_msg))?;
 
     // Stage 3: Rogers / Gyurkó–Hambly–Witte Martingale Dual Upper Bound (<T: Real>)
     let rng_dual_outer = PhiloxRng::new(config.seed ^ 0xBF58_476D_1CE4_E5B9_u64);
@@ -2899,7 +2903,8 @@ fn run_lsmc_rogers_2f<T: Real, C: Lsmc2fContract<T>>(
     ] = std::array::from_fn(|_| vec![T::zero(); n_slices]);
     let [mut pen_cont, mut w_next, mut w_curr] =
         std::array::from_fn(|_| vec![T::zero(); n_dual_slices]);
-    let refine_dual = n_dual_slices != n_slices;
+    let mut sums: Vec<_> = (0..n_slices).map(|_| AntitheticMean::new(false)).collect();
+    let refine_dual = dual_grid != grid;
 
     let eval_proxy = |m: usize, chi: T, xi_c: T, c_buf: &mut [T], out: &mut [T]| {
         let spot = sched_real.spot_scales[m] * (chi + xi_c).exp();
@@ -2963,7 +2968,8 @@ fn run_lsmc_rogers_2f<T: Real, C: Lsmc2fContract<T>>(
                     |cn, xn, buf| eval_proxy(m + 1, cn, xn, &mut cont_real, buf),
                     &mut v_proxy,
                     &mut v_expected,
-                );
+                    &mut sums,
+                )?;
                 if refine_dual {
                     for g in 0..n_slices {
                         dm_coarse[g] = v_realized[g] - v_expected[g];
@@ -3009,12 +3015,13 @@ fn run_lsmc_rogers_2f<T: Real, C: Lsmc2fContract<T>>(
                     eval_proxy(0, c0, x0, &mut cont_real, &mut v_proxy);
                     contract.read_initial(&v_proxy, false)
                 },
-            );
+            )?;
         }
         dual_samples.push(u0);
     }
 
-    let (dual_upper, dual_std_error) = antithetic_mean_and_se(&dual_samples);
+    let (dual_upper, dual_std_error) = antithetic_mean_and_se(&dual_samples)
+        .map_err(|_| StorageSwing2fError::NumericalFailure(err_msg))?;
     let duality_gap = (dual_upper - primal_lower).max_val(T::zero());
     ensure_all_finite(
         &[
@@ -3069,8 +3076,9 @@ impl<T: Real> Lsmc2fContract<T> for StorageLsmcContract<'_, T> {
         out: &mut [f64],
     ) {
         let (buy, sell) = storage_unit_prices(&self.spec_f, spot);
-        let cubic = matches!(self.interp, InventoryInterpolation::MonotoneCubic)
-            .then(|| MonotoneCubic1D::new(self.inv_grid, cont_f64));
+        let cubic = (m + 1 < self.m_len
+            && matches!(self.interp, InventoryInterpolation::MonotoneCubic))
+        .then(|| MonotoneCubic1D::new(self.inv_grid, cont_f64));
         for (g, &inv) in self.inv_grid.iter().enumerate() {
             let (_, target_inv) = optimize_storage_single(
                 &self.spec_f,
@@ -3085,18 +3093,19 @@ impl<T: Real> Lsmc2fContract<T> for StorageLsmcContract<'_, T> {
             } else {
                 storage_terminal_value(&self.spec_f, spot, target_inv)
             };
-            out[g] = storage_cashflow_real(buy, sell, target_inv - inv) + cont;
+            out[g] = storage_cashflow(buy, sell, target_inv - inv) + cont;
         }
     }
     fn primal_step(
         &self,
-        _m: usize,
+        m: usize,
         (_, _, spot): (T, T, T),
         inv: f64,
         cont_f64: &[f64],
     ) -> (T, f64) {
-        let cubic = matches!(self.interp, InventoryInterpolation::MonotoneCubic)
-            .then(|| MonotoneCubic1D::new(self.inv_grid, cont_f64));
+        let cubic = (m + 1 < self.m_len
+            && matches!(self.interp, InventoryInterpolation::MonotoneCubic))
+        .then(|| MonotoneCubic1D::new(self.inv_grid, cont_f64));
         let (_, target_inv) = optimize_storage_single(
             &self.spec_f,
             self.inv_grid,
@@ -3106,14 +3115,11 @@ impl<T: Real> Lsmc2fContract<T> for StorageLsmcContract<'_, T> {
             spot.val(),
         );
         let (buy, sell) = storage_unit_prices(self.spec, spot);
-        (
-            storage_cashflow_real(buy, sell, target_inv - inv),
-            target_inv,
-        )
+        (storage_cashflow(buy, sell, target_inv - inv), target_inv)
     }
     fn optimize_fiber(
         &self,
-        _m: usize,
+        m: usize,
         (_, _, spot): (T, T, T),
         cont: &[T],
         is_dual: bool,
@@ -3127,19 +3133,20 @@ impl<T: Real> Lsmc2fContract<T> for StorageLsmcContract<'_, T> {
         } else {
             (self.inv_grid, self.interp)
         };
+        let interp = if m + 1 == self.m_len {
+            InventoryInterpolation::Linear
+        } else {
+            interp
+        };
         optimize_storage_fiber_real(self.spec, grid, cont, spot, interp, out);
     }
     fn read_initial(&self, vals: &[T], is_dual: bool) -> T {
-        if is_dual {
-            interp_linear(&self.dual_inv_grid, vals, self.spec.initial_inventory)
+        let grid = if is_dual {
+            &self.dual_inv_grid
         } else {
-            eval_inventory_interp(
-                self.inv_grid,
-                vals,
-                self.spec.initial_inventory,
-                self.interp,
-            )
-        }
+            self.inv_grid
+        };
+        opening_value(grid, vals, self.spec.initial_inventory)
     }
 }
 
@@ -3274,15 +3281,11 @@ pub fn price_storage_2f_lsmc<T: Real>(
         spec.validate()?;
         config.validate()?;
         let fwds = validate_curve_at_times(curve, &spec.decision_times)?;
-        let inv_grid = build_inventory_grid(spec.max_capacity, config.inventory_grid_points);
+        let limit = (MAX_LSMC_TRAIN_CELLS / config.n_train_paths).max(config.inventory_grid_points);
+        let inv_grid = storage_grid(spec, config.inventory_grid_points, limit)?;
         let det_profile =
             eval_storage_intrinsic_profile(spec, &fwds, &inv_grid, config.inventory_interpolation);
-        let intrinsic_value = eval_inventory_interp(
-            &inv_grid,
-            &det_profile,
-            spec.initial_inventory,
-            config.inventory_interpolation,
-        );
+        let intrinsic_value = opening_value(&inv_grid, &det_profile, spec.initial_inventory);
         let m_len = spec.decision_times.len();
         if is_deterministic_shortcut(model, spec.decision_times[m_len - 1]) {
             return Ok(Storage2fLsmcReport {
@@ -3296,15 +3299,15 @@ pub fn price_storage_2f_lsmc<T: Real>(
             });
         }
 
-        // Propagate the pathwise penalized DP `w_next` on a refined dual inventory grid so concave
-        // kink-slicing never underestimates W_{m+1}, while linearly interpolating exact zero-mean
-        // martingale increments from `inv_grid` (preserving E[dM | F_m] == 0).
+        // Refine the dual inventory grid to reduce interpolation error
+        // near kinks. Linear interpolation preserves the zero conditional
+        // mean of the martingale increments from the coarse grid.
         let is_zero_vol_primal = model.sigma_chi.val() == 0.0 && model.sigma_xi.val() == 0.0;
         let dual_inv_grid = if is_zero_vol_primal {
             inv_grid.clone()
         } else {
             let n_d = ((inv_grid.len() - 1) * 4 + 1).clamp(201, MAX_STATE_SLICES);
-            build_inventory_grid(spec.max_capacity, n_d)
+            storage_grid(spec, n_d, MAX_STATE_SLICES)?
         };
         let contract = StorageLsmcContract {
             spec,

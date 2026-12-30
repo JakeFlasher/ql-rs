@@ -4,13 +4,15 @@
 //! smiles, Gauss–Hermite deflated zero-bond rollback, European/Bermudan swaption & caplet
 //! valuation, and secondary step-volatility calibration.
 
+use crate::dated_hw_swaption::events::acquired_coupon;
 use crate::g2::decay_ratio;
+use crate::gaussian_spline::GaussianSpline;
 use crate::{
     CashAnnuityModel, DatedBermudanSwaption, DatedSwapIndex, DatedSwapIndexMarket,
     DatedSwaptionSettlement, SwapIndexError,
 };
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Real, try_ift_lift_1d};
+use ql_ad::{Dual, Real, try_ift_lift_1d_fallible};
 use ql_curves::{
     CashflowDiscount, DatedCashflowError, FixedCouponPeriod, RateIndex, RateIndexError,
     SwapValuationDates, TodayFixing, YieldTermStructure,
@@ -18,18 +20,13 @@ use ql_curves::{
 use ql_instruments::{
     DatedIborError, DatedIborSwap, IndexMarket, OvernightCoupon, OvernightCouponError, SwapType,
 };
-use ql_math::quadrature::gauss_legendre;
-use ql_math::{
-    MathError, brent_solve, erfc, inv_norm_cdf, probabilist_gauss_hermite, solve_tridiagonal,
-    try_inv_norm_cdf_f64,
-};
+use ql_math::{MathError, probabilist_gauss_hermite, try_brent_solve};
 use ql_time::{Date, DayCounter, Frequency, Period, TimeError};
 use ql_vol::{
-    AdSabrSmile, KahaleError, KahaleSmileConfig, KahaleSmileSection, OptionletError,
-    OptionletModel, SmileSectionSlice, black76_undiscounted, sabr_z_over_chi,
+    AdSabrSmile, DEFAULT_KAHALE_MONEYNESS_GRID, KahaleError, KahaleInterpolation,
+    KahaleSmileConfig, OptionletError, OptionletModel,
 };
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use thiserror::Error;
 
 const MF_TIME_EPS: f64 = 1e-12;
@@ -185,9 +182,7 @@ impl MfModelSettings {
     }
 
     pub fn validate(&self) -> Result<(), MarkovFunctionalError> {
-        if self.y_grid_points < 2
-            || !self.y_std_devs.is_finite()
-            || self.y_std_devs <= 0.0
+        if !MfStateProcess::<f64>::valid_grid(self.y_std_devs, self.y_grid_points)
             || self.gauss_hermite_points == 0
             || !self.digital_gap.is_finite()
             || self.digital_gap <= 0.0
@@ -259,6 +254,9 @@ pub enum MfSmileSource<T: Real = f64> {
         volatility: T,
     },
     /// Hagan shifted-lognormal or normal SABR smile parameters.
+    /// For normal smiles the shifted volatility quote has a lower strike
+    /// of 1e-5, as in QuantLib's SabrSmileSection. The Bachelier payoff
+    /// and digital spread retain their actual strikes.
     Sabr {
         alpha: T,
         beta: f64,
@@ -475,51 +473,50 @@ impl<T: Real> MfStateProcess<T> {
         x0
     }
 
+    fn segments(&self, t: f64, dt: f64, mut visit: impl FnMut(T, f64, f64)) {
+        if dt <= 0. {
+            return;
+        }
+        let first = self.step_times.partition_point(|&tau| tau <= t);
+        let mut elapsed = 0.;
+        for k in first..self.volatilities.len() {
+            let next = self.step_times.get(k).map_or(dt, |end| (end - t).min(dt));
+            if next > elapsed {
+                visit(self.volatilities[k], t + elapsed, next - elapsed);
+            }
+            if next >= dt {
+                break;
+            }
+            elapsed = next;
+        }
+    }
+
     /// Exact conditional variance $\operatorname{Var}(x_{t + \Delta t} \mid x_t) = \int_t^{t+\Delta t} \sigma(u)^2 e^{2 a u}\,du$.
     /// Analytic and smooth across $a = 0$ for `f64`, `Dual`, and `Dual2`.
     pub fn variance(&self, t: f64, dt: f64) -> T {
-        if dt <= f64::EPSILON {
-            return T::zero();
-        }
-        let t_end = t + dt;
-        let integrate_interval = |lo: f64, hi: f64| -> T {
-            let h = hi - lo;
-            if h <= 0.0 {
-                return T::zero();
-            }
-            // \int_{lo}^{hi} e^{2 a u} du = e^{2 a lo} * h * (e^{2 a h} - 1) / (2 a h)
-            //                             = e^{2 a lo} * h * decay_ratio(-2 a h).
-            let exp_lo = (self.reversion * (2.0 * lo)).exp();
-            exp_lo * (decay_ratio(-self.reversion * (2.0 * h)) * h)
-        };
-        if self.step_times.is_empty() {
-            let s = self.volatilities[0];
-            return s * s * integrate_interval(t, t_end);
-        }
-        let i = self.step_times.partition_point(|&tau| tau <= t);
-        let j = self.step_times.partition_point(|&tau| tau <= t_end);
         let mut v = T::zero();
-        for k in i..j {
-            let lo = if k > 0 {
-                self.step_times[k - 1].max(t)
-            } else {
-                t
-            };
-            let hi = self.step_times[k];
-            let s = self.volatilities[k];
-            v += s * s * integrate_interval(lo, hi);
-        }
-        let lo_last = if j > 0 {
-            self.step_times[j - 1].max(t)
-        } else {
-            t
-        };
-        let s_last = self.volatilities[j.min(self.volatilities.len() - 1)];
-        v + s_last * s_last * integrate_interval(lo_last, t_end)
+        self.segments(t, dt, |s, lo, h| {
+            let exp_lo = (self.reversion * (2. * lo)).exp();
+            let integral = exp_lo * (decay_ratio(-self.reversion * (2. * h)) * h);
+            v += s * s * integral;
+        });
+        v
     }
 
     #[inline]
     pub fn std_deviation(&self, t: f64, dt: f64) -> T {
+        if self
+            .volatilities
+            .iter()
+            .any(|s| s.val() != 0. && !(1e-50..=1e50).contains(&s.val()))
+        {
+            let mut widths = Vec::new();
+            self.segments(t, dt, |s, lo, h| {
+                let scale = (self.reversion * lo).exp();
+                widths.push(s * scale * (decay_ratio(-self.reversion * (2. * h)) * h).sqrt());
+            });
+            return crate::dated_gsr::gaussian_width(widths);
+        }
         let var = self.variance(t, dt);
         if var.val() <= 0.0 {
             T::zero()
@@ -528,27 +525,40 @@ impl<T: Real> MfStateProcess<T> {
         }
     }
 
+    fn grid_shape(std_devs: f64, points: usize) -> Option<(usize, f64)> {
+        let n = points.checked_mul(2)?.checked_add(1)?;
+        std::alloc::Layout::array::<f64>(n).ok()?;
+        std::alloc::Layout::array::<T>(n).ok()?;
+        let step = std_devs / points as f64;
+        (step > 0. && step - std_devs > -std_devs && (step * points as f64).is_finite())
+            .then_some((n, step))
+    }
+
+    pub(crate) fn valid_grid(std_devs: f64, points: usize) -> bool {
+        points >= 2 && Self::grid_shape(std_devs, points).is_some()
+    }
+
     /// Standard unconditional grid `[-std_devs, ..., +std_devs]` of length `2 * grid_points + 1`.
+    /// An unrepresentable grid yields no nodes.
     pub fn standard_y_grid(std_devs: f64, grid_points: usize) -> Vec<f64> {
-        let h = std_devs / grid_points as f64;
-        let n = 2 * grid_points + 1;
-        let mut out = Vec::with_capacity(n);
+        let Some((_, h)) = Self::grid_shape(std_devs, grid_points) else {
+            return Vec::new();
+        };
         let gp = grid_points as isize;
-        for j in -gp..=gp {
-            out.push((j as f64) * h);
-        }
-        out
+        (-gp..=gp).map(|j| j as f64 * h).collect()
     }
 
     /// Conditional standardized state grid at `big_t` given standardized state `y` at `t`,
     /// matching `QuantLib::Gaussian1dModel::yGrid(stdDevs, gridPoints, T, t, y)`.
+    /// An unrepresentable grid yields no nodes.
     pub fn y_grid(&self, std_devs: f64, grid_points: usize, big_t: f64, t: f64, y: T) -> Vec<T> {
-        let n = 2 * grid_points + 1;
+        let Some((n, h)) = Self::grid_shape(std_devs, grid_points) else {
+            return Vec::new();
+        };
         let sd_0_big_t = self.std_deviation(0.0, big_t);
         if sd_0_big_t.val() <= 0.0 {
             return vec![T::zero(); n];
         }
-        let h = std_devs / grid_points as f64;
         let gp = grid_points as isize;
         if t < MF_TIME_EPS {
             return (-gp..=gp).map(|j| T::from_f64((j as f64) * h)).collect();
@@ -563,505 +573,8 @@ impl<T: Real> MfStateProcess<T> {
 }
 
 // =============================================================================
-// Shared QuantLib-exact Monotonic Lagrange Cubic Spline & Gaussian Integrals
-// =============================================================================
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn lagrange_4pt_derivative<T: Real>(
-    x0: f64,
-    x1: f64,
-    x2: f64,
-    x3: f64,
-    y0: T,
-    y1: T,
-    y2: T,
-    y3: T,
-    x_eval: f64,
-) -> T {
-    let l0 = ((x_eval - x1) * (x_eval - x2)
-        + (x_eval - x0) * (x_eval - x2)
-        + (x_eval - x0) * (x_eval - x1))
-        / ((x0 - x1) * (x0 - x2) * (x0 - x3));
-    let l1 = ((x_eval - x0) * (x_eval - x2)
-        + (x_eval - x0) * (x_eval - x3)
-        + (x_eval - x2) * (x_eval - x3))
-        / ((x1 - x0) * (x1 - x2) * (x1 - x3));
-    let l2 = ((x_eval - x0) * (x_eval - x1)
-        + (x_eval - x0) * (x_eval - x3)
-        + (x_eval - x1) * (x_eval - x3))
-        / ((x2 - x0) * (x2 - x1) * (x2 - x3));
-    let l3 = ((x_eval - x0) * (x_eval - x1)
-        + (x_eval - x0) * (x_eval - x2)
-        + (x_eval - x1) * (x_eval - x2))
-        / ((x3 - x0) * (x3 - x1) * (x3 - x2));
-    y0 * l0 + y1 * l1 + y2 * l2 + y3 * l3
-}
-
-/// QuantLib `CubicInterpolation(Spline, monotonic, Lagrange, 0, Lagrange, 0)` representation:
-/// on `[x[j], x[j+1]]`, $S(z) = y_j + a_j (z - x_j) + b_j (z - x_j)^2 + c_j (z - x_j)^3$.
-#[derive(Clone, Debug)]
-pub(crate) struct QlMonotonicCubicSpline<T: Real> {
-    pub x: Vec<f64>,
-    pub y: Vec<T>,
-    pub a: Vec<T>,
-    pub b: Vec<T>,
-    pub c: Vec<T>,
-}
-
-impl<T: Real> QlMonotonicCubicSpline<T> {
-    pub fn new(x: &[f64], y: &[T], monotonic: bool) -> Self {
-        let n = x.len();
-        assert!(n >= 2 && x.len() == y.len());
-        if n == 2 {
-            let s0 = (y[1] - y[0]) / (x[1] - x[0]);
-            return Self {
-                x: x.to_vec(),
-                y: y.to_vec(),
-                a: vec![s0],
-                b: vec![T::zero()],
-                c: vec![T::zero()],
-            };
-        }
-        let mut dx = Vec::with_capacity(n - 1);
-        let mut sec = Vec::with_capacity(n - 1);
-        for i in 0..n - 1 {
-            let h = x[i + 1] - x[i];
-            dx.push(h);
-            sec.push((y[i + 1] - y[i]) / h);
-        }
-
-        let mut lo = vec![T::zero(); n - 1];
-        let mut di = vec![T::zero(); n];
-        let mut up = vec![T::zero(); n - 1];
-        let mut rhs = vec![T::zero(); n];
-
-        if n >= 4 {
-            di[0] = T::one();
-            up[0] = T::zero();
-            rhs[0] = lagrange_4pt_derivative(x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3], x[0]);
-
-            lo[n - 2] = T::zero();
-            di[n - 1] = T::one();
-            rhs[n - 1] = lagrange_4pt_derivative(
-                x[n - 4],
-                x[n - 3],
-                x[n - 2],
-                x[n - 1],
-                y[n - 4],
-                y[n - 3],
-                y[n - 2],
-                y[n - 1],
-                x[n - 1],
-            );
-        } else {
-            // n == 3 fallback: natural second-derivative boundary condition
-            di[0] = T::from_f64(2.0);
-            up[0] = T::one();
-            rhs[0] = sec[0] * 3.0;
-            lo[n - 2] = T::one();
-            di[n - 1] = T::from_f64(2.0);
-            rhs[n - 1] = sec[n - 2] * 3.0;
-        }
-
-        for i in 1..n - 1 {
-            lo[i - 1] = T::from_f64(dx[i]);
-            di[i] = T::from_f64(2.0 * (dx[i] + dx[i - 1]));
-            up[i] = T::from_f64(dx[i - 1]);
-            rhs[i] = (sec[i - 1] * dx[i] + sec[i] * dx[i - 1]) * 3.0;
-        }
-
-        let mut tmp = vec![T::zero(); n];
-        let mut scratch = vec![T::zero(); n];
-        solve_tridiagonal(&lo, &di, &up, &rhs, &mut tmp, &mut scratch);
-
-        // Hyman (1983) monotonicity-constrained slope filter matching QuantLib CubicInterpolationImpl
-        if monotonic {
-            for i in 0..n {
-                if i == 0 {
-                    if tmp[0].val() * sec[0].val() > 0.0 {
-                        let sgn = if tmp[0].val() >= 0.0 { 1.0 } else { -1.0 };
-                        tmp[0] = tmp[0].abs().min_val(sec[0].abs() * 3.0) * sgn;
-                    } else {
-                        tmp[0] = T::zero();
-                    }
-                } else if i == n - 1 {
-                    if tmp[n - 1].val() * sec[n - 2].val() > 0.0 {
-                        let sgn = if tmp[n - 1].val() >= 0.0 { 1.0 } else { -1.0 };
-                        tmp[n - 1] = tmp[n - 1].abs().min_val(sec[n - 2].abs() * 3.0) * sgn;
-                    } else {
-                        tmp[n - 1] = T::zero();
-                    }
-                } else {
-                    let pm = (sec[i - 1] * dx[i] + sec[i] * dx[i - 1]) / (dx[i - 1] + dx[i]);
-                    let mut m_bound =
-                        sec[i - 1].abs().min_val(sec[i].abs()).min_val(pm.abs()) * 3.0;
-                    if i > 1
-                        && (sec[i - 1].val() - sec[i - 2].val()) * (sec[i].val() - sec[i - 1].val())
-                            > 0.0
-                    {
-                        let pd = (sec[i - 1] * (2.0 * dx[i - 1] + dx[i - 2])
-                            - sec[i - 2] * dx[i - 1])
-                            / (dx[i - 2] + dx[i - 1]);
-                        if pm.val() * pd.val() > 0.0
-                            && pm.val() * (sec[i - 1].val() - sec[i - 2].val()) > 0.0
-                        {
-                            m_bound = m_bound.max_val(pm.abs().min_val(pd.abs()) * 1.5);
-                        }
-                    }
-                    if i < n - 2
-                        && (sec[i].val() - sec[i - 1].val()) * (sec[i + 1].val() - sec[i].val())
-                            > 0.0
-                    {
-                        let pu = (sec[i] * (2.0 * dx[i] + dx[i + 1]) - sec[i + 1] * dx[i])
-                            / (dx[i] + dx[i + 1]);
-                        if pm.val() * pu.val() > 0.0
-                            && -pm.val() * (sec[i].val() - sec[i - 1].val()) > 0.0
-                        {
-                            m_bound = m_bound.max_val(pm.abs().min_val(pu.abs()) * 1.5);
-                        }
-                    }
-                    if tmp[i].val() * pm.val() > 0.0 {
-                        let sgn = if tmp[i].val() >= 0.0 { 1.0 } else { -1.0 };
-                        tmp[i] = tmp[i].abs().min_val(m_bound) * sgn;
-                    } else {
-                        tmp[i] = T::zero();
-                    }
-                }
-            }
-        }
-
-        let mut a = Vec::with_capacity(n - 1);
-        let mut b = Vec::with_capacity(n - 1);
-        let mut c = Vec::with_capacity(n - 1);
-        for i in 0..n - 1 {
-            let h = dx[i];
-            a.push(tmp[i]);
-            b.push((sec[i] * 3.0 - tmp[i + 1] - tmp[i] * 2.0) / h);
-            c.push((tmp[i + 1] + tmp[i] - sec[i] * 2.0) / (h * h));
-        }
-        Self {
-            x: x.to_vec(),
-            y: y.to_vec(),
-            a,
-            b,
-            c,
-        }
-    }
-
-    #[inline]
-    fn locate(&self, zv: f64) -> usize {
-        let n = self.x.len();
-        if zv <= self.x[0] {
-            0
-        } else if zv >= self.x[n - 1] {
-            n - 2
-        } else {
-            self.x
-                .partition_point(|&v| v <= zv)
-                .saturating_sub(1)
-                .min(n - 2)
-        }
-    }
-
-    /// Evaluate the spline with cubic piece extrapolation outside `[x[0], x[n-1]]`.
-    #[inline]
-    pub fn eval(&self, z: T) -> T {
-        let j = self.locate(z.val());
-        let dz = z - T::from_f64(self.x[j]);
-        self.y[j] + dz * (self.a[j] + dz * (self.b[j] + dz * self.c[j]))
-    }
-
-    /// Evaluate the spline with flat constant clamping outside `[x[0], x[n-1]]`,
-    /// matching `FlatExtrapolator(CubicInterpolation)` on `MarkovFunctional::numeraire_`.
-    #[inline]
-    pub fn eval_flat(&self, z: T) -> T {
-        let n = self.x.len();
-        if z.val() <= self.x[0] {
-            return self.y[0];
-        }
-        if z.val() >= self.x[n - 1] {
-            return self.y[n - 1];
-        }
-        self.eval(z)
-    }
-
-    /// Evaluate `(S(z), dS/dz, d^2S/dz^2)` with flat clamping outside `[x[0], x[n-1]]`.
-    #[inline]
-    pub fn eval_flat_jet(&self, z: T) -> (T, T, f64) {
-        let n = self.x.len();
-        let zv = z.val();
-        if zv <= self.x[0] {
-            return (self.y[0], T::zero(), 0.0);
-        }
-        if zv >= self.x[n - 1] {
-            return (self.y[n - 1], T::zero(), 0.0);
-        }
-        let j = self.locate(zv);
-        let dz = z - T::from_f64(self.x[j]);
-        let dz_v = dz.val();
-        let v = self.y[j] + dz * (self.a[j] + dz * (self.b[j] + dz * self.c[j]));
-        let d1 = self.a[j] + dz * (self.b[j] * 2.0 + dz * (self.c[j] * 3.0));
-        let d2 = self.b[j].val() * 2.0 + dz_v * (self.c[j].val() * 6.0);
-        (v, d1, d2)
-    }
-
-    /// Integrate $\int_{-\infty}^{+\infty} S(z)\,\phi(z)\,dz$ with the requested wing policy.
-    /// For `Cubic`, `tail_call` selects `Some(true)` -> right-wing cubic only (Call),
-    /// `Some(false)` -> left-wing cubic only (Put), or `None` -> both wings.
-    pub fn integrate_gaussian(
-        &self,
-        extrapolation: MfPayoffExtrapolation,
-        tail_call: Option<bool>,
-    ) -> T {
-        let n = self.x.len();
-        let mut acc = T::zero();
-        for j in 0..n - 1 {
-            acc += gaussian_shifted_cubic_integral(
-                self.c[j],
-                self.b[j],
-                self.a[j],
-                self.y[j],
-                self.x[j],
-                self.x[j],
-                self.x[j + 1],
-            );
-        }
-        match extrapolation {
-            MfPayoffExtrapolation::None => {}
-            MfPayoffExtrapolation::Flat => {
-                acc += self.y[n - 1] * normal_prob_interval(self.x[n - 1], 100.0);
-                acc += self.y[0] * normal_prob_interval(-100.0, self.x[0]);
-            }
-            MfPayoffExtrapolation::Cubic => {
-                let last = n - 2;
-                if tail_call.unwrap_or(true) {
-                    acc += gaussian_shifted_cubic_integral(
-                        self.c[last],
-                        self.b[last],
-                        self.a[last],
-                        self.y[last],
-                        self.x[last],
-                        self.x[n - 1],
-                        100.0,
-                    );
-                }
-                if !tail_call.unwrap_or(false) {
-                    acc += gaussian_shifted_cubic_integral(
-                        self.c[0], self.b[0], self.a[0], self.y[0], self.x[0], -100.0, self.x[0],
-                    );
-                }
-            }
-        }
-        acc
-    }
-}
-
-#[inline]
-pub(crate) fn normal_prob_interval(y0: f64, y1: f64) -> f64 {
-    if y1 <= y0 {
-        return 0.0;
-    }
-    let s2 = std::f64::consts::FRAC_1_SQRT_2;
-    if y0 >= 0.0 {
-        0.5 * (erfc(y0 * s2) - erfc(y1 * s2))
-    } else if y1 <= 0.0 {
-        0.5 * (erfc(-y1 * s2) - erfc(-y0 * s2))
-    } else {
-        1.0 - 0.5 * (erfc(y1 * s2) + erfc(-y0 * s2))
-    }
-}
-
-#[inline]
-fn std_norm_pdf(y: f64) -> f64 {
-    (-0.5 * y * y).exp() / std::f64::consts::TAU.sqrt()
-}
-
-/// Exact non-cancelling integral $\int_{x_0}^{x_1} \bigl(e + d(y - h) + c(y - h)^2 + b(y - h)^3\bigr)\phi(y)\,dy$
-/// matching `QuantLib::Gaussian1dModel::gaussianShiftedPolynomialIntegral(0, b, c, d, e, h, x0, x1)`
-/// without catastrophic polynomial-expansion cancellation in extreme Gaussian wings.
-pub(crate) fn gaussian_shifted_cubic_integral<T: Real>(
-    b_cub: T,
-    c_quad: T,
-    d_lin: T,
-    e_const: T,
-    h: f64,
-    x0: f64,
-    x1: f64,
-) -> T {
-    if x1 <= x0 {
-        return T::zero();
-    }
-    // On bounded panels of moderate width, 16-point Gauss–Legendre is exact to ~1e-16
-    // with strictly positive weights and zero subtraction cancellation at large |h|.
-    if x1 - x0 <= 4.0 {
-        let rule = gauss_legendre(16);
-        let mid = 0.5 * (x0 + x1);
-        let half = 0.5 * (x1 - x0);
-        let mut m0 = 0.0;
-        let mut m1 = 0.0;
-        let mut m2 = 0.0;
-        let mut m3 = 0.0;
-        for (&nd, &wt) in rule.nodes().iter().zip(rule.weights()) {
-            let y = mid + half * nd;
-            let u = y - h;
-            let w_phi = half * wt * std_norm_pdf(y);
-            let u2 = u * u;
-            m0 += w_phi;
-            m1 += w_phi * u;
-            m2 += w_phi * u2;
-            m3 += w_phi * u2 * u;
-        }
-        return e_const * m0 + d_lin * m1 + c_quad * m2 + b_cub * m3;
-    }
-
-    // Wide or tail interval (e.g. [z_max, 100] or [-100, z_min]): re-center around the nearer
-    // finite endpoint z_anchor so u = y - z_anchor has exact positive tail moments J_k.
-    if x0 >= 0.0 {
-        let delta = x0 - h;
-        let p0 = e_const + (d_lin + (c_quad + b_cub * delta) * delta) * delta;
-        let p1 = d_lin + (c_quad * 2.0 + b_cub * (3.0 * delta)) * delta;
-        let p2 = c_quad + b_cub * (3.0 * delta);
-        let (j0, j1, j2, j3) = upper_tail_moments(x0, x1);
-        return p0 * j0 + p1 * j1 + p2 * j2 + b_cub * j3;
-    }
-    if x1 <= 0.0 {
-        let delta = x1 - h;
-        let p0 = e_const + (d_lin + (c_quad + b_cub * delta) * delta) * delta;
-        let p1 = d_lin + (c_quad * 2.0 + b_cub * (3.0 * delta)) * delta;
-        let p2 = c_quad + b_cub * (3.0 * delta);
-        // Let v = x1 - y >= 0 on [x0, x1]: y - x1 = -v.
-        let (j0, j1, j2, j3) = upper_tail_moments(-x1, -x0);
-        return p0 * j0 - p1 * j1 + p2 * j2 - b_cub * j3;
-    }
-    // Straddling 0: split at 0.
-    gaussian_shifted_cubic_integral(b_cub, c_quad, d_lin, e_const, h, x0, 0.0)
-        + gaussian_shifted_cubic_integral(b_cub, c_quad, d_lin, e_const, h, 0.0, x1)
-}
-
-/// Moments $J_k = \int_a^b (y - a)^k \phi(y)\,dy$ for $0 \le a < b$.
-fn upper_tail_moments(a: f64, b: f64) -> (f64, f64, f64, f64) {
-    if a > 38.0 {
-        return (0.0, 0.0, 0.0, 0.0);
-    }
-    if a >= 4.0 && b >= a + 20.0 {
-        // Non-cancelling Gauss–Laguerre / asymptotic Mills moments on [a, +inf):
-        // Map u = t / a, or integrate directly with 24-pt Gauss-Legendre on [a, a + 14] (since phi(a+14)/phi(a) < e^{-98}).
-        let hi = b.min(a + 14.0);
-        let rule = gauss_legendre(24);
-        let mid = 0.5 * (a + hi);
-        let half = 0.5 * (hi - a);
-        let mut j = (0.0, 0.0, 0.0, 0.0);
-        for (&nd, &wt) in rule.nodes().iter().zip(rule.weights()) {
-            let y = mid + half * nd;
-            let u = y - a;
-            let w_phi = half * wt * std_norm_pdf(y);
-            let u2 = u * u;
-            j.0 += w_phi;
-            j.1 += w_phi * u;
-            j.2 += w_phi * u2;
-            j.3 += w_phi * u2 * u;
-        }
-        return j;
-    }
-    let m0 = normal_prob_interval(a, b);
-    let pa = std_norm_pdf(a);
-    let pb = std_norm_pdf(b);
-    let m1 = pa - pb;
-    let m2 = m0 + a * pa - b * pb;
-    let m3 = (a * a + 2.0) * pa - (b * b + 2.0) * pb;
-    let j0 = m0;
-    let j1 = m1 - a * m0;
-    let j2 = m2 - 2.0 * a * m1 + a * a * m0;
-    let j3 = m3 - 3.0 * a * m2 + 3.0 * a * a * m1 - a * a * a * m0;
-    (j0.max(0.0), j1.max(0.0), j2.max(0.0), j3.max(0.0))
-}
-
-// =============================================================================
 // Calibration Slice Smile Representation
 // =============================================================================
-
-struct RawSmileSliceAdapter {
-    forward: f64,
-    expiry: f64,
-    shift: f64,
-    source: MfSmileSource<f64>,
-}
-
-impl SmileSectionSlice for RawSmileSliceAdapter {
-    fn forward(&self) -> f64 {
-        self.forward
-    }
-    fn expiry(&self) -> f64 {
-        self.expiry
-    }
-    fn shift(&self) -> f64 {
-        self.shift
-    }
-    fn volatility(&self, strike: f64) -> f64 {
-        match &self.source {
-            MfSmileSource::Flat { volatility, .. } => *volatility,
-            MfSmileSource::Sabr {
-                alpha,
-                beta,
-                nu,
-                rho,
-                shift,
-                normal,
-            } => {
-                let f = (self.forward + shift).max(1e-12);
-                let k = (strike + shift).max(1e-12);
-                if *normal {
-                    let l = (f / k).ln();
-                    let prod = f * k;
-                    let m = prod.powf((1.0 - *beta) / 2.0);
-                    let z = nu / alpha * m * l;
-                    let l2 = l * l;
-                    let c = l2 * (1.0 - *beta).powi(2);
-                    let chord =
-                        (1.0 + l2 / 24.0 + l2 * l2 / 1920.0) / (1.0 + c / 24.0 + c * c / 1920.0);
-                    let corr = -(alpha / m).powi(2) * (*beta * (2.0 - *beta) / 24.0)
-                        + rho * nu * alpha / m * (*beta / 4.0)
-                        + (2.0 - 3.0 * rho * rho) * nu * nu / 24.0;
-                    alpha
-                        * prod.powf(*beta / 2.0)
-                        * chord
-                        * sabr_z_over_chi(z, *rho)
-                        * (1.0 + corr * self.expiry)
-                } else {
-                    AdSabrSmile {
-                        forward: f,
-                        expiry: self.expiry,
-                        alpha: *alpha,
-                        beta: *beta,
-                        rho: *rho,
-                        nu: *nu,
-                    }
-                    .vol(k)
-                }
-            }
-            MfSmileSource::InterpolatedBlack {
-                strikes,
-                black_vols,
-                ..
-            } => {
-                let n = strikes.len();
-                if strike <= strikes[0] {
-                    black_vols[0]
-                } else if strike >= strikes[n - 1] {
-                    black_vols[n - 1]
-                } else {
-                    let idx = strikes
-                        .partition_point(|&x| x <= strike)
-                        .saturating_sub(1)
-                        .min(n - 2);
-                    let w = (strike - strikes[idx]) / (strikes[idx + 1] - strikes[idx]);
-                    black_vols[idx] + w * (black_vols[idx + 1] - black_vols[idx])
-                }
-            }
-        }
-    }
-}
 
 #[derive(Clone, Debug)]
 struct RawSmileData<T: Real> {
@@ -1072,889 +585,85 @@ struct RawSmileData<T: Real> {
 }
 
 impl<T: Real> RawSmileData<T> {
-    fn to_primal(&self) -> RawSmileData<f64> {
+    fn map<U: Real>(&self, convert: impl Fn(T) -> U + Copy) -> RawSmileData<U> {
         RawSmileData {
             expiry_time: self.expiry_time,
-            forward: self.forward.val(),
-            annuity: self.annuity.val(),
-            source: to_primal_smile_source(&self.source),
+            forward: convert(self.forward),
+            annuity: convert(self.annuity),
+            source: map_smile_source(&self.source, convert),
         }
     }
 
     fn undiscounted_option_ad(&self, strike: T, is_call: bool) -> Result<T, MarkovFunctionalError> {
-        match &self.source {
-            MfSmileSource::Flat { model, volatility } => Ok(model.unit_price(
-                self.forward,
-                strike,
-                self.expiry_time,
-                *volatility,
-                is_call,
-            )?),
-            MfSmileSource::Sabr {
+        use MfSmileSource::*;
+        let gap = self.forward - strike;
+        let shift = self.source.shift_ad();
+        if !self.source.is_normal() && (strike + shift).val() <= 0. {
+            return intrinsic(self.forward, strike, if is_call { 1. } else { -1. });
+        }
+        let (model, vol) = match &self.source {
+            Flat { model, volatility } => (*model, *volatility),
+            Sabr {
                 alpha,
                 beta,
-                nu,
                 rho,
-                shift,
+                nu,
                 normal,
+                ..
             } => {
-                let f_s = self.forward + *shift;
-                let k_s = strike + *shift;
-                if f_s.val() <= 0.0 {
-                    return Err(MarkovFunctionalError::InvalidSmile);
-                }
-                if !*normal && k_s.val() <= 1e-15 {
-                    let d = f_s - k_s;
-                    let intr = if is_call {
-                        d.max_val(T::zero())
-                    } else {
-                        (-d).max_val(T::zero())
-                    };
-                    return Ok(intr);
-                }
-                let vol = if *normal {
-                    if k_s.val() <= 1e-12 {
-                        return Err(MarkovFunctionalError::InvalidSmile);
-                    }
-                    let l = (f_s / k_s).ln();
-                    let prod = f_s * k_s;
-                    let m = prod.powf((1.0 - *beta) / 2.0);
-                    let z = *nu / *alpha * m * l;
-                    let l2 = l * l;
-                    let c = l2 * (1.0 - *beta).powi(2);
-                    let chord = (T::one() + l2 / 24.0 + l2 * l2 / 1920.0)
-                        / (T::one() + c / 24.0 + c * c / 1920.0);
-                    let corr = -(*alpha / m) * (*alpha / m) * (*beta * (2.0 - *beta) / 24.0)
-                        + *rho * *nu * *alpha / m * (*beta / 4.0)
-                        + (T::from_f64(2.0) - *rho * *rho * 3.0) * *nu * *nu / 24.0;
-                    *alpha
-                        * prod.powf(*beta / 2.0)
-                        * chord
-                        * sabr_z_over_chi(z, *rho)
-                        * corr.mul_add(T::from_f64(self.expiry_time), T::one())
-                } else {
-                    AdSabrSmile {
-                        forward: f_s,
-                        expiry: T::from_f64(self.expiry_time),
-                        alpha: *alpha,
-                        beta: T::from_f64(*beta),
-                        rho: *rho,
-                        nu: *nu,
-                    }
-                    .vol(k_s)
+                let smile = AdSabrSmile {
+                    forward: self.forward + shift,
+                    expiry: T::from_f64(self.expiry_time),
+                    alpha: *alpha,
+                    beta: T::from_f64(*beta),
+                    rho: *rho,
+                    nu: *nu,
                 };
+                let k = strike + shift;
                 if *normal {
-                    Ok(OptionletModel::Normal.unit_price(
-                        self.forward,
-                        strike,
-                        self.expiry_time,
-                        vol,
-                        is_call,
-                    )?)
+                    let (quote_strike, quote_gap) = if k.val() <= 1e-5 {
+                        let floor = T::from_f64(1e-5);
+                        (floor, smile.forward - floor)
+                    } else {
+                        (k, gap)
+                    };
+                    (
+                        OptionletModel::Normal,
+                        smile.quantlib_normal_vol_with_difference(quote_strike, quote_gap),
+                    )
                 } else {
-                    Ok((OptionletModel::ShiftedLognormal {
-                        shift: T::from_f64(*shift),
-                    })
-                    .unit_price(
-                        self.forward,
-                        strike,
-                        self.expiry_time,
-                        vol,
-                        is_call,
-                    )?)
+                    (
+                        OptionletModel::ShiftedLognormal { shift },
+                        smile.vol_with_difference(k, gap),
+                    )
                 }
             }
-            MfSmileSource::InterpolatedBlack {
+            InterpolatedBlack {
                 strikes,
                 black_vols,
-                shift,
+                ..
             } => {
-                let f_s = self.forward + *shift;
-                let k_s = strike + *shift;
-                if k_s.val() <= 1e-15 {
-                    let d = f_s - k_s;
-                    let intr = if is_call {
-                        d.max_val(T::zero())
-                    } else {
-                        (-d).max_val(T::zero())
-                    };
-                    return Ok(intr);
-                }
-                let n = strikes.len();
-                let kv = strike.val();
-                let vol = if kv <= strikes[0] {
+                let i = strikes.partition_point(|&k| k <= strike.val());
+                let vol = if i == 0 {
                     T::from_f64(black_vols[0])
-                } else if kv >= strikes[n - 1] {
-                    T::from_f64(black_vols[n - 1])
+                } else if i == strikes.len() {
+                    T::from_f64(black_vols[i - 1])
                 } else {
-                    let idx = strikes
-                        .partition_point(|&x| x <= kv)
-                        .saturating_sub(1)
-                        .min(n - 2);
-                    let w = (strike - strikes[idx]) / (strikes[idx + 1] - strikes[idx]);
-                    T::from_f64(black_vols[idx]) + w * (black_vols[idx + 1] - black_vols[idx])
+                    let w = (strike - strikes[i - 1]) / (strikes[i] - strikes[i - 1]);
+                    T::from_f64(black_vols[i - 1]) + w * (black_vols[i] - black_vols[i - 1])
                 };
-                Ok(black76_undiscounted(
-                    f_s,
-                    k_s,
-                    vol,
-                    T::from_f64(self.expiry_time),
-                    is_call,
-                ))
+                (OptionletModel::ShiftedLognormal { shift }, vol)
             }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum KahalePieceAd<T: Real> {
-    BlackFunctional { f: T, s: T, a: T, b: T, f_plus_b: T },
-    Exponential { alpha: T, beta: T },
-}
-
-impl<T: Real> KahalePieceAd<T> {
-    fn to_primal(self) -> KahalePieceAd<f64> {
-        match self {
-            Self::BlackFunctional {
-                f,
-                s,
-                a,
-                b,
-                f_plus_b,
-            } => KahalePieceAd::BlackFunctional {
-                f: f.val(),
-                s: s.val(),
-                a: a.val(),
-                b: b.val(),
-                f_plus_b: f_plus_b.val(),
-            },
-            Self::Exponential { alpha, beta } => KahalePieceAd::Exponential {
-                alpha: alpha.val(),
-                beta: beta.val(),
-            },
-        }
-    }
-
-    #[inline]
-    fn eval_undiscounted(&self, ks: T, f_s: T, is_call: bool) -> T {
-        match *self {
-            Self::Exponential { alpha, beta } => {
-                let call = (-alpha * ks + beta).exp();
-                if is_call { call } else { call + ks - f_s }
-            }
-            Self::BlackFunctional {
-                f,
-                s,
-                a,
-                b,
-                f_plus_b,
-            } => eval_kahale_black_piece_ad(f, s, a, b, f_plus_b, ks, f_s, is_call),
-        }
-    }
-}
-
-#[inline]
-fn kahale_otm_put_ad<T: Real>(f: T, ks: T, s: T) -> T {
-    let d1 = (f / ks).ln() / s + s * 0.5;
-    let d2 = d1 - s;
-    if d2.val() > 8.0 {
-        ks * d2.norm_pdf() * (kahale_mills_ratio_ad(d2) - kahale_mills_ratio_ad(d1))
-    } else if d1.val() > 8.0 {
-        ks * (-d2).norm_cdf() - ks * d2.norm_pdf() * kahale_mills_ratio_ad(d1)
-    } else {
-        black76_undiscounted(f, ks, s, T::one(), false)
-    }
-}
-
-#[inline]
-fn kahale_otm_call_ad<T: Real>(f: T, ks: T, s: T) -> T {
-    let d1 = (f / ks).ln() / s + s * 0.5;
-    let d2 = d1 - s;
-    if d1.val() < -8.0 {
-        ks * d2.norm_pdf() * (kahale_mills_ratio_ad(-d1) - kahale_mills_ratio_ad(-d2))
-    } else if d2.val() < -8.0 {
-        f * d1.norm_cdf() - ks * d2.norm_pdf() * kahale_mills_ratio_ad(-d2)
-    } else {
-        black76_undiscounted(f, ks, s, T::one(), true)
-    }
-}
-
-#[inline]
-fn kahale_anchor_b_and_f_plus_b<T: Real>(f: T, s: T, a: T, k0: T, c0: T) -> (T, T) {
-    if s.val() <= f64::EPSILON {
-        if k0.val() < f.val() {
-            let f_plus_b = c0 + (T::one() - a) * k0;
-            (f_plus_b - f, f_plus_b)
-        } else {
-            let b = c0 - a * k0;
-            (b, f + b)
-        }
-    } else if k0.val() < f.val() {
-        let put0 = kahale_otm_put_ad(f, k0, s);
-        let f_plus_b = c0 + (T::one() - a) * k0 - put0;
-        (f_plus_b - f, f_plus_b)
-    } else {
-        let call0 = kahale_otm_call_ad(f, k0, s);
-        let b = c0 - a * k0 - call0;
-        (b, f + b)
-    }
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn eval_kahale_black_piece_ad<T: Real>(
-    f: T,
-    s: T,
-    a: T,
-    b: T,
-    f_plus_b: T,
-    ks: T,
-    f_s: T,
-    is_call: bool,
-) -> T {
-    if is_call {
-        if ks.val() <= 0.0 {
-            return f_plus_b;
-        }
-        if s.val() <= f64::EPSILON {
-            let intrinsic = (f - ks).max_val(T::zero());
-            return intrinsic + a * ks + b;
-        }
-        if ks.val() < f.val() {
-            let put_bs = kahale_otm_put_ad(f, ks, s);
-            f_plus_b + (a - 1.0) * ks + put_bs
-        } else {
-            let call_bs = kahale_otm_call_ad(f, ks, s);
-            call_bs + a * ks + b
-        }
-    } else {
-        if ks.val() <= 0.0 {
-            return f_plus_b - f_s;
-        }
-        if s.val() <= f64::EPSILON {
-            let intrinsic = (f - ks).max_val(T::zero());
-            return intrinsic + (a + 1.0) * ks + (b - f_s);
-        }
-        if ks.val() <= f.val() {
-            let put_bs = kahale_otm_put_ad(f, ks, s);
-            put_bs + a * ks + (f_plus_b - f_s)
-        } else {
-            let call_bs = kahale_otm_call_ad(f, ks, s);
-            call_bs + (a + 1.0) * ks + (b - f_s)
-        }
-    }
-}
-
-#[inline]
-fn kahale_mills_ratio_ad<T: Real>(x: T) -> T {
-    if x.val() <= 8.0 {
-        let pdf = x.norm_pdf();
-        let cdf_neg = erfc(x * std::f64::consts::FRAC_1_SQRT_2) * 0.5;
-        cdf_neg / pdf
-    } else {
-        let inv = T::one() / x;
-        let inv2 = inv * inv;
-        let mut term = inv;
-        let mut sum = term;
-        for n in 1..24 {
-            term = term * inv2 * (-(2 * n - 1) as f64);
-            sum += term;
-            if term.val().abs() <= f64::EPSILON * sum.val().abs() {
-                break;
-            }
-        }
-        sum
-    }
-}
-
-const DEFAULT_KAHALE_MONEYNESS_GRID: [f64; 21] = [
-    0.0, 0.01, 0.05, 0.10, 0.25, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.0, 1.25, 1.5, 1.75, 2.0,
-    5.0, 7.5, 10.0, 15.0, 20.0,
-];
-
-#[inline]
-fn kahale_af_check_ad<T: Real>(k: &[T], c: &[T], i0: usize, i: usize, i1: usize) -> bool {
-    if i == 0 {
-        return true;
-    }
-    let im = if i > i0 { i - 1 } else { 0 };
-    let q1 = (c[i].val() - c[im].val()) / (k[i].val() - k[im].val());
-    if !(-1.0..=0.0).contains(&q1) {
-        return false;
-    }
-    if i >= i1 {
-        return true;
-    }
-    let q2 = (c[i + 1].val() - c[i].val()) / (k[i + 1].val() - k[i].val());
-    q1 <= q2 && q2 <= 0.0
-}
-
-fn locate_kahale_af_core_ad<T: Real>(
-    k: &mut Vec<T>,
-    c: &mut Vec<T>,
-    f_shifted: f64,
-    delete_arbitrage_points: bool,
-) -> Result<(usize, usize), MarkovFunctionalError> {
-    if k.len() < 3 {
-        return Err(MarkovFunctionalError::InvalidSmile);
-    }
-    let mut central = k
-        .partition_point(|x| x.val() <= f_shifted - f64::EPSILON)
-        .clamp(1, k.len() - 2);
-    while central < k.len() - 1 && !kahale_af_check_ad(k, c, central, central, central + 1) {
-        central += 1;
-    }
-    if central >= k.len() {
-        return Err(MarkovFunctionalError::InvalidSmile);
-    }
-    let mut left_idx = central;
-    let mut right_idx = central;
-    let mut done = false;
-    while !done {
-        done = true;
-        let mut is_af = true;
-        while is_af && right_idx < k.len() - 1 {
-            right_idx += 1;
-            is_af = kahale_af_check_ad(k, c, left_idx, right_idx, right_idx)
-                && kahale_af_check_ad(k, c, left_idx, right_idx - 1, right_idx);
-        }
-        if !is_af {
-            right_idx -= 1;
-        }
-        is_af = true;
-        while is_af && left_idx > 1 {
-            left_idx -= 1;
-            is_af = kahale_af_check_ad(k, c, left_idx, left_idx, right_idx)
-                && kahale_af_check_ad(k, c, left_idx, left_idx + 1, right_idx);
-        }
-        if !is_af {
-            left_idx += 1;
-        }
-        if right_idx < left_idx {
-            right_idx = left_idx;
-        }
-        if delete_arbitrage_points && left_idx > 1 {
-            k.remove(left_idx - 1);
-            c.remove(left_idx - 1);
-            left_idx -= 1;
-            right_idx = right_idx.saturating_sub(1);
-            done = false;
-        }
-        if delete_arbitrage_points && right_idx < k.len() - 1 {
-            k.remove(right_idx + 1);
-            c.remove(right_idx + 1);
-            right_idx = right_idx.saturating_sub(1).max(left_idx);
-            done = false;
-        }
-    }
-    if right_idx <= left_idx {
-        return Err(MarkovFunctionalError::InvalidSmile);
-    }
-    Ok((left_idx, right_idx))
-}
-
-fn try_lift_kahale_left_wing_ad<T: Real>(k1: T, c0: T, c1: T, c1p: T) -> Option<KahalePieceAd<T>> {
-    let k1v = k1.val();
-    let c0v = c0.val();
-    let c1v = c1.val();
-    let c1pv = c1p.val();
-    if !(c1pv > -1.0 && c1pv < 0.0) {
-        return None;
-    }
-    let d21_0 = try_inv_norm_cdf_f64(-c1pv).ok()?;
-    let pdf_0 = (-0.5 * d21_0 * d21_0).exp() / std::f64::consts::TAU.sqrt();
-    let res_f64 = |s: f64| -> f64 {
-        let s = s.max(0.0);
-        if s == 0.0 {
-            (c0v - k1v) - c1v
-        } else {
-            c0v - c1v + k1v * c1pv - k1v * pdf_0 * kahale_mills_ratio_ad(d21_0 + s)
-        }
-    };
-    let r_lo = res_f64(0.0);
-    let r_hi = res_f64(5.0);
-    if !r_lo.is_finite() || !r_hi.is_finite() || r_lo >= 0.0 || r_hi <= 0.0 {
-        return None;
-    }
-    let s_star = brent_solve(res_f64, 0.0, 5.0, 1e-12, 200).ok()?;
-    let exp_arg = s_star * d21_0 + 0.5 * s_star * s_star;
-    if !exp_arg.is_finite() || exp_arg > 650.0 {
-        return None;
-    }
-    let f_scalar = k1v * exp_arg.exp();
-    if !f_scalar.is_finite() || f_scalar <= 0.0 {
-        return None;
-    }
-    let mid_ks = 0.5 * k1v;
-    let dig_mid = if s_star <= f64::EPSILON {
-        if mid_ks < f_scalar { 1.0 } else { 0.0 }
-    } else {
-        let d2 = (f_scalar / mid_ks).ln() / s_star - 0.5 * s_star;
-        d2.norm_cdf().clamp(0.0, 1.0)
-    };
-    if !(dig_mid >= -c1pv - 1e-12 && dig_mid <= 1.0 + 1e-12) {
-        return None;
-    }
-
-    let s_t = if -c1pv > 1e-13 && -c1pv < 1.0 - 1e-13 {
-        let d21 = inv_norm_cdf(-c1p);
-        let scale = k1 * d21.norm_pdf();
-        let s0 = T::from_f64(s_star);
-        let d1_0 = d21 + s0;
-        let m_0 = kahale_mills_ratio_ad(d1_0);
-        let f_x = scale * (T::one() - d1_0 * m_0);
-        let d1v = d1_0.val();
-        let f_xx = scale.val() * (d1v - (d1v * d1v + 1.0) * m_0.val());
-        if f_x.val().abs() > 1e-14 && f_x.all_lanes_finite() {
-            let lifted_s = try_ift_lift_1d(
-                s_star,
-                |s| c0 - c1 + k1 * c1p - scale * kahale_mills_ratio_ad(d21 + s),
-                f_x,
-                f_xx,
-            )
-            .unwrap_or_else(|_| T::from_f64(s_star));
-            let f_t = k1 * (lifted_s * d21 + lifted_s * lifted_s * 0.5).exp();
-            if f_t.all_lanes_finite() {
-                let b_t = c0 - f_t;
-                return Some(KahalePieceAd::BlackFunctional {
-                    f: f_t,
-                    s: lifted_s,
-                    a: T::zero(),
-                    b: b_t,
-                    f_plus_b: c0,
-                });
-            }
-        }
-        T::from_f64(s_star)
-    } else {
-        T::from_f64(s_star)
-    };
-    let f_t = T::from_f64(f_scalar);
-    let b_t = c0 - f_t;
-    Some(KahalePieceAd::BlackFunctional {
-        f: f_t,
-        s: s_t,
-        a: T::zero(),
-        b: b_t,
-        f_plus_b: c0,
-    })
-}
-
-fn try_lift_kahale_right_wing_ad<T: Real>(k0: T, c0: T, cp0: T) -> Option<KahalePieceAd<T>> {
-    let k0v = k0.val();
-    let c0v = c0.val();
-    let cp0v = cp0.val();
-    if !(cp0v > -1.0 && cp0v < 0.0) || c0v <= 0.0 {
-        return None;
-    }
-    let d20_0 = try_inv_norm_cdf_f64(-cp0v).ok()?;
-    let eval_f_scalar = |s: f64| -> Option<f64> {
-        let arg = s * d20_0 + 0.5 * s * s;
-        if arg > 650.0 {
-            None
-        } else {
-            let f = k0v * arg.exp();
-            f.is_finite().then_some(f)
-        }
-    };
-    let mut hi = 5.0_f64;
-    while hi > 1e-6 && eval_f_scalar(hi).is_none() {
-        hi *= 0.5;
-    }
-    eval_f_scalar(hi)?;
-    let res_f64 = |s: f64| -> f64 {
-        let s = s.max(0.0);
-        let Some(f) = eval_f_scalar(s) else {
-            return f64::NAN;
         };
-        black76_undiscounted(f, k0v, s, 1.0, true) - c0v
-    };
-    let r_lo = res_f64(0.0);
-    let r_hi = res_f64(hi);
-    if !r_lo.is_finite() || !r_hi.is_finite() || r_lo > 0.0 || r_hi < 0.0 {
-        return None;
+        Ok(model.unit_price_with_difference(
+            self.forward,
+            strike,
+            gap,
+            self.expiry_time,
+            vol,
+            is_call,
+        )?)
     }
-    let s_star = brent_solve(res_f64, 0.0, hi, 1e-12, 200).ok()?;
-    let f_scalar = eval_f_scalar(s_star)?;
-    if -cp0v > 1e-13 && -cp0v < 1.0 - 1e-13 {
-        let d20 = inv_norm_cdf(-cp0);
-        let pdf_d20 = d20.norm_pdf();
-        let s0 = T::from_f64(s_star);
-        let d1_0 = d20 + s0;
-        let f_0 = k0 * (s0 * d20 + s0 * s0 * 0.5).exp();
-        let cdf_d1 = d1_0.norm_cdf();
-        let f_x = f_0 * d1_0 * cdf_d1 + k0 * pdf_d20;
-        let d1v = d1_0.val();
-        let f_xx = f_0.val() * (d1v * d1v + 1.0) * cdf_d1.val() + d1v * k0v * pdf_d20.val();
-        if f_x.val().abs() > 1e-14 && f_x.all_lanes_finite() {
-            let s_t = try_ift_lift_1d(
-                s_star,
-                |s| {
-                    let f = k0 * (s * d20 + s * s * 0.5).exp();
-                    black76_undiscounted(f, k0, s, T::one(), true) - c0
-                },
-                f_x,
-                f_xx,
-            )
-            .unwrap_or_else(|_| T::from_f64(s_star));
-            let f_t = k0 * (s_t * d20 + s_t * s_t * 0.5).exp();
-            if f_t.all_lanes_finite() {
-                return Some(KahalePieceAd::BlackFunctional {
-                    f: f_t,
-                    s: s_t,
-                    a: T::zero(),
-                    b: T::zero(),
-                    f_plus_b: f_t,
-                });
-            }
-        }
-    }
-    let f_t = T::from_f64(f_scalar);
-    Some(KahalePieceAd::BlackFunctional {
-        f: f_t,
-        s: T::from_f64(s_star),
-        a: T::zero(),
-        b: T::zero(),
-        f_plus_b: f_t,
-    })
-}
-
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
-fn eval_kahale_interior_logit<U: Real>(
-    u: U,
-    k0: U,
-    k1: U,
-    c0: U,
-    c1: U,
-    cp0: U,
-    cp1: U,
-    log_dk: U,
-) -> (U, U, U, U, U, U, U, U, U, U, U, U) {
-    let delta = (U::one() + cp0) - cp1;
-    let dc = cp1 - cp0;
-    let (p1, q0, a) = if u.val() >= 0.0 {
-        let em = (-u).exp();
-        let denom = U::one() + em;
-        let p1 = delta / denom;
-        let q0 = delta * em / denom;
-        (p1, q0, (U::one() + cp0) - q0)
-    } else {
-        let ep = u.exp();
-        let denom = U::one() + ep;
-        let p1 = delta * ep / denom;
-        let q0 = delta / denom;
-        (p1, q0, cp1 + p1)
-    };
-    let p0 = dc + p1;
-    let q1 = dc + q0;
-    let d20 = if q0.val() < 0.5 {
-        -inv_norm_cdf(q0)
-    } else {
-        inv_norm_cdf(p0)
-    };
-    let d21 = if p1.val() < 0.5 {
-        inv_norm_cdf(p1)
-    } else {
-        -inv_norm_cdf(q1)
-    };
-    let alpha = (d20 - d21) / log_dk;
-    let s = -U::one() / alpha;
-    let f = k0 * (s * d20 + s * s * 0.5).exp();
-    let (b, f_plus_b) = kahale_anchor_b_and_f_plus_b(f, s, a, k0, c0);
-    let c_k1 = eval_kahale_black_piece_ad(f, s, a, b, f_plus_b, k1, f, true);
-    (f, s, a, b, f_plus_b, p0, q0, p1, q1, d20, d21, c_k1 - c1)
-}
-
-fn try_lift_kahale_interior_piece_ad<T: Real>(
-    k0: T,
-    k1: T,
-    c0: T,
-    c1: T,
-    cp0: T,
-    cp1: T,
-) -> Option<KahalePieceAd<T>> {
-    let sec = (c1 - c0) / (k1 - k0);
-    let secv = sec.val();
-    let cp0v = cp0.val();
-    let cp1v = cp1.val();
-    if (cp1v - cp0v).abs() <= 1e-14 && (secv - cp0v).abs() <= 1e-14 {
-        let a = sec;
-        let b = c0 - a * k0;
-        return Some(KahalePieceAd::BlackFunctional {
-            f: k0,
-            s: T::zero(),
-            a,
-            b,
-            f_plus_b: k0 + b,
-        });
-    }
-    if !(cp0v >= -1.0 && cp0v < secv && secv < cp1v && cp1v <= 0.0) {
-        return None;
-    }
-    let k0v = k0.val();
-    let k1v = k1.val();
-    let c0v = c0.val();
-    let c1v = c1.val();
-    let lo_bound = cp1v;
-    let hi_bound = 1.0 + cp0v;
-    if hi_bound <= lo_bound + 4.0 * f64::EPSILON {
-        return None;
-    }
-    let log_dk_v = k0v.ln() - k1v.ln();
-
-    let eval_scalar = |a: f64| -> Option<f64> {
-        let p0 = -cp0v + a;
-        let p1 = -cp1v + a;
-        if !(p0 > 0.0 && p0 < 1.0 && p1 > 0.0 && p1 < 1.0) {
-            return None;
-        }
-        let d20 = try_inv_norm_cdf_f64(p0).ok()?;
-        let d21 = try_inv_norm_cdf_f64(p1).ok()?;
-        let alpha = (d20 - d21) / log_dk_v;
-        if !alpha.is_finite() || alpha >= 0.0 {
-            return None;
-        }
-        let s = -1.0 / alpha;
-        if !s.is_finite() || s <= 0.0 {
-            return None;
-        }
-        let beta = d20 - alpha * k0v.ln();
-        let exp_arg = s * (beta + 0.5 * s);
-        if !exp_arg.is_finite() || exp_arg > 650.0 {
-            return None;
-        }
-        let f = exp_arg.exp();
-        if !f.is_finite() || f <= 0.0 {
-            return None;
-        }
-        let c_tmp0 = if k0v < f {
-            f + (a - 1.0) * k0v + black76_undiscounted(f, k0v, s, 1.0, false)
-        } else {
-            black76_undiscounted(f, k0v, s, 1.0, true) + a * k0v
-        };
-        let b = c0v - c_tmp0;
-        let f_plus_b = f + b;
-        let c_k1 = if k1v < f {
-            f_plus_b + (a - 1.0) * k1v + black76_undiscounted(f, k1v, s, 1.0, false)
-        } else {
-            black76_undiscounted(f, k1v, s, 1.0, true) + a * k1v + b
-        };
-        let res = c_k1 - c1v;
-        res.is_finite().then_some(res)
-    };
-
-    let span = hi_bound - lo_bound;
-    let mid = 0.5 * (lo_bound + hi_bound);
-    let mut a_lo = None;
-    let mut d = 0.25 * span;
-    for _ in 0..52 {
-        let cand = lo_bound + d;
-        if let Some(r) = eval_scalar(cand)
-            && r >= 0.0
-        {
-            a_lo = Some(cand);
-            break;
-        }
-        d *= 0.5;
-    }
-    let mut a_hi = None;
-    let mut d = 0.25 * span;
-    for _ in 0..52 {
-        let cand = hi_bound - d;
-        if let Some(r) = eval_scalar(cand)
-            && r <= 0.0
-        {
-            a_hi = Some(cand);
-            break;
-        }
-        d *= 0.5;
-    }
-    if let Some(r_mid) = eval_scalar(mid) {
-        if r_mid >= 0.0 {
-            a_lo = Some(a_lo.map_or(mid, |lo: f64| lo.max(mid)));
-        } else {
-            a_hi = Some(a_hi.map_or(mid, |hi: f64| hi.min(mid)));
-        }
-    }
-    let (lo, hi) = a_lo.zip(a_hi)?;
-    let a_star = brent_solve(|x| eval_scalar(x).unwrap_or(f64::NAN), lo, hi, 1e-12, 200).ok()?;
-    eval_scalar(a_star)?;
-
-    let u_init = ((a_star - lo_bound).max(1e-300) / (hi_bound - a_star).max(1e-300))
-        .ln()
-        .clamp(-650.0, 650.0);
-    let eval_u_scalar = |u: f64| -> Option<f64> {
-        if !u.is_finite() || u.abs() > 680.0 {
-            return None;
-        }
-        let delta = hi_bound - lo_bound;
-        let dc = cp1v - cp0v;
-        let (p1, q0, a) = if u >= 0.0 {
-            let em = (-u).exp();
-            let denom = 1.0 + em;
-            let p1 = delta / denom;
-            let q0 = delta * em / denom;
-            (p1, q0, hi_bound - q0)
-        } else {
-            let ep = u.exp();
-            let denom = 1.0 + ep;
-            let p1 = delta * ep / denom;
-            let q0 = delta / denom;
-            (p1, q0, lo_bound + p1)
-        };
-        let p0 = dc + p1;
-        let q1 = dc + q0;
-        if !(p0 > 0.0 && q0 > 0.0 && p1 > 0.0 && q1 > 0.0) {
-            return None;
-        }
-        let d20 = if q0 < 0.5 {
-            -try_inv_norm_cdf_f64(q0).ok()?
-        } else {
-            try_inv_norm_cdf_f64(p0).ok()?
-        };
-        let d21 = if p1 < 0.5 {
-            try_inv_norm_cdf_f64(p1).ok()?
-        } else {
-            -try_inv_norm_cdf_f64(q1).ok()?
-        };
-        let alpha = (d20 - d21) / log_dk_v;
-        if !alpha.is_finite() || alpha >= 0.0 {
-            return None;
-        }
-        let s = -1.0 / alpha;
-        if !s.is_finite() || s <= 0.0 {
-            return None;
-        }
-        let exp_arg = s * d20 + 0.5 * s * s;
-        if !exp_arg.is_finite() || exp_arg > 650.0 {
-            return None;
-        }
-        let f = k0v * exp_arg.exp();
-        if !f.is_finite() || f <= 0.0 {
-            return None;
-        }
-        let (b, f_plus_b) = kahale_anchor_b_and_f_plus_b(f, s, a, k0v, c0v);
-        let c_k1 = eval_kahale_black_piece_ad(f, s, a, b, f_plus_b, k1v, f, true);
-        let res = c_k1 - c1v;
-        res.is_finite().then_some(res)
-    };
-
-    let mut u_bracket = None;
-    let mut step = 0.25_f64;
-    for _ in 0..16 {
-        let ulo = (u_init - step).max(-680.0);
-        let uhi = (u_init + step).min(680.0);
-        if let (Some(rlo), Some(rhi)) = (eval_u_scalar(ulo), eval_u_scalar(uhi))
-            && rlo >= 0.0
-            && rhi <= 0.0
-        {
-            u_bracket = Some((ulo, uhi));
-            break;
-        }
-        step *= 2.0;
-    }
-
-    if let Some((ulo, uhi)) = u_bracket
-        && let Ok(u_star) = brent_solve(
-            |u| eval_u_scalar(u).unwrap_or(f64::NAN),
-            ulo,
-            uhi,
-            1e-12,
-            200,
-        )
-        && eval_u_scalar(u_star).is_some()
-    {
-        let log_dk = (k0 / k1).ln();
-        let u0 = T::from_f64(u_star);
-        let (f_0, s_0, _a_0, _b_0, _fpb_0, p0_0, q0_0, p1_0, q1_0, d20_0, d21_0, _r0) =
-            eval_kahale_interior_logit(u0, k0, k1, c0, c1, cp0, cp1, log_dk);
-        let delta_t = (T::one() + cp0) - cp1;
-        let da_du = p1_0 * q0_0 / delta_t;
-        let pdf20 = d20_0.norm_pdf();
-        let pdf21 = d21_0.norm_pdf();
-        let dd20_du = if q0_0.val() < 0.5 {
-            (p1_0 / delta_t) * kahale_mills_ratio_ad(d20_0)
-        } else {
-            (q0_0 / delta_t) * (p1_0 / p0_0) * kahale_mills_ratio_ad(-d20_0)
-        };
-        let dd21_du = if p1_0.val() < 0.5 {
-            (q0_0 / delta_t) * kahale_mills_ratio_ad(-d21_0)
-        } else {
-            (p1_0 / delta_t) * (q0_0 / q1_0) * kahale_mills_ratio_ad(d21_0)
-        };
-        let ds_du = s_0 * s_0 * ((dd20_du - dd21_du) / log_dk);
-        let d10 = d20_0 + s_0;
-        let d11 = d21_0 + s_0;
-        let f_over_f_du = ds_du * d10 + s_0 * dd20_du;
-        let f0_cdf_diff = if d10.val() > 0.0 && d11.val() > 0.0 {
-            k0 * pdf20 * kahale_mills_ratio_ad(d10) - k1 * pdf21 * kahale_mills_ratio_ad(d11)
-        } else if d10.val() < 0.0 && d11.val() < 0.0 {
-            k1 * pdf21 * kahale_mills_ratio_ad(-d11) - k0 * pdf20 * kahale_mills_ratio_ad(-d10)
-        } else {
-            f_0 * (d11.norm_cdf() - d10.norm_cdf())
-        };
-        let f_u = f0_cdf_diff * f_over_f_du + (k1 - k0) * da_du + (k1 * pdf21 - k0 * pdf20) * ds_du;
-
-        let f_uu = eval_kahale_interior_logit(
-            ql_ad::Dual2::<1>::variable(u_star, 0),
-            ql_ad::Dual2::from_value(k0v),
-            ql_ad::Dual2::from_value(k1v),
-            ql_ad::Dual2::from_value(c0v),
-            ql_ad::Dual2::from_value(c1v),
-            ql_ad::Dual2::from_value(cp0v),
-            ql_ad::Dual2::from_value(cp1v),
-            ql_ad::Dual2::from_value(log_dk_v),
-        )
-        .11
-        .d2[0][0];
-
-        if f_u.val().abs() > 1e-30 && f_u.all_lanes_finite() && f_uu.is_finite() {
-            let u_t = try_ift_lift_1d(
-                u_star,
-                |u_in| eval_kahale_interior_logit(u_in, k0, k1, c0, c1, cp0, cp1, log_dk).11,
-                f_u,
-                f_uu,
-            )
-            .unwrap_or_else(|_| T::from_f64(u_star));
-            let (f_t, s_t, a_t, b_t, f_plus_b_t, ..) =
-                eval_kahale_interior_logit(u_t, k0, k1, c0, c1, cp0, cp1, log_dk);
-            if f_t.all_lanes_finite()
-                && s_t.all_lanes_finite()
-                && a_t.all_lanes_finite()
-                && b_t.all_lanes_finite()
-                && f_plus_b_t.all_lanes_finite()
-            {
-                return Some(KahalePieceAd::BlackFunctional {
-                    f: f_t,
-                    s: s_t,
-                    a: a_t,
-                    b: b_t,
-                    f_plus_b: f_plus_b_t,
-                });
-            }
-        }
-    }
-
-    // Fallback: hold converged scalar `(f, s, a)` and anchor `(b, f_plus_b)` in `T` at `c0`
-    let p0_star = -cp0v + a_star;
-    let p1_star = -cp1v + a_star;
-    let d20_s = try_inv_norm_cdf_f64(p0_star).ok()?;
-    let d21_s = try_inv_norm_cdf_f64(p1_star).ok()?;
-    let alpha_s = (d20_s - d21_s) / log_dk_v;
-    let s_s = -1.0 / alpha_s;
-    let beta_s = d20_s - alpha_s * k0v.ln();
-    let f_s = (s_s * (beta_s + 0.5 * s_s)).exp();
-    let f_t = T::from_f64(f_s);
-    let s_t = T::from_f64(s_s);
-    let a_t = T::from_f64(a_star);
-    let (b_t, f_plus_b_t) = kahale_anchor_b_and_f_plus_b(f_t, s_t, a_t, k0, c0);
-    Some(KahalePieceAd::BlackFunctional {
-        f: f_t,
-        s: s_t,
-        a: a_t,
-        b: b_t,
-        f_plus_b: f_plus_b_t,
-    })
 }
 
 fn build_kahale_pieces_ad<T: Real>(
@@ -1964,155 +673,59 @@ fn build_kahale_pieces_ad<T: Real>(
     exponential_right_wing: bool,
     delete_arbitrage_points: bool,
     gap: f64,
-) -> Result<Vec<Option<KahalePieceAd<T>>>, MarkovFunctionalError> {
+) -> Result<KahaleInterpolation<T>, MarkovFunctionalError> {
     let shift_t = raw.source.shift_ad();
     let f_s = raw.forward + shift_t;
     let raw_m = moneyness_grid.unwrap_or(&DEFAULT_KAHALE_MONEYNESS_GRID);
-
-    let mut k_unshifted: Vec<T> = Vec::new();
-    if raw_m.first().copied().unwrap_or(0.0) > f64::EPSILON {
-        k_unshifted.push(-shift_t);
+    if raw_m.iter().any(|&m| !m.is_finite() || m < 0.) || raw_m.windows(2).any(|p| p[0] >= p[1]) {
+        return Err(KahaleError::InvalidInput(
+            "moneyness grid must be non-negative and strictly increasing",
+        )
+        .into());
     }
+
+    let mut strikes = vec![T::zero()];
+    let mut calls = vec![f_s];
     for &m in raw_m {
-        k_unshifted.push(f_s * m - shift_t);
+        if m > 0. {
+            let k = f_s * m;
+            strikes.push(k);
+            calls.push(raw.undiscounted_option_ad(k - shift_t, true)?);
+        }
     }
-    let mut k_shifted = Vec::with_capacity(k_unshifted.len());
-    let mut c_undisc = Vec::with_capacity(k_unshifted.len());
-    k_shifted.push(T::zero());
-    c_undisc.push(f_s);
-    for &k in k_unshifted.iter().skip(1) {
-        k_shifted.push(k + shift_t);
-        c_undisc.push(raw.undiscounted_option_ad(k, true)?);
-    }
-
-    let raw_dig_undisc = |strike_t: T| -> Result<T, MarkovFunctionalError> {
-        let g = gap.max(strike_t.val().abs() * 1e-10).max(1e-12);
-        let min_k = -shift_t;
-        let kl = if (strike_t - 0.5 * g).val() < min_k.val() {
-            min_k
-        } else {
-            strike_t - 0.5 * g
-        };
-        let kr = kl + g;
-        Ok((raw.undiscounted_option_ad(kl, true)? - raw.undiscounted_option_ad(kr, true)?) / g)
-    };
-
-    let (mut left_idx, mut right_idx) = locate_kahale_af_core_ad(
-        &mut k_shifted,
-        &mut c_undisc,
-        f_s.val(),
+    let cfg = KahaleSmileConfig {
+        interpolate_interior,
+        exponential_right_wing,
         delete_arbitrage_points,
-    )?;
+        gap,
+        shift: shift_t.val(),
+        ..Default::default()
+    };
+    KahaleInterpolation::fit(strikes, calls, cfg, |k| {
+        digital_spread(raw, k - shift_t, gap, T::one(), |k, call| {
+            raw.undiscounted_option_ad(k, call)
+        })
+    })
+}
 
-    // 1. Left-wing extrapolation matching `KahaleSmileSection::build`
-    let mut left_piece = None;
-    let mut secl = T::zero();
-    while left_idx < right_idx {
-        let k1 = k_shifted[left_idx];
-        let c1 = c_undisc[left_idx];
-        let c0 = c_undisc[0];
-        secl = (c1 - c0) / (k1 - k_shifted[0]);
-        let sec = (c_undisc[left_idx + 1] - c1) / (k_shifted[left_idx + 1] - k1);
-        let c1p_opt = if interpolate_interior {
-            Some((secl + sec) * 0.5)
-        } else {
-            let slope = -raw_dig_undisc(k1 - shift_t + 0.5 * gap)?;
-            (secl.val() < slope.val() && slope.val() <= 0.0).then_some(slope)
-        };
-        if let Some(c1p) = c1p_opt
-            && let Some(piece) = try_lift_kahale_left_wing_ad(k1, c0, c1, c1p)
-        {
-            left_piece = Some(piece);
-            break;
-        }
-        left_idx += 1;
+// Evaluate the out-of-the-money spread. Subtracting two deep intrinsic
+// values would discard a small tail before the digital inversion.
+fn digital_spread<T: Real>(
+    raw: &RawSmileData<T>,
+    strike: T,
+    gap: f64,
+    annuity: T,
+    price: impl Fn(T, bool) -> Result<T, MarkovFunctionalError>,
+) -> Result<T, MarkovFunctionalError> {
+    let g = gap.max(strike.val().abs() * 1e-10).max(1e-12);
+    let mut left = strike - 0.5 * g;
+    if !raw.source.is_normal() && left.val() < -raw.source.shift_f64() {
+        left = -raw.source.shift_ad();
     }
-    let left_piece = left_piece.ok_or(MarkovFunctionalError::InvalidSmile)?;
-    if left_idx >= right_idx {
-        return Err(MarkovFunctionalError::InvalidSmile);
-    }
-
-    // 2. Interior & right-wing extrapolation matching `KahaleSmileSection::build`
-    let mut interior_pieces: Vec<KahalePieceAd<T>> = Vec::new();
-    let mut right_piece = None;
-    while right_idx > left_idx {
-        if interpolate_interior {
-            interior_pieces.clear();
-            let mut cp0 = T::zero();
-            let mut i = left_idx;
-            while i < right_idx {
-                let k0 = k_shifted[i];
-                let k1 = k_shifted[i + 1];
-                let c0 = c_undisc[i];
-                let c1 = c_undisc[i + 1];
-                let sec = (c1 - c0) / (k1 - k0);
-                if i == left_idx {
-                    cp0 = if left_idx > 0 {
-                        (secl + sec) * 0.5
-                    } else {
-                        sec
-                    };
-                }
-                let secr = if i == right_idx - 1 {
-                    T::zero()
-                } else {
-                    (c_undisc[i + 2] - c_undisc[i + 1]) / (k_shifted[i + 2] - k_shifted[i + 1])
-                };
-                let cp1 = (sec + secr) * 0.5;
-                if let Some(piece) = try_lift_kahale_interior_piece_ad(k0, k1, c0, c1, cp0, cp1) {
-                    interior_pieces.push(piece);
-                    cp0 = cp1;
-                    i += 1;
-                } else {
-                    k_shifted.remove(i + 1);
-                    c_undisc.remove(i + 1);
-                    right_idx -= 1;
-                    if right_idx <= left_idx {
-                        return Err(MarkovFunctionalError::InvalidSmile);
-                    }
-                }
-            }
-        }
-
-        let k0 = k_shifted[right_idx];
-        let c0 = c_undisc[right_idx];
-        let cp0 = if interpolate_interior {
-            (c_undisc[right_idx] - c_undisc[right_idx - 1])
-                / (k_shifted[right_idx] - k_shifted[right_idx - 1])
-                * 0.5
-        } else {
-            -raw_dig_undisc(k0 - shift_t - 0.5 * gap)?
-        };
-        let solved_right = if exponential_right_wing {
-            if c0.val() > 0.0 && (-cp0.val() / c0.val()) > 0.0 {
-                let alpha = -cp0 / c0;
-                let beta = c0.ln() - (cp0 / c0) * k0;
-                (alpha.all_lanes_finite() && beta.all_lanes_finite())
-                    .then_some(KahalePieceAd::Exponential { alpha, beta })
-            } else {
-                None
-            }
-        } else {
-            try_lift_kahale_right_wing_ad(k0, c0, cp0)
-        };
-        if let Some(rp) = solved_right {
-            right_piece = Some(rp);
-            break;
-        }
-        right_idx -= 1;
-    }
-
-    let right_piece = right_piece.ok_or(MarkovFunctionalError::InvalidSmile)?;
-    let n_segments = right_idx - left_idx + 2;
-    let mut pieces = vec![None; n_segments];
-    pieces[0] = Some(left_piece);
-    if interpolate_interior {
-        for (offset, p) in interior_pieces.into_iter().enumerate() {
-            pieces[offset + 1] = Some(p);
-        }
-    }
-    pieces[n_segments - 1] = Some(right_piece);
-    Ok(pieces)
+    let right = left + g;
+    let call = strike.val() >= raw.forward.val();
+    let spread = (price(left, call)? - price(right, call)?) / (right - left);
+    checked_value(if call { spread } else { annuity + spread })
 }
 
 #[derive(Clone, Debug)]
@@ -2120,8 +733,7 @@ enum PreparedSmile<T: Real> {
     Raw(RawSmileData<T>),
     Kahale {
         raw: RawSmileData<T>,
-        section: KahaleSmileSection,
-        pieces: Vec<Option<KahalePieceAd<T>>>,
+        grid: KahaleInterpolation<T>,
     },
 }
 
@@ -2136,20 +748,12 @@ impl<T: Real> PreparedSmile<T> {
         self.raw().source.shift_ad()
     }
 
-    fn to_primal(&self) -> PreparedSmile<f64> {
+    fn map<U: Real>(&self, convert: impl Fn(T) -> U + Copy) -> PreparedSmile<U> {
         match self {
-            Self::Raw(r) => PreparedSmile::Raw(r.to_primal()),
-            Self::Kahale {
-                raw,
-                section,
-                pieces,
-            } => PreparedSmile::Kahale {
-                raw: raw.to_primal(),
-                section: section.clone(),
-                pieces: pieces
-                    .iter()
-                    .map(|p| p.map(KahalePieceAd::to_primal))
-                    .collect(),
+            Self::Raw(r) => PreparedSmile::Raw(r.map(convert)),
+            Self::Kahale { raw, grid } => PreparedSmile::Kahale {
+                raw: raw.map(convert),
+                grid: grid.map(convert),
             },
         }
     }
@@ -2157,31 +761,16 @@ impl<T: Real> PreparedSmile<T> {
     fn option_price_ad(&self, strike: T, is_call: bool) -> Result<T, MarkovFunctionalError> {
         match self {
             Self::Raw(raw) => Ok(raw.annuity * raw.undiscounted_option_ad(strike, is_call)?),
-            Self::Kahale {
-                raw,
-                section,
-                pieces,
-            } => {
+            Self::Kahale { raw, grid } => {
                 let shift_t = raw.source.shift_ad();
                 let f_s = raw.forward + shift_t;
                 let ks = strike + shift_t;
                 if ks.val() <= 0.0 {
-                    let d = f_s - ks;
-                    let intr = if is_call {
-                        d.max_val(T::zero())
-                    } else {
-                        (-d).max_val(T::zero())
-                    };
-                    return Ok(raw.annuity * intr);
+                    return Ok(raw.annuity
+                        * intrinsic(raw.forward, strike, if is_call { 1. } else { -1. })?);
                 }
-                let (left_idx, right_idx) = section.core_indices();
-                let k_grid = section.shifted_strike_grid();
-                let raw_seg =
-                    k_grid.partition_point(|&x| x <= ks.val()) as isize - left_idx as isize;
-                let seg = raw_seg.clamp(0, (right_idx - left_idx + 1) as isize) as usize;
-                if let Some(piece) = &pieces[seg] {
-                    let undisc = piece.eval_undiscounted(ks, f_s, is_call);
-                    Ok(raw.annuity * undisc.max_val(T::zero()))
+                if let Some(undisc) = grid.price(ks, f_s, is_call) {
+                    Ok(raw.annuity * checked_value(undisc)?.max_val(T::zero()))
                 } else {
                     Ok(raw.annuity * raw.undiscounted_option_ad(strike, is_call)?)
                 }
@@ -2191,44 +780,27 @@ impl<T: Real> PreparedSmile<T> {
 
     /// Central finite-difference digital call price matching `SmileSection::digitalOptionPrice`.
     fn digital_call_ad(&self, strike: T, gap: f64) -> Result<T, MarkovFunctionalError> {
-        let is_normal = matches!(
-            self,
-            Self::Raw(RawSmileData {
-                source: MfSmileSource::Flat {
-                    model: OptionletModel::Normal,
-                    ..
-                } | MfSmileSource::Sabr { normal: true, .. },
-                ..
-            })
-        );
-        let g = gap.max(strike.val().abs() * 1e-10).max(1e-12);
-        let kl = if is_normal {
-            strike - 0.5 * g
-        } else {
-            let min_k = -self.shift_ad();
-            if (strike - 0.5 * g).val() < min_k.val() {
-                min_k
-            } else {
-                strike - 0.5 * g
-            }
-        };
-        let kr = kl + g;
-        let cl = self.option_price_ad(kl, true)?;
-        let cr = self.option_price_ad(kr, true)?;
-        Ok(((cl - cr) / g).max_val(T::zero()))
+        let raw = self.raw();
+        Ok(digital_spread(raw, strike, gap, raw.annuity, |k, call| {
+            self.option_price_ad(k, call)
+        })?
+        .max_val(T::zero()))
     }
 }
 
-fn to_primal_smile_source<T: Real>(src: &MfSmileSource<T>) -> MfSmileSource<f64> {
+fn map_smile_source<T: Real, U: Real>(
+    src: &MfSmileSource<T>,
+    convert: impl Fn(T) -> U,
+) -> MfSmileSource<U> {
     match src {
         MfSmileSource::Flat { model, volatility } => MfSmileSource::Flat {
             model: match model {
                 OptionletModel::Normal => OptionletModel::Normal,
-                OptionletModel::ShiftedLognormal { shift } => {
-                    OptionletModel::ShiftedLognormal { shift: shift.val() }
-                }
+                OptionletModel::ShiftedLognormal { shift } => OptionletModel::ShiftedLognormal {
+                    shift: convert(*shift),
+                },
             },
-            volatility: volatility.val(),
+            volatility: convert(*volatility),
         },
         MfSmileSource::Sabr {
             alpha,
@@ -2238,10 +810,10 @@ fn to_primal_smile_source<T: Real>(src: &MfSmileSource<T>) -> MfSmileSource<f64>
             shift,
             normal,
         } => MfSmileSource::Sabr {
-            alpha: alpha.val(),
+            alpha: convert(*alpha),
             beta: *beta,
-            nu: nu.val(),
-            rho: rho.val(),
+            nu: convert(*nu),
+            rho: convert(*rho),
             shift: *shift,
             normal: *normal,
         },
@@ -2257,6 +829,82 @@ fn to_primal_smile_source<T: Real>(src: &MfSmileSource<T>) -> MfSmileSource<f64>
     }
 }
 
+// Convert once per expiry. Brent trials are scalar. At the solved strike,
+// differentiate the same finite call spread, including its smile skew.
+struct DigitalInverter<'a, T: Real> {
+    smile: &'a PreparedSmile<T>,
+    primal: PreparedSmile<f64>,
+    strike_jet: PreparedSmile<Dual<1>>,
+    gap: f64,
+    accuracy: f64,
+}
+
+impl<'a, T: Real> DigitalInverter<'a, T> {
+    fn new(smile: &'a PreparedSmile<T>, settings: &MfModelSettings) -> Self {
+        Self {
+            smile,
+            primal: smile.map(Real::val),
+            strike_jet: smile.map(|x| Dual::from_value(x.val())),
+            gap: settings.digital_gap,
+            accuracy: settings.market_rate_accuracy,
+        }
+    }
+
+    fn rate(&self, target: T, guess: f64, lo: f64, hi: f64) -> Result<T, MarkovFunctionalError> {
+        let gap = self.gap;
+        let residual = |k| {
+            self.primal
+                .digital_call_ad(k, gap)
+                .map(|d| d - target.val())
+        };
+        let guess = guess.clamp(lo, hi);
+        let step = 0.01_f64.min(0.25 * (hi - lo));
+        let near_lo = (guess - step).max(lo);
+        let near_hi = (guess + step).min(hi);
+        let (a, b) = if residual(near_lo)? >= 0. && residual(near_hi)? <= 0. {
+            (near_lo, near_hi)
+        } else {
+            (lo, hi)
+        };
+        let solve = |tol| try_brent_solve(residual, a, b, tol, 200, MarkovFunctionalError::Math);
+        let mut root = solve(self.accuracy)?;
+        // A tight rate bracket can still sit on the flat side of a steep
+        // wing. Resolve the smaller probability tail before lifting the root.
+        let tail = target
+            .val()
+            .min(self.primal.raw().annuity - target.val())
+            .max(0.);
+        if residual(root)?.abs() > f64::EPSILON.sqrt() * tail {
+            root = solve(0.)?;
+        }
+        // A final Newton step can move the strike by a significant
+        // fraction of a narrow smile. Evaluate risk at the reported rate.
+        let digital = |k| self.strike_jet.digital_call_ad(Dual::variable(k, 0), gap);
+        let trial = digital(root)?;
+        let rate = root - (trial.val - target.val()) / trial.d[0];
+        if !(lo..=hi).contains(&rate) {
+            return Err(MarkovFunctionalError::InvalidSmile);
+        }
+        if T::derivative_order() == 0 {
+            return Ok(T::from_f64(rate));
+        }
+        let slope = if rate == root {
+            trial.d[0]
+        } else {
+            digital(rate)?.d[0]
+        };
+        try_ift_lift_1d_fallible(
+            rate,
+            slope,
+            |k| {
+                let r = self.smile.digital_call_ad(k, gap)? - target;
+                Ok(r - r.val())
+            },
+            |_| MarkovFunctionalError::InvalidSmile,
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CalibrationPointData<T: Real> {
     expiry: Date,
@@ -2266,6 +914,7 @@ struct CalibrationPointData<T: Real> {
     payment_times: Vec<f64>,
     year_fractions: Vec<f64>,
     atm: T,
+    market_zero_rate: T,
     annuity: T,
     smile: PreparedSmile<T>,
     min_rate_digital: T,
@@ -2349,7 +998,7 @@ pub struct DatedMarkovFunctional<T: Real = f64> {
     gh_weights: Vec<f64>,
     /// Normalized discrete numeraire rows `n(t_k, y_j) = N(t_k, y_j) * P(0, t_k) / P(0, T*)`.
     discrete_numeraire: Vec<Vec<T>>,
-    numeraire_splines: Vec<QlMonotonicCubicSpline<T>>,
+    numeraire_splines: Vec<GaussianSpline<T>>,
     calibration_points: Vec<CalibrationPointData<T>>,
     yts_adjustment_factors: Vec<T>,
     digitals_adjustment_factors: Vec<T>,
@@ -2550,7 +1199,14 @@ impl<T: Real> DatedMarkovFunctional<T> {
                     return Err(MarkovFunctionalError::Numerical);
                 }
                 let last_pay = *pay_dates.last().unwrap();
-                let atm = (disc.at(exp)? - disc.at(last_pay)?) / annuity;
+                let (atm, market_zero_rate) = calibration_rates(
+                    curve,
+                    exp_time,
+                    disc.at(exp)?,
+                    *pay_times.last().unwrap(),
+                    disc.at(last_pay)?,
+                    annuity,
+                )?;
                 let src = smile_lookup(exp, ten, atm)?;
                 let (smile, min_dig, max_dig) =
                     prepare_calibration_smile(exp_time, atm, annuity, src, &settings)?;
@@ -2562,6 +1218,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
                     payment_times: pay_times,
                     year_fractions: yfs,
                     atm,
+                    market_zero_rate,
                     annuity,
                     smile,
                     min_rate_digital: min_dig,
@@ -2695,11 +1352,19 @@ impl<T: Real> DatedMarkovFunctional<T> {
                 all_dates.push(end_date);
                 let exp_time = time_pos(origin, &model_clock, exp)?;
                 let pay_time = time_pos(origin, &model_clock, end_date)?;
-                let annuity = disc.at(end_date)? * yf;
+                let end_discount = disc.at(end_date)?;
+                let annuity = end_discount * yf;
                 if annuity.val() <= 0.0 || !annuity.all_lanes_finite() {
                     return Err(MarkovFunctionalError::Numerical);
                 }
-                let atm = (disc.at(exp)? - disc.at(end_date)?) / annuity;
+                let (atm, market_zero_rate) = calibration_rates(
+                    curve,
+                    exp_time,
+                    disc.at(exp)?,
+                    pay_time,
+                    end_discount,
+                    annuity,
+                )?;
                 let src = smile_lookup(exp, atm)?;
                 let (smile, min_dig, max_dig) =
                     prepare_calibration_smile(exp_time, atm, annuity, src, &settings)?;
@@ -2711,6 +1376,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
                     payment_times: vec![pay_time],
                     year_fractions: vec![yf],
                     atm,
+                    market_zero_rate,
                     annuity,
                     smile,
                     min_rate_digital: min_dig,
@@ -2800,6 +1466,9 @@ impl<T: Real> DatedMarkovFunctional<T> {
         let curve_log_df_spline =
             LinearCurveCache::from_curve(curve, &model_clock, all_dates, numeraire_time + 1.0)?;
 
+        if !MfStateProcess::<T>::valid_grid(settings.y_std_devs, settings.y_grid_points) {
+            return Err(MarkovFunctionalError::InvalidSettings);
+        }
         let y_grid =
             MfStateProcess::<T>::standard_y_grid(settings.y_std_devs, settings.y_grid_points);
         let gh_rule = probabilist_gauss_hermite(settings.gauss_hermite_points)?;
@@ -2809,7 +1478,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
         let n_rows = times.len();
         let n_y = y_grid.len();
         let ones = vec![T::one(); n_y];
-        let default_spline = QlMonotonicCubicSpline::new(&y_grid, &ones, settings.monotonic_spline);
+        let default_spline = GaussianSpline::new(&y_grid, &ones, settings.monotonic_spline);
         let discrete_numeraire = vec![ones; n_rows];
         let numeraire_splines = vec![default_spline; n_rows];
 
@@ -2849,6 +1518,10 @@ impl<T: Real> DatedMarkovFunctional<T> {
             )?;
             let mut out = self.clone();
             out.state_process = sp;
+            // A payment between expiries can interpolate from the row
+            // being rebuilt. Start there with the same unit spline as a fresh model.
+            out.numeraire_splines
+                .fill(self.numeraire_splines[0].clone());
             out.tabulate_numeraire()?;
             Ok(out)
         })
@@ -2860,21 +1533,6 @@ impl<T: Real> DatedMarkovFunctional<T> {
         let n_y = self.y_grid.len();
         let n_pts = self.calibration_points.len();
         let numeraire0 = *self.time_discounts.last().unwrap();
-
-        // Reset terminal row (t = T*) and t = 0 row to 1.0 (normalized numeraire).
-        self.discrete_numeraire[0] = vec![T::one(); n_y];
-        self.numeraire_splines[0] = QlMonotonicCubicSpline::new(
-            &self.y_grid,
-            &self.discrete_numeraire[0],
-            self.settings.monotonic_spline,
-        );
-        let last_row = self.times.len() - 1;
-        self.discrete_numeraire[last_row] = vec![T::one(); n_y];
-        self.numeraire_splines[last_row] = QlMonotonicCubicSpline::new(
-            &self.y_grid,
-            &self.discrete_numeraire[last_row],
-            self.settings.monotonic_spline,
-        );
 
         let mut yts_adj = vec![T::one(); n_pts];
         let mut dig_adj = vec![T::one(); n_pts];
@@ -2897,98 +1555,69 @@ impl<T: Real> DatedMarkovFunctional<T> {
                 }
             }
 
-            let annuity_spline = QlMonotonicCubicSpline::new(
+            let annuity_spline = GaussianSpline::new(
                 &self.y_grid,
                 &deflated_annuities,
                 self.settings.monotonic_spline,
             );
 
-            let mut digitals_corr = T::one();
-            let mut digital = T::zero();
-            let passes = if self.settings.adjust_digitals { 2 } else { 1 };
+            let cp = &self.calibration_points[pt_idx];
+            let inverse = DigitalInverter::new(&cp.smile, &self.settings);
+            let lo_bound_t = T::from_f64(self.settings.lower_rate_bound) - cp.smile.shift_ad();
+            let lo_bound = lo_bound_t.val();
+            let hi_bound = self.settings.upper_rate_bound;
+            if !lo_bound_t.all_lanes_finite() || lo_bound >= hi_bound {
+                return Err(MarkovFunctionalError::InvalidSettings);
+            }
+
+            // The adjustment only needs the total mass in the first pass.
+            let mut masses = Vec::with_capacity(n_y);
+            for j in (0..n_y).rev() {
+                let integral = checked_value(
+                    annuity_spline.interval_or_right_tail(j, self.settings.payoff_extrapolation),
+                )?;
+                let mass = if integral.val() < 0. {
+                    T::zero()
+                } else {
+                    integral * numeraire0
+                };
+                masses.push(mass);
+            }
+            if self.settings.adjust_digitals {
+                let total = checked_value(masses.iter().copied().fold(T::zero(), |x, y| x + y))?;
+                if total.val() > 0. {
+                    dig_adj[pt_idx] = checked_value(cp.annuity / total)?;
+                }
+            }
             let mut new_row = vec![T::one(); n_y];
-
-            for pass in 0..passes {
-                if pass == 1 && digital.val() > 0.0 {
-                    digitals_corr = self.calibration_points[pt_idx].annuity / digital;
-                    dig_adj[pt_idx] = digitals_corr;
-                }
-                digital = T::zero();
-                let mut prev_rate = T::from_f64(0.5 * self.settings.upper_rate_bound);
-
-                for j in (0..n_y).rev() {
-                    let mut seg_int = if j == n_y - 1 {
-                        match self.settings.payoff_extrapolation {
-                            MfPayoffExtrapolation::None => T::zero(),
-                            MfPayoffExtrapolation::Flat => {
-                                deflated_annuities[n_y - 1]
-                                    * normal_prob_interval(self.y_grid[n_y - 1], 100.0)
-                            }
-                            MfPayoffExtrapolation::Cubic => gaussian_shifted_cubic_integral(
-                                annuity_spline.c[n_y - 2],
-                                annuity_spline.b[n_y - 2],
-                                annuity_spline.a[n_y - 2],
-                                deflated_annuities[n_y - 2],
-                                self.y_grid[n_y - 2],
-                                self.y_grid[n_y - 1],
-                                100.0,
-                            ),
-                        }
+            let mut digital = T::zero();
+            let mut prev_rate = T::from_f64(0.5 * hi_bound);
+            for (j, mass) in (0..n_y).rev().zip(masses) {
+                digital = checked_value(digital + mass * dig_adj[pt_idx])?;
+                let rate = if digital.val() >= cp.min_rate_digital.val() {
+                    lo_bound_t
+                } else if digital.val() <= cp.max_rate_digital.val() {
+                    T::from_f64(hi_bound)
+                } else {
+                    let solved = inverse.rate(digital, prev_rate.val(), lo_bound, hi_bound)?;
+                    if j < n_y - 1 && solved.val() > prev_rate.val() {
+                        prev_rate
                     } else {
-                        gaussian_shifted_cubic_integral(
-                            annuity_spline.c[j],
-                            annuity_spline.b[j],
-                            annuity_spline.a[j],
-                            deflated_annuities[j],
-                            self.y_grid[j],
-                            self.y_grid[j],
-                            self.y_grid[j + 1],
-                        )
-                    };
-                    if seg_int.val() < 0.0 {
-                        seg_int = T::zero();
+                        solved
                     }
-                    digital += seg_int * numeraire0 * digitals_corr;
-
-                    let cp = &self.calibration_points[pt_idx];
-                    let shift_t = cp.smile.shift_ad();
-                    let lo_bound_t = T::from_f64(self.settings.lower_rate_bound) - shift_t;
-                    let lo_bound = lo_bound_t.val();
-                    let hi_bound = self.settings.upper_rate_bound;
-
-                    let (mut rate, check_monotone) = if digital.val() >= cp.min_rate_digital.val() {
-                        (lo_bound_t, false)
-                    } else if digital.val() <= cp.max_rate_digital.val() {
-                        (T::from_f64(hi_bound), false)
-                    } else {
-                        let solved = self.invert_market_digital(
-                            pt_idx,
-                            digital,
-                            prev_rate.val().clamp(lo_bound + 1e-6, hi_bound - 1e-6),
-                            lo_bound,
-                            hi_bound,
-                        )?;
-                        (solved, true)
-                    };
-
-                    if check_monotone && j < n_y - 1 && rate.val() > prev_rate.val() {
-                        rate = prev_rate;
-                    }
-                    prev_rate = rate;
-
-                    let denom = (rate * deflated_annuities[j] + deflated_final[j])
-                        .max_val(T::from_f64(1e-6));
-                    let num_raw = T::one() / denom;
-                    let val = num_raw * normalization;
-                    if !val.all_lanes_finite() || val.val() <= 0.0 {
-                        return Err(MarkovFunctionalError::Numerical);
-                    }
-                    new_row[j] = val;
+                };
+                prev_rate = rate;
+                let denom = checked_value(rate * deflated_annuities[j] + deflated_final[j])?
+                    .max_val(T::from_f64(1e-6));
+                let val = checked_value((T::one() / denom) * normalization)?;
+                if val.val() <= 0. {
+                    return Err(MarkovFunctionalError::Numerical);
                 }
+                new_row[j] = val;
             }
 
             self.discrete_numeraire[row_idx] = new_row;
-            self.numeraire_splines[row_idx] = QlMonotonicCubicSpline::new(
+            self.numeraire_splines[row_idx] = GaussianSpline::new(
                 &self.y_grid,
                 &self.discrete_numeraire[row_idx],
                 self.settings.monotonic_spline,
@@ -3003,7 +1632,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
                 for v in &mut self.discrete_numeraire[row_idx] {
                     *v *= factor;
                 }
-                self.numeraire_splines[row_idx] = QlMonotonicCubicSpline::new(
+                self.numeraire_splines[row_idx] = GaussianSpline::new(
                     &self.y_grid,
                     &self.discrete_numeraire[row_idx],
                     self.settings.monotonic_spline,
@@ -3015,71 +1644,6 @@ impl<T: Real> DatedMarkovFunctional<T> {
         self.yts_adjustment_factors = yts_adj;
         self.digitals_adjustment_factors = dig_adj;
         Ok(())
-    }
-
-    fn invert_market_digital(
-        &self,
-        pt_idx: usize,
-        target_digital: T,
-        guess: f64,
-        lo_bound: f64,
-        hi_bound: f64,
-    ) -> Result<T, MarkovFunctionalError> {
-        let cp = &self.calibration_points[pt_idx];
-        let gap = self.settings.digital_gap;
-        let target_val = target_digital.val();
-        let primal_smile = cp.smile.to_primal();
-        let f_scalar = |k: f64| -> f64 {
-            primal_smile
-                .digital_call_ad(k, gap)
-                .map(|v| v - target_val)
-                .unwrap_or(f64::NAN)
-        };
-
-        // Fast local bracket around `guess` first, falling back to full `[lo_bound, hi_bound]`.
-        let mut a = lo_bound;
-        let mut b = hi_bound;
-        let step = 0.01_f64.min(0.25 * (hi_bound - lo_bound));
-        let g_lo = (guess - step).max(lo_bound);
-        let g_hi = (guess + step).min(hi_bound);
-        let fg_lo = f_scalar(g_lo);
-        let fg_hi = f_scalar(g_hi);
-        if fg_lo.is_finite() && fg_hi.is_finite() && fg_lo >= 0.0 && fg_hi <= 0.0 {
-            a = g_lo;
-            b = g_hi;
-        }
-        let root = brent_solve(f_scalar, a, b, self.settings.market_rate_accuracy, 200)
-            .unwrap_or_else(|_| guess.clamp(lo_bound, hi_bound));
-
-        // Lift root to `T: Real` via 1D IFT when the digital call has non-zero density slope.
-        let h_fd = gap.max(1e-6);
-        let kl = (root - h_fd).max(lo_bound);
-        let kr = (root + h_fd).min(hi_bound);
-        if kr > kl {
-            let dl = cp.smile.digital_call_ad(T::from_f64(kl), gap)?;
-            let dr = cp.smile.digital_call_ad(T::from_f64(kr), gap)?;
-            let slope = (dr - dl) / (kr - kl);
-            if slope.val().abs() > 1e-12 && slope.all_lanes_finite() {
-                let d0 = cp.smile.digital_call_ad(T::from_f64(root), gap)?;
-                let curv = ((dr.val() - 2.0 * d0.val() + dl.val()) / (0.25 * (kr - kl).powi(2)))
-                    .clamp(-1e8, 1e8);
-                if let Ok(lifted) = try_ift_lift_1d(
-                    root,
-                    |k| {
-                        cp.smile
-                            .digital_call_ad(k, gap)
-                            .unwrap_or_else(|_| T::zero())
-                            - target_digital
-                    },
-                    slope,
-                    curv,
-                ) && lifted.all_lanes_finite()
-                {
-                    return Ok(lifted);
-                }
-            }
-        }
-        Ok(T::from_f64(root))
     }
 
     #[inline]
@@ -3340,7 +1904,6 @@ impl<T: Real> DatedMarkovFunctional<T> {
             let mut out = Vec::with_capacity(self.calibration_points.len());
             for (idx, cp) in self.calibration_points.iter().enumerate() {
                 let t_i = cp.expiry_time;
-                let mkt_zr = -self.time_discounts[idx + 1].ln() / t_i;
                 let zb_tiny = self.zerobond(1e-10, t_i, T::zero())?;
                 let mod_zr = -zb_tiny.ln() / t_i;
                 out.push(MfCalibrationSliceDiagnostics {
@@ -3349,7 +1912,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
                     is_caplet: cp.is_caplet,
                     atm_rate: cp.atm,
                     annuity: cp.annuity,
-                    market_zero_rate: mkt_zr,
+                    market_zero_rate: cp.market_zero_rate,
                     model_zero_rate: mod_zr,
                     yts_adjustment_factor: self.yts_adjustment_factors[idx],
                     digitals_adjustment_factor: self.digitals_adjustment_factors[idx],
@@ -3543,23 +2106,58 @@ impl<T: Real> DatedMarkovFunctional<T> {
             }
             let value_date = index.value_date(fixing_date)?;
             let end_date = index.maturity_date(value_date)?;
-            let dcf = index
-                .day_counter()
-                .year_fraction(value_date, end_date, None, None);
-            if !dcf.is_finite() || dcf <= 0.0 {
-                return Err(MarkovFunctionalError::InvalidInstrument);
-            }
-            let zb_val = self.zerobond_at_dates(
-                market.forward,
-                market.curve_clock,
-                obs_date,
-                value_date,
-                y,
-            )?;
-            let zb_end =
-                self.zerobond_at_dates(market.forward, market.curve_clock, obs_date, end_date, y)?;
-            checked_value((zb_val / zb_end - T::one()) / dcf)
+            self.projected_ibor_rate(index, market, value_date, end_date, obs_date, y)
         })
+    }
+
+    fn projected_ibor_rate<F: YieldTermStructure<T> + ?Sized>(
+        &self,
+        index: &RateIndex,
+        market: &IndexMarket<'_, F>,
+        start: Date,
+        end: Date,
+        obs: Date,
+        y: T,
+    ) -> Result<T, MarkovFunctionalError> {
+        let dcf = index.day_counter().year_fraction(start, end, None, None);
+        if !dcf.is_finite() || dcf <= 0. {
+            return Err(MarkovFunctionalError::InvalidInstrument);
+        }
+        let growth = if obs == self.reference_date {
+            ql_curves::forecast_log_growth(start, end, market.forward, market.curve_clock)?.exp_m1()
+        } else {
+            let p = self.zerobond_at_dates(market.forward, market.curve_clock, obs, start, y)?;
+            let q = self.zerobond_at_dates(market.forward, market.curve_clock, obs, end, y)?;
+            (p - q) / q
+        };
+        checked_value(growth / dcf)
+    }
+
+    // A published fixing is an index print. A projection uses the resolved
+    // coupon deposit, which may be shorter than the full index tenor.
+    fn coupon_rate<F: YieldTermStructure<T> + ?Sized>(
+        &self,
+        c: &ql_instruments::IborCoupon,
+        market: &IndexMarket<'_, F>,
+        obs: Date,
+        y: T,
+    ) -> Result<T, MarkovFunctionalError> {
+        if let Some(hist) = c.index().historical_fixing(
+            c.fixing_date(),
+            market.as_of,
+            market.policy,
+            market.history,
+        )? {
+            return Ok(T::from_f64(hist));
+        }
+        self.projected_ibor_rate(
+            c.index(),
+            market,
+            c.fixing_value_date(),
+            c.fixing_end_date(),
+            obs,
+            y,
+        )
     }
 
     /// Conditional compounded overnight coupon rate at `obs_date` and standardized state `y`.
@@ -3571,48 +2169,49 @@ impl<T: Real> DatedMarkovFunctional<T> {
         y: T,
     ) -> Result<T, MarkovFunctionalError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            let resets = coupon.resets();
-            let Some(first) = resets.first() else {
-                return Err(MarkovFunctionalError::InvalidInstrument);
-            };
-            let last = resets.last().unwrap();
-            // At the market date the coupon resolves published fixings and applies
-            // the contractual observation, lookback and lockout conventions.
-            if (obs_date == self.reference_date && obs_date == market.as_of)
-                || last.observation.fixing_date < market.as_of
-            {
-                let plain = coupon.value(market, 1.0, T::one(), T::zero())?;
-                return Ok(plain.effective_index_rate);
+            self.time_from_reference(obs_date)?;
+            if obs_date == self.reference_date {
+                return Ok(coupon.value(market, 1., T::one(), T::zero())?.rate);
             }
-            let shift = coupon.convention().observation_shift
-                && coupon.convention().lookback_days.unwrap_or(0) > 0;
-            let rate_start = if shift {
-                first.observation.value_date
-            } else {
-                first.interest_start
-            };
-            let rate_end = if shift {
-                last.observation.maturity_date
-            } else {
-                last.interest_end
-            };
-            let tau = coupon
-                .index()
-                .day_counter()
-                .year_fraction(rate_start, rate_end, None, None);
-            if !tau.is_finite() || tau <= 0.0 {
-                return Err(MarkovFunctionalError::InvalidInstrument);
-            }
-            let disc =
-                CashflowDiscount::new(market.forward, market.curve_clock, self.reference_date)?;
-            let comp = if rate_start < obs_date {
-                disc.at(rate_start)? / disc.at(obs_date)?
-            } else {
-                self.zerobond_at_dates(market.forward, market.curve_clock, obs_date, rate_start, y)?
-            };
-            let zb_end =
-                self.zerobond_at_dates(market.forward, market.curve_clock, obs_date, rate_end, y)?;
-            Ok((comp / zb_end - T::one()) / tau)
+            let mut last = None;
+            let plan = coupon.prepare_projection(
+                market,
+                |start, end| -> Result<T, MarkovFunctionalError> {
+                    let mut growth = if start < obs_date {
+                        ql_curves::forecast_log_growth(
+                            start,
+                            end.min(obs_date),
+                            market.forward,
+                            market.curve_clock,
+                        )?
+                    } else {
+                        T::zero()
+                    };
+                    if end > obs_date {
+                        let bond = |d| {
+                            self.zerobond_at_dates(
+                                market.forward,
+                                market.curve_clock,
+                                obs_date,
+                                d,
+                                y,
+                            )
+                        };
+                        let p = if start <= obs_date {
+                            T::one()
+                        } else if let Some((_, p)) = last.filter(|(date, _)| *date == start) {
+                            p
+                        } else {
+                            bond(start)?
+                        };
+                        let q = bond(end)?;
+                        last = Some((end, q));
+                        growth += ql_math::scaled_math::log_ratio(p, q);
+                    }
+                    Ok(growth)
+                },
+            )?;
+            Ok(plan.value(1., T::one(), T::zero(), |growth| growth)?.rate)
         })
     }
 
@@ -3665,39 +2264,24 @@ impl<T: Real> DatedMarkovFunctional<T> {
             }
             let mut float_leg = T::zero();
             for c in swap.floating_leg() {
-                let s = c.fixing_value_date();
-                let e = c.fixing_end_date();
-                let pay = c.payment_date();
-                let zb_s = self.zerobond_at_dates(
-                    swap_market.ibor.forward,
-                    swap_market.ibor.curve_clock,
+                let rate = self.projected_ibor_rate(
+                    c.index(),
+                    &swap_market.ibor,
+                    c.fixing_value_date(),
+                    c.fixing_end_date(),
                     obs_date,
-                    s,
                     y,
                 )?;
-                let zb_e = self.zerobond_at_dates(
-                    swap_market.ibor.forward,
-                    swap_market.ibor.curve_clock,
-                    obs_date,
-                    e,
-                    y,
-                )?;
-                let zb_p = self.zerobond_at_dates(
+                let zb = self.zerobond_at_dates(
                     swap_market.discount,
                     swap_market.discount_clock,
                     obs_date,
-                    pay,
+                    c.payment_date(),
                     y,
                 )?;
-                let tau_idx = c.index().day_counter().year_fraction(s, e, None, None);
-                let scale = if (c.accrual_fraction() - tau_idx).abs() <= 1e-15 {
-                    1.0
-                } else {
-                    c.accrual_fraction() / tau_idx
-                };
-                float_leg += (zb_s / zb_e - T::one()) * zb_p * scale;
+                float_leg += rate * c.accrual_fraction() * zb;
             }
-            Ok(float_leg / annuity)
+            checked_value(float_leg / annuity)
         })
     }
 
@@ -3737,7 +2321,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
         std_devs: f64,
     ) -> Result<T, MarkovFunctionalError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            if integration_points < 2 || !std_devs.is_finite() || std_devs <= 0.0 {
+            if !MfStateProcess::<T>::valid_grid(std_devs, integration_points) {
                 return Err(MarkovFunctionalError::InvalidSettings);
             }
             validate_strike(strike)?;
@@ -3780,7 +2364,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
                     intrinsic(fwd_df, strike, sign)? * zb_val / num,
                 )?);
             }
-            let spline = QlMonotonicCubicSpline::new(z_ref, &p, self.settings.monotonic_spline);
+            let spline = GaussianSpline::new(z_ref, &p, self.settings.monotonic_spline);
             // Bond prices decrease with state `y`: calls are ITM on the left wing (`Some(false)`)
             // and puts are ITM on the right wing (`Some(true)`).
             let integral =
@@ -3847,8 +2431,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
                 let payoff = ann * intrinsic(atm, strike, sign)?;
                 p.push(checked_value(payoff / self.numeraire(t_exp, yi))?);
             }
-            let spline =
-                QlMonotonicCubicSpline::new(&self.y_grid, &p, self.settings.monotonic_spline);
+            let spline = GaussianSpline::new(&self.y_grid, &p, self.settings.monotonic_spline);
             let integral =
                 spline.integrate_gaussian(self.settings.payoff_extrapolation, Some(is_payer));
             checked_value(integral * self.numeraire(0.0, T::zero()))
@@ -3905,8 +2488,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
                 let payoff = ann * intrinsic(fwd, strike, sign)?;
                 p.push(checked_value(payoff / self.numeraire(t_exp, yi))?);
             }
-            let spline =
-                QlMonotonicCubicSpline::new(&self.y_grid, &p, self.settings.monotonic_spline);
+            let spline = GaussianSpline::new(&self.y_grid, &p, self.settings.monotonic_spline);
             let integral =
                 spline.integrate_gaussian(self.settings.payoff_extrapolation, Some(is_cap));
             checked_value(integral * self.numeraire(0.0, T::zero()))
@@ -3986,7 +2568,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
         integration_points: usize,
         std_devs: f64,
     ) -> Result<T, MarkovFunctionalError> {
-        if integration_points < 2 || !std_devs.is_finite() || std_devs <= 0.0 {
+        if !MfStateProcess::<T>::valid_grid(std_devs, integration_points) {
             return Err(MarkovFunctionalError::InvalidSettings);
         }
         if !fixed_rate.all_lanes_finite() || !spread.all_lanes_finite() {
@@ -4020,7 +2602,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
         let active_float: Vec<_> = swap
             .floating_leg()
             .iter()
-            .filter(|c| c.accrual_start() >= exercise && c.payment_date() > exercise)
+            .filter(|c| acquired_coupon(c, exercise))
             .collect();
         if active_float.is_empty() {
             return Err(MarkovFunctionalError::InvalidInstrument);
@@ -4060,8 +2642,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
             }
             let mut float_leg = T::zero();
             for c in &active_float {
-                let fwd =
-                    self.ibor_forward_rate(c.index(), market, c.fixing_date(), exercise, yi)?;
+                let fwd = self.coupon_rate(c, market, exercise, yi)?;
                 let zb = self.zerobond_at_dates(
                     discount,
                     discount_clock,
@@ -4106,7 +2687,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
             p.push(checked_value(payoff / num)?);
         }
 
-        let spline = QlMonotonicCubicSpline::new(z_ref, &p, self.settings.monotonic_spline);
+        let spline = GaussianSpline::new(z_ref, &p, self.settings.monotonic_spline);
         let integral =
             spline.integrate_gaussian(self.settings.payoff_extrapolation, Some(is_payer));
         let num0 =
@@ -4129,7 +2710,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
         std_devs: f64,
     ) -> Result<T, MarkovFunctionalError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            if integration_points < 2 || !std_devs.is_finite() || std_devs <= 0.0 {
+            if !MfStateProcess::<T>::valid_grid(std_devs, integration_points) {
                 return Err(MarkovFunctionalError::InvalidSettings);
             }
             let swap = swaption.underlying_swap();
@@ -4165,9 +2746,8 @@ impl<T: Real> DatedMarkovFunctional<T> {
                 let count = if is_origin { 1 } else { n_z };
                 let mut npv_curr = vec![T::zero(); n_z];
 
-                let prev_spline = next_time.map(|_| {
-                    QlMonotonicCubicSpline::new(&z, &npv_next, self.settings.monotonic_spline)
-                });
+                let prev_spline = next_time
+                    .map(|_| GaussianSpline::new(&z, &npv_next, self.settings.monotonic_spline));
 
                 for k in 0..count {
                     let zk = if is_origin {
@@ -4181,11 +2761,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
                             self.state_process
                                 .y_grid(std_devs, integration_points, t1, t0, zk);
                         let p_vals: Vec<T> = yg.into_iter().map(|y_i| sp0.eval(y_i)).collect();
-                        let sp1 = QlMonotonicCubicSpline::new(
-                            &z,
-                            &p_vals,
-                            self.settings.monotonic_spline,
-                        );
+                        let sp1 = GaussianSpline::new(&z, &p_vals, self.settings.monotonic_spline);
                         cont = sp1
                             .integrate_gaussian(self.settings.payoff_extrapolation, Some(is_payer));
                     }
@@ -4193,14 +2769,14 @@ impl<T: Real> DatedMarkovFunctional<T> {
                     if !is_origin {
                         let mut float_npv = T::zero();
                         for c in swap.floating_leg() {
-                            if c.accrual_start() >= eff_date && c.payment_date() > eff_date {
-                                let fwd = self.ibor_forward_rate(
-                                    c.index(),
-                                    market,
-                                    c.fixing_date(),
-                                    obs_date,
-                                    zk,
-                                )?;
+                            if acquired_coupon(c, eff_date) {
+                                let fwd = if gearing.val() != 0.
+                                    || gearing.has_nonzero_derivative_lanes()
+                                {
+                                    self.coupon_rate(c, market, obs_date, zk)?
+                                } else {
+                                    T::zero()
+                                };
                                 let zb = self.zerobond_at_dates(
                                     discount,
                                     discount_clock,
@@ -4259,7 +2835,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
         std_devs: f64,
     ) -> Result<T, MarkovFunctionalError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            if integration_points < 2 || !std_devs.is_finite() || std_devs <= 0.0 {
+            if !MfStateProcess::<T>::valid_grid(std_devs, integration_points) {
                 return Err(MarkovFunctionalError::InvalidSettings);
             }
             validate_strike(strike)?;
@@ -4303,7 +2879,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
                 let payoff = intrinsic(fwd, strike, omega)? * dcf * df_d;
                 p.push(checked_value(payoff / num)?);
             }
-            let spline = QlMonotonicCubicSpline::new(&z, &p, self.settings.monotonic_spline);
+            let spline = GaussianSpline::new(&z, &p, self.settings.monotonic_spline);
             let integral =
                 spline.integrate_gaussian(self.settings.payoff_extrapolation, Some(is_cap));
             let num0 =
@@ -4336,6 +2912,9 @@ impl DatedMarkovFunctional<f64> {
         max_iterations: usize,
         tolerance: f64,
     ) -> Result<DatedMarkovFunctionalCalibrationResult, MarkovFunctionalError> {
+        if !tolerance.is_finite() || tolerance < 0. {
+            return Err(MarkovFunctionalError::InvalidSettings);
+        }
         if basket.is_empty() {
             return Err(MarkovFunctionalError::InvalidInstrument);
         }
@@ -4351,14 +2930,20 @@ impl DatedMarkovFunctional<f64> {
         }
 
         // Precompute market target prices and resolved strikes for each basket instrument.
-        struct TargetItem {
+        struct TargetItem<'a> {
             expiry: Date,
             market_price: f64,
-            kind: TargetKind,
+            kind: TargetKind<'a>,
         }
-        enum TargetKind {
-            Swaption { swap: DatedIborSwap, strike: f64 },
-            Caplet { index: RateIndex, strike: f64 },
+        enum TargetKind<'a> {
+            Swaption {
+                swap: &'a DatedIborSwap,
+                strike: f64,
+            },
+            Caplet {
+                index: &'a RateIndex,
+                strike: f64,
+            },
         }
 
         let disc = CashflowDiscount::new(discount, discount_clock, self.reference_date)?;
@@ -4394,15 +2979,19 @@ impl DatedMarkovFunctional<f64> {
                         return Err(MarkovFunctionalError::InvalidInstrument);
                     }
                     let is_payer = swap.side() == SwapType::Payer;
-                    let mkt_pv = quote_model.unit_price(fwd, k, t_q, *volatility, is_payer)?
-                        * val.fixed_annuity;
+                    let mkt_pv = crate::dated_swaption::swaption_premium(
+                        *quote_model,
+                        fwd,
+                        k,
+                        t_q,
+                        *volatility,
+                        is_payer,
+                        val.fixed_annuity,
+                    )?;
                     targets.push(TargetItem {
                         expiry: *expiry,
                         market_price: mkt_pv,
-                        kind: TargetKind::Swaption {
-                            swap: swap.clone(),
-                            strike: k,
-                        },
+                        kind: TargetKind::Swaption { swap, strike: k },
                     });
                 }
                 MfCalibrationInstrument::Caplet {
@@ -4434,20 +3023,31 @@ impl DatedMarkovFunctional<f64> {
                     targets.push(TargetItem {
                         expiry: *fixing_date,
                         market_price: mkt_pv,
-                        kind: TargetKind::Caplet {
-                            index: index.clone(),
-                            strike: k,
-                        },
+                        kind: TargetKind::Caplet { index, strike: k },
                     });
                 }
             }
         }
 
+        // A common cash scale preserves the absolute-price objective
+        // while keeping the normal equations independent of currency units.
+        let cash_scale = targets
+            .iter()
+            .map(|t| match t.kind {
+                TargetKind::Swaption { swap, .. } => swap.notional(),
+                TargetKind::Caplet { .. } => 1.,
+            })
+            .fold(0., f64::max);
+
         let eval_residuals = |vols: &[f64]| -> Result<
             (DatedMarkovFunctional<f64>, DVector<f64>),
             MarkovFunctionalError,
         > {
-            let m = self.with_volatilities(vols.to_vec())?;
+            let m = if vols == self.volatilities() {
+                self.clone()
+            } else {
+                self.with_volatilities(vols.to_vec())?
+            };
             let mut res = DVector::zeros(targets.len());
             for (i, t) in targets.iter().enumerate() {
                 let mod_pv = match &t.kind {
@@ -4475,15 +3075,24 @@ impl DatedMarkovFunctional<f64> {
                         std_devs,
                     )?,
                 };
-                res[i] = mod_pv - t.market_price;
+                res[i] = checked_value((mod_pv - t.market_price) / cash_scale)?;
             }
             Ok((m, res))
         };
 
         // Optimize in log-volatility space u_p = ln(sigma_{free[p]}) so sigma > 0 strictly.
         let mut current_vols = self.volatilities().to_vec();
+        // A common volatility scale cancels from standardized transitions.
+        // Seed zero free parameters in the units of the supplied curve.
+        let seed = current_vols
+            .iter()
+            .copied()
+            .find(|&v| v > 0.)
+            .unwrap_or(1e-4);
         for &idx in &free_indices {
-            current_vols[idx] = current_vols[idx].max(1e-4);
+            if current_vols[idx] == 0. {
+                current_vols[idx] = seed;
+            }
         }
         let (mut current_model, mut current_res) = eval_residuals(&current_vols)?;
         let mut current_cost = 0.5 * current_res.dot(&current_res);
@@ -4492,17 +3101,17 @@ impl DatedMarkovFunctional<f64> {
         let n_obs = targets.len();
         let mut iters = 0;
 
-        for iter in 0..max_iterations.max(1) {
+        'fit: for iter in 0..max_iterations.max(1) {
             iters = iter + 1;
             let rmse = (2.0 * current_cost / n_obs as f64).sqrt();
-            if rmse <= tolerance {
+            if rmse <= tolerance / cash_scale {
                 break;
             }
             let mut jac = DMatrix::zeros(n_obs, n_free);
             let eps = 1e-4;
             for (col, &p_idx) in free_indices.iter().enumerate() {
                 let mut bumped = current_vols.clone();
-                let step = (current_vols[p_idx] * eps).max(1e-6);
+                let step = (current_vols[p_idx] * eps).max(f64::from_bits(1));
                 bumped[p_idx] += step;
                 let (_, res_p) = eval_residuals(&bumped)?;
                 // Chain rule wrt u = ln(sigma): d r / d u = sigma * (d r / d sigma)
@@ -4529,27 +3138,22 @@ impl DatedMarkovFunctional<f64> {
                     continue;
                 };
                 if delta_u.norm() <= 1e-10 {
-                    accepted = true;
-                    break;
+                    break 'fit;
                 }
                 let mut cand_vols = current_vols.clone();
                 for (col, &p_idx) in free_indices.iter().enumerate() {
                     let du = delta_u[col].clamp(-1.5, 1.5);
-                    cand_vols[p_idx] = (cand_vols[p_idx] * du.exp()).clamp(1e-5, 100.0);
+                    cand_vols[p_idx] *= du.exp();
                 }
                 if let Ok((cand_model, cand_res)) = eval_residuals(&cand_vols) {
                     let cand_cost = 0.5 * cand_res.dot(&cand_res);
                     if cand_cost < current_cost {
-                        let rel_impr = (current_cost - cand_cost) / current_cost.max(1e-20);
                         current_vols = cand_vols;
                         current_model = cand_model;
                         current_res = cand_res;
                         current_cost = cand_cost;
                         lambda = (lambda * 0.3).max(1e-9);
                         accepted = true;
-                        if rel_impr < 1e-10 {
-                            break;
-                        }
                         break;
                     }
                 }
@@ -4565,15 +3169,16 @@ impl DatedMarkovFunctional<f64> {
 
         let mut rows = Vec::with_capacity(n_obs);
         for (i, t) in targets.iter().enumerate() {
-            let mod_pv = t.market_price + current_res[i];
+            let residual = checked_value(current_res[i] * cash_scale)?;
+            let mod_pv = checked_value(t.market_price + residual)?;
             rows.push(MfCalibrationRow {
                 expiry: t.expiry,
                 market_value: t.market_price,
                 model_value: mod_pv,
-                residual: current_res[i],
+                residual,
             });
         }
-        let rmse = (2.0 * current_cost / n_obs as f64).sqrt();
+        let rmse = checked_value((2.0 * current_cost / n_obs as f64).sqrt() * cash_scale)?;
         Ok(DatedMarkovFunctionalCalibrationResult {
             calibrated_volatilities: current_vols,
             model: current_model,
@@ -4724,6 +3329,28 @@ fn make_caplet_schedule_point(
     Ok((end_date, yf))
 }
 
+// The same floating leg D(expiry) - D(last) underlies both par rates.
+// Close discount factors can round together even with nonzero curve carry.
+fn calibration_rates<T: Real>(
+    curve: &(impl YieldTermStructure<T> + ?Sized),
+    expiry: f64,
+    d0: T,
+    last: f64,
+    d1: T,
+    annuity: T,
+) -> Result<(T, T), MarkovFunctionalError> {
+    if last <= expiry {
+        return Err(MarkovFunctionalError::InvalidClock);
+    }
+    let atm = if (d0.val() - d1.val()).abs() <= f64::EPSILON.sqrt() * d1.val() {
+        ql_curves::discount_growth(curve, expiry, d0, last, d1) * (d1 / annuity)
+    } else {
+        (d0 - d1) / annuity
+    };
+    let zero = ql_curves::log_discount_ratio(curve, 0., T::one(), expiry, d0) / expiry;
+    Ok((checked_value(atm)?, checked_value(zero)?))
+}
+
 fn prepare_calibration_smile<T: Real>(
     expiry_time: f64,
     atm: T,
@@ -4751,26 +3378,9 @@ fn prepare_calibration_smile<T: Real>(
                 // Normal smiles have unrestricted domain (-inf, +inf) and do not use shifted-Black Kahale
                 PreparedSmile::Raw(raw)
             } else {
-                let adapter = Arc::new(RawSmileSliceAdapter {
-                    forward: atm.val(),
-                    expiry: expiry_time,
-                    shift,
-                    source: to_primal_smile_source(&raw.source),
-                });
-                let cfg = KahaleSmileConfig {
-                    interpolate_interior: *interpolate_interior,
-                    exponential_right_wing: *exponential_extrapolation,
-                    delete_arbitrage_points: *delete_arbitrage_points,
-                    shift,
-                    discount: 1.0,
-                    gap: settings.digital_gap,
-                    forced_left_index: None,
-                    forced_right_index: None,
-                };
                 let grid_opt =
                     (!moneyness_checkpoints.is_empty()).then_some(moneyness_checkpoints.as_slice());
-                let kahale = KahaleSmileSection::from_source(adapter, grid_opt, cfg)?;
-                let pieces = build_kahale_pieces_ad(
+                let grid = build_kahale_pieces_ad(
                     &raw,
                     grid_opt,
                     *interpolate_interior,
@@ -4778,11 +3388,7 @@ fn prepare_calibration_smile<T: Real>(
                     *delete_arbitrage_points,
                     settings.digital_gap,
                 )?;
-                PreparedSmile::Kahale {
-                    raw,
-                    section: kahale,
-                    pieces,
-                }
+                PreparedSmile::Kahale { raw, grid }
             }
         }
     };

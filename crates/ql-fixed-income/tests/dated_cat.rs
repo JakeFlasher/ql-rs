@@ -589,3 +589,313 @@ fn amortizing_principal_at_risk_is_not_terminal_face_or_eventual_gross_loss() {
     assert!(v.payments.is_empty());
     near(v.loss.eventual_loss_fraction, 1., 1e-12);
 }
+
+#[test]
+fn aggregate_loss_compares_in_cash_units_and_preserves_surviving_face() {
+    let calc = |rule, events, n| {
+        let cat = fixed(0., CatCouponVesting::AtPayment, rule, None);
+        cat.value(
+            &book(0, vec![], vec![path(1., events); n]),
+            SwapValuationDates::at(d(0)),
+            CatEntitlement::Buyer,
+            &FlatForwardCurve::new(d(0), 0.),
+            &dc(),
+            None,
+        )
+        .unwrap()
+    };
+    let losses = vec![ev(1, 1, 1e16), ev(2, 2, 1.), ev(3, 3, 1.)];
+    let digital = calc(
+        CatLossRule::AggregateDigital {
+            threshold: 1e16 + 2.,
+        },
+        losses,
+        9,
+    );
+    assert_eq!(digital.principal_pv, 0.);
+    assert_eq!(digital.loss.loss_probability, 1.);
+    assert_eq!(digital.loss.exhaustion_probability, 1.);
+    let short = calc(
+        CatLossRule::AggregateDigital {
+            threshold: 1e16 + 2.,
+        },
+        vec![ev(1, 1, 1e16), ev(2, 2, 1.5)],
+        1,
+    );
+    assert_eq!(short.principal_pv, 1e6);
+    let k = 100.0_f64.next_down();
+    for rule in [
+        CatLossRule::AggregateLayer {
+            attachment: 0.,
+            exhaustion: 100.,
+        },
+        CatLossRule::OccurrenceLayer {
+            attachment: 0.,
+            exhaustion: 100.,
+        },
+    ] {
+        let p = calc(rule, vec![ev(1, 1, k)], 1);
+        near(p.principal_pv, 1e6 * ((100. - k) / 100.), 1e-24);
+        assert_eq!(p.loss.exhaustion_probability, 0.);
+    }
+    assert_eq!(calc(agg(), vec![], 10_000).principal_pv, 1e6);
+}
+
+#[test]
+fn nested_par_coupon_equals_continuous_carry_without_losses() {
+    use ql_ad::{Dual2, Jet1};
+    let coupon = DatedFixedCoupon {
+        accrual_start: d(0),
+        accrual_end: d(365),
+        payment_date: d(365),
+        ex_coupon_date: None,
+        reference_start: d(0),
+        reference_end: d(365),
+        notional: 1e6,
+        rate: InterestRate::try_new(0., dc(), Compounding::Continuous).unwrap(),
+    };
+    let underlying = DatedFixedBond::try_new(d(0), vec![coupon], principal()).unwrap();
+    let bond = DatedCatBond::from_fixed(&underlying, cover(digital()), CatCouponVesting::AtPayment)
+        .unwrap();
+    let y = Jet1::<Dual2<1>>::variable(Dual2::variable(0.06, 0));
+    let quote = solve_dated_cat_fair_spread(
+        &bond,
+        &book(0, vec![], vec![path(1., vec![])]),
+        SwapValuationDates::at(d(0)),
+        CatEntitlement::Buyer,
+        &FlatForwardCurve::new(d(0), y),
+        &dc(),
+        None,
+    )
+    .unwrap();
+    near(quote.val(), y.val(), 1e-14);
+    near(quote.dv.val, 1., 1e-13);
+    near(quote.dv.d1[0], 0., 1e-13);
+    near(quote.dv.d2[0][0], 0., 1e-12);
+}
+
+#[test]
+fn par_spread_uses_coupon_annuity_and_preserves_signed_flat_carry() {
+    use ql_ad::Dual2;
+    let b = book(0, vec![], vec![path(1., vec![])]);
+    for comp in [
+        Compounding::Simple,
+        Compounding::Continuous,
+        Compounding::Compounded(ql_time::Frequency::Annual),
+    ] {
+        for (face, r) in [(1e30, 0.), (1., 1e-20), (1., -1e-20), (1., -0.01)] {
+            let c = DatedFixedCoupon {
+                accrual_start: d(0),
+                accrual_end: d(365),
+                payment_date: d(365),
+                ex_coupon_date: None,
+                reference_start: d(0),
+                reference_end: d(365),
+                notional: 1.,
+                rate: InterestRate::try_new(0., dc(), comp).unwrap(),
+            };
+            let bond = DatedFixedBond::try_new(
+                d(0),
+                vec![c],
+                vec![DatedPrincipal {
+                    payment_date: d(365),
+                    face_repaid: face,
+                    amount: face,
+                }],
+            )
+            .unwrap();
+            let cat =
+                DatedCatBond::from_fixed(&bond, cover(digital()), CatCouponVesting::AtPayment)
+                    .unwrap();
+            let curve = FlatForwardCurve::new(d(0), Dual2::<1>::variable(r, 0));
+            let out = solve_dated_cat_fair_spread(
+                &cat,
+                &b,
+                SwapValuationDates::at(d(0)),
+                CatEntitlement::Buyer,
+                &curve,
+                &dc(),
+                None,
+            )
+            .unwrap();
+            let periodic = comp != Compounding::Continuous;
+            let expected = if periodic { r.exp_m1() } else { r };
+            near(out.val, expected, expected.abs() * 1e-12);
+            near(out.d1[0] / face, if periodic { r.exp() } else { 1. }, 1e-12);
+            near(
+                out.d2[0][0] / face,
+                if periodic { r.exp() } else { 1. - face },
+                1e-12 * face,
+            );
+        }
+    }
+}
+
+#[test]
+fn par_spread_retains_offsetting_redemptions_small_losses_and_trial_rollback() {
+    let contract = |face: f64, amounts: &[f64]| {
+        let c = DatedFixedCoupon {
+            accrual_start: d(0),
+            accrual_end: d(365),
+            reference_start: d(0),
+            reference_end: d(365),
+            payment_date: d(365),
+            ex_coupon_date: None,
+            notional: face,
+            rate: InterestRate::try_new(0., dc(), Compounding::Simple).unwrap(),
+        };
+        let principal = amounts
+            .iter()
+            .map(|&amount| DatedPrincipal {
+                payment_date: d(365),
+                face_repaid: face,
+                amount,
+            })
+            .collect();
+        let fixed = DatedFixedBond::try_new(d(0), vec![c], principal).unwrap();
+        DatedCatBond::from_fixed(
+            &fixed,
+            cover(CatLossRule::AggregateLayer {
+                attachment: 0.,
+                exhaustion: 1.,
+            }),
+            CatCouponVesting::AtPayment,
+        )
+        .unwrap()
+    };
+    let dates = SwapValuationDates::at(d(0));
+    let solve = |bond: &DatedCatBond, loss: f64| {
+        let paths = book(0, vec![], vec![path(1., vec![ev(1, 1, loss)])]);
+        solve_dated_cat_fair_spread(
+            bond,
+            &paths,
+            dates,
+            CatEntitlement::Buyer,
+            &FlatForwardCurve::new(d(0), 0.),
+            &dc(),
+            None,
+        )
+        .unwrap()
+    };
+    for face in [1e-200_f64, 1., 1e200] {
+        let lower = face.next_down();
+        let b = contract(face, &[0., lower, 2. * face]);
+        let expected = (face - lower) / face;
+        near(solve(&b, 0.), expected, expected * 1e-14);
+        near(solve(&contract(face, &[face]), 1e-20), 1e-20, 1e-34);
+    }
+    let b = contract(1., &[1.]);
+    let paths = book(0, vec![], vec![path(1., vec![ev(1, 1, 1.)])]);
+    let _guard = ql_ad::TapeScope::guard();
+    let rate = ql_ad::TapeScope::with_active(|t| t.input(0.03));
+    let base = ql_ad::TapeScope::with_active(|t| t.len());
+    assert!(
+        solve_dated_cat_fair_spread(
+            &b,
+            &paths,
+            dates,
+            CatEntitlement::Buyer,
+            &FlatForwardCurve::new(d(0), rate),
+            &dc(),
+            None
+        )
+        .is_err()
+    );
+    assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), base);
+}
+
+#[test]
+fn aggregate_boundary_is_independent_of_same_day_loss_order() {
+    // All four inputs are exact binary fractions summing to 1−2⁻¹⁶⁰.
+    let amounts = [
+        0.5_f64,
+        0.5_f64.next_down(),
+        2_f64.powi(-107).next_down(),
+        2_f64.powi(-54).next_down(),
+    ];
+    for order in [[0, 1, 2, 3], [0, 1, 3, 2], [2, 3, 1, 0]] {
+        let events = order.into_iter().map(|i| ev(1, 1, amounts[i])).collect();
+        let b = book(0, vec![], vec![path(1., events)]);
+        for (rule, expected) in [
+            (CatLossRule::AggregateDigital { threshold: 1. }, 1.),
+            (
+                CatLossRule::AggregateLayer {
+                    attachment: 0.,
+                    exhaustion: 1.,
+                },
+                2_f64.powi(-160),
+            ),
+            (
+                CatLossRule::OccurrenceLayer {
+                    attachment: 0.,
+                    exhaustion: 1.,
+                },
+                2_f64.powi(-160),
+            ),
+        ] {
+            let v = fixed(0., CatCouponVesting::AtPayment, rule, None)
+                .value(
+                    &b,
+                    SwapValuationDates::at(d(0)),
+                    CatEntitlement::Buyer,
+                    &FlatForwardCurve::new(d(0), 0.),
+                    &dc(),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(v.loss.exhaustion_probability, 0.);
+            assert_eq!(v.principal_pv, 1e6 * expected);
+        }
+    }
+}
+
+#[test]
+fn periodic_spread_prices_rare_surviving_cash_without_a_rate_ceiling() {
+    let survival = 1e-200;
+    let paths = book(
+        0,
+        vec![],
+        vec![path(1., vec![ev(1, 1, 100.)]), path(survival, vec![])],
+    );
+    let dates = SwapValuationDates::at(d(0));
+    let curve = FlatForwardCurve::new(d(0), 0.);
+    for f in [ql_time::Frequency::Annual, ql_time::Frequency::Semiannual] {
+        let c = DatedFixedCoupon {
+            accrual_start: d(0),
+            accrual_end: d(365),
+            payment_date: d(365),
+            ex_coupon_date: None,
+            reference_start: d(0),
+            reference_end: d(365),
+            notional: 1e6,
+            rate: InterestRate::try_new(0., dc(), Compounding::Compounded(f)).unwrap(),
+        };
+        let underlying = DatedFixedBond::try_new(d(0), vec![c], principal()).unwrap();
+        assert_eq!(underlying.issue_date(), d(0));
+        let b =
+            DatedCatBond::from_fixed(&underlying, cover(digital()), CatCouponVesting::AtPayment)
+                .unwrap();
+        let s = solve_dated_cat_fair_spread(
+            &b,
+            &paths,
+            dates,
+            CatEntitlement::Buyer,
+            &curve,
+            &dc(),
+            None,
+        )
+        .unwrap();
+        let n = f.periods_per_year() as f64;
+        near(
+            s / (n * ((1. + 1. / survival).powf(1. / n) - 1.)),
+            1.,
+            1e-12,
+        );
+        let price = b
+            .with_coupon_spread(s)
+            .unwrap()
+            .value(&paths, dates, CatEntitlement::Buyer, &curve, &dc(), None)
+            .unwrap();
+        near(price.dirty_per_100.unwrap(), 100., 1e-10);
+    }
+}

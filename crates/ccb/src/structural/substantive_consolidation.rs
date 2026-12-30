@@ -502,14 +502,7 @@ fn ratio_div(a: &ExactRatio, b: &ExactRatio) -> Result<ExactRatio, CbPricingErro
     if b.numerator == 0 {
         return Err(error("exact ratio division by zero"));
     }
-    ExactRatio::new(
-        a.numerator
-            .checked_mul(b.denominator)
-            .ok_or_else(v11_numeric)?,
-        a.denominator
-            .checked_mul(b.numerator)
-            .ok_or_else(v11_numeric)?,
-    )
+    a.times(&ExactRatio::new(b.denominator, b.numerator)?)
 }
 
 fn value_ratio(r: &ExactRatio) -> Result<ExactValueV11, CbPricingError> {
@@ -535,19 +528,18 @@ fn interval_quantity(p: &EbPropertyIntervalV10) -> Result<i128, CbPricingError> 
 fn validate_intervals<'a>(
     intervals: impl IntoIterator<Item = &'a EbPropertyIntervalV10>,
 ) -> Result<(), CbPricingError> {
-    let original = intervals.into_iter().collect::<Vec<_>>();
-    let mut rows = original.clone();
-    rows.sort_by(|a, b| (&a.lot_id, a.start, a.end).cmp(&(&b.lot_id, b.start, b.end)));
-    if rows != original {
-        return Err(error("title intervals are not deterministically sorted"));
-    }
-    for pair in rows.windows(2) {
-        if interval_overlap(pair[0], pair[1]) {
-            return Err(error("overlapping title intervals"));
+    let mut previous: Option<&EbPropertyIntervalV10> = None;
+    for row in intervals {
+        if let Some(old) = previous {
+            if (&row.lot_id, row.start, row.end) < (&old.lot_id, old.start, old.end) {
+                return Err(error("title intervals are not deterministically sorted"));
+            }
+            if interval_overlap(old, row) {
+                return Err(error("overlapping title intervals"));
+            }
         }
-    }
-    for p in rows {
-        interval_quantity(p)?;
+        interval_quantity(row)?;
+        previous = Some(row);
     }
     Ok(())
 }
@@ -557,6 +549,30 @@ fn claim<'a>(s: &'a W15K3bStateV15, id: &str) -> Result<&'a W15K3bClaimV15, CbPr
         .iter()
         .find(|c| c.claim_id == id)
         .ok_or_else(|| invalid_action("unknown W15-K3B claim"))
+}
+fn voting_holding(
+    s: &W15K3bStateV15,
+    actor: &ActorIdV11,
+    class: W15K3bPriorityV15,
+) -> Result<ExactRatio, CbPricingError> {
+    s.claims
+        .iter()
+        .filter(|x| &x.creditor == actor && x.priority == class && ratio_positive(&x.remaining_fen))
+        .try_fold(ratio_zero(), |sum, x| sum.plus(&x.admitted_fen))
+}
+
+fn trust_return_key(s: &W15K3bStateV15, lot: &W15K3bTrustLotV15) -> (String, W15K3bDomainV15) {
+    let domain = W15K3bDomainV15::EbTrust(lot.trust_id.clone());
+    let mut id = format!("trust-return:{}", lot.lot_id);
+    // Both kinds of payment share this ledger. Claim IDs are caller supplied.
+    while s
+        .claims
+        .iter()
+        .any(|c| c.debtor == domain && c.claim_id == id)
+    {
+        id.insert(0, ':');
+    }
+    (id, domain)
 }
 
 fn claim_mut<'a>(
@@ -910,11 +926,7 @@ fn actor_authorized(
     })
 }
 
-fn validate_claim(
-    c: &W15K3bConfigV15,
-    s: &W15K3bStateV15,
-    x: &W15K3bClaimV15,
-) -> Result<(), CbPricingError> {
+fn validate_claim(s: &W15K3bStateV15, x: &W15K3bClaimV15) -> Result<(), CbPricingError> {
     if x.claim_id.is_empty()
         || x.root_debt_id.is_empty()
         || x.creditor.0.is_empty()
@@ -945,17 +957,11 @@ fn validate_claim(
         ));
     }
     if !ratio_le(&x.estate_receipts_fen, &x.estate_participation_basis_fen)?
+        || !ratio_le(&x.security_receipts_fen, &x.estate_receipts_fen)?
         || !ratio_le(&x.security_receipts_fen, &x.collateral_fen)?
     {
         return Err(error(
             "claim receipt exceeds its participation/security cap",
-        ));
-    }
-    if matches!(x.debtor, W15K3bDomainV15::ParentEstate(ref id) if id != &c.parent_id)
-        || matches!(x.debtor, W15K3bDomainV15::SubsidiaryEstate(ref id) if id != &c.subsidiary_id)
-    {
-        return Err(error(
-            "claim debtor is not bound to configured legal entity",
         ));
     }
     if let Some(pair) = &x.intercompany_pair_id
@@ -1047,10 +1053,16 @@ fn validate_trust_registry(c: &W15K3bConfigV15, s: &W15K3bStateV15) -> Result<()
         .chain(s.domain_residual_fen.keys())
         .chain(s.claims.iter().map(|claim| &claim.debtor))
         .chain(s.guarantees.iter().map(|guarantee| &guarantee.guarantor))
+        .chain(s.fruits.iter().map(|fruit| &fruit.origin))
         .chain(s.payments.keys().map(|(_, domain)| domain))
     {
         if domain_id(domain).trim().is_empty() {
             return Err(error("empty estate/trust account owner"));
+        }
+        if matches!(domain, W15K3bDomainV15::ParentEstate(id) if id != &c.parent_id)
+            || matches!(domain, W15K3bDomainV15::SubsidiaryEstate(id) if id != &c.subsidiary_id)
+        {
+            return Err(error("estate is not bound to a configured legal entity"));
         }
         domain_trust_binding(c, domain)?;
     }
@@ -1168,21 +1180,16 @@ pub fn validate_w15_k3b(c: &W15K3bConfigV15, s: &W15K3bStateV15) -> Result<(), C
         validate_intervals(&lot.property)?;
         all_intervals.extend(lot.property.iter());
     }
-    validate_intervals(all_intervals)?;
-    let returned = s.returned_trust_property.clone();
-    let returned_sorted = {
-        let mut sorted = returned.clone();
-        sorted.sort_by(|a, b| {
-            (&a.0, &a.1.lot_id, a.1.start, a.1.end).cmp(&(&b.0, &b.1.lot_id, b.1.start, b.1.end))
-        });
-        sorted
-    };
-    if returned != returned_sorted {
+    validate_intervals(all_intervals.iter().copied())?;
+    let returned = &s.returned_trust_property;
+    if !returned.is_sorted_by(|(a, p), (b, q)| {
+        (a, &p.lot_id, p.start, p.end) <= (b, &q.lot_id, q.start, q.end)
+    }) {
         return Err(error(
             "returned title intervals are not deterministically sorted",
         ));
     }
-    for (beneficiary, property) in &returned {
+    for (beneficiary, property) in returned {
         if beneficiary.0.is_empty() || !lot_ids.contains(&property.lot_id) {
             return Err(error(
                 "returned title interval has no trust beneficiary/lot",
@@ -1192,22 +1199,23 @@ pub fn validate_w15_k3b(c: &W15K3bConfigV15, s: &W15K3bStateV15) -> Result<(), C
             return Err(authorization_error());
         }
         interval_quantity(property)?;
-        if s.trust_lots.iter().any(|lot| {
-            lot.property
-                .iter()
-                .any(|owned| interval_overlap(owned, property))
-        }) {
+        let first = all_intervals
+            .partition_point(|p| (&p.lot_id, p.end) <= (&property.lot_id, property.start));
+        if all_intervals
+            .get(first)
+            .is_some_and(|owned| interval_overlap(owned, property))
+        {
             return Err(error(
                 "returned title interval remains in trust lot property",
             ));
         }
     }
-    for (i, (_, left)) in returned.iter().enumerate() {
-        for (_, right) in returned.iter().skip(i + 1) {
-            if interval_overlap(left, right) {
-                return Err(error("overlapping returned title intervals"));
-            }
-        }
+    // Every lot has a single registered beneficiary. Its sorted intervals are adjacent.
+    if returned
+        .windows(2)
+        .any(|w| interval_overlap(&w[0].1, &w[1].1))
+    {
+        return Err(error("overlapping returned title intervals"));
     }
     for contract_id in s.elected_contracts.keys() {
         if contract_id.is_empty() {
@@ -1225,12 +1233,20 @@ pub fn validate_w15_k3b(c: &W15K3bConfigV15, s: &W15K3bStateV15) -> Result<(), C
         {
             return Err(error("invalid stored plan ballot"));
         }
+        // A later collateral payment may have moved a recorded secured vote
+        // into the ordinary deficiency. The ballot retains its original class.
         let held = s
             .claims
             .iter()
-            .filter(|claim| claim.creditor == *actor && claim.priority == *class)
-            .try_fold(ratio_zero(), |total, claim| total.plus(&claim.admitted_fen))?;
-        // Ballots are frozen; later guarantee payments can increase recourse holdings.
+            .filter(|row| {
+                row.creditor == *actor
+                    && (row.priority == *class
+                        || *class == W15K3bPriorityV15::Secured
+                            && row.priority == W15K3bPriorityV15::Ordinary
+                            && ratio_positive(&row.collateral_fen)
+                            && row.collateral_fen == row.security_receipts_fen)
+            })
+            .try_fold(ratio_zero(), |sum, row| sum.plus(&row.admitted_fen))?;
         if !ratio_le(admitted_fen, &held)? {
             return Err(authorization_error());
         }
@@ -1248,7 +1264,7 @@ pub fn validate_w15_k3b(c: &W15K3bConfigV15, s: &W15K3bStateV15) -> Result<(), C
         if !ids.insert(x.claim_id.clone()) {
             return Err(error("duplicate W15 claim id"));
         }
-        validate_claim(c, s, x)?;
+        validate_claim(s, x)?;
     }
     for lot in &s.trust_lots {
         let binding = trust_binding(c, &lot.trust_id)?;
@@ -1457,6 +1473,13 @@ pub fn audit_w15_conservation(
     Ok((cash, trust, title, claim))
 }
 
+fn check_exchange_open(c: &W15K3bConfigV15, n: &W15K3bNodeV15) -> Result<(), CbPricingError> {
+    if !c.calendar.is_business_day(n.at.date)? {
+        return Err(error("W15-K3B exchange action falls on a closed session"));
+    }
+    Ok(())
+}
+
 fn check_node_clocks(c: &W15K3bConfigV15, n: &W15K3bNodeV15) -> Result<(), CbPricingError> {
     let exchange_required = matches!(
         n.kind,
@@ -1465,11 +1488,17 @@ fn check_node_clocks(c: &W15K3bConfigV15, n: &W15K3bNodeV15) -> Result<(), CbPri
             | W15K3bNodeKindV15::FruitAndTax
             | W15K3bNodeKindV15::PledgeRedemption
             | W15K3bNodeKindV15::Waterfall
+            | W15K3bNodeKindV15::BankruptcyExpense
+            | W15K3bNodeKindV15::Secured
+            | W15K3bNodeKindV15::Employee
+            | W15K3bNodeKindV15::TaxSocial
+            | W15K3bNodeKindV15::Ordinary
+            | W15K3bNodeKindV15::EquityResidual
             | W15K3bNodeKindV15::Execution
             | W15K3bNodeKindV15::Performance
     );
-    if exchange_required && !c.calendar.is_business_day(n.at.date)? {
-        return Err(error("W15-K3B exchange action falls on a closed session"));
+    if exchange_required {
+        check_exchange_open(c, n)?;
     }
     match n.kind {
         W15K3bNodeKindV15::Acceptance if n.at != c.acceptance_at => {
@@ -1524,6 +1553,72 @@ fn check_rank_order(s: &W15K3bStateV15, target: &W15K3bClaimV15) -> Result<(), C
     Ok(())
 }
 
+fn secured_balance(row: &W15K3bClaimV15) -> Result<ExactRatio, CbPricingError> {
+    let available = row.collateral_fen.minus(&row.security_receipts_fen)?;
+    if ratio_le(&available, &row.remaining_fen)? {
+        Ok(available)
+    } else {
+        Ok(row.remaining_fen.clone())
+    }
+}
+
+// SPC Security Interpretation Art. 23 applies to the substituted claim
+// regardless of who posts the payment or whether it is one row of a rank.
+fn check_recourse_priority(s: &W15K3bStateV15, row: &W15K3bClaimV15) -> Result<(), CbPricingError> {
+    if s.guarantees
+        .iter()
+        .any(|g| g.recourse_claim_id == row.claim_id)
+        && s.claims.iter().any(|x| {
+            x.root_debt_id == row.root_debt_id
+                && x.claim_id != row.claim_id
+                && ratio_positive(&x.remaining_fen)
+        })
+    {
+        return Err(error(
+            "unpaid original creditor precedes guarantor recourse",
+        ));
+    }
+    Ok(())
+}
+
+// Security receipts are a subset of cash satisfaction. A collateral payment
+// leaves any uncovered balance in the ordinary class (EBL Arts. 109–110).
+fn pay_claim(
+    c: &W15K3bConfigV15,
+    s: &mut W15K3bStateV15,
+    id: &str,
+    fen: Fen,
+    security: bool,
+) -> Result<(), CbPricingError> {
+    let row = claim(s, id)?;
+    let q = ExactRatio::integer(fen);
+    if security && !ratio_le(&q, &secured_balance(row)?)? {
+        return Err(error("secured payment exceeds outstanding collateral"));
+    }
+    check_recourse_priority(s, row)?;
+    let debtor = row.debtor.clone();
+    debit_claim_domain(c, s, &debtor, id, fen)?;
+    let row = claim_mut(s, id)?;
+    row.remaining_fen = row.remaining_fen.minus(&q)?;
+    row.cash_satisfied_fen = row.cash_satisfied_fen.plus(&q)?;
+    row.estate_receipts_fen = row.estate_receipts_fen.plus(&q)?;
+    if security {
+        row.security_receipts_fen = row.security_receipts_fen.plus(&q)?;
+        if row.priority == W15K3bPriorityV15::Secured
+            && ratio_positive(&row.remaining_fen)
+            && row
+                .security_receipts_fen
+                .checked_cmp(&row.collateral_fen)?
+                .is_eq()
+        {
+            row.priority = W15K3bPriorityV15::Ordinary;
+        }
+    }
+    let entry = s.payments.entry((id.to_owned(), debtor)).or_default();
+    *entry = entry.checked_add(fen).ok_or_else(v11_numeric)?;
+    Ok(())
+}
+
 fn apply_action(
     c: &W15K3bConfigV15,
     s: &mut W15K3bStateV15,
@@ -1555,18 +1650,15 @@ fn apply_action(
             if evidence_id.is_empty() || !c.consolidation_evidence.contains(evidence_id) {
                 return Err(error("consolidation evidence is not court-authorized"));
             }
-            let (_, order) = c
+            let mut active = c
                 .consolidation_orders
-                .iter()
-                .find(|(_, order)| order.evidence_id == *evidence_id)
+                .values()
+                .filter(|o| o.evidence_id == *evidence_id && o.effective);
+            let order = active
+                .next()
                 .ok_or_else(|| error("no typed consolidation order matches evidence"))?;
             order.validate(c)?;
-            if c.consolidation_orders
-                .values()
-                .filter(|x| x.evidence_id == *evidence_id && x.effective)
-                .count()
-                != 1
-            {
+            if active.next().is_some() {
                 return Err(error("ambiguous effective consolidation order"));
             }
             let pairs = s.intercompany.clone();
@@ -1639,11 +1731,9 @@ fn apply_action(
                 return Err(error("trust return exceeds registered trust cash"));
             }
             s.trust_lots[i].cash_fen -= *fen;
-            let d = W15K3bDomainV15::EbTrust(s.trust_lots[i].trust_id.clone());
-            let key = (format!("trust-return:{lot_id}"), d);
-            let old = s.payments.get(&key).copied().unwrap_or(0);
-            s.payments
-                .insert(key, old.checked_add(*fen).ok_or_else(v11_numeric)?);
+            let key = trust_return_key(s, &s.trust_lots[i]);
+            let paid = s.payments.entry(key).or_default();
+            *paid = paid.checked_add(*fen).ok_or_else(v11_numeric)?;
             Ok(())
         }
         W15K3bActionV15::ReturnTrustPropertyInterval {
@@ -1837,13 +1927,32 @@ fn apply_action(
             }
             Ok(())
         }
-        W15K3bActionV15::PayRank { claim_id, fen } => {
-            let current = claim(s, claim_id)?.clone();
+        W15K3bActionV15::PayRank { claim_id, fen }
+        | W15K3bActionV15::ExerciseRecourse {
+            recourse_claim_id: claim_id,
+            fen,
+        } => {
+            let current = claim(s, claim_id)?;
+            let recourse = matches!(action, W15K3bActionV15::ExerciseRecourse { .. });
             if *fen == 0 || !ratio_le(&ExactRatio::integer(*fen), &current.remaining_fen)? {
-                return Err(error("rank payment exceeds remaining claim"));
+                return Err(error(if recourse {
+                    "recourse exceeds paid guarantee slice"
+                } else {
+                    "rank payment exceeds remaining claim"
+                }));
             }
-            check_rank_order(s, &current)?;
-            check_trust_claim_movement(c, s, &current.debtor, claim_id)?;
+            if recourse {
+                // A proof can be filed on a closed day. Exercise transfers cash.
+                if node.kind == W15K3bNodeKindV15::Claims {
+                    check_exchange_open(c, node)?;
+                }
+                check_trust_claim_movement(c, s, &current.debtor, claim_id)?;
+                check_rank_order(s, current)?;
+                check_recourse_priority(s, current)?;
+            } else {
+                check_rank_order(s, current)?;
+                check_trust_claim_movement(c, s, &current.debtor, claim_id)?;
+            }
             let peers = s
                 .claims
                 .iter()
@@ -1853,106 +1962,52 @@ fn apply_action(
                         && ratio_positive(&x.remaining_fen)
                         && check_trust_claim_movement(c, s, &x.debtor, &x.claim_id).is_ok()
                 })
-                .cloned()
                 .collect::<Vec<_>>();
-            let mut amounts = BTreeMap::from([(claim_id.clone(), *fen)]);
-            if peers.len() > 1 {
-                if peers
-                    .iter()
-                    .map(|x| &x.root_debt_id)
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    != peers.len()
-                {
-                    return Err(CbPricingError::UnsupportedClause(
-                        "legacy rank duplicates a root participation; use V16 root routing".into(),
-                    ));
-                }
-                let available = s
-                    .domain_cash_fen
-                    .iter()
-                    .filter(|(d, _)| same_estate(s, d, &current.debtor))
-                    .try_fold(0u128, |a, (_, q)| a.checked_add(*q).ok_or_else(v11_numeric))?;
-                let demands = peers
-                    .iter()
-                    .map(|x| (x.claim_id.clone(), x.remaining_fen.clone()))
-                    .collect();
-                amounts = super::exact_largest_remainder(available, &demands)?.0;
-                if amounts.get(claim_id) != Some(fen) {
-                    return Err(error(
-                        "partial pool payment must use complete pari-passu rank allocation",
-                    ));
-                }
+            let secured = current.priority == W15K3bPriorityV15::Secured;
+            if peers.len() <= 1 {
+                return pay_claim(c, s, claim_id, *fen, secured);
             }
-            for (id, paid) in amounts {
-                if paid == 0 {
-                    continue;
-                }
-                let row = claim(s, &id)?.clone();
-                let q = ExactRatio::integer(paid);
-                if row.priority == W15K3bPriorityV15::Secured
-                    && q.checked_cmp(&row.collateral_fen.minus(&row.security_receipts_fen)?)?
-                        .is_gt()
-                {
-                    return Err(error(
-                        "secured payment exceeds collateral cap; resolve ordinary deficiency",
-                    ));
-                }
-                debit_claim_domain(c, s, &row.debtor, &id, paid)?;
-                let target = claim_mut(s, &id)?;
-                target.remaining_fen = target.remaining_fen.minus(&q)?;
-                target.cash_satisfied_fen = target.cash_satisfied_fen.plus(&q)?;
-                target.estate_receipts_fen = target.estate_receipts_fen.plus(&q)?;
-                if target.priority == W15K3bPriorityV15::Secured {
-                    target.security_receipts_fen = target.security_receipts_fen.plus(&q)?;
-                    if target
-                        .security_receipts_fen
-                        .checked_cmp(&target.collateral_fen)?
-                        .is_eq()
-                        && ratio_positive(&target.remaining_fen)
-                    {
-                        target.priority = W15K3bPriorityV15::Ordinary;
-                    }
-                }
-                let old = s.payments.entry((id, row.debtor)).or_default();
-                *old = old.checked_add(paid).ok_or_else(v11_numeric)?;
-            }
-            Ok(())
-        }
-        W15K3bActionV15::ExerciseRecourse {
-            recourse_claim_id,
-            fen,
-        } => {
-            let i = s
-                .claims
+
+            if peers
                 .iter()
-                .position(|c| &c.claim_id == recourse_claim_id)
-                .ok_or_else(|| error("unknown recourse claim"))?;
-            let q = ExactRatio::integer(*fen);
-            if !ratio_le(&q, &s.claims[i].remaining_fen)? {
-                return Err(error("recourse exceeds paid guarantee slice"));
-            }
-            let current = s.claims[i].clone();
-            check_trust_claim_movement(c, s, &current.debtor, recourse_claim_id)?;
-            check_rank_order(s, &current)?;
-            if s.claims.iter().any(|x| {
-                x.root_debt_id == current.root_debt_id
-                    && x.claim_id != current.claim_id
-                    && ratio_positive(&x.remaining_fen)
-            }) {
-                return Err(error(
-                    "unpaid original creditor precedes guarantor recourse",
+                .map(|x| &x.root_debt_id)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != peers.len()
+            {
+                return Err(CbPricingError::UnsupportedClause(
+                    "legacy rank duplicates a root participation; use V16 root routing".into(),
                 ));
             }
-            let debtor = s.claims[i].debtor.clone();
-            debit_claim_domain(c, s, &debtor, recourse_claim_id, *fen)?;
-            s.claims[i].remaining_fen = s.claims[i].remaining_fen.minus(&q)?;
-            s.claims[i].cash_satisfied_fen = s.claims[i].cash_satisfied_fen.plus(&q)?;
-            s.claims[i].estate_receipts_fen = s.claims[i].estate_receipts_fen.plus(&q)?;
-            let key = (recourse_claim_id.clone(), debtor.clone());
-            let old = s.payments.get(&key).copied().unwrap_or(0);
-            s.payments
-                .insert(key, old.checked_add(*fen).ok_or_else(v11_numeric)?);
+            let available = s
+                .domain_cash_fen
+                .iter()
+                .filter(|(d, _)| same_estate(s, d, &current.debtor))
+                .try_fold(0u128, |a, (_, q)| a.checked_add(*q).ok_or_else(v11_numeric))?;
+            let demands = peers
+                .iter()
+                .map(|x| {
+                    Ok((
+                        x.claim_id.clone(),
+                        if secured {
+                            secured_balance(x)?
+                        } else {
+                            x.remaining_fen.clone()
+                        },
+                    ))
+                })
+                .collect::<Result<BTreeMap<_, _>, CbPricingError>>()?;
+            let amounts = super::exact_largest_remainder(available, &demands)?.0;
+            if amounts.get(claim_id) != Some(fen) {
+                return Err(error(
+                    "partial pool payment must use complete pari-passu rank allocation",
+                ));
+            }
+            for (id, paid) in amounts {
+                if paid > 0 {
+                    pay_claim(c, s, &id, paid, secured)?;
+                }
+            }
             Ok(())
         }
         W15K3bActionV15::ContinueContract { contract_id } => {
@@ -1989,39 +2044,14 @@ fn apply_action(
             if *fen == 0 {
                 return Err(error("invalid Art. 37 pledge redemption"));
             }
-            let x = claim(s, claim_id)?.clone();
-            let q = ExactRatio::integer(*fen);
-            if !ratio_le(&q, &x.remaining_fen)? {
-                return Err(error("pledge redemption exceeds secured claim/collateral"));
+            let protected = secured_balance(claim(s, claim_id)?)?;
+            if !protected.checked_cmp(&ExactRatio::integer(*fen))?.is_eq() {
+                return Err(error(
+                    "pledge redemption must cover exactly the outstanding secured balance",
+                ));
             }
-            let protected = if v11_ratio_cmp(&x.collateral_fen, &x.remaining_fen)?.is_lt() {
-                x.collateral_fen.clone()
-            } else {
-                x.remaining_fen.clone()
-            };
-            if v11_ratio_cmp(&q, &protected)?.is_lt() {
-                return Err(error("pledge redemption below protected collateral value"));
-            }
-            let available_security = x.collateral_fen.minus(&x.security_receipts_fen)?;
-            if !ratio_le(&q, &available_security)? {
-                return Err(error("pledge redemption exceeds collateral receipt cap"));
-            }
-            debit_claim_domain(c, s, &x.debtor, claim_id, *fen)?;
-            let fully_redeemed = {
-                let c = claim_mut(s, claim_id)?;
-                c.remaining_fen = c.remaining_fen.minus(&q)?;
-                c.cash_satisfied_fen = c.cash_satisfied_fen.plus(&q)?;
-                c.security_receipts_fen = c.security_receipts_fen.plus(&q)?;
-                c.estate_receipts_fen = c.estate_receipts_fen.plus(&q)?;
-                c.security_receipts_fen.checked_cmp(&protected)?.is_ge()
-            };
-            let key = (claim_id.clone(), x.debtor.clone());
-            let old = s.payments.get(&key).copied().unwrap_or(0);
-            s.payments
-                .insert(key, old.checked_add(*fen).ok_or_else(v11_numeric)?);
-            if fully_redeemed {
-                s.released_pledges.insert(claim_id.clone());
-            }
+            pay_claim(c, s, claim_id, *fen, true)?;
+            s.released_pledges.insert(claim_id.clone());
             Ok(())
         }
         W15K3bActionV15::ReleasePledge { claim_id } => {
@@ -2054,11 +2084,7 @@ fn apply_action(
             if s.plan_ballots.contains_key(&key) {
                 return Err(error("plan ballot is one-shot per creditor/class"));
             }
-            let held = s
-                .claims
-                .iter()
-                .filter(|x| x.creditor == *actor && x.priority == *class)
-                .try_fold(ExactRatio::integer(0), |sum, x| sum.plus(&x.admitted_fen))?;
+            let held = voting_holding(s, actor, *class)?;
             if v11_ratio_cmp(&held, admitted_fen)?.is_ne() {
                 return Err(error("ballot amount does not match admitted claim holding"));
             }
@@ -2101,7 +2127,15 @@ fn apply_action(
                         .or_insert((0, 0, ratio_zero(), ratio_zero()));
                 row.2 = row.2.plus(&claim.admitted_fen)?;
             }
-            for ((_, class, _), (attends, yes, amount)) in ballots {
+            for ((_, class, actor), (attends, yes, amount)) in ballots {
+                if voting_holding(s, actor, *class)?
+                    .checked_cmp(amount)?
+                    .is_ne()
+                {
+                    return Err(CbPricingError::UnsupportedClause(
+                        "changed voting holdings require a frozen class register".into(),
+                    ));
+                }
                 let row = classes
                     .entry(*class)
                     .or_insert((0, 0, ratio_zero(), ratio_zero()));
@@ -2149,21 +2183,12 @@ fn apply_action(
             {
                 return Err(error("unfunded/early plan performance"));
             }
-            let target = claim(s, obligation_id)?.clone();
+            let target = claim(s, obligation_id)?;
             let q = ExactRatio::integer(*fen);
             if !ratio_le(&q, &target.remaining_fen)? {
                 return Err(error("plan performance exceeds remaining claim"));
             }
-            debit_claim_domain(c, s, &target.debtor, obligation_id, *fen)?;
-            let c = claim_mut(s, obligation_id)?;
-            c.remaining_fen = c.remaining_fen.minus(&q)?;
-            c.cash_satisfied_fen = c.cash_satisfied_fen.plus(&q)?;
-            c.estate_receipts_fen = c.estate_receipts_fen.plus(&q)?;
-            let key = (obligation_id.clone(), target.debtor.clone());
-            let old = s.payments.get(&key).copied().unwrap_or(0);
-            s.payments
-                .insert(key, old.checked_add(*fen).ok_or_else(v11_numeric)?);
-            Ok(())
+            pay_claim(c, s, obligation_id, *fen, false)
         }
         W15K3bActionV15::RequestFailure { plan_id } => {
             if plan_id.is_empty() {
@@ -2238,6 +2263,22 @@ fn validate_choices(
     Ok(())
 }
 
+fn enter_node(
+    c: &W15K3bConfigV15,
+    s: &W15K3bStateV15,
+    node: &W15K3bNodeV15,
+) -> Result<W15K3bStateV15, CbPricingError> {
+    validate_w15_k3b(c, s)?;
+    check_node_clocks(c, node)?;
+    if s.finished
+        || node.at < c.acceptance_at
+        || s.last_at.as_ref().is_some_and(|last| last >= &node.at)
+    {
+        return Err(error("closed or non-increasing W15-K3B predecessor clock"));
+    }
+    Ok(s.clone())
+}
+
 /// Composable single-node transition.  The current state is never replaced by
 /// `cfg.initial`; strict predecessor chronology is therefore preserved across a
 /// sequence of calls.
@@ -2247,15 +2288,8 @@ pub fn advance_w15_k3b(
     node: &W15K3bNodeV15,
     choices: &BTreeMap<ActorIdV11, W15K3bActionV15>,
 ) -> Result<W15K3bStateV15, CbError> {
-    validate_w15_k3b(c, state)?;
-    check_node_clocks(c, node)?;
-    if let Some(previous) = &state.last_at
-        && *previous >= node.at
-    {
-        return Err(error("non-increasing W15-K3B predecessor clock"));
-    }
+    let mut out = enter_node(c, state, node)?;
     validate_choices(c, node, choices)?;
-    let mut out = state.clone();
     for stage in &node.stages {
         if let Some(action) = choices.get(&stage.actor) {
             apply_action(c, &mut out, node, &stage.actor, action)?;
@@ -2299,14 +2333,7 @@ impl V11Game for W15K3bGame<'_> {
         nodes: cfg.nodes
     );
     fn enter(&self, state: &Self::State, n: usize) -> Result<Self::State, CbPricingError> {
-        validate_w15_k3b(self.cfg, state)?;
-        check_node_clocks(self.cfg, &self.cfg.nodes[n])?;
-        if let Some(last) = &state.last_at
-            && *last >= self.cfg.nodes[n].at
-        {
-            return Err(error("non-increasing W15-K3B game edge"));
-        }
-        Ok(state.clone())
+        enter_node(self.cfg, state, &self.cfg.nodes[n])
     }
     fn action(
         &self,
@@ -2365,23 +2392,12 @@ impl V11Game for W15K3bGame<'_> {
             )?;
         }
         for lot in &state.trust_lots {
-            let trust_domain = W15K3bDomainV15::EbTrust(lot.trust_id.clone());
-            let returned_fen = state
-                .payments
-                .iter()
-                .filter(|((id, domain), _)| {
-                    id == &format!("trust-return:{}", lot.lot_id) && domain == &trust_domain
-                })
-                .try_fold(0u128, |sum, (_, fen)| {
-                    sum.checked_add(*fen).ok_or_else(v11_numeric)
-                })?;
-            if returned_fen == 0 {
-                continue;
+            if let Some(q) = state.payments.get(&trust_return_key(state, lot)) {
+                add_ratio(
+                    &trust_binding(self.cfg, &lot.trust_id)?.beneficiary,
+                    &ExactRatio::integer(*q),
+                )?;
             }
-            add_ratio(
-                &trust_binding(self.cfg, &lot.trust_id)?.beneficiary,
-                &ExactRatio::integer(returned_fen),
-            )?;
         }
         if !state.returned_trust_property.is_empty() {
             return Err(CbPricingError::UnsupportedClause(
@@ -2442,8 +2458,8 @@ impl V11Game for W15K3bGame<'_> {
                     .iter()
                     .filter(|claim| claim.priority >= W15K3bPriorityV15::Equity)
                 {
-                    let weighted = mark.times(&claim.admitted_fen)?;
-                    let share = ratio_div(&weighted, &total_equity_admitted)?;
+                    let share =
+                        ratio_div(&claim.admitted_fen, &total_equity_admitted)?.times(&mark)?;
                     add_ratio(&claim.creditor, &share)?;
                 }
             }

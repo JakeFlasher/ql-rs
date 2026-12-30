@@ -1,5 +1,6 @@
 """Restoration cases using temporary local repositories, never developer checkouts."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -11,6 +12,9 @@ import local_dependencies as deps
 
 class RestoreTests(unittest.TestCase):
     def setUp(self):
+        # A caller running these tests from a hook must never become a fixture.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.enterContext(patch.dict(os.environ, env, clear=True))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name) / "workspace with spaces"
@@ -47,6 +51,20 @@ class RestoreTests(unittest.TestCase):
             f'revision={json.dumps(revision)}\n'
         )
 
+    def test_shell_help_and_invalid_arguments_do_not_start_a_restore(self):
+        scripts = self.root / "scripts"
+        for name in ("local_dependencies.py", "restore_local_dependencies.sh"):
+            (scripts / name).write_bytes(Path(deps.__file__).with_name(name).read_bytes())
+        for flag, status in [("--help", 0), ("--unknown", 2)]:
+            with self.subTest(flag=flag):
+                result = subprocess.run(
+                    ["bash", scripts / "restore_local_dependencies.sh", flag],
+                    cwd=self.root.parent, capture_output=True, text=True,
+                )
+                self.assertFalse((self.root / "repos").exists())
+                self.assertEqual(result.returncode, status)
+                self.assertIn("usage:", result.stdout + result.stderr)
+
     def test_missing_clone_uses_pinned_commit(self):
         deps.restore(self.root)
         self.assertEqual(self.git(self.path, "rev-parse", "HEAD"), self.first)
@@ -57,6 +75,26 @@ class RestoreTests(unittest.TestCase):
             deps.restore(self.root)
             run.assert_not_called()
         self.assertEqual((self.path / "Cargo.toml").read_text(), "developer edit")
+
+    def test_git_hook_environment_does_not_redirect_the_checkout(self):
+        head = self.git(self.upstream, "rev-parse", "HEAD")
+        outer_git = self.upstream / ".git"
+        index = outer_git / "index"
+        contents = index.read_bytes()
+        redirected = outer_git / "other-index"
+        with patch.dict(os.environ, {
+            "GIT_DIR": str(outer_git),
+            "GIT_INDEX_FILE": str(redirected),
+        }):
+            deps.restore(self.root)
+        self.assertEqual(self.git(self.upstream, "rev-parse", "HEAD"), head)
+        self.assertEqual(index.read_bytes(), contents)
+        self.assertFalse(redirected.exists())
+        self.assertTrue((self.upstream / "later.txt").exists())
+        self.assertEqual(self.git(self.path, "rev-parse", "HEAD"), self.first)
+        self.assertTrue((self.path / ".git/index").is_file())
+        self.assertTrue((self.path / "Cargo.toml").is_file())
+        self.assertFalse((self.path / "later.txt").exists())
 
     def test_existing_directories_are_left_alone(self):
         self.path.mkdir(parents=True)
@@ -104,6 +142,24 @@ class RestoreTests(unittest.TestCase):
         self.pin(self.first)
         deps.restore(self.root)
         self.assertEqual(self.git(self.path, "rev-parse", "HEAD"), self.first)
+
+    def test_bad_pins_fail_before_creating_a_checkout(self):
+        for revision in ["--", "--quiet", "", "  ", 42, False]:
+            with self.subTest(revision=revision):
+                self.pin(revision)
+                with patch.object(deps.subprocess, "run") as run:
+                    with self.assertRaisesRegex(ValueError, "revision"):
+                        deps.restore(self.root)
+                    run.assert_not_called()
+                self.assertFalse(self.path.exists())
+
+    def test_non_table_and_empty_url_are_diagnosed(self):
+        for pin in ['demo = 5', '[demo]\nurl=""\nrevision="HEAD"']:
+            with self.subTest(pin=pin):
+                (self.root / "scripts/local_dependencies.toml").write_text(pin)
+                with self.assertRaisesRegex(ValueError, "demo"):
+                    deps.restore(self.root)
+                self.assertFalse(self.path.exists())
 
     def test_destination_created_during_checkout_is_preserved_and_validated(self):
         run = subprocess.run

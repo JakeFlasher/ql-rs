@@ -1,14 +1,16 @@
 //! Certified outward-rounded IEEE-754 interval branch-and-bound co-optimizer for
 //! Basel III `MAR21.58–61` / `MAR22.36–45` Correlation Trading Portfolio (`FRTB-CTP`),
 //! `MAR30–MAR33` Internal Models vs Standardized Approach desk election (`IMA / SA`),
-//! `MAR31.12` / `MAR33.16–17` Non-Modellable Risk Factor (`NMRF`) real-price vendor feed
+//! `MAR31.13` / `MAR33.16–17` Non-Modellable Risk Factor (`NMRF`) real-price vendor feed
 //! subscription, and `CRE54` Qualifying Central Counterparty (`QCCP`) clearing.
+//! Standalone desk SA charges enter additively. Model-based DRC is included
+//! in the eligible IMA charge before the MAR33.45 Amber surcharge.
 //!
 //! Subtree lower and upper bounds use outward-rounded IEEE-754 binary64 interval arithmetic
 //! (`next_down()` / `next_up()`), combining selective interval Expected Shortfall
-//! (`enclose_es_selective_interval`), monotone 60-day rolling `C_A` bounds, monotone Amber
-//! P&L Attribution Test (`PLAT`) surcharge `H` bounds, joint `CTP DRC` + `CsrSecCtp SbM`
-//! interval enclosures (`enclose_ctp_drc_and_sbm_interval`), and `CRE54` `QCCP` capital
+//! (`enclose_es_selective_interval`), monotone 60-day rolling `C_A` bounds, outward-rounded Amber
+//! P&L Attribution Test (`PLAT`) surcharge `H` bounds, precomputed `CTP DRC` and `CsrSecCtp SbM`
+//! charges for each hedge vector, and `CRE54` `QCCP` capital
 //! enclosures. During `solve_frtb_ctp_ima_bnb`, `Dual2<Q>` jets and single-reverse-pass
 //! `(date, trade)` DAG Euler attributions (`attribute_frtb_ima_acr_dag`) are never
 //! instantiated on pruned subtrees or non-winning leaves: only the certified global winner
@@ -17,26 +19,28 @@
 use super::qccp_clearing_frtb_bnb::{
     Fnv1a64, Iv, IvScratch, PreparedMemberGroup, QccpClearingFrtbBnbError,
     QccpClearingFrtbCapStatus, QccpClearingFrtbContext, QccpClearingFrtbParity,
-    QccpClearingFrtbRoute, QccpClearingFrtbSearchStatus, build_qccp_spec, canon_f64_cmp,
-    canonical_f64_bits, checked_product, compare_endpoints, compare_f64, compare_jet, compare_qccp,
-    compile_qccp_member_groups, dedup_accounts, dedup_funds, dedup_hedges, dedup_lots,
-    dedup_routes, define_outward_bound, div_by_unit, iv_qccp_k_cm_spec, symmetrize_jet,
-    symmetrize_qccp_report, validate_capital_cap, validate_context_and_hedges,
-    validate_qccp_route_axes,
+    QccpClearingFrtbRoute, QccpClearingFrtbSearchStatus, build_qccp_spec, build_quote_pullback,
+    canon_f64_cmp, canonical_f64_bits, checked_product, compare_endpoints, compare_f64,
+    compare_jet, compare_qccp, compile_qccp_member_groups, dedup_accounts, dedup_funds,
+    dedup_hedges, dedup_lots, dedup_routes, define_outward_bound, eval_qccp_boxed,
+    iv_qccp_k_cm_spec, qccp_cap_status, quote_interval, symmetrize_jet, symmetrize_qccp_report,
+    valid_qccp_route, validate_capital_cap, validate_context_and_hedges, validate_qccp_route_axes,
+    weighted_square,
 };
 use ql_ad::{Dual2, Real};
+use ql_math::{sample_moments::OrderedSum, scaled_math::mul_ratio};
 use ql_xva::{
     BaselFrtbImaError, DEFAULT_IMA_CONFIDENCE, DEFAULT_RHO_IMCC, DEFAULT_RHO_SES,
     FrtbCtpBucketReport, FrtbCtpDrcReport, FrtbCtpDrcSpec, FrtbCtpHedgeLotSpec,
     FrtbCtpInstrumentKind, FrtbCtpPosition, FrtbCtpPositionReport, FrtbSecCtpError,
     FrtbSecSbmReport, FrtbSecSbmRiskClass, FrtbSecSbmScenarioBreakdown, FrtbSecSbmSpec,
-    IMA_DENOMINATOR_FLOOR, Ima90BlockScenarioSet, ImaDagAttributionReport, ImaDagScenarioBook,
-    ImaDeskClassification, ImaLiquidityHorizon, ImaPeriodSet, ImaRiskClass, ImaRollingHistoryMode,
-    ImaScope, MIN_IMA_SCENARIOS, NmrfStressBucket, PlatZone, QccpReport, QccpSpec,
-    SecIrbaPoolSegment, SecTrancheCapitalApproach, TradeNmrfContribution,
-    attribute_frtb_ima_acr_dag, basel_backtesting_multiplier, compute_empirical_es_acerbi_tasche,
-    compute_imcc_90_blocks, compute_nmrf_ses_report, enclose_ctp_drc_and_sbm_interval,
-    enclose_es_selective_interval, evaluate_ctp_drc_and_sbm_at_lots, try_compute_qccp,
+    Ima90BlockScenarioSet, ImaDagAttributionReport, ImaDagScenarioBook, ImaDeskClassification,
+    ImaLiquidityHorizon, ImaPeriodSet, ImaRiskClass, ImaRollingHistoryMode, ImaScope,
+    MIN_IMA_SCENARIOS, NmrfStressBucket, PlatZone, QccpReport, QccpSpec, SecIrbaPoolSegment,
+    SecTrancheCapitalApproach, TradeNmrfContribution, attribute_frtb_ima_acr_dag,
+    compute_empirical_es_acerbi_tasche, compute_imcc_90_blocks, compute_nmrf_ses_report,
+    enclose_es_selective_interval, evaluate_ctp_drc_and_sbm_at_lots,
+    try_basel_backtesting_multiplier,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -123,12 +127,12 @@ pub struct FrtbImaDeskSpec {
     pub trade_indices: Vec<usize>,
 }
 
-/// Candidate real-price vendor data-feed subscription option for a `MAR31.12` / `MAR33.16–17`
+/// Candidate real-price vendor data-feed subscription option for a `MAR31.13` / `MAR33.16–17`
 /// Non-Modellable Risk Factor (`NMRF`) bucket.
 ///
 /// When unsubscribed (`u_b = 0`), active `IMA` trades contribute `contribution` to `NMRF`
 /// Stressed Expected Shortfall (`SES`, with `rho_SES = 0.6` on `NonIdiosyncratic` buckets).
-/// When subscribed (`u_b = 1`), the real-price feed satisfies `MAR31.12` `RFET`, removing the
+/// When subscribed (`u_b = 1`), the caller certifies the real-price feed satisfies `MAR31.13` `RFET`, removing the
 /// bucket from `NMRF` `SES`, adding its `modellable_imcc_impact_scale`-weighted scenario risk
 /// into the modellable `IMCC` tensor, and incurring `vendor_subscription_cost`.
 #[derive(Clone, Debug, PartialEq)]
@@ -162,8 +166,10 @@ pub struct FrtbCtpImaBnbSpec<const Q: usize> {
     pub ctp_hedge_unit_costs: Vec<f64>,
     pub num_trades: usize,
     pub risk_class_blocks: [[[Vec<Vec<f64>>; 3]; 5]; 5],
+    /// Every trade belongs to exactly one desk.
     pub desks: Vec<FrtbImaDeskSpec>,
     pub nmrf_options: Vec<FrtbNmrfVendorOption>,
+    /// Bank-wide exception count in the 250-day 99% VaR backtest.
     pub bank_wide_var_99_exceptions: usize,
     pub prior_59_days_imcc_ses: Option<Vec<(f64, f64)>>,
     pub qccp: QccpSpec<f64>,
@@ -222,6 +228,49 @@ pub struct FrtbCtpImaWinner<const Q: usize> {
     pub financial_bits_equal: bool,
 }
 
+fn signed_total(terms: impl Iterator<Item = f64>) -> f64 {
+    let mut total = OrderedSum::default();
+    for x in terms {
+        total.add(x);
+    }
+    total.value()
+}
+
+impl<const Q: usize> FrtbCtpImaWinner<Q> {
+    /// Verify the printed Euler sum. Opposing trade amounts can each lose
+    /// up to half a unit in the last place when rounded to binary64.
+    pub fn has_valid_euler_residual(&self) -> bool {
+        valid_acr_euler(&self.ima_dag_attribution, self.ima_acr_capital.val)
+    }
+}
+
+fn valid_acr_euler(dag: &ImaDagAttributionReport, price: f64) -> bool {
+    let tolerance = 1e-8_f64.max(64. * f64::EPSILON * dag.acr_total.abs());
+    let terms = dag
+        .trade_acr_attributions
+        .iter()
+        .copied()
+        .chain(std::iter::once(dag.frozen_prior_history_acr));
+    let rounding = terms
+        .clone()
+        .map(|x| {
+            let x = x.abs();
+            let step = if x == f64::MAX {
+                x - x.next_down()
+            } else {
+                x.next_up() - x
+            };
+            step * 0.5
+        })
+        .sum::<f64>();
+    dag.acr_total.is_finite()
+        && (dag.acr_total - price).abs() <= tolerance
+        && rounding.is_finite()
+        && dag.euler_reconstruction_sum == signed_total(terms)
+        && dag.euler_conservation_residual == (dag.euler_reconstruction_sum - dag.acr_total).abs()
+        && dag.euler_conservation_residual <= tolerance + rounding
+}
+
 /// Search report for `FRTB-CTP + IMA/SA + NMRF + QCCP` exhaustive and branch-and-bound solvers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrtbCtpImaBnbReport<const Q: usize> {
@@ -270,13 +319,10 @@ impl NmrfBucketKind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PrecompiledDeskMaskStats {
     mask: u32,
-    sa_green_base: f64,
-    sa_amber_base: f64,
     sa_elig_base: f64,
     x_amber: f64,
     drc_ima_base: f64,
     sa_fallback_base: f64,
-    drc_plus_sa_fallback_base: f64,
 }
 
 /// Validated, deduplicated, and precompiled `FRTB-CTP + IMA/SA + NMRF + QCCP` problem instance.
@@ -286,21 +332,19 @@ pub struct PreparedFrtbCtpImaBnb<const Q: usize> {
     ctp_drc: FrtbCtpDrcSpec<f64>,
     ctp_sbm: FrtbSecSbmSpec<f64>,
     ctp_hedges: Vec<FrtbCtpHedgeLotSpec>,
-    ctp_hedge_unit_costs: Vec<f64>,
     num_trades: usize,
     risk_class_blocks: [[[Vec<Vec<f64>>; 3]; 5]; 5],
     desks: Vec<FrtbImaDeskSpec>,
     nmrf_options: Vec<FrtbNmrfVendorOption>,
     bank_wide_var_99_exceptions: usize,
     prior_59_days_imcc_ses: Option<Vec<(f64, f64)>>,
-    prior_59_sums: Option<(f64, f64)>,
+    prior_59_sums: Option<(f64, f64, f64)>,
     m_c: f64,
     qccp: QccpSpec<f64>,
     axes: FrtbCtpImaBnbAxes,
     capital_cap: Option<f64>,
     cardinality: usize,
     topology_digest: u64,
-    eligible_desk_mask: u32,
     total_all_desks_sa: f64,
     ctp_raw_drc_sbm: Vec<(f64, f64)>,
     ctp_hedge_costs: Vec<f64>,
@@ -309,10 +353,10 @@ pub struct PreparedFrtbCtpImaBnb<const Q: usize> {
     nmrf_kinds: Vec<NmrfBucketKind>,
     nmrf_vendor_costs: Vec<f64>,
     nmrf_vendor_cost_ivs: Vec<Iv>,
-    /// `[desk d][nmrf b]` base stressed ES contribution when `d` is in `IMA` and `b` is unsubscribed.
-    desk_nmrf_sums: Vec<Vec<f64>>,
-    /// `[scope 0..6][lh 0..5][period 0..3][desk d][scenario s]` base scenario losses per desk.
-    desk_block_losses: [[[Vec<Vec<f64>>; 3]; 5]; 6],
+    /// Stressed exposure for each actual desk mask and bucket.
+    mask_nmrf: Vec<Vec<f64>>,
+    trade_desk_bits: Vec<u32>,
+    all_scope_blocks: [[Vec<Vec<f64>>; 3]; 5],
     /// `[lh 0..5][period 0..3][nmrf b][scenario s]` normalized modellable scenario profile `phi`.
     nmrf_migrated_profiles: [[Vec<Vec<f64>>; 3]; 5],
     /// Quote sensitivity weights for `CTP` and `IMA` positive homogeneous pullback factors.
@@ -376,6 +420,45 @@ impl<const Q: usize> PreparedFrtbCtpImaBnb<Q> {
     pub fn capital_cap(&self) -> Option<f64> {
         self.capital_cap
     }
+
+    fn report_cap_status(
+        &self,
+        route: Option<QccpClearingFrtbCapStatus>,
+    ) -> QccpClearingFrtbCapStatus {
+        use QccpClearingFrtbCapStatus::*;
+        match route {
+            None => CapInfeasible,
+            Some(CapApplied) => CapApplied,
+            Some(_) if self.capital_cap.is_some() => NotCapped,
+            Some(status) => status,
+        }
+    }
+
+    /// Check the report-level hard capital cap separately from the CRE54
+    /// clearing cap on the selected route. A bilateral winner can have a hard
+    /// cap on total capital even though its clearing cap is inapplicable.
+    pub fn validate_report_cap(
+        &self,
+        report: &FrtbCtpImaBnbReport<Q>,
+    ) -> Result<(), FrtbCtpImaBnbError> {
+        validate_ctp_ima_report(report)?;
+        let winner = report.winner.as_ref();
+        if self.topology_digest != report.topology_digest
+            || self.context != report.context
+            || self.cardinality != report.full_cardinality
+            || report.cap_status != self.report_cap_status(winner.map(|w| w.cap_status))
+            || (self.capital_cap.is_none() && report.pruned_by_cap != 0)
+            || winner.is_some_and(|w| {
+                let charge = w.total_regulatory_capital.val;
+                !charge.is_finite()
+                    || charge < 0.
+                    || self.capital_cap.is_some_and(|cap| charge > cap)
+            })
+        {
+            return invalid_err("inconsistent prepared capital cap or regulatory charge");
+        }
+        Ok(())
+    }
 }
 
 #[inline]
@@ -403,6 +486,15 @@ fn nmrf_kind_and_slice(contrib: &TradeNmrfContribution) -> (NmrfBucketKind, &[f6
         TradeNmrfContribution::IdiosyncraticCsr(v) => (NmrfBucketKind::IdiosyncraticCsr, v),
         TradeNmrfContribution::IdiosyncraticEquity(v) => (NmrfBucketKind::IdiosyncraticEquity, v),
         TradeNmrfContribution::NonIdiosyncratic(v) => (NmrfBucketKind::NonIdiosyncratic, v),
+    }
+}
+
+impl<const Q: usize> PreparedFrtbCtpImaBnb<Q> {
+    fn scenario_trades(&self, scope: ImaScope, j: usize, period: usize) -> &[Vec<f64>] {
+        match scope {
+            ImaScope::All => &self.all_scope_blocks[j][period],
+            ImaScope::RiskClass(rc) => &self.risk_class_blocks[rc.index()][j][period],
+        }
     }
 }
 
@@ -787,6 +879,7 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
     }
 
     // Validate IMA trades, scenario blocks, desks, NMRF options, and 60-day history.
+    let m_c = try_basel_backtesting_multiplier(spec.bank_wide_var_99_exceptions)?;
     if spec.num_trades == 0 {
         return invalid_err("num_trades must be >= 1");
     }
@@ -849,7 +942,7 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
     }
 
     let mut seen_desk_ids = BTreeSet::new();
-    let mut assigned_trades = BTreeSet::new();
+    let mut trade_desk_bits = vec![0_u32; spec.num_trades];
     let mut eligible_desk_mask = 0_u32;
     let mut total_all_desks_sa = 0.0_f64;
 
@@ -887,7 +980,7 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
                     desk.desk_id, spec.num_trades
                 ));
             }
-            if !assigned_trades.insert(m) {
+            if std::mem::replace(&mut trade_desk_bits[m], 1 << d_idx) != 0 {
                 return invalid_err(format!(
                     "duplicate or overlapping trade index {m} on desk '{}'",
                     desk.desk_id
@@ -898,6 +991,9 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
             eligible_desk_mask |= 1_u32 << d_idx;
         }
         total_all_desks_sa += desk.standalone_sa_capital;
+    }
+    if trade_desk_bits.contains(&0) {
+        return invalid_err("every trade must be assigned to a desk");
     }
 
     let mut seen_nmrf_ids = BTreeSet::new();
@@ -964,7 +1060,15 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
             sum_i += imcc;
             sum_s += ses;
         }
-        Some((sum_i, sum_s))
+        // An unknown current observation can reach f64::MAX. Reserve room
+        // before evaluating either the active leaf or its enclosure.
+        let mut unit = 1.;
+        if !(f64::MAX + sum_i.max(sum_s)).is_finite() {
+            unit = 1. / 64.;
+            sum_i = prior.iter().map(|(i, _)| i * unit).sum();
+            sum_s = prior.iter().map(|(_, s)| s * unit).sum();
+        }
+        Some((sum_i, sum_s, unit))
     } else {
         None
     };
@@ -1073,41 +1177,36 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
         ctp_hedge_cost_ivs.push(cost_iv);
     }
 
-    // Precompile desk-level NMRF sums and validate non-negativity across all candidate desk masks.
-    let d_count = spec.desks.len();
+    // A desk can hold only one side of a hedge. Net elected trades in
+    // source order before validating the signed portfolio exposure.
     let b_count = spec.nmrf_options.len();
-    let mut desk_nmrf_sums = vec![vec![0.0_f64; b_count]; d_count];
-    for (d_idx, desk) in spec.desks.iter().enumerate() {
-        for (b_idx, opt) in spec.nmrf_options.iter().enumerate() {
-            let (_, slice) = nmrf_kind_and_slice(&opt.contribution);
-            let mut s = 0.0_f64;
-            for &m in &desk.trade_indices {
-                s += slice[m];
-            }
-            desk_nmrf_sums[d_idx][b_idx] = s;
-        }
-    }
-
+    let mut mask_nmrf = Vec::with_capacity(axes.desk_ima_masks.len());
+    let mut contributions = Vec::new();
     for &mask in &axes.desk_ima_masks {
-        if mask == 0 {
-            continue;
-        }
-        for (b_idx, opt) in spec.nmrf_options.iter().enumerate() {
-            let mut tot = 0.0_f64;
-            for (d_idx, row) in desk_nmrf_sums.iter().enumerate() {
-                if ((mask >> d_idx) & 1) == 1 {
-                    tot += row[b_idx];
+        let mut row = Vec::with_capacity(b_count);
+        for opt in &spec.nmrf_options {
+            let (_, slice) = nmrf_kind_and_slice(&opt.contribution);
+            contributions.clear();
+            for (&value, &bit) in slice.iter().zip(&trade_desk_bits) {
+                if mask & bit != 0 && value != 0. {
+                    contributions.push((ql_ad::ScaledJetCoeff::from_f64(1.), [value]));
                 }
             }
-            if tot < -1e-13 {
+            let total = ql_ad::sum_products(&contributions);
+            if !total.is_finite() {
+                return non_finite_err("NMRF stressed ES overflow");
+            }
+            if total < 0. {
                 return Err(FrtbCtpImaBnbError::ImaError(
                     BaselFrtbImaError::InvalidParameter(format!(
-                        "portfolio NMRF bucket '{}' stressed ES ({tot}) is negative on desk mask {mask:#x}",
+                        "portfolio NMRF bucket '{}' stressed ES ({total}) is negative on desk mask {mask:#x}",
                         opt.bucket_id
                     )),
                 ));
             }
+            row.push(total);
         }
+        mask_nmrf.push(row);
     }
 
     // Precompile desk mask SA / DRC_IMA / x_amber statistics.
@@ -1132,20 +1231,23 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
             }
         }
         let sa_elig_base = sa_green_base + sa_amber_base;
-        let x_amber = if sa_amber_base > 0.0 && sa_elig_base > IMA_DENOMINATOR_FLOOR {
+        if [sa_elig_base, drc_ima_base, sa_fallback_base]
+            .iter()
+            .any(|x| !x.is_finite())
+        {
+            return Err(FrtbCtpImaBnbError::NonFinite("desk mask capital".into()));
+        }
+        let x_amber = if sa_elig_base > 0.0 {
             sa_amber_base / sa_elig_base
         } else {
             0.0
         };
         desk_mask_stats.push(PrecompiledDeskMaskStats {
             mask,
-            sa_green_base,
-            sa_amber_base,
             sa_elig_base,
             x_amber,
             drc_ima_base,
             sa_fallback_base,
-            drc_plus_sa_fallback_base: drc_ima_base + sa_fallback_base,
         });
     }
 
@@ -1168,44 +1270,19 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
         nmrf_vendor_cost_ivs.push(v_iv);
     }
 
-    // Precompile 90-block per-desk base scenario losses and normalized NMRF migrated profiles.
-    let desk_block_losses: [[[Vec<Vec<f64>>; 3]; 5]; 6] = std::array::from_fn(|c| {
-        let scope = ImaScope::ALL[c];
-        std::array::from_fn(|j| {
-            std::array::from_fn(|p| {
-                let s_len = spec.risk_class_blocks[0][j][p].len();
-                let mut by_desk = vec![vec![0.0_f64; s_len]; d_count];
-                for (d_idx, desk) in spec.desks.iter().enumerate() {
-                    if !desk.plat_zone.is_ima_eligible() {
-                        continue;
-                    }
-                    match scope {
-                        ImaScope::All => {
-                            for rc_blocks in &spec.risk_class_blocks {
-                                let mat = &rc_blocks[j][p];
-                                for (dst, row) in by_desk[d_idx].iter_mut().zip(mat) {
-                                    let mut sum_t = 0.0_f64;
-                                    for &m in &desk.trade_indices {
-                                        sum_t += row[m];
-                                    }
-                                    *dst += sum_t;
-                                }
-                            }
-                        }
-                        ImaScope::RiskClass(rc_enum) => {
-                            let mat = &spec.risk_class_blocks[rc_enum.index()][j][p];
-                            for (dst, row) in by_desk[d_idx].iter_mut().zip(mat) {
-                                let mut sum_t = 0.0_f64;
-                                for &m in &desk.trade_indices {
-                                    sum_t += row[m];
-                                }
-                                *dst = sum_t;
-                            }
-                        }
-                    }
-                }
-                by_desk
-            })
+    // Match the winner attribution's all-risk row, with the original
+    // trade order retained until after the desk election.
+    let all_scope_blocks = std::array::from_fn(|j| {
+        std::array::from_fn(|pr| {
+            (0..spec.risk_class_blocks[0][j][pr].len())
+                .map(|s| {
+                    (0..spec.num_trades)
+                        .map(|m| {
+                            signed_total(spec.risk_class_blocks.iter().map(|rc| rc[j][pr][s][m]))
+                        })
+                        .collect()
+                })
+                .collect()
         })
     });
 
@@ -1255,29 +1332,24 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
 
         for (k, &hk) in hedge.iter().enumerate() {
             let quote = &spec.context.quotes[k];
-            let shifted_scalar = quote.raw_value + hk;
-            let u_scalar = shifted_scalar / quote.unit;
+            let (u_scalar, u_iv) = quote_interval(quote, hk);
             if !u_scalar.is_finite() {
                 return non_finite_err("quote pullback overflow");
             }
-            let u_iv = Iv::point(quote.raw_value)
-                .add(Iv::point(hk))
-                .div(Iv::point(quote.unit));
-            let u_sq = u_iv.square();
-            quad_iv = quad_iv.add(u_sq.mul(Iv::point(1.0e-6)));
-            ctp_diag_iv = ctp_diag_iv.add(u_sq.mul(Iv::point(ctp_quote_diag_weights[k])));
+            quad_iv = quad_iv.add(u_iv.weighted_square(1.0e-6));
+            ctp_diag_iv = ctp_diag_iv.add(u_iv.weighted_square(ctp_quote_diag_weights[k]));
             ctp_lin_iv = ctp_lin_iv.add(u_iv.mul(Iv::point(ctp_quote_lin_weights[k])));
-            ima_diag_iv = ima_diag_iv.add(u_sq.mul(Iv::point(ima_quote_diag_weights[k])));
+            ima_diag_iv = ima_diag_iv.add(u_iv.weighted_square(ima_quote_diag_weights[k]));
             ima_lin_iv = ima_lin_iv.add(u_iv.mul(Iv::point(ima_quote_lin_weights[k])));
             u_row.push(u_iv);
         }
 
         let psi_ctp_iv = Iv::point(1.0)
             .add(ctp_diag_iv)
-            .add(ctp_lin_iv.square().mul(Iv::point(1.5e-7)));
+            .add(ctp_lin_iv.weighted_square(1.5e-7));
         let psi_ima_iv = Iv::point(1.0)
             .add(ima_diag_iv)
-            .add(ima_lin_iv.square().mul(Iv::point(1.1e-7)));
+            .add(ima_lin_iv.weighted_square(1.1e-7));
 
         if matches!(psi_ctp_iv, Iv::Uncertified)
             || matches!(psi_ima_iv, Iv::Uncertified)
@@ -1293,14 +1365,12 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
     }
 
     let topology_digest = compute_topology_digest(spec, &axes);
-    let m_c = basel_backtesting_multiplier(spec.bank_wide_var_99_exceptions);
 
     Ok(PreparedFrtbCtpImaBnb {
         context: spec.context.clone(),
         ctp_drc: spec.ctp_drc.clone(),
         ctp_sbm: spec.ctp_sbm.clone(),
         ctp_hedges: spec.ctp_hedges.clone(),
-        ctp_hedge_unit_costs: spec.ctp_hedge_unit_costs.clone(),
         num_trades: spec.num_trades,
         risk_class_blocks: spec.risk_class_blocks.clone(),
         desks: spec.desks.clone(),
@@ -1314,7 +1384,6 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
         capital_cap: spec.capital_cap,
         cardinality,
         topology_digest,
-        eligible_desk_mask,
         total_all_desks_sa,
         ctp_raw_drc_sbm,
         ctp_hedge_costs,
@@ -1323,8 +1392,9 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
         nmrf_kinds,
         nmrf_vendor_costs,
         nmrf_vendor_cost_ivs,
-        desk_nmrf_sums,
-        desk_block_losses,
+        mask_nmrf,
+        trade_desk_bits,
+        all_scope_blocks,
         nmrf_migrated_profiles,
         ctp_quote_diag_weights,
         ctp_quote_lin_weights,
@@ -1439,31 +1509,23 @@ fn build_quote_factors_boxed<T: Real, const Q: usize>(
     quote_hedge: &[f64],
     seed_quote: impl Fn(f64, usize) -> T,
 ) -> Result<Box<QuoteFactors<T>>, FrtbCtpImaBnbError> {
-    let mut u = Vec::with_capacity(Q);
-    let mut hedge_quad = Box::new(T::zero());
+    let (u, hedge_quad) = build_quote_pullback::<T, Q>(&p.context, quote_hedge, seed_quote)
+        .map_err(|_| {
+            FrtbCtpImaBnbError::NonFinite("quote pullback overflow in leaf evaluation".into())
+        })?;
     let mut ctp_diag = Box::new(T::zero());
     let mut ctp_lin = Box::new(T::zero());
     let mut ima_diag = Box::new(T::zero());
     let mut ima_lin = Box::new(T::zero());
 
-    for (k, (&hk, quote)) in quote_hedge.iter().zip(p.context.quotes.iter()).enumerate() {
-        let qk = seed_quote(quote.raw_value, k);
-        let shifted = qk + T::from_f64(hk);
-        let uk = div_by_unit(shifted, quote.unit);
-        if !uk.all_lanes_finite() {
-            return non_finite_err("quote pullback overflow in leaf evaluation");
-        }
-        let u_sq = uk * uk;
-        *hedge_quad += u_sq * 1.0e-6;
-        *ctp_diag += u_sq * p.ctp_quote_diag_weights[k];
+    for (k, &uk) in u.iter().enumerate() {
+        *ctp_diag += weighted_square(uk, p.ctp_quote_diag_weights[k]);
         *ctp_lin += uk * p.ctp_quote_lin_weights[k];
-        *ima_diag += u_sq * p.ima_quote_diag_weights[k];
+        *ima_diag += weighted_square(uk, p.ima_quote_diag_weights[k]);
         *ima_lin += uk * p.ima_quote_lin_weights[k];
-        u.push(uk);
     }
-
-    let psi_ctp = T::one() + *ctp_diag + (*ctp_lin * *ctp_lin) * 1.5e-7;
-    let psi_ima = T::one() + *ima_diag + (*ima_lin * *ima_lin) * 1.1e-7;
+    let psi_ctp = T::one() + *ctp_diag + weighted_square(*ctp_lin, 1.5e-7);
+    let psi_ima = T::one() + *ima_diag + weighted_square(*ima_lin, 1.1e-7);
     if !psi_ctp.all_lanes_finite() || !psi_ima.all_lanes_finite() || !hedge_quad.all_lanes_finite()
     {
         return non_finite_err("non-finite quote scaling factor");
@@ -1480,52 +1542,42 @@ fn build_quote_factors_boxed<T: Real, const Q: usize>(
 /// Evaluates base `IMCC` (`psi_ima == 1.0`) for `(desk_ima_mask, nmrf_subscription_mask)`.
 fn eval_imcc_base_for_masks<const Q: usize>(
     p: &PreparedFrtbCtpImaBnb<Q>,
-    desk_mask: u32,
+    desk_idx: usize,
     nmrf_mask: u32,
 ) -> Result<f64, FrtbCtpImaBnbError> {
+    let desk_mask = p.axes.desk_ima_masks[desk_idx];
     if desk_mask == 0 {
-        return Ok(0.0);
+        return Ok(0.);
+    }
+    let mut migrated = [0.; u32::BITS as usize];
+    for (b_idx, opt) in p.nmrf_options.iter().enumerate() {
+        if nmrf_mask & (1 << b_idx) != 0 {
+            migrated[b_idx] = opt.modellable_imcc_impact_scale * p.mask_nmrf[desk_idx][b_idx];
+        }
     }
     let scenarios = Ima90BlockScenarioSet::from_fn(|scope, horizon, period| {
-        let c = scope.index();
         let j = horizon.index();
         let pr = period.index();
-        let s_len = p.risk_class_blocks[0][j][pr].len();
-        let mut losses = vec![0.0_f64; s_len];
-        for (d_idx, desk_losses) in p.desk_block_losses[c][j][pr].iter().enumerate() {
-            if ((desk_mask >> d_idx) & 1) == 1 {
-                for (dst, &src) in losses.iter_mut().zip(desk_losses) {
-                    *dst += src;
-                }
+        let rows = p.scenario_trades(scope, j, pr);
+        let mut losses: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                signed_total(
+                    row.iter()
+                        .zip(&p.trade_desk_bits)
+                        .filter_map(|(&x, &bit)| (desk_mask & bit != 0).then_some(x)),
+                )
+            })
+            .collect();
+        for (b_idx, (&amp, &kind)) in migrated.iter().zip(&p.nmrf_kinds).enumerate() {
+            if amp == 0.0
+                || matches!(scope, ImaScope::RiskClass(rc) if rc != kind.target_risk_class())
+            {
+                continue;
             }
-        }
-        if nmrf_mask != 0 {
-            for (b_idx, opt) in p.nmrf_options.iter().enumerate() {
-                if ((nmrf_mask >> b_idx) & 1) == 0 || opt.modellable_imcc_impact_scale == 0.0 {
-                    continue;
-                }
-                let rc_target = p.nmrf_kinds[b_idx].target_risk_class();
-                let matches_scope = match scope {
-                    ImaScope::All => true,
-                    ImaScope::RiskClass(rc) => rc == rc_target,
-                };
-                if !matches_scope {
-                    continue;
-                }
-                let mut active_exposure = 0.0_f64;
-                for (d_idx, row) in p.desk_nmrf_sums.iter().enumerate() {
-                    if ((desk_mask >> d_idx) & 1) == 1 {
-                        active_exposure += row[b_idx];
-                    }
-                }
-                if active_exposure == 0.0 {
-                    continue;
-                }
-                let amp = opt.modellable_imcc_impact_scale * active_exposure;
-                let profile = &p.nmrf_migrated_profiles[j][pr][b_idx];
-                for (dst, &phi) in losses.iter_mut().zip(profile) {
-                    *dst += amp * phi;
-                }
+            let profile = &p.nmrf_migrated_profiles[j][pr][b_idx];
+            for (dst, &phi) in losses.iter_mut().zip(profile) {
+                *dst += amp * phi;
             }
         }
         losses
@@ -1538,6 +1590,7 @@ fn eval_imcc_base_for_masks<const Q: usize>(
 
 #[derive(Clone, Copy, Debug)]
 struct ScalarLeafNumbers {
+    imcc_base: f64,
     objective: f64,
     total_regulatory_capital: f64,
     market_risk_capital: f64,
@@ -1593,8 +1646,8 @@ fn sub_real_boxed<T: Real>(a: &T, b: &T) -> Box<T> {
 }
 
 #[inline(never)]
-fn add_f64_div_boxed<T: Real>(a: &T, add_c: f64, div_c: f64) -> Box<T> {
-    Box::new((*a + T::from_f64(add_c)) / div_c)
+fn average_60_boxed<T: Real>(current: &T, prior: f64, unit: f64) -> Box<T> {
+    Box::new((*current * unit + T::from_f64(prior)) / (60. * unit))
 }
 
 #[inline(never)]
@@ -1632,13 +1685,7 @@ fn eval_ima_jets_boxed<T: Real, const Q: usize>(
         if ((nmrf_mask >> b_idx) & 1) == 1 {
             continue;
         }
-        let mut tot = 0.0_f64;
-        for (desk_i, row) in p.desk_nmrf_sums.iter().enumerate() {
-            if ((stats.mask >> desk_i) & 1) == 1 {
-                tot += row[b_idx];
-            }
-        }
-        let val = scale_real_boxed(psi_ima, tot.max(0.0));
+        let val = scale_real_boxed(psi_ima, p.mask_nmrf[d_idx][b_idx]);
         nmrf_buckets.push(match kind {
             NmrfBucketKind::IdiosyncraticCsr => NmrfStressBucket::IdiosyncraticCsr(*val),
             NmrfBucketKind::IdiosyncraticEquity => NmrfStressBucket::IdiosyncraticEquity(*val),
@@ -1656,9 +1703,9 @@ fn eval_ima_jets_boxed<T: Real, const Q: usize>(
             let mc_i = scale_real_boxed::<T>(imcc_current.as_ref(), p.m_c);
             add_real_boxed::<T>(mc_i.as_ref(), nmrf_ses_capital.as_ref())
         }
-        Some((sum_i, sum_s)) => {
-            let avg_i = add_f64_div_boxed::<T>(imcc_current.as_ref(), sum_i, 60.0);
-            let avg_s = add_f64_div_boxed::<T>(nmrf_ses_capital.as_ref(), sum_s, 60.0);
+        Some((sum_i, sum_s, unit)) => {
+            let avg_i = average_60_boxed::<T>(imcc_current.as_ref(), sum_i, unit);
+            let avg_s = average_60_boxed::<T>(nmrf_ses_capital.as_ref(), sum_s, unit);
             let mc_i = scale_real_boxed::<T>(avg_i.as_ref(), p.m_c);
             add_real_boxed::<T>(mc_i.as_ref(), avg_s.as_ref())
         }
@@ -1671,20 +1718,20 @@ fn eval_ima_jets_boxed<T: Real, const Q: usize>(
     };
 
     let sa_elig = scale_real_boxed::<T>(psi_ima, stats.sa_elig_base);
-    let amber_plat_surcharge_h = if stats.x_amber > 0.0 && sa_elig.val() > ima_c_a.val() {
-        let gap = sub_real_boxed::<T>(sa_elig.as_ref(), ima_c_a.as_ref());
+    let drc_ima_capital = scale_real_boxed::<T>(psi_ima, stats.drc_ima_base);
+    let ima = add_real_boxed::<T>(ima_c_a.as_ref(), drc_ima_capital.as_ref());
+    let amber_plat_surcharge_h = if stats.x_amber > 0.0 && sa_elig.val() > ima.val() {
+        let gap = sub_real_boxed::<T>(sa_elig.as_ref(), ima.as_ref());
         scale_real_boxed::<T>(gap.as_ref(), 0.5 * stats.x_amber)
     } else {
         Box::new(T::zero())
     };
-
-    let drc_ima_capital = scale_real_boxed::<T>(psi_ima, stats.drc_ima_base);
     let sa_fallback_capital = scale_real_boxed::<T>(psi_ima, stats.sa_fallback_base);
-    let acc1 = add_real_boxed::<T>(ima_c_a.as_ref(), amber_plat_surcharge_h.as_ref());
-    let acc2 = add_real_boxed::<T>(acc1.as_ref(), drc_ima_capital.as_ref());
-    let ima_acr_capital = add_real_boxed::<T>(acc2.as_ref(), sa_fallback_capital.as_ref());
+    let eligible = add_real_boxed::<T>(ima.as_ref(), amber_plat_surcharge_h.as_ref());
+    let ima_acr_capital = add_real_boxed::<T>(eligible.as_ref(), sa_fallback_capital.as_ref());
 
-    if !ima_acr_capital.all_lanes_finite()
+    if !sa_elig.all_lanes_finite()
+        || !ima_acr_capital.all_lanes_finite()
         || !ima_c_a.all_lanes_finite()
         || !amber_plat_surcharge_h.all_lanes_finite()
         || !nmrf_ses_capital.all_lanes_finite()
@@ -1724,17 +1771,8 @@ fn eval_qccp_leaf_boxed<T: Real, const Q: usize>(
     ) else {
         return Ok((None, QccpClearingFrtbCapStatus::NotApplicable));
     };
-    let rep = try_compute_qccp(&q_spec).map(Box::new).map_err(|e| {
-        map_qccp_err(
-            "QCCP leaf",
-            super::qccp_clearing_frtb_bnb::map_xva_leaf_err(e),
-        )
-    })?;
-    let cap_status = if rep.cap_applied {
-        QccpClearingFrtbCapStatus::CapApplied
-    } else {
-        QccpClearingFrtbCapStatus::NotCapped
-    };
+    let rep = eval_qccp_boxed(&q_spec).map_err(|e| map_qccp_err("QCCP leaf", e))?;
+    let cap_status = qccp_cap_status(rep.cap_applied);
     Ok((Some(rep), cap_status))
 }
 
@@ -1751,11 +1789,7 @@ fn check_leaf_scalar<const Q: usize>(
     let imcc_base = if let Some(&cached) = imcc_cache.get(&(idx.d, idx.n)) {
         cached
     } else {
-        let val = eval_imcc_base_for_masks(
-            p,
-            p.axes.desk_ima_masks[idx.d],
-            p.axes.nmrf_subscription_masks[idx.n],
-        )?;
+        let val = eval_imcc_base_for_masks(p, idx.d, p.axes.nmrf_subscription_masks[idx.n])?;
         imcc_cache.insert((idx.d, idx.n), val);
         val
     };
@@ -1782,7 +1816,7 @@ fn check_leaf_scalar<const Q: usize>(
 
     if let Some(cap) = p.capital_cap {
         let reg_bound = outward_bound(total_regulatory_capital)?;
-        if reg_bound.lo() > cap {
+        if total_regulatory_capital > cap {
             return Ok(ScalarLeafOutcome::CapInfeasible {
                 reg_cap_lo: reg_bound.lo(),
             });
@@ -1804,6 +1838,7 @@ fn check_leaf_scalar<const Q: usize>(
 
     Ok(ScalarLeafOutcome::Feasible(Box::new((
         ScalarLeafNumbers {
+            imcc_base,
             objective,
             total_regulatory_capital,
             market_risk_capital,
@@ -1974,14 +2009,37 @@ type ImaAttributionPair = (
 #[inline(never)]
 fn compute_ima_dag_attribution_boxed<const Q: usize>(
     p: &PreparedFrtbCtpImaBnb<Q>,
-    desk_mask: u32,
+    desk_idx: usize,
     nmrf_mask: u32,
     psi_ima_val: f64,
 ) -> Result<ImaAttributionPair, FrtbCtpImaBnbError> {
-    let mut active_trade = vec![false; p.num_trades];
+    let desk_mask = p.axes.desk_ima_masks[desk_idx];
+    let active = |m: usize| desk_mask & p.trade_desk_bits[m] != 0;
+
+    // Keep each migrated profile separate, as in the scalar ES calculation.
+    // Adding opposing large migrations to base trades can erase their losses.
+    // At zero net the two unit columns cancel and still record a marginal.
+    let mut columns = Vec::new();
+    for (b, opt) in p.nmrf_options.iter().enumerate() {
+        if nmrf_mask & (1 << b) == 0 || opt.modellable_imcc_impact_scale == 0. {
+            continue;
+        }
+        let net = p.mask_nmrf[desk_idx][b];
+        if net != 0. {
+            columns.push((b, net));
+        } else if nmrf_kind_and_slice(&opt.contribution)
+            .1
+            .iter()
+            .enumerate()
+            .any(|(m, &x)| active(m) && x != 0.)
+        {
+            columns.extend([(b, 1.), (b, -1.)]);
+        }
+    }
+    let num_trades = p.num_trades + columns.len();
     let mut desk_classifications = Vec::with_capacity(p.desks.len());
-    let mut trade_desk_sa = vec![vec![0.0_f64; p.desks.len()]; p.num_trades];
-    let mut trade_drc_ima = vec![0.0_f64; p.num_trades];
+    let mut trade_desk_sa = vec![vec![0.0_f64; p.desks.len()]; num_trades];
+    let mut trade_drc_ima = vec![0.0_f64; num_trades];
 
     for (d_idx, desk) in p.desks.iter().enumerate() {
         let elected_ima = ((desk_mask >> d_idx) & 1) == 1;
@@ -2004,9 +2062,6 @@ fn compute_ima_dag_attribution_boxed<const Q: usize>(
         for &m in &desk.trade_indices {
             trade_desk_sa[m][d_idx] = sa_per_trade;
             trade_drc_ima[m] = drc_per_trade;
-            if elected_ima {
-                active_trade[m] = true;
-            }
         }
     }
 
@@ -2015,34 +2070,21 @@ fn compute_ima_dag_attribution_boxed<const Q: usize>(
         std::array::from_fn(|j| {
             std::array::from_fn(|pr| {
                 let src_mat = &p.risk_class_blocks[rc][j][pr];
-                let s_len = src_mat.len();
-                let mut mat = vec![vec![0.0_f64; p.num_trades]; s_len];
-                for s in 0..s_len {
-                    for m in 0..p.num_trades {
-                        if active_trade[m] {
-                            mat[s][m] = src_mat[s][m];
+                let mut mat = vec![vec![0.; num_trades]; src_mat.len()];
+                for (dst, src) in mat.iter_mut().zip(src_mat) {
+                    for (m, &x) in src.iter().enumerate() {
+                        if active(m) {
+                            dst[m] = x;
                         }
                     }
                 }
-                if nmrf_mask != 0 {
-                    for (b_idx, opt) in p.nmrf_options.iter().enumerate() {
-                        if ((nmrf_mask >> b_idx) & 1) == 0
-                            || opt.modellable_imcc_impact_scale == 0.0
-                            || p.nmrf_kinds[b_idx].target_risk_class() != rc_enum
-                        {
-                            continue;
-                        }
-                        let (_, slice) = nmrf_kind_and_slice(&opt.contribution);
-                        let profile = &p.nmrf_migrated_profiles[j][pr][b_idx];
-                        let scale = opt.modellable_imcc_impact_scale;
-                        for (s, &phi) in profile.iter().enumerate() {
-                            let sp = scale * phi;
-                            for m in 0..p.num_trades {
-                                if active_trade[m] && slice[m] != 0.0 {
-                                    mat[s][m] += sp * slice[m];
-                                }
-                            }
-                        }
+                for (i, &(b, notional)) in columns.iter().enumerate() {
+                    if p.nmrf_kinds[b].target_risk_class() != rc_enum {
+                        continue;
+                    }
+                    let amp = p.nmrf_options[b].modellable_imcc_impact_scale * notional;
+                    for (row, &phi) in mat.iter_mut().zip(&p.nmrf_migrated_profiles[j][pr][b]) {
+                        row[p.num_trades + i] = amp * phi;
                     }
                 }
                 mat
@@ -2056,9 +2098,12 @@ fn compute_ima_dag_attribution_boxed<const Q: usize>(
             continue;
         }
         let (kind, slice) = nmrf_kind_and_slice(&opt.contribution);
-        let filtered: Vec<f64> = (0..p.num_trades)
-            .map(|m| if active_trade[m] { slice[m] } else { 0.0 })
-            .collect();
+        let mut filtered = vec![0.; num_trades];
+        for (m, &x) in slice.iter().enumerate() {
+            if active(m) {
+                filtered[m] = x;
+            }
+        }
         nmrf_buckets.push(match kind {
             NmrfBucketKind::IdiosyncraticCsr => TradeNmrfContribution::IdiosyncraticCsr(filtered),
             NmrfBucketKind::IdiosyncraticEquity => {
@@ -2074,8 +2119,8 @@ fn compute_ima_dag_attribution_boxed<const Q: usize>(
     };
 
     let book = ImaDagScenarioBook {
-        num_trades: p.num_trades,
-        trade_weights: Some(vec![psi_ima_val; p.num_trades]),
+        num_trades,
+        trade_weights: Some(vec![psi_ima_val; num_trades]),
         risk_class_blocks,
         all_scope_blocks: None,
         nmrf_buckets,
@@ -2090,14 +2135,66 @@ fn compute_ima_dag_attribution_boxed<const Q: usize>(
         enforce_75pct_gate: false,
     };
 
-    let dag_report = Box::new(attribute_frtb_ima_acr_dag(&book)?);
+    let mut dag_report = Box::new(attribute_frtb_ima_acr_dag(&book)?);
+    if !columns.is_empty() {
+        // Chain each common exposure derivative back into the original order.
+        let distribute = |values: &mut Vec<f64>| -> Result<(), FrtbCtpImaBnbError> {
+            let (trades, extra) = values.split_at_mut(p.num_trades);
+            for (m, dst) in trades.iter_mut().enumerate() {
+                if !active(m) {
+                    continue;
+                }
+                let allocated =
+                    columns
+                        .iter()
+                        .zip(extra.iter())
+                        .filter_map(|(&(b, amount), &value)| {
+                            if amount < 0. {
+                                return None;
+                            }
+                            let x = nmrf_kind_and_slice(&p.nmrf_options[b].contribution).1[m];
+                            Some(mul_ratio(value, x, amount))
+                        });
+                *dst = signed_total(std::iter::once(*dst).chain(allocated));
+                if !dst.is_finite() {
+                    return non_finite_err("IMA migrated trade attribution overflow");
+                }
+            }
+            values.truncate(p.num_trades);
+            Ok(())
+        };
+        distribute(&mut dag_report.trade_acr_attributions)?;
+        distribute(&mut dag_report.trade_imcc_current_attributions)?;
+        dag_report
+            .trade_ses_current_attributions
+            .truncate(p.num_trades);
+        for (idx, scope) in dag_report
+            .scope_ratio_trade_attributions
+            .iter_mut()
+            .enumerate()
+        {
+            distribute(scope)?;
+            dag_report.scope_ratio_cancellation_residuals[idx] =
+                signed_total(scope.iter().copied()).abs();
+        }
+        dag_report.euler_reconstruction_sum = signed_total(
+            dag_report
+                .trade_acr_attributions
+                .iter()
+                .copied()
+                .chain(std::iter::once(dag_report.frozen_prior_history_acr)),
+        );
+        dag_report.euler_conservation_residual =
+            (dag_report.euler_reconstruction_sum - dag_report.acr_total).abs();
+    }
     let mut desk_euler_attributions = Vec::with_capacity(p.desks.len());
     for (d_idx, desk) in p.desks.iter().enumerate() {
         let elected_ima = ((desk_mask >> d_idx) & 1) == 1;
-        let mut desk_euler = 0.0_f64;
-        for &m in &desk.trade_indices {
-            desk_euler += dag_report.trade_acr_attributions[m];
-        }
+        let desk_euler = signed_total(
+            desk.trade_indices
+                .iter()
+                .map(|&m| dag_report.trade_acr_attributions[m]),
+        );
         desk_euler_attributions.push((
             desk.desk_id.clone(),
             desk.plat_zone,
@@ -2183,7 +2280,6 @@ fn lift_scalar_to_dual_winner<const Q: usize>(
     decision: FrtbCtpImaDecision,
     scalar: ScalarLeafNumbers,
     enclosures: ScalarLeafEnclosures,
-    imcc_base: f64,
 ) -> Result<BoxedWinner<Q>, FrtbCtpImaBnbError> {
     let qf = build_quote_factors_boxed::<Dual2<Q>, Q>(
         p,
@@ -2196,7 +2292,7 @@ fn lift_scalar_to_dual_winner<const Q: usize>(
         p,
         idx.d,
         decision.nmrf_subscription_mask,
-        imcc_base,
+        scalar.imcc_base,
         &qf.psi_ima,
     )?;
     symmetrize_jet(&mut ima_jets.ima_acr_capital);
@@ -2237,12 +2333,11 @@ fn lift_scalar_to_dual_winner<const Q: usize>(
     let psi_ima_val = qf.psi_ima.val;
     drop(qf);
 
-    let (dag_box, desk_euler_attributions) = compute_ima_dag_attribution_boxed(
-        p,
-        decision.desk_ima_mask,
-        decision.nmrf_subscription_mask,
-        psi_ima_val,
-    )?;
+    let (dag_box, desk_euler_attributions) =
+        compute_ima_dag_attribution_boxed(p, idx.d, decision.nmrf_subscription_mask, psi_ima_val)?;
+    if !valid_acr_euler(&dag_box, scalar.ima_acr_capital) {
+        return invalid_err("winner IMA DAG Euler conservation residual out of tolerance");
+    }
 
     let bits_equal = canonical_f64_bits(objective.val) == canonical_f64_bits(scalar.objective)
         && canonical_f64_bits(total_regulatory_capital.val)
@@ -2450,14 +2545,10 @@ struct ImaDnBaseEnclosure {
     has_nonzero_mask: bool,
     imcc_base: Iv,
     nmrf_bucket_bases: Vec<(NmrfBucketKind, Iv)>,
-    sa_g_lo: f64,
-    sa_g_hi: f64,
-    sa_a_lo: f64,
-    sa_a_hi: f64,
-    sa_elig_lo: f64,
-    sa_elig_hi: f64,
-    drc_plus_fb_lo: f64,
-    drc_plus_fb_hi: f64,
+    x_amber: Iv,
+    sa_elig: Iv,
+    drc: Iv,
+    fallback: Iv,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2471,7 +2562,6 @@ pub(super) struct SubtreeBounds {
 pub(super) struct BnbScratch {
     qccp: IvScratch,
     loss_intervals: Vec<(f64, f64)>,
-    ctp_box_cache: BTreeMap<(usize, usize), (Iv, Iv)>,
     ima_dn_cache: BTreeMap<(usize, usize, usize, usize), ImaDnBaseEnclosure>,
     imcc_leaf_cache: BTreeMap<(usize, usize), f64>,
 }
@@ -2481,35 +2571,10 @@ impl BnbScratch {
         Self {
             qccp: IvScratch::new(q),
             loss_intervals: Vec::with_capacity(64),
-            ctp_box_cache: BTreeMap::new(),
             ima_dn_cache: BTreeMap::new(),
             imcc_leaf_cache: BTreeMap::new(),
         }
     }
-}
-
-fn ctp_enclosure_for_range<const Q: usize>(
-    p: &PreparedFrtbCtpImaBnb<Q>,
-    c_range: Range<usize>,
-    cache: &mut BTreeMap<(usize, usize), (Iv, Iv)>,
-) -> Result<(Iv, Iv), FrtbCtpImaBnbError> {
-    let key = (c_range.start, c_range.end);
-    if let Some(&cached) = cache.get(&key) {
-        return Ok(cached);
-    }
-    let h_len = p.ctp_hedges.len();
-    let mut lot_bounds = vec![(f64::INFINITY, f64::NEG_INFINITY); h_len];
-    for lots in &p.axes.ctp_hedge_lots[c_range] {
-        for (bnd, &v) in lot_bounds.iter_mut().zip(lots) {
-            bnd.0 = bnd.0.min(v);
-            bnd.1 = bnd.1.max(v);
-        }
-    }
-    let ((drc_lo, drc_hi), (sbm_lo, sbm_hi)) =
-        enclose_ctp_drc_and_sbm_interval(&p.ctp_drc, &p.ctp_sbm, &p.ctp_hedges, &lot_bounds)?;
-    let pair = (Iv::raw(drc_lo, drc_hi), Iv::raw(sbm_lo, sbm_hi));
-    cache.insert(key, pair);
-    Ok(pair)
 }
 
 fn ima_dn_enclosure_for_ranges<const Q: usize>(
@@ -2527,33 +2592,43 @@ fn ima_dn_enclosure_for_ranges<const Q: usize>(
     let mut has_nonzero_mask = false;
     let mut desk_and = u32::MAX;
     let mut desk_or = 0_u32;
+    let mut exposures = [Iv::point(0.); u32::BITS as usize];
 
-    let mut sa_g_lo = f64::INFINITY;
-    let mut sa_g_hi = f64::NEG_INFINITY;
-    let mut sa_a_lo = f64::INFINITY;
-    let mut sa_a_hi = f64::NEG_INFINITY;
-    let mut sa_elig_lo = f64::INFINITY;
-    let mut sa_elig_hi = f64::NEG_INFINITY;
-    let mut drc_plus_fb_lo = f64::INFINITY;
-    let mut drc_plus_fb_hi = f64::NEG_INFINITY;
-
+    let mut x_amber = Iv::point(0.0);
+    let mut sa_elig = Iv::point(0.0);
+    let mut drc = Iv::point(0.0);
+    let mut fallback = Iv::point(0.0);
     for d_pos in d_range {
         let st = p.desk_mask_stats[d_pos];
         if st.mask == 0 {
             has_zero_mask = true;
             continue;
         }
-        has_nonzero_mask = true;
         desk_and &= st.mask;
         desk_or |= st.mask;
-        sa_g_lo = sa_g_lo.min(st.sa_green_base);
-        sa_g_hi = sa_g_hi.max(st.sa_green_base);
-        sa_a_lo = sa_a_lo.min(st.sa_amber_base);
-        sa_a_hi = sa_a_hi.max(st.sa_amber_base);
-        sa_elig_lo = sa_elig_lo.min(st.sa_elig_base);
-        sa_elig_hi = sa_elig_hi.max(st.sa_elig_base);
-        drc_plus_fb_lo = drc_plus_fb_lo.min(st.drc_plus_sa_fallback_base);
-        drc_plus_fb_hi = drc_plus_fb_hi.max(st.drc_plus_sa_fallback_base);
+        for (target, &v) in exposures.iter_mut().zip(&p.mask_nmrf[d_pos]) {
+            *target = if has_nonzero_mask {
+                target.hull(Iv::point(v))
+            } else {
+                Iv::point(v)
+            };
+        }
+        // These are precomputed mask constants. Enclose their actual
+        // ranges, including the Amber share, without recomputing ratios.
+        for (bound, value) in [
+            (&mut x_amber, st.x_amber),
+            (&mut sa_elig, st.sa_elig_base),
+            (&mut drc, st.drc_ima_base),
+            (&mut fallback, st.sa_fallback_base),
+        ] {
+            let point = Iv::point(value);
+            *bound = if has_nonzero_mask {
+                bound.hull(point)
+            } else {
+                point
+            };
+        }
+        has_nonzero_mask = true;
     }
 
     if !has_nonzero_mask {
@@ -2562,14 +2637,10 @@ fn ima_dn_enclosure_for_ranges<const Q: usize>(
             has_nonzero_mask: false,
             imcc_base: Iv::point(0.0),
             nmrf_bucket_bases: Vec::new(),
-            sa_g_lo: 0.0,
-            sa_g_hi: 0.0,
-            sa_a_lo: 0.0,
-            sa_a_hi: 0.0,
-            sa_elig_lo: 0.0,
-            sa_elig_hi: 0.0,
-            drc_plus_fb_lo: p.total_all_desks_sa,
-            drc_plus_fb_hi: p.total_all_desks_sa,
+            x_amber,
+            sa_elig,
+            drc,
+            fallback,
         };
         scratch.ima_dn_cache.insert(key, enc.clone());
         return Ok(enc);
@@ -2598,34 +2669,24 @@ fn ima_dn_enclosure_for_ranges<const Q: usize>(
                 scratch.loss_intervals.clear();
                 scratch.loss_intervals.resize(s_len, (0.0, 0.0));
 
-                for (d_idx, base_vec) in p.desk_block_losses[c][j][pr].iter().enumerate() {
-                    let can_be_on = ((desk_or >> d_idx) & 1) == 1;
-                    if !can_be_on {
-                        continue;
-                    }
-                    let always_on = ((desk_and >> d_idx) & 1) == 1;
-                    for (s, slot) in scratch.loss_intervals.iter_mut().enumerate() {
-                        let v = base_vec[s];
-                        if v == 0.0 {
+                let rows = p.scenario_trades(scope, j, pr);
+                for (slot, row) in scratch.loss_intervals.iter_mut().zip(rows) {
+                    for (&value, &bit) in row.iter().zip(&p.trade_desk_bits) {
+                        if value == 0. || desk_or & bit == 0 {
                             continue;
                         }
-                        let (lo, hi) = *slot;
-                        let (new_lo, new_hi) = if always_on {
-                            (
-                                add_down_f64(lo, v).unwrap_or(f64::NEG_INFINITY),
-                                add_up_f64(hi, v).unwrap_or(f64::INFINITY),
-                            )
-                        } else if v > 0.0 {
-                            (lo, add_up_f64(hi, v).unwrap_or(f64::INFINITY))
-                        } else {
-                            (add_down_f64(lo, v).unwrap_or(f64::NEG_INFINITY), hi)
-                        };
-                        *slot = (new_lo, new_hi);
+                        let always = desk_and & bit != 0;
+                        if always || value < 0. {
+                            slot.0 = add_down_f64(slot.0, value).unwrap_or(f64::NEG_INFINITY);
+                        }
+                        if always || value > 0. {
+                            slot.1 = add_up_f64(slot.1, value).unwrap_or(f64::INFINITY);
+                        }
                     }
                 }
 
                 if nmrf_or != 0 {
-                    for b_idx in 0..b_count {
+                    for (b_idx, &base) in exposures[..b_count].iter().enumerate() {
                         let sub_can = ((nmrf_or >> b_idx) & 1) == 1;
                         let scale = p.nmrf_options[b_idx].modellable_imcc_impact_scale;
                         if !sub_can || scale == 0.0 {
@@ -2642,29 +2703,12 @@ fn ima_dn_enclosure_for_ranges<const Q: usize>(
                         let sub_always = ((nmrf_and >> b_idx) & 1) == 1;
                         let profile = &p.nmrf_migrated_profiles[j][pr][b_idx];
 
-                        // Bound active desk exposure `E_b(mask_d)` across nonzero desk masks.
-                        let mut exp_lo = 0.0_f64;
-                        let mut exp_hi = 0.0_f64;
-                        for (d_idx, sums_row) in p.desk_nmrf_sums.iter().enumerate() {
-                            if ((desk_or >> d_idx) & 1) == 0 {
-                                continue;
-                            }
-                            let always_on = ((desk_and >> d_idx) & 1) == 1;
-                            let dv = sums_row[b_idx];
-                            if always_on {
-                                exp_lo = add_down_f64(exp_lo, dv).unwrap_or(f64::NEG_INFINITY);
-                                exp_hi = add_up_f64(exp_hi, dv).unwrap_or(f64::INFINITY);
-                            } else if dv > 0.0 {
-                                exp_hi = add_up_f64(exp_hi, dv).unwrap_or(f64::INFINITY);
-                            } else if dv < 0.0 {
-                                exp_lo = add_down_f64(exp_lo, dv).unwrap_or(f64::NEG_INFINITY);
-                            }
-                        }
-                        if !sub_always {
-                            exp_lo = exp_lo.min(0.0);
-                            exp_hi = exp_hi.max(0.0);
-                        }
-                        let amp_iv = Iv::raw(exp_lo, exp_hi).mul(Iv::point(scale));
+                        let exposure = if sub_always {
+                            base
+                        } else {
+                            base.hull(Iv::point(0.))
+                        };
+                        let amp_iv = exposure.mul(Iv::point(scale));
                         let Iv::Finite { lo: a_lo, hi: a_hi } = amp_iv else {
                             return non_finite_err("migrated NMRF amplitude interval overflow");
                         };
@@ -2717,15 +2761,15 @@ fn ima_dn_enclosure_for_ranges<const Q: usize>(
             scope_imcc[c] = Iv::Uncertified;
             continue;
         };
-        let ratio_iv = if rc_hi <= IMA_DENOMINATOR_FLOOR {
+        let ratio_iv = if rc_hi == 0.0 || fc_hi == 0.0 {
             Iv::point(1.0)
-        } else if rc_lo > IMA_DENOMINATOR_FLOOR {
+        } else if rc_lo > 0.0 {
             let r_lo = (fc_lo / rc_hi).next_down().max(1.0);
             let r_hi = (fc_hi / rc_lo).next_up().max(1.0);
             Iv::raw(r_lo, r_hi)
         } else {
-            let r_hi = (fc_hi / IMA_DENOMINATOR_FLOOR).next_up().max(1.0);
-            Iv::raw(1.0, r_hi)
+            // This box includes a zero baseline and positive values arbitrarily near it.
+            Iv::Uncertified
         };
         scope_imcc[c] = rs.mul(ratio_iv);
     }
@@ -2746,29 +2790,11 @@ fn ima_dn_enclosure_for_ranges<const Q: usize>(
             continue;
         }
         let maybe_sub = ((nmrf_or >> b_idx) & 1) == 1;
-        let mut b_lo = 0.0_f64;
-        let mut b_hi = 0.0_f64;
-        for (d_idx, sums_row) in p.desk_nmrf_sums.iter().enumerate() {
-            if ((desk_or >> d_idx) & 1) == 0 {
-                continue;
-            }
-            let always_on = ((desk_and >> d_idx) & 1) == 1;
-            let dv = sums_row[b_idx];
-            if always_on {
-                b_lo = add_down_f64(b_lo, dv).unwrap_or(f64::NEG_INFINITY);
-                b_hi = add_up_f64(b_hi, dv).unwrap_or(f64::INFINITY);
-            } else if dv > 0.0 {
-                b_hi = add_up_f64(b_hi, dv).unwrap_or(f64::INFINITY);
-            } else if dv < 0.0 {
-                b_lo = add_down_f64(b_lo, dv).unwrap_or(f64::NEG_INFINITY);
-            }
-        }
-        b_lo = b_lo.max(0.0);
-        b_hi = b_hi.max(0.0);
+        let mut exposure = iv_max_zero(exposures[b_idx]);
         if maybe_sub {
-            b_lo = 0.0;
+            exposure = exposure.hull(Iv::point(0.));
         }
-        nmrf_bucket_bases.push((kind, Iv::raw(b_lo, b_hi)));
+        nmrf_bucket_bases.push((kind, exposure));
     }
 
     let enc = ImaDnBaseEnclosure {
@@ -2776,47 +2802,13 @@ fn ima_dn_enclosure_for_ranges<const Q: usize>(
         has_nonzero_mask: true,
         imcc_base,
         nmrf_bucket_bases,
-        sa_g_lo,
-        sa_g_hi,
-        sa_a_lo,
-        sa_a_hi,
-        sa_elig_lo,
-        sa_elig_hi,
-        drc_plus_fb_lo,
-        drc_plus_fb_hi,
+        x_amber,
+        sa_elig,
+        drc,
+        fallback,
     };
     scratch.ima_dn_cache.insert(key, enc.clone());
     Ok(enc)
-}
-
-#[inline]
-fn eval_c_a_plus_amber_h_down(c_lo: f64, s_lo: f64, x_lo: f64) -> Option<f64> {
-    if !c_lo.is_finite() || !s_lo.is_finite() || !x_lo.is_finite() {
-        return None;
-    }
-    if x_lo <= 0.0 || s_lo <= c_lo {
-        return Some(c_lo);
-    }
-    let gap = (s_lo - c_lo).next_down().max(0.0);
-    let half_x = (0.5 * x_lo).next_down().max(0.0);
-    let h = (half_x * gap).next_down().max(0.0);
-    let sum = (c_lo + h).next_down().next_down();
-    sum.is_finite().then_some(sum.max(c_lo))
-}
-
-#[inline]
-fn eval_c_a_plus_amber_h_up(c_hi: f64, s_hi: f64, x_hi: f64) -> Option<f64> {
-    if !c_hi.is_finite() || !s_hi.is_finite() || !x_hi.is_finite() {
-        return None;
-    }
-    if x_hi <= 0.0 || s_hi <= c_hi {
-        return Some(c_hi);
-    }
-    let gap = (s_hi - c_hi).next_up().max(0.0);
-    let half_x = (0.5 * x_hi).next_up();
-    let h = (half_x * gap).next_up();
-    let sum = (c_hi + h).next_up().next_up();
-    sum.is_finite().then_some(sum)
 }
 
 fn iv_eval_ima_acr_on_box<const Q: usize>(
@@ -2863,61 +2855,24 @@ fn iv_eval_ima_acr_on_box<const Q: usize>(
     let current_iv = imcc_iv.add(ses_iv);
     let rolling_iv = match p.prior_59_sums {
         None => imcc_iv.mul(Iv::point(p.m_c)).add(ses_iv),
-        Some((sum_i, sum_s)) => {
-            let avg_i = imcc_iv.add(Iv::point(sum_i)).div(Iv::point(60.0));
-            let avg_s = ses_iv.add(Iv::point(sum_s)).div(Iv::point(60.0));
+        Some((sum_i, sum_s, unit)) => {
+            let avg_i = imcc_iv
+                .mul(Iv::point(unit))
+                .add(Iv::point(sum_i))
+                .div(Iv::point(60. * unit));
+            let avg_s = ses_iv
+                .mul(Iv::point(unit))
+                .add(Iv::point(sum_s))
+                .div(Iv::point(60. * unit));
             avg_i.mul(Iv::point(p.m_c)).add(avg_s)
         }
     };
     let c_a_iv = current_iv.max_val(rolling_iv);
 
-    // Exact monotone bounds on `x_amber = SA_A / (SA_G + SA_A)`:
-    // `x_amber_lo` uses `(SA_A_lo, SA_G_hi)`, `x_amber_hi` uses `(SA_A_hi, SA_G_lo)`.
-    let x_amber_lo = if dn_enc.sa_a_lo <= 0.0 {
-        0.0
-    } else {
-        let denom_hi = (dn_enc.sa_g_hi + dn_enc.sa_a_lo).next_up();
-        if denom_hi <= IMA_DENOMINATOR_FLOOR || !denom_hi.is_finite() {
-            0.0
-        } else {
-            (dn_enc.sa_a_lo / denom_hi).next_down().clamp(0.0, 1.0)
-        }
-    };
-    let x_amber_hi = if dn_enc.sa_a_hi <= 0.0 {
-        0.0
-    } else if dn_enc.sa_g_lo <= 0.0 {
-        1.0
-    } else {
-        let denom_lo = (dn_enc.sa_g_lo + dn_enc.sa_a_hi)
-            .next_down()
-            .max(f64::MIN_POSITIVE);
-        (dn_enc.sa_a_hi / denom_lo).next_up().clamp(0.0, 1.0)
-    };
-
-    let sa_elig_iv = Iv::raw(dn_enc.sa_elig_lo, dn_enc.sa_elig_hi).mul(psi_ima_iv);
-
-    let c_a_plus_h_iv = match (c_a_iv, sa_elig_iv) {
-        (Iv::Finite { lo: c_lo, hi: c_hi }, Iv::Finite { lo: s_lo, hi: s_hi }) => {
-            let h_iv = Iv::point(0.5)
-                .mul(Iv::raw(x_amber_lo, x_amber_hi))
-                .mul(iv_max_zero(sa_elig_iv.sub(c_a_iv)));
-            let direct = c_a_iv.add(h_iv);
-            match (
-                eval_c_a_plus_amber_h_down(c_lo, s_lo, x_amber_lo),
-                eval_c_a_plus_amber_h_up(c_hi, s_hi, x_amber_hi),
-                direct,
-            ) {
-                (Some(m_lo), Some(m_hi), Iv::Finite { lo: d_lo, hi: d_hi }) => {
-                    Iv::raw(d_lo.max(m_lo), d_hi.min(m_hi).max(d_lo.max(m_lo)))
-                }
-                _ => direct,
-            }
-        }
-        _ => Iv::Uncertified,
-    };
-
-    let drc_fb_iv = Iv::raw(dn_enc.drc_plus_fb_lo, dn_enc.drc_plus_fb_hi).mul(psi_ima_iv);
-    let nz_acr = c_a_plus_h_iv.add(drc_fb_iv);
+    let ima = c_a_iv.add(dn_enc.drc.mul(psi_ima_iv));
+    let sa_elig = dn_enc.sa_elig.mul(psi_ima_iv);
+    let h = iv_max_zero(sa_elig.sub(ima)).mul(Iv::point(0.5).mul(dn_enc.x_amber));
+    let nz_acr = ima.add(h).add(dn_enc.fallback.mul(psi_ima_iv));
 
     if dn_enc.has_zero_mask {
         nz_acr.hull(zero_mask_acr)
@@ -2947,13 +2902,30 @@ pub(super) fn iv_eval_box<const Q: usize>(
         }
     }
 
-    // 2. CTP DRC + CsrSecCtp SbM interval scaled by `psi_ctp_iv`.
-    let (ctp_drc_base, ctp_sbm_base) =
-        ctp_enclosure_for_range(p, b.c.clone(), &mut scratch.ctp_box_cache)?;
-    let ctp_iv = ctp_drc_base.add(ctp_sbm_base).mul(psi_ctp_iv);
+    // 2. Keep each prepared DRC/SbM pair together and scale in the leaf's order.
+    let charge = |(drc, sbm)| {
+        psi_ctp_iv
+            .mul(Iv::point(drc))
+            .add(psi_ctp_iv.mul(Iv::point(sbm)))
+    };
+    let mut ctp_iv = charge(p.ctp_raw_drc_sbm[b.c.start]);
+    let mut ctp_cost_iv = p.ctp_hedge_cost_ivs[b.c.start];
+    for i in (b.c.start + 1)..b.c.end {
+        ctp_iv = ctp_iv.hull(charge(p.ctp_raw_drc_sbm[i]));
+        ctp_cost_iv = ctp_cost_iv.hull(p.ctp_hedge_cost_ivs[i]);
+    }
 
     // 3. IMA ACR interval over `(b.d, b.n)` scaled by `psi_ima_iv`.
-    let dn_enc = ima_dn_enclosure_for_ranges(p, b.d.clone(), b.n.clone(), scratch)?;
+    // A trial bound can overflow before offsetting trades net. Descend
+    // without pruning and leave genuine price errors to the checked leaf.
+    let dn_enc = match ima_dn_enclosure_for_ranges(p, b.d.clone(), b.n.clone(), scratch) {
+        Ok(enc) => enc,
+        Err(
+            FrtbCtpImaBnbError::NonFinite(_)
+            | FrtbCtpImaBnbError::ImaError(BaselFrtbImaError::NonFiniteInput(_)),
+        ) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let ima_acr_iv = iv_eval_ima_acr_on_box(p, &dn_enc, psi_ima_iv);
 
     let market_risk_iv = ctp_iv.add(ima_acr_iv);
@@ -2990,19 +2962,13 @@ pub(super) fn iv_eval_box<const Q: usize>(
     let reg_cap_iv = market_risk_iv.add(qccp_iv);
 
     // 5. Execution & vendor subscription costs.
-    let mut ctp_cost_iv = p.ctp_hedge_cost_ivs[b.c.start];
-    for &iv in &p.ctp_hedge_cost_ivs[(b.c.start + 1)..b.c.end] {
-        ctp_cost_iv = ctp_cost_iv.hull(iv);
-    }
     let mut nmrf_cost_iv = p.nmrf_vendor_cost_ivs[b.n.start];
     for &iv in &p.nmrf_vendor_cost_ivs[(b.n.start + 1)..b.n.end] {
         nmrf_cost_iv = nmrf_cost_iv.hull(iv);
     }
 
-    let obj_iv = reg_cap_iv
-        .add(ctp_cost_iv)
-        .add(nmrf_cost_iv)
-        .add(hedge_quad_iv);
+    let fixed_cost = ctp_cost_iv.add(nmrf_cost_iv);
+    let obj_iv = reg_cap_iv.add(hedge_quad_iv.add(fixed_cost));
 
     match (reg_cap_iv, obj_iv) {
         (
@@ -3045,7 +3011,6 @@ pub(super) fn check_leaf_scalar_totals<const Q: usize>(
 
 struct BnbSearchState {
     visited_leaves: usize,
-    pruned_leaves: usize,
     pruned_by_cap: usize,
     pruned_by_bound: usize,
     global_lo: Option<f64>,
@@ -3076,18 +3041,15 @@ impl BnbSearchState {
             && b.reg_cap_lo > cap
         {
             self.fold_lo(b.reg_cap_lo);
-            self.pruned_leaves += leaf_count;
             self.pruned_by_cap += leaf_count;
             return true;
         }
-        if let Some((best_rank, _, best_nums, _)) = &self.best_scalar {
-            let _ = best_rank;
-            if canon_f64_cmp(b.obj_lo, best_nums.objective) == Ordering::Greater {
-                self.fold_lo(b.obj_lo);
-                self.pruned_leaves += leaf_count;
-                self.pruned_by_bound += leaf_count;
-                return true;
-            }
+        if let Some((_, _, best_nums, _)) = &self.best_scalar
+            && canon_f64_cmp(b.obj_lo, best_nums.objective) == Ordering::Greater
+        {
+            self.fold_lo(b.obj_lo);
+            self.pruned_by_bound += leaf_count;
+            return true;
         }
         false
     }
@@ -3179,7 +3141,6 @@ pub fn solve_frtb_ctp_ima_bnb<const Q: usize>(
 
     let mut state = BnbSearchState {
         visited_leaves: 0,
-        pruned_leaves: 0,
         pruned_by_cap: 0,
         pruned_by_bound: 0,
         global_lo: None,
@@ -3192,51 +3153,21 @@ pub fn solve_frtb_ctp_ima_bnb<const Q: usize>(
 
     let boxed_winner = if let Some((rank, idx, numbers, enclosures)) = state.best_scalar {
         let decision = build_decision(prepared, idx, rank);
-        let imcc_base = match state.scratch.imcc_leaf_cache.get(&(idx.d, idx.n)) {
-            Some(&v) => v,
-            None => eval_imcc_base_for_masks(
-                prepared,
-                decision.desk_ima_mask,
-                decision.nmrf_subscription_mask,
-            )?,
-        };
         Some(lift_scalar_to_dual_winner(
-            prepared, idx, decision, numbers, enclosures, imcc_base,
+            prepared, idx, decision, numbers, enclosures,
         )?)
     } else {
         None
     };
 
-    let status = if boxed_winner.is_some() {
-        QccpClearingFrtbSearchStatus::GlobalGridOptimum
-    } else {
-        QccpClearingFrtbSearchStatus::InfeasibleGrid
-    };
-    let cap_status = match &boxed_winner {
-        None => QccpClearingFrtbCapStatus::CapInfeasible,
-        Some(bw) if bw.cap_status == QccpClearingFrtbCapStatus::CapApplied => {
-            QccpClearingFrtbCapStatus::CapApplied
-        }
-        Some(_) if prepared.capital_cap.is_some() => QccpClearingFrtbCapStatus::NotCapped,
-        Some(bw) => bw.cap_status,
-    };
-    let incumbent_enclosure = boxed_winner.as_ref().map(|bw| bw.enclosures.interval_proof);
-
-    Ok(FrtbCtpImaBnbReport {
-        context: prepared.context.clone(),
-        status,
-        cap_status,
-        winner: boxed_winner.map(unbox_winner),
-        full_cardinality: prepared.cardinality,
-        visited_leaves: state.visited_leaves,
-        pruned_leaves: state.pruned_leaves,
-        pruned_by_cap: state.pruned_by_cap,
-        pruned_by_bound: state.pruned_by_bound,
-        search_domain_lower_bound: state.global_lo,
-        incumbent_enclosure,
-        topology_digest: prepared.topology_digest,
-        proof_scope: FRTB_CTP_IMA_PROOF_SCOPE,
-    })
+    Ok(finish_report(
+        prepared,
+        boxed_winner,
+        state.visited_leaves,
+        state.pruned_by_cap,
+        state.pruned_by_bound,
+        state.global_lo,
+    ))
 }
 
 #[inline(never)]
@@ -3251,9 +3182,8 @@ fn eval_exhaustive_leaf_boxed<const Q: usize>(
         ScalarLeafOutcome::Feasible(boxed) => {
             let (numbers, enclosures) = *boxed;
             let decision = build_decision(p, idx, rank);
-            let imcc_base = imcc_cache[&(idx.d, idx.n)];
             Ok(Ok(lift_scalar_to_dual_winner(
-                p, idx, decision, numbers, enclosures, imcc_base,
+                p, idx, decision, numbers, enclosures,
             )?))
         }
     }
@@ -3295,36 +3225,48 @@ pub fn solve_frtb_ctp_ima_exhaustive<const Q: usize>(
         }
     }
 
+    Ok(finish_report(
+        prepared,
+        best,
+        prepared.cardinality,
+        0,
+        0,
+        global_lo,
+    ))
+}
+
+#[inline(never)]
+fn finish_report<const Q: usize>(
+    prepared: &PreparedFrtbCtpImaBnb<Q>,
+    best: Option<BoxedWinner<Q>>,
+    visited_leaves: usize,
+    pruned_by_cap: usize,
+    pruned_by_bound: usize,
+    global_lo: Option<f64>,
+) -> FrtbCtpImaBnbReport<Q> {
     let status = if best.is_some() {
         QccpClearingFrtbSearchStatus::GlobalGridOptimum
     } else {
         QccpClearingFrtbSearchStatus::InfeasibleGrid
     };
-    let cap_status = match &best {
-        None => QccpClearingFrtbCapStatus::CapInfeasible,
-        Some(bw) if bw.cap_status == QccpClearingFrtbCapStatus::CapApplied => {
-            QccpClearingFrtbCapStatus::CapApplied
-        }
-        Some(_) if prepared.capital_cap.is_some() => QccpClearingFrtbCapStatus::NotCapped,
-        Some(bw) => bw.cap_status,
-    };
+    let cap_status = prepared.report_cap_status(best.as_ref().map(|w| w.cap_status));
     let incumbent_enclosure = best.as_ref().map(|bw| bw.enclosures.interval_proof);
 
-    Ok(FrtbCtpImaBnbReport {
+    FrtbCtpImaBnbReport {
         context: prepared.context.clone(),
         status,
         cap_status,
         winner: best.map(unbox_winner),
         full_cardinality: prepared.cardinality,
-        visited_leaves: prepared.cardinality,
-        pruned_leaves: 0,
-        pruned_by_cap: 0,
-        pruned_by_bound: 0,
+        visited_leaves,
+        pruned_leaves: pruned_by_cap + pruned_by_bound,
+        pruned_by_cap,
+        pruned_by_bound,
         search_domain_lower_bound: global_lo,
         incumbent_enclosure,
         topology_digest: prepared.topology_digest,
         proof_scope: FRTB_CTP_IMA_PROOF_SCOPE,
-    })
+    }
 }
 
 /// Evaluates a single concrete grid rank (`0..cardinality`), returning `Ok(None)` if the
@@ -3433,6 +3375,9 @@ fn validate_ctp_ima_report<const Q: usize>(
         || r.full_cardinality == 0
         || r.visited_leaves.checked_add(r.pruned_leaves) != Some(r.full_cardinality)
         || r.pruned_by_cap.checked_add(r.pruned_by_bound) != Some(r.pruned_leaves)
+        || (r.winner.is_some() && r.visited_leaves == 0)
+        || r.winner.is_some() != r.incumbent_enclosure.is_some()
+        || r.winner.is_none() != (r.cap_status == QccpClearingFrtbCapStatus::CapInfeasible)
     {
         return invalid_err("invalid FRTB-CTP-IMA report accounting or proof_scope");
     }
@@ -3481,36 +3426,37 @@ fn validate_ctp_ima_report<const Q: usize>(
         {
             return invalid_err("winner primal value outside outward-rounded enclosure");
         }
-        if !w
-            .ima_dag_attribution
-            .euler_conservation_residual
-            .is_finite()
-            || w.ima_dag_attribution.euler_conservation_residual > 1e-8
-        {
+        if !w.has_valid_euler_residual() {
             return invalid_err("winner IMA DAG Euler conservation residual out of tolerance");
         }
-        match w.decision.route {
-            QccpClearingFrtbRoute::Bilateral => {
-                if w.qccp_capital.is_some() || w.qccp.is_some() || w.qccp_enclosure.is_some() {
-                    return invalid_err("bilateral winner carries unexpected QCCP payload");
-                }
-            }
-            QccpClearingFrtbRoute::Qccp => {
-                let Some(ref qk) = w.qccp_capital else {
-                    return invalid_err("QCCP winner missing qccp_capital");
-                };
-                if !qk.all_lanes_finite()
-                    || w.qccp.is_none()
-                    || w.qccp_enclosure.is_none_or(|e| !e.contains(qk.val))
-                {
-                    return invalid_err("QCCP winner enclosure or finiteness check failed");
-                }
-            }
-        }
-        if let Some(lo) = r.search_domain_lower_bound
-            && lo > w.objective.val
+        validate_context_and_hedges::<Q>(
+            &r.context,
+            std::slice::from_ref(&w.decision.quote_hedge_coordinates),
+            true,
+            true,
+        )
+        .map_err(|e| map_qccp_err("invalid context/hedge", e))?;
+        let qccp = w.qccp_capital.as_ref().map_or(0., |q| q.val);
+        if w.decision.rank >= r.full_cardinality
+            || w.decision.ctp_hedge_lots.iter().any(|x| !x.is_finite())
+            || !valid_qccp_route(
+                w.decision.route,
+                w.cap_status,
+                0.,
+                w.qccp.as_ref(),
+                w.qccp_capital.as_ref(),
+                w.qccp_enclosure.map(|e| e.endpoints()),
+            )
+            || w.market_risk_capital.val
+                != w.ctp_drc_capital.val + w.ctp_sbm_capital.val + w.ima_acr_capital.val
+            || w.total_regulatory_capital.val != w.market_risk_capital.val + qccp
+            || w.objective.val != w.total_regulatory_capital.val + w.execution_and_vendor_cost.val
+            || r.incumbent_enclosure
+                .is_none_or(|b| !b.contains(w.objective.val))
+            || r.search_domain_lower_bound
+                .is_none_or(|lo| lo > w.objective.val)
         {
-            return invalid_err("search_domain_lower_bound exceeds winner objective");
+            return invalid_err("invalid winning route, capital, costs or proof");
         }
     }
     Ok(())
@@ -3605,8 +3551,7 @@ pub fn compare_frtb_ctp_ima_reports<const Q: usize>(
         &mut max_diff,
         &mut bits,
     );
-    bits &= a.ima_dag_attribution.trade_acr_attributions.len()
-        == b.ima_dag_attribution.trade_acr_attributions.len()
+    bits &= a.ima_dag_attribution == b.ima_dag_attribution
         && a.desk_euler_attributions.len() == b.desk_euler_attributions.len();
     for (&ta, &tb) in a
         .ima_dag_attribution

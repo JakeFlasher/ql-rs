@@ -23,7 +23,7 @@ pub use joint_and_svd::*;
 pub use rolling_panel::*;
 pub use vwap_reset_panel::*;
 
-pub(crate) use joint_and_svd::{DataSvd, huber_loss, merge_delivery_status, prior_loss};
+pub(crate) use joint_and_svd::{DataSvd, merge_delivery_status, prior_loss};
 
 // Re-imported for sibling panel submodules that use `super::*`.
 use crate::errors::CbPricingError;
@@ -37,4 +37,3 @@ use delivery_panel::{
     validate_delivery_fit_config, zero_jump,
 };
 use joint_and_svd::ordered_sum;
-use ql_math::brent_solve;

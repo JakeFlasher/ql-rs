@@ -1,6 +1,5 @@
-use ql_ad::{Dual, Real, TapeScope, TapeVar};
+use ql_ad::{Real, TapeScope, TapeVar};
 use ql_curves::YieldTermStructure;
-use ql_math::brent_solve;
 use ql_math::ou_moments::{decay_moment2, decay_ratio, exponential_b, integrated_b_product};
 use ql_time::Date;
 use ql_vol::{bachelier_price, black76_price};
@@ -65,131 +64,164 @@ pub use sv_jy_inflation::*;
 pub type ZeroInflationFixings = MonthlyCpiHistory;
 pub type MonthlyZeroInflationCurve<T = f64> = MonthlyZeroCurve<T>;
 
-// A zero pricing residual is not evidence that every market quote identifies
-// a node. Roundoff can leave a nonzero LU pivot in a rank-deficient system.
-fn quote_lu(
-    j: nalgebra::DMatrix<f64>,
-) -> Option<nalgebra::linalg::FullPivLU<f64, nalgebra::Dyn, nalgebra::Dyn>> {
-    if !j.iter().all(|x| x.is_finite()) {
-        return None;
-    }
-    let tol = f64::EPSILON * (j.nrows() as f64) * j.amax();
-    let lu = j.full_piv_lu();
-    lu.u()
-        .diagonal()
-        .iter()
-        .all(|p| p.abs() > tol)
-        .then_some(lu)
-}
+/// Calibration internals shared with the CPI linker helpers in ql-fixed-income.
+#[doc(hidden)]
+pub mod curve_calibration {
+    use nalgebra::DMatrix;
+    use ql_ad::{Dual, Real, TapeScope};
+    use ql_curves::YieldTermStructure;
+    use ql_time::Date;
 
-pub(crate) struct PrimalYieldCurve<'a, T: Real, D: YieldTermStructure<T> + ?Sized>(
-    &'a D,
-    std::marker::PhantomData<T>,
-);
+    // A zero pricing residual is not evidence that every market quote identifies
+    // a node. Roundoff can leave a nonzero LU pivot in a rank-deficient system.
+    pub fn quote_lu(
+        j: DMatrix<f64>,
+    ) -> Option<nalgebra::FullPivLU<f64, nalgebra::Dyn, nalgebra::Dyn>> {
+        if j.nrows() == 0 || !j.is_square() || !j.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let tol = f64::EPSILON * (j.nrows() as f64) * j.amax();
+        let lu = j.full_piv_lu();
+        let u = lu.u();
+        (u.iter().all(|p| p.is_finite()) && u.diagonal().iter().all(|p| p.abs() > tol))
+            .then_some(lu)
+    }
 
-impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> PrimalYieldCurve<'a, T, D> {
-    pub(crate) fn new(inner: &'a D) -> Self {
-        Self(inner, std::marker::PhantomData)
-    }
-}
+    pub struct PrimalYieldCurve<'a, T: Real, D: YieldTermStructure<T> + ?Sized>(
+        &'a D,
+        std::marker::PhantomData<T>,
+    );
 
-impl<T: Real, D: YieldTermStructure<T> + ?Sized> YieldTermStructure<f64>
-    for PrimalYieldCurve<'_, T, D>
-{
-    fn reference_date(&self) -> Date {
-        self.0.reference_date()
+    impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> PrimalYieldCurve<'a, T, D> {
+        pub fn new(inner: &'a D) -> Self {
+            Self(inner, std::marker::PhantomData)
+        }
     }
-    fn discount_factor(&self, t: f64) -> f64 {
-        self.0.discount_factor(t).val()
-    }
-    fn zero_rate(&self, t: f64) -> f64 {
-        self.0.zero_rate(t).val()
-    }
-    fn instantaneous_forward(&self, t: f64) -> f64 {
-        self.0.instantaneous_forward(t).val()
-    }
-}
 
-pub(crate) fn project_quote_seeds<const N: usize>(
-    pillar_vals: &[f64],
-    quote_sensitivity: &nalgebra::DMatrix<f64>,
-    quotes: &[[f64; N]],
-) -> Option<Vec<Dual<N>>> {
-    let n = pillar_vals.len();
-    if quotes.len() != n
-        || quote_sensitivity.shape() != (n, n)
-        || quotes.iter().flatten().any(|x| !x.is_finite())
+    impl<T: Real, D: YieldTermStructure<T> + ?Sized> YieldTermStructure<f64>
+        for PrimalYieldCurve<'_, T, D>
     {
-        return None;
+        fn reference_date(&self) -> Date {
+            self.0.reference_date()
+        }
+        fn discount_factor(&self, t: f64) -> f64 {
+            TapeScope::probe(|| self.0.discount_factor(t).val())
+        }
+        fn zero_rate(&self, t: f64) -> f64 {
+            TapeScope::probe(|| self.0.zero_rate(t).val())
+        }
+        fn instantaneous_forward(&self, t: f64) -> f64 {
+            TapeScope::probe(|| self.0.instantaneous_forward(t).val())
+        }
     }
-    Some(
+
+    fn valid_system(knots: &[f64], sensitivity: &DMatrix<f64>) -> bool {
+        !knots.is_empty()
+            && sensitivity.shape() == (knots.len(), knots.len())
+            && knots
+                .iter()
+                .chain(sensitivity.iter())
+                .all(|x| x.is_finite())
+    }
+
+    pub fn project_quote_seeds<const N: usize>(
+        pillar_vals: &[f64],
+        quote_sensitivity: &DMatrix<f64>,
+        quotes: &[[f64; N]],
+    ) -> Option<Vec<Dual<N>>> {
+        let n = pillar_vals.len();
+        if quotes.len() != n
+            || !valid_system(pillar_vals, quote_sensitivity)
+            || quotes.iter().flatten().any(|x| !x.is_finite())
+        {
+            return None;
+        }
         pillar_vals
             .iter()
             .enumerate()
-            .map(|(row, &val)| Dual {
-                val,
-                d: std::array::from_fn(|k| {
-                    (0..n).fold(0.0, |x, col| {
-                        quote_sensitivity[(row, col)].mul_add(quotes[col][k], x)
-                    })
-                }),
+            .map(|(row, &val)| {
+                let knot = Dual {
+                    val,
+                    d: std::array::from_fn(|k| {
+                        (0..n).fold(0.0, |x, col| {
+                            quote_sensitivity[(row, col)].mul_add(quotes[col][k], x)
+                        })
+                    }),
+                };
+                knot.all_lanes_finite().then_some(knot)
             })
-            .collect(),
-    )
-}
+            .collect()
+    }
 
-pub(crate) fn lift_multivariate_ift_knots<T: Real, C, E>(
-    primal_knots: &[f64],
-    quote_sensitivity: &nalgebra::DMatrix<f64>,
-    invalid_err: impl Fn() -> E,
-    build: impl Fn(&[T]) -> Result<C, E>,
-    residual_at: impl Fn(&C, usize) -> Result<(T, f64), E>,
-) -> Result<C, E> {
-    TapeScope::rollback_on_err(|| {
-        let n = primal_knots.len();
-        let mut solved: Vec<T> = primal_knots.iter().map(|&v| T::from_f64(v)).collect();
-        let passes = if T::needs_second_order() { 2 } else { 1 };
-        for _ in 0..passes {
-            let c = build(&solved)?;
-            let mut centered = Vec::with_capacity(n);
-            let mut active = T::needs_second_order();
-            let mut primal_ok = true;
-            for i in 0..n {
-                let (diff, tol) = residual_at(&c, i)?;
-                if !diff.all_lanes_finite() {
-                    return Err(invalid_err());
-                }
-                if diff.val().abs() > tol {
-                    primal_ok = false;
-                }
-                let delta = diff - T::from_f64(diff.val());
-                active |= delta.has_nonzero_derivative_lanes();
-                centered.push(delta);
-            }
-            if !active {
-                if !primal_ok {
-                    return Err(invalid_err());
-                }
-                return Ok(c);
-            }
-            for row in 0..n {
-                let mut step = T::zero();
-                for col in 0..n {
-                    step = centered[col].mul_add(T::from_f64(quote_sensitivity[(row, col)]), step);
-                }
-                solved[row] -= step;
-            }
-        }
-        let out = build(&solved)?;
-        for i in 0..n {
-            let (diff, tol) = residual_at(&out, i)?;
-            if !diff.all_lanes_finite() || diff.val().abs() > tol {
+    /// Lift a solved square system. The residual callback returns the signed
+    /// error and absolute tolerance. Its errors must be independent of the tape.
+    pub fn lift_multivariate_ift_knots<T: Real, C, E>(
+        primal_knots: &[f64],
+        quote_sensitivity: &DMatrix<f64>,
+        invalid_err: impl Fn() -> E,
+        build: impl Fn(&[T]) -> Result<C, E>,
+        residual_at: impl Fn(&C, usize) -> Result<(T, f64), E>,
+    ) -> Result<C, E> {
+        TapeScope::rollback_on_err(|| {
+            if !valid_system(primal_knots, quote_sensitivity) {
                 return Err(invalid_err());
             }
-        }
-        Ok(out)
-    })
+            let checked_residual = |curve: &C, i| {
+                let (diff, tol) = residual_at(curve, i)?;
+                if !diff.all_lanes_finite() || !tol.is_finite() || tol < 0. {
+                    return Err(invalid_err());
+                }
+                Ok((diff, diff.val().abs() <= tol))
+            };
+            let n = primal_knots.len();
+            let mut solved: Vec<T> = primal_knots.iter().map(|&v| T::from_f64(v)).collect();
+            // Validate scalar fits once. Active fixed-Jacobian lifts need one pass per order.
+            for _ in 0..T::derivative_order().max(1) {
+                let c = build(&solved)?;
+                let mut centered = Vec::with_capacity(n);
+                let mut active = T::needs_second_order();
+                let mut primal_ok = true;
+                for i in 0..n {
+                    let (diff, fits) = checked_residual(&c, i)?;
+                    primal_ok &= fits;
+                    let delta = diff - T::from_f64(diff.val());
+                    active |= delta.has_nonzero_derivative_lanes();
+                    centered.push(delta);
+                }
+                if !active {
+                    if !primal_ok {
+                        return Err(invalid_err());
+                    }
+                    return Ok(c);
+                }
+                for row in 0..n {
+                    let mut step = T::zero();
+                    for col in 0..n {
+                        step =
+                            centered[col].mul_add(T::from_f64(quote_sensitivity[(row, col)]), step);
+                    }
+                    solved[row] -= step;
+                    if !solved[row].all_lanes_finite() {
+                        return Err(invalid_err());
+                    }
+                }
+            }
+            let out = build(&solved)?;
+            TapeScope::probe(|| {
+                for i in 0..n {
+                    if !checked_residual(&out, i)?.1 {
+                        return Err(invalid_err());
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(out)
+        })
+    }
 }
+use curve_calibration::{
+    PrimalYieldCurve, lift_multivariate_ift_knots, project_quote_seeds, quote_lu,
+};
 
 #[derive(Clone, Debug)]
 pub struct CochraneFiscalTheoryPriceLevelSpec<T: Real = f64> {
@@ -239,7 +271,7 @@ pub fn evaluate_cochrane_ftpl_and_maturity_inflation_smoothing<T: Real>(
 ) -> CochraneFiscalTheoryPriceLevelReport<T> {
     let mut v = T::zero();
     let mut dur_num = T::zero();
-    let mut vshock = T::zero();
+    let mut debt_change = T::zero();
     for i in 0..s.debt_maturities_years.len() {
         let tau = s.debt_maturities_years[i];
         let b = *s.nominal_debt_face_values.get(i).unwrap_or(&T::zero());
@@ -247,7 +279,12 @@ pub fn evaluate_cochrane_ftpl_and_maturity_inflation_smoothing<T: Real>(
         let pv = b * (-y * tau).exp();
         v += pv;
         dur_num += tau * pv;
-        vshock += b * (-(y + s.expected_future_inflation_rise) * tau).exp();
+        let move_log = -s.expected_future_inflation_rise * tau;
+        debt_change += if move_log.val().abs() <= 0.5 {
+            pv * move_log.exp_m1()
+        } else {
+            b * (-(y + s.expected_future_inflation_rise) * tau).exp() - pv
+        };
     }
     let h = s.primary_real_surpluses.len();
     let mut pv_s = T::zero();
@@ -262,13 +299,21 @@ pub fn evaluate_cochrane_ftpl_and_maturity_inflation_smoothing<T: Real>(
         pv_s +=
             sh * (T::one() + s.terminal_surplus_growth_rate) / (den * pow_usize(T::one() + r, h));
     }
-    let p0 = v / pv_s.max_val(T::from_f64(1e-16));
+    // Keep the legacy fallback only for nonpositive bases. A change of
+    // currency units cannot change the price level or debt duration.
+    let base = |x: T| if x.val() > 0. { x } else { T::from_f64(1e-16) };
+    let p0 = v / base(pv_s);
     let err = (p0 * pv_s - v).abs();
     let shock = s.fiscal_surplus_shock_fraction;
     let one_plus_shock = T::one() + shock;
-    let short = T::one() / one_plus_shock - T::one();
-    let long = (vshock / v) / one_plus_shock - T::one();
-    let ratio = T::one() - long / short;
+    let debt_return = debt_change / v;
+    let short = -shock / one_plus_shock;
+    let long = (debt_return - shock) / one_plus_shock;
+    let ratio = if shock.val() == 0. || one_plus_shock.val() == 0. {
+        T::one() - long / short
+    } else {
+        debt_return / shock
+    };
     let irp =
         T::from_f64(10.0) * s.inflation_risk_beta * s.inflation_volatility * s.inflation_volatility;
     let yn = *s.nominal_zero_yields.last().unwrap_or(&T::zero());
@@ -278,7 +323,7 @@ pub fn evaluate_cochrane_ftpl_and_maturity_inflation_smoothing<T: Real>(
         real_surplus_present_value: pv_s,
         equilibrium_price_level_p0: p0,
         fiscal_valuation_identity_error: err,
-        debt_portfolio_duration_years: dur_num / v.max_val(T::from_f64(1e-16)),
+        debt_portfolio_duration_years: dur_num / base(v),
         short_debt_immediate_inflation_jump: short,
         long_debt_smoothed_inflation_jump: long,
         maturity_structure_shock_absorption_ratio: ratio,
@@ -322,6 +367,19 @@ pub struct BrigoMercurioInflationMarketModelReport<T: Real = f64> {
     pub fimm_convexity_adjusted_lpi_swap_npv: T,
     pub compounded_lpi_pension_terminal_index: T,
 }
+
+// Replicate a clipped rate from the OTM sides. This avoids subtracting
+// a large intrinsic payoff and preserves a locked floor equal to the cap.
+fn limited_rate<T: Real>(f: T, floor: T, cap: T, option: impl Fn(T, bool) -> T) -> T {
+    if f.val() <= floor.val() {
+        floor + (option(floor, true) - option(cap, true))
+    } else if f.val() >= cap.val() {
+        cap + (option(floor, false) - option(cap, false))
+    } else {
+        f + (option(floor, false) - option(cap, true))
+    }
+}
+
 pub fn price_brigo_mercurio_yoy_and_lpi_market_model<T: Real>(
     s: &BrigoMercurioInflationMarketModelSpec<T>,
 ) -> BrigoMercurioInflationMarketModelReport<T> {
@@ -335,16 +393,13 @@ pub fn price_brigo_mercurio_yoy_and_lpi_market_model<T: Real>(
     let mut n_un = T::zero();
     let mut n_ad = T::zero();
     let mut terminal = s.base_cpi;
-    let kf = T::one() + s.lpi_floor;
-    let kc = T::one() + s.lpi_cap;
-    let inv_kf = T::one() / kf;
-    let inv_kc = T::one() / kc;
+    let mut total = T::zero();
     for i in 0..m {
         let t = s.payment_times[i];
-        let dt = (t - tprev).max_val(T::from_f64(1e-8));
+        let dt = (t - tprev).max_val(T::zero());
         let cpi = *s.forward_cpis.get(i).unwrap_or(&prev);
         let g = cpi / prev;
-        let f = g - T::one();
+        let f = (cpi - prev) / prev;
         let si = *s.forward_cpi_vols.get(i).unwrap_or(&T::zero());
         let sip = if i == 0 {
             T::zero()
@@ -365,23 +420,19 @@ pub fn price_brigo_mercurio_yoy_and_lpi_market_model<T: Real>(
                     + (dt_fnr / (T::one() + dt_fnr)) * sn * s.nominal_cpi_corr * (si - sip))
         };
         let ga = g * c.exp();
-        let fa = ga - T::one();
-        let v = ((if i == 0 {
-            T::zero()
+        let adjustment = g * c.exp_m1();
+        total += adjustment * 10000.;
+        let fa = f + adjustment;
+        let v = if i == 0 {
+            si.abs() * dt.sqrt()
         } else {
-            tprev * (si2 + sip2 - T::from_f64(2.0) * corr_si_sip)
-        }) + dt * si2)
-            .max_val(T::from_f64(1e-16))
-            .sqrt();
-        let half_v2 = v * v * T::from_f64(0.5);
-        let lpi_rate = |gg: T, ff: T| {
-            let d1f = ((gg * inv_kf).ln() + half_v2) / v;
-            let d2f = d1f - v;
-            let put = kf * (-d2f).norm_cdf() - gg * (-d1f).norm_cdf();
-            let d1c = ((gg * inv_kc).ln() + half_v2) / v;
-            let d2c = d1c - v;
-            let call = gg * d1c.norm_cdf() - kc * d2c.norm_cdf();
-            ff + put - call
+            let variance = tprev * (si2 + sip2 - corr_si_sip * 2.) + dt * si2;
+            jy_total_vol(variance.max_val(T::zero()))
+        };
+        let lpi_rate = |gross: T, net: T| {
+            limited_rate(net, s.lpi_floor, s.lpi_cap, |k, call| {
+                ql_vol::black76_with_difference(gross, T::one() + k, net - k, v, T::one(), call)
+            })
         };
         let lu = lpi_rate(g, f);
         let la = lpi_rate(ga, fa);
@@ -396,11 +447,6 @@ pub fn price_brigo_mercurio_yoy_and_lpi_market_model<T: Real>(
         prev = cpi;
         tprev = t;
     }
-    let total = adj
-        .iter()
-        .zip(un.iter())
-        .map(|(a, b)| (*a - *b) * 10000.0)
-        .fold(T::zero(), |x, y| x + y);
     BrigoMercurioInflationMarketModelReport {
         unadjusted_yoy_forwards: un,
         convexity_adjusted_yoy_forwards: adj,
@@ -488,25 +534,46 @@ impl<T: Real> ZeroInflationCurve<T> {
             rates[i] + (rates[i + 1] - rates[i]) * w
         }
     }
-    pub fn forward_cpi(&self, t: f64, target_month: Option<u8>) -> T {
+    fn log_seasonality(&self, t: f64, target_month: Option<u8>) -> f64 {
+        let Some(s) = &self.seasonality else {
+            return 0.;
+        };
+        let m = target_month.unwrap_or_else(|| {
+            self.base_date
+                .add_months((t * 12.).round() as i32, false)
+                .month()
+        });
+        let base = s.factor_for_month(self.base_date.month());
+        let target = s.factor_for_month(m);
+        if (target - base).abs() <= 0.5 * base {
+            ((target - base) / base).ln_1p()
+        } else {
+            target.ln() - base.ln()
+        }
+    }
+
+    fn log_growth(&self, t: f64, target_month: Option<u8>) -> T {
         if !t.is_finite() {
             return T::from_f64(f64::NAN);
         }
-        let mut out = T::from_f64(self.base_cpi)
-            * (T::one() + self.z(t))
-                .ln()
-                .mul_add(T::from_f64(t), T::zero())
-                .exp();
-        if let Some(s) = &self.seasonality {
-            let m = target_month.unwrap_or_else(|| {
-                self.base_date
-                    .add_months((t * 12.0).round() as i32, false)
-                    .month()
-            });
-            out *= T::from_f64(s.factor_for_month(m) / s.factor_for_month(self.base_date.month()));
-        }
-        out
+        self.z(t).ln_1p() * t + self.log_seasonality(t, target_month)
     }
+
+    fn annual_log_returns(&self, start: usize, end: usize) -> impl Iterator<Item = (f64, T)> + '_ {
+        let mut previous = self.log_growth(start as f64, None);
+        (start..end).map(move |year| {
+            let t = (year + 1) as f64;
+            let growth = self.log_growth(t, None);
+            let log_return = growth - previous;
+            previous = growth;
+            (t, log_return)
+        })
+    }
+
+    pub fn forward_cpi(&self, t: f64, target_month: Option<u8>) -> T {
+        T::from_f64(self.base_cpi) * self.log_growth(t, target_month).exp()
+    }
+
     pub fn try_interpolated_cpi(
         cpi_lag3: T,
         cpi_lag2: T,
@@ -531,11 +598,7 @@ impl<T: Real> ZeroInflationCurve<T> {
         }
         cpi_lag3 + (cpi_lag2 - cpi_lag3) * (day.saturating_sub(1) as f64 / dim as f64)
     }
-    fn pillar_residual(&self, maturity: f64, discount: T, fixed_growth: T) -> T {
-        discount * (self.forward_cpi(maturity, None) / self.base_cpi - fixed_growth)
-    }
-
-    /// Solve scalar pillars, then lift their quote/discount jets sequentially.
+    /// Each quote pins its own zero rate after the ratio of seasonal factors is removed.
     pub fn bootstrap_with_seasonality(
         base: Date,
         base_cpi: f64,
@@ -557,72 +620,46 @@ impl<T: Real> ZeroInflationCurve<T> {
             if let Some(s) = seasonality {
                 MultiplicativeSeasonality::new(s.factors)?;
             }
-            let mut scalar_curve = ZeroInflationCurve::new(
+            let mut curve = Self::new(
                 base,
                 base_cpi,
-                quotes.iter().map(|(t, _)| *t).collect(),
-                vec![0.02; quotes.len()],
+                Vec::with_capacity(quotes.len()),
+                Vec::with_capacity(quotes.len()),
                 seasonality,
             );
-            let mut slope_curve =
-                scalar_curve.to_ad(&vec![Dual::<1>::from_value(0.02); quotes.len()]);
-            let mut curve = scalar_curve.to_ad(&vec![T::from_f64(0.02); quotes.len()]);
-            for (k, &(maturity, quote)) in quotes.iter().enumerate() {
-                let discount = d.discount_factor(maturity);
-                let fixed_growth = (T::one() + quote).powf(maturity);
-                let swap_scale = discount.val().abs() * fixed_growth.val().abs();
-                if !discount.all_lanes_finite()
-                    || discount.val() <= 0.0
-                    || !fixed_growth.all_lanes_finite()
-                    || !swap_scale.is_finite()
-                {
-                    return Err(InflationError::InvalidCurve);
-                }
-                let tolerance = 1e-12 * (1.0 + swap_scale);
-                let mut root = brent_solve(
-                    |z| {
-                        scalar_curve.zero_rates[k] = z;
-                        scalar_curve.pillar_residual(maturity, discount.val(), fixed_growth.val())
-                    },
-                    -0.99,
-                    2.0,
-                    1e-14,
-                    200,
-                )
-                .map_err(|_| InflationError::InvalidCurve)?;
-                let mut value_and_slope = |z| {
-                    slope_curve.zero_rates[k] = Dual::variable(z, 0);
-                    slope_curve.pillar_residual(
-                        maturity,
-                        Dual::from_value(discount.val()),
-                        Dual::from_value(fixed_growth.val()),
-                    )
+            for &(t, quote) in quotes {
+                // (1+z)^t * S(t)/S(0) = (1+quote)^t. Work in net rates
+                // so a small quoted inflation rate survives rounding at one.
+                let shift = -curve.log_seasonality(t, None) / t;
+                let rate = if shift == 0. {
+                    quote
+                } else {
+                    quote.mul_add(T::from_f64(shift.exp()), T::from_f64(shift.exp_m1()))
                 };
-                for _ in 0..2 {
-                    let r = value_and_slope(root);
-                    if !r.all_lanes_finite() || r.d[0].abs() <= tolerance {
-                        return Err(InflationError::InvalidCurve);
-                    }
-                    root -= r.val / r.d[0];
-                }
-                let r = value_and_slope(root);
-                if !r.all_lanes_finite() || r.d[0].abs() <= tolerance || r.val.abs() > tolerance {
+                if !rate.all_lanes_finite() || !(-0.99..=2.).contains(&rate.val()) {
                     return Err(InflationError::InvalidCurve);
                 }
-                scalar_curve.zero_rates[k] = root;
-                slope_curve.zero_rates[k] = Dual::from_value(root);
-                curve.zero_rates[k] = T::from_f64(root);
-                // Center only the primal residual: two -r/f_z corrections give
-                // exact first and second implicit jets, keeping earlier lifts live.
-                for _ in 0..2 {
-                    let residual = curve.pillar_residual(maturity, discount, fixed_growth);
-                    curve.zero_rates[k] -= (residual - T::from_f64(residual.val())) / r.d[0];
-                }
-                let residual = curve.pillar_residual(maturity, discount, fixed_growth);
-                if !curve.zero_rates[k].all_lanes_finite()
-                    || !residual.all_lanes_finite()
-                    || residual.val().abs() > tolerance
-                {
+                curve.pillar_times.push(t);
+                curve.zero_rates.push(rate);
+                // Discount cancels in the solution. Keep the existing quote
+                // identifiability and repricing checks off the caller's tape.
+                let feasible = TapeScope::probe(|| {
+                    let df = d.discount_factor(t);
+                    let fixed = (quote.ln_1p() * t).exp();
+                    let scale = df.val() * fixed.val();
+                    let tolerance = 1e-12 * (1. + scale);
+                    let slope = scale * t / (1. + rate.val());
+                    let residual = df * (curve.forward_cpi(t, None) / base_cpi - fixed);
+                    df.all_lanes_finite()
+                        && df.val() > 0.
+                        && fixed.all_lanes_finite()
+                        && scale.is_finite()
+                        && slope.is_finite()
+                        && slope > tolerance
+                        && residual.all_lanes_finite()
+                        && residual.val().abs() <= tolerance
+                });
+                if !feasible {
                     return Err(InflationError::InvalidCurve);
                 }
             }
@@ -640,6 +677,15 @@ impl<T: Real> ZeroInflationCurve<T> {
         )
     }
 }
+fn growth_difference<T: Real>(floating: T, fixed: T) -> T {
+    let gap = floating - fixed;
+    if gap.val().abs() < 0.5 {
+        fixed.exp() * gap.exp_m1()
+    } else {
+        floating.exp() - fixed.exp()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ZeroCouponInflationSwap {
     pub notional: f64,
@@ -650,19 +696,18 @@ pub struct ZeroCouponInflationSwap {
 }
 impl ZeroCouponInflationSwap {
     pub fn npv<T: Real>(&self, d: &impl YieldTermStructure<T>, i: &ZeroInflationCurve<T>) -> T {
-        let ratio = i.forward_cpi(self.maturity_years, self.target_month) / T::from_f64(i.base_cpi);
-        let fixed = (T::one() + self.fixed_rate).powf(self.maturity_years) - T::one();
-        let n = T::from_f64(self.notional) * d.discount_factor(self.maturity_years);
-        let x = n * (ratio - T::one() - fixed);
+        let floating = i.log_growth(self.maturity_years, self.target_month);
+        let fixed = T::from_f64(self.fixed_rate.ln_1p() * self.maturity_years);
+        let x = d.discount_factor(self.maturity_years)
+            * self.notional
+            * growth_difference(floating, fixed);
         if self.pay_fixed { x } else { -x }
     }
     pub fn fair_rate<T: Real>(&self, i: &ZeroInflationCurve<T>) -> T {
         if self.maturity_years <= 0.0 {
             return T::zero();
         }
-        (i.forward_cpi(self.maturity_years, self.target_month) / T::from_f64(i.base_cpi))
-            .powf(1. / self.maturity_years)
-            - T::one()
+        (i.log_growth(self.maturity_years, self.target_month) / self.maturity_years).exp_m1()
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -675,11 +720,8 @@ pub struct YearOnYearInflationSwap {
 impl YearOnYearInflationSwap {
     pub fn npv<T: Real>(&self, d: &impl YieldTermStructure<T>, i: &ZeroInflationCurve<T>) -> T {
         let mut x = T::zero();
-        let mut prev = T::from_f64(i.base_cpi);
-        for j in 1..=self.maturity_years {
-            let cur = i.forward_cpi(j as f64, None);
-            x += d.discount_factor(j as f64) * (cur / prev - T::one() - self.fixed_rate);
-            prev = cur;
+        for (t, r) in i.annual_log_returns(0, self.maturity_years) {
+            x += d.discount_factor(t) * (r.exp_m1() - self.fixed_rate);
         }
         let x = x * T::from_f64(self.notional);
         if self.pay_fixed { x } else { -x }
@@ -703,7 +745,7 @@ impl CalibratedInflationCurve {
             .expect("valid inflation quotes")
     }
 
-    /// Bootstrap checked pillars and cache their sequential IFT quote sensitivities.
+    /// Bootstrap checked pillars and cache their diagonal quote sensitivities.
     pub fn bootstrap_with_seasonality(
         base: Date,
         base_cpi: f64,
@@ -719,66 +761,9 @@ impl CalibratedInflationCurve {
             seasonality,
         )?;
         let m = quotes.len();
-        let mut jz = nalgebra::DMatrix::zeros(m, m);
-        let ad_discount = d.to_ad_curve(
-            &d.discounts
-                .iter()
-                .map(|&x| ql_ad::Dual::<1>::from_value(x))
-                .collect::<Vec<_>>(),
-        );
-        let ad_rates = curve
-            .zero_rates
-            .iter()
-            .copied()
-            .map(ql_ad::Dual::<1>::from_value)
-            .collect::<Vec<_>>();
-        let mut ad_curve = curve.to_ad(&ad_rates);
-        for j in 0..m {
-            ad_curve.zero_rates[j].d[0] = 1.0;
-            for i in 0..m {
-                let swap = ZeroCouponInflationSwap {
-                    notional: 1.0,
-                    fixed_rate: quotes[i].1,
-                    maturity_years: quotes[i].0,
-                    target_month: None,
-                    pay_fixed: true,
-                };
-                jz[(i, j)] = swap.npv(&ad_discount, &ad_curve).d[0];
-            }
-            ad_curve.zero_rates[j].d[0] = 0.0;
-        }
-        let mut jk = nalgebra::DMatrix::zeros(m, m);
-        for i in 0..m {
-            let t = quotes[i].0;
-            jk[(i, i)] = -d.discount_factor(t).val() * t * (1.0 + quotes[i].1).powf(t - 1.0) * 1.0;
-        }
         let mut sensitivities = nalgebra::DMatrix::zeros(m, m);
-        for col in 0..m {
-            for row in 0..m {
-                let prior: f64 = (0..row)
-                    .map(|k| jz[(row, k)] * sensitivities[(k, col)])
-                    .sum();
-                sensitivities[(row, col)] = -(jk[(row, col)] + prior) / jz[(row, row)];
-            }
-        }
-        let residual = &jz * &sensitivities + &jk;
-        let inf_norm = |matrix: &nalgebra::DMatrix<f64>| {
-            matrix
-                .row_iter()
-                .map(|row| row.iter().map(|x| x.abs()).sum::<f64>())
-                .fold(0.0, f64::max)
-        };
-        let residual_norm = inf_norm(&residual);
-        let quote_norm = inf_norm(&jk);
-        if sensitivities
-            .iter()
-            .chain(residual.iter())
-            .any(|x| !x.is_finite())
-            || !residual_norm.is_finite()
-            || !quote_norm.is_finite()
-            || residual_norm > 1e-11 * (1.0 + quote_norm)
-        {
-            return Err(InflationError::InvalidCurve);
+        for (i, &(t, _)) in quotes.iter().enumerate() {
+            sensitivities[(i, i)] = (-curve.log_seasonality(t, None) / t).exp();
         }
         Ok(Self {
             curve,
@@ -927,22 +912,22 @@ pub fn price_yoy_capfloor_jarrow_yildirim<T: Real>(
     let mut floor_npv = T::zero();
     let mut fwds = Vec::with_capacity(instrument.maturity_years);
     let g = instrument.gearing;
-    let mut prev_cpi = inflation.forward_cpi(0.0, None);
-    for y in 1..=instrument.maturity_years {
-        let t0 = (y - 1) as f64;
-        let t1 = y as f64;
-        let cpi = inflation.forward_cpi(t1, None);
-        let ratio = cpi / prev_cpi;
-        prev_cpi = cpi;
-        let (conv, var) = jarrow_yildirim_yoy_moments(params, t0, t1);
-        let gross = ratio * conv.exp();
-        fwds.push(gross - 1.0);
+    for (t1, log_ratio) in inflation.annual_log_returns(0, instrument.maturity_years) {
+        let (conv, var) = jarrow_yildirim_yoy_moments(params, t1 - 1., t1);
+        let growth = log_ratio + conv;
+        let gross = growth.exp();
+        let fwd = growth.exp_m1();
+        fwds.push(fwd);
         let df = discount.discount_factor(t1);
         let st = jy_total_vol(var);
         let price_let = |k: T, cap| {
             // Scale the gross CPI ratio instead of dividing the strike by gearing.
             let net = k - instrument.spread;
-            jy_optionlet(g * gross, g + net, g.mul_add(gross - 1., -net), st, cap)
+            if net.val() == 0. && !net.has_nonzero_derivative_lanes() {
+                g * jy_optionlet(gross, T::one(), fwd, st, cap)
+            } else {
+                jy_optionlet(g * gross, g + net, g.mul_add(fwd, -net), st, cap)
+            }
         };
         if let Some(k) = instrument.cap_rate {
             cap_npv += instrument.notional * df * price_let(k, true);
@@ -959,42 +944,33 @@ pub fn price_yoy_capfloor_jarrow_yildirim<T: Real>(
     (npv, fwds)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn yoy_optionlet<T: Real>(
     f: T,
     k: T,
+    g: T,
     sigma: T,
     t: T,
     df: T,
     model: YoYOptionletModel,
     cap: bool,
 ) -> T {
+    // Scale the law by gearing in payoff units. Dividing the strike by
+    // a small gearing can overflow even with finite cash and derivatives.
     match model {
-        YoYOptionletModel::Black => {
-            if f.val() > 0.0 && k.val() <= 0.0 {
-                // Under lognormal Black dynamics I_T > 0 a.s. when F > 0, so
-                // any strike K <= 0 (including the 0% deflation floor) hits the
-                // exact lognormal limit: cap = DF * (F - K), floor = 0.
-                if cap { df * (f - k) } else { T::zero() }
-            } else if f.val() <= 0.0 {
-                // Black is undefined for non-positive forwards; fall back to
-                // the Bachelier extension in that regime.
-                bachelier_price(f, k, sigma, t, df, cap)
-            } else {
-                black76_price(f, k, sigma, t, df, cap)
-            }
+        YoYOptionletModel::Black if f.val() > 0. => black76_price(g * f, k, sigma, t, df, cap),
+        YoYOptionletModel::UnitDisplacedBlack if f.val() > -1. => {
+            df * ql_vol::black76_with_difference(
+                g * (T::one() + f),
+                g + k,
+                g.mul_add(f, -k),
+                sigma,
+                t,
+                cap,
+            )
         }
-        YoYOptionletModel::UnitDisplacedBlack => {
-            let fd = f + T::one();
-            let kd = k + T::one();
-            if fd.val() > 0.0 && kd.val() <= 0.0 {
-                if cap { df * (f - k) } else { T::zero() }
-            } else if fd.val() <= 0.0 {
-                bachelier_price(f, k, sigma, t, df, cap)
-            } else {
-                black76_price(fd, kd, sigma, t, df, cap)
-            }
-        }
-        YoYOptionletModel::Bachelier => bachelier_price(f, k, sigma, t, df, cap),
+        // Preserve the legacy Bachelier extension for nonpositive Black forwards.
+        _ => bachelier_price(g * f, k, g * sigma, t, df, cap),
     }
 }
 
@@ -1019,47 +995,31 @@ pub fn price_yoy_inflation_capfloor<T: Real>(
     {
         return T::zero();
     }
-    if instrument.gearing.val().abs() < 1e-14 {
-        let mut cap = T::zero();
-        let mut floor = T::zero();
-        for j in 1..=instrument.maturity_years {
-            let df = discount.discount_factor(j as f64);
-            let spread = instrument.spread;
-            if let Some(k) = instrument.cap_rate {
-                cap += instrument.notional * df * (spread - k).max_val(T::zero());
-            }
-            if let Some(k) = instrument.floor_rate {
-                floor += instrument.notional * df * (k - spread).max_val(T::zero());
-            }
-        }
-        return match instrument.cap_floor_type {
-            YoYInflationCapFloorType::Cap => cap,
-            YoYInflationCapFloorType::Floor => floor,
-            YoYInflationCapFloorType::Collar => cap - floor,
-        };
-    }
     let mut cap = T::zero();
     let mut floor = T::zero();
-    let mut prev = T::from_f64(inflation.base_cpi);
     let g = instrument.gearing;
-    let notional_g = instrument.notional * g;
-    let k_cap_eff = instrument.cap_rate.map(|k| (k - instrument.spread) / g);
-    let k_floor_eff = instrument.floor_rate.map(|k| (k - instrument.spread) / g);
-    for j in 1..=instrument.maturity_years {
-        let cur = inflation.forward_cpi(j as f64, None);
-        let f = cur / prev - T::one();
-        let df = discount.discount_factor(j as f64);
-        let t = T::from_f64(j as f64);
-        // The quoted option is on the un-geared YoY rate.  Rewriting
-        // g(F-K)+s = g(F-(K-s)/g) keeps the option model and cap/floor
-        // parity consistent for non-zero gearing and spread.
-        if let Some(k) = k_cap_eff {
-            cap += notional_g * yoy_optionlet(f, k, vol, t, df, model, true);
+    for (year, log_ratio) in inflation.annual_log_returns(0, instrument.maturity_years) {
+        let f = log_ratio.exp_m1();
+        let t = T::from_f64(year);
+        let df = discount.discount_factor(year);
+        let option = |strike: T, call| {
+            let k = strike - instrument.spread;
+            if k.val() == 0. && !k.has_nonzero_derivative_lanes() {
+                // At a fixed zero net strike the right gearing slope is the unit option.
+                g * yoy_optionlet(f, T::zero(), T::one(), vol, t, df, model, call)
+            } else if g.val() == 0. {
+                let gap = g.mul_add(f, -k);
+                df * (if call { gap } else { -gap }).max_val(T::zero())
+            } else {
+                yoy_optionlet(f, k, g, vol, t, df, model, call)
+            }
+        };
+        if let Some(k) = instrument.cap_rate {
+            cap += instrument.notional * option(k, true);
         }
-        if let Some(k) = k_floor_eff {
-            floor += notional_g * yoy_optionlet(f, k, vol, t, df, model, false);
+        if let Some(k) = instrument.floor_rate {
+            floor += instrument.notional * option(k, false);
         }
-        prev = cur;
     }
     match instrument.cap_floor_type {
         YoYInflationCapFloorType::Cap => cap,
@@ -1092,51 +1052,42 @@ pub fn lpi_inflation_swap_npv<T: Real>(
     {
         return (T::zero(), T::zero());
     }
-    if s.is_compounded_zero_coupon {
-        let mut index_ratio = T::one();
-        let mut prev_cpi = inflation.forward_cpi(0.0, None);
-        for j in 1..=s.maturity_years {
-            let j_years = j as f64;
-            let t = T::from_f64(j_years);
-            let cpi = inflation.forward_cpi(j_years, None);
-            let f = cpi / prev_cpi - T::one();
-            prev_cpi = cpi;
-            let floorlet = yoy_optionlet(f, s.floor_rate, vol, t, T::one(), model, false);
-            let caplet = yoy_optionlet(f, s.cap_rate, vol, t, T::one(), model, true);
-            let y = (f + floorlet - caplet)
-                .max_val(s.floor_rate)
-                .min_val(s.cap_rate);
-            index_ratio *= T::one() + y;
-        }
-        let t = s.maturity_years as f64;
-        let fixed_ratio = (T::one() + s.fixed_rate).powf(t);
-        let df = discount.discount_factor(t);
-        let npv = s.notional * df * (index_ratio - fixed_ratio);
-        let fair = index_ratio.powf(1.0 / t) - T::one();
-        return (if s.pay_fixed { npv } else { -npv }, fair);
-    }
     let mut pv = T::zero();
     let mut annuity = T::zero();
     let mut weighted = T::zero();
-    let mut prev_cpi = inflation.forward_cpi(0.0, None);
-    for j in 1..=s.maturity_years {
-        let j_years = j as f64;
-        let t = T::from_f64(j_years);
-        let cpi = inflation.forward_cpi(j_years, None);
-        let f = cpi / prev_cpi - T::one();
-        prev_cpi = cpi;
-        let floorlet = yoy_optionlet(f, s.floor_rate, vol, t, T::one(), model, false);
-        let caplet = yoy_optionlet(f, s.cap_rate, vol, t, T::one(), model, true);
-        let y = (f + floorlet - caplet)
-            .max_val(s.floor_rate)
-            .min_val(s.cap_rate);
-        let df = discount.discount_factor(j_years);
-        pv += df * (y - s.fixed_rate);
-        annuity += df;
-        weighted += df * y;
+    let mut log_ratio = T::zero();
+    for (year, growth) in inflation.annual_log_returns(0, s.maturity_years) {
+        let f = growth.exp_m1();
+        let t = T::from_f64(year);
+        let y = limited_rate(f, s.floor_rate, s.cap_rate, |k, call| {
+            yoy_optionlet(f, k, T::one(), vol, t, T::one(), model, call)
+        })
+        .max_val(s.floor_rate)
+        .min_val(s.cap_rate);
+        if s.is_compounded_zero_coupon {
+            log_ratio += y.ln_1p();
+        } else {
+            let df = discount.discount_factor(year);
+            pv += df * (y - s.fixed_rate);
+            annuity += df;
+            weighted += df * y;
+        }
     }
-    let fair = weighted / annuity.max_val(T::from_f64(1e-14));
-    let npv = pv * s.notional;
+    let (npv, fair) = if s.is_compounded_zero_coupon {
+        let t = s.maturity_years as f64;
+        let x = growth_difference(log_ratio, s.fixed_rate.ln_1p() * t);
+        (
+            s.notional * discount.discount_factor(t) * x,
+            (log_ratio / t).exp_m1(),
+        )
+    } else {
+        let fair = if annuity.val() > 0. {
+            weighted / annuity
+        } else {
+            T::zero()
+        };
+        (pv * s.notional, fair)
+    };
     (if s.pay_fixed { npv } else { -npv }, fair)
 }
 
@@ -1172,8 +1123,7 @@ pub fn price_zciis_swaption<T: Real>(
     if te <= 0.0 || tm <= 0.0 || te > tm || !vol.val().is_finite() || vol.val() < 0.0 {
         return (T::zero(), T::zero());
     }
-    let ratio = inflation.forward_cpi(tm, spec.target_month) / T::from_f64(inflation.base_cpi);
-    let z = ratio.powf(1.0 / tm) - T::one();
+    let z = (inflation.log_growth(tm, spec.target_month) / tm).exp_m1();
     let one_p_z = T::one() + z;
     let dz = z - spec.strike_rate;
     let comp_factor =
@@ -1199,6 +1149,7 @@ pub fn price_zciis_swaption<T: Real>(
         yoy_optionlet(
             z,
             spec.strike_rate,
+            T::one(),
             vol,
             T::from_f64(te),
             ann,
@@ -1226,20 +1177,21 @@ pub fn price_yoy_inflation_swaption<T: Real>(
     }
     let mut ann = T::zero();
     let mut weighted = T::zero();
-    let mut prev_cpi = inflation.forward_cpi(spec.start_year as f64, None);
-    for y in (spec.start_year + 1)..=spec.end_year {
-        let df = discount.discount_factor(y as f64);
-        let cpi = inflation.forward_cpi(y as f64, None);
-        let f = cpi / prev_cpi - T::one();
+    for (year, growth) in inflation.annual_log_returns(spec.start_year, spec.end_year) {
+        let df = discount.discount_factor(year);
         ann += df;
-        weighted += df * f;
-        prev_cpi = cpi;
+        weighted += df * growth.exp_m1();
     }
-    let fwd = weighted / ann.max_val(T::from_f64(1e-14));
+    let fwd = if ann.val() > 0. {
+        weighted / ann
+    } else {
+        T::zero()
+    };
     (
         yoy_optionlet(
             fwd,
             spec.strike_rate,
+            T::one(),
             vol,
             T::from_f64(spec.option_expiry_years),
             spec.notional * ann,
@@ -1323,22 +1275,19 @@ pub fn price_zciis_capfloor_jarrow_yildirim<T: Real>(
         };
     }
     let df = discount.discount_factor(t);
-    let f_ratio = (inflation.forward_cpi(t, spec.target_month)
-        / T::from_f64(inflation.base_cpi.max(1e-12)))
-    .max_val(T::from_f64(1e-8));
-    let ln_f_ratio = f_ratio.ln();
-    let one_plus_k = (T::one() + spec.strike_annual_rate).max_val(T::from_f64(1e-6));
-    let ln_one_plus_k_t = one_plus_k.ln() * t;
+    let ln_f_ratio = inflation.log_growth(t, spec.target_month);
+    let f_ratio = ln_f_ratio.exp();
+    let ln_one_plus_k_t = spec.strike_annual_rate.ln_1p() * t;
     let k_tot = ln_one_plus_k_t.exp();
     let (_, var_cpi) = jarrow_yildirim_yoy_moments(params, 0.0, t);
     let undiscounted = jy_optionlet(
         f_ratio,
         k_tot,
-        f_ratio - k_tot,
+        growth_difference(ln_f_ratio, ln_one_plus_k_t),
         jy_total_vol(var_cpi),
         spec.is_cap,
     );
-    let imp_ann = (ln_f_ratio / t).exp() - T::one();
+    let imp_ann = (ln_f_ratio / t).exp_m1();
     ZciisCapFloorValuation {
         npv: spec.notional * df * undiscounted,
         forward_cpi_ratio: f_ratio,

@@ -133,9 +133,14 @@ pub struct LsmcConfig {
     pub mandatory_terms: Option<crate::contract::MandatoryConversionTerms>,
     #[serde(default)]
     pub daily_stock_price_limit_pct: Option<f64>,
+    /// Match the sampled cash floor to its expectation when the payoff law
+    /// allows it. A constant sample uses a unit coefficient.
     #[serde(default)]
     pub use_bond_floor_control_variate: bool,
     /// Matched hybrid default-noise and conditional Hull--White controls.
+    /// A fold without both default and survival uses a unit cash correction.
+    /// Both cash controls bound their regression slopes to ±10 to limit
+    /// amplification of rare outcomes and unpaired paths.
     #[serde(default)]
     pub antithetic_control_variate: bool,
     #[serde(default)]
@@ -234,6 +239,10 @@ pub struct LsmcGreeksReport {
 }
 
 impl CbPriceReport {
+    /// Philox uncertainty uses antithetic clusters and treats fitted policies,
+    /// control slopes and calibration as fixed. In small samples this can
+    /// understate the variation across independent refits. A single Halton
+    /// randomization provides within-set dispersion and a NaN interval width.
     #[must_use]
     pub fn monte_carlo_confidence_interval(&self) -> LsmcConfidenceInterval {
         let standard_error = self
@@ -258,15 +267,6 @@ impl CbPriceReport {
             },
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum StoppingAction {
-    Redemption,
-    Conversion,
-    IssuerCall,
-    HolderPut,
-    Default,
 }
 
 /// A model supplies transitions, never a substitute contract valuation.
@@ -324,15 +324,11 @@ pub(super) struct PathState {
     pub(super) model_steps: Vec<LsmcModelStep>,
     pub(super) discounts: Vec<f64>,
     pub(super) spots: Vec<f64>,
-    pub(super) spot_tangents: Vec<f64>,
-    pub(super) volatility_tangents: Vec<f64>,
-    pub(super) rate_tangents: Vec<f64>,
+    /// Pathwise derivatives of the stock with respect to spot, volatility and rate.
+    pub(super) tangents: Vec<[f64; 3]>,
+    /// The LR gamma score only needs the original first equity shock.
+    pub(super) first_normal: f64,
     pub(super) trigger_states: Vec<[Vec<FutureTriggerPathState>; 3]>,
-    /// Standard-normal shocks used to generate the equity path.  Keeping the
-    /// shocks on the path (rather than drawing a second stream for the Greeks)
-    /// makes the pathwise/LR estimates single-pass and preserves the pricing
-    /// RNG stream exactly.
-    pub(super) step_normals: Vec<f64>,
     pub(super) conversion_prices: Vec<f64>,
     pub(super) initial_conversion_price: f64,
     pub(super) conversion_ratio_multiplier: f64,
@@ -351,16 +347,9 @@ pub(super) struct PathState {
 impl PathState {
     pub(super) fn conversion_ratio(&self, step: usize) -> f64 {
         self.conversion_ratio_multiplier
-            * (self.outstanding_principal[step] / self.conversion_prices[step].max(1e-8))
+            * (self.outstanding_principal[step] / self.conversion_prices[step])
     }
 }
-
-const HALTON_PRIMES: [u32; 32] = [
-    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
-    101, 103, 107, 109, 113, 127, 131,
-];
-
-static HALTON_EXTENDED_PRIMES: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
 
 /// Deterministic radical inverse used by the optional low-discrepancy path
 /// streams.  The zero index is deliberately mapped to zero; callers use
@@ -383,47 +372,25 @@ pub fn radical_inverse(index: u64, base: u32) -> f64 {
     value
 }
 
-#[inline]
+// Compatibility accessors for the individual-coordinate test hooks.
+// Actual pricing requests the complete prime prefix once.
 pub(crate) fn halton_prime(dimension: usize) -> u32 {
-    let dimension = dimension.max(1);
-    if dimension <= HALTON_PRIMES.len() {
-        return HALTON_PRIMES[dimension - 1];
-    }
+    ql_math::try_halton_bases(dimension.max(1))
+        .ok()
+        .and_then(|p| u32::try_from(*p.last()?).ok())
+        .unwrap_or_default()
+}
 
-    // The table covers the first 32 dimensions.  Continue the same prime
-    // sequence deterministically for higher-dimensional Halton streams rather
-    // than reusing the last table entry (which would correlate coordinates).
-    // Only odd candidates need to be tested after the final table prime; trial
-    // division by odd integers up to the square root is fast enough for the
-    // path-grid limit.  Cache the generated prefix because every path queries
-    // the same dimensions repeatedly.
-    let cache = HALTON_EXTENDED_PRIMES.get_or_init(|| Mutex::new(HALTON_PRIMES.to_vec()));
-    let mut primes = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut candidate = primes[primes.len() - 1] + 2;
-    while primes.len() < dimension {
-        let mut divisor = 3u32;
-        let mut prime = true;
-        while divisor <= candidate / divisor {
-            if candidate.is_multiple_of(divisor) {
-                prime = false;
-                break;
-            }
-            divisor += 2;
-        }
-        if prime {
-            primes.push(candidate);
-        }
-        candidate += 2;
+pub(crate) fn halton_normal(base_path: u64, dimension: usize, rng: &PhiloxRng) -> f64 {
+    let prime = halton_prime(dimension);
+    if prime == 0 {
+        return f64::NAN;
     }
-    primes[dimension - 1]
+    shifted_normal(base_path, dimension.max(1), u64::from(prime), rng)
 }
 
 #[inline]
-pub(crate) fn halton_normal(base_path: u64, dimension: usize, rng: &PhiloxRng) -> f64 {
-    let dimension = dimension.max(1);
-    let prime = halton_prime(dimension);
+fn shifted_normal(base_path: u64, dimension: usize, prime: u64, rng: &PhiloxRng) -> f64 {
     let shift = rng.uniform4(0, dimension as u32)[0];
     let mut index = base_path.wrapping_add(1);
     let mut factor = 1.0 / prime as f64;
@@ -434,9 +401,9 @@ pub(crate) fn halton_normal(base_path: u64, dimension: usize, rng: &PhiloxRng) -
         // it spreads short path sets even when the base exceeds the path count.
         let random = rng.uniform4(digit_index, dimension as u32)[1];
         let multiplier = 1 + (random * (prime - 1) as f64) as u64;
-        let digit = ((index % prime as u64) * multiplier) % prime as u64;
+        let digit = ((index % prime) * multiplier) % prime;
         uniform += digit as f64 * factor;
-        index /= prime as u64;
+        index /= prime;
         factor /= prime as f64;
         digit_index += 1;
     }
@@ -444,19 +411,29 @@ pub(crate) fn halton_normal(base_path: u64, dimension: usize, rng: &PhiloxRng) -
     inv_norm_cdf_f64(u)
 }
 
-pub(super) fn halton_brownian_bridge_normals(
+pub(super) fn halton_pair_normals(
     base_path: u64,
     times: &[f64],
+    bases: &[u64],
     rng: &PhiloxRng,
-) -> Vec<f64> {
-    let steps = times.len().saturating_sub(1);
-    if steps == 0 {
-        return Vec::new();
+    bridge: bool,
+    normals: &mut Vec<f64>,
+) {
+    normals.clear();
+    normals.extend(
+        bases
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| shifted_normal(base_path, i + 1, p, rng)),
+    );
+    if !bridge || normals.is_empty() {
+        return;
     }
+    let steps = normals.len();
     let mut brownian = vec![0.0; steps + 1];
-    brownian[steps] = times[steps].sqrt() * halton_normal(base_path, 1, rng);
+    brownian[steps] = times[steps].sqrt() * normals[0];
     let mut intervals = vec![(0usize, steps)];
-    let mut dimension = 2usize;
+    let mut dimension = 1;
     while let Some((left, right)) = intervals.pop() {
         if right.saturating_sub(left) <= 1 {
             continue;
@@ -471,20 +448,22 @@ pub(super) fn halton_brownian_bridge_normals(
         let conditional_variance = ((t_mid - t_left) * (t_right - t_mid) / span).max(0.0);
         brownian[mid] = left_weight * brownian[left]
             + right_weight * brownian[right]
-            + conditional_variance.sqrt() * halton_normal(base_path, dimension, rng);
-        dimension = dimension.saturating_add(1);
+            + conditional_variance.sqrt() * normals[dimension];
+        dimension += 1;
         intervals.push((mid, right));
         intervals.push((left, mid));
     }
-    (1..=steps)
-        .map(|step| (brownian[step] - brownian[step - 1]) / (times[step] - times[step - 1]).sqrt())
-        .collect()
+    for step in 1..=steps {
+        normals[step - 1] =
+            (brownian[step] - brownian[step - 1]) / (times[step] - times[step - 1]).sqrt();
+    }
 }
 
 pub(super) struct TerminalPayoffContext<'a> {
     pub(super) events: &'a [crate::events::ResolvedEvent],
     pub(super) terminal_cash: f64,
-    pub(super) terminal_coupon: f64,
+    pub(super) redemption: f64,
+    pub(super) common: f64,
     pub(super) mandatory: bool,
     pub(super) conversion_allowed: bool,
 }
@@ -497,30 +476,47 @@ pub(super) struct LsmcStepSchedule<'a> {
     pub(super) borrow: f64,
     pub(super) hazard: f64,
     pub(super) drift: f64,
-    pub(super) dividend_amounts: Vec<f64>,
+    pub(super) spot_actions: Vec<CorporateAction>,
     pub(super) observe_close: bool,
     pub(super) crossed_events: Vec<&'a crate::events::ResolvedEvent>,
-    pub(super) default_prob: f64,
+    pub(super) default_and_survival: (f64, f64),
     pub(super) put_win: bool,
     pub(super) within_put_defense: bool,
     pub(super) conv_avail: bool,
-    pub(super) put_event: Option<(f64, Option<crate::contract::TriggerRule>)>,
-    pub(super) call_event: Option<(f64, Option<crate::contract::TriggerRule>)>,
-    pub(super) call_notice_days: u32,
-    pub(super) put_notice_days: u32,
-    pub(super) has_make_whole_event: bool,
+    pub(super) put_event: Option<ScheduledExercise>,
+    pub(super) call_event: Option<ScheduledExercise>,
+    pub(super) conversion_accrual: f64,
+    pub(super) make_whole_ratio: f64,
     pub(super) make_whole_cash: f64,
 }
 
+/// Each tail can matter to an expected cashflow when the other rounds to one.
+pub(crate) fn default_and_survival(hazard_integral: f64) -> (f64, f64) {
+    (-(-hazard_integral).exp_m1(), (-hazard_integral).exp())
+}
+
 impl LsmcStepSchedule<'_> {
+    pub(super) fn credit_probabilities(
+        &self,
+        jdcev: Option<&JdcevParams>,
+        spot: f64,
+    ) -> (f64, f64) {
+        jdcev.map_or(self.default_and_survival, |params| {
+            default_and_survival(params.local_hazard(spot, self.hazard) * self.dt)
+        })
+    }
+
+    pub(super) fn mandatory_conversion(&self) -> bool {
+        self.crossed_events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::MandatoryConversion))
+    }
+
     pub(super) fn has_exercise(&self) -> bool {
         self.conv_avail
             || self.put_event.is_some()
             || self.call_event.is_some()
-            || self
-                .crossed_events
-                .iter()
-                .any(|e| matches!(e.kind, EventKind::MandatoryConversion))
+            || self.mandatory_conversion()
     }
 }
 
@@ -529,14 +525,7 @@ pub(crate) fn lsmc_time_grid(
     market: &ConvertibleMarketSnapshot,
     config: &LsmcConfig,
 ) -> Result<Vec<f64>, CbPricingError> {
-    let maturity = contract
-        .event_grid
-        .times
-        .last()
-        .copied()
-        .unwrap_or_else(|| {
-            (contract.spec.spec.maturity_date - contract.valuation_date) as f64 / 365.0
-        });
+    let maturity = contract.pricing_horizon();
     if !maturity.is_finite() || maturity < 0.0 {
         return Err(CbPricingError::Solver("negative maturity".into()));
     }
@@ -610,8 +599,9 @@ pub(super) struct LsmcPathwiseLrStats {
 
 pub(super) type EvaluatedPathSet = (Vec<f64>, Vec<StoppingAction>, Vec<usize>);
 
+#[derive(Default)]
 pub(super) struct LsmcStoppingPolicy {
-    pub(super) coefficients: Vec<[f64; 20]>,
+    pub(super) coefficients: Vec<ContinuationFit>,
     pub(super) actions: Vec<StoppingAction>,
     pub(super) steps: Vec<usize>,
 }
@@ -629,7 +619,7 @@ pub(super) fn continuation_basis(
     degree: usize,
     polynomial_degree: usize,
 ) -> [f64; 20] {
-    let moneyness = path.spots[step] / path.conversion_prices[step].max(1e-8);
+    let moneyness = path.spots[step] / path.conversion_prices[step];
     let progress = [
         path.soft_call_progress.get(step).copied().unwrap_or(0.0),
         path.put_progress.get(step).copied().unwrap_or(0.0),
@@ -724,65 +714,163 @@ pub(super) fn limited_log_mean(
     Ok(0.5 * (lo + hi))
 }
 
+// Reserve room for a covariance determinant (four cash factors) and
+// the path count. Power-of-two scaling preserves ordinary cash reductions.
+pub(super) fn cash_unit<'a>(values: impl Iterator<Item = &'a f64>) -> f64 {
+    let peak = values.map(|x| x.abs()).fold(0., f64::max);
+    if peak == 0. || !peak.is_finite() || (1e-60..=1e60).contains(&peak) {
+        return 1.;
+    }
+    f64::from_bits(peak.to_bits() & f64::INFINITY.to_bits()).max(f64::MIN_POSITIVE)
+}
+
+pub(super) fn path_mean(values: impl ExactSizeIterator<Item = f64> + Clone) -> f64 {
+    let total = values.clone().sum::<f64>();
+    if total.is_finite() {
+        return total / values.len() as f64;
+    }
+    let mut mean = ql_math::sample_moments::AntitheticMean::new(false);
+    for value in values {
+        mean.push(value);
+    }
+    mean.finish().unwrap_or(f64::NAN)
+}
+
 #[inline]
 pub(super) fn pair_mean_and_se(values: &[f64]) -> (f64, f64) {
     let n = values.len();
     if n == 0 {
-        return (0.0, 0.0);
+        return (0., 0.);
     }
-    let mean = values.iter().sum::<f64>() / n as f64;
+    let mean = path_mean(values.iter().copied());
     if n < 3 {
         return (mean, f64::INFINITY);
     }
     if values.iter().all(|v| *v == values[0]) {
-        return (mean, 0.0);
+        return (mean, 0.);
     }
-    let clusters = n.div_ceil(2);
+    // Cluster sandwich with one residual per antithetic pair. A final
+    // singleton contributes one path to both the mean and its residual.
+    let clusters = n.div_ceil(2) as f64;
+    let unit = cash_unit(values.iter());
+    let center = mean / unit;
     let variance = values
         .chunks(2)
-        .map(|p| (p.iter().sum::<f64>() - p.len() as f64 * mean).powi(2))
+        .map(|p| (p.iter().map(|x| x / unit).sum::<f64>() - p.len() as f64 * center).powi(2))
         .sum::<f64>();
-    let se = if clusters > 1 {
-        (variance * clusters as f64 / (clusters - 1) as f64).sqrt() / n as f64
-    } else {
-        0.0
-    };
-    (mean, se)
+    let se = (variance * clusters / (clusters - 1.)).sqrt() / n as f64;
+    (mean, se * unit)
+}
+
+// All three amounts are in the same currency per bond. Bounds apply to
+// dimensionless slopes, never to the sample, its mean or its uncertainty.
+pub(super) const CONTROL_LIMIT: f64 = 10.;
+
+pub(super) struct MatchedControl {
+    pub(super) sampled: f64,
+    pub(super) conditional: f64,
+    pub(super) rate: f64,
+    pub(super) defaulted: bool,
+}
+
+impl MatchedControl {
+    fn credit(&self) -> f64 {
+        self.sampled - self.conditional
+    }
+    fn unit_correction(&self, value: f64) -> f64 {
+        if self.sampled == self.conditional {
+            value
+        } else {
+            (value - self.sampled) + self.conditional
+        }
+    }
+}
+
+// Solve the two-variable box-constrained regression. If the stationary
+// point is outside the box, one coordinate must be on an edge.
+fn bounded_slopes(a: f64, b: f64, c: f64, u: f64, v: f64, cutoff: f64) -> [f64; 2] {
+    let bound = |x: f64| x.clamp(-CONTROL_LIMIT, CONTROL_LIMIT);
+    let det = a * c - b * b;
+    if a <= cutoff || c <= cutoff || det <= 1e-10 * a * c {
+        return if a >= c && a > cutoff {
+            [bound(u / a), 0.]
+        } else if c > cutoff {
+            [0., bound(v / c)]
+        } else {
+            [0.; 2]
+        };
+    }
+    let beta = [(u * c - v * b) / det, (v * a - u * b) / det];
+    if beta.iter().all(|x| x.abs() <= CONTROL_LIMIT) {
+        return beta;
+    }
+    let loss = |[x, y]: [f64; 2]| (a * x - 2. * u) * x + (c * y + 2. * (b * x - v)) * y;
+    let mut best = [0.; 2];
+    let mut value = f64::INFINITY;
+    for side in [-CONTROL_LIMIT, CONTROL_LIMIT] {
+        for edge in [
+            [side, bound((v - b * side) / c)],
+            [bound((u - b * side) / a), side],
+        ] {
+            let score = loss(edge);
+            if score < value {
+                value = score;
+                best = edge;
+            }
+        }
+    }
+    best
 }
 
 /// Two-fold control fitting splits whole independent antithetic clusters.
 pub(super) fn cross_fit_controls(
     values: &[f64],
-    controls: &[[f64; 2]],
+    controls: &[MatchedControl],
     fit_values: &[f64],
+    face: f64,
 ) -> Vec<f64> {
-    let clusters = fit_values
-        .chunks(2)
-        .zip(controls.chunks(2))
-        .map(|(v, h)| {
-            let n = v.len() as f64;
-            (
-                n,
-                [
-                    v.iter().sum::<f64>() / n,
-                    h.iter().map(|h| h[0]).sum::<f64>() / n,
-                    h.iter().map(|h| h[1]).sum::<f64>() / n,
-                ],
-            )
-        })
-        .collect::<Vec<_>>();
     let mut result = values.to_vec();
     for fold in 0..2 {
-        let train = clusters
-            .iter()
+        let training = (0..controls.len()).filter(|i| (i / 2) % 2 != fold);
+        let unit = cash_unit(training.clone().flat_map(|i| {
+            let h = &controls[i];
+            [&fit_values[i], &h.sampled, &h.conditional, &h.rate]
+        }));
+        let cutoff = 1e-18 * (face / unit / 100.).powi(2);
+        // Observing only one side of the default event cannot identify
+        // its effect. Use the matched cash leg, then fit the rate residual.
+        let mut errors = training.clone().map(|i| controls[i].credit());
+        let fixed = !training.clone().any(|i| controls[i].defaulted)
+            || !training.clone().any(|i| !controls[i].defaulted)
+            || errors.next().is_none_or(|first| errors.all(|v| v == first));
+        let train = fit_values
+            .chunks(2)
+            .zip(controls.chunks(2))
             .enumerate()
             .filter(|(i, _)| i % 2 != fold)
-            .map(|(_, x)| x)
+            .map(|(_, (v, h))| {
+                let n = v.len() as f64;
+                let target = v.iter().zip(h).map(|(&y, h)| {
+                    if fixed {
+                        h.unit_correction(y) / unit
+                    } else {
+                        y / unit
+                    }
+                });
+                (
+                    n,
+                    [
+                        target.sum::<f64>() / n,
+                        h.iter().map(|x| x.credit() / unit).sum::<f64>() / n,
+                        h.iter().map(|x| x.rate / unit).sum::<f64>() / n,
+                    ],
+                )
+            })
             .collect::<Vec<_>>();
-        if train.len() < 4 {
+        if train.len() < 4 && !fixed {
             continue;
         }
-        let weight = train.iter().map(|(w, _)| *w).sum::<f64>();
+        let weight = train.iter().map(|(w, _)| *w).sum::<f64>().max(1.);
         let means: [f64; 3] =
             std::array::from_fn(|k| train.iter().map(|(w, x)| w * x[k]).sum::<f64>() / weight);
         let cov = |i: usize, j: usize| {
@@ -791,24 +879,27 @@ pub(super) fn cross_fit_controls(
                 .map(|(w, x)| w * (x[i] - means[i]) * (x[j] - means[j]))
                 .sum::<f64>()
         };
-        let a = cov(1, 1);
-        let b = cov(1, 2);
         let c = cov(2, 2);
-        let u = cov(0, 1);
         let v = cov(0, 2);
-        let det = a * c - b * b;
-        let beta = if a > 1e-18 && c > 1e-18 && det > 1e-10 * a * c {
-            [(u * c - v * b) / det, (v * a - u * b) / det]
-        } else if a >= c && a > 1e-18 {
-            [u / a, 0.0]
-        } else if c > 1e-18 {
-            [0.0, v / c]
+        let [credit, rate] = if fixed {
+            [
+                1.,
+                if train.len() >= 4 && c > cutoff {
+                    (v / c).clamp(-CONTROL_LIMIT, CONTROL_LIMIT)
+                } else {
+                    0.
+                },
+            ]
         } else {
-            [0.0; 2]
+            bounded_slopes(cov(1, 1), cov(1, 2), c, cov(0, 1), v, cutoff)
         };
-        for i in 0..result.len() {
+        for (i, (y, h)) in result.iter_mut().zip(controls).enumerate() {
             if (i / 2) % 2 == fold {
-                result[i] -= beta[0] * controls[i][0] + beta[1] * controls[i][1];
+                if credit == 1. {
+                    *y = h.unit_correction(*y) - rate * h.rate;
+                } else {
+                    *y -= credit * h.credit() + rate * h.rate;
+                }
             }
         }
     }
@@ -921,8 +1012,33 @@ fn solve_dense_stack(matrix: &mut [[f64; 20]; 20], rhs: &mut [f64; 20], n: usize
     true
 }
 
-pub(super) fn dot(left: &[f64], right: &[f64]) -> f64 {
-    left.iter().zip(right).map(|(a, b)| a * b).sum()
+/// Keep the cash unit until evaluation. Individual coefficients and raw
+/// target sums can overflow while the fitted continuation is representable.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ContinuationFit {
+    beta: [f64; 20],
+    unit: f64,
+}
+
+impl ContinuationFit {
+    pub(super) fn solve(
+        gram: &[[f64; 20]; 20],
+        mut rhs: [f64; 20],
+        degree: usize,
+        unit: f64,
+    ) -> Self {
+        // Both bases have a unit intercept. The first normal equation thus
+        // supplies the same sample mean used when the system has no rank.
+        let mean = rhs[0] / gram[0][0].max(1.);
+        if !solve_scaled_stack(gram, &mut rhs, degree) {
+            rhs = [0.; 20];
+            rhs[0] = mean;
+        }
+        Self { beta: rhs, unit }
+    }
+    pub(super) fn value(&self, basis: &[f64]) -> f64 {
+        self.beta.iter().zip(basis).map(|(a, b)| a * b).sum::<f64>() * self.unit
+    }
 }
 
 pub(super) fn trigger_progress(states: &[FutureTriggerPathState]) -> f64 {

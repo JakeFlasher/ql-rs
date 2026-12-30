@@ -1,4 +1,5 @@
 use crate::LevyModel;
+use crate::time_changed_and_sato::{Cx, Jet4, PricingExponent};
 use ql_ad::{Dual, Dual2, Real};
 use ql_instruments::OptionType;
 use ql_vol::black_scholes_price;
@@ -19,6 +20,35 @@ impl<T: Real> LevyModel<T> for MertonJumpDiffusion<T> {
         (passive_zero(self.lambda_j) || (passive_zero(self.mu_j) && passive_zero(self.delta_j)))
             .then_some(self.sigma)
     }
+    fn conditional_merton(&self) -> Option<Self> {
+        Some(*self)
+    }
+    fn tilted_real_exponent(&self, u: T, beta: T) -> Option<T> {
+        let shift = self.delta_j * self.delta_j * beta;
+        let tilted = Self {
+            mu_j: self.mu_j + shift,
+            lambda_j: self.lambda_j * ((self.mu_j + shift * 0.5) * beta).exp(),
+            ..*self
+        };
+        Some(tilted.char_exponent(u).0)
+    }
+    fn centered_exponent(&self, u: T, beta: T) -> Option<(T, T)> {
+        if self.mu_j.val().abs().max(self.delta_j.val()) > f64::EPSILON.sqrt() {
+            return None;
+        }
+        let z = Cx::new(beta, u);
+        let variance = crate::diffusion_exponent(self.delta_j, z);
+        let a = z.scale(self.mu_j).add(variance);
+        // Evaluate exp(a) - 1 - a with all first- and second-order lanes.
+        let tail = if a.abs_val() < 0.05 {
+            a.mul(a).mul(a.neg().phi2())
+        } else {
+            a.exp().sub(Cx::one()).sub(a)
+        };
+        let value =
+            crate::diffusion_exponent(self.sigma, z).add(tail.add(variance).scale(self.lambda_j));
+        Some((value.re, value.im))
+    }
     fn martingale_compensator(&self) -> T {
         self.validate_martingale_domain()
             .expect("invalid Merton martingale domain");
@@ -29,10 +59,13 @@ impl<T: Real> LevyModel<T> for MertonJumpDiffusion<T> {
         self.char_exponent_shifted(u, T::zero())
     }
     fn char_exponent_shifted(&self, u: T, beta: T) -> (T, T) {
-        let q = self.delta_j * self.delta_j;
-        let b2_u2 = beta * beta - u * u;
-        let log_amp = beta * self.mu_j + q * b2_u2 * 0.5;
-        let ang = u * (self.mu_j + q * beta);
+        let z = Cx::new(beta, u);
+        let diffusion = crate::diffusion_exponent(self.sigma, z);
+        if self.gaussian_diffusion_vol().is_some() {
+            return (diffusion.re, diffusion.im);
+        }
+        let log_amp = beta * self.mu_j + crate::diffusion_exponent(self.delta_j, z).re;
+        let ang = u * (self.mu_j + self.delta_j * (self.delta_j * beta));
         let e = log_amp.exp();
         // Resolve exp(log_amp) cos(ang) - 1 for small jumps.
         let jump = if log_amp.val().abs() < 0.5 && ang.val().abs() < 0.5 {
@@ -41,13 +74,31 @@ impl<T: Real> LevyModel<T> for MertonJumpDiffusion<T> {
         } else {
             e * ang.cos() - 1.
         };
-        let re = self.sigma * self.sigma * b2_u2 * 0.5 + self.lambda_j * jump;
-        let im = self.sigma * self.sigma * u * beta + self.lambda_j * e * ang.sin();
+        let re = diffusion.re + self.lambda_j * jump;
+        let im = diffusion.im + self.lambda_j * e * ang.sin();
         (re, im)
     }
     fn cumulants(&self, r: T, q: T, t: T) -> (T, T, T) {
         let om = self.martingale_compensator();
-        let c1 = (r - q + om + self.lambda_j * self.mu_j) * t;
+        let c1 = if let Some((re, _)) = self.centered_exponent(T::zero(), T::one()) {
+            (r - q - re) * t
+        } else {
+            (r - q + om + self.lambda_j * self.mu_j) * t
+        };
+        let jump_size = self.mu_j.val().abs().max(self.delta_j.val());
+        if jump_size > 0. && !(1e-75..=1e75).contains(&jump_size) {
+            let (s, m, d, l, one) = (self.sigma, self.mu_j, self.delta_j, self.lambda_j, T::one());
+            let w = ql_ad::ScaledJetCoeff::from_f64(1.);
+            return (
+                c1,
+                T::sum_products(&[(w, [s, s, t, one]), (w, [m, m, l, t]), (w, [d, d, l, t])]),
+                T::sum_products(&[
+                    (w, [m, m, m, m, l, t]),
+                    (w * 6., [m, m, d, d, l, t]),
+                    (w * 3., [d, d, d, d, l, t]),
+                ]),
+            );
+        }
         let mu2 = self.mu_j * self.mu_j;
         let del2 = self.delta_j * self.delta_j;
         let c2 = (self.sigma * self.sigma + self.lambda_j * (mu2 + del2)) * t;
@@ -57,13 +108,36 @@ impl<T: Real> LevyModel<T> for MertonJumpDiffusion<T> {
         (c1, c2, c4)
     }
 }
-// Each summand is bounded by one. Geometric bounds on both omitted tails
-// control option error under both the cash and stock-tilted Poisson laws.
+
+// Keep the conditional gap even when a small log shift rounds both
+// discounted legs to the same amount.
+pub(crate) fn conditional_legs<T: Real>(
+    [asset, cash, base_gap]: [T; 3],
+    stock: bool,
+    ratio_log: T,
+) -> [T; 3] {
+    let (s, k) = if stock {
+        (asset, cash * (-ratio_log).exp())
+    } else {
+        (asset * ratio_log.exp(), cash)
+    };
+    let gap = if ratio_log.val().abs() > 1e-4 {
+        s - k
+    } else if stock {
+        base_gap - cash * (-ratio_log).exp_m1()
+    } else {
+        base_gap + asset * ratio_log.exp_m1()
+    };
+    [s, k, gap]
+}
+
+// Geometric tail bounds control omitted probability under the cash and
+// stock-tilted Poisson laws. The payoff is bounded by its prepaid leg.
 fn poisson_expectation<T: Real>(
     mean: T,
     max_terms: usize,
     tail_tolerance: f64,
-    payoff: impl Fn(usize) -> Result<T, &'static str>,
+    mut payoff: impl FnMut(usize) -> Result<T, &'static str>,
 ) -> Result<T, &'static str> {
     if !mean.all_lanes_finite() || mean.val() < 0.0 || mean.val() > (1_u64 << 52) as f64 {
         return Err("unrepresentable Poisson mean");
@@ -101,23 +175,34 @@ fn poisson_expectation<T: Real>(
     let (mut lower, mut upper) = (mode, mode);
     let (mut w_lower, mut w_upper) = (weight, weight);
     let mut used = 1;
+    // d^k p_n/dmu^k is a finite difference of p_n through p_(n-k).
+    // Keep the historical two shifted terms for scalar and low-order calls.
+    let order = T::derivative_order().max(2);
     loop {
         let lower_tail = if lower == 0 {
             0.0
         } else {
             w_lower.val() * lower as f64 / mean.val() / (1.0 - (lower - 1) as f64 / mean.val())
         };
-        let upper_tail = w_upper.val() * mean.val()
+        let mut upper_tail = w_upper.val() * mean.val()
             / (upper + 1) as f64
             / (1.0 - mean.val() / (upper + 2) as f64);
-        // n=1,2 must be evaluated even at mean=0 to retain Dual2 intensity jets.
-        if lower_tail + upper_tail <= tail_tolerance && upper >= 2 {
+        if mean.val() > 0. && upper >= order {
+            let mut shifted = w_upper.val();
+            let mut extra = shifted;
+            for j in 1..order {
+                shifted = shifted * (upper + 1 - j) as f64 / mean.val();
+                extra += shifted;
+            }
+            upper_tail += extra;
+        }
+        if lower_tail + upper_tail <= tail_tolerance && upper >= order {
             return Ok(sum);
         }
         if used == max_terms {
             return Err("Poisson work budget exhausted before both tails converged");
         }
-        if lower_tail > upper_tail && upper >= 2 {
+        if lower_tail > upper_tail && upper >= order {
             w_lower *= T::from_f64(lower as f64) / mean;
             lower -= 1;
             sum += w_lower * payoff(lower)?;
@@ -152,6 +237,33 @@ impl<T: Real> MertonJumpDiffusion<T> {
             }
             Ok(())
         })
+    }
+
+    // Factor out the larger cash or stock count probability. The log ratio
+    // passed to each conditional price also works for independent clocks.
+    pub(crate) fn condition_counts(
+        &self,
+        expiry: T,
+        max_terms: usize,
+        tolerance: f64,
+        mut price: impl FnMut(usize, bool, T) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        let log_moment = self.mu_j + self.delta_j * self.delta_j * 0.5;
+        let mean = self.lambda_j * expiry;
+        let drift = mean * log_moment.exp_m1();
+        let mut weighted = |n: usize, stock: bool| {
+            let ratio = log_moment * n as f64 - drift;
+            if stock == (ratio.val() > 0.) {
+                price(n, stock, ratio)
+            } else {
+                Ok(T::zero())
+            }
+        };
+        let cash = poisson_expectation(mean, max_terms, tolerance, |n| weighted(n, false))?;
+        let stock = poisson_expectation(mean * log_moment.exp(), max_terms, tolerance, |n| {
+            weighted(n, true)
+        })?;
+        Ok(cash + stock)
     }
 
     /// `max_terms` is a work budget for each centered Poisson expectation, not
@@ -233,42 +345,53 @@ impl<T: Real> MertonJumpDiffusion<T> {
                 }
                 return Ok(intrinsic);
             }
-            let log_moment = self.mu_j + self.delta_j * self.delta_j * 0.5;
-            let jump_moment = log_moment.exp();
-            let mean = self.lambda_j * expiry;
-            let variance = self.sigma * self.sigma * expiry;
-            let log_drift = (rate - div - self.lambda_j * log_moment.exp_m1()) * expiry;
-            let log_forward = (spot / strike).ln() + log_drift;
-            let sign = if kind.is_call() { 1.0 } else { -1.0 };
-            let probability = |n: usize, stock: bool| {
-                let var = variance + self.delta_j * self.delta_j * n as f64;
-                let log_mean = log_forward - variance * 0.5 + self.mu_j * n as f64;
-                if var.val() == 0.0 {
-                    if log_mean.val() == 0.0
-                        || (spot * (log_drift + self.mu_j * n as f64).exp()).val() == strike.val()
-                    {
-                        boundary_probability(n, stock)
-                    } else if sign * log_mean.val() > 0.0 {
-                        Ok(T::one())
-                    } else {
-                        Ok(T::zero())
-                    }
-                } else {
-                    let st = var.sqrt();
-                    let d = log_mean / st + if stock { st } else { T::zero() };
-                    Ok((d * sign).norm_cdf())
-                }
+            let diffusion = self.sigma * expiry.sqrt();
+            let discount = crate::fft::discount(rate, expiry);
+            let asset = crate::fft::discount(div, expiry)(spot);
+            let cash = discount(strike);
+            let carry = (rate - div) * expiry;
+            let forward = spot * carry.exp();
+            let base_gap = if forward.val().is_normal() {
+                discount(ql_math::scaled_math::forward_gap(
+                    spot, strike, carry, forward,
+                ))
+            } else {
+                asset - cash
             };
-            // w_n exp((r_n-r)T) equals the stock-tilted weight. Summing the two
-            // bounded CDF legs separately avoids 0*infinity in that adjustment.
-            let cash =
-                poisson_expectation(mean, max_terms, tail_tolerance, |n| probability(n, false))?;
-            let stock = poisson_expectation(mean * jump_moment, max_terms, tail_tolerance, |n| {
-                probability(n, true)
-            })?;
-            let price = (spot * (-div * expiry).exp() * stock
-                - strike * (-rate * expiry).exp() * cash)
-                * sign;
+
+            let payoff = |n: usize, stock: bool, ratio_log: T| {
+                let [s, k, gap] = conditional_legs([asset, cash, base_gap], stock, ratio_log);
+                let jump = self.delta_j * (n as f64).sqrt();
+                let scale = diffusion.val().max(jump.val());
+                if scale == 0. {
+                    if gap.val() == 0.
+                        || (self.sigma.has_nonzero_derivative_lanes()
+                            && (spot * (carry + ratio_log).exp()).val() == strike.val())
+                    {
+                        let p = boundary_probability(n, false)?;
+                        let q = boundary_probability(n, true)?;
+                        let value = gap * p + s * (q - p);
+                        return Ok(if kind.is_call() { value } else { -value });
+                    }
+                    return Ok((if kind.is_call() { gap } else { -gap }).max_val(T::zero()));
+                }
+                let sd = if n == 0 {
+                    diffusion
+                } else {
+                    let x = diffusion / scale;
+                    let y = jump / scale;
+                    (x * x + y * y).sqrt() * scale
+                };
+                Ok(ql_vol::black76_with_difference(
+                    s,
+                    k,
+                    gap,
+                    sd,
+                    T::one(),
+                    kind.is_call(),
+                ))
+            };
+            let price = self.condition_counts(expiry, max_terms, tail_tolerance, payoff)?;
             if !price.all_lanes_finite() {
                 return Err("non-finite Merton option price");
             }
@@ -592,102 +715,19 @@ pub struct ContTankovBatesSvjPideReport<T: Real = f64> {
     pub put_call_parity_abs_error: T,
 }
 
-#[derive(Clone, Copy)]
-struct Cx<T: Real> {
-    re: T,
-    im: T,
-}
-impl<T: Real> Cx<T> {
-    fn new(re: T, im: T) -> Self {
-        Self { re, im }
-    }
-    fn add(self, o: Self) -> Self {
-        Self::new(self.re + o.re, self.im + o.im)
-    }
-    fn sub(self, o: Self) -> Self {
-        Self::new(self.re - o.re, self.im - o.im)
-    }
-    fn mul(self, o: Self) -> Self {
-        Self::new(
-            self.re * o.re - self.im * o.im,
-            self.re * o.im + self.im * o.re,
-        )
-    }
-    fn div(self, o: Self) -> Self {
-        let scale = o.re.val().abs().max(o.im.val().abs());
-        let (x, y) = (o.re / scale, o.im / scale);
-        let den = x * x + y * y;
-        let (a, b) = (self.re / scale, self.im / scale);
-        Self::new((a * x + b * y) / den, (b * x - a * y) / den)
-    }
-    fn scale(self, x: T) -> Self {
-        Self::new(self.re * x, self.im * x)
-    }
-    fn exp(self) -> Self {
-        let e = self.re.exp();
-        Self::new(e * self.im.cos(), e * self.im.sin())
-    }
-    fn ln(self) -> Self {
-        let scale = self.re.val().abs().max(self.im.val().abs());
-        let x = self.re / scale;
-        let y = self.im / scale;
-        let mag = (x * x + y * y).ln() * 0.5 + scale.ln();
-        let arg = if self.re.val().abs() >= self.im.val().abs() {
-            let a = (self.im / self.re).atan();
-            if self.re.val().is_sign_negative() {
-                a + std::f64::consts::PI.copysign(self.im.val())
-            } else {
-                a
-            }
-        } else {
-            T::from_f64(std::f64::consts::FRAC_PI_2.copysign(self.im.val()))
-                - (self.re / self.im).atan()
-        };
-        Self::new(mag, arg)
-    }
-    fn sqrt(self) -> Self {
-        let r = (self.re * self.re + self.im * self.im).sqrt();
-        if r.val() == 0.0 {
-            return Self::new(T::zero(), T::zero());
-        }
-        if self.re.val() >= 0.0 {
-            let a = ((r + self.re) * T::from_f64(0.5)).sqrt();
-            let b = self.im / (a * T::from_f64(2.0));
-            Self::new(a, b)
-        } else {
-            let b_mag = ((r - self.re) * T::from_f64(0.5)).sqrt();
-            let b = if self.im.val() >= 0.0 { b_mag } else { -b_mag };
-            let a = self.im / (b * T::from_f64(2.0));
-            Self::new(a, b)
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct BatesInvariants<T: Real> {
-    t: T,
-    kappa: T,
-    sigv: T,
-    sigv_sq: T,
-    half_sigj2: T,
-    rate_minus_div: T,
-    jump_exp: T,
-}
-
 /// Pure Heston log-return characteristic function $\mathbb{E}[e^{i z \ln(S_T / S_0)}]$
 /// evaluated via the cancellation-free Andersen–Lake log-factor $A(t) = 1 + (k_u - d)\frac{1 - e^{-d t}}{2 d}$
 /// with continuous Lord–Kahl phase unwrapping along increasing contour nodes $z = u - i/2$.
 fn bates_heston_cf_unwrapped<T: Real>(
     s: &ContTankovBatesSvjPideSpec<T>,
-    inv: &BatesInvariants<T>,
+    sigv_sq: T,
     drift_x: T,
     z: Cx<T>,
     prev_arg: &mut f64,
 ) -> Cx<T> {
-    let t = inv.t;
-    let kappa = inv.kappa;
-    let sigv = inv.sigv;
-    let sigv_sq = inv.sigv_sq;
+    let t = s.maturity;
+    let kappa = s.kappa;
+    let sigv = s.sigma_v;
     let one = Cx::new(T::one(), T::zero());
     let iu = Cx::new(-z.im, z.re);
     let forcing = iu.add(z.mul(z));
@@ -800,44 +840,12 @@ fn bates_heston_cf_unwrapped<T: Real>(
 
     let d = d_sq.sqrt();
     let w = d.scale(t);
-    let w_mag = w.re.val().hypot(w.im.val());
-    let (phi1, phi2) = if w_mag < 0.05 {
-        let mut p1 = Cx::new(T::from_f64(-1.0 / 3628800.0), T::zero());
-        for (sign, inv_f) in [
-            (1.0, 1.0 / 362880.0),
-            (-1.0, 1.0 / 40320.0),
-            (1.0, 1.0 / 5040.0),
-            (-1.0, 1.0 / 720.0),
-            (1.0, 1.0 / 120.0),
-            (-1.0, 1.0 / 24.0),
-            (1.0, 1.0 / 6.0),
-            (-1.0, 0.5),
-            (1.0, 1.0),
-        ] {
-            p1 = Cx::new(T::from_f64(sign * inv_f), T::zero()).add(w.mul(p1));
-        }
-        let mut p2 = Cx::new(T::from_f64(-1.0 / 39916800.0), T::zero());
-        for (sign, inv_f) in [
-            (1.0, 1.0 / 3628800.0),
-            (-1.0, 1.0 / 362880.0),
-            (1.0, 1.0 / 40320.0),
-            (-1.0, 1.0 / 5040.0),
-            (1.0, 1.0 / 720.0),
-            (-1.0, 1.0 / 120.0),
-            (1.0, 1.0 / 24.0),
-            (-1.0, 1.0 / 6.0),
-            (1.0, 0.5),
-        ] {
-            p2 = Cx::new(T::from_f64(sign * inv_f), T::zero()).add(w.mul(p2));
-        }
-        (p1, p2)
+    let phi1 = w.phi1();
+    let phi2 = if w.abs_val() < 0.05 {
+        w.phi2()
     } else {
-        let ed = w.scale(T::from_f64(-1.0)).exp();
-        let p1 = one.sub(ed).div(w);
-        let p2 = one.sub(p1).div(w);
-        (p1, p2)
+        one.sub(phi1).div(w)
     };
-
     let q = phi1.scale(half_t);
     let t_minus_2q = w.mul(phi2).scale(t);
     let (ku_minus_d, r_scaled) = if ku.re.val() >= 0.0 {
@@ -881,82 +889,6 @@ fn bates_heston_cf_unwrapped<T: Real>(
     };
     let big_d = forcing.scale(T::from_f64(-1.0)).mul(q).div(a_fac);
     iu.scale(drift_x).add(c_heston).add(big_d.scale(s.v0)).exp()
-}
-
-#[derive(Clone, Copy)]
-struct TruncPoly4<T: Real> {
-    c: [T; 5],
-}
-
-impl<T: Real> TruncPoly4<T> {
-    fn zero() -> Self {
-        Self { c: [T::zero(); 5] }
-    }
-    fn one() -> Self {
-        let mut out = Self::zero();
-        out.c[0] = T::one();
-        out
-    }
-    fn constant(x: T) -> Self {
-        let mut out = Self::zero();
-        out.c[0] = x;
-        out
-    }
-    fn variable() -> Self {
-        let mut out = Self::zero();
-        out.c[1] = T::one();
-        out
-    }
-    fn add(self, rhs: Self) -> Self {
-        Self {
-            c: std::array::from_fn(|i| self.c[i] + rhs.c[i]),
-        }
-    }
-    fn sub(self, rhs: Self) -> Self {
-        Self {
-            c: std::array::from_fn(|i| self.c[i] - rhs.c[i]),
-        }
-    }
-    fn scale(self, x: T) -> Self {
-        Self {
-            c: std::array::from_fn(|i| self.c[i] * x),
-        }
-    }
-    fn mul(self, rhs: Self) -> Self {
-        let mut out = Self::zero();
-        for i in 0..=4 {
-            for j in 0..=4 - i {
-                out.c[i + j] += self.c[i] * rhs.c[j];
-            }
-        }
-        out
-    }
-    fn div(self, rhs: Self) -> Self {
-        // The closed form is only used with a nonzero constant denominator.
-        // Recursing on coefficients avoids a generic Newton iteration and is
-        // exact in the quotient algebra T[[z]]/(z^5).
-        let mut out = Self::zero();
-        for n in 0..=4 {
-            let mut v = self.c[n];
-            for j in 1..=n {
-                v -= rhs.c[j] * out.c[n - j];
-            }
-            out.c[n] = v / rhs.c[0];
-        }
-        out
-    }
-    fn exp_nilpotent(self) -> Self {
-        // This helper is called only for a polynomial with zero constant.
-        let mut out = Self::one();
-        let mut power = Self::one();
-        let mut fact = 1.0;
-        for n in 1..=4 {
-            power = power.mul(self);
-            fact *= n as f64;
-            out = out.add(power.scale(T::from_f64(1.0 / fact)));
-        }
-        out
-    }
 }
 
 fn bates_heston_rk4_cumulants<T: Real>(s: &ContTankovBatesSvjPideSpec<T>, steps: usize) -> [T; 4] {
@@ -1058,33 +990,23 @@ fn bates_heston_log_cumulants<T: Real>(
         }
     }
 
-    let z = TruncPoly4::<T>::variable();
+    let one = Jet4::constant(T::one());
+    let z = Jet4::from_coeffs([T::zero(), T::one(), T::zero(), T::zero(), T::zero()]);
     let kappa = s.kappa;
     let sigma = s.sigma_v;
-    let k = TruncPoly4::constant(kappa).sub(z.scale(s.rho * sigma));
+    let k = Jet4::constant(kappa).sub(z.scale(s.rho * sigma));
     let kappa_sq = kappa * kappa;
     let c1 = (sigma * sigma - T::from_f64(2.0) * kappa * s.rho * sigma) / kappa_sq;
     let c2 = sigma * sigma * (s.rho * s.rho - T::one()) / kappa_sq;
-    let x = z.scale(c1).add(z.mul(z).scale(c2));
-    let x2 = x.mul(x);
-    let x3 = x2.mul(x);
-    let x4 = x3.mul(x);
-    let d = TruncPoly4::one()
-        .add(x.scale(T::from_f64(0.5)))
-        .sub(x2.scale(T::from_f64(0.125)))
-        .add(x3.scale(T::from_f64(0.0625)))
-        .sub(x4.scale(T::from_f64(5.0 / 128.0)))
+    let d = Jet4::from_coeffs([T::one(), c1, c2, T::zero(), T::zero()])
+        .sqrt()
         .scale(kappa);
     let numer = z.mul(z).sub(z);
     let kd = k.add(d);
     let delta = numer.div(kd);
     let g_tilde = delta.div(kd);
     let g = g_tilde.scale(sigma * sigma);
-    let d_minus_k = d.sub(TruncPoly4::constant(kappa));
-    let w = d_minus_k.scale(-s.maturity);
-    let ed0 = (-kappa * s.maturity).exp();
-    let ed = w.exp_nilpotent().scale(ed0);
-    let one = TruncPoly4::one();
+    let ed = d.scale(-s.maturity).exp();
     let one_minus_ed = one.sub(ed);
     let big_d = delta.mul(one_minus_ed).div(one.sub(g.mul(ed)));
     let q_tilde = g_tilde.mul(one_minus_ed).div(one.sub(g));
@@ -1146,17 +1068,7 @@ pub fn try_evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
         let t = s.maturity;
         let kappa = s.kappa;
         let sigv = s.sigma_v;
-        let bates_inv = BatesInvariants {
-            t,
-            kappa,
-            sigv,
-            sigv_sq: sigv * sigv,
-            half_sigj2: T::from_f64(0.5) * s.jump_std_sigma_j * s.jump_std_sigma_j,
-            rate_minus_div: s.risk_free_rate - s.dividend_yield,
-            jump_exp: (s.jump_mean_mu_j
-                + s.jump_std_sigma_j * s.jump_std_sigma_j * T::from_f64(0.5))
-            .exp(),
-        };
+        let sigv_sq = sigv * sigv;
         const X: [f64; 16] = [
             -0.9894009349916499,
             -0.9445750230732326,
@@ -1211,39 +1123,29 @@ pub fn try_evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
                 put_call_parity_abs_error: T::zero(),
             });
         }
-        let omega = s.jump_intensity_lambda * bates_inv.jump_exp - s.jump_intensity_lambda;
-        let c1 = heston_cumulants[0]
-            + (s.risk_free_rate - s.dividend_yield - omega) * t
-            + s.jump_intensity_lambda * s.jump_mean_mu_j * t;
-        let c2 = heston_cumulants[1]
-            + s.jump_intensity_lambda
-                * (s.jump_std_sigma_j * s.jump_std_sigma_j + s.jump_mean_mu_j * s.jump_mean_mu_j)
-                * t;
-        let mu2 = s.jump_mean_mu_j * s.jump_mean_mu_j;
-        let mu3 = mu2 * s.jump_mean_mu_j;
-        let mu4 = mu2 * mu2;
-        let del2 = s.jump_std_sigma_j * s.jump_std_sigma_j;
-        let del4 = del2 * del2;
+        let jumps = MertonJumpDiffusion {
+            sigma: T::zero(),
+            lambda_j: s.jump_intensity_lambda,
+            mu_j: s.jump_mean_mu_j,
+            delta_j: s.jump_std_sigma_j,
+        };
+        let omega = -jumps.martingale_compensator();
+        let (jump_c1, jump_c2, jump_c4) = jumps.cumulants(s.risk_free_rate, s.dividend_yield, t);
+        let c1 = heston_cumulants[0] + jump_c1;
+        let c2 = heston_cumulants[1] + jump_c2;
         let c3 = heston_cumulants[2]
-            + s.jump_intensity_lambda * (mu3 + T::from_f64(3.0) * s.jump_mean_mu_j * del2) * t;
-        let c4 = heston_cumulants[3]
-            + s.jump_intensity_lambda
-                * (mu4 + T::from_f64(6.0) * mu2 * del2 + T::from_f64(3.0) * del4)
+            + jumps.lambda_j
+                * jumps.mu_j
+                * (jumps.mu_j * jumps.mu_j + jumps.delta_j * jumps.delta_j * 3.)
                 * t;
-
+        let c4 = heston_cumulants[3] + jump_c4;
         let call_lb = (disc_s - disc_k).max_val(T::zero());
         let (call, pure_call) = if s.v0.val() == 0.0
             && s.theta.val() == 0.0
             && !s.v0.has_nonzero_derivative_lanes()
             && !s.theta.has_nonzero_derivative_lanes()
         {
-            let merton = MertonJumpDiffusion {
-                sigma: T::zero(),
-                lambda_j: s.jump_intensity_lambda,
-                mu_j: s.jump_mean_mu_j,
-                delta_j: s.jump_std_sigma_j,
-            };
-            let call = merton
+            let call = jumps
                 .try_merton_series_price(
                     s.spot,
                     s.strike,
@@ -1263,7 +1165,7 @@ pub fn try_evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
             // homogeneity in (spot, strike), and evaluates both pure-Heston and jump-augmented Bates
             // prices in one pass with continuous Lord-Kahl phase unwrapping.
             let x_money = (s.spot / s.strike).ln();
-            let drift_x0 = bates_inv.rate_minus_div * t;
+            let drift_x0 = (s.risk_free_rate - s.dividend_yield) * t;
             let var_scale = if heston_cumulants[1].val() > 1e-12 {
                 heston_cumulants[1].val()
             } else {
@@ -1291,15 +1193,6 @@ pub fn try_evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
                 jump_mean_mu_j: s.jump_mean_mu_j.val(),
                 jump_std_sigma_j: s.jump_std_sigma_j.val(),
             };
-            let inv_primal = BatesInvariants {
-                t: bates_inv.t.val(),
-                kappa: bates_inv.kappa.val(),
-                sigv: bates_inv.sigv.val(),
-                sigv_sq: bates_inv.sigv_sq.val(),
-                half_sigj2: bates_inv.half_sigj2.val(),
-                rate_minus_div: bates_inv.rate_minus_div.val(),
-                jump_exp: bates_inv.jump_exp.val(),
-            };
             let drift_x0_primal = drift_x0.val();
             let omega_primal = omega.val();
             let lam_t_primal = s_primal.jump_intensity_lambda * s_primal.maturity;
@@ -1315,7 +1208,7 @@ pub fn try_evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
                 let mut dummy_arg = 0.0;
                 let base_cf = bates_heston_cf_unwrapped(
                     &s_primal,
-                    &inv_primal,
+                    sigv_sq.val(),
                     drift_x0_primal,
                     z,
                     &mut dummy_arg,
@@ -1378,7 +1271,7 @@ pub fn try_evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
             let mut int_b = T::zero();
             let mut int_0 = T::zero();
             let mut prev_arg = 0.0_f64;
-            let one_cx = Cx::new(T::one(), T::zero());
+            let jump_drift = jumps.pricing_compensator();
             for (s_a, s_b) in panels {
                 let mid = 0.5 * (s_a + s_b);
                 let half_step = 0.5 * (s_b - s_a);
@@ -1389,16 +1282,10 @@ pub fn try_evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
                     let weight = T::from_f64(W[i] * half_step * 2.0 / sv.cosh());
 
                     let z = Cx::new(u, T::from_f64(-0.5));
-                    let iz = Cx::new(T::from_f64(0.5), u);
-                    let base_cf =
-                        bates_heston_cf_unwrapped(s, &bates_inv, drift_x0, z, &mut prev_arg);
-                    let jump_arg = iz
-                        .scale(s.jump_mean_mu_j)
-                        .add(z.mul(z).scale(-bates_inv.half_sigj2))
-                        .exp();
-                    let jump_mult = iz
-                        .scale(-omega * t)
-                        .add(jump_arg.sub(one_cx).scale(s.jump_intensity_lambda * t))
+                    let base_cf = bates_heston_cf_unwrapped(s, sigv_sq, drift_x0, z, &mut prev_arg);
+                    let (jr, ji) = jumps.pricing_exponent(u, T::from_f64(0.5));
+                    let jump_mult = Cx::new(jr + jump_drift * 0.5, ji + jump_drift * u)
+                        .scale(t)
                         .exp();
                     let bates_cf = base_cf.mul(jump_mult);
                     let phase = Cx::new(T::zero(), u * x_money).exp();
@@ -1407,7 +1294,8 @@ pub fn try_evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
                 }
             }
             let sqrt_sk_disc_inv_pi =
-                (s.spot * s.strike).sqrt() * (-s.risk_free_rate * t).exp() / std::f64::consts::PI;
+                s.spot.sqrt() * s.strike.sqrt() * (-s.risk_free_rate * t).exp()
+                    / std::f64::consts::PI;
             let call = (disc_s - sqrt_sk_disc_inv_pi * int_b)
                 .max_val(call_lb)
                 .min_val(disc_s);
@@ -1502,15 +1390,22 @@ pub fn evaluate_cont_tankov_merton_jump_diffusion<T: Real>(
     };
     let mjd_call = model.merton_series_price(s0, k, r, q, mat, OptionType::Call, 16_384);
     let bs_diff = black_scholes_price(s0, k, sig, mat, r, q, true);
-    let k_j = (mu_j + del_j * del_j * 0.5).exp() - T::one();
-    let lam_prime = lam * (T::one() + k_j);
+    let log_moment = mu_j + del_j * del_j * 0.5;
+    let k_j = log_moment.exp_m1();
+    let lam_prime = lam * log_moment.exp();
 
-    let mu2 = mu_j * mu_j;
-    let del2 = del_j * del_j;
-    let var_mjd = (sig * sig + lam * (mu2 + del2)) * mat;
-    let fourth_jump =
-        lam * (mu2 * mu2 + T::from_f64(6.0) * mu2 * del2 + T::from_f64(3.0) * del2 * del2) * mat;
-    let kurt_ex = fourth_jump / (var_mjd * var_mjd).max_val(T::from_f64(1e-12));
+    // Standardized cumulants are invariant under a common return scale.
+    let scale = sig.val().max(mu_j.val().abs()).max(del_j.val());
+    let scale = if scale == 0. { 1. } else { scale };
+    let (s, m, d) = (sig / scale, mu_j / scale, del_j / scale);
+    let (m2, d2) = (m * m, d * d);
+    let v = s * s + lam * (m2 + d2);
+    let var_mjd = v * scale * scale * mat;
+    let kurt_ex = if v.val() > 0. && mat.val() > 0. {
+        lam * (m2 * m2 + m2 * d2 * 6. + d2 * d2 * 3.) / v / v / mat
+    } else {
+        T::zero()
+    };
 
     ContTankovMertonJumpDiffusionReport {
         martingale_jump_compensator_k: k_j,

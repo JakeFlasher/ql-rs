@@ -3,7 +3,7 @@
 //! `Dual2`, `TapeVar`).
 use crate::hhw_fd::{HhwDynamics, HhwFdConfig, solve_hhw3d_european};
 use ql_ad::{Dual, Real, TapeScope};
-use ql_math::ou_moments::{decay_ratio, integrated_decay_square};
+use ql_math::ou_moments::integrated_decay_square;
 use ql_models::HestonParams;
 use std::fmt;
 
@@ -177,10 +177,7 @@ impl<T: Real> Hhw3dAdiParams<T> {
         {
             return Err(PdeError::InvalidParameters("Heston-HW domain"));
         }
-        if self.rho_sv.val().abs() > 1.0
-            || self.rho_sr.val().abs() > 1.0
-            || self.rho_vr.val().abs() > 1.0
-        {
+        if !ql_math::is_psd_correlation3(self.rho_sv.val(), self.rho_sr.val(), self.rho_vr.val()) {
             return Err(PdeError::NonPsdCorrelation);
         }
         // Reject silent mismatch between compatibility field `eta_v` and canonical `sigma_v`.
@@ -193,14 +190,6 @@ impl<T: Real> Hhw3dAdiParams<T> {
                 .max(1.0);
         if (self.eta_v.val() - self.sigma_v.val()).abs() > vov_tol {
             return Err(PdeError::InvalidParameters("eta_v must match sigma_v"));
-        }
-        // Schur-complement PSD check matching `HhwDynamics::validate`.
-        let (a, b, c) = (self.rho_sv.val(), self.rho_sr.val(), self.rho_vr.val());
-        let x = (1.0 - a) * (1.0 + a);
-        let y = (1.0 - b) * (1.0 + b);
-        let z = (-a).mul_add(b, c);
-        if z.abs() > x.sqrt() * y.sqrt() * (1.0 + 8.0 * f64::EPSILON) {
-            return Err(PdeError::NonPsdCorrelation);
         }
         validate_hhw3d_grid(self.nx, self.nv, self.nr, self.nt)?;
         Ok(())
@@ -230,6 +219,7 @@ pub struct SinhGrid3D {
     pub r: Vec<f64>,
 }
 impl SinhGrid3D {
+    /// Build three strictly increasing axes under the HHW node budget.
     pub fn new(
         ns: usize,
         nv: usize,
@@ -238,29 +228,22 @@ impl SinhGrid3D {
         v0: f64,
         r0: f64,
     ) -> Result<Self, PdeError> {
-        if ns < 3
-            || nv < 3
-            || nr < 3
-            || !spot.is_finite()
-            || spot <= 0.0
-            || !v0.is_finite()
-            || v0 < 0.0
-            || !r0.is_finite()
-        {
+        validate_hhw3d_grid(ns, nv, nr, 1)?;
+        if !spot.is_finite() || spot <= 0.0 || !v0.is_finite() || v0 < 0.0 || !r0.is_finite() {
             return Err(PdeError::InvalidGrid);
         }
-        fn mesh(n: usize, lo: f64, hi: f64, focus: f64, c: f64) -> Vec<f64> {
-            let a = ((lo - focus) / c).asinh();
-            let b = ((hi - focus) / c).asinh();
-            (0..n)
-                .map(|i| focus + c * (a + (b - a) * i as f64 / (n - 1) as f64).sinh())
-                .collect()
-        }
-        Ok(Self {
-            s: mesh(ns, (spot * 0.05).max(1e-8), spot * 5.0, spot, spot * 0.25),
+        let mesh = crate::SinhGrid1D::mesh;
+        let grid = Self {
+            s: mesh(ns, spot * 0.05, spot * 5.0, spot, spot * 0.25),
             v: mesh(nv, 0.0, (v0 * 8.0).max(0.5), v0.max(0.04), 0.05),
             r: mesh(nr, r0 - 0.25, r0 + 0.25, r0, 0.05),
-        })
+        };
+        for axis in [&grid.s, &grid.v, &grid.r] {
+            if !axis.iter().all(|v| v.is_finite()) || !axis.windows(2).all(|p| p[0] < p[1]) {
+                return Err(PdeError::InvalidGrid);
+            }
+        }
+        Ok(grid)
     }
 }
 
@@ -343,14 +326,6 @@ impl Fd3dHestonHullWhiteEngine {
             q.nt = self.nt;
             q.validate()?;
             let t = q.expiry;
-            // Exact E[\int_0^T v_s ds] = theta_v * T + (v0 - theta_v) * T * phi1(kappa_v * T),
-            // smooth across kappa_v = 0 and T = 0 via ou_moments::decay_ratio.
-            let integrated = q.theta_v * t + (q.v0 - q.theta_v) * t * decay_ratio(q.kappa_v * t);
-
-            // Exact Var(\int_0^T r_s ds) = sigma_r^2 * T^3 * phi3(a_r * T),
-            // smooth across a_r = 0 and T = 0 via ou_moments::integrated_decay_square.
-            let rate_var = q.sigma_r * q.sigma_r * t * t * t * integrated_decay_square(q.a_r * t);
-
             let vol_of_vol = if !q.sigma_v.has_nonzero_derivative_lanes()
                 && q.eta_v.has_nonzero_derivative_lanes()
             {
@@ -385,12 +360,19 @@ impl Fd3dHestonHullWhiteEngine {
                 let intrinsic = gap.max_val(T::zero());
                 return Ok(Hhw3dAdiReport {
                     price: intrinsic,
-                    integrated_variance: integrated,
-                    rate_variance: rate_var,
+                    integrated_variance: T::zero(),
+                    rate_variance: T::zero(),
                     grid_nodes: q.nx.saturating_mul(q.nv).saturating_mul(q.nr),
                     mass_error: T::zero(),
                 });
             }
+
+            let (_, _, integrated) =
+                ql_models::HestonQeMoments::new(q.kappa_v, t).evaluate(q.v0, q.theta_v);
+
+            // Exact Var(\int_0^T r_s ds) = sigma_r^2 * T^3 * phi3(a_r * T),
+            // smooth across a_r = 0 and T = 0 via ou_moments::integrated_decay_square.
+            let rate_var = q.sigma_r * q.sigma_r * t * t * t * integrated_decay_square(q.a_r * t);
 
             let dynamics = HhwDynamics {
                 spot: q.spot,
@@ -446,7 +428,8 @@ impl Fd3dHestonHullWhiteEngine {
                 "expiry must be positive for AD Greeks",
             ));
         }
-        if p.v0 == 0.0 && (p.sigma_v > 0.0 || (p.sigma_r > 0.0 && p.rho_sr != 0.0)) {
+        let absorbing = p.kappa_v == 0. || p.theta_v == 0.;
+        if p.v0 == 0. && (p.sigma_v > 0. || (absorbing && p.sigma_r > 0. && p.rho_sr != 0.)) {
             return Err(PdeError::InvalidParameters(
                 "singular v0 = 0 Greek boundary",
             ));

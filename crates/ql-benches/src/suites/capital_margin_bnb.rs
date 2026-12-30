@@ -281,8 +281,14 @@ pub fn benchmark_capital_margin_bnb_v15_ordered(scale: usize, reversed: bool) ->
         CapitalCertifiedIntervalV15::point(0.0),
         CapitalCertifiedIntervalV15::finite(0.1, 0.2),
     );
-    // A continuum exponential has no portable ULP certificate: split/evaluate.
-    assert!(!multiplier_interval.is_certified());
+    // The contractual floor and cap enclose the entire exponential branch.
+    assert_eq!(
+        multiplier_interval,
+        CapitalCertifiedIntervalV15::Finite {
+            lo: RegulatoryProfileV15::BaselIII2023.pfe_floor(),
+            hi: 1.0,
+        }
+    );
     let baseline = || {
         let report =
             solve_capital_margin_exhaustive_prepared_v15(&fixture.problem, &fixture.prepared)

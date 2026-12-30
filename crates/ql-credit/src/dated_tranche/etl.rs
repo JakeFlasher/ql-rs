@@ -1,7 +1,7 @@
 //! Piecewise-linear capped portfolio losses. Their strike slopes are the
 //! survival probabilities of cumulative *new* loss, not copula correlations.
 use super::{TrancheError, TrancheLossLaw, checked_strikes, finite, plus};
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_time::Date;
 
 /// One marginal in original pool units: `base_losses[i] = E[min(L, K_i)]`.
@@ -25,10 +25,20 @@ fn exceeds(a: f64, b: f64) -> bool {
     a > b && a - b > 64. * f64::EPSILON * a.abs().max(b.abs())
 }
 
+pub(super) fn live_difference<T: Real>(a: T, b: T) -> bool {
+    // Market quotes may differ from a bound by roundoff. In that case
+    // the caller wants only the difference in sensitivities.
+    if a.val() == b.val() {
+        !a.same_value_and_risk(&b)
+    } else {
+        (a - b).has_nonzero_derivative_lanes()
+    }
+}
+
 fn same_anchor<T: Real>(a: T, b: T) -> Result<(), TrancheError> {
     if a.val() != b.val() {
         Err(TrancheError::InconsistentLoss)
-    } else if (a - b).has_nonzero_derivative_lanes() {
+    } else if live_difference(a, b) {
         Err(TrancheError::UndefinedRisk)
     } else {
         Ok(())
@@ -67,10 +77,14 @@ impl<T: Real> Marginal<T> {
         } else {
             same_anchor(p.index_loss, T::zero())?;
         }
+        Self::from_layers(knots, levels.windows(2).map(|p| p[1] - p[0]))
+    }
+
+    fn from_layers(knots: Vec<f64>, layers: impl Iterator<Item = T>) -> Result<Self, TrancheError> {
         let mut tails = Vec::with_capacity(knots.len() - 1);
         let mut previous = 1.;
-        for (ks, bs) in knots.windows(2).zip(levels.windows(2)) {
-            let s = (bs[1] - bs[0]) / (ks[1] - ks[0]);
+        for (ks, loss) in knots.windows(2).zip(layers) {
+            let s = loss / (ks[1] - ks[0]);
             if !s.all_lanes_finite() {
                 return Err(TrancheError::Numerical);
             }
@@ -182,69 +196,98 @@ impl<T: Real> DatedEtlSurface<T> {
         pillars: Vec<EtlPillar<T>>,
         index_clock: &[(Date, T)],
     ) -> Result<Self, TrancheError> {
-        let last = pillars.last().ok_or(TrancheError::Shape)?.date;
-        if !(0. ..=1.).contains(&max_loss) {
-            return Err(TrancheError::Domain);
-        }
-        if pillars[0].date <= as_of
-            || pillars.windows(2).any(|p| p[0].date >= p[1].date)
-            || index_clock.windows(2).any(|p| p[0].0 >= p[1].0)
-            || index_clock.iter().any(|&(d, _)| d < as_of || d > last)
+        TapeScope::rollback_on_err(|| {
+            let last = pillars.last().ok_or(TrancheError::Shape)?.date;
+            if !(0. ..=1.).contains(&max_loss) {
+                return Err(TrancheError::Domain);
+            }
+            if pillars[0].date <= as_of
+                || pillars.windows(2).any(|p| p[0].date >= p[1].date)
+                || index_clock.windows(2).any(|p| p[0].0 >= p[1].0)
+                || index_clock.iter().any(|&(d, _)| d < as_of || d > last)
+            {
+                return Err(TrancheError::Date);
+            }
+            if index_clock
+                .iter()
+                .any(|&(_, m)| !m.all_lanes_finite() || !(0. ..=max_loss).contains(&m.val()))
+            {
+                return Err(TrancheError::Domain);
+            }
+            let anchors = std::iter::once((as_of, T::zero()))
+                .chain(pillars.iter().map(|p| (p.date, p.index_loss)));
+            let mut clock = Vec::with_capacity(index_clock.len() + pillars.len() + 1);
+            let mut offsets = Vec::with_capacity(pillars.len() + 1);
+            let mut marks = index_clock.iter().copied().peekable();
+            for (d, m) in anchors {
+                while let Some(mark) = marks.next_if(|&(date, _)| date < d) {
+                    clock.push(mark);
+                }
+                if let Some((_, v)) = marks.next_if(|&(date, _)| date == d) {
+                    same_anchor(v, m)?;
+                }
+                offsets.push(clock.len());
+                clock.push((d, m));
+            }
+            if clock.windows(2).any(|w| w[0].1.val() > w[1].1.val()) {
+                return Err(TrancheError::InconsistentLoss);
+            }
+            let mut rows = vec![Marginal::new(
+                EtlPillar {
+                    date: as_of,
+                    detachments: vec![],
+                    base_losses: vec![],
+                    index_loss: T::zero(),
+                },
+                max_loss,
+            )?];
+            for p in pillars {
+                rows.push(Marginal::new(p, max_loss)?);
+            }
+            Self {
+                rows,
+                clock,
+                pillars: offsets,
+            }
+            .check_order()
+        })
+    }
+
+    // Commercial inversion already identifies adjacent losses. A round trip
+    // through cumulative base losses can erase an entire narrow tranche.
+    pub(super) fn with_layer_losses(
+        mut self,
+        strikes: &[f64],
+        levels: &[Vec<T>],
+    ) -> Result<Self, TrancheError> {
+        if levels.len() + 1 != self.rows.len()
+            || levels.iter().any(|r| r.len() + 1 != strikes.len())
         {
-            return Err(TrancheError::Date);
+            return Err(TrancheError::Shape);
         }
-        if index_clock
+        for (row, losses) in self.rows[1..].iter_mut().zip(levels) {
+            *row = Marginal::from_layers(strikes.to_vec(), losses.iter().copied())?;
+        }
+        self.check_order()
+    }
+
+    fn check_order(self) -> Result<Self, TrancheError> {
+        let mut union: Vec<_> = self
+            .rows
             .iter()
-            .any(|&(_, m)| !m.all_lanes_finite() || !(0. ..=max_loss).contains(&m.val()))
-        {
-            return Err(TrancheError::Domain);
-        }
-        let anchors = std::iter::once((as_of, T::zero()))
-            .chain(pillars.iter().map(|p| (p.date, p.index_loss)));
-        let mut clock = Vec::with_capacity(index_clock.len() + pillars.len() + 1);
-        let mut offsets = Vec::with_capacity(pillars.len() + 1);
-        let mut marks = index_clock.iter().copied().peekable();
-        for (d, m) in anchors {
-            while let Some(mark) = marks.next_if(|&(date, _)| date < d) {
-                clock.push(mark);
-            }
-            if let Some((_, v)) = marks.next_if(|&(date, _)| date == d) {
-                same_anchor(v, m)?;
-            }
-            offsets.push(clock.len());
-            clock.push((d, m));
-        }
-        if clock.windows(2).any(|w| w[0].1.val() > w[1].1.val()) {
-            return Err(TrancheError::InconsistentLoss);
-        }
-        let mut rows = vec![Marginal::new(
-            EtlPillar {
-                date: as_of,
-                detachments: vec![],
-                base_losses: vec![],
-                index_loss: T::zero(),
-            },
-            max_loss,
-        )?];
-        for p in pillars {
-            rows.push(Marginal::new(p, max_loss)?);
-        }
-        let mut union: Vec<_> = rows.iter().flat_map(|r| r.knots.iter().copied()).collect();
+            .flat_map(|r| r.knots.iter().copied())
+            .collect();
         union.sort_unstable_by(f64::total_cmp);
         union.dedup();
-        for (rs, ix) in rows.windows(2).zip(offsets.windows(2)) {
-            let flat = clock[ix[0]].1.val() == clock[ix[1]].1.val();
+        for (rs, ix) in self.rows.windows(2).zip(self.pillars.windows(2)) {
+            let flat = self.clock[ix[0]].1.val() == self.clock[ix[1]].1.val();
             for (s, t) in rs[0].cells(&union).zip(rs[1].cells(&union)) {
                 if exceeds(s.val(), t.val()) || (flat && exceeds(t.val(), s.val())) {
                     return Err(TrancheError::InconsistentLoss);
                 }
             }
         }
-        Ok(Self {
-            rows,
-            clock,
-            pillars: offsets,
-        })
+        Ok(self)
     }
 
     fn bracket(&self, date: Date) -> Result<(usize, usize), TrancheError> {
@@ -269,7 +312,7 @@ impl<T: Real> DatedEtlSurface<T> {
     }
 
     pub fn index_loss(&self, date: Date) -> Result<T, TrancheError> {
-        finite(self.on_clock(date, self.bracket(date)?, |m| m))
+        TapeScope::rollback_on_err(|| finite(self.on_clock(date, self.bracket(date)?, |m| m)))
     }
 
     fn between(
@@ -280,16 +323,14 @@ impl<T: Real> DatedEtlSurface<T> {
     ) -> Result<(usize, usize, Weight<T>), TrancheError> {
         let (l, r) = (self.pillars[i - 1], self.pillars[i]);
         let ((dl, ml), (dr, mr)) = (self.clock[l], self.clock[r]);
-        let total = mr - ml;
-        if r == l + 1 || total.val() == 0. {
+        if r == l + 1 || mr.val() == ml.val() {
             // Equal means and tail dominance imply identical marginals. No
             // ratio is needed. An independent moving mark in a flat clock,
             // however, does not identify an interpolated loss distribution.
             if r != l + 1
-                && (total.has_nonzero_derivative_lanes()
-                    || self.clock[l + 1..r]
-                        .iter()
-                        .any(|&(_, m)| (m - ml).has_nonzero_derivative_lanes()))
+                && self.clock[l + 1..=r]
+                    .iter()
+                    .any(|&(_, m)| live_difference(m, ml))
             {
                 return Err(TrancheError::UndefinedRisk);
             }
@@ -302,6 +343,7 @@ impl<T: Real> DatedEtlSurface<T> {
         }
         // Subtract the pillar from each clock mark *before* interpolating.
         // This retains tiny elapsed loss next to a large existing mean.
+        let total = mr - ml;
         let elapsed = self.on_clock(date, br, |m| m - ml);
         let left = self.on_clock(date, br, |m| mr - m);
         Ok(if elapsed.val() <= left.val() {
@@ -338,35 +380,37 @@ impl<T: Real> DatedEtlSurface<T> {
     /// Expected loss on (attachment, detachment] in original pool units.
     /// Positive strike knots with a tail jump have no two-sided strike risk.
     pub fn expected_layer_loss(&self, date: Date, a: T, d: T) -> Result<T, TrancheError> {
-        checked_strikes(a, d)?;
-        if a.val() == d.val() {
-            self.bracket(date)?;
-            return plus(d - a);
-        }
-        let cap = self.rows[0].knots.last().copied().unwrap();
-        if date == self.clock[0].0 || cap == 0. || a.val() > cap {
-            self.bracket(date)?;
-            return Ok(T::zero());
-        }
-        if a.val() == 0.
-            && !a.has_nonzero_derivative_lanes()
-            && (d.val() > cap || (d.val() == cap && !d.has_nonzero_derivative_lanes()))
-        {
-            return self.index_loss(date);
-        }
-        for s in [a, d] {
-            if s.has_nonzero_derivative_lanes() && s.val() != 0. {
-                let jump = self.interpolate_layer(date, |i| Ok(self.rows[i].jump(s.val())))?;
-                if jump.val() != 0.
-                    || (T::needs_second_order()
-                        && jump.has_nonzero_derivative_lanes()
-                        && ((s - s.val()) * jump).has_nonzero_derivative_lanes())
-                {
-                    return Err(TrancheError::UndefinedRisk);
+        TapeScope::rollback_on_err(|| {
+            checked_strikes(a, d)?;
+            if a.val() == d.val() {
+                self.bracket(date)?;
+                return plus(d - a);
+            }
+            let cap = self.rows[0].knots.last().copied().unwrap();
+            if date == self.clock[0].0 || cap == 0. || a.val() > cap {
+                self.bracket(date)?;
+                return Ok(T::zero());
+            }
+            if a.val() == 0.
+                && !a.has_nonzero_derivative_lanes()
+                && (d.val() > cap || (d.val() == cap && !d.has_nonzero_derivative_lanes()))
+            {
+                return self.index_loss(date);
+            }
+            for s in [a, d] {
+                if s.has_nonzero_derivative_lanes() && s.val() != 0. {
+                    let jump = self.interpolate_layer(date, |i| Ok(self.rows[i].jump(s.val())))?;
+                    if jump.val() != 0.
+                        || (T::needs_second_order()
+                            && jump.has_nonzero_derivative_lanes()
+                            && ((s - s.val()) * jump).has_nonzero_derivative_lanes())
+                    {
+                        return Err(TrancheError::UndefinedRisk);
+                    }
                 }
             }
-        }
-        self.interpolate_layer(date, |i| finite(self.rows[i].layer(a, d)))
+            self.interpolate_layer(date, |i| finite(self.rows[i].layer(a, d)))
+        })
     }
 }
 

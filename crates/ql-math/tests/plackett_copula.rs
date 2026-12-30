@@ -9,6 +9,53 @@ fn near(a: f64, b: f64) {
 }
 
 #[test]
+fn nested_odds_are_smooth_at_independence_and_off_the_zero_odds_support() {
+    use ql_ad::Jet1;
+    type D = Jet1<Jet1<J<1>>>;
+    let c = D::from_f64;
+    let active = |x| D::variable(Jet1::variable(J::variable(x, 0)));
+    // C(1/2,1/2) = √θ / (2 + 2√θ).
+    let p = PlackettCopula { theta: active(1.) }
+        .try_cdf(c(0.5), c(0.5))
+        .unwrap();
+    near(p.dv.v.d2[0][0], 15. / 128.);
+    near(p.dv.dv.d2[0][0], -21. / 64.);
+    // The regular edge H(0,1/2) = θ/(1+θ) also has right derivatives at zero.
+    for theta in [0., 1., 3.] {
+        let q = PlackettCopula {
+            theta: active(theta),
+        }
+        .try_conditional_cdf_v_given_u(c(0.), c(0.5))
+        .unwrap();
+        near(q.dv.v.d2[0][0], 6. / (theta + 1.).powi(4));
+        near(q.dv.dv.d2[0][0], -24. / (theta + 1.).powi(5));
+    }
+}
+
+#[test]
+fn nested_small_cell_keeps_the_normalized_discriminant() {
+    use ql_ad::Jet1;
+    type D = Jet1<Jet1<J<1>>>;
+    let z = D::variable(Jet1::variable(J::variable(0., 0)));
+    let p = (z + 1.) * 1e-200;
+    let c = PlackettCopula {
+        theta: D::from_f64(1e200),
+    };
+    // On the diagonal θp=1+z. Dropping terms of relative order 1e−200
+    // leaves a discriminant of 1+4θp, without the 1/θ² scale.
+    let r = (z * 4. + 5.).sqrt();
+    let h = D::from_f64(0.5) - D::from_f64(0.5) / r;
+    let joint = p - (r - 1.) * 5e-201;
+    for (got, want) in [
+        (c.try_cdf(p, p).unwrap(), joint),
+        (c.try_conditional_cdf_v_given_u(p, p).unwrap(), h),
+    ] {
+        near(got.dv.v.d2[0][0], want.dv.v.d2[0][0]);
+        near(got.dv.dv.d2[0][0], want.dv.dv.d2[0][0]);
+    }
+}
+
+#[test]
 fn admissible_table_solves_the_quadrant_odds_even_at_a_rounded_limit() {
     for (p, q, t) in [
         (0.23, 0.64, 0.4),

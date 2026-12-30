@@ -446,3 +446,54 @@ fn act365_leap_feb29_bounds_monotonicity_and_roundtrip() {
         assert_eq!(dc.year_fraction_to_date(end, t_rev), Ok(start));
     }
 }
+
+#[test]
+fn multi_year_act365_leap_inverse_checks_both_divisors() {
+    let dc = DayCounter::Act365Leap;
+    for (from, to) in [
+        (d(2000, 2, 29), d(2004, 2, 29)),
+        (d(2020, 2, 28), d(2016, 2, 26)),
+        (d(2021, 1, 1), d(2024, 2, 29)),
+        (d(2097, 2, 28), d(2104, 3, 1)),
+    ] {
+        let t = dc.year_fraction(from, to, None, None);
+        // Crossing the first leap day can decrease a multi-year fraction.
+        // Both candidate dates are reachable, but just one reproduces t.
+        assert_eq!(dc.year_fraction_to_date(from, t), Ok(to));
+        for offset in [-1e-8, 1e-8] {
+            assert_eq!(dc.year_fraction_to_date(from, t + offset), Ok(to));
+        }
+    }
+    // Both dates map to one year. Preserve the existing directional tie.
+    assert_eq!(
+        dc.year_fraction_to_date(d(2023, 2, 28), 1.),
+        Ok(d(2024, 2, 28))
+    );
+}
+
+#[test]
+fn inverse_of_a_reachable_date_can_bracket_at_a_serial_limit() {
+    for dc in [
+        DayCounter::ActActIsda,
+        DayCounter::Act365Leap,
+        DayCounter::ActActIsma,
+        DayCounter::Act365NoLeap,
+        DayCounter::ActActAfb,
+        DayCounter::SimpleDayCounter,
+        DayCounter::Thirty360(Thirty360Convention::Us),
+        DayCounter::Thirty365,
+    ] {
+        for (edge, step) in [(Date::MAX, -1), (Date::from_days(i32::MIN), 1)] {
+            for span in [35, 100_000, 1_000_000] {
+                let from = edge.add_days(step * span);
+                let t = dc.year_fraction(from, edge, None, None);
+                let recovered = dc.year_fraction_to_date(from, t).unwrap();
+                assert_eq!(
+                    dc.year_fraction(from, recovered, None, None),
+                    t,
+                    "{dc:?}, {from} -> {edge}"
+                );
+            }
+        }
+    }
+}

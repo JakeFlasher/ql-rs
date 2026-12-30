@@ -5,6 +5,64 @@ use ql_math::{
 };
 
 #[test]
+fn cauchy_common_threshold_risk_survives_nearly_perfect_dependence() {
+    use ql_ad::{Dual2, Jet1, Real};
+    use ql_math::bivariate_student_t_cdf;
+    let c = Jet1::<Jet1<Dual2<1>>>::from_f64;
+    let pi = std::f64::consts::PI;
+    for r in [1_f64.next_down(), 0.999999, 0.99] {
+        let w = ((1. - r) / (1. + r)).sqrt();
+        let zero = Jet1::variable(Jet1::variable(Dual2::variable(0., 0)));
+        for sign in [1., -1.] {
+            let p = bivariate_student_t_cdf(zero, zero * sign, c(sign * r), 1.).unwrap();
+            let ordinary =
+                bivariate_student_t_cdf(zero.v.v, zero.v.v * sign, c(sign * r).v.v, 1.).unwrap();
+            let inverse = sign * pi / w;
+            assert!((ordinary.d2[0][0] * inverse - 1.).abs() < 5e-12);
+            assert!((p.dv.dv.d2[0][0] * inverse + 9. + 3. * w * w).abs() < 2e-10);
+        }
+        // Differentiate along (h,−h). The conditional CDF has two
+        // degrees of freedom, with 2 T₂(z) − 1 = z / sqrt(2+z²).
+        let h = zero + 2.1;
+        let value = bivariate_student_t_cdf(h, -h, c(-r), 1.).unwrap();
+        let x = h.val();
+        let exact = -w * x / (pi * (1. + x * x) * (1. + (1. + w * w) * x * x).sqrt());
+        assert!((value.dv.val() / exact - 1.).abs() < 5e-12);
+    }
+}
+
+#[test]
+fn student_orthants_keep_the_mixed_density_and_correlation_derivatives() {
+    use ql_ad::{Dual2, Jet1, Real};
+    use ql_math::bivariate_student_t_cdf;
+    type J = Jet1<Dual2<2>>;
+    let c = J::from_f64;
+    let tau = std::f64::consts::TAU;
+    for nu in [0.2, 1., 5., 100.] {
+        for r in [-0.85_f64, 0., 0.6, 0.9999] {
+            let s2 = (1. - r) * (1. + r);
+            let rho = J::variable(Dual2::variable(r, 0));
+            let corner = bivariate_student_t_cdf(c(0.), c(0.), rho, nu).unwrap();
+            let third = (1. + 2. * r * r) / (tau * s2.powf(2.5));
+            assert!((corner.dv.d2[0][0] / third - 1.).abs() < 5e-12);
+            let (x, y) = (0.3, -0.2);
+            let a = J::constant(Dual2::variable(x, 0));
+            let b = J::constant(Dual2::variable(y, 1));
+            let p = bivariate_student_t_cdf(a, b, J::variable(Dual2::from_value(r)), nu).unwrap();
+            // Differentiate the bivariate t density in correlation.
+            let q = x * x + (y - r * x).powi(2) / s2;
+            let pdf = (1. + q / nu).powf(-0.5 * (nu + 2.)) / (tau * s2.sqrt());
+            let mixed = (x - r * y) * (y - r * x) / s2;
+            let exact = pdf * (r + (nu + 2.) / (nu + q) * mixed) / s2;
+            assert!(
+                (p.dv.d2[0][1] / exact - 1.).abs() < 5e-10,
+                "{p:?} vs {exact}"
+            );
+        }
+    }
+}
+
+#[test]
 fn normal_rectangle_and_student_t_domain_guards() {
     let corr = DMatrix::from_row_slice(2, 2, &[1.0, 0.0, 0.0, 1.0]);
     let p = mvn_rectangle_cdf(&[-1.0, -1.0], &[1.0, 1.0], &corr, &MvnQmcConfig::default()).unwrap();
@@ -36,6 +94,596 @@ fn expm_frechet_and_aaa_reproduce_scalar_values() {
     let f = [1.0, 0.0, 1.0];
     let r = aaa_rational_approximation(&z, &f, 1e-12, 2).unwrap();
     assert!((r.eval_f64(0.0)).abs() < 1e-12);
+}
+
+#[test]
+fn expm_dense_rank_one_uses_the_matrix_norm() {
+    // J = 11ᵀ satisfies J² = nJ. Entries of 4J are small, but its eigenvalue is 20.
+    let j = DMatrix::from_element(5, 5, 1.);
+    let a = &j * 4.;
+    let exp = 20_f64.exp();
+    let value = expm_pade13(&a).unwrap();
+    let (_, first) = expm_frechet1(&a, &j).unwrap();
+    let (_, second) = ql_math::expm_frechet2(&a, &j, &j).unwrap();
+    for i in 0..5 {
+        for k in 0..5 {
+            let exact = f64::from(i == k) + (exp - 1.) / 5.;
+            assert!((value[(i, k)] / exact - 1.).abs() < 5e-14, "{value}");
+            assert!((first[(i, k)] / exp - 1.).abs() < 5e-14);
+            assert!((second[(i, k)] / (5. * exp) - 1.).abs() < 5e-14);
+        }
+    }
+}
+
+#[test]
+fn expm_lifts_the_pade_denominator_through_outer_tangents() {
+    use ql_ad::{Dual2, Jet1, TapeScope};
+    type J = Jet1<Jet1<Dual2<1>>>;
+    // Off-diagonal value of exp(t J₂) is expm1(2t) / 2.
+    for t in [0., 0.4, 6.] {
+        let x: J = Jet1::variable(Jet1::variable(Dual2::variable(t, 0)));
+        let v = ql_math::expm_real(&DMatrix::from_element(2, 2, x)).unwrap()[(0, 1)];
+        let exp = (2. * t).exp();
+        assert!((v.v.v.d1[0] / exp - 1.).abs() < 1e-13);
+        assert!((v.v.v.d2[0][0] / exp - 2.).abs() < 1e-13);
+        assert!((v.dv.v.d2[0][0] / exp - 4.).abs() < 1e-13, "{v:?}");
+        assert!((v.dv.dv.d2[0][0] / exp - 8.).abs() < 1e-12, "{v:?}");
+        let guard = TapeScope::guard_with_hessian();
+        let seed = TapeScope::with_active(|tape| tape.input(t));
+        let out = ql_math::expm_real(&DMatrix::from_element(2, 2, seed)).unwrap()[(0, 1)];
+        let (_, g, h) = guard.stop().unwrap().value_grad_and_hessian(&out, &[seed]);
+        assert!((g[0] / exp - 1.).abs() < 1e-13);
+        assert!((h[0][0] / exp - 2.).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn expm_preserves_slow_modes_and_balances_nonnormal_entries() {
+    for h in [1e10, 1e120, 1e308] {
+        let a = DMatrix::from_row_slice(2, 2, &[-h, h, 0., 1.]);
+        let x = expm_pade13(&a).unwrap();
+        let target = std::f64::consts::E;
+        assert_eq!(x[(0, 0)], 0.);
+        assert!((x[(1, 1)] - target).abs() < 1e-14, "{x}");
+        assert!((x[(0, 1)] - target * (h / (1. + h))).abs() < 2e-13, "{x}");
+        // This matrix squares to I despite its unbalanced entries.
+        let a = DMatrix::from_row_slice(2, 2, &[0., h, 1. / h, 0.]);
+        let x = expm_pade13(&a).unwrap();
+        assert!((x[(0, 0)] - 1.0_f64.cosh()).abs() < 2e-14, "{x}");
+        assert!((x[(1, 1)] - 1.0_f64.cosh()).abs() < 2e-14, "{x}");
+        assert!((x[(0, 1)] / h - 1.0_f64.sinh()).abs() < 2e-14, "{x}");
+        assert!((x[(1, 0)] * h - 1.0_f64.sinh()).abs() < 2e-14, "{x}");
+    }
+}
+
+#[test]
+fn expm_jordan_entry_can_survive_a_vanishing_diagonal() {
+    use ql_ad::Dual2;
+    let mut a = DMatrix::from_element(3, 3, Dual2::from_value(0.));
+    a[(0, 0)] = Dual2::<1>::variable(-800., 0);
+    a[(1, 1)] = a[(0, 0)];
+    a[(0, 1)] = Dual2::from_value(1e300);
+    // The off-diagonal entry and both derivatives are h exp(t).
+    let exact = 1e300 * (-400_f64).exp() * (-400_f64).exp();
+    let x = ql_math::expm_real(&a).unwrap()[(0, 1)];
+    for v in [x.val, x.d1[0], x.d2[0][0]] {
+        assert!((v / exact - 1.).abs() < 1e-12, "{x:?}");
+    }
+}
+
+#[test]
+fn expm_stiff_generator_keeps_unit_mass_and_unconstrained_risk() {
+    // The nonzero mode decays like exp(−2h), even if 2h overflows.
+    // Adding tI multiplies the transition matrix by exp(t).
+    for h in [1e16, 1e308] {
+        let a = DMatrix::from_row_slice(2, 2, &[-h, h, h, -h]);
+        let e = DMatrix::identity(2, 2);
+        let x = expm_pade13(&a).unwrap();
+        let (_, dx) = expm_frechet1(&a, &e).unwrap();
+        let (_, ddx) = ql_math::expm_frechet2(&a, &e, &e).unwrap();
+        for m in [x, dx, ddx] {
+            assert!(m.iter().all(|v| (v - 0.5).abs() < 2e-13), "{m}");
+        }
+    }
+}
+
+#[test]
+fn stiff_generator_rate_risk_keeps_stationary_mass() {
+    use ql_ad::{Dual2, Jet1, Real, TapeScope};
+    use ql_math::{expm_frechet2, expm_real};
+    // The first jump rate is h*x, the other h. At x=1 the transient
+    // exp(−h(1+x)) is negligible. The second column tends to x/(1+x).
+    fn chain<T: Real + 'static>(x: T, h: f64) -> DMatrix<T> {
+        let a = x * h;
+        let b = T::from_f64(h);
+        DMatrix::from_row_slice(2, 2, &[-a, a, b, -b])
+    }
+    for h in [1e16, 1e50, 1e300] {
+        let a = chain(1., h);
+        let direction = DMatrix::from_row_slice(2, 2, &[-h, h, 0., 0.]);
+        let (_, slope) = expm_frechet1(&a, &direction).unwrap();
+        let (_, curvature) = expm_frechet2(&a, &direction, &direction).unwrap();
+        // A simultaneous unconstrained shift tI multiplies the response by exp(t).
+        let (_, cross) = expm_frechet2(&a, &direction, &DMatrix::identity(2, 2)).unwrap();
+        for i in 0..2 {
+            for j in 0..2 {
+                let d = if j == 0 { -0.25 } else { 0.25 };
+                assert!((slope[(i, j)] - d).abs() < 2e-13, "{slope}");
+                assert!((curvature[(i, j)] + d).abs() < 2e-13, "{curvature}");
+                assert!((cross[(i, j)] - d).abs() < 2e-13, "{cross}");
+            }
+        }
+        let x = Jet1::<Dual2<1>>::variable(Dual2::variable(1., 0));
+        let p = expm_real(&chain(x, h)).unwrap()[(0, 1)];
+        assert!((p.dv.d2[0][0] - 0.375).abs() < 2e-12, "{p:?}");
+    }
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|g| g.input(1.));
+    let p = expm_real(&chain(x, 1e16)).unwrap()[(0, 1)];
+    let (_, g, h) = guard.stop().unwrap().value_grad_and_hessian(&p, &[x]);
+    assert!((g[0] - 0.25).abs() < 2e-13);
+    assert!((h[0][0] + 0.25).abs() < 2e-13);
+}
+
+#[test]
+fn closed_transition_block_keeps_mass_and_live_zero_edges() {
+    use ql_math::expm_frechet2;
+    for h in [1e16, 1e100, 1e308] {
+        // The third row is killed at unit rate. The first two states
+        // form a closed conservative block only at the primal.
+        let mut a = DMatrix::from_row_slice(3, 3, &[-h, h, 0., h, -h, 0., 0., 0., -1.]);
+        let out = DMatrix::from_row_slice(3, 3, &[0., 0., 1., 0., 0., 1., 0., 0., 0.]);
+        let mut back = DMatrix::zeros(3, 3);
+        back[(2, 0)] = 1.;
+        let p = expm_pade13(&a).unwrap();
+        let (_, first) = expm_frechet1(&a, &out).unwrap();
+        let (_, mixed) = expm_frechet2(&a, &out, &back).unwrap();
+        let e = (-1_f64).exp();
+        for i in 0..2 {
+            assert!((p[(i, 0)] - 0.5).abs() < 2e-13, "{p}");
+            assert!((p[(i, 1)] - 0.5).abs() < 2e-13);
+            // Integrate exp(−s) for one exit and (1−s)exp(−s)
+            // for total mass that exits then returns.
+            assert!((first[(i, 2)] - (1. - e)).abs() < 2e-13, "{first}");
+            assert!((mixed[(i, 0)] + mixed[(i, 1)] - e).abs() < 2e-13, "{mixed}");
+        }
+        a[(2, 0)] = 0.5;
+        let (_, returned) = expm_frechet1(&a, &out).unwrap();
+        assert!((returned[(0, 0)] + returned[(0, 1)] - 0.5 * e).abs() < 2e-13);
+    }
+}
+
+#[test]
+fn expm_noncommuting_frechet_directions_keep_their_units() {
+    use ql_ad::Dual;
+    let d = std::f64::consts::LN_2;
+    let a = DMatrix::from_row_slice(2, 2, &[0., 0., 0., d]);
+    // The two orderings contribute exp[0,d,0] and exp[d,0,d] on different diagonals.
+    for h in [1e-300, 1., 1e300] {
+        let e = DMatrix::from_row_slice(2, 2, &[0., h, 0., 0.]);
+        let f = DMatrix::from_row_slice(2, 2, &[0., 0., 1. / h, 0.]);
+        let (_, dx) = expm_frechet1(&a, &e).unwrap();
+        let (_, ddx) = ql_math::expm_frechet2(&a, &e, &f).unwrap();
+        assert!((dx[(0, 1)] / h - 1. / d).abs() < 1e-14);
+        assert!((ddx[(0, 0)] - (1. - d) / (d * d)).abs() < 1e-14);
+        assert!((ddx[(1, 1)] - (2. * d - 1.) / (d * d)).abs() < 1e-14);
+    }
+    let seed = Dual {
+        val: f64::from_bits(1),
+        d: [1.],
+    };
+    let mut tiny = DMatrix::from_element(2, 2, Dual::from_value(0.));
+    tiny[(0, 1)] = seed;
+    let value = ql_math::expm_real(&tiny).unwrap()[(0, 1)];
+    assert_eq!(value.into_parts(), seed.into_parts());
+    let e = DMatrix::from_row_slice(2, 2, &[0., 1e308, 0., 0.]);
+    let (_, dx) = expm_frechet1(&(-DMatrix::identity(2, 2)), &e).unwrap();
+    assert!((dx[(0, 1)] / 1e308 - (-1_f64).exp()).abs() < 1e-14);
+}
+
+#[test]
+fn frechet_directions_keep_independent_units_through_balance_and_squaring() {
+    use ql_math::expm_frechet2;
+    let h = 1e300;
+    let a = DMatrix::from_row_slice(2, 2, &[-h, h, h, -h]);
+    let small = DMatrix::identity(2, 2) * 1e-300;
+    let large = DMatrix::identity(2, 2) * 1e300;
+    let (_, d) = expm_frechet1(&a, &small).unwrap();
+    assert!(d.iter().all(|&x| (x * 1e300 - 0.5).abs() < 2e-13), "{d}");
+    // exp(A+t αI+u I/α) has the same mixed derivative for every α.
+    for (x, y) in [(&small, &large), (&large, &small)] {
+        let (_, v) = expm_frechet2(&a, x, y).unwrap();
+        assert!(v.iter().all(|&x| (x - 0.5).abs() < 2e-13), "{v}");
+    }
+    // A=h e₀₁. Only the degree-two and degree-three terms survive
+    // mixed differentiation in directions e₀₁ and e₁₀.
+    let a = DMatrix::from_row_slice(2, 2, &[0., h, 0., 0.]);
+    let e = DMatrix::from_row_slice(2, 2, &[0., 1., 0., 0.]);
+    let f = e.transpose();
+    let (_, v) = expm_frechet2(&a, &e, &f).unwrap();
+    assert!((v[(0, 0)] - 0.5).abs() < 2e-13);
+    assert!((v[(1, 1)] - 0.5).abs() < 2e-13);
+    assert!((v[(0, 1)] / h - 1. / 3.).abs() < 2e-13);
+    assert_eq!(v[(1, 0)], 0.);
+
+    // Scaling both large directions down would erase a representable
+    // derivative of an exponential whose primal underflows.
+    let a = DMatrix::from_element(1, 1, -800.);
+    let e = DMatrix::from_element(1, 1, 1e300);
+    let x = (-400_f64).exp() * 1e300;
+    let (_, v) = expm_frechet2(&a, &e, &e).unwrap();
+    assert!((v[(0, 0)] / (x * x) - 1.).abs() < 2e-13);
+    let a = DMatrix::from_element(1, 1, 700.);
+    let zero = DMatrix::zeros(1, 1);
+    let (_, v) = expm_frechet2(&a, &e, &zero).unwrap();
+    assert_eq!(v, zero);
+}
+
+#[test]
+fn frechet_mixed_terms_survive_opposite_changes_of_units_and_decay() {
+    use ql_math::expm_frechet2;
+    // For N = h e₀₁ + (t/h + u) e₁₀, N² = (t + hu)I.
+    // The t*u terms in exp(N) come from N³/6, N⁴/24 and N⁵/120.
+    let h = 1e-300;
+    let a = DMatrix::from_row_slice(2, 2, &[0., h, 0., 0.]);
+    let e = DMatrix::from_row_slice(2, 2, &[0., 0., 1., 0.]);
+    let (_, v) = expm_frechet2(&a, &e, &(&e / h)).unwrap();
+    assert!((v[(1, 0)] - 1. / 3.).abs() < 2e-13);
+    for i in 0..2 {
+        assert!((v[(i, i)] / h - 1. / 12.).abs() < 2e-13, "{v}");
+    }
+    // A diagonal scalar block commutes with both directions. The
+    // mixed response is exp(−800)(EF+FE)/2 on that block.
+    let mut a = DMatrix::zeros(3, 3);
+    a[(0, 0)] = -800.;
+    a[(1, 1)] = -800.;
+    let mut e = DMatrix::zeros(3, 3);
+    e[(0, 1)] = 1e300;
+    let (p, v) = expm_frechet2(&a, &e, &e.transpose()).unwrap();
+    let x = (-400_f64).exp() * 1e300;
+    for i in 0..2 {
+        assert!((v[(i, i)] / (x * x) - 0.5).abs() < 2e-13);
+    }
+    assert_eq!(p[(2, 2)], 1.);
+    assert_eq!(v[(2, 2)], 0.);
+}
+
+#[test]
+fn scaled_generators_preserve_direct_and_nested_forward_seeds() {
+    use ql_ad::{Dual2, Jet1, Real};
+    use ql_math::expm_real;
+    let h = 1e300;
+    let a = DMatrix::from_row_slice(2, 2, &[-h, h, h, -h]);
+    // The second column tends to exp(z) x / (1+x) when the first
+    // jump rate is h*x and z is a common shift of the diagonal.
+    let mut m = a.map(Dual2::<2>::from_value);
+    for i in 0..2 {
+        m[(i, i)].d1[0] = 1e-300;
+        m[(i, i)].d2[0][0] = 1e300;
+    }
+    m[(0, 0)].d1[1] = -h;
+    m[(0, 1)].d1[1] = h;
+    let x = expm_real(&m).unwrap()[(0, 1)];
+    assert!((x.d1[0] * h - 0.5).abs() < 2e-13);
+    assert!((x.d1[1] - 0.25).abs() < 2e-13);
+    assert!((x.d2[0][0] / h - 0.5).abs() < 2e-13);
+    assert!((x.d2[1][1] + 0.25).abs() < 2e-13);
+    for v in [x.d2[0][1], x.d2[1][0]] {
+        assert!((v * h - 0.25).abs() < 2e-13);
+    }
+
+    // z = (s + s²/2)/h + h*t + u, so the st, sst and sstu
+    // derivatives of exp(z) all have unit scale.
+    type J = Jet1<Jet1<Dual2<1>>>;
+    let mut m = a.map(J::from_f64);
+    for i in 0..2 {
+        let z = &mut m[(i, i)];
+        z.v.v.d1[0] = 1e-300;
+        z.v.v.d2[0][0] = 1e-300;
+        z.v.dv.val = h;
+        z.dv.v.val = 1.;
+    }
+    let y = expm_real(&m).unwrap()[(0, 1)];
+    assert!((y.v.dv.d1[0] - 0.5).abs() < 2e-13);
+    assert!((y.v.dv.d2[0][0] - 0.5).abs() < 2e-13);
+    assert!((y.dv.dv.d2[0][0] - 0.5).abs() < 2e-13);
+}
+
+#[test]
+fn balanced_nilpotent_matrix_keeps_tiny_forward_sensitivities() {
+    use ql_ad::{Dual, Dual2};
+    use ql_math::expm_real;
+    // At N=h e₀₁, exp(N)=I+N. A perturbation t e₁₀/h adds
+    // h(t/6 + t²/120 + ...) to the upper-right entry.
+    let h = 1e300;
+    let mut a = DMatrix::from_element(2, 2, Dual2::<2>::from_value(0.));
+    a[(0, 1)].val = h;
+    a[(0, 1)].d1[0] = 1e-300;
+    a[(1, 0)].d1[1] = 1e-300;
+    let first = expm_real(&a.map(|x| Dual {
+        val: x.val,
+        d: x.d1,
+    }))
+    .unwrap()[(0, 1)];
+    let x = expm_real(&a).unwrap()[(0, 1)];
+    for v in [first.d[0], x.d1[0]] {
+        assert!((v * h - 1.).abs() < 2e-13);
+    }
+    assert!((x.d2[0][1] * h - 1. / 3.).abs() < 2e-13);
+    assert!((x.d2[1][1] / h - 1. / 60.).abs() < 2e-13);
+}
+
+#[test]
+fn balancing_preserves_small_edges_at_a_shared_state() {
+    use ql_ad::{Dual2, Real, TapeScope, TapeVar};
+    use ql_math::{expm_frechet1, expm_pade13, expm_real};
+    // A³=0, so exp(A)=I+A+A²/2. Rescaling the shared state
+    // must keep both the direct edge h and the two-step term h/2.
+    for h in [1e-230, 1e-300, 1e-310] {
+        let mut a = DMatrix::zeros(4, 4);
+        a[(1, 0)] = h;
+        a[(2, 1)] = 1.;
+        a[(3, 1)] = h;
+        let e = a.map(|x| if x == h { h } else { 0. });
+        let p = expm_pade13(&a).unwrap();
+        let (q, d) = expm_frechet1(&a, &e).unwrap();
+        let ad = expm_real(&a.zip_map(&e, |val, seed| Dual2 {
+            val,
+            d1: [seed],
+            d2: [[0.]],
+        }))
+        .unwrap();
+        for (i, j, c) in [(3, 1, 1.), (2, 0, 0.5)] {
+            for v in [
+                p[(i, j)],
+                q[(i, j)],
+                d[(i, j)],
+                ad[(i, j)].val,
+                ad[(i, j)].d1[0],
+            ] {
+                assert!((v / h - c).abs() < 2e-13, "{v:e} / {h:e}");
+            }
+        }
+        let guard = TapeScope::guard_with_hessian();
+        let t = TapeScope::with_active(|g| g.input(h));
+        let z = expm_real(&a.map(|x| if x == h { t } else { TapeVar::from_f64(x) })).unwrap();
+        let y = z[(3, 1)] + z[(2, 0)];
+        let (_, g, m) = guard.stop().unwrap().value_grad_and_hessian(&y, &[t]);
+        assert!((y.val / h - 1.5).abs() < 2e-13);
+        assert!((g[0] - 1.5).abs() < 2e-13);
+        assert_eq!(m[0][0], 0.);
+    }
+}
+
+#[test]
+fn closed_conservative_block_keeps_unit_mass_while_preserving_small_transient_edges() {
+    use ql_ad::{Dual2, Real, TapeScope, TapeVar};
+    use ql_math::expm_real;
+    // States {0, 1} form a closed conservative block with rate r.
+    // Transient state 2 has an O(1) transition into the closed block and
+    // a 1e-300 transition to killing state 3, while state 4 feeds state 2
+    // at 1e-300 so balancing shifts state 2 and requires a translation offset
+    // on the closed block in preserve_small_entries.
+    let h = 1e-300;
+    let e = (-1_f64).exp();
+    for r in [1., 1e12] {
+        let mut a = DMatrix::zeros(5, 5);
+        a[(0, 0)] = -r;
+        a[(0, 1)] = r;
+        a[(1, 0)] = r;
+        a[(1, 1)] = -r;
+        a[(2, 0)] = 1.;
+        a[(2, 2)] = -1.;
+        a[(2, 3)] = h;
+        a[(3, 3)] = -1.;
+        a[(4, 2)] = h;
+        a[(4, 4)] = -1.;
+
+        let dir = a.map(|x| if x == h { h } else { 0. });
+        let p = expm_pade13(&a).unwrap();
+        let (q, d) = expm_frechet1(&a, &dir).unwrap();
+        let ad = expm_real(&a.zip_map(&dir, |val, seed| Dual2 {
+            val,
+            d1: [seed],
+            d2: [[0.]],
+        }))
+        .unwrap();
+
+        let diag = 0.5 * (1. + (-2. * r).exp());
+        for i in 0..2 {
+            assert!(
+                (p[(i, 0)] + p[(i, 1)] - 1.).abs() < 2e-15,
+                "r={r:e} row {i}: {p}"
+            );
+            assert!(
+                (q[(i, 0)] + q[(i, 1)] - 1.).abs() < 2e-15,
+                "r={r:e} row {i}: {q}"
+            );
+            assert!((ad[(i, 0)].val + ad[(i, 1)].val - 1.).abs() < 2e-15);
+            assert!((p[(i, i)] - diag).abs() < 2e-13, "{p}");
+            assert!((p[(i, 1 - i)] - (1. - diag)).abs() < 2e-13, "{p}");
+            for j in 2..5 {
+                assert_eq!(p[(i, j)], 0.);
+                assert_eq!(d[(i, j)], 0.);
+            }
+        }
+        assert!((p[(2, 0)] + p[(2, 1)] - (1. - e)).abs() < 2e-13, "{p}");
+        assert!((p[(3, 3)] - e).abs() < 2e-13, "{p}");
+        for v in [
+            p[(2, 3)],
+            q[(2, 3)],
+            d[(2, 3)],
+            ad[(2, 3)].val,
+            ad[(2, 3)].d1[0],
+            p[(4, 2)],
+            q[(4, 2)],
+            d[(4, 2)],
+            ad[(4, 2)].val,
+            ad[(4, 2)].d1[0],
+        ] {
+            assert!((v / h - e).abs() < 2e-13, "r={r:e}: {v:e} / {h:e}");
+        }
+        for v in [
+            p[(4, 0)] + p[(4, 1)],
+            q[(4, 0)] + q[(4, 1)],
+            d[(4, 0)] + d[(4, 1)],
+            ad[(4, 0)].val + ad[(4, 1)].val,
+            ad[(4, 0)].d1[0] + ad[(4, 1)].d1[0],
+        ] {
+            assert!(
+                (v / h - (1. - 2. * e)).abs() < 2e-13,
+                "r={r:e}: {v:e} / {h:e}"
+            );
+        }
+
+        let guard = TapeScope::guard_with_hessian();
+        let t = TapeScope::with_active(|g| g.input(h));
+        let mut m = a.map(TapeVar::from_f64);
+        m[(2, 3)] = t;
+        let z = expm_real(&m).unwrap();
+        for i in 0..2 {
+            assert!((z[(i, 0)].val + z[(i, 1)].val - 1.).abs() < 2e-15);
+        }
+        let y = z[(2, 3)];
+        let (_, grad, hess) = guard.stop().unwrap().value_grad_and_hessian(&y, &[t]);
+        assert!((y.val / h - e).abs() < 2e-13, "r={r:e}: {:e}", y.val);
+        assert!((grad[0] - e).abs() < 2e-13, "r={r:e}: {:e}", grad[0]);
+        assert_eq!(hess[0][0], 0.);
+    }
+}
+
+#[test]
+fn shared_sources_and_sinks_retain_edges_across_changes_of_units() {
+    use ql_ad::{Dual2, Real, TapeScope, TapeVar};
+    use ql_math::{expm_frechet2, expm_real};
+    // The two sources only reach sinks, so A² = 0. All common shift
+    // derivatives are exp(A) = I + A, including its smallest entry.
+    for [i, j, k, l] in [[0, 1, 2, 3], [3, 0, 1, 2]] {
+        let mut a = DMatrix::zeros(4, 4);
+        a[(i, k)] = 1e-300;
+        for at in [(i, l), (j, k), (j, l)] {
+            a[at] = 1e60;
+        }
+        let d = DMatrix::identity(4, 4);
+        let expected = &d + &a;
+        let (p, v) = expm_frechet1(&a, &d).unwrap();
+        let (_, w) = expm_frechet2(&a, &d, &d).unwrap();
+        for m in [expm_pade13(&a).unwrap(), p, v, w] {
+            assert_eq!(m, expected);
+        }
+        let ad = expm_real(&a.map_with_location(|r, c, x| {
+            if r == c {
+                Dual2::<1>::variable(x, 0)
+            } else {
+                Dual2::from_value(x)
+            }
+        }))
+        .unwrap()[(i, k)];
+        assert_eq!(ad.into_parts(), (1e-300, [1e-300], [[1e-300]]));
+        let guard = TapeScope::guard_with_hessian();
+        let t = TapeScope::with_active(|g| g.input(0.));
+        let x = expm_real(
+            &a.map_with_location(|r, c, x| if r == c { t } else { TapeVar::from_f64(x) }),
+        )
+        .unwrap()[(i, k)];
+        let (_, g, h) = guard.stop().unwrap().value_grad_and_hessian(&x, &[t]);
+        assert_eq!((x.val, g[0], h[0][0]), (1e-300, 1e-300, 1e-300));
+    }
+}
+
+#[test]
+fn noncommuting_edges_keep_tiny_mixed_paths_next_to_a_large_direct_payment() {
+    use ql_math::expm_frechet2;
+    let mut a = DMatrix::zeros(4, 4);
+    let tiny = 2f64.powi(-920);
+    a[(0, 1)] = tiny;
+    a[(0, 2)] = 2f64.powi(100);
+    a[(1, 2)] = 2f64.powi(-50);
+    a[(1, 3)] = 2f64.powi(100);
+    // exp((1+t)A) has curvature A². With only one direction per
+    // row, exactly one ordering contributes and the result halves.
+    let e = a.map_with_location(|i, _, x| if i == 0 { x } else { 0. });
+    let f = &a - &e;
+    for (x, y, factor) in [(&a, &a, 1.), (&e, &f, 0.5), (&f, &e, 0.5)] {
+        let (_, h) = expm_frechet2(&a, x, y).unwrap();
+        assert_eq!(h[(0, 2)], factor * tiny * a[(1, 2)]);
+        assert_eq!(h[(0, 3)], factor * tiny * a[(1, 3)]);
+    }
+}
+
+#[test]
+fn diagonal_decay_preserves_second_and_fourth_order_path_values() {
+    use ql_ad::{Dual2, Jet1, Real};
+    let t: Jet1<Jet1<Dual2<1>>> = Jet1::variable(Jet1::variable(Dual2::variable(0., 0)));
+    let mut a = DMatrix::from_fn(4, 4, |r, c| {
+        if r == c {
+            t - 655. + t * t * 0.5
+        } else {
+            Jet1::zero()
+        }
+    });
+    for (i, p) in [943, -943, -943].into_iter().enumerate() {
+        a[(i, i + 1)] = (t * 0.5).exp() * 2f64.powi(p);
+    }
+    // The two-step term is exp(−655+2t+t²/2)/2.
+    let x = ql_math::expm_real(&a).unwrap()[(0, 2)];
+    let base = (-655f64).exp() / 2.;
+    for (v, k) in [
+        (x.v.v.val, 1.),
+        (x.v.v.d1[0], 2.),
+        (x.v.v.d2[0][0], 5.),
+        (x.dv.v.d2[0][0], 14.),
+        (x.dv.dv.d2[0][0], 43.),
+    ] {
+        assert!((v / base - k).abs() < 2e-12, "{x:?}");
+    }
+}
+
+#[test]
+fn forward_jordan_products_recover_after_decay_and_change_of_basis() {
+    use ql_ad::Dual2;
+    use ql_math::expm_real;
+    // A=zI+h e₀₁+t d e₁₀. (A−zI)²=t h d I. The off-diagonals of
+    // exp(A) are exp(z) times h or td times (1+thd/6+(thd)²/120+...).
+    let entry = |z: f64, h: f64, d: f64| {
+        let mut a = DMatrix::from_row_slice(2, 2, &[z, h, 0., z]).map(Dual2::<1>::from_value);
+        a[(1, 0)].d1[0] = d;
+        expm_real(&a).unwrap()
+    };
+    let x = entry(-700., 1e100, 1e-150)[(0, 1)];
+    let decay = (-700_f64).exp();
+    assert!((x.d1[0] / decay * 1e-50 - 1. / 6.).abs() < 2e-13);
+    assert!((x.d2[0][0] / decay - 1. / 60.).abs() < 2e-13);
+    let scaled = (-400_f64).exp() * 1e300;
+    for h in [1e-300, 1.] {
+        let x = entry(-800., h, 1e300)[(1, 0)];
+        assert!((x.d2[0][0] / (scaled * scaled * h) - 1. / 3.).abs() < 2e-13);
+    }
+}
+
+#[test]
+fn forward_over_reverse_and_higher_tangents_stay_live() {
+    use ql_ad::{Dual2, Jet1, Real, TapeScope};
+    use ql_math::expm_real;
+    // For the 2×2 matrix with every entry t, the off-diagonal
+    // is expm1(2t)/2. Keep the outer derivative in tiny units.
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|g| g.input(1.));
+    let entry = Jet1::<ql_ad::TapeVar> {
+        v: x,
+        dv: ql_ad::TapeVar::from_f64(1e-300),
+    };
+    let y = expm_real(&DMatrix::from_element(2, 2, entry)).unwrap()[(0, 1)];
+    let (_, g, h) = guard.stop().unwrap().value_grad_and_hessian(&y.dv, &[x]);
+    let e = 2_f64.exp();
+    for (v, k) in [(y.dv.val, 1.), (g[0], 2.), (h[0][0], 4.)] {
+        assert!((v * 1e300 / e - k).abs() < 2e-12, "{v:e}");
+    }
+    type J = Jet1<Jet1<Jet1<Dual2<1>>>>;
+    let mut entry: J = Jet1::variable(Jet1::variable(Jet1::variable(Dual2::variable(1., 0))));
+    entry.dv = Jet1::from_f64(1e-300);
+    let z = expm_real(&DMatrix::from_element(2, 2, entry)).unwrap()[(0, 1)];
+    assert!((z.dv.dv.dv.d2[0][0] * 1e300 / e - 16.).abs() < 3e-11);
 }
 
 #[test]
@@ -364,6 +1012,116 @@ fn large_nu_student_t_bivariate_tanh_sinh_origin_jet_aaa_and_amh_regressions() {
         .unwrap();
     assert!(c_dual.all_lanes_finite());
     assert!((c_dual.d[0] - (4.0 / 9.0)).abs() < 1e-10);
+}
+
+#[test]
+fn aaa_power_of_two_normalization_preserves_active_support_and_its_jet() {
+    use ql_ad::{Dual2, TapeScope};
+    use ql_math::AaaRationalApproximant;
+
+    // Normalizing by 2^-1024 must not erase the second support point.
+    for w in [2_f64.powi(-51).next_up(), 1e-200, f64::from_bits(1)] {
+        let r =
+            AaaRationalApproximant::try_new(vec![0., 1.], vec![1., 2.], vec![f64::MAX, w]).unwrap();
+        assert_eq!(r.eval_f64(1.), 2., "weight {w:e}");
+    }
+
+    // For z=(0,L), f=(a,0), w=(L,a), the quotient reduces to
+    // a L (x-L) / (L (x-L) + a x), so r'(L)=1 and r''(L)=-2/a-2/L.
+    let a = 1e-200;
+    let l = f64::MAX;
+    let raw = AaaRationalApproximant {
+        support_z: vec![0., l],
+        support_f: vec![a, 0.],
+        weights: vec![l, a],
+    };
+    let normalized = AaaRationalApproximant::try_new(
+        raw.support_z.clone(),
+        raw.support_f.clone(),
+        raw.weights.clone(),
+    )
+    .unwrap();
+    for r in [raw, normalized] {
+        let y = r.evaluate(Dual2::<1>::variable(l, 0));
+        assert_eq!(y.val, 0.);
+        assert_eq!(y.d1, [1.]);
+        assert!((y.d2[0][0] * a + 2.).abs() < 1e-14);
+        let (price, grad) = TapeScope::value_and_gradient(&[l], |x| r.evaluate(x[0]));
+        assert_eq!(price, 0.);
+        assert_eq!(grad[0], 1.);
+    }
+}
+
+#[test]
+fn aaa_fits_the_minimal_sample_count_for_a_unique_rational_function() {
+    use ql_ad::Dual2;
+    use ql_math::AaaRationalApproximant;
+
+    let z = [0., 1., 2.];
+    let line = AaaRationalApproximant::fit(&z, &z, 1e-13, 1).unwrap();
+    let reciprocal = AaaRationalApproximant::new(&z, &[1., 0.5, 1. / 3.]).unwrap();
+    let t = Dual2::<1>::variable(1.5, 0);
+    for (fit, target) in [(&line, t), (&reciprocal, 1. / (t + 1.))] {
+        assert_eq!(fit.support_z.len(), 2);
+        let y = fit.evaluate(t);
+        assert!((y.val - target.val).abs() < 1e-14);
+        assert!((y.d1[0] - target.d1[0]).abs() < 1e-14);
+        assert!((y.d2[0][0] - target.d2[0][0]).abs() < 1e-13);
+    }
+    let z = [-2., -1., 0., 1., 2.];
+    let runge = z.map(|x| 1. / (1. + x * x));
+    let fit = AaaRationalApproximant::fit(&z, &runge, 1e-13, 2).unwrap();
+    for x in [-1.25, 0.25, 1.75] {
+        assert!((fit.eval_f64(x) - 1. / (1. + x * x)).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn aaa_cancels_the_polynomial_leading_terms_before_extrapolation() {
+    use ql_ad::{Dual2, Jet1, TapeScope};
+    use ql_math::AaaRationalApproximant;
+
+    // The Lagrange barycentric weights annihilate powers below the degree.
+    let square =
+        AaaRationalApproximant::try_new(vec![0., 1., 2.], vec![0., 1., 4.], vec![1., -2., 1.])
+            .unwrap();
+    for x in [1e8, -1e20, 1e100] {
+        let y = square.evaluate(Dual2::<1>::variable(x, 0));
+        assert_eq!((y.val, y.d1[0], y.d2[0][0]), (x * x, 2. * x, 2.));
+        let (p, g) = TapeScope::value_and_gradient(&[x], |v| square.evaluate(v[0]));
+        assert_eq!((p, g[0]), (x * x, 2. * x));
+    }
+    let cube = AaaRationalApproximant::try_new(
+        vec![0., 1., 2., 3.],
+        vec![0., 1., 8., 27.],
+        vec![1., -3., 3., -1.],
+    )
+    .unwrap();
+    let x = 2_f64.powi(300);
+    let z = cube.evaluate(Jet1::<Dual2<1>>::variable(Dual2::variable(x, 0)));
+    assert_eq!(
+        (z.v.val, z.dv.val, z.dv.d1[0], z.dv.d2[0][0]),
+        (x * x * x, 3. * x * x, 6. * x, 6.)
+    );
+}
+
+#[test]
+fn aaa_distant_linear_extrapolation_and_large_constant_are_finite() {
+    use ql_ad::Dual2;
+    use ql_math::AaaRationalApproximant;
+    let r = AaaRationalApproximant::try_new(vec![0., 1.], vec![0., 1.], vec![1., -1.]).unwrap();
+    let z = [0., 1., 2., 3.];
+    for line in [r, AaaRationalApproximant::new(&z, &z).unwrap()] {
+        for x in [1e20, 1e200] {
+            let y = line.evaluate(Dual2::<1>::variable(x, 0));
+            assert_eq!((y.val, y.d1[0], y.d2[0][0]), (x, 1., 0.));
+        }
+    }
+    let c = AaaRationalApproximant::try_new(vec![0., 1.], vec![f64::MAX; 2], vec![1., 1.]).unwrap();
+    for x in [0.25, 0.5] {
+        let y = c.evaluate(Dual2::<1>::variable(x, 0));
+        assert_eq!((y.val, y.d1[0], y.d2[0][0]), (f64::MAX, 0., 0.));
+    }
 }
 
 #[test]
@@ -1409,13 +2167,11 @@ fn expm_overflow_returns_convergence_failed_and_rolls_back_tape() {
     let x = TapeScope::with_active(|t| t.input(800.0));
     let y = TapeScope::with_active(|t| t.input(0.0));
     let len_before = TapeScope::with_active(|t| t.len());
-    let a_tv = DMatrix::from_row_slice(2, 2, &[x, TapeVar::zero(), TapeVar::zero(), y]);
-    assert_eq!(expm_real(&a_tv), Err(MvnExpmAaaError::ConvergenceFailed));
-    assert_eq!(
-        TapeScope::with_active(|t| t.len()),
-        len_before,
-        "failed expm_real must not leak corrupted nodes onto active ArenaTape"
-    );
+    for off_diagonal in [TapeVar::zero(), x] {
+        let a_tv = DMatrix::from_row_slice(2, 2, &[x, off_diagonal, TapeVar::zero(), y]);
+        assert_eq!(expm_real(&a_tv), Err(MvnExpmAaaError::ConvergenceFailed));
+        assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+    }
     if let Some(mut t) = guard.stop() {
         t.clear();
     }
@@ -1880,5 +2636,420 @@ fn student_t_and_rectangle_preclamp_finiteness_and_tape_rollback() {
             assert!((g.gradient(y_ok) - ref_d2.d1[1]).abs() < 1e-12);
             assert!((g.gradient(r_ok) - ref_d2.d1[2]).abs() < 1e-12);
         }
+    }
+}
+
+// Exercise the same conditional increment in 1D, exact bivariate and QMC paths.
+#[test]
+fn rectangle_thin_intervals_keep_mass_bounds_and_curvature() {
+    use ql_ad::Dual2;
+    use ql_math::norm_pdf;
+    let cfg = MvnQmcConfig::with_samples(128);
+    let z = Dual2::<2>::from_value;
+    let w = 1e-20;
+    for d in 1..=3 {
+        let c = DMatrix::from_fn(d, d, |i, j| z(if i == j { 1. } else { 0. }));
+        let mut lo = vec![z(f64::NEG_INFINITY); d];
+        let mut hi = vec![z(f64::INFINITY); d];
+        lo[d - 1] = z(0.);
+        hi[d - 1] = Dual2::variable(w, 0);
+        let x = mvn_rectangle_cdf(&lo, &hi, &c, &cfg).unwrap();
+        assert!((x.val / w - norm_pdf(0.)).abs() < 2e-14, "{d} {x:?}");
+        assert!((x.d1[0] - norm_pdf(0.)).abs() < 2e-14);
+        assert!((x.d2[0][0] / w + norm_pdf(0.)).abs() < 2e-14);
+        if d < 3 {
+            let t = mvt_rectangle_cdf(&lo, &hi, &c, 1., &cfg).unwrap();
+            assert!(
+                (t.val / w - std::f64::consts::FRAC_1_PI).abs() < 2e-14,
+                "{d} {t:?}"
+            );
+        }
+        if d > 1 {
+            lo[0] = z(0.);
+            hi[0] = Dual2::variable(w, 1);
+            let xy = mvn_rectangle_cdf(&lo, &hi, &c, &cfg).unwrap();
+            let pdf = std::f64::consts::TAU.recip();
+            assert!((xy.val / (w * w) - pdf).abs() < 2e-14, "{d} {xy:?}");
+            assert!((xy.d2[0][1] - pdf).abs() < 2e-14);
+            if d == 2 {
+                let t = mvt_rectangle_cdf(&lo, &hi, &c, 5., &cfg).unwrap();
+                assert!((t.val / (w * w) - pdf).abs() < 2e-14, "{t:?}");
+                assert!((t.d2[0][1] - pdf).abs() < 2e-14);
+            }
+        }
+    }
+}
+
+#[test]
+fn rectangle_upper_tails_and_student_power_law() {
+    use ql_ad::Dual2;
+    use ql_math::{bivariate_student_t_cdf, norm_pdf};
+    let cfg = MvnQmcConfig::default();
+    let z = Dual2::<2>::from_value;
+    let c = DMatrix::from_fn(2, 2, |i, j| z(if i == j { 1. } else { 0. }));
+    let x = Dual2::variable(7., 0);
+    let y = Dual2::variable(8., 1);
+    let mass = mvn_rectangle_cdf(&[x, y], &[z(f64::INFINITY); 2], &c, &cfg).unwrap();
+    assert!((mass.val / (norm_cdf(-7.) * norm_cdf(-8.)) - 1.).abs() < 1e-13);
+    assert!((mass.d1[0] / (norm_pdf(7.) * norm_cdf(-8.)) + 1.).abs() < 1e-13);
+    assert!((mass.d2[0][1] / (norm_pdf(7.) * norm_pdf(8.)) - 1.).abs() < 1e-13);
+
+    // Independent 70-digit integration of the conditional t(ν+1) law.
+    let t = bivariate_student_t_cdf(
+        3.9189647212489866,
+        0.2890243423987595,
+        0.09286958955079605,
+        0.5,
+    )
+    .unwrap();
+    assert!((t - 0.498_937_731_122_161_4).abs() < 2e-14);
+    for rho in [1_f64.next_down(), -1_f64.next_down()] {
+        let x = bivariate_student_t_cdf(-5., -5_f64.next_up(), rho, 5.).unwrap();
+        let y = bivariate_student_t_cdf(-5., 5_f64.next_up(), -rho, 5.).unwrap();
+        assert!((x + y - student_t_cdf(-5., 5.).unwrap()).abs() < 1e-15);
+    }
+    // In polar coordinates for the bivariate t(2), P(R>r)=2/(2+r²).
+    // For z > 0, integrate over angle 0..π/4 with cutoff z/sin(angle).
+    let expected = (std::f64::consts::FRAC_PI_2 - 1.) / std::f64::consts::TAU;
+    for a in [1e10, 1e20, 1e100] {
+        let t = bivariate_student_t_cdf(-a, -a, 0., 2.).unwrap();
+        assert!(((t * a) * a - expected).abs() < 1e-13, "{a} {t}");
+        let u = mvt_rectangle_cdf(
+            &[a; 2],
+            &[f64::INFINITY; 2],
+            &DMatrix::identity(2, 2),
+            2.,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(u, t);
+    }
+}
+
+#[test]
+fn student_joint_upper_tail_preserves_the_threshold_at_zero() {
+    use ql_ad::Dual2;
+    let c = Dual2::<2>::from_value;
+    let inf = c(f64::INFINITY);
+    let corr = DMatrix::from_fn(2, 2, |i, j| c(if i == j { 1. } else { -0.99 }));
+    let cfg = MvnQmcConfig::default();
+    // Integrate t_ν(x) P(Y>0 | X=x) using the conditional t_(ν+1)
+    // law. The mixed derivative is the joint density at the corner.
+    for (nu, a, price, dx, dy, dxy) in [
+        (
+            200.,
+            10.,
+            2.303513514749119e-146,
+            -4.432421912595885e-145,
+            -4.388553524200903e-145,
+            8.485017649593995e-144,
+        ),
+        (
+            10000.,
+            3.9,
+            3.708_906_593_928_11e-165,
+            -6.770190979447812e-163,
+            -6.702679419734762e-163,
+            1.2220330027706539e-160,
+        ),
+    ] {
+        let lo = [Dual2::variable(a, 0), Dual2::variable(0., 1)];
+        let m = mvt_rectangle_cdf(&lo, &[inf; 2], &corr, nu, &cfg).unwrap();
+        for (x, y) in [
+            (m.val, price),
+            (m.d1[0], dx),
+            (m.d1[1], dy),
+            (m.d2[0][1], dxy),
+        ] {
+            assert!((x / y - 1.).abs() < 1e-10, "ν={nu}, {x:e} vs {y:e}");
+        }
+    }
+}
+
+#[test]
+fn rectangle_sov_uses_the_conditional_quantile_through_deep_tails() {
+    use ql_math::bivariate_normal_cdf;
+    let cfg = MvnQmcConfig::with_samples(4096);
+    let inf = f64::INFINITY;
+    let c = DMatrix::from_row_slice(3, 3, &[1., 0.5, 0., 0.5, 1., 0., 0., 0., 1.]);
+    let p = mvn_rectangle_cdf(&[30., -inf, -inf], &[inf, 14., inf], &c, &cfg).unwrap();
+    let expected = bivariate_normal_cdf(-30., 14., -0.5);
+    assert!((p / expected - 1.).abs() < 5e-4, "{p:e} vs {expected:e}");
+    let narrow = mvn_rectangle_cdf(&[-inf, 0., -inf], &[inf, 1e-20, inf], &c, &cfg).unwrap();
+    assert!(
+        (narrow / 1e-20 - ql_math::norm_pdf(0.)).abs() < 5e-4,
+        "{narrow:e}"
+    );
+}
+
+#[test]
+fn rectangle_accepts_small_positive_pivots_and_rejects_both_bad_triangles() {
+    let cfg = MvnQmcConfig::with_samples(128);
+    for r in [1_f64.next_down(), -1_f64.next_down()] {
+        let c = DMatrix::from_row_slice(3, 3, &[1., r, 0., r, 1., 0., 0., 0., 1.]);
+        let p = mvn_rectangle_cdf(&[f64::NEG_INFINITY; 3], &[0.; 3], &c, &cfg).unwrap();
+        let expected = 0.125 + r.asin() / (2. * std::f64::consts::TAU);
+        assert!((p - expected).abs() < 1e-7);
+    }
+    for r in [-0.5, -0.5_f64.next_up()] {
+        let c = DMatrix::from_fn(3, 3, |i, j| if i == j { 1. } else { r });
+        assert_eq!(
+            mvn_rectangle_cdf(&[f64::NEG_INFINITY; 3], &[0.; 3], &c, &cfg),
+            Err(MvnExpmAaaError::NonSpdCorrelation)
+        );
+    }
+    let bad = DMatrix::from_row_slice(2, 2, &[1., 1. - 1e-12, 1. + 1e-12, 1.]);
+    let r = 1_f64.next_down();
+    let singular = DMatrix::from_row_slice(2, 2, &[r, r, r, r]);
+    for c in [bad.clone(), bad.transpose(), singular] {
+        assert_eq!(
+            mvn_rectangle_cdf(&[-1.; 2], &[1.; 2], &c, &cfg),
+            Err(MvnExpmAaaError::NonSpdCorrelation)
+        );
+        assert_eq!(
+            mvt_rectangle_cdf(&[-1.; 2], &[1.; 2], &c, 3., &cfg),
+            Err(MvnExpmAaaError::NonSpdCorrelation)
+        );
+    }
+}
+
+// The Cauchy kernel is regular on an adjacent pair of power-law thresholds.
+#[test]
+fn student_rectangles_keep_local_tail_and_diffuse_law_mass() {
+    use ql_ad::Dual2;
+    let cfg = MvnQmcConfig::default();
+    let x = 1e10_f64;
+    let w = x.next_up() - x;
+    let one = DMatrix::identity(1, 1);
+    let at_x = mvt_rectangle_cdf(&[x], &[x.next_up()], &one, 1., &cfg).unwrap();
+    let expected = w / (std::f64::consts::PI * (1. + x * x));
+    assert!((at_x / expected - 1.).abs() < 1e-13);
+    let pair = mvt_rectangle_cdf(
+        &[x; 2],
+        &[x.next_up(); 2],
+        &DMatrix::identity(2, 2),
+        1.,
+        &cfg,
+    )
+    .unwrap();
+    let expected = w * w / (std::f64::consts::TAU * (1. + 2. * x * x).powf(1.5));
+    assert!((pair / expected - 1.).abs() < 1e-13);
+
+    // Divide the densities by ν before taking ν ↓ 0. On [1,2] they
+    // converge to 1/(2x) and 1/(2π(x²+y²)) for ρ=0.
+    let df = 1e-20;
+    let marginal = mvt_rectangle_cdf(&[1.], &[2.], &one, df, &cfg).unwrap();
+    assert!((marginal / df - 0.5 * std::f64::consts::LN_2).abs() < 2e-13);
+    let z = Dual2::<2>::from_value;
+    let v = Dual2::<2>::variable;
+    let rho = v(0., 0);
+    let c = DMatrix::from_row_slice(2, 2, &[z(1.), rho, rho, z(1.)]);
+    let p = mvt_rectangle_cdf(&[z(1.); 2], &[v(2., 1), z(2.)], &c, df, &cfg).unwrap();
+    assert!((p.val / df - 0.036_813_584_524_095_04).abs() < 5e-13);
+    assert!((p.d1[0] / df - 0.035_514_399_210_736_48).abs() < 5e-13);
+    assert!((p.d1[1] / df - 0.025_604_095_587_391_68).abs() < 5e-13);
+    assert!((p.d2[0][1] / df - 0.15 / std::f64::consts::TAU).abs() < 5e-13);
+}
+
+#[test]
+fn unrestricted_coordinates_project_to_the_exact_marginal_after_validation() {
+    use ql_ad::{Dual2, Real, TapeScope, TapeVar};
+    let c = Dual2::<1>::from_value;
+    let inf = c(f64::INFINITY);
+    let eye = DMatrix::from_fn(4, 4, |i, j| c(if i == j { 1. } else { 0.35 }));
+    let cfg = MvnQmcConfig::with_samples(64);
+    let a = Dual2::variable(1., 0);
+    for (lo, hi) in [(1., 2.), (1e10, 2e10)] {
+        let l = [-inf, a * lo, -inf, -inf];
+        let h = [inf, a * hi, inf, inf];
+        for nu in [1e-20, 2., 5.] {
+            let x = mvt_rectangle_cdf(&l, &h, &eye, nu, &cfg).unwrap();
+            let y = mvt_rectangle_cdf(
+                &l[1..2],
+                &h[1..2],
+                &DMatrix::from_element(1, 1, c(1.)),
+                nu,
+                &cfg,
+            )
+            .unwrap();
+            assert_eq!((x.val, x.d1, x.d2), (y.val, y.d1, y.d2));
+        }
+        let x = mvn_rectangle_cdf(&l, &h, &eye, &cfg).unwrap();
+        let y = mvn_rectangle_cdf(
+            &l[1..2],
+            &h[1..2],
+            &DMatrix::from_element(1, 1, c(1.)),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!((x.val, x.d1, x.d2), (y.val, y.d1, y.d2));
+    }
+    let mut invalid = eye;
+    invalid[(0, 2)] = c(-0.99);
+    invalid[(2, 0)] = c(-0.99);
+    assert_eq!(
+        mvn_rectangle_cdf(&[-inf; 4], &[inf; 4], &invalid, &cfg),
+        Err(MvnExpmAaaError::NonSpdCorrelation)
+    );
+    let (price, grad) = TapeScope::value_and_gradient(&[0.35, 0.2], |r| {
+        let num = TapeVar::from_f64;
+        let matrix = DMatrix::from_fn(3, 3, |i, j| {
+            if i == j {
+                num(1.)
+            } else if i == 1 || j == 1 {
+                r[1]
+            } else {
+                r[0]
+            }
+        });
+        mvt_rectangle_cdf(
+            &[num(f64::NEG_INFINITY); 3],
+            &[num(0.), num(f64::INFINITY), num(0.)],
+            &matrix,
+            2.,
+            &cfg,
+        )
+        .unwrap()
+    });
+    assert!((price - (-0.35_f64).acos() / std::f64::consts::TAU).abs() < 2e-15);
+    assert!(
+        (grad[0] - 1. / (std::f64::consts::TAU * (1. - 0.35_f64.powi(2)).sqrt())).abs() < 2e-15
+    );
+    assert_eq!(grad[1], 0.);
+}
+
+#[test]
+fn student_t_radial_tails_retain_cube_probabilities_and_active_bounds() {
+    use ql_ad::Dual2;
+    let cfg = MvnQmcConfig::with_samples(16_384);
+    let v = Dual2::<1>::variable(1., 0);
+    let eye = DMatrix::from_fn(3, 3, |i, j| Dual2::from_value(if i == j { 1. } else { 0. }));
+    // Independent tensor Gauss–Legendre integration of the trivariate
+    // density on [a,2a]³ and its first two derivatives under dilation.
+    for (nu, a, p, delta, gamma) in [
+        (1e-20, 1., 4.723_982_025_066_875e-23, 0., 0.),
+        (2., 1e120, 4.621_745_241_625_556e-243, -2., 6.),
+        (5., 1e10, 3.223_980_123_063_581e-52, -5., 30.),
+        (20., 1e10, 5.132_022_117_952_61e-195, -20., 420.),
+    ] {
+        let m = mvt_rectangle_cdf(&[v * a; 3], &[v * (2. * a); 3], &eye, nu, &cfg).unwrap();
+        for (x, y) in [
+            (m.val / p, 1.),
+            (m.d1[0] / p, delta),
+            (m.d2[0][0] / p, gamma),
+        ] {
+            assert!(
+                (x - y).abs() < 5e-6 * (1. + y.abs()),
+                "ν={nu}, a={a} {x} vs {y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn distant_student_boxes_do_not_skip_the_radius_with_large_shape_or_negative_correlation() {
+    let cfg = MvnQmcConfig::with_samples(16_384);
+    // Tensor quadrature of the trivariate density on [a, 2a]^3.
+    for (nu, a, r, exact, tol) in [
+        (2049., 20., 0., 1.209_977_780_228e-210, 1e-7),
+        (10000., 20., 0., 7.583_891_319e-252, 1e-7),
+        (50., 3.9, -0.4, 3.869_023_664_339e-23, 0.002),
+        (1000., 50., 0.9, 6.129_041_018_849e-287, 0.002),
+        (200., 100., 0.6, 6.030_486_390_983e-188, 0.002),
+        (2049., 10., -0.4, 7.173_727_222_619e-251, 0.002),
+    ] {
+        let c = DMatrix::from_fn(3, 3, |i, j| if i == j { 1. } else { r });
+        let p = mvt_rectangle_cdf(&[a; 3], &[2. * a; 3], &c, nu, &cfg).unwrap();
+        assert!(
+            (p / exact - 1.).abs() < tol,
+            "ν={nu}, ρ={r}, {p:e} vs {exact:e}"
+        );
+    }
+}
+
+#[test]
+fn distant_correlated_student_boxes_recover_the_power_law_under_dilation() {
+    use ql_ad::Dual2;
+    let cfg = MvnQmcConfig::with_samples(4096);
+    let a = Dual2::<1>::variable(1e40, 0);
+    // At these radii the density times volume is proportional to a^(-ν),
+    // up to a relative O(ν/a²) correction, for every fixed correlation.
+    for (nu, r) in [(0.02, 0.9), (0.5, -0.4), (2., 0.6)] {
+        let corr = DMatrix::from_fn(3, 3, |i, j| Dual2::from_value(if i == j { 1. } else { r }));
+        let p = mvt_rectangle_cdf(&[a; 3], &[a * 2.; 3], &corr, nu, &cfg).unwrap();
+        let first = p.d1[0] * 1e40 / p.val;
+        let second = p.d2[0][0] * 1e80 / p.val;
+        assert!((first + nu).abs() < 2e-10, "ν={nu}, ρ={r}, {first}");
+        assert!(
+            (second - nu * (nu + 1.)).abs() < 2e-10,
+            "ν={nu}, ρ={r}, {second}"
+        );
+    }
+}
+
+#[test]
+fn independent_signs_factor_out_of_the_shared_student_radius() {
+    let inf = f64::INFINITY;
+    let cfg = MvnQmcConfig::with_samples(64);
+    for (r, a, nu) in [(-0.99, 10., 200.), (0.99999, 30., 1e4), (-0.4, 2., 1e-20)] {
+        let pair = DMatrix::from_row_slice(2, 2, &[1., r, r, 1.]);
+        let corr = DMatrix::from_fn(3, 3, |i, j| {
+            if i < 2 && j < 2 {
+                pair[(i, j)]
+            } else if i == j {
+                1.
+            } else {
+                0.
+            }
+        });
+        for lo in [[a, 0., 0.], [0., a, 0.]] {
+            let x = mvt_rectangle_cdf(&lo, &[inf; 3], &corr, nu, &cfg).unwrap();
+            let y = mvt_rectangle_cdf(&lo[..2], &[inf; 2], &pair, nu, &cfg).unwrap();
+            assert_eq!(x, 0.5 * y);
+        }
+    }
+}
+
+#[test]
+fn halton_distinct_bases_beyond_the_first_32_coordinates() {
+    let bases = ql_math::try_halton_bases(40).unwrap();
+    assert_eq!(&bases[31..], &[131, 137, 139, 149, 151, 157, 163, 167, 173]);
+    assert_eq!(ql_math::try_halton_bases(8).unwrap(), bases[..8]);
+    assert_eq!(
+        ql_math::try_halton_bases(usize::MAX),
+        Err(MvnExpmAaaError::InvalidDimension)
+    );
+
+    // Two correlated signs keep the conditional simulation active.
+    // The last marginal depends on high-numbered Halton coordinates.
+    let cfg = MvnQmcConfig {
+        seed: 158,
+        ..MvnQmcConfig::with_samples(4096)
+    };
+    for (d, offset) in [(40, 0), (39, 1)] {
+        let lower = vec![f64::NEG_INFINITY; d];
+        let mut upper = vec![f64::INFINITY; d];
+        upper[..2].fill(0.);
+        upper[d - 1] = 1.;
+        let mut corr = DMatrix::identity(d, d);
+        corr[(0, 1)] = 0.5;
+        corr[(1, 0)] = 0.5;
+        for k in [34 - offset, 38 - offset] {
+            corr[(k, d - 1)] = 0.7;
+            corr[(d - 1, k)] = 0.7;
+        }
+        let (p, exact) = if offset == 0 {
+            (
+                mvn_rectangle_cdf(&lower, &upper, &corr, &cfg).unwrap(),
+                norm_cdf(1.),
+            )
+        } else {
+            (
+                mvt_rectangle_cdf(&lower, &upper, &corr, 2., &cfg).unwrap(),
+                0.5 + 0.5 / 3_f64.sqrt(),
+            )
+        };
+        // P(X <= 0, Y <= 0) = 1/4 + asin(1/2)/(2π) = 1/3.
+        assert!((3. * p - exact).abs() < 2e-3, "d={d} {p} vs {exact}");
     }
 }

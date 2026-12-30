@@ -201,50 +201,52 @@ pub fn cb_institutional_floor_ticks(
             "turnover observations must be strictly chronological",
         ));
     }
-    let eligible = observations
-        .iter()
-        .filter(|o| o.date < cutoff)
-        .collect::<Vec<_>>();
-    if eligible.len() < 20 {
+    let end = observations.partition_point(|o| o.date < cutoff);
+    if end < 20 {
         return Err(invalid(
             "twenty complete turnover observations are required",
         ));
     }
-    let tail = &eligible[eligible.len() - 20..];
-    let mut amount = 0u128;
-    let mut volume = 0u128;
-    for o in tail {
-        if !o.close.is_finite()
+    let tail = &observations[end - 20..end];
+    if tail.iter().any(|o| {
+        !o.close.is_finite()
             || o.close <= 0.0
             || o.volume_shares == 0
             || o.turnover_minor_units == 0
-        {
-            return Err(invalid("invalid traded amount/volume observation"));
-        }
-        amount = amount
-            .checked_add(o.turnover_minor_units)
-            .ok_or_else(|| invalid("turnover sum overflow"))?;
-        volume = volume
-            .checked_add(u128::from(o.volume_shares))
-            .ok_or_else(|| invalid("volume sum overflow"))?;
+    }) {
+        return Err(invalid("invalid traded amount/volume observation"));
     }
-    let scale = 10u128
-        .checked_pow(u32::from(decimals))
-        .ok_or_else(|| invalid("tick precision overflow"))?;
-    let ceil = |a: u128, v: u128| -> Result<u128, CbPricingError> {
-        let n = a
-            .checked_mul(scale)
-            .ok_or_else(|| invalid("turnover product overflow"))?;
-        let d = v
-            .checked_mul(100)
-            .ok_or_else(|| invalid("volume product overflow"))?;
-        Ok(n / d + u128::from(n % d != 0))
+    if 10u128.checked_pow(u32::from(decimals)).is_none() {
+        return Err(invalid("tick precision overflow"));
+    }
+    let ceil = |rows: &[TradingAverageObservation]| -> Result<u128, CbPricingError> {
+        // Divide before summing to avoid overflowing either total turnover or
+        // its scaled numerator. The divisor is at most 20 × u64::MAX × 100.
+        let d = 100
+            * rows
+                .iter()
+                .map(|o| u128::from(o.volume_shares))
+                .sum::<u128>();
+        let mut q = 0;
+        let mut r = 0;
+        for o in rows {
+            q += o.turnover_minor_units / d;
+            r += o.turnover_minor_units % d;
+        }
+        q += r / d;
+        r %= d;
+        for _ in 0..decimals {
+            r *= 10;
+            q = q
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(r / d))
+                .ok_or_else(|| invalid("floor tick overflow"))?;
+            r %= d;
+        }
+        q.checked_add(u128::from(r != 0))
+            .ok_or_else(|| invalid("floor tick overflow"))
     };
-    let last = tail[19];
-    let mut ticks = ceil(amount, volume)?.max(ceil(
-        last.turnover_minor_units,
-        u128::from(last.volume_shares),
-    )?);
+    let mut ticks = ceil(tail)?.max(ceil(&tail[19..])?);
     for floor in [Some(prospectus_floor), audited_bps, par_floor]
         .into_iter()
         .flatten()
@@ -257,6 +259,15 @@ pub fn cb_institutional_floor_ticks(
         );
     }
     u64::try_from(ticks).map_err(|_| invalid("floor tick overflow"))
+}
+
+// Turnover is integral fen. Cancel the basis denominator before multiplying.
+fn normalize_turnover(amount: u128, factor: &ExactRatio) -> Result<u128, CbPricingError> {
+    let value = ExactRatio::integer(amount).times(factor)?;
+    if value.denominator != 1 {
+        return Err(invalid("inexact turnover normalization"));
+    }
+    Ok(value.numerator)
 }
 
 #[derive(Clone)]
@@ -341,36 +352,62 @@ impl InstitutionalGame<'_> {
                     }
             })
     }
+    fn call_eligible(&self, state: &CbInstitutionalState, date: Date) -> bool {
+        self.contract
+            .spec
+            .spec
+            .issuer_calls
+            .first()
+            .is_some_and(|c| {
+                date >= c.start_date
+                    && date <= c.end_date
+                    && c.hard_protection_until.is_none_or(|d| date > d)
+                    && !c
+                        .call_waivers
+                        .iter()
+                        .any(|w| date >= w.start_date && date <= w.end_date)
+            })
+            && state.noncall_through.is_none_or(|d| date > d)
+            && !state
+                .pending
+                .iter()
+                .any(|p| matches!(p, CbPendingInstitutionalClaim::Call { .. }))
+    }
+    fn reset_eligible(&self, state: &CbInstitutionalState, date: Date) -> bool {
+        state.nonreset_through.is_none_or(|d| date > d)
+            && match self.config.issuance_regime {
+                CbIssuanceRegime::Public => true,
+                CbIssuanceRegime::OrdinaryListedTargeted => false,
+                CbIssuanceRegime::RestructuringException {
+                    reset_eligible_from,
+                } => date >= reset_eligible_from,
+            }
+    }
     fn check_executed_reset(
         &self,
         state: &CbInstitutionalState,
         date: Date,
     ) -> Result<(), CbPricingError> {
-        if state.nonreset_through.is_some_and(|d| date <= d)
-            || matches!(
-                self.config.issuance_regime,
-                CbIssuanceRegime::OrdinaryListedTargeted
-            )
-            || matches!(self.config.issuance_regime, CbIssuanceRegime::RestructuringException { reset_eligible_from } if date < reset_eligible_from)
-        {
+        if !self.reset_eligible(state, date) {
             return Err(invalid(
                 "executed downward amendment contradicts reset eligibility/commitment",
             ));
         }
         Ok(())
     }
-    fn default_outcome(&self, state: &CbInstitutionalState, date: Date) -> InstitutionalOutcome {
-        let recovery = self
-            .market
-            .credit_recovery
-            .unwrap_or(self.contract.spec.spec.default_terms.recovery_rate);
-        let pending = state
-            .pending
+    fn default_cash(
+        &self,
+        principal: f64,
+        claims: &[CbPendingInstitutionalClaim],
+        date: Date,
+    ) -> f64 {
+        let recovery = self.contract.effective_recovery_rate(self.market);
+        let pending = claims
             .iter()
             .map(|p| match p {
                 // A notice caps the live debt; only a replacement claim is additional cash.
                 CbPendingInstitutionalClaim::Call { cash_per_unit, .. } => {
-                    if state.principal_per_unit == 0.0 {
+                    if principal == 0.0 {
                         *cash_per_unit
                     } else {
                         0.0
@@ -384,19 +421,18 @@ impl InstitutionalGame<'_> {
                 } => *residual_minor_units as f64 / 100.0,
             })
             .sum::<f64>();
-        let live = if state.principal_per_unit > 0.0 {
-            crate::resolve::default_recovery_with_coupon(
-                self.contract,
-                date,
-                state.principal_per_unit * recovery,
-            )
+        let live = if principal > 0.0 {
+            crate::resolve::default_recovery_with_coupon(self.contract, date, principal * recovery)
         } else {
             0.0
         };
-        let mut outcome = self.exit(state, live + recovery * pending, 0.0, 0.0);
-        if self.contract.spec.spec.default_terms.equity_loss == 1.0 {
-            outcome.equity = 0.0;
-        }
+        live + recovery * pending
+    }
+    fn default_outcome(&self, state: &CbInstitutionalState, date: Date) -> InstitutionalOutcome {
+        let cash = self.default_cash(state.principal_per_unit, &state.pending, date);
+        let mut outcome = self.exit(state, cash, 0., 0.);
+        // Validation requires total equity loss.
+        outcome.equity = 0.;
         outcome
     }
     /// Check each reachable live edge, after its decisions and before rollback.
@@ -433,32 +469,28 @@ impl InstitutionalGame<'_> {
             ));
         }
         for claim in &state.pending {
-            let dates = match claim {
-                CbPendingInstitutionalClaim::Call { dates, .. } => vec![
+            let missed = match claim {
+                CbPendingInstitutionalClaim::Call { dates, .. } => [
                     dates.last_trade,
                     dates.last_conversion,
                     dates.registration,
                     dates.payment,
-                ],
+                ]
+                .into_iter()
+                .any(skipped),
                 CbPendingInstitutionalClaim::Put { payment, .. }
-                | CbPendingInstitutionalClaim::EarnedCoupon { payment, .. } => vec![*payment],
+                | CbPendingInstitutionalClaim::EarnedCoupon { payment, .. } => skipped(*payment),
                 CbPendingInstitutionalClaim::Conversion {
                     delivery,
                     residual_payment,
                     shares,
                     residual_minor_units,
                 } => {
-                    let mut ds = Vec::new();
-                    if *shares > 0 {
-                        ds.push(*delivery);
-                    }
-                    if *residual_minor_units > 0 {
-                        ds.push(*residual_payment);
-                    }
-                    ds
+                    *shares > 0 && skipped(*delivery)
+                        || *residual_minor_units > 0 && skipped(*residual_payment)
                 }
             };
-            if dates.into_iter().any(skipped) {
+            if missed {
                 return Err(invalid(
                     "institutional edge skips pending settlement/deadline",
                 ));
@@ -490,17 +522,11 @@ impl InstitutionalGame<'_> {
             && state.pending_vote.is_none()
             && !self.contract.spec.spec.resets.is_empty()
             && self.active(state, 1)
-            && self.config.board_to_meeting_dates.iter().any(|(board, _)| {
-                skipped(*board)
-                    && state.nonreset_through.is_none_or(|end| *board > end)
-                    && match self.config.issuance_regime {
-                        CbIssuanceRegime::Public => true,
-                        CbIssuanceRegime::OrdinaryListedTargeted => false,
-                        CbIssuanceRegime::RestructuringException {
-                            reset_eligible_from,
-                        } => *board >= reset_eligible_from,
-                    }
-            })
+            && self
+                .config
+                .board_to_meeting_dates
+                .iter()
+                .any(|(board, _)| skipped(*board) && self.reset_eligible(state, *board))
         {
             return Err(invalid(
                 "institutional edge skips a reachable board decision",
@@ -510,30 +536,10 @@ impl InstitutionalGame<'_> {
             let s = &self.contract.spec.spec;
             let mut d = date.add_days(1);
             while d < next {
-                let call = s.issuer_calls.first().is_some_and(|c| {
-                    d >= c.start_date
-                        && d <= c.end_date
-                        && c.hard_protection_until.is_none_or(|end| d > end)
-                        && !c
-                            .call_waivers
-                            .iter()
-                            .any(|w| d >= w.start_date && d <= w.end_date)
-                        && state.noncall_through.is_none_or(|end| d > end)
-                        && !state
-                            .pending
-                            .iter()
-                            .any(|p| matches!(p, CbPendingInstitutionalClaim::Call { .. }))
-                });
+                let call = self.call_eligible(state, d);
                 let reset = s.resets.first().is_some_and(|r| r.trigger.is_some())
                     && state.pending_vote.is_none()
-                    && state.nonreset_through.is_none_or(|end| d > end)
-                    && match self.config.issuance_regime {
-                        CbIssuanceRegime::Public => true,
-                        CbIssuanceRegime::OrdinaryListedTargeted => false,
-                        CbIssuanceRegime::RestructuringException {
-                            reset_eligible_from,
-                        } => d >= reset_eligible_from,
-                    };
+                    && self.reset_eligible(state, d);
                 let put =
                     s.holder_puts.first().is_some_and(|p| {
                         p.trigger.is_some() && d >= p.start_date && d <= p.end_date
@@ -565,21 +571,52 @@ impl InstitutionalGame<'_> {
             .is_none_or(|r| state.histories[kind].iter().filter(|x| **x).count() >= r.required_days)
     }
     fn floor(&self, state: &CbInstitutionalState, date: Date) -> Result<u64, CbPricingError> {
-        let floor = self.contract.spec.spec.resets.first().map_or(0.0, |r| {
+        let s = &self.contract.spec.spec;
+        let decimals = s.conversion_settlement.price_decimals;
+        let rule = s.resets.first();
+        let lower = rule.map_or(0., |r| {
             r.lower_bound
-                .max(
-                    r.floor_ratio.unwrap_or(0.0) * self.contract.spec.spec.conversion.initial_price,
-                )
-                .max(r.statutory_floor.and_then(|f| f.par_floor).unwrap_or(0.0))
+                .max(r.statutory_floor.and_then(|f| f.par_floor).unwrap_or(0.))
         });
-        cb_institutional_floor_ticks(
+        let ticks = cb_institutional_floor_ticks(
             &state.averages,
             date,
             state.audited_bps,
             self.config.par_floor,
-            floor,
-            self.contract.spec.spec.conversion_settlement.price_decimals,
-        )
+            lower,
+            decimals,
+        )?;
+        let Some(ratio) = rule.and_then(|r| r.floor_ratio) else {
+            return Ok(ticks);
+        };
+        // Ceil the product of the quoted factors once, on the meeting's grid.
+        let floor = inst_decimal(ratio)?
+            .times(&inst_decimal(s.conversion.initial_price)?)?
+            .times(&ExactRatio::integer(10u128.pow(u32::from(decimals))))?;
+        let ratio_ticks = u64::try_from(floor.numerator.div_ceil(floor.denominator))
+            .map_err(|_| invalid("floor tick overflow"))?;
+        Ok(ticks.max(ratio_ticks))
+    }
+    fn lawful_proposal(
+        &self,
+        state: &CbInstitutionalState,
+        meeting: Date,
+        strike: u64,
+    ) -> Result<bool, CbPricingError> {
+        if !self.reset_eligible(state, meeting)
+            || strike < self.floor(state, meeting)?
+            || strike >= state.strike_ticks
+        {
+            return Ok(false);
+        }
+        let s = &self.contract.spec.spec;
+        if let Some(cap) = s.resets.first().and_then(|r| r.upper_bound) {
+            let (ticks, _, _) =
+                crate::state::tick_quotient(cap, s.conversion_settlement.price_decimals)
+                    .ok_or_else(|| invalid("invalid reset cap"))?;
+            return Ok(u128::from(strike) <= ticks);
+        }
+        Ok(true)
     }
     fn exit(
         &self,
@@ -660,8 +697,12 @@ impl InstitutionalGame<'_> {
             };
             let default = self.default_outcome(state, next_date);
             let survival = 1.0 - node.interval_default_probability;
-            result.holder += p * df * (survival * live.holder + (1.0 - survival) * default.holder);
-            result.equity += p * df * (survival * live.equity + (1.0 - survival) * default.equity);
+            result.holder += p
+                * df
+                * (survival * live.holder + node.interval_default_probability * default.holder);
+            result.equity += p
+                * df
+                * (survival * live.equity + node.interval_default_probability * default.equity);
             for k in 0..3 {
                 result.probabilities[k] += p * survival * live.probabilities[k];
             }
@@ -786,7 +827,7 @@ impl InstitutionalGame<'_> {
             }
         }
         if !mandatory
-            && (call.is_none() || put_precedes_call(self.contract))
+            && (call.is_none() || self.contract.event_book.conflict_policy.put_precedes_call())
             && matches!(state.annual_put, AnnualPutState::DeclarationOpen { first, last } if date >= first && date <= last)
             && let Some(put) = self.contract.spec.spec.holder_puts.first()
         {
@@ -1007,25 +1048,7 @@ impl InstitutionalGame<'_> {
         rejected.histories[1].clear();
         rejected.reset_decision_due = false;
         let no = self.board(rejected, depth)?;
-        let cap = self
-            .contract
-            .spec
-            .spec
-            .resets
-            .first()
-            .and_then(|r| r.upper_bound);
-        if matches!(self.config.issuance_regime, CbIssuanceRegime::RestructuringException { reset_eligible_from } if meeting < reset_eligible_from)
-            || state.nonreset_through.is_some_and(|d| meeting <= d)
-            || strike < self.floor(&state, meeting)?
-            || strike >= state.strike_ticks
-            || cap.is_some_and(|c| {
-                strike as f64
-                    / 10f64.powi(i32::from(
-                        self.contract.spec.spec.conversion_settlement.price_decimals,
-                    ))
-                    > c
-            })
-        {
+        if !self.lawful_proposal(&state, meeting, strike)? {
             return Ok(no);
         }
         state.strike_ticks = strike;
@@ -1055,15 +1078,9 @@ impl InstitutionalGame<'_> {
             .iter()
             .filter(|n| n.effective_date == date)
         {
+            let factor = ExactRatio::new(normalization.numerator, normalization.denominator)?;
             for o in &mut state.averages {
-                let amount = o
-                    .turnover_minor_units
-                    .checked_mul(normalization.numerator)
-                    .ok_or_else(|| invalid("turnover normalization overflow"))?;
-                if amount % normalization.denominator != 0 {
-                    return Err(invalid("inexact turnover normalization"));
-                }
-                o.turnover_minor_units = amount / normalization.denominator;
+                o.turnover_minor_units = normalize_turnover(o.turnover_minor_units, &factor)?;
                 o.close *= normalization.numerator as f64 / normalization.denominator as f64;
             }
         }
@@ -1110,17 +1127,11 @@ impl InstitutionalGame<'_> {
                             .iter()
                             .any(|n| n.effective_date == date)
                         {
-                            let (num, den) = crate::state::decimal_ratio(*factor)
-                                .ok_or_else(|| invalid("split basis overflow"))?;
+                            let ratio = inst_decimal(*factor)?;
+                            let inverse = ExactRatio::new(ratio.denominator, ratio.numerator)?;
                             for o in &mut state.averages {
-                                let amount = o
-                                    .turnover_minor_units
-                                    .checked_mul(den)
-                                    .ok_or_else(|| invalid("split turnover overflow"))?;
-                                if num == 0 || amount % num != 0 {
-                                    return Err(invalid("inexact split turnover normalization"));
-                                }
-                                o.turnover_minor_units = amount / num;
+                                o.turnover_minor_units =
+                                    normalize_turnover(o.turnover_minor_units, &inverse)?;
                                 o.close /= factor;
                             }
                         }
@@ -1248,42 +1259,11 @@ impl InstitutionalGame<'_> {
             );
         }
         let s = &self.contract.spec.spec;
-        let call_open = s.issuer_calls.first().is_some_and(|c| {
-            date >= c.start_date
-                && date <= c.end_date
-                && c.hard_protection_until.is_none_or(|d| date > d)
-                && !c
-                    .call_waivers
-                    .iter()
-                    .any(|w| date >= w.start_date && date <= w.end_date)
-        });
-        state.call_decision_due &= call_open
-            && state.noncall_through.is_none_or(|d| date > d)
-            && !state
-                .pending
-                .iter()
-                .any(|p| matches!(p, CbPendingInstitutionalClaim::Call { .. }));
-        state.call_decision_due |= call_open
-            && self.active(state, 0)
-            && state.noncall_through.is_none_or(|d| date > d)
-            && !state
-                .pending
-                .iter()
-                .any(|p| matches!(p, CbPendingInstitutionalClaim::Call { .. }));
-        let reset_allowed = match self.config.issuance_regime {
-            CbIssuanceRegime::Public => true,
-            CbIssuanceRegime::OrdinaryListedTargeted => false,
-            CbIssuanceRegime::RestructuringException {
-                reset_eligible_from,
-            } => date >= reset_eligible_from,
-        };
-        state.reset_decision_due &=
-            reset_allowed && state.nonreset_through.is_none_or(|d| date > d);
-        state.reset_decision_due |= reset_allowed
-            && !s.resets.is_empty()
-            && self.active(state, 1)
-            && state.pending_vote.is_none()
-            && state.nonreset_through.is_none_or(|d| date > d);
+        state.call_decision_due =
+            self.call_eligible(state, date) && (state.call_decision_due || self.active(state, 0));
+        state.reset_decision_due = self.reset_eligible(state, date)
+            && (state.reset_decision_due
+                || !s.resets.is_empty() && self.active(state, 1) && state.pending_vote.is_none());
         if state.annual_put == AnnualPutState::NotTriggered
             && self.active(state, 2)
             && s.holder_puts
@@ -1847,14 +1827,12 @@ impl CoupledGame<'_> {
     }
     fn default_value(&self, state: &CoupledState, date: Date) -> CoupledValue {
         let mut value = self.blank(state);
+        let per_unit = self
+            .core
+            .default_cash(state.legal.principal_per_unit, &[], date);
         for i in 0..state.units.len() {
-            let mut account = state.legal.clone();
-            account.issue_cb_units = 1.0;
-            account.pending.clear();
-            let live = self.core.default_outcome(&account, date).holder * state.units[i] as f64;
-            account.principal_per_unit = 0.0;
-            account.pending = state.claims[i].clone();
-            let pending = self.core.default_outcome(&account, date).holder;
+            let live = per_unit * state.units[i] as f64;
+            let pending = self.core.default_cash(0., &state.claims[i], date);
             value.wealth[i] = live + pending;
             value.pending_cash += pending;
         }
@@ -2000,18 +1978,24 @@ impl CoupledGame<'_> {
                 for i in 0..value.wealth.len() {
                     value.wealth[i] += p
                         * df
-                        * (survival * child.wealth[i] + (1.0 - survival) * default.wealth[i]);
+                        * (survival * child.wealth[i]
+                            + node.interval_default_probability * default.wealth[i]);
                     value.registered[i] += p * survival * child.registered[i];
                 }
                 value.old += p * df * survival * child.old;
                 value.original_equity += p * df * survival * child.original_equity;
                 value.live += p * survival * child.live;
-                value.cash += p * df * (survival * child.cash + (1.0 - survival) * default.cash);
-                value.financing +=
-                    p * df * (survival * child.financing + (1.0 - survival) * default.financing);
+                value.cash += p
+                    * df
+                    * (survival * child.cash + node.interval_default_probability * default.cash);
+                value.financing += p
+                    * df
+                    * (survival * child.financing
+                        + node.interval_default_probability * default.financing);
                 value.pending_cash += p
                     * df
-                    * (survival * child.pending_cash + (1.0 - survival) * default.pending_cash);
+                    * (survival * child.pending_cash
+                        + node.interval_default_probability * default.pending_cash);
                 for j in 0..3 {
                     value.probabilities[j] += p * survival * child.probabilities[j];
                 }
@@ -2132,7 +2116,13 @@ impl CoupledGame<'_> {
             }
         }
         if !mandatory
-            && (call.is_none() || put_precedes_call(self.core.contract))
+            && (call.is_none()
+                || self
+                    .core
+                    .contract
+                    .event_book
+                    .conflict_policy
+                    .put_precedes_call())
             && !state.put_used[i]
             && state.units[i] > 0
             && matches!(state.legal.annual_put, AnnualPutState::DeclarationOpen { first,last } if date >= first && date <= last)
@@ -2185,33 +2175,7 @@ impl CoupledGame<'_> {
         no_state.legal.histories[1].clear();
         no_state.legal.reset_decision_due = false;
         let no = self.board(no_state, depth)?;
-        if self
-            .core
-            .check_executed_reset(&state.legal, meeting)
-            .is_err()
-            || strike < self.core.floor(&state.legal, meeting)?
-            || strike >= state.legal.strike_ticks
-            || self
-                .core
-                .contract
-                .spec
-                .spec
-                .resets
-                .first()
-                .and_then(|r| r.upper_bound)
-                .is_some_and(|cap| {
-                    strike as f64
-                        / 10f64.powi(i32::from(
-                            self.core
-                                .contract
-                                .spec
-                                .spec
-                                .conversion_settlement
-                                .price_decimals,
-                        ))
-                        > cap
-                })
-        {
+        if !self.core.lawful_proposal(&state.legal, meeting, strike)? {
             return Ok(no);
         }
         state.legal.strike_ticks = strike;
@@ -2465,31 +2429,7 @@ impl CoupledGame<'_> {
         Self::sync(&mut state);
         let cash = self.settle(&mut state)?;
         let small = self.small(&state)?;
-        if self.config.small_balance_call
-            && small
-            && state.legal.noncall_through.is_none_or(|d| date > d)
-            && !state
-                .legal
-                .pending
-                .iter()
-                .any(|p| matches!(p, CbPendingInstitutionalClaim::Call { .. }))
-            && self
-                .core
-                .contract
-                .spec
-                .spec
-                .issuer_calls
-                .first()
-                .is_some_and(|c| {
-                    date >= c.start_date
-                        && date <= c.end_date
-                        && c.hard_protection_until.is_none_or(|d| date > d)
-                        && !c
-                            .call_waivers
-                            .iter()
-                            .any(|w| date >= w.start_date && date <= w.end_date)
-                })
-        {
+        if self.config.small_balance_call && small && self.core.call_eligible(&state.legal, date) {
             state.legal.call_decision_due = true;
         }
         if state.units.iter().all(|u| *u == 0) {
@@ -2647,14 +2587,4 @@ pub fn solve_cb_coupled_institutional_game(
         joint_state_count: game.visited,
         maximum_unilateral_deviation_residual: game.residual,
     })
-}
-
-pub(super) fn put_precedes_call(contract: &ResolvedConvertibleBond) -> bool {
-    let priority = &contract.event_book.conflict_policy.priority;
-    priority
-        .iter()
-        .position(|p| *p == ExerciseConflictPriority::HolderPut)
-        < priority
-            .iter()
-            .position(|p| *p == ExerciseConflictPriority::IssuerCall)
 }

@@ -1,10 +1,10 @@
-use super::sda_primal::QrhPrimalParams;
+use super::sda_primal::{QrhPrimalParams, base_doublings};
 use super::{MAX_FACTORS, QrhMatrixRiccatiModel};
-use crate::Complex;
 use crate::contour_and_certified_cos::{TaylorPoly9 as Poly9, poly9_to_cumulants8};
+use crate::{Complex, ModelsError};
 use ql_ad::Real;
 use ql_math::quadrature::gauss_legendre;
-use std::f64::consts::{FRAC_1_PI, FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
+use std::f64::consts::{FRAC_1_PI, PI};
 
 // ============================================================================
 // 2. Exact Degree-8 Truncated Taylor Ring (T[w]/(w^9)) Redheffer Doubling
@@ -145,9 +145,8 @@ fn solve_riccati_cumulants_8_core<T: Real>(
     let g_max = gammas.iter().map(|g| g.val()).fold(0.0_f64, f64::max);
     let w_l1: f64 = weights.iter().map(|w| w.val().abs()).sum();
     let scale = g_max + lambda.val() * w_l1 + 1.0;
-    let target_steps = (expiry.val() * scale / 0.01).ceil().max(1.0);
-    let k_double = (target_steps.log2().ceil().max(0.0) as u32).clamp(4, 24);
-    let h_base = expiry / (1_u64 << k_double) as f64;
+    let k_double = base_doublings(scale, expiry.val());
+    let h_base = expiry / 2.0_f64.powi(k_double as i32);
 
     let mut state = SdaPolyState::new_zero(n);
     for i in 0..n {
@@ -532,167 +531,243 @@ fn solve_riccati_cumulants_8_core<T: Real>(
 // 3. Real OU Semigroup (E(tau), d(tau), Sigma(tau)) & Exact Quadratic VIX Engine
 // ============================================================================
 
-/// Exact real OU semigroup on `[0, tau]` via RK4 base step + exact semigroup doubling:
-/// - `E(tau) = exp(A * tau)`
-/// - `d(tau) = (int_0^tau exp(A s) ds) * mu0`
-/// - `Sigma(tau) = int_0^tau exp(A s) sigma_Y sigma_Y^T exp(A^T s) ds`
-pub(super) fn solve_real_ou_semigroup<T: Real>(
-    model: &QrhMatrixRiccatiModel<T>,
-    tau: T,
-) -> (Vec<T>, Vec<T>, Vec<T>) {
-    let n = model.num_factors();
-    if tau.val() <= 0.0 {
-        let mut e = vec![T::zero(); n * n];
-        for i in 0..n {
-            e[i * n + i] = T::one();
+fn multiply<T: Real>(a: &[T], b: &[T], m: usize) -> Vec<T> {
+    let size = m * m;
+    let mut out = vec![T::zero(); size];
+    for i in 0..m {
+        for j in 0..m {
+            let mut sum = T::zero();
+            for r in 0..m {
+                sum += a[i * m + r] * b[r * m + j];
+            }
+            out[i * m + j] = sum;
         }
-        return (e, vec![T::zero(); n], vec![T::zero(); n * n]);
     }
-    let lam_eta = model.lambda * model.eta;
-    let mu0 = model.lambda * model.theta0;
-    let mut a_mat = vec![T::zero(); n * n];
+    out
+}
+
+/// For a linear system with drift B and input v, compute E = exp(B t),
+/// C = ∫₀¹ g(s)g(s)ᵀ ds, W = ∫₀¹ (1-s)g(s)g(s)ᵀ ds, g(s) = exp(B t s)v.
+/// The last coordinate of the state is 1, so its drift column encodes
+/// the constant forcing. For the VIX window use the transposed system
+/// with the variance observation in place of the noise. Centering the
+/// state first keeps the small floor when the aggregate is near b.
+fn ou_moments<T: Real>(
+    model: &QrhMatrixRiccatiModel<T>,
+    t: T,
+    window_center: Option<&[T]>,
+) -> (Vec<T>, Vec<T>, Vec<T>) {
+    let window = window_center.is_some();
+    let center = window_center.unwrap_or_default();
+    let z = center
+        .iter()
+        .zip(&model.weights)
+        .fold(T::zero(), |a, (&x, &w)| a + x * w);
+    let n = model.num_factors();
+    let m = n + 1;
+    let size = m * m;
+    let max_speed = model.gammas.iter().map(|g| g.val()).fold(0., f64::max);
+    let feedback = model.lambda.val() * model.weights.iter().map(|w| w.val().abs()).sum::<f64>();
+    // Scale to h ||A|| <= 1/512. The neglected seventh-order term
+    // of the second moment is then below 4e-21.
+    let k = (t.val().log2() + (max_speed + feedback).log2() + 9.)
+        .ceil()
+        .clamp(0., 1023.) as i32;
+    let h = t * 2_f64.powi(-k);
+    let mut b = vec![T::zero(); size];
+    let mut v = vec![T::zero(); m];
     for i in 0..n {
         for j in 0..n {
             let diag = if i == j { -model.gammas[i] } else { T::zero() };
-            a_mat[i * n + j] = diag - model.lambda * model.weights[j];
+            let idx = if window { j * m + i } else { i * m + j };
+            b[idx] = (diag - model.lambda * model.weights[j]) * h;
         }
+        let idx = if window { n * m + i } else { i * m + n };
+        b[idx] = (model.lambda * h) * (model.theta0 - z);
+        if let Some(&state) = center.get(i) {
+            b[idx] -= (model.gammas[i] * h) * state;
+        }
+        v[i] = if window {
+            model.weights[i]
+        } else {
+            model.lambda * model.eta
+        };
+    }
+    if window {
+        v[n] = z - model.b;
     }
 
-    let g_max = model.gammas.iter().map(|g| g.val()).fold(0.0_f64, f64::max);
-    let w_l1: f64 = model.weights.iter().map(|w| w.val().abs()).sum();
-    let scale = g_max + model.lambda.val() * w_l1 + 1.0;
-    let target_steps = (tau.val() * scale / 0.01).ceil().max(1.0);
-    let k_double = (target_steps.log2().ceil().max(0.0) as u32).clamp(3, 24);
-    let h = tau / (1_u64 << k_double) as f64;
-
-    // Initialize E(h), d(h), Sigma(h) via 2 RK4 substeps on [0, h].
-    let mut e_mat = vec![T::zero(); n * n];
-    for i in 0..n {
-        e_mat[i * n + i] = T::one();
-    }
-    let mut d_vec = vec![T::zero(); n];
-    let mut cov = vec![T::zero(); n * n];
-
-    let ou_rhs = |e: &[T]| -> (Vec<T>, Vec<T>, Vec<T>) {
-        // dE = E * A, dd = E * mu0_vec, dCov = (E * sigma_Y) * (E * sigma_Y)^T.
-        let mut de = vec![T::zero(); n * n];
-        let mut dd = vec![T::zero(); n];
-        let mut es = vec![T::zero(); n];
-        for i in 0..n {
-            let mut row_sum = T::zero();
-            for j in 0..n {
-                row_sum += e[i * n + j];
-                let mut acc = T::zero();
-                for k in 0..n {
-                    acc += e[i * n + k] * a_mat[k * n + j];
-                }
-                de[i * n + j] = acc;
-            }
-            dd[i] = row_sum * mu0;
-            es[i] = row_sum * lam_eta;
-        }
-        let mut dc = vec![T::zero(); n * n];
-        for i in 0..n {
-            for j in i..n {
-                let v = es[i] * es[j];
-                dc[i * n + j] = v;
-                dc[j * n + i] = v;
-            }
-        }
-        (de, dd, dc)
+    // Taylor coefficients of E and G = ggᵀ, using G' = B G + G Bᵀ.
+    let mut e = vec![T::zero(); size];
+    let mut term = b.clone();
+    let mut g: Vec<T> = v
+        .iter()
+        .flat_map(|&x| v.iter().map(move |&y| x * y))
+        .collect();
+    let mut c = g.clone();
+    let mut w = if window {
+        g.iter().map(|&x| x * 0.5).collect()
+    } else {
+        Vec::new()
     };
-
-    let sub_dt = h * 0.5;
-    for _ in 0..2 {
-        let (ke1, kd1, kc1) = ou_rhs(&e_mat);
-        let e2: Vec<T> = e_mat
-            .iter()
-            .zip(&ke1)
-            .map(|(&a, &b)| a + b * (sub_dt * 0.5))
-            .collect();
-        let (ke2, kd2, kc2) = ou_rhs(&e2);
-        let e3: Vec<T> = e_mat
-            .iter()
-            .zip(&ke2)
-            .map(|(&a, &b)| a + b * (sub_dt * 0.5))
-            .collect();
-        let (ke3, kd3, kc3) = ou_rhs(&e3);
-        let e4: Vec<T> = e_mat
-            .iter()
-            .zip(&ke3)
-            .map(|(&a, &b)| a + b * sub_dt)
-            .collect();
-        let (ke4, kd4, kc4) = ou_rhs(&e4);
-
-        let w = sub_dt / 6.0;
-        for idx in 0..(n * n) {
-            e_mat[idx] += (ke1[idx] + ke2[idx] * 2.0 + ke3[idx] * 2.0 + ke4[idx]) * w;
-            cov[idx] += (kc1[idx] + kc2[idx] * 2.0 + kc3[idx] * 2.0 + kc4[idx]) * w;
+    for p in 1..=6 {
+        let d = p as f64;
+        if p > 1 {
+            term = multiply(&b, &term, m);
+            for x in &mut term {
+                *x = *x / d;
+            }
         }
-        for idx in 0..n {
-            d_vec[idx] += (kd1[idx] + kd2[idx] * 2.0 + kd3[idx] * 2.0 + kd4[idx]) * w;
+        let bg = multiply(&b, &g, m);
+        for i in 0..m {
+            for j in 0..m {
+                let idx = i * m + j;
+                e[idx] += term[idx];
+                g[idx] = (bg[idx] + bg[j * m + i]) / d;
+                c[idx] += g[idx] / (d + 1.);
+                if window {
+                    w[idx] += g[idx] / ((d + 1.) * (d + 2.));
+                }
+            }
         }
     }
-
-    // Exact semigroup doublings: d_{2h} = d_h + E_h d_h, Cov_{2h} = Cov_h + E_h Cov_h E_h^T, E_{2h} = E_h^2.
-    for _ in 0..k_double {
-        let mut d_next = vec![T::zero(); n];
-        for i in 0..n {
-            let mut s = d_vec[i];
-            for k in 0..n {
-                s += e_mat[i * n + k] * d_vec[k];
-            }
-            d_next[i] = s;
-        }
-        let mut ec = vec![T::zero(); n * n];
-        for i in 0..n {
-            for j in 0..n {
-                let mut s = T::zero();
-                for k in 0..n {
-                    s += e_mat[i * n + k] * cov[k * n + j];
-                }
-                ec[i * n + j] = s;
-            }
-        }
-        let mut cov_next = vec![T::zero(); n * n];
-        for i in 0..n {
-            for j in i..n {
-                let mut s = T::zero();
-                for k in 0..n {
-                    s += ec[i * n + k] * e_mat[j * n + k];
-                }
-                let val = cov[i * n + j] + s;
-                cov_next[i * n + j] = val;
-                cov_next[j * n + i] = val;
-            }
-        }
-        let mut e_next = vec![T::zero(); n * n];
-        for i in 0..n {
-            for j in 0..n {
-                let mut s = T::zero();
-                for k in 0..n {
-                    s += e_mat[i * n + k] * e_mat[k * n + j];
-                }
-                e_next[i * n + j] = s;
-            }
-        }
-        d_vec = d_next;
-        cov = cov_next;
-        e_mat = e_next;
+    let mut diag_delta = Vec::with_capacity(m);
+    for i in 0..m {
+        diag_delta.push(e[i * m + i]);
+        e[i * m + i] += T::one();
     }
+    for _ in 0..k {
+        // Split each integral at 1/2 and propagate the second half by E.
+        let extend = |x: &mut [T], extra: Option<&[T]>| {
+            let ex = multiply(&e, x, m);
+            for i in 0..m {
+                for j in i..m {
+                    let mut sum = T::zero();
+                    for r in 0..m {
+                        sum += ex[i * m + r] * e[j * m + r];
+                    }
+                    let idx = i * m + j;
+                    let value = if let Some(c) = extra {
+                        (x[idx] + c[idx] + sum) * 0.25
+                    } else {
+                        (x[idx] + sum) * 0.5
+                    };
+                    x[idx] = value;
+                    x[j * m + i] = value;
+                }
+            }
+        };
+        if window {
+            extend(&mut w, Some(&c));
+        }
+        extend(&mut c, None);
+        let mut next = multiply(&e, &e, m);
+        // Keep slow diagonal decays as E_ii - 1 while squaring. A fast
+        // factor can force the initial step below their rounding unit.
+        for i in 0..m {
+            let d = diag_delta[i];
+            if d.val().abs() < 0.5 {
+                let mut change = d * (d + 2.);
+                for j in 0..m {
+                    if j != i {
+                        change += e[i * m + j] * e[j * m + i];
+                    }
+                }
+                diag_delta[i] = change;
+                next[i * m + i] = T::one() + change;
+            }
+        }
+        e = next;
+    }
+    (e, c, w)
+}
 
-    (e_mat, d_vec, cov)
+pub(super) fn factor_moments<T: Real>(model: &QrhMatrixRiccatiModel<T>, t: T) -> (Vec<T>, Vec<T>) {
+    let n = model.num_factors();
+    let m = n + 1;
+    let (e, c, _) = ou_moments(model, t, None);
+    let mut mean = vec![T::zero(); n];
+    let mut cov = vec![T::zero(); n * n];
+    for i in 0..n {
+        let mut value = T::zero();
+        for j in 0..n {
+            value += e[i * m + j] * model.initial_factors[j];
+            cov[i * n + j] = c[i * m + j] * t;
+        }
+        mean[i] = e[i * m + n] + value;
+    }
+    (mean, cov)
+}
+
+pub(super) fn window_coefficients<T: Real>(
+    model: &QrhMatrixRiccatiModel<T>,
+    window: f64,
+    center: &[T],
+) -> Result<(T, Vec<T>, Vec<T>), ModelsError> {
+    let n = model.num_factors();
+    let m = n + 1;
+    let (_, c, w) = ou_moments(model, T::from_f64(window), Some(center));
+    let mut beta = vec![T::zero(); n];
+    let mut gamma = vec![T::zero(); n * n];
+    let mut noise = T::zero();
+    for i in 0..n {
+        beta[i] = model.a * c[i * m + n] * 2.;
+        for j in 0..n {
+            gamma[i * n + j] = model.a * c[i * m + j];
+            noise += w[i * m + j];
+        }
+    }
+    // Interchanging the time and covariance integrals gives the weight
+    // (1-s) for the shared noise. The normalized window contributes one t.
+    let sigma = model.lambda * model.eta;
+    let alpha = model.c + model.a * (c[n * m + n] + noise * window * sigma * sigma);
+    if !alpha.all_lanes_finite() || !beta.iter().chain(&gamma).all(Real::all_lanes_finite) {
+        return Err(ModelsError::InvalidInput(
+            "non-finite QRH VIX² quadratic-form coefficients",
+        ));
+    }
+    Ok((alpha, beta, gamma))
+}
+
+// Take traces directly in the original coordinates. At zero expiry
+// Cholesky has rank zero while the covariance still has active lanes.
+pub(super) fn quadratic_cumulants<T: Real>(q0: T, g: &[T], gamma: &[T], cov: &[T]) -> [T; 4] {
+    let n = g.len();
+    let p = multiply(gamma, cov, n);
+    let p2 = multiply(&p, &p, n);
+    let mut tr1 = T::zero();
+    let mut tr2 = T::zero();
+    let mut tr3 = T::zero();
+    let mut tr4 = T::zero();
+    for i in 0..n {
+        tr1 += p[i * n + i];
+        tr2 += p2[i * n + i];
+        for j in 0..n {
+            tr3 += p2[i * n + j] * p[j * n + i];
+            tr4 += p2[i * n + j] * p2[j * n + i];
+        }
+    }
+    let dot = |u: &[T], v: &[T]| u.iter().zip(v).fold(T::zero(), |a, (&x, &y)| a + x * y);
+    let mv = |a: &[T], v: &[T]| a.chunks_exact(n).map(|row| dot(row, v)).collect::<Vec<_>>();
+    let v = mv(cov, g);
+    let w = mv(gamma, &v);
+    [
+        q0 + tr1,
+        tr2 * 2. + dot(g, &v),
+        tr3 * 8. + dot(&v, &w) * 6.,
+        (tr4 + dot(&w, &mv(cov, &w))) * 48.,
+    ]
 }
 
 /// Complete-pivoting Cholesky `C = L * L^T` for symmetric PSD `n x n` matrix, returning
-/// compact `(L_n_by_r, rank)`.
-pub(super) fn psd_cholesky_compact<T: Real>(cov: &[T], n: usize) -> (Vec<T>, usize) {
+/// compact L, rank and any active second-order Schur complement.
+pub(super) fn psd_cholesky_compact<T: Real>(cov: &[T], n: usize) -> (Vec<T>, usize, Vec<T>) {
     let mut trace = 0.0_f64;
     for i in 0..n {
         trace += cov[i * n + i].val().max(0.0);
     }
     if trace <= 0.0 {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, Vec::new());
     }
     let zero_tol = 1e-26 * trace;
     let mut work = cov.to_vec();
@@ -736,32 +811,93 @@ pub(super) fn psd_cholesky_compact<T: Real>(cov: &[T], n: usize) -> (Vec<T>, usi
             compact[i * rank + j] = l_full[i * n + j];
         }
     }
-    (compact, rank)
+    let mut residual = Vec::new();
+    if rank < n && rank > 0 && T::needs_second_order() {
+        residual.resize(n * n, T::zero());
+        for &i in &perm[rank..] {
+            for &j in &perm[rank..] {
+                let p = i * n + j;
+                residual[p] = work[p] - work[p].val();
+            }
+        }
+    }
+    (compact, rank, residual)
 }
 
-/// Real Laplace transform `L_W(s) = E[exp(-s * W)]` for `W = q0 + ell^T xi + xi^T Q xi`,
-/// `xi ~ N(0, I_r)`, `Q >= 0`, `s >= 0`, using SPD Cholesky of `I_r + 2*s*Q`.
-fn quad_form_laplace_real<T: Real>(q0: T, ell: &[T], q_mat: &[T], r: usize, s: T) -> T {
-    if r == 0 || s.val() == 0.0 {
-        return (-s * q0).exp();
+// When two rates coincide, the discarded conditional covariance R is
+// second order in their separation. Integrating out this noise adds
+// tr(Gamma R) + s (g+2 Gamma L x)ᵀ R (g+2 Gamma L x)/2 to W in the
+// exponential transform, exactly through second order in the rates.
+pub(super) fn residual_shift<T: Real>(
+    residual: &[T],
+    gamma: &[T],
+    g: &[T],
+    gl: &[T],
+    unit2: f64,
+) -> (T, Vec<T>) {
+    if residual.is_empty() {
+        return (T::zero(), Vec::new());
     }
+    let n = g.len();
+    let r = gl.len() / n;
+    let m = r + 1;
+    let mut trace = T::zero();
+    let mut rf = vec![T::zero(); n * m];
+    let entry = |i: usize, j: usize| {
+        if j == r {
+            g[i] / unit2
+        } else {
+            gl[i * r + j] / unit2
+        }
+    };
+    for i in 0..n {
+        for j in 0..n {
+            let x = residual[i * n + j];
+            trace += gamma[i * n + j] * x;
+            for k in 0..m {
+                rf[i * m + k] += x * entry(j, k);
+            }
+        }
+    }
+    let mut shift = vec![T::zero(); m * m];
+    for i in 0..m {
+        for j in i..m {
+            let mut s = T::zero();
+            for k in 0..n {
+                s += entry(k, i) * rf[k * m + j];
+            }
+            // Last column holds linear terms, last diagonal the constant.
+            let value = s * if i == r { 0.5 } else { 2. };
+            shift[i * m + j] = value;
+            shift[j * m + i] = value;
+        }
+    }
+    (trace / unit2, shift)
+}
+
+/// Log Laplace transform `log E[exp(-s * W)]` for `W = q0 + ell^T xi + xi^T Q xi`,
+/// `xi ~ N(0, I_r)`, `Q >= 0`, `s >= 0`, using SPD Cholesky of `I_r + 2*s*Q`.
+fn quad_form_log_laplace<T: Real>(q0: T, ell: &[T], q_mat: &[T], h: &[T], s: T) -> T {
+    let r = ell.len();
+    let adjusted = |x: T, i: usize, j: usize| {
+        if h.is_empty() {
+            x
+        } else {
+            x - s * h[i * (r + 1) + j]
+        }
+    };
     // Cholesky M = I + 2*s*Q = L * L^T (strictly SPD for all s >= 0 since Q >= 0).
     let mut l_mat = vec![T::zero(); r * r];
     let mut log_det_half = T::zero();
     for i in 0..r {
         for j in 0..=i {
-            let mut sum = if i == j {
-                T::one() + q_mat[i * r + i] * (s * 2.0)
-            } else {
-                q_mat[i * r + j] * (s * 2.0)
-            };
+            let mut sum = adjusted(q_mat[i * r + j], i, j) * (s * 2.);
             for k in 0..j {
                 sum -= l_mat[i * r + k] * l_mat[j * r + k];
             }
             if i == j {
-                let diag = sum.max_val(T::from_f64(1e-30)).sqrt();
-                l_mat[i * r + i] = diag;
-                log_det_half += diag.ln();
+                l_mat[i * r + i] = (sum + 1.).sqrt();
+                log_det_half += sum.ln_1p() * 0.5;
             } else {
                 l_mat[i * r + j] = sum / l_mat[j * r + j];
             }
@@ -771,38 +907,40 @@ fn quad_form_laplace_real<T: Real>(q0: T, ell: &[T], q_mat: &[T], r: usize, s: T
     let mut y = vec![T::zero(); r];
     let mut quad_ell = T::zero();
     for i in 0..r {
-        let mut sum = ell[i];
+        let mut sum = adjusted(ell[i], i, r);
         for k in 0..i {
             sum -= l_mat[i * r + k] * y[k];
         }
         y[i] = sum / l_mat[i * r + i];
         quad_ell += y[i] * y[i];
     }
-    let exponent = -s * q0 + s * s * quad_ell * 0.5 - log_det_half;
-    if exponent.val() < -730.0 {
-        T::zero()
-    } else {
-        exponent.exp()
-    }
+    -s * adjusted(q0, r, r) + s * s * quad_ell * 0.5 - log_det_half
 }
 
-/// Branch-cut-free complex characteristic function `psi_W(u) = E[exp(i u W)]` for `u >= 0`
-/// via symmetric `L D L^T` factorization of `I_r - 2 i u Q`.
-///
-/// By Cauchy's interlacing theorem on symmetric PSD `Q`, every diagonal pivot `d_k` satisfies
-/// `arg(d_k) in (-pi/2, 0]` with `Re(d_k) >= 1`, so `sum_k ln(d_k)` has zero branch cuts.
-fn quad_form_cf_imhof<T: Real>(q0: T, ell: &[T], q_mat: &[T], r: usize, u: f64) -> Complex<T> {
-    if r == 0 || u == 0.0 {
-        return Complex::new((q0 * u).cos(), (q0 * u).sin());
-    }
-    // Symmetric L D L^T factorization (ordinary transpose, no conjugation) of M = I - 2*i*u*Q.
+/// For M = I - 2sQ, return s ellᵀM⁻¹ell / 2 and log(det M) / 2.
+/// The LDLᵀ pivots remain below the real axis for Im(s) > 0, so their
+/// individual principal logs continue the determinant without wrapping.
+fn quadratic_transform<T: Real>(
+    ell: &[T],
+    q_mat: &[T],
+    h: &[T],
+    s: Complex<T>,
+) -> (Complex<T>, Complex<T>) {
+    let r = ell.len();
+    let adjusted = |x: T, i: usize, j: usize| {
+        if h.is_empty() {
+            Complex::from_real(x)
+        } else {
+            s * h[i * (r + 1) + j] + x
+        }
+    };
     let mut l_mat = vec![Complex::zero(); r * r];
     let mut d_diag = vec![Complex::zero(); r];
-    let two_u = 2.0 * u;
+    let two_s = s * T::from_f64(2.);
     let mut log_det_half = Complex::zero();
 
     for j in 0..r {
-        let mut sum = Complex::new(T::one(), -q_mat[j * r + j] * two_u);
+        let mut sum = Complex::one() - two_s * adjusted(q_mat[j * r + j], j, j);
         for k in 0..j {
             let l_jk = l_mat[j * r + k];
             sum = sum - l_jk * l_jk * d_diag[k];
@@ -811,7 +949,7 @@ fn quad_form_cf_imhof<T: Real>(q0: T, ell: &[T], q_mat: &[T], r: usize, u: f64) 
         log_det_half = log_det_half + sum.ln() * T::from_f64(0.5);
         l_mat[j * r + j] = Complex::one();
         for i in (j + 1)..r {
-            let mut s_ij = Complex::new(T::zero(), -q_mat[i * r + j] * two_u);
+            let mut s_ij = -two_s * adjusted(q_mat[i * r + j], i, j);
             for k in 0..j {
                 s_ij = s_ij - l_mat[i * r + k] * l_mat[j * r + k] * d_diag[k];
             }
@@ -823,7 +961,7 @@ fn quad_form_cf_imhof<T: Real>(q0: T, ell: &[T], q_mat: &[T], r: usize, u: f64) 
     let mut y = vec![Complex::zero(); r];
     let mut quad_ell = Complex::zero();
     for i in 0..r {
-        let mut s = Complex::from_real(ell[i]);
+        let mut s = adjusted(ell[i], i, r);
         for k in 0..i {
             s = s - l_mat[i * r + k] * y[k];
         }
@@ -831,53 +969,42 @@ fn quad_form_cf_imhof<T: Real>(q0: T, ell: &[T], q_mat: &[T], r: usize, u: f64) 
         quad_ell = quad_ell + (s * s) / d_diag[i];
     }
 
-    let exponent =
-        Complex::new(T::zero(), q0 * u) - quad_ell * T::from_f64(0.5 * u * u) - log_det_half;
-    if exponent.re.val() < -730.0 {
-        Complex::zero()
-    } else {
-        exponent.exp()
-    }
+    (
+        s * quad_ell * T::from_f64(0.5) + adjusted(T::zero(), r, r),
+        log_det_half,
+    )
 }
 
-/// Exact Fresnel integral $C_K(u) = \int_0^K e^{-i u v^2}\,dv = K \int_0^1 e^{-i z x^2}\,dx$
-/// for small/moderate $z = u K^2 \le 4.5$ via 16-point Gauss–Legendre.
-fn fresnel_c_small<T: Real>(k: T, u: f64) -> Complex<T> {
-    let z = k * k * u;
-    let rule = gauss_legendre(16);
-    let mut re = T::zero();
-    let mut im = T::zero();
-    for (&xn, &wn) in rule.nodes().iter().zip(rule.weights().iter()) {
-        let x = 0.5 * (xn + 1.0);
-        let w = 0.5 * wn;
-        let phase = -z * (x * x);
-        re += phase.cos() * w;
-        im += phase.sin() * w;
-    }
-    Complex::new(re * k, im * k)
-}
-
-/// Exact Fresnel tail integral $T_K(u) = \int_K^\infty e^{-i u v^2}\,dv$ for $z = u K^2 \ge 1$
-/// via steepest-descent contour $x(t) = 1 + t e^{-i\pi/4}$ and 16-point Gauss–Laguerre.
-fn fresnel_tail_steepest<T: Real>(
-    k: T,
-    u: f64,
+/// exp(s K²) ∫_K^∞ exp(-s x²) dx, continued into the upper half-plane.
+/// At large |s K²|, substitute y = s(x² - K²) and integrate the resulting
+/// exp(-y) / sqrt(s K² + y) on the positive ray to avoid cancellation.
+fn scaled_fresnel_tail<T: Real>(
+    s: Complex<T>,
+    strike: T,
     lag_nodes: &[f64],
     lag_weights: &[f64],
 ) -> Complex<T> {
-    let z = k * k * u;
-    let inv_2z = T::from_f64(0.5) / z;
-    let mut sum_re = T::zero();
-    let mut sum_im = T::zero();
-    for (&s, &w) in lag_nodes.iter().zip(lag_weights.iter()) {
-        let decay = (-inv_2z * (s * s)).exp();
-        let factor = decay * w;
-        sum_re += factor * s.cos();
-        sum_im -= factor * s.sin();
+    let z = s * strike * strike;
+    let scale = Complex::from_f64(0.5, 0.) / s.sqrt();
+    // On the negative real ray the Laguerre form has a nearby
+    // square-root singularity. Switch later on that side.
+    let left = z.re.val() < 0.;
+    let cutoff = if left { 40. } else { 5. };
+    if z.re.val().hypot(z.im.val()) < cutoff {
+        let rule = gauss_legendre(if left { 32 } else { 16 });
+        let mut sum = Complex::zero();
+        for (&x, &w) in rule.nodes().iter().zip(rule.weights()) {
+            let u = 0.5 * (1. + x);
+            sum = sum + (-z * T::from_f64(u * u)).exp() * T::from_f64(w * 0.5);
+        }
+        z.exp() * (scale * T::from_f64(PI.sqrt()) - sum * strike)
+    } else {
+        let mut sum = Complex::zero();
+        for (&x, &w) in lag_nodes.iter().zip(lag_weights) {
+            sum = sum + Complex::from_f64(w, 0.) / (z + T::from_f64(x)).sqrt();
+        }
+        scale * sum
     }
-    let phase = -z - T::from_f64(FRAC_PI_4);
-    let pref = Complex::new(phase.cos(), phase.sin()) * (k / (z * SQRT_2));
-    pref * Complex::new(sum_re, sum_im)
 }
 
 /// Exact VIX future $\mathbb{E}[\sqrt{W}]$ via the real Laplace identity
@@ -886,174 +1013,164 @@ pub(super) fn exact_vix_future_laplace<T: Real>(
     q0: T,
     ell: &[T],
     q_mat: &[T],
-    r: usize,
+    h: &[T],
     vix2_mean: T,
 ) -> T {
-    if r == 0 || vix2_mean.val() <= 0.0 {
+    if ell.is_empty() || vix2_mean.val() <= 0.0 {
         return q0.max_val(T::zero()).sqrt();
     }
-    let s0 = 1.0 / vix2_mean.val().max(1e-12).sqrt();
-    let rule = gauss_legendre(64);
+    // Split at pi/4. Use x=tan(phi) on the first half, x=cot(phi)
+    // on the second. Near a zero floor the remaining Laplace transform
+    // can vary sharply at x=0, so refine that end geometrically.
+    let scale = vix2_mean.val().sqrt();
+    let log_lap =
+        |x: f64| quad_form_log_laplace(q0, ell, q_mat, h, T::from_f64(x * x / vix2_mean.val()));
+    let rule = gauss_legendre(24);
+    let mut integral = T::one();
+    for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+        let x = 0.5 * (node + 1.);
+        integral -= log_lap(x).exp_m1() * (0.5 * weight / (x * x));
+    }
+    (integral - laplace_tail(log_lap)) * (scale / PI.sqrt())
+}
+
+// Integral of E[exp(-a W/x²)] over 0 < x < 1.
+fn laplace_tail<T: Real>(log_lap: impl Fn(f64) -> T) -> T {
+    let rule = gauss_legendre(24);
     let mut integral = T::zero();
-    for (&xn, &wn) in rule.nodes().iter().zip(rule.weights().iter()) {
-        let phi = 0.5 * FRAC_PI_2 * (xn + 1.0);
-        let w_phi = 0.5 * FRAC_PI_2 * wn;
-        let sin_p = phi.sin();
-        let tan_p = phi.tan();
-        let s = T::from_f64(s0 * s0 * tan_p * tan_p);
-        let lap = quad_form_laplace_real(q0, ell, q_mat, r, s);
-        integral += (T::one() - lap) * (w_phi / (sin_p * sin_p));
+    let mut upper = 1.;
+    for _ in 0..16 {
+        let mut panel = T::zero();
+        for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+            let x = upper * (0.625 + 0.375 * node);
+            panel += log_lap(1. / x).exp() * weight;
+        }
+        panel *= T::from_f64(upper * 0.375);
+        integral += panel;
+        // The integrand is nonnegative and increases with x. The
+        // remaining interval is a third the width of the previous one.
+        if panel.val() <= f64::EPSILON * integral.val() {
+            break;
+        }
+        upper *= 0.25;
     }
-    integral / (PI.sqrt() * s0)
+    integral
 }
 
-/// Exact 1D Gaussian VIX put $\mathbb{E}[(K - \sqrt{q_0 + \ell \xi + \lambda \xi^2})_+]$
-/// by integrating over the exact closed-form parabolic exercise interval $[\xi_-, \xi_+]$.
-pub(super) fn exact_vix_put_1d<T: Real>(q0: T, ell: T, lam: T, strike: T) -> T {
-    let k2 = strike * strike;
-    if lam.val() <= 1e-18 {
-        // Pure linear variance W = q0 + ell * xi (degenerate a == 0 or constant slope).
-        if ell.val().abs() <= 1e-18 {
-            return (strike - q0.max_val(T::zero()).sqrt()).max_val(T::zero());
+// Bracket a negative contour origin by minimizing the log Chernoff
+// bound for W <= K². A bound below the binary64 range needs no inversion.
+fn put_tilt(gap: f64, ell: &[f64], q: &[f64], norm: f64, mut a: f64) -> Option<f64> {
+    if gap >= 40. * norm {
+        return None;
+    }
+    if gap > 0. {
+        a = a.max(gap / (norm * norm));
+    }
+    let loss = |x: f64| quad_form_log_laplace(gap, ell, q, &[], x);
+    let mut best = loss(a);
+    for _ in 0..60 {
+        if best < -745. {
+            return None;
         }
-        let xi_k = (k2 - q0) / ell;
-        let rule = gauss_legendre(32);
-        let (a_xi, b_xi) = if ell.val() > 0.0 {
-            let lo = (-q0 / ell).max_val(T::from_f64(-10.0));
-            (lo, xi_k.min_val(T::from_f64(10.0)))
+        let next = loss(2. * a);
+        if next >= best {
+            break;
+        }
+        a *= 2.;
+        best = next;
+    }
+    let (mut lo, mut hi) = (0.5 * a, 2. * a);
+    for _ in 0..5 {
+        let mid = 0.5 * (lo + hi);
+        if loss(0.5 * (lo + mid)) < loss(0.5 * (hi + mid)) {
+            hi = mid;
         } else {
-            let hi = (-q0 / ell).min_val(T::from_f64(10.0));
-            (xi_k.max_val(T::from_f64(-10.0)), hi)
-        };
-        if b_xi.val() <= a_xi.val() {
-            return T::zero();
+            lo = mid;
         }
-        let mid = (a_xi + b_xi) * 0.5;
-        let half = (b_xi - a_xi) * 0.5;
-        let mut sum = T::zero();
-        for (&xn, &wn) in rule.nodes().iter().zip(rule.weights().iter()) {
-            let xi = mid + half * xn;
-            let w_val = (q0 + ell * xi).max_val(T::zero());
-            sum += (strike - w_val.sqrt()) * xi.norm_pdf() * wn;
-        }
-        let raw = sum * half;
-        return if raw.all_lanes_finite() {
-            raw.max_val(T::zero())
-        } else {
-            raw
-        };
     }
-
-    // Vertex xi_v = -ell / (2 * lam), minimum value w_min = q0 - ell^2 / (4 * lam) >= c >= 0.
-    let xi_v = -ell / (lam * 2.0);
-    let w_min = q0 - ell * ell / (lam * 4.0);
-    let excess = k2 - w_min;
-    if excess.val() <= 0.0 {
-        return T::zero();
-    }
-    let radius = (excess / lam).sqrt();
-    let xi_lo = (xi_v - radius).max_val(T::from_f64(-10.0));
-    let xi_hi = (xi_v + radius).min_val(T::from_f64(10.0));
-    if xi_hi.val() <= xi_lo.val() {
-        return T::zero();
-    }
-
-    // Split at vertex xi_v so sqrt(W(xi)) is C^infinity on each half even when w_min == 0.
-    let rule = gauss_legendre(32);
-    let integrate_seg = |a_s: T, b_s: T| -> T {
-        if b_s.val() <= a_s.val() {
-            return T::zero();
-        }
-        let mid = (a_s + b_s) * 0.5;
-        let half = (b_s - a_s) * 0.5;
-        let mut acc = T::zero();
-        for (&xn, &wn) in rule.nodes().iter().zip(rule.weights().iter()) {
-            let xi = mid + half * xn;
-            let d = xi - xi_v;
-            let w_val = (w_min + lam * d * d).max_val(T::zero());
-            acc += (strike - w_val.sqrt()) * xi.norm_pdf() * wn;
-        }
-        acc * half
-    };
-
-    let split_v = xi_v.max_val(xi_lo).min_val(xi_hi);
-    let raw = integrate_seg(xi_lo, split_v) + integrate_seg(split_v, xi_hi);
-    if raw.all_lanes_finite() {
-        raw.max_val(T::zero())
-    } else {
-        raw
-    }
+    Some(0.5 * (lo + hi))
 }
 
-/// Exact multi-factor VIX call $\mathbb{E}[(\sqrt{W} - K)_+]$ via the split Imhof–Fresnel integral
-/// with $O(u^{-2 - r/2})$ tail decay and branch-cut-free $L D L^\top$ characteristic function.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn exact_vix_call_imhof<T: Real>(
+/// Integrate E[exp(s(W-K²))] times the scaled Fresnel tail divided by s.
+/// Start in the payoff's moment strip. On the imaginary axis the
+/// effective coefficient of s is q0 - K² + Re(s ellᵀ(I-2sQ)⁻¹ell / 2).
+/// Tilt each panel against its sign so the tails decay even when the
+/// quadratic form is almost deterministic. Only the mesh is passive.
+pub(super) fn vix_premium<T: Real>(
     q0: T,
     ell: &[T],
     q_mat: &[T],
-    r: usize,
+    h: &[T],
     strike: T,
-    vix_future: T,
-    floor_c: T,
-    lag_nodes: &[f64],
-    lag_weights: &[f64],
+    is_call: bool,
+    lag: (&[f64], &[f64]),
 ) -> T {
-    if strike.val() * strike.val() <= floor_c.val() {
-        return (vix_future - strike).max_val(T::zero());
+    let n = ell.len();
+    let q: Vec<f64> = q_mat.iter().copied().map(Real::val).collect();
+    let l: Vec<f64> = ell.iter().copied().map(Real::val).collect();
+    let trace = (0..n).map(|i| q[i * n + i]).sum::<f64>();
+    let norm = l.iter().fold(0_f64, |x, &y| x.hypot(y));
+    let gap = q0 - strike * strike;
+    let mut start = 0.25 / trace.max(norm).max(gap.val());
+    let d = -gap.val();
+    if is_call && d > trace && trace > 0. {
+        // The scalar saddle bounds the multidimensional one from below
+        // since every eigenvalue is <= trace. Solve the quadratic in
+        // 1-2s trace, rationalizing the small root near the mean.
+        let shift = 0.25 * (norm / trace.sqrt()).powi(2);
+        let x = d + shift;
+        let root = trace.hypot(2. * (shift * x).sqrt());
+        let saddle = ((d - trace) / (2. * x - trace + root)) / trace;
+        start = start.max(saddle);
     }
-    let k_val = strike.val().max(1e-8);
-    let u_star = 4.0 / (k_val * k_val);
-    let sqrt_u_star = u_star.sqrt();
-    let e_neg_i_pi4 = Complex::from_f64(FRAC_PI_4.cos(), -FRAC_PI_4.sin());
-    let half_sqrt_pi = 0.5 * PI.sqrt();
-
-    // 1. Compact low-frequency integral on t in [0, sqrt(u_star)] with u = t^2, du = 2*t dt.
-    let gl32 = gauss_legendre(32);
-    let mut low_int = T::zero();
-    for (&xn, &wn) in gl32.nodes().iter().zip(gl32.weights().iter()) {
-        let t = 0.5 * sqrt_u_star * (xn + 1.0);
-        let wt = 0.5 * sqrt_u_star * wn;
-        let u = t * t;
-        let psi = quad_form_cf_imhof(q0, ell, q_mat, r, u);
-        let c_k = fresnel_c_small(strike, u);
-        let term1 = (psi - Complex::one()) * e_neg_i_pi4 * T::from_f64(half_sqrt_pi / t);
-        let term2 = psi * c_k;
-        // 2 * t * Im[(term1 - term2) / t^2] = 2 * Im[term1 - term2] / t.
-        low_int += (term1.im - term2.im) * (2.0 * wt / t);
-    }
-
-    // 2. High-frequency tail integral on [u_star, +inf) over geometric panels [a, 2a].
-    let mut tail_int = T::zero();
-    let mut panel_lo = u_star;
-    for panel_idx in 0..22 {
-        let panel_hi = panel_lo * 2.0;
-        let mid = 0.5 * (panel_lo + panel_hi);
-        let half = 0.5 * (panel_hi - panel_lo);
-        let mut p_sum = T::zero();
-        let mut p_abs = 0.0_f64;
-        for (&xn, &wn) in gl32.nodes().iter().zip(gl32.weights().iter()) {
-            let u = mid + half * xn;
-            let psi = quad_form_cf_imhof(q0, ell, q_mat, r, u);
-            let t_k = fresnel_tail_steepest(strike, u, lag_nodes, lag_weights);
-            let val = (psi * t_k).im / u;
-            p_abs = p_abs.max(val.val().abs());
-            p_sum += val * wn;
+    let mut value = T::zero();
+    let (intercept, mut height) = if !is_call {
+        let Some(a) = put_tilt(gap.val(), &l, &q, norm, start) else {
+            return T::zero();
+        };
+        // The put kernel subtracts sqrt(pi)/(2 sqrt(s)) from the
+        // unscaled call tail. Deform that term onto the negative
+        // real ray from -a to -infinity, giving the same Laplace tail.
+        value = laplace_tail(|x| quad_form_log_laplace(q0, ell, q_mat, h, T::from_f64(a * x * x)))
+            * (PI / a).sqrt();
+        start = -a;
+        (start, a / 8.)
+    } else if d > 0. {
+        (start, start.min(1. / d))
+    } else {
+        (0., start)
+    };
+    let mut left = Complex::from_f64(start, 0.);
+    let rule = gauss_legendre(32);
+    for panel in 0..56 {
+        let phase = if gap.val() > 0. {
+            gap.val()
+                + quadratic_transform(&l, &q, &[], Complex::new(0., height))
+                    .0
+                    .re
+        } else {
+            gap.val()
+        };
+        let right = Complex::from_f64(intercept - 0.35_f64.copysign(phase) * height, height);
+        let step = (right - left) * T::from_f64(0.5);
+        let mut largest = 0_f64;
+        for (&x, &w) in rule.nodes().iter().zip(rule.weights()) {
+            let s = left + step * T::from_f64(1. + x);
+            let (shift, log_det_half) = quadratic_transform(ell, q_mat, h, s);
+            let log_mgf = s * (shift + gap) - log_det_half;
+            if log_mgf.re.val() < -745. {
+                continue;
+            }
+            let tail = scaled_fresnel_tail(s, strike, lag.0, lag.1);
+            let term = (log_mgf.exp() * tail * (step / s)).im;
+            value += term * w;
+            largest = largest.max(term.val().abs());
         }
-        let contrib = p_sum * half;
-        tail_int += contrib;
-        if panel_idx >= 4 && p_abs * (panel_hi - panel_lo) < 1e-13 * (1.0 + k_val) {
+        if panel >= 5 && largest < 1e-15 * value.val().abs().max(1e-300) {
             break;
         }
-        panel_lo = panel_hi;
+        left = right;
+        height *= 2.;
     }
-
-    let raw = -strike * 0.5
-        + T::from_f64(1.0 / (2.0 * PI * u_star).sqrt())
-        + (low_int + tail_int) * FRAC_1_PI;
-    if !raw.all_lanes_finite() {
-        return raw;
-    }
-    let intrinsic = (vix_future - strike).max_val(T::zero());
-    raw.max_val(intrinsic)
+    value * FRAC_1_PI
 }

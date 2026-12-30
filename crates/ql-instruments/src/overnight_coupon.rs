@@ -1,9 +1,10 @@
 //! Dated overnight coupons. Daily averaging is exact (no arithmetic convexity adjustment).
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
 use ql_curves::{
     FixingPolicy, IndexFixings, IndexObservation, RateIndex, RateIndexError, YieldTermStructure,
     forecast_log_growth,
 };
+use ql_math::sample_moments::OrderedSum;
 use ql_time::{BusinessDayConvention, Date, DayCounter, Period, TimeError};
 use std::sync::Arc;
 use thiserror::Error;
@@ -51,6 +52,17 @@ impl<T: Real> OvernightLocalBounds<T> {
             Self::Collar { floor, cap } => rate.max_val(floor).min_val(cap),
         }
     }
+    // Test the unrounded inside quote and retain both terms on a tie.
+    fn apply_inside(self, rate: T, spread: T) -> (T, T) {
+        let quote = Wide::from_f64(rate.val()) + Wide::from_f64(spread.val());
+        let below = |k: T| (quote - Wide::from_f64(k.val())).hi < 0.;
+        let above = |k: T| (quote - Wide::from_f64(k.val())).hi > 0.;
+        match self {
+            Self::Floor(k) | Self::Collar { floor: k, .. } if below(k) => (k, T::zero()),
+            Self::Cap(k) | Self::Collar { cap: k, .. } if above(k) => (k, T::zero()),
+            _ => (rate, spread),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +101,22 @@ pub struct OvernightReset {
     pub weight_end: Date,
     pub weight: f64,
     pub observation: IndexObservation,
+}
+
+// A fixing holiday can leave a gap even when each deposit is held in full.
+pub(crate) fn contiguous_deposits(resets: &[OvernightReset]) -> Option<(Date, Date)> {
+    let start = resets.first()?.observation.value_date;
+    let mut end = start;
+    for r in resets {
+        if r.weight_start != end
+            || r.weight_start != r.observation.value_date
+            || r.weight_end != r.observation.maturity_date
+        {
+            return None;
+        }
+        end = r.weight_end;
+    }
+    Some((start, end))
 }
 
 #[derive(Debug)]
@@ -148,6 +176,30 @@ fn accrual(
     } else {
         Err(OvernightCouponError::InvalidPeriod)
     }
+}
+
+pub(crate) fn scaled_cash<T: Real>(rate: T, year_fraction: f64, notional: f64) -> T {
+    let scale = year_fraction * notional;
+    if scale.is_normal() {
+        rate * scale
+    } else {
+        ql_ad::sum_products(&[(Wide::from_f64(year_fraction) * notional, [rate])])
+    }
+}
+
+fn validate_amount<T: Real>(
+    notional: f64,
+    gearing: T,
+    spread: T,
+) -> Result<(), OvernightCouponError> {
+    if !notional.is_finite()
+        || notional < 0.
+        || !gearing.all_lanes_finite()
+        || !spread.all_lanes_finite()
+    {
+        return Err(OvernightCouponError::InvalidValue);
+    }
+    Ok(())
 }
 
 impl OvernightCoupon {
@@ -319,6 +371,18 @@ impl OvernightCoupon {
     pub fn resets(&self) -> &[OvernightReset] {
         &self.resets
     }
+    /// Forward discount endpoints when every fixing is future and the
+    /// entire compounded index return reduces to one discount ratio.
+    pub fn projected_growth_dates(&self, as_of: Date) -> Option<(Date, Date)> {
+        if self.resets.first()?.observation.fixing_date <= as_of
+            || self.convention.averaging != OvernightAveraging::Compounded
+            || self.convention.daily_spread
+        {
+            return None;
+        }
+        contiguous_deposits(&self.resets)
+    }
+
     pub fn latest_observation_maturity(&self) -> Date {
         self.resets
             .last()
@@ -334,13 +398,7 @@ impl OvernightCoupon {
         gearing: T,
         spread: T,
     ) -> Result<(), OvernightCouponError> {
-        if !notional.is_finite()
-            || notional < 0.
-            || !gearing.all_lanes_finite()
-            || !spread.all_lanes_finite()
-        {
-            return Err(OvernightCouponError::InvalidValue);
-        }
+        validate_amount(notional, gearing, spread)?;
         if history.index() != self.index.as_ref() {
             return Err(RateIndexError::WrongHistory.into());
         }
@@ -368,7 +426,7 @@ impl OvernightCoupon {
         let cash = if self.convention.daily_spread {
             T::zero()
         } else {
-            spread * year_fraction * notional
+            scaled_cash(spread, year_fraction, notional)
         };
         cash.all_lanes_finite()
             .then_some(cash)
@@ -454,7 +512,7 @@ impl OvernightCoupon {
     ) -> Result<T, OvernightCouponError> {
         TapeScope::rollback_on_err(|| {
             self.validate_inputs(market.history, notional, gearing, spread)?;
-            let Some(fraction) = crate::dated_swap_helper::ex_coupon_accrual_fraction(
+            let Some(fraction) = ql_curves::ex_coupon_accrual_fraction(
                 date,
                 self.start,
                 self.end,
@@ -463,7 +521,7 @@ impl OvernightCoupon {
                 &self.coupon_dc,
                 self.reference,
             )
-            .map_err(|()| OvernightCouponError::InvalidPeriod)?
+            .map_err(|_| OvernightCouponError::InvalidPeriod)?
             else {
                 return Ok(T::zero());
             };
@@ -484,24 +542,29 @@ impl OvernightCoupon {
         })
     }
 
-    // A lockout reuses a fixing, not its interest-period weight.
-    fn applied_fixing<T: Real, C: YieldTermStructure<T> + ?Sized>(
+    fn visit_market<T: Real, C: YieldTermStructure<T> + ?Sized>(
         &self,
-        fixing: Date,
-        known: Option<f64>,
         market: &OvernightMarket<'_, C>,
-        last: &mut Option<(Date, T)>,
-    ) -> Result<T, OvernightCouponError> {
-        let r = if let Some(h) = known {
-            T::from_f64(h)
-        } else if let Some((_, v)) = last.filter(|(d, _)| *d == fixing) {
-            v
-        } else {
-            self.index
-                .forecast_fixing(fixing, market.forward, market.curve_clock)?
-        };
-        *last = Some((fixing, r));
-        Ok(r)
+        date: Date,
+        n: usize,
+        local: Option<OvernightLocalProjection>,
+        apply: impl FnMut(CouponInput<T>) -> Result<(), OvernightCouponError>,
+    ) -> Result<(), OvernightCouponError> {
+        self.visit(
+            market,
+            date,
+            n,
+            local,
+            |s, e| {
+                Ok(forecast_log_growth(
+                    s,
+                    e,
+                    market.forward,
+                    market.curve_clock,
+                )?)
+            },
+            apply,
+        )
     }
 
     fn value_to<T: Real, C: YieldTermStructure<T> + ?Sized>(
@@ -513,6 +576,41 @@ impl OvernightCoupon {
         spread: T,
         local: Option<(OvernightLocalBounds<T>, OvernightLocalProjection)>,
     ) -> Result<OvernightBoundedValue<T>, OvernightCouponError> {
+        let (n, tau) = self.window(date)?;
+        self.aggregate(
+            tau,
+            amount_fraction,
+            (notional, gearing, spread),
+            local.map(|v| v.0),
+            |v| v,
+            |apply| self.visit_market(market, date, n, local.map(|v| v.1), apply),
+        )
+    }
+
+    /// Resolve history and aligned growth intervals once for a state-dependent
+    /// model. The same reset order and weighting rules govern every state.
+    #[doc(hidden)]
+    pub fn prepare_projection<A: Copy, C: ?Sized, E: From<OvernightCouponError>>(
+        &self,
+        market: &OvernightMarket<'_, C>,
+        project: impl FnMut(Date, Date) -> Result<A, E>,
+    ) -> Result<OvernightProjection<'_, A>, E> {
+        TapeScope::rollback_on_err(|| {
+            let (n, tau) = self.window(self.end)?;
+            let mut steps = Vec::new();
+            self.visit(market, self.end, n, None, project, |step| {
+                steps.push(step);
+                Ok(())
+            })?;
+            Ok(OvernightProjection {
+                coupon: self,
+                steps,
+                tau,
+            })
+        })
+    }
+
+    fn window(&self, date: Date) -> Result<(usize, f64), OvernightCouponError> {
         let n = self.resets.partition_point(|r| r.interest_start < date);
         let last = self
             .resets
@@ -526,39 +624,42 @@ impl OvernightCoupon {
         } else {
             last.weight_end.min(date)
         };
-        let mut tau = match self.convention.averaging {
+        let tau = match self.convention.averaging {
             // If the computation period is separate, average its actual fixing
             // weights, then apply that rate to the contractual accrued fraction.
-            OvernightAveraging::Arithmetic if self.separate_computation => 0.,
+            OvernightAveraging::Arithmetic if self.separate_computation => {
+                let span = if weight_end == last.weight_end {
+                    last.weight
+                } else {
+                    accrual(
+                        self.index.day_counter(),
+                        last.weight_start,
+                        weight_end,
+                        None,
+                    )?
+                };
+                self.resets[..n - 1].iter().map(|r| r.weight).sum::<f64>() + span
+            }
 
             OvernightAveraging::Arithmetic => {
                 accrual(&self.coupon_dc, self.start, date, Some(self.reference))?
             }
             OvernightAveraging::Compounded => self.compounding_fraction_to(weight_end)?,
         };
-        let mut annual = (self.index.is_annual_effective()
-            && self.convention.averaging == OvernightAveraging::Compounded)
-            .then(|| annual::CouponGrowth::new(self.convention.daily_spread));
-        let mut sum = T::zero(); // sum of fixings x weights, or of log daily factors
-        let mut bounded_sum = T::zero();
-        let mut all_known = true;
-        let mut excess = T::zero(); // additional log growth from a daily spread
+        Ok((n, tau))
+    }
+
+    fn visit<A, C: ?Sized, E: From<OvernightCouponError>>(
+        &self,
+        market: &OvernightMarket<'_, C>,
+        date: Date,
+        n: usize,
+        local: Option<OvernightLocalProjection>,
+        mut project: impl FnMut(Date, Date) -> Result<A, E>,
+        mut apply: impl FnMut(CouponInput<A>) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut projected = None;
-        let flush = |range: &mut Option<(Date, Date)>,
-                     sum: &mut T,
-                     di: &mut Option<Box<annual::CouponGrowth<T>>>|
-         -> Result<(), OvernightCouponError> {
-            if let Some((s, e)) = range.take() {
-                let z = forecast_log_growth(s, e, market.forward, market.curve_clock)?;
-                if let Some(ac) = di {
-                    ac.project(z);
-                } else {
-                    *sum += z;
-                }
-            }
-            Ok(())
-        };
-        let mut last_rate: Option<(Date, T)> = None;
+        let mut last_fixing = None;
         for r in &self.resets[..n] {
             let obs = r.observation;
             let end = if self.shifted {
@@ -571,76 +672,115 @@ impl OvernightCoupon {
             } else {
                 accrual(self.index.day_counter(), r.weight_start, end, None)?
             };
-            let known = self.index.historical_fixing(
-                obs.fixing_date,
-                market.as_of,
-                market.policy,
-                market.history,
-            )?;
-            if known.is_none() {
-                all_known = false;
-                if matches!(local, Some((_, OvernightLocalProjection::KnownOnly))) {
-                    return Err(OvernightCouponError::UnresolvedLocalReset(obs.fixing_date));
-                }
+            let known = self
+                .index
+                .historical_fixing(obs.fixing_date, market.as_of, market.policy, market.history)
+                .map_err(OvernightCouponError::from)?;
+            if known.is_none() && local == Some(OvernightLocalProjection::KnownOnly) {
+                return Err(OvernightCouponError::UnresolvedLocalReset(obs.fixing_date).into());
             }
-            if known.is_none()
+            let aligned = known.is_none()
                 && local.is_none()
                 && self.convention.averaging == OvernightAveraging::Compounded
                 && !self.convention.daily_spread
                 && r.weight_start == obs.value_date
-                && end == obs.maturity_date
+                && end == obs.maturity_date;
+            if let Some((s, e)) = projected
+                && (!aligned || e != obs.value_date)
             {
-                // Only an aligned forecast interval has growth D(value)/D(maturity).
-                if projected.is_some_and(|(_, e)| e != obs.value_date) {
-                    flush(&mut projected, &mut sum, &mut annual)?;
-                }
+                apply(CouponInput::Growth(project(s, e)?))?;
+                projected = None;
+            }
+            if aligned {
                 let start = projected.map_or(obs.value_date, |(s, _)| s);
                 projected = Some((start, obs.maturity_date));
                 continue;
             }
-            flush(&mut projected, &mut sum, &mut annual)?;
-            let f = self.applied_fixing(obs.fixing_date, known, market, &mut last_rate)?;
-            if let Some(ac) = &mut annual {
-                ac.observe(
-                    f,
-                    spread,
+            // Annual CDI uses an integer number of business days. All
+            // other periods have index-basis year fractions.
+            let weight = if self.index.is_annual_effective()
+                && self.convention.averaging == OvernightAveraging::Compounded
+            {
+                f64::from(
                     self.index
                         .fixing_calendar()
                         .business_days_between(r.weight_start, end),
-                    local.map(|v| v.0),
-                )?;
-                continue;
-            }
-            if let Some((bounds, _)) = local {
-                let input = if self.convention.daily_spread {
-                    f + spread
-                } else {
-                    f
-                };
-                if !input.all_lanes_finite() {
-                    return Err(OvernightCouponError::InvalidValue);
-                }
-                let z = bounds.apply(input) * span;
-                bounded_sum += match self.convention.averaging {
-                    OvernightAveraging::Arithmetic => z,
-                    OvernightAveraging::Compounded => checked_log_factor(z)?,
-                };
-            }
-            if self.convention.averaging == OvernightAveraging::Arithmetic {
-                sum += f * span;
-                if self.separate_computation {
-                    tau += span;
-                }
+                )
             } else {
-                let x = f * span;
-                sum += checked_log_factor(x)?;
-                if self.convention.daily_spread {
-                    let e = spread * span / (T::one() + x);
-                    excess += checked_log_factor(e)?;
+                span
+            };
+            let input = if let Some(rate) = known {
+                CouponInput::Known(rate, weight)
+            } else if last_fixing == Some(obs.fixing_date) {
+                CouponInput::Repeat(weight)
+            } else {
+                CouponInput::Deposit(
+                    project(obs.value_date, obs.maturity_date)?,
+                    obs.year_fraction,
+                    weight,
+                )
+            };
+            apply(input)?;
+            last_fixing = Some(obs.fixing_date);
+        }
+        if let Some((s, e)) = projected {
+            apply(CouponInput::Growth(project(s, e)?))?;
+        }
+        Ok(())
+    }
+
+    fn aggregate<T: Real, A>(
+        &self,
+        tau: f64,
+        amount_fraction: f64,
+        (notional, gearing, spread): (f64, T, T),
+        local: Option<OvernightLocalBounds<T>>,
+        growth: impl Fn(A) -> T,
+        visit: impl FnOnce(
+            &mut dyn FnMut(CouponInput<A>) -> Result<(), OvernightCouponError>,
+        ) -> Result<(), OvernightCouponError>,
+    ) -> Result<OvernightBoundedValue<T>, OvernightCouponError> {
+        let mut annual = (self.index.is_annual_effective()
+            && self.convention.averaging == OvernightAveraging::Compounded)
+            .then(|| annual::CouponGrowth::new(self.convention.daily_spread));
+        let mut simple = daily_spread::CouponGrowth::new(self.convention.daily_spread);
+        let mut sum = OrderedSum::default();
+        let mut bounded_sum = OrderedSum::default();
+        let mut all_known = true;
+        let mut last_rate = T::zero();
+        visit(&mut |input| {
+            all_known &= matches!(input, CouponInput::Known(..));
+            if let CouponInput::Growth(g) = input {
+                let z = growth(g);
+                if !z.all_lanes_finite() {
+                    return Err(RateIndexError::InvalidProjection.into());
+                }
+                if let Some(ac) = &mut annual {
+                    ac.project(z)
+                } else {
+                    simple.project(z)?
+                }
+                return Ok(());
+            }
+            let (f, span) = input.fixing(&self.index, &mut last_rate, &growth)?;
+            if let Some(ac) = &mut annual {
+                ac.observe(f, spread, span as i32, local)?;
+            } else if self.convention.averaging == OvernightAveraging::Compounded {
+                simple.observe(
+                    f,
+                    self.convention.daily_spread.then_some(spread),
+                    span,
+                    local,
+                )?;
+            } else {
+                let weight = span / tau;
+                sum.add(f * weight);
+                if let Some(bounds) = local {
+                    bounded_sum.add(bounds.apply(f) * weight);
                 }
             }
-        }
-        flush(&mut projected, &mut sum, &mut annual)?;
+            Ok(())
+        })?;
         if let Some(ac) = annual {
             return ac.result(
                 gearing,
@@ -652,23 +792,22 @@ impl OvernightCoupon {
                 all_known,
             );
         }
-        let base = if self.convention.averaging == OvernightAveraging::Compounded {
-            sum.exp_m1()
-        } else {
-            sum
-        };
-        let effective_index_rate = base / tau;
-        let effective_spread = if self.convention.daily_spread {
-            sum.exp() * excess.exp_m1() / tau
-        } else {
-            spread
-        };
-        let rate = if self.convention.daily_spread {
-            gearing * (sum + excess).exp_m1() / tau
-        } else {
-            gearing * effective_index_rate + spread
-        };
-        let amount = (rate * amount_fraction) * notional;
+        if self.convention.averaging == OvernightAveraging::Compounded {
+            return simple.result(
+                gearing,
+                spread,
+                notional,
+                amount_fraction,
+                tau,
+                self.convention.daily_spread,
+                local.is_some(),
+                all_known,
+            );
+        }
+        let effective_index_rate = sum.value();
+        let effective_spread = spread;
+        let rate = gearing.mul_add(effective_index_rate, spread);
+        let amount = scaled_cash(rate, amount_fraction, notional);
         if [rate, amount, effective_index_rate, effective_spread]
             .iter()
             .any(|x| !x.all_lanes_finite())
@@ -676,15 +815,8 @@ impl OvernightCoupon {
             return Err(OvernightCouponError::InvalidValue);
         }
         let (bounded_rate, bounded_amount) = if local.is_some() {
-            let base = match self.convention.averaging {
-                OvernightAveraging::Arithmetic => bounded_sum,
-                OvernightAveraging::Compounded => bounded_sum.exp_m1(),
-            };
-            let mut bounded = gearing * (base / tau);
-            if !self.convention.daily_spread {
-                bounded += spread;
-            }
-            let cash = bounded * amount_fraction * notional;
+            let bounded = gearing.mul_add(bounded_sum.value(), spread);
+            let cash = scaled_cash(bounded, amount_fraction, notional);
             if !bounded.all_lanes_finite() || !cash.all_lanes_finite() {
                 return Err(OvernightCouponError::InvalidValue);
             }
@@ -706,11 +838,65 @@ impl OvernightCoupon {
     }
 }
 
-fn checked_log_factor<T: Real>(growth: T) -> Result<T, OvernightCouponError> {
-    if !growth.all_lanes_finite() || growth.val() <= -1. {
-        return Err(OvernightCouponError::InvalidGrowth);
+// A projected interval, a published rate, an individual forecast or a
+// lockout. Only the last three carry a separate interest-period weight.
+#[derive(Clone, Copy)]
+enum CouponInput<A> {
+    Growth(A),
+    Known(f64, f64),
+    Deposit(A, f64, f64),
+    Repeat(f64),
+}
+
+impl<A> CouponInput<A> {
+    // A lockout reuses a fixing, not its interest-period weight.
+    fn fixing<T: Real>(
+        self,
+        index: &RateIndex,
+        last: &mut T,
+        growth: impl FnOnce(A) -> T,
+    ) -> Result<(T, f64), OvernightCouponError> {
+        let (rate, w) = match self {
+            Self::Known(r, w) => (T::from_f64(r), w),
+            Self::Repeat(w) => (*last, w),
+            Self::Deposit(g, a, w) => (index.fixing_from_log_growth(growth(g), a)?, w),
+            Self::Growth(_) => return Err(OvernightCouponError::InvalidConvention),
+        };
+        *last = rate;
+        Ok((rate, w))
     }
-    Ok(growth.ln_1p())
+}
+
+#[doc(hidden)]
+pub struct OvernightProjection<'a, A> {
+    coupon: &'a OvernightCoupon,
+    steps: Vec<CouponInput<A>>,
+    tau: f64,
+}
+
+impl<A: Copy> OvernightProjection<'_, A> {
+    pub fn value<T: Real>(
+        &self,
+        notional: f64,
+        gearing: T,
+        spread: T,
+        growth: impl Fn(A) -> T,
+    ) -> Result<OvernightCouponValue<T>, OvernightCouponError> {
+        TapeScope::rollback_on_err(|| {
+            validate_amount(notional, gearing, spread)?;
+            Ok(self
+                .coupon
+                .aggregate(
+                    self.tau,
+                    self.coupon.accrual,
+                    (notional, gearing, spread),
+                    None,
+                    growth,
+                    |apply| self.steps.iter().copied().try_for_each(apply),
+                )?
+                .plain)
+        })
+    }
 }
 
 mod annual;

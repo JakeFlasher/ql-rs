@@ -1,4 +1,5 @@
 //! Swaps on dated term IBOR fixings. Projection, discount, and accrual clocks are independent.
+use crate::dated_swap_helper::{discounted_accrual, net_coupon_cash};
 use crate::{
     IborCoupon, IborCouponConvention, IborCouponError, IborTiming, IndexMarket, SwapPayment,
     SwapType, SwapValuationDates,
@@ -98,6 +99,32 @@ pub fn resolve_ibor_leg(
             )?)
         })
         .collect()
+}
+
+// A passive zero gearing pays only the spread. A seeded zero needs
+// the adjusted index for its gearing sensitivity.
+pub(crate) fn ibor_leg_value<T: Real, F: YieldTermStructure<T> + ?Sized>(
+    coupons: &[IborCoupon],
+    market: &IndexMarket<'_, F>,
+    dates: SwapValuationDates,
+    gearing: T,
+    pv01: impl Fn(&IborCoupon) -> Result<T, DatedCashflowError>,
+    mut timing: impl FnMut(&IborCoupon) -> Option<IborTiming<T>>,
+) -> Result<(T, T), DatedIborError> {
+    let project = gearing.val() != 0. || gearing.has_nonzero_derivative_lanes();
+    let mut base = T::zero();
+    let mut annuity = T::zero();
+    for c in coupons {
+        if dates.entitled_coupon(c.payment_date(), c.ex_coupon_date()) {
+            let amount = pv01(c)?;
+            if project {
+                let (_, adjusted) = c.fixings(market, || timing(c))?;
+                base += (gearing * adjusted) * amount;
+            }
+            annuity += amount;
+        }
+    }
+    Ok((base, annuity))
 }
 
 impl DatedIborSwap {
@@ -218,7 +245,7 @@ impl DatedIborSwap {
         fixed_rate: T,
         gearing: T,
         spread: T,
-        mut timing: impl FnMut(&IborCoupon) -> Option<IborTiming<T>>,
+        timing: impl FnMut(&IborCoupon) -> Option<IborTiming<T>>,
     ) -> Result<DatedIborValue<T>, DatedIborError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             if !dates.valid(market.as_of, discount.reference_date())
@@ -234,23 +261,20 @@ impl DatedIborSwap {
                 self.notional,
                 dates,
             )?;
-            let mut floating_annuity = T::zero();
-            let mut float_base = T::zero();
-            for c in &self.floating {
-                if dates.entitled(c.payment_date())
-                    && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
-                {
-                    let factor = disc.at(c.payment_date())?;
-                    let pv01 = factor * c.accrual_fraction() * self.notional;
-                    // A zero-geared leg pays the spread even if the historical rate is missing.
-                    // A seeded zero still needs the index for its gearing sensitivity.
-                    if gearing.val() != 0. || gearing.has_nonzero_derivative_lanes() {
-                        let (_, adjusted) = c.fixings(market, || timing(c))?;
-                        float_base += (gearing * adjusted) * pv01;
-                    }
-                    floating_annuity += pv01;
-                }
-            }
+            let (float_base, floating_annuity) = ibor_leg_value(
+                &self.floating,
+                market,
+                dates,
+                gearing,
+                |c| {
+                    Ok(discounted_accrual(
+                        disc.at(c.payment_date())?,
+                        c.accrual_fraction(),
+                        self.notional,
+                    ))
+                },
+                timing,
+            )?;
             let fixed_cash = fixed_annuity * fixed_rate;
             let float_cash = float_base + floating_annuity * spread;
             let sign = if self.side == SwapType::Payer {
@@ -258,7 +282,10 @@ impl DatedIborSwap {
             } else {
                 -1.
             };
-            let npv = (float_cash - fixed_cash) * sign;
+            let npv = net_coupon_cash(
+                (float_base, spread, floating_annuity),
+                (T::zero(), fixed_rate, fixed_annuity),
+            ) * sign;
             let fair_fixed_rate = (fixed_annuity.val() > 0.).then(|| float_cash / fixed_annuity);
             let fair_spread =
                 (floating_annuity.val() > 0.).then(|| (fixed_cash - float_base) / floating_annuity);

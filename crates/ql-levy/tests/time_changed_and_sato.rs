@@ -2729,6 +2729,223 @@ fn tclp_ctmc_harmonic_floor_small_v0_monotonicity_and_accuracy() {
 // ============================================================================
 
 #[test]
+fn narrow_gaussian_cos_preserves_atm_time_value_in_simd() {
+    let cfg = MomentCertifiedCosConfig::default();
+    let sigma = 5e-10;
+    let base = BlackScholesLevy { sigma };
+    let sato = SatoProcess::new(base, 0.5);
+    let tclp = TimeChangedLevy::unleveraged(base, CirClockParams::new(1., 1., 1., 0.));
+    let k = [100., 100.];
+    let kinds = [OptionType::Call, OptionType::Put];
+    let expected = 100. * sigma / std::f64::consts::TAU.sqrt();
+    for (prices, _) in [
+        try_cos_sato_price_strip_simd(&sato, 100., &k, &kinds, 0., 0., 1., &cfg).unwrap(),
+        try_cos_tclp_price_strip_simd(&tclp, 100., &k, &kinds, 0., 0., 1., &cfg).unwrap(),
+    ] {
+        for price in prices {
+            assert!((price - expected).abs() < 1e-16, "{price} vs {expected}");
+        }
+    }
+}
+
+#[test]
+fn kou_centering_does_not_change_the_other_jump_leg() {
+    let clk = CirClockParams::new(1., 1., 1., 0.);
+    for p_up in [0., 0.25] {
+        let k = KouJumpDiffusion {
+            sigma: 0.1,
+            p_up,
+            eta1: 1e8,
+            eta2: 1e-18,
+            lambda_j: 0.1,
+        };
+        let tclp = TimeChangedLevy::unleveraged(k, clk);
+        let (re, im) = tclp.log_char_function_shifted(1., 0.5, 0., 0., 1.).unwrap();
+        // At z = 1/2 + i the negative jump's compensated transform tends to z - 1.
+        assert!((re + 0.00625 + 0.05 * (1. - p_up)).abs() < 1e-14, "{re}");
+        assert!((im - 0.1 * (1. - p_up)).abs() < 1e-14, "{im}");
+        if p_up == 0. {
+            let price = |eta1| {
+                lewis_levy_price_strip(
+                    &KouJumpDiffusion { eta1, ..k },
+                    100.,
+                    &[100.],
+                    0.,
+                    0.,
+                    1.,
+                    OptionType::Call,
+                    512,
+                )[0]
+            };
+            assert!((price(2.) - price(1e8)).abs() < 1e-11);
+        }
+    }
+}
+
+#[test]
+fn tiny_cir_clock_speed_preserves_integrated_time_cumulants_and_cos_prices() {
+    let c = Dual2::<1>::from_value;
+    let clock = CirClockParams::new(c(1e-20), Dual2::variable(1e-16, 0), c(1.), c(0.));
+    let mean = clock.expected_integrated_clock(c(1.));
+    assert!((mean.val / 5.001e-17 - 1.).abs() < 1e-14);
+    assert!((mean.d1[0] - 0.5).abs() < 1e-14);
+    assert!((mean.d2[0][0] + 1. / 3.).abs() < 1e-14);
+    let cfg = MomentCertifiedCosConfig::default();
+    let expected = black_scholes_price(100., 100., 0.5001_f64.sqrt(), 1., 0., 0., true);
+    for xi in [0., 1e-24, 1e-14] {
+        let base = BlackScholesLevy { sigma: 1e8 };
+        let model = TimeChangedLevy::unleveraged(base, CirClockParams::new(1e-20, 1e-16, 1., xi));
+        let (m, var, skew, kurt) = model.cumulants(0., 0., 1.).unwrap();
+        assert!(
+            (m + 0.25005).abs() < 1e-12 && (var - 0.5001).abs() < 1e-12,
+            "{var}"
+        );
+        assert!(skew.abs() < 1e-10 && kurt.abs() < 1e-10, "{skew} {kurt}");
+        let scalar =
+            try_cos_tclp_price_strip(&model, 100., &[100.], 0., 0., 1., OptionType::Call, &cfg)
+                .unwrap();
+        let (simd, _) = try_cos_tclp_price_strip_simd(
+            &model,
+            100.,
+            &[100.],
+            &[OptionType::Call],
+            0.,
+            0.,
+            1.,
+            &cfg,
+        )
+        .unwrap();
+        for price in [scalar.prices[0], simd[0]] {
+            assert!(
+                (price - expected).abs() < 1e-9,
+                "{xi} {price} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compensated_jets_retain_first_and_second_jump_risk() {
+    type D = Dual2<1>;
+    // The total variance tends to 0.01 * (1 + x²) in all three families.
+    fn check(base: impl LevyModel<D> + Copy) {
+        let c = D::from_value;
+        let sato = SatoProcess::new(base, c(0.5));
+        let tclp =
+            TimeChangedLevy::unleveraged(base, CirClockParams::new(c(1.), c(1.), c(1.), c(0.)));
+        let sato_cf = sato
+            .marginal_log_cf_shifted(c(1.), c(0.), c(0.), c(0.), c(1.))
+            .unwrap();
+        for jet in [
+            base.cumulants(c(0.), c(0.), c(1.)).0,
+            sato.cumulants(c(0.), c(0.), c(1.)).unwrap().0,
+            tclp.cumulants(c(0.), c(0.), c(1.)).unwrap().0,
+            sato_cf.0,
+            sato_cf.1,
+        ] {
+            for value in [jet.val, jet.d1[0], jet.d2[0][0]] {
+                assert!((value + 0.01).abs() < 1e-14, "{jet:?}");
+            }
+        }
+    }
+    let c = D::from_value;
+    let x = D::variable(1., 0);
+    check(VarianceGamma {
+        sigma: c(0.1),
+        theta: x * 1e15,
+        nu: c(1e-32),
+    });
+    check(CgmyProcess {
+        sigma: c(0.1),
+        c: x * x * 5e5,
+        g: c(1e8),
+        m: c(1e8),
+        y: c(1.),
+    });
+    check(ql_levy::MertonJumpDiffusion {
+        sigma: c(0.1),
+        lambda_j: c(1e28),
+        mu_j: x * 1e-15,
+        delta_j: c(0.),
+    });
+}
+
+#[test]
+fn small_jump_cos_matches_the_diffusion_limit_in_simd() {
+    fn check(base: impl LevyModel<f64> + Copy) {
+        let cfg = MomentCertifiedCosConfig::default();
+        let sato = SatoProcess::new(base, 0.5);
+        let tclp = TimeChangedLevy::unleveraged(base, CirClockParams::new(1., 1., 1., 0.));
+        let (prices, _) = try_cos_tclp_price_strip_simd(
+            &tclp,
+            100.,
+            &[100.],
+            &[OptionType::Call],
+            0.,
+            0.,
+            1.,
+            &cfg,
+        )
+        .unwrap();
+        let expected = black_scholes_price(100., 100., 0.02_f64.sqrt(), 1., 0., 0., true);
+        let (sato_prices, _) = try_cos_sato_price_strip_simd(
+            &sato,
+            100.,
+            &[100.],
+            &[OptionType::Call],
+            0.,
+            0.,
+            1.,
+            &cfg,
+        )
+        .unwrap();
+        for price in [prices[0], sato_prices[0]] {
+            assert!((price - expected).abs() < 1e-9, "{price} vs {expected}");
+        }
+        let cf = sato.marginal_log_cf_shifted(1., 0., 0., 0., 1.).unwrap();
+        assert!((cf.0 + 0.01).abs() < 1e-13 && (cf.1 + 0.01).abs() < 1e-13);
+    }
+    check(VarianceGamma {
+        sigma: 0.1,
+        theta: 1e15,
+        nu: 1e-32,
+    });
+    check(CgmyProcess {
+        sigma: 0.1,
+        c: 50. / std::f64::consts::PI.sqrt(),
+        g: 1e8,
+        m: 1e8,
+        y: 1.5,
+    });
+    check(ql_levy::MertonJumpDiffusion {
+        sigma: 0.1,
+        lambda_j: 1e14,
+        mu_j: 0.,
+        delta_j: 1e-8,
+    });
+    check(KouJumpDiffusion {
+        sigma: 0.1,
+        lambda_j: 5e13,
+        p_up: 0.5,
+        eta1: 1e8,
+        eta2: 1e8,
+    });
+    check(ql_levy::MertonJumpDiffusion {
+        sigma: 0.1,
+        lambda_j: 1e28,
+        mu_j: 1e-15,
+        delta_j: 0.,
+    });
+    check(KouJumpDiffusion {
+        sigma: 0.1,
+        lambda_j: 5e27,
+        p_up: 1.,
+        eta1: 1e15,
+        eta2: 1e15,
+    });
+}
+
+#[test]
 fn cos_simd_scalar_parity_edge_cases_and_zero_vol_right_vega() {
     let (spot, r, q) = (100.0, 0.04, 0.01);
     let cfg = MomentCertifiedCosConfig::default();
@@ -3269,6 +3486,33 @@ fn calibration_honors_caller_grad_tol_verbatim_and_certifies_spd_hessian() {
         rep_default.grad_norm_inf
     );
 
+    // A common positive factor rescales the reported objective and its
+    // derivatives, leaving the optimum and the market-vol pullback unchanged.
+    let scale = 1e-30;
+    let mut rescaled = slices.clone();
+    for slice in &mut rescaled {
+        slice.weights = Some(vec![scale; slice.strikes.len()]);
+    }
+    let small = calibrate_sato_surface_ift(spot, &rescaled, &init_family, &default_cfg).unwrap();
+    assert!(small.converged);
+    assert!((small.objective / scale - rep_default.objective).abs() < 1e-15);
+    for (x, y) in small.ift.params.iter().zip(&rep_default.ift.params) {
+        assert!((x - y).abs() < 1e-7, "{x} vs {y}");
+    }
+    for (x, y) in small
+        .ift
+        .hessian_g_theta
+        .iter()
+        .zip(&rep_default.ift.hessian_g_theta)
+    {
+        assert!((x / scale - y).abs() < 1e-8 * (1. + y.abs()));
+    }
+    let risk = [1., -0.5, 2., 0.];
+    let base = rep_default.ift.vjp(&risk).unwrap();
+    for (x, y) in small.ift.vjp(&risk).unwrap().iter().zip(base) {
+        assert!((x - y).abs() < 1e-6 * (1. + y.abs()), "{x} vs {y}");
+    }
+
     // Independently verify Hessian is strictly SPD with well-conditioned diagonal-scaled Cholesky
     // and that dtheta_dsigma satisfies G_theta * dtheta_dsigma = -jac_f_sigma to machine precision.
     let p = rep_default.ift.params.len();
@@ -3361,6 +3605,1782 @@ fn calibration_honors_caller_grad_tol_verbatim_and_certifies_spd_hessian() {
             !rep_unpolished.converged,
             "grad_tol=1e-12 must not report converged when grad_norm_inf={:.3e}",
             rep_unpolished.grad_norm_inf
+        );
+    }
+}
+
+#[test]
+fn tilted_characteristic_functions_preserve_stock_carry_and_small_frequency_variance() {
+    fn check(base: impl LevyModel<f64> + Copy, variance: f64) {
+        let s = SatoProcess::new(base, 0.5);
+        let t = TimeChangedLevy::unleveraged(base, CirClockParams::new(1., 1., 1., 0.));
+        for u in [0., 1e-8] {
+            // The tilted real log moment has leading term -Var_share u²/2.
+            let expected = 0.02 - variance * u * u * 0.5;
+            for re in [
+                s.marginal_log_cf_shifted(u, 1., 0.03, 0.01, 1.).unwrap().0,
+                t.log_char_function_shifted(u, 1., 0.03, 0.01, 1.)
+                    .unwrap()
+                    .0,
+            ] {
+                assert!((re - expected).abs() < 1e-13, "{re} vs {expected}");
+            }
+        }
+    }
+    check(BlackScholesLevy { sigma: 1e8 }, 1e16);
+    check(
+        CgmyProcess {
+            sigma: 0.,
+            c: 1.,
+            g: 1e8,
+            m: 1e8,
+            y: 2. - f64::EPSILON,
+        },
+        2. / f64::EPSILON,
+    );
+    let v = 1e16 / (1. - 0.5e-8);
+    check(
+        VarianceGamma {
+            sigma: 1e8,
+            nu: 1e-24,
+            theta: 0.,
+        },
+        v + v * v * 1e-24,
+    );
+    check(
+        ql_levy::MertonJumpDiffusion {
+            sigma: 0.,
+            lambda_j: 1e16,
+            mu_j: -0.2,
+            delta_j: 0.3,
+        },
+        1e16 * (-0.155_f64).exp() * (0.11 * 0.11 + 0.09),
+    );
+    check(
+        KouJumpDiffusion {
+            sigma: 0.,
+            lambda_j: 1e16,
+            p_up: 0.6,
+            eta1: 2.,
+            eta2: 1.5,
+        },
+        2e16 * (1.2 + 0.6 / 2.5_f64.powi(3)),
+    );
+    check(NormalInverseGaussian::pure_jump(2., -1., 1e16), 5e15);
+    let t = TimeChangedLevy {
+        base: BlackScholesLevy { sigma: 0. },
+        clock: CirClockParams::new(1., 1., 1., 0.),
+        sigma_diff: 1e8,
+        rho: 0.,
+    };
+    let re = t
+        .log_char_function_shifted(1e-8, 1., 0.03, 0.01, 1.)
+        .unwrap()
+        .0;
+    assert!((re + 0.48).abs() < 1e-13, "{re}");
+    let c = Dual2::<1>::from_value;
+    let m = SatoProcess::new(BlackScholesLevy { sigma: c(1e8) }, c(0.5));
+    let re = m
+        .marginal_log_cf_shifted(c(1e-8), Dual2::variable(1., 0), c(0.03), c(0.01), c(1.))
+        .unwrap()
+        .0;
+    assert!((re.val + 0.48).abs() < 1e-13, "{re:?}");
+    assert!((re.d1[0] / 5e15 - 1.).abs() < 1e-13 && (re.d2[0][0] / 1e16 - 1.).abs() < 1e-13);
+}
+
+#[test]
+fn concentrated_nig_retains_compensated_variance_and_clock_limits() {
+    let strikes = [90., 100., 110.];
+    let cfg = MomentCertifiedCosConfig::default();
+    for a in [1.0e17, 1.0e200] {
+        for skew in [-0.5_f64, 0.5] {
+            // With fixed beta/alpha and fixed variance, higher cumulants
+            // vanish as alpha^(2-n), even when the raw mean is enormous.
+            let delta = 0.04 * a * (1. - skew * skew).powf(1.5);
+            let base = NormalInverseGaussian::pure_jump(a, skew * a, delta);
+            let (mean, variance, _, _) = base.cumulants_4(0.03, 0., 1.).unwrap();
+            assert!((mean - 0.01).abs() < 1e-14, "{mean}");
+            assert!((variance - 0.04).abs() < 1e-14);
+            assert!(
+                (base.martingale_compensator() / delta + skew / (1. - skew * skew).sqrt()).abs()
+                    < 1e-14
+            );
+            let sato = SatoProcess::new(base, 0.5);
+            let cir = TimeChangedLevy::unleveraged(base, CirClockParams::new(1., 1., 1., 0.));
+            for (re, im) in [
+                sato.marginal_log_cf_shifted(1., 0., 0.03, 0., 1.).unwrap(),
+                cir.log_char_function_shifted(1., 0., 0.03, 0., 1.).unwrap(),
+            ] {
+                assert!((re + 0.02).abs() < 1e-14 && (im - 0.01).abs() < 1e-14);
+            }
+            let kinds = [OptionType::Call; 3];
+            let prices = [
+                cos_levy_price_strip(&base, 100., &strikes, 0.03, 0., 1., OptionType::Call, 1024),
+                try_cos_sato_price_strip_simd(&sato, 100., &strikes, &kinds, 0.03, 0., 1., &cfg)
+                    .unwrap()
+                    .0,
+                try_cos_tclp_price_strip_simd(&cir, 100., &strikes, &kinds, 0.03, 0., 1., &cfg)
+                    .unwrap()
+                    .0,
+            ];
+            for strip in prices {
+                for (price, strike) in strip.into_iter().zip(strikes) {
+                    let expected = black_scholes_price(100., strike, 0.2, 1., 0.03, 0., true);
+                    assert!(
+                        (price - expected).abs() < 1e-10,
+                        "a={a} K={strike} got {price}, expected {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    let c = Dual2::<1>::from_value;
+    let a = 1e17;
+    let vol = Dual2::variable(0.2, 0);
+    let delta = vol * vol * (a * 0.75_f64.powf(1.5));
+    let model = NormalInverseGaussian::pure_jump(c(a), c(a * 0.5), delta);
+    let (mean, _, _, _) = model.cumulants_4(c(0.03), c(0.), c(1.)).unwrap();
+    assert!((mean.d1[0] + 0.2).abs() < 1e-14);
+    assert!((mean.d2[0][0] + 1.).abs() < 1e-14);
+}
+
+#[test]
+fn adjacent_gaussian_sato_increments_preserve_variance_and_time_jets() {
+    let sato = SatoProcess::new(BlackScholesLevy { sigma: 0.2 }, 0.5);
+    for start in [0.3_f64, 1., 1e-12, 1e12] {
+        let end = start.next_up();
+        let dt = end - start;
+        let (mean, var, _, _) = sato.increment_cumulants(0.03, 0., start, end).unwrap();
+        let (re, im) = sato.increment_log_cf(2., 0.03, 0., start, end).unwrap();
+        assert!((var / dt - 0.04).abs() < 2e-15, "var={var}, dt={dt}");
+        assert!((mean / dt - 0.01).abs() < 2e-15);
+        assert!((re / dt + 0.08).abs() < 2e-15);
+        assert!((im / dt - 0.02).abs() < 2e-15);
+    }
+    let c = Dual2::<1>::from_value;
+    let sato = SatoProcess::new(BlackScholesLevy { sigma: c(0.2) }, c(0.75));
+    let end = Dual2::variable(1., 0);
+    let (_, var, _, _) = sato.increment_cumulants(c(0.), c(0.), c(1.), end).unwrap();
+    assert_eq!(var.val, 0.);
+    assert!((var.d1[0] - 0.06).abs() < 1e-15);
+    assert!((var.d2[0][0] - 0.03).abs() < 1e-15);
+}
+
+#[test]
+fn adjacent_jump_sato_increments_match_marginal_slopes() {
+    fn check<M: LevyModel<f64>, J: LevyModel<Dual<1>>>(model: M, jets: J) {
+        let c = Dual::<1>::from_value;
+        let sato = SatoProcess::new(model, 0.63);
+        let jets = SatoProcess::new(jets, c(0.63));
+        for start in [0.3_f64, 1.] {
+            let time = Dual::variable(start, 0);
+            let end = start.next_up();
+            let dt = end - start;
+            let (a, b, d, e) = sato.increment_cumulants(0.03, 0., start, end).unwrap();
+            let (re, im) = sato.increment_log_cf(1., 0.03, 0., start, end).unwrap();
+            let (j1, j2, j3, j4) = jets.cumulants(c(0.03), c(0.), time).unwrap();
+            let (jr, ji) = jets
+                .marginal_log_cf_shifted(c(1.), c(0.), c(0.03), c(0.), time)
+                .unwrap();
+            for (step, jet) in [(a, j1), (b, j2), (d, j3), (e, j4), (re, jr), (im, ji)] {
+                assert!(
+                    (step / dt - jet.d[0]).abs() < 3e-13,
+                    "got {}, expected {}",
+                    step / dt,
+                    jet.d[0]
+                );
+            }
+        }
+    }
+
+    let c = Dual::<1>::from_value;
+    check(
+        NormalInverseGaussian::pure_jump(14., -3.2, 0.42),
+        NormalInverseGaussian::pure_jump(c(14.), c(-3.2), c(0.42)),
+    );
+    check(
+        VarianceGamma {
+            theta: -0.12,
+            sigma: 0.18,
+            nu: 0.25,
+        },
+        VarianceGamma {
+            theta: c(-0.12),
+            sigma: c(0.18),
+            nu: c(0.25),
+        },
+    );
+    for y in [0.7, 1., 1.5] {
+        check(
+            CgmyProcess {
+                sigma: 0.,
+                m: 13.,
+                g: 5.,
+                c: 0.25,
+                y,
+            },
+            CgmyProcess {
+                sigma: c(0.),
+                m: c(13.),
+                g: c(5.),
+                c: c(0.25),
+                y: c(y),
+            },
+        );
+    }
+}
+
+#[test]
+fn custom_levy_model_keeps_the_marginal_sato_fallback() {
+    struct Custom(BlackScholesLevy);
+
+    impl LevyModel<f64> for Custom {
+        fn exponential_moment_is_finite(&self, beta: f64) -> Result<Option<bool>, &'static str> {
+            self.0.exponential_moment_is_finite(beta)
+        }
+        fn martingale_compensator(&self) -> f64 {
+            self.0.martingale_compensator()
+        }
+        fn char_exponent(&self, u: f64) -> (f64, f64) {
+            self.0.char_exponent(u)
+        }
+        fn char_exponent_shifted(&self, u: f64, eta: f64) -> (f64, f64) {
+            self.0.char_exponent_shifted(u, eta)
+        }
+        fn cumulants(&self, r: f64, q: f64, t: f64) -> (f64, f64, f64) {
+            self.0.cumulants(r, q, t)
+        }
+    }
+
+    let base = Custom(BlackScholesLevy { sigma: 0.2 });
+    assert!(base.centered_increment(0., 1., 1., 1.00001, 1e-5).is_none());
+    let sato = SatoProcess::new(base, 0.5);
+    let (a, b) = (1., 1.00001);
+    let (re, im) = sato.increment_log_cf(1., 0.03, 0., a, b).unwrap();
+    let (mean, var, _, _) = sato.increment_cumulants(0.03, 0., a, b).unwrap();
+    for (got, slope) in [(re, -0.02), (im, 0.01), (mean, 0.01), (var, 0.04)] {
+        assert!((got - slope * (b - a)).abs() < 2e-17);
+    }
+}
+
+#[test]
+fn one_period_sato_projection_resolves_the_gaussian_limit() {
+    for sigma in [1e-6, 3., 5.] {
+        let model = SatoProcess::new(BlackScholesLevy { sigma }, 0.5);
+        for option_type in [OptionType::Call, OptionType::Put] {
+            let expected =
+                black_scholes_price(100., 100., sigma, 1., 0., 0., option_type.is_call());
+            let forward = price_sato_forward_start_cliquet(
+                &model,
+                &ForwardStartCliquetSpec {
+                    spot: 100.,
+                    rate: 0.,
+                    div_yield: 0.,
+                    expiry: 1.,
+                    grid_power: 9,
+                    kind: ForwardStartCliquetKind::ForwardStart {
+                        t_start: 0.,
+                        relative_strike: 1.,
+                        option_type,
+                        spot_proportional: true,
+                    },
+                },
+            )
+            .unwrap();
+            let vanilla = price_sato_bproj_barrier_bermudan(
+                &model,
+                &BarrierBermudanSpec {
+                    spot: 100.,
+                    strike: 100.,
+                    rate: 0.,
+                    div_yield: 0.,
+                    expiry: 1.,
+                    option_type,
+                    barrier_kind: BarrierBermudanKind::None,
+                    exercise_style: ExerciseStyle::European,
+                    monitoring_dates: 1,
+                    grid_power: 9,
+                },
+            )
+            .unwrap();
+            for price in [forward.price, vanilla.price] {
+                assert!(
+                    (price - expected).abs() < 2e-8,
+                    "sigma={sigma} {option_type:?} got {price}, expected {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn remote_call_strikes_do_not_magnify_projection_mass_error() {
+    for sigma in [0.2, 5.] {
+        let base = BlackScholesLevy { sigma };
+        let model = SatoProcess::new(base, 0.5);
+        for strike in [1e12, 1e16, 1e20, 1e100] {
+            let expected = black_scholes_price(100., strike, sigma, 1., 0., 0., true);
+            let option_type = OptionType::Call;
+            let asian = ProjAsianSpec {
+                spot: 100.,
+                strike,
+                option_type,
+                rate: 0.,
+                div_yield: 0.,
+                expiry: 1.,
+                monitoring_dates: 1,
+                grid_power: 9,
+                include_spot_in_average: false,
+            };
+            let plain = price_sato_bproj_barrier_bermudan(
+                &model,
+                &BarrierBermudanSpec {
+                    spot: 100.,
+                    strike,
+                    option_type,
+                    rate: 0.,
+                    div_yield: 0.,
+                    expiry: 1.,
+                    barrier_kind: BarrierBermudanKind::None,
+                    exercise_style: ExerciseStyle::European,
+                    monitoring_dates: 1,
+                    grid_power: 9,
+                },
+            )
+            .unwrap();
+            for price in [
+                plain.price,
+                price_aproj_arithmetic_asian(&base, &asian).unwrap().price,
+                ql_levy::price_proj_geometric_asian(&base, &asian)
+                    .unwrap()
+                    .price,
+                price_sato_aproj_arithmetic_asian(&model, &asian)
+                    .unwrap()
+                    .price,
+            ] {
+                assert!(
+                    (price - expected).abs() < 2e-8,
+                    "sigma={sigma} K={strike:e} price={price} expected={expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unrepresentable_projection_moments_return_errors_before_grid_indexing() {
+    let bs = BlackScholesLevy { sigma: 0.2 };
+    let sato = SatoProcess::new(bs, 0.5);
+    for rate in [-1e25, 1e25] {
+        assert!(
+            ql_levy::project_levy_transition_density(&bs, rate, 0., 1., 6, ProjSplineOrder::Cubic)
+                .is_err()
+        );
+        let cliquet = ForwardStartCliquetSpec {
+            spot: 100.,
+            rate,
+            div_yield: 0.,
+            expiry: 1.,
+            grid_power: 6,
+            kind: ForwardStartCliquetKind::Cliquet {
+                reset_dates: 1,
+                local_floor: -0.1,
+                local_cap: 0.2,
+                global_floor: 0.,
+                global_cap: Some(0.2),
+                notional: 1.,
+            },
+        };
+        let asian = ProjAsianSpec {
+            spot: 100.,
+            strike: 100.,
+            rate,
+            div_yield: 0.,
+            expiry: 1.,
+            option_type: OptionType::Call,
+            monitoring_dates: 2,
+            grid_power: 6,
+            include_spot_in_average: false,
+        };
+        assert!(matches!(
+            price_sato_forward_start_cliquet(&sato, &cliquet),
+            Err(TimeChangedSatoError::NumericalFailure(_))
+        ));
+        assert!(matches!(
+            price_sato_aproj_arithmetic_asian(&sato, &asian),
+            Err(TimeChangedSatoError::NumericalFailure(_))
+        ));
+    }
+    let heston = TimeChangedLevy::heston(0.04, 1.8, 0.04, 0.5, -0.5);
+    for (rate, div_yield) in [(1e25, 0.), (-1e25, 0.), (-1e25, -1e25)] {
+        for option_type in [OptionType::Put, OptionType::Call] {
+            let bspec = BarrierBermudanSpec {
+                spot: 100.,
+                strike: 100.,
+                rate,
+                div_yield,
+                expiry: 1.,
+                option_type,
+                barrier_kind: BarrierBermudanKind::None,
+                exercise_style: ExerciseStyle::European,
+                monitoring_dates: 1,
+                grid_power: 6,
+            };
+            assert!(matches!(
+                price_sato_bproj_barrier_bermudan(&sato, &bspec),
+                Err(TimeChangedSatoError::NumericalFailure(_))
+            ));
+            assert!(matches!(
+                price_tclp_ctmc_bproj_barrier_bermudan(&heston, &bspec, 5),
+                Err(TimeChangedSatoError::NumericalFailure(_))
+            ));
+        }
+    }
+    let guard = TapeScope::guard_with_capacity(1024);
+    let volatility = TapeScope::with_active(|t| t.input(1e200));
+    let mark = TapeScope::with_active(|t| t.len());
+    let c = TapeVar::from_f64;
+    let base = NormalInverseGaussian::new(c(14.), c(-3.2), c(0.42), volatility);
+    assert!(matches!(
+        base.cumulants_4(c(0.), c(0.), c(1.)),
+        Err(TimeChangedSatoError::NumericalFailure(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), mark);
+
+    // Zero-leak TapeScope rollback on BPROJ validation & unrepresentable carry errors:
+    let s_in = TapeScope::with_active(|t| t.input(100.));
+    let mark_b = TapeScope::with_active(|t| t.len());
+    let sato_bs = SatoProcess::new(BlackScholesLevy { sigma: c(0.2) }, c(0.5));
+    let heston_t = TimeChangedLevy::heston(c(0.04), c(1.8), c(0.04), c(0.5), c(-0.5));
+    for bad_gp in [4usize, 15] {
+        let spec_gp = BarrierBermudanSpec {
+            spot: s_in,
+            strike: c(100.),
+            rate: c(0.03),
+            div_yield: c(0.01),
+            expiry: c(1.),
+            option_type: OptionType::Call,
+            barrier_kind: BarrierBermudanKind::None,
+            exercise_style: ExerciseStyle::European,
+            monitoring_dates: 2,
+            grid_power: bad_gp,
+        };
+        assert!(matches!(
+            price_sato_bproj_barrier_bermudan(&sato_bs, &spec_gp),
+            Err(TimeChangedSatoError::InvalidInput(_))
+        ));
+        assert_eq!(TapeScope::with_active(|t| t.len()), mark_b);
+        assert!(matches!(
+            price_tclp_ctmc_bproj_barrier_bermudan(&heston_t, &spec_gp, 5),
+            Err(TimeChangedSatoError::InvalidInput(_))
+        ));
+        assert_eq!(TapeScope::with_active(|t| t.len()), mark_b);
+    }
+    let tiny_var_spec = BarrierBermudanSpec {
+        spot: s_in,
+        strike: c(100.),
+        rate: c(0.03),
+        div_yield: c(0.01),
+        expiry: c(1.),
+        option_type: OptionType::Call,
+        barrier_kind: BarrierBermudanKind::None,
+        exercise_style: ExerciseStyle::European,
+        monitoring_dates: 2,
+        grid_power: 6,
+    };
+    let sato_tiny = SatoProcess::new(BlackScholesLevy { sigma: c(1e-12) }, c(0.5));
+    let tclp_tiny = TimeChangedLevy::unleveraged(
+        BlackScholesLevy { sigma: c(1e-12) },
+        CirClockParams::new(c(1.), c(2.), c(1.), c(0.)),
+    );
+    assert!(matches!(
+        price_sato_bproj_barrier_bermudan(&sato_tiny, &tiny_var_spec),
+        Err(TimeChangedSatoError::InvalidModel(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), mark_b);
+    assert!(matches!(
+        price_tclp_ctmc_bproj_barrier_bermudan(&tclp_tiny, &tiny_var_spec, 5),
+        Err(TimeChangedSatoError::InvalidModel(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), mark_b);
+    let huge_r_spec = BarrierBermudanSpec {
+        rate: c(1e25),
+        div_yield: c(0.),
+        option_type: OptionType::Put,
+        monitoring_dates: 1,
+        ..tiny_var_spec
+    };
+    assert!(matches!(
+        price_tclp_ctmc_bproj_barrier_bermudan(&heston_t, &huge_r_spec, 5),
+        Err(TimeChangedSatoError::NumericalFailure(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), mark_b);
+    drop(guard);
+}
+
+#[test]
+fn adjacent_sato_increments_retain_the_distance_to_the_stock_moment_boundary() {
+    // At gamma=1/2, sqrt(next_down(1)) rounds to one. Reference values
+    // use the two unrounded scales in the raw log MGFs at 100 digits.
+    fn check(model: impl LevyModel<f64>, expected: [f64; 4]) {
+        let sato = SatoProcess::new(model, 0.5);
+        let t = 1.0_f64.next_down();
+        let (mean, variance, _, _) = sato.increment_cumulants(0., 0., t, 1.).unwrap();
+        let (re, im) = sato.increment_log_cf(1., 0., 0., t, 1.).unwrap();
+        for (value, oracle) in [mean, variance, re, im].into_iter().zip(expected) {
+            assert!(
+                (value / oracle - 1.).abs() < 3e-13,
+                "got {value:e}, expected {oracle:e}"
+            );
+        }
+    }
+    check(
+        VarianceGamma {
+            sigma: 0.,
+            nu: 1.,
+            theta: 1.0_f64.next_down(),
+        },
+        [
+            -0.405_465_108_108_164_3,
+            1.110_223_024_625_156_3e-16,
+            -2.775_557_561_562_891e-17,
+            -0.405_465_108_108_164_33,
+        ],
+    );
+    check(
+        NormalInverseGaussian::pure_jump(3.0_f64.next_up(), 2., 0.2),
+        [
+            -6.262_451_282_292_951e-10,
+            1.787_424_590_338_036e-17,
+            -6.353_123_122_255_451_4e-18,
+            -6.262_451_314_435_607e-10,
+        ],
+    );
+    check(
+        CgmyProcess {
+            sigma: 0.1,
+            g: 2.,
+            m: 1.0_f64.next_up(),
+            c: 0.05,
+            y: 0.7,
+        },
+        [
+            -3.983_949_667_533_383e-13,
+            8.115_491_934_986_915e-18,
+            -3.206_358_008_151_570_7e-18,
+            -3.983_957_084_619_58e-13,
+        ],
+    );
+}
+
+#[test]
+fn nig_diffusion_exponent_and_increment_survive_extreme_sigma_u_product() {
+    let pure_diff = NormalInverseGaussian::new(15.0_f64, -2.0, 0.0, 1e-160);
+    let (re, im) = pure_diff.char_exponent_shifted(1e160, 0.0);
+    assert!((re + 0.5).abs() < 1e-15, "got ({re:e}, {im:e})");
+    assert_eq!(im, 0.0);
+    let (re_s, im_s) = pure_diff.char_exponent_shifted(1e160, 2e160);
+    assert!((re_s - 1.5).abs() < 1e-15, "got ({re_s:e}, {im_s:e})");
+    assert!((im_s - 2.0).abs() < 1e-15, "got ({re_s:e}, {im_s:e})");
+    let (inc_re, inc_im) = pure_diff
+        .centered_increment(1e160, 0.0, 0.5, 1.0, 0.5)
+        .unwrap();
+    assert!(
+        (inc_re + 0.375).abs() < 1e-15,
+        "got ({inc_re:e}, {inc_im:e})"
+    );
+    assert_eq!(inc_im, 0.0);
+
+    // Non-zero delta with sigma < 1e-155 and large u: diffusion must not underflow to 0.
+    let mixed = NormalInverseGaussian::new(15.0_f64, -2.0, 1e-250, 1e-160);
+    let (m_re, m_im) = mixed.char_exponent_shifted(1e100, 0.0);
+    assert!(
+        (m_re / -0.5e-120 - 1.0).abs() < 1e-14,
+        "got ({m_re:e}, {m_im:e})"
+    );
+    let (mi_re, mi_im) = mixed.centered_increment(1e100, 0.0, 0.5, 1.0, 0.5).unwrap();
+    assert!(
+        (mi_re / -0.375e-120 - 1.0).abs() < 1e-14,
+        "got ({mi_re:e}, {mi_im:e})"
+    );
+
+    // Active Dual derivative on tiny sigma with huge u stays finite and exact.
+    let c = Dual::<1>::from_value;
+    let ad = NormalInverseGaussian::new(c(15.0), c(-2.0), c(0.0), Dual::variable(1e-160, 0));
+    let (ad_re, ad_im) = ad.char_exponent_shifted(c(1e160), c(0.0));
+    assert!((ad_re.val + 0.5).abs() < 1e-15);
+    assert!((ad_re.d[0] / -1e160 - 1.0).abs() < 1e-14);
+    assert_eq!(ad_im.val, 0.0);
+}
+
+#[test]
+fn sato_nig_diffusion_scales_both_endpoints_before_squaring() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let (a, b, u, sigma) = (1e50 - 1e45, 1e50, 1e-15, 1e-150);
+    let sato = SatoProcess::new(
+        NormalInverseGaussian::new(c(1e51), c(0.), c(0.), D::variable(sigma, 0)),
+        c(1.),
+    );
+    let (re, im) = sato
+        .increment_log_cf(c(u), c(0.), c(0.), c(a), c(b))
+        .unwrap();
+    let ds2 = (b - a) * (b + a);
+    for (x, z) in [(re, -u * u), (im, -u)] {
+        let gamma = z * ds2;
+        assert!(
+            (x.val / (gamma * sigma * sigma * 0.5) - 1.).abs() < 1e-12,
+            "{x:?}"
+        );
+        assert!((x.d1[0] / (gamma * sigma) - 1.).abs() < 1e-12);
+        assert!((x.d2[0][0] / gamma - 1.).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn nig_mixed_large_frequency_resolves_both_jumps_and_diffusion() {
+    type D = Dual<2>;
+    let c = D::from_value;
+    // When u dominates alpha the jump exponent approaches
+    // delta * (-u + sqrt(alpha² - beta²) + i beta).
+    for (alpha, u) in [(15., 1e160), (200., 1e160), (1e60, 1e210)] {
+        let delta = D::variable(1. / u, 0);
+        let sigma = D::variable(1. / u, 1);
+        let model = NormalInverseGaussian::new(c(alpha), c(-2.), delta, sigma);
+        let (re, im) = model.char_exponent(c(u));
+        assert!((re.val + 1.5).abs() < 1e-14, "{re:?}");
+        assert!((im.val * u / -2. - 1.).abs() < 1e-14, "{im:?}");
+        assert!((re.d[0] / -u - 1.).abs() < 1e-14);
+        assert!((re.d[1] / -u - 1.).abs() < 1e-14);
+        assert!((im.d[0] + 2.).abs() < 1e-14, "{im:?}");
+        let m = SatoProcess::new(model, c(1.));
+        let (mre, _) = m
+            .marginal_log_cf_shifted(c(u), c(0.), c(0.), c(0.), c(1.))
+            .unwrap();
+        assert!((mre.val + 1.5).abs() < 1e-14, "{mre:?}");
+        let a = 1. - 1e-6;
+        let (ire, _) = m.increment_log_cf(c(u), c(0.), c(0.), c(a), c(1.)).unwrap();
+        assert!(
+            (ire.val / (a - 1.) - (1. + (a + 1.) * 0.5)).abs() < 1e-13,
+            "{ire:?}"
+        );
+        assert!((ire.d[0] / ((a - 1.) * u) - 1.).abs() < 1e-13);
+        assert!((ire.d[1] / ((a - 1.) * u) - (a + 1.)).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn concentrated_nig_retains_variance_when_frequency_over_alpha_underflows() {
+    // At fixed variance one, higher cumulants vanish as alpha^(2-n).
+    let alpha = 1e300;
+    let u = 1e-30;
+    let model = NormalInverseGaussian::pure_jump(alpha, -0.5 * alpha, alpha * 0.75_f64.powf(1.5));
+    let (re, im) = model.char_exponent(u);
+    assert!((re / (-0.5 * u * u) - 1.).abs() < 1e-14, "{re:e}");
+    assert!((im / (-0.375 * alpha * u) - 1.).abs() < 1e-14, "{im:e}");
+    let (re, _) = model.centered_exponent(u, 0.).unwrap();
+    assert!((re / (-0.5 * u * u) - 1.).abs() < 1e-14, "{re:e}");
+}
+
+#[test]
+fn sato_nig_gaussian_drift_survives_tiny_variance_at_large_frequency() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let u = 1e170;
+    let sigma = D::variable(1., 0) * 1e-170;
+    let sato = SatoProcess::new(
+        NormalInverseGaussian::new(c(15.), c(-2.), c(0.), sigma),
+        c(1.),
+    );
+    for eta in [0., 1.] {
+        let (re, im) = sato
+            .marginal_log_cf_shifted(c(u), c(eta), c(0.), c(0.), c(1.))
+            .unwrap();
+        assert!((re.val + 0.5).abs() < 1e-14);
+        assert!((im.val * u - (eta - 0.5)).abs() < 1e-14, "{im:?}");
+    }
+    for a in [0., 0.4, 1. - 1e-6] {
+        let (re, im) = sato
+            .increment_log_cf(c(u), c(0.), c(0.), c(a), c(1.))
+            .unwrap();
+        let target = (a - 1.) * (a + 1.) * 0.5;
+        for (x, y) in [(re, target), (im, target / u)] {
+            assert!((x.val / y - 1.).abs() < 1e-13, "{x:?}");
+            assert!((x.d1[0] / y - 2.).abs() < 1e-13);
+            assert!((x.d2[0][0] / y - 2.).abs() < 1e-13);
+        }
+    }
+}
+
+#[test]
+fn sato_and_tclp_bproj_resolve_extreme_gaussian_barriers_and_bermudans() {
+    let near = |got: f64, expected: f64, tol: f64, label: &str| {
+        assert!(
+            (got - expected).abs() <= tol,
+            "{label}: got={got:.12e}, expected={expected:.12e}, diff={:.3e} > tol={tol:.3e}",
+            (got - expected).abs()
+        );
+    };
+
+    // 1. Extreme Gaussian volatility sweep: sigma in [1e-6, 0.2, 3.0, 5.0] across
+    //    UpAndIn (S=K=H=100 == Black), DownAndOut { barrier: 80. }, UpAndOut + UpAndIn parity,
+    //    European & Bermudan, and remote barrier H = 1e100.
+    for sigma in [1e-6, 0.2, 3.0, 5.0] {
+        let bs = BlackScholesLevy { sigma };
+        let sato_half = SatoProcess::new(bs, 0.5);
+        let tclp_flat = TimeChangedLevy::unleveraged(bs, CirClockParams::new(1.0, 2.0, 1.0, 0.0));
+
+        // 1a. Single-fixing UpAndIn Call at S = K = H = 100 (exact Black-Scholes identity):
+        let bs_atm = black_scholes_price(100.0, 100.0, sigma, 1.0, 0.0, 0.0, true);
+        let ui_spec = BarrierBermudanSpec {
+            spot: 100.0,
+            strike: 100.0,
+            rate: 0.0,
+            div_yield: 0.0,
+            expiry: 1.0,
+            option_type: OptionType::Call,
+            barrier_kind: BarrierBermudanKind::UpAndIn { barrier: 100.0 },
+            exercise_style: ExerciseStyle::European,
+            monitoring_dates: 1,
+            grid_power: 9,
+        };
+        let p_sato = price_sato_bproj_barrier_bermudan(&sato_half, &ui_spec)
+            .unwrap()
+            .price;
+        let p_tclp = price_tclp_ctmc_bproj_barrier_bermudan(&tclp_flat, &ui_spec, 5)
+            .unwrap()
+            .price;
+        near(p_sato, bs_atm, 2e-7 * bs_atm + 5e-14, "Sato UpAndIn ATM");
+        near(p_tclp, bs_atm, 2e-7 * bs_atm + 5e-14, "TCLP UpAndIn ATM");
+
+        // 1b. Multi-date DownAndOut { barrier: 80. } (European & Bermudan) and UpAndOut + UpAndIn parity:
+        let (r, q, t) = (0.03, 0.01, 1.0);
+        let bs_eur = black_scholes_price(100.0, 100.0, sigma, t, r, q, true);
+        let do_eur_spec = BarrierBermudanSpec {
+            spot: 100.0,
+            strike: 100.0,
+            rate: r,
+            div_yield: q,
+            expiry: t,
+            option_type: OptionType::Call,
+            barrier_kind: BarrierBermudanKind::DownAndOut { barrier: 80.0 },
+            exercise_style: ExerciseStyle::European,
+            monitoring_dates: 4,
+            grid_power: 10,
+        };
+        let do_berm_spec = BarrierBermudanSpec {
+            exercise_style: ExerciseStyle::Bermudan,
+            ..do_eur_spec
+        };
+        let do_sato_e = price_sato_bproj_barrier_bermudan(&sato_half, &do_eur_spec)
+            .unwrap()
+            .price;
+        let do_tclp_e = price_tclp_ctmc_bproj_barrier_bermudan(&tclp_flat, &do_eur_spec, 5)
+            .unwrap()
+            .price;
+        let do_sato_b = price_sato_bproj_barrier_bermudan(&sato_half, &do_berm_spec)
+            .unwrap()
+            .price;
+        let do_tclp_b = price_tclp_ctmc_bproj_barrier_bermudan(&tclp_flat, &do_berm_spec, 5)
+            .unwrap()
+            .price;
+        near(do_sato_e, do_tclp_e, 1e-8, "DownAndOut Eur Sato vs TCLP");
+        near(do_sato_b, do_tclp_b, 1e-8, "DownAndOut Berm Sato vs TCLP");
+        assert!(do_sato_e >= -1e-12 && do_sato_e <= bs_eur + 1e-5);
+        assert!(do_sato_b + 1e-5 >= do_sato_e);
+        if sigma == 1e-6 {
+            near(do_sato_e, bs_eur, 1e-9, "Narrow DownAndOut == BS");
+        }
+
+        let uo_spec = BarrierBermudanSpec {
+            barrier_kind: BarrierBermudanKind::UpAndOut { barrier: 110.0 },
+            ..do_eur_spec
+        };
+        let ui_multi_spec = BarrierBermudanSpec {
+            barrier_kind: BarrierBermudanKind::UpAndIn { barrier: 110.0 },
+            ..do_eur_spec
+        };
+        let uo_s = price_sato_bproj_barrier_bermudan(&sato_half, &uo_spec)
+            .unwrap()
+            .price;
+        let ui_s = price_sato_bproj_barrier_bermudan(&sato_half, &ui_multi_spec)
+            .unwrap()
+            .price;
+        let uo_t = price_tclp_ctmc_bproj_barrier_bermudan(&tclp_flat, &uo_spec, 5)
+            .unwrap()
+            .price;
+        let ui_t = price_tclp_ctmc_bproj_barrier_bermudan(&tclp_flat, &ui_multi_spec, 5)
+            .unwrap()
+            .price;
+        near(uo_s + ui_s, bs_eur, 2e-5 * bs_eur + 1e-10, "Sato UO+UI==BS");
+        near(uo_t + ui_t, bs_eur, 2e-5 * bs_eur + 1e-10, "TCLP UO+UI==BS");
+
+        // 1c. Remote barrier H = 1e100 (European & Bermudan):
+        for style in [ExerciseStyle::European, ExerciseStyle::Bermudan] {
+            let van_spec = BarrierBermudanSpec {
+                barrier_kind: BarrierBermudanKind::None,
+                exercise_style: style,
+                grid_power: 9,
+                ..do_eur_spec
+            };
+            let van_s = price_sato_bproj_barrier_bermudan(&sato_half, &van_spec)
+                .unwrap()
+                .price;
+            let ui_rem = price_sato_bproj_barrier_bermudan(
+                &sato_half,
+                &BarrierBermudanSpec {
+                    barrier_kind: BarrierBermudanKind::UpAndIn { barrier: 1e100 },
+                    ..van_spec
+                },
+            )
+            .unwrap()
+            .price;
+            let uo_rem = price_sato_bproj_barrier_bermudan(
+                &sato_half,
+                &BarrierBermudanSpec {
+                    barrier_kind: BarrierBermudanKind::UpAndOut { barrier: 1e100 },
+                    ..van_spec
+                },
+            )
+            .unwrap()
+            .price;
+            let ui_rem_t = price_tclp_ctmc_bproj_barrier_bermudan(
+                &tclp_flat,
+                &BarrierBermudanSpec {
+                    barrier_kind: BarrierBermudanKind::UpAndIn { barrier: 1e100 },
+                    ..van_spec
+                },
+                5,
+            )
+            .unwrap()
+            .price;
+            let uo_rem_t = price_tclp_ctmc_bproj_barrier_bermudan(
+                &tclp_flat,
+                &BarrierBermudanSpec {
+                    barrier_kind: BarrierBermudanKind::UpAndOut { barrier: 1e100 },
+                    ..van_spec
+                },
+                5,
+            )
+            .unwrap()
+            .price;
+            near(ui_rem, 0.0, 1e-7, "Remote H=1e100 Sato UI ~ 0");
+            near(ui_rem_t, 0.0, 1e-7, "Remote H=1e100 TCLP UI ~ 0");
+            near(
+                uo_rem,
+                van_s,
+                1e-5 * van_s + 1e-10,
+                "Remote H=1e100 Sato UO ~ van",
+            );
+            near(
+                uo_rem_t,
+                van_s,
+                1e-5 * van_s + 1e-10,
+                "Remote H=1e100 TCLP UO ~ van",
+            );
+        }
+    }
+
+    // 2. Dual2 vega & vomma at sigma = 1e-6 and sigma = 3.0 (Sato & TCLP):
+    let c = Dual2::<1>::from_value;
+    for sigma in [1e-6, 3.0] {
+        let vol = Dual2::variable(sigma, 0);
+        let bs_ad = BlackScholesLevy { sigma: vol };
+        let sato_ad = SatoProcess::new(bs_ad, c(0.5));
+        let tclp_ad = TimeChangedLevy::unleveraged(
+            bs_ad,
+            CirClockParams::new(c(1.0), c(2.0), c(1.0), c(0.0)),
+        );
+        let spec_ad = BarrierBermudanSpec {
+            spot: c(100.0),
+            strike: c(100.0),
+            rate: c(0.0),
+            div_yield: c(0.0),
+            expiry: c(1.0),
+            option_type: OptionType::Call,
+            barrier_kind: BarrierBermudanKind::UpAndIn { barrier: c(100.0) },
+            exercise_style: ExerciseStyle::European,
+            monitoring_dates: 1,
+            grid_power: 9,
+        };
+        let bs_ref = black_scholes_price(c(100.0), c(100.0), vol, c(1.0), c(0.0), c(0.0), true);
+        for got in [
+            price_sato_bproj_barrier_bermudan(&sato_ad, &spec_ad)
+                .unwrap()
+                .price,
+            price_tclp_ctmc_bproj_barrier_bermudan(&tclp_ad, &spec_ad, 5)
+                .unwrap()
+                .price,
+        ] {
+            near(got.val, bs_ref.val, 2e-7 * bs_ref.val + 5e-14, "Dual2 val");
+            near(got.d1[0], bs_ref.d1[0], 5e-7, "Dual2 vega");
+            near(got.d2[0][0], bs_ref.d2[0][0], 2e-5, "Dual2 vomma");
+        }
+    }
+
+    // 3. Sato gamma in {0.5, 0.7} + active Dual2 gamma = 0.5 at T = 1.5 (non-unit expiry so d/dgamma != 0):
+    for gamma in [0.5_f64, 0.7] {
+        for sigma in [1e-6, 3.0] {
+            let sato = SatoProcess::new(BlackScholesLevy { sigma }, gamma);
+            let t = 1.5_f64;
+            let sig_eff = sigma * t.powf(gamma - 0.5);
+            let bs_eff = black_scholes_price(100.0, 100.0, sig_eff, t, 0.03, 0.01, true);
+            let base_spec = BarrierBermudanSpec {
+                spot: 100.0,
+                strike: 100.0,
+                rate: 0.03,
+                div_yield: 0.01,
+                expiry: t,
+                option_type: OptionType::Call,
+                barrier_kind: BarrierBermudanKind::UpAndOut { barrier: 112.0 },
+                exercise_style: ExerciseStyle::European,
+                monitoring_dates: 4,
+                grid_power: 10,
+            };
+            let uo = price_sato_bproj_barrier_bermudan(&sato, &base_spec)
+                .unwrap()
+                .price;
+            let ui = price_sato_bproj_barrier_bermudan(
+                &sato,
+                &BarrierBermudanSpec {
+                    barrier_kind: BarrierBermudanKind::UpAndIn { barrier: 112.0 },
+                    ..base_spec
+                },
+            )
+            .unwrap()
+            .price;
+            near(uo + ui, bs_eff, 3e-5 * bs_eff + 1e-10, "Sato gamma parity");
+        }
+    }
+    {
+        // Active Dual2 gamma = 0.5 on both M = 1 (Tier 1 SatoSingleStepLevy) and M = 4 (Tier 2):
+        let t_val = 1.5_f64;
+        let gamma_ad = Dual2::variable(0.5, 0);
+        let sato_g = SatoProcess::new(BlackScholesLevy { sigma: c(0.25) }, gamma_ad);
+        let spec_1 = BarrierBermudanSpec {
+            spot: c(100.0),
+            strike: c(100.0),
+            rate: c(0.0),
+            div_yield: c(0.0),
+            expiry: c(t_val),
+            option_type: OptionType::Call,
+            barrier_kind: BarrierBermudanKind::UpAndIn { barrier: c(100.0) },
+            exercise_style: ExerciseStyle::European,
+            monitoring_dates: 1,
+            grid_power: 9,
+        };
+        let got_1 = price_sato_bproj_barrier_bermudan(&sato_g, &spec_1)
+            .unwrap()
+            .price;
+        let sig_eff_ad = c(0.25) * c(t_val).pow(gamma_ad - c(0.5));
+        let ref_1 = black_scholes_price(
+            c(100.0),
+            c(100.0),
+            sig_eff_ad,
+            c(t_val),
+            c(0.0),
+            c(0.0),
+            true,
+        );
+        near(got_1.val, ref_1.val, 1e-9, "Active gamma=0.5 M=1 val");
+        near(got_1.d1[0], ref_1.d1[0], 1e-7, "Active gamma=0.5 M=1 d1");
+        near(
+            got_1.d2[0][0],
+            ref_1.d2[0][0],
+            1e-5,
+            "Active gamma=0.5 M=1 d2",
+        );
+
+        let spec_4 = BarrierBermudanSpec {
+            barrier_kind: BarrierBermudanKind::DownAndOut { barrier: c(85.0) },
+            monitoring_dates: 4,
+            ..spec_1
+        };
+        let got_4 = price_sato_bproj_barrier_bermudan(&sato_g, &spec_4)
+            .unwrap()
+            .price;
+        let h_g = 1e-5;
+        let eval_g = |g: f64| {
+            price_sato_bproj_barrier_bermudan(
+                &SatoProcess::new(BlackScholesLevy { sigma: 0.25 }, g),
+                &BarrierBermudanSpec {
+                    spot: 100.0,
+                    strike: 100.0,
+                    rate: 0.0,
+                    div_yield: 0.0,
+                    expiry: t_val,
+                    option_type: OptionType::Call,
+                    barrier_kind: BarrierBermudanKind::DownAndOut { barrier: 85.0 },
+                    exercise_style: ExerciseStyle::European,
+                    monitoring_dates: 4,
+                    grid_power: 9,
+                },
+            )
+            .unwrap()
+            .price
+        };
+        let p0 = eval_g(0.5);
+        let fd_g = (eval_g(0.5 + h_g) - eval_g(0.5 - h_g)) / (2.0 * h_g);
+        near(got_4.val, p0, 1e-9, "Active gamma=0.5 M=4 val");
+        near(got_4.d1[0], fd_g, 1e-4, "Active gamma=0.5 M=4 d1 vs FD");
+    }
+
+    // 4. TCLP nonflat v0 = 1.44, theta = 0.64 at xi = 0 + active Dual2 xi = 0 matching f64 primal:
+    {
+        let (v0, kappa, theta, t) = (1.44_f64, 2.0, 0.64, 1.0);
+        let clock = CirClockParams::new(v0, kappa, theta, 0.0);
+        let avg_y = clock.expected_integrated_clock(t) / t;
+        for sigma in [1e-6, 0.2, 3.0] {
+            let model = TimeChangedLevy::unleveraged(BlackScholesLevy { sigma }, clock);
+            let sig_eff = sigma * avg_y.sqrt();
+            let bs_eff = black_scholes_price(100.0, 100.0, sig_eff, t, 0.03, 0.01, true);
+            let do_spec = BarrierBermudanSpec {
+                spot: 100.0,
+                strike: 100.0,
+                rate: 0.03,
+                div_yield: 0.01,
+                expiry: t,
+                option_type: OptionType::Call,
+                barrier_kind: BarrierBermudanKind::DownAndOut { barrier: 80.0 },
+                exercise_style: ExerciseStyle::European,
+                monitoring_dates: 4,
+                grid_power: 10,
+            };
+            let p_do = price_tclp_ctmc_bproj_barrier_bermudan(&model, &do_spec, 5)
+                .unwrap()
+                .price;
+            let p_di = price_tclp_ctmc_bproj_barrier_bermudan(
+                &model,
+                &BarrierBermudanSpec {
+                    barrier_kind: BarrierBermudanKind::DownAndIn { barrier: 80.0 },
+                    ..do_spec
+                },
+                5,
+            )
+            .unwrap()
+            .price;
+            near(
+                p_do + p_di,
+                bs_eff,
+                3e-5 * bs_eff + 1e-10,
+                "Nonflat xi=0 TCLP DO+DI == BS(sigma_eff)",
+            );
+        }
+
+        // Active Dual2 xi = 0.0 on nonflat v0 = 1.44, theta = 0.64 matches f64 primal exactly:
+        let model_f64 = TimeChangedLevy::new(
+            BlackScholesLevy { sigma: 0.0 },
+            CirClockParams::new(v0, kappa, theta, 0.0),
+            0.25,
+            -0.5,
+        );
+        let model_ad = TimeChangedLevy::new(
+            BlackScholesLevy { sigma: c(0.0) },
+            CirClockParams::new(c(v0), c(kappa), c(theta), Dual2::variable(0.0, 0)),
+            c(0.25),
+            c(-0.5),
+        );
+        for md in [1usize, 4] {
+            let f64_p = price_tclp_ctmc_bproj_barrier_bermudan(
+                &model_f64,
+                &BarrierBermudanSpec {
+                    spot: 100.0,
+                    strike: 100.0,
+                    rate: 0.03,
+                    div_yield: 0.01,
+                    expiry: t,
+                    option_type: OptionType::Call,
+                    barrier_kind: BarrierBermudanKind::DownAndOut { barrier: 85.0 },
+                    exercise_style: ExerciseStyle::European,
+                    monitoring_dates: md,
+                    grid_power: 8,
+                },
+                7,
+            )
+            .unwrap()
+            .price;
+            let ad_p = price_tclp_ctmc_bproj_barrier_bermudan(
+                &model_ad,
+                &BarrierBermudanSpec {
+                    spot: c(100.0),
+                    strike: c(100.0),
+                    rate: c(0.03),
+                    div_yield: c(0.01),
+                    expiry: c(t),
+                    option_type: OptionType::Call,
+                    barrier_kind: BarrierBermudanKind::DownAndOut { barrier: c(85.0) },
+                    exercise_style: ExerciseStyle::European,
+                    monitoring_dates: md,
+                    grid_power: 8,
+                },
+                7,
+            )
+            .unwrap()
+            .price;
+            near(ad_p.val, f64_p, 1e-7, "Active xi=0 Dual2 primal vs f64");
+            assert!(
+                ad_p.d1[0].is_finite() && ad_p.d2[0][0].is_finite(),
+                "Active xi=0 Dual2 derivatives must be finite: {ad_p:?}"
+            );
+        }
+
+        // Narrow stochastic-clock Heston (v0=theta=1e-12, xi=1e-14): no 0.6 log-width floor!
+        let narrow_sv = TimeChangedLevy::heston(1e-12, 2.0, 1e-12, 1e-14, -0.5);
+        let narrow_p = price_tclp_ctmc_bproj_barrier_bermudan(
+            &narrow_sv,
+            &BarrierBermudanSpec {
+                spot: 100.0,
+                strike: 100.0,
+                rate: 0.0,
+                div_yield: 0.0,
+                expiry: 1.0,
+                option_type: OptionType::Call,
+                barrier_kind: BarrierBermudanKind::UpAndIn { barrier: 100.0 },
+                exercise_style: ExerciseStyle::European,
+                monitoring_dates: 2,
+                grid_power: 9,
+            },
+            5,
+        )
+        .unwrap()
+        .price;
+        let bs_narrow = black_scholes_price(100.0, 100.0, 1e-6, 1.0, 0.0, 0.0, true);
+        assert!(
+            narrow_p > 0.0 && narrow_p <= bs_narrow + 1e-8,
+            "Narrow stochastic-clock Heston must resolve 1e-6 scale without 0.6 floor: {narrow_p}"
+        );
+    }
+
+    // 5. q > 0 wide Bermudan Calls:
+    //    (a) r = 0.03, q = 0.08, sigma in [3.0, 5.0], M = 4 across all 5 barrier kinds
+    //    (b) r = 0.12, q = 0.05, sigma = 0.35 checking 16.23569 (including Tier 3 parity_call Case I!)
+    //    (c) active q = Dual2::variable(0.0, 0) on Kou Bermudan Call (zero right-wing corruption!)
+    for sigma in [3.0_f64, 5.0] {
+        let sato = SatoProcess::new(BlackScholesLevy { sigma }, 0.5);
+        let tclp_det = TimeChangedLevy::unleveraged(
+            BlackScholesLevy { sigma },
+            CirClockParams::new(1.0, 2.0, 1.0, 0.0),
+        );
+        let bs_eur = black_scholes_price(100.0, 100.0, sigma, 1.0, 0.03, 0.08, true);
+        let kinds = [
+            BarrierBermudanKind::None,
+            BarrierBermudanKind::DownAndOut { barrier: 80.0 },
+            BarrierBermudanKind::UpAndOut { barrier: 120.0 },
+            BarrierBermudanKind::DownAndIn { barrier: 80.0 },
+            BarrierBermudanKind::UpAndIn { barrier: 120.0 },
+        ];
+        let mut sato_prices = [0.0_f64; 5];
+        for (idx, kind) in kinds.into_iter().enumerate() {
+            let spec = BarrierBermudanSpec {
+                spot: 100.0,
+                strike: 100.0,
+                rate: 0.03,
+                div_yield: 0.08,
+                expiry: 1.0,
+                option_type: OptionType::Call,
+                barrier_kind: kind,
+                exercise_style: ExerciseStyle::Bermudan,
+                monitoring_dates: 4,
+                grid_power: 10,
+            };
+            let ps = price_sato_bproj_barrier_bermudan(&sato, &spec)
+                .unwrap()
+                .price;
+            let pt = price_tclp_ctmc_bproj_barrier_bermudan(&tclp_det, &spec, 5)
+                .unwrap()
+                .price;
+            assert!(
+                (-1e-9..=100.0 + 1e-6).contains(&ps),
+                "Wide q>0 Bermudan Call out of bounds for {kind:?} (sigma={sigma}): {ps}"
+            );
+            near(ps, pt, 1e-7, "Wide q>0 Bermudan Call Sato vs TCLP");
+            sato_prices[idx] = ps;
+        }
+        assert!(
+            sato_prices[0] > bs_eur + 0.05,
+            "Wide q=0.08 > r=0.03 Bermudan Call must exceed European: berm={}, eur={bs_eur}",
+            sato_prices[0]
+        );
+        for &p in &sato_prices[1..] {
+            assert!(
+                p <= sato_prices[0] + 1e-5,
+                "Barrier Bermudan <= vanilla Bermudan"
+            );
+        }
+    }
+    {
+        // r = 0.12, q = 0.05, sigma = 0.35, S = K = 100, T = 1, M = 4 checking ~16.23569
+        // on both Black-Scholes and a wide-tail Kou proxy that enters Tier 3 parity_call Case I:
+        let spec_r12 = BarrierBermudanSpec {
+            spot: 100.0,
+            strike: 100.0,
+            rate: 0.12,
+            div_yield: 0.05,
+            expiry: 1.0,
+            option_type: OptionType::Call,
+            barrier_kind: BarrierBermudanKind::None,
+            exercise_style: ExerciseStyle::Bermudan,
+            monitoring_dates: 4,
+            grid_power: 10,
+        };
+        let bs_sato = SatoProcess::new(BlackScholesLevy { sigma: 0.35 }, 0.5);
+        let p_bs = price_sato_bproj_barrier_bermudan(&bs_sato, &spec_r12)
+            .unwrap()
+            .price;
+        near(
+            p_bs,
+            16.23569,
+            2e-4,
+            "BS r=0.12 q=0.05 sigma=0.35 Bermudan Call",
+        );
+
+        // Rare-jump wide-kurtosis Kou (sigma = 0.35, lambda_j = 1e-6, eta2 = 0.193 => dx*(cap+2) > limit):
+        let kou_wide = KouJumpDiffusion {
+            sigma: 0.35,
+            lambda_j: 1e-6,
+            p_up: 0.0,
+            eta1: 2.0,
+            eta2: 0.193,
+        };
+        let p_kou_case1 = price_sato_bproj_barrier_bermudan(
+            &SatoProcess::new(kou_wide, 0.5),
+            &BarrierBermudanSpec {
+                grid_power: 11,
+                ..spec_r12
+            },
+        )
+        .unwrap()
+        .price;
+        near(
+            p_kou_case1,
+            16.23569,
+            5e-4,
+            "Tier-3 parity_call Case-I r=0.12 q=0.05 Bermudan Call",
+        );
+
+        // Active q = Dual2::variable(0.0, 0) on heavy-tail Kou Bermudan Call (r = 0.03 and r = 0.0):
+        let kou_ad = KouJumpDiffusion {
+            sigma: c(0.2),
+            p_up: c(0.4),
+            eta1: c(1.01),
+            eta2: c(10.0),
+            lambda_j: c(0.25),
+        };
+        let sato_kou_ad = SatoProcess::new(kou_ad, c(0.5));
+        for r_val in [0.03_f64, 0.0] {
+            let eur_q0 = price_sato_bproj_barrier_bermudan(
+                &sato_kou_ad,
+                &BarrierBermudanSpec {
+                    spot: c(100.0),
+                    strike: c(100.0),
+                    rate: c(r_val),
+                    div_yield: Dual2::variable(0.0, 0),
+                    expiry: c(1.0),
+                    option_type: OptionType::Call,
+                    barrier_kind: BarrierBermudanKind::None,
+                    exercise_style: ExerciseStyle::European,
+                    monitoring_dates: 4,
+                    grid_power: 9,
+                },
+            )
+            .unwrap()
+            .price;
+            let berm_q0 = price_sato_bproj_barrier_bermudan(
+                &sato_kou_ad,
+                &BarrierBermudanSpec {
+                    spot: c(100.0),
+                    strike: c(100.0),
+                    rate: c(r_val),
+                    div_yield: Dual2::variable(0.0, 0),
+                    expiry: c(1.0),
+                    option_type: OptionType::Call,
+                    barrier_kind: BarrierBermudanKind::None,
+                    exercise_style: ExerciseStyle::Bermudan,
+                    monitoring_dates: 4,
+                    grid_power: 9,
+                },
+            )
+            .unwrap()
+            .price;
+            near(
+                berm_q0.val,
+                eur_q0.val,
+                1e-11,
+                "Active q=0 Kou Berm == Eur val",
+            );
+            near(
+                berm_q0.d1[0],
+                eur_q0.d1[0],
+                1e-10,
+                "Active q=0 Kou Berm == Eur d1",
+            );
+            near(
+                berm_q0.d2[0][0],
+                eur_q0.d2[0][0],
+                1e-9,
+                "Active q=0 Kou Berm == Eur d2",
+            );
+        }
+
+        // TapeVar quantitative delta vs Dual2 on wide-tail Kou UpAndOut Bermudan Call
+        // (verifying no +inf recorded on tape and exact adjoint match) + Heston CTMC-BPROJ:
+        let s_d2 = Dual2::variable(100.0, 0);
+        let kou_d2 = KouJumpDiffusion {
+            sigma: c(0.2),
+            p_up: c(0.4),
+            eta1: c(1.01),
+            eta2: c(10.0),
+            lambda_j: c(0.25),
+        };
+        let uo_d2 = price_sato_bproj_barrier_bermudan(
+            &SatoProcess::new(kou_d2, c(0.5)),
+            &BarrierBermudanSpec {
+                spot: s_d2,
+                strike: c(100.0),
+                rate: c(0.03),
+                div_yield: c(0.08),
+                expiry: c(1.0),
+                option_type: OptionType::Call,
+                barrier_kind: BarrierBermudanKind::UpAndOut { barrier: c(120.0) },
+                exercise_style: ExerciseStyle::Bermudan,
+                monitoring_dates: 4,
+                grid_power: 9,
+            },
+        )
+        .unwrap()
+        .price;
+        let heston_d2 = TimeChangedLevy::heston(c(0.04), c(1.8), c(0.06), c(0.4), c(-0.5));
+        let h_do_d2 = price_tclp_ctmc_bproj_barrier_bermudan(
+            &heston_d2,
+            &BarrierBermudanSpec {
+                spot: s_d2,
+                strike: c(100.0),
+                rate: c(0.03),
+                div_yield: c(0.01),
+                expiry: c(1.0),
+                option_type: OptionType::Call,
+                barrier_kind: BarrierBermudanKind::DownAndOut { barrier: c(85.0) },
+                exercise_style: ExerciseStyle::Bermudan,
+                monitoring_dates: 3,
+                grid_power: 7,
+            },
+            7,
+        )
+        .unwrap()
+        .price;
+
+        let _guard = TapeScope::guard();
+        let s_t = TapeScope::with_active(|tape| tape.input(100.0));
+        let ct = TapeVar::from_f64;
+        let kou_t = KouJumpDiffusion {
+            sigma: ct(0.2),
+            p_up: ct(0.4),
+            eta1: ct(1.01),
+            eta2: ct(10.0),
+            lambda_j: ct(0.25),
+        };
+        let uo_t = price_sato_bproj_barrier_bermudan(
+            &SatoProcess::new(kou_t, ct(0.5)),
+            &BarrierBermudanSpec {
+                spot: s_t,
+                strike: ct(100.0),
+                rate: ct(0.03),
+                div_yield: ct(0.08),
+                expiry: ct(1.0),
+                option_type: OptionType::Call,
+                barrier_kind: BarrierBermudanKind::UpAndOut { barrier: ct(120.0) },
+                exercise_style: ExerciseStyle::Bermudan,
+                monitoring_dates: 4,
+                grid_power: 9,
+            },
+        )
+        .unwrap()
+        .price;
+        let grad_t = TapeScope::gradient_from(uo_t).gradient(s_t);
+        near(uo_t.val(), uo_d2.val, 1e-12, "TapeVar vs Dual2 Kou UO val");
+        near(grad_t, uo_d2.d1[0], 1e-10, "TapeVar vs Dual2 Kou UO delta");
+
+        let heston_t = TimeChangedLevy::heston(ct(0.04), ct(1.8), ct(0.06), ct(0.4), ct(-0.5));
+        let h_do_t = price_tclp_ctmc_bproj_barrier_bermudan(
+            &heston_t,
+            &BarrierBermudanSpec {
+                spot: s_t,
+                strike: ct(100.0),
+                rate: ct(0.03),
+                div_yield: ct(0.01),
+                expiry: ct(1.0),
+                option_type: OptionType::Call,
+                barrier_kind: BarrierBermudanKind::DownAndOut { barrier: ct(85.0) },
+                exercise_style: ExerciseStyle::Bermudan,
+                monitoring_dates: 3,
+                grid_power: 7,
+            },
+            7,
+        )
+        .unwrap()
+        .price;
+        let grad_h = TapeScope::gradient_from(h_do_t).gradient(s_t);
+        near(
+            h_do_t.val(),
+            h_do_d2.val,
+            1e-12,
+            "TapeVar vs Dual2 Heston DO val",
+        );
+        near(
+            grad_h,
+            h_do_d2.d1[0],
+            1e-10,
+            "TapeVar vs Dual2 Heston DO delta",
+        );
+
+        // Tiny active kappa = 1e-160 on nonflat stochastic Heston stays C^2 smooth in Dual2:
+        let tiny_k_h =
+            TimeChangedLevy::heston(c(1.0), Dual2::variable(1e-160, 0), c(0.5), c(0.5), c(-0.5));
+        let tiny_k_p = price_tclp_ctmc_bproj_barrier_bermudan(
+            &tiny_k_h,
+            &BarrierBermudanSpec {
+                spot: c(100.0),
+                strike: c(100.0),
+                rate: c(0.03),
+                div_yield: c(0.01),
+                expiry: c(1.0),
+                option_type: OptionType::Call,
+                barrier_kind: BarrierBermudanKind::DownAndOut { barrier: c(80.0) },
+                exercise_style: ExerciseStyle::European,
+                monitoring_dates: 2,
+                grid_power: 6,
+            },
+            5,
+        )
+        .unwrap()
+        .price;
+        assert!(
+            tiny_k_p.val.is_finite() && tiny_k_p.d1[0].is_finite() && tiny_k_p.d2[0][0].is_finite(),
+            "Tiny active kappa=1e-160 nonflat Heston must have finite Dual2 jets: {tiny_k_p:?}"
+        );
+        let hk = 1e-5;
+        let eval_k = |kap: f64| {
+            price_tclp_ctmc_bproj_barrier_bermudan(
+                &TimeChangedLevy::heston(1.0, kap, 0.5, 0.5, -0.5),
+                &BarrierBermudanSpec {
+                    spot: 100.0,
+                    strike: 100.0,
+                    rate: 0.03,
+                    div_yield: 0.01,
+                    expiry: 1.0,
+                    option_type: OptionType::Call,
+                    barrier_kind: BarrierBermudanKind::DownAndOut { barrier: 80.0 },
+                    exercise_style: ExerciseStyle::European,
+                    monitoring_dates: 2,
+                    grid_power: 6,
+                },
+                5,
+            )
+            .unwrap()
+            .price
+        };
+        let p_k0 = eval_k(1e-160);
+        let p_kp = eval_k(hk);
+        let fd_k = (p_kp - p_k0) / hk;
+        near(tiny_k_p.val, p_k0, 1e-12, "Tiny kappa=1e-160 primal");
+        near(tiny_k_p.d1[0], fd_k, 1e-3, "Tiny kappa=1e-160 d1 vs FD");
+    }
+}
+
+#[test]
+fn sato_and_tclp_bproj_recover_heavy_jump_tails_and_wide_heston_bounds() {
+    let near = |got: f64, expected: f64, tol: f64, label: &str| {
+        assert!(
+            (got - expected).abs() <= tol,
+            "{label}: got={got:.12e}, expected={expected:.12e}, diff={:.3e} > tol={tol:.3e}",
+            (got - expected).abs()
+        );
+    };
+
+    // 1. Heavy jump tails close to exponential-moment boundary:
+    //    Kou (eta1 = 1.01) -> Lewis 99.99023957416624; CGMY (m = 1.01) -> Lewis 24.911548564785946.
+    let kou = KouJumpDiffusion {
+        sigma: 0.2,
+        p_up: 0.4,
+        eta1: 1.01,
+        eta2: 10.0,
+        lambda_j: 0.25,
+    };
+    let cgmy = CgmyProcess {
+        sigma: 0.2,
+        c: 0.15,
+        g: 5.0,
+        m: 1.01,
+        y: 0.5,
+    };
+    let flat_clock = CirClockParams::new(1.0, 2.0, 1.0, 0.0);
+    let ui_1_spec = BarrierBermudanSpec {
+        spot: 100.0,
+        strike: 100.0,
+        rate: 0.0,
+        div_yield: 0.0,
+        expiry: 1.0,
+        option_type: OptionType::Call,
+        barrier_kind: BarrierBermudanKind::UpAndIn { barrier: 100.0 },
+        exercise_style: ExerciseStyle::European,
+        monitoring_dates: 1,
+        grid_power: 12,
+    };
+    let none_1_spec = BarrierBermudanSpec {
+        barrier_kind: BarrierBermudanKind::None,
+        ..ui_1_spec
+    };
+
+    for (label, sato_p, tclp_p, sato_none, tclp_none, oracle) in [
+        (
+            "Kou eta1=1.01",
+            price_sato_bproj_barrier_bermudan(&SatoProcess::new(kou, 0.5), &ui_1_spec)
+                .unwrap()
+                .price,
+            price_tclp_ctmc_bproj_barrier_bermudan(
+                &TimeChangedLevy::unleveraged(kou, flat_clock),
+                &ui_1_spec,
+                5,
+            )
+            .unwrap()
+            .price,
+            price_sato_bproj_barrier_bermudan(&SatoProcess::new(kou, 0.5), &none_1_spec)
+                .unwrap()
+                .price,
+            price_tclp_ctmc_bproj_barrier_bermudan(
+                &TimeChangedLevy::unleveraged(kou, flat_clock),
+                &none_1_spec,
+                5,
+            )
+            .unwrap()
+            .price,
+            99.990_239_574_166_24_f64,
+        ),
+        (
+            "CGMY m=1.01",
+            price_sato_bproj_barrier_bermudan(&SatoProcess::new(cgmy, 0.5), &ui_1_spec)
+                .unwrap()
+                .price,
+            price_tclp_ctmc_bproj_barrier_bermudan(
+                &TimeChangedLevy::unleveraged(cgmy, flat_clock),
+                &ui_1_spec,
+                5,
+            )
+            .unwrap()
+            .price,
+            price_sato_bproj_barrier_bermudan(&SatoProcess::new(cgmy, 0.5), &none_1_spec)
+                .unwrap()
+                .price,
+            price_tclp_ctmc_bproj_barrier_bermudan(
+                &TimeChangedLevy::unleveraged(cgmy, flat_clock),
+                &none_1_spec,
+                5,
+            )
+            .unwrap()
+            .price,
+            24.911_548_564_785_946_f64,
+        ),
+    ] {
+        near(sato_p, oracle, 1e-7, &format!("{label} Sato UI M=1"));
+        near(tclp_p, oracle, 1e-7, &format!("{label} TCLP UI M=1"));
+        near(sato_none, oracle, 1e-7, &format!("{label} Sato None M=1"));
+        near(tclp_none, oracle, 1e-7, &format!("{label} TCLP None M=1"));
+    }
+
+    // 2. Heavy-tail Kou with remote barrier H = 1e100 (M = 1 Tier 1 and M = 4 Tier 2/3):
+    let sato_kou = SatoProcess::new(kou, 0.5);
+    let tclp_kou = TimeChangedLevy::unleveraged(kou, CirClockParams::new(1.0, 2.0, 1.0, 0.25));
+    for md in [1usize, 4] {
+        let base_spec = BarrierBermudanSpec {
+            spot: 100.0,
+            strike: 100.0,
+            rate: 0.0,
+            div_yield: 0.0,
+            expiry: 1.0,
+            option_type: OptionType::Call,
+            barrier_kind: BarrierBermudanKind::None,
+            exercise_style: ExerciseStyle::European,
+            monitoring_dates: md,
+            grid_power: 10,
+        };
+        let s_van = price_sato_bproj_barrier_bermudan(&sato_kou, &base_spec)
+            .unwrap()
+            .price;
+        let s_ui = price_sato_bproj_barrier_bermudan(
+            &sato_kou,
+            &BarrierBermudanSpec {
+                barrier_kind: BarrierBermudanKind::UpAndIn { barrier: 1e100 },
+                ..base_spec
+            },
+        )
+        .unwrap()
+        .price;
+        let s_uo = price_sato_bproj_barrier_bermudan(
+            &sato_kou,
+            &BarrierBermudanSpec {
+                barrier_kind: BarrierBermudanKind::UpAndOut { barrier: 1e100 },
+                ..base_spec
+            },
+        )
+        .unwrap()
+        .price;
+        near(s_ui, 0.0, 1e-8, "Kou H=1e100 Sato UI ~ 0");
+        near(s_uo, s_van, 1e-6, "Kou H=1e100 Sato UO ~ van");
+
+        let t_van = price_tclp_ctmc_bproj_barrier_bermudan(&tclp_kou, &base_spec, 5)
+            .unwrap()
+            .price;
+        let t_ui = price_tclp_ctmc_bproj_barrier_bermudan(
+            &tclp_kou,
+            &BarrierBermudanSpec {
+                barrier_kind: BarrierBermudanKind::UpAndIn { barrier: 1e100 },
+                ..base_spec
+            },
+            5,
+        )
+        .unwrap()
+        .price;
+        let t_uo = price_tclp_ctmc_bproj_barrier_bermudan(
+            &tclp_kou,
+            &BarrierBermudanSpec {
+                barrier_kind: BarrierBermudanKind::UpAndOut { barrier: 1e100 },
+                ..base_spec
+            },
+            5,
+        )
+        .unwrap()
+        .price;
+        near(t_ui, 0.0, 1e-8, "Kou H=1e100 TCLP UI ~ 0");
+        near(t_uo, t_van, 1e-6, "Kou H=1e100 TCLP UO ~ van");
+    }
+
+    // 3. Wide Heston (v0 = theta = 4.0, xi = 0.8, rho = -0.5):
+    //    matches try_cos_tclp_price_strip, satisfies 0 <= V <= S_0, and KI + KO == Eur!
+    let wide_heston = TimeChangedLevy::heston(4.0, 1.5, 4.0, 0.8, -0.5);
+    let cos_wide = try_cos_tclp_price_strip(
+        &wide_heston,
+        100.0,
+        &[100.0],
+        0.0,
+        0.0,
+        1.0,
+        OptionType::Call,
+        &MomentCertifiedCosConfig::default(),
+    )
+    .unwrap()
+    .prices[0];
+    near(cos_wide, 66.5342, 0.3, "Wide Heston COS sanity");
+
+    let wide_base = BarrierBermudanSpec {
+        spot: 100.0,
+        strike: 100.0,
+        rate: 0.0,
+        div_yield: 0.0,
+        expiry: 1.0,
+        option_type: OptionType::Call,
+        barrier_kind: BarrierBermudanKind::None,
+        exercise_style: ExerciseStyle::European,
+        monitoring_dates: 4,
+        grid_power: 10,
+    };
+    let h_eur = price_tclp_ctmc_bproj_barrier_bermudan(&wide_heston, &wide_base, 13)
+        .unwrap()
+        .price;
+    near(h_eur, cos_wide, 0.05, "Wide Heston CTMC-BPROJ vs COS");
+    assert!((0.0..=100.0).contains(&h_eur));
+
+    for (ko_k, ki_k) in [
+        (
+            BarrierBermudanKind::DownAndOut { barrier: 80.0 },
+            BarrierBermudanKind::DownAndIn { barrier: 80.0 },
+        ),
+        (
+            BarrierBermudanKind::UpAndOut { barrier: 120.0 },
+            BarrierBermudanKind::UpAndIn { barrier: 120.0 },
+        ),
+    ] {
+        let p_ko = price_tclp_ctmc_bproj_barrier_bermudan(
+            &wide_heston,
+            &BarrierBermudanSpec {
+                barrier_kind: ko_k,
+                ..wide_base
+            },
+            13,
+        )
+        .unwrap()
+        .price;
+        let p_ki = price_tclp_ctmc_bproj_barrier_bermudan(
+            &wide_heston,
+            &BarrierBermudanSpec {
+                barrier_kind: ki_k,
+                ..wide_base
+            },
+            13,
+        )
+        .unwrap()
+        .price;
+        assert!(
+            (-1e-9..=100.0).contains(&p_ko) && (-1e-9..=100.0).contains(&p_ki),
+            "Wide Heston barrier bounds violated: ko={p_ko}, ki={p_ki}"
+        );
+        near(p_ko + p_ki, h_eur, 1e-6, "Wide Heston KI + KO == Eur");
+    }
+
+    // Wide Heston q > 0 Bermudan Call across all 5 barrier kinds (exercises Tier 3 Case I on CTMC!):
+    let h_berm_none = price_tclp_ctmc_bproj_barrier_bermudan(
+        &wide_heston,
+        &BarrierBermudanSpec {
+            rate: 0.03,
+            div_yield: 0.08,
+            exercise_style: ExerciseStyle::Bermudan,
+            grid_power: 9,
+            ..wide_base
+        },
+        7,
+    )
+    .unwrap()
+    .price;
+    let h_eur_q = price_tclp_ctmc_bproj_barrier_bermudan(
+        &wide_heston,
+        &BarrierBermudanSpec {
+            rate: 0.03,
+            div_yield: 0.08,
+            exercise_style: ExerciseStyle::European,
+            grid_power: 9,
+            ..wide_base
+        },
+        7,
+    )
+    .unwrap()
+    .price;
+    assert!(
+        h_berm_none > h_eur_q + 0.05 && h_berm_none <= 100.0,
+        "Wide Heston q=0.08 Bermudan Call must beat European and stay <= S_0: berm={h_berm_none}, eur={h_eur_q}"
+    );
+    for kind in [
+        BarrierBermudanKind::DownAndOut { barrier: 80.0 },
+        BarrierBermudanKind::UpAndOut { barrier: 120.0 },
+        BarrierBermudanKind::DownAndIn { barrier: 80.0 },
+        BarrierBermudanKind::UpAndIn { barrier: 120.0 },
+    ] {
+        let p = price_tclp_ctmc_bproj_barrier_bermudan(
+            &wide_heston,
+            &BarrierBermudanSpec {
+                rate: 0.03,
+                div_yield: 0.08,
+                barrier_kind: kind,
+                exercise_style: ExerciseStyle::Bermudan,
+                grid_power: 9,
+                ..wide_base
+            },
+            7,
+        )
+        .unwrap()
+        .price;
+        assert!(
+            (-1e-9..=h_berm_none + 1e-4).contains(&p),
+            "Wide Heston q>0 Bermudan {kind:?} out of bounds: {p} vs van={h_berm_none}"
         );
     }
 }

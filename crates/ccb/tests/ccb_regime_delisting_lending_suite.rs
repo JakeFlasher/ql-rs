@@ -126,6 +126,50 @@ fn howard_and_picard_parity_and_linear_solve_efficiency() {
 }
 
 #[test]
+fn positive_gamma_switch_keeps_one_drift_stencil_on_coarse_rating_grids() {
+    let mut s = base_spec();
+    s.spot = 8.35;
+    s.trading_days = 2;
+    s.spot_grid_nodes = 31;
+    s.rannacher_steps = 1;
+    s.delisting.max_consecutive_days = 2;
+    s.delisting.st_transition_spot = Some(2.6);
+    s.delisting.st_daily_transition_prob = 0.25;
+    s.lending.venue_borrow_multipliers = [1., 1.1, 1.25, 1.5, 1.];
+    s.soft_call_start_time = 0.25;
+    s.conditional_put_start_time = 0.25;
+    s.credit.spot_hazard_elasticity = 1.5;
+    for k in 0..4 {
+        s.credit.rating_generator[k][k] = -0.5;
+        s.credit.rating_generator[k][k + 1] = 0.5;
+    }
+    s.jump_model = Some(CcbJumpModel::Kou {
+        lambda: 1.2,
+        p_up: 0.45,
+        eta_up: 8.,
+        eta_down: 6.,
+    });
+    s.jump_quadrature_nodes = 5;
+    s.policy_tolerance = 1e-11;
+    s.compute_greeks = true;
+    let howard = solve_regime_delisting_lending_pide(&s).unwrap();
+    s.solver_mode = NonlinearHjbSolverMode::PicardFixedPoint;
+    s.compute_greeks = false;
+    let picard = solve_regime_delisting_lending_pide(&s).unwrap();
+    assert!(picard.max_complementarity_residual <= s.policy_tolerance);
+    assert!(howard.max_complementarity_residual <= s.policy_tolerance);
+    assert!((picard.value - howard.value).abs() < 1e-9);
+    let price =
+        |s: &RegimeDelistingLendingPideSpec| solve_regime_delisting_lending_pide(s).unwrap().value;
+    let h = 1e-5;
+    s.lending.base_borrow_fee += h;
+    let up = price(&s);
+    s.lending.base_borrow_fee -= 2. * h;
+    let down = price(&s);
+    assert!(((up - down) / (2. * h) - howard.greeks.borrow_fee_sensitivity()).abs() < 1e-6);
+}
+
+#[test]
 fn zero_friction_limit_matches_defaultable_cb_bounds_and_lattice_reference() {
     let valuation = Date::from_ymd(2025, 1, 6).expect("valid date");
     let maturity_date = valuation.add_days(365);
@@ -481,7 +525,7 @@ fn exact_i128_fen_conservation_across_corporate_actions_resets_and_art41_repurch
     .expect("par-floored dividend");
     assert_eq!(par_floored_px, 100);
 
-    // 3. SZSE Art. 41 M&A performance-shortfall mandatory 1.00-RMB repurchase + odd-lot settlement:
+    // 3. Modeled M&A performance-shortfall 1.00-RMB repurchase + odd-lot settlement:
     let art41 = ExactConversionSettlement::with_art41_shortfall_fen(
         10_000,          // 10,000 bonds (1,000,000 RMB face)
         10_000,          // 100.00 RMB par per bond = 10,000 Fen
@@ -645,17 +689,17 @@ fn credit_suitability_cliff_downgrade_put_and_szse_freeze_windows() {
     spec.soft_call_start_time = 0.10;
     spec.spot = 13.8; // In soft-call trigger zone!
 
-    // 1. SZSE Art. 14 call freeze window protects option time value / upside:
+    // 1. Issuer non-call commitment protects option time value / upside:
     let unfreezed = solve_regime_delisting_lending_pide(&spec)
         .expect("unfreezed call")
         .value;
     spec.lockup_ratchet.call_freeze_windows = vec![(0.0, 0.75)];
     let freezed = solve_regime_delisting_lending_pide(&spec)
-        .expect("Art. 14 call freeze")
+        .expect("call freeze")
         .value;
     assert!(
         freezed > unfreezed,
-        "SZSE Art. 14 call freeze window ({freezed}) should lift CB value above unfreezed call ({unfreezed})"
+        "Issuer non-call commitment ({freezed}) should lift CB value above unfreezed call ({unfreezed})"
     );
 
     // 2. China Galaxy AA- suitability cliff ordering & optional downgrade put protection:
@@ -692,7 +736,7 @@ fn credit_suitability_cliff_downgrade_put_and_szse_freeze_windows() {
         .value;
     assert!(with_dg_put >= 104.5 - 1e-9 && with_dg_put > no_dg_put);
 
-    // 3. SZSE Arts. 15–16 downward reset with SOE BPS floor vs reset freeze window:
+    // 3. Contractual downward reset with SOE BPS floor vs reset freeze window:
     let mut reset_spec = base_spec();
     reset_spec.spot = 6.8;
     reset_spec.soft_call_price = None;
@@ -941,4 +985,177 @@ fn neeq_t0_termination_applies_tier_haircut_to_straight_bond_floor() {
         assert!(r_clk.value >= r_clk.straight_bond_floor);
         assert!((r_del.value - r_clk.value).abs() < 1e-12);
     }
+}
+
+fn two_close_spec() -> RegimeDelistingLendingPideSpec {
+    let mut s = RegimeDelistingLendingPideSpec {
+        maturity: 1.,
+        spot: 1.,
+        redemption_value: 100.,
+        coupon_rate: 0.,
+        dividend_yield: 0.,
+        risk_free_rate: 0.,
+        base_volatility: 0.01,
+        spot_grid_nodes: 61,
+        trading_days: 2,
+        rannacher_steps: 0,
+        lending: SecuritiesLendingFrictionSpec::zero_friction(),
+        ..Default::default()
+    };
+    s.credit.tier_hazard_rates = [0.; 5];
+    s.credit.tier_suitability_spreads = [0.; 5];
+    s.credit.spot_hazard_elasticity = 0.;
+    s.lockup_ratchet.lockup_end_time = 1.;
+    s.delisting.face_value_threshold = 0.;
+    s.delisting.max_consecutive_days = 2;
+    s
+}
+
+#[test]
+fn off_grid_cash_and_audits_keep_their_own_dates_and_two_closes() {
+    let mut s = two_close_spec();
+    s.coupon_schedule = vec![(0.01, 11.), (0.25, 3.), (0.25, 2.)];
+    let r = solve_regime_delisting_lending_pide(&s).unwrap();
+    assert!((r.straight_bond_floor - 116.).abs() < 1e-10);
+    // Coupons add exposure to a parallel hazard shift only until payment.
+    assert!((r.greeks.credit_spread_sensitivity() + 65. + 11. * 0.01 + 5. * 0.25).abs() < 1e-9);
+    s.delisting.face_value_threshold = 1000.;
+    s.delisting.neeq_equity_beta = 0.;
+    let r = solve_regime_delisting_lending_pide(&s).unwrap();
+    // Two closes, irrespective of how many coupon dates split the day.
+    assert!((r.straight_bond_floor - (23. + 16.)).abs() < 1e-10);
+    s.delisting.face_value_threshold = 0.;
+    s.coupon_schedule.clear();
+    s.lockup_ratchet.mna_shortfall_audit_times = vec![0.4, 0.5];
+    s.lockup_ratchet.mna_shortfall_probability = 1.;
+    s.lockup_ratchet.mna_shortfall_cancel_fraction = 0.5;
+    s.lockup_ratchet.mna_lot_units = 10;
+    let r = solve_regime_delisting_lending_pide(&s).unwrap();
+    // A(v) = v/2 + 1/10. Each of the two audits settles once.
+    assert!((r.value - 25.15).abs() < 1e-8);
+    assert!((r.straight_bond_floor - 25.15).abs() < 1e-10);
+    s.par_value *= 2.;
+    s.redemption_value *= 2.;
+    let doubled = solve_regime_delisting_lending_pide(&s).unwrap();
+    assert!((doubled.value - 2. * r.value).abs() < 1e-10);
+    assert!((doubled.straight_bond_floor - 2. * r.straight_bond_floor).abs() < 1e-10);
+}
+
+#[test]
+fn subday_curve_knots_split_the_rollback_without_advancing_the_clock() {
+    let mut s = two_close_spec();
+    s.rate_curve_knots = vec![(0., 0.), (0.25, 0.1), (0.50, 0.)];
+    let r = solve_regime_delisting_lending_pide(&s).unwrap();
+    // Two quarter-year CN steps through a triangular short-rate pulse.
+    let expected = 100. * (1. - 0.0125) / (1. + 0.0125);
+    assert!((r.straight_bond_floor - expected).abs() < 1e-10);
+    s.rannacher_steps = usize::MAX;
+    let full = solve_regime_delisting_lending_pide(&s).unwrap();
+    s.rannacher_steps = s.trading_days;
+    assert_eq!(full, solve_regime_delisting_lending_pide(&s).unwrap());
+}
+
+#[test]
+fn a_partial_picard_solution_does_not_certify_an_active_policy() {
+    let mut s = two_close_spec();
+    s.policy_tolerance = 1e-13;
+    s.solver_mode = NonlinearHjbSolverMode::PicardFixedPoint;
+    s.max_nonlinear_iterations = 15;
+    s.risk_free_rate = 1e-5;
+    assert!(matches!(
+        solve_regime_delisting_lending_pide(&s),
+        Err(CbPricingError::Solver(_))
+    ));
+    s.max_nonlinear_iterations = 100;
+    let r = solve_regime_delisting_lending_pide(&s).unwrap();
+    assert!(r.max_complementarity_residual < 1e-11);
+}
+
+#[test]
+fn exercise_windows_and_terminal_resets_cannot_fall_between_day_closes() {
+    let mut s = two_close_spec();
+    s.credit.downgrade_put = Some(RatingDowngradePutSpec {
+        trigger_tier: s.initial_rating,
+        start_time: 0.25,
+        end_time: 0.35,
+        put_price: 180.,
+    });
+    let r = solve_regime_delisting_lending_pide(&s).unwrap();
+    assert!((r.value - 180.).abs() < 1e-8);
+    assert!((r.straight_bond_floor - 100.).abs() < 1e-10);
+    s.credit.downgrade_put = None;
+    s.conditional_put_price = Some(150.);
+    s.conditional_put_trigger_ratio = 2.;
+    s.soft_call_trigger_ratio = 0.01;
+    s.soft_call_price = Some(90.);
+    for t in [0., 1.] {
+        s.conditional_put_start_time = t;
+        s.soft_call_start_time = t;
+        // The regime solver protects the holder floor on crossing obstacles.
+        let r = solve_regime_delisting_lending_pide(&s).unwrap();
+        assert!((r.value - 150.).abs() < 1e-8);
+    }
+    s.conditional_put_price = None;
+    let r = solve_regime_delisting_lending_pide(&s).unwrap();
+    assert!((r.value - 100.).abs() < 1e-8);
+    s.soft_call_price = None;
+    s.redemption_value = 5.;
+    s.spot = 3.;
+    s.lockup_ratchet.reset_propensity = 1.;
+    for t in [0.01, 0.98, 1.] {
+        s.lockup_ratchet.reset_observation_times = vec![t];
+        // At vanishing volatility the active reset sets K=S.
+        let r = solve_regime_delisting_lending_pide(&s).unwrap();
+        assert!((r.value - 100.).abs() < 1e-3, "t={t} v={}", r.value);
+    }
+}
+
+#[test]
+fn projected_opening_conversion_has_the_parity_greeks() {
+    let mut s = two_close_spec();
+    s.spot = 13.7;
+    s.soft_call_price = Some(100.);
+    s.soft_call_trigger_ratio = 1.;
+    s.soft_call_start_time = 0.;
+    s.lockup_ratchet.lockup_end_time = 0.;
+    let r = solve_regime_delisting_lending_pide(&s).unwrap();
+    assert_eq!(r.value, r.parity_value);
+    assert_eq!(r.greeks.delta, 10.);
+    assert_eq!(r.greeks.gamma, 0.);
+    assert_eq!(r.greeks.credit_spread_cs01, 0.);
+}
+
+#[test]
+fn asymmetric_log_bands_use_centered_variance_in_ordinary_and_extreme_units() {
+    let mut s = two_close_spec();
+    s.trading_days = 1;
+    s.initial_venue = ChinaVenueRegime::Bse;
+    // Integrate x and x² against N(0,4) on [log(.7), log(1.3)]
+    // and add the two clipped tails as point masses.
+    s.base_volatility = 2.;
+    let r = solve_regime_delisting_lending_pide(&s).unwrap();
+    let mean: f64 = -0.041356269708916586;
+    let second: f64 = 0.08961363200074708;
+    assert!((r.effective_venue_volatility - (second - mean * mean).sqrt()).abs() < 2e-14);
+    s.base_volatility = 1e200;
+    let r = solve_regime_delisting_lending_pide(&s).unwrap();
+    // Equal masses at the two ends of the interval.
+    assert!((r.effective_venue_volatility - 0.5 * (1.3_f64 / 0.7).ln()).abs() < 2e-14);
+}
+
+#[test]
+fn projected_fen_rounds_contract_decimals_and_rejects_saturation() {
+    let mut s = two_close_spec();
+    s.initial_venue = ChinaVenueRegime::DelistedNeeq;
+    s.initial_conversion_price = 1.005;
+    let r = solve_regime_delisting_lending_pide(&s).unwrap();
+    assert_eq!(r.exact_initial_settlement.conv_price_fen, 101);
+    s.par_value = 1e70;
+    assert!(solve_regime_delisting_lending_pide(&s).is_err());
+    assert!(ExactConversionSettlement::apply_corporate_actions_fen(99, &[]).is_err());
+    let mut forged = r.exact_initial_settlement;
+    forged.par_fen = -101;
+    forged.odd_lot_fen = 0;
+    forged.shares = -1;
+    assert!(!forged.is_conserved());
 }

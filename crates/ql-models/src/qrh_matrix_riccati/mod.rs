@@ -1,7 +1,9 @@
-//! Gatheral–Jusselin–Rosenbaum (2020) Markovian Lifted Quadratic Rough Heston (`QRH`)
-//! Matrix-Riccati Engine.
+//! Gaussian-factor approximation to quadratic rough Heston (`QRH`).
 //!
-//! Solves the $n$-factor Markovian lifted quadratic volatility system in generic `<T: Real>`:
+//! The additive factor volatility $\lambda\eta$ below makes the Riccati system
+//! tractable. [Rosenbaum and Zhang, eq. (2.5)](https://arxiv.org/abs/2107.01611)
+//! use state-dependent volatility $\eta\sqrt{V_t}$ in the lifted factors.
+//! This engine solves the following $n$-factor system over `T: Real`:
 //! $$
 //! \frac{dS_t}{S_t} = \sqrt{V_t}\,dW_t^S, \qquad V_t = a(Z_t - b)^2 + c, \qquad
 //! Z_t = \sum_{i=1}^n c_i Z_t^{(i)},
@@ -13,34 +15,35 @@
 //! $d\ln(S_t/F_t) = -\tfrac{1}{2} V_t\,dt + \sqrt{a}(Z_t - b)(\rho\,dW_t + \sqrt{1-\rho^2}\,dW_t^{\perp}) + \sqrt{c}\,dW_t^{(2)}$
 //! (with $d\langle \ln S\rangle_t = V_t\,dt$ identically and genuine downward Zumbach leverage skew for $\rho < 0$).
 //!
-//! - **Exact Log-Spot Characteristic Function**: Stiff-stable Redheffer structure-preserving doubling
+//! - **Log-spot characteristic function** via Redheffer structure-preserving doubling
 //!   of the coupled symmetric $n \times n$ matrix + $n$-vector + scalar Riccati ODE in complex `<T: Real>`,
-//!   preserving $\varphi(-i; T) = 1$ to machine precision (`< 1e-12`) even for arbitrarily stiff lifts
-//!   $\gamma_{\max} \gg 1$ and large Fourier frequencies.
+//!   with a fourth-order Runge–Kutta step at the shortest time scale.
 //! - **Exact 8 Log-Return Cumulants & Certified COS SPX Strip**: Truncated degree-8 Taylor-ring
 //!   (`T[w]/(w^9)`) Redheffer doubling supplies exact cumulants $[\kappa_1, \dots, \kappa_8]$ for
 //!   [`try_certified_cos_price_strip`].
 //! - **Exact Quadratic-Form VIX² Cumulants, Futures & Options**: Computes the exact Gaussian law
 //!   $Y_T \sim \mathcal{N}(m_T, \Sigma_T)$ and quadratic form $\mathrm{VIX}_T^2 = \alpha + \beta^\top Y_T + Y_T^\top \Gamma Y_T$,
-//!   exact real-Laplace VIX futures, and exact 1D-interval / Imhof–Fresnel VIX option strips with
+//!   exact real-Laplace VIX futures, and VIX option strips by damped Laplace inversion with
 //!   branch-cut-free $L D L^\top$ factorization (by Cauchy's interlacing theorem).
 
+use crate::cos::passive_zero;
 use crate::{
     CertifiedCosConfig, CertifiedCosDiagnostics, Complex, ComplexUnitLogCharFunc, ModelsError,
     try_certified_cos_price_strip,
 };
 use ql_ad::{Real, ScaledJetCoeff, TapeScope};
-use ql_math::quadrature::gauss_legendre;
+use ql_math::ou_moments::decay_ratio;
 use ql_math::quadrature_ode::gauss_laguerre;
-use ql_vol::{black76_price, implied_black_vol};
+use ql_vol::{black_scholes_price, implied_black_vol};
 
 mod cumulants_and_vix;
 mod sda_adjoint;
 mod sda_primal;
 
 use cumulants_and_vix::{
-    exact_vix_call_imhof, exact_vix_future_laplace, exact_vix_put_1d, psd_cholesky_compact,
-    solve_real_ou_semigroup, solve_riccati_cumulants_8, solve_riccati_cumulants_8_f64,
+    exact_vix_future_laplace, factor_moments, psd_cholesky_compact, quadratic_cumulants,
+    residual_shift, solve_riccati_cumulants_8, solve_riccati_cumulants_8_f64, vix_premium,
+    window_coefficients,
 };
 use sda_adjoint::{QrhAdjointGrads, solve_riccati_sda_complex_adjoint_into};
 use sda_primal::{QrhPrimalParams, solve_riccati_sda_complex, solve_riccati_sda_complex_f64};
@@ -118,20 +121,20 @@ impl<T: Real> QrhMatrixRiccatiSpec<T> {
                     "invalid rough-kernel lift parameters",
                 ));
             }
-            let alpha = hurst + 0.5;
-            let inv_gamma = 1.0 / (libm::tgamma(alpha) * libm::tgamma(1.0 - alpha));
+            // Bin masses are proportional to x_hi^q. The common factor
+            // cancels on normalization. Write both bin moments with
+            // (1-exp(-x))/x to retain their ratio for q or log(r) near zero.
+            let q = 0.5 - hurst;
+            let log_r = r_ratio.ln();
+            let centroid = decay_ratio((1.0 + q) * log_r) / decay_ratio(q * log_r);
             let n_half = (n_factors as f64) * 0.5;
             let mut weights = Vec::with_capacity(n_factors);
             let mut gammas = Vec::with_capacity(n_factors);
             let mut w_sum = 0.0_f64;
             for i in 0..n_factors {
-                let x_lo = r_ratio.powf((i as f64) - n_half);
                 let x_hi = r_ratio.powf((i as f64 + 1.0) - n_half);
-                let c_i =
-                    inv_gamma * (x_hi.powf(1.0 - alpha) - x_lo.powf(1.0 - alpha)) / (1.0 - alpha);
-                let g_i = ((1.0 - alpha) / (2.0 - alpha))
-                    * (x_hi.powf(2.0 - alpha) - x_lo.powf(2.0 - alpha))
-                    / (x_hi.powf(1.0 - alpha) - x_lo.powf(1.0 - alpha));
+                let c_i = x_hi.powf(q);
+                let g_i = x_hi * centroid;
                 weights.push(c_i);
                 gammas.push(g_i);
                 w_sum += c_i;
@@ -303,7 +306,7 @@ impl<T: Real> QrhMatrixRiccatiModel<T> {
                     "non-finite frequency or negative expiry in QRH characteristic function",
                 ));
             }
-            if expiry.val() == 0.0 {
+            if passive_zero(expiry) {
                 return Ok(Complex::zero());
             }
             // u_cf = i * z, q(z) = (u_cf^2 - u_cf) / 2 = -(z^2 + i*z) / 2.
@@ -342,18 +345,10 @@ impl<T: Real> QrhMatrixRiccatiModel<T> {
                 ));
             }
             let n = self.num_factors();
-            if expiry.val() == 0.0 {
+            if passive_zero(expiry) {
                 return Ok((self.initial_factors.clone(), vec![T::zero(); n * n]));
             }
-            let (e_mat, d_vec, cov) = solve_real_ou_semigroup(self, expiry);
-            let mut mean = d_vec;
-            for i in 0..n {
-                let mut acc = T::zero();
-                for j in 0..n {
-                    acc += e_mat[i * n + j] * self.initial_factors[j];
-                }
-                mean[i] += acc;
-            }
+            let (mean, cov) = factor_moments(self, expiry);
             if !mean.iter().chain(&cov).all(Real::all_lanes_finite) {
                 return Err(ModelsError::InvalidInput(
                     "non-finite QRH Gaussian factor moments",
@@ -379,63 +374,7 @@ impl<T: Real> QrhMatrixRiccatiModel<T> {
                     "vix_window must be finite and strictly positive",
                 ));
             }
-            let n = self.num_factors();
-            let rule = gauss_legendre(16);
-            let mut alpha = self.c;
-            let mut beta = vec![T::zero(); n];
-            let mut gamma = vec![T::zero(); n * n];
-
-            for (&xn, &wn) in rule.nodes().iter().zip(rule.weights().iter()) {
-                let tau = 0.5 * vix_window * (xn + 1.0);
-                let weight = 0.5 * wn;
-                let (e_mat, d_vec, cov) = solve_real_ou_semigroup(self, T::from_f64(tau));
-
-                // v(tau) = E(tau)^T * w
-                let mut v_tau = vec![T::zero(); n];
-                for j in 0..n {
-                    let mut acc = T::zero();
-                    for i in 0..n {
-                        acc += e_mat[i * n + j] * self.weights[i];
-                    }
-                    v_tau[j] = acc;
-                }
-                // delta(tau) = w^T * d(tau) - b
-                let mut delta_tau = -self.b;
-                for i in 0..n {
-                    delta_tau += self.weights[i] * d_vec[i];
-                }
-                // w^T * Sigma(tau) * w
-                let mut var_z_tau = T::zero();
-                for i in 0..n {
-                    let wi = self.weights[i];
-                    for j in 0..n {
-                        var_z_tau += wi * cov[i * n + j] * self.weights[j];
-                    }
-                }
-
-                let aw = self.a * weight;
-                alpha += aw * (delta_tau * delta_tau + var_z_tau);
-                for i in 0..n {
-                    beta[i] += aw * delta_tau * v_tau[i] * 2.0;
-                    for j in 0..n {
-                        gamma[i * n + j] += aw * v_tau[i] * v_tau[j];
-                    }
-                }
-            }
-            // Enforce exact symmetry on Gamma.
-            for i in 0..n {
-                for j in (i + 1)..n {
-                    let avg = (gamma[i * n + j] + gamma[j * n + i]) * 0.5;
-                    gamma[i * n + j] = avg;
-                    gamma[j * n + i] = avg;
-                }
-            }
-            if !alpha.all_lanes_finite() || !beta.iter().chain(&gamma).all(Real::all_lanes_finite) {
-                return Err(ModelsError::InvalidInput(
-                    "non-finite QRH VIX² quadratic-form coefficients",
-                ));
-            }
-            Ok((alpha, beta, gamma))
+            window_coefficients(self, vix_window, &[])
         })
     }
 }
@@ -539,7 +478,7 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for QrhMatrixRiccatiModel<T> {
         if !self.has_valid_parameters() {
             return [T::from_f64(f64::NAN); 8];
         }
-        if expiry.val() <= 0.0 {
+        if expiry.val() < 0.0 || passive_zero(expiry) {
             return [T::zero(); 8];
         }
         if self.a.val() == 0.0 && !self.a.has_nonzero_derivative_lanes() {
@@ -827,6 +766,14 @@ pub fn try_price_qrh_matrix_riccati_spx<T: Real>(
         let martingale = model.try_ln_char_func(Complex::from_f64(0.0, -1.0), expiry)?;
         let martingale_error = (martingale.exp() - Complex::one()).abs();
 
+        if !martingale_error.all_lanes_finite()
+            || !log_return_cumulants.iter().all(Real::all_lanes_finite)
+        {
+            return Err(ModelsError::InvalidInput(
+                "non-finite QRH SPX cumulants or martingale error",
+            ));
+        }
+
         if expiry.val() == 0.0 {
             let iv0 = model.initial_variance().max_val(T::zero()).sqrt();
             let option_prices: Vec<T> = strikes
@@ -839,6 +786,11 @@ pub fn try_price_qrh_matrix_riccati_spx<T: Real>(
                     }
                 })
                 .collect();
+            if !iv0.all_lanes_finite() || !option_prices.iter().all(Real::all_lanes_finite) {
+                return Err(ModelsError::InvalidInput(
+                    "non-finite QRH SPX expiry price or volatility",
+                ));
+            }
             let implied_vols = vec![iv0; strikes.len()];
             return Ok(QrhMatrixRiccatiSpxReport {
                 strikes: strikes.to_vec(),
@@ -859,58 +811,51 @@ pub fn try_price_qrh_matrix_riccati_spx<T: Real>(
             ));
         }
 
-        let (option_prices, cos_diagnostics) =
-            if model.a.val() == 0.0 && !model.a.has_nonzero_derivative_lanes() {
-                let vol = model.c.sqrt();
-                let prices: Vec<T> = strikes
-                    .iter()
-                    .map(|&k| black76_price(fwd, k, vol, expiry, df, is_call))
-                    .collect();
-                (prices, None)
-            } else {
-                let default_cfg = CertifiedCosConfig {
-                    eps_trunc: 1e-8,
-                    eps_series: 1e-8,
-                    moment_order: 8,
-                    smoothness_order_s: 8,
-                    max_terms: 4096,
-                };
-                let cfg = cos_config.unwrap_or(&default_cfg);
-                let (prices, diag) = try_certified_cos_price_strip(
-                    &model,
-                    spot,
-                    strikes,
-                    rate,
-                    dividend_yield,
-                    expiry,
-                    is_call,
-                    cfg,
-                )?;
-                (prices, Some(diag))
+        let black_vol = passive_zero(model.a).then(|| model.c.sqrt());
+        let (option_prices, cos_diagnostics) = if let Some(vol) = black_vol {
+            let prices: Vec<T> = strikes
+                .iter()
+                .map(|&k| black_scholes_price(spot, k, vol, expiry, rate, dividend_yield, is_call))
+                .collect();
+            (prices, None)
+        } else {
+            let default_cfg = CertifiedCosConfig {
+                eps_trunc: 1e-8,
+                eps_series: 1e-8,
+                moment_order: 8,
+                smoothness_order_s: 8,
+                max_terms: 4096,
             };
+            let cfg = cos_config.unwrap_or(&default_cfg);
+            let (prices, diag) = try_certified_cos_price_strip(
+                &model,
+                spot,
+                strikes,
+                rate,
+                dividend_yield,
+                expiry,
+                is_call,
+                cfg,
+            )?;
+            (prices, Some(diag))
+        };
 
         let mut implied_vols = Vec::with_capacity(strikes.len());
         for (&k, &p) in strikes.iter().zip(&option_prices) {
             if !p.all_lanes_finite() {
                 return Err(ModelsError::InvalidInput("non-finite QRH SPX option price"));
             }
-            let undisc = p / df;
-            let iv = implied_black_vol(fwd, k, expiry, undisc, is_call)
-                .unwrap_or_else(|_| (log_return_cumulants[1] / expiry).max_val(T::zero()).sqrt());
+            let iv = black_vol.unwrap_or_else(|| {
+                implied_black_vol(fwd, k, expiry, p / df, is_call).unwrap_or_else(|_| {
+                    (log_return_cumulants[1] / expiry).max_val(T::zero()).sqrt()
+                })
+            });
             if !iv.all_lanes_finite() {
                 return Err(ModelsError::InvalidInput(
                     "non-finite QRH SPX implied volatility",
                 ));
             }
             implied_vols.push(iv);
-        }
-
-        if !martingale_error.all_lanes_finite()
-            || !log_return_cumulants.iter().all(Real::all_lanes_finite)
-        {
-            return Err(ModelsError::InvalidInput(
-                "non-finite QRH SPX cumulants or martingale error",
-            ));
         }
 
         Ok(QrhMatrixRiccatiSpxReport {
@@ -926,7 +871,7 @@ pub fn try_price_qrh_matrix_riccati_spx<T: Real>(
 
 /// Prices VIX futures and a strip of European VIX calls/puts under the Markovian Lifted Quadratic
 /// Rough Heston Matrix-Riccati model via exact quadratic-form cumulants, exact real-Laplace futures,
-/// and exact 1D-interval / Imhof–Fresnel option valuation.
+/// and damped Laplace inversion for options.
 pub fn try_price_qrh_matrix_riccati_vix<T: Real>(
     spec: &QrhMatrixRiccatiSpec<T>,
     expiry: T,
@@ -953,27 +898,14 @@ pub fn try_price_qrh_matrix_riccati_vix<T: Real>(
         }
 
         let n = model.num_factors();
-        let (alpha_vix, beta_vix, gamma_vix) = model.vix2_quadratic_coefficients(vix_window)?;
         let (mean_y, cov_y) = model.factor_gaussian_moments(expiry)?;
-
-        // Center quadratic form around Y_T = m_T + tilde_Y:
-        // W = q0 + g^T tilde_Y + tilde_Y^T Gamma tilde_Y.
-        let mut q0 = alpha_vix;
-        let mut g = beta_vix.clone();
-        for i in 0..n {
-            q0 += beta_vix[i] * mean_y[i];
-            let mut gm_i = T::zero();
-            for j in 0..n {
-                gm_i += gamma_vix[i * n + j] * mean_y[j];
-            }
-            q0 += mean_y[i] * gm_i;
-            g[i] += gm_i * 2.0;
-        }
+        let (mut q0, g, gamma_vix) = window_coefficients(&model, vix_window, &mean_y)?;
 
         // Compact pivoted Cholesky Sigma_T = L * L^T (n x r) => W = q0 + ell^T xi + xi^T Q xi.
-        let (l_mat, r) = psd_cholesky_compact(&cov_y, n);
+        let (l_mat, r, residual) = psd_cholesky_compact(&cov_y, n);
         let mut ell = vec![T::zero(); r];
         let mut q_mat = vec![T::zero(); r * r];
+        let mut gl = vec![T::zero(); n * r];
         if r > 0 {
             for a in 0..r {
                 let mut s = T::zero();
@@ -983,7 +915,6 @@ pub fn try_price_qrh_matrix_riccati_vix<T: Real>(
                 ell[a] = s;
             }
             // temp = Gamma * L (n x r), Q = L^T * temp (r x r).
-            let mut gl = vec![T::zero(); n * r];
             for i in 0..n {
                 for a in 0..r {
                     let mut s = T::zero();
@@ -1005,98 +936,75 @@ pub fn try_price_qrh_matrix_riccati_vix<T: Real>(
             }
         }
 
-        // Exact cumulants of W = q0 + ell^T xi + xi^T Q xi:
-        // kappa_1 = q0 + tr(Q),
-        // kappa_2 = 2 tr(Q^2) + ||ell||^2,
-        // kappa_3 = 8 tr(Q^3) + 6 ell^T Q ell,
-        // kappa_4 = 48 tr(Q^4) + 48 ell^T Q^2 ell.
-        let mut tr_q1 = T::zero();
-        let mut tr_q2 = T::zero();
-        let mut tr_q3 = T::zero();
-        let mut tr_q4 = T::zero();
-        let mut ell_norm2 = T::zero();
-        let mut ell_q_ell = T::zero();
-        let mut ell_q2_ell = T::zero();
-        if r > 0 {
-            let mut q2 = vec![T::zero(); r * r];
-            for i in 0..r {
-                tr_q1 += q_mat[i * r + i];
-                ell_norm2 += ell[i] * ell[i];
-                for j in 0..r {
-                    let mut s = T::zero();
-                    for k in 0..r {
-                        s += q_mat[i * r + k] * q_mat[k * r + j];
-                    }
-                    q2[i * r + j] = s;
-                }
-            }
-            for i in 0..r {
-                tr_q2 += q2[i * r + i];
-                let mut qe_i = T::zero();
-                for j in 0..r {
-                    tr_q3 += q2[i * r + j] * q_mat[j * r + i];
-                    tr_q4 += q2[i * r + j] * q2[j * r + i];
-                    qe_i += q_mat[i * r + j] * ell[j];
-                }
-                ell_q_ell += ell[i] * qe_i;
-                ell_q2_ell += qe_i * qe_i;
-            }
+        let vix2_cumulants = quadratic_cumulants(q0, &g, &gamma_vix, &cov_y);
+        let [vix2_mean, vix2_variance, third, _] = vix2_cumulants;
+        if !vix2_cumulants.iter().all(Real::all_lanes_finite) {
+            return Err(ModelsError::InvalidInput("non-finite QRH VIX cumulants"));
         }
-        let vix2_mean = q0 + tr_q1;
-        let vix2_variance = tr_q2 * 2.0 + ell_norm2;
-        let vix2_k3 = tr_q3 * 8.0 + ell_q_ell * 6.0;
-        let vix2_k4 = tr_q4 * 48.0 + ell_q2_ell * 48.0;
-        let vix2_cumulants = [vix2_mean, vix2_variance, vix2_k3, vix2_k4];
 
-        let is_deterministic = r == 0
-            || expiry.val() == 0.0
-            || (model.a.val() == 0.0 && !model.a.has_nonzero_derivative_lanes())
-            || (vix2_variance.val() <= 1e-28 && !vix2_variance.has_nonzero_derivative_lanes());
-
-        let vix_future = if is_deterministic {
-            vix2_mean.max_val(T::zero()).sqrt()
+        let deterministic = r == 0 || ell.iter().chain(&q_mat).all(|x| x.val() == 0.);
+        // Scale W by a passive power of four. Neither the distribution
+        // nor the implied volatility depends on the chosen quote unit.
+        let unit = if deterministic || vix2_mean.val() <= 0. {
+            1.
         } else {
-            exact_vix_future_laplace(q0, &ell, &q_mat, r, vix2_mean)
+            2_f64.powi((0.5 * vix2_mean.val().log2()).floor() as i32)
         };
+        let unit2 = unit * unit;
+        let (offset, shift) = residual_shift(&residual, &gamma_vix, &g, &gl, unit2);
+        q0 = q0 / unit2 + offset;
+        for x in ell.iter_mut().chain(&mut q_mat) {
+            *x = *x / unit2;
+        }
+        let future = if deterministic {
+            crate::vix::deterministic_vix_future(vix2_mean.max_val(T::zero()), vix2_variance, third)
+        } else {
+            exact_vix_future_laplace(q0, &ell, &q_mat, &shift, vix2_mean / unit2)
+        };
+        let vix_future = future * unit;
 
-        let lag = gauss_laguerre(16, 0.0)?;
+        let trace = (0..r).map(|i| q_mat[i * r + i].val()).sum::<f64>();
+        let lag = gauss_laguerre(24, 0.0)?;
         let mut call_prices = Vec::with_capacity(strikes.len());
         let mut put_prices = Vec::with_capacity(strikes.len());
         let mut implied_vols = Vec::with_capacity(strikes.len());
 
         for &strike in strikes {
-            let (call_u, put_u) = if is_deterministic {
-                (
-                    (vix_future - strike).max_val(T::zero()),
-                    (strike - vix_future).max_val(T::zero()),
-                )
-            } else if r == 1 {
-                let p_u = exact_vix_put_1d(q0, ell[0], q_mat[0], strike);
-                let c_u = (p_u + vix_future - strike).max_val(T::zero());
-                (c_u, p_u)
+            let gap = vix_future - strike;
+            let k = strike / unit;
+            let use_call = gap.val() < 0. || (gap.val() == 0. && !deterministic);
+            // sqrt(W) <= sqrt(q0) + sqrt(trace Q) ||xi||. Even at
+            // rank 32 the Gaussian tail past radius 50 underflows.
+            let otm = if deterministic
+                || strike.val() <= model.c.val().sqrt()
+                || k.val() > q0.val().max(0.).sqrt() + 50. * trace.sqrt()
+            {
+                T::zero()
             } else {
-                let c_u = exact_vix_call_imhof(
+                let p = vix_premium(
                     q0,
                     &ell,
                     &q_mat,
-                    r,
-                    strike,
-                    vix_future,
-                    model.c,
-                    lag.nodes(),
-                    lag.weights(),
-                );
-                let p_u = (c_u - (vix_future - strike)).max_val(T::zero());
-                (c_u, p_u)
+                    &shift,
+                    k,
+                    use_call,
+                    (lag.nodes(), lag.weights()),
+                ) * unit;
+                if !p.all_lanes_finite() {
+                    return Err(ModelsError::InvalidInput("non-finite QRH VIX premium"));
+                }
+                p.max_val(T::zero())
+                    .min_val(if use_call { vix_future } else { strike })
             };
-
-            let iv = if is_deterministic || expiry.val() == 0.0 {
+            let (call_u, put_u) = if use_call {
+                (otm, otm - gap)
+            } else {
+                (otm + gap, otm)
+            };
+            let iv = if deterministic || expiry.val() == 0. {
                 T::zero()
             } else {
-                // Invert from the OTM side for maximum numerical precision.
-                let use_call = strike.val() >= vix_future.val();
-                let otm_price = if use_call { call_u } else { put_u };
-                implied_black_vol(vix_future, strike, expiry, otm_price, use_call)
+                implied_black_vol(future, k, expiry, otm / unit, use_call)
                     .unwrap_or_else(|_| T::zero())
             };
 
@@ -1112,7 +1020,7 @@ pub fn try_price_qrh_matrix_riccati_vix<T: Real>(
             implied_vols.push(iv);
         }
 
-        if !vix_future.all_lanes_finite() || !vix2_cumulants.iter().all(Real::all_lanes_finite) {
+        if !vix_future.all_lanes_finite() {
             return Err(ModelsError::InvalidInput(
                 "non-finite QRH VIX future or cumulants",
             ));

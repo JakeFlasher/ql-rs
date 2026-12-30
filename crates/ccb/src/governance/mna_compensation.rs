@@ -326,36 +326,20 @@ fn largest_remainder_gift_allocations(
     if total_weight == 0 {
         return Err(invalid("empty eligible gift snapshot"));
     }
+    // Every quota has the same denominator. The product of two u64
+    // quantities fits exactly, so order the unreduced remainders directly.
     let mut rows = eligible
-        .iter()
+        .into_iter()
         .map(|(actor, weight)| {
-            let quota = ExactRatio::new(
-                u128::from(units)
-                    .checked_mul(u128::from(**weight))
-                    .ok_or_else(v11_numeric)?,
-                total_weight,
-            )?;
-            Ok(((*actor).clone(), quota.clone(), quota.floor()?))
+            let n = u128::from(units) * u128::from(*weight);
+            (actor.clone(), n % total_weight, n / total_weight)
         })
-        .collect::<Result<Vec<_>, CbPricingError>>()?;
-    let mut left = u128::from(units)
-        .checked_sub(v11_sum(rows.iter().map(|(_, _, floor)| *floor))?)
-        .ok_or_else(|| invalid("gift quota floors exceed pool"))?;
-    rows.sort_by(|left_row, right_row| {
-        let lf = left_row.1.numerator % left_row.1.denominator;
-        let rf = right_row.1.numerator % right_row.1.denominator;
-        let order = rf
-            .saturating_mul(left_row.1.denominator)
-            .cmp(&lf.saturating_mul(right_row.1.denominator));
-        if order == std::cmp::Ordering::Equal {
-            left_row.0.cmp(&right_row.0)
-        } else {
-            order
-        }
-    });
-    for (_, quota, floor) in &mut rows {
-        if left > 0 && quota.numerator % quota.denominator != 0 {
-            *floor = floor.checked_add(1).ok_or_else(v11_numeric)?;
+        .collect::<Vec<_>>();
+    let mut left = v11_sub(u128::from(units), v11_sum(rows.iter().map(|row| row.2))?)?;
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    for (_, remainder, floor) in &mut rows {
+        if left > 0 && *remainder != 0 {
+            *floor += 1;
             left -= 1;
         }
     }
@@ -577,7 +561,6 @@ fn opening(c: &MnaCbConfigV13) -> MnaCbStateV13 {
 pub fn initialize_mna_cb_compensation_state_v13(
     c: &MnaCbConfigV13,
 ) -> Result<MnaCbStateV13, CbPricingError> {
-    validate_terms(c)?;
     let s = opening(c);
     validate(c, &s)?;
     Ok(s)
@@ -639,6 +622,7 @@ fn validate_terms(c: &MnaCbConfigV13) -> Result<(), CbPricingError> {
         }
     }
     for x in &c.consideration {
+        vendor(c, &x.vendor_id)?;
         let basis = x
             .bond_issue_credit_fen
             .times(&q(x.bond_units.into()))?
@@ -833,6 +817,10 @@ fn validate(c: &MnaCbConfigV13, s: &MnaCbStateV13) -> Result<(), CbPricingError>
             return Err(invalid("unearned M&A tier checkpoint"));
         }
     }
+    let mut reserved_lots = BTreeSet::new();
+    if v11_sum(s.batches.values().map(|b| b.buyback_paid_fen))? > c.buyback_total_fen {
+        return Err(invalid("M&A repurchases exceed deal consideration"));
+    }
     for (id, b) in &s.batches {
         if b.batch_id != *id
             || b.vendor_id != expected.batches[id].vendor_id
@@ -842,15 +830,11 @@ fn validate(c: &MnaCbConfigV13, s: &MnaCbStateV13) -> Result<(), CbPricingError>
         {
             return Err(invalid("compensation claim does not close"));
         }
-        for (lot, units) in &b.reserved {
-            if *units == 0
-                || s.lots
-                    .iter()
-                    .find(|l| &l.lot_id == lot)
-                    .is_none_or(|l| *units > l.quantity)
-            {
-                return Err(invalid("missing compensation reservation"));
-            }
+        if (b.completed && !b.reserved.is_empty())
+            || b.reserved.keys().any(|id| !reserved_lots.insert(id))
+            || v11_ratio_cmp(&reserved_credit(c, s, b)?, &b.remaining_fen)?.is_gt()
+        {
+            return Err(invalid("unbacked or excessive compensation reservation"));
         }
     }
     for x in &c.consideration {
@@ -968,6 +952,29 @@ fn lot_index(s: &MnaCbStateV13, id: &str) -> Result<usize, CbPricingError> {
         .position(|l| l.lot_id == id)
         .ok_or_else(|| invalid("unknown M&A lot"))
 }
+fn reserved_credit(
+    c: &MnaCbConfigV13,
+    s: &MnaCbStateV13,
+    batch: &MnaCbCompensationBatchV13,
+) -> Result<ExactRatio, CbPricingError> {
+    batch.reserved.iter().try_fold(q(0), |total, (id, &units)| {
+        let lot = &s.lots[lot_index(s, id)?];
+        if units == 0
+            || units > lot.quantity
+            || c.roles.vendors.get(&batch.vendor_id) != Some(&lot.beneficial_owner)
+            || !c.consideration.iter().any(|x| {
+                x.vendor_id == batch.vendor_id && Some(&x.lineage_id) == lot.lineage_id.as_ref()
+            })
+        {
+            return Err(invalid("missing compensation reservation"));
+        }
+        total.plus(
+            &lot.basis_fen
+                .times(&ExactRatio::new(units.into(), lot.quantity.into())?)?,
+        )
+    })
+}
+
 fn take_lot(s: &mut MnaCbStateV13, id: &str, units: u64) -> Result<MnaCbLotV13, CbPricingError> {
     let i = lot_index(s, id)?;
     let mut part = s.lots[i].clone();
@@ -1140,6 +1147,7 @@ fn act_with_context(
             let treasury = &s.lots[lot_index(s, treasury_lot_id)?];
             if treasury.kind != MnaCbAssetKindV13::TreasuryShare
                 || treasury.beneficial_owner != c.roles.acquirer
+                || treasury.registered_at > n.at
                 || treasury.basis_fen.numerator != 0
                 || treasury.pledge_id.is_some()
                 || treasury.judicially_blocked
@@ -1169,8 +1177,12 @@ fn act_with_context(
                 .get(batch_id)
                 .ok_or_else(|| invalid("unknown batch"))?
                 .clone();
-            if c.roles.vendors.get(&b.vendor_id) != Some(a) || b.completed {
-                return Err(inst_action("not compensation vendor"));
+            if c.roles.vendors.get(&b.vendor_id) != Some(a)
+                || b.completed
+                || lots.is_empty()
+                || !b.reserved.is_empty()
+            {
+                return Err(inst_action("unavailable compensation tender"));
             }
             inst_unique(lots.iter().map(|l| l.0.as_str()))?;
             let terms = vendor(c, &b.vendor_id)?;
@@ -1179,6 +1191,7 @@ fn act_with_context(
                 let l = &s.lots[lot_index(s, id)?];
                 if *units == 0
                     || *units > l.quantity
+                    || l.registered_at > n.at
                     || l.beneficial_owner != *a
                     || l.judicially_blocked
                     || l.pledge_id.is_some()
@@ -1247,7 +1260,11 @@ fn act_with_context(
                 .ok_or_else(|| invalid("unknown batch"))?;
             if !n.cash_open
                 || c.roles.vendors.get(&b.vendor_id) != Some(a)
-                || v11_ratio_cmp(&q(*amount_fen), &b.remaining_fen)?.is_gt()
+                || v11_ratio_cmp(
+                    &q(*amount_fen),
+                    &b.remaining_fen.minus(&reserved_credit(c, s, b)?)?,
+                )?
+                .is_gt()
             {
                 return Err(inst_action("unavailable compensation cash"));
             }
@@ -1370,7 +1387,8 @@ fn act_with_context(
                     return Err(inst_action("reserved compensation title requires release"));
                 }
                 let mut tier_quantities = if let Some(x) = context.as_deref_mut() {
-                    let authorized = x.compensation_authorized(batch_id, id, *units, &n.at);
+                    let authorized =
+                        x.consume_authority(current, &s.released_tiers, batch_id, *units, &n.at)?;
                     x.take_tier_quantities(current, &s.released_tiers, *units, authorized)?
                 } else {
                     None
@@ -1397,6 +1415,7 @@ fn act_with_context(
                         gift.lot_id = format!("gift:{batch_id}:{id}:{}", owner.0);
                         gift.quantity = qty;
                         gift.basis_fen = q(0);
+                        gift.registered_at = n.at.clone();
                         gift.registered_owner = owner.clone();
                         gift.beneficial_owner = owner.clone();
                         if let (Some(x), Some(quantities)) =
@@ -1466,6 +1485,8 @@ fn act_with_context(
                 || l.registered_at > n.at
                 || !n.securities_open
                 || n.at < p.perfection_at
+                || s.batches.values().any(|b| b.reserved.contains_key(lot_id))
+                || s.pledge_releases.contains(agreement_id)
                 || !p.compensation_priority_acknowledged
                 || l.lineage_id
                     .as_ref()
@@ -1483,6 +1504,7 @@ fn act_with_context(
                 .find(|p| &p.agreement_id == agreement_id)
                 .ok_or_else(|| invalid("unknown pledge"))?;
             if !n.cash_open
+                || s.pledge_releases.contains(agreement_id)
                 || !s
                     .lots
                     .iter()
@@ -1908,14 +1930,37 @@ impl MnaCbContextV16 {
             units -= assigned;
         }
     }
-    fn compensation_authorized(
+    // Reservation leaves the release available. Execution consumes only
+    // the locked slice, so installments cannot reuse a quantity-limited grant.
+    fn consume_authority(
+        &mut self,
+        lot: &MnaCbLotV13,
+        released: &BTreeSet<String>,
+        batch: &str,
+        units: u64,
+        at: &InstitutionalInstant,
+    ) -> Result<bool, CbPricingError> {
+        let Some(i) = self.authority_index(batch, &lot.lot_id, units, at) else {
+            return Ok(false);
+        };
+        let available = self.transferable_quantity(lot, released)?.unwrap_or(
+            if lot.tiers.is_subset(released) {
+                lot.quantity
+            } else {
+                0
+            },
+        );
+        self.authorities[i].maximum_units -= units.min(lot.quantity - available);
+        Ok(true)
+    }
+    fn authority_index(
         &self,
         batch: &str,
         lot: &str,
         units: u64,
         at: &InstitutionalInstant,
-    ) -> bool {
-        self.authorities.iter().any(|x| {
+    ) -> Option<usize> {
+        self.authorities.iter().position(|x| {
             x.batch_id == batch
                 && x.lot_id == lot
                 && units <= x.maximum_units
@@ -1935,7 +1980,10 @@ fn compensation_title_available(
     context: Option<&MnaCbContextV16>,
 ) -> Result<bool, CbPricingError> {
     if let Some(context) = context {
-        if context.compensation_authorized(batch, &lot.lot_id, units, at) {
+        if context
+            .authority_index(batch, &lot.lot_id, units, at)
+            .is_some()
+        {
             return Ok(true);
         }
         if let Some(available) = context.transferable_quantity(lot, &state.released_tiers)? {

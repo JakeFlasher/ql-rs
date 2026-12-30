@@ -1,13 +1,12 @@
-//! Out-of-sample primal-dual certification and SIMD AAD sensitivity engines for coupled nonlinear & doubly-reflected FBSDEs:
-//! - Non-nested convex/concave Fenchel--Legendre primal-dual certification
-//!   ([`try_certify_fbsde_primal_dual`], Bender--Schweizer--Zhuo 2017; Rogers 2002) with
-//!   certified 2nd-order Itô--Taylor Brownian-Hessian martingale variance reduction.
+//! Out-of-sample diagnostics and SIMD AAD sensitivities for nonlinear and doubly reflected FBSDEs.
+//! - [`try_evaluate_fbsde_primal_dual`] uses Fenchel dual controls and a second-order
+//!   Brownian martingale control variate.
 //! - 8-lane `ArenaTape<F64x8>` (`TapeVar8`) prefix-checkpointed `FrozenPolicyDanskin`
 //!   SIMD AAD sensitivities ([`try_compute_fbsde_simd8_sensitivities`]) wrt
 //!   $(S_0, \sigma, \Sigma_{\mathrm{corr}}, r_b, r_l, s_{\mathrm{IM}}, \kappa, \lambda_C, \lambda_B)$
 //!   and $t = 0$ Malliavin/Itô identity verification.
 
-use super::dbdp_solver::blend_realized_obstacle_real;
+use super::dbdp_solver::{blend_realized_obstacle_real, sigma_t_mul};
 use super::{
     DbdpSolution, FbsdeDriverCurvature, FbsdeDriverSpec, FbsdeObstacleSpec, ForwardSdeSpec,
     NonlinearFbsdeError, NonlinearFbsdeProblem, SimdDriverVars, SliceBasis, SliceBasisKind,
@@ -15,7 +14,7 @@ use super::{
     fill_philox_normals, is_valid_smoothing_eps, ou_diffusion_scale, smooth_pos_and_d1_simd8,
     step_forward_state_f64,
 };
-use crate::chebyshev_tensor_train::ChebyshevTensorTrain;
+use crate::chebyshev_tensor_train::{ChebyshevTensorTrain, chebyshev_axis_offset};
 use ql_ad::{F64x8, SimdTapeScope, TapeVar8};
 use ql_math::sample_moments::{AntitheticStats, MonteCarloMoments};
 use ql_math::{PhiloxRng, inv_norm_cdf_f64};
@@ -38,9 +37,8 @@ fn eval_tt_val_and_grad_simd8(
     for (k, &xk) in x.iter().enumerate() {
         let (r_left, r_right) = (tt.ranks[k], tt.ranks[k + 1]);
         let (a, b) = (tt.lower[k], tt.upper[k]);
-        let mid = 0.5 * a + 0.5 * b;
-        let inv_half = 1.0 / (0.5 * b - 0.5 * a);
-        let raw_u = (xk - mid) * inv_half;
+        let inv_half = 1.0 / b.midpoint(-a);
+        let raw_u = chebyshev_axis_offset(xk, a, b) * inv_half;
         let u_lo = (xk - a).select_ge_zero(raw_u, TapeVar8::from_f64(-1.0));
         let u = (TapeVar8::from_f64(b) - xk).select_ge_zero(u_lo, TapeVar8::one());
         let s1_lo = (xk - a).select_ge_zero(TapeVar8::from_f64(inv_half), TapeVar8::zero());
@@ -276,7 +274,7 @@ fn cholesky_lower_simd8(corr: &[Vec<TapeVar8>]) -> Result<Vec<Vec<TapeVar8>>, No
     Ok(l)
 }
 
-/// Configuration for non-nested out-of-sample primal-dual certification.
+/// Configuration for non-nested out-of-sample primal-dual diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FbsdePrimalDualConfig {
     pub n_eval_paths: usize,
@@ -296,14 +294,22 @@ impl Default for FbsdePrimalDualConfig {
     }
 }
 
-/// Non-nested simulation-certified primal-dual bracket report.
+/// Primal-dual diagnostics from [`try_evaluate_fbsde_primal_dual`].
+///
+/// The legacy bound names indicate the intended direction of each estimate.
+/// Neither estimate guarantees coverage. The standard errors include a first-order
+/// estimate for dispersion corrections and exclude time discretization and policy error.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FbsdePrimalDualReport {
+    /// Value of the supplied fitted policy, unchanged under market bumps.
     pub y0_dbdp: f64,
+    /// Lower-side simulation estimate. It can exceed the target value.
     pub y0_lower_bound: f64,
     pub lower_bound_std_err: f64,
+    /// Upper-side simulation estimate. It can fall below the target value.
     pub y0_upper_bound: f64,
     pub upper_bound_std_err: f64,
+    /// Upper estimate minus lower estimate. This spread can be negative.
     pub duality_gap: f64,
     pub relative_gap: f64,
     pub mean_stopping_time: f64,
@@ -323,22 +329,24 @@ fn step_forward_girsanov_f64(
     anc: &[f64],
     s_n: &mut [f64],
     x_n: &mut [f64],
-) {
+) -> Result<(), NonlinearFbsdeError> {
     let dw_orig: Vec<f64> = dw_g
         .iter()
         .zip(gamma_k)
         .map(|(&w, &g)| w - g * dt)
         .collect();
-    step_forward_state_f64(sde, sigma0, dt, s_c, x_c, &dw_orig, anc, s_n, x_n);
+    step_forward_state_f64(sde, sigma0, dt, s_c, x_c, &dw_orig, anc, s_n, x_n)
 }
 
 #[inline]
-fn disc_step_factor(beta: f64, dt: f64) -> f64 {
-    if 1.0 + beta * dt > 0.5 {
-        1.0 / (1.0 + beta * dt)
-    } else {
-        (-beta * dt).exp()
+pub(super) fn disc_step_factor(beta: f64, dt: f64) -> Result<f64, NonlinearFbsdeError> {
+    let denom = 1.0 + beta * dt;
+    if !denom.is_finite() || denom <= 1e-12 {
+        return Err(NonlinearFbsdeError::ConvergenceFailure(
+            "nonpositive or singular implicit discount denominator".into(),
+        ));
     }
+    Ok(1.0 / denom)
 }
 
 fn quadratic_martingale_and_frob(hw: &[Vec<f64>], dw: &[f64], dt: f64) -> (f64, f64) {
@@ -483,7 +491,7 @@ fn eval_girsanov_fenchel_bound(
             for j in 0..d {
                 dw_g[j] = zb[j] * sqrt_dt;
             }
-            let g_next = g_disc * disc_step_factor(dual.beta, dt);
+            let g_next = g_disc * disc_step_factor(dual.beta, dt)?;
             let (dn_g, _) = quadratic_martingale_and_frob(&hw, &dw_g, dt);
             conj += g_next * dual.conjugate_value * dt;
             mart += g_next * (dot_f64(&z_h, &dw_g) + dn_g);
@@ -499,7 +507,7 @@ fn eval_girsanov_fenchel_bound(
                 &sol.anchor,
                 &mut sn,
                 &mut xn,
-            );
+            )?;
             sc.copy_from_slice(&sn);
             xc.copy_from_slice(&xn);
         }
@@ -559,6 +567,16 @@ fn eval_forward_portfolio_bound(
     );
     let itm_only = problem.use_itm_only_exercise(cfg.payoff_smoothing_eps);
     let (sqrt_dt, rng) = (dt.sqrt(), PhiloxRng::new(cfg.seed ^ seed_salt));
+    // The hedge accrues by the implicit Euler denominator at each step.
+    let step_max = disc_step_factor(meta.beta_min, dt)?;
+    let step_min = disc_step_factor(meta.beta_max, dt)?;
+    // With a single funding slope the initial mark accrues exactly at
+    // the discount denominator. Cancel it before computing path differences.
+    let initial_mark = if meta.beta_min == meta.beta_max {
+        0.
+    } else {
+        sol.y0
+    };
     let (mut zb, mut dw_k, mut df_dz) = (vec![0.0; d], vec![0.0; d], vec![0.0; d]);
     let (mut sc, mut xc, mut sn, mut xn) = (vec![0.0; d], vec![0.0; d], vec![0.0; d], vec![0.0; d]);
     let (mut stats, mut raw_moments, mut stop_s, mut can_s) = (
@@ -567,13 +585,19 @@ fn eval_forward_portfolio_bound(
         0.0,
         0.0,
     );
+    let mut residuals = Vec::new();
+    if cs != 0. {
+        residuals
+            .try_reserve_exact(n_p)
+            .map_err(|_| fbsde_invalid("too many portfolio residuals"))?;
+    }
 
     for p in 0..n_p {
         let (bp, sgn) = fbsde_antithetic_pair(p, cfg.antithetic);
         sc.copy_from_slice(eff_sde.initial_state());
         eff_sde.state_to_coords_f64(&sc, &sol.anchor, &mut xc);
         let (mut y_port, mut r_path) = (
-            sol.y0,
+            initial_mark,
             if is_upper {
                 f64::NEG_INFINITY
             } else {
@@ -582,11 +606,8 @@ fn eval_forward_portfolio_bound(
         );
         let (mut tau_h, mut sig_h) = (None, None);
 
+        let (mut d_max, mut d_min) = (1.0, 1.0);
         for k in 0..=n_steps {
-            let (d_max, d_min) = (
-                (-meta.beta_min * sol.times[k]).exp(),
-                (-meta.beta_max * sol.times[k]).exp(),
-            );
             let (u_h, z_h, hw, lo, hi) =
                 eval_dual_step_node(problem, sol, k, &sc, &xc, cfg.payoff_smoothing_eps)?;
             update_hits(
@@ -637,6 +658,8 @@ fn eval_forward_portfolio_bound(
                 }
             }
 
+            d_max *= step_max;
+            d_min *= step_min;
             let (fv, _) =
                 eff_drv.eval_val_and_grad_f64(y_port, &z_h, &sol.inv_sigma0_ones, &mut df_dz);
             fill_philox_normals(&rng, bp, k, sgn, &mut zb)?;
@@ -664,7 +687,7 @@ fn eval_forward_portfolio_bound(
                     &sol.anchor,
                     &mut sn,
                     &mut xn,
-                );
+                )?;
             } else {
                 let (dn_k, frob_h) = quadratic_martingale_and_frob(&hw, &dw_k, dt);
                 let c_cert = 0.5 * frob_h * lz * lz * dt * dt;
@@ -682,7 +705,7 @@ fn eval_forward_portfolio_bound(
                     &sol.anchor,
                     &mut sn,
                     &mut xn,
-                );
+                )?;
             }
             sc.copy_from_slice(&sn);
             xc.copy_from_slice(&xn);
@@ -690,9 +713,12 @@ fn eval_forward_portfolio_bound(
         stats
             .push(r_path)
             .map_err(|_| NonlinearFbsdeError::NonFinite("forward portfolio bound"))?;
-        raw_moments
-            .push(r_path)
-            .map_err(|_| NonlinearFbsdeError::NonFinite("forward portfolio bound"))?;
+        if cs != 0. {
+            residuals.push(r_path);
+            raw_moments
+                .push(r_path)
+                .map_err(|_| NonlinearFbsdeError::NonFinite("forward portfolio bound"))?;
+        }
         stop_s += sol.times[tau_h.unwrap_or(n_steps)];
         if is_dbl {
             can_s += sol.times[sig_h.unwrap_or(n_steps)];
@@ -701,30 +727,71 @@ fn eval_forward_portfolio_bound(
     let (mean_r, se_r) = stats
         .finish()
         .map_err(|_| NonlinearFbsdeError::NonFinite("forward portfolio stats"))?;
-    let (_, raw_se_r) = raw_moments
-        .estimate()
-        .map_err(|_| NonlinearFbsdeError::NonFinite("forward portfolio sample std"))?;
     let n = n_p as f64;
-    let std_r = raw_se_r * n.sqrt();
-    let bound = sol.y0 + mean_r + if is_upper { cs * std_r } else { -cs * std_r };
-    let bound_se = (1.0 + cs) * se_r;
+    let mut bound = initial_mark + mean_r;
+    let mut bound_se = se_r;
+    if cs != 0. {
+        let (_, raw_se) = raw_moments
+            .estimate()
+            .map_err(|_| NonlinearFbsdeError::NonFinite("forward portfolio sample std"))?;
+        let sd = raw_se * n.sqrt();
+        let coefficient = if is_upper { cs } else { -cs };
+        bound += coefficient * sd;
+        if sd > 0. {
+            // Delta method for mean + coefficient * sample SD. Keep each
+            // independent pair together, including covariance of the terms.
+            let weight = 0.5 * coefficient * (n / (n - 1.));
+            let mut influence = AntitheticStats::new(cfg.antithetic);
+            for value in residuals {
+                let r = value - mean_r;
+                influence
+                    .push(r * (1. + weight * (r / sd)))
+                    .map_err(|_| NonlinearFbsdeError::NonFinite("forward portfolio influence"))?;
+            }
+            bound_se = influence
+                .finish()
+                .map_err(|_| NonlinearFbsdeError::NonFinite("forward portfolio influence"))?
+                .1;
+        }
+    }
     if !bound.is_finite() || !bound_se.is_finite() {
         return Err(NonlinearFbsdeError::NonFinite("forward portfolio bound"));
     }
     Ok((bound, bound_se, stop_s / n, is_dbl.then(|| can_s / n)))
 }
 
-/// Non-nested simulation-certified primal-dual bracket $Y_0^{\mathrm{low}} \le Y_0 \le Y_0^{\mathrm{up}}$.
-pub fn try_certify_fbsde_primal_dual(
+/// Evaluate a fitted policy on fresh paths using dual controls and a forward hedge.
+///
+/// The Girsanov simulation shifts the diffusion drift and discounts by
+/// $1/(1+\beta\Delta t)$. This mixes continuous-time drift control with an
+/// Euler discount. At finite step size both estimates can lie on the same side
+/// of either the Euler value or the continuous-time value, even with unlimited paths.
+/// Check sensitivity to the time grid separately from sampling error.
+///
+/// The discrete comparison in [Bender, Schweizer and Zhuo, §2](https://arxiv.org/pdf/1310.3694)
+/// requires bounded increment weights satisfying equation (2). The untruncated
+/// Gaussian increments here do not meet that condition in general.
+pub fn try_evaluate_fbsde_primal_dual(
     problem: &NonlinearFbsdeProblem,
     solution: &DbdpSolution,
     config: &FbsdePrimalDualConfig,
 ) -> Result<FbsdePrimalDualReport, NonlinearFbsdeError> {
-    problem.validate()?;
+    let (_, sigma0, inv_w) = problem.validate()?;
     solution.validate_for_problem(problem)?;
     if config.n_eval_paths < 8 || !is_valid_smoothing_eps(config.payoff_smoothing_eps) {
         return Err(fbsde_invalid("invalid FbsdePrimalDualConfig"));
     }
+    // Keep the fitted state policy under market bumps. Brownian exposures
+    // and the forward dynamics both use the requested diffusion.
+    let mut policy = std::borrow::Cow::Borrowed(solution);
+    if solution.sigma0 != sigma0 || solution.inv_sigma0_ones != inv_w {
+        let grad = solve_lower_triangular_transpose_f64(&solution.sigma0, &solution.z0)?;
+        let bumped = policy.to_mut();
+        bumped.z0 = sigma_t_mul(&sigma0, &grad);
+        bumped.sigma0 = sigma0;
+        bumped.inv_sigma0_ones = inv_w;
+    }
+    let solution = policy.as_ref();
     let meta = problem.driver.dual_bounds_meta(&solution.inv_sigma0_ones);
     let (s1, s2) = (0x1111_2222_3333_4444, 0x5555_6666_7777_8888);
     let ((lo, lo_se, stop_lo, cancel_lo), (up, up_se, _, _)) = match meta.curvature {
@@ -746,6 +813,10 @@ pub fn try_certify_fbsde_primal_dual(
         ),
     };
     let duality_gap = up - lo;
+    if !duality_gap.is_finite() || !stop_lo.is_finite() || cancel_lo.is_some_and(|t| !t.is_finite())
+    {
+        return Err(NonlinearFbsdeError::NonFinite("primal-dual report"));
+    }
     Ok(FbsdePrimalDualReport {
         y0_dbdp: solution.y0,
         y0_lower_bound: lo,
@@ -759,6 +830,10 @@ pub fn try_certify_fbsde_primal_dual(
         curvature: meta.curvature,
     })
 }
+
+/// Compatibility name for [`try_evaluate_fbsde_primal_dual`]. The estimates carry no coverage guarantee.
+#[doc(inline)]
+pub use try_evaluate_fbsde_primal_dual as try_certify_fbsde_primal_dual;
 
 /// Configuration for 8-lane `TapeVar8` prefix-checkpointed `FrozenPolicyDanskin` AAD.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -837,11 +912,10 @@ impl FrozenPolicySetup {
         policy: &DbdpSolution,
         config: &FbsdeSimd8Config,
     ) -> Result<Self, NonlinearFbsdeError> {
-        problem.validate()?;
+        let (_, sigma0, inv_w) = problem.validate()?;
         config.validate()?;
         policy.validate_for_problem(problem)?;
         let d = problem.forward_sde.dim();
-        let (_, sigma0, inv_w) = problem.forward_sde.validate_and_factor()?;
         let n_steps = problem.n_steps;
         let dt = problem.maturity / (n_steps as f64);
         let g0 = solve_lower_triangular_transpose_f64(&policy.sigma0, &policy.z0)?;
@@ -872,7 +946,7 @@ fn implicit_euler_step_f64(
     for _ in 0..iters {
         let (fv, df_dy) = driver.eval_val_and_grad_f64(u, z_k, inv_w, df_dz);
         let denom = 1.0 - df_dy * dt;
-        if !fv.is_finite() || !denom.is_finite() || denom.abs() <= 1e-12 {
+        if !fv.is_finite() || !denom.is_finite() || denom <= 1e-12 {
             return Err(NonlinearFbsdeError::ConvergenceFailure(
                 "frozen-policy implicit Euler pole or non-finite iterate".into(),
             ));
@@ -902,7 +976,7 @@ fn implicit_euler_step_simd8(
         let denom = TapeVar8::one() - df_dy * dt;
         if !fv.all_lanes_finite()
             || !denom.all_lanes_finite()
-            || denom.to_array().iter().any(|&v| v.abs() <= 1e-12)
+            || denom.to_array().iter().any(|&v| v <= 1e-12)
         {
             return Err(NonlinearFbsdeError::ConvergenceFailure(
                 "SIMD8 implicit Euler pole or non-finite iterate".into(),
@@ -1040,9 +1114,7 @@ pub fn try_eval_fbsde_frozen_policy_primal(
 ) -> Result<(f64, f64), NonlinearFbsdeError> {
     let setup = FrozenPolicySetup::prepare(problem, policy, config)?;
     let (d, n_steps, dt, sqrt_dt) = (setup.d, setup.n_steps, setup.dt, setup.sqrt_dt);
-    let z0_cur: Vec<f64> = (0..d)
-        .map(|j| (j..d).map(|i| setup.sigma0[i][j] * setup.g0[i]).sum())
-        .collect();
+    let z0_cur = sigma_t_mul(&setup.sigma0, &setup.g0);
     let (rng, mut zb, mut df_dz) = (PhiloxRng::new(config.seed), vec![0.0; d], vec![0.0; d]);
     let mut states = vec![vec![0.0; d]; n_steps + 1];
     let mut coords = vec![vec![0.0; d]; n_steps + 1];
@@ -1076,7 +1148,7 @@ pub fn try_eval_fbsde_frozen_policy_primal(
                 &policy.anchor,
                 &mut sn,
                 &mut xn,
-            );
+            )?;
             states[k + 1].copy_from_slice(&sn);
             coords[k + 1].copy_from_slice(&xn);
             if k == 0 {
@@ -1286,7 +1358,7 @@ pub fn try_compute_fbsde_simd8_sensitivities(
         let init_c_v: Vec<TapeVar8> = (0..d)
             .map(|i| {
                 if problem.forward_sde.is_gbm() {
-                    (s0_v[i] / anc[i]).ln()
+                    super::log_relative_simd8(s0_v[i], anc[i])
                 } else {
                     s0_v[i] - anc[i]
                 }
@@ -1345,7 +1417,13 @@ pub fn try_compute_fbsde_simd8_sensitivities(
                     match &problem.forward_sde {
                         ForwardSdeSpec::GbmLogNormal { .. } => {
                             co_v[k + 1][i] = co_v[k][i] + gbm_drift_v[i] + diff;
-                            st_v[k + 1][i] = co_v[k + 1][i].exp() * anc[i];
+                            let x = co_v[k + 1][i];
+                            st_v[k + 1][i] = if x.to_array().into_iter().any(super::needs_log_level)
+                            {
+                                (x + anc[i].ln()).exp()
+                            } else {
+                                x.exp() * anc[i]
+                            };
                         }
                         ForwardSdeSpec::OrnsteinUhlenbeck {
                             mean_reversion: mr,
@@ -1353,11 +1431,18 @@ pub fn try_compute_fbsde_simd8_sensitivities(
                             ..
                         } => {
                             let ds = ou_diffusion_scale(mr[i], dt);
-                            st_v[k + 1][i] = TapeVar8::from_f64(lm[i])
-                                + (st_v[k][i] - lm[i]) * (-mr[i] * dt).exp()
-                                + diff * ds;
+                            st_v[k + 1][i] =
+                                super::ou_step_mean(st_v[k][i], lm[i], mr[i] * dt) + diff * ds;
                             co_v[k + 1][i] = st_v[k + 1][i] - anc[i];
                         }
+                    }
+                    let state = st_v[k + 1][i];
+                    if !state.all_lanes_finite()
+                        || !co_v[k + 1][i].all_lanes_finite()
+                        || (problem.forward_sde.is_gbm()
+                            && state.to_array().iter().any(|&x| x <= 0.))
+                    {
+                        return Err(NonlinearFbsdeError::NonFinite("SIMD8 forward path"));
                     }
                 }
                 uh_v[k] = eval_policy_slice_simd8(
@@ -1450,15 +1535,22 @@ pub fn try_compute_fbsde_simd8_sensitivities(
                 }
             })
             .collect();
-        let z0_m: Vec<f64> = (0..d)
-            .map(|j| (j..d).map(|i| sigma0_p[i][j] * sc_g[i]).sum())
-            .collect();
+        let z0_m = sigma_t_mul(sigma0_p, &sc_g);
         let z0_diff = z0_m
             .iter()
-            .zip(&policy.z0)
-            .map(|(a, b)| (a - b).powi(2))
-            .sum::<f64>()
-            .sqrt();
+            .zip(sigma_t_mul(sigma0_p, g0))
+            .map(|(a, b)| a - b)
+            .fold(0., f64::hypot);
+        if !z0_diff.is_finite()
+            || d_spots
+                .iter()
+                .chain(&d_vols)
+                .chain(d_corr.iter().flatten())
+                .any(|x| !x.is_finite())
+            || (0..drv_vars.len()).any(|idx| !rd(idx).is_finite())
+        {
+            return Err(NonlinearFbsdeError::NonFinite("SIMD8 sensitivity report"));
+        }
         Ok(FbsdeSimd8SensitivityReport {
             eval_y0,
             eval_std_err,

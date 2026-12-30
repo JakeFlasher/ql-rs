@@ -175,6 +175,7 @@ impl<T: Real> DatedNthDefault<T> {
             }
             let mut events = Vec::new();
             let mut alive = Vec::new();
+            let unit = Scaled::from_f64(1.);
             for n in names {
                 if !n.recovery.all_lanes_finite()
                     || !(0. ..=1.).contains(&n.recovery.val())
@@ -183,9 +184,10 @@ impl<T: Real> DatedNthDefault<T> {
                 {
                     return Err(InvalidTerms);
                 }
-                let loss = n.claim_multiplier * (T::one() - n.recovery);
                 match n.status {
-                    RankNameStatus::Alive { curve, clock } => alive.push((curve, clock, loss)),
+                    RankNameStatus::Alive { curve, clock } => {
+                        alive.push((curve, clock, n.claim_multiplier, T::one() - n.recovery))
+                    }
                     RankNameStatus::Defaulted {
                         event,
                         order,
@@ -194,7 +196,7 @@ impl<T: Real> DatedNthDefault<T> {
                         if event > m.as_of || settlement < event {
                             return Err(InvalidTerms);
                         }
-                        events.push((event, order, settlement, loss));
+                        events.push((event, order, settlement, n));
                     }
                 }
             }
@@ -208,8 +210,14 @@ impl<T: Real> DatedNthDefault<T> {
             let mut cash = RankCash::new(self, discount, m.discount_clock, m.dates)?;
             let maturity = self.periods.last().expect("validated schedule").accrual_end;
             let mut prob = T::zero();
-            if let Some(&(hit, _, settlement, loss)) = events.get(t.rank - 1) {
-                prob = cash.observed_hit(hit, settlement, loss)?.0;
+            let mut mark_scale = unit;
+            if let Some(&(hit, _, settlement, name)) = events.get(t.rank - 1) {
+                let (p, df) = cash.observed_hit(hit, settlement)?;
+                return cash.finish(
+                    p,
+                    unit,
+                    [name.claim_multiplier, T::one() - name.recovery, df],
+                );
             } else {
                 let mut cursor = m.as_of;
                 let mut path = None;
@@ -218,7 +226,7 @@ impl<T: Real> DatedNthDefault<T> {
                     if m.max_step_days == 0 {
                         return Err(InvalidTerms);
                     }
-                    for (c, clock, _) in &alive {
+                    for (c, clock, _, _) in &alive {
                         c.validate_nodes().map_err(|_| InvalidTerms)?;
                         let base = clock.year_fraction(c.reference_date, m.as_of, None, None);
                         if m.as_of < c.reference_date || !base.is_finite() || base < 0. {
@@ -226,10 +234,33 @@ impl<T: Real> DatedNthDefault<T> {
                         }
                         origins.push(base);
                     }
+                    // Preserve tiny marked losses through the rank recursion.
+                    // A common binary scale leaves both probabilities and ties intact.
+                    let mut largest = 0_f64;
+                    let mut tiny = false;
+                    for &(_, _, claim, lgd) in &alive {
+                        let amount = claim.val() * lgd.val();
+                        largest = largest.max(amount);
+                        tiny |= claim.val() > 0. && lgd.val() > 0. && amount < f64::MIN_POSITIVE;
+                    }
+                    if tiny {
+                        let shift = (1023 - Scaled::from_f64(largest).exp2).clamp(0, 128);
+                        mark_scale = unit.scale_exp2(shift);
+                    }
+                    let marks = alive
+                        .iter()
+                        .map(|&(_, _, claim, lgd)| {
+                            if mark_scale == unit {
+                                claim * lgd
+                            } else {
+                                T::sum_products(&[(mark_scale, [claim, lgd])])
+                            }
+                        })
+                        .collect();
                     path = Some(RankPath::new(
                         t.rank - events.len(),
                         m.surviving_copula,
-                        alive.iter().map(|x| x.2).collect(),
+                        marks,
                         model,
                     )?);
                 }
@@ -242,7 +273,7 @@ impl<T: Real> DatedNthDefault<T> {
                     let mut advance = |from: Date, to: Date| -> Result<_, DatedNthError> {
                         let times = alive
                             .iter()
-                            .map(|(c, dc, _)| {
+                            .map(|(c, dc, _, _)| {
                                 (
                                     dc.year_fraction(c.reference_date, from, None, None),
                                     dc.year_fraction(c.reference_date, to, None, None),
@@ -250,7 +281,7 @@ impl<T: Real> DatedNthDefault<T> {
                             })
                             .collect::<Vec<_>>();
                         let mut cuts = Vec::new();
-                        for ((c, _, _), &(l, h)) in alive.iter().zip(&times) {
+                        for ((c, _, _, _), &(l, h)) in alive.iter().zip(&times) {
                             if !l.is_finite() || !h.is_finite() || l < 0. || h < l {
                                 return Err(InvalidTerms);
                             }
@@ -267,7 +298,7 @@ impl<T: Real> DatedNthDefault<T> {
                                 .iter()
                                 .zip(&origins)
                                 .zip(&times)
-                                .map(|(((c, _, _), &origin), &(l, h))| {
+                                .map(|(((c, _, _, _), &origin), &(l, h))| {
                                     c.conditional_default_probability(
                                         origin,
                                         if u == 1. { h } else { (h - l).mul_add(u, l) },
@@ -297,7 +328,8 @@ impl<T: Real> DatedNthDefault<T> {
                     }
                 }
             }
-            cash.finish(prob)
+            let prot = cash.prot;
+            cash.finish(prob, unit / mark_scale, [prot, T::one(), T::one()])
         })
     }
 }
@@ -326,14 +358,10 @@ impl DatedNthDefault<f64> {
         let mut cash = RankCash::new(self, discount, m.discount_clock, m.dates)?;
         let mut protection = Scaled::ZERO;
         if let Some(hit) = panel.observed().get(k - 1) {
-            let (p, df) = cash.observed_hit(hit.event, hit.settlement, 0.)?;
-            scaled_add(
-                &mut protection,
-                Scaled::from_f64(hit.loss_given_default),
-                claim_multipliers[hit.issuer],
-                df,
-            );
-            return cash.finish_sampled(p, protection);
+            let (p, df) = cash.observed_hit(hit.event, hit.settlement)?;
+            protection =
+                Scaled::from_f64(hit.loss_given_default) * claim_multipliers[hit.issuer] * df;
+            return cash.finish(p, protection, [1.; 3]);
         }
         let maturity = self.periods.last().expect("validated schedule").accrual_end;
         if maturity > panel.horizon() {
@@ -364,12 +392,10 @@ impl DatedNthDefault<f64> {
                 if date > cp.accrual_start {
                     let df = cash.hit(cp, date, m.default_payment.pay(date)?, dp, 0.)?;
                     for (i, e) in events[start..cursor].iter().enumerate() {
-                        scaled_add(
-                            &mut protection,
-                            distribution.marked_amount(start + i),
-                            claim_multipliers[e.issuer],
-                            df,
-                        );
+                        protection = protection
+                            + distribution.marked_amount(start + i)
+                                * claim_multipliers[e.issuer]
+                                * df;
                     }
                 }
             }
@@ -379,7 +405,7 @@ impl DatedNthDefault<f64> {
             cash.coupon(cp, surv)?;
             p_hit = tail;
         }
-        cash.finish_sampled(p_hit, protection)
+        cash.finish(p_hit, protection, [1.; 3])
     }
 }
 
@@ -442,18 +468,13 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> RankCash<'a, T, D> {
         }
         Ok(x)
     }
-    fn observed_hit(
-        &mut self,
-        event: Date,
-        settlement: Date,
-        loss: T,
-    ) -> Result<(T, T), DatedNthError> {
+    fn observed_hit(&mut self, event: Date, settlement: Date) -> Result<(T, T), DatedNthError> {
         let mut df = T::zero();
         for p in &self.trade.periods {
             if event > p.accrual_end {
                 self.coupon(p, T::one())?;
-            } else if event >= p.accrual_start {
-                df = self.hit(p, event, settlement, T::one(), loss)?;
+            } else if event > p.accrual_start {
+                df = self.hit(p, event, settlement, T::one(), T::zero())?;
                 break;
             } else {
                 break;
@@ -475,27 +496,51 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> RankCash<'a, T, D> {
             df,
         ))
     }
-    fn finish(self, prob: T) -> Result<DatedNthValue<T>, DatedNthError> {
+    // Keep the claim, notional and quote denominators separate until the
+    // requested output is formed. A unit claim may not fit in a scalar.
+    fn finish(
+        self,
+        prob: T,
+        amount: Scaled,
+        factors: [T; 3],
+    ) -> Result<DatedNthValue<T>, DatedNthError> {
         let t = self.trade.terms;
         let up = self.df(t.upfront_date)?;
-        let (fee, prot, aod) = (self.fee, self.prot, self.aod);
-        let ann = (fee + aod) * t.notional;
-        let sign = if t.side == ProtectionSide::Buyer {
-            1.
+        let signed = if t.side == ProtectionSide::Buyer {
+            t.notional
         } else {
-            -1.
+            -t.notional
         };
-        let signed = t.notional * sign;
+        let [claim, lgd, df] = factors;
+        let unit = Scaled::from_f64(1.);
+        let one = T::one();
+        let ann = self.fee + self.aod;
+        let spread = t.running_spread;
+        let upfront = t.upfront_fraction;
+        let premium = |x, y| T::sum_products(&[(-unit, [signed, x, y])]);
+        let quote = |den: T, base: T, rate: T| {
+            let k = unit / den.val();
+            T::sum_products(&[(amount * k, factors), (-k, [base, rate, one])])
+                / T::sum_products(&[(k, [den])])
+        };
+        let protection = (amount, [signed, claim, lgd, df]);
         let v = DatedNthValue {
-            protection: signed * prot,
-            scheduled_premium: -signed * fee * t.running_spread,
-            default_accrual: -signed * aod * t.running_spread,
-            upfront: -signed * up * t.upfront_fraction,
-            npv: signed * (prot - (fee + aod) * t.running_spread - up * t.upfront_fraction),
-            risky_annuity: ann,
-            fair_running_spread: ((fee + aod).val() > 0.)
-                .then(|| (prot - up * t.upfront_fraction) / (fee + aod)),
-            fair_upfront: (up.val() > 0.).then(|| (prot - (fee + aod) * t.running_spread) / up),
+            protection: T::sum_products(&[protection]),
+            scheduled_premium: premium(self.fee, spread),
+            default_accrual: premium(self.aod, spread),
+            upfront: premium(up, upfront),
+            npv: T::sum_products(&[
+                protection,
+                (-unit, [signed, self.fee, spread, one]),
+                (-unit, [signed, self.aod, spread, one]),
+                (-unit, [signed, up, upfront, one]),
+            ]),
+            risky_annuity: T::sum_products(&[
+                (unit, [t.notional, self.fee]),
+                (unit, [t.notional, self.aod]),
+            ]),
+            fair_running_spread: (ann.val() > 0.).then(|| quote(ann, up, upfront)),
+            fair_upfront: (up.val() > 0.).then(|| quote(up, ann, spread)),
             trigger_probability: prob,
         };
         if [
@@ -515,89 +560,5 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> RankCash<'a, T, D> {
             return Err(DatedNthError::InvalidTerms);
         }
         Ok(v)
-    }
-}
-
-// Positive discounted claim sums are separate from coupon/fee cash. Scaling
-// each operand first also covers a huge claim multiplied by a tiny discount.
-fn scaled_mul(a: Scaled, b: f64) -> Scaled {
-    let b = Scaled::from_f64(b);
-    let hi = a.hi * b.hi;
-    Scaled::from_dd_exp2(hi, a.hi.mul_add(b.hi, -hi) + a.lo * b.hi, a.exp2 + b.exp2)
-}
-fn scaled_div(a: Scaled, b: f64) -> f64 {
-    let b = Scaled::from_f64(b);
-    let hi = a.hi / b.hi;
-    Scaled::from_dd_exp2(
-        hi,
-        ((-hi).mul_add(b.hi, a.hi) + a.lo) / b.hi,
-        a.exp2 - b.exp2,
-    )
-    .to_f64()
-}
-fn scaled_add(total: &mut Scaled, mark: Scaled, claim: f64, df: f64) {
-    let mut x = scaled_mul(scaled_mul(mark, claim), df);
-    if x.is_zero() {
-        return;
-    }
-    if total.is_zero() {
-        *total = x;
-        return;
-    }
-    if total.exp2 < x.exp2 {
-        std::mem::swap(total, &mut x);
-    }
-    let ratio = 2_f64.powi((x.exp2 - total.exp2) as i32);
-    let y = x.hi * ratio;
-    let h = total.hi + y;
-    let e = if total.hi >= y {
-        (total.hi - h) + y
-    } else {
-        (y - h) + total.hi
-    };
-    *total = Scaled::from_dd_exp2(h, e + total.lo + x.lo * ratio, total.exp2);
-}
-impl<D: YieldTermStructure<f64> + ?Sized> RankCash<'_, f64, D> {
-    fn finish_sampled(
-        mut self,
-        prob: f64,
-        protection: Scaled,
-    ) -> Result<DatedNthValue, DatedNthError> {
-        let unit = protection.to_f64();
-        if unit.is_normal() || protection.is_zero() {
-            self.prot = unit;
-            return self.finish(prob);
-        }
-        // A per-unit loss may round to zero even with finite cash or a
-        // meaningful fair running rate. Preserve the separate binary exponent
-        // until multiplication by face or division by the quoted sensitivity.
-        let t = self.trade.terms;
-        let ann = self.fee + self.aod;
-        let up = self.df(t.upfront_date)?;
-        let mut v = self.finish(prob)?;
-        let pv = scaled_mul(protection, t.notional).to_f64();
-        v.protection = if t.side == ProtectionSide::Buyer {
-            pv
-        } else {
-            -pv
-        };
-        v.npv += v.protection;
-        if let Some(q) = v.fair_running_spread.as_mut() {
-            *q += scaled_div(protection, ann);
-        }
-        if let Some(q) = v.fair_upfront.as_mut() {
-            *q += scaled_div(protection, up);
-        }
-        if !v.protection.is_finite()
-            || !v.npv.is_finite()
-            || v.fair_running_spread
-                .iter()
-                .chain(v.fair_upfront.iter())
-                .any(|q| !q.is_finite())
-        {
-            Err(DatedNthError::InvalidTerms)
-        } else {
-            Ok(v)
-        }
     }
 }

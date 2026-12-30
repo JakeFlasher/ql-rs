@@ -28,6 +28,51 @@ pub(crate) fn price_lsmc_cb_with_dynamics(
     .map(|(report, _, _, _)| report)
 }
 
+impl LsmcConfig {
+    pub(crate) fn validate_path_controls(&self) -> Result<(), CbPricingError> {
+        if self.num_paths == 0 || self.steps_per_year == 0 || self.basis_degree > 12 {
+            return Err(CbPricingError::InvalidRequest(
+                "LSMC path and basis parameters are outside their domain".into(),
+            ));
+        }
+        if !self.downward_reset_probability.is_finite()
+            || !(0.0..=1.0).contains(&self.downward_reset_probability)
+            || self
+                .downward_reset_floor
+                .is_some_and(|floor| !floor.is_finite() || floor <= 0.0)
+        {
+            return Err(CbPricingError::InvalidRequest(
+                "downward reset probability/floor is outside its domain".into(),
+            ));
+        }
+        if self
+            .daily_stock_price_limit_pct
+            .is_some_and(|limit| !limit.is_finite() || limit <= 0.0 || limit > 1.0)
+        {
+            return Err(CbPricingError::InvalidRequest(
+                "daily_stock_price_limit_pct must be in (0, 1]".into(),
+            ));
+        }
+        if self
+            .daily_suspension_probability
+            .is_some_and(|probability| {
+                !probability.is_finite() || !(0.0..1.0).contains(&probability)
+            })
+        {
+            return Err(CbPricingError::InvalidRequest(
+                "daily_suspension_probability must be in [0, 1)".into(),
+            ));
+        }
+        if let Some(policy) = self.endogenous_reset {
+            policy.validate()?;
+        }
+        if let Some(rule) = self.face_value_delisting {
+            rule.validate()?;
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn price_lsmc_cb_internal(
     contract: &ResolvedConvertibleBond,
@@ -54,54 +99,9 @@ pub(super) fn price_lsmc_cb_internal(
     if let Some(terms) = config.mandatory_terms.as_ref() {
         terms.validate()?;
     }
-    if market.valuation_date != contract.valuation_date
-        || market.venue != contract.spec.spec.venue
-        || market.currency != contract.spec.spec.currency
-    {
-        return Err(CbPricingError::InvalidRequest(
-            "market identity must match the resolved contract".into(),
-        ));
-    }
-    if let Some(terms) = market.cross_currency {
-        terms.validate().map_err(CbPricingError::Market)?;
-    }
-    if config.num_paths == 0 || config.steps_per_year == 0 || config.basis_degree > 12 {
-        return Err(CbPricingError::InvalidRequest(
-            "LSMC path and basis parameters are outside their domain".into(),
-        ));
-    }
-    if !config.downward_reset_probability.is_finite()
-        || !(0.0..=1.0).contains(&config.downward_reset_probability)
-        || config
-            .downward_reset_floor
-            .is_some_and(|floor| !floor.is_finite() || floor <= 0.0)
-    {
-        return Err(CbPricingError::InvalidRequest(
-            "downward reset probability/floor is outside its domain".into(),
-        ));
-    }
-    if config
-        .daily_stock_price_limit_pct
-        .is_some_and(|limit| !limit.is_finite() || limit <= 0.0 || limit > 1.0)
-    {
-        return Err(CbPricingError::InvalidRequest(
-            "daily_stock_price_limit_pct must be in (0, 1]".into(),
-        ));
-    }
-    if config
-        .daily_suspension_probability
-        .is_some_and(|probability| !probability.is_finite() || !(0.0..1.0).contains(&probability))
-    {
-        return Err(CbPricingError::InvalidRequest(
-            "daily_suspension_probability must be in [0, 1)".into(),
-        ));
-    }
-    if let Some(policy) = config.endogenous_reset {
-        policy.validate()?;
-    }
-    if let Some(rule) = config.face_value_delisting {
-        rule.validate()?;
-    }
+    contract.validate_market_identity(market)?;
+    crate::resolve::validate_clause_owners(contract)?;
+    config.validate_path_controls()?;
     if let Some(jdcev) = &config.jdcev {
         jdcev.validate().map_err(CbPricingError::Market)?;
     }
@@ -208,8 +208,11 @@ pub(super) fn price_lsmc_cb_internal(
             ));
         }
     }
-    let initial_call_triggers = trigger_states_for_kind(contract, 0)?;
-    let mut initial_reset_triggers = trigger_states_for_kind(contract, 1)?;
+    let [
+        initial_call_triggers,
+        mut initial_reset_triggers,
+        initial_put_triggers,
+    ] = trigger_states(contract)?;
     if initial_reset_triggers.is_empty() && config.endogenous_reset.is_some() {
         initial_reset_triggers.push(FutureTriggerPathState::new(TriggerRule {
             threshold: 0.85,
@@ -219,7 +222,28 @@ pub(super) fn price_lsmc_cb_internal(
             direction: TriggerDirection::Less,
         })?);
     }
-    let initial_put_triggers = trigger_states_for_kind(contract, 2)?;
+    // The historical ledger survives a lifecycle roll. A zero horizon alone
+    // can still carry an unpaid redemption or an exercise decision today.
+    if contract.closed_lifecycle() {
+        let report = CbPriceReport {
+            model_price: 0.,
+            total_price: 0.,
+            bond_floor: 0.,
+            equity_value: 0.,
+            exercise_summary: ExerciseSummary {
+                prob_conversion: 0.,
+                prob_call: 0.,
+                prob_put: 0.,
+                prob_default: 0.,
+            },
+            diagnostics: ModelDiagnostics::settled(contract),
+        };
+        let dual = collect_dual_stats.then_some(LsmcDualStats {
+            raw_dual_mean: 0.,
+            dual_standard_error: 0.,
+        });
+        return Ok((report, None, dual, LsmcStoppingPolicy::default()));
+    }
     let mut step_bond_cash = vec![0.0; steps + 1];
     let mut deterministic_default = None;
     let mut deterministic_default_cash = None;
@@ -228,7 +252,7 @@ pub(super) fn price_lsmc_cb_internal(
         .event_book
         .events
         .iter()
-        .filter(|event| event.date >= contract.valuation_date)
+        .filter(|event| contract.live_event_date(event.date))
     {
         let event_time = (event.date - contract.valuation_date) as f64 / 365.0 - calendar_offset;
         if event_time < -1e-12 {
@@ -255,44 +279,46 @@ pub(super) fn price_lsmc_cb_internal(
     }
     let half_sigma2 = 0.5 * sigma * sigma;
     let mut step_schedules = Vec::with_capacity(steps + 1);
-    let root_make_whole_cash = step_crossed_events[0]
-        .iter()
-        .filter(|e| matches!(e.kind, EventKind::MakeWhole))
-        .map(|e| e.cash_amount)
-        .sum();
-    let root_has_make_whole = step_crossed_events[0]
-        .iter()
-        .any(|e| matches!(e.kind, EventKind::MakeWhole));
+    let make_whole = |events: &[&crate::events::ResolvedEvent]| -> Result<_, CbPricingError> {
+        let mut ratio = 0.;
+        let mut cash = 0.;
+        for event in events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::MakeWhole))
+        {
+            ratio = contract.make_whole_ratio(event.date)?;
+            cash += event.cash_amount.max(0.);
+        }
+        Ok((ratio, cash))
+    };
+    let (make_whole_ratio, make_whole_cash) = make_whole(&step_crossed_events[0])?;
+    let conv_avail =
+        contract.elective_conversion_on(contract.valuation_date, config.mandatory_terms);
+    let [call_event, put_event] = contract.exercise_quotes(contract.valuation_date, conv_avail)?;
+    let root_rate = market.instantaneous_rate(0., 1. / 365.);
     step_schedules.push(LsmcStepSchedule {
         date: contract.valuation_date,
         time: 0.0,
         dt: 0.0,
-        rf: market.instantaneous_rate(0.0, 1.0 / 365.0),
-        borrow: market.borrow_rate(0.0).map_err(CbPricingError::Market)?,
+        rf: root_rate,
+        borrow: market.borrow_rate(0.)?
+            + market.cross_currency.map_or(0., |fx| {
+                fx.effective_carry_adjustment(root_rate, base_sigma)
+            }),
         hazard: market.hazard_rate(0.0),
         drift: 0.0,
-        dividend_amounts: Vec::new(),
+        spot_actions: Vec::new(),
         observe_close: false,
         crossed_events: std::mem::take(&mut step_crossed_events[0]),
-        default_prob: 0.0,
+        default_and_survival: (0.0, 1.0),
         put_win: false,
         within_put_defense: false,
-        conv_avail: contract.conversion_is_available(contract.valuation_date),
-        put_event: active_put_event(contract, contract.valuation_date),
-        call_event: active_call_event(contract, contract.valuation_date),
-        call_notice_days: contract
-            .spec
-            .spec
-            .issuer_calls
-            .iter()
-            .find(|call| {
-                contract.valuation_date >= call.start_date
-                    && contract.valuation_date <= call.end_date
-            })
-            .map_or(0, |call| call.notice_days),
-        put_notice_days: put_notice_days_on(contract, contract.valuation_date),
-        has_make_whole_event: root_has_make_whole,
-        make_whole_cash: root_make_whole_cash,
+        conv_avail,
+        conversion_accrual: contract.conversion_accrual(contract.valuation_date),
+        put_event,
+        call_event,
+        make_whole_ratio,
+        make_whole_cash,
     });
     for (step, crossed_events_slot) in step_crossed_events.iter_mut().enumerate().skip(1) {
         let time = step_times[step];
@@ -301,54 +327,32 @@ pub(super) fn price_lsmc_cb_internal(
         let date = contract
             .valuation_date
             .add_days(((time + calendar_offset) * 365.0 + 1e-10).floor() as i32);
-        let observe_close =
-            ((date - contract.valuation_date) as f64 / 365.0 - calendar_offset - time).abs()
-                < 1e-12
-                && contract.future_exchange_dates.binary_search(&date).is_ok();
+        let at_date = ((date - contract.valuation_date) as f64 / 365.0 - calendar_offset - time)
+            .abs()
+            < 1e-12;
+        let observe_close = at_date && contract.future_exchange_dates.binary_search(&date).is_ok();
         let crossed_events = std::mem::take(crossed_events_slot);
-        let has_make_whole_event = crossed_events
-            .iter()
-            .any(|event| matches!(event.kind, EventKind::MakeWhole));
-        let make_whole_cash = crossed_events
-            .iter()
-            .filter_map(|event| match event.kind {
-                EventKind::MakeWhole => Some(event.cash_amount.max(0.0)),
-                _ => None,
-            })
-            .sum::<f64>();
-        let dividend_amounts = market
-            .dividends
-            .iter()
-            .filter(|dividend| {
-                let dividend_time =
-                    (dividend.date - contract.valuation_date) as f64 / 365.0 - calendar_offset;
-                dividend_time > left_time + 1e-12
-                    && dividend_time <= time + 1e-12
-                    && !contract
-                        .events_on(dividend.date)
-                        .iter()
-                        .any(|event| matches!(event.kind, EventKind::Dividend))
-            })
-            .map(|dividend| dividend.amount)
-            .collect::<Vec<_>>();
+        let (make_whole_ratio, make_whole_cash) = make_whole(&crossed_events)?;
+        // Both the ordinary and prepared dynamics grids include every
+        // ex-date. Compile its ordered stock map only once for all paths.
+        let spot_actions = if at_date {
+            crate::resolve::passive_actions_on(contract, market, date)
+        } else {
+            Vec::new()
+        };
         let rf = market.instantaneous_rate(left_time, time);
         let borrow = crate::hybrid_amc::integrate_borrow(market, left_time, time)? / dt
             + market.cross_currency.map_or(0.0, |terms| {
                 terms.effective_carry_adjustment(rf, base_sigma)
             });
         let hazard = crate::hybrid_amc::integrate_hazard(market, left_time, time) / dt;
-        let call_notice_days = contract
-            .spec
-            .spec
-            .issuer_calls
-            .iter()
-            .find(|call| {
-                date >= call.start_date
-                    && date <= call.end_date
-                    && call.hard_protection_until.is_none_or(|until| date > until)
-            })
-            .map_or(0, |call| call.notice_days);
-        let put_notice_days = put_notice_days_on(contract, date);
+        let conv_avail =
+            observe_close && contract.elective_conversion_on(date, config.mandatory_terms);
+        let [call_event, put_event] = if observe_close {
+            contract.exercise_quotes(date, conv_avail)?
+        } else {
+            [None; 2]
+        };
         let within_put_defense = config.endogenous_reset.is_some_and(|policy| {
             within_put_defense_horizon(contract, date, policy.put_defense_horizon_days)
         });
@@ -360,24 +364,21 @@ pub(super) fn price_lsmc_cb_internal(
             borrow,
             hazard,
             drift: (rf - borrow - half_sigma2) * dt,
-            dividend_amounts,
+            spot_actions,
             observe_close,
             crossed_events,
-            default_prob: 1.0 - (-hazard * dt).exp(),
+            default_and_survival: default_and_survival(hazard * dt),
             put_win: active_put_window(contract, date),
             within_put_defense,
-            conv_avail: observe_close && contract.conversion_is_available(date),
-            put_event: observe_close
-                .then(|| active_put_event(contract, date))
-                .flatten(),
-            call_event: if !observe_close {
-                None
+            conv_avail,
+            conversion_accrual: if observe_close {
+                contract.conversion_accrual(date)
             } else {
-                active_call_event(contract, date)
+                0.
             },
-            call_notice_days,
-            put_notice_days,
-            has_make_whole_event,
+            put_event,
+            call_event,
+            make_whole_ratio,
             make_whole_cash,
         });
     }
@@ -385,6 +386,9 @@ pub(super) fn price_lsmc_cb_internal(
         .iter()
         .map(|time| market.discount_factor(*time))
         .collect();
+    if step_dfs.iter().any(|df| !df.is_finite() || *df <= 0.) {
+        return Err(CbPricingError::NonFiniteResult);
+    }
     let mut principal = contract.state.outstanding_principal;
     let deterministic_principal = step_schedules
         .iter()
@@ -409,19 +413,37 @@ pub(super) fn price_lsmc_cb_internal(
     let default_policy = contract.spec.spec.default_terms.policy;
     let use_jdcev_path = config.jdcev.is_some() || (equity_loss - 1.0).abs() > 1e-12;
     let game_config = reset_game.as_ref().map(|(game, _)| *game);
+    let terminal_context = terminal_payoff_context(contract, terminal_date);
+    // End-of-step amounts for both the cash control and the policy floor.
+    // These terms depend only on the initial contract and market.
+    let cash_step = |step: usize| {
+        if let Some(cash) =
+            deterministic_default_cash.filter(|_| deterministic_default == Some(step))
+        {
+            return (1., 0., cash, 0.);
+        }
+        let recovery = if default_policy == DefaultResolutionPolicy::StockSettlement {
+            0.
+        } else {
+            deterministic_principal[step] * recovery_rate
+        };
+        let cash = if step == steps {
+            terminal_context.terminal_cash
+        } else {
+            step_bond_cash[step]
+        };
+        let (p, q) =
+            step_schedules[step].credit_probabilities(config.jdcev.as_ref(), effective_spot);
+        (p, q, recovery, cash)
+    };
     let game_floors = if game_config.is_some() {
-        (0..=steps)
-            .map(|step| {
-                expected_game_floor(
-                    contract,
-                    market,
-                    step_times[step],
-                    contract.state.outstanding_principal,
-                    recovery_rate,
-                    default_policy,
-                )
-            })
-            .collect::<Vec<_>>()
+        let mut floors = vec![0.; steps + 1];
+        for step in (1..=steps).rev() {
+            let (p, q, recovery, cash) = cash_step(step);
+            let discounted = step_dfs[step] / step_dfs[step - 1];
+            floors[step - 1] = discounted * (p * recovery + q * (cash + floors[step]));
+        }
+        floors
     } else {
         Vec::new()
     };
@@ -440,22 +462,39 @@ pub(super) fn price_lsmc_cb_internal(
             .holder_puts
             .iter()
             .any(|p| p.trigger.is_some());
-    let simulate_paths = |rng: &PhiloxRng, game_fit: Option<&[[f64; 20]]>| {
+    let call_at_open = triggered(step_schedules[0].call_event, &initial_call_triggers);
+    let put_at_open = triggered(step_schedules[0].put_event, &initial_put_triggers);
+    let halton_bases = if config.sampling_method == LsmcSamplingMethod::PhiloxAntithetic {
+        Vec::new()
+    } else {
+        ql_math::try_halton_bases(steps)
+            .map_err(|_| CbPricingError::ResourceLimit("LSMC Halton dimensions".into()))?
+    };
+    let simulate_paths = |rng: &PhiloxRng, game_fit: Option<&[ContinuationFit]>| {
         let mut generated = Vec::with_capacity(config.num_paths);
-
+        let mut qmc_normals = Vec::with_capacity(halton_bases.len());
         for path in 0..config.num_paths {
             let base_path = (path / 2) as u64;
             let antithetic = path % 2 == 1;
-            let bridge_normals =
-                if config.sampling_method == LsmcSamplingMethod::HaltonBrownianBridge {
-                    Some(halton_brownian_bridge_normals(base_path, &step_times, rng))
-                } else {
-                    None
-                };
+            if !antithetic && !halton_bases.is_empty() {
+                halton_pair_normals(
+                    base_path,
+                    &step_times,
+                    &halton_bases,
+                    rng,
+                    config.sampling_method == LsmcSamplingMethod::HaltonBrownianBridge,
+                    &mut qmc_normals,
+                );
+            }
             let mut spots = vec![effective_spot; steps + 1];
-            let mut spot_tangents = vec![1.0; steps + 1];
-            let mut volatility_tangents = vec![0.0; steps + 1];
-            let mut rate_tangents = vec![0.0; steps + 1];
+            let mut tangents = if collect_pathwise_stats {
+                let mut rows = vec![[0.; 3]; steps + 1];
+                rows[0][0] = 1.;
+                rows
+            } else {
+                Vec::new()
+            };
+            let mut first_normal = 0.;
             let mut trigger_states = Vec::new();
             let mut model_steps =
                 dynamics.map_or_else(Vec::new, |model| vec![model.initial_step(); steps + 1]);
@@ -464,21 +503,12 @@ pub(super) fn price_lsmc_cb_internal(
             } else {
                 Vec::new()
             };
-            let mut step_normals = if collect_pathwise_stats {
-                Vec::with_capacity(steps)
-            } else {
-                Vec::new()
-            };
             let mut conversion_prices = vec![contract.state.conversion_price; steps + 1];
             let mut outstanding_principal = vec![contract.state.outstanding_principal; steps + 1];
             let mut soft_call = vec![false; steps + 1];
             let mut conditional_put = vec![false; steps + 1];
-            soft_call[0] = initial_call_triggers
-                .iter()
-                .any(FutureTriggerPathState::active);
-            conditional_put[0] = initial_put_triggers
-                .iter()
-                .any(FutureTriggerPathState::active);
+            soft_call[0] = call_at_open;
+            conditional_put[0] = put_at_open;
             let game_steps = if game_config.is_some() { steps + 1 } else { 0 };
             let mut reset_active = vec![false; game_steps];
             let legal_steps = if legal_features || game_config.is_some() {
@@ -564,16 +594,11 @@ pub(super) fn price_lsmc_cb_internal(
                 let prev_spot = spots[step - 1];
                 let z_base = match config.sampling_method {
                     LsmcSamplingMethod::PhiloxAntithetic => rng.normal4(base_path, step as u32)[0],
-                    LsmcSamplingMethod::HaltonQmc => halton_normal(base_path, step, rng),
-                    LsmcSamplingMethod::HaltonBrownianBridge => bridge_normals
-                        .as_ref()
-                        .and_then(|normals| normals.get(step - 1).copied())
-                        .unwrap_or(0.0),
+                    LsmcSamplingMethod::HaltonQmc | LsmcSamplingMethod::HaltonBrownianBridge => {
+                        qmc_normals[step - 1]
+                    }
                 };
                 let z = z_base * if antithetic { -1.0 } else { 1.0 };
-                if collect_pathwise_stats {
-                    step_normals.push(z);
-                }
                 if let Some(model) = dynamics {
                     let mut normals = rng.normal4(base_path, step as u32);
                     if antithetic {
@@ -611,27 +636,21 @@ pub(super) fn price_lsmc_cb_internal(
                         * dt;
                     spots[step] = prev_spot * (step_drift + local_sigma * sqrt_dt * z).exp();
                 }
-                if suspended_today {
-                    spot_tangents[step] = spot_tangents[step - 1];
-                    volatility_tangents[step] = volatility_tangents[step - 1];
-                    rate_tangents[step] = rate_tangents[step - 1];
-                } else {
+                // Pathwise scoring admits fixed-strike GBM without suspensions or price limits.
+                if collect_pathwise_stats {
+                    if step == 1 {
+                        first_normal = z;
+                    }
+                    let [spot, vol, rate] = tangents[step - 1];
                     let growth = (schedule.drift + sigma_sqrt_dt * z).exp();
-                    rate_tangents[step] = growth * (rate_tangents[step - 1] + prev_spot * dt);
-                    spot_tangents[step] = if prev_spot > 0.0 {
-                        spot_tangents[step - 1] * spots[step] / prev_spot
-                    } else {
-                        0.0
-                    };
-                    volatility_tangents[step] = if prev_spot > 0.0 {
-                        volatility_tangents[step - 1] * spots[step] / prev_spot
-                            + spots[step] * (-sigma * dt + sqrt_dt * z)
-                    } else {
-                        0.0
-                    };
+                    tangents[step][2] = growth * (rate + prev_spot * dt);
+                    if prev_spot > 0.0 {
+                        tangents[step][0] = spot * spots[step] / prev_spot;
+                        tangents[step][1] = vol * spots[step] / prev_spot
+                            + spots[step] * (-sigma * dt + sqrt_dt * z);
+                    }
                 }
                 let mut limited_spot = None;
-                let mut limited_saturated = false;
                 if let Some(limit) = config.daily_stock_price_limit_pct
                     && !suspended_today
                 {
@@ -648,10 +667,11 @@ pub(super) fn price_lsmc_cb_internal(
                         - 0.5 * local_sigma * local_sigma)
                         * dt;
                     session_variance += local_sigma * local_sigma * dt;
-                    if schedule.observe_close {
-                        let reference = schedule_ex_spot(schedule, last_weekday_close);
-                        let target = schedule_ex_spot(
-                            schedule,
+                    // An exhausted ex-dividend close has no multiplicative
+                    // reference. The share remains at zero until a new action.
+                    if schedule.observe_close && last_weekday_close > 0. {
+                        let reference = schedule.ex_spot(last_weekday_close);
+                        let target = schedule.ex_spot(
                             last_weekday_close * (session_log_mean + 0.5 * session_variance).exp(),
                         );
                         let mean = if reference > 0.0 && target > 0.0 {
@@ -667,78 +687,35 @@ pub(super) fn price_lsmc_cb_internal(
                         let upper_multiplier = 1.0 + limit;
                         let projected_multiplier =
                             raw_multiplier.clamp(lower_multiplier, upper_multiplier);
-                        let saturated =
-                            raw_multiplier < lower_multiplier || raw_multiplier > upper_multiplier;
                         limited_spot = Some(reference * projected_multiplier);
-                        limited_saturated = saturated;
                     }
                 }
-                for amount in &schedule.dividend_amounts {
-                    if spots[step] <= *amount {
-                        spot_tangents[step] = 0.0;
-                        volatility_tangents[step] = 0.0;
-                        rate_tangents[step] = 0.0;
+                let cum_spot = spots[step];
+                if !schedule.spot_actions.is_empty() {
+                    if collect_pathwise_stats {
+                        let ex = schedule.ex_spot(ql_ad::Dual::<1>::variable(cum_spot, 0));
+                        spots[step] = ex.val;
+                        for tangent in &mut tangents[step] {
+                            *tangent *= ex.d[0];
+                        }
+                    } else {
+                        spots[step] = schedule.ex_spot(cum_spot);
                     }
-                    spots[step] = (spots[step] - amount).max(0.0);
                     if config.daily_stock_price_limit_pct.is_some()
                         || config.daily_suspension_probability.is_some()
                     {
-                        last_weekday_close = (last_weekday_close - amount).max(1e-12);
+                        last_weekday_close = schedule.ex_spot(last_weekday_close);
                     }
                 }
-                for event in &schedule.crossed_events {
-                    if matches!(
-                        event.kind,
-                        EventKind::Reset {
-                            trigger: Some(_),
-                            ..
-                        }
-                    ) {
-                        continue;
-                    }
-                    rate_tangents[step] *= event_spot_derivative(event, spots[step]);
-                    spot_tangents[step] *= event_spot_derivative(event, spots[step]);
-                    volatility_tangents[step] *= event_spot_derivative(event, spots[step]);
-                    if config.daily_suspension_probability.is_some() {
-                        match &event.kind {
-                            EventKind::Dividend => {
-                                last_weekday_close =
-                                    (last_weekday_close - event.cash_amount).max(0.0);
-                            }
-                            EventKind::CorporateAction(action) => {
-                                last_weekday_close =
-                                    corporate_action_spot(last_weekday_close, action);
-                            }
-                            _ => {}
-                        }
-                    }
-                    apply_path_event(
-                        contract,
-                        event,
-                        &mut spots[step],
-                        &mut conversion_price,
-                        &mut principal,
-                        &mut default_cash,
-                        reset_event_active(contract, event, &reset_state),
-                    );
-                }
+                schedule.apply_pre_close_terms(
+                    contract,
+                    cum_spot,
+                    &mut conversion_price,
+                    &mut principal,
+                    &mut default_cash,
+                );
                 if let Some(projected) = limited_spot {
-                    // The venue projection is applied after the ordinary
-                    // ex-date actions.  This keeps schedule_ex_spot's
-                    // reference from being deducted a second time.  Tangents
-                    // follow the same order: saturated branches are hard
-                    // limits, while interior branches receive the exact
-                    // affine post-action multiplier.
-                    if limited_saturated {
-                        spot_tangents[step] = 0.0;
-                        volatility_tangents[step] = 0.0;
-                        rate_tangents[step] = 0.0;
-                    } else if spots[step] > f64::MIN_POSITIVE {
-                        let multiplier = projected / spots[step];
-                        spot_tangents[step] *= multiplier;
-                        volatility_tangents[step] *= multiplier;
-                        rate_tangents[step] *= multiplier;
-                    }
+                    // The projection already includes the ex-date actions.
                     spots[step] = projected;
                 }
 
@@ -746,13 +723,10 @@ pub(super) fn price_lsmc_cb_internal(
                     let default_u = rng.uniform4(base_path, (step as u32).wrapping_add(0x4000))[1];
                     let step_default_prob = if dynamics.is_some() {
                         -(-model_steps[step].hazard_integral).exp_m1()
-                    } else if !use_jdcev_path {
-                        schedule.default_prob
                     } else {
-                        let local_hazard = config.jdcev.map_or(schedule.hazard, |params| {
-                            params.local_hazard(prev_spot, schedule.hazard)
-                        });
-                        1.0 - (-local_hazard * dt).exp()
+                        schedule
+                            .credit_probabilities(config.jdcev.as_ref(), prev_spot)
+                            .0
                     };
                     if default_u < step_default_prob {
                         default_step = Some(step);
@@ -768,7 +742,8 @@ pub(super) fn price_lsmc_cb_internal(
                     } else {
                         low_face_weekdays = 0;
                     }
-                    if low_face_weekdays >= rule.consecutive_trading_days && default_step.is_none()
+                    if low_face_weekdays >= rule.consecutive_trading_days
+                        && default_step.is_none_or(|d| d > step)
                     {
                         default_step = Some(step);
                         default_cash =
@@ -782,30 +757,14 @@ pub(super) fn price_lsmc_cb_internal(
                 };
                 let close = Some(spots[step]);
                 if schedule.observe_close {
-                    for (state, call) in soft_state.iter_mut().zip(
-                        contract
-                            .spec
-                            .spec
-                            .issuer_calls
-                            .iter()
-                            .filter(|call| call.trigger.is_some()),
-                    ) {
-                        if schedule.date >= call.start_date
-                            && schedule.date <= call.end_date
-                            && call
-                                .hard_protection_until
-                                .is_none_or(|until| schedule.date > until)
-                            && !call.call_waivers.iter().any(|waiver| {
-                                schedule.date >= waiver.start_date
-                                    && schedule.date <= waiver.end_date
-                            })
-                        {
-                            state.try_observe(schedule.date, close, conversion_price, status)?;
-                            soft_call[step] |= state.active();
-                        } else {
-                            state.reset();
-                        }
-                    }
+                    schedule.observe_calls(
+                        contract,
+                        &mut soft_state,
+                        spots[step],
+                        conversion_price,
+                        status,
+                    )?;
+                    soft_call[step] = triggered(schedule.call_event, &soft_state);
                     let observe_puts = |states: &mut [FutureTriggerPathState],
                                         price: f64|
                      -> Result<(), CbPricingError> {
@@ -872,11 +831,10 @@ pub(super) fn price_lsmc_cb_internal(
                                     call_progress,
                                     config.basis_degree,
                                 );
-                                let old_excess = dot(&fit[step], &basis).max(0.0);
-                                let new_excess = dot(&fit[step], &new_basis).max(0.0);
+                                let old_excess = fit[step].value(&basis).max(0.0);
+                                let new_excess = fit[step].value(&new_basis).max(0.0);
                                 let floor = game_floors[step];
-                                let put_price =
-                                    schedule.put_event.as_ref().map_or(principal, |p| p.0);
+                                let put_price = schedule.put_event.map_or(principal, |p| p.price);
                                 let in_defense = within_put_defense_horizon(
                                     contract,
                                     schedule.date,
@@ -980,7 +938,7 @@ pub(super) fn price_lsmc_cb_internal(
                     if !observe_put_before_reset {
                         observe_puts(&mut put_state, conversion_price)?;
                     }
-                    conditional_put[step] = put_state.iter().any(FutureTriggerPathState::active);
+                    conditional_put[step] = triggered(schedule.put_event, &put_state);
                 }
                 // Prescribed conditional resets consume this close, not yesterday's history.
                 for event in &schedule.crossed_events {
@@ -1045,11 +1003,9 @@ pub(super) fn price_lsmc_cb_internal(
                 model_steps,
                 discounts,
                 spots,
-                spot_tangents,
-                volatility_tangents,
-                rate_tangents,
+                tangents,
+                first_normal,
                 trigger_states,
-                step_normals,
                 conversion_prices,
                 initial_conversion_price: contract.spec.spec.conversion.initial_price,
                 conversion_ratio_multiplier: contract.state.conversion_ratio_multiplier(),
@@ -1081,51 +1037,19 @@ pub(super) fn price_lsmc_cb_internal(
     } else {
         config.basis_degree.saturating_add(1).min(16)
     };
-    let mut fitted_coefficients = vec![[0.0_f64; 20]; steps + 1];
-    let mut values = vec![0.0; config.num_paths];
-    let mut stopping = vec![StoppingAction::Redemption; config.num_paths];
-    // A path that never exercises is stopped at maturity; a path that
-    // defaults is stopped at its simulated default step.  Rollback below
-    // overwrites this only when an actual conversion/put/call decision is
-    // selected.
-    let mut stopped_step = path_states
-        .iter()
-        .map(|path| path.default_step.unwrap_or(steps))
-        .collect::<Vec<_>>();
-    let terminal_context = terminal_payoff_context(contract, terminal_date);
-    for (index, path) in path_states.iter().enumerate() {
-        match path.default_step {
-            Some(step) if step == steps => {
-                values[index] = recovery_value_at(
-                    path,
-                    steps,
-                    recovery_rate,
-                    equity_loss,
-                    default_policy,
-                    config.dilution.as_ref(),
-                );
-                stopping[index] = StoppingAction::Default;
-            }
-            Some(_) => {
-                values[index] = 0.0;
-                stopping[index] = StoppingAction::Default;
-            }
-            None => {
-                let (value, action) = terminal_payoff(
-                    contract,
-                    path,
-                    steps,
-                    &terminal_context,
-                    config.dilution.as_ref(),
-                    config.mandatory_terms.as_ref(),
-                    &step_schedules[steps],
-                    sigma,
-                );
-                values[index] = value;
-                stopping[index] = action;
-            }
-        }
-    }
+    let mut fitted_coefficients = vec![ContinuationFit::default(); steps + 1];
+    let rollback = LsmcRollback {
+        contract,
+        config,
+        schedules: &step_schedules,
+        cash: &step_bond_cash,
+        dfs: &step_dfs,
+        terminal: &terminal_context,
+        recovery_rate,
+        equity_loss,
+        sigma,
+    };
+    let (mut values, mut stopping, mut stopped_step);
 
     // Conditional cash-bond tails use the full exogenous factor paths, not
     // sampled default indicators; current-date coupons are added after capture.
@@ -1168,25 +1092,8 @@ pub(super) fn price_lsmc_cb_internal(
                 None,
             )?;
         }
-        (values, stopping, stopped_step) = evaluate_paths_with_coefficients(
-            contract,
-            config,
-            &path_states,
-            steps,
-            recovery_rate,
-            equity_loss,
-            default_policy,
-            config.dilution.as_ref(),
-            config.mandatory_terms.as_ref(),
-            &terminal_context,
-            &step_schedules,
-            &step_bond_cash,
-            &step_dfs,
-            coefficients,
-            degree,
-            sigma,
-            Some(policy),
-        )?;
+        (values, stopping, stopped_step) =
+            rollback.evaluate(&path_states, coefficients, degree, Some(policy))?;
     } else if game_config.is_some() {
         fitted_coefficients = fit_reset_game(
             contract,
@@ -1235,35 +1142,16 @@ pub(super) fn price_lsmc_cb_internal(
                 / config.num_paths as f64;
         }
     } else {
+        (values, stopping, stopped_step) = rollback.terminal_values(&path_states);
         let mut basis_cache = vec![[0.0_f64; 20]; config.num_paths];
         for step in (1..steps).rev() {
-            for (value, path) in values.iter_mut().zip(&path_states) {
-                *value *=
-                    path_discount(path, &step_dfs, step + 1) / path_discount(path, &step_dfs, step);
-            }
+            rollback.step_back(&path_states, &mut values, step);
             let schedule = &step_schedules[step];
-            for (index, path) in path_states.iter().enumerate() {
-                if path.default_step == Some(step) {
-                    values[index] = recovery_value_at(
-                        path,
-                        step,
-                        recovery_rate,
-                        equity_loss,
-                        default_policy,
-                        config.dilution.as_ref(),
-                    );
-                    stopping[index] = StoppingAction::Default;
-                } else if path.default_step.is_some_and(|default| default < step) {
-                    values[index] = 0.0;
-                    stopping[index] = StoppingAction::Default;
-                }
-            }
             for (floor_value, path) in floor_values.iter_mut().zip(&path_states) {
                 let next = path.model_steps[step + 1];
-                let q = (-next.hazard_integral).exp();
+                let (p, q) = default_and_survival(next.hazard_integral);
                 *floor_value = next.discount
-                    * (q * *floor_value
-                        + (1.0 - q) * deterministic_principal[step + 1] * recovery_rate);
+                    * (q * *floor_value + p * deterministic_principal[step + 1] * recovery_rate);
             }
             for (floor_value, path) in sampled_floor_values.iter_mut().zip(&path_states) {
                 *floor_value *=
@@ -1329,17 +1217,14 @@ pub(super) fn price_lsmc_cb_internal(
             }
             let mut matrix = [[0.0_f64; 20]; 20];
             let mut rhs = [0.0_f64; 20];
-            let mut target_sum = 0.0;
-            let mut alive_count = 0usize;
+            let unit = cash_unit(values.iter());
             for (index, path) in path_states.iter().enumerate() {
                 if !path.default_step.is_none_or(|default| default > step) {
                     continue;
                 }
                 let basis = continuation_basis(path, step, degree, config.basis_degree);
                 basis_cache[index] = basis;
-                let target = values[index];
-                target_sum += target;
-                alive_count += 1;
+                let target = values[index] / unit;
                 for i in 0..degree {
                     rhs[i] += basis[i] * target;
                     for j in i..degree {
@@ -1352,14 +1237,7 @@ pub(super) fn price_lsmc_cb_internal(
                     matrix[j][i] = matrix[i][j];
                 }
             }
-            let mut coefficients = [0.0_f64; 20];
-            if !solve_scaled_stack(&matrix, &mut rhs, degree) {
-                if degree > 0 {
-                    coefficients[0] = target_sum / alive_count.max(1) as f64;
-                }
-            } else {
-                coefficients[..degree].copy_from_slice(&rhs[..degree]);
-            }
+            let coefficients = ContinuationFit::solve(&matrix, rhs, degree, unit);
             fitted_coefficients[step] = coefficients;
             let cash = step_bond_cash[step];
             for (index, path) in path_states.iter().enumerate() {
@@ -1368,7 +1246,7 @@ pub(super) fn price_lsmc_cb_internal(
                 }
                 values[index] += cash;
                 let basis = &basis_cache[index];
-                let continuation = (dot(&coefficients[..degree], &basis[..degree]) + cash).max(0.0);
+                let continuation = (coefficients.value(&basis[..degree]) + cash).max(0.0);
                 let obstacles = step_obstacles(
                     contract,
                     config,
@@ -1378,53 +1256,27 @@ pub(super) fn price_lsmc_cb_internal(
                     schedule,
                     sigma,
                 );
-                let decision = exercise_action(contract, schedule, continuation, obstacles);
-                let (best, action) = decision.map_or((continuation, None), |(v, a)| (v, Some(a)));
-                if let Some(action) = action {
+                if let Some((best, action)) =
+                    exercise_action(contract, schedule, continuation, obstacles)
+                {
                     values[index] = best;
                     stopping[index] = action;
                     stopped_step[index] = step;
                 }
             }
         }
-        for (value, path) in values.iter_mut().zip(&path_states) {
-            *value *= path_discount(path, &step_dfs, usize::from(steps > 0));
-        }
-        root_training_continuation =
-            Some(values.iter().sum::<f64>() / values.len() as f64 + step_bond_cash[0]);
+        rollback.discount_to_root(&path_states, &mut values);
+        root_training_continuation = Some(path_mean(values.iter().copied()) + step_bond_cash[0]);
         if config.out_of_sample_evaluation {
             let evaluation_seed = config.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let evaluation_paths = simulate_paths(&PhiloxRng::new(evaluation_seed), None)?;
-            let (evaluation_values, evaluation_stopping, evaluation_stopped_step) =
-                evaluate_paths_with_coefficients(
-                    contract,
-                    config,
-                    &evaluation_paths,
-                    steps,
-                    recovery_rate,
-                    equity_loss,
-                    default_policy,
-                    config.dilution.as_ref(),
-                    config.mandatory_terms.as_ref(),
-                    &terminal_context,
-                    &step_schedules,
-                    &step_bond_cash,
-                    &step_dfs,
-                    &fitted_coefficients,
-                    degree,
-                    sigma,
-                    None,
-                )?;
-            path_states = evaluation_paths;
-            values = evaluation_values;
-            stopping = evaluation_stopping;
-            stopped_step = evaluation_stopped_step;
+            path_states = simulate_paths(&PhiloxRng::new(evaluation_seed), None)?;
+            (values, stopping, stopped_step) =
+                rollback.evaluate(&path_states, &fitted_coefficients, degree, None)?;
         }
     }
     if steps > 0 {
-        let continuation = root_training_continuation.unwrap_or_else(|| {
-            values.iter().sum::<f64>() / values.len() as f64 + step_bond_cash[0]
-        });
+        let continuation = root_training_continuation
+            .unwrap_or_else(|| path_mean(values.iter().copied()) + step_bond_cash[0]);
         let schedule = &step_schedules[0];
         for (index, path) in path_states.iter().enumerate() {
             let obstacles =
@@ -1465,28 +1317,27 @@ pub(super) fn price_lsmc_cb_internal(
             }
         }
     }
-    let stopped_equity_payoff = if collect_pathwise_stats {
-        path_states
-            .iter()
-            .enumerate()
-            .map(|(index, path)| {
-                stopped_equity_payoff_at(
-                    contract,
-                    config,
-                    path,
-                    stopped_step[index],
-                    stopping[index],
-                    &step_schedules,
-                    &terminal_context,
-                    recovery_rate,
-                    equity_loss,
-                    default_policy,
-                )
-            })
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
+    // Scores and duration use the amounts actually paid at each stop.
+    // Applying a price control first would attribute its value to that stop.
+    let pathwise_stats = collect_pathwise_stats.then(|| {
+        compute_lsmc_pathwise_lr_stats(
+            market,
+            config,
+            &path_states,
+            &values,
+            &stopped_step,
+            &stopping,
+            &step_bond_cash,
+            &step_dfs,
+            &step_schedules,
+            steps,
+            sigma,
+            base_sigma,
+            recovery_rate,
+            equity_loss,
+            default_policy,
+        )
+    });
     let path_floors = path_states
         .iter()
         .map(|path| {
@@ -1501,7 +1352,7 @@ pub(super) fn price_lsmc_cb_internal(
             )
         })
         .collect::<Vec<_>>();
-    let raw_floor = path_floors.iter().sum::<f64>() / config.num_paths as f64;
+    let raw_floor = path_mean(path_floors.iter().copied());
     let mut floor = raw_floor;
     let use_floor_cv = config.use_bond_floor_control_variate
         && dynamics.is_none()
@@ -1513,66 +1364,52 @@ pub(super) fn price_lsmc_cb_internal(
     if use_floor_cv {
         let mut analytical_floor = step_bond_cash[0];
         let mut survival_prev = 1.0;
-        let base_discount = step_dfs[0].max(1e-12);
-        for step in 1..=steps {
-            let expected_step_recovery =
-                if matches!(default_policy, DefaultResolutionPolicy::StockSettlement) {
-                    0.0
-                } else {
-                    deterministic_principal[step] * recovery_rate
-                };
-            let discount = step_dfs[step] / base_discount;
-            if deterministic_default == Some(step) {
-                analytical_floor += survival_prev
-                    * deterministic_default_cash.unwrap_or(expected_step_recovery)
-                    * discount;
-                survival_prev = 0.0;
-                continue;
-            }
-            let schedule = &step_schedules[step];
-            let p_def = config
-                .jdcev
-                .map_or(schedule.default_prob, |p| {
-                    -(-p.local_hazard(effective_spot, schedule.hazard) * schedule.dt).exp_m1()
-                })
-                .clamp(0.0, 1.0);
-            analytical_floor += survival_prev * p_def * expected_step_recovery * discount;
-            let survival_after = survival_prev * (1.0 - p_def);
-            if step < steps {
-                analytical_floor += survival_after * step_bond_cash[step] * discount;
-            } else {
-                analytical_floor += survival_after * terminal_context.terminal_cash * discount;
-            }
+        let base_discount = step_dfs[0];
+        for (step, &df) in step_dfs.iter().enumerate().skip(1) {
+            let (p, q, recovery, cash) = cash_step(step);
+            let discount = df / base_discount;
+            analytical_floor += survival_prev * p * recovery * discount;
+            let survival_after = survival_prev * q;
+            analytical_floor += survival_after * cash * discount;
             survival_prev = survival_after;
         }
-        if config.num_paths > 1 {
-            let mean_y = values.iter().sum::<f64>() / config.num_paths as f64;
+        let beta = if path_floors.iter().all(|&x| x == path_floors[0]) {
+            // With no realized floor variation the slope is unidentified.
+            // Retain the matched cash leg at its known expectation.
+            1.
+        } else {
+            let mean_y = path_mean(values.iter().copied());
+            let unit = cash_unit(values.iter().chain(&path_floors));
             let mean_x = raw_floor;
             let denom = (config.num_paths - 1) as f64;
             let cov_yx = values
                 .iter()
                 .zip(path_floors.iter())
-                .map(|(y, x)| (*y - mean_y) * (*x - mean_x))
+                .map(|(y, x)| ((*y - mean_y) / unit) * ((*x - mean_x) / unit))
                 .sum::<f64>()
                 / denom;
             let var_x = path_floors
                 .iter()
-                .map(|x| (*x - mean_x) * (*x - mean_x))
+                .map(|x| ((*x - mean_x) / unit).powi(2))
                 .sum::<f64>()
                 / denom;
-            let beta = if var_x > 1e-16 {
-                (cov_yx / var_x).clamp(-10.0, 10.0)
+            let per_hundred = contract.spec.spec.face_per_unit / unit / 100.;
+            if var_x > 1e-16 * per_hundred.powi(2) {
+                (cov_yx / var_x).clamp(-CONTROL_LIMIT, CONTROL_LIMIT)
             } else {
-                0.0
-            };
-            for (value, path_floor) in values.iter_mut().zip(path_floors.iter()) {
-                *value -= beta * (*path_floor - analytical_floor);
+                0.
+            }
+        };
+        for (value, &path_floor) in values.iter_mut().zip(&path_floors) {
+            if beta == 1. && path_floor != analytical_floor {
+                *value = (*value - path_floor) + analytical_floor;
+            } else {
+                *value -= beta * (path_floor - analytical_floor);
             }
         }
         floor = analytical_floor;
     }
-    let raw_mean = values.iter().sum::<f64>() / values.len() as f64;
-    let raw_se = pair_mean_and_se(&values).1;
+    let (raw_mean, raw_se) = pair_mean_and_se(&values);
     let use_hybrid_cv = config.antithetic_control_variate
         && dynamics.is_some_and(|m| m.risk_free_discount(step_times[steps]).is_some())
         && deterministic_default.is_none()
@@ -1603,12 +1440,13 @@ pub(super) fn price_lsmc_cb_internal(
         let controls = path_states
             .iter()
             .zip(&path_floors)
-            .map(|(path, sample)| {
+            .map(|(path, &sampled)| {
                 let mut q = 1.0;
                 let mut rb = step_bond_cash[0];
                 let mut rf = step_bond_cash[0];
                 for step in 1..=steps {
-                    let survive = (-path.model_steps[step].hazard_integral).exp();
+                    let (default, survive) =
+                        default_and_survival(path.model_steps[step].hazard_integral);
                     let cash = if step == steps {
                         terminal_context.terminal_cash.max(0.0)
                     } else {
@@ -1617,17 +1455,25 @@ pub(super) fn price_lsmc_cb_internal(
                     let df = path.discounts[step];
                     // Match the simulator's right-end event/default settlement convention.
                     rb += q
-                        * ((1.0 - survive) * deterministic_principal[step] * recovery_rate
+                        * (default * deterministic_principal[step] * recovery_rate
                             + survive * cash)
                         * df;
                     rf += cash * df;
                     q *= survive;
                 }
-                [sample - rb, rf - expected_rf]
+                MatchedControl {
+                    sampled,
+                    conditional: rb,
+                    rate: rf - expected_rf,
+                    defaulted: path.default_step.is_some(),
+                }
             })
             .collect::<Vec<_>>();
-        let corrected_floor = cross_fit_controls(&path_floors, &controls, &path_floors);
-        floor = corrected_floor.iter().sum::<f64>() / corrected_floor.len() as f64;
+        let correct = |values: &[f64], fit: &[f64]| {
+            cross_fit_controls(values, &controls, fit, contract.spec.spec.face_per_unit)
+        };
+        let corrected_floor = correct(&path_floors, &path_floors);
+        floor = path_mean(corrected_floor.iter().copied());
         // In-sample exercise fits depend on all paths. Fit the control weights
         // to the independent cash-bond proxy in that case, rather than leaking
         // a held-out pair through the shared stopping-policy regression.
@@ -1640,13 +1486,17 @@ pub(super) fn price_lsmc_cb_internal(
         } else {
             &path_floors
         };
-        values = cross_fit_controls(&values, &controls, fit_values);
+        values = correct(&values, fit_values);
     }
     if values.iter().any(|v| !v.is_finite()) || !floor.is_finite() {
         return Err(CbPricingError::NonFiniteResult);
     }
     // A final singleton retains its single-path weight in the clustered SE.
-    let (mean, standard_error) = pair_mean_and_se(&values);
+    let (mean, standard_error) = if use_hybrid_cv {
+        pair_mean_and_se(&values)
+    } else {
+        (raw_mean, raw_se)
+    };
     let ci_95_half_width = if config.sampling_method == LsmcSamplingMethod::PhiloxAntithetic {
         1.959_963_984_540_054 * standard_error
     } else {
@@ -1672,7 +1522,7 @@ pub(super) fn price_lsmc_cb_internal(
         holder_put: put_probability,
         default: default_probability,
     };
-    let mut diagnostics = ModelDiagnostics::baseline(contract.state.event_version.clone());
+    let mut diagnostics = ModelDiagnostics::for_contract(contract);
     diagnostics.capability = CapabilityReport {
         status: CapabilityStatus::Approximation,
         mode: dynamics
@@ -1744,11 +1594,7 @@ pub(super) fn price_lsmc_cb_internal(
             .push(format!("suspension_prob:{probability:.4}"));
     }
     diagnostics.probabilities = probabilities;
-    diagnostics.action_trace = ActionTraceSummary {
-        event_state_version: contract.state.event_version.clone(),
-        event_count: contract.event_book.events.len(),
-        probabilities,
-    };
+    diagnostics.action_trace.probabilities = diagnostics.probabilities;
     diagnostics.boundaries = BoundaryDiagnostics {
         policy: "lsmc-game-boundary".into(),
         lower_value: floor,
@@ -1802,27 +1648,6 @@ pub(super) fn price_lsmc_cb_internal(
                 sigma,
             )?
         })
-    } else {
-        None
-    };
-    let pathwise_stats = if collect_pathwise_stats {
-        Some(compute_lsmc_pathwise_lr_stats(
-            market,
-            config,
-            &path_states,
-            &values,
-            &stopped_step,
-            &stopped_equity_payoff,
-            &step_bond_cash,
-            &step_dfs,
-            &step_schedules,
-            steps,
-            sigma,
-            effective_spot,
-            recovery_rate,
-            equity_loss,
-            default_policy,
-        ))
     } else {
         None
     };

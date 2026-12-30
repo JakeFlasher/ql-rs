@@ -22,39 +22,35 @@
 //!   changes depending solely on OIS bond ratios.
 
 use crate::capfloor::RatesError;
+use crate::market_model::{accrual_factor, correlation_min_eigenvalue};
 use crate::rfr::{
     EffectiveSabrParams, RfrRateType, rfr_effective_variance_time, willems_backward_sabr_params,
 };
-use crate::sv_cheyette_swaption_cms::{Cplx, cplx_decay_ratio, cplx_log1p_over_x};
-use nalgebra::{DMatrix, DVector, SymmetricEigen};
+use crate::smile_calibration::{Calibration, PriceJet};
+use crate::sv_cheyette::{ProjectedHeston, ProjectedSegment, cir_exp_mean_gamma2};
+use nalgebra::{DMatrix, SymmetricEigen};
 use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real, TapeScope};
-use ql_curves::YieldTermStructure;
-use ql_math::ou_moments::{decay_moment2, decay_ratio};
-use ql_math::quadrature::{GaussLegendreRule, gauss_legendre};
-use ql_math::{PhiloxRng, levenberg_marquardt};
+use ql_curves::{YieldTermStructure, discount_growth};
+use ql_math::PhiloxRng;
+use ql_math::ou_moments::{
+    decay_moment2, decay_ratio, exponential_moments, mean_reverting_average,
+};
+use ql_math::quadrature::gauss_legendre;
+use ql_math::sample_moments::{AntitheticMean, MonteCarloMoments};
+use ql_vol::AdSabrSmile;
 use ql_vol::black76_with_difference;
-use ql_vol::normal_sabr::sabr_z_over_chi;
-use std::sync::OnceLock;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::rc::Rc;
 
-type Jet1<T> = crate::jet::Jet1<T, false>;
+type Jet1<T> = ql_ad::Jet1<T>;
 
-const CORR_SYM_TOL: f64 = 1e-10;
-const CORR_PSD_TOL: f64 = -1e-10;
+const CORR_TOL: f64 = 1e-10;
 const ACCRUAL_RICCATI_SUBSTEPS: usize = 8;
 
 #[inline]
 fn invalid(msg: impl Into<String>) -> RatesError {
     RatesError::InvalidInput(msg.into())
-}
-
-fn gl6_rule() -> &'static GaussLegendreRule {
-    static RULE: OnceLock<GaussLegendreRule> = OnceLock::new();
-    RULE.get_or_init(|| gauss_legendre(6))
-}
-
-fn gl24_rule() -> &'static GaussLegendreRule {
-    static RULE: OnceLock<GaussLegendreRule> = OnceLock::new();
-    RULE.get_or_init(|| gauss_legendre(24))
 }
 
 fn validate_tenors(tenors: &[f64]) -> Result<(), RatesError> {
@@ -211,39 +207,16 @@ pub fn validate_correlation_matrix<T: Real>(corr: &[T], dim: usize) -> Result<()
     if dim == 0 || dim.checked_mul(dim) != Some(corr.len()) {
         return Err(invalid("correlation matrix dimension mismatch"));
     }
-    let mut primal = DMatrix::zeros(dim, dim);
-    for i in 0..dim {
-        for j in 0..dim {
-            let e = corr[i * dim + j];
-            if !e.all_lanes_finite()
-                || !(-1.0 - CORR_SYM_TOL..=1.0 + CORR_SYM_TOL).contains(&e.val())
-            {
-                return Err(invalid("non-finite or out-of-range FMM correlation entry"));
-            }
-            primal[(i, j)] = e.val();
-        }
-        if (primal[(i, i)] - 1.0).abs() > CORR_SYM_TOL {
-            return Err(invalid("FMM correlation diagonal must equal 1"));
-        }
-        for j in 0..i {
-            if (primal[(i, j)] - primal[(j, i)]).abs() > CORR_SYM_TOL {
-                return Err(invalid("FMM correlation matrix must be symmetric"));
-            }
-            let avg = 0.5 * (primal[(i, j)] + primal[(j, i)]);
-            (primal[(i, j)], primal[(j, i)]) = (avg, avg);
-        }
-    }
-    let min_eig = SymmetricEigen::new(primal)
-        .eigenvalues
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    if !min_eig.is_finite() || min_eig < CORR_PSD_TOL {
-        return Err(invalid(format!(
-            "non-PSD correlation (min_eig = {min_eig:.3e})"
-        )));
-    }
-    Ok(())
+    correlation_min_eigenvalue(dim, CORR_TOL, |i, j| corr[i * dim + j])
+        .map(|_| ())
+        .map_err(invalid)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwapLeg {
+    Ois,
+    Ibor,
+    Basis,
 }
 
 impl<T: Real> FmmRfrSvModel<T> {
@@ -278,8 +251,8 @@ impl<T: Real> FmmRfrSvModel<T> {
                     curve_df(ibor_curve, w[1])?,
                     w[1] - w[0],
                 );
-                r0.push((pd / pd1 - T::one()) / tau);
-                l0.push((pf / pf1 - T::one()) / tau);
+                r0.push(discount_growth(ois_curve, w[0], pd, w[1], pd1) / tau);
+                l0.push(discount_growth(ibor_curve, w[0], pf, w[1], pf1) / tau);
                 (pd, pf) = (pd1, pf1);
             }
             let model = Self {
@@ -329,7 +302,7 @@ impl<T: Real> FmmRfrSvModel<T> {
         } else if t >= t1 {
             0.0
         } else {
-            ((t1 - t) / (t1 - t0)).powf(self.decay_exponents[period_idx])
+            gamma_at(t0, t1, t, self.decay_exponents[period_idx])
         }
     }
 
@@ -374,6 +347,13 @@ impl<T: Real> FmmRfrSvModel<T> {
         TapeScope::rollback_on_err(|| self.validate_inner())
     }
 
+    fn valid_swaption_interval(&self, start: usize, end: usize, exercise: f64) -> bool {
+        start < end
+            && end <= self.num_periods()
+            && exercise > 0.
+            && exercise <= self.tenor_times[start]
+    }
+
     fn validate_inner(&self) -> Result<(), RatesError> {
         validate_tenors(&self.tenor_times)?;
         let m = self.num_periods();
@@ -402,10 +382,10 @@ impl<T: Real> FmmRfrSvModel<T> {
             if [r, l, dr, dl, vr, vl].iter().any(|v| !v.all_lanes_finite())
                 || !q.is_finite()
                 || q < 0.0
-                || 1.0 + self.tau(k) * r.val() <= 0.0
+                || !is_pos_finite(r.val().mul_add(self.tau(k), 1.))
                 || 1.0 - self.tau(k) * dr.val() < 0.0
-                || (r + dr).val() <= 0.0
-                || (l + dl).val() <= 0.0
+                || !is_pos_finite(r.val() + dr.val())
+                || !is_pos_finite(l.val() + dl.val())
                 || vr.val() < 0.0
                 || vl.val() < 0.0
             {
@@ -451,13 +431,15 @@ impl<T: Real> FmmRfrSvModel<T> {
             }
             let mut df = self.initial_df_t0;
             for k in 0..node {
-                let f = T::one() + self.initial_ois_forwards[k] * self.tau(k);
+                let f = accrual_factor(self.initial_ois_forwards[k], self.tau(k));
                 if !is_pos_finite(f) {
                     return Err(invalid("non-positive OIS compounding factor"));
                 }
                 df /= f;
             }
-            Ok(df)
+            is_pos_finite(df)
+                .then_some(df)
+                .ok_or_else(|| invalid("invalid OIS discount factor"))
         })
     }
 
@@ -498,7 +480,7 @@ impl<T: Real> FmmRfrSvModel<T> {
             };
             let mut prod = T::one();
             for (k, &rk) in state_r.iter().enumerate().take(hi).skip(lo) {
-                let f = T::one() + rk * self.tau(k);
+                let f = accrual_factor(rk, self.tau(k));
                 if !is_pos_finite(f) {
                     return Err(invalid("non-positive bond compounding factor"));
                 }
@@ -508,7 +490,9 @@ impl<T: Real> FmmRfrSvModel<T> {
                     prod *= f;
                 }
             }
-            Ok(prod)
+            is_pos_finite(prod)
+                .then_some(prod)
+                .ok_or_else(|| invalid("invalid extended OIS bond"))
         })
     }
 
@@ -518,7 +502,10 @@ impl<T: Real> FmmRfrSvModel<T> {
             if !is_pos_finite(self.initial_df_t0) {
                 return Err(invalid("invalid initial_df_t0"));
             }
-            Ok(self.extended_ois_bond(state_r, node, 0)? / self.initial_df_t0)
+            let value = self.extended_ois_bond(state_r, node, 0)? / self.initial_df_t0;
+            is_pos_finite(value)
+                .then_some(value)
+                .ok_or_else(|| invalid("invalid OIS bank account"))
         })
     }
 
@@ -526,37 +513,49 @@ impl<T: Real> FmmRfrSvModel<T> {
         &self,
         start_idx: usize,
         end_idx: usize,
-        is_ibor: bool,
+        leg: SwapLeg,
     ) -> Result<(T, T), RatesError> {
         TapeScope::rollback_on_err(|| {
-            validate_tenors(&self.tenor_times)?;
             if start_idx >= end_idx
                 || end_idx > self.num_periods()
                 || self.initial_ois_forwards.len() < end_idx
-                || (is_ibor && self.initial_ibor_forwards.len() < end_idx)
+                || (leg != SwapLeg::Ois && self.initial_ibor_forwards.len() < end_idx)
             {
                 return Err(invalid("invalid swap period bounds [start_idx, end_idx]"));
             }
-            let df_start = self.initial_ois_df(start_idx)?;
-            let (mut df, mut ann, mut float_pv) = (df_start, T::zero(), T::zero());
+            let mut df = self.initial_ois_df(start_idx)?;
+            // Weight the actual coupons. A telescoped discount difference
+            // can be zero even when every floating coupon is positive.
+            let coupon = |k: usize| match leg {
+                SwapLeg::Ois => self.initial_ois_forwards[k],
+                SwapLeg::Ibor => self.initial_ibor_forwards[k],
+                SwapLeg::Basis => self.initial_ibor_forwards[k] - self.initial_ois_forwards[k],
+            };
+            // Center on the first coupon so a flat leg has no discount risk.
+            let first = coupon(start_idx);
+            let (mut ann, mut pv) = (T::zero(), T::zero());
             for k in start_idx..end_idx {
                 let tau = self.tau(k);
-                let f = T::one() + self.initial_ois_forwards[k] * tau;
+                let f = accrual_factor(self.initial_ois_forwards[k], tau);
                 if !is_pos_finite(f) {
                     return Err(invalid("non-positive OIS compounding factor"));
                 }
                 df /= f;
-                ann += df * tau;
-                if is_ibor {
-                    let lk = self.initial_ibor_forwards[k];
-                    if !lk.all_lanes_finite() {
-                        return Err(invalid("non-finite IBOR forward"));
-                    }
-                    float_pv += df * tau * lk;
+                let weight = df * tau;
+                ann += weight;
+                if k > start_idx {
+                    pv += weight * (coupon(k) - first);
                 }
             }
-            let num = if is_ibor { float_pv } else { df_start - df };
-            Ok((num / ann, ann))
+            let par = if end_idx - start_idx == 1 {
+                first
+            } else {
+                first + pv / ann
+            };
+            if !par.all_lanes_finite() || !is_pos_finite(ann) || !is_pos_finite(df) {
+                return Err(invalid("invalid swap rate or annuity"));
+            }
+            Ok((par, ann))
         })
     }
 
@@ -566,7 +565,7 @@ impl<T: Real> FmmRfrSvModel<T> {
         start_idx: usize,
         end_idx: usize,
     ) -> Result<(T, T), RatesError> {
-        self.par_swap_inner(start_idx, end_idx, false)
+        self.par_swap_inner(start_idx, end_idx, SwapLeg::Ois)
     }
 
     /// Initial multi-curve IBOR par swap rate `S_{a,b}^{IBOR}(0)` and OIS annuity `A_{a,b}(0)`.
@@ -575,7 +574,7 @@ impl<T: Real> FmmRfrSvModel<T> {
         start_idx: usize,
         end_idx: usize,
     ) -> Result<(T, T), RatesError> {
-        self.par_swap_inner(start_idx, end_idx, true)
+        self.par_swap_inner(start_idx, end_idx, SwapLeg::Ibor)
     }
 
     /// Fair OIS/IBOR basis spread `S_{a,b}^{IBOR}(0) - S_{a,b}^{OIS}(0)` over `[T_a, T_b]`.
@@ -584,11 +583,36 @@ impl<T: Real> FmmRfrSvModel<T> {
         start_idx: usize,
         end_idx: usize,
     ) -> Result<T, RatesError> {
-        TapeScope::rollback_on_err(|| {
-            let (s_ois, _) = self.par_swap_inner(start_idx, end_idx, false)?;
-            let (s_ibor, _) = self.par_swap_inner(start_idx, end_idx, true)?;
-            Ok(s_ibor - s_ois)
-        })
+        Ok(self.par_swap_inner(start_idx, end_idx, SwapLeg::Basis)?.0)
+    }
+
+    // Express the CIR scale and rate loadings in reciprocal binary units.
+    // Products sigma sqrt(V) and xi / sqrt(V) are invariant under this change.
+    fn variance_units(&self) -> (Cow<'_, Self>, f64) {
+        if let FmmSvDynamics::HestonCir {
+            v0,
+            theta_v,
+            kappa_v,
+            xi_v,
+        } = self.dynamics
+        {
+            let peak = v0.val().max(theta_v.val());
+            if !(1e-4..=1e4).contains(&peak) {
+                let unit = 2f64.powi((peak.log2() * 0.5).round() as i32);
+                let mut m = self.clone();
+                m.dynamics = FmmSvDynamics::HestonCir {
+                    v0: v0 / unit / unit,
+                    theta_v: theta_v / unit / unit,
+                    kappa_v,
+                    xi_v: xi_v / unit,
+                };
+                for vol in m.ois_vols.iter_mut().chain(&mut m.ibor_vols) {
+                    *vol = *vol * unit;
+                }
+                return (Cow::Owned(m), unit);
+            }
+        }
+        (Cow::Borrowed(self), 1.)
     }
 
     fn has_any_derivative_lanes(&self) -> bool {
@@ -664,14 +688,14 @@ pub fn accrual_decay_moments(
     t_a: f64,
     t_b: f64,
 ) -> (f64, f64, f64) {
-    if t_a >= period_end - 1e-15 {
+    if t_a >= period_end {
         return (0.0, 0.0, 0.0);
     }
-    if t_b <= period_start + 1e-15 {
+    if t_b <= period_start {
         return (1.0, 1.0, 0.0);
     }
     let span = t_b - t_a;
-    if span <= 1e-15 {
+    if span <= 0. {
         let tau = period_end - period_start;
         let u = ((period_end - t_a) / tau).clamp(0.0, 1.0);
         let g = if q <= 0.0 { 1.0 } else { u.powf(q) };
@@ -689,59 +713,227 @@ pub fn accrual_decay_moments(
         let tau = period_end - period_start;
         let ua = ((period_end - a) / tau).clamp(0.0, 1.0);
         let ub = ((period_end - b) / tau).clamp(0.0, 1.0);
-        let du = ua - ub;
-        if du <= 1e-15 {
-            let g = ua.powf(q);
-            return (g, g * g, 0.0);
-        }
-        if (q - 1.0).abs() <= 1e-14 {
+        let d = ((b - a) / (period_end - a)).min(1.);
+        if q == 1. {
             return (
                 0.5 * (ua + ub),
-                (ua * ua + ua * ub + ub * ub) / 3.0,
-                du / 12.0_f64.sqrt(),
+                (ua * ua + ua * ub + ub * ub) / 3.,
+                (b - a) / tau / 12_f64.sqrt(),
             );
         }
-        if ua > 0.0 && du <= 0.1 * ua {
-            let gl = gl6_rule();
-            let (mid, half) = (0.5 * (ua + ub), 0.5 * du);
-            let mut vals = [0.0; 6];
-            let mut g1 = 0.0;
-            for (i, (&x, &w)) in gl.nodes().iter().zip(gl.weights().iter()).enumerate() {
-                vals[i] = (mid + half * x).powf(q);
-                g1 += 0.5 * w * vals[i];
-            }
-            let var = gl
-                .weights()
-                .iter()
-                .enumerate()
-                .fold(0.0, |acc, (i, &w)| acc + 0.5 * w * (vals[i] - g1).powi(2))
-                .max(0.0);
-            return (g1, g1 * g1 + var, var.sqrt());
-        }
-        let g1 = (ua.powf(q + 1.0) - ub.powf(q + 1.0)) / ((q + 1.0) * du);
-        let g2 = (ua.powf(2.0 * q + 1.0) - ub.powf(2.0 * q + 1.0)) / ((2.0 * q + 1.0) * du);
-        (g1, g2, (g2 - g1 * g1).max(0.0).sqrt())
+        let log_r = (-d).ln_1p();
+        let scale = gamma_at(period_start, period_end, a, q);
+        // For U uniform on [1-d,1], E[U^p] = (1-(1-d)^(p+1))/(d(p+1)).
+        let mean = |p1: f64| -(log_r * p1).exp_m1() / (d * p1);
+        let m1 = mean(q + 1.);
+        let m2 = if q <= f64::MAX * 0.5 {
+            mean(q * 2. + 1.)
+        } else {
+            -((log_r * q) * 2.).exp_m1() / (d * q) * 0.5
+        };
+        let bridge = if d == 1. {
+            q * m1 * m2.sqrt()
+        } else if d < 0.1 && q * d < 0.1 {
+            // Integrate the small change in the power instead of losing
+            // the entire bridge to cancellation of two near-unit moments.
+            let change = |u: f64| (q * (-u * d).ln_1p()).exp_m1();
+            let rule = gauss_legendre(8);
+            let avg: f64 = rule.unit_interval().map(|(u, w)| w * change(u)).sum();
+            rule.unit_interval()
+                .map(|(u, w)| w * (change(u) - avg).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        } else if q < 0.1 {
+            // (2q+1) Var[U^q] = (q E[U^q])² - (1-d)((1-(1-d)^q)/d)².
+            let a = q * m1;
+            let b = -(log_r * q).exp_m1() / d * (1. - d).sqrt();
+            (a - b).max(0.).sqrt() * ((a + b) / (2. * q + 1.)).sqrt()
+        } else {
+            (m2 - m1 * m1).max(0.).sqrt()
+        };
+        (scale * m1, scale * scale * m2, scale * bridge)
     };
-    if l_pre <= 1e-15 && l_post <= 1e-15 {
+    if l_pre == 0. && l_post == 0. {
         return in_moments(in_a, in_b);
     }
-    let (g1_in, g2_in, _) = if l_in > 1e-15 {
+    let (g1_in, g2_in, sd_in) = if l_in > 0. {
         in_moments(in_a, in_b)
     } else {
         (0.0, 0.0, 0.0)
     };
     let g1 = (l_pre + l_in * g1_in) / span;
     let g2 = (l_pre + l_in * g2_in) / span;
-    (g1, g2, (g2 - g1 * g1).max(0.0).sqrt())
+    let var = (l_pre * (1. - g1).powi(2)
+        + l_in * ((g1_in - g1).powi(2) + sd_in * sd_in)
+        + l_post * g1 * g1)
+        / span;
+    (g1, g2, var.sqrt())
 }
 
-#[derive(Copy, Clone, Debug)]
-struct RiccatiSegment<T: Real> {
-    dt: f64,
-    decay_rms: f64,
-    sigma: T,
-    rho: T,
-    tilde_kappa_v: T,
+fn gamma_at(start: f64, end: f64, t: f64, q: f64) -> f64 {
+    let tau = end - start;
+    if t - start < tau * 0.5 {
+        (q * ((start - t) / tau).ln_1p()).exp()
+    } else {
+        ((end - t) / tau).powf(q)
+    }
+}
+
+// Integrals of (1-d u)^q and its square against E[V(t)] dt over a
+// normalized accrual step. Center at one for narrow decay intervals.
+struct AccrualClock<T: Real> {
+    mass: T,
+    centered: bool,
+    first: T,
+    second: T,
+}
+
+impl<T: Real> AccrualClock<T> {
+    fn new(v: T, theta_v: T, x: T, q: f64, d: f64) -> Self {
+        let mass = mean_reverting_average(v, theta_v, x);
+        if q == 1. {
+            // ∫uⁿ(1-exp(-xu)) du = x (E₀ - Eₙ₊₁)/(n+1), n=1,2.
+            let e = exponential_moments(x);
+            let moment = |n: usize| {
+                let p = (n + 1) as f64;
+                if x.val() > 0.5 {
+                    theta_v / p + (v - theta_v) * e[n]
+                } else {
+                    v * e[n] + theta_v * (x * ((e[0] - e[n + 1]) / p))
+                }
+            };
+            return Self {
+                mass,
+                centered: true,
+                first: moment(1) * (-d),
+                second: moment(2) * d * d,
+            };
+        }
+        let centered = q * d < 0.25;
+        let (mut m1, mut m2) = (T::zero(), T::zero());
+        let mut add = |u: f64, tail: f64, w: f64| {
+            let log = q * if u * d < 0.5 {
+                (-d * u).ln_1p()
+            } else {
+                ((1. - d) + d * tail).ln()
+            };
+            let h = if centered { log.exp_m1() } else { log.exp() };
+            let weight = cir_level(v, theta_v, x * u) * w;
+            m1 += weight * h;
+            m2 += weight * (h * h);
+        };
+        // Resolve the initial transient and smooth fractional powers at maturity.
+        let stop = (48. / (q * d)).min(1.);
+        let tail = if stop == 1. && d > 0.5 { 0.5 } else { stop };
+        let first = tail.min(48. / ((q * d) * 2. + x.val()));
+        let second = tail.min(48. / x.val());
+        let rule = gauss_legendre(32);
+        for (lo, hi) in [(0., first), (first, second), (second, tail)] {
+            if hi > lo {
+                for (u, w) in rule.unit_interval() {
+                    let t = lo + (hi - lo) * u;
+                    add(t, 1. - t, w * (hi - lo));
+                }
+            }
+        }
+        if tail < stop {
+            for (s, w) in rule.unit_interval() {
+                let r = s.powi(6) * 0.5;
+                add(1. - r, r, w * 3. * s.powi(5));
+            }
+        }
+        Self {
+            mass,
+            centered,
+            first: m1,
+            second: m2,
+        }
+    }
+
+    fn square(&self) -> T {
+        if self.centered {
+            self.mass + self.first * 2. + self.second
+        } else {
+            self.second
+        }
+    }
+
+    fn loadings(&self, gamma: f64) -> (T, T, T) {
+        let mu = self.first / self.mass;
+        let var = self.second / self.mass - mu * mu;
+        let sd = if var.val() > 0. {
+            var.sqrt() * gamma
+        } else {
+            T::zero()
+        };
+        let mean = if self.centered { mu + 1. } else { mu };
+        (mean * gamma, self.square() / self.mass * gamma * gamma, sd)
+    }
+}
+
+fn cir_level<T: Real>(v: T, theta: T, x: T) -> T {
+    v * (-x).exp() - theta * (-x).exp_m1()
+}
+
+fn constant_variance<T: Real>(v0: T, theta: T, k: T) -> bool {
+    (v0.val() == theta.val()
+        && !v0.has_nonzero_derivative_lanes()
+        && !theta.has_nonzero_derivative_lanes())
+        || (k.val() == 0. && !k.has_nonzero_derivative_lanes())
+}
+
+// Match both the variance and its covariance with a constant loading
+// using E[V(t)] dt as the clock. This is exact for deterministic CIR
+// variance and is a common projection for the Fourier and QE paths.
+fn accrual_loadings<T: Real>(model: &FmmRfrSvModel<T>, k: usize, a: f64, b: f64) -> (T, T, T) {
+    let (start, end, q) = (
+        model.tenor_times[k],
+        model.tenor_times[k + 1],
+        model.decay_exponents[k],
+    );
+    if let FmmSvDynamics::HestonCir {
+        v0,
+        theta_v,
+        kappa_v,
+        ..
+    } = model.dynamics
+        && a >= start
+        && q > 0.
+        && !constant_variance(v0, theta_v, kappa_v)
+    {
+        let v = cir_level(v0, theta_v, kappa_v * a);
+        let d = ((b - a) / (end - a)).min(1.);
+        let clock = AccrualClock::new(v, theta_v, kappa_v * (b - a), q, d);
+        return clock.loadings(gamma_at(start, end, a, q));
+    }
+    let (g, g2, sd) = accrual_decay_moments(start, end, q, a, b);
+    (T::from_f64(g), T::from_f64(g2), T::from_f64(sd))
+}
+
+// Integrate the whole deterministic fixing window directly. Dividing by
+// the interval variance and multiplying back can cancel all its curvature.
+fn fixed_unit_variance<T: Real>(
+    model: &FmmRfrSvModel<T>,
+    inp: &RateStripInput<'_, T>,
+    v0: T,
+    theta: T,
+    kappa: T,
+) -> T {
+    if constant_variance(v0, theta, kappa) {
+        return v0 * inp.eff_black_time;
+    }
+    let plain = |t: f64| mean_reverting_average(v0, theta, kappa * t) * t;
+    let Some(k) = inp
+        .accrual_period
+        .filter(|&k| model.decay_exponents[k] > 0.)
+    else {
+        return plain(inp.t_end);
+    };
+    let start = model.tenor_times[k];
+    let dt = model.tau(k);
+    let v = cir_level(v0, theta, kappa * start);
+    let acc = AccrualClock::new(v, theta, kappa * dt, model.decay_exponents[k], 1.);
+    plain(start) + acc.square() * dt
 }
 
 fn build_piecewise_grid(
@@ -751,15 +943,10 @@ fn build_piecewise_grid(
     n_acc_sub: usize,
 ) -> Vec<f64> {
     let mut grid = vec![0.0, t_end];
-    grid.extend(
-        tenors
-            .iter()
-            .copied()
-            .filter(|&t| t > 1e-14 && t < t_end - 1e-14),
-    );
+    grid.extend(tenors.iter().copied().filter(|&t| t > 0. && t < t_end));
     if let Some(k) = accrual_period {
         let (t0, t1) = (tenors[k].max(0.0), tenors[k + 1].min(t_end));
-        if t1 > t0 + 1e-14 && n_acc_sub > 1 {
+        if t1 > t0 && n_acc_sub > 1 {
             let dt = (t1 - t0) / n_acc_sub as f64;
             for step in 1..n_acc_sub {
                 grid.push(t0 + step as f64 * dt);
@@ -767,7 +954,7 @@ fn build_piecewise_grid(
         }
     }
     grid.sort_by(f64::total_cmp);
-    grid.dedup_by(|a, b| (*a - *b).abs() <= 1e-13);
+    grid.dedup();
     grid
 }
 
@@ -794,17 +981,10 @@ fn frozen_girsanov_v_sum<T: Real>(
         let tau = model.tau(j);
         let r = model.initial_ois_forwards[j];
         let ratio = model.ois_vols[j] * (r + model.ois_displacements[j]) * (tau * bar_g)
-            / (T::one() + r * tau);
+            / accrual_factor(r, tau);
         sum += tail_weights.map(|w| w[j]).unwrap_or_else(T::one) * ratio * model.corr_rv(j);
     }
     sum
-}
-
-#[derive(Copy, Clone)]
-struct CirParams<T: Real> {
-    v0: T,
-    kt: T,
-    xi: T,
 }
 
 #[derive(Copy, Clone)]
@@ -813,7 +993,6 @@ struct RateStripInput<'a, T: Real> {
     disp: T,
     vol: T,
     rho: T,
-    scale: T,
     strikes: &'a [T],
     t_end: f64,
     eff_black_time: T,
@@ -828,8 +1007,8 @@ fn build_heston_segments<T: Real>(
     kappa_v: T,
     xi_v: T,
     inp: &RateStripInput<'_, T>,
-) -> Vec<RiccatiSegment<T>> {
-    if inp.t_end <= 1e-15 {
+) -> Vec<ProjectedSegment<T>> {
+    if inp.t_end <= 0. {
         return Vec::new();
     }
     build_piecewise_grid(
@@ -841,26 +1020,20 @@ fn build_heston_segments<T: Real>(
     .windows(2)
     .filter_map(|w| {
         let dt = w[1] - w[0];
-        if dt <= 1e-15 {
+        if dt <= 0. {
             return None;
         }
-        let (decay_rms, sigma, rho) = match inp.accrual_period {
+        let (decay_rms, rho) = match inp.accrual_period {
             Some(k) => {
-                let (g1, g2, _) = accrual_decay_moments(
-                    model.tenor_times[k],
-                    model.tenor_times[k + 1],
-                    model.decay_exponents[k],
-                    w[0],
-                    w[1],
-                );
-                let rms = g2.sqrt();
-                if rms <= 1e-15 {
-                    (0.0, T::zero(), T::zero())
+                let (g1, g2, _) = accrual_loadings(model, k, w[0], w[1]);
+                if g2.val() <= 0. {
+                    (T::zero(), T::zero())
                 } else {
-                    (rms, inp.vol * rms, inp.rho * (g1 / rms))
+                    let rms = g2.sqrt();
+                    (rms, inp.rho * (g1 / rms))
                 }
             }
-            None => (1.0, inp.vol, inp.rho),
+            None => (T::one(), inp.rho),
         };
         let rho_clamped = if rho.val() > 1.0 {
             T::one()
@@ -870,12 +1043,11 @@ fn build_heston_segments<T: Real>(
             rho
         };
         let girs = frozen_girsanov_v_sum(model, w[0], w[1], inp.girs_max_idx, inp.tail_weights);
-        Some(RiccatiSegment {
+        Some(ProjectedSegment {
             dt,
-            decay_rms,
-            sigma,
-            rho: rho_clamped,
-            tilde_kappa_v: kappa_v + xi_v * girs,
+            sigma_s: decay_rms,
+            rho_sv: rho_clamped,
+            tilde_theta_v: kappa_v + xi_v * girs,
         })
     })
     .collect()
@@ -884,448 +1056,134 @@ fn build_heston_segments<T: Real>(
 fn piecewise_expected_unit_variance<T: Real>(
     v0: T,
     kappa_theta: T,
-    segments: &[RiccatiSegment<T>],
+    segments: &[ProjectedSegment<T>],
 ) -> T {
     let (mut v_cur, mut w_unit) = (v0, T::zero());
     for seg in segments {
-        let u = seg.tilde_kappa_v * seg.dt;
+        let u = seg.tilde_theta_v * seg.dt;
         let v_avg = v_cur * decay_ratio(u) + kappa_theta * (decay_moment2(u) * seg.dt);
-        w_unit += v_avg * (seg.decay_rms * seg.decay_rms * seg.dt);
+        w_unit += v_avg * (seg.sigma_s * seg.sigma_s * seg.dt);
         v_cur = v_cur * (-u).exp() + kappa_theta * (decay_ratio(u) * seg.dt);
     }
     w_unit
 }
 
-/// Exact 2nd-order Riccati ODE step around `(beta, xi^2) -> (0, 0)`, avoiding `0/0` in
-/// `sqrt_cut_plane` while preserving exact `Dual`, `Dual2`, and `TapeVar` derivatives at
-/// `kappa_v == 0, xi_v == 0`.
-#[inline]
-fn small_param_riccati_step<T: Real>(
-    c_acc: &mut Cplx<T>,
-    d_cur: &mut Cplx<T>,
-    beta: Cplx<T>,
-    gamma: Cplx<T>,
-    xi2: T,
-    kt: T,
-    dt: f64,
-) {
-    let dt2 = dt * dt;
-    let dt3 = dt2 * dt;
-    let dt4 = dt2 * dt2;
-    let d0 = *d_cur;
-    let d0_sq = d0.mul(d0);
-    let d0_g = d0.mul(gamma);
-    let g_sq = gamma.mul(gamma);
-    let i1 = d0.scale_f64(dt).add(gamma.scale_f64(0.5 * dt2));
-    let j1 = d0.scale_f64(0.5 * dt2).add(gamma.scale_f64(dt3 / 6.0));
-    let i2 = d0_sq
-        .scale_f64(dt)
-        .add(d0_g.scale_f64(dt2))
-        .add(g_sq.scale_f64(dt3 / 3.0));
-    let j2 = d0_sq
-        .scale_f64(0.5 * dt2)
-        .add(d0_g.scale_f64(dt3 / 3.0))
-        .add(g_sq.scale_f64(dt4 / 12.0));
-    let k1 = d0.scale_f64(dt3 / 6.0).add(gamma.scale_f64(dt4 / 24.0));
-    let b2 = beta.mul(beta);
-    let d_next = d0
-        .add(gamma.scale_f64(dt))
-        .sub(beta.mul(i1))
-        .add(i2.scale(xi2 * 0.5))
-        .add(b2.mul(j1));
-    let int_d = i1
-        .sub(beta.mul(j1))
-        .add(j2.scale(xi2 * 0.5))
-        .add(b2.mul(k1));
-    *c_acc = c_acc.add(int_d.scale(kt));
-    *d_cur = d_next;
-}
-
-/// Backward Mikhailov--Nogel (Albrecher little-trap `|g| < 1`) piecewise-constant Riccati step
-/// along the Lewis (2001) damped contour `w = u - i / 2`, smooth at `xi_v == 0` and `kappa_v == 0`.
-fn eval_lewis_riccati_exponent<T: Real>(
-    cir: CirParams<T>,
-    segments: &[RiccatiSegment<T>],
-    u: f64,
-) -> Result<Cplx<T>, RatesError> {
-    let xi2 = cir.xi * cir.xi;
-    let half_u2q = 0.5 * (u * u + 0.25);
-    let (mut c_acc, mut d_cur) = (Cplx::<T>::zero(), Cplx::<T>::zero());
-    for seg in segments.iter().rev() {
-        let (dt, sig) = (seg.dt, seg.sigma);
-        let rxs = seg.rho * cir.xi * sig;
-        let beta = Cplx::new(seg.tilde_kappa_v - rxs * 0.5, -rxs * u);
-        let gamma = Cplx::from_real(-(sig * sig * half_u2q));
-        let disc = beta.mul(beta).sub(gamma.scale(xi2 * 2.0));
-        if disc.primal_norm_sq() <= 1e-30 && beta.primal_norm_sq() <= 1e-30 {
-            small_param_riccati_step(&mut c_acc, &mut d_cur, beta, gamma, xi2, cir.kt, dt);
-            continue;
-        }
-        let d_root = disc.sqrt_cut_plane();
-        let d_dt = d_root.scale_f64(dt);
-        let exp_neg_d = Cplx::new(-d_dt.re, -d_dt.im).exp();
-        let s_d = cplx_decay_ratio(d_dt).scale_f64(dt);
-        let beta_plus_d = beta.add(d_root);
-        let r_minus = if beta.re.val() >= 0.0 || xi2.val() <= 1e-16 {
-            if beta_plus_d.primal_norm_sq() <= 1e-24 {
-                small_param_riccati_step(&mut c_acc, &mut d_cur, beta, gamma, xi2, cir.kt, dt);
-                continue;
-            }
-            gamma.scale_f64(2.0).div(beta_plus_d)
-        } else {
-            beta.sub(d_root).scale(T::one() / xi2)
-        };
-        let eta_r = r_minus.sub(d_cur).scale_f64(0.5);
-        let w = eta_r.mul(s_d).scale(xi2);
-        let denom = Cplx::one().add(w);
-        if denom.primal_norm_sq() <= 1e-28 {
-            return Err(invalid("singular Riccati denominator in FMM CF"));
-        }
-        let c_tilde = gamma.sub(r_minus.mul(d_cur).scale(xi2 * 0.5));
-        let d_next = d_cur.mul(exp_neg_d).add(c_tilde.mul(s_d)).div(denom);
-        let int_d = r_minus
-            .scale_f64(dt)
-            .sub(eta_r.mul(s_d).scale_f64(2.0).mul(cplx_log1p_over_x(w)));
-        c_acc = c_acc.add(int_d.scale(cir.kt));
-        d_cur = d_next;
-    }
-    Ok(c_acc.add(d_cur.scale(cir.v0)))
-}
-
-/// Real backward Riccati log-Laplace transform `ln E[exp(-z * W)]` for integrated variance
-/// `W = int gamma(t)^2 V_t dt`, used to compute the exact `sigma -> 0+` ATM Heston vega ratio
-/// `E[sqrt(W)] / sqrt(E[W])`.
-fn cir_integrated_var_log_laplace<T: Real>(
-    cir: CirParams<T>,
-    segments: &[RiccatiSegment<T>],
-    z: f64,
-) -> T {
-    let xi2 = cir.xi * cir.xi;
-    let (mut c_acc, mut d_cur) = (T::zero(), T::zero());
-    for seg in segments.iter().rev() {
-        let dt = seg.dt;
-        let beta = seg.tilde_kappa_v;
-        let gamma = T::from_f64(-(z * seg.decay_rms * seg.decay_rms));
-        let disc = beta * beta - gamma * (xi2 * 2.0);
-        if disc.val() <= 1e-30 && beta.val().abs() <= 1e-15 {
-            let dt2 = dt * dt;
-            let i1 = d_cur * dt + gamma * (0.5 * dt2);
-            c_acc += i1 * cir.kt;
-            d_cur += gamma * dt;
-            continue;
-        }
-        let d_root = disc.sqrt();
-        let d_dt = d_root * dt;
-        let exp_neg_d = (-d_dt).exp();
-        let s_d = decay_ratio(d_dt) * dt;
-        let beta_plus_d = beta + d_root;
-        let r_minus = if beta.val() >= 0.0 || xi2.val() <= 1e-16 {
-            (gamma * 2.0) / beta_plus_d
-        } else {
-            (beta - d_root) / xi2
-        };
-        let eta_r = (r_minus - d_cur) * 0.5;
-        let w = eta_r * s_d * xi2;
-        let denom = T::one() + w;
-        let c_tilde = gamma - r_minus * d_cur * (xi2 * 0.5);
-        let d_next = (d_cur * exp_neg_d + c_tilde * s_d) / denom;
-        let log1p_over_x = if w.val().abs() <= 1e-6 {
-            T::one() - w * 0.5 + (w * w) / 3.0 - (w * w * w) * 0.25
-        } else {
-            w.ln_1p() / w
-        };
-        let int_d = r_minus * dt - eta_r * s_d * 2.0 * log1p_over_x;
-        c_acc += int_d * cir.kt;
-        d_cur = d_next;
-    }
-    c_acc + d_cur * cir.v0
-}
-
-/// Exact Jensen ratio `E[sqrt(W)] / sqrt(E[W])` via Schilling's Laplace identity for `sqrt(W)`.
-fn heston_jensen_sqrt_ratio<T: Real>(
-    cir: CirParams<T>,
-    segments: &[RiccatiSegment<T>],
-    w_unit: T,
-) -> T {
-    if w_unit.val() <= 0.0 || (cir.xi.val() == 0.0 && !cir.xi.has_nonzero_derivative_lanes()) {
-        return T::one();
-    }
-    let w0 = w_unit.val();
-    let gl = gl24_rule();
-    let mut integral = T::zero();
-    for (&x, &wt) in gl.nodes().iter().zip(gl.weights().iter()) {
-        // Map [-1, 1] -> t in (0, 1), s = t / (1 - t) in (0, inf).
-        let t = 0.5 * (x + 1.0);
-        let omt = 1.0 - t;
-        if t <= 1e-14 || omt <= 1e-14 {
-            continue;
-        }
-        let s = t / omt;
-        let s2 = s * s;
-        let z = s2 / w0;
-        let e_sv = cir_integrated_var_log_laplace(cir, segments, z);
-        let e_det = -(w_unit * z);
-        let diff = if e_det.val() < -700.0 && e_sv.val() < -700.0 {
-            T::zero()
-        } else if e_det.val() < -500.0 {
-            e_sv.exp() - e_det.exp()
-        } else {
-            (e_sv - e_det).exp_m1() * e_det.exp()
-        };
-        // ds / s^2 = dt / (s^2 * (1 - t)^2) = dt / t^2, with dt = 0.5 * wt.
-        integral += diff * (0.5 * wt / (t * t));
-    }
-    T::one() - integral * std::f64::consts::FRAC_2_SQRT_PI * 0.5
-}
-
-fn build_lewis_panels(u0: f64, u_max: f64, max_k_abs: f64) -> (Vec<(f64, f64)>, f64) {
-    let mut max_du = if max_k_abs > 1e-12 {
-        (6.0 * std::f64::consts::PI) / 2.0_f64.powi(max_k_abs.log2().ceil() as i32)
-    } else {
-        f64::INFINITY
-    };
-    let mut panels = vec![(0.0, u0)];
-    let mut u_lo = u0;
-    while u_lo < u_max - 1e-12 * u0 {
-        let u_hi = (u_lo * 2.0).min(u_max);
-        panels.push((u_lo, u_hi));
-        u_lo = u_hi;
-    }
-    let total_sub: usize = panels
-        .iter()
-        .map(|&(a, b)| {
-            if max_du.is_finite() {
-                ((b - a) / max_du).ceil().max(1.0) as usize
-            } else {
-                1
-            }
-        })
-        .sum();
-    if total_sub > 512 {
-        max_du = (u_max / 512usize.saturating_sub(panels.len()).max(1) as f64).max(max_du);
-    }
-    (panels, max_du)
-}
-
-fn price_heston_lewis_strip<T: Real>(
+// Use (Y-Y0)/(Y0*vol) as the state for displaced rate Y. Its loading
+// is decay_rms * (1 + vol * state). This keeps the variance correlation
+// in the normal limit and permits shifted contours in the far wings.
+fn price_heston_strip<T: Real>(
     inp: &RateStripInput<'_, T>,
-    cir: CirParams<T>,
-    segments: &[RiccatiSegment<T>],
+    model: &ProjectedHeston<'_, T>,
+    w_unit: T,
 ) -> Result<(Vec<T>, Vec<T>), RatesError> {
     let y0 = inp.fwd + inp.disp;
-    let w_unit = piecewise_expected_unit_variance(cir.v0, cir.kt, segments);
-    let sig_tot = if w_unit.val() > 0.0 {
+
+    if !w_unit.all_lanes_finite() || w_unit.val() < 0. {
+        return Err(invalid("invalid expected FMM variance"));
+    }
+    let sig_tot = if w_unit.val() > 0. {
         inp.vol * w_unit.sqrt()
     } else {
         T::zero()
     };
-    let w_tot = sig_tot * sig_tot;
-    let n_k = inp.strikes.len();
-    let mut rows: Vec<(T, T, T, bool)> = Vec::with_capacity(n_k);
-    let zero_vol_sv_ratio =
-        if sig_tot.val() <= 1e-14 && sig_tot.has_nonzero_derivative_lanes() && cir.xi.val() > 0.0 {
-            Some(heston_jensen_sqrt_ratio(cir, segments, w_unit))
-        } else {
-            None
-        };
-    for &k in inp.strikes {
-        let (kd, diff) = (k + inp.disp, inp.fwd - k);
-        if kd.val() <= 0.0 {
-            let ex = if inp.is_call { diff } else { T::zero() };
-            rows.push((ex, T::zero(), T::zero(), false));
+    let stochastic = (model.epsilon_v.val() > 0. || model.epsilon_v.has_nonzero_derivative_lanes())
+        && (sig_tot.val() > 0. || sig_tot.has_nonzero_derivative_lanes());
+    let mut black = Vec::with_capacity(inp.strikes.len());
+    let mut indices = Vec::new();
+    let mut strikes = Vec::new();
+    for (i, &strike) in inp.strikes.iter().enumerate() {
+        let kd = strike + inp.disp;
+        let diff = inp.fwd - strike;
+        if kd.val() <= 0. {
+            black.push(if inp.is_call { diff } else { T::zero() });
             continue;
         }
-        let intr = (if inp.is_call { diff } else { -diff }).max_val(T::zero());
-        let bs = if sig_tot.val() <= 1e-15 && !sig_tot.has_nonzero_derivative_lanes() {
-            intr
-        } else {
-            black76_with_difference(y0, kd, diff, sig_tot, T::one(), inp.is_call)
-        };
-        let k_log = (y0 / kd).ln();
-        let extreme_wing = k_log.val().abs() > 40.0;
-        let act = sig_tot.val() > 1e-14 && !extreme_wing;
-        let base_val = if extreme_wing {
-            intr
-        } else if let Some(ratio) = zero_vol_sv_ratio {
-            if diff.val().abs() <= 1e-12 * y0.val().max(1.0) {
-                bs * ratio
-            } else {
-                bs
-            }
-        } else {
-            bs
-        };
-        rows.push((
-            base_val,
-            if act { k_log } else { T::zero() },
-            if act {
-                y0.sqrt() * kd.sqrt()
-            } else {
-                T::zero()
-            },
-            act,
+        black.push(black76_with_difference(
+            y0,
+            kd,
+            diff,
+            sig_tot,
+            T::one(),
+            inp.is_call,
         ));
-    }
-    let bs_u: Vec<T> = rows.iter().map(|r| r.0).collect();
-    if !rows.iter().any(|r| r.3) || (cir.xi.val() == 0.0 && !cir.xi.has_nonzero_derivative_lanes())
-    {
-        if bs_u.iter().any(|u| !u.all_lanes_finite()) {
-            return Err(invalid("non-finite Black/SV option value"));
-        }
-        return Ok((bs_u.clone(), bs_u));
-    }
-    let u0 = 2.0_f64.powi(
-        (1.5 / sig_tot.val().max(1e-14))
-            .clamp(0.5, 1e15)
-            .log2()
-            .round() as i32,
-    );
-    let u_cap = u0 * 65_536.0;
-    let p_cir = CirParams {
-        v0: cir.v0.val(),
-        kt: cir.kt.val(),
-        xi: cir.xi.val(),
-    };
-    let p_segs: Vec<_> = segments
-        .iter()
-        .map(|s| RiccatiSegment {
-            dt: s.dt,
-            decay_rms: s.decay_rms,
-            sigma: s.sigma.val(),
-            rho: s.rho.val(),
-            tilde_kappa_v: s.tilde_kappa_v.val(),
-        })
-        .collect();
-    let mut u_max = u0 * 4.0;
-    while u_max < u_cap {
-        let e_bs = -0.5 * w_tot.val() * (u_max * u_max + 0.25);
-        if e_bs < -40.0 && eval_lewis_riccati_exponent(p_cir, &p_segs, u_max)?.re < -40.0 {
-            break;
-        }
-        u_max *= 2.0;
-    }
-    let max_k = rows
-        .iter()
-        .filter(|r| r.3)
-        .map(|r| r.1.val().abs())
-        .fold(0.0, f64::max);
-    let (panels, max_du) = build_lewis_panels(u0, u_max.min(u_cap), max_k);
-    let gl = gl24_rule();
-    let mut sv_adj = vec![T::zero(); n_k];
-    for &(lo, hi) in &panels {
-        let span = hi - lo;
-        let n_sub = if max_du.is_finite() {
-            (span / max_du).ceil().max(1.0) as usize
-        } else {
-            1
-        };
-        let (sub_du, half) = (span / n_sub as f64, 0.5 * span / n_sub as f64);
-        for sub in 0..n_sub {
-            let mid = lo + (sub as f64 + 0.5) * sub_du;
-            for (&xi, &wi) in gl.nodes().iter().zip(gl.weights().iter()) {
-                let u = mid + half * xi;
-                let u2_q = u * u + 0.25;
-                let e_bs = -(w_tot * (0.5 * u2_q));
-                let e_sv = eval_lewis_riccati_exponent(cir, segments, u)?;
-                if e_bs.val() < -700.0 && e_sv.re.val() < -700.0 {
-                    continue;
-                }
-                let phi_diff = if e_bs.val() < -750.0 {
-                    e_sv.exp()
-                } else if e_bs.val() < -500.0 {
-                    e_sv.exp().sub(Cplx::from_real(e_bs.exp()))
-                } else {
-                    Cplx::new(e_sv.re - e_bs, e_sv.im).expm1().scale(e_bs.exp())
-                };
-                let coeff = phi_diff.scale_f64((wi * half * std::f64::consts::FRAC_1_PI) / u2_q);
-                for (i, r) in rows.iter().enumerate() {
-                    if r.3 {
-                        let phase = r.1 * u;
-                        sv_adj[i] += phase.cos() * coeff.re - phase.sin() * coeff.im;
-                    }
-                }
-            }
-        }
-    }
-    let mut sv_u = Vec::with_capacity(n_k);
-    for (i, (&k, r)) in inp.strikes.iter().zip(&rows).enumerate() {
-        if !r.3 {
-            sv_u.push(r.0);
+        if !stochastic {
             continue;
         }
-        let intr = (if inp.is_call {
-            inp.fwd - k
+        let k = if diff.val() == 0. && (inp.vol.val() == 0. || !diff.has_nonzero_derivative_lanes())
+        {
+            T::zero()
+        } else if inp.vol.val() > 0. && (diff.val() / y0.val() / inp.vol.val()).is_finite() {
+            ql_math::scaled_math::mul_ratio(-diff / y0, T::one(), inp.vol)
         } else {
-            k - inp.fwd
-        })
-        .max_val(T::zero());
-        let upper = if inp.is_call { y0 } else { k + inp.disp };
-        let raw_unit = r.0 - r.2 * sv_adj[i];
-        let unit = if raw_unit.val() < intr.val() {
-            intr
-        } else if raw_unit.val() > upper.val() {
-            upper
-        } else {
-            raw_unit
+            continue;
         };
-        if !unit.all_lanes_finite() {
-            return Err(invalid("non-finite Lewis option value"));
-        }
-        sv_u.push(unit);
+        indices.push(i);
+        strikes.push(k);
     }
-    Ok((bs_u, sv_u))
+    let mut prices = black.clone();
+    if !indices.is_empty() {
+        let pv = model
+            .price_strip::<24>(
+                T::zero(),
+                inp.vol,
+                w_unit,
+                &strikes,
+                inp.is_call,
+                [y0, inp.vol],
+            )
+            .map_err(invalid)?;
+        for (i, price) in indices.into_iter().zip(pv) {
+            let k = inp.strikes[i];
+            let diff = inp.fwd - k;
+            let intrinsic = (if inp.is_call { diff } else { -diff }).max_val(T::zero());
+            let upper = if inp.is_call { y0 } else { k + inp.disp };
+            prices[i] = if price.val() < intrinsic.val() {
+                intrinsic
+            } else if price.val() > upper.val() {
+                upper
+            } else {
+                price
+            };
+        }
+    }
+    Ok((black, prices))
 }
 
 #[inline]
 fn shifted_lognormal_sabr_vol<T: Real>(
-    y0: T,
-    kd: T,
+    forward: T,
+    strike: T,
+    gap: T,
     expiry: T,
     alpha: T,
     rho: T,
     nu: T,
 ) -> Result<T, RatesError> {
-    let rho_c = rho
-        .max_val(T::from_f64(-1.0 + 1e-14))
-        .min_val(T::from_f64(1.0 - 1e-14));
-    let corr = T::one()
-        + expiry
-            * (rho_c * nu * alpha * 0.25
-                + (T::from_f64(2.0) - rho_c * rho_c * 3.0) * nu * nu / 24.0);
-    if !corr.all_lanes_finite() || corr.val() <= 0.0 {
-        return Err(invalid("non-positive or non-finite SABR Hagan correction"));
-    }
-    let log_m = (y0 / kd).ln();
-    if alpha.val() <= 0.0 {
-        let out = if alpha.val() == 0.0 && log_m.val().abs() <= 1e-15 {
+    let rho = rho
+        .max_val(T::from_f64(-1. + 1e-14))
+        .min_val(T::from_f64(1. - 1e-14));
+    let vol = if alpha.val() == 0. {
+        // The shared smile requires positive alpha. Retain the fixed ATM
+        // right derivative and validate the Hagan factor at the boundary.
+        let corr = T::one()
+            + expiry
+                * (rho * nu * alpha * 0.25 + (T::from_f64(2.) - rho * rho * 3.) * nu * nu / 24.);
+        if !is_pos_finite(corr) {
+            return Err(invalid("non-positive SABR Hagan correction"));
+        }
+        if gap.val() == 0. {
             alpha * corr
         } else {
             T::zero()
-        };
-        return out
-            .all_lanes_finite()
-            .then_some(out)
-            .ok_or_else(|| invalid("non-finite SABR implied volatility"));
-    }
-    let sv = if nu.val() * log_m.val().abs() > 1e140 * alpha.val() {
-        let abs_lm = log_m.abs();
-        let denom_rho = if log_m.val() >= 0.0 {
-            T::one() - rho_c
-        } else {
-            T::one() + rho_c
-        };
-        let chi_abs = (nu * abs_lm * 2.0).ln() - alpha.ln() - denom_rho.ln();
-        if !chi_abs.all_lanes_finite() || chi_abs.val() <= 0.0 {
-            return Err(invalid("non-finite extreme-wing SABR implied volatility"));
         }
-        (nu * abs_lm / chi_abs) * corr
     } else {
-        alpha * sabr_z_over_chi((nu / alpha) * log_m, rho_c) * corr
+        AdSabrSmile::try_new(forward, expiry, alpha, T::one(), rho, nu)
+            .map_err(|_| invalid("invalid displaced SABR smile"))?
+            .vol_with_difference(strike, gap)
     };
-    if !sv.all_lanes_finite() || sv.val() < 0.0 {
-        return Err(invalid("non-finite or negative SABR implied volatility"));
-    }
-    Ok(sv)
+    (vol.all_lanes_finite() && vol.val() >= 0.)
+        .then_some(vol)
+        .ok_or_else(|| invalid("invalid SABR implied volatility"))
 }
 
 fn sabr_girsanov_vol_scale<T: Real>(
@@ -1333,13 +1191,13 @@ fn sabr_girsanov_vol_scale<T: Real>(
     nu: T,
     inp: &RateStripInput<'_, T>,
 ) -> T {
-    if inp.t_end <= 1e-15 || (nu.val() == 0.0 && !nu.has_nonzero_derivative_lanes()) {
+    if inp.t_end <= 0. || (nu.val() == 0.0 && !nu.has_nonzero_derivative_lanes()) {
         return T::one();
     }
     let (mut log_m, mut num, mut den) = (T::zero(), T::zero(), 0.0);
     for w in build_piecewise_grid(&model.tenor_times, inp.t_end, inp.accrual_period, 8).windows(2) {
         let dt = w[1] - w[0];
-        if dt <= 1e-15 {
+        if dt <= 0. {
             continue;
         }
         let g2 = inp
@@ -1361,7 +1219,7 @@ fn sabr_girsanov_vol_scale<T: Real>(
         den += g2 * dt;
         log_m += mu * dt;
     }
-    if den <= 1e-15 {
+    if den <= 0. {
         T::one()
     } else {
         (num / den).sqrt()
@@ -1376,23 +1234,44 @@ pub struct FmmCapletStripReport<T: Real = f64> {
     pub effective_sabr: Option<EffectiveSabrParams<T>>,
 }
 
+impl<T: Real> FmmCapletStripReport<T> {
+    fn scaled(mut self, notional: T, discount: T, tau: f64) -> Result<Self, RatesError> {
+        let factor = (notional.val() * discount.val() * tau)
+            .is_normal()
+            .then(|| notional * discount * tau);
+        for p in self.prices.iter_mut().chain(&mut self.shifted_black_prices) {
+            *p = if let Some(s) = factor.filter(Real::all_lanes_finite) {
+                s * *p
+            } else {
+                T::sum_products(&[(
+                    ql_ad::ScaledJetCoeff::from_f64(tau),
+                    [notional, discount, *p],
+                )])
+            };
+            if !p.all_lanes_finite() {
+                return Err(invalid("non-finite FMM option value"));
+            }
+        }
+        Ok(self)
+    }
+}
+
 /// Shared analytical strike-strip pricer for both caplets and projected swaptions.
 fn price_sv_rate_strip<T: Real>(
     model: &FmmRfrSvModel<T>,
     inp: &RateStripInput<'_, T>,
 ) -> Result<FmmCapletStripReport<T>, RatesError> {
-    if inp.t_end <= 1e-15 {
+    if inp.t_end <= 0. {
         let intr: Vec<T> = inp
             .strikes
             .iter()
             .map(|&k| {
-                inp.scale
-                    * (if inp.is_call {
-                        inp.fwd - k
-                    } else {
-                        k - inp.fwd
-                    })
-                    .max_val(T::zero())
+                (if inp.is_call {
+                    inp.fwd - k
+                } else {
+                    k - inp.fwd
+                })
+                .max_val(T::zero())
             })
             .collect();
         return Ok(FmmCapletStripReport {
@@ -1401,6 +1280,8 @@ fn price_sv_rate_strip<T: Real>(
             effective_sabr: None,
         });
     }
+    let (model, unit) = model.variance_units();
+    let model = model.as_ref();
     match model.dynamics {
         FmmSvDynamics::HestonCir {
             v0,
@@ -1408,16 +1289,36 @@ fn price_sv_rate_strip<T: Real>(
             theta_v,
             xi_v,
         } => {
-            let segs = build_heston_segments(model, kappa_v, xi_v, inp);
-            let cir = CirParams {
-                v0,
-                kt: kappa_v * theta_v,
-                xi: xi_v,
+            let scaled;
+            let inp = if unit == 1. {
+                inp
+            } else {
+                scaled = RateStripInput {
+                    vol: inp.vol * unit,
+                    ..*inp
+                };
+                &scaled
             };
-            let (bs_u, sv_u) = price_heston_lewis_strip(inp, cir, &segs)?;
+            let (segs, w_unit) = if xi_v.val() == 0. && !xi_v.has_nonzero_derivative_lanes() {
+                (
+                    Vec::new(),
+                    fixed_unit_variance(model, inp, v0, theta_v, kappa_v),
+                )
+            } else {
+                let segs = build_heston_segments(model, kappa_v, xi_v, inp);
+                let w = piecewise_expected_unit_variance(v0, kappa_v * theta_v, &segs);
+                (segs, w)
+            };
+            let projected = ProjectedHeston {
+                v0,
+                theta_v: kappa_v * theta_v,
+                epsilon_v: xi_v,
+                segments: &segs,
+            };
+            let (bs_u, sv_u) = price_heston_strip(inp, &projected, w_unit)?;
             Ok(FmmCapletStripReport {
-                prices: sv_u.into_iter().map(|u| inp.scale * u).collect(),
-                shifted_black_prices: bs_u.into_iter().map(|u| inp.scale * u).collect(),
+                prices: sv_u,
+                shifted_black_prices: bs_u,
                 effective_sabr: None,
             })
         }
@@ -1455,30 +1356,22 @@ fn price_sv_rate_strip<T: Real>(
             for &strike in inp.strikes {
                 let (kd, diff) = (strike + inp.disp, inp.fwd - strike);
                 let (b, s) = if kd.val() <= 0.0 {
-                    let ex = if inp.is_call {
-                        inp.scale * diff
-                    } else {
-                        T::zero()
-                    };
+                    let ex = if inp.is_call { diff } else { T::zero() };
                     (ex, ex)
                 } else {
-                    let sv = shifted_lognormal_sabr_vol(y0, kd, te, ah, rh, nh)?;
+                    let sv = shifted_lognormal_sabr_vol(y0, kd, diff, te, ah, rh, nh)?;
                     (
-                        inp.scale
-                            * black76_with_difference(
-                                y0,
-                                kd,
-                                diff,
-                                inp.vol,
-                                inp.eff_black_time,
-                                inp.is_call,
-                            ),
-                        inp.scale * black76_with_difference(y0, kd, diff, sv, te, inp.is_call),
+                        black76_with_difference(
+                            y0,
+                            kd,
+                            diff,
+                            inp.vol,
+                            inp.eff_black_time,
+                            inp.is_call,
+                        ),
+                        black76_with_difference(y0, kd, diff, sv, te, inp.is_call),
                     )
                 };
-                if !b.all_lanes_finite() || !s.all_lanes_finite() {
-                    return Err(invalid("non-finite DisplacedSabr option value"));
-                }
                 bs_p.push(b);
                 sv_p.push(s);
             }
@@ -1582,7 +1475,6 @@ fn price_caplet_strip_core<T: Real>(
             disp,
             vol,
             rho,
-            scale: notional * df * (t1 - t0),
             strikes,
             t_end,
             eff_black_time: te,
@@ -1591,7 +1483,11 @@ fn price_caplet_strip_core<T: Real>(
             tail_weights: None,
             is_call: is_caplet,
         },
-    )?;
+    )?
+    .scaled(notional, df, t1 - t0)?;
+    if !te.all_lanes_finite() {
+        return Err(invalid("non-finite FMM variance time"));
+    }
     Ok((strip, fwd, df, te))
 }
 
@@ -1622,12 +1518,14 @@ pub fn try_price_fmm_caplet<T: Real>(
     })
 }
 
-/// Exact shifted-lognormal Black76 caplet reference for the deterministic `xi_v -> 0` / `nu -> 0` limit.
+/// Shifted-lognormal Black76 caplet reference in the deterministic variance limit.
+/// Integrates the joint variance and accrual clock, using quadrature for general decay powers.
 pub fn try_price_fmm_caplet_black76_limit<T: Real>(
     model: &FmmRfrSvModel<T>,
     spec: &FmmCapletSpec<T>,
 ) -> Result<T, RatesError> {
     TapeScope::rollback_on_err(|| {
+        model.validate()?;
         let mut det = model.clone();
         det.dynamics = match det.dynamics {
             FmmSvDynamics::HestonCir {
@@ -1643,7 +1541,16 @@ pub fn try_price_fmm_caplet_black76_limit<T: Real>(
             },
             FmmSvDynamics::DisplacedSabr { .. } => FmmSvDynamics::DisplacedSabr { nu: T::zero() },
         };
-        Ok(try_price_fmm_caplet(&det, spec)?.shifted_black_price)
+        let (strip, ..) = price_caplet_strip_core(
+            &det,
+            spec.period_idx,
+            spec.kind,
+            spec.notional,
+            &[spec.strike],
+            spec.is_caplet,
+            false,
+        )?;
+        Ok(strip.shifted_black_prices[0])
     })
 }
 
@@ -1690,44 +1597,67 @@ fn build_fmm_swaption_projection<T: Real>(
     if validate_model {
         model.validate()?;
     }
-    if start_idx >= end_idx
-        || end_idx > model.num_periods()
-        || !exercise_time.is_finite()
-        || exercise_time <= 0.0
-        || exercise_time > model.tenor_times[start_idx] + 1e-13
-    {
+    if !model.valid_swaption_interval(start_idx, end_idx, exercise_time) {
         return Err(invalid("invalid swaption schedule or exercise_time"));
     }
     let (n, is_ibor) = (end_idx - start_idx, kind == FmmSwaptionKind::Ibor);
     let (r0, l0) = (&model.initial_ois_forwards, &model.initial_ibor_forwards);
     let (dr, dl) = (&model.ois_displacements, &model.ibor_displacements);
     let (vr, vl) = (&model.ois_vols, &model.ibor_vols);
+    if n == 1 {
+        // A one-coupon swap is exactly the underlying rate.
+        let k = start_idx;
+        let annuity = model.initial_ois_df(end_idx)? * model.tau(k);
+        if !is_pos_finite(annuity) {
+            return Err(invalid("invalid swaption annuity"));
+        }
+        let (rate, disp, vol, rho, wr, wl) = if is_ibor {
+            (l0[k], dl[k], vl[k], model.corr_lv(k), T::zero(), T::one())
+        } else {
+            (r0[k], dr[k], vr[k], model.corr_rv(k), T::one(), T::zero())
+        };
+        return Ok((
+            FmmSwaptionProjection {
+                par_swap_rate: rate,
+                annuity,
+                effective_displacement: disp,
+                effective_vol: vol,
+                effective_rho_sv: rho,
+                ois_jacobian_weights: vec![wr],
+                ibor_jacobian_weights: vec![wl],
+            },
+            vec![T::one(); end_idx],
+        ));
+    }
     let df_start = model.initial_ois_df(start_idx)?;
     let (mut rel_dfs, mut d_cur, mut ann_rel) = (Vec::with_capacity(n), T::one(), T::zero());
     for (k, &rk) in r0.iter().enumerate().take(end_idx).skip(start_idx) {
-        d_cur /= T::one() + rk * model.tau(k);
+        d_cur /= accrual_factor(rk, model.tau(k));
         rel_dfs.push(d_cur);
         ann_rel += d_cur * model.tau(k);
     }
-    let d_end = *rel_dfs.last().unwrap();
+    let d_end = d_cur;
+    let rates = if is_ibor { l0 } else { r0 };
+    let first = rates[start_idx];
     let (mut tail_a, mut tail_l) = (vec![T::zero(); n], vec![T::zero(); n]);
     let (mut acc_a, mut acc_l) = (T::zero(), T::zero());
     for l in (0..n).rev() {
         let w = rel_dfs[l] * model.tau(start_idx + l);
         acc_a += w;
-        acc_l += w * l0[start_idx + l];
+        acc_l += w * (rates[start_idx + l] - first);
         (tail_a[l], tail_l[l]) = (acc_a, acc_l);
     }
-    let par_swap_rate = if is_ibor { tail_l[0] } else { T::one() - d_end } / ann_rel;
+    let excess = tail_l[0] / ann_rel;
+    let par_swap_rate = first + excess;
     let (mut ds_dr, mut ds_dl) = (vec![T::zero(); n], vec![T::zero(); n]);
     let (mut disp_num, mut disp_den) = (T::zero(), T::zero());
     for l in 0..n {
         let k = start_idx + l;
         let tau = model.tau(k);
-        let inv_1pr = T::one() / (T::one() + r0[k] * tau);
+        let inv_1pr = T::one() / accrual_factor(r0[k], tau);
         if is_ibor {
             ds_dl[l] = rel_dfs[l] * tau / ann_rel;
-            ds_dr[l] = (par_swap_rate * tail_a[l] - tail_l[l]) * tau * inv_1pr / ann_rel;
+            ds_dr[l] = (excess * tail_a[l] - tail_l[l]) * tau * inv_1pr / ann_rel;
             disp_num += ds_dl[l] * dl[k];
             disp_den += ds_dl[l];
         } else {
@@ -1742,7 +1672,7 @@ fn build_fmm_swaption_projection<T: Real>(
         T::zero()
     };
     let shifted_s0 = par_swap_rate + eff_disp;
-    if shifted_s0.val() <= 0.0 {
+    if !is_pos_finite(shifted_s0) {
         return Err(invalid("shifted par swap rate must be positive"));
     }
     let (mut ois_w, mut ibor_w, mut ois_c, mut ibor_c) = (
@@ -1760,6 +1690,19 @@ fn build_fmm_swaption_projection<T: Real>(
             ibor_c[l] = ibor_w[l] * vl[k];
         }
     }
+    let peak = ois_c
+        .iter()
+        .chain(&ibor_c)
+        .map(|w| w.val().abs())
+        .fold(0., f64::max);
+    let scale = if peak > 0. && !(1e-100..=1e100).contains(&peak) {
+        for w in ois_c.iter_mut().chain(&mut ibor_c) {
+            *w = *w / peak;
+        }
+        peak
+    } else {
+        1.
+    };
     let (mut var_s, mut cov_sv) = (T::zero(), T::zero());
     for i in 0..n {
         let ki = start_idx + i;
@@ -1778,19 +1721,22 @@ fn build_fmm_swaption_projection<T: Real>(
             }
         }
     }
-    let (eff_vol, single_active_rho) = if var_s.val() > 0.0 {
+    let refined = if peak > 0. && var_s.val() < f64::EPSILON.sqrt() * (peak / scale).powi(2) {
+        let index = |i: usize| 1 + start_idx + i % n + (i / n) * model.num_periods();
+        crate::market_model::hedge_deviation(
+            if is_ibor { 2 * n } else { n },
+            |i| if i < n { ois_c[i] } else { ibor_c[i - n] },
+            |i, j| model.corr(index(i), index(j)),
+        )
+    } else {
+        None
+    };
+    let (eff_vol, single_active_rho) = if let Some(v) = refined {
+        (v, None)
+    } else if var_s.val() > 0. {
         (var_s.sqrt(), None)
-    } else if n == 1 {
-        let (c, w, r_v) = if is_ibor {
-            (ibor_c[0], ibor_w[0], model.corr_lv(start_idx))
-        } else {
-            (ois_c[0], ois_w[0], model.corr_rv(start_idx))
-        };
-        if w.val() < 0.0 {
-            (-c, Some(-r_v))
-        } else {
-            (c, Some(r_v))
-        }
+    } else if peak > 0. {
+        (T::zero(), None)
     } else {
         let mut active: Option<(T, T, T)> = None;
         let mut count = 0usize;
@@ -1819,27 +1765,33 @@ fn build_fmm_swaption_projection<T: Real>(
     };
     let eff_rho = if let Some(r_v) = single_active_rho {
         r_v
-    } else if n == 1 {
-        if is_ibor {
-            model.corr_lv(start_idx)
-        } else {
-            model.corr_rv(start_idx)
-        }
-    } else if eff_vol.val() > 1e-14 {
-        (cov_sv / eff_vol)
-            .max_val(T::from_f64(-1.0 + 1e-12))
-            .min_val(T::from_f64(1.0 - 1e-12))
+    } else if eff_vol.val() > 0. {
+        (cov_sv / eff_vol).max_val(-T::one()).min_val(T::one())
     } else {
         T::zero()
     };
+    let eff_vol = eff_vol * scale;
     let mut tail_w = vec![T::one(); end_idx];
     for l in 0..n {
         tail_w[start_idx + l] = tail_a[l] / ann_rel;
     }
+    let annuity = df_start * ann_rel;
+    if !is_pos_finite(annuity)
+        || ![par_swap_rate, eff_disp, eff_vol, eff_rho, var_s, cov_sv]
+            .iter()
+            .all(Real::all_lanes_finite)
+        || !tail_w
+            .iter()
+            .chain(&ois_w)
+            .chain(&ibor_w)
+            .all(Real::all_lanes_finite)
+    {
+        return Err(invalid("invalid swaption projection"));
+    }
     Ok((
         FmmSwaptionProjection {
             par_swap_rate,
-            annuity: df_start * ann_rel,
+            annuity,
             effective_displacement: eff_disp,
             effective_vol: eff_vol,
             effective_rho_sv: eff_rho,
@@ -1930,7 +1882,6 @@ fn price_swaption_strip_core<T: Real>(
             disp: projection.effective_displacement,
             vol: projection.effective_vol,
             rho: projection.effective_rho_sv,
-            scale: notional * projection.annuity,
             strikes,
             t_end: exercise_time,
             eff_black_time: T::from_f64(exercise_time),
@@ -1939,7 +1890,8 @@ fn price_swaption_strip_core<T: Real>(
             tail_weights: Some(&tail_w),
             is_call: is_payer,
         },
-    )?;
+    )?
+    .scaled(notional, projection.annuity, 1.)?;
     Ok(FmmSwaptionStripReport {
         projection,
         prices: strip.prices,
@@ -1998,10 +1950,16 @@ pub fn try_price_fmm_basis_swap<T: Real>(
                 "invalid notional or spread in try_price_fmm_basis_swap",
             ));
         }
-        let (s_ois, ann) = model.ois_par_swap_rate_and_annuity(spec.start_idx, spec.end_idx)?;
-        let (s_ibor, _) = model.ibor_par_swap_rate_and_annuity(spec.start_idx, spec.end_idx)?;
-        let diff = (s_ibor - s_ois) - spec.spread;
-        let out = spec.notional * ann * if spec.receive_ibor { diff } else { -diff };
+        let (fair, ann) = model.par_swap_inner(spec.start_idx, spec.end_idx, SwapLeg::Basis)?;
+        let diff = fair - spec.spread;
+        let out = T::sum_products(&[(
+            ql_ad::ScaledJetCoeff::from_f64(1.),
+            [
+                spec.notional,
+                ann,
+                if spec.receive_ibor { diff } else { -diff },
+            ],
+        )]);
         if !out.all_lanes_finite() {
             return Err(invalid("non-finite basis swap price"));
         }
@@ -2014,12 +1972,20 @@ pub fn try_price_fmm_basis_swap<T: Real>(
 // ===========================================================================
 
 /// Monte Carlo configuration for multi-curve SV-FMM simulation.
+///
+/// Displaced SABR uses a shifted lognormal approximation for step-average
+/// variance conditional on the two volatility endpoints. The terminal-measure
+/// drift is frozen within a step. The accrual bridge is independent of the
+/// variance bridge. Refine the time grid to check discretization error.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct FmmMcConfig {
     pub n_paths: usize,
     pub steps_per_year: usize,
     pub min_steps_per_period: usize,
     pub measure: FmmMeasure,
+    /// The original rate, volatility and accrual draws keep their Philox
+    /// coordinates. SABR now shares an additional variance draw across rates,
+    /// so the same seed gives different values from endpoint averaging.
     pub seed: u64,
     pub psi_critical: f64,
     pub psi_blend_half_width: f64,
@@ -2047,6 +2013,7 @@ impl FmmMcConfig {
             || !self.psi_critical.is_finite()
             || !self.psi_blend_half_width.is_finite()
             || self.psi_blend_half_width <= 0.0
+            || self.psi_critical - self.psi_blend_half_width >= self.psi_critical
             || self.psi_critical - self.psi_blend_half_width <= 1.0 + 1e-6
             || self.psi_critical + self.psi_blend_half_width >= 2.0 - 1e-6
         {
@@ -2074,198 +2041,95 @@ pub struct FmmMartingaleDiagnostics<T: Real = f64> {
 }
 
 struct PairAccumulator<T: Real> {
-    sum: T,
-    count: usize,
-    mean_p: f64,
-    m2_p: f64,
+    mean: AntitheticMean<T>,
+    moments: MonteCarloMoments,
 }
 
 impl<T: Real> PairAccumulator<T> {
     fn new() -> Self {
         Self {
-            sum: T::zero(),
-            count: 0,
-            mean_p: 0.0,
-            m2_p: 0.0,
+            mean: AntitheticMean::new(true),
+            moments: MonteCarloMoments::default(),
         }
     }
-    #[inline]
-    fn push_pair(&mut self, y_pos: T, y_neg: T) {
-        let avg = (y_pos + y_neg) * 0.5;
-        self.sum += avg;
-        self.count += 1;
-        let x = avg.val();
-        let d = x - self.mean_p;
-        self.mean_p += d / self.count as f64;
-        self.m2_p += d * (x - self.mean_p);
+    fn push_pair(&mut self, pos: T, neg: T) -> Result<(), RatesError> {
+        self.moments
+            .push_pair(pos.val(), neg.val())
+            .map_err(|_| invalid("non-finite FMM sample"))?;
+        self.mean.push(pos);
+        self.mean.push(neg);
+        Ok(())
     }
-    fn finish_checked(&self) -> Result<FmmMcEstimate<T>, RatesError> {
-        let n = self.count.max(1) as f64;
-        let value = self.sum / n;
-        let std_error = if self.count > 1 {
-            (self.m2_p / (n * (n - 1.0))).max(0.0).sqrt()
+    fn finish_checked(self) -> Result<FmmMcEstimate<T>, RatesError> {
+        let value = self
+            .mean
+            .finish()
+            .map_err(|_| invalid("invalid FMM path mean"))?;
+        let std_error = if self.moments.count() == 1 {
+            0.
         } else {
-            0.0
+            self.moments
+                .estimate()
+                .map_err(|_| invalid("invalid FMM sampling error"))?
+                .1
         };
-        if !value.all_lanes_finite() || !std_error.is_finite() {
+        if !value.all_lanes_finite() {
             return Err(invalid("non-finite FMM Monte Carlo estimate"));
         }
         Ok(FmmMcEstimate { value, std_error })
     }
 }
 
-#[inline]
-fn smooth_pos_c2<T: Real>(x: T, eps: f64) -> T {
-    if x.val() <= -eps {
-        T::zero()
-    } else if x.val() >= eps {
-        x
-    } else {
-        let t = (x + eps) / (2.0 * eps);
-        let t2 = t * t;
-        t2 * t2 * (T::from_f64(5.0) - t * 6.0 + t2 * 2.0) * eps
-    }
-}
-
-#[inline]
-fn cir_exp_mean_gamma2<T: Real>(u: T) -> T {
-    if u.val().abs() < 1e-3 {
-        let u2 = u * u;
-        T::from_f64(0.5)
-            + u * (T::from_f64(1.0 / 12.0) - u2 * (T::from_f64(1.0 / 720.0) - u2 / 30_240.0))
-    } else {
-        (T::one() - decay_ratio(u)) / (-(-u).exp_m1())
-    }
-}
-
-struct QeStepOutput<T: Real> {
-    v_next: T,
-    v_bar: T,
-    i_v: T,
-    u_gamma2_p1: T,
-    gamma1: T,
-    gamma2: T,
-    m: T,
-    sigma_s_sq: T,
-    psi: T,
-    big_b: T,
-    p_exp: T,
-    beta_exp: T,
-    blend_w: T,
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn smooth_qe_variance_step<T: Real>(
-    v_cur: T,
-    kappa_theta: T,
-    tilde_kappa: T,
-    xi_v: T,
+// All rates see the same variance draw. Conditional on it, the shared
+// CIR transition supplies a normalized log factor for each loading.
+fn qe_variance_step<T: Real>(
+    v: T,
+    source: T,
+    speed: T,
+    xi: T,
     dt: f64,
-    psi_c: f64,
-    psi_hw: f64,
-    z_v: f64,
-) -> QeStepOutput<T> {
-    let u = tilde_kappa * dt;
-    let e_u = (-u).exp();
+    cfg: &FmmMcConfig,
+    z: f64,
+) -> (T, T, impl Fn(T) -> T + use<T>) {
+    let u = speed * dt;
     let d1 = decay_ratio(u) * dt;
-    let m = (v_cur * e_u + kappa_theta * d1).max_val(T::from_f64(1e-16));
-    let sigma_s_sq = (v_cur * e_u * d1 + kappa_theta * (d1 * d1 * 0.5)).max_val(T::zero());
-    let sigma_s = if sigma_s_sq.val() > 0.0 {
-        sigma_s_sq.sqrt()
+    // Keep kappa*theta as the drift source. The tilted speed can be zero.
+    let initial = v * (-u).exp();
+    let m = initial + source * d1;
+    let vf = (initial + source * (d1 * 0.5)) * d1;
+    let mean = v * decay_ratio(u) + source * (decay_moment2(u) * dt);
+    let g = cir_exp_mean_gamma2(u);
+    let stochastic =
+        (xi.val() > 0. || xi.has_nonzero_derivative_lanes()) && m.val() > 0. && vf.val() > 0.;
+    let sd = if stochastic { vf.sqrt() } else { T::zero() };
+    let window = [
+        cfg.psi_critical - cfg.psi_blend_half_width,
+        cfg.psi_critical + cfg.psi_blend_half_width,
+    ];
+    let draw = move |a| ql_models::smooth_cir_qe_with_blend(m, xi, sd, T::from_f64(z), a, window);
+    let next = if stochastic { draw(T::zero()).0 } else { m };
+    let avg = if stochastic {
+        (T::one() - g) * v + g * next
+    } else {
+        mean
+    };
+    let width = if mean.val() > 0. {
+        (mean * dt).sqrt()
     } else {
         T::zero()
     };
-    let psi = (xi_v * xi_v * sigma_s_sq) / (m * m);
-    let gamma2 = cir_exp_mean_gamma2(u);
-    let gamma1 = T::one() - gamma2;
-    let u_gamma2_p1 = T::one() / decay_ratio(u);
-
-    let (v_quad, dv_q, big_b) = if psi.val() < psi_c + psi_hw {
-        let q = (T::from_f64(2.0) - psi).max_val(T::from_f64(1e-12));
-        let big_b = q + (q * 2.0).sqrt();
-        let den = psi + big_b;
-        let sb = big_b.sqrt();
-        let vq = (m * big_b + xi_v * sigma_s * sb * (2.0 * z_v) + m * psi * (z_v * z_v)) / den;
-        let dv = (sigma_s * sb * (2.0 * z_v) + xi_v * (sigma_s_sq / m) * (z_v * z_v - 1.0)) / den;
-        (vq.max_val(T::zero()), dv, big_b)
-    } else {
-        (T::zero(), T::zero(), T::from_f64(4.0))
-    };
-
-    let (v_exp, dv_e, p_exp, beta_exp) = if psi.val() > psi_c - psi_hw {
-        let p = (psi - T::one()) / (psi + T::one());
-        let omp = (T::one() - p).max_val(T::from_f64(1e-14));
-        let beta = omp / m;
-        let u_cdf = z_v.norm_cdf().clamp(1e-15, 1.0 - 1e-15);
-        let ve = smooth_pos_c2(omp.ln() - (1.0 - u_cdf).ln(), 1e-3) / beta;
-        (ve, (ve - m) / xi_v, p, beta)
-    } else {
-        (T::zero(), T::zero(), T::zero(), T::one())
-    };
-
-    let blend_w = psi.smooth_heaviside_c2(T::from_f64(psi_c), psi_hw);
-    let omw = T::one() - blend_w;
-    let v_next = omw * v_quad + blend_w * v_exp;
-    let v_bar = (gamma1 * v_cur + gamma2 * v_next).max_val(T::zero());
-    let i_v = u_gamma2_p1 * (omw * dv_q + blend_w * dv_e);
-    QeStepOutput {
-        v_next,
-        v_bar,
-        i_v,
-        u_gamma2_p1,
-        gamma1,
-        gamma2,
-        m,
-        sigma_s_sq,
-        psi,
-        big_b,
-        p_exp,
-        beta_exp,
-        blend_w,
-    }
-}
-
-#[inline]
-fn qe_martingale_correction<T: Real>(
-    qe: &QeStepOutput<T>,
-    v_prev: T,
-    xi_v: T,
-    sgr: T,
-    dt: f64,
-    psi_c: f64,
-    psi_hw: f64,
-) -> T {
-    if sgr.val() == 0.0 && !sgr.has_nonzero_derivative_lanes() {
-        return T::zero();
-    }
-    let sgr2 = sgr * sgr;
-    let a_tilde = sgr * qe.u_gamma2_p1 - xi_v * sgr2 * qe.gamma2 * (0.5 * dt);
-    let quad_term = if qe.psi.val() < psi_c + psi_hw {
-        let den = qe.psi + qe.big_b;
-        let lam = a_tilde * xi_v * qe.sigma_s_sq * 2.0 / (qe.m * den);
-        if lam.val() < 0.85 {
-            a_tilde * a_tilde * qe.sigma_s_sq * qe.big_b * 2.0 / (den * den * (T::one() - lam))
-                - (lam + (-lam).ln_1p()) * 0.5
-        } else {
-            sgr2 * (qe.m * (0.5 * dt))
+    let log_factor = move |s: T| {
+        if s.val() == 0. && !s.has_nonzero_derivative_lanes() {
+            return T::zero();
         }
-    } else {
-        T::zero()
-    };
-    let exp_term = if qe.psi.val() > psi_c - psi_hw {
-        let a_phys = a_tilde / xi_v;
-        let ratio = a_phys / qe.beta_exp;
-        if ratio.val() < 0.85 {
-            (qe.p_exp + (T::one() - qe.p_exp) / (T::one() - ratio)).ln() - a_phys * qe.m
+        let a = s * width;
+        if stochastic {
+            draw(a / sd - xi * s * s * g * (0.5 * dt)).1
         } else {
-            sgr2 * (qe.m * (0.5 * dt))
+            a * (T::from_f64(z) - a * 0.5)
         }
-    } else {
-        T::zero()
     };
-    let mgf_m_am = (T::one() - qe.blend_w) * quad_term + qe.blend_w * exp_term;
-    sgr2 * (qe.gamma1 * v_prev + qe.gamma2 * qe.m) * (0.5 * dt) - mgf_m_am
+    (next, avg, log_factor)
 }
 
 struct FmmCorrelationFactors<T: Real> {
@@ -2315,30 +2179,29 @@ fn factor_fmm_correlation<T: Real>(model: &FmmRfrSvModel<T>) -> FmmCorrelationFa
     }
 }
 
-struct SimStepInfo {
+struct SimStepInfo<T: Real> {
     t_a: f64,
     dt: f64,
     first_ois_active: usize,
     accruing_period: Option<usize>,
-    bar_gamma: f64,
-    bar_gamma_sq: f64,
-    bridge_std: f64,
-    hit_tenor_node: Option<usize>,
-    hit_extra_obs: Vec<usize>,
+    bar_gamma: T,
+    bar_gamma_sq: T,
+    bridge_std: T,
+    sabr_moments: Option<Rc<[[T; 2]]>>,
+    observation: Option<usize>,
 }
 
-fn build_sim_steps(
-    tenors: &[f64],
-    decay_exponents: &[f64],
-    extra_obs: &[f64],
+fn build_sim_steps<T: Real>(
+    model: &FmmRfrSvModel<T>,
+    observations: &[f64],
     horizon: f64,
     cfg: &FmmMcConfig,
-) -> Result<Vec<SimStepInfo>, RatesError> {
-    let m = tenors.len() - 1;
-    let (mut pts, mut prev_t) = (vec![0.0], 0.0);
+) -> Result<Vec<SimStepInfo<T>>, RatesError> {
+    let tenors = &model.tenor_times;
+    let mut pts = vec![0.];
     let mut push_seg = |start: f64, end: f64, min_n: usize| -> Result<(), RatesError> {
         let span = end - start;
-        if span > 1e-14 {
+        if span > 0. {
             let n_f = (span * cfg.steps_per_year as f64).ceil();
             if !n_f.is_finite() || n_f > 200_000.0 {
                 return Err(invalid("too many FMM MC time steps"));
@@ -2347,50 +2210,40 @@ fn build_sim_steps(
             if pts.len().saturating_add(n) > 250_000 {
                 return Err(invalid("too many FMM MC time steps"));
             }
-            for s in 1..=n {
-                pts.push(start + span * s as f64 / n as f64);
+            for s in 1..n {
+                pts.push((start + span * s as f64 / n as f64).min(end));
             }
+            // Store contractual endpoints exactly, including adjacent times.
+            pts.push(end);
         }
         Ok(())
     };
-    if tenors[0] > 1e-14 {
-        let e = tenors[0].min(horizon);
-        push_seg(0.0, e, 1)?;
-        prev_t = e;
+    push_seg(0., tenors[0].min(horizon), 1)?;
+    for tenor in tenors.windows(2).take_while(|w| w[0] < horizon) {
+        push_seg(tenor[0], tenor[1].min(horizon), cfg.min_steps_per_period)?;
     }
-    for k in 0..m {
-        if tenors[k] >= horizon - 1e-14 {
-            break;
-        }
-        let e = tenors[k + 1].min(horizon);
-        push_seg(prev_t.max(tenors[k]), e, cfg.min_steps_per_period)?;
-        prev_t = e;
-    }
-    pts.extend(
-        extra_obs
-            .iter()
-            .copied()
-            .filter(|&t| t > 1e-14 && t <= horizon + 1e-14)
-            .map(|t| t.min(horizon)),
-    );
+    pts.extend_from_slice(observations);
     pts.sort_by(f64::total_cmp);
-    pts.dedup_by(|a, b| (*a - *b).abs() <= 1e-13);
+    pts.dedup();
+    let sabr_nu = stochastic_sabr_nu(model.dynamics);
+    let mut clocks = BTreeMap::new();
     Ok(pts
         .windows(2)
-        .filter_map(|w| {
+        .map(|w| {
             let dt = w[1] - w[0];
-            if dt <= 1e-15 {
-                return None;
-            }
-            let t_mid = 0.5 * (w[0] + w[1]);
-            let first = (0..m).find(|&k| tenors[k + 1] >= t_mid).unwrap_or(m);
-            let acc_p = (first < m && t_mid > tenors[first]).then_some(first);
+            let first = tenors[1..].partition_point(|&t| t <= w[0]);
+            let acc_p = (first < model.num_periods() && w[0] >= tenors[first]).then_some(first);
             let (bg, bg2, bs) = acc_p
-                .map(|c| {
-                    accrual_decay_moments(tenors[c], tenors[c + 1], decay_exponents[c], w[0], w[1])
-                })
-                .unwrap_or((1.0, 1.0, 0.0));
-            Some(SimStepInfo {
+                .map(|c| accrual_loadings(model, c, w[0], w[1]))
+                .unwrap_or((T::one(), T::one(), T::zero()));
+            let sabr_moments = sabr_nu.filter(|nu| nu.val() * dt.sqrt() < 0.5).map(|nu| {
+                let clock = clocks
+                    .entry(dt.to_bits())
+                    .or_insert_with(|| Rc::from(sabr_coefficients(nu * dt.sqrt())));
+                Rc::clone(clock)
+            });
+            SimStepInfo {
+                sabr_moments,
                 t_a: w[0],
                 dt,
                 first_ois_active: first,
@@ -2398,16 +2251,52 @@ fn build_sim_steps(
                 bar_gamma: bg,
                 bar_gamma_sq: bg2,
                 bridge_std: bs,
-                hit_tenor_node: tenors.iter().position(|&tn| (tn - w[1]).abs() <= 1e-12),
-                hit_extra_obs: extra_obs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| (**t - w[1]).abs() <= 1e-12)
-                    .map(|(i, _)| i)
-                    .collect(),
-            })
+                observation: observations.binary_search_by(|t| t.total_cmp(&w[1])).ok(),
+            }
         })
         .collect())
+}
+
+// Choose a passive origin for narrow distributions. A one-ulp change
+// in the live rate can exceed the entire option payoff at the strike.
+#[derive(Clone, Copy)]
+struct RateCoordinate<T: Real> {
+    initial: T,
+    shift: T,
+    origin: f64,
+}
+
+impl<T: Real> RateCoordinate<T> {
+    fn new(rate: T, disp: T, vol: T, horizon: f64) -> Self {
+        let shifted = rate.val() + disp.val();
+        if vol.val() * shifted * horizon.sqrt() < rate.val().abs() * f64::EPSILON.sqrt() {
+            Self {
+                initial: rate - rate.val(),
+                shift: disp + rate.val(),
+                origin: rate.val(),
+            }
+        } else {
+            Self {
+                initial: rate,
+                shift: disp,
+                origin: 0.,
+            }
+        }
+    }
+    fn level(self, x: T) -> T {
+        if self.origin == 0. {
+            x
+        } else {
+            x + self.origin
+        }
+    }
+    fn gap(self, x: T, strike: T) -> T {
+        if self.origin == 0. {
+            x - strike
+        } else {
+            x - (strike - self.origin)
+        }
+    }
 }
 
 struct BranchState<T: Real> {
@@ -2416,44 +2305,32 @@ struct BranchState<T: Real> {
     sv: T,
     node_r: Vec<Vec<T>>,
     node_l: Vec<Vec<T>>,
-    extra_r: Vec<Vec<T>>,
-    extra_l: Vec<Vec<T>>,
 }
 
 impl<T: Real> BranchState<T> {
-    fn new(m: usize, n_extra: usize, init_sv: T) -> Self {
+    fn new(m: usize, n_nodes: usize, init_sv: T) -> Self {
         Self {
             r: vec![T::zero(); m],
             l: vec![T::zero(); m],
             sv: init_sv,
-            node_r: vec![vec![T::zero(); m]; m + 1],
-            node_l: vec![vec![T::zero(); m]; m + 1],
-            extra_r: vec![vec![T::zero(); m]; n_extra],
-            extra_l: vec![vec![T::zero(); m]; n_extra],
+            node_r: vec![vec![T::zero(); m]; n_nodes],
+            node_l: vec![vec![T::zero(); m]; n_nodes],
         }
     }
-    fn reset(&mut self, model: &FmmRfrSvModel<T>, init_sv: T, extra_obs: &[f64]) {
-        self.r.copy_from_slice(&model.initial_ois_forwards);
-        self.l.copy_from_slice(&model.initial_ibor_forwards);
-        self.sv = init_sv;
-        if model.tenor_times[0] <= 1e-12 {
-            self.record_node(0);
+    fn reset(&mut self, ctx: &McCtx<'_, T>, init_sv: T, observe_zero: bool) {
+        for k in 0..self.r.len() {
+            self.r[k] = ctx.r[k].initial;
+            self.l[k] = ctx.l[k].initial;
         }
-        for (i, &t) in extra_obs.iter().enumerate() {
-            if t <= 1e-12 {
-                self.record_extra(i);
-            }
+        self.sv = init_sv;
+        if observe_zero {
+            self.record_node(0);
         }
     }
     #[inline]
     fn record_node(&mut self, node: usize) {
         self.node_r[node].copy_from_slice(&self.r);
         self.node_l[node].copy_from_slice(&self.l);
-    }
-    #[inline]
-    fn record_extra(&mut self, idx: usize) {
-        self.extra_r[idx].copy_from_slice(&self.r);
-        self.extra_l[idx].copy_from_slice(&self.l);
     }
 }
 
@@ -2463,6 +2340,8 @@ struct SimulatedPathView<'a, T: Real> {
     df_tm: T,
     measure: FmmMeasure,
     taus: &'a [f64],
+    r: &'a [RateCoordinate<T>],
+    l: &'a [RateCoordinate<T>],
 }
 
 impl<T: Real> SimulatedPathView<'_, T> {
@@ -2471,10 +2350,10 @@ impl<T: Real> SimulatedPathView<'_, T> {
         let m = self.taus.len();
         match self.measure {
             FmmMeasure::Terminal => (mat_node..m).fold(self.df_tm, |df, k| {
-                df * (T::one() + r_at_t[k] * self.taus[k]).max_val(T::from_f64(1e-6))
+                df * accrual_factor(self.r[k].level(r_at_t[k]), self.taus[k])
             }),
             FmmMeasure::Spot => (0..mat_node).fold(self.df_t0, |df, k| {
-                df / (T::one() + r_at_t[k] * self.taus[k]).max_val(T::from_f64(1e-6))
+                df / accrual_factor(self.r[k].level(r_at_t[k]), self.taus[k])
             }),
         }
     }
@@ -2488,51 +2367,191 @@ struct StepScratch<T: Real> {
     g_pred: Vec<T>,
     g_corr: Vec<T>,
     mu0_r: Vec<T>,
-    dm_r: Vec<T>,
-    dk_r: Vec<T>,
+    noise_r: Vec<(T, T, T)>,
 }
 
 struct McCtx<'a, T: Real> {
     model: &'a FmmRfrSvModel<T>,
     factors: &'a FmmCorrelationFactors<T>,
     taus: &'a [f64],
+    r: &'a [RateCoordinate<T>],
+    l: &'a [RateCoordinate<T>],
     cfg: &'a FmmMcConfig,
 }
 
-impl SimStepInfo {
+impl<T: Real> SimStepInfo<T> {
     #[inline]
-    fn accrual_moments(&self, i: usize) -> (f64, f64, f64) {
+    fn accrual_moments(&self, i: usize) -> (T, T, T) {
         if self.accruing_period == Some(i) {
             (self.bar_gamma, self.bar_gamma_sq, self.bridge_std)
         } else {
-            (1.0, 1.0, 0.0)
+            (T::one(), T::one(), T::zero())
         }
     }
 }
 
+fn stochastic_sabr_nu<T: Real>(dynamics: FmmSvDynamics<T>) -> Option<T> {
+    match dynamics {
+        FmmSvDynamics::DisplacedSabr { nu }
+            if nu.val() > 0. || nu.has_nonzero_derivative_lanes() =>
+        {
+            Some(nu)
+        }
+        _ => None,
+    }
+}
+
+// Choi, Hu and Kwok, https://arxiv.org/abs/2408.01898, Prop. 2 and Alg. 1.
+// With v = nu sqrt(dt) and x = log(alpha_1/alpha_0), the conditional variance
+// numerator m2 - cosh(x) m1 - v² m1² vanishes like v⁴ at v=0.
+// Expand it jointly in x² and v² before dividing, also for active v=0.
+const SABR_ORDER: usize = 22;
+type SabrCoefficients = [[f64; SABR_ORDER]; SABR_ORDER];
+const SABR_SERIES: [SabrCoefficients; 2] = {
+    let mut m = [[0.; SABR_ORDER + 2]; SABR_ORDER + 2];
+    let mut a = [[0.; SABR_ORDER]; SABR_ORDER];
+    let mut b = a;
+    let mut n = 0;
+    while n < SABR_ORDER + 2 {
+        // m1: degree n, power r of x² has coefficient 1 / ((2n+1)!! 2^r r!).
+        m[n][0] = if n == 0 {
+            1.
+        } else {
+            m[n - 1][0] / (2 * n + 1) as f64
+        };
+        let mut r = 1;
+        while r <= n {
+            m[n][r] = m[n][r - 1] / (2 * r) as f64;
+            r += 1;
+        }
+        r = 0;
+        while r + 2 <= n {
+            a[n - 2][r] = m[n - 2][r];
+            let mut u = m[n][r] * (1u64 << (2 * n)) as f64;
+            let mut j = 0;
+            while j <= r {
+                u -= m[n - j][r - j] * (2 * j + 1) as f64 * m[j][j];
+                let mut k = j;
+                while k < n - r + j {
+                    u -= m[k][j] * m[n - 1 - k][r - j];
+                    k += 1;
+                }
+                j += 1;
+            }
+            b[n - 2][r] = u;
+            r += 1;
+        }
+        n += 1;
+    }
+    [a, b]
+};
+
+// The local volatility width depends on the step size, not the path.
+// Sum out v² once for all paths carrying the same clock.
+fn sabr_coefficients<T: Real>(v: T) -> Vec<[T; 2]> {
+    let v2 = v * v;
+    (0..SABR_ORDER)
+        .map(|r| {
+            let eval = |c: &SabrCoefficients| {
+                let mut a = T::from_f64(c[SABR_ORDER - 1][r]);
+                for i in (r..SABR_ORDER - 1).rev() {
+                    a = a * v2 + c[i][r];
+                }
+                a
+            };
+            [eval(&SABR_SERIES[0]), eval(&SABR_SERIES[1])]
+        })
+        .collect()
+}
+
+fn sabr_average_variance<T: Real>(v: T, z: T, x: T, draw: f64, coeff: Option<&[[T; 2]]>) -> T {
+    if v.val() == 0. && !v.has_nonzero_derivative_lanes() {
+        return T::one();
+    }
+    let v2 = v * v;
+    let shift = 5. / 6.;
+    let (mean, log_sd) = if let Some(c) = coeff
+        && x.val().abs() <= 4.2
+    {
+        let x2 = x * x;
+        let width = x.val().abs();
+        let degree = if width < 0.24 {
+            7
+        } else if width < 0.8 {
+            11
+        } else if width < 2.1 {
+            16
+        } else {
+            SABR_ORDER - 1
+        };
+        let [mut m, mut r] = c[degree];
+        for pair in c[..degree].iter().rev() {
+            m = m * x2 + pair[0];
+            r = r * x2 + pair[1];
+        }
+        let s = r / (m * m * (shift * shift));
+        let h = v2 * s;
+        let ratio = if h.val() < 1e-4 {
+            ql_math::ou_moments::log_ratio(h)
+        } else {
+            h.ln_1p() / h
+        };
+        (x.exp() * m, v * (s * ratio).sqrt())
+    } else {
+        // e^(k x) m_k for k=1,2. Use normal tail ratios when both
+        // endpoints are far from zero.
+        let m = |a: T| {
+            if z.val() < -a.val() - 8. {
+                (ql_math::normal_mills_ratio_ad(-z - a)
+                    - (z * a * 2.).exp() * ql_math::normal_mills_ratio_ad(-z + a))
+                    / (a * 2.)
+            } else if z.val() > a.val() + 8. {
+                ((z * a * 2.).exp() * ql_math::normal_mills_ratio_ad(z - a)
+                    - ql_math::normal_mills_ratio_ad(z + a))
+                    / (a * 2.)
+            } else {
+                let h = z + a;
+                ql_math::normal_cdf_increment(z - a, a * 2.)
+                    * std::f64::consts::TAU.sqrt()
+                    * (h * h * 0.5).exp()
+                    / (a * 2.)
+            }
+        };
+        let mean = m(v);
+        let second = (m(v * 2.) - ((x * 2.).exp() + 1.) * mean * 0.5) / v2;
+        let cv2 = second / (mean * mean) - 1.;
+        (mean, (cv2 / (shift * shift)).ln_1p().sqrt())
+    };
+    mean * ((log_sd * (T::from_f64(draw) - log_sd * 0.5)).exp_m1() * shift + 1.)
+}
+
 fn advance_fmm_branch<T: Real>(
     ctx: &McCtx<'_, T>,
-    step: &SimStepInfo,
-    z_v: f64,
-    z_bridge: f64,
+    step: &SimStepInfo<T>,
+    [z_v, z_bridge, z_avg]: [f64; 3],
     z_orth: &[T],
     st: &mut BranchState<T>,
     ws: &mut StepScratch<T>,
 ) {
     let (model, taus, cfg, rv) = (ctx.model, ctx.taus, ctx.cfg, &ctx.factors.rho_v);
-    let (vr, dr) = (&model.ois_vols, &model.ois_displacements);
-    let (vl, dl) = (&model.ibor_vols, &model.ibor_displacements);
+    let (vr, vl) = (&model.ois_vols, &model.ibor_vols);
     let (m, first) = (taus.len(), step.first_ois_active);
     if first >= m {
         return;
     }
     let (dt, sqrt_dt) = (step.dt, step.dt.sqrt());
-    let loading = |r: T, v: T, d: T, tau: f64| {
-        v * (r + d) * tau / (T::one() + r * tau).max_val(T::from_f64(1e-6))
+    let loading = |i: usize, r: T| {
+        vr[i] * (r + ctx.r[i].shift) * taus[i] / accrual_factor(ctx.r[i].level(r), taus[i])
     };
-    let log_step = |r: T, d: T, inc: T| (r + d).max_val(T::from_f64(1e-12)) * inc.exp() - d;
+    let log_step = |r: T, d: T, inc: T| {
+        if inc.val().abs() <= f64::EPSILON.sqrt() {
+            r + (r + d) * inc.exp_m1()
+        } else {
+            (r + d) * inc.exp() - d
+        }
+    };
     for j in first..m {
-        ws.g_pred[j] = loading(st.r[j], vr[j], dr[j], taus[j]);
+        ws.g_pred[j] = loading(j, st.r[j]);
     }
     let girs_v_sum = match cfg.measure {
         FmmMeasure::Spot => T::zero(),
@@ -2547,19 +2566,10 @@ fn advance_fmm_branch<T: Real>(
             xi_v: xi,
             ..
         } => {
-            let vp = st.sv;
-            let qe = smooth_qe_variance_step(
-                vp,
-                kv * tv,
-                kv + xi * girs_v_sum,
-                xi,
-                dt,
-                cfg.psi_critical,
-                cfg.psi_blend_half_width,
-                z_v,
-            );
-            st.sv = qe.v_next;
-            (qe.v_bar, qe.i_v, Some((qe, vp, xi)))
+            let (next, avg, log_factor) =
+                qe_variance_step(st.sv, kv * tv, kv + xi * girs_v_sum, xi, dt, cfg, z_v);
+            st.sv = next;
+            (avg, T::zero(), Some(log_factor))
         }
         FmmSvDynamics::DisplacedSabr { nu } => {
             let a0 = st.sv;
@@ -2567,8 +2577,13 @@ fn advance_fmm_branch<T: Real>(
             let mu_a = -(nu * a_cap * girs_v_sum);
             let xm = nu * (sqrt_dt * z_v) - nu * nu * (0.5 * dt);
             let a1 = a0 * (xm + mu_a * dt).exp();
-            let exprel = if xm.val().abs() <= 1e-4 {
-                T::one() + xm * (T::from_f64(0.5) + xm * (T::from_f64(1.0 / 6.0) + xm / 24.0))
+            let v = nu * sqrt_dt;
+            let z = T::from_f64(z_v) - v * 0.5 - a_cap * girs_v_sum * sqrt_dt;
+            let avg = a0
+                * a0
+                * sabr_average_variance(v, z, xm + mu_a * dt, z_avg, step.sabr_moments.as_deref());
+            let exprel = if xm.val().abs() < 0.02 {
+                decay_ratio(-xm)
             } else {
                 xm.exp_m1() / xm
             };
@@ -2577,7 +2592,7 @@ fn advance_fmm_branch<T: Real>(
                 * exprel
                 * (T::from_f64(sqrt_dt * z_v) - nu * (0.5 * dt));
             st.sv = a1;
-            ((a0 * a0 + a1 * a1) * 0.5, iv, None)
+            (avg, iv, None)
         }
     };
     let sqrt_v_dt = if v_bar.val() > 0.0 {
@@ -2586,18 +2601,23 @@ fn advance_fmm_branch<T: Real>(
         T::zero()
     };
     let v_dt = v_bar * dt;
-    let qe_corr = |sgr: T| {
-        qe_opt.as_ref().map_or(T::zero(), |(qe, vp, xi)| {
-            qe_martingale_correction(
-                qe,
-                *vp,
-                *xi,
-                sgr,
-                dt,
-                cfg.psi_critical,
-                cfg.psi_blend_half_width,
+    let noise = |i: usize, sig: T, (bg, bg2, br): (T, T, T)| {
+        let rho = rv[i];
+        let dm = (rho * i_v + sqrt_v_dt * z_orth[i]) * bg + sqrt_v_dt * (br * z_bridge);
+        // Under QE only the independent normal and bridge require a
+        // Gaussian drift correction. The correlated factor is normalized.
+        let (var, factor) = if let Some(log_factor) = &qe_opt {
+            (
+                (T::one() - rho) * (T::one() + rho) * bg * bg + br * br,
+                log_factor(sig * rho * bg),
             )
-        })
+        } else {
+            (bg2, T::zero())
+        };
+        (sig * sig * (var * 0.5), sig * dm, factor)
+    };
+    let increment = |mu: T, (half_variance, diffusion, factor): (T, T, T)| {
+        (mu - half_variance) * v_dt + diffusion + factor
     };
     let ois_drift = |i: usize, g: &[T]| -> T {
         let (bg, bg2, _) = step.accrual_moments(i);
@@ -2617,21 +2637,18 @@ fn advance_fmm_branch<T: Real>(
         mu * vr[i]
     };
     for i in first..m {
-        let (sig, (bg, bg2, br)) = (vr[i], step.accrual_moments(i));
         ws.mu0_r[i] = ois_drift(i, &ws.g_pred);
-        ws.dm_r[i] = (rv[i] * i_v + sqrt_v_dt * z_orth[i]) * bg + sqrt_v_dt * (br * z_bridge);
-        ws.dk_r[i] = qe_corr(sig * rv[i] * bg);
-        let inc = (ws.mu0_r[i] - sig * sig * (0.5 * bg2)) * v_dt + sig * ws.dm_r[i] + ws.dk_r[i];
-        ws.g_corr[i] = loading(log_step(st.r[i], dr[i], inc), sig, dr[i], taus[i]);
+        ws.noise_r[i] = noise(i, vr[i], step.accrual_moments(i));
+        let inc = increment(ws.mu0_r[i], ws.noise_r[i]);
+        ws.g_corr[i] = loading(i, log_step(st.r[i], ctx.r[i].shift, inc));
     }
     for i in first..m {
-        let (sig, bg2) = (vr[i], step.accrual_moments(i).1);
         let mu = (ws.mu0_r[i] + ois_drift(i, &ws.g_corr)) * 0.5;
-        let inc = (mu - sig * sig * (0.5 * bg2)) * v_dt + sig * ws.dm_r[i] + ws.dk_r[i];
-        st.r[i] = log_step(st.r[i], dr[i], inc);
+        let inc = increment(mu, ws.noise_r[i]);
+        st.r[i] = log_step(st.r[i], ctx.r[i].shift, inc);
     }
     for i in first..m {
-        if step.t_a >= model.tenor_times[i] - 1e-14 {
+        if step.t_a >= model.tenor_times[i] {
             continue;
         }
         let sig = vl[i];
@@ -2641,34 +2658,36 @@ fn advance_fmm_branch<T: Real>(
             }),
             FmmMeasure::Spot => (first..=i).fold(T::zero(), |a, j| {
                 a + (ws.g_pred[j] + ws.g_corr[j])
-                    * (0.5 * step.accrual_moments(j).0)
+                    * (step.accrual_moments(j).0 * 0.5)
                     * model.corr_lr(i, j)
             }),
         };
-        let dm = rv[m + i] * i_v + sqrt_v_dt * z_orth[m + i];
-        let inc = (mu_l * sig - sig * sig * 0.5) * v_dt + sig * dm + qe_corr(sig * rv[m + i]);
-        st.l[i] = log_step(st.l[i], dl[i], inc);
+        let inc = increment(
+            mu_l * sig,
+            noise(m + i, sig, (T::one(), T::one(), T::zero())),
+        );
+        st.l[i] = log_step(st.l[i], ctx.l[i].shift, inc);
     }
 }
 
 fn run_antithetic_fmm_paths<T: Real>(
     model: &FmmRfrSvModel<T>,
     cfg: &FmmMcConfig,
-    horizon: f64,
-    extra_obs: &[f64],
-    mut visit_pair: impl FnMut(&SimulatedPathView<'_, T>, &SimulatedPathView<'_, T>),
+    observations: &[f64],
+    mut visit_pair: impl FnMut(
+        &SimulatedPathView<'_, T>,
+        &SimulatedPathView<'_, T>,
+    ) -> Result<(), RatesError>,
 ) -> Result<(), RatesError> {
-    model.validate()?;
+    let (model, _) = model.variance_units();
+    let model = model.as_ref();
     let n_pairs = cfg.validate_and_pairs()?;
     let m = model.num_periods();
     let factors = factor_fmm_correlation(model);
-    let steps = build_sim_steps(
-        &model.tenor_times,
-        &model.decay_exponents,
-        extra_obs,
-        horizon,
-        cfg,
-    )?;
+    let horizon = *observations
+        .last()
+        .ok_or_else(|| invalid("empty FMM observation schedule"))?;
+    let steps = build_sim_steps(model, observations, horizon, cfg)?;
     let (df_t0, df_tm) = (model.initial_df_t0, model.initial_ois_df(m)?);
     let taus: Vec<f64> = (0..m).map(|k| model.tau(k)).collect();
     let rng = PhiloxRng::new(cfg.seed);
@@ -2684,26 +2703,49 @@ fn run_antithetic_fmm_paths<T: Real>(
         FmmSvDynamics::HestonCir { v0, .. } => v0,
         FmmSvDynamics::DisplacedSabr { .. } => T::one(),
     };
-    let mut pos = BranchState::new(m, extra_obs.len(), init_sv);
-    let mut neg = BranchState::new(m, extra_obs.len(), init_sv);
+    let mut pos = BranchState::new(m, observations.len(), init_sv);
+    let mut neg = BranchState::new(m, observations.len(), init_sv);
     let mut z_step = vec![0.0_f64; blocks * 4];
     let (mut zo_p, mut zo_n) = (vec![T::zero(); 2 * m], vec![T::zero(); 2 * m]);
     let mut ws = StepScratch {
         g_pred: vec![T::zero(); m],
         g_corr: vec![T::zero(); m],
         mu0_r: vec![T::zero(); m],
-        dm_r: vec![T::zero(); m],
-        dk_r: vec![T::zero(); m],
+        noise_r: vec![(T::zero(), T::zero(), T::zero()); m],
     };
+    let r: Vec<_> = (0..m)
+        .map(|k| {
+            RateCoordinate::new(
+                model.initial_ois_forwards[k],
+                model.ois_displacements[k],
+                model.ois_vols[k],
+                model.tenor_times[k + 1],
+            )
+        })
+        .collect();
+    let l: Vec<_> = (0..m)
+        .map(|k| {
+            RateCoordinate::new(
+                model.initial_ibor_forwards[k],
+                model.ibor_displacements[k],
+                model.ibor_vols[k],
+                model.tenor_times[k],
+            )
+        })
+        .collect();
     let ctx = McCtx {
+        r: &r,
+        l: &l,
         model,
         factors: &factors,
         taus: &taus,
         cfg,
     };
+    let sabr = stochastic_sabr_nu(model.dynamics).is_some();
+    let mut z_avg = [0.; 4];
     for pair_idx in 0..n_pairs {
-        pos.reset(model, init_sv, extra_obs);
-        neg.reset(model, init_sv, extra_obs);
+        pos.reset(&ctx, init_sv, observations[0] == 0.);
+        neg.reset(&ctx, init_sv, observations[0] == 0.);
         for (s_idx, step) in steps.iter().enumerate() {
             for blk in 0..blocks {
                 z_step[blk * 4..(blk + 1) * 4]
@@ -2716,15 +2758,30 @@ fn run_antithetic_fmm_paths<T: Real>(
                 });
                 (zo_p[i], zo_n[i]) = (acc, -acc);
             }
-            advance_fmm_branch(&ctx, step, z_step[0], z_step[1], &zo_p, &mut pos, &mut ws);
-            advance_fmm_branch(&ctx, step, -z_step[0], -z_step[1], &zo_n, &mut neg, &mut ws);
-            if let Some(node) = step.hit_tenor_node {
+            // Pair indices are below 50,000,000. The high bit reserves a
+            // disjoint Philox domain without changing the existing blocks.
+            if sabr && s_idx % 4 == 0 {
+                z_avg = rng.normal4((pair_idx as u64) | (1 << 63), (s_idx / 4) as u32);
+            }
+            let z = [z_step[0], z_step[1], z_avg[s_idx % 4]];
+            advance_fmm_branch(&ctx, step, z, &zo_p, &mut pos, &mut ws);
+            advance_fmm_branch(&ctx, step, z.map(|v| -v), &zo_n, &mut neg, &mut ws);
+            for st in [&pos, &neg] {
+                if !st.sv.all_lanes_finite()
+                    || (step.first_ois_active..m).any(|k| {
+                        !st.r[k].all_lanes_finite()
+                            || !st.l[k].all_lanes_finite()
+                            || !is_pos_finite(
+                                (ctx.r[k].origin + st.r[k].val()).mul_add(taus[k], 1.),
+                            )
+                    })
+                {
+                    return Err(invalid("invalid simulated rate or gross return"));
+                }
+            }
+            if let Some(node) = step.observation {
                 pos.record_node(node);
                 neg.record_node(node);
-            }
-            for &obs in &step.hit_extra_obs {
-                pos.record_extra(obs);
-                neg.record_extra(obs);
             }
         }
         let view = |branch| SimulatedPathView {
@@ -2732,9 +2789,11 @@ fn run_antithetic_fmm_paths<T: Real>(
             df_t0,
             df_tm,
             measure: cfg.measure,
+            r: &r,
+            l: &l,
             taus: &taus,
         };
-        visit_pair(&view(&pos), &view(&neg));
+        visit_pair(&view(&pos), &view(&neg))?;
     }
     Ok(())
 }
@@ -2751,38 +2810,45 @@ pub fn try_fmm_mc_martingale_diagnostics<T: Real>(
         let mut ois_f: Vec<_> = (0..m).map(|_| PairAccumulator::new()).collect();
         let mut ois_a: Vec<_> = (0..m).map(|_| PairAccumulator::new()).collect();
         let mut ibor: Vec<_> = (0..m).map(|_| PairAccumulator::new()).collect();
-        run_antithetic_fmm_paths(model, cfg, model.tenor_times[m], &[], |p, n| {
+        run_antithetic_fmm_paths(model, cfg, &model.tenor_times, |p, n| {
             for (node, acc) in zcb.iter_mut().enumerate() {
-                acc.push_pair(p.numeraire_df_at_node(node), n.numeraire_df_at_node(node));
+                acc.push_pair(p.numeraire_df_at_node(node), n.numeraire_df_at_node(node))?;
             }
             for k in 0..m {
                 let (dp, dn) = (
                     p.numeraire_df_at_node(k + 1) * p.taus[k],
                     n.numeraire_df_at_node(k + 1) * n.taus[k],
                 );
-                ois_f[k].push_pair(p.branch.node_r[k][k] * dp, n.branch.node_r[k][k] * dn);
+                ois_f[k].push_pair(
+                    p.r[k].level(p.branch.node_r[k][k]) * dp,
+                    n.r[k].level(n.branch.node_r[k][k]) * dn,
+                )?;
                 ois_a[k].push_pair(
-                    p.branch.node_r[k + 1][k] * dp,
-                    n.branch.node_r[k + 1][k] * dn,
-                );
-                ibor[k].push_pair(p.branch.node_l[k][k] * dp, n.branch.node_l[k][k] * dn);
+                    p.r[k].level(p.branch.node_r[k + 1][k]) * dp,
+                    n.r[k].level(n.branch.node_r[k + 1][k]) * dn,
+                )?;
+                ibor[k].push_pair(
+                    p.l[k].level(p.branch.node_l[k][k]) * dp,
+                    n.l[k].level(n.branch.node_l[k][k]) * dn,
+                )?;
             }
+            Ok(())
         })?;
         Ok(FmmMartingaleDiagnostics {
             discounted_ois_zcbs: zcb
-                .iter()
+                .into_iter()
                 .map(PairAccumulator::finish_checked)
                 .collect::<Result<Vec<_>, _>>()?,
             ois_forward_fras: ois_f
-                .iter()
+                .into_iter()
                 .map(PairAccumulator::finish_checked)
                 .collect::<Result<Vec<_>, _>>()?,
             ois_in_arrears_swaplets: ois_a
-                .iter()
+                .into_iter()
                 .map(PairAccumulator::finish_checked)
                 .collect::<Result<Vec<_>, _>>()?,
             ibor_fras: ibor
-                .iter()
+                .into_iter()
                 .map(PairAccumulator::finish_checked)
                 .collect::<Result<Vec<_>, _>>()?,
         })
@@ -2801,7 +2867,7 @@ pub fn try_price_fmm_caplets_mc<T: Real>(
             return Err(invalid("caplet specs must be non-empty"));
         }
         let m = model.num_periods();
-        let mut horizon = 0.0_f64;
+        let mut end = 0;
         for s in specs {
             if s.period_idx >= m
                 || !s.notional.all_lanes_finite()
@@ -2810,32 +2876,34 @@ pub fn try_price_fmm_caplets_mc<T: Real>(
             {
                 return Err(invalid("invalid caplet spec in MC"));
             }
-            horizon = horizon.max(model.tenor_times[s.period_idx + 1]);
+            end = end.max(s.period_idx + 1);
         }
         let mut accs: Vec<_> = (0..specs.len()).map(|_| PairAccumulator::new()).collect();
         let payoff = |v: &SimulatedPathView<'_, T>, s: &FmmCapletSpec<T>| {
             let k = s.period_idx;
-            let rate = match s.kind {
-                FmmCapletKind::Ois(RfrRateType::ForwardLooking) => v.branch.node_r[k][k],
-                FmmCapletKind::Ois(RfrRateType::BackwardLooking) => v.branch.node_r[k + 1][k],
-                FmmCapletKind::Ibor => v.branch.node_l[k][k],
+            let diff = match s.kind {
+                FmmCapletKind::Ois(RfrRateType::ForwardLooking) => {
+                    v.r[k].gap(v.branch.node_r[k][k], s.strike)
+                }
+                FmmCapletKind::Ois(RfrRateType::BackwardLooking) => {
+                    v.r[k].gap(v.branch.node_r[k + 1][k], s.strike)
+                }
+                FmmCapletKind::Ibor => v.l[k].gap(v.branch.node_l[k][k], s.strike),
             };
             s.notional
-                * (if s.is_caplet {
-                    rate - s.strike
-                } else {
-                    s.strike - rate
-                })
-                .max_val(T::zero())
+                * (if s.is_caplet { diff } else { -diff }).max_val(T::zero())
                 * v.taus[k]
                 * v.numeraire_df_at_node(k + 1)
         };
-        run_antithetic_fmm_paths(model, cfg, horizon, &[], |p, n| {
+        run_antithetic_fmm_paths(model, cfg, &model.tenor_times[..=end], |p, n| {
             for (i, s) in specs.iter().enumerate() {
-                accs[i].push_pair(payoff(p, s), payoff(n, s));
+                accs[i].push_pair(payoff(p, s), payoff(n, s))?;
             }
+            Ok(())
         })?;
-        accs.iter().map(PairAccumulator::finish_checked).collect()
+        accs.into_iter()
+            .map(PairAccumulator::finish_checked)
+            .collect()
     })
 }
 
@@ -2845,19 +2913,14 @@ fn swap_pv_from_state<T: Real>(
     l_ex: &[T],
     s: &FmmSwaptionSpec<T>,
 ) -> T {
-    match s.kind {
-        FmmSwaptionKind::Ois(_) => {
-            let ann = (s.start_idx..s.end_idx).fold(T::zero(), |a, k| {
-                a + v.discounted_bond_at_state(r_ex, k + 1) * v.taus[k]
-            });
-            (v.discounted_bond_at_state(r_ex, s.start_idx)
-                - v.discounted_bond_at_state(r_ex, s.end_idx))
-                - s.strike * ann
-        }
-        FmmSwaptionKind::Ibor => (s.start_idx..s.end_idx).fold(T::zero(), |a, k| {
-            a + v.discounted_bond_at_state(r_ex, k + 1) * v.taus[k] * (l_ex[k] - s.strike)
-        }),
-    }
+    let (rates, coords) = if s.kind == FmmSwaptionKind::Ibor {
+        (l_ex, v.l)
+    } else {
+        (r_ex, v.r)
+    };
+    (s.start_idx..s.end_idx).fold(T::zero(), |a, k| {
+        a + v.discounted_bond_at_state(r_ex, k + 1) * v.taus[k] * coords[k].gap(rates[k], s.strike)
+    })
 }
 
 /// Prices a batch of OIS RFR and multi-curve IBOR swaptions via antithetic `<T: Real>` Monte Carlo.
@@ -2871,34 +2934,38 @@ pub fn try_price_fmm_swaptions_mc<T: Real>(
         if specs.is_empty() {
             return Err(invalid("swaption specs must be non-empty"));
         }
-        let m = model.num_periods();
-        let (mut extra, mut horizon) = (Vec::with_capacity(specs.len()), 0.0_f64);
+        let mut times = Vec::with_capacity(specs.len());
         for s in specs {
-            if s.start_idx >= s.end_idx
-                || s.end_idx > m
-                || !s.exercise_time.is_finite()
-                || s.exercise_time <= 0.0
-                || s.exercise_time > model.tenor_times[s.start_idx] + 1e-13
-                || !s.notional.all_lanes_finite()
-                || s.notional.val() <= 0.0
+            if !model.valid_swaption_interval(s.start_idx, s.end_idx, s.exercise_time)
+                || !is_pos_finite(s.notional)
                 || !s.strike.all_lanes_finite()
             {
                 return Err(invalid("invalid swaption spec in MC"));
             }
-            extra.push(s.exercise_time);
-            horizon = horizon.max(s.exercise_time);
+            times.push(s.exercise_time);
         }
+        // Store one rate vector per exercise time, then price in caller order.
+        times.sort_by(f64::total_cmp);
+        times.dedup();
+        let indices: Vec<_> = specs
+            .iter()
+            .map(|s| times.partition_point(|&t| t < s.exercise_time))
+            .collect();
         let mut accs: Vec<_> = (0..specs.len()).map(|_| PairAccumulator::new()).collect();
         let payoff = |v: &SimulatedPathView<'_, T>, idx: usize, s: &FmmSwaptionSpec<T>| {
-            let pv = swap_pv_from_state(v, &v.branch.extra_r[idx], &v.branch.extra_l[idx], s);
+            let pv = swap_pv_from_state(v, &v.branch.node_r[idx], &v.branch.node_l[idx], s);
             s.notional * (if s.is_payer { pv } else { -pv }).max_val(T::zero())
         };
-        run_antithetic_fmm_paths(model, cfg, horizon, &extra, |p, n| {
+        run_antithetic_fmm_paths(model, cfg, &times, |p, n| {
             for (i, s) in specs.iter().enumerate() {
-                accs[i].push_pair(payoff(p, i, s), payoff(n, i, s));
+                let idx = indices[i];
+                accs[i].push_pair(payoff(p, idx, s), payoff(n, idx, s))?;
             }
+            Ok(())
         })?;
-        accs.iter().map(PairAccumulator::finish_checked).collect()
+        accs.into_iter()
+            .map(PairAccumulator::finish_checked)
+            .collect()
     })
 }
 
@@ -2911,13 +2978,11 @@ pub fn try_price_fmm_swaption_realized_in_arrears_mc<T: Real>(
 ) -> Result<FmmMcEstimate<T>, RatesError> {
     TapeScope::rollback_on_err(|| {
         model.validate()?;
-        if spec.start_idx >= spec.end_idx
-            || spec.end_idx > model.num_periods()
+        if !model.valid_swaption_interval(spec.start_idx, spec.end_idx, spec.exercise_time)
+            || spec.exercise_time != model.tenor_times[spec.start_idx]
             || spec.kind == FmmSwaptionKind::Ibor
             || !is_pos_finite(spec.notional)
             || !spec.strike.all_lanes_finite()
-            || !spec.exercise_time.is_finite()
-            || (spec.exercise_time - model.tenor_times[spec.start_idx]).abs() > 1e-12
         {
             return Err(invalid(
                 "realized in-arrears swaption requires Ois kind and exercise_time == T_{start_idx}",
@@ -2935,13 +3000,13 @@ pub fn try_price_fmm_swaption_realized_in_arrears_mc<T: Real>(
                 return T::zero();
             }
             let sum = (spec.start_idx..spec.end_idx).fold(T::zero(), |a, k| {
-                let cpn = (v.branch.node_r[k + 1][k] - spec.strike) * v.taus[k];
+                let cpn = v.r[k].gap(v.branch.node_r[k + 1][k], spec.strike) * v.taus[k];
                 a + (if spec.is_payer { cpn } else { -cpn }) * v.numeraire_df_at_node(k + 1)
             });
             spec.notional * sum
         };
-        run_antithetic_fmm_paths(model, cfg, model.tenor_times[spec.end_idx], &[], |p, n| {
-            acc.push_pair(eval(p), eval(n));
+        run_antithetic_fmm_paths(model, cfg, &model.tenor_times[..=spec.end_idx], |p, n| {
+            acc.push_pair(eval(p), eval(n))
         })?;
         acc.finish_checked()
     })
@@ -2970,15 +3035,21 @@ pub fn try_price_fmm_basis_swap_mc<T: Real>(
                     RfrRateType::ForwardLooking => v.branch.node_r[k][k],
                     RfrRateType::BackwardLooking => v.branch.node_r[k + 1][k],
                 };
-                let diff = (v.branch.node_l[k][k] - r_ois) - spec.spread;
+                let l = v.branch.node_l[k][k];
+                let diff = if v.r[k].origin == 0. && v.l[k].origin == 0. {
+                    (l - r_ois) - spec.spread
+                } else {
+                    let initial = model.initial_ibor_forwards[k] - model.initial_ois_forwards[k];
+                    (initial - spec.spread) + ((l - v.l[k].initial) - (r_ois - v.r[k].initial))
+                };
                 a + (if spec.receive_ibor { diff } else { -diff })
                     * v.taus[k]
                     * v.numeraire_df_at_node(k + 1)
             });
             spec.notional * pv
         };
-        run_antithetic_fmm_paths(model, cfg, model.tenor_times[spec.end_idx], &[], |p, n| {
-            acc.push_pair(eval(p), eval(n));
+        run_antithetic_fmm_paths(model, cfg, &model.tenor_times[..=spec.end_idx], |p, n| {
+            acc.push_pair(eval(p), eval(n))
         })?;
         acc.finish_checked()
     })
@@ -3090,48 +3161,6 @@ fn psd_uniform_rho_bound<T: Real>(model: &FmmRfrSvModel<T>) -> f64 {
     } else {
         0.0
     }
-}
-
-fn svd_guarded_inverse(mat: &DMatrix<f64>) -> Result<(DMatrix<f64>, f64), RatesError> {
-    let n = mat.nrows();
-    if n == 0 || mat.ncols() != n || mat.iter().any(|v| !v.is_finite()) {
-        return Err(invalid("invalid or non-finite IFT Jacobian"));
-    }
-    let (mut rs, mut cs, mut sc) = (vec![1.0; n], vec![1.0; n], mat.clone());
-    for _ in 0..4 {
-        for (i, ri) in rs.iter_mut().enumerate() {
-            let rn = sc.row(i).norm();
-            if rn > 1e-30 && rn.is_finite() {
-                *ri *= rn;
-                sc.row_mut(i).scale_mut(1.0 / rn);
-            }
-        }
-        for (j, cj) in cs.iter_mut().enumerate() {
-            let cn = sc.column(j).norm();
-            if cn > 1e-30 && cn.is_finite() {
-                *cj *= cn;
-                sc.column_mut(j).scale_mut(1.0 / cn);
-            }
-        }
-    }
-    let svd = sc.svd(true, true);
-    let s_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
-    let s_min = svd
-        .singular_values
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    if !s_max.is_finite() || s_max <= 1e-18 || !s_min.is_finite() || s_min <= 1e-12 * s_max {
-        return Err(invalid("singular or ill-conditioned FMM IFT Jacobian"));
-    }
-    let inv_s = svd
-        .pseudo_inverse(1e-12 * s_max)
-        .map_err(|_| invalid("SVD pseudo-inverse failed"))?;
-    let inv = DMatrix::from_fn(n, n, |i, j| inv_s[(i, j)] / (cs[i] * rs[j]));
-    if inv.iter().any(|v| !v.is_finite()) {
-        return Err(invalid("non-finite SVD inverse in FMM IFT"));
-    }
-    Ok((inv, s_max / s_min))
 }
 
 struct FmmCalibLayout {
@@ -3289,205 +3318,35 @@ impl FmmCalibrationInstrument {
     }
 }
 
+type QuoteGroup = (FmmCalibrationInstrument, Vec<usize>);
+
+fn group_quotes<T: Real>(quotes: &[FmmCalibrationQuote<T>]) -> Vec<QuoteGroup> {
+    let mut groups: Vec<QuoteGroup> = Vec::new();
+    for (i, q) in quotes.iter().enumerate() {
+        if let Some((_, indices)) = groups.iter_mut().find(|(inst, _)| *inst == q.instrument) {
+            indices.push(i);
+        } else {
+            groups.push((q.instrument, vec![i]));
+        }
+    }
+    groups
+}
+
+// Price each strike strip once and scatter back into caller order.
 fn eval_calibration_prices<S: Real>(
     model: &FmmRfrSvModel<S>,
-    instruments: &[FmmCalibrationInstrument],
+    groups: &[QuoteGroup],
     notionals: &[S],
     strikes: &[S],
 ) -> Result<Vec<S>, RatesError> {
-    let mut groups: Vec<(FmmCalibrationInstrument, Vec<usize>)> = Vec::new();
-    for (idx, &inst) in instruments.iter().enumerate() {
-        if let Some(g) = groups.iter_mut().find(|(gi, _)| *gi == inst) {
-            g.1.push(idx);
-        } else {
-            groups.push((inst, vec![idx]));
-        }
-    }
-    let mut prices = vec![S::zero(); instruments.len()];
-    for (inst, idxs) in groups {
-        let gs: Vec<S> = idxs.iter().map(|&i| strikes[i]).collect();
-        for (&qi, up) in idxs.iter().zip(inst.unit_strip_prices(model, &gs)?) {
-            prices[qi] = notionals[qi] * up;
+    let mut prices = vec![S::zero(); strikes.len()];
+    for (inst, indices) in groups {
+        let ks: Vec<S> = indices.iter().map(|&i| strikes[i]).collect();
+        for (&i, unit) in indices.iter().zip(inst.unit_strip_prices(model, &ks)?) {
+            prices[i] = notionals[i] * unit;
         }
     }
     Ok(prices)
-}
-
-struct CalibContext<'a> {
-    layout: &'a FmmCalibLayout,
-    instruments: &'a [FmmCalibrationInstrument],
-    prices0: &'a [f64],
-    weights: &'a [f64],
-}
-
-fn eval_jacobian_dual8(
-    ctx: &CalibContext<'_>,
-    base_d8: &FmmRfrSvModel<Dual<8>>,
-    notionals_d8: &[Dual<8>],
-    strikes_d8: &[Dual<8>],
-    x: &[f64],
-    map_param: impl Fn(Dual<8>, usize) -> Dual<8>,
-) -> Result<(DVector<f64>, DMatrix<f64>), RatesError> {
-    let (m_q, p_dim) = (ctx.instruments.len(), x.len());
-    let (mut r_vec, mut j_mat) = (DVector::zeros(m_q), DMatrix::zeros(m_q, p_dim));
-    for cs in (0..p_dim).step_by(8) {
-        let cl = (p_dim - cs).min(8);
-        let params: Vec<Dual<8>> = (0..p_dim)
-            .map(|i| {
-                let d = if i >= cs && i < cs + cl {
-                    Dual::<8>::variable(x[i], i - cs)
-                } else {
-                    Dual::<8>::from_value(x[i])
-                };
-                map_param(d, i)
-            })
-            .collect();
-        let pvs = eval_calibration_prices(
-            &ctx.layout.apply_theta(base_d8, &params),
-            ctx.instruments,
-            notionals_d8,
-            strikes_d8,
-        )?;
-        for i in 0..m_q {
-            if cs == 0 {
-                r_vec[i] = ctx.weights[i] * (pvs[i].val - ctx.prices0[i]);
-            }
-            for c in 0..cl {
-                j_mat[(i, cs + c)] = ctx.weights[i] * pvs[i].d[c];
-            }
-        }
-    }
-    Ok((r_vec, j_mat))
-}
-
-struct OptimalitySystem {
-    res: Vec<f64>,
-    h_opt: Vec<f64>,
-    j_q: Vec<f64>,
-    jac_mat: DMatrix<f64>,
-}
-
-fn assemble_opt_system(
-    jac_mat: DMatrix<f64>,
-    res: Vec<f64>,
-    weights: &[f64],
-    d2_p: Option<&[f64]>,
-) -> OptimalitySystem {
-    let (m_q, p_dim) = (jac_mat.nrows(), jac_mat.ncols());
-    let (mut h_opt, mut j_q) = (vec![0.0; p_dim * p_dim], vec![0.0; p_dim * m_q]);
-    for a in 0..p_dim {
-        for i in 0..m_q {
-            j_q[a * m_q + i] = -weights[i] * jac_mat[(i, a)];
-        }
-        for b in 0..p_dim {
-            h_opt[a * p_dim + b] = (0..m_q).fold(0.0, |acc, i| {
-                let curv = d2_p.map_or(0.0, |d2| res[i] * d2[(i * p_dim + a) * p_dim + b]);
-                acc + jac_mat[(i, a)] * jac_mat[(i, b)] + curv
-            });
-        }
-    }
-    OptimalitySystem {
-        res,
-        h_opt,
-        j_q,
-        jac_mat,
-    }
-}
-
-fn eval_blocked_second_order(
-    ctx: &CalibContext<'_>,
-    base_d2: &FmmRfrSvModel<Dual2<8>>,
-    notionals_d2: &[Dual2<8>],
-    strikes_d2: &[Dual2<8>],
-    th: &[f64],
-) -> Result<OptimalitySystem, RatesError> {
-    let (p_dim, m_q) = (th.len(), ctx.instruments.len());
-    let (mut res_p, mut j_mat, mut d2_p) = (
-        vec![0.0; m_q],
-        DMatrix::zeros(m_q, p_dim),
-        vec![0.0; m_q * p_dim * p_dim],
-    );
-    let blk_sz = if p_dim <= 8 { p_dim } else { 4 };
-    let n_blocks = p_dim.div_ceil(blk_sz);
-    let mut recorded = false;
-    for ba in 0..n_blocks {
-        let (a0, al) = (ba * blk_sz, (p_dim - ba * blk_sz).min(blk_sz));
-        for bb in ba..n_blocks {
-            let (b0, bl, same) = (bb * blk_sz, (p_dim - bb * blk_sz).min(blk_sz), ba == bb);
-            let params: Vec<Dual2<8>> = (0..p_dim)
-                .map(|i| {
-                    if i >= a0 && i < a0 + al {
-                        Dual2::<8>::variable(th[i], i - a0)
-                    } else if !same && i >= b0 && i < b0 + bl {
-                        Dual2::<8>::variable(th[i], al + (i - b0))
-                    } else {
-                        Dual2::<8>::from_value(th[i])
-                    }
-                })
-                .collect();
-            let pvs = eval_calibration_prices(
-                &ctx.layout.apply_theta(base_d2, &params),
-                ctx.instruments,
-                notionals_d2,
-                strikes_d2,
-            )?;
-            for i in 0..m_q {
-                if !recorded {
-                    res_p[i] = ctx.weights[i] * (pvs[i].val - ctx.prices0[i]);
-                }
-                for la in 0..al {
-                    let a = a0 + la;
-                    if same {
-                        j_mat[(i, a)] = ctx.weights[i] * pvs[i].d1[la];
-                        for lb in 0..al {
-                            d2_p[(i * p_dim + a) * p_dim + (a0 + lb)] =
-                                ctx.weights[i] * pvs[i].d2[la][lb];
-                        }
-                    } else {
-                        for lb in 0..bl {
-                            let (b, hab) = (b0 + lb, ctx.weights[i] * pvs[i].d2[la][al + lb]);
-                            d2_p[(i * p_dim + a) * p_dim + b] = hab;
-                            d2_p[(i * p_dim + b) * p_dim + a] = hab;
-                        }
-                    }
-                }
-            }
-            recorded = true;
-        }
-    }
-    Ok(assemble_opt_system(j_mat, res_p, ctx.weights, Some(&d2_p)))
-}
-
-fn eq_grad_norm(jac: &DMatrix<f64>, r: &[f64]) -> f64 {
-    let jt_r = jac.transpose() * DVector::from_column_slice(r);
-    (0..jac.ncols())
-        .map(|a| (jt_r[a] / jac.column(a).norm().max(1e-30)).powi(2))
-        .sum::<f64>()
-        .sqrt()
-}
-
-fn backtrack_feasible<S>(
-    layout: &FmmCalibLayout,
-    theta: &[f64],
-    step: &DVector<f64>,
-    max_halvings: usize,
-    mut eval_accept: impl FnMut(&[f64]) -> Option<S>,
-) -> Option<(Vec<f64>, S)> {
-    let mut alpha = 1.0;
-    for _ in 0..max_halvings {
-        let cand: Vec<f64> = theta
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| v + alpha * step[i])
-            .collect();
-        if layout.is_feasible(&cand)
-            && let Some(state) = eval_accept(&cand)
-        {
-            return Some((cand, state));
-        }
-        alpha *= 0.5;
-    }
-    None
 }
 
 /// Calibrates an [`FmmRfrSvModel`] to OIS caplet, in-arrears caplet, IBOR caplet, and swaption
@@ -3499,79 +3358,6 @@ pub fn try_calibrate_fmm_rfr_sv<T: Real>(
     cfg: &FmmCalibrationConfig,
 ) -> Result<FmmCalibrationResult<T>, RatesError> {
     TapeScope::rollback_on_err(|| calibrate_fmm_inner(initial_model, quotes, cfg))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn lift_calibration_ift<T: Real>(
-    init: &FmmRfrSvModel<T>,
-    layout: &FmmCalibLayout,
-    quotes: &[FmmCalibrationQuote<T>],
-    insts: &[FmmCalibrationInstrument],
-    weights: &[f64],
-    theta_star: &[f64],
-    so: &OptimalitySystem,
-    inv_h: &DMatrix<f64>,
-) -> Result<Vec<T>, RatesError> {
-    let (p_dim, m_q) = (theta_star.len(), quotes.len());
-    let mut theta_t: Vec<T> = theta_star.iter().map(|&v| T::from_f64(v)).collect();
-    let any_non_price = init.has_any_derivative_lanes()
-        || quotes.iter().any(|q| {
-            q.strike.has_nonzero_derivative_lanes() || q.notional.has_nonzero_derivative_lanes()
-        });
-    let any_price = quotes
-        .iter()
-        .any(|q| q.market_price.has_nonzero_derivative_lanes());
-    if !any_non_price && !any_price {
-        return Ok(theta_t);
-    }
-    if !any_non_price && !T::needs_second_order() {
-        let dth_dq = -inv_h * DMatrix::from_row_slice(p_dim, m_q, &so.j_q);
-        for a in 0..p_dim {
-            for i in 0..m_q {
-                let c = dth_dq[(a, i)];
-                if c != 0.0 && quotes[i].market_price.has_nonzero_derivative_lanes() {
-                    theta_t[a] += (quotes[i].market_price - quotes[i].market_price.val()) * c;
-                }
-            }
-        }
-        return Ok(theta_t);
-    }
-    let base_j1 = init.map_scalars(Jet1::constant);
-    let n_j1: Vec<_> = quotes.iter().map(|q| Jet1::constant(q.notional)).collect();
-    let s_j1: Vec<_> = quotes.iter().map(|q| Jet1::constant(q.strike)).collect();
-    for _ in 0..(if T::needs_second_order() { 2 } else { 1 }) {
-        let mut g_t = Vec::with_capacity(p_dim);
-        for a in 0..p_dim {
-            let th_j1: Vec<_> = theta_t
-                .iter()
-                .enumerate()
-                .map(|(b, &v)| {
-                    if b == a {
-                        Jet1::variable(v)
-                    } else {
-                        Jet1::constant(v)
-                    }
-                })
-                .collect();
-            let pvs = eval_calibration_prices(
-                &layout.apply_theta(&base_j1, &th_j1),
-                insts,
-                &n_j1,
-                &s_j1,
-            )?;
-            g_t.push((0..m_q).fold(T::zero(), |acc, i| {
-                acc + (pvs[i].dv * weights[i]) * ((pvs[i].v - quotes[i].market_price) * weights[i])
-            }));
-        }
-        for a in 0..p_dim {
-            for b in 0..p_dim {
-                if inv_h[(a, b)] != 0.0 {
-                    theta_t[a] -= (g_t[b] - g_t[b].val()) * inv_h[(a, b)];
-                }
-            }
-        }
-    }
-    Ok(theta_t)
 }
 
 fn calibrate_fmm_inner<T: Real>(
@@ -3618,124 +3404,58 @@ fn calibrate_fmm_inner<T: Real>(
         !is_pos_finite(q.notional)
             || !q.strike.all_lanes_finite()
             || !q.market_price.all_lanes_finite()
+            || q.market_price.val() < 0.
             || !q.weight.is_finite()
             || q.weight <= 0.0
     }) {
         return Err(invalid("invalid quote in try_calibrate_fmm_rfr_sv"));
     }
 
-    let base0 = init.map_scalars(Real::val);
-    let insts: Vec<_> = quotes.iter().map(|q| q.instrument).collect();
-    let n0: Vec<f64> = quotes.iter().map(|q| q.notional.val()).collect();
-    let s0: Vec<f64> = quotes.iter().map(|q| q.strike.val()).collect();
-    let p0: Vec<f64> = quotes.iter().map(|q| q.market_price.val()).collect();
-    let weights: Vec<f64> = quotes.iter().map(|q| q.weight).collect();
-    let ctx = CalibContext {
-        layout: &layout,
-        instruments: &insts,
-        prices0: &p0,
-        weights: &weights,
-    };
-
-    let base_d8 = base0.map_scalars(Dual::<8>::from_value);
-    let (n_d8, s_d8) = (
-        map_slice(&n0, Dual::from_value),
-        map_slice(&s0, Dual::from_value),
+    let calibration = Calibration::new(
+        quotes.iter().map(|q| (q.market_price, q.weight)),
+        RatesError::InvalidInput,
     );
-
-    // 1. Safeguarded Levenberg-Marquardt in transformed coordinates.
-    let sol_u = levenberg_marquardt(
-        DVector::from_vec(layout.init_u(&base0)),
-        |u| {
-            eval_jacobian_dual8(&ctx, &base_d8, &n_d8, &s_d8, u.as_slice(), |d, i| {
-                layout.u_to_phys(d, i)
-            })
-            .unwrap_or_else(|_| {
-                (
-                    DVector::from_element(m_q, f64::NAN),
-                    DMatrix::zeros(m_q, p_dim),
-                )
-            })
-        },
-        cfg.tol,
-        cfg.max_iter,
-    )
-    .map_err(|e| invalid(format!("FMM LM calibration failed: {e}")))?;
-
-    let mut theta: Vec<f64> = (0..p_dim).map(|i| layout.u_to_phys(sol_u[i], i)).collect();
-    let eval_phys = |th: &[f64]| eval_jacobian_dual8(&ctx, &base_d8, &n_d8, &s_d8, th, |d, _| d);
-
-    // 2. Physical-coordinate Gauss-Newton polish.
-    for _ in 0..10 {
-        let (r_c, j_c) = eval_phys(&theta)?;
-        let (cost_c, g_c) = (r_c.norm_squared(), eq_grad_norm(&j_c, r_c.as_slice()));
-        if g_c <= 1e-14 * (1.0 + cost_c.sqrt()) {
-            break;
-        }
-        let Ok((inv_jtj, _)) = svd_guarded_inverse(&(j_c.transpose() * &j_c)) else {
-            break;
-        };
-        let step = -inv_jtj * (j_c.transpose() * &r_c);
-        if step.norm() <= 1e-15 * (1.0 + DVector::from_column_slice(&theta).norm()) {
-            break;
-        }
-        let Some((cand, ())) = backtrack_feasible(&layout, &theta, &step, 6, |c| {
-            let (rc, jc) = eval_phys(c).ok()?;
-            let ok = rc.norm_squared() < cost_c
-                || (rc.norm_squared() <= cost_c * (1.0 + 1e-10) + 1e-28
-                    && eq_grad_norm(&jc, rc.as_slice()) < g_c);
-            ok.then_some(())
-        }) else {
-            break;
-        };
-        theta = cand;
-    }
-
-    // 3. Optimality Hessian H_opt = J^T J + sum_i r_i H^(i) + Newton polish for non-zero residuals.
-    let mkt_norm = (0..m_q)
-        .map(|i| (weights[i] * p0[i]).powi(2))
-        .sum::<f64>()
-        .sqrt()
-        .max(1e-12);
-    let (r_gn, j_gn) = eval_phys(&theta)?;
-    let so = if r_gn.norm() <= 1e-10 * mkt_norm {
-        assemble_opt_system(j_gn, r_gn.iter().copied().collect(), &weights, None)
-    } else {
-        let base_d2 = base0.map_scalars(Dual2::<8>::from_value);
-        let (n_d2, s_d2) = (
-            map_slice(&n0, Dual2::from_value),
-            map_slice(&s0, Dual2::from_value),
-        );
-        let mut cur = eval_blocked_second_order(&ctx, &base_d2, &n_d2, &s_d2, &theta)?;
-        for _ in 0..5 {
-            let cost_c: f64 = cur.res.iter().map(|v| v * v).sum();
-            let g_c = eq_grad_norm(&cur.jac_mat, &cur.res);
-            if g_c <= 1e-13 * (1.0 + cost_c.sqrt()) {
-                break;
-            }
-            let Ok((inv_h, _)) =
-                svd_guarded_inverse(&DMatrix::from_row_slice(p_dim, p_dim, &cur.h_opt))
-            else {
-                break;
-            };
-            let step = -inv_h * (cur.jac_mat.transpose() * DVector::from_column_slice(&cur.res));
-            if step.norm() <= 1e-14 * (1.0 + DVector::from_column_slice(&theta).norm()) {
-                break;
-            }
-            let Some((cand, next)) = backtrack_feasible(&layout, &theta, &step, 4, |c| {
-                let n = eval_blocked_second_order(&ctx, &base_d2, &n_d2, &s_d2, c).ok()?;
-                let ok = eq_grad_norm(&n.jac_mat, &n.res) < g_c
-                    && n.res.iter().map(|v| v * v).sum::<f64>() <= cost_c * (1.0 + 1e-8) + 1e-24;
-                ok.then_some(n)
-            }) else {
-                break;
-            };
-            (theta, cur) = (cand, next);
-        }
-        cur
+    let groups = group_quotes(quotes);
+    let notionals: Vec<T> = quotes.iter().map(|q| q.notional).collect();
+    let strikes: Vec<T> = quotes.iter().map(|q| q.strike).collect();
+    let base = init.map_scalars(Real::val);
+    let base_d8 = base.map_scalars(Dual::<8>::from_value);
+    let n_d8 = map_slice(&notionals, |x| Dual::from_value(x.val()));
+    let s_d8 = map_slice(&strikes, |x| Dual::from_value(x.val()));
+    let eval_d8 = |theta: &[Dual<8>]| {
+        eval_calibration_prices(&layout.apply_theta(&base_d8, theta), &groups, &n_d8, &s_d8)
     };
-
-    for (i, &v) in theta.iter().enumerate() {
+    let sol = calibration
+        .solve(
+            layout.init_u(&base),
+            |u| {
+                let theta: Vec<_> = u
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| layout.u_to_phys(v, i))
+                    .collect();
+                eval_d8(&theta)
+            },
+            cfg.tol,
+            cfg.max_iter,
+        )
+        .map_err(|e| invalid(format!("FMM LM calibration failed: {e}")))?;
+    let theta = sol
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| layout.u_to_phys(v, i))
+        .collect();
+    let base_d2 = base.map_scalars(Dual2::<8>::from_value);
+    let n_d2 = map_slice(&notionals, |x| Dual2::from_value(x.val()));
+    let s_d2 = map_slice(&strikes, |x| Dual2::from_value(x.val()));
+    let fit = calibration.polish::<8>(
+        theta,
+        cfg.tol,
+        |th| layout.is_feasible(th),
+        eval_d8,
+        |th| eval_calibration_prices(&layout.apply_theta(&base_d2, th), &groups, &n_d2, &s_d2),
+    )?;
+    for (i, &v) in fit.theta.iter().enumerate() {
         let interior = v.is_finite()
             && if layout.is_rho(i) {
                 v.abs() < 0.998 * layout.rho_bound
@@ -3748,49 +3468,39 @@ fn calibrate_fmm_inner<T: Real>(
             ));
         }
     }
-    let r_final_norm = so.res.iter().map(|r| r * r).sum::<f64>().sqrt();
-    let g_final = eq_grad_norm(&so.jac_mat, &so.res);
-    if !g_final.is_finite() || g_final > 1e-5 * (mkt_norm + r_final_norm).max(1e-12) {
-        return Err(invalid(
-            "FMM calibration did not converge to an interior stationary optimum",
-        ));
-    }
-
-    let (inv_h, cond_h) = svd_guarded_inverse(&DMatrix::from_row_slice(p_dim, p_dim, &so.h_opt))?;
-    let (mut h_eq, mut jq_eq) = (so.h_opt.clone(), so.j_q.clone());
-    for a in 0..p_dim {
-        let s = so.h_opt[a * p_dim + a].abs().sqrt().max(1e-30);
-        for b in 0..p_dim {
-            h_eq[a * p_dim + b] /= s;
-        }
-        for i in 0..m_q {
-            jq_eq[a * m_q + i] /= s;
-        }
-    }
-    let sensitivity = IftSystemSensitivity::from_matrices(&h_eq, p_dim, p_dim, &jq_eq, m_q);
-    let rmse = (so.res.iter().map(|r| r * r).sum::<f64>() / m_q as f64).sqrt();
-    let max_abs_error = so.res.iter().map(|r| r.abs()).fold(0.0_f64, f64::max);
-
-    // 4. Generic <T: Real> 1-/2-pass IFT lift onto converged theta.
-    let theta_t =
-        lift_calibration_ift(init, &layout, quotes, &insts, &weights, &theta, &so, &inv_h)?;
-    let model = layout.apply_theta(init, &theta_t);
+    let live_non_market_inputs = init.has_any_derivative_lanes()
+        || quotes.iter().any(|q| {
+            q.strike.has_nonzero_derivative_lanes() || q.notional.has_nonzero_derivative_lanes()
+        });
+    let base_j1 = init.map_scalars(Jet1::constant);
+    let n_j1 = map_slice(&notionals, Jet1::constant);
+    let s_j1 = map_slice(&strikes, Jet1::constant);
+    let theta = calibration.lift(
+        &fit,
+        live_non_market_inputs,
+        |th| eval_calibration_prices(&layout.apply_theta(init, th), &groups, &notionals, &strikes),
+        |th| eval_calibration_prices(&layout.apply_theta(&base_j1, th), &groups, &n_j1, &s_j1),
+        |th| {
+            let cast = |x: T| PriceJet::from_f64(x.val());
+            let model = layout.apply_theta(&init.map_scalars(cast), th);
+            eval_calibration_prices(
+                &model,
+                &groups,
+                &map_slice(&notionals, cast),
+                &map_slice(&strikes, cast),
+            )
+        },
+    )?;
+    let model = layout.apply_theta(init, &theta);
     model.validate()?;
-    let n_t: Vec<T> = quotes.iter().map(|q| q.notional).collect();
-    let s_t: Vec<T> = quotes.iter().map(|q| q.strike).collect();
-    let pvs = eval_calibration_prices(&model, &insts, &n_t, &s_t)?;
-    let residuals: Vec<T> = (0..m_q)
-        .map(|i| (pvs[i] - quotes[i].market_price) * weights[i])
-        .collect();
-    if residuals.iter().any(|r| !r.all_lanes_finite()) {
-        return Err(invalid("non-finite residuals after FMM IFT lift"));
-    }
+    let pvs = eval_calibration_prices(&model, &groups, &notionals, &strikes)?;
+    let (residuals, rmse, max_abs_error) = calibration.diagnostics(&pvs)?;
     Ok(FmmCalibrationResult {
         model,
         rmse,
         max_abs_error,
         residuals,
-        sensitivity,
-        condition_number: cond_h,
+        sensitivity: fit.sensitivity,
+        condition_number: fit.condition_number,
     })
 }

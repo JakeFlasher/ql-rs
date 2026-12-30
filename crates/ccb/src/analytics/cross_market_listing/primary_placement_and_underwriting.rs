@@ -1,7 +1,10 @@
 //! Primary CB preemptive placement, IPO subscription buffers, inquiry bookbuilding, standby underwriting, and sponsor inventory analytics.
 
+use super::super::CbAnalyticsContext;
 use super::super::common::all_finite;
-use super::super::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use super::listing_bridge;
+use crate::errors::CbPricingError;
+use crate::governance::{ExactRatio, inst_decimal};
 use serde::{Deserialize, Serialize};
 
 /// Inputs to the shareholder preemptive-placement allocation calculation used
@@ -15,7 +18,7 @@ pub struct PreemptivePlacementSpec {
     pub total_common_shares: f64,
     /// Investor's held common shares on the T-1 equity record date.
     pub investor_shares: f64,
-    /// SSE exact-algorithm fractional-hand carry cutoff in (0, 1].
+    /// Assumed inclusive SSE carry cutoff in (0, 1]. Actual ranking requires the full book.
     pub sse_exact_carry_cutoff: f64,
 }
 
@@ -32,6 +35,128 @@ pub struct PreemptivePlacementReport {
     pub min_shares_for_one_unit: u64,
 }
 
+// Keep par per share exact until both the unit count and the board-lot minimum
+// have been decided. Shenzhen and CIBM count complete 100-yuan units only.
+pub(super) struct Placement {
+    par_per_share: ExactRatio,
+    unit_par: u128,
+    cutoff: ExactRatio,
+    min_shares_for_one_unit: u64,
+}
+
+fn placement_range() -> CbPricingError {
+    CbPricingError::InvalidRequest("placement share or unit count exceeds supported range".into())
+}
+
+impl Placement {
+    pub(super) fn new(
+        shanghai: bool,
+        issue_par: f64,
+        shares: f64,
+        cutoff: f64,
+    ) -> Result<Self, CbPricingError> {
+        let par_per_share = if issue_par.max(shares) >= u128::MAX as f64 {
+            // Cancel common trailing zeros before reading very large integer totals.
+            let (par, count) = (issue_par.to_string(), shares.to_string());
+            let zeros = |v: &str| v.len() - v.trim_end_matches('0').len();
+            let drop = zeros(&par).min(zeros(&count));
+            let reduced = |v: &str| v[..v.len() - drop].parse().map_err(|_| placement_range());
+            ExactRatio::new(reduced(&par)?, reduced(&count)?)?
+        } else {
+            let count = inst_decimal(shares)?;
+            inst_decimal(issue_par)?.times(&ExactRatio::new(count.denominator, count.numerator)?)?
+        };
+        let (unit_par, cutoff) = if shanghai {
+            (1_000, inst_decimal(cutoff)?)
+        } else {
+            (100, ExactRatio::integer(1))
+        };
+        let target = cutoff.times(&ExactRatio::integer(unit_par))?;
+        let min_shares_for_one_unit = Self::minimum(&par_per_share, &target)?;
+        Ok(Self {
+            par_per_share,
+            unit_par,
+            cutoff,
+            min_shares_for_one_unit,
+        })
+    }
+
+    fn minimum(rate: &ExactRatio, par: &ExactRatio) -> Result<u64, CbPricingError> {
+        let shares = par.times(&ExactRatio::new(rate.denominator, rate.numerator)?)?;
+        u64::try_from(shares.numerator.div_ceil(shares.denominator)).map_err(|_| placement_range())
+    }
+
+    fn board_shares(shares: u64, board: usize) -> Result<usize, CbPricingError> {
+        usize::try_from(shares)
+            .ok()
+            .and_then(|n| n.div_ceil(board).checked_mul(board))
+            .ok_or_else(placement_range)
+    }
+
+    pub(super) fn shanghai_half_lot(&self) -> Result<usize, CbPricingError> {
+        Self::board_shares(
+            Self::minimum(&self.par_per_share, &ExactRatio::integer(500))?,
+            100,
+        )
+    }
+
+    pub(super) fn first_board_lot(
+        mut self,
+        board: usize,
+        quoted_rate: f64,
+    ) -> Result<(usize, PreemptivePlacementReport), CbPricingError> {
+        let mut shares = Self::board_shares(self.min_shares_for_one_unit, board)?;
+        if shares > board {
+            // A quoted repeating rate can round below its exact boundary (e.g.
+            // 500/1500). Honor only that representable quote, never its predecessor.
+            let previous = shares - board;
+            let boundary = self
+                .cutoff
+                .times(&ExactRatio::new(self.unit_par, previous as u128)?)?;
+            let n = boundary.numerator as f64;
+            let d = boundary.denominator as f64;
+            if n as u128 == boundary.numerator
+                && d as u128 == boundary.denominator
+                && quoted_rate == n / d
+            {
+                self.par_per_share = boundary;
+                self.min_shares_for_one_unit = previous as u64;
+                shares = previous;
+            }
+        }
+        Ok((shares, self.allocate(&ExactRatio::integer(shares as u128))?))
+    }
+
+    pub(super) fn allocate(
+        &self,
+        held: &ExactRatio,
+    ) -> Result<PreemptivePlacementReport, CbPricingError> {
+        let units = self
+            .par_per_share
+            .times(&ExactRatio::new(1, self.unit_par)?)?
+            .times(held)?;
+        let base_integer_units =
+            u64::try_from(units.numerator / units.denominator).map_err(|_| placement_range())?;
+        let fraction = ExactRatio::new(units.numerator % units.denominator, units.denominator)?;
+        let fractional_carry_awarded = fraction.checked_cmp(&self.cutoff)?.is_ge();
+        let allocated_units = base_integer_units
+            .checked_add(u64::from(fractional_carry_awarded))
+            .ok_or_else(placement_range)?;
+        Ok(PreemptivePlacementReport {
+            placement_par_per_share: self.par_per_share.numerator as f64
+                / self.par_per_share.denominator as f64,
+            placement_unit_par: self.unit_par as f64,
+            theoretical_units: units.numerator as f64 / units.denominator as f64,
+            base_integer_units,
+            fractional_remainder: fraction.numerator as f64 / fraction.denominator as f64,
+            fractional_carry_awarded,
+            allocated_units,
+            allocated_par_amount: (u128::from(allocated_units) * self.unit_par) as f64,
+            min_shares_for_one_unit: self.min_shares_for_one_unit,
+        })
+    }
+}
+
 pub fn evaluate_preemptive_placement_allocation(
     spec: &PreemptivePlacementSpec,
 ) -> Result<PreemptivePlacementReport, crate::errors::CbPricingError> {
@@ -41,6 +166,7 @@ pub fn evaluate_preemptive_placement_allocation(
         || spec.total_common_shares <= 0.0
         || !spec.investor_shares.is_finite()
         || spec.investor_shares < 0.0
+        || spec.investor_shares > spec.total_common_shares
         || !spec.sse_exact_carry_cutoff.is_finite()
         || spec.sse_exact_carry_cutoff <= 0.0
         || spec.sse_exact_carry_cutoff > 1.0
@@ -49,45 +175,13 @@ pub fn evaluate_preemptive_placement_allocation(
             "preemptive-placement inputs are outside their finite domain".into(),
         ));
     }
-    let placement_par_per_share = spec.issue_par_amount / spec.total_common_shares;
-    let placement_unit_par = match spec.venue {
-        crate::contract::Venue::Sse => 1_000.0,
-        crate::contract::Venue::Szse | crate::contract::Venue::Cibm => 100.0,
-    };
-    let theoretical_units = spec.investor_shares * placement_par_per_share / placement_unit_par;
-    if !placement_par_per_share.is_finite() || !theoretical_units.is_finite() {
-        return Err(crate::errors::CbPricingError::InvalidRequest(
-            "preemptive-placement arithmetic is non-finite".into(),
-        ));
-    }
-    let base_integer_units = (theoretical_units + 1e-12).floor() as u64;
-    let fractional_remainder = (theoretical_units - base_integer_units as f64).clamp(0.0, 1.0);
-    let fractional_carry_awarded = match spec.venue {
-        crate::contract::Venue::Sse => fractional_remainder + 1e-9 >= spec.sse_exact_carry_cutoff,
-        crate::contract::Venue::Szse | crate::contract::Venue::Cibm => false,
-    };
-    let allocated_units = base_integer_units + u64::from(fractional_carry_awarded);
-    let allocated_par_amount = allocated_units as f64 * placement_unit_par;
-    let min_units_shares = match spec.venue {
-        crate::contract::Venue::Sse => {
-            spec.sse_exact_carry_cutoff * placement_unit_par / placement_par_per_share
-        }
-        crate::contract::Venue::Szse | crate::contract::Venue::Cibm => {
-            placement_unit_par / placement_par_per_share
-        }
-    };
-    let min_shares_for_one_unit = (min_units_shares - 1e-9).ceil().max(1.0) as u64;
-    Ok(PreemptivePlacementReport {
-        placement_par_per_share,
-        placement_unit_par,
-        theoretical_units,
-        base_integer_units,
-        fractional_remainder,
-        fractional_carry_awarded,
-        allocated_units,
-        allocated_par_amount,
-        min_shares_for_one_unit,
-    })
+    Placement::new(
+        spec.venue == crate::contract::Venue::Sse,
+        spec.issue_par_amount,
+        spec.total_common_shares,
+        spec.sse_exact_carry_cutoff,
+    )?
+    .allocate(&inst_decimal(spec.investor_shares)?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -111,7 +205,7 @@ pub struct CbIpoSubscriptionSpec {
     pub total_common_shares: f64,
     /// Investor held shares on T-1 for preemptive placement evaluation.
     pub investor_shares: f64,
-    /// SSE exact-algorithm fractional-hand carry cutoff in (0, 1].
+    /// Assumed inclusive SSE carry cutoff in (0, 1]. Actual ranking requires the full book.
     pub sse_exact_carry_cutoff: f64,
     /// Round-trip equity + CB transaction cost rate.
     pub round_trip_cost_rate: f64,
@@ -124,7 +218,7 @@ pub struct CbIpoSubscriptionReport {
     pub expected_winning_par_per_account: f64,
     pub initial_parity_100: f64,
     pub unconstrained_listing_price_100: f64,
-    /// Capped by SSE/SZSE Day-1 [43.3, 157.3] RMB circuit-breaker range.
+    /// Capped by SSE/SZSE Day-1 [56.7, 157.3] RMB circuit-breaker range.
     pub first_day_capped_listing_price_100: f64,
     pub expected_online_profit_per_account: f64,
     pub placement_allocated_par: f64,
@@ -170,13 +264,17 @@ pub fn evaluate_cb_ipo_subscription_and_placement_safety_buffer(
     let online_pool_par_amount = spec.issue_par_amount * (1.0 - spec.shareholder_placement_ratio);
     let online_lottery_win_rate =
         (online_pool_par_amount / spec.online_total_subscription_par).clamp(0.0, 1.0);
+    let account_demand = spec
+        .per_account_subscription_par
+        .min(spec.online_total_subscription_par);
     let expected_winning_par_per_account =
-        spec.per_account_subscription_par * online_lottery_win_rate;
-    let initial_parity_100 = 100.0 * spec.record_date_spot / spec.initial_conversion_price;
+        (account_demand * online_lottery_win_rate).min(online_pool_par_amount);
+    let initial_parity_100 =
+        ql_math::scaled_math::mul_ratio(100., spec.record_date_spot, spec.initial_conversion_price);
     let unconstrained_listing_price_100 =
         initial_parity_100 * (1.0 + spec.expected_listing_premium_rate);
-    let first_day_capped_listing_price_100 = unconstrained_listing_price_100.clamp(43.3, 157.3);
-    let listing_return = first_day_capped_listing_price_100 / 100.0 - 1.0;
+    let first_day_capped_listing_price_100 = unconstrained_listing_price_100.clamp(56.7, 157.3);
+    let listing_return = (first_day_capped_listing_price_100 - 100.) / 100.;
     let expected_online_profit_per_account = expected_winning_par_per_account * listing_return;
     let placement = evaluate_preemptive_placement_allocation(&PreemptivePlacementSpec {
         venue: spec.venue,
@@ -255,6 +353,7 @@ pub struct ControllingShareholderPlacementReport {
     pub shareholding_ratio: f64,
     pub subject_to_six_month_short_swing_lockup: bool,
     pub allocated_par_amount: f64,
+    /// Share of fully diluted equity obtained by converting the actual allocation.
     pub anti_dilution_ownership_preserved_pct: f64,
     pub repo_financed_amount: f64,
     pub self_funded_equity_cash: f64,
@@ -264,7 +363,9 @@ pub struct ControllingShareholderPlacementReport {
     pub collar_hedge_net_cost_rmb: f64,
     pub unhedged_expected_net_profit_rmb: f64,
     pub collar_hedged_expected_net_profit_rmb: f64,
+    /// Zero if no units were allotted.
     pub levered_return_on_self_funded_cash: f64,
+    /// Par if no units were allotted.
     pub breakeven_post_lockup_clean_price_100: f64,
 }
 
@@ -330,12 +431,12 @@ pub fn evaluate_controlling_shareholder_cb_placement(
     let allocated_par_amount = placement.allocated_par_amount;
 
     let new_shares = spec.issue_par_amount / spec.initial_conversion_price;
-    let diluted_ratio =
-        spec.shareholder_held_shares / (spec.total_common_shares + new_shares).max(1e-12);
-    let anti_dilution_ownership_preserved_pct = shareholding_ratio - diluted_ratio;
+    let anti_dilution_ownership_preserved_pct = (allocated_par_amount
+        / spec.initial_conversion_price)
+        / (spec.total_common_shares + new_shares);
 
     let repo_financed_amount = allocated_par_amount * spec.pledge_advance_rate;
-    let self_funded_equity_cash = (allocated_par_amount - repo_financed_amount).max(1e-6);
+    let self_funded_equity_cash = allocated_par_amount - repo_financed_amount;
     let effective_lockup_years = if subject_to_six_month_short_swing_lockup {
         spec.lockup_years
     } else {
@@ -404,12 +505,18 @@ pub fn evaluate_controlling_shareholder_cb_placement(
         gross_gain + lockup_accrued_coupon_income - lockup_financing_interest_cost;
     let collar_hedged_expected_net_profit_rmb =
         unhedged_expected_net_profit_rmb - collar_hedge_net_cost_rmb;
-    let levered_return_on_self_funded_cash =
-        unhedged_expected_net_profit_rmb / self_funded_equity_cash;
-    let breakeven_post_lockup_clean_price_100 = 100.0
-        * (1.0
-            + (lockup_financing_interest_cost - lockup_accrued_coupon_income)
-                / allocated_par_amount.max(1e-6));
+    let (levered_return_on_self_funded_cash, breakeven_post_lockup_clean_price_100) =
+        if allocated_par_amount == 0.0 {
+            (0.0, 100.0)
+        } else {
+            (
+                unhedged_expected_net_profit_rmb / self_funded_equity_cash,
+                100.0
+                    * (1.0
+                        + (lockup_financing_interest_cost - lockup_accrued_coupon_income)
+                            / allocated_par_amount),
+            )
+        };
 
     let report = ControllingShareholderPlacementReport {
         shareholding_ratio,
@@ -453,6 +560,7 @@ pub struct CbUnderwriterStandbyCommitmentSpec {
     pub total_cb_issue_amount_million_yuan: f64,
     pub existing_shareholder_placement_ratio: f64,
     pub public_lottery_forfeiture_rate_of_online_pool: f64,
+    /// Additional share of the total issue, excluding online forfeitures.
     pub direct_institutional_underwriting_shortfall_ratio: f64,
     pub underwriting_and_sponsorship_fee_rate: f64,
     pub regulatory_abort_underwriting_cap_ratio: f64,
@@ -476,6 +584,23 @@ pub struct CbUnderwriterStandbyCommitmentReport {
     pub is_underwriter_net_profitable_on_deal: bool,
 }
 
+// Institutional and online shortfalls draw from the same unplaced pool.
+// Compare quoted decimal shares before rounding near the capacity boundary.
+fn standby_fits(placed: f64, forfeited: f64, direct: f64) -> bool {
+    let available = (1. - placed) * (1. - forfeited);
+    if (available - direct).abs() > 2. * f64::EPSILON {
+        return direct < available;
+    }
+    let exact = || -> Result<bool, CbPricingError> {
+        let one = ExactRatio::integer(1);
+        let room = one
+            .minus(&inst_decimal(placed)?)?
+            .times(&one.minus(&inst_decimal(forfeited)?)?)?;
+        Ok(inst_decimal(direct)?.checked_cmp(&room)?.is_le())
+    };
+    exact().unwrap_or(direct <= available)
+}
+
 pub fn evaluate_cb_underwriter_standby_commitment_and_forfeiture_absorption(
     spec: &CbUnderwriterStandbyCommitmentSpec,
 ) -> Result<CbUnderwriterStandbyCommitmentReport, crate::errors::CcbError> {
@@ -492,6 +617,11 @@ pub fn evaluate_cb_underwriter_standby_commitment_and_forfeiture_absorption(
             .direct_institutional_underwriting_shortfall_ratio
             .is_finite()
         || !(0.0..=0.30).contains(&spec.direct_institutional_underwriting_shortfall_ratio)
+        || !standby_fits(
+            spec.existing_shareholder_placement_ratio,
+            spec.public_lottery_forfeiture_rate_of_online_pool,
+            spec.direct_institutional_underwriting_shortfall_ratio,
+        )
         || !spec.underwriting_and_sponsorship_fee_rate.is_finite()
         || !(0.001..=0.05).contains(&spec.underwriting_and_sponsorship_fee_rate)
         || !spec.regulatory_abort_underwriting_cap_ratio.is_finite()
@@ -512,14 +642,14 @@ pub fn evaluate_cb_underwriter_standby_commitment_and_forfeiture_absorption(
         online_public_pool_share_ratio * spec.public_lottery_forfeiture_rate_of_online_pool;
     let total_underwriter_standby_takeup_ratio = (online_forfeited_share_of_total_issue_ratio
         + spec.direct_institutional_underwriting_shortfall_ratio)
-        .min(1.0);
+        .min(online_public_pool_share_ratio);
     let triggers_30pct_regulatory_issuance_abort_warning =
         total_underwriter_standby_takeup_ratio >= spec.regulatory_abort_underwriting_cap_ratio;
     let underwriter_standby_par_inventory_million_yuan =
         spec.total_cb_issue_amount_million_yuan * total_underwriter_standby_takeup_ratio;
     let gross_underwriting_fee_revenue_million_yuan =
         spec.total_cb_issue_amount_million_yuan * spec.underwriting_and_sponsorship_fee_rate;
-    let fee_cushion_per_100_standby_par = if total_underwriter_standby_takeup_ratio > 1e-9 {
+    let fee_cushion_per_100_standby_par = if total_underwriter_standby_takeup_ratio > 0.0 {
         100.0
             * (spec.underwriting_and_sponsorship_fee_rate / total_underwriter_standby_takeup_ratio)
     } else {
@@ -597,8 +727,7 @@ impl CbOnlineLotteryAndUnderwriterStandbySpec {
         retail_forfeiture_rate_of_online_pool: f64,
         underwriting_fee_rate_of_total_issue: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let spec = Self {
             total_issue_size_cny,
             shareholder_placement_ratio,
@@ -624,7 +753,9 @@ pub struct CbOnlineLotteryAndUnderwriterStandbyReport {
     pub per_lot_winning_rate: f64,
     pub single_full_account_winning_probability: f64,
     pub household_matrix_at_least_one_lot_probability: f64,
+    /// Expected allocation before the issuance-abort test.
     pub household_expected_won_lots: f64,
+    /// Listing profit is zero if the bonds are never issued.
     pub household_expected_listing_profit_cny: f64,
     pub forfeited_share_of_total_issue: f64,
     pub is_issuance_aborted_by_30pct_forfeiture: bool,
@@ -677,25 +808,34 @@ pub fn evaluate_cb_online_lottery_and_underwriter_standby(
     let per_lot_winning_rate =
         (online_public_pool_lots / total_online_valid_subscription_lots).min(1.0);
     let single_full_account_winning_probability = (1000.0 * per_lot_winning_rate).min(1.0);
-    let household_matrix_at_least_one_lot_probability = 1.0
-        - (1.0 - single_full_account_winning_probability)
-            .powf(spec.household_matrix_account_count as f64);
+    let household_matrix_at_least_one_lot_probability =
+        -((-single_full_account_winning_probability).ln_1p()
+            * spec.household_matrix_account_count as f64)
+            .exp_m1();
+    let household_orders = (spec.household_matrix_account_count as f64 * 1000.)
+        .min(total_online_valid_subscription_lots);
     let household_expected_won_lots =
-        spec.household_matrix_account_count as f64 * 1000.0 * per_lot_winning_rate;
-    let household_expected_listing_profit_cny =
-        household_expected_won_lots * 10.0 * (spec.expected_listing_clean_price - 100.0);
+        (household_orders * per_lot_winning_rate).min(online_public_pool_lots);
     let forfeited_share_of_total_issue =
         spec.retail_forfeiture_rate_of_online_pool * (1.0 - spec.shareholder_placement_ratio);
     let is_issuance_aborted_by_30pct_forfeiture = forfeited_share_of_total_issue >= 0.30;
-    let (underwriter_standby_absorbed_cny, underwriter_net_fee_and_standby_pnl_cny) =
-        if is_issuance_aborted_by_30pct_forfeiture {
-            (0.0, 0.0)
-        } else {
-            let standby = spec.retail_forfeiture_rate_of_online_pool * online_public_pool_cny;
-            let pnl = spec.underwriting_fee_rate_of_total_issue * spec.total_issue_size_cny
-                + standby * ((spec.expected_listing_clean_price - 100.0) / 100.0);
-            (standby, pnl)
-        };
+    let (
+        household_expected_listing_profit_cny,
+        underwriter_standby_absorbed_cny,
+        underwriter_net_fee_and_standby_pnl_cny,
+    ) = if is_issuance_aborted_by_30pct_forfeiture {
+        (0.0, 0.0, 0.0)
+    } else {
+        let gain_per_100 = spec.expected_listing_clean_price - 100.0;
+        let standby = spec.retail_forfeiture_rate_of_online_pool * online_public_pool_cny;
+        let pnl = spec.underwriting_fee_rate_of_total_issue * spec.total_issue_size_cny
+            + standby * (gain_per_100 / 100.0);
+        (
+            household_expected_won_lots * 10.0 * gain_per_100,
+            standby,
+            pnl,
+        )
+    };
     let report = CbOnlineLotteryAndUnderwriterStandbyReport {
         online_public_pool_cny,
         online_public_pool_lots,
@@ -762,8 +902,7 @@ impl CbSyndicateStandbyAndBrokerCapitalSpec {
         broker_funding_cost_annual: f64,
         broker_specific_risk_capital_charge_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let spec = Self {
             total_issue_par_million_yuan: ctx
                 .contract
@@ -949,8 +1088,7 @@ impl CbInquiryBookbuildingOfflineInstitutionalAllocationSpec {
         annualized_repo_funding_rate: f64,
         settlement_to_listing_holding_days: usize,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let candidate = Self {
             total_issue_size_yuan: ctx.contract.state.outstanding_principal * 1_000_000.0,
             shareholder_preferential_placement_ratio,
@@ -1260,7 +1398,7 @@ impl CbCrossMarketCustodyTransferAndDualCodeSubscriptionSpec {
         proportional_transfer_fee_bps: f64,
         target_seat_execution_price_improvement_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let daily_vol = (ctx
             .market
             .equity_surface
@@ -1408,8 +1546,7 @@ impl CbStarMarketInstitutionalInquiryBookbuildingAndStrategicLockupAllocationSpe
     /// Offering size, tranche, inquiry range, demand and lockup are illustrative
     /// defaults, not inferred issuance terms or a market-wide peer valuation.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let risk_free_rate = ctx
             .market
             .discount_view(crate::market::CurveExtrapolation::FlatForward)
@@ -1581,8 +1718,7 @@ impl CbSponsorUnderwriterMarketMakingInventoryLimitAndProprietaryVarCapSpec {
         concentration_breach_penalty_capital_multiplier: f64,
         secondary_market_daily_turnover_million_yuan: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let annual_vol = ctx
             .market
             .equity_surface
@@ -1765,8 +1901,7 @@ impl CbLeadUnderwriterStandbyCommitmentAndSyndicateForfeitureWaterfallSpec {
         brokerage_net_capital_deduction_ratio: f64,
         annualized_net_capital_cost_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let spec = Self {
             total_issue_par_million_yuan: ctx
                 .contract

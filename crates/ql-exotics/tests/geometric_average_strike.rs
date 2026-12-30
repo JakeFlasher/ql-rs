@@ -316,3 +316,61 @@ fn rejects_invalid_fixings_and_nonfinite_lanes() {
     assert_eq!(ql_ad::TapeScope::with_active(|tape| tape.len()), before);
     drop(guard.stop());
 }
+
+#[test]
+fn opposite_fixing_moves_retain_the_quadratic_geometric_shortfall() {
+    let h = f64::EPSILON;
+    let terminal = Point {
+        time: 1.,
+        forward: 1.,
+        total_variance: 0.,
+    };
+    // 1 - sqrt((1+h)(1-h)) = h²/(1+sqrt(1-h²)).
+    let expected = h * h / 2.;
+    let prices = [1. + h, 1. - h];
+    close(
+        price(&prices, &[], terminal, 1., Call).unwrap(),
+        expected,
+        1e-46,
+    );
+    let known = prices.map(Dual::<1>::from_value);
+    let terminal = Point {
+        time: 1.,
+        forward: Dual::new(1., 0),
+        total_variance: Dual::from_value(0.),
+    };
+    let pv = price(&known, &[], terminal, Dual::from_value(1.), Call).unwrap();
+    close(pv.val, expected, 1e-46);
+    close(pv.d[0], 1., 1e-14);
+}
+
+#[test]
+fn tiny_weighted_variance_retains_its_representable_standard_deviation() {
+    let v = f64::from_bits(1);
+    let terminal = Point {
+        time: 1.,
+        forward: 1.,
+        total_variance: v,
+    };
+    // Half fixed, half terminal. The spread standard deviation is sqrt(v)/2.
+    let expected = v.sqrt() * 0.5 / std::f64::consts::TAU.sqrt();
+    let got = price(&[1.], &[terminal], terminal, 1., Call).unwrap();
+    close(got / expected, 1., 3e-14);
+}
+
+#[test]
+fn geometric_asian_time_units_do_not_force_squaring_extreme_volatilities() {
+    use ql_exotics::{price_geometric_asian_continuous, price_geometric_asian_discrete};
+    for (t, v) in [(1e-308_f64, 1.5e154), (1e308, 1e-154)] {
+        let sd = v * t.sqrt();
+        let continuous =
+            |vol, time| price_geometric_asian_continuous(100., 100., 0., 0., vol, time, Call);
+        close(continuous(v, t), continuous(sd, 1.), 2e-12);
+        let discrete = price_geometric_asian_discrete(100., 100., 0., 0., v, &[t, t, t], t, Call);
+        close(
+            discrete,
+            ql_vol::black76_undiscounted(100., 100., sd, 1., true),
+            2e-12,
+        );
+    }
+}

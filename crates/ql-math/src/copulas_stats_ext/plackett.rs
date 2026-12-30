@@ -10,16 +10,6 @@ fn w(x: f64) -> W {
     Coeff::from_f64(x)
 }
 
-// 1−u−v, retaining the distance to the lower Fréchet support.
-fn lower_gap(u: f64, v: f64) -> f64 {
-    let b = u.max(v);
-    if b >= 0.5 {
-        (1. - b) - u.min(v)
-    } else {
-        (0.5 - u) + (0.5 - v)
-    }
-}
-
 // Direct unscaled square root in the body; no extended arithmetic or
 // multiple square roots are needed for a scalar price in this range.
 fn body(u: f64, v: f64, t: f64, p: f64, conditional: bool) -> Option<f64> {
@@ -273,6 +263,69 @@ fn undefined<T: Real>(x: T, checked: bool) -> Result<T, MathError> {
     Ok((T::one() + (x - x.val())).powf(f64::NAN) - T::one())
 }
 
+// Keep the discriminant in units of its largest factor, including when
+// the probabilities and inverse odds are both smaller than √MIN_POSITIVE.
+fn nested<T: Real>([u, v, t]: [T; 3], conditional: bool) -> T {
+    let one = T::one();
+    let p = -crate::copulas::support_gap(u, v);
+    let d = u - v;
+    let variance = u.val() * (1. - u.val()) + v.val() * (1. - v.val());
+    let span = p
+        .val()
+        .abs()
+        .max((t.val() * d.val()).abs())
+        .max(t.val().sqrt() * variance.sqrt());
+    // Carry the 1/θ scale inside the root until its square approaches
+    // underflow. This keeps high derivatives of the root representable.
+    let centered = (t.val() < 0.5 && p.val().abs() <= 0.5 * span)
+        || (t.val() > 2.
+            && (t.val() * d.val()).abs() <= 0.5 * span
+            && t.val() * u.val().max(v.val()) >= 0.25);
+    let scale = if centered {
+        t.val().max(1.).min(span / f64::MIN_POSITIVE.sqrt())
+    } else {
+        span
+    };
+    let k = w(1.) / scale;
+    let k2 = k * k;
+    let r = T::sum_products(&[
+        (k2, [p, p, one, one]),
+        (k2, [t, t, d, d]),
+        (k2 * 2., [t, u, one - u, one]),
+        (k2 * 2., [t, v, one - v, one]),
+    ])
+    .sqrt();
+    if conditional {
+        let angle = T::sum_products(&[(k, [p, one]), (k, [t, d])]);
+        let z = angle / r;
+        if z.val().abs() <= 0.5 {
+            return (one - z) * 0.5;
+        }
+        let tail = T::sum_products(&[(k2 * 2., [t, v, one - v])]) / (r * (r + angle.abs()));
+        return if angle.val() > 0. { tail } else { one - tail };
+    }
+    // Near the diagonal the linear part (u+v)/2 is exact. Separate it
+    // from the square root to retain zero odd partials at the center.
+    if centered {
+        let e = t - 1.;
+        return (u + v) * 0.5 + (one / e - r * (T::from_f64(scale) / e)) * 0.5;
+    }
+    // Rationalize the small cell. Reflect just one margin under strong
+    // dependence so both the margin gap and the off-diagonal mass survive.
+    let cell = |a: T, b: T, gap: T, weight: T, other: T| {
+        let s = T::sum_products(&[(k, [gap, other]), (k, [weight, a]), (k, [weight, b])]);
+        T::sum_products(&[(k * 2., [weight, a, b])]) / (r + s)
+    };
+    if t.val() * u.val().max(v.val()) > 1. {
+        let (lo, hi) = if u.val() <= v.val() { (u, v) } else { (v, u) };
+        lo - cell(lo, one - hi, hi - lo, one, t)
+    } else if p.val() >= 0. {
+        cell(u, v, p, t, one)
+    } else {
+        cell(one - u, one - v, -p, t, one) - p
+    }
+}
+
 // Right Taylor expansion of the odds equation off its θ=0 support.
 fn zero_odds<T: Real>(
     [u, v, t]: [T; 3],
@@ -308,6 +361,12 @@ fn zero_odds<T: Real>(
     };
     if ![u, v, t].iter().any(Real::has_nonzero_derivative_lanes) {
         return Ok(T::from_f64(val));
+    }
+    if T::derivative_order() > 2 {
+        return Ok(crate::copulas::at_value(
+            val,
+            nested([u, v, t], conditional),
+        ));
     }
     let s = f64::from(p < 0.);
     let ir = w(1.) / p.abs();
@@ -386,7 +445,7 @@ impl<T: Real> PlackettCopula<T> {
             u = clamp_prob_closed(u).ok_or(MathError::NonFiniteEvaluation)?;
             v = clamp_prob_closed(v).ok_or(MathError::NonFiniteEvaluation)?;
         }
-        let p = lower_gap(u.val(), v.val());
+        let p = -crate::copulas::support_gap(u.val(), v.val());
         let args = [u, v, t];
         let out = if t.val() == 0. {
             zero_odds(args, p, h, checked)?
@@ -408,7 +467,9 @@ impl<T: Real> PlackettCopula<T> {
                     geo.mass()
                 }
             });
-            if active {
+            if active && T::derivative_order() > 2 {
+                crate::copulas::at_value(val, nested(args, h))
+            } else if active {
                 geo.jet(args, val, h)
             } else {
                 T::from_f64(val)

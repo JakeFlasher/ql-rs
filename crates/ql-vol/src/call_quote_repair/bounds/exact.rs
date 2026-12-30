@@ -1,6 +1,6 @@
 //! Complete strips fix both laws by call-spread differences. In three cases
 //! the martingale constraint also determines the entire coupling.
-use super::super::strip_masses;
+use super::super::{calendar_spreads, strip_masses};
 use super::{
     CallBandBounds, CallBandOptimum, CallQuoteSlice, Coeff, Infeasible, Numerical, TransportError,
     sum_products,
@@ -57,30 +57,16 @@ pub(super) fn bounds(
         return Ok(None);
     };
     // Two rounded quotients can agree even when the earlier call is dearer.
-    let scale = Coeff::from_f64(1.) / first.forward / last.forward;
     let mut same = true;
-    for (a, b) in first.quotes.iter().zip(&last.quotes) {
-        if a.bid == first.forward - a.strike && b.bid == last.forward - b.strike {
-            continue;
-        }
-        let early = (scale, [a.bid, last.forward]);
-        let late = (-scale, [b.bid, first.forward]);
-        let diff = sum_products(&[early, late]);
-        if diff > 0. {
-            // F*x rounds in contract units. An earlier call at a slightly
-            // lower normalized strike may cost more by the strike gap.
-            if sum_products(&[
-                early,
-                late,
-                (scale, [a.strike, last.forward]),
-                (-scale, [b.strike, first.forward]),
-            ]) > 0.
-            {
+    for (&a, &b) in first.quotes.iter().zip(&last.quotes) {
+        let (call, put) = calendar_spreads(first.forward, a, last.forward, b);
+        if call > 0. {
+            if put > 0. {
                 return Err(Infeasible);
             }
             return Ok(None);
         }
-        same &= diff == 0.;
+        same &= call == 0.;
     }
     let n = grid.len();
     let law = if let Some(k) = grid

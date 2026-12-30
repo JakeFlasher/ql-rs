@@ -497,3 +497,56 @@ fn vv_barrier_exact_jet_ad_dual_dual2_tape_and_near_barrier_stability() {
     assert!(nb_ad.knock_out.val.is_finite() && nb_ad.knock_out.d[0].is_finite());
     near(nb_ad.knock_out.d[0], nb_fd, 1e-5);
 }
+
+#[test]
+fn remote_single_barrier_preserves_both_the_knock_in_and_external_target_delta() {
+    let c = Dual::<1>::from_value;
+    let a = FxVvAnchors::from_strikes(
+        c(1.),
+        c(1.),
+        c(1.),
+        1.,
+        [0.92, 1., 1.08].map(c),
+        [c(0.1); 3],
+    )
+    .unwrap();
+    for up in [false, true] {
+        let eta = if up { 1. } else { -1. };
+        let barrier = f64::exp(eta);
+        // Reflection under the domestic measure. The endpoint and its image
+        // both contribute to the first-touch probability by expiry.
+        let touch = (-10. - eta * 0.05).norm_cdf() + (-eta).exp() * (-10. + eta * 0.05).norm_cdf();
+        for call in [true, false] {
+            let target = a
+                .vanilla_price(
+                    c(1.),
+                    if call {
+                        FxOptionSide::Call
+                    } else {
+                        FxOptionSide::Put
+                    },
+                )
+                .unwrap()
+                .val;
+            let value = price_fx_vv_barrier(
+                &a,
+                FxVvBarrier {
+                    strike: c(1.),
+                    barrier: c(barrier),
+                    external_vanilla: Some(Dual::variable(target, 0)),
+                    ..opt(up, call)
+                },
+            )
+            .unwrap();
+            // Discounted asset and strike image moments, computed at 95 digits.
+            let expected = if up == call {
+                1.586321570543987e-23
+            } else {
+                1.368309454841589e-91
+            };
+            near(value.knock_in.val / expected, 1., 5e-11);
+            near(value.knock_in.d[0] / touch, 1., 2e-12);
+            near(value.knock_out.val + value.knock_in.val, target, 1e-15);
+        }
+    }
+}

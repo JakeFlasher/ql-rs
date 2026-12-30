@@ -1,7 +1,7 @@
 use super::BitsetCalendar;
 use std::sync::Arc;
 
-// Additional weekday closures (MMDD) announced for each exchange year.
+// Additional NSE Clearing capital market settlement holidays (MMDD).
 #[rustfmt::skip]
 const EXTRA: &[&[u16]] = &[
     &[121, 907, 1012, 1101, 1103, 1115], // 2005
@@ -26,11 +26,11 @@ const EXTRA: &[&[u16]] = &[
     &[122, 219, 308, 325, 401, 409, 411, 417, 520, 523, 617, 717, 916, 918, 1101, 1115, 1120], // 2024
     &[219, 226, 314, 331, 401, 410, 512, 827, 905, 908, 1021, 1022, 1105], // 2025
     &[115, 219, 303, 319, 326, 331, 401, 528, 626, 826, 914, 1020, 1110, 1124], // 2026
+    &[219, 310, 322, 401, 407, 415, 419, 517, 520, 616, 1029], // 2027
 ];
 
 impl BitsetCalendar {
-    /// India NSE clearing calendar. One-off market
-    /// closures are included for 2005–2026; lunar dates are not extrapolated.
+    /// India NSE clearing calendar. Additional settlement holidays cover 2005–2027.
     pub fn india_nse() -> Self {
         let mut c = Self::weekend_only();
         c.name = Arc::from("National Stock Exchange of India");
@@ -40,11 +40,7 @@ impl BitsetCalendar {
             }
             c.add_easter(y, -2);
         }
-        for (n, dates) in EXTRA.iter().enumerate() {
-            for &md in *dates {
-                c.add_fixed(2005 + n as i32, (md / 100) as u8, (md % 100) as u8);
-            }
-        }
+        c.apply_year_dates((2005, EXTRA), false);
         c
     }
 }

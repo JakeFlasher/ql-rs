@@ -1,4 +1,4 @@
-use ql_ad::{Dual, Dual2, Real, TapeScope};
+use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
 use ql_curves::{
     CalibratedCurveSystem, DiscountCurveSlice, FlatForwardCurve, SingleCurveHelper,
     SwapValuationDates, YieldTermStructure, bootstrap_piecewise_curve_helpers,
@@ -9,12 +9,12 @@ use ql_fixed_income::{
     DatedCpiLinkerQuote, bootstrap_cpi_curve_from_linkers,
 };
 use ql_inflation::{
-    CpiInterpolation, DatedMultiplicativeSeasonality, DatedZciis, DatedZciisRateHelper,
-    DatedZciisTerms, MonthlyCpiHistory, MonthlyCpiIndex, MonthlyZciisCalibration,
-    MonthlyZciisMarket, MonthlyZeroCurve, MonthlyZeroExtrapolation, MonthlyZeroPillar,
-    MonthlyZeroTerms, ZciisSide, cpi_month_offset,
+    CpiInterpolation, DatedCpiError, DatedMultiplicativeSeasonality, DatedZciis,
+    DatedZciisRateHelper, DatedZciisTerms, MonthlyCpiHistory, MonthlyCpiIndex,
+    MonthlyZciisCalibration, MonthlyZciisMarket, MonthlyZeroCurve, MonthlyZeroExtrapolation,
+    MonthlyZeroPillar, MonthlyZeroTerms, ZciisSide, cpi_month_offset,
 };
-use ql_instruments::{DatedBondPrice, FixedBondPayments};
+use ql_instruments::{DatedBondPrice, DatedFixedBondError, FixedBondPayments};
 use ql_time::{
     BitsetCalendar,
     BusinessDayConvention::{Following, ModifiedFollowing, Unadjusted},
@@ -149,6 +149,239 @@ fn make_uk_linker(
         },
     )
     .unwrap()
+}
+
+fn short_linker(issue_date: Date, maturity: Date, ex_days: Option<u32>) -> DatedCpiBond {
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let tenor = Period::Months(6);
+    let schedule = ScheduleBuilder::new(d(2024, 1, 1), maturity, tenor, cal.clone())
+        .convention(Unadjusted)
+        .termination_convention(Unadjusted)
+        .rule(DateGenerationRule::Forward)
+        .try_build()
+        .unwrap();
+    DatedCpiBond::from_schedule(
+        &schedule,
+        tenor,
+        FixedBondPayments {
+            calendar: &cal,
+            convention: Following,
+            payment_lag_days: 0,
+            ex_coupon_days: ex_days.map(|n| (cal.as_ref(), n)),
+            redemption_per_100: 100.,
+        },
+        DatedCpiBondTerms {
+            issue_date,
+            index: MonthlyCpiIndex::uk_rpi(),
+            face: 100.,
+            base_cpi: 100.,
+            real_coupon_rate: 0.04,
+            accrual_clock: DayCounter::Thirty360Euro,
+            observation_lag_months: 3,
+            interpolation: CpiInterpolation::Flat,
+            principal: CpiBondPrincipal::Full,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn real_curve_settlement_uses_the_contractual_issue_date() {
+    let history = MonthlyCpiHistory::empty(&MonthlyCpiIndex::uk_rpi());
+    let settle = |issue, settlement| {
+        let bond = short_linker(issue, d(2024, 7, 1), None);
+        DatedCpiBondCurveHelper::try_new_real_curve(
+            &bond,
+            settlement,
+            settlement,
+            DayCounter::Act365Fixed,
+            &history,
+            None,
+            CpiBondMarketQuote::Real(DatedBondPrice::Clean(102.)),
+        )?
+        .implied_quote(&FlatForwardCurve::new(settlement, 0.))
+    };
+    assert_eq!(
+        settle(d(2024, 1, 15), d(2024, 1, 4)),
+        Err(CpiBondHelperError::FixedBond(
+            DatedFixedBondError::NotTradable
+        )),
+    );
+    // Issued before the first accrual starts, with no accrued interest yet.
+    near(
+        settle(d(2023, 12, 15), d(2023, 12, 20)).unwrap(),
+        102.,
+        1e-13,
+    );
+}
+
+#[test]
+fn settlement_quotes_require_only_their_own_cpi_observations() {
+    use CpiBondMarketQuote::{Nominal, Real};
+    use DatedBondPrice::{Clean, Dirty};
+    let idx = MonthlyCpiIndex::uk_rpi();
+    let dc = DayCounter::Act365Fixed;
+    let today = d(2024, 6, 20);
+    let settlement = d(2024, 6, 27);
+    let discount = FlatForwardCurve::new(today, 0.);
+    let cpi = MonthlyZeroCurve::new(
+        MonthlyZeroTerms {
+            reference_date: today,
+            base_month: d(2024, 5, 1),
+            base_cpi: 120.,
+            clock: dc.clone(),
+            seasonality: None,
+            extrapolation: MonthlyZeroExtrapolation::Reject,
+        },
+        vec![d(2024, 5, 1), d(2024, 9, 1)],
+        vec![0., 0.],
+    )
+    .unwrap();
+    let prices = |bond: &DatedCpiBond, history: &MonthlyCpiHistory, quote| {
+        let frozen = DatedCpiBondCurveHelper::try_new(
+            bond,
+            today,
+            settlement,
+            dc.clone(),
+            history,
+            Some(&cpi),
+            quote,
+        )
+        .and_then(|h| h.implied_quote(&discount));
+        let linker =
+            DatedCpiLinkerQuote::new(bond.clone(), settlement, quote, MonthlyZeroPillar::LastUsed)
+                .unwrap()
+                .implied_quote(&cpi, today, history, &discount, &dc);
+        [frozen, linker]
+    };
+    let bullet = short_linker(d(2024, 1, 1), d(2024, 7, 1), None);
+    let april = MonthlyCpiHistory::try_new(&idx, vec![(d(2024, 4, 1), 120.)]).unwrap();
+    // April determines both payment amounts. March only affects accrued or real conversion.
+    for p in prices(&bullet, &april, Nominal(Dirty(100.))) {
+        near(p.unwrap(), 122.4, 1e-13);
+    }
+    let missing = |m| {
+        std::array::from_fn(|_| {
+            Err(CpiBondHelperError::Cpi(DatedCpiError::MissingFixing(d(
+                2024, m, 1,
+            ))))
+        })
+    };
+    for q in [Nominal(Clean(100.)), Real(Clean(100.)), Real(Dirty(100.))] {
+        assert_eq!(prices(&bullet, &april, q), missing(3));
+    }
+    let march = MonthlyCpiHistory::try_new(&idx, vec![(d(2024, 3, 1), 117.)]).unwrap();
+    assert_eq!(prices(&bullet, &march, Nominal(Dirty(100.))), missing(4));
+
+    // The July coupon detached between valuation and settlement. Only the
+    // five-month December stub and principal belong to the buyer.
+    let detached = short_linker(d(2024, 1, 1), d(2024, 12, 1), Some(5));
+    let dirty = 1.2 * (100. + 4. * 5. / 12.);
+    let clean = dirty + 1.17 * 4. * 4. / 360.;
+    for (q, expected) in [
+        (Nominal(Dirty(100.)), dirty),
+        (Nominal(Clean(100.)), clean),
+        (Real(Dirty(100.)), dirty / 1.17),
+        (Real(Clean(100.)), clean / 1.17),
+    ] {
+        for p in prices(&detached, &march, q) {
+            near(p.unwrap(), expected, 1e-13);
+        }
+    }
+}
+
+#[test]
+fn linker_calibration_tape_excludes_primal_trials() {
+    let today = d(2024, 2, 1);
+    let base = d(2024, 1, 1);
+    let maturity = d(2024, 7, 1);
+    let dc = DayCounter::Act365Fixed;
+    let bond = short_linker(base, maturity, None);
+    let history = MonthlyCpiHistory::try_new(
+        &MonthlyCpiIndex::uk_rpi(),
+        vec![(d(2023, 11, 1), 99.), (base, 100.)],
+    )
+    .unwrap();
+    let t = f64::from(d(2024, 4, 1) - base) / 365.;
+    let pay = f64::from(maturity - today) / 365.;
+    let run = |z: f64, active| {
+        let _scope = TapeScope::guard();
+        let q = 102. * (1. + z).powf(t) * (-0.03 * pay).exp();
+        let price = TapeScope::with_active(|t| t.input(q));
+        let rate = if active {
+            TapeScope::with_active(|t| t.input(0.03))
+        } else {
+            TapeVar::from_f64(0.03)
+        };
+        let helper = DatedCpiLinkerQuote::new(
+            bond.clone(),
+            today,
+            CpiBondMarketQuote::Nominal(DatedBondPrice::Dirty(price)),
+            MonthlyZeroPillar::LastUsed,
+        )
+        .unwrap();
+        let curve = bootstrap_cpi_curve_from_linkers(
+            MonthlyZeroTerms {
+                reference_date: today,
+                base_month: base,
+                base_cpi: 100.,
+                clock: dc.clone(),
+                seasonality: None,
+                extrapolation: MonthlyZeroExtrapolation::Reject,
+            },
+            today,
+            &history,
+            &FlatForwardCurve::new(today, rate),
+            &dc,
+            &[helper],
+            None,
+        )
+        .unwrap();
+        let fitted = curve.rates()[1];
+        near(fitted.val(), z, 1e-12);
+        let g = TapeScope::gradient_from(fitted);
+        near(g.gradient(price), (1. + z) / (q * t), 1e-12);
+        if active {
+            near(g.gradient(rate), (1. + z) * pay / t, 1e-12);
+        }
+        TapeScope::with_active(|t| t.len())
+    };
+    for active in [false, true] {
+        assert_eq!(run(0.02, active), run(0.10, active));
+    }
+}
+
+#[test]
+fn real_linker_at_the_curve_origin_has_unit_settlement_discount() {
+    let (today, cal, idx, history, _) = uk_2010_market();
+    let bond = make_uk_linker(
+        &cal,
+        &idx,
+        d(2008, 12, 15),
+        d(2011, 12, 15),
+        212.9,
+        0.,
+        CpiInterpolation::Flat,
+    );
+    let dc = DayCounter::Act360IncludeLast;
+    let helper = DatedCpiBondCurveHelper::try_new_real_curve(
+        &bond,
+        today,
+        today,
+        dc,
+        &history,
+        None,
+        CpiBondMarketQuote::Real(DatedBondPrice::Dirty(100.)),
+    )
+    .unwrap();
+    let rate = Dual::<1>::variable(0.04, 0);
+    let curve = FlatForwardCurve::new(today, rate);
+    let t = helper.pillar_time(today);
+    let expected = 100. * (-rate.val * t).exp();
+    let price = helper.implied_quote(&curve).unwrap();
+    near(price.val, expected, 3e-14);
+    near(price.d[0], -t * expected, 6e-14);
+    assert_eq!(helper.pillar_time(helper.latest_payment_date()), 0.);
 }
 
 #[test]
@@ -820,4 +1053,24 @@ fn bootstrap_cpi_curve_from_linkers_reprices_and_lifts_dual_dual2_and_tapevar() 
         + eval_f64(-hq, 0.0, nom_rate - hr))
         / (4.0 * hq * hr);
     near(jet2.d2[0][2], fd_cross_q1_r, 1e-4);
+}
+
+#[test]
+fn real_quote_converts_small_index_ratios_before_scaling_to_points() {
+    let a = d(2024, 6, 25);
+    let bond = short_linker(d(2024, 1, 1), d(2024, 7, 1), None);
+    let h = MonthlyCpiHistory::try_new(
+        &bond.terms().index,
+        vec![(d(2024, 3, 1), 1e-305), (d(2024, 4, 1), 1e-305)],
+    )
+    .unwrap();
+    let quote = CpiBondMarketQuote::Real(DatedBondPrice::Dirty(102.));
+    let dc = DayCounter::Act365Fixed;
+    let flat = FlatForwardCurve::new(a, 0.);
+    let nominal =
+        DatedCpiBondCurveHelper::try_new(&bond, a, a, dc.clone(), &h, None, quote).unwrap();
+    let real =
+        DatedCpiBondCurveHelper::try_new_real_curve(&bond, a, a, dc, &h, None, quote).unwrap();
+    near(nominal.implied_quote(&flat).unwrap(), 102., 2e-13);
+    near(real.implied_quote(&flat).unwrap(), 102., 2e-13);
 }

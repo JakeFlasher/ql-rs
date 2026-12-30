@@ -25,14 +25,16 @@
 //!   split into diagonal pure gamma and off-diagonal cross gamma
 //! - Unexplained P&L: $\varepsilon = \mathrm{PnL}_{\text{clean}} - (\mathrm{PnL}_{\Delta} + \mathrm{PnL}_{\Gamma}) = O(\|\Delta q\|^3)$.
 
-use nalgebra::{DMatrix, DVector, LU};
-use ql_ad::{Dual, Dual2, Real, ScaledJetCoeff, TapeScope};
+use crate::risk_measures::dot;
+use nalgebra::DMatrix;
+use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real, ScaledJetCoeff, TapeScope};
 use ql_credit::{CreditDefaultSwap, IsdaCdsEngine, ProtectionSide, SurvivalProbabilityCurve};
 use ql_curves::{
     DepositInstrument, DiscountCurve, DiscountedIrsMultiHelper, FraInstrument, IrsSwapInstrument,
     MultiCurveSystem, OisSwapInstrument, TenorBasisMultiHelper, YieldTermStructure,
 };
 use ql_instruments::DatedOvernightFutureRateHelper;
+use ql_math::sample_moments::OrderedSum;
 use ql_time::{Date, DayCounter, Frequency};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1180,36 +1182,24 @@ pub struct ParCdsInstrument {
 impl ParCdsInstrument {
     /// Build a standard quarterly par CDS matching `ql_credit::SurvivalProbabilityCurve::bootstrap_quotes`.
     pub fn quarterly(maturity_years: f64, recovery_rate: f64) -> Result<Self, ParSensitivityError> {
-        if !maturity_years.is_finite() || maturity_years <= 0.0 {
-            return Err(ParSensitivityError::InvalidInstrument(
-                "ParCds maturity_years must be finite and positive".into(),
-            ));
-        }
-        if !recovery_rate.is_finite() || !(0.0..1.0).contains(&recovery_rate) {
+        if !(0.0..1.0).contains(&recovery_rate) {
             return Err(ParSensitivityError::InvalidInstrument(
                 "ParCds recovery_rate must be finite and in [0, 1)".into(),
             ));
         }
-        let n_exact = maturity_years * 4.0;
-        let mut payment_times = Vec::new();
-        let mut accrual_fractions = Vec::new();
-        if (n_exact - n_exact.round()).abs() <= 1e-10 && n_exact.round() >= 1.0 {
-            let n = n_exact.round() as usize;
-            payment_times.reserve(n);
-            accrual_fractions.reserve(n);
-            for i in 1..=n {
-                payment_times.push(i as f64 * 0.25);
-                accrual_fractions.push(0.25);
-            }
-        } else {
-            let mut prev = 0.0;
-            while prev + 1e-12 < maturity_years {
-                let next = (prev + 0.25).min(maturity_years);
-                payment_times.push(next);
-                accrual_fractions.push(next - prev);
-                prev = next;
-            }
-        }
+        let payment_times =
+            ql_credit::quarterly_cds_payment_times(maturity_years).map_err(|_| {
+                ParSensitivityError::InvalidInstrument("invalid quarterly CDS horizon".into())
+            })?;
+        let mut previous = 0.;
+        let accrual_fractions = payment_times
+            .iter()
+            .map(|&t| {
+                let dt = t - previous;
+                previous = t;
+                dt
+            })
+            .collect();
         Ok(Self {
             payment_times,
             accrual_fractions,
@@ -1283,21 +1273,131 @@ impl ParCdsInstrument {
 #[derive(Clone, Debug)]
 pub struct ZeroToParConverter {
     jacobian: DMatrix<f64>,
-    regularized_jacobian: DMatrix<f64>,
     inverse_jacobian: DMatrix<f64>,
+    system: IftSystemSensitivity,
     base_par_rates: Vec<f64>,
     regularization: ParJacobianRegularization,
     regularized_indices: Vec<usize>,
     condition_number_inf: f64,
 }
 
-fn matrix_inf_norm(m: &DMatrix<f64>) -> f64 {
-    let mut max_row = 0.0_f64;
-    for r in 0..m.nrows() {
-        let row_sum: f64 = (0..m.ncols()).map(|c| m[(r, c)].abs()).sum();
-        max_row = max_row.max(row_sum);
+// A compensated product sum for ordinary marks. Severe cancellation
+// (condition above 1/sqrt(epsilon)) retries the original products with
+// the same wide accumulator as active risk and extreme exponents.
+#[derive(Clone, Copy, Default)]
+struct CashProducts {
+    cash: OrderedSum<f64>,
+    gross: f64,
+}
+
+impl CashProducts {
+    #[inline]
+    fn product(&mut self, a: f64, b: f64, c: f64) {
+        let ab = a * b;
+        let p = ab * c;
+        let low = a.mul_add(b, -ab) * c + ab.mul_add(c, -p);
+        self.cash.add_pair(p, low);
+        self.gross += p.abs();
     }
-    max_row
+
+    fn plus(mut self, other: Self) -> Self {
+        let (hi, lo) = other.cash.split_value();
+        self.cash.add_pair(hi, lo);
+        self.gross += other.gross;
+        self
+    }
+
+    fn value(self) -> Option<f64> {
+        let (hi, lo) = self.cash.split_value();
+        let v = hi + lo;
+        (v.is_finite() && v.abs() >= f64::EPSILON.sqrt() * self.gross).then_some(v)
+    }
+}
+
+fn scaled_matrix_vector(m: &DMatrix<f64>, x: &[f64], transpose: bool) -> Vec<f64> {
+    let mut terms = Vec::new();
+    let one = ScaledJetCoeff::from_f64(1.);
+    (0..x.len())
+        .map(|i| {
+            let at = |j| m[if transpose { (j, i) } else { (i, j) }];
+            // Keep the usual dot when its forward-error bound is small.
+            let (mut value, mut gross) = (0.0, 0.0);
+            for (j, &v) in x.iter().enumerate() {
+                let p = at(j) * v;
+                value += p;
+                gross += p.abs();
+            }
+            if value.is_normal() && value.abs() >= gross * (x.len() as f64 * f64::EPSILON / 2e-13) {
+                return value;
+            }
+            let mut sum = CashProducts::default();
+            for (j, &v) in x.iter().enumerate() {
+                let a = at(j);
+                if a != 0. && v != 0. {
+                    if !(a * v).is_normal() {
+                        sum.gross = f64::INFINITY;
+                        break;
+                    }
+                    sum.product(a, v, 1.);
+                }
+            }
+            sum.value().unwrap_or_else(|| {
+                terms.clear();
+                terms.extend(x.iter().enumerate().map(|(j, &v)| (one, [at(j), v])));
+                ql_ad::sum_products(&terms)
+            })
+        })
+        .collect()
+}
+
+fn inverse_residual_ok(j: &DMatrix<f64>, inverse: &DMatrix<f64>) -> bool {
+    if inverse.iter().any(|x| !x.is_finite()) {
+        return false;
+    }
+    let mut residual = j * inverse;
+    for i in 0..j.nrows() {
+        residual[(i, i)] -= 1.;
+    }
+    residual.iter().all(|x| x.abs() <= 1e-4)
+}
+
+// The shared IFT also supports least squares. Require an actual inverse
+// in comparable quote units, (D⁻¹J)(J⁻¹D) ≈ I. Scale each complete
+// product because either intermediate matrix can exceed binary64.
+fn equilibrated_inverse_ok(j: &DMatrix<f64>, inverse: &DMatrix<f64>) -> bool {
+    let n = j.nrows();
+    let scales: Vec<_> = j.row_iter().map(|row| row.amax()).collect();
+    if scales.contains(&0.) || inverse.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let mut terms = Vec::with_capacity(n);
+    (0..n).all(|i| {
+        (0..n).all(|k| {
+            let factor = ScaledJetCoeff::from_f64(scales[k]) / scales[i];
+            terms.clear();
+            terms.extend((0..n).map(|p| (factor, [j[(i, p)], inverse[(p, k)]])));
+            let v = ql_ad::sum_products(&terms);
+            (v - f64::from(i == k)).abs() <= 1e-4
+        })
+    })
+}
+
+fn matrix_inf_norm(m: &DMatrix<f64>) -> ScaledJetCoeff {
+    let mut norm = ScaledJetCoeff::ZERO;
+    for r in 0..m.nrows() {
+        let terms = || (0..m.ncols()).map(|c| m[(r, c)].abs());
+        let ordinary = terms().sum::<f64>();
+        let row = if ordinary.is_finite() {
+            ScaledJetCoeff::from_f64(ordinary)
+        } else {
+            // An unrepresentable row norm may still yield a finite condition number.
+            terms().fold(ScaledJetCoeff::ZERO, |s, v| s + ScaledJetCoeff::from_f64(v))
+        };
+        if (row - norm).hi > 0. {
+            norm = row;
+        }
+    }
+    norm
 }
 
 fn validate_discount_curves(curves: &[DiscountCurve<f64>]) -> Result<usize, ParSensitivityError> {
@@ -1384,32 +1484,32 @@ impl ZeroToParConverter {
         let min_abs_diag = (0..n)
             .map(|i| regularized[(i, i)].abs())
             .fold(f64::INFINITY, f64::min);
-        let lu = LU::new(regularized.clone());
-        let inverse_jacobian = lu
+        let singular = || ParSensitivityError::SingularJacobian { min_abs_diag };
+        if regularized.iter().any(|x| !x.is_finite()) {
+            return Err(singular());
+        }
+        // J dz − dc = 0. Cache the primal and adjoint factorizations
+        // once and retain the inverse for reporting and extreme units.
+        let system = IftSystemSensitivity::new(regularized, -DMatrix::identity(n, n));
+        let j = &system.j_theta;
+        let inverse_jacobian = if let Some(inverse) = system
+            .lu
             .try_inverse()
-            .ok_or(ParSensitivityError::SingularJacobian { min_abs_diag })?;
-        if inverse_jacobian.iter().any(|x| !x.is_finite()) {
-            return Err(ParSensitivityError::SingularJacobian { min_abs_diag });
-        }
-
-        // Verify numerical invertibility via residual check ||J * J^{-1} - I||_inf.
-        let prod = &regularized * &inverse_jacobian;
-        let mut max_err = 0.0_f64;
-        for r in 0..n {
-            for c in 0..n {
-                let target = if r == c { 1.0 } else { 0.0 };
-                max_err = max_err.max((prod[(r, c)] - target).abs());
+            .filter(|x| inverse_residual_ok(j, x))
+        {
+            inverse
+        } else {
+            let inverse = system.jacobian_dtheta_dq();
+            if !equilibrated_inverse_ok(j, &inverse) {
+                return Err(singular());
             }
-        }
-        if !max_err.is_finite() || max_err > 1e-4 {
-            return Err(ParSensitivityError::SingularJacobian { min_abs_diag });
-        }
-
+            inverse
+        };
         let condition_number_inf =
-            matrix_inf_norm(&regularized) * matrix_inf_norm(&inverse_jacobian);
+            (matrix_inf_norm(j) * matrix_inf_norm(&inverse_jacobian)).to_f64();
         Ok(Self {
+            system,
             jacobian,
-            regularized_jacobian: regularized,
             inverse_jacobian,
             base_par_rates,
             regularization,
@@ -1488,12 +1588,18 @@ impl ZeroToParConverter {
     }
 
     /// Build a multi-curve IR [`ZeroToParConverter`] directly from a calibrated
-    /// [`MultiCurveSystem`].
+    /// [`MultiCurveSystem`]. For independently shifted curves, use
+    /// [`Self::from_discount_curves`].
     pub fn from_multicurve_system(
         system: &MultiCurveSystem,
         instruments: &[ParCurveInstrument],
         regularization: ParJacobianRegularization,
     ) -> Result<Self, ParSensitivityError> {
+        if !system.matches_snapshot() {
+            return Err(ParSensitivityError::Curve(
+                "multi-curve system changed after calibration".into(),
+            ));
+        }
         Self::from_discount_curves(&system.curves, instruments, regularization)
     }
 
@@ -1507,24 +1613,7 @@ impl ZeroToParConverter {
         regularization: ParJacobianRegularization,
     ) -> Result<Self, ParSensitivityError> {
         let _ = validate_discount_curves(std::slice::from_ref(discount))?;
-        let n = credit.pillar_times.len();
-        if n == 0 || n != credit.hazard_rates.len() {
-            return Err(ParSensitivityError::EmptySystem);
-        }
-        if credit
-            .pillar_times
-            .iter()
-            .any(|t| !t.is_finite() || *t <= 0.0)
-            || credit.pillar_times.windows(2).any(|w| w[1] <= w[0])
-            || credit
-                .hazard_rates
-                .iter()
-                .any(|h| !h.is_finite() || *h < 0.0)
-        {
-            return Err(ParSensitivityError::Credit(
-                "invalid survival curve pillar times or hazard rates".into(),
-            ));
-        }
+        let n = validate_credit_curve(credit)?;
         if instruments.len() != n {
             return Err(ParSensitivityError::DimensionMismatch {
                 expected: n,
@@ -1605,7 +1694,7 @@ impl ZeroToParConverter {
     /// Regularized $N \times N$ Jacobian $\tilde{J}$ used for inversion.
     #[inline]
     pub fn regularized_jacobian(&self) -> &DMatrix<f64> {
-        &self.regularized_jacobian
+        &self.system.j_theta
     }
 
     /// Inverse Jacobian $\tilde{J}^{-1}$ mapping par rate shifts to zero shifts:
@@ -1646,6 +1735,22 @@ impl ZeroToParConverter {
         self.condition_number_inf
     }
 
+    fn solve(&self, rhs: &[f64], transpose: bool) -> Vec<f64> {
+        if self.system.has_reliable_pivots() {
+            if transpose {
+                self.system.vjp(rhs)
+            } else {
+                self.system.jvp(rhs)
+            }
+        } else {
+            scaled_matrix_vector(&self.inverse_jacobian, rhs, transpose)
+        }
+    }
+
+    fn multiply(&self, rhs: &[f64], transpose: bool) -> Vec<f64> {
+        scaled_matrix_vector(self.regularized_jacobian(), rhs, transpose)
+    }
+
     /// Forward zero-to-par sensitivity conversion:
     /// $$\delta_{\text{par}} = \tilde{J}^{-T} \delta_{\text{zero}}.$$
     pub fn convert_zero_to_par(
@@ -1662,14 +1767,11 @@ impl ZeroToParConverter {
         if zero_sensitivities.iter().any(|x| !x.is_finite()) {
             return Err(ParSensitivityError::NonFiniteValue("zero_sensitivities"));
         }
-        let rhs = DVector::from_column_slice(zero_sensitivities);
-        let par = LU::new(self.regularized_jacobian.transpose())
-            .solve(&rhs)
-            .unwrap_or_else(|| self.inverse_jacobian.transpose() * &rhs);
+        let par = self.solve(zero_sensitivities, true);
         if par.iter().any(|x| !x.is_finite()) {
             return Err(ParSensitivityError::NonFiniteValue("par_sensitivities"));
         }
-        Ok(par.iter().copied().collect())
+        Ok(par)
     }
 
     /// ORE `ParSensitivityConverter::convertSensitivity` with distinct zero and par shift sizes:
@@ -1681,14 +1783,16 @@ impl ZeroToParConverter {
         par_shifts: &[f64],
     ) -> Result<Vec<f64>, ParSensitivityError> {
         let n = self.dim();
-        if zero_sensitivities.len() != n || zero_shifts.len() != n || par_shifts.len() != n {
-            return Err(ParSensitivityError::DimensionMismatch {
-                expected: n,
-                actual: zero_sensitivities
-                    .len()
-                    .max(zero_shifts.len())
-                    .max(par_shifts.len()),
-            });
+        for values in [zero_sensitivities, zero_shifts, par_shifts] {
+            if values.len() != n {
+                return Err(ParSensitivityError::DimensionMismatch {
+                    expected: n,
+                    actual: values.len(),
+                });
+            }
+        }
+        if zero_sensitivities.iter().any(|s| !s.is_finite()) {
+            return Err(ParSensitivityError::NonFiniteValue("zero_sensitivities"));
         }
         if zero_shifts.iter().any(|s| !s.is_finite() || *s <= 0.0)
             || par_shifts.iter().any(|s| !s.is_finite() || *s <= 0.0)
@@ -1702,11 +1806,42 @@ impl ZeroToParConverter {
             .zip(zero_shifts.iter())
             .map(|(&sensi, &dz)| sensi / dz)
             .collect();
-        let mut par_derivs = self.convert_zero_to_par(&zero_derivs)?;
-        for (p, &dc) in par_derivs.iter_mut().zip(par_shifts.iter()) {
-            *p *= dc;
+        if zero_derivs
+            .iter()
+            .zip(zero_sensitivities)
+            .all(|(d, x)| d.is_normal() || *x == 0.)
+            && let Ok(mut par) = self.convert_zero_to_par(&zero_derivs)
+            // A zero from a tiny solve can become representable after multiplying by dc.
+            && par.iter().zip(par_shifts).all(|(v,dc)| v.is_normal() || (*v == 0. && *dc <= 1.))
+        {
+            for (p, &dc) in par.iter_mut().zip(par_shifts) {
+                *p *= dc;
+            }
+            if par.iter().all(|p| p.is_finite()) {
+                return Ok(par);
+            }
         }
-        Ok(par_derivs)
+        // Keep both shift units in each term if dividing before the solve
+        // or scaling its result leaves the representable range.
+        let mut terms = Vec::with_capacity(n);
+        par_shifts
+            .iter()
+            .enumerate()
+            .map(|(i, &dc)| {
+                terms.clear();
+                terms.extend((0..n).map(|j| {
+                    (
+                        ScaledJetCoeff::from_f64(dc) / zero_shifts[j],
+                        [self.inverse_jacobian[(j, i)], zero_sensitivities[j]],
+                    )
+                }));
+                let value = ql_ad::sum_products(&terms);
+                value
+                    .is_finite()
+                    .then_some(value)
+                    .ok_or(ParSensitivityError::NonFiniteValue("par_sensitivities"))
+            })
+            .collect()
     }
 
     /// Inverse par-to-zero sensitivity conversion:
@@ -1725,12 +1860,11 @@ impl ZeroToParConverter {
         if par_sensitivities.iter().any(|x| !x.is_finite()) {
             return Err(ParSensitivityError::NonFiniteValue("par_sensitivities"));
         }
-        let p = DVector::from_column_slice(par_sensitivities);
-        let zero = self.regularized_jacobian.transpose() * p;
+        let zero = self.multiply(par_sensitivities, true);
         if zero.iter().any(|x| !x.is_finite()) {
             return Err(ParSensitivityError::NonFiniteValue("zero_sensitivities"));
         }
-        Ok(zero.iter().copied().collect())
+        Ok(zero)
     }
 
     /// Convert a par-rate stress scenario $\Delta c^{\text{par}}$ into equivalent first-order
@@ -1749,14 +1883,11 @@ impl ZeroToParConverter {
         if par_rate_shifts.iter().any(|x| !x.is_finite()) {
             return Err(ParSensitivityError::NonFiniteValue("par_rate_shifts"));
         }
-        let rhs = DVector::from_column_slice(par_rate_shifts);
-        let dz = LU::new(self.regularized_jacobian.clone())
-            .solve(&rhs)
-            .unwrap_or_else(|| &self.inverse_jacobian * &rhs);
+        let dz = self.solve(par_rate_shifts, false);
         if dz.iter().any(|x| !x.is_finite()) {
             return Err(ParSensitivityError::NonFiniteValue("zero_shifts"));
         }
-        Ok(dz.iter().copied().collect())
+        Ok(dz)
     }
 
     /// Map zero/hazard pillar shifts $\Delta z$ into first-order par-rate changes
@@ -1775,12 +1906,11 @@ impl ZeroToParConverter {
         if zero_shifts.iter().any(|x| !x.is_finite()) {
             return Err(ParSensitivityError::NonFiniteValue("zero_shifts"));
         }
-        let dz = DVector::from_column_slice(zero_shifts);
-        let dc = &self.regularized_jacobian * dz;
+        let dc = self.multiply(zero_shifts, false);
         if dc.iter().any(|x| !x.is_finite()) {
             return Err(ParSensitivityError::NonFiniteValue("par_rate_shifts"));
         }
-        Ok(dc.iter().copied().collect())
+        Ok(dc)
     }
 }
 
@@ -1791,27 +1921,7 @@ pub fn discount_to_zero_sensitivities(
     curves: &[DiscountCurve<f64>],
     discount_sensitivities: &[f64],
 ) -> Result<Vec<f64>, ParSensitivityError> {
-    let n = validate_discount_curves(curves)?;
-    if discount_sensitivities.len() != n {
-        return Err(ParSensitivityError::DimensionMismatch {
-            expected: n,
-            actual: discount_sensitivities.len(),
-        });
-    }
-    if discount_sensitivities.iter().any(|x| !x.is_finite()) {
-        return Err(ParSensitivityError::NonFiniteValue(
-            "discount_sensitivities",
-        ));
-    }
-    let mut out = Vec::with_capacity(n);
-    let mut idx = 0usize;
-    for curve in curves {
-        for (&t, &p) in curve.times.iter().zip(curve.discounts.iter()) {
-            out.push(-t * p * discount_sensitivities[idx]);
-            idx += 1;
-        }
-    }
-    Ok(out)
+    convert_discount_zero_units(curves, discount_sensitivities, false)
 }
 
 /// Convert continuously compounded zero-rate sensitivities $\partial V / \partial z_{c,k}$
@@ -1821,31 +1931,52 @@ pub fn zero_to_discount_sensitivities(
     curves: &[DiscountCurve<f64>],
     zero_sensitivities: &[f64],
 ) -> Result<Vec<f64>, ParSensitivityError> {
+    convert_discount_zero_units(curves, zero_sensitivities, true)
+}
+
+fn convert_discount_zero_units(
+    curves: &[DiscountCurve<f64>],
+    sensitivities: &[f64],
+    to_discount: bool,
+) -> Result<Vec<f64>, ParSensitivityError> {
     let n = validate_discount_curves(curves)?;
-    if zero_sensitivities.len() != n {
+    if sensitivities.len() != n {
         return Err(ParSensitivityError::DimensionMismatch {
             expected: n,
-            actual: zero_sensitivities.len(),
+            actual: sensitivities.len(),
         });
     }
-    if zero_sensitivities.iter().any(|x| !x.is_finite()) {
-        return Err(ParSensitivityError::NonFiniteValue("zero_sensitivities"));
-    }
-    let mut out = Vec::with_capacity(n);
-    let mut idx = 0usize;
-    for curve in curves {
-        for (&t, &p) in curve.times.iter().zip(curve.discounts.iter()) {
-            let v = -zero_sensitivities[idx] / (t * p);
-            if !v.is_finite() {
-                return Err(ParSensitivityError::NonFiniteValue(
-                    "discount_sensitivities",
-                ));
-            }
-            out.push(v);
-            idx += 1;
+    let kind = |discount| {
+        if discount {
+            "discount_sensitivities"
+        } else {
+            "zero_sensitivities"
         }
-    }
-    Ok(out)
+    };
+    curves
+        .iter()
+        .flat_map(|c| c.times.iter().zip(&c.discounts))
+        .zip(sensitivities)
+        .map(|((&t, &p), &s)| {
+            if !s.is_finite() {
+                return Err(ParSensitivityError::NonFiniteValue(kind(!to_discount)));
+            }
+            let unit = t * p;
+            let v = if unit.is_normal() {
+                if to_discount { -s / unit } else { -unit * s }
+            } else {
+                let unit = ScaledJetCoeff::from_f64(t) * p;
+                if to_discount {
+                    (-ScaledJetCoeff::from_f64(s) / unit).to_f64()
+                } else {
+                    (-unit * s).to_f64()
+                }
+            };
+            v.is_finite()
+                .then_some(v)
+                .ok_or(ParSensitivityError::NonFiniteValue(kind(to_discount)))
+        })
+        .collect()
 }
 
 /// Apply zero-rate pillar shifts $\Delta z_{c,k}$ to a slice of [`DiscountCurve`]s:
@@ -1869,7 +2000,15 @@ pub fn apply_zero_shifts_to_curves(
     for curve in curves {
         let mut shifted = Vec::with_capacity(curve.times.len());
         for (&t, &p) in curve.times.iter().zip(curve.discounts.iter()) {
-            let p_new = p * (-delta_z[idx] * t).exp();
+            let log_shift = -delta_z[idx] * t;
+            let growth = log_shift.exp();
+            let p_new = if growth.is_normal() {
+                p * growth
+            } else {
+                (ScaledJetCoeff::from_f64(p)
+                    * ql_math::scaled_math::scaled_exp(ScaledJetCoeff::from_f64(-delta_z[idx]) * t))
+                .to_f64()
+            };
             if !p_new.is_finite() || p_new <= 0.0 {
                 return Err(ParSensitivityError::Curve(
                     "shifted discount factor is non-positive or non-finite".into(),
@@ -1886,6 +2025,30 @@ pub fn apply_zero_shifts_to_curves(
     Ok(out)
 }
 
+fn validate_credit_curve(
+    credit: &SurvivalProbabilityCurve<f64>,
+) -> Result<usize, ParSensitivityError> {
+    let n = credit.pillar_times.len();
+    if n == 0 || n != credit.hazard_rates.len() {
+        return Err(ParSensitivityError::EmptySystem);
+    }
+    if credit
+        .pillar_times
+        .iter()
+        .any(|t| !t.is_finite() || *t <= 0.0)
+        || credit.pillar_times.windows(2).any(|w| w[1] <= w[0])
+        || credit
+            .hazard_rates
+            .iter()
+            .any(|h| !h.is_finite() || *h < 0.0)
+    {
+        return Err(ParSensitivityError::Credit(
+            "invalid survival curve pillar times or hazard rates".into(),
+        ));
+    }
+    Ok(n)
+}
+
 /// Apply hazard-rate pillar shifts $\Delta z$ (in either [`CreditZeroPillarKind::PiecewiseHazardRate`]
 /// or [`CreditZeroPillarKind::AverageHazardRate`] coordinates) to a [`SurvivalProbabilityCurve`].
 pub fn apply_hazard_shifts_to_credit_curve(
@@ -1893,10 +2056,7 @@ pub fn apply_hazard_shifts_to_credit_curve(
     delta_z: &[f64],
     pillar_kind: CreditZeroPillarKind,
 ) -> Result<SurvivalProbabilityCurve<f64>, ParSensitivityError> {
-    let n = credit.pillar_times.len();
-    if n == 0 || n != credit.hazard_rates.len() {
-        return Err(ParSensitivityError::EmptySystem);
-    }
+    let n = validate_credit_curve(credit)?;
     if delta_z.len() != n {
         return Err(ParSensitivityError::DimensionMismatch {
             expected: n,
@@ -1906,41 +2066,26 @@ pub fn apply_hazard_shifts_to_credit_curve(
     if delta_z.iter().any(|x| !x.is_finite()) {
         return Err(ParSensitivityError::NonFiniteValue("delta_z"));
     }
-    let mut new_hazards = Vec::with_capacity(n);
-    match pillar_kind {
-        CreditZeroPillarKind::PiecewiseHazardRate => {
-            for (&base_h, &dz) in credit.hazard_rates.iter().zip(delta_z.iter()) {
-                let h = base_h + dz;
-                if !h.is_finite() || h < 0.0 {
-                    return Err(ParSensitivityError::Credit(
-                        "shifted piecewise hazard rate is negative or non-finite".into(),
-                    ));
-                }
-                new_hazards.push(h);
-            }
-        }
-        CreditZeroPillarKind::AverageHazardRate => {
-            let mut cum_h = 0.0_f64;
-            let mut prev_t = 0.0_f64;
-            let mut prev_shifted_cum = 0.0_f64;
-            for i in 0..n {
-                let t = credit.pillar_times[i];
-                let dt = t - prev_t;
-                cum_h += credit.hazard_rates[i] * dt;
-                let h_avg_new = cum_h / t + delta_z[i];
-                let shifted_cum = h_avg_new * t;
-                let lambda_new = (shifted_cum - prev_shifted_cum) / dt;
-                if !lambda_new.is_finite() || lambda_new < 0.0 {
-                    return Err(ParSensitivityError::Credit(
-                        "shifted hazard rate implied by average-hazard shift is negative or non-finite".into(),
-                    ));
-                }
-                new_hazards.push(lambda_new);
+    // Shift only the increments of cumulative hazard. Reconstructing the
+    // entire base curve loses a small forward after a large first pillar.
+    let mut prev_t = 0.;
+    let mut prev_shift = ScaledJetCoeff::ZERO;
+    let new_hazards = credit
+        .pillar_times
+        .iter()
+        .zip(&credit.hazard_rates)
+        .zip(delta_z)
+        .map(|((&t, &base), &dz)| match pillar_kind {
+            CreditZeroPillarKind::PiecewiseHazardRate => base + dz,
+            CreditZeroPillarKind::AverageHazardRate => {
+                let shift = ScaledJetCoeff::from_f64(dz) * t;
+                let rate = ScaledJetCoeff::from_f64(base) + (shift - prev_shift) / (t - prev_t);
                 prev_t = t;
-                prev_shifted_cum = shifted_cum;
+                prev_shift = shift;
+                rate.to_f64()
             }
-        }
-    }
+        })
+        .collect();
     SurvivalProbabilityCurve::try_new(
         credit.reference_date,
         credit.pillar_times.clone(),
@@ -1988,7 +2133,8 @@ pub struct PnlExplainRequest<'a> {
     /// Optional aged trade definitions (e.g., decremented `expiry` on `CcLgmFxOption`) used
     /// when evaluating `aged_base_snapshot` / `aged_target_snapshot`. Defaults to `trades`.
     pub aged_trades: Option<&'a [MultiCurveTrade]>,
-    /// Per-trade realized cashflows between $t_0$ and $t_1$ keyed by trade ID.
+    /// Signed per-trade receipts between dates, keyed by trade ID. All
+    /// supplied values must be finite. Only trades in the book contribute.
     pub realized_cashflows_by_trade: BTreeMap<usize, f64>,
     /// Whether to compute per-trade P&L attribution rows in addition to portfolio totals.
     pub include_trade_breakdown: bool,
@@ -2043,6 +2189,8 @@ impl<'a> PnlExplainRequest<'a> {
 }
 
 /// Complete full-reval vs second-order Taylor P&L attribution (per trade or portfolio total).
+/// Portfolio changes are netted from individual marks before rounding
+/// book totals. They can retain moves below one ulp of either book NPV.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PnlExplainAttribution {
     pub base_npv: f64,
@@ -2142,31 +2290,150 @@ fn factor_block_id(layout: &RiskFactorLayout, idx: usize) -> usize {
     }
 }
 
-#[inline]
-fn quadratic_taylor_kernel<T: Real>(
+type TaylorTerm<T> = (ScaledJetCoeff, [T; 3]);
+
+struct TaylorPnl<T> {
+    delta: T,
+    pure: T,
+    cross: T,
+    gamma: T,
+    total: T,
+    blocks: [f64; 6],
+}
+
+// No tape nodes or quadratic term storage on the ordinary cash path.
+fn passive_taylor<T: Real>(
     grad: &[T],
-    delta_q: &[T],
-    hess_at: impl Fn(usize, usize) -> T,
-) -> (T, T, T) {
-    let mut delta_pnl = T::zero();
-    let mut pure_gamma = T::zero();
-    let mut cross_gamma = T::zero();
-    let half = T::from_f64(0.5);
-    for (i, (&gi, &dqi)) in grad.iter().zip(delta_q).enumerate() {
-        if dqi.val() == 0.0 && !dqi.has_nonzero_derivative_lanes() {
-            continue;
-        }
-        delta_pnl += gi * dqi;
-        pure_gamma += half * hess_at(i, i) * dqi * dqi;
-        for (j, &dqj) in delta_q.iter().enumerate().skip(i + 1) {
-            if dqj.val() == 0.0 && !dqj.has_nonzero_derivative_lanes() {
-                continue;
+    active: &[(usize, T)],
+    hessian: &impl Fn(usize, usize) -> T,
+    block: &impl Fn(usize, usize) -> Option<usize>,
+) -> Option<TaylorPnl<T>> {
+    let ordinary = |x: T| {
+        let v = x.val();
+        (!x.has_nonzero_derivative_lanes() && (v == 0. || (1e-100..=1e100).contains(&v.abs())))
+            .then_some(v)
+    };
+    let (mut delta, mut pure, mut cross) = (
+        CashProducts::default(),
+        CashProducts::default(),
+        CashProducts::default(),
+    );
+    let mut groups = [CashProducts::default(); 6];
+    for &(i, x) in active {
+        delta.product(ordinary(grad[i])?, ordinary(x)?, 1.);
+    }
+    for (pos, &(i, x)) in active.iter().enumerate() {
+        for &(j, y) in &active[pos..] {
+            let mut add = |h: f64| {
+                if h != 0. {
+                    let part = if i == j { &mut pure } else { &mut cross };
+                    part.product(h, x.val(), y.val());
+                    if let Some(b) = block(i, j) {
+                        groups[b].product(h, x.val(), y.val());
+                    }
+                }
+            };
+            let a = ordinary(hessian(i, j))?;
+            if i == j {
+                add(0.5 * a);
+            } else {
+                let b = ordinary(hessian(j, i))?;
+                if a == b {
+                    add(a)
+                } else {
+                    add(0.5 * a);
+                    add(0.5 * b);
+                }
             }
-            let hij = half * (hess_at(i, j) + hess_at(j, i));
-            cross_gamma += hij * dqi * dqj;
         }
     }
-    (delta_pnl, pure_gamma, cross_gamma)
+    let gamma = pure.plus(cross);
+    let mut blocks = [0.; 6];
+    for (v, g) in blocks.iter_mut().zip(groups) {
+        *v = g.value()?;
+    }
+    Some(TaylorPnl {
+        delta: T::from_f64(delta.value()?),
+        pure: T::from_f64(pure.value()?),
+        cross: T::from_f64(cross.value()?),
+        gamma: T::from_f64(gamma.value()?),
+        total: T::from_f64(gamma.plus(delta).value()?),
+        blocks,
+    })
+}
+
+// Each term is a monetary product. Keep the active factors until after
+// netting, including across diagonal, off-diagonal and linear terms.
+fn quadratic_taylor_kernel<T: Real>(
+    grad: &[T],
+    shifts: &[T],
+    hessian: impl Fn(usize, usize) -> T,
+    block: impl Fn(usize, usize) -> Option<usize>,
+) -> TaylorPnl<T> {
+    let live = |x: T| x.val() != 0. || x.has_nonzero_derivative_lanes();
+    let active: Vec<_> = shifts
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, x)| live(x))
+        .collect();
+    if let Some(taylor) = passive_taylor(grad, &active, &hessian, &block) {
+        return taylor;
+    }
+    let mut blocks: [Vec<_>; 6] = std::array::from_fn(|_| Vec::new());
+    let one = ScaledJetCoeff::from_f64(1.);
+    let mut terms: Vec<_> = active
+        .iter()
+        .filter(|&&(i, _)| live(grad[i]))
+        .map(|&(i, x)| (one, [grad[i], x, T::one()]))
+        .collect();
+    let first = terms.len();
+    let half = ScaledJetCoeff::from_f64(0.5);
+    let mut add = |i, j, x, y, terms: &mut Vec<TaylorTerm<T>>| {
+        let h = hessian(i, j);
+        if live(h) {
+            let term = (half, [h, x, y]);
+            terms.push(term);
+            if let Some(b) = block(i, j) {
+                blocks[b].push((half, [h.val(), x.val(), y.val()]));
+            }
+        }
+    };
+    for &(i, x) in &active {
+        add(i, i, x, x, &mut terms);
+    }
+    let second = terms.len();
+    for (pos, &(i, x)) in active.iter().enumerate() {
+        for &(j, y) in &active[pos + 1..] {
+            add(i, j, x, y, &mut terms);
+            add(j, i, y, x, &mut terms);
+        }
+    }
+    let delta = T::sum_products(&terms[..first]);
+    let pure = T::sum_products(&terms[first..second]);
+    let cross = T::sum_products(&terms[second..]);
+    let gamma = if first == second {
+        cross
+    } else if second == terms.len() {
+        pure
+    } else {
+        T::sum_products(&terms[first..])
+    };
+    let total = if first == 0 {
+        gamma
+    } else if first == terms.len() {
+        delta
+    } else {
+        T::sum_products(&terms)
+    };
+    TaylorPnl {
+        delta,
+        pure,
+        cross,
+        gamma,
+        total,
+        blocks: blocks.map(|terms| f64::sum_products(&terms)),
+    }
 }
 
 /// Generic `<T: Real>` second-order Taylor P&L decomposition over a factor shift vector
@@ -2180,10 +2447,12 @@ pub fn try_taylor_pnl_components<T: Real>(
 ) -> Result<(T, T, T, T), PnlExplainError> {
     TapeScope::rollback_on_err(|| {
         let n = delta_q.len();
-        if grad.len() != n || hessian_row_major.len() != n * n {
+        let square = n.checked_mul(n).ok_or_else(|| {
+            PnlExplainError::LayoutMismatch("Taylor Hessian dimension overflow".into())
+        })?;
+        if grad.len() != n || hessian_row_major.len() != square {
             return Err(PnlExplainError::LayoutMismatch(format!(
-                "expected grad len {n} and hessian len {}, got {} and {}",
-                n * n,
+                "expected grad len {n} and hessian len {square}, got {} and {}",
                 grad.len(),
                 hessian_row_major.len()
             )));
@@ -2194,24 +2463,90 @@ pub fn try_taylor_pnl_components<T: Real>(
         {
             return Err(PnlExplainError::NonFiniteValue("Taylor P&L inputs"));
         }
-        let (delta_pnl, pure_gamma, cross_gamma) =
-            quadratic_taylor_kernel(grad, delta_q, |i, j| hessian_row_major[i * n + j]);
-        let total = delta_pnl + pure_gamma + cross_gamma;
-        if !total.all_lanes_finite() {
+        let TaylorPnl {
+            delta,
+            pure,
+            cross,
+            total,
+            ..
+        } = quadratic_taylor_kernel(
+            grad,
+            delta_q,
+            |i, j| hessian_row_major[i * n + j],
+            |_, _| None,
+        );
+        if ![delta, pure, cross, total]
+            .iter()
+            .all(Real::all_lanes_finite)
+        {
             return Err(PnlExplainError::NonFiniteValue("Taylor P&L output"));
         }
-        Ok((delta_pnl, pure_gamma, cross_gamma, total))
+        Ok((delta, pure, cross, total))
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+// Save only the marks needed after the DAG advances to another market.
+// Positions stay in request order, including for the validated aged book.
+pub(crate) struct BookMarks {
+    pub(crate) total: f64,
+    values: Vec<f64>,
+}
+
+impl BookMarks {
+    pub(crate) fn from_cache(
+        dag: &MultiCurvePortfolioDag,
+        trades: &[MultiCurveTrade],
+        total: f64,
+    ) -> Result<Self, MultiCurvePortfolioError> {
+        let values = trades
+            .iter()
+            .map(|trade| {
+                dag.cached_trade_npv(trade.id())
+                    .ok_or(MultiCurvePortfolioError::CacheUnavailable)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { total, values })
+    }
+
+    pub(crate) fn evaluate(
+        dag: &mut MultiCurvePortfolioDag,
+        trades: &[MultiCurveTrade],
+        market: &MultiCurveMarketSnapshot,
+    ) -> Result<Self, MultiCurvePortfolioError> {
+        let total = dag.evaluate_portfolio(trades, market)?.total_npv;
+        Self::from_cache(dag, trades, total)
+    }
+
+    fn net(&self, row: Option<usize>, other: &[(f64, &Self)], extra: f64) -> f64 {
+        let rows = row.map_or(0..self.values.len(), |i| i..i + 1);
+        let mut sum = OrderedSum::default();
+        for i in rows {
+            sum.add(self.values[i]);
+            for &(sign, book) in other {
+                sum.add(sign * book.values[i]);
+            }
+        }
+        sum.add(extra);
+        sum.value()
+    }
+
+    pub(crate) fn pnl_from(&self, base: &Self) -> f64 {
+        self.net(None, &[(-1., base)], 0.)
+    }
+}
+
+struct PnlMarks<'a> {
+    base: &'a BookMarks,
+    clean: &'a BookMarks,
+    aged_base: Option<&'a BookMarks>,
+    aged_target: Option<&'a BookMarks>,
+    cash: &'a BookMarks,
+}
+
 fn build_attribution(
     layout: &RiskFactorLayout,
-    base_npv: f64,
-    target_clean_npv: f64,
-    aged_base_npv: Option<f64>,
-    aged_target_npv: Option<f64>,
-    realized_cashflows: f64,
+    marks: &PnlMarks<'_>,
+    row: Option<usize>,
     quote_deltas: &[f64],
     quote_hessian: &DMatrix<f64>,
     delta_q: &[f64],
@@ -2227,101 +2562,113 @@ fn build_attribution(
         ));
     }
 
-    let full_reval_clean_pnl = target_clean_npv - base_npv;
-    let theta_and_rolldown_pnl = match (aged_base_npv, aged_target_npv) {
-        (Some(v_aged), _) => (v_aged - base_npv) + realized_cashflows,
-        (None, Some(v_aged_target)) => (v_aged_target - target_clean_npv) + realized_cashflows,
-        (None, None) => realized_cashflows,
+    let PnlMarks {
+        base,
+        clean,
+        aged_base,
+        aged_target,
+        cash,
+    } = *marks;
+    let value = |marks: &BookMarks| row.map_or(marks.total, |i| marks.values[i]);
+    let base_npv = value(base);
+    let target_clean_npv = value(clean);
+    let aged_base_npv = aged_base.map(value);
+    let aged_target_npv = aged_target.map(value);
+    let realized_cashflows = value(cash);
+    let full_reval_clean_pnl = clean.net(row, &[(-1., base)], 0.);
+    let theta_plus = |extra: f64| match (aged_base, aged_target) {
+        (Some(t), _) => t.net(row, &[(-1., base), (1., cash)], extra),
+        (None, Some(t)) => t.net(row, &[(-1., clean), (1., cash)], extra),
+        (None, None) => cash.net(row, &[], extra),
     };
-    let full_reval_dirty_pnl = match aged_target_npv {
-        Some(v_aged_target) => (v_aged_target - base_npv) + realized_cashflows,
-        None => full_reval_clean_pnl + theta_and_rolldown_pnl,
+    let theta_and_rolldown_pnl = theta_plus(0.);
+    let full_reval_dirty_pnl = match (aged_base, aged_target) {
+        (_, Some(t)) => t.net(row, &[(-1., base), (1., cash)], 0.),
+        (Some(t), None) => clean.net(row, &[(-1., base), (1., t), (-1., base), (1., cash)], 0.),
+        _ => clean.net(row, &[(-1., base), (1., cash)], 0.),
     };
-    let time_market_cross_pnl =
-        full_reval_dirty_pnl - full_reval_clean_pnl - theta_and_rolldown_pnl;
+    // Receipts cancel between aged marks and never enter the mixed term.
+    let time_market_cross_pnl = match (aged_base, aged_target) {
+        (Some(b), Some(t)) => t.net(row, &[(-1., b), (-1., clean), (1., base)], 0.),
+        _ => 0.,
+    };
 
-    // First-order block decomposition
+    let contribution =
+        |range: std::ops::Range<usize>| dot(&quote_deltas[range.clone()], &delta_q[range]);
     let n_groups = layout.group_quote_offsets.len().saturating_sub(1);
-    let mut ir_delta_pnl_by_group = Vec::with_capacity(n_groups);
-    let mut ir_delta_pnl = 0.0_f64;
-    for g in 0..n_groups {
-        let range = layout.curve_quote_range(g);
-        let group_pnl: f64 = range.map(|k| quote_deltas[k] * delta_q[k]).sum();
-        ir_delta_pnl_by_group.push(group_pnl);
-        ir_delta_pnl += group_pnl;
-    }
-    let fx_delta_pnl: f64 = (layout.fx_spot_offset..layout.fx_spot_offset + layout.num_fx_spots)
-        .map(|k| quote_deltas[k] * delta_q[k])
-        .sum();
-    let eq_delta_pnl: f64 = (layout.eq_spot_offset..layout.eq_spot_offset + layout.num_eq_spots)
-        .map(|k| quote_deltas[k] * delta_q[k])
-        .sum();
-    let ir_vol_vega_pnl: f64 = (layout.ir_lgm_alpha_offset
-        ..layout.ir_lgm_alpha_offset + layout.num_ir_lgm)
-        .map(|k| quote_deltas[k] * delta_q[k])
-        .sum();
-    let fx_vol_vega_pnl: f64 = (layout.fx_vol_offset..layout.fx_vol_offset + layout.num_fx_vols)
-        .map(|k| quote_deltas[k] * delta_q[k])
-        .sum();
-    let eq_vol_vega_pnl: f64 = (layout.eq_vol_offset..layout.eq_vol_offset + layout.num_eq_vols)
-        .map(|k| quote_deltas[k] * delta_q[k])
-        .sum();
-    let vol_vega_pnl = ir_vol_vega_pnl + fx_vol_vega_pnl + eq_vol_vega_pnl;
-    let corr_pnl: f64 = (layout.correlation_offset
-        ..layout.correlation_offset + layout.num_correlations)
-        .map(|k| quote_deltas[k] * delta_q[k])
-        .sum();
-    let first_order_delta_pnl =
-        ir_delta_pnl + fx_delta_pnl + eq_delta_pnl + vol_vega_pnl + corr_pnl;
+    let ir_delta_pnl_by_group: Vec<_> = (0..n_groups)
+        .map(|g| contribution(layout.curve_quote_range(g)))
+        .collect();
+    let ir_delta_pnl = contribution(0..layout.total_curve_quotes);
+    let fx_delta_pnl = contribution(layout.fx_spot_offset..layout.eq_spot_offset);
+    let eq_delta_pnl = contribution(layout.eq_spot_offset..layout.ir_lgm_alpha_offset);
+    let ir_vol_vega_pnl = contribution(layout.ir_lgm_alpha_offset..layout.fx_vol_offset);
+    let fx_vol_vega_pnl = contribution(layout.fx_vol_offset..layout.eq_vol_offset);
+    let eq_vol_vega_pnl = contribution(layout.eq_vol_offset..layout.correlation_offset);
+    let vol_vega_pnl = contribution(layout.ir_lgm_alpha_offset..layout.correlation_offset);
+    let corr_pnl = contribution(layout.correlation_offset..n);
 
-    // Second-order pure / cross and per-block gamma decomposition
-    let mut pure_gamma_pnl = 0.0_f64;
-    let mut cross_gamma_pnl = 0.0_f64;
-    let mut block_gammas = [0.0_f64; 5];
-    let mut cross_asset_gamma_pnl = 0.0_f64;
-
-    for i in 0..n {
-        let dqi = delta_q[i];
-        if dqi == 0.0 {
-            continue;
-        }
-        let bi = factor_block_id(layout, i);
-        let diag_term = 0.5 * quote_hessian[(i, i)] * dqi * dqi;
-        pure_gamma_pnl += diag_term;
-        block_gammas[bi] += diag_term;
-
-        for j in (i + 1)..n {
-            let dqj = delta_q[j];
-            if dqj == 0.0 {
-                continue;
-            }
-            let hij = 0.5 * (quote_hessian[(i, j)] + quote_hessian[(j, i)]);
-            let off_term = hij * dqi * dqj;
-            cross_gamma_pnl += off_term;
-            let bj = factor_block_id(layout, j);
-            if bi == bj {
-                block_gammas[bi] += off_term;
+    let taylor = quadratic_taylor_kernel(
+        quote_deltas,
+        delta_q,
+        |i, j| quote_hessian[(i, j)],
+        |i, j| {
+            let id = factor_block_id(layout, i);
+            let block = if id == factor_block_id(layout, j) {
+                id
             } else {
-                cross_asset_gamma_pnl += off_term;
-            }
-        }
-    }
-
-    let second_order_gamma_pnl = pure_gamma_pnl + cross_gamma_pnl;
-    let taylor_explained_pnl = first_order_delta_pnl + second_order_gamma_pnl;
-    let taylor_explained_dirty_pnl = theta_and_rolldown_pnl + taylor_explained_pnl;
-    let unexplained_pnl = full_reval_clean_pnl - taylor_explained_pnl;
-    let unexplained_dirty_pnl = full_reval_dirty_pnl - taylor_explained_dirty_pnl;
+                5
+            };
+            Some(block)
+        },
+    );
+    let block_gammas = taylor.blocks;
+    let cross_asset_gamma_pnl = block_gammas[5];
+    let first_order_delta_pnl = taylor.delta;
+    let pure_gamma_pnl = taylor.pure;
+    let cross_gamma_pnl = taylor.cross;
+    let second_order_gamma_pnl = taylor.gamma;
+    let taylor_explained_pnl = taylor.total;
+    let taylor_explained_dirty_pnl = theta_plus(taylor_explained_pnl);
+    let unexplained_pnl = clean.net(row, &[(-1., base)], -taylor_explained_pnl);
+    let unexplained_dirty_pnl = match (aged_base, aged_target) {
+        (Some(b), Some(t)) => t.net(row, &[(-1., b)], -taylor_explained_pnl),
+        _ => unexplained_pnl,
+    };
     let explained_ratio = if full_reval_clean_pnl.abs() > 1e-15 {
         Some(taylor_explained_pnl / full_reval_clean_pnl)
     } else {
         None
     };
 
-    if !full_reval_clean_pnl.is_finite()
-        || !full_reval_dirty_pnl.is_finite()
-        || !taylor_explained_pnl.is_finite()
-        || !unexplained_pnl.is_finite()
+    if ![
+        realized_cashflows,
+        theta_and_rolldown_pnl,
+        full_reval_clean_pnl,
+        full_reval_dirty_pnl,
+        time_market_cross_pnl,
+        taylor_explained_pnl,
+        taylor_explained_dirty_pnl,
+        unexplained_pnl,
+        unexplained_dirty_pnl,
+        first_order_delta_pnl,
+        pure_gamma_pnl,
+        cross_gamma_pnl,
+        second_order_gamma_pnl,
+        ir_delta_pnl,
+        fx_delta_pnl,
+        eq_delta_pnl,
+        vol_vega_pnl,
+        ir_vol_vega_pnl,
+        fx_vol_vega_pnl,
+        eq_vol_vega_pnl,
+        corr_pnl,
+    ]
+    .into_iter()
+    .chain(ir_delta_pnl_by_group.iter().copied())
+    .chain(block_gammas)
+    .chain(explained_ratio)
+    .all(f64::is_finite)
     {
         return Err(PnlExplainError::NonFiniteValue("P&L attribution result"));
     }
@@ -2363,27 +2710,6 @@ fn build_attribution(
     })
 }
 
-fn evaluate_snapshot_npvs(
-    dag: &mut MultiCurvePortfolioDag,
-    trades: &[MultiCurveTrade],
-    snapshot: &MultiCurveMarketSnapshot,
-    include_trade_breakdown: bool,
-) -> Result<(f64, BTreeMap<usize, f64>), PnlExplainError> {
-    let summary = dag.evaluate_portfolio(trades, snapshot)?;
-    let mut by_trade = BTreeMap::new();
-    if include_trade_breakdown {
-        for t in trades {
-            let id = t.id();
-            let npv = dag
-                .cached_trade_valuation(id)
-                .ok_or(MultiCurvePortfolioError::CacheUnavailable)?
-                .npv;
-            by_trade.insert(id, npv);
-        }
-    }
-    Ok((summary.total_npv, by_trade))
-}
-
 /// Full-revaluation vs second-order Taylor P&L Explain engine integrating directly with
 /// [`MultiCurvePortfolioDag`] and [`MultiCurveMarketSnapshot`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -2408,12 +2734,40 @@ impl PnlExplainEngine {
         )
     }
 
+    /// Reprice an explicit same-day stress against the base book.
+    ///
+    /// A change to calibration terms or LGM reversions is allowed only
+    /// with all quote values, curve group names and reference dates fixed.
+    /// In that case the full mark change is unexplained by quote risk.
+    /// If any quote moves, the same checks as [`Self::explain_clean`] apply.
+    pub fn explain_stress(
+        &self,
+        dag: &mut MultiCurvePortfolioDag,
+        trades: &[MultiCurveTrade],
+        base_snapshot: &MultiCurveMarketSnapshot,
+        target_snapshot: &MultiCurveMarketSnapshot,
+    ) -> Result<PnlExplainReport, PnlExplainError> {
+        Self::attribute(
+            dag,
+            &PnlExplainRequest::clean(trades, base_snapshot, target_snapshot),
+            true,
+        )
+    }
+
     /// Execute full-reval vs second-order Taylor P&L explain (clean, theta/roll-down, and
     /// optional dirty full-reval) across the portfolio and optionally every individual trade.
     pub fn explain(
         &self,
         dag: &mut MultiCurvePortfolioDag,
         request: &PnlExplainRequest<'_>,
+    ) -> Result<PnlExplainReport, PnlExplainError> {
+        Self::attribute(dag, request, false)
+    }
+
+    fn attribute(
+        dag: &mut MultiCurvePortfolioDag,
+        request: &PnlExplainRequest<'_>,
+        allow_fixed_quote_stress: bool,
     ) -> Result<PnlExplainReport, PnlExplainError> {
         let base_layout = request.base_snapshot.risk_factor_layout();
         let target_layout = request.target_snapshot.risk_factor_layout();
@@ -2425,6 +2779,29 @@ impl PnlExplainEngine {
         if request.base_snapshot.ref_date != request.target_snapshot.ref_date {
             return Err(PnlExplainError::InvalidRequest(
                 "target_snapshot.ref_date must equal base_snapshot.ref_date for clean P&L; pass aged_base_snapshot / aged_target_snapshot for time passage".into(),
+            ));
+        }
+        let q0 = snapshot_factor_vector(request.base_snapshot);
+        let q1 = snapshot_factor_vector(request.target_snapshot);
+        let fixed_quote_stress = allow_fixed_quote_stress
+            && q0 == q1
+            && request
+                .base_snapshot
+                .same_curve_groups(request.target_snapshot);
+        if !fixed_quote_stress
+            && !request
+                .base_snapshot
+                .same_quote_definitions(request.target_snapshot)
+        {
+            return Err(PnlExplainError::LayoutMismatch(
+                "clean P&L requires matching curve groups and ordered instruments".into(),
+            ));
+        }
+        if !fixed_quote_stress
+            && request.base_snapshot.ir_lgm_reversions != request.target_snapshot.ir_lgm_reversions
+        {
+            return Err(PnlExplainError::InvalidRequest(
+                "LGM reversions must be fixed for clean P&L because they have no quote sensitivities".into(),
             ));
         }
         if let Some(aged_base) = request.aged_base_snapshot
@@ -2477,119 +2854,65 @@ impl PnlExplainEngine {
             ));
         }
 
-        let q0 = snapshot_factor_vector(request.base_snapshot);
-        let q1 = snapshot_factor_vector(request.target_snapshot);
         let delta_q: Vec<f64> = q1.iter().zip(q0.iter()).map(|(&a, &b)| a - b).collect();
         if delta_q.iter().any(|x| !x.is_finite()) {
             return Err(PnlExplainError::NonFiniteValue("factor_shifts"));
         }
 
-        let total_factors = base_layout.total_factors;
+        // Value the whole book once so a failed base leaves no partial marks.
+        let base = dag.evaluate_with_quote_hessian(request.trades, request.base_snapshot)?;
+        let mut trade_base_data = Vec::new();
+        if request.include_trade_breakdown {
+            trade_base_data.reserve(request.trades.len());
+            for trade in request.trades {
+                let id = trade.id();
+                trade_base_data.push((id, dag.cached_quote_risk(id, &base.layout)?));
+            }
+        }
 
-        // 1. Base valuation + exact first-order quote deltas + exact Dual2 quote Hessian at (t_0, m_0).
-        //    When trade breakdown is requested, curve groups calibrate once on trade 0 and hit
-        //    the bit-canonical curve cache for all subsequent trades.
-        let mut trade_base_data: Vec<(usize, f64, Vec<f64>, DMatrix<f64>)> = Vec::new();
-        let (base_total_npv, base_quote_deltas, base_quote_hessian) =
-            if request.include_trade_breakdown && !request.trades.is_empty() {
-                trade_base_data.reserve(request.trades.len());
-                let mut agg_npv = 0.0_f64;
-                let mut agg_deltas = vec![0.0_f64; total_factors];
-                let mut agg_hess = DMatrix::<f64>::zeros(total_factors, total_factors);
-                for trade in request.trades {
-                    let res = dag.evaluate_with_quote_hessian(
-                        std::slice::from_ref(trade),
-                        request.base_snapshot,
-                    )?;
-                    agg_npv += res.total_npv;
-                    for (agg, &d) in agg_deltas.iter_mut().zip(res.quote_deltas.iter()) {
-                        *agg += d;
-                    }
-                    agg_hess += &res.quote_hessian;
-                    trade_base_data.push((
-                        trade.id(),
-                        res.total_npv,
-                        res.quote_deltas,
-                        res.quote_hessian,
-                    ));
-                }
-                (agg_npv, agg_deltas, agg_hess)
-            } else {
-                let res = dag.evaluate_with_quote_hessian(request.trades, request.base_snapshot)?;
-                (res.total_npv, res.quote_deltas, res.quote_hessian)
-            };
-
-        // 2. Clean market-moved valuation at (t_0, m_1) in one parallel DAG evaluation.
-        let (target_total_npv, target_trade_npvs) = evaluate_snapshot_npvs(
-            dag,
-            request.trades,
-            request.target_snapshot,
-            request.include_trade_breakdown,
-        )?;
-
-        // 3–4. Optional aged base (t_1, m_0) and aged target (t_1, m_1) valuations.
+        let base_marks = BookMarks::from_cache(dag, request.trades, base.total_npv)?;
+        let clean = BookMarks::evaluate(dag, request.trades, request.target_snapshot)?;
         let trades_t1 = request.aged_trades.unwrap_or(request.trades);
-        let mut eval_optional_aged =
-            |snap: Option<&MultiCurveMarketSnapshot>| -> Result<_, PnlExplainError> {
-                snap.map(|s| {
-                    evaluate_snapshot_npvs(dag, trades_t1, s, request.include_trade_breakdown)
-                })
-                .transpose()
-                .map(|opt| opt.map_or((None, BTreeMap::new()), |(v, m)| (Some(v), m)))
-            };
-        let (aged_base_total_npv, aged_base_trade_npvs) =
-            eval_optional_aged(request.aged_base_snapshot)?;
-        let (aged_target_total_npv, aged_target_trade_npvs) =
-            eval_optional_aged(request.aged_target_snapshot)?;
-
-        let portfolio_cf: f64 = request
+        let mut aged = |market| BookMarks::evaluate(dag, trades_t1, market);
+        let aged_base = request.aged_base_snapshot.map(&mut aged).transpose()?;
+        let aged_target = request.aged_target_snapshot.map(aged).transpose()?;
+        let mut receipts = OrderedSum::default();
+        let values = request
             .trades
             .iter()
             .map(|t| {
-                request
+                let amount = request
                     .realized_cashflows_by_trade
                     .get(&t.id())
                     .copied()
-                    .unwrap_or(0.0)
+                    .unwrap_or(0.);
+                receipts.add(amount);
+                amount
             })
-            .sum();
-
+            .collect();
+        let cash = BookMarks {
+            total: receipts.value(),
+            values,
+        };
+        let marks = PnlMarks {
+            base: &base_marks,
+            clean: &clean,
+            aged_base: aged_base.as_ref(),
+            aged_target: aged_target.as_ref(),
+            cash: &cash,
+        };
         let portfolio = build_attribution(
             &base_layout,
-            base_total_npv,
-            target_total_npv,
-            aged_base_total_npv,
-            aged_target_total_npv,
-            portfolio_cf,
-            &base_quote_deltas,
-            &base_quote_hessian,
+            &marks,
+            None,
+            &base.quote_deltas,
+            &base.quote_hessian,
             &delta_q,
         )?;
-
         let mut trade_rows = Vec::with_capacity(trade_base_data.len());
-        for (trade_id, v0, deltas, hess) in trade_base_data {
-            let v1 = target_trade_npvs
-                .get(&trade_id)
-                .copied()
-                .ok_or(MultiCurvePortfolioError::CacheUnavailable)?;
-            let v_aged_base = aged_base_trade_npvs.get(&trade_id).copied();
-            let v_aged_target = aged_target_trade_npvs.get(&trade_id).copied();
-            let cf = request
-                .realized_cashflows_by_trade
-                .get(&trade_id)
-                .copied()
-                .unwrap_or(0.0);
-            let attribution = build_attribution(
-                &base_layout,
-                v0,
-                v1,
-                v_aged_base,
-                v_aged_target,
-                cf,
-                &deltas,
-                &hess,
-                &delta_q,
-            )?;
+        for (i, (trade_id, (_, deltas, hess))) in trade_base_data.into_iter().enumerate() {
+            let attribution =
+                build_attribution(&base_layout, &marks, Some(i), &deltas, &hess, &delta_q)?;
             trade_rows.push(TradePnlExplainRow {
                 trade_id,
                 attribution,
@@ -2621,6 +2944,16 @@ impl PnlExplainEngine {
             ));
         }
 
+        if base_summary
+            .quote_deltas
+            .iter()
+            .chain(base_summary.quote_hessian.iter())
+            .any(|x| !x.is_finite())
+        {
+            return Err(PnlExplainError::NonFiniteValue(
+                "historical Taylor sensitivities",
+            ));
+        }
         let mut out = Vec::with_capacity(factor_shift_scenarios.len());
         for (s_idx, dq) in factor_shift_scenarios.iter().enumerate() {
             if dq.len() != n {
@@ -2632,21 +2965,24 @@ impl PnlExplainEngine {
             if dq.iter().any(|x| !x.is_finite()) {
                 return Err(PnlExplainError::NonFiniteValue("scenario factor shifts"));
             }
-            let (delta_pnl, pure_gamma, cross_gamma) =
-                quadratic_taylor_kernel(&base_summary.quote_deltas, dq, |i, j| {
-                    base_summary.quote_hessian[(i, j)]
-                });
-            let second_order = pure_gamma + cross_gamma;
-            let total = delta_pnl + second_order;
-            if !total.is_finite() {
+            let t = quadratic_taylor_kernel(
+                &base_summary.quote_deltas,
+                dq,
+                |i, j| base_summary.quote_hessian[(i, j)],
+                |_, _| None,
+            );
+            if ![t.delta, t.pure, t.cross, t.gamma, t.total]
+                .into_iter()
+                .all(f64::is_finite)
+            {
                 return Err(PnlExplainError::NonFiniteValue("historical Taylor P&L"));
             }
             out.push(HistoricalTaylorPnlPoint {
-                first_order_delta_pnl: delta_pnl,
-                pure_gamma_pnl: pure_gamma,
-                cross_gamma_pnl: cross_gamma,
-                second_order_gamma_pnl: second_order,
-                total_taylor_pnl: total,
+                first_order_delta_pnl: t.delta,
+                pure_gamma_pnl: t.pure,
+                cross_gamma_pnl: t.cross,
+                second_order_gamma_pnl: t.gamma,
+                total_taylor_pnl: t.total,
             });
         }
         Ok(out)

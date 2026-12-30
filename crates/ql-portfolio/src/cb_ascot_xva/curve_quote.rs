@@ -59,9 +59,11 @@ pub enum ConvertibleCurveHelperV14 {
     },
     ParCds {
         credit_curve: usize,
+        /// Effective start of protection. Accrual runs from the coupon start.
         step_in: Date,
         cash_settlement: Date,
         coupons: Vec<ConvertibleCurveCouponV14>,
+        /// Cash per unit notional paid to the buyer at settlement.
         accrued_rebate: f64,
     },
 }
@@ -145,6 +147,10 @@ impl<const Q: usize> ConvertibleCurveQuotePullbackV14<Q> {
     pub fn normalized_quote_jacobian(
         &self,
     ) -> Result<Vec<Vec<f64>>, ConvertibleCurveQuoteErrorV14> {
+        normalized_quote_jacobian(&self.spec, &self.quote_values, &self.pillar_values()?)
+    }
+
+    fn pillar_values(&self) -> Result<Vec<Vec<f64>>, ConvertibleCurveQuoteErrorV14> {
         let mut offset = 0;
         let mut values = Vec::with_capacity(self.spec.curves.len());
         for block in &self.spec.curves {
@@ -159,7 +165,52 @@ impl<const Q: usize> ConvertibleCurveQuotePullbackV14<Q> {
         if offset != self.pillar_jets.len() {
             return Err(ConvertibleCurveQuoteErrorV14::InvalidTriangularOrder);
         }
-        normalized_quote_jacobian(&self.spec, &self.quote_values, &values)
+        Ok(values)
+    }
+
+    // Dual2 equality checks the primal only. Include every first and second
+    // derivative in the supplied quote coordinates, allowing signed zero.
+    fn matches_binding(&self, other: &Self) -> bool {
+        fn jets<const Q: usize>(
+            m: &ConvertibleCurveQuotePullbackV14<Q>,
+        ) -> impl Iterator<Item = &Dual2<Q>> {
+            m.pillar_jets
+                .iter()
+                .chain(&m.curves.external_quotes)
+                .chain(
+                    m.curves
+                        .discount_and_projection
+                        .iter()
+                        .flat_map(|c| &c.discounts),
+                )
+                .chain(m.curves.credit.iter().flat_map(|c| &c.hazard_rates))
+        }
+        self == other
+            && jets(self)
+                .zip(jets(other))
+                .all(|(a, b)| a.d1 == b.d1 && a.d2 == b.d2)
+    }
+
+    pub(super) fn bound_quote_jacobian(
+        &self,
+        prepared: &Self,
+    ) -> Result<Vec<Vec<f64>>, ConvertibleCurveQuoteErrorV14> {
+        let mismatch =
+            || ConvertibleCurveQuoteErrorV14::InvalidInput("curve quote binding mismatch".into());
+        if !self.matches_binding(prepared) {
+            return Err(mismatch());
+        }
+        // Both views may alias a pullback edited before grid preparation.
+        // Lift the stored roots once without another solve or any unit pricing.
+        let (expected, jacobian) = build_pullback(
+            &self.spec,
+            self.quote_values,
+            CurveRoots::Replay(&self.pillar_values()?),
+        )?;
+        if !self.matches_binding(&expected) {
+            return Err(mismatch());
+        }
+        Ok(jacobian)
     }
 }
 
@@ -219,7 +270,7 @@ fn discount_at<T: Real>(curve: &DiscountCurve<T>, as_of: Date, date: Date) -> T 
     curve.discount_factor(year(as_of, date))
 }
 
-fn coupon_alpha(as_of: Date, c: &ConvertibleCurveCouponV14) -> f64 {
+pub(super) fn coupon_alpha(as_of: Date, c: &ConvertibleCurveCouponV14) -> f64 {
     if c.accrual_fraction > 0.0 {
         c.accrual_fraction
     } else {
@@ -375,24 +426,136 @@ fn set_builder<T: Real>(
     })
 }
 
+/// Unit buyer PV shared by scheduled CDS calibration and upfront hedge tapes.
+pub(super) fn scheduled_cds<T: Real>(
+    spec: &ConvertibleCurveQuoteSpecV14,
+    curves: &ConvertibleCurveSetV14<T>,
+    credit_curve: usize,
+    (step_in, settlement): (Date, Date),
+    coupons: &[ConvertibleCurveCouponV14],
+    running: T,
+    rebate: f64,
+) -> Result<T, ConvertibleCurveQuoteErrorV14> {
+    use ConvertibleCurveQuoteErrorV14::{InvalidInput, InvalidTriangularOrder};
+    validate_coupon_schedule(spec.as_of, coupons, "CDS coupon")?;
+    if step_in < spec.as_of
+        || settlement < step_in
+        || !running.all_lanes_finite()
+        || !rebate.is_finite()
+    {
+        return Err(InvalidInput("invalid CDS dates or cash terms".into()));
+    }
+    let credit = curves
+        .credit
+        .get(credit_curve)
+        .ok_or(InvalidTriangularOrder)?;
+    let block = credit_block_index(spec, credit_curve)?;
+    let ConvertibleCurveRoleV14::Credit {
+        recovery,
+        discount_curve,
+        ..
+    } = spec.curves[block].role
+    else {
+        return Err(InvalidTriangularOrder);
+    };
+    let discount = curves
+        .discount_and_projection
+        .get(locate_curve_index(spec, discount_curve)?)
+        .ok_or(InvalidTriangularOrder)?;
+    if discount.reference_date != spec.as_of {
+        return Err(InvalidTriangularOrder);
+    }
+    let yf = |date| year(spec.as_of, date);
+    let periods: Vec<_> = coupons
+        .iter()
+        .map(|c| (yf(c.accrual_start), yf(c.accrual_end)))
+        .collect();
+    let cds = ql_credit::CreditDefaultSwap {
+        side: ql_credit::ProtectionSide::Buyer,
+        notional: 1.0,
+        running_spread: running.val(),
+        recovery_rate: recovery,
+        payment_times: coupons.iter().map(|c| yf(c.payment_date)).collect(),
+        accrual_fractions: coupons
+            .iter()
+            .map(|c| coupon_alpha(spec.as_of, c))
+            .collect(),
+    };
+    let value = ql_credit::IsdaCdsEngine::try_price_with_accruals(
+        &cds,
+        discount,
+        credit,
+        yf(step_in),
+        &periods,
+    )
+    .map_err(|e| InvalidInput(e.to_string()))?;
+    // Keep the direct quote derivative on the premium leg. The rebate
+    // is already a cash amount per unit of notional.
+    let pv = value.protection_leg_npv - running * value.risky_annuity
+        + T::from_f64(rebate) * discount_at(discount, spec.as_of, settlement);
+    if !pv.all_lanes_finite() {
+        return Err(InvalidInput("non-finite CDS PV".into()));
+    }
+    Ok(pv)
+}
+
+/// Unit fixed-leg annuity and floating PV, in the discount curve currency.
+pub(super) fn scheduled_swap_legs<T: Real>(
+    as_of: Date,
+    curves: &ConvertibleCurveSetV14<T>,
+    discount_curve: usize,
+    projection_curve: usize,
+    fixed: &[ConvertibleCurveCouponV14],
+    floating: &[ConvertibleCurveCouponV14],
+) -> Result<(T, T), ConvertibleCurveQuoteErrorV14> {
+    use ConvertibleCurveQuoteErrorV14::{InvalidInput, InvalidTriangularOrder};
+    validate_coupon_schedule(as_of, fixed, "fixed coupon")?;
+    validate_coupon_schedule(as_of, floating, "floating coupon")?;
+    let curve = |index: usize| {
+        curves
+            .discount_and_projection
+            .get(index)
+            .filter(|c| c.reference_date == as_of)
+            .ok_or(InvalidTriangularOrder)
+    };
+    let d = curve(discount_curve)?;
+    let p = curve(projection_curve)?;
+    let annuity = fixed.iter().fold(T::zero(), |sum, c| {
+        sum + T::from_f64(coupon_alpha(as_of, c)) * discount_at(d, as_of, c.payment_date)
+    });
+    let mut float_leg = T::zero();
+    for c in floating {
+        let start = discount_at(p, as_of, c.accrual_start);
+        let end = discount_at(p, as_of, c.accrual_end);
+        if start.val() <= 0.0 || end.val() <= 0.0 {
+            return Err(InvalidInput("non-positive projected discount".into()));
+        }
+        if discount_curve == projection_curve && c.payment_date == c.accrual_end {
+            float_leg += start - end;
+        } else {
+            let df = discount_at(d, as_of, c.payment_date);
+            if df.val() <= 0.0 {
+                return Err(InvalidInput("non-positive payment discount".into()));
+            }
+            float_leg += if (start.val() - end.val()).abs() < f64::EPSILON.sqrt() * end.val() {
+                ql_math::scaled_math::mul_ratio(df, start - end, end)
+            } else {
+                (start / end - T::one()) * df
+            };
+        }
+    }
+    if !annuity.all_lanes_finite() || annuity.val() <= 0.0 || !float_leg.all_lanes_finite() {
+        return Err(InvalidInput("invalid scheduled swap cash flows".into()));
+    }
+    Ok((annuity, float_leg))
+}
+
 fn quote_residual<T: Real>(
     spec: &ConvertibleCurveQuoteSpecV14,
     helper: &ConvertibleCurveHelperV14,
     quote: T,
     curves: &ConvertibleCurveSetV14<T>,
 ) -> Result<T, ConvertibleCurveQuoteErrorV14> {
-    let dcurve = |i: usize| {
-        curves
-            .discount_and_projection
-            .get(i)
-            .ok_or(ConvertibleCurveQuoteErrorV14::InvalidTriangularOrder)
-    };
-    let coupon_discount_sum = |curve: &DiscountCurve<T>, coupons: &[ConvertibleCurveCouponV14]| {
-        coupons.iter().fold(T::zero(), |sum, c| {
-            sum + T::from_f64(coupon_alpha(spec.as_of, c))
-                * discount_at(curve, spec.as_of, c.payment_date)
-        })
-    };
     match helper {
         ConvertibleCurveHelperV14::Deposit {
             curve,
@@ -400,7 +563,10 @@ fn quote_residual<T: Real>(
             end,
             accrual,
         } => {
-            let c = dcurve(*curve)?;
+            let c = curves
+                .discount_and_projection
+                .get(*curve)
+                .ok_or(ConvertibleCurveQuoteErrorV14::InvalidTriangularOrder)?;
             let ds = discount_at(c, spec.as_of, *start);
             let de = discount_at(c, spec.as_of, *end);
             Ok(ds - (T::one() + quote * *accrual) * de)
@@ -411,19 +577,15 @@ fn quote_residual<T: Real>(
             floating,
             ..
         } => {
-            let c = dcurve(*discount_curve)?;
-            let mut float_leg = T::zero();
-            for cpn in floating {
-                let a = discount_at(c, spec.as_of, cpn.accrual_start);
-                let b = discount_at(c, spec.as_of, cpn.accrual_end);
-                if cpn.payment_date == cpn.accrual_end {
-                    float_leg += a - b;
-                } else {
-                    let df = discount_at(c, spec.as_of, cpn.payment_date);
-                    float_leg += (a / b - T::one()) * df;
-                }
-            }
-            Ok(float_leg - quote * coupon_discount_sum(c, fixed))
+            let (annuity, float_leg) = scheduled_swap_legs(
+                spec.as_of,
+                curves,
+                *discount_curve,
+                *discount_curve,
+                fixed,
+                floating,
+            )?;
+            Ok(float_leg - quote * annuity)
         }
         ConvertibleCurveHelperV14::IrsSwap {
             discount_curve,
@@ -431,65 +593,31 @@ fn quote_residual<T: Real>(
             fixed,
             floating,
         } => {
-            let d = dcurve(*discount_curve)?;
-            let p = dcurve(*projection_curve)?;
-            let mut float_leg = T::zero();
-            for c in floating {
-                let a = discount_at(p, spec.as_of, c.accrual_start);
-                let b = discount_at(p, spec.as_of, c.accrual_end);
-                let df = discount_at(d, spec.as_of, c.payment_date);
-                float_leg += (a / b - T::one()) * df;
-            }
-            Ok(float_leg - quote * coupon_discount_sum(d, fixed))
+            let (annuity, float_leg) = scheduled_swap_legs(
+                spec.as_of,
+                curves,
+                *discount_curve,
+                *projection_curve,
+                fixed,
+                floating,
+            )?;
+            Ok(float_leg - quote * annuity)
         }
         ConvertibleCurveHelperV14::ParCds {
             credit_curve,
+            step_in,
             cash_settlement,
             coupons,
             accrued_rebate,
-            ..
-        } => {
-            let c = curves
-                .credit
-                .get(*credit_curve)
-                .ok_or(ConvertibleCurveQuoteErrorV14::InvalidTriangularOrder)?;
-            let credit_block = credit_block_index(spec, *credit_curve)?;
-            let (recovery, discount_block) = match &spec.curves[credit_block].role {
-                ConvertibleCurveRoleV14::Credit {
-                    recovery,
-                    discount_curve,
-                    ..
-                } => (*recovery, *discount_curve),
-                _ => return Err(ConvertibleCurveQuoteErrorV14::InvalidTriangularOrder),
-            };
-            let discount = dcurve(locate_curve_index(spec, discount_block)?)?;
-            let payment_times: Vec<_> = coupons
-                .iter()
-                .map(|x| year(spec.as_of, x.payment_date))
-                .collect();
-            let accruals: Vec<_> = coupons
-                .iter()
-                .map(|x| coupon_alpha(spec.as_of, x))
-                .collect();
-            let cds = ql_credit::CreditDefaultSwap {
-                side: ql_credit::ProtectionSide::Buyer,
-                notional: 1.0,
-                running_spread: quote.val(),
-                recovery_rate: recovery,
-                payment_times,
-                accrual_fractions: accruals,
-            };
-            // The credit engine's quote is scalar in the running coupon.  For
-            // quote AD, re-form the premium cash leg with `quote` so the direct
-            // quote derivative is retained.  The checked entry point preserves
-            // typed schedule/annuity failures instead of manufacturing NaNs.
-            let value = ql_credit::IsdaCdsEngine::try_price(&cds, discount, c)
-                .map_err(|e| ConvertibleCurveQuoteErrorV14::InvalidInput(e.to_string()))?;
-            let direct = value.protection_leg_npv - quote * value.risky_annuity
-                + T::from_f64(*accrued_rebate)
-                    * discount_at(discount, spec.as_of, *cash_settlement);
-            Ok(direct)
-        }
+        } => scheduled_cds(
+            spec,
+            curves,
+            *credit_curve,
+            (*step_in, *cash_settlement),
+            coupons,
+            quote,
+            *accrued_rebate,
+        ),
     }
 }
 
@@ -728,7 +856,6 @@ fn coordinate_derivative(
 fn validate_spec<const Q: usize>(
     spec: &ConvertibleCurveQuoteSpecV14,
     quotes: &[f64; Q],
-    config: &ConvertibleCurveBootstrapConfigV14,
 ) -> Result<(), ConvertibleCurveQuoteErrorV14> {
     if spec.curves.is_empty()
         || spec.quote_ids.len() != Q
@@ -741,13 +868,6 @@ fn validate_spec<const Q: usize>(
             .enumerate()
             .any(|(i, id)| id.trim().is_empty() || spec.quote_ids[..i].iter().any(|x| x == id))
         || spec.quote_units.iter().any(|x| !x.is_finite() || *x <= 0.0)
-        || config.max_iterations == 0
-        || !config.root_coordinate_tolerance.is_finite()
-        || !config.residual_tolerance.is_finite()
-        || !config.max_scaled_condition.is_finite()
-        || config.root_coordinate_tolerance <= 0.0
-        || config.residual_tolerance <= 0.0
-        || config.max_scaled_condition < 1.0
     {
         return Err(ConvertibleCurveQuoteErrorV14::InvalidInput(
             "invalid quote registry or bootstrap configuration".into(),
@@ -940,9 +1060,39 @@ pub fn bootstrap_convertible_curve_quotes_v14<const Q: usize>(
     quotes: [f64; Q],
     config: &ConvertibleCurveBootstrapConfigV14,
 ) -> Result<ConvertibleCurveQuotePullbackV14<Q>, ConvertibleCurveQuoteErrorV14> {
-    validate_spec(spec, &quotes, config)?;
-    let normalized_quotes: [f64; Q] = std::array::from_fn(|i| quotes[i] / spec.quote_units[i]);
-    if normalized_quotes.iter().any(|q| !q.is_finite()) {
+    if config.max_iterations == 0
+        || !config.root_coordinate_tolerance.is_finite()
+        || !config.residual_tolerance.is_finite()
+        || !config.max_scaled_condition.is_finite()
+        || config.root_coordinate_tolerance <= 0.0
+        || config.residual_tolerance <= 0.0
+        || config.max_scaled_condition < 1.0
+    {
+        return Err(ConvertibleCurveQuoteErrorV14::InvalidInput(
+            "invalid quote registry or bootstrap configuration".into(),
+        ));
+    }
+    build_pullback(spec, quotes, CurveRoots::Solve(config)).map(|(market, _)| market)
+}
+
+#[derive(Clone, Copy)]
+enum CurveRoots<'a> {
+    Solve(&'a ConvertibleCurveBootstrapConfigV14),
+    Replay(&'a [Vec<f64>]),
+}
+
+fn build_pullback<const Q: usize>(
+    spec: &ConvertibleCurveQuoteSpecV14,
+    quotes: [f64; Q],
+    roots: CurveRoots<'_>,
+) -> Result<(ConvertibleCurveQuotePullbackV14<Q>, Vec<Vec<f64>>), ConvertibleCurveQuoteErrorV14> {
+    validate_spec(spec, &quotes)?;
+    let external_quotes: Vec<Dual2<Q>> = quotes
+        .iter()
+        .enumerate()
+        .map(|(i, q)| Dual2::variable(*q, i) / spec.quote_units[i])
+        .collect();
+    if external_quotes.iter().any(|q| !q.all_lanes_finite()) {
         return Err(ConvertibleCurveQuoteErrorV14::InvalidInput(
             "non-finite normalized quote".into(),
         ));
@@ -1036,20 +1186,34 @@ pub fn bootstrap_convertible_curve_quotes_v14<const Q: usize>(
             pillar: *pillar,
             slot: slot_idx,
         };
-        let quote = normalized_quotes[slot_idx];
-        let (mut root, _, _, mut derivative) =
-            solve_coordinate(spec, helper, quote, &mut values, key, config)?;
-        for _ in 0..2 {
-            if !derivative.is_finite() || derivative.abs() < 1e-14 {
-                return Err(ConvertibleCurveQuoteErrorV14::Singular { pillar: slot_idx });
+        let q = external_quotes[slot_idx];
+        let quote = q.val;
+        let (root, derivative) = match roots {
+            CurveRoots::Solve(config) => {
+                let (mut root, _, _, mut derivative) =
+                    solve_coordinate(spec, helper, quote, &mut values, key, config)?;
+                for _ in 0..2 {
+                    if !derivative.is_finite() || derivative.abs() < 1e-14 {
+                        return Err(ConvertibleCurveQuoteErrorV14::Singular { pillar: slot_idx });
+                    }
+                    root -= scalar_residual(spec, helper, quote, &values)? / derivative;
+                    if !root.is_finite() {
+                        return Err(ConvertibleCurveQuoteErrorV14::NonFinite { pillar: slot_idx });
+                    }
+                    values[*curve][*pillar] = root;
+                    derivative = coordinate_derivative(spec, helper, quote, &values, key, root)?;
+                }
+                (root, derivative)
             }
-            root -= scalar_residual(spec, helper, quote, &values)? / derivative;
-            if !root.is_finite() {
-                return Err(ConvertibleCurveQuoteErrorV14::NonFinite { pillar: slot_idx });
+            CurveRoots::Replay(stored) => {
+                let root = stored[*curve][*pillar];
+                values[*curve][*pillar] = root;
+                (
+                    root,
+                    coordinate_derivative(spec, helper, quote, &values, key, root)?,
+                )
             }
-            values[*curve][*pillar] = root;
-            derivative = coordinate_derivative(spec, helper, quote, &values, key, root)?;
-        }
+        };
         if !derivative.is_finite() || derivative.abs() < 1e-14 {
             return Err(ConvertibleCurveQuoteErrorV14::Singular { pillar: slot_idx });
         }
@@ -1067,19 +1231,13 @@ pub fn bootstrap_convertible_curve_quotes_v14<const Q: usize>(
             diagnostic_slot = slot_idx;
         }
 
-        let external: Vec<_> = quotes
-            .iter()
-            .enumerate()
-            .map(|(i, q)| Dual2::variable(*q, i) / spec.quote_units[i])
-            .collect();
         dual_values[*curve][*pillar] = Dual2::from_value(root);
-        let current_set = set_builder(spec, &dual_values, external.clone())?;
-        let q = Dual2::variable(quotes[slot_idx], slot_idx) / spec.quote_units[slot_idx];
+        let current_set = set_builder(spec, &dual_values, Vec::new())?;
         let r0 = quote_residual(spec, helper, q, &current_set)?;
         let mut jet = Dual2::from_value(root);
         jet.d1 = r0.d1.map(|d| -d / derivative);
         dual_values[*curve][*pillar] = jet;
-        let lifted = set_builder(spec, &dual_values, external)?;
+        let lifted = set_builder(spec, &dual_values, Vec::new())?;
         let r1 = quote_residual(spec, helper, q, &lifted)?;
         for i in 0..Q {
             for j in 0..=i {
@@ -1096,12 +1254,7 @@ pub fn bootstrap_convertible_curve_quotes_v14<const Q: usize>(
     }
     // Slots that are not pillars remain external quote coordinates.  A pillar
     // slot's quote is also retained in the external registry for exact binding.
-    let external_quotes = quotes
-        .iter()
-        .enumerate()
-        .map(|(i, q)| Dual2::variable(*q, i) / spec.quote_units[i])
-        .collect::<Vec<_>>();
-    let curves = set_builder(spec, &dual_values, external_quotes.clone())?;
+    let curves = set_builder(spec, &dual_values, external_quotes)?;
     let pillars = dual_values.iter().flatten().copied().collect::<Vec<_>>();
     let jacobian = normalized_quote_jacobian(spec, &quotes, &values)?;
     let condition = if jacobian.is_empty() {
@@ -1116,61 +1269,71 @@ pub fn bootstrap_convertible_curve_quotes_v14<const Q: usize>(
             f64::INFINITY
         }
     };
-    if !condition.is_finite() || condition > config.max_scaled_condition {
+    if !condition.is_finite()
+        || matches!(roots, CurveRoots::Solve(config) if condition > config.max_scaled_condition)
+    {
         return Err(ConvertibleCurveQuoteErrorV14::IllConditioned);
     }
-    if correction > config.root_coordinate_tolerance || scaled_residual > config.residual_tolerance
-    {
-        let failing_slot = if correction > config.root_coordinate_tolerance {
-            correction_slot
-        } else {
-            diagnostic_slot
-        };
-        let pillar = match spec.slots.get(failing_slot) {
-            Some(ConvertibleCurveQuoteSlotV14::Pillar { pillar, .. }) => *pillar,
-            _ => failing_slot,
-        };
-        return Err(ConvertibleCurveQuoteErrorV14::BootstrapFailed { pillar });
-    }
+    if let CurveRoots::Solve(config) = roots {
+        if correction > config.root_coordinate_tolerance
+            || scaled_residual > config.residual_tolerance
+        {
+            let failing_slot = if correction > config.root_coordinate_tolerance {
+                correction_slot
+            } else {
+                diagnostic_slot
+            };
+            let pillar = match spec.slots.get(failing_slot) {
+                Some(ConvertibleCurveQuoteSlotV14::Pillar { pillar, .. }) => *pillar,
+                _ => failing_slot,
+            };
+            return Err(ConvertibleCurveQuoteErrorV14::BootstrapFailed { pillar });
+        }
 
-    // Re-evaluate every solved helper against the completed curve system.  A
-    // sequential solve must never leave a future-pillar seed hidden in the
-    // final report.
-    let final_curves = set_builder(spec, &dual_values, external_quotes.clone())?;
-    for (slot, quote_slot) in spec.slots.iter().enumerate() {
-        if let ConvertibleCurveQuoteSlotV14::Pillar { helper, .. } = quote_slot {
-            let residual = scheduled_helper_residual_v16(
-                spec,
-                helper,
-                Dual2::variable(quotes[slot], slot) / spec.quote_units[slot],
-                &final_curves,
-            )?;
-            let normalized = residual.val().abs();
-            let lanes_ok = (0..Q).all(|i| {
-                (residual.d1[i] * spec.quote_units[i]).abs() <= config.residual_tolerance * 32.0
-                    && (0..Q).all(|j| {
-                        (residual.d2[i][j] * spec.quote_units[i] * spec.quote_units[j]).abs()
-                            <= config.residual_tolerance * 128.0
-                    })
-            });
-            if !residual.all_lanes_finite() || !lanes_ok || normalized > config.residual_tolerance {
-                let pillar = match quote_slot {
-                    ConvertibleCurveQuoteSlotV14::Pillar { pillar, .. } => *pillar,
-                    _ => 0,
-                };
-                return Err(ConvertibleCurveQuoteErrorV14::BootstrapFailed { pillar });
+        // Re-evaluate every solved helper against the completed curve system.  A
+        // sequential solve must never leave a future-pillar seed hidden in the
+        // final report.
+        for (slot, quote_slot) in spec.slots.iter().enumerate() {
+            if let ConvertibleCurveQuoteSlotV14::Pillar { helper, .. } = quote_slot {
+                let residual = scheduled_helper_residual_v16(
+                    spec,
+                    helper,
+                    curves.external_quotes[slot],
+                    &curves,
+                )?;
+                let normalized = residual.val().abs();
+                let lanes_ok = (0..Q).all(|i| {
+                    (residual.d1[i] * spec.quote_units[i]).abs() <= config.residual_tolerance * 32.0
+                        && (0..Q).all(|j| {
+                            (residual.d2[i][j] * spec.quote_units[i] * spec.quote_units[j]).abs()
+                                <= config.residual_tolerance * 128.0
+                        })
+                });
+                if !residual.all_lanes_finite()
+                    || !lanes_ok
+                    || normalized > config.residual_tolerance
+                {
+                    let pillar = match quote_slot {
+                        ConvertibleCurveQuoteSlotV14::Pillar { pillar, .. } => *pillar,
+                        _ => 0,
+                    };
+                    return Err(ConvertibleCurveQuoteErrorV14::BootstrapFailed { pillar });
+                }
             }
         }
     }
-    Ok(ConvertibleCurveQuotePullbackV14 {
-        spec: spec.clone(),
-        quote_values: quotes,
-        curves,
-        pillar_jets: pillars,
-        max_normalized_root_correction: correction,
-        max_scaled_solve_residual: scaled_residual,
-        scaled_condition: condition,
-    })
+    Ok((
+        ConvertibleCurveQuotePullbackV14 {
+            spec: spec.clone(),
+            quote_values: quotes,
+            curves,
+            pillar_jets: pillars,
+            max_normalized_root_correction: correction,
+            max_scaled_solve_residual: scaled_residual,
+            scaled_condition: condition,
+        },
+        jacobian,
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1204,21 +1367,12 @@ pub fn evaluate_convertible_curve_quote_risk_v14<const Q: usize>(
             .iter()
             .any(|x| !x.is_finite() || *x < 0.0)
         || risk.horizon_times.windows(2).any(|w| w[1] <= w[0])
-        || risk.exposure.iter().any(|x| {
-            !(x.val.is_finite()
-                && x.d1.iter().all(|d| d.is_finite())
-                && x.d2.iter().flatten().all(|d| d.is_finite()))
-        })
-        || risk.initial_margin.iter().any(|x| {
-            !(x.val.is_finite()
-                && x.d1.iter().all(|d| d.is_finite())
-                && x.d2.iter().flatten().all(|d| d.is_finite()))
-        })
-        || risk.channels.iter().any(|x| {
-            !(x.val.is_finite()
-                && x.d1.iter().all(|d| d.is_finite())
-                && x.d2.iter().flatten().all(|d| d.is_finite()))
-        })
+        || risk
+            .exposure
+            .iter()
+            .chain(&risk.initial_margin)
+            .chain(&risk.channels)
+            .any(|x| !x.all_lanes_finite())
     {
         return Err(ConvertibleCurveQuoteErrorV14::InvalidInput(
             "invalid horizon or curve-risk channels".into(),

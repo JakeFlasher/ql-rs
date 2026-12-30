@@ -363,13 +363,16 @@ fn limiting_case_pure_heston_recovers_unit_leverage_and_cos_prices() {
             is_call,
         );
         let undisc = px * (r_dom * t_eff).exp();
-        let iv = implied_black_vol(fwd, k, t_eff, undisc, is_call).unwrap_or(p.v0.sqrt());
+        let iv = implied_black_vol(fwd, k, t_eff, undisc, is_call).unwrap();
         iv * iv * t_eff
     };
     let dupire_heston = |t: f64, s: f64| -> Result<f64, FxSlvAdiError> {
         let t_eff = t.clamp(0.02, expiry);
         let fwd = spot * ((r_dom - r_for) * t_eff).exp();
-        let y = (s / fwd).ln().clamp(-0.5, 0.5);
+        // Avoid inverting vanishing wing prices for the earliest difference
+        // stencil. All original leverage and COS comparisons remain interior.
+        let wing = (4.0 * p.v0.sqrt() * (t_eff - 0.005).sqrt()).min(0.5);
+        let y = (s / fwd).ln().clamp(-wing, wing);
         let w0 = heston_w(t_eff, y);
         let dy = 0.01;
         let wp = heston_w(t_eff, y + dy);
@@ -2077,6 +2080,59 @@ fn adversarial_fx_slv_and_3d_tarf_edge_regressions() {
 }
 
 #[test]
+fn slv_tarf_mc_redeems_repeated_capped_gains_at_the_tenth_fixing() {
+    let cal = try_calibrate_fx_slv_adi(
+        &FxSlvHestonParams::default(),
+        1.,
+        &|_: f64, _: f64| Ok(0.1),
+        &FxSlvAdiCalibrationConfig {
+            nx: 31,
+            nv: 17,
+            nt: 16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cfg = FxSlvMcConfig {
+        n_paths: 4,
+        steps_per_year: 36,
+        seed: 42,
+    };
+    for (style, cash) in [
+        (TargetRedemptionStyle::ExactCap, 1.),
+        (TargetRedemptionStyle::FullCoupon, 1.),
+        (TargetRedemptionStyle::ZeroKnockout, 0.9),
+    ] {
+        let s = FxSlvTarfSpec {
+            strike: 0.01,
+            target_cap: 1.,
+            fixing_cap: Some(0.1),
+            fixing_times: (1..=11).map(|i| f64::from(i) / 12.).collect(),
+            redemption_style: style,
+            ..Default::default()
+        };
+        let out = try_price_fx_slv_tarf_mc(&cal, &s, &cfg).unwrap();
+        assert_eq!(out.target_knockout_probability, 1.);
+        assert_eq!(out.expected_knockout_time, 10. / 12.);
+        assert!((out.expected_accumulated_gain - cash).abs() < 1e-14);
+        for (target_cap, time) in [
+            (0.7_f64.next_down(), 1.),
+            (0.7, 1.),
+            (0.7_f64.next_up(), 2.),
+        ] {
+            let short = FxSlvTarfSpec {
+                initial_accumulated_gain: 0.2,
+                fixing_cap: Some(0.5),
+                target_cap,
+                ..s.clone()
+            };
+            let out = try_price_fx_slv_tarf_mc(&cal, &short, &cfg).unwrap();
+            assert_eq!(out.expected_knockout_time, time / 12.);
+        }
+    }
+}
+
+#[test]
 fn seasoned_near_cap_tarf_left_limit_matches_mc_and_step_cap_guard() {
     let flat_lv = |_t: f64, _s: f64| Ok(0.14);
     let p = FxSlvHestonParams {
@@ -2279,6 +2335,690 @@ fn qe_mc_small_and_zero_mixed_xi_martingale_and_price_stability() {
             "high-psi QE put-call parity / martingale drift at rho={rho}: c={:.6}, p={:.6}, parity={parity:.6}",
             mc_c.price,
             mc_p.price
+        );
+    }
+}
+
+#[test]
+fn slv_mc_weights_each_path_once_for_vanilla_and_tarf() {
+    let p = FxSlvHestonParams {
+        spot: 1.,
+        r_dom: 0.,
+        r_for: 0.,
+        rho: 0.,
+        mixing_factor: 0.,
+        ..Default::default()
+    };
+    let mut cal = try_calibrate_fx_slv_adi(
+        &p,
+        1.,
+        &|_: f64, _: f64| Ok(0.1),
+        &FxSlvAdiCalibrationConfig {
+            nx: 31,
+            nv: 17,
+            nt: 16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for row in &mut cal.leverage_slices {
+        row.fill(1.);
+    }
+    let cfg = FxSlvMcConfig {
+        n_paths: 5,
+        steps_per_year: 4,
+        seed: 42,
+    };
+    let rng = ql_mc::PhiloxRng::new(cfg.seed);
+    let gains: [f64; 5] = std::array::from_fn(|i| {
+        let z = (0..4)
+            .map(|m| rng.normal4((i / 2) as u64, m)[1])
+            .sum::<f64>()
+            / 2.;
+        let w = if i % 2 == 0 { z } else { -z };
+        ((0.1 * w - 0.005).exp() - 1.).max(0.)
+    });
+    let mc = try_price_fx_slv_vanilla_mc(&cal, 1., 1., true, &cfg).unwrap();
+    let [a, b, c, d, _] = gains;
+    let pair_var = ((a + b) - (c + d)).powi(2) / 8.;
+    let diff_sq = ((a - b).powi(2) + (c - d).powi(2)) / 8.;
+    assert!((mc.price - gains.iter().sum::<f64>() / 5.).abs() < 1e-14);
+    assert!((mc.std_error - (9. * pair_var + diff_sq).sqrt() / 5.).abs() < 1e-14);
+    let spec = FxSlvTarfSpec {
+        strike: 1.,
+        target_cap: 0.01,
+        fixing_times: vec![1.],
+        redemption_style: TargetRedemptionStyle::FullCoupon,
+        downside_leverage: 0.,
+        ..Default::default()
+    };
+    let tarf = try_price_fx_slv_tarf_mc(&cal, &spec, &cfg).unwrap();
+    let ko_count = gains.iter().filter(|&&x| x >= spec.target_cap).count();
+    assert!((tarf.npv - mc.price).abs() < 1e-14);
+    assert!((tarf.expected_accumulated_gain - mc.price).abs() < 1e-14);
+    assert!((tarf.std_error - mc.std_error).abs() < 1e-14);
+    assert_eq!(tarf.target_knockout_probability, ko_count as f64 / 5.);
+}
+
+#[test]
+fn slv_mc_rejects_excessive_steps_and_overflow_before_simulation() {
+    let cal = try_calibrate_fx_slv_adi(
+        &FxSlvHestonParams::default(),
+        1.,
+        &|_: f64, _: f64| Ok(0.1),
+        &FxSlvAdiCalibrationConfig {
+            nx: 31,
+            nv: 17,
+            nt: 16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let spec = FxSlvTarfSpec::default();
+    for (n_paths, steps_per_year) in [(1, usize::MAX), (usize::MAX, 4), (1, 100_001)] {
+        let cfg = FxSlvMcConfig {
+            n_paths,
+            steps_per_year,
+            seed: 42,
+        };
+        assert!(matches!(
+            try_price_fx_slv_vanilla_mc(&cal, 1., 1., true, &cfg),
+            Err(FxSlvAdiError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            try_price_fx_slv_tarf_mc(&cal, &spec, &cfg),
+            Err(FxSlvAdiError::InvalidInput(_))
+        ));
+        assert_eq!(
+            try_price_fx_slv_vanilla_mc(&cal, 1., 0., true, &cfg)
+                .unwrap()
+                .std_error,
+            0.
+        );
+        let settled = FxSlvTarfSpec {
+            initial_accumulated_gain: spec.target_cap,
+            ..spec.clone()
+        };
+        assert_eq!(
+            try_price_fx_slv_tarf_mc(&cal, &settled, &cfg).unwrap().npv,
+            0.
+        );
+    }
+    let spec = FxSlvTarfSpec {
+        fixing_times: vec![1e-8, 1.],
+        ..spec
+    };
+    let cfg = FxSlvMcConfig {
+        n_paths: 1,
+        steps_per_year: 99_999,
+        seed: 42,
+    };
+    assert!(matches!(
+        try_price_fx_slv_tarf_mc(&cal, &spec, &cfg),
+        Err(FxSlvAdiError::InvalidInput(_))
+    ));
+}
+
+fn small_adi_calibration() -> FxSlvAdiCalibrationConfig {
+    FxSlvAdiCalibrationConfig {
+        nx: 31,
+        nv: 17,
+        nt: 12,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn explicit_dupire_uses_supplied_derivatives_without_quote_regularization() {
+    let vol = |w, dt, dyy| try_gatheral_dupire_local_vol(1., 0., w, dt, 0., dyy);
+    // Flat in strike, so local variance is exactly the calendar derivative.
+    for (w, dt) in [(0.01, 0.0001), (1e-12, 1e-12), (1e-310, 1e-310)] {
+        assert!((vol(w, dt, 0.).unwrap() / f64::sqrt(dt) - 1.).abs() < 1e-14);
+    }
+    assert_eq!(vol(0.1, 0., 0.).unwrap(), 0.);
+    assert!(vol(0.1, -0.01, 0.).is_err());
+    assert!(vol(0.1, 0.04, -2.).is_err());
+    // Positive density g(0) = 1 + w''(0)/2 = .01 is still admissible.
+    assert!((vol(0.1, 0.04, -1.98).unwrap() - 2.).abs() < 2e-14);
+    let d = Dual::<1>::from_value;
+    let active =
+        |s| try_gatheral_dupire_local_vol(1., d(0.), d(0.01), Dual::variable(s, 0), d(0.), d(0.));
+    assert!((active(1e-4).unwrap().d[0] - 50.).abs() < 1e-12);
+    assert!(active(0.).is_err());
+}
+
+#[test]
+fn dupire_log_moneyness_queries_validate_the_market_and_restore_the_tape() {
+    let _guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(1.));
+    let before = x * x;
+    let c = TapeVar::from_f64;
+    let mut surface = FxVannaVolgaDupireSurface::try_from_flat_quote(
+        x,
+        c(0.03),
+        c(0.01),
+        FxSmileQuote {
+            atm_vol: c(0.1),
+            rr_25d: c(0.),
+            bf_25d: c(0.),
+        },
+    )
+    .unwrap();
+    let mark = TapeScope::with_active(|t| t.len());
+    for (t, y) in [(f64::NAN, 0.), (-1., 0.), (1., f64::INFINITY)] {
+        assert!(surface.implied_vol_at_log_moneyness(t, c(y)).is_err());
+    }
+    surface.r_dom = c(1000.);
+    assert!(surface.implied_vol_at_log_moneyness(1., c(0.)).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), mark);
+    assert_eq!(TapeScope::gradient_from(before).gradient(x), 2.);
+}
+
+#[test]
+fn slv_checks_every_local_volatility_sample_and_its_active_lanes() {
+    let cfg = small_adi_calibration();
+    for mixing_factor in [0., 1.] {
+        let p = FxSlvHestonParams {
+            mixing_factor,
+            ..Default::default()
+        };
+        for bad in [0., -0.1, f64::INFINITY, f64::NAN] {
+            let lv = |t: f64, _| Ok(if t > 0.1 { bad } else { 0.12 });
+            assert!(matches!(
+                try_calibrate_fx_slv_adi(&p, 1., &lv, &cfg),
+                Err(FxSlvAdiError::InvalidInput(_))
+            ));
+        }
+    }
+    let p = FxSlvHestonParams::<Dual<1>>::default();
+    let bad_lane = |t: f64, _| {
+        Ok(Dual {
+            val: 0.11,
+            d: [if t > 0.2 { f64::NAN } else { 0. }],
+        })
+    };
+    assert!(matches!(
+        try_calibrate_fx_slv_adi(&p, 1., &bad_lane, &cfg),
+        Err(FxSlvAdiError::InvalidInput(_))
+    ));
+    let _guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(0.12));
+    let mark = TapeScope::with_active(|t| t.len());
+    let p = FxSlvHestonParams::<TapeVar>::default();
+    let lv = |t: f64, _| Ok(if t > 0.1 { -x } else { x });
+    assert!(try_calibrate_fx_slv_adi(&p, 1., &lv, &cfg).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), mark);
+}
+
+#[test]
+fn slv_calibration_does_not_drop_short_expiries_or_overflow_the_time_grid() {
+    let p = FxSlvHestonParams {
+        mixing_factor: 0.,
+        ..Default::default()
+    };
+    let lv = |_, _| Ok(0.1);
+    let cfg = small_adi_calibration();
+    let cal = try_calibrate_fx_slv_adi(&p, 1e-13, &lv, &cfg).unwrap();
+    assert_eq!(cal.times.last(), Some(&cal.expiry));
+    assert!(cal.times.windows(2).all(|t| t[0] < t[1]));
+    assert_eq!(cal.leverage_slices.len(), cal.times.len());
+    assert!(
+        try_calibrate_fx_slv_adi(&p, 1., &lv, &FxSlvAdiCalibrationConfig { nt: 2000, ..cfg })
+            .is_ok()
+    );
+    let mut malformed = cal;
+    malformed.expiry = 0.25;
+    assert!(
+        try_price_fx_slv_vanilla_adi(
+            &malformed,
+            p.spot,
+            0.1,
+            true,
+            &FxSlvVanillaAdiConfig::default()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn unrepresentable_adi_iteration_counts_return_typed_errors() {
+    let cfg = small_adi_calibration();
+    let p = FxSlvHestonParams::<f64>::default();
+    let lv = |_, _| Ok(0.1);
+    assert!(matches!(
+        try_calibrate_fx_slv_adi(
+            &p,
+            1.,
+            &lv,
+            &FxSlvAdiCalibrationConfig {
+                predictor_corrector_steps: usize::MAX,
+                ..cfg
+            }
+        ),
+        Err(FxSlvAdiError::InvalidInput(_))
+    ));
+    let cal = try_calibrate_fx_slv_adi(&p, 1., &lv, &cfg).unwrap();
+    assert!(matches!(
+        try_price_fx_slv_vanilla_adi(
+            &cal,
+            1.,
+            1.,
+            true,
+            &FxSlvVanillaAdiConfig {
+                nt: usize::MAX,
+                ..Default::default()
+            }
+        ),
+        Err(FxSlvAdiError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn normalized_fx_units_preserve_leverage_prices_greeks_and_continuous_barriers() {
+    let solve = |unit: f64| {
+        let p = FxSlvHestonParams {
+            spot: unit,
+            r_dom: 0.,
+            r_for: 0.,
+            mixing_factor: 0.,
+            ..Default::default()
+        };
+        let lv = |_: f64, s: f64| Ok(0.1 + 0.2 * (s / unit).ln().powi(2));
+        let cal = try_calibrate_fx_slv_adi(&p, 1., &lv, &small_adi_calibration()).unwrap();
+        let van = try_price_fx_slv_vanilla_adi(
+            &cal,
+            unit,
+            1.,
+            true,
+            &FxSlvVanillaAdiConfig {
+                nx: 65,
+                nv: 13,
+                nt: 30,
+            },
+        )
+        .unwrap();
+        let tarf = FxSlvTarfSpec {
+            strike: 0.75 * unit,
+            target_cap: 0.1 * unit,
+            fixing_times: vec![0.125],
+            spot_barrier: Some(FxTarfSpotBarrier {
+                level: 1.6 * unit,
+                is_up_and_out: true,
+                monitoring: FxTarfBarrierMonitoring::Continuous,
+            }),
+            ..Default::default()
+        };
+        let adi = try_price_fx_slv_tarf_adi(
+            &cal,
+            &tarf,
+            &FxSlvTarfAdiConfig {
+                nx: 65,
+                nv: 13,
+                na: 9,
+                steps_per_fixing: 10,
+                rannacher_steps: 2,
+            },
+        )
+        .unwrap();
+        let mc = try_price_fx_slv_tarf_mc(
+            &cal,
+            &tarf,
+            &FxSlvMcConfig {
+                n_paths: 500,
+                steps_per_year: 40,
+                seed: 42,
+            },
+        )
+        .unwrap();
+        assert_eq!(mc.barrier_knockout_probability, 0.);
+        [
+            cal.leverage(0.25, unit),
+            cal.leverage_real(0.25, unit),
+            van.price / unit,
+            van.delta,
+            van.gamma * unit,
+            adi.npv / unit,
+            mc.npv / unit,
+        ]
+    };
+    let reference = solve(1.);
+    assert!((reference[0] - 1.).abs() < 1e-12);
+    assert!((reference[5] - 0.1).abs() < 2e-6);
+    for unit in [1e-170, 1e-16, 1e170] {
+        for (scaled, expected) in solve(unit).into_iter().zip(reference) {
+            assert!(
+                (scaled - expected).abs() < 2e-10,
+                "unit={unit:e} observed={scaled} expected={expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn narrow_fx_laws_resolve_call_premiums_in_both_pde_directions() {
+    for mixing_factor in [0., 1.] {
+        let p = FxSlvHestonParams {
+            spot: 1.,
+            r_dom: 0.,
+            r_for: 0.,
+            rho: -0.5,
+            vol_of_vol: 0.2,
+            mixing_factor,
+            ..Default::default()
+        };
+        for (sigma, t) in [(1e-4, 1.), (1e-8, 1.), (0.1, 1e-10)] {
+            let cc = FxSlvAdiCalibrationConfig {
+                nx: 65,
+                nv: 21,
+                nt: 30,
+                ..Default::default()
+            };
+            let cal = try_calibrate_fx_slv_adi(&p, t, &|_, _| Ok(sigma), &cc).unwrap();
+            let price = try_price_fx_slv_vanilla_adi(
+                &cal,
+                1.,
+                t,
+                true,
+                &FxSlvVanillaAdiConfig {
+                    nx: 65,
+                    nv: 21,
+                    nt: 30,
+                },
+            )
+            .unwrap();
+            let expected = garman_kohlhagen_price(1., 1., sigma, t, 0., 0., true);
+            let density_call = cal
+                .spot_grid
+                .iter()
+                .zip(&cal.marginal_log_spot_density)
+                .zip(&cal.dx)
+                .map(|((&s, &q), &dx)| (s - 1.).max(0.) * q * dx)
+                .sum::<f64>();
+            assert!((cal.leverage(0., 1.) * p.v0.sqrt() / sigma - 1.).abs() < 1e-12);
+            assert!(
+                (price.price / expected - 1.).abs() < 0.004,
+                "backward={price:?} expected={expected}"
+            );
+            assert!(
+                (density_call / expected - 1.).abs() < 0.004,
+                "forward={density_call} expected={expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn forward_level_pde_preserves_fx_parity_with_carry_larger_than_total_volatility() {
+    for carry in [-0.08, 0.15] {
+        let p = FxSlvHestonParams {
+            spot: 1.,
+            r_dom: 0.03,
+            r_for: 0.03 - carry,
+            mixing_factor: 0.,
+            ..Default::default()
+        };
+        let cal =
+            try_calibrate_fx_slv_adi(&p, 1., &|_, _| Ok(0.02), &small_adi_calibration()).unwrap();
+        let k = carry.exp();
+        let cfg = FxSlvVanillaAdiConfig {
+            nx: 51,
+            nv: 19,
+            nt: 30,
+        };
+        let call = try_price_fx_slv_vanilla_adi(&cal, k, 1., true, &cfg).unwrap();
+        let put = try_price_fx_slv_vanilla_adi(&cal, k, 1., false, &cfg).unwrap();
+        let expected = garman_kohlhagen_price(p.spot, k, 0.02, 1., p.r_dom, p.r_for, true);
+        assert!(
+            (call.price - expected).abs() < 2e-5,
+            "actual={} expected={expected}",
+            call.price
+        );
+        assert!((call.price - put.price).abs() < 1e-12);
+        assert!((call.delta - put.delta - (-p.r_for).exp()).abs() < 2e-11);
+        assert!((call.gamma - put.gamma).abs() < 2e-9);
+        let expired = try_price_fx_slv_vanilla_adi(&cal, 1., 0., true, &cfg).unwrap();
+        assert_eq!(
+            [expired.price, expired.delta, expired.gamma, expired.dv0],
+            [0.; 4]
+        );
+    }
+}
+
+#[test]
+fn low_feller_fx_slv_converges_towards_flat_local_vol_and_preserves_mass() {
+    let p = FxSlvHestonParams {
+        spot: 1.,
+        r_dom: 0.03,
+        r_for: 0.01,
+        kappa: 1.,
+        theta: 0.01,
+        v0: 0.01,
+        rho: -0.85,
+        vol_of_vol: 1.,
+        mixing_factor: 1.,
+    };
+    let exact = garman_kohlhagen_price(1., 1., 0.2, 5., p.r_dom, p.r_for, true);
+    let price = |nx, nv, nt, vc: FxSlvVanillaAdiConfig| {
+        let cal = try_calibrate_fx_slv_adi(
+            &p,
+            5.,
+            &|_, _| Ok(0.2),
+            &FxSlvAdiCalibrationConfig {
+                nx,
+                nv,
+                nt,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mean = cal
+            .spot_grid
+            .iter()
+            .zip(&cal.marginal_log_spot_density)
+            .zip(&cal.dx)
+            .map(|((&s, &q), &dx)| s * q * dx)
+            .sum::<f64>();
+        assert!((mean - 0.1_f64.exp()).abs() < 4e-4, "E[S]={mean}");
+        assert!((cal.total_mass - 1.).abs() < 1e-12);
+        assert!(cal.min_terminal_density() >= 0.);
+        let call = try_price_fx_slv_vanilla_adi(&cal, 1., 5., true, &vc).unwrap();
+        let put = try_price_fx_slv_vanilla_adi(&cal, 1., 5., false, &vc).unwrap();
+        assert!((call.price - put.price - ((-0.05_f64).exp() - (-0.15_f64).exp())).abs() < 2e-11);
+        (call.price - exact).abs()
+    };
+    let coarse = price(
+        41,
+        21,
+        25,
+        FxSlvVanillaAdiConfig {
+            nx: 51,
+            nv: 19,
+            nt: 30,
+        },
+    );
+    let fine = price(
+        121,
+        61,
+        150,
+        FxSlvVanillaAdiConfig {
+            nx: 121,
+            nv: 61,
+            nt: 150,
+        },
+    );
+    assert!(
+        coarse < 0.02 && fine < 0.005 && fine < coarse,
+        "coarse={coarse} fine={fine}"
+    );
+}
+
+#[test]
+fn seasoned_tarf_uses_the_known_accumulator_at_the_first_fixing() {
+    let p = FxSlvHestonParams {
+        spot: 1.,
+        r_dom: 0.,
+        r_for: 0.,
+        mixing_factor: 0.,
+        ..Default::default()
+    };
+    let cal = try_calibrate_fx_slv_adi(&p, 1., &|_, _| Ok(0.1), &small_adi_calibration()).unwrap();
+    let cfg = FxSlvTarfAdiConfig {
+        nx: 65,
+        nv: 13,
+        na: 8,
+        steps_per_fixing: 10,
+        rannacher_steps: 2,
+    };
+    let spec = FxSlvTarfSpec {
+        strike: 0.25,
+        target_cap: 0.125,
+        fixing_cap: Some(0.03125),
+        fixing_times: vec![0.25],
+        redemption_style: TargetRedemptionStyle::ZeroKnockout,
+        ..Default::default()
+    };
+    let mc_cfg = FxSlvMcConfig {
+        n_paths: 500,
+        steps_per_year: 40,
+        seed: 42,
+    };
+    // The coupon reaches its cap except more than 25 standard deviations into the left tail.
+    for (initial, expected) in [(0.093, 0.03125), (0.09375, 0.), (0.094, 0.), (0.125, 0.)] {
+        let trade = FxSlvTarfSpec {
+            initial_accumulated_gain: initial,
+            ..spec.clone()
+        };
+        let adi = try_price_fx_slv_tarf_adi(&cal, &trade, &cfg).unwrap();
+        let mc = try_price_fx_slv_tarf_mc(&cal, &trade, &mc_cfg).unwrap();
+        assert!(
+            (adi.npv - expected).abs() < 1e-12,
+            "A0={initial} price={}",
+            adi.npv
+        );
+        assert!((mc.npv - expected).abs() < 1e-12);
+    }
+    // C² smoothing at half of its positive half-width gives 459/512.
+    let smooth = FxSlvTarfSpec {
+        initial_accumulated_gain: 0.09325,
+        smoothing_eps: 0.001,
+        ..spec
+    };
+    let value = try_price_fx_slv_tarf_adi(&cal, &smooth, &cfg).unwrap().npv;
+    assert!(
+        (value - 0.03125 * 459. / 512.).abs() < 1e-12,
+        "smooth={value}"
+    );
+}
+
+#[test]
+fn material_vanilla_bound_failure_retries_once_and_discards_the_trial_tape() {
+    let _guard = TapeScope::guard();
+    let d = TapeVar::from_f64;
+    let p = FxSlvHestonParams {
+        spot: d(1.),
+        r_dom: d(0.03),
+        r_for: d(0.01),
+        v0: d(0.01),
+        theta: d(0.01),
+        kappa: d(1.),
+        rho: d(-0.85),
+        vol_of_vol: d(1.),
+        mixing_factor: d(1.),
+    };
+    let cc = FxSlvAdiCalibrationConfig {
+        nx: 17,
+        nv: 7,
+        nt: 6,
+        predictor_corrector_steps: 1,
+        ..Default::default()
+    };
+    let c = try_calibrate_fx_slv_adi(&p, 5., &|_, _| Ok(d(0.2)), &cc).unwrap();
+    let k = TapeScope::with_active(|t| t.input(1.));
+    let solve = |nt| {
+        let before = TapeScope::with_active(|t| t.len());
+        let v = try_price_fx_slv_vanilla_adi(
+            &c,
+            k,
+            5.,
+            false,
+            &FxSlvVanillaAdiConfig { nx: 17, nv: 7, nt },
+        )
+        .unwrap();
+        (v.price, TapeScope::with_active(|t| t.len()) - before)
+    };
+    let (price, count) = solve(6);
+    let (refined, expected_ops) = solve(12);
+    let reference = garman_kohlhagen_price(1., 1., 0.2, 5., 0.03, 0.01, false);
+    assert!(
+        (price.val() - reference).abs() < 0.01,
+        "price={} reference={reference}",
+        price.val()
+    );
+    assert_eq!(price.val(), refined.val());
+    assert_eq!(count, expected_ops);
+    let g = TapeScope::gradient_from(price - refined);
+    assert!(g.gradient(k).abs() < 1e-12);
+}
+
+#[test]
+fn continuous_tarf_barrier_level_ad_matches_the_absorbing_lognormal_law() {
+    // At zero rates, a one-fixing positive coupon is an up-and-out call.
+    // The drifted log density below b subtracts its image with weight e^(-b).
+    let up_and_out = |h: f64| {
+        let b = h.ln();
+        let integral = |mean: f64| {
+            let phi = |z: f64| <f64 as Real>::norm_cdf(z);
+            (mean + 0.02).exp() * (phi((b - mean - 0.04) / 0.2) - phi((-mean - 0.04) / 0.2))
+                - (phi((b - mean) / 0.2) - phi(-mean / 0.2))
+        };
+        integral(-0.02) - (-b).exp() * integral(2. * b - 0.02)
+    };
+    let d = Dual::<1>::from_value;
+    let params = FxSlvHestonParams {
+        spot: d(1.),
+        r_dom: d(0.),
+        r_for: d(0.),
+        v0: d(0.04),
+        theta: d(0.04),
+        mixing_factor: d(0.),
+        ..Default::default()
+    };
+    let cal = try_calibrate_fx_slv_adi(&params, 1., &|_, _| Ok(d(0.2)), &small_adi_calibration())
+        .unwrap();
+    let cfg = FxSlvTarfAdiConfig {
+        nx: 201,
+        nv: 11,
+        na: 2,
+        steps_per_fixing: 120,
+        rannacher_steps: 2,
+    };
+    for (is_up_and_out, level, direction) in [
+        (true, 1.2, FxTarfDirection::Bullish),
+        (false, 1. / 1.2, FxTarfDirection::Bearish),
+    ] {
+        let trade = FxSlvTarfSpec {
+            strike: d(1.),
+            target_cap: d(2.),
+            fixing_times: vec![1.],
+            downside_leverage: d(0.),
+            direction,
+            redemption_style: TargetRedemptionStyle::FullCoupon,
+            spot_barrier: Some(FxTarfSpotBarrier {
+                level: Dual::variable(level, 0),
+                is_up_and_out,
+                monitoring: FxTarfBarrierMonitoring::Continuous,
+            }),
+            ..Default::default()
+        };
+        let value = try_price_fx_slv_tarf_adi(&cal, &trade, &cfg).unwrap().npv;
+        // Put-call symmetry at S = K = 1 maps the down barrier to 1/H.
+        let reference = |h: f64| up_and_out(if is_up_and_out { h } else { 1. / h });
+        let bump = 1e-5;
+        let expected = (reference(level + bump) - reference(level - bump)) / (2. * bump);
+        assert!((value.val - reference(level)).abs() < 3e-6);
+        assert!(
+            (value.d[0] - expected).abs() < 2e-5,
+            "H={level} {value:?} expected={expected}"
         );
     }
 }

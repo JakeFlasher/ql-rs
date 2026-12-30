@@ -6,8 +6,8 @@
 //! Generic over `T: Real` (`f64`, `Dual`, `Dual2`, `TapeVar`) with `TapeScope::rollback_on_err`.
 
 use crate::quadrature::gauss_legendre;
-use ql_ad::{Dual, Real, TapeScope};
-use ql_curves::YieldTermStructure;
+use ql_ad::{Dual, Real, ScaledJetCoeff as Wide, TapeScope};
+use ql_curves::{CashflowDiscount, DatedCashflowError, YieldTermStructure, forecast_log_growth};
 use ql_instruments::SwapType;
 use ql_math::{brent_solve, solve_tridiagonal};
 use ql_models::{CrossAssetError, IrLgm1fParametrization};
@@ -15,8 +15,11 @@ use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, DayCounter, Period, Schedule,
     ScheduleBuilder, TimeError,
 };
-use ql_vol::{bachelier_price, black76_with_difference};
-use std::ops::{Add, Div, Mul, Sub};
+use ql_vol::{
+    AdSabrSmile, black76_digital_with_difference, black76_price_with_difference,
+    try_normal_sabr_vol,
+};
+type Tangent<T> = ql_ad::Jet1<T>;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -72,7 +75,7 @@ fn d1<T: Real>(x: T) -> Dual<1> {
     Dual::from_value(x.val())
 }
 fn time_from(origin: Date, target: Date, clock: &DayCounter) -> Res<f64> {
-    let t = clock.year_fraction(origin, target, None, None);
+    let t = ql_curves::curve_time(clock, origin, target);
     ensure!(t.is_finite(), BadDate("non-finite year fraction"));
     Ok(t)
 }
@@ -89,42 +92,46 @@ fn build_fwd_sched(
         .rule(DateGenerationRule::Forward)
         .try_build()?)
 }
-fn checked_rel_df<T: Real, C: YieldTermStructure<T> + ?Sized>(
-    c: &C,
-    df0: T,
-    target: Date,
-    clk: &DayCounter,
-    lbl: &'static str,
-) -> Res<T> {
-    let t = time_from(c.reference_date(), target, clk)?;
-    ensure!(t >= 0.0, BadDate(lbl));
-    let df = if t == 0.0 {
-        T::one()
-    } else {
-        c.discount_factor(t)
-    };
-    let rel = df / df0;
-    ensure!(fin_pos(df) && fin_pos(rel), Num(lbl));
-    Ok(rel)
+fn discount_error(e: DatedCashflowError) -> KnockOutAndDigitalError {
+    match e {
+        DatedCashflowError::Terms => BadDate("invalid discount date"),
+        DatedCashflowError::Value => Num("invalid discount factor"),
+        DatedCashflowError::Calendar(e) => e.into(),
+    }
 }
-fn resolve_asof_dfs<
+
+fn asof_discount<
+    'a,
     T: Real,
     D: YieldTermStructure<T> + ?Sized,
     F: YieldTermStructure<T> + ?Sized,
 >(
     as_of: Date,
-    d: &D,
-    f: &F,
-    clk: &DayCounter,
-) -> Res<(T, T)> {
+    discount: &'a D,
+    forward: &F,
+    clock: &'a DayCounter,
+) -> Res<CashflowDiscount<'a, T, D>> {
     ensure!(
-        as_of >= d.reference_date() && as_of >= f.reference_date(),
+        as_of >= discount.reference_date() && as_of >= forward.reference_date(),
         BadDate("as_of precedes curve")
     );
-    Ok((
-        checked_rel_df(d, T::one(), as_of, clk, "as_of df")?,
-        checked_rel_df(f, T::one(), as_of, clk, "as_of df")?,
-    ))
+    let disc = CashflowDiscount::new(discount, clock, as_of).map_err(discount_error)?;
+    TapeScope::probe(|| CashflowDiscount::new(forward, clock, as_of).map(|_| ()))
+        .map_err(discount_error)?;
+    Ok(disc)
+}
+
+fn log_growth<T: Real>(
+    forward: &(impl YieldTermStructure<T> + ?Sized),
+    clock: &DayCounter,
+    start: Date,
+    end: Date,
+) -> Res<T> {
+    ensure!(
+        start >= forward.reference_date() && start <= end,
+        BadDate("invalid forward dates")
+    );
+    forecast_log_growth(start, end, forward, clock).map_err(|_| Num("invalid forward growth"))
 }
 
 // --- Part 1: DatedKnockOutSwap (1F LGM Backward Gaussian Convolution) ---
@@ -182,6 +189,7 @@ pub struct KnockOutSwapFloatCoupon<T: Real = f64> {
     pub index_accrual_fraction: f64,
     pub gearing: T,
     pub spread: T,
+    /// Required for an unpaid coupon fixed before as_of. Ignored for a future fixing.
     pub historical_fixing: Option<T>,
 }
 
@@ -228,172 +236,217 @@ pub struct KnockOutSwapValuation<T: Real = f64> {
 }
 
 #[derive(Clone, Copy)]
-struct KoFixCf<T: Real>(Date, T, T, T, T);
+struct KoFixCf<T: Real> {
+    start: Date,
+    h: T,
+    annuity: T,
+    accrual: f64,
+    rate: T,
+}
+
 impl<T: Real> KoFixCf<T> {
-    fn freeze_d1(&self) -> KoFixCf<Dual<1>> {
-        KoFixCf(self.0, d1(self.1), d1(self.2), d1(self.3), d1(self.4))
+    fn cash(&self, weight: T, rate: T) -> T {
+        if self.accrual == 1. {
+            weight * rate
+        } else {
+            T::sum_products(&[(Wide::from_f64(self.accrual), [weight, rate])])
+        }
     }
-    fn annuity(&self, zeta_t: T, z: T) -> T {
-        self.3 * self.2 * (-self.1 * z - self.1 * self.1 * zeta_t * 0.5).exp()
+    fn weight<U: Real>(&self, width: U, z: U, lift: fn(T) -> U) -> U {
+        let h = lift(self.h) * width;
+        lift(self.annuity) * (-h * (z + h * 0.5)).exp()
     }
-    fn annuity_jet(&self, zeta_t: T, z: StrikeJet<T>) -> StrikeJet<T> {
-        StrikeJet::c(self.3 * self.2)
-            * (StrikeJet::c(-self.1) * z - StrikeJet::c(self.1 * self.1 * zeta_t * 0.5)).exp()
-    }
-    fn pv(&self, zeta_t: T, z: T) -> T {
-        self.annuity(zeta_t, z) * self.4
+}
+
+// Split today's index from the change at the observation. The latter
+// remains visible even when the index or the spread dwarfs it.
+#[derive(Clone, Copy)]
+struct KoIndex<T: Real> {
+    forward: T,
+    gross: T,
+    gearing: T,
+    accrual: f64,
+    drift: T,
+    loading: T,
+}
+impl<T: Real> KoIndex<T> {
+    fn change<U: Real>(&self, z: U, lift: fn(T) -> U) -> U {
+        let d = (lift(self.loading) * z + lift(self.drift)).exp_m1();
+        lift(self.gearing) * (lift(self.gross) * d / self.accrual)
     }
 }
 
 #[derive(Clone, Copy)]
-enum KoFltRate<T: Real> {
-    Known(T),
-    Unfixed(f64, T, T, T, T, f64, T, T),
+struct KoTiming<T: Real> {
+    fix: f64,
+    dh: T,
+    average: T,
+    payment: f64,
+    end: f64,
 }
 
-#[derive(Clone, Copy)]
-struct KoFltCf<T: Real>(Date, T, T, T, KoFltRate<T>);
-impl<T: Real> KoFltCf<T> {
-    fn freeze_d1(&self) -> KoFltCf<Dual<1>> {
-        let rate = match self.4 {
-            KoFltRate::Known(r) => KoFltRate::Known(d1(r)),
-            KoFltRate::Unfixed(tf, zf, hs, he, fr, it, g, sp) => {
-                KoFltRate::Unfixed(tf, d1(zf), d1(hs), d1(he), d1(fr), it, d1(g), d1(sp))
+struct KoReset<T: Real> {
+    spread: KoFixCf<T>,
+    index: KoIndex<T>,
+    pending: Option<KoTiming<T>>,
+}
+type KoFloat<T> = (KoFixCf<T>, KoIndex<T>);
+
+fn interval_width<T: Real>(
+    model: &IrLgm1fParametrization<T>,
+    lo: f64,
+    hi: f64,
+    end: f64,
+    width: T,
+) -> Res<T> {
+    crate::multileg_lgm_solvers::relative_width(model, lo, hi, end, width)
+        .map_err(|_| Num("invalid LGM interval standard deviation"))
+}
+
+impl<T: Real> KoReset<T> {
+    fn at(&self, model: &IrLgm1fParametrization<T>, time: f64, width: T) -> Res<KoFloat<T>> {
+        let mut index = self.index;
+        if let Some(KoTiming {
+            fix,
+            dh,
+            average,
+            payment,
+            end,
+        }) = self.pending
+        {
+            let covariance = crate::multileg_lgm_solvers::lgm_coupon_covariance;
+            index.drift = covariance(model, 0., time.min(fix), dh, average);
+            index.loading = dh * width;
+            if fix < time && width.val() > 0. {
+                // Conditional Brownian bridge, including the independent
+                // increment after fixing even for nearly equal variances.
+                let before = interval_width(model, 0., fix, time, width)?;
+                let after = interval_width(model, fix, time, time, width)?;
+                index.loading = index.loading * before * before;
+                index.drift += covariance(model, 0., fix, dh, dh * 0.5) * after * after;
+            } else {
+                index.drift += crate::multileg_lgm_solvers::lgm_payment_delay(
+                    model, time, fix, dh, payment, end,
+                );
             }
-        };
-        KoFltCf(self.0, d1(self.1), d1(self.2), d1(self.3), rate)
-    }
-    #[inline]
-    fn pv(&self, t: f64, zeta_t: T, z: T) -> T {
-        let red = self.2 * (-self.1 * z - self.1 * self.1 * zeta_t * 0.5).exp();
-        let r = match self.4 {
-            KoFltRate::Known(r) => r,
-            KoFltRate::Unfixed(tf, zf, hs, he, fr, it, g, sp) => {
-                let dh = he - hs;
-                let ratio = if tf < t && zeta_t.val() > 0.0 {
-                    let beta = zf / zeta_t;
-                    let bridge_var = zf * (T::one() - beta);
-                    fr * (dh * beta * z
-                        + (he * he - hs * hs) * zf * 0.5
-                        + dh * dh * bridge_var * 0.5)
-                        .exp()
-                } else {
-                    let dz = if tf > t { zf - zeta_t } else { T::zero() };
-                    fr * (dh * (he - self.1) * dz).exp()
-                        * (dh * z + (he * he - hs * hs) * zeta_t * 0.5).exp()
-                };
-                g * ((ratio - T::one()) / it) + sp
-            }
-        };
-        self.3 * r * red
-    }
-    #[inline]
-    fn pv_jet(&self, t: f64, zeta_t: T, z: StrikeJet<T>) -> StrikeJet<T> {
-        let red = StrikeJet::c(self.2)
-            * (StrikeJet::c(-self.1) * z - StrikeJet::c(self.1 * self.1 * zeta_t * 0.5)).exp();
-        let r = match self.4 {
-            KoFltRate::Known(r) => StrikeJet::c(r),
-            KoFltRate::Unfixed(tf, zf, hs, he, fr, it, g, sp) => {
-                let dh = he - hs;
-                let ratio = if tf < t && zeta_t.val() > 0.0 {
-                    let beta = zf / zeta_t;
-                    let bridge_var = zf * (T::one() - beta);
-                    StrikeJet::c(fr)
-                        * (StrikeJet::c(dh * beta) * z
-                            + StrikeJet::c(
-                                (he * he - hs * hs) * zf * 0.5 + dh * dh * bridge_var * 0.5,
-                            ))
-                        .exp()
-                } else {
-                    let dz = if tf > t { zf - zeta_t } else { T::zero() };
-                    StrikeJet::c(fr * (dh * (he - self.1) * dz).exp())
-                        * (StrikeJet::c(dh) * z + StrikeJet::c((he * he - hs * hs) * zeta_t * 0.5))
-                            .exp()
-                };
-                StrikeJet::c(g) * ((ratio - StrikeJet::cf(1.0)) / StrikeJet::cf(it))
-                    + StrikeJet::c(sp)
-            }
-        };
-        StrikeJet::c(self.3) * r * red
+        }
+        Ok((self.spread, index))
     }
 }
 
-#[derive(Clone)]
+// TwoSum on the scalar and all active lanes, including opposing risks
+// with zero cash. Keep ordinary grid arithmetic on the short reverse path.
+struct KoSum<T: Real> {
+    rounded: T,
+    residual: T,
+}
+impl<T: Real> KoSum<T> {
+    fn new() -> Self {
+        Self {
+            rounded: T::zero(),
+            residual: T::zero(),
+        }
+    }
+    fn add(&mut self, term: T) {
+        let sum = self.rounded + term;
+        let increment = sum - self.rounded;
+        self.residual += (self.rounded - (sum - increment)) + (term - increment);
+        self.rounded = sum;
+    }
+    fn value(self) -> T {
+        self.rounded + self.residual
+    }
+}
+
+// A fixed binary unit avoids introducing an extra sensitivity or
+// division roundoff into the normalized observable.
+fn binary_unit(x: f64) -> f64 {
+    f64::from_bits(x.to_bits() & f64::INFINITY.to_bits()).max(f64::MIN_POSITIVE)
+}
+
+fn net_cash<'a, T: Real + 'a>(
+    fixed: impl IntoIterator<Item = &'a KoFixCf<T>>,
+    floating: impl IntoIterator<Item = &'a KoFloat<T>>,
+    sign: T,
+    width: T,
+    z: T,
+    continuation: T,
+) -> T {
+    let mut total = KoSum::new();
+    total.add(continuation);
+    for c in fixed {
+        let w = sign * c.weight(width, z, std::convert::identity);
+        total.add(c.cash(w, c.rate));
+    }
+    for (c, index) in floating {
+        let weight = -sign * c.weight(width, z, std::convert::identity);
+        total.add(c.cash(weight, c.rate));
+        total.add(c.cash(weight, index.forward));
+        total.add(c.cash(weight, index.change(z, std::convert::identity)));
+    }
+    total.value()
+}
+
 enum KoResolvedObs<T: Real> {
     Swap(Vec<usize>, Vec<usize>),
-    Ibor(T, T, T, f64),
+    Ibor(KoIndex<T>),
 }
 
-#[derive(Clone)]
-struct KoBar<T: Real>(
-    Date,
-    f64,
-    T,
-    T,
-    T,
-    KnockOutDirection,
-    KoResolvedObs<T>,
-    Option<T>,
-);
+struct KoBar<T: Real> {
+    date: Date,
+    time: f64,
+    h: T,
+    width: T,
+    barrier: T,
+    direction: KnockOutDirection,
+    observable: KoResolvedObs<T>,
+    rebate: Option<T>,
+}
 impl<T: Real> KoBar<T> {
-    fn eval_obs(&self, fix: &[KoFixCf<T>], flt: &[KoFltCf<T>], z: T) -> T {
-        match &self.6 {
-            KoResolvedObs::Swap(fi, fli) => {
-                let ann = fi
-                    .iter()
-                    .fold(T::zero(), |a, &i| a + fix[i].annuity(self.3, z));
-                let fv = fli
-                    .iter()
-                    .fold(T::zero(), |a, &i| a + flt[i].pv(self.1, self.3, z));
-                fv / ann
-            }
-            KoResolvedObs::Ibor(hs, he, fr, it) => {
-                let r = *fr * ((*he - *hs) * z + (*he * *he - *hs * *hs) * self.3 * 0.5).exp();
-                (r - T::one()) / *it
-            }
+    fn knocks_out(&self, gap: f64) -> bool {
+        match self.direction {
+            KnockOutDirection::UpAndOut => gap >= 0.,
+            KnockOutDirection::DownAndOut => gap <= 0.,
         }
     }
-    fn eval_obs_jet(&self, fix: &[KoFixCf<T>], flt: &[KoFltCf<T>], z0: T) -> (T, T) {
-        let z = StrikeJet::var(z0);
-        match &self.6 {
+
+    // All state coordinates are in standard deviations. Return the signed
+    // distance to the barrier so a common spread cancels before rounding.
+    fn residual<U: Real>(
+        &self,
+        fix: &[KoFixCf<T>],
+        flt: &[KoFloat<T>],
+        z: U,
+        lift: fn(T) -> U,
+    ) -> U {
+        let barrier = lift(self.barrier);
+        match &self.observable {
             KoResolvedObs::Swap(fi, fli) => {
-                let zero = StrikeJet::cf(0.0);
-                let ann = fi
-                    .iter()
-                    .fold(zero, |a, &i| a + fix[i].annuity_jet(self.3, z));
-                let fv = fli
-                    .iter()
-                    .fold(zero, |a, &i| a + flt[i].pv_jet(self.1, self.3, z));
-                let r = fv / ann;
-                (r.0, r.1)
+                // The fixed annuity is positive. Its common scale cancels from
+                // both the sign and the implicit boundary sensitivities.
+                let width = lift(self.width);
+                let scale = binary_unit(fix[fi[0]].annuity.val());
+                let mut terms = KoSum::new();
+                let mut live = false;
+                for &i in fi {
+                    let w = fix[i].weight(width, z, lift) / scale * fix[i].accrual;
+                    live |= w.val() > 0.;
+                    terms.add(-w * barrier);
+                }
+                if !live {
+                    return U::from_f64(f64::NAN);
+                }
+                for &i in fli {
+                    let (c, index) = &flt[i];
+                    let w = c.weight(width, z, lift) / scale * c.accrual;
+                    terms.add(w * lift(c.rate));
+                    terms.add(w * lift(index.forward));
+                    terms.add(w * index.change(z, lift));
+                }
+                terms.value()
             }
-            KoResolvedObs::Ibor(hs, he, fr, it) => {
-                let dh = *he - *hs;
-                let ratio = StrikeJet::c(*fr)
-                    * (StrikeJet::c(dh) * z + StrikeJet::c((*he * *he - *hs * *hs) * self.3 * 0.5))
-                        .exp();
-                let r = (ratio - StrikeJet::cf(1.0)) / StrikeJet::cf(*it);
-                (r.0, r.1)
-            }
+            KoResolvedObs::Ibor(index) => lift(index.forward) - barrier + index.change(z, lift),
         }
-    }
-    fn freeze_d1(&self) -> KoBar<Dual<1>> {
-        let obs = match &self.6 {
-            KoResolvedObs::Swap(fi, fli) => KoResolvedObs::Swap(fi.clone(), fli.clone()),
-            KoResolvedObs::Ibor(hs, he, fr, it) => {
-                KoResolvedObs::Ibor(d1(*hs), d1(*he), d1(*fr), *it)
-            }
-        };
-        KoBar(
-            self.0,
-            self.1,
-            d1(self.2),
-            d1(self.3),
-            d1(self.4),
-            self.5,
-            obs,
-            self.7.map(d1),
-        )
     }
 }
 
@@ -448,9 +501,9 @@ fn cubic_spline_m<T: Real>(vals: &[T]) -> Vec<T> {
 }
 
 #[inline]
-fn interp_cubic_z<T: Real>(curves: [(&[T], &[T]); 2], z: T, dx: T, mx: usize) -> [T; 2] {
+fn interp_cubic_z<T: Real>(curves: [(&[T], &[T]); 2], z: T, nx: T, mx: usize) -> [T; 2] {
     let last = curves[0].0.len() - 1;
-    let kp = z / dx + (mx as f64);
+    let kp = z * nx + (mx as f64);
     let kv = kp.val();
     if kv <= 0.0 {
         return curves.map(|(v, _)| v[0]);
@@ -511,97 +564,68 @@ enum BarrierCut<T: Real> {
 
 fn solve_barrier_cut<T: Real>(
     b: &KoBar<T>,
-    res_fix: &[KoFixCf<T>],
-    res_flt: &[KoFltCf<T>],
-    fix_d1: &[KoFixCf<Dual<1>>],
-    flt_d1: &[KoFltCf<Dual<1>>],
-    sigma_k: f64,
+    fixed: &[KoFixCf<T>],
+    floating: &[KoFloat<T>],
 ) -> Res<BarrierCut<T>> {
-    let (z_lo, z_hi) = (-14.0 * sigma_k, 14.0 * sigma_k);
-    let b_d1 = b.freeze_d1();
-    let r_lo = b_d1.eval_obs(fix_d1, flt_d1, Dual::from_value(z_lo)).val;
-    let r_hi = b_d1.eval_obs(fix_d1, flt_d1, Dual::from_value(z_hi)).val;
+    let probe = |z| b.residual(fixed, floating, z, d1);
+    let at = |x| b.residual(fixed, floating, x, Real::val);
+    let (lo, hi) = (at(-14.), at(14.));
     ensure!(
-        r_lo.is_finite() && r_hi.is_finite(),
+        lo.is_finite() && hi.is_finite(),
         BarrierErr("non-finite observable bounds")
     );
-    let bv = b.4.val();
-    let up = b.5 == KnockOutDirection::UpAndOut;
-    let (r_min, r_max) = (r_lo.min(r_hi), r_lo.max(r_hi));
-    if (r_max - r_min) <= 8.0 * f64::EPSILON * (1.0 + r_max.abs()) {
-        let r_mid = 0.5 * (r_lo + r_hi);
-        let tol = 8.0 * f64::EPSILON * (1.0 + bv.abs());
-        let ko = if up {
-            r_mid >= bv - tol
-        } else {
-            r_mid <= bv + tol
-        };
-        return Ok(if ko {
+    let up = b.direction == KnockOutDirection::UpAndOut;
+    let constant = |knock| {
+        if knock {
             BarrierCut::AlwaysKnocksOut
         } else {
             BarrierCut::AlwaysSurvives
-        });
+        }
+    };
+    if lo == hi {
+        return Ok(constant(b.knocks_out(lo)));
     }
-    if bv >= r_max {
-        return Ok(if up {
-            BarrierCut::AlwaysSurvives
-        } else {
-            BarrierCut::AlwaysKnocksOut
-        });
+    if lo.max(hi) <= 0. {
+        return Ok(constant(!up));
     }
-    if bv <= r_min {
-        return Ok(if up {
-            BarrierCut::AlwaysKnocksOut
-        } else {
-            BarrierCut::AlwaysSurvives
-        });
+    if lo.min(hi) >= 0. {
+        return Ok(constant(up));
     }
-    let mut z0 = brent_solve(
-        |z| b_d1.eval_obs(fix_d1, flt_d1, Dual::from_value(z)).val - bv,
-        z_lo,
-        z_hi,
-        4.0 * f64::EPSILON,
-        128,
-    )?;
-    let mut dr_dz = 0.0;
-    for iter in 0..4 {
-        let d = b_d1.eval_obs(fix_d1, flt_d1, Dual::variable(z0, 0));
-        dr_dz = d.d[0];
-        ensure!(
-            dr_dz.is_finite() && dr_dz.abs() > 1e-18,
-            BarrierErr("flat dR/dz")
+    let scale = binary_unit(lo.abs().max(hi.abs()));
+    let root = brent_solve(|x| at(x) / scale, -14., 14., 4. * f64::EPSILON, 128)?;
+    let slope = probe(Dual::variable(root, 0)).d[0];
+    ensure!(slope.is_finite() && slope != 0., BarrierErr("flat dR/dz"));
+    let (value, derivative, second) = if T::needs_second_order() {
+        let jet = b.residual(
+            fixed,
+            floating,
+            Tangent::variable(T::from_f64(root)),
+            Tangent::constant,
         );
-        let resid = d.val - bv;
-        if iter == 3 || resid.abs() <= 4.0 * f64::EPSILON * (1.0 + bv.abs()) {
-            break;
-        }
-        let cand = z0 - resid / dr_dz;
-        if cand >= z_lo && cand <= z_hi && cand.is_finite() {
-            z0 = cand;
-        } else {
-            break;
-        }
-    }
-    let (r_t, dr_dz_t, f_zz) = if T::needs_second_order() {
-        let (r_t, dr_dz_t) = b.eval_obs_jet(res_fix, res_flt, T::from_f64(z0));
-        let f_zz = b_d1.eval_obs_jet(fix_d1, flt_d1, Dual::variable(z0, 0)).1.d[0];
-        (r_t, dr_dz_t, f_zz)
+        let second = b
+            .residual(
+                fixed,
+                floating,
+                Tangent::variable(Dual::variable(root, 0)),
+                |v| Tangent::constant(d1(v)),
+            )
+            .dv
+            .d[0];
+        (jet.v, jet.dv, second)
     } else {
         (
-            b.eval_obs(res_fix, res_flt, T::from_f64(z0)),
-            T::from_f64(dr_dz),
-            0.0,
+            b.residual(fixed, floating, T::from_f64(root), std::convert::identity),
+            T::from_f64(slope),
+            0.,
         )
     };
-    let z_star = ql_ad::try_ift_lift_1d(z0, |_| r_t - b.4, dr_dz_t, f_zz).map_err(|e| match e {
+    let lifted =
+        ql_ad::try_ift_lift_1d(root, |_| value / scale, derivative / scale, second / scale);
+    let cut = lifted.map_err(|e| match e {
         ql_ad::AdError::SingularJacobian => BarrierErr("flat dR/dz"),
         ql_ad::AdError::NonFiniteJacobian => Num("non-finite barrier boundary"),
     })?;
-    ensure!(
-        z_star.all_lanes_finite(),
-        Num("non-finite barrier boundary")
-    );
-    Ok(BarrierCut::Interior(z_star, dr_dz > 0.0))
+    Ok(BarrierCut::Interior(cut, slope > 0.))
 }
 
 /// Dated Bermudan Knock-Out Interest Rate Swap valued under 1F LGM backward Gaussian convolution.
@@ -764,6 +788,9 @@ impl<T: Real> DatedKnockOutSwap<T> {
         })
     }
 
+    /// Price with one state boundary per observation. Remaining swap-rate
+    /// observations assume a monotone state dependence. A constant
+    /// observable at the barrier knocks out in either direction.
     pub fn price_lgm1f<D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Sized>(
         &self,
         as_of: Date,
@@ -798,81 +825,129 @@ fn price_ko_lgm1f<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStruct
 ) -> Res<KnockOutSwapValuation<T>> {
     config.validate()?;
     validate_ko_swap(&swap.fixed_coupons, &swap.float_coupons, &swap.barriers)?;
-    let (df_d0, df_f0) = resolve_asof_dfs(as_of, discount_curve, forward_curve, clock)?;
-    let df_d = |d: Date| checked_rel_df(discount_curve, df_d0, d, clock, "discount df");
-    let df_f = |d: Date| checked_rel_df(forward_curve, df_f0, d, clock, "forward df");
+    let discount = asof_discount(as_of, discount_curve, forward_curve, clock)?;
+    let df_d = |d| discount.at(d).map_err(discount_error);
+    let forward = |a, b| log_growth(forward_curve, clock, a, b);
     let t_rel = |d: Date| time_from(as_of, d, clock);
-    let (fix_s, flt_s) = match swap.swap_type {
-        SwapType::Payer => (-T::one(), T::one()),
-        SwapType::Receiver => (T::one(), -T::one()),
+    let sign = if swap.swap_type == SwapType::Receiver {
+        T::one()
+    } else {
+        -T::one()
     };
-
-    let mut res_fix = Vec::with_capacity(swap.fixed_coupons.len());
+    let payment = |start, pay, notional: T, accrual: f64, rate: T| -> Res<_> {
+        let df = df_d(pay)?;
+        // Keep a large accrual outside the discount factor when the
+        // annuity would overflow before multiplying by the coupon rate.
+        let (annuity, accrual) = if (notional.val() * accrual * df.val()).is_normal() {
+            (notional * accrual * df, 1.)
+        } else {
+            (notional * df, accrual)
+        };
+        ensure!(
+            annuity.all_lanes_finite(),
+            Num("invalid knockout coupon annuity")
+        );
+        Ok(KoFixCf {
+            start,
+            h: lgm.h(t_rel(pay)?.max(0.)),
+            annuity,
+            accrual,
+            rate,
+        })
+    };
+    let mut res_fix = Vec::new();
     for c in &swap.fixed_coupons {
         if c.payment_date > as_of {
-            res_fix.push(KoFixCf(
+            res_fix.push(payment(
                 c.accrual_start,
-                lgm.h(t_rel(c.payment_date)?.max(0.0)),
-                df_d(c.payment_date)?,
-                c.notional * c.accrual_fraction,
+                c.payment_date,
+                c.notional,
+                c.accrual_fraction,
                 c.fixed_rate,
-            ));
+            )?);
         }
     }
-    let mut res_flt = Vec::with_capacity(swap.float_coupons.len());
+    let mut resets = Vec::new();
     for c in &swap.float_coupons {
         if c.payment_date <= as_of {
             continue;
         }
-        let (t_pay, t_fix) = (t_rel(c.payment_date)?.max(0.0), t_rel(c.fixing_date)?);
-        let rate = if let Some(h) = c.historical_fixing {
-            KoFltRate::Known(c.gearing * h + c.spread)
-        } else if t_fix <= 0.0 {
-            let ps = if c.fixing_start <= as_of {
-                T::one()
-            } else {
-                df_f(c.fixing_start)?
-            };
-            KoFltRate::Known(
-                c.gearing * ((ps / df_f(c.fixing_end)? - T::one()) / c.index_accrual_fraction)
-                    + c.spread,
-            )
+        let fixed = c.gearing.val() == 0. && !c.gearing.has_nonzero_derivative_lanes();
+        let observed = if fixed {
+            Some(T::zero())
         } else {
-            KoFltRate::Unfixed(
-                t_fix,
-                lgm.zeta(t_fix),
-                lgm.h(t_rel(c.fixing_start)?.max(0.0)),
-                lgm.h(t_rel(c.fixing_end)?.max(0.0)),
-                df_f(c.fixing_start)? / df_f(c.fixing_end)?,
-                c.index_accrual_fraction,
-                c.gearing,
-                c.spread,
-            )
+            crate::observed_fixing(
+                c.fixing_date,
+                as_of,
+                c.historical_fixing,
+                BadDate("missing historical IBOR fixing"),
+            )?
         };
-        res_flt.push(KoFltCf(
-            c.accrual_start,
-            lgm.h(t_pay),
-            df_d(c.payment_date)?,
-            c.notional * c.accrual_fraction,
-            rate,
-        ));
-    }
-
-    let vanilla_npv = res_fix
-        .iter()
-        .fold(T::zero(), |a, c| a + fix_s * c.pv(T::zero(), T::zero()))
-        + res_flt.iter().fold(T::zero(), |a, c| {
-            a + flt_s * c.pv(0.0, T::zero(), T::zero())
+        let tf = t_rel(c.fixing_date.max(as_of))?;
+        let mut index = KoIndex {
+            forward: T::zero(),
+            gross: T::zero(),
+            gearing: c.gearing,
+            accrual: c.index_accrual_fraction,
+            drift: T::zero(),
+            loading: T::zero(),
+        };
+        let mut pending = None;
+        if let Some(h) = observed {
+            index.forward = c.gearing * h;
+        } else {
+            let start = if tf > 0. {
+                c.fixing_start
+            } else {
+                c.fixing_start.max(as_of)
+            };
+            let log = forward(start, c.fixing_end)?;
+            index.forward = c.gearing * (log.exp_m1() / c.index_accrual_fraction);
+            if tf > 0. {
+                let ts = t_rel(start)?.max(0.);
+                let te = t_rel(c.fixing_end)?.max(0.);
+                let tp = t_rel(c.payment_date)?.max(0.);
+                index.gross = log.exp();
+                pending = Some(KoTiming {
+                    fix: tf,
+                    dh: lgm.h_increment(ts, te),
+                    average: (lgm.h(te) + lgm.h(ts)) * 0.5,
+                    payment: tp,
+                    end: te,
+                });
+            }
+        }
+        resets.push(KoReset {
+            spread: payment(
+                c.accrual_start,
+                c.payment_date,
+                c.notional,
+                c.accrual_fraction,
+                c.spread,
+            )?,
+            index,
+            pending,
         });
-
-    let fix_dates: Vec<Date> = res_fix.iter().map(|c| c.0).collect();
-    let flt_dates: Vec<Date> = res_flt.iter().map(|c| c.0).collect();
+    }
+    let project = |time, width| {
+        resets
+            .iter()
+            .map(|reset| reset.at(lgm, time, width))
+            .collect::<Res<Vec<_>>>()
+    };
+    let zero = T::zero();
+    let initial = project(0., zero)?;
+    let vanilla_npv = net_cash(&res_fix, &initial, sign, zero, zero, zero);
+    let fix_dates: Vec<_> = res_fix.iter().map(|c| c.start).collect();
+    let flt_dates: Vec<_> = initial.iter().map(|(c, _)| c.start).collect();
     let mut active = Vec::new();
     for b in &swap.barriers {
         if b.observation_date < as_of {
             continue;
         }
         let t_obs = t_rel(b.observation_date)?.max(0.0);
+        let width = lgm.sqrt_zeta(t_obs);
+        ensure!(fin_nonneg(width), Num("invalid barrier state width"));
         let obs = match b.observable {
             KnockOutSwapObservable::RemainingSwapRate => {
                 let (fi, fli) = (
@@ -891,28 +966,33 @@ fn price_ko_lgm1f<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStruct
                 index_accrual_fraction: tau,
             } => {
                 ensure!(s >= as_of && e > s, BadDate("barrier Ibor window"));
-                KoResolvedObs::Ibor(
-                    lgm.h(t_rel(s)?.max(0.0)),
-                    lgm.h(t_rel(e)?.max(0.0)),
-                    df_f(s)? / df_f(e)?,
-                    tau,
-                )
+                let (ts, te) = (t_rel(s)?.max(0.), t_rel(e)?.max(0.));
+                let log = forward(s, e)?;
+                let loading = lgm.h_increment(ts, te) * width;
+                KoResolvedObs::Ibor(KoIndex {
+                    forward: log.exp_m1() / tau,
+                    gross: log.exp(),
+                    gearing: T::one(),
+                    accrual: tau,
+                    loading,
+                    drift: loading * ((lgm.h(te) + lgm.h(ts)) * 0.5 * width),
+                })
             }
         };
         let rebate_pv0 = b
             .rebate
             .map(|r| df_d(b.observation_date).map(|d| r * d))
             .transpose()?;
-        active.push(KoBar(
-            b.observation_date,
-            t_obs,
-            lgm.h(t_obs),
-            lgm.zeta(t_obs),
-            b.barrier,
-            b.direction,
-            obs,
-            rebate_pv0,
-        ));
+        active.push(KoBar {
+            date: b.observation_date,
+            time: t_obs,
+            h: lgm.h(t_obs),
+            width,
+            barrier: b.barrier,
+            direction: b.direction,
+            observable: obs,
+            rebate: rebate_pv0,
+        });
     }
     ensure!(
         vanilla_npv.all_lanes_finite(),
@@ -927,11 +1007,9 @@ fn price_ko_lgm1f<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStruct
         });
     }
 
-    let obs_dates: Vec<Date> = active.iter().map(|b| b.0).collect();
+    let obs_dates: Vec<Date> = active.iter().map(|b| b.date).collect();
     let (pre_fix, bucket_fix) = partition_by_obs(&fix_dates, &obs_dates);
     let (pre_flt, bucket_flt) = partition_by_obs(&flt_dates, &obs_dates);
-    let fix_d1: Vec<KoFixCf<Dual<1>>> = res_fix.iter().map(KoFixCf::freeze_d1).collect();
-    let flt_d1: Vec<KoFltCf<Dual<1>>> = res_flt.iter().map(KoFltCf::freeze_d1).collect();
     let mx = config.mx();
     let n_grid = mx
         .checked_mul(2)
@@ -944,115 +1022,107 @@ fn price_ko_lgm1f<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStruct
     );
     let gl = gauss_legendre(config.gl_order);
     let (gl_x, gl_w) = (gl.nodes(), gl.weights());
-    let state_grid = |t: f64| -> Vec<T> {
-        if t <= 0.0 {
-            return vec![T::zero()];
+    // Work entirely in standardized coordinates so positive volatility
+    // remains distinct from deterministic observations at every scale.
+    let nx = config.nx as f64;
+    let inv_dx = T::from_f64(nx);
+    let node = |j: usize, width: T| {
+        if width.val() == 0. {
+            T::zero()
+        } else {
+            T::from_f64((j as f64 - mx as f64) / nx)
         }
-        let dx = lgm.sqrt_zeta(t) / (config.nx as f64);
-        (0..n_grid)
-            .map(|j| dx * ((j as isize - mx as isize) as f64))
-            .collect()
     };
-
+    let count = |width: T| if width.val() == 0. { 1 } else { n_grid };
     let (mut u_alive, mut u_surv): (Vec<T>, Vec<T>) = (Vec::new(), Vec::new());
     for k in (0..active.len()).rev() {
         let b = &active[k];
-        let (t_k, h_k, zeta_k) = (b.1, b.2, b.3);
-        let (t_prev, zeta_prev) = if k == 0 {
-            (0.0, T::zero())
+        let (time, width) = (b.time, b.width);
+        let (prev, sd_prev) = if k == 0 {
+            (0., zero)
         } else {
-            (active[k - 1].1, active[k - 1].3)
+            (active[k - 1].time, active[k - 1].width)
         };
-        let z_k = state_grid(t_k);
+        let floating = project(time, width)?;
         if u_alive.is_empty() {
-            (u_alive, u_surv) = (vec![T::zero(); z_k.len()], vec![T::one(); z_k.len()]);
+            u_alive = vec![zero; count(width)];
+            u_surv = vec![T::one(); count(width)];
         }
-        for (j, &zj) in z_k.iter().enumerate() {
-            for &fi in &bucket_fix[k] {
-                u_alive[j] += fix_s * res_fix[fi].pv(zeta_k, zj);
-            }
-            for &fli in &bucket_flt[k] {
-                u_alive[j] += flt_s * res_flt[fli].pv(t_k, zeta_k, zj);
-            }
+        for (j, v) in u_alive.iter_mut().enumerate() {
+            *v = net_cash(
+                bucket_fix[k].iter().map(|&i| &res_fix[i]),
+                bucket_flt[k].iter().map(|&i| &floating[i]),
+                sign,
+                width,
+                node(j, width),
+                *v,
+            );
         }
-        let (dzeta, drift_k) = (zeta_k - zeta_prev, -h_k * h_k * zeta_k * 0.5);
-        if t_k <= 1e-14 || zeta_k.val() <= 1e-28 || dzeta.val() <= 1e-28 {
-            let is_ko = |z: T| {
-                let r = b.eval_obs(&res_fix, &res_flt, z).val();
-                if b.5 == KnockOutDirection::UpAndOut {
-                    r >= b.4.val()
-                } else {
-                    r <= b.4.val()
-                }
-            };
-            if t_prev <= 1e-14 || zeta_k.val() <= 1e-28 {
-                let c = z_k.len() / 2;
-                let (v0, s0) = if is_ko(T::zero()) {
-                    (b.7.unwrap_or_else(T::zero), T::zero())
-                } else {
-                    (u_alive[c], u_surv[c])
-                };
-                let n = if t_prev <= 1e-14 { 1 } else { n_grid };
-                (u_alive, u_surv) = (vec![v0; n], vec![s0; n]);
-            } else {
-                for (j, &zj) in z_k.iter().enumerate() {
-                    if is_ko(zj) {
-                        u_alive[j] =
-                            b.7.map_or_else(T::zero, |rb| rb * (-h_k * zj + drift_k).exp());
-                        u_surv[j] = T::zero();
-                    }
+        let h = b.h * width;
+        let rebate = |rb: T, z: T| rb * (-h * (z + h * 0.5)).exp();
+        let step = if width.val() == 0. || time == prev {
+            zero
+        } else {
+            interval_width(lgm, prev, time, time, width)?
+        };
+        if step.val() == 0. {
+            for j in 0..u_alive.len() {
+                let z = node(j, width);
+                let gap = b.residual(&res_fix, &floating, z.val(), Real::val);
+                ensure!(gap.is_finite(), BarrierErr("non-finite observable"));
+                if b.knocks_out(gap) {
+                    u_alive[j] = b.rebate.map_or_else(T::zero, |rb| rebate(rb, z));
+                    u_surv[j] = zero;
                 }
             }
             continue;
         }
-        let sigma_k = zeta_k.sqrt();
-        let cut = solve_barrier_cut(b, &res_fix, &res_flt, &fix_d1, &flt_d1, sigma_k.val())?;
-        let (z_prev, std_step, dx_k) = (
-            state_grid(t_prev),
-            dzeta.sqrt(),
-            sigma_k / (config.nx as f64),
-        );
-        let (m_alive, m_surv, sy_t) = (
-            cubic_spline_m(&u_alive),
-            cubic_spline_m(&u_surv),
-            T::from_f64(config.sy),
-        );
-        let (mut na, mut ns) = (vec![T::zero(); z_prev.len()], vec![T::zero(); z_prev.len()]);
-        for (j, &zj) in z_prev.iter().enumerate() {
-            let (s_iv, ko_iv) = match cut {
-                BarrierCut::AlwaysSurvives => (Some((-sy_t, sy_t)), None),
-                BarrierCut::AlwaysKnocksOut => (None, Some((-sy_t, sy_t))),
-                BarrierCut::Interior(z_s, increasing) => {
-                    split_barrier_intervals(b.5, (z_s - zj) / std_step, config.sy, increasing)
+        let cut = solve_barrier_cut(b, &res_fix, &floating)?;
+        let carry = if sd_prev.val() == 0. {
+            zero
+        } else {
+            interval_width(lgm, 0., prev, time, width)?
+        };
+        let m_alive = cubic_spline_m(&u_alive);
+        let m_surv = cubic_spline_m(&u_surv);
+        let sy = T::from_f64(config.sy);
+        let mut na = vec![zero; count(sd_prev)];
+        let mut ns = vec![zero; count(sd_prev)];
+        for j in 0..na.len() {
+            let mean = node(j, sd_prev) * carry;
+            let (survive, ko) = match cut {
+                BarrierCut::AlwaysSurvives => (Some((-sy, sy)), None),
+                BarrierCut::AlwaysKnocksOut => (None, Some((-sy, sy))),
+                BarrierCut::Interior(x, increasing) => {
+                    split_barrier_intervals(b.direction, (x - mean) / step, config.sy, increasing)
                 }
             };
-            if let Some((a, b_hi)) = s_iv {
-                // Both continuation functions share the quadrature nodes and spline weights.
-                [na[j], ns[j]] = integrate_gauss_interval(gl_x, gl_w, a, b_hi, |y| {
+            if let Some((lo, hi)) = survive {
+                [na[j], ns[j]] = integrate_gauss_interval(gl_x, gl_w, lo, hi, |y| {
                     interp_cubic_z(
                         [(&u_alive, &m_alive), (&u_surv, &m_surv)],
-                        zj + std_step * y,
-                        dx_k,
+                        mean + step * y,
+                        inv_dx,
                         mx,
                     )
                 });
             }
-            if let (Some(reb), Some((ak, bk))) = (b.7, ko_iv) {
-                let [rebate] = integrate_gauss_interval(gl_x, gl_w, ak, bk, |y| {
-                    [reb * (-h_k * (zj + std_step * y) + drift_k).exp()]
-                });
-                na[j] += rebate;
+            if let (Some(rb), Some((lo, hi))) = (b.rebate, ko) {
+                let [value] =
+                    integrate_gauss_interval(gl_x, gl_w, lo, hi, |y| [rebate(rb, mean + step * y)]);
+                na[j] += value;
             }
         }
         (u_alive, u_surv) = (na, ns);
     }
-
-    let pre_pv = pre_fix.iter().fold(T::zero(), |a, &i| {
-        a + fix_s * res_fix[i].pv(T::zero(), T::zero())
-    }) + pre_flt.iter().fold(T::zero(), |a, &i| {
-        a + flt_s * res_flt[i].pv(0.0, T::zero(), T::zero())
-    });
-    let npv = u_alive[0] + pre_pv;
+    let npv = net_cash(
+        pre_fix.iter().map(|&i| &res_fix[i]),
+        pre_flt.iter().map(|&i| &initial[i]),
+        sign,
+        zero,
+        zero,
+        u_alive[0],
+    );
     let survival_probability = u_surv[0].max_val(T::zero()).min_val(T::one());
     ensure!(
         npv.all_lanes_finite() && survival_probability.all_lanes_finite(),
@@ -1105,6 +1175,7 @@ pub enum RateDigitalUnderlying<T: Real = f64> {
         accrual_end: Date,
         payment_date: Date,
         index_accrual_fraction: f64,
+        /// Required before as_of and optional on that date.
         historical_fixing: Option<T>,
     },
     Swaption {
@@ -1128,6 +1199,58 @@ pub struct DatedRateDigitalOption<T: Real = f64> {
 }
 
 impl<T: Real> DatedRateDigitalOption<T> {
+    fn validate_terms(&self) -> Res<()> {
+        ensure!(
+            self.strike.all_lanes_finite() && fin_pos(self.payoff_amount),
+            BadTerm("digital terms")
+        );
+        match &self.underlying {
+            RateDigitalUnderlying::IborOptionlet {
+                fixing_date,
+                accrual_start,
+                accrual_end,
+                payment_date,
+                index_accrual_fraction,
+                historical_fixing,
+            } => {
+                ensure!(
+                    accrual_start < accrual_end && fixing_date <= payment_date,
+                    BadDate("Ibor digital dates")
+                );
+                ensure!(
+                    pos_f64(*index_accrual_fraction)
+                        && historical_fixing.is_none_or(|h| h.all_lanes_finite()),
+                    BadTerm("Ibor digital terms")
+                );
+            }
+            RateDigitalUnderlying::Swaption {
+                expiry_date,
+                payment_date,
+                fixed_payment_dates,
+                fixed_accrual_fractions,
+                float_periods,
+                ..
+            } => {
+                ensure!(
+                    expiry_date <= payment_date
+                        && !fixed_payment_dates.is_empty()
+                        && fixed_payment_dates.len() == fixed_accrual_fractions.len()
+                        && !float_periods.is_empty(),
+                    BadDate("swaption dates")
+                );
+                ensure!(
+                    fixed_accrual_fractions.iter().copied().all(pos_f64)
+                        && float_periods.iter().all(|&(s, e, p, tau, itau)| s < e
+                            && s < p
+                            && pos_f64(tau)
+                            && pos_f64(itau)),
+                    BadDate("swaption accruals")
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn ibor_digital(
         kind: RateDigitalKind,
@@ -1142,17 +1265,7 @@ impl<T: Real> DatedRateDigitalOption<T> {
         historical_fixing: Option<T>,
     ) -> Res<Self> {
         TapeScope::rollback_on_err(|| {
-            ensure!(
-                accrual_start < accrual_end && fixing_date <= payment_date,
-                BadDate("Ibor digital dates")
-            );
-            let ok = strike.all_lanes_finite()
-                && fin_pos(payoff_amount)
-                && index_accrual_fraction.is_finite()
-                && index_accrual_fraction > 0.0
-                && historical_fixing.is_none_or(|h| h.all_lanes_finite());
-            ensure!(ok, BadTerm("Ibor digital terms"));
-            Ok(Self {
+            let option = Self {
                 kind,
                 strike,
                 payoff_amount,
@@ -1165,7 +1278,9 @@ impl<T: Real> DatedRateDigitalOption<T> {
                     index_accrual_fraction,
                     historical_fixing,
                 },
-            })
+            };
+            option.validate_terms()?;
+            Ok(option)
         })
     }
 
@@ -1295,171 +1410,6 @@ pub struct RateDigitalValuation<T: Real = f64> {
     pub annuity_or_discount_factor: T,
 }
 
-// --- Strike-Jet Dual Arithmetic over <T: Real> for Exact AD-Safe SABR d(sigma)/dK ---
-
-#[derive(Clone, Copy)]
-struct StrikeJet<T: Real>(T, T);
-macro_rules! impl_jet_op {
-    ($tr:ident, $fn:ident, |$a:ident, $b:ident| ($v:expr, $dk:expr)) => {
-        impl<T: Real> $tr for StrikeJet<T> {
-            type Output = Self;
-            fn $fn(self, $b: Self) -> Self {
-                let $a = self;
-                Self($v, $dk)
-            }
-        }
-    };
-}
-impl_jet_op!(Add, add, |a, b| (a.0 + b.0, a.1 + b.1));
-impl_jet_op!(Sub, sub, |a, b| (a.0 - b.0, a.1 - b.1));
-impl_jet_op!(Mul, mul, |a, b| (a.0 * b.0, a.1 * b.0 + a.0 * b.1));
-impl_jet_op!(Div, div, |a, b| (
-    a.0 / b.0,
-    (a.1 * b.0 - a.0 * b.1) / (b.0 * b.0)
-));
-
-impl<T: Real> StrikeJet<T> {
-    fn c(v: T) -> Self {
-        Self(v, T::zero())
-    }
-    fn cf(v: f64) -> Self {
-        Self(T::from_f64(v), T::zero())
-    }
-    fn var(v: T) -> Self {
-        Self(v, T::one())
-    }
-    fn exp(self) -> Self {
-        let e = self.0.exp();
-        Self(e, e * self.1)
-    }
-    fn sqrt(self) -> Self {
-        let r = self.0.sqrt();
-        Self(r, self.1 / (r * 2.0))
-    }
-    fn ln_1p(self) -> Self {
-        Self(self.0.ln_1p(), self.1 / (T::one() + self.0))
-    }
-    fn pow_const(self, p: T) -> Self {
-        let v = self.0.pow(p);
-        Self(v, p * v / self.0 * self.1)
-    }
-}
-
-fn horner_jet<T: Real>(c: &[T; 17], x: StrikeJet<T>) -> StrikeJet<T> {
-    c[..16]
-        .iter()
-        .rev()
-        .fold(StrikeJet::c(c[16]), |acc, &ci| acc * x + StrikeJet::c(ci))
-}
-
-fn jet_z_over_chi<T: Real>(z: StrikeJet<T>, rho: T) -> StrikeJet<T> {
-    if z.0.val().abs() <= 0.05 {
-        let (mut c, mut prev, mut curr) = ([T::one(); 17], T::one(), rho);
-        c[1] = rho * 0.5;
-        for (n, cn) in c.iter_mut().enumerate().skip(2) {
-            let next = (rho * curr * (2 * n - 1) as f64 - prev * (n - 1) as f64) / (n as f64);
-            *cn = next / ((n + 1) as f64);
-            (prev, curr) = (curr, next);
-        }
-        StrikeJet::cf(1.0) / horner_jet(&c, z)
-    } else {
-        let num = z * (z - StrikeJet::c(rho * 2.0));
-        let dm1 = num / ((num + StrikeJet::cf(1.0)).sqrt() + StrikeJet::cf(1.0));
-        let chi = if z.0.val() >= rho.val() {
-            ((dm1 + z) / StrikeJet::c(T::one() - rho)).ln_1p()
-        } else {
-            let neg = ((dm1 - z) / StrikeJet::c(T::one() + rho)).ln_1p();
-            StrikeJet(-neg.0, -neg.1)
-        };
-        z / chi
-    }
-}
-
-fn jet_inverse_cev_chord<T: Real>(f: StrikeJet<T>, k: StrikeJet<T>, beta: T) -> StrikeJet<T> {
-    let h = (f - k) / k;
-    if h.0.val().abs() <= 0.05 {
-        let (mut c, mut binom) = ([T::one(); 17], T::one());
-        for (n, cn) in c.iter_mut().enumerate().skip(1) {
-            binom = binom * (-beta - (n - 1) as f64) / (n as f64);
-            *cn = binom / ((n + 1) as f64);
-        }
-        k.pow_const(-beta) * horner_jet(&c, h)
-    } else {
-        let log_fk = h.ln_1p();
-        let x = log_fk * StrikeJet::c(T::one() - beta);
-        let exprel = if x.0.val().abs() <= 0.05 {
-            (2..=17).rev().fold(StrikeJet::cf(1.0), |p, n| {
-                StrikeJet::cf(1.0) + x * p * StrikeJet::cf(1.0 / (n as f64))
-            })
-        } else {
-            StrikeJet(x.0.exp_m1(), x.0.exp() * x.1) / x
-        };
-        k.pow_const(T::one() - beta) * log_fk * exprel / (f - k)
-    }
-}
-
-fn eval_shifted_sabr_jet<T: Real>(
-    f_s: T,
-    k_s: T,
-    expiry: f64,
-    alpha: T,
-    beta: T,
-    rho: T,
-    nu: T,
-) -> (T, T) {
-    let (f, k, omb) = (StrikeJet::c(f_s), StrikeJet::var(k_s), T::one() - beta);
-    let r_fk = f / k;
-    let (x, m, omb2) = (
-        StrikeJet(r_fk.0.ln(), r_fk.1 / r_fk.0),
-        (f * k).pow_const(omb * 0.5),
-        StrikeJet::c(omb * omb),
-    );
-    let x2 = x * x;
-    let d_log = StrikeJet::cf(1.0)
-        + omb2 * x2 * StrikeJet::cf(1.0 / 24.0)
-        + omb2 * omb2 * x2 * x2 * StrikeJet::cf(1.0 / 1920.0);
-    let zc = jet_z_over_chi(StrikeJet::c(nu / alpha) * m * x, rho);
-    let c1 = omb2 * StrikeJet::c(alpha * alpha / 24.0) / (m * m)
-        + StrikeJet::c(rho * beta * nu * alpha * 0.25) / m
-        + StrikeJet::c((T::from_f64(2.0) - rho * rho * 3.0) * nu * nu / 24.0);
-    let vol =
-        StrikeJet::c(alpha) / (m * d_log) * zc * (StrikeJet::cf(1.0) + c1 * StrikeJet::cf(expiry));
-    (vol.0, vol.1)
-}
-
-fn eval_normal_sabr_jet<T: Real>(
-    fwd: T,
-    strike: T,
-    expiry: f64,
-    alpha: T,
-    beta: T,
-    rho: T,
-    nu: T,
-) -> (T, T) {
-    let (f, k) = (StrikeJet::c(fwd), StrikeJet::var(strike));
-    let n_bnd = beta.val() == 0.0
-        && !beta.has_nonzero_derivative_lanes()
-        && (fwd.val() <= 0.0 || strike.val() <= 0.0);
-    let inv_c = if n_bnd {
-        StrikeJet::cf(1.0)
-    } else {
-        jet_inverse_cev_chord(f, k, beta)
-    };
-    let zc = jet_z_over_chi(StrikeJet::c(nu / alpha) * (f - k) * inv_c, rho);
-    let vov = StrikeJet::c((T::from_f64(2.0) - rho * rho * 3.0) * nu * nu / 24.0);
-    let corr = if n_bnd {
-        vov
-    } else {
-        let mid = (f * k).pow_const((T::one() - beta) * 0.5);
-        StrikeJet::c(-beta * (T::from_f64(2.0) - beta) * alpha * alpha / 24.0) / (mid * mid)
-            + StrikeJet::c(rho * beta * nu * alpha * 0.25) / mid
-            + vov
-    };
-    let vol =
-        StrikeJet::c(alpha) / inv_c * zc * (StrikeJet::cf(1.0) + corr * StrikeJet::cf(expiry));
-    (vol.0, vol.1)
-}
-
 /// Pricing engine for [`DatedRateDigitalOption`] combining exact flat-vol analytical pricing with
 /// smile-slope skew replication ($\mp\mathrm{Vega}_{\mathrm{van}}(K)\frac{\partial\sigma}{\partial K}(K)$)
 /// and explicit symmetric call-spread replication [`Self::price_via_call_spread`].
@@ -1564,7 +1514,18 @@ fn eval_smile_vol_and_skew<T: Real>(
                 return Err(BadTerm("ShiftedSabr requires ShiftedLognormal"));
             };
             let (fs, ks) = displaced_rates(fwd, k, shift)?;
-            eval_shifted_sabr_jet(fs, ks, exp, a, b, r, n)
+            let c = Tangent::constant;
+            let surface = AdSabrSmile {
+                forward: c(fs),
+                expiry: Tangent::from_f64(exp),
+                alpha: c(a),
+                beta: c(b),
+                rho: c(r),
+                nu: c(n),
+            };
+            let sigma =
+                surface.vol_with_difference(Tangent::variable(ks), c(fwd) - Tangent::variable(k));
+            (sigma.v, sigma.dv)
         }
         Sm::NormalSabr {
             alpha: a,
@@ -1576,7 +1537,18 @@ fn eval_smile_vol_and_skew<T: Real>(
                 b.val() == 0.0 || (fwd.val() > 0.0 && k.val() > 0.0),
                 BadTerm("NormalSabr F,K>0")
             );
-            eval_normal_sabr_jet(fwd, k, exp, a, b, r, n)
+            let c = Tangent::constant;
+            let sigma = try_normal_sabr_vol(
+                c(fwd),
+                Tangent::variable(k),
+                Tangent::from_f64(exp),
+                c(a),
+                c(b),
+                c(r),
+                c(n),
+            )
+            .map_err(|_| Num("invalid normal SABR volatility"))?;
+            (sigma.v, sigma.dv)
         }
     };
     ensure!(
@@ -1594,6 +1566,7 @@ impl<T: Real> RateDigitalCallSpreadEngine<T> {
     /// Evaluate $(\sigma(K), \frac{\partial\sigma}{\partial K}(K))$ at strike `k`.
     pub fn smile_vol_and_skew(&self, forward: T, k: T, expiry: f64) -> Res<(T, T)> {
         TapeScope::rollback_on_err(|| {
+            build_digital_engine(self.model, self.smile, self.default_call_spread_eps)?;
             eval_smile_vol_and_skew(self.model, self.smile, forward, k, expiry)
         })
     }
@@ -1605,9 +1578,21 @@ impl<T: Real> RateDigitalCallSpreadEngine<T> {
         f_c: &F,
         clk: &DayCounter,
     ) -> Res<(T, f64, T, bool)> {
-        let (df_d0, df_f0) = resolve_asof_dfs(as_of, d_c, f_c, clk)?;
-        let df_d = |d| checked_rel_df(d_c, df_d0, d, clk, "discount df");
-        let df_f = |d| checked_rel_df(f_c, df_f0, d, clk, "forward df");
+        let payment_date = match &opt.underlying {
+            RateDigitalUnderlying::IborOptionlet { payment_date, .. }
+            | RateDigitalUnderlying::Swaption { payment_date, .. } => *payment_date,
+        };
+        if payment_date <= as_of {
+            ensure!(
+                as_of >= d_c.reference_date() && as_of >= f_c.reference_date(),
+                BadDate("as_of precedes curve")
+            );
+            return Ok((T::zero(), 0., T::zero(), true));
+        }
+        let discount = asof_discount(as_of, d_c, f_c, clk)?;
+        let df_d = |d| discount.at(d).map_err(discount_error);
+        let forward =
+            |start: Date, end| log_growth(f_c, clk, start.max(as_of), end).map(Real::exp_m1);
         match &opt.underlying {
             RateDigitalUnderlying::IborOptionlet {
                 fixing_date: fd,
@@ -1617,18 +1602,22 @@ impl<T: Real> RateDigitalCallSpreadEngine<T> {
                 index_accrual_fraction: tau,
                 historical_fixing: hist,
             } => {
-                if *pd <= as_of {
-                    return Ok((T::zero(), 0.0, T::zero(), true));
-                }
-                let fwd = match hist {
-                    Some(h) => *h,
-                    None => {
-                        (if *s <= as_of { T::one() } else { df_f(*s)? } / df_f(*e)? - T::one())
-                            / *tau
-                    }
+                let fwd = match crate::observed_fixing(
+                    *fd,
+                    as_of,
+                    *hist,
+                    BadDate("missing historical IBOR fixing"),
+                )? {
+                    Some(h) => h,
+                    None => forward(*s, *e)? / *tau,
                 };
                 ensure!(fwd.all_lanes_finite(), Num("forward Ibor rate"));
-                Ok((fwd, time_from(as_of, *fd, clk)?.max(0.0), df_d(*pd)?, false))
+                Ok((
+                    fwd,
+                    time_from(as_of, (*fd).max(as_of), clk)?.max(0.0),
+                    df_d(*pd)?,
+                    false,
+                ))
             }
             RateDigitalUnderlying::Swaption {
                 expiry_date: ed,
@@ -1638,17 +1627,17 @@ impl<T: Real> RateDigitalCallSpreadEngine<T> {
                 float_periods: flts,
                 settlement,
             } => {
-                if *pd <= as_of {
-                    return Ok((T::zero(), 0.0, T::zero(), true));
-                }
+                ensure!(
+                    *ed >= as_of,
+                    BadDate("expired unpaid swaption lacks an exercise fixing")
+                );
                 let mut phys = T::zero();
                 for (&p, &tau) in f_pds.iter().zip(f_taus) {
                     phys += df_d(p)? * tau;
                 }
                 let mut flt = T::zero();
                 for &(fs, fe, p, tau, itau) in flts {
-                    let ps = if fs <= as_of { T::one() } else { df_f(fs)? };
-                    flt += ((ps / df_f(fe)? - T::one()) / itau) * tau * df_d(p)?;
+                    flt += (forward(fs, fe)? / itau) * tau * df_d(p)?;
                 }
                 ensure!(fin_pos(phys) && flt.all_lanes_finite(), Num("swaption PV"));
                 let fwd = flt / phys;
@@ -1658,7 +1647,7 @@ impl<T: Real> RateDigitalCallSpreadEngine<T> {
                     SS::CashIrrAnnuity => {
                         let (mut irr, mut g) = (T::zero(), T::one());
                         for &tau in f_taus {
-                            let step = T::one() + fwd * tau;
+                            let step = crate::market_model::accrual_factor(fwd, tau);
                             ensure!(fin_pos(step), Num("IRR annuity step"));
                             g *= step;
                             irr += T::from_f64(tau) / g;
@@ -1675,10 +1664,21 @@ impl<T: Real> RateDigitalCallSpreadEngine<T> {
         }
     }
 
-    fn flat_digital_and_vega(&self, kind: DK, f: T, k: T, vol: T, exp: f64) -> Res<(T, T)> {
+    // Keep cash inside the tail calculation when the probability
+    // alone underflows. The public vega diagnostic is still per unit.
+    pub(super) fn flat_digital_and_vega(
+        model: SM<T>,
+        kind: DK,
+        f: T,
+        k: T,
+        vol: T,
+        exp: f64,
+        cash: T,
+    ) -> Res<(T, T, T)> {
         let (call, aon) = (kind.is_call(), kind.is_asset_or_nothing());
-        if exp <= 0.0 || vol.val() <= 0.0 {
-            if let SM::ShiftedLognormal { shift } = self.model {
+        let sign = if call { 1. } else { -1. };
+        if exp == 0. || vol.val() == 0. {
+            if let SM::ShiftedLognormal { shift } = model {
                 displaced_rates(f, k, shift)?;
             }
             let itm = if call {
@@ -1686,68 +1686,74 @@ impl<T: Real> RateDigitalCallSpreadEngine<T> {
             } else {
                 f.val() < k.val()
             };
-            return Ok((
-                if !itm {
-                    T::zero()
-                } else if aon {
-                    f
-                } else {
-                    T::one()
-                },
-                T::zero(),
-            ));
+            let value = if !itm {
+                T::zero()
+            } else if aon {
+                f * cash
+            } else {
+                cash
+            };
+            return Ok((value, T::zero(), T::zero()));
         }
-        let (sq, std, sgn) = (
-            exp.sqrt(),
-            vol * exp.sqrt(),
-            if call { T::one() } else { -T::one() },
-        );
-        match self.model {
+        let sq = exp.sqrt();
+        let std = vol * sq;
+        let diff = f - k;
+        match model {
             SM::ShiftedLognormal { shift } => {
                 let (fs, ks) = displaced_rates(f, k, shift)?;
-                let diff = f - k;
-                let near = (diff.val() / ks.val()).abs() <= 1e-4;
-                let log_fk = if near {
+                let near = diff.val().abs() <= 0.5 * ks.val();
+                let log = if near {
                     (diff / ks).ln_1p()
                 } else {
-                    (fs / ks).ln()
+                    fs.ln() - ks.ln()
                 };
-                let d1 = log_fk / std + std * 0.5;
-                let n2 = (sgn * (d1 - std)).norm_cdf();
+                let d1 = log / std + std * 0.5;
+                let n2 = black76_digital_with_difference(fs, ks, diff, std, cash, call);
                 let value = if !aon {
                     n2
                 } else if near && std.val() <= 1e-4 {
-                    // Avoid subtracting two almost equal displaced asset values.
-                    let vanilla =
-                        black76_with_difference(fs, ks, diff, vol, T::from_f64(exp), call);
-                    k * n2 + sgn * vanilla
+                    let vanilla = black76_price_with_difference(
+                        fs,
+                        ks,
+                        diff,
+                        vol,
+                        T::from_f64(exp),
+                        cash,
+                        call,
+                    );
+                    k.mul_add(n2, vanilla * sign)
                 } else {
-                    fs * (sgn * d1).norm_cdf() - shift * n2
+                    let n1 = black76_digital_with_difference(ks, fs, -diff, std, cash, !call);
+                    let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+                    T::sum_products(&[(one, [fs, n1]), (-one, [shift, n2])])
                 };
-                Ok((value, fs * sq * d1.norm_pdf()))
+                let vega = fs * sq * d1.norm_pdf();
+                let paid_vega = if d1.val().abs() >= 8. {
+                    fs * sq
+                        * ql_vol::bachelier_greeks(d1, T::zero(), T::one(), T::one(), cash, true).3
+                } else {
+                    cash * vega
+                };
+                Ok((value, vega, paid_vega))
             }
             SM::Normal => {
-                let d = (f - k) / std;
-                let (nd, pdf) = ((sgn * d).norm_cdf(), d.norm_pdf());
-                Ok((
-                    if aon { f * nd + sgn * std * pdf } else { nd },
-                    T::from_f64(sq) * pdf,
-                ))
+                let d = diff / std;
+                let vega = d.norm_pdf() * sq;
+                let (nd, paid_vega) = if d.val().abs() >= 8. {
+                    let (_, delta, _, paid_vega, ..) =
+                        ql_vol::bachelier_greeks(f, k, vol, T::from_f64(exp), cash, call);
+                    (delta * sign, paid_vega)
+                } else {
+                    (cash * (d * sign).norm_cdf(), cash * vega)
+                };
+                let value = if aon {
+                    f * nd + vol * paid_vega * sign
+                } else {
+                    nd
+                };
+                Ok((value, vega, paid_vega))
             }
         }
-    }
-
-    fn undiscounted_vanilla(&self, f: T, k: T, vol: T, exp: f64, call: bool) -> Res<T> {
-        let t = T::from_f64(exp);
-        let p = match self.model {
-            SM::ShiftedLognormal { shift } => {
-                let (fs, ks) = displaced_rates(f, k, shift)?;
-                black76_with_difference(fs, ks, f - k, vol, t, call)
-            }
-            SM::Normal => bachelier_price(f, k, vol, t, T::one(), call),
-        };
-        ensure!(p.all_lanes_finite(), Num("vanilla option price"));
-        Ok(p)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1771,16 +1777,38 @@ impl<T: Real> RateDigitalCallSpreadEngine<T> {
             && eps.is_none_or(|e| e.is_finite() && e > 0.0);
         ensure!(ok, BadTerm("invalid digital forward inputs"));
         let (vol, dk) = self.smile_vol_and_skew(f, k, exp)?;
-        let (flat_u, vega) = self.flat_digital_and_vega(kind, f, k, vol, exp)?;
-        let total_u = match eps {
+        let sign = if long { 1. } else { -1. };
+        let money = |unit: T| {
+            T::sum_products(&[(ql_ad::ScaledJetCoeff::from_f64(sign), [amt, scale, unit])])
+        };
+        let cash = (amt.val() * scale.val())
+            .is_normal()
+            .then(|| amt * scale)
+            .filter(Real::all_lanes_finite);
+        let signed = |p: T| if cash.is_some() { p * sign } else { money(p) };
+        let (flat, vega, paid_vega) = Self::flat_digital_and_vega(
+            self.model,
+            kind,
+            f,
+            k,
+            vol,
+            exp,
+            cash.unwrap_or_else(T::one),
+        )?;
+        let flat_vol_npv = signed(flat);
+        let (npv, skew_adjustment_npv) = match eps {
             None => {
-                let s = if kind.is_call() { -T::one() } else { T::one() };
+                let direction = if kind.is_call() { -1. } else { 1. };
                 let kw = if kind.is_asset_or_nothing() {
                     k
                 } else {
                     T::one()
                 };
-                flat_u + s * kw * vega * dk
+                let adj = signed(T::sum_products(&[(
+                    ql_ad::ScaledJetCoeff::from_f64(direction),
+                    [kw, paid_vega, dk],
+                )]));
+                (flat_vol_npv + adj, adj)
             }
             Some(e) => {
                 let (kl, kh, call) = (k - e, k + e, kind.is_call());
@@ -1794,29 +1822,55 @@ impl<T: Real> RateDigitalCallSpreadEngine<T> {
                     self.smile_vol_and_skew(f, kl, exp)?.0,
                     self.smile_vol_and_skew(f, kh, exp)?.0,
                 );
-                let (pl, ph) = (
-                    self.undiscounted_vanilla(f, kl, vl, exp, call)?,
-                    self.undiscounted_vanilla(f, kh, vh, exp, call)?,
-                );
-                let con = (if call { pl - ph } else { ph - pl }) / width;
-                if !kind.is_asset_or_nothing() {
-                    con
-                } else {
-                    let v = self.undiscounted_vanilla(f, k, vol, exp, call)?;
-                    if call { v + k * con } else { k * con - v }
-                }
+                let model = match self.model {
+                    SM::Normal => ql_vol::OptionletModel::Normal,
+                    SM::ShiftedLognormal { shift } => {
+                        displaced_rates(f, kl, shift)?;
+                        displaced_rates(f, kh, shift)?;
+                        ql_vol::OptionletModel::ShiftedLognormal { shift }
+                    }
+                };
+                // A quadratic smile's secant slope is its skew at the actual midpoint.
+                let skew = match self.smile {
+                    Sm::QuadraticSmile { convexity, .. } => {
+                        dk + convexity * (0.5 * ((kl.val() - k.val()) + (kh.val() - k.val())))
+                    }
+                    _ => dk,
+                };
+                let amount = crate::dated_structured_coupons::RateOptionlet::simple(f, exp)
+                    .digital(
+                        [kl, k, kh],
+                        call,
+                        cash.unwrap_or_else(T::one),
+                        kind.is_asset_or_nothing(),
+                        Some(skew),
+                        call,
+                        |strike| {
+                            let sigma = if strike.val() < k.val() {
+                                vl
+                            } else if strike.val() > k.val() {
+                                vh
+                            } else {
+                                vol
+                            };
+                            Ok((model, sigma))
+                        },
+                    )
+                    .map_err(|_| Num("vanilla option price"))?;
+                let npv = signed(amount);
+                (npv, npv - flat_vol_npv)
             }
         };
-        let mult = (if long { T::one() } else { -T::one() }) * amt * scale;
-        let (npv, flat_vol_npv) = (mult * total_u, mult * flat_u);
         ensure!(
-            npv.all_lanes_finite() && flat_vol_npv.all_lanes_finite(),
+            [npv, flat_vol_npv, skew_adjustment_npv, vega]
+                .iter()
+                .all(Real::all_lanes_finite),
             Num("digital valuation")
         );
         Ok(RateDigitalValuation {
             npv,
             flat_vol_npv,
-            skew_adjustment_npv: npv - flat_vol_npv,
+            skew_adjustment_npv,
             forward_rate: f,
             implied_vol: vol,
             vol_skew_dk: dk,
@@ -1840,7 +1894,9 @@ impl<T: Real> RateDigitalCallSpreadEngine<T> {
         TapeScope::rollback_on_err(|| self.price_fwd_core(kind, f, k, exp, amt, scale, long, None))
     }
 
-    /// Price directly from forward rate via symmetric call/put-spread replication.
+    /// Price from the two symmetric call/put-spread endpoints. For narrow
+    /// spreads the same price difference is integrated along the line
+    /// between the two strike and volatility quotes.
     #[allow(clippy::too_many_arguments)]
     pub fn price_via_call_spread_from_forward(
         &self,
@@ -1868,6 +1924,7 @@ impl<T: Real> RateDigitalCallSpreadEngine<T> {
         eps: Option<f64>,
     ) -> Res<RateDigitalValuation<T>> {
         TapeScope::rollback_on_err(|| {
+            opt.validate_terms()?;
             let (fwd, exp, scale, paid) = Self::resolve_underlying(opt, as_of, d_c, f_c, clk)?;
             if paid {
                 return Ok(RateDigitalValuation {

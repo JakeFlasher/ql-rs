@@ -22,17 +22,19 @@
 //!   OAS/OAD/OAC, plus positivity-preserving 6-state Smooth-QE MC and 2-pass out-of-sample LSMC
 //!   in [`adi_and_mc`].
 
+use crate::dated_jy3f::{cholesky_3x3_psd, jy_index_variance, jy_rate_loadings};
 use crate::{
     CpiObservation, DatedCpiCouponError, DatedCpiError, DatedSeasonalityError,
     DatedYoyCapFloorError, DatedYoyError, DatedZciisError, Jy3fError, Jy3fParams,
     MonthlyCpiHistory, MonthlyCpiIndex, MonthlyZeroCurve, MonthlyZeroError, cpi_month_offset,
     cpi_month_start, observation_is_fixed,
 };
-use nalgebra::{Matrix3, Matrix4};
-use ql_ad::{AdError, Dual2, Real, TapeScope};
+use ql_ad::{AdError, Dual2, Real, ScaledJetCoeff, TapeScope};
 use ql_curves::DatedCashflowError;
-use ql_math::ou_moments::decay_ratio;
+use ql_math::ou_moments::{decay_ratio, exponential_b};
 use ql_math::quadrature::gauss_legendre;
+use ql_math::scaled_math::{log_ratio, mul_ratio};
+use ql_math::{cos_put_vk_phasor_unscaled, cos_put_vk_zero_unscaled};
 use ql_time::{Date, DayCounter, TimeError};
 use std::ops::{Add, Div, Mul, Neg, Sub};
 use thiserror::Error;
@@ -44,6 +46,38 @@ pub mod calibration;
 pub use calibration::*;
 
 pub mod mc_lsmc;
+
+// Apply the path count limit to MC timelines and individual Riccati solves.
+const MAX_PATHS_OR_STEPS: usize = 2_000_000;
+
+fn time_anchors(t_max: f64, event_times: &[f64], breakpoints: &[f64]) -> Vec<f64> {
+    let mut anchors = vec![0., t_max];
+    // Distinct volatility knots and CPI fixings are contractual, even
+    // when no other representable time separates them.
+    anchors.extend(
+        event_times
+            .iter()
+            .chain(breakpoints)
+            .copied()
+            .filter(|&t| t > 0. && t < t_max),
+    );
+    anchors.sort_by(f64::total_cmp);
+    anchors.dedup();
+    anchors
+}
+
+// Assign each event once, including when a damping substep is within the date tolerance.
+#[inline]
+fn locate_time_index(times: &[f64], target: f64) -> usize {
+    let hi = times.partition_point(|&t| t < target);
+    if hi == 0 {
+        0
+    } else if hi == times.len() || target - times[hi - 1] <= times[hi] - target {
+        hi - 1
+    } else {
+        hi
+    }
+}
 
 /// Typed error contract for the exact affine SV-JY inflation–rates engine.
 #[derive(Debug, Error)]
@@ -183,6 +217,21 @@ pub struct SvJyCorrelation<T: Real = f64> {
     pub rho_iv: T,
 }
 
+// Conditional covariance of two shocks given a pair with correlation p,
+// multiplied by 1 - p². A nearly singular pair can cancel every leading bit.
+fn schur_minor<T: Real>(p: T, [a, b]: [T; 2], [c, d]: [T; 2], rho: T) -> T {
+    let one = T::one();
+    let w = ScaledJetCoeff::from_f64(1.);
+    T::sum_products(&[
+        (w, [rho, one, one]),
+        (-w, [rho, p, p]),
+        (-w, [a, c, one]),
+        (-w, [b, d, one]),
+        (w, [a, p, d]),
+        (w, [b, p, c]),
+    ])
+}
+
 impl<T: Real> SvJyCorrelation<T> {
     pub fn map_scalars<U: Real>(&self, mut f: impl FnMut(T) -> U) -> SvJyCorrelation<U> {
         SvJyCorrelation {
@@ -206,111 +255,91 @@ impl<T: Real> SvJyCorrelation<T> {
     }
 
     pub fn validate(&self) -> SvJyResult<()> {
-        let rs = [
-            self.rho_nr,
-            self.rho_ni,
-            self.rho_nv,
-            self.rho_ri,
-            self.rho_rv,
-            self.rho_iv,
-        ];
+        let mut finite = true;
+        let corr = self
+            .map_scalars(|x| {
+                finite &= x.all_lanes_finite();
+                x.val()
+            })
+            .matrix();
+        // A roundoff-sized negative eigenvalue can still imply a large
+        // error in the conditional covariance after a nearly perfect pair.
         ensure(
-            all_finite(&rs) && rs.iter().all(|r| r.val().abs() <= 1.0),
+            finite
+                && [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]]
+                    .into_iter()
+                    .all(|[i, j, k]| {
+                        ql_math::is_psd_correlation3(corr[i][j], corr[i][k], corr[j][k])
+                    }),
             SvJyInflationError::NonPsdCorrelation,
         )?;
-        let (nr, ni, nv, ri, rv, iv) = (
-            self.rho_nr.val(),
-            self.rho_ni.val(),
-            self.rho_nv.val(),
-            self.rho_ri.val(),
-            self.rho_rv.val(),
-            self.rho_iv.val(),
-        );
-        let mat = Matrix4::new(
-            1.0, nr, ni, nv, nr, 1.0, ri, rv, ni, ri, 1.0, iv, nv, rv, iv, 1.0,
-        );
-        let eigs = mat.symmetric_eigenvalues();
-        ensure(
-            eigs.iter()
-                .all(|&e| e.is_finite() && e >= -64.0 * f64::EPSILON),
-            SvJyInflationError::NonPsdCorrelation,
-        )?;
+        // A perfect rate pair reduces the matrix to a checked triple.
+        // Otherwise test the 2x2 Schur complement of the rate block.
+        if self.rho_nr.val().abs() < 1. {
+            let (cov, limit) = self.rho_iv_constraint(self.rho_iv.val());
+            ensure(
+                cov.abs() <= limit * (1. + 64. * f64::EPSILON),
+                SvJyInflationError::NonPsdCorrelation,
+            )?;
+        }
         Ok(())
     }
 
     /// Conditional 3x3 Cholesky factor $L_{3|V}$ of $\mathrm{Cov}(W^n, W^r, W^I \mid W^V)$.
     pub fn conditional_cholesky_3x3(&self) -> [[T; 3]; 3] {
+        let [n, r, i] = [self.rho_nv, self.rho_rv, self.rho_iv];
+        let variance = |x: T| (-x).mul_add(x, T::one());
+        let nr = (-n).mul_add(r, self.rho_nr);
+        let ni = (-n).mul_add(i, self.rho_ni);
+        let ri = (-r).mul_add(i, self.rho_ri);
         let c = [
-            [
-                T::one() - self.rho_nv * self.rho_nv,
-                self.rho_nr - self.rho_nv * self.rho_rv,
-                self.rho_ni - self.rho_nv * self.rho_iv,
-            ],
-            [
-                self.rho_nr - self.rho_nv * self.rho_rv,
-                T::one() - self.rho_rv * self.rho_rv,
-                self.rho_ri - self.rho_rv * self.rho_iv,
-            ],
-            [
-                self.rho_ni - self.rho_nv * self.rho_iv,
-                self.rho_ri - self.rho_rv * self.rho_iv,
-                T::one() - self.rho_iv * self.rho_iv,
-            ],
+            [variance(n), nr, ni],
+            [nr, variance(r), ri],
+            [ni, ri, variance(i)],
         ];
-        cholesky_3x3_psd(c)
+        // Compute Var(R | N,V) and Cov(R,I | N,V) before rounding the
+        // entries of the conditional covariance matrix.
+        let second_pivot = (c[0][0].val() > 0.).then(|| {
+            let real = [self.rho_nr, r];
+            let cpi = [self.rho_ni, i];
+            [
+                schur_minor(n, real, real, T::one()) / c[0][0],
+                schur_minor(n, real, cpi, self.rho_ri) / c[0][0],
+            ]
+        });
+        cholesky_3x3_psd(c, second_pivot)
     }
 
     /// Exact strict-PD interval $(\rho_{IV}^{\min}, \rho_{IV}^{\max})$ holding all other 5 correlations fixed.
     pub fn admissible_rho_iv_bounds(&self) -> SvJyResult<(f64, f64)> {
-        let (nr, ni, ri, nv, rv) = (
-            self.rho_nr.val(),
-            self.rho_ni.val(),
-            self.rho_ri.val(),
-            self.rho_nv.val(),
-            self.rho_rv.val(),
-        );
-        let c3 = Matrix3::new(1.0, nr, ni, nr, 1.0, ri, ni, ri, 1.0);
-        let eigs = c3.symmetric_eigenvalues();
         ensure(
-            eigs.iter().all(|&e| e.is_finite() && e > 1e-10),
+            [
+                self.rho_nr,
+                self.rho_ni,
+                self.rho_ri,
+                self.rho_nv,
+                self.rho_rv,
+            ]
+            .iter()
+            .all(|r| r.all_lanes_finite() && r.val().abs() < 1.),
             SvJyInflationError::NonPsdCorrelation,
         )?;
-        let inv = c3
-            .try_inverse()
-            .ok_or(SvJyInflationError::NonPsdCorrelation)?;
-        let a = inv[(2, 2)];
-        let b = inv[(0, 2)] * nv + inv[(1, 2)] * rv;
-        let c = inv[(0, 0)] * nv * nv + 2.0 * inv[(0, 1)] * nv * rv + inv[(1, 1)] * rv * rv - 1.0;
-        let disc = b * b - a * c;
-        ensure(
-            a > 0.0 && disc.is_finite() && disc > 1e-10,
-            SvJyInflationError::NonPsdCorrelation,
-        )?;
-        let root = disc.sqrt();
-        let lo = ((-b - root) / a).clamp(-1.0, 1.0);
-        let hi = ((-b + root) / a).clamp(-1.0, 1.0);
-        ensure(hi - lo > 1e-6, SvJyInflationError::NonPsdCorrelation)?;
+        let (offset, limit) = self.rho_iv_constraint(0.);
+        let nr = self.rho_nr.val();
+        let det = (-nr).mul_add(nr, 1.);
+        let lo = ((-offset - limit) / det).max(-1.);
+        let hi = ((-offset + limit) / det).min(1.);
+        ensure(lo < hi, SvJyInflationError::NonPsdCorrelation)?;
         Ok((lo, hi))
     }
-}
 
-pub(crate) fn cholesky_3x3_psd<T: Real>(cov: [[T; 3]; 3]) -> [[T; 3]; 3] {
-    let mut l = [[T::zero(); 3]; 3];
-    if cov[0][0].val() > 64.0 * f64::EPSILON {
-        l[0][0] = cov[0][0].sqrt();
-        l[1][0] = cov[1][0] / l[0][0];
-        l[2][0] = cov[2][0] / l[0][0];
+    fn rho_iv_constraint(&self, rho_iv: f64) -> (f64, f64) {
+        let nr = self.rho_nr.val();
+        let i = [self.rho_ni.val(), self.rho_ri.val()];
+        let v = [self.rho_nv.val(), self.rho_rv.val()];
+        let sd = |x| schur_minor(nr, x, x, 1.).max(0.).sqrt();
+        (schur_minor(nr, i, v, rho_iv), sd(i) * sd(v))
     }
-    let s11 = cov[1][1] - l[1][0] * l[1][0];
-    if s11.val() > 64.0 * f64::EPSILON * cov[1][1].val().max(1.0) {
-        l[1][1] = s11.sqrt();
-        l[2][1] = (cov[2][1] - l[2][0] * l[1][0]) / l[1][1];
-    }
-    let s22 = cov[2][2] - l[2][0] * l[2][0] - l[2][1] * l[2][1];
-    if s22.val() > 64.0 * f64::EPSILON * cov[2][2].val().max(1.0) {
-        l[2][2] = s22.sqrt();
-    }
-    l
 }
 
 /// Complete parameter set for the exact affine 4-driver SV-JY inflation–rates model.
@@ -469,7 +498,7 @@ impl<T: Real> SvJyModel<T> {
             merged.extend_from_slice(&params.sigma_r.step_times);
             merged.extend_from_slice(&params.sigma_i.step_times);
             merged.sort_by(f64::total_cmp);
-            merged.dedup_by(|a, b| (*a - *b).abs() <= 1e-14);
+            merged.dedup();
             Ok(Self {
                 params,
                 merged_breakpoints: merged,
@@ -569,7 +598,7 @@ impl<T: Real> SvJyModel<T> {
     /// Exact Fisher no-arbitrage real discount factor $P_r(0, t) = P_n(0, t) I_{\mathrm{fwd}}(0, t) / I_0$.
     #[inline]
     pub fn real_discount_factor(&self, p_n_0_t: T, i_fwd_0_t: T, i_0: T) -> T {
-        p_n_0_t * i_fwd_0_t / i_0
+        mul_ratio(p_n_0_t, i_fwd_0_t, i_0)
     }
 
     /// Expected variance $\mathbb{E}^{\mathbb{Q}_n}\[V_t\] = \theta_v + (v_0 - \theta_v) e^{-\kappa_v t}$.
@@ -579,7 +608,8 @@ impl<T: Real> SvJyModel<T> {
         if t <= 0.0 {
             p.v0
         } else {
-            p.theta_v + (p.v0 - p.theta_v) * (-p.kappa_v * t).exp()
+            let x = -p.kappa_v * t;
+            p.v0 * x.exp() - p.theta_v * x.exp_m1()
         }
     }
 
@@ -591,28 +621,31 @@ impl<T: Real> SvJyModel<T> {
         let p = &self.params;
         let kappa = if is_nom { p.kappa_n } else { p.kappa_r };
         let vol = if is_nom { &p.sigma_n } else { &p.sigma_r };
-        let mut pts = vec![0.0];
-        for &bp in &vol.step_times {
-            if bp > 0.0 && bp < t {
-                pts.push(bp);
-            }
-        }
-        pts.push(t);
+        let ends = vol
+            .step_times
+            .iter()
+            .copied()
+            .take_while(|&b| b < t)
+            .chain([t]);
+        let k2 = kappa * 2.;
+        let diff = k2 - p.kappa_v;
+        let mut a = 0.;
         let mut acc = T::zero();
-        for w in pts.windows(2) {
-            let (a, b) = (w[0], w[1]);
+        for (&s, b) in vol.sigmas.iter().zip(ends) {
             let dt = b - a;
-            if dt <= 0.0 {
-                continue;
-            }
-            let s = vol.at(0.5 * (a + b));
-            let s2 = s * s;
-            let k2 = kappa * 2.0;
-            // Integral of e^{-2k(t-u)} * (theta_v + (v0 - theta_v) e^{-kv u}) du over [a, b].
-            let i1 = (-k2 * (t - b)).exp() * decay_ratio(k2 * dt) * dt;
-            let diff = k2 - p.kappa_v;
-            let i2 = (-k2 * (t - b) - p.kappa_v * b).exp() * decay_ratio(diff * dt) * dt;
-            acc += s2 * (p.theta_v * i1 + (p.v0 - p.theta_v) * i2);
+            // Separate nonnegative weights on E[V(a)] and theta. Factor
+            // out the slower exponential so rapid reversion cannot give 0*inf.
+            let initial = if diff.val() < 0. {
+                (-k2 * dt).exp() * decay_ratio(-diff * dt)
+            } else {
+                (-p.kappa_v * dt).exp() * decay_ratio(diff * dt)
+            } * dt;
+            let drift = p.kappa_v * exponential_b(p.kappa_v, diff, dt);
+            acc += s
+                * s
+                * (-k2 * (t - b)).exp()
+                * (self.expected_variance(a) * initial + p.theta_v * drift);
+            a = b;
         }
         acc
     }
@@ -624,23 +657,18 @@ impl<T: Real> SvJyModel<T> {
         let sn = p.sigma_n.at(t);
         let sr = p.sigma_r.at(t);
         let si = p.sigma_i.at(t);
-        let gn = self.g_nom(t, t_maturity);
-        let gr = self.g_real(t, t_maturity);
-        let (an, ar) = (sn * gn, sr * gr);
-        let var = an * an + ar * ar + si * si - an * ar * p.corr.rho_nr * 2.0
-            + an * si * p.corr.rho_ni * 2.0
-            - ar * si * p.corr.rho_ri * 2.0;
-        let var_clamped = if var.val() <= 0.0 { T::zero() } else { var };
-        let cov_fv = an * p.corr.rho_nv - ar * p.corr.rho_rv + si * p.corr.rho_iv;
+        let [an, ar, gap] = jy_rate_loadings(p.kappa_n, p.kappa_r, sn, sr, 0., t_maturity - t);
+        let c = &p.corr;
+        let var = jy_index_variance([an, ar, gap], si, [c.rho_nr, c.rho_ni, c.rho_ri]);
+        let var_clamped = if var.val() <= 0. { T::zero() } else { var };
+        let cov_fv = gap * c.rho_nv + ar * (c.rho_nv - c.rho_rv) + si * c.rho_iv;
         let kappa_v_tilde = p.kappa_v + p.corr.rho_nv * p.xi_v * an;
         (var_clamped, cov_fv, kappa_v_tilde)
     }
 
     #[inline]
     pub(crate) fn yf(&self, d: Date) -> f64 {
-        self.params
-            .clock
-            .year_fraction(self.params.reference_date, d, None, None)
+        ql_curves::curve_time(&self.params.clock, self.params.reference_date, d)
     }
 
     pub(crate) fn curve_lag_months(
@@ -940,9 +968,10 @@ impl<T: Real> Div for SvJyComplex<T> {
 }
 
 /// Configuration for the CF4-AMS Riccati ODE integrator.
+/// A solve can use at most 2,000,000 steps across all segments.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SvJyRiccatiConfig {
-    /// Target sub-steps per year when $\sigma_n > 0$ or $\sigma_r > 0$ (default `12`).
+    /// Target sub-steps per year when $\sigma_n > 0$ or $\sigma_r > 0$ (default `4`).
     pub steps_per_year: usize,
     /// Minimum steps per smooth segment (default `2` when rate vol > 0, `1` when pure SV-CPI).
     pub min_steps_per_segment: usize,
@@ -974,79 +1003,42 @@ pub struct SvJyRiccatiResult<T: Real = f64> {
 /// - YoY forward ratio ($0 < t_1 < t_2 \le t_{\mathrm{pay}}, t_{\mathrm{end}} = t_2$),
 /// - European ZCIIS swaption ($t_1 = 0, t_2 = T_m, t_{\mathrm{pay}} = T_m, t_{\mathrm{end}} = T_e \le T_m$),
 /// - Real bond forward expectation for YYIIS ($w = 1, t_1 = T_j, t_2 = T_{j+1}, t_{\mathrm{pay}} = T_{j+1}, t_{\mathrm{end}} = T_j$).
-#[allow(clippy::too_many_arguments)]
 fn riccati_coeffs_at<T: Real>(
-    model: &SvJyModel<T>,
-    t: f64,
-    t1: f64,
-    t2: f64,
-    t_pay: f64,
+    p: &SvJyParams<T>,
+    [sn, sr, si]: [T; 3],
+    delay: f64,
+    tenor: f64,
+    payment_lag: f64,
     in_second_interval: bool,
     w: SvJyComplex<T>,
 ) -> (SvJyComplex<T>, SvJyComplex<T>) {
-    let p = model.params();
-    let sn = p.sigma_n.at(t);
-    let sr = p.sigma_r.at(t);
-    let si = p.sigma_i.at(t);
+    let c = &p.corr;
+    let [n, r, gap] = jy_rate_loadings(p.kappa_n, p.kappa_r, sn, sr, delay, tenor);
+    let i = if in_second_interval { si } else { T::zero() };
+    let variance = jy_index_variance([n, r, gap], i, [c.rho_nr, c.rho_ni, c.rho_ri]);
 
-    let gn_2 = model.g_nom(t, t2);
-    let gn_1 = if in_second_interval {
-        T::zero()
-    } else {
-        model.g_nom(t, t1)
-    };
-    let gr_2 = model.g_real(t, t2);
-    let gr_1 = if in_second_interval {
-        T::zero()
-    } else {
-        model.g_real(t, t1)
-    };
-    let gp = model.g_nom(t, t_pay);
-
-    let dgn = gn_2 - gn_1;
-    let dgr = gr_2 - gr_1;
-    let psi_i = if in_second_interval {
-        w
-    } else {
-        SvJyComplex::zero()
-    };
-    let psi_xn = w.scale(dgn);
-    let psi_yn = w.scale((gn_2 * gn_2 - gn_1 * gn_1) * 0.5);
-    let psi_xr = w.scale(-dgr);
-    let psi_yr = w.scale(-(gr_2 * gr_2 - gr_1 * gr_1) * 0.5);
-
-    let half_xn2 = psi_xn.mul(psi_xn).scale_f64(0.5);
-    let half_xr2 = psi_xr.mul(psi_xr).scale_f64(0.5);
-    let half_i2 = psi_i.mul(psi_i).scale_f64(0.5);
-
-    let term_n = psi_yn.sub(psi_xn.scale(gp)).add(half_xn2).scale(sn * sn);
-    let term_r = psi_yr.add(half_xr2).scale(sr * sr);
-    let term_i = half_i2.sub(psi_i.scale_f64(0.5)).scale(si * si);
-    let term_nr = psi_xn
-        .mul(psi_xr)
-        .sub(psi_xr.scale(gp))
-        .scale(p.corr.rho_nr * sn * sr);
-    let term_ni = psi_xn
-        .mul(psi_i)
-        .sub(psi_i.scale(gp))
-        .scale(p.corr.rho_ni * sn * si);
-    let term_ri = psi_xr.mul(psi_i).sub(psi_xr).scale(p.corr.rho_ri * sr * si);
-
-    let a_coeff = term_n
-        .add(term_r)
-        .add(term_i)
-        .add(term_nr)
-        .add(term_ni)
-        .add(term_ri);
-
-    let xn_minus_gp = SvJyComplex::new(psi_xn.re - gp, psi_xn.im);
-    let b_shift = xn_minus_gp
-        .scale(p.corr.rho_nv * sn)
-        .add(psi_xr.scale(p.corr.rho_rv * sr))
-        .add(psi_i.scale(p.corr.rho_iv * si))
-        .scale(p.xi_v);
-    let b_coeff = SvJyComplex::new(b_shift.re - p.kappa_v, b_shift.im);
-    (a_coeff, b_coeff)
+    // A(w) = w(w-1) V/2 + w A(1). The drift at w=1 splits into
+    // denominator convexity before reset, and the payment-date shift.
+    let mut drift = T::zero();
+    if !in_second_interval {
+        let [n0, _, gap0] = jy_rate_loadings(p.kappa_n, p.kappa_r, sn, sr, 0., delay);
+        drift = r * (gap0 - (T::one() - c.rho_nr) * n0 + c.rho_ri * si);
+    }
+    if payment_lag > 0. {
+        let shift = sn * (-p.kappa_n * (delay + tenor)).exp() * g_factor(p.kappa_n, payment_lag);
+        drift -= shift * (gap + (T::one() - c.rho_nr) * r + c.rho_ni * i);
+    }
+    let a = w
+        .mul(w.sub(SvJyComplex::one()))
+        .scale(variance * 0.5)
+        .add(w.scale(drift));
+    let cov = gap * c.rho_nv + r * (c.rho_nv - c.rho_rv) + i * c.rho_iv;
+    let gp = g_factor(p.kappa_n, delay + tenor + payment_lag);
+    let b = w.scale(cov * p.xi_v);
+    (
+        a,
+        SvJyComplex::new(b.re - p.kappa_v - p.xi_v * c.rho_nv * sn * gp, b.im),
+    )
 }
 
 /// Exact Albrecher–Mayer–Schoutens (AMS) Riccati semigroup step over length `h`
@@ -1198,6 +1190,16 @@ fn riccati_const_step<T: Real>(
     Ok((psi_next, integral))
 }
 
+fn valid_ratio_times(t1: f64, t2: f64, t_pay: f64) -> bool {
+    t1.is_finite()
+        && t2.is_finite()
+        && t_pay.is_finite()
+        && t1 >= 0.0
+        && t2 >= t1
+        && t_pay >= 0.0
+        && t_pay + 1e-12 >= t2
+}
+
 /// Integrate the SV-JY Riccati ODE backward from `t_end` down to `t_start` using the
 /// 4th-order Commutator-Free Magnus AMS propagator (CF4-AMS).
 #[allow(clippy::too_many_arguments)]
@@ -1214,15 +1216,10 @@ pub(crate) fn integrate_sv_jy_riccati_window<T: Real>(
     ensure(
         t_start.is_finite()
             && t_end.is_finite()
-            && t1.is_finite()
-            && t2.is_finite()
-            && t_pay.is_finite()
+            && valid_ratio_times(t1, t2, t_pay)
             && t_start >= 0.0
             && t_end >= t_start
-            && t1 >= 0.0
-            && t2 >= t1
             && t2 + 1e-12 >= t_end
-            && t_pay + 1e-12 >= t2
             && w.all_lanes_finite(),
         SvJyInflationError::InvalidDates,
     )?;
@@ -1250,16 +1247,16 @@ pub(crate) fn integrate_sv_jy_riccati_window<T: Real>(
 
     // Split exactly at t1 and all volatility breakpoints inside (t_start, t_end).
     let mut knots = vec![t_start, t_end];
-    if t1 > t_start + 1e-14 && t1 < t_end - 1e-14 {
+    if t1 > t_start && t1 < t_end {
         knots.push(t1);
     }
     for &bp in model.merged_breakpoints() {
-        if bp > t_start + 1e-14 && bp < t_end - 1e-14 {
+        if bp > t_start && bp < t_end {
             knots.push(bp);
         }
     }
     knots.sort_by(f64::total_cmp);
-    knots.dedup_by(|a, b| (*a - *b).abs() <= 1e-14);
+    knots.dedup();
 
     // CF4 Gauss-Legendre-2 constants:
     // c1 = 1/2 - sqrt(3)/6, c2 = 1/2 + sqrt(3)/6
@@ -1273,37 +1270,45 @@ pub(crate) fn integrate_sv_jy_riccati_window<T: Real>(
     let mut int_psi_v = SvJyComplex::zero();
 
     // Backward march from t_end to t_start (tau = t_end - t increases).
+    let mut remaining = MAX_PATHS_OR_STEPS;
     for seg in knots.windows(2).rev() {
         let (ta, tb) = (seg[0], seg[1]);
         let seg_len = tb - ta;
-        if seg_len <= 1e-15 {
-            continue;
-        }
-        let in_second = 0.5 * (ta + tb) >= t1;
+        let in_second = ta >= t1;
         let n_sub = if pure_cpi_vol {
             1usize
         } else {
             ((seg_len * cfg.steps_per_year.max(1) as f64).ceil() as usize)
                 .max(cfg.min_steps_per_segment.max(1))
         };
+        remaining = remaining
+            .checked_sub(n_sub)
+            .ok_or(SvJyInflationError::InvalidGridConfig(
+                "Riccati integration exceeds 2,000,000 steps",
+            ))?;
         let h = seg_len / (n_sub as f64);
 
+        let vols = [p.sigma_n.at(ta), p.sigma_r.at(ta), p.sigma_i.at(ta)];
         for k in 0..n_sub {
-            // Backward sub-interval [t_right - h, t_right], tau in [0, h] goes from t_right -> t_left.
-            let t_right = tb - (k as f64) * h;
+            // Use offsets from the right knot. For adjacent times the
+            // quadrature nodes need not be representable as absolute dates.
+            let coefficients = |fraction: f64| {
+                let offset = (k as f64 + fraction) * h;
+                let (delay, tenor) = if in_second {
+                    (0., (t2 - tb) + offset)
+                } else {
+                    ((t1 - tb) + offset, t2 - t1)
+                };
+                riccati_coeffs_at(p, vols, delay, tenor, t_pay_eff - t2, in_second, w)
+            };
             if pure_cpi_vol {
-                let (a_c, b_c) =
-                    riccati_coeffs_at(model, t_right - 0.5 * h, t1, t2, t_pay_eff, in_second, w);
+                let (a_c, b_c) = coefficients(0.5);
                 let (next_psi, step_int) = riccati_const_step(psi_v, a_c, b_c, c_real, h)?;
                 psi_v = next_psi;
                 int_psi_v = int_psi_v.add(step_int);
             } else {
-                // tau_1 = (0.5 - sqrt(3)/6) h => t_1 = t_right - tau_1
-                // tau_2 = (0.5 + sqrt(3)/6) h => t_2 = t_right - tau_2
-                let t_gl1 = t_right - (0.5 - SQRT3_OVER_6) * h;
-                let t_gl2 = t_right - (0.5 + SQRT3_OVER_6) * h;
-                let (a1, b1) = riccati_coeffs_at(model, t_gl1, t1, t2, t_pay_eff, in_second, w);
-                let (a2, b2) = riccati_coeffs_at(model, t_gl2, t1, t2, t_pay_eff, in_second, w);
+                let (a1, b1) = coefficients(0.5 - SQRT3_OVER_6);
+                let (a2, b2) = coefficients(0.5 + SQRT3_OVER_6);
                 let a_eff1 = a1.scale_f64(ALPHA1).add(a2.scale_f64(ALPHA2));
                 let b_eff1 = b1.scale_f64(ALPHA1).add(b2.scale_f64(ALPHA2));
                 let a_eff2 = a1.scale_f64(ALPHA2).add(a2.scale_f64(ALPHA1));
@@ -1418,13 +1423,29 @@ impl<T: Real> SvJyModel<T> {
         raw_forward_ratio: T,
         cfg: SvJyRiccatiConfig,
     ) -> SvJyResult<T> {
+        self.adjusted_ratio_and_log(t1, t2, t_pay, raw_forward_ratio, cfg)
+            .map(|p| p.0)
+    }
+
+    fn adjusted_ratio_and_log(
+        &self,
+        t1: f64,
+        t2: f64,
+        t_pay: f64,
+        raw_forward_ratio: T,
+        cfg: SvJyRiccatiConfig,
+    ) -> SvJyResult<(T, T)> {
         TapeScope::rollback_on_err(|| {
             ensure(
                 pos_finite(raw_forward_ratio),
                 SvJyInflationError::InvalidParameters("raw_forward_ratio must be > 0"),
             )?;
-            if t2 <= t1 {
-                return Ok(raw_forward_ratio);
+            ensure(
+                valid_ratio_times(t1, t2, t_pay),
+                SvJyInflationError::InvalidDates,
+            )?;
+            if t2 == t1 {
+                return Ok((raw_forward_ratio, T::zero()));
             }
             let res = integrate_sv_jy_riccati_window(
                 self,
@@ -1441,7 +1462,7 @@ impl<T: Real> SvJyModel<T> {
                 pos_finite(adj),
                 SvJyInflationError::NumericalFailure("non-positive adjusted forward ratio"),
             )?;
-            Ok(adj)
+            Ok((adj, res.log_transform.re))
         })
     }
 
@@ -1459,12 +1480,12 @@ impl<T: Real> SvJyModel<T> {
         let w = SvJyComplex::new(Dual2::<1>::variable(0.0, 0), Dual2::from_value(0.0));
         let res = integrate_sv_jy_riccati_window(&m_d2, 0.0, t_end, t1, t2, t_pay, w, cfg)?;
         let c1 = res.log_transform.re.d1[0];
-        let c2 = res.log_transform.re.d2[0][0].max(0.0);
+        let c2 = res.log_transform.re.d2[0][0];
         ensure(
             c1.is_finite() && c2.is_finite(),
             SvJyInflationError::NumericalFailure("non-finite cumulants"),
         )?;
-        Ok((c1, c2))
+        Ok((c1, c2.max(0.)))
     }
 }
 
@@ -1480,6 +1501,8 @@ pub enum SvJyFourierMethod {
 }
 
 /// Configuration for the Fang–Oosterlee COS and Lewis (2001) Fourier pricers.
+/// Beyond 16 standard deviations the stochastic pricers omit time value
+/// only if its moment bound falls below `f64::EPSILON * min(forward, strike)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SvJyFourierConfig {
     pub method: SvJyFourierMethod,
@@ -1533,6 +1556,35 @@ impl SvJyFourierConfig {
     }
 }
 
+// For X = log(R / reference), the OTM payoff is bounded by K (R/K)^p
+// for p>1 (call) or p<0 (put). Choose p to gain exp(-48) relative to
+// min(F,K), then check both moment existence and its upper bound.
+fn negligible_time_value<T: Real>(
+    params: &SvJyParams<T>,
+    t: f64,
+    t2: f64,
+    t_pay: f64,
+    log_moneyness: f64,
+    adjustment: f64,
+) -> bool {
+    let order = if log_moneyness > 0. { 0. } else { 1. } - 48. / log_moneyness;
+    let peak = |vol: &SvJyFactorVol<T>| vol.sigmas.iter().map(|x| x.val()).fold(0., f64::max);
+    let n = peak(&params.sigma_n);
+    let load = n * g_factor(params.kappa_n.val(), t2)
+        + peak(&params.sigma_r) * g_factor(params.kappa_r.val(), t2)
+        + peak(&params.sigma_i);
+    let pay = n * g_factor(params.kappa_n.val(), t_pay.max(t2));
+    let (xi, kappa) = (params.xi_v.val(), params.kappa_v.val());
+    // Bound the absolute diffusion loadings in riccati_coeffs_at. For
+    // y'=A+B y+ξ²y²/2 with A≤a, B≤b, the first inequality ensures 2aτ
+    // is a supersolution up to t. Integrate it to bound log E[exp(p X)].
+    let w = order.abs() * load;
+    let at = w * (0.5 * (w + load) + pay) * t;
+    let b = xi * (w + pay) - kappa;
+    let log_upper = at * (2. * params.v0.val() + kappa * params.theta_v.val() * t);
+    (b + xi * xi * at) * t <= 0.5 && log_upper - order * adjustment < 48. + f64::EPSILON.ln()
+}
+
 /// Undiscounted ratio option pricing $\mathbb{E}^{\mathbb{Q}_n^{T_{\mathrm{pay}}}}[\max(\pm(R - K_R), 0)]$
 /// for any affine window $(t_{\mathrm{end}}, t_1, t_2, t_{\mathrm{pay}})$ using COS or Lewis.
 #[allow(clippy::too_many_arguments)]
@@ -1547,55 +1599,116 @@ pub(crate) fn price_ratio_option_fourier_inner<T: Real>(
     is_call: bool,
     cfg: SvJyFourierConfig,
 ) -> SvJyResult<(T, T)> {
+    price_ratio_option_with_difference(
+        model,
+        t_end,
+        t1,
+        t2,
+        t_pay,
+        ref_ratio,
+        strike_ratio,
+        RatioGap::Raw(ref_ratio - strike_ratio),
+        is_call,
+        cfg,
+    )
+}
+
+// A dated YoY option has already had its payment lag applied.
+enum RatioGap<T> {
+    Raw(T),
+    Adjusted(T),
+}
+
+// Keep the net strike difference when the gross ratio rounds to one.
+#[allow(clippy::too_many_arguments)]
+fn price_ratio_option_with_difference<T: Real>(
+    model: &SvJyModel<T>,
+    t_end: f64,
+    t1: f64,
+    t2: f64,
+    t_pay: f64,
+    ref_ratio: T,
+    strike_ratio: T,
+    strike_gap: RatioGap<T>,
+    is_call: bool,
+    cfg: SvJyFourierConfig,
+) -> SvJyResult<(T, T)> {
     cfg.validate()?;
     ensure(
         pos_finite(ref_ratio) && strike_ratio.all_lanes_finite(),
         SvJyInflationError::InvalidParameters("invalid ratio or strike"),
     )?;
-    let f_adj = if t_end <= 0.0 {
-        ref_ratio
+    ensure(
+        valid_ratio_times(t1, t2, t_pay) && t_end >= 0.,
+        SvJyInflationError::InvalidDates,
+    )?;
+    let transform =
+        |w| integrate_sv_jy_riccati_window(model, 0., t_end, t1, t2, t_pay, w, cfg.riccati);
+    let adjustment = if t_end == 0. {
+        T::zero()
     } else {
-        let r1 = integrate_sv_jy_riccati_window(
-            model,
-            0.0,
-            t_end,
-            t1,
-            t2,
-            t_pay,
-            SvJyComplex::one(),
-            cfg.riccati,
-        )?;
-        ref_ratio * r1.log_transform.re.exp()
+        transform(SvJyComplex::one())?.log_transform.re
     };
-    if strike_ratio.val() <= 0.0 {
-        let val = if is_call {
-            f_adj - strike_ratio
-        } else {
-            T::zero()
-        };
-        return Ok((f_adj, val));
+    let f_adj = ref_ratio * adjustment.exp();
+    let (raw_gap, gap) = match strike_gap {
+        RatioGap::Raw(g) if adjustment.val().abs() <= 0.5 => {
+            (g, ref_ratio.mul_add(adjustment.exp_m1(), g))
+        }
+        RatioGap::Adjusted(g) if adjustment.val().abs() <= 0.5 => {
+            ((-ref_ratio).mul_add(adjustment.exp_m1(), g), g)
+        }
+        RatioGap::Raw(g) => (g, f_adj - strike_ratio),
+        RatioGap::Adjusted(g) => (ref_ratio - strike_ratio, g),
+    };
+    ensure(
+        pos_finite(f_adj) && gap.all_lanes_finite(),
+        SvJyInflationError::NumericalFailure("invalid adjusted CPI forward or strike gap"),
+    )?;
+    let intrinsic = || Ok((f_adj, (if is_call { gap } else { -gap }).max_val(T::zero())));
+    if strike_ratio.val() <= 0.0 || t_end == 0.0 {
+        return intrinsic();
     }
-    if t_end <= 0.0 {
-        let diff = if is_call {
-            f_adj - strike_ratio
-        } else {
-            strike_ratio - f_adj
-        };
-        return Ok((f_adj, diff.max_val(T::zero())));
+    let black =
+        |st| ql_vol::black76_with_difference(f_adj, strike_ratio, gap, st, T::one(), is_call);
+    // With deterministic variance log R is Gaussian. Its variance is
+    // -2 Re log E[exp(i log R)], including observation and payment lags.
+    let xi = model.params().xi_v;
+    if xi.val() == 0. && !xi.has_nonzero_derivative_lanes() {
+        let variance = transform(SvJyComplex::from_f64(0., 1.))?.log_transform.re * -2.;
+        if variance.val() <= 0. {
+            return intrinsic();
+        }
+        let price = black(variance.sqrt());
+        ensure(
+            price.all_lanes_finite(),
+            SvJyInflationError::NumericalFailure("invalid Gaussian option price"),
+        )?;
+        return Ok((f_adj, price));
     }
-
     let (c1, c2) = model.primal_cumulants(t_end, t1, t2, t_pay, cfg.riccati)?;
-    if c2 <= 1e-20 {
-        let diff = if is_call {
-            f_adj - strike_ratio
-        } else {
-            strike_ratio - f_adj
-        };
-        return Ok((f_adj, diff.max_val(T::zero())));
+    if c2 == 0. {
+        return intrinsic();
     }
     let sigma_eff = c2.sqrt();
-    let x0 = (ref_ratio / strike_ratio).ln();
+    let x0 = if raw_gap.val().abs() <= 0.5 * strike_ratio.val() {
+        (raw_gap / strike_ratio).ln_1p()
+    } else {
+        log_ratio(ref_ratio, strike_ratio)
+    };
     let x0_v = x0.val();
+    let log_moneyness = x0_v + adjustment.val();
+    if log_moneyness.abs() > 16. * sigma_eff
+        && negligible_time_value(
+            model.params(),
+            t_end,
+            t2,
+            t_pay,
+            log_moneyness,
+            adjustment.val(),
+        )
+    {
+        return intrinsic();
+    }
 
     let undisc = match cfg.method {
         SvJyFourierMethod::Cos => {
@@ -1609,43 +1722,21 @@ pub(crate) fn price_ratio_option_fourier_inner<T: Real>(
             let extra_scale = (width / (2.0 * half_w)).round().clamp(1.0, 4.0) as usize;
             let n_terms = (cfg.cos_terms * extra_scale).min(2048);
 
-            let mut put_sum = T::zero();
             let inv_w = 1.0 / width;
-            let ea = a.exp();
-            for k in 0..n_terms {
+            let exp_m1 = a.exp_m1();
+            let mut put_sum = T::from_f64(inv_w * cos_put_vk_zero_unscaled(a, exp_m1));
+            for k in 1..n_terms {
                 let omega = (k as f64) * std::f64::consts::PI * inv_w;
-                let uk_put = if k == 0 {
-                    2.0 * inv_w * (-a - (1.0 - ea))
-                } else {
-                    let arg0 = -omega * a; // omega * (0 - a)
-                    let (s0, c0) = arg0.sin_cos();
-                    let psi_k = s0 / omega;
-                    let chi_k = (c0 - ea + omega * s0) / (1.0 + omega * omega);
-                    2.0 * inv_w * (psi_k - chi_k)
-                };
-                let cf = if k == 0 {
-                    SvJyComplex::one()
-                } else {
-                    integrate_sv_jy_riccati_window(
-                        model,
-                        0.0,
-                        t_end,
-                        t1,
-                        t2,
-                        t_pay,
-                        SvJyComplex::from_f64(0.0, omega),
-                        cfg.riccati,
-                    )?
-                    .transform
-                };
+                let (sin, cos) = (-omega * a).sin_cos();
+                let uk_put = 2. * inv_w * cos_put_vk_phasor_unscaled(exp_m1, omega, cos, sin);
+                let cf = transform(SvJyComplex::from_f64(0., omega))?.transform;
                 let phase = (x0 - a) * omega;
                 let re_term = cf.re * phase.cos() - cf.im * phase.sin();
-                let weight = if k == 0 { 0.5 * uk_put } else { uk_put };
-                put_sum += re_term * weight;
+                put_sum += re_term * uk_put;
             }
             let put_px = (strike_ratio * put_sum).max_val(T::zero());
             if is_call {
-                (put_px + (f_adj - strike_ratio)).max_val(T::zero())
+                (put_px + gap).max_val(T::zero())
             } else {
                 put_px
             }
@@ -1653,61 +1744,37 @@ pub(crate) fn price_ratio_option_fourier_inner<T: Real>(
         SvJyFourierMethod::Lewis => {
             let rule = gauss_legendre(cfg.lewis_gl_order);
             let (gl_x, gl_w) = (rule.nodes(), rule.weights());
-            let u_scale = (1.0 / sigma_eff).clamp(1.0, 2_000.0);
-            let mut cuts = vec![
-                0.0,
-                0.25 * u_scale,
-                1.0 * u_scale,
-                3.0 * u_scale,
-                8.0 * u_scale,
-                20.0 * u_scale,
-            ];
-            if u_scale > 8.0 {
-                cuts.push(0.5);
-                cuts.push(2.0);
-                cuts.sort_by(f64::total_cmp);
-                cuts.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
-            }
+            // Subtract a martingale-matched Black control on the Lewis
+            // contour. Integrating in v = σ u resolves narrow distributions
+            // without subtracting two nearly equal cash amounts.
+            let cuts = [0., 0.25, 1., 3., 8., 20.];
             let mut integral = T::zero();
+            let slope = log_moneyness.abs() / sigma_eff;
             for panel in cuts.windows(2) {
-                let (ua, ub) = (panel[0], panel[1]);
-                let half = 0.5 * (ub - ua);
-                let mid = 0.5 * (ua + ub);
-                let mut panel_max = 0.0_f64;
-                for (&gx, &gw) in gl_x.iter().zip(gl_w.iter()) {
-                    let u = mid + half * gx;
-                    // Evaluate tilde_phi(u - i/2) => w = i*(u - i/2) = 0.5 + i*u.
-                    let w_arg = SvJyComplex::from_f64(0.5, u);
-                    let cf = integrate_sv_jy_riccati_window(
-                        model,
-                        0.0,
-                        t_end,
-                        t1,
-                        t2,
-                        t_pay,
-                        w_arg,
-                        cfg.riccati,
-                    )?
-                    .transform;
-                    let phase = x0 * u;
-                    let re_term = cf.re * phase.cos() - cf.im * phase.sin();
-                    let denom = u * u + 0.25;
-                    let contrib = re_term * (half * gw / denom);
-                    panel_max = panel_max.max(cf.abs_val() / denom);
-                    integral += contrib;
-                }
-                if ub >= 3.0 * u_scale && panel_max < 1e-16 {
-                    break;
+                let width = panel[1] - panel[0];
+                // Split long oscillations within the fixed quadrature budget.
+                let count =
+                    ((slope * width / cfg.lewis_gl_order as f64).ceil() as usize).clamp(1, 64);
+                let half = 0.5 * width / count as f64;
+                for i in 0..count {
+                    let mid = panel[0] + half * (2 * i + 1) as f64;
+                    for (&gx, &gw) in gl_x.iter().zip(gl_w.iter()) {
+                        let v = mid + half * gx;
+                        let u = v / sigma_eff;
+                        let w = SvJyComplex::from_f64(0.5, u);
+                        let cf = (transform(w)?.log_transform - w.scale(adjustment)).exp();
+                        let denom = v * v + 0.25 * c2;
+                        let control = T::from_f64((-0.5 * denom).exp());
+                        let phase = (x0 + adjustment) * u;
+                        let diff = (control - cf.re) * phase.cos() + cf.im * phase.sin();
+                        integral += diff * (half * gw / denom);
+                    }
                 }
             }
-            let covered =
-                (ref_ratio * strike_ratio).sqrt() * integral * std::f64::consts::FRAC_1_PI;
-            let raw = if is_call {
-                f_adj - covered
-            } else {
-                strike_ratio - covered
-            };
-            raw.max_val(T::zero())
+            let correction = f_adj.sqrt()
+                * strike_ratio.sqrt()
+                * (integral * (sigma_eff * std::f64::consts::FRAC_1_PI));
+            (black(T::from_f64(sigma_eff)) + correction).max_val(T::zero())
         }
     };
 
@@ -1725,6 +1792,41 @@ pub struct SvJyOptionValuation<T: Real = f64> {
     pub undiscounted_option: T,
     pub adjusted_forward_ratio: T,
     pub strike_ratio: T,
+}
+
+impl<T: Real> SvJyOptionValuation<T> {
+    fn checked(
+        notional: T,
+        discount: T,
+        accrual: f64,
+        undiscounted_option: T,
+        adjusted_forward_ratio: T,
+        strike_ratio: T,
+    ) -> SvJyResult<Self> {
+        // Keep ordinary cash arithmetic on long ADI tapes. A wide product
+        // is needed only if an intermediate multiplier would leave range.
+        let npv = if (notional.val() * discount.val()).is_normal()
+            && (undiscounted_option.val() == 0.
+                || (undiscounted_option.val() * accrual).is_normal())
+        {
+            notional * discount * (undiscounted_option * accrual)
+        } else {
+            T::sum_products(&[(
+                ql_ad::ScaledJetCoeff::from_f64(accrual),
+                [notional, discount, undiscounted_option],
+            )])
+        };
+        ensure(
+            npv.all_lanes_finite(),
+            SvJyInflationError::NumericalFailure("non-finite discounted CPI option cash"),
+        )?;
+        Ok(Self {
+            npv,
+            undiscounted_option,
+            adjusted_forward_ratio,
+            strike_ratio,
+        })
+    }
 }
 
 impl<T: Real> SvJyModel<T> {
@@ -1758,12 +1860,14 @@ impl<T: Real> SvJyModel<T> {
                 is_call,
                 cfg,
             )?;
-            Ok(SvJyOptionValuation {
-                npv: notional * discount_factor * undisc,
-                undiscounted_option: undisc,
-                adjusted_forward_ratio: adj_fwd,
+            SvJyOptionValuation::checked(
+                notional,
+                discount_factor,
+                1.,
+                undisc,
+                adj_fwd,
                 strike_ratio,
-            })
+            )
         })
     }
 
@@ -1817,7 +1921,7 @@ impl<T: Real> SvJyModel<T> {
                 SvJyInflationError::InvalidParameters("invalid YoY optionlet inputs"),
             )?;
             let strike_ratio = T::one() + strike_rate;
-            let (adj_fwd, undisc) = price_ratio_option_fourier_inner(
+            let (adj_fwd, undisc) = price_ratio_option_with_difference(
                 self,
                 t2,
                 t1,
@@ -1825,15 +1929,18 @@ impl<T: Real> SvJyModel<T> {
                 t_pay,
                 raw_forward_ratio,
                 strike_ratio,
+                RatioGap::Raw((raw_forward_ratio - 1.) - strike_rate),
                 is_cap,
                 cfg,
             )?;
-            Ok(SvJyOptionValuation {
-                npv: notional * discount_factor * (undisc * accrual_fraction),
-                undiscounted_option: undisc,
-                adjusted_forward_ratio: adj_fwd,
+            SvJyOptionValuation::checked(
+                notional,
+                discount_factor,
+                accrual_fraction,
+                undisc,
+                adj_fwd,
                 strike_ratio,
-            })
+            )
         })
     }
 
@@ -1872,12 +1979,14 @@ impl<T: Real> SvJyModel<T> {
                 is_payer,
                 cfg,
             )?;
-            Ok(SvJyOptionValuation {
-                npv: notional * discount_factor_tm * undisc,
-                undiscounted_option: undisc,
-                adjusted_forward_ratio: adj_fwd,
+            SvJyOptionValuation::checked(
+                notional,
+                discount_factor_tm,
+                1.,
+                undisc,
+                adj_fwd,
                 strike_ratio,
-            })
+            )
         })
     }
 }

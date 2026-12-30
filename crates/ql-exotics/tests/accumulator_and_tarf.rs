@@ -36,6 +36,225 @@ fn flat_market<T: Real>(
     }
 }
 
+fn deterministic_prefix() -> (Date, [(Date, Date); 3], DatedEquityMarket<f64>) {
+    let d0 = Date::from_ymd(2025, 1, 2).unwrap();
+    let d1 = d0.add_days(30);
+    let d2 = d0.add_days(90);
+    let mut m = flat_market(d0, d2, 0., 0., 0.);
+    m.variance =
+        EquityVarianceCurve::new(d0, DayCounter::Act365Fixed, vec![(d1, 0.), (d2, 0.04)]).unwrap();
+    (d0, [(d0.add_days(15), d2), (d1, d2), (d2, d2)], m)
+}
+
+#[test]
+fn deterministic_accumulator_barrier_tie_stops_before_a_stochastic_fixing() {
+    let (d0, schedule, m) = deterministic_prefix();
+    let mc = AccumulatorMcConfig {
+        num_paths: 3,
+        ..Default::default()
+    };
+    for (kind, strike) in [
+        (AccumulatorKind::Accumulator, 90.),
+        (AccumulatorKind::Decumulator, 110.),
+    ] {
+        for (timing, final_cash) in [
+            (KnockOutSettlementTiming::PeriodEnd, 0.),
+            (
+                KnockOutSettlementTiming::ImmediateAtKnockOut {
+                    include_ko_fixing: true,
+                },
+                10.,
+            ),
+        ] {
+            for guaranteed in [0, 1] {
+                let a = DatedAccumulator::uniform(
+                    kind,
+                    AccumulatorPosition::Long,
+                    &schedule[1 - guaranteed..],
+                    strike,
+                    1.,
+                    1.,
+                    Some(100.),
+                    guaranteed,
+                    timing,
+                )
+                .unwrap();
+                let expected = 10. * guaranteed as f64 + final_cash;
+                let grid = a
+                    .price_markov_grid(d0, 100., &[], &m, &Default::default())
+                    .unwrap();
+                let paths = a.price_mc(d0, 100., &[], &m, &mc).unwrap();
+                assert_close(paths.price, expected, 1e-12, "single KO cashflow");
+                assert_close(grid, expected, 1e-12, "single KO cashflow");
+            }
+        }
+    }
+}
+
+#[test]
+fn deterministic_tarf_gain_at_target_is_paid_exactly_once() {
+    let (d0, schedule, m) = deterministic_prefix();
+    let mc = TarfMcConfig {
+        num_paths: 3,
+        ..Default::default()
+    };
+    for (mode, final_cash) in [
+        (TargetRedemptionCapMode::ExactCap, 10.),
+        (TargetRedemptionCapMode::FullFinalCoupon, 10.),
+        (TargetRedemptionCapMode::KnockOutNoFinalPay, 0.),
+    ] {
+        for (direction, strike) in [(TarfDirection::Buy, 90.), (TarfDirection::Sell, 110.)] {
+            for (dates, target) in [(&schedule[1..], 10.), (&schedule[..], 20.)] {
+                let t = DatedTarf::uniform(
+                    direction,
+                    TarfPosition::Long,
+                    dates,
+                    strike,
+                    1.,
+                    1.,
+                    1.,
+                    target,
+                    mode,
+                )
+                .unwrap();
+                let expected = target - 10. + final_cash;
+                let grid = t
+                    .price_markov_grid(d0, 100., &[], &m, &Default::default())
+                    .unwrap();
+                let paths = t.price_mc(d0, 100., &[], &m, &mc).unwrap();
+                assert_close(paths.price, expected, 1e-12, "TARF redemption");
+                assert_close(grid, expected, 1e-12, "TARF redemption");
+            }
+        }
+    }
+}
+
+#[test]
+fn cumulative_tarf_redemption_survives_replay_and_one_ulp_misses() {
+    let d0 = Date::from_ymd(2026, 1, 2).unwrap();
+    let end = d0.add_days(11);
+    let market = flat_market(d0, end, 0., 0., 0.);
+    let mc = TarfMcConfig {
+        num_paths: 2,
+        ..Default::default()
+    };
+    let history: Vec<_> = (1..=6).map(|i| (d0.add_days(i), 101.)).collect();
+    let fixings: Vec<_> = (1..=11)
+        .map(|i| {
+            TarfFixing::new(
+                d0.add_days(i),
+                end,
+                if i == 11 { 200. } else { 100. },
+                1.,
+                0.1,
+                2.,
+            )
+        })
+        .collect();
+    for (mode, redeemed) in [
+        (TargetRedemptionCapMode::ExactCap, 1.),
+        (TargetRedemptionCapMode::FullFinalCoupon, 1.),
+        (TargetRedemptionCapMode::KnockOutNoFinalPay, 0.9),
+    ] {
+        // Ten 0.1 gains redeem before the 198 loss. One ulp more target keeps it live.
+        for (target, expected) in [(1., redeemed), (1_f64.next_up(), -197.)] {
+            let trade = DatedTarf::new(
+                TarfDirection::Buy,
+                TarfPosition::Long,
+                fixings.clone(),
+                target,
+                mode,
+            )
+            .unwrap();
+            for (as_of, past) in [(d0, &[][..]), (d0.add_days(7), history.as_slice())] {
+                let grid = trade
+                    .price_markov_grid(as_of, 101., past, &market, &Default::default())
+                    .unwrap();
+                let paths = trade.price_mc(as_of, 101., past, &market, &mc).unwrap();
+                assert_close(grid, expected, 1e-13, "TARF grid");
+                assert_close(paths.price, expected, 1e-13, "TARF path");
+            }
+        }
+        // The rounded sum is 0.7. Subtracting the initial 0.2 from the
+        // next higher target rounds the remaining budget down to 0.5.
+        let tie = if mode == TargetRedemptionCapMode::KnockOutNoFinalPay {
+            0.
+        } else {
+            0.5
+        };
+        for (target, expected) in [
+            (0.7_f64.next_down(), tie),
+            (0.7, tie),
+            (0.7_f64.next_up(), -197.5),
+        ] {
+            let trade = DatedTarf::new(
+                TarfDirection::Buy,
+                TarfPosition::Long,
+                vec![
+                    TarfFixing::new(d0.add_days(1), end, 100., 1., 0.5, 2.),
+                    fixings[10],
+                ],
+                target,
+                mode,
+            )
+            .unwrap()
+            .with_initial_accrued_gain(0.2)
+            .unwrap();
+            let grid = trade
+                .price_markov_grid(d0, 101., &[], &market, &Default::default())
+                .unwrap();
+            let paths = trade.price_mc(d0, 101., &[], &market, &mc).unwrap();
+            assert_close(grid, expected, 1e-13, "seasoned TARF grid");
+            assert_close(paths.price, expected, 1e-13, "seasoned TARF path");
+        }
+    }
+}
+
+#[test]
+fn deterministic_tarf_uses_cash_units_to_decide_redemption() {
+    let d0 = Date::from_ymd(2025, 1, 2).unwrap();
+    let d1 = d0.add_days(30);
+    let d2 = d0.add_days(90);
+    let m = flat_market(d0, d2, 0., 0., 0.);
+    // The first gain is exactly 49 but multiplying by 1/49 rounds it below one.
+    for (mode, expected) in [
+        (TargetRedemptionCapMode::ExactCap, 49.),
+        (TargetRedemptionCapMode::FullFinalCoupon, 49.),
+        (TargetRedemptionCapMode::KnockOutNoFinalPay, 0.),
+    ] {
+        let t = DatedTarf::new(
+            TarfDirection::Buy,
+            TarfPosition::Long,
+            vec![
+                TarfFixing::new(d1, d1, 51., 1., 1., 1.),
+                TarfFixing::new(d2, d2, 150., 1., 1., 1.),
+            ],
+            50.,
+            mode,
+        )
+        .unwrap()
+        .with_initial_accrued_gain(1.)
+        .unwrap();
+        let mc = t
+            .price_mc(
+                d0,
+                100.,
+                &[],
+                &m,
+                &TarfMcConfig {
+                    num_paths: 3,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let replay = t
+            .price_markov_grid(d1, 100., &[], &m, &Default::default())
+            .unwrap();
+        assert_eq!(replay, expected);
+        assert_eq!(mc.price, replay);
+    }
+}
+
 fn independent_black76_accumulator_strip(
     kind: AccumulatorKind,
     as_of: Date,
@@ -233,6 +452,198 @@ fn accumulator_and_decumulator_barrier_infinity_equals_exact_vanilla_strip() {
 // =============================================================================
 // 2. Accumulator & Decumulator: Markov Grid vs CRN Monte Carlo Parity & Timings
 // =============================================================================
+
+#[test]
+fn finite_cash_survives_overflowing_pair_and_path_totals() {
+    let d0 = Date::from_ymd(2025, 1, 2).unwrap();
+    let d1 = d0.add_days(365);
+    let market = flat_market(d0, d1, 0., 0., 0.);
+    let acc = DatedAccumulator::new(
+        AccumulatorKind::Accumulator,
+        AccumulatorPosition::Long,
+        vec![AccumulatorFixing::new(d1, d1, 1., 1e308, 0.)],
+        None,
+        0,
+        KnockOutSettlementTiming::PeriodEnd,
+    )
+    .unwrap();
+    let tarf = DatedTarf::new(
+        TarfDirection::Buy,
+        TarfPosition::Long,
+        vec![TarfFixing::new(d1, d1, 1., 1e308, 1., 0.)],
+        1e308,
+        TargetRedemptionCapMode::FullFinalCoupon,
+    )
+    .unwrap();
+    for antithetic in [true, false] {
+        for num_paths in [2, 3, 5] {
+            let ac = AccumulatorMcConfig {
+                num_paths,
+                antithetic,
+                ..Default::default()
+            };
+            let tc = TarfMcConfig {
+                num_paths,
+                antithetic,
+                ..Default::default()
+            };
+            for result in [
+                acc.price_mc(d0, 2., &[], &market, &ac).unwrap(),
+                tarf.price_mc(d0, 2., &[], &market, &tc).unwrap(),
+            ] {
+                assert_eq!(result.price, 1e308);
+                assert_eq!(result.std_error, 0.);
+            }
+        }
+    }
+}
+
+#[test]
+fn smoothed_tarf_cap_and_accumulator_keep_the_small_surviving_cash_and_risk() {
+    let d0 = Date::from_ymd(2025, 1, 2).unwrap();
+    let d1 = d0.add_days(365);
+    let c = Dual::<1>::from_value;
+    let market = flat_market(d0, d1, c(0.), c(0.), c(0.));
+    let ac = AccumulatorMcConfig {
+        num_paths: 2,
+        barrier_smoothing_eps: 0.25,
+        ..Default::default()
+    };
+    let tc = TarfMcConfig {
+        num_paths: 2,
+        target_smoothing_eps: 0.25,
+        ..Default::default()
+    };
+    let acc = DatedAccumulator::new(
+        AccumulatorKind::Accumulator,
+        AccumulatorPosition::Long,
+        vec![AccumulatorFixing::new(d1, d1, c(0.25), c(1.), c(1.))],
+        Some(c(1.)),
+        0,
+        KnockOutSettlementTiming::PeriodEnd,
+    )
+    .unwrap();
+    let tarf = |mode, unit| {
+        DatedTarf::new(
+            TarfDirection::Buy,
+            TarfPosition::Long,
+            vec![TarfFixing::new(d1, d1, c(1.), c(unit), c(1.), c(0.))],
+            c(unit),
+            mode,
+        )
+        .unwrap()
+    };
+    let u = 1.25 - 2f64.powi(-30);
+    let t = (1.25 - u) * 2.;
+    let p = t.powi(3) * (10. - 15. * t + 6. * t * t);
+    let dp = -60. * t.powi(2) * (1. - t).powi(2);
+    let a = acc
+        .price_mc(d0, Dual::variable(u, 0), &[], &market, &ac)
+        .unwrap()
+        .price;
+    let b = tarf(TargetRedemptionCapMode::KnockOutNoFinalPay, 1.)
+        .price_mc(d0, Dual::variable(1. + u, 0), &[], &market, &tc)
+        .unwrap()
+        .price;
+    for (v, cash) in [(a, u - 0.25), (b, u)] {
+        assert_close(v.val / (cash * p), 1., 1e-13, "surviving cash");
+        assert_close(v.d[0] / (p + cash * dp), 1., 1e-13, "surviving risk");
+    }
+    // The derivative of the integrated exact cap is the survival probability.
+    let exact = TargetRedemptionCapMode::ExactCap;
+    let y = tarf(exact, 1.)
+        .price_mc(d0, Dual::variable(1. + u, 0), &[], &market, &tc)
+        .unwrap()
+        .price;
+    assert_close(y.d[0] / p, 1., 1e-13, "exact cap slope");
+    for unit in [1., 1e-310] {
+        let y = tarf(exact, unit)
+            .price_mc(d0, Dual::variable(2., 0), &[], &market, &tc)
+            .unwrap()
+            .price;
+        assert_close(y.val / unit, 1. - 5. / 128., 1e-12, "cap center");
+        assert_close(y.d[0] / unit, 0.5, 1e-12, "cap center slope");
+    }
+}
+
+#[test]
+fn positive_variance_keeps_small_option_cash_and_the_barrier_side() {
+    let d0 = Date::from_ymd(2025, 1, 2).unwrap();
+    let d1 = d0.add_days(365);
+    let seed = 41;
+    let num_paths = 32;
+    let ac = AccumulatorMcConfig {
+        num_paths,
+        seed,
+        ..Default::default()
+    };
+    let tc = TarfMcConfig {
+        num_paths,
+        seed,
+        ..Default::default()
+    };
+    let rng = ql_math::PhiloxRng::new(seed);
+    let mc = (0..num_paths / 2)
+        .map(|pair| rng.normal4(pair as u64, 0)[0].abs())
+        .sum::<f64>()
+        / num_paths as f64;
+    let limit = 1. / (2. * std::f64::consts::PI).sqrt();
+    for spot in [1., 100., 1e150] {
+        let mut acc = DatedAccumulator::new(
+            AccumulatorKind::Accumulator,
+            AccumulatorPosition::Long,
+            vec![AccumulatorFixing::new(d1, d1, spot, 1., 0.)],
+            None,
+            0,
+            KnockOutSettlementTiming::PeriodEnd,
+        )
+        .unwrap();
+        let tarf = DatedTarf::new(
+            TarfDirection::Buy,
+            TarfPosition::Long,
+            vec![TarfFixing::new(d1, d1, spot, 1., 1., 0.)],
+            spot * 5.,
+            TargetRedemptionCapMode::FullFinalCoupon,
+        )
+        .unwrap();
+        for sigma in [1e-12, 1e-20] {
+            let market = flat_market(d0, d1, 0., 0., sigma);
+            let unit = spot * sigma;
+            for value in [
+                acc.price_no_knockout_strip(d0, spot, &[], &market).unwrap(),
+                tarf.price_uncapped_strip(d0, spot, &[], &market).unwrap(),
+                acc.price_markov_grid(d0, spot, &[], &market, &Default::default())
+                    .unwrap(),
+                tarf.price_markov_grid(d0, spot, &[], &market, &Default::default())
+                    .unwrap(),
+            ] {
+                assert_close(value / unit, limit, 1e-13, "ATM call");
+            }
+            for out in [
+                acc.price_mc(d0, spot, &[], &market, &ac).unwrap(),
+                tarf.price_mc(d0, spot, &[], &market, &tc).unwrap(),
+            ] {
+                assert_close(out.price / unit, mc, 1e-12, "seeded ATM call");
+                assert!(out.std_error > 0.);
+            }
+        }
+        // A knock-out at the strike leaves exactly the short put.
+        acc.knock_out_barrier = Some(spot);
+        acc.fixings[0].geared_qty = 1.;
+        let market = flat_market(d0, d1, 0., 0., 1e-20);
+        let grid = acc
+            .price_markov_grid(d0, spot, &[], &market, &Default::default())
+            .unwrap();
+        let paths = acc.price_mc(d0, spot, &[], &market, &ac).unwrap();
+        assert_close(grid / (spot * 1e-20), -limit, 1e-13, "ATM short put");
+        assert_close(
+            paths.price / (spot * 1e-20),
+            -mc,
+            1e-13,
+            "seeded ATM short put",
+        );
+    }
+}
 
 #[test]
 fn accumulator_and_tarf_use_the_requested_philox_path_prefix() {
@@ -1613,6 +2024,14 @@ fn non_flat_term_structure_and_validation_guards() {
         },
     )
     .unwrap();
+    let invalid_grid = AccumulatorGridConfig {
+        num_spot_nodes: usize::MAX,
+        ..Default::default()
+    };
+    assert!(matches!(
+        acc.price_markov_grid(d0, 100., &[], &mkt, &invalid_grid),
+        Err(AccumulatorTarfError::InvalidInput(_))
+    ));
     let acc_g = acc
         .price_markov_grid(d0, 100.0, &[], &mkt, &AccumulatorGridConfig::default())
         .unwrap();
@@ -1648,6 +2067,14 @@ fn non_flat_term_structure_and_validation_guards() {
         TargetRedemptionCapMode::ExactCap,
     )
     .unwrap();
+    let invalid_grid = TarfGridConfig {
+        num_accrual_nodes: usize::MAX,
+        ..Default::default()
+    };
+    assert!(matches!(
+        tarf.price_markov_grid(d0, 100., &[], &mkt, &invalid_grid),
+        Err(AccumulatorTarfError::InvalidInput(_))
+    ));
     let tarf_g = tarf
         .price_markov_grid(d0, 100.0, &[], &mkt, &TarfGridConfig::default())
         .unwrap();
@@ -2086,4 +2513,693 @@ fn decumulator_and_seasoned_eki_tarf_ad_and_exactcap_mc_ad() {
         "TARF MC TapeVar target_cap delta vs CRN FD",
     );
     tape.clear();
+}
+
+#[test]
+fn forward_strips_and_projected_fixings_retain_the_carry_and_barrier_side() {
+    let d0 = Date::from_ymd(2025, 1, 2).unwrap();
+    let t = d0.add_days(365);
+    let c = Dual::<2>::from_value;
+    let spot = c(1.);
+    let rate = Dual::variable(-1e-20, 0);
+    let mut acc = DatedAccumulator::uniform(
+        AccumulatorKind::Accumulator,
+        AccumulatorPosition::Long,
+        &[(t, t)],
+        spot,
+        Dual::variable(1., 1),
+        c(1.),
+        None,
+        0,
+        KnockOutSettlementTiming::PeriodEnd,
+    )
+    .unwrap();
+    let tarf = DatedTarf::uniform(
+        TarfDirection::Buy,
+        TarfPosition::Long,
+        &[(t, t)],
+        spot,
+        c(1.),
+        Dual::variable(1., 1),
+        c(1.),
+        c(1.),
+        TargetRedemptionCapMode::FullFinalCoupon,
+    )
+    .unwrap();
+    for vol in [0., 0.2] {
+        let market = flat_market(d0, t, rate, c(0.), c(vol));
+        if vol == 0. {
+            // The fixing is just below the up barrier even though exp(rate) rounds to 1.
+            acc.knock_out_barrier = Some(spot);
+        } else {
+            acc.knock_out_barrier = None;
+        }
+        let call = ql_vol::black76_price(1., 1., vol, 1., 1., true);
+        for price in [
+            acc.price_no_knockout_strip(d0, spot, &[], &market).unwrap(),
+            acc.price_markov_grid(d0, spot, &[], &market, &Default::default())
+                .unwrap(),
+            tarf.price_uncapped_strip(d0, spot, &[], &market).unwrap(),
+            tarf.price_markov_grid(d0, spot, &[], &market, &Default::default())
+                .unwrap(),
+        ] {
+            assert_close(price.val / rate.val, 1., 1e-14, "net forward");
+            assert_close(price.d[0], 1., 1e-13, "carry risk");
+            assert_close(price.d[1], call, 1e-13, "separate upside exposure");
+        }
+    }
+}
+
+#[test]
+fn tiny_target_and_short_final_coupon_retain_their_own_cash_units() {
+    let d = Date::from_ymd(2025, 1, 2).unwrap();
+    let t = d.add_days(365);
+    for (vol, cap, short, exact) in [
+        // E[Z 1{0<Z<1}] and E[min(Z+,1)], in units of sigma.
+        (1e-20, 1e-20, 1.5697155588228935e-21, 3.1562680981374637e-21),
+        // The narrow interval below the cap integrates the density at strike.
+        (0.2, 1e-20, 9.923813686925293e-41, 1e-20 * norm_cdf(-0.1)),
+    ] {
+        let m = flat_market(d, t, 0., 0., vol);
+        for (mode, expected) in [
+            (TargetRedemptionCapMode::KnockOutNoFinalPay, short),
+            (TargetRedemptionCapMode::ExactCap, exact),
+        ] {
+            let trade = DatedTarf::uniform(
+                TarfDirection::Buy,
+                TarfPosition::Long,
+                &[(t, t)],
+                1.,
+                1.,
+                1.,
+                0.,
+                cap,
+                mode,
+            )
+            .unwrap();
+            let price = trade
+                .price_markov_grid(d, 1., &[], &m, &Default::default())
+                .unwrap();
+            assert_close(price / expected, 1., 2e-13, "tiny cap");
+        }
+    }
+    let m = flat_market(d, t, 0., 0., 0.);
+    let trade = DatedTarf::new(
+        TarfDirection::Buy,
+        TarfPosition::Long,
+        vec![
+            TarfFixing::new(d.add_days(1), t, 1., 1., 0.5_f64.next_down(), 1.),
+            TarfFixing::new(t, t, 3., 1., 1., 1.),
+        ],
+        1.,
+        TargetRedemptionCapMode::ExactCap,
+    )
+    .unwrap()
+    .with_initial_accrued_gain(0.5)
+    .unwrap();
+    // The true gain is below target by 2^-54, so the subsequent loss is payable.
+    let mc = TarfMcConfig {
+        num_paths: 3,
+        ..Default::default()
+    };
+    assert_eq!(
+        trade
+            .price_markov_grid(d, 2., &[], &m, &Default::default())
+            .unwrap(),
+        -0.5
+    );
+    assert_eq!(trade.price_mc(d, 2., &[], &m, &mc).unwrap().price, -0.5);
+}
+
+#[test]
+fn settlement_preserves_cash_between_offsetting_legs_across_replay() {
+    let d = Date::from_ymd(2025, 1, 2).unwrap();
+    let t = d.add_days(365);
+    let m = flat_market(d, t, 0., 0., 0.);
+    let ac = AccumulatorMcConfig {
+        num_paths: 3,
+        ..Default::default()
+    };
+    let tc = TarfMcConfig {
+        num_paths: 3,
+        ..Default::default()
+    };
+    let mut af = vec![];
+    let mut tf = vec![];
+    let mut history = vec![];
+    for (i, q, k) in [(1, 1e30, 1.), (2, 1., 1.), (3, 1e30, 3.)] {
+        let fd = d.add_days(i);
+        af.push(AccumulatorFixing::new(fd, t, k, q, q));
+        tf.push(TarfFixing::new(fd, t, k, q, 1., 1.));
+        history.push((fd, 2.));
+    }
+    let a = DatedAccumulator::new(
+        AccumulatorKind::Accumulator,
+        AccumulatorPosition::Long,
+        af,
+        None,
+        0,
+        KnockOutSettlementTiming::PeriodEnd,
+    )
+    .unwrap();
+    let u = DatedTarf::new(
+        TarfDirection::Buy,
+        TarfPosition::Long,
+        tf,
+        2e30,
+        TargetRedemptionCapMode::ExactCap,
+    )
+    .unwrap();
+    for n in [0, 1, 2, 3] {
+        let day = d.add_days(n as i32 + 1);
+        let hist = &history[..n];
+        for price in [
+            a.price_no_knockout_strip(day, 2., hist, &m).unwrap(),
+            a.price_markov_grid(day, 2., hist, &m, &Default::default())
+                .unwrap(),
+            a.price_mc(day, 2., hist, &m, &ac).unwrap().price,
+            u.price_uncapped_strip(day, 2., hist, &m).unwrap(),
+            u.price_markov_grid(day, 2., hist, &m, &Default::default())
+                .unwrap(),
+            u.price_mc(day, 2., hist, &m, &tc).unwrap().price,
+            u.price_mc(
+                day,
+                2.,
+                hist,
+                &m,
+                &TarfMcConfig {
+                    target_smoothing_eps: 0.1,
+                    ..tc
+                },
+            )
+            .unwrap()
+            .price,
+        ] {
+            assert_eq!(price, 1.);
+        }
+    }
+    // The final forward may also be random. Preserve today's one unit
+    // through the transition from historical cash to conditional value.
+    let day = d.add_days(2);
+    let market = flat_market(d, t, 0., 0., 0.2);
+    let hist = &history[..1];
+    let price = |trade: &DatedAccumulator| {
+        trade
+            .price_markov_grid(day, 2., hist, &market, &Default::default())
+            .unwrap()
+    };
+    assert_eq!(price(&a), 1.);
+    let mut immediate = a;
+    immediate.ko_settlement_timing = KnockOutSettlementTiming::ImmediateAtKnockOut {
+        include_ko_fixing: false,
+    };
+    assert_eq!(price(&immediate), 1.);
+    assert_eq!(
+        u.price_markov_grid(day, 2., hist, &market, &Default::default())
+            .unwrap(),
+        1.
+    );
+}
+
+#[test]
+fn smoothed_tarf_range_uses_one_relative_move_for_both_bounds() {
+    type D = Dual<4>;
+    let c = D::from_value;
+    let a = Date::from_ymd(2025, 1, 2).unwrap();
+    let t = a.add_days(365);
+    let market = flat_market(a, t, c(0.), c(0.), c(0.));
+    let trade = |spot, lower, upper, scale, eps| {
+        let f = TarfFixing::new(t, t, scale * 0.5, c(2.) / scale, c(1.), c(1.))
+            .with_barrier(TarfPeriodBarrier::Range { lower, upper });
+        DatedTarf::new(
+            TarfDirection::Buy,
+            TarfPosition::Long,
+            vec![f],
+            c(10.),
+            TargetRedemptionCapMode::ExactCap,
+        )
+        .unwrap()
+        .price_mc(
+            a,
+            spot,
+            &[],
+            &market,
+            &TarfMcConfig {
+                num_paths: 3,
+                barrier_smoothing_eps: eps,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .price
+    };
+    for (lo, hi) in [(1., 1.05), (0.99, 1.)] {
+        assert_eq!(trade(c(1.), c(lo), c(hi), c(1.), 0.).val, 1.);
+    }
+    let eps = 0.1;
+    let scale = D::variable(1., 3);
+    for width in [0.01, 1e-5, f64::EPSILON] {
+        let (lo, hi) = (1. - width, 1. + width);
+        let p = trade(
+            D::variable(1., 0) * scale,
+            D::variable(lo, 1) * scale,
+            D::variable(hi, 2) * scale,
+            scale,
+            eps,
+        );
+        let x = |b: f64| (1. - b) / b / eps;
+        let h = |z: f64| z * (15. / 16. + z * z * (-5. / 8. + 3. / 16. * z * z));
+        let density = |z: f64| 15. / 16. * (1. - z * z).powi(2) / eps;
+        let expected = h(x(lo)) - h(x(hi));
+        assert_close(p.val / expected, 1., 2e-14, "one smoothed range");
+        assert_close(
+            p.d[0],
+            expected * 2. + density(x(lo)) / lo - density(x(hi)) / hi,
+            2e-14,
+            "spot sensitivity",
+        );
+        assert_close(
+            p.d[1],
+            -density(x(lo)) / (lo * lo),
+            2e-14,
+            "lower sensitivity",
+        );
+        assert_close(
+            p.d[2],
+            density(x(hi)) / (hi * hi),
+            2e-14,
+            "upper sensitivity",
+        );
+        assert_close(p.d[3], 0., 2e-14, "common rescaling");
+    }
+}
+
+#[test]
+fn two_fixing_grids_follow_the_gaussian_limit_and_the_cash_unit() {
+    let a = Date::from_ymd(2025, 1, 2).unwrap();
+    let t = a.add_days(365);
+    let e = t.add_days(365);
+    let dates = [(t, e), (e, e)];
+    let c = Dual::<1>::from_value;
+    let vol = 1e-20;
+    let m = flat_market(a, e, c(0.), c(0.), c(vol));
+    let ac = AccumulatorGridConfig {
+        num_spot_nodes: 224,
+        ..Default::default()
+    };
+    let tc = TarfGridConfig {
+        num_spot_nodes: 224,
+        quad_points: 24,
+        ..Default::default()
+    };
+    for s in [1., 100.] {
+        let spot = Dual::variable(s, 0);
+        let acc = DatedAccumulator::uniform(
+            AccumulatorKind::Accumulator,
+            AccumulatorPosition::Long,
+            &dates,
+            spot,
+            c(1.),
+            c(1.),
+            Some(spot),
+            0,
+            KnockOutSettlementTiming::PeriodEnd,
+        )
+        .unwrap();
+        let tarf = DatedTarf::uniform(
+            TarfDirection::Buy,
+            TarfPosition::Long,
+            &dates,
+            spot,
+            c(1.),
+            c(1.),
+            c(0.),
+            spot * vol,
+            TargetRedemptionCapMode::ExactCap,
+        )
+        .unwrap();
+        // X,Y iid standard normal. Accumulate X and X+Y while negative,
+        // or cap the sum of their positive parts at one. Condition on X.
+        let p = acc.price_markov_grid(a, spot, &[], &m, &ac).unwrap();
+        let q = tarf.price_markov_grid(a, spot, &[], &m, &tc).unwrap();
+        for (price, reference) in [(p, -0.880508212376027), (q, 0.47496627492315024)] {
+            assert_close(
+                price.val / s / vol,
+                reference,
+                5e-7,
+                "two-step Gaussian value",
+            );
+            assert_close(
+                price.d[0] / vol,
+                price.val / s / vol,
+                1e-13,
+                "common cash scale",
+            );
+        }
+    }
+    let m = flat_market(a, e, 0., 0., 0.2);
+    let value = |unit| {
+        DatedTarf::uniform(
+            TarfDirection::Buy,
+            TarfPosition::Long,
+            &dates,
+            1.,
+            unit,
+            1.,
+            0.,
+            unit * 0.2,
+            TargetRedemptionCapMode::ExactCap,
+        )
+        .unwrap()
+        .price_markov_grid(a, 1., &[], &m, &Default::default())
+        .unwrap()
+            / unit
+    };
+    assert_close(value(1e-310), value(1.), 1e-11, "subnormal accrual units");
+}
+
+#[test]
+fn rare_knockouts_preserve_the_cash_and_asset_tails() {
+    type D = ql_ad::Dual2<1>;
+    let c = D::from_value;
+    let d = Date::from_ymd(2025, 1, 2).unwrap();
+    let t = d.add_days(365);
+    for sigma in [0.2, 18.] {
+        let market = flat_market(d, t, c(0.), c(0.), c(sigma));
+        let h = D::variable((8.6_f64 * sigma).exp(), 0);
+        let price = DatedAccumulator::uniform(
+            AccumulatorKind::Accumulator,
+            AccumulatorPosition::Long,
+            &[(t, t)],
+            c(1.),
+            c(1.),
+            c(1.),
+            Some(h),
+            0,
+            KnockOutSettlementTiming::PeriodEnd,
+        )
+        .unwrap()
+        .price_markov_grid(d, c(1.), &[], &market, &Default::default())
+        .unwrap();
+        let capped = DatedTarf::uniform(
+            TarfDirection::Buy,
+            TarfPosition::Long,
+            &[(t, t)],
+            c(1.),
+            c(1.),
+            c(1.),
+            c(1.),
+            h - 1.,
+            TargetRedemptionCapMode::ExactCap,
+        )
+        .unwrap();
+        let tarf = |mode| {
+            capped
+                .clone()
+                .with_cap_mode(mode)
+                .price_markov_grid(d, c(1.), &[], &market, &Default::default())
+                .unwrap()
+        };
+        // Removing the final coupon subtracts a call plus a cash digital
+        // from the par forward. Capping it subtracts only the call.
+        let z = -h.val.ln() / sigma - 0.5 * sigma;
+        let probability = norm_cdf(z);
+        let density = ql_math::norm_pdf(z) / (sigma * h.val);
+        let call = black76_price(1., h.val, sigma, 1., 1., true);
+        let no_final = -call - (h.val - 1.) * probability;
+        for pv in [price, tarf(TargetRedemptionCapMode::KnockOutNoFinalPay)] {
+            assert_close(pv.val / no_final, 1., 2e-12, "excluded tail");
+            assert_close(
+                pv.d1[0] / ((h.val - 1.) * density),
+                1.,
+                2e-12,
+                "tail sensitivity",
+            );
+        }
+        let pv = tarf(TargetRedemptionCapMode::ExactCap);
+        assert_close(-pv.val / call, 1., 2e-12, "cap");
+        assert_close(pv.d1[0] / probability, 1., 2e-12, "cap digital");
+        assert_close(-pv.d2[0][0] / density, 1., 2e-12, "cap density");
+    }
+}
+
+#[test]
+fn flat_variance_keeps_both_coupons_on_one_random_move() {
+    use TargetRedemptionCapMode::*;
+    let d = Date::from_ymd(2025, 1, 2).unwrap();
+    let (t, u) = (d.add_days(365), d.add_days(730));
+    let mut market = flat_market(d, u, 0., 0., 0.2);
+    market.variance =
+        EquityVarianceCurve::new(d, DayCounter::Act365Fixed, vec![(t, 0.04), (u, 0.04)]).unwrap();
+    // Inserting an earlier zero-cash date forces the same jump through a
+    // second stochastic integration. Only the latter needs interpolation.
+    for insert in [false, true] {
+        let mut dates = vec![(t, t), (u, u)];
+        if insert {
+            dates.insert(0, (d.add_days(180), t));
+        }
+        let tolerance = if insert { 1e-3 } else { 1e-12 };
+        for (dir, kind, k) in [
+            (TarfDirection::Buy, AccumulatorKind::Accumulator, 90.),
+            (TarfDirection::Sell, AccumulatorKind::Decumulator, 110.),
+        ] {
+            let buy = dir == TarfDirection::Buy;
+            let h = |cash| k + dir.sign() * cash;
+            let option = |cash| black76_price(100., h(cash), 0.2, 1., 1., buy);
+            let tail = |cash| {
+                option(cash) + cash * norm_cdf(dir.sign() * ((100. / h(cash)).ln() / 0.2 - 0.1))
+            };
+            let mut a = DatedAccumulator::uniform(
+                kind,
+                AccumulatorPosition::Long,
+                &dates,
+                k,
+                1.,
+                1.,
+                Some(h(35.)),
+                dates.len() - 1,
+                KnockOutSettlementTiming::PeriodEnd,
+            )
+            .unwrap();
+            let mut p = DatedTarf::uniform(
+                dir,
+                TarfPosition::Long,
+                &dates,
+                k,
+                1.,
+                1.,
+                1.,
+                35.,
+                ExactCap,
+            )
+            .unwrap();
+            if insert {
+                a.fixings[0].base_qty = 0.;
+                a.fixings[0].geared_qty = 0.;
+                p.fixings[0].upside_leverage = 0.;
+                p.fixings[0].downside_leverage = 0.;
+            }
+            let pv = a
+                .price_markov_grid(d, 100., &[], &market, &Default::default())
+                .unwrap();
+            assert_close(pv, 20. - tail(35.), tolerance, "guaranteed first coupon");
+            // A gain of 35 redeems on the first observation. A gain of
+            // 17.5 repeated twice redeems on the second.
+            for (mode, loss) in [
+                (KnockOutNoFinalPay, tail(35.) + tail(17.5)),
+                (ExactCap, 2. * option(17.5)),
+                (FullFinalCoupon, tail(35.)),
+            ] {
+                p.cap_mode = mode;
+                let pv = p
+                    .price_markov_grid(
+                        d,
+                        100.,
+                        &[],
+                        &market,
+                        &TarfGridConfig {
+                            num_spot_nodes: 128,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                assert_close(pv, 20. - loss, tolerance, "two target tests on one draw");
+            }
+        }
+    }
+}
+
+#[test]
+fn accumulator_risk_follows_the_moving_barrier_grid() {
+    type D = ql_ad::Dual2<1>;
+    let c = D::from_value;
+    let d = Date::from_ymd(2025, 1, 2).unwrap();
+    let (t, u) = (d.add_days(365), d.add_days(730));
+    let m = flat_market(d, u, c(0.), c(0.), c(0.002));
+    let grid = AccumulatorGridConfig {
+        num_spot_nodes: 16,
+        ..Default::default()
+    };
+    for (kind, k, h) in [
+        (AccumulatorKind::Accumulator, 120., 100.6),
+        (AccumulatorKind::Decumulator, 85., 99.4),
+    ] {
+        let price = |level| {
+            DatedAccumulator::uniform(
+                kind,
+                AccumulatorPosition::Long,
+                &[(t, u), (u, u)],
+                c(k),
+                c(1.),
+                c(1.7),
+                Some(D::variable(level, 0)),
+                0,
+                KnockOutSettlementTiming::PeriodEnd,
+            )
+            .unwrap()
+            .price_markov_grid(d, c(100.), &[], &m, &grid)
+            .unwrap()
+        };
+        let eps = 1e-5;
+        let (lo, pv, hi) = (price(h - eps), price(h), price(h + eps));
+        assert_close(
+            pv.d1[0],
+            (hi.val - lo.val) / (2. * eps),
+            2e-7,
+            "barrier gradient",
+        );
+        assert_close(
+            pv.d2[0][0],
+            (hi.d1[0] - lo.d1[0]) / (2. * eps),
+            2e-6,
+            "barrier curvature",
+        );
+    }
+}
+
+#[test]
+fn adjacent_corridor_quotes_retain_their_probability_and_target_delta() {
+    let c = Dual::<1>::from_value;
+    let d = Date::from_ymd(2025, 1, 2).unwrap();
+    let t = d.add_days(365);
+    let market = flat_market(d, t, c(0.), c(0.), c(0.2));
+    let f = TarfFixing::new(t, t, c(0.01), c(1.), c(1.), c(1.)).with_barrier(
+        TarfPeriodBarrier::Range {
+            lower: c(1.),
+            upper: c(1_f64.next_up()),
+        },
+    );
+    let pv = DatedTarf::new(
+        TarfDirection::Buy,
+        TarfPosition::Long,
+        vec![f],
+        Dual::variable(1e-16, 0),
+        TargetRedemptionCapMode::ExactCap,
+    )
+    .unwrap()
+    .price_markov_grid(d, c(1.), &[], &market, &Default::default())
+    .unwrap();
+    let mass = f64::EPSILON * ql_math::norm_pdf(0.1) / 0.2;
+    assert_close(pv.val / (mass * 1e-16), 1., 2e-14, "narrow digital");
+    assert_close(pv.d[0] / mass, 1., 2e-14, "narrow digital sensitivity");
+}
+
+#[test]
+fn excluded_overflowing_cash_cannot_contaminate_the_live_claim() {
+    let d = Date::from_ymd(2025, 1, 2).unwrap();
+    let (t, u) = (d.add_days(365), d.add_days(730));
+    let market = flat_market(d, u, 0., 0., 0.);
+    let dates = [(d, u), (t, u), (u, u)];
+    let mut a = DatedAccumulator::uniform(
+        AccumulatorKind::Accumulator,
+        AccumulatorPosition::Long,
+        &dates,
+        90.,
+        1.,
+        1.,
+        Some(98.),
+        1,
+        KnockOutSettlementTiming::ImmediateAtKnockOut {
+            include_ko_fixing: false,
+        },
+    )
+    .unwrap();
+    a.fixings[1].base_qty = f64::MAX;
+    let mut p = DatedTarf::uniform(
+        TarfDirection::Buy,
+        TarfPosition::Long,
+        &dates,
+        90.,
+        1.,
+        1.,
+        1.,
+        13.,
+        TargetRedemptionCapMode::ExactCap,
+    )
+    .unwrap();
+    p.fixings[1].upside_leverage = f64::MAX;
+    for eps in [0., 1e-3] {
+        let ac = AccumulatorMcConfig {
+            num_paths: 5,
+            barrier_smoothing_eps: eps,
+            ..Default::default()
+        };
+        let tc = TarfMcConfig {
+            num_paths: 5,
+            target_smoothing_eps: eps,
+            ..Default::default()
+        };
+        assert_eq!(a.price_mc(d, 100., &[], &market, &ac).unwrap().price, 10.);
+        for (mode, due) in [
+            (TargetRedemptionCapMode::ExactCap, 13.),
+            (TargetRedemptionCapMode::KnockOutNoFinalPay, 10.),
+        ] {
+            p.cap_mode = mode;
+            assert_eq!(p.price_mc(d, 100., &[], &market, &tc).unwrap().price, due);
+            assert_eq!(
+                p.price_markov_grid(d, 100., &[], &market, &Default::default())
+                    .unwrap(),
+                due
+            );
+        }
+        p.cap_mode = TargetRedemptionCapMode::FullFinalCoupon;
+        assert!(matches!(
+            p.price_mc(d, 100., &[], &market, &tc),
+            Err(AccumulatorTarfError::Numerical)
+        ));
+    }
+    // The cash is finite even if notional times leverage overflows or
+    // the spot/strike ratio lies outside the floating point range.
+    for (dir, spot, strike, n, lev, cap, expected) in [
+        (
+            TarfDirection::Sell,
+            1.,
+            1_f64.next_up(),
+            1e200,
+            1e120,
+            1e308,
+            f64::EPSILON * 1e120 * 1e200,
+        ),
+        (TarfDirection::Buy, 1e200, 1e-200, 1., 1., 1., 1.),
+    ] {
+        let p = DatedTarf::uniform(
+            dir,
+            TarfPosition::Long,
+            &[(t, t)],
+            strike,
+            n,
+            lev,
+            lev,
+            cap,
+            TargetRedemptionCapMode::ExactCap,
+        )
+        .unwrap();
+        for vol in [0., 1e-16] {
+            let m = flat_market(d, t, 0., 0., vol);
+            let pv = p
+                .price_markov_grid(d, spot, &[], &m, &Default::default())
+                .unwrap();
+            assert_close(pv / expected, 1., 1e-15, "cash before cap");
+        }
+    }
 }

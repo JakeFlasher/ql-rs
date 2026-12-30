@@ -1,11 +1,9 @@
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff, sum_products};
 use ql_math::{
-    ou_moments::{
-        decay_moment2, decay_ratio, integrated_b_product, integrated_decay_square, log_ratio,
-    },
+    ou_moments::{decay_moment2, log_ratio},
     quadrature::gauss_legendre,
 };
-use ql_vol::black76_price;
+use ql_vol::{black76_price, black76_with_difference};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VarianceSwapStrikeQuote<T: Real> {
@@ -24,15 +22,13 @@ fn flat_tail<T: Real>(f: T, k: T, vol: T, expiry: T, upper: bool) -> T {
         T::zero()
     } else {
         let side = if call { 1. } else { -1. };
-        let m = if (f.val() - k.val()).abs() < 0.5 * k.val() {
-            ((f - k) / k).ln_1p()
-        } else {
-            (f / k).ln()
-        };
+        let m = ql_math::scaled_math::log_ratio(f, k);
         let u = m / std;
         let d2 = u - std * 0.5;
         let probability = (d2 * side).norm_cdf();
-        if std.val() < 0.01 && u.val().abs() <= 40. {
+        if u.val().is_infinite() {
+            T::zero()
+        } else if std.val() < 0.01 && u.val().abs() <= 40. {
             // Integrate the CDF difference after removing its leading density.
             // This avoids subtracting two O(std) terms before dividing by time.
             let rule = gauss_legendre(16);
@@ -45,7 +41,13 @@ fn flat_tail<T: Real>(f: T, k: T, vol: T, expiry: T, upper: bool) -> T {
             let boundary = (u * u * decay_moment2(-m) + 0.5) * probability;
             (boundary + d2.norm_pdf() * side * (correction / std)) * (vol * vol * 2.)
         } else {
-            let boundary = f / k * ((d2 + std) * side).norm_cdf() - probability;
+            let d1 = (d2 + std) * side;
+            // F/K times the Gaussian density at d1 is the density at d2.
+            let boundary = if d1.val() < -8. {
+                d2.norm_pdf() * ql_math::normal_mills_ratio_ad(-d1)
+            } else {
+                f / k * d1.norm_cdf()
+            } - probability;
             (boundary - std * (d2 * probability + d2.norm_pdf() * side)) * 2. / expiry
         }
     };
@@ -70,6 +72,44 @@ fn boundary_vol<T: Real>(quotes: &[VarianceSwapStrikeQuote<T>], k: T, lower: boo
     a.implied_vol + (b.implied_vol - a.implied_vol) * ((k - a.strike) / (b.strike - a.strike))
 }
 
+// Two nearly equal flat tails lose the premium of a narrow corridor. Integrate
+// the OTM premium on each linear panel, retaining its width and forward gap.
+fn narrow_corridor<T: Real>(
+    f: T,
+    expiry: T,
+    lo: T,
+    hi: T,
+    quotes: &[VarianceSwapStrikeQuote<T>],
+) -> T {
+    let rule = gauss_legendre(12);
+    let mut total = T::zero();
+    for (mut a, end, call) in [(lo, hi.min_val(f), false), (lo.max_val(f), hi, true)] {
+        if end.val() <= a.val() {
+            continue;
+        }
+        let first = quotes.partition_point(|p| p.strike.val() <= a.val());
+        let knots = quotes[first..]
+            .iter()
+            .map(|q| q.strike)
+            .take_while(|k| k.val() < end.val());
+        let mut va = boundary_vol(quotes, a, true);
+        for b in knots.chain([end]) {
+            let vb = boundary_vol(quotes, b, false);
+            let width = b - a;
+            for (&x, &w) in rule.nodes().iter().zip(rule.weights()) {
+                let t = (1. + x) * 0.5;
+                let step = width * t;
+                let k = a + step;
+                let v = va + (vb - va) * t;
+                let premium = black76_with_difference(f, k, (f - a) - step, v, expiry, call);
+                total += (premium / k) * (width / k) * w;
+            }
+            (a, va) = (b, vb);
+        }
+    }
+    total / expiry
+}
+
 // Integrate by parts along the piecewise-linear smile. The annualized flat
 // upper tail has vol derivative 2σ Φ(d₂) for weight 1/K², 2σ Φ(d₁) for 1/(KF).
 // The lower tail uses the opposite CDF. Flat extrapolation adds no slope terms.
@@ -80,9 +120,9 @@ fn replicate_strip<T: Real>(
     quotes: &[VarianceSwapStrikeQuote<T>],
     corridor: Option<(T, T)>,
     with_gamma: bool,
-) -> (T, T) {
+) -> (T, T, T) {
     if quotes.len() < 2 || expiry.val() <= 0. {
-        return (T::zero(), T::zero());
+        return (T::zero(), T::zero(), T::zero());
     }
     // Parity cancels the choice of cut. Use a quoted strike so each panel
     // needs just one wing, even when the requested cut falls between quotes.
@@ -93,9 +133,26 @@ fn replicate_strip<T: Real>(
     let mut split = pivot.strike;
     let mut variance = pivot.implied_vol * pivot.implied_vol;
     let mut gamma = variance;
+    let mut basis = T::zero();
     if let Some((lo, hi)) = corridor {
         let v_lo = boundary_vol(quotes, lo, true);
         let v_hi = boundary_vol(quotes, hi, false);
+        let width = hi.val() - lo.val();
+        if lo.val() > 0. && width <= lo.val() * 1e-3 {
+            let min_vol = quotes
+                .iter()
+                .filter(|q| lo.val() < q.strike.val() && q.strike.val() < hi.val())
+                .fold(v_lo.val().min(v_hi.val()), |v, q| {
+                    v.min(q.implied_vol.val())
+                });
+            if width / lo.val() <= 0.1 * min_vol * expiry.val().sqrt() {
+                return (
+                    narrow_corridor(forward, expiry, lo, hi, quotes),
+                    T::zero(),
+                    T::zero(),
+                );
+            }
+        }
         let left = |upper| flat_tail(forward, lo, v_lo, expiry, upper);
         let right = |upper| flat_tail(forward, hi, v_hi, expiry, upper);
         // Avoid subtracting two large complementary tails in a one-sided corridor.
@@ -169,15 +226,33 @@ fn replicate_strip<T: Real>(
                     }
                     continue;
                 }
-                let m = (forward / k).ln() / std;
-                variance += weight * ((m - std * 0.5) * side).norm_cdf();
+                let ratio = forward.val() / k.val();
+                let m = if (1e-50..=1e50).contains(&k.val())
+                    && ratio.is_normal()
+                    && (ratio - 1.).abs() > 1e-8
+                {
+                    (forward / k).ln()
+                } else {
+                    ql_math::scaled_math::log_ratio(forward, k)
+                } / std;
+                let d2 = (m - std * 0.5) * side;
+                let p = d2.norm_cdf();
+                variance += weight * p;
                 if with_gamma {
-                    gamma += weight * ((m + std * 0.5) * side).norm_cdf();
+                    let q = ((m + std * 0.5) * side).norm_cdf();
+                    gamma += weight * q;
+                    // The common pivot cancels exactly, including its rounding.
+                    let diff = if std.val() < 0.01 || p.val().min(q.val()) > 0.99 {
+                        ql_math::normal_cdf_increment(d2, std * side)
+                    } else {
+                        q - p
+                    };
+                    basis -= weight * diff;
                 }
             }
         }
     }
-    (variance, gamma)
+    (variance, gamma, basis)
 }
 
 /// Annual variance and volatility from a linear strike smile with flat wings.
@@ -191,7 +266,7 @@ pub fn replicate_variance_swap_fair_strike<T: Real>(
     quotes: &[VarianceSwapStrikeQuote<T>],
 ) -> (T, T) {
     let forward = spot * ((rate - div_yield) * expiry).exp();
-    let (variance, _) = replicate_strip(forward, expiry, cut_strike, quotes, None, false);
+    let (variance, _, _) = replicate_strip(forward, expiry, cut_strike, quotes, None, false);
     (variance, variance.max_val(T::zero()).sqrt())
 }
 
@@ -201,23 +276,56 @@ pub fn variance_swap_npv<T: Real>(
     fair_variance: T,
     discount_factor: T,
 ) -> T {
-    discount_factor
-        * (notional_vega / (strike_vol * 2.0))
-        * (fair_variance - strike_vol * strike_vol)
+    quoted_vega_amount(notional_vega, strike_vol, fair_variance, discount_factor)
+}
+
+// N (V/K − K) / 2. Only the floating leg carries reciprocal curvature.
+pub(super) fn quoted_vega_amount<T: Real>(n: T, strike: T, v: T, units: T) -> T {
+    let k = strike.val();
+    if k == 0. || !k.is_finite() {
+        return T::from_f64(f64::NAN);
+    }
+    let half = ScaledJetCoeff::from_f64(0.5);
+    let w = half / k;
+    let one = T::one();
+    if !strike.has_nonzero_derivative_lanes() && (k * k).is_normal() {
+        return sum_products(&[(w, [n, units, v - k * k])]);
+    }
+    let fixed = if (k * k).is_normal() {
+        // Preserve the rounded strike square used by a par quote.
+        (-w, [n, units, T::from_f64(k * k), one, one])
+    } else {
+        (-half, [n, units, T::from_f64(k), one, one])
+    };
+    let floating = (w, [n, units, v, one, one]);
+    if !strike.has_nonzero_derivative_lanes() {
+        return sum_products(&[floating, fixed]);
+    }
+    if T::has_nested_derivatives() {
+        return n * units * ((v - strike * strike) / strike) * 0.5;
+    }
+    let dk = strike - k;
+    sum_products(&[
+        floating,
+        fixed,
+        (-half, [n, units, dk, one, one]),
+        (-w / k, [n, units, v, dk, one]),
+        (w / k / k, [n, units, v, dk, dk]),
+    ])
 }
 
 pub fn heston_analytical_fair_variance<T: Real>(v0: T, kappa: T, theta: T, expiry: T) -> T {
-    let u = kappa * expiry;
-    if u.val().abs() <= 0.5 {
-        v0 + (theta - v0) * (u * decay_moment2(u))
-    } else {
-        theta + (v0 - theta) * decay_ratio(u)
-    }
+    ql_models::mean_reverting_average(v0, theta, kappa * expiry)
 }
 
+/// Second-order approximation to E[√V]. A nonnegative V with zero mean is
+/// deterministic. The approximation can be poor for dispersed positive V.
 pub fn volatility_swap_convexity_adjustment<T: Real>(fair_variance: T, var_of_var: T) -> T {
-    let root = fair_variance.max_val(T::from_f64(1e-16)).sqrt();
-    root - var_of_var / (root * root * root * 8.0)
+    if fair_variance.val() == 0. && var_of_var.val() == 0. {
+        return T::zero();
+    }
+    let root = fair_variance.sqrt();
+    root - (var_of_var / root / fair_variance) * 0.125
 }
 
 pub fn heston_integrated_variance_var<T: Real>(
@@ -227,20 +335,7 @@ pub fn heston_integrated_variance_var<T: Real>(
     sigma_v: T,
     expiry: T,
 ) -> T {
-    if expiry.val() <= 0.0 {
-        return T::zero();
-    }
-    let u = kappa * expiry;
-    // The initial variance contributes exp(-u) times the product of the
-    // decays for u and -u. Use its bounded form away from zero.
-    let initial = if u.val().abs() <= 0.5 {
-        (-u).exp() * integrated_b_product(u, -u, 1.)
-    } else {
-        (decay_ratio(u * 2.) - (-u).exp()) * 2. / u / u
-    };
-    let value =
-        sigma_v * sigma_v * expiry * ((v0 - theta) * initial + theta * integrated_decay_square(u));
-    value.max_val(T::zero())
+    ql_models::variance_of_cir_average(v0, kappa, theta, sigma_v, expiry).max_val(T::zero())
 }
 pub fn heston_volatility_swap_fair_strike<T: Real>(
     v0: T,
@@ -255,12 +350,20 @@ pub fn heston_volatility_swap_fair_strike<T: Real>(
     )
 }
 pub fn bates_analytical_fair_variance_qv<T: Real>(p: &ql_models::BatesParams<T>, expiry: T) -> T {
+    let unit = ScaledJetCoeff::from_f64(1.);
     heston_analytical_fair_variance(p.heston.v0, p.heston.kappa, p.heston.theta, expiry)
-        + p.lambda * (p.mu_j * p.mu_j + p.sigma_j * p.sigma_j)
+        + sum_products(&[
+            (unit, [p.lambda, p.mu_j, p.mu_j]),
+            (unit, [p.lambda, p.sigma_j, p.sigma_j]),
+        ])
 }
 pub fn bates_analytical_fair_variance_log<T: Real>(p: &ql_models::BatesParams<T>, expiry: T) -> T {
-    heston_analytical_fair_variance(p.heston.v0, p.heston.kappa, p.heston.theta, expiry)
-        + p.lambda * 2.0 * ((p.mu_j + p.sigma_j * p.sigma_j * 0.5).exp() - 1.0 - p.mu_j)
+    let base = heston_analytical_fair_variance(p.heston.v0, p.heston.kappa, p.heston.theta, expiry);
+    if p.lambda.val() == 0. && !p.lambda.has_nonzero_derivative_lanes() {
+        return base;
+    }
+    let drift = ql_models::merton_log_drift(p.mu_j, p.sigma_j * p.sigma_j * 0.5);
+    base - p.lambda * drift * 2.
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -278,7 +381,7 @@ pub fn replicate_corridor_variance_swap_fair_strike<T: Real>(
         return (T::zero(), T::zero());
     }
     let forward = spot * ((rate - div_yield) * expiry).exp();
-    let (variance, _) = replicate_strip(
+    let (variance, _, _) = replicate_strip(
         forward,
         expiry,
         cut_strike,
@@ -316,7 +419,7 @@ pub fn price_gamma_swap_and_variance_option<T: Real>(
     spec: &GammaSwapAndVarOptionSpec<T>,
 ) -> GammaSwapAndVarOptionReport<T> {
     let forward = spec.spot * ((spec.rate - spec.div_yield) * spec.expiry).exp();
-    let (fair_var, gamma) = replicate_strip(
+    let (fair_var, gamma, basis) = replicate_strip(
         forward,
         spec.expiry,
         spec.cut_strike,
@@ -325,7 +428,7 @@ pub fn price_gamma_swap_and_variance_option<T: Real>(
         true,
     );
     let fair_gamma = gamma.max_val(T::zero());
-    let skew_spread = fair_var - fair_gamma;
+    let skew_spread = if gamma.val() < 0. { fair_var } else { basis };
     let t = spec.expiry.max_val(T::zero());
     let h = spec.heston;
     let mean_rv = heston_analytical_fair_variance(h.v0, h.kappa, h.theta, t);
@@ -334,6 +437,9 @@ pub fn price_gamma_swap_and_variance_option<T: Real>(
     let std_rv = h.sigma_v.abs() * unit_var.sqrt();
     let sigma_ln = if mean_rv.val() == 0. {
         T::zero()
+    } else if std_rv.val() > mean_rv.val() {
+        let inv = mean_rv / std_rv;
+        (ql_math::scaled_math::log_ratio(std_rv, mean_rv) * 2. + (inv * inv).ln_1p()).sqrt()
     } else {
         let cv = std_rv / mean_rv;
         cv * log_ratio(cv * cv).sqrt()

@@ -471,6 +471,26 @@ fn fixed_coupon_or_detached_right_does_not_resolve_an_irrelevant_fixing() {
     assert_eq!(c.rate, 0.027);
     assert_eq!(c.fixings, None);
     assert!(c.amount > 0.);
+    let live = terms(
+        Pay::Rate(CmsPayoff::Naked(K::Collar {
+            cap: 0.02,
+            floor: 0.02,
+        })),
+        -1.,
+        false,
+    );
+    assert!(matches!(
+        observed(today, 1, TodayFixing::Require, live.clone(), today),
+        Err(DatedCmsSpreadError::Marginal(CmsError::Index(
+            SwapIndexError::MissingFixing { .. }
+        )))
+    ));
+    let c = observed(today, 3, TodayFixing::Require, live, today)
+        .unwrap()
+        .cash
+        .unwrap();
+    near(c.rate, -0.04, 1e-16);
+    assert!(c.fixings.is_some());
 }
 
 #[test]
@@ -523,4 +543,36 @@ fn dated_cms_spread_cash_rolls_back_tape_on_err() {
     assert!(res.is_err());
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
+}
+
+#[test]
+fn deterministic_cms_spread_collars_with_shared_bounds_have_linear_risk() {
+    let k = Dual::<1>::variable(0.0015, 0);
+    let strikes = K::Collar { cap: k, floor: k };
+    for (g, payoff, derivative) in [
+        (0., CmsPayoff::Naked(strikes), -1.),
+        (0., CmsPayoff::Covered(strikes), 1.),
+        (-1., CmsPayoff::Covered(strikes), 1.),
+        (1., CmsPayoff::Covered(strikes), 1.),
+    ] {
+        let x = value(Book::default(), g, Pay::Rate(payoff), [Dual::zero(); 4])
+            .unwrap()
+            .cash
+            .unwrap();
+        assert_eq!(x.rate.d, [derivative]);
+        assert!(x.fixings.is_none());
+    }
+    let different = K::Collar {
+        cap: k,
+        floor: Dual::from_value(k.val),
+    };
+    assert!(matches!(
+        value(
+            Book::default(),
+            0.,
+            Pay::Rate(CmsPayoff::Naked(different)),
+            [Dual::zero(); 4]
+        ),
+        Err(DatedCmsSpreadError::Joint(CmsSpreadError::UndefinedRisk))
+    ));
 }

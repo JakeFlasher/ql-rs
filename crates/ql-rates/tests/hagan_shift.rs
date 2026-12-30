@@ -158,6 +158,102 @@ fn one_cashflow_exact_limit_domain_and_input_checks() {
 }
 
 #[test]
+fn saturated_shifts_remain_monotone_in_payment_time() {
+    let s = d(2025, 1, 15);
+    let leg =
+        [0, 365, 730].map(|i| period(s.add_days(i), s.add_days(i + 365), s.add_days(i + 365), 1.));
+    let dc = Dc::Act365Fixed;
+    let curve = ql_curves::FlatForwardCurve::new(s, 0.);
+    // At 75/year the first omitted exponential is below 3e-33.
+    // All three shifted discounts coincide to machine precision.
+    let map = HaganShiftMapping::new(s, s, &leg, &curve, &dc, &dc, 75.).unwrap();
+    let (g, d, dd) = map.value_derivatives(0.01).unwrap();
+    near(g, 1. / 3. + 0.01, 1e-14);
+    near(d, 1., 1e-14);
+    near(dd, 0., 1e-14);
+}
+
+#[test]
+fn common_payment_date_removes_all_rate_and_shift_risk() {
+    type D = ql_ad::Dual2<3>;
+    let s = d(2025, 1, 15);
+    let m = s.add_days(180);
+    let e = s.add_days(365);
+    let dc = Dc::Act365Fixed;
+    // At a common payment date Hagan (A.15) reduces to G = 1/(alpha D),
+    // with D the initial forward discount and alpha the total accrual.
+    for y in [0., 0.02, 699.] {
+        let curve = ql_curves::FlatForwardCurve::new(s, D::variable(y, 1));
+        for leg in [
+            vec![period(s, e, e, 1.)],
+            vec![period(s, m, e, 0.5), period(m, e, e, 0.5)],
+        ] {
+            let map =
+                HaganShiftMapping::new(s, e, &leg, &curve, &dc, &dc, D::variable(0.03, 2)).unwrap();
+            let (g, d, dd) = map.value_derivatives(D::variable(-1. + 1e-12, 0)).unwrap();
+            for v in [g.val, g.d1[1], g.d2[1][1]] {
+                near(v / y.exp(), 1., 1e-13);
+            }
+            for i in [0, 2] {
+                assert_eq!(g.d1[i], 0.);
+                assert_eq!(g.d2[i], [0.; 3]);
+            }
+            for v in [d, dd] {
+                assert_eq!(v.val, 0.);
+                assert!(!v.has_nonzero_derivative_lanes());
+            }
+            assert_eq!(
+                map.value_derivatives(D::from_value(-1.)),
+                Err(HaganShiftError::RateDomain)
+            );
+        }
+    }
+}
+
+#[test]
+fn lower_bound_rate_and_curve_jets_match_the_two_coupon_identity() {
+    type D = ql_ad::Dual2<2>;
+    let s = d(2025, 1, 15);
+    let mid = s.add_days(365);
+    let end = s.add_days(730);
+    let dc = Dc::Act365Fixed;
+    let leg = [period(s, mid, mid, 1.), period(mid, end, end, 1.)];
+    let curve = ql_curves::FlatForwardCurve::new(s, D::variable(0.02, 1));
+    for (pay, t) in [(mid, 1_f64), (end, 2.)] {
+        let map = HaganShiftMapping::new(s, pay, &leg, &curve, &dc, &dc, D::zero()).unwrap();
+        // z=1+R. The exact mapping is exp(t*y) z^(2-t)/(1+z).
+        for z in [1e-3, 1e-11, f64::EPSILON] {
+            let (g, d, dd) = map.value_derivatives(D::variable(z - 1., 0)).unwrap();
+            let z = 1. + (z - 1.);
+            let a = (0.02 * t).exp();
+            let b = if t == 1. { a } else { -a };
+            let expected = [
+                a * z.powf(2. - t) / (1. + z),
+                b / (1. + z).powi(2),
+                -2. * b / (1. + z).powi(3),
+                6. * b / (1. + z).powi(4),
+                -24. * b / (1. + z).powi(5),
+            ];
+            for (p, r) in [g, d, dd].into_iter().zip(expected.windows(3)) {
+                for (value, want) in [
+                    (p.val, r[0]),
+                    (p.d1[0], r[1]),
+                    (p.d1[1], t * r[0]),
+                    (p.d2[0][0], r[2]),
+                    (p.d2[0][1], t * r[1]),
+                    (p.d2[1][1], t * t * r[0]),
+                ] {
+                    assert!(
+                        (value / want - 1.).abs() < 5e-12,
+                        "t={t} z={z:e} {value:e} vs {want:e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn parallel_two_period_inverse_stays_regular_close_to_its_lower_bound() {
     let start = d(2025, 1, 15);
     let mid = d(2026, 1, 15);

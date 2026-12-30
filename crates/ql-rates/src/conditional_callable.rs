@@ -13,6 +13,7 @@ enum Region<T> {
 struct Piece<T> {
     net: T,
     put: bool,
+    negate: bool,
     region: Region<T>,
 }
 pub(crate) struct FinalExercise<T> {
@@ -57,6 +58,7 @@ impl<T: Real> FinalExercise<T> {
         call: Option<T>,
         put: Option<T>,
         grid_extent: f64,
+        call_base: bool,
     ) -> Result<Option<Self>, E> {
         let (sale_pv, h) = sale;
         if !(sale_pv.all_lanes_finite() && sale_pv.val() > 0. && h.all_lanes_finite()) {
@@ -67,16 +69,14 @@ impl<T: Real> FinalExercise<T> {
         for &(p, l) in cash {
             finite(p)?;
             finite(l)?;
-            let gap = h - l;
-            if gap.val() == 0. {
-                if gap.has_nonzero_derivative_lanes() {
+            if h.val() == l.val() {
+                if !h.same_value_and_risk(&l) {
                     return Ok(None);
                 }
                 same += p;
-            } else if gap.val() > 0. {
+            } else if h.val() > l.val() {
                 if let Some((v, old)) = later.last_mut()
-                    && (l - *old).val() == 0.
-                    && !(l - *old).has_nonzero_derivative_lanes()
+                    && l.same_value_and_risk(old)
                 {
                     *v += p
                 } else {
@@ -95,21 +95,23 @@ impl<T: Real> FinalExercise<T> {
         later.retain(|&(p, _)| p.val() > 0.);
         let mut pieces = Vec::new();
         if let (Some(c), Some(p)) = (call, put) {
-            let d = finite(c - p)?;
-            if d.val() < 0. || d.val() == 0. && d.has_nonzero_derivative_lanes() {
-                return Err(E::InvalidTerms);
-            }
-            if d.val() == 0. {
-                pieces.push(Piece {
-                    net: finite(p * sale_pv - same)?,
-                    put: true,
-                    region: Region::Always,
-                });
+            if c.same_value_and_risk(&p) {
+                if !call_base {
+                    pieces.push(Piece {
+                        net: finite(p * sale_pv - same)?,
+                        put: true,
+                        negate: false,
+                        region: Region::Always,
+                    });
+                }
                 return Ok(Some(Self {
                     pieces,
                     later,
                     sale_load: h,
                 }));
+            }
+            if finite(c - p)?.val() <= 0. {
+                return Err(E::InvalidTerms);
             }
         }
         let primal: Vec<_> = later.iter().map(|&(p, l)| (p.val(), l.val())).collect();
@@ -123,6 +125,9 @@ impl<T: Real> FinalExercise<T> {
         let all = |yes| if yes { Region::Always } else { Region::Never };
         for (put, k) in [(true, put), (false, call)] {
             if let Some(strike) = k {
+                // With call cash as the reference, the cap subtracts a put.
+                let negate = !put && call_base;
+                let put = put || call_base;
                 let net = finite(strike * sale_pv - same)?;
                 let region = if later.is_empty() {
                     if net.val() == 0. && net.has_nonzero_derivative_lanes() {
@@ -164,7 +169,12 @@ impl<T: Real> FinalExercise<T> {
                         Region::Through(z)
                     }
                 };
-                pieces.push(Piece { net, put, region });
+                pieces.push(Piece {
+                    net,
+                    put,
+                    negate,
+                    region,
+                });
             }
         }
         Ok(Some(Self {
@@ -178,15 +188,23 @@ impl<T: Real> FinalExercise<T> {
         let log_sale = log_factor(self.sale_load);
         let mut out = T::zero();
         for piece in &self.pieces {
-            match piece.region {
-                Region::Never => {}
-                Region::Always => {
-                    let mut v = piece.net * log_sale.exp();
-                    for &(pv, l) in &self.later {
-                        v -= pv * log_factor(l).exp();
-                    }
-                    out += finite(v)?;
+            if sd.val() == 0. || matches!(piece.region, Region::Always) {
+                let mut v = piece.net * log_sale.exp();
+                for &(pv, l) in &self.later {
+                    v -= pv * log_factor(l).exp();
                 }
+                if !matches!(piece.region, Region::Always) {
+                    v = if piece.put {
+                        T::zero().max_val(v)
+                    } else {
+                        T::zero().min_val(v)
+                    };
+                }
+                out += finite(if piece.negate { -v } else { v })?;
+                continue;
+            }
+            match piece.region {
+                Region::Never | Region::Always => {}
                 reg => {
                     // At a common crossing, split the redemption cash among the
                     // later bonds. Every exchange then exercises on the same side
@@ -232,7 +250,11 @@ impl<T: Real> FinalExercise<T> {
                         }
                         option += finite(v)?;
                     }
-                    out += if call { -option } else { option };
+                    out += if call || piece.negate {
+                        -option
+                    } else {
+                        option
+                    };
                 }
             }
         }

@@ -16,7 +16,6 @@ use crate::events::{EventKind, ResolvedEvent};
 use crate::market::{ConvertibleMarketSnapshot, CurveSnapshot};
 use crate::resolve::{
     ResolvedConvertibleBond, conversion_terms_at, corporate_action_spot, default_settlement,
-    exercise_priority,
 };
 use crate::risk::{
     CbClauseAttributionReport, CbPricingRequest, ConvertibleBondReport, PriceComponents,
@@ -72,7 +71,7 @@ pub(crate) use conversion_delivery::{
     DeliveryDirection, PreparedJumpGeometry, PreparedJumpResult, delivery_passive_maps,
     guard_pending_delivery_theta, notice_deadline, pending_action_factor, pending_default_date,
     prepared_delivery_value, price_prepared_jump_core, resolve_delivery_election,
-    validate_delivery_market, validate_delivery_policy,
+    validate_delivery_grid, validate_delivery_market, validate_delivery_policy,
 };
 pub(crate) use cross_currency_ah::{
     LegalLayers, TriggerLayer, effective_conversion_lag, require_immediate_conversion,
@@ -86,7 +85,7 @@ pub(crate) use jump_afv::{
 
 use conversion_delivery::{
     DeliveryBasis, DeliveryEngine, DeliveryEngineResult, DeliveryGrid, NoticeClaim, TermsStage,
-    delivery_basis_cohort, delivery_components, delivery_engine_full, delivery_law, delivery_spots,
+    delivery_basis_cohort, delivery_engine_full, delivery_law, delivery_spots,
 };
 use cross_currency_ah::validate_curve;
 use eb_two_name::{EbBasis, EbComponent, EbContext, eb_parameter_boundary, validate_eb_inputs};

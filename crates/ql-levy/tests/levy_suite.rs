@@ -55,6 +55,96 @@ fn small_merton_jumps_recover_diffusion_with_the_same_variance() {
 }
 
 #[test]
+fn small_jumps_cancel_before_adding_carry() {
+    fn check(model: impl LevyModel<f64>) {
+        use ql_levy::{ProjSplineOrder, project_levy_transition_density};
+        let c1 = model.cumulants(0.03, 0.01, 1.).0;
+        assert!((c1 - 0.01).abs() < 1e-14, "{c1}");
+        let expected = black_scholes_price(100., 100., 0.02_f64.sqrt(), 1., 0.03, 0.01, true);
+        for price in [
+            cos_levy_price(&model, 100., 100., 0.03, 0.01, 1., OptionType::Call, 256),
+            ql_levy::lewis_levy_price_strip(
+                &model,
+                100.,
+                &[100.],
+                0.03,
+                0.01,
+                1.,
+                OptionType::Call,
+                256,
+            )[0],
+        ] {
+            assert!((price - expected).abs() < 1e-10, "{price} vs {expected}");
+        }
+        let order = ProjSplineOrder::Cubic;
+        let projection =
+            project_levy_transition_density(&model, 0.03, 0.01, 1., 12, order).unwrap();
+        assert!(projection.diagnostics.martingale_mean_error < 1e-10);
+        let pdf = projection.evaluate(0.01, order);
+        assert!(
+            (pdf * (std::f64::consts::TAU * 0.02).sqrt() - 1.).abs() < 1e-9,
+            "{pdf}"
+        );
+    }
+    check(VarianceGamma {
+        sigma: 0.1,
+        theta: 1e15,
+        nu: 1e-32,
+    });
+    let sqrt_pi = std::f64::consts::PI.sqrt();
+    for (y, gamma) in [(0.5, 0.5 * sqrt_pi), (1., 1.), (1.5, sqrt_pi)] {
+        let rate = 1e8_f64;
+        let model = CgmyProcess {
+            sigma: 0.1,
+            c: 0.005 * rate.powf(2. - y) / gamma,
+            g: rate,
+            m: rate,
+            y,
+        };
+        // At fixed variance the symmetric CGMY fourth cumulant is O(rate^-2).
+        assert!((model.char_exponent(1.).0 + 0.01).abs() < 1e-14);
+        assert!((model.martingale_compensator() + 0.01).abs() < 1e-14);
+        check(model);
+    }
+    check(MertonJumpDiffusion {
+        sigma: 0.1,
+        lambda_j: 1e28,
+        mu_j: 1e-15,
+        delta_j: 0.,
+    });
+    check(KouJumpDiffusion {
+        sigma: 0.1,
+        lambda_j: 5e27,
+        p_up: 1.,
+        eta1: 1e15,
+        eta2: 1e15,
+    });
+}
+
+#[test]
+fn kou_small_jumps_retain_compensator_variance_and_price() {
+    // At symmetric rate a, E exp(z J) - 1 = z²/(a² - z²).
+    let m = KouJumpDiffusion {
+        sigma: 0.1,
+        lambda_j: 5e13,
+        p_up: 0.5,
+        eta1: 1e8,
+        eta2: 1e8,
+    };
+    let (c1, c2, _) = m.cumulants(0., 0., 1.);
+    assert!((c1 + 0.01).abs() < 1e-16, "{c1}");
+    assert!((c2 - 0.02).abs() < 1e-16);
+    assert!((m.char_exponent(1.).0 + 0.01).abs() < 1e-16);
+    let (stock, _) = m.char_exponent_shifted(0., 1.);
+    assert!((stock + m.martingale_compensator()).abs() < 1e-16);
+    let (re, im) = m.char_exponent_shifted(1., 0.5);
+    assert!((re + 0.0075).abs() < 1e-16 && (im - 0.01).abs() < 1e-16);
+    let p = cos_levy_price(&m, 100., 100., 0., 0., 1., OptionType::Call, 256);
+    let expected = black_scholes_price(100., 100., c2.sqrt(), 1., 0., 0., true);
+    assert!((p - expected).abs() < 1e-11, "{p} vs {expected}");
+}
+
+#[test]
 fn merton_cos_matches_poisson_series() {
     let m = MertonJumpDiffusion {
         sigma: 0.2,
@@ -119,6 +209,83 @@ fn cgmy<T: Real>(y: T) -> CgmyProcess<T> {
         m: T::from_f64(10.0),
         y,
     }
+}
+
+#[test]
+fn cgmy_near_log_limit_and_asymmetric_tempering() {
+    // At Y=0 a pair of gamma processes gives -C ln[(1-z/M)(1+z/G)].
+    let model = cgmy(1e-16);
+    let z = model.char_exponent_shifted(1., 0.5);
+    let (a, b) = (0.95 * 1.1 + 0.02_f64, 0.95 * 0.2 - 0.1 * 1.1);
+    assert!(
+        (z.0 - (-0.00375 - 0.5 * a.hypot(b).ln())).abs() < 1e-14,
+        "{z:?}"
+    );
+    assert!((z.1 - (0.005 - 0.5 * b.atan2(a))).abs() < 1e-14);
+    // Direct 75-digit evaluation of the compensated CGMY log moment at z=1/2+i.
+    for (g, m, c, y, re, im) in [
+        (
+            8.,
+            1e13,
+            1e-8,
+            1.9,
+            -0.006250050979628912,
+            1.880268866736038e-10,
+        ),
+        (
+            1e-17,
+            1e14,
+            0.1,
+            0.2,
+            -0.29579371266933996,
+            0.45115143588796526,
+        ),
+        (1e12, 1e12 + 1., 5e9, 1., -0.012499999999996875, 0.),
+    ] {
+        let p = CgmyProcess {
+            sigma: 0.1,
+            c,
+            g,
+            m,
+            y,
+        };
+        let cf = ql_levy::SatoProcess::new(p, 0.5)
+            .marginal_log_cf_shifted(1., 0.5, 0., 0., 1.)
+            .unwrap();
+        assert!((cf.0 - re).hypot(cf.1 - im) < 1e-14, "{p:?} {cf:?}");
+    }
+}
+
+#[test]
+fn cgmy_origin_reflection_and_high_frequency_limits() {
+    // At vanishing activity the high-frequency imaginary part is O(1/u).
+    let p = CgmyProcess {
+        sigma: 0.,
+        c: 0.2,
+        g: 2.,
+        m: 1.00001,
+        y: 1e-16,
+    };
+    let (re, im) = p.char_exponent(1e15);
+    assert!(
+        (re + 13.67687912186231).abs() < 1e-13 && im.abs() < 1e-13,
+        "{re}, {im}"
+    );
+    let tiny = CgmyProcess {
+        g: 1e-180,
+        m: 1e12,
+        ..p
+    };
+    assert_eq!(tiny.char_exponent(0.), (0., 0.));
+    // At z=M-G the two jump powers simply exchange places.
+    let symmetric = CgmyProcess {
+        g: 1e8,
+        m: 1e8 + 1.,
+        c: 5e3,
+        y: 1.999999,
+        ..p
+    };
+    assert_eq!(symmetric.char_exponent_shifted(0., 1.), (0., 0.));
 }
 
 #[test]
@@ -884,6 +1051,172 @@ fn merton_centered_series_controls_cash_and_stock_tails_without_renormalizing() 
 }
 
 #[test]
+fn nested_zero_intensity_includes_all_reachable_jump_counts() {
+    use ql_ad::Jet1;
+    type D = Jet1<Jet1<Dual2<1>>>;
+    let c = D::from_f64;
+    for lambda in [0., 1e-14] {
+        let m = MertonJumpDiffusion {
+            sigma: c(0.2),
+            lambda_j: D::variable(Jet1::variable(Dual2::variable(lambda, 0))),
+            mu_j: c(-0.15),
+            delta_j: c(0.3),
+        };
+        let price = m
+            .try_merton_series_price(c(100.), c(100.), c(0.), c(0.), c(1.), OptionType::Call, 64)
+            .unwrap();
+        // Differentiate the cash-measure Poisson sum for n=0..4,
+        // with conditional forward 100 exp(n h - lambda expm1(h)),
+        // h=-0.105 and conditional variance 0.04+0.09 n.
+        assert!((price.dv.v.d2[0][0] + 0.2602547304866284).abs() < 2e-12);
+        assert!((price.dv.dv.d2[0][0] - 1.3305515155781924).abs() < 2e-12);
+        // For upward exponential jumps the two conditional tails are
+        // Erlang(n,2) and Erlang(n,3) at ln(1.1) + lambda/2.
+        let kou = KouJumpDiffusion {
+            sigma: c(0.),
+            lambda_j: m.lambda_j,
+            p_up: c(1.),
+            eta1: c(3.),
+            eta2: c(5.),
+        };
+        let price = ql_levy::try_cos_levy_price(
+            &kou,
+            c(1.),
+            c(1.1),
+            c(0.),
+            c(0.),
+            c(1.),
+            OptionType::Call,
+            512,
+        )
+        .unwrap();
+        assert!((price.dv.v.d2[0][0] - 3.24844026430563).abs() < 2e-12);
+        assert!((price.dv.dv.d2[0][0] + 13.13215077736554).abs() < 2e-12);
+    }
+}
+
+#[test]
+fn inactive_jump_models_agree_on_diffusion_at_high_frequency() {
+    use ql_levy::{BlackScholesLevy, LevyComponent};
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let sigma = c(1e-200);
+    let u = D::variable(1., 0) * 1e200;
+    let zero = c(0.);
+    let kou = KouJumpDiffusion {
+        sigma,
+        lambda_j: zero,
+        p_up: c(0.3),
+        eta1: c(4.),
+        eta2: c(5.),
+    };
+    for m in [
+        LevyComponent::from(BlackScholesLevy { sigma }),
+        MertonJumpDiffusion {
+            sigma,
+            lambda_j: zero,
+            mu_j: zero,
+            delta_j: zero,
+        }
+        .into(),
+        kou.into(),
+        CgmyProcess {
+            sigma,
+            c: zero,
+            g: c(4.),
+            m: c(5.),
+            y: c(0.65),
+        }
+        .into(),
+        VarianceGamma {
+            sigma,
+            theta: zero,
+            nu: zero,
+        }
+        .into(),
+    ] {
+        let half = c(0.5);
+        for (i, (re, im)) in [
+            m.char_exponent(u),
+            m.char_exponent_shifted(u, half),
+            m.centered_increment(u, half, zero, c(1.), c(1.)).unwrap(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                (re.val + 0.5).abs() < 2e-15
+                    && (re.d1[0] + 1.).abs() < 2e-15
+                    && (re.d2[0][0] + 1.).abs() < 2e-15,
+                "{m:?} {i} {re:?}"
+            );
+            let want = if i == 0 { 0. } else { 0.5 };
+            assert!(
+                (im.val * 1e200 - want).abs() < 2e-15
+                    && (im.d1[0] * 1e200 - want).abs() < 2e-15
+                    && im.d2[0][0] == 0.,
+                "{m:?} {i} {im:?}"
+            );
+        }
+    }
+    // At u=x*1e200 the scaled imaginary part is
+    // 0.5x + 0.75 (0.3*4 - 0.7*5)/x up to unrepresentable terms.
+    let active = KouJumpDiffusion {
+        lambda_j: c(0.75),
+        ..kou
+    };
+    let (re, im) = active.char_exponent_shifted(u, c(0.5));
+    let im = im * 1e200;
+    assert!((re.val + 1.25).abs() < 2e-15 && (im.val + 1.225).abs() < 2e-15);
+    assert!((im.d1[0] - 2.225).abs() < 3e-15 && (im.d2[0][0] + 3.45).abs() < 3e-15);
+}
+
+#[test]
+fn levy_exponents_keep_dimensionless_products_and_clock_scaled_cumulants() {
+    let law = VarianceGamma {
+        sigma: 1e-200,
+        theta: 0.,
+        nu: 1e300,
+    };
+    assert_eq!(law.exponential_moment_is_finite(2e50), Ok(Some(false)));
+    assert_eq!(law.exponential_moment_is_finite(1.2e50), Ok(Some(true)));
+    assert!((law.char_exponent_shifted(0., 1.2e50).0 * law.nu + 0.28_f64.ln()).abs() < 2e-15);
+    for sigma in [1., 1e-200] {
+        let u = 1. / sigma;
+        let vg = VarianceGamma {
+            sigma,
+            nu: 0.25,
+            theta: 0.,
+        };
+        let m = MertonJumpDiffusion {
+            sigma,
+            lambda_j: 0.75,
+            mu_j: 0.,
+            delta_j: sigma,
+        };
+        let v = vg.char_exponent(u);
+        let p = m.char_exponent(u);
+        assert!((v.0 + 4. * 1.125_f64.ln()).abs() < 2e-15 && v.1 == 0.);
+        assert!((p.0 + 0.5 - 0.75 * (-0.5_f64).exp_m1()).abs() < 2e-15 && p.1 == 0.);
+    }
+    let m = MertonJumpDiffusion {
+        sigma: 0.,
+        lambda_j: 1e150,
+        mu_j: 0.,
+        delta_j: 1e-85,
+    };
+    assert!((m.cumulants(0., 0., 1.).2 / 3e-190 - 1.).abs() < 2e-15);
+    for (sigma, nu, c4) in [(1e80, 1e-200, 3e120), (1e-85, 1e150, 3e-190)] {
+        let vg = VarianceGamma {
+            sigma,
+            nu,
+            theta: 0.,
+        };
+        assert!((vg.cumulants(0., 0., 1.).2 / c4 - 1.).abs() < 2e-15);
+    }
+}
+
+#[test]
 fn merton_zero_intensity_and_large_intensity_preserve_second_order_jets() {
     type D = Dual2<2>;
     let m = MertonJumpDiffusion {
@@ -961,6 +1294,29 @@ fn merton_zero_intensity_and_large_intensity_preserve_second_order_jets() {
     let (mid, up, dn) = (at(1000.0), at(1000.0 + h), at(1000.0 - h));
     assert!((ad.d1[0] - (up - dn) / (2.0 * h)).abs() < 1e-8);
     assert!((ad.d2[0][0] - (up - 2.0 * mid + dn) / (h * h)).abs() < 1e-8);
+}
+
+#[test]
+fn vg_stock_moment_preserves_the_small_positive_margin_and_risk() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let sigma = 2e-8_f64;
+    let margin = (-0.5 * sigma).mul_add(sigma, f64::EPSILON);
+    let model = VarianceGamma {
+        sigma: c(sigma),
+        nu: c(1.),
+        theta: D::variable(1. - f64::EPSILON, 0),
+    };
+    assert_eq!(model.exponential_moment_is_finite(1.), Ok(Some(true)));
+    for jet in [
+        model.martingale_compensator(),
+        -model.char_exponent_shifted(c(0.), c(1.)).0,
+    ] {
+        assert!((jet.val - margin.ln()).abs() < 1e-13, "{jet:?}");
+        assert!((jet.d1[0] * margin + 1.).abs() < 1e-13);
+        assert!((jet.d2[0][0] * margin * margin + 1.).abs() < 1e-13);
+    }
+    assert!(model.cumulants(c(0.), c(0.), c(1.)).0.all_lanes_finite());
 }
 
 #[test]
@@ -2767,6 +3123,41 @@ fn vg_dimensionless_series_retains_small_nu_and_shifted_jets() {
 }
 
 #[test]
+fn bates_small_jump_moments_and_prices_preserve_scale() {
+    use ql_levy::{
+        ContTankovBatesSvjPideSpec, try_evaluate_cont_tankov_bates_svj_characteristic_and_pide,
+    };
+    let expected = black_scholes_price(1., 1., 0.02_f64.sqrt(), 1., 0., 0., true);
+    for (mu, delta, lambda) in [(0., 1e-8, 1e14), (1e-15, 0., 1e28)] {
+        for spot in [100., 1e-200, 1e200] {
+            let report = try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(
+                &ContTankovBatesSvjPideSpec {
+                    spot,
+                    strike: spot,
+                    maturity: 1.,
+                    risk_free_rate: 0.,
+                    dividend_yield: 0.,
+                    v0: 0.01,
+                    kappa: 1.5,
+                    theta: 0.01,
+                    sigma_v: 0.,
+                    rho: 0.,
+                    jump_intensity_lambda: lambda,
+                    jump_mean_mu_j: mu,
+                    jump_std_sigma_j: delta,
+                },
+            )
+            .unwrap();
+            assert!((report.cumulant_c1_mean + 0.01).abs() < 1e-14);
+            assert!((report.cumulant_c2_variance - 0.02).abs() < 1e-14);
+            let omega = lambda * (mu + delta * delta * 0.5).exp_m1();
+            assert!((report.martingale_jump_compensator_omega / omega - 1.).abs() < 1e-14);
+            assert!((report.bates_svj_call_price / spot - expected).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
 fn bates_closed_cf_price_preserves_homogeneous_mixed_jet() {
     use ql_levy::{
         ContTankovBatesSvjPideSpec, try_evaluate_cont_tankov_bates_svj_characteristic_and_pide,
@@ -2980,6 +3371,19 @@ fn lewis_adaptive_tan_quadrature_low_vol_and_pure_jump_regressions() {
         4096,
     )[0];
     let bs_lv = black_scholes_price(100.0, 100.0, 0.01, 0.01, 0.0, 0.0, true);
+    for scale in [1e-200, 1e200] {
+        let price = lewis_levy_price_strip(
+            &low_vol,
+            scale,
+            &[scale],
+            0.,
+            0.,
+            0.01,
+            OptionType::Call,
+            4096,
+        )[0];
+        assert!((price / scale - lv_px / 100.).abs() < 1e-14);
+    }
     assert!(
         (lv_px - bs_lv).abs() < 1e-6,
         "low-vol Lewis: got {lv_px}, exact {bs_lv}"
@@ -3681,6 +4085,315 @@ fn short_time_and_tiny_kappa_richardson_converge_strictly_below_1e_minus_15() {
         };
         for (a, r_val) in actual.iter().zip(reference) {
             assert!((a - r_val).abs() < 1e-15 * (1.0 + r_val.abs()));
+        }
+    }
+}
+
+#[test]
+fn carr_madan_admission_is_invariant_to_cash_units() {
+    use ql_levy::{BlackScholesLevy, try_carr_madan_fft_levy_price_strip};
+    let model = BlackScholesLevy { sigma: 0.2 };
+    for spot in [1., 1e-10, 1e-18] {
+        let quote = |alpha| {
+            try_carr_madan_fft_levy_price_strip(
+                &model,
+                spot,
+                &[spot],
+                0.,
+                0.,
+                1.,
+                OptionType::Call,
+                8,
+                alpha,
+            )
+        };
+        assert!(quote(1.5).is_ok());
+        // Near-zero damping on this coarse grid exceeds the whole underlying.
+        assert!(quote(0.01).is_err());
+        assert!(quote(1e-5).is_err());
+    }
+}
+
+#[test]
+fn narrow_merton_components_preserve_time_value_and_dimensionless_kurtosis() {
+    for sigma in [1e-8, 1e-17, 1e-200] {
+        let base = MertonJumpDiffusion {
+            sigma,
+            lambda_j: 0.,
+            mu_j: 0.,
+            delta_j: 0.,
+        };
+        let jumps = MertonJumpDiffusion {
+            sigma: 0.,
+            lambda_j: 1.,
+            mu_j: 0.,
+            delta_j: sigma,
+        };
+        for kind in [OptionType::Call, OptionType::Put] {
+            let price = |m: MertonJumpDiffusion<f64>| {
+                m.merton_series_price(100., 100., 0., 0., 1., kind, 128)
+            };
+            assert!((price(base) / sigma - 100. / std::f64::consts::TAU.sqrt()).abs() < 2e-12);
+            // 100 E[sqrt(N)] / sqrt(2π) for N~Poisson(1), plus ATM atom curvature.
+            let expected = 30.84592415255937 + sigma * 25. / std::f64::consts::E;
+            assert!(
+                (price(jumps) / sigma - expected).abs() < 2e-12,
+                "{sigma} {kind:?}: {}",
+                price(jumps) / sigma
+            );
+        }
+        let r = merton_report(jumps, 1.);
+        assert!((r.jump_induced_excess_kurtosis - 3.).abs() < 1e-13, "{r:?}");
+        if sigma >= 1e-17 {
+            assert!((r.martingale_jump_compensator_k / (sigma * sigma * 0.5) - 1.).abs() < 1e-13);
+        }
+    }
+    let report = merton_report(
+        MertonJumpDiffusion {
+            sigma: 0.2,
+            lambda_j: 1.,
+            mu_j: -50.,
+            delta_j: 0.,
+        },
+        1.,
+    );
+    assert_eq!(report.risk_neutral_jump_intensity, (-50_f64).exp());
+}
+
+#[test]
+fn unresolved_merton_strips_match_conditional_price_and_intensity_risk() {
+    use ql_levy::{
+        lewis_levy_price_strip, try_carr_madan_fft_levy_price_strip, try_cos_levy_price_strip,
+    };
+    type D = Dual2<1>;
+    let c = D::from_value;
+    // 96-digit conditional jump-count sums and their first two λ derivatives.
+    for [k, sigma, lambda, mu, delta, t, pv, d, d2] in [
+        [
+            125.,
+            0.01,
+            0.2,
+            -0.3,
+            0.1,
+            1.,
+            5.449285150938608e-7,
+            9.222385424136058e-6,
+            0.0001391505548621792,
+        ],
+        [125., 0., 0.2, -0.1, 0., 1., 0., 0., 0.],
+        [
+            125.,
+            0.,
+            40.,
+            -0.1,
+            0.,
+            1.,
+            16.20162440202583,
+            0.10012668711014298,
+            -0.5803705339872266,
+        ],
+        [
+            105.,
+            0.01,
+            0.,
+            -0.3,
+            0.1,
+            1.,
+            1.0408063817443848e-7,
+            0.0007230399144832754,
+            0.014638654640485328,
+        ],
+        [
+            180.,
+            0.03,
+            1e-8,
+            0.,
+            0.22,
+            2.,
+            1.156509785141654e-9,
+            0.1156509903619151,
+            2.3695499382359386,
+        ],
+        [
+            180.,
+            0.05,
+            6.,
+            0.12,
+            0.3,
+            1.,
+            18.2427772445278,
+            2.710214636158556,
+            -0.16147429593763234,
+        ],
+        [
+            95.,
+            0.2,
+            0.1,
+            -0.1,
+            0.2,
+            0.125,
+            6.025822317117233,
+            0.8284855015776987,
+            -0.048961757439659115,
+        ],
+    ] {
+        let m = MertonJumpDiffusion {
+            sigma: c(sigma),
+            lambda_j: D::variable(lambda, 0),
+            mu_j: c(mu),
+            delta_j: c(delta),
+        };
+        let strikes = [c(k), c(100.), c(k)];
+        for kind in [OptionType::Call, OptionType::Put] {
+            let value = pv + if kind.is_call() { 0. } else { k - 100. };
+            for prices in [
+                try_cos_levy_price_strip(&m, c(100.), &strikes, c(0.), c(0.), c(t), kind, 256)
+                    .unwrap(),
+                lewis_levy_price_strip(&m, c(100.), &strikes, c(0.), c(0.), c(t), kind, 256),
+                try_carr_madan_fft_levy_price_strip(
+                    &m,
+                    c(100.),
+                    &strikes,
+                    c(0.),
+                    c(0.),
+                    c(t),
+                    kind,
+                    10,
+                    1.5,
+                )
+                .unwrap(),
+            ] {
+                assert_eq!(prices[0].into_parts(), prices[2].into_parts());
+                let p = prices[0];
+                assert!(
+                    (p.val - value).abs() < 5e-12
+                        && (p.d1[0] - d).abs() < 1e-11
+                        && (p.d2[0][0] - d2).abs() < 1e-10,
+                    "{k} {kind:?} {p:?} vs {value}, {d}, {d2}"
+                );
+            }
+        }
+    }
+}
+#[test]
+fn narrow_gaussian_strips_need_only_finite_discounted_legs() {
+    use ql_levy::{
+        BlackScholesLevy, lewis_levy_price_strip, try_carr_madan_fft_levy_price_strip,
+        try_cos_levy_price,
+    };
+    let m = BlackScholesLevy { sigma: 1e-14 };
+    for (r, q, kind) in [(730., 0., OptionType::Call), (0., 730., OptionType::Put)] {
+        let s = 1.;
+        for pv in [
+            try_carr_madan_fft_levy_price_strip(&m, s, &[s], r, q, 1., kind, 11, 1.5).unwrap()[0],
+            lewis_levy_price_strip(&m, s, &[s], r, q, 1., kind, 128)[0],
+            try_cos_levy_price(&m, s, s, r, q, 1., kind, 256).unwrap(),
+        ] {
+            assert_eq!(pv, 1.);
+        }
+    }
+}
+
+#[test]
+fn fourier_prices_preserve_representable_prepaid_cashflows() {
+    use ql_levy::{
+        BlackScholesLevy, CirClockParams, MomentCertifiedCosConfig, NormalInverseGaussian,
+        SatoProcess, TimeChangedLevy, lewis_levy_price_strip, try_carr_madan_fft_levy_price_strip,
+        try_cos_levy_certified_price_strip, try_cos_sato_price_strip_simd,
+        try_cos_tclp_price_strip,
+    };
+
+    fn check<M: LevyModel<f64> + Copy>(model: M) {
+        let cfg = MomentCertifiedCosConfig::default();
+        let kind = OptionType::Call;
+        let sato = SatoProcess::new(model, 0.5);
+        let cir = TimeChangedLevy::unleveraged(model, CirClockParams::new(1., 1., 1., 0.4));
+        let prices = |s, r| {
+            [
+                cos_levy_price(&model, s, s, r, r, 1., kind, 1024),
+                lewis_levy_price_strip(&model, s, &[s], r, r, 1., kind, 2048)[0],
+                try_carr_madan_fft_levy_price_strip(&model, s, &[s], r, r, 1., kind, 13, 1.5)
+                    .unwrap()[0],
+                try_cos_levy_certified_price_strip(&model, s, &[s], r, r, 1., kind, &cfg)
+                    .unwrap()
+                    .prices[0],
+                try_cos_sato_price_strip_simd(&sato, s, &[s], &[kind], r, r, 1., &cfg)
+                    .unwrap()
+                    .0[0],
+                try_cos_tclp_price_strip(&cir, s, &[s], r, r, 1., kind, &cfg)
+                    .unwrap()
+                    .prices[0],
+            ]
+        };
+        let expected = prices(1., 0.);
+        for (s, r) in [(1e150_f64, 800.), (1e-150, -800.)] {
+            let scale = (s.ln() - r).exp();
+            for (p, reference) in prices(s, r).into_iter().zip(expected) {
+                let ratio = p / scale / reference;
+                assert!(
+                    (ratio - 1.).abs() < 2e-10,
+                    "{} r={r} ratio={ratio}",
+                    std::any::type_name::<M>()
+                );
+            }
+        }
+    }
+
+    check(BlackScholesLevy { sigma: 0.2 });
+    check(BlackScholesLevy { sigma: 1e-6 });
+    check(NormalInverseGaussian::pure_jump(14., -3.2, 0.42));
+    check(VarianceGamma {
+        theta: 0.,
+        nu: 0.2,
+        sigma: 1e-7,
+    });
+    check(KouJumpDiffusion {
+        sigma: 0.01,
+        p_up: 0.3,
+        eta1: 10.,
+        eta2: 15.,
+        lambda_j: 0.5,
+    });
+    check(MertonJumpDiffusion {
+        sigma: 0.,
+        lambda_j: 0.5,
+        mu_j: -0.1,
+        delta_j: 0.1,
+    });
+
+    let model = BlackScholesLevy { sigma: 0.2 };
+    for (s, k, r) in [(1e-300_f64, 1e300_f64, 1382.), (1e300, 1e-300, -1382.)] {
+        let normalized_k = (k.ln() - s.ln() - r).exp();
+        for kind in [OptionType::Call, OptionType::Put] {
+            let expected = black_scholes_price(1., normalized_k, 0.2, 1., 0., 0., kind.is_call());
+            for p in [
+                cos_levy_price(&model, s, k, r, 0., 1., kind, 1024),
+                lewis_levy_price_strip(&model, s, &[k], r, 0., 1., kind, 2048)[0],
+            ] {
+                assert!((p / s - expected).abs() < 2e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn fourier_common_rate_shift_preserves_discount_jets() {
+    use ql_levy::{BlackScholesLevy, lewis_levy_price_strip, try_carr_madan_fft_levy_price_strip};
+    let c = Dual2::<1>::from_value;
+    let model = BlackScholesLevy { sigma: c(0.2) };
+    for (spot, rate) in [(1e150, 800.), (1e-150, -800.)] {
+        let s = c(spot);
+        let r = Dual2::variable(rate, 0);
+        let call = OptionType::Call;
+        for price in [
+            cos_levy_price(&model, s, s, r, r, c(1.), call, 512),
+            lewis_levy_price_strip(&model, s, &[s], r, r, c(1.), call, 1024)[0],
+            try_carr_madan_fft_levy_price_strip(&model, s, &[s], r, r, c(1.), call, 12, 1.5)
+                .unwrap()[0],
+        ] {
+            assert!(price.val > 0.);
+            assert!((price.d1[0] / price.val + 1.).abs() < 1e-12);
+            assert!((price.d2[0][0] / price.val - 1.).abs() < 1e-12);
         }
     }
 }

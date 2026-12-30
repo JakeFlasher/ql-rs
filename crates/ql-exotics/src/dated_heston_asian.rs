@@ -1,7 +1,9 @@
 //! Discrete fixed- and floating-strike geometric Asians on a price index.
-use crate::dated_heston_forward_start::log_ratio;
+use crate::asian::fixing_log_ratio;
 use crate::{DatedForwardStartError, HestonEquityMarket, dated_heston_forward_start::per_unit};
+use ql_ad::ScaledJetCoeff as Wide;
 use ql_instruments::{DatedEquityIndex, EquityFixings, EquityReturnType, OptionType};
+use ql_math::scaled_math::log_ratio;
 use ql_models::{
     ForwardStartError, ForwardStartIntegration, GeometricHestonAsian, GeometricHestonAverageStrike,
 };
@@ -135,22 +137,21 @@ impl DatedGeometricHestonAsian {
                 0.
             } else {
                 let terminal = if self.exercise <= t {
-                    market.observation(t, self.exercise, history)?
+                    Wide::from_f64(market.observation(t, self.exercise, history)?)
                 } else {
                     if !(market.spot > 0. && market.spot.is_finite()) {
                         return Err(DatedForwardStartError::InvalidTerms);
                     }
-                    market.spot
-                        * (market.dividends.relative_discount(t, self.exercise)?
-                            / market.funding.relative_discount(t, self.exercise)?)
+                    Wide::from_f64(market.spot)
+                        * market.dividends.relative_discount(t, self.exercise)?
+                        / market.funding.relative_discount(t, self.exercise)?
                 };
-                self.notional
-                    * (terminal
-                        * if self.payment == t {
-                            1.
-                        } else {
-                            market.funding.relative_discount(t, self.payment)?
-                        })
+                let df = if self.payment == t {
+                    1.
+                } else {
+                    market.funding.relative_discount(t, self.payment)?
+                };
+                (terminal * df * self.notional).to_f64()
             };
             if !price.is_finite() {
                 return Err(ForwardStartError::Numerical.into());
@@ -171,22 +172,13 @@ impl DatedGeometricHestonAsian {
             Payoff::Floating(_) if market.spot.is_finite() && market.spot > 0. => market.spot,
             _ => return Err(DatedForwardStartError::InvalidTerms),
         };
-        let mut sum = 0.;
-        let mut rem = 0.;
-        // Normalize to strike before averaging. A product of perfectly ordinary
-        // fixings can overflow, and log(S)−log(K) loses a nearly ATM fixing.
+        // Normalize to the exercise anchor before averaging. A small
+        // residual can be entirely due to the second-order log terms.
+        let mut sum = Wide::ZERO;
         for &d in &self.fixings[..known] {
-            let s = market.observation(t, d, history)?;
-            let l = log_ratio(s, anchor);
-            let next = sum + l;
-            rem += if sum.abs() >= l.abs() {
-                (sum - next) + l
-            } else {
-                (l - next) + sum
-            };
-            sum = next;
+            sum = sum + fixing_log_ratio(market.observation(t, d, history)?, anchor);
         }
-        let log_sum = sum + rem;
+        let log_sum = sum.to_f64();
         let df = if t == self.payment {
             1.
         } else {
@@ -209,8 +201,8 @@ impl DatedGeometricHestonAsian {
                 }
                 Payoff::Floating(k) => (-k).mul_add(average, anchor),
             };
-            let price =
-                (if self.side.is_call() { diff } else { -diff }).max(0.) * df * self.notional;
+            let payoff = (if self.side.is_call() { diff } else { -diff }).max(0.);
+            let price = (Wide::from_f64(payoff) * df * self.notional).to_f64();
             if !price.is_finite() || !(average.is_finite() && average > 0.) {
                 return Err(ForwardStartError::Numerical.into());
             }
@@ -235,19 +227,14 @@ impl DatedGeometricHestonAsian {
                 return Err(DatedForwardStartError::InvalidTerms);
             }
             fixing_times.push(time);
-            carries.push(
-                log_spot_strike
-                    + log_ratio(
-                        market.dividends.relative_discount(t, d)?,
-                        market.funding.relative_discount(t, d)?,
-                    ),
-            );
+            carries.push(log_spot_strike + market.carry(t, d)?.2);
         }
-        let scale = anchor * self.notional;
+        // Model times can coincide on different funding dates. Price in
+        // forward units and discount the cash and its integration error once.
+        let scale = Wide::from_f64(anchor) * self.notional * df;
         let cfg = per_unit(integration, scale)?;
         let expiry_time = years(self.exercise);
         let payment_time = years(self.payment);
-        let discount_expiry = market.funding.relative_discount(t, self.exercise)?;
         let call = self.side.is_call();
         let v = match self.payoff {
             Payoff::Fixed(_) => GeometricHestonAsian {
@@ -256,8 +243,8 @@ impl DatedGeometricHestonAsian {
                 strike: 1.,
                 expiry_time,
                 payment_time,
-                discount_expiry,
-                discount_payment: df,
+                discount_expiry: 1.,
+                discount_payment: 1.,
                 observed_count: known,
                 observed_log_sum: log_sum,
                 fixing_times: &fixing_times,
@@ -267,14 +254,11 @@ impl DatedGeometricHestonAsian {
             Payoff::Floating(multiplier) => GeometricHestonAverageStrike {
                 spot: 1.,
                 multiplier,
-                terminal_log_carry: log_ratio(
-                    market.dividends.relative_discount(t, self.exercise)?,
-                    discount_expiry,
-                ),
+                terminal_log_carry: market.carry(t, self.exercise)?.2,
                 expiry_time,
                 payment_time,
-                discount_expiry,
-                discount_payment: df,
+                discount_expiry: 1.,
+                discount_payment: 1.,
                 observed_count: known,
                 observed_log_sum: log_sum,
                 fixing_times: &fixing_times,
@@ -283,9 +267,9 @@ impl DatedGeometricHestonAsian {
             .price(&market.params, call, cfg)?,
         };
         let (price, mean, err) = (
-            v.price * scale,
+            (scale * v.price).to_f64(),
             v.mean_average * anchor,
-            v.estimated_error * scale,
+            (scale * v.estimated_error).to_f64(),
         );
         if !(price.is_finite() && mean.is_finite() && err.is_finite()) {
             return Err(ForwardStartError::Numerical.into());

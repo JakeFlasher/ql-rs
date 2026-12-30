@@ -536,6 +536,37 @@ fn fd_ext_ou_jump_vanilla_swing_and_storage_parity_and_monotonicity() {
         "vanilla put {put_eur} vs QuantLib C++ 9.46890019517978"
     );
 
+    // The full jump grid uses a finite tail. Check the exact reductions
+    // independently against the discounted forward difference.
+    let df = (-0.1 * t_mat).exp();
+    for (lambda, k) in [(0., 30.), (kluge.jump_intensity, 0.)] {
+        let p = ExtOuWithJumpsParams {
+            jump_intensity: lambda,
+            ..kluge
+        };
+        let call = price_fd_ext_ou_jump_vanilla(
+            &p,
+            &FdExtOuJumpVanillaSpec {
+                strike: k,
+                ..call_spec.clone()
+            },
+        )
+        .unwrap();
+        let put = price_fd_ext_ou_jump_vanilla(
+            &p,
+            &FdExtOuJumpVanillaSpec {
+                strike: k,
+                ..put_spec.clone()
+            },
+        )
+        .unwrap();
+        let expected = (p.forward_price(t_mat, 0.).unwrap() - k) * df;
+        assert!(
+            (call - put - expected).abs() < 2e-13,
+            "{call} {put} {expected}"
+        );
+    }
+
     let mut put_amer_spec = put_spec.clone();
     put_amer_spec.exercise = FdExerciseStyle::American {
         start_time: 0.0,
@@ -713,4 +744,1186 @@ fn fd_ext_ou_jump_vanilla_swing_and_storage_parity_and_monotonicity() {
     let v_jump_pos = price_fd_ext_ou_jump_storage(&jump_active, &loose_ratchet, 12).unwrap();
     assert!((v_jump0 - v_loose).abs() < 1e-6);
     assert!(v_jump_pos > v_jump0);
+}
+
+fn flat_power_model() -> KlugeExtOuParams {
+    let power = ExtOuWithJumpsParams::new(0., 0., 1., 0., 0., 1., 0., 2.);
+    KlugeExtOuParams::new(power, power.ou_params(), 0.)
+}
+
+#[test]
+fn fd_contractual_dates_apply_each_right_once_even_close_to_a_grid_step() {
+    let model = flat_power_model();
+    for (times, steps) in [
+        (vec![0., 1e-8], 10),
+        (vec![0.5 - 2e-13, 1.], 2),
+        (vec![1. - 5e-14, 1.], 1),
+    ] {
+        let shape = Some(vec![(times[0], 2_f64.ln()), (times[1], 3_f64.ln())]);
+        let mut st = FdExtOuStorageSpec::vanilla_storage(times.clone(), 10., 10., 1., 0.);
+        st.t_grid = steps;
+        st.x_grid = 3;
+        st.liquidate_terminal_inventory = false;
+        st.shape = shape.clone();
+        let sw = FdExtOuJumpSwingSpec {
+            option_type: OptionType::Call,
+            payoff_style: SwingPayoffStyle::Forward,
+            strike: 0.,
+            exercise_times: times,
+            min_exercises: 2,
+            max_exercises: 2,
+            discount_rate: 0.,
+            shape,
+            t_grid: steps,
+            x_grid: 3,
+            y_grid: 3,
+            scheme: FdSchemeConfig::default(),
+        };
+        for price in [
+            price_fd_ext_ou_storage(&model.gas, &st).unwrap(),
+            price_fd_ext_ou_jump_storage(&model.power, &st, 3).unwrap(),
+            price_fd_ext_ou_jump_swing(&model.power, &sw).unwrap(),
+        ] {
+            assert!((price - 5.).abs() < 1e-12, "steps {steps} price {price}");
+        }
+    }
+}
+
+#[test]
+fn fd_storage_respects_the_actual_opening_inventory_on_coarse_grids() {
+    let model = flat_power_model();
+    let mut st = FdExtOuStorageSpec::vanilla_storage(vec![0.], 10., 2.5, 3., 0.);
+    st.inventory_grid = Some(2);
+    st.x_grid = 3;
+    st.liquidate_terminal_inventory = false;
+    for load in [0., 1., 2.5, 3., 3.2, 9.] {
+        st.initial_load = load;
+        for price in [
+            price_fd_ext_ou_storage(&model.gas, &st).unwrap(),
+            price_fd_ext_ou_jump_storage(&model.power, &st, 3).unwrap(),
+        ] {
+            assert_eq!(price, load.min(3.));
+        }
+    }
+}
+
+#[test]
+fn vpp_ramp_limits_are_reachable_in_physical_mw() {
+    for ramp in [3., 2., 0.2, 0.1] {
+        let mut spec = VppSpec::new(1., 1., 11., 1, 1, 0., 0.);
+        spec.max_ramp_rate = Some(ramp);
+        spec.initial_state = Some((false, 1));
+        let out = price_vpp_intrinsic_dp(&spec, &[2.; 3], &[1.; 3], 0.).unwrap();
+        assert_eq!(out.dispatch_mw, [1., 1. + ramp, 1. + 2. * ramp]);
+        assert_eq!(out.n_starts_used, 1);
+        assert!((out.value - (3. + 3. * ramp)).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn vpp_discounting_uses_the_same_custom_dates_for_intrinsic_and_stochastic_value() {
+    let spec = VppSpec::new(1., 1., 1., 1, 1, 0., 0.);
+    let times = vec![0.25, 1.];
+    for method in [
+        VppStochasticMethod::default(),
+        VppStochasticMethod::RegressionMc {
+            n_calibration_paths: 32,
+            n_pricing_paths: 64,
+            polynomial_order: 2,
+            seed: 42,
+        },
+    ] {
+        let config = VppKlugeGridConfig {
+            method,
+            custom_exercise_times: Some(times.clone()),
+            custom_shapes: None,
+        };
+        let out = price_vpp_kluge_stochastic(
+            &spec,
+            &flat_power_model(),
+            &[2., 3.],
+            &[1.; 2],
+            0.1,
+            &config,
+        )
+        .unwrap();
+        assert!((out.total_value - ((-0.025f64).exp() + 2. * (-0.1f64).exp())).abs() < 1e-14);
+        assert_eq!(out.intrinsic_value, out.total_value);
+        assert_eq!(out.extrinsic_value, 0.);
+    }
+}
+
+#[test]
+fn exact_ou_steps_reproduce_the_affine_mean_and_the_calibrated_strip() {
+    let mut model = flat_power_model();
+    model.gas = ExtendedOuParams::new(1., 1000., 0., 1.);
+    model.gas.discretization = ExtendedOuDiscretization::GaussLobatto;
+    assert!((model.gas.expectation(0., 1., 1.) - 1.).abs() < 1e-14);
+    model.gas.ou_slope = 1.;
+    model.gas.kappa = 2.;
+    let times = [0.5, 1.];
+    for mode in [
+        ExtendedOuDiscretization::GaussLobatto,
+        ExtendedOuDiscretization::MidPoint,
+        ExtendedOuDiscretization::Trapezoidal,
+    ] {
+        model.gas.discretization = mode;
+        let (p, g) = model.calibrate_shapes(&times, &[2.; 2], &[1.; 2]).unwrap();
+        let sim = model.simulate_paths(&times, &p, &g, 1, 42).unwrap();
+        for [_, gas] in &sim.spot_paths[0] {
+            assert!((gas - 1.).abs() < 2e-15, "{mode:?} {gas}");
+        }
+    }
+}
+
+#[test]
+fn power_jump_distribution_keeps_small_quantiles_and_extreme_laplace_arguments() {
+    let g = GemanRoncoroniParams {
+        x0: 0.,
+        alpha: 0.,
+        beta: 0.,
+        gamma: 0.,
+        delta: 0.,
+        eps: 0.,
+        zeta: 0.,
+        delta_threshold: 0.,
+        k: 1.,
+        tau: 0.,
+        sig2: 0.,
+        a: 0.,
+        b: 0.,
+        theta1: 1.,
+        theta2: 1.,
+        theta3: 1e-18,
+        psi: 1.,
+    };
+    for u in [0.1, 0.5, 0.9] {
+        assert!((g.sample_jump_magnitude(u) - u).abs() < 2e-16);
+    }
+    let p = ExtOuWithJumpsParams::new(0., 0., 0., 0., 0., 50., 1., 2.);
+    let expected = (2. + 1e20 * (-50f64).exp()).ln() / 50. - (2. + 1e20_f64).ln() / 50.;
+    assert!((p.spike_laplace_log(-1e20, 1.).unwrap() - expected).abs() < 2e-15);
+}
+
+#[test]
+fn oversized_power_grids_and_nonfinite_results_are_typed_errors() {
+    let model = flat_power_model();
+    let mut spec = VppSpec::new(1., 1., 2., 1, 1, 0., 0.);
+    spec.max_starts = Some(usize::MAX);
+    assert!(price_vpp_intrinsic_dp(&spec, &[1.], &[1.], 0.).is_err());
+    let mut st = FdExtOuStorageSpec::vanilla_storage(vec![1.], 10., 1., 1., 0.);
+    st.inventory_grid = Some(usize::MAX);
+    assert!(price_fd_ext_ou_storage(&model.gas, &st).is_err());
+    assert!(price_fd_ext_ou_jump_storage(&model.power, &st, usize::MAX).is_err());
+    assert!(
+        model
+            .power
+            .simulate_terminal(1., 0., usize::MAX, 42)
+            .is_err()
+    );
+    assert!(model.gas.forward_price(1., 1000.).is_err());
+    assert!(model.power.simulate_terminal(1., 1000., 2, 42).is_err());
+    let mut sw = FdExtOuJumpVanillaSpec::european(OptionType::Call, 1., 1., 0.);
+    sw.scheme.theta = f64::NAN;
+    assert!(price_fd_ext_ou_jump_vanilla(&model.power, &sw).is_err());
+}
+
+#[test]
+fn vpp_breakpoint_dispatch_matches_exhaustive_hourly_schedules() {
+    // Four hours, integral bounds and linear payoffs suffice for an integer optimum.
+    let mut spec = VppSpec::new(1., 1., 6., 2, 1, 1., 1.);
+    spec.max_ramp_rate = Some(2.);
+    spec.max_starts = Some(1);
+    for on in [false, true] {
+        spec.initial_state = Some((on, 1));
+        for n in 0..81 {
+            let power =
+                std::array::from_fn::<_, 4, _>(|t| [0., 2., 6.][(n / 3usize.pow(t as u32)) % 3]);
+            let mut best = f64::NEG_INFINITY;
+            for k in 0..2401 {
+                let mut prev = if on { -1_i32 } else { 0 };
+                let mut starts = 0;
+                let mut cash = 0.;
+                for (i, &p) in power.iter().enumerate() {
+                    let level = (k / 7_i32.pow(i as u32)) % 7;
+                    if prev == 0 && level > 0 {
+                        starts += 1;
+                        if level != 1 || starts > 1 {
+                            break;
+                        }
+                        cash -= 3.;
+                    } else if prev != 0 && level == 0 {
+                        if prev != 1 || (i == 1 && !on) || i == 0 {
+                            break;
+                        }
+                        if i >= 2 && (k / 7_i32.pow((i - 2) as u32)) % 7 == 0 {
+                            break;
+                        }
+                    } else if prev > 0 && (prev - level).abs() > 2 {
+                        break;
+                    }
+                    prev = level;
+                    cash += f64::from(level) * (p - 2.);
+                    if i == 3 {
+                        best = best.max(cash);
+                    }
+                }
+            }
+            let out = price_vpp_intrinsic_dp(&spec, &power, &[2.; 4], 0.).unwrap();
+            assert_eq!(out.value, best, "{power:?} on={on}");
+            assert_eq!(out.expected_cashflow, best);
+        }
+    }
+}
+
+#[test]
+fn flat_kluge_spread_greeks_are_independent_of_the_unused_grid() {
+    let power = ExtOuWithJumpsParams::new(0., 0., 0., 0., 0., 0., 0., 2.);
+    let model = KlugeExtOuParams::new(power, power.ou_params(), 0.);
+    let engine = FdKlugeExtOuSpreadEngine::new();
+    for n in [2, 3, 4, 10, 11, 20] {
+        let spec = FdKlugeExtOuSpreadSpec::european(OptionType::Call, 0.5, 0., 0.5, 0.)
+            .with_grids(5, n, 11, n);
+        let price = engine.price(&model, &spec).unwrap();
+        assert_eq!(price.npv, 0.5);
+        assert_eq!([price.d_dx0, price.d_dy0, price.d_du0], [1., 1., -0.5]);
+    }
+}
+
+#[test]
+fn immediate_kluge_spread_checks_unrepresentable_price_and_derivatives() {
+    let mut spec = FdKlugeExtOuSpreadSpec::european(OptionType::Call, 0.5, 0., 0., 0.);
+    spec.power_shape = Some(vec![(0., 1000.)]);
+    assert!(
+        FdKlugeExtOuSpreadEngine::new()
+            .price(&flat_power_model(), &spec)
+            .is_err()
+    );
+}
+
+#[test]
+fn standardized_log_moments_do_not_depend_on_the_log_price_unit() {
+    for sigma in [0.1, 1e-100, 1e-200] {
+        let power = ExtOuWithJumpsParams::new(0., 0., 0., sigma, 0., 0., 0., 1e-300);
+        let out = power.log_spot_moments(1., 0.).unwrap();
+        assert_eq!(out.std_dev, sigma);
+        assert_eq!(out.skewness, 0.);
+        assert_eq!(out.excess_kurtosis, 0.);
+    }
+    for eta in [2., 1e100, 1e200] {
+        let power = ExtOuWithJumpsParams::new(0., 0., 0., 0., 0., 0., 1., eta);
+        let out = power.log_spot_moments(1., 0.).unwrap();
+        assert!((out.std_dev * eta - 2_f64.sqrt()).abs() < 2e-15);
+        assert!((out.skewness - 3. / 2_f64.sqrt()).abs() < 5e-15);
+        assert!((out.excess_kurtosis - 6.).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn returning_power_and_stored_inventory_follow_the_exact_forward() {
+    for sigma in [0., 1e-14, 0.01] {
+        let p = ExtOuWithJumpsParams::new(3., 0.4, 1., sigma, 0., 2., 0., 3.);
+        let df = (-0.05_f64).exp();
+        let f = p.forward_price(1., 0.).unwrap();
+        let k = f;
+        let spec = FdExtOuJumpVanillaSpec::european(OptionType::Call, k, 1., 0.05);
+        let price = price_fd_ext_ou_jump_vanilla(&p, &spec).unwrap();
+        let control = ql_vol::black76_price(f, k, p.ou_params().std_deviation(1.), 1., df, true);
+        assert!((price - control).abs() < 2e-14, "{sigma} {price} {control}");
+        let mut st = FdExtOuStorageSpec::vanilla_storage(vec![1.], 2., 1., 0., 0.05);
+        let inventory = price_fd_ext_ou_jump_storage(&p, &st, 8).unwrap();
+        let gas = price_fd_ext_ou_storage(&p.ou_params(), &st).unwrap();
+        assert!((inventory - f * df).abs() < 1e-12, "{sigma} {inventory}");
+        assert!(
+            (gas - p.ou_params().forward_price(1., 0.).unwrap() * df).abs() < 1e-12,
+            "{sigma} {gas}"
+        );
+        st.liquidate_terminal_inventory = false;
+        assert_eq!(price_fd_ext_ou_jump_storage(&p, &st, 8).unwrap(), 0.);
+    }
+}
+
+#[test]
+fn zero_volatility_storage_swing_and_dispatch_use_the_observed_path() {
+    let p = ExtOuWithJumpsParams::new(3., 0.4, 1., 0., 0., 2., 0., 3.);
+    let times = vec![0.1, 0.4, 1.];
+    let mut cash: Vec<_> = times
+        .iter()
+        .map(|&t| (p.forward_price(t, 0.).unwrap() - 5.) * (-0.05 * t).exp())
+        .collect();
+    cash.sort_by(|x, y| y.total_cmp(x));
+    let swing = FdExtOuJumpSwingSpec {
+        option_type: OptionType::Call,
+        payoff_style: SwingPayoffStyle::Forward,
+        strike: 5.,
+        exercise_times: times.clone(),
+        min_exercises: 1,
+        max_exercises: 2,
+        discount_rate: 0.05,
+        shape: None,
+        t_grid: 1,
+        x_grid: 3,
+        y_grid: 2,
+        scheme: FdSchemeConfig::default(),
+    };
+    let v = price_fd_ext_ou_jump_swing(&p, &swing).unwrap();
+    assert!((v - cash[0] - cash[1]).abs() < 1e-12, "{v} {cash:?}");
+    let mut storage = FdExtOuStorageSpec::vanilla_storage(times, 2., 2., 1., 0.05);
+    storage.withdrawal_cost = 5.;
+    storage.liquidate_terminal_inventory = false;
+    assert!((price_fd_ext_ou_jump_storage(&p, &storage, 2).unwrap() - v).abs() < 1e-12);
+
+    let m = KlugeExtOuParams::new(p, ExtendedOuParams::new(0., 1., 0., 0.), 0.);
+    let plant = VppSpec::new(1., 1., 1., 1, 1, 0., 0.);
+    let expected = (p.forward_price(1., 0.).unwrap() - 1.) * (-0.05_f64).exp();
+    for method in [
+        VppStochasticMethod::default(),
+        VppStochasticMethod::RegressionMc {
+            n_calibration_paths: 32,
+            n_pricing_paths: 64,
+            polynomial_order: 3,
+            seed: 7,
+        },
+    ] {
+        let r = price_vpp_kluge_stochastic(
+            &plant,
+            &m,
+            &[2.],
+            &[1.],
+            0.05,
+            &VppKlugeGridConfig {
+                method,
+                custom_exercise_times: Some(vec![1.]),
+                custom_shapes: Some((vec![(1., 0.)], vec![(1., 0.)])),
+            },
+        )
+        .unwrap();
+        assert!((r.total_value - expected).abs() < 1e-12, "{r:?}");
+        assert_eq!(r.intrinsic_value, (-0.05_f64).exp());
+    }
+}
+
+#[test]
+fn lognormal_spark_spread_matches_forward_parity_and_factor_risk() {
+    for sigma in [0., 1e-14, 0.01, 0.35] {
+        let p = ExtOuWithJumpsParams::new(3., 0.4, 1., sigma, 0., 2., 0., 3.);
+        let g = ExtendedOuParams::new(0., 0.7, sigma * 0.6, 0.3);
+        let m = KlugeExtOuParams::new(p, g, -0.5);
+        let spec = FdKlugeExtOuSpreadSpec::european(OptionType::Call, 1.5, 0.1, 1., 0.05)
+            .with_grids(12, 21, 15, 7);
+        let engine = FdKlugeExtOuSpreadEngine::new();
+        let call = engine.price(&m, &spec).unwrap();
+        let put = engine
+            .price(
+                &m,
+                &FdKlugeExtOuSpreadSpec {
+                    option_type: OptionType::Put,
+                    ..spec
+                },
+            )
+            .unwrap();
+        let fp = p.forward_price(1., 0.).unwrap();
+        let fg = 1.5 * g.forward_price(1., 0.).unwrap();
+        let df = (-0.05_f64).exp();
+        for (lhs, rhs) in [
+            (call.npv - put.npv, (fp - fg - 0.1) * df),
+            (call.d_dx0 - put.d_dx0, fp * (-p.alpha).exp() * df),
+            (call.d_dy0 - put.d_dy0, fp * (-p.beta).exp() * df),
+            (call.d_du0 - put.d_du0, -fg * (-g.kappa).exp() * df),
+        ] {
+            assert!((lhs - rhs).abs() < 1e-10, "{sigma} {lhs} vs {rhs}");
+        }
+    }
+}
+
+#[test]
+fn positive_spike_moments_are_required_only_for_exposed_payoffs() {
+    let mut p = ExtOuWithJumpsParams::new(0., 0., 1., 0.2, 0., 5., 1., 1.);
+    let call = FdExtOuJumpVanillaSpec::european(OptionType::Call, 0., 1., 0.);
+    assert!(matches!(
+        price_fd_ext_ou_jump_vanilla(&p, &call),
+        Err(CommodityError::InvalidInput(_))
+    ));
+    let put = FdExtOuJumpVanillaSpec {
+        option_type: OptionType::Put,
+        strike: 1.,
+        ..call.clone()
+    };
+    let capped = price_fd_ext_ou_jump_vanilla(&p, &put).unwrap();
+    assert!((0. ..=1.).contains(&capped));
+    let mut storage = FdExtOuStorageSpec::vanilla_storage(vec![1.], 2., 1., 0., 0.);
+    assert!(price_fd_ext_ou_jump_storage(&p, &storage, 8).is_err());
+    storage.liquidate_terminal_inventory = false;
+    assert_eq!(price_fd_ext_ou_jump_storage(&p, &storage, 8).unwrap(), 0.);
+    let mut sw = FdExtOuJumpSwingSpec {
+        option_type: OptionType::Put,
+        payoff_style: SwingPayoffStyle::Forward,
+        strike: 0.25,
+        exercise_times: vec![0., 1.],
+        min_exercises: 1,
+        max_exercises: 1,
+        discount_rate: 0.,
+        shape: None,
+        t_grid: 8,
+        x_grid: 11,
+        y_grid: 8,
+        scheme: FdSchemeConfig::default(),
+    };
+    // A compulsory forward put left to the future would have an infinite expected loss.
+    assert!((price_fd_ext_ou_jump_swing(&p, &sw).unwrap() + 0.75).abs() < 1e-10);
+    sw.exercise_times.remove(0);
+    assert!(matches!(
+        price_fd_ext_ou_jump_swing(&p, &sw),
+        Err(CommodityError::InvalidInput(_))
+    ));
+    sw.min_exercises = 0;
+    assert!(price_fd_ext_ou_jump_swing(&p, &sw).is_ok());
+    storage.max_withdrawal_rate = 1.;
+    storage.initial_load = 0.;
+    assert_eq!(price_fd_ext_ou_jump_storage(&p, &storage, 8).unwrap(), 0.);
+    storage.exercise_times.insert(0, 0.);
+    storage.max_injection_rate = 1.;
+    assert!(matches!(
+        price_fd_ext_ou_jump_storage(&p, &storage, 8),
+        Err(CommodityError::InvalidInput(_))
+    ));
+    p.eta = 1.005;
+    assert!(
+        (price_fd_ext_ou_jump_vanilla(&p, &call).unwrap() - p.forward_price(1., 0.).unwrap()).abs()
+            < 1e-13
+    );
+}
+
+#[test]
+fn spike_grid_converges_to_the_no_decay_forward() {
+    // At beta=0 the log spike is a sum of Poisson-many positive
+    // exponentials. With K=0.5 the call is always in the money.
+    let f = (1_f64 / 1.1).exp();
+    let mut previous = f64::INFINITY;
+    for steps in [8, 32, 128] {
+        let p = ExtOuWithJumpsParams::new(0., 0., 1., 0., 0., 0., 1., 2.1);
+        let mut s = FdExtOuJumpVanillaSpec::european(OptionType::Call, 0.5, 1., 0.);
+        s.t_grid = steps;
+        s.x_grid = 3;
+        s.y_grid = 16;
+        let value = price_fd_ext_ou_jump_vanilla(&p, &s).unwrap();
+        for beta in [1e-14, 1e-310] {
+            let tiny =
+                price_fd_ext_ou_jump_vanilla(&ExtOuWithJumpsParams { beta, ..p }, &s).unwrap();
+            assert!((value - tiny).abs() < 1e-10, "{value} {tiny}");
+        }
+        let error = (value - (f - 0.5)).abs();
+        assert!(error < previous, "{value}");
+        previous = error;
+    }
+    assert!(previous < 3e-5, "{previous}");
+}
+
+#[test]
+fn spike_grid_sensitivities_follow_bermudan_exercise() {
+    let power = ExtOuWithJumpsParams::new(0.5, 0.4, 1.3, 0.25, 0., 0.07, 0.6, 2.1);
+    let model = KlugeExtOuParams::new(power, ExtendedOuParams::new(0.1, 0.4, 0.4, 0.), 0.5);
+    let spec = FdKlugeExtOuSpreadSpec {
+        exercise: FdExerciseStyle::Bermudan {
+            exercise_times: vec![0.25, 0.75],
+        },
+        ..FdKlugeExtOuSpreadSpec::european(OptionType::Call, 1.5, 0.2, 0.75, 0.05)
+            .with_grids(10, 11, 8, 7)
+    };
+    let value = FdKlugeExtOuSpreadEngine::new()
+        .price(&model, &spec)
+        .unwrap();
+    // With nonnegative strike and heat rate each exercise is bounded
+    // by power alone, and stopping is bounded by the strip.
+    let strip: f64 = [0.25, 0.75]
+        .into_iter()
+        .map(|t| power.forward_price(t, 0.).unwrap() * (-0.05 * t).exp())
+        .sum();
+    assert!((0. ..=strip).contains(&value.npv), "{value:?}");
+    for (i, slope) in [value.d_dx0, value.d_dy0, value.d_du0]
+        .into_iter()
+        .enumerate()
+    {
+        let bumped = |h: f64| {
+            let mut m = model;
+            match i {
+                0 => m.power.x0 += h,
+                1 => m.power.y0 += h,
+                _ => m.gas.u0 += h,
+            }
+            price_fd_kluge_ext_ou_spread(&m, &spec).unwrap()
+        };
+        let fd = (bumped(1e-6) - bumped(-1e-6)) / 2e-6;
+        assert!((fd - slope).abs() < 1e-7, "{fd} {slope}");
+    }
+}
+
+#[test]
+fn vpp_regression_is_invariant_to_dollars_or_cents() {
+    let power = ExtOuWithJumpsParams::new(3., 0.1, 1., 0.75, 2., 4., 0.55, 3.);
+    let model = KlugeExtOuParams::new(power, ExtendedOuParams::new(2., 0.8, 0.5, 2.), 0.65);
+    let cfg = VppKlugeGridConfig {
+        method: VppStochasticMethod::RegressionMc {
+            n_calibration_paths: 256,
+            n_pricing_paths: 512,
+            polynomial_order: 5,
+            seed: 7,
+        },
+        custom_exercise_times: Some((1..=8).map(|i| i as f64 / 8.).collect()),
+        custom_shapes: None,
+    };
+    let price = |scale: f64| {
+        let p = [45., 55., 27., 14., 55., 88., 49., 37.].map(|x| x * scale);
+        let g = [24., 21., 21., 25., 30., 36., 25., 22.].map(|x| x * scale);
+        let mut plant = VppSpec::new(2., 1., 3., 3, 2, 0.4, 8. * scale);
+        plant.initial_state = Some((false, 3));
+        price_vpp_kluge_stochastic(&plant, &model, &p, &g, 0.05, &cfg)
+            .unwrap()
+            .total_value
+            / scale
+    };
+    let dollars = price(1.);
+    let cents = price(100.);
+    assert!((dollars - cents).abs() < 1e-9, "{dollars} {cents}");
+}
+
+#[test]
+fn expiry_only_swing_and_storage_have_the_vanilla_limit() {
+    let p = ExtOuWithJumpsParams::new(0.6, 0.02, 1.2, 0.7, 0.1, 0.4, 0., 3.);
+    let k = 1.5;
+    let f = p.forward_price(1., 0.).unwrap();
+    let expected = ql_vol::black76_price(
+        f,
+        k,
+        p.ou_params().std_deviation(1.),
+        1.,
+        (-0.03_f64).exp(),
+        true,
+    );
+    let swing = FdExtOuJumpSwingSpec {
+        option_type: OptionType::Call,
+        payoff_style: SwingPayoffStyle::Forward,
+        strike: k,
+        exercise_times: vec![1.],
+        min_exercises: 0,
+        max_exercises: 1,
+        discount_rate: 0.03,
+        shape: None,
+        t_grid: 1,
+        x_grid: 3,
+        y_grid: 2,
+        scheme: FdSchemeConfig::default(),
+    };
+    let mut storage = FdExtOuStorageSpec::vanilla_storage(vec![1.], 2., 2., 1., 0.03);
+    storage.withdrawal_cost = k;
+    storage.liquidate_terminal_inventory = false;
+    storage.t_grid = 1;
+    storage.x_grid = 3;
+    let sw = price_fd_ext_ou_jump_swing(&p, &swing).unwrap();
+    let st = price_fd_ext_ou_jump_storage(&p, &storage, 2).unwrap();
+    assert!(
+        (sw - expected).abs() < 1e-12 && (st - expected).abs() < 1e-12,
+        "{sw} {st} {expected}"
+    );
+}
+
+#[test]
+fn bermudan_spread_rejects_bad_intermediate_discounts() {
+    use ql_time::Date;
+    struct Bad(f64);
+    impl ql_curves::YieldTermStructure<f64> for Bad {
+        fn reference_date(&self) -> Date {
+            Date::EPOCH
+        }
+        fn discount_factor(&self, t: f64) -> f64 {
+            if t == 0.5 { self.0 } else { (-0.02 * t).exp() }
+        }
+        fn zero_rate(&self, _t: f64) -> f64 {
+            0.02
+        }
+        fn instantaneous_forward(&self, _t: f64) -> f64 {
+            0.02
+        }
+    }
+    let spec = FdKlugeExtOuSpreadSpec {
+        exercise: FdExerciseStyle::Bermudan {
+            exercise_times: vec![0.5, 1.],
+        },
+        ..FdKlugeExtOuSpreadSpec::european(OptionType::Call, 1., 0., 1., 0.)
+            .with_grids(10, 11, 7, 5)
+    };
+    for lambda in [0., 1.] {
+        let p = ExtOuWithJumpsParams::new(0.5, 0.2, 1., 0.2, 0., 4., lambda, 2.1);
+        let m = KlugeExtOuParams::new(p, ExtendedOuParams::new(0., 0., 0., 0.), 0.);
+        for bad in [0., -1., f64::NAN] {
+            let result = FdKlugeExtOuSpreadEngine::new().price_with_curve(&m, &spec, &Bad(bad));
+            assert!(matches!(result, Err(CommodityError::InvalidInput(_))));
+        }
+    }
+}
+
+#[test]
+fn vpp_regression_distinguishes_spikes_from_ou_moves_at_the_same_spot() {
+    let times = [1., 1.15];
+    let seed = 19_u64;
+    let n = 8192;
+    let cfg = VppKlugeGridConfig {
+        method: VppStochasticMethod::RegressionMc {
+            n_calibration_paths: 4096,
+            n_pricing_paths: n,
+            polynomial_order: 1,
+            seed,
+        },
+        custom_exercise_times: Some(times.to_vec()),
+        custom_shapes: None,
+    };
+    let mut plant = VppSpec::new(1., 1., 1., 2, 1, 3000., 0.);
+    plant.initial_state = Some((false, 1));
+    let gas = [0.01, 50.];
+    let power = [40., 40.];
+    let p = ExtOuWithJumpsParams::new(0., 0., 20., 2.8, 0., 0.2, 2., 4.);
+    let m = KlugeExtOuParams::new(p, ExtendedOuParams::new(0., 0., 0., 0.), 0.);
+    let result = price_vpp_kluge_stochastic(&plant, &m, &power, &gas, 0., &cfg).unwrap();
+
+    // Compare on the pricing draws with a feasible rule. Start today
+    // if two hours of expected margins pay for today's start. Otherwise
+    // decide at the last observation using the then-current margin.
+    let (ps, gs) = m.calibrate_shapes(&times, &power, &gas).unwrap();
+    let paths = m
+        .simulate_paths(
+            &times,
+            &ps,
+            &gs,
+            n,
+            seed.wrapping_add(0x7F4A_7C15_9E37_79B9),
+        )
+        .unwrap();
+    let mut value = 0.;
+    for (factors, spots) in paths.factor_paths.iter().zip(&paths.spot_paths) {
+        let now = spots[0][0] - gas[0] * (1. + plant.start_up_fuel);
+        let state = ExtOuWithJumpsParams {
+            x0: factors[0][0],
+            y0: factors[0][1],
+            ..p
+        };
+        let next = state.forward_price(times[1] - times[0], ps[1]).unwrap();
+        let start = now + next > gas[1];
+        let last = spots[1][0] - gas[1];
+        value += if start {
+            now + last
+        } else {
+            (last - gas[1] * plant.start_up_fuel).max(0.)
+        };
+    }
+    let control = value / (n as f64);
+    assert!(
+        (result.total_value - control).abs() < 0.1,
+        "{} {control}",
+        result.total_value
+    );
+}
+
+fn tolling_inputs<T: ql_ad::Real>(
+    margins: &[f64],
+    startup: f64,
+    part: f64,
+    vol: T,
+) -> (
+    BurgerMultiFuelTollingPlantSpec<T>,
+    EydelandWolyniecRampOutageVtaSpec<T>,
+) {
+    let c = T::from_f64;
+    let n = margins.len();
+    let power = margins.iter().map(|&m| c(100. + m)).collect::<Vec<_>>();
+    let fuel = vec![c(100.); n];
+    let times = (1..=n).map(|i| i as f64).collect::<Vec<_>>();
+    let plant = BurgerMultiFuelTollingPlantSpec {
+        power_forwards: power.clone(),
+        gas_forwards: fuel.clone(),
+        coal_forwards: fuel.clone(),
+        carbon_forwards: vec![c(0.); n],
+        dispatch_times: times.clone(),
+        capacity_mw: c(1.),
+        period_hours: c(1.),
+        gas_heat_rate: c(1.),
+        gas_emission_factor: c(0.4),
+        gas_vom_cost: c(0.),
+        coal_heat_rate: c(1.),
+        coal_emission_factor: c(0.8),
+        coal_vom_cost: c(0.),
+        vol_power: vol,
+        vol_gas: c(0.),
+        vol_coal: c(0.),
+        vol_carbon: c(0.),
+        rho_power_gas: c(0.),
+        rho_power_coal: c(0.),
+        rho_power_carbon: c(0.),
+        rho_gas_coal: c(0.),
+        start_up_cost: c(startup),
+        min_load_fraction: c(part),
+        part_load_heat_rate_penalty: c(0.),
+        risk_free_rate: c(0.),
+    };
+    let ramp = EydelandWolyniecRampOutageVtaSpec {
+        power_forwards: power,
+        gas_forwards: fuel,
+        spinning_reserve_prices: vec![c(0.); n],
+        dispatch_times: times.into_iter().map(c).collect(),
+        capacity_mw: c(1.),
+        block_hours: c(1.),
+        full_load_heat_rate: c(1.),
+        part_load_heat_rate: c(1.),
+        min_stable_load_fraction: c(part),
+        vom_cost_per_mwh: c(0.),
+        startup_cost: c(startup),
+        fast_ramp_penalty_cost: c(0.),
+        outage_failure_rate_lambda: c(0.),
+        outage_repair_rate_mu: c(1.),
+        spread_volatility: vol,
+        risk_free_rate: c(0.),
+    };
+    (plant, ramp)
+}
+
+#[test]
+fn signed_dispatch_cash_matches_all_three_period_schedules() {
+    for margins in [
+        [80., -80., 80.],
+        [80., -8., 80.],
+        [-5., -4., -3.],
+        [0., 0., 0.],
+        [8., -3., 12.],
+    ] {
+        for startup in [0., 5., 25.] {
+            for part in [0.25, 0.5, 1.] {
+                let (plant, mut ramp) = tolling_inputs(&margins, startup, part, 0.);
+                for penalty in [0., 3.] {
+                    ramp.fast_ramp_penalty_cost = penalty;
+                    let best = (0..27)
+                        .map(|mut policy| {
+                            let (mut value, mut previous) = (0., 0);
+                            for margin in margins {
+                                let next = policy % 3;
+                                policy /= 3;
+                                value += [0., part, 1.][next] * margin;
+                                if previous == 0 && next != 0 {
+                                    value -= startup;
+                                }
+                                if previous != 2 && next == 2 {
+                                    value -= penalty;
+                                }
+                                previous = next;
+                            }
+                            value
+                        })
+                        .fold(0., f64::max);
+                    let vta = evaluate_eydeland_wolyniec_ramp_outage_virtual_tolling(&ramp);
+                    assert_eq!(vta.steady_state_availability, 1.);
+                    assert_eq!(vta.forced_outage_penalty_cost, 0.);
+                    assert_eq!(vta.ramp_and_startup_constrained_vta_npv, best);
+                    if penalty == 0. {
+                        let burger = price_burger_multifuel_tolling_power_plant(&plant);
+                        assert_eq!(burger.tolling_plant_npv, best);
+                        assert_eq!(burger.fuel_switching_option_value, 0.);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn startup_decision_uses_observed_margin_and_gaussian_risk() {
+    use ql_ad::Dual2;
+    let vol = Dual2::<1>::variable(0.2, 0);
+    let (plant, ramp) = tolling_inputs(&[0.], 10., 0.5, vol);
+    let burger = price_burger_multifuel_tolling_power_plant(&plant);
+    let vta = evaluate_eydeland_wolyniec_ramp_outage_virtual_tolling(&ramp);
+    let density = (-0.125_f64).exp() / std::f64::consts::TAU.sqrt();
+    for p in [
+        burger.tolling_plant_npv,
+        vta.ramp_and_startup_constrained_vta_npv,
+    ] {
+        assert!((p.val - 3.955_931_148_026_120_5).abs() < 2e-13);
+        assert!((p.d1[0] - 100. * density).abs() < 2e-12);
+        assert!((p.d2[0][0] - 125. * density).abs() < 2e-11);
+    }
+    assert_eq!(burger.fuel_switching_option_value.val, 0.);
+    let (mut plant, mut ramp) = tolling_inputs(&[0.], 0., 0.5, 0.2);
+    plant.dispatch_times[0] = 0.;
+    ramp.dispatch_times[0] = 0.;
+    assert_eq!(
+        price_burger_multifuel_tolling_power_plant(&plant).tolling_plant_npv,
+        0.
+    );
+    assert_eq!(
+        evaluate_eydeland_wolyniec_ramp_outage_virtual_tolling(&ramp)
+            .ramp_and_startup_constrained_vta_npv,
+        0.
+    );
+}
+
+#[test]
+fn reserve_metrics_follow_the_selected_dispatch() {
+    let (_, mut ramp) = tolling_inputs(&[12.], 100., 0.5, 0.);
+    for reserve in [-100., 50.] {
+        ramp.spinning_reserve_prices[0] = reserve;
+        let off = evaluate_eydeland_wolyniec_ramp_outage_virtual_tolling(&ramp);
+        assert_eq!(off.ramp_and_startup_constrained_vta_npv, 0.);
+        assert_eq!(off.optimal_part_load_reserve_periods, 0);
+        assert_eq!(off.ancillary_spinning_reserve_uplift, 0.);
+    }
+    ramp.startup_cost = 0.;
+    let with_reserve = evaluate_eydeland_wolyniec_ramp_outage_virtual_tolling(&ramp);
+    assert_eq!(with_reserve.ramp_and_startup_constrained_vta_npv, 31.);
+    assert_eq!(with_reserve.ancillary_spinning_reserve_uplift, 19.);
+    assert_eq!(with_reserve.optimal_part_load_reserve_periods, 1);
+}
+
+#[test]
+fn multi_fuel_gaussian_winner_matches_conditional_integration() {
+    let (mut plant, _) = tolling_inputs(&[0.], 2.5, 0.5, 0.15);
+    plant.gas_forwards[0] = 95.;
+    plant.coal_forwards[0] = 105.;
+    plant.vol_gas = 0.08;
+    plant.vol_coal = 0.12;
+    plant.rho_power_gas = 0.2;
+    plant.rho_power_coal = -0.2;
+    plant.rho_gas_coal = 0.3;
+    let value = price_burger_multifuel_tolling_power_plant(&plant);
+    // Condition on gas margin and integrate the remaining Bachelier payoff.
+    for (got, reference) in [
+        (value.unconstrained_multifuel_npv, 10.234_344_046_399_643),
+        (value.tolling_plant_npv, 8.678_675_578_440_36),
+        (value.clean_spark_only_npv, 8.964_713_039_716_995),
+        (value.clean_dark_only_npv, 6.282_026_498_443_713),
+    ] {
+        assert!(
+            (got - reference).abs() < 5e-12,
+            "got {got}, expected {reference}"
+        );
+    }
+    assert!((value.implied_gas_vs_coal_switching_carbon_price + 25.).abs() < 1e-14);
+    std::mem::swap(
+        &mut plant.gas_emission_factor,
+        &mut plant.coal_emission_factor,
+    );
+    let reversed = price_burger_multifuel_tolling_power_plant(&plant);
+    assert!((reversed.implied_gas_vs_coal_switching_carbon_price - 25.).abs() < 1e-14);
+    plant.coal_emission_factor = plant.gas_emission_factor;
+    assert!(
+        price_burger_multifuel_tolling_power_plant(&plant)
+            .implied_gas_vs_coal_switching_carbon_price
+            .is_nan()
+    );
+}
+
+#[test]
+fn nearly_deterministic_second_fuel_keeps_the_single_fuel_lower_bound() {
+    let (mut plant, _) = tolling_inputs(&[0.], 5., 0.2, 0.);
+    plant.vol_gas = 1e-10;
+    plant.vol_coal = 0.5;
+    for coal in [110., 150.] {
+        plant.coal_forwards[0] = coal;
+        for r in [-1., -0.999, 0., 0.5, 0.999, 1.] {
+            plant.rho_gas_coal = r;
+            let v = price_burger_multifuel_tolling_power_plant(&plant);
+            let gain = v.unconstrained_multifuel_npv - v.clean_dark_only_npv;
+            assert!(
+                gain >= -1e-13 && gain <= v.clean_spark_only_npv + 1e-13,
+                "{gain} at {r}"
+            );
+            if r == 0. {
+                // To first order, gas is used when the coal margin is negative.
+                let prob = ql_ad::Real::norm_cdf((coal - 100.) / (0.5 * coal));
+                assert!((gain - prob * v.clean_spark_only_npv).abs() < 2e-13);
+            }
+        }
+    }
+}
+
+#[test]
+fn geman_roncoroni_integrated_variance_and_step_additivity() {
+    let gr = GemanRoncoroniParams {
+        x0: 0.,
+        alpha: 0.,
+        beta: 0.,
+        gamma: 0.,
+        delta: 0.,
+        eps: 0.,
+        zeta: 0.,
+        delta_threshold: 1000.,
+        k: 1.,
+        tau: 0.,
+        sig2: 0.,
+        a: 1.,
+        b: 0.,
+        theta1: 0.,
+        theta2: 0.,
+        theta3: 1.,
+        psi: 1.,
+    };
+    let expected = 0.5_f64.sqrt();
+    assert!((gr.std_deviation(0., 1.) - expected).abs() < 1e-14);
+    let evolved = gr.evolve_step(0., 0., 1., 1., 0.1, 0.2).unwrap();
+    assert!(
+        (evolved - expected).abs() < 1e-14,
+        "1-year evolve_step {evolved} vs sqrt(0.5) {expected}"
+    );
+
+    // Small-dt cancellation guard at sig2 + a == 0, t0 == 0: int_0^dt sin^2(pi*u) du ~ pi^2 * dt^3 / 3.
+    let cancel_gr = GemanRoncoroniParams {
+        sig2: 1.,
+        a: -1.,
+        ..gr
+    };
+    let dt = 1e-6;
+    let exact_small = (std::f64::consts::PI * std::f64::consts::PI * dt * dt * dt / 3.).sqrt();
+    let got_small = cancel_gr.std_deviation(0., dt);
+    assert!(
+        (got_small - exact_small).abs() / exact_small < 1e-10,
+        "small-dt std {got_small:e} vs {exact_small:e}"
+    );
+    // At a seasonal minimum a short memory leaves a small positive
+    // variance. Integrate exp(-2 theta u) sin²(pi u) over one year.
+    let theta = 1e9_f64;
+    let fast = GemanRoncoroniParams {
+        theta1: theta,
+        ..cancel_gr
+    };
+    let pi = std::f64::consts::PI;
+    let expected = pi / (2. * theta.sqrt() * theta.hypot(pi));
+    assert!((fast.std_deviation(0., 1.) / expected - 1.).abs() < 1e-13);
+    // The deviation may fit even when its square does not.
+    for scale in [1e-200, 1e200] {
+        let flat = GemanRoncoroniParams {
+            sig2: scale,
+            a: 0.,
+            ..gr
+        };
+        assert!((flat.std_deviation(0., scale) / scale - 1.).abs() < 1e-14);
+    }
+
+    // Exact Chapman-Kolmogorov variance additivity under mean reversion theta1 > 0.
+    let mr = GemanRoncoroniParams {
+        sig2: 10.,
+        a: -7.,
+        b: -0.3,
+        theta1: 35.,
+        ..gr
+    };
+    let (t0, dt1, dt2) = (0.1, 0.259, 0.441);
+    let v_tot = mr.std_deviation(t0, dt1 + dt2).powi(2);
+    let v_split = (-2. * mr.theta1 * dt2).exp() * mr.std_deviation(t0, dt1).powi(2)
+        + mr.std_deviation(t0 + dt1, dt2).powi(2);
+    assert!(
+        (v_tot - v_split).abs() / v_tot < 1e-14,
+        "CK additivity mismatch: {v_tot:e} vs {v_split:e}"
+    );
+}
+
+#[test]
+fn kluge_covariance_xu_and_correlation_survive_extreme_scales() {
+    let base = ExtOuWithJumpsParams::new(0., 0., 1., 0.4, 0., 0., 0., 2.);
+    for (alpha, sigma, dt, kappa) in [
+        (1e308, 1., 1e-310, 1e307),
+        (1e308, 1., 1e-310, 1e308),
+        (1e150, 1e100, 1e100, 1e151),
+        (1e200, 1e180, 1., 2e200),
+        (1e220, 0.5, 1., 1e100),
+    ] {
+        let p = ExtOuWithJumpsParams {
+            alpha,
+            sigma,
+            ..base
+        };
+        let m = KlugeExtOuParams::new(p, ExtendedOuParams::new(0., kappa, sigma, 0.), 0.5);
+        let cov = m.covariance_xu(dt);
+        let corr = m.effective_step_correlation(dt);
+        assert!(
+            cov.is_finite() && cov > 0.,
+            "non-finite/non-positive cov {cov:e} for ({alpha:e}, {sigma:e}, {dt:e}, {kappa:e})"
+        );
+        assert!(
+            corr.is_finite() && (0. ..=0.5 + 1e-15).contains(&corr),
+            "bad corr {corr:e} for ({alpha:e}, {sigma:e}, {dt:e}, {kappa:e})"
+        );
+    }
+
+    let huge = KlugeExtOuParams::new(
+        ExtOuWithJumpsParams {
+            alpha: 1e200,
+            sigma: 1e180,
+            ..base
+        },
+        ExtendedOuParams::new(0., 2e200, 1e180, 0.),
+        0.5,
+    );
+    let expected_cov = 0.5e160 / 3.0;
+    assert!((huge.covariance_xu(1.) - expected_cov).abs() / expected_cov < 1e-12);
+
+    let asym = KlugeExtOuParams::new(
+        ExtOuWithJumpsParams {
+            alpha: 1e220,
+            sigma: 0.5,
+            ..base
+        },
+        ExtendedOuParams::new(0., 1e100, 0.5, 0.),
+        0.5,
+    );
+    assert!((asym.effective_step_correlation(1.) - 1e-60).abs() / 1e-60 < 1e-12);
+
+    // A subnormal intermediate can be followed by a large volatility or
+    // division by a small decay factor, leaving a normal result.
+    let m = KlugeExtOuParams::new(
+        ExtOuWithJumpsParams {
+            alpha: 0.,
+            sigma: 1e-120,
+            ..base
+        },
+        ExtendedOuParams::new(0., 0., 1e300, 0.),
+        1e-200,
+    );
+    assert!((m.covariance_xu(1.) / 1e-20 - 1.).abs() < 1e-14);
+    let m = KlugeExtOuParams::new(
+        ExtOuWithJumpsParams {
+            alpha: 1e30,
+            ..base
+        },
+        ExtendedOuParams::new(0., 2e30, 1., 0.),
+        1e-300,
+    );
+    assert!((m.effective_step_correlation(1.) / m.rho - 2. * 2f64.sqrt() / 3.).abs() < 1e-14);
+}
+
+#[test]
+fn pure_jump_fd_puts_remain_non_negative_and_bounded() {
+    let base = ExtOuWithJumpsParams::new(0., 0., 1., 0., 0., 0., 0., 2.);
+    for (beta, lambda, eta) in [
+        (0., 1., 1.005),
+        (0., 1., 1.1),
+        (0., 10., 1.5),
+        (10., 5., 1.1),
+        (0., 20., 5.),
+        (50., 50., 2.),
+        (0., 700., 1.005),
+    ] {
+        let p = ExtOuWithJumpsParams {
+            jump_intensity: lambda,
+            beta,
+            eta,
+            ..base
+        };
+        let mut spec = FdExtOuJumpVanillaSpec::european(OptionType::Put, 1.5, 1., 0.);
+        spec.x_grid = 3;
+        spec.y_grid = 16;
+        spec.t_grid = 5;
+        for sigma in [0., 1e-10] {
+            let put =
+                price_fd_ext_ou_jump_vanilla(&ExtOuWithJumpsParams { sigma, ..p }, &spec).unwrap();
+            assert!(
+                (0. ..=1.5).contains(&put),
+                "put out of bounds [0, 1.5]: {put} for ({sigma}, {beta}, {lambda}, {eta})"
+            );
+        }
+    }
+
+    // Deep ITM pure-jump put must stay bounded in [0, K] without tail extrapolation blowup.
+    let deep_p = ExtOuWithJumpsParams {
+        jump_intensity: 1.,
+        beta: 0.,
+        eta: 1.1,
+        ..base
+    };
+    let mut deep_spec = FdExtOuJumpVanillaSpec::european(OptionType::Put, 1e6, 1., 0.);
+    deep_spec.x_grid = 3;
+    deep_spec.y_grid = 16;
+    deep_spec.t_grid = 5;
+    for sigma in [0., 1e-10] {
+        let p = ExtOuWithJumpsParams { sigma, ..deep_p };
+        let deep_put = price_fd_ext_ou_jump_vanilla(&p, &deep_spec).unwrap();
+        assert!(
+            (0. ..=1e6).contains(&deep_put),
+            "deep-ITM put {deep_put:e} out of bounds [0, 1e6]"
+        );
+    }
+}
+
+#[test]
+fn no_decay_put_keeps_the_rare_exercise_tail() {
+    // Independent Poisson/Erlang sum with 130 decimal digits. For n
+    // jumps integrate (K-exp(y)) against Gamma(n, eta) up to log K.
+    let spec = FdExtOuJumpVanillaSpec::european(OptionType::Put, 1.01, 1., 0.);
+    for (lambda, eta, expected) in [
+        (10., 1., 4.76925819904729e-7),
+        (700., 1., 1.1721716510946228e-305),
+        (700., 2., 6.324067272947183e-305),
+    ] {
+        let power = ExtOuWithJumpsParams::new(0., 0., 1., 0., 0., 0., lambda, eta);
+        let put = price_fd_ext_ou_jump_vanilla(&power, &spec).unwrap();
+        let model = KlugeExtOuParams::new(power, power.ou_params(), 0.);
+        let spread = FdKlugeExtOuSpreadSpec::european(OptionType::Put, 0., spec.strike, 1., 0.);
+        let one_leg = price_fd_kluge_ext_ou_spread(&model, &spread).unwrap();
+        for price in [put, one_leg] {
+            let upper = (spec.strike - 1.) * (-lambda * spec.strike.powf(-eta)).exp();
+            assert!(price <= upper);
+            assert!(
+                (price / expected - 1.).abs() < 1e-11,
+                "{lambda} {eta} {price:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn large_jump_cfl_respects_the_moment_bounds_or_returns_a_work_error() {
+    let power = ExtOuWithJumpsParams::new(0., 0., 1., 0.04, 0., 10., 700., 70.);
+    let mut spec = FdExtOuJumpVanillaSpec::european(OptionType::Put, 100., 1., 0.);
+    spec.x_grid = 3;
+    spec.y_grid = 64;
+    spec.t_grid = 1;
+    // Put-call parity and (S-K)^+ <= S²/(4K) give a two-sided bound.
+    let lower = spec.strike - power.forward_price(1., 0.).unwrap();
+    let second =
+        (2. * power.ou_params().variance(1.) + power.spike_laplace_log(2., 1.).unwrap()).exp();
+    let put = price_fd_ext_ou_jump_vanilla(&power, &spec).unwrap();
+    assert!(
+        (lower..=lower + second / (4. * spec.strike)).contains(&put),
+        "{put}"
+    );
+    let excessive = ExtOuWithJumpsParams {
+        jump_intensity: 1e12,
+        ..power
+    };
+    assert!(matches!(
+        price_fd_ext_ou_jump_vanilla(&excessive, &spec),
+        Err(CommodityError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn a_single_optional_jump_put_has_the_same_tail_as_vanilla() {
+    let power = ExtOuWithJumpsParams::new(0., 0., 1., 0.2, 0., 10., 5., 1.1);
+    let mut spec = FdExtOuJumpVanillaSpec::european(OptionType::Put, 1.5, 1., 0.);
+    spec.x_grid = 3;
+    spec.y_grid = 16;
+    spec.t_grid = 5;
+    let put = price_fd_ext_ou_jump_vanilla(&power, &spec).unwrap();
+    for payoff_style in [SwingPayoffStyle::VanillaOption, SwingPayoffStyle::Forward] {
+        let swing = FdExtOuJumpSwingSpec {
+            option_type: OptionType::Put,
+            payoff_style,
+            strike: spec.strike,
+            exercise_times: vec![1.],
+            min_exercises: 0,
+            max_exercises: 1,
+            discount_rate: spec.discount_rate,
+            shape: None,
+            t_grid: spec.t_grid,
+            x_grid: spec.x_grid,
+            y_grid: spec.y_grid,
+            scheme: spec.scheme,
+        };
+        assert_eq!(price_fd_ext_ou_jump_swing(&power, &swing).unwrap(), put);
+    }
 }

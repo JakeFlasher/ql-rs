@@ -2,6 +2,41 @@ use ql_ad::{Dual2, Real};
 use ql_credit::__internal_test_hooks::{cum_h_to_normal_quantile, ln_norm_cdf, ln_phi_interval};
 
 #[test]
+fn nested_likelihood_weights_recover_the_hazard_across_both_normal_tails() {
+    use ql_ad::Jet1;
+    type J = Jet1<Dual2<1>>;
+    for level in [
+        1e-50,
+        1e-6,
+        0.02,
+        0.5,
+        std::f64::consts::LN_2,
+        3.,
+        20.,
+        35.,
+        80.,
+        800.,
+    ] {
+        let h = J::variable(Dual2::variable(1., 0)) * level;
+        let z = cum_h_to_normal_quantile(h);
+        assert_eq!(z.val(), cum_h_to_normal_quantile(level));
+        let log_s = ln_norm_cdf(-z);
+        assert_eq!(log_s.val(), ln_norm_cdf(-z.val()));
+        for error in [
+            log_s.val() + level,
+            log_s.dv.val + level,
+            log_s.dv.d1[0],
+            log_s.dv.d2[0][0],
+        ] {
+            assert!(
+                error.abs() < 5e-12 * level,
+                "h={level:e}, residual={error:e}"
+            );
+        }
+    }
+}
+
+#[test]
 fn lrm_normal_kernels_dual2_match_central_fd_across_tails() {
     for &z in &[-40.0, -10.0, -4.0, -1.5, 0.0, 1.5, 4.0, 10.0] {
         let eps = 1e-5;

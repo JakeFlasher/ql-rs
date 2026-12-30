@@ -1,4 +1,5 @@
 //! Known-base CPI premium transfer and a common dispersion-scale quote on a dated payment.
+use crate::dated_zciis::CpiProjection;
 use crate::{
     CpiMonthDeviation, CpiMonthQuote, CpiObservation, CpiPremiumError, CpiPremiumSurface,
     DatedCpiError, DatedCpiOption, DatedCpiOptionError, MonthlyCpiHistory, PrimalYieldCurve,
@@ -7,7 +8,8 @@ use ql_ad::{Dual, Jet2Term, Real, ScaledJetCoeff as Wide, TapeScope};
 use ql_curves::{
     CashflowDiscount, DatedCashflowError, FrozenDiscount, SwapValuationDates, YieldTermStructure,
 };
-use ql_math::brent_solve;
+use ql_math::scaled_math::log_ratio;
+use ql_math::{MathError, try_brent_solve};
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
 
@@ -44,11 +46,62 @@ fn months(o: CpiObservation) -> impl Iterator<Item = (Date, f64)> {
     let next = o.second_month();
     std::iter::once((o.first_month(), 1. - next.map_or(0., |p| p.1))).chain(next)
 }
-fn log_ratio<T: Real>(x: T, y: T) -> T {
-    if (x.val() - y.val()).abs() <= 0.5 * y.val() {
-        ((x - y) / y).ln_1p()
-    } else {
-        x.ln() - y.ln()
+
+// Convert a quoted premium into reported currency. Its separate adjusted
+// notionals may overflow even though the final payment and risk are finite.
+pub(crate) fn transfer_premium<T: Real>(
+    premium: T,
+    quoted_face: f64,
+    face: T,
+    reference: T,
+    base: T,
+    report: T,
+) -> T {
+    let (p, n, r, b, d) = (
+        premium.val(),
+        face.val(),
+        reference.val(),
+        base.val(),
+        report.val(),
+    );
+    let a = Wide::from_f64(1.) / quoted_face / b / d;
+    let c = a * r;
+    let value = c * p * n;
+    let [vp, vn, vr, vb, vd] = [c * n, c * p, a * p * n, -value / b, -value / d];
+    let h = Jet2Term {
+        grad: [vp, vn, vr, vb, vd],
+        hess: [
+            [Wide::ZERO, c, a * n, -vp / b, -vp / d],
+            [c, Wide::ZERO, a * p, -vn / b, -vn / d],
+            [a * n, a * p, Wide::ZERO, -vr / b, -vr / d],
+            [-vp / b, -vn / b, -vr / b, -vb * 2. / b, -vb / d],
+            [-vp / d, -vn / d, -vr / d, -vb / d, -vd * 2. / d],
+        ],
+    };
+    let mut pv = T::lift_jet2(
+        &[premium, face, reference, base, report],
+        value.to_f64(),
+        &h,
+    );
+    // Complete higher orders of pv * base * report = premium * face * reference / quoted_face.
+    // Keep both sides scaled until after their subtraction.
+    for _ in 2..T::derivative_order() {
+        let r = T::sum_products(&[
+            (a, [premium, face, reference]),
+            (Wide::from_f64(-1.) / b / d, [pv, base, report]),
+        ]);
+        pv += r - r.val();
+    }
+    pv
+}
+
+impl<T: Real> CpiProjection<T> {
+    pub(crate) fn log_growth_to(self, end: Self) -> T {
+        if (end.level.val() - self.level.val()).abs() <= 0.5 * self.level.val() {
+            self.growth_to(end).net.ln_1p()
+        } else {
+            log_ratio(end.level, self.level)
+        }
     }
 }
 
@@ -112,46 +165,32 @@ pub fn price_seasoned_cpi_from_pillar<T: Real, D: YieldTermStructure<T> + ?Sized
                 )?
                 .npv);
         }
-        let base = trade.known_base(at, history)?;
+        let base = trade.base_projection(at, history)?;
         let anchor = CpiObservation::resolve(b.start_date, b.lag_months, b.interpolation)?;
-        let reference: f64 = anchor.level(&b.index, at, history, |_| {
+        let reference = CpiProjection::observe(anchor, &b.index, at, history, |_| {
             Err(DatedCpiOptionError::UnknownBase)
         })?;
         let years = b
             .strike_clock
             .year_fraction(b.start_date, standard_maturity, None, None);
-        let same = base - reference;
+        let same = reference.log_growth_to(base);
         let strike =
             if years == trade.years() && same.val() == 0. && !same.has_nonzero_derivative_lanes() {
                 trade.annual_strike()
             } else {
-                ((log_ratio(base, T::from_f64(reference))
-                    + trade.annual_strike().ln_1p() * trade.years())
-                    / years)
-                    .exp_m1()
+                ((same + trade.annual_strike().ln_1p() * trade.years()) / years).exp_m1()
             };
         let p = surface.unit_premiums(donor, strike)?;
         let unit = if trade.is_cap() { p.cap } else { p.floor };
         let report = d.at(dates.npv_date)?;
-        // The base-adjusted face itself need not be representable. Contract the
-        // currency mark and its local derivatives only after applying all factors.
-        let p = unit.val();
-        let n = trade.notional().val();
-        let b = base.val();
-        let d = report.val();
-        let c = Wide::from_f64(reference) / b / d;
-        let value = c * p * n;
-        let [vp, vn, vb, vd] = [c * n, c * p, -value / b, -value / d];
-        let h = Jet2Term {
-            grad: [vp, vn, vb, vd],
-            hess: [
-                [Wide::ZERO, c, -vp / b, -vp / d],
-                [c, Wide::ZERO, -vn / b, -vn / d],
-                [-vp / b, -vn / b, -vb * 2. / b, -vb / d],
-                [-vp / d, -vn / d, -vb / d, -vd * 2. / d],
-            ],
-        };
-        let v = T::lift_jet2(&[unit, trade.notional(), base, report], value.to_f64(), &h);
+        let v = transfer_premium(
+            unit,
+            1.,
+            trade.notional(),
+            reference.level,
+            base.level,
+            report,
+        );
         v.all_lanes_finite()
             .then_some(v)
             .ok_or(SeasonedCpiError::Numerical)
@@ -460,40 +499,27 @@ pub fn fit_seasoned_cpi_scale<T: Real, D: YieldTermStructure<T> + ?Sized>(
         let root = if ph == target {
             hi
         } else {
-            let mut failure = None;
             let budget = left.saturating_add(2);
-            let solve = brent_solve(
+            try_brent_solve(
                 |x| {
                     let p = if x == lo {
-                        Ok(pl)
+                        pl
                     } else if x == hi {
-                        Ok(ph)
+                        ph
                     } else {
-                        cash(x, &mut left)
+                        cash(x, &mut left)?
                     };
-                    match p {
-                        Ok(v) => v - target,
-                        Err(e) => {
-                            failure = Some(e);
-                            f64::NAN
-                        }
-                    }
+                    Ok(p - target)
                 },
                 lo,
                 hi,
                 0.,
                 budget,
-            );
-            if let Some(e) = failure {
-                return Err(e);
-            }
-            solve.map_err(|_| {
-                if left == 0 {
-                    E::WorkLimit
-                } else {
-                    E::Numerical
-                }
-            })?
+                |e| match e {
+                    MathError::MaxIterations => E::WorkLimit,
+                    _ => E::Numerical,
+                },
+            )?
         };
         if root <= 0. || root < law.plateau {
             return Err(E::Numerical);
@@ -528,7 +554,6 @@ pub fn fit_seasoned_cpi_scale<T: Real, D: YieldTermStructure<T> + ?Sized>(
         if (v.val - target).abs() > options.absolute_pv_tolerance {
             return Err(E::Numerical);
         }
-        let mut s = T::from_f64(root);
         let mut reprice = |at: T| -> Result<T> {
             spend(&mut left)?;
             Ok(trade
@@ -543,15 +568,15 @@ pub fn fit_seasoned_cpi_scale<T: Real, D: YieldTermStructure<T> + ?Sized>(
                 )?
                 .npv)
         };
-        // At the scalar root the Newton map has zero derivative in its scale.
-        // One centered pass lifts first derivatives; the second recovers all mixed Hessians.
-        for _ in 0..if T::needs_second_order() { 2 } else { 1 } {
-            let diff = reprice(s)? - target_pv;
-            s -= (diff - T::from_f64(diff.val())) / vega;
-            if !s.all_lanes_finite() {
-                return Err(E::Numerical);
-            }
-        }
+        let s = ql_ad::try_ift_lift_1d_fallible(
+            root,
+            vega,
+            |at| {
+                let r = reprice(at)? - target_pv;
+                Ok(r - r.val())
+            },
+            |_| E::Numerical,
+        )?;
         let repriced_pv = reprice(s)?;
         if (repriced_pv.val() - target).abs() > options.absolute_pv_tolerance {
             return Err(E::Numerical);

@@ -22,6 +22,9 @@ macro_rules! define_frtb_quote_surface {
         context = $ctx:ty;
         decision = $decision:ty;
         bound = $bound:ty;
+        source = ($prepared:ident, $report:ident, $winner:ident);
+        replay = ($evaluate:ident, $compare:ident);
+        proof = ($scope:ident, $label:literal);
     ) => {
         $(#[$jet_meta])*
         #[derive(Clone, Debug, PartialEq)]
@@ -40,7 +43,7 @@ macro_rules! define_frtb_quote_surface {
         impl $jet {
             pub(crate) fn build_all<const Q: usize, const N: usize>(
                 names: [&'static str; N],
-                raw_jets: &[ql_ad::Dual2<Q>; N],
+                raw_jets: &[&ql_ad::Dual2<Q>; N],
                 quote_ids: std::sync::Arc<[String]>,
                 parameter_version: std::sync::Arc<str>,
                 proof_scope: &'static str,
@@ -91,6 +94,61 @@ macro_rules! define_frtb_quote_surface {
         }
 
         impl $snap {
+            // Validate search accounting and replay only the selected rank.
+            // Scalar identities alone miss stale gradients, Hessians and labels.
+            #[inline(never)]
+            fn checked_winner<'r, const Q: usize>(
+                prepared: &ql_portfolio::$prepared<Q>,
+                report: &'r ql_portfolio::$report<Q>,
+                market: &$crate::MarketSnapshot,
+                scenario: $crate::ScenarioKind,
+                parameter_version: &str,
+            ) -> Result<&'r ql_portfolio::$winner<Q>, &'static str> {
+                $crate::frtb_quote_common::validate_qccp_frtb_context::<Q>(
+                    (prepared.topology_digest(), prepared.cardinality(), prepared.context()),
+                    (
+                        report.topology_digest,
+                        report.full_cardinality,
+                        &report.context,
+                        report.proof_scope,
+                        report.status == ql_portfolio::QccpClearingFrtbSearchStatus::GlobalGridOptimum,
+                    ),
+                    $scope, market, scenario, parameter_version,
+                )?;
+
+                const MISMATCH: &str = concat!($label, " winner parity or decision metadata invalid");
+                let w = report.winner.as_ref()
+                    .ok_or(concat!($label, " proposal has no feasible winner"))?;
+                if w.decision.rank >= report.full_cardinality
+                    || report.incumbent_enclosure != Some(w.interval_proof)
+                {
+                    return Err(MISMATCH);
+                }
+                if !Self::matches_replay(report, ql_portfolio::$evaluate(prepared, w.decision.rank)) {
+                    return Err(MISMATCH);
+                }
+                Ok(w)
+            }
+
+            // Evaluate before constructing the reference report so the wide
+            // dual-number pricing and comparison frames do not overlap.
+            #[inline(never)]
+            fn matches_replay<const Q: usize, E>(
+                report: &ql_portfolio::$report<Q>,
+                priced: Result<Option<ql_portfolio::$winner<Q>>, E>,
+            ) -> bool {
+                let Ok(winner) = priced else {
+                    return false;
+                };
+                let replay = ql_portfolio::$report {
+                    context: report.context.clone(),
+                    winner,
+                    ..*report
+                };
+                ql_portfolio::$compare(&replay, report)
+                    .is_ok_and(|parity| parity.financial_bits_equal)
+            }
+
             pub fn context(&self) -> &$ctx { &self.context }
             pub fn outputs(&self) -> &[$jet] { &self.outputs }
             pub fn output(&self, id: &str) -> Option<&$jet> {
@@ -169,19 +227,13 @@ pub(crate) fn validate_market(market: &MarketSnapshot) -> Result<(), &'static st
             .inflation_quotes
             .iter()
             .any(|(id, q)| id.trim().is_empty() || !q.is_finite())
-        || ![
-            market.eq_spot,
-            market.eq_vol,
-            market.heston_params.v0,
-            market.heston_params.kappa,
-            market.heston_params.theta,
-            market.heston_params.sigma_v,
-            market.heston_params.rho,
-        ]
-        .into_iter()
-        .all(f64::is_finite)
+        || !market.eq_spot.is_finite()
+        || !market.eq_vol.is_finite()
     {
         return Err("non-finite market binding");
+    }
+    if market.eq_spot <= 0.0 || market.eq_vol < 0.0 || !market.heston_params.is_valid() {
+        return Err("invalid equity or Heston market binding");
     }
     Ok(())
 }
@@ -239,10 +291,10 @@ pub(crate) fn validate_qccp_frtb_context<const Q: usize>(
 }
 
 /// Validates low/medium/high SbM scenario jets and returns the binding scenario's `[delta, vega, curvature]`.
-pub(crate) fn validate_sbm_three_scenarios<const Q: usize>(
-    scenarios: [[&Dual2<Q>; 4]; 3],
+fn validate_sbm_three_scenarios<'a, const Q: usize>(
+    scenarios: [[&'a Dual2<Q>; 4]; 3],
     charge: &Dual2<Q>,
-) -> Result<[Dual2<Q>; 3], &'static str> {
+) -> Result<[&'a Dual2<Q>; 3], &'static str> {
     for [delta, vega, curvature, total] in scenarios {
         validate_jets(&[delta, vega, curvature, total])?;
         if delta.val < 0.0
@@ -265,12 +317,12 @@ pub(crate) fn validate_sbm_three_scenarios<const Q: usize>(
     if !near(binding[3].val, charge.val) {
         return Err("FRTB/QCCP SbM charge does not match binding scenario");
     }
-    Ok([*binding[0], *binding[1], *binding[2]])
+    Ok([binding[0], binding[1], binding[2]])
 }
 
 pub(crate) fn validate_sbm_report<const Q: usize>(
     sbm: &FrtbSbmReportV17<Dual2<Q>>,
-) -> Result<[Dual2<Q>; 3], &'static str> {
+) -> Result<[&Dual2<Q>; 3], &'static str> {
     fn sc<const Q: usize>(s: &FrtbSbmScenarioChargeV17<Dual2<Q>>) -> [&Dual2<Q>; 4] {
         [&s.delta, &s.vega, &s.curvature, &s.total]
     }
@@ -295,7 +347,7 @@ pub(crate) fn validate_sbm_report<const Q: usize>(
 
 pub(crate) fn validate_sec_sbm_scenarios<const Q: usize>(
     sbm: &FrtbSecSbmReport<Dual2<Q>>,
-) -> Result<[Dual2<Q>; 3], &'static str> {
+) -> Result<[&Dual2<Q>; 3], &'static str> {
     fn sc<const Q: usize>(s: &ql_xva::FrtbSecSbmScenarioBreakdown<Dual2<Q>>) -> [&Dual2<Q>; 4] {
         [&s.delta, &s.vega, &s.curvature, &s.total]
     }
@@ -322,22 +374,18 @@ pub(crate) fn validate_enclosures(
 }
 
 pub(crate) enum QccpRouteCheck {
-    Additive {
-        base_capital: f64,
-        objective: f64,
-        check_member_identities: bool,
-    },
+    Additive { base_capital: f64, objective: f64 },
     StandaloneKcm,
 }
 
-pub(crate) fn validate_qccp_cre54_route<const Q: usize>(
+pub(crate) fn validate_qccp_cre54_route<'a, const Q: usize>(
     route: QccpClearingFrtbRoute,
     cap_status: QccpClearingFrtbCapStatus,
-    qccp: Option<&QccpReportV17<Dual2<Q>>>,
-    qccp_capital: Option<&Dual2<Q>>,
+    qccp: Option<&'a QccpReportV17<Dual2<Q>>>,
+    qccp_capital: Option<&'a Dual2<Q>>,
     qccp_enclosure: Option<(f64, f64)>,
     check: QccpRouteCheck,
-) -> Result<[Dual2<Q>; 5], &'static str> {
+) -> Result<[&'a Dual2<Q>; 5], &'static str> {
     match route {
         QccpClearingFrtbRoute::Qccp => {
             let (Some(q), Some(q_cap), Some(q_enc)) = (qccp, qccp_capital, qccp_enclosure) else {
@@ -362,13 +410,6 @@ pub(crate) fn validate_qccp_cre54_route<const Q: usize>(
             } else if q.cap_applied || !near(q.total_k_cm.val, q.uncapped_k_cm.val) {
                 return Err("FRTB/QCCP uncapped K_CM identity failed");
             }
-            let check_members = match check {
-                QccpRouteCheck::Additive {
-                    check_member_identities,
-                    ..
-                } => check_member_identities,
-                QccpRouteCheck::StandaloneKcm => true,
-            };
             let (mut member_trade_sum, mut member_df_sum) = (0.0, 0.0);
             for m in &q.members {
                 validate_jets(&[
@@ -378,27 +419,25 @@ pub(crate) fn validate_qccp_cre54_route<const Q: usize>(
                     &m.default_fund_capital,
                     &m.k_cm,
                 ])?;
-                if check_members {
-                    if m.ead.val < 0.0
-                        || m.trade_exposure_risk_weight.val < 0.0
-                        || m.trade_exposure_capital.val < 0.0
-                        || m.default_fund_capital.val < 0.0
-                        || m.k_cm.val < 0.0
-                        || m.cap_applied != q.cap_applied
-                        || !near(
-                            m.ead.val * 0.08 * m.trade_exposure_risk_weight.val,
-                            m.trade_exposure_capital.val,
-                        )
-                        || !near(
-                            m.trade_exposure_capital.val + m.default_fund_capital.val,
-                            m.k_cm.val,
-                        )
-                    {
-                        return Err("FRTB/QCCP clearing member capital identity failed");
-                    }
-                    member_trade_sum += m.trade_exposure_capital.val;
-                    member_df_sum += m.default_fund_capital.val;
+                if m.ead.val < 0.0
+                    || m.trade_exposure_risk_weight.val < 0.0
+                    || m.trade_exposure_capital.val < 0.0
+                    || m.default_fund_capital.val < 0.0
+                    || m.k_cm.val < 0.0
+                    || m.cap_applied != q.cap_applied
+                    || !near(
+                        m.ead.val * 0.08 * m.trade_exposure_risk_weight.val,
+                        m.trade_exposure_capital.val,
+                    )
+                    || !near(
+                        m.trade_exposure_capital.val + m.default_fund_capital.val,
+                        m.k_cm.val,
+                    )
+                {
+                    return Err("FRTB/QCCP clearing member capital identity failed");
                 }
+                member_trade_sum += m.trade_exposure_capital.val;
+                member_df_sum += m.default_fund_capital.val;
             }
             let expected_cap_status = if q.cap_applied {
                 QccpClearingFrtbCapStatus::CapApplied
@@ -409,7 +448,6 @@ pub(crate) fn validate_qccp_cre54_route<const Q: usize>(
                 QccpRouteCheck::Additive {
                     base_capital,
                     objective,
-                    ..
                 } => {
                     near(q_cap.val, base_capital + q.total_k_cm.val)
                         && objective + 1e-12 >= q_cap.val
@@ -421,9 +459,8 @@ pub(crate) fn validate_qccp_cre54_route<const Q: usize>(
                 || q.total_trade_exposure_capital.val < 0.0
                 || q.total_default_fund_capital.val < 0.0
                 || q.total_k_cm.val < 0.0
-                || (check_members
-                    && (!near(member_trade_sum, q.total_trade_exposure_capital.val)
-                        || !near(member_df_sum, q.total_default_fund_capital.val)))
+                || !near(member_trade_sum, q.total_trade_exposure_capital.val)
+                || !near(member_df_sum, q.total_default_fund_capital.val)
                 || !near(
                     q.total_trade_exposure_capital.val + q.total_default_fund_capital.val,
                     q.uncapped_k_cm.val,
@@ -434,11 +471,11 @@ pub(crate) fn validate_qccp_cre54_route<const Q: usize>(
                 return Err("FRTB/QCCP cleared capital or enclosure identity failed");
             }
             Ok([
-                q.k_ccp,
-                q.total_trade_exposure_capital,
-                q.total_default_fund_capital,
-                q.total_k_cm,
-                *q_cap,
+                &q.k_ccp,
+                &q.total_trade_exposure_capital,
+                &q.total_default_fund_capital,
+                &q.total_k_cm,
+                q_cap,
             ])
         }
         QccpClearingFrtbRoute::Bilateral => {
@@ -447,7 +484,6 @@ pub(crate) fn validate_qccp_cre54_route<const Q: usize>(
                 QccpRouteCheck::Additive {
                     base_capital,
                     objective,
-                    ..
                 } if objective + 1e-12 < base_capital
             );
             if qccp.is_some()
@@ -458,7 +494,11 @@ pub(crate) fn validate_qccp_cre54_route<const Q: usize>(
             {
                 return Err("FRTB/QCCP bilateral winner carries unexpected QCCP state");
             }
-            Ok([Dual2::<Q>::from_value(0.0); 5])
+            Ok([&Dual2 {
+                val: 0.,
+                d1: [0.; Q],
+                d2: [[0.; Q]; Q],
+            }; 5])
         }
     }
 }

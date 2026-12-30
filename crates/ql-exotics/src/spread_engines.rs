@@ -1,24 +1,29 @@
-//! Multi-Asset Spread Option Engine Suite (`max(±(S_1 - S_2 - K), 0)`) matching QuantLib `156c70ecb`,
+//! Multi-asset spread options (`max(±(S_1 - S_2 - K), 0)`) following QuantLib `156c70ecb`,
 //! with both scalar and dated term-structure ([`DatedEquityMarket`]) entry points generic over `T: Real`:
 //! - [`BjerksundStenslandSpreadEngine`]: Bjerksund & Stensland (2014) closed-form curved-boundary
 //!   spread option formula (`bjerksundstenslandspreadengine.cpp`).
 //! - [`OperatorSplittingSpreadEngine`]: Chi-Fai Lo / Li, Deng & Zhou first- and second-order
 //!   operator-splitting analytical approximation (`operatorsplittingspreadengine.cpp`).
-//! - [`PearsonSpreadEngine`]: Exact 1D conditional Black76 quadrature (`pearsonspreadengine.cpp`).
+//! - [`PearsonSpreadEngine`]: Conditional Black76 integration with analytical rank-one limits.
 //! - [`GaussianCopulaSpreadEngine`]: Nested Gauss–Hermite Gaussian copula quadrature over flat
 //!   or marginal implied-volatility smile slices (SVI, SABR, or tabulated Black smile via
 //!   Breeden–Litzenberger quantile spline with IFT AD lifting, `gaussiancopulaspreadengine.cpp`).
+//!
+//! Closed-form approximations preserve parity and the intrinsic floor.
+//! Singular projections and estimates above the cash-and-share bound
+//! use the shared conditional law. The analytical rank-one reduction
+//! differentiates simple crossings from inside the correlation interval.
 
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Jet1, Real, ScaledJetCoeff, TapeScope};
 use ql_instruments::{DatedEquityMarket, DatedEquityMarketError, OptionType};
 use ql_math::quadrature::gauss_legendre;
-use ql_math::{inv_norm_cdf_f64, probabilist_gauss_hermite};
+use ql_math::scaled_math::{frexp, log_ratio, scalbn, scaled_exp, scaled_exp_m1};
+use ql_math::{correlated_difference_std_dev, inv_norm_cdf_f64, probabilist_gauss_hermite};
 use ql_time::Date;
-use ql_vol::black76_price;
+use ql_vol::black76_price_with_difference;
 use thiserror::Error;
 
 const INV_SQRT_2PI_F64: f64 = 0.398_942_280_401_432_7;
-const SQRT_TWO_PI_F64: f64 = 2.506_628_274_631_000_7;
 
 /// Errors returned by the multi-asset spread option engine suite.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -48,6 +53,9 @@ pub struct SpreadOptionScalarSpec<T: Real = f64> {
 }
 
 /// Forward-measure spread inputs `(f1, f2, strike, variance1, variance2, correlation, df)`.
+/// Supply total log variances and the terminal Gaussian correlation.
+/// For right vegas at a fixed leg, use a volatility in [`SpreadOptionScalarSpec`].
+/// A zero total variance with active risk can be singular and returns an error.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpreadForwardInputs<T: Real = f64> {
     pub option_type: OptionType,
@@ -62,6 +70,10 @@ pub struct SpreadForwardInputs<T: Real = f64> {
 
 impl<T: Real> SpreadOptionScalarSpec<T> {
     pub fn to_forward_inputs(&self) -> Result<SpreadForwardInputs<T>, SpreadEngineError> {
+        self.resolve(self.rate)
+    }
+
+    fn resolve(&self, rate: T) -> Result<SpreadForwardInputs<T>, SpreadEngineError> {
         let vals = [
             self.spot1,
             self.spot2,
@@ -90,40 +102,72 @@ impl<T: Real> SpreadOptionScalarSpec<T> {
                 "spread option requires positive spots, non-negative vols/expiry, and |correlation| <= 1",
             ));
         }
-        let df = (-self.rate * self.expiry).exp();
-        let f1 = self.spot1 * ((self.rate - self.div_yield1) * self.expiry).exp();
-        let f2 = self.spot2 * ((self.rate - self.div_yield2) * self.expiry).exp();
-        let v1 = self.vol1 * self.vol1 * self.expiry;
-        let v2 = self.vol2 * self.vol2 * self.expiry;
-        Ok(SpreadForwardInputs {
-            option_type: self.option_type,
-            forward1: f1,
-            forward2: f2,
-            strike: self.strike,
-            variance1: v1,
-            variance2: v2,
-            correlation: self.correlation,
-            discount: df,
+        TapeScope::rollback_on_err(|| {
+            let variance = |vol: T| {
+                if (vol.val() * vol.val()).is_normal() {
+                    vol * vol * self.expiry
+                } else {
+                    vol * self.expiry * vol
+                }
+            };
+            let inputs = SpreadForwardInputs {
+                option_type: self.option_type,
+                forward1: carry_forward(self.spot1, (rate - self.div_yield1) * self.expiry),
+                forward2: carry_forward(self.spot2, (rate - self.div_yield2) * self.expiry),
+                strike: self.strike,
+                variance1: variance(self.vol1),
+                variance2: variance(self.vol2),
+                correlation: self.correlation,
+                discount: (-rate * self.expiry).exp(),
+            };
+            validate_forward_inputs(&inputs)?;
+            Ok(inputs)
         })
     }
 
     fn price_with(
         &self,
-        pearson: Option<PearsonSpreadEngine>,
+        pearson: PearsonSpreadEngine,
         price: impl FnOnce(&SpreadForwardInputs<T>) -> Result<T, SpreadEngineError>,
     ) -> Result<T, SpreadEngineError> {
         TapeScope::rollback_on_err(|| {
-            let inp = self.to_forward_inputs()?;
-            // Squaring an active zero volatility erases the first derivative.
-            if let Some(engine) = pearson
-                && scalar_has_active_single_zero_vol(self)
+            // Exchange options depend on prepaid spots. Subtracting either
+            // yield from a common rate first can erase the entire spread.
+            let exchange = self.strike.val() == 0.;
+            let rate = if exchange { T::zero() } else { self.rate };
+            let mut inp = self.resolve(rate)?;
+            if exchange && self.strike.has_nonzero_derivative_lanes() {
+                inp.strike = carry_forward(self.strike, -self.rate * self.expiry);
+            }
+            if self.expiry.val() > 0.
+                && self.vol1.val() > 0.
+                && inp.common_shock(self.vol1, self.vol2)
             {
-                let sqrt_t = self.expiry.sqrt();
-                return engine.integrate_conditional_stdevs(
-                    &inp,
-                    self.vol1 * sqrt_t,
-                    self.vol2 * sqrt_t,
+                return inp.price_common_shock(
+                    (self.spot1, rate, self.div_yield1),
+                    (self.spot2, rate, self.div_yield2),
+                    self.expiry,
+                    self.vol1 * self.expiry.sqrt(),
                 );
+            }
+            if self.expiry.val() > 0. && inp.is_single_factor() {
+                let t = self.expiry.sqrt();
+                let s1 = self.vol1 * t;
+                let s2 = if self.vol1.same_value_and_risk(&self.vol2) {
+                    s1
+                } else {
+                    self.vol2 * t
+                };
+                if s1.val() > 0. && s2.val() > 0. && !inp.is_exchange() {
+                    // The standard deviations survived squaring underflow.
+                    return pearson.integrate_conditional_stdevs(&inp, s1, s2);
+                }
+                let d = inp.growth_gap(
+                    (self.spot1, rate, self.div_yield1),
+                    (self.spot2, rate, self.div_yield2),
+                    self.expiry,
+                );
+                return inp.single_factor(s1, s2, d);
             }
             price(&inp)
         })
@@ -132,13 +176,22 @@ impl<T: Real> SpreadOptionScalarSpec<T> {
 
 /// Dated two-asset spread option specification over paired [`DatedEquityMarket`] curves
 /// sharing the discounting curve, with `as_of`, `expiry`, and delayed `payment` date.
+/// From expiry through payment the two spot arguments are the observed expiry fixings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DatedSpreadOptionSpec<T: Real = f64> {
     pub option_type: OptionType,
     pub strike: T,
+    /// Correlation of the two terminal Gaussian shocks. Resolve any
+    /// time-varying instantaneous covariances before supplying this quote.
     pub correlation: T,
     pub expiry: Date,
     pub payment: Date,
+}
+
+enum DatedVariances<T> {
+    Curves,
+    Flat(T, T),
+    Smiles,
 }
 
 impl<T: Real> DatedSpreadOptionSpec<T> {
@@ -169,14 +222,14 @@ impl<T: Real> DatedSpreadOptionSpec<T> {
         })
     }
 
-    pub(crate) fn extract_forward_inputs(
+    fn price_with(
         &self,
         as_of: Date,
-        spot1: T,
-        spot2: T,
-        market1: &DatedEquityMarket<T>,
-        market2: &DatedEquityMarket<T>,
-    ) -> Result<Option<SpreadForwardInputs<T>>, SpreadEngineError> {
+        [spot1, spot2]: [T; 2],
+        [market1, market2]: [&DatedEquityMarket<T>; 2],
+        source: DatedVariances<T>,
+        price: impl FnOnce(&SpreadForwardInputs<T>) -> Result<T, SpreadEngineError>,
+    ) -> Result<T, SpreadEngineError> {
         if ![spot1, spot2, self.strike, self.correlation]
             .iter()
             .all(|v| v.all_lanes_finite())
@@ -190,67 +243,85 @@ impl<T: Real> DatedSpreadOptionSpec<T> {
             ));
         }
         if as_of > self.payment {
-            return Ok(None);
+            return Ok(T::zero());
         }
-        let log_df1 = market1.risk_free.log_discount_change(as_of, self.payment)?;
-        let log_df2 = market2.risk_free.log_discount_change(as_of, self.payment)?;
-        if (log_df1.val() - log_df2.val()).abs() > 1e-10 {
-            return Err(SpreadEngineError::InvalidInput(
-                "market1 and market2 must share the risk-free discount curve",
-            ));
-        }
-        let df_pay = log_df1.exp();
-        if as_of >= self.expiry {
-            return Ok(Some(SpreadForwardInputs {
-                option_type: self.option_type,
-                forward1: spot1,
-                forward2: spot2,
-                strike: self.strike,
-                variance1: T::zero(),
-                variance2: T::zero(),
-                correlation: self.correlation,
-                discount: df_pay,
-            }));
-        }
-        let df_exp1 = market1.risk_free.relative_discount(as_of, self.expiry)?;
-        let df_exp2 = market2.risk_free.relative_discount(as_of, self.expiry)?;
-        if (df_exp1.val() - df_exp2.val()).abs() > 1e-10 * df_exp1.val().max(1.0) {
-            return Err(SpreadEngineError::InvalidInput(
-                "market1 and market2 must share the risk-free discount curve at expiry",
-            ));
-        }
-        let f1 = spot1 * (market1.carry.relative_discount(as_of, self.expiry)? / df_exp1);
-        let f2 = spot2 * (market2.carry.relative_discount(as_of, self.expiry)? / df_exp2);
-        let v1 = market1.variance.variance_increment(as_of, self.expiry)?;
-        let v2 = market2.variance.variance_increment(as_of, self.expiry)?;
-        Ok(Some(SpreadForwardInputs {
-            option_type: self.option_type,
-            forward1: f1,
-            forward2: f2,
-            strike: self.strike,
-            variance1: v1,
-            variance2: v2,
-            correlation: self.correlation,
-            discount: df_pay,
-        }))
-    }
-
-    fn price_with(
-        &self,
-        as_of: Date,
-        spot1: T,
-        spot2: T,
-        market1: &DatedEquityMarket<T>,
-        market2: &DatedEquityMarket<T>,
-        price: impl FnOnce(&SpreadForwardInputs<T>) -> Result<T, SpreadEngineError>,
-    ) -> Result<T, SpreadEngineError> {
         TapeScope::rollback_on_err(|| {
-            let Some(inp) = self.extract_forward_inputs(as_of, spot1, spot2, market1, market2)?
-            else {
-                return Ok(T::zero());
+            let funding = |to| -> Result<[T; 2], SpreadEngineError> {
+                let x = market1.risk_free.log_discount_change(as_of, to)?;
+                let y = market2.risk_free.log_discount_change(as_of, to)?;
+                if (x.val() - y.val()).abs() > 1e-10 {
+                    return Err(SpreadEngineError::InvalidInput(
+                        "markets must share the risk-free curve at expiry and payment",
+                    ));
+                }
+                Ok([x, y])
             };
+            let payment = funding(self.payment)?;
+            let discount = payment[0].exp();
+            if !discount.all_lanes_finite() || discount.val() <= 0. {
+                return Err(SpreadEngineError::InvalidInput("invalid payment discount"));
+            }
+            if as_of >= self.expiry {
+                let d = gap(spot1, spot2, self.strike);
+                return checked_spread(
+                    discount * (if self.option_type.is_call() { d } else { -d }).max_val(T::zero()),
+                );
+            }
+            // Offsetting log factors may have no representable ratio if
+            // they are exponentiated separately.
+            let [r1, r2] = if self.expiry == self.payment {
+                payment
+            } else {
+                funding(self.expiry)?
+            };
+            let c1 = market1.carry.log_discount_change(as_of, self.expiry)?;
+            let c2 = market2.carry.log_discount_change(as_of, self.expiry)?;
+            let (variance1, variance2) = match source {
+                DatedVariances::Curves => (
+                    market1.variance.variance_increment(as_of, self.expiry)?,
+                    market2.variance.variance_increment(as_of, self.expiry)?,
+                ),
+                DatedVariances::Flat(x, y) => (x, y),
+                DatedVariances::Smiles => (T::zero(), T::zero()),
+            };
+            let inp = SpreadForwardInputs {
+                option_type: self.option_type,
+                forward1: carry_forward(spot1, c1 - r1),
+                forward2: carry_forward(spot2, c2 - r2),
+                strike: self.strike,
+                variance1,
+                variance2,
+                correlation: self.correlation,
+                discount,
+            };
+            if !matches!(source, DatedVariances::Smiles)
+                && variance1.val() > 0.
+                && inp.common_shock(variance1, variance2)
+            {
+                validate_forward_inputs(&inp)?;
+                return inp.price_common_shock(
+                    (spot1, c1, r1),
+                    (spot2, c2, r2),
+                    T::one(),
+                    variance1.sqrt(),
+                );
+            }
+            if !matches!(source, DatedVariances::Smiles) && inp.is_single_factor() {
+                validate_forward_inputs(&inp)?;
+                let d = inp.growth_gap((spot1, c1, r1), (spot2, c2, r2), T::one());
+                return inp.variance_limit(d);
+            }
             price(&inp)
         })
+    }
+}
+
+fn carry_forward<T: Real>(spot: T, growth: T) -> T {
+    if growth.val().abs() < 700. {
+        spot * growth.exp()
+    } else {
+        let scale = scaled_exp(ScaledJetCoeff::from_f64(growth.val()));
+        T::sum_products(&[(scale, [spot, (growth - growth.val()).exp()])])
     }
 }
 
@@ -280,87 +351,260 @@ fn validate_forward_inputs<T: Real>(inp: &SpreadForwardInputs<T>) -> Result<(), 
     Ok(())
 }
 
-#[inline]
-fn degenerate_zero_var_spread<T: Real>(inp: &SpreadForwardInputs<T>) -> Option<T> {
-    if inp.variance1.val() <= 1e-30 && inp.variance2.val() <= 1e-30 {
-        let diff = inp.forward1 - inp.forward2 - inp.strike;
-        let pay = if inp.option_type.is_call() {
-            diff.max_val(T::zero())
-        } else {
-            (-diff).max_val(T::zero())
-        };
-        return Some(inp.discount * pay);
+// Assign a common power-of-two currency unit to extreme levels. This
+// preserves moneyness in high-degree corrections and absolute quadrature tests.
+pub(super) fn basket_unit(level: f64) -> f64 {
+    if level > 0. && level.is_finite() && !(1e-6..=1e8).contains(&level) {
+        scalbn(1., (frexp(level).1 - 7).max(-1022))
+    } else {
+        1.
     }
-    if inp.variance2.val() <= 1e-30 && !inp.variance2.has_nonzero_derivative_lanes() {
-        let eff_k = inp.forward2 + inp.strike;
-        if eff_k.val() <= 0.0 {
-            return Some(if inp.option_type.is_call() {
-                inp.discount * (inp.forward1 - eff_k)
-            } else {
-                T::zero()
-            });
-        }
-        return Some(black76_price(
-            inp.forward1,
-            eff_k,
-            inp.variance1.sqrt(),
-            T::one(),
-            inp.discount,
-            inp.option_type.is_call(),
-        ));
-    }
-    if inp.variance1.val() <= 1e-30 && !inp.variance1.has_nonzero_derivative_lanes() {
-        // S_1 = f_1 deterministic -> max(±(f_1 - k - S_2), 0) = Put/Call on S_2 struck at f_1 - k!
-        let eff_k = inp.forward1 - inp.strike;
-        if eff_k.val() <= 0.0 {
-            return Some(if inp.option_type.is_call() {
-                T::zero()
-            } else {
-                inp.discount * (inp.forward2 - eff_k)
-            });
-        }
-        return Some(black76_price(
-            inp.forward2,
-            eff_k,
-            inp.variance2.sqrt(),
-            T::one(),
-            inp.discount,
-            !inp.option_type.is_call(),
-        ));
-    }
-    None
 }
 
-#[inline]
-fn is_collinear_or_zero_var_spread<T: Real>(inp: &SpreadForwardInputs<T>) -> bool {
-    if inp.variance1.val() <= 1e-30 || inp.variance2.val() <= 1e-30 {
-        return true;
+fn checked_spread<T: Real>(pv: T) -> Result<T, SpreadEngineError> {
+    if !pv.all_lanes_finite() {
+        return Err(SpreadEngineError::InvalidInput("non-finite spread price"));
     }
-    if (T::one() - inp.correlation * inp.correlation).val() <= 1e-12 {
-        let vol1 = inp.variance1.sqrt();
-        let vol2 = inp.variance2.sqrt();
-        let v_sum = (inp.variance1 + inp.variance2).val();
-        let neg_k_over_f2 = (-inp.strike / inp.forward2).val();
-        if neg_k_over_f2 < 0.35 {
-            let r2 = inp.forward2 + inp.strike;
-            let sig2 = vol2 * inp.forward2 / r2;
-            let sig_m2 = inp.variance1 + sig2 * (sig2 - inp.correlation * vol1 * 2.0);
-            if sig_m2.val() <= 1e-4 * v_sum {
-                return true;
-            }
+    Ok(pv.max_val(T::zero()))
+}
+
+fn gap<T: Real>(a: T, b: T, k: T) -> T {
+    if a.same_value_and_risk(&b) {
+        return -k;
+    }
+    let mut total = ql_math::sample_moments::OrderedSum::default();
+    total.add(a);
+    total.add(-b);
+    total.add(-k);
+    total.value()
+}
+
+// Each triple is (spot, financing rate, yield). Keep both quantities
+// separate from the spot products until after subtracting the short leg.
+pub(super) fn weighted_growth_gap<T: Real>(
+    (a, x, r): (T, T, T),
+    (b, y, q): (T, T, T),
+    [wa, wb]: [T; 2],
+    t: T,
+    strike: T,
+) -> T {
+    // Resolve small differences before rounding either net carry or forward.
+    let w = ScaledJetCoeff::from_f64;
+    let growth = |x: T, r: T| scaled_exp((w(x.val()) - w(r.val())) * t.val());
+    let variation = |x: T, r: T| {
+        let g = (x - r) * t;
+        (g - g.val()).exp()
+    };
+    let a = [a, variation(x, r), wa];
+    let b = [b, variation(y, q), wb];
+    let h = ((w(x.val()) - w(y.val())) - (w(r.val()) - w(q.val()))) * t.val();
+    // Factor out the smaller exponential. Even two very close carry
+    // factors can then differ by much less than one ulp of either level.
+    let (base, extra) = if h.hi < 0. {
+        let base = growth(x, r);
+        (base, (-base * scaled_exp_m1(-h), b))
+    } else {
+        let base = growth(y, q);
+        (base, (base * scaled_exp_m1(h), a))
+    };
+    T::sum_products(&[
+        (base, a),
+        (-base, b),
+        extra,
+        (-w(1.), [strike, T::one(), T::one()]),
+    ])
+}
+
+impl<T: Real> SpreadForwardInputs<T> {
+    fn is_exchange(&self) -> bool {
+        self.strike.val() == 0. && !self.strike.has_nonzero_derivative_lanes()
+    }
+
+    fn is_single_factor(&self) -> bool {
+        self.variance1.val() == 0. || self.variance2.val() == 0. || self.is_exchange()
+    }
+
+    fn common_shock(&self, x: T, y: T) -> bool {
+        self.strike.val() != 0.
+            && self.correlation.val() == 1.
+            && !self.correlation.has_nonzero_derivative_lanes()
+            && x.same_value_and_risk(&y)
+    }
+
+    // Both terminal legs are the same mean-one lognormal times their
+    // respective forwards. Combine their carries before rounding either leg.
+    fn price_common_shock(
+        &self,
+        x: (T, T, T),
+        y: (T, T, T),
+        t: T,
+        sd: T,
+    ) -> Result<T, SpreadEngineError> {
+        let f = weighted_growth_gap(x, y, [T::one(); 2], t, T::zero());
+        let d = self.growth_gap(x, y, t);
+        let negative = f.val() < 0.;
+        let sign = if negative { -1. } else { 1. };
+        checked_spread(black76_price_with_difference(
+            f * sign,
+            self.strike * sign,
+            d * sign,
+            sd,
+            T::one(),
+            self.discount,
+            self.option_type.is_call() != negative,
+        ))
+    }
+
+    // Each tuple gives the spot and the two rates in its net carry.
+    fn growth_gap(&self, (a, x, r): (T, T, T), (b, y, q): (T, T, T), t: T) -> T {
+        if a.same_value_and_risk(&b) && x.same_value_and_risk(&y) && r.same_value_and_risk(&q) {
+            return -self.strike;
         }
-        if neg_k_over_f2 > 0.15 {
-            let r2_s = inp.forward1 - inp.strike;
-            if r2_s.val() > 0.0 {
-                let sig2_s = vol1 * inp.forward1 / r2_s;
-                let sig_m2_s = inp.variance2 + sig2_s * (sig2_s - inp.correlation * vol2 * 2.0);
-                if sig_m2_s.val() <= 1e-4 * v_sum {
-                    return true;
+        let d = gap(self.forward1, self.forward2, self.strike);
+        if d.val().abs() > 1e-4 * self.forward1.val().max(self.forward2.val()) {
+            return d;
+        }
+        weighted_growth_gap((a, x, r), (b, y, q), [T::one(); 2], t, self.strike)
+    }
+
+    fn joint_value(&self, u: T, v: T) -> Result<T, SpreadEngineError> {
+        let value = ql_vol::lognormal_spread_price(
+            [self.forward1, self.forward2],
+            [u, v],
+            self.correlation,
+            self.strike,
+            self.option_type.is_call(),
+        )
+        .map_err(|e| {
+            SpreadEngineError::InvalidInput(match e {
+                ql_vol::TwoAssetError::UndefinedRisk => {
+                    "undefined spread risk on a singular exercise boundary"
                 }
-            }
-        }
+                ql_vol::TwoAssetError::NoConvergence => "joint spread integration did not converge",
+                _ => "joint spread valuation failed",
+            })
+        })?;
+        checked_spread(self.discount * value)
     }
-    false
+
+    fn flat_limit(&self) -> Result<Option<T>, SpreadEngineError> {
+        if self.is_single_factor() {
+            return self
+                .variance_limit(gap(self.forward1, self.forward2, self.strike))
+                .map(Some);
+        }
+        // A zero active strike needs the exchange digital and density.
+        // At rank one, differentiate the moving exercise roots, not a
+        // sampled max with identically zero curvature between nodes.
+        if self.strike.val() == 0. || self.correlation.val().abs() == 1. {
+            return self
+                .joint_value(self.variance1.sqrt(), self.variance2.sqrt())
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    fn variance_limit(&self, gap: T) -> Result<T, SpreadEngineError> {
+        let (x, y) = (self.variance1, self.variance2);
+        // d√w/dw at zero cannot be recovered from a zero sqrt lane.
+        if (gap.val() == 0. || x.val() > 0. || y.val() > 0.)
+            && [x, y]
+                .iter()
+                .any(|w| w.val() == 0. && w.has_nonzero_derivative_lanes())
+        {
+            return Err(SpreadEngineError::InvalidInput(
+                "zero total variance risk requires a volatility quote",
+            ));
+        }
+        let u = x.sqrt();
+        let v = if x.same_value_and_risk(&y) {
+            u
+        } else {
+            y.sqrt()
+        };
+        self.single_factor(u, v, gap)
+    }
+
+    // One fixed underlying or exchange. Keep the active *standard deviation*
+    // so the right derivative at zero survives the variance conversion.
+    fn single_factor(&self, u: T, v: T, gap: T) -> Result<T, SpreadEngineError> {
+        let call = self.option_type.is_call();
+        let (a, b, k) = (self.forward1, self.forward2, self.strike);
+        if u.val() == 0. && v.val() == 0. {
+            if gap.val() == 0. && [gap, u, v].iter().any(Real::has_nonzero_derivative_lanes) {
+                return Err(SpreadEngineError::InvalidInput(
+                    "undefined spread risk at a deterministic tie",
+                ));
+            }
+            return checked_spread(
+                self.discount * (if call { gap } else { -gap }).max_val(T::zero()),
+            );
+        }
+        if !(a.val() - k.val()).is_finite() || !(b.val() + k.val()).is_finite() {
+            return self.joint_value(u, v);
+        }
+        let (f, strike, sd, side, fixed) = if v.val() == 0. {
+            (a, b + k, u, call, v)
+        } else if u.val() == 0. {
+            (b, a - k, v, !call, u)
+        } else {
+            if self.correlation.val() == 1.
+                && u.val() == v.val()
+                && gap.val() == 0.
+                && (self.correlation.has_nonzero_derivative_lanes()
+                    || gap.has_nonzero_derivative_lanes()
+                    || !u.same_value_and_risk(&v))
+            {
+                return Err(SpreadEngineError::InvalidInput(
+                    "undefined spread risk at a deterministic exchange tie",
+                ));
+            }
+            (
+                a,
+                b,
+                correlated_difference_std_dev(u, v, self.correlation),
+                call,
+                T::zero(),
+            )
+        };
+        let d = if side == call { gap } else { -gap };
+        if fixed.has_nonzero_derivative_lanes() && strike.val() > 0. {
+            // Hold the exact Black primal. The joint law transports the
+            // moving exercise boundary through every active derivative order.
+            let p = black76_price_with_difference(
+                f.val(),
+                strike.val(),
+                d.val(),
+                sd.val(),
+                1.,
+                self.discount.val(),
+                side,
+            );
+            let active = self.joint_value(u, v)?;
+            return checked_spread(T::from_f64(p) + (active - active.val()));
+        }
+        checked_spread(black76_price_with_difference(
+            f,
+            strike,
+            d,
+            sd,
+            T::one(),
+            self.discount,
+            side,
+        ))
+    }
+}
+
+fn singular_projection<T: Real>(inp: &SpreadForwardInputs<T>) -> bool {
+    let rho = inp.correlation.val();
+    if (1. - rho) * (1. + rho) > 1e-12 {
+        return false;
+    }
+    let (a, b, k) = (inp.forward1.val(), inp.forward2.val(), inp.strike.val());
+    let (u, v) = (inp.variance1.val().sqrt(), inp.variance2.val().sqrt());
+    let small = |x, y| correlated_difference_std_dev(x, y, rho) <= 0.01 * u.hypot(v);
+    let ratio = -k / b;
+    (ratio < 0.35 && small(u, v * (b / (b + k)))) || (ratio > 0.15 && small(v, u * (a / (a - k))))
 }
 
 #[inline]
@@ -382,13 +626,13 @@ where
     if neg_k_over_f2.val() <= 0.15 {
         return eval_anchor(f1, f2, k, option_type, variance1, variance2, rho, df);
     }
-    let eval_swapped = || -> T {
-        let swapped_call = eval_anchor(f2, f1, -k, OptionType::Call, variance2, variance1, rho, df);
-        if option_type.is_call() {
-            (swapped_call + df * (f1 - f2 - k)).max_val(T::zero())
+    let eval_swapped = || {
+        let side = if option_type.is_call() {
+            OptionType::Put
         } else {
-            swapped_call
-        }
+            OptionType::Call
+        };
+        eval_anchor(f2, f1, -k, side, variance2, variance1, rho, df)
     };
     if neg_k_over_f2.val() >= 0.35 {
         return eval_swapped();
@@ -403,31 +647,62 @@ where
     unswapped * (T::one() - w) + swapped * w
 }
 
-#[inline]
-fn scalar_has_active_single_zero_vol<T: Real>(spec: &SpreadOptionScalarSpec<T>) -> bool {
-    spec.expiry.val() > 0.0
-        && ((spec.vol1.val() <= 1e-15 && spec.vol2.val() > 1e-15)
-            || (spec.vol2.val() <= 1e-15 && spec.vol1.val() > 1e-15))
-        && (spec.vol1.has_nonzero_derivative_lanes() || spec.vol2.has_nonzero_derivative_lanes())
-}
-
-const PEARSON_FALLBACK: PearsonSpreadEngine = PearsonSpreadEngine {
-    quadrature: PearsonQuadrature::GaussHermite { order: 32 },
-};
-
 fn price_approximation<T: Real>(
     inp: &SpreadForwardInputs<T>,
     approximate: impl FnOnce(&SpreadForwardInputs<T>) -> T,
 ) -> Result<T, SpreadEngineError> {
     TapeScope::rollback_on_err(|| {
         validate_forward_inputs(inp)?;
-        if let Some(v) = degenerate_zero_var_spread(inp) {
+        if let Some(v) = inp.flat_limit()? {
             return Ok(v);
         }
-        if is_collinear_or_zero_var_spread(inp) {
-            return PEARSON_FALLBACK.price_forwards(inp);
+        if inp.variance1.val().max(inp.variance2.val()) < 1e-14 || singular_projection(inp) {
+            // Both expansions lose resolution at a vanishing projected deviation.
+            return inp.joint_value(inp.variance1.sqrt(), inp.variance2.sqrt());
         }
-        Ok(approximate(inp))
+        let unit = basket_unit(
+            inp.forward1
+                .val()
+                .max(inp.forward2.val())
+                .max(inp.strike.val().abs()),
+        );
+        // Both approximations share the same correction on calls and
+        // puts. Enforce the intrinsic floor once on the cheaper side.
+        let attempt = TapeScope::rollback_on_err(|| {
+            let mut scaled = *inp;
+            if unit != 1. {
+                scaled.forward1 *= T::from_f64(unit.recip());
+                scaled.forward2 *= T::from_f64(unit.recip());
+                scaled.strike *= T::from_f64(unit.recip());
+            }
+            let d = gap(scaled.forward1, scaled.forward2, scaled.strike);
+            let call = d.val() <= 0.;
+            scaled.option_type = if call {
+                OptionType::Call
+            } else {
+                OptionType::Put
+            };
+            let time_value = approximate(&scaled);
+            let cap = if call {
+                scaled.forward1.val() + (-scaled.strike.val()).max(0.)
+            } else {
+                scaled.forward2.val() + scaled.strike.val().max(0.)
+            };
+            if !time_value.all_lanes_finite() || time_value.val() > cap * scaled.discount.val() {
+                return Err(());
+            }
+            let time_value = time_value.max_val(T::zero());
+            let value = if call == inp.option_type.is_call() {
+                time_value
+            } else {
+                time_value + (if call { -d } else { d }) * scaled.discount
+            };
+            Ok(value * unit)
+        });
+        match attempt {
+            Ok(p) => checked_spread(p),
+            Err(()) => inp.joint_value(inp.variance1.sqrt(), inp.variance2.sqrt()),
+        }
     })
 }
 
@@ -452,7 +727,9 @@ impl BjerksundStenslandSpreadEngine {
         &self,
         spec: &SpreadOptionScalarSpec<T>,
     ) -> Result<T, SpreadEngineError> {
-        spec.price_with(Some(PEARSON_FALLBACK), |inp| self.price_forwards(inp))
+        spec.price_with(PearsonSpreadEngine::default(), |inp| {
+            self.price_forwards(inp)
+        })
     }
 
     pub fn price_dated<T: Real>(
@@ -464,9 +741,13 @@ impl BjerksundStenslandSpreadEngine {
         market1: &DatedEquityMarket<T>,
         market2: &DatedEquityMarket<T>,
     ) -> Result<T, SpreadEngineError> {
-        spec.price_with(as_of, spot1, spot2, market1, market2, |inp| {
-            self.price_forwards(inp)
-        })
+        spec.price_with(
+            as_of,
+            [spot1, spot2],
+            [market1, market2],
+            DatedVariances::Curves,
+            |inp| self.price_forwards(inp),
+        )
     }
 
     fn calc_core<T: Real>(inp: &SpreadForwardInputs<T>) -> T {
@@ -489,10 +770,8 @@ impl BjerksundStenslandSpreadEngine {
         let b = f2 / a;
         let sigma1 = variance1.sqrt();
         let sigma2 = variance2.sqrt();
-        let var_eff = (variance1 + b * b * variance2 - rho * b * sigma1 * sigma2 * 2.0)
-            .max_val(T::from_f64(1e-30));
-        let stdev = var_eff.sqrt();
-        let lfa = (f1 / a).ln();
+        let stdev = correlated_difference_std_dev(sigma1, b * sigma2, rho);
+        let lfa = log_ratio(f1, a);
 
         let d1 =
             (lfa + variance1 * 0.5 + b * b * variance2 * 0.5 - b * rho * sigma1 * sigma2) / stdev;
@@ -500,9 +779,7 @@ impl BjerksundStenslandSpreadEngine {
             / stdev;
         let d3 = (lfa - variance1 * 0.5 + b * b * variance2 * 0.5) / stdev;
 
-        (df * cp
-            * (f1 * (d1 * cp).norm_cdf() - f2 * (d2 * cp).norm_cdf() - k * (d3 * cp).norm_cdf()))
-        .max_val(T::zero())
+        df * cp * (f1 * (d1 * cp).norm_cdf() - f2 * (d2 * cp).norm_cdf() - k * (d3 * cp).norm_cdf())
     }
 }
 
@@ -541,7 +818,9 @@ impl OperatorSplittingSpreadEngine {
         &self,
         spec: &SpreadOptionScalarSpec<T>,
     ) -> Result<T, SpreadEngineError> {
-        spec.price_with(Some(PEARSON_FALLBACK), |inp| self.price_forwards(inp))
+        spec.price_with(PearsonSpreadEngine::default(), |inp| {
+            self.price_forwards(inp)
+        })
     }
 
     pub fn price_dated<T: Real>(
@@ -553,9 +832,13 @@ impl OperatorSplittingSpreadEngine {
         market1: &DatedEquityMarket<T>,
         market2: &DatedEquityMarket<T>,
     ) -> Result<T, SpreadEngineError> {
-        spec.price_with(as_of, spot1, spot2, market1, market2, |inp| {
-            self.price_forwards(inp)
-        })
+        spec.price_with(
+            as_of,
+            [spot1, spot2],
+            [market1, market2],
+            DatedVariances::Curves,
+            |inp| self.price_forwards(inp),
+        )
     }
 
     fn calc_core<T: Real>(&self, inp: &SpreadForwardInputs<T>) -> T {
@@ -576,287 +859,91 @@ impl OperatorSplittingSpreadEngine {
         rho: T,
         df: T,
     ) -> T {
-        let parity_price = |call_price: T| -> T {
-            let raw = if option_type.is_call() {
-                call_price
-            } else {
-                call_price - df * (f1 - f2 - k)
-            };
-            raw.max_val(T::zero())
-        };
-
         let r2 = f2 + k;
         let vol1 = variance1.sqrt();
         let vol2 = variance2.sqrt();
         let sig2 = vol2 * f2 / r2;
-        let sig_m2 = (variance1 + sig2 * (sig2 - rho * vol1 * 2.0)).max_val(T::from_f64(1e-30));
-        let sig_m = sig_m2.sqrt();
-
-        let d1 = (f1.ln() - r2.ln()) / sig_m + sig_m * 0.5;
+        let carry = rho * vol1;
+        let residual = (T::one() - rho) * (T::one() + rho) * variance1;
+        let e = carry - sig2;
+        let sig_m = (e * e + residual).sqrt();
+        let log = if sig_m.val() < 0.01 {
+            log_ratio(f1, r2)
+        } else {
+            f1.ln() - r2.ln()
+        };
+        let d1 = log / sig_m + sig_m * 0.5;
         let d2 = d1 - sig_m;
-        let kirk_call = df * (f1 * d1.norm_cdf() - r2 * d2.norm_cdf());
-
-        if k.val().abs() <= 1e-15 && !k.has_nonzero_derivative_lanes() {
-            return parity_price(kirk_call);
-        }
-
-        let vs = vol2 / sig_m2;
-        let e = rho * vol1 - sig2;
-        let rs = e * e;
-        let one_minus_rho2 = T::one() - rho * rho;
-
-        // Avoid sig2 == 0 division in `-d2 * rs / sig2` by writing `-(d2 * rs * r2) / (vol2 * f2)` = `-d2 * rs / sig2`
-        // and noting `sig2 * vs = f2 * vol2^2 / (r2 * sig_m2)`:
-        let o_plt = -sig2
-            * k
-            * df
-            * d2.norm_pdf()
-            * vs
-            * (-d2 * rs
-                - vs * sig_m * sig2 * (k / r2) * (rs * d1 * d2 + one_minus_rho2 * variance1) * 0.5);
-
+        // The correction is the same on both sides. Compute the base
+        // option directly to preserve an out-of-the-money put.
+        let cp = if option_type.is_call() { 1. } else { -1. };
+        let kirk = if sig_m.val() > 1e-4 && cp * d1.val() > -6. {
+            df * cp * (f1 * (d1 * cp).norm_cdf() - r2 * (d2 * cp).norm_cdf())
+        } else {
+            black76_price_with_difference(
+                f1,
+                r2,
+                gap(f1, f2, k),
+                sig_m,
+                T::one(),
+                df,
+                option_type.is_call(),
+            )
+        };
+        let share = k / r2;
         if self.order == OperatorSplittingOrder::First {
-            return parity_price(kirk_call + o_plt * 0.5);
+            let first = Self::correction(log, sig2, share, vol2, carry, residual);
+            return kirk + df * k * first * 0.5;
         }
 
-        let r1 = f1 / r2;
-        let vol12 = variance1;
-        let vol22 = variance2;
-        let vol23 = vol22 * vol2;
+        // QuantLib's splitting operator in u=log(F1/R2), v=log(R2).
+        // L=(e*a ∂u + a²/2 ∂v)(∂v−1), a=vol2*(1−K/R2), e=rho*vol1−a.
+        // Apply L to the first correction in one mixed derivative. The
+        // coefficients of the outer direction are fixed for this application.
+        type Mixed<S> = Jet1<Jet1<S>>;
+        let constant = |x| Mixed::constant(Jet1::constant(x));
+        let du = e * sig2;
+        let dv = sig2 * sig2 * 0.5;
+        let u = Mixed {
+            v: Jet1::constant(log),
+            dv: Jet1::constant(du),
+        };
+        // Both K/R2 and a have second v-derivative opposite their first.
+        let shifted = |value: T, slope: T| Mixed {
+            v: Jet1 {
+                v: value,
+                dv: slope,
+            },
+            dv: Jet1 {
+                v: slope * dv,
+                dv: -slope * dv,
+            },
+        };
+        let term = Self::correction(
+            u,
+            shifted(sig2, vol2 * share),
+            shifted(share, -share),
+            constant(vol2),
+            constant(carry),
+            constant(residual),
+        );
+        let second = term.dv.dv - term.dv.v;
+        kirk + df * k * (term.v.v * 0.5 + second * 0.125)
+    }
 
-        // Removable-singularity threshold `rs < QL_EPSILON^(5/8)` (~1.778e-10) from `operatorsplittingspreadengine.cpp` line 95:
-        if rs.val() < f64::EPSILON.powf(0.625) {
-            let vol24 = vol22 * vol22;
-            let vol26 = vol22 * vol24;
-            let k2 = k * k;
-            let r22 = r2 * r2;
-            let r24 = r22 * r22;
-            let km_r2 = k - r2;
-            let km_r22 = km_r2 * km_r2;
-            let ln_r1 = r1.ln();
-
-            let num_inner = -r22 * r24 * (k2 * 7.0 - k * r2 * 7.0 + r22) * vol12 * vol12 * 8.0
-                + km_r22
-                    * r24
-                    * vol12
-                    * (-k * r2 * 112.0 + r22 * 16.0 + k2 * (vol12 * 3.0 + 124.0))
-                    * vol22
-                - km_r22
-                    * km_r22
-                    * r22
-                    * (-k * r2 * 28.0 + r22 * 4.0 + k2 * (vol12 * 3.0 + 34.0))
-                    * vol24
-                    * 2.0
-                + k2 * km_r22 * km_r22 * km_r22 * vol26 * 3.0
-                - k * km_r2
-                    * r24
-                    * ln_r1
-                    * (-r22 * vol12 * 4.0 + km_r22 * vol22 * 4.0 + k * km_r2 * vol22 * ln_r1 * 3.0)
-                    * 4.0;
-            let exp_arg_num = -r22 * vol12 + km_r22 * vol22 + r22 * ln_r1 * 2.0;
-            let exp_arg =
-                (exp_arg_num * exp_arg_num) / (r24 * vol12 * 8.0 - km_r22 * r22 * vol22 * 8.0);
-            let diff_sq = r22 * vol12 - km_r22 * vol22;
-            // The limiting correction carries the same discount factor as the regular branch.
-            let den = exp_arg.exp()
-                * SQRT_TWO_PI_F64
-                * r22
-                * r24
-                * r2
-                * (diff_sq * diff_sq)
-                * (vol12 - km_r22 * vol22 / r22)
-                    .max_val(T::from_f64(1e-30))
-                    .sqrt();
-            let oo_plt = -df * (k2 * km_r22 * vol26 * num_inner) * 0.0625 / den;
-            return parity_price(kirk_call + o_plt * 0.5 + oo_plt * 0.125);
-        }
-
-        let f2_v = f2;
-        let f22 = f2_v * f2_v;
-        let f23 = f22 * f2_v;
-        let f24 = f22 * f22;
-
-        let ir2 = T::one() / r2;
-        let ir22 = ir2 * ir2;
-        let ir23 = ir22 * ir2;
-        let ir24 = ir22 * ir22;
-
-        let a = vol12 - f2_v * ir2 * rho * vol1 * vol2 * 2.0 + f22 * ir22 * vol22;
-        let a2 = a * a;
-        let b = a * 0.5 + r1.ln();
-        let b2 = b * b;
-        let c = a.sqrt();
-        let d = b / c;
-        let e2 = e * e;
-        let f = d - c;
-        let g = -ir2 * rho * vol1 * vol2 * 2.0
-            + f2_v * ir22 * rho * vol1 * vol2 * 2.0
-            + f2_v * ir22 * vol22 * 2.0
-            - f22 * ir23 * vol22 * 2.0;
-        let j = one_minus_rho2;
-        let iat = T::one() / c;
-        let l = b * iat - c;
-        let m = f * (T::one() - (r2 * rho * vol1) / (f2_v * vol2))
-            - (e * ir2 * k * (d * l + (j * vol12) / e2) * vol2) / (c * 2.0);
-        let n = (iat * (T::one() - (r2 * rho * vol1) / (f2_v * vol2))) / r1
-            - (e * ir2 * k * ((f * iat) / r1 + b / (a * r1)) * vol2) / (c * 2.0);
-        let o = df * (-f * f * 0.5).exp();
-        let p = d * l + (j * vol12) / e2;
-        let q = (-j * vol12 * 2.0 * (-ir2 * vol2 + f2_v * ir22 * vol2)) / (e2 * e);
-        let s = q - (b2 * g) / (a2 * 2.0) - (b * f * g) / (a * c * 2.0) + (f * g) / (c * 2.0);
-        let u = f * (-(rho * vol1) / (f2_v * vol2) + (r2 * rho * vol1) / (f22 * vol2));
-        let v = -(b * g * (T::one() - (r2 * rho * vol1) / (f2_v * vol2))) / (a * c) * 0.5;
-        let z = ir22 * rho * vol1 * vol2 * 4.0 - f2_v * ir23 * rho * vol1 * vol2 * 4.0
-            + ir22 * vol22 * 2.0
-            - f2_v * ir23 * vol22 * 8.0
-            + f22 * ir24 * vol22 * 6.0;
-        let y = z;
-        let w = (g * g * 3.0) / (a2 * c * 4.0) - z / (a * c * 2.0);
-        let x = u
-            + v
-            + (e * g * ir2 * k * p * vol2) / (a * c * 4.0)
-            + (e * ir22 * k * p * vol2) / (c * 2.0)
-            - (e * ir2 * k * s * vol2) / (c * 2.0)
-            - (ir2 * k * p * vol2 * (-ir2 * vol2 + f2_v * ir22 * vol2)) / (c * 2.0);
-
-        let f_sq_m1 = f * f - 1.0;
-        let term1 = -c * b2 * e2 * e * f_sq_m1 * f23 * f24 * g * g * ir22 * m * vol23 * 2.0;
-        let term2 = b2 * e2 * e2 * f23 * f24 * g * g * ir2 * ir22 * k * vol22 * vol22 * 2.0;
-        let term3 = a
-            * b
-            * e2
-            * e
-            * f23
-            * f22
-            * g
-            * ir22
-            * vol2
-            * (-e2 * f2_v * ir2 * k * vol22 * 8.0 + f * f22 * g * m * vol22 * 7.0)
-            * 2.0;
-        let term4 = -a
-            * c
-            * e2
-            * e
-            * f23
-            * f22
-            * g
-            * ir22
-            * vol2
-            * (e * f2_v * vol2 * (-b * f_sq_m1 * m * 2.0 + e * f * ir2 * k * vol2) * 4.0
-                + f22 * g * (m * 16.0 + e * (f * 2.0 + b * iat * 3.0) * ir2 * k * vol2) * vol22);
-
-        let sub5a = e2
-            * f22
-            * vol2
-            * (f22 * iat * ir22 * r2 * rho * vol1 * 4.0 + f23 * ir22 * n * r1 * vol2 * 8.0
-                - f24 * ir23 * n * r1 * vol2 * 12.0
-                - f23 * ir22 * (iat * rho * vol1 * 4.0 + f22 * ir2 * k * p * vol23 * w));
-        let sub5b = f23
-            * f22
-            * vol22
-            * vol22
-            * (ir22 * (-f2_v * ir2 * 2.0 + f22 * ir22 * 3.0) * m
-                + f22 * (ir2 * 2.0 - f2_v * ir22 * 3.0) * ir23 * m
-                + f22 * ir22 * (-ir2 + f2_v * ir22) * x)
-            * 4.0;
-        let sub5c = e
-            * f22
-            * (f24 * f2_v * ir24 * n * r1 * vol23 * 2.0
-                + f * f2_v * f22 * ir22 * rho * vol1 * vol22 * 2.0
-                - f * f22 * ir22 * r2 * rho * vol1 * vol22 * 2.0
-                - b * f24 * ir22 * r2 * rho * vol1 * vol22 * w
-                - f24
-                    * vol2
-                    * (ir23 * n * r1 * vol22 + ir23 * m * vol22 * 4.0 - ir22 * vol22 * x * 2.0)
-                    * 2.0
-                + f23
-                    * (ir22 * m * vol23 * 2.0
-                        + f22 * ir24 * m * vol23 * 6.0
-                        + b * f22 * ir22 * vol23 * w
-                        - f22 * ir23 * vol23 * x * 4.0))
-            * 2.0;
-        let term5 = -a2 * a * c * e2 * (sub5a + sub5b + sub5c) * 4.0;
-
-        let term6 = a2
-            * c
-            * e2
-            * f23
-            * f22
-            * vol2
-            * (f22 * g * ir22 * (-ir2 + f2_v * ir22) * m * vol23 * 8.0
-                + e2 * ir22
-                    * vol2
-                    * (f2_v * g * n * r1 * 8.0 + b * f22 * iat * ir2 * k * vol22 * (y - z))
-                + e * vol22
-                    * (f2_v * g * ir22 * m * 4.0
-                        + f22 * (-g * ir23 * m * 4.0 + g * ir22 * x * 2.0 + ir22 * m * z))
-                    * 4.0)
-            * 2.0;
-
-        let diff_ir = ir2 - f2_v * ir22;
-        let sub7a = -e2 * e2 * e * f * f24 * iat * ir24 * k * vol23 * 4.0
-            + e * f2_v * f24 * ir23 * (-ir22 + f2_v * ir23) * j * k * vol12 * vol23 * vol22 * 8.0
-            + f2_v * f24 * ir23 * (diff_ir * diff_ir) * j * k * vol12 * vol23 * vol23 * 12.0;
-        let sub7b = e2
-            * e2
-            * f2_v
-            * vol22
-            * (f24 * ir22 * k * vol22 * ((ir23 * p - ir22 * s) * 2.0 + b2 * iat * ir2 * w) * 2.0
-                + f * (f22 * ir22 * (m * 4.0 + f22 * iat * ir2 * ir22 * k * vol22) * 4.0
-                    - f23 * (ir23 * m * 6.0 + iat * ir24 * k * vol22 - ir22 * x * 2.0) * 4.0
-                    + f24 * ir23 * k * vol22 * (b * w * 2.0 + iat * y)));
-        let sub7c = -e2
-            * e
-            * f22
-            * ir22
-            * (f * f22 * diff_ir * m * vol23 * 4.0
-                + f22
-                    * vol22
-                    * (f2_v
-                        * vol2
-                        * (k * (f2_v * ir24 * p * 2.0 + ir22 * s - ir23 * (p * 2.0 + f2_v * s))
-                            * vol22
-                            * 2.0
-                            + y
-                            - z)
-                        + r2 * rho * vol1 * (-y + z)))
-            * 2.0;
-        let term7 = a2 * a * f22 * (sub7a + sub7b + sub7c) * 2.0;
-
-        let sub8 =
-            e2 * e * f23 * ir22 * k * (b * ir22 * 2.0 + g * (f * iat - 1.0) * ir2) * vol23 * 2.0
-                + b * f * f22 * f22 * g * ir22 * (-diff_ir) * m * vol22 * vol22 * 4.0
-                + e2 * f22
-                    * ir22
-                    * vol2
-                    * (b * f2_v * ir2 * diff_ir * k * vol23 * 2.0
-                        + g * (r2 * rho * vol1 * 2.0
-                            + f2_v * (-T::one() + f * m * 3.0 + b * f * n * r1) * vol2 * 2.0
-                            + f22 * k * (-ir22 * p + ir2 * s) * vol23))
-                    * 2.0
-                + e * vol22
-                    * (f2_v
-                        * f22
-                        * g
-                        * ir22
-                        * (g * r2 * rho * vol1
-                            + f2_v * g * (f * m - 1.0) * vol2
-                            + f2_v * ir2 * (-diff_ir) * k * p * vol23 * 2.0)
-                        + b * (f2_v * f22 * g * ir22 * rho * vol1 * 2.0
-                            - f22 * g * ir22 * r2 * rho * vol1 * 2.0
-                            + f * f23 * g * ir22 * m * vol2 * 4.0
-                            + f * f24
-                                * vol2
-                                * (-g * ir23 * m * 4.0 + g * ir22 * x * 2.0 + ir22 * m * z))
-                            * 2.0);
-        let term8 = -a2 * e2 * f23 * sub8 * 2.0;
-
-        let denom = a2 * a2 * c * e2 * f23 * vol2 * (16.0 * SQRT_TWO_PI_F64);
-        let oo_plt =
-            (k * o * vol23 * (term1 + term2 + term3 + term4 + term5 + term6 + term7 + term8))
-                / denom;
-
-        parity_price(kirk_call + o_plt * 0.5 + oo_plt * 0.125)
+    // L applied to Kirk, divided by discount and strike. Keep the two
+    // contributions to the effective variance separate at e=0.
+    fn correction<T: Real>(u: T, a: T, share: T, vol2: T, carry: T, residual: T) -> T {
+        let e = carry - a;
+        let variance = e * e + residual;
+        let sd = variance.sqrt();
+        let d1 = u / sd + sd * 0.5;
+        let d2 = d1 - sd;
+        let q = e / sd;
+        let w = q * q;
+        a * vol2
+            * d2.norm_pdf()
+            * (d2 * w + (a * vol2 * share / sd) * (w * d1 * d2 + residual / variance) * 0.5)
     }
 }
 
@@ -865,10 +952,20 @@ impl OperatorSplittingSpreadEngine {
 // =============================================================================
 
 /// Quadrature rule selection for [`PearsonSpreadEngine`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// The default changed from the truncated Lobatto rule to `Automatic`.
+/// To keep the old rule select `AdaptiveGaussLobatto` with `tolerance = 1e-10`,
+/// `max_evaluations = 5000` and `n_std = 8.0`. Exhaustive matches must include
+/// `Automatic`. All settings are validated before analytical reductions.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum PearsonQuadrature {
+    /// Integrate the conditional law over the relevant exercise regions
+    /// using the shared [`ql_vol::TwoAssetIntegration`] controls.
+    #[default]
+    Automatic,
     /// Adaptive 4/7-point Gauss–Lobatto–Kronrod over $[-n_{\text{std}}, n_{\text{std}}]$
     /// matching QuantLib `PearsonSpreadEngine` (`pearsonspreadengine.cpp`).
+    /// Exhausting the caller-specified evaluation budget returns an error.
     AdaptiveGaussLobatto {
         tolerance: f64,
         max_evaluations: usize,
@@ -880,17 +977,34 @@ pub enum PearsonQuadrature {
     GaussHermite { order: usize },
 }
 
-impl Default for PearsonQuadrature {
-    fn default() -> Self {
-        Self::AdaptiveGaussLobatto {
-            tolerance: 1e-10,
-            max_evaluations: 1000,
-            n_std: 8.0,
+fn valid_order(n: usize) -> bool {
+    n >= 4 && n.checked_mul(n).is_some()
+}
+
+impl PearsonQuadrature {
+    fn validate(self) -> Result<(), SpreadEngineError> {
+        let positive = |x: f64| x.is_finite() && x > 0.;
+        let valid = match self {
+            Self::Automatic => true,
+            Self::AdaptiveGaussLobatto {
+                tolerance,
+                max_evaluations,
+                n_std,
+            } => positive(tolerance) && max_evaluations >= 16 && positive(n_std),
+            Self::GaussLegendre { order, n_std } => valid_order(order) && positive(n_std),
+            Self::GaussHermite { order } => valid_order(order),
+        };
+        if !valid {
+            return Err(SpreadEngineError::InvalidInput(
+                "invalid Pearson quadrature settings",
+            ));
         }
+        Ok(())
     }
 }
 
-/// Pearson (1995) exact 1D conditional Black76 spread option engine (`QuantLib::PearsonSpreadEngine`).
+/// Pearson (1995) conditional Black76 spread approach. Analytical
+/// exchange, fixed-leg and rank-one reductions precede numerical integration.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PearsonSpreadEngine {
     pub quadrature: PearsonQuadrature,
@@ -917,20 +1031,24 @@ impl PearsonSpreadEngine {
         &self,
         inp: &SpreadForwardInputs<T>,
     ) -> Result<T, SpreadEngineError> {
-        TapeScope::rollback_on_err(|| {
-            validate_forward_inputs(inp)?;
-            if let Some(v) = degenerate_zero_var_spread(inp) {
-                return Ok(v);
-            }
-            self.integrate_conditional(inp)
-        })
+        self.quadrature.validate()?;
+        TapeScope::rollback_on_err(|| self.price_inner(inp))
+    }
+
+    fn price_inner<T: Real>(&self, inp: &SpreadForwardInputs<T>) -> Result<T, SpreadEngineError> {
+        validate_forward_inputs(inp)?;
+        if let Some(v) = inp.flat_limit()? {
+            return Ok(v);
+        }
+        self.integrate_conditional_stdevs(inp, inp.variance1.sqrt(), inp.variance2.sqrt())
     }
 
     pub fn price_scalar<T: Real>(
         &self,
         spec: &SpreadOptionScalarSpec<T>,
     ) -> Result<T, SpreadEngineError> {
-        spec.price_with(Some(*self), |inp| self.price_forwards(inp))
+        self.quadrature.validate()?;
+        spec.price_with(*self, |inp| self.price_inner(inp))
     }
 
     pub fn price_dated<T: Real>(
@@ -942,16 +1060,14 @@ impl PearsonSpreadEngine {
         market1: &DatedEquityMarket<T>,
         market2: &DatedEquityMarket<T>,
     ) -> Result<T, SpreadEngineError> {
-        spec.price_with(as_of, spot1, spot2, market1, market2, |inp| {
-            self.price_forwards(inp)
-        })
-    }
-
-    fn integrate_conditional<T: Real>(
-        &self,
-        inp: &SpreadForwardInputs<T>,
-    ) -> Result<T, SpreadEngineError> {
-        self.integrate_conditional_stdevs(inp, inp.variance1.sqrt(), inp.variance2.sqrt())
+        self.quadrature.validate()?;
+        spec.price_with(
+            as_of,
+            [spot1, spot2],
+            [market1, market2],
+            DatedVariances::Curves,
+            |inp| self.price_inner(inp),
+        )
     }
 
     fn integrate_conditional_stdevs<T: Real>(
@@ -960,94 +1076,78 @@ impl PearsonSpreadEngine {
         sigma1: T,
         sigma2: T,
     ) -> Result<T, SpreadEngineError> {
-        // When leg 1 has zero variance and leg 2 has positive variance (`|rho| < 1`), swap legs
-        // via exact call-put parity so the analytically conditioned Black76 leg retains strictly
-        // positive conditional volatility `sigma2 * sqrt(1 - rho^2) > 0` (preserving C^infty AD!).
-        if inp.variance1.val() <= 1e-30
-            && inp.variance2.val() > 1e-30
-            && (T::one() - inp.correlation * inp.correlation).val() > 1e-12
-        {
-            let swapped_inp = SpreadForwardInputs {
-                option_type: OptionType::Call,
-                forward1: inp.forward2,
-                forward2: inp.forward1,
-                strike: -inp.strike,
-                variance1: inp.variance2,
-                variance2: inp.variance1,
-                correlation: inp.correlation,
-                discount: inp.discount,
-            };
-            let swapped_call = self.integrate_conditional_stdevs(&swapped_inp, sigma2, sigma1)?;
-            return Ok(if inp.option_type.is_call() {
-                (swapped_call + inp.discount * (inp.forward1 - inp.forward2 - inp.strike))
-                    .max_val(T::zero())
-            } else {
-                swapped_call
-            });
-        }
-
-        let f1 = inp.forward1;
-        let f2 = inp.forward2;
-        let strike = inp.strike;
+        let ([f1, f2], strike, cash_unit) = ql_vol::scaled_spread_inputs(
+            [inp.forward1, inp.forward2],
+            inp.strike,
+            inp.correlation.val().abs() < 1.,
+        );
         let v1 = inp.variance1;
         let v2 = inp.variance2;
         let rho = inp.correlation;
-        let one_minus_rho2 = (T::one() - rho * rho).max_val(T::zero());
-        let sigma1_cond = sigma1 * one_minus_rho2.sqrt();
-        let half_rho2_v1 = rho * rho * v1 * 0.5;
-        let half_v2 = v2 * 0.5;
-        let is_call = inp.option_type.is_call();
+        let setup = || {
+            let one_minus_rho2 = (T::one() - rho) * (T::one() + rho);
+            let sigma1_cond = sigma1 * one_minus_rho2.sqrt();
+            let half_rho2_v1 = rho * rho * v1 * 0.5;
+            let half_v2 = v2 * 0.5;
+            let is_call = inp.option_type.is_call();
 
-        let cond_payoff = |z: f64| -> T {
-            let f2z = f2 * (-half_v2 + sigma2 * z).exp();
-            let eff_k = f2z + strike;
-            let f1_cond = f1 * (rho * sigma1 * z - half_rho2_v1).exp();
-            if eff_k.val() <= 0.0 {
-                return if is_call {
-                    (f1_cond - eff_k).max_val(T::zero())
+            let centered = sigma1.val().max(sigma2.val()) < 1e-4;
+            let initial_gap = gap(f1, f2, strike);
+            move |z: f64| -> T {
+                let x2 = sigma2 * z - half_v2;
+                let x1 = rho * sigma1 * z - half_rho2_v1;
+                let eff_k = f2 * x2.exp() + strike;
+                let f1_cond = f1 * x1.exp();
+                let d = if centered {
+                    initial_gap + (f1 * x1.exp_m1() - f2 * x2.exp_m1())
                 } else {
-                    T::zero()
+                    f1_cond - eff_k
                 };
+                if sigma1_cond.val() == 0. && !sigma1_cond.has_nonzero_derivative_lanes() {
+                    return (if is_call { d } else { -d }).max_val(T::zero());
+                }
+                black76_price_with_difference(
+                    f1_cond,
+                    eff_k,
+                    d,
+                    sigma1_cond,
+                    T::one(),
+                    T::one(),
+                    is_call,
+                )
             }
-            if sigma1_cond.val() <= 1e-14 && !sigma1_cond.has_nonzero_derivative_lanes() {
-                return if is_call {
-                    (f1_cond - eff_k).max_val(T::zero())
-                } else {
-                    (eff_k - f1_cond).max_val(T::zero())
-                };
-            }
-            black76_price(f1_cond, eff_k, sigma1_cond, T::one(), T::one(), is_call)
         };
 
         let undiscounted = match self.quadrature {
+            PearsonQuadrature::Automatic => return inp.joint_value(sigma1, sigma2),
             PearsonQuadrature::AdaptiveGaussLobatto {
                 tolerance,
                 max_evaluations,
                 n_std,
             } => {
-                if !tolerance.is_finite()
-                    || tolerance <= 0.0
-                    || !n_std.is_finite()
-                    || n_std <= 0.0
-                    || max_evaluations < 16
-                {
-                    return Err(SpreadEngineError::InvalidInput(
-                        "invalid AdaptiveGaussLobatto parameters in PearsonSpreadEngine",
-                    ));
-                }
+                let cond_payoff = setup();
+                let scale = gap(f1.val(), f2.val(), strike.val())
+                    .abs()
+                    .max(f1.val() * sigma1.val())
+                    .max(f2.val() * sigma2.val());
+                let unit = basket_unit(scale);
                 let f_phi = |z: f64| -> T {
                     let phi_z = INV_SQRT_2PI_F64 * (-0.5 * z * z).exp();
-                    cond_payoff(z) * phi_z
+                    cond_payoff(z) * (phi_z * unit.recip())
                 };
-                adaptive_gauss_lobatto_generic(&f_phi, -n_std, n_std, tolerance, max_evaluations)
+                ql_math::gauss_lobatto_integrate(f_phi, -n_std, n_std, tolerance, max_evaluations)
+                    .map_err(|e| {
+                    SpreadEngineError::InvalidInput(match e {
+                        ql_math::MathError::MaxIterations => {
+                            "Pearson Gauss-Lobatto integration did not converge"
+                        }
+                        _ => "invalid Pearson Gauss-Lobatto integrand",
+                    })
+                })? * unit
             }
             PearsonQuadrature::GaussLegendre { order, n_std } => {
-                if order < 4 || !n_std.is_finite() || n_std <= 0.0 {
-                    return Err(SpreadEngineError::InvalidInput(
-                        "invalid GaussLegendre parameters in PearsonSpreadEngine",
-                    ));
-                }
                 let rule = gauss_legendre(order);
+                let cond_payoff = setup();
                 let mut acc = T::zero();
                 for (&xi, &wi) in rule.nodes().iter().zip(rule.weights().iter()) {
                     let z = n_std * xi;
@@ -1057,144 +1157,14 @@ impl PearsonSpreadEngine {
                 acc
             }
             PearsonQuadrature::GaussHermite { order } => {
-                if order < 4 {
-                    return Err(SpreadEngineError::InvalidInput(
-                        "invalid GaussHermite order in PearsonSpreadEngine",
-                    ));
-                }
                 let rule = probabilist_gauss_hermite(order)
                     .map_err(|_| SpreadEngineError::InvalidInput("GaussHermite rule failed"))?;
-                let mut acc = T::zero();
-                for (&zi, &wi) in rule.nodes().iter().zip(rule.weights().iter()) {
-                    acc += cond_payoff(zi) * wi;
-                }
-                acc
+                rule.integrate_weighted(setup())
             }
         };
 
-        Ok((inp.discount * undiscounted).max_val(T::zero()))
+        checked_spread(inp.discount * undiscounted * cash_unit)
     }
-}
-
-fn adaptive_gauss_lobatto_generic<T: Real, F: Fn(f64) -> T>(
-    f: &F,
-    a: f64,
-    b: f64,
-    abs_tol: f64,
-    max_evals: usize,
-) -> T {
-    const ALPHA: f64 = 0.816_496_580_927_726;
-    const BETA: f64 = 0.447_213_595_499_957_9;
-    const X1: f64 = 0.942_882_415_695_479_7;
-    const X2: f64 = 0.641_853_342_345_781_3;
-    const X3: f64 = 0.236_383_199_662_149_88;
-
-    #[allow(clippy::too_many_arguments)]
-    fn step<T: Real, F: Fn(f64) -> T>(
-        f: &F,
-        a: f64,
-        b: f64,
-        fa: T,
-        fb: T,
-        acc_scale: f64,
-        evals: &mut usize,
-        max_evals: usize,
-        depth: usize,
-    ) -> T {
-        let h = 0.5 * (b - a);
-        let m = 0.5 * (a + b);
-        let mll = m - ALPHA * h;
-        let ml = m - BETA * h;
-        let mr = m + BETA * h;
-        let mrr = m + ALPHA * h;
-        let fmll = f(mll);
-        let fml = f(ml);
-        let fm = f(m);
-        let fmr = f(mr);
-        let fmrr = f(mrr);
-        *evals += 5;
-
-        let i2 = (h / 6.0) * (fa.val() + fb.val() + 5.0 * (fml.val() + fmr.val()));
-        let i1 = ((fa + fb) * 77.0 + (fmll + fmrr) * 432.0 + (fml + fmr) * 625.0 + fm * 672.0)
-            * (h / 1470.0);
-
-        let dist = std::hint::black_box(acc_scale + (i1.val() - i2));
-        if dist == acc_scale || mll <= a || b <= mrr || *evals >= max_evals || depth >= 28 {
-            return i1;
-        }
-        step(f, a, mll, fa, fmll, acc_scale, evals, max_evals, depth + 1)
-            + step(
-                f,
-                mll,
-                ml,
-                fmll,
-                fml,
-                acc_scale,
-                evals,
-                max_evals,
-                depth + 1,
-            )
-            + step(f, ml, m, fml, fm, acc_scale, evals, max_evals, depth + 1)
-            + step(f, m, mr, fm, fmr, acc_scale, evals, max_evals, depth + 1)
-            + step(
-                f,
-                mr,
-                mrr,
-                fmr,
-                fmrr,
-                acc_scale,
-                evals,
-                max_evals,
-                depth + 1,
-            )
-            + step(f, mrr, b, fmrr, fb, acc_scale, evals, max_evals, depth + 1)
-    }
-
-    if b == a {
-        return T::zero();
-    }
-    // Gander & Gautschi (2000) / QuantLib `GaussLobattoIntegral::calculateAbsTolerance`
-    // 13-point Kronrod convergence estimate on [a, b]:
-    let m = 0.5 * (a + b);
-    let h = 0.5 * (b - a);
-    let fa = f(a);
-    let fb = f(b);
-    let y1 = fa.val();
-    let y3 = f(m - ALPHA * h).val();
-    let y5 = f(m - BETA * h).val();
-    let y7 = f(m).val();
-    let y9 = f(m + BETA * h).val();
-    let y11 = f(m + ALPHA * h).val();
-    let y13 = fb.val();
-    let f1 = f(m - X1 * h).val();
-    let f2 = f(m + X1 * h).val();
-    let f3 = f(m - X2 * h).val();
-    let f4 = f(m + X2 * h).val();
-    let f5 = f(m - X3 * h).val();
-    let f6 = f(m + X3 * h).val();
-
-    let kron13 = h
-        * (0.015_827_191_973_480_183 * (y1 + y13)
-            + 0.094_273_840_218_850_05 * (f1 + f2)
-            + 0.155_071_987_336_585_4 * (y3 + y11)
-            + 0.188_821_573_960_182_45 * (f3 + f4)
-            + 0.199_773_405_226_858_53 * (y5 + y9)
-            + 0.224_926_465_333_339_53 * (f5 + f6)
-            + 0.242_611_071_901_407_73 * y7);
-    let i2_0 = (h / 6.0) * (y1 + y13 + 5.0 * (y5 + y9));
-    let i1_0 =
-        (h / 1470.0) * (77.0 * (y1 + y13) + 432.0 * (y3 + y11) + 625.0 * (y5 + y9) + 672.0 * y7);
-    let mut r = if (i2_0 - kron13).abs() != 0.0 {
-        (i1_0 - kron13).abs() / (i2_0 - kron13).abs()
-    } else {
-        1.0
-    };
-    if r == 0.0 || r > 1.0 || !r.is_finite() {
-        r = 1.0;
-    }
-    let acc_scale = abs_tol.max(1e-15) / (r * f64::EPSILON);
-    let mut evals = 15usize;
-    step(f, a, b, fa, fb, acc_scale, &mut evals, max_evals, 0)
 }
 
 // =============================================================================
@@ -1221,7 +1191,7 @@ pub enum SpreadMarginalSmile<T: Real = f64> {
         nu: T,
         expiry: T,
     },
-    /// Tabulated `(log_moneyness_k, total_variance_w)` slice interpolated smoothly via piecewise linear knots.
+    /// Piecewise linear total variance. Upward slope jumps imply probability atoms.
     TabulatedTotalVariance {
         log_moneyness: Vec<f64>,
         total_variance: Vec<T>,
@@ -1229,72 +1199,16 @@ pub enum SpreadMarginalSmile<T: Real = f64> {
 }
 
 impl<T: Real> SpreadMarginalSmile<T> {
-    /// Evaluate Black total variance $w(x) = \sigma_{\text{BS}}(F e^x)^2 T$ at log-moneyness $x = \ln(K / F)$
-    /// (using normalized unit forward $F = 1$ for [`Self::Sabr`]).
+    /// Evaluate Black total variance at log-moneyness x = ln(K/F).
+    /// SABR uses a unit forward here and the traded forward in the copula engine.
     pub fn total_variance_at(&self, x: T) -> Result<T, SpreadEngineError> {
         TapeScope::rollback_on_err(|| {
+            self.validate(T::one())?;
             if !x.all_lanes_finite() {
-                return Err(SpreadEngineError::InvalidInput(
-                    "non-finite log-moneyness in SpreadMarginalSmile::total_variance_at",
-                ));
+                return Err(SpreadEngineError::InvalidInput("non-finite log-moneyness"));
             }
-            let w = match self {
-                Self::FlatVariance { total_variance } => *total_variance,
-                Self::Svi {
-                    a,
-                    b,
-                    sigma,
-                    rho,
-                    m,
-                } => {
-                    if ![*a, *b, *sigma, *rho, *m]
-                        .iter()
-                        .all(|v| v.all_lanes_finite())
-                    {
-                        return Err(SpreadEngineError::InvalidInput(
-                            "non-finite SVI smile parameters",
-                        ));
-                    }
-                    let dx = x - *m;
-                    *a + *b * (*rho * dx + (dx * dx + *sigma * *sigma).sqrt())
-                }
-                Self::Sabr {
-                    alpha,
-                    beta,
-                    rho,
-                    nu,
-                    expiry,
-                } => {
-                    validate_sabr_params(T::one(), *alpha, *beta, *rho, *nu, *expiry)?;
-                    let vol = hagan_sabr_vol_log_moneyness(
-                        T::one(),
-                        x,
-                        *alpha,
-                        *beta,
-                        *rho,
-                        *nu,
-                        *expiry,
-                    );
-                    vol * vol * *expiry
-                }
-                Self::TabulatedTotalVariance {
-                    log_moneyness,
-                    total_variance,
-                } => {
-                    if log_moneyness.len() < 2
-                        || log_moneyness.len() != total_variance.len()
-                        || log_moneyness.iter().any(|k| !k.is_finite())
-                        || log_moneyness.windows(2).any(|w| w[1] <= w[0])
-                        || total_variance.iter().any(|v| !v.all_lanes_finite())
-                    {
-                        return Err(SpreadEngineError::InvalidInput(
-                            "invalid TabulatedTotalVariance knots",
-                        ));
-                    }
-                    eval_tabulated_generic(log_moneyness, total_variance, x)
-                }
-            };
-            if !w.all_lanes_finite() || w.val() < 0.0 {
+            let w = self.variance_and_slope(T::one(), x, |p| p).0;
+            if !w.all_lanes_finite() || w.val() < 0. {
                 return Err(SpreadEngineError::InvalidInput(
                     "negative or non-finite smile total variance",
                 ));
@@ -1303,34 +1217,123 @@ impl<T: Real> SpreadMarginalSmile<T> {
         })
     }
 
-    fn total_variance_with_forward(&self, forward: T, x: T) -> Result<T, SpreadEngineError> {
-        TapeScope::rollback_on_err(|| {
-            if let Self::Sabr {
+    fn validate(&self, forward: T) -> Result<(), SpreadEngineError> {
+        use SpreadEngineError::InvalidInput;
+        match self {
+            Self::FlatVariance { total_variance: w } => {
+                if !w.all_lanes_finite() || w.val() < 0. {
+                    return Err(InvalidInput("invalid flat total variance"));
+                }
+            }
+            Self::Svi {
+                a,
+                b,
+                sigma,
+                rho,
+                m,
+            } => {
+                ql_vol::AdSviSmile::try_new(forward, T::one(), *a, *b, *rho, *m, *sigma)
+                    .map_err(|_| InvalidInput("invalid SVI smile parameters"))?;
+            }
+            Self::Sabr {
                 alpha,
                 beta,
                 rho,
                 nu,
                 expiry,
-            } = self
-            {
-                if !x.all_lanes_finite() {
-                    return Err(SpreadEngineError::InvalidInput(
-                        "non-finite log-moneyness in SABR smile",
-                    ));
+            } => validate_sabr_params(forward, *alpha, *beta, *rho, *nu, *expiry)?,
+            Self::TabulatedTotalVariance {
+                log_moneyness: xs,
+                total_variance: ys,
+            } => {
+                if xs.len() < 2
+                    || xs.len() != ys.len()
+                    || xs.iter().any(|k| !k.is_finite())
+                    || xs.windows(2).any(|w| w[0] >= w[1])
+                    || ys.iter().any(|v| !v.all_lanes_finite() || v.val() < 0.)
+                {
+                    return Err(InvalidInput("invalid TabulatedTotalVariance knots"));
                 }
-                validate_sabr_params(forward, *alpha, *beta, *rho, *nu, *expiry)?;
-                let vol =
-                    hagan_sabr_vol_log_moneyness(forward, x, *alpha, *beta, *rho, *nu, *expiry);
-                let w = vol * vol * *expiry;
-                if !w.all_lanes_finite() || w.val() < 0.0 {
-                    return Err(SpreadEngineError::InvalidInput(
-                        "negative or non-finite SABR total variance",
-                    ));
-                }
-                return Ok(w);
             }
-            self.total_variance_at(x)
-        })
+        }
+        Ok(())
+    }
+
+    // One expression for f64 bracket probes, the exact scalar slope, and
+    // the live implicit residual. The projection never clones the knot grid.
+    fn variance_and_slope<S: Real>(&self, forward: S, x: S, project: impl Fn(T) -> S) -> (S, S) {
+        match self {
+            Self::FlatVariance { total_variance } => (project(*total_variance), S::zero()),
+            Self::Svi {
+                a,
+                b,
+                sigma,
+                rho,
+                m,
+            } => {
+                let t = ql_vol::raw_svi_terms(
+                    x,
+                    project(*a),
+                    project(*b),
+                    project(*rho),
+                    project(*m),
+                    project(*sigma),
+                );
+                (t.w, t.wp)
+            }
+            Self::Sabr {
+                alpha,
+                beta,
+                rho,
+                nu,
+                expiry,
+            } => {
+                let c = |p| Jet1::<S>::constant(project(p));
+                let vol = hagan_sabr_vol_log_moneyness(
+                    Jet1::constant(forward),
+                    Jet1::variable(x),
+                    c(*alpha),
+                    c(*beta),
+                    c(*rho),
+                    c(*nu),
+                    c(*expiry),
+                );
+                if vol.v.val() < 0. {
+                    return (S::from_f64(f64::NAN), S::from_f64(f64::NAN));
+                }
+                let w = vol * vol * c(*expiry);
+                (w.v, w.dv)
+            }
+            Self::TabulatedTotalVariance {
+                log_moneyness: xs,
+                total_variance: ys,
+            } => {
+                let i = xs.partition_point(|&k| k <= x.val()).clamp(1, xs.len() - 1) - 1;
+                let (lo, hi) = (project(ys[i]), project(ys[i + 1]));
+                let slope = (hi - lo) / (xs[i + 1] - xs[i]);
+                // Anchor at the nearer knot so a small quoted endpoint
+                // survives a steep variance slope.
+                let value = if x.val() - xs[i] <= xs[i + 1] - x.val() {
+                    (x - xs[i]).mul_add(slope, lo)
+                } else {
+                    (x - xs[i + 1]).mul_add(slope, hi)
+                };
+                (value, slope)
+            }
+        }
+    }
+
+    // Breeden–Litzenberger. The slope of the put in strike is
+    // Φ(−d2) + φ(d2) d√w/dx. Compute the upper tail directly.
+    fn tail<S: Real>(&self, forward: S, x: S, left: bool, project: impl Fn(T) -> S) -> S {
+        let (w, wp) = self.variance_and_slope(forward, x, project);
+        if w.val() <= 0. {
+            return S::from_f64(f64::NAN);
+        }
+        let s = w.sqrt();
+        let z = x / s + s * 0.5;
+        let sign = if left { 1. } else { -1. };
+        (wp / s * (0.5 * sign)).mul_add(z.norm_pdf(), (z * sign).norm_cdf())
     }
 }
 
@@ -1379,22 +1382,7 @@ fn hagan_sabr_vol_log_moneyness<T: Real>(
     let denom_corr = T::one() + omb2 * log2 / 24.0 + omb2 * omb2 * log4 / 1920.0;
 
     let z = (nu / alpha) * fk_pow * log_fk;
-    let z_over_chi = if z.val().abs() < 1e-4 {
-        // Exact Hagan / QuantLib `sabr.cpp:73` small-z expansion `z / chi(z)`:
-        let z2 = z * z;
-        T::one() - rho * z * 0.5 - (rho * rho * 3.0 - 2.0) * z2 / 12.0
-            + rho * (T::from_f64(5.0) - rho * rho * 6.0) * (z2 * z) / 24.0
-    } else {
-        let numerator = z * (z - rho * 2.0);
-        let d = (T::one() + numerator).max_val(T::from_f64(1e-30)).sqrt();
-        let dm1 = numerator / (d + 1.0);
-        let chi = if z.val() >= rho.val() {
-            ((dm1 + z) / (T::one() - rho)).ln_1p()
-        } else {
-            -((dm1 - z) / (T::one() + rho)).ln_1p()
-        };
-        z / chi
-    };
+    let z_over_chi = ql_vol::sabr_z_over_chi(z, rho);
     // Hagan (2002) Eq. (2.17a) / QuantLib `sabr.cpp:61-64` O(T) expansion factor:
     let time_corr = T::one()
         + expiry
@@ -1402,22 +1390,6 @@ fn hagan_sabr_vol_log_moneyness<T: Real>(
                 + rho * beta * nu * alpha / (fk_pow * 4.0)
                 + (T::from_f64(2.0) - rho * rho * 3.0) * nu * nu / 24.0);
     (alpha / (fk_pow * denom_corr)) * z_over_chi * time_corr
-}
-
-fn eval_tabulated_generic<T: Real>(xs: &[f64], ys: &[T], x: T) -> T {
-    let n = xs.len();
-    let xv = x.val();
-    if xv <= xs[0] {
-        let s = (ys[1] - ys[0]) / (xs[1] - xs[0]);
-        return ys[0] + s * (x - xs[0]);
-    }
-    if xv >= xs[n - 1] {
-        let s = (ys[n - 1] - ys[n - 2]) / (xs[n - 1] - xs[n - 2]);
-        return ys[n - 1] + s * (x - xs[n - 1]);
-    }
-    let idx = xs.partition_point(|&xi| xi <= xv).clamp(1, n - 1) - 1;
-    let w = (x - xs[idx]) / (xs[idx + 1] - xs[idx]);
-    ys[idx] + (ys[idx + 1] - ys[idx]) * w
 }
 
 /// Smile-aware Gaussian copula spread option specification.
@@ -1435,6 +1407,11 @@ pub struct GaussianCopulaSpreadSpec<T: Real = f64> {
 
 /// Gaussian copula spread option engine with smile-implied marginals
 /// (`QuantLib::GaussianCopulaSpreadEngine` in `gaussiancopulaspreadengine.cpp`).
+/// The finite Hermite rule is normalized to both forwards. Its derivatives
+/// describe the discrete approximation, including its sampled payoff kinks.
+/// Parameterized smiles use the selected interpolation grid even if the
+/// supplied parameters give constant variance. Marginal quantiles outside
+/// that grid are held at their boundary values.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GaussianCopulaSpreadEngine {
     pub n_points: usize,
@@ -1466,6 +1443,15 @@ impl GaussianCopulaSpreadEngine {
         self
     }
 
+    fn validate_order(&self) -> Result<(), SpreadEngineError> {
+        if !valid_order(self.n_points) {
+            return Err(SpreadEngineError::InvalidInput(
+                "invalid Gaussian copula quadrature order",
+            ));
+        }
+        Ok(())
+    }
+
     /// Price from explicit marginal smiles (`FlatVariance`, `Svi`, `Sabr`, or `TabulatedTotalVariance`).
     pub fn price<T: Real>(
         &self,
@@ -1480,10 +1466,6 @@ impl GaussianCopulaSpreadEngine {
         inp: &SpreadForwardInputs<T>,
     ) -> Result<T, SpreadEngineError> {
         TapeScope::rollback_on_err(|| {
-            validate_forward_inputs(inp)?;
-            if let Some(v) = degenerate_zero_var_spread(inp) {
-                return Ok(v);
-            }
             self.price_inner(&GaussianCopulaSpreadSpec {
                 option_type: inp.option_type,
                 forward1: inp.forward1,
@@ -1506,7 +1488,10 @@ impl GaussianCopulaSpreadEngine {
         &self,
         spec: &SpreadOptionScalarSpec<T>,
     ) -> Result<T, SpreadEngineError> {
-        spec.price_with(None, |inp| self.price_forwards(inp))
+        self.validate_order()?;
+        spec.price_with(PearsonSpreadEngine::default(), |inp| {
+            self.price_forwards(inp)
+        })
     }
 
     /// Price over paired [`DatedEquityMarket`] term structures (with optional marginal smile overrides).
@@ -1519,9 +1504,14 @@ impl GaussianCopulaSpreadEngine {
         market1: &DatedEquityMarket<T>,
         market2: &DatedEquityMarket<T>,
     ) -> Result<T, SpreadEngineError> {
-        spec.price_with(as_of, spot1, spot2, market1, market2, |inp| {
-            self.price_forwards(inp)
-        })
+        self.validate_order()?;
+        spec.price_with(
+            as_of,
+            [spot1, spot2],
+            [market1, market2],
+            DatedVariances::Curves,
+            |inp| self.price_forwards(inp),
+        )
     }
 
     /// Price over paired [`DatedEquityMarket`] curves with explicit marginal volatility smiles at `expiry`.
@@ -1537,10 +1527,15 @@ impl GaussianCopulaSpreadEngine {
         smile1: SpreadMarginalSmile<T>,
         smile2: SpreadMarginalSmile<T>,
     ) -> Result<T, SpreadEngineError> {
-        spec.price_with(as_of, spot1, spot2, market1, market2, |inp| {
-            if as_of >= spec.expiry {
-                return self.price_forwards(inp);
-            }
+        self.validate_order()?;
+        let source = match (&smile1, &smile2) {
+            (
+                SpreadMarginalSmile::FlatVariance { total_variance: x },
+                SpreadMarginalSmile::FlatVariance { total_variance: y },
+            ) => DatedVariances::Flat(*x, *y),
+            _ => DatedVariances::Smiles,
+        };
+        spec.price_with(as_of, [spot1, spot2], [market1, market2], source, |inp| {
             self.price_inner(&GaussianCopulaSpreadSpec {
                 option_type: spec.option_type,
                 forward1: inp.forward1,
@@ -1577,11 +1572,45 @@ impl GaussianCopulaSpreadEngine {
             ));
         }
 
+        self.validate_order()?;
+        for (f, smile) in [(spec.forward1, &spec.smile1), (spec.forward2, &spec.smile2)] {
+            smile.validate(f)?;
+            if !matches!(smile, SpreadMarginalSmile::FlatVariance { .. })
+                && (self.n_smile_strikes < 16
+                    || !self.smile_n_std.is_finite()
+                    || self.smile_n_std <= 0.)
+            {
+                return Err(SpreadEngineError::InvalidInput(
+                    "invalid smile interpolation grid",
+                ));
+            }
+        }
+        let mut centered = false;
+        // A live shape parameter, such as b=0 in SVI, can still move
+        // the digital. Keep the same grid with or without active lanes.
+        if let (
+            SpreadMarginalSmile::FlatVariance { total_variance: v },
+            SpreadMarginalSmile::FlatVariance { total_variance: w },
+        ) = (&spec.smile1, &spec.smile2)
+        {
+            let inp = SpreadForwardInputs {
+                option_type: spec.option_type,
+                forward1: spec.forward1,
+                forward2: spec.forward2,
+                strike: spec.strike,
+                variance1: *v,
+                variance2: *w,
+                correlation: spec.correlation,
+                discount: spec.discount,
+            };
+            validate_forward_inputs(&inp)?;
+            if let Some(p) = inp.flat_limit()? {
+                return Ok(p);
+            }
+            centered = v.val().max(w.val()) < 1e-8;
+        }
         let rule = probabilist_gauss_hermite(self.n_points)
             .map_err(|_| SpreadEngineError::InvalidInput("GaussHermite quadrature failed"))?;
-        let z_nodes = rule.nodes();
-        let w_nodes = rule.weights();
-
         let qmap1 = MarginalQuantileMap::build(
             spec.forward1,
             &spec.smile1,
@@ -1596,49 +1625,61 @@ impl GaussianCopulaSpreadEngine {
         )?;
 
         let rho = spec.correlation;
-        let rho_comp = (T::one() - rho * rho).max_val(T::zero()).sqrt();
+        if rho.val().abs() == 1. && rho.has_nonzero_derivative_lanes() {
+            return Err(SpreadEngineError::InvalidInput(
+                "undefined copula correlation risk at rank one",
+            ));
+        }
+        let rho_comp = ((T::one() - rho) * (T::one() + rho)).sqrt();
         let is_call = spec.option_type.is_call();
 
-        // Precompute S_1(z_1) at outer Gauss-Hermite nodes:
-        let s1_vals: Vec<T> = z_nodes
-            .iter()
-            .map(|&z1| qmap1.spot_at_normal_z(T::from_f64(z1)))
-            .collect();
-
-        let mut sum = T::zero();
-        for (i, &z1) in z_nodes.iter().enumerate() {
-            let s1 = s1_vals[i];
-            let mut inner = T::zero();
-            for (j, &z2_perp) in z_nodes.iter().enumerate() {
-                let z2 = rho * z1 + rho_comp * z2_perp;
-                let s2 = qmap2.spot_at_normal_z(z2);
-                let diff = s1 - s2 - spec.strike;
-                let pay = if is_call {
-                    diff.max_val(T::zero())
-                } else {
-                    (-diff).max_val(T::zero())
-                };
-                inner += pay * w_nodes[j];
+        let s1 = |z| qmap1.ratio(T::from_f64(z), centered);
+        let s2 = |x: f64, y: f64| qmap2.ratio(rho * x + rho_comp * y, centered);
+        // A truncated inverse smile need not have unit mean on this grid.
+        // Match each supplied forward under the same Gaussian weights
+        // used by both payoffs, including the conditional second leg.
+        let ([a, b], k, unit) = ql_vol::scaled_spread_inputs(
+            [spec.forward1, spec.forward2],
+            spec.strike,
+            rho.val().abs() < 1.,
+        );
+        let (f1, f2, offset) = if centered {
+            (a, b, gap(a, b, k))
+        } else {
+            let mean1 = rule.integrate_weighted(s1);
+            let mean2 = if let MarginalQuantileMap::Flat { half_var, std } = qmap2 {
+                let moment =
+                    |loading: T| rule.integrate_weighted(|z| (loading * z - half_var * 0.5).exp());
+                moment(std * rho) * moment(std * rho_comp)
+            } else {
+                rule.integrate_weighted(|x| rule.integrate_weighted(|y| s2(x, y)))
+            };
+            if mean1.val() <= 0. || mean2.val() <= 0. {
+                return Err(SpreadEngineError::InvalidInput("zero copula marginal mean"));
             }
-            sum += inner * w_nodes[i];
-        }
-
-        Ok((spec.discount * sum).max_val(T::zero()))
+            (a / mean1, b / mean2, -k)
+        };
+        let sum = rule.integrate_weighted(|z1| {
+            let a = f1 * s1(z1);
+            rule.integrate_weighted(|z2| {
+                let diff = a - f2 * s2(z1, z2) + offset;
+                if !diff.all_lanes_finite() {
+                    return T::from_f64(f64::NAN);
+                }
+                (if is_call { diff } else { -diff }).max_val(T::zero())
+            })
+        });
+        checked_spread(spec.discount * sum * unit)
     }
 }
 
-/// Marginal quantile representation $z \sim \mathcal{N}(0, 1) \mapsto S(z) = F \exp(x(z))$
-/// generic over `T: Real` (closed-form for `FlatVariance`, and Breeden–Litzenberger monotone
-/// cubic spline with IFT AD knot lifting for general implied-volatility smiles, matching
-/// `SmileSectionRNDCalculator` in `smilesectionrndcalculator.cpp`).
+// Map the Gaussian node to a terminal price relative to the quoted forward.
 enum MarginalQuantileMap<T: Real> {
     Flat {
-        forward: T,
         half_var: T,
         std: T,
     },
     SmileSpline {
-        forward: T,
         z_knots: Vec<f64>,
         x_knots: Vec<T>,
         m_slopes: Vec<T>,
@@ -1652,271 +1693,135 @@ impl<T: Real> MarginalQuantileMap<T> {
         n_strikes: usize,
         n_std: f64,
     ) -> Result<Self, SpreadEngineError> {
-        if let SpreadMarginalSmile::FlatVariance { total_variance } = smile {
-            if !total_variance.all_lanes_finite() || total_variance.val() < 0.0 {
+        if let SpreadMarginalSmile::FlatVariance { total_variance: w } = smile {
+            if w.val() == 0. && w.has_nonzero_derivative_lanes() {
                 return Err(SpreadEngineError::InvalidInput(
-                    "negative FlatVariance in MarginalQuantileMap",
+                    "zero total variance risk requires a volatility quote",
                 ));
             }
             return Ok(Self::Flat {
-                forward,
-                half_var: *total_variance * 0.5,
-                std: total_variance.sqrt(),
+                half_var: *w * 0.5,
+                std: w.sqrt(),
             });
         }
-
-        let w_atm = smile.total_variance_with_forward(forward, T::zero())?;
-        if w_atm.val() <= 0.0 {
-            return Err(SpreadEngineError::SmileQuantile(
+        let mut z_knots = Vec::new();
+        let mut x_knots = Vec::new();
+        z_knots
+            .try_reserve_exact(n_strikes)
+            .and_then(|_| x_knots.try_reserve_exact(n_strikes))
+            .map_err(|_| SpreadEngineError::InvalidInput("smile grid allocation failed"))?;
+        use SpreadEngineError::SmileQuantile;
+        let f = forward.val();
+        let w = smile.variance_and_slope(f, 0., Real::val).0;
+        if !w.is_finite() || w <= 0. {
+            return Err(SmileQuantile(
                 "smile ATM variance must be strictly positive",
             ));
         }
-        let log_std = w_atm.val().sqrt();
-
-        // Primal digital tail probability and normal quantile `z(x)` matching `smilesectionrndcalculator.cpp`:
-        // Normalized to F = 1 (`K_norm = exp(x)`), digital call/put via centered strike difference `gap = 2e-6 * K_norm`.
-        let rel_gap = 5.0e-5_f64;
-        let raw_tail_prob_f64 = |x: f64| -> Option<(f64, bool)> {
-            let k_norm = x.exp();
-            if !k_norm.is_finite() || k_norm <= 0.0 {
-                return None;
+        let butterfly =
+            SmileQuantile("negative Breeden-Litzenberger density (butterfly arbitrage)");
+        let unusable = SmileQuantile("unusable smile probability");
+        let probe = |x: f64, left: bool| {
+            smile.tail(Jet1::<f64>::constant(f), Jet1::variable(x), left, |v| {
+                Jet1::constant(v.val())
+            })
+        };
+        let quantile = |x: f64| -> Result<f64, SpreadEngineError> {
+            let left = x <= 0.;
+            let p = probe(x, left);
+            if p.v < 0. || p.v > 1. || (if left { p.dv } else { -p.dv }) < 0. {
+                return Err(butterfly);
             }
-            let gap = (k_norm * rel_gap).max(f64::EPSILON);
-            let k_lo = (k_norm - 0.5 * gap).max(f64::MIN_POSITIVE);
-            let k_hi = k_norm + 0.5 * gap;
-            let w_lo = smile
-                .total_variance_with_forward(forward, T::from_f64(k_lo.ln()))
-                .ok()?
-                .val();
-            let w_hi = smile
-                .total_variance_with_forward(forward, T::from_f64(k_hi.ln()))
-                .ok()?
-                .val();
-            let is_left = x <= 0.0;
-            let raw_p = if is_left {
-                // Put digital P(S <= K) = (Put(K + gap/2) - Put(K - gap/2)) / gap
-                let p_hi = black76_price(1.0, k_hi, w_hi.sqrt(), 1.0, 1.0, false);
-                let p_lo = black76_price(1.0, k_lo, w_lo.sqrt(), 1.0, 1.0, false);
-                (p_hi - p_lo) / (k_hi - k_lo)
-            } else {
-                // Call digital P(S > K) = (Call(K - gap/2) - Call(K + gap/2)) / gap
-                let c_lo = black76_price(1.0, k_lo, w_lo.sqrt(), 1.0, 1.0, true);
-                let c_hi = black76_price(1.0, k_hi, w_hi.sqrt(), 1.0, 1.0, true);
-                (c_lo - c_hi) / (k_hi - k_lo)
-            };
-            raw_p.is_finite().then_some((raw_p, is_left))
-        };
-
-        let tail_prob_f64 = |x: f64| -> Option<(f64, bool)> {
-            let (raw_p, is_left) = raw_tail_prob_f64(x)?;
-            if raw_p <= 0.0 || raw_p >= 1.0 {
-                return None;
+            if !(p.v > 0. && p.v < 1.) || !p.dv.is_finite() {
+                return Err(unusable);
             }
-            Some((raw_p, is_left))
+            let z = inv_norm_cdf_f64(p.v);
+            Ok(if left { z } else { -z })
         };
-
-        let normal_z_f64 = |x: f64| -> Option<f64> {
-            let (p, is_left) = tail_prob_f64(x)?;
-            let z = if is_left {
-                inv_norm_cdf_f64(p)
-            } else {
-                -inv_norm_cdf_f64(p)
-            };
-            z.is_finite().then_some(z)
-        };
-
-        if let Some((raw_atm, _)) = raw_tail_prob_f64(0.0)
-            && (raw_atm < -1e-6 || raw_atm > 1.0 + 1e-6)
-        {
-            return Err(SpreadEngineError::SmileQuantile(
-                "negative Breeden-Litzenberger density (butterfly arbitrage)",
-            ));
-        }
-        let z_atm =
-            normal_z_f64(0.0).ok_or(SpreadEngineError::SmileQuantile("unusable ATM quantile"))?;
-
-        // Bracket xMin and xMax corresponding to -n_std and +n_std (`smilesectionrndcalculator.cpp` lines 117-162):
-        let find_edge = |target_z: f64| -> Result<f64, SpreadEngineError> {
-            let mut x = 0.0_f64;
-            let mut cur_z = z_atm;
-            let mut step = 0.5 * log_std;
-            let dir = if target_z > z_atm { 1.0 } else { -1.0 };
+        let atm = quantile(0.)?;
+        let edge = |target: f64| -> Result<f64, SpreadEngineError> {
+            let dir = if target > atm { 1. } else { -1. };
+            let mut step = 0.5 * w.sqrt();
+            let (mut x, mut z) = (0., atm);
             for _ in 0..200 {
-                let trial = x + dir * step;
-                if let Some((raw_p, _)) = raw_tail_prob_f64(trial)
-                    && (raw_p < -1e-6 || raw_p > 1.0 + 1e-6)
-                {
-                    return Err(SpreadEngineError::SmileQuantile(
-                        "negative Breeden-Litzenberger density (butterfly arbitrage)",
-                    ));
+                let next = x + dir * step;
+                if next == x {
+                    break;
                 }
-                let Some(tz) = normal_z_f64(trial) else {
-                    step *= 0.5;
-                    if step < 1e-12 {
-                        break;
+                match quantile(next) {
+                    Ok(t) if (t - target) * dir >= 0. => return Ok(next),
+                    Ok(t) if (t - z) * dir < -1e-12 => return Err(butterfly),
+                    Ok(t) => {
+                        x = next;
+                        z = t;
+                        step *= 2.;
                     }
-                    continue;
-                };
-                if cur_z.abs() < 5.0
-                    && ((dir > 0.0 && tz < cur_z - 1e-5) || (dir < 0.0 && tz > cur_z + 1e-5))
-                {
-                    return Err(SpreadEngineError::SmileQuantile(
-                        "negative Breeden-Litzenberger density (butterfly arbitrage)",
-                    ));
+                    Err(e) if e == unusable => step *= 0.5,
+                    Err(e) => return Err(e),
                 }
-                let bracketed = if dir > 0.0 {
-                    tz >= target_z
-                } else {
-                    tz <= target_z
-                };
-                if bracketed {
-                    let mut x_lo = x.min(trial);
-                    let mut x_hi = x.max(trial);
-                    while x_hi - x_lo > 1e-12 {
-                        let mid = 0.5 * (x_lo + x_hi);
-                        if mid <= x_lo || mid >= x_hi {
-                            break;
-                        }
-                        if let Some(zm) = normal_z_f64(mid) {
-                            if zm < target_z {
-                                x_lo = mid;
-                            } else {
-                                x_hi = mid;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    return Ok(0.5 * (x_lo + x_hi));
-                }
-                x = trial;
-                cur_z = tz;
-                step *= 2.0;
             }
-            Ok(x)
+            Err(SmileQuantile("could not bracket smile quantile range"))
         };
-
-        let x_max = find_edge(n_std)?;
-        let x_min = find_edge(-n_std)?;
-        if x_max <= x_min {
-            return Err(SpreadEngineError::SmileQuantile(
-                "could not bracket smile quantile range",
-            ));
+        let (lo, hi) = (edge(-n_std)?, edge(n_std)?);
+        if lo >= hi {
+            return Err(unusable);
         }
-
-        // Coarse pass in log-moneyness, then uniform placement in z + Newton refinement + 1-step IFT AD lift!
-        let n_coarse = n_strikes.clamp(101, 201);
-        let mut x_probes: Vec<f64> = (0..n_coarse)
-            .map(|i| x_min + (x_max - x_min) * (i as f64 / (n_coarse - 1) as f64))
+        // Include both one-sided digital probabilities at every slope jump.
+        let n = n_strikes.clamp(101, 201);
+        let mut xs: Vec<_> = (0..n)
+            .map(|i| lo + (hi - lo) * (i as f64 / (n - 1) as f64))
             .collect();
+        xs[n - 1] = hi;
         if let SpreadMarginalSmile::TabulatedTotalVariance { log_moneyness, .. } = smile {
-            let dk_probe = 2.0 * rel_gap;
-            for &xk in &log_moneyness[1..log_moneyness.len().saturating_sub(1)] {
-                if xk - dk_probe > x_min && xk + dk_probe < x_max {
-                    x_probes.push(xk - dk_probe);
-                    x_probes.push(xk + dk_probe);
+            for &k in &log_moneyness[1..log_moneyness.len() - 1] {
+                if k > lo && k <= hi {
+                    xs.extend([k.next_down(), k]);
                 }
             }
-            x_probes.sort_by(f64::total_cmp);
+            xs.sort_by(f64::total_cmp);
+            xs.dedup();
         }
-        let mut z_coarse = Vec::with_capacity(x_probes.len());
-        let mut x_coarse = Vec::with_capacity(x_probes.len());
-        let mut last_z = f64::NEG_INFINITY;
-        for x in x_probes {
-            if let Some((raw_p, _)) = raw_tail_prob_f64(x)
-                && (raw_p < -1e-6 || raw_p > 1.0 + 1e-6)
-            {
-                return Err(SpreadEngineError::SmileQuantile(
-                    "negative Breeden-Litzenberger density (butterfly arbitrage)",
-                ));
-            }
-            if let Some(z) = normal_z_f64(x) {
-                if last_z.abs() < 5.0 && z < last_z - 1e-5 {
-                    return Err(SpreadEngineError::SmileQuantile(
-                        "negative Breeden-Litzenberger density (butterfly arbitrage)",
-                    ));
-                }
-                if z > last_z + 1e-11 {
-                    z_coarse.push(z);
-                    x_coarse.push(x);
-                    last_z = z;
-                }
-            }
+        let zs = xs
+            .iter()
+            .map(|&x| quantile(x))
+            .collect::<Result<Vec<_>, _>>()?;
+        if zs.windows(2).any(|z| z[1] + 1e-12 < z[0]) {
+            return Err(butterfly);
         }
-        if z_coarse.len() < 4 {
-            return Err(SpreadEngineError::SmileQuantile(
-                "too few usable quantile points in smile locating pass",
-            ));
-        }
-
-        let z_lo = z_coarse[0];
-        let z_hi = *z_coarse.last().unwrap();
-        let mut z_knots = Vec::with_capacity(n_strikes);
-        let mut x_knots = Vec::with_capacity(n_strikes);
-
-        for k in 0..n_strikes {
-            let zk = z_lo + (z_hi - z_lo) * (k as f64 / (n_strikes - 1) as f64);
-            // Warm-start from piecewise linear inverse on coarse map, then 6 secant/bisection refinements:
-            let idx_c = z_coarse
-                .partition_point(|&zc| zc <= zk)
-                .clamp(1, z_coarse.len() - 1)
-                - 1;
-            let wc = (zk - z_coarse[idx_c]) / (z_coarse[idx_c + 1] - z_coarse[idx_c]).max(1e-30);
-            let mut x_star = x_coarse[idx_c] + wc * (x_coarse[idx_c + 1] - x_coarse[idx_c]);
-            let mut b_lo = (x_coarse[idx_c] - 0.5 * log_std).max(x_min - log_std);
-            let mut b_hi = (x_coarse[idx_c + 1] + 0.5 * log_std).min(x_max + log_std);
-            for _ in 0..16 {
-                let Some(z_cur) = normal_z_f64(x_star) else {
-                    break;
-                };
-                let err = z_cur - zk;
-                if err.abs() <= 1e-12 {
-                    break;
-                }
-                if err < 0.0 {
-                    b_lo = b_lo.max(x_star);
+        for i in 0..n_strikes {
+            let z = n_std * (2. * (i as f64 / (n_strikes - 1) as f64) - 1.);
+            let j = zs.partition_point(|&v| v < z).clamp(1, xs.len() - 1);
+            let (a, b) = (xs[j - 1], xs[j]);
+            // Positive jumps give a genuine atom at the tabulated strike.
+            let knot = if a.next_up() == b {
+                T::from_f64(b)
+            } else {
+                let x = ql_math::try_brent_solve(
+                    |x| quantile(x).map(|q| q - z),
+                    a,
+                    b,
+                    0.,
+                    96,
+                    |_| SmileQuantile("smile quantile inversion failed"),
+                )?;
+                if T::derivative_order() == 0 {
+                    T::from_f64(x)
                 } else {
-                    b_hi = b_hi.min(x_star);
+                    let left = x <= 0.;
+                    let slope = probe(x, left).dv;
+                    ql_ad::try_ift_lift_1d_iterated(x, slope, |root| {
+                        let p = smile.tail(forward, root, left, |v| v);
+                        p - p.val()
+                    })
+                    .map_err(|_| SmileQuantile("IFT quantile knot lift failed"))?
                 }
-                let h_fd = 1e-5 * log_std.max(1e-3);
-                if let (Some(zp), Some(zm)) =
-                    (normal_z_f64(x_star + h_fd), normal_z_f64(x_star - h_fd))
-                {
-                    let dz_dx = (zp - zm) / (2.0 * h_fd);
-                    if dz_dx > 1e-12 {
-                        let cand = x_star - err / dz_dx;
-                        x_star = if cand > b_lo && cand < b_hi {
-                            cand
-                        } else {
-                            0.5 * (b_lo + b_hi)
-                        };
-                        continue;
-                    }
-                }
-                x_star = 0.5 * (b_lo + b_hi);
-            }
-
-            // Lift primal root `x_star` to `T: Real` via 1-step implicit function theorem on
-            // `tail_prob_T(x) == target_tail_prob(zk)` so smile/forward AD derivatives propagate!
-            let x_t = lift_quantile_knot_to_real(forward, smile, x_star, zk)?;
-            if let Some(&prev_z) = z_knots.last()
-                && zk <= prev_z + 1e-12
-            {
-                continue;
-            }
-            z_knots.push(zk);
-            x_knots.push(x_t);
-        }
-
-        if z_knots.len() < 4 {
-            return Err(SpreadEngineError::SmileQuantile(
-                "too few monotone smile quantile knots",
-            ));
+            };
+            z_knots.push(z);
+            x_knots.push(knot);
         }
 
         let m_slopes = build_monotone_slopes_generic(&z_knots, &x_knots);
         Ok(Self::SmileSpline {
-            forward,
             z_knots,
             x_knots,
             m_slopes,
@@ -1924,19 +1829,13 @@ impl<T: Real> MarginalQuantileMap<T> {
     }
 
     #[inline]
-    fn spot_at_normal_z(&self, z: T) -> T {
+    fn ratio(&self, z: T, centered: bool) -> T {
         match self {
-            Self::Flat {
-                forward,
-                half_var,
-                std,
-            } => {
-                // Note: matching `gaussiancopulaspreadengine.cpp` line 107 where `u = clamp(Phi(z), eps, 1-eps)`:
-                // in exact flat-vol RND, invcdf(Phi(z)) = ln(F) - 0.5*V + sqrt(V)*z without spline truncation!
-                *forward * (-*half_var + *std * z).exp()
+            Self::Flat { half_var, std } => {
+                let x = -*half_var + *std * z;
+                if centered { x.exp_m1() } else { x.exp() }
             }
             Self::SmileSpline {
-                forward,
                 z_knots,
                 x_knots,
                 m_slopes,
@@ -1959,89 +1858,10 @@ impl<T: Real> MarginalQuantileMap<T> {
                     + h10 * m_slopes[idx] * h
                     + h01 * x_knots[idx + 1]
                     + h11 * m_slopes[idx + 1] * h;
-                *forward * log_m.exp()
+                log_m.exp()
             }
         }
     }
-}
-
-fn lift_quantile_knot_to_real<T: Real>(
-    forward: T,
-    smile: &SpreadMarginalSmile<T>,
-    x_star: f64,
-    target_z: f64,
-) -> Result<T, SpreadEngineError> {
-    let rel_gap = 5.0e-5_f64;
-    let is_left = x_star <= 0.0;
-    let target_tail = if is_left {
-        T::from_f64(target_z).norm_cdf().val()
-    } else {
-        T::from_f64(-target_z).norm_cdf().val()
-    };
-
-    let strike_bounds = |x_val: f64| -> (f64, f64, f64) {
-        let k_norm = x_val.exp();
-        let gap = (k_norm * rel_gap).max(f64::EPSILON);
-        let k_lo = (k_norm - gap * 0.5).max(f64::MIN_POSITIVE);
-        let k_hi = k_norm + gap * 0.5;
-        (k_lo, k_hi, k_hi - k_lo)
-    };
-
-    let tail_at_t = |x_val: f64| -> Result<T, SpreadEngineError> {
-        let (k_lo, k_hi, dk) = strike_bounds(x_val);
-        let w_lo = smile.total_variance_with_forward(forward, T::from_f64(k_lo.ln()))?;
-        let w_hi = smile.total_variance_with_forward(forward, T::from_f64(k_hi.ln()))?;
-        let k_lo_t = T::from_f64(k_lo);
-        let k_hi_t = T::from_f64(k_hi);
-        Ok(if is_left {
-            let p_hi = black76_price(T::one(), k_hi_t, w_hi.sqrt(), T::one(), T::one(), false);
-            let p_lo = black76_price(T::one(), k_lo_t, w_lo.sqrt(), T::one(), T::one(), false);
-            (p_hi - p_lo) / dk
-        } else {
-            let c_lo = black76_price(T::one(), k_lo_t, w_lo.sqrt(), T::one(), T::one(), true);
-            let c_hi = black76_price(T::one(), k_hi_t, w_hi.sqrt(), T::one(), T::one(), true);
-            (c_lo - c_hi) / dk
-        })
-    };
-
-    let tail_at_f64 = |x_val: f64| -> Result<f64, SpreadEngineError> {
-        let (k_lo, k_hi, dk) = strike_bounds(x_val);
-        let w_lo = smile
-            .total_variance_with_forward(forward, T::from_f64(k_lo.ln()))?
-            .val();
-        let w_hi = smile
-            .total_variance_with_forward(forward, T::from_f64(k_hi.ln()))?
-            .val();
-        Ok(if is_left {
-            let p_hi = black76_price(1.0, k_hi, w_hi.sqrt(), 1.0, 1.0, false);
-            let p_lo = black76_price(1.0, k_lo, w_lo.sqrt(), 1.0, 1.0, false);
-            (p_hi - p_lo) / dk
-        } else {
-            let c_lo = black76_price(1.0, k_lo, w_lo.sqrt(), 1.0, 1.0, true);
-            let c_hi = black76_price(1.0, k_hi, w_hi.sqrt(), 1.0, 1.0, true);
-            (c_lo - c_hi) / dk
-        })
-    };
-
-    let r0 = tail_at_t(x_star)? - target_tail;
-    let r_centered = r0 - r0.val();
-    if !r_centered.has_nonzero_derivative_lanes() {
-        return Ok(T::from_f64(x_star));
-    }
-
-    let h_x1 = 1e-3_f64;
-    let f_x = (tail_at_t(x_star + h_x1)? - tail_at_t(x_star - h_x1)?) / (2.0 * h_x1);
-    if f_x.val().abs() <= 1e-6 {
-        return Ok(T::from_f64(x_star));
-    }
-
-    let h_x2 = 3e-3_f64;
-    let f0_val = tail_at_f64(x_star)?;
-    let f_xx =
-        (tail_at_f64(x_star + h_x2)? - 2.0 * f0_val + tail_at_f64(x_star - h_x2)?) / (h_x2 * h_x2);
-
-    ql_ad::try_ift_lift_1d(x_star, |_| r_centered, f_x, f_xx)
-        .map_err(|_| SpreadEngineError::SmileQuantile("IFT quantile knot lift failed"))
 }
 
 fn build_monotone_slopes_generic<T: Real>(zs: &[f64], xs: &[T]) -> Vec<T> {

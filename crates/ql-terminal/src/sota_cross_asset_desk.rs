@@ -54,12 +54,14 @@ impl_sota_from_err!(
 );
 
 type DeskResult<T> = Result<T, SotaCrossAssetDeskError>;
+const SSRD_PRICE_TOLERANCE: f64 = 1e-8;
 
 /// Pipeline 1: Multi-currency CAM Heston SV (`FxHestonComponent` & `EqHestonComponent`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CamHestonSvSummary {
     pub fx_heston_call_1y: f64,
     pub fx_heston_iv_atm_1y: f64,
+    /// Native equity option converted to the domestic currency at today's FX spot.
     pub eq_native_call_1y: f64,
     pub eq_composite_call_1y: f64,
     pub eq_quanto_call_1y: f64,
@@ -78,6 +80,7 @@ pub struct SvjPideSummary {
 /// Pipeline 3: 3F Cross-Currency Hybrid Callable PRDC & FX Heston-SLV TARF.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HybridFxPrdcSlvSummary {
+    /// Three-year note per 100, callable by the issuer at par after coupons one and two.
     pub prdc_3f_adi_npv: f64,
     pub xccy_bermudan_npv: f64,
     pub fx_slv_tarf_npv: f64,
@@ -87,9 +90,13 @@ pub struct HybridFxPrdcSlvSummary {
 /// Pipeline 4: 2F SSRD Correlated Rate-Credit Callable/Make-Whole Bond, FMM RFR SV & JY 3F LPI.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SsrdFmmInflationSummary {
+    /// Dirty price per 100 at a 40 bp spread. The issuer can call at the third semiannual coupon.
     pub ssrd_callable_dirty: f64,
+    /// Straight less callable price at the same spread.
     pub ssrd_call_option_val: f64,
+    /// OAS in basis points implied by a clean quote of 100.
     pub ssrd_oas_bps: f64,
+    /// Option-adjusted duration at the solved par spread.
     pub ssrd_oad: f64,
     pub fmm_rfr_caplet: f64,
     pub fmm_rfr_swaption: f64,
@@ -128,6 +135,7 @@ pub struct SotaCrossAssetSnapshot {
     pub ssrd_fmm_inflation: SsrdFmmInflationSummary,
     pub storage_swing_2f: StorageSwing2fSummary,
     pub xva_csa_wwr_predeal: XvaCsaWwrPredealSummary,
+    /// Score at evaluation. The method recomputes it after edits to the public components.
     pub composite_live_metric: f64,
 }
 
@@ -173,22 +181,56 @@ impl SotaCrossAssetSnapshot {
             p6.kkt_compression_savings,
             p6.euler_conservation_err,
             self.composite_live_metric,
+            self.composite_live_metric(),
         ];
         ensure(vals.iter().all(|v| v.is_finite()), "non-finite desk metric")?;
+        ensure(
+            p1.fx_heston_iv_atm_1y >= 0.0
+                && (p1.fx_heston_iv_atm_1y * 100.0).is_finite()
+                && p1.eq_quanto_adj > 0.0
+                && p1.fx_heston_call_1y >= -1e-8
+                && p1.eq_native_call_1y >= -1e-8
+                && p1.eq_composite_call_1y >= -1e-8
+                && p1.eq_quanto_call_1y >= -1e-8,
+            "invalid CAM option, implied volatility or quanto adjustment",
+        )?;
+        ensure(
+            p2.bates_euro_put >= -1e-6
+                && p2.bates_amer_put >= 0.0
+                && p2.kou_down_out_call >= -1e-6
+                && p2.early_exercise_premium >= 0.0
+                && (p2.early_exercise_premium - (p2.bates_amer_put - p2.bates_euro_put).max(0.0))
+                    .abs()
+                    <= 1e-6,
+            "invalid SVJ option price or early exercise premium",
+        )?;
         ensure(
             p2.bates_amer_put + 1e-6 >= p2.bates_euro_put,
             "American put fell below European put",
         )?;
         ensure(
-            p3.fx_slv_mass_err < 1e-8,
+            (0.0..1e-8).contains(&p3.fx_slv_mass_err),
             "FX SLV Fokker-Planck mass conservation violated",
         )?;
         ensure(
-            p5.storage_2f_total >= 0.0 && p5.swing_2f_total >= 0.0,
-            "negative 2F storage/swing value",
+            p3.prdc_3f_adi_npv > 0.0
+                && p3.xccy_bermudan_npv >= 0.0
+                && p4.ssrd_callable_dirty > 0.0
+                && p4.ssrd_call_option_val >= -SSRD_PRICE_TOLERANCE
+                && p4.fmm_rfr_caplet >= 0.0
+                && p4.fmm_rfr_swaption >= 0.0,
+            "invalid hybrid note, bond or rates option value",
         )?;
         ensure(
-            p6.euler_conservation_err < 1e-9,
+            p5.storage_2f_total >= 0.0
+                && p5.storage_2f_extrinsic <= p5.storage_2f_total
+                && p5.swing_2f_total >= 0.0,
+            "invalid 2F storage/swing value",
+        )?;
+        // The desk uses a positive hurdle and zero capital funding spread.
+        ensure(p6.kva_saccr >= 0., "negative SA-CCR capital cost")?;
+        ensure(
+            (0.0..1e-9).contains(&p6.euler_conservation_err),
             "Pykhtin-Rosen Euler XVA conservation violated",
         )?;
         ensure(
@@ -201,7 +243,17 @@ impl SotaCrossAssetSnapshot {
     /// Composite scenario-sensitive live metric surfaced on Workstation Tab `#154`.
     #[inline]
     pub fn composite_live_metric(&self) -> f64 {
-        self.composite_live_metric
+        self.cam_heston_sv.eq_quanto_call_1y
+            + self.svj_pide.bates_amer_put
+            + 0.1 * self.hybrid_fx_prdc_slv.prdc_3f_adi_npv
+            + 10.0 * self.hybrid_fx_prdc_slv.fx_slv_tarf_npv
+            + 0.1 * self.ssrd_fmm_inflation.ssrd_callable_dirty
+            + self.ssrd_fmm_inflation.fmm_rfr_swaption
+            + self.ssrd_fmm_inflation.jy3f_lpi_npv
+            + self.storage_swing_2f.storage_2f_total
+            + self.storage_swing_2f.swing_2f_total
+            + 0.5 * self.xva_csa_wwr_predeal.total_xva
+            + 0.5 * self.xva_csa_wwr_predeal.predeal_delta_xva
     }
 
     /// Render a deterministic, box-aligned, strictly plain-ASCII institutional desk frame.
@@ -219,7 +271,7 @@ impl SotaCrossAssetSnapshot {
 
         frame.sep('=');
         r!("SOTA CROSS-ASSET DESK: CAM-SV / SVJ-PIDE / 3F-PRDC / SSRD-FMM / 2F-GAS / XVA | {:04}-{:02}-{:02}"; y; m; d);
-        r!("SCENARIO: {:<22} |  TAB #154 LIVE METRIC: {:>+12.4}"; self.scenario.label(); self.composite_live_metric);
+        frame.metric(self.scenario, 154, self.composite_live_metric());
         frame.sep('=');
         r!("[1] MULTI-CURRENCY CAM HESTON SV (GO AFFINE-RICCATI + CERTIFIED COS)");
         r!("  FX & EQ Heston  | Fx1Y:{:>7.4} (IV:{:>5.2}%) | Nat:{:>6.2} Cmp:{:>6.2} Qnt:{:>6.2} QAdj:{:>6.4}";
@@ -230,11 +282,13 @@ impl SotaCrossAssetSnapshot {
         r!("  Bates & Kou SVJ | EuroPut:{:>6.3} AmerPut:{:>6.3} EEP:{:>6.3} | KouDOCall:{:>6.3}";
             p2.bates_euro_put; p2.bates_amer_put; p2.early_exercise_premium; p2.kou_down_out_call);
         frame.sep('-');
-        r!("[3] 3F HYBRID XCCY CALLABLE PRDC / XCCY BERMUDAN / 3D FX HESTON-SLV TARF");
+        r!("[3] 3F HYBRID XCCY CALLABLE PRDC (PAR Y1/Y2) / XCCY BERMUDAN / 3D FX HESTON-SLV TARF");
         r!("  3F Hybrid & SLV | PRDC:{:>7.3} XccyBerm:{:>7.3} | SlvTarf:{:>+7.4} FpMassErr:{:>7.1e}";
             p3.prdc_3f_adi_npv; p3.xccy_bermudan_npv; p3.fx_slv_tarf_npv; p3.fx_slv_mass_err);
         frame.sep('-');
-        r!("[4] 2F SSRD CALLABLE BOND (IFT OAS) / MULTI-CURVE FMM RFR SV / DATED JY 3F LPI");
+        r!(
+            "[4] 2F SSRD CALLABLE BOND (DIRTY/CALL AT +40BP, OAS/OAD AT PAR) / FMM RFR SV / JY 3F LPI"
+        );
         r!("  SSRD Bond & OAS | Dirty:{:>7.3} CallVal:{:>6.3} OAS:{:>+6.1}bp OAD:{:>5.2}";
             p4.ssrd_callable_dirty; p4.ssrd_call_option_val; p4.ssrd_oas_bps; p4.ssrd_oad);
         r!("  FMM SV & JY 3F  | RfrCap:{:>6.3} RfrSwp:{:>6.3} | Jy3fLpiNpv:{:>+7.3}";
@@ -311,6 +365,9 @@ fn eval_sota_desk(
     inp: &CrossAssetDeskInputs,
 ) -> DeskResult<SotaCrossAssetSnapshot> {
     let as_of = inp.ref_date;
+    let mat = as_of.try_add_period(Period::Years(3), false)?;
+    // The bond engine generates semiannual coupon dates backward from maturity.
+    let call_dt = mat.try_add_period(Period::Months(-18), false)?;
     let dc = DayCounter::Act365Fixed;
     let cal = Arc::new(BitsetCalendar::null_calendar());
     let c_dom = FlatForwardCurve::with_day_counter(as_of, inp.r_dom, dc.clone());
@@ -445,8 +502,10 @@ fn eval_sota_desk(
     // 3. 3F Hybrid XCCY Callable PRDC / Bermudan + FX Heston-SLV TARF:
     let hybrid_fx_prdc_slv = {
         let curves = XccyMarketCurves::single_foreign_curve(&c_dom, &c_for);
+        // Quote FX per 100 foreign units. The note's coupon uses S / S_ref.
+        let spot_per_100 = inp.fx_spot * 100.0;
         let m3 = XccyHybrid3fModel::constant_vol(
-            inp.fx_spot * 100.0,
+            spot_per_100,
             0.05,
             0.008,
             0.06,
@@ -472,7 +531,7 @@ fn eval_sota_desk(
             0.05,
             0.0,
             0.09,
-            None,
+            Some(0),
             1.0,
             None,
             PrdcFundingLeg::OutrightNote {
@@ -484,7 +543,7 @@ fn eval_sota_desk(
         let berm_spec = XccyBermudanSwaptionSpec::uniform(
             XccyNotionalSpec::Constant {
                 domestic_notional: 100.0,
-                foreign_notional: 100.0 / (inp.fx_spot * 100.0),
+                foreign_notional: 100.0 / spot_per_100,
             },
             XccySwapLeg::Fixed { rate: inp.r_dom },
             XccySwapLeg::Fixed { rate: inp.r_for },
@@ -560,8 +619,6 @@ fn eval_sota_desk(
 
     // 4. 2F SSRD Callable Bond + OAS, Multi-Curve FMM RFR SV & Dated JY 3F LPI:
     let ssrd_fmm_inflation = {
-        let mat = Date::from_days(as_of.days() + 3 * 365);
-        let call_dt = Date::from_days(as_of.days() + 548);
         let cc = BondCreditCurve::FlatHazardRate {
             reference_date: as_of,
             hazard_rate: inp.credit_hazard,
@@ -590,17 +647,29 @@ fn eval_sota_desk(
                 LgmCallPutPriceQuote::Clean(100.5),
             )],
         )?;
-        let ssrd_eng = StochasticCreditCallableBondEngine::new(
+        let standard_grid = StochasticCreditPdeConfig {
+            recovery_mode: StochasticCreditRecoveryMode::RecoveryOfPar,
+            ..Default::default()
+        };
+        let mut ssrd_eng = StochasticCreditCallableBondEngine::new(
             ssrd_m,
             StochasticCreditPdeConfig {
                 nx: if inp.fast_mode { 19 } else { 25 },
                 ny: if inp.fast_mode { 15 } else { 21 },
                 steps_per_year: if inp.fast_mode { 8 } else { 12 },
-                recovery_mode: StochasticCreditRecoveryMode::RecoveryOfPar,
-                ..StochasticCreditPdeConfig::default()
+                ..standard_grid
             },
         )?;
-        let val = ssrd_eng.price(&bond, as_of, &c_dom, &dc, 0.0040, Some(&cc), 0.40)?;
+        let price = |engine: &StochasticCreditCallableBondEngine| {
+            engine.price(&bond, as_of, &c_dom, &dc, 0.0040, Some(&cc), 0.40)
+        };
+        let mut val = price(&ssrd_eng)?;
+        if val.call_option_value < -SSRD_PRICE_TOLERANCE {
+            // A coarse grid can miss an out-of-the-money call. Reprice the bond
+            // on the standard grid and keep that grid for the par OAS solve.
+            ssrd_eng.config = standard_grid;
+            val = price(&ssrd_eng)?;
+        }
         const SSRD_OAS_TARGET_CLEAN: f64 = 100.0;
         let (ssrd_oas_bps, ssrd_oad) = if inp.fast_mode {
             (0.0, 0.0)
@@ -669,17 +738,16 @@ fn eval_sota_desk(
         let idx = MonthlyCpiIndex::eu_hicpxt();
         let base_m = cpi_month_offset(as_of, -3)?;
         let avail_m = idx.availability_month(as_of)?;
-        let mut hist_rows = Vec::new();
-        let mut base_cpi = 100.0;
+        let mut hist_rows = Vec::with_capacity(25);
         for k in -24..=0 {
             let mo = cpi_month_offset(avail_m, k)?;
             let lvl = 100.0 * (1.0 + inp.infl_rate).powf((k + 24) as f64 / 12.0);
-            if mo == base_m {
-                base_cpi = lvl;
-            }
             hist_rows.push((mo, lvl));
         }
         let history = MonthlyCpiHistory::try_new(&idx, hist_rows)?;
+        let base_cpi = idx
+            .historical_level(base_m, as_of, &history)?
+            .ok_or("missing base CPI fixing")?;
         let pillars = [0, 12, 24, 60]
             .into_iter()
             .map(|k| cpi_month_offset(base_m, k))
@@ -723,16 +791,11 @@ fn eval_sota_desk(
                 rho_real_cpi: 0.25,
             },
         ))?;
-        let lpi_sched = ScheduleBuilder::new(
-            as_of,
-            Date::from_days(as_of.days() + 3 * 365),
-            Period::from(Frequency::Annual),
-            cal,
-        )
-        .convention(BusinessDayConvention::Unadjusted)
-        .termination_convention(BusinessDayConvention::Unadjusted)
-        .rule(DateGenerationRule::Forward)
-        .try_build()?;
+        let lpi_sched = ScheduleBuilder::new(as_of, mat, Period::from(Frequency::Annual), cal)
+            .convention(BusinessDayConvention::Unadjusted)
+            .termination_convention(BusinessDayConvention::Unadjusted)
+            .rule(DateGenerationRule::Forward)
+            .try_build()?;
         let pay = SwapPayment {
             calendar: &lpi_sched.calendar,
             convention: BusinessDayConvention::Unadjusted,
@@ -1002,19 +1065,7 @@ fn eval_sota_desk(
         }
     };
 
-    let composite_live_metric = cam_heston_sv.eq_quanto_call_1y
-        + svj_pide.bates_amer_put
-        + 0.1 * hybrid_fx_prdc_slv.prdc_3f_adi_npv
-        + 10.0 * hybrid_fx_prdc_slv.fx_slv_tarf_npv
-        + 0.1 * ssrd_fmm_inflation.ssrd_callable_dirty
-        + ssrd_fmm_inflation.fmm_rfr_swaption
-        + ssrd_fmm_inflation.jy3f_lpi_npv
-        + storage_swing_2f.storage_2f_total
-        + storage_swing_2f.swing_2f_total
-        + 0.5 * xva_csa_wwr_predeal.total_xva
-        + 0.5 * xva_csa_wwr_predeal.predeal_delta_xva;
-
-    let snap = SotaCrossAssetSnapshot {
+    let mut snap = SotaCrossAssetSnapshot {
         ref_date: as_of,
         scenario,
         cam_heston_sv,
@@ -1023,20 +1074,29 @@ fn eval_sota_desk(
         ssrd_fmm_inflation,
         storage_swing_2f,
         xva_csa_wwr_predeal,
-        composite_live_metric,
+        composite_live_metric: 0.,
     };
+    snap.composite_live_metric = snap.composite_live_metric();
     snap.validate()?;
     Ok(snap)
 }
 
 /// Fast, deterministic live-metric evaluator for Workstation Tab `#154`.
+/// Uses bounded demo inputs and coarser grids. A pricing or validation failure
+/// returns NaN so the workstation can show the mark as unavailable.
 pub fn sota_cross_asset_desk_live_metric(market: &MarketSnapshot, credit_bump: f64) -> f64 {
-    let inp = CrossAssetDeskInputs::from_live_market(
+    let mut inp = CrossAssetDeskInputs::from_live_market(
         market,
         credit_bump,
         [0.020, 0.021, 0.022, 0.025],
         false,
         true,
     );
-    eval_sota_desk(ScenarioKind::Normal, &inp).map_or(0.0, |s| s.composite_live_metric)
+    // Keep the dated bond and CPI demo in its supported calendar window.
+    if let (Ok(lo), Ok(hi)) = (Date::from_ymd(1975, 1, 1), Date::from_ymd(2140, 1, 1))
+        && !(lo..=hi).contains(&inp.ref_date)
+    {
+        inp.ref_date = DEFAULT_REF_DATE;
+    }
+    eval_sota_desk(ScenarioKind::Normal, &inp).map_or(f64::NAN, |s| s.composite_live_metric)
 }

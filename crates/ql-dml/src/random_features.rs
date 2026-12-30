@@ -204,15 +204,24 @@ impl RandomFeatureRegressor {
 
         // Standardize only rows with positive weight, in input order.
         let mut mean = vec![0.0; d];
-        for (row, _, w) in rows.clone() {
-            let w = w / weight_unit;
-            for j in 0..d {
-                mean[j] += w * row[j];
-            }
-        }
         let mut std = vec![1.0; d];
+        let first = rows
+            .clone()
+            .next()
+            .ok_or(RandomFeatureError::InvalidWeights)?
+            .0;
         for j in 0..d {
-            mean[j] /= weight_sum;
+            // A rounded mean of identical observations can create a spurious
+            // one-ulp standard deviation and amplify the Jacobian.
+            if rows.clone().all(|(row, _, _)| row[j] == first[j]) {
+                mean[j] = first[j];
+                continue;
+            }
+            mean[j] = rows
+                .clone()
+                .map(|(row, _, w)| (w / weight_unit) * row[j])
+                .sum::<f64>()
+                / weight_sum;
             if tiny_weights || !mean[j].is_finite() {
                 mean[j] = rows
                     .clone()
@@ -360,10 +369,27 @@ impl RandomFeatureRegressor {
         for h in 0..self.hidden_weights.len() {
             let pre = preactivation(&self.hidden_weights[h], &z, self.hidden_bias[h])?;
             let dact = activation_derivative(self.activation, pre);
+            // A saturated slope may only become representable after converting
+            // from standardized feature units. Preserve the exponential until then.
+            let wide = ql_ad::ScaledJetCoeff::from_f64;
+            let tail = (self.activation == RandomFeatureActivation::Tanh && !dact.is_normal())
+                .then(|| ql_math::scaled_math::scaled_exp(wide(-pre.abs()) * 2.0) * 4.0);
+            if dact == 0.0 && tail.is_none() {
+                continue;
+            }
             for o in 0..self.output_dim {
-                let coefficient = self.readout[o][h + 1] * dact;
+                let readout = self.readout[o][h + 1];
+                let coefficient = readout * dact;
                 for j in 0..self.input_dim {
-                    out[o][j] += coefficient * self.hidden_weights[h][j] / self.feature_std[j];
+                    let weight = self.hidden_weights[h][j];
+                    let numerator = coefficient * weight;
+                    out[o][j] +=
+                        if tail.is_none() && coefficient.is_normal() && numerator.is_normal() {
+                            numerator / self.feature_std[j]
+                        } else {
+                            let slope = tail.unwrap_or_else(|| wide(dact));
+                            (slope * readout * weight / self.feature_std[j]).to_f64()
+                        };
                 }
             }
         }
@@ -438,10 +464,7 @@ fn activate(kind: RandomFeatureActivation, x: f64) -> f64 {
 
 fn activation_derivative(kind: RandomFeatureActivation, x: f64) -> f64 {
     match kind {
-        RandomFeatureActivation::Tanh => {
-            let t = x.tanh();
-            1.0 - t * t
-        }
+        RandomFeatureActivation::Tanh => crate::discontinuous_dml::tanh_and_slope(x).1,
         RandomFeatureActivation::Relu => {
             if x > 0.0 {
                 1.0

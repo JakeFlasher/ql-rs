@@ -138,3 +138,55 @@ fn invalid_moments_do_not_commit_partial_risk_to_the_tape() {
     assert!(try_qrh_vix2_moments(&s).is_err());
     assert_eq!(TapeScope::with_active(|g| g.len()), before);
 }
+
+#[test]
+fn zero_expiry_integrated_variance_keeps_mean_reversion_curvature() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let spec = QrhLiftedRiccatiSpec {
+        initial_variance: c(0.04),
+        factor_weights: vec![c(0.25), c(0.75)],
+        factor_mean_reversions: vec![c(0.5), c(2.5)],
+        ..Default::default()
+    };
+    let m = QrhLiftedRiccati::new(&spec).unwrap();
+    let v = m.integrated_variance(D::variable(0., 0));
+    assert_eq!(v.val, 0.);
+    assert!((v.d1[0] - 0.04).abs() < 1e-16);
+    assert!((v.d2[0][0] + 0.08).abs() < 1e-16);
+}
+
+#[test]
+fn vix_polynomial_accumulates_weighted_terms_before_rounding() {
+    for (beta, gamma, mean) in [
+        (vec![1e18, 1., -1e18], vec![], 0.04),
+        (vec![f64::MAX; 2], vec![], f64::MAX * 0.08),
+        (vec![], vec![f64::MAX; 2], f64::MAX * 0.0032),
+    ] {
+        let spec = QrhLiftedRiccatiSpec::<f64> {
+            vix_beta: beta,
+            vix_gamma: gamma,
+            ..Default::default()
+        };
+        let (m, v) = try_qrh_vix2_moments(&spec).unwrap();
+        assert!((m / mean - 1.).abs() < 1e-15);
+        assert!((v / mean - 0.25).abs() < 1e-15);
+    }
+}
+
+#[test]
+fn fast_lifted_decay_retains_the_finite_integral_and_transform() {
+    let spec = QrhLiftedRiccatiSpec::<f64> {
+        initial_variance: 1.,
+        factor_mean_reversions: vec![1e308],
+        eta: 0.,
+        expiry: 10.,
+        ..Default::default()
+    };
+    let m = QrhLiftedRiccati::new(&spec).unwrap();
+    // At this speed the exponential tail vanishes, so the integral is 1/g.
+    let r = try_price_qrh_spx(&spec).unwrap();
+    assert!((m.integrated_variance(10.) * 1e308 - 1.).abs() < 1e-14);
+    assert!((r.integrated_variance * 1e308 - 1.).abs() < 1e-14);
+    assert_eq!(m.riccati_cf(Complex::one(), 10.), Complex::zero());
+}

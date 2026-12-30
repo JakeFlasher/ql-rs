@@ -42,7 +42,7 @@ pub use pricing_simd::*;
 use pricing_simd::{LscAdNum, RealAd};
 use ql_ad::{IftSystemSensitivity, Real, TapeScope};
 use ql_instruments::OptionType;
-use ql_math::PhiloxRng;
+use ql_math::{PhiloxRng, scaled_math::log_ratio};
 use thiserror::Error;
 
 /// SIMD lane width of [`ArenaTape<F64x8>`](ql_ad::ArenaTape).
@@ -159,7 +159,7 @@ pub fn cholesky_spd<T: Real>(corr: &[Vec<T>]) -> Result<Vec<T>, LscExoticError> 
                         "correlation matrix is not symmetric at ({i},{j})"
                     )));
                 }
-                if a.val().abs() >= 1.0 {
+                if a.val().abs() >= 1.0 || b.val().abs() >= 1.0 {
                     return Err(LscExoticError::InvalidCorrelation(format!(
                         "off-diagonal entry ({i},{j}) = {} must lie in (-1, 1) for strict SPD",
                         a.val()
@@ -167,31 +167,8 @@ pub fn cholesky_spd<T: Real>(corr: &[Vec<T>]) -> Result<Vec<T>, LscExoticError> 
                 }
             }
         }
-        let mut l = vec![T::zero(); d * d];
-        for i in 0..d {
-            for j in 0..=i {
-                let mut sum = if i == j {
-                    T::one()
-                } else {
-                    (corr[i][j] + corr[j][i]) * 0.5
-                };
-                for k in 0..j {
-                    sum -= l[i * d + k] * l[j * d + k];
-                }
-                if i == j {
-                    if !sum.all_lanes_finite() || sum.val() <= MIN_CHOLESKY_PIVOT {
-                        return Err(LscExoticError::InvalidCorrelation(format!(
-                            "correlation matrix is not strictly positive definite (pivot {i} = {})",
-                            sum.val()
-                        )));
-                    }
-                    l[i * d + j] = sum.sqrt();
-                } else {
-                    l[i * d + j] = sum / l[j * d + j];
-                }
-            }
-        }
-        Ok(l)
+        let l = pricing_simd::build_cholesky_ad(d, |i, j| RealAd((corr[i][j] + corr[j][i]) * 0.5))?;
+        Ok(l.into_iter().map(|v| v.0).collect())
     })
 }
 
@@ -266,28 +243,52 @@ impl<T: Real> LscRateSchedule<T> {
         }
     }
 
+    fn bucket(&self, i: usize) -> RealAd<T> {
+        RealAd(match self {
+            Self::Flat(r) => *r,
+            Self::PiecewiseConstant { rates, .. } => rates[i],
+        })
+    }
+
+    // Only the buckets overlapping (t0,t1] contribute, even at adjacent
+    // representable times. Subtracting two cumulative integrals loses this.
+    fn rate_over<V: LscAdNum>(
+        &self,
+        t0: f64,
+        t1: f64,
+        bucket: impl Fn(usize) -> V,
+        average: bool,
+    ) -> V {
+        if t1 <= t0 {
+            return V::zero();
+        }
+        let weight = |dt| if average { dt / (t1 - t0) } else { dt };
+        let term = |i, dt| {
+            let w = weight(dt);
+            if w == 1. {
+                bucket(i)
+            } else {
+                bucket(i).mul_f64(w)
+            }
+        };
+        let Self::PiecewiseConstant { times, .. } = self else {
+            return term(0, t1 - t0);
+        };
+        let last = times.len() - 1;
+        let mut i = times.partition_point(|&tk| tk <= t0).min(last);
+        let mut prev = t0;
+        let mut acc = V::zero();
+        while i < last && times[i] < t1 {
+            acc += term(i, times[i] - prev);
+            prev = times[i];
+            i += 1;
+        }
+        acc + term(i, t1 - prev)
+    }
+
     /// Integrated rate $\int_0^t r(u)\,du$ for $t \ge 0$.
     pub fn integrated_rate(&self, t: f64) -> T {
-        if t <= 0.0 {
-            return T::zero();
-        }
-        match self {
-            Self::Flat(r) => *r * t,
-            Self::PiecewiseConstant { times, rates } => {
-                let mut acc = T::zero();
-                let mut prev = 0.0;
-                for (&tk, &rk) in times.iter().zip(rates) {
-                    if t <= tk {
-                        acc += rk * (t - prev);
-                        return acc;
-                    }
-                    acc += rk * (tk - prev);
-                    prev = tk;
-                }
-                acc += *rates.last().unwrap() * (t - prev);
-                acc
-            }
-        }
+        self.rate_over(0., t, |i| self.bucket(i), false).0
     }
 
     /// Average rate $\frac{1}{t_1 - t_0}\int_{t_0}^{t_1} r(u)\,du$ over $[t_0, t_1]$.
@@ -295,7 +296,10 @@ impl<T: Real> LscRateSchedule<T> {
         if t1 <= t0 {
             return self.instantaneous_rate(t0);
         }
-        (self.integrated_rate(t1) - self.integrated_rate(t0)) / (t1 - t0)
+        if t0 < 0. {
+            return self.integrated_rate(t1) / (t1 - t0);
+        }
+        self.rate_over(t0, t1, |i| self.bucket(i), true).0
     }
 
     /// Instantaneous rate $r(t)$ at $t \ge 0$.
@@ -356,9 +360,12 @@ impl<T: Real> C2PchipSlice<T> {
                 "C2PchipSlice nodes and values must be finite".into(),
             ));
         }
-        if x.windows(2).any(|w| w[1] <= w[0]) {
+        if x.windows(2).any(|w| {
+            let h = w[1] - w[0];
+            h <= 0.0 || !h.is_finite() || !(1. / h).is_finite()
+        }) {
             return Err(LscExoticError::InvalidInput(
-                "C2PchipSlice x nodes must be strictly increasing".into(),
+                "C2PchipSlice requires strictly increasing nodes with representable spacing".into(),
             ));
         }
         Ok(())
@@ -366,13 +373,24 @@ impl<T: Real> C2PchipSlice<T> {
 
     /// Construct a $C^2$ PCHIP slice from strictly increasing `x` and aligned values `y`.
     pub fn try_new(x: Vec<f64>, y: Vec<T>) -> Result<Self, LscExoticError> {
-        Self::validate_inputs(&x, &y)?;
-        let (slopes, curvatures) = compute_c2_pchip_derivatives(&x, &y);
-        Ok(Self {
-            x,
-            y,
-            slopes,
-            curvatures,
+        TapeScope::rollback_on_err(|| {
+            Self::validate_inputs(&x, &y)?;
+            let (slopes, curvatures) = compute_c2_pchip_derivatives(&x, &y);
+            if slopes
+                .iter()
+                .chain(&curvatures)
+                .any(|v| !v.all_lanes_finite())
+            {
+                return Err(LscExoticError::Numerical(
+                    "non-finite PCHIP derivatives".into(),
+                ));
+            }
+            Ok(Self {
+                x,
+                y,
+                slopes,
+                curvatures,
+            })
         })
     }
 
@@ -559,8 +577,15 @@ pub(crate) fn eval_quintic_hermite_ad<V: LscAdNum>(
 
     let hm0 = m0.mul_f64(h);
     let hm1 = m1.mul_f64(h);
-    let h2c0 = c0.mul_f64(h * h);
-    let h2c1 = c1.mul_f64(h * h);
+    let scale_squared = |v: V, a: f64| {
+        if (a * a).is_normal() {
+            v.mul_f64(a * a)
+        } else {
+            v.mul_f64(a).mul_f64(a)
+        }
+    };
+    let h2c0 = scale_squared(c0, h);
+    let h2c1 = scale_squared(c1, h);
 
     let h01 = u3.mul_f64(10.0) - u4.mul_f64(15.0) + u5.mul_f64(6.0);
     let val = (V::one() - h01) * y0
@@ -584,13 +609,15 @@ pub(crate) fn eval_quintic_hermite_ad<V: LscAdNum>(
         .mul_f64(inv_h);
 
     let d2h01 = u.mul_f64(60.0) - u2.mul_f64(180.0) + u3.mul_f64(120.0);
-    let d2 = (-d2h01 * y0
-        + d2h01 * y1
-        + (-u.mul_f64(36.0) + u2.mul_f64(96.0) - u3.mul_f64(60.0)) * hm0
-        + (-u.mul_f64(24.0) + u2.mul_f64(84.0) - u3.mul_f64(60.0)) * hm1
-        + (V::one() - u.mul_f64(9.0) + u2.mul_f64(18.0) - u3.mul_f64(10.0)) * h2c0
-        + (u.mul_f64(3.0) - u2.mul_f64(12.0) + u3.mul_f64(10.0)) * h2c1)
-        .mul_f64(inv_h * inv_h);
+    let d2 = scale_squared(
+        -d2h01 * y0
+            + d2h01 * y1
+            + (-u.mul_f64(36.0) + u2.mul_f64(96.0) - u3.mul_f64(60.0)) * hm0
+            + (-u.mul_f64(24.0) + u2.mul_f64(84.0) - u3.mul_f64(60.0)) * hm1
+            + (V::one() - u.mul_f64(9.0) + u2.mul_f64(18.0) - u3.mul_f64(10.0)) * h2c0
+            + (u.mul_f64(3.0) - u2.mul_f64(12.0) + u3.mul_f64(10.0)) * h2c1,
+        inv_h,
+    );
 
     (val, d1, d2)
 }
@@ -621,8 +648,7 @@ pub enum LscSmileSurface<T: Real = f64> {
 }
 
 impl<T: Real> LscSmileSurface<T> {
-    /// Validates positivity, dimensions, monotonicity, and static/calendar no-arbitrage bounds.
-    pub fn validate(&self) -> Result<(), LscExoticError> {
+    fn validate_shape(&self) -> Result<(), LscExoticError> {
         match self {
             Self::Flat(v) => {
                 if !v.all_lanes_finite() || v.val() <= 0.0 || v.val() > MAX_VOL_CAP {
@@ -651,6 +677,58 @@ impl<T: Real> LscSmileSurface<T> {
                         "parametric smile requires atm_vol in (0, 5.0] and wing_scale > 0".into(),
                     ));
                 }
+            }
+            Self::QuotedGrid {
+                expiries,
+                log_moneyness,
+                implied_vols,
+            } => {
+                if expiries.is_empty() || log_moneyness.len() < 2 {
+                    return Err(LscExoticError::InvalidInput(
+                        "QuotedGrid requires >= 1 expiry and >= 2 log-moneyness nodes".into(),
+                    ));
+                }
+                if expiries.len() > MAX_LSC_STEPS || log_moneyness.len() > MAX_LSC_STRIKES {
+                    return Err(LscExoticError::WorkLimitExceeded(
+                        "QuotedGrid exceeds time or strike work limit".into(),
+                    ));
+                }
+                check_dim(
+                    expiries.len(),
+                    implied_vols.len(),
+                    "QuotedGrid implied_vols expiries",
+                )?;
+                if expiries.iter().any(|&t| !t.is_finite() || t <= 0.0)
+                    || expiries.windows(2).any(|w| w[1] <= w[0])
+                {
+                    return Err(LscExoticError::InvalidInput(
+                        "QuotedGrid expiries must be finite, positive, and strictly increasing"
+                            .into(),
+                    ));
+                }
+                if log_moneyness.iter().any(|y| !y.is_finite())
+                    || log_moneyness.windows(2).any(|w| w[1] <= w[0])
+                {
+                    return Err(LscExoticError::InvalidInput(
+                        "QuotedGrid log_moneyness must be finite and strictly increasing".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates positivity, dimensions, monotonicity, and static/calendar no-arbitrage bounds.
+    pub fn validate(&self) -> Result<(), LscExoticError> {
+        self.validate_shape()?;
+        match self {
+            Self::Flat(_) => (),
+            Self::ParametricSmile {
+                atm_vol,
+                skew,
+                convexity,
+                wing_scale,
+            } => {
                 // Check positivity at ATM, extreme asymptotic wings u in {-1, 0, +1},
                 // and any interior parabola extremum u* = -skew / convexity in (-1, 1).
                 let check_u = |u: f64| -> Result<(), LscExoticError> {
@@ -713,36 +791,6 @@ impl<T: Real> LscSmileSurface<T> {
                 log_moneyness,
                 implied_vols,
             } => {
-                if expiries.is_empty() || log_moneyness.len() < 2 {
-                    return Err(LscExoticError::InvalidInput(
-                        "QuotedGrid requires >= 1 expiry and >= 2 log-moneyness nodes".into(),
-                    ));
-                }
-                if expiries.len() > MAX_LSC_STEPS || log_moneyness.len() > MAX_LSC_STRIKES {
-                    return Err(LscExoticError::WorkLimitExceeded(
-                        "QuotedGrid exceeds time or strike work limit".into(),
-                    ));
-                }
-                check_dim(
-                    expiries.len(),
-                    implied_vols.len(),
-                    "QuotedGrid implied_vols expiries",
-                )?;
-                if expiries.iter().any(|&t| !t.is_finite() || t <= 0.0)
-                    || expiries.windows(2).any(|w| w[1] <= w[0])
-                {
-                    return Err(LscExoticError::InvalidInput(
-                        "QuotedGrid expiries must be finite, positive, and strictly increasing"
-                            .into(),
-                    ));
-                }
-                if log_moneyness.iter().any(|y| !y.is_finite())
-                    || log_moneyness.windows(2).any(|w| w[1] <= w[0])
-                {
-                    return Err(LscExoticError::InvalidInput(
-                        "QuotedGrid log_moneyness must be finite and strictly increasing".into(),
-                    ));
-                }
                 const SUB_FRACS: [f64; 7] = [0.0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0];
                 for (m, row) in implied_vols.iter().enumerate() {
                     check_dim(
@@ -759,6 +807,11 @@ impl<T: Real> LscSmileSurface<T> {
                             )));
                         }
                         let w_curr = tm * v.val().powi(2);
+                        if !w_curr.is_finite() || w_curr <= 0. {
+                            return Err(LscExoticError::Numerical(
+                                "unrepresentable quoted total variance".into(),
+                            ));
+                        }
                         if m > 0 {
                             let w_prev = expiries[m - 1] * implied_vols[m - 1][g].val().powi(2);
                             if w_curr <= w_prev {
@@ -884,7 +937,8 @@ impl<T: Real> LscSmileSurface<T> {
             } => {
                 let g_len = log_moneyness.len();
                 let mut rows = Vec::with_capacity(implied_vols.len());
-                for m in 0..implied_vols.len() {
+                for (m, row) in implied_vols.iter().enumerate() {
+                    check_dim(g_len, row.len(), "QuotedGrid implied_vols row")?;
                     rows.push(quotes[m * g_len..(m + 1) * g_len].to_vec());
                 }
                 LscSmileSurface::QuotedGrid {
@@ -942,21 +996,28 @@ impl<T: Real> LscSmileSurface<T> {
                     "implied_vol requires finite t >= 0, strike > 0, forward > 0".into(),
                 ));
             }
-            let y = (strike / forward).ln();
+            let y = log_ratio(strike, forward);
             self.implied_vol_at_log_moneyness(t, y)
         })
+    }
+
+    // Point evaluations are also called inside the particle loop. Check the
+    // relevant inputs here and keep the full no-arbitrage scan in validate().
+    fn check_point(&self, t: f64, y: T) -> Result<(), LscExoticError> {
+        if !t.is_finite() || t < 0. || !y.all_lanes_finite() {
+            return Err(LscExoticError::InvalidInput(
+                "smile requires finite t >= 0 and finite y".into(),
+            ));
+        }
+        self.validate_shape()
     }
 
     /// Evaluates implied volatility $\sigma_{\mathrm{imp}}(t, y)$ at log-moneyness $y = \ln(K / F_t)$.
     pub fn implied_vol_at_log_moneyness(&self, t: f64, y: T) -> Result<T, LscExoticError> {
         TapeScope::rollback_on_err(|| {
-            if !t.is_finite() || t < 0.0 || !y.all_lanes_finite() {
-                return Err(LscExoticError::InvalidInput(
-                    "implied_vol_at_log_moneyness requires finite t >= 0 and finite y".into(),
-                ));
-            }
-            match self {
-                Self::Flat(v) => Ok(*v),
+            self.check_point(t, y)?;
+            let v = match self {
+                Self::Flat(v) => *v,
                 Self::ParametricSmile {
                     atm_vol,
                     skew,
@@ -965,19 +1026,13 @@ impl<T: Real> LscSmileSurface<T> {
                 } => {
                     let u = (y / *wing_scale).tanh();
                     let sig = *atm_vol + *skew * u + *convexity * (u * u * 0.5);
-                    Ok(sig.max_val(T::from_f64(MIN_VOL_FLOOR)))
+                    sig.max_val(T::from_f64(MIN_VOL_FLOOR))
                 }
                 Self::QuotedGrid {
                     expiries,
                     log_moneyness,
                     implied_vols,
                 } => {
-                    if expiries.is_empty() || implied_vols.len() != expiries.len() {
-                        return Err(LscExoticError::InvalidInput(
-                            "QuotedGrid expiries and implied_vols must be non-empty and aligned"
-                                .into(),
-                        ));
-                    }
                     if t <= expiries[0] {
                         let t0 = expiries[0];
                         let (w0, _, _) = Self::eval_quoted_w_slice(
@@ -989,27 +1044,36 @@ impl<T: Real> LscSmileSurface<T> {
                             false,
                         )?;
                         let v0 = (w0 / t0).max_val(T::from_f64(MIN_VOL_FLOOR * MIN_VOL_FLOOR));
-                        return Ok(v0.sqrt());
+                        v0.sqrt()
+                    } else {
+                        let (w, _, _, _) = self.quoted_total_variance_jet(t, y)?;
+                        (w / t)
+                            .max_val(T::from_f64(MIN_VOL_FLOOR * MIN_VOL_FLOOR))
+                            .sqrt()
                     }
-                    let (w, _, _, _) = self.quoted_total_variance_jet(t, y)?;
-                    Ok((w / t)
-                        .max_val(T::from_f64(MIN_VOL_FLOOR * MIN_VOL_FLOOR))
-                        .sqrt())
                 }
+            };
+            if !v.all_lanes_finite() || v.val() <= 0. {
+                return Err(LscExoticError::Numerical(
+                    "non-finite or non-positive volatility".into(),
+                ));
             }
+            Ok(v)
         })
     }
 
     /// Returns `(w, w_t, w_y, w_yy)` for total variance $w(t, y) = t \sigma_{\mathrm{imp}}^2(t, y)$
-    /// at strictly positive $t > 0$.
+    /// at strictly positive $t > 0$. At an expiry knot the time derivative is
+    /// taken from the right, matching a step that starts at that expiry.
     pub fn total_variance_jet(&self, t: f64, y: T) -> Result<(T, T, T, T), LscExoticError> {
         TapeScope::rollback_on_err(|| {
-            if !t.is_finite() || t <= 0.0 || !y.all_lanes_finite() {
+            self.check_point(t, y)?;
+            if t == 0. {
                 return Err(LscExoticError::InvalidInput(
-                    "total_variance_jet requires finite t > 0 and finite y".into(),
+                    "total_variance_jet requires t > 0".into(),
                 ));
             }
-            match self {
+            let (w, wt, wy, wyy) = match self {
                 Self::Flat(v) => {
                     let v2 = *v * *v;
                     Ok((v2 * t, v2, T::zero(), T::zero()))
@@ -1037,7 +1101,13 @@ impl<T: Real> LscSmileSurface<T> {
                     Ok((w, w_t, w_y, w_yy))
                 }
                 Self::QuotedGrid { .. } => self.quoted_total_variance_jet(t, y),
+            }?;
+            if w.val() <= 0. || [w, wt, wy, wyy].iter().any(|v| !v.all_lanes_finite()) {
+                return Err(LscExoticError::Numerical(
+                    "invalid total variance or derivatives".into(),
+                ));
             }
+            Ok((w, wt, wy, wyy))
         })
     }
 
@@ -1049,15 +1119,13 @@ impl<T: Real> LscSmileSurface<T> {
         y: T,
         need_derivs: bool,
     ) -> Result<(T, T, T), LscExoticError> {
-        if expiries.len() != implied_vols.len() || idx >= expiries.len() {
-            return Err(LscExoticError::InvalidInput(
-                "QuotedGrid expiries and implied_vols must be non-empty and aligned".into(),
-            ));
-        }
         let ti = expiries[idx];
-        if !ti.is_finite() || ti <= 0.0 {
+        if implied_vols[idx]
+            .iter()
+            .any(|v| !v.all_lanes_finite() || v.val() <= 0. || v.val() > MAX_VOL_CAP)
+        {
             return Err(LscExoticError::InvalidInput(
-                "QuotedGrid expiries must be finite and > 0".into(),
+                "invalid quoted volatility".into(),
             ));
         }
         let w_vals: Vec<T> = implied_vols[idx].iter().map(|&v| v * v * ti).collect();
@@ -1073,59 +1141,21 @@ impl<T: Real> LscSmileSurface<T> {
         else {
             unreachable!();
         };
-        let m_len = expiries.len();
-        if m_len == 0 || implied_vols.len() != m_len {
-            return Err(LscExoticError::InvalidInput(
-                "QuotedGrid expiries and implied_vols must be non-empty and aligned".into(),
-            ));
-        }
-        if m_len == 1 || t <= expiries[0] {
-            let (w0, w0_y, w0_yy) =
-                Self::eval_quoted_w_slice(expiries, log_moneyness, implied_vols, 0, y, true)?;
-            let scale = t / expiries[0];
-            let w_t = w0 / expiries[0];
-            return Ok((w0 * scale, w_t, w0_y * scale, w0_yy * scale));
-        }
-        if t >= expiries[m_len - 1] {
-            let (wl, wl_y, wl_yy) = Self::eval_quoted_w_slice(
-                expiries,
-                log_moneyness,
-                implied_vols,
-                m_len - 1,
-                y,
-                true,
-            )?;
-            let t_last = expiries[m_len - 1];
-            let scale = t / t_last;
-            return Ok((wl * scale, wl / t_last, wl_y * scale, wl_yy * scale));
-        }
-        let idx = expiries.partition_point(|&tk| tk <= t).saturating_sub(1);
-        let t0 = expiries[idx];
-        let t1 = expiries[idx + 1];
-        let dt = t1 - t0;
-        if !dt.is_finite() || dt <= 0.0 {
-            return Err(LscExoticError::InvalidInput(
-                "QuotedGrid expiries must be strictly increasing".into(),
-            ));
-        }
-        let alpha = (t - t0) / dt;
-        let (w0, w0_y, w0_yy) =
-            Self::eval_quoted_w_slice(expiries, log_moneyness, implied_vols, idx, y, true)?;
-        let (w1, w1_y, w1_yy) =
-            Self::eval_quoted_w_slice(expiries, log_moneyness, implied_vols, idx + 1, y, true)?;
-        let w = w0 * (1.0 - alpha) + w1 * alpha;
-        let w_t = (w1 - w0) / dt;
-        let w_y = w0_y * (1.0 - alpha) + w1_y * alpha;
-        let w_yy = w0_yy * (1.0 - alpha) + w1_yy * alpha;
-        Ok((w, w_t, w_y, w_yy))
+        let (w, wt, wy, wyy) = pricing_simd::quoted_variance_jet(
+            expiries,
+            t,
+            |i| {
+                Self::eval_quoted_w_slice(expiries, log_moneyness, implied_vols, i, y, true)
+                    .map(|(w, wy, wyy)| (RealAd(w), RealAd(wy), RealAd(wyy)))
+            },
+            |v, dt| RealAd(v.0 / dt),
+        )?;
+        Ok((w.0, wt.0, wy.0, wyy.0))
     }
 
     #[inline]
     fn gatheral_dupire_denom(y: T, w: T, w_y: T, w_yy: T) -> T {
-        let w_safe = w.max_val(T::from_f64(1e-12));
-        let term1 = T::one() - (y * w_y) / (w_safe * 2.0);
-        term1 * term1 - (w_y * w_y) * (T::from_f64(0.25) / w_safe + T::from_f64(0.0625))
-            + w_yy * 0.5
+        pricing_simd::gatheral_denom(RealAd(y), RealAd(w), RealAd(w_y), RealAd(w_yy)).0
     }
 
     /// Evaluates Gatheral's Dupire local volatility $\sigma_{\mathrm{LV}}(t, K)$ given forward $F_t$.
@@ -1143,7 +1173,7 @@ impl<T: Real> LscSmileSurface<T> {
                     "dupire_local_vol requires finite t >= 0, strike > 0, forward > 0".into(),
                 ));
             }
-            let y = (strike / forward).ln();
+            let y = log_ratio(strike, forward);
             self.dupire_local_vol_at_log_moneyness(t, y)
         })
     }
@@ -1152,13 +1182,9 @@ impl<T: Real> LscSmileSurface<T> {
     /// $y = \ln(K / F_t)$, cancellation-free at $t = 0$.
     pub fn dupire_local_vol_at_log_moneyness(&self, t: f64, y: T) -> Result<T, LscExoticError> {
         TapeScope::rollback_on_err(|| {
-            if !t.is_finite() || t < 0.0 || !y.all_lanes_finite() {
-                return Err(LscExoticError::InvalidInput(
-                    "dupire_local_vol_at_log_moneyness requires finite t >= 0 and finite y".into(),
-                ));
-            }
-            match self {
-                Self::Flat(v) => Ok(*v),
+            self.check_point(t, y)?;
+            let v = match self {
+                Self::Flat(v) => *v,
                 Self::ParametricSmile {
                     atm_vol,
                     skew,
@@ -1176,28 +1202,22 @@ impl<T: Real> LscSmileSurface<T> {
                     let sig_yy = sech2
                         * (inv_w * inv_w)
                         * (*convexity * sech2 - u * (*skew + *convexity * u) * 2.0);
-                    let one_m = T::one() - y * sig_y / sig;
-                    let g = one_m * one_m + sig * sig_yy * t
-                        - (sig * sig_y) * (sig * sig_y) * (0.25 * t * t);
-                    let g_safe = g.max_val(T::from_f64(MIN_DUPIRE_DENOM));
-                    let lv = (sig * sig / g_safe).sqrt();
-                    Ok(lv
-                        .max_val(T::from_f64(MIN_VOL_FLOOR))
-                        .min_val(T::from_f64(MAX_VOL_CAP)))
+                    pricing_simd::dupire_from_sigma_jet(
+                        t,
+                        RealAd(y),
+                        RealAd(sig),
+                        RealAd(sig_y),
+                        RealAd(sig_yy),
+                    )
+                    .0
                 }
                 Self::QuotedGrid {
                     expiries,
                     log_moneyness,
                     implied_vols,
                 } => {
-                    if expiries.is_empty() || implied_vols.len() != expiries.len() {
-                        return Err(LscExoticError::InvalidInput(
-                            "QuotedGrid expiries and implied_vols must be non-empty and aligned"
-                                .into(),
-                        ));
-                    }
-                    if t <= expiries[0] {
-                        // For t <= T_0, w(t, y) = t * v_0(y) with v_0 = PCHIP(T_0 * sigma_0^2) / T_0:
+                    if t < expiries[0] {
+                        // For t < T_0, w(t, y) = t * v_0(y) with v_0 = PCHIP(T_0 * sigma_0^2) / T_0:
                         // exact t-cancelled variance-jet Dupire denominator.
                         let (w0, w0_y, w0_yy) = Self::eval_quoted_w_slice(
                             expiries,
@@ -1207,30 +1227,27 @@ impl<T: Real> LscSmileSurface<T> {
                             y,
                             true,
                         )?;
-                        let inv_t0 = 1.0 / expiries[0];
-                        let v0 = (w0 * inv_t0).max_val(T::from_f64(MIN_VOL_FLOOR * MIN_VOL_FLOOR));
-                        let v0_y = w0_y * inv_t0;
-                        let v0_yy = w0_yy * inv_t0;
-                        let one_m = T::one() - (y * v0_y) / (v0 * 2.0);
-                        let v0_y2 = v0_y * v0_y;
-                        let g = one_m * one_m + (v0_yy * 0.5 - v0_y2 / (v0 * 4.0)) * t
-                            - v0_y2 * (0.0625 * t * t);
-                        let g_safe = g.max_val(T::from_f64(MIN_DUPIRE_DENOM));
-                        let lv = (v0 / g_safe).sqrt();
-                        return Ok(lv
-                            .max_val(T::from_f64(MIN_VOL_FLOOR))
-                            .min_val(T::from_f64(MAX_VOL_CAP)));
+                        pricing_simd::first_slice_dupire(
+                            t,
+                            RealAd(y),
+                            expiries[0],
+                            (RealAd(w0), RealAd(w0_y), RealAd(w0_yy)),
+                        )
+                        .0
+                    } else {
+                        let (w, w_t, w_y, w_yy) = self.quoted_total_variance_jet(t, y)?;
+                        let g = Self::gatheral_dupire_denom(y, w, w_y, w_yy);
+                        let num = w_t.max_val(T::from_f64(MIN_VOL_FLOOR * MIN_VOL_FLOOR));
+                        pricing_simd::dupire_vol(RealAd(num), RealAd(g)).0
                     }
-                    let (w, w_t, w_y, w_yy) = self.quoted_total_variance_jet(t, y)?;
-                    let g = Self::gatheral_dupire_denom(y, w, w_y, w_yy);
-                    let g_safe = g.max_val(T::from_f64(MIN_DUPIRE_DENOM));
-                    let num = w_t.max_val(T::from_f64(MIN_VOL_FLOOR * MIN_VOL_FLOOR));
-                    let lv = (num / g_safe).sqrt();
-                    Ok(lv
-                        .max_val(T::from_f64(MIN_VOL_FLOOR))
-                        .min_val(T::from_f64(MAX_VOL_CAP)))
                 }
+            };
+            if !v.all_lanes_finite() || v.val() <= 0. {
+                return Err(LscExoticError::Numerical(
+                    "non-finite or non-positive volatility".into(),
+                ));
             }
+            Ok(v)
         })
     }
 
@@ -1239,13 +1256,17 @@ impl<T: Real> LscSmileSurface<T> {
     pub fn marginal_cdf_and_density_y(&self, t: f64, y: T) -> Result<(T, T), LscExoticError> {
         TapeScope::rollback_on_err(|| {
             let (w, _, w_y, w_yy) = self.total_variance_jet(t, y)?;
-            let w_safe = w.max_val(T::from_f64(1e-12));
-            let sw = w_safe.sqrt();
+            let sw = w.sqrt();
             let x0 = y / sw + sw * 0.5; // -d2
             let pdf = x0.norm_pdf();
             let cdf = x0.norm_cdf() + pdf * (w_y / (sw * 2.0));
             let g = Self::gatheral_dupire_denom(y, w, w_y, w_yy);
             let density_y = (pdf / sw) * g.max_val(T::from_f64(MIN_DUPIRE_DENOM));
+            if !cdf.all_lanes_finite() || !density_y.all_lanes_finite() {
+                return Err(LscExoticError::Numerical(
+                    "non-finite marginal CDF or density".into(),
+                ));
+            }
             Ok((cdf, density_y))
         })
     }
@@ -1475,7 +1496,7 @@ impl<T: Real> LscLocalCorrelationGrid<T> {
     }
 
     /// Evaluates $\ell(t, I) + \delta_\lambda$ using $C^2$ PCHIP strike interpolation and
-    /// left-continuous/nearest time-slice lookup.
+    /// the latest slice at or before t, extending the first slice back to zero.
     pub fn eval_leverage(&self, t: f64, index_level: T) -> Result<T, LscExoticError> {
         TapeScope::rollback_on_err(|| {
             if !t.is_finite() || t < 0.0 || !index_level.all_lanes_finite() {
@@ -1483,21 +1504,7 @@ impl<T: Real> LscLocalCorrelationGrid<T> {
                     "eval_leverage requires finite t >= 0 and finite index_level".into(),
                 ));
             }
-            if self.times.is_empty() {
-                return Err(LscExoticError::InvalidInput(
-                    "local correlation grid times cannot be empty".into(),
-                ));
-            }
-            check_dim(
-                self.times.len(),
-                self.strikes.len(),
-                "local_correlation strikes",
-            )?;
-            check_dim(
-                self.times.len(),
-                self.lambdas.len(),
-                "local_correlation lambdas",
-            )?;
+            self.validate()?;
             let idx = self
                 .times
                 .partition_point(|&tk| tk <= t)
@@ -1509,7 +1516,13 @@ impl<T: Real> LscLocalCorrelationGrid<T> {
                 index_level,
                 false,
             )?;
-            Ok(val + self.lambda_shift)
+            let shifted = val + self.lambda_shift;
+            if !shifted.all_lanes_finite() {
+                return Err(LscExoticError::Numerical(
+                    "non-finite shifted leverage".into(),
+                ));
+            }
+            Ok(shifted)
         })
     }
 
@@ -1571,6 +1584,7 @@ impl<T: Real> LscMarketSpec<T> {
                 )));
             }
             check_dim(d, self.index_weights.len(), "index_weights")?;
+            check_dim(d, self.base_correlation.len(), "base_correlation")?;
             check_dim(d, self.div_yields.len(), "div_yields")?;
             check_dim(d, self.constituent_surfaces.len(), "constituent_surfaces")?;
             if self
@@ -1683,9 +1697,16 @@ impl<T: Real> LscCalibratedModel<T> {
     /// Validates the market specification, local correlation grid, and cross-field consistency
     /// (including matching `lambda_max` ceilings).
     pub fn validate(&self) -> Result<(), LscExoticError> {
-        TapeScope::rollback_on_err(|| {
+        TapeScope::probe(|| {
             self.market.validate()?;
             self.local_correlation.validate()?;
+            if let Some(layout) = &self.quote_layout {
+                layout.validate(self, self.calibration_ift.as_ref())?;
+            } else if self.calibration_ift.is_some() {
+                return Err(LscExoticError::InvalidInput(
+                    "missing IFT quote layout".into(),
+                ));
+            }
             if (self.market.lambda_max - self.local_correlation.lambda_max).abs() > 1e-12 {
                 return Err(LscExoticError::InvalidInput(format!(
                     "mismatched lambda_max between market ({}) and local_correlation ({})",
@@ -1713,7 +1734,10 @@ impl<T: Real> LscCalibratedModel<T> {
 
     /// Construct a constant-correlation degenerate model ($\lambda \equiv 0$, $\xi_\rho = 0$)
     /// matching correlated multi-asset local-vol / Black–Scholes dynamics on $R^{(0)}$.
-    pub fn constant_correlation(market: LscMarketSpec<T>) -> Result<Self, LscExoticError> {
+    /// Supplied Jacobi parameters are validated, then disabled.
+    pub fn constant_correlation(mut market: LscMarketSpec<T>) -> Result<Self, LscExoticError> {
+        market.jacobi.validate()?;
+        market.jacobi = LscJacobiParams::deterministic();
         let lmax = market.lambda_max;
         let lc = LscLocalCorrelationGrid::zero(lmax)?;
         Self::try_new(market, lc)

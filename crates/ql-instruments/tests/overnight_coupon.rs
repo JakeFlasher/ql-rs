@@ -6,7 +6,7 @@ use ql_curves::{
 use ql_instruments::{
     OvernightAveraging, OvernightConvention, OvernightCoupon, OvernightCouponError, OvernightMarket,
 };
-use ql_time::{Date, DayCounter};
+use ql_time::{Date, DayCounter, Period};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -642,4 +642,238 @@ fn a_zero_partial_coupon_fraction_needs_no_fixing_but_validates_terms() {
         109.59512937597,
         3e-11,
     );
+}
+
+#[test]
+fn new_york_fed_sofr_publication_and_weekend_index_example() {
+    use ql_curves::FixingBasis;
+    use ql_instruments::{OvernightLocalBounds, OvernightLocalProjection};
+    // New York Fed, Additional Information About Reference Rates, SOFR Index example.
+    let index = Arc::new(RateIndex::sofr());
+    let start = date(20180402);
+    let prints = [0.018, 0.0183, 0.0174, 0.0175, 0.0175];
+    let history = IndexFixings::try_new(
+        &index,
+        prints
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| (start.add_days(i as i32), r))
+            .collect(),
+    )
+    .unwrap();
+    let inaccessible = FlatForwardCurve::new(date(20180410), 0.);
+    for (days, expected_e8) in [
+        (1, 100005000),
+        (2, 100010084),
+        (3, 100014917),
+        (4, 100019779),
+        (7, 100034365),
+    ] {
+        let end = start.add_days(days);
+        let coupon = OvernightCoupon::resolve(
+            index.clone(),
+            start,
+            end,
+            end,
+            DayCounter::Act365Fixed,
+            Default::default(),
+        )
+        .unwrap();
+        let value = |as_of| {
+            let market = OvernightMarket {
+                as_of,
+                history: &history,
+                forward: &inaccessible,
+                curve_clock: &DayCounter::Act365Fixed,
+                policy: FixingPolicy {
+                    basis: FixingBasis::PublicationDate,
+                    today: TodayFixing::Require,
+                },
+            };
+            coupon.local_bounded_value(
+                &market,
+                1e6,
+                -2.,
+                0.003,
+                OvernightLocalBounds::Cap(1.),
+                OvernightLocalProjection::KnownOnly,
+            )
+        };
+        let v = value(end).unwrap();
+        let r = v.plain.effective_index_rate;
+        let n = f64::from(days);
+        assert!(v.all_known);
+        assert_eq!(((1. + r * n / 360.) * 1e8).round(), f64::from(expected_e8));
+        close(v.bounded_amount, 1e6 * (-2. * r + 0.003) * n / 365., 1e-12);
+        if days == 7 {
+            let friday = date(20180406);
+            assert_eq!(
+                value(friday),
+                Err(OvernightCouponError::UnresolvedLocalReset(friday))
+            );
+        }
+    }
+}
+
+#[test]
+fn signed_arithmetic_cash_keeps_the_middle_fixing_and_small_external_spread() {
+    let i = Arc::new(RateIndex::estr());
+    let start = date(20240603);
+    let end = date(20240606);
+    let rates = [0.04, 1e-20, -0.04];
+    let h = IndexFixings::try_new(
+        &i,
+        rates
+            .into_iter()
+            .enumerate()
+            .map(|(k, r)| (start.add_days(k as i32), r))
+            .collect(),
+    )
+    .unwrap();
+    let f = FlatForwardCurve::new(end, 0.);
+    let m = OvernightMarket {
+        as_of: end,
+        history: &h,
+        forward: &f,
+        curve_clock: &DayCounter::Act365Fixed,
+        policy: Default::default(),
+    };
+    let coupon = OvernightCoupon::resolve(
+        i,
+        start,
+        end,
+        end,
+        DayCounter::Act360,
+        OvernightConvention {
+            averaging: OvernightAveraging::Arithmetic,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let v = coupon.value(&m, 1e6, -2., 0.).unwrap();
+    close(v.amount, -2. * rates[1] * 1e6 / 360., 1e-31);
+    let tiny = f64::from_bits(1);
+    let expected = tiny * (1e300 * 3. / 360.);
+    close(
+        coupon.accrued_amount(end, &m, 1e300, 0., tiny).unwrap(),
+        expected,
+        1e-40,
+    );
+    close(
+        coupon.value(&m, 1e300, 0., tiny).unwrap().amount,
+        expected,
+        1e-40,
+    );
+}
+
+#[test]
+fn shifted_hibor_growth_skips_the_missing_august_fixing() {
+    let index = Arc::new(RateIndex::hibor(Period::Days(1)).unwrap());
+    let today = date(20250801);
+    let shifted = |start, end| {
+        OvernightCoupon::resolve(
+            index.clone(),
+            start,
+            end,
+            end,
+            DayCounter::Act365Fixed,
+            OvernightConvention {
+                lookback_days: Some(1),
+                observation_shift: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    // Aug 5 was a settlement day without a fixing. The two deposits run
+    // Aug 4–5 and Aug 6–7, with three days in the annualization interval.
+    let c = shifted(date(20250806), date(20250808));
+    assert_eq!(c.projected_growth_dates(today), None);
+    assert_eq!(
+        shifted(date(20250807), date(20250811)).projected_growth_dates(today),
+        Some((date(20250806), date(20250808)))
+    );
+    let history = IndexFixings::empty(&index);
+    let curve = FlatForwardCurve::new(today, Dual::<1>::variable(0.05, 0));
+    let market = OvernightMarket {
+        as_of: today,
+        history: &history,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+    let value = c.value(&market, 1e6, Dual::one(), Dual::zero()).unwrap();
+    let held = 2. / 365_f64;
+    let units = 1e6 * 2. / 3.;
+    close(value.amount.val, units * (0.05 * held).exp_m1(), 1e-9);
+    close(value.amount.d[0], units * held * (0.05 * held).exp(), 1e-9);
+}
+
+#[test]
+fn prepared_resets_replay_market_prices_and_greeks_without_curve_lookups() {
+    let today = date(20240703);
+    let default = OvernightConvention::default();
+    for index in [RateIndex::sofr(), RateIndex::cdi()] {
+        let index = Arc::new(index);
+        let history = history(&index, today, 0., true, None);
+        let f = CountingCurve(date(20240621), AtomicUsize::new(0));
+        let market = OvernightMarket {
+            as_of: today,
+            history: &history,
+            forward: &f,
+            curve_clock: &DayCounter::Act365Fixed,
+            policy: Default::default(),
+        };
+        for convention in [
+            default,
+            OvernightConvention {
+                lockout_days: 2,
+                ..default
+            },
+            OvernightConvention {
+                lookback_days: Some(2),
+                observation_shift: true,
+                ..default
+            },
+            OvernightConvention {
+                daily_spread: true,
+                lockout_days: 2,
+                ..default
+            },
+            OvernightConvention {
+                averaging: OvernightAveraging::Arithmetic,
+                ..default
+            },
+        ] {
+            let c = coupon(index.clone(), convention);
+            f.1.store(0, Ordering::Relaxed);
+            let plan = c
+                .prepare_projection(&market, |a, b| -> Result<_, OvernightCouponError> {
+                    Ok(ql_curves::forecast_log_growth(
+                        a,
+                        b,
+                        &f,
+                        market.curve_clock,
+                    )?)
+                })
+                .unwrap();
+            let lookups = f.1.load(Ordering::Relaxed);
+            let expected = c.value(&market, 1e6, 1.3, 0.002).unwrap();
+            assert_eq!(f.1.load(Ordering::Relaxed), 2 * lookups);
+            let actual = plan.value(1e6, 1.3, 0.002, |v| v).unwrap();
+            assert_eq!(actual, expected);
+            let mark = plan
+                .value(
+                    1e6,
+                    Dual::<1>::from_value(1.3),
+                    Dual::variable(0.002, 0),
+                    Dual::from_value,
+                )
+                .unwrap();
+            assert_eq!(f.1.load(Ordering::Relaxed), 2 * lookups);
+            let amount = |s: f64| c.value(&market, 1e6, 1.3, s).unwrap().amount;
+            let central = (amount(0.00201) - amount(0.00199)) / 2e-5;
+            close(mark.amount.d[0], central, 1e-5);
+        }
+    }
 }

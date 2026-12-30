@@ -80,7 +80,7 @@ impl DatedFixedBond {
             vec![DatedPrincipal {
                 payment_date,
                 face_repaid: face,
-                amount: face * (pay.redemption_per_100 / 100.0),
+                amount: ql_math::scaled_math::mul_ratio(face, pay.redemption_per_100, 100.),
             }],
         )
     }

@@ -225,6 +225,127 @@ fn dated_bond_option_put_call_parity_and_clean_dirty_strike_equivalence() {
 }
 
 #[test]
+fn same_day_bond_and_future_options_have_no_volatility_or_carry() {
+    let today = d(2026, 1, 7);
+    let dc = DayCounter::Act360IncludeLast;
+    let terms = DatedBondTerms::try_new(
+        vec![],
+        today.add_days(359),
+        100.,
+        DayCounter::Act360,
+        Compounding::Continuous,
+    )
+    .unwrap();
+    let vol = BondOptionVolQuote::ForwardPriceNormal { vol: 6. };
+    for r in [0_f64, 0.04] {
+        let curve = FlatForwardCurve::new(today, r);
+        // The redemption still uses the full inclusive 360 days.
+        let strike = 100. * (-r).exp();
+        let bond = DatedBondOption::try_new(
+            terms.clone(),
+            today,
+            today,
+            strike,
+            BondOptionStrikeType::DirtyPrice,
+            true,
+            100.,
+        )
+        .unwrap()
+        .price(&curve, &dc, vol, 0.07)
+        .unwrap();
+        let basket = vec![BondFutureDeliverable::try_new(1, terms.clone(), 1.).unwrap()];
+        let future = DatedBondFutureOption::try_new(basket, today, today, strike, true, 100.)
+            .unwrap()
+            .price(&curve, &dc, vol, 0.07)
+            .unwrap();
+        assert_eq!(
+            (
+                bond.settlement_discount_factor,
+                future.option_discount_factor
+            ),
+            (1., 1.)
+        );
+        close(bond.forward_dirty_price, strike, 1e-13, "bond forward");
+        close(future.ctd_forward_dirty_price, strike, 1e-13, "CTD forward");
+        close(bond.npv, 0., 1e-13, "bond expiry");
+        close(future.npv, 0., 1e-13, "futures expiry");
+    }
+}
+
+#[test]
+fn converted_bond_preserves_compound_accrual_without_ex_dates() {
+    let start = d(2025, 1, 1);
+    let end = start.add_days(360);
+    let settlement = start.add_days(180);
+    let bond = DatedFixedBond::try_new(
+        start,
+        vec![DatedFixedCoupon {
+            accrual_start: start,
+            accrual_end: end,
+            reference_start: start,
+            reference_end: end,
+            payment_date: end,
+            ex_coupon_date: None,
+            notional: 500.,
+            rate: InterestRate::try_new(
+                0.12,
+                DayCounter::Act360,
+                Compounding::Compounded(Frequency::Annual),
+            )
+            .unwrap(),
+        }],
+        vec![DatedPrincipal {
+            payment_date: end,
+            face_repaid: 500.,
+            amount: 500.,
+        }],
+    )
+    .unwrap();
+    let terms = DatedBondTerms::try_from_dated_fixed_bond(
+        &bond,
+        start,
+        DayCounter::Act365Fixed,
+        Compounding::Continuous,
+    )
+    .unwrap();
+    let ai = 100. * (1.12_f64.sqrt() - 1.);
+    assert_eq!(terms.accrued_per_100(start.add_days(-1)).unwrap(), 0.);
+    close(
+        terms.accrued_per_100(settlement).unwrap(),
+        ai,
+        1e-13,
+        "half-year compound accrual",
+    );
+    let curve = FlatForwardCurve::new(settlement, 0.);
+    for (strike_type, strike) in [
+        (BondOptionStrikeType::CleanPrice, 100.),
+        (BondOptionStrikeType::DirtyPrice, 100. + ai),
+    ] {
+        let value = DatedBondOption::try_new(
+            terms.clone(),
+            settlement,
+            settlement,
+            strike,
+            strike_type,
+            true,
+            100.,
+        )
+        .unwrap()
+        .price(
+            &curve,
+            &DayCounter::Act365Fixed,
+            BondOptionVolQuote::ForwardPriceNormal { vol: 0. },
+            0.,
+        )
+        .unwrap();
+        close(value.npv, 12. - ai, 1e-12, "clean and dirty exercise cash");
+    }
+    assert!(
+        ql_fixed_income::LgmCallableBondSpec::from_dated_bond_terms(&terms, 100., vec![]).is_ok()
+    );
+}
+
+#[test]
 fn ex_coupon_delivery_keeps_principal_and_signed_accrual() {
     let (bond, terms, ex) = ex_coupon_bond();
     let dc = DayCounter::Act365Fixed;
@@ -323,6 +444,7 @@ fn repo_and_trs_own_income_by_detachment_and_discount_at_payment() {
         (ex, ex, maturity, 0.0),
         (ex.add_days(-1), ex, ex.add_days(2), 5.0),
         (ex.add_days(-1), ex, ex, 5.0),
+        (ex.add_days(-1), ex.add_days(1), ex, 5.0),
     ] {
         let curve = FlatForwardCurve::new(as_of, 0.04);
         let df = (-0.04 * (maturity - as_of) as f64 / 365.0).exp();
@@ -337,17 +459,16 @@ fn repo_and_trs_own_income_by_detachment_and_discount_at_payment() {
             true,
         )
         .unwrap();
-        let v = repo
-            .price_discounting(&BondRepoMarket {
-                bond_discount_curve: &curve,
-                bond_curve_dc: &dc,
-                repo_discount_curve: &curve,
-                repo_curve_dc: &dc,
-                ois_discount_curve: None,
-                floating_projection_curve: None,
-                historical_rate_fixings: &history,
-            })
-            .unwrap();
+        let market = BondRepoMarket {
+            bond_discount_curve: &curve,
+            bond_curve_dc: &dc,
+            repo_discount_curve: &curve,
+            repo_curve_dc: &dc,
+            ois_discount_curve: None,
+            floating_projection_curve: None,
+            historical_rate_fixings: &history,
+        };
+        let v = repo.price_discounting(&market).unwrap();
         close(
             v.manufactured_coupons_pv,
             coupon * df,
@@ -356,17 +477,31 @@ fn repo_and_trs_own_income_by_detachment_and_discount_at_payment() {
         );
         close(
             v.forward_bond_dirty_price,
-            100.0 * (-0.04 * (maturity - end) as f64 / 365.0).exp(),
+            if as_of > end {
+                0.
+            } else {
+                100.0 * (-0.04 * (maturity - end) as f64 / 365.0).exp()
+            },
             1e-12,
             "delivery principal",
         );
-        if as_of == end {
+        if as_of >= end {
             close(
                 v.net_npv,
                 coupon * df,
                 1e-13,
                 "unpaid claim after repo return",
             );
+            let accrual = repo.price_accrual(&market).unwrap();
+            assert_eq!(accrual.net_npv, v.net_npv);
+            assert_eq!((v.cash_leg_npv, v.implied_repo_rate), (0., None));
+            if as_of > end {
+                assert!(matches!(
+                    repo.with_pass_through_coupons(false)
+                        .price_discounting(&market),
+                    Err(ql_fixed_income::DatedBondTrsRepoError::InvalidDates)
+                ));
+            }
         }
 
         let funding = BondTrsFundingLeg::from_valuation_schedule(
@@ -376,14 +511,18 @@ fn repo_and_trs_own_income_by_detachment_and_discount_at_payment() {
             0.0,
             1.0,
             dc.clone(),
-            BondTrsFundingNotional::Fixed(100.0),
+            if as_of > end {
+                BondTrsFundingNotional::InitialMarketValue
+            } else {
+                BondTrsFundingNotional::Fixed(100.)
+            },
         )
         .unwrap();
         let trs = DatedBondTrs::try_new(
             terms.clone(),
             Arc::new(BitsetCalendar::null_calendar()),
             100.0,
-            Some(ql_fixed_income::BondTrsPriceQuote::Dirty(100.0)),
+            (as_of <= end).then_some(ql_fixed_income::BondTrsPriceQuote::Dirty(100.0)),
             BondTrsPriceConvention::Dirty,
             vec![start, end],
             vec![end],
@@ -1126,4 +1265,251 @@ fn bond_option_and_bond_future_option_dual_dual2_and_tapevar_greeks_match_fd_and
 
     let mut tape = guard.stop().unwrap();
     tape.clear();
+}
+
+#[test]
+fn short_first_coupon_uses_the_regular_reference_for_accrual_yield_and_duration() {
+    let a = d(2025, 5, 18);
+    let s = d(2025, 6, 1);
+    let terms = DatedBondTerms::try_from_spec(&DatedFixedBondSpec::new(
+        a,
+        d(2026, 7, 15),
+        0.05,
+        Frequency::Semiannual,
+        100.,
+        Arc::new(BitsetCalendar::null_calendar()),
+        BusinessDayConvention::Unadjusted,
+        DayCounter::ActActIsma,
+    ))
+    .unwrap();
+    // The full reference is Jan 15 to Jul 15. The first 58-day payment has accrued 14 days.
+    let first = 2.5 * 58. / 181.;
+    close(
+        terms.coupons()[0].coupon_per_100,
+        first,
+        1e-14,
+        "short coupon",
+    );
+    close(
+        terms.accrued_per_100(s).unwrap(),
+        2.5 * 14. / 181.,
+        1e-14,
+        "short accrued",
+    );
+    let mark = DatedBondOption::try_new(
+        terms,
+        s,
+        s,
+        100.,
+        BondOptionStrikeType::DirtyPrice,
+        true,
+        100.,
+    )
+    .unwrap()
+    .price(
+        &FlatForwardCurve::new(s, 0.03),
+        &DayCounter::Act365Fixed,
+        BondOptionVolQuote::ForwardYieldNormal { yield_vol: 0.01 },
+        0.,
+    )
+    .unwrap();
+    let mut p = 0.;
+    let mut wt = 0.;
+    for (i, cash) in [first, 2.5, 102.5].into_iter().enumerate() {
+        let tau = 0.5 * (44. / 181. + i as f64);
+        let v = cash * (1. + mark.forward_yield / 2.).powf(-2. * tau);
+        p += v;
+        wt += v * tau;
+    }
+    close(
+        p,
+        mark.forward_dirty_price,
+        2e-12,
+        "yield reprices odd stub",
+    );
+    close(
+        wt / p,
+        mark.forward_macaulay_duration,
+        2e-13,
+        "coupon duration",
+    );
+}
+
+#[test]
+fn zero_day_count_time_keeps_tomorrows_coupon_in_the_forward() {
+    let s = d(2025, 1, 30);
+    let b = d(2026, 1, 31);
+    let e = d(2025, 1, 31);
+    let terms = DatedBondTerms::try_from_schedule(
+        &[(d(2024, 1, 31), e, e, 3.)],
+        b,
+        100.,
+        DayCounter::Thirty360Euro,
+        Compounding::Continuous,
+    )
+    .unwrap();
+    let v = DatedBondOption::try_new(
+        terms,
+        s,
+        s,
+        99.,
+        BondOptionStrikeType::DirtyPrice,
+        true,
+        100.,
+    )
+    .unwrap()
+    .price(
+        &FlatForwardCurve::new(s, 0.),
+        &DayCounter::Act365Fixed,
+        BondOptionVolQuote::ForwardPriceNormal { vol: 0. },
+        0.,
+    )
+    .unwrap();
+    assert_eq!(v.forward_dirty_price, 103.);
+    close(
+        v.forward_modified_duration,
+        100. / 103.,
+        1e-14,
+        "only principal has duration",
+    );
+    assert_eq!(v.npv, 4.);
+}
+
+#[test]
+fn the_quoted_strike_preserves_a_one_tick_clean_or_dirty_payoff() {
+    let a = Date::EPOCH;
+    let s = a.add_days(180);
+    let b = a.add_days(360);
+    for (coupon, ex_coupon_date, kind, forward) in [
+        (0.4, None, BondOptionStrikeType::CleanPrice, 120_f64),
+        (0.8, Some(s), BondOptionStrikeType::DirtyPrice, 100.),
+    ] {
+        let bond = DatedFixedBond::try_new(
+            a,
+            vec![DatedFixedCoupon {
+                accrual_start: a,
+                accrual_end: b,
+                reference_start: a,
+                reference_end: b,
+                payment_date: b,
+                ex_coupon_date,
+                notional: 100.,
+                rate: InterestRate::try_new(coupon, DayCounter::Act360, Compounding::Simple)
+                    .unwrap(),
+            }],
+            vec![DatedPrincipal {
+                payment_date: b,
+                face_repaid: 100.,
+                amount: 100.,
+            }],
+        )
+        .unwrap();
+        let terms = DatedBondTerms::try_from_dated_fixed_bond(
+            &bond,
+            a,
+            DayCounter::Act360,
+            Compounding::Continuous,
+        )
+        .unwrap();
+        for call in [true, false] {
+            let strike = if call {
+                forward.next_down()
+            } else {
+                forward.next_up()
+            };
+            let opt =
+                DatedBondOption::try_new(terms.clone(), s, s, strike, kind, call, 100.).unwrap();
+            for vol in [
+                BondOptionVolQuote::ForwardPriceNormal { vol: 0.01 },
+                BondOptionVolQuote::ForwardPriceBlack {
+                    vol: 0.01,
+                    shift: 1e16,
+                },
+            ] {
+                let v = opt
+                    .price(&FlatForwardCurve::new(s, 0.), &DayCounter::Act360, vol, 0.)
+                    .unwrap();
+                assert_eq!(v.npv, (forward - strike).abs());
+            }
+        }
+    }
+}
+
+#[test]
+fn normal_option_cash_premium_and_strike_greeks_survive_per_100_underflow() {
+    type J = Dual2<1>;
+    let a = Date::EPOCH;
+    let dc = DayCounter::Act365Fixed;
+    let bond = DatedBondTerms::try_new(
+        vec![],
+        a.add_days(730),
+        100.,
+        dc.clone(),
+        Compounding::Continuous,
+    )
+    .unwrap();
+    let expiry = a.add_days(365);
+    let premiums = |k, sigma, n, df| {
+        let f = DiscountCurve::new(a, vec![1., 2.], vec![J::from_value(df); 2]);
+        let v = BondOptionVolQuote::ForwardPriceNormal {
+            vol: J::from_value(sigma),
+        };
+        let strike = J::variable(k, 0);
+        let notional = J::from_value(n);
+        let option = DatedBondOption::try_new(
+            bond.clone(),
+            expiry,
+            expiry,
+            strike,
+            BondOptionStrikeType::DirtyPrice,
+            true,
+            notional,
+        )
+        .unwrap()
+        .price(&f, &dc, v, J::zero())
+        .unwrap();
+        let future = DatedBondFutureOption::try_new(
+            vec![BondFutureDeliverable::try_new(1, bond.clone(), 1.).unwrap()],
+            expiry,
+            expiry,
+            strike,
+            true,
+            notional,
+        )
+        .unwrap()
+        .price(&f, &dc, v, J::zero())
+        .unwrap();
+        [
+            (option.price_per_100, option.npv),
+            (future.price_per_100, future.npv),
+        ]
+    };
+    // High-precision normal tail integrals at z = 40 for 10^198 lots.
+    for (points, npv) in premiums(140., 1., 1e200, 1.) {
+        assert_eq!(points.val, 0.);
+        for (value, expected) in [
+            (npv.val, 9.128_344_722_912_972e-154),
+            (npv.d1[0], -3.655_893_540_915_03e-152),
+            (npv.d2[0][0], 1.463_270_250_838_303e-150),
+        ] {
+            close(value / expected, 1., 2e-12, "normal tail");
+        }
+    }
+    for (points, npv) in premiums(-100., 0., f64::from_bits(1), 1.) {
+        assert_eq!(points.val, 200.);
+        assert_eq!(npv.val, f64::from_bits(2));
+    }
+    // Both discount factors cancel in the forward, even when the
+    // discounted principal or lot size overflows in isolation.
+    for (df, n, expected) in [
+        (512., 1e308, 4.673_712_498_131_441e-43),
+        (1e307, 100., 9.128_344_722_912_972e-45),
+    ] {
+        for (_, npv) in premiums(140., 1., n, df) {
+            close(npv.val / expected, 1., 2e-12, "scaled discount");
+        }
+        for (_, npv) in premiums(140., 0., n, df) {
+            assert_eq!(npv.val, 0.);
+        }
+    }
 }

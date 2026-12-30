@@ -6,6 +6,7 @@ repository.workspace = true
 description = "Black/Bachelier implied volatility, SVI/eSSVI/SABR surfaces, and IFT Greeks"
 keywords = ["finance", "quantitative"]
 categories = ["finance", "mathematics"]
+
 [dependencies]
 microlp.workspace = true
 thiserror.workspace = true
@@ -16,4 +17,6 @@ implied-vol.workspace = true
 volsurf.workspace = true
 
 [lib]
+bench = false
+test = false
 doctest = false

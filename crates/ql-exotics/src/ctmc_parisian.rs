@@ -6,7 +6,7 @@
 //! tridiagonal $2\times 2$ Schur-complement diffusion reduction, and Abate–Whitt
 //! Euler Laplace inversion of Zhang & Li (`arXiv:2107.06605`), together with the
 //! conditional American optimal-stopping coupling of Liu, Yang & Zhang
-//! (`arXiv:2503.11053`, Theorem 3.1).
+//! (`arXiv:2503.11053`, Section 3.1, Theorem 1).
 
 use ql_ad::{Real, TapeScope};
 use ql_instruments::OptionType;
@@ -375,7 +375,28 @@ fn check_positive<T: Real>(x: T, field: &'static str) -> Result<(), CtmcParisian
     Ok(())
 }
 
-fn validate_euler(euler: &CtmcEulerConfig) -> Result<(), CtmcParisianError> {
+fn validate_solver<T: Real>(
+    grid_states: usize,
+    dynamics: &CtmcMarkovDynamics<T>,
+    solver: CtmcSolverMode,
+    euler: &CtmcEulerConfig,
+    exercise_steps: Option<usize>,
+) -> Result<Option<usize>, CtmcParisianError> {
+    if grid_states < 16 {
+        return Err(CtmcParisianError::GridTooSmall { grid_states });
+    }
+    if let Some(steps) = exercise_steps
+        && (steps < 8
+            || steps
+                .checked_add(1)
+                .is_none_or(|n| std::alloc::Layout::array::<Vec<T>>(n).is_err()))
+    {
+        return Err(CtmcParisianError::InvalidParameter {
+            field: "exercise_steps",
+            value: steps as f64,
+            requirement: ">= 8 with addressable exercise slices",
+        });
+    }
     if !euler.damping_a.is_finite() {
         return Err(CtmcParisianError::NonFiniteInput { field: "damping_a" });
     }
@@ -393,7 +414,40 @@ fn validate_euler(euler: &CtmcEulerConfig) -> Result<(), CtmcParisianError> {
             requirement: ">= 1",
         });
     }
-    Ok(())
+    // The first binomial weight is 2^(-k1).
+    if euler.euler_k1 > 1074
+        || euler
+            .euler_k2
+            .checked_add(euler.euler_k1 + 1)
+            .is_none_or(|n| std::alloc::Layout::array::<(Cplx<T>, T)>(n).is_err())
+    {
+        return Err(CtmcParisianError::InvalidParameter {
+            field: "euler_k1/euler_k2",
+            value: euler.euler_k1.max(euler.euler_k2) as f64,
+            requirement: "representable binomial weights and node count",
+        });
+    }
+    let schur = validate_dynamics(dynamics, solver)?;
+    let elements = if schur.is_some() {
+        Some(grid_states)
+    } else {
+        let regimes = if matches!(dynamics, CtmcMarkovDynamics::RegimeSwitchingBs { .. }) {
+            2
+        } else {
+            1
+        };
+        grid_states
+            .checked_mul(regimes)
+            .and_then(|n| n.checked_mul(n))
+    };
+    if elements.is_none_or(|n| std::alloc::Layout::array::<Cplx<T>>(n).is_err()) {
+        return Err(CtmcParisianError::InvalidParameter {
+            field: "grid_states",
+            value: grid_states as f64,
+            requirement: "addressable solver grid",
+        });
+    }
+    Ok(schur)
 }
 
 fn validate_dynamics<T: Real>(
@@ -521,11 +575,11 @@ fn validate_dynamics<T: Real>(
                     dynamics: dyn_spec.name(),
                 });
             }
-            if resolvent_steps == 0 {
+            if resolvent_steps == 0 || resolvent_steps.checked_mul(4).is_none() {
                 return Err(CtmcParisianError::InvalidParameter {
                     field: "resolvent_steps",
-                    value: 0.0,
-                    requirement: ">= 1",
+                    value: resolvent_steps as f64,
+                    requirement: ">= 1 with representable 4m extrapolation",
                 });
             }
             Ok(Some(resolvent_steps))
@@ -545,29 +599,38 @@ pub fn validate_conservative_generator<T: Real>(g: &[Vec<T>]) -> Result<(), Ctmc
                 requirement: "square matrix",
             });
         }
-        let mut min_off = 0.0_f64;
-        let mut sum = 0.0_f64;
-        let mut diag_abs = 0.0_f64;
-        for (j, &entry) in row.iter().enumerate() {
-            if !entry.all_lanes_finite() {
-                return Err(CtmcParisianError::NonFiniteInput { field: "generator" });
-            }
-            let v = entry.val();
-            sum += v;
-            if i == j {
-                diag_abs = v.abs();
-            } else if v < min_off {
-                min_off = v;
-            }
+        validate_generator_row(i, i, row)?;
+    }
+    Ok(())
+}
+
+fn validate_generator_row<T: Real>(
+    i: usize,
+    diagonal: usize,
+    row: &[T],
+) -> Result<(), CtmcParisianError> {
+    let mut min_off = 0.0_f64;
+    let mut sum = 0.0_f64;
+    let mut diag_abs = 0.0_f64;
+    for (j, &entry) in row.iter().enumerate() {
+        if !entry.all_lanes_finite() {
+            return Err(CtmcParisianError::NonFiniteInput { field: "generator" });
         }
-        let tol = 1e-10 * (1.0 + diag_abs);
-        if min_off < -1e-12 || sum.abs() > tol {
-            return Err(CtmcParisianError::NonConservativeGenerator {
-                row: i,
-                min_off_diag: min_off,
-                row_sum: sum,
-            });
+        let v = entry.val();
+        sum += v;
+        if j == diagonal {
+            diag_abs = v.abs();
+        } else if v < min_off {
+            min_off = v;
         }
+    }
+    let tol = 1e-10 * (1.0 + diag_abs);
+    if min_off < -1e-12 || sum.abs() > tol {
+        return Err(CtmcParisianError::NonConservativeGenerator {
+            row: i,
+            min_off_diag: min_off,
+            row_sum: sum,
+        });
     }
     Ok(())
 }
@@ -684,14 +747,14 @@ impl<T: Real> Cplx<T> {
 }
 
 /// Pre-factored real tridiagonal solver for repeated $O(n)$ resolvent sweeps.
-struct RealTridiagFactor<T: Real> {
+pub(crate) struct RealTridiagFactor<T: Real> {
     lower: Vec<T>,
     inv_den: Vec<T>,
     c_star: Vec<T>,
 }
 
 impl<T: Real> RealTridiagFactor<T> {
-    fn factor(lower: &[T], diag: &[T], upper: &[T]) -> Result<Self, CtmcParisianError> {
+    pub(crate) fn factor(lower: &[T], diag: &[T], upper: &[T]) -> Result<Self, CtmcParisianError> {
         let n = diag.len();
         let mut inv_den = vec![T::zero(); n];
         let mut c_star = vec![T::zero(); n.saturating_sub(1)];
@@ -727,7 +790,7 @@ impl<T: Real> RealTridiagFactor<T> {
     }
 
     #[inline]
-    fn solve_real_in_place(&self, x: &mut [T]) {
+    pub(crate) fn solve_real_in_place(&self, x: &mut [T]) {
         let n = self.inv_den.len();
         if n == 0 {
             return;
@@ -761,7 +824,7 @@ impl<T: Real> RealTridiagFactor<T> {
 
 /// Feng–Linetsky 3-level $(m, 2m, 4m)$ extrapolated Thomas resolvent operator
 /// approximating $\exp(t \mathbf{A}_{\text{sub}}) \mathbf{b}$ in $O(m n)$ with $O(m^{-3})$ accuracy.
-struct TridiagResolventExp<T: Real> {
+pub(crate) struct TridiagResolventExp<T: Real> {
     m1: usize,
     f1: RealTridiagFactor<T>,
     f2: RealTridiagFactor<T>,
@@ -769,7 +832,7 @@ struct TridiagResolventExp<T: Real> {
 }
 
 impl<T: Real> TridiagResolventExp<T> {
-    fn build(
+    pub(crate) fn build(
         lower: &[T],
         diag: &[T],
         upper: &[T],
@@ -793,7 +856,7 @@ impl<T: Real> TridiagResolventExp<T> {
         })
     }
 
-    fn apply_real(&self, rhs: &[T]) -> Vec<T> {
+    pub(crate) fn apply_real(&self, rhs: &[T]) -> Vec<T> {
         let mut y1 = rhs.to_vec();
         for _ in 0..self.m1 {
             self.f1.solve_real_in_place(&mut y1);
@@ -1084,7 +1147,6 @@ fn expm_real_pade6<T: Real>(a: &[T], n: usize) -> Result<Vec<T>, CtmcParisianErr
 struct PuGrid<T: Real> {
     nodes: Vec<T>,
     idx_barrier: usize,
-    is_rate_space: bool,
 }
 
 fn characteristic_vol_scale<T: Real>(dyn_spec: &CtmcMarkovDynamics<T>, spot: T, barrier: T) -> f64 {
@@ -1119,6 +1181,19 @@ fn characteristic_vol_scale<T: Real>(dyn_spec: &CtmcMarkovDynamics<T>, spot: T, 
     }
 }
 
+fn cir_bounds(min: f64, max: f64, vol_scale: f64, time_scale: f64, margin: f64) -> (f64, f64) {
+    let span = (6.0 * vol_scale * time_scale).max(0.5 * max).max(0.04);
+    // Keep the snapped boundary below every positive rate anchor.
+    let lo = (0.05 * min).min((min - span).max(1e-4));
+    let lower = if min <= 1e-5 {
+        0.
+    } else {
+        ((lo * 1024.).floor() / 1024.).max(1e-5)
+    };
+    let upper = ((max + span + margin) * 16.).ceil() / 16.;
+    (lower, upper)
+}
+
 fn build_single_pu_grid<T: Real>(
     spot: T,
     strike: T,
@@ -1135,21 +1210,17 @@ fn build_single_pu_grid<T: Real>(
     let sig = characteristic_vol_scale(dyn_spec, spot, barrier);
     let t_sqrt = expiry.val().sqrt().max(0.25);
 
+    let min_anchor = x0.val().min(x_l.val()).min(x_k.val());
+    let max_anchor = x0.val().max(x_l.val()).max(x_k.val());
     let (x_min_f64, x_max_f64) = if is_rate {
-        let min_anchor = x0.val().min(x_l.val()).min(x_k.val());
-        let max_anchor = x0.val().max(x_l.val()).max(x_k.val());
-        let span = (6.0 * sig * t_sqrt).max(0.5 * max_anchor).max(0.04);
-        let lo = (0.05 * min_anchor)
-            .min((min_anchor - span).max(1e-4))
-            .max(1e-5);
-        let hi = max_anchor + span + (x_k.val() - x_l.val()).abs();
-        // Snap bounds to coarse dyadic steps so FD perturbations never jump boxes
-        let lo_snap = ((lo * 1024.0).floor() / 1024.0).max(1e-5);
-        let hi_snap = (hi * 16.0).ceil() / 16.0;
-        (lo_snap, hi_snap)
+        cir_bounds(
+            min_anchor,
+            max_anchor,
+            sig,
+            t_sqrt,
+            (x_k.val() - x_l.val()).abs(),
+        )
     } else {
-        let min_anchor = x0.val().min(x_l.val()).min(x_k.val());
-        let max_anchor = x0.val().max(x_l.val()).max(x_k.val());
         let half_span = (5.25 * sig * t_sqrt)
             .clamp(0.75, 5.0)
             .max(1.5 * (x_k.val() - x_l.val()).abs() + 0.65);
@@ -1184,29 +1255,24 @@ fn build_single_pu_grid<T: Real>(
         return PuGrid {
             nodes,
             idx_barrier: n1,
-            is_rate_space: is_rate,
         };
     }
 
+    // A strike centered in a cell requires a half-step on each side.
+    let budget = grid_states - 2;
+    let w1 = x_l.val().min(x_k.val()) - x_min_f64;
+    let w3 = x_max_f64 - x_k.val().max(x_l.val());
+    let n2 = ((budget as f64 * (sep / total_span)).round() as usize).clamp(1, budget - 6);
+    let rem = budget - n2;
+    let n1 = ((rem as f64 * (w1 / (w1 + w3))).round() as usize).clamp(3, rem - 3);
+    let n3 = rem - n1;
+    let mut nodes = Vec::with_capacity(grid_states);
     if x_l.val() < x_k.val() {
-        // Total nodes = n1 + n2 + n3 + 2 == grid_states => n1 + n2 + n3 = grid_states - 2
-        let budget = grid_states - 2;
-        let w1 = x_l.val() - x_min_f64;
-        let w2 = x_k.val() - x_l.val();
-        let w3 = x_max_f64 - x_k.val();
-        let n2 = ((budget as f64 * (w2 / total_span)).round() as usize)
-            .max(1)
-            .min(budget.saturating_sub(6));
-        let rem = budget - n2;
-        let n1 = ((rem as f64 * (w1 / (w1 + w3))).round() as usize).clamp(3, rem - 3);
-        let n3 = rem - n1;
-
         let h1 = (x_l - x_min) / (n1 as f64);
         let h2 = (x_k - x_l) / (n2 as f64 + 0.5);
         let x_k_right = x_l + h2 * ((n2 + 1) as f64); // == x_k + 0.5 * h2
         let h3 = (x_max - x_k_right) / (n3 as f64);
 
-        let mut nodes = Vec::with_capacity(grid_states);
         for i in 0..n1 {
             nodes.push(x_min + h1 * (i as f64));
         }
@@ -1220,42 +1286,33 @@ fn build_single_pu_grid<T: Real>(
         PuGrid {
             nodes,
             idx_barrier: n1,
-            is_rate_space: is_rate,
         }
     } else {
-        // x_k < x_l: mirror construction
-        let budget = grid_states - 2;
-        let w1 = x_k.val() - x_min_f64;
-        let w2 = x_l.val() - x_k.val();
-        let w3 = x_max_f64 - x_l.val();
-        let n2 = ((budget as f64 * (w2 / total_span)).round() as usize)
-            .max(1)
-            .min(budget.saturating_sub(6));
-        let rem = budget - n2;
-        let n1 = ((rem as f64 * (w1 / (w1 + w3))).round() as usize).clamp(3, rem - 3);
-        let n3 = rem - n1;
-
         let h2 = (x_l - x_k) / (n2 as f64 + 0.5);
         let x_k_left = x_l - h2 * ((n2 + 1) as f64); // == x_k - 0.5 * h2
-        let h1 = (x_k_left - x_min) / (n1 as f64);
+        let idx_barrier = n1 + n2 + 1;
+        let (h1, h2, split) = if x_k_left.val() > x_min_f64 {
+            ((x_k_left - x_min) / n1 as f64, h2, n1)
+        } else {
+            // Near the rate floor, center the strike using the left spacing
+            // so that no node crosses zero (Zhang and Li, Section 4.6).
+            let h1 = (x_k - x_min) / (n1 as f64 + 0.5);
+            let x_k_right = x_min + h1 * (n1 + 1) as f64;
+            (h1, (x_l - x_k_right) / n2 as f64, n1 + 2)
+        };
         let h3 = (x_max - x_l) / (n3 as f64);
 
-        let mut nodes = Vec::with_capacity(grid_states);
-        for i in 0..n1 {
+        for i in 0..split {
             nodes.push(x_min + h1 * (i as f64));
         }
-        for m in (1..=(n2 + 1)).rev() {
+        for m in (1..=(idx_barrier - split)).rev() {
             nodes.push(x_l - h2 * (m as f64));
         }
         nodes.push(x_l);
         for m in 1..=n3 {
             nodes.push(x_l + h3 * (m as f64));
         }
-        PuGrid {
-            nodes,
-            idx_barrier: n1 + n2 + 1,
-            is_rate_space: is_rate,
-        }
+        PuGrid { nodes, idx_barrier }
     }
 }
 
@@ -1263,7 +1320,6 @@ struct DoublePuGrid<T: Real> {
     nodes: Vec<T>,
     idx_lower: usize,
     idx_upper: usize,
-    is_rate_space: bool,
 }
 
 fn build_double_pu_grid<T: Real>(
@@ -1293,21 +1349,16 @@ fn build_double_pu_grid<T: Real>(
         .max(characteristic_vol_scale(dyn_spec, spot, upper_barrier));
     let t_sqrt = expiry.val().sqrt().max(0.25);
 
+    let min_anchor = x0.val().min(x_l.val()).min(x_k.val());
+    let max_anchor = x0.val().max(x_u.val()).max(x_k.val());
     let (x_min_f64, x_max_f64) = if is_rate {
-        let min_a = x0.val().min(x_l.val()).min(x_k.val());
-        let max_a = x0.val().max(x_u.val()).max(x_k.val());
-        let span = (6.0 * sig * t_sqrt).max(0.5 * max_a).max(0.04);
-        let lo = ((0.05 * min_a).min((min_a - span).max(1e-4)).max(1e-5) * 1024.0).floor() / 1024.0;
-        let hi = ((max_a + span) * 16.0).ceil() / 16.0;
-        (lo.max(1e-5), hi)
+        cir_bounds(min_anchor, max_anchor, sig, t_sqrt, 0.)
     } else {
-        let min_a = x0.val().min(x_l.val()).min(x_k.val());
-        let max_a = x0.val().max(x_u.val()).max(x_k.val());
         let half_span = (6.5 * sig * t_sqrt)
             .clamp(1.1, 6.0)
             .max(1.2 * (x_u.val() - x_l.val()) + 0.8);
-        let lo = ((min_a - half_span) * 4.0).floor() * 0.25;
-        let hi = ((max_a + half_span) * 4.0).ceil() * 0.25;
+        let lo = ((min_anchor - half_span) * 4.0).floor() * 0.25;
+        let hi = ((max_anchor + half_span) * 4.0).ceil() * 0.25;
         (lo, hi)
     };
 
@@ -1321,21 +1372,19 @@ fn build_double_pu_grid<T: Real>(
     let mut n1 = ((m_tot as f64 * (w1 / total_span)).round() as usize).max(3);
     let mut n2 = ((m_tot as f64 * (w2 / total_span)).round() as usize).max(4);
     if n1 + n2 + 3 > m_tot {
-        n2 = 4.min(m_tot - 6);
-        n1 = ((m_tot - n2 - 3).max(3)).min(m_tot - n2 - 3);
+        n2 = 4;
+        n1 = m_tot - n2 - 3;
     }
     let n3 = m_tot - n1 - n2;
-
     let mut nodes = Vec::with_capacity(grid_states);
+    let h1 = (x_l - x_min) / (n1 as f64);
+    for i in 0..n1 {
+        nodes.push(x_min + h1 * (i as f64));
+    }
+    nodes.push(x_l);
     let nom_h2 = w2 / (n2 as f64);
-
-    // If strike lies cleanly inside (x_L, x_U), split the middle corridor so x_K sits strictly midway!
-    if x_k.val() > x_l.val() + 0.4 * nom_h2 && x_k.val() < x_u.val() - 0.4 * nom_h2 && n2 >= 3 {
-        let h1 = (x_l - x_min) / (n1 as f64);
-        for i in 0..n1 {
-            nodes.push(x_min + h1 * (i as f64));
-        }
-        nodes.push(x_l);
+    // Split the corridor around an interior strike so it lies at a cell midpoint.
+    if x_k.val() > x_l.val() + 0.4 * nom_h2 && x_k.val() < x_u.val() - 0.4 * nom_h2 {
         // Sub-allocate n2 intervals into m_a + 1 (kink) + m_b = n2
         let mid_budget = n2 - 1;
         let frac = (x_k.val() - x_l.val()) / w2;
@@ -1357,40 +1406,31 @@ fn build_double_pu_grid<T: Real>(
             let h_b = (x_u - x_k) / (m_b as f64 + 0.5);
             let x_k_l = x_u - h_b * ((m_b + 1) as f64);
             let h_a = (x_k_l - x_l) / (m_a as f64);
-            for m in 1..=m_a {
+            // The descending loop supplies the shared node x_k_l.
+            for m in 1..m_a {
                 nodes.push(x_l + h_a * (m as f64));
             }
             for m in (1..=(m_b + 1)).rev() {
                 nodes.push(x_u - h_b * (m as f64));
             }
         }
-        nodes.push(x_u);
-        let h3 = (x_max - x_u) / (n3 as f64);
-        for i in 1..=n3 {
-            nodes.push(x_u + h3 * (i as f64));
-        }
     } else {
-        let h1 = (x_l - x_min) / (n1 as f64);
         let h2 = (x_u - x_l) / (n2 as f64);
-        let h3 = (x_max - x_u) / (n3 as f64);
-        for i in 0..n1 {
-            nodes.push(x_min + h1 * (i as f64));
-        }
-        nodes.push(x_l);
         for i in 1..n2 {
             nodes.push(x_l + h2 * (i as f64));
         }
-        nodes.push(x_u);
-        for i in 1..=n3 {
-            nodes.push(x_u + h3 * (i as f64));
-        }
     }
+    nodes.push(x_u);
+    let h3 = (x_max - x_u) / (n3 as f64);
+    for i in 1..=n3 {
+        nodes.push(x_u + h3 * (i as f64));
+    }
+    debug_assert_eq!(nodes.len(), grid_states);
 
     DoublePuGrid {
         nodes,
         idx_lower: n1,
         idx_upper: n1 + n2,
-        is_rate_space: is_rate,
     }
 }
 
@@ -1465,7 +1505,7 @@ fn build_payoff_vector<T: Real>(
 /// Computes switch-free 4/5-point Lagrange interpolation weights `(start_idx, weights)`
 /// at query coordinate `x_query` so neither grid nodes ($S_0 = L$) nor cell midpoints
 /// ($S_0 = K$) sit on a stencil-selection boundary.
-fn smooth_lagrange_weights<T: Real>(nodes: &[T], x_query: T) -> (usize, Vec<T>) {
+fn smooth_lagrange_weights<T: Real>(nodes: &[T], x_query: T) -> (usize, Vec<T>, usize) {
     let n = nodes.len();
     let xv = x_query.val();
     // Locate bracket m such that nodes[m] <= xv <= nodes[m + 1]
@@ -1509,16 +1549,7 @@ fn smooth_lagrange_weights<T: Real>(nodes: &[T], x_query: T) -> (usize, Vec<T>) 
         }
         weights.push(num / den);
     }
-    (start, weights)
-}
-
-#[inline]
-fn eval_with_weights<T: Real>(values: &[T], start: usize, weights: &[T]) -> T {
-    let mut acc = T::zero();
-    for (k, &w) in weights.iter().enumerate() {
-        acc += w * values[start + k];
-    }
-    acc
+    (start, weights, m)
 }
 
 // ============================================================================
@@ -1596,7 +1627,7 @@ impl<T: Real> TridiagGenerator<T> {
 }
 
 #[inline]
-fn lo_skindilias_pair<T: Real>(mu: T, sig2: T, dm: T, dp: T) -> (T, T) {
+pub(crate) fn lo_skindilias_pair<T: Real>(mu: T, sig2: T, dm: T, dp: T) -> (T, T) {
     let dx = (dm + dp) * 0.5;
     if (sig2 + mu * dm).val() >= 0.0 && (sig2 - mu * dp).val() >= 0.0 {
         let gp = (mu * dm + sig2) / (dp * dx * 2.0);
@@ -1922,49 +1953,80 @@ fn euler_nodes_and_weights<T: Real>(expiry: T, euler: &CtmcEulerConfig) -> Vec<(
     out
 }
 
+// Extrapolating two contours cancels the leading e^(−A) alias of the
+// trapezoid rule without the roundoff amplification of a large damping.
+pub(crate) fn invert_barrier_laplace<T: Real, const N: usize>(
+    expiry: T,
+    transform: impl Fn(ql_models::Complex<T>) -> [T; N],
+) -> [T; N] {
+    let invert = |damping_a| {
+        let config = CtmcEulerConfig {
+            damping_a,
+            euler_k1: 26,
+            euler_k2: 26,
+        };
+        let mut sum = [T::zero(); N];
+        let mut correction = [T::zero(); N];
+        for (z, w) in euler_nodes_and_weights(expiry, &config) {
+            let terms = transform(ql_models::Complex::new(z.re, z.im));
+            for i in 0..N {
+                let y = terms[i] * w - correction[i];
+                let next = sum[i] + y;
+                correction[i] = (next - sum[i]) - y;
+                sum[i] = next;
+            }
+        }
+        sum
+    };
+    let a = invert(12.);
+    let b = invert(14.);
+    std::array::from_fn(|i| b[i] + (b[i] - a[i]) / 2_f64.exp_m1())
+}
+
 // ============================================================================
 // Single-Barrier Excursion Solvers (Tridiagonal Schur & Dense Block-LU)
 // ============================================================================
 
 /// Discounted operator $\mathbf{A} = \mathbf{G} - r\mathbf{I}$ (or $\mathbf{G} - \mathbf{R} - r\mathbf{I}$ for CIR).
 fn build_discounted_tridiag<T: Real>(
-    g: &TridiagGenerator<T>,
     nodes: &[T],
     rate: T,
-    is_cir: bool,
-) -> TridiagGenerator<T> {
-    let diag = (0..nodes.len())
-        .map(|i| {
-            if is_cir {
-                g.diag[i] - nodes[i] - rate
-            } else {
-                g.diag[i] - rate
-            }
-        })
-        .collect();
-    TridiagGenerator {
-        lower: g.lower.clone(),
-        diag,
-        upper: g.upper.clone(),
+    div_yield: T,
+    dynamics: &CtmcMarkovDynamics<T>,
+) -> Result<TridiagGenerator<T>, CtmcParisianError> {
+    let mut g = assemble_pure_diffusion_tridiag(nodes, rate, div_yield, dynamics);
+    for (i, diag) in g.diag.iter_mut().enumerate() {
+        let lo = if i == 0 { T::zero() } else { g.lower[i - 1] };
+        let hi = g.upper.get(i).copied().unwrap_or_else(T::zero);
+        validate_generator_row(i, 1, &[lo, *diag, hi])?;
+        *diag = if dynamics.is_cir() {
+            *diag - nodes[i] - rate
+        } else {
+            *diag - rate
+        };
     }
+    Ok(g)
 }
 
-fn build_discounted_dense<T: Real>(g: &[Vec<T>], nodes: &[T], rate: T, is_cir: bool) -> Vec<T> {
+fn build_discounted_dense<T: Real>(
+    nodes: &[T],
+    rate: T,
+    div_yield: T,
+    dynamics: &CtmcMarkovDynamics<T>,
+) -> Result<(Vec<T>, usize), CtmcParisianError> {
+    let g = assemble_dense_generator(nodes, rate, div_yield, dynamics)?;
     let m = g.len();
-    let n_spatial = nodes.len();
-    let mut a = vec![T::zero(); m * m];
-    for i in 0..m {
-        for j in 0..m {
-            a[i * m + j] = g[i][j];
-        }
-        let kill = if is_cir {
-            nodes[i % n_spatial] + rate
+    let mut a = Vec::with_capacity(m * m);
+    for (i, row) in g.into_iter().enumerate() {
+        a.extend(row);
+        let kill = if dynamics.is_cir() {
+            nodes[i % nodes.len()] + rate
         } else {
             rate
         };
         a[i * m + i] -= kill;
     }
-    a
+    Ok((a, m))
 }
 
 type SurfaceTriple<T> = (Vec<T>, Vec<T>, Vec<T>);
@@ -1972,6 +2034,7 @@ type SurfaceTriple<T> = (Vec<T>, Vec<T>, Vec<T>);
 #[allow(clippy::too_many_arguments)]
 fn invert_parisian_tridiag_schur<T: Real>(
     a_op: &TridiagGenerator<T>,
+    terminal: &[T],
     idx_barrier: usize,
     is_down: bool,
     need_rebate: bool,
@@ -1987,6 +2050,9 @@ fn invert_parisian_tridiag_schur<T: Real>(
     ) -> Result<Vec<Cplx<T>>, CtmcParisianError>,
 ) -> Result<(Vec<T>, Vec<T>), CtmcParisianError> {
     let n = a_op.diag.len();
+    if window_duration.val() > expiry.val() {
+        return Ok((vec![T::zero(); n], vec![T::zero(); n]));
+    }
     let (a_start, a_end, a_bdy, c_start, c_end, c_bdy, exit_rate, entry_rate) = if is_down {
         // Excursion set A = {0 .. idx_barrier - 1}, complement A^c = {idx_barrier .. n - 1}
         let n_a = idx_barrier;
@@ -2033,12 +2099,23 @@ fn invert_parisian_tridiag_schur<T: Real>(
         Vec::new()
     };
 
-    let lo_full: Vec<Cplx<T>> = a_op.lower.iter().map(|&v| Cplx::from_real(-v)).collect();
-    let up_full: Vec<Cplx<T>> = a_op.upper.iter().map(|&v| Cplx::from_real(-v)).collect();
-    let q_nodes = euler_nodes_and_weights(expiry, euler);
-
     let mut ki_vec = vec![T::zero(); n];
     let mut reb_vec = vec![T::zero(); n];
+    // At T = D a full excursion can only start now and remain in A
+    // throughout. Inverting across this jump would give the midpoint.
+    if window_duration.val() == expiry.val() {
+        ki_vec[a_start..a_end].copy_from_slice(&v_exp.apply_real(&terminal[a_start..a_end]));
+        if need_rebate {
+            reb_vec[a_start..a_end].copy_from_slice(&v_ones);
+        }
+        return Ok((ki_vec, reb_vec));
+    }
+
+    let lo_full: Vec<Cplx<T>> = a_op.lower.iter().map(|&v| Cplx::from_real(-v)).collect();
+    let up_full: Vec<Cplx<T>> = a_op.upper.iter().map(|&v| Cplx::from_real(-v)).collect();
+    // Shift the common e^(-qD) from both sources into the inversion clock.
+    // The truncated exit law still depends on the full D.
+    let q_nodes = euler_nodes_and_weights(expiry - window_duration, euler);
 
     for (q_j, w_j) in q_nodes {
         let dg_full: Vec<Cplx<T>> = a_op
@@ -2078,8 +2155,7 @@ fn invert_parisian_tridiag_schur<T: Real>(
         // Scalar 2x2 Schur determinant at the barrier boundary pair
         let delta = Cplx::one().sub(u_entry[c_bdy].mul(u_exit[a_bdy]));
 
-        let vw = v_exp.apply_complex(&w_tilde[a_start..a_end]);
-        let z_vec: Vec<Cplx<T>> = vw.into_iter().map(|v| exp_neg_qd.mul(v)).collect();
+        let z_vec = v_exp.apply_complex(&w_tilde[a_start..a_end]);
         let h_exc = z_vec[a_bdy].div(delta)?;
         let h_cmp = u_entry[c_bdy].mul(h_exc);
 
@@ -2093,8 +2169,7 @@ fn invert_parisian_tridiag_schur<T: Real>(
         }
 
         if need_rebate {
-            let inv_q = Cplx::one().div(q_j)?;
-            let factor = exp_neg_qd.mul(inv_q);
+            let factor = Cplx::one().div(q_j)?;
             let z_reb_bdy = factor.scale(v_ones[a_bdy]);
             let h_exc_reb = z_reb_bdy.div(delta)?;
             let h_cmp_reb = u_entry[c_bdy].mul(h_exc_reb);
@@ -2135,6 +2210,7 @@ fn solve_single_tridiag_schur<T: Real>(
     let f_cplx: Vec<Cplx<T>> = f_payoff.iter().map(|&v| Cplx::from_real(v)).collect();
     let (ki_vec, reb_vec) = invert_parisian_tridiag_schur(
         a_op,
+        f_payoff,
         idx_barrier,
         is_down,
         need_rebate,
@@ -2171,23 +2247,14 @@ fn build_q_minus_block<T: Real>(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn invert_parisian_dense_schur<T: Real>(
+fn killed_dense<T: Real>(
     a_flat: &[T],
     m_states: usize,
-    in_excursion: &[bool],
-    need_rebate: bool,
+    exc_idx: &[usize],
     window_duration: T,
-    expiry: T,
-    euler: &CtmcEulerConfig,
-    w_source: impl Fn(Cplx<T>, &ComplexLu<T>) -> Result<Vec<Cplx<T>>, CtmcParisianError>,
+    need_rebate: bool,
 ) -> Result<(Vec<T>, Vec<T>), CtmcParisianError> {
-    let all_idx: Vec<usize> = (0..m_states).collect();
-    let exc_idx: Vec<usize> = (0..m_states).filter(|&i| in_excursion[i]).collect();
-    let cmp_idx: Vec<usize> = (0..m_states).filter(|&i| !in_excursion[i]).collect();
     let n_e = exc_idx.len();
-    let n_c = cmp_idx.len();
-
     // Precompute real matrix exponential V_{ee} = exp(A_{ee} * D) ONCE outside the Laplace loop.
     let mut a_ee_d = vec![T::zero(); n_e * n_e];
     for (r, &ir) in exc_idx.iter().enumerate() {
@@ -2204,9 +2271,46 @@ fn invert_parisian_dense_schur<T: Real>(
         Vec::new()
     };
 
-    let q_nodes = euler_nodes_and_weights(expiry, euler);
+    Ok((v_ee, v_ones))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invert_parisian_dense_schur<T: Real>(
+    a_flat: &[T],
+    terminal: &[T],
+    in_excursion: &[bool],
+    need_rebate: bool,
+    window_duration: T,
+    expiry: T,
+    euler: &CtmcEulerConfig,
+    w_source: impl Fn(Cplx<T>, &ComplexLu<T>) -> Result<Vec<Cplx<T>>, CtmcParisianError>,
+) -> Result<(Vec<T>, Vec<T>), CtmcParisianError> {
+    let m_states = terminal.len();
+    if window_duration.val() > expiry.val() {
+        return Ok((vec![T::zero(); m_states], vec![T::zero(); m_states]));
+    }
+    let all_idx: Vec<usize> = (0..m_states).collect();
+    let exc_idx: Vec<usize> = (0..m_states).filter(|&i| in_excursion[i]).collect();
+    let cmp_idx: Vec<usize> = (0..m_states).filter(|&i| !in_excursion[i]).collect();
+    let n_e = exc_idx.len();
+    let n_c = cmp_idx.len();
+
+    let (v_ee, v_ones) = killed_dense(a_flat, m_states, &exc_idx, window_duration, need_rebate)?;
+
     let mut ki_vec = vec![T::zero(); m_states];
     let mut reb_vec = vec![T::zero(); m_states];
+    if window_duration.val() == expiry.val() {
+        for (r, &i) in exc_idx.iter().enumerate() {
+            for (c, &j) in exc_idx.iter().enumerate() {
+                ki_vec[i] += v_ee[r * n_e + c] * terminal[j];
+            }
+            if need_rebate {
+                reb_vec[i] = v_ones[r];
+            }
+        }
+        return Ok((ki_vec, reb_vec));
+    }
+    let q_nodes = euler_nodes_and_weights(expiry - window_duration, euler);
 
     for (q_j, w_j) in q_nodes {
         // 1. Factor (q I - A) and evaluate Laplace source w_tilde(q_j)
@@ -2308,14 +2412,13 @@ fn invert_parisian_dense_schur<T: Real>(
             for (k, &ik) in exc_idx.iter().enumerate() {
                 vw = vw.add(w_tilde[ik].scale(v_ee[r * n_e + k]));
             }
-            z_e[r] = exp_neg_qd.mul(vw);
+            z_e[r] = vw;
         }
         let u_e = lu_schur.solve_vec(&z_e)?;
         accum_solution(&mut ki_vec, &u_e);
 
         if need_rebate {
-            let inv_q = Cplx::one().div(q_j)?;
-            let factor = exp_neg_qd.mul(inv_q);
+            let factor = Cplx::one().div(q_j)?;
             let z_reb: Vec<Cplx<T>> = (0..n_e).map(|r| factor.scale(v_ones[r])).collect();
             let r_e = lu_schur.solve_vec(&z_reb)?;
             accum_solution(&mut reb_vec, &r_e);
@@ -2351,7 +2454,7 @@ fn solve_single_dense<T: Real>(
     let f_cplx: Vec<Cplx<T>> = f_payoff.iter().map(|&v| Cplx::from_real(v)).collect();
     let (ki_vec, reb_vec) = invert_parisian_dense_schur(
         a_flat,
-        m_states,
+        f_payoff,
         in_excursion,
         need_rebate,
         window_duration,
@@ -2366,16 +2469,141 @@ fn solve_single_dense<T: Real>(
 // Public Entry Points: Single-Barrier, Richardson, Double Parisian & American
 // ============================================================================
 
+struct GridPayoff<T: Real> {
+    values: Vec<T>,
+    start: usize,
+    weights: Vec<T>,
+    left: usize,
+    fraction: T,
+}
+
+impl<T: Real> GridPayoff<T> {
+    fn new(
+        nodes: &[T],
+        dynamics: &CtmcMarkovDynamics<T>,
+        spot: T,
+        strike: T,
+        option_type: OptionType,
+    ) -> Self {
+        let is_rate = dynamics.is_cir();
+        let values = build_payoff_vector(nodes, is_rate, strike, option_type);
+        let query = if is_rate { spot } else { spot.ln() };
+        let (mut start, weights, mut left) = smooth_lagrange_weights(nodes, query);
+        let fraction = (query - nodes[left]) / (nodes[left + 1] - nodes[left]);
+        // Dense solvers stack regimes. Shift the interpolation stencil once
+        // instead of copying each surface into a separate spatial vector.
+        if let CtmcMarkovDynamics::RegimeSwitchingBs { initial_regime, .. } = *dynamics {
+            start += initial_regime * nodes.len();
+            left += initial_regime * nodes.len();
+        }
+        Self {
+            values,
+            start,
+            weights,
+            left,
+            fraction,
+        }
+    }
+
+    fn interpolate(&self, surface: &[T]) -> T {
+        let mut acc = T::zero();
+        for (i, &w) in self.weights.iter().enumerate() {
+            acc += w * surface[self.start + i];
+        }
+        acc
+    }
+
+    fn excursion(&self, surface: &[T]) -> T {
+        let value = self.interpolate(surface);
+        let (a, b) = (surface[self.left], surface[self.left + 1]);
+        // A wide stencil can import the jump from the far side of the
+        // barrier into an empty cell. Use just the two bracketing values there.
+        if value.val() < 0. || (a.val() == 0. && b.val() == 0.) {
+            a + (b - a) * self.fraction
+        } else {
+            value
+        }
+    }
+}
+
+fn dense_single_payoff<T: Real>(
+    payoff: &[T],
+    states: usize,
+    barrier: usize,
+    side: CtmcParisianSide,
+) -> (Vec<T>, Vec<bool>) {
+    let regimes = states / payoff.len();
+    let excursion: Vec<_> = (0..payoff.len())
+        .map(|i| {
+            if side.is_down() {
+                i < barrier
+            } else {
+                i > barrier
+            }
+        })
+        .collect();
+    (payoff.repeat(regimes), excursion.repeat(regimes))
+}
+
+fn parisian_report<T: Real>(
+    knock_in: bool,
+    knock_in_price: T,
+    knock_out_price: T,
+    ctmc_european_price: T,
+    grid_states: usize,
+    used_schur_reduction: bool,
+) -> Result<CtmcParisianReport<T>, CtmcParisianError> {
+    if ![knock_in_price, knock_out_price, ctmc_european_price]
+        .iter()
+        .all(Real::all_lanes_finite)
+    {
+        return Err(CtmcParisianError::SingularLinearSystem);
+    }
+    Ok(CtmcParisianReport {
+        price: if knock_in {
+            knock_in_price
+        } else {
+            knock_out_price
+        },
+        knock_in_price,
+        knock_out_price,
+        ctmc_european_price,
+        grid_states,
+        used_schur_reduction,
+    })
+}
+
+fn evaluate_parisian<T: Real>(
+    (eur, ki, reb): SurfaceTriple<T>,
+    projection: &GridPayoff<T>,
+    schur: bool,
+    rebate: Option<T>,
+    knock_in: bool,
+) -> Result<CtmcParisianReport<T>, CtmcParisianError> {
+    let european = projection.interpolate(&eur);
+    let knock_in_price = projection.excursion(&ki);
+    let rb = rebate.map_or_else(T::zero, |r| r * projection.excursion(&reb));
+    let knock_out_price = european - knock_in_price + rb;
+    parisian_report(
+        knock_in,
+        knock_in_price,
+        knock_out_price,
+        european,
+        projection.values.len(),
+        schur,
+    )
+}
+
 /// Prices a single-barrier European Parisian option under a 1D or regime-switching CTMC.
 pub fn price_ctmc_parisian<T: Real>(
     spec: &CtmcParisianSpec<T>,
 ) -> Result<CtmcParisianReport<T>, CtmcParisianError> {
-    TapeScope::rollback_on_err(|| price_ctmc_parisian_inner(spec))
+    TapeScope::rollback_on_err(|| price_ctmc_parisian_inner(spec).map(|(report, _)| report))
 }
 
 fn price_ctmc_parisian_inner<T: Real>(
     spec: &CtmcParisianSpec<T>,
-) -> Result<CtmcParisianReport<T>, CtmcParisianError> {
+) -> Result<(CtmcParisianReport<T>, f64), CtmcParisianError> {
     check_positive(spec.spot, "spot")?;
     check_positive(spec.strike, "strike")?;
     check_positive(spec.barrier, "barrier")?;
@@ -2384,13 +2612,13 @@ fn price_ctmc_parisian_inner<T: Real>(
     check_finite(spec.rate, "rate")?;
     check_finite(spec.div_yield, "div_yield")?;
     check_positive(spec.expiry, "expiry")?;
-    if spec.grid_states < 16 {
-        return Err(CtmcParisianError::GridTooSmall {
-            grid_states: spec.grid_states,
-        });
-    }
-    validate_euler(&spec.euler)?;
-    let schur_steps = validate_dynamics(&spec.dynamics, spec.solver_mode)?;
+    let schur_steps = validate_solver(
+        spec.grid_states,
+        &spec.dynamics,
+        spec.solver_mode,
+        &spec.euler,
+        None,
+    )?;
 
     let grid = build_single_pu_grid(
         spec.spot,
@@ -2401,29 +2629,21 @@ fn price_ctmc_parisian_inner<T: Real>(
         spec.grid_states,
     );
     let n = grid.nodes.len();
-    let f_spatial = build_payoff_vector(
+    let projection = GridPayoff::new(
         &grid.nodes,
-        grid.is_rate_space,
+        &spec.dynamics,
+        spec.spot,
         spec.strike,
         spec.option_type,
     );
-    let x_query = if grid.is_rate_space {
-        spec.spot
-    } else {
-        spec.spot.ln()
-    };
-    let (w_start, w_lag) = smooth_lagrange_weights(&grid.nodes, x_query);
     let need_rebate = spec.rebate.val() != 0.0 || spec.rebate.has_nonzero_derivative_lanes();
 
-    let (eur_spatial, ki_spatial, reb_spatial, used_schur) = if let Some(m_steps) = schur_steps {
-        let g_tri =
-            assemble_pure_diffusion_tridiag(&grid.nodes, spec.rate, spec.div_yield, &spec.dynamics);
-        validate_conservative_generator(&g_tri.to_dense())?;
+    let surfaces = if let Some(m_steps) = schur_steps {
         let a_tri =
-            build_discounted_tridiag(&g_tri, &grid.nodes, spec.rate, spec.dynamics.is_cir());
-        let (eur, ki, reb) = solve_single_tridiag_schur(
+            build_discounted_tridiag(&grid.nodes, spec.rate, spec.div_yield, &spec.dynamics)?;
+        solve_single_tridiag_schur(
             &a_tri,
-            &f_spatial,
+            &projection.values,
             grid.idx_barrier,
             spec.side.is_down(),
             need_rebate,
@@ -2431,28 +2651,13 @@ fn price_ctmc_parisian_inner<T: Real>(
             spec.expiry,
             m_steps,
             &spec.euler,
-        )?;
-        (eur, ki, reb, true)
+        )?
     } else {
-        let g_dense =
-            assemble_dense_generator(&grid.nodes, spec.rate, spec.div_yield, &spec.dynamics)?;
-        let m_tot = g_dense.len();
-        let a_flat =
-            build_discounted_dense(&g_dense, &grid.nodes, spec.rate, spec.dynamics.is_cir());
-        let regimes = m_tot / n;
-        let mut f_full = Vec::with_capacity(m_tot);
-        let mut in_exc = Vec::with_capacity(m_tot);
-        for _ in 0..regimes {
-            f_full.extend_from_slice(&f_spatial);
-            for i in 0..n {
-                in_exc.push(if spec.side.is_down() {
-                    i < grid.idx_barrier
-                } else {
-                    i > grid.idx_barrier
-                });
-            }
-        }
-        let (eur_f, ki_f, reb_f) = solve_single_dense(
+        let (a_flat, m_tot) =
+            build_discounted_dense(&grid.nodes, spec.rate, spec.div_yield, &spec.dynamics)?;
+        let (f_full, in_exc) =
+            dense_single_payoff(&projection.values, m_tot, grid.idx_barrier, spec.side);
+        solve_single_dense(
             &a_flat,
             m_tot,
             &f_full,
@@ -2461,65 +2666,20 @@ fn price_ctmc_parisian_inner<T: Real>(
             spec.window_duration,
             spec.expiry,
             &spec.euler,
-        )?;
-        let init_offset = match spec.dynamics {
-            CtmcMarkovDynamics::RegimeSwitchingBs { initial_regime, .. } => initial_regime * n,
-            _ => 0,
-        };
-        (
-            eur_f[init_offset..(init_offset + n)].to_vec(),
-            ki_f[init_offset..(init_offset + n)].to_vec(),
-            reb_f[init_offset..(init_offset + n)].to_vec(),
-            false,
-        )
+        )?
     };
 
-    let ctmc_european_price = eval_with_weights(&eur_spatial, w_start, &w_lag);
-    let knock_in_price = eval_with_weights(&ki_spatial, w_start, &w_lag);
-    let reb_pv = if need_rebate {
-        spec.rebate * eval_with_weights(&reb_spatial, w_start, &w_lag)
-    } else {
-        T::zero()
-    };
-    let knock_out_price = ctmc_european_price - knock_in_price + reb_pv;
-    let price = if spec.side.is_knock_in() {
-        knock_in_price
-    } else {
-        knock_out_price
-    };
-
-    if ![price, knock_in_price, knock_out_price, ctmc_european_price]
-        .iter()
-        .all(Real::all_lanes_finite)
-    {
-        return Err(CtmcParisianError::SingularLinearSystem);
-    }
-
-    Ok(CtmcParisianReport {
-        price,
-        knock_in_price,
-        knock_out_price,
-        ctmc_european_price,
-        grid_states: n,
-        used_schur_reduction: used_schur,
-    })
-}
-
-fn excursion_mesh_step_f64<T: Real>(spec: &CtmcParisianSpec<T>) -> f64 {
-    let grid = build_single_pu_grid(
-        spec.spot,
-        spec.strike,
-        spec.barrier,
-        spec.expiry,
-        &spec.dynamics,
-        spec.grid_states,
-    );
-    let n = grid.nodes.len();
-    if spec.side.is_down() {
-        (grid.nodes[1].val() - grid.nodes[0].val()).max(1e-15)
-    } else {
-        (grid.nodes[n - 1].val() - grid.nodes[n - 2].val()).max(1e-15)
-    }
+    let report = evaluate_parisian(
+        surfaces,
+        &projection,
+        schur_steps.is_some(),
+        need_rebate.then_some(spec.rebate),
+        spec.side.is_knock_in(),
+    )?;
+    // Reuse the excursion spacing for Richardson extrapolation.
+    let left = if spec.side.is_down() { 0 } else { n - 2 };
+    let spacing = (grid.nodes[left + 1].val() - grid.nodes[left].val()).max(1e-15);
+    Ok((report, spacing))
 }
 
 /// Prices a single-barrier European Parisian option with two-grid `(n, 2n)` Richardson
@@ -2529,7 +2689,7 @@ pub fn price_ctmc_parisian_richardson<T: Real>(
     spec: &CtmcParisianSpec<T>,
 ) -> Result<CtmcParisianReport<T>, CtmcParisianError> {
     TapeScope::rollback_on_err(|| {
-        let coarse = price_ctmc_parisian_inner(spec)?;
+        let (coarse, h_c) = price_ctmc_parisian_inner(spec)?;
         let fine_solver = match spec.solver_mode {
             CtmcSolverMode::TridiagonalSchur { resolvent_steps } => {
                 CtmcSolverMode::TridiagonalSchur {
@@ -2548,10 +2708,7 @@ pub fn price_ctmc_parisian_richardson<T: Real>(
             solver_mode: fine_solver,
             ..*spec
         };
-        let fine = price_ctmc_parisian_inner(&fine_spec)?;
-
-        let h_c = excursion_mesh_step_f64(spec);
-        let h_f = excursion_mesh_step_f64(&fine_spec);
+        let (fine, h_f) = price_ctmc_parisian_inner(&fine_spec)?;
         let r = (h_c / h_f).max(1.25);
         let r2 = r * r;
         let w_fine = r2 / (r2 - 1.0);
@@ -2561,27 +2718,14 @@ pub fn price_ctmc_parisian_richardson<T: Real>(
             fine.ctmc_european_price * w_fine + coarse.ctmc_european_price * w_coarse;
         let knock_in_price = fine.knock_in_price * w_fine + coarse.knock_in_price * w_coarse;
         let knock_out_price = fine.knock_out_price * w_fine + coarse.knock_out_price * w_coarse;
-        let price = if spec.side.is_knock_in() {
-            knock_in_price
-        } else {
-            knock_out_price
-        };
-
-        if ![price, knock_in_price, knock_out_price, ctmc_european_price]
-            .iter()
-            .all(Real::all_lanes_finite)
-        {
-            return Err(CtmcParisianError::SingularLinearSystem);
-        }
-
-        Ok(CtmcParisianReport {
-            price,
+        parisian_report(
+            spec.side.is_knock_in(),
             knock_in_price,
             knock_out_price,
             ctmc_european_price,
-            grid_states: fine.grid_states,
-            used_schur_reduction: fine.used_schur_reduction,
-        })
+            fine.grid_states,
+            fine.used_schur_reduction,
+        )
     })
 }
 
@@ -2591,6 +2735,24 @@ pub fn price_ctmc_double_parisian<T: Real>(
     spec: &CtmcDoubleParisianSpec<T>,
 ) -> Result<CtmcParisianReport<T>, CtmcParisianError> {
     TapeScope::rollback_on_err(|| price_ctmc_double_parisian_inner(spec))
+}
+
+// Each source carries exp(-q D_i). Factor that delay out of its inversion,
+// while keeping both truncated exit transforms in the coupled linear system.
+fn double_euler_nodes<T: Real>(
+    spec: &CtmcDoubleParisianSpec<T>,
+) -> impl Iterator<Item = (Cplx<T>, T, [bool; 2])> {
+    let shared = spec.lower_window.same_value_and_risk(&spec.upper_window);
+    let lower = euler_nodes_and_weights(spec.expiry - spec.lower_window, &spec.euler);
+    let upper = if shared {
+        Vec::new()
+    } else {
+        euler_nodes_and_weights(spec.expiry - spec.upper_window, &spec.euler)
+    };
+    lower
+        .into_iter()
+        .map(move |(q, w)| (q, w, [true, shared]))
+        .chain(upper.into_iter().map(|(q, w)| (q, w, [false, true])))
 }
 
 fn price_ctmc_double_parisian_inner<T: Real>(
@@ -2610,16 +2772,52 @@ fn price_ctmc_double_parisian_inner<T: Real>(
     check_positive(spec.lower_window, "lower_window")?;
     check_positive(spec.upper_window, "upper_window")?;
     check_finite(spec.rebate, "rebate")?;
+    // A window longer than the entire contract cannot complete. Removing
+    // that side also avoids numerical Laplace-inversion leakage into the price.
+    let down = spec.upper_window.val() > spec.expiry.val();
+    if down || spec.lower_window.val() > spec.expiry.val() {
+        let side = match (down, spec.side) {
+            (true, CtmcDoubleParisianSide::KnockIn) => CtmcParisianSide::DownAndIn,
+            (true, CtmcDoubleParisianSide::KnockOut) => CtmcParisianSide::DownAndOut,
+            (false, CtmcDoubleParisianSide::KnockIn) => CtmcParisianSide::UpAndIn,
+            (false, CtmcDoubleParisianSide::KnockOut) => CtmcParisianSide::UpAndOut,
+        };
+        return price_ctmc_parisian_inner(&CtmcParisianSpec {
+            option_type: spec.option_type,
+            side,
+            spot: spec.spot,
+            strike: spec.strike,
+            barrier: if down {
+                spec.lower_barrier
+            } else {
+                spec.upper_barrier
+            },
+            window_duration: if down {
+                spec.lower_window
+            } else {
+                spec.upper_window
+            },
+            rebate: spec.rebate,
+            rate: spec.rate,
+            div_yield: spec.div_yield,
+            expiry: spec.expiry,
+            dynamics: spec.dynamics,
+            grid_states: spec.grid_states,
+            solver_mode: spec.solver_mode,
+            euler: spec.euler,
+        })
+        .map(|(report, _)| report);
+    }
     check_finite(spec.rate, "rate")?;
     check_finite(spec.div_yield, "div_yield")?;
     check_positive(spec.expiry, "expiry")?;
-    if spec.grid_states < 16 {
-        return Err(CtmcParisianError::GridTooSmall {
-            grid_states: spec.grid_states,
-        });
-    }
-    validate_euler(&spec.euler)?;
-    let schur_steps = validate_dynamics(&spec.dynamics, spec.solver_mode)?;
+    let schur_steps = validate_solver(
+        spec.grid_states,
+        &spec.dynamics,
+        spec.solver_mode,
+        &spec.euler,
+        None,
+    )?;
 
     let grid = build_double_pu_grid(
         spec.spot,
@@ -2631,26 +2829,40 @@ fn price_ctmc_double_parisian_inner<T: Real>(
         spec.grid_states,
     );
     let n = grid.nodes.len();
-    let f_spatial = build_payoff_vector(
+    let projection = GridPayoff::new(
         &grid.nodes,
-        grid.is_rate_space,
+        &spec.dynamics,
+        spec.spot,
         spec.strike,
         spec.option_type,
     );
-    let x_query = if grid.is_rate_space {
-        spec.spot
-    } else {
-        spec.spot.ln()
-    };
-    let (w_start, w_lag) = smooth_lagrange_weights(&grid.nodes, x_query);
     let need_rebate = spec.rebate.val() != 0.0 || spec.rebate.has_nonzero_derivative_lanes();
 
-    let (eur_spatial, ki_spatial, reb_spatial, used_schur) = if let Some(m_steps) = schur_steps {
+    // No path can complete both windows when they consume the horizon.
+    // Price each disjoint event on the same grid with its own time shift.
+    let disjoint = spec.lower_window.val() + spec.upper_window.val() >= spec.expiry.val();
+    let combined = |eur: &[T], lo: (Vec<T>, Vec<T>), hi: (Vec<T>, Vec<T>)| {
+        let vanilla = projection.interpolate(eur);
+        let ki = projection.excursion(&lo.0) + projection.excursion(&hi.0);
+        let rebate = if need_rebate {
+            spec.rebate * (projection.excursion(&lo.1) + projection.excursion(&hi.1))
+        } else {
+            T::zero()
+        };
+        parisian_report(
+            spec.side == CtmcDoubleParisianSide::KnockIn,
+            ki,
+            vanilla - ki + rebate,
+            vanilla,
+            n,
+            schur_steps.is_some(),
+        )
+    };
+
+    let surfaces = if let Some(m_steps) = schur_steps {
         // Fast O(mn) 4x4 boundary Schur-complement reduction across (l^-, l^+, u^-, u^+)
-        let g_tri =
-            assemble_pure_diffusion_tridiag(&grid.nodes, spec.rate, spec.div_yield, &spec.dynamics);
-        validate_conservative_generator(&g_tri.to_dense())?;
-        let a_op = build_discounted_tridiag(&g_tri, &grid.nodes, spec.rate, spec.dynamics.is_cir());
+        let a_op =
+            build_discounted_tridiag(&grid.nodes, spec.rate, spec.div_yield, &spec.dynamics)?;
         let eur_exp = TridiagResolventExp::build(
             &a_op.lower,
             &a_op.diag,
@@ -2658,7 +2870,34 @@ fn price_ctmc_double_parisian_inner<T: Real>(
             spec.expiry,
             m_steps.max(16),
         )?;
-        let eur_vec = eur_exp.apply_real(&f_spatial);
+        let eur_vec = eur_exp.apply_real(&projection.values);
+        let f_cplx: Vec<_> = projection
+            .values
+            .iter()
+            .copied()
+            .map(Cplx::from_real)
+            .collect();
+        if disjoint {
+            let solve = |idx, down, duration| {
+                invert_parisian_tridiag_schur(
+                    &a_op,
+                    &projection.values,
+                    idx,
+                    down,
+                    need_rebate,
+                    duration,
+                    spec.expiry,
+                    m_steps,
+                    &spec.euler,
+                    |_, lo, dg, up| solve_complex_tridiag(lo, dg, up, &f_cplx),
+                )
+            };
+            return combined(
+                &eur_vec,
+                solve(grid.idx_lower, true, spec.lower_window)?,
+                solve(grid.idx_upper, false, spec.upper_window)?,
+            );
+        }
 
         // Lower excursion A1 = 0..idx_lower, Corridor Bc = idx_lower..=idx_upper, Upper A2 = (idx_upper+1)..n
         let n1 = grid.idx_lower;
@@ -2694,13 +2933,10 @@ fn price_ctmc_double_parisian_inner<T: Real>(
 
         let lo_full: Vec<Cplx<T>> = a_op.lower.iter().map(|&v| Cplx::from_real(-v)).collect();
         let up_full: Vec<Cplx<T>> = a_op.upper.iter().map(|&v| Cplx::from_real(-v)).collect();
-        let f_cplx: Vec<Cplx<T>> = f_spatial.iter().map(|&v| Cplx::from_real(v)).collect();
-        let q_nodes = euler_nodes_and_weights(spec.expiry, &spec.euler);
-
         let mut ki_vec = vec![T::zero(); n];
         let mut reb_vec = vec![T::zero(); n];
 
-        for (q_j, w_j) in q_nodes {
+        for (q_j, w_j, [lower, upper]) in double_euler_nodes(spec) {
             let dg_full: Vec<Cplx<T>> = a_op
                 .diag
                 .iter()
@@ -2774,10 +3010,16 @@ fn price_ctmc_double_parisian_inner<T: Real>(
             b4[14] = u_a2[0].neg();
             let lu4 = ComplexLu::factor(b4, 4)?;
 
-            let vw1 = v1_exp.apply_complex(&w_tilde[..n1]);
-            let vw2 = v2_exp.apply_complex(&w_tilde[a2_start..]);
-            let z1: Vec<Cplx<T>> = vw1.into_iter().map(|v| ew1.mul(v)).collect();
-            let z2: Vec<Cplx<T>> = vw2.into_iter().map(|v| ew2.mul(v)).collect();
+            let z1 = if lower {
+                v1_exp.apply_complex(&w_tilde[..n1])
+            } else {
+                vec![Cplx::zero(); n1]
+            };
+            let z2 = if upper {
+                v2_exp.apply_complex(&w_tilde[a2_start..])
+            } else {
+                vec![Cplx::zero(); n2]
+            };
             let h4 = lu4.solve_vec(&[z1[n1 - 1], Cplx::zero(), Cplx::zero(), z2[0]])?;
             let (h_lm, h_lp, h_um, h_up) = (h4[0], h4[1], h4[2], h4[3]);
 
@@ -2793,8 +3035,8 @@ fn price_ctmc_double_parisian_inner<T: Real>(
 
             if need_rebate {
                 let inv_q = Cplx::one().div(q_j)?;
-                let f1 = ew1.mul(inv_q);
-                let f2 = ew2.mul(inv_q);
+                let f1 = if lower { inv_q } else { Cplx::zero() };
+                let f2 = if upper { inv_q } else { Cplx::zero() };
                 let h4_r = lu4.solve_vec(&[
                     f1.scale(v1_ones[n1 - 1]),
                     Cplx::zero(),
@@ -2815,21 +3057,18 @@ fn price_ctmc_double_parisian_inner<T: Real>(
             }
         }
 
-        (eur_vec, ki_vec, reb_vec, true)
+        (eur_vec, ki_vec, reb_vec)
     } else {
-        // General Dense Multi-Sided Parisian Solver (Zhang & Li Appendix A.1, Eq. A.8)
-        let g_dense =
-            assemble_dense_generator(&grid.nodes, spec.rate, spec.div_yield, &spec.dynamics)?;
-        let m_tot = g_dense.len();
-        let a_flat =
-            build_discounted_dense(&g_dense, &grid.nodes, spec.rate, spec.dynamics.is_cir());
+        // General Dense Multi-Sided Parisian Solver (Zhang & Li Appendix A.1)
+        let (a_flat, m_tot) =
+            build_discounted_dense(&grid.nodes, spec.rate, spec.div_yield, &spec.dynamics)?;
         let regimes = m_tot / n;
         let mut f_full = Vec::with_capacity(m_tot);
         let mut a1_idx = Vec::new();
         let mut a2_idx = Vec::new();
         let mut bc_idx = Vec::new();
         for r_idx in 0..regimes {
-            f_full.extend_from_slice(&f_spatial);
+            f_full.extend_from_slice(&projection.values);
             for i in 0..n {
                 let g_i = r_idx * n + i;
                 if i < grid.idx_lower {
@@ -2847,210 +3086,140 @@ fn price_ctmc_double_parisian_inner<T: Real>(
         let eur_full: Vec<T> = (0..m_tot)
             .map(|i| (0..m_tot).fold(T::zero(), |acc, j| acc + exp_at[i * m_tot + j] * f_full[j]))
             .collect();
-
-        let n1 = a1_idx.len();
-        let n2 = a2_idx.len();
-        let mut a11_d = vec![T::zero(); n1 * n1];
-        for (r, &ir) in a1_idx.iter().enumerate() {
-            for (c, &ic) in a1_idx.iter().enumerate() {
-                a11_d[r * n1 + c] = a_flat[ir * m_tot + ic] * spec.lower_window;
-            }
+        let f_cplx: Vec<_> = f_full.iter().copied().map(Cplx::from_real).collect();
+        if disjoint {
+            let solve = |indices: &[usize], duration| {
+                let mut inside = vec![false; m_tot];
+                for &i in indices {
+                    inside[i] = true;
+                }
+                invert_parisian_dense_schur(
+                    &a_flat,
+                    &f_full,
+                    &inside,
+                    need_rebate,
+                    duration,
+                    spec.expiry,
+                    &spec.euler,
+                    |_, lu| lu.solve_vec(&f_cplx),
+                )
+            };
+            return combined(
+                &eur_full,
+                solve(&a1_idx, spec.lower_window)?,
+                solve(&a2_idx, spec.upper_window)?,
+            );
         }
-        let v1 = expm_real_pade6(&a11_d, n1)?;
 
-        let mut a22_d = vec![T::zero(); n2 * n2];
-        for (r, &ir) in a2_idx.iter().enumerate() {
-            for (c, &ic) in a2_idx.iter().enumerate() {
-                a22_d[r * n2 + c] = a_flat[ir * m_tot + ic] * spec.upper_window;
-            }
-        }
-        let v2 = expm_real_pade6(&a22_d, n2)?;
-
-        let f_cplx: Vec<Cplx<T>> = f_full.iter().map(|&v| Cplx::from_real(v)).collect();
-        let q_nodes = euler_nodes_and_weights(spec.expiry, &spec.euler);
+        let (v1, ones1) = killed_dense(&a_flat, m_tot, &a1_idx, spec.lower_window, need_rebate)?;
+        let (v2, ones2) = killed_dense(&a_flat, m_tot, &a2_idx, spec.upper_window, need_rebate)?;
         let mut ki_full = vec![T::zero(); m_tot];
         let mut reb_full = vec![T::zero(); m_tot];
+        let all: Vec<_> = (0..m_tot).collect();
+        let outside = |rows: &[usize]| {
+            (0..m_tot)
+                .filter(|i| rows.binary_search(i).is_err())
+                .collect::<Vec<_>>()
+        };
+        let a1_comp = outside(&a1_idx);
+        let a2_comp = outside(&a2_idx);
+        let b_union = outside(&bc_idx);
 
-        let a1_comp: Vec<usize> = (0..m_tot).filter(|i| !a1_idx.contains(i)).collect();
-        let a2_comp: Vec<usize> = (0..m_tot).filter(|i| !a2_idx.contains(i)).collect();
-        let b_union: Vec<usize> = (0..m_tot).filter(|i| !bc_idx.contains(i)).collect();
-
-        for (q_j, w_j) in q_nodes {
-            let mut q_minus_a = vec![Cplx::zero(); m_tot * m_tot];
-            for i in 0..m_tot {
-                for j in 0..m_tot {
-                    let neg_a = -a_flat[i * m_tot + j];
-                    q_minus_a[i * m_tot + j] = if i == j {
-                        Cplx {
-                            re: q_j.re + neg_a,
-                            im: q_j.im,
-                        }
-                    } else {
-                        Cplx::from_real(neg_a)
-                    };
-                }
-            }
-            let lu_full = ComplexLu::factor(q_minus_a.clone(), m_tot)?;
+        for (q, w, [lower, upper]) in double_euler_nodes(spec) {
+            let lu_full = ComplexLu::factor(build_q_minus_block(&a_flat, m_tot, &all, q), m_tot)?;
             let w_tilde = lu_full.solve_vec(&f_cplx)?;
-
-            let ew1 = q_j.neg().scale(spec.lower_window).exp();
-            let ew2 = q_j.neg().scale(spec.upper_window).exp();
-
-            // Assemble I - U(q) on m_tot x m_tot
             let mut i_minus_u = vec![Cplx::zero(); m_tot * m_tot];
             for d in 0..m_tot {
                 i_minus_u[d * m_tot + d] = Cplx::one();
             }
-
-            // Rows in A1: U_{A1}^-(q, D1) onto columns in A1^c
-            let mut lhs1 = vec![Cplx::zero(); n1 * n1];
-            for (r, &ir) in a1_idx.iter().enumerate() {
-                for (c, &ic) in a1_idx.iter().enumerate() {
-                    lhs1[r * n1 + c] = q_minus_a[ir * m_tot + ic];
-                }
-            }
-            let lu1 = ComplexLu::factor(lhs1, n1)?;
-            for &jc in &a1_comp {
-                let rhs: Vec<Cplx<T>> = a1_idx
-                    .iter()
-                    .map(|&ir| Cplx::from_real(a_flat[ir * m_tot + jc]))
-                    .collect();
-                let u1_col = lu1.solve_vec(&rhs)?;
-                for (r, &ir) in a1_idx.iter().enumerate() {
-                    let mut vu = Cplx::zero();
-                    for k in 0..n1 {
-                        vu = vu.add(u1_col[k].scale(v1[r * n1 + k]));
+            // Exit from an excursion is truncated at its window. Entry from
+            // the corridor uses the same solve with no time cutoff.
+            for (rows, cols, cutoff) in [
+                (&a1_idx, &a1_comp, Some((&v1, spec.lower_window))),
+                (&a2_idx, &a2_comp, Some((&v2, spec.upper_window))),
+                (&bc_idx, &b_union, None),
+            ] {
+                let size = rows.len();
+                let lu = ComplexLu::factor(build_q_minus_block(&a_flat, m_tot, rows, q), size)?;
+                let cutoff = cutoff.map(|(v, t)| (v, q.neg().scale(t).exp()));
+                let mut rhs = vec![Cplx::zero(); size];
+                for &j in cols {
+                    let mut nonzero = false;
+                    for (r, &i) in rows.iter().enumerate() {
+                        let x = a_flat[i * m_tot + j];
+                        nonzero |= x.val() != 0. || x.has_nonzero_derivative_lanes();
+                        rhs[r] = Cplx::from_real(x);
                     }
-                    i_minus_u[ir * m_tot + jc] = u1_col[r].sub(ew1.mul(vu)).neg();
-                }
-            }
-
-            // Rows in A2: U_{A2}^-(q, D2) onto columns in A2^c
-            let mut lhs2 = vec![Cplx::zero(); n2 * n2];
-            for (r, &ir) in a2_idx.iter().enumerate() {
-                for (c, &ic) in a2_idx.iter().enumerate() {
-                    lhs2[r * n2 + c] = q_minus_a[ir * m_tot + ic];
-                }
-            }
-            let lu2 = ComplexLu::factor(lhs2, n2)?;
-            for &jc in &a2_comp {
-                let rhs: Vec<Cplx<T>> = a2_idx
-                    .iter()
-                    .map(|&ir| Cplx::from_real(a_flat[ir * m_tot + jc]))
-                    .collect();
-                let u1_col = lu2.solve_vec(&rhs)?;
-                for (r, &ir) in a2_idx.iter().enumerate() {
-                    let mut vu = Cplx::zero();
-                    for k in 0..n2 {
-                        vu = vu.add(u1_col[k].scale(v2[r * n2 + k]));
+                    if !nonzero {
+                        continue;
                     }
-                    i_minus_u[ir * m_tot + jc] = u1_col[r].sub(ew2.mul(vu)).neg();
+                    let u = lu.solve_vec(&rhs)?;
+                    for (r, &i) in rows.iter().enumerate() {
+                        let exit = if let Some((v, delay)) = cutoff {
+                            let mut vu = Cplx::zero();
+                            for k in 0..size {
+                                vu = vu.add(u[k].scale(v[r * size + k]));
+                            }
+                            u[r].sub(delay.mul(vu))
+                        } else {
+                            u[r]
+                        };
+                        i_minus_u[i * m_tot + j] = exit.neg();
+                    }
                 }
             }
 
-            // Rows in Bc: U_B^+(q) onto columns in B = A1 U A2
-            let nc = bc_idx.len();
-            let mut lhsc = vec![Cplx::zero(); nc * nc];
-            for (r, &ir) in bc_idx.iter().enumerate() {
-                for (c, &ic) in bc_idx.iter().enumerate() {
-                    lhsc[r * nc + c] = q_minus_a[ir * m_tot + ic];
+            let lu = ComplexLu::factor(i_minus_u, m_tot)?;
+            let mut rhs = vec![Cplx::zero(); m_tot];
+            let mut rebate = if need_rebate {
+                vec![Cplx::zero(); m_tot]
+            } else {
+                Vec::new()
+            };
+            let inv_q = if need_rebate {
+                Cplx::one().div(q)?
+            } else {
+                Cplx::zero()
+            };
+            for (enabled, rows, v, ones) in
+                [(lower, &a1_idx, &v1, &ones1), (upper, &a2_idx, &v2, &ones2)]
+            {
+                if !enabled {
+                    continue;
+                }
+                for (r, &i) in rows.iter().enumerate() {
+                    for (k, &j) in rows.iter().enumerate() {
+                        rhs[i] = rhs[i].add(w_tilde[j].scale(v[r * rows.len() + k]));
+                    }
+                    if need_rebate {
+                        rebate[i] = inv_q.scale(ones[r]);
+                    }
                 }
             }
-            let luc = ComplexLu::factor(lhsc, nc)?;
-            for &jb in &b_union {
-                let rhs: Vec<Cplx<T>> = bc_idx
-                    .iter()
-                    .map(|&ir| Cplx::from_real(a_flat[ir * m_tot + jb]))
-                    .collect();
-                let uc_col = luc.solve_vec(&rhs)?;
-                for (r, &ir) in bc_idx.iter().enumerate() {
-                    i_minus_u[ir * m_tot + jb] = uc_col[r].neg();
-                }
+            for (dst, x) in ki_full.iter_mut().zip(lu.solve_vec(&rhs)?) {
+                *dst += w * x.re;
             }
-
-            let lu_h = ComplexLu::factor(i_minus_u, m_tot)?;
-            let mut rhs_h = vec![Cplx::zero(); m_tot];
-            for (r, &ir) in a1_idx.iter().enumerate() {
-                let mut vw = Cplx::zero();
-                for (k, &ik) in a1_idx.iter().enumerate() {
-                    vw = vw.add(w_tilde[ik].scale(v1[r * n1 + k]));
-                }
-                rhs_h[ir] = ew1.mul(vw);
-            }
-            for (r, &ir) in a2_idx.iter().enumerate() {
-                let mut vw = Cplx::zero();
-                for (k, &ik) in a2_idx.iter().enumerate() {
-                    vw = vw.add(w_tilde[ik].scale(v2[r * n2 + k]));
-                }
-                rhs_h[ir] = ew2.mul(vw);
-            }
-            let u_sol = lu_h.solve_vec(&rhs_h)?;
-            for i in 0..m_tot {
-                ki_full[i] += w_j * u_sol[i].re;
-            }
-
             if need_rebate {
-                let inv_q = Cplx::one().div(q_j)?;
-                let mut rhs_r = vec![Cplx::zero(); m_tot];
-                for (r, &ir) in a1_idx.iter().enumerate() {
-                    let s = (0..n1).fold(T::zero(), |acc, k| acc + v1[r * n1 + k]);
-                    rhs_r[ir] = ew1.mul(inv_q).scale(s);
-                }
-                for (r, &ir) in a2_idx.iter().enumerate() {
-                    let s = (0..n2).fold(T::zero(), |acc, k| acc + v2[r * n2 + k]);
-                    rhs_r[ir] = ew2.mul(inv_q).scale(s);
-                }
-                let r_sol = lu_h.solve_vec(&rhs_r)?;
-                for i in 0..m_tot {
-                    reb_full[i] += w_j * r_sol[i].re;
+                for (dst, x) in reb_full.iter_mut().zip(lu.solve_vec(&rebate)?) {
+                    *dst += w * x.re;
                 }
             }
         }
 
-        let init_offset = match spec.dynamics {
-            CtmcMarkovDynamics::RegimeSwitchingBs { initial_regime, .. } => initial_regime * n,
-            _ => 0,
-        };
-        (
-            eur_full[init_offset..(init_offset + n)].to_vec(),
-            ki_full[init_offset..(init_offset + n)].to_vec(),
-            reb_full[init_offset..(init_offset + n)].to_vec(),
-            false,
-        )
+        (eur_full, ki_full, reb_full)
     };
 
-    let ctmc_european_price = eval_with_weights(&eur_spatial, w_start, &w_lag);
-    let knock_in_price = eval_with_weights(&ki_spatial, w_start, &w_lag);
-    let reb_pv = if need_rebate {
-        spec.rebate * eval_with_weights(&reb_spatial, w_start, &w_lag)
-    } else {
-        T::zero()
-    };
-    let knock_out_price = ctmc_european_price - knock_in_price + reb_pv;
-    let price = match spec.side {
-        CtmcDoubleParisianSide::KnockIn => knock_in_price,
-        CtmcDoubleParisianSide::KnockOut => knock_out_price,
-    };
-
-    if ![price, knock_in_price, knock_out_price, ctmc_european_price]
-        .iter()
-        .all(Real::all_lanes_finite)
-    {
-        return Err(CtmcParisianError::SingularLinearSystem);
-    }
-
-    Ok(CtmcParisianReport {
-        price,
-        knock_in_price,
-        knock_out_price,
-        ctmc_european_price,
-        grid_states: n,
-        used_schur_reduction: used_schur,
-    })
+    evaluate_parisian(
+        surfaces,
+        &projection,
+        schur_steps.is_some(),
+        need_rebate.then_some(spec.rebate),
+        spec.side == CtmcDoubleParisianSide::KnockIn,
+    )
 }
 
 // ============================================================================
-// Liu, Yang & Zhang (2025, Theorem 3.1) American Knock-In Parisian Engine
+// Liu, Yang & Zhang (2025, Section 3.1, Theorem 1) American Knock-In Parisian Engine
 // ============================================================================
 
 /// Exact exponential Filon weights $(w_0(z), w_1(z))$ for $\int_0^1 (1-s, s) e^{-z s}\,\mathrm{d}s$.
@@ -3439,7 +3608,7 @@ fn eep_laplace_vector<T: Real>(
 
 /// Prices a knock-in American Parisian option by coupling the backward CTMC American
 /// LCP early-exercise value $V^{\text{Am}}(T - \tau, X_\tau)$ with the Parisian
-/// hitting kernel $\mathbf{H}(q + r)$ (Liu, Yang & Zhang `arXiv:2503.11053`, Theorem 3.1).
+/// hitting kernel $\mathbf{H}(q + r)$ (Liu, Yang & Zhang `arXiv:2503.11053`, Section 3.1, Theorem 1).
 pub fn price_ctmc_american_parisian<T: Real>(
     spec: &CtmcAmericanParisianSpec<T>,
 ) -> Result<CtmcAmericanParisianReport<T>, CtmcParisianError> {
@@ -3453,7 +3622,7 @@ fn price_ctmc_american_parisian_inner<T: Real>(
         return Err(CtmcParisianError::InvalidParameter {
             field: "side",
             value: -1.0,
-            requirement: "DownAndIn or UpAndIn (Theorem 3.1 knock-in decomposition)",
+            requirement: "DownAndIn or UpAndIn (Section 3.1, Theorem 1 knock-in decomposition)",
         });
     }
     check_positive(spec.spot, "spot")?;
@@ -3463,20 +3632,13 @@ fn price_ctmc_american_parisian_inner<T: Real>(
     check_finite(spec.rate, "rate")?;
     check_finite(spec.div_yield, "div_yield")?;
     check_positive(spec.expiry, "expiry")?;
-    if spec.grid_states < 16 {
-        return Err(CtmcParisianError::GridTooSmall {
-            grid_states: spec.grid_states,
-        });
-    }
-    if spec.exercise_steps < 8 {
-        return Err(CtmcParisianError::InvalidParameter {
-            field: "exercise_steps",
-            value: spec.exercise_steps as f64,
-            requirement: ">= 8",
-        });
-    }
-    validate_euler(&spec.euler)?;
-    let schur_steps = validate_dynamics(&spec.dynamics, spec.solver_mode)?;
+    let schur_steps = validate_solver(
+        spec.grid_states,
+        &spec.dynamics,
+        spec.solver_mode,
+        &spec.euler,
+        Some(spec.exercise_steps),
+    )?;
 
     let grid = build_single_pu_grid(
         spec.spot,
@@ -3487,37 +3649,28 @@ fn price_ctmc_american_parisian_inner<T: Real>(
         spec.grid_states,
     );
     let n = grid.nodes.len();
-    let f_spatial = build_payoff_vector(
+    let projection = GridPayoff::new(
         &grid.nodes,
-        grid.is_rate_space,
+        &spec.dynamics,
+        spec.spot,
         spec.strike,
         spec.option_type,
     );
-    let x_query = if grid.is_rate_space {
-        spec.spot
-    } else {
-        spec.spot.ln()
-    };
-    let (w_start, w_lag) = smooth_lagrange_weights(&grid.nodes, x_query);
     let call_guard = AmericanCallBoundaryGuard::new(
         &grid.nodes,
-        grid.is_rate_space,
+        spec.dynamics.is_cir(),
         spec.option_type,
         spec.strike,
         spec.rate,
         spec.div_yield,
     );
 
-    let (eur_ki_spatial, eep_ki_spatial, van_am_spatial, used_schur) = if let Some(m_steps) =
-        schur_steps
-    {
-        let g_tri =
-            assemble_pure_diffusion_tridiag(&grid.nodes, spec.rate, spec.div_yield, &spec.dynamics);
-        validate_conservative_generator(&g_tri.to_dense())?;
-        let a_op = build_discounted_tridiag(&g_tri, &grid.nodes, spec.rate, spec.dynamics.is_cir());
+    let (eur_ki_spatial, eep_ki_spatial, van_am_spatial) = if let Some(m_steps) = schur_steps {
+        let a_op =
+            build_discounted_tridiag(&grid.nodes, spec.rate, spec.div_yield, &spec.dynamics)?;
         let (_, eur_ki, _) = solve_single_tridiag_schur(
             &a_op,
-            &f_spatial,
+            &projection.values,
             grid.idx_barrier,
             spec.side.is_down(),
             false,
@@ -3529,17 +3682,18 @@ fn price_ctmc_american_parisian_inner<T: Real>(
 
         let (eep_slices, van_am) = backward_american_eep_tridiag(
             &a_op,
-            &f_spatial,
+            &projection.values,
             spec.expiry,
             spec.exercise_steps,
             &call_guard,
         )?;
 
-        let eep_ki = if eep_slices
-            .last()
-            .unwrap()
-            .iter()
-            .any(|v| v.val().abs() > 0.0 || v.has_nonzero_derivative_lanes())
+        let eep_ki = if spec.window_duration.val() < spec.expiry.val()
+            && eep_slices
+                .last()
+                .unwrap()
+                .iter()
+                .any(|v| v.val().abs() > 0.0 || v.has_nonzero_derivative_lanes())
         {
             let eep_t_cplx: Vec<Cplx<T>> = eep_slices
                 .last()
@@ -3549,6 +3703,7 @@ fn price_ctmc_american_parisian_inner<T: Real>(
                 .collect();
             invert_parisian_tridiag_schur(
                 &a_op,
+                &eep_slices[0],
                 grid.idx_barrier,
                 spec.side.is_down(),
                 false,
@@ -3566,26 +3721,12 @@ fn price_ctmc_american_parisian_inner<T: Real>(
             vec![T::zero(); n]
         };
 
-        (eur_ki, eep_ki, van_am, true)
+        (eur_ki, eep_ki, van_am)
     } else {
-        let g_dense =
-            assemble_dense_generator(&grid.nodes, spec.rate, spec.div_yield, &spec.dynamics)?;
-        let m_tot = g_dense.len();
-        let a_flat =
-            build_discounted_dense(&g_dense, &grid.nodes, spec.rate, spec.dynamics.is_cir());
-        let regimes = m_tot / n;
-        let mut f_full = Vec::with_capacity(m_tot);
-        let mut in_exc = Vec::with_capacity(m_tot);
-        for _ in 0..regimes {
-            f_full.extend_from_slice(&f_spatial);
-            for i in 0..n {
-                in_exc.push(if spec.side.is_down() {
-                    i < grid.idx_barrier
-                } else {
-                    i > grid.idx_barrier
-                });
-            }
-        }
+        let (a_flat, m_tot) =
+            build_discounted_dense(&grid.nodes, spec.rate, spec.div_yield, &spec.dynamics)?;
+        let (f_full, in_exc) =
+            dense_single_payoff(&projection.values, m_tot, grid.idx_barrier, spec.side);
 
         let (_, eur_ki_full, _) = solve_single_dense(
             &a_flat,
@@ -3608,11 +3749,12 @@ fn price_ctmc_american_parisian_inner<T: Real>(
             &call_guard,
         )?;
 
-        let eep_ki_full = if eep_slices
-            .last()
-            .unwrap()
-            .iter()
-            .any(|v| v.val().abs() > 0.0 || v.has_nonzero_derivative_lanes())
+        let eep_ki_full = if spec.window_duration.val() < spec.expiry.val()
+            && eep_slices
+                .last()
+                .unwrap()
+                .iter()
+                .any(|v| v.val().abs() > 0.0 || v.has_nonzero_derivative_lanes())
         {
             let eep_t_cplx: Vec<Cplx<T>> = eep_slices
                 .last()
@@ -3622,7 +3764,7 @@ fn price_ctmc_american_parisian_inner<T: Real>(
                 .collect();
             invert_parisian_dense_schur(
                 &a_flat,
-                m_tot,
+                &eep_slices[0],
                 &in_exc,
                 false,
                 spec.window_duration,
@@ -3638,26 +3780,17 @@ fn price_ctmc_american_parisian_inner<T: Real>(
             vec![T::zero(); m_tot]
         };
 
-        let init_offset = match spec.dynamics {
-            CtmcMarkovDynamics::RegimeSwitchingBs { initial_regime, .. } => initial_regime * n,
-            _ => 0,
-        };
-        (
-            eur_ki_full[init_offset..(init_offset + n)].to_vec(),
-            eep_ki_full[init_offset..(init_offset + n)].to_vec(),
-            van_am_full[init_offset..(init_offset + n)].to_vec(),
-            false,
-        )
+        (eur_ki_full, eep_ki_full, van_am_full)
     };
 
-    let european_parisian_price = eval_with_weights(&eur_ki_spatial, w_start, &w_lag);
-    let raw_eep = eval_with_weights(&eep_ki_spatial, w_start, &w_lag);
+    let european_parisian_price = projection.excursion(&eur_ki_spatial);
+    let raw_eep = projection.excursion(&eep_ki_spatial);
     let early_exercise_premium = if raw_eep.val() > 0.0 || raw_eep.has_nonzero_derivative_lanes() {
         raw_eep.max_val(T::zero())
     } else {
         T::zero()
     };
-    let vanilla_american_price = eval_with_weights(&van_am_spatial, w_start, &w_lag);
+    let vanilla_american_price = projection.interpolate(&van_am_spatial);
     let price = european_parisian_price + early_exercise_premium;
 
     if ![
@@ -3678,6 +3811,6 @@ fn price_ctmc_american_parisian_inner<T: Real>(
         vanilla_american_price,
         early_exercise_premium,
         grid_states: n,
-        used_schur_reduction: used_schur,
+        used_schur_reduction: schur_steps.is_some(),
     })
 }

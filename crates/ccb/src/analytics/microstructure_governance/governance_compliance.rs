@@ -1,5 +1,5 @@
-use crate::analytics::common::all_finite;
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use crate::analytics::CbAnalyticsContext;
+use crate::analytics::common::{all_finite, cash_products, validated_bridge};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -27,17 +27,7 @@ pub struct CbBondholderMeetingResolutionGameReport {
 pub fn evaluate_cb_bondholder_meeting_resolution_and_capital_reduction_claim(
     spec: &CbBondholderMeetingResolutionGameSpec,
 ) -> Result<CbBondholderMeetingResolutionGameReport, crate::errors::CcbError> {
-    let finite_fields = [
-        spec.market_cb_price_yuan,
-        spec.accrued_interest_yuan,
-        spec.attending_par_fraction_of_outstanding,
-        spec.dissenting_par_fraction_of_outstanding,
-        spec.required_affirmative_share_of_attending,
-        spec.negotiated_reset_cb_valuation_yuan,
-        spec.probability_issuer_concedes_via_reset,
-    ];
-    let valid = all_finite(&finite_fields)
-        && (60.0..=115.0).contains(&spec.market_cb_price_yuan)
+    let valid = (60.0..=115.0).contains(&spec.market_cb_price_yuan)
         && (0.0..=5.0).contains(&spec.accrued_interest_yuan)
         && (0.10..=1.0).contains(&spec.attending_par_fraction_of_outstanding)
         && (0.0..=spec.attending_par_fraction_of_outstanding)
@@ -51,11 +41,15 @@ pub fn evaluate_cb_bondholder_meeting_resolution_and_capital_reduction_claim(
         ));
     }
 
-    let dissenting_share_of_attending_par =
-        spec.dissenting_par_fraction_of_outstanding / spec.attending_par_fraction_of_outstanding;
-    let affirmative_share_of_attending_par = 1.0 - dissenting_share_of_attending_par;
+    let attending = spec.attending_par_fraction_of_outstanding;
+    let dissent = spec.dissenting_par_fraction_of_outstanding;
+    let required = spec.required_affirmative_share_of_attending;
+    let dissenting_share_of_attending_par = dissent / attending;
+    let affirmative_share_of_attending_par = cash_products([[attending], [-dissent]]) / attending;
+    // This covenant accepts equality. Compare the quoted par fractions
+    // directly so a rounded participation ratio cannot reverse the vote.
     let is_exemption_resolution_vetoed =
-        affirmative_share_of_attending_par < spec.required_affirmative_share_of_attending;
+        cash_products([[attending, 1.], [-dissent, 1.], [-attending, required]]) < 0.;
     let statutory_creditor_claim_repayment_yuan = 100.0 + spec.accrued_interest_yuan;
     let par_repayment_arbitrage_spread_yuan =
         (statutory_creditor_claim_repayment_yuan - spec.market_cb_price_yuan).max(0.0);
@@ -120,18 +114,7 @@ pub struct CbInsiderShortSwingLockupAndBlockTradeReport {
 pub fn evaluate_cb_insider_short_swing_lockup_and_block_trade_clearing(
     spec: &CbInsiderShortSwingLockupAndBlockTradeSpec,
 ) -> Result<CbInsiderShortSwingLockupAndBlockTradeReport, crate::errors::CcbError> {
-    let finite_fields = [
-        spec.total_issuance_par_million_yuan,
-        spec.insider_placement_subscription_ratio,
-        spec.listing_months_elapsed,
-        spec.secondary_market_cb_price_yuan,
-        spec.block_trade_negotiated_discount_rate,
-        spec.insider_pledge_financing_annual_rate,
-        spec.planned_exit_fraction_at_unlock,
-        spec.average_daily_secondary_turnover_million_yuan,
-    ];
-    let valid = all_finite(&finite_fields)
-        && (50.0..=50_000.0).contains(&spec.total_issuance_par_million_yuan)
+    let valid = (50.0..=50_000.0).contains(&spec.total_issuance_par_million_yuan)
         && (0.05..=0.90).contains(&spec.insider_placement_subscription_ratio)
         && (0.0..=24.0).contains(&spec.listing_months_elapsed)
         && (80.0..=300.0).contains(&spec.secondary_market_cb_price_yuan)
@@ -217,8 +200,7 @@ impl CbArticle44CrossInstrumentDisgorgementSpec {
         interim_dividend_and_coupon_per_share_yuan: f64,
         insider_holding_carry_rate_annual: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let conversion_price_yuan = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date);
@@ -256,17 +238,7 @@ pub struct CbArticle44CrossInstrumentDisgorgementReport {
 fn cb_article44_disgorgement_inputs_valid(
     spec: &CbArticle44CrossInstrumentDisgorgementSpec,
 ) -> bool {
-    let finite_fields = [
-        spec.cb_purchase_dirty_price_per_100,
-        spec.conversion_price_yuan,
-        spec.recent_stock_purchase_price_yuan,
-        spec.planned_stock_or_converted_sale_price_yuan,
-        spec.matched_transaction_shares,
-        spec.interim_dividend_and_coupon_per_share_yuan,
-        spec.insider_holding_carry_rate_annual,
-    ];
-    all_finite(&finite_fields)
-        && spec.cb_purchase_dirty_price_per_100 > 0.0
+    spec.cb_purchase_dirty_price_per_100 > 0.0
         && spec.cb_purchase_dirty_price_per_100 <= 500.0
         && spec.conversion_price_yuan > 0.0
         && spec.conversion_price_yuan <= 2_000.0
@@ -282,9 +254,20 @@ fn cb_article44_disgorgement_inputs_valid(
         && (0.0..=0.25).contains(&spec.insider_holding_carry_rate_annual)
 }
 
+// A purchase of 100 par at par costs exactly the conversion price per
+// share. Preserve that identity even outside the decimal ledger's range.
+fn implied_share_price(price_per_100: f64, conversion_price: f64) -> f64 {
+    if price_per_100 == 100. {
+        conversion_price
+    } else {
+        cash_products([[price_per_100, conversion_price, 0.01]])
+    }
+}
+
 /// Evaluate lowest eligible purchase pairing without restarting the holding
-/// clock on conversion. Exemption here means only the specified 180-day model;
-/// calendar-month rules, investor status, and other sale restrictions are external.
+/// clock on conversion. The 180-day cross-instrument stress does not model
+/// the separate instrument counts of CSRC Announcement 4 (2026), art. 7,
+/// calendar-month rules, investor status or other sale restrictions.
 pub fn evaluate_cb_article44_cross_instrument_disgorgement(
     spec: &CbArticle44CrossInstrumentDisgorgementSpec,
 ) -> Result<CbArticle44CrossInstrumentDisgorgementReport, crate::errors::CcbError> {
@@ -293,8 +276,10 @@ pub fn evaluate_cb_article44_cross_instrument_disgorgement(
             "CB Article 44 cross-instrument disgorgement input is invalid".into(),
         ));
     }
-    let cb_implied_acquisition_cost_per_share_yuan =
-        spec.cb_purchase_dirty_price_per_100 * (spec.conversion_price_yuan / 100.0);
+    let cb_implied_acquisition_cost_per_share_yuan = implied_share_price(
+        spec.cb_purchase_dirty_price_per_100,
+        spec.conversion_price_yuan,
+    );
     let statutory_lowest_matched_buy_price_yuan = match (
         spec.cb_days_since_last_purchase < 180,
         spec.stock_days_since_last_purchase < 180,
@@ -309,20 +294,23 @@ pub fn evaluate_cb_article44_cross_instrument_disgorgement(
         .saturating_sub(spec.cb_days_since_last_purchase)
         .max(180usize.saturating_sub(spec.stock_days_since_last_purchase));
     let is_conversion_sale_exempt_from_art44 = remaining_lockup_wait_calendar_days == 0;
+    let spread = |cost: f64| {
+        cash_products([
+            [spec.planned_stock_or_converted_sale_price_yuan],
+            [-cost],
+            [spec.interim_dividend_and_coupon_per_share_yuan],
+        ])
+        .max(0.)
+    };
     let disgorgement_spread_per_share_yuan = if is_conversion_sale_exempt_from_art44 {
         0.0
     } else {
-        (spec.planned_stock_or_converted_sale_price_yuan - statutory_lowest_matched_buy_price_yuan
-            + spec.interim_dividend_and_coupon_per_share_yuan)
-            .max(0.0)
+        spread(statutory_lowest_matched_buy_price_yuan)
     };
     let statutory_disgorgement_penalty_yuan =
         spec.matched_transaction_shares * disgorgement_spread_per_share_yuan;
-    let gross_pre_disgorgement_gain_yuan = spec.matched_transaction_shares
-        * (spec.planned_stock_or_converted_sale_price_yuan
-            - cb_implied_acquisition_cost_per_share_yuan
-            + spec.interim_dividend_and_coupon_per_share_yuan)
-            .max(0.0);
+    let gross_pre_disgorgement_gain_yuan =
+        spec.matched_transaction_shares * spread(cb_implied_acquisition_cost_per_share_yuan);
     let net_retained_profit_if_sold_today_yuan =
         (gross_pre_disgorgement_gain_yuan - statutory_disgorgement_penalty_yuan).max(0.0);
     let carry_cost_to_wait_until_exempt_yuan = spec.matched_transaction_shares
@@ -343,7 +331,7 @@ pub fn evaluate_cb_article44_cross_instrument_disgorgement(
         carry_cost_to_wait_until_exempt_yuan,
         should_defer_sale_until_lockup_expiry,
     };
-    if [
+    if !all_finite(&[
         report.cb_implied_acquisition_cost_per_share_yuan,
         report.statutory_lowest_matched_buy_price_yuan,
         report.disgorgement_spread_per_share_yuan,
@@ -351,10 +339,7 @@ pub fn evaluate_cb_article44_cross_instrument_disgorgement(
         report.gross_pre_disgorgement_gain_yuan,
         report.net_retained_profit_if_sold_today_yuan,
         report.carry_cost_to_wait_until_exempt_yuan,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "CB Article 44 cross-instrument disgorgement result is non-finite".into(),
         ));
@@ -398,8 +383,7 @@ impl CbBondholderMeetingVotingGameSpec {
         additional_put_price_per_100: f64,
         issuer_sweetener_post_reset_cb_value_per_100: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             total_outstanding_par_million_yuan,
             affiliated_insider_holding_ratio,
@@ -441,25 +425,14 @@ pub struct CbBondholderMeetingVotingGameReport {
 pub fn evaluate_cb_bondholder_meeting_voting_game(
     spec: &CbBondholderMeetingVotingGameSpec,
 ) -> Result<CbBondholderMeetingVotingGameReport, crate::errors::CcbError> {
-    let valid = [
-        spec.total_outstanding_par_million_yuan,
-        spec.affiliated_insider_holding_ratio,
-        spec.institutional_non_affiliated_holding_ratio,
-        spec.institutional_attendance_rate,
-        spec.retail_attendance_rate,
-        spec.institutional_base_affirmative_vote_share,
-        spec.retail_affirmative_vote_share,
-        spec.current_cb_dirty_price_per_100,
-        spec.additional_put_price_per_100,
-        spec.issuer_sweetener_post_reset_cb_value_per_100,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (10.0..=50_000.0).contains(&spec.total_outstanding_par_million_yuan)
+    let valid = (10.0..=50_000.0).contains(&spec.total_outstanding_par_million_yuan)
         && (0.0..=0.80).contains(&spec.affiliated_insider_holding_ratio)
         && (0.05..=0.90).contains(&spec.institutional_non_affiliated_holding_ratio)
-        && spec.affiliated_insider_holding_ratio + spec.institutional_non_affiliated_holding_ratio
-            <= 0.99
+        && cash_products([
+            [spec.affiliated_insider_holding_ratio],
+            [spec.institutional_non_affiliated_holding_ratio],
+            [-0.99],
+        ]) <= 0.
         && (0.10..=1.0).contains(&spec.institutional_attendance_rate)
         && (0.0..=0.80).contains(&spec.retail_attendance_rate)
         && (0.0..=1.0).contains(&spec.institutional_base_affirmative_vote_share)
@@ -473,27 +446,47 @@ pub fn evaluate_cb_bondholder_meeting_voting_game(
         ));
     }
 
-    let retail_non_affiliated_holding_ratio = 1.0
-        - spec.affiliated_insider_holding_ratio
-        - spec.institutional_non_affiliated_holding_ratio;
-    let eligible_non_affiliated_par_million_yuan =
-        spec.total_outstanding_par_million_yuan * (1.0 - spec.affiliated_insider_holding_ratio);
-    let attending_institutional_par_million_yuan = spec.total_outstanding_par_million_yuan
-        * spec.institutional_non_affiliated_holding_ratio
-        * spec.institutional_attendance_rate;
-    let attending_retail_par_million_yuan = spec.total_outstanding_par_million_yuan
-        * retail_non_affiliated_holding_ratio
-        * spec.retail_attendance_rate;
+    let affiliated = spec.affiliated_insider_holding_ratio;
+    let institutional = spec.institutional_non_affiliated_holding_ratio;
+    let inst_turnout = spec.institutional_attendance_rate;
+    let retail_turnout = spec.retail_attendance_rate;
+    let retail_yes = spec.retail_affirmative_vote_share;
+    let par = spec.total_outstanding_par_million_yuan;
+    let eligible_non_affiliated_par_million_yuan = par * (1. - affiliated);
+    let attending_institutional_par_million_yuan = par * institutional * inst_turnout;
+    let attending_retail_par_million_yuan = cash_products([
+        [par, retail_turnout, 1.],
+        [-par, retail_turnout, affiliated],
+        [-par, retail_turnout, institutional],
+    ]);
     let total_attending_voting_par_million_yuan =
         attending_institutional_par_million_yuan + attending_retail_par_million_yuan;
     let institutional_voting_power_share_of_attending =
         attending_institutional_par_million_yuan / total_attending_voting_par_million_yuan;
-    let affirmative_par_base = attending_institutional_par_million_yuan
-        * spec.institutional_base_affirmative_vote_share
-        + attending_retail_par_million_yuan * spec.retail_affirmative_vote_share;
-    let base_affirmative_vote_share_of_attending =
-        affirmative_par_base / total_attending_voting_par_million_yuan;
-    let passes_over_50pct_without_sweetener = base_affirmative_vote_share_of_attending > 0.50;
+    // The test here is strictly over half. Cancel common par and expand
+    // retail = 1 - affiliated - institutional before rounding the margin.
+    let majority_margin = |inst_yes| {
+        cash_products([
+            [institutional, inst_turnout, inst_yes],
+            [institutional, inst_turnout, -0.5],
+            [1., retail_turnout, retail_yes],
+            [-affiliated, retail_turnout, retail_yes],
+            [-institutional, retail_turnout, retail_yes],
+            [-1., retail_turnout, 0.5],
+            [affiliated, retail_turnout, 0.5],
+            [institutional, retail_turnout, 0.5],
+        ])
+    };
+    let inst_yes = spec.institutional_base_affirmative_vote_share;
+    let margin = majority_margin(inst_yes);
+    let base_affirmative_vote_share_of_attending = if margin == 0. {
+        0.5
+    } else {
+        (attending_institutional_par_million_yuan * inst_yes
+            + attending_retail_par_million_yuan * retail_yes)
+            / total_attending_voting_par_million_yuan
+    };
+    let passes_over_50pct_without_sweetener = margin > 0.;
     let additional_put_spread_over_market_per_100 =
         (spec.additional_put_price_per_100 - spec.current_cb_dirty_price_per_100).max(0.0);
     let sweetener_reset_gain_over_put_per_100 = spec.issuer_sweetener_post_reset_cb_value_per_100
@@ -501,12 +494,8 @@ pub fn evaluate_cb_bondholder_meeting_voting_game(
             .additional_put_price_per_100
             .max(spec.current_cb_dirty_price_per_100);
     let passes_with_issuer_reset_sweetener = passes_over_50pct_without_sweetener
-        || (sweetener_reset_gain_over_put_per_100 > 0.0
-            && (institutional_voting_power_share_of_attending
-                + (1.0 - institutional_voting_power_share_of_attending)
-                    * spec.retail_affirmative_vote_share)
-                > 0.50);
-    if [
+        || (sweetener_reset_gain_over_put_per_100 > 0. && majority_margin(1.) > 0.);
+    if !all_finite(&[
         eligible_non_affiliated_par_million_yuan,
         attending_institutional_par_million_yuan,
         attending_retail_par_million_yuan,
@@ -515,10 +504,7 @@ pub fn evaluate_cb_bondholder_meeting_voting_game(
         base_affirmative_vote_share_of_attending,
         additional_put_spread_over_market_per_100,
         sweetener_reset_gain_over_put_per_100,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidSpec(
             "invalid cb bondholder meeting voting game spec".to_string(),
         ));
@@ -568,8 +554,7 @@ impl CbControllingShareholderSwingTradeTaxAndLockupCostSpec {
         controller_subscription_funding_rate_annual: f64,
         is_equity_reduction_blocked_by_2024_csrc_rules: bool,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             total_issue_par_million_yuan: ctx
                 .contract
@@ -618,20 +603,7 @@ pub fn evaluate_cb_controlling_shareholder_swing_trade_tax_and_lockup_cost(
             "CB controlling shareholder swing trade tax and lockup input is invalid".into(),
         )
     };
-    let valid = [
-        spec.total_issue_par_million_yuan,
-        spec.controller_subscribed_share_of_issue,
-        spec.current_cb_dirty_price_per_100,
-        spec.current_conversion_parity_per_100,
-        spec.planned_daily_auction_sell_par_million_yuan,
-        spec.step_announcement_and_freeze_price_decay_rate,
-        spec.cb_block_trade_exit_discount_rate,
-        spec.cb_transfer_gain_effective_tax_rate,
-        spec.controller_subscription_funding_rate_annual,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (50.0..=50_000.0).contains(&spec.total_issue_par_million_yuan)
+    let valid = (50.0..=50_000.0).contains(&spec.total_issue_par_million_yuan)
         && (0.10..=0.85).contains(&spec.controller_subscribed_share_of_issue)
         && (100.0..=350.0).contains(&spec.current_cb_dirty_price_per_100)
         && (50.0..=350.0).contains(&spec.current_conversion_parity_per_100)
@@ -708,32 +680,34 @@ pub fn evaluate_cb_controlling_shareholder_swing_trade_tax_and_lockup_cost(
         realizable_conversion_equity_exit_profit_million_yuan,
         optimal_controller_exit_channel,
     };
-    if [
+    if !all_finite(&[
         report.controller_subscribed_par_million_yuan,
         report.total_auction_exit_calendar_trading_days,
         report.auction_realized_average_price_per_100,
         report.net_after_tax_auction_exit_profit_million_yuan,
         report.net_after_tax_block_trade_exit_profit_million_yuan,
         report.realizable_conversion_equity_exit_profit_million_yuan,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)
 }
 
 /// Supplied aggregate cross-instrument matching scenario, not a legal determination.
-/// The stake and 180-day gates are model assumptions, not a complete insider test.
+/// The scenario aggregates positions into share equivalents with a 5%
+/// stake and a 180-day gate. CSRC Announcement 4 (2026), arts. 2–7,
+/// separately considers investor status, six months, registration dates,
+/// exemptions and instrument-specific counts.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CbSecuritiesLawArt44ShortSwingTwoWayLockupAndDisgorgementSpec {
     pub insider_or_major_shareholder_equity_stake_fraction: f64,
+    /// Number of 100-yuan face units in this aggregate scenario.
     pub cb_lots_purchased_within_6m: f64,
     pub lowest_cb_purchase_price_per_100_yuan: f64,
     pub effective_conversion_price_yuan: f64,
     pub stock_shares_purchased_within_6m: f64,
     pub lowest_stock_purchase_price_yuan: f64,
+    /// Same 100-yuan units as the purchase quantity.
     pub proposed_cb_lots_sold_now: f64,
     pub proposed_cb_sale_price_per_100_yuan: f64,
     pub proposed_stock_shares_sold_now: f64,
@@ -757,7 +731,7 @@ impl CbSecuritiesLawArt44ShortSwingTwoWayLockupAndDisgorgementSpec {
         days_elapsed_since_last_qualifying_purchase: usize,
         holding_cost_annualized_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let effective_conversion_price_yuan = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date)
@@ -813,23 +787,7 @@ pub fn evaluate_cb_securities_law_art44_short_swing_two_way_lockup_and_disgorgem
     spec: &CbSecuritiesLawArt44ShortSwingTwoWayLockupAndDisgorgementSpec,
 ) -> Result<CbSecuritiesLawArt44ShortSwingTwoWayLockupAndDisgorgementReport, crate::errors::CcbError>
 {
-    let valid = [
-        spec.insider_or_major_shareholder_equity_stake_fraction,
-        spec.cb_lots_purchased_within_6m,
-        spec.lowest_cb_purchase_price_per_100_yuan,
-        spec.effective_conversion_price_yuan,
-        spec.stock_shares_purchased_within_6m,
-        spec.lowest_stock_purchase_price_yuan,
-        spec.proposed_cb_lots_sold_now,
-        spec.proposed_cb_sale_price_per_100_yuan,
-        spec.proposed_stock_shares_sold_now,
-        spec.proposed_stock_sale_price_yuan,
-        spec.holding_cost_annualized_rate,
-        spec.expected_stock_volatility_annualized,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (0.0..=0.90).contains(&spec.insider_or_major_shareholder_equity_stake_fraction)
+    let valid = (0.0..=0.90).contains(&spec.insider_or_major_shareholder_equity_stake_fraction)
         && (0.0..=50_000_000.0).contains(&spec.cb_lots_purchased_within_6m)
         && (70.0..=400.0).contains(&spec.lowest_cb_purchase_price_per_100_yuan)
         && (1.0..=500.0).contains(&spec.effective_conversion_price_yuan)
@@ -855,12 +813,13 @@ pub fn evaluate_cb_securities_law_art44_short_swing_two_way_lockup_and_disgorgem
             && spec.days_elapsed_since_last_qualifying_purchase < 180;
     let remaining_lockup_calendar_days =
         180usize.saturating_sub(spec.days_elapsed_since_last_qualifying_purchase);
-    let r_lot = 100.0 / spec.effective_conversion_price_yuan;
-    let cb_purchase_equivalent_shares = spec.cb_lots_purchased_within_6m * r_lot;
+    let strike = spec.effective_conversion_price_yuan;
+    let cb_purchase_equivalent_shares = 100. * spec.cb_lots_purchased_within_6m / strike;
     let cb_purchase_implied_cost_per_share_yuan =
-        spec.lowest_cb_purchase_price_per_100_yuan / r_lot;
-    let cb_sale_equivalent_shares = spec.proposed_cb_lots_sold_now * r_lot;
-    let cb_sale_implied_price_per_share_yuan = spec.proposed_cb_sale_price_per_100_yuan / r_lot;
+        implied_share_price(spec.lowest_cb_purchase_price_per_100_yuan, strike);
+    let cb_sale_equivalent_shares = 100. * spec.proposed_cb_lots_sold_now / strike;
+    let cb_sale_implied_price_per_share_yuan =
+        implied_share_price(spec.proposed_cb_sale_price_per_100_yuan, strike);
     let q_buy = cb_purchase_equivalent_shares + spec.stock_shares_purchased_within_6m;
     let q_sell = cb_sale_equivalent_shares + spec.proposed_stock_shares_sold_now;
     let matched_short_swing_equivalent_shares = if subject_to_article_44_short_swing_rule {
@@ -911,7 +870,7 @@ pub fn evaluate_cb_securities_law_art44_short_swing_two_way_lockup_and_disgorgem
         lockup_carry_and_unhedged_vol_cost_yuan,
         optimal_to_defer_sale_until_lockup_expiry,
     };
-    if ![
+    if !all_finite(&[
         report.cb_purchase_equivalent_shares,
         report.cb_purchase_implied_cost_per_share_yuan,
         report.cb_sale_equivalent_shares,
@@ -921,10 +880,7 @@ pub fn evaluate_cb_securities_law_art44_short_swing_two_way_lockup_and_disgorgem
         report.statutory_highest_sell_price_per_share_yuan,
         report.gross_disgorgement_clawback_yuan,
         report.lockup_carry_and_unhedged_vol_cost_yuan,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "non-finite cb securities law art44 short swing two way lockup and disgorgement report"
                 .into(),
@@ -963,7 +919,7 @@ impl CbBondholderMeetingCollateralReleaseAndConsentFeeSpec {
         offered_concessional_reset_option_gain_per_100_yuan: f64,
         institutional_coalition_holding_million_yuan: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         if !post_release_unsecured_bond_floor_haircut_fraction.is_finite()
             || !(0.01..=0.60).contains(&post_release_unsecured_bond_floor_haircut_fraction)
         {
@@ -1013,21 +969,7 @@ pub struct CbBondholderMeetingCollateralReleaseAndConsentFeeReport {
 pub fn evaluate_cb_bondholder_meeting_collateral_release_and_consent_fee(
     spec: &CbBondholderMeetingCollateralReleaseAndConsentFeeSpec,
 ) -> Result<CbBondholderMeetingCollateralReleaseAndConsentFeeReport, crate::errors::CcbError> {
-    let valid = [
-        spec.total_outstanding_cb_principal_million_yuan,
-        spec.affiliated_non_voting_principal_fraction,
-        spec.expected_non_affiliated_turnout_fraction,
-        spec.required_affirmative_vote_of_present_fraction,
-        spec.secured_bond_floor_per_100_yuan,
-        spec.post_release_unsecured_bond_floor_per_100_yuan,
-        spec.cb_bond_floor_sensitivity_weight,
-        spec.offered_cash_consent_fee_per_100_yuan,
-        spec.offered_concessional_reset_option_gain_per_100_yuan,
-        spec.institutional_coalition_holding_million_yuan,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (20.0..=50_000.0).contains(&spec.total_outstanding_cb_principal_million_yuan)
+    let valid = (20.0..=50_000.0).contains(&spec.total_outstanding_cb_principal_million_yuan)
         && (0.0..=0.80).contains(&spec.affiliated_non_voting_principal_fraction)
         && (0.10..=1.0).contains(&spec.expected_non_affiliated_turnout_fraction)
         && (0.50..=0.90).contains(&spec.required_affirmative_vote_of_present_fraction)
@@ -1044,29 +986,37 @@ pub fn evaluate_cb_bondholder_meeting_collateral_release_and_consent_fee(
             "invalid cb bondholder meeting collateral release and consent fee inputs".into(),
         ));
     }
-    let eligible_non_affiliated_principal_million_yuan = spec
-        .total_outstanding_cb_principal_million_yuan
-        * (1.0 - spec.affiliated_non_voting_principal_fraction);
+    let par = spec.total_outstanding_cb_principal_million_yuan;
+    let affiliated = spec.affiliated_non_voting_principal_fraction;
+    let turnout = spec.expected_non_affiliated_turnout_fraction;
+    let required = spec.required_affirmative_vote_of_present_fraction;
+    let eligible_non_affiliated_principal_million_yuan =
+        cash_products([[par, 1.], [-par, affiliated]]);
     let expected_present_voting_principal_million_yuan =
-        eligible_non_affiliated_principal_million_yuan
-            * spec.expected_non_affiliated_turnout_fraction;
-    let minimum_blocking_veto_principal_million_yuan =
-        expected_present_voting_principal_million_yuan
-            * (1.0 - spec.required_affirmative_vote_of_present_fraction)
-            + 1e-6;
+        eligible_non_affiliated_principal_million_yuan * turnout;
+    // Strict veto requires one yuan above the permitted dissenting principal.
+    let minimum_blocking_veto_principal_million_yuan = cash_products([
+        [par, turnout, 1., 1.],
+        [-par, turnout, affiliated, 1.],
+        [-par, turnout, 1., required],
+        [par, turnout, affiliated, required],
+        [1e-6, 1., 1., 1.],
+    ]);
     let coalition_holds_blocking_veto_power = spec.institutional_coalition_holding_million_yuan
         >= minimum_blocking_veto_principal_million_yuan;
-    let credit_floor_haircut_per_100_yuan =
-        spec.secured_bond_floor_per_100_yuan - spec.post_release_unsecured_bond_floor_per_100_yuan;
+    let before = spec.secured_bond_floor_per_100_yuan;
+    let after = spec.post_release_unsecured_bond_floor_per_100_yuan;
+    let weight = spec.cb_bond_floor_sensitivity_weight;
+    let fee = spec.offered_cash_consent_fee_per_100_yuan;
+    let reset = spec.offered_concessional_reset_option_gain_per_100_yuan;
+    let credit_floor_haircut_per_100_yuan = cash_products([[before], [-after]]);
     let expected_cb_price_drop_from_collateral_release_yuan =
-        credit_floor_haircut_per_100_yuan * spec.cb_bond_floor_sensitivity_weight;
-    let total_offered_compensation_per_100_yuan = spec.offered_cash_consent_fee_per_100_yuan
-        + spec.offered_concessional_reset_option_gain_per_100_yuan;
-    let break_even_consent_fee_per_100_yuan = (expected_cb_price_drop_from_collateral_release_yuan
-        - spec.offered_concessional_reset_option_gain_per_100_yuan)
-        .max(0.0);
-    let net_holder_value_change_per_100_yuan = total_offered_compensation_per_100_yuan
-        - expected_cb_price_drop_from_collateral_release_yuan;
+        cash_products([[before, weight], [-after, weight]]);
+    let total_offered_compensation_per_100_yuan = cash_products([[fee], [reset]]);
+    let break_even_consent_fee_per_100_yuan =
+        cash_products([[before, weight], [-after, weight], [-reset, 1.]]).max(0.);
+    let net_holder_value_change_per_100_yuan =
+        cash_products([[fee, 1.], [reset, 1.], [after, weight], [-before, weight]]);
     let rational_to_vote_in_favor = net_holder_value_change_per_100_yuan >= 0.0;
     let report = CbBondholderMeetingCollateralReleaseAndConsentFeeReport {
         eligible_non_affiliated_principal_million_yuan,
@@ -1080,7 +1030,7 @@ pub fn evaluate_cb_bondholder_meeting_collateral_release_and_consent_fee(
         net_holder_value_change_per_100_yuan,
         rational_to_vote_in_favor,
     };
-    if [
+    if !all_finite(&[
         report.eligible_non_affiliated_principal_million_yuan,
         report.expected_present_voting_principal_million_yuan,
         report.minimum_blocking_veto_principal_million_yuan,
@@ -1089,10 +1039,7 @@ pub fn evaluate_cb_bondholder_meeting_collateral_release_and_consent_fee(
         report.total_offered_compensation_per_100_yuan,
         report.break_even_consent_fee_per_100_yuan,
         report.net_holder_value_change_per_100_yuan,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "non-finite cb bondholder meeting collateral release and consent fee report".into(),
         ));
@@ -1128,7 +1075,7 @@ impl CbPreListingShareholderEquityBridgeLoanAndBlockExitSpec {
         negotiated_block_trade_discount_bps: f64,
         fraction_exited_via_block_trade: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let priority_allotment_par_million_yuan =
             (ctx.contract.state.outstanding_principal * 0.30).clamp(5.0, 10_000.0);
         let theoretical_unconstrained_listing_price_yuan =
@@ -1169,19 +1116,7 @@ pub struct CbPreListingShareholderEquityBridgeLoanAndBlockExitReport {
 pub fn evaluate_cb_pre_listing_shareholder_equity_bridge_loan_and_block_exit(
     spec: &CbPreListingShareholderEquityBridgeLoanAndBlockExitSpec,
 ) -> Result<CbPreListingShareholderEquityBridgeLoanAndBlockExitReport, crate::errors::CcbError> {
-    let valid = [
-        spec.priority_allotment_par_million_yuan,
-        spec.bridge_loan_funded_fraction,
-        spec.bridge_loan_daily_interest_bps,
-        spec.bridge_upfront_arrangement_fee_bps,
-        spec.theoretical_unconstrained_listing_price_yuan,
-        spec.secondary_market_depth_million_yuan_per_100bps,
-        spec.negotiated_block_trade_discount_bps,
-        spec.fraction_exited_via_block_trade,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (5.0..=10_000.0).contains(&spec.priority_allotment_par_million_yuan)
+    let valid = (5.0..=10_000.0).contains(&spec.priority_allotment_par_million_yuan)
         && (0.0..=0.95).contains(&spec.bridge_loan_funded_fraction)
         && (0.5..=30.0).contains(&spec.bridge_loan_daily_interest_bps)
         && (0.0..=200.0).contains(&spec.bridge_upfront_arrangement_fee_bps)
@@ -1244,7 +1179,7 @@ pub fn evaluate_cb_pre_listing_shareholder_equity_bridge_loan_and_block_exit(
         return_on_own_equity_capital_bps,
         optimal_block_exit_share_fraction,
     };
-    if [
+    if !all_finite(&[
         report.bridge_loan_principal_million_yuan,
         report.total_bridge_financing_cost_million_yuan,
         report.break_even_cb_listing_price_yuan,
@@ -1256,10 +1191,7 @@ pub fn evaluate_cb_pre_listing_shareholder_equity_bridge_loan_and_block_exit(
         report.net_allotment_profit_after_bridge_cost_million_yuan,
         report.return_on_own_equity_capital_bps,
         report.optimal_block_exit_share_fraction,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "non-finite cb pre listing shareholder equity bridge loan and block exit report".into(),
         ));
@@ -1305,8 +1237,7 @@ impl CbBondholderMeetingQuorumProxySolicitationAndCovenantWaiverSpec {
         statutory_quorum_voting_par_ratio: f64,
         put_fallback_payout_per_100: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             outstanding_cb_par_million_yuan: ctx
                 .contract
@@ -1361,24 +1292,7 @@ pub fn evaluate_cb_bondholder_meeting_quorum_proxy_solicitation_and_covenant_wai
                 .into(),
         )
     };
-    let valid = [
-        spec.outstanding_cb_par_million_yuan,
-        spec.affiliated_holder_par_fraction,
-        spec.institutional_non_affiliated_par_fraction,
-        spec.institutional_attendance_rate,
-        spec.baseline_retail_attendance_rate,
-        spec.proxy_solicitation_retail_turnout_boost,
-        spec.consent_fee_per_100_yuan,
-        spec.baseline_institutional_yes_rate,
-        spec.consent_fee_yes_sensitivity_per_yuan,
-        spec.retail_yes_rate,
-        spec.statutory_quorum_voting_par_ratio,
-        spec.post_waiver_continuation_value_per_100,
-        spec.put_fallback_payout_per_100,
-    ]
-    .iter()
-    .all(|v| v.is_finite())
-        && (10.0..=100_000.0).contains(&spec.outstanding_cb_par_million_yuan)
+    let valid = (10.0..=100_000.0).contains(&spec.outstanding_cb_par_million_yuan)
         && (0.0..=0.80).contains(&spec.affiliated_holder_par_fraction)
         && (0.0..=1.0).contains(&spec.institutional_non_affiliated_par_fraction)
         && spec.affiliated_holder_par_fraction + spec.institutional_non_affiliated_par_fraction
@@ -1454,7 +1368,7 @@ pub fn evaluate_cb_bondholder_meeting_quorum_proxy_solicitation_and_covenant_wai
         issuer_total_consent_fee_cost_million_yuan,
         resolved_bondholder_value_per_100,
     };
-    if ![
+    if !all_finite(&[
         report.eligible_non_affiliated_voting_par_million_yuan,
         report.attending_voting_par_million_yuan,
         report.attending_quorum_ratio,
@@ -1462,10 +1376,7 @@ pub fn evaluate_cb_bondholder_meeting_quorum_proxy_solicitation_and_covenant_wai
         report.affirmative_share_of_attending_par,
         report.issuer_total_consent_fee_cost_million_yuan,
         report.resolved_bondholder_value_per_100,
-    ]
-    .iter()
-    .all(|v| v.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)
@@ -1503,7 +1414,7 @@ pub fn evaluate_cb_exchange_regulatory_inquiry_letter_and_clause_proposal_withdr
     CbExchangeRegulatoryInquiryLetterAndClauseProposalWithdrawalReport,
     crate::errors::CcbError,
 > {
-    if [
+    if !all_finite(&[
         spec.pre_proposal_cb_price_per_100,
         spec.post_proposal_euphoria_cb_price_per_100,
         spec.proposed_reset_depth_fraction_of_max,
@@ -1512,10 +1423,7 @@ pub fn evaluate_cb_exchange_regulatory_inquiry_letter_and_clause_proposal_withdr
         spec.conditional_withdrawal_or_veto_prob_given_inquiry,
         spec.baseline_agm_veto_prob_without_inquiry,
         spec.withdrawal_governance_discount_per_100,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || !(70.0..=250.0).contains(&spec.pre_proposal_cb_price_per_100)
+    ]) || !(70.0..=250.0).contains(&spec.pre_proposal_cb_price_per_100)
         || spec.post_proposal_euphoria_cb_price_per_100 < spec.pre_proposal_cb_price_per_100
         || spec.post_proposal_euphoria_cb_price_per_100 > 350.0
         || !(0.0..=1.0).contains(&spec.proposed_reset_depth_fraction_of_max)

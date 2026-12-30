@@ -207,6 +207,78 @@ fn orea_desk_simd_cg_xva_has_bounded_constant_chunk_tape_ops() {
 }
 
 #[test]
+fn standalone_desks_respect_frame_count_and_plain_output() {
+    let bin = env!("CARGO_BIN_EXE_ql-terminal");
+    for (count, expected) in [("0", 0), ("2", 2)] {
+        let output = Command::new(bin)
+            .args(["--plain", "--desk", "FRTB-QCCP", "--frames", count])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let frames = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(frames.matches("SCENARIO: NORMAL").count(), expected);
+        assert!(!frames.contains('\x1b'));
+        assert_eq!(frames.is_empty(), expected == 0);
+    }
+
+    let snapshot = Command::new(bin)
+        .args(["--plain", "--desk", "FRTB-QCCP", "--snapshot"])
+        .output()
+        .unwrap();
+    assert!(snapshot.status.success());
+    let snap_frames = String::from_utf8(snapshot.stdout).unwrap();
+    assert_eq!(snap_frames.matches("SCENARIO:").count(), 6);
+    for scenario in [
+        ScenarioKind::Normal,
+        ScenarioKind::RatesPlus50Bp,
+        ScenarioKind::CurveInversion,
+        ScenarioKind::EquityCrashMinus15Pct,
+        ScenarioKind::CreditWideningPlus100Bp,
+        ScenarioKind::StagflationPlus150Bp,
+    ] {
+        assert_eq!(
+            snap_frames
+                .matches(&format!("SCENARIO: {}", scenario.label()))
+                .count(),
+            1
+        );
+    }
+
+    let bad = Command::new(bin).args(["--unknown-flag"]).output().unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_reports_non_unicode_arguments() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let bin = env!("CARGO_BIN_EXE_ql-terminal");
+    let bad = Command::new(bin)
+        .arg("--desk")
+        .arg(OsStr::from_bytes(b"\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("Usage:"));
+}
+
+#[test]
+fn cli_handles_closed_help_output() {
+    let bin = env!("CARGO_BIN_EXE_ql-terminal");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let closed = Command::new(bin)
+        .arg("--help")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert!(closed.status.success(), "{closed:?}");
+    assert!(closed.stderr.is_empty());
+}
+
+#[test]
 fn binary_supports_desk_and_scenario_flags_end_to_end() {
     let bin = env!("CARGO_BIN_EXE_ql-terminal");
 
@@ -237,6 +309,60 @@ fn binary_supports_desk_and_scenario_flags_end_to_end() {
     assert!(stdout_desk.contains("SCENARIO: CREDIT +100BP"));
     assert!(stdout_desk.is_ascii());
     assert!(!stdout_desk.contains("NaN") && !stdout_desk.contains("inf"));
+}
+
+#[test]
+fn overnight_futures_track_the_rate_twist_at_each_maturity_boundary() {
+    use ql_curves::{FixingPolicy, IndexFixings, RateIndex};
+    use ql_instruments::{
+        DatedOvernightFuture, DatedOvernightFutureRateHelper, OvernightFutureConvexity,
+        SofrFutureTenor,
+    };
+    use ql_portfolio::MultiCurveInstrument;
+    use ql_time::{DayCounter, Frequency};
+    use std::sync::Arc;
+
+    let future = DatedOvernightFuture::sofr(2030, 6, SofrFutureTenor::Quarterly).unwrap();
+    let end = future.maturity_date();
+    let index = Arc::new(RateIndex::sofr());
+    // The scenario uses ACT/365F to maturity, independent of ACT/360 coupon accrual.
+    for (days, shift) in [(456, 0.01), (457, 0.004), (912, 0.004), (913, -0.0025)] {
+        let start = end.add_days(-days);
+        let helper = DatedOvernightFutureRateHelper::try_with_policy(
+            future.clone(),
+            start,
+            Arc::new(IndexFixings::empty(&index)),
+            FixingPolicy::default(),
+            DayCounter::Act365Fixed,
+            95.25,
+            OvernightFutureConvexity::Constant(0.),
+        )
+        .unwrap();
+        let mut desk = InstitutionalOreaDesk::with_scenario(ScenarioKind::CurveInversion);
+        let market = desk.base_market_mut();
+        market.ref_date = start;
+        let usd = &mut market.curve_groups[0];
+        usd.instruments[0] = MultiCurveInstrument::OisSwap {
+            curve_idx: 0,
+            start,
+            end,
+            frequency: Frequency::Annual,
+            day_counter: DayCounter::Act360,
+        };
+        usd.instruments[1] = MultiCurveInstrument::OvernightFuture {
+            curve_idx: 0,
+            helper,
+        };
+        usd.quotes[..2].copy_from_slice(&[0.0475, 95.25]);
+        let check = |market: ql_portfolio::MultiCurveMarketSnapshot, bump| {
+            let quotes = &market.curve_groups[0].quotes;
+            assert_eq!(quotes[0], 0.0475 + bump);
+            assert_eq!(quotes[1], 95.25 - 100. * bump);
+        };
+        check(desk.scenario_market(), shift);
+        desk.set_scenario(ScenarioKind::RatesPlus50Bp);
+        check(desk.scenario_market(), 0.005);
+    }
 }
 
 #[test]

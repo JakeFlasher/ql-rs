@@ -1,15 +1,19 @@
 //! Prepared finite-grid collateral/hedge proposals. Bounds certify the rounded
 //! binary64 program, not a continuous optimum. IM and market capital are labelled proxies.
 
-use crate::cb_ascot_xva::capital_margin_bnb::CapitalCertifiedIntervalV15 as Interval;
+use crate::cb_ascot_xva::capital_margin_bnb::{
+    CapitalCertifiedIntervalV15 as Interval, attribute_capital,
+};
 use crate::cb_ascot_xva::curve_quote::scheduled_helper_residual_v16;
 use crate::cb_ascot_xva::curve_quote::*;
-use ql_ad::{Dual2, Real};
+use crate::cb_ascot_xva::qccp_clearing_frtb_bnb::same_jet;
+use ql_ad::{Dual2, Real, ScaledJetCoeff};
 use ql_curves::YieldTermStructure;
+use ql_math::sample_moments::OrderedRiskSum;
 use ql_time::Date;
 use ql_xva::sa_ccr_capital::RegulatoryProfileV15;
 use ql_xva::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Add, Div, Mul, Sub};
 
 pub const SA_CVA_OUTPUT_NAMES_V16: [&str; 15] = [
@@ -113,13 +117,17 @@ impl SaCvaAnalyticValueV16 {
         }])
     }
     fn evaluate<T: Real>(&self, states: &[T]) -> ResultV16<T> {
-        let mut value = T::zero();
+        let mut sum = OrderedRiskSum::default();
         for term in &self.0 {
+            if !term.coefficient.is_finite() {
+                return Err(invalid("analytic term"));
+            }
             let mut product = T::from_f64(term.coefficient);
             for &(i, power) in &term.powers {
-                let state = *states
-                    .get(i)
-                    .ok_or_else(|| invalid("unknown analytic state"))?;
+                if i >= states.len() || power.unsigned_abs() > 16 {
+                    return Err(invalid("analytic term"));
+                }
+                let state = states[i];
                 if power < 0 && state.val() == 0.0 {
                     return Err(invalid("singular analytic primitive"));
                 }
@@ -129,8 +137,9 @@ impl SaCvaAnalyticValueV16 {
                 }
                 product = if power < 0 { product / p } else { product * p };
             }
-            value += product;
+            sum.add(product);
         }
+        let value = sum.value();
         if value.all_lanes_finite() {
             Ok(value)
         } else {
@@ -154,6 +163,7 @@ pub struct SaCvaLegalSetV16 {
     pub mpor_years: f64,
     pub threshold: f64,
     pub mta: f64,
+    /// Signed net independent collateral held, positive for receipts.
     pub nica: f64,
     pub collateral_cap: f64,
 }
@@ -163,6 +173,7 @@ pub struct SaCvaUnitV16Model {
     pub legal_set: String,
     pub lots: u32,
     pub face: f64,
+    /// Remaining trade maturity in years.
     pub maturity: f64,
     pub asset_class: SaCcrAssetClass,
     pub is_long: bool,
@@ -178,7 +189,10 @@ pub struct SaCvaUnitV16Model {
 pub struct SaCvaHedgeTradeV16 {
     pub trade_id: String,
     /// Provider unit: carries CCR, accounting CVA/DVA and margin even when recognized.
+    /// Negative lots reverse MTM, direction and sensitivities. Fees, market RWA
+    /// and the supplied per-lot accounting CVA/DVA remain gross.
     pub provider_unit: String,
+    /// Factors outside the hedge designation require zero coefficients, even at zero lots.
     pub sensitivities: Vec<(String, SaCvaAnalyticValueV16)>,
     pub execution_pv_per_lot: SaCvaAnalyticValueV16,
     pub index: Option<SaCvaIndexSpecV16>,
@@ -200,6 +214,10 @@ pub struct SaCvaCollateralAssetV16 {
     pub reusable: bool,
     pub nfra_annex7_eligible: bool,
     pub eligible_sets: Vec<String>,
+    /// For unmargined Basel sets, use the longest live derivative maturity
+    /// at 250 business days per year, retaining fractional days. An empty set
+    /// uses the supplied remargin interval. Both horizons are capped at 250
+    /// business days and the combined security and FX haircut at 100%.
     pub terms: CollateralTermsV16,
     pub price_reporting: SaCvaAnalyticValueV16,
     pub protection_method: SaCvaProtectionMethodV16,
@@ -221,6 +239,8 @@ pub struct SaCvaTransformationV16 {
     pub input_per_unit: f64,
     pub output_per_unit: f64,
     pub provider_unit: String,
+    /// Cash received per upgrade in the financing provider's CSA currency,
+    /// expressed in reporting units. The output asset tracks inventory separately.
     pub financing_principal: f64,
     pub funding_and_fee_pv: SaCvaAnalyticValueV16,
     pub max_units: u32,
@@ -424,17 +444,77 @@ struct Numbers<T: Real> {
     route_cost: T,
     unallocated_market: T,
 }
+#[derive(Clone, Copy, Debug)]
+struct Financing {
+    input: usize,
+    output: usize,
+    provider: usize,
+    limit: u32,
+    recognized_cash: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PostingFactor {
+    base: f64,
+    /// Combined security and FX haircut to scale for an unmargined Basel set.
+    ten_day: f64,
+}
+
 #[derive(Clone, Debug)]
 struct Layout {
     unit_sets: Vec<usize>,
+    ba_counterparties: Vec<Vec<usize>>,
     hedge_units: Vec<usize>,
     bundles: Vec<Vec<(usize, usize, f64)>>,
-    transform: Option<(usize, usize, usize)>,
+    transform: Option<Financing>,
     route: Option<(usize, usize)>,
-    collateral_factors: Vec<Vec<f64>>,
+    collateral_factors: Vec<Vec<PostingFactor>>,
     radices: [usize; 6],
     total: usize,
 }
+
+impl Layout {
+    // CRE52.10 FAQ1 and CRE22.59. At a leaf each quantity has identical endpoints.
+    fn posting_range(
+        &self,
+        c: &SaCvaCollateralContextV16,
+        a: usize,
+        s: usize,
+        quantities: impl Iterator<Item = (f64, f64)>,
+    ) -> (f64, f64) {
+        let factor = self.collateral_factors[a][s];
+        if factor.ten_day == 0. {
+            return (factor.base, factor.base);
+        }
+        let terms = &c.assets[a].terms;
+        let extra = f64::from(terms.minimum_holding_period_business_days - 1);
+        let posted =
+            |days: f64| factor.base + (factor.ten_day * ((days + extra) / 10.).sqrt()).min(1.);
+        let empty = f64::from(terms.remargin_interval_business_days.min(250));
+        let mut shortest = empty;
+        let mut certain = None::<f64>;
+        let mut possible = 0_f64;
+        for (u, (lo, hi)) in quantities.enumerate() {
+            // With integral lots, a rounded interval inside (-1, 1) permits only zero.
+            if (lo > -1. && hi < 1.) || self.transform.is_some_and(|x| x.provider == u) {
+                continue;
+            }
+            let days = c.units[u].maturity.min(1.) * 250.;
+            if lo > 0. || hi < 0. {
+                certain = Some(certain.map_or(days, |t| t.max(days)));
+            }
+            shortest = shortest.min(days);
+            possible = possible.max(days);
+        }
+        if let Some(minimum) = certain {
+            (posted(minimum), posted(possible))
+        } else {
+            // Any subset may remain live, including an empty netting set.
+            (posted(shortest), posted(empty.max(possible)))
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PreparedSaCvaCollateralGridV16<const Q: usize> {
     spec: SaCvaCollateralBnbSpecV16<Q>,
@@ -612,12 +692,18 @@ fn states<const Q: usize>(c: &SaCvaCollateralContextV16) -> ResultV16<Vec<Dual2<
     Ok(states)
 }
 fn numbers<T: Real>(c: &SaCvaCollateralContextV16, states: &[T]) -> ResultV16<Numbers<T>> {
-    let sens = |values: &[(String, SaCvaAnalyticValueV16)]| -> ResultV16<Vec<T>> {
+    let sens = |values: &[(String, SaCvaAnalyticValueV16)], hedge: Option<&SaCvaHedgeV16>| {
         unique(values.iter().map(|x| x.0.as_str()))?;
         let mut out = vec![T::zero(); c.sa_cva.factors.len()];
         for (id, v) in values {
             let k = locate(id, c.sa_cva.factors.iter().map(|f| f.factor_id.as_str()))?;
             out[k] = v.evaluate(states)?;
+            if let Some(h) = hedge
+                && !h.allows_sensitivity(c.sa_cva.factors[k].risk_class)
+                && v.0.iter().any(|term| term.coefficient != 0.)
+            {
+                return Err(financial(SaCvaErrorV16::InvalidHedge(h.trade_id.clone())));
+            }
         }
         Ok(out)
     };
@@ -630,7 +716,7 @@ fn numbers<T: Real>(c: &SaCvaCollateralContextV16, states: &[T]) -> ResultV16<Nu
                 cva: u.accounting_cva.evaluate(states)?,
                 dva: u.accounting_dva.evaluate(states)?,
                 market: u.market_rwa.evaluate(states)?,
-                sensitivities: sens(&u.sensitivities)?,
+                sensitivities: sens(&u.sensitivities, None)?,
             })
         })
         .collect::<ResultV16<Vec<_>>>()?;
@@ -659,7 +745,8 @@ fn numbers<T: Real>(c: &SaCvaCollateralContextV16, states: &[T]) -> ResultV16<Nu
         hedge_sens: c
             .hedges
             .iter()
-            .map(|h| sens(&h.sensitivities))
+            .zip(&c.sa_cva.hedges)
+            .map(|(h, designation)| sens(&h.sensitivities, Some(designation)))
             .collect::<ResultV16<_>>()?,
         hedge_cost: c
             .hedges
@@ -705,10 +792,9 @@ impl<const Q: usize> Numbers<Dual2<Q>> {
     }
 }
 
-pub fn prepare_sa_cva_collateral_grid_v16<const Q: usize>(
-    spec: &SaCvaCollateralBnbSpecV16<Q>,
-) -> ResultV16<PreparedSaCvaCollateralGridV16<Q>> {
-    let c = &spec.context;
+fn prepare_layout<const Q: usize>(
+    c: &SaCvaCollateralContextV16,
+) -> ResultV16<(PreparedSaCvaV16, Layout)> {
     let e = &c.economics;
     if e.repriced_curvature {
         return Err(SaCvaCollateralErrorV16::UnsupportedDerivativeOrder);
@@ -778,7 +864,9 @@ pub fn prepare_sa_cva_collateral_grid_v16<const Q: usize>(
     {
         return Err(invalid("hedge/IM registry"));
     }
-    for s in &c.legal_sets {
+    let mut ba_counterparties = Vec::<Vec<usize>>::new();
+    let mut counterparty_index = BTreeMap::new();
+    for (i, s) in c.legal_sets.iter().enumerate() {
         if s.counterparty.is_empty()
             || s.own_party.is_empty()
             || s.governing_agreement.is_empty()
@@ -789,15 +877,22 @@ pub fn prepare_sa_cva_collateral_grid_v16<const Q: usize>(
                 s.mpor_years,
                 s.threshold,
                 s.mta,
-                s.nica,
                 s.collateral_cap,
             ]
             .iter()
             .any(|x| !finite_nonnegative(*x))
+            || !s.nica.is_finite()
             || (s.margined && s.mpor_years < 0.04)
         {
             return Err(invalid("legal CSA terms"));
         }
+        let cp = *counterparty_index
+            .entry(&s.counterparty)
+            .or_insert_with(|| {
+                ba_counterparties.push(Vec::new());
+                ba_counterparties.len() - 1
+            });
+        ba_counterparties[cp].push(i);
     }
     let unit_sets = c
         .units
@@ -828,28 +923,35 @@ pub fn prepare_sa_cva_collateral_grid_v16<const Q: usize>(
         })
         .collect::<ResultV16<Vec<_>>>()?;
     unique(c.hedges.iter().map(|h| h.provider_unit.as_str()))?;
-    let mut factors = vec![vec![0.0; c.legal_sets.len()]; c.assets.len()];
+    let haircuts = |asset: &SaCvaCollateralAssetV16, set: &SaCvaLegalSetV16| {
+        let mut terms = asset.terms.clone();
+        terms.exposure_currency = set.currency.clone();
+        supervisory_collateral_haircuts_v16(e.collateral_profile, &terms).map_err(financial)
+    };
+    let mut factors = vec![vec![PostingFactor::default(); c.legal_sets.len()]; c.assets.len()];
     for (a, asset) in c.assets.iter().enumerate() {
         if asset.owner.is_empty()
             || asset.custodian.is_empty()
             || !finite_nonnegative(asset.inventory)
             || !finite_nonnegative(asset.encumbered)
             || asset.encumbered > asset.inventory
+            || !finite_nonnegative(asset.protection_original_years)
+            || !finite_nonnegative(asset.protection_residual_years)
+            || asset.protection_residual_years > asset.protection_original_years
             || asset
                 .termination_years
                 .is_some_and(|t| !finite_nonnegative(t))
         {
-            return Err(invalid("inventory ownership/encumbrance"));
+            return Err(invalid(
+                "inventory ownership, encumbrance or protection maturity",
+            ));
         }
         unique(asset.eligible_sets.iter().map(String::as_str))?;
         for id in &asset.eligible_sets {
             locate(id, c.legal_sets.iter().map(|s| s.id.as_str()))?;
         }
         for (s, set) in c.legal_sets.iter().enumerate() {
-            let mut terms = asset.terms.clone();
-            terms.exposure_currency = set.currency.clone();
-            let haircut = supervisory_collateral_haircuts_v16(e.collateral_profile, &terms)
-                .map_err(financial)?;
+            let haircut = haircuts(asset, set)?;
             let residual = asset
                 .termination_years
                 .unwrap_or(asset.protection_residual_years)
@@ -862,16 +964,35 @@ pub fn prepare_sa_cva_collateral_grid_v16<const Q: usize>(
             )?;
             let eligible = asset.owner == set.own_party
                 && haircut.eligible
+                && maturity > 0.
                 && asset.eligible_sets.contains(&set.id)
                 && (e.collateral_profile != CollateralProfileV16::NfraOrder4_2023
                     || asset.nfra_annex7_eligible);
-            factors[a][s] = if eligible {
-                (1.0 - haircut.h_c - haircut.h_fx) * maturity
+            if !eligible {
+                continue;
+            }
+            let derivative = asset.protection_method == SaCvaProtectionMethodV16::DerivativeMargin;
+            let factor = &mut factors[a][s];
+            if derivative
+                && !set.margined
+                && e.collateral_profile == CollateralProfileV16::BaselIII2023
+            {
+                let terms = CollateralTermsV16 {
+                    exposure_currency: set.currency.clone(),
+                    remargin_interval_business_days: 1,
+                    minimum_holding_period_business_days: 10,
+                    ..asset.terms.clone()
+                };
+                let base = supervisory_collateral_haircuts_v16(e.collateral_profile, &terms)
+                    .map_err(financial)?;
+                factor.base = 1.;
+                factor.ten_day = base.h_c + base.h_fx;
             } else {
-                0.0
-            };
-            if factors[a][s] < 0.0 {
-                return Err(invalid("negative recognized collateral"));
+                if haircut.h_c + haircut.h_fx > 1.0 {
+                    return Err(invalid("collateral haircut exceeds the supported range"));
+                }
+                // CRE52.11 and CRE22.40 increase the exposure of the party posting assets.
+                factor.base = 1. + haircut.h_c + if derivative { haircut.h_fx } else { 0. };
             }
         }
     }
@@ -895,11 +1016,6 @@ pub fn prepare_sa_cva_collateral_grid_v16<const Q: usize>(
         let mut seen = BTreeSet::new();
         if choices.iter().any(|x| !seen.insert(x)) {
             return Err(invalid("duplicate integer choice"));
-        }
-    }
-    for (i, b) in d.collateral_bundles.iter().enumerate() {
-        if d.collateral_bundles[..i].contains(b) {
-            return Err(invalid("duplicate collateral decision"));
         }
     }
     let mut economic_bundles = BTreeSet::new();
@@ -952,7 +1068,25 @@ pub fn prepare_sa_cva_collateral_grid_v16<const Q: usize>(
         {
             return Err(invalid("transformation pledge/reuse"));
         }
-        Some((input, output, provider))
+        let s = unit_sets[provider];
+        let limit = if factors[input][s].base > 0.
+            && c.assets[input].protection_method == t.method
+            && c.assets[output].owner == c.legal_sets[s].own_party
+        {
+            t.max_units
+        } else {
+            0
+        };
+        // CRE22.43/46 applies a currency mismatch to the collateral received.
+        // The desk borrows cash and delivers the securities.
+        let fx = haircuts(&c.assets[input], &c.legal_sets[s])?.h_fx;
+        Some(Financing {
+            input,
+            output,
+            provider,
+            limit,
+            recognized_cash: t.financing_principal * (1. - fx),
+        })
     } else {
         if d.upgrade_units.iter().any(|x| *x != 0) {
             return Err(invalid("missing transformation"));
@@ -962,7 +1096,10 @@ pub fn prepare_sa_cva_collateral_grid_v16<const Q: usize>(
     let route = if let Some(r) = &c.novation {
         let u = locate(&r.unit, c.units.iter().map(|u| u.id.as_str()))?;
         let s = locate(&r.destination, c.legal_sets.iter().map(|s| s.id.as_str()))?;
-        if s == unit_sets[u] || hedge_units.contains(&u) || transform.is_some_and(|x| x.2 == u) {
+        if s == unit_sets[u]
+            || hedge_units.contains(&u)
+            || transform.is_some_and(|x| x.provider == u)
+        {
             return Err(invalid("novation template/source"));
         }
         Some((u, s))
@@ -984,45 +1121,11 @@ pub fn prepare_sa_cva_collateral_grid_v16<const Q: usize>(
         .iter()
         .try_fold(1usize, |a, b| a.checked_mul(*b))
         .ok_or_else(|| invalid("grid cardinality overflow"))?;
-    let values = states::<Q>(c)?;
-    let expressions = c
-        .units
-        .iter()
-        .flat_map(|u| [&u.mtm, &u.accounting_cva, &u.accounting_dva, &u.market_rwa])
-        .chain(
-            c.units
-                .iter()
-                .flat_map(|u| u.sensitivities.iter().map(|x| &x.1)),
-        )
-        .chain(
-            c.hedges
-                .iter()
-                .flat_map(|h| h.sensitivities.iter().map(|x| &x.1)),
-        )
-        .chain(c.hedges.iter().map(|h| &h.execution_pv_per_lot))
-        .chain(c.assets.iter().map(|a| &a.price_reporting))
-        .chain(c.transformation.iter().map(|t| &t.funding_and_fee_pv))
-        .chain(c.novation.iter().map(|r| &r.execution_pv_per_lot))
-        .chain([&e.unallocated_market_rwa]);
-    for expr in expressions {
-        for term in &expr.0 {
-            if !term.coefficient.is_finite()
-                || term
-                    .powers
-                    .iter()
-                    .any(|(i, p)| *i >= values.len() || p.unsigned_abs() > 16)
-            {
-                return Err(invalid("analytic term"));
-            }
-        }
-    }
-    let jets = numbers(c, &values)?;
-    let scalar = jets.primals();
-    let prepared = PreparedSaCvaCollateralGridV16 {
-        spec: spec.clone(),
+    Ok((
         sa,
-        layout: Layout {
+        Layout {
             unit_sets,
+            ba_counterparties,
             hedge_units,
             bundles,
             transform,
@@ -1031,6 +1134,26 @@ pub fn prepare_sa_cva_collateral_grid_v16<const Q: usize>(
             radices,
             total,
         },
+    ))
+}
+
+pub fn prepare_sa_cva_collateral_grid_v16<const Q: usize>(
+    spec: &SaCvaCollateralBnbSpecV16<Q>,
+) -> ResultV16<PreparedSaCvaCollateralGridV16<Q>> {
+    prepare_grid(&spec.context)
+}
+
+fn prepare_grid<const Q: usize>(
+    c: &SaCvaCollateralContextV16,
+) -> ResultV16<PreparedSaCvaCollateralGridV16<Q>> {
+    let (sa, layout) = prepare_layout::<Q>(c)?;
+    let values = states::<Q>(c)?;
+    let jets = numbers(c, &values)?;
+    let scalar = jets.primals();
+    let prepared = PreparedSaCvaCollateralGridV16 {
+        spec: SaCvaCollateralBnbSpecV16 { context: c.clone() },
+        sa,
+        layout,
         scalar,
         jets,
     };
@@ -1066,7 +1189,9 @@ pub struct SaCvaLegalNumbersV16 {
     pub ead: f64,
     pub ccr_rwa: f64,
     pub sft_exposure: f64,
+    /// Nonnegative haircut-adjusted amount posted by the desk, excluding NICA.
     pub collateral: f64,
+    /// Position quantities including the sign of each provider hedge.
     pub lots: Vec<f64>,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -1190,14 +1315,13 @@ impl<T: Real> Workspace<T> {
         }
     }
 }
-fn decode<const Q: usize>(p: &PreparedSaCvaCollateralGridV16<Q>, rank: usize) -> SaCvaDecisionV16 {
+fn decode(c: &SaCvaCollateralContextV16, l: &Layout, rank: usize) -> SaCvaDecisionV16 {
     let mut rem = rank;
     let mut indices = [0; 6];
     for i in (0..6).rev() {
-        indices[i] = rem % p.layout.radices[i];
-        rem /= p.layout.radices[i];
+        indices[i] = rem % l.radices[i];
+        rem /= l.radices[i];
     }
-    let c = p.context();
     let d = &c.domain;
     let hedge_lots = std::array::from_fn(|i| {
         [&d.single_name_lots, &d.index_lots, &d.market_lots][i]
@@ -1218,52 +1342,60 @@ fn decode<const Q: usize>(p: &PreparedSaCvaCollateralGridV16<Q>, rank: usize) ->
                 .as_ref()
                 .map_or(0.0, |t| t.input_per_unit + t.output_per_unit),
         novated_gross_face: f64::from(novation_lots)
-            * p.layout.route.map_or(0.0, |(u, _)| c.units[u].face),
+            * l.route.map_or(0.0, |(u, _)| c.units[u].face),
         hedge_gross_turnover: hedge_lots
             .iter()
             .enumerate()
             .map(|(i, x)| {
-                x.unsigned_abs() as f64
-                    * p.layout
-                        .hedge_units
-                        .get(i)
-                        .map_or(0.0, |u| c.units[*u].face)
+                x.unsigned_abs() as f64 * l.hedge_units.get(i).map_or(0.0, |u| c.units[*u].face)
             })
             .sum(),
     }
 }
-fn legal_state<T: Real, const Q: usize>(
-    p: &PreparedSaCvaCollateralGridV16<Q>,
+fn legal_state(
+    c: &SaCvaCollateralContextV16,
+    l: &Layout,
     d: &SaCvaDecisionV16,
-    w: &mut Workspace<T>,
+    quantities: &mut [Vec<f64>],
+    remaining: &mut [f64],
+    pledged: &mut [f64],
 ) -> bool {
-    let c = p.context();
-    for q in &mut w.quantities {
+    for q in &mut *quantities {
         q.fill(0.0);
     }
     for (i, u) in c.units.iter().enumerate() {
-        w.quantities[p.layout.unit_sets[i]][i] = f64::from(u.lots);
+        quantities[l.unit_sets[i]][i] = f64::from(u.lots);
     }
-    for (i, &u) in p.layout.hedge_units.iter().enumerate() {
-        w.quantities[p.layout.unit_sets[u]][u] = d.hedge_lots[i].unsigned_abs() as f64;
+    for (i, &u) in l.hedge_units.iter().enumerate() {
+        quantities[l.unit_sets[u]][u] = d.hedge_lots[i] as f64;
     }
     for (i, a) in c.assets.iter().enumerate() {
-        w.remaining[i] = a.inventory - a.encumbered;
-        w.pledged[i] = 0.0;
+        remaining[i] = a.inventory - a.encumbered;
+        pledged[i] = 0.0;
     }
-    if let Some((input, output, provider)) = p.layout.transform {
+    let mut exchange = None;
+    if let Some(Financing {
+        input,
+        output,
+        provider,
+        limit,
+        ..
+    }) = l.transform
+    {
         let t = c.transformation.as_ref().unwrap();
-        if d.upgrade_units > t.max_units {
+        if d.upgrade_units > limit {
             return false;
         }
         let n = f64::from(d.upgrade_units);
         let pledge = n * t.input_per_unit;
-        w.remaining[input] -= pledge;
-        w.pledged[input] += pledge;
-        w.remaining[output] += n * t.output_per_unit;
-        w.quantities[p.layout.unit_sets[provider]][provider] = n;
+        let received = n * t.output_per_unit;
+        exchange = Some([(input, -pledge), (output, received)]);
+        remaining[input] -= pledge;
+        pledged[input] += pledge;
+        remaining[output] += received;
+        quantities[l.unit_sets[provider]][provider] = n;
     }
-    if let Some((unit, dest)) = p.layout.route {
+    if let Some((unit, dest)) = l.route {
         let r = c.novation.as_ref().unwrap();
         if d.novation_lots > r.max_lots
             || d.novation_lots > c.units[unit].lots
@@ -1271,72 +1403,130 @@ fn legal_state<T: Real, const Q: usize>(
         {
             return false;
         }
-        w.quantities[p.layout.unit_sets[unit]][unit] -= f64::from(d.novation_lots);
-        w.quantities[dest][unit] += f64::from(d.novation_lots);
+        quantities[l.unit_sets[unit]][unit] -= f64::from(d.novation_lots);
+        quantities[dest][unit] += f64::from(d.novation_lots);
     }
-    for &(a, s, n) in &p.layout.bundles[d.indices[3]] {
+    let bundle = &l.bundles[d.indices[3]];
+    for &(a, s, n) in bundle {
         if n > 0.0
-            && (p.layout.collateral_factors[a][s] == 0.0
+            && (l.collateral_factors[a][s].base == 0.0
                 || c.assets[a].protection_method != SaCvaProtectionMethodV16::DerivativeMargin)
         {
             return false;
         }
-        w.remaining[a] -= n;
-        w.pledged[a] += n;
+        remaining[a] -= n;
+        pledged[a] += n;
     }
-    w.remaining.iter().all(|x| x.is_finite() && *x >= 0.0)
-        && w.pledged.iter().all(|x| x.is_finite())
+    // At an inventory boundary a rounded subtraction can lose either a
+    // pledge or a receipt. Resolve the sign from the original unit flows.
+    let roundoff = 4. * f64::EPSILON * (bundle.len() + 3) as f64;
+    for (i, left) in remaining.iter_mut().enumerate() {
+        let a = &c.assets[i];
+        if pledged[i] == 0. || left.abs() > roundoff * a.inventory.max(pledged[i]) {
+            continue;
+        }
+        let flows = [a.inventory, -a.encumbered]
+            .into_iter()
+            .chain(
+                exchange
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(j, x)| (i == j).then_some(x)),
+            )
+            .chain(
+                bundle
+                    .iter()
+                    .filter_map(|&(j, _, x)| (i == j).then_some(-x)),
+            );
+        *left = ql_xva::simm::exact_dot(flows.map(|x| (x, 1.)));
+    }
+    remaining.iter().all(|x| x.is_finite() && *x >= 0.0) && pledged.iter().all(|x| x.is_finite())
 }
 struct Leaf {
     delta_by_class: [f64; 6],
     vega_by_class: [f64; 6],
     nondiff: bool,
 }
+// Preserve the rounded leaf on ordinary inputs. Products of signed lots
+// need a single wide reduction when a hedge nearly cancels a position.
+fn net_sensitivity<T: Real>(terms: impl Iterator<Item = (T, f64)> + Clone) -> T {
+    let mut sum = OrderedRiskSum::default();
+    let mut peak = 0_f64;
+    for (x, lots) in terms.clone() {
+        let term = x * lots;
+        peak = peak.max(term.val().abs());
+        sum.add(term);
+    }
+    let value = sum.value();
+    if value.all_lanes_finite() && (peak == 0. || value.val().abs() > f64::EPSILON.sqrt() * peak) {
+        return value;
+    }
+    let terms: Vec<_> = terms
+        .map(|(x, lots)| (ScaledJetCoeff::from_f64(lots), [x]))
+        .collect();
+    T::sum_products(&terms)
+}
+
 fn margin_values<T: SensitivityImScalar, const Q: usize>(
     p: &PreparedSaCvaCollateralGridV16<Q>,
     n: &Numbers<T>,
     d: &SaCvaDecisionV16,
     w: &mut Workspace<T>,
     s: usize,
-) -> ResultV16<(T, bool)> {
+) -> ResultV16<(T, T, bool)> {
     let c = p.context();
     let e = &c.economics;
-    w.im.fill(T::zero());
     let mut sft = T::zero();
+    let mut sft_kink = false;
     for (u, unit) in c.units.iter().enumerate() {
         let lots = w.quantities[s][u];
         let numbers = &n.units[u];
         let trade = &mut w.sets[s].trades[u];
         trade.mtm = numbers.mtm * lots;
-        trade.notional = T::from_f64(unit.face * lots);
-        if p.layout.transform.is_some_and(|x| x.2 == u) {
+        trade.notional = T::from_f64(unit.face * lots.abs());
+        trade.is_long_primary = unit.is_long ^ (lots < 0.);
+        if let (Some(option), Some(template)) = (&mut trade.option_spec, &unit.option) {
+            option.is_bought = template.is_bought ^ (lots < 0.);
+        }
+        if let Some(loan) = p.layout.transform.filter(|x| x.provider == u) {
             trade.mtm = T::zero();
             trade.notional = T::zero();
             if lots > 0.0 {
-                let (a, _, _) = p.layout.transform.unwrap();
+                let a = loan.input;
                 let t = c.transformation.as_ref().unwrap();
-                sft = (T::from_f64(t.financing_principal * lots)
-                    - n.prices[a] * (t.input_per_unit * lots) * p.layout.collateral_factors[a][s])
-                    .max_val(T::zero());
+                let gap = n.prices[a]
+                    * (t.input_per_unit * lots)
+                    * p.layout.collateral_factors[a][s].base
+                    - T::from_f64(loan.recognized_cash * lots);
+                sft_kink = gap.val() == 0.;
+                sft = gap.max_val(T::zero());
             }
-        }
-        for (k, value) in numbers.sensitivities.iter().enumerate() {
-            w.im[k] += *value * lots;
         }
     }
-    for (h, &u) in p.layout.hedge_units.iter().enumerate() {
-        if p.layout.unit_sets[u] == s {
-            for (k, value) in n.hedge_sens[h].iter().enumerate() {
-                w.im[k] -= *value * (d.hedge_lots[h] as f64);
-            }
-        }
+    for (k, sens) in w.im.iter_mut().enumerate() {
+        let units = n
+            .units
+            .iter()
+            .zip(&w.quantities[s])
+            .map(|(u, &lots)| (u.sensitivities[k], lots));
+        let hedges = p
+            .layout
+            .hedge_units
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| p.layout.unit_sets[**u] == s)
+            .map(|(h, _)| (n.hedge_sens[h][k], -(d.hedge_lots[h] as f64)));
+        *sens = net_sensitivity(units.chain(hedges));
     }
     let im = match e.im_model.evaluate_netted(&w.im) {
         Ok(im) => im,
         Err(error) => return Err(financial(error)),
     };
-    w.outputs[10] += im.margin;
-    Ok((sft, im.status == SensitivityImStatus::AtKink))
+    Ok((
+        sft,
+        im.margin,
+        sft_kink || im.status == SensitivityImStatus::AtKink,
+    ))
 }
 
 // Keep large checked CCR/IM reports out of the SA replay's debug stack frame.
@@ -1349,19 +1539,25 @@ fn legal_values<T: SensitivityImScalar, const Q: usize>(
 ) -> ResultV16<Option<bool>> {
     let c = p.context();
     let e = &c.economics;
-    let mut rc_total = T::zero();
+    let [mut rc_total, mut rwa_total, mut im_total] =
+        std::array::from_fn(|_| OrderedRiskSum::default());
     let mut nondiff = false;
-    for s in &mut w.sets {
-        s.collateral = T::zero();
-    }
-    for &(a, s, units) in &p.layout.bundles[d.indices[3]] {
-        w.sets[s].collateral += n.prices[a] * units * p.layout.collateral_factors[a][s];
-    }
+    let bundle = &p.layout.bundles[d.indices[3]];
     for (s, set) in c.legal_sets.iter().enumerate() {
-        if w.sets[s].collateral.val() > set.collateral_cap {
+        let mut posted = OrderedRiskSum::default();
+        for &(a, _, units) in bundle.iter().filter(|(_, si, _)| *si == s) {
+            let (factor, _) =
+                p.layout
+                    .posting_range(c, a, s, w.quantities[s].iter().map(|&q| (q, q)));
+            posted.add(n.prices[a] * units * factor);
+        }
+        let posted = posted.uncompensated_value();
+        if posted.val() > set.collateral_cap {
             return Ok(None);
         }
-        let (sft, im_nondiff) = margin_values(p, n, d, w, s)?;
+        w.sets[s].collateral = T::from_f64(set.nica) - posted;
+        let (sft, im, im_nondiff) = margin_values(p, n, d, w, s)?;
+        im_total.add(im);
         nondiff |= im_nondiff;
         let ccr = match try_compute_sa_ccr_ead_v16(&w.sets[s]) {
             Ok(ccr) => ccr,
@@ -1373,8 +1569,8 @@ fn legal_values<T: SensitivityImScalar, const Q: usize>(
             return Err(invalid("SA-CCR multiplier range"));
         }
         let rwa = (r.ead + sft) * set.ccr_risk_weight;
-        w.outputs[4] += rwa;
-        rc_total += r.rc;
+        rwa_total.add(rwa);
+        rc_total.add(r.rc);
         w.ba.counterparties[s].ead = r.ead + sft;
         if materialize {
             w.rows.push(SaCvaLegalNumbersV16 {
@@ -1386,12 +1582,14 @@ fn legal_values<T: SensitivityImScalar, const Q: usize>(
                 ead: r.ead.val(),
                 ccr_rwa: rwa.val(),
                 sft_exposure: sft.val(),
-                collateral: w.sets[s].collateral.val(),
+                collateral: posted.val(),
                 lots: w.quantities[s].clone(),
             });
         }
     }
-    w.outputs[2] = rc_total * e.funding_annuity;
+    w.outputs[2] = rc_total.uncompensated_value() * e.funding_annuity;
+    w.outputs[4] = rwa_total.uncompensated_value();
+    w.outputs[10] = im_total.uncompensated_value();
     Ok(Some(nondiff))
 }
 
@@ -1424,34 +1622,59 @@ fn book_values<T: Real, const Q: usize>(
 ) {
     let c = p.context();
     let out = &mut w.outputs;
-    out[8] = n.unallocated_market;
+    let [mut cva, mut dva, mut market, mut fees] =
+        std::array::from_fn(|_| OrderedRiskSum::default());
+    market.add(n.unallocated_market);
     // Same-counterparty novation conserves these source-order whole-book primitives.
-    for (u, unit) in c.units.iter().enumerate() {
+    let position = |u: usize| {
         let hedge = p.layout.hedge_units.iter().position(|i| *i == u);
         let lots = if let Some(h) = hedge {
-            d.hedge_lots[h].unsigned_abs() as f64
-        } else if p.layout.transform.is_some_and(|x| x.2 == u) {
+            d.hedge_lots[h] as f64
+        } else if p.layout.transform.is_some_and(|x| x.provider == u) {
             f64::from(d.upgrade_units)
         } else {
-            f64::from(unit.lots)
+            f64::from(c.units[u].lots)
         };
-        out[0] += n.units[u].cva * lots;
-        out[1] += n.units[u].dva * lots;
+        (hedge, lots)
+    };
+    for (u, values) in n.units.iter().enumerate() {
+        let (hedge, lots) = position(u);
+        let gross = lots.abs();
+        cva.add(values.cva * gross);
+        dva.add(values.dva * gross);
         if !hedge.is_some_and(|h| {
             c.sa_cva.hedges[h].recognition == SaCvaHedgeRecognitionV16::EligibleExternalWhole
         }) {
-            out[8] += n.units[u].market * lots;
+            market.add(values.market * gross);
         }
-        for (k, value) in n.units[u].sensitivities.iter().enumerate() {
-            w.cva[k] += *value * lots;
-        }
+    }
+    for (k, sens) in w.cva.iter_mut().enumerate() {
+        *sens = net_sensitivity(
+            n.units
+                .iter()
+                .enumerate()
+                .map(|(i, u)| (u.sensitivities[k], position(i).1)),
+        );
     }
     for (h, values) in n.hedge_sens.iter().enumerate() {
         for (k, &v) in values.iter().enumerate() {
             w.hedges[h * w.cva.len() + k] = v * (d.hedge_lots[h] as f64);
         }
-        out[12] += n.hedge_cost[h] * (d.hedge_lots[h].unsigned_abs() as f64);
+        fees.add(n.hedge_cost[h] * (d.hedge_lots[h].unsigned_abs() as f64));
     }
+    out[0] = cva.value();
+    out[1] = dva.value();
+    out[8] = market.value();
+    out[12] = fees.value();
+}
+
+// Keep the objective's caller-order cash while contracting offsetting risks.
+fn sum_components<T: Real>(terms: impl IntoIterator<Item = T>) -> T {
+    let mut total = OrderedRiskSum::default();
+    for x in terms {
+        total.add(x);
+    }
+    total.uncompensated_value()
 }
 
 fn finish_values<T: Real, const Q: usize>(
@@ -1462,16 +1685,26 @@ fn finish_values<T: Real, const Q: usize>(
 ) -> ResultV16<bool> {
     let e = &p.context().economics;
     let out = &mut w.outputs;
-    out[6] = match try_compute_ba_cva_capital(&w.ba) {
-        Ok(ba) => ba.report.k_reduced * DS_CVA_V16,
-        Err(error) => return Err(financial(error)),
+    let ba = try_compute_ba_cva_capital(&w.ba).map_err(financial)?.report;
+    // MAR50.14–15 discounts each set at its maturity, then diversifies across
+    // counterparties. Preserve the checked result when every set is distinct.
+    let reduced = if p.layout.ba_counterparties.len() == ba.scva_by_counterparty.len() {
+        ba.k_reduced
+    } else {
+        ql_xva::saccr::ba_cva_reduced_v16(
+            p.layout
+                .ba_counterparties
+                .iter()
+                .map(|sets| sum_components(sets.iter().map(|&i| ba.scva_by_counterparty[i]))),
+        )
     };
+    out[6] = reduced * DS_CVA_V16;
     out[3] = out[10] * e.im_funding_annuity;
-    out[9] = (out[4] + out[7] + out[8]) * e.capital_ratio;
+    out[9] = sum_components([out[4], out[7], out[8]]) * e.capital_ratio;
     out[11] = out[9] * e.discounted_hurdle_annuity;
     out[12] += n.route_cost * f64::from(d.novation_lots);
     out[13] = n.upgrade_cost * f64::from(d.upgrade_units);
-    out[14] = (((out[0] - out[1] + out[2]) + out[3]) + out[12]) + out[13] + out[11];
+    out[14] = sum_components([out[0], -out[1], out[2], out[3], out[12], out[13], out[11]]);
     if out.iter().any(|x| !x.all_lanes_finite()) {
         return Err(invalid("nonfinite financial leaf"));
     }
@@ -1488,11 +1721,17 @@ fn leaf<T: SensitivityImScalar, const Q: usize>(
     w: &mut Workspace<T>,
     materialize: bool,
 ) -> ResultV16<Option<Leaf>> {
-    if !legal_state(p, d, w) {
+    if !legal_state(
+        p.context(),
+        &p.layout,
+        d,
+        &mut w.quantities,
+        &mut w.remaining,
+        &mut w.pledged,
+    ) {
         return Ok(None);
     }
     w.outputs.fill(T::zero());
-    w.cva.fill(T::zero());
     w.hedges.fill(T::zero());
     w.rows.clear();
     let Some(nondiff) = legal_values(p, n, d, w, materialize)? else {
@@ -1791,17 +2030,22 @@ fn bound<const Q: usize>(
         quantities[l.unit_sets[i]][i] = I::point(f64::from(u.lots));
     }
     for (i, &u) in l.hedge_units.iter().enumerate() {
-        quantities[l.unit_sets[u]][u] = h[i].abs();
+        quantities[l.unit_sets[u]][u] = h[i];
     }
     for (left, a) in remaining.iter_mut().zip(&c.assets) {
-        *left = I::point(a.inventory - a.encumbered);
+        *left = I::point(a.inventory) - I::point(a.encumbered);
     }
     let mut infeasible = false;
-    if let Some((a, b, u)) = l.transform {
+    if let Some(Financing {
+        input: a,
+        output: b,
+        provider: u,
+        limit,
+        ..
+    }) = l.transform
+    {
         let t = c.transformation.as_ref().unwrap();
-        infeasible |= upgrade
-            .ends()
-            .is_some_and(|(lo, _)| lo > f64::from(t.max_units));
+        infeasible |= upgrade.ends().is_some_and(|(lo, _)| lo > f64::from(limit));
         remaining[a] = remaining[a] - upgrade * I::point(t.input_per_unit);
         remaining[b] = remaining[b] + upgrade * I::point(t.output_per_unit);
         quantities[l.unit_sets[u]][u] = upgrade;
@@ -1837,9 +2081,11 @@ fn bound<const Q: usize>(
             let mut v = z;
             for &(a, si, units) in &l.bundles[j] {
                 if si == s {
-                    v = v + I::point(n.prices[a])
-                        * I::point(units)
-                        * I::point(l.collateral_factors[a][s]);
+                    let lots = quantities[s]
+                        .iter()
+                        .map(|q| q.ends().unwrap_or((f64::NEG_INFINITY, f64::INFINITY)));
+                    let (lo, hi) = l.posting_range(c, a, s, lots);
+                    v = v + I::point(n.prices[a]) * I::point(units) * I::raw(lo, hi);
                 }
             }
             per_bundle = Some(per_bundle.map_or(v, |a: I| a.hull(v)));
@@ -1868,27 +2114,32 @@ fn bound<const Q: usize>(
         let mut mtm = z;
         for (u, unit) in n.units.iter().enumerate() {
             let lots = quantities[s][u];
-            if !l.transform.is_some_and(|x| x.2 == u) {
+            if !l.transform.is_some_and(|x| x.provider == u) {
                 mtm = mtm + I::point(unit.mtm) * lots;
             }
         }
 
-        let mut r = mtm - collateral[s];
+        let nica = I::point(set.nica);
+        let mut r = mtm - (nica - collateral[s]);
         if set.margined {
-            r = r.max(I::point(set.threshold) + I::point(set.mta) - I::point(set.nica));
+            // CRE52.2 selects by total EAD. Either RC can therefore enter FVA.
+            r = r
+                .max(I::point(set.threshold) + I::point(set.mta) - nica)
+                .min(mtm - nica);
         }
         let r = r.positive();
         let mut sft = z;
-        if let Some((a, _, u)) = l.transform
-            && l.unit_sets[u] == s
+        if let Some(loan) = l.transform
+            && l.unit_sets[loan.provider] == s
         {
+            let a = loan.input;
             let t = c.transformation.as_ref().unwrap();
             // This is identically zero at zero lots, matching the inactive branch.
-            sft = (I::point(t.financing_principal) * upgrade
-                - I::point(n.prices[a])
-                    * (I::point(t.input_per_unit) * upgrade)
-                    * I::point(l.collateral_factors[a][s]))
-            .positive();
+            sft = (I::point(n.prices[a])
+                * (I::point(t.input_per_unit) * upgrade)
+                * I::point(l.collateral_factors[a][s].base)
+                - I::point(loan.recognized_cash) * upgrade)
+                .positive();
         }
         // PFE is nonnegative; this remains a partial lower bound, not an upper bound.
         rc = rc + r;
@@ -1897,18 +2148,19 @@ fn bound<const Q: usize>(
     for (u, unit) in c.units.iter().enumerate() {
         let hedge = l.hedge_units.iter().position(|i| *i == u);
         let lots = if let Some(i) = hedge {
-            h[i].abs()
-        } else if l.transform.is_some_and(|x| x.2 == u) {
+            h[i]
+        } else if l.transform.is_some_and(|x| x.provider == u) {
             upgrade
         } else {
             I::point(f64::from(unit.lots))
         };
-        acva = acva + I::point(n.units[u].cva) * lots;
-        adva = adva + I::point(n.units[u].dva) * lots;
+        let gross = lots.abs();
+        acva = acva + I::point(n.units[u].cva) * gross;
+        adva = adva + I::point(n.units[u].dva) * gross;
         if !hedge.is_some_and(|h| {
             c.sa_cva.hedges[h].recognition == SaCvaHedgeRecognitionV16::EligibleExternalWhole
         }) {
-            market = market + I::point(n.units[u].market) * lots;
+            market = market + I::point(n.units[u].market) * gross;
         }
         for (k, &value) in n.units[u].sensitivities.iter().enumerate() {
             cva[k] = cva[k] + I::point(value) * lots;
@@ -1972,29 +2224,6 @@ pub(super) fn tie_cmp(
         .then_with(|| a.hedge_gross_turnover.total_cmp(&b.hedge_gross_turnover))
         .then_with(|| a.rank.cmp(&b.rank))
 }
-fn allocate(total: f64, weights: &[f64]) -> Vec<f64> {
-    if weights.is_empty() {
-        return vec![];
-    }
-    let max = weights.iter().copied().fold(0.0, f64::max);
-    let scaled: Vec<_> = weights
-        .iter()
-        .map(|x| if max > 0.0 { x / max } else { 1.0 })
-        .collect();
-    let sum: f64 = scaled.iter().sum();
-    let mut left = total;
-    let mut out = Vec::new();
-    for (i, w) in scaled.iter().enumerate() {
-        let amount = if i + 1 == weights.len() {
-            left
-        } else {
-            (total * (*w / sum)).min(left)
-        };
-        out.push(amount);
-        left -= amount;
-    }
-    out
-}
 fn replay<const Q: usize>(
     p: &PreparedSaCvaCollateralGridV16<Q>,
     d: SaCvaDecisionV16,
@@ -2020,20 +2249,20 @@ fn materialize_winner<const Q: usize>(
         .map(|q| {
             q.iter()
                 .zip(&p.scalar.units)
-                .map(|(lots, u)| lots * u.cva)
+                .map(|(lots, u)| lots.abs() * u.cva)
                 .sum()
         })
         .collect();
-    let cva_rwa = allocate(work.outputs[7].val, &standalone);
-    let market_rwa = allocate(work.outputs[8].val, &standalone);
+    let cva_rwa = attribute_capital(work.outputs[7].val, &standalone, &standalone);
+    let market_rwa = attribute_capital(work.outputs[8].val, &standalone, &standalone);
     let bases: Vec<_> = work
         .rows
         .iter()
         .enumerate()
         .map(|(i, r)| r.ccr_rwa + cva_rwa[i] + market_rwa[i])
         .collect();
-    let capitals = allocate(work.outputs[9].val, &bases);
-    let kva = allocate(work.outputs[11].val, &capitals);
+    let capitals = attribute_capital(work.outputs[9].val, &bases, &bases);
+    let kva = attribute_capital(work.outputs[11].val, &capitals, &capitals);
     let attribution = work
         .rows
         .iter()
@@ -2151,7 +2380,7 @@ fn solve<const Q: usize>(
         }
         for rank in box_ranks(p.layout.radices, ranges) {
             priced += 1;
-            let d = decode(p, rank);
+            let d = decode(p.context(), &p.layout, rank);
             if leaf(p, &p.scalar, &d, &mut work, false)?.is_some() {
                 let value = work.outputs[14];
                 lower = Some(lower.map_or(value, |x| x.min(value)));
@@ -2219,7 +2448,7 @@ fn finish_report<const Q: usize>(
         search_domain_lower_bound: lower,
         incumbent_enclosure,
     };
-    report.validate()?;
+    report.validate_layout(&p.layout)?;
     Ok(report)
 }
 pub fn solve_sa_cva_collateral_exhaustive_v16<const Q: usize>(
@@ -2238,9 +2467,35 @@ fn near(a: f64, b: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= 2e-10 * (1.0 + a.abs().max(b.abs()))
 }
 impl<const Q: usize> SaCvaCollateralReportV16<Q> {
+    /// Check search accounting and reprice the selected decision against the
+    /// recorded inputs. This does not repeat the search for ties or a better leaf.
     pub fn validate(&self) -> ResultV16<()> {
-        if self.priced_leaves.checked_add(self.pruned_leaves) != Some(self.searched_prefix)
+        let p = prepare_grid::<Q>(&self.context)?;
+        self.validate_layout(&p.layout)?;
+        if let Some(w) = &self.winner {
+            let decision = decode(&self.context, &p.layout, w.decision.rank);
+            let expected = replay(&p, decision, w.decision_tie)?;
+            // Dual2 equality compares only primals.
+            if expected.as_ref() != w
+                || !expected
+                    .outputs
+                    .iter()
+                    .zip(&w.outputs)
+                    .all(|(a, b)| same_jet(a, b))
+            {
+                return Err(invalid("winner differs from selected decision"));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_layout(&self, layout: &Layout) -> ResultV16<()> {
+        if self.full_cardinality != layout.total
+            || self.priced_leaves.checked_add(self.pruned_leaves) != Some(self.searched_prefix)
             || self.searched_prefix > self.full_cardinality
+            // Only internal nodes are bounded. No singleton can be pruned.
+            || self.uncertified_nodes > self.searched_prefix.saturating_sub(1)
+            || self.pruned_leaves == 1
             || self.context.quotes.len() != Q
             || self.model_scope != SA_CVA_MODEL_SCOPE_V16
             || self.proof_scope != SA_CVA_PROOF_SCOPE_V16
@@ -2260,14 +2515,23 @@ impl<const Q: usize> SaCvaCollateralReportV16<Q> {
         if let Some(w) = &self.winner {
             let v: [f64; 15] = std::array::from_fn(|i| w.outputs[i].val);
             let e = &self.context.economics;
-            let identities_hold = |v: [f64; 15]| {
+            let identities_hold = |v: [f64; 15], derivative: bool| {
+                let sum = |terms: &[f64]| {
+                    if derivative {
+                        ql_xva::simm::exact_dot(terms.iter().map(|&x| (x, 1.)))
+                    } else {
+                        terms.iter().fold(0., |s, &x| s + x)
+                    }
+                };
                 near(v[7], 12.5 * v[5])
-                    && near(v[9], e.capital_ratio * (v[4] + v[7] + v[8]))
+                    && near(v[9], e.capital_ratio * sum(&[v[4], v[7], v[8]]))
                     && near(v[11], e.discounted_hurdle_annuity * v[9])
                     && near(v[3], e.im_funding_annuity * v[10])
-                    && near(v[14], v[0] - v[1] + v[2] + v[3] + v[12] + v[13] + v[11])
+                    && near(v[14], sum(&[v[0], -v[1], v[2], v[3], v[12], v[13], v[11]]))
             };
             if w.decision.rank >= self.searched_prefix
+                || self.priced_leaves == 0
+                || (w.decision_tie && self.priced_leaves < 2)
                 || w.outputs.iter().any(|j| {
                     !j.all_lanes_finite()
                         || (0..Q).any(|a| (0..Q).any(|b| !near(j.d2[a][b], j.d2[b][a])))
@@ -2276,7 +2540,7 @@ impl<const Q: usize> SaCvaCollateralReportV16<Q> {
                 || self
                     .search_domain_lower_bound
                     .is_none_or(|b| !b.is_finite() || b > v[14])
-                || !identities_hold(v)
+                || !identities_hold(v, false)
                 || v[9] > e.capital_cap
                 || v[10] > e.im_cap
             {
@@ -2290,16 +2554,6 @@ impl<const Q: usize> SaCvaCollateralReportV16<Q> {
                 return Err(invalid("missing attribution/inventory"));
             }
             if financial_values(w).iter().any(|x| !x.is_finite())
-                || [
-                    w.decision.transformed_gross_units,
-                    w.decision.novated_gross_face,
-                    w.decision.hedge_gross_turnover,
-                ]
-                .iter()
-                .any(|x| *x < 0.0)
-                || w.legal_sets.iter().any(|r| {
-                    r.lots.len() != self.context.units.len() || r.lots.iter().any(|x| *x < 0.0)
-                })
                 || w.unallocated_market.legal_set.is_some()
                 || w.sa_buckets.iter().any(|b| {
                     b.hedge_square_sum < 0.0 || b.capital < 0.0 || b.capped_sum.abs() > b.capital
@@ -2318,8 +2572,9 @@ impl<const Q: usize> SaCvaCollateralReportV16<Q> {
             }
             let j = &w.outputs;
             if (0..Q).any(|i| {
-                !identities_hold(std::array::from_fn(|k| j[k].d1[i]))
-                    || (0..Q).any(|l| !identities_hold(std::array::from_fn(|k| j[k].d2[i][l])))
+                !identities_hold(std::array::from_fn(|k| j[k].d1[i]), true)
+                    || (0..Q)
+                        .any(|l| !identities_hold(std::array::from_fn(|k| j[k].d2[i][l]), true))
             }) {
                 return Err(invalid("output jet decomposition"));
             }
@@ -2373,7 +2628,7 @@ impl<const Q: usize> SaCvaCollateralReportV16<Q> {
             {
                 return Err(invalid("attribution conservation"));
             }
-        } else if self.incumbent_enclosure.is_some() {
+        } else if self.incumbent_enclosure.is_some() || self.search_domain_lower_bound.is_some() {
             return Err(invalid("proof without incumbent"));
         }
         Ok(())
@@ -2466,7 +2721,7 @@ pub fn evaluate_sa_cva_collateral_decision_v16<const Q: usize>(
     if rank >= p.cardinality() {
         return Err(invalid("decision rank"));
     }
-    let d = decode(p, rank);
+    let d = decode(p.context(), &p.layout, rank);
     let mut w = Workspace::new(p);
     if leaf(p, &p.scalar, &d, &mut w, false)?.is_none() {
         return Ok(None);

@@ -2,6 +2,7 @@
 //! level, not by comparing the elapsed time of a direct conversion to one coupon.
 
 use ql_ad::{Real, TapeScope};
+use ql_math::ou_moments::{decay_ratio, log_ratio};
 use ql_time::{Date, DayCounter, Frequency};
 use thiserror::Error;
 
@@ -15,6 +16,21 @@ pub enum Compounding {
 }
 
 impl Compounding {
+    fn near_one_period<T: Real>(self, t: T) -> Option<f64> {
+        let Self::Compounded(freq) = self else {
+            return None;
+        };
+        let f = freq.periods_per_year() as f64;
+        (t.val().mul_add(f, -1.).abs() < 1e-5).then_some(f)
+    }
+
+    fn simple_over<T: Real>(self, t: T) -> bool {
+        self == Self::Simple
+            || matches!(self, Self::Compounded(f)
+            if t.val().mul_add(f.periods_per_year() as f64, -1.) == 0.
+                && !t.has_nonzero_derivative_lanes())
+    }
+
     pub fn frequency(self) -> Frequency {
         match self {
             Self::Simple | Self::Continuous => Frequency::NoFrequency,
@@ -126,6 +142,9 @@ impl<T: Real> InterestRate<T> {
         let r = self.rate;
         let (x, scale) = match self.compounding {
             Compounding::Continuous => return Ok(r),
+            Compounding::Simple if r.val() > 0. && (r.val() * t.val()).is_infinite() => {
+                return finite((r.ln() + t.ln()) / t);
+            }
             Compounding::Simple => (r * t, None),
             Compounding::Compounded(freq) => {
                 let f = freq.periods_per_year() as f64;
@@ -134,8 +153,10 @@ impl<T: Real> InterestRate<T> {
             _ => return Err(InterestRateError::MixedCompounding),
         };
         // r * log1p(x)/x retains the leading rate if x itself underflows.
-        if x.val().abs() < 1e-6 {
-            return finite(r * (T::one() + x * (x * (T::from_f64(1. / 3.) - x / 4.) - 0.5)));
+        if x.val().abs() < 1e-6
+            || scale.is_none() && t.has_nonzero_derivative_lanes() && x.val().abs() <= 0.25
+        {
+            return finite(r * log_ratio(x));
         }
         let log_base = match scale {
             Some(f) if x.val() < -0.5 => ((r + f) / f).ln(),
@@ -148,10 +169,32 @@ impl<T: Real> InterestRate<T> {
         })
     }
 
+    // Near a single coupon period, factor out the linear base before
+    // exponentiating. Its zero curvature otherwise suffers cancellation.
+    fn coupon_base_and_change(&self, t: T, f: f64) -> Result<(T, T), InterestRateError> {
+        let base = (self.rate + f) / f;
+        let increment = t.mul_add(T::from_f64(f), -T::one()) / f;
+        Ok((base, base * (self.force(t)? * increment).exp_m1()))
+    }
+
+    fn nominal_near_one_period(gross: T, excess: T, t: T, f: f64) -> T {
+        let log = if excess.val().abs() < 0.5 {
+            excess.ln_1p()
+        } else {
+            gross.ln()
+        };
+        let increment = t.mul_add(T::from_f64(f), -T::one()) / (t * f);
+        (excess + gross * (-log * increment).exp_m1()) * f
+    }
+
     pub fn compound_factor(&self, t: T) -> Result<T, InterestRateError> {
         TapeScope::rollback_on_err(|| {
-            if self.compounding == Compounding::Simple {
+            if self.compounding.simple_over(t) {
                 return positive(self.rate.mul_add(time(t)?, T::one()));
+            }
+            if let Some(f) = self.compounding.near_one_period(t) {
+                let (base, change) = self.coupon_base_and_change(t, f)?;
+                return positive(base + change);
             }
             positive((self.force(t)? * t).exp())
         })
@@ -159,7 +202,12 @@ impl<T: Real> InterestRate<T> {
 
     pub fn discount_factor(&self, t: T) -> Result<T, InterestRateError> {
         TapeScope::rollback_on_err(|| {
-            if self.compounding == Compounding::Simple {
+            if self.compounding.simple_over(t) {
+                if self.rate.val() > 0. && (self.rate.val() * t.val()).is_infinite() {
+                    // The unit in 1+r*t is below rounding, but its reciprocal
+                    // can still be a positive, representable subnormal.
+                    return positive((T::one() / self.rate) / time(t)?);
+                }
                 return positive(T::one() / self.compound_factor(t)?);
             }
             positive((-self.force(t)? * t).exp())
@@ -197,8 +245,12 @@ impl<T: Real> InterestRate<T> {
             if t.val() == 0.0 && compound.val() != 1.0 {
                 return Err(InterestRateError::InvalidPeriod);
             }
-            if t.val() > 0.0 && compounding == Compounding::Simple {
+            if t.val() > 0.0 && compounding.simple_over(t) {
                 return Self::quote_at((compound - 1.0) / t, day_counter, compounding, t);
+            }
+            if let Some(f) = compounding.near_one_period(t) {
+                let r = Self::nominal_near_one_period(compound, compound - 1., t, f);
+                return Self::quote_at(r, day_counter, compounding, t);
             }
             let force = if t.val() == 0.0 {
                 T::zero()
@@ -230,9 +282,16 @@ impl<T: Real> InterestRate<T> {
                 } else {
                     force / f
                 };
-                if x.val().abs() < 1e-6 {
+                if x.val().abs() < 1e-6
+                    || comp == Compounding::Simple
+                        && t.has_nonzero_derivative_lanes()
+                        && x.val().abs() <= 0.5
+                {
                     // force * expm1(x)/x avoids a zero numerator at tiny tenors.
-                    force * (T::one() + x * (x * (T::from_f64(1. / 6.) + x / 24.) + 0.5))
+                    force * decay_ratio(-x)
+                } else if comp == Compounding::Simple && x.val() > 700. {
+                    let half = (x * 0.5).exp();
+                    ql_math::scaled_math::mul_ratio(half, half, t)
                 } else if comp == Compounding::Simple {
                     x.exp_m1() / t
                 } else {
@@ -247,8 +306,8 @@ impl<T: Real> InterestRate<T> {
     fn quote_at(r: T, dc: DayCounter, comp: Compounding, t: T) -> Result<Self, InterestRateError> {
         let quote = Self::try_new(r, dc, comp)?;
         // A positive implied factor can round down to the unattainable simple rate -1/t.
-        if comp == Compounding::Simple && r.val().mul_add(t.val(), 1.0) <= 0.0 {
-            return Err(InterestRateError::InvalidFactor);
+        if comp == Compounding::Simple && r.val() < 0. {
+            positive(r.val().mul_add(t.val(), 1.0))?;
         }
         Ok(quote)
     }
@@ -265,10 +324,41 @@ impl<T: Real> InterestRate<T> {
         Self::implied_rate(compound, dc, comp, t)
     }
 
+    fn equivalent_at(
+        &self,
+        dc: DayCounter,
+        comp: Compounding,
+        t: T,
+    ) -> Result<Self, InterestRateError> {
+        // A log/exp round trip can manufacture curvature near a zero growth factor.
+        let same_quote = match (self.compounding, comp) {
+            (Compounding::Compounded(a), Compounding::Compounded(b)) => {
+                a.periods_per_year() == b.periods_per_year()
+            }
+            _ => self.compounding.simple_over(t) && comp.simple_over(t),
+        };
+        if same_quote && time(t)?.val() > 0. {
+            return Self::quote_at(self.rate, dc, comp, t);
+        }
+        if comp == Compounding::Simple
+            && let Some(f) = self.compounding.near_one_period(t)
+            && self.rate.val() < -0.5 * f
+        {
+            let (_, change) = self.coupon_base_and_change(t, f)?;
+            return Self::quote_at((self.rate + change * f) / (t * f), dc, comp, t);
+        }
+        if self.compounding == Compounding::Simple
+            && let Some(f) = comp.near_one_period(t)
+            && self.rate.val() * t.val() < -0.5
+        {
+            let r = Self::nominal_near_one_period(self.compound_factor(t)?, self.rate * t, t, f);
+            return Self::quote_at(r, dc, comp, t);
+        }
+        Self::from_force(self.force(t)?, dc, comp, t)
+    }
+
     pub fn equivalent_rate(&self, comp: Compounding, t: T) -> Result<Self, InterestRateError> {
-        TapeScope::rollback_on_err(|| {
-            Self::from_force(self.force(t)?, self.day_counter.clone(), comp, t)
-        })
+        TapeScope::rollback_on_err(|| self.equivalent_at(self.day_counter.clone(), comp, t))
     }
 
     pub fn equivalent_rate_between(
@@ -280,11 +370,20 @@ impl<T: Real> InterestRate<T> {
         reference: Option<(Date, Date)>,
     ) -> Result<Self, InterestRateError> {
         TapeScope::rollback_on_err(|| {
-            let t_src = year_fraction(&self.day_counter, start, end, reference)?;
+            let t_src: T = year_fraction(&self.day_counter, start, end, reference)?;
             let t_dst: T = year_fraction(&dc, start, end, reference)?;
+            if t_src.val() == t_dst.val() {
+                return self.equivalent_at(dc, comp, t_src);
+            }
+            if t_dst.val() > 0. && self.compounding.simple_over(t_src) && comp.simple_over(t_dst) {
+                if self.rate.val() < 0. {
+                    positive(self.rate.val().mul_add(t_src.val(), 1.))?;
+                }
+                return Self::quote_at(self.rate * (t_src / t_dst), dc, comp, t_dst);
+            }
             let force = self.force(t_src)?;
             let force = if t_dst.val() == 0.0 {
-                if t_src.val() != 0.0 && force.val() != 0.0 {
+                if force.val() != 0.0 {
                     return Err(InterestRateError::InvalidPeriod);
                 }
                 T::zero()

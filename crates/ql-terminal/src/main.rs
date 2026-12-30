@@ -2,6 +2,7 @@ use ql_terminal::{
     DeskWorkstation, ScenarioKind, TERMINAL_CLI_USAGE, parse_terminal_cli_args, render_desk_frame,
 };
 use std::io::{self, Write};
+use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
@@ -29,78 +30,81 @@ impl Drop for AlternateScreen {
     }
 }
 
-fn main() {
-    let cli = match parse_terminal_cli_args(std::env::args().skip(1)) {
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "error writing frame: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> io::Result<ExitCode> {
+    let args = std::env::args_os().skip(1).map(|arg| {
+        arg.into_string()
+            .unwrap_or_else(|raw| raw.to_string_lossy().into_owned())
+    });
+    let cli = match parse_terminal_cli_args(args) {
         Ok(Some(cli)) => cli,
         Ok(None) => {
-            println!("{TERMINAL_CLI_USAGE}");
-            return;
+            writeln!(io::stdout(), "{TERMINAL_CLI_USAGE}")?;
+            return Ok(ExitCode::SUCCESS);
         }
         Err(error) => {
-            eprintln!("error: {error}\n{TERMINAL_CLI_USAGE}");
-            std::process::exit(2);
+            let _ = writeln!(io::stderr(), "error: {error}\n{TERMINAL_CLI_USAGE}");
+            return Ok(ExitCode::from(2));
         }
     };
-    if let Some(desk) = cli.desk {
-        let scenarios: Vec<ScenarioKind> = if cli.snapshot {
-            ALL_SCENARIOS.to_vec()
-        } else {
-            vec![cli.scenario.unwrap_or(ScenarioKind::Normal)]
-        };
-        for scenario in scenarios {
-            match render_desk_frame(desk, scenario, cli.plain) {
-                Ok(rendered) => {
-                    if io::stdout().write_all(rendered.as_bytes()).is_err() {
-                        return;
+    let interactive = cli.frames.is_some() && !cli.snapshot && !cli.dump_frame;
+    let selected = cli.scenario.unwrap_or(ScenarioKind::Normal);
+    let scenarios = if cli.snapshot {
+        &ALL_SCENARIOS[..]
+    } else {
+        std::slice::from_ref(&selected)
+    };
+    let count = if interactive {
+        cli.frames.unwrap_or(1)
+    } else {
+        scenarios.len()
+    };
+    let mut workstation = None;
+    let mut rendered = String::new();
+    let mut last_desk_scenario = None;
+    let _screen = (interactive && !cli.plain && count != 0).then(AlternateScreen::enter);
+    let mut stdout = io::stdout().lock();
+    for &scenario in scenarios.iter().cycle().take(count) {
+        if let Some(desk) = cli.desk {
+            // Standalone desks are fixed for the duration of a CLI scenario.
+            if last_desk_scenario != Some(scenario) {
+                rendered = match render_desk_frame(desk, scenario, cli.plain) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "error rendering desk `{}`: {error}",
+                            desk.as_str()
+                        );
+                        return Ok(ExitCode::FAILURE);
                     }
-                }
-                Err(error) => {
-                    eprintln!("error rendering desk `{}`: {error}", desk.as_str());
-                    std::process::exit(1);
-                }
+                };
+                last_desk_scenario = Some(scenario);
             }
-        }
-        let _ = io::stdout().flush();
-        return;
-    }
-    let mut ws = DeskWorkstation::new();
-    if cli.snapshot {
-        for scenario in ALL_SCENARIOS {
+        } else {
+            let ws = workstation.get_or_insert_with(DeskWorkstation::new);
             ws.set_scenario(scenario);
             let frame = ws.step_tick();
-            let rendered = ws.render_dashboard(&frame, !cli.plain);
-            if io::stdout().write_all(rendered.as_bytes()).is_err() {
-                return;
-            }
+            rendered = ws.render_dashboard(&frame, !cli.plain);
         }
-        return;
-    }
-    if let Some(scenario) = cli.scenario {
-        ws.set_scenario(scenario);
-    }
-    let n = if cli.dump_frame {
-        1
-    } else {
-        cli.frames.unwrap_or(1)
-    };
-    let interactive = cli.frames.is_some() && !cli.dump_frame;
-    let _screen = if interactive && !cli.plain {
-        Some(AlternateScreen::enter())
-    } else {
-        None
-    };
-    for _ in 0..n {
-        let frame = ws.step_tick();
-        if interactive && !cli.plain && io::stdout().write_all(b"\x1b[H\x1b[2J").is_err() {
-            return;
+        if interactive && !cli.plain {
+            stdout.write_all(b"\x1b[H\x1b[2J")?;
         }
-        let rendered = ws.render_dashboard(&frame, !cli.plain);
-        if io::stdout().write_all(rendered.as_bytes()).is_err() {
-            return;
-        }
-        let _ = io::stdout().flush();
+        stdout.write_all(rendered.as_bytes())?;
+        stdout.flush()?;
         if interactive {
             thread::sleep(Duration::from_millis(50));
         }
     }
+    Ok(ExitCode::SUCCESS)
 }

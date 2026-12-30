@@ -16,8 +16,11 @@ pub enum CreditRating {
     AaaToAa,
     A,
     Bbb,
+    /// BB+ through B− for sovereigns and banks, BB+ through BB− for corporates.
     Bb,
+    /// Below B− for sovereigns and banks, below BB− for corporates.
     BelowBb,
+    /// Also used when external ratings are inapplicable under the chosen SCRA regime.
     Unrated,
 }
 
@@ -55,7 +58,7 @@ pub struct CreditExposure<T: Real = f64> {
     pub class: CreditExposureClass,
     pub amount: T,
     pub rating: CreditRating,
-    /// Used for bank SCRA exposures when no external rating is available.
+    /// Used for bank SCRA exposures only when `rating` is `Unrated`.
     pub bank_grade: Option<BankGrade>,
     /// CRE20.19/20.31 short-term bank treatment (three months or less).
     pub short_term: bool,
@@ -176,10 +179,10 @@ fn base_risk_weight<T: Real>(e: &CreditExposure<T>) -> Result<T, StandardizedCre
             rating_weight(e.rating, [0.0, 0.20, 0.50, 1.0, 1.50, 1.0])
         }
         CreditExposureClass::Bank => {
-            if e.bank_grade.is_none() && e.rating == CreditRating::Unrated {
-                return Err(StandardizedCreditRiskError::MissingBankAssessment);
-            }
-            if let Some(grade) = e.bank_grade {
+            if e.rating == CreditRating::Unrated {
+                let grade = e
+                    .bank_grade
+                    .ok_or(StandardizedCreditRiskError::MissingBankAssessment)?;
                 let weights = if e.short_term {
                     [0.20, 0.50, 1.50]
                 } else {
@@ -276,7 +279,7 @@ pub fn try_evaluate_standardized_credit_risk<T: Real>(
                     "collateral_haircut",
                 ));
             }
-            if e.specific_provisions > e.amount {
+            if e.specific_provisions.val() > e.amount.val() {
                 return Err(StandardizedCreditRiskError::InvalidInput(
                     "specific_provisions",
                 ));

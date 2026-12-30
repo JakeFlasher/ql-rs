@@ -6,14 +6,14 @@
 use crate::frtb_quote_common::{
     QccpRouteCheck, context_quote_ids, define_frtb_quote_surface, near, scalar_qccp, scalar_sbm,
     smoothness_label, validate_enclosures, validate_jets, validate_qccp_cre54_route,
-    validate_qccp_frtb_context, validate_sbm_report,
+    validate_sbm_report,
 };
 use crate::{MarketSnapshot, ScenarioKind};
 use ql_ad::Dual2;
 use ql_portfolio::{
     PreparedQccpClearingFrtbBnbV17, QCCP_CLEARING_FRTB_PROOF_SCOPE_V17,
     QccpClearingFrtbBnbReportV17, QccpClearingFrtbBoundV17, QccpClearingFrtbContextV17,
-    QccpClearingFrtbDecisionV17, QccpClearingFrtbSearchStatusV17,
+    QccpClearingFrtbDecisionV17,
 };
 use ql_xva::{FrtbSbmReportV17, QccpReportV17};
 use std::sync::Arc;
@@ -47,6 +47,9 @@ define_frtb_quote_surface! {
     context = QccpClearingFrtbContextV17;
     decision = QccpClearingFrtbDecisionV17;
     bound = QccpClearingFrtbBoundV17;
+    source = (PreparedQccpClearingFrtbBnbV17, QccpClearingFrtbBnbReportV17, QccpClearingFrtbWinnerV17);
+    replay = (evaluate_qccp_clearing_frtb_decision_v17, compare_qccp_clearing_frtb_reports_v17);
+    proof = (QCCP_CLEARING_FRTB_PROOF_SCOPE_V17, "FRTB/QCCP");
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,44 +75,13 @@ impl FrtbQccpQuoteSnapshotV17 {
         scenario: ScenarioKind,
         parameter_version: &str,
     ) -> Result<Self, &'static str> {
-        let status_ok = report.status == QccpClearingFrtbSearchStatusV17::GlobalGridOptimum
-            && report.uncertified_nodes == 0
-            && report.full_cardinality != 0
-            && report.searched_prefix == report.full_cardinality
-            && report.priced_leaves.checked_add(report.pruned_leaves)
-                == Some(report.full_cardinality);
-        validate_qccp_frtb_context::<Q>(
-            (
-                prepared.topology_digest(),
-                prepared.cardinality(),
-                prepared.context(),
-            ),
-            (
-                report.topology_digest,
-                report.full_cardinality,
-                &report.context,
-                report.proof_scope,
-                status_ok,
-            ),
-            QCCP_CLEARING_FRTB_PROOF_SCOPE_V17,
+        let w = Self::checked_winner(
+            prepared,
+            report,
             &market_binding,
             scenario,
             parameter_version,
         )?;
-        let w = report
-            .winner
-            .as_ref()
-            .ok_or("FRTB/QCCP proposal has no feasible winner")?;
-        if !w.financial_bits_equal
-            || w.decision.rank >= report.full_cardinality
-            || w.decision.quote_hedge_coordinates.len() != Q
-            || w.decision
-                .quote_hedge_coordinates
-                .iter()
-                .any(|x| !x.is_finite())
-        {
-            return Err("FRTB/QCCP winner parity or decision metadata invalid");
-        }
         validate_jets(&[&w.objective, &w.bilateral_capital])?;
         let [sbm_delta, sbm_vega, sbm_curvature] = validate_sbm_report(&w.sbm)?;
         if !near(
@@ -149,30 +121,29 @@ impl FrtbQccpQuoteSnapshotV17 {
             QccpRouteCheck::Additive {
                 base_capital: w.bilateral_capital.val,
                 objective: w.objective.val,
-                check_member_identities: false,
             },
         )?;
 
         let branch_local_smooth =
             !w.sbm.non_differentiable && !w.qccp.as_ref().is_some_and(|q| q.non_differentiable);
         let param_ver: Arc<str> = Arc::from(parameter_version);
-        let raw_jets: [Dual2<Q>; 16] = [
+        let raw_jets: [&Dual2<Q>; 16] = [
             sbm_delta,
             sbm_vega,
             sbm_curvature,
-            w.sbm.low.total,
-            w.sbm.medium.total,
-            w.sbm.high.total,
-            w.sbm.charge,
-            w.sbm.rrao.exotic_residual_charge,
-            w.sbm.rrao.other_residual_charge,
+            &w.sbm.low.total,
+            &w.sbm.medium.total,
+            &w.sbm.high.total,
+            &w.sbm.charge,
+            &w.sbm.rrao.exotic_residual_charge,
+            &w.sbm.rrao.other_residual_charge,
             k_ccp_jet,
             qccp_trade_jet,
             qccp_df_jet,
             k_cm_jet,
-            w.bilateral_capital,
+            &w.bilateral_capital,
             qccp_cap_jet,
-            w.objective,
+            &w.objective,
         ];
         let ccy = &report.context.reporting_currency;
         let outputs = FrtbQccpOutputJetV17::build_all(

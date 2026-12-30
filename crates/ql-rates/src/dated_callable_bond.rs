@@ -3,11 +3,12 @@
 use crate::{
     HwSwaptionGrid,
     conditional_callable::FinalExercise,
-    dated_hw_swaption::{expectation, transition, unit_var},
+    dated_hw_swaption::{LinearWeights, expectation, transition, unit_var},
 };
 use ql_ad::{Real, TapeScope};
-use ql_curves::{CashflowDiscount, DatedCashflowError, YieldTermStructure};
+use ql_curves::{CashflowDiscount, DatedCashflowError, YieldTermStructure, curve_time};
 use ql_instruments::{DatedBondPrice, DatedFixedBond, DatedFixedBondError, YieldCashflow};
+use ql_math::scaled_math::mul_ratio;
 use ql_models::HullWhite1F;
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
@@ -93,10 +94,14 @@ fn finite<T: Real>(x: T) -> Result<T, DatedCallableBondError> {
         .ok_or(DatedCallableBondError::Numerical)
 }
 pub(crate) fn contract_cash<T: Real>(p: DatedBondPrice<T>, face: f64, accrued: f64) -> T {
+    let cash = |k| mul_ratio(k, T::from_f64(face), T::from_f64(100.));
     match p {
-        DatedBondPrice::Clean(k) => k * (face / 100.) + accrued,
-        DatedBondPrice::Dirty(k) => k * (face / 100.),
+        DatedBondPrice::Clean(k) => cash(k) + accrued,
+        DatedBondPrice::Dirty(k) => cash(k),
     }
+}
+pub(crate) fn points<T: Real>(cash: T, face: f64) -> T {
+    mul_ratio(cash, T::from_f64(100.), T::from_f64(face))
 }
 pub(crate) fn cancelled<T: Real>(f: &YieldCashflow, r: &BondCallPut<T>) -> bool {
     f.payment_date >= r.redemption
@@ -105,6 +110,73 @@ pub(crate) fn cancelled<T: Real>(f: &YieldCashflow, r: &BondCallPut<T>) -> bool 
                 || f.payment_date == r.redemption && r.coupon == CouponAtRedemption::PaidSeparately
         })
 }
+type ResolvedRights<'a, T> = (Vec<&'a BondCallPut<T>>, Option<&'a BondCallPut<T>>);
+
+pub(crate) fn resolve_open_or_known<T: Real>(
+    rights: &[BondCallPut<T>],
+    as_of: Date,
+    settlement: Date,
+) -> Result<ResolvedRights<'_, T>, DatedCallableBondError> {
+    let mut open = Vec::new();
+    let mut known = None;
+    for r in rights {
+        match r.state {
+            BondNoticeState::Waived if r.notice <= as_of => {}
+            BondNoticeState::Open if known.is_some() => {}
+            BondNoticeState::Open if r.notice >= as_of => {
+                if r.redemption <= settlement {
+                    return Err(DatedCallableBondError::NotDeliverable);
+                }
+                open.push(r);
+            }
+            BondNoticeState::Called | BondNoticeState::Put
+                if r.notice <= as_of && known.is_none() =>
+            {
+                if r.redemption <= settlement {
+                    return Err(DatedCallableBondError::NotDeliverable);
+                }
+                known = Some(r);
+            }
+            _ => return Err(DatedCallableBondError::UnresolvedNotice(r.notice)),
+        }
+    }
+    Ok((open, known))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum GaussianModel<'a, T: Real> {
+    HullWhite(Date, &'a DayCounter, HullWhite1F<T>),
+    Gsr(&'a crate::DatedGsrModel<T>),
+}
+impl<T: Real> GaussianModel<'_, T> {
+    fn deviation(&self, t: f64) -> T {
+        if t == 0. {
+            return T::zero();
+        }
+        match self {
+            Self::HullWhite(_, _, m) => m.sigma * unit_var(m, t).sqrt(),
+            Self::Gsr(m) => {
+                let y = m.state_variance(t);
+                if y.val() == 0. { T::zero() } else { y.sqrt() }
+            }
+        }
+    }
+
+    fn loading(&self, t: f64, end: f64) -> T {
+        match self {
+            Self::HullWhite(_, _, m) => m.b_factor(t, end),
+            Self::Gsr(m) => m.g_factor(t, end),
+        }
+    }
+
+    fn transition(&self, t: f64, next: f64) -> Option<(T, T)> {
+        match self {
+            Self::HullWhite(_, _, m) => transition(m, t, next),
+            Self::Gsr(m) => m.standardized_transition(t, next),
+        }
+    }
+}
+
 impl<T: Real> DatedCallableBond<T> {
     pub fn new(
         bond: DatedFixedBond,
@@ -178,33 +250,46 @@ impl<T: Real> DatedCallableBond<T> {
         spread: T,
         mode: CallableBondRollback,
     ) -> Result<CallableBondValue<T>, DatedCallableBondError> {
-        TapeScope::rollback_on_err(|| self.price_with_mode_inner(m, curve, spread, mode))
+        TapeScope::rollback_on_err(|| {
+            self.gaussian_value(
+                GaussianModel::HullWhite(m.as_of, m.model_clock, m.model),
+                m.settlement,
+                curve,
+                m.curve_clock,
+                spread,
+                (m.grid, mode),
+            )
+        })
     }
-    fn price_with_mode_inner<D: YieldTermStructure<T> + ?Sized>(
+    pub(crate) fn gaussian_value<D: YieldTermStructure<T> + ?Sized>(
         &self,
-        m: CallableBondMarket<'_, T>,
+        model: GaussianModel<'_, T>,
+        settlement: Date,
         curve: &D,
+        curve_clock: &DayCounter,
         spread: T,
-        mode: CallableBondRollback,
+        (grid, mode): (HwSwaptionGrid, CallableBondRollback),
     ) -> Result<CallableBondValue<T>, DatedCallableBondError> {
         use DatedCallableBondError as E;
-        let (model, grid) = (m.model, m.grid);
-        if !spread.all_lanes_finite() || m.settlement < m.as_of || m.as_of < curve.reference_date()
-        {
+        let (as_of, model_clock) = match model {
+            GaussianModel::HullWhite(date, clock, _) => (date, clock),
+            GaussianModel::Gsr(gsr) => (gsr.reference_date(), gsr.model_clock()),
+        };
+        if !spread.all_lanes_finite() || settlement < as_of || as_of < curve.reference_date() {
             return Err(E::InvalidTerms);
         }
-        let face = self.bond.outstanding_face(m.settlement)?;
-        let ai = self.bond.accrued_per_100(m.settlement)?;
-        let discount = CashflowDiscount::new(curve, m.curve_clock, m.as_of)?;
+        let face = self.bond.outstanding_face(settlement)?;
+        let ai = self.bond.accrued_per_100(settlement)?;
+        let discount = CashflowDiscount::new(curve, curve_clock, as_of)?;
         let time = |d| {
-            let t = m.model_clock.year_fraction(m.as_of, d, None, None);
-            if !t.is_finite() || t < 0. || d > m.as_of && t == 0. {
+            let t = curve_time(model_clock, as_of, d);
+            if !t.is_finite() || t < 0. || d > as_of && t == 0. {
                 Err(E::InvalidClock)
             } else {
                 Ok(t)
             }
         };
-        let settle = time(m.settlement)?;
+        let settle = time(settlement)?;
         let at = |d| -> Result<T, E> {
             let x = finite(discount.at(d)? * (-spread * (time(d)? - settle)).exp())?;
             if x.val() > 0. {
@@ -213,22 +298,17 @@ impl<T: Real> DatedCallableBond<T> {
                 Err(E::Numerical)
             }
         };
-        let settle_df = discount.at(m.settlement)?;
+        let settle_df = discount.at(settlement)?;
         let mut cash = Vec::new();
         let mut straight = T::zero();
-        for f in self.bond.cashflows().iter().filter(|f| {
-            f.payment_date > m.settlement
-                && !f
-                    .coupon
-                    .is_some_and(|c| c.ex_coupon_date.is_some_and(|e| m.settlement >= e))
-        }) {
+        for f in self.bond.entitled_cashflows(settlement)? {
             let pv = at(f.payment_date)? * f.amount;
             cash.push((f, time(f.payment_date)?, pv));
             straight += pv;
         }
         finite(straight)?;
         let report = |pv| -> Result<_, E> {
-            let dirty = finite(pv / settle_df * (100. / face))?;
+            let dirty = finite(points(pv / settle_df, face))?;
             Ok(CallableBondValue {
                 currency_npv: finite(pv)?,
                 straight_npv: straight,
@@ -237,30 +317,7 @@ impl<T: Real> DatedCallableBond<T> {
                 accrued_per_100: ai,
             })
         };
-        // Resolve actual prior decisions before any future optimal stopping.
-        let mut open = Vec::new();
-        let mut known = None;
-        for r in &self.rights {
-            match r.state {
-                BondNoticeState::Waived if r.notice <= m.as_of => {}
-                BondNoticeState::Open if known.is_some() => {}
-                BondNoticeState::Open if r.notice >= m.as_of => {
-                    if r.redemption <= m.settlement {
-                        return Err(E::NotDeliverable);
-                    }
-                    open.push(r);
-                }
-                BondNoticeState::Called | BondNoticeState::Put
-                    if r.notice <= m.as_of && known.is_none() =>
-                {
-                    if r.redemption <= m.settlement {
-                        return Err(E::NotDeliverable);
-                    }
-                    known = Some(r);
-                }
-                _ => return Err(E::UnresolvedNotice(r.notice)),
-            }
-        }
+        let (open, known) = resolve_open_or_known(&self.rights, as_of, settlement)?;
         if let Some(r) = known {
             let k = if r.state == BondNoticeState::Called {
                 r.call
@@ -278,26 +335,24 @@ impl<T: Real> DatedCallableBond<T> {
         if open.is_empty() {
             return report(straight);
         }
-        if ![model.a, model.sigma]
-            .into_iter()
-            .all(|x| x.all_lanes_finite() && x.val() >= 0.)
-            || grid.points < 3
-            || !grid.std_devs.is_finite()
-            || grid.std_devs <= 0.
-            || model.sigma.val() == 0. && model.sigma.has_nonzero_derivative_lanes()
+        if let GaussianModel::HullWhite(_, _, m) = model
+            && (![m.a, m.sigma]
+                .into_iter()
+                .all(|x| x.all_lanes_finite() && x.val() >= 0.)
+                || m.sigma.val() == 0. && m.sigma.has_nonzero_derivative_lanes()
+                || !crate::GsrSwaptionGrid::from_hw_grid(grid).valid_for::<T>())
         {
             return Err(E::InvalidTerms);
         }
         let terminal = time(self.maturity())?;
         let step = 2. * grid.std_devs / (grid.points - 1) as f64;
-        if !step.is_finite() || step <= 0. {
-            return Err(E::InvalidTerms);
-        }
+        let mut base = straight;
+        let mut root_weights = None;
         let mut last_conditional = None;
         let mut later = None;
         let mut next: Vec<T> = Vec::new();
         let mut envelope = crate::callable_cells::Envelope::default();
-        for r in open.into_iter().rev() {
+        for (i, r) in open.into_iter().enumerate().rev() {
             let t = time(r.notice)?;
             let redemption = time(r.redemption)?;
             if redemption < t
@@ -308,41 +363,96 @@ impl<T: Real> DatedCallableBond<T> {
             }
             let (face, accrued) = self.bond.redemption_basis(r.redemption)?;
             let c = r.call.map(|k| contract_cash(k, face, accrued));
-            let p = r.put.map(|k| contract_cash(k, face, accrued));
-            let dev = if t == 0. {
-                T::zero()
-            } else {
-                model.sigma * unit_var(&model, t).sqrt()
+            // Converting the same quote twice would create independent tape nodes.
+            let p = match (r.call, r.put) {
+                (Some(DatedBondPrice::Clean(a)), Some(DatedBondPrice::Clean(b)))
+                | (Some(DatedBondPrice::Dirty(a)), Some(DatedBondPrice::Dirty(b)))
+                    if a.same_value_and_risk(&b) =>
+                {
+                    c
+                }
+                (_, put) => put.map(|k| contract_cash(k, face, accrued)),
             };
-            let b = model.b_factor(t, terminal);
-            let load = |u| (b - model.b_factor(t, u)) * dev;
+            let dev = finite(model.deviation(t))?;
+            // Use the contractual terminal bond as numeraire. The variance,
+            // transition and G factors do not require rebinding a GSR curve.
+            let b = model.loading(t, terminal);
+            let loading = |u| (b - model.loading(t, u)) * dev;
+            let load = loading(redemption);
+            // Same-date payments share one loading, including on a reverse tape.
+            let mut last = (r.redemption, load);
             let mut terms: Vec<_> = cash
                 .iter()
                 .filter(|(f, _, _)| cancelled(f, r))
-                .map(|&(_, u, pv)| (pv, load(u)))
+                .map(|&(f, u, pv)| {
+                    if f.payment_date != last.0 {
+                        last = (f.payment_date, loading(u));
+                    }
+                    (pv, last.1)
+                })
                 .collect();
-            let load = load(redemption);
             let sale = at(r.redemption)?;
+            let retained = || {
+                cash.iter()
+                    .filter(|(f, _, _)| !cancelled(f, r))
+                    .fold(T::zero(), |sum, x| sum + x.2)
+            };
             if later.is_none() && mode != CallableBondRollback::Grid && dev.val() > 0. {
-                last_conditional =
-                    FinalExercise::prepare(&terms, (sale, load), c, p, grid.std_devs)?;
+                // In the analytic integral either parity representation has
+                // the same expectation. Use the smaller of the two options.
+                let center = c.filter(|k| {
+                    i == 0 && k.val() * sale.val() < terms.iter().map(|(v, _)| v.val()).sum::<f64>()
+                });
+                last_conditional = FinalExercise::prepare(
+                    &terms,
+                    (sale, load),
+                    c,
+                    p,
+                    grid.std_devs,
+                    center.is_some(),
+                )?;
                 if last_conditional.is_some() {
+                    if let Some(k) = center {
+                        base = finite(k.mul_add(sale, retained()))?;
+                    }
                     later = Some(t);
                     continue;
                 }
             }
-            for (pv, l) in &mut terms {
-                *pv *= (-*l * *l * 0.5).exp();
-            }
-            let sale = sale * (-load * load * 0.5).exp();
-            let trans = later.and_then(|l| transition(&model, t, l));
-            let n = if t == 0. || model.sigma.val() == 0. {
-                1
-            } else {
-                grid.points
-            };
+            let trans = later.and_then(|l| model.transition(t, l));
+            let n = if dev.val() == 0. { 1 } else { grid.points };
             let mut values = Vec::new();
             values.try_reserve_exact(n).map_err(|_| E::InvalidTerms)?;
+            // The first grid call can replace almost the entire straight PV.
+            // Compare cash levels there for all strikes. Normalize each bond
+            // against the same linear grid so that its integral is today's PV.
+            let levels = i == 0 && c.is_some();
+            if levels {
+                base = retained();
+            }
+            if levels && n > 1 {
+                let mut weights = LinearWeights::for_grid(grid, step).ok_or(E::InvalidTerms)?;
+                weights.set(T::zero(), T::one());
+                root_weights = Some(weights);
+            }
+            let mut scale = |pv: T, l: T| -> Result<T, E> {
+                if let Some(weights) = &root_weights {
+                    if l.val() == 0. && !l.has_nonzero_derivative_lanes() {
+                        return Ok(pv);
+                    }
+                    values
+                        .extend((0..n).map(|j| (l * step.mul_add(j as f64, -grid.std_devs)).exp()));
+                    let average = weights.expectation(&values);
+                    values.clear();
+                    finite(pv / finite(average)?)
+                } else {
+                    Ok(pv * (-l * l * 0.5).exp())
+                }
+            };
+            for (pv, l) in &mut terms {
+                *pv = scale(*pv, *l)?;
+            }
+            let sale = scale(sale, load)?;
             let split = mode == CallableBondRollback::SplitExerciseCells && n > 1;
             let mut cells = crate::callable_cells::Envelope::default();
             let mut previous = None;
@@ -358,10 +468,16 @@ impl<T: Real> DatedCallableBond<T> {
                 } else if next.len() == 1 {
                     next[0]
                 } else if let Some((rho, sd)) = trans {
-                    finite(if envelope.is_empty() {
-                        expectation(&next, grid, step, rho * z, sd)
-                    } else {
+                    finite(if !envelope.is_empty() {
                         envelope.expectation(rho * z, sd)
+                    } else if sd.val() == 0. {
+                        let x = ((rho * z + grid.std_devs) / step)
+                            .max_val(T::zero())
+                            .min_val(T::from_f64((next.len() - 1) as f64));
+                        let i = (x.val().floor() as usize).min(next.len() - 2);
+                        (x - i as f64).mul_add(next[i + 1] - next[i], next[i])
+                    } else {
+                        expectation(&next, grid, step, rho * z, sd)
                     })?
                 } else {
                     T::zero()
@@ -372,10 +488,15 @@ impl<T: Real> DatedCallableBond<T> {
                         .fold(T::zero(), |u, &(q, l)| u + q * (l * z).exp()),
                 )?;
                 let d = finite(sale * (load * z).exp())?;
+                let (cont, offset) = if levels {
+                    (finite(v + replaced)?, T::zero())
+                } else {
+                    (v, replaced)
+                };
                 let branches = crate::callable_cells::Branches {
-                    cont: v,
-                    put: p.map(|k| finite(k.mul_add(d, -replaced))).transpose()?,
-                    call: c.map(|k| finite(k.mul_add(d, -replaced))).transpose()?,
+                    cont,
+                    put: p.map(|k| finite(k.mul_add(d, -offset))).transpose()?,
+                    call: c.map(|k| finite(k.mul_add(d, -offset))).transpose()?,
                 };
                 if split {
                     if let Some((a, l)) = previous {
@@ -396,9 +517,11 @@ impl<T: Real> DatedCallableBond<T> {
             next[0]
         } else if !envelope.is_empty() {
             envelope.expectation(T::zero(), T::one())
+        } else if let Some(weights) = root_weights {
+            weights.expectation(&next)
         } else {
             expectation(&next, grid, step, T::zero(), T::one())
         };
-        report(straight + adj)
+        report(base + adj)
     }
 }

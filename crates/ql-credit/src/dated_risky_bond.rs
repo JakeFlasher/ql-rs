@@ -1,10 +1,14 @@
 //! Fixed-bond delivery conditional on the issuer surviving to settlement.
 //! Promised cash stops on default; immediate recovery is a fraction of
 //! remaining face, not of redemption cash, accrued interest or market value.
-use crate::{IsdaDiscount, SurvivalProbabilityCurve, interval_terms_from_values};
-use ql_ad::{Dual, Real};
+use crate::{
+    IsdaDiscount, SurvivalProbabilityCurve,
+    affine_default_cash::{affine_discount_segment, passive_zero},
+    dated_affine_survival::weighted_cash,
+};
+use ql_ad::{Dual, Real, ScaledJetCoeff as Wide, sum_products};
 use ql_instruments::{DatedFixedBond, DatedFixedBondError};
-use ql_math::brent_solve;
+use ql_math::{ou_moments::decay_ratio, try_brent_solve};
 use ql_time::Date;
 use thiserror::Error;
 
@@ -109,48 +113,100 @@ pub fn price_dated_frp_bond<T: Real>(
             events.push((k, 0., 0.));
         }
         events.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let (mut cf, mut rec, mut outstanding) = (T::zero(), T::zero(), 0.);
-        let mut right = end;
-        let mut dr = discount.discount_factor(end);
-        if !positive(dr) {
+        let s = credit.survival_probability(start);
+        let dr = discount.discount_factor(start);
+        if !positive(s) || !positive(dr) {
             return Err(Numerical);
         }
+        // Roll conditional on life in the larger of currency and per-100 units.
+        let w = Wide::from_f64;
+        let units = |amount: f64| {
+            if face < 100. {
+                amount / face * 100.
+            } else {
+                amount
+            }
+        };
+        let (mut cf, mut principal, mut rec) = (T::zero(), T::zero(), T::zero());
+        let mut outstanding = 0.;
+        let mut right = end;
         for &(left, cash, repaid) in events.iter().rev() {
             if left < right {
-                let dl = discount.discount_factor(left);
-                if !positive(dl) {
+                let dt = right - left;
+                let h = credit.hazard_rate(right);
+                let (_, slope) = affine_discount_segment(discount, left).map_err(|_| Numerical)?;
+                let x = (h - slope) * dt;
+                if !x.all_lanes_finite() {
                     return Err(Numerical);
                 }
-                let d = dr / dl;
-                let hh = credit.hazard_rate(right) * (right - left);
-                let q = (-hh).exp();
-                if !positive(d) || !hh.all_lanes_finite() || !q.all_lanes_finite() {
-                    return Err(Numerical);
+                // Integrate h exp(-(h+r)t). For a growing exponential, count
+                // back from the right endpoint before applying the carry.
+                let reverse = x.val() < -700.;
+                // When h dominates funding, use h = (h+r) - r so the
+                // derivative of the recovered principal retains exp(−x).
+                let split = slope.val().abs() <= h.val() && (h.val() * dt).is_normal();
+                let rate = if split { slope } else { h };
+                let mut claim = T::zero();
+                if !passive_zero(rate) {
+                    let m = decay_ratio(if reverse { -x } else { x });
+                    let step = rate.val() * dt;
+                    claim = if step.is_normal() && (step * m.val() * recovery.val()).is_normal() {
+                        rate * dt * m * recovery * outstanding
+                    } else {
+                        sum_products(&[(w(outstanding) * dt, [rate, recovery, m])])
+                    };
                 }
-                let m =
-                    interval_terms_from_values([T::one(), d, T::one(), q, hh], left, right, left).0;
-                if !m.all_lanes_finite() || m.val() < 0. {
-                    return Err(Numerical);
+                let par = if !split {
+                    T::zero()
+                } else if x.val() <= 700. && (x.val() * recovery.val()).is_normal() {
+                    -(-x).exp_m1() * recovery * outstanding
+                } else {
+                    weighted_cash(T::zero(), Some(-x), T::zero(), recovery, w(outstanding))
+                        .map_err(|_| Numerical)?
+                };
+                if x.val().abs() <= 700. {
+                    let carry = (-x).exp();
+                    cf *= carry;
+                    principal = principal.mul_add(carry, par);
+                    rec = rec.mul_add(carry, claim);
+                } else {
+                    let roll = |cash| {
+                        weighted_cash(-x, None, T::zero(), cash, w(1.)).map_err(|_| Numerical)
+                    };
+                    cf = roll(cf)?;
+                    principal = roll(principal)? + par;
+                    rec = if reverse {
+                        roll(rec + claim)?
+                    } else {
+                        roll(rec)? + claim
+                    };
                 }
-                cf = cf * q * d;
-                rec = (rec * q * d) + (m * recovery) * outstanding;
-                dr = dl;
                 right = left;
             }
-            cf += T::from_f64(cash);
-            outstanding += repaid;
+            cf += T::from_f64(units(cash));
+            outstanding += units(repaid);
         }
-        let s = credit.survival_probability(start);
-        // Roll backward conditional on life, never divide two tiny survivals.
-        // An unrepresentable delivery probability is not evidence of a cashless claim.
-        if !positive(s) {
-            return Err(Numerical);
-        }
-        let dirty = cf + rec;
-        let per = dirty / face * 100.;
-        let p = (cf * dr) * s;
-        let r = (rec * dr) * s;
-        if ![cf, rec, dirty, per, per - accrued, p, r, p + r]
+        // Net the principal with its recovery before adding the funding
+        // correction. At full recovery their state risks cancel.
+        let total = (cf + principal) + rec;
+        let rec = principal + rec;
+        let (dirty, per) = if face < 100. {
+            (sum_products(&[(w(face) / 100., [total])]), total)
+        } else if (total.val() / face).is_normal() {
+            (total, total / face * 100.)
+        } else {
+            (total, sum_products(&[(w(100.) / face, [total])]))
+        };
+        let to_reference = |value: T| {
+            if face >= 100. && (value.val() * dr.val()).is_normal() {
+                value * dr * s
+            } else {
+                let currency = if face < 100. { w(face) / 100. } else { w(1.) };
+                sum_products(&[(currency, [value, dr, s])])
+            }
+        };
+        let (p, r, pv) = (to_reference(cf), to_reference(rec), to_reference(total));
+        if ![cf, rec, dirty, per, per - accrued, p, r, pv]
             .iter()
             .all(|v| v.all_lanes_finite())
         {
@@ -159,7 +215,7 @@ pub fn price_dated_frp_bond<T: Real>(
         Ok(FrpBondValue {
             promised_pv: p,
             recovery_pv: r,
-            pv_at_reference: p + r,
+            pv_at_reference: pv,
             discount_to_delivery: dr,
             survival_to_delivery: s,
             conditional_dirty_cash: dirty,
@@ -189,6 +245,21 @@ pub fn bootstrap_dated_frp<T: Real>(
     discount: &IsdaDiscount<T>,
     recovery: T,
     quotes: &[DatedFrpBenchmark<'_, T>],
+) -> Result<SurvivalProbabilityCurve<T>, FrpBondError> {
+    bootstrap_frp_with_prices(discount, recovery, quotes, |i, curve| {
+        let b = &quotes[i];
+        let v = price_dated_frp_bond(b.bond, b.delivery, discount, curve, recovery)?;
+        Ok((v.dirty_per_100, T::from_f64(v.accrued_per_100)))
+    })
+}
+
+// For par-struck swaps the scalar bond fixes the root and its hazard slope.
+// The active dirty price and accrued amount also depend on the par coupon.
+pub(crate) fn bootstrap_frp_with_prices<T: Real>(
+    discount: &IsdaDiscount<T>,
+    recovery: T,
+    quotes: &[DatedFrpBenchmark<'_, T>],
+    price: impl Fn(usize, &SurvivalProbabilityCurve<T>) -> Result<(T, T), FrpBondError>,
 ) -> Result<SurvivalProbabilityCurve<T>, FrpBondError> {
     ql_ad::TapeScope::rollback_on_err(|| {
         use FrpBondError::{InvalidTerms, Unidentified};
@@ -248,8 +319,7 @@ pub fn bootstrap_dated_frp<T: Real>(
             if left < 0. || right > 0. || left - right <= 32. * f64::EPSILON {
                 return Err(Unidentified);
             }
-            let h = brent_solve(|v| residual(v).unwrap_or(f64::NAN), lo, hi, 0., 300)
-                .map_err(|_| Unidentified)?;
+            let h = try_brent_solve(residual, lo, hi, 0., 300, |_| Unidentified)?;
             let mut slopes = curve.to_ad(
                 &curve
                     .hazard_rates
@@ -270,26 +340,24 @@ pub fn bootstrap_dated_frp<T: Real>(
             if !slope.is_finite() || slope >= 0. {
                 return Err(Unidentified);
             }
-            curve.hazard_rates[i] = T::from_f64(h);
-            // At a converged root, x -> x - F(x)/F'_0 has zero x-derivative.
-            // One centered evaluation transports the implicit gradient, a second
-            // its full mixed Hessian, including previously bootstrapped nodes.
-            for _ in 0..if T::needs_second_order() { 2 } else { 1 } {
-                let p = price_dated_frp_bond(b.bond, b.delivery, discount, &curve, recovery)?
-                    .dirty_per_100;
-                let err = p - target;
-                if err.val().abs() / target.val() > 2e-12 {
-                    return Err(Unidentified);
-                }
-                let risk = (err - err.val()) / slope;
-                if !risk.all_lanes_finite() {
-                    return Err(Unidentified);
-                }
-                if h == 0. && risk.has_nonzero_derivative_lanes() {
-                    return Err(FrpBondError::BoundaryRisk);
-                }
-                curve.hazard_rates[i] -= risk;
+            let hazard = ql_ad::try_ift_lift_1d_fallible(
+                h,
+                slope,
+                |node| {
+                    curve.hazard_rates[i] = node;
+                    let (dirty, acc) = price(i, &curve)?;
+                    let err = dirty - (b.clean_per_100 + acc);
+                    if err.val().abs() / target.val() > 2e-12 {
+                        return Err(Unidentified);
+                    }
+                    Ok(err - err.val())
+                },
+                |_| Unidentified,
+            )?;
+            if h == 0. && hazard.has_nonzero_derivative_lanes() {
+                return Err(FrpBondError::BoundaryRisk);
             }
+            curve.hazard_rates[i] = hazard;
         }
         Ok(curve)
     })

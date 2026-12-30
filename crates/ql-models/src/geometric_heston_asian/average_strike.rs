@@ -1,9 +1,9 @@
-use super::{GeometricHestonAsian, GeometricHestonPrice, exchange_pv};
+use super::{GeometricHestonAsian, GeometricHestonPrice, average_log_carry, exchange_pv, level};
 use crate::{
     Complex, ForwardStartError, ForwardStartIntegration, HestonParams,
     ptd_heston_and_asian::{discrete_asian_black, discrete_asian_log_mgf, discrete_joint_log_mgf},
-    short_rate::decay_integral_ratio,
 };
+use ql_math::ou_moments::{decay_moment2, decay_ratio, mean_reverting_average};
 
 /// Fixed observation weights with a random geometric strike. A call pays
 /// (S_T − multiplier × G)⁺ on the payment date; the put pays its opposite part.
@@ -141,25 +141,19 @@ impl GeometricHestonAverageStrike<'_> {
         self.validate_model(p)?;
         let stochastic = stochastic(p, expiry);
         let lm = self.adjustment(p, n, stochastic)?;
-        // Center the carries on the *terminal* forward before averaging:
-        // nearly common forward growth is not additional moneyness.
-        let nh = self.observed_count as f64;
+        // Keep the average in its original units. The terminal carry
+        // belongs only in the log exchange ratio.
         let nn = n as f64;
-        let history = (-nh).mul_add(self.spot.ln(), self.observed_log_sum);
-        let mut relative = (-nh).mul_add(carry, history) / nn;
-        let mut correction = 0.;
-        for &c in self.fixing_log_carries {
-            let v = (c - carry) / nn;
-            let next = relative + v;
-            correction += if relative.abs() >= v.abs() {
-                (relative - next) + v
-            } else {
-                (v - next) + relative
-            };
-            relative = next;
-        }
-        let lg = (relative + lm) + correction;
-        let mean = level(ft, lg);
+        let mut relative = average_log_carry(
+            self.spot,
+            self.observed_count,
+            self.observed_log_sum,
+            self.fixing_log_carries,
+        );
+        relative.add(lm);
+        let mean = level(self.spot, relative.value());
+        relative.add(-carry);
+        let lg = relative.value();
         if strike == 0. {
             return report(if is_call { df * ft } else { 0. }, mean, 0., 0);
         }
@@ -168,7 +162,8 @@ impl GeometricHestonAverageStrike<'_> {
         } else {
             strike.ln()
         };
-        let log_fk = ((log_k + relative) + lm) + correction;
+        relative.add(log_k);
+        let log_fk = relative.value();
         let ratio_diff = if lg.abs() < 0.5 && (strike - 1.).abs() < 0.5 {
             strike.mul_add(lg.exp_m1(), strike - 1.)
         } else {
@@ -196,12 +191,14 @@ impl GeometricHestonAverageStrike<'_> {
             return report(df * intrinsic, mean, 0., 0);
         }
         let var = relative_variance(p, n, ts, expiry);
+        if !stochastic {
+            let sd = super::deterministic_width(p, n, ts, Some(expiry), var);
+            let value =
+                ql_vol::black76_price_with_difference(weight, ft, diff, sd, 1., df, !is_call);
+            return report(value, mean, 0., 0);
+        }
         if !var.is_finite() || var <= 0. {
             return Err(ForwardStartError::Numerical);
-        }
-        if !stochastic {
-            let value = ql_vol::black76_with_difference(weight, ft, diff, var.sqrt(), 1., !is_call);
-            return report(df * value, mean, 0., 0);
         }
         // Under the stock measure the option is on G/S_T. Before fixing h,
         // the stock density adds a unit exponent to the log-return increment.
@@ -230,34 +227,28 @@ fn stochastic(p: &HestonParams<f64>, expiry: f64) -> bool {
     expiry > 0. && p.sigma_v > 0. && !(p.v0 == 0. && (p.kappa == 0. || p.theta == 0.))
 }
 
-fn level(anchor: f64, log_return: f64) -> f64 {
-    let scaled = anchor * log_return.exp();
-    if scaled.is_normal() {
-        scaled
-    } else {
-        (anchor.ln() + log_return).exp()
-    }
-}
-
 // Expected quadratic variation of log(G/S_T) under the share measure.
 // CIR drift remains κθ − (κ−ρσ)V, including at a zero or negative speed.
 fn relative_variance(p: &HestonParams<f64>, n: usize, ts: &[f64], expiry: f64) -> f64 {
     let b = p.kappa - p.rho * p.sigma_v;
-    let a = p.kappa * p.theta;
     let (mut v, mut previous, mut var) = (p.v0, 0., 0.);
     for (h, &end) in ts.iter().chain(std::iter::once(&expiry)).enumerate() {
         let dt = end - previous;
         let x = b * dt;
-        let phi = decay_integral_ratio(x);
-        let phi2 = if x.abs() < 1e-4 {
-            0.5 - x * (1. / 6. - x / 24.)
+        let j = if b == p.kappa {
+            let average = mean_reverting_average(v, p.theta, x);
+            v = v * (-x).exp() + p.theta * (-(-x).exp_m1());
+            dt * average
         } else {
-            (1. - phi) / x
+            // The share-measure drift speed can be zero or negative.
+            let phi = decay_ratio(x);
+            let growth = p.kappa * dt;
+            let average = v * phi + p.theta * (growth * decay_moment2(x));
+            v = v * (-x).exp() + p.theta * (growth * phi);
+            dt * average
         };
-        let j = dt * (v * phi + (a * dt) * phi2);
         let w = (n - (ts.len() - h)) as f64 / n as f64;
         var += (w * w) * j;
-        v = v * (-x).exp() + a * (dt * phi);
         previous = end;
     }
     var

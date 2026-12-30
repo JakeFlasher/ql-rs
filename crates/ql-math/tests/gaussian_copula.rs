@@ -9,6 +9,74 @@ fn near(a: f64, b: f64) {
 }
 
 #[test]
+fn nested_plackett_identity_contracts_the_seed_before_rounding_the_density() {
+    use ql_ad::Jet1;
+    type D = Jet1<J<1>>;
+    let r = 0.75_f64;
+    let s = (1. - r * r).sqrt();
+    let z = -40_f64;
+    let v = (s * z).norm_cdf();
+    let seed = 1e80_f64;
+    let rho = D::variable(J::variable(0., 0)) * seed + r;
+    let p = GaussianCopula { rho }
+        .try_cdf(D::from_f64(0.5), D::from_f64(v))
+        .unwrap();
+    let expected = (seed.ln() - z * z * 0.5).exp() / (std::f64::consts::TAU * s);
+    assert!((p.dv.val / expected - 1.).abs() < 1e-12);
+}
+
+#[test]
+fn nested_gaussian_copula_matches_the_quadrant_and_diagonal() {
+    use ql_ad::Jet1;
+    type D = Jet1<Jet1<J<1>>>;
+    let c = D::from_f64;
+    let active = |x| D::variable(Jet1::variable(J::variable(x, 0)));
+    let tau = std::f64::consts::TAU;
+    let p = c(0.5);
+    for r in [0.2_f64, 0.975, 1_f64.next_down()] {
+        for rho in [r, -r] {
+            let s = ((1. - rho) * (1. + rho)).sqrt();
+            let joint = GaussianCopula { rho: active(rho) }.try_cdf(p, p).unwrap();
+            near(
+                joint.dv.v.d2[0][0],
+                (1. + 2. * rho * rho) / (tau * s.powi(5)),
+            );
+            near(
+                joint.dv.dv.d2[0][0],
+                (9. * rho + 6. * rho.powi(3)) / (tau * s.powi(7)),
+            );
+
+            // H(u, u) or H(u, 1−u) = Φ(k Φ⁻¹(u)) and C' = 2H or 2H−1.
+            let (u, k) = (active(0.5), (rho.signum() - rho) / s);
+            let v = if rho > 0. { u } else { D::one() - u };
+            let g = GaussianCopula { rho: c(rho) };
+            let h = g.try_conditional_cdf_v_given_u(u, v).unwrap();
+            near(h.dv.v.d2[0][0], tau * (k - k.powi(3)));
+            near(
+                g.try_cdf(u, v).unwrap().dv.dv.d2[0][0],
+                2. * h.dv.v.d2[0][0],
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_opposite_margins_retain_the_binary_probability_gap() {
+    use ql_ad::Jet1;
+    let z = Jet1::<J<1>>::variable(J::variable(0., 0));
+    // 119-digit probit composition. The binary inputs have u+v−1≈2.78e−17.
+    let u = z * (-0.0894145771349957) + 0.1;
+    let v = z * 0.0894145771349957 + 0.9;
+    let rho = z * (-4.380352875261034e-17) - 1_f64.next_down();
+    let h = GaussianCopula { rho }
+        .try_conditional_cdf_v_given_u(u, v)
+        .unwrap();
+    near(h.dv.val, 4.36285139755994e-9);
+    near(h.dv.d1[0], 6.537554341304847e-9);
+    near(h.dv.d2[0][0], 1.7173000407674335e-8);
+}
+
+#[test]
 fn exact_margins_and_conditional_atoms() {
     let (a, tiny) = (2.0_f64.powi(-20), f64::from_bits(1));
     for r in [-1., -0.8, 0., 0.7, 1.] {

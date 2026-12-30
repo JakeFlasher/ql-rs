@@ -3,13 +3,13 @@
 //! (`SLV`) model (`QuantLib::HestonSLVMCModel` & `QuantLib::HestonSLVProcess`).
 
 use crate::{
-    BridgeOrdering, BridgeUnits, BrownianSequence, MAX_SOBOL_DIMENSION, PhiloxRng,
+    BridgeOrdering, BridgeUnits, BrownianSequence, HestonQeStep, MAX_SOBOL_DIMENSION, PhiloxRng,
     SobolBrownianGenerator, SobolFamily,
 };
-use ql_ad::Real;
+use ql_ad::ScaledJetCoeff as Wide;
 use ql_math::sample_moments::AntitheticStats;
-use ql_models::ql_curves::YieldTermStructure;
-use ql_models::{HestonParams, LocalVolSurface, ModelsError, hw_decay_ratio};
+use ql_models::ql_curves::{YieldTermStructure, curve_time};
+use ql_models::{HestonParams, LocalVolSurface, ModelsError};
 use ql_time::{Date, DayCounter};
 use std::sync::Arc;
 use thiserror::Error;
@@ -32,17 +32,20 @@ pub enum HestonSlvMcError {
 fn slv_estimate(
     n_paths: usize,
     discount: f64,
-    mut simulate: impl FnMut(u64, bool) -> (f64, Option<f64>),
+    mut simulate: impl FnMut(u64, bool) -> Result<(f64, Option<f64>), HestonSlvMcError>,
 ) -> Result<(f64, f64), HestonSlvMcError> {
     let odd = !n_paths.is_multiple_of(2);
-    let mut stats = AntitheticStats::new(odd);
+    let mut stats = AntitheticStats::new(true);
+    let mut pairs = crate::MonteCarloMoments::in_path_order();
     let error = |_| HestonSlvMcError::Numerical("non-finite path payoff or SLV estimate");
     for p in 0..n_paths.div_ceil(2) {
-        let (pos, neg) = simulate(p as u64, p < n_paths / 2);
+        let (pos, neg) = simulate(p as u64, p < n_paths / 2)?;
         if let Some(neg) = neg
             && !odd
         {
-            stats.push(pos.midpoint(neg) * discount).map_err(error)?;
+            pairs
+                .push_discounted_pair(pos, neg, discount)
+                .map_err(error)?;
         } else {
             stats.push(pos * discount).map_err(error)?;
             if let Some(neg) = neg {
@@ -50,7 +53,11 @@ fn slv_estimate(
             }
         }
     }
-    stats.finish().map_err(error)
+    if odd {
+        stats.finish().map_err(error)
+    } else {
+        crate::paths::pair_estimate(&pairs).map_err(error)
+    }
 }
 
 /// Random / quasi-random Brownian driver selection for [`HestonSlvMcModel`] calibration.
@@ -185,6 +192,10 @@ impl FixedLocalVolGrid {
     fn eval_slice(&self, idx: usize, strike: f64) -> f64 {
         let ks = &self.strikes_per_time[idx];
         let vs = &self.values_per_time[idx];
+        Self::interpolate_slice(ks, vs, strike)
+    }
+
+    fn interpolate_slice(ks: &[f64], vs: &[f64], strike: f64) -> f64 {
         let n = ks.len();
         if n == 1 || ks[0] >= ks[n - 1] {
             return vs[n / 2];
@@ -195,15 +206,18 @@ impl FixedLocalVolGrid {
         if strike >= ks[n - 1] {
             return vs[n - 1];
         }
-        let j = ks
-            .partition_point(|&k| k <= strike)
-            .saturating_sub(1)
-            .min(n - 2);
-        let dk = ks[j + 1] - ks[j];
-        if dk <= 1e-15 * ks[j].max(1.0) {
-            vs[j]
+        let j = ks.partition_point(|&k| k <= strike).saturating_sub(1);
+        // The upper node is strictly greater, even with repeated strikes.
+        Self::linear(ks[j], ks[j + 1], vs[j], vs[j + 1], strike)
+    }
+
+    fn linear(a: f64, b: f64, left: f64, right: f64, x: f64) -> f64 {
+        let weight = (x - a) / (b - a);
+        let y = left + weight * (right - left);
+        if y < 1e-5 * left || (weight == 0. && x > a) {
+            ql_math::LinearInterpolator::eval_with(&[a, b], x, |i| [left, right][i])
         } else {
-            vs[j] + (strike - ks[j]) * (vs[j + 1] - vs[j]) / dk
+            y
         }
     }
 
@@ -214,15 +228,12 @@ impl FixedLocalVolGrid {
         let n_t = self.times.len();
         let tc = t.clamp(self.times[0], self.times[n_t - 1]);
         let idx = self.times.partition_point(|&tk| tk < tc).min(n_t - 1);
-        if idx == 0
-            || (tc - self.times[idx]).abs() <= 42.0 * f64::EPSILON * self.times[idx].max(1.0)
-        {
+        if idx == 0 || tc == self.times[idx] {
             self.eval_slice(idx, strike)
         } else {
             let early = self.eval_slice(idx - 1, strike);
             let later = self.eval_slice(idx, strike);
-            let dt = self.times[idx] - self.times[idx - 1];
-            early + (later - early) * (tc - self.times[idx - 1]) / dt
+            Self::linear(self.times[idx - 1], self.times[idx], early, later, tc)
         }
     }
 }
@@ -238,110 +249,56 @@ impl LocalVolSurface<f64> for FixedLocalVolGrid {
     }
 }
 
-fn build_slv_time_grid(
-    end_time: f64,
-    mandatory_times: &[f64],
-    target_steps: usize,
-) -> Result<Vec<f64>, HestonSlvMcError> {
-    if !end_time.is_finite() || end_time <= 0.0 {
+fn discount(curve: &dyn YieldTermStructure<f64>, t: f64) -> Result<f64, HestonSlvMcError> {
+    let df = curve.discount_factor(t);
+    if !df.is_finite() || df <= 0. {
         return Err(HestonSlvMcError::InvalidInput(
-            "SLV end_time must be finite and strictly positive",
+            "invalid SLV discount factor",
         ));
     }
-    let steps = target_steps.max(2);
-    let dt_max = end_time / steps as f64;
-
-    let mut knots: Vec<f64> = mandatory_times
-        .iter()
-        .copied()
-        .filter(|t| t.is_finite() && *t > 0.0 && *t < end_time)
-        .collect();
-    knots.push(end_time);
-    knots.sort_by(f64::total_cmp);
-    knots.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * end_time.max(1.0));
-
-    let mut grid = Vec::with_capacity(steps + knots.len() + 1);
-    grid.push(0.0);
-    let mut prev = 0.0;
-    for knot in knots {
-        let span = knot - prev;
-        if span <= 1e-14 * end_time.max(1.0) {
-            continue;
-        }
-        let n_sub = ((span / dt_max) - 1e-11).ceil().max(1.0) as usize;
-        let sub_dt = span / n_sub as f64;
-        for j in 1..n_sub {
-            grid.push(prev + j as f64 * sub_dt);
-        }
-        grid.push(knot);
-        prev = knot;
-    }
-    Ok(grid)
+    Ok(df)
 }
 
-/// Single step of `QuantLib::HestonSLVProcess::evolve(t0, [S, V], dt, [dw0, dw1])`,
-/// smoothed across `mixed_sigma -> 0` and `kappa -> 0`.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn evolve_slv_step(
-    s0: f64,
-    v0: f64,
-    l0: f64,
-    mu_dt: f64,
-    dt: f64,
-    kappa: f64,
-    theta: f64,
-    mixed_sigma: f64,
-    rho: f64,
-    rho_compl: f64,
-    dw0: f64,
-    dw1: f64,
-) -> (f64, f64) {
-    let v0_pos = v0.max(0.0);
-    let ex = (-kappa * dt).exp();
-    let m = theta + (v0_pos - theta) * ex;
-
-    if mixed_sigma < 1e-10 || m <= 1e-16 {
-        let v1 = m.max(0.0);
-        let v_eff = 0.5 * (v0_pos + v1) * l0 * l0;
-        let z_spot = rho * dw1 + rho_compl * dw0;
-        let s1 = s0 * (mu_dt - 0.5 * v_eff * dt + (v_eff * dt).max(0.0).sqrt() * z_spot).exp();
-        return (s1, v1);
-    }
-
-    let one_m_ex_over_kappa = dt * hw_decay_ratio(kappa * dt);
-    let sig2 = mixed_sigma * mixed_sigma;
-    let s2 = (v0_pos * sig2 * ex * one_m_ex_over_kappa
-        + 0.5 * theta * sig2 * kappa * one_m_ex_over_kappa * one_m_ex_over_kappa)
-        .max(0.0);
-    let psi = s2 / (m * m);
-
-    let v1 = if psi < 1.5 {
-        let inv_psi = 2.0 / psi.max(1e-16);
-        let b2 = inv_psi - 1.0 + (inv_psi * (inv_psi - 1.0)).max(0.0).sqrt();
-        let b = b2.sqrt();
-        let a = m / (1.0 + b2);
-        a * (b + dw1) * (b + dw1)
-    } else {
-        let p = (psi - 1.0) / (psi + 1.0);
-        let beta = (1.0 - p) / m;
-        let u = Real::norm_cdf(dw1);
-        if u <= p {
-            0.0
+fn slv_step(
+    risk_free: &dyn YieldTermStructure<f64>,
+    dividend: &dyn YieldTermStructure<f64>,
+    mut model: HestonParams<f64>,
+    mixing: f64,
+    t0: f64,
+    t1: f64,
+) -> Result<HestonQeStep, HestonSlvMcError> {
+    let change = |curve| {
+        let start = discount(curve, t0)?;
+        let end = discount(curve, t1)?;
+        let ratio = end / start;
+        Ok::<_, HestonSlvMcError>(if ratio.is_normal() {
+            ratio.ln()
         } else {
-            ((1.0 - p) / (1.0 - u).max(f64::MIN_POSITIVE)).ln() / beta
-        }
+            end.ln() - start.ln()
+        })
     };
+    model.sigma_v *= mixing;
+    let carry = change(dividend)? - change(risk_free)?;
+    HestonQeStep::new(&model, t1 - t0, carry)
+        .map_err(|_| HestonSlvMcError::Numerical("invalid SLV transition"))
+}
 
-    let v_eff = 0.5 * (v0_pos + v1) * l0 * l0;
-    let s1 = s0
-        * (mu_dt - 0.5 * v_eff * dt
-            + (rho / mixed_sigma)
-                * l0
-                * (v1 - kappa * theta * dt + 0.5 * (v0_pos + v1) * kappa * dt - v0_pos)
-            + rho_compl * (v_eff * dt).max(0.0).sqrt() * dw0)
-            .exp();
-    (s1, v1)
+fn evolve_slv_step(
+    step: &HestonQeStep,
+    spot: f64,
+    variance: f64,
+    leverage: f64,
+    rho: f64,
+    shocks: (f64, f64),
+) -> Result<(f64, f64), HestonSlvMcError> {
+    let (log_return, next_v) = step
+        .advance_slv(variance, leverage, rho, shocks.0, shocks.1)
+        .map_err(|_| HestonSlvMcError::Numerical("invalid SLV QE-M transition or moment"))?;
+    let next = crate::paths::spot_from_log_return(spot, log_return);
+    if !next.is_finite() || next <= 0. {
+        return Err(HestonSlvMcError::Numerical("invalid SLV path state"));
+    }
+    Ok((next, next_v))
 }
 
 /// Single-barrier specification for [`HestonSlvMcModel::price_barrier`].
@@ -375,8 +332,47 @@ pub struct SlvMcDoubleBarrierSpec {
     pub is_knock_out: bool,
 }
 
-/// Calibrated particle-MC Heston Stochastic Local Volatility model matching
-/// `QuantLib::HestonSLVMCModel`.
+impl SlvMcDoubleBarrierSpec {
+    fn contains(&self, s: f64) -> bool {
+        self.lower_barrier < s && s < self.upper_barrier
+    }
+
+    // Both endpoints are strictly inside the corridor. A one-sided barrier
+    // uses zero or infinity for the missing boundary.
+    fn log_survival(&self, s: f64, next: f64, variance: f64) -> f64 {
+        if variance == 0. {
+            return 0.;
+        }
+        let gap = |a: f64, b: f64| {
+            let ratio = (a - b) / b;
+            if ratio.is_finite() {
+                ratio.ln_1p()
+            } else {
+                a.ln() - b.ln()
+            }
+        };
+        let (d0, d1) = (gap(s, self.lower_barrier), gap(next, self.lower_barrier));
+        let (u0, u1) = (gap(self.upper_barrier, s), gap(self.upper_barrier, next));
+        let lo = 2. * d0 * d1 / variance;
+        let hi = 2. * u0 * u1 / variance;
+        let near = lo.min(hi);
+        // The farther hit bounds the error of the one-sided formula.
+        if lo.is_infinite() || hi.is_infinite() || (near >= 1. && (hi - lo).abs() > 40.) {
+            return if near <= 0.5 {
+                (-(-near).exp_m1()).ln()
+            } else {
+                (-(-near).exp()).ln_1p()
+            };
+        }
+        let [d0, u0, d1, u1, dv] = [d0, u0, d1, u1, variance].map(Wide::from_f64);
+        ql_math::brownian_bridge::corridor_cell_log_survival(d0, u0, d1, u1, d0 + u0, d1 - d0, dv)
+            .to_f64()
+    }
+}
+
+/// Particle-MC Heston stochastic local volatility model using QuantLib-style
+/// leverage calibration. The stock update uses a centered QE-M transition
+/// with leverage fixed at the start of each step.
 pub struct HestonSlvMcModel {
     spot: f64,
     heston: HestonParams<f64>,
@@ -423,16 +419,12 @@ impl HestonSlvMcModel {
         L: LocalVolSurface<f64> + ?Sized,
     {
         let ref_date = r_curve.reference_date();
-        let end_time = day_counter.year_fraction(ref_date, end_date, None, None);
-        if !end_time.is_finite() || end_time <= 0.0 {
+        if end_date <= ref_date || config.mandatory_dates.iter().any(|&d| d >= end_date) {
             return Err(HestonSlvMcError::InvalidInput(
-                "end_date must be strictly after r_curve.reference_date()",
+                "end_date must be strictly after the reference and all mandatory dates",
             ));
         }
-        let mut mandatory = config.mandatory_times.clone();
-        for &d in &config.mandatory_dates {
-            mandatory.push(day_counter.year_fraction(ref_date, d, None, None));
-        }
+        let end_time = curve_time(&day_counter, ref_date, end_date);
         let mut model = Self::calibrate_timed_impl(
             local_vol,
             heston,
@@ -441,7 +433,6 @@ impl HestonSlvMcModel {
             q_curve,
             day_counter,
             end_time,
-            &mandatory,
             &config,
         )?;
         model.end_date = Some(end_date);
@@ -465,11 +456,6 @@ impl HestonSlvMcModel {
         R: YieldTermStructure<f64> + Clone + 'static,
         Q: YieldTermStructure<f64> + Clone + 'static,
     {
-        let ref_date = r_curve.reference_date();
-        let mut mandatory = config.mandatory_times.clone();
-        for &d in &config.mandatory_dates {
-            mandatory.push(day_counter.year_fraction(ref_date, d, None, None));
-        }
         Self::calibrate_timed_impl(
             local_vol,
             heston,
@@ -478,7 +464,6 @@ impl HestonSlvMcModel {
             Arc::new(q_curve.clone()),
             day_counter,
             end_time,
-            &mandatory,
             &config,
         )
     }
@@ -492,7 +477,6 @@ impl HestonSlvMcModel {
         q_curve: Arc<dyn YieldTermStructure<f64>>,
         day_counter: DayCounter,
         end_time: f64,
-        mandatory_times: &[f64],
         config: &HestonSlvMcConfig,
     ) -> Result<Self, HestonSlvMcError>
     where
@@ -516,11 +500,53 @@ impl HestonSlvMcModel {
             ));
         }
 
-        let time_grid = build_slv_time_grid(end_time, mandatory_times, config.calibration_steps)?;
+        let max_steps = match config.generator {
+            SlvMcGenerator::Philox { .. } => u32::MAX as usize,
+            SlvMcGenerator::SobolDiagonal { .. } => {
+                if config.n_particles > u32::MAX as usize {
+                    return Err(HestonSlvMcError::InvalidInput(
+                        "SLV Sobol sequence exhausted",
+                    ));
+                }
+                MAX_SOBOL_DIMENSION / 2
+            }
+        };
+        let reference_date = r_curve.reference_date();
+        if config.mandatory_dates.iter().any(|&d| d <= reference_date) {
+            return Err(HestonSlvMcError::InvalidInput(
+                "SLV mandatory dates must follow reference_date",
+            ));
+        }
+        let mandatory = config.mandatory_times.iter().copied().chain(
+            config
+                .mandatory_dates
+                .iter()
+                .map(|&d| curve_time(&day_counter, reference_date, d)),
+        );
+        if mandatory.clone().any(|t| !(0. < t && t < end_time)) {
+            return Err(HestonSlvMcError::InvalidInput(
+                "SLV mandatory knots must be interior to the calibration horizon",
+            ));
+        }
+        let time_grid = crate::paths::simulation_time_grid(
+            end_time,
+            mandatory,
+            config.calibration_steps.max(2),
+            max_steps,
+        )
+        .map_err(HestonSlvMcError::InvalidInput)?;
         let n_times = time_grid.len();
         let n_steps = n_times - 1;
         let n_bins = config.n_bins;
         let n_particles = config.n_particles;
+        if std::alloc::Layout::array::<(f64, f64)>(n_particles).is_err()
+            || std::alloc::Layout::array::<f64>(n_bins.saturating_mul(n_times)).is_err()
+            || !(config.mixing_factor * heston.sigma_v).is_finite()
+        {
+            return Err(HestonSlvMcError::InvalidInput(
+                "unrepresentable SLV calibration dimensions or mixing factor",
+            ));
+        }
 
         let lv0 = local_vol.local_vol(0.0, spot)? / heston.v0.sqrt();
         if !lv0.is_finite() || lv0 < 0.0 {
@@ -533,48 +559,42 @@ impl HestonSlvMcModel {
         let mut values_per_time = vec![vec![lv0; n_bins]; n_times];
         let half_bin = (n_bins / 2) as isize;
         let dx0 = spot * f64::EPSILON.sqrt();
-        for t_strikes in &mut strikes_per_time {
-            for (j, s_val) in t_strikes.iter_mut().enumerate() {
-                *s_val = (spot + ((j as isize - half_bin) as f64) * dx0).max(1e-12);
-            }
+        for (j, s_val) in strikes_per_time[0].iter_mut().enumerate() {
+            *s_val = spot + ((j as isize - half_bin) as f64) * dx0;
         }
 
         // Pre-draw shocks [particle][step][2] when SobolDiagonal is used (since Sobol paths are
         // generated path-by-path by Brownian bridge, whereas particle calibration advances step-by-step).
-        let mixed_sigma = config.mixing_factor * heston.sigma_v;
-        let rho_compl = (1.0 - heston.rho * heston.rho).max(0.0).sqrt();
-
         let sobol_shocks: Option<Vec<f64>> = match config.generator {
             SlvMcGenerator::Philox { .. } => None,
             SlvMcGenerator::SobolDiagonal {
                 family,
                 direction_seed,
             } => {
-                if 2 * n_steps <= MAX_SOBOL_DIMENSION {
-                    let step_end_times = time_grid[1..].to_vec();
-                    let mut sobol_gen = SobolBrownianGenerator::try_new(
-                        2,
-                        step_end_times,
-                        BridgeOrdering::Diagonal,
-                        BridgeUnits::Normalized,
-                        BrownianSequence::Sobol {
-                            family,
-                            direction_seed,
-                        },
-                    )
-                    .map_err(|e| HestonSlvMcError::Sobol(e.to_string()))?;
-                    let mut all = vec![0.0; n_particles * n_steps * 2];
-                    for i in 0..n_particles {
-                        let p = sobol_gen
-                            .next_path()
-                            .map_err(|e| HestonSlvMcError::Sobol(e.to_string()))?;
-                        let base = i * n_steps * 2;
-                        all[base..(base + n_steps * 2)].copy_from_slice(p);
-                    }
-                    Some(all)
-                } else {
-                    None
+                let step_end_times = time_grid[1..].to_vec();
+                let mut sobol_gen = SobolBrownianGenerator::try_new(
+                    2,
+                    step_end_times,
+                    BridgeOrdering::Diagonal,
+                    BridgeUnits::Normalized,
+                    BrownianSequence::Sobol {
+                        family,
+                        direction_seed,
+                    },
+                )
+                .map_err(|e| HestonSlvMcError::Sobol(e.to_string()))?;
+                let len = n_particles.saturating_mul(n_steps * 2);
+                let mut all = Vec::new();
+                all.try_reserve_exact(len).map_err(|_| {
+                    HestonSlvMcError::InvalidInput("SLV Sobol sample capacity overflow")
+                })?;
+                for _ in 0..n_particles {
+                    let p = sobol_gen
+                        .next_path()
+                        .map_err(|e| HestonSlvMcError::Sobol(e.to_string()))?;
+                    all.extend_from_slice(p);
                 }
+                Some(all)
             }
         };
 
@@ -594,44 +614,17 @@ impl HestonSlvMcModel {
         for step_idx in 1..n_times {
             let t0 = time_grid[step_idx - 1];
             let t1 = time_grid[step_idx];
-            let dt = t1 - t0;
-
-            let df0 = r_curve.discount_factor(t0);
-            let df1 = r_curve.discount_factor(t1);
-            let qf0 = q_curve.discount_factor(t0);
-            let qf1 = q_curve.discount_factor(t1);
-            if df0 <= 0.0 || df1 <= 0.0 || qf0 <= 0.0 || qf1 <= 0.0 {
-                return Err(HestonSlvMcError::InvalidInput(
-                    "non-positive discount factor in HestonSlvMcModel calibration",
-                ));
-            }
-            let mu_dt = (qf1 / qf0).ln() - (df1 / df0).ln();
+            let step = slv_step(
+                r_curve.as_ref(),
+                q_curve.as_ref(),
+                heston,
+                config.mixing_factor,
+                t0,
+                t1,
+            )?;
 
             let prev_ks = &strikes_per_time[step_idx - 1];
             let prev_ls = &values_per_time[step_idx - 1];
-            let eval_prev_l = |s_val: f64| -> f64 {
-                let m = prev_ks.len();
-                if m == 1 || prev_ks[0] >= prev_ks[m - 1] {
-                    return prev_ls[m / 2];
-                }
-                if s_val <= prev_ks[0] {
-                    return prev_ls[0];
-                }
-                if s_val >= prev_ks[m - 1] {
-                    return prev_ls[m - 1];
-                }
-                let j = prev_ks
-                    .partition_point(|&k| k <= s_val)
-                    .saturating_sub(1)
-                    .min(m - 2);
-                let dk = prev_ks[j + 1] - prev_ks[j];
-                if dk <= 1e-15 * prev_ks[j].max(1.0) {
-                    prev_ls[j]
-                } else {
-                    prev_ls[j] + (s_val - prev_ks[j]) * (prev_ls[j + 1] - prev_ls[j]) / dk
-                }
-            };
-
             for (i, (s_p, v_p)) in particles.iter_mut().enumerate() {
                 let (dw0, dw1) = if let Some(ref buf) = sobol_shocks {
                     let off = (i * n_steps + (step_idx - 1)) * 2;
@@ -640,26 +633,9 @@ impl HestonSlvMcModel {
                     let z = philox.normal4(i as u64, (step_idx - 1) as u32);
                     (z[0], z[1])
                 };
-                let l0 = eval_prev_l(*s_p);
-                let (s_next, v_next) = evolve_slv_step(
-                    *s_p,
-                    *v_p,
-                    l0,
-                    mu_dt,
-                    dt,
-                    heston.kappa,
-                    heston.theta,
-                    mixed_sigma,
-                    heston.rho,
-                    rho_compl,
-                    dw0,
-                    dw1,
-                );
-                if !s_next.is_finite() || s_next <= 0.0 || !v_next.is_finite() {
-                    return Err(HestonSlvMcError::Numerical(
-                        "non-finite particle state during SLV calibration",
-                    ));
-                }
+                let l0 = FixedLocalVolGrid::interpolate_slice(prev_ks, prev_ls, *s_p);
+                let (s_next, v_next) =
+                    evolve_slv_step(&step, *s_p, *v_p, l0, heston.rho, (dw0, dw1))?;
                 *s_p = s_next;
                 *v_p = v_next;
             }
@@ -670,20 +646,25 @@ impl HestonSlvMcModel {
             for b in 0..n_bins {
                 let inc = k_per_bin + usize::from(b < rem_bins);
                 let e_idx = s_idx + inc;
-                let mut sum_v = 0.0;
+                let mut sum_v = crate::paths::PayoffSum::new();
                 for p in &particles[s_idx..e_idx] {
-                    sum_v += p.1;
+                    sum_v.add(p.1);
                 }
-                let cond_v = (sum_v / inc as f64).max(1e-14);
-                let bin_spot = 0.5 * (particles[e_idx - 1].0 + particles[s_idx].0);
+                let cond_v = sum_v.finish(|sum| sum / inc as f64);
+                let bin_spot = particles[e_idx - 1].0.midpoint(particles[s_idx].0);
                 let lv = local_vol.local_vol(t1, bin_spot)?;
+                if !lv.is_finite() || lv < 0. || !cond_v.is_finite() {
+                    return Err(HestonSlvMcError::Numerical("invalid SLV calibration slice"));
+                }
                 strikes_per_time[step_idx][b] = bin_spot;
-                values_per_time[step_idx][b] = (lv * lv / cond_v).max(0.0).sqrt();
+                // Retain the empty-variance-bin fallback for a QE atom at zero.
+                // Every positive conditional variance fixes the leverage exactly.
+                let denom = if cond_v == 0. { 1e-14 } else { cond_v };
+                values_per_time[step_idx][b] = lv / denom.sqrt();
                 s_idx = e_idx;
             }
         }
 
-        let reference_date = r_curve.reference_date();
         let leverage = FixedLocalVolGrid::try_new(time_grid, strikes_per_time, values_per_time)?;
 
         Ok(Self {
@@ -753,7 +734,7 @@ impl HestonSlvMcModel {
             .collect();
         knots.push(expiry_time);
         knots.sort_by(f64::total_cmp);
-        knots.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * expiry_time.max(1.0));
+        knots.dedup();
 
         let mut grid = Vec::with_capacity(knots.len() + 1);
         grid.push(0.0);
@@ -791,7 +772,7 @@ impl HestonSlvMcModel {
             return Ok((v, 0.0));
         }
 
-        self.price_observed(expiry_time, &[], n_paths, seed, |path| {
+        self.price_observed(expiry_time, &[], n_paths, seed, None, |path| {
             if is_call {
                 (path[0] - strike).max(0.0)
             } else {
@@ -808,9 +789,12 @@ impl HestonSlvMcModel {
         n_paths: usize,
         seed: u64,
     ) -> Result<(f64, f64), HestonSlvMcError> {
-        let t = self
-            .day_counter
-            .year_fraction(self.reference_date, expiry_date, None, None);
+        if expiry_date < self.reference_date {
+            return Err(HestonSlvMcError::InvalidInput(
+                "expiry_date precedes reference_date",
+            ));
+        }
+        let t = curve_time(&self.day_counter, self.reference_date, expiry_date);
         self.price_european(strike, t, is_call, n_paths, seed)
     }
 
@@ -846,95 +830,15 @@ impl HestonSlvMcModel {
             SlvBarrierType::DownAndOut | SlvBarrierType::UpAndOut
         );
 
-        let breached_at_start = if is_down {
-            self.spot <= spec.barrier
-        } else {
-            self.spot >= spec.barrier
+        let window = SlvMcDoubleBarrierSpec {
+            lower_barrier: if is_down { spec.barrier } else { 0. },
+            upper_barrier: if is_down { f64::INFINITY } else { spec.barrier },
+            strike: spec.strike,
+            rebate: spec.rebate,
+            is_call: spec.is_call,
+            is_knock_out,
         };
-        if breached_at_start {
-            if is_knock_out {
-                return Ok((spec.rebate * self.r_curve.discount_factor(expiry_time), 0.0));
-            } else {
-                return self.price_european(spec.strike, expiry_time, spec.is_call, n_paths, seed);
-            }
-        }
-
-        let grid = self.simulation_grid(expiry_time, &[])?;
-        let m_steps = grid.len() - 1;
-        let mut step_mu_dt = Vec::with_capacity(m_steps);
-        for k in 0..m_steps {
-            let t0 = grid[k];
-            let t1 = grid[k + 1];
-            let mu_dt = (self.q_curve.discount_factor(t1) / self.q_curve.discount_factor(t0)).ln()
-                - (self.r_curve.discount_factor(t1) / self.r_curve.discount_factor(t0)).ln();
-            step_mu_dt.push(mu_dt);
-        }
-
-        let df_end = self.r_curve.discount_factor(expiry_time);
-        let mixed_sigma = self.mixing_factor * self.heston.sigma_v;
-        let rho_compl = (1.0 - self.heston.rho * self.heston.rho).max(0.0).sqrt();
-        let rng = PhiloxRng::new(seed);
-        let ln_b = spec.barrier.ln();
-
-        let sim_one = |sign: f64, p_idx: u64| -> f64 {
-            let mut s = self.spot;
-            let mut v = self.heston.v0;
-            let mut survival = 1.0_f64;
-
-            for k in 0..m_steps {
-                let t0 = grid[k];
-                let dt = grid[k + 1] - t0;
-                let z = rng.normal4(p_idx, k as u32);
-                let l0 = self.leverage.eval(t0, s);
-                let (s_next, v_next) = evolve_slv_step(
-                    s,
-                    v,
-                    l0,
-                    step_mu_dt[k],
-                    dt,
-                    self.heston.kappa,
-                    self.heston.theta,
-                    mixed_sigma,
-                    self.heston.rho,
-                    rho_compl,
-                    sign * z[0],
-                    sign * z[1],
-                );
-                let hit = if is_down {
-                    s_next <= spec.barrier
-                } else {
-                    s_next >= spec.barrier
-                };
-                if hit {
-                    survival = 0.0;
-                } else if spec.continuous_bridge {
-                    let v_eff = (0.5 * (v + v_next) * l0 * l0 * dt).max(1e-16);
-                    let d0 = (s.ln() - ln_b).abs();
-                    let d1 = (s_next.ln() - ln_b).abs();
-                    let p_no_hit = 1.0 - (-2.0 * d0 * d1 / v_eff).exp();
-                    survival *= p_no_hit.clamp(0.0, 1.0);
-                }
-                s = s_next;
-                v = v_next;
-            }
-
-            let vanilla = if spec.is_call {
-                (s - spec.strike).max(0.0)
-            } else {
-                (spec.strike - s).max(0.0)
-            };
-            let hit_prob = 1.0 - survival;
-            let val = if is_knock_out {
-                survival * vanilla + hit_prob * spec.rebate
-            } else {
-                hit_prob * vanilla + survival * spec.rebate
-            };
-            val * df_end
-        };
-
-        slv_estimate(n_paths, 1.0, |p, paired| {
-            (sim_one(1.0, p), paired.then(|| sim_one(-1.0, p)))
-        })
+        self.price_window(window, spec.continuous_bridge, expiry_time, n_paths, seed)
     }
 
     /// Monte Carlo double-barrier option pricing under the calibrated SLV process.
@@ -961,87 +865,37 @@ impl HestonSlvMcModel {
             ));
         }
 
-        if self.spot <= spec.lower_barrier || self.spot >= spec.upper_barrier {
-            if spec.is_knock_out {
-                return Ok((spec.rebate * self.r_curve.discount_factor(expiry_time), 0.0));
-            } else {
+        self.price_window(*spec, true, expiry_time, n_paths, seed)
+    }
+
+    fn price_window(
+        &self,
+        spec: SlvMcDoubleBarrierSpec,
+        continuous: bool,
+        expiry_time: f64,
+        n_paths: usize,
+        seed: u64,
+    ) -> Result<(f64, f64), HestonSlvMcError> {
+        if !spec.contains(self.spot) {
+            if !spec.is_knock_out {
                 return self.price_european(spec.strike, expiry_time, spec.is_call, n_paths, seed);
             }
-        }
-
-        let grid = self.simulation_grid(expiry_time, &[])?;
-        let m_steps = grid.len() - 1;
-        let mut step_mu_dt = Vec::with_capacity(m_steps);
-        for k in 0..m_steps {
-            let t0 = grid[k];
-            let t1 = grid[k + 1];
-            let mu_dt = (self.q_curve.discount_factor(t1) / self.q_curve.discount_factor(t0)).ln()
-                - (self.r_curve.discount_factor(t1) / self.r_curve.discount_factor(t0)).ln();
-            step_mu_dt.push(mu_dt);
-        }
-
-        let df_end = self.r_curve.discount_factor(expiry_time);
-        let mixed_sigma = self.mixing_factor * self.heston.sigma_v;
-        let rho_compl = (1.0 - self.heston.rho * self.heston.rho).max(0.0).sqrt();
-        let rng = PhiloxRng::new(seed);
-        let ln_lo = spec.lower_barrier.ln();
-        let ln_hi = spec.upper_barrier.ln();
-
-        let sim_one = |sign: f64, p_idx: u64| -> f64 {
-            let mut s = self.spot;
-            let mut v = self.heston.v0;
-            let mut survival = 1.0_f64;
-
-            for k in 0..m_steps {
-                let t0 = grid[k];
-                let dt = grid[k + 1] - t0;
-                let z = rng.normal4(p_idx, k as u32);
-                let l0 = self.leverage.eval(t0, s);
-                let (s_next, v_next) = evolve_slv_step(
-                    s,
-                    v,
-                    l0,
-                    step_mu_dt[k],
-                    dt,
-                    self.heston.kappa,
-                    self.heston.theta,
-                    mixed_sigma,
-                    self.heston.rho,
-                    rho_compl,
-                    sign * z[0],
-                    sign * z[1],
-                );
-                if s_next <= spec.lower_barrier || s_next >= spec.upper_barrier {
-                    survival = 0.0;
-                } else {
-                    let v_eff = (0.5 * (v + v_next) * l0 * l0 * dt).max(1e-16);
-                    let ln_s0 = s.ln();
-                    let ln_s1 = s_next.ln();
-                    let p_lo = (-2.0 * (ln_s0 - ln_lo) * (ln_s1 - ln_lo) / v_eff).exp();
-                    let p_hi = (-2.0 * (ln_hi - ln_s0) * (ln_hi - ln_s1) / v_eff).exp();
-                    survival *= (1.0 - p_lo - p_hi).clamp(0.0, 1.0);
-                }
-                s = s_next;
-                v = v_next;
+            let pv = spec.rebate * discount(self.r_curve.as_ref(), expiry_time)?;
+            if !pv.is_finite() {
+                return Err(HestonSlvMcError::Numerical(
+                    "non-finite discounted SLV rebate",
+                ));
             }
-
-            let vanilla = if spec.is_call {
-                (s - spec.strike).max(0.0)
-            } else {
-                (spec.strike - s).max(0.0)
-            };
-            let hit_prob = 1.0 - survival;
-            let val = if spec.is_knock_out {
-                survival * vanilla + hit_prob * spec.rebate
-            } else {
-                hit_prob * vanilla + survival * spec.rebate
-            };
-            val * df_end
-        };
-
-        slv_estimate(n_paths, 1.0, |p, paired| {
-            (sim_one(1.0, p), paired.then(|| sim_one(-1.0, p)))
-        })
+            return Ok((pv, 0.));
+        }
+        self.price_observed(
+            expiry_time,
+            &[],
+            n_paths,
+            seed,
+            Some((spec, continuous)),
+            |path| crate::paths::intrinsic(path[0], spec.strike, spec.is_call),
+        )
     }
 
     /// Price a general discounted path-dependent payoff $P(0, T) \cdot g(S_{t_1}, \dots, S_{t_m})$
@@ -1060,6 +914,7 @@ impl HestonSlvMcModel {
             || observation_times
                 .iter()
                 .any(|t| !t.is_finite() || *t <= 0.0)
+            || observation_times.windows(2).any(|w| w[0] >= w[1])
             || n_paths < 2
         {
             return Err(HestonSlvMcError::InvalidInput(
@@ -1067,15 +922,7 @@ impl HestonSlvMcModel {
             ));
         }
         let expiry_time = *observation_times.last().unwrap();
-        if observation_times
-            .windows(2)
-            .any(|w| w[1] - w[0] <= 1e-11 * expiry_time.max(1.0))
-        {
-            return Err(HestonSlvMcError::InvalidInput(
-                "observation_times must be strictly separated beyond grid deduplication tolerance",
-            ));
-        }
-        self.price_observed(expiry_time, observation_times, n_paths, seed, payoff)
+        self.price_observed(expiry_time, observation_times, n_paths, seed, None, payoff)
     }
 
     fn price_observed(
@@ -1084,22 +931,26 @@ impl HestonSlvMcModel {
         observation_times: &[f64],
         n_paths: usize,
         seed: u64,
+        barrier: Option<(SlvMcDoubleBarrierSpec, bool)>,
         payoff: impl Fn(&[f64]) -> f64,
     ) -> Result<(f64, f64), HestonSlvMcError> {
         let grid = self.simulation_grid(expiry_time, observation_times)?;
         let m_steps = grid.len() - 1;
-        let mut step_mu_dt = Vec::with_capacity(m_steps);
+        let mut steps = Vec::with_capacity(m_steps);
         let mut obs_at_step: Vec<Option<usize>> = vec![None; m_steps];
         let mut obs_cursor = 0usize;
         for k in 0..m_steps {
             let t0 = grid[k];
             let t1 = grid[k + 1];
-            let mu_dt = (self.q_curve.discount_factor(t1) / self.q_curve.discount_factor(t0)).ln()
-                - (self.r_curve.discount_factor(t1) / self.r_curve.discount_factor(t0)).ln();
-            step_mu_dt.push(mu_dt);
-            if obs_cursor < observation_times.len()
-                && (t1 - observation_times[obs_cursor]).abs() <= 1e-11 * expiry_time.max(1.0)
-            {
+            steps.push(slv_step(
+                self.r_curve.as_ref(),
+                self.q_curve.as_ref(),
+                self.heston,
+                self.mixing_factor,
+                t0,
+                t1,
+            )?);
+            if observation_times.get(obs_cursor) == Some(&t1) {
                 obs_at_step[k] = Some(obs_cursor);
                 obs_cursor += 1;
             }
@@ -1110,9 +961,7 @@ impl HestonSlvMcModel {
             ));
         }
 
-        let df_end = self.r_curve.discount_factor(expiry_time);
-        let mixed_sigma = self.mixing_factor * self.heston.sigma_v;
-        let rho_compl = (1.0 - self.heston.rho * self.heston.rho).max(0.0).sqrt();
+        let df_end = discount(self.r_curve.as_ref(), expiry_time)?;
         let rng = PhiloxRng::new(seed);
         // A European payoff only needs the terminal spot.
         if observation_times.is_empty() {
@@ -1121,38 +970,70 @@ impl HestonSlvMcModel {
         let mut obs_pos = vec![0.0; observation_times.len().max(1)];
         let mut obs_neg = vec![0.0; obs_pos.len()];
 
-        slv_estimate(n_paths, df_end, |p, paired| {
-            let mut positive = (self.spot, self.heston.v0);
+        // Preserve the original discount order: barrier cash before pairing,
+        // vanilla and path-dependent cash after pairing.
+        let settle = |obs: &[f64], log_survival: f64| {
+            let value = payoff(obs);
+            let Some((spec, _)) = barrier else {
+                return value;
+            };
+            let survive = log_survival.exp();
+            let hit = -log_survival.exp_m1();
+            let cash = if spec.is_knock_out {
+                survive * value + hit * spec.rebate
+            } else {
+                hit * value + survive * spec.rebate
+            };
+            cash * df_end
+        };
+        let df = if barrier.is_some() { 1. } else { df_end };
+        slv_estimate(n_paths, df, |p, paired| {
+            let mut positive = (self.spot, self.heston.v0, 0.);
             let mut negative = positive;
             for k in 0..m_steps {
                 let t0 = grid[k];
                 let z = rng.normal4(p, k as u32);
-                let advance = |(s, v), sign: f64| {
-                    evolve_slv_step(
+                let advance = |(s, v, mut log_survival), sign: f64| {
+                    let dt = grid[k + 1] - t0;
+                    let leverage = self.leverage.eval(t0, s);
+                    let (next, v_next) = evolve_slv_step(
+                        &steps[k],
                         s,
                         v,
-                        self.leverage.eval(t0, s),
-                        step_mu_dt[k],
-                        grid[k + 1] - t0,
-                        self.heston.kappa,
-                        self.heston.theta,
-                        mixed_sigma,
+                        leverage,
                         self.heston.rho,
-                        rho_compl,
-                        sign * z[0],
-                        sign * z[1],
-                    )
+                        (sign * z[0], sign * z[1]),
+                    )?;
+                    if let Some((spec, continuous)) = barrier
+                        && log_survival != f64::NEG_INFINITY
+                    {
+                        if !spec.contains(next) {
+                            log_survival = f64::NEG_INFINITY;
+                        } else if continuous {
+                            let dv = v.midpoint(v_next) * leverage * leverage * dt;
+                            if !dv.is_finite() {
+                                return Err(HestonSlvMcError::Numerical(
+                                    "invalid SLV bridge variance",
+                                ));
+                            }
+                            log_survival += spec.log_survival(s, next, dv);
+                        }
+                    }
+                    Ok((next, v_next, log_survival))
                 };
-                positive = advance(positive, 1.);
+                positive = advance(positive, 1.)?;
                 if paired {
-                    negative = advance(negative, -1.);
+                    negative = advance(negative, -1.)?;
                 }
                 if let Some(oi) = obs_at_step[k] {
                     obs_pos[oi] = positive.0;
                     obs_neg[oi] = negative.0;
                 }
             }
-            (payoff(&obs_pos), paired.then(|| payoff(&obs_neg)))
+            Ok((
+                settle(&obs_pos, positive.2),
+                paired.then(|| settle(&obs_neg, negative.2)),
+            ))
         })
     }
 }

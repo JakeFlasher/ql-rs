@@ -1,5 +1,6 @@
-use crate::curves::{DiscountCurve, YieldTermStructure};
-use ql_ad::{Real, TapeVar};
+use crate::curves::{DiscountCurve, YieldTermStructure, log_discount_at, weighted_exp};
+use crate::yield_adapters::shifted_discount_at;
+use ql_ad::{Real, TapeScope, TapeVar};
 use ql_time::{Date, DayCounter};
 use std::borrow::Borrow;
 use std::sync::Arc;
@@ -195,6 +196,32 @@ fn custom_id(name: &str) -> Option<u16> {
         .strip_suffix(')')?;
     inner.parse().ok()
 }
+
+fn checked_market_quote<T: Real>(
+    curve: &dyn YieldTermStructure<T>,
+    time: f64,
+    price: impl FnOnce(T) -> Option<T>,
+) -> Option<T> {
+    if !time.is_finite() {
+        return None;
+    }
+    TapeScope::rollback_on_err(|| {
+        // A discount can overflow even when carry offsets it. Keep only the detached
+        // quote in that case, so log_discount_at can verify the underlying zero rate.
+        let df = TapeScope::rollback_on_err(|| {
+            let d = curve.discount_factor(time);
+            d.val().is_finite().then_some(d).ok_or(d.val())
+        })
+        .unwrap_or_else(T::from_f64);
+        if df.val().is_nan() || df.val() < 0. {
+            return Err(());
+        }
+        let value = price(df).ok_or(())?;
+        value.all_lanes_finite().then_some(value).ok_or(())
+    })
+    .ok()
+}
+
 impl<T: Real> std::fmt::Debug for MarketContext<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MarketContext")
@@ -385,10 +412,32 @@ impl<T: Real + 'static> MarketContext<T> {
         time: f64,
     ) -> Option<T> {
         let spot = self.spot(asset)?;
-        let df = self.discount(discount_curve_name)?.discount_factor(time);
+        let curve = self.discount(discount_curve_name)?;
         let q = self.dividend_yield(asset).unwrap_or_else(T::zero);
         let b = self.borrow_rate(asset).unwrap_or_else(T::zero);
-        Some(spot * (-(q + b) * time.max(0.0)).exp() / df)
+        checked_market_quote(curve, time, |df| {
+            let dt = -time.max(0.);
+            let carry = if (q.val() + b.val()).is_infinite() {
+                q * dt + b * dt
+            } else {
+                (q + b) * dt
+            };
+            if !spot.all_lanes_finite() || !carry.all_lanes_finite() {
+                return None;
+            }
+            if df.val().is_normal()
+                && df.all_lanes_finite()
+                && carry.val().abs() < 700.
+                && (spot.val().abs().ln() + carry.val()).abs() < 700.
+            {
+                return Some(spot * carry.exp() / df);
+            }
+            let growth = carry - log_discount_at(&curve, time, df);
+            if !growth.all_lanes_finite() {
+                return None;
+            }
+            Some(weighted_exp(spot, growth))
+        })
     }
     pub fn risky_discount_factor(
         &self,
@@ -396,9 +445,14 @@ impl<T: Real + 'static> MarketContext<T> {
         credit_name: &str,
         time: f64,
     ) -> Option<T> {
-        let df = self.discount(discount_curve_name)?.discount_factor(time);
+        let curve = self.discount(discount_curve_name)?;
         let spread = self.credit_spread(credit_name).unwrap_or_else(T::zero);
-        Some(df * (-spread * time.max(0.0)).exp())
+        checked_market_quote(curve, time, |df| {
+            let carry = -spread * time.max(0.);
+            carry
+                .all_lanes_finite()
+                .then(|| shifted_discount_at(&curve, time, df, carry))
+        })
     }
 }
 
@@ -412,11 +466,14 @@ struct LiftedNamedCurve {
 }
 
 fn lift(value: f64) -> TapeVar<f64> {
-    ql_ad::TapeScope::try_with_active(|tape| tape.input(value))
-        .unwrap_or_else(|| TapeVar::from_f64(value))
+    TapeScope::try_with_active(|tape| tape.input(value)).unwrap_or_else(|| TapeVar::from_f64(value))
 }
 
 impl YieldTermStructure<TapeVar<f64>> for LiftedNamedCurve {
+    fn flat_zero_rate(&self) -> Option<TapeVar<f64>> {
+        self.source.flat_zero_rate().map(lift)
+    }
+
     fn reference_date(&self) -> Date {
         self.source.reference_date()
     }

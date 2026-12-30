@@ -39,6 +39,8 @@ checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 name = "ccb"
 version = "0.2.0"
 dependencies = [
+ "num-rational",
+ "num-traits",
  "ql-ad",
  "ql-credit",
  "ql-curves",
@@ -518,6 +520,7 @@ dependencies = [
  "ql-instruments",
  "ql-math",
  "ql-time",
+ "ql-vol",
  "thiserror",
 ]
 
@@ -529,6 +532,7 @@ dependencies = [
  "ql-ad",
  "ql-math",
  "ql-time",
+ "ql-vol",
  "thiserror",
 ]
 
@@ -540,6 +544,7 @@ dependencies = [
  "ql-ad",
  "ql-math",
  "ql-mc",
+ "ql-vol",
  "thiserror",
 ]
 
@@ -617,6 +622,7 @@ dependencies = [
  "ql-ad",
  "ql-curves",
  "ql-math",
+ "ql-models",
  "ql-time",
  "ql-vol",
  "serde",
@@ -630,6 +636,7 @@ version = "0.2.0"
 dependencies = [
  "ql-ad",
  "ql-instruments",
+ "ql-math",
  "ql-vol",
 ]
 
@@ -694,6 +701,7 @@ version = "0.2.0"
 dependencies = [
  "ccb",
  "nalgebra",
+ "num-rational",
  "ql-ad",
  "ql-credit",
  "ql-curves",
@@ -704,6 +712,7 @@ dependencies = [
  "ql-rates",
  "ql-scripting",
  "ql-time",
+ "ql-vol",
  "ql-xva",
  "rayon",
  "thiserror",
@@ -798,6 +807,7 @@ dependencies = [
  "ql-models",
  "ql-scripting",
  "ql-time",
+ "ql-vol",
  "thiserror",
 ]
 

@@ -1,6 +1,8 @@
 //! Fontana (2023) CIR++ exact affine 1M & 3M SOFR futures.
-use ql_ad::Real;
-use ql_curves::YieldTermStructure;
+use crate::sv_cheyette::{Cplx, step_riccati_segment};
+use ql_ad::{Jet1, Real};
+use ql_curves::{YieldTermStructure, log_discount_ratio};
+use ql_math::ou_moments::{decay_moment2, decay_ratio, log_ratio};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CirppSofrFuturesSpec<T: Real = f64> {
@@ -22,51 +24,53 @@ pub struct CirppSofrFuturesValuation<T: Real = f64> {
     pub shift_integral_l: T,
 }
 
-fn cir_bond_phi_psi<T: Real>(b: T, beta: T, sigma: T, tau: f64) -> (T, T) {
-    if tau <= 1e-12 {
-        return (T::zero(), T::zero());
+// log E[exp(q ∫X ds + u Xτ) | X₀=x] = b ∫B ds + B x, q = ±1.
+// Use the same Riccati flow for both signs. The square-root closed form
+// loses precision at sigma=0 and loses derivatives at beta²=2 sigma².
+fn cir_integral<T: Real>(b: T, beta: T, variance: T, tau: f64, q: f64, u: T) -> (T, T) {
+    let invalid = || (T::from_f64(f64::NAN), T::from_f64(f64::NAN));
+    // Reject the first pole before analytic continuation can produce a
+    // spurious finite value for a non-existent positive exponential moment.
+    let omega_sq = 2. * q * variance.val() - beta.val().powi(2);
+    if omega_sq > 0. {
+        let omega = omega_sq.sqrt();
+        if omega * tau * 0.5 >= std::f64::consts::FRAC_PI_2 + (beta.val() / omega).atan() {
+            return invalid();
+        }
     }
-    let s2 = (sigma * sigma).max_val(T::from_f64(1e-14));
-    let th1 = (beta * beta + s2 * 2.0).sqrt();
-    let e_th = (th1 * tau).exp();
-    let denom = th1 * 2.0 + (beta + th1) * (e_th - T::one());
-    let num = th1 * 2.0 * ((th1 + beta) * (0.5 * tau)).exp();
-    let phi = (b * 2.0 / s2) * (num / denom).max_val(T::from_f64(1e-14)).ln();
-    let psi = -(e_th - T::one()) * 2.0 / denom;
-    (phi, psi)
+    match step_riccati_segment(
+        Cplx::from_real(u),
+        Cplx::from_real(beta),
+        Cplx::from_real(T::from_f64(q)),
+        variance,
+        tau,
+        false,
+    ) {
+        Ok((psi, integral)) => (b * integral.re, psi.re),
+        Err(_) => invalid(),
+    }
 }
 
-fn cir_compounded_phi_psi<T: Real>(b: T, beta: T, sigma: T, tau: f64) -> (T, T) {
-    if tau <= 1e-12 {
-        return (T::zero(), T::zero());
-    }
-    let s2 = (sigma * sigma).max_val(T::from_f64(1e-14));
-    let disc = beta * beta - s2 * 2.0;
-    if disc.val() > 1e-10 {
-        let th = disc.sqrt();
-        let e_th = (th * tau).exp();
-        let denom = th * 2.0 + (beta + th) * (e_th - T::one());
-        let num = th * 2.0 * ((th + beta) * (0.5 * tau)).exp();
-        let phi = (b * 2.0 / s2) * (num / denom).max_val(T::from_f64(1e-14)).ln();
-        let psi = (e_th - T::one()) * 2.0 / denom;
-        (phi, psi)
-    } else if disc.val() < -1e-10 {
-        let om = (-disc).sqrt();
-        let half_om = om * (0.5 * tau);
-        let denom = om * half_om.cos() + beta * half_om.sin();
-        let num = om * (beta * (0.5 * tau)).exp();
-        let phi = (b * 2.0 / s2) * (num / denom).max_val(T::from_f64(1e-14)).ln();
-        let psi = half_om.sin() * 2.0 / denom;
-        (phi, psi)
-    } else {
-        let denom = T::from_f64(2.0) + beta * tau;
-        let phi = (b * 2.0 / s2)
-            * (T::from_f64(2.0) * (beta * (0.5 * tau)).exp() / denom)
-                .max_val(T::from_f64(1e-14))
-                .ln();
-        let psi = T::from_f64(2.0 * tau) / denom;
-        (phi, psi)
-    }
+// Log CIR bond ratio and log convexity factor of the compounded future.
+fn log_moments<T: Real>(
+    b: T,
+    beta: T,
+    variance: T,
+    x0: T,
+    [s, t]: [f64; 2],
+    b_s: T,
+    e_bs: T,
+) -> (T, T) {
+    // Continue the negative flow over just the accrual interval. Its
+    // integral is the increment of the affine constant in the bond ratio.
+    let (_, psi_s) = cir_integral(b, beta, variance, s, -1., T::zero());
+    let (delta_phi, psi_t) = cir_integral(b, beta, variance, t - s, -1., psi_s);
+    let ratio = delta_phi + (psi_t - psi_s) * x0;
+    let (phi_tau_pos, u_s) = cir_integral(b, beta, variance, t - s, 1., T::zero());
+    let w = u_s * variance * b_s * 0.5;
+    let phi_s_u = b * u_s * b_s * log_ratio(-w);
+    let psi_s_u = u_s * e_bs / (T::one() - w);
+    (ratio, ratio + phi_tau_pos + phi_s_u + psi_s_u * x0)
 }
 
 /// Fontana (2023) CIR++ exact affine 1M (arithmetic average) & 3M (compounded in-arrears)
@@ -79,47 +83,53 @@ pub fn price_cirpp_sofr_futures<T: Real>(
     let t = spec.end_time.max(s + 1e-8);
     let dt = t - s;
     let b = spec.b_drift;
-    let beta = spec.beta_mean_reversion.max_val(T::from_f64(1e-8));
+    let beta = spec.beta_mean_reversion.max_val(T::zero());
     let sigma = spec.sigma;
     let x0 = spec.x0;
 
-    let ps = curve.discount_factor(s).max_val(T::from_f64(1e-12));
-    let pt = curve.discount_factor(t).max_val(T::from_f64(1e-12));
-    let ois_fwd = (ps / pt - T::one()) / dt;
-    let log_bond_ratio = (ps / pt).ln();
+    let ps = curve.discount_factor(s);
+    let pt = curve.discount_factor(t);
+    let log_bond_ratio = log_discount_ratio(curve, s, ps, t, pt);
+    let ois_fwd = log_bond_ratio.exp_m1() / dt;
 
-    if sigma.val().abs() < 1e-10 {
-        let cont_fwd = log_bond_ratio / dt;
-        return CirppSofrFuturesValuation {
-            ois_forward_rate: ois_fwd,
-            futures_rate_3m_compounded: ois_fwd,
-            convexity_adjustment_3m: T::zero(),
-            futures_rate_1m_arithmetic: cont_fwd,
-            convexity_adjustment_1m: T::zero(),
-            shift_integral_l: log_bond_ratio,
-        };
-    }
-
-    let (phi_s_neg, psi_s_neg) = cir_bond_phi_psi(b, beta, sigma, s);
-    let (phi_t_neg, psi_t_neg) = cir_bond_phi_psi(b, beta, sigma, t);
-    let l_st = log_bond_ratio + (phi_t_neg - phi_s_neg) + (psi_t_neg - psi_s_neg) * x0;
-
-    let (phi_tau_pos, u_s) = cir_compounded_phi_psi(b, beta, sigma, dt);
-    let s2 = sigma * sigma;
     let e_bs = (-beta * s).exp();
-    let one_minus_eb = T::one() - e_bs;
-    let denom_s = (T::one() - u_s * s2 * one_minus_eb / (beta * 2.0)).max_val(T::from_f64(1e-12));
-    let phi_s_u = -(b * 2.0 / s2) * denom_s.ln();
-    let psi_s_u = u_s * e_bs / denom_s;
+    let b_s = decay_ratio(beta * s) * s;
+    let ex_s = x0 * e_bs + b * b_s;
+    let b_dt = decay_ratio(beta * dt) * dt;
+    let ey_st = ex_s * b_dt + b * (dt * dt) * decay_moment2(beta * dt);
 
-    let log_mgf_3m = l_st + phi_tau_pos + phi_s_u + psi_s_u * x0;
-    let fut_3m = (log_mgf_3m.exp() - T::one()) / dt;
-    let conv_3m = fut_3m - ois_fwd;
-
-    let ey_st = (b / beta) * dt + (x0 - b / beta) * (e_bs - (-beta * t).exp()) / beta;
-    let fut_1m = (l_st + ey_st) / dt;
-    let cont_fwd = log_bond_ratio / dt;
-    let conv_1m = fut_1m - cont_fwd;
+    let (shift, arithmetic_bias, log_adjustment) =
+        if sigma.val() == 0. && !sigma.has_nonzero_derivative_lanes() {
+            (log_bond_ratio - ey_st, T::zero(), T::zero())
+        } else if sigma.val().abs() * (b_s.val() + e_bs.val() * b_dt.val()) <= 1e-2 {
+            // Both biases vanish at zero variance. Two-point Gauss integration
+            // of the variance derivatives avoids subtracting the deterministic
+            // carry, with relative remainder O((sigma B(t))^8).
+            let half = sigma * sigma * 0.5;
+            let node = 1. / 3_f64.sqrt();
+            let [(a, p), (b, q)] = [1. - node, 1. + node].map(|u| {
+                let c = Jet1::<T>::constant;
+                let (ratio, adj) = log_moments(
+                    c(b),
+                    c(beta),
+                    Jet1::variable(half * u),
+                    c(x0),
+                    [s, t],
+                    c(b_s),
+                    c(e_bs),
+                );
+                (ratio.dv, adj.dv)
+            });
+            let bias = half * (a + b);
+            (log_bond_ratio - ey_st + bias, bias, half * (p + q))
+        } else {
+            let (ratio, adj) = log_moments(b, beta, sigma * sigma, x0, [s, t], b_s, e_bs);
+            (log_bond_ratio + ratio, ratio + ey_st, adj)
+        };
+    let conv_3m = log_bond_ratio.exp() * log_adjustment.exp_m1() / dt;
+    let fut_3m = ois_fwd + conv_3m;
+    let conv_1m = arithmetic_bias / dt;
+    let fut_1m = log_bond_ratio / dt + conv_1m;
 
     CirppSofrFuturesValuation {
         ois_forward_rate: ois_fwd,
@@ -127,6 +137,6 @@ pub fn price_cirpp_sofr_futures<T: Real>(
         convexity_adjustment_3m: conv_3m,
         futures_rate_1m_arithmetic: fut_1m,
         convexity_adjustment_1m: conv_1m,
-        shift_integral_l: l_st,
+        shift_integral_l: shift,
     }
 }

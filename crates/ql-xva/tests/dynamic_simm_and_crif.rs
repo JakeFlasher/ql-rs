@@ -1310,87 +1310,45 @@ fn post_crif_generator_sa_cva_hedge_offset_and_no_curvature_double_flip() {
     let dfs = [1.0, 0.96];
     let surv = [1.0, 0.99];
 
-    // (a) try_evaluate_from_generated_crif_paths with Post generator -> Post calculator.
-    let calc_post = PathwiseDynamicSimmCalculator::try_new(
-        PathwiseDynamicSimmConfig {
-            side: SimmSide::Post,
-            ..PathwiseDynamicSimmConfig::default()
-        },
-        fx.clone(),
-    )
-    .unwrap();
-    let rep_gen_post = calc_post
-        .try_evaluate_from_generated_crif_paths(
-            &times,
-            &[vec![out_post.clone()], vec![out_post.clone()]],
-            None,
-            &spreads,
-            &dfs,
-            &surv,
+    for (side, expected, matched, opposite) in [
+        (SimmSide::Post, &direct_post, &out_post, &out_call),
+        (SimmSide::Call, &direct_call, &out_call, &out_post),
+    ] {
+        let calc = PathwiseDynamicSimmCalculator::try_new(
+            PathwiseDynamicSimmConfig {
+                side,
+                ..Default::default()
+            },
+            fx.clone(),
         )
         .unwrap();
-    assert_eq!(rep_gen_post.side, SimmSide::Post);
-    assert_eq!(rep_gen_post.t0_unscaled_simm_report.side, SimmSide::Post);
-    assert_close(
-        rep_gen_post.expected_im[0],
-        direct_post.total_im,
-        1e-13,
-        1e-8,
-        "generated Post CRIF -> Post calculator matches direct Post IM (no double-flip)",
-    );
+        let evaluate = |slice: &ql_xva::GeneratedRegulatoryCrif| {
+            calc.try_evaluate_from_generated_crif_paths(
+                &times,
+                &[vec![slice.clone()], vec![slice.clone()]],
+                None,
+                &spreads,
+                &dfs,
+                &surv,
+            )
+        };
+        let report = evaluate(matched).unwrap();
+        assert_eq!(report.side, side);
+        assert_eq!(report.t0_unscaled_simm_report.side, side);
+        assert_close(
+            report.expected_im[0],
+            expected.total_im,
+            1e-13,
+            1e-8,
+            "matched generated CRIF side",
+        );
+        assert!(matches!(
+            evaluate(opposite),
+            Err(ql_xva::DynamicSimmCrifError::InvalidInput(_))
+        ));
+    }
 
-    // (b) try_evaluate_from_generated_crif_paths with Call generator -> Post calculator.
-    let rep_gen_call_to_post = calc_post
-        .try_evaluate_from_generated_crif_paths(
-            &times,
-            &[vec![out_call.clone()], vec![out_call.clone()]],
-            None,
-            &spreads,
-            &dfs,
-            &surv,
-        )
-        .unwrap();
-    assert_close(
-        rep_gen_call_to_post.expected_im[0],
-        direct_post.total_im,
-        1e-13,
-        1e-8,
-        "generated Call CRIF -> Post calculator matches direct Post IM",
-    );
-
-    // (c) try_evaluate_from_generated_crif_paths with Post generator -> Call calculator.
-    let calc_call = PathwiseDynamicSimmCalculator::try_new(
-        PathwiseDynamicSimmConfig {
-            side: SimmSide::Call,
-            ..PathwiseDynamicSimmConfig::default()
-        },
-        fx.clone(),
-    )
-    .unwrap();
-    let rep_gen_post_to_call = calc_call
-        .try_evaluate_from_generated_crif_paths(
-            &times,
-            &[vec![out_post.clone()], vec![out_post.clone()]],
-            None,
-            &spreads,
-            &dfs,
-            &surv,
-        )
-        .unwrap();
-    assert_eq!(rep_gen_post_to_call.side, SimmSide::Call);
-    assert_eq!(
-        rep_gen_post_to_call.t0_unscaled_simm_report.side,
-        SimmSide::Call
-    );
-    assert_close(
-        rep_gen_post_to_call.expected_im[0],
-        direct_call.total_im,
-        1e-13,
-        1e-8,
-        "generated Post CRIF -> Call calculator matches direct Call IM",
-    );
-
-    // (d) try_evaluate_from_crif_paths with crif_already_side_signed: true on Post records.
+    // The raw CRIF interface still accepts pre-signed Post records.
     let calc_post_presigned = PathwiseDynamicSimmCalculator::try_new(
         PathwiseDynamicSimmConfig {
             side: SimmSide::Post,
@@ -1575,6 +1533,784 @@ fn sa_cva_cross_ccy_fx_vol_split_and_cnh_calc_ccy_normalization() {
 }
 
 #[test]
+fn generated_simm_only_offsets_within_a_legal_set() {
+    let c = Dual::<1>::from_value;
+    let trade = |id: &str, set: &str, amount, multiplier| TradeSensitivitySnapshot {
+        trade_id: id.into(),
+        netting_set_id: set.into(),
+        product_class: SimmProductClass::RatesFx,
+        notional: None,
+        notional_ccy: None,
+        present_value: None,
+        pv_ccy: None,
+        sensitivities: vec![
+            TradeRiskSensitivity::new(
+                CrifRiskType::IRCurve,
+                "USD",
+                "1",
+                "5y",
+                "OIS",
+                "USD",
+                amount,
+            ),
+            TradeRiskSensitivity::new(
+                CrifRiskType::ProductClassMultiplier,
+                "RatesFX",
+                "",
+                "",
+                "",
+                "",
+                c(multiplier),
+            ),
+        ],
+    };
+    for side in [SimmSide::Call, SimmSide::Post] {
+        let generator = SaCcrSaCvaCrifGenerator::try_new("USD", side).unwrap();
+        for (set, k, im, delta) in [
+            ("A", 1., 0., 0.),
+            ("B", 1., 12_200_000., 61.),
+            ("B", 2., 18_300_000., 61.),
+        ] {
+            let generated = generator
+                .try_generate(
+                    &[
+                        trade("T2", set, c(-100_000.), k),
+                        trade("T1", "A", Dual::variable(100_000., 0), 1.),
+                    ],
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+            assert_eq!(generated.sa_cva_cva_sensitivities[0].val, 0.);
+            let grid = vec![vec![generated]; 2];
+
+            let calc = PathwiseDynamicSimmCalculator::try_new(
+                PathwiseDynamicSimmConfig {
+                    side,
+                    ..Default::default()
+                },
+                BTreeMap::new(),
+            )
+            .unwrap();
+            let r = calc
+                .try_evaluate_from_generated_crif_paths(
+                    &[0., 1.],
+                    &grid,
+                    None,
+                    &[c(0.01); 2],
+                    &[c(1.); 2],
+                    &[c(1.); 2],
+                )
+                .unwrap();
+            let first = &r.t0_unscaled_simm_report;
+            let pc = &first.product_classes[&SimmProductClass::RatesFx];
+            assert_eq!(first.side, side);
+            assert_eq!(first.total_im.val, im);
+            assert_eq!(pc.scaled_margin.val, im);
+            assert_eq!(
+                pc.interest_rate.delta.val,
+                if set == "A" { 0. } else { 12_200_000. }
+            );
+            assert_eq!(pc.multiplier.val, (1. + k) / 2.);
+            assert_close(r.mva.val, 0.01 * im, 1e-14, 1e-10, "legal-set MVA");
+            assert_close(r.mva.d[0], 0.01 * delta, 1e-14, 1e-14, "legal-set MVA risk");
+        }
+    }
+}
+
+#[test]
+fn generated_simm_checks_the_flat_and_grouped_risk_on_every_slice() {
+    use ql_ad::Dual2;
+    use ql_xva::{DynamicSimmCrifError, GeneratedRegulatoryCrif};
+    type D = Dual2<1>;
+    let c = D::from_f64;
+    let mut trade = usd_five_year_row(0, D::variable(100_000., 0));
+    trade.sensitivities[0].currency = "EUR".into();
+    let generated = SaCcrSaCvaCrifGenerator::try_new("EUR", SimmSide::Call)
+        .unwrap()
+        .try_generate(&[trade], &BTreeMap::new())
+        .unwrap();
+    // Generated EUR amounts may still be translated to the calculator's USD.
+    let calc = PathwiseDynamicSimmCalculator::try_new(
+        PathwiseDynamicSimmConfig::default(),
+        BTreeMap::from([("EUR".into(), c(1.25))]),
+    )
+    .unwrap();
+    let price = |last: GeneratedRegulatoryCrif<D>| {
+        calc.try_evaluate_from_generated_crif_paths(
+            &[0., 1.],
+            &[vec![generated.clone()], vec![last]],
+            None,
+            &[c(0.01); 2],
+            &[c(1.); 2],
+            &[c(1.); 2],
+        )
+    };
+    let mva = price(generated.clone()).unwrap().mva;
+    assert!((mva.d1[0] - 0.7625).abs() < 1e-14);
+    let mut stale = generated.clone();
+    stale.netting_set_crif.get_mut("ns").unwrap()[0].amount.d1[0] = 0.;
+    let mut stale_hessian = generated.clone();
+    stale_hessian.crif_records[0].amount.d2[0][0] = 1.;
+    let mut bad = generated.clone();
+    bad.crif_records[0].amount.d1[0] = f64::NAN;
+    for invalid in [stale, stale_hessian, bad] {
+        assert!(matches!(
+            price(invalid),
+            Err(DynamicSimmCrifError::InvalidInput(_))
+        ));
+    }
+    let mut bad_currency = generated.clone();
+    bad_currency.calc_ccy = "bad!".into();
+    assert!(matches!(
+        price(bad_currency),
+        Err(DynamicSimmCrifError::InvalidCurrency(_))
+    ));
+    let mut wrong_currency = generated.clone();
+    wrong_currency.calc_ccy = "USD".into();
+    assert!(matches!(
+        price(wrong_currency),
+        Err(DynamicSimmCrifError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn generated_simm_late_side_or_netting_mismatch_restores_the_callers_tape() {
+    let _guard = TapeScope::guard_with_hessian();
+    let c = TapeVar::<f64>::from_f64;
+    let x = TapeScope::with_active(|t| t.input(100_000.));
+    let mut trade = usd_five_year_row(0, x);
+    trade.sensitivities.push(TradeRiskSensitivity::new(
+        CrifRiskType::AddOnFixedAmount,
+        "FIXED",
+        "",
+        "",
+        "",
+        "USD",
+        c(200.),
+    ));
+    let generate = |side| {
+        SaCcrSaCvaCrifGenerator::try_new("USD", side)
+            .unwrap()
+            .try_generate(std::slice::from_ref(&trade), &BTreeMap::new())
+            .unwrap()
+    };
+    let post = generate(SimmSide::Post);
+    let calc = PathwiseDynamicSimmCalculator::try_new(
+        PathwiseDynamicSimmConfig {
+            side: SimmSide::Post,
+            crif_already_side_signed: true,
+            ..Default::default()
+        },
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let mut grid = vec![vec![post.clone(); 2]; 2];
+    let price = |grid: &[Vec<ql_xva::GeneratedRegulatoryCrif<TapeVar<f64>>>]| {
+        calc.try_evaluate_from_generated_crif_paths(
+            &[0., 1.],
+            grid,
+            None,
+            &[c(0.01); 2],
+            &[c(1.); 2],
+            &[c(1.); 2],
+        )
+    };
+    let ok = price(&grid).unwrap();
+    assert_eq!(ok.t0_unscaled_simm_report.fixed_addon.val(), 200.);
+    assert_eq!(ok.t0_unscaled_simm_report.total_im.val(), 6_100_200.);
+    let mut rerouted = post.clone();
+    let ir = rerouted
+        .netting_set_crif
+        .get_mut("ns")
+        .unwrap()
+        .iter_mut()
+        .find(|r| r.risk_type == CrifRiskType::IRCurve)
+        .unwrap();
+    ir.amount = TapeScope::with_active(|t| t.input(ir.amount.val()));
+    let mut invalid = post;
+    invalid.crif_records.clear();
+    for bad in [generate(SimmSide::Call), invalid, rerouted] {
+        grid[1][1] = bad;
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(matches!(
+            price(&grid),
+            Err(ql_xva::DynamicSimmCrifError::InvalidInput(_))
+        ));
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+        let slope = TapeScope::gradient_from(ok.mva).gradient(x);
+        assert_close(slope, 0.61, 1e-13, 0., "retained MVA slope");
+    }
+}
+
+#[test]
+fn positive_crif_and_schedule_charges_preserve_offsetting_risk() {
+    use ql_ad::Dual2;
+    use ql_xva::{ImScheduleAssetClass, ImScheduleTrade, try_evaluate_im_schedule};
+    fn charges<T: Real>(x: T) -> [T; 8] {
+        let c = T::from_f64;
+        let data = [1e16, 1., -1e16].map(|w| c(100.) + (x + x * x) * w);
+        let row = |kind, qual: &str, amount| {
+            CrifRecord::new(
+                "x",
+                SimmProductClass::RatesFx,
+                kind,
+                qual,
+                "",
+                "",
+                "",
+                "USD",
+                amount,
+            )
+        };
+        let fixed = data.map(|amount| row(CrifRiskType::AddOnFixedAmount, "fee", amount));
+        let pricing = |rows: &[CrifRecord<T>]| {
+            try_evaluate_crif_simm_side(
+                rows,
+                SimmVersion::V2_8,
+                SimmSide::Call,
+                "USD",
+                &BTreeMap::new(),
+            )
+            .unwrap()
+            .total_im
+        };
+        let n = |q: &str, a| row(CrifRiskType::Notional, q, a);
+        let f = |q: &str| row(CrifRiskType::AddOnNotionalFactor, q, c(2.));
+        let fees = pricing(&fixed);
+        let n1 = pricing(&[n("A", data[0]), n("A", data[1]), n("A", data[2]), f("A")]);
+        let n3 = pricing(&[
+            n("A", data[0]),
+            n("B", data[1]),
+            n("C", data[2]),
+            f("A"),
+            f("B"),
+            f("C"),
+        ]);
+        let sched = try_evaluate_im_schedule(&data.map(|notional| ImScheduleTrade {
+            trade_id: "x".into(),
+            asset_class: ImScheduleAssetClass::Rates,
+            notional,
+            present_value: c(0.),
+            maturity_years: 1.,
+        }))
+        .unwrap();
+        let sets = data
+            .into_iter()
+            .enumerate()
+            .map(|(i, amount)| {
+                let mut row = usd_five_year_row(i, amount);
+                row.netting_set_id = format!("set-{i}");
+                row
+            })
+            .collect::<Vec<_>>();
+        let generated = SaCcrSaCvaCrifGenerator::try_new("USD", SimmSide::Call)
+            .unwrap()
+            .try_generate(&sets, &BTreeMap::new())
+            .unwrap();
+        let m = PathwiseDynamicSimmCalculator::try_new(
+            PathwiseDynamicSimmConfig::default(),
+            BTreeMap::new(),
+        )
+        .unwrap()
+        .try_evaluate_from_generated_crif_paths(
+            &[0., 1.],
+            &[vec![generated.clone()], vec![generated]],
+            None,
+            &[c(0.01); 2],
+            &[c(1.); 2],
+            &[c(1.); 2],
+        )
+        .unwrap();
+        [
+            fees,
+            n1,
+            n3,
+            sched.gross_margin,
+            sched.asset_class_gross_margins[&ImScheduleAssetClass::Rates],
+            m.unscaled_im_t0,
+            m.t0_unscaled_simm_report.product_classes[&SimmProductClass::RatesFx].base_margin,
+            m.mva,
+        ]
+    }
+
+    let y = charges(Dual2::<1>::variable(0., 0));
+    let scope = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(0.));
+    let z = charges(x);
+    let tape = scope.stop().unwrap();
+    // Only the middle exposure survives the common shock. For this
+    // linear book its slope is the charge per unit of the initial 300.
+    for ((a, b), slope) in y
+        .into_iter()
+        .zip(z)
+        .zip([1., 0.02, 0.02, 0.01, 0.01, 61., 61., 0.61])
+    {
+        let (_, g, h) = tape.value_grad_and_hessian(&b, &[x]);
+        assert!((a.val - 300. * slope).abs() < 1e-10);
+        for (first, second) in [(a.d1[0], a.d2[0][0]), (g[0], h[0][0])] {
+            assert!((first - slope).abs() < 1e-13, "{first} vs {slope}");
+            assert!(
+                (second - 2. * slope).abs() < 1e-12,
+                "{second} vs {}",
+                2. * slope
+            );
+        }
+    }
+}
+
+#[test]
+fn direct_and_dynamic_crif_agree_on_fx_aliases_and_overrides() {
+    use ql_xva::{CrifSimmError, DynamicSimmCrifError};
+    let _guard = TapeScope::guard_with_hessian();
+    let (x, y) = TapeScope::with_active(|t| (t.input(1.25), t.input(1.25)));
+    let c = TapeVar::from_f64;
+    let row = |ccy: &str| {
+        CrifRecord::new(
+            "fee",
+            SimmProductClass::RatesFx,
+            CrifRiskType::AddOnFixedAmount,
+            "fee",
+            "",
+            "",
+            "",
+            ccy,
+            c(1_000.),
+        )
+    };
+    let direct = |ccy: &str, fx: &BTreeMap<String, TapeVar<f64>>| {
+        try_evaluate_crif_simm_side(&[row(ccy)], SimmVersion::V2_8, SimmSide::Call, "USD", fx)
+            .map(|report| report.total_im)
+    };
+    let base = BTreeMap::from([
+        (" EUR ".into(), x),
+        ("eUr".into(), x),
+        ("CNH".into(), c(0.14)),
+        ("cny".into(), c(0.15)),
+        ("XTS".into(), c(0.6)),
+    ]);
+    let calc =
+        PathwiseDynamicSimmCalculator::try_new(PathwiseDynamicSimmConfig::default(), base.clone())
+            .unwrap();
+    let price = |overrides| {
+        calc.try_evaluate_from_crif_paths(
+            &[0., 1.],
+            &[vec![vec![row("eur")]], vec![vec![row("EUR")]]],
+            Some(&[vec![BTreeMap::new()], vec![overrides]]),
+            &[c(0.01); 2],
+            &[c(1.); 2],
+            &[c(1.); 2],
+        )
+    };
+    let result = price(BTreeMap::from([(" eur ".into(), c(2.))])).unwrap();
+    assert_eq!(
+        result.im_paths[0][0].val(),
+        direct("EUR", &base).unwrap().val()
+    );
+    assert_eq!(result.im_paths[1][0].val(), 2_000.);
+    assert_eq!(TapeScope::gradient_from(result.mva).gradient(x), 5.);
+    for (ccy, im) in [("CNH", 140.), ("CNY", 150.), ("xts", 600.)] {
+        assert_eq!(direct(ccy, &base).unwrap().val(), im);
+    }
+
+    // Reject conflicting aliases within a single source, even at equal spots.
+    for bad in [y, c(2.)] {
+        let aliases = BTreeMap::from([("EUR".into(), x), ("eur".into(), bad)]);
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(matches!(
+            direct("EUR", &aliases),
+            Err(CrifSimmError::InvalidRecord(_))
+        ));
+        assert!(matches!(
+            price(aliases),
+            Err(DynamicSimmCrifError::InvalidInput(_))
+        ));
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    }
+    let bogus = BTreeMap::from([("NOT_ISO".into(), c(1.25))]);
+    assert!(matches!(
+        direct("NOT_ISO", &bogus),
+        Err(CrifSimmError::InvalidRecord(_))
+    ));
+    assert!(matches!(
+        price(bogus),
+        Err(DynamicSimmCrifError::InvalidCurrency(_))
+    ));
+}
+
+#[test]
+fn crif_currency_bucket_and_credit_tenor_consistency() {
+    let fx = BTreeMap::from([("USD".to_string(), 7.)]);
+    let calc = PathwiseDynamicSimmCalculator::try_new(
+        PathwiseDynamicSimmConfig {
+            calc_ccy: "CNH".into(),
+            ..Default::default()
+        },
+        fx.clone(),
+    )
+    .unwrap();
+    assert_eq!(calc.config().calc_ccy, "CNY");
+    for code in ["CNH", "CNY"] {
+        let row = CrifRecord::new(
+            "x",
+            SimmProductClass::RatesFx,
+            CrifRiskType::FX,
+            code,
+            "",
+            "",
+            "",
+            code,
+            100_000.,
+        );
+        let r = try_evaluate_crif_simm_side(&[row], SimmVersion::V2_8, SimmSide::Call, "CNH", &fx)
+            .unwrap();
+        assert_eq!(r.total_im, 0.);
+    }
+    let vol = |bucket: &str| {
+        let row = CrifRecord::new(
+            "x",
+            SimmProductClass::Equity,
+            CrifRiskType::EquityVol,
+            "IDX",
+            bucket,
+            "1y",
+            "",
+            "USD",
+            100_000.,
+        );
+        try_evaluate_crif_simm_side(&[row], SimmVersion::V2_8, SimmSide::Call, "USD", &fx).unwrap()
+    };
+    assert_eq!(vol("012"), vol("12"));
+    for rt in [CrifRiskType::CreditQ, CrifRiskType::CreditNonQ] {
+        let row = CrifRecord::new(
+            "x",
+            SimmProductClass::Credit,
+            rt,
+            "Corp",
+            "1",
+            "bad",
+            "",
+            "USD",
+            100_000.,
+        );
+        assert!(matches!(
+            try_evaluate_crif_simm_side(&[row], SimmVersion::V2_8, SimmSide::Call, "USD", &fx),
+            Err(ql_xva::CrifSimmError::UnknownLabel { .. })
+        ));
+    }
+}
+
+#[test]
+fn crif_single_credit_vol_bucket_matches_generator_rules() {
+    for (rt, max) in [
+        (CrifRiskType::CreditVol, 12),
+        (CrifRiskType::CreditVolNonQ, 2),
+    ] {
+        let eval = |bucket: &str| {
+            let row = CrifRecord::new(
+                "x",
+                SimmProductClass::Credit,
+                rt,
+                "Corp",
+                bucket,
+                "1y",
+                "",
+                "USD",
+                100_000.,
+            );
+            try_evaluate_crif_simm_side(
+                &[row],
+                SimmVersion::V2_8,
+                SimmSide::Call,
+                "USD",
+                &BTreeMap::new(),
+            )
+        };
+        assert_eq!(eval("").unwrap(), eval("1").unwrap());
+        assert!(eval(&max.to_string()).is_ok());
+        assert!(eval("Residual").is_ok());
+        for bucket in ["abc", "0", &(max + 1).to_string()] {
+            assert!(matches!(
+                eval(bucket),
+                Err(ql_xva::CrifSimmError::UnknownBucket { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn dynamic_simm_rejects_increasing_bank_survival() {
+    let calc = PathwiseDynamicSimmCalculator::try_new(
+        PathwiseDynamicSimmConfig::default(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let row = CrifRecord::new(
+        "x",
+        SimmProductClass::RatesFx,
+        CrifRiskType::AddOnFixedAmount,
+        "",
+        "",
+        "",
+        "",
+        "USD",
+        1.,
+    );
+    let paths = vec![vec![vec![row]]; 2];
+    let price =
+        |q| calc.try_evaluate_from_crif_paths(&[0., 1.], &paths, None, &[1., 1.], &[1., 1.], q);
+    assert_eq!(price(&[0.5, 0.5]).unwrap().mva, 0.5);
+    assert!(price(&[0.1, 0.9]).is_err());
+}
+
+#[test]
+fn crif_offsetting_subcurves_keep_extreme_but_finite_margin_and_risk() {
+    // v2.8 USD 5y weight 61 and subcurve correlation 0.981. Net concentration is zero.
+    let slope = 61. * (2.0_f64 * (1. - 0.981)).sqrt();
+    for scale in [1e-300, 1e-200, 1., 1e200, 1e300] {
+        let x = ql_ad::Dual2::<1>::variable(scale, 0);
+        let rows = [("OIS", x), ("Libor3m", -x)].map(|(curve, amount)| {
+            CrifRecord::new(
+                "x",
+                SimmProductClass::RatesFx,
+                CrifRiskType::IRCurve,
+                "USD",
+                "1",
+                "5y",
+                curve,
+                "USD",
+                amount,
+            )
+        });
+        let r = try_evaluate_crif_simm_side(
+            &rows,
+            SimmVersion::V2_8,
+            SimmSide::Call,
+            "USD",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let delta = r.product_classes[&SimmProductClass::RatesFx]
+            .interest_rate
+            .delta;
+        assert_close(r.total_im.val / scale, slope, 1e-13, 0., "subcurve margin");
+        assert_close(r.total_im.d1[0], slope, 1e-13, 0., "subcurve slope");
+        assert_eq!(r.total_im.val, delta.val);
+        assert_close(
+            r.total_im.d2[0][0],
+            0.,
+            0.,
+            1e-12,
+            "a spread scales linearly",
+        );
+    }
+}
+
+#[test]
+fn crif_vega_nets_perfectly_correlated_tenors_before_squaring() {
+    use CrifRiskType::{CommodityVol, EquityVol, FXVol};
+    use SimmProductClass::{Commodity, Equity, RatesFx};
+    for version in [SimmVersion::V2_6, SimmVersion::V2_7, SimmVersion::V2_8] {
+        for (pc, rt, qualifier, bucket) in [
+            (Equity, EquityVol, "NDX", "12"),
+            (Equity, EquityVol, "XYZ", "1"),
+            (Equity, EquityVol, "XYZ", "Residual"),
+            (Commodity, CommodityVol, "WTI", "1"),
+            (RatesFx, FXVol, "EUR/USD", ""),
+        ] {
+            let eval = |first, second| {
+                let rows = [("1y", first), ("2y", second)].map(|(tenor, amount)| {
+                    CrifRecord::new("x", pc, rt, qualifier, bucket, tenor, "", "USD", amount)
+                });
+                let r = try_evaluate_crif_simm_side(
+                    &rows,
+                    version,
+                    SimmSide::Call,
+                    "USD",
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                let class = &r.product_classes[&pc];
+                let risk = match pc {
+                    Equity => class.equity,
+                    Commodity => class.commodity,
+                    RatesFx => class.fx,
+                    _ => unreachable!(),
+                };
+                (risk, r.total_im)
+            };
+            let x = Dual::<2>::variable;
+            let (unit, _) = eval(x(1., 0), Dual::from_value(0.));
+            let (risk, im) = eval(x(1e8, 0), x(1. - 1e8, 1));
+            assert_close(risk.vega.val, unit.vega.val, 1e-13, 0., "net vega");
+            for d in risk.vega.d {
+                assert_close(d, unit.vega.d[0], 1e-13, 0., "tenor derivative");
+            }
+            if bucket == "12" {
+                assert_eq!(risk.curvature.val, 0.);
+                assert_eq!(im.val, risk.vega.val);
+            } else {
+                // The two-year curvature weight is half the one-year weight.
+                let (r, _) = eval(x(1e8, 0), x(2. - 2e8, 1));
+                let c = unit.curvature.val;
+                assert!(c > 0.);
+                assert_close(r.curvature.val, c, 5e-8, 0., "net curvature");
+                assert_close(r.curvature.d[0], c, 1e-12, 0., "one-year derivative");
+                assert_close(r.curvature.d[1], 0.5 * c, 1e-12, 0., "two-year derivative");
+            }
+        }
+    }
+}
+
+#[test]
+fn crif_curvature_keeps_other_names_when_one_tenor_pair_offsets() {
+    let pc = SimmProductClass::Equity;
+    let curvature = |offset| {
+        let rows = [
+            ("A", "1y", 1.),
+            ("X", "1y", offset),
+            ("X", "2y", -2. * offset),
+        ]
+        .map(|(name, tenor, v)| {
+            CrifRecord::new(
+                name,
+                pc,
+                CrifRiskType::EquityVol,
+                name,
+                "1",
+                tenor,
+                "",
+                "USD",
+                v,
+            )
+        });
+        let report = try_evaluate_crif_simm_side(
+            &rows,
+            SimmVersion::V2_8,
+            SimmSide::Call,
+            "USD",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        report.product_classes[&pc].equity.curvature
+    };
+    assert_eq!(curvature(1e20), curvature(0.));
+}
+
+#[test]
+fn crif_small_product_multiplier_preserves_other_risk_classes() {
+    let c = Dual::<1>::from_value;
+    let rp = SimmProductClass::RatesFx;
+    for multiplier in [0., 1e-20, 1e-14, 0.5] {
+        let rows = [
+            CrifRecord::new(
+                "x",
+                rp,
+                CrifRiskType::IRCurve,
+                "USD",
+                "1",
+                "5y",
+                "OIS",
+                "USD",
+                c(1e18),
+            ),
+            CrifRecord::new(
+                "x",
+                rp,
+                CrifRiskType::ProductClassMultiplier,
+                "",
+                "",
+                "",
+                "",
+                "",
+                c(multiplier),
+            ),
+            CrifRecord::new(
+                "y",
+                SimmProductClass::Equity,
+                CrifRiskType::Equity,
+                "S",
+                "1",
+                "",
+                "",
+                "USD",
+                Dual::variable(1., 0),
+            ),
+        ];
+        let r = try_evaluate_crif_simm_side(
+            &rows,
+            SimmVersion::V2_8,
+            SimmSide::Call,
+            "USD",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let concentrated = 61e18 * (1e18_f64 / 220e6).sqrt();
+        assert_close(
+            r.total_im.val,
+            29. + concentrated * multiplier,
+            1e-13,
+            0.,
+            "product-class sum",
+        );
+        assert_close(r.total_im.d[0], 29., 1e-13, 0., "small class risk");
+    }
+}
+
+#[test]
+fn crif_notional_factor_respects_percentage_units_before_overflow() {
+    let rows = [
+        CrifRecord::new(
+            "x",
+            SimmProductClass::RatesFx,
+            CrifRiskType::Notional,
+            "A",
+            "",
+            "",
+            "",
+            "USD",
+            f64::MAX,
+        ),
+        CrifRecord::new(
+            "x",
+            SimmProductClass::RatesFx,
+            CrifRiskType::AddOnNotionalFactor,
+            "A",
+            "",
+            "",
+            "",
+            "",
+            2.,
+        ),
+    ];
+    let r = try_evaluate_crif_simm_side(
+        &rows,
+        SimmVersion::V2_8,
+        SimmSide::Call,
+        "USD",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(r.total_im, 0.02 * f64::MAX);
+}
+
+#[test]
+fn schedule_rejects_nonfinite_gross_replacement_cost_and_restores_tape() {
+    use ql_xva::{ImScheduleAssetClass, ImScheduleTrade, try_evaluate_im_schedule};
+    let _guard = TapeScope::guard();
+    let v = TapeScope::with_active(|t| t.input(f64::MAX));
+    let rows = [v, -v, v, -v].map(|present_value| ImScheduleTrade {
+        trade_id: "T".into(),
+        asset_class: ImScheduleAssetClass::Rates,
+        notional: TapeVar::from_f64(100.),
+        present_value,
+        maturity_years: 1.,
+    });
+    let count = TapeScope::with_active(|t| t.len());
+    assert!(try_evaluate_im_schedule(&rows).is_err());
+    assert_eq!(count, TapeScope::with_active(|t| t.len()));
+}
+
+#[test]
 fn dynamic_simm_preserves_path_order_and_tied_quantile_derivatives() {
     let c = Dual::<1>::from_value;
     let calc = PathwiseDynamicSimmCalculator::try_new(
@@ -1673,4 +2409,222 @@ fn crif_rejects_overflow_in_converted_rows_and_local_bucket_totals() {
             .try_generate(&[trade.clone(), offset, trade], &fx)
             .is_err()
     );
+}
+
+fn usd_five_year_row<T: Real>(i: usize, a: T) -> TradeSensitivitySnapshot<T> {
+    TradeSensitivitySnapshot {
+        trade_id: format!("trade-{i}"),
+        netting_set_id: "ns".into(),
+        product_class: SimmProductClass::RatesFx,
+        notional: None,
+        notional_ccy: None,
+        present_value: None,
+        pv_ccy: None,
+        sensitivities: vec![TradeRiskSensitivity::new(
+            CrifRiskType::IRCurve,
+            "USD",
+            "1",
+            "5y",
+            "OIS",
+            "USD",
+            a,
+        )],
+    }
+}
+
+#[test]
+fn separate_simm_and_sa_cva_passes_keep_the_native_shock_units() {
+    let generator = SaCcrSaCvaCrifGenerator::try_new("USD", SimmSide::Call).unwrap();
+    let fx = BTreeMap::new();
+    let run = |amount| {
+        generator
+            .try_generate(&[usd_five_year_row(0, amount)], &fx)
+            .unwrap()
+    };
+    // ISDA SIMM C.22 uses the trade PV change under 1 bp.
+    let trade = run(2.);
+    let im = try_evaluate_crif_simm_side(
+        &trade.crif_records,
+        SimmVersion::V2_8,
+        SimmSide::Call,
+        "USD",
+        &fx,
+    )
+    .unwrap();
+    assert_eq!(im.total_im, 122.);
+    // MAR50.56 uses the aggregate CVA change divided by the rate shock.
+    let bank = run(0.003 / 0.0001);
+    let p = prepare_sa_cva(&bank.sa_cva_spec).unwrap();
+    let charge = try_evaluate_sa_cva(
+        &p,
+        SaCvaInput {
+            cva: &bank.sa_cva_cva_sensitivities,
+            hedges: &[],
+        },
+        &mut SaCvaWorkspace::new(&p),
+    )
+    .unwrap();
+    assert_eq!(bank.sa_cva_cva_sensitivities, [30.]);
+    assert!((charge.total - 0.222).abs() < 1e-14);
+}
+
+#[test]
+fn signed_generated_crif_retains_a_single_dollar_and_bank_side_risk() {
+    for side in [SimmSide::Call, SimmSide::Post] {
+        let trades: Vec<_> = [1e17, 1., -1e17]
+            .into_iter()
+            .enumerate()
+            .map(|(i, a)| usd_five_year_row(i, a))
+            .collect();
+        let generator = SaCcrSaCvaCrifGenerator::try_new("USD", side).unwrap();
+        let output = generator.try_generate(&trades, &BTreeMap::new()).unwrap();
+        assert_eq!(output.sa_cva_cva_sensitivities, vec![1.]);
+        assert_eq!(output.netting_set_sa_cva["ns"][0].sensitivity_calc_ccy, 1.);
+        let calc = PathwiseDynamicSimmCalculator::try_new(
+            PathwiseDynamicSimmConfig {
+                side,
+                ..Default::default()
+            },
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let report = calc
+            .try_evaluate_from_generated_crif_paths(
+                &[0., 1.],
+                &[vec![output.clone()], vec![output]],
+                None,
+                &[0.01; 2],
+                &[1.; 2],
+                &[1.; 2],
+            )
+            .unwrap();
+        assert_eq!(report.expected_im, vec![61.; 2]);
+        assert_eq!(report.mva, 0.61);
+    }
+}
+
+#[test]
+fn path_means_and_discounted_trapezoids_preserve_finite_money() {
+    let run = |charge: f64, spread, df, np| {
+        let fixed = CrifRecord::new(
+            "x",
+            SimmProductClass::RatesFx,
+            CrifRiskType::AddOnFixedAmount,
+            "",
+            "",
+            "",
+            "",
+            "USD",
+            Dual::<1>::variable(charge, 0),
+        );
+        let calc =
+            PathwiseDynamicSimmCalculator::try_new(Default::default(), BTreeMap::new()).unwrap();
+        calc.try_evaluate_from_crif_paths(
+            &[0., 1.],
+            &vec![vec![vec![fixed]; np]; 2],
+            None,
+            &[Dual::from_f64(spread); 2],
+            &[Dual::from_f64(df); 2],
+            &[Dual::one(); 2],
+        )
+    };
+    for (charge, spread, df, np, expected) in [
+        (1e308, 0.01, 1., 2, 1e306),
+        (1e308, 1., 1., 1, 1e308),
+        (1e300, 1e-250, 1e-130, 1, 1e-80),
+    ] {
+        let r = run(charge, spread, df, np).unwrap();
+        assert_eq!(r.expected_im[0].val, charge);
+        assert_eq!(r.expected_im[0].d[0], 1.);
+        assert!((r.mva.val / expected - 1.).abs() < 1e-13);
+        assert_eq!(r.mva.d[0], spread * df);
+    }
+    assert!(run(1e308, 2., 1., 1).is_err());
+}
+
+#[test]
+fn normal_mva_cash_can_hide_an_extreme_spread_derivative() {
+    let c = ql_ad::Dual2::<1>::from_value;
+    let x = ql_ad::Dual2::<1>::variable(1., 0);
+    for (risk, df, charge) in [(1e307, 10., 0.01), (1e-250, 1e-130, 1e300)] {
+        let fixed = CrifRecord::new(
+            "x",
+            SimmProductClass::RatesFx,
+            CrifRiskType::AddOnFixedAmount,
+            "",
+            "",
+            "",
+            "",
+            "USD",
+            c(charge),
+        );
+        let calc =
+            PathwiseDynamicSimmCalculator::try_new(Default::default(), BTreeMap::new()).unwrap();
+        let spread = (x * x - 1.) * risk + 1.;
+        let r = calc
+            .try_evaluate_from_crif_paths(
+                &[0., 1.],
+                &vec![vec![vec![fixed]]; 2],
+                None,
+                &[spread; 2],
+                &[c(df); 2],
+                &[c(1.); 2],
+            )
+            .unwrap();
+        let expected = charge * df;
+        assert_eq!(r.mva.val, expected);
+        for d in [r.mva.d1[0], r.mva.d2[0][0]] {
+            assert!((d / (expected * risk * 2.) - 1.).abs() < 1e-13, "{d}");
+        }
+    }
+}
+
+#[test]
+fn direct_and_generated_currency_qualifiers_enforce_the_same_syntax() {
+    use CrifRiskType::*;
+    use ql_xva::{CrifSimmError, DynamicSimmCrifError};
+    let fx = BTreeMap::new();
+    let generator = SaCcrSaCvaCrifGenerator::try_new("USD", SimmSide::Call).unwrap();
+    for rt in [IRCurve, IRVol, Inflation, InflationVol, XCcyBasis, FX] {
+        for code in ["", "US", "EU1", "EURUSD", "éU"] {
+            let rec = CrifRecord::new(
+                "x",
+                SimmProductClass::RatesFx,
+                rt,
+                code,
+                "",
+                "5y",
+                "",
+                "USD",
+                1.,
+            );
+            assert!(
+                matches!(
+                    try_evaluate_crif_simm_side(
+                        &[rec],
+                        SimmVersion::V2_8,
+                        SimmSide::Call,
+                        "USD",
+                        &fx
+                    ),
+                    Err(CrifSimmError::InvalidRecord(_))
+                ),
+                "{rt:?} '{code}'"
+            );
+            let trade = TradeSensitivitySnapshot {
+                trade_id: "x".into(),
+                netting_set_id: "ns".into(),
+                product_class: SimmProductClass::RatesFx,
+                notional: None,
+                notional_ccy: None,
+                present_value: None,
+                pv_ccy: None,
+                sensitivities: vec![TradeRiskSensitivity::new(rt, code, "", "5y", "", "USD", 1.)],
+            };
+            assert!(matches!(
+                generator.try_generate(&[trade], &fx),
+                Err(DynamicSimmCrifError::InvalidCurrency(_))
+            ));
+        }
+    }
 }

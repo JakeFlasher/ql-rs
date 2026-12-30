@@ -1,5 +1,6 @@
 use ql_ad::Real;
-use ql_curves::YieldTermStructure;
+use ql_curves::{YieldTermStructure, discount_growth};
+use ql_math::ou_moments::decay_ratio;
 use ql_mc::PhiloxRng;
 use ql_models::HullWhite1F;
 use ql_vol::bachelier_price;
@@ -35,6 +36,172 @@ pub struct PiterbargQuasiGaussianSwaptionValuation<T: Real = f64> {
     pub cms_convexity_adjustment: T,
 }
 
+#[derive(Copy, Clone)]
+struct SwapProjection<T: Real> {
+    rate: T,
+    annuity: T,
+    slope: T,
+    curvature: T,
+    duration: T,
+    tail_annuity: T,
+    tail_pv: T,
+}
+
+impl<T: Real> SwapProjection<T> {
+    fn bond_skew(self) -> T {
+        if self.slope.val() == 0. {
+            T::zero()
+        } else {
+            self.curvature / self.slope / self.slope
+        }
+    }
+}
+
+// Under a frozen multiplicative basis a floating coupon at expiry has
+// value N D1 [(1 + interest) exp(-G0 x) - exp(-G1 x)]. Differentiate
+// the sum and divide by the state-dependent fixed annuity.
+fn project_swap<T: Real>(
+    mu: T,
+    expiry: f64,
+    start: f64,
+    payments: impl IntoIterator<Item = (f64, T)>,
+    discount: &impl YieldTermStructure<T>,
+    projection: &impl YieldTermStructure<T>,
+    second: Option<f64>,
+) -> SwapProjection<T> {
+    let z = T::zero();
+    let (mut annuity, mut pv, mut a1, mut a2, mut p1, mut p2) = (z, z, z, z, z, z);
+    let (mut tail_annuity, mut tail_pv) = (z, z);
+    let curve = Cheyette1F { mu };
+    let mut t = start;
+    let mut g0 = curve.g_fn(expiry, start);
+    let mut d0 = projection.discount_factor(t);
+    for (end, notional) in payments {
+        let tau = end - t;
+        let df = discount.discount_factor(end);
+        let d1 = projection.discount_factor(end);
+        let interest = if [df, d0, d1]
+            .iter()
+            .all(|d| d.all_lanes_finite() && d.val() > 0.)
+        {
+            discount_growth(projection, t, d0, end, d1)
+        } else {
+            T::from_f64(f64::NAN)
+        };
+        let g1 = curve.g_fn(expiry, end);
+        let w = notional * df;
+        let ann = w * tau;
+        let floating = w * interest;
+        annuity += ann;
+        pv += floating;
+        a1 += ann * g1;
+        a2 += ann * g1 * g1;
+        p1 += w * (g1 - g0) - floating * g0;
+        p2 += floating * g0 * g0 - w * (g1 - g0) * (g1 + g0);
+        if second.is_some_and(|t2| end > t2) {
+            tail_annuity += ann;
+            tail_pv += floating;
+        }
+        (t, d0, g0) = (end, d1, g1);
+    }
+    if annuity.val() == 0. {
+        return SwapProjection {
+            rate: z,
+            annuity,
+            slope: z,
+            curvature: z,
+            duration: z,
+            tail_annuity,
+            tail_pv,
+        };
+    }
+    let rate = pv / annuity;
+    let duration = a1 / annuity;
+    let slope = p1 / annuity + rate * duration;
+    let curvature = (p2 - rate * a2) / annuity + slope * duration * 2.;
+    SwapProjection {
+        rate,
+        annuity,
+        slope,
+        curvature,
+        duration,
+        tail_annuity,
+        tail_pv,
+    }
+}
+
+// The two exercise opportunities retain the same frozen normal volatility.
+// Integrate the continuation value on one side of the exercise boundary
+// and the immediate payoff on the other using truncated Gaussian moments.
+fn two_date_value<T: Real>(
+    p: SwapProjection<T>,
+    spec: &PiterbargQuasiGaussianAmortizingSwaptionSpec<T>,
+    vol: T,
+    t2: f64,
+    european: T,
+) -> T {
+    let (t1, a1, a2) = (spec.option_expiry, p.annuity, p.tail_annuity);
+    if t2 <= t1 || a2.val() <= 0. {
+        return european;
+    }
+    let s2 = p.tail_pv / a2;
+    let later = bachelier_price(s2, spec.strike, vol, T::from_f64(t2), a2, spec.is_payer);
+    let lower = european.max_val(later);
+    if t1 <= 0. {
+        return lower;
+    }
+    let sign = if spec.is_payer { 1. } else { -1. };
+    let (d1, d2) = if vol.val() == 0. {
+        if p.rate.val() != spec.strike.val()
+            || s2.val() != spec.strike.val()
+            || !vol.has_nonzero_derivative_lanes()
+        {
+            return lower;
+        }
+        // Fixed-ATM right vega. At both strikes the decision is homogeneous in vol.
+        (T::zero(), T::zero())
+    } else {
+        (
+            (p.rate - spec.strike) * sign / (vol * t1.sqrt()),
+            (s2 - spec.strike) * sign / (vol * t2.sqrt()),
+        )
+    };
+    if !d1.val().is_finite() || !d2.val().is_finite() {
+        return lower;
+    }
+    let dt = t2 - t1;
+    let kdt = spec.mean_reversion.max_val(T::zero()) * dt;
+    let rho = (-kdt).exp() * (t1 / t2).sqrt();
+    let h = ((T::from_f64(dt) - (-kdt * 2.).exp_m1() * t1) / t2).sqrt();
+    let ratio = (a2 / a1) * (t2 / t1).sqrt();
+    // With nonnegative amortizing notionals the exercise advantage is
+    // monotone. Outside the normal support only one date matters.
+    let Ok(z) = ql_math::brent_solve_ad_analytic(
+        |z| d1 + z - ratio * bachelier_price(d2 + rho * z, T::zero(), h, T::one(), T::one(), true),
+        |z| {
+            let d = (d2 + rho * z) / h;
+            (
+                T::one() - ratio * rho * d.norm_cdf(),
+                -ratio.val() * rho.val().powi(2) * d.val().norm_pdf() / h.val(),
+            )
+        },
+        -40.,
+        40.,
+        1e-14,
+        96,
+    ) else {
+        return lower;
+    };
+    let immediate = d1 * (-z).norm_cdf() + z.norm_pdf();
+    let mass = ql_math::scaled_bivariate_normal_cdf(T::zero(), z, d2, -rho, h.val());
+    let continuation = d2 * mass + d2.norm_pdf() * ((z + rho * d2) / h).norm_cdf()
+        - rho * z.norm_pdf() * ((d2 + rho * z) / h).norm_cdf();
+    let value = vol * (a1 * t1.sqrt() * immediate + a2 * t2.sqrt() * continuation);
+    value.max_val(lower)
+}
+
+/// Approximate swaption prices under a frozen normal swap-rate projection.
+/// A second exercise uses the same annual volatility on the remaining leg.
 pub fn price_piterbarg_quasi_gaussian_amortizing_swaption<
     T: Real,
     D: YieldTermStructure<T>,
@@ -44,198 +211,51 @@ pub fn price_piterbarg_quasi_gaussian_amortizing_swaption<
     ois_discount: &D,
     projection_fwd: &F,
 ) -> PiterbargQuasiGaussianSwaptionValuation<T> {
-    let m = spec
-        .period_notionals
-        .len()
-        .min(spec.swap_times.len().saturating_sub(1));
-    let te = spec.option_expiry.max(1e-10);
-    let kappa = spec.mean_reversion.max_val(T::from_f64(1e-8));
-    let mut pd = vec![T::zero(); m];
-    let mut pf = vec![T::zero(); m + 1];
-    for j in 0..m {
-        pd[j] = ois_discount.discount_factor(spec.swap_times[j + 1]);
-        pf[j] = projection_fwd.discount_factor(spec.swap_times[j]);
-    }
-    if m > 0 {
-        pf[m] = projection_fwd.discount_factor(spec.swap_times[m]);
-    }
-    let pd0_init = if m > 0 {
-        ois_discount.discount_factor(spec.swap_times[0])
-    } else {
+    let te = spec.option_expiry.max(0.);
+    let mu = spec.mean_reversion.max_val(T::zero());
+    let start = spec.swap_times.first().copied().unwrap_or(te);
+    let payments = spec
+        .swap_times
+        .iter()
+        .skip(1)
+        .copied()
+        .zip(spec.period_notionals.iter().copied());
+    let p = project_swap(
+        mu,
+        te,
+        start,
+        payments,
+        ois_discount,
+        projection_fwd,
+        spec.second_exercise_time,
+    );
+    let atm = p.slope.abs() * spec.sigma0 * decay_ratio(mu * (2. * te)).sqrt();
+    let smile = spec.local_vol_skew_b + p.bond_skew();
+    let vol = (atm * (T::one() + smile * (spec.strike - p.rate) * 0.5)).max_val(T::zero());
+    let npv = bachelier_price(
+        p.rate,
+        spec.strike,
+        vol,
+        T::from_f64(te),
+        p.annuity,
+        spec.is_payer,
+    );
+    let berm = spec
+        .second_exercise_time
+        .map_or(npv, |t2| two_date_value(p, spec, vol, t2, npv));
+    let gpay = Cheyette1F { mu }.g_fn(te, start + spec.cms_pay_delay);
+    let cms_adj = if p.slope.val() == 0. {
         T::zero()
-    };
-    let n_tau_pd: Vec<T> = (0..m)
-        .map(|j| {
-            spec.period_notionals[j]
-                * (spec.swap_times[j + 1] - spec.swap_times[j]).max(1e-8)
-                * pd[j]
-        })
-        .collect();
-    let mut g = vec![T::zero(); m + 1];
-    for j in 0..=m {
-        if j < spec.swap_times.len() {
-            g[j] = (T::one() - (-kappa * (spec.swap_times[j] - te).max(0.0)).exp()) / kappa;
-        }
-    }
-    let mut ann = T::zero();
-    let mut flt = T::zero();
-    let mut g_ann = T::zero();
-    for j in 0..m {
-        let t0 = spec.swap_times[j];
-        let t1 = spec.swap_times[j + 1];
-        let tau = t1 - t0;
-        let pf0 = pf[j];
-        let pf1 = pf[j + 1];
-        let l = (pf0 / pf1 - T::one()) / tau;
-        ann += n_tau_pd[j];
-        flt += n_tau_pd[j] * l;
-        g_ann += n_tau_pd[j] * g[j + 1];
-    }
-    let s = flt / ann.max_val(T::from_f64(1e-12));
-    let mut qsum = T::zero();
-    let mut q2 = T::zero();
-    for j in 0..m {
-        let t0 = spec.swap_times[j];
-        let t1 = spec.swap_times[j + 1];
-        let tau = t1 - t0;
-        let n = spec.period_notionals[j];
-        let pd0 = if j == 0 { pd0_init } else { pd[j - 1] };
-        let pd1 = pd[j];
-        let pf0 = pf[j];
-        let pf1 = pf[j + 1];
-        let beta = (pf0 / pf1) / (pd0 / pd1);
-        let g0 = g[j];
-        let g1 = g[j + 1];
-        qsum += n * (beta * pd0 * g0 - pd1 * g1) + n_tau_pd[j] * s * g1;
-        q2 += n * (-beta * pd0 * g0 * g0 + pd1 * g1 * g1 * (T::one() - T::from_f64(tau) * s));
-    }
-    let q = qsum / ann.max_val(T::from_f64(1e-12));
-    let g_ann = g_ann / ann.max_val(T::from_f64(1e-12));
-    let qpp = q2 / ann.max_val(T::from_f64(1e-12)) + q * g_ann * 2.0;
-    let varfac = ((T::one() - (-kappa * te * 2.0).exp()) / (kappa * te * 2.0))
-        .max_val(T::from_f64(1e-12))
-        .sqrt();
-    let vol = (q.abs()
-        * spec.sigma0
-        * varfac
-        * (T::one()
-            + (spec.local_vol_skew_b + qpp / (q.abs().max_val(T::from_f64(1e-10)) * 2.0))
-                * (spec.strike - s)
-                * 0.5))
-        .max_val(T::from_f64(1e-10));
-    let npv = ann
-        * bachelier_price(
-            s,
-            spec.strike,
-            vol,
-            T::from_f64(te),
-            T::one(),
-            spec.is_payer,
-        );
-    let pay = spec.swap_times.first().copied().unwrap_or(te) + spec.cms_pay_delay;
-    let gpay = (T::one() - (-kappa * (pay - te).max(0.0)).exp()) / kappa;
-    let mut alpha_num = T::zero();
-    for j in 0..m {
-        alpha_num += n_tau_pd[j] * (g[j + 1] - gpay);
-    }
-    let alpha = alpha_num / (ann.max_val(T::from_f64(1e-12)) * q.abs().max_val(T::from_f64(1e-10)));
-    let cms_adj = alpha * vol * vol * te;
-    let cms = s + cms_adj;
-    let berm = if let Some(t2) = spec.second_exercise_time {
-        if t2 <= te {
-            npv
-        } else {
-            let tail: Vec<usize> = (0..m).filter(|&j| spec.swap_times[j + 1] > t2).collect();
-            if tail.is_empty() {
-                npv
-            } else {
-                let mut a2 = T::zero();
-                let mut f2 = T::zero();
-                for &j in &tail {
-                    let tau = spec.swap_times[j + 1] - spec.swap_times[j];
-                    let pf0 = pf[j];
-                    let pf1 = pf[j + 1];
-                    let l = (pf0 / pf1 - T::one()) / tau;
-                    a2 += n_tau_pd[j];
-                    f2 += n_tau_pd[j] * l;
-                }
-                let s2 = f2 / a2.max_val(T::from_f64(1e-12));
-                let sigma_n2 = vol;
-                let rho12 = (-kappa * (t2 - te)).exp();
-                let rem_t = (t2 - te).max(1e-12);
-                let rem_var =
-                    (sigma_n2 * sigma_n2 * (T::from_f64(t2) - rho12 * rho12 * T::from_f64(te)))
-                        .max_val(T::from_f64(1e-12));
-                let rem_vol = rem_var.sqrt() / T::from_f64(rem_t).sqrt();
-                let nodes = [
-                    -3.1909932018,
-                    -2.2665805845,
-                    -1.4685532892,
-                    -0.7235510188,
-                    0.0,
-                    0.7235510188,
-                    1.4685532892,
-                    2.2665805845,
-                    3.1909932018,
-                ];
-                let weights = [
-                    0.0003960698,
-                    0.0149487324,
-                    0.1187461380,
-                    0.3740123450,
-                    0.4929700840,
-                    0.3740123450,
-                    0.1187461380,
-                    0.0149487324,
-                    0.0003960698,
-                ];
-                let weight_norm = weights.iter().sum::<f64>();
-                let sqrt_te = T::from_f64(te.sqrt());
-                let vol_sqrt_te = vol * sqrt_te;
-                let rho12_sig2_sqrt_te = rho12 * sigma_n2 * sqrt_te;
-                let gh_sum = nodes
-                    .iter()
-                    .zip(weights.iter())
-                    .fold(T::zero(), |acc, (&z, &w)| {
-                        let zt = T::from_f64(z);
-                        let s1 = s + vol_sqrt_te * zt;
-                        let immediate = ann
-                            * (if spec.is_payer {
-                                s1 - spec.strike
-                            } else {
-                                spec.strike - s1
-                            })
-                            .max_val(T::zero());
-                        let s2z = s2 + rho12_sig2_sqrt_te * zt;
-                        let continuation = a2
-                            * bachelier_price(
-                                s2z,
-                                spec.strike,
-                                rem_vol,
-                                T::from_f64(rem_t),
-                                T::one(),
-                                spec.is_payer,
-                            );
-                        let diff = immediate - continuation;
-                        let smooth_max = continuation
-                            + (diff * diff + T::from_f64(1e-10)).sqrt() * 0.5
-                            + diff * 0.5;
-                        acc + T::from_f64(w) * smooth_max
-                    })
-                    * T::from_f64(1.0 / weight_norm);
-                gh_sum.max_val(npv)
-            }
-        }
     } else {
-        npv
+        (p.duration - gpay) / p.slope * atm * atm * te
     };
     PiterbargQuasiGaussianSwaptionValuation {
         european_amortizing_npv: npv,
         bermudan_amortizing_npv: berm,
-        amortizing_forward_swap_rate: s,
-        amortizing_annuity: ann,
+        amortizing_forward_swap_rate: p.rate,
+        amortizing_annuity: p.annuity,
         effective_normal_vol: vol,
-        multi_curve_cms_rate: cms,
+        multi_curve_cms_rate: p.rate + cms_adj,
         cms_convexity_adjustment: cms_adj,
     }
 }
@@ -249,11 +269,7 @@ impl<T: Real> Cheyette1F<T> {
         Self::g(self.mu, tau)
     }
     fn g(mu: T, tau: f64) -> T {
-        if (mu.val() * tau).abs() < 1e-6 {
-            T::from_f64(tau) - mu * tau * tau * 0.5 + mu * mu * tau * tau * tau / 6.
-        } else {
-            (T::one() - (-mu * tau).exp()) / mu
-        }
+        decay_ratio(mu * tau) * tau
     }
     pub fn discount_bond<C: YieldTermStructure<T>>(
         &self,
@@ -263,9 +279,13 @@ impl<T: Real> Cheyette1F<T> {
         x: T,
         y: T,
     ) -> T {
+        if big_t == t {
+            return T::one();
+        }
         let g = self.g_fn(t, big_t);
-        curve.discount_factor(big_t) / curve.discount_factor(t)
-            * (-g * x - T::from_f64(0.5) * g * g * y).exp()
+        let p_u = curve.discount_factor(big_t);
+        let p_t = curve.discount_factor(t);
+        crate::sv_cheyette::affine_bond_value(p_t, p_u, -g * x - T::from_f64(0.5) * g * g * y)
     }
     pub fn explicit_local_variance_first_order(
         mu: T,
@@ -275,10 +295,30 @@ impl<T: Real> Cheyette1F<T> {
         dw_dk: T,
         d2w_dk2: T,
     ) -> T {
-        let den = (T::one() - k * dw_dk / (T::from_f64(2.) * w)).powf(2.)
-            + T::from_f64(0.5) * (d2w_dk2 - dw_dk * dw_dk / (T::from_f64(2.) * w));
-        (dw_dt + mu * (T::from_f64(2.) * w - k * dw_dk) + w * dw_dk) / den
+        if w.val() == 0. && dw_dk.val() == 0. && d2w_dk2.val() == 0. {
+            return dw_dt + mu * 2. * w;
+        }
+        let (num, den) = Self::local_variance_parts(mu, k, w, dw_dt, dw_dk, d2w_dk2);
+        num / den
     }
+
+    // Gairat et al., Eqs. 12 and 24. The skew term w w_k is outside
+    // the mean-reversion adjustment.
+    pub(crate) fn local_variance_parts(
+        mu: T,
+        k: T,
+        w: T,
+        dw_dt: T,
+        dw_dk: T,
+        d2w_dk2: T,
+    ) -> (T, T) {
+        let twice_w = w * 2.;
+        let alpha = T::one() - k * dw_dk / twice_w;
+        let den = alpha * alpha + (d2w_dk2 - dw_dk * dw_dk / twice_w) * 0.5;
+        let num = dw_dt + mu * (twice_w - k * dw_dk) + w * dw_dk;
+        (num, den)
+    }
+
     pub fn explicit_local_variance_third_order(
         mu: T,
         k: T,
@@ -288,7 +328,7 @@ impl<T: Real> Cheyette1F<T> {
         d2w_dk2: T,
     ) -> T {
         let base = Self::explicit_local_variance_first_order(mu, k, w, dw_dt, dw_dk, d2w_dk2);
-        base + dw_dk * dw_dk * dw_dk / (w * 24.0).max_val(T::from_f64(1e-8))
+        base + dw_dk * dw_dk * dw_dk
     }
     pub fn simulate_short_rate_call(
         &self,
@@ -313,17 +353,9 @@ impl<T: Real> Cheyette1F<T> {
             for j in 0..n_steps.max(1) {
                 let t = (j + 1) as f64 * dt;
                 let (wv, dwv, dkv, d2v) = total_var_fn(t, x);
-                let w = T::from_f64(wv.max(1e-10));
-                let var = Self::explicit_local_variance_third_order(
-                    self.mu,
-                    T::from_f64(x),
-                    w,
-                    T::from_f64(dwv),
-                    T::from_f64(dkv),
-                    T::from_f64(d2v),
-                )
-                .val()
-                .max(1e-10);
+                let var =
+                    Cheyette1F::explicit_local_variance_third_order(mu_val, x, wv, dwv, dkv, d2v)
+                        .max(0.);
                 let z = rng.normal4(id, j as u32)[0] * sign;
                 int_x += x * dt;
                 x += (y - mu_val * x) * dt + var.sqrt() * sqrt_dt * z;
@@ -358,6 +390,8 @@ pub fn calibrate_cheyette_coterminal_ad<T: Real, C: YieldTermStructure<T>>(
                 !s.expiry.is_finite()
                     || s.expiry <= 0.0
                     || s.swap_times.len() < 2
+                    || s.swap_times[0] < s.expiry
+                    || s.swap_times.iter().any(|u| !u.is_finite())
                     || s.swap_times.windows(2).any(|w| w[1] <= w[0])
             })
             || market_normal_vols
@@ -366,75 +400,63 @@ pub fn calibrate_cheyette_coterminal_ad<T: Real, C: YieldTermStructure<T>>(
         {
             return Err("invalid coterminal inputs".into());
         }
-        let m = swaptions.len();
-        let mu0 = mu.val();
-        let mut piecewise_sigmas = Vec::with_capacity(m);
-        let mut model_normal_vols = Vec::with_capacity(m);
-        let mut prior_vx = T::zero();
-        let mut prev_t = 0.0;
-        // Bond and swap-rate loading at x=0.  The quotient rule below is exact in
-        // the already-built discount/loading arrays and keeps curve AD lanes live;
-        // the former ±1e-5 schedule bump introduced a second, avoidable stencil.
-        let model = Cheyette1F { mu };
-        let swap_loading = |s: &crate::EuropeanSwaption| -> T {
+        let mut piecewise_sigmas = Vec::with_capacity(swaptions.len());
+        let mut model_normal_vols = Vec::with_capacity(swaptions.len());
+        let mut previous_sd = T::zero();
+        let mut prev_t = 0.;
+        for (s, &market) in swaptions.iter().zip(market_normal_vols) {
             let t = s.expiry;
-            let p_t = curve.discount_factor(t);
-            let mut df_ratios = vec![T::zero(); s.swap_times.len()];
-            let mut g_dates = vec![T::zero(); s.swap_times.len()];
-            for (i, &u) in s.swap_times.iter().enumerate() {
-                if u > t {
-                    df_ratios[i] = curve.discount_factor(u) / p_t;
-                    g_dates[i] = model.g_fn(t, u);
-                } else {
-                    df_ratios[i] = T::one();
-                }
-            }
-            let taus: Vec<f64> = s.swap_times.windows(2).map(|w| w[1] - w[0]).collect();
-            let mut p0 = df_ratios[0];
-            let mut ann = T::zero();
-            let mut floating = T::zero();
-            let mut ann_prime = T::zero();
-            let mut floating_prime = T::zero();
-            for (i, &tau) in taus.iter().enumerate() {
-                let p1 = df_ratios[i + 1];
-                ann += p1 * tau;
-                ann_prime -= g_dates[i + 1] * p1 * tau;
-                floating += p0 - p1;
-                floating_prime += g_dates[i + 1] * p1 - g_dates[i] * p0;
-                p0 = p1;
-            }
-            if ann.val().abs() > 1e-14 {
-                (floating_prime * ann - floating * ann_prime) / (ann * ann)
-            } else {
-                T::zero()
-            }
-        };
-        for (s, market) in swaptions.iter().zip(market_normal_vols.iter()) {
-            let t = s.expiry;
-            let loading = swap_loading(s).abs();
-            if !loading.all_lanes_finite() || loading.val() <= 1e-12 {
+            let p = project_swap(
+                mu,
+                t,
+                s.swap_times[0],
+                s.swap_times.iter().skip(1).map(|&u| (u, T::one())),
+                curve,
+                curve,
+                None,
+            );
+            let loading = p.slope.abs();
+            if !loading.all_lanes_finite()
+                || loading.val() == 0.
+                || !p.annuity.all_lanes_finite()
+                || p.annuity.val() <= 0.
+            {
                 return Err("singular swap-rate loading".into());
             }
-            let target_vx = *market * *market * T::from_f64(t) / (loading * loading);
-            let dt_seg = t - prev_t;
-            let dt_ad = T::from_f64(dt_seg);
-            let decay = (-T::from_f64(2.0) * mu * dt_ad).exp();
-            let seg = if (mu0 * dt_seg).abs() < 1e-6 {
-                // (1-exp(-2 mu dt))/(2 mu) = dt-mu dt²+2/3 mu²dt³+...
-                dt_ad * (T::one() - mu * dt_ad)
-                    + T::from_f64(2.0 / 3.0) * mu * mu * dt_ad * dt_ad * dt_ad
-            } else {
-                (T::one() - decay) / (T::from_f64(2.0) * mu)
-            };
-            if !seg.all_lanes_finite() || seg.val() <= 1e-14 {
+            let dt = t - prev_t;
+            let segment = decay_ratio(mu * (2. * dt)) * dt;
+            let carry = previous_sd * (-mu * dt).exp();
+            let target = market * t.sqrt() / loading;
+            if !segment.all_lanes_finite()
+                || segment.val() <= 0.
+                || !target.all_lanes_finite()
+                || !carry.all_lanes_finite()
+            {
                 return Err("invalid Cheyette variance interval".into());
             }
-            let decayed_prior = prior_vx * decay;
-            let sigma2 = ((target_vx - decayed_prior) / seg).max_val(T::zero());
-            let sigma = sigma2.sqrt();
+            // Work in standard deviations to retain the first quote's
+            // right derivative at zero and avoid squaring extreme levels.
+            let inc = if carry.val() == 0. && !carry.has_nonzero_derivative_lanes() {
+                target
+            } else if target.val() > carry.val() {
+                target * (((target - carry) / target) * (T::one() + carry / target)).sqrt()
+            } else {
+                if carry.val() - target.val() > 64. * f64::EPSILON * carry.val() {
+                    return Err("negative Cheyette forward variance".into());
+                }
+                if (target - carry).has_nonzero_derivative_lanes() {
+                    return Err("unidentified zero Cheyette variance derivative".into());
+                }
+                T::zero()
+            };
+            let sigma = inc / segment.sqrt();
             piecewise_sigmas.push(sigma);
-            prior_vx = decayed_prior + sigma2 * seg;
-            model_normal_vols.push(loading * (prior_vx / T::from_f64(t)).max_val(T::zero()).sqrt());
+            previous_sd = if carry.val() == 0. && !carry.has_nonzero_derivative_lanes() {
+                inc
+            } else {
+                ql_math::correlated_difference_std_dev(carry, inc, T::zero())
+            };
+            model_normal_vols.push(loading * previous_sd / t.sqrt());
             prev_t = t;
         }
         if piecewise_sigmas
@@ -469,16 +491,13 @@ pub fn price_callable_range_accrual_hw1f<
     let sub = steps.max(1);
     let dt_sub = 1.0 / sub as f64;
     let eps = spec.smoothing_eps.max(1e-6);
-    let a = model.a.abs().max_val(T::from_f64(1e-6));
     let mut non = T::zero();
     let mut callable = T::zero();
     for &period_idx in &spec.call_period_indices {
         let start = period_idx as f64;
         let end = start + 1.0;
-        let std_x = model.sigma.abs()
-            * ((T::one() - (-a * (start + 0.5) * 2.0).exp()) / (a * 2.0))
-                .max_val(T::zero())
-                .sqrt();
+        let t = start + 0.5;
+        let std_x = model.sigma.abs() * (decay_ratio(model.a * (2. * t)) * t).sqrt();
         let df_end = ois.discount_factor(end);
         let call_strike = spec.notional * spec.coupon_rate * df_end * 0.5;
         let mut node_non = T::zero();
@@ -486,13 +505,24 @@ pub fn price_callable_range_accrual_hw1f<
         let fwd_rates: Vec<T> = (0..sub)
             .map(|q| {
                 let t = start + (q as f64 + 0.5) * dt_sub;
-                (fwd.discount_factor(t - 0.5) / fwd.discount_factor(t) - T::one()) * 2.0
+                discount_growth(
+                    fwd,
+                    t - 0.5,
+                    fwd.discount_factor(t - 0.5),
+                    t,
+                    fwd.discount_factor(t),
+                ) * 2.
             })
             .collect();
-        for (z, w) in [
-            (-1.732_050_807_568_877_2, 1.0 / 6.0),
-            (0.0, 4.0 / 6.0),
-            (1.732_050_807_568_877_2, 1.0 / 6.0),
+        // Normalize the state discount weights under the actual three-point
+        // rule. A coupon with no range restriction must reprice at its OIS PV.
+        let z = 3_f64.sqrt();
+        let e = (-std_x * z).exp();
+        let norm = T::from_f64(6.) / (T::one() + e * 4. + e * e);
+        for (z, w, weight) in [
+            (-z, 1. / 6., T::one()),
+            (0., 4. / 6., e),
+            (z, 1. / 6., e * e),
         ] {
             let mut accrual_gate = T::zero();
             for &fwd_rate in &fwd_rates {
@@ -501,11 +531,7 @@ pub fn price_callable_range_accrual_hw1f<
                     * (T::one() - (f - spec.upper_bound).smooth_heaviside_c2(T::zero(), eps));
                 accrual_gate += gate * dt_sub;
             }
-            // Normalize the conditional Gaussian bond factor so its
-            // expectation remains the deterministic OIS discount factor.
-            // This is the exponential-martingale convexity term and keeps
-            // the short-rate vega live at the central quadrature node.
-            let state_df = (-std_x * z - T::from_f64(0.5) * std_x * std_x).exp();
+            let state_df = norm * weight;
             let cpn = spec.notional * spec.coupon_rate * accrual_gate * df_end * state_df;
             node_non += cpn * w;
             node_callable += cpn.min_val(call_strike) * w;
@@ -555,58 +581,29 @@ pub fn price_cheyette_swaption_markov_projection<T: Real, C: YieldTermStructure<
     s: &CheyetteSwaptionSpec<T>,
     curve: &C,
 ) -> CheyetteSwaptionValuation<T> {
-    let te = s.option_expiry.max(0.0);
-    if te <= 0.0 || s.payment_times.is_empty() {
-        return CheyetteSwaptionValuation {
-            npv: T::zero(),
-            forward_swap_rate: T::zero(),
-            annuity: T::zero(),
-            effective_normal_vol: T::zero(),
-            effective_skew: T::zero(),
-            implied_normal_vol: T::zero(),
-        };
-    }
-    let chey = Cheyette1F {
-        mu: s.mean_reversion,
+    let te = s.option_expiry;
+    let empty = CheyetteSwaptionValuation {
+        npv: T::zero(),
+        forward_swap_rate: T::zero(),
+        annuity: T::zero(),
+        effective_normal_vol: T::zero(),
+        effective_skew: T::zero(),
+        implied_normal_vol: T::zero(),
     };
-    let mut ann = T::zero();
-    let mut prev_t = te;
-    let mut active = Vec::with_capacity(s.payment_times.len());
-    for &t in &s.payment_times {
-        if t <= te {
-            continue;
-        }
-        let tau = (t - prev_t).max(0.0);
-        let df_t = curve.discount_factor(t);
-        let g_j = chey.g_fn(te, t);
-        active.push((tau, df_t, g_j));
-        ann += df_t * tau;
-        prev_t = t;
+    if te < 0. || !s.payment_times.iter().any(|&u| u > te) {
+        return empty;
     }
-    if ann.val() <= 1e-14 || active.is_empty() {
-        return CheyetteSwaptionValuation {
-            npv: T::zero(),
-            forward_swap_rate: T::zero(),
-            annuity: T::zero(),
-            effective_normal_vol: T::zero(),
-            effective_skew: T::zero(),
-            implied_normal_vol: T::zero(),
-        };
+    let payments = s
+        .payment_times
+        .iter()
+        .filter(|&&u| u > te)
+        .map(|&u| (u, T::one()));
+    let p = project_swap(s.mean_reversion, te, te, payments, curve, curve, None);
+    if p.annuity.val() <= 0. || p.slope.val() == 0. {
+        return empty;
     }
-    let p_te = curve.discount_factor(te);
-    let (_, p_tm, g_tm) = *active.last().unwrap();
-    let s0 = (p_te - p_tm) / ann;
-    let mut wg_sum = T::zero();
-    let mut wg2_sum = T::zero();
-    for &(tau, df_t, gj) in &active {
-        let wj = df_t * tau / ann;
-        wg_sum += wj * gj;
-        wg2_sum += wj * gj * gj;
-    }
-    let q0 = (p_tm / ann * g_tm + s0 * wg_sum).max_val(T::from_f64(1e-10));
-    let k2_te = Cheyette1F::g(s.mean_reversion * 2.0, te);
-    let var_n = s.sigma0 * s.sigma0 * q0 * q0 * k2_te;
-    let eff_vol = (var_n / te).max_val(T::from_f64(1e-16)).sqrt();
+    let (s0, ann, q0) = (p.rate, p.annuity, p.slope);
+    let eff_vol = s.sigma0.abs() * q0.abs() * decay_ratio(s.mean_reversion * (te * 2.)).sqrt();
     let kt = s.mean_reversion * te;
     let time_weight = if kt.val() >= 0.0 {
         let e = (-kt).exp();
@@ -615,19 +612,12 @@ pub fn price_cheyette_swaption_markov_projection<T: Real, C: YieldTermStructure<
         let e = kt.exp();
         (e * e + e * 2.0) * 2.0 / ((T::one() + e) * (T::one() + e) * 3.0)
     };
-    let gamma_bond = ((p_tm / ann * g_tm * g_tm - s0 * wg2_sum) / q0 + wg_sum * 2.0) / q0;
-    let eff_skew = -s.skew_b * time_weight / q0 + gamma_bond * 0.25;
+    let eff_skew = -s.skew_b * time_weight / q0 + p.bond_skew();
     let dk = s.strike - s0;
-    let imp_vol = (eff_vol
-        * (T::one() + eff_skew * dk * 0.5 + eff_skew * eff_skew * dk * dk / 12.0))
-        .max_val(T::from_f64(1e-8));
-    let st = imp_vol * te.sqrt();
-    let omega = if s.is_payer { 1.0 } else { -1.0 };
-    let d = (s0 - s.strike) / st;
-    let unit = T::from_f64(omega) * (s0 - s.strike) * (T::from_f64(omega) * d).norm_cdf()
-        + st * d.norm_pdf();
+    let imp_vol = eff_vol * (T::one() + eff_skew * dk * 0.5 + eff_skew * eff_skew * dk * dk / 12.);
+    let unit = bachelier_price(s0, s.strike, imp_vol, T::from_f64(te), T::one(), s.is_payer);
     CheyetteSwaptionValuation {
-        npv: s.notional * ann * unit,
+        npv: T::sum_products(&[(ql_ad::ScaledJetCoeff::from_f64(1.), [s.notional, ann, unit])]),
         forward_swap_rate: s0,
         annuity: ann,
         effective_normal_vol: eff_vol,

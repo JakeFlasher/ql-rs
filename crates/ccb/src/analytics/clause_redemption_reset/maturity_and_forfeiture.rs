@@ -1,7 +1,9 @@
 //! Maturity-wall conversion facilitation, final-year redemption vs conversion sprints, issuer endgame coverage, maturity quote/YTP crossover, step-up tax YTM, and primary/forced-call/orphan forfeiture analytics.
 
-use crate::analytics::common::all_finite;
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use crate::analytics::CbAnalyticsContext;
+use crate::analytics::common::{all_finite, barrier_probabilities, validated_bridge};
+use ql_ad::ScaledJetCoeff;
+use ql_math::scaled_math::{log_ratio, mul_ratio};
 use serde::{Deserialize, Serialize};
 
 /// Classified pre-maturity conversion and repayment regime for a Chinese convertible bond.
@@ -63,8 +65,7 @@ impl CbMaturityWallSpec {
         issuer_available_liquidity_rmb: f64,
         issuer_refinancing_spread: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             remaining_years: bridge.remaining_maturity_years,
             remaining_par_rmb,
@@ -115,18 +116,6 @@ pub struct CbMaturityWallReport {
     pub regime: CbMaturityResolutionRegime,
 }
 
-fn cb_upper_barrier_probability(spot: f64, barrier: f64, horizon: f64, mu: f64, sigma: f64) -> f64 {
-    if spot >= barrier {
-        return 1.0;
-    }
-    let b = (barrier / spot).ln();
-    let std_t = sigma * horizon.sqrt();
-    let d1 = (-b + mu * horizon) / std_t;
-    let d2 = (-b - mu * horizon) / std_t;
-    let exponent = (2.0 * mu * b / (sigma * sigma)).clamp(-500.0, 500.0);
-    (ql_math::norm_cdf(d1) + exponent.exp() * ql_math::norm_cdf(d2)).clamp(0.0, 1.0)
-}
-
 /// Evaluate conversion facilitation, downward-reset uplift, and maturity-wall liquidity.
 pub fn evaluate_cb_maturity_wall_and_conversion_facilitation(
     spec: &CbMaturityWallSpec,
@@ -170,7 +159,11 @@ pub fn evaluate_cb_maturity_wall_and_conversion_facilitation(
 
     let full_maturity_redemption_cash_rmb =
         spec.remaining_par_rmb * (spec.maturity_redemption_price_100 / 100.0);
-    let current_parity_100 = (100.0 / spec.current_conversion_price) * spec.current_spot_price;
+    let current_parity_100 = mul_ratio(
+        100.0,
+        spec.current_spot_price,
+        spec.current_conversion_price,
+    );
     let effective_trigger_ratio = spec
         .soft_call_trigger_multiplier
         .max(spec.maturity_redemption_price_100 / 100.0);
@@ -183,40 +176,33 @@ pub fn evaluate_cb_maturity_wall_and_conversion_facilitation(
     let mu = spec.risk_free_rate
         - spec.dividend_yield
         - 0.5 * spec.equity_volatility * spec.equity_volatility;
-    let unreset_conversion_probability = cb_upper_barrier_probability(
-        spec.current_spot_price,
-        current_target_conversion_spot,
-        spec.remaining_years,
-        mu,
-        spec.equity_volatility,
-    );
-    let post_reset_conversion_probability = cb_upper_barrier_probability(
-        spec.current_spot_price,
-        post_reset_target_conversion_spot,
-        spec.remaining_years,
-        mu,
-        spec.equity_volatility,
-    );
+    let upper = |target| {
+        let distance = log_ratio(target, spec.current_spot_price);
+        barrier_probabilities(distance, -mu, spec.equity_volatility, spec.remaining_years)
+    };
+    let (_, unreset_conversion_probability, unreset_survival) =
+        upper(current_target_conversion_spot)?;
+    let (_, post_reset_conversion_probability, post_reset_survival) =
+        upper(post_reset_target_conversion_spot)?;
+    // Subtract the smaller probabilities, before converting to cash.
     let reset_conversion_probability_uplift =
-        (post_reset_conversion_probability - unreset_conversion_probability).max(0.0);
-    let expected_cash_outflow_unreset_rmb =
-        full_maturity_redemption_cash_rmb * (1.0 - unreset_conversion_probability);
+        if unreset_conversion_probability > post_reset_survival {
+            unreset_survival - post_reset_survival
+        } else {
+            post_reset_conversion_probability - unreset_conversion_probability
+        }
+        .max(0.);
+    let expected_cash_outflow_unreset_rmb = full_maturity_redemption_cash_rmb * unreset_survival;
     let expected_cash_outflow_post_reset_rmb =
-        full_maturity_redemption_cash_rmb * (1.0 - post_reset_conversion_probability);
-    let discount = (-spec.risk_free_rate * spec.remaining_years).exp();
-    let savings_factor = (1.0
-        - (-spec.issuer_refinancing_spread * spec.remaining_years)
-            .exp()
-            .min(0.999999))
-    .max(
-        spec.issuer_refinancing_spread * spec.remaining_years
-            / (1.0 + spec.issuer_refinancing_spread * spec.remaining_years),
-    );
-    let expected_reset_liquidity_savings_rmb = (expected_cash_outflow_unreset_rmb
-        - expected_cash_outflow_post_reset_rmb)
-        * discount
-        * savings_factor;
-    let post_reset_liquidity_coverage_ratio = if expected_cash_outflow_post_reset_rmb <= 1e-9 {
+        full_maturity_redemption_cash_rmb * post_reset_survival;
+    let savings_factor = -(-spec.issuer_refinancing_spread * spec.remaining_years).exp_m1();
+    let expected_reset_liquidity_savings_rmb = (ScaledJetCoeff::from_log_product(
+        savings_factor,
+        -spec.risk_free_rate * spec.remaining_years,
+    ) * reset_conversion_probability_uplift
+        * full_maturity_redemption_cash_rmb)
+        .to_f64();
+    let post_reset_liquidity_coverage_ratio = if expected_cash_outflow_post_reset_rmb == 0. {
         100.0
     } else {
         (spec.issuer_available_liquidity_rmb / expected_cash_outflow_post_reset_rmb).min(100.0)
@@ -290,6 +276,8 @@ pub struct CbStepUpCompensatoryTaxReport {
     pub breakeven_pre_redemption_secondary_exit_price_100: f64,
 }
 
+/// Continuously compounded yield in the existing [-15%, 35%] bracket.
+/// The stated redemption includes the final coupon, which is taxed once.
 pub fn evaluate_cb_step_up_compensatory_redemption_and_tax_ytm(
     spec: &CbStepUpCompensatoryTaxSpec,
 ) -> Result<CbStepUpCompensatoryTaxReport, crate::errors::CcbError> {
@@ -350,65 +338,81 @@ pub fn evaluate_cb_step_up_compensatory_redemption_and_tax_ytm(
 
     let n = spec.remaining_step_up_coupon_times_years.len();
     let pure_compensatory_bonus_ex_final_coupon_100 =
-        spec.stated_maturity_redemption_with_final_coupon_100 - 100.0 - final_coupon;
+        spec.stated_maturity_redemption_with_final_coupon_100 - (100.0 + final_coupon);
     let pre_tax_total_maturity_payout_100 = spec.stated_maturity_redemption_with_final_coupon_100;
     let maturity_redemption_tax_drag_100 = final_coupon * spec.coupon_interest_tax_rate
         + pure_compensatory_bonus_ex_final_coupon_100 * spec.redemption_compensation_tax_rate
         + (100.0 - spec.current_dirty_price_100).max(0.0) * spec.secondary_capital_gains_tax_rate;
     let after_tax_total_maturity_payout_100 =
         pre_tax_total_maturity_payout_100 - maturity_redemption_tax_drag_100;
-    let pv_at = |yield_rate: f64, after_tax: bool| {
-        let coupon_tax_multiplier = if after_tax {
-            1.0 - spec.coupon_interest_tax_rate
-        } else {
-            1.0
-        };
-        let maturity_payout = if after_tax {
-            after_tax_total_maturity_payout_100
-        } else {
-            pre_tax_total_maturity_payout_100
-        };
-        let mut pv = 0.0;
-        for index in 0..(n - 1) {
-            pv += spec.remaining_step_up_coupons_per_100[index]
-                * coupon_tax_multiplier
-                * (-yield_rate * spec.remaining_step_up_coupon_times_years[index]).exp();
+    let price = spec.current_dirty_price_100;
+    let times = &spec.remaining_step_up_coupon_times_years;
+    let coupons = &spec.remaining_step_up_coupons_per_100[..n - 1];
+    let maturity = times[n - 1];
+    let w = ScaledJetCoeff::from_f64;
+    let solve_change = |base: f64, payout: f64, net_fraction: f64, gap: ScaledJetCoeff| {
+        if gap.is_zero() {
+            return Ok(0.);
         }
-        pv + maturity_payout
-            * (-yield_rate * spec.remaining_step_up_coupon_times_years[n - 1]).exp()
-    };
-    let solve_ytm = |after_tax: bool| {
-        let lower_yield = -0.15;
-        let upper_yield = 0.35;
-        let lower_pv = pv_at(lower_yield, after_tax);
-        let upper_pv = pv_at(upper_yield, after_tax);
-        if !lower_pv.is_finite()
-            || !upper_pv.is_finite()
-            || spec.current_dirty_price_100 < upper_pv
-            || spec.current_dirty_price_100 > lower_pv
-        {
-            return Err(crate::errors::CcbError::InvalidRequest(
-                "current dirty price is outside the YTM bisection bracket".into(),
-            ));
-        }
-        let mut low = lower_yield;
-        let mut high = upper_yield;
-        for _ in 0..80 {
-            let mid = 0.5 * (low + high);
-            if pv_at(mid, after_tax) > spec.current_dirty_price_100 {
-                low = mid;
-            } else {
-                high = mid;
+        let residual = |shift: f64| {
+            let change = |t: f64| {
+                let x: f64 = -shift * t;
+                let delta = if x < -0.5 {
+                    w(x.exp()) - w(1.)
+                } else {
+                    w(x.exp_m1())
+                };
+                delta * (-base * t).exp()
+            };
+            let mut pv = gap + w(payout) * change(maturity);
+            for (&c, &t) in coupons.iter().zip(times) {
+                pv = pv + w(c) * net_fraction * change(t);
             }
-        }
-        Ok(0.5 * (low + high))
+            pv.to_f64()
+        };
+        ql_math::brent_solve(residual, -0.15 - base, 0.35 - base, 0., 80).or_else(|_| {
+            // Preserve a quote generated exactly at a bracket endpoint in
+            // the caller's cashflow order, even if its rounded PV is outside.
+            let bound = if gap.to_f64() > 0. { 0.35 } else { -0.15 };
+            let early = coupons
+                .iter()
+                .zip(times)
+                .map(|(&c, &t)| c * net_fraction * (-bound * t).exp())
+                .sum::<f64>();
+            if early + payout * (-bound * maturity).exp() == price {
+                Ok(bound - base)
+            } else {
+                Err(crate::errors::CcbError::InvalidRequest(
+                    "current dirty price is outside the YTM bisection bracket".into(),
+                ))
+            }
+        })
     };
-    let pre_tax_yield_to_maturity = solve_ytm(false)?;
-    let after_tax_hold_to_maturity_ytm = solve_ytm(true)?;
-    let tax_drag_ytm_bps = 10_000.0 * (pre_tax_yield_to_maturity - after_tax_hold_to_maturity_ytm);
+    // PV(y) - price = PV(0) - price + sum C_i expm1(-y t_i).
+    let gap = coupons
+        .iter()
+        .fold(w(pre_tax_total_maturity_payout_100 - price), |s, &c| {
+            s + w(c)
+        });
+    let pre_tax_yield_to_maturity = solve_change(0., pre_tax_total_maturity_payout_100, 1., gap)?;
+    // At the pre-tax yield the remaining deficit is exactly PV(tax).
+    // Solve the yield change itself, including when both yields round alike.
+    let discount = |t: f64| (-pre_tax_yield_to_maturity * t).exp();
+    let tax_pv = coupons.iter().zip(times).fold(
+        w(maturity_redemption_tax_drag_100) * discount(maturity),
+        |s, (&c, &t)| s + w(c) * spec.coupon_interest_tax_rate * discount(t),
+    );
+    let shift = solve_change(
+        pre_tax_yield_to_maturity,
+        after_tax_total_maturity_payout_100,
+        1. - spec.coupon_interest_tax_rate,
+        -tax_pv,
+    )?;
+    let after_tax_hold_to_maturity_ytm = pre_tax_yield_to_maturity + shift;
+    let tax_drag_ytm_bps = -10_000.0 * shift;
     let breakeven_pre_redemption_secondary_exit_price_100 = if after_tax_total_maturity_payout_100
         <= spec.current_dirty_price_100
-        || spec.secondary_capital_gains_tax_rate <= 1e-12
+        || spec.secondary_capital_gains_tax_rate == 0.
     {
         after_tax_total_maturity_payout_100
     } else {
@@ -464,8 +468,7 @@ impl CbForcedCallDormantForfeitureSpec {
         dormant_unconverted_principal_ratio: f64,
         existing_common_shares_before_call_million: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let spec = Self {
             pre_call_cb_outstanding_principal_million_cny,
             stock_spot_price: ctx.market.spot,
@@ -540,7 +543,7 @@ pub fn evaluate_cb_forced_call_dormant_forfeiture_and_anti_dilution_gain(
         ));
     }
 
-    let conversion_parity_100 = 100.0 * spec.stock_spot_price / spec.conversion_price;
+    let conversion_parity_100 = mul_ratio(100.0, spec.stock_spot_price, spec.conversion_price);
     let per_100_forfeited_value_on_forced_call =
         (conversion_parity_100 - spec.call_redemption_dirty_price_100).max(0.0);
     let forfeiture_loss_ratio_per_dormant_bond =
@@ -558,7 +561,7 @@ pub fn evaluate_cb_forced_call_dormant_forfeiture_and_anti_dilution_gain(
     let actual_conversion_new_shares_million =
         converted_principal_million_cny / spec.conversion_price;
     let avoided_new_share_issuance_million =
-        full_conversion_new_shares_million - actual_conversion_new_shares_million;
+        dormant_redeemed_principal_million_cny / spec.conversion_price;
     let existing_shareholder_anti_dilution_wealth_gain_per_share_cny =
         aggregate_dormant_holder_forfeited_wealth_million_cny
             / (spec.existing_common_shares_before_call_million
@@ -767,7 +770,7 @@ impl CbFinalYearMaturityVsConversionSprintSpec {
         retail_withholding_tax_rate: f64,
         statutory_floor_conversion_price_yuan: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let remaining_years_to_maturity = bridge.remaining_maturity_years.clamp(0.02, 1.50);
         let maturity_redemption_price_per_100 = ctx
             .contract
@@ -844,14 +847,14 @@ pub fn evaluate_cb_final_year_maturity_redemption_vs_conversion_sprint(
     let institutional_pre_tax_maturity_proceeds_per_100 = spec.maturity_redemption_price_per_100;
     let retail_after_tax_maturity_proceeds_per_100 = spec.maturity_redemption_price_per_100
         - spec.taxable_redemption_interest_portion_per_100 * spec.retail_withholding_tax_rate;
+    let annualized = |payout| {
+        (log_ratio(payout, spec.cb_market_dirty_price_per_100) / spec.remaining_years_to_maturity)
+            .exp_m1()
+    };
     let institutional_annualized_maturity_yield_rate =
-        (institutional_pre_tax_maturity_proceeds_per_100 / spec.cb_market_dirty_price_per_100)
-            .powf(1.0 / spec.remaining_years_to_maturity)
-            - 1.0;
+        annualized(institutional_pre_tax_maturity_proceeds_per_100);
     let retail_annualized_after_tax_maturity_yield_rate =
-        (retail_after_tax_maturity_proceeds_per_100 / spec.cb_market_dirty_price_per_100)
-            .powf(1.0 / spec.remaining_years_to_maturity)
-            - 1.0;
+        annualized(retail_after_tax_maturity_proceeds_per_100);
     let is_in_pseudo_parity_trap_below_redemption = current_conversion_parity_100 >= 100.0
         && current_conversion_parity_100 < institutional_pre_tax_maturity_proceeds_per_100;
     let required_stock_price_for_institutional_conversion =
@@ -918,6 +921,30 @@ pub struct CbPrimaryUnderwritingAndForfeitureReport {
     pub breakeven_listing_price_for_underwriter_yuan: f64,
 }
 
+// Compare quoted decimal fractions near 30%, before converting to par
+// amounts. The same issue composition must give the same threshold result.
+fn absorption_share(placed: f64, subscribed: f64, unpaid: f64) -> (f64, bool) {
+    use crate::governance::{ExactRatio, inst_decimal};
+    let exact = || -> Result<_, crate::errors::CbPricingError> {
+        let one = ExactRatio::integer(1);
+        let paid = inst_decimal(subscribed)?.times(&one.minus(&inst_decimal(unpaid)?)?)?;
+        let residual = one
+            .minus(&inst_decimal(placed)?)?
+            .times(&one.minus(&paid)?)?;
+        Ok((
+            residual.numerator as f64 / residual.denominator as f64,
+            residual.checked_cmp(&ExactRatio::new(3, 10)?)?.is_gt(),
+        ))
+    };
+    exact().unwrap_or_else(|_| {
+        let share = (1. - placed) * (1. - subscribed + subscribed * unpaid);
+        (share, share > 0.30)
+    })
+}
+
+/// Project the economics of completing the issue, including the fee and
+/// inventory P&L even when the strict 30% suspension indicator is set.
+/// This scenario flag does not determine the issuer's actual decision.
 pub fn evaluate_cb_primary_underwriting_forfeiture_and_abort_threshold(
     spec: &CbPrimaryUnderwritingAndForfeitureSpec,
 ) -> Result<CbPrimaryUnderwritingAndForfeitureReport, crate::errors::CcbError> {
@@ -942,16 +969,16 @@ pub fn evaluate_cb_primary_underwriting_forfeiture_and_abort_threshold(
     let public_tranche_par_million_yuan =
         spec.total_issue_par_million_yuan * (1.0 - spec.shareholder_priority_placement_fraction);
     let gross_lottery_win_rate = (1.0 / spec.valid_public_subscription_multiple).min(1.0);
-    let unsubscribed_fraction = (1.0 - spec.valid_public_subscription_multiple).max(0.0);
-    let subscribed_fraction = 1.0 - unsubscribed_fraction;
-    let forfeited_fraction_of_public =
-        unsubscribed_fraction + subscribed_fraction * spec.unpaid_lottery_forfeiture_rate;
+    let (
+        underwriter_absorption_to_total_issue_ratio,
+        is_issuance_aborted_above_30pct_underwriting_cap,
+    ) = absorption_share(
+        spec.shareholder_priority_placement_fraction,
+        spec.valid_public_subscription_multiple.min(1.),
+        spec.unpaid_lottery_forfeiture_rate,
+    );
     let underwriter_absorbed_par_million_yuan =
-        public_tranche_par_million_yuan * forfeited_fraction_of_public;
-    let underwriter_absorption_to_total_issue_ratio =
-        underwriter_absorbed_par_million_yuan / spec.total_issue_par_million_yuan;
-    let is_issuance_aborted_above_30pct_underwriting_cap =
-        underwriter_absorption_to_total_issue_ratio > 0.30;
+        spec.total_issue_par_million_yuan * underwriter_absorption_to_total_issue_ratio;
     let underwriting_fee_million_yuan =
         spec.total_issue_par_million_yuan * spec.underwriting_fee_rate;
     let mark_to_market_on_absorbed_million = underwriter_absorbed_par_million_yuan
@@ -959,7 +986,7 @@ pub fn evaluate_cb_primary_underwriting_forfeiture_and_abort_threshold(
     let underwriter_net_pnl_million_yuan =
         underwriting_fee_million_yuan + mark_to_market_on_absorbed_million;
     let breakeven_listing_price_for_underwriter_yuan =
-        if underwriter_absorbed_par_million_yuan > 1e-9 {
+        if underwriter_absorbed_par_million_yuan > underwriting_fee_million_yuan {
             (100.0 * (1.0 - underwriting_fee_million_yuan / underwriter_absorbed_par_million_yuan))
                 .max(0.0)
         } else {
@@ -1021,8 +1048,7 @@ impl CbMaturityRedemptionQuoteAndYtpCrossoverSpec {
         remaining_years_to_put_window: f64,
         secondary_exit_slippage_and_fee_per_100: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let remaining_years_to_maturity = bridge.remaining_maturity_years.clamp(0.10, 6.0);
         let candidate = Self {
             current_cb_dirty_price_per_100: bridge.effective_dirty_price_per_100,
@@ -1111,18 +1137,31 @@ pub fn evaluate_cb_maturity_redemption_quote_and_ytp_crossover(
         total_pre_tax_maturity_payout_per_100 - maturity_redemption_tax_drag_per_100;
     let pre_maturity_secondary_exit_net_advantage_per_100 =
         maturity_redemption_tax_drag_per_100 - spec.secondary_exit_slippage_and_fee_per_100;
-    let pre_tax_continuous_ytm =
-        (total_pre_tax_maturity_payout_per_100 / spec.current_cb_dirty_price_per_100).ln()
-            / spec.remaining_years_to_maturity;
-    let after_tax_continuous_ytm =
-        (net_after_tax_maturity_payout_per_100 / spec.current_cb_dirty_price_per_100).ln()
-            / spec.remaining_years_to_maturity;
+    let yield_at = |payout: f64, years: f64| {
+        let price = spec.current_cb_dirty_price_per_100;
+        // Keep the quoted ratio convention, centering the difference near par.
+        let growth = if (payout - price).abs() <= price * 1e-4 {
+            log_ratio(payout, price)
+        } else {
+            (payout / price).ln()
+        };
+        growth / years
+    };
+    let pre_tax_continuous_ytm = yield_at(
+        total_pre_tax_maturity_payout_per_100,
+        spec.remaining_years_to_maturity,
+    );
+    let after_tax_continuous_ytm = yield_at(
+        net_after_tax_maturity_payout_per_100,
+        spec.remaining_years_to_maturity,
+    );
     let net_after_tax_put_payout_per_100 = spec.put_clean_price_per_100
         + spec.current_year_accrued_coupon_at_put_per_100
             * (1.0 - spec.investor_redemption_tax_rate);
-    let after_tax_continuous_ytp =
-        (net_after_tax_put_payout_per_100 / spec.current_cb_dirty_price_per_100).ln()
-            / spec.remaining_years_to_put_window;
+    let after_tax_continuous_ytp = yield_at(
+        net_after_tax_put_payout_per_100,
+        spec.remaining_years_to_put_window,
+    );
     let ytp_minus_ytm_spread_bps = (after_tax_continuous_ytp - after_tax_continuous_ytm) * 10_000.0;
     let is_put_floor_dominant_over_maturity = after_tax_continuous_ytp > after_tax_continuous_ytm
         && net_after_tax_put_payout_per_100 > spec.current_cb_dirty_price_per_100;
@@ -1186,8 +1225,7 @@ impl CbFinalConversionOnlyDaysOrphanForfeitureAndIssuerWindfallSpec {
         broker_and_trustee_outreach_recovery_rate: f64,
         conversion_sell_pressure_stock_impact_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let spec = Self {
             pre_halt_outstanding_par_million_yuan: ctx
                 .contract

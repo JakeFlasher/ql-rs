@@ -1361,3 +1361,399 @@ fn forest_magic_strike_and_zabr_rollback_arena_tape_on_err() {
     assert_eq!(TapeScope::with_active(|t| t.len()), before_magic);
     drop(guard.stop());
 }
+
+#[test]
+fn zabr_ode_normal_smile_keeps_the_atm_level_slope_and_curvature() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let (forward, beta, alpha, rho) = (100_f64, 1_f64, 0.2_f64, -0.31_f64);
+    for (gamma, nu, shift) in [
+        (1_f64, 0., 0.),
+        (1., 0.35, 0.),
+        (0.7, 0.35, 0.),
+        (0.7, 0.35, 10_000.),
+    ] {
+        let params = ZabrFullParams {
+            alpha: c(alpha),
+            beta: c(beta),
+            rho: c(rho),
+            nu: c(nu),
+            gamma: c(gamma),
+            shift: c(shift),
+        };
+        let strikes = [forward.next_down(), forward, forward.next_up()].map(|k| D::variable(k, 0));
+        let res = solve_zabr_dupire_smile(&params, c(forward), c(1.), &strikes, 51).unwrap();
+        // Expansion at K=F of (F-K)/x. The ODE gives
+        // x(tau)=tau+rho*eps*tau²/2+((4-gamma)*rho²-1)*eps²*tau³/6.
+        let h = forward + shift;
+        let level = alpha * h.powf(beta);
+        let eps = nu * alpha.powf(gamma - 1.);
+        let first = level * beta / (2. * h) + rho * eps * 0.5;
+        let second = level * beta * (beta - 2.) / (6. * h * h)
+            + (2. + (2. * gamma - 5.) * rho * rho) * eps * eps / (6. * level);
+        for v in res.ode_normal_vols {
+            assert!(v.all_lanes_finite());
+            assert!((v.val - level).abs() <= 4e-15 * level);
+            assert!((v.d1[0] - first).abs() < 5e-14);
+            assert!((v.d2[0][0] - second).abs() < 5e-14);
+        }
+    }
+}
+
+#[test]
+fn zabr_rejects_unrepresentable_mesh_shapes_before_allocating() {
+    let params = ZabrFullParams {
+        alpha: 0.2,
+        beta: 1.,
+        rho: 0.,
+        nu: 0.,
+        gamma: 1.,
+        shift: 0.,
+    };
+    for (nodes, steps) in [(usize::MAX, 1), (usize::MAX / 2, 1), (17, usize::MAX)] {
+        assert!(matches!(
+            solve_zabr_dupire_smile_steps(&params, 100., 1., &[100.], nodes, steps),
+            Err(VolError::InvalidInput)
+        ));
+    }
+}
+
+#[test]
+fn zabr_one_step_resolves_tiny_diffusions_in_forward_units() {
+    // At beta=gamma=1 and nu=0, solve C-(alpha K)^2 C''/2=(F-K)+
+    // on either side of F. Matching the two power laws gives these prices.
+    for a in [1e-12, 1e-7, 1e-3, 0.015, 0.2] {
+        let p = ZabrFullParams {
+            alpha: a,
+            beta: 1.,
+            gamma: 1.,
+            rho: 0.,
+            nu: 0.,
+            shift: 0.,
+        };
+        let r = solve_zabr_dupire_smile(&p, 1., 1., &[1.], 301).unwrap();
+        let correct = 1. / (1. + 8. / (a * a)).sqrt();
+        assert!(
+            (r.undiscounted_calls[0] / correct - 1.).abs() < 0.001,
+            "alpha={a}, call={}, expected={correct}",
+            r.undiscounted_calls[0]
+        );
+        assert!(r.grid_densities.iter().all(|d| d.is_finite() && *d >= 0.));
+    }
+}
+
+#[test]
+fn zabr_prices_and_densities_are_homogeneous_in_the_cash_unit() {
+    let p = ZabrFullParams {
+        alpha: 0.2,
+        beta: 1.,
+        gamma: 1.,
+        rho: 0.,
+        nu: 0.,
+        shift: 0.,
+    };
+    let solve = |f| solve_zabr_dupire_smile(&p, f, 1., &[0.8 * f, f, 1.2 * f], 301).unwrap();
+    let reference = solve(1.);
+    for f in [1e-180, 1e-9, 1e-5, 1e12, 1e180] {
+        let r = solve(f);
+        for i in 0..3 {
+            assert!((r.undiscounted_calls[i] / f - reference.undiscounted_calls[i]).abs() < 2e-13);
+            assert!((r.normal_vols[i] / f - reference.normal_vols[i]).abs() < 2e-13);
+            assert!((r.shifted_black_vols[i] - reference.shifted_black_vols[i]).abs() < 2e-13);
+        }
+        for (&q, &x) in r.grid_densities.iter().zip(&reference.grid_densities) {
+            assert!((f * q - x).abs() < 1e-11);
+        }
+    }
+}
+
+#[test]
+fn zabr_far_put_uses_the_time_value_inside_an_intrinsic_call() {
+    let p = ZabrFullParams {
+        alpha: 0.015,
+        beta: 1.,
+        gamma: 1.,
+        rho: 0.,
+        nu: 0.,
+        shift: 0.,
+    };
+    let r = solve_zabr_dupire_smile(&p, 1., 1., &[0.5], 2001).unwrap();
+    let root = (1. + 8. / (p.alpha * p.alpha)).sqrt();
+    let expected = 0.5_f64.powf((1. + root) * 0.5) / root;
+    for premium in [
+        black76_undiscounted(1., 0.5, r.shifted_black_vols[0], 1., false),
+        bachelier_price(1., 0.5, r.normal_vols[0], 1., 1., false),
+    ] {
+        assert!(
+            (premium / expected - 1.).abs() < 0.025,
+            "{premium} vs {expected}"
+        );
+    }
+    assert_eq!(r.undiscounted_calls[0], 0.5);
+    assert!(r.min_butterfly_second_diff >= 0.);
+}
+
+#[test]
+fn zabr_fails_instead_of_extrapolating_the_mesh_or_returning_a_negative_local_vol() {
+    let p = ZabrFullParams {
+        alpha: 1.,
+        beta: 0.,
+        gamma: 1.5,
+        rho: -0.9999999999,
+        nu: 1.,
+        shift: 20.,
+    };
+    assert!(zabr_effective_local_vol(&p, 0., &[1., 2., 5., 10., 18.]).is_err());
+    let p = ZabrFullParams {
+        alpha: 0.02,
+        beta: 1.,
+        gamma: 1.,
+        rho: 0.,
+        nu: 0.,
+        shift: 0.,
+    };
+    assert!(solve_zabr_dupire_smile(&p, 1., 1., &[100.], 11).is_err());
+}
+
+#[test]
+fn nested_magic_strike_recovers_the_quadratic_smile_root() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let a = J::variable(Dual2::variable(0.04, 0));
+    let smile = |k: J| a + k * k * 0.1;
+    // At order one x = a + 0.1 (x/2)², so the small root is
+    // 20(1 - sqrt(1 - a/10)). Higher orders must solve their own map.
+    for order in 1..=5 {
+        let x = solve_magic_strike_swap(smile, MagicSwapKind::GammaSwap, order, a.val()).unwrap();
+        if order == 1 {
+            let third = 0.0075 / (1. - a.val() / 10.).powf(2.5);
+            assert!((x.dv.d2[0][0] - third).abs() < 1e-11);
+        }
+        let phi = magic_strike_fixed_point_map(x, &smile, MagicSwapKind::GammaSwap, order).unwrap();
+        assert!((x - phi).dv.d2[0][0].abs() < 1e-9, "{order} {x:?}");
+    }
+}
+
+#[test]
+fn magic_strike_flat_variance_is_an_exact_fixed_point_at_all_orders() {
+    for level in [1e-240, 1e-100, 0.04, 1e100, 1e200] {
+        for p in [0., 0.3, 1.] {
+            for order in 1..=5 {
+                let x = solve_magic_strike_swap(
+                    |_| level,
+                    MagicSwapKind::PowerSwap(p),
+                    order,
+                    1.3 * level,
+                )
+                .unwrap();
+                assert!((x / level - 1.).abs() < 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn magic_strike_uses_relative_root_accuracy_and_discards_reverse_trials() {
+    use ql_ad::{TapeScope, TapeVar};
+    // Phi(x) = q + 0.1 x^2/q by evaluating the smile at -x/2.
+    let expected = (1. - 0.6_f64.sqrt()) / 0.2;
+    for q in [1e-18, 0.04] {
+        let x = solve_magic_strike_swap(
+            |k: f64| q + 0.4 * (k / q) * k,
+            MagicSwapKind::VarianceSwap,
+            1,
+            q,
+        )
+        .unwrap();
+        assert!((x / q - expected).abs() < 2e-12);
+    }
+    let solve = |seed| {
+        let _guard = TapeScope::guard();
+        let q = TapeScope::with_active(|t| t.input(0.04));
+        let x = solve_magic_strike_swap(
+            |k: TapeVar| q + k * 0.1,
+            MagicSwapKind::VarianceSwap,
+            1,
+            seed,
+        )
+        .unwrap();
+        assert!((TapeScope::gradient_from(x).gradient(q) - 1. / 1.05).abs() < 1e-12);
+        TapeScope::with_active(|t| t.len())
+    };
+    assert_eq!(solve(0.04), solve(0.1));
+}
+
+#[test]
+fn zabr_ode_prices_a_single_strike_and_a_strip_on_the_same_curve() {
+    // At gamma=2, rho=0, beta=0, alpha=nu=1, x'=sqrt(1-x²)
+    // and x(0)=0. Thus the local volatility is sec(tau).
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let p = ZabrFullParams {
+        alpha: c(1.),
+        beta: c(0.),
+        gamma: c(2.),
+        nu: c(1.),
+        rho: c(0.),
+        shift: c(20.),
+    };
+    let k = J::variable(1.5, 0);
+    let at = zabr_effective_local_vol(&p, c(0.), &[k]).unwrap()[0];
+    let row = zabr_effective_local_vol(&p, c(0.), &[k, c(1.), c(-1.), c(0.), c(1.4)]).unwrap()[0];
+    let exact = 1. / 1.5_f64.cos();
+    for q in [at, row] {
+        assert!((q.val / exact - 1.).abs() < 1e-8, "{q:?}");
+        assert!((q.d1[0] / (exact * 1.5_f64.tan()) - 1.).abs() < 2e-7);
+        assert!((q.d2[0][0] / (exact * (2. * exact * exact - 1.)) - 1.).abs() < 2e-6);
+    }
+    assert!(zabr_effective_local_vol(&p, c(0.), &[c(2.)]).is_err());
+}
+
+#[test]
+fn zabr_ode_retains_a_small_positive_slope_in_the_far_wing() {
+    // At gamma=2, with D=cosh(h)-rho*sinh(h), integrating the
+    // reciprocal ODE gives tau = sqrt(1-rho²)*(asin(rho)
+    // - atan((rho*cosh(h)-sinh(h))/sqrt(1-rho²))) - rho*ln(D).
+    // Scalar roots at 80 digits give D=1/x'(tau).
+    let p = ZabrFullParams {
+        alpha: 1.,
+        beta: 0.,
+        gamma: 2.,
+        nu: 1.,
+        rho: 0.5,
+        shift: 20.,
+    };
+    let ks = [16., 1., 12., 8.];
+    let row = zabr_effective_local_vol(&p, 0., &ks).unwrap();
+    for ((k, x), expected) in ks.into_iter().zip(row).zip([
+        12873610518559.645,
+        2.32991375777593,
+        4318615216.648933,
+        1448735.5089728562,
+    ]) {
+        let single = zabr_effective_local_vol(&p, 0., &[k]).unwrap()[0];
+        assert!((x / expected - 1.).abs() < 1e-10, "{k}, {x} vs {expected}");
+        assert!(
+            (single / expected - 1.).abs() < 1e-10,
+            "{k}, {single} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn diamond_trees_respect_the_rough_bergomi_time_change() {
+    // Brownian scaling moves t into xi0*t and eta*t^H.
+    let m = RoughBergomiDiamondModel {
+        xi0: 0.04,
+        eta: 0.5,
+        rho: -0.6,
+        hurst: 0.17,
+    };
+    let leaf = DiamondTree::variance();
+    for tree in [
+        DiamondTree::unary(leaf.clone()),
+        DiamondTree::binary(leaf.clone(), leaf),
+    ] {
+        let expected = m.eval_tree(&tree, 1.);
+        for t in [1e-60_f64, 1e-31, 1e-16, 1e-14, 0.5, 1e80] {
+            let at = RoughBergomiDiamondModel {
+                xi0: m.xi0 / t,
+                eta: m.eta / t.powf(m.hurst),
+                ..m
+            };
+            assert!((at.eval_tree(&tree, t) / expected - 1.).abs() < 1e-11);
+        }
+    }
+}
+
+#[test]
+fn diamond_trees_recover_one_factor_and_independent_decay_risk_for_opposing_loadings() {
+    use ql_ad::Dual;
+    let c = Dual::<2>::from_value;
+    let k = 1.2;
+    let leaf = DiamondTree::variance();
+    let theta = 0.49999;
+    let m = Bergomi2FDiamondModel {
+        xi0: c(0.04),
+        omega: c(0.5),
+        theta: c(theta),
+        k1: Dual::variable(k, 0),
+        k2: Dual::variable(k, 1),
+        rho12: c(-1.),
+        rho_s1: c(-0.6),
+        rho_s2: c(0.6),
+    };
+    let single = Bergomi2FDiamondModel::one_factor(c(0.04), c(0.5), Dual::variable(k, 0), c(-0.6));
+    for tree in [
+        DiamondTree::unary(leaf.clone()),
+        DiamondTree::binary(leaf.clone(), leaf),
+    ] {
+        let x = m.eval_tree(&tree, c(1.));
+        let y = single.eval_tree(&tree, c(1.));
+        assert!((x.val / y.val - 1.).abs() < 1e-11, "{x:?} vs {y:?}");
+        // L(u) = (a e^(-k1 u) - b e^(-k2 u))/(a-b), a=1-theta, b=theta.
+        for (i, w) in [1. - theta, -theta].into_iter().enumerate() {
+            assert!(
+                (x.d[i] * (1. - 2. * theta) / (w * y.d[0]) - 1.).abs() < 1e-10,
+                "{x:?} vs {y:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn diamond_trees_accept_the_deterministic_limit_but_reject_an_undefined_loading() {
+    let table = ForestPolynomialTable::order_6();
+    let m = Bergomi2FDiamondModel {
+        xi0: 0.04,
+        omega: 0.5,
+        theta: 0.5,
+        k1: 1.,
+        k2: 1.,
+        rho12: -1.,
+        rho_s1: -0.6,
+        rho_s2: 0.6,
+    };
+    assert!(evaluate_forest_total_variance(&m, 1., &[0.], 1, table).is_err());
+    let deterministic = Bergomi2FDiamondModel { omega: 0., ..m };
+    assert_eq!(
+        evaluate_forest_total_variance(&deterministic, 1., &[0.], 1, table).unwrap(),
+        vec![0.04]
+    );
+    for v in [1e-200, 1e200] {
+        let rough = RoughBergomiDiamondModel {
+            xi0: v,
+            eta: 0.,
+            rho: -0.6,
+            hurst: 0.25,
+        };
+        assert_eq!(
+            evaluate_forest_total_variance(&rough, 1., &[-0.1, 0., 0.1], 3, table).unwrap(),
+            vec![v; 3]
+        );
+    }
+}
+
+#[test]
+fn diamond_tree_reordering_preserves_an_adjacent_weight_gap() {
+    // At rho12=-1 the normalized loading is exp(-k*u)
+    // * (1+a*expm1(-delta*u)/d), d=1-2theta. Choose delta=2d,
+    // a=(1+d)/2. Both approaches to d=0 give exp(-k*u)*(1-u).
+    let tree = DiamondTree::unary(DiamondTree::variance());
+    let eval = |theta| {
+        let d = 1. - 2. * theta;
+        let m = Bergomi2FDiamondModel {
+            xi0: 0.04,
+            omega: 0.5,
+            theta,
+            k1: 1.2 + 2. * d,
+            k2: 1.2,
+            rho12: -1.,
+            rho_s1: -0.6,
+            rho_s2: 0.6,
+        };
+        m.eval_tree(&tree, 1.)
+    };
+    let adjacent = eval(0.5_f64.next_down());
+    let near = eval(0.5 - 2_f64.powi(-40));
+    assert!((adjacent / near - 1.).abs() < 1e-10, "{adjacent} vs {near}");
+}

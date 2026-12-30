@@ -3,10 +3,9 @@
 //! `StochasticCollocationInvCdf`.
 
 use crate::QmcError;
-use ql_ad::{Dual, Real};
-use ql_math::{inv_norm_cdf_f64, norm_cdf};
+use ql_ad::{Dual, Real, TapeScope};
+use ql_math::{LagrangeInterpolator, inv_norm_cdf_f64, norm_cdf};
 use std::alloc::Layout;
-use std::sync::{OnceLock, RwLock};
 
 const MT_N: usize = 624;
 const MT_M: usize = 397;
@@ -16,55 +15,26 @@ const MT_LOWER_MASK: u32 = 0x7fff_ffff;
 const INV_TWO_POW_32: f64 = 1.0 / 4_294_967_296.0;
 const INV_TWO_POW_53: f64 = 1.0 / ((1u64 << 53) as f64);
 
-fn primes_prefix(count: usize) -> Vec<u64> {
-    static CACHE: OnceLock<RwLock<Vec<u64>>> = OnceLock::new();
-    let lock = CACHE
-        .get_or_init(|| RwLock::new(vec![2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47]));
-    {
-        let guard = lock.read().expect("prime cache lock poisoned");
-        if guard.len() >= count {
-            return guard[..count].to_vec();
-        }
-    }
-    let mut guard = lock.write().expect("prime cache lock poisoned");
-    while guard.len() < count {
-        let mut m = *guard.last().expect("seeded primes");
-        loop {
-            m += 2;
-            let limit = (m as f64).sqrt() as u64;
-            let mut is_prime = true;
-            for &p in guard.iter().skip(1) {
-                if p > limit {
-                    break;
-                }
-                if m.is_multiple_of(p) {
-                    is_prime = false;
-                    break;
-                }
-            }
-            if is_prime {
-                guard.push(m);
-                break;
-            }
-        }
-    }
-    guard[..count].to_vec()
+fn sequence_buffer<T>(dimension: usize) -> Result<Vec<T>, QmcError> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(dimension)
+        .map_err(|_| QmcError::InvalidDimension)?;
+    Ok(buffer)
 }
 
 fn smallest_prime_at_least(target: usize) -> usize {
     if target <= 2 {
         return 2;
     }
-    let mut idx = 1usize;
-    loop {
-        let batch = primes_prefix(idx + 16);
-        for &p in &batch[idx..] {
-            if p as usize >= target {
-                return p as usize;
-            }
-        }
-        idx = batch.len();
+    let mut base = target | 1;
+    while (3..=base.isqrt())
+        .step_by(2)
+        .any(|p| base.is_multiple_of(p))
+    {
+        base += 2;
     }
+    base
 }
 
 /// Exact 32-bit MT19937 uniform generator on `(0, 1)` matching QuantLib `MersenneTwisterUniformRng`.
@@ -1007,7 +977,6 @@ fn halton_at_wrap(mut k: u64, base: u64, shift: f64) -> f64 {
 /// Halton radical-inverse low-discrepancy sequence generator matching QuantLib `HaltonRsg`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HaltonSequence {
-    dimension: usize,
     bases: Vec<u64>,
     starts: Vec<u64>,
     shifts: Vec<f64>,
@@ -1039,11 +1008,15 @@ impl HaltonSequence {
         if dimension == 0 || Layout::array::<u64>(dimension).is_err() {
             return Err(QmcError::InvalidDimension);
         }
-        let bases = primes_prefix(dimension);
-        let mut starts = vec![0u64; dimension];
-        let mut shifts = vec![0.0; dimension];
-        if random_start || random_shift {
-            let mut rng = Mt19937UniformRng::try_new(seed)?;
+        let rng = (random_start || random_shift)
+            .then(|| Mt19937UniformRng::try_new(seed))
+            .transpose()?;
+        let mut starts = sequence_buffer(dimension)?;
+        let mut shifts = sequence_buffer(dimension)?;
+        let bases = ql_math::try_halton_bases(dimension).map_err(|_| QmcError::InvalidDimension)?;
+        starts.resize(dimension, 0);
+        shifts.resize(dimension, 0.);
+        if let Some(mut rng) = rng {
             if random_start {
                 for s in &mut starts {
                     *s = u64::from(rng.next_u32());
@@ -1056,7 +1029,6 @@ impl HaltonSequence {
             }
         }
         Ok(Self {
-            dimension,
             bases,
             starts,
             shifts,
@@ -1083,8 +1055,7 @@ impl HaltonSequence {
             return Err(QmcError::InvalidState);
         }
         Ok(Self {
-            dimension,
-            bases: primes_prefix(dimension),
+            bases: ql_math::try_halton_bases(dimension).map_err(|_| QmcError::InvalidDimension)?,
             starts,
             shifts,
             counter: 0,
@@ -1093,7 +1064,7 @@ impl HaltonSequence {
 
     /// Sequence dimensionality.
     pub fn dimension(&self) -> usize {
-        self.dimension
+        self.bases.len()
     }
 
     /// Number of points drawn so far (`sequenceCounter_`).
@@ -1113,20 +1084,24 @@ impl HaltonSequence {
 
     /// Compute the 1-based rank point without mutating the sequential counter.
     pub fn point_at(&self, rank_1based: u64, out: &mut [f64]) -> Result<(), QmcError> {
-        if out.len() != self.dimension {
+        if out.len() != self.dimension() {
             return Err(QmcError::BufferLength);
         }
         if rank_1based == 0 {
             return Err(QmcError::InvalidState);
         }
-        for i in 0..self.dimension {
+        for (i, slot) in out.iter_mut().enumerate() {
             let k = rank_1based.wrapping_add(self.starts[i]);
             let u = radical_inverse(k, self.bases[i]);
             let shift = self.shifts[i];
             let shifted = u + shift;
-            out[i] = if shift == 0.0 {
+            *slot = if shift == 0.0 {
                 u.min(1.0_f64.next_down())
-            } else if shifted == 1.0 || shifted >= 2.0 {
+            } else if (shifted - 1.).abs() <= 2. * f64::from(u64::BITS) * f64::EPSILON
+                || shifted >= 2.
+            {
+                // Up to 64 digit steps can round the sum across the wrap,
+                // even when the final addition does not land exactly on 1.
                 halton_at_wrap(k, self.bases[i], shift)
             } else {
                 shifted.fract()
@@ -1137,7 +1112,7 @@ impl HaltonSequence {
 
     /// Advance the counter and write the next low-discrepancy point in `[0, 1)`.
     pub fn try_next_point(&mut self, out: &mut [f64]) -> Result<(), QmcError> {
-        if out.len() != self.dimension {
+        if out.len() != self.dimension() {
             return Err(QmcError::BufferLength);
         }
         if self.counter == u64::MAX {
@@ -1155,11 +1130,12 @@ impl HaltonSequence {
             .expect("valid Halton buffer and non-exhausted counter");
     }
 
-    /// Draw the next point and map interior coordinates through `inv_norm_cdf_f64`.
+    /// Draw the next point and map all interior probabilities through `inv_norm_cdf_f64`.
+    /// An exact zero after a modulo shift uses the legacy `1e-16` boundary.
     pub fn try_next_normal_point(&mut self, out: &mut [f64]) -> Result<(), QmcError> {
         self.try_next_point(out)?;
         for x in out {
-            *x = inv_norm_cdf_f64((*x).clamp(1e-16, 1.0 - 1e-16));
+            *x = inv_norm_cdf_f64(if *x == 0. { 1e-16 } else { *x });
         }
         Ok(())
     }
@@ -1168,13 +1144,11 @@ impl HaltonSequence {
 /// Faure prime-base Pascal-matrix / $b$-ary Gray low-discrepancy sequence matching QuantLib `FaureRsg`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaureSequence {
-    dimension: usize,
     base: usize,
-    pow_base: Vec<Vec<i64>>,
-    pascal_3d: Vec<Vec<Vec<usize>>>,
+    powers: Vec<i64>,
+    pascal: Vec<Vec<u64>>,
+    limit: u64,
     normalization_factor: f64,
-    bary: Vec<usize>,
-    gray: Vec<Vec<usize>>,
     integer_sequence: Vec<i64>,
     counter: u64,
 }
@@ -1182,71 +1156,38 @@ pub struct FaureSequence {
 impl FaureSequence {
     /// Construct a `dimension`-dimensional Faure generator with prime base $b = \min\{p \text{ prime} : p \ge d\}$.
     pub fn try_new(dimension: usize) -> Result<Self, QmcError> {
-        if dimension == 0 || Layout::array::<Vec<usize>>(dimension.saturating_add(1)).is_err() {
+        if dimension == 0 {
             return Err(QmcError::InvalidDimension);
         }
+        let mut integer_sequence = sequence_buffer(dimension)?;
         let base = smallest_prime_at_least(dimension);
-        let mbit = ((i64::MAX as f64).ln() / (base as f64).ln()) as usize;
-        if mbit == 0 {
-            return Err(QmcError::InvalidDimension);
+        // All base-b words below the limit must fit in a signed 64-bit coordinate.
+        let mut powers = Vec::new();
+        let mut limit = 1u64;
+        while let Some(next) = limit.checked_mul(base as u64)
+            && next <= 1 << 63
+        {
+            powers.push(limit as i64);
+            limit = next;
         }
-
-        let mut pow_base = vec![vec![0i64; 2 * base - 1]; mbit];
-        pow_base[mbit - 1][base] = 1;
-        for i2 in (0..(mbit - 1)).rev() {
-            pow_base[i2][base] = pow_base[i2 + 1][base].wrapping_mul(base as i64);
-        }
-        for row in pow_base.iter_mut().take(mbit) {
-            let step = row[base];
-            for j1 in (base + 1)..(2 * base - 1) {
-                row[j1] = row[j1 - 1].wrapping_add(step);
+        powers.reverse();
+        let normalization_factor = (base as f64) * (powers[0] as f64);
+        let mut pascal: Vec<Vec<u64>> = Vec::with_capacity(powers.len());
+        for k in 0..powers.len() {
+            let mut row = vec![1; k + 1];
+            for j in 1..k {
+                row[j] = (pascal[k - 1][j - 1] + pascal[k - 1][j]) % base as u64;
             }
-            for j2 in (0..base).rev() {
-                row[j2] = row[j2 + 1].wrapping_sub(step);
-            }
+            pascal.push(row);
         }
-
-        let mut pascal_3d = Vec::with_capacity(mbit);
-        for k in 0..mbit {
-            let mut mm = vec![vec![0usize; k + 1]; dimension + 1];
-            mm[0][k] = 1;
-            mm[1][0] = 1;
-            mm[1][k] = 1;
-            pascal_3d.push(mm);
-        }
-        for k in 2..mbit {
-            for i in 1..k {
-                let p1 = pascal_3d[k - 1][1][i - 1];
-                let p2 = pascal_3d[k - 1][1][i];
-                pascal_3d[k][1][i] = (p1 + p2) % base;
-            }
-        }
-        let mut fact = 1usize;
-        for j in 2..dimension {
-            for kk in (0..mbit).rev() {
-                let diag = mbit - kk - 1;
-                if diag == 0 {
-                    fact = 1;
-                } else {
-                    fact = (fact * j) % base;
-                }
-                for ii in 0..=kk {
-                    pascal_3d[diag + ii][j][ii] = (fact * pascal_3d[diag + ii][1][ii]) % base;
-                }
-            }
-        }
-
-        let normalization_factor = (base as f64) * (pow_base[0][base] as f64);
-
+        integer_sequence.resize(dimension, 0);
         Ok(Self {
-            dimension,
             base,
-            pow_base,
-            pascal_3d,
+            powers,
+            pascal,
+            limit,
             normalization_factor,
-            bary: vec![0usize; mbit],
-            gray: vec![vec![0usize; mbit]; dimension],
-            integer_sequence: vec![0i64; dimension],
+            integer_sequence,
             counter: 0,
         })
     }
@@ -1258,7 +1199,7 @@ impl FaureSequence {
 
     /// Sequence dimensionality.
     pub fn dimension(&self) -> usize {
-        self.dimension
+        self.integer_sequence.len()
     }
 
     /// Prime base $b \ge d$.
@@ -1272,31 +1213,55 @@ impl FaureSequence {
     }
 
     fn advance(&mut self) -> Result<(), QmcError> {
-        // Locate the carry before mutating state so exhaustion is permanent.
-        let bit = self
-            .bary
-            .iter()
-            .position(|&x| x + 1 < self.base)
-            .ok_or(QmcError::Exhausted)?;
-        self.bary[..bit].fill(0);
-        self.bary[bit] += 1;
-        for i in 0..self.dimension {
-            for j in 0..=bit {
-                let tmp = self.gray[i][j];
-                let g1 = (self.pascal_3d[bit][i][j] + tmp) % self.base;
-                self.gray[i][j] = g1;
-                let g2 = self.base - 1 + g1 - tmp;
-                self.integer_sequence[i] =
-                    self.integer_sequence[i].wrapping_add(self.pow_base[j][g2]);
+        let base = self.base as u64;
+        let mut rank = self.counter + 1;
+        if rank == self.limit {
+            return Err(QmcError::Exhausted);
+        }
+        self.counter = rank;
+        // The trailing zero count in base b selects the one changing Gray digit.
+        if base == 2 {
+            // Only the identity and first Pascal power occur in base two.
+            let k = rank.trailing_zeros() as usize;
+            self.integer_sequence[0] ^= self.powers[k];
+            if let Some(y) = self.integer_sequence.get_mut(1) {
+                for (&unit, &coefficient) in self.powers.iter().zip(&self.pascal[k]) {
+                    *y ^= unit * coefficient as i64;
+                }
+            }
+            return Ok(());
+        }
+        if !rank.is_multiple_of(base) {
+            let unit = self.powers[0];
+            let wrap = (base as i64 - 1) * unit;
+            for x in &mut self.integer_sequence {
+                *x += if *x < wrap { unit } else { -wrap };
+            }
+            return Ok(());
+        }
+        let mut k = 0;
+        while rank.is_multiple_of(base) {
+            rank /= base;
+            k += 1;
+        }
+        // Column k of the i-th Pascal power is C(k,j) i^(k-j) modulo b.
+        // Update the digits in place. Since k >= 1, b² fits in u64.
+        for (i, x) in self.integer_sequence.iter_mut().enumerate() {
+            let mut power = 1;
+            for j in (0..=k).rev() {
+                let unit = self.powers[j];
+                let digit = (*x / unit) as u64 % base;
+                let next = (digit + self.pascal[k][j] * power) % base;
+                *x += (next as i64 - digit as i64) * unit;
+                power = (power * i as u64) % base;
             }
         }
-        self.counter += 1;
         Ok(())
     }
 
     /// Draw the next raw base-$b$ integer sequence (`FaureRsg::nextIntSequence()`).
     pub fn try_next_int_sequence(&mut self, out: &mut [i64]) -> Result<(), QmcError> {
-        if out.len() != self.dimension {
+        if out.len() != self.dimension() {
             return Err(QmcError::BufferLength);
         }
         self.advance()?;
@@ -1306,7 +1271,7 @@ impl FaureSequence {
 
     /// Draw the next normalized coordinate vector in `(0, 1)` (`FaureRsg::nextSequence()`).
     pub fn try_next_point(&mut self, out: &mut [f64]) -> Result<(), QmcError> {
-        if out.len() != self.dimension {
+        if out.len() != self.dimension() {
             return Err(QmcError::BufferLength);
         }
         self.advance()?;
@@ -1337,7 +1302,7 @@ impl FaureSequence {
 pub enum CollocationInterpKind {
     /// Berrut–Trefethen barycentric Lagrange polynomial interpolation matching QuantLib `StochasticCollocationInvCDF`.
     BarycentricLagrange,
-    /// Shape-preserving Fritsch–Carlson monotonic cubic Hermite interpolation with linear tail extrapolation.
+    /// Shape-preserving piecewise cubic Hermite interpolation (PCHIP) with linear tail extrapolation.
     MonotonicCubic,
 }
 
@@ -1365,59 +1330,82 @@ fn collocation_grid(n: usize) -> Result<(Vec<f64>, Vec<f64>), QmcError> {
     Ok((nodes, weights))
 }
 
-fn compute_fritsch_carlson_slopes(x: &[f64], y: &[f64]) -> Vec<f64> {
+// Fritsch–Butland weighted harmonic means with one-sided limited endpoints.
+fn pchip_slopes(x: &[f64], y: &[f64]) -> Vec<f64> {
     let n = x.len();
-    if n <= 1 {
-        return vec![0.0; n];
-    }
-    if n == 2 {
-        let s = (y[1] - y[0]) / (x[1] - x[0]);
-        return vec![s, s];
-    }
     let mut h = Vec::with_capacity(n - 1);
     let mut delta = Vec::with_capacity(n - 1);
-    for k in 0..(n - 1) {
+    for k in 0..n - 1 {
         let hk = x[k + 1] - x[k];
+        let dy = y[k + 1] - y[k];
         h.push(hk);
-        delta.push((y[k + 1] - y[k]) / hk);
+        delta.push(if dy.is_finite() {
+            dy / hk
+        } else {
+            y[k + 1] / hk - y[k] / hk
+        });
     }
+    if n == 2 {
+        return vec![delta[0]; 2];
+    }
+    let same_sign =
+        |a: f64, b: f64| a != 0. && b != 0. && a.is_sign_positive() == b.is_sign_positive();
     let mut m = vec![0.0; n];
-    for k in 1..(n - 1) {
-        if delta[k - 1] * delta[k] > 0.0 {
+    for k in 1..n - 1 {
+        let (left, right) = (delta[k - 1], delta[k]);
+        if same_sign(left, right) {
             let w1 = 2.0 * h[k] + h[k - 1];
             let w2 = h[k] + 2.0 * h[k - 1];
-            m[k] = (w1 + w2) / (w1 / delta[k - 1] + w2 / delta[k]);
+            let den = w1 / left + w2 / right;
+            m[k] = if den.is_normal() {
+                (w1 + w2) / den
+            } else {
+                let unit = left.abs().min(right.abs());
+                unit * ((w1 + w2) / (w1 * (unit / left) + w2 * (unit / right)))
+            };
         }
     }
-    let end_slope = |h0: f64, h1: f64, d0: f64, d1: f64| -> f64 {
+    let end_slope = |h0: f64, h1: f64, d0: f64, d1: f64| {
         let mut s = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
-        if s * d0 <= 0.0 {
-            s = 0.0;
-        } else if d0 * d1 <= 0.0 && s.abs() > 3.0 * d0.abs() {
-            s = 3.0 * d0;
+        if !s.is_finite() {
+            let unit = d0.abs().max(d1.abs());
+            s = ((2. * h0 + h1) * (d0 / unit) - h0 * (d1 / unit)) / (h0 + h1) * unit;
         }
-        s
+        if !same_sign(s, d0) {
+            0.
+        } else if !same_sign(d0, d1) && s.abs() > 3. * d0.abs() {
+            3. * d0
+        } else {
+            s
+        }
     };
     m[0] = end_slope(h[0], h[1], delta[0], delta[1]);
     m[n - 1] = end_slope(h[n - 2], h[n - 3], delta[n - 2], delta[n - 3]);
     m
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum CollocationMap {
+    Polynomial(LagrangeInterpolator<f64>),
+    Cubic {
+        nodes: Vec<f64>,
+        values: Vec<f64>,
+        slopes: Vec<f64>,
+    },
+}
+
 /// Grzelak–Witteveen–Suárez-Taboada–Oosterlee Stochastic Collocation Monte Carlo (SCMC)
 /// inverse-CDF sampler matching QuantLib `StochasticCollocationInvCDF`.
 ///
-/// Evaluates the target quantile function $F^{-1}(\Phi(x_i / \sigma))$ only once at Construction
+/// Evaluates the target quantile function $F^{-1}(\Phi(x_i / \sigma))$ only once at construction
 /// on $n$ Gauss–Hermite collocation nodes, then maps any standard normal variate
 /// $Z \sim \mathcal{N}(0, 1) \mapsto Y = g(Z)$ via $O(n)$ barycentric Lagrange or monotonic
 /// cubic polynomial evaluation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StochasticCollocationInvCdf {
-    nodes: Vec<f64>,
+    map: CollocationMap,
     weights: Vec<f64>,
-    values: Vec<f64>,
-    coefficients: Vec<f64>,
     sigma: f64,
-    interp_kind: CollocationInterpKind,
 }
 
 impl StochasticCollocationInvCdf {
@@ -1491,52 +1479,49 @@ impl StochasticCollocationInvCdf {
             return Err(QmcError::InvalidState);
         }
 
-        let mut values = Vec::with_capacity(lagrange_order);
-        for (i, &xi) in nodes.iter().enumerate() {
-            // Use the requested endpoint directly and keep the other nodes in (0, 1).
-            let u = match bound {
-                Some((j, p)) if i == j => p,
-                _ => norm_cdf(xi / sigma).clamp(0.0_f64.next_up(), 1.0_f64.next_down()),
+        TapeScope::rollback_on_err(|| {
+            let mut values = Vec::with_capacity(lagrange_order);
+            for (i, &xi) in nodes.iter().enumerate() {
+                // Use the requested endpoint directly and keep the other nodes in (0, 1).
+                let u = match bound {
+                    Some((j, p)) if i == j => p,
+                    _ => norm_cdf(xi / sigma).clamp(0.0_f64.next_up(), 1.0_f64.next_down()),
+                };
+                let yi = inv_cdf(u);
+                if !yi.is_finite() {
+                    return Err(QmcError::InvalidState);
+                }
+                values.push(yi);
+            }
+
+            let map = match interp_kind {
+                CollocationInterpKind::BarycentricLagrange => CollocationMap::Polynomial(
+                    LagrangeInterpolator::try_new(nodes, values)
+                        .map_err(|_| QmcError::InvalidState)?,
+                ),
+                CollocationInterpKind::MonotonicCubic => {
+                    let slopes = pchip_slopes(&nodes, &values);
+                    if slopes.iter().any(|s| !s.is_finite()) {
+                        return Err(QmcError::InvalidState);
+                    }
+                    CollocationMap::Cubic {
+                        nodes,
+                        values,
+                        slopes,
+                    }
+                }
             };
-            let yi = inv_cdf(u);
-            if !yi.is_finite() {
-                return Err(QmcError::InvalidState);
-            }
-            values.push(yi);
-        }
-
-        let (nodes, values, coefficients) = match interp_kind {
-            CollocationInterpKind::BarycentricLagrange => {
-                let fit = ql_math::LagrangeInterpolator::try_new(nodes, values)
-                    .map_err(|_| QmcError::InvalidState)?;
-                let coefficients = fit.barycentric_weights().to_vec();
-                if coefficients.iter().any(|w| !w.recip().is_finite()) {
-                    return Err(QmcError::InvalidState);
-                }
-                (fit.x, fit.y, coefficients)
-            }
-            CollocationInterpKind::MonotonicCubic => {
-                let slopes = compute_fritsch_carlson_slopes(&nodes, &values);
-                if slopes.iter().any(|s| !s.is_finite()) {
-                    return Err(QmcError::InvalidState);
-                }
-                (nodes, values, slopes)
-            }
-        };
-
-        Ok(Self {
-            nodes,
-            weights,
-            values,
-            coefficients,
-            sigma,
-            interp_kind,
+            Ok(Self {
+                map,
+                weights,
+                sigma,
+            })
         })
     }
 
     /// Collocation order $n$.
     pub fn order(&self) -> usize {
-        self.nodes.len()
+        self.weights.len()
     }
 
     /// Scaling factor $\sigma$ mapping standard normal $Z$ to collocation coordinate $x = \sigma Z$.
@@ -1546,7 +1531,10 @@ impl StochasticCollocationInvCdf {
 
     /// Probabilists' Gauss–Hermite collocation abscissas $x_0 < \dots < x_{n-1}$.
     pub fn nodes(&self) -> &[f64] {
-        &self.nodes
+        match &self.map {
+            CollocationMap::Polynomial(fit) => &fit.x,
+            CollocationMap::Cubic { nodes, .. } => nodes,
+        }
     }
 
     /// Normalized standard-normal quadrature weights $\tilde{w}_i$ summing to `1.0`.
@@ -1556,7 +1544,10 @@ impl StochasticCollocationInvCdf {
 
     /// Collocation quantile ordinates $y_i = F^{-1}(\Phi(x_i / \sigma))$.
     pub fn values(&self) -> &[f64] {
-        &self.values
+        match &self.map {
+            CollocationMap::Polynomial(fit) => &fit.y,
+            CollocationMap::Cubic { values, .. } => values,
+        }
     }
 
     /// Map a standard normal variate $z \sim \mathcal{N}(0, 1)$ to $Y = g(z)$
@@ -1575,79 +1566,54 @@ impl StochasticCollocationInvCdf {
 
     /// Derivative $g'(z) = \frac{dY}{dz}$ with respect to the standard normal driver $z$.
     pub fn derivative(&self, z: f64) -> f64 {
-        self.eval_ad(Dual::<1>::variable(z, 0)).d[0]
+        let y = self.eval_ad(Dual::<1>::variable(z, 0));
+        if y.val.is_nan() { f64::NAN } else { y.d[0] }
     }
 
     /// `Real`-generic AD evaluation $Z \mapsto g(Z)$ preserving first/second-order AD jets.
     pub fn eval_ad<T: Real>(&self, z: T) -> T {
         let x = z * self.sigma;
-        match self.interp_kind {
-            CollocationInterpKind::BarycentricLagrange => {
-                let weights = &self.coefficients;
+        match &self.map {
+            CollocationMap::Polynomial(fit) => fit.eval_ad(x),
+            CollocationMap::Cubic {
+                nodes,
+                values,
+                slopes,
+            } => {
+                if !x.all_lanes_finite() {
+                    return T::from_f64(f64::NAN);
+                }
+                let n = nodes.len();
                 let xv = x.val();
-                // Use the central node spacing to switch before cancellation
-                // in the first and second derivatives becomes significant.
-                let mid = self.nodes.len() / 2;
-                let eps = 1e-4 * (self.nodes[mid] - self.nodes[mid - 1]);
-                for (i, &xi) in self.nodes.iter().enumerate() {
-                    if (xv - xi).abs() <= eps {
-                        // Exact desingularized barycentric form around collocation node `xi`:
-                        // preserves primal, slope, and all higher-order AD jets (e.g. `Dual2`)
-                        // without any 0/0 division.
-                        let dx = x - T::from_f64(xi);
-                        let inv_wi = 1.0 / weights[i];
-                        let yi = self.values[i];
-                        let mut num_s = T::zero();
-                        let mut den_s = T::from_f64(1.0);
-                        for j in 0..self.nodes.len() {
-                            if i != j {
-                                let beta =
-                                    dx * (weights[j] * inv_wi) / (x - T::from_f64(self.nodes[j]));
-                                num_s += beta * (self.values[j] - yi);
-                                den_s += beta;
-                            }
-                        }
-                        return T::from_f64(yi) + num_s / den_s;
-                    }
+                if xv <= nodes[0] || xv >= nodes[n - 1] {
+                    let i = if xv <= nodes[0] { 0 } else { n - 1 };
+                    return T::from_f64(values[i]) + (x - T::from_f64(nodes[i])) * slopes[i];
                 }
-                let mut num = T::zero();
-                let mut den = T::zero();
-                for ((&xi, &yi), &wi) in self.nodes.iter().zip(&self.values).zip(weights) {
-                    let alpha = T::from_f64(wi) / (x - T::from_f64(xi));
-                    num += alpha * yi;
-                    den += alpha;
-                }
-                num / den
-            }
-            CollocationInterpKind::MonotonicCubic => {
-                let slopes = &self.coefficients;
-                let n = self.nodes.len();
-                let xv = x.val();
-                if xv <= self.nodes[0] {
-                    return T::from_f64(self.values[0])
-                        + (x - T::from_f64(self.nodes[0])) * slopes[0];
-                }
-                if xv >= self.nodes[n - 1] {
-                    return T::from_f64(self.values[n - 1])
-                        + (x - T::from_f64(self.nodes[n - 1])) * slopes[n - 1];
-                }
-                let idx = self
-                    .nodes
-                    .partition_point(|&xi| xi <= xv)
-                    .saturating_sub(1)
-                    .min(n - 2);
-                let h = self.nodes[idx + 1] - self.nodes[idx];
-                let t = (x - T::from_f64(self.nodes[idx])) / h;
+                let i = nodes.partition_point(|&xi| xi <= xv) - 1;
+                let h = nodes[i + 1] - nodes[i];
+                let t = (x - T::from_f64(nodes[i])) / h;
                 let t2 = t * t;
                 let t3 = t2 * t;
-                let h00 = t3 * 2.0 - t2 * 3.0 + 1.0;
-                let h10 = t3 - t2 * 2.0 + t;
-                let h01 = t2 * 3.0 - t3 * 2.0;
+                let h00 = t3 * 2. - t2 * 3. + 1.;
+                let h10 = t3 - t2 * 2. + t;
+                let h01 = t2 * 3. - t3 * 2.;
                 let h11 = t3 - t2;
-                h00 * self.values[idx]
-                    + h10 * (h * slopes[idx])
-                    + h01 * self.values[idx + 1]
-                    + h11 * (h * slopes[idx + 1])
+                let (y0, y1) = (values[i], values[i + 1]);
+                let peak = y0.abs().max(y1.abs());
+                // Keep a common cash level out of the Hermite terms and
+                // leave headroom for h times a slope between opposite tails.
+                let offset = if (y1 - y0).abs() <= 1e-8 * peak {
+                    y0
+                } else {
+                    0.
+                };
+                let unit = if peak > f64::MAX / 32. { 32. } else { 1. };
+                let value = h00 * ((y0 - offset) / unit)
+                    + h10 * (h * (slopes[i] / unit))
+                    + h01 * ((y1 - offset) / unit)
+                    + h11 * (h * (slopes[i + 1] / unit));
+                let value = if unit == 1. { value } else { value * unit };
+                if offset == 0. { value } else { value + offset }
             }
         }
     }

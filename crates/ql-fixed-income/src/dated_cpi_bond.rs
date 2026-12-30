@@ -3,7 +3,7 @@
 mod principal_floor;
 pub use principal_floor::*;
 
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
 use ql_curves::{
     CashflowDiscount, Compounding, DatedCashflowError, InterestRate, InterestRateError,
     YieldTermStructure,
@@ -15,7 +15,6 @@ use ql_instruments::{
     DatedBondPrice, DatedFixedBond, DatedFixedBondError, FixedBondPayments, YieldCashflow,
     YieldCashflowError, try_cashflows_npv_at_yield,
 };
-use ql_math::brent_solve;
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DayCounter, Period, Schedule, TimeError,
 };
@@ -120,6 +119,69 @@ pub struct DatedCpiBond {
     observations: Vec<CpiObservation>,
 }
 
+// Contractual day counts precede the payment roll. Keep the unrounded
+// level until a linker or swap nets the indexed principal against its base.
+fn cpi_weights(date: Date, obs: CpiObservation) -> (f64, f64) {
+    let b = if obs.second_month().is_some() {
+        date.day() - 1
+    } else {
+        0
+    };
+    (
+        f64::from(ql_time::days_in_month(date.year(), date.month()) - b),
+        f64::from(b),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CpiReading<T> {
+    pub(crate) level: T,
+    unrounded: Wide,
+}
+
+impl<T: Real> CpiReading<T> {
+    pub(crate) fn stated(level: T) -> Self {
+        Self {
+            level,
+            unrounded: Wide::from_f64(level.val()),
+        }
+    }
+
+    pub(crate) fn observe<E: From<DatedCpiError>>(
+        obs: CpiObservation,
+        contract: Date,
+        index: &MonthlyCpiIndex,
+        as_of: Date,
+        history: &MonthlyCpiHistory,
+        mut forecast: impl FnMut(Date) -> Result<T, E>,
+    ) -> Result<Self, E> {
+        let x = index.monthly_level(obs.first_month(), as_of, history, &mut forecast)?;
+        let Some((month, _)) = obs.second_month() else {
+            return Ok(Self::stated(x));
+        };
+        let y = index.monthly_level(month, as_of, history, forecast)?;
+        let (a, b) = cpi_weights(contract, obs);
+        let w = Wide::from_f64;
+        let unrounded = (w(x.val()) * a + w(y.val()) * b) / (a + b);
+        let level = T::lift_jet2_fn(
+            &[x, y],
+            unrounded.to_f64(),
+            |i| w([a, b][i]) / (a + b),
+            |_, _| Wide::ZERO,
+        );
+        if !level.all_lanes_finite() || level.val() <= 0. {
+            return Err(DatedCpiError::InvalidLevel.into());
+        }
+        Ok(Self { level, unrounded })
+    }
+
+    pub(crate) fn growth(self, base: Self) -> T {
+        let gap = self.level - base.level;
+        let correction = self.unrounded - base.unrounded - Wide::from_f64(gap.val());
+        (gap + correction.to_f64()) / base.level
+    }
+}
+
 impl DatedCpiBond {
     /// Supply contractual accrual boundaries in the schedule; payment rolls
     /// do not shift the CPI observations. Ex-coupon dates are first detached dates.
@@ -154,6 +216,17 @@ impl DatedCpiBond {
                 return Err(DatedCpiBondError::InvalidTerms);
             }
         }
+        // The schedule builder uses the first accrual date as the issue date.
+        // A linker can start accruing before or after it becomes tradable.
+        let real = if terms.issue_date == dates[0] {
+            real
+        } else {
+            DatedFixedBond::try_new(
+                terms.issue_date,
+                real.fixed_coupons().to_vec(),
+                real.principal_payments().to_vec(),
+            )?
+        };
         Ok(Self {
             real,
             terms,
@@ -234,6 +307,11 @@ impl DatedCpiBond {
                 .ok_or_else(|| DatedCpiBondError::InvalidValue.into())
         })
     }
+    fn terminal_weights(&self) -> (f64, f64) {
+        let end = self.real.fixed_coupons().last().unwrap().accrual_end;
+        cpi_weights(end, *self.observations.last().unwrap())
+    }
+
     fn cashflow_factor<T: Real, E: From<DatedCpiBondError> + From<DatedCpiError>>(
         &self,
         i: usize,
@@ -241,12 +319,16 @@ impl DatedCpiBond {
         h: &MonthlyCpiHistory,
         forecast: impl FnMut(Date) -> Result<T, E>,
     ) -> Result<T, E> {
-        let level = self.observations[i].level(&self.terms.index, as_of, h, forecast)?;
+        let obs = self.observations[i];
+        let index = &self.terms.index;
         if self.terms.principal == CpiBondPrincipal::GrowthOnly
             && self.real.cashflows()[i].coupon.is_none()
         {
-            return Ok((level - self.terms.base_cpi) / self.terms.base_cpi);
+            let end = self.real.fixed_coupons().last().unwrap().accrual_end;
+            let terminal = CpiReading::observe(obs, end, index, as_of, h, forecast)?;
+            return Ok(terminal.growth(CpiReading::stated(T::from_f64(self.terms.base_cpi))));
         }
+        let level = obs.level(index, as_of, h, forecast)?;
         self.checked_ratio(level)
             .ok_or_else(|| DatedCpiBondError::InvalidValue.into())
     }
@@ -323,7 +405,8 @@ impl DatedCpiBond {
             let (mut book_df, mut settle_df) = (None, None);
             for (i, &f) in self.real.cashflows().iter().enumerate() {
                 let held = |cut, include| {
-                    (f.payment_date > cut || include && f.payment_date == cut) && cum(f.coupon, cut)
+                    (f.payment_date > cut || include && f.payment_date == cut)
+                        && !f.is_ex_coupon(cut)
                 };
                 let (b, s) = (
                     held(dates.book, dates.include_book_date_cash),
@@ -375,6 +458,20 @@ impl DatedCpiBond {
         as_of: Date,
         settlement: Date,
         h: &MonthlyCpiHistory,
+        forecast: impl FnMut(Date) -> Result<T, E>,
+    ) -> Result<ProjectedCpiBond<T>, E> {
+        self.project_settlement_with_accrual(as_of, settlement, h, true, forecast)
+    }
+
+    pub(crate) fn project_settlement_with_accrual<
+        T: Real,
+        E: From<DatedCpiBondError> + From<DatedCpiError>,
+    >(
+        &self,
+        as_of: Date,
+        settlement: Date,
+        h: &MonthlyCpiHistory,
+        include_accrued: bool,
         mut forecast: impl FnMut(Date) -> Result<T, E>,
     ) -> Result<ProjectedCpiBond<T>, E> {
         TapeScope::rollback_on_err(|| {
@@ -392,7 +489,7 @@ impl DatedCpiBond {
                 .enumerate()
                 .filter(|(_, f)| f.payment_date > settlement)
             {
-                flows.push(if cum(f.coupon, settlement) {
+                flows.push(if !f.is_ex_coupon(settlement) {
                     self.cashflow(i, as_of, h, &mut forecast)?
                 } else {
                     YieldCashflow {
@@ -406,17 +503,15 @@ impl DatedCpiBond {
                 flows,
                 settlement,
                 face: self.terms.face,
-                accrued_per_100: self.accrued(settlement, as_of, h, forecast)?,
+                accrued_per_100: if include_accrued {
+                    self.accrued(settlement, as_of, h, forecast)?
+                } else {
+                    T::zero()
+                },
             })
         })
     }
 }
-fn cum(coupon: Option<ql_instruments::YieldCouponDates>, date: Date) -> bool {
-    coupon
-        .and_then(|c| c.ex_coupon_date)
-        .is_none_or(|d| date < d)
-}
-
 /// Frozen nominal indexed cashflows. Nominal yield is not a gilt real yield.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectedCpiBond<T: Real = f64> {
@@ -462,26 +557,18 @@ impl ProjectedCpiBond<f64> {
             DatedBondPrice::Clean(p) => p + self.accrued_per_100,
             DatedBondPrice::Dirty(p) => p,
         };
-        let (lo, hi) = bracket;
-        if !target.is_finite()
-            || target <= 0.
-            || !lo.is_finite()
-            || !hi.is_finite()
-            || lo >= hi
-            || self.flows.iter().any(|p| p.amount < 0.)
-        {
+        if self.flows.iter().any(|p| p.amount < 0.) {
             return Err(DatedCpiBondError::UnidentifiableYield);
         }
-        let px = |y| {
-            self.price_at_nominal_yield(&InterestRate::try_new(y, dc.clone(), comp)?)
-                .map(|p| p.dirty_per_100 - target)
-        };
-        let (a, b) = (px(lo)?, px(hi)?);
-        if a <= b || a < 0. || b > 0. {
-            return Err(DatedCpiBondError::UnidentifiableYield);
-        }
-        brent_solve(|y| px(y).unwrap_or(f64::NAN), lo, hi, 1e-13, 128)
-            .map_err(|_| DatedCpiBondError::UnidentifiableYield)
+        crate::linker_real_yield::solve_linker_yield(
+            target,
+            bracket,
+            |y| {
+                self.price_at_nominal_yield(&InterestRate::try_new(y, dc.clone(), comp)?)
+                    .map(|p| p.dirty_per_100)
+            },
+            || DatedCpiBondError::UnidentifiableYield,
+        )
     }
 }
 

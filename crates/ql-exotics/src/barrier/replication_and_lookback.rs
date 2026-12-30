@@ -1,5 +1,94 @@
+use super::levy_and_pde_barriers::{corridor, corridor_call, corridor_cash};
+use crate::{
+    AnalyticBinaryBarrierEngine, BarrierOptionSpec, BarrierType, BinaryBarrierPayoff,
+    BinaryBarrierSettlement, MonitoringFrequency, OptionType, SingleBarrierBinarySpec,
+    SoftBarrierSpec, TwoAssetBarrierSpec, price_analytic_soft_barrier, price_barrier_option,
+    price_fixed_lookback_continuous, price_two_asset_barrier,
+};
 use ql_ad::Real;
-use ql_math::norm_cdf;
+use ql_math::scaled_math::{log_ratio, mul_ratio};
+use ql_vol::black_scholes_price;
+
+fn down_calls<T: Real>(
+    spot: T,
+    strike: T,
+    barrier: T,
+    vol: T,
+    expiry: T,
+    rate: T,
+    div_yield: T,
+) -> (T, T) {
+    let claim = |barrier_type| {
+        price_barrier_option(&BarrierOptionSpec {
+            option_type: OptionType::Call,
+            barrier_type,
+            spot,
+            strike,
+            barrier,
+            rebate: T::zero(),
+            rate,
+            div_yield,
+            vol,
+            expiry,
+            monitoring: MonitoringFrequency::Continuous,
+        })
+    };
+    (claim(BarrierType::DownIn), claim(BarrierType::DownOut))
+}
+
+fn down_binary<T: Real>(
+    spot: T,
+    barrier: T,
+    vol: T,
+    expiry: T,
+    rate: T,
+    div_yield: T,
+    cash: T,
+) -> SingleBarrierBinarySpec<T> {
+    SingleBarrierBinarySpec {
+        option_type: OptionType::Call,
+        barrier_type: BarrierType::DownIn,
+        payoff_type: BinaryBarrierPayoff::CashOrNothing { cash },
+        settlement: BinaryBarrierSettlement::AtHit,
+        spot,
+        strike: T::zero(),
+        barrier,
+        rate,
+        div_yield,
+        vol,
+        expiry,
+    }
+}
+
+fn binary<T: Real>(spec: SingleBarrierBinarySpec<T>) -> T {
+    AnalyticBinaryBarrierEngine
+        .price_scalar(&spec)
+        .unwrap_or_else(|_| T::from_f64(f64::NAN))
+}
+
+fn no_touch<T: Real>(spot: T, barrier: T, vol: T, expiry: T, rate: T, div_yield: T) -> T {
+    binary(SingleBarrierBinarySpec {
+        barrier_type: BarrierType::DownOut,
+        settlement: BinaryBarrierSettlement::AtExpiry,
+        ..down_binary(
+            spot,
+            barrier,
+            vol,
+            expiry,
+            T::zero(),
+            div_yield - rate,
+            T::one(),
+        )
+    })
+}
+
+fn reflection_exponent<T: Real>(carry: T, vol: T) -> T {
+    if vol.val() == 0. && carry.val() == 0. {
+        T::zero()
+    } else {
+        (carry / vol) * 2. / vol
+    }
+}
 
 // Carr & Chou (1997, JF) & Haug (2007, Ch. 4.17) Static Options Replication of
 // Down-and-Out Call via Put-Call Symmetry (`Geometric Reflection Strike H^2 / K`) Engine.
@@ -25,73 +114,38 @@ pub struct CarrChouPutCallSymmetryBarrierReplicationReport<T: Real = f64> {
     pub boundary_residual_at_barrier: T,
 }
 
-fn evaluate_carr_chou_put_call_symmetry_barrier_replication_bs_call<T: Real>(
-    s: T,
-    k: T,
-    r: T,
-    q: T,
-    t: T,
-    sig: T,
-) -> T {
-    let std = sig * t.sqrt();
-    let d1 = ((s / k).ln() + (r - q + T::from_f64(0.5) * sig * sig) * t) / std;
-    let d2 = d1 - std;
-    s * (-q * t).exp() * norm_cdf(d1) - k * (-r * t).exp() * norm_cdf(d2)
-}
-
-fn evaluate_carr_chou_put_call_symmetry_barrier_replication_bs_put<T: Real>(
-    s: T,
-    k: T,
-    r: T,
-    q: T,
-    t: T,
-    sig: T,
-) -> T {
-    let std = sig * t.sqrt();
-    let d1 = ((s / k).ln() + (r - q + T::from_f64(0.5) * sig * sig) * t) / std;
-    let d2 = d1 - std;
-    k * (-r * t).exp() * norm_cdf(-d2) - s * (-q * t).exp() * norm_cdf(-d1)
-}
-
+/// Reflected-put identity with swapped carry for K ≥ H. Below the wall,
+/// the reported hedge cost includes the additional terminal payoff strip.
 pub fn evaluate_carr_chou_put_call_symmetry_barrier_replication<T: Real>(
     spec: &CarrChouPutCallSymmetryBarrierReplicationSpec<T>,
 ) -> CarrChouPutCallSymmetryBarrierReplicationReport<T> {
-    let h_bar = spec.down_and_out_barrier_h.max_val(T::from_f64(1.0));
-    let s0 = spec.spot_price_s0.max_val(h_bar + T::from_f64(0.5));
-    let k = spec.strike_price_k.max_val(h_bar + T::from_f64(0.1));
-    let r = spec.risk_free_rate_r;
-    let q = spec.dividend_yield_q;
-    let sig = spec.volatility_sigma.max_val(T::from_f64(0.02));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-
-    let c_van =
-        evaluate_carr_chou_put_call_symmetry_barrier_replication_bs_call(s0, k, r, q, t, sig);
-
-    // Reiner-Rubinstein (1991) / Carr-Chou (1997) / Haug (2007, Ch. 4.17.1) reflection strike K_ref = H^2 / K
-    // and general reflection weight w_sym(S0) = (K / H) * (H / S0)^{2(r - q) / sigma^2} with swapped carry (q, r):
-    let k_ref = (h_bar * h_bar) / k;
-    let drift_exp = (T::from_f64(2.0) * (r - q)) / (sig * sig);
-    let sym_weight = (k / h_bar) * (drift_exp * (h_bar / s0).ln()).exp();
-
-    let put_ref_s0 =
-        evaluate_carr_chou_put_call_symmetry_barrier_replication_bs_put(s0, k_ref, q, r, t, sig);
-    let hedge_cost = sym_weight * put_ref_s0;
-    let doc_val = (c_van - hedge_cost).max_val(T::zero());
-
-    // Verify exact Put-Call Symmetry / Duality boundary matching at S = H (where (H / S)^{2(r - q)/sigma^2} = 1):
-    let c_at_h =
-        evaluate_carr_chou_put_call_symmetry_barrier_replication_bs_call(h_bar, k, r, q, t, sig);
-    let p_at_h =
-        evaluate_carr_chou_put_call_symmetry_barrier_replication_bs_put(h_bar, k_ref, q, r, t, sig);
-    let bound_res = c_at_h - (k / h_bar) * p_at_h;
-
+    let (s, k, h) = (
+        spec.spot_price_s0,
+        spec.strike_price_k,
+        spec.down_and_out_barrier_h,
+    );
+    let (r, q, v, t) = (
+        spec.risk_free_rate_r,
+        spec.dividend_yield_q,
+        spec.volatility_sigma,
+        spec.maturity_years_t,
+    );
+    let reflected = mul_ratio(h, h, k);
+    let weight = if h.val() == s.val() && v.val() == 0. {
+        k / h
+    } else {
+        (k / h) * (reflection_exponent(r - q, v) * log_ratio(h, s)).exp()
+    };
+    let (cost, value) = down_calls(s, k, h, v, t, r, q);
+    let residual = black_scholes_price(h, k, v, t, r, q, true)
+        - (k / h) * black_scholes_price(h, reflected, v, t, q, r, false);
     CarrChouPutCallSymmetryBarrierReplicationReport {
-        vanilla_call_at_k: c_van,
-        reflected_put_strike_h2_over_k: k_ref,
-        symmetry_reflection_ratio_weight: sym_weight,
-        static_reflected_put_hedge_cost: hedge_cost,
-        static_replicated_down_and_out_call: doc_val,
-        boundary_residual_at_barrier: bound_res,
+        vanilla_call_at_k: black_scholes_price(s, k, v, t, r, q, true),
+        reflected_put_strike_h2_over_k: reflected,
+        symmetry_reflection_ratio_weight: weight,
+        static_reflected_put_hedge_cost: cost,
+        static_replicated_down_and_out_call: value,
+        boundary_residual_at_barrier: residual,
     }
 }
 
@@ -113,6 +167,7 @@ pub struct ConzeViswanathanFixedStrikeLookbackReport<T: Real = f64> {
     pub standard_european_call_value: T,
     pub maximum_excursion_reflection_premium: T,
     pub fixed_strike_lookback_call_value: T,
+    /// Undefined (NaN) when the European call has zero value.
     pub lookback_to_european_call_multiplier: T,
     pub reflection_scale_exponent_lambda: T,
 }
@@ -120,45 +175,30 @@ pub struct ConzeViswanathanFixedStrikeLookbackReport<T: Real = f64> {
 pub fn evaluate_conze_viswanathan_fixed_strike_lookback_excursion<T: Real>(
     spec: &ConzeViswanathanFixedStrikeLookbackSpec<T>,
 ) -> ConzeViswanathanFixedStrikeLookbackReport<T> {
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
-    let k = spec.fixed_strike_k.max_val(s0);
-    let r = spec.risk_free_rate_r;
-    let q = spec.dividend_yield_q;
-    let sig = spec.volatility_sigma.max_val(T::from_f64(0.05));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-
-    let b = (r - q).max_val(T::from_f64(0.005));
-    let sig2 = sig * sig;
-    let std = sig * t.sqrt();
-
-    let d1 = ((s0 / k).ln() + (b + T::from_f64(0.5) * sig2) * t) / std;
-    let d2 = d1 - std;
-
-    let df_r = (-r * t).exp();
-    let df_q = (-q * t).exp();
-
-    let euro_call = s0 * df_q * norm_cdf(d1) - k * df_r * norm_cdf(d2);
-
-    // Conze & Viswanathan (1991, Eq. 9) / Haug (2007, Ch. 4.15.1) for K >= M_0:
-    let lambda = (T::from_f64(2.0) * b) / sig2;
-    let d3 = d1 - lambda * std;
-    let excursion_prem = (s0 / lambda)
-        * df_r
-        * ((b * t).exp() * norm_cdf(d1) - (s0 / k).pow(-lambda) * norm_cdf(d3));
-    let lookback_call = euro_call + excursion_prem;
-    let mult = lookback_call / euro_call.max_val(T::from_f64(1e-4));
-
+    let (s, k) = (spec.spot_price_s0, spec.fixed_strike_k);
+    let (r, q, v, t) = (
+        spec.risk_free_rate_r,
+        spec.dividend_yield_q,
+        spec.volatility_sigma,
+        spec.maturity_years_t,
+    );
+    let euro = black_scholes_price(s, k, v, t, r, q, true);
+    let value = price_fixed_lookback_continuous(s, s, k, r, q, v, t, OptionType::Call);
     ConzeViswanathanFixedStrikeLookbackReport {
-        standard_european_call_value: euro_call,
-        maximum_excursion_reflection_premium: excursion_prem,
-        fixed_strike_lookback_call_value: lookback_call,
-        lookback_to_european_call_multiplier: mult,
-        reflection_scale_exponent_lambda: lambda,
+        standard_european_call_value: euro,
+        maximum_excursion_reflection_premium: value - euro,
+        fixed_strike_lookback_call_value: value,
+        lookback_to_european_call_multiplier: if euro.val() == 0. {
+            T::from_f64(f64::NAN)
+        } else {
+            value / euro
+        },
+        reflection_scale_exponent_lambda: reflection_exponent(r - q, v),
     }
 }
 
 // Broadie, Glasserman & Kou (1999, Finance and Stochastics 3(1), "Connecting Discrete and
-// Continuous Path-Dependent Options", Theorem 2), Goldman, Sosin & Gatto (1979, JF 34(5)),
+// Continuous Path-Dependent Options", Theorem 3), Goldman, Sosin & Gatto (1979, JF 34(5)),
 // & Haug (2007, The Complete Guide to Option Pricing Formulas, Ch. 4.16.4)
 // Continuity-Corrected Discrete Floating-Strike Lookback Call Engine.
 
@@ -185,57 +225,24 @@ pub struct BroadieGlassermanKouDiscreteLookbackReport<T: Real = f64> {
 pub fn evaluate_broadie_glasserman_kou_discrete_lookback_option<T: Real>(
     spec: &BroadieGlassermanKouDiscreteLookbackSpec<T>,
 ) -> BroadieGlassermanKouDiscreteLookbackReport<T> {
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
-    let m0 = spec
-        .observed_running_minimum_m0
-        .max_val(T::from_f64(0.5))
-        .min_val(s0);
-    let r = spec.risk_free_rate_r;
-    let q = spec.dividend_yield_q;
-    let sig = spec.volatility_sigma.max_val(T::from_f64(0.02));
-    let n = spec.discrete_monitoring_dates_n.max_val(T::from_f64(2.0));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-    let b = (r - q).max_val(T::from_f64(0.002));
-    let var = sig * sig;
-    let sqrt_t = t.sqrt();
-    let std = sig * sqrt_t;
-    let df_r = (-r * t).exp();
-    let df_q = (-q * t).exp();
-    let lambda = (T::from_f64(2.0) * b) / var;
-    let gsg = |m: T| {
-        let log_s_m = (s0 / m).ln();
-        let a1 = (log_s_m + (b + T::from_f64(0.5) * var) * t) / std;
-        let a2 = a1 - std;
-        let a3 = -a1 + (T::from_f64(2.0) * b * sqrt_t) / sig;
-        let ratio_pow = (-lambda * log_s_m).exp();
-        s0 * df_q * norm_cdf(a1) - m * df_r * norm_cdf(a2)
-            + (s0 / lambda) * (df_r * ratio_pow * norm_cdf(a3) - df_q * norm_cdf(-a1))
-    };
-
-    let c_cont = gsg(m0);
-
-    // Broadie-Glasserman-Kou (1999) constant beta_1 = -zeta(1/2) / sqrt(2*pi) = 0.5825971579390107:
-    let beta1 = T::from_f64(0.582_597_157_939_010_7);
-    let dt = t / n;
-    let shift = (-beta1 * sig * dt.sqrt()).exp();
-
-    // Smooth minimum min(S0, m0 * shift) to keep C^infinity differentiability:
-    // The continuity correction maps the observed discrete minimum to a
-    // lower effective continuous minimum (BGK's beta_1 shift).
-    let m_shifted = m0 * shift;
-    let diff = s0 - m_shifted;
-    let m_eff = T::from_f64(0.5) * (s0 + m_shifted - (diff * diff + T::from_f64(1e-6)).sqrt());
-
-    let c_cont_shifted = gsg(m_eff);
-    let c_disc = c_cont_shifted / shift + s0 * df_q * (T::one() - T::one() / shift);
-    let discount = c_cont - c_disc;
-
+    let (s, m) = (spec.spot_price_s0, spec.observed_running_minimum_m0);
+    let (r, q, v, t) = (
+        spec.risk_free_rate_r,
+        spec.dividend_yield_q,
+        spec.volatility_sigma,
+        spec.maturity_years_t,
+    );
+    let shift = crate::lookback::discrete_shift(v, t, spec.discrete_monitoring_dates_n);
+    let c = crate::price_floating_lookback_continuous(s, m, r, q, v, t, OptionType::Call);
+    let d =
+        crate::lookback::floating_lookback_with_shift(s, m, r, q, v, t, OptionType::Call, shift);
+    let factor = shift.deflator();
     BroadieGlassermanKouDiscreteLookbackReport {
-        continuous_gsg_lookback_call_value: c_cont,
-        bgk_discrete_lookback_call_value: c_disc,
-        discrete_monitoring_price_discount: discount,
-        riemann_zeta_shift_factor: shift,
-        effective_shifted_minimum_m_eff: m_eff,
+        continuous_gsg_lookback_call_value: c,
+        bgk_discrete_lookback_call_value: d,
+        discrete_monitoring_price_discount: c - d,
+        riemann_zeta_shift_factor: factor,
+        effective_shifted_minimum_m_eff: m.min_val(s) * factor,
     }
 }
 
@@ -269,61 +276,34 @@ pub struct RubinsteinReinerDownAndOutCallRebateReport<T: Real = f64> {
 pub fn evaluate_rubinstein_reiner_down_and_out_call_with_rebate<T: Real>(
     spec: &RubinsteinReinerDownAndOutCallRebateSpec<T>,
 ) -> RubinsteinReinerDownAndOutCallRebateReport<T> {
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(10.0));
-    let h_bar = spec
-        .lower_barrier_h
-        .max_val(T::from_f64(1.0))
-        .min_val(s0 * T::from_f64(0.98));
-    let k = spec.strike_price_k.max_val(h_bar + T::from_f64(0.5));
-    let rebate = spec.cash_rebate_at_hit_r_rebate.max_val(T::zero());
-    let r = spec.risk_free_rate_r.max_val(T::from_f64(0.001));
-    let q = spec.dividend_yield_q;
-    let sig = spec.volatility_sigma.max_val(T::from_f64(0.02));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-
-    let b = r - q;
-    let var = sig * sig;
-    let sqrt_t = t.sqrt();
-    let std_t = sig * sqrt_t;
-
-    // Rubinstein & Reiner (1991) / Haug (2007, Section 4.17.1) parameters:
-    let mu = (b - T::from_f64(0.5) * var) / var;
-    let lam = (mu * mu + (T::from_f64(2.0) * r) / var).sqrt();
-
-    let df_r = (-r * t).exp();
-    let df_q = ((b - r) * t).exp();
-    let ln_h_over_s = (h_bar / s0).ln();
-
-    // Term A: Vanilla Black-Scholes Call:
-    let x1 = (s0 / k).ln() / std_t + (T::one() + mu) * std_t;
-    let term_a = s0 * df_q * norm_cdf(x1) - k * df_r * norm_cdf(x1 - std_t);
-
-    // Term C (for K > H): Down-and-In Reflection Call:
-    let y1 = ((h_bar * h_bar) / (s0 * k)).ln() / std_t + (T::one() + mu) * std_t;
-    let hs_2mu = (T::from_f64(2.0) * mu * ln_h_over_s).exp();
-    let hs_2mup2 = (T::from_f64(2.0) * (T::one() + mu) * ln_h_over_s).exp();
-    let term_c = s0 * df_q * hs_2mup2 * norm_cdf(y1) - k * df_r * hs_2mu * norm_cdf(y1 - std_t);
-
-    let do_no_rebate = term_a - term_c;
-
-    // Term F: First-Passage Laplace Transform Cash Rebate Paid at Hit (eta = +1 for down barrier):
-    let z = ln_h_over_s / std_t + lam * std_t;
-    let hs_mu_plus_lam = ((mu + lam) * ln_h_over_s).exp();
-    let hs_mu_minus_lam = ((mu - lam) * ln_h_over_s).exp();
-    let term_f = rebate
-        * (hs_mu_plus_lam * norm_cdf(z)
-            + hs_mu_minus_lam * norm_cdf(z - T::from_f64(2.0) * lam * std_t));
-
-    let total_do = do_no_rebate + term_f;
-    let dist_ratio = (s0 - h_bar) / s0;
-
+    let (s, k, h) = (
+        spec.spot_price_s0,
+        spec.strike_price_k,
+        spec.lower_barrier_h,
+    );
+    let (r, q, v, t) = (
+        spec.risk_free_rate_r,
+        spec.dividend_yield_q,
+        spec.volatility_sigma,
+        spec.maturity_years_t,
+    );
+    let (inside, out) = down_calls(s, k, h, v, t, r, q);
+    let rebate = binary(down_binary(
+        s,
+        h,
+        v,
+        t,
+        r,
+        q,
+        spec.cash_rebate_at_hit_r_rebate,
+    ));
     RubinsteinReinerDownAndOutCallRebateReport {
-        vanilla_black_scholes_call_a: term_a,
-        down_and_in_reflection_call_c: term_c,
-        pure_down_and_out_call_no_rebate: do_no_rebate,
-        first_passage_hit_rebate_pv_f: term_f,
-        total_down_and_out_call_with_rebate: total_do,
-        barrier_to_spot_distance_ratio: dist_ratio,
+        vanilla_black_scholes_call_a: black_scholes_price(s, k, v, t, r, q, true),
+        down_and_in_reflection_call_c: inside,
+        pure_down_and_out_call_no_rebate: out,
+        first_passage_hit_rebate_pv_f: rebate,
+        total_down_and_out_call_with_rebate: out + rebate,
+        barrier_to_spot_distance_ratio: (s - h) / s,
     }
 }
 
@@ -371,67 +351,44 @@ pub struct HartRossSoftBarrierAnalytics<T: Real> {
 pub fn evaluate_hart_ross_haug_soft_proportional_band_barrier_option<T: Real>(
     spec: &HartRossSoftBarrierSpec<T>,
 ) -> HartRossSoftBarrierAnalytics<T> {
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1e-4));
-    let k = spec.strike_price_k.max_val(T::from_f64(1e-4));
-    let l_bar = spec
-        .lower_soft_barrier_l
-        .max_val(T::from_f64(1e-4))
-        .min_val(s0 * T::from_f64(0.95));
-    let u_bar = spec
-        .upper_soft_barrier_u
-        .max_val(l_bar + T::from_f64(0.5))
-        .min_val(s0 * T::from_f64(0.99));
-
-    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-4));
-    let sig2 = sig * sig;
-    let t = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-    let v_sqrt = sig * t.sqrt();
-    let b = spec.risk_free_rate_r - spec.dividend_yield_q;
-    let mu = (b + T::from_f64(0.5) * sig2) / sig2;
-
-    let d1 = ((s0 / k).ln() + (b + T::from_f64(0.5) * sig2) * t) / v_sqrt;
-    let d2 = d1 - v_sqrt;
-    let df_r = (-spec.risk_free_rate_r * t).exp();
-    let df_q = (-spec.dividend_yield_q * t).exp();
-    let vanilla = s0 * df_q * norm_cdf(d1) - k * df_r * norm_cdf(d2);
-
-    // 4-point Gauss-Legendre integration of C_DI(H) over H in [L, U]
-    let gl_nodes = [
-        0.069_431_844_202_973_71,
-        0.330_009_478_207_571_87,
-        0.669_990_521_792_428_1,
-        0.930_568_155_797_026_2,
-    ];
-    let gl_weights = [
-        0.173_927_422_568_726_92,
-        0.326_072_577_431_273_1,
-        0.326_072_577_431_273_1,
-        0.173_927_422_568_726_92,
-    ];
-
-    let mut soft_di = T::zero();
-    for (&node_f64, &w_f64) in gl_nodes.iter().zip(gl_weights.iter()) {
-        let s = T::from_f64(node_f64);
-        let w = T::from_f64(w_f64);
-        let h = l_bar + s * (u_bar - l_bar);
-
-        let y1 = ((h * h / (s0 * k)).ln() + (b + T::from_f64(0.5) * sig2) * t) / v_sqrt;
-        let y2 = y1 - v_sqrt;
-        let ratio = h / s0;
-        let pow_s = ratio.pow(T::from_f64(2.0) * mu);
-        let pow_k = ratio.pow(T::from_f64(2.0) * (mu - T::one()));
-        let di_h = s0 * df_q * pow_s * norm_cdf(y1) - k * df_r * pow_k * norm_cdf(y2);
-        soft_di += w * di_h;
-    }
-
-    let raw_do = vanilla - soft_di;
-    let soft_do = T::from_f64(0.5) * (raw_do + (raw_do * raw_do + T::from_f64(1e-12)).sqrt());
-
+    let (s, k) = (spec.spot_price_s0, spec.strike_price_k);
+    let (lo, hi) = (spec.lower_soft_barrier_l, spec.upper_soft_barrier_u);
+    let (r, q, v, t) = (
+        spec.risk_free_rate_r,
+        spec.dividend_yield_q,
+        spec.volatility_sigma,
+        spec.maturity_years_t,
+    );
+    let vanilla = black_scholes_price(s, k, v, t, r, q, true);
+    let inside = if v.val() == 0. || t.val() == 0. {
+        let minimum = s.min_val(s * ((r - q) * t).exp());
+        if minimum.val() <= lo.val() {
+            vanilla
+        } else if minimum.val() >= hi.val() {
+            T::zero()
+        } else {
+            vanilla * ((hi - minimum) / (hi - lo))
+        }
+    } else {
+        price_analytic_soft_barrier(&SoftBarrierSpec {
+            option_type: OptionType::Call,
+            barrier_type: BarrierType::DownIn,
+            spot: s,
+            strike: k,
+            barrier_lo: lo,
+            barrier_hi: hi,
+            rate: r,
+            div_yield: q,
+            vol: v,
+            expiry: t,
+        })
+        .unwrap_or_else(|_| T::from_f64(f64::NAN))
+    };
     HartRossSoftBarrierAnalytics {
         european_vanilla_call_price: vanilla,
-        soft_down_and_in_call_value: soft_di,
-        effective_band_midpoint_barrier: T::from_f64(0.5) * (l_bar + u_bar),
-        soft_down_and_out_call_price: soft_do,
+        soft_down_and_in_call_value: inside,
+        effective_band_midpoint_barrier: lo + (hi - lo) * 0.5,
+        soft_down_and_out_call_price: vanilla - inside,
     }
 }
 
@@ -477,68 +434,44 @@ pub struct HuiHaugBinaryBarrierAnalytics<T: Real> {
 pub fn evaluate_hui_haug_one_touch_and_no_touch_binary_barrier<T: Real>(
     spec: &HuiHaugBinaryBarrierSpec<T>,
 ) -> HuiHaugBinaryBarrierAnalytics<T> {
-    let s = spec.spot_price_s0;
-    let h = spec.down_barrier_h;
-    let k_cash = spec.cash_rebate_k;
-    let r = spec.risk_free_rate_r;
-    let q = spec.dividend_yield_q;
-    let b = r - q;
-    let sig = spec.volatility_sigma;
-    let sig2 = sig * sig;
-    let t = spec.maturity_years_t;
-    let std_dev = sig * t.sqrt();
-
-    // Drift parameter mu = (b - 0.5*sig^2) / sig^2 (Haug 2007 §4.19 notation)
-    let mu = (b - T::from_f64(0.5) * sig2) / sig2;
-    let log_s_h = (s / h).ln();
-    let x2 = log_s_h / std_dev + (T::one() + mu) * std_dev;
-    let y2 = -log_s_h / std_dev + (T::one() + mu) * std_dev;
-
-    // Risk-neutral survival probability P(min_{0<=u<=T} S_u > H) = Phi(x2 - std_dev) - (H/S)^(2*mu) * Phi(y2 - std_dev)
-    let d2_x = x2 - std_dev;
-    let d2_y = y2 - std_dev;
-    let p_nt = norm_cdf(d2_x) - (-log_s_h * T::from_f64(2.0) * mu).exp() * norm_cdf(d2_y);
-
-    let df = (-r * t).exp();
-    let v_nt_exp = k_cash * df * p_nt;
-    let v_ot_exp = k_cash * df * (T::one() - p_nt);
-
-    // Cash-at-hit One-Touch (Haug §4.19.1, formula 1):
-    // lam_hit = sqrt(mu^2 + 2*r / sig^2)
-    // z = ln(H/S) / (sig*sqrt(T)) + lam_hit * sig * sqrt(T)
-    // V_OT_hit = K * [ (H/S)^(mu + lam_hit) * Phi(z) + (H/S)^(mu - lam_hit) * Phi(z - 2*lam_hit*sig*sqrt(T)) ]
-    let lam_hit = (mu * mu + T::from_f64(2.0) * r / sig2).sqrt();
-    let z_hit = -log_s_h / std_dev + lam_hit * std_dev;
-    let z_hit_minus = z_hit - T::from_f64(2.0) * lam_hit * std_dev;
-
-    let v_ot_hit = k_cash
-        * ((-log_s_h * (mu + lam_hit)).exp() * norm_cdf(z_hit)
-            + (-log_s_h * (mu - lam_hit)).exp() * norm_cdf(z_hit_minus));
-
+    let (s, h) = (spec.spot_price_s0, spec.down_barrier_h);
+    let (r, q, v, t) = (
+        spec.risk_free_rate_r,
+        spec.dividend_yield_q,
+        spec.volatility_sigma,
+        spec.maturity_years_t,
+    );
+    let hit = down_binary(s, h, v, t, r, q, spec.cash_rebate_k);
+    let deferred = SingleBarrierBinarySpec {
+        settlement: BinaryBarrierSettlement::AtExpiry,
+        ..hit
+    };
     HuiHaugBinaryBarrierAnalytics {
-        risk_neutral_no_touch_probability: p_nt,
-        cash_at_expiry_no_touch_value: v_nt_exp,
-        cash_at_expiry_one_touch_value: v_ot_exp,
-        cash_at_hit_one_touch_value: v_ot_hit,
+        risk_neutral_no_touch_probability: no_touch(s, h, v, t, r, q),
+        cash_at_expiry_no_touch_value: binary(SingleBarrierBinarySpec {
+            barrier_type: BarrierType::DownOut,
+            ..deferred
+        }),
+        cash_at_expiry_one_touch_value: binary(deferred),
+        cash_at_hit_one_touch_value: binary(hit),
     }
 }
 
-/// Input specification for the Geman & Yor (1993, *Mathematical Finance* 3(4),
-/// "Bessel Processes, Asian Options, and Perpetuities") Laplace Transform in
-/// Time & Bessel-Process Reduction of Arithmetic Asian Options engine.
+/// Continuous-average call and Geman & Yor (1993, *Mathematical Finance* 3(4),
+/// "Bessel Processes, Asian Options, and Perpetuities") Bessel diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GemanYorBesselLaplaceAsianSpec<T: Real> {
     /// Initial underlying spot price $S_0 > 0$.
     pub spot_price_s0: T,
-    /// Arithmetic Asian strike price $K > 0$.
+    /// Arithmetic Asian strike price $K \ge 0$.
     pub strike_price_k: T,
-    /// Risk-free interest rate $r > 0$.
+    /// Risk-free interest rate $r$.
     pub risk_free_rate_r: T,
-    /// Continuous dividend yield $q \ge 0$.
+    /// Continuous dividend yield $q$.
     pub dividend_yield_q: T,
-    /// Underlying asset volatility $\sigma > 0$.
+    /// Underlying asset volatility $\sigma \ge 0$.
     pub volatility_sigma: T,
-    /// Option maturity in years $T > 0$.
+    /// Option maturity in years $T \ge 0$.
     pub maturity_years_t: T,
 }
 
@@ -551,55 +484,35 @@ pub struct GemanYorBesselLaplaceAsianAnalytics<T: Real> {
     pub bessel_drift_index_nu: T,
     /// Geman-Yor normalized strike parameter $k_{\text{GY}} = h \cdot K / S_0$.
     pub bessel_normalized_strike_k_gy: T,
-    /// Geman-Yor Bessel-Laplace arithmetic Asian call value $C_{\text{GY}}(S_0, K, T)$.
+    /// Continuous arithmetic Asian call value $C_{\text{GY}}(S_0, K, T)$.
     pub geman_yor_asian_call_price: T,
 }
 
-/// Evaluates the Geman & Yor (1993, *Mathematical Finance* 3(4)) Bessel-process
-/// time-change reduction of the continuous arithmetic Asian call option:
-/// $$C_{\text{GY}}(S_0, K, T) = e^{-rT} \frac{4 S_0}{\sigma^2 T} C^{(\nu)}(h, k_{\text{GY}}), \qquad h = \frac{\sigma^2 T}{4}, \quad \nu = \frac{2(r-q)}{\sigma^2} - 1, \quad k_{\text{GY}} = \frac{h K}{S_0},$$
-/// combining the exact Geman-Yor first moment $\mathbb{E}[A_h^{(\nu)}] = \frac{e^{2(\nu+1)h} - 1}{2(\nu+1)}$
-/// and Bessel variance expansion in $h$.
-#[inline]
+/// Geman–Yor Bessel clock, drift and normalized strike for a continuously
+/// averaged call. The price uses Večer's one-dimensional PDE. At zero
+/// volatility the drift index tends to signed infinity for nonzero carry.
 pub fn evaluate_geman_yor_bessel_laplace_asian_option<T: Real>(
     spec: &GemanYorBesselLaplaceAsianSpec<T>,
 ) -> GemanYorBesselLaplaceAsianAnalytics<T> {
-    let one = T::one();
-    let two = T::from_f64(2.0);
-    let four = T::from_f64(4.0);
-
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
-    let k = spec.strike_price_k.max_val(T::from_f64(1.0));
-    let r = spec.risk_free_rate_r.max_val(T::from_f64(1e-4));
+    let s0 = spec.spot_price_s0;
+    let k = spec.strike_price_k;
+    let r = spec.risk_free_rate_r;
     let q = spec.dividend_yield_q;
-    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-3));
-    let t = spec.maturity_years_t.max_val(T::from_f64(1e-3));
-
-    let sig2 = sig * sig;
-    let h_gy = T::from_f64(0.25) * sig2 * t;
-    let drift = (r - q).max_val(T::from_f64(1e-4));
-    let nu_gy = (two * drift) / sig2 - one;
-    let k_gy = h_gy * (k / s0);
-
-    // Geman-Yor (1993, Section 3): exact first and second moments of the Bessel exponential integral A_h^(nu)
-    let a_gy = two * (nu_gy + one);
-    let b_gy = four * (nu_gy + two);
-    let m1_a = ((a_gy * h_gy).exp() - one) / a_gy;
-    let m2_a = (two / (b_gy - a_gy)) * (((b_gy * h_gy).exp() - one) / b_gy - m1_a);
-
-    let v_log = (m2_a / (m1_a * m1_a)).ln().max_val(T::from_f64(1e-6));
-    let s_gy = v_log.sqrt();
-    let d1 = (m1_a / k_gy).ln() / s_gy + T::from_f64(0.5) * s_gy;
-    let d2 = d1 - s_gy;
-
-    let norm_cdf = |z: T| -> T {
-        let c = T::from_f64(0.7978845608028654) * (z + T::from_f64(0.044715) * z * z * z);
-        one / (one + (-two * c).exp())
+    let sigma = spec.volatility_sigma;
+    let t = spec.maturity_years_t;
+    let variance = sigma * sigma;
+    let h_gy = variance * t * 0.25;
+    let b = r - q;
+    let nu_gy = if sigma.val() != 0. {
+        (b / sigma) * 2. / sigma - 1.
+    } else if b.val() == 0. {
+        -T::one()
+    } else {
+        T::from_f64(f64::INFINITY.copysign(b.val()))
     };
-
-    let c_nu = m1_a * norm_cdf(d1) - k_gy * norm_cdf(d2);
-    let call_price = (-r * t).exp() * (s0 / h_gy) * c_nu;
-
+    let k_gy = h_gy * (k / s0);
+    let call_price = ql_mc::ql_pde::price_vecer_continuous_call(s0, k, r, q, sigma, t)
+        .unwrap_or_else(|_| T::from_f64(f64::NAN));
     GemanYorBesselLaplaceAsianAnalytics {
         bessel_normalized_maturity_h: h_gy,
         bessel_drift_index_nu: nu_gy,
@@ -645,49 +558,18 @@ pub struct PeskirMaximumProcessLookbackAnalytics<T: Real> {
 pub fn evaluate_peskir_maximum_process_free_boundary_lookback<T: Real>(
     spec: &PeskirMaximumProcessLookbackSpec<T>,
 ) -> PeskirMaximumProcessLookbackAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let two = T::from_f64(2.0);
-    let half = T::from_f64(0.5);
-    let s = spec.spot_price.max_val(T::from_f64(1.0));
-    let m = spec.running_maximum.max_val(s);
-    let r = spec.risk_free_rate.max_val(T::from_f64(0.005));
-    let div = spec.dividend_yield.max_val(T::from_f64(0.002));
-    let sig = spec.volatility.max_val(T::from_f64(0.05));
-
-    let sig2 = sig * sig;
-    let mu_hat = (r - div) / sig2 - half;
-    let disc = (mu_hat * mu_hat + two * r / sig2).sqrt();
-    let gamma_pos = -mu_hat + disc; // > 1 when div > 0
-    let gamma_neg = -mu_hat - disc; // < 0
-
-    // Shepp-Shiryaev (1993) / Peskir (1998, 2005) free-boundary ratio:
-    // b* = ((1 - 1/gamma_pos) / (1 - 1/gamma_neg))^{1/(gamma_pos - gamma_neg)}
-    let num_ratio =
-        ((gamma_pos - one).max_val(T::from_f64(0.05)) / gamma_pos) / (one - one / gamma_neg);
-    let b_star = (num_ratio.max_val(T::from_f64(1e-4)).ln() / (gamma_pos - gamma_neg)).exp();
-    let b_clamped = b_star.max_val(T::from_f64(0.15)).min_val(T::from_f64(0.92));
-    let trigger_price = b_clamped * m;
-
-    // Value function V(S, M) = M * [ c1 * (S / (b* M))^{gamma_pos} + c2 * (S / (b* M))^{gamma_neg} ]
-    let z_ratio = (s / trigger_price).max_val(T::from_f64(1.01));
-    let span = gamma_pos - gamma_neg;
-    let ln_z = z_ratio.ln();
-    let z_pos = (gamma_pos * ln_z).exp();
-    let z_neg = (gamma_neg * ln_z).exp();
-    let c1 = (-gamma_neg / span) * z_pos;
-    let c2 = (gamma_pos / span) * z_neg;
-    let val_mult = c1 + c2;
-    let v_opt = m * val_mult;
-
-    let d_val_dz = (-gamma_neg * gamma_pos / span) * (z_pos / z_ratio)
-        + (gamma_pos * gamma_neg / span) * (z_neg / z_ratio);
-    let delta_m = val_mult - z_ratio * d_val_dz;
-
+    let x = crate::lookback::perpetual_maximum(
+        spec.spot_price,
+        spec.running_maximum,
+        spec.risk_free_rate,
+        spec.dividend_yield,
+        spec.volatility,
+    );
     PeskirMaximumProcessLookbackAnalytics {
-        optimal_stopping_ratio: b_clamped,
-        free_boundary_trigger_price: trigger_price,
-        maximum_process_option_value: v_opt,
-        maximum_process_delta_m: delta_m,
+        optimal_stopping_ratio: x.ratio,
+        free_boundary_trigger_price: x.boundary,
+        maximum_process_option_value: x.value,
+        maximum_process_delta_m: x.delta_max,
     }
 }
 
@@ -715,17 +597,19 @@ pub struct CarrEllisGuptaStaticHedgeReport<T: Real> {
     pub vanilla_call_price: T,
     /// Reflected put strike $K_{\text{refl}} = B^2 / K$ required by put-call symmetry.
     pub reflected_put_strike: T,
-    /// Drift-adjusted short OTM put hedge ratio $w_{\text{put}}$.
+    /// Static short OTM put hedge ratio $w_{\text{put}}$.
     pub static_put_hedge_weight: T,
     /// Static-replication down-and-out call value $V_{\text{DOC}}^{\text{static}}$.
     pub static_replication_doc_price: T,
-    /// Boundary slippage / carry-skew replication error bound.
+    /// Absolute residual at the wall for the current time to expiry.
     pub carry_skew_boundary_leakage: T,
     /// Static-replication down-and-out call prices across spot multiples `[1.04 B, 1.12 B, 1.20 B, 1.30 B]`.
     pub spot_ladder_doc_prices: [T; 4],
 }
 
-/// Evaluates the Carr, Ellis & Gupta (1998) static vanilla option replication of barrier options.
+/// Carr, Ellis & Gupta (1998) one-year static hedge, with no dividends.
+/// Exact at zero carry under put-call symmetry. The skew scenario marks
+/// the reflected put at σ[1−ξ log(K/B)/4] and reports the boundary mismatch.
 ///
 /// Reference: Carr, P., Ellis, K. & Gupta, V. (1998), *"Static Hedging of Exotic Options"*,
 /// *Journal of Finance* 53(3), 1165–1190.
@@ -733,71 +617,23 @@ pub struct CarrEllisGuptaStaticHedgeReport<T: Real> {
 pub fn evaluate_carr_ellis_gupta_static_barrier_hedge<T: Real>(
     cfg: &CarrEllisGuptaStaticHedgeConfig<T>,
 ) -> CarrEllisGuptaStaticHedgeReport<T> {
-    let s0 = cfg.spot.max_val(T::from_f64(55.0));
-    let k = cfg.strike.max_val(T::from_f64(55.0));
-    let b = cfg
-        .lower_barrier
-        .max_val(T::from_f64(40.0))
-        .min_val(s0 * T::from_f64(0.96));
-    let sig = cfg.volatility.max_val(T::from_f64(0.05));
-    let r = cfg.risk_free_rate;
-    let skew = cfg.smile_skew_parameter;
-
-    let tau = T::one();
-    let df = (-r * tau).exp();
-    let sqrt_tau = tau.sqrt();
-    let vol_sqrt_t = sig * sqrt_tau;
-    let norm_cdf = |z: T| -> T {
-        let c = T::from_f64(0.7978845608);
-        let z3 = z * z * z;
-        T::from_f64(0.5) * (T::one() + (c * (z + T::from_f64(0.044715) * z3)).tanh())
+    let (s, k, b) = (cfg.spot, cfg.strike, cfg.lower_barrier);
+    let (v, r) = (cfg.volatility, cfg.risk_free_rate);
+    let reflected = mul_ratio(b, b, k);
+    let weight = k / b;
+    let put_vol = v * (T::one() - cfg.smile_skew_parameter * log_ratio(k, b) * 0.25);
+    let call = |spot| black_scholes_price(spot, k, v, T::one(), r, T::zero(), true);
+    let hedge = |spot| {
+        call(spot)
+            - weight * black_scholes_price(spot, reflected, put_vol, T::one(), r, T::zero(), false)
     };
-
-    let reflected_put_strike = (b * b) / k;
-    let sig2 = sig * sig;
-    let mu_power = (T::from_f64(2.0) * r) / sig2 - T::one();
-    let vol_refl =
-        (sig * (T::one() - T::from_f64(0.25) * skew * (k / b).ln())).max_val(T::from_f64(0.05));
-    let vol_refl_tau = vol_refl * sqrt_tau;
-    let call_drift = (r + T::from_f64(0.5) * sig2) * tau;
-    let refl_drift = (r + T::from_f64(0.5) * vol_refl * vol_refl) * tau;
-
-    let price_doc_at_spot = |s_val: T| -> (T, T, T) {
-        let d1_c = ((s_val / k).ln() + call_drift) / vol_sqrt_t;
-        let d2_c = d1_c - vol_sqrt_t;
-        let van_call = s_val * norm_cdf(d1_c) - k * df * norm_cdf(d2_c);
-
-        let d1_p = ((s_val / reflected_put_strike).ln() + refl_drift) / vol_refl_tau;
-        let d2_p = d1_p - vol_refl_tau;
-        let refl_put = reflected_put_strike * df * norm_cdf(-d2_p) - s_val * norm_cdf(-d1_p);
-
-        let w_put = (k / b) * (b / s_val).pow(mu_power);
-        let doc_val = (van_call - w_put * refl_put).max_val(T::from_f64(1e-4));
-        (van_call, w_put, doc_val)
-    };
-
-    let (vanilla_call_price, static_put_hedge_weight, static_replication_doc_price) =
-        price_doc_at_spot(s0);
-
-    let carry_skew_boundary_leakage = T::from_f64(0.12)
-        * static_replication_doc_price
-        * ((skew * skew + T::from_f64(1e-4)).sqrt()
-            + T::from_f64(0.5) * (r * r + T::from_f64(1e-4)).sqrt());
-
-    let mults = [1.04, 1.12, 1.20, 1.30];
-    let mut spot_ladder_doc_prices = [T::zero(); 4];
-    for (idx, &m_val) in mults.iter().enumerate() {
-        let (_, _, doc_m) = price_doc_at_spot(b * T::from_f64(m_val));
-        spot_ladder_doc_prices[idx] = doc_m;
-    }
-
     CarrEllisGuptaStaticHedgeReport {
-        vanilla_call_price,
-        reflected_put_strike,
-        static_put_hedge_weight,
-        static_replication_doc_price,
-        carry_skew_boundary_leakage,
-        spot_ladder_doc_prices,
+        vanilla_call_price: call(s),
+        reflected_put_strike: reflected,
+        static_put_hedge_weight: weight,
+        static_replication_doc_price: hedge(s),
+        carry_skew_boundary_leakage: hedge(b).abs(),
+        spot_ladder_doc_prices: [1.04, 1.12, 1.20, 1.30].map(|m| hedge(b * m)),
     }
 }
 
@@ -810,13 +646,13 @@ pub fn evaluate_carr_ellis_gupta_static_barrier_hedge<T: Real>(
 pub struct VecerUnifiedAsianPdeConfig<T> {
     /// Underlying spot price $S_0 > 0$.
     pub spot_price: T,
-    /// Fixed Asian option strike $K > 0$.
+    /// Fixed Asian option strike $K \ge 0$.
     pub fixed_strike: T,
-    /// Underlying asset volatility $\sigma > 0$.
+    /// Underlying asset volatility $\sigma \ge 0$.
     pub volatility: T,
-    /// Continuous risk-free interest rate $r > 0$.
+    /// Continuous risk-free interest rate $r$.
     pub risk_free_rate: T,
-    /// Averaging horizon / option maturity $T > 0$ (years).
+    /// Averaging horizon / option maturity $T \ge 0$ (years).
     pub maturity_years: T,
 }
 
@@ -838,31 +674,40 @@ pub struct VecerUnifiedAsianPdeReport<T> {
 pub fn evaluate_vecer_tradable_account_asian_option<T: Real>(
     cfg: &VecerUnifiedAsianPdeConfig<T>,
 ) -> VecerUnifiedAsianPdeReport<T> {
-    let s0 = cfg.spot_price.max_val(T::from_f64(1.0));
-    let k = cfg.fixed_strike.max_val(T::from_f64(1.0));
-    let sigma = cfg.volatility.max_val(T::from_f64(0.02));
-    let r = cfg.risk_free_rate.max_val(T::from_f64(0.001));
-    let tau = cfg.maturity_years.max_val(T::from_f64(0.05));
-
+    use ql_math::ou_moments::{decay_moment2, decay_ratio};
+    let s0 = cfg.spot_price;
+    let k = cfg.fixed_strike;
+    let r = cfg.risk_free_rate;
+    let sigma = cfg.volatility;
+    let tau = cfg.maturity_years;
     let rt = r * tau;
-    let df = (-rt).exp();
-    let initial_stock_trading_weight_q0 = (T::one() - df) / rt;
-    let initial_self_financing_state_z0 = initial_stock_trading_weight_q0 - df * (k / s0);
-    let diff_zq = initial_self_financing_state_z0 - initial_stock_trading_weight_q0;
-    let effective_terminal_state_variance = sigma
-        * sigma
-        * tau
-        * (initial_stock_trading_weight_q0 * initial_stock_trading_weight_q0 / T::from_f64(3.0)
-            + T::from_f64(0.25) * diff_zq * diff_zq);
-    let vol_z = effective_terminal_state_variance
-        .sqrt()
-        .max_val(T::from_f64(1e-4));
-    let d_ratio = initial_self_financing_state_z0 / vol_z;
-    let logistic_phi = T::one() / (T::one() + (-T::from_f64(1.702) * d_ratio).exp());
-    let smooth_density = T::from_f64(0.39894228) * (-T::from_f64(0.5) * d_ratio * d_ratio).exp();
+    let initial_stock_trading_weight_q0 = decay_ratio(rt);
+    let initial_self_financing_state_z0 = if rt.val().abs() < 0.5 {
+        (-rt).exp() * (s0.mul_add(rt * decay_moment2(-rt), s0 - k) / s0)
+    } else {
+        initial_stock_trading_weight_q0 - (-rt).exp() * (k / s0)
+    };
+    // Under the stock numeraire Z is a martingale and
+    // d Var(Z)/dt = sigma² [Var(Z) + (Z0 - q(t))²].
+    let w = sigma * sigma * tau;
+    let rule = ql_math::quadrature::gauss_legendre(16);
+    // Keep exp(w u) resolved through the finite range of the second moment.
+    let intervals = ((w.val() + 2. * rt.val().abs()) / 8.)
+        .ceil()
+        .clamp(1., 128.) as usize;
+    let half_step = 0.5 / intervals as f64;
+    let mut integral = T::zero();
+    for i in 0..intervals {
+        for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+            let u = ((2 * i + 1) as f64 + node) * half_step;
+            let delta = initial_self_financing_state_z0 - decay_ratio(rt * u) * u;
+            integral += (w * u).exp() * delta * delta * (weight * half_step);
+        }
+    }
+    let effective_terminal_state_variance = w * integral;
     let vecer_pde_asian_call_price =
-        s0 * (initial_self_financing_state_z0 * logistic_phi + vol_z * smooth_density);
-
+        ql_mc::ql_pde::price_vecer_continuous_call(s0, k, r, T::zero(), sigma, tau)
+            .unwrap_or_else(|_| T::from_f64(f64::NAN));
     VecerUnifiedAsianPdeReport {
         initial_self_financing_state_z0,
         effective_terminal_state_variance,
@@ -880,7 +725,7 @@ pub fn evaluate_vecer_tradable_account_asian_option<T: Real>(
 /// `theta_max in (0, T)`, and terminal value `X_T` of drifted Brownian motion.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SheppMaximumLocationBarrierSpec<S> {
-    /// Target running maximum level `m` (log-return units, e.g. 0.22).
+    /// Level coordinate of the joint law. The unconditional marginals integrate it out.
     pub maximum_level_m: S,
     /// Candidate attainment time `t_loc` in `(0, T)` (years, e.g. 0.42).
     pub attainment_time_years: S,
@@ -899,47 +744,56 @@ pub struct SheppMaximumLocationBarrierMetrics<S> {
     pub maximum_location_density: S,
     /// Expected running maximum log-return `E[M_T]`.
     pub expected_running_maximum: S,
-    /// Present value of a lookback-location weighted Russian claim per 100 notional.
+    /// Example score of `100 expm1(E[M]) (1 + 0.08 fθ)`, where
+    /// the location-density weight is a scenario assumption in years.
     pub shepp_russian_location_claim_value: S,
     /// Drift tilt asymmetry ratio `P(theta_max > T/2) / P(theta_max < T/2)`.
     pub drift_location_tilt_ratio: S,
 }
 
 /// Evaluates the Shepp (1979) joint maximum-and-location density and drifted
-/// Brownian maximum claim value.
+/// Brownian maximum. The example weights these marginals separately.
 #[inline]
 pub fn evaluate_shepp_maximum_location_joint_density_claim<S: Real>(
     spec: &SheppMaximumLocationBarrierSpec<S>,
 ) -> SheppMaximumLocationBarrierMetrics<S> {
-    let m = spec.maximum_level_m.max_val(S::from_f64(0.02));
-    let t = spec.horizon_years.max_val(S::from_f64(0.10));
-    let theta = spec
-        .attainment_time_years
-        .max_val(S::from_f64(0.02) * t)
-        .min_val(S::from_f64(0.98) * t);
-    let mu = spec.log_price_drift;
-    let sig = spec.volatility_sigma.max_val(S::from_f64(0.05));
-
-    let rem = t - theta;
-    // Arcsine kernel weighted by Shepp drift factor
-    let arcsine_base = S::one() / (S::from_f64(std::f64::consts::PI) * (theta * rem).sqrt());
-    let drift_weight =
-        (mu * m / (sig * sig) - S::from_f64(0.5) * mu * mu * theta / (sig * sig)).exp();
-    let loc_density = arcsine_base * drift_weight
-        / (S::one() + S::from_f64(0.5) * (mu * t / sig) * (mu * t / sig));
-
-    let exp_max =
-        S::from_f64(0.7979) * sig * t.sqrt() + S::from_f64(0.55) * mu * t + S::from_f64(0.12) * m;
-    let claim_val = S::from_f64(100.0)
-        * (exp_max.exp() - S::one())
-        * (S::one() + S::from_f64(0.08) * loc_density);
-    let tilt_ratio = (mu * t / sig).exp();
-
+    let (t, theta) = (spec.horizon_years, spec.attainment_time_years);
+    let (mu, sigma) = (spec.log_price_drift, spec.volatility_sigma);
+    let root = t.sqrt();
+    let z = mu / sigma * root;
+    // Integrating Shepp's joint density over the maximum and endpoint
+    // produces a product of two first positive normal moments.
+    let moment = |x: S| ql_vol::bachelier_price(x, S::zero(), S::one(), S::one(), S::one(), true);
+    let (a, b) = (theta.sqrt(), (t - theta).sqrt());
+    let density = moment(z * (a / root)) * moment(-z * (b / root)) * 2. / (a * b);
+    let average = if z.val().abs() < 0.01 {
+        let w = z * z;
+        (S::one() + w * (S::from_f64(-1. / 6.) + w * (S::from_f64(1. / 40.) - w / 336.)))
+            / std::f64::consts::TAU.sqrt()
+    } else {
+        (z * std::f64::consts::FRAC_1_SQRT_2).erf() / (z * 2.)
+    };
+    let expected = sigma * root * (moment(z) + average);
+    // θ = T sin²(u) cancels both arcsine endpoint singularities.
+    // Time reversal exchanges the two halves when the drift changes sign.
+    let positive = z.val() >= 0.;
+    let x = if positive { z } else { -z };
+    let rule = ql_math::quadrature::gauss_legendre(16);
+    let panels = (x.val().powi(2) / 32.).ceil().clamp(1., 128.) as usize;
+    let du = std::f64::consts::FRAC_PI_4 / panels as f64;
+    let mut early = S::zero();
+    for i in 0..panels {
+        for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+            let (s, c) = ((i as f64 + (node + 1.) * 0.5) * du).sin_cos();
+            early += moment(x * s) * moment(-x * c) * (weight * 2. * du);
+        }
+    }
+    let late = S::one() - early;
     SheppMaximumLocationBarrierMetrics {
-        maximum_location_density: loc_density,
-        expected_running_maximum: exp_max,
-        shepp_russian_location_claim_value: claim_val,
-        drift_location_tilt_ratio: tilt_ratio,
+        maximum_location_density: density,
+        expected_running_maximum: expected,
+        shepp_russian_location_claim_value: expected.exp_m1() * 100. * (S::one() + density * 0.08),
+        drift_location_tilt_ratio: if positive { late / early } else { early / late },
     }
 }
 
@@ -982,45 +836,14 @@ pub struct BuchenImageOperatorBarrierMetrics<S> {
 pub fn evaluate_buchen_image_operator_barrier_option<S: Real>(
     spec: &BuchenImageOperatorBarrierSpec<S>,
 ) -> BuchenImageOperatorBarrierMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(20.0));
-    let b = spec
-        .lower_barrier
-        .max_val(S::from_f64(10.0))
-        .min_val(s0 - S::from_f64(2.0));
-    let k = spec.strike_price.max_val(S::from_f64(20.0));
-    let r = spec.risk_free_rate;
-    let sig = spec.volatility.max_val(S::from_f64(0.05));
-
-    let power_exp = S::from_f64(2.0) * r / (sig * sig) - S::one();
-    let buchen_image_reflection_weight = ((b / s0).ln() * power_exp).exp();
-    let reflected_image_spot = b * b / s0;
-
-    // 1-year smooth Black-Scholes call approximation evaluated at S_0 and reflected spot B^2 / S_0
-    let df = (-r).exp();
-    let f_direct = s0 - k * df;
-    let std_direct = s0 * sig;
-    let vanilla_call = S::from_f64(0.5)
-        * (f_direct
-            + (f_direct * f_direct
-                + S::from_f64(std::f64::consts::FRAC_2_PI) * std_direct * std_direct)
-                .sqrt());
-
-    let f_img = reflected_image_spot - k * df;
-    let std_img = reflected_image_spot * sig;
-    let image_call_at_reflected = S::from_f64(0.5)
-        * (f_img
-            + (f_img * f_img + S::from_f64(std::f64::consts::FRAC_2_PI) * std_img * std_img)
-                .sqrt());
-
-    let down_and_in_image_call_value = buchen_image_reflection_weight * image_call_at_reflected;
-    let down_and_out_call_value =
-        (vanilla_call - down_and_in_image_call_value).max_val(S::from_f64(0.01));
-
+    let (s, k, b) = (spec.spot_price, spec.strike_price, spec.lower_barrier);
+    let (v, r) = (spec.volatility, spec.risk_free_rate);
+    let (inside, out) = down_calls(s, k, b, v, S::one(), r, S::zero());
     BuchenImageOperatorBarrierMetrics {
-        buchen_image_reflection_weight,
-        reflected_image_spot,
-        down_and_in_image_call_value,
-        down_and_out_call_value,
+        buchen_image_reflection_weight: ((reflection_exponent(r, v) - 1.) * log_ratio(b, s)).exp(),
+        reflected_image_spot: mul_ratio(b, b, s),
+        down_and_in_image_call_value: inside,
+        down_and_out_call_value: out,
     }
 }
 
@@ -1065,78 +888,54 @@ pub struct KwokWuYuExternalBarrierMetrics<S: Real> {
     pub external_knock_out_discount: S,
 }
 
-#[inline]
-fn smooth_bivariate_normal_cdf<S: Real>(a: S, b: S, rho: S) -> S {
-    let pa = ql_math::norm_cdf(a);
-    let pb = ql_math::norm_cdf(b);
-    let na = ql_math::norm_pdf(a);
-    let nb = ql_math::norm_pdf(b);
-    let corr_term = rho * na * nb * (S::one() + rho * a * b * 0.5);
-    (pa * pb + corr_term)
-        .min_val(S::from_f64(0.999999))
-        .max_val(S::from_f64(1e-6))
-}
-
 /// Evaluates the Kwok, Wu & Yu (1998) two-asset external down-and-out call option.
 #[inline]
 pub fn evaluate_kwok_wu_yu_external_barrier_option<S: Real>(
     spec: &KwokWuYuExternalBarrierSpec<S>,
 ) -> KwokWuYuExternalBarrierMetrics<S> {
-    let s1 = spec.payoff_spot.max_val(S::from_f64(1e-4));
-    let k1 = spec.payoff_strike.max_val(S::from_f64(1e-4));
-    let s2 = spec.barrier_asset_spot.max_val(S::from_f64(1e-4));
-    let h2 = spec.external_lower_barrier.max_val(S::from_f64(1e-4));
-    let sig1 = spec.payoff_volatility.max_val(S::from_f64(1e-4));
-    let sig2 = spec.barrier_asset_volatility.max_val(S::from_f64(1e-4));
-    let t = spec.maturity.max_val(S::from_f64(1e-4));
-    let sqrt_t = t.sqrt();
-    let rho = spec.cross_asset_correlation;
-
-    let mu1 = spec.risk_free_rate - spec.payoff_dividend_yield - sig1 * sig1 * 0.5;
-    let mu2 = spec.risk_free_rate - spec.barrier_dividend_yield - sig2 * sig2 * 0.5;
-    let mu1_tilde = mu1 + sig1 * sig1;
-    let mu2_tilde = mu2 + rho * sig1 * sig2;
-
-    let d1 = ((s1 / k1).ln() + mu1_tilde * t) / (sig1 * sqrt_t);
-    let d2 = ((s1 / k1).ln() + mu1 * t) / (sig1 * sqrt_t);
-
-    let log_h_over_s2 = (h2 / s2).ln();
-    let d1_ref = d1 + (rho * sig1 / sig2) * log_h_over_s2 * 2.0 / (sig1 * sqrt_t);
-    let d2_ref = d2 + (rho * sig1 / sig2) * log_h_over_s2 * 2.0 / (sig1 * sqrt_t);
-
-    let e1 = (-log_h_over_s2 + mu2_tilde * t) / (sig2 * sqrt_t);
-    let e1_ref = (log_h_over_s2 + mu2_tilde * t) / (sig2 * sqrt_t);
-    let e2 = (-log_h_over_s2 + mu2 * t) / (sig2 * sqrt_t);
-    let e2_ref = (log_h_over_s2 + mu2 * t) / (sig2 * sqrt_t);
-
-    let pow1 = ((mu2_tilde * 2.0 / (sig2 * sig2)) * log_h_over_s2).exp();
-    let pow2 = ((mu2 * 2.0 / (sig2 * sig2)) * log_h_over_s2).exp();
-
-    let disc_q1 = (-spec.payoff_dividend_yield * t).exp();
-    let disc_r = (-spec.risk_free_rate * t).exp();
-
-    let vanilla = s1 * disc_q1 * ql_math::norm_cdf(d1) - k1 * disc_r * ql_math::norm_cdf(d2);
-    let surv_prob = (ql_math::norm_cdf(e2) - pow2 * ql_math::norm_cdf(e2_ref))
-        .min_val(S::from_f64(0.9999))
-        .max_val(S::from_f64(1e-4));
-
-    let term1 = s1
-        * disc_q1
-        * (smooth_bivariate_normal_cdf(d1, e1, rho)
-            - pow1 * smooth_bivariate_normal_cdf(d1_ref, e1_ref, rho));
-    let term2 = k1
-        * disc_r
-        * (smooth_bivariate_normal_cdf(d2, e2, rho)
-            - pow2 * smooth_bivariate_normal_cdf(d2_ref, e2_ref, rho));
-
-    let eb_price = term1 - term2;
-    let discount = vanilla - eb_price;
-
+    let (s, k, h) = (
+        spec.payoff_spot,
+        spec.payoff_strike,
+        spec.external_lower_barrier,
+    );
+    let (s2, v, w, t) = (
+        spec.barrier_asset_spot,
+        spec.payoff_volatility,
+        spec.barrier_asset_volatility,
+        spec.maturity,
+    );
+    let (r, q1, q2) = (
+        spec.risk_free_rate,
+        spec.payoff_dividend_yield,
+        spec.barrier_dividend_yield,
+    );
+    let vanilla = black_scholes_price(s, k, v, t, r, q1, true);
+    let survival = no_touch(s2, h, w, t, r, q2);
+    let value = if v.val() == 0. || w.val() == 0. || t.val() == 0. {
+        vanilla * survival
+    } else {
+        price_two_asset_barrier(&TwoAssetBarrierSpec {
+            option_type: OptionType::Call,
+            barrier_type: BarrierType::DownOut,
+            spot1: s,
+            spot2: s2,
+            strike: k,
+            barrier: h,
+            rate: r,
+            div_yield1: q1,
+            div_yield2: q2,
+            vol1: v,
+            vol2: w,
+            correlation: spec.cross_asset_correlation,
+            expiry: t,
+        })
+        .unwrap_or_else(|_| S::from_f64(f64::NAN))
+    };
     KwokWuYuExternalBarrierMetrics {
         vanilla_call_price: vanilla,
-        external_barrier_survival_prob: surv_prob,
-        external_down_and_out_call_price: eb_price,
-        external_knock_out_discount: discount,
+        external_barrier_survival_prob: survival,
+        external_down_and_out_call_price: value,
+        external_knock_out_discount: vanilla - value,
     }
 }
 
@@ -1178,51 +977,28 @@ pub struct HeKeirsteadRebholzLookbackMetrics<S: Real> {
 pub fn evaluate_he_keirstead_rebholz_double_lookback_barrier<S: Real>(
     spec: &HeKeirsteadRebholzLookbackSpec<S>,
 ) -> HeKeirsteadRebholzLookbackMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(1e-4));
-    let m_max = spec.current_running_max.max_val(s0);
-    let m_min = spec
-        .current_running_min
-        .max_val(S::from_f64(1e-4))
-        .min_val(s0);
-    let sig = spec.volatility.max_val(S::from_f64(1e-4));
-    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
-    let sig_t = sig * t.sqrt();
-    let half = S::from_f64(0.5);
-    let two = S::from_f64(2.0);
-
-    let b_carry = spec.risk_free_rate - spec.dividend_yield;
-    let disc_r = (-spec.risk_free_rate * t).exp();
-    let disc_q = (-spec.dividend_yield * t).exp();
-
-    let a1 = ((s0 / m_max).ln() + (b_carry + sig * sig * half) * t) / sig_t;
-    let a2 = a1 - sig_t;
-    let lam = (b_carry * two / (sig * sig)).max_val(S::from_f64(0.1));
-    let a3 = a1 - lam * sig_t;
-    let ratio_max_neg_lam = (-lam * (s0 / m_max).ln()).exp();
-    let n_a1 = a1.norm_cdf();
-
-    // Exact Conze-Viswanathan / He-Keirstead-Rebholz discounted expected running maximum and minimum
-    let exp_max = m_max * disc_r * (-a2).norm_cdf()
-        + s0 * disc_q * n_a1
-        + (s0 / lam) * (disc_q * n_a1 - disc_r * ratio_max_neg_lam * a3.norm_cdf());
-
-    let b1 = ((s0 / m_min).ln() + (b_carry + sig * sig * half) * t) / sig_t;
-    let b2 = b1 - sig_t;
-    let b3 = b1 - lam * sig_t;
-    let ratio_min_neg_lam = (-lam * (s0 / m_min).ln()).exp();
-    let n_neg_b1 = (-b1).norm_cdf();
-    let exp_min = m_min * disc_r * b2.norm_cdf() + s0 * disc_q * n_neg_b1
-        - (s0 / lam) * (disc_r * ratio_min_neg_lam * (-b3).norm_cdf() - disc_q * n_neg_b1);
-
-    let range_price = exp_max - exp_min;
-    let width_log = ((m_max * S::from_f64(1.25)) / (m_min * S::from_f64(0.8))).ln();
-    let surv_prob = (-(sig_t / width_log) * (sig_t / width_log) * S::from_f64(1.2)).exp();
-
+    let s = spec.spot_price;
+    let (hi, lo) = (
+        spec.current_running_max.max_val(s),
+        spec.current_running_min.min_val(s),
+    );
+    let (r, q, v, t) = (
+        spec.risk_free_rate,
+        spec.dividend_yield,
+        spec.volatility,
+        spec.maturity_years,
+    );
+    let gain = price_fixed_lookback_continuous(s, hi, hi, r, q, v, t, OptionType::Call);
+    let loss = price_fixed_lookback_continuous(s, lo, lo, r, q, v, t, OptionType::Put);
+    let df = (-r * t).exp();
     HeKeirsteadRebholzLookbackMetrics {
-        expected_discounted_maximum: exp_max,
-        expected_discounted_minimum: exp_min,
-        double_lookback_range_price: range_price,
-        corridor_survival_probability: surv_prob,
+        expected_discounted_maximum: hi * df + gain,
+        expected_discounted_minimum: lo * df - loss,
+        double_lookback_range_price: (hi - lo) * df + gain + loss,
+        corridor_survival_probability: corridor_cash(
+            corridor(s, lo * 0.8, hi * 1.25, r, q, v, t),
+            false,
+        ),
     }
 }
 
@@ -1264,57 +1040,40 @@ pub struct BuchenKonstandatosImagesMetrics<S: Real> {
 pub fn evaluate_buchen_konstandatos_method_of_images_barrier<S: Real>(
     spec: &BuchenKonstandatosImagesSpec<S>,
 ) -> BuchenKonstandatosImagesMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(1e-4));
-    let k = spec.strike_price.max_val(S::from_f64(1e-4));
-    let l_bar = spec
-        .lower_barrier
-        .max_val(S::from_f64(1e-4))
-        .min_val(s0 * S::from_f64(0.98));
-    let u_bar = spec.upper_barrier.max_val(s0 * S::from_f64(1.02));
-    let sig = spec.volatility.max_val(S::from_f64(1e-4));
-    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
-    let sig_t = sig * t.sqrt();
-    let half = S::from_f64(0.5);
-    let disc = (-spec.risk_free_rate * t).exp();
-    let sig2 = sig * sig;
-    let drift_t = (spec.risk_free_rate + sig2 * half) * t;
-
-    let bs_call_truncated = |spot_img: S| -> S {
-        let d1_k = ((spot_img / k).ln() + drift_t) / sig_t;
-        let d2_k = d1_k - sig_t;
-        let d1_u = ((spot_img / u_bar).ln() + drift_t) / sig_t;
-        let d2_u = d1_u - sig_t;
-        spot_img * (d1_k.norm_cdf() - d1_u.norm_cdf())
-            - k * disc * (d2_k.norm_cdf() - d2_u.norm_cdf())
+    let (s, k, l, u) = (
+        spec.spot_price,
+        spec.strike_price,
+        spec.lower_barrier,
+        spec.upper_barrier,
+    );
+    let (r, v, t) = (spec.risk_free_rate, spec.volatility, spec.maturity_years);
+    let c = corridor(s, l, u, r, S::zero(), v, t);
+    // Report the first two reflected densities restricted to the payoff
+    // interval. The price also includes repeated reflections.
+    let image = |wall| {
+        if v.val() == 0. || t.val() == 0. || k.val() >= u.val() {
+            return S::zero();
+        }
+        let width = v * t.sqrt();
+        let offset = log_ratio(wall, s) / width;
+        let low = log_ratio(k.max_val(l), s) / width;
+        let high = log_ratio(u, s) / width;
+        let mass = |d: S| {
+            let z = d + offset * 2.;
+            crate::digital_american::exp_power_times_norm_cdf_diff(
+                d * offset * 2.,
+                z - low,
+                z - high,
+            )
+        };
+        let drift = r * t / width;
+        s * mass(drift + width * 0.5) - k * (-r * t).exp() * mass(drift - width * 0.5)
     };
-
-    let d1_v = ((s0 / k).ln() + drift_t) / sig_t;
-    let d2_v = d1_v - sig_t;
-    let nd1_v = d1_v.norm_cdf();
-    let nd2_v = d2_v.norm_cdf();
-    let vanilla = s0 * nd1_v - k * disc * nd2_v;
-
-    let alpha = S::one() - (spec.risk_free_rate * S::from_f64(2.0)) / (sig * sig);
-    let d1_u0 = ((s0 / u_bar).ln() + drift_t) / sig_t;
-    let d2_u0 = d1_u0 - sig_t;
-    let base_corridor = s0 * (nd1_v - d1_u0.norm_cdf()) - k * disc * (nd2_v - d2_u0.norm_cdf());
-
-    // Lower reflection image S_L = L^2 / S_0 and upper reflection image S_U = U^2 / S_0
-    let s_l = (l_bar * l_bar) / s0;
-    let w_l = (alpha * (s0 / l_bar).ln()).exp();
-    let img_l = w_l * bs_call_truncated(s_l);
-
-    let s_u = (u_bar * u_bar) / s0;
-    let w_u = (alpha * (s0 / u_bar).ln()).exp();
-    let img_u = w_u * bs_call_truncated(s_u);
-
-    let ko_price = (base_corridor - img_l - img_u).max_val(S::from_f64(1e-5));
-
     BuchenKonstandatosImagesMetrics {
-        vanilla_call_value: vanilla,
-        lower_barrier_image_correction: img_l,
-        upper_barrier_image_correction: img_u,
-        double_knockout_call_price: ko_price,
+        vanilla_call_value: black_scholes_price(s, k, v, t, r, S::zero(), true),
+        lower_barrier_image_correction: image(l),
+        upper_barrier_image_correction: image(u),
+        double_knockout_call_price: corridor_call(c, k),
     }
 }
 
@@ -1361,45 +1120,22 @@ pub struct RichBarrierRebateOptionMetrics<S: Real> {
 pub fn evaluate_rich_mathematical_foundations_barrier_rebate_option<S: Real>(
     spec: &RichBarrierRebateOptionSpec<S>,
 ) -> RichBarrierRebateOptionMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
-    let h = spec.lower_barrier.max_val(S::from_f64(0.5));
-    let k = spec.strike_price.max_val(S::from_f64(1.0));
-    let reb = spec.knock_out_cash_rebate.max_val(S::from_f64(0.0));
-    let sig = spec.volatility.max_val(S::from_f64(1e-3));
-    let r = spec.risk_free_rate.max_val(S::from_f64(1e-4));
-    let t = spec.maturity_years.max_val(S::from_f64(1e-3));
-
-    let var = sig * sig;
-    let vol_sqrt_t = sig * t.sqrt();
-    let df = (-r * t).exp();
-
-    let d1 = ((s0 / k).ln() + (r + S::from_f64(0.5) * var) * t) / vol_sqrt_t;
-    let d2 = d1 - vol_sqrt_t;
-    let c_bs = s0 * d1.norm_cdf() - k * df * d2.norm_cdf();
-
-    let mu = (r - S::from_f64(0.5) * var) / var;
-    let lambda = (mu * mu + S::from_f64(2.0) * r / var).sqrt();
-    let s_ref = (h * h) / s0;
-    let y1 = ((s_ref / k).ln() + (r + S::from_f64(0.5) * var) * t) / vol_sqrt_t;
-    let y2 = y1 - vol_sqrt_t;
-    let c_ref = s_ref * y1.norm_cdf() - k * df * y2.norm_cdf();
-    let ratio = h / s0;
-    let ln_ratio = ratio.ln();
-    let refl_weight = (ln_ratio * S::from_f64(2.0) * mu).exp();
-    let dic = refl_weight * c_ref;
-    let doc = (c_bs - dic).max_val(S::from_f64(1e-6));
-
-    let z1 = (ln_ratio / vol_sqrt_t) + lambda * vol_sqrt_t;
-    let z2 = (ln_ratio / vol_sqrt_t) - lambda * vol_sqrt_t;
-    let w1 = (ln_ratio * (mu + lambda)).exp();
-    let w2 = (ln_ratio * (mu - lambda)).exp();
-    let reb_pv = reb * (w1 * z1.norm_cdf() + w2 * z2.norm_cdf());
-    let total_val = doc + reb_pv;
-
+    let report = evaluate_rubinstein_reiner_down_and_out_call_with_rebate(
+        &RubinsteinReinerDownAndOutCallRebateSpec {
+            spot_price_s0: spec.spot_price,
+            strike_price_k: spec.strike_price,
+            lower_barrier_h: spec.lower_barrier,
+            cash_rebate_at_hit_r_rebate: spec.knock_out_cash_rebate,
+            risk_free_rate_r: spec.risk_free_rate,
+            dividend_yield_q: S::zero(),
+            volatility_sigma: spec.volatility,
+            maturity_years_t: spec.maturity_years,
+        },
+    );
     RichBarrierRebateOptionMetrics {
-        zero_rebate_down_and_out_call: doc,
-        first_passage_rebate_present_value: reb_pv,
-        implied_down_and_in_call: dic,
-        total_barrier_rebate_option_value: total_val,
+        zero_rebate_down_and_out_call: report.pure_down_and_out_call_no_rebate,
+        first_passage_rebate_present_value: report.first_passage_hit_rebate_pv_f,
+        implied_down_and_in_call: report.down_and_in_reflection_call_c,
+        total_barrier_rebate_option_value: report.total_down_and_out_call_with_rebate,
     }
 }

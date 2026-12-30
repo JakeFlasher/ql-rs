@@ -1,7 +1,6 @@
 use super::sda_primal::{
-    DynShape, FixedShape, QrhPrimalParams, SdaCoeffsF64, SdaShape, SdaStateF64,
-    complex_lu_invert_and_det_f64, sda_doubling_count, unwrapped_ln_det_i_minus_b_f64,
-    with_qrh_dbl_tape,
+    DynShape, FixedShape, QrhPrimalParams, SdaCoeffsF64, SdaShape, SdaStateF64, sda_doubling_count,
+    sda_doublings, with_qrh_dbl_tape,
 };
 use super::{MAX_FACTORS, QrhMatrixRiccatiModel};
 use crate::{Complex, ModelsError};
@@ -163,173 +162,20 @@ fn solve_riccati_sda_complex_adjoint_impl<S: SdaShape>(
     let layout = DoublingTapeLayout::new(n);
 
     let mut bar_st = with_qrh_dbl_tape((k_double as usize) * layout.stride, |arena| {
-        let mut b_mat = shape.mat_n();
-        let mut i_minus_b = shape.mat_n();
-        let mut w_inv = shape.mat_n();
-        let mut pe = shape.mat_n();
-        let mut rhs_v = shape.vec_n();
-        let mut pv = shape.vec_n();
-        let mut mp = shape.mat_np1();
-        let mut m_new = shape.mat_np1();
-        let mut e_new = shape.mat_n();
-        let mut ev_new = shape.vec_n();
-        let mut wg = shape.mat_n();
-        let mut ewg = shape.mat_n();
-        let mut g_new = shape.mat_n();
-
-        for step_idx in 0..(k_double as usize) {
-            for i in 0..n {
-                for j in 0..n {
-                    let mut s = Complex::zero();
-                    for k in 0..n {
-                        s = s + state.g_mat[i * n + k] * state.m_hat[k * np1 + j];
-                    }
-                    b_mat[i * n + j] = s;
-                    let diag = if i == j {
-                        Complex::one()
-                    } else {
-                        Complex::zero()
-                    };
-                    i_minus_b[i * n + j] = diag - s;
-                }
-            }
-            let det_ib = complex_lu_invert_and_det_f64(
-                S::mat_n_slice(&i_minus_b),
-                n,
-                S::mat_n_mut(&mut w_inv),
-            )?;
-            let ln_det = unwrapped_ln_det_i_minus_b_f64(S::mat_n_slice(&b_mat), n, det_ib)?;
-            state.alpha = state.alpha * 2.0 - ln_det * 0.5;
-
-            for i in 0..n {
-                for j in 0..n {
-                    let mut s = Complex::zero();
-                    for k in 0..n {
-                        s = s + w_inv[i * n + k] * state.e_mat[k * n + j];
-                    }
-                    pe[i * n + j] = s;
-                }
-            }
-            for i in 0..n {
-                let mut gp = Complex::zero();
-                for k in 0..n {
-                    gp = gp + state.g_mat[i * n + k] * state.m_hat[k * np1 + n];
-                }
-                rhs_v[i] = state.e_vec[i] + gp;
-            }
-            for i in 0..n {
-                let mut s = Complex::zero();
-                for k in 0..n {
-                    s = s + w_inv[i * n + k] * rhs_v[k];
-                }
-                pv[i] = s;
-            }
-
-            for i in 0..np1 {
-                for j in 0..n {
-                    let mut s = Complex::zero();
-                    for k in 0..n {
-                        s = s + state.m_hat[i * np1 + k] * pe[k * n + j];
-                    }
-                    mp[i * np1 + j] = s;
-                }
-                let mut last = state.m_hat[i * np1 + n];
-                for k in 0..n {
-                    last = last + state.m_hat[i * np1 + k] * pv[k];
-                }
-                mp[i * np1 + n] = last;
-            }
-
-            for i in 0..np1 {
-                for j in 0..np1 {
-                    let mut add = Complex::zero();
-                    if i < n {
-                        for k in 0..n {
-                            add = add + state.e_mat[k * n + i] * mp[k * np1 + j];
-                        }
-                    } else {
-                        for k in 0..n {
-                            add = add + state.e_vec[k] * mp[k * np1 + j];
-                        }
-                        add = add + mp[n * np1 + j];
-                    }
-                    m_new[i * np1 + j] = state.m_hat[i * np1 + j] + add;
-                }
-            }
-            for i in 0..np1 {
-                for j in (i + 1)..np1 {
-                    let avg = (m_new[i * np1 + j] + m_new[j * np1 + i]) * 0.5;
-                    m_new[i * np1 + j] = avg;
-                    m_new[j * np1 + i] = avg;
-                }
-            }
-
-            for i in 0..n {
-                let mut sv = state.e_vec[i];
-                for k in 0..n {
-                    sv = sv + state.e_mat[i * n + k] * pv[k];
-                }
-                ev_new[i] = sv;
-                for j in 0..n {
-                    let mut s = Complex::zero();
-                    for k in 0..n {
-                        s = s + state.e_mat[i * n + k] * pe[k * n + j];
-                    }
-                    e_new[i * n + j] = s;
-                }
-            }
-
-            for i in 0..n {
-                for j in 0..n {
-                    let mut s = Complex::zero();
-                    for k in 0..n {
-                        s = s + w_inv[i * n + k] * state.g_mat[k * n + j];
-                    }
-                    wg[i * n + j] = s;
-                }
-            }
-            for i in 0..n {
-                for j in 0..n {
-                    let mut s = Complex::zero();
-                    for k in 0..n {
-                        s = s + state.e_mat[i * n + k] * wg[k * n + j];
-                    }
-                    ewg[i * n + j] = s;
-                }
-            }
-            for i in 0..n {
-                for j in i..n {
-                    let mut s = Complex::zero();
-                    for k in 0..n {
-                        s = s + ewg[i * n + k] * state.e_mat[j * n + k];
-                    }
-                    let val = state.g_mat[i * n + j] + s;
-                    g_new[i * n + j] = val;
-                    g_new[j * n + i] = val;
-                }
-            }
-
+        sda_doublings(shape, &mut state, k_double, |step_idx, values| {
             let base = step_idx * layout.stride;
             let frame = &mut arena[base..(base + layout.stride)];
-            frame[..layout.np1_2].copy_from_slice(S::mat_np1_slice(&state.m_hat));
-            frame[layout.off_e..layout.off_e + layout.n2]
-                .copy_from_slice(S::mat_n_slice(&state.e_mat));
-            frame[layout.off_ev..layout.off_ev + n].copy_from_slice(S::vec_n_slice(&state.e_vec));
-            frame[layout.off_g..layout.off_g + layout.n2]
-                .copy_from_slice(S::mat_n_slice(&state.g_mat));
-            frame[layout.off_w..layout.off_w + layout.n2].copy_from_slice(S::mat_n_slice(&w_inv));
-            frame[layout.off_pe..layout.off_pe + layout.n2].copy_from_slice(S::mat_n_slice(&pe));
-            frame[layout.off_rhs_v..layout.off_rhs_v + n].copy_from_slice(S::vec_n_slice(&rhs_v));
-            frame[layout.off_pv..layout.off_pv + n].copy_from_slice(S::vec_n_slice(&pv));
-            frame[layout.off_mp..layout.off_mp + layout.np1_2]
-                .copy_from_slice(S::mat_np1_slice(&mp));
-            frame[layout.off_wg..layout.off_wg + layout.n2].copy_from_slice(S::mat_n_slice(&wg));
-
-            std::mem::swap(&mut state.m_hat, &mut m_new);
-            std::mem::swap(&mut state.e_mat, &mut e_new);
-            std::mem::swap(&mut state.e_vec, &mut ev_new);
-            std::mem::swap(&mut state.g_mat, &mut g_new);
-        }
+            frame[..layout.np1_2].copy_from_slice(values.m_hat);
+            frame[layout.off_e..layout.off_e + layout.n2].copy_from_slice(values.e_mat);
+            frame[layout.off_ev..layout.off_ev + n].copy_from_slice(values.e_vec);
+            frame[layout.off_g..layout.off_g + layout.n2].copy_from_slice(values.g_mat);
+            frame[layout.off_w..layout.off_w + layout.n2].copy_from_slice(values.w_inv);
+            frame[layout.off_pe..layout.off_pe + layout.n2].copy_from_slice(values.pe);
+            frame[layout.off_rhs_v..layout.off_rhs_v + n].copy_from_slice(values.rhs_v);
+            frame[layout.off_pv..layout.off_pv + n].copy_from_slice(values.pv);
+            frame[layout.off_mp..layout.off_mp + layout.np1_2].copy_from_slice(values.mp);
+            frame[layout.off_wg..layout.off_wg + layout.n2].copy_from_slice(values.wg);
+        })?;
 
         // Terminal readout: f = alpha + 0.5 * y0_hat^T * M_hat * y0_hat.
         let mut quad = Complex::zero();
@@ -384,11 +230,11 @@ fn solve_riccati_sda_complex_adjoint_impl<S: SdaShape>(
             let step_wg = shape.view_mat_n(&frame[layout.off_wg..layout.off_wg + layout.n2]);
 
             bar_prev.fill_zero();
-            S::mat_n_mut(&mut bar_w).fill(Complex::zero());
-            S::mat_n_mut(&mut bar_pe).fill(Complex::zero());
-            S::mat_np1_mut(&mut bar_mp).fill(Complex::zero());
-            S::vec_n_mut(&mut bar_pv).fill(Complex::zero());
-            S::vec_n_mut(&mut bar_rhs_v).fill(Complex::zero());
+            bar_w.as_mut().fill(Complex::zero());
+            bar_pe.as_mut().fill(Complex::zero());
+            bar_mp.as_mut().fill(Complex::zero());
+            bar_pv.as_mut().fill(Complex::zero());
+            bar_rhs_v.as_mut().fill(Complex::zero());
 
             // 1+2. Exact combined adjoint of G_new = sym(G + E * WG * E^T).
             for i in 0..n {
@@ -769,9 +615,9 @@ fn solve_riccati_sda_complex_adjoint_impl<S: SdaShape>(
         coeffs.tilt_coeff,
         coeffs.sqrt_a,
         coeffs.lam_eta,
-        S::mat_np1_slice(&bar_q0_hat),
-        S::mat_n_slice(&bar_a_tilde),
-        S::vec_n_slice(&bar_mu_tilde),
+        bar_q0_hat.as_ref(),
+        bar_a_tilde.as_ref(),
+        bar_mu_tilde.as_ref(),
         bar_lam_eta,
         bar_sub_dt,
         out,

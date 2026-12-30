@@ -77,6 +77,9 @@ pub fn parse_benchmark_cli_args(
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    if extended && write_report {
+        return Err("--extended cannot be combined with --write-report (BENCHMARK_RESULTS.md tracks the canonical 210-suite catalog)".to_owned());
+    }
     Ok(Some(BenchmarkCli {
         scale,
         write_report,
@@ -84,37 +87,43 @@ pub fn parse_benchmark_cli_args(
     }))
 }
 
+/// The CLI accepts ASCII flags and decimal counts. An undecodable argument
+/// must reach the parser as an invalid token without panicking in `env::args`.
+pub fn benchmark_process_args() -> impl Iterator<Item = String> {
+    std::env::args_os().skip(1).map(|arg| {
+        arg.into_string()
+            .unwrap_or_else(|raw| raw.to_string_lossy().into_owned())
+    })
+}
+
 /// Shared entry point for the binary and the Cargo benchmark.
 pub fn run_benchmark_cli(args: impl IntoIterator<Item = String>) -> std::process::ExitCode {
+    use std::io::Write;
     use std::process::ExitCode;
     const USAGE: &str = "Usage: ql-benches [--scale N] [--extended] [--write-report]";
-    let cli = match parse_benchmark_cli_args(args) {
-        Ok(Some(cli)) => cli,
-        Ok(None) => {
-            println!("{USAGE}");
-            println!("  --scale N       set repetitions or fixture size by suite (default 5)");
-            println!("  --extended      run the 36 extended parity suites");
-            println!("  --write-report  write the canonical BENCHMARK_RESULTS.md");
-            return ExitCode::SUCCESS;
+    let output = match parse_benchmark_cli_args(args) {
+        Ok(Some(cli)) => {
+            let rows = if cli.extended {
+                run_extended_parity_suites(cli.scale)
+            } else {
+                run_all_benchmarks(cli.scale)
+            };
+            publish_benchmarks(&rows, cli.write_report)
         }
+        Ok(None) => harness::print_output(&format!(
+            "{USAGE}
+  --scale N       set repetitions or fixture size by suite (default 5)
+  --extended      run the 36 extended parity suites
+  --write-report  write the canonical BENCHMARK_RESULTS.md
+"
+        )),
         Err(error) => {
-            eprintln!("error: {error}\n{USAGE}");
+            let _ = writeln!(std::io::stderr(), "error: {error}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
-    if cli.extended && cli.write_report {
-        eprintln!(
-            "error: --extended cannot be combined with --write-report (BENCHMARK_RESULTS.md tracks the canonical 210-suite catalog)\n{USAGE}"
-        );
-        return ExitCode::from(2);
-    }
-    let rows = if cli.extended {
-        run_extended_parity_suites(cli.scale)
-    } else {
-        run_all_benchmarks(cli.scale)
-    };
-    if let Err(error) = publish_benchmarks(&rows, cli.write_report) {
-        eprintln!("error: {error}");
+    if let Err(error) = output {
+        let _ = writeln!(std::io::stderr(), "error: {error}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

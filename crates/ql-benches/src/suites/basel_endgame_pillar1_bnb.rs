@@ -55,7 +55,7 @@ pub fn benchmark_basel_endgame_pillar1_bnb(scale: usize) -> ComparisonRow {
     let cfg = batched_config(scale);
     let mut row = run_comparison(
         id,
-        "256-candidate Basel Endgame Pillar-1 exhaustive scan vs certified interval BnB + Dual2<8>",
+        "256-candidate Basel Endgame Pillar-1 exhaustive scan vs prepared score intervals + Dual2<8>",
         cfg,
         tol,
         || {

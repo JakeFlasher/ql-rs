@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 pub use market::{DatedVariancePremiumStrip, StripLaw, StripMartingaleMove};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VarianceStripBasis {
     pub index: DatedEquityIndex,
     pub as_of: Date,
@@ -106,13 +106,44 @@ pub struct LogVarianceRange {
     pub minimum: LogVarianceExtreme,
     pub maximum: LogVarianceExtreme,
 }
+// The static quantities use intrinsic parity at the original hard endpoints.
+// A replacement support can otherwise erase an interior option position.
+#[derive(Clone, Debug)]
+struct HedgeBasis {
+    terms: VarianceStripBasis,
+    floor: Q,
+    cap: Option<Q>,
+}
+impl HedgeBasis {
+    fn new(m: &DatedVariancePremiumStrip) -> Self {
+        Self {
+            terms: m.basis.clone(),
+            floor: m.floor.clone(),
+            cap: m.cap.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct Portfolio {
+    basis: Option<HedgeBasis>,
     cash: Q,
     stock: Q,
     puts: BTreeMap<Q, Q>,
 }
 impl Portfolio {
+    fn check_book(&self, market: &DatedVariancePremiumStrip) -> Res<()> {
+        if self.basis.as_ref().is_some_and(|b| {
+            b.terms != market.basis || b.floor != market.floor || b.cap != market.cap
+        }) {
+            return Err(Error::Window);
+        }
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.cash.is_zero() && self.stock.is_zero() && self.puts.values().all(Q::is_zero)
+    }
     fn at(&self, x: &Q) -> Q {
         self.puts
             .range(x.clone()..)
@@ -178,7 +209,9 @@ impl StripHedge {
     /// Original-option holdings for the selected date, normalized to one unit of
     /// log payoff. Convert their payment dates before comparing currency PVs.
     pub fn holdings(&self, m: &DatedVariancePremiumStrip, at_start: bool) -> Res<StripHoldings> {
-        m.holdings(if at_start { &self.start } else { &self.end }, self.sign)
+        let leg = if at_start { &self.start } else { &self.end };
+        leg.check_book(m)?;
+        m.holdings(leg, self.sign)
     }
     pub fn calendar_puts(&self) -> Res<Vec<(f64, f64)>> {
         self.calendar
@@ -208,6 +241,11 @@ impl StripHedge {
         strip: &DatedVariancePremiumStrip,
         fixing: f64,
     ) -> Res<StripResetStrategy> {
+        if self.start.basis.is_some() {
+            self.start.check_book(strip)?;
+        } else {
+            self.end.check_book(strip)?;
+        }
         self.strategy(stock_ratio(fixing, strip.basis.forward)?, &Q::one())
     }
     pub fn reset_stock_holding(&self, normalized_fixing: f64) -> Res<f64> {
@@ -263,26 +301,29 @@ impl StripHedge {
     }
     /// Cost of the static holdings using the original input cash premiums,
     /// converted back to expectation units; a rounded fitted book can differ.
+    /// A nonempty reset portfolio requires its matching first-date book.
     pub fn original_cost(
         &self,
         start: Option<&DatedVariancePremiumStrip>,
         end: &DatedVariancePremiumStrip,
     ) -> Res<f64> {
         let val = |p: &Portfolio, m: &DatedVariancePremiumStrip| -> Res<Q> {
+            p.check_book(m)?;
             let mut v = p.cost(m);
             for (k, y) in &p.puts {
-                if k > &m.floor && m.cap.as_ref().is_none_or(|u| k < u) {
+                if !y.is_zero() && k > &m.floor && m.cap.as_ref().is_none_or(|u| k < u) {
                     let item = m.quotes.iter().find(|r| &r.k == k).ok_or(Error::Window)?;
                     v += y * (&item.put - m.put_at_knot(k));
                 }
             }
             Ok(v)
         };
-        let v = val(&self.end, end)?
-            + start
-                .map(|m| val(&self.start, m))
-                .transpose()?
-                .unwrap_or_default();
+        let first = match start {
+            Some(m) => val(&self.start, m)?,
+            None if self.start.is_empty() => Q::zero(),
+            None => return Err(Error::Window),
+        };
+        let v = val(&self.end, end)? + first;
         display(&(v * Q::from_integer(self.sign.into())))
     }
 }

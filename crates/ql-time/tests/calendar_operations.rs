@@ -7,6 +7,40 @@ fn date(y: i32, m: u8, d: u8) -> Date {
 }
 
 #[test]
+fn civil_tenors_never_shorten_a_contract_at_a_serial_limit() {
+    let start = date(2024, 3, 28);
+    assert_eq!(
+        start.try_add_period(Period::Days(2), false),
+        Ok(date(2024, 3, 30))
+    );
+    let leap_end = date(2024, 2, 29);
+    assert_eq!(
+        leap_end.try_add_period(Period::Months(1), true),
+        Ok(date(2024, 3, 31))
+    );
+    assert_eq!(
+        leap_end.try_add_period(Period::Months(1), false),
+        Ok(date(2024, 3, 29))
+    );
+    for (boundary, sign) in [(Date::MAX, 1), (Date(i32::MIN), -1)] {
+        let from = boundary.add_days(-sign);
+        assert_eq!(from.try_add_period(Period::Days(sign), false), Ok(boundary));
+        for tenor in [
+            Period::Days(2 * sign),
+            Period::Weeks(sign),
+            Period::Years(i32::MAX * sign),
+            Period::Frequency(sign, Frequency::Quarterly),
+        ] {
+            assert_eq!(
+                from.try_add_period(tenor, false),
+                Err(TimeError::OutOfRange)
+            );
+        }
+        assert_eq!(from.add_period(Period::Weeks(sign), false), boundary);
+    }
+}
+
+#[test]
 fn offsets_follow_the_period_unit_not_just_the_final_adjustment() {
     let c = Calendar::target();
     let thursday = date(2024, 3, 28);

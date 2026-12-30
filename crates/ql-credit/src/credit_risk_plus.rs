@@ -4,14 +4,15 @@
 //! & Schoenmakers, 2003; Caspers, QuantLib `CreditRiskPlus`):
 //! - Exposure banding into integer multiples `\nu_A >= 1` of `loss_unit` with
 //!   mean-preserving adjusted intensity `\varepsilon_A = E_A p_A / (\nu_A u)`;
-//! - Nonnegative per-sector Panjer probability-generating-function recursions
-//!   for both Poisson (idiosyncratic) and Gamma-frailty (compound Negative Binomial)
-//!   sectors, combined by discrete convolution;
+//! - A joint nonnegative Panjer recursion for Poisson (idiosyncratic) and
+//!   Gamma-frailty (compound Negative Binomial) sectors;
 //! - Exact sector/total expected loss and variance, discrete VaR and coherent
 //!   Expected Shortfall (ES), and exact conditional-PGF Euler risk contributions
 //!   `E[L_A | L = n u]` satisfying `\sum_A E[L_A | L = n u] = n u` identically.
 
 use crate::CreditError;
+use ql_ad::ScaledJetCoeff as Coeff;
+use ql_math::scaled_math::{scaled_exp, scaled_ln_1p, scaled_sqrt};
 
 /// Single-obligor exposure, unconditional default rate, and sector weights in CreditRisk+.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,7 +38,11 @@ impl CreditRiskPlusObligor {
         if sector_index >= num_sectors {
             return Err(CreditError::InvalidInput);
         }
-        let mut sector_weights = vec![0.0; num_sectors];
+        let mut sector_weights = Vec::new();
+        sector_weights
+            .try_reserve_exact(num_sectors)
+            .map_err(|_| CreditError::InvalidInput)?;
+        sector_weights.resize(num_sectors, 0.0);
         sector_weights[sector_index] = 1.0;
         Ok(Self {
             exposure,
@@ -121,8 +126,8 @@ impl CreditRiskPlusSpec {
 #[derive(Clone, Debug, PartialEq)]
 struct BandedObligor {
     band: usize,
-    eps: f64,
-    idio_weight: f64,
+    eps: Coeff,
+    poisson_weight: f64,
     sector_weights: Vec<f64>,
 }
 
@@ -157,108 +162,121 @@ pub struct CreditRiskPlus {
     /// Exact Euler contributions to `std_dev` (`\sum_A c_A = std_dev`).
     pub marginal_std_dev_contributions: Vec<f64>,
     banded_obligors: Vec<BandedObligor>,
-    active_gamma_sectors: Vec<(usize, Vec<f64>)>,
+    portfolio: ProbabilitySeries,
+    active_gamma_sectors: Vec<(usize, ProbabilitySeries)>,
 }
 
-fn convolve_truncated(a: &[f64], b: &[f64], max_idx: usize) -> Vec<f64> {
-    let len = (a.len() + b.len() - 1).min(max_idx + 1);
-    let mut out = vec![0.0; len];
-    for (i, &ai) in a.iter().enumerate() {
-        if ai == 0.0 || i >= len {
-            continue;
-        }
-        let max_j = (len - 1 - i).min(b.len() - 1);
-        for j in 0..=max_j {
-            out[i + j] += ai * b[j];
-        }
-    }
-    out
+#[derive(Clone, Debug, PartialEq)]
+struct ProbabilitySeries {
+    // Condition before rounding. Both masses in a finite ratio can
+    // underflow even for a portfolio of a few thousand unit exposures.
+    mass: Vec<Coeff>,
+    exceedance: Vec<f64>,
 }
 
-fn panjer_poisson_sector(lambdas_by_band: &[f64], max_idx: usize) -> Vec<f64> {
-    let mu: f64 = lambdas_by_band.iter().sum();
-    if mu <= 0.0 {
-        let mut g = vec![0.0; max_idx + 1];
-        g[0] = 1.0;
-        return g;
-    }
-    // Split large Poisson intensities so exp(-mu / splits) never underflows.
-    let splits = ((mu / 250.0).ceil() as usize).max(1);
-    let scale = 1.0 / splits as f64;
-    let max_band = lambdas_by_band.len().saturating_sub(1);
-    let mut sub = vec![0.0; max_idx + 1];
-    sub[0] = (-mu * scale).exp();
-    for n in 1..=max_idx {
-        let hi = n.min(max_band);
-        let mut s = 0.0;
-        for j in 1..=hi {
-            let lam = lambdas_by_band[j] * scale;
-            if lam > 0.0 {
-                s += (j as f64) * lam * sub[n - j];
-            }
-        }
-        sub[n] = s / (n as f64);
-    }
-    let mut acc = sub.clone();
-    for _ in 1..splits {
-        acc = convolve_truncated(&acc, &sub, max_idx);
-    }
-    acc
+// With total PGF G, sector intensity polynomial A and relative variance v,
+// Q = G / (1 + v (A(1) - A)) is the PGF with that sector's Gamma shape
+// increased by one. The Poisson case v = 0 gives Q = G.
+struct PanjerSector {
+    bands: Vec<(usize, Coeff)>,
+    variance: f64,
+    denominator: Coeff,
+    q: Vec<Coeff>,
 }
 
-fn panjer_gamma_sector(mus_by_band: &[f64], rel_var: f64, max_idx: usize) -> (Vec<f64>, Vec<f64>) {
-    let mu: f64 = mus_by_band.iter().sum();
-    if mu <= 0.0 {
-        let mut g = vec![0.0; max_idx + 1];
-        g[0] = 1.0;
-        let mut h = vec![0.0; max_idx + 1];
-        h[0] = 1.0;
-        return (g, h);
-    }
-    let alpha = 1.0 / rel_var;
-    let denom = 1.0 + rel_var * mu;
-    let max_band = mus_by_band.len().saturating_sub(1);
-    let mut r = vec![0.0; max_band + 1];
-    for j in 1..=max_band {
-        r[j] = (rel_var * mus_by_band[j]) / denom;
-    }
-    // Auxiliary geometric series H_k(z) = (1 / (1 + v_k mu_k)) / (1 - sum_j r_{k,j} z^j)
-    // used for exact conditional PGF obligor risk contributions.
-    let mut h = vec![0.0; max_idx + 1];
-    h[0] = 1.0 / denom;
-    for n in 1..=max_idx {
-        let hi = n.min(max_band);
-        let mut s = 0.0;
-        for j in 1..=hi {
-            if r[j] > 0.0 {
-                s += r[j] * h[n - j];
-            }
+impl PanjerSector {
+    fn new(rates: &[Coeff], variance: f64, log_p0: &mut Coeff) -> Self {
+        let bands: Vec<_> = rates
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, r)| !r.is_zero())
+            .collect();
+        let mu = bands.iter().fold(Coeff::ZERO, |s, &(_, r)| s + r);
+        *log_p0 = *log_p0
+            - if variance == 0.0 {
+                mu
+            } else {
+                scaled_ln_1p(mu * variance) / variance
+            };
+        Self {
+            bands,
+            variance,
+            denominator: Coeff::from_f64(1.0) + mu * variance,
+            q: Vec::new(),
         }
-        h[n] = s;
     }
 
-    let log_inv_g0 = alpha * (rel_var * mu).ln_1p();
-    let splits = ((log_inv_g0 / 250.0).ceil() as usize).max(1);
-    let alpha_sub = alpha / splits as f64;
-    let mut sub = vec![0.0; max_idx + 1];
-    sub[0] = (-log_inv_g0 / splits as f64).exp();
-    for n in 1..=max_idx {
-        let hi = n.min(max_band);
-        let nf = n as f64;
-        let mut s = 0.0;
-        for j in 1..=hi {
-            if r[j] > 0.0 {
-                let jf = j as f64;
-                s += ((nf - jf + alpha_sub * jf) / nf) * r[j] * sub[n - j];
-            }
+    fn into_probabilities(self) -> ProbabilitySeries {
+        let mut tail = Coeff::from_f64(1.0);
+        let mut exceedance = Vec::with_capacity(self.q.len());
+        for &p in &self.q {
+            tail = tail - p;
+            exceedance.push(tail.to_f64().max(0.0));
         }
-        sub[n] = s;
+        ProbabilitySeries {
+            mass: self.q,
+            exceedance,
+        }
     }
-    let mut g = sub.clone();
-    for _ in 1..splits {
-        g = convolve_truncated(&g, &sub, max_idx);
+}
+
+// G' = sum_k A'_k Q_k. The two coefficient recurrences have only
+// nonnegative terms and touch each occupied band once per grid point.
+fn panjer_distribution(
+    sectors: &mut [PanjerSector],
+    mut log_p0: Coeff,
+    mut max_idx: usize,
+    tolerance: f64,
+) -> Result<Vec<f64>, CreditError> {
+    // Stay in the double-double range of scaled_exp even for large pools.
+    let mut halvings = 0;
+    while log_p0.to_f64() < -10_000.0 {
+        log_p0 = log_p0.scale_exp2(-1);
+        halvings += 1;
     }
-    (g, h)
+    let mut p0 = scaled_exp(log_p0);
+    for _ in 0..halvings {
+        p0 = p0 * p0;
+    }
+    let mut cumulative = Coeff::ZERO;
+    let mut cdf = Vec::new();
+    loop {
+        if max_idx > 262_144 {
+            return Err(CreditError::Solver(
+                "CreditRisk+ grid exceeded maximum bucket cap".into(),
+            ));
+        }
+        for n in cdf.len()..=max_idx {
+            let mut derivative = Coeff::ZERO;
+            for sector in &mut *sectors {
+                let mut rate_sum = Coeff::ZERO;
+                for &(j, rate) in &sector.bands {
+                    if j > n {
+                        break;
+                    }
+                    let term = sector.q[n - j] * rate;
+                    derivative = derivative + term * j as f64;
+                    rate_sum = rate_sum + term;
+                }
+                sector.q.push(rate_sum * sector.variance);
+            }
+            let p = if n == 0 { p0 } else { derivative / n as f64 };
+            for sector in &mut *sectors {
+                sector.q[n] = if sector.variance == 0.0 {
+                    p
+                } else {
+                    (p + sector.q[n]) / sector.denominator
+                };
+            }
+            cumulative = cumulative + p;
+            cdf.push(cumulative.to_f64().min(1.0));
+        }
+        if (Coeff::from_f64(1.0) - cumulative).to_f64() <= tolerance {
+            return Ok(cdf);
+        }
+        max_idx *= 2;
+    }
 }
 
 impl CreditRiskPlus {
@@ -281,12 +299,14 @@ impl CreditRiskPlus {
         let u = spec.loss_unit;
         let mut banded_obligors = Vec::with_capacity(spec.obligors.len());
         let mut max_band = 0usize;
-        let mut expected_loss = 0.0;
-        let mut idio_el = 0.0;
-        let mut sector_els = vec![0.0; k_sectors];
-        let mut idio_banded_second = 0.0;
-        let mut sector_banded_second = vec![0.0; k_sectors];
-        let mut unbanded_second = 0.0;
+        // Form rates and moments in loss units. A change of currency can
+        // round a variance to zero even with a representable deviation.
+        let mut expected_loss = Coeff::ZERO;
+        let mut idio_el = Coeff::ZERO;
+        let mut sector_els = vec![Coeff::ZERO; k_sectors];
+        let mut idio_banded_second = Coeff::ZERO;
+        let mut sector_banded_second = vec![Coeff::ZERO; k_sectors];
+        let mut unbanded_second = Coeff::ZERO;
 
         for ob in &spec.obligors {
             if !ob.exposure.is_finite()
@@ -304,161 +324,135 @@ impl CreditRiskPlus {
             if (w_sum - 1.0).abs() > 1e-9 {
                 return Err(CreditError::InvalidInput);
             }
-            let el_a = ob.exposure * ob.default_probability;
-            expected_loss += el_a;
-            idio_el += ob.idiosyncratic_weight * el_a;
-            unbanded_second += ob.exposure * el_a;
-            for k in 0..k_sectors {
-                sector_els[k] += ob.sector_weights[k] * el_a;
-            }
-            let (band, eps) = if el_a == 0.0 {
-                (0usize, 0.0)
+            let exposure = Coeff::from_f64(ob.exposure) / u;
+            let el_a = exposure * ob.default_probability;
+            expected_loss = expected_loss + el_a;
+            idio_el = idio_el + el_a * ob.idiosyncratic_weight;
+            unbanded_second = unbanded_second + exposure * el_a;
+            let (band, eps) = if el_a.is_zero() {
+                (0usize, Coeff::ZERO)
             } else {
-                let nu_f = (ob.exposure / u).round().max(1.0);
-                if nu_f > 1e6 {
+                let nu = (ob.exposure / u).round().max(1.);
+                if nu > 1e6 {
                     return Err(CreditError::InvalidInput);
                 }
-                let nu = nu_f as usize;
-                max_band = max_band.max(nu);
-                (nu, el_a / (nu as f64 * u))
+                max_band = max_band.max(nu as usize);
+                (nu as usize, el_a / nu)
             };
-            let banded_exposure = band as f64 * u;
-            idio_banded_second += ob.idiosyncratic_weight * banded_exposure * el_a;
+            let second = el_a * band as f64;
+            idio_banded_second = idio_banded_second + second * ob.idiosyncratic_weight;
             for k in 0..k_sectors {
-                sector_banded_second[k] += ob.sector_weights[k] * banded_exposure * el_a;
+                sector_els[k] = sector_els[k] + el_a * ob.sector_weights[k];
+                sector_banded_second[k] = sector_banded_second[k] + second * ob.sector_weights[k];
+            }
+            let mut poisson_weight = ob.idiosyncratic_weight;
+            for (w, &v) in ob
+                .sector_weights
+                .iter()
+                .zip(&spec.sector_relative_variances)
+            {
+                if v == 0.0 {
+                    poisson_weight += w;
+                }
             }
             banded_obligors.push(BandedObligor {
                 band,
                 eps,
-                idio_weight: ob.idiosyncratic_weight,
+                poisson_weight,
                 sector_weights: ob.sector_weights.clone(),
             });
         }
 
-        let idiosyncratic_variance = idio_banded_second;
-        let mut sector_variances = vec![0.0; k_sectors];
-        let mut sys_var_extra = 0.0;
+        let money = |x: Coeff| (x * u).to_f64();
+        let variance = |x: Coeff| (x * u * u).to_f64();
+        let mut total = idio_banded_second;
+        let mut sector_variances = Vec::with_capacity(k_sectors);
         for k in 0..k_sectors {
-            let extra = spec.sector_relative_variances[k] * sector_els[k] * sector_els[k];
-            sector_variances[k] = sector_banded_second[k] + extra;
-            sys_var_extra += extra;
+            let extra = sector_els[k] * sector_els[k] * spec.sector_relative_variances[k];
+            let sector = sector_banded_second[k] + extra;
+            sector_variances.push(variance(sector));
+            total = total + sector;
+            unbanded_second = unbanded_second + extra;
         }
-        let banded_variance = idiosyncratic_variance + sector_variances.iter().sum::<f64>();
-        let analytical_variance = unbanded_second + sys_var_extra;
-        let std_dev = banded_variance.sqrt();
-
-        let mut marginal_std_dev_contributions = Vec::with_capacity(spec.obligors.len());
-        for (ob, bo) in spec.obligors.iter().zip(&banded_obligors) {
-            if std_dev == 0.0 {
-                marginal_std_dev_contributions.push(0.0);
-            } else {
-                let el_a = ob.exposure * ob.default_probability;
-                let mut cov_a = (bo.band as f64 * u) * el_a;
+        let banded_variance = variance(total);
+        let analytical_variance = variance(unbanded_second);
+        if !banded_variance.is_finite() || !analytical_variance.is_finite() {
+            return Err(CreditError::InvalidInput);
+        }
+        let sd_units = scaled_sqrt(total);
+        let marginal_std_dev_contributions = banded_obligors
+            .iter()
+            .map(|ob| {
+                if sd_units.is_zero() {
+                    return 0.;
+                }
+                let el = ob.eps * ob.band as f64;
+                let mut cov = el * ob.band as f64;
                 for k in 0..k_sectors {
-                    cov_a += el_a
-                        * ob.sector_weights[k]
-                        * spec.sector_relative_variances[k]
-                        * sector_els[k];
+                    cov = cov
+                        + el * ob.sector_weights[k]
+                            * spec.sector_relative_variances[k]
+                            * sector_els[k];
                 }
-                marginal_std_dev_contributions.push(cov_a / std_dev);
-            }
-        }
+                money(cov / sd_units)
+            })
+            .collect();
 
-        // Accumulate per-band intensities for Poisson (idiosyncratic + zero-variance sectors)
-        // and strictly positive-variance Gamma sectors.
-        let mut poisson_lambdas = vec![0.0; max_band + 1];
-        let mut gamma_sector_mus: Vec<(usize, f64, Vec<f64>)> = Vec::new();
-        for bo in &banded_obligors {
-            if bo.band == 0 || bo.eps == 0.0 {
-                continue;
-            }
-            let mut w_pois = bo.idio_weight;
-            for k in 0..k_sectors {
-                if spec.sector_relative_variances[k] == 0.0 {
-                    w_pois += bo.sector_weights[k];
-                }
-            }
-            poisson_lambdas[bo.band] += w_pois * bo.eps;
-        }
-        for k in 0..k_sectors {
-            let vk = spec.sector_relative_variances[k];
-            if vk > 0.0 {
-                let mut mus = vec![0.0; max_band + 1];
-                let mut any = false;
-                for bo in &banded_obligors {
-                    if bo.band > 0 && bo.sector_weights[k] > 0.0 && bo.eps > 0.0 {
-                        mus[bo.band] += bo.sector_weights[k] * bo.eps;
-                        any = true;
-                    }
-                }
-                if any {
-                    gamma_sector_mus.push((k, vk, mus));
-                }
-            }
-        }
-
-        // Choose grid upper index M adaptively until `1 - total_mass <= tail_tolerance`.
-        let mean_units = expected_loss / u;
-        let sd_units = std_dev / u;
-        let mut max_idx = if expected_loss == 0.0 {
+        let max_idx = if expected_loss.is_zero() {
             0usize
         } else {
-            ((mean_units + 24.0 * sd_units + 32.0 * max_band.max(1) as f64).ceil() as usize)
+            ((expected_loss.to_f64() + 24. * sd_units.to_f64() + 32. * max_band.max(1) as f64)
+                .ceil() as usize)
                 .max(max_band * 4)
                 .max(32)
         };
-
-        let (probs, active_gamma_q) = loop {
-            if max_idx > 262_144 {
-                return Err(CreditError::Solver(
-                    "CreditRisk+ grid exceeded maximum bucket cap".into(),
-                ));
-            }
-            let mut dist = panjer_poisson_sector(&poisson_lambdas, max_idx);
-            let mut hs = Vec::with_capacity(gamma_sector_mus.len());
-            for &(k, vk, ref mus) in &gamma_sector_mus {
-                let (gk, hk) = panjer_gamma_sector(mus, vk, max_idx);
-                dist = convolve_truncated(&dist, &gk, max_idx);
-                hs.push((k, hk));
-            }
-            let mass: f64 = dist.iter().sum();
-            if 1.0 - mass <= spec.tail_tolerance || expected_loss == 0.0 {
-                let q_series: Vec<(usize, Vec<f64>)> = hs
-                    .into_iter()
-                    .map(|(k, hk)| (k, convolve_truncated(&dist, &hk, max_idx)))
-                    .collect();
-                break (dist, q_series);
-            }
-            max_idx *= 2;
-        };
-
-        let len = probs.len();
-        let loss_levels: Vec<f64> = (0..len).map(|n| n as f64 * u).collect();
-        let mut cumulative_probabilities = Vec::with_capacity(len);
-        let mut cum = 0.0;
-        for &p in &probs {
-            cum += p;
-            cumulative_probabilities.push(cum.min(1.0));
+        // A zero-variance Gamma sector is another Poisson component.
+        let mut rates = vec![Coeff::ZERO; max_band + 1];
+        for ob in &banded_obligors {
+            rates[ob.band] = rates[ob.band] + ob.eps * ob.poisson_weight;
         }
-        let total_mass = probs.iter().sum();
+        let mut log_p0 = Coeff::ZERO;
+        let mut sectors = vec![PanjerSector::new(&rates, 0.0, &mut log_p0)];
+        let mut gamma_indices = Vec::new();
+        for (k, &v) in spec.sector_relative_variances.iter().enumerate() {
+            if v > 0.0 && !sector_els[k].is_zero() {
+                rates.fill(Coeff::ZERO);
+                for ob in &banded_obligors {
+                    rates[ob.band] = rates[ob.band] + ob.eps * ob.sector_weights[k];
+                }
+                sectors.push(PanjerSector::new(&rates, v, &mut log_p0));
+                gamma_indices.push(k);
+            }
+        }
+        let cumulative_probabilities =
+            panjer_distribution(&mut sectors, log_p0, max_idx, spec.tail_tolerance)?;
+        let total_mass = cumulative_probabilities[cumulative_probabilities.len() - 1];
+        let mut series = sectors.into_iter().map(PanjerSector::into_probabilities);
+        let portfolio = series.next().expect("Poisson sector is always present");
+        let active_gamma_sectors = gamma_indices.into_iter().zip(series).collect();
+        let loss_levels: Vec<f64> = (0..portfolio.mass.len()).map(|n| n as f64 * u).collect();
+        if !loss_levels[loss_levels.len() - 1].is_finite() {
+            return Err(CreditError::InvalidInput);
+        }
 
         Ok(Self {
             loss_unit: u,
             loss_levels,
-            probabilities: probs,
+            probabilities: portfolio.mass.iter().map(|p| p.to_f64()).collect(),
+            portfolio,
             cumulative_probabilities,
             total_mass,
-            expected_loss,
-            idiosyncratic_expected_loss: idio_el,
-            sector_expected_losses: sector_els,
+            expected_loss: money(expected_loss),
+            idiosyncratic_expected_loss: money(idio_el),
+            sector_expected_losses: sector_els.into_iter().map(money).collect(),
             banded_variance,
             analytical_variance,
-            idiosyncratic_variance,
+            idiosyncratic_variance: variance(idio_banded_second),
             sector_variances,
-            std_dev,
+            std_dev: money(sd_units),
             marginal_std_dev_contributions,
             banded_obligors,
-            active_gamma_sectors: active_gamma_q,
+            active_gamma_sectors,
         })
     }
 
@@ -479,7 +473,7 @@ impl CreditRiskPlus {
             .zip(&self.probabilities)
             .map(|(&x, &p)| {
                 let d = x - m;
-                d * d * p
+                d * (d * p)
             })
             .sum()
     }
@@ -488,33 +482,35 @@ impl CreditRiskPlus {
         if !confidence.is_finite() || !(0.0..1.0).contains(&confidence) {
             return Err(CreditError::InvalidInput);
         }
-        if confidence == 0.0 {
-            return Ok(0);
+        let idx = if confidence < 0.5 {
+            self.cumulative_probabilities
+                .partition_point(|&c| c < confidence)
+        } else {
+            self.portfolio
+                .exceedance
+                .partition_point(|&p| p > 1.0 - confidence)
+        };
+        if idx == self.loss_levels.len() {
+            return Err(CreditError::Solver(
+                "CreditRisk+ quantile exceeds captured distribution".into(),
+            ));
         }
-        let idx = self
-            .cumulative_probabilities
-            .partition_point(|&c| c < confidence)
-            .min(self.loss_levels.len() - 1);
         Ok(idx)
     }
 
     /// Discrete Value-at-Risk `VaR_\alpha(L) = \min \{ n u : P(L <= n u) >= \alpha \}`.
+    /// Returns a solver error if the requested quantile lies beyond the computed grid.
     pub fn var(&self, confidence: f64) -> Result<f64, CreditError> {
         Ok(self.loss_levels[self.quantile_bucket(confidence)?])
     }
 
-    /// Coherent discrete Expected Shortfall (CVaR) at confidence level `\alpha \in (0, 1)`.
+    /// Coherent discrete Expected Shortfall at confidence level `alpha in [0, 1)`.
+    /// Only the VaR bucket needs to be on the grid, even for heavy Gamma tails.
     pub fn expected_shortfall(&self, confidence: f64) -> Result<f64, CreditError> {
-        let idx = self.quantile_bucket(confidence)?;
-        let atom_excess = (self.cumulative_probabilities[idx] - confidence).max(0.0);
-        let mut tail_sum = atom_excess * self.loss_levels[idx];
-        for n in (idx + 1)..self.loss_levels.len() {
-            tail_sum += self.probabilities[n] * self.loss_levels[n];
-        }
-        // Account conservatively for any residual mass beyond M at the grid cap.
-        let uncaptured = (1.0 - self.total_mass).max(0.0);
-        tail_sum += uncaptured * self.loss_levels[self.loss_levels.len() - 1];
-        Ok(tail_sum / (1.0 - confidence))
+        Ok(self
+            .marginal_es_contributions(confidence)?
+            .into_iter()
+            .sum())
     }
 
     /// Exact conditional expected obligor losses `E[L_A | L = bucket * u]`, satisfying
@@ -523,87 +519,56 @@ impl CreditRiskPlus {
         &self,
         bucket: usize,
     ) -> Result<Vec<f64>, CreditError> {
-        if bucket >= self.probabilities.len() {
-            return Err(CreditError::InvalidInput);
-        }
-        let pn = self.probabilities[bucket];
-        if bucket == 0 || pn == 0.0 {
+        let &p = self
+            .portfolio
+            .mass
+            .get(bucket)
+            .ok_or(CreditError::InvalidInput)?;
+        if bucket == 0 || p.is_zero() {
             return Ok(vec![0.0; self.banded_obligors.len()]);
         }
-        let mut active_sector_mask = vec![false; self.sector_expected_losses.len()];
-        for &(k, _) in &self.active_gamma_sectors {
-            active_sector_mask[k] = true;
-        }
-        let mut out = Vec::with_capacity(self.banded_obligors.len());
-        for bo in &self.banded_obligors {
-            if bo.band == 0 || bo.eps == 0.0 || bucket < bo.band {
-                out.push(0.0);
-                continue;
-            }
-            let shift = bucket - bo.band;
-            let mut w_pois = bo.idio_weight;
-            for (k, &is_gamma) in active_sector_mask.iter().enumerate() {
-                if !is_gamma {
-                    w_pois += bo.sector_weights[k];
-                }
-            }
-            let mut numer = w_pois * bo.eps * self.probabilities[shift];
-            for &(k, ref qk) in &self.active_gamma_sectors {
-                let wk = bo.sector_weights[k];
-                if wk > 0.0 {
-                    numer += wk * bo.eps * qk[shift];
-                }
-            }
-            out.push((bo.band as f64 * self.loss_unit) * numer / pn);
-        }
-        Ok(out)
+        Ok(self.allocate(bucket, p, None))
     }
 
-    /// Exact Euler Expected-Shortfall risk contributions `RC_A^{ES_\alpha}` satisfying
-    /// `\sum_A RC_A^{ES_\alpha} = expected_shortfall(\alpha)` (up to `tail_tolerance`).
+    /// Exact Euler Expected-Shortfall contributions, including the fractional VaR atom.
     pub fn marginal_es_contributions(&self, confidence: f64) -> Result<Vec<f64>, CreditError> {
         let idx = self.quantile_bucket(confidence)?;
-        let n_ob = self.banded_obligors.len();
-        let mut active_sector_mask = vec![false; self.sector_expected_losses.len()];
-        for &(k, _) in &self.active_gamma_sectors {
-            active_sector_mask[k] = true;
-        }
-        let atom_weight = if self.probabilities[idx] > 0.0 {
-            (self.cumulative_probabilities[idx] - confidence).max(0.0) / self.probabilities[idx]
+        let tail = 1.0 - confidence;
+        let atom = if self.probabilities[idx] > 0.0 {
+            ((tail - self.portfolio.exceedance[idx]) / self.probabilities[idx]).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let len = self.probabilities.len();
-        let mut contribs = vec![0.0; n_ob];
-        for (a, bo) in self.banded_obligors.iter().enumerate() {
-            if bo.band == 0 || bo.eps == 0.0 {
-                continue;
-            }
-            let mut w_pois = bo.idio_weight;
-            for (k, &is_gamma) in active_sector_mask.iter().enumerate() {
-                if !is_gamma {
-                    w_pois += bo.sector_weights[k];
-                }
-            }
-            let start = idx.max(bo.band);
-            let mut numer_sum = 0.0;
-            for n in start..len {
-                let mult = if n == idx { atom_weight } else { 1.0 };
-                if mult == 0.0 {
-                    continue;
-                }
-                let shift = n - bo.band;
-                let mut joint = w_pois * bo.eps * self.probabilities[shift];
-                for &(k, ref qk) in &self.active_gamma_sectors {
-                    let wk = bo.sector_weights[k];
-                    if wk > 0.0 {
-                        joint += wk * bo.eps * qk[shift];
+        Ok(self.allocate(idx, Coeff::from_f64(tail), Some(atom)))
+    }
+
+    // Kurth & Tasche (2002), equations 13, 16 and 18. Each obligor shifts
+    // its weighted PGFs by one exposure band. Tail probabilities follow from
+    // finite CDFs up to the quantile, so no mass is parked at the grid cap.
+    fn allocate(&self, bucket: usize, divisor: Coeff, tail_atom: Option<f64>) -> Vec<f64> {
+        self.banded_obligors
+            .iter()
+            .map(|ob| {
+                let el = ob.eps * (ob.band as f64 * self.loss_unit);
+                let Some(shift) = bucket.checked_sub(ob.band) else {
+                    return if tail_atom.is_some() {
+                        (el / divisor).to_f64()
+                    } else {
+                        0.0
+                    };
+                };
+                let probability = |series: &ProbabilitySeries| match tail_atom {
+                    Some(atom) => {
+                        Coeff::from_f64(series.exceedance[shift]) + series.mass[shift] * atom
                     }
+                    None => series.mass[shift],
+                };
+                let mut p = probability(&self.portfolio) * ob.poisson_weight;
+                for (k, sector) in &self.active_gamma_sectors {
+                    p = p + probability(sector) * ob.sector_weights[*k];
                 }
-                numer_sum += mult * joint;
-            }
-            contribs[a] = (bo.band as f64 * self.loss_unit) * numer_sum / (1.0 - confidence);
-        }
-        Ok(contribs)
+                (el * p / divisor).to_f64()
+            })
+            .collect()
     }
 }

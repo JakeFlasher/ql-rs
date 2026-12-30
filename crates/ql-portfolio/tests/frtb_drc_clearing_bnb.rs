@@ -223,6 +223,42 @@ fn base_fixture_2q() -> FrtbDrcClearingBnbSpec<2> {
 }
 
 #[test]
+fn same_risk_weight_and_extreme_hedges_preserve_leaf_charges_and_enclosures() {
+    for (long, short, charge) in [(1e22, 1e42, 6.0), (1e308, 1e308, 3e306)] {
+        let mut s = base_fixture_2q();
+        for q in &mut s.context.quotes {
+            q.unit = 1.0;
+        }
+        for (i, p) in s.drc.positions.iter_mut().enumerate() {
+            p.credit_quality = FrtbDrcCreditQuality::Bbb;
+            p.maturity_years = 1.;
+            p.instrument = FrtbDrcInstrumentKind::CashEquity {
+                is_long: i == 0,
+                market_value: if i == 0 { long } else { short },
+                quarter_year_horizon: false,
+            };
+        }
+        s.axes.quote_hedges.truncate(1);
+        s.axes.routes.truncate(1);
+        s.axes.books.truncate(1);
+        s.axes.compression_lots.truncate(1);
+        s.axes.drc_hedge_overlays.truncate(1);
+        s.drc_overlays.truncate(1);
+        let prepared = prepare_frtb_drc_clearing_bnb(&s).unwrap();
+        let ex = solve_frtb_drc_clearing_exhaustive(&prepared, usize::MAX).unwrap();
+        let bnb = solve_frtb_drc_clearing_bnb(&prepared, usize::MAX).unwrap();
+        let winner = bnb.winner.as_ref().unwrap();
+        assert!((winner.drc.total_drc.val / charge - 1.).abs() < 1e-13);
+        assert!(winner.drc_enclosure.contains(winner.drc.total_drc.val));
+        assert!(
+            compare_frtb_drc_clearing_reports(&ex, &bnb)
+                .unwrap()
+                .financial_bits_equal
+        );
+    }
+}
+
+#[test]
 fn mar22_11_convertible_bond_option_stripping_changes_optimal_hedge_and_route() {
     // Deep ITM SeniorDebt CB: face=100, dirty=145, conversion_option=55 (maturity 1Y, Bb RW=15%).
     // MAR22.11 stripped floor = 90 -> mtm_pnl = -10 -> raw_jtd = 0.75*100 - 10 = 65.0.
@@ -571,6 +607,13 @@ fn nfra_order4_annex14_sovereign_zero_rw_exemption_vs_basel_mar22_rejection() {
     let parity = compare_frtb_drc_clearing_reports(&ex_nfra, &bnb_nfra).unwrap();
     assert_eq!(parity.parity_diff, 0.0);
     assert!(parity.financial_bits_equal);
+    let mut relabeled = bnb_nfra.clone();
+    relabeled.winner.as_mut().unwrap().sbm.profile = FrtbSbmRegulatoryProfile::BaselMar21;
+    assert!(
+        !compare_frtb_drc_clearing_reports(&ex_nfra, &relabeled)
+            .unwrap()
+            .financial_bits_equal
+    );
     let w_nfra = bnb_nfra.winner.as_ref().unwrap();
     assert_eq!(w_nfra.decision.overlay_id, "no-sov-cds");
     assert_eq!(w_nfra.drc.obligors[0].default_risk_weight, 0.0);
@@ -606,6 +649,25 @@ fn nfra_order4_annex14_sovereign_zero_rw_exemption_vs_basel_mar22_rejection() {
         err_ov,
         FrtbDrcClearingBnbError::InvalidInput(ref msg) if msg.contains("InvalidSovereignExemption")
     ));
+}
+
+#[test]
+fn capital_cap_is_inclusive_at_the_exact_leaf_charge() {
+    let mut s = base_fixture_2q();
+    s.axes.routes = vec![QccpClearingFrtbRoute::Qccp];
+    let p = prepare_frtb_drc_clearing_bnb(&s).unwrap();
+    let w = evaluate_frtb_drc_clearing_decision(&p, 0).unwrap().unwrap();
+    let charge = w.qccp_capital.unwrap().val;
+    for (cap, feasible) in [(charge, true), (charge.next_down(), false)] {
+        s.capital_cap = Some(cap);
+        let p = prepare_frtb_drc_clearing_bnb(&s).unwrap();
+        let leaf = evaluate_frtb_drc_clearing_decision(&p, 0).unwrap();
+        let ex = solve_frtb_drc_clearing_exhaustive(&p, 1).unwrap();
+        let bnb = solve_frtb_drc_clearing_bnb(&p, 1).unwrap();
+        assert_eq!(leaf.is_some(), feasible);
+        assert_eq!(ex.winner.is_some(), feasible);
+        assert_eq!(bnb.winner.is_some(), feasible);
+    }
 }
 
 #[test]
@@ -1372,4 +1434,63 @@ fn twenty_four_quote_1536_candidate_topology_parity_pruning_and_stack_safety() {
         .unwrap();
 
     handle.join().unwrap();
+}
+
+#[test]
+fn drc_certificate_reconciles_winner_and_market_capital() {
+    let grid = prepare_frtb_drc_clearing_bnb(&base_fixture_2q()).unwrap();
+    let report = solve_frtb_drc_clearing_bnb(&grid, usize::MAX).unwrap();
+    compare_frtb_drc_clearing_reports(&report, &report).unwrap();
+    for case in 0..4 {
+        let mut bad = report.clone();
+        let winner = bad.winner.as_mut().unwrap();
+        match case {
+            0 => winner.decision.rank = bad.full_cardinality,
+            1 => winner.sbm.rrao.total.val += 1.,
+            2 => winner.decision.quote_hedge_coordinates.clear(),
+            _ => winner.drc_gross_long_jtd.val += 1.,
+        }
+        assert!(
+            compare_frtb_drc_clearing_reports(&bad, &bad).is_err(),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn finite_credit_mark_and_quote_cost_survive_an_extreme_raw_quote() {
+    let mut s = base_fixture_2q();
+    s.axes.routes = vec![QccpClearingFrtbRoute::Bilateral];
+    s.axes.books = vec![QccpClearingFrtbBook::Trading];
+    s.axes.compression_lots = vec![0];
+    s.axes.drc_hedge_overlays = vec![0];
+    s.axes.quote_hedges = vec![vec![0., 0.]];
+    s.sbm.buckets.clear();
+    s.sbm.inter_bucket_corr.clear();
+    s.sbm.exotic_residual_notionals.clear();
+    s.sbm.other_residual_notionals.clear();
+    s.drc.positions.truncate(1);
+    s.drc.positions[0].instrument = FrtbDrcInstrumentKind::CashEquity {
+        is_long: true,
+        market_value: 1.,
+        quarter_year_horizon: false,
+    };
+    for q in &mut s.context.quotes {
+        q.raw_value = 0.;
+        q.unit = 1.;
+    }
+    s.context.quotes[0].raw_value = 1e155;
+    let p = prepare_frtb_drc_clearing_bnb(&s).unwrap();
+    let ex = solve_frtb_drc_clearing_exhaustive(&p, usize::MAX).unwrap();
+    let opt = solve_frtb_drc_clearing_bnb(&p, usize::MAX).unwrap();
+    assert!(
+        compare_frtb_drc_clearing_reports(&ex, &opt)
+            .unwrap()
+            .financial_bits_equal
+    );
+    let x = opt.winner.unwrap();
+    // BB equity adds a 15% default charge to the quadratic hedge cost.
+    assert!((x.drc.total_drc.val / 1e304 - 0.15).abs() < 2e-15);
+    assert!((x.objective.val / 1e304 - 1.15).abs() < 2e-15);
+    assert!((x.objective.d2[0][0] / 2e-6 - 1.15).abs() < 2e-15);
 }

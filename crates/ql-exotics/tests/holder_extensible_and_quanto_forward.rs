@@ -119,6 +119,120 @@ fn gauss_legendre_holder_extensible_oracle(
 }
 
 #[test]
+fn holder_adjacent_free_expiries_preserve_the_increment_and_vega() {
+    // At adjacent expiries the difference of the two rounded vanilla marks
+    // can vanish. Use the independent Black time derivative as a control.
+    for (is_call, r) in [(true, 0.), (false, 0.), (true, 0.04), (false, -0.04)] {
+        let c = Dual::<1>::from_value;
+        let s = 0.2;
+        let z = r / s + s * 0.5;
+        let sign = if is_call { 1. } else { -1. };
+        let dt = 1_f64.next_up() - 1.;
+        let result =
+            AnalyticHolderExtensibleOptionEngine::price_details(&HolderExtensibleOptionSpec {
+                spot: c(1.),
+                first_strike: c(1.),
+                second_strike: c(1.),
+                extension_fee: c(0.),
+                first_expiry: c(1.),
+                second_expiry: c(1. + dt),
+                rate: c(r),
+                div_yield: c(0.),
+                vol: Dual::variable(s, 0),
+                is_call,
+            })
+            .unwrap();
+        let theta = 0.5 * s * z.norm_pdf() + sign * r * (-r).exp() * (sign * (z - s)).norm_cdf();
+        let vega = 0.5 * (1. - z * z) * z.norm_pdf();
+        assert_close(
+            result.extension_value.val / dt,
+            theta,
+            2e-14,
+            "one-ulp theta",
+        );
+        assert_close(
+            result.extension_value.d[0] / dt,
+            vega,
+            2e-14,
+            "one-ulp vega",
+        );
+    }
+}
+
+#[test]
+fn holder_paid_extension_preserves_a_small_time_value_and_reports_both_intervals() {
+    // At vanishing volatility the net extension gain in volatility units
+    // is (phi(z)−|z| Phi(−|z|)−0.2)+. Integrate over |z| < 0.492887327206817.
+    for vol in [1e-12, 1e-15, 1e-20, 1e-100] {
+        for is_call in [true, false] {
+            let p =
+                AnalyticHolderExtensibleOptionEngine::price_details(&HolderExtensibleOptionSpec {
+                    spot: 1.,
+                    first_strike: 1.,
+                    second_strike: 1.,
+                    extension_fee: 0.2 * vol,
+                    first_expiry: 1.,
+                    second_expiry: 2.,
+                    rate: 0.,
+                    div_yield: 0.,
+                    vol,
+                    is_call,
+                })
+                .unwrap();
+            assert_close(p.npv / vol, 0.434_331_895_251_685_5, 1e-11, "holder value");
+            assert_close(
+                p.extension_value / vol,
+                0.035_389_614_850_252_78,
+                1e-11,
+                "extension value",
+            );
+            assert_eq!(p.extension_intervals.len(), 1);
+        }
+    }
+    // Negative dividend yield gives disjoint regions separated by early exercise.
+    let tau = (0.25_f64 / 0.45).powi(2);
+    let q = -1.2_f64.ln() / tau;
+    for unit in [1e-180, 1., 1e180] {
+        let p = AnalyticHolderExtensibleOptionEngine::price_details(&HolderExtensibleOptionSpec {
+            spot: 100. * q.exp() * unit,
+            first_strike: 100. * unit,
+            second_strike: 130. * unit,
+            extension_fee: 4. * unit,
+            first_expiry: 1.,
+            second_expiry: 1. + tau,
+            rate: 0.,
+            div_yield: q,
+            vol: 0.45,
+            is_call: true,
+        })
+        .unwrap();
+        assert_eq!(p.extension_intervals.len(), 2);
+        let [(a, b), (c, d)] = p.extension_intervals[..] else {
+            unreachable!()
+        };
+        assert_eq!(d, f64::INFINITY);
+        for (k, z) in [
+            (a, -0.003_393_690_858_4),
+            (b, 0.440_420_699_287_8),
+            (c, 1.358_023_798_609_9),
+        ] {
+            assert_close(
+                k / unit,
+                100. * (0.45_f64 * (z - 0.225)).exp(),
+                2e-10,
+                "extension endpoint",
+            );
+        }
+        assert_close(
+            p.npv / unit,
+            18.816_261_723_416_43,
+            2e-10,
+            "two extension regions",
+        );
+    }
+}
+
+#[test]
 fn holder_extensible_quantlib_benchmark_all_regimes_and_gauss_legendre_oracle() {
     // 1) QuantLib / Haug / Longstaff Call benchmark (`testAnalyticHolderExtensibleOptionEngine`):
     let ql_bench = HolderExtensibleOptionSpec {
@@ -323,6 +437,125 @@ fn holder_extensible_quantlib_benchmark_all_regimes_and_gauss_legendre_oracle() 
 }
 
 #[test]
+fn holder_free_extension_retains_second_expiry_vega_at_low_volatility() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    for is_call in [true, false] {
+        for vol in [1e-200, 1e-16, 1e-13, 1e-12] {
+            let price = try_price_holder_extensible_option(&HolderExtensibleOptionSpec {
+                spot: c(100.),
+                first_strike: c(100.),
+                second_strike: c(100.),
+                extension_fee: c(0.),
+                first_expiry: c(1.),
+                second_expiry: c(2.),
+                rate: c(0.),
+                div_yield: c(0.),
+                vol: D::variable(vol, 0),
+                is_call,
+            })
+            .unwrap();
+            let vega = 100. / std::f64::consts::PI.sqrt();
+            assert_close(price.d1[0], vega, 1e-12, "second-expiry vega");
+            assert_close(
+                price.d2[0][0] * vol,
+                0.,
+                1e-12,
+                "scaled second-expiry volga",
+            );
+            assert_close(price.val / vol, vega, 1e-12, "second-expiry premium");
+        }
+    }
+}
+
+#[test]
+fn holder_zero_residual_with_active_carry_selects_the_dominant_strike() {
+    type D = Dual<1>;
+    let c = D::from_value;
+    let d0 = Date::from_ymd(2026, 1, 2).unwrap();
+    let d1 = d0.add_days(365);
+    let d2 = d1.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let market = DatedEquityMarket {
+        risk_free: EquityDiscountCurve::from_log_discounts(d0, dc.clone(), vec![(d2, c(0.))])
+            .unwrap(),
+        carry: EquityDiscountCurve::from_log_discounts(
+            d0,
+            dc.clone(),
+            vec![(d1, c(0.)), (d2, D::variable(0., 0))],
+        )
+        .unwrap(),
+        variance: EquityVarianceCurve::new(d0, dc, vec![(d1, c(0.04)), (d2, c(0.04))]).unwrap(),
+    };
+    for (kind, k2) in [(OptionType::Call, 140.), (OptionType::Put, 60.)] {
+        let option =
+            DatedHolderExtensibleOption::new(kind, c(100.), c(k2), c(1.), d1, d2, c(1.)).unwrap();
+        let p = option.price(d0, c(100.), &market).unwrap();
+        assert_eq!(p.npv.into_parts(), p.european_t1_npv.into_parts());
+        assert_eq!(p.npv.d[0], 0.);
+    }
+}
+
+#[test]
+fn same_day_decision_and_reset_start_at_zero_curve_time() {
+    let today = Date::from_ymd(2026, 1, 2).unwrap();
+    let end = today.add_days(360);
+    let flat = FlatYield::new(today, 0., 0.);
+    let holder =
+        DatedHolderExtensibleOption::new(OptionType::Call, 100., 100., 1000., today, end, 1.)
+            .unwrap();
+    let vanilla =
+        DatedForwardVanillaOption::new(1., today, end, true, ForwardVanillaPayout::Standard, 1.)
+            .unwrap();
+    for clock in [DayCounter::Act360IncludeLast, DayCounter::OneDayCounter] {
+        let p = holder
+            .price_with_curves(today, 100., &flat, &flat, &clock, 0.2)
+            .unwrap();
+        assert_eq!(p.npv, 0.);
+        let v = vanilla
+            .price_details(
+                today,
+                100.,
+                &flat,
+                &flat,
+                &clock,
+                ForwardVolSource::Constant(0.2),
+            )
+            .unwrap();
+        let t = clock.year_fraction(today, end, None, None);
+        assert_close(v.forward_variance, 0.04 * t, 1e-15, "same-day reset");
+    }
+}
+
+#[test]
+fn active_zero_first_expiry_signals_the_holder_exercise_boundary() {
+    fn value<T: Real>(first_expiry: T) -> Result<T, HolderExtensibleError> {
+        try_price_holder_extensible_option(&HolderExtensibleOptionSpec {
+            spot: T::from_f64(100.),
+            first_strike: T::from_f64(100.),
+            second_strike: T::from_f64(100.),
+            extension_fee: T::from_f64(25.),
+            first_expiry,
+            second_expiry: T::one(),
+            rate: T::zero(),
+            div_yield: T::zero(),
+            vol: T::from_f64(0.2),
+            is_call: true,
+        })
+    }
+    // At-the-money immediate exercise with a prohibitive fee has a sqrt(t) kink.
+    assert_eq!(value(0.).unwrap(), 0.);
+    assert_eq!(
+        value(Dual::<1>::variable(0., 0)),
+        Err(HolderExtensibleError::BoundaryFailure)
+    );
+    assert_eq!(
+        value(Dual2::<1>::variable(0., 0)),
+        Err(HolderExtensibleError::BoundaryFailure)
+    );
+}
+
+#[test]
 fn holder_extensible_dated_lifecycle_and_dual_dual2_tape_ad() {
     // 1) Full 7-parameter `Dual` and `Dual2` Hessian verification across Call and Put!
     //    Parameters: [spot, K1, K2, A, r, q, vol]
@@ -459,30 +692,78 @@ fn holder_extensible_dated_lifecycle_and_dual_dual2_tape_ad() {
         "DatedHolderExtensibleOption seasoned Lapsed",
     );
 
+    let delayed = dated
+        .with_payment_dates(d1.add_days(2), d2.add_days(2), d2.add_days(5))
+        .unwrap();
+    for (date, status) in [
+        (d1.add_days(1), HolderExtensibleStatus::ExercisedFirst),
+        (d2.add_days(1), HolderExtensibleStatus::Extended),
+    ] {
+        for fixing in [f64::NAN, -1.] {
+            assert!(matches!(
+                delayed.price_seasoned(date, 106., &eq_mkt, status, Some(fixing)),
+                Err(HolderExtensibleError::InvalidInput(_))
+            ));
+        }
+    }
+    let after_cash = d2.add_days(3);
+    let fee = eq_mkt
+        .risk_free
+        .relative_discount(after_cash, delayed.fee_payment)
+        .unwrap();
+    assert_close(
+        delayed
+            .price_seasoned(
+                after_cash,
+                f64::NAN,
+                &eq_mkt,
+                HolderExtensibleStatus::Extended,
+                None,
+            )
+            .unwrap(),
+        -delayed.notional * delayed.extension_fee * fee,
+        1e-13,
+        "only extension fee still owed",
+    );
+
+    let huge = DatedHolderExtensibleOption {
+        notional: f64::MAX,
+        ..delayed
+    };
+    assert_eq!(
+        huge.price(d0, 100., &eq_mkt),
+        Err(HolderExtensibleError::Numerical)
+    );
+    assert_eq!(
+        huge.price_with_curves(d0, 100., &rf_ts, &q_ts, &dc, 0.24),
+        Err(HolderExtensibleError::Numerical)
+    );
+    assert_eq!(
+        huge.price_seasoned(
+            d1.add_days(1),
+            100.,
+            &eq_mkt,
+            HolderExtensibleStatus::ExercisedFirst,
+            Some(120.)
+        ),
+        Err(HolderExtensibleError::Numerical)
+    );
+    let invalid = DatedHolderExtensibleOption {
+        notional: -1.,
+        ..dated
+    };
+    assert!(matches!(
+        invalid.price(d0, 100., &eq_mkt),
+        Err(HolderExtensibleError::InvalidInput(_))
+    ));
+
     // `TapeVar` reverse-mode gradient + `rollback_on_err` + `tape.clear()`:
     let guard = TapeScope::guard();
     let x0 = [100.0, 100.0, 103.0, 1.25, 0.05, 0.02, 0.24];
     let tv: [ql_ad::TapeVar; 7] =
         core::array::from_fn(|i| TapeScope::with_active(|t| t.variable(x0[i])));
 
-    let bad_vol = -tv[6];
-    let len_before = TapeScope::with_active(|t| t.len());
-    let err = try_price_holder_extensible_option(&HolderExtensibleOptionSpec {
-        spot: tv[0],
-        first_strike: tv[1],
-        second_strike: tv[2],
-        extension_fee: tv[3],
-        first_expiry: Real::from_f64(0.5),
-        second_expiry: Real::from_f64(1.0),
-        rate: tv[4],
-        div_yield: tv[5],
-        vol: bad_vol,
-        is_call: true,
-    });
-    assert!(matches!(err, Err(HolderExtensibleError::InvalidInput(_))));
-    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
-
-    let out_tv = try_price_holder_extensible_option(&HolderExtensibleOptionSpec {
+    let spec = HolderExtensibleOptionSpec {
         spot: tv[0],
         first_strike: tv[1],
         second_strike: tv[2],
@@ -493,8 +774,27 @@ fn holder_extensible_dated_lifecycle_and_dual_dual2_tape_ad() {
         div_yield: tv[5],
         vol: tv[6],
         is_call: true,
-    })
-    .unwrap();
+    };
+    let bad_vol = -tv[6];
+    let zero_time = TapeScope::with_active(|t| t.variable(0.));
+    let len_before = TapeScope::with_active(|t| t.len());
+    let err = try_price_holder_extensible_option(&HolderExtensibleOptionSpec {
+        vol: bad_vol,
+        ..spec
+    });
+    assert!(matches!(err, Err(HolderExtensibleError::InvalidInput(_))));
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+    let at_boundary = HolderExtensibleOptionSpec {
+        first_expiry: zero_time,
+        ..spec
+    };
+    assert_eq!(
+        try_price_holder_extensible_option(&at_boundary),
+        Err(HolderExtensibleError::BoundaryFailure)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+    let out_tv = try_price_holder_extensible_option(&spec).unwrap();
     let mut tape: ArenaTape = guard.stop().unwrap();
     let adj = tape.gradient_from(out_tv);
 
@@ -520,6 +820,273 @@ fn holder_extensible_dated_lifecycle_and_dual_dual2_tape_ad() {
         );
     }
     tape.clear();
+}
+
+#[test]
+fn quanto_covariance_requires_overlapping_equity_and_fx_variance() {
+    let d0 = Date::from_ymd(2025, 1, 2).unwrap();
+    let d1 = d0.add_days(180);
+    let d2 = d0.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let flat = FlatYield::new(d0, 0., 0.);
+    let stock = EquityVarianceCurve::new(d0, dc.clone(), vec![(d1, 0.04), (d2, 0.04)]).unwrap();
+    let fx = EquityVarianceCurve::new(d0, dc.clone(), vec![(d1, 0.), (d2, 0.01)]).unwrap();
+    let q =
+        DatedQuantoForwardVanillaOption::new(1., d0, d2, true, ForwardVanillaPayout::Standard, 1.)
+            .unwrap();
+    let out = q
+        .price_details(
+            d0,
+            100.,
+            &flat,
+            &flat,
+            &flat,
+            &dc,
+            ForwardVolSource::VarianceCurve(&stock),
+            ForwardVolSource::VarianceCurve(&fx),
+            0.9,
+        )
+        .unwrap();
+    assert_eq!(out.post_reset_quanto_factor, 1.);
+    assert_close(
+        out.npv,
+        black_scholes_price(100., 100., 0.2, 1., 0., 0., true),
+        1e-12,
+        "disjoint variances",
+    );
+}
+
+#[test]
+fn quanto_surface_and_variance_curve_integrate_on_the_union_of_knots() {
+    let d0 = Date::from_ymd(2025, 1, 2).unwrap();
+    let d1 = d0.add_days(180);
+    let d2 = d0.add_days(360);
+    let dc = DayCounter::Act360;
+    let flat = FlatYield::new(d0, 0., 0.);
+    // Equity volatility changes after 1/4 year and FX volatility after 1/2.
+    let stock = PiecewiseBlackVarianceSurface::from_tenor_slices(
+        100.,
+        &[0.25, 1.],
+        &[100., 100.],
+        &[vec![90., 100., 110.], vec![90., 100., 110.]],
+        &[
+            vec![0.1; 3],
+            vec![(0.25_f64 * 0.01 + 0.75 * 0.09).sqrt(); 3],
+        ],
+        Default::default(),
+    )
+    .unwrap();
+    let fx = EquityVarianceCurve::new(d0, dc.clone(), vec![(d1, 0.02), (d2, 0.025)]).unwrap();
+    let q =
+        DatedQuantoForwardVanillaOption::new(1., d0, d2, true, ForwardVanillaPayout::Standard, 1.)
+            .unwrap();
+    let out = q
+        .price_details(
+            d0,
+            100.,
+            &flat,
+            &flat,
+            &flat,
+            &dc,
+            ForwardVolSource::VolSurface(&stock),
+            ForwardVolSource::VarianceCurve(&fx),
+            -0.5,
+        )
+        .unwrap();
+    let cov = -0.5_f64 * (0.25 * 0.1 * 0.2 + 0.25 * 0.3 * 0.2 + 0.5 * 0.3 * 0.1);
+    assert_close(
+        out.post_reset_quanto_factor,
+        (-cov).exp(),
+        1e-14,
+        "integrated covariance",
+    );
+}
+
+#[test]
+fn dated_surface_and_variance_curve_share_their_own_pillar_dates() {
+    use ql_vol::SurfaceDate;
+    let sd = |year| SurfaceDate::from_ymd(year, 1, 2).unwrap();
+    let d = |year| Date::from_ymd(year, 1, 2).unwrap();
+    let surf = PiecewiseBlackVarianceSurface::from_dated_grid(
+        sd(2025),
+        &[sd(2026), sd(2027)],
+        100.,
+        &[100., 100.],
+        &[90., 100., 110.],
+        &std::array::from_fn::<_, 3, _>(|_| vec![0.1, 0.05_f64.sqrt()]),
+        Default::default(),
+    )
+    .unwrap();
+    let vc = EquityVarianceCurve::new(
+        d(2025),
+        DayCounter::Act365Fixed,
+        vec![(d(2026), 0.01), (d(2027), 0.1)],
+    )
+    .unwrap();
+    for as_of in [d(2025), d(2026)] {
+        let flat = FlatYield::new(as_of, 0., 0.);
+        let plain = DatedForwardVanillaOption::new(
+            1.,
+            as_of,
+            d(2027),
+            true,
+            ForwardVanillaPayout::Standard,
+            1.,
+        )
+        .unwrap();
+        let q = DatedQuantoForwardVanillaOption::new(
+            1.,
+            as_of,
+            d(2027),
+            true,
+            ForwardVanillaPayout::Standard,
+            1.,
+        )
+        .unwrap();
+        for dc in [DayCounter::Act365Fixed, DayCounter::Act360] {
+            let fx = ForwardVolSource::Constant(0.2);
+            let forward = |vol| {
+                plain
+                    .price_details(as_of, 100., &flat, &flat, &dc, vol)
+                    .unwrap()
+            };
+            let quanto = |vol| {
+                q.price_details(as_of, 100., &flat, &flat, &flat, &dc, vol, fx, 0.5)
+                    .unwrap()
+            };
+            let (s, v) = (
+                ForwardVolSource::VolSurface(&surf),
+                ForwardVolSource::VarianceCurve(&vc),
+            );
+            assert_close(
+                forward(s).npv,
+                forward(v).npv,
+                1e-12,
+                "dated surface forward",
+            );
+            assert_close(quanto(s).npv, quanto(v).npv, 1e-12, "dated surface quanto");
+        }
+    }
+    let prior = d(2024);
+    let flat = FlatYield::new(prior, 0., 0.);
+    let option = DatedForwardVanillaOption::new(
+        1.,
+        prior,
+        d(2026),
+        true,
+        ForwardVanillaPayout::Standard,
+        1.,
+    )
+    .unwrap();
+    assert!(matches!(
+        option.price_details(
+            prior,
+            100.,
+            &flat,
+            &flat,
+            &DayCounter::Act365Fixed,
+            ForwardVolSource::VolSurface(&surf)
+        ),
+        Err(ForwardQuantoVanillaError::Surface(_))
+    ));
+}
+
+#[test]
+fn mixed_quanto_covariance_greeks_follow_the_overlap_length() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let d0 = Date::from_ymd(2025, 1, 2).unwrap();
+    let d1 = d0.add_days(180);
+    let expiry = d0.add_days(360);
+    let dc = DayCounter::Act360;
+    let flat = FlatYield::new(d0, c(0.), 0.);
+    let fx_vol = D::variable(0.2, 0);
+    let rho = D::variable(-0.5, 1);
+    let w = fx_vol * fx_vol * 0.5;
+    let fx = EquityVarianceCurve::new(d0, dc.clone(), vec![(d1, w), (expiry, w + 0.005)]).unwrap();
+    let stock = ForwardVolSource::PiecewiseConstant {
+        step_dates: &[d0.add_days(90)],
+        vols: &[c(0.1), c(0.3)],
+    };
+    let q = DatedQuantoForwardVanillaOption::new(
+        c(1.),
+        d0,
+        expiry,
+        true,
+        ForwardVanillaPayout::Standard,
+        c(1.),
+    )
+    .unwrap();
+    let out = q
+        .price_details(
+            d0,
+            c(100.),
+            &flat,
+            &flat,
+            &flat,
+            &dc,
+            stock,
+            ForwardVolSource::VarianceCurve(&fx),
+            rho,
+        )
+        .unwrap();
+    let cov = -out.post_reset_quanto_factor.ln();
+    // Covariance is rho * (0.25 * (0.1 + 0.3) * fx_vol + 0.5 * 0.3 * 0.1).
+    assert_close(cov.d1[0], -0.05, 1e-14, "early FX vol sensitivity");
+    assert_close(cov.d1[1], 0.035, 1e-14, "rho sensitivity");
+    assert_close(cov.d2[0][1], 0.1, 1e-14, "mixed rho and FX vol sensitivity");
+}
+
+#[test]
+fn forward_prices_recheck_public_terms_and_reject_invalid_anchors() {
+    let d0 = Date::from_ymd(2025, 1, 2).unwrap();
+    let reset = d0.add_days(180);
+    let expiry = d0.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let flat = FlatYield::new(d0, 0., 0.);
+    let vol = ForwardVolSource::Constant(0.2);
+    let mut domestic =
+        DatedForwardVanillaOption::new(1., reset, expiry, true, ForwardVanillaPayout::Standard, 1.)
+            .unwrap();
+    domestic.payment_date = reset;
+    assert!(matches!(
+        domestic.price(d0, 100., &flat, &flat, &dc, vol),
+        Err(ForwardQuantoVanillaError::InvalidInput(_))
+    ));
+    let mut quanto = DatedQuantoForwardVanillaOption::new(
+        1.,
+        reset,
+        expiry,
+        true,
+        ForwardVanillaPayout::Performance,
+        1.,
+    )
+    .unwrap();
+    quanto.fixed_fx_rate = -1.;
+    assert!(matches!(
+        quanto.price(d0, 100., &flat, &flat, &flat, &dc, vol, vol, 0.),
+        Err(ForwardQuantoVanillaError::InvalidInput(_))
+    ));
+    quanto.fixed_fx_rate = 1.;
+    let vols = [50., 0.2];
+    let high_pre_reset = ForwardVolSource::PiecewiseConstant {
+        step_dates: &[reset],
+        vols: &vols,
+    };
+    assert!(matches!(
+        quanto.price_details(
+            d0,
+            100.,
+            &flat,
+            &flat,
+            &flat,
+            &dc,
+            high_pre_reset,
+            high_pre_reset,
+            -1.
+        ),
+        Err(ForwardQuantoVanillaError::Numerical)
+    ));
 }
 
 #[test]
@@ -1146,6 +1713,100 @@ fn forward_and_quanto_forward_parity_scaling_surface_2d_mc_and_ad() {
         );
     }
     tape.clear();
+}
+
+#[test]
+fn forward_start_keeps_the_curve_return_below_a_discount_ulp() {
+    let t = Date::from_ymd(2026, 1, 2).unwrap();
+    let clock = DayCounter::Act365Fixed;
+    let r = Dual::<1>::variable(1e-20, 0);
+    let c = Dual::from_value;
+    let funding = FlatYield::new(t, r, 0.);
+    let dividend = FlatYield::new(t, c(0.), 0.);
+    let vol = ForwardVolSource::Constant(c(0.));
+    for reset in [t, t.add_days(73)] {
+        let expiry = reset.add_days(365);
+        let vanilla = DatedForwardVanillaOption::new(
+            c(1.),
+            reset,
+            expiry,
+            true,
+            ForwardVanillaPayout::Standard,
+            c(1e18),
+        )
+        .unwrap();
+        let quanto = DatedQuantoForwardVanillaOption::new(
+            c(1.),
+            reset,
+            expiry,
+            true,
+            ForwardVanillaPayout::Standard,
+            c(1e18),
+        )
+        .unwrap();
+        for price in [
+            vanilla
+                .price(t, c(100.), &funding, &dividend, &clock, vol)
+                .unwrap(),
+            quanto
+                .price(
+                    t,
+                    c(100.),
+                    &funding,
+                    &funding,
+                    &dividend,
+                    &clock,
+                    vol,
+                    vol,
+                    c(0.),
+                )
+                .unwrap(),
+        ] {
+            assert_close(price.val, 1., 1e-14, "small return");
+            assert_close(price.d[0] / 1e20, 1., 1e-14, "small return rho");
+        }
+    }
+}
+
+#[test]
+fn forward_positive_volatility_keeps_vega_when_variance_underflows() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let d0 = Date::from_ymd(2026, 1, 2).unwrap();
+    let dc = DayCounter::Act360;
+    let flat = FlatYield::new(d0, c(0.), 0.);
+    let option = DatedForwardVanillaOption::new(
+        c(1.),
+        d0,
+        d0.add_days(360),
+        true,
+        ForwardVanillaPayout::Standard,
+        c(1.),
+    )
+    .unwrap();
+    let v = 1e-200;
+    let eval = |source| {
+        option
+            .price(d0, c(100.), &flat, &flat, &dc, source)
+            .unwrap()
+    };
+    let vol = [D::variable(v, 0), D::variable(v, 1)];
+    let constant = eval(ForwardVolSource::Constant(vol[0]));
+    let vega = 100. / std::f64::consts::TAU.sqrt();
+    assert_close(constant.val / v, vega, 1e-12, "constant premium");
+    assert_close(constant.d1[0], vega, 1e-12, "constant vega");
+    let split = eval(ForwardVolSource::PiecewiseConstant {
+        step_dates: &[d0.add_days(180)],
+        vols: &vol,
+    });
+    assert_close(split.val / v, vega, 1e-12, "split premium");
+    assert_close(split.d1[1], 0.5 * vega, 1e-12, "one-period vega");
+    assert_close(
+        split.d2[0][1] * v,
+        -0.25 * vega,
+        1e-12,
+        "scaled mixed volga",
+    );
 }
 
 #[test]

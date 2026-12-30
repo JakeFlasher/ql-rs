@@ -40,6 +40,7 @@ pub use exercise_cash::{
     MarketExerciseRight, MarketExerciseSettlement, MarketExerciseSwap, MarketExerciseTerms,
 };
 pub use factors::factor_reduced_root;
+pub(crate) use factors::{correlation_min_eigenvalue, hedge_deviation};
 pub use grid::{
     BondMeasure, ForwardEvolution, SwapRateEvolution, TenorEvolution, TenorEvolutionGrid,
 };
@@ -82,7 +83,7 @@ pub enum MarketModelError {
 
 // Keep the fused primal when a negative rate nearly cancels principal.
 // Real::mul_add need not be fused for a differentiated scalar.
-fn accrual_factor<T: Real>(f: T, tau: f64) -> T {
+pub(crate) fn accrual_factor<T: Real>(f: T, tau: f64) -> T {
     let gross = f.val().mul_add(tau, 1.0);
     if gross.abs() < 0.5 {
         (f - f.val()) * tau + gross

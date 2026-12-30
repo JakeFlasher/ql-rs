@@ -8,7 +8,7 @@
 //! 4. Full `<T: Real>` (`Dual`, `Dual2`, `TapeVar`) first- and second-order AD parity vs central FD,
 //!    plus `TapeScope::rollback_on_err` zero-leak hygiene across early and mid-computation error paths.
 
-use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+use ql_ad::{Dual, Dual2, Jet1, Real, TapeScope, TapeVar};
 use ql_math::{PhiloxRng, inv_norm_cdf_f64};
 use ql_xva::{
     ApcTool, FhsCcpMarginConfig, FhsCcpMarginModel, FhsMarginError, FhsScalingMode, GarchInitMode,
@@ -26,10 +26,14 @@ fn finite_margin_averages_and_relative_changes_survive_extreme_scales() {
         (&[-m, -m][..], -m),
         (&[m, m, -m, -m][..], 0.),
         (&[10., 12., 15.][..], 37. / 3.),
+        (&[1e17, 1., -1e17][..], 1. / 3.),
     ] {
         let metrics = procyclicality_metrics(margins, &[]).unwrap();
         assert_eq!(metrics.average_margin, expected);
     }
+    let flat = procyclicality_metrics(&[-m, -m], &[]).unwrap();
+    assert_eq!(flat.peak_to_trough_ratio, 1.);
+    assert_eq!(flat.max_1d_relative_increase, Some(0.));
     assert_eq!(max_n_day_relative_increase(&[m, -m], 1), Some(-2.));
     assert_eq!(
         max_n_day_relative_increase(&[0., m], 1),
@@ -75,6 +79,39 @@ fn tied_margins_preserve_subgradients_and_small_positive_smoothing() {
         0.,
         "tie marginal curvature",
     );
+}
+
+#[test]
+fn positive_floor_ties_keep_nested_curvature() {
+    // Differentiate h(x,1) at x=1 with the second operand held fixed.
+    let x = Jet1::<_>::variable(Dual2::<1>::variable(1., 0));
+    let y = Jet1::<_>::constant(Dual2::from_value(1.));
+    for eps in [0.2, 1e-100] {
+        let h =
+            smooth_homogeneous_max(Jet1::<_>::variable(x), Jet1::<_>::constant(y), eps).unwrap();
+        let curvature = (1. - eps * eps) / (4. * eps);
+        assert_close(
+            h.dv.dv.d1[0],
+            -1.5 * curvature,
+            1e-14,
+            0.,
+            "third derivative",
+        );
+        assert_close(
+            h.dv.dv.d2[0][0],
+            3. * curvature * (1. - curvature / eps),
+            1e-14,
+            0.,
+            "fourth derivative",
+        );
+    }
+    // With both price and epsilon at s, a seed of s leaves curvature
+    // (1-s²)/4 even if the unscaled square root is unrepresentable.
+    let s = 1e-250;
+    let a = Dual2::<1>::variable(1., 0) * s;
+    let b = Dual2::<1>::from_value(s);
+    let h = smooth_homogeneous_max(a, b, s).unwrap();
+    assert_eq!(h.d2, [[0.25]]);
 }
 
 #[test]
@@ -444,7 +481,11 @@ fn oracle1b_factor_level_copula_preservation_and_vol_floor_scaling() {
     let scaled_r1: Vec<f64> = filt.scaled_returns.iter().map(|r| r[1]).collect();
     let scaled_spearman = spearman_rank_corr(&scaled_r0, &scaled_r1);
 
-    // Factor-level FHS scales each factor by positive volatility ratios, preserving strong cross-factor dependence.
+    // Forecast scaling preserves the joint residual ranks exactly. These
+    // stationary simulated returns should also retain similar raw ranks.
+    let z0: Vec<_> = filt.standardized_residuals.iter().map(|r| r[0]).collect();
+    let z1: Vec<_> = filt.standardized_residuals.iter().map(|r| r[1]).collect();
+    assert_eq!(scaled_spearman, spearman_rank_corr(&z0, &z1));
     assert_close(
         scaled_spearman,
         raw_spearman,
@@ -2551,6 +2592,89 @@ fn oracle5b_portfolio_level_homogeneity_euler_additivity_and_zero_positions() {
 }
 
 #[test]
+fn zero_shocks_update_garch_variance_and_hedged_portfolio_sensitivities() {
+    let c = Dual2::<1>::from_value;
+    let filter = VolFilterSpec::Garch11 {
+        omega: c(0.1),
+        alpha: c(0.3),
+        beta: c(0.6),
+    };
+    // v0 = 1. Each observed zero gives v_next = 0.1 + 0.6 v.
+    let returns = [Dual2::variable(0., 0), c(0.), c(0.)];
+    let series = filter_variance_series(
+        &returns,
+        &filter,
+        GarchInitMode::UnconditionalVariance,
+        None,
+        0.,
+    )
+    .unwrap();
+    let sigma = 0.412_f64.sqrt();
+    for (vol, v) in series.historical_vols.iter().zip([1., 0.7, 0.52]) {
+        assert_close(vol.val * vol.val, v, 1e-14, 0., "conditional variance");
+    }
+    assert_close(series.forecast_vol.val, sigma, 1e-14, 0., "forecast");
+    assert_close(
+        series.scaled_series[0].d1[0],
+        sigma,
+        1e-14,
+        0.,
+        "scaled shock",
+    );
+    assert_close(
+        series.forecast_vol.d2[0][0],
+        0.3 * 0.6_f64.powi(2) / sigma,
+        1e-14,
+        0.,
+        "forecast convexity",
+    );
+    assert!(matches!(
+        filter_variance_series(
+            &returns,
+            &filter,
+            GarchInitMode::SampleVariance { init_window: 2 },
+            None,
+            0.,
+        ),
+        Err(FhsMarginError::ZeroFilteredVolatility { .. })
+    ));
+
+    // With nonzero positions the unit portfolio exists. All three losses tie, so
+    // the first observation receives one third of the symmetric derivative.
+    let model = FhsCcpMarginModel::new(
+        FhsCcpMarginConfig::default()
+            .with_filter(filter)
+            .with_scaling_mode(FhsScalingMode::PortfolioLevel)
+            .with_mpor_days(1.),
+        vec![vec![-3., -3.], vec![0., 0.], vec![0., 0.]],
+    )
+    .unwrap();
+    let report = model.evaluate(&[Dual2::variable(1., 0), c(-1.)]).unwrap();
+    assert_eq!(report.raw_initial_margin.val, 0.);
+    assert_close(
+        report.forecast_volatilities[0].val,
+        sigma,
+        1e-14,
+        0.,
+        "hedged forecast",
+    );
+    assert_close(
+        report.marginal_im[0].val,
+        sigma,
+        1e-14,
+        0.,
+        "hedged marginal",
+    );
+    assert_close(
+        report.raw_initial_margin.d1[0],
+        sigma,
+        1e-14,
+        0.,
+        "hedged delta",
+    );
+}
+
+#[test]
 fn oracle5c_variance_filter_scale_decoupling_and_zero_variance_consistency() {
     let base_rets = generate_correlated_gaussian_2d(100, 0.01, 0.012, 0.4, 2026_5003);
     let base_1d: Vec<Vec<f64>> = base_rets.iter().map(|r| vec![r[0]]).collect();
@@ -2696,8 +2820,7 @@ fn oracle5d_non_finite_output_guards_and_tape_rollback() {
         Err(FhsMarginError::NumericalFailure { .. })
     ));
 
-    // 2. Hidden Dual AD-lane overflow (d = [1e308]) -> Err(NumericalFailure) in evaluate,
-    //    margin_path, and smooth_homogeneous_max.
+    // 2. True derivative overflow in evaluate and margin_path.
     let normal_rets = generate_correlated_gaussian_2d(20, 0.01, 0.012, 0.3, 2026_5004);
     let dual_huge_pos = [
         Dual::<1> {
@@ -2719,18 +2842,16 @@ fn oracle5d_non_finite_output_guards_and_tape_rollback() {
         dual_model.margin_path(&dual_huge_pos, 10),
         Err(FhsMarginError::NumericalFailure { .. })
     ));
+    // On the positive diagonal h(a,a) = (1 + eps) * a.
+    let move_both = |seed| {
+        let a = Dual::<1> { val: 1., d: [seed] };
+        smooth_homogeneous_max(a, a, 0.5)
+    };
+    let finite = move_both(1e308).unwrap();
+    assert_eq!(finite.val, 1.5);
+    assert_eq!(finite.d, [1.5e308]);
     assert!(matches!(
-        smooth_homogeneous_max(
-            Dual::<1> {
-                val: 1.0,
-                d: [1e308]
-            },
-            Dual::<1> {
-                val: 1.0,
-                d: [1e308]
-            },
-            0.5
-        ),
+        move_both(f64::MAX),
         Err(FhsMarginError::NumericalFailure { .. })
     ));
 
@@ -2948,5 +3069,476 @@ fn oracle5e_margin_buffer_zero_ad_and_negative_im_apc_guards() {
             apc >= raw - 1e-14,
             "margin_path MarginBuffer must never invert negative raw_IM: {apc} < {raw}"
         );
+    }
+}
+
+#[test]
+fn forward_backtests_require_the_complete_fractional_mpor() {
+    let history = vec![vec![0.], vec![0.], vec![0.], vec![-1e16]];
+    for h in [0.5, 1., 1.0_f64.next_up(), 1.5, 2.] {
+        let cfg = FhsCcpMarginConfig::default()
+            .with_filter(VolFilterSpec::Unfiltered)
+            .with_quantile_method(QuantileMethod::Empirical)
+            .with_mpor_days(h);
+        let model = FhsCcpMarginModel::new(cfg, history.clone()).unwrap();
+        let path = model.margin_path(&[1.], 2).unwrap();
+        let expected = if h <= 1. {
+            vec![0., 1e16 * h]
+        } else {
+            vec![1e16 * (h - 1.)]
+        };
+        assert_eq!(path.realized_mpor_losses, expected);
+        assert_eq!(path.procyclicality.backtest_observations, expected.len());
+    }
+}
+
+#[test]
+fn signed_factor_losses_reconcile_live_stressed_and_backtest_cash() {
+    let x = Dual2::<1>::variable(1., 0);
+    for mode in [FhsScalingMode::FactorLevel, FhsScalingMode::PortfolioLevel] {
+        for filter in [
+            VolFilterSpec::Unfiltered,
+            VolFilterSpec::Ewma {
+                lambda: Dual2::from_f64(0.94),
+                init_window: 3,
+            },
+        ] {
+            let model = FhsCcpMarginModel::new(
+                FhsCcpMarginConfig::default()
+                    .with_filter(filter)
+                    .with_scaling_mode(mode)
+                    .with_confidence(0.75)
+                    .with_quantile_method(QuantileMethod::Empirical)
+                    .with_mpor_days(1.)
+                    .with_apc_tool(ApcTool::stressed_weight(
+                        Dual2::from_f64(0.25),
+                        vec![vec![-2.; 3]; 6],
+                    )),
+                vec![vec![-1.; 3]; 6],
+            )
+            .unwrap();
+            for offset in [Dual2::from_f64(1e17), (x * x - 1.) * 1e17] {
+                let p = [offset, x * x, -offset];
+                let r = model.evaluate(&p).unwrap();
+                let path = model.margin_path(&p, 3).unwrap();
+                let forecast = if mode == FhsScalingMode::PortfolioLevel
+                    && matches!(filter, VolFilterSpec::Ewma { .. })
+                {
+                    1. / 1_f64.hypot(offset.val).hypot(offset.val)
+                } else {
+                    1.
+                };
+                assert!((r.forecast_volatilities[0].val / forecast - 1.).abs() < 1e-14);
+                for (im, want) in [
+                    (r.raw_initial_margin, 1.),
+                    (r.apc_initial_margin, 1.25),
+                    (r.euler_allocations[1], 1.25),
+                    (path.apc_margins[0], 1.25),
+                    (path.realized_mpor_losses[0], 1.),
+                ] {
+                    assert!((im.val - want).abs() < 2e-14, "{im:?} {mode:?}");
+                    assert!((im.d1[0] - 2. * want).abs() < 2e-13, "{im:?} {mode:?}");
+                    assert!((im.d2[0][0] - 2. * want).abs() < 2e-12, "{im:?} {mode:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fully_hedged_products_and_daily_forward_offsets_keep_the_small_loss() {
+    let cfg = FhsCcpMarginConfig::default()
+        .with_filter(VolFilterSpec::Unfiltered)
+        .with_quantile_method(QuantileMethod::Empirical);
+    let model =
+        FhsCcpMarginModel::new(cfg.clone().with_mpor_days(1.), vec![vec![-1.1; 2]; 4]).unwrap();
+    let r = model.evaluate(&[1e17, -1e17 + 32.]).unwrap();
+    assert_eq!(r.raw_initial_margin, 35.2);
+    let returns = [-2., -3., -1e17, -1., 1e17].map(|r| vec![r]).to_vec();
+    let path = FhsCcpMarginModel::new(cfg.with_mpor_days(3.), returns)
+        .unwrap()
+        .margin_path(&[1.], 2)
+        .unwrap();
+    assert_eq!(path.realized_mpor_losses, [1.]);
+}
+
+#[test]
+fn portfolio_volatility_and_tail_averages_net_before_rounding() {
+    // All dates have the same shock. Unfloored EWMA rescales it by one.
+    let x = Dual2::<1>::variable(1., 0);
+    for mode in [FhsScalingMode::FactorLevel, FhsScalingMode::PortfolioLevel] {
+        let cfg = FhsCcpMarginConfig::default()
+            .with_scaling_mode(mode)
+            .with_mpor_days(1.)
+            .with_filter(VolFilterSpec::Ewma {
+                lambda: Dual2::from_f64(0.94),
+                init_window: 3,
+            })
+            .with_quantile_method(QuantileMethod::Empirical);
+        let model = FhsCcpMarginModel::new(cfg, vec![vec![-1.1; 2]; 6]).unwrap();
+        for b in [Dual2::from_f64(1e17), (x * x - 1.) * 1e17] {
+            let positions = [b, x * x * 32. - b];
+            let raw = model.evaluate(&positions).unwrap().raw_initial_margin;
+            let realized = model
+                .margin_path(&positions, 3)
+                .unwrap()
+                .realized_mpor_losses[0];
+            for v in [raw, realized] {
+                assert!((v.val - 35.2).abs() < 1e-12, "{mode:?} {v:?}");
+                assert!((v.d1[0] - 70.4).abs() < 1e-12, "{mode:?} {v:?}");
+                assert!((v.d2[0][0] - 70.4).abs() < 1e-11, "{mode:?} {v:?}");
+            }
+        }
+    }
+    // A 75% tail retains exactly three dates, in chronological order.
+    let cfg = FhsCcpMarginConfig::default()
+        .with_filter(VolFilterSpec::Unfiltered)
+        .with_quantile_method(QuantileMethod::Empirical)
+        .with_confidence(0.25)
+        .with_measure(MarginMeasure::ExpectedShortfall)
+        .with_mpor_days(1.);
+    let returns = [2e17, -1e17, -1., 1e17].map(|r| vec![r]).to_vec();
+    let r = FhsCcpMarginModel::new(cfg, returns)
+        .unwrap()
+        .evaluate(&[x * x])
+        .unwrap();
+    assert_eq!(r.raw_initial_margin.val, 1. / 3.);
+    assert_eq!(r.raw_initial_margin.d1, [2. / 3.]);
+    assert_eq!(r.raw_initial_margin.d2, [[2. / 3.]]);
+    assert_eq!(r.euler_allocations[0].val, 1. / 3.);
+}
+
+#[test]
+fn active_tie_at_maximum_cash_preserves_chronological_symmetry() {
+    // Dividing the empirical ES weights among 14 tied dates can round
+    // total mass just above one, even though the loss is constant.
+    let x = Dual2::<1>::variable(f64::MAX, 0);
+    let cfg = FhsCcpMarginConfig::default()
+        .with_filter(VolFilterSpec::Unfiltered)
+        .with_quantile_method(QuantileMethod::Empirical)
+        .with_confidence(0.75)
+        .with_measure(MarginMeasure::ExpectedShortfall)
+        .with_mpor_days(1.);
+    let r = FhsCcpMarginModel::new(cfg, vec![vec![-1.]; 14])
+        .unwrap()
+        .evaluate(&[x])
+        .unwrap();
+    assert_eq!(r.raw_initial_margin.val, f64::MAX);
+    assert!((r.raw_initial_margin.d1[0] - 1.).abs() < 1e-14);
+    assert_eq!(r.raw_initial_margin.d2, [[0.]]);
+}
+
+#[test]
+fn portfolio_ewma_floors_track_the_unit_volatility_and_the_cash_loss() {
+    let c = Dual2::<1>::from_value;
+    let x = Dual2::<1>::variable(1., 0);
+    let b = (x * x - 1.) * 1e17;
+    let p = [b, x * x * 32. - b];
+    let cfg = FhsCcpMarginConfig::default()
+        .with_scaling_mode(FhsScalingMode::PortfolioLevel)
+        .with_mpor_days(1.)
+        .with_quantile_method(QuantileMethod::Empirical)
+        .with_filter(VolFilterSpec::Ewma {
+            lambda: c(0.94),
+            init_window: 3,
+        });
+    let price = |floor| {
+        FhsCcpMarginModel::new(cfg.clone().with_vol_floor(floor), vec![vec![-1.1; 2]; 6])
+            .unwrap()
+            .evaluate(&p)
+            .unwrap()
+    };
+    // The true per-unit forecast without a floor is 1.1 at x=1.
+    for floor in [None, Some(c(0.)), Some(c(0.1))] {
+        let r = price(floor);
+        let y = r.raw_initial_margin;
+        assert!(
+            (y.val - 35.2).abs() < 1e-12
+                && (y.d1[0] - 70.4).abs() < 1e-12
+                && (y.d2[0][0] - 70.4).abs() < 1e-11,
+            "{floor:?} {y:?}"
+        );
+    }
+    let floor = x * x * 1.3;
+    let r = price(Some(floor));
+    let report = r.forecast_volatilities[0];
+    assert_eq!(
+        (report.val, report.d1, report.d2),
+        (floor.val, floor.d1, floor.d2)
+    );
+    // For identical positive losses, binding EWMA IM equals floor × ||p||.
+    let norm = (p[0] * p[0] + p[1] * p[1]).sqrt();
+    let expected = floor * norm;
+    let m = r.raw_initial_margin;
+    for (got, want) in [
+        (m.val, expected.val),
+        (m.d1[0], expected.d1[0]),
+        (m.d2[0][0], expected.d2[0][0]),
+    ] {
+        assert!((got / want - 1.).abs() < 1e-13, "{got} {want}");
+    }
+    for i in [0, 1] {
+        assert!((r.marginal_im[i].val - floor.val * p[i].val / norm.val).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn empirical_weights_retain_the_fraction_of_a_boundary_observation() {
+    // At binary64 confidence 0.7, the exact product 10*p is 7 - 2^-51.
+    let gap = 2f64.powi(-51);
+    let var = empirical_var_weights(11, 0.7).unwrap();
+    assert_eq!(&var[6..8], &[gap, 1. - gap]);
+    let es = empirical_es_weights(10, 0.7).unwrap();
+    assert_eq!(es[6], gap / (3. + gap));
+    assert_eq!(es[7], 1. / (3. + gap));
+    for n in [2, 3, 7, 10, 250, 1000] {
+        let w = empirical_es_weights(n, 0.75).unwrap();
+        assert!(w.windows(2).all(|p| p[0] <= p[1]));
+        assert!((w.iter().sum::<f64>() - 1.).abs() < 1e-14);
+    }
+
+    let returns = (0..10)
+        .map(|i| vec![if i < 7 { 1e17 } else { -1. }])
+        .collect();
+    let cfg = FhsCcpMarginConfig::default()
+        .with_filter(VolFilterSpec::Unfiltered)
+        .with_quantile_method(QuantileMethod::Empirical)
+        .with_confidence(0.7)
+        .with_mpor_days(1.);
+    let r = FhsCcpMarginModel::new(cfg, returns)
+        .unwrap()
+        .evaluate(&[1.])
+        .unwrap();
+    let expected = (3. - gap * 1e17) / (3. + gap);
+    for cash in [r.raw_initial_margin, r.euler_allocations[0]] {
+        assert_close(cash, expected, 1e-14, 0., "fractional tail cash");
+    }
+}
+
+#[test]
+fn apc_preserves_small_payments_and_derivatives_below_one_ulp_of_im() {
+    let cfg = FhsCcpMarginConfig::default()
+        .with_filter(VolFilterSpec::Unfiltered)
+        .with_quantile_method(QuantileMethod::Empirical)
+        .with_mpor_days(1.);
+    for (tool, addon) in [
+        (ApcTool::margin_buffer(1e-17), 1.),
+        (ApcTool::stressed_weight(1e-17, vec![vec![-2.]; 3]), 1.),
+        (ApcTool::stressed_weight(1e-17, vec![vec![-0.5]; 3]), -0.5),
+        (
+            ApcTool::lookback_floor_smooth(vec![vec![-0.5]; 3], 1e-10),
+            0.001,
+        ),
+    ] {
+        let r = FhsCcpMarginModel::new(cfg.clone().with_apc_tool(tool), vec![vec![-1.]; 3])
+            .unwrap()
+            .evaluate(&[1e17])
+            .unwrap();
+        assert_eq!(r.raw_initial_margin, r.apc_initial_margin);
+        assert_close(r.apc_addon, addon, 1e-14, 0., "incremental cash");
+    }
+
+    // h(x,2) = 2 + eps² * 2x/(2-x) + O(eps⁴), near x=1.
+    let p = [Dual2::<1>::variable(1., 0), Dual2::from_value(1.)];
+    let cfg = FhsCcpMarginConfig::default()
+        .with_filter(VolFilterSpec::Unfiltered)
+        .with_quantile_method(QuantileMethod::Empirical)
+        .with_mpor_days(1.)
+        .with_apc_tool(ApcTool::lookback_floor_smooth(
+            vec![vec![0., -2.]; 3],
+            1e-10,
+        ));
+    let r = FhsCcpMarginModel::new(cfg, vec![vec![-1., 0.]; 3])
+        .unwrap()
+        .evaluate(&p)
+        .unwrap();
+    let h = r.apc_initial_margin;
+    for (got, want) in [
+        (h.d1[0], 4e-20),
+        (h.d2[0][0], 8e-20),
+        (r.euler_allocations[0].val, h.d1[0]),
+        (r.marginal_im[0].d1[0], h.d2[0][0]),
+        (r.marginal_im[0].d2[0][0], 24e-20),
+    ] {
+        assert_close(got, want, 1e-14, 0., "smooth floor sensitivity");
+    }
+}
+
+#[test]
+fn late_large_shocks_preserve_lagged_volatility_and_portfolio_risk() {
+    let e = VolFilterSpec::Ewma {
+        lambda: 1.,
+        init_window: 1,
+    };
+    let g = GarchInitMode::default();
+    let r = filter_variance_series(&[1e-300, 1.], &e, g, None, 0.).unwrap();
+    assert_eq!(r.historical_vols, [1e-300; 2]);
+    assert_eq!(r.scaled_series, [1e-300, 1.]);
+    assert_eq!(r.standardized_residuals, [1., 1. / 1e-300]);
+    // The stand-alone series promises to return the actual residuals.
+    assert!(matches!(
+        filter_variance_series(&[1e-300, 1e20], &e, g, None, 0.),
+        Err(FhsMarginError::NumericalFailure { .. })
+    ));
+
+    let c = Dual::<1>::from_value;
+    let active = VolFilterSpec::Ewma {
+        lambda: Dual::<1>::variable(1., 0),
+        init_window: 1,
+    };
+    let r = filter_variance_series(&[c(1e-300), c(1e-100)], &active, g, None, 0.).unwrap();
+    assert_close(
+        r.scaled_series[1].d[0],
+        -5e299,
+        1e-14,
+        0.,
+        "lambda from below",
+    );
+
+    let a = 1e-150;
+    let b = 1e20;
+    for (filter, history, expected) in [
+        (
+            VolFilterSpec::Ewma {
+                lambda: 0.75,
+                init_window: 1,
+            },
+            a,
+            5e189,
+        ),
+        (
+            VolFilterSpec::Garch11 {
+                omega: 1e-300,
+                alpha: 0.25,
+                beta: 0.25,
+            },
+            1.75f64.sqrt() * a,
+            5e189 / 1.75f64.sqrt(),
+        ),
+    ] {
+        let f = filter_variance_series(&[a, b], &filter, g, None, 0.).unwrap();
+        assert_close(
+            f.historical_vols[1],
+            history,
+            1e-14,
+            0.,
+            "pre-shock volatility",
+        );
+        assert_close(f.forecast_vol, 0.5 * b, 1e-14, 0., "forecast volatility");
+        let cfg = FhsCcpMarginConfig::default()
+            .with_filter(filter)
+            .with_scaling_mode(FhsScalingMode::PortfolioLevel)
+            .with_quantile_method(QuantileMethod::Empirical)
+            .with_mpor_days(1.);
+        let m = FhsCcpMarginModel::new(cfg, vec![vec![-a], vec![-b]]).unwrap();
+        let r = m.evaluate(&[1.]).unwrap();
+        for cash in [
+            r.raw_initial_margin,
+            r.marginal_im[0],
+            r.euler_allocations[0],
+            m.margin_path(&[1.], 2).unwrap().raw_margins[0],
+        ] {
+            assert_close(cash, expected, 1e-14, 0., "one-factor homogeneity");
+        }
+    }
+}
+
+#[test]
+fn ewma_fixed_point_and_rolling_prefix_survive_a_late_shock() {
+    let shock = 55. / 97.;
+    let config = FhsCcpMarginConfig::default()
+        .with_filter(VolFilterSpec::Ewma {
+            lambda: 0.94,
+            init_window: 3,
+        })
+        .with_confidence(0.9)
+        .with_quantile_method(QuantileMethod::Empirical)
+        .with_mpor_days(1.)
+        .with_apc_tool(ApcTool::margin_buffer(0.25));
+    let short = vec![vec![-shock]; 5];
+    let early = FhsCcpMarginModel::new(config.clone(), short.clone()).unwrap();
+    let r = early.evaluate(&[1.]).unwrap();
+    assert_eq!(r.scenario_weights, [0.2; 5]);
+    let a = early.margin_path(&[1.], 3).unwrap();
+    let mut longer = short;
+    longer.push(vec![-1e20]);
+    let b = FhsCcpMarginModel::new(config, longer)
+        .unwrap()
+        .margin_path(&[1.], 3)
+        .unwrap();
+    assert_eq!(&b.apc_margins[..3], a.apc_margins);
+    assert_eq!(&b.realized_mpor_losses[..2], a.realized_mpor_losses);
+    assert_eq!(b.procyclicality.breach_count, 1);
+}
+
+#[test]
+fn subnormal_shocks_net_before_rounding() {
+    let u = f64::from_bits(1);
+    let config = FhsCcpMarginConfig::default()
+        .with_filter(VolFilterSpec::Unfiltered)
+        .with_confidence(0.5)
+        .with_quantile_method(QuantileMethod::Empirical)
+        .with_measure(MarginMeasure::Var)
+        .with_mpor_days(1.);
+    let m = FhsCcpMarginModel::new(config.clone(), vec![vec![-0.5, -0.5]; 3]).unwrap();
+    assert_eq!(m.evaluate(&[u, u]).unwrap().raw_initial_margin, u);
+    assert_eq!(m.margin_path(&[u, u], 2).unwrap().realized_mpor_losses, [u]);
+    let r = FhsCcpMarginModel::new(config, vec![vec![-u], vec![-5. * u]])
+        .unwrap()
+        .evaluate(&[1.])
+        .unwrap();
+    assert_eq!(r.raw_initial_margin, 3. * u);
+}
+
+#[test]
+fn signed_empirical_tail_nets_before_normalizing_the_tie_group() {
+    let cash = 2f64.powi(55);
+    // Take all of the worst date and 3/64 of the next rank. The first
+    // exposure nets to zero. A unit hedge retains a nonzero signed slope.
+    let fraction = 3. / 64.;
+    let confidence = 1. - (1. + fraction) / 8.;
+    let weight = 1. / (1. + fraction);
+    for tied in [1, 3, 7] {
+        let mut rows = vec![vec![cash * 2., 0.]; 8];
+        rows[0] = vec![-fraction * cash, -1.];
+        for row in &mut rows[1..=tied] {
+            row[0] = cash;
+        }
+        if tied > 1 {
+            rows[1][1] = 3.;
+            rows[2][1] = -3.;
+        }
+        for mode in [FhsScalingMode::FactorLevel, FhsScalingMode::PortfolioLevel] {
+            for filter in [
+                VolFilterSpec::Unfiltered,
+                VolFilterSpec::Ewma {
+                    lambda: Dual2::<2>::from_value(1.),
+                    init_window: 8,
+                },
+            ] {
+                let cfg = FhsCcpMarginConfig::default()
+                    .with_filter(filter)
+                    .with_scaling_mode(mode)
+                    .with_confidence(confidence)
+                    .with_quantile_method(QuantileMethod::Empirical)
+                    .with_mpor_days(1.);
+                let model = FhsCcpMarginModel::new(cfg, rows.clone()).unwrap();
+                let hedge = Dual2::variable(0., 1);
+                let p = [Dual2::variable(1., 0), hedge - hedge * hedge];
+                let r = model.evaluate(&p).unwrap();
+                let im = r.raw_initial_margin;
+                assert_eq!(im.val, 0., "{mode:?} {tied} {filter:?}");
+                assert_eq!(im.d1, [0., weight]);
+                assert_eq!(im.d2, [[0., 0.], [0., -2. * weight]]);
+                assert_eq!(r.marginal_im[0].val, 0.);
+                assert_eq!(r.euler_allocations[1].d1[1], weight);
+                assert_eq!(r.scenario_weights[0], weight);
+                for &w in &r.scenario_weights[1..=tied] {
+                    assert_eq!(w, fraction / (1. + fraction) / (tied as f64));
+                }
+                assert!(r.scenario_weights[tied + 1..].iter().all(|&w| w == 0.));
+                assert_eq!(model.margin_path(&p, 8).unwrap().raw_margins[0].d1, im.d1);
+            }
+        }
     }
 }

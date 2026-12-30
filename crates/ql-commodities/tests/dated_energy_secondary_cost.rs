@@ -303,7 +303,7 @@ fn net_cash_and_mixed_risk_survive_rounded_standalone_pvs() {
             |_| Ok(fx),
         )
         .unwrap();
-    assert_eq!(hedged.npv, T::from_value(0.));
+    assert_eq!(hedged.npv.into_parts(), T::from_value(0.).into_parts());
 
     // (1+u) physical × (1+u) FX versus a 1+2u reporting-currency fee.
     // Individually rounded rows erase the premium, both deltas and mixed Greek.
@@ -325,7 +325,10 @@ fn net_cash_and_mixed_risk_survive_rounded_standalone_pvs() {
             |_| Ok(T::from_value(1. + u)),
         )
         .unwrap();
-    assert_eq!(v.swap.npv + v.fee_pv, T::from_value(0.));
+    assert_eq!(
+        (v.swap.npv + v.fee_pv).into_parts(),
+        T::from_value(0.).into_parts()
+    );
     assert_eq!(
         (v.npv.val, v.npv.d1, v.npv.d2[0][1]),
         (u * u, [u * u; 2], u * u)
@@ -404,4 +407,72 @@ fn fee_domain_duplicate_dates_and_live_zero_are_not_silently_discarded() {
         period: None,
     };
     assert!(matches!(value(f), Err(EnergyError::IncompatibleUnits)));
+}
+
+#[test]
+fn swap_netting_keeps_the_basis_before_rounding_the_two_outstanding_legs() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let ix = EnergyIndex::new("oil", "USD", EnergyUnit::Barrel, EnergyPriceDomain::Signed).unwrap();
+    let common = D::variable(1e20, 0);
+    let basis = D::variable(0.75, 1);
+    let fwd = DatedCommodityPrices::new(
+        ix.clone(),
+        vec![d(4)],
+        vec![common],
+        EnergyExtrapolation::Reject,
+    )
+    .unwrap();
+    let dis = FlatForwardCurve::new(d(0), c(0.));
+    let swap = DatedEnergySwap::new(
+        fixed(common),
+        EnergyLeg {
+            price: EnergyPrice::Indexed {
+                index: ix,
+                basis: Some(EnergyUnitPrice {
+                    amount: basis,
+                    currency: "USD".into(),
+                    unit: EnergyUnit::Barrel,
+                }),
+            },
+            payment_currency: "USD".into(),
+            price_fx: EnergyFxTiming::Valuation,
+        },
+        vec![period(10., EnergyUnit::Barrel, 4, 8)],
+    )
+    .unwrap();
+    let market = EnergyMarket {
+        as_of: d(0),
+        report_currency: "EUR",
+        pay: Some(leg(&dis)),
+        receive: Some(EnergyLegMarket {
+            index: Some(EnergyIndexMarket {
+                history: None,
+                forward: Some(&fwd),
+                today: TodayFixing::Forecast,
+            }),
+            ..leg(&dis)
+        }),
+    };
+    let date = SwapValuationDates::at(d(0));
+    let exchange = c(1.25);
+    let mut fx_count = 0;
+    let plain = swap
+        .price(&market, date, |q| {
+            fx_count += 1;
+            assert_eq!(q.purpose, EnergyFxUse::Reporting);
+            Ok(exchange)
+        })
+        .unwrap();
+    assert_eq!(fx_count, 2);
+    let repriced = swap
+        .price_with_fees(&market, date, &[], |_| None, |_| Ok(exchange))
+        .unwrap();
+    assert_eq!(
+        repriced.npv.into_parts(),
+        (basis * exchange * 10.).into_parts()
+    );
+    assert_eq!(plain.npv.into_parts(), repriced.npv.into_parts());
+    assert_eq!(plain.npv.into_parts(), repriced.swap.npv.into_parts());
+    assert_eq!(plain.npv.d1, [0., 12.5]);
 }

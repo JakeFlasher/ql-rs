@@ -832,3 +832,204 @@ fn w16_balance_sheet_zero_im_finite_selected_jet() {
     assert_eq!(r.report.chebyshev_expected_initial_margin_t0.val, 0.0);
     assert!(r.report.mva_chebyshev_simm.all_lanes_finite());
 }
+
+#[test]
+fn lobatto_grids_reject_coincident_nodes_and_preserve_constant_and_linear_data() {
+    use ql_xva::{ChebyshevInterpolant1D, ChebyshevTensor2D};
+    let narrow = [(1., 1.0_f64.next_up()), (0., 0.), (0., 0.)];
+    assert!(ChebyshevTensor3D::nodes(2, 0, 0, narrow).is_err());
+    assert!(ChebyshevTensor3D::from_values(2, 0, 0, narrow, vec![1.; 3]).is_err());
+    assert!(ChebyshevTensor3D::nodes(1, 0, 0, narrow).is_ok());
+
+    for scale in [1e-310, 1., 1e100, 1e308] {
+        let c = ChebyshevTensor3D::fit(6, 5, 4, [(-1., 1.); 3], |_, _, _| scale).unwrap();
+        let jet = c.eval_jet3_clenshaw([0.25, 0.17, 0.4]);
+        assert_eq!(jet.value, scale);
+        assert_eq!(jet.gradient, [0.; 3]);
+        assert_eq!(jet.hessian_upper, [0.; 6]);
+        assert_eq!(jet.third_upper, [0.; 10]);
+        let a = ChebyshevInterpolant1D::from_fn(-1., 1., 6, |x| x * scale);
+        let b = ChebyshevTensor2D::from_fn(-1., 1., -1., 1., 6, |x, _| x * scale);
+        for value in [
+            a.eval_barycentric(0.25),
+            a.eval_clenshaw(0.25),
+            b.eval_barycentric(0.25, 0.17),
+            b.eval_clenshaw(0.25, 0.17),
+        ] {
+            assert!((value / scale - 0.25).abs() < 1e-13);
+        }
+    }
+}
+
+#[test]
+fn short_tenor_hull_white_dim_keeps_the_antithetic_shock() {
+    use ql_curves::FlatForwardCurve;
+    use ql_models::HullWhite1F;
+    use ql_time::Date;
+    use ql_xva::{NettingSetSwap, compute_bruteforce_dim_and_mva, compute_chebyshev_dim_and_mva};
+    let model = HullWhite1F {
+        a: 1e-10,
+        sigma: 0.1,
+    };
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.01);
+    let swap = NettingSetSwap {
+        notional: 1e6,
+        fixed_rate: 0.,
+        payment_times: vec![1.],
+        accruals: vec![1.],
+        is_payer: true,
+    };
+    let t = 1e-8_f64;
+    let seed = 9;
+    // At a*dt = 1e-18 the rate standard deviation rounds to sigma*sqrt(dt).
+    // For a zero-coupon payer swap dV/dr = N B P, largest at the lower rate.
+    let z = ql_mc::PhiloxRng::new(seed).normal4(0, 0)[0].abs();
+    let r = 0.01 + 0.5 * (model.sigma * t).powi(2) - model.sigma * t.sqrt() * z;
+    let expected = 5000. * model.b_factor(t, 1.) * model.zcb_price(&curve, t, 1., r);
+    for calculate in [
+        compute_bruteforce_dim_and_mva,
+        compute_chebyshev_dim_and_mva,
+    ] {
+        let report = calculate(
+            &model,
+            &curve,
+            std::slice::from_ref(&swap),
+            &[t],
+            2,
+            5,
+            0.01,
+            seed,
+        );
+        assert!((report.pfe_im_95[0] / expected - 1.).abs() < 1e-14);
+        assert!(report.pfe_im_95[0] > report.eim_profile[0]);
+    }
+}
+
+#[test]
+fn balance_sheet_keeps_small_maturity_risk_and_hedged_initial_margin() {
+    use ql_ad::Dual2;
+    use ql_xva::{
+        AlbaneseCrepeyZeronBalanceSheetXvaSpec,
+        try_evaluate_albanese_crepey_zeron_balance_sheet_xva as price,
+    };
+    let c = Dual2::<1>::from_value;
+    let mut spec = AlbaneseCrepeyZeronBalanceSheetXvaSpec {
+        maturity: Dual2::variable(1e-20, 0),
+        num_time_steps: 1,
+        risk_free_rate: c(0.),
+        cpty_hazard_rate: c(0.),
+        cpty_recovery: c(0.4),
+        bank_hazard_rate: c(0.),
+        bank_recovery: c(0.4),
+        bank_liquidity_basis: c(0.),
+        im_funding_spread: c(0.01),
+        shareholder_hurdle_rate: c(0.),
+        base_unmargined_epe: c(1.),
+        base_ene: c(0.),
+        simm_delta_weight: c(1.),
+        simm_vega_weight: c(1.),
+        simm_delta_vega_corr: c(0.),
+        regulatory_capital_ratio: c(0.),
+    };
+    let mva = price(&spec).unwrap().report.mva_chebyshev_simm;
+    let slope = 0.01 * 0.5_f64.hypot(0.35);
+    assert!((mva.val / 1e-20 - slope).abs() < 1e-17);
+    assert!((mva.d1[0] - slope).abs() < 1e-17);
+    spec.maturity = c(1.);
+    for scale in [1e-200, 1e160] {
+        spec.base_unmargined_epe = c(scale);
+        let im = price(&spec)
+            .unwrap()
+            .report
+            .chebyshev_expected_initial_margin_t0;
+        assert!((im.val / scale - 2.0_f64.sqrt()).abs() < 1e-15);
+    }
+    spec.base_unmargined_epe = c(1.);
+    spec.simm_delta_vega_corr = c(-1.);
+    spec.simm_vega_weight = c(1. + 1e-10);
+    let im = price(&spec)
+        .unwrap()
+        .report
+        .chebyshev_expected_initial_margin_t0;
+    assert_eq!(im.val, spec.simm_vega_weight.val - 1.);
+}
+
+#[test]
+fn balance_sheet_funds_net_exposure_and_segregated_initial_margin_separately() {
+    use ql_ad::Dual2;
+    use ql_xva::{
+        AlbaneseCrepeyZeronBalanceSheetXvaSpec,
+        try_evaluate_albanese_crepey_zeron_balance_sheet_xva as price,
+    };
+    let c = Dual2::<1>::from_value;
+    let mut s = AlbaneseCrepeyZeronBalanceSheetXvaSpec {
+        maturity: c(2.),
+        num_time_steps: 1,
+        risk_free_rate: c(-0.02),
+        cpty_hazard_rate: c(0.),
+        cpty_recovery: c(0.4),
+        bank_hazard_rate: c(0.04),
+        bank_recovery: c(0.5),
+        bank_liquidity_basis: c(0.),
+        im_funding_spread: c(0.012),
+        shareholder_hurdle_rate: c(0.1),
+        base_unmargined_epe: c(100.),
+        base_ene: c(0.),
+        simm_delta_weight: c(1.),
+        simm_vega_weight: c(0.),
+        simm_delta_vega_corr: c(0.),
+        regulatory_capital_ratio: Dual2::variable(0.25, 0),
+    };
+    let close = |x: f64, y: f64| assert!((x - y).abs() <= 3e-14 * y.abs().max(1.), "{x} vs {y}");
+    // One right endpoint has EPE=IM=50 and capital=25. Only 25 is borrowed.
+    for (h, basis) in [(0.04, 0.), (0., 0.008), (0.04, 0.008)] {
+        s.bank_hazard_rate = c(h);
+        s.bank_liquidity_basis = c(basis);
+        let v = price(&s).unwrap().report;
+        let w = 2. * (2. * (0.02 - h)).exp();
+        let f = h * 0.5 + basis;
+        close(v.naive_fva.val, w * 50. * f);
+        close(v.shareholder_fva_capital_deducted.val, w * 25. * f);
+        close(v.shareholder_fva_capital_deducted.d1[0], -w * 100. * f);
+        close(
+            v.balance_sheet_wealth_transfer_to_creditors.val,
+            w * 25. * 0.5 * h,
+        );
+        close(
+            v.balance_sheet_wealth_transfer_to_creditors.d1[0],
+            -w * 100. * 0.5 * h,
+        );
+        close(v.double_counting_overlap_eliminated.val, w * 25. * f);
+        close(v.mva_chebyshev_simm.val, w * 50. * 0.012);
+        close(
+            v.shareholder_funds_transfer_price_ava.val,
+            w * (25. * (f + 0.1) + 50. * 0.012),
+        );
+    }
+    // Net borrowing can be much smaller than the rounded capital charge.
+    let rate = 2. * (-0.04_f64).exp() * 0.028;
+    for ratio in [0.5_f64.next_down(), 0.5, 0.5_f64.next_up()] {
+        s.regulatory_capital_ratio = Dual2::variable(ratio, 0);
+        let x = price(&s).unwrap().report.shareholder_fva_capital_deducted;
+        let expected = rate * 100. * (0.5 - ratio).max(0.);
+        assert!(
+            (x.val - expected).abs() <= 3e-14 * expected,
+            "{x:?} vs {expected}"
+        );
+        close(x.d1[0], if ratio <= 0.5 { -rate * 100. } else { 0. });
+    }
+    s.regulatory_capital_ratio = Dual2::variable(0.75, 0);
+    let v = price(&s).unwrap().report;
+    for x in [
+        v.shareholder_fva_capital_deducted,
+        v.balance_sheet_wealth_transfer_to_creditors,
+    ] {
+        assert_eq!((x.val, x.d1, x.d2), (0., [0.], [[0.]]));
+    }
+    assert!(v.mva_chebyshev_simm.val > 0.);
+    s.simm_delta_weight = c(0.);
+    let u = price(&s).unwrap().report;
+    assert_eq!(u.mva_chebyshev_simm.val, 0.);
+    close(u.naive_fva.val, v.naive_fva.val);
+    assert!(u.shareholder_fva_capital_deducted.val > 0.);
+}

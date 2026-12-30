@@ -190,3 +190,106 @@ fn a_coarse_conditional_integral_cannot_report_a_put_above_its_payoff_bound() {
         .is_err()
     );
 }
+
+#[test]
+fn deterministic_equity_exercise_retains_cash_below_one_spot_ulp() {
+    let y = EquityDiscountCurve::new(d(0), Dc::Act365Fixed, vec![(d(365), 1.)]).unwrap();
+    let m = DatedEquityMarket {
+        risk_free: y.clone(),
+        carry: y,
+        ..flat(0.)
+    };
+    for policy in [
+        EquityDividendModel::Escrowed,
+        EquityDividendModel::SpotLiquidator,
+    ] {
+        for day in [0, 1, 145, 365] {
+            let e = [(d(145), 2.), (d(day), 1e-20)];
+            let v = value(&m, &e, false, policy);
+            assert_eq!(v.price, 1e-20);
+            let v = value(&m, &[(d(day), 1e-20)], false, policy);
+            assert_eq!(v.price, 0.);
+        }
+    }
+}
+
+#[test]
+fn escrowed_cum_settlement_restores_the_final_payment_only_once() {
+    let events = [(d(365), 10.)];
+    let m = flat(0.);
+    for model in [
+        EquityDividendModel::Escrowed,
+        EquityDividendModel::SpotLiquidator,
+    ] {
+        let o = DatedEquityOption {
+            spot: 100.,
+            strike: 98.,
+            valuation: d(0),
+            maturity: d(365),
+            is_call: true,
+            dividends: &events,
+            exercise: EquityExercise::European,
+            model,
+            today: EquitySpotSide::Cum,
+            maturity_cash: EquitySpotSide::Cum,
+        };
+        let cum = price_cash_dividend_european(&m, &o, ChoiConfig::default())
+            .unwrap()
+            .price;
+        close(cum, 100. - 98. * (-0.045f64).exp(), 2e-14);
+        let ex = DatedEquityOption {
+            maturity_cash: EquitySpotSide::Ex,
+            ..o
+        };
+        assert_eq!(
+            price_cash_dividend_european(&m, &ex, ChoiConfig::default())
+                .unwrap()
+                .price,
+            0.
+        );
+    }
+}
+
+#[test]
+fn tiny_liquidator_strikes_integrate_the_probability_of_an_exhausted_share() {
+    let price = |day, amount, vol, strike| {
+        let mut m = flat(vol);
+        m.risk_free = m.carry.clone();
+        let option = DatedEquityOption {
+            valuation: d(0),
+            maturity: d(365),
+            spot: 100.,
+            strike,
+            is_call: false,
+            dividends: &[(d(day), amount)],
+            exercise: EquityExercise::European,
+            model: EquityDividendModel::SpotLiquidator,
+            today: EquitySpotSide::Cum,
+            maturity_cash: EquitySpotSide::Ex,
+        };
+        price_cash_dividend_european(
+            &m,
+            &option,
+            ChoiConfig {
+                lambda: 80.,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .price
+            / strike
+    };
+    for day in [90, 180, 365] {
+        let sd = 0.2 * (day as f64 / 365.).sqrt();
+        for amount in [50., 100., 200.] {
+            // As K tends to zero, P(K)/K tends to Pr[S_pre <= D].
+            let p = ql_math::norm_cdf((amount / 100f64).ln() / sd + sd * 0.5);
+            close(price(day, amount, 0.2, 1e-20) / p, 1., 2e-12);
+        }
+    }
+    // With vanishing volatility the probability still varies across the
+    // spread. Integrating Phi from zero to one gives the normalized value.
+    let p = ql_math::norm_cdf(1.) + ql_math::norm_pdf(1.) - ql_math::norm_pdf(0.);
+    close(price(365, 100., 1e-20, 1e-18), p, 2e-14);
+    close(price(365, 200., 1e-20, 2.1e-18), 1., 2e-14);
+}

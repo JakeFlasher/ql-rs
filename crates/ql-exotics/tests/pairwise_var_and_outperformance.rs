@@ -64,6 +64,91 @@ fn make_daily_schedule(start: Date, pairs: usize, lag_days: i32) -> (Vec<Date>, 
 // =============================================================================
 
 #[test]
+fn pairwise_correlation_and_accruals_do_not_depend_on_reporting_units() {
+    let start = d(2025, 1, 2);
+    let end = start.add_days(1);
+    let dc = DayCounter::Act365Fixed;
+    let curve = FlatYield::new(start, 0.);
+    let swap = DatedPairwiseVarianceSwap::new(
+        PairwisePosition::Long,
+        0.2,
+        0.2,
+        0.2,
+        1.,
+        1.,
+        1.,
+        vec![start],
+        vec![end],
+        end,
+    )
+    .unwrap();
+    let market = PairwiseVarianceSwapMarket {
+        forward_vol_1: PairwiseForwardVolSource::ConstantVol(0.22),
+        forward_vol_2: PairwiseForwardVolSource::ConstantVol(0.31),
+        basket_forward_vol: None,
+        correlation: 0.4,
+        fixings_1: &[],
+        fixings_2: &[],
+        spot_1: None,
+        spot_2: None,
+    };
+    for w in [1., 1e-12, 1e-16, 1e-20] {
+        let trade = swap.clone().with_weights(w, 1.).unwrap();
+        let v = trade.price_details(start, &curve, &dc, &market).unwrap();
+        assert_close(
+            v.implied_pairwise_correlation,
+            0.4,
+            1e-14,
+            "quoted correlation",
+        );
+    }
+    let mut trade = swap.with_weights(1., 1.).unwrap();
+    trade.basket_convention = PairwiseBasketReturnConvention::WeightedPriceLogReturn;
+    for unit in [1., 1e308] {
+        let hist = [(start, 1.1 * unit), (end, 1.2 * unit)];
+        let m = PairwiseVarianceSwapMarket {
+            fixings_1: &hist,
+            fixings_2: &hist,
+            ..market
+        };
+        let v = trade.price_details(end, &curve, &dc, &m).unwrap();
+        let expected = 252. * (1.2_f64 / 1.1).ln().powi(2);
+        assert_close(v.basket_variance, expected, 5e-14, "basket log return");
+    }
+}
+
+#[test]
+fn matrix_correlation_is_invariant_to_common_units_and_checks_small_variances() {
+    for unit in [1., 1e-20, 1e-200] {
+        let mut s = DispersionSwapSpec {
+            position: PairwisePosition::Long,
+            payoff_kind: DispersionPayoffKind::CorrelationSwap,
+            weights: vec![unit, unit],
+            constituent_vols: vec![0.2, 0.2],
+            index_input: DispersionIndexInput::CorrelationMatrix(vec![1., 0.4, 0.4, 1.]),
+            strike: 0.,
+            notional: 1.,
+            discount_factor: 1.,
+        };
+        let v = s.price_details().unwrap();
+        assert_close(v.implied_correlation, 0.4, 1e-14, "vol weighted");
+        assert_close(
+            v.weighted_average_correlation.unwrap(),
+            0.4,
+            1e-14,
+            "weight only",
+        );
+        if unit == 1e-20 {
+            s.index_input = DispersionIndexInput::IndexVariance(1e-30);
+            assert!(matches!(
+                s.price_details(),
+                Err(PairwiseVarOutperformanceError::NoArbitrageViolation(_))
+            ));
+        }
+    }
+}
+
+#[test]
 fn pairwise_variance_swap_correlation_bounds_and_implied_rho() {
     let as_of = d(2025, 1, 2);
     let (vs, lvs) = make_daily_schedule(as_of, 20, 1);
@@ -743,6 +828,238 @@ fn dispersion_swap_n_constituents_and_psd_no_arbitrage() {
 // =============================================================================
 // 3. Outperformance Option: Margrabe vs GL/GH, Put-Call Parity, KI + KO == Vanilla
 // =============================================================================
+
+#[test]
+fn deterministic_outperformance_distinguishes_contact_from_a_nearby_live_mark() {
+    let c = Dual::<1>::from_value;
+    let option =
+        DatedOutperformanceOption::new(OptionType::Call, c(0.), c(1.), c(1.), c(1.), d(2027, 1, 2))
+            .unwrap();
+    let mut m = OutperformanceScalarMarket {
+        spot_1: Dual::variable(1., 0),
+        spot_2: c(1.),
+        rate_dom: c(0.),
+        rate_1: c(0.),
+        rate_2: c(0.),
+        div_1: c(0.),
+        div_2: c(0.),
+        vol_1: c(0.),
+        vol_2: c(0.),
+        expiry: c(1.),
+        correlations: OutperformanceCorrelations::simple(c(0.)),
+    };
+    let engine = AnalyticOutperformanceOptionEngine::default();
+    assert_eq!(
+        engine.price_scalar(&option, &m),
+        Err(PairwiseVarOutperformanceError::DeterministicKink)
+    );
+    m.spot_1 = Dual::variable(1_f64.next_up(), 0);
+    let v = engine.price_scalar(&option, &m).unwrap();
+    assert_eq!((v.val, v.d[0]), (f64::EPSILON, 1.));
+    let gated = option.with_knock_in_price(Some(c(1.))).unwrap();
+    m.spot_1 = c(1.5);
+    m.spot_2 = Dual::variable(1., 0);
+    assert_eq!(
+        engine.price_scalar(&gated, &m),
+        Err(PairwiseVarOutperformanceError::DeterministicKink)
+    );
+    m.spot_2 = Dual::variable(1_f64.next_up(), 0);
+    assert_eq!(engine.price_scalar(&gated, &m).unwrap().d[0], -1.);
+}
+
+#[test]
+fn common_fx_cancels_before_narrowing_the_relative_variance() {
+    let exp = d(2027, 1, 2);
+    let engine = AnalyticOutperformanceOptionEngine::default();
+    let mut m = OutperformanceScalarMarket {
+        spot_1: 1.,
+        spot_2: 1.,
+        rate_dom: 0.,
+        rate_1: 0.,
+        rate_2: 0.,
+        div_1: 0.,
+        div_2: 0.,
+        vol_1: 0.2,
+        vol_2: 0.2,
+        expiry: 1.,
+        correlations: OutperformanceCorrelations::shared_fx(1., 0., 0.),
+    };
+    let call = DatedOutperformanceOption::new(OptionType::Call, 0., 1., 1., 1., exp).unwrap();
+    for fx_vol in [0.2, 100., 1e10] {
+        let fx = OutperformanceFxAdjustment::Composite {
+            fx_spot: 1.,
+            fx_vol,
+            rho_asset_fx: 0.,
+            initial_value_in_foreign_ccy: true,
+        };
+        let converted = call.with_fx_adjustments(fx, fx).unwrap();
+        for diff in [0., 1e-8, 1e-12] {
+            m.vol_2 = 0.2 + diff;
+            let price = engine.price_scalar_details(&converted, &m).unwrap();
+            let vanilla = engine.price_scalar_details(&call, &m).unwrap();
+            assert_eq!(price.standard_deviation, m.vol_2 - m.vol_1);
+            assert_eq!(price.npv, vanilla.npv);
+        }
+    }
+
+    m.rate_1 = 0.7;
+    m.rate_2 = 0.7;
+    m.correlations = OutperformanceCorrelations::simple(0.4);
+    let reference = engine.price_scalar(&call, &m).unwrap();
+    m.spot_1 = 1e308;
+    m.spot_2 = 1e308;
+    let scaled =
+        DatedOutperformanceOption::new(OptionType::Call, 0., 1e308, 1e308, 1., exp).unwrap();
+    assert_close(
+        engine.price_scalar(&scaled, &m).unwrap(),
+        reference,
+        1e-14,
+        "relative quote",
+    );
+}
+
+#[test]
+fn common_factor_exercise_root_carries_the_boundary_gamma() {
+    let c = Dual2::<1>::from_value;
+    let opt = DatedOutperformanceOption::new(
+        OptionType::Call,
+        c(0.1),
+        c(1.),
+        c(1.),
+        c(1.),
+        d(2027, 1, 2),
+    )
+    .unwrap();
+    let m = OutperformanceScalarMarket {
+        spot_1: Dual2::variable(1.1, 0),
+        spot_2: c(1.),
+        rate_dom: c(0.),
+        rate_1: c(0.),
+        rate_2: c(0.),
+        div_1: c(0.),
+        div_2: c(0.),
+        vol_1: c(0.2),
+        vol_2: c(0.20001),
+        expiry: c(1.),
+        correlations: OutperformanceCorrelations::simple(c(1.)),
+    };
+    let v = AnalyticOutperformanceOptionEngine::default()
+        .price_scalar(&opt, &m)
+        .unwrap();
+    let z = 0.09994997276167757_f64;
+    let x = (0.2 * (z - 0.1)).exp();
+    let y = (0.20001 * (z - 0.100005)).exp();
+    let slope = 0.2 * 1.1 * x - 0.20001 * y;
+    assert_close(
+        v.d1[0],
+        (0.2 - z).norm_cdf(),
+        2e-14,
+        "tilted exercise probability",
+    );
+    assert_close(
+        v.d2[0][0],
+        (0.2 - z).norm_pdf() * x / slope,
+        2e-12,
+        "exercise gamma",
+    );
+}
+
+#[test]
+fn outperformance_keeps_the_near_root_and_remote_barriers() {
+    let engine = AnalyticOutperformanceOptionEngine::default();
+    let opt =
+        DatedOutperformanceOption::new(OptionType::Call, 0.1, 1., 1., 1., d(2027, 1, 2)).unwrap();
+    let mut m = OutperformanceScalarMarket {
+        spot_1: 1.1,
+        spot_2: 1.,
+        rate_dom: 0.,
+        rate_1: 0.,
+        rate_2: 0.,
+        div_1: 0.,
+        div_2: 0.,
+        vol_1: 0.2,
+        vol_2: 0.20001,
+        expiry: 1.,
+        correlations: OutperformanceCorrelations::simple(1.),
+    };
+    // Independent integration of the positive spread over [0.09994997276167757, 14].
+    let price = engine.price_scalar(&opt, &m).unwrap();
+    assert_close(price, 0.007961597941846, 2e-14, "common-factor spread");
+    let put = DatedOutperformanceOption {
+        option_type: OptionType::Put,
+        ..opt
+    };
+    assert_close(
+        engine.price_scalar(&put, &m).unwrap(),
+        price,
+        1e-14,
+        "at-forward put",
+    );
+    let van = DatedOutperformanceOption {
+        strike_return: 0.,
+        ..opt
+    };
+    for vol in [1e-4, 1e-8, 1e-12] {
+        m.vol_2 = vol;
+        m.correlations = OutperformanceCorrelations::simple(0.35);
+        for barrier in [0.9, 1., 1.1] {
+            let ki = van.with_knock_in_price(Some(barrier)).unwrap();
+            let ko = van.with_knock_out_price(Some(barrier)).unwrap();
+            let combined =
+                engine.price_scalar(&ki, &m).unwrap() + engine.price_scalar(&ko, &m).unwrap();
+            assert_close(
+                combined,
+                engine.price_scalar(&van, &m).unwrap(),
+                2e-13,
+                "partition",
+            );
+        }
+    }
+}
+
+#[test]
+fn outperformance_positive_variance_and_strike_are_not_deterministic_ties() {
+    let opt =
+        DatedOutperformanceOption::new(OptionType::Call, 0., 1., 1., 1., d(2027, 1, 2)).unwrap();
+    let mut m = OutperformanceScalarMarket {
+        spot_1: 1.,
+        spot_2: 1.,
+        rate_dom: 0.,
+        rate_1: 0.,
+        rate_2: 0.,
+        div_1: 0.,
+        div_2: 0.,
+        vol_1: 0.,
+        vol_2: 0.,
+        expiry: 1.,
+        correlations: OutperformanceCorrelations::simple(0.),
+    };
+    let engine = AnalyticOutperformanceOptionEngine::margrabe();
+    for sigma in [1e-16, 1e-20, 1e-200] {
+        m.vol_1 = sigma;
+        for e in [
+            engine,
+            AnalyticOutperformanceOptionEngine::gauss_legendre(16, 32),
+        ] {
+            let v = e.price_scalar_details(&opt, &m).unwrap();
+            assert_eq!(v.standard_deviation, sigma);
+            assert_close(
+                v.npv / sigma,
+                1. / (2. * std::f64::consts::PI).sqrt(),
+                1e-14,
+                "ATM exchange",
+            );
+        }
+    }
+    let nonzero = DatedOutperformanceOption {
+        strike_return: 1e-18,
+        ..opt
+    };
+    assert!(matches!(
+        engine.price_scalar(&nonzero, &m),
+        Err(PairwiseVarOutperformanceError::InvalidInput(_))
+    ));
+}
 
 #[test]
 fn outperformance_margrabe_vs_gauss_legendre_and_hermite() {
@@ -1943,4 +2260,424 @@ fn arena_tape_reverse_ad_and_rollback_on_error_invariance() {
         );
     }
     tape.clear();
+}
+
+#[test]
+fn pairwise_and_outperformance_rolled_surfaces_use_the_surface_clock() {
+    let (base, today, end) = (d(2025, 1, 2), d(2026, 1, 2), d(2027, 1, 2));
+    let date = |y| ql_vol::SurfaceDate::from_ymd(y, 1, 2).unwrap();
+    let surface = PiecewiseBlackVarianceSurface::from_dated_grid(
+        date(2025),
+        &[date(2026), date(2027)],
+        100.,
+        &[100., 100.],
+        &[90., 100., 110.],
+        &std::array::from_fn::<_, 3, _>(|_| vec![0.1, 0.05_f64.sqrt()]),
+        Default::default(),
+    )
+    .unwrap();
+    let curve = EquityVarianceCurve::new(
+        base,
+        DayCounter::Act365Fixed,
+        vec![(today, 0.01), (end, 0.1)],
+    )
+    .unwrap();
+    let flat = FlatYield::new(today, 0.);
+    let engine = AnalyticOutperformanceOptionEngine::default();
+    let opt = DatedOutperformanceOption::new(OptionType::Call, 0., 100., 100., 100., end).unwrap();
+    let swap = DatedPairwiseVarianceSwap::new(
+        PairwisePosition::Long,
+        0.2,
+        0.2,
+        0.2,
+        100.,
+        0.,
+        0.,
+        vec![today],
+        vec![end],
+        end,
+    )
+    .unwrap();
+    let market = OutperformanceDatedMarket {
+        domestic_discount: &flat,
+        asset_1_risk_free: &flat,
+        asset_1_dividend: &flat,
+        asset_2_risk_free: &flat,
+        asset_2_dividend: &flat,
+        spot_1: 100.,
+        spot_2: 100.,
+        vol_1: OutperformanceVolInput::VolSurface(&surface),
+        vol_2: OutperformanceVolInput::Constant(0.),
+        correlations: OutperformanceCorrelations::simple(0.),
+    };
+    let vm = PairwiseVarianceSwapMarket {
+        forward_vol_1: PairwiseForwardVolSource::AtmVolSurface(&surface),
+        forward_vol_2: PairwiseForwardVolSource::ConstantVol(0.2),
+        basket_forward_vol: None,
+        correlation: 0.,
+        fixings_1: &[],
+        fixings_2: &[],
+        spot_1: None,
+        spot_2: None,
+    };
+    for clock in [
+        DayCounter::Act365Fixed,
+        DayCounter::Act360,
+        DayCounter::Act360IncludeLast,
+        DayCounter::OneDayCounter,
+    ] {
+        let tau = clock.year_fraction(today, end, None, None);
+        let expected = ql_vol::black76_undiscounted(100., 100., 0.3, 1., true);
+        let p = engine.price_dated(&opt, today, &clock, &market).unwrap();
+        assert_close(
+            p,
+            expected,
+            2e-13,
+            "outperformance from annual variance increment",
+        );
+        for vol in [
+            vm.forward_vol_1,
+            PairwiseForwardVolSource::VarianceCurve(&curve),
+        ] {
+            let swap_market = PairwiseVarianceSwapMarket {
+                forward_vol_1: vol,
+                ..vm
+            };
+            let pw = swap
+                .price_details(today, &flat, &clock, &swap_market)
+                .unwrap();
+            assert_close(
+                pw.future_variance_1,
+                0.09 / tau,
+                1e-15,
+                "annualized forward variance",
+            );
+            assert_close(
+                pw.npv,
+                25_000. * (0.09 / tau - 0.04),
+                2e-12,
+                "pairwise payoff",
+            );
+        }
+    }
+    let early = base.add_days(-1);
+    let flat = FlatYield::new(early, 0.);
+    let before = OutperformanceDatedMarket {
+        domestic_discount: &flat,
+        asset_1_risk_free: &flat,
+        asset_1_dividend: &flat,
+        asset_2_risk_free: &flat,
+        asset_2_dividend: &flat,
+        ..market
+    };
+    assert!(matches!(
+        engine.price_dated(&opt, early, &DayCounter::Act365Fixed, &before),
+        Err(PairwiseVarOutperformanceError::Surface(_))
+    ));
+}
+
+#[test]
+fn static_initial_conversion_also_converts_outperformance_barriers() {
+    let engine = AnalyticOutperformanceOptionEngine::default();
+    let opt = DatedOutperformanceOption::new(OptionType::Call, 0., 100., 100., 100., d(2027, 1, 2))
+        .unwrap()
+        .with_fx_adjustments(
+            OutperformanceFxAdjustment::None,
+            OutperformanceFxAdjustment::StaticInitialConversion { fx_spot: 1.25 },
+        )
+        .unwrap();
+    let market = OutperformanceScalarMarket {
+        spot_1: 150.,
+        spot_2: 100.,
+        rate_dom: 0.,
+        rate_1: 0.,
+        rate_2: 0.,
+        div_1: 0.,
+        div_2: 0.,
+        vol_1: 0.,
+        vol_2: 0.,
+        correlations: OutperformanceCorrelations::simple(0.),
+        expiry: 1.,
+    };
+    for (level, expected) in [(80., 70.), (80_f64.next_up(), 0.)] {
+        let gated = opt.with_knock_in_price(Some(level)).unwrap();
+        assert_close(
+            engine.price_scalar(&gated, &market).unwrap(),
+            expected,
+            1e-13,
+            "scaled knock-in",
+        );
+    }
+}
+
+#[test]
+fn pairwise_forward_variance_excludes_gaps_and_merges_overlaps() {
+    let base = d(2025, 1, 2);
+    let at = |i| base.add_days(i);
+    let date = |i| {
+        let (y, m, d) = at(i).ymd();
+        ql_vol::SurfaceDate::from_ymd(y, m, d).unwrap()
+    };
+    let dc = DayCounter::Act365Fixed;
+    let knots = [
+        (10, 0.001),
+        (30, 0.021),
+        (40, 0.025),
+        (90, 0.055),
+        (120, 0.064),
+    ];
+    let vc = EquityVarianceCurve::new(base, dc.clone(), knots.map(|(i, v)| (at(i), v)).to_vec())
+        .unwrap();
+    let vols = knots.map(|(i, v)| (v * 365. / i as f64).sqrt());
+    let surface = PiecewiseBlackVarianceSurface::from_dated_grid(
+        date(0),
+        &knots.map(|(i, _)| date(i)),
+        100.,
+        &[100.; 5],
+        &[95., 100., 105.],
+        &[vols.to_vec(), vols.to_vec(), vols.to_vec()],
+        Default::default(),
+    )
+    .unwrap();
+    let fixings = [0, 10, 30, 40, 90, 120].map(|i| (at(i), 100.));
+    let live = PairwiseVarianceSwapMarket {
+        forward_vol_1: PairwiseForwardVolSource::VarianceCurve(&vc),
+        forward_vol_2: PairwiseForwardVolSource::AtmVolSurface(&surface),
+        basket_forward_vol: None,
+        correlation: 0.5,
+        fixings_1: &fixings,
+        fixings_2: &fixings,
+        spot_1: None,
+        spot_2: None,
+    };
+    let trade = |starts: [i32; 3], ends: [i32; 3]| {
+        DatedPairwiseVarianceSwap::new(
+            PairwisePosition::Long,
+            0.2,
+            0.2,
+            0.2,
+            100.,
+            0.,
+            0.,
+            starts.map(at).to_vec(),
+            ends.map(at).to_vec(),
+            at(125),
+        )
+        .unwrap()
+    };
+    let swap = trade([0, 30, 90], [10, 40, 120]);
+    for (today, n, expected) in [
+        (0, 0, 0.014 * 365. / 50.),
+        (10, 1, 0.013 * 365. / 40.),
+        (20, 1, 0.013 * 365. / 40.),
+        (30, 1, 0.013 * 365. / 40.),
+        (40, 2, 0.009 * 365. / 30.),
+        (90, 2, 0.009 * 365. / 30.),
+        (120, 3, 0.),
+    ] {
+        let v = swap
+            .price_details(at(today), &FlatYield::new(at(today), 0.), &dc, &live)
+            .unwrap();
+        assert_eq!(v.realized_observations, n);
+        assert_close(v.future_variance_1, expected, 2e-15, "curve");
+        assert_close(v.future_variance_2, expected, 2e-15, "dated surface");
+        assert_close(
+            v.variance_1,
+            expected * ((3 - n) as f64 / 3.),
+            2e-15,
+            "weight by pairs",
+        );
+    }
+    let overlap = trade([0, 10, 90], [30, 40, 120]);
+    let v = overlap
+        .price_details(base, &FlatYield::new(base, 0.), &dc, &live)
+        .unwrap();
+    assert_close(
+        v.future_variance_1,
+        0.034 * 365. / 70.,
+        2e-15,
+        "union of overlapping windows",
+    );
+}
+
+#[test]
+fn pairwise_vega_amounts_retain_the_original_quoted_units() {
+    let today = d(2025, 1, 2);
+    let end = today.add_days(365);
+    let flat = FlatYield::new(today, 0.);
+    let dc = DayCounter::Act365Fixed;
+    for (n, k, vol) in [
+        (1e308, 0.2, 0.20001),
+        (1., 1e-310, 0.),
+        (1e-200, 1e200, 0.),
+        (1e100, 1e-200, 0.),
+        (1e-300, 1e150, 0.),
+    ] {
+        let trade = DatedPairwiseVarianceSwap::new(
+            PairwisePosition::Long,
+            k,
+            0.2,
+            0.2,
+            n,
+            0.,
+            0.,
+            vec![today],
+            vec![end],
+            end,
+        )
+        .unwrap();
+        let market = PairwiseVarianceSwapMarket {
+            forward_vol_1: PairwiseForwardVolSource::ConstantVol(vol),
+            forward_vol_2: PairwiseForwardVolSource::ConstantVol(0.2),
+            basket_forward_vol: None,
+            correlation: 0.,
+            fixings_1: &[],
+            fixings_2: &[],
+            spot_1: None,
+            spot_2: None,
+        };
+        let report = trade.price_details(today, &flat, &dc, &market).unwrap();
+        let expected = if vol == 0. {
+            -n * k * 50.
+        } else {
+            n * ((vol * vol - k * k) * 50. / k)
+        };
+        assert_close(
+            report.equity_amount_1 / expected,
+            1.,
+            1e-14,
+            "quoted amount",
+        );
+        assert_eq!(report.npv, report.equity_amount_1);
+    }
+}
+
+#[test]
+fn pairwise_cap_floor_and_limit_use_the_final_payment_units() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let today = d(2025, 1, 2);
+    let end = today.add_days(365);
+    let flat = FlatYield::new(today, c(0.));
+    let dc = DayCounter::Act365Fixed;
+    let market = PairwiseVarianceSwapMarket {
+        forward_vol_1: PairwiseForwardVolSource::ConstantVol(c(0.20001)),
+        forward_vol_2: PairwiseForwardVolSource::ConstantVol(c(0.20001)),
+        basket_forward_vol: None,
+        correlation: c(0.),
+        fixings_1: &[],
+        fixings_2: &[],
+        spot_1: None,
+        spot_2: None,
+    };
+    let trade = |k, n| {
+        DatedPairwiseVarianceSwap::new(
+            PairwisePosition::Long,
+            c(k),
+            c(k),
+            c(k),
+            c(n),
+            c(n),
+            c(0.),
+            vec![today],
+            vec![end],
+            end,
+        )
+        .unwrap()
+    };
+    let move_by = D::variable(1., 0);
+    for k in [1e-200, 1e-160, 1e200] {
+        let multiple = Some(move_by * (1. / k));
+        let p = trade(k, 1e-200)
+            .with_cap_floor(multiple, multiple)
+            .unwrap()
+            .price_details(today, &flat, &dc, &market)
+            .unwrap();
+        let v = p.final_variance_1;
+        assert_close(v.val, 1., 1e-15, "squared scaled strike");
+        assert_close(v.d1[0], 2., 2e-15, "scaled strike delta");
+        assert_close(v.d2[0][0], 2., 2e-15, "scaled strike gamma");
+    }
+    let p = trade(0.2, 1e308)
+        .with_payoff_limit(Some(move_by * 1e-4))
+        .unwrap()
+        .price_details(today, &flat, &dc, &market)
+        .unwrap();
+    assert!(p.pairwise_equity_amount.val > 2e304);
+    assert_close(p.npv.val / 2e304, 1., 1e-15, "payoff limit");
+    assert_eq!(p.npv.d1, [p.npv.val]);
+    assert_eq!(p.npv.d2, [[0.]]);
+
+    // At rho=1 with identical constituents a short basket offsets one leg.
+    let mut offset = trade(0.2, 1e307);
+    offset.basket_notional = move_by * -1e307;
+    let quote = PairwiseForwardVolSource::ConstantVol(c(0.28));
+    let equal = PairwiseVarianceSwapMarket {
+        forward_vol_1: quote,
+        forward_vol_2: quote,
+        correlation: c(1.),
+        ..market
+    };
+    let p = offset.price_details(today, &flat, &dc, &equal).unwrap();
+    assert_eq!(p.npv.val, p.equity_amount_1.val);
+    assert_eq!(p.npv.d1, [-p.npv.val]);
+}
+
+#[test]
+fn nearly_offsetting_exposures_keep_the_index_variance_and_its_risk() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    for y in [0.1, 0.1 + 1e-12] {
+        for rho in [-1., (-1_f64).next_up()] {
+            for index_input in [
+                DispersionIndexInput::Equicorrelation(c(rho)),
+                DispersionIndexInput::CorrelationMatrix([1., rho, rho, 1.].map(c).to_vec()),
+            ] {
+                let v = DispersionSwapSpec {
+                    position: PairwisePosition::Long,
+                    payoff_kind: DispersionPayoffKind::VarianceDispersion,
+                    weights: vec![c(1.), c(1.)],
+                    constituent_vols: vec![c(0.1), D::variable(y, 0)],
+                    index_input,
+                    strike: c(0.),
+                    notional: c(1.),
+                    discount_factor: c(1.),
+                }
+                .price_details()
+                .unwrap()
+                .index_variance;
+                let expected = (0.1 - y).powi(2) + 0.2 * y * (rho + 1.);
+                let delta = 2. * (y - 0.1) + 0.2 * (rho + 1.);
+                assert_close(v.val, expected, expected * 1e-14, "index variance");
+                assert_close(v.d1[0], delta, delta * 1e-14, "index delta");
+                assert_eq!(v.d2, [[2.]]);
+            }
+        }
+    }
+    for n in [7, 10] {
+        let rho = -1. / (n as f64 - 1.);
+        let mut matrix = vec![rho; n * n];
+        for i in 0..n {
+            matrix[i * n + i] = 1.;
+        }
+        for index_input in [
+            DispersionIndexInput::Equicorrelation(rho),
+            DispersionIndexInput::CorrelationMatrix(matrix),
+        ] {
+            let v = DispersionSwapSpec {
+                position: PairwisePosition::Long,
+                payoff_kind: DispersionPayoffKind::VarianceDispersion,
+                weights: vec![1. / n as f64; n],
+                constituent_vols: vec![0.1; n],
+                index_input,
+                strike: 0.,
+                notional: 1.,
+                discount_factor: 1.,
+            }
+            .price_details()
+            .unwrap()
+            .index_variance;
+            assert!((0.0..1e-18).contains(&v), "{n} names, variance {v:e}");
+        }
+    }
 }

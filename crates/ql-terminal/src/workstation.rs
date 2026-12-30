@@ -2,10 +2,10 @@ use super::*;
 use std::cell::RefCell;
 use std::sync::Arc;
 
-pub(super) const SWAP_5Y_ID: usize = 0;
-pub(super) const HESTON_CALL_ID: usize = 3;
-pub(super) const AUTOCALL_ID: usize = 5;
-pub(super) const CONVERTIBLE_TRADE_ID: usize = 6;
+const SWAP_5Y_ID: usize = 0;
+const HESTON_CALL_ID: usize = 3;
+const AUTOCALL_ID: usize = 5;
+const CONVERTIBLE_TRADE_ID: usize = 6;
 
 /// Allocation-free dependency key for the exposure cube.
 ///
@@ -34,19 +34,12 @@ impl ExposureCacheKey {
 }
 
 type InflationCacheValue = (DiscountCurve<f64>, CalibratedInflationCurve, bool);
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CreditCacheKey {
-    ref_date_serial: i32,
-    ois_quotes: [u64; 3],
-    scenario: ScenarioKind,
-}
-type CreditMetricsValue = (Arc<Vec<(String, f64)>>, f64, f64, f64);
-type CreditMetricsCacheValue = (Arc<Vec<(String, f64)>>, f64, f64, f64, bool);
+// A failed forward calibration also replaces the discount curve.
+type RateScenarioKey = (ql_portfolio::CurveCacheFingerprint, ScenarioKind);
+type CreditMetricsCacheValue = (Arc<Vec<(String, f64)>>, f64, f64, bool);
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct InflationCacheKey {
-    ref_date_serial: i32,
-    ois_quotes: [u64; 3],
-    scenario: ScenarioKind,
+    rates: RateScenarioKey,
     /// Exact structural dependency of the inflation helpers.  Keep labels and
     /// canonical float bits rather than a digest so a change to any quote
     /// cannot collide with a prior cache entry.
@@ -80,9 +73,74 @@ fn get_or_insert_cached<K: PartialEq, V: Clone>(
 
 const DEFAULT_OIS_QUOTES: [f64; 3] = [0.02, 0.021, 0.022];
 const DEFAULT_FWD_QUOTES: [f64; 3] = [0.025, 0.026, 0.027];
+const DEFAULT_CPI: f64 = 0.023;
+
+fn default_cpi_quote() -> (String, f64) {
+    ("CPI".to_string(), DEFAULT_CPI)
+}
 
 fn default_reference_date() -> Date {
     Date::from_ymd(2024, 1, 1).expect("valid workstation date")
+}
+
+fn default_market() -> MarketSnapshot {
+    MarketSnapshot {
+        ref_date: default_reference_date(),
+        ois_quotes: DEFAULT_OIS_QUOTES,
+        fwd_quotes: DEFAULT_FWD_QUOTES,
+        inflation_quotes: vec![default_cpi_quote()],
+        heston_params: HestonParams {
+            v0: 0.04,
+            kappa: 1.5,
+            theta: 0.04,
+            sigma_v: 0.3,
+            rho: -0.7,
+        },
+        eq_spot: 100.0,
+        eq_vol: 0.2,
+    }
+}
+
+pub(super) fn scenario_workstation_market(scenario: ScenarioKind) -> MarketSnapshot {
+    apply_scenario(default_market(), scenario, 0).0
+}
+
+fn apply_scenario(
+    mut s: MarketSnapshot,
+    scenario: ScenarioKind,
+    tick: usize,
+) -> (MarketSnapshot, bool) {
+    let mut adjusted = sanitize_market_snapshot(&mut s);
+    match scenario {
+        ScenarioKind::Normal => s.eq_spot += tick as f64 * 0.0001,
+        ScenarioKind::RatesPlus50Bp => {
+            s.ois_quotes.iter_mut().for_each(|x| *x += 0.005);
+            s.fwd_quotes.iter_mut().for_each(|x| *x += 0.005);
+        }
+        ScenarioKind::CurveInversion => {
+            const TWIST: [f64; 3] = [0.0100, 0.0040, -0.0025];
+            for (q, shift) in s.ois_quotes.iter_mut().zip(TWIST) {
+                *q += shift;
+            }
+            for (q, shift) in s.fwd_quotes.iter_mut().zip(TWIST) {
+                *q += shift;
+            }
+        }
+        ScenarioKind::EquityCrashMinus15Pct => {
+            s.eq_spot *= 0.85;
+            s.heston_params.v0 *= 1.5;
+            s.eq_vol *= 1.5_f64.sqrt();
+        }
+        ScenarioKind::CreditWideningPlus100Bp => {}
+        ScenarioKind::StagflationPlus150Bp => {
+            s.ois_quotes.iter_mut().for_each(|x| *x += 0.0025);
+            for (_, z) in &mut s.inflation_quotes {
+                *z += 0.015;
+            }
+        }
+    }
+    adjusted |= sanitize_market_snapshot(&mut s);
+    (s, adjusted)
 }
 
 fn sanitize_market_snapshot(s: &mut MarketSnapshot) -> bool {
@@ -90,6 +148,10 @@ fn sanitize_market_snapshot(s: &mut MarketSnapshot) -> bool {
     let mut adjusted = s.ref_date > Date::MAX.add_months(-20 * 12, false);
     if adjusted {
         s.ref_date = default_reference_date();
+    }
+    if s.inflation_quotes.is_empty() {
+        s.inflation_quotes.push(default_cpi_quote());
+        adjusted = true;
     }
     let mut sanitize = |value: &mut f64, lo, hi, default| {
         let next = finite_clamp(*value, lo, hi, default);
@@ -103,7 +165,7 @@ fn sanitize_market_snapshot(s: &mut MarketSnapshot) -> bool {
         sanitize(q, -0.04, 0.50, def);
     }
     for (_, z) in &mut s.inflation_quotes {
-        sanitize(z, -0.90, 5.0, 0.023);
+        sanitize(z, -0.90, 5.0, DEFAULT_CPI);
     }
     sanitize(&mut s.eq_spot, 1e-4, 1e6, 100.0);
     sanitize(&mut s.eq_vol, 1e-4, 5.0, 0.2);
@@ -129,7 +191,7 @@ fn scenario_inflation_quote_bump(market: &MarketSnapshot, scenario: ScenarioKind
     } else {
         0.0
     };
-    let expected_cpi: f64 = 0.023 + bump;
+    let expected_cpi = DEFAULT_CPI + bump;
     let extra = market
         .inflation_quotes
         .first()
@@ -148,9 +210,7 @@ impl InflationCacheKey {
     #[inline]
     fn from_market(market: &MarketSnapshot, scenario: ScenarioKind) -> Self {
         Self {
-            ref_date_serial: market.ref_date.0,
-            ois_quotes: market.ois_quotes.map(ql_portfolio::canonical_f64_bits),
-            scenario,
+            rates: (market.curve_fingerprint(), scenario),
             inflation_quotes: market
                 .inflation_quotes
                 .iter()
@@ -168,6 +228,30 @@ struct MarketCacheEntry {
     adjusted: bool,
 }
 
+// The public DAG can be cleared or used for other trades between ticks.
+pub(super) struct BookMark {
+    pub(super) risk: PortfolioRiskSummary,
+    pub(super) irs_npv: f64,
+    pub(super) heston_npv: f64,
+    pub(super) script_npv: f64,
+    pub(super) convertible_npv: f64,
+    pub(super) eq_vega: f64,
+}
+
+impl BookMark {
+    fn capture(dag: &PortfolioDag, risk: PortfolioRiskSummary) -> Self {
+        let npv = |id| dag.cached_trade_valuation(id).map_or(f64::NAN, |v| v.npv);
+        Self {
+            risk,
+            irs_npv: npv(SWAP_5Y_ID),
+            heston_npv: npv(HESTON_CALL_ID),
+            script_npv: npv(AUTOCALL_ID),
+            convertible_npv: npv(CONVERTIBLE_TRADE_ID),
+            eq_vega: dag.cached_heston_vega(HESTON_CALL_ID).unwrap_or(f64::NAN),
+        }
+    }
+}
+
 pub struct DeskWorkstation {
     pub dag: PortfolioDag,
     pub base_market: MarketSnapshot,
@@ -175,13 +259,13 @@ pub struct DeskWorkstation {
     pub chart_mode: ChartMode,
     pub npv_history: Vec<f64>,
     pub(super) trades: Vec<PortfolioTrade>,
-    pub(super) last_summary: PortfolioRiskSummary,
+    pub(super) last_book: BookMark,
     pub(super) tick: usize,
     /// Scenario snapshots are immutable within a tick.  Keep the last one in
     /// a small deterministic cache rather than rebuilding/cloning it for
     /// every telemetry helper.
     market_cache: RefCell<Option<MarketCacheEntry>>,
-    credit_metrics_cache: RefCell<Option<(CreditCacheKey, CreditMetricsCacheValue)>>,
+    credit_metrics_cache: RefCell<Option<(RateScenarioKey, CreditMetricsCacheValue)>>,
     inflation_metrics_cache: RefCell<Option<(InflationCacheKey, InflationMetricsCacheValue)>>,
     inflation_cache: RefCell<Option<(InflationCacheKey, InflationCacheValue)>>,
     exposure_cache: RefCell<Option<(ExposureCacheKey, Arc<ql_xva::NpvCube<f64>>)>>,
@@ -218,21 +302,7 @@ impl DeskWorkstation {
     }
 
     pub fn new() -> Self {
-        let market = MarketSnapshot {
-            ref_date: default_reference_date(),
-            ois_quotes: DEFAULT_OIS_QUOTES,
-            fwd_quotes: DEFAULT_FWD_QUOTES,
-            inflation_quotes: vec![("CPI".to_string(), 0.023)],
-            heston_params: HestonParams {
-                v0: 0.04,
-                kappa: 1.5,
-                theta: 0.04,
-                sigma_v: 0.3,
-                rho: -0.7,
-            },
-            eq_spot: 100.0,
-            eq_vol: 0.2,
-        };
+        let market = default_market();
         let program =
             ql_scripting::BytecodeProgram::compile(&ql_scripting::ScriptedProduct::autocallable(
                 vec![0.25, 0.5, 0.75, 1.0],
@@ -296,13 +366,13 @@ impl DeskWorkstation {
         let mut dag = PortfolioDag::new();
         let summary = dag.evaluate_portfolio(&market, &trades);
         let mut desk = Self {
+            last_book: BookMark::capture(&dag, summary),
             dag,
             base_market: market,
             scenario: ScenarioKind::Normal,
             chart_mode: ChartMode::YieldAndInflationCurves,
             npv_history: Vec::new(),
             trades,
-            last_summary: summary,
             tick: 0,
             market_cache: RefCell::new(None),
             credit_metrics_cache: RefCell::new(None),
@@ -324,16 +394,16 @@ impl DeskWorkstation {
             convertible_snapshot_base_market: None,
         };
         // Opening and subsequent marks must include the same positions.
-        let (_, _, _, cds_npv) = desk.credit_metrics(&desk.base_market, desk.scenario);
-        let (_, inflation_npv) = desk.inflation_metrics(&desk.base_market, desk.scenario);
+        let (_, _, cds_npv, _) = desk.credit_metrics(&desk.base_market, desk.scenario);
+        let (_, inflation_npv, _) = desk.inflation_metrics(&desk.base_market, desk.scenario);
         desk.npv_history
-            .push(desk.last_summary.total_npv + cds_npv + inflation_npv);
+            .push(desk.last_book.risk.total_npv + cds_npv + inflation_npv);
         desk
     }
     pub(super) fn evaluate_scenario_portfolio(
         &mut self,
         market: &MarketSnapshot,
-    ) -> (PortfolioRiskSummary, Option<&'static str>) {
+    ) -> (Option<&'static str>, usize, bool) {
         let bump = self.scenario_credit_bump();
         let mut bumped;
         let trades = if bump == 0.0 {
@@ -348,13 +418,17 @@ impl DeskWorkstation {
             &bumped
         };
         let mut evaluate = |m: &MarketSnapshot| self.dag.try_evaluate_portfolio_typed(trades, m);
-        if let Ok(summary) = evaluate(market) {
+        let (summary, warning) = if let Ok(summary) = evaluate(market) {
             (summary, None)
         } else if let Ok(summary) = evaluate(&with_default_curves(market)) {
             (summary, Some("Default portfolio curves"))
         } else {
-            (self.last_summary.clone(), Some("Prior portfolio marks"))
-        }
+            return (Some("Prior portfolio marks"), 0, false);
+        };
+        let trades = summary.last_trade_recomputes;
+        let rebuilt = summary.last_curve_recomputes > 0;
+        self.last_book = BookMark::capture(&self.dag, summary);
+        (warning, trades, rebuilt)
     }
 
     fn clear_derived_convertible_proposals(&mut self) {
@@ -411,12 +485,6 @@ impl DeskWorkstation {
         snapshot.validate()?;
         if snapshot.as_of != self.scenario_market().ref_date || snapshot.scenario != self.scenario {
             return Err("convertible snapshot date/scenario does not match live market");
-        }
-        if let Some(report) = &snapshot.netting_set_xva {
-            snapshot.clone().with_netting_set_xva(report.clone())?;
-        }
-        if let Some(report) = &snapshot.netting_set_xva_risk {
-            snapshot.clone().with_netting_set_xva_risk(report.clone())?;
         }
         self.install_convertible_desk_snapshot(snapshot);
         Ok(())
@@ -725,10 +793,19 @@ impl DeskWorkstation {
             panel,
         )?;
         let book = &analysis.book;
-        let accrued_cash = positions
+        // A coupon quote is per 100 par. Keep signed face as a separate
+        // factor until offsetting lots cancel.
+        let accrued = positions
             .iter()
-            .map(|p| ccb::accrued_interest_per_100(p.contract) / 100.0 * p.signed_face_notional)
-            .sum();
+            .map(|p| {
+                let quote = ccb::accrued_interest_per_100(p.contract);
+                (
+                    ql_ad::ScaledJetCoeff::from_f64(quote) / 100.,
+                    [p.signed_face_notional],
+                )
+            })
+            .collect::<Vec<_>>();
+        let accrued_cash = ql_ad::sum_products(&accrued);
         let mut snapshot = ConvertibleDeskSnapshot::try_from_book_cash(
             book.valuation_date,
             self.scenario,
@@ -851,37 +928,7 @@ impl DeskWorkstation {
         {
             return (entry.market.clone(), entry.adjusted);
         }
-        let mut s = self.base_market.clone();
-        let mut adjusted = sanitize_market_snapshot(&mut s);
-        match self.scenario {
-            ScenarioKind::Normal => s.eq_spot += self.tick as f64 * 0.0001,
-            ScenarioKind::RatesPlus50Bp => {
-                s.ois_quotes.iter_mut().for_each(|x| *x += 0.005);
-                s.fwd_quotes.iter_mut().for_each(|x| *x += 0.005);
-            }
-            ScenarioKind::CurveInversion => {
-                const TWIST: [f64; 3] = [0.0100, 0.0040, -0.0025];
-                for (q, shift) in s.ois_quotes.iter_mut().zip(TWIST) {
-                    *q += shift;
-                }
-                for (q, shift) in s.fwd_quotes.iter_mut().zip(TWIST) {
-                    *q += shift;
-                }
-            }
-            ScenarioKind::EquityCrashMinus15Pct => {
-                s.eq_spot *= 0.85;
-                s.heston_params.v0 *= 1.5;
-                s.eq_vol *= 1.5_f64.sqrt();
-            }
-            ScenarioKind::CreditWideningPlus100Bp => {}
-            ScenarioKind::StagflationPlus150Bp => {
-                s.ois_quotes.iter_mut().for_each(|x| *x += 0.0025);
-                for (_, z) in &mut s.inflation_quotes {
-                    *z += 0.015;
-                }
-            }
-        }
-        adjusted |= sanitize_market_snapshot(&mut s);
+        let (s, adjusted) = apply_scenario(self.base_market.clone(), self.scenario, tick_key);
         *self.market_cache.borrow_mut() = Some(MarketCacheEntry {
             scenario: self.scenario,
             tick_key,
@@ -895,21 +942,8 @@ impl DeskWorkstation {
         &self,
         market: &MarketSnapshot,
         scenario: ScenarioKind,
-    ) -> CreditMetricsValue {
-        let (buckets, jtd, hz, npv, _) = self.credit_metrics_with_status(market, scenario);
-        (buckets, jtd, hz, npv)
-    }
-
-    pub(super) fn credit_metrics_with_status(
-        &self,
-        market: &MarketSnapshot,
-        scenario: ScenarioKind,
     ) -> CreditMetricsCacheValue {
-        let key = CreditCacheKey {
-            ref_date_serial: market.ref_date.0,
-            ois_quotes: market.ois_quotes.map(ql_portfolio::canonical_f64_bits),
-            scenario,
-        };
+        let key = (market.curve_fingerprint(), scenario);
         get_or_insert_cached(&self.credit_metrics_cache, key, || {
             let d = market.ref_date;
             let mats = [1.0, 2.0, 3.0, 5.0, 10.0];
@@ -922,29 +956,22 @@ impl DeskWorkstation {
                 })
                 .collect();
             let (curves, mut used_fallback) = self.active_curve_system_with_status(market);
-            let active_ois = &curves.curves[0];
-            let mut discount = DiscountCurve::new(
-                d,
-                mats.to_vec(),
-                mats.iter()
-                    .map(|&t| active_ois.discount_factor(t).val())
-                    .collect(),
-            );
-            let calibrated = CalibratedCreditCurve::bootstrap(d, discount.clone(), 0.4, &quotes)
-                .unwrap_or_else(|_| {
-                    used_fallback = true;
-                    let default_curves =
-                        ql_portfolio::build_curve_system(&with_default_curves(market));
-                    discount = DiscountCurve::new(
-                        d,
-                        mats.to_vec(),
-                        mats.iter()
-                            .map(|&t| default_curves.curves[0].discount_factor(t).val())
-                            .collect(),
-                    );
-                    CalibratedCreditCurve::bootstrap(d, discount.clone(), 0.4, &quotes)
-                        .expect("default workstation credit calibration")
-                });
+            let calibrate = |curves: &ql_curves::CalibratedCurveSystem| {
+                let discount = DiscountCurve::new(
+                    d,
+                    mats.to_vec(),
+                    mats.iter()
+                        .map(|&t| curves.curves[0].discount_factor(t))
+                        .collect(),
+                );
+                CalibratedCreditCurve::bootstrap(d, discount.clone(), 0.4, &quotes)
+                    .map(|curve| (discount, curve))
+            };
+            let (discount, calibrated) = calibrate(&curves).unwrap_or_else(|_| {
+                used_fallback = true;
+                let defaults = ql_portfolio::build_curve_system(&with_default_curves(market));
+                calibrate(&defaults).expect("default workstation credit calibration")
+            });
             let cds = CreditDefaultSwap {
                 side: ProtectionSide::Buyer,
                 notional: 1_000_000.0,
@@ -953,16 +980,8 @@ impl DeskWorkstation {
                 payment_times: (1..=20).map(|i| i as f64 / 4.0).collect(),
                 accrual_fractions: vec![0.25; 20],
             };
-            let (_, cs01) = calibrated.value_and_par_cs01(|curve| {
-                let dc = discount.to_ad_curve(
-                    &discount
-                        .discounts
-                        .iter()
-                        .map(|&x| ql_ad::TapeVar::from_f64(x))
-                        .collect::<Vec<_>>(),
-                );
-                IsdaCdsEngine::price(&cds, &dc, curve).npv
-            });
+            let (cds_npv, cs01) =
+                calibrated.value_and_par_cs01_portfolio(std::slice::from_ref(&cds), &discount);
             let labels = ["1Y", "2Y", "3Y", "5Y", "10Y"];
             let buckets = Arc::new(
                 cs01.iter()
@@ -970,15 +989,8 @@ impl DeskWorkstation {
                     .map(|(x, label)| (label.to_string(), *x))
                     .collect(),
             );
-            let jtd = CalibratedCreditCurve::jump_to_default(&cds, 0.0);
-            let cds_npv = IsdaCdsEngine::price(&cds, &discount, &calibrated.curve).npv;
-            (
-                buckets,
-                jtd,
-                calibrated.curve.hazard_rates.iter().sum(),
-                cds_npv,
-                used_fallback,
-            )
+            let jtd = CalibratedCreditCurve::jump_to_default(&cds, cds_npv);
+            (buckets, jtd, cds_npv, used_fallback)
         })
     }
 
@@ -1033,15 +1045,6 @@ impl DeskWorkstation {
     }
 
     pub(super) fn inflation_metrics(
-        &self,
-        market: &MarketSnapshot,
-        scenario: ScenarioKind,
-    ) -> (f64, f64) {
-        let (delta, npv, _) = self.inflation_metrics_with_status(market, scenario);
-        (delta, npv)
-    }
-
-    pub(super) fn inflation_metrics_with_status(
         &self,
         market: &MarketSnapshot,
         scenario: ScenarioKind,

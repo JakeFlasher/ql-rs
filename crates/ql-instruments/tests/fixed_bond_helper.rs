@@ -62,6 +62,25 @@ fn close(got: f64, want: f64, tol: f64) {
 }
 
 #[test]
+fn failed_discount_does_not_leave_quote_operations_on_the_tape() {
+    use ql_ad::TapeScope;
+    let _guard = TapeScope::guard();
+    let (bond, settle) = &fixture()[1];
+    let helper = FixedBondCurveHelper::try_new(
+        bond,
+        *settle,
+        DayCounter::Act365Fixed,
+        DatedBondPrice::Dirty(100.),
+    )
+    .unwrap();
+    let curve =
+        ql_curves::FlatForwardCurve::new(reference(), TapeScope::with_active(|t| t.input(1000.)));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(helper.residual(&curve).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
 fn mixed_price_helpers_match_cpp_discount_nodes_and_rebootstrap_quote_shocks() {
     // QuantLib deb55dc: FixedRateBondHelper + PiecewiseYieldCurve<Discount,LogLinear>.
     // One cent per 100 on a single quoted bond, not one basis point of yield.

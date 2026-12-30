@@ -105,6 +105,54 @@ pub struct DatedCatValue<T: Real = f64> {
     pub dirty_per_100: Option<T>,
     pub payments: Vec<CatExpectedCash<T>>,
 }
+impl CatIborCoupon {
+    fn project<T: Real>(
+        &self,
+        as_of: Date,
+        market: Option<&OvernightMarket<'_, dyn YieldTermStructure<T> + '_>>,
+        spread: f64,
+    ) -> Result<(T, T), E> {
+        let accrual = finite(T::from_f64(self.notional * self.coupon.accrual_fraction()))?;
+        let amount = if self.gearing == 0. {
+            finite(accrual * spread)?
+        } else {
+            let market = market.ok_or(E::MissingIbor)?;
+            if market.as_of != as_of {
+                return Err(E::Terms("different IBOR as-of"));
+            }
+            self.coupon
+                .value(
+                    market,
+                    self.notional,
+                    T::from_f64(self.gearing),
+                    T::from_f64(spread),
+                )?
+                .amount
+        };
+        Ok((amount, accrual))
+    }
+}
+impl Coupon {
+    fn factor(
+        &self,
+        paths: &risk::LossPaths,
+        dates: SwapValuationDates,
+        owner: CatEntitlement,
+        vesting: CatCouponVesting,
+    ) -> Option<f64> {
+        let detached = self
+            .ex
+            .filter(|&d| !matches!(owner, CatEntitlement::HeldSince(h) if h < d));
+        dates.entitled_coupon(self.pay, detached).then(|| {
+            paths.average(|v| match vesting {
+                CatCouponVesting::AtPayment => v.fraction(self.pay),
+                CatCouponVesting::AtExOrPayment => v.fraction(self.ex.unwrap_or(self.pay)),
+                CatCouponVesting::CalendarDayAccrual => v.accrual(self.start, self.end),
+            })
+        })
+    }
+}
+
 impl DatedCatBond {
     pub fn from_fixed(
         bond: &DatedFixedBond,
@@ -185,6 +233,29 @@ impl DatedCatBond {
             vesting,
         })
     }
+    fn checked_paths(
+        &self,
+        book: &CatScenarioBook,
+        dates: SwapValuationDates,
+        owner: CatEntitlement,
+        reference: Date,
+    ) -> Result<risk::LossPaths, E> {
+        let a = book.as_of();
+        let mat = self.bond.principal_payments().last().unwrap().payment_date;
+        if !dates.valid(a, reference) {
+            return Err(E::Terms("invalid valuation dates"));
+        }
+        if dates.settlement < mat {
+            self.bond.outstanding_face(dates.settlement)?;
+        }
+        if let CatEntitlement::HeldSince(h) = owner {
+            if h > a {
+                return Err(E::Terms("future acquisition date"));
+            }
+            self.bond.outstanding_face(h)?;
+        }
+        Ok(book.paths(self.cover))
+    }
     /// The settlement *cash cutoff* changes entitlements, never the original catastrophe window.
     /// Supplied severity is known for each historical occurrence, including any pending recognition.
     /// Same deterministic rate projections/discount curves in all paths (no joint rate/peril model).
@@ -199,31 +270,9 @@ impl DatedCatBond {
     ) -> Result<DatedCatValue<T>, E> {
         ql_ad::TapeScope::rollback_on_err(|| {
             let a = book.as_of();
+            let paths = self.checked_paths(book, dates, owner, discount.reference_date())?;
             let mat = self.bond.principal_payments().last().unwrap().payment_date;
-            if !dates.valid(a, discount.reference_date()) {
-                return Err(E::Terms("invalid valuation dates"));
-            }
-            if dates.settlement < mat {
-                self.bond.outstanding_face(dates.settlement)?;
-            }
-            if let CatEntitlement::HeldSince(h) = owner {
-                if h > a {
-                    return Err(E::Terms("future acquisition date"));
-                }
-                self.bond.outstanding_face(h)?;
-            }
-            let paths = book.paths(self.cover);
-            let mut loss = CatLossSummary::default();
-            for (w, p) in &paths {
-                p.accumulate(&mut loss, *w, a, mat);
-            }
-            let avg = |f: &dyn Fn(&risk::LossPath) -> f64| {
-                paths
-                    .iter()
-                    .map(|(w, p)| w * f(p))
-                    .sum::<f64>()
-                    .clamp(0., 1.)
-            };
+            let loss = paths.summary(a, mat);
             let mut out = DatedCatValue {
                 measure: book.measure(),
                 loss,
@@ -244,42 +293,16 @@ impl DatedCatBond {
                 curve.as_ref().unwrap().at(date)
             };
             for c in &self.coupons {
-                if !dates.entitled(c.pay)
-                    || c.ex.is_some_and(|d| {
-                        d <= dates.settlement
-                            && !matches!(owner, CatEntitlement::HeldSince(h) if h < d)
-                    })
-                {
+                let Some(p) = c.factor(&paths, dates, owner, self.vesting) else {
                     continue;
-                }
-                let p = avg(&|v| match self.vesting {
-                    CatCouponVesting::AtPayment => v.fraction(c.pay),
-                    CatCouponVesting::AtExOrPayment => v.fraction(c.ex.unwrap_or(c.pay)),
-                    CatCouponVesting::CalendarDayAccrual => v.accrual(c.start, c.end),
-                });
+                };
                 let gross = match &c.base {
                     BaseCoupon::Fixed(x) => Some(T::from_f64(*x)),
                     BaseCoupon::Ibor(_) if p == 0. => None,
                     BaseCoupon::Ibor(x) => {
-                        let accrual =
-                            finite(T::from_f64(x.notional * x.coupon.accrual_fraction()))?;
+                        let (amount, accrual) = x.project(a, ibor, x.spread)?;
                         out.ibor_spread_annuity += accrual * p * factor(c.pay)?;
-                        Some(if x.gearing == 0. {
-                            finite(accrual * x.spread)?
-                        } else {
-                            let market = ibor.ok_or(E::MissingIbor)?;
-                            if market.as_of != a {
-                                return Err(E::Terms("different IBOR as-of"));
-                            }
-                            x.coupon
-                                .value(
-                                    market,
-                                    x.notional,
-                                    T::from_f64(x.gearing),
-                                    T::from_f64(x.spread),
-                                )?
-                                .amount
-                        })
+                        Some(amount)
                     }
                 };
                 let cash = finite(gross.unwrap_or(T::zero()) * p)?;
@@ -305,8 +328,8 @@ impl DatedCatBond {
                 .iter()
                 .filter(|p| dates.entitled(p.payment_date))
             {
-                let p = avg(&|v| v.fraction(pr.payment_date));
-                let l = avg(&|v| v.loss(pr.payment_date));
+                let p = paths.average(|v| v.fraction(pr.payment_date));
+                let l = paths.average(|v| v.loss(pr.payment_date));
                 let df = factor(pr.payment_date)?;
                 let cash = finite(T::from_f64(pr.amount * p))?;
                 let pv = finite(df * cash)?;

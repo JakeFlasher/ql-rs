@@ -1,8 +1,5 @@
 use super::*;
 
-pub(super) fn entitled(d: SwapValuationDates, pay: Date, ex: Option<Date>) -> bool {
-    d.entitled(pay) && ex.is_none_or(|x| x > d.settlement)
-}
 struct Receipt {
     pay: Date,
     ex: Option<Date>,
@@ -119,7 +116,7 @@ impl BondClaims {
     ) -> Result<Vec<AssetSwapBondCash<T>>, ProjectedAssetSwapError<S::Error>> {
         let mut cash = Vec::with_capacity(self.receipts.len() + usize::from(self.early));
         for r in &self.receipts {
-            if dates.is_some_and(|d| !entitled(d, r.pay, r.ex)) {
+            if dates.is_some_and(|d| !d.entitled_coupon(r.pay, r.ex)) {
                 continue;
             }
             let m = source.cash_at(r.row).map_err(Source)?;

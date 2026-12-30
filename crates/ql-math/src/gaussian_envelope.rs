@@ -507,12 +507,7 @@ impl Basket {
             }
             means.push(v);
             precise.push(mean);
-            keys.extend(groups.keys().map(|&k| (k, 0usize)));
             all.push(groups);
-        }
-        let loads: Vec<_> = keys.keys().map(|&k| f64::from_bits(k)).collect();
-        for (i, index) in keys.values_mut().enumerate() {
-            *index = i;
         }
         let mut common = Cash::default();
         let mut fixed = BTreeMap::new();
@@ -533,19 +528,34 @@ impl Basket {
                 fixed.insert(k, low);
             }
         }
-        let mut rows = Vec::new();
-        for group in all {
-            let mut row = Vec::new();
-            for (k, mut v) in group {
-                if let Some(c) = fixed.get(&k) {
+        for group in &mut all {
+            group.retain(|k, v| {
+                if let Some(c) = fixed.get(k) {
                     v.plus(c, -1.);
                 }
-                if !v.0.is_empty() {
-                    row.push((keys[&k], v));
-                }
-            }
-            rows.push(row);
+                !v.0.is_empty()
+            });
+            keys.extend(group.keys().map(|&k| (k, 0usize)));
         }
+        let mut loads: Vec<_> = keys.keys().map(|&k| f64::from_bits(k)).collect();
+        for (i, index) in keys.values_mut().enumerate() {
+            *index = i;
+        }
+        // Under the smallest residual term's Gaussian tilt the normalized
+        // loadings are h-b. This resolves switches between adjacent large
+        // loadings. Shift only when every subtraction is exact (FastTwoSum).
+        if let Some(&b) = loads.first()
+            && b > 0.
+            && loads.iter().all(|&h| h - (h - b) == b)
+        {
+            for h in &mut loads {
+                *h -= b;
+            }
+        }
+        let rows: Vec<Row> = all
+            .into_iter()
+            .map(|group| group.into_iter().map(|(k, v)| (keys[&k], v)).collect())
+            .collect();
         let empty = Vec::new();
         let cash = rows
             .iter()

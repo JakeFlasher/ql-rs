@@ -1,15 +1,18 @@
 //! Salmi–Toivanen (2014) 2D SVJ ADI-PIDE American LCP solver (European & American
 //! vanilla options with discrete proportional dividends) and 2D SVJ Single / Double
 //! Barrier PIDE solver with exact non-local jump-overshoot rebates (`RebateAtHit`
-//! and `RebateAtExpiry`) and exact `KI + KO == Vanilla` parity.
+//! and `RebateAtExpiry`) and exact zero-rebate `KI + KO == Vanilla` parity.
 
+use super::rollback::{Boundary, Rollback};
 use super::{
-    JumpOperator1D, PchipExtrap, PchipScratch, ProportionalDividend, SvjAdiConfig, SvjAdiStepper2D,
-    SvjPideError, SvjPideParams, WingAsymptotic, XBoundaryMode, build_anchored_sinh_grid,
-    build_backward_schedule, build_double_barrier_grid, build_variance_grid,
-    compute_log_spot_half_width, interp_2d,
+    PchipExtrap, PchipScratch, ProportionalDividend, SvjAdiConfig, SvjAdiStepper2D, SvjPideError,
+    SvjPideParams, WingAsymptotic, build_anchored_sinh_grid, build_backward_schedule,
+    build_double_barrier_grid, build_variance_grid, compute_log_spot_half_width, interp_2d,
 };
-use crate::AdiScheme;
+use crate::adi::{
+    barrier_cell_payoff, deterministic_hit_time, deterministic_vanilla,
+    intrinsic as vanilla_payoff, strike_units,
+};
 use ql_ad::{Real, TapeScope};
 
 /// Rebate payment timing convention (`RebateAtHit` vs `RebateAtExpiry`).
@@ -134,6 +137,55 @@ impl<T: Real> SvjBarrierSpec<T> {
         };
         spec.validate()?;
         Ok(spec)
+    }
+
+    pub(super) fn hit_rebate(&self, rate: T, time: T) -> T {
+        let payment = match self.rebate_timing {
+            SvjRebateTiming::RebateAtHit => time,
+            SvjRebateTiming::RebateAtExpiry => self.expiry,
+        };
+        self.rebate * (-rate * payment).exp()
+    }
+
+    pub(super) fn deterministic_price(
+        &self,
+        p: &SvjPideParams<T>,
+    ) -> Result<(T, T, bool), SvjPideError> {
+        let hit = deterministic_hit_time(
+            p.spot,
+            p.r - p.q,
+            self.expiry,
+            self.lower_barrier,
+            self.upper_barrier,
+        );
+        let vanilla = deterministic_vanilla(
+            (p.spot, self.strike, p.r, p.q, self.expiry),
+            self.is_call,
+            false,
+        );
+        let price = match (self.knock_in(), hit) {
+            (false, Some(t)) => self.hit_rebate(p.r, t),
+            (true, None) => self.rebate * (-p.r * self.expiry).exp(),
+            _ => vanilla,
+        };
+        if !price.all_lanes_finite() || (self.knock_in() && !vanilla.all_lanes_finite()) {
+            return Err(SvjPideError::NonFiniteResult(
+                "non-finite deterministic SVJ barrier value",
+            ));
+        }
+        Ok((price, vanilla, hit.is_some()))
+    }
+
+    pub(super) fn touched(&self, spot: f64) -> bool {
+        self.lower_barrier.is_some_and(|l| spot <= l)
+            || self.upper_barrier.is_some_and(|u| spot >= u)
+    }
+
+    pub(super) fn knock_in(&self) -> bool {
+        matches!(
+            self.kind,
+            SvjBarrierKind::UpIn | SvjBarrierKind::DownIn | SvjBarrierKind::DoubleKnockIn
+        )
     }
 
     pub fn validate(&self) -> Result<(), SvjPideError> {
@@ -282,7 +334,7 @@ impl SvjPideEngine {
     ) -> Result<SvjVanillaReport<T>, SvjPideError> {
         TapeScope::rollback_on_err(|| {
             self.config.validate()?;
-            params.validate()?;
+            let params = &*params.for_rollback()?;
             if !strike.all_lanes_finite()
                 || !expiry.all_lanes_finite()
                 || strike.val() <= 0.0
@@ -292,16 +344,36 @@ impl SvjPideEngine {
                     "invalid strike or expiry in SVJ vanilla PIDE",
                 ));
             }
-            let sorted_divs = validate_and_sort_dividends(dividends, expiry.val())?;
-            let intrinsic_spot = vanilla_payoff(params.spot, strike, is_call);
-            if expiry.val() <= 1e-15 {
-                if !intrinsic_spot.all_lanes_finite() {
+            let american = style == SvjExerciseStyle::American;
+            let mut sorted_divs = validate_and_sort_dividends(dividends, expiry.val())?;
+            let mut spot = params.spot;
+            if !american {
+                // In a European payoff every proportional factor commutes
+                // with the independent multiplicative stock return.
+                for event in sorted_divs.drain(..) {
+                    spot *= T::one() - event.ratio;
+                }
+            }
+            let intrinsic_spot = vanilla_payoff(spot, strike, is_call);
+            if params.at_expiry(expiry) || params.deterministic() {
+                let price = if params.at_expiry(expiry) {
+                    intrinsic_spot
+                } else if sorted_divs.is_empty() {
+                    deterministic_vanilla(
+                        (spot, strike, params.r, params.q, expiry),
+                        is_call,
+                        american,
+                    )
+                } else {
+                    deterministic_exercise(params, strike, expiry, is_call, &sorted_divs)
+                };
+                if !price.all_lanes_finite() {
                     return Err(SvjPideError::NonFiniteResult(
-                        "non-finite zero-expiry payoff",
+                        "non-finite deterministic SVJ payoff",
                     ));
                 }
                 return Ok(SvjVanillaReport {
-                    price: intrinsic_spot,
+                    price,
                     min_lambda_lcp: 0.0,
                     max_lambda_lcp: 0.0,
                     min_constraint_slack: 0.0,
@@ -312,9 +384,10 @@ impl SvjPideEngine {
                 });
             }
 
+            let (spot, strike, unit) = strike_units(spot, strike);
             let exp_v = expiry.val();
             let strike_ln = strike.val().ln();
-            let spot_ln = params.spot.val().ln();
+            let spot_ln = spot.val().ln();
             let half_width = compute_log_spot_half_width(params, exp_v, self.config.x_half_width);
             // Anchor grid on strike_ln (expanding only in quantized 0.5 steps if spot is far from strike)
             // so small spot perturbations in FD evaluate on the exact same mesh as AD.
@@ -342,9 +415,6 @@ impl SvjPideEngine {
             let nv = gv.nodes.len();
             let n = nx * nv;
 
-            let jump_op =
-                JumpOperator1D::build(&gx.nodes, &params.jump_law, self.config.merton_quad)?;
-            let kappa_j = params.jump_law.jump_compensator();
             let mut stepper = SvjAdiStepper2D::new(gx, gv, self.config.use_upwinding);
 
             // Terminal condition at tau = 0.
@@ -361,15 +431,11 @@ impl SvjPideEngine {
                 }
             }
 
-            let american = style == SvjExerciseStyle::American;
-            let mut lambda_lcp = vec![T::zero(); n];
-            let mut lam_prev = vec![T::zero(); n];
-            let mut u_old = vec![T::zero(); n];
-            let mut u_iter = vec![T::zero(); n];
-            let mut u_tilde = vec![T::zero(); n];
-            let mut j_old = vec![T::zero(); n];
-            let mut j_new = vec![T::zero(); n];
-            let mut source = vec![T::zero(); n];
+            let mut lambda_lcp = if american {
+                vec![T::zero(); n]
+            } else {
+                Vec::new()
+            };
             let mut pchip = PchipScratch::<T>::new(nx);
             let mut col_tmp = vec![T::zero(); nx];
 
@@ -389,34 +455,12 @@ impl SvjPideEngine {
 
             let s_min = T::from_f64(stepper.gx.nodes[0].exp());
             let s_max = T::from_f64(stepper.gx.nodes[nx - 1].exp());
-            let scale = strike.val().max(params.spot.val()).max(1.0);
-            let tol = self.config.fixed_point_tol * scale;
+            let mut rollback = Rollback::new(params, &self.config, n, strike.val().max(spot.val()));
 
             let mut rem_div_factor = T::one();
             let mut applied_divs: Vec<(T, T)> = Vec::with_capacity(sorted_divs.len());
-            let mut total_jump_iters = 0usize;
-            let mut max_step_iters = 0usize;
-            let mut last_splitting_defect = 0.0_f64;
 
             for step in &schedule {
-                let h = step.h;
-                let (th, scheme) = if step.is_rannacher {
-                    (T::one(), AdiScheme::Douglas)
-                } else {
-                    (T::from_f64(self.config.theta), self.config.scheme)
-                };
-                // Physical time interval [T - tau_end, T - tau_start].
-                let phys_t0 = expiry - step.tau_end;
-                let phys_t1 = expiry - step.tau_start;
-                let bar_lambda = params.intensity.step_average(phys_t0, phys_t1);
-                let jumps_active =
-                    bar_lambda.val() > 0.0 || bar_lambda.has_nonzero_derivative_lanes();
-
-                let always_rebuild = params.intensity.is_time_dependent()
-                    || h.has_nonzero_derivative_lanes()
-                    || bar_lambda.has_nonzero_derivative_lanes();
-                stepper.prepare_step(params, kappa_j, bar_lambda, h, th, false, always_rebuild)?;
-
                 let wing_start = vanilla_wings(
                     step.tau_start,
                     params.r,
@@ -443,110 +487,19 @@ impl SvjPideEngine {
                 );
                 let bc_low = wing_end.eval_left(T::from_f64(stepper.gx.nodes[0]));
                 let bc_high = wing_end.eval_right(T::from_f64(stepper.gx.nodes[nx - 1]));
-                let bc = XBoundaryMode::Dirichlet {
-                    low: bc_low,
-                    high: bc_high,
-                };
-
-                u_old.copy_from_slice(&u);
-                if american {
-                    // Salmi–Toivanen (2014) §3.2: freeze previous-step Lagrange multiplier
-                    // once per time step across inner jump fixed-point iterations.
-                    lam_prev.copy_from_slice(&lambda_lcp);
-                }
-                stepper.compute_base_operators(&u_old, params, bc);
-                if jumps_active && !step.is_rannacher {
-                    jump_op.apply_2d(&u_old, nv, |_| wing_start, bar_lambda, &mut j_old);
-                }
-
-                u_iter.copy_from_slice(&u_old);
-                let max_passes = if !jumps_active {
-                    1
-                } else {
-                    self.config.max_fixed_point_iters
-                };
-
-                let mut fp_defect = 0.0_f64;
-                let mut sp_defect = 0.0_f64;
-                let mut step_iters = 0usize;
-                for pass in 0..max_passes {
-                    step_iters = pass + 1;
-                    if jumps_active {
-                        jump_op.apply_2d(&u_iter, nv, |_| wing_end, bar_lambda, &mut j_new);
-                    }
-
-                    // Assemble explicit source = J_src + lambda_prev.
-                    for k in 0..n {
-                        let j_src = if !jumps_active {
-                            T::zero()
-                        } else if step.is_rannacher {
-                            j_new[k]
-                        } else {
-                            (j_old[k] + j_new[k]) * 0.5
-                        };
-                        source[k] = if american { j_src + lam_prev[k] } else { j_src };
-                    }
-
-                    stepper.adi_pass(&u_old, &source, params, h, th, scheme, bc, &mut u_tilde);
-
-                    fp_defect = 0.0;
-                    sp_defect = 0.0;
-                    if american {
-                        // Pointwise Ikonen–Toivanen / Salmi–Toivanen complementarity update:
-                        //   u^{n+1} - u_tilde = h * (lambda^{n+1} - lambda_prev)
-                        //   u^{n+1} >= Phi, lambda^{n+1} >= 0, lambda^{n+1} * (u^{n+1} - Phi) = 0.
-                        for j in 0..nv {
-                            u[j] = bc_low;
-                            lambda_lcp[j] = T::zero();
-                            u[(nx - 1) * nv + j] = bc_high;
-                            lambda_lcp[(nx - 1) * nv + j] = T::zero();
-                        }
-                        for (i, &phi) in intrinsic.iter().enumerate().take(nx - 1).skip(1) {
-                            for j in 0..nv {
-                                let k = i * nv + j;
-                                let old_l = lam_prev[k];
-                                let ut = u_tilde[k];
-                                let cand = old_l + (phi - ut) / h;
-                                if cand.val() > 0.0 {
-                                    lambda_lcp[k] = cand;
-                                    u[k] = phi;
-                                } else {
-                                    lambda_lcp[k] = T::zero();
-                                    u[k] = (ut - h * old_l).max_val(phi);
-                                }
-                                let d_fp = (u[k].val() - u_iter[k].val()).abs();
-                                let d_sp = (u[k].val() - ut.val()).abs();
-                                fp_defect = fp_defect.max(d_fp);
-                                sp_defect = sp_defect.max(d_sp);
-                            }
-                        }
-                    } else {
-                        for k in 0..n {
-                            let d_fp = (u_tilde[k].val() - u_iter[k].val()).abs();
-                            if d_fp > fp_defect {
-                                fp_defect = d_fp;
-                            }
-                        }
-                        u.copy_from_slice(&u_tilde);
-                    }
-                    u_iter.copy_from_slice(&u);
-
-                    if !jumps_active {
-                        break;
-                    }
-                    if pass >= 1 && fp_defect <= tol {
-                        break;
-                    }
-                }
-                if jumps_active && (max_passes < 2 || fp_defect > tol) {
-                    return Err(SvjPideError::ConvergenceFailure {
-                        iterations: step_iters,
-                        residual: fp_defect,
-                    });
-                }
-                total_jump_iters += step_iters;
-                max_step_iters = max_step_iters.max(step_iters);
-                last_splitting_defect = sp_defect.max(fp_defect);
+                rollback.advance(
+                    &mut stepper,
+                    step,
+                    expiry,
+                    Boundary::Fixed {
+                        low: bc_low,
+                        high: bc_high,
+                        start: wing_start,
+                        end: wing_end,
+                    },
+                    std::slice::from_mut(&mut u),
+                    american.then_some((intrinsic.as_slice(), lambda_lcp.as_mut_slice())),
+                )?;
 
                 // Apply discrete proportional dividend jump at ex-dividend boundary tau_end:
                 //   V(t_d^-, x, v) = V(t_d^+, x + ln(1 - delta), v).
@@ -622,9 +575,9 @@ impl SvjPideEngine {
                 &stepper.gx.nodes,
                 &stepper.gv.nodes,
                 &u,
-                params.spot.ln(),
+                spot.ln(),
                 params.v0,
-            );
+            ) * unit;
             let price = if american {
                 raw_price.max_val(intrinsic_spot)
             } else {
@@ -641,16 +594,16 @@ impl SvjPideEngine {
                 max_lambda_lcp,
                 min_constraint_slack,
                 max_complementarity_residual,
-                max_splitting_defect: last_splitting_defect,
-                jump_iterations: total_jump_iters,
-                max_step_iterations: max_step_iters,
+                max_splitting_defect: rollback.splitting_defect,
+                jump_iterations: rollback.iterations,
+                max_step_iterations: rollback.max_iterations,
             })
         })
     }
 
     /// Price a single or double barrier option under 2D Bates / Kou SVJ ADI-PIDE with
     /// exact non-local jump-overshoot rebates (`RebateAtHit` and `RebateAtExpiry`) and
-    /// exact `KI + KO == Vanilla` parity.
+    /// exact zero-rebate `KI + KO == Vanilla` parity.
     pub fn price_barrier<T: Real>(
         &self,
         params: &SvjPideParams<T>,
@@ -658,23 +611,11 @@ impl SvjPideEngine {
     ) -> Result<SvjBarrierReport<T>, SvjPideError> {
         TapeScope::rollback_on_err(|| {
             self.config.validate()?;
-            params.validate()?;
+            let params = &*params.for_rollback()?;
             spec.validate()?;
 
-            let spot_v = params.spot.val();
-            let breached = spec
-                .lower_barrier
-                .is_some_and(|l| spot_v <= l + barrier_eps(l))
-                || spec
-                    .upper_barrier
-                    .is_some_and(|u| spot_v >= u - barrier_eps(u));
-
-            let is_knock_in = matches!(
-                spec.kind,
-                SvjBarrierKind::UpIn | SvjBarrierKind::DownIn | SvjBarrierKind::DoubleKnockIn
-            );
-
-            if breached {
+            let is_knock_in = spec.knock_in();
+            if spec.touched(params.spot.val()) {
                 if is_knock_in {
                     let van =
                         self.price_european(params, spec.strike, spec.expiry, spec.is_call)?;
@@ -685,12 +626,7 @@ impl SvjPideEngine {
                         max_step_iterations: van.max_step_iterations,
                     });
                 } else {
-                    let pv_rebate = match spec.rebate_timing {
-                        SvjRebateTiming::RebateAtHit => spec.rebate,
-                        SvjRebateTiming::RebateAtExpiry => {
-                            spec.rebate * (-params.r * spec.expiry).exp()
-                        }
-                    };
+                    let pv_rebate = spec.hit_rebate(params.r, T::zero());
                     if !pv_rebate.all_lanes_finite() {
                         return Err(SvjPideError::NonFiniteResult(
                             "non-finite breached barrier rebate",
@@ -705,7 +641,7 @@ impl SvjPideEngine {
                 }
             }
 
-            if spec.expiry.val() <= 1e-15 {
+            if params.at_expiry(spec.expiry) {
                 let price = if is_knock_in {
                     spec.rebate
                 } else {
@@ -728,73 +664,47 @@ impl SvjPideEngine {
                 });
             }
 
-            if !is_knock_in {
-                let ko = self.solve_knockout_core(
-                    params,
-                    spec,
-                    KnockoutMode::PayoffAndRebate {
-                        diffusion_rebate: spec.rebate,
-                        overshoot_rebate: spec.rebate,
-                    },
-                )?;
+            if params.deterministic() {
+                let (price, vanilla, _) = spec.deterministic_price(params)?;
                 return Ok(SvjBarrierReport {
-                    price: ko.0,
-                    vanilla_price: None,
-                    jump_iterations: ko.1,
-                    max_step_iterations: ko.2,
+                    price,
+                    vanilla_price: is_knock_in.then_some(vanilla),
+                    jump_iterations: 0,
+                    max_step_iterations: 0,
                 });
             }
 
-            // Exact Knock-In via in-out parity:
-            //   KI(R) = Vanilla - KO(R = 0) + NoTouch(R paid at expiry if never hit).
+            // A remote knock-out can exceed the vanilla on mismatched grids.
+            // Use one bounded payoff leg for both sides of zero-rebate parity.
             let van = self.price_european(params, spec.strike, spec.expiry, spec.is_call)?;
-            let ko_spec_zero = SvjBarrierSpec {
-                kind: match spec.kind {
-                    SvjBarrierKind::UpIn => SvjBarrierKind::UpOut,
-                    SvjBarrierKind::DownIn => SvjBarrierKind::DownOut,
-                    SvjBarrierKind::DoubleKnockIn => SvjBarrierKind::DoubleKnockOut,
-                    _ => unreachable!(),
-                },
-                rebate: T::zero(),
-                ..*spec
-            };
-            let ko_zero = self.solve_knockout_core(
-                params,
-                &ko_spec_zero,
-                KnockoutMode::PayoffAndRebate {
-                    diffusion_rebate: T::zero(),
-                    overshoot_rebate: T::zero(),
-                },
-            )?;
-            let mut total_iters = van.jump_iterations + ko_zero.1;
-            let mut max_step = van.max_step_iterations.max(ko_zero.2);
-
-            let has_rebate = spec.rebate.val() != 0.0 || spec.rebate.has_nonzero_derivative_lanes();
-            let no_touch = if has_rebate {
-                let nt = self.solve_knockout_core(
-                    params,
-                    &ko_spec_zero,
-                    KnockoutMode::NoTouchSurvival(spec.rebate),
-                )?;
-                total_iters += nt.1;
-                max_step = max_step.max(nt.2);
-                nt.0
-            } else {
-                T::zero()
-            };
-
-            let ki_core = (van.price - ko_zero.0).max_val(T::zero());
-            let price = ki_core + no_touch;
+            let (out, iters, max_step) =
+                self.solve_knockout_core(params, spec, KnockoutMode::Payoff)?;
+            let out = out.max_val(T::zero()).min_val(van.price);
+            let mut price = if is_knock_in { van.price - out } else { out };
+            let mut jump_iterations = van.jump_iterations + iters;
+            let mut max_step_iterations = van.max_step_iterations.max(max_step);
+            // A unit solve has the same convergence tolerance at tiny and active-zero rebates.
+            if spec.rebate.val() != 0.0 || spec.rebate.has_nonzero_derivative_lanes() {
+                let mode = if is_knock_in {
+                    KnockoutMode::NoTouch
+                } else {
+                    KnockoutMode::Hit
+                };
+                let (unit, iters, steps) = self.solve_knockout_core(params, spec, mode)?;
+                price += unit * spec.rebate;
+                jump_iterations += iters;
+                max_step_iterations = max_step_iterations.max(steps);
+            }
             if !price.all_lanes_finite() {
                 return Err(SvjPideError::NonFiniteResult(
-                    "non-finite knock-in SVJ barrier price",
+                    "non-finite SVJ barrier price",
                 ));
             }
             Ok(SvjBarrierReport {
                 price,
-                vanilla_price: Some(van.price),
-                jump_iterations: total_iters,
-                max_step_iterations: max_step,
+                vanilla_price: is_knock_in.then_some(van.price),
+                jump_iterations,
+                max_step_iterations,
             })
         })
     }
@@ -812,59 +722,49 @@ impl SvjPideEngine {
     ) -> Result<SvjBarrierDecompositionReport<T>, SvjPideError> {
         TapeScope::rollback_on_err(|| {
             self.config.validate()?;
-            params.validate()?;
+            let params = &*params.for_rollback()?;
             spec.validate()?;
-            if !matches!(
-                spec.kind,
-                SvjBarrierKind::UpOut | SvjBarrierKind::DownOut | SvjBarrierKind::DoubleKnockOut
-            ) {
+            if spec.knock_in() {
                 return Err(SvjPideError::InvalidParameters(
                     "price_knockout_decomposition requires a Knock-Out barrier kind",
                 ));
             }
-            let spot_v = params.spot.val();
-            let breached = spec
-                .lower_barrier
-                .is_some_and(|l| spot_v <= l + barrier_eps(l))
-                || spec
-                    .upper_barrier
-                    .is_some_and(|u| spot_v >= u - barrier_eps(u));
-            if breached || spec.expiry.val() <= 1e-15 {
-                let rep = self.price_barrier(params, spec)?;
+            let breached = spec.touched(params.spot.val());
+            if breached || params.at_expiry(spec.expiry) || params.deterministic() {
+                let (price, _, breached) = if breached || params.at_expiry(spec.expiry) {
+                    (self.price_barrier(params, spec)?.price, T::zero(), breached)
+                } else {
+                    spec.deterministic_price(params)?
+                };
                 return Ok(SvjBarrierDecompositionReport {
-                    total_price: rep.price,
-                    payoff_only_pv: if breached { T::zero() } else { rep.price },
-                    total_rebate_pv: if breached { rep.price } else { T::zero() },
-                    diffusion_hit_rebate_pv: if breached { rep.price } else { T::zero() },
+                    total_price: price,
+                    payoff_only_pv: if breached { T::zero() } else { price },
+                    total_rebate_pv: if breached { price } else { T::zero() },
+                    diffusion_hit_rebate_pv: if breached { price } else { T::zero() },
                     jump_overshoot_rebate_pv: T::zero(),
-                    jump_iterations: rep.jump_iterations,
+                    jump_iterations: 0,
                 });
             }
 
-            let (payoff_pv, it1, _) = self.solve_knockout_core(
+            let payoff = self.price_barrier(
                 params,
-                spec,
-                KnockoutMode::PayoffAndRebate {
-                    diffusion_rebate: T::zero(),
-                    overshoot_rebate: T::zero(),
+                &SvjBarrierSpec {
+                    rebate: T::zero(),
+                    ..*spec
                 },
             )?;
-            let (diff_reb, it2, _) = self.solve_knockout_core(
-                params,
-                spec,
-                KnockoutMode::RebateOnly {
-                    diffusion_rebate: spec.rebate,
-                    overshoot_rebate: T::zero(),
-                },
-            )?;
-            let (ov_reb, it3, _) = self.solve_knockout_core(
-                params,
-                spec,
-                KnockoutMode::RebateOnly {
-                    diffusion_rebate: T::zero(),
-                    overshoot_rebate: spec.rebate,
-                },
-            )?;
+            let payoff_pv = payoff.price;
+            let mut jump_iterations = payoff.jump_iterations;
+            let mut rebate = |mode| {
+                if spec.rebate.val() == 0. && !spec.rebate.has_nonzero_derivative_lanes() {
+                    return Ok::<_, SvjPideError>(T::zero());
+                }
+                let (unit, iters, _) = self.solve_knockout_core(params, spec, mode)?;
+                jump_iterations += iters;
+                Ok(spec.rebate * unit)
+            };
+            let diff_reb = rebate(KnockoutMode::DiffusionHit)?;
+            let ov_reb = rebate(KnockoutMode::JumpOvershoot)?;
             let total_reb = diff_reb + ov_reb;
             let total_price = payoff_pv + total_reb;
             if !total_price.all_lanes_finite()
@@ -882,7 +782,7 @@ impl SvjPideEngine {
                 total_rebate_pv: total_reb,
                 diffusion_hit_rebate_pv: diff_reb,
                 jump_overshoot_rebate_pv: ov_reb,
-                jump_iterations: it1 + it2 + it3,
+                jump_iterations,
             })
         })
     }
@@ -893,7 +793,7 @@ impl SvjPideEngine {
         &self,
         params: &SvjPideParams<T>,
         spec: &SvjBarrierSpec<T>,
-        mode: KnockoutMode<T>,
+        mode: KnockoutMode,
     ) -> Result<(T, usize, usize), SvjPideError> {
         let exp_v = spec.expiry.val();
         let half_width = compute_log_spot_half_width(params, exp_v, self.config.x_half_width);
@@ -949,34 +849,35 @@ impl SvjPideEngine {
         let nv = gv.nodes.len();
         let n = nx * nv;
 
-        let jump_op = JumpOperator1D::build(&gx.nodes, &params.jump_law, self.config.merton_quad)?;
-        let kappa_j = params.jump_law.jump_compensator();
         let mut stepper = SvjAdiStepper2D::new(gx, gv, self.config.use_upwinding);
 
         let has_lower = spec.lower_barrier.is_some();
         let has_upper = spec.upper_barrier.is_some();
-        let s_min = T::from_f64(stepper.gx.nodes[0].exp());
-        let s_max = T::from_f64(stepper.gx.nodes[nx - 1].exp());
-
-        // Terminal condition at tau = 0.
+        let spots: Vec<_> = stepper.gx.nodes.iter().map(|x| x.exp()).collect();
+        let s_min = T::from_f64(spots[0]);
+        let s_max = T::from_f64(spots[nx - 1]);
+        let diffuse = params.v0.val() > 0. || (params.kappa.val() > 0. && params.theta.val() > 0.);
         let mut u = vec![T::zero(); n];
         for i in 0..nx {
             let pay = if (i == 0 && has_lower) || (i == nx - 1 && has_upper) {
-                mode.diffusion_rebate_at(T::zero(), params.r, spec.rebate_timing)
+                mode.rebates::<T>(T::one()).0
             } else {
                 match mode {
-                    KnockoutMode::PayoffAndRebate { .. } => vanilla_payoff(
-                        T::from_f64(stepper.gx.nodes[i].exp()),
-                        spec.strike,
-                        spec.is_call,
-                    ),
-                    KnockoutMode::RebateOnly { .. } => T::zero(),
-                    KnockoutMode::NoTouchSurvival(r_surv) => r_surv,
+                    KnockoutMode::Payoff
+                        if diffuse && i > 0 && i + 1 < nx && stepper.gx.nodes[i] == strike_ln =>
+                    {
+                        // The anchored node carries half of each neighbouring cell.
+                        let width = 0.5 * (spots[i + 1] - spots[i - 1]);
+                        barrier_cell_payoff(T::from_f64(spots[i]), spec.strike, spec.is_call, width)
+                    }
+                    KnockoutMode::Payoff => {
+                        vanilla_payoff(T::from_f64(spots[i]), spec.strike, spec.is_call)
+                    }
+                    KnockoutMode::NoTouch => T::one(),
+                    _ => T::zero(),
                 }
             };
-            for j in 0..nv {
-                u[i * nv + j] = pay;
-            }
+            u[i * nv..(i + 1) * nv].fill(pay);
         }
 
         let schedule = build_backward_schedule(
@@ -988,103 +889,30 @@ impl SvjPideEngine {
             n,
         )?;
 
-        let mut u_old = vec![T::zero(); n];
-        let mut u_iter = vec![T::zero(); n];
-        let mut u_tilde = vec![T::zero(); n];
-        let mut j_old = vec![T::zero(); n];
-        let mut j_new = vec![T::zero(); n];
-        let mut source = vec![T::zero(); n];
-
-        let scale = spec
-            .strike
-            .val()
-            .max(params.spot.val())
-            .max(spec.rebate.val().abs())
-            .max(1.0);
-        let tol = self.config.fixed_point_tol * scale;
-
-        let mut total_jump_iters = 0usize;
-        let mut max_step_iters = 0usize;
-
+        let scale = if matches!(mode, KnockoutMode::Payoff) {
+            spec.strike.val().max(params.spot.val())
+        } else {
+            1.
+        };
+        let mut rollback = Rollback::new(params, &self.config, n, scale);
         for step in &schedule {
-            let h = step.h;
-            let (th, scheme) = if step.is_rannacher {
-                (T::one(), AdiScheme::Douglas)
-            } else {
-                (T::from_f64(self.config.theta), self.config.scheme)
-            };
-            let phys_t0 = spec.expiry - step.tau_end;
-            let phys_t1 = spec.expiry - step.tau_start;
-            let bar_lambda = params.intensity.step_average(phys_t0, phys_t1);
-            let jumps_active = bar_lambda.val() > 0.0 || bar_lambda.has_nonzero_derivative_lanes();
-
-            let always_rebuild = params.intensity.is_time_dependent()
-                || h.has_nonzero_derivative_lanes()
-                || bar_lambda.has_nonzero_derivative_lanes();
-            stepper.prepare_step(params, kappa_j, bar_lambda, h, th, false, always_rebuild)?;
-
             let (wing_start, _, _) =
                 barrier_wings_and_bc(step.tau_start, params.r, params.q, spec, mode, s_min, s_max);
             let (wing_end, bc_low, bc_high) =
                 barrier_wings_and_bc(step.tau_end, params.r, params.q, spec, mode, s_min, s_max);
-            let bc = XBoundaryMode::Dirichlet {
-                low: bc_low,
-                high: bc_high,
-            };
-
-            u_old.copy_from_slice(&u);
-            stepper.compute_base_operators(&u_old, params, bc);
-            if jumps_active && !step.is_rannacher {
-                jump_op.apply_2d(&u_old, nv, |_| wing_start, bar_lambda, &mut j_old);
-            }
-
-            u_iter.copy_from_slice(&u_old);
-            let max_passes = if !jumps_active {
-                1
-            } else {
-                self.config.max_fixed_point_iters
-            };
-
-            let mut step_iters = 0usize;
-            let mut last_diff = 0.0_f64;
-            for pass in 0..max_passes {
-                step_iters = pass + 1;
-                if jumps_active {
-                    jump_op.apply_2d(&u_iter, nv, |_| wing_end, bar_lambda, &mut j_new);
-                }
-                for k in 0..n {
-                    source[k] = if !jumps_active {
-                        T::zero()
-                    } else if step.is_rannacher {
-                        j_new[k]
-                    } else {
-                        (j_old[k] + j_new[k]) * 0.5
-                    };
-                }
-                stepper.adi_pass(&u_old, &source, params, h, th, scheme, bc, &mut u_tilde);
-
-                let mut diff = 0.0_f64;
-                for k in 0..n {
-                    let d = (u_tilde[k].val() - u_iter[k].val()).abs();
-                    if d > diff {
-                        diff = d;
-                    }
-                }
-                last_diff = diff;
-                u.copy_from_slice(&u_tilde);
-                u_iter.copy_from_slice(&u);
-                if !jumps_active || (pass >= 1 && diff <= tol) {
-                    break;
-                }
-            }
-            if jumps_active && (max_passes < 2 || last_diff > tol) {
-                return Err(SvjPideError::ConvergenceFailure {
-                    iterations: step_iters,
-                    residual: last_diff,
-                });
-            }
-            total_jump_iters += step_iters;
-            max_step_iters = max_step_iters.max(step_iters);
+            rollback.advance(
+                &mut stepper,
+                step,
+                spec.expiry,
+                Boundary::Fixed {
+                    low: bc_low,
+                    high: bc_high,
+                    start: wing_start,
+                    end: wing_end,
+                },
+                std::slice::from_mut(&mut u),
+                None,
+            )?;
         }
 
         if u.iter().any(|v| !v.all_lanes_finite()) {
@@ -1105,71 +933,54 @@ impl SvjPideEngine {
                 "non-finite SVJ barrier price",
             ));
         }
-        Ok((price, total_jump_iters, max_step_iters))
+        Ok((price, rollback.iterations, rollback.max_iterations))
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-enum KnockoutMode<T: Real> {
-    PayoffAndRebate {
-        diffusion_rebate: T,
-        overshoot_rebate: T,
-    },
-    RebateOnly {
-        diffusion_rebate: T,
-        overshoot_rebate: T,
-    },
-    NoTouchSurvival(T),
+enum KnockoutMode {
+    Payoff,
+    Hit,
+    DiffusionHit,
+    JumpOvershoot,
+    NoTouch,
 }
 
-impl<T: Real> KnockoutMode<T> {
-    #[inline]
-    fn diffusion_rebate_at(&self, tau: T, r: T, timing: SvjRebateTiming) -> T {
-        let base = match *self {
-            Self::PayoffAndRebate {
-                diffusion_rebate, ..
-            }
-            | Self::RebateOnly {
-                diffusion_rebate, ..
-            } => diffusion_rebate,
-            Self::NoTouchSurvival(_) => T::zero(),
-        };
-        match timing {
-            SvjRebateTiming::RebateAtHit => base,
-            SvjRebateTiming::RebateAtExpiry => base * (-r * tau).exp(),
-        }
-    }
-
-    #[inline]
-    fn overshoot_rebate_at(&self, tau: T, r: T, timing: SvjRebateTiming) -> T {
-        let base = match *self {
-            Self::PayoffAndRebate {
-                overshoot_rebate, ..
-            }
-            | Self::RebateOnly {
-                overshoot_rebate, ..
-            } => overshoot_rebate,
-            Self::NoTouchSurvival(_) => T::zero(),
-        };
-        match timing {
-            SvjRebateTiming::RebateAtHit => base,
-            SvjRebateTiming::RebateAtExpiry => base * (-r * tau).exp(),
+impl KnockoutMode {
+    fn rebates<T: Real>(self, unit: T) -> (T, T) {
+        match self {
+            Self::Hit => (unit, unit),
+            Self::DiffusionHit => (unit, T::zero()),
+            Self::JumpOvershoot => (T::zero(), unit),
+            Self::Payoff | Self::NoTouch => (T::zero(), T::zero()),
         }
     }
 }
 
-#[inline]
-fn barrier_eps(b: f64) -> f64 {
-    1e-12 * b.abs().max(1.0)
-}
-
-#[inline]
-fn vanilla_payoff<T: Real>(spot: T, strike: T, is_call: bool) -> T {
-    if is_call {
-        (spot - strike).max_val(T::zero())
-    } else {
-        (strike - spot).max_val(T::zero())
+// Maximize discounted intrinsic on both sides of each ex-dividend event.
+// Express each segment in date-zero cash to avoid a growing forward.
+fn deterministic_exercise<T: Real>(
+    p: &SvjPideParams<T>,
+    strike: T,
+    expiry: T,
+    is_call: bool,
+    dividends: &[ProportionalDividend<T>],
+) -> T {
+    let mut best = T::zero();
+    let mut spot = p.spot;
+    let mut start = T::zero();
+    for i in 0..=dividends.len() {
+        let event = dividends.get(i);
+        let end = event.map_or(expiry, |d| T::from_f64(d.time));
+        let s = spot * (-p.q * start).exp();
+        let k = strike * (-p.r * start).exp();
+        best = deterministic_vanilla((s, k, p.r, p.q, end - start), is_call, true).max_val(best);
+        if let Some(d) = event {
+            spot *= T::one() - d.ratio;
+        }
+        start = end;
     }
+    best
 }
 
 /// Deep-ITM affine wing asymptotic $(A, B)$ maximizing over immediate exercise,
@@ -1264,20 +1075,22 @@ fn barrier_wings_and_bc<T: Real>(
     r: T,
     q: T,
     spec: &SvjBarrierSpec<T>,
-    mode: KnockoutMode<T>,
+    mode: KnockoutMode,
     s_min: T,
     s_max: T,
 ) -> (WingAsymptotic<T>, T, T) {
     let df_r = (-r * tau).exp();
     let df_q = (-q * tau).exp();
-    let diff_reb = mode.diffusion_rebate_at(tau, r, spec.rebate_timing);
-    let ov_reb = mode.overshoot_rebate_at(tau, r, spec.rebate_timing);
+    let (diff_reb, ov_reb) = mode.rebates(match spec.rebate_timing {
+        SvjRebateTiming::RebateAtHit => T::one(),
+        SvjRebateTiming::RebateAtExpiry => df_r,
+    });
 
     let (a_left, b_left, bc_low) = if spec.lower_barrier.is_some() {
         (ov_reb, T::zero(), diff_reb)
     } else {
         match mode {
-            KnockoutMode::PayoffAndRebate { .. } => {
+            KnockoutMode::Payoff => {
                 if spec.is_call {
                     (T::zero(), T::zero(), T::zero())
                 } else {
@@ -1286,11 +1099,8 @@ fn barrier_wings_and_bc<T: Real>(
                     (a, b, (a + b * s_min).max_val(T::zero()))
                 }
             }
-            KnockoutMode::RebateOnly { .. } => (T::zero(), T::zero(), T::zero()),
-            KnockoutMode::NoTouchSurvival(r_surv) => {
-                let v = r_surv * df_r;
-                (v, T::zero(), v)
-            }
+            KnockoutMode::NoTouch => (df_r, T::zero(), df_r),
+            _ => (T::zero(), T::zero(), T::zero()),
         }
     };
 
@@ -1298,7 +1108,7 @@ fn barrier_wings_and_bc<T: Real>(
         (ov_reb, T::zero(), diff_reb)
     } else {
         match mode {
-            KnockoutMode::PayoffAndRebate { .. } => {
+            KnockoutMode::Payoff => {
                 if spec.is_call {
                     let a = -spec.strike * df_r;
                     let b = df_q;
@@ -1307,11 +1117,8 @@ fn barrier_wings_and_bc<T: Real>(
                     (T::zero(), T::zero(), T::zero())
                 }
             }
-            KnockoutMode::RebateOnly { .. } => (T::zero(), T::zero(), T::zero()),
-            KnockoutMode::NoTouchSurvival(r_surv) => {
-                let v = r_surv * df_r;
-                (v, T::zero(), v)
-            }
+            KnockoutMode::NoTouch => (df_r, T::zero(), df_r),
+            _ => (T::zero(), T::zero(), T::zero()),
         }
     };
 

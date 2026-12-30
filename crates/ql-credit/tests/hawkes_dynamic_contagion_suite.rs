@@ -1715,6 +1715,54 @@ fn guards_reject_supercritical_strip_breach_invalid_inputs_with_zero_tape_leak()
 }
 
 #[test]
+fn nested_hawkes_calibration_recovers_the_intensity_from_its_tranche_losses() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let model = |intensity| {
+        HawkesContagionParams::self_exciting_flat(
+            intensity,
+            c(1.10),
+            c(1.50),
+            c(45.),
+            HawkesJumpDistribution::Fixed { loss: c(0.008) },
+        )
+    };
+    let x = J::variable(Dual2::variable(0.85, 0));
+    let cfg = HawkesCalibrationConfig::default();
+    let tranches = [(c(0.), c(0.03)), (c(0.03), c(0.07))];
+    let mut quotes = vec![];
+    for maturity in [1., 5.] {
+        let losses =
+            hawkes_expected_tranche_losses_batch(&model(x), maturity, &tranches, cfg.fourier)
+                .unwrap();
+        for ((attachment, detachment), target_expected_loss) in tranches.into_iter().zip(losses) {
+            quotes.push(HawkesCalibrationQuote::TrancheExpectedLoss {
+                attachment,
+                detachment,
+                maturity,
+                target_expected_loss,
+                weight: 1.,
+            });
+        }
+    }
+    let fit = calibrate_hawkes_contagion_tranches(
+        &model(c(0.85)),
+        &quotes,
+        &HawkesDiscountCurve::FlatRate(c(0.03)),
+        cfg,
+    )
+    .unwrap();
+    let err = fit.calibrated_params.initial_intensity - x;
+    assert!(err.v.val.abs() < 1e-12);
+    assert!(err.dv.val.abs() < 1e-11);
+    assert!(err.dv.d1[0].abs() < 1e-10);
+    assert!(err.dv.d2[0][0].abs() < 1e-9, "{err:?}");
+    for residual in fit.residuals {
+        assert!(residual.dv.d2[0][0].abs() < 1e-11);
+    }
+}
+
+#[test]
 fn square_calibration_4x4_dual2_and_tapevar_ift_parity() {
     let fcfg = HawkesFourierConfig::default();
     let sched_1y = quarterly_schedule(1);
@@ -6233,6 +6281,902 @@ fn hawkes_damping_bound_monotone_clamped_senior_el_and_baseline_validation() {
     };
     assert!(matches!(
         p_bad_empty.validate(),
+        Err(HawkesContagionError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn active_zero_macro_shocks_keep_the_mixed_moment_transform_and_count_risks() {
+    // At rho = delta = 0, the mixed loading is the time integral of
+    // exp(-kappa * t). Its integral again drives the count PGF.
+    let c = Dual2::<2>::from_value;
+    let mut p = HawkesContagionParams::self_exciting_flat(
+        c(0.1),
+        c(1.),
+        c(0.1),
+        c(0.),
+        HawkesJumpDistribution::Fixed { loss: c(0.2) },
+    );
+    p.ext_arrival_rate = Dual2::variable(0., 0);
+    p.ext_excitation = Dual2::variable(0., 1);
+    let moments = hawkes_analytical_moments(&p, 1.).unwrap();
+    let z = HawkesComplex::from_real(c(0.));
+    let phi = hawkes_joint_laplace_transform(
+        &p,
+        1.,
+        z,
+        HawkesComplex::from_real(c(-1.)),
+        z,
+        Default::default(),
+    )
+    .unwrap();
+    let pmf = hawkes_default_count_pmf(&p, 1., 1, Default::default()).unwrap();
+    let accum = (-1_f64).exp();
+    for (got, expected) in [
+        (moments.expected_intensity, 1. - accum),
+        (moments.expected_default_count, accum),
+        (phi.log_transform.re, (accum - 1.) * accum),
+        (pmf[0], -(-0.1_f64).exp() * accum),
+        (pmf[1], 0.9 * (-0.1_f64).exp() * accum),
+    ] {
+        assert_eq!(got.d1, [0., 0.]);
+        assert!(
+            (got.d2[0][1] - expected).abs() < 5e-12,
+            "{got:?} expected {expected}"
+        );
+        assert_eq!(got.d2[0][1], got.d2[1][0]);
+    }
+}
+
+#[test]
+fn ogata_constant_paths_have_no_sampling_error() {
+    let mut p = HawkesContagionParams::self_exciting_flat(
+        0.1,
+        1.,
+        0.1,
+        0.,
+        HawkesJumpDistribution::Fixed { loss: 0.2 },
+    );
+    for (intensity, horizon) in [(0.1, 5.), (1e305, 0.)] {
+        p.initial_intensity = intensity;
+        let report = simulate_hawkes_contagion_mc(
+            &p,
+            &HawkesMcConfig {
+                horizon,
+                num_paths: 20_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.var_intensity, 0.);
+        assert_eq!(report.se_intensity, 0.);
+        assert!((report.mean_intensity / intensity - 1.).abs() < 1e-12);
+        if horizon == 0. {
+            assert!(report.conditional_intensity_given_default.is_nan());
+            assert!(report.conditional_intensity_given_no_default.is_finite());
+        }
+    }
+}
+
+#[test]
+fn riccati_controls_and_unrepresentable_cos_sizes_fail_without_panicking() {
+    let p = HawkesContagionParams::self_exciting_flat(
+        0.1,
+        1.,
+        0.1,
+        0.,
+        HawkesJumpDistribution::Fixed { loss: 0.2 },
+    );
+    let z = HawkesComplex::from_real(0.);
+    for cfg in [
+        HawkesRiccatiConfig {
+            rtol: f64::NAN,
+            ..Default::default()
+        },
+        HawkesRiccatiConfig {
+            atol: -1.,
+            ..Default::default()
+        },
+        HawkesRiccatiConfig {
+            min_steps_per_panel: usize::MAX,
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            hawkes_joint_laplace_transform(&p, 1., z, z, z, cfg),
+            Err(HawkesContagionError::InvalidInput(_))
+        ));
+    }
+    let cfg = HawkesFourierConfig {
+        method: HawkesInversionMethod::DampedCos,
+        cos_terms: usize::MAX,
+        ..Default::default()
+    };
+    assert!(matches!(
+        hawkes_expected_capped_portfolio_loss(&p, 1., cfg),
+        Err(HawkesContagionError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn cva_resolves_curve_pillars_and_preserves_normalized_exposure_units() {
+    let mut p = HawkesContagionParams::self_exciting_flat(
+        0.1,
+        1.,
+        0.1,
+        0.,
+        HawkesJumpDistribution::Fixed { loss: 0.2 },
+    );
+    let mut spec = HawkesContagionWwrCvaSpec {
+        idiosyncratic_hazard: 0.1,
+        cpty_contagion_beta: 0.,
+        exposure_intensity_coupling: 0.,
+        exposure_loss_coupling: 0.,
+        recovery_rate: 0.4,
+        exposure_times: vec![5.],
+        exposure_profile: vec![1.],
+        epe_at_zero: 1.,
+        discount: HawkesDiscountCurve::DiscountFactors {
+            times: vec![2.5, 5.],
+            discount_factors: vec![0.95, 0.70],
+        },
+        quadrature_order: 8,
+    };
+    let price = |p: &HawkesContagionParams, s: &HawkesContagionWwrCvaSpec| {
+        price_hawkes_contagion_wwr_cva(p, s, Default::default()).unwrap()
+    };
+    let leg = |d0: f64, d1: f64| {
+        let r = 0.1 - (d1 / d0).ln() / 2.5;
+        -d0 * (-r * 2.5).exp_m1() / r
+    };
+    let exact = 0.06 * (leg(1., 0.95) + (-0.25_f64).exp() * leg(0.95, 0.7));
+    let report = price(&p, &spec);
+    assert!((report.wwr_cva - exact).abs() < 1e-14);
+
+    spec.discount = HawkesDiscountCurve::FlatRate(0.);
+    spec.exposure_times[0] = 1.;
+    spec.idiosyncratic_hazard = 1e-18;
+    assert_eq!(price(&p, &spec).terminal_cpty_default_prob, 1e-18);
+
+    // lambda is constant, so any finite log exposure tilt must cancel.
+    spec.idiosyncratic_hazard = 0.01;
+    spec.cpty_contagion_beta = 0.2;
+    spec.exposure_intensity_coupling = -10_000.;
+    let fixed = price(&p, &spec);
+    assert!((fixed.wwr_cva + 0.6 * (-0.03_f64).exp_m1()).abs() < 2e-13);
+
+    p.self_excitation = 2.;
+    spec.exposure_intensity_coupling = 0.2;
+    spec.exposure_loss_coupling = 1.;
+    let base = price(&p, &spec);
+    spec.epe_at_zero = 1e-20;
+    spec.exposure_profile[0] = 1e-20;
+    let small = price(&p, &spec);
+    assert!(base.wwr_multiplier > 1.03);
+    assert!((base.wwr_multiplier - small.wwr_multiplier).abs() < 1e-14);
+}
+
+#[test]
+fn distinct_positive_horizons_retain_the_poisson_and_cva_limits() {
+    let p = HawkesContagionParams::self_exciting_flat(
+        1e14,
+        1.,
+        1e14,
+        0.,
+        HawkesJumpDistribution::Fixed { loss: 0.2 },
+    );
+    let t = 1e-14;
+    let thin = thin_hawkes_to_constituents(
+        &p,
+        &HawkesConstituentThinningSpec {
+            constituent_weights: vec![1., 1.],
+            horizon: t,
+            recovery_rate: 0.4,
+            payment_times: vec![],
+            discount: HawkesDiscountCurve::FlatRate(0.),
+        },
+        Default::default(),
+    )
+    .unwrap();
+    assert!((thin.constituent_survival_probs[0] - (-0.5_f64).exp()).abs() < 1e-14);
+    let spec = HawkesContagionWwrCvaSpec {
+        idiosyncratic_hazard: 1e14,
+        cpty_contagion_beta: 0.,
+        exposure_intensity_coupling: 0.,
+        exposure_loss_coupling: 0.,
+        recovery_rate: 0.4,
+        exposure_times: vec![t],
+        exposure_profile: vec![1.],
+        epe_at_zero: 1.,
+        discount: HawkesDiscountCurve::FlatRate(0.),
+        quadrature_order: 8,
+    };
+    let report = price_hawkes_contagion_wwr_cva(&p, &spec, Default::default()).unwrap();
+    assert!((report.wwr_cva + 0.6 * (-1_f64).exp_m1()).abs() < 1e-14);
+}
+
+#[test]
+fn rare_poisson_and_short_horizons_keep_rank_and_thinning_premiums() {
+    let relative = |v: f64, w: f64| assert!((v / w - 1.).abs() < 3e-12, "{v:e} vs {w:e}");
+    for (lambda, t) in [(1e-20, 1.), (1., 1e-16), (1e-8, 1.)] {
+        let p = HawkesContagionParams::self_exciting_flat(
+            lambda,
+            1.,
+            lambda,
+            0.,
+            HawkesJumpDistribution::Fixed { loss: 0.1 },
+        );
+        let discount = HawkesDiscountCurve::FlatRate(0.);
+        let mu = lambda * t;
+        let pmf = hawkes_default_count_pmf(&p, t, 3, Default::default()).unwrap();
+        let mut term = (-mu).exp();
+        for (i, q) in pmf.iter().enumerate() {
+            if i != 0 {
+                term *= mu / i as f64;
+            }
+            relative(*q, term);
+        }
+        let first = -(-mu).exp_m1();
+        let second = (-mu).exp() * mu * mu * 0.5 * (1. + mu / 3.);
+        for (k, prob) in [(1, first), (2, second)] {
+            let v = price_hawkes_kth_to_default(
+                &p,
+                &HawkesKthToDefaultSpec {
+                    side: ProtectionSide::Buyer,
+                    default_order_k: k,
+                    notional: 1e20,
+                    recovery_rate: 0.,
+                    running_spread: 0.,
+                    payment_times: vec![t],
+                    accrual_fractions: vec![t],
+                    discount: discount.clone(),
+                },
+                Default::default(),
+            )
+            .unwrap();
+            relative(v.protection_leg_pv, 1e20 * prob);
+            relative(v.fair_spread, prob / ((1. - 0.5 * prob) * t));
+        }
+        let equity = price_hawkes_cdo_tranche(
+            &p,
+            &HawkesCdoTrancheSpec {
+                side: ProtectionSide::Buyer,
+                attachment: 0.,
+                detachment: 0.05,
+                tranche_notional: 1e20,
+                running_spread: 0.,
+                upfront_fraction: 0.,
+                payment_times: vec![t],
+                accrual_fractions: vec![t],
+                discount: discount.clone(),
+            },
+            Default::default(),
+        )
+        .unwrap();
+        relative(equity.protection_leg_pv, 1e20 * first);
+        let thinning = thin_hawkes_to_constituents(
+            &p,
+            &HawkesConstituentThinningSpec {
+                constituent_weights: vec![1e-20, 1.],
+                horizon: t,
+                payment_times: vec![t],
+                recovery_rate: 0.,
+                discount,
+            },
+            Default::default(),
+        )
+        .unwrap();
+        relative(thinning.constituent_fair_spreads[0], lambda * 1e-20);
+        relative(
+            thinning.constituent_fair_spreads[1],
+            first / ((1. - 0.5 * first) * t),
+        );
+        assert_eq!(thinning.pairwise_default_correlation[0][1], 0.);
+    }
+}
+
+#[test]
+fn tiny_constituent_price_agrees_with_the_hawkes_mean_count() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let tiny = 1e-20;
+    for law in [
+        HawkesJumpDistribution::Fixed { loss: c(0.1) },
+        HawkesJumpDistribution::DiscreteTable {
+            losses: vec![c(0.05), c(0.15)],
+            probabilities: vec![c(0.5); 2],
+        },
+        HawkesJumpDistribution::Exponential { mean: c(0.1) },
+        HawkesJumpDistribution::Gamma {
+            shape: c(2.),
+            scale: c(0.05),
+        },
+    ] {
+        let p = HawkesContagionParams::self_exciting_flat(
+            c(0.5),
+            c(1.),
+            c(0.5),
+            J::variable(2., 0),
+            law,
+        );
+        let q = thin_hawkes_to_constituents(
+            &p,
+            &HawkesConstituentThinningSpec {
+                constituent_weights: vec![c(tiny), c(1.)],
+                horizon: 1.,
+                payment_times: vec![1.],
+                recovery_rate: c(0.),
+                discount: HawkesDiscountCurve::FlatRate(c(0.)),
+            },
+            Default::default(),
+        )
+        .unwrap()
+        .constituent_fair_spreads[0];
+        // P(first hit) / z tends to E[N]. At this weight the next term
+        // is smaller than roundoff. Differentiate the mean-count ODE.
+        let k = c(1.) - p.self_excitation * 0.1;
+        let m = c(0.5) / k;
+        let mean = m + (c(0.5) - m) * (-(-k).exp_m1()) / k;
+        let obtained = q / tiny;
+        for (x, y) in [
+            (obtained.val, mean.val),
+            (obtained.d1[0], mean.d1[0]),
+            (obtained.d2[0][0], mean.d2[0][0]),
+        ] {
+            assert!((x - y).abs() < 2e-11, "{x:e} {y:e}");
+        }
+    }
+}
+
+#[test]
+fn narrow_thinning_correlation_matches_the_one_event_limit_and_derivatives() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let lambda = J::variable(0.5, 0);
+    let params = HawkesContagionParams::self_exciting_flat(
+        lambda,
+        c(1.),
+        lambda,
+        c(2.),
+        HawkesJumpDistribution::Fixed { loss: c(0.1) },
+    );
+    let tiny = 1e-20_f64;
+    let spec = HawkesConstituentThinningSpec {
+        constituent_weights: vec![c(tiny), c(1.)],
+        horizon: 1.,
+        payment_times: vec![],
+        recovery_rate: c(0.),
+        discount: HawkesDiscountCurve::FlatRate(c(0.)),
+    };
+    let report = thin_hawkes_to_constituents(&params, &spec, Default::default()).unwrap();
+    // G(u) = E[u^N]. Joint survival is G(0), the two marginals are
+    // G(1-z) and G(z). Integrate the conditional one-event survival.
+    let p0 = (-lambda).exp();
+    let mean = lambda * (1.25 - 0.25 * (-(-0.8_f64).exp_m1()) / 0.8);
+    let gl = ql_math::quadrature::gauss_legendre(16);
+    let p1_over_p0 = lambda
+        * gl.nodes()
+            .iter()
+            .zip(gl.weights())
+            .map(|(&x, &w)| {
+                let t = (x + 1.) * 0.5;
+                (0.2 * (-t).exp_m1()).exp() * w * 0.5
+            })
+            .sum::<f64>();
+    let target = (mean - p1_over_p0) * (p0 / (mean * (c(1.) - p0))).sqrt();
+    let obtained = report.pairwise_default_correlation[0][1] / tiny.sqrt();
+    for (x, y) in [
+        (obtained.val, target.val),
+        (obtained.d1[0], target.d1[0]),
+        (obtained.d2[0][0], target.d2[0][0]),
+    ] {
+        assert!((x - y).abs() < 2e-11, "{x:e} {y:e}");
+    }
+}
+
+#[test]
+fn short_baseline_pulses_retain_the_no_default_atom_and_its_risk() {
+    // At intensity zero, a baseline of 1/w on [0,w] contributes
+    // integral 1 - exp(-1) expm1(w)/w before any self-excitation.
+    let c = Dual2::<1>::from_value;
+    let amp = Dual2::<1>::variable(1., 0);
+    for width in [1e-2_f64, 1e-9, 1e-15, 1e-18] {
+        let mu = amp * (1. - (-1_f64).exp() * width.exp_m1() / width);
+        let no_default = (-mu).exp();
+        for alpha in [0., 1.] {
+            let model = HawkesContagionParams {
+                baseline: PiecewiseBaselineIntensity::piecewise(
+                    vec![width, 1.],
+                    vec![amp / width, c(0.)],
+                ),
+                ..HawkesContagionParams::self_exciting_flat(
+                    c(0.),
+                    c(1.),
+                    c(0.),
+                    c(alpha),
+                    HawkesJumpDistribution::Fixed { loss: c(0.1) },
+                )
+            };
+            let atom = hawkes_default_count_pmf(&model, 1., 10, Default::default()).unwrap()[0];
+            let el = hawkes_expected_tranche_losses_batch(
+                &model,
+                1.,
+                &[(c(0.), c(0.1))],
+                Default::default(),
+            )
+            .unwrap()[0];
+            for v in [atom - no_default, el - (c(1.) - no_default) * 0.1] {
+                assert!(
+                    v.val.abs() < 2e-11 && v.d1[0].abs() < 2e-11 && v.d2[0][0].abs() < 2e-11,
+                    "w={width:e} alpha={alpha} error={v:?}"
+                );
+            }
+            if alpha == 0. {
+                let thin = thin_hawkes_to_constituents(
+                    &model,
+                    &HawkesConstituentThinningSpec {
+                        constituent_weights: vec![c(1.), c(1.)],
+                        horizon: 1.,
+                        payment_times: vec![],
+                        recovery_rate: c(0.4),
+                        discount: HawkesDiscountCurve::FlatRate(c(0.)),
+                    },
+                    Default::default(),
+                )
+                .unwrap();
+                let error = thin.constituent_survival_probs[0] - (-mu * 0.5).exp();
+                assert!(
+                    error.val.abs() < 2e-11
+                        && error.d1[0].abs() < 2e-11
+                        && error.d2[0][0].abs() < 2e-11
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn changing_time_units_preserves_all_hawkes_moments_and_loading_risks() {
+    let c = Dual2::<1>::from_value;
+    let normalized = |scale: f64| {
+        let model = HawkesContagionParams {
+            initial_intensity: c(1.2 * scale),
+            mean_reversion: c(0.7 * scale),
+            self_excitation: Dual2::<1>::variable(0.4, 0) * scale,
+            baseline: PiecewiseBaselineIntensity::piecewise(
+                vec![0.5 / scale, 3. / scale],
+                vec![c(1.8 * scale), c(0.3 * scale)],
+            ),
+            loss_distribution: HawkesJumpDistribution::Exponential { mean: c(0.25) },
+            ext_arrival_rate: c(0.5 * scale),
+            ext_excitation: c(0.6 * scale),
+            ext_shock_distribution: HawkesJumpDistribution::Fixed { loss: c(0.75) },
+        };
+        let m = hawkes_analytical_moments(&model, 3. / scale).unwrap();
+        [
+            m.expected_intensity / scale,
+            m.expected_default_count,
+            m.expected_cumulative_loss,
+            m.variance_intensity / scale / scale,
+            m.variance_default_count,
+            m.variance_cumulative_loss,
+            m.cov_count_intensity / scale,
+            m.cov_loss_intensity / scale,
+        ]
+    };
+    let unit = normalized(1.);
+    for scale in [1e-120, 1e120] {
+        for (x, y) in normalized(scale).into_iter().zip(unit) {
+            for (lhs, rhs) in [(x.val, y.val), (x.d1[0], y.d1[0]), (x.d2[0][0], y.d2[0][0])] {
+                assert!(
+                    (lhs / rhs - 1.).abs() < 1e-12,
+                    "{scale:e} {lhs:e} vs {rhs:e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ogata_resolves_slow_drift_and_short_late_panels() {
+    let mut model = HawkesContagionParams::self_exciting_flat(
+        0.,
+        1e-18,
+        1.,
+        0.,
+        HawkesJumpDistribution::Fixed { loss: 0.1 },
+    );
+    let config = HawkesMcConfig {
+        horizon: 1.,
+        num_paths: 32,
+        ..Default::default()
+    };
+    let mc = simulate_hawkes_contagion_mc(&model, &config).unwrap();
+    assert_eq!(mc.se_intensity, 0.);
+    assert!((mc.mean_intensity / 1e-18 - 1.).abs() < 1e-15);
+
+    let horizon = 1. + 1e-15;
+    let rate = 1e16;
+    model.mean_reversion = rate;
+    model.baseline = PiecewiseBaselineIntensity::piecewise(vec![1., horizon], vec![0., rate]);
+    let mc = simulate_hawkes_contagion_mc(
+        &model,
+        &HawkesMcConfig {
+            horizon,
+            num_paths: 10000,
+            ..config
+        },
+    )
+    .unwrap();
+    let x = rate * (horizon - 1.);
+    let mean = x + (-x).exp_m1();
+    assert!(
+        (mc.mean_default_count - mean).abs() < 5. * mc.se_default_count,
+        "{mc:?}, expected {mean}"
+    );
+    assert_eq!(mc.se_intensity, 0.);
+}
+
+#[test]
+fn pulse_perturbation_preserves_the_one_default_law_on_multiple_dates() {
+    // In the zero-width pulse limit the first-event intensity is exp(-s).
+    // For exactly one default, differentiate its subsequent survival factor
+    // exp(-alpha * 0.1 * (1-exp(s-t))) at zero self-excitation.
+    let c = Dual2::<1>::from_value;
+    let model = HawkesContagionParams {
+        baseline: PiecewiseBaselineIntensity::piecewise(vec![1e-18, 1.], vec![c(1e18), c(0.)]),
+        ..HawkesContagionParams::self_exciting_flat(
+            c(0.),
+            c(1.),
+            c(0.),
+            Dual2::variable(0., 0),
+            HawkesJumpDistribution::Fixed { loss: c(0.1) },
+        )
+    };
+    let spec = HawkesCdoTrancheSpec {
+        side: ProtectionSide::Buyer,
+        attachment: c(0.),
+        detachment: c(0.15),
+        tranche_notional: c(1.),
+        running_spread: c(0.),
+        upfront_fraction: c(0.),
+        payment_times: quarterly_schedule(1),
+        accrual_fractions: vec![],
+        discount: HawkesDiscountCurve::FlatRate(c(0.)),
+    };
+    let cfg = HawkesFourierConfig {
+        method: HawkesInversionMethod::DampedCos,
+        cos_terms: 2048,
+        ..Default::default()
+    };
+    let curve = price_hawkes_cdo_tranche(&model, &spec, cfg)
+        .unwrap()
+        .expected_portfolio_tranche_loss_curve;
+    for (t, el) in spec.payment_times.into_iter().zip(curve) {
+        let e = (-t).exp();
+        let mu = 1. - e;
+        let p0 = (-mu).exp();
+        let d1 = p0 * (mu - t * e) * 0.005;
+        let d2 = -p0 * (1. - 2. * t * e - e * e) * 0.0005;
+        assert!((el.val - (0.15 * (1. - p0) - 0.05 * p0 * mu)).abs() < 2e-11);
+        assert!(
+            (el.d1[0] - d1).abs() < 2e-8 && (el.d2[0][0] - d2).abs() < 1e-9,
+            "{t} {el:?} {d1} {d2}"
+        );
+    }
+}
+
+#[test]
+fn deterministic_hawkes_flow_retains_discounted_intensity_and_slow_risk() {
+    let c = Dual2::<1>::from_value;
+    let mut model = HawkesContagionParams::self_exciting_flat(
+        c(1.),
+        c(1e-18),
+        Dual2::variable(1., 0),
+        c(0.),
+        HawkesJumpDistribution::Fixed { loss: c(0.1) },
+    );
+    let report = hawkes_analytical_moments(&model, 1.).unwrap();
+    assert_eq!(report.expected_intensity.d1[0], 1e-18);
+    model.initial_intensity = c(1e300);
+    model.baseline = PiecewiseBaselineIntensity::constant(c(0.));
+    model.mean_reversion = Dual2::variable(800., 0);
+    let end = hawkes_analytical_moments(&model, 1.)
+        .unwrap()
+        .expected_intensity;
+    let expected = 1e300 * (-400_f64).exp() * (-400_f64).exp();
+    for x in [end.val, -end.d1[0], end.d2[0][0]] {
+        assert!((x / expected - 1.).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn riccati_clock_preserves_count_thinning_and_cva_risk() {
+    // All intensities scale with the unit of time. The coefficient B and
+    // the tilt on terminal intensity have reciprocal units.
+    let c = Dual2::<1>::from_value;
+    let solve = |s: f64| {
+        let t = s.recip();
+        let p = HawkesContagionParams {
+            initial_intensity: c(0.7 * s),
+            mean_reversion: c(2. * s),
+            self_excitation: Dual2::<1>::variable(0.8, 0) * s,
+            baseline: PiecewiseBaselineIntensity::piecewise(
+                vec![0.4 * t, t],
+                vec![c(0.2 * s), c(0.5 * s)],
+            ),
+            loss_distribution: HawkesJumpDistribution::Fixed { loss: c(0.1) },
+            ext_arrival_rate: c(0.3 * s),
+            ext_excitation: c(0.5 * s),
+            ext_shock_distribution: HawkesJumpDistribution::Fixed { loss: c(0.3) },
+        };
+        let r = hawkes_joint_laplace_transform(
+            &p,
+            t,
+            HawkesComplex::from_real(c(-0.25)),
+            HawkesComplex::from_real(c(-0.7)),
+            HawkesComplex::from_real(c(-0.1 * t)),
+            Default::default(),
+        )
+        .unwrap();
+        let pmf = hawkes_default_count_pmf(&p, t, 3, Default::default()).unwrap();
+        let discount = HawkesDiscountCurve::FlatRate(c(0.));
+        let thin = thin_hawkes_to_constituents(
+            &p,
+            &HawkesConstituentThinningSpec {
+                constituent_weights: vec![c(3.), c(7.)],
+                horizon: t,
+                payment_times: vec![0.5 * t, t],
+                recovery_rate: c(0.4),
+                discount: discount.clone(),
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let cva = price_hawkes_contagion_wwr_cva(
+            &p,
+            &HawkesContagionWwrCvaSpec {
+                idiosyncratic_hazard: c(0.2 * s),
+                cpty_contagion_beta: c(0.3),
+                exposure_intensity_coupling: c(0.05 * t),
+                exposure_loss_coupling: c(0.5),
+                recovery_rate: c(0.4),
+                exposure_times: vec![t],
+                exposure_profile: vec![c(1.)],
+                epe_at_zero: c(1.),
+                discount,
+                quadrature_order: 12,
+            },
+            Default::default(),
+        )
+        .unwrap();
+        [
+            r.a.re,
+            r.b.re * s,
+            r.transform.re,
+            pmf[0],
+            pmf[1],
+            thin.constituent_survival_probs[0],
+            cva.independent_cva,
+            cva.wwr_cva,
+        ]
+    };
+    let base = solve(1.);
+    for s in [1e-120, 1e120] {
+        for (i, (x, y)) in solve(s).into_iter().zip(base).enumerate() {
+            for (lhs, rhs) in [(x.val, y.val), (x.d1[0], y.d1[0]), (x.d2[0][0], y.d2[0][0])] {
+                assert!(
+                    (lhs - rhs).abs() < 2e-10,
+                    "scale {s:e} component {i} {lhs:e} vs {rhs:e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rapid_excitation_keeps_the_cluster_size_one_probability() {
+    // At fixed branching ratio eta, the probability of one default over
+    // a year tends to exp(-1) exp(-eta). The endpoint error is O(1/kappa).
+    let c = Dual2::<1>::from_value;
+    let eta = Dual2::<1>::variable(0.25, 0);
+    let k = 1e16;
+    let model = HawkesContagionParams::self_exciting_flat(
+        c(1.),
+        c(k),
+        c(1.),
+        eta * (2. * k),
+        HawkesJumpDistribution::Fixed { loss: c(0.5) },
+    );
+    let pmf = hawkes_default_count_pmf(&model, 1., 2, Default::default()).unwrap();
+    let err = pmf[1] - (-eta - 1.).exp();
+    assert!((pmf[0].val - (-1_f64).exp()).abs() < 1e-13);
+    assert!(
+        err.val.abs() < 1e-12 && err.d1[0].abs() < 1e-12 && err.d2[0][0].abs() < 1e-12,
+        "{err:?}"
+    );
+}
+
+#[test]
+fn poisson_count_grid_keeps_the_zero_atom_and_integer_mode_risk() {
+    let c = Dual2::<1>::from_value;
+    for (n, mass) in [
+        (701, 0.015_066_050_848_907_032),
+        (1000, 0.012_614_611_348_721_499),
+    ] {
+        let mean = Dual2::variable(n as f64, 0);
+        let p = HawkesContagionParams::self_exciting_flat(
+            mean,
+            c(1.),
+            mean,
+            c(0.),
+            HawkesJumpDistribution::Fixed { loss: c(0.01) },
+        );
+        let row = hawkes_default_count_pmf(&p, 1., 1600, Default::default()).unwrap();
+        assert_eq!(row.len(), 1601);
+        assert!(row.iter().all(|v| v.val >= 0.));
+        assert!((row.iter().map(|x| x.val).sum::<f64>() - 1.).abs() < 5e-14);
+        let p0 = (-mean.val).exp();
+        assert!((row[0].val - p0).abs() <= p0 * 1e-13);
+        // 90-digit exp(-n) n^n/n! and the first two mass derivatives.
+        assert!((row[n].val - mass).abs() < 5e-16);
+        assert!(row[n].d1[0].abs() < 1e-17);
+        assert!((row[n].d2[0][0] + mass / mean.val).abs() < 5e-17);
+        let prefix = hawkes_default_count_pmf(&p, 1., 2, Default::default()).unwrap();
+        assert_eq!(prefix.len(), 3);
+        assert_eq!(prefix, row[..3]);
+    }
+}
+
+#[test]
+fn stochastic_count_grid_accounts_for_transform_error_at_large_means() {
+    // At lambda0 = baseline the unexcited path is constant. The
+    // conditional mean follows m' = baseline - (1 - jump) m.
+    let p = HawkesContagionParams::self_exciting_flat(
+        2000.,
+        1.,
+        2000.,
+        0.4,
+        HawkesJumpDistribution::Fixed { loss: 1. },
+    );
+    let mean = 2000. * (1. + 0.4 * (-0.6_f64).exp_m1() / 0.6) / 0.6;
+    let row = hawkes_default_count_pmf(&p, 1., 4095, Default::default()).unwrap();
+    assert!(row.iter().all(|q| *q >= 0.));
+    assert!((row.iter().sum::<f64>() - 1.).abs() < 5e-14);
+    let implied: f64 = row.iter().enumerate().map(|(i, x)| i as f64 * x).sum();
+    assert!((implied / mean - 1.).abs() < 1e-11, "{implied} vs {mean}");
+}
+
+#[test]
+fn subcritical_count_law_resolves_the_tail_before_returning_a_prefix() {
+    let p = HawkesContagionParams::self_exciting_flat(
+        0.005,
+        1.,
+        0.,
+        0.9,
+        HawkesJumpDistribution::Fixed { loss: 1. },
+    );
+    let t = 20_f64;
+    let p0 = (0.005 * (-t).exp_m1()).exp();
+    let mean = -0.005 * (-0.1 * t).exp_m1() / 0.1;
+    let prefix = hawkes_default_count_pmf(&p, t, 3, Default::default()).unwrap();
+    assert_eq!(prefix.len(), 4);
+    assert!((prefix[0] - p0).abs() < 1e-12);
+    assert!(prefix.iter().sum::<f64>() < 1.);
+    let spec = HawkesKthToDefaultSpec {
+        side: ProtectionSide::Buyer,
+        default_order_k: 1,
+        notional: 1.,
+        recovery_rate: 0.,
+        running_spread: 0.,
+        payment_times: vec![t],
+        accrual_fractions: vec![],
+        discount: HawkesDiscountCurve::FlatRate(0.),
+    };
+    for min_fft_size in [256, 1500] {
+        let cfg = HawkesFourierConfig {
+            min_fft_size,
+            ..Default::default()
+        };
+        let report = price_hawkes_kth_to_default(&p, &spec, cfg).unwrap();
+        let row = report.terminal_default_count_pmf;
+        assert!(row.len() >= min_fft_size);
+        assert!((row.iter().sum::<f64>() - 1.).abs() < 1e-12);
+        let implied: f64 = row.iter().enumerate().map(|(i, x)| i as f64 * x).sum();
+        assert!((implied - mean).abs() < 1e-9, "{implied} vs {mean}");
+        assert!((report.protection_leg_pv - (1. - p0)).abs() < 1e-12);
+        for (&q, &x) in prefix.iter().zip(&row) {
+            assert!((q - x).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn stochastic_count_roundoff_cannot_create_negative_protection() {
+    let p = HawkesContagionParams::self_exciting_flat(
+        1.05,
+        1.4,
+        0.05,
+        0.5,
+        HawkesJumpDistribution::Fixed { loss: 1. },
+    );
+    let spec = HawkesKthToDefaultSpec {
+        side: ProtectionSide::Buyer,
+        default_order_k: 64,
+        notional: 1.,
+        recovery_rate: 0.,
+        running_spread: 0.,
+        payment_times: vec![1.],
+        accrual_fractions: vec![],
+        discount: HawkesDiscountCurve::FlatRate(0.),
+    };
+    let report = price_hawkes_kth_to_default(&p, &spec, Default::default()).unwrap();
+    let row = report.terminal_default_count_pmf;
+    let p0 = (-0.05 + (-1.4_f64).exp_m1() / 1.4).exp();
+    assert!((row[0] - p0).abs() < 1e-14);
+    assert!(row.iter().all(|x| *x >= 0.));
+    assert!((row.iter().sum::<f64>() - 1.).abs() < 2e-14);
+    assert!((0. ..=1.).contains(&report.survival_curve[0]));
+    assert!((0. ..1e-12).contains(&report.protection_leg_pv));
+}
+
+#[test]
+fn count_grid_refinement_discards_rejected_tape_nodes() {
+    let run = |min_fft_size| {
+        let _guard = TapeScope::guard_with_capacity(65_536);
+        let x = TapeScope::with_active(|t| t.input(0.005));
+        let c = TapeVar::from_f64;
+        let p = HawkesContagionParams::self_exciting_flat(
+            x,
+            c(1.),
+            c(0.),
+            c(0.9),
+            HawkesJumpDistribution::Fixed { loss: c(1.) },
+        );
+        let cfg = HawkesFourierConfig {
+            min_fft_size,
+            ..Default::default()
+        };
+        TapeScope::set_mark();
+        let state = || TapeScope::with_active(|t| (t.len(), t.mark()));
+        let before = state();
+        let result = hawkes_default_count_pmf(&p, 20., 2, cfg);
+        if min_fft_size > 65_536 {
+            assert!(matches!(result, Err(HawkesContagionError::InvalidInput(_))));
+            assert_eq!(state(), before);
+        } else {
+            let atom = result.unwrap()[0];
+            let expected = (-20_f64).exp_m1() * atom.val;
+            assert!((TapeScope::gradient_from(atom).gradient(x) - expected).abs() < 2e-13);
+        }
+        state()
+    };
+    assert_eq!(run(256), run(1024));
+    run(65_537);
+}
+
+#[test]
+fn first_hit_survives_count_grid_limit() {
+    // Every positive count exhausts these layers. The first arrival is
+    // governed by the unexcited path, even if later clusters are large.
+    let p = HawkesContagionParams::self_exciting_flat(
+        0.1,
+        1.,
+        0.05,
+        0.8,
+        HawkesJumpDistribution::Fixed { loss: 1. },
+    );
+    let cfg = HawkesFourierConfig {
+        min_fft_size: 65_537,
+        ..Default::default()
+    };
+    let t = 1_f64;
+    let pay = -(-0.05 * t + 0.05 * (-t).exp_m1()).exp_m1();
+    let losses = hawkes_expected_tranche_losses_batch(&p, t, &[(0., 1.), (0.1, 0.2)], cfg).unwrap();
+    assert!((losses[0] - pay).abs() < 3e-15, "{losses:?} vs {pay}");
+    assert!((losses[1] - 0.1 * pay).abs() < 3e-15);
+    assert!(matches!(
+        hawkes_default_count_pmf(&p, t, 3, cfg),
         Err(HawkesContagionError::InvalidInput(_))
     ));
 }

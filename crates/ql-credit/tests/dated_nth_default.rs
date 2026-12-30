@@ -360,3 +360,67 @@ fn heterogeneous_protection_follows_interior_hazard_knots_not_the_payment_freque
     assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before);
     let _ = guard.stop();
 }
+
+#[test]
+fn tiny_realized_rank_marks_are_scaled_before_cash_and_quotes() {
+    type J = Dual<1>;
+    let c = BitsetCalendar::null_calendar();
+    let law = FactorCopulaFamily::Gaussian { loadings: vec![] };
+    let d = FlatForwardCurve::new(e(), J::zero());
+    let mut t = terms(1, e().add_days(1), true, J::zero(), J::zero());
+    t.notional = J::from_value(1e300);
+    let tr = trade(&c, e().add_days(-2), e().add_days(90), t);
+    let amount = f64::from_bits(1);
+    let name = RankName {
+        status: RankNameStatus::Defaulted {
+            event: e(),
+            order: 0,
+            settlement: e().add_days(3),
+        },
+        recovery: J::variable(0.5, 0),
+        claim_multiplier: J::from_value(amount),
+    };
+    let v = tr.price(&[name], market(&c, e(), &law, 0), &d).unwrap();
+    let pv = t.notional.val * amount;
+    assert_eq!(v.protection.val, pv * 0.5);
+    assert_eq!(v.protection.d[0], -pv);
+    assert_eq!(v.protection.into_parts(), v.npv.into_parts());
+    assert_eq!(
+        v.fair_running_spread.unwrap().val,
+        (0.5 * 365. / 2.) * amount
+    );
+}
+
+#[test]
+fn tiny_future_rank_claims_and_coupons_scale_before_rounding() {
+    type J = Dual<1>;
+    let c = BitsetCalendar::null_calendar();
+    let law = FactorCopulaFamily::Gaussian {
+        loadings: vec![J::zero()],
+    };
+    let d = FlatForwardCurve::new(e(), J::zero());
+    let amount = f64::from_bits(1);
+    let price = |days, hazard, rate| {
+        let mut t = terms(1, e(), false, J::from_value(rate), J::zero());
+        t.notional = J::from_value(1e300);
+        let tr = trade(&c, e(), e().add_days(days), t);
+        let curve = SurvivalProbabilityCurve::new(e(), vec![1.], vec![J::from_value(hazard)]);
+        let name = RankName {
+            status: RankNameStatus::Alive {
+                curve: &curve,
+                clock: &Dc::Act365Fixed,
+            },
+            recovery: J::variable(0.5, 0),
+            claim_multiplier: J::from_value(amount),
+        };
+        tr.price(&[name], market(&c, e(), &law, 365), &d).unwrap()
+    };
+    let paid = price(365, std::f64::consts::LN_2, 0.);
+    let base = 1e300 * amount;
+    near(paid.protection.val / base, 0.25, 2e-15);
+    near(paid.protection.d[0] / base, -0.5, 4e-15);
+    assert_eq!(paid.protection.into_parts(), paid.npv.into_parts());
+    let fee = price(90, 0., amount);
+    near(fee.scheduled_premium.val / base, -90. / 365., 2e-15);
+    assert_eq!(fee.scheduled_premium.into_parts(), fee.npv.into_parts());
+}

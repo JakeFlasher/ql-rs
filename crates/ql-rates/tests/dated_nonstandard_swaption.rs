@@ -996,3 +996,677 @@ fn hagan_irregular_swaption_matches_cpp_quantlib_oracle_level_vanilla_and_dual2_
         1e-2,
     );
 }
+
+fn rebate_claim<T: ql_ad::Real>(
+    model: &DatedGsrModel<T>,
+    rate: T,
+    oas: T,
+    rebates: &[(Date, T)],
+    probabilities: GsrProbabilityMode,
+) -> Result<ql_rates::DatedNonstandardSwaptionValue<T>, ql_rates::DatedNonstandardSwaptionError> {
+    use ql_rates::{NonstandardFixedFlow, NonstandardFloatingFlow};
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let start = ymd(2026, 3, 2);
+    let end = ymd(2026, 9, 2);
+    let dc = DayCounter::Act365Fixed;
+    let coupon = ql_instruments::IborCoupon::resolve(
+        index.clone(),
+        start,
+        end,
+        end,
+        dc.clone(),
+        Some((start, end)),
+        Default::default(),
+    )
+    .unwrap();
+    let swap = DatedNonstandardSwap::new(
+        SwapType::Payer,
+        index.clone(),
+        vec![NonstandardFixedFlow {
+            accrual_start: start,
+            accrual_end: end,
+            payment_date: end,
+            accrual_fraction: 0.5,
+            notional: 100.,
+            fixed_rate: T::zero(),
+            redemption: None,
+        }],
+        vec![NonstandardFloatingFlow {
+            coupon,
+            notional: 100.,
+            gearing: T::zero(),
+            spread: T::zero(),
+            redemption: None,
+        }],
+    )?;
+    let as_of = model.reference_date();
+    let curve = FlatForwardCurve::new(as_of, rate);
+    let fixings = IndexFixings::empty(&index);
+    let market = IndexMarket {
+        as_of,
+        history: &fixings,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &dc,
+    };
+    let option =
+        DatedNonstandardSwaption::from_exercise_dates(swap, rebates.iter().map(|r| r.0).collect())?
+            .with_rebates(
+                rebates
+                    .iter()
+                    .map(|&(payment_date, amount)| ExerciseRebate {
+                        payment_date,
+                        amount,
+                    })
+                    .collect(),
+            )?
+            .with_oas(oas)?
+            .with_probabilities(probabilities);
+    option.price_with_details(model, &market, &curve, &dc, GsrSwaptionGrid::new(16, 8.))
+}
+
+#[test]
+fn deterministic_exercise_discounts_spread_through_notice_and_returns_indicators() {
+    let c = Dual2::<1>::from_value;
+    let model = DatedGsrModel::constant(
+        ymd(2025, 1, 1),
+        DayCounter::Act365Fixed,
+        c(0.03),
+        c(0.),
+        30.,
+    )
+    .unwrap();
+    let notice = ymd(2026, 1, 1);
+    let oas = Dual2::variable(0.03, 0);
+    for mode in [GsrProbabilityMode::Naive, GsrProbabilityMode::Digital] {
+        let v = rebate_claim(&model, c(0.02), oas, &[(notice, c(100.))], mode).unwrap();
+        let pv = 100. * (-0.05_f64).exp();
+        near(v.npv.val, pv, 1e-12);
+        near(v.npv.d1[0], -pv, 1e-12);
+        near(v.npv.d2[0][0], pv, 1e-12);
+        let indicators = v.probabilities.unwrap();
+        near(indicators[0].val, (-0.03_f64).exp(), 1e-13);
+        assert_eq!(indicators[1].into_parts(), c(0.).into_parts());
+        let out = rebate_claim(&model, c(0.02), oas, &[(notice, c(-10.))], mode).unwrap();
+        assert_eq!(out.npv.into_parts(), c(0.).into_parts());
+        near(out.probabilities.unwrap()[1].val, (-0.03_f64).exp(), 1e-13);
+    }
+}
+
+#[test]
+fn coincident_model_times_keep_the_later_exercise_and_its_cash_date() {
+    let model = DatedGsrModel::constant(
+        ymd(2025, 1, 1),
+        DayCounter::Thirty360(Thirty360Convention::European),
+        0.03,
+        0.001,
+        2.,
+    )
+    .unwrap();
+    let (a, b) = (ymd(2026, 1, 30), ymd(2026, 1, 31));
+    assert_eq!(
+        model.time_from_reference(a).unwrap(),
+        model.time_from_reference(b).unwrap()
+    );
+    let v = rebate_claim(
+        &model,
+        0.02,
+        0.,
+        &[(a, 30.), (b, 100.)],
+        GsrProbabilityMode::Naive,
+    )
+    .unwrap();
+    let t = DayCounter::Act365Fixed.year_fraction(model.reference_date(), b, None, None);
+    near(v.npv, 100. * (-0.02 * t).exp(), 1e-10);
+    near(v.probabilities.unwrap()[1], 1., 1e-12);
+}
+
+#[test]
+fn bond_numeraire_units_cancel_even_when_their_discount_is_subnormal() {
+    for horizon in [1., 30., 36_000.] {
+        let model = DatedGsrModel::constant(
+            ymd(2025, 1, 1),
+            DayCounter::Act365Fixed,
+            0.03,
+            1e-9,
+            horizon,
+        )
+        .unwrap();
+        let v = rebate_claim(
+            &model,
+            0.02,
+            0.,
+            &[(ymd(2026, 1, 1), 100.)],
+            GsrProbabilityMode::Digital,
+        )
+        .unwrap();
+        near(v.npv, 100. * (-0.02_f64).exp(), 1e-11);
+        near(v.probabilities.unwrap()[0], 1., 1e-12);
+    }
+}
+
+#[test]
+fn reject_unrepresentable_gaussian_state_and_balance_grids() {
+    assert!(!GsrSwaptionGrid::new(usize::MAX, 7.).valid());
+    for grid in [
+        GsrSwaptionGrid::with_total_points(usize::MAX, 7., GsrGridIntegration::PiecewiseLinear),
+        GsrSwaptionGrid::new(16, f64::MAX),
+        GsrSwaptionGrid::new(16, f64::from_bits(1)),
+    ] {
+        assert!(!grid.valid());
+    }
+    let bgs = ql_rates::LgmBgsEngine::default();
+    assert!(
+        !ql_rates::LgmBgsEngine {
+            balance_points: usize::MAX,
+            ..bgs
+        }
+        .valid()
+    );
+    assert!(
+        !ql_rates::LgmBgsEngine {
+            state_points: usize::MAX,
+            ..bgs
+        }
+        .valid()
+    );
+}
+
+#[test]
+fn oas_accrues_to_the_cash_date_once_with_inclusive_model_clock() {
+    let at = ymd(2025, 1, 1);
+    let notice = at.add_days(359);
+    let c = Dual::<1>::from_value;
+    let spread = Dual::variable(0.03, 0);
+    for sigma in [0., 1e-9] {
+        let m = DatedGsrModel::constant(at, DayCounter::Act360IncludeLast, c(0.03), c(sigma), 2.)
+            .unwrap();
+        let v = rebate_claim(
+            &m,
+            c(0.),
+            spread,
+            &[(notice, c(100.))],
+            GsrProbabilityMode::Naive,
+        )
+        .unwrap();
+        let expected = 100. * (-0.03_f64).exp();
+        near(v.npv.val, expected, 1e-11);
+        near(v.npv.d[0], -expected, 1e-11);
+    }
+}
+
+fn single_nonstandard_flow<T: ql_ad::Real>(
+    index: Arc<RateIndex>,
+    nominal: f64,
+    gearing: T,
+    spread: T,
+    redemption: Option<f64>,
+    ex: bool,
+) -> DatedNonstandardSwap<T> {
+    use ql_rates::{NonstandardFixedFlow, NonstandardFloatingFlow};
+    let start = ymd(2026, 3, 2);
+    let end = ymd(2026, 9, 2);
+    let coupon = ql_instruments::IborCoupon::resolve(
+        index.clone(),
+        start,
+        end,
+        end,
+        DayCounter::Act365Fixed,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let coupon = if ex {
+        coupon.with_ex_coupon_date(start).unwrap()
+    } else {
+        coupon
+    };
+    DatedNonstandardSwap::new(
+        SwapType::Payer,
+        index,
+        vec![NonstandardFixedFlow {
+            accrual_start: start,
+            accrual_end: end,
+            payment_date: end,
+            accrual_fraction: coupon.accrual_fraction(),
+            notional: nominal,
+            fixed_rate: T::from_f64(0.02),
+            redemption: None,
+        }],
+        vec![NonstandardFloatingFlow {
+            coupon,
+            notional: nominal,
+            gearing,
+            spread,
+            redemption,
+        }],
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_ex_coupon_date_does_not_detach_redemption_principal() {
+    let at = ymd(2026, 3, 2);
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let dc = DayCounter::Act365Fixed;
+    let f = FlatForwardCurve::new(at, 0.);
+    let history = IndexFixings::empty(&index);
+    let market = IndexMarket {
+        as_of: at,
+        history: &history,
+        forward: &f,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    let model = DatedGsrModel::constant(at, dc.clone(), 0.03, 0., 2.).unwrap();
+    for redemption in [None, Some(100.)] {
+        let s = single_nonstandard_flow(index.clone(), 100., 1., 0., redemption, true);
+        let cash = redemption.unwrap_or(0.);
+        let expected = cash - 2. * s.fixed_leg()[0].accrual_fraction;
+        let (pv, _, float) = s
+            .price(&market, &f, &dc, SwapValuationDates::at(at))
+            .unwrap();
+        near(float, cash, 1e-14);
+        near(pv, expected, 1e-14);
+        let right = HwExerciseRight {
+            notice: at,
+            effective: at,
+        };
+        let opt = DatedNonstandardSwaption::new(s, vec![right]).unwrap();
+        near(
+            opt.underlying_npv_at(right, 0., &model, &market, &f, &dc)
+                .unwrap(),
+            expected,
+            1e-14,
+        );
+    }
+}
+
+#[test]
+fn zero_gearing_skips_only_inactive_fixings_and_preserves_signed_cash() {
+    type J = Dual<1>;
+    let c = J::from_value;
+    let at = ymd(2026, 3, 2);
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let dc = DayCounter::Act365Fixed;
+    let curve = FlatForwardCurve::new(at, c(0.));
+    let missing = IndexFixings::empty(&index);
+    let price = |g, history| {
+        let market = IndexMarket {
+            as_of: at,
+            history,
+            forward: &curve,
+            policy: Default::default(),
+            curve_clock: &dc,
+        };
+        let s = single_nonstandard_flow(index.clone(), -100., g, c(0.03), None, false);
+        s.price(&market, &curve, &dc, SwapValuationDates::at(at))
+            .map(|(_, _, f)| f / s.fixed_leg()[0].accrual_fraction)
+    };
+    near(price(c(0.), &missing).unwrap().val, -3., 1e-14);
+    let g = J::variable(0., 0);
+    assert!(price(g, &missing).is_err());
+    let known =
+        IndexFixings::try_new(&index, vec![(index.fixing_date(at).unwrap(), 0.04)]).unwrap();
+    let v = price(g, &known).unwrap();
+    near(v.val, -3., 1e-14);
+    near(v.d[0], -4., 1e-14);
+}
+
+#[test]
+fn checked_nonstandard_valuations_reject_nonfinite_cash() {
+    let at = ymd(2026, 3, 2);
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let dc = DayCounter::Act365Fixed;
+    let f = FlatForwardCurve::new(at, -0.05);
+    let history = IndexFixings::empty(&index);
+    let market = IndexMarket {
+        as_of: at,
+        history: &history,
+        forward: &f,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    let s = single_nonstandard_flow(index.clone(), 100., 1., 0., Some(f64::MAX), false);
+    assert!(matches!(
+        s.price(&market, &f, &dc, SwapValuationDates::at(at)),
+        Err(ql_rates::DatedNonstandardSwaptionError::InvalidValue)
+    ));
+    let m = DatedGsrModel::constant(at, dc.clone(), 0.03, 0., 2.).unwrap();
+    let right = HwExerciseRight {
+        notice: at,
+        effective: at,
+    };
+    let opt = DatedNonstandardSwaption::new(s, vec![right]).unwrap();
+    assert!(matches!(
+        opt.underlying_npv_at(right, 0., &m, &market, &f, &dc),
+        Err(ql_rates::DatedNonstandardSwaptionError::InvalidValue)
+    ));
+}
+
+#[test]
+fn plain_float_float_skips_inactive_indices_and_rejects_crossed_bounds() {
+    let at = ymd(2026, 3, 2);
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let dc = DayCounter::Act365Fixed;
+    let f = FlatForwardCurve::new(at, 0.);
+    let history = IndexFixings::empty(&index);
+    let market = IndexMarket {
+        as_of: at,
+        history: &history,
+        forward: &f,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    let idx = FloatFloatIndex::Ibor(index.clone());
+    let flow = ql_rates::FloatFloatFlow {
+        reset_date: at,
+        accrual_end: at.add_days(180),
+        fixing_date: index.fixing_date(at).unwrap(),
+        payment_date: at.add_days(180),
+        accrual_fraction: 0.5,
+        notional: 100.,
+        gearing: 0.,
+        spread: 0.02,
+        cap: None,
+        floor: None,
+        redemption: None,
+    };
+    let make = |second| {
+        DatedFloatFloatSwap::new(
+            SwapType::Payer,
+            idx.clone(),
+            vec![flow],
+            idx.clone(),
+            vec![second],
+        )
+    };
+    let swap = make(ql_rates::FloatFloatFlow {
+        spread: 0.05,
+        ..flow
+    })
+    .unwrap();
+    let v = swap
+        .price_plain(&market, &market, &f, &dc, SwapValuationDates::at(at))
+        .unwrap();
+    near(v.0, 1.5, 1e-14);
+    near(v.3.unwrap(), 0.05, 1e-14);
+    assert!(
+        make(ql_rates::FloatFloatFlow {
+            cap: Some(0.02),
+            floor: Some(0.03),
+            ..flow
+        })
+        .is_err()
+    );
+}
+
+fn price_hagan_coupon<T: ql_ad::Real>(
+    swap: &DatedNonstandardSwap<T>,
+    exercise: Date,
+    mut quote: impl FnMut() -> Result<T, ql_rates::DatedNonstandardSwaptionError>,
+) -> Result<ql_rates::HaganIrregularSwaptionValue<T>, ql_rates::DatedNonstandardSwaptionError> {
+    let at = ymd(2025, 3, 3);
+    let index = swap.index();
+    let dc = DayCounter::Act365Fixed;
+    let f = FlatForwardCurve::new(at, T::from_f64(0.03));
+    let history = IndexFixings::empty(index);
+    let market = IndexMarket {
+        as_of: at,
+        history: &history,
+        forward: &f,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    let conv = HaganStandardSwapConvention {
+        fixed_tenor: Period::Months(6),
+        fixed_clock: dc.clone(),
+        fixed_convention: BusinessDayConvention::Unadjusted,
+        fixed_calendar: Arc::new(index.fixing_calendar().clone()),
+        settlement: DatedSwaptionSettlement::Physical,
+    };
+    price_hagan_irregular_swaption(swap, exercise, &conv, &market, &f, &dc, at, &dc, |_| {
+        Ok(SwaptionVolQuote {
+            model: OptionletModel::Normal,
+            volatility: quote()?,
+        })
+    })
+}
+
+#[test]
+fn hagan_replication_preserves_cash_units_and_lookup_errors() {
+    use ql_ad::TapeScope;
+    use ql_rates::DatedNonstandardSwaptionError as Error;
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let value = |n, fail| {
+        let s = single_nonstandard_flow(index.clone(), n, 1., 0.001, None, false);
+        let exercise = s.floating_leg()[0].coupon.fixing_date();
+        price_hagan_coupon(&s, exercise, || {
+            if fail {
+                TapeScope::with_active(|t| t.input(1.));
+                Err(Error::InvalidClock)
+            } else {
+                Ok(0.01)
+            }
+        })
+    };
+    let unit = value(1., false).unwrap();
+    for n in [1e-318, 1e-120, 1e120, 1e308] {
+        let scaled = value(n, false).unwrap();
+        near(scaled.npv, unit.npv * n, 1e-14 * n);
+        near(scaled.lambda, unit.lambda, 1e-14);
+    }
+    let guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(2.));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(value(1., true), Err(Error::InvalidClock)));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let y = x * x;
+    assert_eq!(guard.stop().unwrap().gradient_from(y).gradient(x), 4.);
+}
+
+#[test]
+fn hagan_gearing_shift_matches_a_single_coupon_replication_through_fourth_order() {
+    use ql_ad::{Jet1, Real};
+    type J = Jet1<Jet1<Dual2<1>>>;
+    let c = J::from_f64;
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let g = J::variable(Jet1::variable(Dual2::variable(0.9, 0)));
+    let s = single_nonstandard_flow(index, 100., g, c(0.001), None, false);
+    let reset = s.floating_leg()[0].coupon.fixing_date();
+    let v = price_hagan_coupon(&s, reset, || Ok(c(0.01))).unwrap();
+    // Mar 2 to Sep 2. With one accrual the two replication equations
+    // reduce to w (1 + Fτ) = N (1 + gFτ) and λw = N (K − gF).
+    let tau = 184. / 365.;
+    let f = (0.03_f64 * tau).exp_m1() / (184. / 360.);
+    let weight = (c(1.) + g * f * tau) * (100. / (1. + f * tau));
+    let lambda = (c(0.019) - g * f) * 100. / weight;
+    for (got, want) in [(v.lambda, lambda), (v.components[0].weight, weight)] {
+        near(got.val(), want.val(), 1e-12);
+        near(got.dv.val(), want.dv.val(), 1e-12);
+        near(got.dv.dv.val, want.dv.dv.val, 1e-12);
+        near(got.dv.dv.d1[0], want.dv.dv.d1[0], 1e-14);
+        near(got.dv.dv.d2[0][0], want.dv.dv.d2[0][0], 1e-14);
+    }
+}
+
+#[test]
+fn hagan_basket_keeps_the_positive_branch_for_a_long_fixed_accrual() {
+    let at = ymd(2024, 1, 1);
+    let start = ymd(2025, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let cal = Arc::new(ql_time::BitsetCalendar::null_calendar());
+    let bdc = BusinessDayConvention::Unadjusted;
+    let idx = Arc::new(
+        RateIndex::ibor(
+            "CleanIbor6m",
+            Period::Months(6),
+            cal.clone(),
+            0,
+            bdc,
+            false,
+            dc.clone(),
+        )
+        .unwrap(),
+    );
+    let conv = HaganStandardSwapConvention {
+        fixed_tenor: Period::Years(3),
+        fixed_clock: dc.clone(),
+        fixed_convention: bdc,
+        fixed_calendar: cal.clone(),
+        settlement: DatedSwaptionSettlement::Physical,
+    };
+    let quote = SwaptionVolQuote {
+        model: OptionletModel::Normal,
+        volatility: 0.01,
+    };
+    for (years, rate) in [(3, 0.03), (90, 0.)] {
+        let curve = FlatForwardCurve::new(at, rate);
+        let market = IndexMarket {
+            as_of: at,
+            history: &IndexFixings::empty(&idx),
+            forward: &curve,
+            policy: Default::default(),
+            curve_clock: &dc,
+        };
+        let end = ymd(2025 + years, 1, 1);
+        let schedule = |tenor| {
+            ScheduleBuilder::new(start, end, tenor, cal.clone())
+                .rule(DateGenerationRule::Backward)
+                .convention(conv.fixed_convention)
+                .termination_convention(conv.fixed_convention)
+                .build()
+        };
+        let pay = SwapPayment {
+            calendar: &cal,
+            convention: conv.fixed_convention,
+            lag_business_days: 0,
+        };
+        let fixed = schedule(conv.fixed_tenor);
+        let floating = schedule(idx.tenor());
+        for side in [SwapType::Payer, SwapType::Receiver] {
+            let swap = DatedIborSwap::from_schedules(
+                &fixed,
+                &floating,
+                DatedIborSwapTerms {
+                    side,
+                    notional: 100.,
+                    index: idx.clone(),
+                    fixed_tenor: conv.fixed_tenor,
+                    float_tenor: idx.tenor(),
+                    fixed_clock: dc.clone(),
+                    float_clock: idx.day_counter().clone(),
+                    fixed_payment: pay,
+                    float_payment: pay,
+                    coupon_convention: Default::default(),
+                },
+            )
+            .unwrap();
+            let ex = swap.floating_leg()[0].fixing_date();
+            let s = DatedNonstandardSwap::from_vanilla(&swap, 0.02, 1., 0.).unwrap();
+            let v = price_hagan_irregular_swaption(
+                &s,
+                ex,
+                &conv,
+                &market,
+                &curve,
+                &dc,
+                at,
+                &dc,
+                |_| Ok(quote),
+            )
+            .unwrap();
+            let plain = DatedEuropeanSwaption::new(swap, ex, 0.02, 0., conv.settlement)
+                .unwrap()
+                .price(&market, &curve, &dc, at, &dc, false, |_| Ok(quote))
+                .unwrap();
+            let (last, earlier) = v.components.split_last().unwrap();
+            assert_eq!(v.components.len(), years as usize / 3);
+            near(v.npv, plain.npv, 1e-12);
+            near(last.weight, 100., 1e-12);
+            near(last.strike, 0.02, 1e-14);
+            for c in earlier {
+                near(c.weight, 0., 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn hagan_checks_coupon_entitlement_and_nets_only_same_date_principal() {
+    use ql_instruments::{IborCoupon, IborCouponError};
+    use ql_rates::DatedNonstandardSwaptionError as Error;
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let s = single_nonstandard_flow(index.clone(), 100., 1., 0., None, false);
+    let a = s.fixed_leg()[0];
+    let b = &s.floating_leg()[0];
+    let ex = b.coupon.fixing_date();
+    let price = |fixed, floating| {
+        let swap = DatedNonstandardSwap::new(s.side(), index.clone(), fixed, floating)?;
+        price_hagan_coupon(&swap, ex, || Ok(0.01)).map(|v| v.npv)
+    };
+    let reference = price(vec![a], vec![b.clone()]).unwrap();
+    let mut red = a;
+    red.notional = 300.;
+    red.redemption = Some(10.);
+    let mut back = b.clone();
+    back.redemption = Some(10.);
+    assert!(matches!(
+        price(vec![a, red], vec![b.clone()]),
+        Err(Error::InvalidTerms)
+    ));
+    assert_eq!(
+        price(vec![a, red], vec![b.clone(), back.clone()]).unwrap(),
+        reference
+    );
+    red.payment_date = red.payment_date.add_days(1);
+    assert!(matches!(
+        price(vec![a, red], vec![b.clone(), back.clone()]),
+        Err(Error::InvalidTerms)
+    ));
+    red.payment_date = a.payment_date;
+    red.redemption = Some(-10.);
+    assert!(matches!(
+        price(vec![a, red], vec![b.clone(), back]),
+        Err(Error::InvalidTerms)
+    ));
+
+    // A one-unit residual between two large exchanges cannot round away.
+    let principal = |amount| ql_rates::NonstandardFixedFlow {
+        redemption: Some(amount),
+        ..a
+    };
+    let split = vec![a, principal(1e16), principal(1.), principal(-1e16)];
+    assert!(matches!(
+        price(split.clone(), vec![b.clone()]),
+        Err(Error::InvalidTerms)
+    ));
+    let mut one = b.clone();
+    one.redemption = Some(1.);
+    assert_eq!(price(split, vec![b.clone(), one]).unwrap(), reference);
+
+    let mut detached = b.clone();
+    detached.coupon = b.coupon.clone().with_ex_coupon_date(ex).unwrap();
+    assert!(matches!(
+        price(vec![a], vec![detached]),
+        Err(Error::InvalidTerms)
+    ));
+    let mut arrears = b.clone();
+    arrears.coupon = IborCoupon::resolve(
+        index.clone(),
+        a.accrual_start,
+        a.accrual_end,
+        a.payment_date,
+        DayCounter::Act365Fixed,
+        None,
+        ql_instruments::IborCouponConvention {
+            in_arrears: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        price(vec![a], vec![arrears]),
+        Err(Error::Coupon(IborCouponError::MissingTimingModel))
+    ));
+}

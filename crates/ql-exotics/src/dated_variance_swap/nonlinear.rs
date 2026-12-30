@@ -2,8 +2,9 @@
 //! quadratic variation, sampled Gaussian squared returns, and sampled stochastic
 //! Heston squared returns have distinct laws.
 use super::{
-    DatedVarianceSwap, DatedVarianceSwapError, Term, VarianceDynamics, VarianceObservations,
-    VarianceSwapMarket, VarianceTradeQuote, Variations, finite, variance_discount_parts, w,
+    DatedVarianceSwap, DatedVarianceSwapError, Term, UnfinishedReturn, VarianceDynamics,
+    VarianceObservations, VarianceSwapMarket, VarianceTradeQuote, Variations, finite, heston_state,
+    variance_discount_parts, w,
 };
 use ql_ad::{Real, ScaledJetCoeff as Wide, sum_products};
 use ql_instruments::{EquityDiscountCurve, SwapValuationDates};
@@ -24,11 +25,11 @@ use transform::{FutureLaw, Inversion};
 pub struct CtmcSampledHestonConfig {
     /// Number of non-uniform Lamperti variance states `G >= 12`.
     pub grid_states: usize,
-    /// Abate--Whitt Bromwich contour damping `a = A / 2` (default `10.0`).
+    /// Abate--Whitt Bromwich contour damping `a = A / 2` (default `9.5`).
     pub euler_damping_a: f64,
-    /// Truncation order before Euler binomial averaging (default `16`).
+    /// Truncation order before Euler binomial averaging (default `12`).
     pub euler_order: usize,
-    /// Binomial Euler averaging width (default `14`).
+    /// Binomial Euler averaging width (default `11`, maximum `1074`).
     pub euler_terms: usize,
 }
 
@@ -48,6 +49,59 @@ enum NonlinearBackend<T: Real> {
     SampledHeston(SampledHestonLaw<T>),
     CtmcSampledHeston(Box<CtmcSampledHestonLaw<T>>),
     CtmcMarkedTape(Box<CtmcMarkedTapePlan<T>>),
+}
+
+// Keep short-window variances in their projection units until we know
+// whether a nonzero Gaussian return would round away in the inversion.
+fn gaussian_returns<T: Real>(
+    active: Vec<UnfinishedReturn<T>>,
+    unit: Wide,
+    factor: Wide,
+    tangent: i64,
+) -> NonlinearBackend<T> {
+    let root = ql_math::scaled_math::scaled_sqrt(factor);
+    let sum = |terms: &[Term<T>]| {
+        if tangent == 0 {
+            sum_products(terms)
+        } else {
+            sum_products(&scaled_terms(terms, 0, -tangent))
+        }
+    };
+    let slots = active
+        .into_iter()
+        .map(|u| {
+            let one = T::one();
+            let mean = sum(&[(root, [u.mean, one]), (root * u.mean_low, [one, one])]);
+            let variance = sum(&[(unit * factor, [u.variance, one])]);
+            (mean, variance)
+        })
+        .collect();
+    NonlinearBackend::Laplace(FutureLaw::Gaussian(slots))
+}
+
+// A positive mean remains positive over every finite CIR segment. Check
+// reachability directly so an underflowed decay cannot hide a live diffusion.
+fn stochastic_variance<T: Real>(
+    model: &PiecewiseTimeDependentHestonModel<T>,
+    state: T,
+    start: f64,
+    end: f64,
+) -> bool {
+    let live = |x: T| x.val() != 0. || x.has_nonzero_derivative_lanes();
+    let mut reachable = live(state);
+    std::iter::once(start)
+        .chain(
+            model
+                .time_grid
+                .iter()
+                .copied()
+                .filter(|&t| start < t && t < end),
+        )
+        .any(|t| {
+            let p = model.piece_at(t);
+            reachable |= live(p.kappa) && live(p.theta);
+            reachable && live(p.sigma_v)
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -132,6 +186,42 @@ fn term<T: Real>(x: T, k: f64) -> Term<T> {
 fn signed<T: Real>(out: &mut Vec<Term<T>>, t: &[Term<T>], s: f64) {
     out.extend(t.iter().map(|(a, b)| (*a * s, *b)));
 }
+// Normalize the primal and first-order variation separately. A unit strike
+// shock multiplied by the entire normalization can exceed binary64.
+fn scaled_terms<T: Real>(terms: &[Term<T>], power: i64, tangent: i64) -> Vec<Term<T>> {
+    let mut out = Vec::with_capacity(terms.len());
+    for &(k, [x, y]) in terms {
+        let k = k.scale_exp2(power);
+        if tangent == 0 {
+            out.push((k, [x, y]));
+        } else {
+            let [a, b] = [x, y].map(|v| T::from_f64(v.val()));
+            out.push((k, [a, b]));
+            let d = k.scale_exp2(tangent);
+            if x.has_nonzero_derivative_lanes() {
+                out.push((d, [x - a, b]));
+            }
+            if y.has_nonzero_derivative_lanes() {
+                out.push((d, [a, y - b]));
+            }
+        }
+    }
+    out
+}
+fn scaled_rate<T: Real>(terms: &[Term<T>], power: i64) -> Result<T> {
+    checked(sum_products(&scaled_terms(terms, power, 0)))
+}
+fn option_terms<T: Real>(
+    is_cap: bool,
+    gaps: &[Term<T>],
+    gap: T,
+    mut option: Vec<Term<T>>,
+) -> Vec<Term<T>> {
+    if (is_cap && gap.val() >= 0.) || (!is_cap && gap.val() < 0.) {
+        signed(&mut option, gaps, if is_cap { 1. } else { -1. });
+    }
+    option
+}
 fn checked<T: Real>(v: T) -> Result<T> {
     v.all_lanes_finite().then_some(v).ok_or(E::Numerical)
 }
@@ -140,7 +230,6 @@ fn checked<T: Real>(v: T) -> Result<T> {
 struct VarianceSettlement<'a, T: Real> {
     full: &'a [Term<T>],
     known: &'a [Term<T>],
-    mean: T,
     quote: VarianceTradeQuote<T>,
     scale: Wide,
     df: T,
@@ -155,7 +244,7 @@ impl<T: Real> VarianceSettlement<'_, T> {
     ) -> Result<()> {
         // Recover the low part of sqrt(mean) before subtracting the strike.
         let low = if baseline.val() > 0. {
-            let norm = w(1.).scale_exp2(-w(self.mean.val()).exp2);
+            let norm = w(1.).scale_exp2(-2 * w(baseline.val()).exp2);
             let mut v = self
                 .full
                 .iter()
@@ -185,12 +274,21 @@ impl<T: Real> VarianceSettlement<'_, T> {
         Ok(())
     }
 
+    fn ctmc_moments(&self) -> Result<(T, T)> {
+        let mut future = self.full.to_vec();
+        signed(&mut future, self.known, -1.);
+        Ok((
+            checked(sum_products(self.known))?,
+            checked(sum_products(&future))?,
+        ))
+    }
+
     fn options(
         &self,
         out: &mut DatedNonlinearVarianceValue<T>,
         [floor, cap]: [Option<T>; 2],
         linear: bool,
-        mut evaluate: impl FnMut(bool, &[Term<T>], T, T) -> Result<(T, Vec<Term<T>>)>,
+        mut evaluate: impl FnMut(bool, &[Term<T>], T, T) -> Result<Vec<Term<T>>>,
     ) -> Result<()> {
         let mut cash_terms = if linear { self.full.to_vec() } else { vec![] };
         for (lev, is_cap) in [(floor, false), (cap, true)] {
@@ -201,7 +299,8 @@ impl<T: Real> VarianceSettlement<'_, T> {
             let mut h = vec![term(level, 1.)];
             signed(&mut h, self.known, -1.);
             let h = checked(sum_products(&h))?;
-            let (price, option) = evaluate(is_cap, &gaps, gap, h)?;
+            let option = evaluate(is_cap, &gaps, gap, h)?;
+            let price = checked(sum_products(&option))?;
             if is_cap {
                 out.cap_rate = Some(price);
             } else {
@@ -223,6 +322,8 @@ impl<T: Real> VarianceSettlement<'_, T> {
 impl<T: Real> DatedVarianceSwap<T> {
     /// Conditional expectation of the original owned payment, discounted to the
     /// separate reporting date. Paid claims do not read history or future curves.
+    /// Automatic sampled-Heston CTMC inversion can retry once at Euler order
+    /// 22 and width 18 on an out-of-bounds premium, within the same work limit.
     pub fn price_nonlinear(
         &self,
         asof: Date,
@@ -240,7 +341,8 @@ impl<T: Real> DatedVarianceSwap<T> {
     /// Evaluates a sampled Heston nonlinear variance or volatility swap explicitly via
     /// the arbitrary-`M` conservative CTMC quadratic-variation MGF engine (supporting any
     /// unfinished return count `M >= 1`, including `M = 2` for cross-validation against
-    /// the 2-step exact Fourier engine).
+    /// the 2-step exact Fourier engine). Uses the requested orders without
+    /// automatic refinement. Out-of-bounds rates beyond tolerance are errors.
     #[allow(clippy::too_many_arguments)]
     pub fn price_nonlinear_ctmc(
         &self,
@@ -253,11 +355,16 @@ impl<T: Real> DatedVarianceSwap<T> {
         ctmc_config: CtmcSampledHestonConfig,
     ) -> Result<DatedNonlinearVarianceValue<T>> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            if ctmc_config.grid_states < 12
+            let grid = ctmc_config.grid_states;
+            if grid < 12
+                || grid.checked_mul(grid).is_none_or(|n| std::alloc::Layout::array::<BkEntry<T>>(n).is_err())
                 || !ctmc_config.euler_damping_a.is_finite()
                 || !(2.0..=20.0).contains(&ctmc_config.euler_damping_a)
                 || ctmc_config.euler_order == 0
-                || ctmc_config.euler_terms == 0
+                // The initial binomial weight 2^(-n) must be representable.
+                || !(1..=1074).contains(&ctmc_config.euler_terms)
+                || ctmc_config.euler_order.checked_add(ctmc_config.euler_terms + 1)
+                    .is_none_or(|n| std::alloc::Layout::array::<T>(n).is_err())
             {
                 return Err(E::Terms);
             }
@@ -337,13 +444,40 @@ impl<T: Real> DatedVarianceSwap<T> {
             return Ok(out);
         }
         let (scale, df) = variance_discount_parts(discount, dates.npv_date, self.payment)?;
-        let mut unfinished = vec![];
-        let Variations { fixed, projected } =
-            self.variations_observing(asof, market, w(1.), |u| unfinished.push(u))?;
+        let Variations {
+            fixed,
+            projected,
+            unfinished,
+            unit,
+        } = self.cash_variations(asof, market, scale * df.val(), vol.is_some(), true)?;
         let annual = |v: &[Term<T>]| {
             v.iter()
                 .map(|(c, f)| (*c * self.annualizer, *f))
                 .collect::<Vec<_>>()
+        };
+        let mut full = annual(&fixed);
+        full.extend(annual(&projected));
+        let mean = checked(sum_products(&full))?;
+        out.fair_variance = Some(mean);
+        // Underflowed squared returns can still have a representable root
+        // or original currency payoff. Work in scaled annual variance there.
+        let power = if mean.val() < f64::MIN_POSITIVE.sqrt() && !unfinished.is_empty() {
+            let m = full
+                .iter()
+                .fold(Wide::ZERO, |s, (k, [x, y])| s + *k * x.val() * y.val());
+            -2 * m.exp2.div_euclid(2)
+        } else {
+            0
+        };
+        let gaussian_factor = if power != 0 {
+            self.annualizer.scale_exp2(power)
+        } else {
+            w(1.)
+        };
+        let tangent = if vol.is_none() && !T::needs_second_order() && !T::has_nested_derivatives() {
+            power / 2
+        } else {
+            0
         };
         let mut known = fixed.clone();
         let backend = match (&self.observations, market.dynamics) {
@@ -357,9 +491,7 @@ impl<T: Real> DatedVarianceSwap<T> {
                 }),
             ) if asof < *end => {
                 let t = |d| clock.year_fraction(origin, d, None, None);
-                let state = observed_variance
-                    .or_else(|| (origin == asof).then_some(model.v0))
-                    .ok_or(DatedVarianceSwapError::MissingMarket)?;
+                let state = heston_state(asof, origin, model.v0, observed_variance)?;
                 NonlinearBackend::Laplace(FutureLaw::Cir(CirVarianceWindow::new(
                     model,
                     state,
@@ -388,82 +520,26 @@ impl<T: Real> DatedVarianceSwap<T> {
                 {
                     let a = clock.year_fraction(origin, asof, None, None);
                     let b = clock.year_fraction(origin, active.last().unwrap().to, None, None);
-                    let mut v_cur = match observed_variance {
-                        Some(v) => v,
-                        None => {
-                            let mut v = model.v0;
-                            let mut pre: Vec<f64> = std::iter::once(0.0)
-                                .chain(
-                                    model
-                                        .time_grid
-                                        .iter()
-                                        .copied()
-                                        .filter(|t| *t > 0.0 && *t < a),
-                                )
-                                .chain(std::iter::once(a))
-                                .collect();
-                            pre.dedup();
-                            for w_pre in pre.windows(2) {
-                                let (t0, t1) = (w_pre[0], w_pre[1]);
-                                if t1 > t0 {
-                                    let p = model.piece_at(t0);
-                                    let x = p.kappa * (t1 - t0);
-                                    v = v * (-x).exp() + p.theta * (-(-x).exp_m1());
-                                }
-                            }
-                            v
-                        }
-                    };
-                    let mut knots: Vec<f64> = std::iter::once(a)
-                        .chain(model.time_grid.iter().copied().filter(|t| *t > a && *t < b))
-                        .chain(std::iter::once(b))
-                        .collect();
-                    knots.dedup();
-                    let mut stochastic_vol = false;
-                    for w_knot in knots.windows(2) {
-                        let (t0, t1) = (w_knot[0], w_knot[1]);
-                        if t1 <= t0 {
-                            continue;
-                        }
-                        let piece = model.piece_at(t0);
-                        let kt = piece.kappa * piece.theta;
-                        let v_alive = v_cur.val() != 0.
-                            || v_cur.has_nonzero_derivative_lanes()
-                            || kt.val() != 0.
-                            || kt.has_nonzero_derivative_lanes();
-                        if v_alive
-                            && (piece.sigma_v.val() != 0.
-                                || piece.sigma_v.has_nonzero_derivative_lanes())
-                        {
-                            stochastic_vol = true;
-                            break;
-                        }
-                        let x = piece.kappa * (t1 - t0);
-                        v_cur = v_cur * (-x).exp() + piece.theta * (-(-x).exp_m1());
-                    }
-                    if !stochastic_vol {
-                        let slots = active
-                            .into_iter()
-                            .map(|u| (u.mean + T::from_f64(u.mean_low.to_f64()), u.variance))
-                            .collect();
-                        NonlinearBackend::Laplace(FutureLaw::Gaussian(slots))
+                    let v_obs = heston_state(asof, origin, model.v0, observed_variance)?;
+                    if !stochastic_variance(model, v_obs, a, b) {
+                        gaussian_returns(active, unit, gaussian_factor, tangent)
                     } else {
                         // A strike already below booked QV makes this side
                         // linear even when > 2 stochastic returns remain.
                         let earned = annual(&known);
                         let all_below_earned = vol.is_none()
-                            && [floor, cap].into_iter().flatten().all(|k| {
-                                let mut h = vec![term(k, 1.)];
-                                signed(&mut h, &earned, -1.);
-                                let h: T = sum_products(&h);
-                                h.val() < 0. || (h.val() == 0. && !h.has_nonzero_derivative_lanes())
+                            && ql_ad::TapeScope::probe(|| {
+                                [floor, cap].into_iter().flatten().all(|k| {
+                                    let mut h = vec![term(k, 1.)];
+                                    signed(&mut h, &earned, -1.);
+                                    let h: T = sum_products(&h);
+                                    h.val() < 0.
+                                        || (h.val() == 0. && !h.has_nonzero_derivative_lanes())
+                                })
                             });
                         if all_below_earned {
                             NonlinearBackend::Laplace(FutureLaw::Gaussian(vec![]))
                         } else if active.len() > 2 || force_ctmc.is_some() {
-                            let v_obs = observed_variance
-                                .or_else(|| (origin == asof).then_some(model.v0))
-                                .ok_or(DatedVarianceSwapError::MissingMarket)?;
                             let cfg = force_ctmc.unwrap_or_default();
                             let intervals: Vec<(Date, Date, T)> =
                                 active.iter().map(|u| (u.from, u.to, u.log_shift)).collect();
@@ -493,9 +569,6 @@ impl<T: Real> DatedVarianceSwap<T> {
                                 NonlinearBackend::CtmcSampledHeston(Box::new(law))
                             }
                         } else {
-                            let v_obs = observed_variance
-                                .or_else(|| (origin == asof).then_some(model.v0))
-                                .ok_or(DatedVarianceSwapError::MissingMarket)?;
                             let mut intervals = Vec::with_capacity(active.len());
                             let mut raw_ey2 = Vec::with_capacity(active.len());
                             let mut has_zero_slot_variance = false;
@@ -506,7 +579,7 @@ impl<T: Real> DatedVarianceSwap<T> {
                                     end: clock.year_fraction(origin, u.to, None, None),
                                     log_shift: u.log_shift,
                                 });
-                                let mut ey2_terms = vec![(w(1.), [u.variance, T::one()])];
+                                let mut ey2_terms = vec![(unit, [u.variance, T::one()])];
                                 super::square(&mut ey2_terms, u.mean, u.mean_low);
                                 raw_ey2.push(checked(sum_products(&ey2_terms))?);
                             }
@@ -521,25 +594,16 @@ impl<T: Real> DatedVarianceSwap<T> {
                         }
                     }
                 } else {
-                    let slots = active
-                        .into_iter()
-                        .map(|u| (u.mean + T::from_f64(u.mean_low.to_f64()), u.variance))
-                        .collect();
-                    NonlinearBackend::Laplace(FutureLaw::Gaussian(slots))
+                    gaussian_returns(active, unit, gaussian_factor, tangent)
                 }
             }
             _ => NonlinearBackend::Laplace(FutureLaw::Gaussian(vec![])),
         };
-        let mut full = annual(&fixed);
-        full.extend(annual(&projected));
         let known = annual(&known);
-        let mean = checked(sum_products(&full))?;
-        out.fair_variance = Some(mean);
 
         let settlement = VarianceSettlement {
             full: &full,
             known: &known,
-            mean,
             quote: self.quote,
             scale,
             df,
@@ -547,18 +611,53 @@ impl<T: Real> DatedVarianceSwap<T> {
         let levels = [floor, cap];
         match &backend {
             NonlinearBackend::Laplace(law) => {
-                let mut integ = Inversion::new(law, self.annualizer, options)?;
+                let boosted = power != 0 && matches!(law, FutureLaw::Gaussian(v) if !v.is_empty());
+                let g = if boosted { w(1.) } else { self.annualizer };
+                let mut integ = Inversion::new(law, g, options)?;
                 if let Some(position) = vol {
-                    let values = integ.volatility(mean, checked(sum_products(&known))?)?;
+                    let values = if boosted {
+                        let (base, corr) = integ.volatility(
+                            scaled_rate(&full, power)?,
+                            scaled_rate(&known, power)?,
+                            &full,
+                        )?;
+                        let root_unit = w(1.).scale_exp2(-power / 2);
+                        (
+                            sum_products(&[(root_unit, [base])]),
+                            sum_products(&[(root_unit, [corr])]),
+                        )
+                    } else {
+                        integ.volatility(mean, checked(sum_products(&known))?, &full)?
+                    };
                     settlement.volatility(&mut out, position, values)?;
                 } else {
                     settlement.options(&mut out, levels, linear, |is_cap, gaps, gap, h| {
-                        let (k, tv) = integ.time_value(gap, h)?;
-                        let mut option = vec![(k, [tv, T::one()])];
-                        if (is_cap && gap.val() >= 0.) || (!is_cap && gap.val() < 0.) {
-                            signed(&mut option, gaps, if is_cap { 1. } else { -1. });
+                        if !boosted {
+                            return Ok(option_terms(
+                                is_cap,
+                                gaps,
+                                gap,
+                                vec![integ.time_value(gap, h)?],
+                            ));
                         }
-                        Ok((checked(sum_products(&option))?, option))
+                        // For a squared Gaussian sum of normalized mean ≤ 2,
+                        // the Chernoff bound 8 exp(1/2−h/8) vanishes here.
+                        let unit_h = w(h.val()).scale_exp2(power);
+                        if unit_h.exp2 > 32 || h.val() < 0. {
+                            return Ok(option_terms(is_cap, gaps, gap, vec![term(T::zero(), 1.)]));
+                        }
+                        let normalized = |v: &[Term<T>]| {
+                            checked(sum_products(&scaled_terms(v, power, -tangent)))
+                        };
+                        let gap = normalized(gaps)?;
+                        let h = normalized(&[term(h, 1.)])?;
+                        let tv = integ.time_value(gap, h)?;
+                        Ok(option_terms(
+                            is_cap,
+                            gaps,
+                            gap,
+                            scaled_terms(&[tv], -power, tangent),
+                        ))
                     })?;
                 }
                 out.evaluations = integ.used;
@@ -589,56 +688,60 @@ impl<T: Real> DatedVarianceSwap<T> {
                             w(1.0)
                         };
                     settlement.options(&mut out, levels, linear, |is_cap, gaps, gap, h| {
-                        let option = eng.option_price(is_cap, gaps, gap, h, cash_face)?;
-                        Ok((checked(sum_products(&option))?, option))
+                        eng.option_price(is_cap, gaps, gap, h, cash_face)
                     })?;
                 }
                 out.evaluations = eng.used;
             }
             NonlinearBackend::CtmcSampledHeston(law) => {
-                let known_sum = checked(sum_products(&known))?;
-                let exact_future_var = checked(mean - known_sum)?;
-                let mut eng =
-                    CtmcSampledHestonEngine::new(law, self.annualizer, exact_future_var, options)?;
+                let (known_sum, exact_future_var) = settlement.ctmc_moments()?;
+                let mut eng = CtmcSampledHestonEngine::new(law, exact_future_var, options)?;
                 if let Some(position) = vol {
                     settlement.volatility(&mut out, position, eng.volatility(mean, known_sum)?)?;
                 } else {
-                    settlement.options(&mut out, levels, linear, |is_cap, _, gap, h| {
-                        let price = eng.option_rate(is_cap, gap, h)?;
-                        Ok((price, vec![term(price, 1.)]))
+                    settlement.options(&mut out, levels, linear, |is_cap, gaps, gap, h| {
+                        let tv = ctmc_time_value(
+                            exact_future_var,
+                            gap,
+                            h,
+                            options,
+                            force_ctmc.is_none(),
+                            |refine| eng.correction(h, refine),
+                        )?;
+                        Ok(option_terms(is_cap, gaps, gap, vec![term(tv, 1.)]))
                     })?;
                 }
                 out.evaluations = eng.used;
             }
             NonlinearBackend::CtmcMarkedTape(plan) => {
-                let known_sum = checked(sum_products(&known))?;
-                let exact_future_var = checked(mean - known_sum)?;
+                let (known_sum, exact_future_var) = settlement.ctmc_moments()?;
                 if let Some(position) = vol {
-                    let (baseline, correction, used) = plan.eval_volatility(
-                        self.annualizer,
-                        exact_future_var,
-                        mean,
-                        known_sum,
-                        options,
-                    )?;
+                    let (baseline, correction, used) =
+                        plan.eval_volatility(exact_future_var, mean, known_sum, options)?;
                     settlement.volatility(&mut out, position, (baseline, correction))?;
                     out.evaluations = used;
                 } else {
                     let mut total_used = 0usize;
-                    settlement.options(&mut out, levels, linear, |is_cap, _, gap, h| {
-                        let mut opt_rem = options;
-                        opt_rem.max_evaluations =
-                            options.max_evaluations.saturating_sub(total_used);
-                        let (price, used) = plan.eval_option_rate(
-                            self.annualizer,
+                    settlement.options(&mut out, levels, linear, |is_cap, gaps, gap, h| {
+                        let tv = ctmc_time_value(
                             exact_future_var,
-                            is_cap,
                             gap,
                             h,
-                            opt_rem,
+                            options,
+                            force_ctmc.is_none(),
+                            |refine| {
+                                let mut remaining = options;
+                                remaining.max_evaluations -= total_used;
+                                let (value, used) = plan.evaluate(
+                                    exact_future_var,
+                                    CtmcClaim::Option { h, refine },
+                                    remaining,
+                                )?;
+                                total_used += used;
+                                Ok(value)
+                            },
                         )?;
-                        total_used += used;
-                        Ok((price, vec![term(price, 1.)]))
+                        Ok(option_terms(is_cap, gaps, gap, vec![term(tv, 1.)]))
                     })?;
                     out.evaluations = total_used;
                 }
@@ -701,7 +804,7 @@ struct CtmcStepRun<T: Real> {
 struct CtmcSampledHestonLaw<T: Real> {
     g_states: usize,
     cfg: CtmcSampledHestonConfig,
-    /// Optional untitled pre-window Markov transition matrix (for forward-starting swaps).
+    /// Optional untilted pre-window Markov transition matrix (for forward-starting swaps).
     pre_window: Option<Vec<T>>,
     /// Unique dynamics prototypes (one per unique `(dt, piece_subsegments)`).
     protos: Vec<CtmcStepProto<T>>,
@@ -966,7 +1069,7 @@ impl<T: Real> CtmcSampledHestonLaw<T> {
         }
 
         // Smooth scale-free Lamperti sqrt(v) non-uniform sinh grid.
-        let g = cfg.grid_states.max(12);
+        let g = cfg.grid_states;
         let v_scale = (v_obs + bar_th) * 0.5 + T::from_f64(1e-16);
         let excursion_scale = bar_sig2 * (-(-bar_k * t_tot).exp_m1()) / (bar_k * 2.0 + 1e-12);
         let stat_var = (bar_sig2 * bar_th) / (bar_k * 2.0 + 0.1)
@@ -1264,31 +1367,59 @@ impl<T: Real> CtmcSampledHestonLaw<T> {
         checked(self.init_weights[0] * vec[k] + self.init_weights[1] * vec[k + 1])
     }
 
-    /// Evaluates the raw QV MGF `Phi_QV(s) = E[exp(-s * sum R_k^2)]` for complex `s` (`Re(s) > 0`).
-    fn mgf_complex(&self, s: Complex<T>) -> Result<Complex<T>> {
+    /// In the body propagate Phi(s). In the right wing propagate h * (Phi(s)-1)
+    /// by an affine recursion D_i = h*(psi_i-1) + psi_i D_{i+1}, where
+    /// psi_i is the conditional transform of the squared return in slot i.
+    /// The extra coordinate is constant, including through repeated squaring.
+    fn mgf_complex(&self, s: Complex<T>, center: Option<T>) -> Result<Complex<T>> {
         let g = self.g_states;
-        let mut vec = vec![Complex::one(); g];
+        let size = g + usize::from(center.is_some());
+        let mut vec = vec![Complex::one(); size];
+        if center.is_some() {
+            vec[..g].fill(Complex::zero());
+        }
+        let transform = |m: T, v: T| {
+            let y = s * (v * 2.);
+            let d = y + T::one();
+            let root = d.sqrt();
+            let x = -(s * (m * m)) / d;
+            if let Some(h) = center {
+                // Rationalize sqrt(1+y)-1, which otherwise rounds to zero.
+                let delta = (ql_models::complex_expm1(x) - y / (root + T::one())) / root;
+                (delta + T::one(), delta * h)
+            } else {
+                (x.exp() / root, Complex::zero())
+            }
+        };
         for run in self.runs.iter().rev() {
             let proto = &self.protos[run.proto_idx];
-            let shift = run.log_shift;
-            let mut mat = vec![Complex::zero(); g * g];
-            for (dst, e) in mat.iter_mut().zip(&proto.entries) {
-                if e.p.val() <= 0.0 {
-                    continue;
-                }
-                let m1 = e.m1_base + shift;
-                let d1 = Complex::one() + s * (e.omr2 * e.i1 * 2.0);
-                let psi1 = (-(s * (m1 * m1)) / d1).exp() / d1.sqrt();
-                *dst = if e.has_second {
-                    let m2 = e.m2_base + shift;
-                    let d2 = Complex::one() + s * (e.omr2 * e.i2 * 2.0);
-                    let psi2 = (-(s * (m2 * m2)) / d2).exp() / d2.sqrt();
-                    (psi1 * e.w1 + psi2 * e.w2) * e.p
-                } else {
-                    psi1 * e.p
-                };
+            let mut mat = vec![Complex::zero(); size * size];
+            if center.is_some() {
+                mat[g * size + g] = Complex::one();
             }
-            vec = apply_complex_power(&mat, &vec, g, run.count);
+            for (row, entries) in mat
+                .chunks_exact_mut(size)
+                .zip(proto.entries.chunks_exact(g))
+            {
+                for (j, e) in entries.iter().enumerate() {
+                    if e.p.val() <= 0. {
+                        continue;
+                    }
+                    let (mut psi, mut delta) = transform(e.m1_base + run.log_shift, e.omr2 * e.i1);
+                    if e.has_second {
+                        let (psi2, delta2) = transform(e.m2_base + run.log_shift, e.omr2 * e.i2);
+                        psi = psi * e.w1 + psi2 * e.w2;
+                        if center.is_some() {
+                            delta = delta * e.w1 + delta2 * e.w2;
+                        }
+                    }
+                    row[j] = psi * e.p;
+                    if center.is_some() {
+                        row[g] = row[g] + delta * e.p;
+                    }
+                }
+            }
+            vec = apply_complex_power(&mat, &vec, size, run.count);
         }
         if let Some(pre) = &self.pre_window {
             let mut out = vec![Complex::zero(); g];
@@ -1503,6 +1634,7 @@ fn apply_complex_power<T: Real>(
 struct CtmcSampledHestonEngine<'a, T: Real> {
     law: &'a CtmcSampledHestonLaw<T>,
     g_scale: T,
+    future: T,
     opt: VarianceTransformOptions,
     pub used: usize,
 }
@@ -1510,27 +1642,21 @@ struct CtmcSampledHestonEngine<'a, T: Real> {
 impl<'a, T: Real> CtmcSampledHestonEngine<'a, T> {
     fn new(
         law: &'a CtmcSampledHestonLaw<T>,
-        g_ann: Wide,
         exact_future_var: T,
         opt: VarianceTransformOptions,
     ) -> Result<Self> {
-        let g = g_ann.to_f64();
-        if !g.is_finite() || g <= 0.0 {
+        let ctmc_qv = law.expected_qv()?;
+        if ctmc_qv.val() <= 0. || exact_future_var.val() <= 0. {
             return Err(E::Numerical);
         }
-        let ctmc_qv = law.expected_qv()?;
-        let g_scale = if exact_future_var.val() > 1e-18 && ctmc_qv.val() > 1e-18 {
-            let alpha = checked(exact_future_var / (ctmc_qv * g))?;
-            if alpha.val() <= 0.0 {
-                return Err(E::Numerical);
-            }
-            checked(alpha * g)?
-        } else {
-            T::from_f64(g)
-        };
+        let g_scale = checked(exact_future_var / ctmc_qv)?;
+        if g_scale.val() <= 0. {
+            return Err(E::Numerical);
+        }
         Ok(Self {
             law,
             g_scale,
+            future: exact_future_var,
             opt,
             used: 0,
         })
@@ -1544,30 +1670,26 @@ impl<'a, T: Real> CtmcSampledHestonEngine<'a, T> {
         self.law.mgf_real(s)
     }
 
-    fn eval_complex(&mut self, s: Complex<T>) -> Result<Complex<T>> {
-        if self.used >= self.opt.max_evaluations {
-            return Err(E::WorkLimit);
-        }
-        self.used += 1;
-        self.law.mgf_complex(s)
-    }
-
     /// Schürger / Carr--Lee Laplace integral for `E[sqrt(known + g * QV)]`.
     fn volatility(&mut self, mean: T, known: T) -> Result<(T, T)> {
-        if mean.val() < 0.0 {
-            return Err(E::Numerical);
+        let root = ctmc_root(mean)?;
+        if mean.val() == 0. {
+            return Ok((root, T::zero()));
         }
-        if mean.val() == 0.0 {
-            if mean.has_nonzero_derivative_lanes() {
-                return Err(E::BoundaryRisk);
-            }
-            return Ok((T::zero(), T::zero()));
-        }
-        let root = mean.sqrt();
+        let mut correction = T::zero();
+        self.volatility_terms(mean, known, |term, weight| correction += term * weight)?;
+        Ok((root, checked(correction)?))
+    }
+
+    fn volatility_terms(
+        &mut self,
+        mean: T,
+        known: T,
+        mut accumulate: impl FnMut(T, f64),
+    ) -> Result<()> {
         let sc = mean.val();
         let rsc_inv_sqrt_pi = sc.sqrt() / PI.sqrt();
         let gl = gauss_legendre(24);
-        let mut corr = T::zero();
         for &(a, b) in &[(0.0_f64, 0.5_f64), (0.5_f64, 1.0_f64)] {
             let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
             for (&xg, &wg) in gl.nodes().iter().zip(gl.weights()) {
@@ -1577,69 +1699,192 @@ impl<'a, T: Real> CtmcSampledHestonEngine<'a, T> {
                 let phi_qv = self.eval_real(self.g_scale * q)?;
                 let phi_rv = (-known * q).exp() * phi_qv;
                 let diff = (-mean * q).exp() - phi_rv;
-                corr += diff * (half * wg * rsc_inv_sqrt_pi / (x * x));
+                accumulate(diff, half * wg * rsc_inv_sqrt_pi / (x * x));
             }
         }
-        Ok((root, checked(corr)?))
+        Ok(())
     }
 
-    /// Abate--Whitt Euler Laplace inversion of `E[(h - g * QV)_+]` with alias removal at `3h`.
-    fn invert_floor_euler(&mut self, h: T, a: f64, order: usize, euler_n: usize) -> Result<T> {
-        let total = order + euler_n + 1;
-        let mut partials = Vec::with_capacity(total);
-        let mut sum = T::zero();
-        let exp_a = a.exp();
-        for k in 0..total {
-            let z = Complex::from_f64(a, PI * (k as f64));
-            let u = z / (h / self.g_scale);
-            let phi = self.eval_complex(u)?;
-            let term = (phi * T::from_f64(exp_a) / (z * z)).re;
-            let sign_w = if k == 0 {
-                0.5
-            } else if k % 2 == 0 {
-                1.0
-            } else {
-                -1.0
-            };
-            sum += term * sign_w;
-            partials.push(sum);
+    fn check_euler_work(&self, order: usize, n: usize) -> Result<usize> {
+        let total = order + n + 1; // checked by price_nonlinear_ctmc
+        if total > self.opt.max_evaluations.saturating_sub(self.used) {
+            return Err(E::WorkLimit);
         }
-        let mut wt = 2.0_f64.powi(-(euler_n as i32));
-        let mut av = T::zero();
-        for j in 0..=euler_n {
-            av += partials[order + j] * wt;
-            wt *= ((euler_n - j) as f64) / ((j + 1) as f64);
-        }
-        checked(av * h)
+        Ok(total)
     }
 
-    fn option_rate(&mut self, is_cap: bool, gap: T, h: T) -> Result<T> {
-        if h.val() < 0.0 || (h.val() == 0.0 && !h.has_nonzero_derivative_lanes()) {
-            return checked(if is_cap { gap } else { T::zero() });
+    /// Same-mean exponential control. Invert (Phi(s) - 1/(1+s*mu))/s²,
+    /// the identical correction for a floor or a cap. Scaling before inversion
+    /// avoids subtracting two quantities of the order of the strike.
+    fn option_term(&mut self, h: T, mult: f64, k: usize) -> Result<T> {
+        self.used += 1; // check_euler_work reserves the whole pass.
+        let a = self.law.cfg.euler_damping_a;
+        let z = Complex::from_f64(a, PI * k as f64);
+        // Only augment the matrix once centering is needed to avoid
+        // cancellation. Both forms evaluate the same transform residual.
+        let residual = if h.val() / self.future.val() > 4. || h.val() > f64::MAX / 3. {
+            let s = z * (self.g_scale / h / mult);
+            let d = self.law.mgf_complex(s, Some(h))?;
+            d * T::from_f64(mult) + z * self.future / (z * (self.future / h / mult) + T::one())
+        } else {
+            let level = h * mult;
+            let phi = self.law.mgf_complex(z / (level / self.g_scale), None)?;
+            (phi - Complex::from_real(level) / (z * self.future + level)) * level
+        };
+        Ok((residual * T::from_f64(a.exp()) / (z * z)).re)
+    }
+
+    // (g*sum(R²) - h)+ <= g*sum((R² - h/(g*n))+). If the threshold
+    // exceeds |m| + 80*sd in every conditional normal, the right side is
+    // bounded by 2*(Q(80) + 81*phi(80))*future, below f64 even at MAX.
+    fn cap_underflows(&self, h: T) -> bool {
+        if h.val() / self.future.val() <= 1500. {
+            return false; // The exponential control must also underflow.
         }
-        if h.val() == 0.0 {
-            return Err(E::BoundaryRisk);
+        let count = self.law.runs.iter().map(|r| r.count).sum::<usize>();
+        let threshold = h.val().sqrt() / (self.g_scale.val().sqrt() * (count as f64).sqrt());
+        self.law.runs.iter().all(|run| {
+            self.law.protos[run.proto_idx].entries.iter().all(|e| {
+                let below = |m: T, i: T| {
+                    let sd = e.omr2.val().sqrt() * i.val().sqrt();
+                    (m.val() + run.log_shift.val()).abs() + 80. * sd < threshold
+                };
+                e.p.val() <= 0.
+                    || (below(e.m1_base, e.i1) && (!e.has_second || below(e.m2_base, e.i2)))
+            })
+        })
+    }
+
+    /// Abate--Whitt Euler inversion, removing the first alias at 3h.
+    fn passes(&self, h: T, refine: bool) -> Option<[(f64, f64, usize, usize); 2]> {
+        if self.cap_underflows(h) {
+            return None;
         }
         let cfg = self.law.cfg;
-        let a = cfg.euler_damping_a;
-        let q = (-2.0 * a).exp();
-        let raw = self.invert_floor_euler(h, a, cfg.euler_order, cfg.euler_terms)?;
-        let img =
-            self.invert_floor_euler(h * 3.0, a, cfg.euler_order.min(10), cfg.euler_terms.min(10))?;
-        let floor_val = checked(raw - img * q)?;
-        let price = if is_cap { floor_val + gap } else { floor_val };
-        let tol = (self.opt.absolute_tolerance + self.opt.relative_tolerance * h.val()).max(1e-7);
-        if price.val() >= 0.0 {
-            checked(price)
-        } else if price.val() >= -tol {
-            Ok(if price.has_nonzero_derivative_lanes() {
-                price - T::from_f64(price.val())
-            } else {
-                T::zero()
-            })
+        let (order, n) = if refine {
+            (22, 18)
         } else {
-            Err(E::Numerical)
+            (cfg.euler_order, cfg.euler_terms)
+        };
+        Some([
+            (1., 1., order, n),
+            (
+                3.,
+                -(-2. * cfg.euler_damping_a).exp(),
+                order.min(10),
+                n.min(10),
+            ),
+        ])
+    }
+
+    fn first_order_terms(
+        &mut self,
+        claim: CtmcClaim<T>,
+        mut accumulate: impl FnMut(T, f64),
+    ) -> Result<()> {
+        match claim {
+            CtmcClaim::Volatility { mean, known } => {
+                self.volatility_terms(mean, known, accumulate)?
+            }
+            CtmcClaim::Option { h, refine } => {
+                for (mult, scale, order, n) in self.passes(h, refine).into_iter().flatten() {
+                    self.check_euler_work(order, n)?;
+                    for (k, weight) in euler_weights(order, n).enumerate() {
+                        let term = self.option_term(h, mult, k)?;
+                        accumulate(term, scale * weight);
+                    }
+                }
+            }
         }
+        Ok(())
+    }
+
+    fn correction(&mut self, h: T, refine: bool) -> Result<T> {
+        let mut out = T::zero();
+        for (mult, scale, order, n) in self.passes(h, refine).into_iter().flatten() {
+            let total = self.check_euler_work(order, n)?;
+            let mut partials = Vec::with_capacity(n + 1);
+            let mut sum = T::zero();
+            for k in 0..total {
+                let term = self.option_term(h, mult, k)?;
+                sum += term * euler_sign(k);
+                if k >= order {
+                    partials.push(sum);
+                }
+            }
+            let mut av = T::zero();
+            for (value, weight) in partials.into_iter().zip(binomial_weights(n)) {
+                av += value * weight;
+            }
+            out += av * scale;
+        }
+        checked(out)
+    }
+}
+
+fn ctmc_root<T: Real>(mean: T) -> Result<T> {
+    if mean.val() < 0.0 {
+        return Err(E::Numerical);
+    }
+    if mean.val() == 0.0 {
+        if mean.has_nonzero_derivative_lanes() {
+            return Err(E::BoundaryRisk);
+        }
+        return Ok(T::zero());
+    }
+    Ok(mean.sqrt())
+}
+
+fn ctmc_time_value<T: Real>(
+    future: T,
+    gap: T,
+    h: T,
+    opt: VarianceTransformOptions,
+    automatic: bool,
+    mut correction: impl FnMut(bool) -> Result<T>,
+) -> Result<T> {
+    if h.val() < 0. || (h.val() == 0. && !h.has_nonzero_derivative_lanes()) {
+        return Ok(T::zero());
+    }
+    if h.val() == 0. {
+        return Err(E::BoundaryRisk);
+    }
+    let upper = gap.val() < 0.;
+    let base = if upper {
+        if h.val() / future.val() > 1500. {
+            T::zero()
+        } else if h.val() / future.val() > 700. {
+            (future.ln() - h / future).exp()
+        } else {
+            future * (-h / future).exp()
+        }
+    } else {
+        let x = h / future;
+        h * x * ql_math::ou_moments::decay_moment2(x)
+    };
+    // Time value cannot exceed either leg. Retry a failed bound check
+    // without retaining the rejected outer tape or refunding frequencies.
+    let bound = h.val().min(future.val());
+    let tol = opt.absolute_tolerance + opt.relative_tolerance * bound;
+    let mut estimate = |refine: bool, retry: &mut bool| {
+        let tv = checked(base + correction(refine)?)?;
+        let price = tv.val().clamp(0., bound);
+        if (tv.val() - price).abs() > tol {
+            *retry = true;
+            return Err(E::Numerical);
+        }
+        if price == tv.val() {
+            Ok(tv)
+        } else {
+            checked((tv - T::from_f64(tv.val())) + price)
+        }
+    };
+    let mut retry = false;
+    let attempt = ql_ad::TapeScope::rollback_on_err(|| estimate(false, &mut retry));
+    if retry && automatic {
+        estimate(true, &mut retry)
+    } else {
+        attempt
     }
 }
 
@@ -1660,37 +1905,38 @@ fn is_first_order_tape_var<T: Real>(
             .any(|&(_, _, ls)| ls.shares_recorded_node(&ls))
 }
 
-fn euler_weights(order: usize, euler_n: usize) -> Vec<f64> {
-    let total = order + euler_n + 1;
-    let mut binom = vec![0.0_f64; euler_n + 1];
-    let mut wt = 2.0_f64.powi(-(euler_n as i32));
-    for (j, slot) in binom.iter_mut().enumerate() {
-        *slot = wt;
-        wt *= ((euler_n - j) as f64) / ((j + 1) as f64);
+fn euler_sign(k: usize) -> f64 {
+    if k == 0 {
+        0.5
+    } else if k.is_multiple_of(2) {
+        1.
+    } else {
+        -1.
     }
-    let mut suffix = vec![0.0_f64; euler_n + 1];
-    let mut acc = 0.0;
-    for j in (0..=euler_n).rev() {
-        acc += binom[j];
-        suffix[j] = acc;
-    }
-    (0..total)
-        .map(|k| {
-            let sign = if k == 0 {
-                0.5
-            } else if k % 2 == 0 {
-                1.0
-            } else {
-                -1.0
-            };
-            let tail = if k <= order { 1.0 } else { suffix[k - order] };
-            sign * tail
-        })
-        .collect()
 }
 
-/// Prefix-marked inner reverse-AAD plan for first-order `TapeVar<f64>` evaluation of
-/// the CTMC engine without polluting an outer `WideVal`-tagged tape.
+fn binomial_weights(n: usize) -> impl Iterator<Item = f64> {
+    let mut weight = 0.5_f64.powi(n as i32);
+    (0..=n).map(move |j| {
+        let current = weight;
+        weight *= ((n - j) as f64) / ((j + 1) as f64);
+        current
+    })
+}
+
+fn euler_weights(order: usize, n: usize) -> impl Iterator<Item = f64> {
+    let mut suffix = binomial_weights(n).collect::<Vec<_>>();
+    for j in (0..n).rev() {
+        suffix[j] += suffix[j + 1];
+    }
+    (0..=order + n).map(move |k| {
+        let tail = if k <= order { 1. } else { suffix[k - order] };
+        euler_sign(k) * tail
+    })
+}
+
+/// Differentiate the CTMC correction locally and record only its derivatives
+/// with respect to the market and payoff inputs on the caller's tape.
 struct CtmcMarkedTapePlan<T: Real> {
     time_grid: Vec<f64>,
     pieces: Vec<PtdHestonPiece<T>>,
@@ -1702,19 +1948,33 @@ struct CtmcMarkedTapePlan<T: Real> {
     cfg: CtmcSampledHestonConfig,
 }
 
-struct CtmcInnerPrefix {
-    model: PiecewiseTimeDependentHestonModel<ql_ad::TapeVar<f64>>,
-    v_obs: ql_ad::TapeVar<f64>,
-    intervals: Vec<(Date, Date, ql_ad::TapeVar<f64>)>,
-    exact_future_var: ql_ad::TapeVar<f64>,
+#[derive(Clone, Copy)]
+enum CtmcClaim<V> {
+    Option { h: V, refine: bool },
+    Volatility { mean: V, known: V },
 }
 
-struct CtmcDual2Slots {
-    v_obs: Option<usize>,
-    pieces: Vec<[Option<usize>; 4]>,
-    intervals: Vec<Option<usize>>,
-    exact_future_var: Option<usize>,
+impl<V> CtmcClaim<V> {
+    fn map<U>(self, mut f: impl FnMut(V) -> U) -> CtmcClaim<U> {
+        match self {
+            Self::Option { h, refine } => CtmcClaim::Option { h: f(h), refine },
+            Self::Volatility { mean, known } => CtmcClaim::Volatility {
+                mean: f(mean),
+                known: f(known),
+            },
+        }
+    }
 }
+
+struct CtmcInputs<V> {
+    v_obs: V,
+    pieces: Vec<[V; 4]>,
+    shifts: Vec<V>,
+    exact_future_var: V,
+    claim: CtmcClaim<V>,
+}
+
+type CtmcInputSlot = (f64, Option<usize>);
 
 fn register_outer_input<T: Real>(outer_inputs: &mut Vec<T>, x: T) -> Option<usize> {
     if !x.has_nonzero_derivative_lanes() {
@@ -1733,195 +1993,86 @@ fn register_outer_input<T: Real>(outer_inputs: &mut Vec<T>, x: T) -> Option<usiz
 }
 
 impl<T: Real> CtmcMarkedTapePlan<T> {
-    fn register_prefix(
+    // Register the same market, then payoff inputs for both AD modes.
+    fn inputs<V>(
         &self,
         exact_future_var: T,
-        outer_inputs: &mut Vec<T>,
-        inner_vars: &mut Vec<ql_ad::TapeVar<f64>>,
-    ) -> CtmcInnerPrefix {
-        use ql_ad::{TapeScope, TapeVar};
-        let mut reg = |x: T| -> TapeVar<f64> {
-            if x.has_nonzero_derivative_lanes() {
-                let v = TapeScope::with_active(|t| t.variable(x.val()));
-                outer_inputs.push(x);
-                inner_vars.push(v);
-                v
-            } else {
-                TapeVar::from_f64(x.val())
-            }
-        };
-        let v_obs_v = reg(self.v_obs);
-        let pieces_v: Vec<PtdHestonPiece<TapeVar<f64>>> = self
-            .pieces
-            .iter()
-            .map(|p| PtdHestonPiece {
-                kappa: reg(p.kappa),
-                theta: reg(p.theta),
-                sigma_v: reg(p.sigma_v),
-                rho: reg(p.rho),
-            })
-            .collect();
-        let intervals_v: Vec<(Date, Date, TapeVar<f64>)> = self
-            .intervals
-            .iter()
-            .map(|&(a, b, ls)| (a, b, reg(ls)))
-            .collect();
-        let efv_v = reg(exact_future_var);
-        let model_v =
-            PiecewiseTimeDependentHestonModel::new(v_obs_v, self.time_grid.clone(), pieces_v);
-        CtmcInnerPrefix {
-            model: model_v,
-            v_obs: v_obs_v,
-            intervals: intervals_v,
-            exact_future_var: efv_v,
+        claim: CtmcClaim<T>,
+        mut register: impl FnMut(T) -> V,
+    ) -> CtmcInputs<V> {
+        CtmcInputs {
+            v_obs: register(self.v_obs),
+            pieces: self
+                .pieces
+                .iter()
+                .map(|p| [p.kappa, p.theta, p.sigma_v, p.rho].map(&mut register))
+                .collect(),
+            shifts: self
+                .intervals
+                .iter()
+                .map(|&(_, _, ls)| register(ls))
+                .collect(),
+            exact_future_var: register(exact_future_var),
+            claim: claim.map(register),
         }
     }
 
-    fn collect_dual2_prefix_slots(
+    fn build_law<V: Copy, U: Real>(
         &self,
-        exact_future_var: T,
-        outer_inputs: &mut Vec<T>,
-    ) -> CtmcDual2Slots {
-        let v_obs = register_outer_input(outer_inputs, self.v_obs);
-        let pieces = self
+        inputs: &CtmcInputs<V>,
+        lift: impl Fn(V) -> U,
+    ) -> Result<CtmcSampledHestonLaw<U>> {
+        let v_obs = lift(inputs.v_obs);
+        let pieces = inputs
             .pieces
             .iter()
-            .map(|p| {
-                [
-                    register_outer_input(outer_inputs, p.kappa),
-                    register_outer_input(outer_inputs, p.theta),
-                    register_outer_input(outer_inputs, p.sigma_v),
-                    register_outer_input(outer_inputs, p.rho),
-                ]
+            .map(|&p| {
+                let [kappa, theta, sigma_v, rho] = p.map(&lift);
+                PtdHestonPiece {
+                    kappa,
+                    theta,
+                    sigma_v,
+                    rho,
+                }
             })
             .collect();
-        let intervals = self
+        let intervals: Vec<_> = self
             .intervals
             .iter()
-            .map(|&(_, _, ls)| register_outer_input(outer_inputs, ls))
+            .zip(&inputs.shifts)
+            .map(|(&(a, b, _), &ls)| (a, b, lift(ls)))
             .collect();
-        let exact_future_var = register_outer_input(outer_inputs, exact_future_var);
-        CtmcDual2Slots {
+        let model =
+            PiecewiseTimeDependentHestonModel::try_new(v_obs, self.time_grid.clone(), pieces)
+                .map_err(|_| E::Terms)?;
+        CtmcSampledHestonLaw::build_from_intervals(
+            &model,
+            self.origin,
+            &self.clock,
+            self.asof_t,
             v_obs,
-            pieces,
-            intervals,
-            exact_future_var,
-        }
+            &intervals,
+            self.cfg,
+        )
     }
 
-    #[allow(clippy::type_complexity)]
-    fn build_dual2_prefix<const N: usize>(
+    fn eval_dual2<const N: usize>(
         &self,
-        exact_future_var: f64,
-        slots: &CtmcDual2Slots,
-        lane_of: &impl Fn(usize) -> Option<usize>,
-    ) -> (
-        PiecewiseTimeDependentHestonModel<ql_ad::Dual2<N>>,
-        ql_ad::Dual2<N>,
-        Vec<(Date, Date, ql_ad::Dual2<N>)>,
-        ql_ad::Dual2<N>,
-    ) {
-        let mk = |val: f64, slot: Option<usize>| match slot.and_then(lane_of) {
+        inputs: &CtmcInputs<CtmcInputSlot>,
+        opt: VarianceTransformOptions,
+        lane_of: impl Fn(usize) -> Option<usize>,
+    ) -> Result<(ql_ad::Dual2<N>, usize)> {
+        let lift = |(val, slot): CtmcInputSlot| match slot.and_then(&lane_of) {
             Some(lane) => ql_ad::Dual2::<N>::variable(val, lane),
             None => ql_ad::Dual2::<N>::from_value(val),
         };
-        let v_obs = mk(self.v_obs.val(), slots.v_obs);
-        let pieces: Vec<PtdHestonPiece<ql_ad::Dual2<N>>> = self
-            .pieces
-            .iter()
-            .zip(&slots.pieces)
-            .map(|(p, s)| PtdHestonPiece {
-                kappa: mk(p.kappa.val(), s[0]),
-                theta: mk(p.theta.val(), s[1]),
-                sigma_v: mk(p.sigma_v.val(), s[2]),
-                rho: mk(p.rho.val(), s[3]),
-            })
-            .collect();
-        let intervals: Vec<(Date, Date, ql_ad::Dual2<N>)> = self
-            .intervals
-            .iter()
-            .zip(&slots.intervals)
-            .map(|(&(a, b, ls), &s)| (a, b, mk(ls.val(), s)))
-            .collect();
-        let efv = mk(exact_future_var, slots.exact_future_var);
-        let model = PiecewiseTimeDependentHestonModel::new(v_obs, self.time_grid.clone(), pieces);
-        (model, v_obs, intervals, efv)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_floor_dual2<const N: usize>(
-        &self,
-        g_ann: Wide,
-        exact_future_var: f64,
-        h: f64,
-        slots: &CtmcDual2Slots,
-        h_slot: Option<usize>,
-        opt: VarianceTransformOptions,
-        lane_of: impl Fn(usize) -> Option<usize>,
-    ) -> Result<(ql_ad::Dual2<N>, usize)> {
-        let (model_d, v_obs_d, intervals_d, efv_d) =
-            self.build_dual2_prefix::<N>(exact_future_var, slots, &lane_of);
-        let h_d = match h_slot.and_then(&lane_of) {
-            Some(lane) => ql_ad::Dual2::<N>::variable(h, lane),
-            None => ql_ad::Dual2::<N>::from_value(h),
+        let law = self.build_law(inputs, lift)?;
+        let mut eng = CtmcSampledHestonEngine::new(&law, lift(inputs.exact_future_var), opt)?;
+        let val = match inputs.claim.map(lift) {
+            CtmcClaim::Option { h, refine } => eng.correction(h, refine)?,
+            CtmcClaim::Volatility { mean, known } => eng.volatility(mean, known)?.1,
         };
-        let law = CtmcSampledHestonLaw::build_from_intervals(
-            &model_d,
-            self.origin,
-            &self.clock,
-            self.asof_t,
-            v_obs_d,
-            &intervals_d,
-            self.cfg,
-        )?;
-        let mut eng = CtmcSampledHestonEngine::new(&law, g_ann, efv_d, opt)?;
-        let a = self.cfg.euler_damping_a;
-        let q = (-2.0 * a).exp();
-        let raw = eng.invert_floor_euler(h_d, a, self.cfg.euler_order, self.cfg.euler_terms)?;
-        let img = eng.invert_floor_euler(
-            h_d * 3.0,
-            a,
-            self.cfg.euler_order.min(10),
-            self.cfg.euler_terms.min(10),
-        )?;
-        Ok((checked(raw - img * q)?, eng.used))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_vol_corr_dual2<const N: usize>(
-        &self,
-        g_ann: Wide,
-        exact_future_var: f64,
-        mean: f64,
-        known: f64,
-        slots: &CtmcDual2Slots,
-        mean_slot: Option<usize>,
-        known_slot: Option<usize>,
-        opt: VarianceTransformOptions,
-        lane_of: impl Fn(usize) -> Option<usize>,
-    ) -> Result<(ql_ad::Dual2<N>, usize)> {
-        let (model_d, v_obs_d, intervals_d, efv_d) =
-            self.build_dual2_prefix::<N>(exact_future_var, slots, &lane_of);
-        let mean_d = match mean_slot.and_then(&lane_of) {
-            Some(lane) => ql_ad::Dual2::<N>::variable(mean, lane),
-            None => ql_ad::Dual2::<N>::from_value(mean),
-        };
-        let known_d = match known_slot.and_then(&lane_of) {
-            Some(lane) => ql_ad::Dual2::<N>::variable(known, lane),
-            None => ql_ad::Dual2::<N>::from_value(known),
-        };
-        let law = CtmcSampledHestonLaw::build_from_intervals(
-            &model_d,
-            self.origin,
-            &self.clock,
-            self.asof_t,
-            v_obs_d,
-            &intervals_d,
-            self.cfg,
-        )?;
-        let mut eng = CtmcSampledHestonEngine::new(&law, g_ann, efv_d, opt)?;
-        let (_, corr) = eng.volatility(mean_d, known_d)?;
-        Ok((corr, eng.used))
+        Ok((val, eng.used))
     }
 
     fn lift_outer_jet2(val: f64, outer_inputs: &[T], d1: &[f64], d2: &[Vec<f64>]) -> Result<T> {
@@ -1953,46 +2104,34 @@ impl<T: Real> CtmcMarkedTapePlan<T> {
         (res.val, d1, d2)
     }
 
-    fn eval_option_rate_hessian(
+    fn eval_hessian(
         &self,
-        g_ann: Wide,
         exact_future_var: T,
-        h: T,
+        claim: CtmcClaim<T>,
         opt: VarianceTransformOptions,
     ) -> Result<(T, usize)> {
-        if self
-            .pieces
-            .iter()
-            .any(|p| p.sigma_v.val() == 0.0 && p.sigma_v.has_nonzero_derivative_lanes())
-        {
-            return Err(E::BoundaryRisk);
-        }
         let mut outer_inputs = Vec::new();
-        let slots = self.collect_dual2_prefix_slots(exact_future_var, &mut outer_inputs);
-        let h_slot = register_outer_input(&mut outer_inputs, h);
+        let inputs = self.inputs(exact_future_var, claim, |x| {
+            (x.val(), register_outer_input(&mut outer_inputs, x))
+        });
         let n = outer_inputs.len();
-        let (efv_f, h_f) = (exact_future_var.val(), h.val());
         let (val, d1, d2, used) = match n {
             0 => {
-                let (r, u) =
-                    self.eval_floor_dual2::<1>(g_ann, efv_f, h_f, &slots, h_slot, opt, |_| None)?;
+                let (r, u) = self.eval_dual2::<1>(&inputs, opt, |_| None)?;
                 (r.val, Vec::new(), Vec::new(), u)
             }
             1..=4 => {
-                let (r, u) =
-                    self.eval_floor_dual2::<4>(g_ann, efv_f, h_f, &slots, h_slot, opt, Some)?;
+                let (r, u) = self.eval_dual2::<4>(&inputs, opt, Some)?;
                 let (v, g1, g2) = Self::extract_dual2(r, n);
                 (v, g1, g2, u)
             }
             5..=8 => {
-                let (r, u) =
-                    self.eval_floor_dual2::<8>(g_ann, efv_f, h_f, &slots, h_slot, opt, Some)?;
+                let (r, u) = self.eval_dual2::<8>(&inputs, opt, Some)?;
                 let (v, g1, g2) = Self::extract_dual2(r, n);
                 (v, g1, g2, u)
             }
             9..=12 => {
-                let (r, u) =
-                    self.eval_floor_dual2::<12>(g_ann, efv_f, h_f, &slots, h_slot, opt, Some)?;
+                let (r, u) = self.eval_dual2::<12>(&inputs, opt, Some)?;
                 let (v, g1, g2) = Self::extract_dual2(r, n);
                 (v, g1, g2, u)
             }
@@ -2008,23 +2147,15 @@ impl<T: Real> CtmcMarkedTapePlan<T> {
                     for bj in (bi + 1)..nb {
                         let j0 = bj * 4;
                         let wj = (n - j0).min(4);
-                        let (r, u) = self.eval_floor_dual2::<8>(
-                            g_ann,
-                            efv_f,
-                            h_f,
-                            &slots,
-                            h_slot,
-                            opt,
-                            |idx| {
-                                if idx >= i0 && idx < i0 + wi {
-                                    Some(idx - i0)
-                                } else if idx >= j0 && idx < j0 + wj {
-                                    Some(wi + (idx - j0))
-                                } else {
-                                    None
-                                }
-                            },
-                        )?;
+                        let (r, u) = self.eval_dual2::<8>(&inputs, opt, |idx| {
+                            if idx >= i0 && idx < i0 + wi {
+                                Some(idx - i0)
+                            } else if idx >= j0 && idx < j0 + wj {
+                                Some(wi + (idx - j0))
+                            } else {
+                                None
+                            }
+                        })?;
                         if bi == 0 && bj == 1 {
                             val = r.val;
                             used = u;
@@ -2055,147 +2186,6 @@ impl<T: Real> CtmcMarkedTapePlan<T> {
             }
         };
         Ok((Self::lift_outer_jet2(val, &outer_inputs, &d1, &d2)?, used))
-    }
-
-    fn eval_volatility_hessian(
-        &self,
-        g_ann: Wide,
-        exact_future_var: T,
-        mean: T,
-        known: T,
-        opt: VarianceTransformOptions,
-    ) -> Result<(T, usize)> {
-        if self
-            .pieces
-            .iter()
-            .any(|p| p.sigma_v.val() == 0.0 && p.sigma_v.has_nonzero_derivative_lanes())
-        {
-            return Err(E::BoundaryRisk);
-        }
-        let mut outer_inputs = Vec::new();
-        let slots = self.collect_dual2_prefix_slots(exact_future_var, &mut outer_inputs);
-        let mean_slot = register_outer_input(&mut outer_inputs, mean);
-        let known_slot = register_outer_input(&mut outer_inputs, known);
-        let n = outer_inputs.len();
-        let (efv_f, mean_f, known_f) = (exact_future_var.val(), mean.val(), known.val());
-        let (val, d1, d2, used) = match n {
-            0 => {
-                let (r, u) = self.eval_vol_corr_dual2::<1>(
-                    g_ann,
-                    efv_f,
-                    mean_f,
-                    known_f,
-                    &slots,
-                    mean_slot,
-                    known_slot,
-                    opt,
-                    |_| None,
-                )?;
-                (r.val, Vec::new(), Vec::new(), u)
-            }
-            1..=4 => {
-                let (r, u) = self.eval_vol_corr_dual2::<4>(
-                    g_ann, efv_f, mean_f, known_f, &slots, mean_slot, known_slot, opt, Some,
-                )?;
-                let (v, g1, g2) = Self::extract_dual2(r, n);
-                (v, g1, g2, u)
-            }
-            5..=8 => {
-                let (r, u) = self.eval_vol_corr_dual2::<8>(
-                    g_ann, efv_f, mean_f, known_f, &slots, mean_slot, known_slot, opt, Some,
-                )?;
-                let (v, g1, g2) = Self::extract_dual2(r, n);
-                (v, g1, g2, u)
-            }
-            9..=12 => {
-                let (r, u) = self.eval_vol_corr_dual2::<12>(
-                    g_ann, efv_f, mean_f, known_f, &slots, mean_slot, known_slot, opt, Some,
-                )?;
-                let (v, g1, g2) = Self::extract_dual2(r, n);
-                (v, g1, g2, u)
-            }
-            _ => {
-                let nb = n.div_ceil(4);
-                let mut val = 0.0_f64;
-                let mut used = 0usize;
-                let mut d1 = vec![0.0_f64; n];
-                let mut d2 = vec![vec![0.0_f64; n]; n];
-                for bi in 0..nb {
-                    let i0 = bi * 4;
-                    let wi = (n - i0).min(4);
-                    for bj in (bi + 1)..nb {
-                        let j0 = bj * 4;
-                        let wj = (n - j0).min(4);
-                        let (r, u) = self.eval_vol_corr_dual2::<8>(
-                            g_ann,
-                            efv_f,
-                            mean_f,
-                            known_f,
-                            &slots,
-                            mean_slot,
-                            known_slot,
-                            opt,
-                            |idx| {
-                                if idx >= i0 && idx < i0 + wi {
-                                    Some(idx - i0)
-                                } else if idx >= j0 && idx < j0 + wj {
-                                    Some(wi + (idx - j0))
-                                } else {
-                                    None
-                                }
-                            },
-                        )?;
-                        if bi == 0 && bj == 1 {
-                            val = r.val;
-                            used = u;
-                            for a in 0..wi {
-                                d1[i0 + a] = r.d1[a];
-                                for b in 0..wi {
-                                    d2[i0 + a][i0 + b] = r.d2[a][b];
-                                }
-                            }
-                        }
-                        if bi == 0 {
-                            for b in 0..wj {
-                                d1[j0 + b] = r.d1[wi + b];
-                                for c in 0..wj {
-                                    d2[j0 + b][j0 + c] = r.d2[wi + b][wi + c];
-                                }
-                            }
-                        }
-                        for a in 0..wi {
-                            for b in 0..wj {
-                                d2[i0 + a][j0 + b] = r.d2[a][wi + b];
-                                d2[j0 + b][i0 + a] = r.d2[wi + b][a];
-                            }
-                        }
-                    }
-                }
-                (val, d1, d2, used)
-            }
-        };
-        Ok((Self::lift_outer_jet2(val, &outer_inputs, &d1, &d2)?, used))
-    }
-
-    fn compute_g_scale_inner(
-        law: &CtmcSampledHestonLaw<ql_ad::TapeVar<f64>>,
-        g_ann: Wide,
-        exact_future_var: ql_ad::TapeVar<f64>,
-    ) -> Result<ql_ad::TapeVar<f64>> {
-        let g = g_ann.to_f64();
-        if !g.is_finite() || g <= 0.0 {
-            return Err(E::Numerical);
-        }
-        let ctmc_qv = law.expected_qv()?;
-        if exact_future_var.val() > 1e-18 && ctmc_qv.val() > 1e-18 {
-            let alpha = checked(exact_future_var / (ctmc_qv * g))?;
-            if alpha.val() <= 0.0 {
-                return Err(E::Numerical);
-            }
-            checked(alpha * g)
-        } else {
-            Ok(ql_ad::TapeVar::from_f64(g))
-        }
     }
 
     fn reconstruct_outer(val: f64, outer_inputs: &[T], grads: &[f64]) -> Result<T> {
@@ -2211,172 +2201,48 @@ impl<T: Real> CtmcMarkedTapePlan<T> {
         checked(out)
     }
 
-    fn eval_option_rate(
+    fn evaluate(
         &self,
-        g_ann: Wide,
         exact_future_var: T,
-        is_cap: bool,
-        gap: T,
-        h: T,
+        claim: CtmcClaim<T>,
         opt: VarianceTransformOptions,
     ) -> Result<(T, usize)> {
         use ql_ad::{CONST_IDX, TapeScope, TapeVar};
-        if h.val() < 0.0 || (h.val() == 0.0 && !h.has_nonzero_derivative_lanes()) {
-            return Ok((checked(if is_cap { gap } else { T::zero() })?, 0));
-        }
-        if h.val() == 0.0 {
-            return Err(E::BoundaryRisk);
-        }
-        let (floor_val, used) = if TapeScope::try_with_active(|t| t.hessian_enabled())
-            .unwrap_or(false)
-        {
-            self.eval_option_rate_hessian(g_ann, exact_future_var, h, opt)?
-        } else {
-            let mut outer_inputs = Vec::new();
-            let mut inner_vars = Vec::new();
-            let (val, grads, used) = {
-                let _guard = TapeScope::guard();
-                let CtmcInnerPrefix {
-                    model: model_v,
-                    v_obs: v_obs_v,
-                    intervals: intervals_v,
-                    exact_future_var: efv_v,
-                } = self.register_prefix(exact_future_var, &mut outer_inputs, &mut inner_vars);
-                let h_v = if h.has_nonzero_derivative_lanes() {
-                    let v = TapeScope::with_active(|t| t.variable(h.val()));
-                    outer_inputs.push(h);
-                    inner_vars.push(v);
-                    v
-                } else {
-                    TapeVar::from_f64(h.val())
-                };
-                let law = CtmcSampledHestonLaw::build_from_intervals(
-                    &model_v,
-                    self.origin,
-                    &self.clock,
-                    self.asof_t,
-                    v_obs_v,
-                    &intervals_v,
-                    self.cfg,
-                )?;
-                let g_scale = Self::compute_g_scale_inner(&law, g_ann, efv_v)?;
-                let mark = TapeScope::with_active(|t| {
-                    t.set_mark();
-                    t.mark()
-                });
-                let mut mark_adj = vec![0.0_f64; mark];
-                let mut adj_scratch: Vec<f64> = Vec::new();
-                let a = self.cfg.euler_damping_a;
-                let q = (-2.0 * a).exp();
-                let exp_a = a.exp();
-                let mut total_val = 0.0_f64;
-                let mut used = 0usize;
-
-                let passes = [
-                    (1.0_f64, 1.0_f64, self.cfg.euler_order, self.cfg.euler_terms),
-                    (
-                        3.0_f64,
-                        -q,
-                        self.cfg.euler_order.min(10),
-                        self.cfg.euler_terms.min(10),
-                    ),
-                ];
-                for (h_mult, pass_scale, order, euler_n) in passes {
-                    let weights = euler_weights(order, euler_n);
-                    for (k, &wk) in weights.iter().enumerate() {
-                        if used >= opt.max_evaluations {
-                            return Err(E::WorkLimit);
-                        }
-                        used += 1;
-                        let h_eff = h_v * h_mult;
-                        let z = Complex::from_f64(a, PI * (k as f64));
-                        let u = z / (h_eff / g_scale);
-                        let phi = law.mgf_complex(u)?;
-                        let term = (phi * TapeVar::from_f64(exp_a) / (z * z)).re * h_eff;
-                        let seed = pass_scale * wk;
-                        total_val += seed * term.val();
-                        TapeScope::with_active(|tape| {
-                            let cur_len = tape.len();
-                            if term.idx != CONST_IDX && (term.idx as usize) < cur_len {
-                                if adj_scratch.len() < cur_len {
-                                    adj_scratch.resize(cur_len, 0.0);
-                                }
-                                adj_scratch[..cur_len].fill(0.0);
-                                adj_scratch[term.idx as usize] = seed;
-                                tape.propagate_to_mark(&mut adj_scratch[..cur_len]);
-                                for (dst, &src) in mark_adj.iter_mut().zip(&adj_scratch[..mark]) {
-                                    *dst += src;
-                                }
-                            }
-                            tape.rewind_to_mark();
-                        });
-                    }
-                }
-                TapeScope::with_active(|tape| {
-                    tape.propagate_mark_to_start(&mut mark_adj);
-                });
-                let grads: Vec<f64> = inner_vars
-                    .iter()
-                    .map(|v| mark_adj[v.idx as usize])
-                    .collect();
-                (total_val, grads, used)
-            };
-            (Self::reconstruct_outer(val, &outer_inputs, &grads)?, used)
-        };
-        let price = if is_cap { floor_val + gap } else { floor_val };
-        let tol = (opt.absolute_tolerance + opt.relative_tolerance * h.val()).max(1e-7);
-        let out = if price.val() >= 0.0 {
-            checked(price)?
-        } else if price.val() >= -tol {
-            if price.has_nonzero_derivative_lanes() {
-                price - T::from_f64(price.val())
-            } else {
-                T::zero()
-            }
-        } else {
-            return Err(E::Numerical);
-        };
-        Ok((out, used))
-    }
-
-    fn eval_volatility(
-        &self,
-        g_ann: Wide,
-        exact_future_var: T,
-        mean: T,
-        known: T,
-        opt: VarianceTransformOptions,
-    ) -> Result<(T, T, usize)> {
-        use ql_ad::{CONST_IDX, TapeScope, TapeVar};
-        if mean.val() < 0.0 {
-            return Err(E::Numerical);
-        }
-        if mean.val() == 0.0 {
-            if mean.has_nonzero_derivative_lanes() {
-                return Err(E::BoundaryRisk);
-            }
-            return Ok((T::zero(), T::zero(), 0));
-        }
-        let root = mean.sqrt();
         if TapeScope::try_with_active(|t| t.hessian_enabled()).unwrap_or(false) {
-            let (corr, used) =
-                self.eval_volatility_hessian(g_ann, exact_future_var, mean, known, opt)?;
-            return Ok((root, corr, used));
+            return self.eval_hessian(exact_future_var, claim, opt);
         }
-        let sc = mean.val();
-        let rsc_inv_sqrt_pi = sc.sqrt() / PI.sqrt();
-        let gl = gauss_legendre(24);
+
+        // A short parameter list fits one forward pass through the same
+        // frequency weights, avoiding a large reverse tape for the CTMC grid.
+        const LANES: usize = 8;
+        let mut local = Vec::new();
+        let inputs = self.inputs(exact_future_var, claim, |x| {
+            let slot = if local.len() <= LANES {
+                register_outer_input(&mut local, x)
+            } else {
+                None
+            };
+            (x.val(), slot)
+        });
+        if local.len() <= LANES {
+            let lift = |(v, i): CtmcInputSlot| match i {
+                Some(i) => ql_ad::Dual::<LANES>::variable(v, i),
+                None => ql_ad::Dual::<LANES>::from_value(v),
+            };
+            let law = self.build_law(&inputs, lift)?;
+            let mut eng = CtmcSampledHestonEngine::new(&law, lift(inputs.exact_future_var), opt)?;
+            let mut total = ql_ad::Dual::<LANES>::from_value(0.);
+            eng.first_order_terms(inputs.claim.map(lift), |term, weight| {
+                total += term * weight
+            })?;
+            let out = Self::reconstruct_outer(total.val, &local, &total.d[..local.len()])?;
+            return Ok((out, eng.used));
+        }
         let mut outer_inputs = Vec::new();
         let mut inner_vars = Vec::new();
         let (val, grads, used) = {
             let _guard = TapeScope::guard();
-            let CtmcInnerPrefix {
-                model: model_v,
-                v_obs: v_obs_v,
-                intervals: intervals_v,
-                exact_future_var: efv_v,
-            } = self.register_prefix(exact_future_var, &mut outer_inputs, &mut inner_vars);
-            let mut reg_scalar = |x: T| -> TapeVar<f64> {
+            let inputs = self.inputs(exact_future_var, claim, |x| {
                 if x.has_nonzero_derivative_lanes() {
                     let v = TapeScope::with_active(|t| t.variable(x.val()));
                     outer_inputs.push(x);
@@ -2385,70 +2251,57 @@ impl<T: Real> CtmcMarkedTapePlan<T> {
                 } else {
                     TapeVar::from_f64(x.val())
                 }
-            };
-            let mean_v = reg_scalar(mean);
-            let known_v = reg_scalar(known);
-            let law = CtmcSampledHestonLaw::build_from_intervals(
-                &model_v,
-                self.origin,
-                &self.clock,
-                self.asof_t,
-                v_obs_v,
-                &intervals_v,
-                self.cfg,
-            )?;
-            let g_scale = Self::compute_g_scale_inner(&law, g_ann, efv_v)?;
+            });
+            let law = self.build_law(&inputs, std::convert::identity)?;
+            let mut eng = CtmcSampledHestonEngine::new(&law, inputs.exact_future_var, opt)?;
             let mark = TapeScope::with_active(|t| {
                 t.set_mark();
                 t.mark()
             });
-            let mut mark_adj = vec![0.0_f64; mark];
-            let mut adj_scratch: Vec<f64> = Vec::new();
-            let mut total_val = 0.0_f64;
-            let mut used = 0usize;
-
-            for &(a, b) in &[(0.0_f64, 0.5_f64), (0.5_f64, 1.0_f64)] {
-                let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
-                for (&xg, &wg) in gl.nodes().iter().zip(gl.weights()) {
-                    if used >= opt.max_evaluations {
-                        return Err(E::WorkLimit);
-                    }
-                    used += 1;
-                    let x = mid + half * xg;
-                    let y = x / (1.0 - x);
-                    let q = (y * y) / sc;
-                    let phi_qv = law.mgf_real(g_scale * q)?;
-                    let phi_rv = (-known_v * q).exp() * phi_qv;
-                    let diff = (-mean_v * q).exp() - phi_rv;
-                    let wt = half * wg * rsc_inv_sqrt_pi / (x * x);
-                    total_val += wt * diff.val();
-                    TapeScope::with_active(|tape| {
-                        let cur_len = tape.len();
-                        if diff.idx != CONST_IDX && (diff.idx as usize) < cur_len {
-                            if adj_scratch.len() < cur_len {
-                                adj_scratch.resize(cur_len, 0.0);
-                            }
-                            adj_scratch[..cur_len].fill(0.0);
-                            adj_scratch[diff.idx as usize] = wt;
-                            tape.propagate_to_mark(&mut adj_scratch[..cur_len]);
-                            for (dst, &src) in mark_adj.iter_mut().zip(&adj_scratch[..mark]) {
-                                *dst += src;
-                            }
+            let mut mark_adj = vec![0.; mark];
+            let mut scratch = Vec::new();
+            let mut total = 0.;
+            // Reverse each frequency to the shared prefix, then reuse the suffix.
+            let accumulate = |term: TapeVar<f64>, weight: f64| {
+                total += weight * term.val();
+                TapeScope::with_active(|tape| {
+                    let n = tape.len();
+                    if term.idx != CONST_IDX && (term.idx as usize) < n {
+                        scratch.resize(n, 0.);
+                        scratch.fill(0.);
+                        scratch[term.idx as usize] = weight;
+                        tape.propagate_to_mark(&mut scratch);
+                        for (dst, src) in mark_adj.iter_mut().zip(&scratch) {
+                            *dst += *src;
                         }
-                        tape.rewind_to_mark();
-                    });
-                }
-            }
-            TapeScope::with_active(|tape| {
-                tape.propagate_mark_to_start(&mut mark_adj);
-            });
-            let grads: Vec<f64> = inner_vars
+                    }
+                    tape.rewind_to_mark();
+                });
+            };
+            eng.first_order_terms(inputs.claim, accumulate)?;
+            TapeScope::with_active(|t| t.propagate_mark_to_start(&mut mark_adj));
+            let grads: Vec<_> = inner_vars
                 .iter()
                 .map(|v| mark_adj[v.idx as usize])
                 .collect();
-            (total_val, grads, used)
+            (total, grads, eng.used)
         };
-        let corr = Self::reconstruct_outer(val, &outer_inputs, &grads)?;
-        Ok((root, corr, used))
+        Ok((Self::reconstruct_outer(val, &outer_inputs, &grads)?, used))
+    }
+
+    fn eval_volatility(
+        &self,
+        exact_future_var: T,
+        mean: T,
+        known: T,
+        opt: VarianceTransformOptions,
+    ) -> Result<(T, T, usize)> {
+        let root = ctmc_root(mean)?;
+        if mean.val() == 0. {
+            return Ok((root, T::zero(), 0));
+        }
+        let (correction, used) =
+            self.evaluate(exact_future_var, CtmcClaim::Volatility { mean, known }, opt)?;
+        Ok((root, correction, used))
     }
 }

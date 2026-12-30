@@ -57,6 +57,124 @@ impl Default for AfvPdeConfig {
     }
 }
 
+fn axis_buffer(count: usize) -> Result<Vec<f64>, CbPricingError> {
+    let mut axis = Vec::new();
+    axis.try_reserve_exact(count)
+        .map_err(|_| CbPricingError::ResourceLimit("spot grid too large".into()))?;
+    Ok(axis)
+}
+
+pub(crate) fn spot_axis(
+    root: f64,
+    log_nodes: impl ExactSizeIterator<Item = f64>,
+    include_zero: bool,
+) -> Result<Vec<f64>, CbPricingError> {
+    let mut axis = axis_buffer(log_nodes.len().saturating_add(usize::from(include_zero)))?;
+    if include_zero {
+        axis.push(0.0);
+    }
+    let mut previous = 0.0;
+    for x in log_nodes {
+        let spot = root * x.exp();
+        if !spot.is_finite() || spot <= previous {
+            return Err(CbPricingError::InvalidRequest(
+                "spot grid must be finite and strictly increasing".into(),
+            ));
+        }
+        axis.push(spot);
+        previous = spot;
+    }
+    Ok(axis)
+}
+
+impl AfvPdeConfig {
+    pub(super) fn grid_size(&self) -> Result<(usize, usize), CbPricingError> {
+        let m = self.spot_nodes.max(15) | 1;
+        let nt = self.time_steps.max(8);
+        let cells = m
+            .checked_mul(nt)
+            .ok_or_else(|| CbPricingError::ResourceLimit("PDE working-cell overflow".into()))?;
+        if cells > self.max_working_cells {
+            return Err(CbPricingError::ResourceLimit(format!(
+                "{} PDE cells exceed {}",
+                cells, self.max_working_cells
+            )));
+        }
+        Ok((m, nt))
+    }
+
+    pub(crate) fn validate_clauses(
+        &self,
+        contract: &ResolvedConvertibleBond,
+    ) -> Result<(), CbPricingError> {
+        let capability = AfvCapabilityMatrix::for_contract(contract, self);
+        if !capability.dated_fixed_coupon_redemption {
+            return Err(CbPricingError::UnsupportedClause(
+                "AFV/PDE floating coupons require a dedicated fixing backend".into(),
+            ));
+        }
+        if !capability.hard_call_holder_put {
+            return Err(CbPricingError::UnsupportedClause(
+                "AFV/PDE delayed call/put exercise is unsupported".into(),
+            ));
+        }
+        if !capability.future_soft_call {
+            return Err(CbPricingError::UnsupportedClause(
+                "AFV/PDE future soft-call mode is unsupported".into(),
+            ));
+        }
+        if !capability.future_reset_trigger {
+            return Err(CbPricingError::UnsupportedClause(
+                "AFV/PDE future reset trigger is unsupported".into(),
+            ));
+        }
+        if !capability.make_whole {
+            return Err(CbPricingError::UnsupportedClause(
+                "AFV/PDE make-whole transform is unsupported".into(),
+            ));
+        }
+        if !capability.default_recovery {
+            return Err(CbPricingError::UnsupportedClause(
+                "AFV/PDE default/recovery policy is unsupported".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_class(
+        &self,
+        contract: &ResolvedConvertibleBond,
+    ) -> Result<(), CbPricingError> {
+        let allowed_class = if self.enable_extended_clauses {
+            matches!(
+                contract.spec.spec.instrument_class,
+                InstrumentClass::PublicOffering
+                    | InstrumentClass::Exchangeable
+                    | InstrumentClass::PrivatePlacement
+                    | InstrumentClass::SecuredOrGuaranteed
+                    | InstrumentClass::MandatoryConversion
+            )
+        } else if self.mandatory_terms.is_some() {
+            matches!(
+                contract.spec.spec.instrument_class,
+                InstrumentClass::PublicOffering | InstrumentClass::MandatoryConversion
+            )
+        } else {
+            matches!(
+                contract.spec.spec.instrument_class,
+                InstrumentClass::PublicOffering
+            )
+        };
+        if !allowed_class {
+            return Err(CbPricingError::UnsupportedInstrumentClass(format!(
+                "{:?}",
+                contract.spec.spec.instrument_class
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AfvCapabilityMatrix {
     pub dated_fixed_coupon_redemption: bool,
@@ -89,24 +207,15 @@ impl AfvCapabilityMatrix {
             .resets
             .iter()
             .any(|reset| reset.trigger.is_some());
-        let has_notice = contract
-            .spec
-            .spec
-            .issuer_calls
-            .iter()
-            .any(|call| call.notice_days > 0)
-            || contract
-                .spec
-                .spec
-                .holder_puts
-                .iter()
-                .any(|put| put.notice_days > 0);
+        let has_notice = crate::conformance::has_notice_period(contract);
         Self {
             dated_fixed_coupon_redemption: !contract.spec.spec.has_floating_coupon(),
             hard_call_holder_put: !has_notice || config.enable_extended_clauses,
             future_soft_call: !(has_triggered_call || has_triggered_put)
                 || config.future_trigger_mode != FutureTriggerMode::UnsupportedClause,
-            future_reset_trigger: !has_triggered_reset || config.enable_extended_clauses,
+            future_reset_trigger: !has_triggered_reset
+                || (config.enable_extended_clauses
+                    && config.future_trigger_mode != FutureTriggerMode::UnsupportedClause),
             make_whole: contract.spec.spec.make_whole.is_none() || config.enable_extended_clauses,
             default_recovery: (contract
                 .spec
@@ -143,6 +252,17 @@ pub struct AfvPdeResult {
     pub diagnostics: ModelDiagnostics,
 }
 
+impl AfvPdeResult {
+    pub(super) fn settled(contract: &ResolvedConvertibleBond) -> Self {
+        Self {
+            total_price: 0.0,
+            bond_floor: 0.0,
+            equity_value: 0.0,
+            diagnostics: ModelDiagnostics::settled(contract),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CtmcConfig {
     pub state_count: usize,
@@ -162,6 +282,27 @@ pub struct CtmcConfig {
     pub use_volatility_smile: bool,
     #[serde(default)]
     pub grid_concentration: Option<f64>,
+}
+
+impl CtmcConfig {
+    pub(crate) fn afv_config(&self) -> AfvPdeConfig {
+        AfvPdeConfig {
+            scheme: AfvPdeScheme::CrankNicolsonRannacher,
+            boundary_policy: AfvBoundaryPolicy::Asymptotic,
+            spot_nodes: self.state_count,
+            time_steps: self.time_steps,
+            log_half_width: self.log_half_width,
+            smoothing_width: 0.0,
+            max_working_cells: self.max_working_cells,
+            future_trigger_mode: self.future_trigger_mode,
+            fallback_to_implicit: true,
+            use_volatility_smile: self.use_volatility_smile,
+            jdcev: self.jdcev,
+            enable_extended_clauses: self.enable_extended_clauses,
+            dilution: self.dilution,
+            mandatory_terms: self.mandatory_terms,
+        }
+    }
 }
 
 impl Default for CtmcConfig {
@@ -193,6 +334,32 @@ pub struct CtmcResult {
     pub diagnostics: ModelDiagnostics,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CtmcRows {
+    min_rate: f64,
+    max_row_error: f64,
+}
+
+impl CtmcRows {
+    pub(super) fn record(
+        &mut self,
+        down: f64,
+        up: f64,
+        diagonal: f64,
+        rate: f64,
+        hazard: f64,
+    ) -> Result<(), CbPricingError> {
+        // Remove the discount and killing terms to test the Markov generator.
+        let error = ((down + up) + (diagonal + hazard + rate)).abs();
+        if !error.is_finite() {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        self.min_rate = self.min_rate.min(down).min(up);
+        self.max_row_error = self.max_row_error.max(error);
+        Ok(())
+    }
+}
+
 #[inline]
 fn sinh_grid_coordinate(xi: f64, alpha: f64) -> f64 {
     // The direct sinh ratio overflows for very concentrated grids.  A scaled
@@ -215,13 +382,8 @@ fn sinh_grid_coordinate(xi: f64, alpha: f64) -> f64 {
 
 /// Price a convertible with a time-inhomogeneous nearest-neighbour CTMC.
 ///
-/// The AFV/PDE resolver is used for the event-obstacle and two-layer
-/// Tsiveriotis--Fernandes settlement semantics; the CTMC operator assembled
-/// below is the corresponding Padé(1,1) generator and supplies the explicit
-/// positivity, row-sum, and truncation diagnostics.  Keeping the obstacle
-/// resolver shared avoids a second implementation of the extensive Chinese
-/// event ledger while retaining curve-, smile-, and JDCEV-consistent local
-/// coefficients.
+/// The AFV solver supplies the event projections and reports the transition
+/// rates assembled on its actual time grid, including Rannacher substeps.
 pub fn price_ctmc_cb(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -235,45 +397,13 @@ pub fn price_ctmc_cb(
             "CTMC grid_concentration must be in (0, 5]".into(),
         ));
     }
-    let afv_config = AfvPdeConfig {
-        scheme: AfvPdeScheme::CrankNicolsonRannacher,
-        boundary_policy: AfvBoundaryPolicy::Asymptotic,
-        spot_nodes: config.state_count,
-        time_steps: config.time_steps,
-        log_half_width: config.log_half_width,
-        smoothing_width: 0.0,
-        max_working_cells: config.max_working_cells,
-        future_trigger_mode: config.future_trigger_mode,
-        fallback_to_implicit: true,
-        use_volatility_smile: config.use_volatility_smile,
-        jdcev: config.jdcev,
-        enable_extended_clauses: config.enable_extended_clauses,
-        dilution: config.dilution,
-        mandatory_terms: config.mandatory_terms,
-    };
-    let m = config.state_count.max(15) | 1;
-    let nt = config.time_steps.max(8);
-    let maturity = contract
-        .event_grid
-        .times
-        .last()
-        .copied()
-        .or_else(|| contract.payment_times.last().copied())
-        .unwrap_or_else(|| {
-            (contract.spec.spec.maturity_date - contract.valuation_date) as f64 / 365.0
-        });
-    if !maturity.is_finite() || maturity <= 0.0 {
-        return Err(CbPricingError::Solver("non-positive maturity".into()));
+    let afv_config = config.afv_config();
+    let (m, nt) = afv_config.grid_size()?;
+    if market.equity_surface.is_none() {
+        return Err(CbPricingError::Market(
+            crate::errors::CbMarketError::MissingMarketInput("equity volatility".into()),
+        ));
     }
-    let base_sigma = market
-        .equity_surface
-        .as_ref()
-        .map(|surface| surface.flat_volatility)
-        .ok_or_else(|| {
-            CbPricingError::Market(crate::errors::CbMarketError::MissingMarketInput(
-                "equity volatility".into(),
-            ))
-        })?;
     let effective_spot = if market.cross_currency.is_some() {
         market.effective_spot()
     } else {
@@ -285,146 +415,103 @@ pub fn price_ctmc_cb(
             "CTMC log grid spacing is invalid".into(),
         ));
     }
-    let equity_loss = contract.spec.spec.default_terms.equity_loss.clamp(0.0, 1.0);
-    let non_uniform_grid = config.grid_concentration.map(|alpha| {
+    if contract.closed_lifecycle() {
+        // Run the same AFV structural checks without constructing a spot grid.
+        let result = super::price_afv_pde(contract, market, &afv_config, request)?;
+        return Ok(CtmcResult {
+            total_price: result.total_price,
+            bond_floor: result.bond_floor,
+            equity_value: result.equity_value,
+            max_generator_row_sum_error: 0.0,
+            min_transition_rate: 0.0,
+            truncation_error_estimate: 0.0,
+            diagnostics: result.diagnostics,
+        });
+    }
+    let non_uniform_grid = if let Some(alpha) = config.grid_concentration {
         let conversion_moneyness =
             (contract.state.conversion_price.max(1e-8) / effective_spot.max(1e-12)).ln();
         let center =
             conversion_moneyness.clamp(-0.8 * config.log_half_width, 0.8 * config.log_half_width);
-        let mut grid = (0..m)
-            .map(|index| {
-                let xi = -1.0 + 2.0 * index as f64 / (m - 1) as f64;
-                let u = sinh_grid_coordinate(xi, alpha);
-                if u <= 0.0 {
-                    -config.log_half_width + (u + 1.0) * (center + config.log_half_width)
-                } else {
-                    center + u * (config.log_half_width - center)
-                }
-            })
-            .collect::<Vec<_>>();
+        let mut grid = axis_buffer(m)?;
+        grid.extend((0..m).map(|index| {
+            let xi = -1.0 + 2.0 * index as f64 / (m - 1) as f64;
+            let u = sinh_grid_coordinate(xi, alpha);
+            if u <= 0.0 {
+                -config.log_half_width + (u + 1.0) * (center + config.log_half_width)
+            } else {
+                center + u * (config.log_half_width - center)
+            }
+        }));
         if grid.windows(2).any(|window| {
             !window[0].is_finite() || !window[1].is_finite() || window[1] <= window[0]
         }) {
             // Extremely small alphas can collapse adjacent IEEE-754 nodes.
             // A uniform fallback keeps the generator well-defined while the
             // ordinary concentrated range remains exactly sinh-mapped.
-            grid = (0..m)
-                .map(|index| {
-                    -config.log_half_width
-                        + 2.0 * config.log_half_width * index as f64 / (m - 1) as f64
-                })
-                .collect();
+            grid.clear();
+            grid.extend((0..m).map(|index| {
+                -config.log_half_width + 2.0 * config.log_half_width * index as f64 / (m - 1) as f64
+            }));
         }
-        grid
-    });
-    let afv_result = price_afv_pde_with_log_grid(
+        Some(grid)
+    } else {
+        None
+    };
+    // CTMC owns the two-grid comparison, including the small-grid case.
+    let solve_request = DiagnosticsRequest {
+        include_convergence: false,
+        ..*request
+    };
+    let mut rows = CtmcRows {
+        min_rate: f64::INFINITY,
+        max_row_error: 0.0,
+    };
+    let afv_result = price_afv_pde_core(
         contract,
         market,
         &afv_config,
-        request,
+        &solve_request,
         non_uniform_grid.as_deref(),
+        None,
+        None,
+        &mut AfvSolveStats {
+            count: 0,
+            generator: Some(&mut rows),
+        },
     )?;
-    let mut max_row_error = 0.0_f64;
-    let mut min_transition_rate = f64::INFINITY;
-    let dt = maturity / nt as f64;
-    for step in 0..nt {
-        let left = step as f64 * dt;
-        let right = (step + 1) as f64 * dt;
-        let rf = market.instantaneous_rate(left, right);
-        let borrow = if let Some(terms) = market.cross_currency {
-            market.average_borrow_rate(left, right)
-                + terms.effective_carry_adjustment(rf, base_sigma)
-        } else {
-            market.average_borrow_rate(left, right)
-        };
-        let base_hazard = market.average_hazard_rate(left, right).max(0.0);
-        for index in 1..m - 1 {
-            let x = non_uniform_grid
-                .as_ref()
-                .map_or(-config.log_half_width + index as f64 * dx, |grid| {
-                    grid[index]
-                });
-            let spot = (effective_spot * x.exp()).max(1e-12);
-            let smile_sigma = if config.use_volatility_smile {
-                market.local_smile_volatility(spot, base_sigma)
-            } else if market.cross_currency.is_some() {
-                market.effective_volatility(base_sigma)
-            } else {
-                base_sigma
-            };
-            let local_sigma = config.jdcev.map_or(smile_sigma, |params| {
-                params.local_volatility(spot, smile_sigma)
-            });
-            let local_hazard = config
-                .jdcev
-                .map_or(base_hazard, |params| params.local_hazard(spot, base_hazard));
-            let compensation = config
-                .jdcev
-                .filter(|params| params.compensate_default_drift)
-                .map_or(0.0, |_| local_hazard * equity_loss);
-            let mu = rf - borrow + compensation - 0.5 * local_sigma * local_sigma;
-            let (q_down, q_up) = if let Some(grid) = non_uniform_grid.as_ref() {
-                let h_minus = grid[index] - grid[index - 1];
-                let h_plus = grid[index + 1] - grid[index];
-                let span = h_minus + h_plus;
-                let sigma_sq = local_sigma * local_sigma;
-                let a_minus = sigma_sq / (h_minus * span);
-                let a_plus = sigma_sq / (h_plus * span);
-                if mu.abs() <= (sigma_sq / h_plus).min(sigma_sq / h_minus) {
-                    (a_minus - mu / span, a_plus + mu / span)
-                } else if mu >= 0.0 {
-                    (a_minus, a_plus + mu / h_plus)
-                } else {
-                    (a_minus - mu / h_minus, a_plus)
-                }
-            } else {
-                let a = local_sigma * local_sigma / (2.0 * dx * dx);
-                let b_adv = mu / (2.0 * dx);
-                if b_adv.abs() <= a {
-                    (a - b_adv, a + b_adv)
-                } else if mu >= 0.0 {
-                    (a, a + mu / dx)
-                } else {
-                    (a - mu / dx, a)
-                }
-            };
-            let q_down = q_down.max(0.0);
-            let q_up = q_up.max(0.0);
-            let q_diag = -(q_down + q_up);
-            let row_sum = (q_down + q_up) + q_diag;
-            max_row_error = max_row_error.max(row_sum.abs());
-            min_transition_rate = min_transition_rate.min(q_down).min(q_up);
-        }
-    }
-    if !min_transition_rate.is_finite() {
-        min_transition_rate = 0.0;
-    }
+    let min_transition_rate = rows.min_rate;
+    let max_row_error = rows.max_row_error;
+    let steps = afv_result.diagnostics.convergence.time_steps[0];
     let coarse_m = (m / 2).max(15) | 1;
     let coarse_nt = (nt / 2).max(8);
-    let coarse_value = if request.include_convergence {
+    let coarse = if !request.include_convergence {
+        None
+    } else if (coarse_m, coarse_nt) == (m, nt) {
+        Some((afv_result.total_price, steps))
+    } else {
         let coarse_config = AfvPdeConfig {
             spot_nodes: coarse_m,
             time_steps: coarse_nt,
             ..afv_config
         };
-        let mut coarse_request = *request;
-        coarse_request.include_convergence = false;
         let coarse_grid = non_uniform_grid
             .as_ref()
             .map(|grid| resample_log_grid(grid, coarse_m));
-        let coarse = price_afv_pde_with_log_grid(
+        let result = price_afv_pde_with_log_grid(
             contract,
             market,
             &coarse_config,
-            &coarse_request,
+            &solve_request,
             coarse_grid.as_deref(),
         )?;
-        Some(coarse.total_price)
-    } else {
-        None
+        Some((
+            result.total_price,
+            result.diagnostics.convergence.time_steps[0],
+        ))
     };
     let total_price = afv_result.total_price.max(afv_result.bond_floor);
-    let truncation_error_estimate = coarse_value.map_or_else(
+    let truncation_error_estimate = coarse.map_or_else(
         || {
             let width = (m.saturating_sub(1) as f64).max(1.0);
             (afv_result.diagnostics.boundaries.upper_value
@@ -432,7 +519,7 @@ pub fn price_ctmc_cb(
                 .abs()
                 / (width * width)
         },
-        |coarse| (total_price - coarse).abs(),
+        |(value, _)| (total_price - value).abs(),
     );
     let mut diagnostics = afv_result.diagnostics;
     diagnostics.capability.mode = "ctmc-pade11".into();
@@ -440,7 +527,7 @@ pub fn price_ctmc_cb(
     diagnostics
         .capability
         .details
-        .push(format!("time-steps:{nt}"));
+        .push(format!("time-steps:{steps}"));
     diagnostics
         .capability
         .details
@@ -455,11 +542,10 @@ pub fn price_ctmc_cb(
             .details
             .push(format!("grid-concentration:{alpha:.3}"));
     }
-    if request.include_convergence {
+    if let Some((coarse_value, coarse_steps)) = coarse {
         diagnostics.convergence.grid_sizes = vec![coarse_m, m];
-        diagnostics.convergence.time_steps = vec![coarse_nt, nt];
-        diagnostics.convergence.values =
-            vec![coarse_value.unwrap_or(afv_result.total_price), total_price];
+        diagnostics.convergence.time_steps = vec![coarse_steps, steps];
+        diagnostics.convergence.values = vec![coarse_value, total_price];
         diagnostics.convergence.absolute_errors = vec![0.0, truncation_error_estimate];
         diagnostics.convergence.stable =
             truncation_error_estimate <= request.convergence_tolerance.max(f64::EPSILON);
@@ -506,15 +592,16 @@ impl LocalVarianceGrid {
     }
 
     /// Bilinear interpolation with continuous, flat extrapolation at the domain edges.
-    /// Invalid queries or dimensions return NaN; pricing validates the entire grid first.
+    /// Invalid queries or grids return NaN.
     pub fn variance_at(&self, time: f64, spot: f64) -> f64 {
-        if !time.is_finite()
-            || !spot.is_finite()
-            || spot <= 0.0
-            || self.times.is_empty()
-            || self.log_spots.is_empty()
-            || self.times.len().checked_mul(self.log_spots.len()) != Some(self.variances.len())
-        {
+        if self.validate().is_err() {
+            return f64::NAN;
+        }
+        self.variance_at_validated(time, spot)
+    }
+
+    pub(crate) fn variance_at_validated(&self, time: f64, spot: f64) -> f64 {
+        if !time.is_finite() || !spot.is_finite() || spot <= 0.0 {
             return f64::NAN;
         }
         let t = time.clamp(self.times[0], self.times[self.times.len() - 1]);
@@ -528,7 +615,8 @@ impl LocalVarianceGrid {
             return lower;
         }
         let upper = interpolate_grid(&self.log_spots, &self.variances[hi * n..(hi + 1) * n], x);
-        lower + (upper - lower) * (t - self.times[lo]) / (self.times[hi] - self.times[lo])
+        let weight = (t - self.times[lo]) / (self.times[hi] - self.times[lo]);
+        lower * (1.0 - weight) + upper * weight
     }
 }
 
@@ -616,6 +704,11 @@ pub(crate) fn dupire_variance_at(
         .iter()
         .any(|w| !w.is_finite() || *w <= 0.0)
     {
+        return Err(invalid());
+    }
+    // A positive centered slope can conceal a calendar reversal on one side.
+    let tolerance = 1e-12 * dt + 16.0 * f64::EPSILON * w;
+    if earlier - w > tolerance || w - later > tolerance {
         return Err(invalid());
     }
     let wk = (up - down) / (2.0 * h);
@@ -814,16 +907,16 @@ impl IntervalPrincipal {
     }
 }
 
-/// Integral of exp(-a t) and its derivative, stable also at a = 0.
-pub(crate) fn recovery_annuity(a: f64, dt: f64) -> (f64, f64) {
-    let x = a * dt;
-    if x.abs() < 1e-4 {
-        (
-            dt * (1.0 + x * (-0.5 + x * (1.0 / 6.0 + x * (-1.0 / 24.0 + x / 120.0)))),
-            dt * dt * (-0.5 + x * (1.0 / 3.0 + x * (-1.0 / 8.0 + x / 30.0))),
-        )
+/// Integral of exp(-rate * t) over the step, including the zero-rate tangent.
+pub(crate) fn recovery_annuity<T: Real>(rate: T, dt: f64) -> T {
+    let x = rate * dt;
+    if x.val().abs() < 1e-3 {
+        T::from_f64(dt)
+            * (T::one()
+                + x * (T::from_f64(-0.5)
+                    + x * (T::from_f64(1.0 / 6.0) + x * (T::from_f64(-1.0 / 24.0) + x / 120.0))))
     } else {
-        (-(-x).exp_m1() / a, ((1.0 + x) * (-x).exp() - 1.0) / (a * a))
+        -(-x).exp_m1() / rate
     }
 }
 
@@ -929,6 +1022,34 @@ pub(crate) fn pde_substeps(
     steps
 }
 
+pub(crate) fn uniform_pde_times(
+    start: f64,
+    end: f64,
+    steps: usize,
+    nodes: usize,
+    max_cells: usize,
+) -> Result<Vec<f64>, CbPricingError> {
+    let steps = if end == start { 0 } else { steps };
+    let len = steps
+        .checked_add(1)
+        .filter(|n| n.checked_mul(nodes).is_some_and(|cells| cells <= max_cells))
+        .ok_or_else(|| {
+            CbPricingError::ResourceLimit("PDE time grid exceeds resource bound".into())
+        })?;
+    let mut times = Vec::new();
+    times
+        .try_reserve_exact(len)
+        .map_err(|_| CbPricingError::ResourceLimit("PDE time grid too large".into()))?;
+    times.push(start);
+    for i in 1..steps {
+        times.push(start + (end - start) * i as f64 / steps as f64);
+    }
+    if steps != 0 {
+        times.push(end);
+    }
+    Ok(times)
+}
+
 pub(crate) fn pde_time_grid(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -948,15 +1069,7 @@ pub(crate) fn pde_time_grid(
             "PDE numerical times must be finite and within the positive horizon".into(),
         ));
     }
-    let mut times = (0..=steps)
-        .map(|index| {
-            if index == steps {
-                maturity
-            } else {
-                maturity * index as f64 / steps as f64
-            }
-        })
-        .collect::<Vec<_>>();
+    let mut times = uniform_pde_times(0.0, maturity, steps, 1, usize::MAX)?;
     times.extend(contract.event_grid.times.iter().copied());
     times.extend(conversion_grid_times(contract, maturity));
     times.extend(market.curve_knot_times(maturity));
@@ -994,11 +1107,19 @@ pub(crate) fn apply_corporate_action_jumps(
     spots: &[f64],
     values: &mut [f64],
     bonds: &mut [f64],
+    scratch: (&mut [f64], &mut [f64]),
 ) {
     // Pullbacks compose in the reverse of the resolved forward event order.
     for event in contract.events_on(date).iter().rev() {
         if let Some(action) = continuation_action(&event.kind) {
-            apply_corporate_action_jump(action, event.cash_amount, spots, values, bonds);
+            apply_corporate_action_jump(
+                action,
+                event.cash_amount,
+                spots,
+                values,
+                bonds,
+                (scratch.0, scratch.1),
+            );
         }
     }
 }
@@ -1009,13 +1130,15 @@ pub(crate) fn apply_corporate_action_jump(
     spots: &[f64],
     values: &mut [f64],
     bonds: &mut [f64],
+    scratch: (&mut [f64], &mut [f64]),
 ) {
-    let old_v = values.to_vec();
-    let old_b = bonds.to_vec();
+    let (old_v, old_b) = scratch;
+    old_v.copy_from_slice(values);
+    old_b.copy_from_slice(bonds);
     for (i, spot) in spots.iter().enumerate() {
         let target = corporate_action_spot(*spot, action);
-        values[i] = low_spot_value(spots, &old_v, old_b[0], target) + cash;
-        bonds[i] = low_spot_value(spots, &old_b, old_b[0], target) + cash;
+        values[i] = low_spot_value(spots, old_v, old_b[0], target) + cash;
+        bonds[i] = low_spot_value(spots, old_b, old_b[0], target) + cash;
     }
 }
 
@@ -1025,21 +1148,6 @@ fn low_spot_value(spots: &[f64], values: &[f64], zero: f64, target: f64) -> f64 
     } else {
         interpolate_grid(spots, values, target)
     }
-}
-
-pub(super) fn terminal_spot<T: Real>(
-    contract: &ResolvedConvertibleBond,
-    market: &ConvertibleMarketSnapshot,
-    date: Option<Date>,
-    mut spot: T,
-) -> T {
-    let Some(date) = date else {
-        return spot;
-    };
-    for action in crate::resolve::passive_actions_on(contract, market, date) {
-        spot = corporate_action_spot(spot, &action);
-    }
-    spot
 }
 
 pub(crate) fn apply_ex_dividend_jump(
@@ -1218,22 +1326,22 @@ pub(super) fn solve_tridiagonal_rhs(
     Ok(())
 }
 
-pub(super) fn smooth_max(left: f64, right: f64, width: f64) -> f64 {
+pub(super) fn smooth_max<T: Real>(left: T, right: T, width: f64) -> T {
     if width <= 0.0 {
-        left.max(right)
-    } else {
-        let difference = left - right;
-        0.5 * (left + right + (difference * difference + width * width).sqrt())
+        return left.max_val(right);
     }
+    // Add only the smaller tail to the winning value. The shared positive
+    // part scales the gap and width before forming the quadratic radius.
+    let (hi, lo) = if left.val() >= right.val() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    hi + ql_ad::smooth_positive_part(lo - hi, width).0
 }
 
 pub(super) fn smooth_min(left: f64, right: f64, width: f64) -> f64 {
-    if width <= 0.0 {
-        left.min(right)
-    } else {
-        let difference = left - right;
-        0.5 * (left + right - (difference * difference + width * width).sqrt())
-    }
+    -smooth_max(-left, -right, width)
 }
 
 pub(crate) fn afv_working_cells(
@@ -1241,22 +1349,11 @@ pub(crate) fn afv_working_cells(
     market: &ConvertibleMarketSnapshot,
     config: &AfvPdeConfig,
 ) -> Result<usize, CbPricingError> {
-    let nodes = config.spot_nodes.max(15) | 1;
-    let steps = config.time_steps.max(8);
-    if nodes
-        .checked_mul(steps)
-        .is_none_or(|n| n > config.max_working_cells)
-    {
-        return Err(CbPricingError::ResourceLimit(
-            "PDE working-cell bound exceeded".into(),
-        ));
+    let (nodes, steps) = config.grid_size()?;
+    if contract.closed_lifecycle() {
+        return Ok(0);
     }
-    let maturity = contract
-        .event_grid
-        .times
-        .last()
-        .copied()
-        .unwrap_or((contract.spec.spec.maturity_date - contract.valuation_date) as f64 / 365.0);
+    let maturity = contract.pricing_horizon();
     let times = pde_time_grid(contract, market, maturity, steps)?;
     let substeps = pde_substeps(contract, market, &times, config.scheme);
     nodes
@@ -1281,21 +1378,9 @@ pub(super) fn affine_boundary<T: ql_ad::Real>(
     cash_source: T,
     dt: f64,
 ) -> T {
-    let annuity = |rate: T| {
-        if (rate.val() * dt).abs() < 1e-3 {
-            let x = rate * dt;
-            T::from_f64(dt)
-                * (T::one()
-                    + x * (T::from_f64(-0.5)
-                        + x * (T::from_f64(1.0 / 6.0)
-                            + x * (T::from_f64(-1.0 / 24.0) + x / 120.0))))
-        } else {
-            (T::one() - (-rate * dt).exp()) / rate
-        }
-    };
     let stock = (value - adjacent) * stock_weight;
     stock * (-stock_rate * dt).exp()
         + (value - stock) * (-cash_rate * dt).exp()
-        + stock_source * annuity(stock_rate)
-        + cash_source * annuity(cash_rate)
+        + stock_source * recovery_annuity(stock_rate, dt)
+        + cash_source * recovery_annuity(cash_rate, dt)
 }

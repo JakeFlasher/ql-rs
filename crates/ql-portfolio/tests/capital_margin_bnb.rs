@@ -5,8 +5,8 @@ use ql_portfolio::{
 };
 use ql_xva::sa_ccr_capital::{
     FrtbJumpToDefaultPositionV15, RegulatoryProfileV15, SaCcrAssetClassV15, SaCcrCapitalCapsV15,
-    SaCcrCapitalV15Spec, SaCcrNettingSetSpecV15, SaCcrOptionKindV15, SaCcrTradeV15,
-    try_evaluate_sa_ccr_capital_v15,
+    SaCcrCapitalV15Spec, SaCcrMarginAgreementV15, SaCcrNettingSetSpecV15, SaCcrOptionKindV15,
+    SaCcrTradeV15, try_evaluate_sa_ccr_capital_v15,
 };
 
 fn spec() -> SaCcrCapitalV15Spec<f64> {
@@ -51,6 +51,51 @@ fn spec() -> SaCcrCapitalV15Spec<f64> {
 }
 
 #[test]
+fn checked_reports_reject_broken_winners_counts_and_capital_rows() {
+    let decision = CapitalMarginDecisionV15 {
+        objective_total: 17.,
+        mixed_radix_rank: 73,
+        ..Default::default()
+    };
+    let problem = CapitalMarginBnbSpecV15::new(vec![spec()], vec![decision], 1);
+    let report = solve_capital_margin_bnb_v15(&problem).unwrap();
+    report.validate().unwrap();
+    let reject = |edit: fn(&mut ql_portfolio::CapitalMarginReportV15)| {
+        let mut bad = report.clone();
+        edit(&mut bad);
+        assert!(bad.validate().is_err(), "{bad:?}");
+        assert!(bad.try_per_csa_kva().is_err());
+        assert!(bad.validate_against(&bad).is_err());
+    };
+    reject(|r| r.winning_decision = None);
+    reject(|r| r.winning_decision.as_mut().unwrap().objective_total += 1.);
+    reject(|r| r.cap_status.1 = false);
+    reject(|r| {
+        r.total_points = usize::MAX;
+        r.pruned_points = usize::MAX;
+    });
+    reject(|r| {
+        r.per_csa_lower_bounds.clear();
+        r.per_csa_capital.clear();
+    });
+    reject(|r| r.total_ead = f64::NAN);
+    reject(|r| r.kva_charge = f64::INFINITY);
+    reject(|r| r.market_rwa = 1.);
+    reject(|r| r.total_rc += 1.);
+    reject(|r| r.netting_sets[0].net_collateral_c = f64::NAN);
+    reject(|r| r.netting_sets[0].ccr_rwa *= 2.);
+    reject(|r| r.netting_sets[0].multiplier = -1.);
+    reject(|r| r.netting_sets[0].netting_set_id.clear());
+
+    let mut empty = problem;
+    empty.max_evaluations = 0;
+    let mut no_winner = solve_capital_margin_bnb_v15(&empty).unwrap();
+    no_winner.validate().unwrap();
+    no_winner.winning_decision = Some(Default::default());
+    assert!(no_winner.validate().is_err());
+}
+
+#[test]
 fn interval_encloses_leaf_and_bnb_matches_exhaustive() {
     let capital_spec = spec();
     let interval = capital_margin_interval_lower_bound_v15(&capital_spec).unwrap();
@@ -72,6 +117,230 @@ fn interval_encloses_leaf_and_bnb_matches_exhaustive() {
     assert!(bnb.interval_proof.contains(bnb.objective_total.unwrap()));
     bnb.validate().unwrap();
     exhaustive.validate().unwrap();
+}
+
+#[test]
+fn capital_proofs_cover_exact_and_near_variation_margin_offsets() {
+    for scale in [1e-80, 1., 1e80] {
+        let mut specs = Vec::new();
+        let mut objectives = Vec::new();
+        for mtm in [-20_000_f64 * scale, 0., 20_000. * scale] {
+            for collateral in [mtm, mtm.next_up(), mtm.next_down()] {
+                let mut s = spec();
+                let set = &mut s.netting_sets[0];
+                set.trades[0].mtm_reporting = mtm;
+                set.trades[0].adjusted_notional_reporting *= scale;
+                set.margin = Some(SaCcrMarginAgreementV15 {
+                    margined: true,
+                    collateral_held_reporting: collateral,
+                    threshold_reporting: 0.,
+                    mta_reporting: 0.,
+                    nica_reporting: 0.,
+                    mpor_business_days: 10,
+                });
+                let checked = try_evaluate_sa_ccr_capital_v15(&s).unwrap();
+                let charge = checked.required_capital;
+                assert!(
+                    capital_margin_interval_lower_bound_v15(&s)
+                        .unwrap()
+                        .contains(charge)
+                );
+                objectives.push(charge);
+                specs.push(s);
+            }
+        }
+        let decisions = vec![CapitalMarginDecisionV15::default(); specs.len()];
+        let enclosure = capital_margin_subrange_interval_v15(&specs, &decisions);
+        assert!(objectives.iter().all(|v| enclosure.contains(*v)));
+        let (rank, charge) = objectives
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        let grid = CapitalMarginBnbSpecV15::new(specs, decisions, usize::MAX);
+        for solve in [
+            solve_capital_margin_exhaustive_v15,
+            solve_capital_margin_bnb_v15,
+        ] {
+            let report = solve(&grid).unwrap();
+            report.validate().unwrap();
+            assert_eq!(report.winning_rank, Some(rank));
+            assert_eq!(report.objective_total, Some(*charge));
+        }
+    }
+
+    let mut offset = spec();
+    let mut opposite = offset.netting_sets[0].trades[0].clone();
+    opposite.trade_id = "offset".into();
+    opposite.mtm_reporting *= -1.;
+    offset.netting_sets[0].trades.push(opposite);
+    let grid = CapitalMarginBnbSpecV15::new(vec![offset], vec![Default::default()], 1);
+    solve_capital_margin_bnb_v15(&grid)
+        .unwrap()
+        .validate()
+        .unwrap();
+}
+
+#[test]
+fn pruning_cannot_hide_a_nonfinite_capital_leaf() {
+    let mut overflow = spec();
+    overflow.netting_sets[0].trades[0].mtm_reporting = 1e308;
+    overflow.netting_sets[0].counterparty_rw_ccr = 2.;
+    let mut decisions = vec![CapitalMarginDecisionV15::default(); 2];
+    decisions[1].objective_total = 1e6;
+    let mut kva_overflow = spec();
+    kva_overflow.kva_hurdle_rate = f64::MAX / 2.;
+    kva_overflow.kva_horizon_years = 1.;
+    let mut mtm_overflow = spec();
+    let trades = &mut mtm_overflow.netting_sets[0].trades;
+    trades[0].mtm_reporting = -f64::MAX;
+    let mut other = trades[0].clone();
+    other.trade_id = "second".into();
+    trades.push(other);
+    for bad in [overflow, kva_overflow, mtm_overflow] {
+        let grid = CapitalMarginBnbSpecV15::new(vec![spec(), bad], decisions.clone(), 2);
+        assert_eq!(
+            solve_capital_margin_bnb_v15(&grid).unwrap_err(),
+            solve_capital_margin_exhaustive_v15(&grid).unwrap_err()
+        );
+    }
+
+    // Even an infeasible cap does not make an overflowing objective valid.
+    let mut excessive = spec();
+    excessive.capital_ratio_requirement = 1e303;
+    excessive.caps.max_total_ead = Some(1.);
+    let decision = CapitalMarginDecisionV15 {
+        objective_total: 1.5e308,
+        ..Default::default()
+    };
+    let grid = CapitalMarginBnbSpecV15::new(vec![excessive], vec![decision; 2], 2);
+    assert_eq!(
+        solve_capital_margin_bnb_v15(&grid).unwrap_err(),
+        solve_capital_margin_exhaustive_v15(&grid).unwrap_err()
+    );
+}
+
+#[test]
+fn wide_bucket_norms_preserve_checked_values_and_interval_enclosures() {
+    for class in [
+        SaCcrAssetClassV15::InterestRate,
+        SaCcrAssetClassV15::CreditSingleName,
+        SaCcrAssetClassV15::EquityIndex,
+        SaCcrAssetClassV15::Commodity,
+    ] {
+        let mut specs = vec![];
+        let mut expected = vec![];
+        for size in [1e-200, 1e-100, 1., 1e100, 1e155] {
+            let mut s = spec();
+            let trades = &mut s.netting_sets[0].trades;
+            let t = &mut trades[0];
+            t.asset_class = class;
+            t.adjusted_notional_reporting = size;
+            t.mtm_reporting = 0.;
+            t.end_years = 2.;
+            let mut norm = size;
+            if class == SaCcrAssetClassV15::InterestRate {
+                let mut hedge = t.clone();
+                hedge.trade_id = "long-bucket".into();
+                hedge.end_years = 7.;
+                hedge.supervisory_delta_sign = -1.;
+                trades.push(hedge);
+                // Adjacent offsetting buckets have variance 2 - 2*0.7.
+                norm *= 0.6_f64.sqrt();
+            }
+            let checked = try_evaluate_sa_ccr_capital_v15(&s).unwrap();
+            let target = norm * s.profile.supervisory_factor(class, 0);
+            assert!((checked.total_pfe / target - 1.).abs() < 2e-14);
+            assert!(checked.ba_cva_capital > 0.);
+            let one = CapitalMarginBnbSpecV15::new(vec![s.clone()], vec![Default::default()], 1);
+            let report = solve_capital_margin_bnb_v15(&one).unwrap();
+            report.validate().unwrap();
+            assert_checked_financial_bits(&report, &checked);
+            expected.push(checked.required_capital);
+            specs.push(s);
+        }
+        let decisions = vec![CapitalMarginDecisionV15::default(); specs.len()];
+        let bounds = capital_margin_subrange_interval_v15(&specs, &decisions);
+        assert!(expected.iter().all(|&value| bounds.contains(value)));
+        let grid = CapitalMarginBnbSpecV15::new(specs, decisions, usize::MAX);
+        let report = solve_capital_margin_bnb_v15(&grid).unwrap();
+        assert!(report.financial_bits_equal(&solve_capital_margin_exhaustive_v15(&grid).unwrap()));
+        assert_eq!(report.winning_rank, Some(0));
+    }
+}
+
+#[test]
+fn uncertified_winner_cannot_be_reported_as_a_grid_proof() {
+    let decision = CapitalMarginDecisionV15 {
+        objective_total: f64::MAX,
+        ..Default::default()
+    };
+    let grid = CapitalMarginBnbSpecV15::new(vec![spec()], vec![decision], 1);
+    for solve in [
+        solve_capital_margin_bnb_v15,
+        solve_capital_margin_exhaustive_v15,
+    ] {
+        assert!(matches!(
+            solve(&grid),
+            Err(ql_portfolio::CapitalMarginErrorV15::Capital(_))
+        ));
+    }
+}
+
+#[test]
+fn basel_caps_whole_set_ead_and_retains_the_binding_components() {
+    let mut specs = vec![];
+    let mut charges = vec![];
+    for (end, threshold, nica) in [
+        (1., 100_000., 0.),
+        (1., 100_000., -5_000.),
+        (1., 100_000., 5_000.),
+        (0.04, 0., 0.),
+        (1., 0., 0.),
+        (1., 38_000_f64.next_down(), 0.),
+        (1., 38_000., 0.),
+        (1., 38_000_f64.next_up(), 0.),
+    ] {
+        let mut s = spec();
+        let set = &mut s.netting_sets[0];
+        set.trades[0].mtm_reporting = 10_000.;
+        set.trades[0].start_years = end * 0.96;
+        set.trades[0].end_years = end;
+        set.margin = Some(SaCcrMarginAgreementV15 {
+            margined: true,
+            collateral_held_reporting: 1_000.,
+            threshold_reporting: threshold,
+            mta_reporting: 0.,
+            nica_reporting: nica,
+            mpor_business_days: 10,
+        });
+        // Both candidate net MTMs are positive, so PFE equals the FX add-on.
+        // The end-paid forward has remaining maturity M = end, independent of start.
+        let rc = (threshold - nica).max(9000.);
+        let margined = 1.4 * (rc + 1_000_000. * (1.5 * 0.04_f64.sqrt()) * 0.04);
+        let unmargined = 1.4 * ((10_000. - nica) + 1_000_000. * end.sqrt() * 0.04);
+        let capped = unmargined < margined;
+        let checked = try_evaluate_sa_ccr_capital_v15(&s).unwrap();
+        let grid = CapitalMarginBnbSpecV15::new(vec![s.clone()], vec![Default::default()], 1);
+        let actual = solve_capital_margin_bnb_v15(&grid).unwrap();
+        let r = &actual.netting_sets[0];
+        assert_eq!(r.ead, margined.min(unmargined));
+        assert_eq!(r.net_collateral_c, if capped { nica } else { 1_000. });
+        assert_eq!(r.replacement_cost, if capped { 10_000. - nica } else { rc });
+        assert_eq!(r.non_differentiable, margined == unmargined);
+        assert_checked_financial_bits(&actual, &checked);
+        actual.validate().unwrap();
+        charges.push(checked.required_capital);
+        specs.push(s);
+    }
+    let decisions = vec![CapitalMarginDecisionV15::default(); specs.len()];
+    let enclosure = capital_margin_subrange_interval_v15(&specs, &decisions);
+    assert!(charges.iter().all(|v| enclosure.contains(*v)));
+    let grid = CapitalMarginBnbSpecV15::new(specs, decisions, usize::MAX);
+    let expected = solve_capital_margin_exhaustive_v15(&grid).unwrap();
+    let actual = solve_capital_margin_bnb_v15(&grid).unwrap();
+    assert!(actual.financial_bits_equal(&expected));
+    assert_eq!(actual.winning_rank, Some(3));
 }
 
 #[test]
@@ -659,6 +928,8 @@ fn prepared_binding_preserves_scalar_bits_and_unused_linear_strikes() {
 #[test]
 fn per_csa_cva_and_frtb_attribution_conserves_totals_and_handles_zero_ead() {
     let mut capital = rank_varying_complex_spec(2);
+    capital.kva_hurdle_rate = 0.09;
+    capital.kva_horizon_years = 2.;
     let mut second = capital.netting_sets[0].clone();
     second.netting_set_id = "second-csa".into();
     second.counterparty_id = "second-cp".into();
@@ -680,6 +951,9 @@ fn per_csa_cva_and_frtb_attribution_conserves_totals_and_handles_zero_ead() {
     };
     let report = solve(capital.clone());
     report.validate().unwrap();
+    let kva = report.try_per_csa_kva().unwrap();
+    assert!(report.kva_charge > 0.);
+    assert!((kva.iter().sum::<f64>() / report.kva_charge - 1.).abs() < 1e-15);
     let weights: Vec<_> = report
         .netting_sets
         .iter()
@@ -695,6 +969,10 @@ fn per_csa_cva_and_frtb_attribution_conserves_totals_and_handles_zero_ead() {
     for (i, weight) in weights.iter().enumerate() {
         assert!(report.per_csa_cva_capital[i] > 0.0);
         assert!(report.per_csa_frtb_capital[i] > 0.0);
+        let basis = report.per_csa_capital[i]
+            + (report.per_csa_cva_capital[i] + report.per_csa_frtb_capital[i])
+                * (12.5 * report.capital_ratio_requirement);
+        assert!((kva[i] / report.kva_charge - basis / report.required_capital).abs() < 1e-15);
         assert!(
             (report.per_csa_cva_capital[i] / report.ba_cva_capital - weight / sum).abs() < 1e-15
         );
@@ -725,6 +1003,8 @@ fn per_csa_cva_and_frtb_attribution_conserves_totals_and_handles_zero_ead() {
     frtb_only.validate().unwrap();
     assert!(frtb_only.per_csa_cva_capital.is_empty());
     assert!(frtb_only.per_csa_frtb_capital.is_empty());
+    assert!(frtb_only.kva_charge > 0.);
+    assert!(frtb_only.try_per_csa_kva().unwrap().is_empty());
     assert!(frtb_only.market_rwa > 0.0);
 }
 
@@ -847,6 +1127,96 @@ fn compiled_mixed_family_and_conflicting_entity_have_independent_oracles() {
 }
 
 #[test]
+fn compiled_trade_groups_apply_the_factor_to_the_remaining_notional() {
+    use SaCcrAssetClassV15::{Commodity, CreditSingleName, EquitySingleName};
+    for (class, factor) in [
+        (Commodity, 0.18),
+        (CreditSingleName, 0.0038),
+        (EquitySingleName, 0.32),
+    ] {
+        let mut input = spec();
+        let first = &mut input.netting_sets[0].trades[0];
+        first.asset_class = class;
+        first.adjusted_notional_reporting = 1e16;
+        first.mtm_reporting = 0.;
+        let mut hedge = first.clone();
+        hedge.trade_id = "offset".into();
+        hedge.adjusted_notional_reporting -= 2.;
+        hedge.supervisory_delta_sign = -1.;
+        input.netting_sets[0].trades.push(hedge);
+        let grid = |v| CapitalMarginBnbSpecV15::new(vec![v], vec![Default::default()], 1);
+        let checked = try_evaluate_sa_ccr_capital_v15(&input).unwrap();
+        assert!((checked.total_ead - 1.4 * 2. * factor).abs() < 2e-15);
+        let problem = grid(input.clone());
+        let opt = solve_capital_margin_bnb_v15(&problem).unwrap();
+        let ex = solve_capital_margin_exhaustive_v15(&problem).unwrap();
+        assert!(opt.financial_bits_equal(&ex));
+        assert_eq!(opt.total_ead, checked.total_ead);
+        assert!(opt.interval_proof.contains(checked.required_capital));
+
+        if class != EquitySingleName {
+            input.netting_sets[0].trades[1].credit_or_equity_rating_bucket = 1;
+            assert!(try_evaluate_sa_ccr_capital_v15(&input).is_err());
+            assert!(solve_capital_margin_bnb_v15(&grid(input)).is_err());
+        }
+    }
+}
+
+#[test]
+fn compiled_grid_preserves_cash_offsets_and_short_option_timing() {
+    let mut cases = Vec::new();
+    for (margined, extra, mta) in [(false, 1., 0.), (true, 0., 1.)] {
+        let mut input = spec();
+        let s = &mut input.netting_sets[0];
+        s.trades[0].mtm_reporting = 1e16;
+        s.trades[0].adjusted_notional_reporting = 100.;
+        let mut second = s.trades[0].clone();
+        second.trade_id = "second".into();
+        second.mtm_reporting = extra;
+        second.adjusted_notional_reporting = 0.;
+        s.trades.push(second);
+        s.margin = Some(SaCcrMarginAgreementV15 {
+            margined,
+            collateral_held_reporting: 1e16,
+            threshold_reporting: 1e16,
+            mta_reporting: mta,
+            nica_reporting: 1e16,
+            mpor_business_days: 10,
+        });
+        cases.push((input, 1.4 * (1. + if margined { 1.2 } else { 4. })));
+    }
+    let mut input = spec();
+    let t = &mut input.netting_sets[0].trades[0];
+    t.mtm_reporting = 0.;
+    t.adjusted_notional_reporting = 100.;
+    t.option_kind = SaCcrOptionKindV15::BoughtCall;
+    t.end_years = 1. / 250.;
+    t.option_strike = 1.04;
+    // Delta at one day, maturity factor at ten business days.
+    cases.push((input, 2.036049554210567e-5));
+
+    for (candidate, expected) in &cases {
+        let problem =
+            CapitalMarginBnbSpecV15::new(vec![candidate.clone()], vec![Default::default()], 1);
+        let result = solve_capital_margin_bnb_v15(&problem).unwrap();
+        assert!((result.total_ead / expected - 1.).abs() < 1e-13);
+        assert_eq!(
+            try_evaluate_sa_ccr_capital_v15(candidate)
+                .unwrap()
+                .total_ead,
+            result.total_ead
+        );
+    }
+    let decisions = vec![CapitalMarginDecisionV15::default(); cases.len()];
+    let problem =
+        CapitalMarginBnbSpecV15::new(cases.into_iter().map(|(s, _)| s).collect(), decisions, 3);
+    let ex = solve_capital_margin_exhaustive_v15(&problem).unwrap();
+    let opt = solve_capital_margin_bnb_v15(&problem).unwrap();
+    assert!(ex.financial_bits_equal(&opt));
+    assert_eq!(opt.winning_rank, Some(2));
+}
+
+#[test]
 fn compiled_drc_cancellation_and_option_zero_volatility_are_not_reference_probes() {
     for (kind, forward, expected) in [
         (SaCcrOptionKindV15::BoughtCall, 0.5, 0.0),
@@ -871,6 +1241,98 @@ fn compiled_drc_cancellation_and_option_zero_volatility_are_not_reference_probes
         );
         if forward == 1.0 {
             assert!(report.netting_sets[0].non_differentiable);
+        }
+    }
+}
+
+#[test]
+fn proportional_csa_capital_survives_extreme_relative_weights() {
+    let mut capital = spec();
+    capital.kva_hurdle_rate = 0.1;
+    capital.kva_horizon_years = 1.;
+    let mut second = capital.netting_sets[0].clone();
+    second.netting_set_id = "second".into();
+    second.counterparty_id = "second".into();
+    second.trades[0].netting_set_id = "second".into();
+    second.trades[0].trade_id = "other".into();
+    capital.netting_sets.push(second);
+    for set in &mut capital.netting_sets {
+        set.trades[0].adjusted_notional_reporting = 0.;
+    }
+    capital.netting_sets[0].trades[0].mtm_reporting = 1e-200;
+    let run = |other: f64| {
+        let mut s = capital.clone();
+        s.netting_sets[1].trades[0].mtm_reporting = other;
+        s.frtb_positions.push(FrtbJumpToDefaultPositionV15 {
+            position_id: "X".into(),
+            obligor_id: "O".into(),
+            bucket_risk_weight: 0.1,
+            lgd: 0.5,
+            notional_or_face: other,
+            market_value: 0.,
+            is_long_credit_exposure: true,
+            rrao_notional: 0.,
+            rrao_exotic_weight: 0.,
+        });
+        let p = CapitalMarginBnbSpecV15::new(vec![s], vec![Default::default()], 1);
+        let ex = solve_capital_margin_exhaustive_v15(&p).unwrap();
+        let opt = solve_capital_margin_bnb_v15(&p).unwrap();
+        assert!(opt.financial_bits_equal(&ex));
+        [
+            opt.per_csa_cva_capital[0],
+            opt.per_csa_frtb_capital[0],
+            opt.try_per_csa_kva().unwrap()[0],
+        ]
+    };
+    for (small, expected) in run(1e200).into_iter().zip(run(1.)) {
+        assert!(expected > 0. && (small / expected - 1.).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn signed_mtm_and_effective_notionals_match_the_direct_hedge_residual() {
+    use SaCcrAssetClassV15::*;
+    for class in [
+        ForeignExchange,
+        InterestRate,
+        CreditSingleName,
+        EquitySingleName,
+        Commodity,
+    ] {
+        let run = |large: f64| {
+            let mut s = spec();
+            let set = &mut s.netting_sets[0];
+            let t = set.trades[0].clone();
+            set.trades = [large, 1., -large]
+                .into_iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let mut t = t.clone();
+                    t.trade_id = format!("trade{i}");
+                    t.asset_class = class;
+                    t.mtm_reporting = a;
+                    t.adjusted_notional_reporting = a.abs();
+                    t.supervisory_delta_sign = if i == 2 { -1. } else { 1. };
+                    t
+                })
+                .collect();
+            let reference = try_evaluate_sa_ccr_capital_v15(&s).unwrap();
+            let p = CapitalMarginBnbSpecV15::new(vec![s], vec![Default::default()], 1);
+            let ex = solve_capital_margin_exhaustive_v15(&p).unwrap();
+            let bnb = solve_capital_margin_bnb_v15(&p).unwrap();
+            assert!(bnb.financial_bits_equal(&ex));
+            assert_eq!(reference.required_capital, bnb.required_capital);
+            assert!(bnb.interval_proof.contains(reference.required_capital));
+            bnb
+        };
+        let direct = run(0.);
+        for large in [1e17, 1e280] {
+            let hedged = run(large);
+            assert_eq!(hedged.netting_sets[0].net_mtm_v, 1.);
+            assert_eq!(hedged.required_capital, direct.required_capital);
+            if class == ForeignExchange {
+                assert_eq!(hedged.total_ead, 1.456);
+            }
         }
     }
 }

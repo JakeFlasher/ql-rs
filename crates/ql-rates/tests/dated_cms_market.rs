@@ -365,57 +365,111 @@ fn calibrate_cms_sabr_and_reversion_recovers_planted_parameters_and_rejects_rank
     let dyn_curve: &dyn YieldTermStructure<f64> = &curve;
     let act365 = DayCounter::Act365Fixed;
 
-    let fit = calibrate_cms_sabr_and_reversion(
-        &target_mkt,
-        &atm,
-        &fixings,
-        &curve,
-        &act365,
-        &[&fixings],
-        &[dyn_curve],
-        &[&act365],
-        &curve,
-        &act365,
-        &pricer,
-        &weights,
-        CmsParamSpec::Free {
-            initial: 0.015,
-            lower: 0.0,
-            upper: 0.50,
-        },
-        &[CmsTenorSabrSpec {
-            beta: CmsParamSpec::Free {
-                initial: 0.35,
-                lower: 0.05,
-                upper: 0.95,
+    let run = |target: &DatedCmsMarket, calibration_type, max_iterations| {
+        calibrate_cms_sabr_and_reversion(
+            target,
+            &atm,
+            &fixings,
+            &curve,
+            &act365,
+            &[&fixings],
+            &[dyn_curve],
+            &[&act365],
+            &curve,
+            &act365,
+            &pricer,
+            &weights,
+            CmsParamSpec::Free {
+                initial: 0.015,
+                lower: 0.0,
+                upper: 0.50,
             },
-            nu: CmsParamSpec::Free {
-                initial: 0.25,
-                lower: 0.05,
-                upper: 1.50,
+            &[CmsTenorSabrSpec {
+                beta: CmsParamSpec::Free {
+                    initial: 0.35,
+                    lower: 0.05,
+                    upper: 0.95,
+                },
+                nu: CmsParamSpec::Free {
+                    initial: 0.25,
+                    lower: 0.05,
+                    upper: 1.50,
+                },
+                rho: CmsParamSpec::Free {
+                    initial: -0.05,
+                    lower: -0.90,
+                    upper: 0.90,
+                },
+            }],
+            &CmsCalibrationConfig {
+                calibration_type,
+                method: CmsOptimizerMethod::HybridLbfgsbLm,
+                max_iterations,
+                tolerance: 1e-12,
+                rank_tolerance: 1e-6,
             },
-            rho: CmsParamSpec::Free {
-                initial: -0.05,
-                lower: -0.90,
-                upper: 0.90,
-            },
-        }],
-        &CmsCalibrationConfig {
-            calibration_type: CmsCalibrationType::OnSpreadAndCapFloor,
-            method: CmsOptimizerMethod::HybridLbfgsbLm,
-            max_iterations: 200,
-            tolerance: 1e-12,
-            rank_tolerance: 1e-6,
-        },
-    )
-    .unwrap();
+        )
+        .unwrap()
+    };
 
-    assert!(fit.weighted_error < 1e-11, "err={}", fit.weighted_error);
-    assert!((fit.mean_reversion - true_rev).abs() < 1e-6);
-    assert!((fit.tenor_sabr[0].beta - true_beta).abs() < 1e-5);
-    assert!((fit.tenor_sabr[0].nu - true_nu).abs() < 1e-5);
-    assert!((fit.tenor_sabr[0].rho - true_rho).abs() < 1e-5);
-    assert_eq!(fit.singular_values.len(), 4);
+    let check = |fit: &ql_rates::CmsSabrCalibrationResult, unit: f64| {
+        assert!(fit.converged);
+        assert!(
+            fit.weighted_error / unit < 1e-11,
+            "err={}",
+            fit.weighted_error
+        );
+        assert!((fit.mean_reversion - true_rev).abs() < 1e-6);
+        assert!((fit.tenor_sabr[0].beta - true_beta).abs() < 1e-5);
+        assert!((fit.tenor_sabr[0].nu - true_nu).abs() < 1e-5);
+        assert!((fit.tenor_sabr[0].rho - true_rho).abs() < 1e-5);
+        assert_eq!(fit.singular_values.len(), 4);
+    };
+    check(
+        &run(&target_mkt, CmsCalibrationType::OnSpreadAndCapFloor, 200),
+        1.,
+    );
+    // A common cash denomination must affect neither the fit nor the
+    // full-rank decision. Reconstruct the residuals from reported prices.
+    for notional in [1e-200, 1e160] {
+        let market = DatedCmsMarket::new(
+            as_of,
+            target_mkt.swap_lengths().to_vec(),
+            target_mkt.swap_indices().to_vec(),
+            target_mkt.ibor_index().clone(),
+            target_mkt.spread_quotes().to_vec(),
+            target_mkt
+                .cap_floor_quotes()
+                .iter()
+                .map(|q| CmsCapFloorQuote {
+                    market_price: q.market_price * notional,
+                    ..*q
+                })
+                .collect(),
+            CmsSwapLegConvention {
+                notional,
+                cms_tenor: Period::Years(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for budget in [1, 200] {
+            let fit = run(&market, CmsCalibrationType::OnPriceAndCapFloor, budget);
+            let mut rows = fit.sheet.weighted_spot_npv_errors(&weights).unwrap();
+            rows.extend(&fit.sheet.cap_floor_errors);
+            assert_eq!(fit.residuals, rows);
+            let rms = rows
+                .iter()
+                .fold(0.0_f64, |norm, &v| norm.hypot(v / notional))
+                / (rows.len() as f64).sqrt();
+            assert!((fit.weighted_error / notional - rms).abs() < 2e-15 * rms.max(1e-300));
+            if budget == 1 {
+                assert!(!fit.converged && rms > 1e-6);
+            } else {
+                check(&fit, notional);
+            }
+        }
+    }
 
     // Falsifier 1: Free mean reversion under `CmsHaganCurveMode::Standard` (where mean
     // reversion does NOT enter the G-function!) must be rejected as `RankDeficient`!
@@ -623,12 +677,8 @@ fn calibrate_cms_cube_beta_against_swaption_smile_cube_on_spread_price_and_fwd_p
         cms_mkt.single_curve_swap_markets(&fixings, &curve, &act365, TodayFixing::UseIfKnown);
     let weights = vec![vec![1.0]; 3];
 
-    for cal_type in [
-        CmsCalibrationType::OnSpread,
-        CmsCalibrationType::OnPrice,
-        CmsCalibrationType::OnForwardCmsPrice,
-    ] {
-        let res = calibrate_cms_cube_beta(
+    let fit = |cal_type, method, max_iterations| {
+        calibrate_cms_cube_beta(
             &cms_mkt,
             &smile_cube,
             &short_mkt,
@@ -652,13 +702,27 @@ fn calibrate_cms_cube_beta_against_swaption_smile_cube_on_spread_price_and_fwd_p
             },
             &CmsCalibrationConfig {
                 calibration_type: cal_type,
-                method: CmsOptimizerMethod::HybridLbfgsbLm,
-                max_iterations: 60,
+                method,
+                max_iterations,
                 tolerance: 1e-8,
                 rank_tolerance: 1e-6,
             },
         )
-        .unwrap();
+    };
+    assert!(matches!(
+        fit(
+            CmsCalibrationType::OnSpread,
+            CmsOptimizerMethod::LevenbergMarquardt,
+            1
+        ),
+        Err(CmsMarketError::NoConvergence)
+    ));
+    for cal_type in [
+        CmsCalibrationType::OnSpread,
+        CmsCalibrationType::OnPrice,
+        CmsCalibrationType::OnForwardCmsPrice,
+    ] {
+        let res = fit(cal_type, CmsOptimizerMethod::HybridLbfgsbLm, 60).unwrap();
         assert!(res.betas[0] > 0.15 && res.betas[0] < 0.90);
         assert!(
             res.weighted_error < 1e-6,
@@ -931,4 +995,219 @@ fn normal_sabr_beta_zero_admits_negative_rates_strikes_and_rolls_back_tape() {
     assert!((res.tenor_sabr[0].nu - true_nu).abs() < 2e-3);
     assert!((res.tenor_sabr[0].rho - true_rho).abs() < 2e-3);
     assert_eq!(res.tenor_sabr[0].beta, 0.0);
+}
+
+#[test]
+fn cms_currency_date_signed_collar_and_checked_market_inputs() {
+    let today = Date::from_ymd(2024, 5, 15).unwrap();
+    let cal = Arc::new(BitsetCalendar::target());
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let fixings = IndexFixings::empty(&index);
+    let curve = Curve::flat(today, 0.045);
+    let clock = DayCounter::Act365Fixed;
+    let atm = build_atm_matrix(today, &cal);
+    let strike = DatedCapFloorStrike::Collar {
+        cap: 0.06,
+        floor: 0.06,
+    };
+    let mid = CmsBidAskSpread::mid_only(0.).unwrap();
+    let market = |spread, strikes, market_price| {
+        DatedCmsMarket::new(
+            today,
+            vec![Period::Years(1)],
+            vec![make_eur_swap_index(10, &cal, &index)],
+            index.clone(),
+            vec![vec![spread]],
+            vec![CmsCapFloorQuote {
+                length_index: 0,
+                swap_index_col: 0,
+                strikes,
+                market_price,
+                weight: 1.,
+            }],
+            CmsSwapLegConvention {
+                cms_tenor: Period::Months(6),
+                ..Default::default()
+            },
+        )
+    };
+    let mkt = market(mid, strike, 0.).unwrap();
+    let ibor = IndexMarket {
+        as_of: today,
+        history: &fixings,
+        policy: Default::default(),
+        forward: &curve,
+        curve_clock: &clock,
+    };
+    let swaps = mkt.single_curve_swap_markets(&fixings, &curve, &clock, TodayFixing::UseIfKnown);
+    let pricer = CmsMarketPricer::LinearTsr {
+        vol_reference: today,
+        vol_clock: clock.clone(),
+        bounds: CmsRateBounds {
+            lower: 1e-4,
+            upper: 0.5,
+            outside: CmsWingPolicy::QuantLibRateBound,
+        },
+        quadrature_order: 128,
+    };
+    let eval = |disc: &Curve| {
+        mkt.evaluate(&ibor, &swaps, disc, &clock, &pricer, 0.03, |_, q| {
+            Ok(atm
+                .quote(q.exercise, q.swap_length, q.strike, true)
+                .unwrap())
+        })
+        .unwrap()
+    };
+    let now = eval(&curve);
+    let prior = eval(&Curve::flat(today.add_days(-365), 0.045));
+    let df = (-0.045_f64).exp();
+    assert!((prior.mdl_spreads[0][0] - now.mdl_spreads[0][0]).abs() < 1e-14);
+    for (a, b) in [
+        (now.spot_float_leg_npv[0], prior.spot_float_leg_npv[0]),
+        (now.spot_float_leg_bps[0], prior.spot_float_leg_bps[0]),
+        (
+            now.mdl_spot_cms_leg_npv[0][0],
+            prior.mdl_spot_cms_leg_npv[0][0],
+        ),
+        (now.cap_floor_mdl_prices[0], prior.cap_floor_mdl_prices[0]),
+    ] {
+        assert!((b - df * a).abs() < 2e-15);
+    }
+    // Equal-strike naked collar is the long CMS rate less the fixed strike.
+    let collar = now.cap_floor_mdl_prices[0];
+    assert!(collar < 0.);
+    assert!(
+        (collar + now.mdl_spot_cms_leg_npv[0][0] + 600. * now.spot_float_leg_bps[0]).abs() < 5e-14
+    );
+    market(mid, strike, collar).unwrap();
+    assert!(matches!(
+        market(mid, DatedCapFloorStrike::Cap(0.06), collar),
+        Err(CmsMarketError::InvalidCapFloorQuote(0))
+    ));
+    for bid in [0.02, f64::NAN, f64::NEG_INFINITY] {
+        assert!(matches!(
+            market(CmsBidAskSpread { bid, ask: 0.01 }, strike, 0.),
+            Err(CmsMarketError::InvalidMarket)
+        ));
+    }
+    assert_eq!(CmsBidAskSpread::mid_only(f64::MAX).unwrap().mid(), f64::MAX);
+
+    // Rebase at the first coupon date. A settlement-day coupon belongs to neither remaining leg.
+    let pay = |m| {
+        cal.try_adjust(
+            mkt.spot_date().add_months(m, false),
+            BusinessDayConvention::ModifiedFollowing,
+        )
+        .unwrap()
+    };
+    let settle = pay(6);
+    let shifted = eval(&Curve::flat(settle, 0.045));
+    let end = pay(12);
+    let dt = clock.year_fraction(settle, end, None, None);
+    assert!((shifted.spot_float_leg_npv[0] + (-0.045 * dt).exp_m1()).abs() < 2e-15);
+    assert!(
+        (shifted.cap_floor_mdl_prices[0]
+            + shifted.mdl_spot_cms_leg_npv[0][0]
+            + 600. * shifted.spot_float_leg_bps[0])
+            .abs()
+            < 5e-14
+    );
+
+    let mut sheet = now;
+    sheet.err_spreads.clear();
+    sheet.err_spot_cms_leg_npv[0].clear();
+    sheet.err_fwd_cms_leg_npv[0][0] = f64::NAN;
+    let w = [vec![1.]];
+    assert!(matches!(
+        sheet.weighted_spread_error(&w),
+        Err(CmsMarketError::InvalidMarket)
+    ));
+    assert!(matches!(
+        sheet.weighted_spot_npv_errors(&w),
+        Err(CmsMarketError::InvalidMarket)
+    ));
+    assert!(matches!(
+        sheet.weighted_fwd_npv_error(&w),
+        Err(CmsMarketError::InvalidMarket)
+    ));
+    for e in [1.5e170, -1.5e-170] {
+        sheet.err_spreads = vec![vec![e]];
+        assert_eq!(sheet.weighted_spread_error(&w).unwrap(), e.abs());
+    }
+}
+
+#[test]
+fn atm_hagan_inverse_recovers_the_rising_branch_and_all_quote_jets() {
+    use ql_ad::{Dual2, Jet1, Real, TapeScope, TapeVar};
+    use ql_rates::SwaptionSabrCube;
+    // The target can exceed the first turning point in alpha. A negative-vega
+    // root of the same cubic is not a continuous calibration from zero.
+    for (normal, f, expiry, beta, rho, nu, x) in [
+        (false, 0.02_f64, 20., 1., -0.4, 1.2, 0.5),
+        (true, 0.02, 20., 1., 0.8, 1.2, 1.),
+        (true, 0.02, 0.5, 0.2, 0.1, 0.5, 1e-16),
+        (false, 0.02, 1., 0.5, 0., 0., 1e-19),
+        (false, 1e-14, 2., 0.5, -0.2, 0.2, 0.01),
+    ] {
+        let c0 = 1. + expiry * (2. - 3. * rho * rho) * nu * nu / 24.;
+        let c1 = expiry * beta * rho * nu / 4.;
+        let c2 = expiry
+            * (if normal {
+                beta * (beta - 2.)
+            } else {
+                (1. - beta) * (1. - beta)
+            })
+            / 24.;
+        let scale = if normal { f } else { 1. };
+        let m = f.powf(1. - beta);
+        let target = scale * x * (c0 + x * (c1 + c2 * x));
+        let slope = c0 + 2. * c1 * x + 3. * c2 * x * x;
+        let alpha = m * x;
+        let grad = m / (scale * slope);
+        let gamma = -2. * m * (c1 + 3. * c2 * x) / (scale * scale * slope * slope * slope);
+        let c = Dual2::<1>::from_value;
+        let active = Dual2::variable(target, 0);
+        let result =
+            solve_sabr_alpha_from_atm(normal, c(f), expiry, active, c(beta), c(nu), c(rho))
+                .unwrap();
+        let cube =
+            SwaptionSabrCube::alpha_from_atm_vol(c(f), expiry, active, beta, c(rho), c(nu), normal);
+        let close =
+            |z: f64, a: f64| assert!((z - a).abs() <= 2e-12 * a.abs(), "{z:.16e} vs {a:.16e}");
+        let passive = solve_sabr_alpha_from_atm(normal, f, expiry, target, beta, nu, rho).unwrap();
+        close(passive, alpha);
+        for z in [result, cube] {
+            close(z.val, alpha);
+            close(z.d1[0], grad);
+            close(z.d2[0][0], gamma);
+        }
+        // Differentiate the inverse cubic on the same rising branch.
+        type J = Jet1<Jet1<Dual2<1>>>;
+        let quote = J::variable(Jet1::variable(active));
+        let c = J::from_f64;
+        let nested =
+            solve_sabr_alpha_from_atm(normal, c(f), expiry, quote, c(beta), c(nu), c(rho)).unwrap();
+        let u = 2. * c1 + 6. * c2 * x;
+        let third = m * (3. * u * u - 6. * c2 * slope) / (scale.powi(3) * slope.powi(5));
+        let fourth = m * u * (60. * c2 * slope - 15. * u * u) / (scale.powi(4) * slope.powi(7));
+        close(nested.dv.dv.d1[0], third);
+        close(nested.dv.dv.d2[0][0], fourth);
+        let guard = TapeScope::guard_with_hessian();
+        let v = TapeScope::with_active(|t| t.input(target));
+        let c = TapeVar::from_f64;
+        let output =
+            solve_sabr_alpha_from_atm(normal, c(f), expiry, v, c(beta), c(nu), c(rho)).unwrap();
+        let (value, g, h) = guard.stop().unwrap().value_grad_and_hessian(&output, &[v]);
+        close(value, alpha);
+        close(g[0], grad);
+        close(h[0][0], gamma);
+    }
+    let guard = TapeScope::guard();
+    let c = TapeVar::from_f64;
+    let target = TapeScope::with_active(|t| t.input(0.05));
+    let before = TapeScope::with_active(|t| t.len());
+    // Normal beta=1, F=.02, T=8 and nu=0 gives x−x³/3, maximum 2/3.
+    assert!(solve_sabr_alpha_from_atm(true, c(0.02), 8., target, c(1.), c(0.), c(0.)).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    guard.stop();
 }

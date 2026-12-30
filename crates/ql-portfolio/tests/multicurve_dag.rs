@@ -810,26 +810,113 @@ fn full_portfolio_delta_and_hessian_match_central_finite_differences() {
 }
 
 #[test]
-fn short_dsl_discount_horizons_use_the_first_zero_rate_and_its_risk() {
+fn dsl_legacy_horizon_is_validated_while_discounting_each_payment() {
     let market = build_two_currency_snapshot();
-    let price = |h| {
+    let note = |h| {
         let mut note = build_full_portfolio(market.ref_date).remove(6);
         if let MultiCurveTrade::SavineDslNote {
             horizon_override, ..
         } = &mut note
         {
-            *horizon_override = Some(h);
+            *horizon_override = h;
         }
-        MultiCurvePortfolioDag::new()
-            .evaluate_with_quote_hessian(&[note], &market)
-            .unwrap()
+        note
     };
-    let expected = price(0.01);
-    for h in [1e-16, 1e-308] {
-        let short = price(h);
-        assert_eq!(short.total_npv, expected.total_npv);
-        assert_eq!(short.quote_deltas, expected.quote_deltas);
-        assert_eq!(short.quote_hessian, expected.quote_hessian);
+    let mut dag = MultiCurvePortfolioDag::new();
+    let expected = MultiCurvePortfolioDag::new()
+        .evaluate_with_quote_hessian(&[note(None)], &market)
+        .unwrap();
+    for h in [0.01, 1e-16, 1e-308, 5.] {
+        let actual = dag
+            .evaluate_with_quote_hessian(&[note(Some(h))], &market)
+            .unwrap();
+        assert_eq!(actual.total_npv, expected.total_npv);
+        assert_eq!(actual.quote_deltas, expected.quote_deltas);
+        assert_eq!(actual.quote_hessian, expected.quote_hessian);
+    }
+    for h in [0., -1., f64::NAN, f64::INFINITY] {
+        assert!(matches!(
+            dag.evaluate_portfolio(&[note(Some(h))], &market),
+            Err(MultiCurvePortfolioError::InvalidTrade { .. })
+        ));
+    }
+    let hit = dag
+        .evaluate_with_quote_hessian(&[note(Some(5.))], &market)
+        .unwrap();
+    assert_eq!(hit.last_trades_recomputed, 0);
+    assert_eq!(hit.quote_hessian, expected.quote_hessian);
+}
+
+#[test]
+fn scripted_note_validates_settlement_before_replacing_a_cached_mark() {
+    let mut market = build_two_currency_snapshot();
+    market.eq_vols[0] = 0.;
+    let note = |src: &str, simulated| MultiCurveTrade::SavineDslNote {
+        id: 7,
+        compiled: compile_dsl_fuzzy(
+            &parse_script_dsl(src).unwrap(),
+            0.,
+            HistoricalFixings::default(),
+        )
+        .unwrap(),
+        currency_curves: vec![(0, 0)],
+        currency_fx_indices: vec![None],
+        horizon_override: None,
+        notional: 1.,
+        scenario: if simulated {
+            DslScenarioSpec::GbmMonteCarlo {
+                n_paths: 2,
+                seed: 7,
+                eq_indices: vec![0],
+                asset_currencies: vec![0],
+                dividend_yields: Vec::new(),
+            }
+        } else {
+            DslScenarioSpec::DeterministicScenarios {
+                eq_indices: vec![0],
+                scenarios: vec![(1., vec![1.])],
+            }
+        },
+    };
+    for simulated in [true, false] {
+        let mut dag = MultiCurvePortfolioDag::new();
+        let same_day = dag
+            .evaluate_portfolio(&[note("event 1 { pay(spot(),1); }", simulated)], &market)
+            .unwrap();
+        if simulated {
+            assert!((same_day.total_npv - market.eq_spots[0]).abs() < 1e-12);
+        }
+        let delayed = note("event 1 { pay(spot(),1.5); }", simulated);
+        let price = dag
+            .evaluate_with_quote_hessian(std::slice::from_ref(&delayed), &market)
+            .unwrap();
+        assert!(price.total_npv < same_day.total_npv);
+        for src in [
+            "event 1 { pay(spot(),0.5); }",
+            "event 1 { autocall(spot(),80,0,spot(),0.5); }",
+            "event 1 { if spot()>0 { pay(spot(),1); } else { pay(spot(),0.5); } }",
+            "event 1 { exercise(spot(),0.5 | spot()); }",
+        ] {
+            let bad = note(src, simulated);
+            for result in [
+                dag.evaluate_portfolio(std::slice::from_ref(&bad), &market)
+                    .map(|_| ()),
+                dag.evaluate_with_quote_hessian(&[bad], &market).map(|_| ()),
+            ] {
+                assert!(
+                    matches!(
+                        result,
+                        Err(MultiCurvePortfolioError::InvalidTrade { trade_id: 7, .. })
+                    ),
+                    "{src}"
+                );
+            }
+        }
+        let hit = dag
+            .evaluate_with_quote_hessian(&[delayed], &market)
+            .unwrap();
+        assert_eq!(hit.last_trades_recomputed, 0);
+        assert_eq!(hit.quote_hessian, price.quote_hessian);
     }
 }
 
@@ -1074,6 +1161,104 @@ fn signed_zero_canonical_cache_hit_and_error_handling() {
     let _y = x * 2.0;
     if let Some(mut tape) = guard.stop() {
         tape.clear();
+    }
+}
+
+#[test]
+fn matching_the_swap_pillar_reproduces_its_cash_and_quote_risk_across_february() {
+    let start = d(2026, 8, 31);
+    let end = d(2027, 8, 31);
+    let dc = DayCounter::Act365Fixed;
+    let notional = 1e8;
+    let mut dag = MultiCurvePortfolioDag::new();
+    for (frequency, accrual) in [
+        (Frequency::Semiannual, DayCounter::Act365Fixed),
+        (Frequency::Quarterly, DayCounter::Act360),
+    ] {
+        let group = MultiCurveGroupSpec::new("USD", 2)
+            .with_instrument(
+                MultiCurveInstrument::Deposit {
+                    curve_idx: 0,
+                    start,
+                    end,
+                    day_counter: dc.clone(),
+                },
+                0.04,
+            )
+            .with_instrument(
+                MultiCurveInstrument::DiscountedIrs {
+                    proj_idx: 1,
+                    disc_idx: 0,
+                    pillar_curve_idx: 1,
+                    start,
+                    end,
+                    fixed_frequency: Frequency::Annual,
+                    fixed_day_counter: dc.clone(),
+                    float_frequency: Some(frequency),
+                    float_day_counter: Some(accrual.clone()),
+                    curve_day_counter: Some(dc.clone()),
+                },
+                0.05,
+            );
+        let mut market = MultiCurveMarketSnapshot {
+            ref_date: start,
+            curve_groups: vec![group],
+            ..build_two_currency_snapshot()
+        };
+        let trade = MultiCurveTrade::MultiCurveIrsSwap {
+            id: 1,
+            curve_group: 0,
+            disc_curve_idx: 0,
+            proj_curve_idx: 1,
+            fx_index: None,
+            notional,
+            fixed_rate: 0.05,
+            start,
+            end,
+            fixed_frequency: Frequency::Annual,
+            float_frequency: frequency,
+            fixed_dc: dc.clone(),
+            float_dc: accrual.clone(),
+            curve_dc: dc.clone(),
+            swap_type: SwapType::Payer,
+        };
+        // The fixed coupon covers one year. Its discount factor is
+        // 1/(1+d), so the exact payer NPV is N (swap quote − K)/(1+d).
+        for (deposit, quote) in [(0.04, 0.05), (0.03, 0.047)] {
+            market.curve_groups[0].quotes = vec![deposit, quote];
+            let trades = std::slice::from_ref(&trade);
+            let out = dag.evaluate_with_quote_hessian(trades, &market).unwrap();
+            let df = 1. / (1. + deposit);
+            let pv = notional * (quote - 0.05) * df;
+            assert!(
+                (out.total_npv - pv).abs() < 1e-5,
+                "{frequency:?} {}",
+                out.total_npv
+            );
+            assert!((out.quote_deltas[0] + pv * df).abs() < 1e-5);
+            assert!((out.quote_deltas[1] - notional * df).abs() < 1e-5);
+            assert!((out.quote_hessian[(0, 1)] + notional * df * df).abs() < 1e-5);
+            let fresh = MultiCurvePortfolioDag::new()
+                .evaluate_with_quote_hessian(trades, &market)
+                .unwrap();
+            assert_eq!(out.total_npv, fresh.total_npv);
+            assert_eq!(out.quote_deltas, fresh.quote_deltas);
+            assert_eq!(out.quote_hessian, fresh.quote_hessian);
+            // A floating leg discounted on its own curve with principal
+            // exchanges has zero basis, independently of the index clock.
+            let curve = &dag.cached_curve_group(0).unwrap().system.curves[0];
+            let helper = XccyBasisFloatMultiHelper::new(
+                0,
+                0,
+                start,
+                end,
+                frequency,
+                0.,
+                accrual.clone(),
+                dc.clone(),
+            );
+            assert!(helper.par_spread(curve, curve).abs() < 1e-14);
+        }
     }
 }
 
@@ -1523,9 +1708,10 @@ fn spot_lagged_projection_and_seasoned_swap_floating_projection_annualization() 
         .unwrap();
     let tau360_1 = dc360.year_fraction(seasoned_start, c1_end, None, None);
     let tau360_2 = dc360.year_fraction(c1_end, seasoned_end, None, None);
-    let dt_c2 = t_s2 - dt_s1;
-    let fwd_x1 = (1.0 / p_s1 - 1.0) * (tau360_1 / dt_s1);
-    let fwd_x2 = (p_s1 / p_s2 - 1.0) * (tau360_2 / dt_c2);
+    // Both the coupon and the remaining reset accrue on ACT/360.
+    let remaining = dc360.year_fraction(disc_ref, c1_end, None, None);
+    let fwd_x1 = (1.0 / p_s1 - 1.0) * (tau360_1 / remaining);
+    let fwd_x2 = p_s1 / p_s2 - 1.0;
     // Initial notional exchange is in the past (start < ref_date), only final notional at end remains.
     let exp_dom = 100.0 * (p_s2 + 0.04 * (tau360_1 * p_s1 + tau360_2 * p_s2));
     let exp_for =
@@ -2218,5 +2404,366 @@ fn savine_dsl_note_sloped_and_inverted_curve_bucketed_dv01_and_cross_gamma_match
             "trade {} cross-gamma mismatch: ad={ad_cross:.12e}, fd={fd_cross:.12e}",
             note.id()
         );
+    }
+}
+
+#[test]
+fn offsetting_forwards_retain_the_live_quote_hessian_after_reordering() {
+    let m = build_two_currency_snapshot();
+    let forward = |id, foreign_notional, long_foreign| MultiCurveTrade::FxForward {
+        id,
+        foreign_notional,
+        long_foreign,
+        dom_curve_group: 0,
+        dom_disc_curve_idx: 0,
+        for_curve_group: 1,
+        for_disc_curve_idx: 2,
+        fx_index: 0,
+        strike_rate: 1.1,
+        maturity_date: m.ref_date.add_days(365),
+        curve_dc: DayCounter::Act365Fixed,
+    };
+    let mut trades = [
+        forward(3, 1e20, true),
+        forward(5, 1., true),
+        forward(4, 1e20, false),
+    ];
+    let mut dag = MultiCurvePortfolioDag::new();
+    let live = dag.evaluate_with_quote_hessian(&trades[1..2], &m).unwrap();
+    assert!(live.quote_hessian.amax() > 0.);
+    for _ in 0..3 {
+        let r = dag.evaluate_with_quote_hessian(&trades, &m).unwrap();
+        assert_eq!(r.total_npv, live.total_npv);
+        assert_eq!(r.quote_deltas, live.quote_deltas);
+        assert_eq!(r.quote_hessian, live.quote_hessian);
+        trades.rotate_right(1);
+    }
+}
+
+#[test]
+fn forward_marks_distinguish_aliased_and_independent_equal_discount_curves() {
+    let mut m = build_two_currency_snapshot();
+    let mut forward = build_full_portfolio(m.ref_date).remove(4);
+    let mut dag = MultiCurvePortfolioDag::new();
+    for (n, strike, days, shared) in [
+        (1.25, 1.1_f64, 365, true),
+        (1.25, 1.1, 365, false),
+        (1e308, 2., 182, true),
+        (1e308, 2., 182, false),
+        (1.5e308, 1., 365, true),
+    ] {
+        let end = m.ref_date.add_days(days);
+        let q = 0.1;
+        let tau = days as f64 / 365.;
+        let df = 1. / (1. + tau * q);
+        let group = MultiCurveGroupSpec::new("discount", 1).with_instrument(
+            MultiCurveInstrument::Deposit {
+                curve_idx: 0,
+                start: m.ref_date,
+                end,
+                day_counter: DayCounter::Act365Fixed,
+            },
+            q,
+        );
+        m.curve_groups = vec![group.clone(), group];
+        let foreign = usize::from(!shared);
+        if let MultiCurveTrade::FxForward {
+            maturity_date,
+            strike_rate,
+            foreign_notional,
+            for_curve_group,
+            for_disc_curve_idx,
+            ..
+        } = &mut forward
+        {
+            *maturity_date = end;
+            *foreign_notional = n;
+            *strike_rate = strike;
+            *for_curve_group = foreign;
+            *for_disc_curve_idx = 0;
+        }
+        let trades = std::slice::from_ref(&forward);
+        for spot in [strike, strike.next_up(), strike.next_down()] {
+            m.fx_spots[0] = spot;
+            let a = dag.evaluate_with_quote_hessian(trades, &m).unwrap();
+            let b = MultiCurvePortfolioDag::new()
+                .evaluate_with_quote_hessian(trades, &m)
+                .unwrap();
+            assert_eq!(a.total_npv, b.total_npv);
+            assert_eq!(a.quote_deltas, b.quote_deltas);
+            assert_eq!(a.quote_hessian, b.quote_hessian);
+            let fx = a.layout.fx_spot_index(0);
+            let close =
+                |x: f64, y: f64| assert!((x - y).abs() <= 2e-14 * y.abs(), "{x:e} vs {y:e}");
+            // P = N (S D_f − K D_d). Independent curves carry opposite deltas at par.
+            close(a.total_npv, (spot - strike) * df * n);
+            close(a.quote_deltas[fx], df * n);
+            close(a.quote_hessian[(foreign, fx)], -tau * df * df * n);
+            close(
+                a.quote_deltas[0],
+                if shared {
+                    -(spot - strike) * tau * df * df * n
+                } else {
+                    strike * tau * df * df * n
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn same_day_fx_forward_nets_cash_before_notional_scaling_and_cache_updates() {
+    let mut m = build_two_currency_snapshot();
+    let mut forward = build_full_portfolio(m.ref_date).remove(4);
+    if let MultiCurveTrade::FxForward {
+        maturity_date,
+        strike_rate,
+        foreign_notional,
+        ..
+    } = &mut forward
+    {
+        *maturity_date = m.ref_date;
+        *strike_rate = 2.0;
+        *foreign_notional = 1e308;
+    }
+    let trades = [forward];
+    let mut dag = MultiCurvePortfolioDag::new();
+    for spot in [2.0_f64, 2.0_f64.next_up(), 2.0_f64.next_down()] {
+        m.fx_spots[0] = spot;
+        let result = dag.evaluate_with_quote_hessian(&trades, &m).unwrap();
+        let fresh = MultiCurvePortfolioDag::new()
+            .evaluate_with_quote_hessian(&trades, &m)
+            .unwrap();
+        assert_eq!(result.total_npv, (spot - 2.0) * 1e308);
+        assert_eq!(result.total_npv, fresh.total_npv);
+        assert_eq!(result.quote_deltas, fresh.quote_deltas);
+        assert_eq!(result.quote_hessian, fresh.quote_hessian);
+        assert_eq!(result.quote_deltas[result.layout.total_curve_quotes], 1e308);
+        assert!(result.quote_hessian.iter().all(|&x| x == 0.0));
+
+        let mut bad = m.clone();
+        bad.fx_spots[0] = 4.0;
+        bad.curve_groups[0].quotes[2] += 1e-4;
+        assert!(dag.evaluate_with_quote_hessian(&trades, &bad).is_err());
+        let hit = dag.evaluate_with_quote_hessian(&trades, &m).unwrap();
+        assert_eq!(hit.last_trades_recomputed, 0);
+        assert_eq!(hit.last_curve_groups_rebuilt, 0);
+        assert_eq!(hit.quote_deltas, result.quote_deltas);
+        m.curve_groups[0].quotes[2] += 1e-4;
+    }
+}
+
+#[test]
+fn savine_antithetic_mean_does_not_overflow_on_finite_cash_and_risk() {
+    let mut market = build_two_currency_snapshot();
+    market.eq_spots[0] = 1e308;
+    let compiled = compile_dsl_fuzzy(
+        &parse_script_dsl("event 0.0 { pay(spot(0), 0.0); }").unwrap(),
+        1.0,
+        HistoricalFixings::default(),
+    )
+    .unwrap();
+    let mut trade = build_full_portfolio(market.ref_date).remove(6);
+    if let MultiCurveTrade::SavineDslNote {
+        compiled: program, ..
+    } = &mut trade
+    {
+        *program = compiled;
+    }
+    let got = MultiCurvePortfolioDag::new()
+        .evaluate_with_quote_hessian(&[trade], &market)
+        .unwrap();
+    assert!((got.total_npv / 1e308 - 1.0).abs() < 5e-16);
+    assert_eq!(got.quote_deltas[got.layout.eq_spot_offset], 1.0);
+    assert!(got.quote_hessian.iter().all(|&x| x == 0.0));
+}
+
+#[test]
+fn failed_multicurve_evaluation_preserves_lifetime_rebuild_counters() {
+    let market = build_two_currency_snapshot();
+    let trades = build_full_portfolio(market.ref_date);
+    let mut dag = MultiCurvePortfolioDag::new();
+    let first = dag.evaluate_portfolio(&trades, &market).unwrap();
+    let total_groups = dag.total_curve_groups_rebuilt();
+    let total_trades = dag.total_trades_recomputed();
+    assert_eq!(total_groups, first.last_curve_groups_rebuilt);
+    assert_eq!(total_trades, first.last_trades_recomputed);
+    assert!(total_groups > 0 && total_trades == trades.len());
+
+    let mut bad = market.clone();
+    bad.fx_spots[0] = f64::NAN;
+    assert!(dag.evaluate_portfolio(&trades, &bad).is_err());
+    assert_eq!(dag.total_curve_groups_rebuilt(), total_groups);
+    assert_eq!(dag.total_trades_recomputed(), total_trades);
+
+    let cached = dag.evaluate_portfolio(&trades, &market).unwrap();
+    assert_eq!(cached.last_curve_groups_rebuilt, 0);
+    assert_eq!(cached.last_trades_recomputed, 0);
+    assert_eq!(dag.total_curve_groups_rebuilt(), total_groups);
+    assert_eq!(dag.total_trades_recomputed(), total_trades);
+}
+
+#[test]
+fn staggered_irs_pillars_reprice_the_matching_trade_and_quote_risk() {
+    use ql_time::BitsetCalendar;
+    let reference = d(2026, 2, 2);
+    let end = d(2026, 8, 2);
+    let friday = d(2026, 2, 6);
+    let mixed = DayCounter::Act365Fixed;
+    let mut warm = MultiCurvePortfolioDag::new();
+    for (today, start, reset, spot, maturity, fixed_freq, float_freq, index, clock) in [
+        (
+            reference,
+            reference,
+            reference,
+            reference.add_days(2),
+            end,
+            Frequency::Once,
+            Frequency::Once,
+            DayCounter::Act360,
+            mixed.clone(),
+        ),
+        (
+            reference,
+            reference.add_days(-30),
+            reference.add_days(-30),
+            reference,
+            end,
+            Frequency::Once,
+            Frequency::Once,
+            DayCounter::Act360IncludeLast,
+            mixed.clone(),
+        ),
+        (
+            reference,
+            d(2025, 8, 2),
+            reference,
+            reference.add_days(2),
+            end,
+            Frequency::Semiannual,
+            Frequency::Semiannual,
+            DayCounter::Act360,
+            mixed.clone(),
+        ),
+        // Weekend deposits still have positive index days on a flat curve-time interval.
+        (
+            friday,
+            friday,
+            friday,
+            friday,
+            friday.add_days(4),
+            Frequency::Once,
+            Frequency::Daily,
+            DayCounter::Act360,
+            DayCounter::Business252(Arc::new(BitsetCalendar::weekend_only())),
+        ),
+    ] {
+        let fixed = 0.05;
+        let group = MultiCurveGroupSpec::new("lagged", 2)
+            .with_reference_dates(vec![today, spot])
+            .with_options(ql_curves::GlobalBootstrapOptions {
+                accuracy: 1e-14,
+                ..Default::default()
+            })
+            .with_instrument(
+                MultiCurveInstrument::Deposit {
+                    curve_idx: 0,
+                    start: today,
+                    end: maturity,
+                    day_counter: clock.clone(),
+                },
+                0.04,
+            )
+            .with_instrument(
+                MultiCurveInstrument::DiscountedIrs {
+                    proj_idx: 1,
+                    disc_idx: 0,
+                    pillar_curve_idx: 1,
+                    start,
+                    end: maturity,
+                    fixed_frequency: fixed_freq,
+                    fixed_day_counter: mixed.clone(),
+                    float_frequency: Some(float_freq),
+                    float_day_counter: Some(index.clone()),
+                    curve_day_counter: Some(clock.clone()),
+                },
+                fixed,
+            );
+        let mut snap = MultiCurveMarketSnapshot {
+            ref_date: today,
+            curve_groups: vec![group],
+            fx_spots: vec![],
+            ir_lgm_alphas: vec![],
+            ir_lgm_reversions: vec![],
+            fx_vols: vec![],
+            correlations: vec![],
+            eq_spots: vec![],
+            eq_vols: vec![],
+        };
+        let trades = [MultiCurveTrade::MultiCurveIrsSwap {
+            id: 0,
+            curve_group: 0,
+            disc_curve_idx: 0,
+            proj_curve_idx: 1,
+            fx_index: None,
+            notional: 1e8,
+            fixed_rate: fixed,
+            start,
+            end: maturity,
+            fixed_frequency: fixed_freq,
+            float_frequency: float_freq,
+            fixed_dc: mixed.clone(),
+            float_dc: index,
+            curve_dc: clock.clone(),
+            swap_type: SwapType::Payer,
+        }];
+        let t = clock.year_fraction(today, maturity, None, None);
+        let tau = f64::from(maturity - reset) / 365.;
+        for quotes in [[0.04, fixed], [0.033, 0.042]] {
+            snap.curve_groups[0].quotes.copy_from_slice(&quotes);
+            let mark = warm.evaluate_with_quote_hessian(&trades, &snap).unwrap();
+            let cold = MultiCurvePortfolioDag::new()
+                .evaluate_with_quote_hessian(&trades, &snap)
+                .unwrap();
+            assert_eq!(mark.total_npv, cold.total_npv);
+            assert_eq!(mark.quote_deltas, cold.quote_deltas);
+            assert_eq!(mark.quote_hessian, cold.quote_hessian);
+            if float_freq == Frequency::Daily {
+                // Saturday is an unpaid coupon end. With projection starting
+                // on Saturday this quote has no rate for the first deposit.
+                let mut missing = snap.clone();
+                missing.curve_groups[0].reference_dates[1] = today.add_days(1);
+                assert!(matches!(
+                    warm.evaluate_portfolio(&[], &missing),
+                    Err(MultiCurvePortfolioError::CurveCalibration { group: 0, .. })
+                ));
+            }
+            let clean = warm.evaluate_with_quote_hessian(&trades, &snap).unwrap();
+            assert_eq!(
+                (
+                    clean.last_curve_groups_rebuilt,
+                    clean.last_trades_recomputed
+                ),
+                (0, 0)
+            );
+            // One outstanding fixed payment: PV=N*tau*(q-K)/(1+d*t).
+            let df = 1. / (1. + quotes[0] * t);
+            let ann = 1e8 * tau * df;
+            let pv = ann * (quotes[1] - fixed);
+            let slope = -t * df;
+            for (actual, expected) in [
+                (mark.total_npv, pv),
+                (mark.quote_deltas[0], slope * pv),
+                (mark.quote_deltas[1], ann),
+                (mark.quote_hessian[(0, 0)], 2. * slope * slope * pv),
+                (mark.quote_hessian[(0, 1)], slope * ann),
+                (mark.quote_hessian[(1, 1)], 0.),
+            ] {
+                assert!(
+                    (actual - expected).abs() < 2e-5,
+                    "{start} to {maturity} at {spot} {actual} vs {expected}"
+                );
+            }
+        }
     }
 }

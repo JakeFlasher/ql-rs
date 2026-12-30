@@ -39,6 +39,55 @@ fn flags_remain_independent() {
 }
 
 #[test]
+fn plots_preserve_the_same_geometry_across_finite_units_and_clip_extreme_lines() {
+    let empty = BrailleCanvas::new(0, usize::MAX / 4);
+    assert!(empty.render_lines(false).is_empty());
+    let plot = |scale: f64| {
+        let mut canvas = BrailleCanvas::new(4, 2);
+        canvas.plot_series(
+            &[-scale, 0., scale],
+            &[-scale, scale, 0.],
+            -scale,
+            scale,
+            [1, 2, 3],
+        );
+        canvas
+    };
+    assert_eq!(plot(f64::MAX), plot(1.));
+    assert_eq!(plot(1e-30), plot(1.));
+    let mut canvas = BrailleCanvas::new(4, 2);
+    let mut expected = canvas.clone();
+    for i in 0..8 {
+        expected.set_pixel(i, i, [1, 2, 3]);
+    }
+    canvas.draw_line(isize::MIN, isize::MIN, isize::MAX, isize::MAX, [1, 2, 3]);
+    assert_eq!(canvas, expected);
+    canvas.clear();
+    canvas.draw_line(isize::MAX, isize::MAX, isize::MIN, isize::MIN, [1, 2, 3]);
+    assert_eq!(canvas, expected);
+}
+
+#[test]
+fn clipped_lines_keep_the_original_start_point_for_rounding() {
+    let mut canvas = BrailleCanvas::new(4, 2);
+    let mut expected = canvas.clone();
+    for (x, y) in [
+        (0, 1),
+        (1, 1),
+        (2, 2),
+        (3, 2),
+        (4, 3),
+        (5, 3),
+        (6, 4),
+        (7, 4),
+    ] {
+        expected.set_pixel(x, y, [1, 2, 3]);
+    }
+    canvas.draw_line(-1, 0, 9, 5, [1, 2, 3]);
+    assert_eq!(canvas, expected);
+}
+
+#[test]
 fn canvas_and_scalar_renderers_are_deterministic() {
     let mut canvas = BrailleCanvas::new(8, 4);
     canvas.draw_line(
@@ -78,6 +127,53 @@ fn assert_public_frame(frame: &ql_terminal::WorkstationFrameData, dashboard: &st
         );
     }
     assert!(frame.total_npv.is_finite());
+    for (tab, label) in [
+        (TabId::Exotics, "EXOT-BAR-DN-OUT-1Y"),
+        (TabId::Commodities, "CMDTY-WTI-SS2F-1Y"),
+        (TabId::Levy, "LEVY-VG-COS-1Y"),
+        (TabId::FixedIncome, "CONV-TF-BOND-3Y"),
+    ] {
+        let mark = frame
+            .blotter_rows
+            .iter()
+            .find(|row| row.0 == label)
+            .unwrap();
+        assert_eq!(frame.tab_live_metric(tab), Some(mark.1), "{label}");
+    }
+    // The mean of a standard normal above its 97.5th percentile.
+    let tail_mean = 2.337_802_792_201_414;
+    let market = frame.market();
+    let std = market.eq_spot * market.eq_vol / 252_f64.sqrt();
+    let expected = frame.eq_delta.abs() * std * tail_mean;
+    let es = frame
+        .blotter_rows
+        .iter()
+        .find(|row| row.0 == "Equity Δ ES 97.5% 1d")
+        .unwrap();
+    assert!((es.1 - expected).abs() <= 1e-12 * expected);
+    assert_eq!(frame.tab_live_metric(TabId::Analytics), Some(es.1));
+    assert!(dashboard.contains("Equity Δ ES 97.5% 1d"));
+    assert!(dashboard.contains("ISDA SIMM IM proxy"));
+    assert!(dashboard.contains("mixed units"));
+    for (name, method) in [
+        ("Autocall Note", "Dual<1>"),
+        ("FX 25D VV Call", "Vanna Volga"),
+        ("Bermudan HW 3Y", "HW tree"),
+        ("CONV-5Y-SHOUT", "Dual<1> + curve IFT"),
+    ] {
+        assert!(
+            frame
+                .blotter_rows
+                .iter()
+                .any(|row| row.0 == name && row.2 == method)
+        );
+    }
+    let cds = frame
+        .blotter_rows
+        .iter()
+        .find(|row| row.0 == "CDS 5Y BuyProt")
+        .unwrap();
+    assert!((frame.jump_to_default + cds.1 - 600_000.).abs() < 1e-8);
     assert_eq!(
         frame.tab_live_metric(TabId::Xva),
         Some(frame.cva - frame.dva + frame.fva + frame.mva)
@@ -121,6 +217,7 @@ fn workstation_batch_covers_all_tabs_and_scenarios() {
     let scenarios = [
         ScenarioKind::Normal,
         ScenarioKind::RatesPlus50Bp,
+        ScenarioKind::CurveInversion,
         ScenarioKind::EquityCrashMinus15Pct,
         ScenarioKind::CreditWideningPlus100Bp,
         ScenarioKind::StagflationPlus150Bp,
@@ -145,6 +242,75 @@ fn workstation_batch_covers_all_tabs_and_scenarios() {
         }
         prior = dashboard;
     }
+}
+
+#[test]
+fn cross_currency_telemetry_uses_the_cpi_quote_independently_of_swap_pv01() {
+    let mut desk = DeskWorkstation::new();
+    desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+    let tab = TabId::MtmXccsColvaZabrPdvWeatherEnb;
+    // Same annual quotes and year fractions, different July CPI seasonality.
+    let january = desk.step_tick();
+    desk.base_market.ref_date = ql_time::Date::from_ymd(2024, 2, 1).unwrap();
+    let february = desk.step_tick();
+    assert_ne!(
+        january.inflation_par_delta_sum,
+        february.inflation_par_delta_sum
+    );
+    let base = january.tab_live_metric(tab).unwrap();
+    assert_eq!(february.tab_live_metric(tab), Some(base));
+    desk.base_market.inflation_quotes[0].1 += 0.001;
+    assert_ne!(desk.step_tick().tab_live_metric(tab).unwrap(), base);
+}
+
+#[test]
+fn lifted_heston_prices_resolve_the_wing_and_failed_inversions_leave_no_trace() {
+    let mut desk = DeskWorkstation::new();
+    desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+    desk.set_chart_mode(ChartMode::RoughHestonAndFxSmiles);
+    // Independent integration of the eight Riccati ODEs and damped Fourier inversion.
+    for (spot, reference) in [(40., 1.754e-9), (50., 2.449326e-6)] {
+        desk.base_market.eq_spot = spot;
+        let frame = desk.step_tick();
+        let price = frame
+            .blotter_rows
+            .iter()
+            .find(|row| row.0 == "RoughHest H=.1")
+            .unwrap()
+            .1;
+        assert!((price - reference).abs() < 5e-11, "{spot}: {price}");
+    }
+    desk.base_market.eq_spot = 1.;
+    let frame = desk.step_tick();
+    let rendered = desk.render_dashboard(&frame, true);
+    let chart: String = rendered.lines().skip(1).take(10).collect();
+    assert!(!chart.contains("\x1b[38;2;0;220;255m"));
+    assert!(chart.contains("\x1b[38;2;255;200;60m"));
+}
+
+#[test]
+fn dashboard_three_month_cpi_uses_the_curve_base_month() {
+    let cpi_row = |month| {
+        let mut desk = DeskWorkstation::new();
+        desk.base_market.ref_date = ql_time::Date::from_ymd(2024, month, 2).unwrap();
+        desk.set_chart_mode(ChartMode::YieldAndInflationCurves);
+        let frame = desk.step_tick();
+        desk.render_dashboard(&frame, true)
+            .lines()
+            .skip(1)
+            .take(10)
+            .position(|row| {
+                row.rsplit('│')
+                    .nth(1)
+                    .unwrap()
+                    .starts_with("\x1b[38;2;255;200;60m")
+            })
+            .expect("first CPI point in the chart")
+    };
+    // At 3M, September to December has positive carry, October to January negative.
+    // The amber trace should start above the rates, then below them.
+    assert!(cpi_row(9) < 5);
+    assert!(cpi_row(10) >= 5);
 }
 
 #[test]
@@ -213,6 +379,97 @@ fn public_market_mutation_invalidates_cached_snapshot() {
 }
 
 #[test]
+fn forward_curve_fallback_reprices_credit_and_inflation_on_the_same_discount_curve() {
+    let build = || {
+        let mut desk = DeskWorkstation::new();
+        desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+        desk.base_market.ois_quotes = [-0.04, -0.04, 0.25];
+        desk
+    };
+    let mut warm = build();
+    let mut cold = build();
+    assert!(ql_portfolio::try_build_curve_system_typed(&warm.base_market).is_ok());
+    warm.step_tick();
+    warm.base_market.fwd_quotes = [-0.04, 0.50, -0.04];
+    cold.base_market.fwd_quotes = warm.base_market.fwd_quotes;
+    assert!(ql_portfolio::try_build_curve_system_typed(&warm.base_market).is_err());
+    let cached = warm.step_tick();
+    let fresh = cold.step_tick();
+    assert_eq!(cached.portfolio_warning, fresh.portfolio_warning);
+    assert_eq!(cached.credit_cs01_buckets, fresh.credit_cs01_buckets);
+    assert_eq!(
+        cached.inflation_par_delta_sum,
+        fresh.inflation_par_delta_sum
+    );
+    assert_eq!(cached.total_npv, fresh.total_npv);
+}
+
+#[test]
+fn cached_tabs_and_live_metrics_use_the_same_scenario_inputs() {
+    let mut warm = DeskWorkstation::new();
+    let mut fresh = DeskWorkstation::new();
+    for desk in [&mut warm, &mut fresh] {
+        desk.set_scenario(ScenarioKind::EquityCrashMinus15Pct);
+        desk.base_market.ois_quotes = [-0.01; 3];
+    }
+    // Both stressed initial variances reach the same model cap.
+    warm.base_market.heston_params.v0 = 3.;
+    warm.step_tick();
+    warm.base_market.heston_params.v0 = 4.;
+    fresh.base_market.heston_params.v0 = 4.;
+    let cached = warm.step_tick();
+    let rebuilt = fresh.step_tick();
+    assert!(ql_portfolio::same_market_snapshot(
+        cached.market(),
+        rebuilt.market()
+    ));
+    assert_eq!(
+        cached.american_hybrid_metric,
+        rebuilt.american_hybrid_metric
+    );
+    assert_eq!(cached.bl_risk_parity_metric, rebuilt.bl_risk_parity_metric);
+    assert_eq!(
+        cached.bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_metric,
+        warm.bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_live_metric(),
+    );
+}
+
+#[test]
+fn displayed_vega_tracks_the_marked_heston_call() {
+    let mut desk = DeskWorkstation::new();
+    desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+    let mut value = |vol: f64| {
+        desk.base_market.heston_params.v0 = vol * vol;
+        let frame = desk.step_tick();
+        let mark = frame
+            .blotter_rows
+            .iter()
+            .find(|row| row.0 == "Heston Call 1Y")
+            .unwrap()
+            .1;
+        (frame.eq_vega, mark)
+    };
+    let h = 1e-5;
+    let vega = value(0.35).0;
+    let fd = (value(0.35 + h).1 - value(0.35 - h).1) / (2. * h);
+    assert!((vega - fd).abs() < 1e-6, "vega={vega} fd={fd}");
+}
+
+#[test]
+fn adjusted_first_stress_frame_does_not_taint_the_clean_snapshot() {
+    let mut desk = DeskWorkstation::new();
+    desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+    let vol = desk.base_market.eq_vol;
+    desk.base_market.eq_vol = f64::NAN;
+    let adjusted = desk.step_tick();
+    desk.base_market.eq_vol = vol;
+    let clean = desk.step_tick();
+    assert_eq!(clean.total_npv, adjusted.total_npv);
+    assert_eq!(adjusted.portfolio_warning, Some("Market inputs adjusted"));
+    assert_eq!(clean.portfolio_warning, None);
+}
+
+#[test]
 fn cached_scenario_reports_replaced_inputs_only_on_the_affected_frame() {
     let mut desk = DeskWorkstation::new();
     desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
@@ -238,6 +495,7 @@ fn cached_scenario_reports_replaced_inputs_only_on_the_affected_frame() {
     // At vanishing volatility the convertible's lattice fails even on default curves.
     desk.base_market.eq_vol = 1e-4;
     let stale = desk.step_tick();
+    assert_eq!(stale.tab_live_metric(TabId::FixedIncome), None);
     assert!(
         !stale
             .blotter_rows
@@ -267,6 +525,11 @@ fn dashboard_omits_unavailable_model_marks_on_stressed_market_inputs() {
     desk.base_market.heston_params.rho = 0.999;
     desk.base_market.inflation_quotes[0].1 = -0.9;
     let frame = desk.step_tick();
+    // The synthetic coupon is outside the callable OAS model's domain.
+    assert_eq!(
+        frame.tab_live_metric(TabId::MtmXccsColvaZabrPdvWeatherEnb),
+        None
+    );
     assert!(frame.blotter_rows.iter().all(|(_, v, _)| v.is_finite()));
     assert!(
         TabId::ALL
@@ -531,6 +794,71 @@ mod frontier_fixture {
 }
 
 #[test]
+fn convertible_per_hundred_conversions_preserve_finite_cash_and_reject_overflow() {
+    use ql_terminal::ConvertibleDeskSnapshot as Snapshot;
+    let d = frontier_fixture::d(1, 3);
+    let legacy = |face, cash, accrued| {
+        Snapshot::from_cash(
+            d,
+            ScenarioKind::Normal,
+            "TF",
+            "bump",
+            ccb::Currency::Cny,
+            face,
+            face,
+            cash,
+            accrued,
+            0.,
+        )
+    };
+    let large = legacy(1e308, 1e308, 1e307);
+    assert!((large.accrued_interest_per_100 - 10.).abs() < 1e-14);
+    large.validate().unwrap();
+    let tiny = f64::from_bits(1);
+    assert_eq!(legacy(100., tiny, 0.).dirty_price_per_100, tiny);
+    let snap = Snapshot::new(
+        d,
+        ScenarioKind::Normal,
+        "TF",
+        "bump",
+        ccb::Currency::Cny,
+        100.,
+        100.,
+        tiny,
+        0.,
+        0.,
+    );
+    assert_eq!(snap.total_cash_pv, tiny);
+
+    let mut bad = legacy(1e-310, 1e-310, 0.);
+    bad.total_cash_pv = 10.;
+    assert!(bad.validate().is_err());
+    let mut bad = legacy(100., f64::MAX, 0.);
+    bad.clean_price_per_100 = -f64::MAX;
+    assert!(bad.validate().is_err());
+    let mut offset = legacy(100., 1e17, 1.);
+    offset.validate().unwrap();
+    offset.clean_price_per_100 -= 64.;
+    assert!(offset.validate().is_err());
+    assert!(
+        Snapshot::try_from_book_cash(
+            d,
+            ScenarioKind::Normal,
+            "",
+            "bump",
+            ccb::Currency::Cny,
+            100.,
+            1e6,
+            1e6,
+            1e6,
+            0.,
+            0.
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn convertible_cash_constructor_preserves_market_neutral_book_value() {
     use ql_terminal::ConvertibleDeskSnapshot;
     let date = frontier_fixture::d(1, 3);
@@ -554,6 +882,27 @@ fn convertible_cash_constructor_preserves_market_neutral_book_value() {
     assert_eq!(panel.dirty_price_per_100, 5.0);
     assert_eq!(panel.accrued_interest_per_100, 1.0);
     assert_eq!(panel.clean_price_per_100, 4.0);
+    let tiny = f64::from_bits(1);
+    for net in [100., 0., -100.] {
+        let r = ConvertibleDeskSnapshot::try_from_book_cash(
+            date,
+            ScenarioKind::Normal,
+            "TF",
+            "bump",
+            ccb::Currency::Cny,
+            100.,
+            net,
+            100.,
+            tiny * 2.,
+            tiny,
+            0.,
+        )
+        .unwrap();
+        let x = if net < 0. { -tiny } else { tiny };
+        assert_eq!(r.dirty_price_per_100, x * 2.);
+        assert_eq!(r.accrued_interest_per_100, x);
+        assert_eq!(r.clean_price_per_100, x);
+    }
     let legacy = ConvertibleDeskSnapshot::from_cash(
         date,
         ScenarioKind::Normal,
@@ -600,6 +949,54 @@ fn convertible_cash_constructor_preserves_market_neutral_book_value() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn frontier_book_preserves_accrual_when_large_signed_lots_offset() {
+    use ql_portfolio::ResolvedConvertiblePosition;
+    let mut terms = frontier_fixture::spec(250.);
+    terms.coupons.push(ccb::CouponPeriod {
+        start_date: terms.issue_date,
+        end_date: terms.maturity_date,
+        payment_date: terms.maturity_date,
+        kind: ccb::CouponKind::Fixed { rate: 0.0365 },
+        day_count: ccb::DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    let contract = frontier_fixture::resolve(terms);
+    let market = frontier_fixture::market(10., 0.3, 0.02, 0., 0.02);
+    let mut desk = DeskWorkstation::new();
+    desk.base_market.ref_date = contract.valuation_date;
+    let mut mark = |lots: &[f64]| {
+        let positions = lots
+            .iter()
+            .map(|&face| {
+                ResolvedConvertiblePosition::new(&contract, &market, Default::default(), face)
+            })
+            .collect::<Vec<_>>();
+        let analysis = desk
+            .install_convertible_book_with_frontier(&positions, &[], None)
+            .unwrap();
+        let s = desk.convertible_desk_snapshot().unwrap();
+        assert_eq!(s.net_face_notional, 100.);
+        assert_eq!(s.total_cash_pv, analysis.book.total_cash_pv);
+        (
+            s.accrued_interest_per_100,
+            s.clean_price_per_100,
+            s.dirty_price_per_100,
+        )
+    };
+    let single = mark(&[100.]);
+    // One Act/365 day on a 3.65% coupon is 0.01 per 100 par.
+    assert!((single.0 - 0.01).abs() < 1e-14);
+    for lots in [
+        &[100., 1e50, -1e50][..],
+        &[1e50, 100., -1e50],
+        &[100., 37., 63., -100.],
+    ] {
+        assert_eq!(mark(lots), single);
+    }
 }
 
 #[test]
@@ -850,7 +1247,7 @@ fn checked_netting_snapshot_installation_is_atomic_and_preserves_zero_net_books(
         .unwrap();
     desk.try_install_convertible_desk_snapshot(attached.clone())
         .unwrap();
-    for field in 0..9 {
+    for field in 0..10 {
         let mut bad = report.clone();
         match field {
             0 => bad.as_of = bad.as_of.add_days(1),
@@ -861,6 +1258,7 @@ fn checked_netting_snapshot_installation_is_atomic_and_preserves_zero_net_books(
             5 => bad.expected_exposure[0] = f64::NAN,
             6 => bad.expected_negative_exposure.clear(),
             7 => bad.cva_standard_error = Some(-1.0),
+            8 => bad.net_face_notional = 1e-14,
             _ => {
                 bad.cva = 1e308;
                 bad.fca = 1e308;
@@ -955,6 +1353,32 @@ fn w7_risk_snapshot_binds_typed_book_validates_atomically_and_labels_units() {
             payoff: ConvertibleExposurePayoff::CbLinkedClaim,
         },
     ];
+    let split = ["first", "remaining", "last"]
+        .into_iter()
+        .zip([1e20, 100., -1e20])
+        .map(
+            |(trade_id, signed_face_notional)| ConvertibleNettingSetTradeSpec {
+                trade_id,
+                signed_face_notional,
+                ..trades[0].clone()
+            },
+        )
+        .collect::<Vec<_>>();
+    let split_panel = ConvertibleDeskSnapshot::try_from_book_cash(
+        market.valuation_date,
+        ScenarioKind::Normal,
+        "hybrid",
+        "conditional XVA",
+        ccb::Currency::Cny,
+        250.,
+        100.,
+        2e20,
+        106.,
+        0.,
+        0.,
+    )
+    .unwrap();
+    assert!(split_panel.with_netting_set_trades(&split).is_ok());
     let f = ConvertibleNettingFactorConfig {
         rate_loadings: vec![],
         equity_loadings: [("e".into(), vec![])].into(),
@@ -1806,6 +2230,83 @@ fn w14_r3_f11_multi_pillar_snapshot_installation_and_channel_guard() {
         initial_margin: vec![Dual2::from_value(0.0)],
         non_differentiable: false,
     };
+    let _scope = ql_ad::TapeScope::guard();
+    let x = ql_ad::TapeScope::with_active(|t| t.input(3.0));
+    let square = x * x;
+    let before = ql_ad::TapeScope::with_active(|t| t.len());
+
+    // A risk report on the same coordinates may use its own exposure horizon.
+    let mut independent = risk.clone();
+    independent.channels[0] = Dual2::variable(7.5, 0);
+    independent.exposure[0] = Dual2::from_value(-2.0);
+    let proposal = solve_convertible_curve_quote_upfront_hedge_and_novation_bnb(&grid).unwrap();
+    let snapshot = ConvertibleMultiPillarQuoteDeskSnapshot::try_new(
+        cross.clone(),
+        &market.clone(),
+        independent,
+        Some(proposal.clone()),
+        &grid,
+    )
+    .unwrap();
+    snapshot.validate().unwrap();
+    assert_eq!(snapshot.normalized_quote_jacobian(), &[vec![-1.02]]);
+    assert_eq!(snapshot.quote_ids(), &["dep"]);
+    assert_eq!(snapshot.quote_values(), &[0.02]);
+
+    let reject = |m: &ConvertibleCurveQuotePullbackV14<1>| {
+        for selected in [None, Some(proposal.clone())] {
+            assert!(
+                ConvertibleMultiPillarQuoteDeskSnapshot::try_new(
+                    cross.clone(),
+                    m,
+                    risk.clone(),
+                    selected,
+                    &grid,
+                )
+                .is_err()
+            );
+        }
+    };
+    let mut changed = market.clone();
+    changed.quote_values[0] += 0.01;
+    reject(&changed);
+    let mut changed = market.clone();
+    changed.spec.quote_ids[0] = "other".into();
+    reject(&changed);
+    let mut changed = market.clone();
+    changed.curves.external_quotes[0].d1[0] = 0.5;
+    reject(&changed);
+    let mut changed = market.clone();
+    changed.curves.discount_and_projection[0].discounts[0].d2[0][0] += 0.1;
+    reject(&changed);
+    let mut changed = market.clone();
+    changed.pillar_jets[0].d1[0] += 1.;
+    reject(&changed);
+    // Corrupt both copies before preparing the grid. Identity alone cannot
+    // verify the slope d(1 / (1 + q))/dq = -1 / (1 + q)^2.
+    changed.curves.discount_and_projection[0].discounts[0] = changed.pillar_jets[0];
+    let stale = ConvertibleCurveQuoteUpfrontRequestV14 {
+        market: &changed,
+        ..request
+    };
+    let stale_grid =
+        prepare_convertible_curve_quote_upfront_grid_v14(&stale, |_| Ok(Vec::new())).unwrap();
+    assert!(stale_grid.bound_quote_jacobian(&changed).is_err());
+    let mut bad_risk = risk.clone();
+    bad_risk.exposure[0].d2[0][0] = f64::NAN;
+    assert!(
+        ConvertibleMultiPillarQuoteDeskSnapshot::try_new(
+            cross.clone(),
+            &market,
+            bad_risk,
+            None,
+            &grid,
+        )
+        .is_err()
+    );
+    assert_eq!(before, ql_ad::TapeScope::with_active(|t| t.len()));
+    assert_eq!(ql_ad::TapeScope::gradient_from(square).gradient(x), 6.0);
+
     let mut nondifferentiable_risk = risk.clone();
     nondifferentiable_risk.non_differentiable = true;
     assert_eq!(
@@ -1987,6 +2488,31 @@ mod sa_cva_v16_regressions {
         let r = solve_sa_cva_collateral_bnb_v16(&p, 1).unwrap();
         SaCvaQuoteSnapshotV16::from_report(&p, &r, desk.base_market.clone(), desk.scenario).unwrap()
     }
+
+    #[test]
+    fn sa_cva_proposals_validate_the_equity_and_heston_market() {
+        let desk = DeskWorkstation::new();
+        let p = prepare_sa_cva_collateral_grid_v16(&spec(&desk)).unwrap();
+        let r = solve_sa_cva_collateral_bnb_v16(&p, 1).unwrap();
+        let accepts =
+            |market| SaCvaQuoteSnapshotV16::from_report(&p, &r, market, desk.scenario).is_ok();
+        let mut market = desk.base_market.clone();
+        market.heston_params.v0 = f64::NAN;
+        assert!(!accepts(market.clone()));
+        market.heston_params.v0 = 0.0;
+        market.eq_vol = 0.0;
+        market.heston_params.rho = -1.0;
+        assert!(accepts(market.clone()));
+        market.heston_params.rho = 1.0_f64.next_up();
+        assert!(!accepts(market.clone()));
+        market.heston_params.rho = 0.0;
+        market.eq_spot = 0.0;
+        assert!(!accepts(market.clone()));
+        market.eq_spot = 100.0;
+        market.eq_vol = -0.01;
+        assert!(!accepts(market));
+    }
+
     #[test]
     fn owned_output_jets_survive_preparation_and_zero_ccr_kva_conserves() {
         fn requires_static<T: 'static>() {}
@@ -2377,6 +2903,18 @@ mod frtb_qccp_v17_regressions {
                 .is_err()
             );
         };
+
+        let mut stale = valid_report.clone();
+        stale.winner.as_mut().unwrap().objective.d2[0][0] += 1.;
+        expect_err(&prepared, &stale);
+        let mut stale = valid_report.clone();
+        stale
+            .winner
+            .as_mut()
+            .unwrap()
+            .decision
+            .quote_hedge_coordinates[0] += 0.01;
+        expect_err(&prepared, &stale);
 
         // Budget-limited report rejected
         let budget_limited = solve_qccp_clearing_frtb_bnb_v17(&prepared, 1).unwrap();
@@ -2799,6 +3337,27 @@ mod frtb_drc_workstation_regressions {
         assert_eq!(snap_q.outputs().len(), 20);
         assert!(snap_q.branch_local_smooth());
         assert!(snap_q.qccp().is_some());
+        let mut stale = report_q.clone();
+        stale
+            .winner
+            .as_mut()
+            .unwrap()
+            .qccp
+            .as_mut()
+            .unwrap()
+            .k_ccp
+            .d1[0] += 1.;
+        assert!(
+            FrtbDrcQuoteSnapshot::from_report(
+                &prepared_q,
+                &stale,
+                desk.base_market.clone(),
+                desk.scenario,
+                PARAM_VERSION,
+            )
+            .is_err()
+        );
+
         assert!(snap_q.qccp_enclosure().is_some());
         assert_eq!(snap_q.decision().route, QccpClearingFrtbRoute::Qccp);
         assert_eq!(snap_q.decision().overlay_id, "junior-eq-put");
@@ -2938,6 +3497,33 @@ mod frtb_drc_workstation_regressions {
                 .is_err()
             );
         };
+
+        // A finite gradient or symmetric Hessian can be stale even with
+        // every scalar aggregation and enclosure unchanged.
+        let mut r = valid_report.clone();
+        r.winner.as_mut().unwrap().objective.d1[0] += 1.;
+        expect_err(&prepared, &r);
+        let mut r = valid_report.clone();
+        r.winner.as_mut().unwrap().drc.total_rwa.d2[1][1] += 1.;
+        expect_err(&prepared, &r);
+        let mut r = valid_report.clone();
+        r.winner.as_mut().unwrap().sbm.low.total.d2[0][0] += 1.;
+        expect_err(&prepared, &r);
+        let mut r = valid_report.clone();
+        r.winner.as_mut().unwrap().drc.positions[0].maturity_weight = 2.;
+        expect_err(&prepared, &r);
+        let mut r = valid_report.clone();
+        let drc = &mut r.winner.as_mut().unwrap().drc;
+        drc.non_differentiable = !drc.non_differentiable;
+        expect_err(&prepared, &r);
+        let mut r = valid_report.clone();
+        let rank = &mut r.winner.as_mut().unwrap().decision.rank;
+        *rank = (*rank + 1) % r.full_cardinality;
+        expect_err(&prepared, &r);
+        let mut r = valid_report.clone();
+        r.priced_leaves = 0;
+        r.pruned_leaves = r.full_cardinality;
+        expect_err(&prepared, &r);
 
         // Tampered total_rwa (violates 12.5 * total_drc == total_rwa)
         let mut r = valid_report.clone();

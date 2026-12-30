@@ -10,9 +10,9 @@
 //! where $y_S(t) = \ln(S_t / F(0, t))$ and $F(0, t) = S_0 P_f^{\mathrm{CSA}}(0, t) / P_d(0, t)$.
 //! References: Piterbarg (2005), Clark (2011, Ch. 9), Andersen & Piterbarg (2010, Vol. 3 Ch. 16).
 
-use ql_ad::{Real, TapeScope, try_ift_lift_1d};
+use ql_ad::{Real, ScaledJetCoeff, TapeScope, sum_products, try_ift_lift_1d_iterated};
 use ql_curves::YieldTermStructure;
-use ql_math::ou_moments::{decay_moment2, decay_ratio, integrated_b_product};
+use ql_math::ou_moments::{b_difference_parts, decay_moment2, decay_ratio, integrated_b_product};
 use thiserror::Error;
 
 /// Typed failure contract for the 3-factor cross-currency hybrid engine.
@@ -161,12 +161,8 @@ impl<T: Real> PiecewiseVolSchedule<T> {
     /// Evaluates the piecewise-constant volatility at time $t \ge 0$.
     #[inline]
     pub fn value_at(&self, t: f64) -> T {
-        for (i, &tk) in self.times.iter().enumerate() {
-            if t <= tk + 1e-15 {
-                return self.values[i];
-            }
-        }
-        *self.values.last().unwrap()
+        let k = self.times.partition_point(|&tk| tk < t);
+        self.values[k.min(self.values.len() - 1)]
     }
 
     /// True if all primal volatilities are identically zero and carry no AD derivative lanes.
@@ -486,8 +482,7 @@ impl<T: Real> XccyHybrid3fModel<T> {
             let (s0, s1) = (w[0], w[1]);
             let tau = s1 - s0;
             let delta = t - s1;
-            let mid = 0.5 * (s0 + s1);
-            let sig = sched.value_at(mid);
+            let sig = sched.value_at(s1);
             let e2 = if delta > 0.0 {
                 (-a * (2.0 * delta)).exp()
             } else {
@@ -509,8 +504,7 @@ impl<T: Real> XccyHybrid3fModel<T> {
             let (s0, s1) = (w[0], w[1]);
             let tau = s1 - s0;
             let delta = t - s1;
-            let mid = 0.5 * (s0 + s1);
-            let sig = sched.value_at(mid);
+            let sig = sched.value_at(s1);
             let b_tau = Self::hw_b(a, tau);
             let term = if delta > 0.0 {
                 let e1 = (-a * delta).exp();
@@ -533,8 +527,7 @@ impl<T: Real> XccyHybrid3fModel<T> {
         let mut sum = T::zero();
         for w in pts.windows(2) {
             let (s0, s1) = (w[0], w[1]);
-            let mid = 0.5 * (s0 + s1);
-            let sig = sched.value_at(mid);
+            let sig = sched.value_at(s1);
             sum += sig * sig * int_b_product_interval(a, a, s0, s1, t);
         }
         sum * 0.5
@@ -676,7 +669,8 @@ impl<T: Real> XccyHybrid3fModel<T> {
                     "forward_fx requires finite t >= 0 and positive spot_fx",
                 ));
             }
-            let out = self.spot_fx * curves.foreign_csa_df(t)? / curves.domestic_df(t)?;
+            let foreign = curves.foreign_csa_df(t)?;
+            let out = crate::fx_forward_rate(self.spot_fx, curves.domestic_df(t)?, foreign);
             if !out.all_lanes_finite() || out.val() <= 0.0 {
                 return Err(XccyPrdc3fError::NonFiniteOutput);
             }
@@ -726,23 +720,17 @@ impl<T: Real> XccyHybrid3fModel<T> {
         let mut total = T::zero();
         for w in knots.windows(2) {
             let (s0, s1) = (w[0], w[1]);
-            let mid = 0.5 * (s0 + s1);
-            let sd = self.sigma_dom.value_at(mid);
-            let sf = self.sigma_for.value_at(mid);
-            let sx = self.sigma_fx.value_at(mid);
-            total += interval_3f_fx_variance(
+            total += FxVariance::interval(
                 s0,
                 s1,
                 cap_t,
                 self.a_dom,
-                sd,
+                self.sigma_dom.value_at(s1),
                 self.a_for,
-                sf,
-                sx,
-                self.rho_dom_for,
-                self.rho_dom_fx,
-                self.rho_for_fx,
-            );
+                self.sigma_for.value_at(s1),
+                [self.rho_dom_for, self.rho_dom_fx, self.rho_for_fx],
+            )
+            .value(self.sigma_fx.value_at(s1));
         }
         total
     }
@@ -752,12 +740,13 @@ impl<T: Real> XccyHybrid3fModel<T> {
         if cap_t <= 0.0 {
             return self.sigma_fx.value_at(0.0);
         }
-        let v = self.total_forward_fx_variance(cap_t);
-        if v.val() <= 0.0 {
-            T::zero()
-        } else {
-            (v / cap_t).sqrt()
+        if self.sigma_fx.values.len() == 1
+            && self.sigma_dom.is_identically_zero()
+            && self.sigma_for.is_identically_zero()
+        {
+            return self.sigma_fx.values[0];
         }
+        effective_vol(self.total_forward_fx_variance(cap_t), cap_t)
     }
 
     /// Lower-triangular Cholesky factor $L$ ($L L^\top = R$) of the $3\times 3$ correlation matrix
@@ -766,16 +755,19 @@ impl<T: Real> XccyHybrid3fModel<T> {
         let rdf = self.rho_dom_for;
         let rds = self.rho_dom_fx;
         let rfs = self.rho_for_fx;
-        let one_m_rdf2 = T::one() - rdf * rdf;
-        let (l22, l32) = if one_m_rdf2.val() > 1e-14 {
-            let l22 = one_m_rdf2.sqrt();
-            let l32 = (rfs - rdf * rds) / l22;
-            (l22, l32)
+        let residual = |r: T| (T::one() - r) * (T::one() + r);
+        let pivot = residual(rdf);
+        let (l22, l32, rem) = if pivot.val() > 0. {
+            // A small positive pivot can still carry an order-one FX loading.
+            let l22 = pivot.sqrt();
+            let unit = ScaledJetCoeff::from_f64(1.);
+            let num = sum_products(&[(unit, [rfs, T::one()]), (-unit, [rdf, rds])]);
+            let det = ql_math::correlation3_determinant(rdf, rds, rfs);
+            (l22, num / l22, det / pivot)
         } else {
-            (T::zero(), T::zero())
+            (T::zero(), T::zero(), residual(rds))
         };
-        let rem = T::one() - rds * rds - l32 * l32;
-        let l33 = if rem.val() > 1e-14 {
+        let l33 = if rem.val() > 0. {
             rem.sqrt()
         } else {
             T::zero()
@@ -808,8 +800,7 @@ pub fn validate_corr_3x3<T: Real>(
             "correlations must lie in [-1, 1]",
         ));
     }
-    let det = 1.0 + 2.0 * rdf * rds * rfs - rdf * rdf - rds * rds - rfs * rfs;
-    if det < -1e-12 {
+    if !ql_math::is_psd_correlation3(rdf, rds, rfs) {
         return Err(XccyPrdc3fError::InvalidCorrelation(
             "3x3 correlation matrix is not positive semidefinite",
         ));
@@ -857,33 +848,87 @@ pub(crate) fn int_b_product_interval<T: Real>(a: T, b: T, t1: f64, t2: f64, cap_
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn interval_3f_fx_variance<T: Real>(
-    t1: f64,
-    t2: f64,
-    cap_t: f64,
-    a_dom: T,
-    sigma_dom: T,
-    a_for: T,
-    sigma_for: T,
-    sigma_fx: T,
-    rho_dom_for: T,
-    rho_dom_fx: T,
-    rho_for_fx: T,
-) -> T {
-    let tau = t2 - t1;
-    let i1_d = int_b_interval(a_dom, t1, t2, cap_t);
-    let i1_f = int_b_interval(a_for, t1, t2, cap_t);
-    let i2_dd = int_b_product_interval(a_dom, a_dom, t1, t2, cap_t);
-    let i2_ff = int_b_product_interval(a_for, a_for, t1, t2, cap_t);
-    let i2_df = int_b_product_interval(a_dom, a_for, t1, t2, cap_t);
-    (sigma_fx * sigma_fx) * tau
-        + (sigma_dom * sigma_dom) * i2_dd
-        + (sigma_for * sigma_for) * i2_ff
-        + (rho_dom_fx * sigma_fx * sigma_dom) * i1_d * 2.0
-        - (rho_for_fx * sigma_fx * sigma_for) * i1_f * 2.0
-        - (rho_dom_for * sigma_dom * sigma_for) * i2_df * 2.0
+/// Integrated forward variance on one FX step, quadratic in its spot volatility.
+/// Bond loadings in the forward are +sigma_d B_d and -sigma_f B_f.
+pub(crate) struct FxVariance<T> {
+    duration: f64,
+    linear: T,
+    rates: T,
+}
+
+impl<T: Real> FxVariance<T> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn interval(
+        t1: f64,
+        t2: f64,
+        cap_t: f64,
+        a_dom: T,
+        sd: T,
+        a_for: T,
+        sf: T,
+        [rdf, rdx, rfx]: [T; 3],
+    ) -> Self {
+        let id = int_b_interval(a_dom, t1, t2, cap_t);
+        let ifor = int_b_interval(a_for, t1, t2, cap_t);
+        let idd = int_b_product_interval(a_dom, a_dom, t1, t2, cap_t);
+        let iff = int_b_product_interval(a_for, a_for, t1, t2, cap_t);
+        let idf = int_b_product_interval(a_dom, a_for, t1, t2, cap_t);
+        // Accumulate products before rounding so matched rate hedges cancel.
+        let w = ScaledJetCoeff::from_f64(1.);
+        let rates = sum_products(&[
+            (w, [sd, sd, idd, T::one()]),
+            (w, [sf, sf, iff, T::one()]),
+            (-w * 2., [rdf, sd, sf, idf]),
+        ]);
+        let duration = t2 - t1;
+        // Even exact product sums cannot recover the reversion spread once
+        // the three B integrals round separately. Use the G2 divided difference.
+        if rates.val() < 2e-5 * sd.val() * sf.val() * idf.val()
+            && (a_dom.val() != a_for.val()
+                || a_dom.has_nonzero_derivative_lanes()
+                || a_for.has_nonzero_derivative_lanes())
+        {
+            let exposure = |u| (0., (cap_t - t2) + u);
+            let (mean, p, r) = if a_dom.val() < a_for.val() {
+                b_difference_parts(a_dom, a_for, sd, sf, duration, exposure)
+            } else {
+                let (mean, p, r) = b_difference_parts(a_for, a_dom, sf, sd, duration, exposure);
+                (-mean, p, r)
+            };
+            let linear = sum_products(&[
+                (w, [rdx + rfx, mean, T::one()]),
+                (w, [rdx - rfx, sd, id]),
+                (w, [rdx - rfx, sf, ifor]),
+            ]);
+            return Self {
+                duration,
+                linear,
+                rates: p * p + r + (T::one() - rdf) * sd * sf * idf * 2.,
+            };
+        }
+        Self {
+            duration,
+            linear: sum_products(&[(w * 2., [rdx, sd, id]), (-w * 2., [rfx, sf, ifor])]),
+            rates,
+        }
+    }
+
+    pub(crate) fn value(&self, sx: T) -> T {
+        let unit = ScaledJetCoeff::from_f64(1.);
+        sum_products(&[
+            (unit * self.duration, [sx, sx]),
+            (unit, [self.linear, sx]),
+            (unit, [self.rates, T::one()]),
+        ])
+    }
+}
+
+pub(crate) fn effective_vol<T: Real>(variance: T, t: f64) -> T {
+    if variance.val() <= 0. {
+        T::zero()
+    } else {
+        (variance / t).sqrt()
+    }
 }
 
 pub(crate) fn merged_knots(schedules: &[&[f64]], cap_t: f64) -> Vec<f64> {
@@ -994,7 +1039,7 @@ pub fn calibrate_3f_xccy_fx_vols<T: Real>(
                 let tk = input.maturities[k];
                 let vk = input.atm_implied_vols[k].val();
                 let total_var = vk * vk * tk;
-                if total_var <= prev_var + 1e-15 {
+                if total_var <= prev_var {
                     return Err(XccyPrdc3fError::CalendarArbitrage(
                         "market ATM FX total variance must strictly increase with maturity",
                     ));
@@ -1006,84 +1051,65 @@ pub fn calibrate_3f_xccy_fx_vols<T: Real>(
         let mut sigma_fx_vals: Vec<T> = Vec::with_capacity(m);
         // Track exact lower-triangular IFT system: F_k(sigma_1..k; mkt_k) = 0.
         // J_sigma[k][j] = dF_k / d(sigma_S,j), and dF_k / d(mkt_k) = -2 * mkt_k * T_k.
-        let mut j_sigma = vec![vec![0.0; m]; m];
+        let mut j_sigma = vec![0.0; m];
         let mut jac = vec![vec![0.0; m]; m];
-
-        for k in 0..m {
-            let t_prev = if k == 0 { 0.0 } else { input.maturities[k - 1] };
-            let t_k = input.maturities[k];
-            let target_var = (input.atm_implied_vols[k] * input.atm_implied_vols[k]) * t_k;
-
-            // Accumulate exact variance from already-calibrated prior intervals j = 0..k.
-            let mut v_prev = T::zero();
-            for (j, &sig_j) in sigma_fx_vals.iter().enumerate() {
-                let s_lo = if j == 0 { 0.0 } else { input.maturities[j - 1] };
-                let s_hi = input.maturities[j];
-                let sub = sub_knots(
+        let mut start = 0.;
+        let partitions: Vec<_> = input
+            .maturities
+            .iter()
+            .map(|&end| {
+                let p = sub_knots(
                     &[&input.sigma_dom.times, &input.sigma_for.times],
-                    s_lo,
-                    s_hi,
+                    start,
+                    end,
                 );
-                let mut df_dsj = 0.0;
-                for w in sub.windows(2) {
-                    let (u0, u1) = (w[0], w[1]);
-                    let mid = 0.5 * (u0 + u1);
-                    let sd = input.sigma_dom.value_at(mid);
-                    let sf = input.sigma_for.value_at(mid);
-                    v_prev += interval_3f_fx_variance(
-                        u0,
-                        u1,
+                start = end;
+                p
+            })
+            .collect();
+
+        for (k, &t_k) in input.maturities.iter().enumerate() {
+            let target_var = (input.atm_implied_vols[k] * input.atm_implied_vols[k]) * t_k;
+            // Each prior step must use the current maturity's bond loadings.
+            let step = |knots: &[f64]| {
+                let mut v = FxVariance {
+                    duration: knots[knots.len() - 1] - knots[0],
+                    linear: T::zero(),
+                    rates: T::zero(),
+                };
+                for w in knots.windows(2) {
+                    let p = FxVariance::interval(
+                        w[0],
+                        w[1],
                         t_k,
                         input.a_dom,
-                        sd,
+                        input.sigma_dom.value_at(w[1]),
                         input.a_for,
-                        sf,
-                        sig_j,
-                        input.rho_dom_for,
-                        input.rho_dom_fx,
-                        input.rho_for_fx,
+                        input.sigma_for.value_at(w[1]),
+                        [input.rho_dom_for, input.rho_dom_fx, input.rho_for_fx],
                     );
-                    let i1_d = int_b_interval(input.a_dom.val(), u0, u1, t_k);
-                    let i1_f = int_b_interval(input.a_for.val(), u0, u1, t_k);
-                    df_dsj += 2.0 * sig_j.val() * (u1 - u0)
-                        + 2.0 * input.rho_dom_fx.val() * sd.val() * i1_d
-                        - 2.0 * input.rho_for_fx.val() * sf.val() * i1_f;
+                    v.linear += p.linear;
+                    v.rates += p.rates;
                 }
-                j_sigma[k][j] = df_dsj;
+                v
+            };
+            let mut v_prev = T::zero();
+            for (j, &sx) in sigma_fx_vals.iter().enumerate() {
+                let p = step(&partitions[j]);
+                v_prev += p.value(sx);
+                j_sigma[j] = (2. * p.duration).mul_add(sx.val(), p.linear.val());
             }
 
-            // Build quadratic coefficients on the active step (t_prev, t_k]:
-            // F_k(s) = A_k * s^2 + B_k * s + C_k = 0.
-            let sub_k = sub_knots(
-                &[&input.sigma_dom.times, &input.sigma_for.times],
-                t_prev,
-                t_k,
-            );
-            let a_coeff = T::from_f64(t_k - t_prev);
-            let mut b_coeff = T::zero();
-            let mut v_ir_k = T::zero();
-            for w in sub_k.windows(2) {
-                let (u0, u1) = (w[0], w[1]);
-                let mid = 0.5 * (u0 + u1);
-                let sd = input.sigma_dom.value_at(mid);
-                let sf = input.sigma_for.value_at(mid);
-                let i1_d = int_b_interval(input.a_dom, u0, u1, t_k);
-                let i1_f = int_b_interval(input.a_for, u0, u1, t_k);
-                let i2_dd = int_b_product_interval(input.a_dom, input.a_dom, u0, u1, t_k);
-                let i2_ff = int_b_product_interval(input.a_for, input.a_for, u0, u1, t_k);
-                let i2_df = int_b_product_interval(input.a_dom, input.a_for, u0, u1, t_k);
-                b_coeff +=
-                    (input.rho_dom_fx * sd) * i1_d * 2.0 - (input.rho_for_fx * sf) * i1_f * 2.0;
-                v_ir_k += (sd * sd) * i2_dd + (sf * sf) * i2_ff
-                    - (input.rho_dom_for * sd * sf) * i2_df * 2.0;
-            }
-            let c_coeff = v_prev + v_ir_k - target_var;
+            let p = step(&partitions[k]);
+            let a_coeff = T::from_f64(p.duration);
+            let b_coeff = p.linear;
+            let c_coeff = v_prev + p.rates - target_var;
 
             // Primal quadratic solve on the strictly positive-vega branch (F_k'(s*) > 0).
             let (av, bv, cv) = (a_coeff.val(), b_coeff.val(), c_coeff.val());
-            let disc = bv * bv - 4.0 * av * cv;
-            if !disc.is_finite() || disc <= 1e-18 * (bv * bv + 4.0 * av * target_var.val()).max(1.0)
-            {
+            let unit = ScaledJetCoeff::from_f64(1.);
+            let disc = sum_products(&[(unit, [bv, bv]), (-unit * 4., [av, cv])]);
+            if !disc.is_finite() || disc <= 0. {
                 return Err(XccyPrdc3fError::CalendarArbitrage(
                     "3F IR variance and prior FX variance exceed market ATM variance on step",
                 ));
@@ -1100,7 +1126,7 @@ pub fn calibrate_3f_xccy_fx_vols<T: Real>(
             } else {
                 (-bv + sqrt_disc) / (2.0 * av)
             };
-            if !s_star.is_finite() || s_star <= 1e-12 {
+            if !s_star.is_finite() || s_star <= 0. {
                 return Err(XccyPrdc3fError::CalendarArbitrage(
                     "calibrated 3F FX step volatility is non-positive",
                 ));
@@ -1108,7 +1134,7 @@ pub fn calibrate_3f_xccy_fx_vols<T: Real>(
             // One Newton polish in primal f64 for full 53-bit root accuracy.
             let res_p = av * s_star * s_star + bv * s_star + cv;
             let deriv_p = 2.0 * av * s_star + bv;
-            if deriv_p <= 1e-15 {
+            if !deriv_p.is_finite() || deriv_p <= 0. {
                 return Err(XccyPrdc3fError::CalibrationFailed(
                     "singular 3F FX step-vol Jacobian",
                 ));
@@ -1120,34 +1146,30 @@ pub fn calibrate_3f_xccy_fx_vols<T: Real>(
                 ));
             }
 
-            // Exact lower-triangular IFT lift into <T: Real> (exact for Dual, Dual2, and TapeVar).
-            let f_x = a_coeff * (2.0 * s_star) + b_coeff;
-            let f_xx = 2.0 * av;
-            let s_lifted = try_ift_lift_1d(
-                s_star,
-                |s| a_coeff * s * s + b_coeff * s + c_coeff,
-                f_x,
-                f_xx,
-            )
-            .map_err(|_| {
-                XccyPrdc3fError::CalibrationFailed("IFT lift failed for 3F FX step vol")
-            })?;
-
-            if !s_lifted.all_lanes_finite() {
-                return Err(XccyPrdc3fError::NonFiniteOutput);
+            let diag = 2.0 * av * s_star + bv;
+            if !diag.is_finite() || diag <= 0. {
+                return Err(XccyPrdc3fError::CalibrationFailed(
+                    "singular 3F FX step-vol Jacobian",
+                ));
             }
+            let s_lifted =
+                try_ift_lift_1d_iterated(s_star, diag, |s| a_coeff * s * s + b_coeff * s + c_coeff)
+                    .map_err(|_| {
+                        XccyPrdc3fError::CalibrationFailed("IFT lift failed for 3F FX step vol")
+                    })?;
             sigma_fx_vals.push(s_lifted);
 
             // Exact lower-triangular primal Jacobian d(sigma_S,k)/d(sigma_mkt,j) via forward sub.
-            let diag = 2.0 * av * s_star + bv;
-            j_sigma[k][k] = diag;
             let rhs_kk = 2.0 * input.atm_implied_vols[k].val() * t_k;
             for q in 0..=k {
                 let mut rhs = if q == k { rhs_kk } else { 0.0 };
                 for j in q..k {
-                    rhs -= j_sigma[k][j] * jac[j][q];
+                    rhs -= j_sigma[j] * jac[j][q];
                 }
                 jac[k][q] = rhs / diag;
+                if !jac[k][q].is_finite() {
+                    return Err(XccyPrdc3fError::NonFiniteOutput);
+                }
             }
         }
 
@@ -1184,25 +1206,20 @@ pub fn calibrate_3f_xccy_fx_vols<T: Real>(
     })
 }
 
-fn sub_knots(schedules: &[&[f64]], lo: f64, hi: f64) -> Vec<f64> {
-    if hi <= lo + 1e-15 {
+pub(super) fn sub_knots(schedules: &[&[f64]], lo: f64, hi: f64) -> Vec<f64> {
+    if hi <= lo {
         return vec![lo];
     }
     let mut pts = vec![lo];
     for sched in schedules {
         for &tk in *sched {
-            if tk > lo + 1e-15 && tk < hi - 1e-15 {
+            if tk > lo && tk < hi {
                 pts.push(tk);
             }
         }
     }
     pts.push(hi);
     pts.sort_by(|a, b| a.total_cmp(b));
-    let mut out = Vec::with_capacity(pts.len());
-    for p in pts {
-        if out.last().is_none_or(|&prev| p - prev > 1e-14) {
-            out.push(p);
-        }
-    }
-    out
+    pts.dedup();
+    pts
 }

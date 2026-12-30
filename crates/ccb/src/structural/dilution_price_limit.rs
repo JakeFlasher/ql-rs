@@ -225,71 +225,72 @@ pub struct BpsResetTrapResult {
     pub is_currently_broken_bps: bool,
 }
 
-// Normal Gauss-Hermite: orthonormal physicists' recurrence, then z = sqrt(2) x.
 fn normal_quadrature(n: usize) -> Result<Vec<(f64, f64)>, CbError> {
-    let mut roots = Vec::with_capacity(n.div_ceil(2));
-    let mut nodes = Vec::with_capacity(n);
-    let mut z = 0.0;
-    for i in 0..n.div_ceil(2) {
-        z = match i {
-            0 => (2.0 * n as f64 + 1.0).sqrt() - 1.85575 * (2.0 * n as f64 + 1.0).powf(-1.0 / 6.0),
-            1 => z - 1.14 * (n as f64).powf(0.426) / z,
-            2 => 1.86 * z - 0.86 * roots[0],
-            3 => 1.91 * z - 0.91 * roots[1],
-            _ => 2.0 * z - roots[i - 2],
-        };
-        let mut derivative = 0.0;
-        let mut converged = false;
-        for _ in 0..40 {
-            let mut p = std::f64::consts::PI.powf(-0.25);
-            let mut prev = 0.0;
-            for j in 1..=n {
-                let next =
-                    (2.0 / j as f64).sqrt() * z * p - ((j - 1) as f64 / j as f64).sqrt() * prev;
-                prev = p;
-                p = next;
-            }
-            derivative = (2.0 * n as f64).sqrt() * prev;
-            let change = p / derivative;
-            z -= change;
-            if change.abs() < 2e-14 {
-                converged = true;
-                break;
-            }
-        }
-        if !converged {
-            return Err(CbError::Solver("Gauss-Hermite root failed".into()));
-        }
-        roots.push(z);
-        let weight = 2.0 / (derivative * derivative * std::f64::consts::PI.sqrt());
-        nodes.push((std::f64::consts::SQRT_2 * z, weight));
-        if 2 * i + 1 < n {
-            nodes.push((-std::f64::consts::SQRT_2 * z, weight));
-        }
-    }
-    nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mass: f64 = nodes.iter().map(|x| x.1).sum();
-    for (_, w) in &mut nodes {
-        *w /= mass;
-    }
-    Ok(nodes)
+    let rule = ql_math::probabilist_gauss_hermite(n)
+        .map_err(|e| CbError::Solver(format!("Gauss-Hermite rule: {e}")))?;
+    let mass: f64 = rule.weights().iter().sum();
+    Ok(rule
+        .nodes()
+        .iter()
+        .zip(rule.weights())
+        .enumerate()
+        .map(|(i, (&z, &w))| {
+            // Preserve the exact central root at an exercise or trigger boundary.
+            (if i * 2 + 1 == n { 0.0 } else { z }, w / mass)
+        })
+        .collect())
 }
 
-fn clamped_moments(m: f64, v: f64, low: f64, high: f64) -> (f64, f64, f64) {
+struct ClampedMoments {
+    mean: f64,
+    down: f64,
+    up: f64,
+    interior_mass: f64,
+    interior_moment: f64,
+}
+
+fn clamped_moments(m: f64, v: f64, low: f64, high: f64) -> ClampedMoments {
     if v == 0.0 {
         let gross = m.exp();
-        return (
-            gross.clamp(low, high),
-            f64::from(gross <= low),
-            f64::from(gross >= high),
-        );
+        let interior_mass = f64::from(gross > low && gross < high);
+        return ClampedMoments {
+            mean: gross.clamp(low, high),
+            down: f64::from(gross <= low),
+            up: f64::from(gross >= high),
+            interior_mass,
+            interior_moment: gross * interior_mass,
+        };
     }
     let a = (low.ln() - m) / v;
     let b = (high.ln() - m) / v;
+    let width = (high.ln() - low.ln()) / v;
+    let interval = |left: f64, right: f64| {
+        if width < 0.01 {
+            ql_math::normal_cdf_increment(left, width)
+        } else if left > 0.0 {
+            norm_cdf(-left) - norm_cdf(-right)
+        } else {
+            norm_cdf(right) - norm_cdf(left)
+        }
+    };
     let down = norm_cdf(a);
     let up = norm_cdf(-b);
-    let middle = (m + 0.5 * v * v).exp() * (norm_cdf(b - v) - norm_cdf(a - v));
-    (low * down + middle + high * up, down, up)
+    // The full lognormal mean can overflow at the upper drift bracket even
+    // though its contribution between the two finite limits is bounded.
+    let log_scale = m + 0.5 * v * v;
+    let weighted_mass = interval(a - v, b - v);
+    let interior_moment = if log_scale > f64::MAX.ln() {
+        (log_scale + weighted_mass.ln()).exp()
+    } else {
+        log_scale.exp() * weighted_mass
+    };
+    ClampedMoments {
+        mean: low * down + interior_moment + high * up,
+        down,
+        up,
+        interior_mass: interval(a, b),
+        interior_moment,
+    }
 }
 
 fn limited_step(
@@ -318,7 +319,7 @@ fn limited_step(
             target.ln()
         } else {
             brent_solve(
-                |shift| clamped_moments(shift, v, low, high).0 - target,
+                |shift| clamped_moments(shift, v, low, high).mean - target,
                 low.ln() - 12.0 * v - v * v,
                 high.ln() + 12.0 * v,
                 2e-14,
@@ -327,8 +328,14 @@ fn limited_step(
             .map_err(|e| CbError::Solver(format!("clamped drift: {e}")))?
         };
     }
-    let (mean, down, up) = clamped_moments(m, v, low, high);
-    finite(&[m, mean, down, up])?;
+    let ClampedMoments {
+        mean,
+        down,
+        up,
+        interior_mass,
+        interior_moment,
+    } = clamped_moments(m, v, low, high);
+    finite(&[m, mean, down, up, interior_mass, interior_moment])?;
     let mut outcomes = Vec::with_capacity(gh.len() + 2);
     if down > 0.0 {
         outcomes.push(PriceLimitOutcome {
@@ -344,9 +351,8 @@ fn limited_step(
             limit_locked: true,
         });
     }
-    let interior_mass = (1.0 - down - up).max(0.0);
-    if interior_mass > 1e-15 {
-        let interior_mean = ((mean - low * down - high * up) / interior_mass).clamp(low, high);
+    if interior_mass > 0.0 {
+        let interior_mean = (interior_moment / interior_mass).clamp(low, high);
         let start = outcomes.len();
         for &(z, w) in gh {
             let gross_return = (m + v * z).exp();
@@ -376,14 +382,15 @@ fn limited_step(
             for x in &mut outcomes[start..] {
                 x.probability *= interior_mass / mass;
                 x.gross_return = if discrete_mean < interior_mean {
-                    x.gross_return
-                        + (high - x.gross_return) * (interior_mean - discrete_mean)
-                            / (high - discrete_mean)
+                    let weight = (interior_mean - discrete_mean) / (high - discrete_mean);
+                    x.gross_return + (high - x.gross_return) * weight
                 } else if discrete_mean > interior_mean {
-                    low + (x.gross_return - low) * (interior_mean - low) / (discrete_mean - low)
+                    let weight = (interior_mean - low) / (discrete_mean - low);
+                    low + (x.gross_return - low) * weight
                 } else {
                     x.gross_return
-                };
+                }
+                .clamp(low, high);
             }
         }
     }
@@ -618,10 +625,7 @@ struct Branches {
 impl Counters {
     fn new(contract: &ResolvedConvertibleBond) -> Result<Self, CbError> {
         let mut entries: Vec<Counter> = Vec::new();
-        for event in &contract.event_book.events {
-            if event.date < contract.valuation_date {
-                continue;
-            }
+        for event in contract.live_events() {
             let (rule, kind) = match event.kind {
                 EventKind::IssuerCall { trigger, .. } => (trigger, 0),
                 EventKind::HolderPut { trigger, .. } => (trigger, 1),
@@ -773,11 +777,13 @@ impl Value {
     }
 }
 
-struct Point {
+struct Point<'a> {
     date: Date,
+    events: &'a [crate::events::ResolvedEvent],
     time: f64,
     strike: f64,
     principal: f64,
+    conversion_accrual: f64,
     common_cash: f64,
     final_redemption: f64,
     shares_scale: f64,
@@ -786,7 +792,7 @@ struct Point {
 struct Grid<'a> {
     contract: &'a ResolvedConvertibleBond,
     market: &'a ConvertibleMarketSnapshot,
-    points: Vec<Point>,
+    points: Vec<Point<'a>>,
     spots: Vec<f64>,
     counters: Counters,
     observation_counts: Vec<Vec<usize>>,
@@ -867,14 +873,7 @@ impl<'a> Grid<'a> {
                 .map(|i| business_dates[i * (business_dates.len() - 1) / steps])
                 .collect();
         }
-        dates.extend(
-            contract
-                .event_book
-                .events
-                .iter()
-                .filter(|e| e.date >= contract.valuation_date)
-                .map(|e| e.date),
-        );
+        dates.extend(contract.live_events().iter().map(|e| e.date));
         for d in [
             contract.spec.spec.conversion.window_start,
             contract.spec.spec.conversion.window_end,
@@ -935,7 +934,7 @@ impl<'a> Grid<'a> {
         // Resolution may have been performed without historical replay on a
         // reset decision date. Carry an unconditional root reset forward too.
         let mut anchored = contract.clone();
-        for event in contract.events_on(contract.valuation_date) {
+        for event in contract.live_events_on(contract.valuation_date) {
             if let EventKind::Reset {
                 price,
                 trigger: None,
@@ -974,13 +973,15 @@ impl<'a> Grid<'a> {
             high = high.max(path_spot);
             let time = (date - contract.valuation_date) as f64 / 365.0;
             let principal = contract.outstanding_principal_after_events_at(time);
-            let events = contract.events_on(date);
+            let conversion_accrual = contract.conversion_accrual(date);
+            let events = contract.live_events_on(date);
             let common_cash = crate::resolve::common_due_cash(contract, events);
             let final_redemption = crate::resolve::final_redemption_cash(contract, events);
             let strike = conversion_terms_at(&anchored, Some(date), true).0;
             finite(&[
                 strike,
                 principal,
+                conversion_accrual,
                 common_cash,
                 final_redemption,
                 shares_scale,
@@ -992,9 +993,11 @@ impl<'a> Grid<'a> {
             }
             points.push(Point {
                 date,
+                events,
                 time,
                 strike,
                 principal,
+                conversion_accrual,
                 common_cash,
                 final_redemption,
                 shares_scale,
@@ -1047,7 +1050,7 @@ impl<'a> Grid<'a> {
             .map(|point| {
                 let mut actions = Vec::new();
                 let mut has_dividend = false;
-                for event in contract.events_on(point.date) {
+                for event in point.events {
                     let action = match &event.kind {
                         EventKind::CorporateAction(action) => Some(action.clone()),
                         EventKind::Dividend => Some(CorporateAction::Dividend {
@@ -1095,17 +1098,39 @@ impl<'a> Grid<'a> {
         })
     }
 
-    fn corporate_transition(&self, index: usize, mut spot: f64, mut strike: f64) -> (f64, f64) {
+    fn corporate_strike(&self, index: usize, mut strike: f64) -> f64 {
         let mut ratio = self.contract.spec.spec.face_per_unit / strike;
+        for action in &self.corporate_actions[index].0 {
+            apply_corporate_action_terms(&self.contract.spec, &mut strike, &mut ratio, action);
+        }
+        strike
+    }
+
+    fn corporate_spot(&self, index: usize, mut spot: f64) -> f64 {
         let (actions, dividends) = &self.corporate_actions[index];
         for action in actions {
             spot = corporate_action_spot(spot, action);
-            apply_corporate_action_terms(&self.contract.spec, &mut strike, &mut ratio, action);
         }
         for amount in dividends {
             spot = (spot - amount).max(0.0);
         }
-        (spot, strike)
+        spot
+    }
+
+    fn adjusted_limit_carry(
+        &self,
+        index: usize,
+        spot: f64,
+        carry: f64,
+        dt: f64,
+    ) -> Option<(f64, f64)> {
+        let (actions, dividends) = &self.corporate_actions[index];
+        if actions.is_empty() && dividends.is_empty() {
+            return None;
+        }
+        let reference = self.corporate_spot(index, spot);
+        let expected = self.corporate_spot(index, spot * (carry * dt).exp());
+        (reference > 0.0 && expected > 0.0).then(|| (reference, (expected / reference).ln() / dt))
     }
 }
 
@@ -1279,20 +1304,7 @@ impl Scenario<'_> {
             * self.effective_spot(point, spot, feature)
             * (1.0 - haircut);
         let mut v = Value::shares(parity, hit);
-        if grid.contract.spec.spec.conversion.accrued_interest
-            || grid
-                .contract
-                .spec
-                .spec
-                .conversion_settlement
-                .accrued_interest_on_conversion
-        {
-            v.cash = crate::cashflows::exercise_accrued_amount(
-                &grid.contract.coupons,
-                point.date,
-                grid.contract.spec.spec.face_per_unit,
-            );
-        }
+        v.cash = point.conversion_accrual;
         v
     }
 }
@@ -1308,7 +1320,7 @@ fn apply_exercise(
     counter: usize,
     lock: usize,
 ) -> Value {
-    let events = grid.contract.events_on(point.date);
+    let events = point.events;
     let small = scenario.small_call
         && scenario.balance.is_some_and(|c| {
             c.small_balance_threshold > 0.0 && feature < c.small_balance_threshold
@@ -1453,7 +1465,7 @@ fn apply_resets(
     if matches!(scenario.reset, ResetMode::Disabled) {
         return Ok(());
     }
-    for event in grid.contract.events_on(point.date).iter().rev() {
+    for event in point.events.iter().rev() {
         let EventKind::Reset { price, trigger, .. } = event.kind else {
             continue;
         };
@@ -1578,10 +1590,7 @@ fn rollback(
     }
     let gh = normal_quadrature(quadrature_nodes)?;
     let patterns = 1 << grid.counters.entries.len();
-    let recovery = grid
-        .market
-        .credit_recovery
-        .unwrap_or(grid.contract.spec.spec.default_terms.recovery_rate);
+    let recovery = grid.contract.effective_recovery_rate(grid.market);
     let mut next = vec![Value::default(); cells];
     let mut current = next.clone();
     let mut reset_scratch = if matches!(scenario.axis, Axis::Strike(_)) {
@@ -1600,10 +1609,9 @@ fn rollback(
             let r = -discount.ln() / dt;
             let borrow = interval_borrow_rate(grid.market, point.time, future.time)?;
             let carry = r - borrow;
-            let survival = grid.market.survival_probability(future.time)
-                / grid.market.survival_probability(point.time);
-            let cash_discount = discount * survival.powf(1.0 - recovery);
-            finite(&[discount, cash_discount, carry])?;
+            let hazard = grid.market.average_hazard_rate(point.time, future.time);
+            let cash_discount = discount * (-hazard * (1.0 - recovery) * dt).exp();
+            finite(&[discount, cash_discount, carry, hazard])?;
             let outcomes = if let Some(config) = scenario.limits {
                 limited_step(carry, grid.sigma, dt, config, &gh)?.outcomes
             } else {
@@ -1614,6 +1622,7 @@ fn rollback(
                 .transitions(future.date, &grid.observation_counts[i]);
             for (f, &feature) in feature_nodes.iter().enumerate() {
                 let strike = scenario.strike(point, feature);
+                let next_strike = grid.corporate_strike(i + 1, strike);
                 for (s, &spot) in grid.spots.iter().enumerate() {
                     let next_feature = if let Some(config) = scenario.balance {
                         let parity = grid.ratio_scale * point.principal / strike
@@ -1633,43 +1642,30 @@ fn rollback(
                     // the resulting capital separately in effective_spot.
                     let capital_per_share =
                         scenario.conversion_capital_per_share(point, feature, next_feature);
-                    let reference = grid.corporate_transition(i + 1, spot, strike).0;
-                    let expected = grid
-                        .corporate_transition(
-                            i + 1,
-                            spot * (carry * dt).exp() + capital_per_share,
-                            strike,
-                        )
-                        .0;
-                    let limited = if let Some(config) = scenario.limits {
-                        if reference > 0.0 && expected > 0.0 {
-                            Some(
-                                limited_step(
-                                    (expected / reference).ln() / dt,
-                                    grid.sigma,
-                                    dt,
-                                    config,
-                                    &gh,
-                                )?
-                                .outcomes,
-                            )
-                        } else {
-                            None
-                        }
+                    let adjusted = if let Some(config) = scenario.limits
+                        && let Some((reference, adjusted_carry)) =
+                            grid.adjusted_limit_carry(i + 1, spot, carry, dt)
+                    {
+                        Some((
+                            reference,
+                            limited_step(adjusted_carry, grid.sigma, dt, config, &gh)?,
+                        ))
                     } else {
                         None
                     };
-                    let node_outcomes = limited.as_ref().unwrap_or(&outcomes);
+                    let node_outcomes = adjusted
+                        .as_ref()
+                        .map_or(&outcomes, |(_, step)| &step.outcomes);
                     jumps.clear();
                     jumps.extend(node_outcomes.iter().map(|outcome| {
-                        let (mut next_spot, next_strike) = grid.corporate_transition(
-                            i + 1,
-                            spot * outcome.gross_return + capital_per_share,
-                            strike,
-                        );
-                        if limited.is_some() {
-                            next_spot = reference * outcome.gross_return;
-                        }
+                        let next_spot = if let Some((reference, _)) = &adjusted {
+                            reference * outcome.gross_return
+                        } else {
+                            grid.corporate_spot(
+                                i + 1,
+                                spot * outcome.gross_return + capital_per_share,
+                            )
+                        };
                         let (target, trigger_strike) = if matches!(scenario.axis, Axis::Strike(_)) {
                             (next_strike, next_strike)
                         } else {
@@ -1753,14 +1749,17 @@ fn rollback(
         bracket(&grid.spots, grid.market.spot),
         0,
     );
-    finite(&[value.cash, value.equity, value.hit])?;
+    finite(&[value.cash, value.equity, value.hit, value.total()])?;
     Ok(value)
 }
 
 fn strike_axis(grid: &Grid<'_>, bps: Option<&BpsResetTrapConfig>) -> Axis {
-    if !grid.contract.event_book.events.iter().any(|e| {
-        e.date >= grid.contract.valuation_date && matches!(e.kind, EventKind::Reset { .. })
-    }) {
+    if !grid
+        .contract
+        .live_events()
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::Reset { .. }))
+    {
         return Axis::Single;
     }
     let mut strikes: Vec<_> = grid.points.iter().map(|p| p.strike).collect();
@@ -1869,15 +1868,14 @@ pub fn price_cb_with_dilution_and_small_balance_call(
             "invalid dilution, issue balance, attrition or tree grid",
         ));
     }
-    if contract.event_book.events.iter().any(|e| {
-        e.date >= contract.valuation_date
-            && matches!(
-                e.kind,
-                EventKind::Reset {
-                    trigger: Some(_),
-                    ..
-                }
-            )
+    if contract.live_events().iter().any(|e| {
+        matches!(
+            e.kind,
+            EventKind::Reset {
+                trigger: Some(_),
+                ..
+            }
+        )
     }) || contract.spec.spec.corporate_actions.iter().any(|a| {
         a.date() > contract.valuation_date && matches!(a, CorporateAction::PartialRedemption { .. })
     }) {
@@ -1910,7 +1908,9 @@ pub fn price_cb_with_dilution_and_small_balance_call(
             / point.shares_scale])?;
     }
     let mut balances: Vec<_> = (0..config.balance_buckets)
-        .map(|i| config.current_remaining_notional * i as f64 / (config.balance_buckets - 1) as f64)
+        .map(|i| {
+            config.current_remaining_notional * (i as f64 / (config.balance_buckets - 1) as f64)
+        })
         .collect();
     if config.small_balance_threshold > 0.0
         && config.small_balance_threshold <= config.current_remaining_notional
@@ -1951,8 +1951,8 @@ pub fn price_cb_with_dilution_and_small_balance_call(
         effective_dilution_ratio,
         small_balance_already_active: config.small_balance_threshold > 0.0
             && config.current_remaining_notional < config.small_balance_threshold
-            && contract
-                .events_on(contract.valuation_date)
+            && grid.points[0]
+                .events
                 .iter()
                 .any(|e| matches!(e.kind, EventKind::IssuerCall { .. })),
     })
@@ -1985,7 +1985,11 @@ pub fn price_cb_with_daily_price_limits(
         let dt = next.time;
         let r = -(market.discount_factor(dt) / market.discount_factor(0.0)).ln() / dt;
         let borrow = interval_borrow_rate(market, 0.0, dt)?;
-        let step = config.one_step_transition(r, borrow, grid.sigma, dt)?;
+        let carry = r - borrow;
+        let adjusted = grid
+            .adjusted_limit_carry(1, market.spot, carry, dt)
+            .map_or(carry, |(_, rate)| rate);
+        let step = config.one_step_transition(adjusted, 0.0, grid.sigma, dt)?;
         (step.limit_up_probability, step.limit_down_probability)
     } else {
         (0.0, 0.0)
@@ -2067,16 +2071,13 @@ pub fn evaluate_cb_bps_reset_trap(
             )?);
         }
     }
-    let put = contract
-        .events_on(contract.valuation_date)
-        .iter()
-        .any(|e| match e.kind {
-            EventKind::HolderPut { price, trigger, .. } => {
-                grid.counters.active(trigger, grid.counters.seed)
-                    && (constrained - price).abs() < 1e-8
-            }
-            _ => false,
-        });
+    let put = point.events.iter().any(|e| match e.kind {
+        EventKind::HolderPut { price, trigger, .. } => {
+            grid.counters.active(trigger, grid.counters.seed)
+                && (constrained - (price + point.common_cash)).abs() < 1e-8
+        }
+        _ => false,
+    });
     finite(&[floor, constrained, unconstrained, no_reset])?;
     Ok(BpsResetTrapResult {
         bps_constrained_price: constrained,

@@ -2,7 +2,7 @@
 //! in actual option time and swap length. An ATM matrix does not infer a strike smile.
 use crate::swaption_grid::SwaptionGrid;
 use crate::{OptionletModel, SwaptionVolQuote};
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Period, TimeError};
 use thiserror::Error;
 
@@ -138,6 +138,22 @@ impl<T: Real> DatedSwaptionVolMatrix<T> {
         &self.grid.lengths
     }
 
+    pub(crate) fn exercise_time(
+        &self,
+        exercise: Date,
+        allow_extrapolation: bool,
+    ) -> Result<f64, SwaptionMatrixError> {
+        if exercise < self.reference
+            || (!allow_extrapolation && exercise > self.grid.expiries[self.grid.expiries.len() - 1])
+        {
+            return Err(SwaptionMatrixError::OutOfRange);
+        }
+        Ok(ql_curves::curve_time(&self.clock, self.reference, exercise))
+    }
+
+    /// The local curve clock fixes time zero at the reference date.
+    /// QuantLib's native timeFromReference counts a day there under
+    /// inclusive Actual/360. Later dates keep the full contractual count.
     pub fn quote(
         &self,
         exercise: Date,
@@ -145,14 +161,8 @@ impl<T: Real> DatedSwaptionVolMatrix<T> {
         effective_strike: T,
         allow_extrapolation: bool,
     ) -> Result<SwaptionVolQuote<T>, SwaptionMatrixError> {
-        if exercise < self.reference
-            || (!allow_extrapolation && exercise > self.grid.expiries[self.grid.expiries.len() - 1])
-        {
-            return Err(SwaptionMatrixError::OutOfRange);
-        }
         self.quote_at_time(
-            self.clock
-                .year_fraction(self.reference, exercise, None, None),
+            self.exercise_time(exercise, allow_extrapolation)?,
             swap_length,
             effective_strike,
             allow_extrapolation,
@@ -168,26 +178,30 @@ impl<T: Real> DatedSwaptionVolMatrix<T> {
         effective_strike: T,
         allow_extrapolation: bool,
     ) -> Result<SwaptionVolQuote<T>, SwaptionMatrixError> {
-        if !effective_strike.all_lanes_finite() {
-            return Err(SwaptionMatrixError::OutOfRange);
-        }
-        self.grid.check_domain(t, length, allow_extrapolation)?;
-        let cell = self.grid.cell(t, length, self.flat_extrapolation);
-        let interpolate = |rows: &[Vec<T>]| {
-            let q = cell.interpolate(rows);
-            if q.all_lanes_finite() && q.val() >= 0. {
-                Ok(q)
-            } else {
-                Err(SwaptionMatrixError::InvalidValue)
+        TapeScope::rollback_on_err(|| {
+            if !effective_strike.all_lanes_finite() {
+                return Err(SwaptionMatrixError::OutOfRange);
             }
-        };
-        let volatility = interpolate(&self.annual_vols)?;
-        let model = match &self.regime {
-            SwaptionMatrixRegime::Normal => OptionletModel::Normal,
-            SwaptionMatrixRegime::ShiftedLognormal { shifts } => OptionletModel::ShiftedLognormal {
-                shift: interpolate(shifts)?,
-            },
-        };
-        Ok(SwaptionVolQuote { volatility, model })
+            self.grid.check_domain(t, length, allow_extrapolation)?;
+            let cell = self.grid.cell(t, length, self.flat_extrapolation);
+            let interpolate = |rows: &[Vec<T>]| {
+                let q = cell.interpolate(rows);
+                if q.all_lanes_finite() && q.val() >= 0. {
+                    Ok(q)
+                } else {
+                    Err(SwaptionMatrixError::InvalidValue)
+                }
+            };
+            let volatility = interpolate(&self.annual_vols)?;
+            let model = match &self.regime {
+                SwaptionMatrixRegime::Normal => OptionletModel::Normal,
+                SwaptionMatrixRegime::ShiftedLognormal { shifts } => {
+                    OptionletModel::ShiftedLognormal {
+                        shift: interpolate(shifts)?,
+                    }
+                }
+            };
+            Ok(SwaptionVolQuote { volatility, model })
+        })
     }
 }

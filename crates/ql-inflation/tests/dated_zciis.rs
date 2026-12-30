@@ -132,7 +132,10 @@ fn unequal_cash_dates_reprice_at_discounted_growth_not_nominal_cpi_yield() {
     );
     near(opposite.npv.val, -2. * v.npv.val, 1e-10);
     near(opposite.fixed_leg_bps.val, -2. * v.fixed_leg_bps.val, 1e-10);
-    assert_eq!(opposite.fair_fixed_rate, Some(fair));
+    assert_eq!(
+        opposite.fair_fixed_rate.unwrap().into_parts(),
+        fair.into_parts()
+    );
 }
 #[test]
 fn settlement_reports_only_owned_cash_and_does_not_request_expired_cpi() {
@@ -270,5 +273,339 @@ fn dated_zciis_price_err_rolls_back_tape_scope() {
     assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
     if let Some(mut tape) = guard.stop() {
         tape.clear();
+    }
+}
+
+#[test]
+fn zciis_growth_retains_an_adjacent_cpi_change_with_a_large_face() {
+    let as_of = d(2025, 1, 1);
+    let pay = d(2025, 1, 2);
+    let idx = MonthlyCpiIndex::uk_rpi();
+    for level in [100_f64.next_down(), 100_f64.next_up()] {
+        let prints =
+            MonthlyCpiHistory::try_new(&idx, vec![(d(2023, 10, 1), 100.), (d(2024, 10, 1), level)])
+                .unwrap();
+        let z = DatedZciis::resolve(
+            idx.clone(),
+            DatedZciisTerms {
+                side: ZciisSide::PayFixed,
+                notional: 1e16,
+                start: d(2024, 1, 1),
+                maturity: as_of,
+                fixed_payment: pay,
+                inflation_payment: pay,
+                day_counter: Dc::Act365Fixed,
+                observation_lag_months: 3,
+                interpolation: Flat,
+            },
+        )
+        .unwrap();
+        let value = |k| {
+            z.price(
+                as_of,
+                &prints,
+                &FlatForwardCurve::new(as_of, 0.),
+                &Dc::Act365Fixed,
+                SwapValuationDates::at(as_of),
+                k,
+                |_| Err::<f64, _>(E::InvalidValue),
+            )
+            .unwrap()
+        };
+        let v = value(0.);
+        near(v.npv, (level - 100.) * 1e14, 1e-14);
+        near(value(v.fair_fixed_rate.unwrap()).npv, 0., 1e-14);
+    }
+}
+
+fn fixed_growth_fixture(
+    years: i32,
+    face: f64,
+    end: f64,
+) -> (DatedZciis, MonthlyCpiHistory, ql_time::Date) {
+    let idx = MonthlyCpiIndex::us_cpi();
+    let now = d(2025, 1, 2);
+    let pay = d(2025, 1, 3);
+    let h = MonthlyCpiHistory::try_new(
+        &idx,
+        vec![(d(2024 - years, 10, 1), 1.), (d(2024, 10, 1), end)],
+    )
+    .unwrap();
+    let swap = DatedZciis::resolve(
+        idx,
+        DatedZciisTerms {
+            side: ZciisSide::PayFixed,
+            notional: face,
+            start: d(2025 - years, 1, 1),
+            maturity: d(2025, 1, 1),
+            fixed_payment: pay,
+            inflation_payment: pay,
+            day_counter: Dc::Thirty360Euro,
+            observation_lag_months: 3,
+            interpolation: Flat,
+        },
+    )
+    .unwrap();
+    (swap, h, now)
+}
+
+#[test]
+fn annual_growth_bump_is_linear_in_discount_and_independent_of_coupon() {
+    use ql_ad::Dual2;
+    let (swap, h, now) = fixed_growth_fixture(1, 1e20, 1e-8);
+    let curve = FlatForwardCurve::new(now, Dual2::<2>::variable(0., 1));
+    for r in [(-1_f64).next_up(), 0.01, 1e-19] {
+        let v = swap
+            .price(
+                now,
+                &h,
+                &curve,
+                &Dc::Act365Fixed,
+                SwapValuationDates::at(now),
+                Dual2::variable(r, 0),
+                |_| Err::<_, E>(E::InvalidValue),
+            )
+            .unwrap();
+        let bump = -1e16;
+        assert_eq!(v.fixed_leg_bps.val, bump);
+        assert_eq!(v.fixed_leg_bps.d1[0], 0.);
+        assert_eq!(v.fixed_leg_bps.d2[0][0], 0.);
+        assert_eq!(v.fixed_leg_bps.d2[0][1], 0.);
+        near(v.fixed_leg_bps.d1[1] / bump, -1. / 365., 1e-15);
+        assert_eq!(v.fixed_leg_npv.d1[0], -1e20);
+        if r < 0. {
+            let expected = (1e-8 - (1. + r)) * 1e20;
+            near(v.npv.val / expected, 1., 2e-15);
+        }
+    }
+}
+
+#[test]
+fn severe_deflation_nets_gross_payments_before_scaling_both_legs() {
+    use ql_ad::Dual2;
+    for (years, r, gross) in [(3, -0.99999, 1.5e-15), (10, -0.99, 2e-20)] {
+        let (swap, h, now) = fixed_growth_fixture(years, 1e20, gross);
+        let curve = FlatForwardCurve::new(now, Dual2::<1>::from_value(0.));
+        let v = swap
+            .price(
+                now,
+                &h,
+                &curve,
+                &Dc::Act365Fixed,
+                SwapValuationDates::at(now),
+                Dual2::variable(r, 0),
+                |_| Err::<_, E>(E::InvalidValue),
+            )
+            .unwrap();
+        let g = 1. + r;
+        let n = f64::from(years);
+        let expected = (gross - g.powi(years)) * 1e20;
+        near(v.npv.val / expected, 1., 4e-14);
+        near(v.npv.d1[0] / (-n * g.powi(years - 1) * 1e20), 1., 4e-14);
+        near(
+            v.npv.d2[0][0] / (-n * (n - 1.) * g.powi(years - 2) * 1e20),
+            1.,
+            4e-14,
+        );
+        near(
+            v.fair_fixed_rate.unwrap().val,
+            gross.powf(1. / n) - 1.,
+            2e-15,
+        );
+    }
+}
+
+#[test]
+fn annual_growth_retains_notional_and_discount_in_a_single_scale() {
+    let (swap, h, now) = fixed_growth_fixture(1, 1e308, 1.001);
+    let curve = FlatForwardCurve::new(now, -2_f64.ln() * 365.);
+    let v = swap
+        .price(
+            now,
+            &h,
+            &curve,
+            &Dc::Act365Fixed,
+            SwapValuationDates::at(now),
+            0.002,
+            |_| Err::<_, E>(E::InvalidValue),
+        )
+        .unwrap();
+    near(v.fixed_leg_npv / (-4e305), 1., 1e-14);
+    near(v.fixed_leg_bps / (-2e304), 1., 1e-14);
+    near(v.npv / (2e305 * ((1.001 - 1.) * 1e3 - 2.)), 1., 1e-14);
+}
+
+#[test]
+fn long_compounding_can_be_finite_in_discounted_cash_even_when_gross_overflows() {
+    let (swap, h, now) = fixed_growth_fixture(10, 1e-120, 1.);
+    let v = swap
+        .price(
+            now,
+            &h,
+            &FlatForwardCurve::new(now, 0.),
+            &Dc::Act365Fixed,
+            SwapValuationDates::at(now),
+            1e40,
+            |_| Err::<_, E>(E::InvalidValue),
+        )
+        .unwrap();
+    // g^10 is about 1e400. The exact bump's leading term is 10 h g^9.
+    near(v.fixed_leg_npv / (-1e280), 1., 5e-14);
+    near(v.fixed_leg_bps / (-1e237), 1., 5e-14);
+    near(v.npv / v.fixed_leg_npv, 1., 1e-15);
+}
+
+#[test]
+fn annualized_fair_rate_is_finite_after_rescaling_unequal_cash_dates() {
+    struct Discount;
+    impl ql_curves::YieldTermStructure for Discount {
+        fn reference_date(&self) -> ql_time::Date {
+            d(2025, 1, 2)
+        }
+        fn discount_factor(&self, t: f64) -> f64 {
+            if t == 0. {
+                1.
+            } else if t < 1.5 / 365. {
+                1e-300
+            } else {
+                1e10
+            }
+        }
+        fn zero_rate(&self, t: f64) -> f64 {
+            if t == 0. {
+                0.
+            } else {
+                -self.discount_factor(t).ln() / t
+            }
+        }
+        fn instantaneous_forward(&self, t: f64) -> f64 {
+            self.zero_rate(t)
+        }
+    }
+    let (_, h, now) = fixed_growth_fixture(10, 1e-40, 2.);
+    let swap = DatedZciis::resolve(
+        h.index().clone(),
+        DatedZciisTerms {
+            side: ZciisSide::PayFixed,
+            notional: 1e-40,
+            start: d(2015, 1, 1),
+            maturity: d(2025, 1, 1),
+            fixed_payment: d(2025, 1, 3),
+            inflation_payment: d(2025, 1, 4),
+            day_counter: Dc::Thirty360Euro,
+            observation_lag_months: 3,
+            interpolation: Flat,
+        },
+    )
+    .unwrap();
+    // The total growth relative to fixed payment is 1e310.
+    // The annual quote and both leg values are representable.
+    let price = |k| {
+        swap.price(
+            now,
+            &h,
+            &Discount,
+            &Dc::Act365Fixed,
+            SwapValuationDates::at(now),
+            k,
+            |_| Err::<_, E>(E::InvalidValue),
+        )
+        .unwrap()
+    };
+    let v = price(0.);
+    let fair = v.fair_fixed_rate.unwrap();
+    near(fair / 1e31, 1., 2e-14);
+    near(v.npv / 1e-30, 1., 1e-14);
+    near(price(fair).npv / v.npv, 0., 2e-13);
+}
+
+#[test]
+fn compounded_cash_keeps_the_annual_rate_curvature_after_scaling() {
+    use ql_ad::Dual2;
+    for (years, k, face, pv, delta, gamma) in [
+        (2, 1e200, 1e-150, -1e250, -2e50, -2e-150),
+        (2, 1e308, 1e-310, -1e306, -2e-2, -2e-310),
+        (3, 1e170, 1e-250, -1e260, -3e90, -6e-80),
+    ] {
+        let (swap, h, now) = fixed_growth_fixture(years, face, 1.);
+        let curve = FlatForwardCurve::new(now, Dual2::<1>::from_value(0.));
+        let v = swap
+            .price(
+                now,
+                &h,
+                &curve,
+                &Dc::Act365Fixed,
+                SwapValuationDates::at(now),
+                Dual2::variable(k, 0),
+                |_| Err::<_, E>(E::InvalidValue),
+            )
+            .unwrap();
+        near(v.npv.val / pv, 1., 2e-13);
+        near(v.npv.d1[0] / delta, 1., 2e-13);
+        near(v.npv.d2[0][0] / gamma, 1., 2e-13);
+        near(v.fixed_leg_bps.val / (delta * 1e-4), 1., 2e-13);
+        if years == 3 {
+            near(v.fixed_leg_bps.d1[0] / (-6e-84), 1., 2e-13);
+            near(v.fixed_leg_bps.d2[0][0] / (-6e-254), 1., 2e-13);
+        }
+    }
+}
+
+#[test]
+fn compounded_cash_keeps_the_cubic_risk_and_exact_bump_of_nested_jets() {
+    use ql_ad::{Dual2, Jet1};
+    type J = Jet1<Dual2<1>>;
+    let (swap, h, now) = fixed_growth_fixture(3, 1e-250, 1.);
+    let curve = FlatForwardCurve::new(now, J::constant(Dual2::from_value(0.)));
+    let v = swap
+        .price(
+            now,
+            &h,
+            &curve,
+            &Dc::Act365Fixed,
+            SwapValuationDates::at(now),
+            J::variable(Dual2::variable(1e150, 0)),
+            |_| Err::<_, E>(E::InvalidValue),
+        )
+        .unwrap();
+    // N times the third derivative of (1+k)^3 is 6N.
+    near(v.npv.dv.d2[0][0] / (-6e-250), 1., 2e-15);
+    near(v.fixed_leg_bps.v.val / (-3e46), 1., 2e-15);
+    near(v.fixed_leg_bps.dv.val / (-6e-104), 1., 2e-15);
+    near(v.fixed_leg_bps.dv.d1[0] / (-6e-254), 1., 2e-15);
+    assert_eq!(v.fixed_leg_bps.dv.d2[0][0], 0.);
+}
+
+#[test]
+fn nested_annual_cash_and_exact_coupon_bump_retain_fourth_derivatives() {
+    use ql_ad::{Dual2, Jet1};
+    type J = Jet1<Jet1<Dual2<1>>>;
+    // d⁴(1+k)^n = n(n-1)(n-2)(n-3)(1+k)^(n-4). The bump
+    // applies the same formula at k+1bp and k, even when gross overflows.
+    let c = -20. * 19. * 18. * 17.;
+    for (years, face, rate, cash, bps) in [
+        (
+            20,
+            1.,
+            0.03,
+            c * 1.03_f64.powi(16),
+            c * (1.0301_f64.powi(16) - 1.03_f64.powi(16)),
+        ),
+        (10, 1e-120, 1e40, -5.04e123, -3.024e80),
+    ] {
+        let (swap, h, now) = fixed_growth_fixture(years, face, 1.);
+        let v = swap
+            .price(
+                now,
+                &h,
+                &FlatForwardCurve::new(now, J::zero()),
+                &Dc::Act365Fixed,
+                SwapValuationDates::at(now),
+                J::variable(Jet1::variable(Dual2::variable(rate, 0))),
+                |_| Err::<_, E>(E::InvalidValue),
+            )
+            .unwrap();
+        near(v.npv.dv.dv.d2[0][0] / cash, 1., 1e-13);
+        near(v.fixed_leg_bps.dv.dv.d2[0][0] / bps, 1., 1e-12);
     }
 }

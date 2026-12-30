@@ -620,6 +620,7 @@ fn coupled_price_forward_tangents_and_policy_share_one_frozen_chart() {
         Err(W16K2Error::ResourceLimit)
     ));
     assert!(work.started_slabs > 0 && work.sparse_products > 0 && work.peak_live_bytes > 0);
+    assert_eq!(work.started_rollbacks, 1 + a.sensitivities.len() as u64);
 }
 #[test]
 fn checked_willow_price_moments_do_not_replace_infeasible_variance() {
@@ -801,6 +802,59 @@ fn halted_bond_election_is_uncapped_and_t_plus_one_fifo_retains_unfilled_invento
         .sum();
     close(carried, 50.0);
     close(distribution.masses.iter().sum(), 1.0);
+    let same_day = [W16ConversionWindow {
+        delivery: initial.at,
+        first_sale: initial.at,
+        ..windows[0]
+    }];
+    assert!(
+        prepare_w16_k2(
+            &W16K2Problem {
+                conversion_windows: &same_day,
+                ..p
+            },
+            &n
+        )
+        .is_err()
+    );
+    let mut slow = c.spec.spec.clone();
+    slow.conversion.settlement_lag_days = 2;
+    let slow = resolve(slow);
+    let slow_base = CbVwapRollingResetProblem {
+        contract: &slow,
+        ..base
+    };
+    assert!(
+        prepare_w16_k2(
+            &W16K2Problem {
+                base: &slow_base,
+                ..p
+            },
+            &n
+        )
+        .is_err()
+    );
+    let mut small = c.spec.spec.clone();
+    small.conversion.minimum_units = 11.0;
+    let small = resolve(small);
+    let small_base = CbVwapRollingResetProblem {
+        contract: &small,
+        ..base
+    };
+    let small_problem = W16K2Problem {
+        base: &small_base,
+        ..p
+    };
+    let prep = prepare_w16_k2(&small_problem, &n).unwrap();
+    let below = evaluate_w16_k2(
+        &small_problem,
+        &prep,
+        &[] as &[f64],
+        &mut W16K2Work::default(),
+    )
+    .unwrap();
+    close(below.value.dirty, 500.0);
+    close(below.value.cash, 0.0);
 }
 
 #[test]
@@ -877,4 +931,399 @@ fn w16_uniformized_value_rolls_back_tape_on_shape_error() {
     assert!(w16_uniformized_value(&generator, &[], 0.1, 1.0, 12).is_err());
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     let _ = guard.stop();
+}
+
+#[test]
+fn first_day_order_cages_respect_missing_quotes_and_venue_caps() {
+    let mut s = state();
+    for version in [
+        W16CbRuleVersion::Rules20220801,
+        W16CbRuleVersion::Rules20250328,
+    ] {
+        let mut p = profile(W16Venue::Sse);
+        p.cb_version = version;
+        if version == W16CbRuleVersion::Rules20250328 {
+            p.from = Date::from_ymd(2025, 3, 28).unwrap();
+            p.through = Date::from_ymd(2025, 12, 31).unwrap();
+        }
+        s.at.date = p.from;
+        w16_profile(std::slice::from_ref(&p), s.at.date).unwrap();
+        // An absent bid uses min(ask,last), an absent ask max(bid,last).
+        s.bond_last_ticks = 100000;
+        s.cb_best_ask_ticks = Some(120000);
+        s.cb_best_bid_ticks = None;
+        assert!(w16_cb_order_valid(&s, &p, 100000, true, 90000).unwrap());
+        assert!(!w16_cb_order_valid(&s, &p, 100000, true, 89999).unwrap());
+        s.cb_best_ask_ticks = None;
+        s.cb_best_bid_ticks = Some(80000);
+        assert!(w16_cb_order_valid(&s, &p, 100000, true, 110000).unwrap());
+        assert!(!w16_cb_order_valid(&s, &p, 100000, true, 110001).unwrap());
+        s.cb_best_bid_ticks = None;
+        s.bond_last_ticks = 150000;
+        // SSE rounds its daily limit. SZSE imposes a hard order cap.
+        assert!(w16_cb_order_valid(&s, &p, 100001, true, 157302).unwrap());
+        p.venue = W16Venue::Szse;
+        assert!(!w16_cb_order_valid(&s, &p, 100001, true, 157302).unwrap());
+        assert!(w16_cb_order_valid(&s, &p, 100001, true, 157301).unwrap());
+    }
+}
+
+#[test]
+fn ordinary_daily_bands_move_by_at_least_one_tick_above_the_floor() {
+    assert_eq!(w16_daily_band(1, false, None).unwrap(), [1, 2]);
+    assert_eq!(w16_daily_band(2, false, None).unwrap(), [1, 3]);
+    assert_eq!(w16_daily_band(10, false, Some(500)).unwrap(), [9, 11]);
+}
+
+// One-node liquidation has no interpolation or stochastic price moves.
+fn one_node_execution(
+    mut terms: ConvertibleBondSpec,
+    initial: W16K2State<f64>,
+    overrides: &[W16HaltOverride],
+    mandate: W16LiquidationMandate,
+    rate: f64,
+) -> Result<(PreparedW16K2, W16K2Value<f64>), W16K2Error> {
+    terms.listing_date = valuation().add_days(-1);
+    let c = resolve(terms);
+    let m = market(10.3, 0., rate, 0.);
+    let delivery = ConversionDeliveryPolicy {
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        default_settlement: PendingDefaultSettlement::Zero,
+        adjust_elected_shares_for_corporate_actions: false,
+    };
+    let base = CbVwapRollingResetProblem {
+        contract: &c,
+        market: &m,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &DeliveryClauseConfig::default(),
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: &[],
+    };
+    let mut model = law();
+    model.loadings.clear();
+    let row = &mut model.rows[0];
+    row.through.date = valuation().add_days(2);
+    row.coefficients.stock_volatility = 0.;
+    row.coefficients.bond_volatility = 0.;
+    row.coefficients.rate = rate;
+    row.coefficients.live_hazard = 0.;
+    row.coefficients.pending_hazard = 0.25;
+    row.coefficients.pending_recovery = W16K2Value {
+        dirty: 0.,
+        cash: 0.,
+    };
+    row.executions[1][0].bond_price_ticks = Some(110000);
+    let mut suspended = row.clone();
+    suspended.regime = W15SessionRegime::Suspended;
+    model.rows.push(suspended);
+    let profiles = [profile(W16Venue::Sse)];
+    let problem = W16K2Problem {
+        base: &base,
+        profiles: &profiles,
+        halt_overrides: overrides,
+        conversion_windows: &[],
+        issue_price_per100: 100.,
+        issue_completion_date: valuation().add_days(-200),
+        initial: &initial,
+        coordinates: &[],
+        law: &model,
+        mandate,
+    };
+    let mut n = numerics();
+    n.stock_fundamental_nodes = vec![initial.stock_fundamental];
+    n.bond_fundamental_nodes = vec![initial.bond_fundamental];
+    let prepared = prepare_w16_k2(&problem, &n)?;
+    let result = evaluate_w16_k2(
+        &problem,
+        &prepared,
+        &[] as &[f64],
+        &mut W16K2Work::default(),
+    )?;
+    Ok((prepared, result.value))
+}
+
+fn liquidate(second: u32) -> W16LiquidationMandate {
+    W16LiquidationMandate::Liquidate {
+        last_decision: at(second),
+        residual: W16ResidualMark::Fundamental,
+    }
+}
+
+#[test]
+fn opening_pending_cash_and_credit_roll_off_at_each_actual_instant() {
+    let mut s = state();
+    s.inventory.live_bond_units = 0;
+    s.inventory.pending.push(W16PendingLot {
+        elected_at: at(53600),
+        delivered_at: at(53710),
+        first_sale: at(53720),
+        whole_shares: 0,
+        fractional_cash: 7.,
+        interest_cash: 3.,
+        fractional_cash_date: at(53730),
+        interest_cash_date: at(53775),
+    });
+    let (prepared, v) = one_node_execution(spec(2), s.clone(), &[], liquidate(54000), 0.1).unwrap();
+    let df = |seconds: f64| (-0.35 * seconds / (365. * 86400.)).exp();
+    close(v.dirty, 7. * df(30.) + 3. * df(75.));
+    close(v.cash, v.dirty);
+    for boundary in [53710, 53720, 53730, 53775] {
+        assert!(prepared.clock().contains(&at(boundary)));
+    }
+    s.inventory.pending[0].elected_at = at(53701);
+    assert!(one_node_execution(spec(2), s, &[], liquidate(54000), 0.1).is_err());
+}
+
+#[test]
+fn a_stock_only_halt_end_cannot_reopen_a_still_halted_bond() {
+    let mut s = state();
+    s.bond_state = W16CbTradingState::Halt20 { resume: at(53805) };
+    let override_ = W16HaltOverride {
+        scope: W16HaltScope::Stock,
+        start: at(53701),
+        resume: at(53730),
+        administrative: false,
+    };
+    let (_, v) =
+        one_node_execution(spec(2), s.clone(), &[override_], liquidate(53775), 0.).unwrap();
+    close(v.dirty, 100.3);
+    close(v.cash, 0.);
+    let (prepared, v) = one_node_execution(spec(2), s, &[], liquidate(53815), 0.1).unwrap();
+    close(v.dirty, 110. * (-0.1_f64 * 105. / (365. * 86400.)).exp());
+    assert!(prepared.clock().contains(&at(53805)));
+}
+
+#[test]
+fn scheduled_default_extinguishes_debt_and_unmodeled_delivery_never_pays_par() {
+    let mut terms = spec(2);
+    terms.default_terms.default_date = Some(valuation().add_days(1));
+    let (_, v) = one_node_execution(
+        terms,
+        state(),
+        &[],
+        W16LiquidationMandate::HoldContractual,
+        0.,
+    )
+    .unwrap();
+    close(v.cash, 40.);
+    close(v.dirty, 40.);
+    let mut terms = spec(2);
+    terms.conversion.mandatory_conversion_date = Some(terms.maturity_date);
+    assert!(matches!(
+        one_node_execution(
+            terms,
+            state(),
+            &[],
+            W16LiquidationMandate::HoldContractual,
+            0.
+        ),
+        Err(W16K2Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn poisson_tail_reaches_the_last_state_without_subtracting_from_one() {
+    // Each event advances the chain by one state. State n−1 is absorbing,
+    // so its exact probability is P(Poisson(t) ≥ n−1). The same probability
+    // prices a unit Arrow-Debreu claim on that state.
+    for (t, n, expected) in [
+        (1e-20, 2, 1e-20),
+        (1e-20, 3, 5e-41),
+        (0.01, 18, 2.7850299808749213e-49),
+    ] {
+        let cash = |x| W16K2Value { dirty: x, cash: x };
+        let g = W16SparseGenerator {
+            off_diagonal: (0..n)
+                .map(|i| if i + 1 < n { vec![(i + 1, 1.)] } else { vec![] })
+                .collect(),
+            hazard: vec![0.; n],
+            discount_rate: vec![0.; n],
+            recovery: vec![cash(0.); n],
+        };
+        let mut mass = vec![0.; n + 1];
+        mass[0] = 1.;
+        let mut v = vec![cash(0.); n];
+        v[n - 1] = cash(1.);
+        let forward = w16_uniformized_forward(&g, &mass, t, 1., n).unwrap();
+        let backward = w16_uniformized_value(&g, &v, t, 1., n).unwrap();
+        assert!((forward[n - 1] / expected - 1.).abs() < 1e-13);
+        assert!((backward[0].dirty / expected - 1.).abs() < 1e-13);
+        assert!(forward.iter().all(|v| *v >= 0.));
+        close(forward.iter().sum(), 1.);
+    }
+}
+
+#[test]
+fn dated_joint_law_direct_queries_reject_short_coordinate_vectors() {
+    let mut model = law();
+    model.rows[0].jumps.push(W16K2JumpAtom {
+        probability: 1.0,
+        stock_multiplier: 1.0,
+        bond_multiplier: 1.0,
+        stock_regime: W15SessionRegime::Open,
+        next_liquidity_state: 0,
+    });
+    model.loadings.extend([
+        W16LawLoading {
+            column: 0,
+            parameter: W16LawParameter::JumpWeight(0),
+            amount: 1.0,
+        },
+        W16LawLoading {
+            column: 0,
+            parameter: W16LawParameter::ExecutionWeight(W16ExecutionAction::ObserveMarket, 0),
+            amount: 1.0,
+        },
+    ]);
+    model.validate(&coords()).unwrap();
+    assert!(model.coefficients(&state(), &[]).is_err());
+    assert!(model.jumps(&state(), &[]).is_err());
+    assert!(
+        model
+            .executions(&state(), &[], W16ExecutionAction::ObserveMarket)
+            .is_err()
+    );
+}
+
+#[test]
+fn initial_order_history_never_uses_future_matches_or_expired_priority() {
+    let mut s = state();
+    s.cb_trailing_matches.push(W16MatchedTrade {
+        at: at(53999),
+        price_ticks: 110000,
+        quantity: 10,
+    });
+    assert!(one_node_execution(spec(2), s.clone(), &[], liquidate(54000), 0.0).is_err());
+    s.cb_trailing_matches.clear();
+    s.inventory.live_bond_units = 0;
+    s.inventory.sellable_shares = 100;
+    s.queue = Some(W16Queue {
+        own_shares: 100,
+        shares_ahead: 0,
+        submitted_price_ticks: 1000,
+        submitted_at: W16ExchangeInstant {
+            date: valuation().add_days(-1),
+            second: 53700,
+        },
+        day_order: true,
+    });
+    assert!(one_node_execution(spec(2), s, &[], liquidate(54000), 0.0).is_err());
+}
+
+#[test]
+fn w16_preserves_a_rare_final_execution_and_its_tangent() {
+    let mut spec = spec(2);
+    spec.listing_date = valuation().add_days(-1);
+    let c = resolve(spec);
+    let m = market(10.3, 0.1, 0.02, 0.0);
+    let base = CbVwapRollingResetProblem {
+        contract: &c,
+        market: &m,
+        jumps: None,
+        delivery: &ConversionDeliveryPolicy {
+            dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+            default_settlement: PendingDefaultSettlement::Zero,
+            adjust_elected_shares_for_corporate_actions: false,
+        },
+        clauses: &DeliveryClauseConfig::default(),
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: &[],
+    };
+    let initial = state();
+    let mut model = law();
+    model.rows[0].executions[0].push(W16ExecutionAtom {
+        probability: 1e-20,
+        bond_price_ticks: Some(100001),
+        bond_matched_units: 10,
+        ..atom()
+    });
+    model.loadings = vec![W16LawLoading {
+        column: 0,
+        parameter: W16LawParameter::ExecutionWeight(W16ExecutionAction::ObserveMarket, 1),
+        amount: 0.5,
+    }];
+    let coordinates = coords();
+    let problem = W16K2Problem {
+        base: &base,
+        profiles: &[profile(W16Venue::Sse)],
+        halt_overrides: &[],
+        conversion_windows: &[],
+        issue_price_per100: 100.0,
+        issue_completion_date: valuation().add_days(-200),
+        initial: &initial,
+        coordinates: &coordinates,
+        law: &model,
+        mandate: liquidate(initial.at.second),
+    };
+    let prep = prepare_w16_k2(&problem, &numerics()).unwrap();
+    let out = forward_w16_k2(
+        &problem,
+        &prep,
+        &[Dual::<1>::variable(0.0, 0), Dual::zero(), Dual::zero()],
+        &W16K2Distribution {
+            state_indices: vec![prep.initial_state_indices()[0]],
+            masses: vec![Dual::one()],
+        },
+        None,
+        0,
+        &mut W16K2Work::default(),
+    )
+    .unwrap();
+    let p = out
+        .state_indices
+        .iter()
+        .zip(out.masses)
+        .filter(|(i, _)| prep.states()[**i].bond_last_ticks == 100001)
+        .fold(Dual::<1>::zero(), |s, (_, m)| s + m);
+    assert!((p.val / 1e-20 - 1.0).abs() < 2e-15, "{p:?}");
+    close(p.d[0], 0.5);
+    // A fee is paid only on the executed branch. The unsold branch retains
+    // its mark. With normalised weights (0.25 + x, 0.75), dp/dx = 0.75.
+    let mut model = law();
+    model.rows[0].executions[1] = vec![
+        W16ExecutionAtom {
+            probability: 0.25,
+            bond_price_ticks: Some(110000),
+            filled_bond_units: 1,
+            fee_cash: 2.0,
+            ..atom()
+        },
+        W16ExecutionAtom {
+            probability: 0.75,
+            ..atom()
+        },
+    ];
+    model.loadings = vec![W16LawLoading {
+        column: 0,
+        parameter: W16LawParameter::ExecutionWeight(W16ExecutionAction::SellBond, 0),
+        amount: 1.0,
+    }];
+    let mut n = numerics();
+    n.stock_fundamental_nodes = vec![initial.stock_fundamental];
+    n.bond_fundamental_nodes = vec![initial.bond_fundamental];
+    model.rows[0].coefficients.stock_volatility = 0.0;
+    model.rows[0].coefficients.bond_volatility = 0.0;
+    let problem = W16K2Problem {
+        law: &model,
+        ..problem
+    };
+    let prep = prepare_w16_k2(&problem, &n).unwrap();
+    let report = price_w16_k2_with_tangents(
+        &problem,
+        &prep,
+        &W16K2TangentRequest { columns: &[0] },
+        &mut W16K2Work::default(),
+    )
+    .unwrap();
+    close(report.value.dirty, 0.25 * 108.0 + 0.75 * 100.3);
+    close(report.value.cash, 0.25 * 108.0);
+    let tangent = report.sensitivities[0].derivative.unwrap();
+    close(tangent.dirty, 0.75 * (108.0 - 100.3));
+    close(tangent.cash, 0.75 * 108.0);
+    close(report.diagnostics.cash_reward_error, 0.0);
+    close(report.diagnostics.tangent_cash_reward_errors[0], 0.0);
+    assert_eq!(report.diagnostics.poisson_tail_bound, 0.0);
 }

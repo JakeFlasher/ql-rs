@@ -1,12 +1,30 @@
+use crate::digital_american::discounted_cash;
 use ql_ad::{Dual, Jet2Term, Real, ScaledJetCoeff};
 use ql_instruments::{BarrierType, OptionType};
 
-pub const BGK_BETA: f64 = 0.5825971579390107;
+pub use ql_vol::lookback::BGK_BETA;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MonitoringFrequency {
     Continuous,
-    Discrete { observations: usize },
+    /// Future observations after the contractual time-zero test.
+    Discrete {
+        observations: usize,
+    },
+}
+
+impl MonitoringFrequency {
+    pub(crate) fn has_future_checks(self) -> bool {
+        !matches!(self, Self::Discrete { observations: 0 })
+    }
+    pub(crate) fn shift_per_sd(self) -> f64 {
+        match self {
+            Self::Discrete { observations } if observations > 0 => {
+                BGK_BETA / (observations as f64).sqrt()
+            }
+            _ => 0.,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,8 +53,7 @@ pub fn bgk_adjusted_barrier<T: Real>(
     if observations == 0 {
         return barrier;
     }
-    let dt = expiry / observations as f64;
-    let shift = vol * dt.sqrt() * BGK_BETA;
+    let shift = vol * expiry.sqrt() * MonitoringFrequency::Discrete { observations }.shift_per_sd();
     if barrier.val() > spot.val() {
         barrier * shift.exp()
     } else if barrier.val() < spot.val() {
@@ -46,47 +63,13 @@ pub fn bgk_adjusted_barrier<T: Real>(
     }
 }
 
-// Exact binary decomposition/scaling, including subnormals. Kept local because
-// ql-exotics does not have a direct libm dependency.
-fn frexp(mut x: f64) -> (f64, i64) {
-    if x == 0.0 || !x.is_finite() {
-        return (x, 0);
-    }
-    let mut e = 0;
-    if x.abs() < f64::MIN_POSITIVE {
-        x *= 18014398509481984.0;
-        e = -54;
-    }
-    let bits = x.to_bits();
-    e += ((bits >> 52) & 0x7ff) as i64 - 1022;
-    (
-        f64::from_bits((bits & 0x800f_ffff_ffff_ffff) | 0x3fe0_0000_0000_0000),
-        e,
-    )
+fn frexp(x: f64) -> (f64, i64) {
+    let (m, e) = ql_math::scaled_math::frexp(x);
+    (m, i64::from(e))
 }
 
 fn scalbn(x: f64, n: i64) -> f64 {
-    if (-1022..=1023).contains(&n) {
-        return x * f64::from_bits(((n + 1023) as u64) << 52);
-    }
-    if x == 0.0 || !x.is_finite() {
-        return x;
-    }
-    let (m, e) = frexp(x);
-    let e = e.saturating_add(n);
-    if e > 1024 {
-        return f64::INFINITY.copysign(x);
-    }
-    if e < -1074 {
-        return 0.0_f64.copysign(x);
-    }
-    if e <= -1022 {
-        return (m * f64::from_bits(((e + 1074 + 1023) as u64) << 52)) * f64::from_bits(1);
-    }
-    if e == 1024 {
-        return (m * 2.0) * f64::from_bits(2046_u64 << 52);
-    }
-    m * f64::from_bits(((e + 1023) as u64) << 52)
+    ql_math::scaled_math::scalbn(x, n.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
 }
 
 // A binary exponent is kept outside the double-double significand. In particular,
@@ -1500,7 +1483,18 @@ fn continuous_parts(
     let peak_distance = (mean - ell.v) * eta / st.v;
     let saturated = peak_distance > Wide::from(2.0)
         && (ell.v / st.v).abs() * peak_distance * 2.0 > Wide::from(2.0);
-    let payoff = if knock_in {
+    // In the zero-width limit the two very large image exponents can
+    // cancel even in double-double arithmetic. If both endpoint densities
+    // have vanished at Wide's exponent range the event is already certain.
+    let far = |x: Wide| (-x * x * 0.5).exp().hi == 0.;
+    let clear = far(ell.v / st.v) && far(peak_distance) && st.v < Wide::ONE;
+    let payoff = if clear {
+        if (peak_distance.hi < 0.) == knock_in {
+            a()
+        } else {
+            Payoff::general(Jet::from(0.))
+        }
+    } else if knock_in {
         inc()
     } else if impossible || (eta != phi && k.v == ell.v) {
         Payoff::general(Jet::from(0.0))
@@ -1523,7 +1517,11 @@ fn continuous_parts(
     } else {
         strip_payoff(coords, phi, false, ge) - strip_payoff(coords, phi, true, ge)
     };
-    let (rebate, geometry) = if knock_in {
+    let (rebate, geometry) = if clear && peak_distance.hi > 0. {
+        (if knock_in { (-rt).exp() } else { Jet::from(0.) }, None)
+    } else if clear && knock_in {
+        (Jet::from(0.), None)
+    } else if knock_in {
         (
             exp_cdf(-rt, (x2 - st) * eta) - exp_cdf(-rt + mu * ell * 2.0, (y2 - st) * eta),
             None,
@@ -1552,59 +1550,75 @@ fn jet_term<const M: usize>(g: [Wide; M], h: [[Wide; M]; M]) -> Jet2Term<M> {
 
 // Reuse ql-ad's exact expansion for the primal as well as the market lanes.
 fn sum_values(values: impl Iterator<Item = Wide>) -> f64 {
-    let terms: Vec<_> = values.map(|v| jet_term([v], [[Wide::ZERO]])).collect();
-    Dual::<1>::lift_jet2_terms(&[Dual::variable(0.0, 0)], 0.0, &terms).d[0]
+    let terms: Vec<_> = values.map(|v| (coefficient(v), [])).collect();
+    f64::sum_products(&terms)
+}
+
+#[derive(Clone, Copy)]
+enum FixedFlow {
+    Vanilla,
+    Rebate(Wide),
+    AtHit,
+}
+
+fn deterministic_flow(
+    ell: Wide,
+    drift: Wide,
+    down: bool,
+    knock_in: bool,
+    monitoring: MonitoringFrequency,
+) -> FixedFlow {
+    let crossed = (drift - ell).hi * if down { 1. } else { -1. } <= 0.;
+    if crossed == knock_in {
+        return FixedFlow::Vanilla;
+    }
+    if knock_in {
+        return FixedFlow::Rebate(Wide::ONE);
+    }
+    match monitoring {
+        MonitoringFrequency::Continuous => FixedFlow::AtHit,
+        MonitoringFrequency::Discrete { observations } => {
+            let m = Wide::from(observations as f64);
+            let fraction = ell / drift;
+            let mut date = (fraction * m).value().ceil().max(1.0) as usize;
+            // Check a rounded integer against the wide crossing time.
+            if Wide::from(date as f64) < fraction * m {
+                date += 1;
+            }
+            if date > 1 && Wide::from((date - 1) as f64) >= fraction * m {
+                date -= 1;
+            }
+            FixedFlow::Rebate(Wide::from(date.min(observations) as f64) / m)
+        }
+    }
 }
 
 fn deterministic_parts(
     z: [Jet; N],
-    down: bool,
     call: bool,
-    knock_in: bool,
-    vanilla: bool,
-    monitoring: MonitoringFrequency,
+    flow: FixedFlow,
 ) -> (Payoff, Jet, Option<[Wide; 2]>) {
     let [ell, k, rt, qt, _, _] = z;
     let time = Jet::variable(Wide::ONE, 5);
     let drift = rt - qt;
-    let crossed = !matches!(
-        monitoring,
-        MonitoringFrequency::Discrete { observations: 0 }
-    ) && (drift.v - ell.v).hi * if down { 1.0 } else { -1.0 } <= 0.0;
-    if vanilla || crossed == knock_in {
-        let phi = if call { 1.0 } else { -1.0 };
-        let intrinsic = if (drift.v - k.v).hi * phi >= 0.0 {
-            let alpha = -qt * time;
-            let beta = k - rt * time;
-            let mut payoff = (Payoff::cdf(alpha, alpha.v.exp(), false, false)
-                - Payoff::cdf(beta, beta.v.exp(), true, false))
-                * phi;
-            let larger = if call { alpha.v } else { beta.v };
-            payoff.values = vec![larger.exp() * -(-(drift.v - k.v).abs()).exp_m1()];
-            payoff
-        } else {
-            Payoff::general(Jet::from(0.0))
-        };
-        return (intrinsic, Jet::from(0.0), None);
-    }
-    let discount = if knock_in {
-        -rt * time
-    } else {
-        match monitoring {
-            MonitoringFrequency::Continuous => -ell - ell * qt / drift,
-            MonitoringFrequency::Discrete { observations } => {
-                let m = Wide::from(observations as f64);
-                let fraction = ell.v / drift.v;
-                let mut date = (fraction * m).value().ceil().max(1.0) as usize;
-                // Check a rounded integer against the wide crossing time.
-                if Wide::from(date as f64) < fraction * m {
-                    date += 1;
-                }
-                if date > 1 && Wide::from((date - 1) as f64) >= fraction * m {
-                    date -= 1;
-                }
-                -rt * time * Jet::constant(Wide::from(date.min(observations) as f64) / m)
-            }
+    let discount = match flow {
+        FixedFlow::AtHit => -ell - ell * qt / drift,
+        FixedFlow::Rebate(fraction) => -rt * time * Jet::constant(fraction),
+        FixedFlow::Vanilla => {
+            let phi = if call { 1.0 } else { -1.0 };
+            let intrinsic = if (drift.v - k.v).hi * phi >= 0.0 {
+                let alpha = -qt * time;
+                let beta = k - rt * time;
+                let mut payoff = (Payoff::cdf(alpha, alpha.v.exp(), false, false)
+                    - Payoff::cdf(beta, beta.v.exp(), true, false))
+                    * phi;
+                let larger = if call { alpha.v } else { beta.v };
+                payoff.values = vec![larger.exp() * -(-(drift.v - k.v).abs()).exp_m1()];
+                payoff
+            } else {
+                Payoff::general(Jet::from(0.0))
+            };
+            return (intrinsic, Jet::from(0.0), None);
         }
     };
     (Payoff::general(Jet::from(0.0)), discount.exp(), None)
@@ -1624,6 +1638,147 @@ fn scale_contrast<T: Real>(a: T, b: T) -> (T, Wide) {
         T::lift_jet2_terms(&[a, b], 0.0, &[term]),
         (av * bv).shift(-exponent),
     )
+}
+
+// Active counterpart of surviving_strip. Over a short strip the two
+// digitals can both round to zero while strike derivatives remain live.
+fn short_strip<T: Real>(
+    spec: &BarrierOptionSpec<T>,
+    down: bool,
+    width: T,
+    shift_per_sd: f64,
+) -> Option<T> {
+    use ql_math::scaled_math::log_ratio;
+    if spec.option_type.is_call() == down
+        || spec.strike.val() <= 0.
+        || width.val() <= 0.
+        || !width.val().is_finite()
+    {
+        return None;
+    }
+    let eta = if down { 1. } else { -1. };
+    let shift = width * shift_per_sd;
+    let cut = log_ratio(spec.strike, spec.barrier) * eta + shift;
+    let strip = cut / width;
+    if !(0.0..=0.01).contains(&strip.val()) || cut.val() > 0.01 {
+        return None;
+    }
+    if cut.val() == 0. {
+        return Some(T::zero());
+    }
+    let a = (log_ratio(spec.spot, spec.barrier) * eta + shift) / width;
+    let d = ((spec.rate - spec.div_yield) * spec.expiry / width - width * 0.5) * eta;
+    if strip.val() * (1. + a.val() + d.val().abs()) > 0.25 {
+        return None;
+    }
+    let mut out = T::zero();
+    for (node, _, weight, _) in GL16 {
+        for side in [-1., 1.] {
+            let u = 0.5 + 0.5 * node * side;
+            let z = strip * u;
+            let killed = -(a * z * (-2.)).exp_m1();
+            let payoff = (cut * ((u - 1.) * eta)).exp_m1() * (-eta);
+            out += (z - a - d).norm_pdf() * killed * payoff * (0.5 * weight);
+        }
+    }
+    Some(out * strip * spec.strike * (-spec.rate * spec.expiry).exp())
+}
+
+// A plain call is the difference of the share and strike digitals on
+// the same event. At K <= 0 the event is unconditional for a call, and
+// the signed cash leg still carries strike risk even at K = 0.
+fn digital_legs<T: Real>(
+    spec: &BarrierOptionSpec<T>,
+    flow: Option<FixedFlow>,
+    down: bool,
+    knock_in: bool,
+) -> T {
+    use crate::{
+        AnalyticBinaryBarrierEngine,
+        BinaryBarrierPayoff::{AssetOrNothing, CashOrNothing},
+        BinaryBarrierSettlement::{AtExpiry, AtHit},
+        SingleBarrierBinarySpec,
+    };
+    let (s, k, r, q, t) = (
+        spec.spot,
+        spec.strike,
+        spec.rate,
+        spec.div_yield,
+        spec.expiry,
+    );
+    let call = spec.option_type.is_call();
+    match flow {
+        Some(FixedFlow::Vanilla) if spec.vol.val() > 0. && k.val() > 0. => {
+            return ql_vol::black_scholes_price(s, k, spec.vol, t, r, q, call);
+        }
+        Some(FixedFlow::Vanilla) => {
+            let value = discounted_cash(s, -q * t) - discounted_cash(k, -r * t);
+            return (if call { value } else { -value }).max_val(T::zero());
+        }
+        Some(FixedFlow::Rebate(fraction)) => {
+            return discounted_cash(spec.rebate, -r * t * fraction.value());
+        }
+        Some(FixedFlow::AtHit) => {
+            let wall = ql_math::scaled_math::log_ratio(spec.barrier, s);
+            return discounted_cash(spec.rebate, -r * wall / (r - q));
+        }
+        None => {}
+    }
+    let width = spec.vol * t.sqrt();
+    let shift = spec.monitoring.shift_per_sd();
+    let binary = |option_type, strike, barrier_type, payoff_type, settlement| {
+        AnalyticBinaryBarrierEngine::value(
+            &SingleBarrierBinarySpec {
+                option_type,
+                barrier_type,
+                payoff_type,
+                settlement,
+                spot: s,
+                strike,
+                barrier: spec.barrier,
+                rate: r,
+                div_yield: q,
+                vol: spec.vol,
+                expiry: t,
+            },
+            shift,
+        )
+    };
+    let event = |payment| {
+        binary(
+            spec.option_type,
+            k.max_val(T::zero()),
+            spec.barrier_type,
+            payment,
+            AtExpiry,
+        )
+    };
+    let intrinsic = if let Some(strip) = short_strip(spec, down, width, shift) {
+        if knock_in {
+            ql_vol::black_scholes_price(s, k, spec.vol, t, r, q, call) - strip
+        } else {
+            strip
+        }
+    } else {
+        (event(AssetOrNothing) - event(CashOrNothing { cash: k })) * if call { 1. } else { -1. }
+    };
+    if spec.rebate.val() == 0. && !spec.rebate.has_nonzero_derivative_lanes() {
+        return intrinsic;
+    }
+    let opposite = match (down, knock_in) {
+        (true, true) => BarrierType::DownOut,
+        (true, false) => BarrierType::DownIn,
+        (false, true) => BarrierType::UpOut,
+        (false, false) => BarrierType::UpIn,
+    };
+    intrinsic
+        + binary(
+            OptionType::Call,
+            T::zero(),
+            opposite,
+            CashOrNothing { cash: spec.rebate },
+            if knock_in { AtExpiry } else { AtHit },
+        )
 }
 
 fn price_wide<T: Real>(spec: &BarrierOptionSpec<T>, vanilla: bool) -> T {
@@ -1654,6 +1809,11 @@ fn price_wide<T: Real>(spec: &BarrierOptionSpec<T>, vanilla: bool) -> T {
         spec.vol,
         spec.expiry,
     ];
+    // Nonfinite coordinates cannot satisfy the Gaussian tail's convergence
+    // test. Check only a live price, after settled and triggered payoffs.
+    if x.iter().any(|v| !v.val().is_finite()) {
+        return T::from_f64(f64::NAN);
+    }
     let v = x.map(|x| Wide::from(x.val()));
     let deterministic = spec.vol.val() <= 0.0;
     let w = if deterministic {
@@ -1663,8 +1823,25 @@ fn price_wide<T: Real>(spec: &BarrierOptionSpec<T>, vanilla: bool) -> T {
     };
     let rt = v[4] * v[7];
     let qt = v[5] * v[7];
+    let ell = dd_ln_ratio(spec.barrier.val(), spec.spot.val());
+    let flow = if vanilla {
+        Some(FixedFlow::Vanilla)
+    } else if deterministic {
+        Some(deterministic_flow(
+            ell,
+            rt - qt,
+            down,
+            knock_in,
+            spec.monitoring,
+        ))
+    } else {
+        None
+    };
+    if v[3].hi <= 0. {
+        return digital_legs(spec, flow, down, knock_in);
+    }
     let coordinates = [
-        dd_ln_ratio(spec.barrier.val(), spec.spot.val()),
+        ell,
         dd_ln_ratio(spec.strike.val(), spec.spot.val()),
         rt,
         qt,
@@ -1679,15 +1856,10 @@ fn price_wide<T: Real>(spec: &BarrierOptionSpec<T>, vanilla: bool) -> T {
         _ => Wide::ZERO,
     };
     let z = std::array::from_fn(|i| Jet::variable(coordinates[i], i));
-    let (payoff, q, geometry) = if deterministic {
-        deterministic_parts(
-            z,
-            down,
-            spec.option_type.is_call(),
-            knock_in,
-            vanilla,
-            spec.monitoring,
-        )
+    let (payoff, q, geometry) = if let Some(fixed) = flow
+        && deterministic
+    {
+        deterministic_parts(z, spec.option_type.is_call(), fixed)
     } else if vanilla {
         let [_, k, rt, qt, st, _] = payoff_coordinates(z, Wide::ZERO);
         (
@@ -1707,6 +1879,22 @@ fn price_wide<T: Real>(spec: &BarrierOptionSpec<T>, vanilla: bool) -> T {
     } else {
         continuous_parts(z, down, spec.option_type.is_call(), knock_in, bgk_coeff)
     };
+    let value = sum_values(
+        payoff
+            .values
+            .into_iter()
+            .map(|a| v[1] * a)
+            .chain(std::iter::once(v[0] * q.v)),
+    );
+    if T::derivative_order() == 0 {
+        return T::from_f64(value);
+    }
+    // A quadratic lift cannot supply higher derivatives. Keep the wide
+    // price and differentiate the exact share and cash legs in live T.
+    if T::derivative_order() > 2 {
+        let active = digital_legs(spec, flow, down, knock_in);
+        return T::from_f64(value) + (active - active.val());
+    }
     let rate_scale = Wide::ONE.shift(-v[7].e);
     let scale = [
         Wide::ONE,
@@ -1719,29 +1907,26 @@ fn price_wide<T: Real>(spec: &BarrierOptionSpec<T>, vanilla: bool) -> T {
         v[7],
     ];
     let mut j = [[Wide::ZERO; 8]; N];
-    let mut hh = [[[Wide::ZERO; 8]; 8]; N];
     j[0][1] = -Wide::ONE;
     j[0][2] = Wide::ONE;
-    hh[0][1][1] = Wide::ONE;
-    hh[0][2][2] = -Wide::ONE;
     j[1][1] = -Wide::ONE;
     j[1][3] = Wide::ONE;
-    hh[1][1][1] = Wide::ONE;
-    hh[1][3][3] = -Wide::ONE;
     j[2][4] = rate_scale * v[7];
     j[3][5] = rate_scale * v[7];
     j[4][6] = coordinates[4];
     j[5][7] = Wide::ONE;
+    let mut strip_j = j;
+    strip_j[1][1] = Wide::ZERO;
+    strip_j[1][2] = -Wide::ONE;
     let gradient = |f: Jet, i: usize| (0..N).fold(Wide::ZERO, |s, n| s + f.g[n] * j[n][i]);
-    let hessian = |f: Jet, i: usize, k: usize| {
-        let mut sum = Wide::ZERO;
-        for n in 0..N {
-            sum = sum + f.g[n] * hh[n][i][k];
-            for m in 0..N {
-                sum = sum + f.h[n][m] * j[n][i] * j[m][k];
-            }
-        }
-        sum
+    // Every mixed term here has a linear rate, volatility or time column.
+    // Its sole nonzero map is k -> k - 2. The log price terms are pulled
+    // back separately below, including their coordinate curvature.
+    let hessian = |f: Jet, i: usize, k: usize, strip: bool| {
+        debug_assert!(k >= 4);
+        let m = k - 2;
+        let jac = if strip { &strip_j } else { &j };
+        (0..N).fold(Wide::ZERO, |s, n| s + f.h[n][m] * jac[n][i] * j[m][k])
     };
     // These contrasts represent dH/H-dS/S, dK/K-dS/S and dK/K-dH/H.
     // Store their quadratic form directly, never a rounded physical Euler sum.
@@ -1773,32 +1958,12 @@ fn price_wide<T: Real>(spec: &BarrierOptionSpec<T>, vanilla: bool) -> T {
                     / norm
                     / norm;
 
-                let mut jac = j;
-                let mut curvature = hh;
-                if strip {
-                    jac[1][1] = Wide::ZERO;
-                    jac[1][2] = -Wide::ONE;
-                    curvature[1][1][1] = Wide::ZERO;
-                    curvature[1][2][2] = Wide::ONE;
-                }
-                let gradient =
-                    |f: Jet, i: usize| (0..N).fold(Wide::ZERO, |s, n| s + f.g[n] * jac[n][i]);
-                let hessian = |f: Jet, i: usize, k: usize| {
-                    let mut sum = Wide::ZERO;
-                    for n in 0..N {
-                        sum = sum + f.g[n] * curvature[n][i][k];
-                        for m in 0..N {
-                            sum = sum + f.h[n][m] * jac[n][i] * jac[m][k];
-                        }
-                    }
-                    sum
-                };
                 for i in 1..8 {
                     if i >= 4 {
                         g[i] = amount * gradient(a, i) / scale[i];
                     }
                     for k in i.max(4)..8 {
-                        let dpay = hessian(a, i, k)
+                        let dpay = hessian(a, i, k, strip)
                             + if i == prefactor {
                                 gradient(a, k)
                             } else {
@@ -1861,7 +2026,7 @@ fn price_wide<T: Real>(spec: &BarrierOptionSpec<T>, vanilla: bool) -> T {
                         g[i] = amount * powers[i] / scale[i];
                     }
                     for k in i.max(4)..8 {
-                        let factor = hessian(log, i, k) + powers[i] * powers[k];
+                        let factor = hessian(log, i, k, false) + powers[i] * powers[k];
                         h[i][k] = amount * factor / scale[i] / scale[k];
                     }
                 }
@@ -1876,7 +2041,7 @@ fn price_wide<T: Real>(spec: &BarrierOptionSpec<T>, vanilla: bool) -> T {
     let drift = rt - qt - w * 0.5;
     let distance = ell - drift;
     let mut qt_final = q.g[5] / v[7];
-    let mut time: [Wide; 8] = std::array::from_fn(|i| hessian(q, i, 7) / scale[i] / v[7]);
+    let mut time: [Wide; 8] = std::array::from_fn(|i| hessian(q, i, 7, false) / scale[i] / v[7]);
     if !vanilla && !deterministic {
         let qt_hit = (-rt - distance * distance / w * 0.5).exp() * ell.abs() * Wide::inv_sqrt_tau()
             / w.sqrt()
@@ -1934,7 +2099,7 @@ fn price_wide<T: Real>(spec: &BarrierOptionSpec<T>, vanilla: bool) -> T {
                 * if k == 7 {
                     time[i]
                 } else {
-                    hessian(q, i, k) / scale[i] / scale[k]
+                    hessian(q, i, k, false) / scale[i] / scale[k]
                 };
         }
     }
@@ -1950,13 +2115,6 @@ fn price_wide<T: Real>(spec: &BarrierOptionSpec<T>, vanilla: bool) -> T {
         h[1][8] = -v[0] * q.g[0] / v[1] / nh;
     }
     terms.push(jet_term(g, h));
-    let value = sum_values(
-        payoff
-            .values
-            .into_iter()
-            .map(|a| v[1] * a)
-            .chain(std::iter::once(v[0] * q.v)),
-    );
     let inputs = [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], xh, xk, xkh];
     T::lift_jet2_terms(&inputs, value, &terms)
 }
@@ -1976,14 +2134,17 @@ pub fn price_barrier_option<T: Real>(spec: &BarrierOptionSpec<T>) -> T {
         spec.spot.val() >= spec.barrier.val()
     };
     let knocked_in = matches!(spec.barrier_type, BarrierType::DownIn | BarrierType::UpIn);
-    if breached {
-        return if knocked_in {
-            price_wide(spec, true)
-        } else {
+    if breached && !knocked_in {
+        return spec.rebate;
+    }
+    if !breached && !spec.monitoring.has_future_checks() && knocked_in {
+        return if spec.expiry.val() <= 0. {
             spec.rebate
+        } else {
+            discounted_cash(spec.rebate, -spec.rate * spec.expiry)
         };
     }
-    price_wide(spec, false)
+    price_wide(spec, breached || !spec.monitoring.has_future_checks())
 }
 
 pub fn barrier_option_greeks_dual5(spec: &BarrierOptionSpec<f64>) -> (f64, [f64; 5]) {

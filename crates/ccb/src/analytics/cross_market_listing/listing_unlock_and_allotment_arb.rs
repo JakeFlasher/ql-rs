@@ -1,7 +1,11 @@
 //! Listing-day pricing, ex-rights and allotment arbitrage, sub-new lifecycle convergence, and pre-conversion unlock analytics.
 
+use super::super::CbAnalyticsContext;
 use super::super::common::all_finite;
-use super::super::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use super::listing_bridge;
+use super::primary_placement_and_underwriting::Placement;
+use crate::governance::{ExactRatio, inst_decimal};
+use ql_math::scaled_math::mul_ratio;
 use serde::{Deserialize, Serialize};
 
 /// Specification for Chinese convertible bond listing-day valuation, call-auction band, and IPO flipper pressure.
@@ -52,8 +56,7 @@ impl CbListingDayPricingSpec {
         day1_institutional_absorption_demand_rmb: f64,
         flipper_supply_discount_elasticity: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let candidate = Self {
             issue_size_rmb,
             shareholder_placement_share,
@@ -95,9 +98,10 @@ pub struct CbListingDayPricingReport {
     pub expected_day1_equilibrium_price_100: f64,
     /// Expected 9:25 opening call-auction print per 100 par (clamped to `[70.0, 130.0]`).
     pub expected_opening_auction_price_100: f64,
-    /// Whether the opening print hits `130.0` and triggers an immediate 9:30–10:00 suspension.
+    /// First matched print on listing day under the SSE/SZSE exchange scenario.
+    /// A 20% move either way triggers a 30-minute halt. A 30% move halts trading until 14:57.
     pub triggers_immediate_opening_suspension: bool,
-    /// Post-resumption (10:00) expected upside gap per 100 par above the capped 9:25 opening auction price (`>= 0`).
+    /// Post-resumption expected upside gap per 100 par above the capped 9:25 opening auction price (`>= 0`).
     pub post_resumption_upside_gap_100: f64,
 }
 
@@ -128,7 +132,7 @@ pub fn evaluate_cb_listing_day_pricing_and_flipper_pressure(
     if spec.issue_size_rmb <= 0.0
         || !(0.0..=1.0).contains(&spec.shareholder_placement_share)
         || !(0.0..=1.0).contains(&spec.locked_controlling_shareholder_share)
-        || spec.locked_controlling_shareholder_share > spec.shareholder_placement_share + 1e-12
+        || spec.locked_controlling_shareholder_share > spec.shareholder_placement_share
         || spec.locked_controlling_shareholder_share >= 1.0
         || !(0.0..=1.0).contains(&spec.unrestricted_shareholder_day1_flip_rate)
         || !(0.0..=1.0).contains(&spec.online_lottery_day1_flip_rate)
@@ -147,7 +151,11 @@ pub fn evaluate_cb_listing_day_pricing_and_flipper_pressure(
         ));
     }
 
-    let listing_parity_100 = (100.0 / spec.initial_conversion_price) * spec.listing_morning_spot;
+    let listing_parity_100 = mul_ratio(
+        100.,
+        spec.listing_morning_spot,
+        spec.initial_conversion_price,
+    );
     let parity_implied_price =
         listing_parity_100 * (1.0 + spec.peer_benchmark_conversion_premium_rate);
     let bond_floor_implied_price =
@@ -157,8 +165,8 @@ pub fn evaluate_cb_listing_day_pricing_and_flipper_pressure(
         .max(spec.pure_bond_floor_100.min(parity_implied_price));
 
     let unrestricted_shareholder_share =
-        (spec.shareholder_placement_share - spec.locked_controlling_shareholder_share).max(0.0);
-    let online_lottery_share = (1.0 - spec.shareholder_placement_share).max(0.0);
+        spec.shareholder_placement_share - spec.locked_controlling_shareholder_share;
+    let online_lottery_share = 1.0 - spec.shareholder_placement_share;
     let day1_tradable_float_par_rmb =
         spec.issue_size_rmb * (1.0 - spec.locked_controlling_shareholder_share);
     let expected_day1_flipper_sell_par_rmb = spec.issue_size_rmb
@@ -176,7 +184,8 @@ pub fn evaluate_cb_listing_day_pricing_and_flipper_pressure(
         fundamental_fair_clean_price_100 * (-1e-4 * day1_flipper_supply_discount_bps).exp();
     let expected_day1_equilibrium_price_100 = raw_equilibrium_price.clamp(56.7, 157.3);
     let expected_opening_auction_price_100 = expected_day1_equilibrium_price_100.clamp(70.0, 130.0);
-    let triggers_immediate_opening_suspension = expected_opening_auction_price_100 >= 130.0 - 1e-9;
+    let triggers_immediate_opening_suspension =
+        expected_opening_auction_price_100 <= 80.0 || expected_opening_auction_price_100 >= 120.0;
     let post_resumption_upside_gap_100 =
         (expected_day1_equilibrium_price_100 - expected_opening_auction_price_100).max(0.0);
     let report = CbListingDayPricingReport {
@@ -212,6 +221,7 @@ pub fn evaluate_cb_listing_day_pricing_and_flipper_pressure(
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CbExRightsPlacementArbitrageSpec {
+    /// Assume a half-hand cutoff in Shanghai, complete 100-yuan units otherwise.
     pub is_shanghai_venue_lot_rounding: bool,
     pub spot_price_t_minus_1: f64,
     pub total_shares_outstanding: f64,
@@ -229,8 +239,7 @@ impl CbExRightsPlacementArbitrageSpec {
     /// shares and issue par, investor size, costs and selling pressure are
     /// illustrative assumptions, not observed issuance or executable returns.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let spec = Self {
             is_shanghai_venue_lot_rounding: ctx.contract.spec.spec.venue
                 == crate::contract::Venue::Sse,
@@ -320,19 +329,29 @@ pub fn evaluate_cb_ex_rights_placement_arbitrage(
         ));
     }
 
-    let theoretical_cb_par_per_share_cny =
-        spec.total_cb_issue_par_cny / spec.total_shares_outstanding;
+    let held = ExactRatio::integer(spec.shares_purchased_by_investor as u128);
+    if spec.total_shares_outstanding <= usize::MAX as f64
+        && held
+            .checked_cmp(&inst_decimal(spec.total_shares_outstanding)?)?
+            .is_gt()
+    {
+        return Err(crate::errors::CcbError::InvalidRequest(
+            "shares purchased exceed outstanding shares".into(),
+        ));
+    }
+    let placement = Placement::new(
+        spec.is_shanghai_venue_lot_rounding,
+        spec.total_cb_issue_par_cny,
+        spec.total_shares_outstanding,
+        0.5,
+    )?;
+    let allocation = placement.allocate(&held)?;
+    let theoretical_cb_par_per_share_cny = allocation.placement_par_per_share;
     let theoretical_cb_par_per_100_stock_cny =
         100.0 * theoretical_cb_par_per_share_cny / spec.spot_price_t_minus_1;
     let stock_position_market_value_cny =
         spec.shares_purchased_by_investor as f64 * spec.spot_price_t_minus_1;
-    let raw_entitlement_cny =
-        spec.shares_purchased_by_investor as f64 * theoretical_cb_par_per_share_cny;
-    let allocated_cb_par_cny = if spec.is_shanghai_venue_lot_rounding {
-        ((raw_entitlement_cny / 1_000.0 + 0.5).floor()).max(0.0) * 1_000.0
-    } else {
-        (raw_entitlement_cny / 100.0).floor().max(0.0) * 100.0
-    };
+    let allocated_cb_par_cny = allocation.allocated_par_amount;
     if allocated_cb_par_cny <= 0.0 || !allocated_cb_par_cny.is_finite() {
         return Err(crate::errors::CcbError::InvalidRequest(
             "allocated CB par must be positive".into(),
@@ -343,15 +362,7 @@ pub fn evaluate_cb_ex_rights_placement_arbitrage(
     let lot_rounding_amplification_ratio =
         effective_cb_par_per_100_stock_cny / theoretical_cb_par_per_100_stock_cny;
 
-    let raw_min_shares_f64 = (500.0 / theoretical_cb_par_per_share_cny).ceil();
-    if !raw_min_shares_f64.is_finite() || raw_min_shares_f64 > usize::MAX as f64 {
-        return Err(crate::errors::CcbError::InvalidRequest(
-            "minimum half-lot share count is outside the supported range".into(),
-        ));
-    }
-    let raw_min_shares = raw_min_shares_f64 as usize;
-    let minimum_shares_for_shanghai_half_lot =
-        ((raw_min_shares.saturating_add(99) / 100).max(1)) * 100;
+    let minimum_shares_for_shanghai_half_lot = placement.shanghai_half_lot()?;
 
     let gross_cb_profit_cny =
         (allocated_cb_par_cny / 100.0) * (spec.expected_cb_listing_clean_price_100 - 100.0);
@@ -365,10 +376,9 @@ pub fn evaluate_cb_ex_rights_placement_arbitrage(
         - stock_round_trip_friction_cny)
         / stock_position_market_value_cny)
         .max(0.0);
-    let total_equity_market_cap_cny = spec.total_shares_outstanding * spec.spot_price_t_minus_1;
-    let implied_issue_wealth_transfer_ratio = (spec.total_cb_issue_par_cny
-        * (spec.expected_cb_listing_clean_price_100 / 100.0 - 1.0).max(0.0))
-        / total_equity_market_cap_cny;
+    let implied_issue_wealth_transfer_ratio = (theoretical_cb_par_per_share_cny
+        / spec.spot_price_t_minus_1)
+        * (spec.expected_cb_listing_clean_price_100 / 100.0 - 1.0).max(0.0);
     let expected_ex_rights_stock_gap_drop_pct =
         implied_issue_wealth_transfer_ratio * spec.ex_rights_sell_pressure_multiplier;
     let unhedged_expected_net_profit_cny = expected_cb_listing_net_profit_cny
@@ -441,8 +451,7 @@ impl CbSubNewListingConsolidationSpec {
     /// Assume one turn of turnover, 50% retail allotment, 3% stock borrow, 2.5%
     /// funding and no dividends; missing equity volatility defaults to 30%.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let days_to_conversion =
             (ctx.contract.spec.spec.conversion.window_start - ctx.contract.valuation_date) as f64;
         let spec = Self {
@@ -519,7 +528,7 @@ pub fn evaluate_cb_sub_new_listing_and_unlock_convergence(
         ));
     }
 
-    let conversion_parity_100 = 100.0 * spec.spot_price / spec.conversion_price;
+    let conversion_parity_100 = mul_ratio(100., spec.spot_price, spec.conversion_price);
     let observed_conversion_premium_rate =
         (spec.cb_clean_price_100 - conversion_parity_100) / conversion_parity_100;
     let observed_parity_discount_100 = (conversion_parity_100 - spec.cb_clean_price_100).max(0.0);
@@ -532,17 +541,15 @@ pub fn evaluate_cb_sub_new_listing_and_unlock_convergence(
         * (spec.stock_borrow_annual_rate + spec.expected_dividend_yield_annual)
         + spec.cb_clean_price_100 * spec.funding_annual_rate)
         * lockup_horizon_years;
-    let atm_put_per_share = ql_vol::black_scholes_price(
-        spec.spot_price,
-        spec.spot_price,
+    let unhedged_lockup_atm_put_protection_cost_100 = ql_vol::black_scholes_price(
+        conversion_parity_100,
+        conversion_parity_100,
         spec.equity_volatility_annual,
         lockup_horizon_years,
         spec.funding_annual_rate,
         spec.expected_dividend_yield_annual,
         false,
     );
-    let unhedged_lockup_atm_put_protection_cost_100 =
-        (100.0 / spec.conversion_price) * atm_put_per_share;
     let net_locked_in_convergence_arbitrage_100 =
         observed_parity_discount_100 - theoretical_lockup_hedge_carry_cost_100;
     let annualized_convergence_arbitrage_yield =
@@ -607,8 +614,7 @@ impl CbPreConversionUnlockArbitrageSpec {
         unlock_day_stock_price_impact_coefficient: f64,
         round_trip_execution_cost_100: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         if !days_until_conversion_window_opens.is_finite()
             || !(1.0..=252.0).contains(&days_until_conversion_window_opens)
             || days_until_conversion_window_opens.fract() != 0.0
@@ -731,9 +737,11 @@ pub fn evaluate_cb_pre_conversion_unlock_negative_premium_arbitrage(
         spec.cb_dirty_price_100 / current_conversion_parity_100 - 1.0;
     let raw_negative_premium_discount_100 =
         (current_conversion_parity_100 - spec.cb_dirty_price_100).max(0.0);
+    let funding_cost_100 =
+        spec.cb_dirty_price_100 * spec.annual_funding_cost_rate * holding_horizon_years;
     let short_borrow_and_funding_carry_cost_100 =
         current_conversion_parity_100 * spec.annual_stock_borrow_fee_rate * holding_horizon_years
-            + spec.cb_dirty_price_100 * spec.annual_funding_cost_rate * holding_horizon_years;
+            + funding_cost_100;
     let locked_short_hedge_net_arbitrage_profit_100 = raw_negative_premium_discount_100
         - short_borrow_and_funding_carry_cost_100
         - spec.round_trip_execution_cost_100;
@@ -748,6 +756,7 @@ pub fn evaluate_cb_pre_conversion_unlock_negative_premium_arbitrage(
         * spec.stock_annualized_volatility
         * holding_horizon_years.sqrt();
     let unhedged_breakeven_stock_drawdown_ratio = (raw_negative_premium_discount_100
+        - funding_cost_100
         - unlock_day_selling_pressure_slippage_100
         - spec.round_trip_execution_cost_100)
         .max(0.0)
@@ -808,10 +817,13 @@ pub struct CbMajorShareholderPlacementFinancingSpec {
 pub struct CbMajorShareholderPlacementFinancingReport {
     pub subscribed_cb_par_amount_yuan: f64,
     pub shareholder_share_of_total_issue_ratio: f64,
+    /// Complete ten-point decreases on full exit, assuming no earlier holdings
+    /// and the twenty-percent threshold was first reached in this placement.
     pub mandatory_10pct_disclosure_filings_for_full_exit: usize,
     pub borrowed_financing_principal_yuan: f64,
     pub own_equity_capital_committed_yuan: f64,
     pub financing_interest_and_fee_per_100_par: f64,
+    /// Financing costs less accrued coupons, negative for positive carry.
     pub net_holding_cost_per_100_par: f64,
     pub breakeven_unlock_market_price_100: f64,
     pub target_roe_unlock_market_price_100: f64,
@@ -861,7 +873,17 @@ pub fn evaluate_cb_major_shareholder_placement_financing_and_unlock_breakeven(
     let subscribed_cb_par_amount_yuan =
         spec.total_cb_issue_amount_yuan * shareholder_share_of_total_issue_ratio;
     let mandatory_10pct_disclosure_filings_for_full_exit =
-        (shareholder_share_of_total_issue_ratio / 0.10).floor() as usize;
+        if spec.shareholder_placement_participation_ratio < 0.2 {
+            0
+        } else {
+            let tenths = inst_decimal(spec.major_shareholder_ownership_ratio)?
+                .times(&inst_decimal(
+                    spec.shareholder_placement_participation_ratio,
+                )?)?
+                .times(&ExactRatio::integer(10))?
+                .floor()? as usize;
+            if tenths >= 2 { tenths } else { 0 }
+        };
     let borrowed_financing_principal_yuan =
         subscribed_cb_par_amount_yuan * spec.debt_financed_subscription_fraction;
     let own_equity_capital_committed_yuan =
@@ -871,15 +893,12 @@ pub fn evaluate_cb_major_shareholder_placement_financing_and_unlock_breakeven(
             * spec.annualized_pledge_financing_rate
             * spec.lockup_holding_period_years
             + spec.upfront_channel_and_advisory_fee_ratio);
-    let net_holding_cost_per_100_par = (financing_interest_and_fee_per_100_par
-        - spec.expected_coupon_accrual_during_lockup_100)
-        .max(0.0);
+    let net_holding_cost_per_100_par =
+        financing_interest_and_fee_per_100_par - spec.expected_coupon_accrual_during_lockup_100;
     let slippage_keep = 1.0 - spec.block_trade_and_10pct_disclosure_slippage_ratio;
-    let breakeven_unlock_market_price_100 = (100.0 + financing_interest_and_fee_per_100_par
-        - spec.expected_coupon_accrual_during_lockup_100)
-        / slippage_keep;
-    let target_roe_unlock_market_price_100 = (100.0 + financing_interest_and_fee_per_100_par
-        - spec.expected_coupon_accrual_during_lockup_100
+    let breakeven_unlock_market_price_100 = (100.0 + net_holding_cost_per_100_par) / slippage_keep;
+    let target_roe_unlock_market_price_100 = (100.0
+        + net_holding_cost_per_100_par
         + 100.0
             * (1.0 - spec.debt_financed_subscription_fraction)
             * spec.target_annualized_roe_on_own_capital
@@ -960,7 +979,7 @@ impl CbPreConversionLockupArbitrageSpec {
         probability_of_forced_recall: f64,
         expected_loss_per_100_if_recalled: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let cb_dirty_price_per_100 = bridge.effective_dirty_price_per_100.clamp(80.01, 400.0);
         let current_stock_price = ctx.market.spot;
         let initial_conversion_price = ctx
@@ -987,6 +1006,7 @@ pub struct CbPreConversionLockupArbitrageReport {
     pub initial_negative_conversion_premium_ratio: f64,
     pub gross_locked_discount_spread_per_100: f64,
     pub dividend_adjusted_conversion_price: f64,
+    /// Signed parity change after compensating the stock lender for the dividend.
     pub dividend_clause_net_extra_share_bonus_per_100: f64,
     pub holding_period_borrow_and_margin_cost_per_100: f64,
     pub expected_recall_tail_cost_per_100: f64,
@@ -1046,14 +1066,11 @@ pub fn evaluate_cb_pre_conversion_lockup_negative_premium_box_arbitrage(
         initial_conversion_parity_100 - spec.cb_dirty_price_per_100;
     let dividend_adjusted_conversion_price =
         spec.initial_conversion_price - spec.expected_cash_dividend_per_share_before_entry;
-    let ex_dividend_stock_price =
-        (spec.current_stock_price - spec.expected_cash_dividend_per_share_before_entry).max(0.01);
-    let extra_shares_from_reset =
-        (100.0 / dividend_adjusted_conversion_price) - (100.0 / spec.initial_conversion_price);
-    let short_dividend_reimbursement = (100.0 / spec.initial_conversion_price)
-        * spec.expected_cash_dividend_per_share_before_entry;
-    let dividend_clause_net_extra_share_bonus_per_100 =
-        (extra_shares_from_reset * ex_dividend_stock_price - short_dividend_reimbursement).max(0.0);
+    // Ex-dividend parity less entry parity, including the short's reimbursement.
+    let dividend_clause_net_extra_share_bonus_per_100 = 100.0
+        * ((spec.current_stock_price - spec.initial_conversion_price)
+            / spec.initial_conversion_price)
+        * (spec.expected_cash_dividend_per_share_before_entry / dividend_adjusted_conversion_price);
     let tau = spec.remaining_days_to_conversion_window / 365.0;
     let holding_period_borrow_and_margin_cost_per_100 = initial_conversion_parity_100
         * tau
@@ -1222,8 +1239,7 @@ impl CbSubNewListingPremiumDecaySpec {
     /// Entry is bounded to one through 180 days; peer premium, decay half-life
     /// and shareholder lockup are illustrative assumptions, not observed terms.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let spec = Self {
             conversion_value_yuan: bridge.parity_per_100.clamp(50.0, 220.0),
             current_cb_market_price_yuan: bridge.effective_dirty_price_per_100.clamp(80.0, 320.0),
@@ -1362,8 +1378,7 @@ impl CbAllotmentBridgeFinancingSpec {
         expected_stock_ex_rights_drop_pct: f64,
         transaction_fee_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let candidate = Self {
             underlying_stock_holding_market_value_yuan,
             allotment_ratio_cb_par_per_stock_value,
@@ -1431,6 +1446,11 @@ pub fn evaluate_cb_allotment_bridge_financing_and_breakeven(
 
     let allotted_cb_par_yuan = spec.underlying_stock_holding_market_value_yuan
         * spec.allotment_ratio_cb_par_per_stock_value;
+    if !(spec.underlying_stock_holding_market_value_yuan + allotted_cb_par_yuan).is_finite() {
+        return Err(crate::errors::CcbError::InvalidMarketData(
+            "combined stock and bond exposure is non-finite".into(),
+        ));
+    }
     let own_capital_deployed_yuan = allotted_cb_par_yuan * spec.own_capital_margin_ratio;
     let bridge_loan_principal_yuan = allotted_cb_par_yuan - own_capital_deployed_yuan;
     let bridge_interest_cost_yuan = bridge_loan_principal_yuan
@@ -1448,8 +1468,8 @@ pub fn evaluate_cb_allotment_bridge_financing_and_breakeven(
     let annualized_return_on_own_capital_pct =
         return_on_own_capital_pct * (365.0 / spec.lockup_carry_days as f64);
     let breakeven_debut_cb_price_per_100 = 100.0
-        * (allotted_cb_par_yuan + bridge_interest_cost_yuan + stock_ex_rights_drag_yuan)
-        / (allotted_cb_par_yuan * (1.0 - spec.transaction_fee_rate));
+        * (1.0 + (bridge_interest_cost_yuan + stock_ex_rights_drag_yuan) / allotted_cb_par_yuan)
+        / (1.0 - spec.transaction_fee_rate);
     let report = CbAllotmentBridgeFinancingReport {
         allotted_cb_par_yuan,
         own_capital_deployed_yuan,
@@ -1486,7 +1506,9 @@ pub fn evaluate_cb_allotment_bridge_financing_and_breakeven(
 pub struct CbExchangeAllotmentRoundingArbitrageSpec {
     pub is_shanghai_exchange_lot_settlement: bool,
     pub stock_spot_price_yuan: f64,
+    /// A rounded recurring quote matching the board cutoff qualifies at equality.
     pub allotment_yuan_per_share: f64,
+    /// Assumed inclusive carry cutoff for a 1,000-yuan hand.
     pub shanghai_fractional_lot_cutoff: f64,
     pub expected_cb_listing_net_gain_rate: f64,
     pub expected_stock_ex_rights_drop_pct: f64,
@@ -1506,8 +1528,7 @@ impl CbExchangeAllotmentRoundingArbitrageSpec {
         stock_round_trip_fee_rate: f64,
         stock_board_lot_shares: usize,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let candidate = Self {
             is_shanghai_exchange_lot_settlement,
             stock_spot_price_yuan: ctx.market.spot,
@@ -1572,50 +1593,25 @@ pub fn evaluate_cb_exchange_allotment_rounding_arbitrage(
     spec: &CbExchangeAllotmentRoundingArbitrageSpec,
 ) -> Result<CbExchangeAllotmentRoundingArbitrageReport, crate::errors::CcbError> {
     validate_cb_exchange_allotment_rounding_arbitrage_spec(spec)?;
-    let settlement_unit_par_yuan = if spec.is_shanghai_exchange_lot_settlement {
-        1_000.0
-    } else {
-        100.0
-    };
-    let target_entitlement_par_yuan = if spec.is_shanghai_exchange_lot_settlement {
-        settlement_unit_par_yuan * spec.shanghai_fractional_lot_cutoff
-    } else {
-        settlement_unit_par_yuan
-    };
-    let board_lot_shares = spec.stock_board_lot_shares as f64;
-    let raw_lots = target_entitlement_par_yuan / (board_lot_shares * spec.allotment_yuan_per_share);
-    let required_lots = (raw_lots - 1.0e-12).max(1.0).ceil();
-    if !required_lots.is_finite() || required_lots < 1.0 {
-        return Err(crate::errors::CcbError::InvalidMarketData(
-            "CB allotment minimum lot calculation is non-finite".into(),
-        ));
-    }
-    let required_lots_usize = required_lots as usize;
-    if required_lots_usize == usize::MAX
-        || required_lots_usize > usize::MAX / spec.stock_board_lot_shares
-    {
-        return Err(crate::errors::CcbError::InvalidMarketData(
+    let (minimum_qualifying_shares, allocation) = Placement::new(
+        spec.is_shanghai_exchange_lot_settlement,
+        spec.allotment_yuan_per_share,
+        1.0,
+        spec.shanghai_fractional_lot_cutoff,
+    )
+    .and_then(|terms| {
+        terms.first_board_lot(spec.stock_board_lot_shares, spec.allotment_yuan_per_share)
+    })
+    .map_err(|_| {
+        crate::errors::CcbError::InvalidMarketData(
             "CB allotment minimum share count exceeds supported range".into(),
-        ));
-    }
-    let minimum_qualifying_shares = required_lots_usize.max(1) * spec.stock_board_lot_shares;
+        )
+    })?;
+    let settlement_unit_par_yuan = allocation.placement_unit_par;
     let required_stock_capital_yuan = minimum_qualifying_shares as f64 * spec.stock_spot_price_yuan;
     let unrounded_entitlement_par_yuan =
         minimum_qualifying_shares as f64 * spec.allotment_yuan_per_share;
-    let q = unrounded_entitlement_par_yuan / settlement_unit_par_yuan;
-    let q_floor = q.floor();
-    let q_remainder = q - q_floor;
-    let allotted_lots = if spec.is_shanghai_exchange_lot_settlement {
-        q_floor
-            + if q_remainder + 1.0e-12 >= spec.shanghai_fractional_lot_cutoff {
-                1.0
-            } else {
-                0.0
-            }
-    } else {
-        q_floor
-    };
-    let actual_allotted_par_yuan = settlement_unit_par_yuan * allotted_lots;
+    let actual_allotted_par_yuan = allocation.allocated_par_amount;
     let effective_allotment_amplification_multiple =
         actual_allotted_par_yuan / unrounded_entitlement_par_yuan;
     let expected_cb_allotment_profit_yuan =
@@ -1684,8 +1680,7 @@ impl CbSubscriptionToListingGapAndBreakParSpec {
         peer_log_moneyness_convexity_slope: f64,
         first_day_flipper_selling_discount_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let initial_conversion_price_yuan = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date);
@@ -1863,8 +1858,7 @@ impl CbConvertibleLockupStartHolidayShiftAndPreConversionSqueezeSpec {
         hedge_and_funding_carry_rate_annual: f64,
         day1_conversion_selling_impact_coeff: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let candidate = Self {
             current_cb_dirty_price_per_100: bridge.effective_dirty_price_per_100,
             current_stock_price_yuan: ctx.market.spot,
@@ -2038,7 +2032,7 @@ impl CbConversionSharesT1ListingCalendarAndHolidayExDividendTrapSpec {
         t1_execution_slippage_ratio: f64,
         risk_aversion_gap_penalty_coeff: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let _bridge = listing_bridge(ctx)?;
         let cum_dividend_stock_price_yuan = ctx.market.spot.clamp(1.0, 500.0);
         let cum_dividend_conversion_price_yuan = ctx
             .contract
@@ -2123,22 +2117,25 @@ pub fn evaluate_cb_conversion_shares_t1_listing_calendar_and_holiday_ex_dividend
     let ex_conversion_shares_per_100_par = 100.0 / adjusted_ex_dividend_conversion_price_yuan;
     let after_tax_dividend_per_share =
         spec.cash_dividend_per_share_yuan * (1.0 - spec.dividend_withholding_tax_rate);
-    let convert_on_t_minus_1_cum_rights_proceeds_100 = cum_conversion_shares_per_100_par
-        * ((1.0 + spec.bonus_and_transfer_shares_per_share)
-            * theoretical_ex_dividend_stock_price_yuan
-            * (1.0 - spec.t1_execution_slippage_ratio)
-            + after_tax_dividend_per_share);
-    let convert_on_record_date_t_trap_proceeds_100 = cum_conversion_shares_per_100_par
-        * theoretical_ex_dividend_stock_price_yuan
-        * (1.0 - spec.t1_execution_slippage_ratio);
-    let convert_on_ex_date_t_plus_1_proceeds_100 = ex_conversion_shares_per_100_par
-        * theoretical_ex_dividend_stock_price_yuan
-        * (1.0 - spec.t1_execution_slippage_ratio);
-    let record_date_t_conversion_dividend_trap_loss_100 = convert_on_ex_date_t_plus_1_proceeds_100
-        .max(convert_on_t_minus_1_cum_rights_proceeds_100)
-        - convert_on_record_date_t_trap_proceeds_100;
-    let t_minus_1_vs_ex_date_tax_and_rounding_spread_100 =
-        convert_on_ex_date_t_plus_1_proceeds_100 - convert_on_t_minus_1_cum_rights_proceeds_100;
+    let sale_fraction = 1.0 - spec.t1_execution_slippage_ratio;
+    let sold_ex_share = theoretical_ex_dividend_stock_price_yuan * sale_fraction;
+    let convert_on_record_date_t_trap_proceeds_100 =
+        cum_conversion_shares_per_100_par * sold_ex_share;
+    let convert_on_ex_date_t_plus_1_proceeds_100 = ex_conversion_shares_per_100_par * sold_ex_share;
+    let entitlement = cum_conversion_shares_per_100_par
+        * (spec.bonus_and_transfer_shares_per_share * sold_ex_share + after_tax_dividend_per_share);
+    let convert_on_t_minus_1_cum_rights_proceeds_100 =
+        convert_on_record_date_t_trap_proceeds_100 + entitlement;
+    // Both cum and ex holders benefit from the same bonus share factor.
+    // Only the cash adjustment, tax and execution cost distinguish them.
+    let cash = spec.cash_dividend_per_share_yuan;
+    let strike = spec.cum_dividend_conversion_price_yuan;
+    let t_minus_1_vs_ex_date_tax_and_rounding_spread_100 = cum_conversion_shares_per_100_par
+        * cash
+        * ((spec.cum_dividend_stock_price_yuan - strike) * sale_fraction / (strike - cash)
+            + (spec.dividend_withholding_tax_rate - spec.t1_execution_slippage_ratio));
+    let record_date_t_conversion_dividend_trap_loss_100 =
+        entitlement + t_minus_1_vs_ex_date_tax_and_rounding_spread_100.max(0.);
     let t1_holiday_overnight_volatility_penalty_100 = spec.risk_aversion_gap_penalty_coeff
         * spec.daily_stock_volatility
         * (spec.calendar_days_between_t_and_t1_listing as f64).sqrt()

@@ -5,7 +5,7 @@
 
 use crate::dated_bond_option::{DatedBondOptionError, DatedBondTerms, DatedFixedBondSpec};
 use ql_ad::{Real, TapeScope};
-use ql_curves::{Compounding, YieldTermStructure};
+use ql_curves::{Compounding, YieldTermStructure, discount_growth, log_discount_ratio};
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DayCounter, Frequency, Period, TimeError,
 };
@@ -61,6 +61,10 @@ fn pos_finite<T: Real>(x: T) -> bool {
     x.all_lanes_finite() && x.val() > 0.0
 }
 
+fn passive_zero<T: Real>(x: T) -> bool {
+    x.val() == 0. && !x.has_nonzero_derivative_lanes()
+}
+
 #[inline]
 fn ensure(cond: bool, err: E) -> Res<()> {
     if cond { Ok(()) } else { Err(err) }
@@ -108,6 +112,12 @@ fn df_at<T: Real>(c: CurveRef<'_, T>, date: Date) -> Res<T> {
     Ok(curve_df(c, date)?.1)
 }
 
+fn forward_growth<T: Real>(c: CurveRef<'_, T>, start: Date, end: Date) -> Res<T> {
+    let (a, pa) = curve_df(c, start)?;
+    let (b, pb) = curve_df(c, end)?;
+    Ok(discount_growth(c.0, a, pa, b, pb))
+}
+
 #[inline]
 fn bond_accrued_per_100(bond: &DatedBondTerms, settle: Date) -> Res<f64> {
     ensure(settle <= bond.redemption_date(), E::InvalidDates)?;
@@ -137,18 +147,25 @@ fn compound_growth_and_excess<T: Real>(rate: T, alpha: f64, cmp: Compounding) ->
     if alpha == 0.0 {
         return Ok((T::one(), T::zero()));
     }
-    let ex = match cmp {
-        Compounding::Simple => rate * alpha,
-        Compounding::Continuous => (rate * alpha).exp_m1(),
-        Compounding::Compounded(f) => {
-            let m = f.periods_per_year() as f64;
-            let x = rate / m;
-            ensure(m > 0.0 && x.val() > -1.0, E::InvalidInput)?;
-            (x.ln_1p() * (m * alpha)).exp_m1()
-        }
-        _ => return Err(E::InvalidInput),
+    let (fac, ex) = if cmp == Compounding::Simple {
+        (rate.mul_add(T::from_f64(alpha), T::one()), rate * alpha)
+    } else {
+        let log = match cmp {
+            Compounding::Continuous => rate * alpha,
+            Compounding::Compounded(f) => {
+                let m = f64::from(f.periods_per_year());
+                ensure(m > 0. && rate.val() > -m, E::InvalidInput)?;
+                let log_base = if rate.val() < -0.5 * m {
+                    ((rate + m) / m).ln()
+                } else {
+                    (rate / m).ln_1p()
+                };
+                log_base * (m * alpha)
+            }
+            _ => return Err(E::InvalidInput),
+        };
+        (log.exp(), log.exp_m1())
     };
-    let fac = T::one() + ex;
     ensure(ex.all_lanes_finite() && pos_finite(fac), E::InvalidInput)?;
     Ok((fac, ex))
 }
@@ -182,21 +199,23 @@ struct RateCtx<'a, T: Real> {
 }
 
 impl<T: Real> RateCtx<'_, T> {
-    fn ibor(&self, fix: Date, s: Date, e: Date, alpha: f64) -> Res<T> {
-        if fix < self.as_of
+    fn historical(&self, fix: Date) -> bool {
+        fix < self.as_of
             || (fix == self.as_of && !self.forecast_today && self.hist.contains_key(&fix))
-        {
+    }
+
+    fn ibor(&self, fix: Date, s: Date, e: Date, alpha: f64) -> Res<T> {
+        if self.historical(fix) {
             let &r = self.hist.get(&fix).ok_or(E::MissingRateFixing(fix))?;
             ensure(r.all_lanes_finite(), E::InvalidInput)?;
             return Ok(r);
         }
         ensure(alpha.is_finite() && alpha > 0.0, E::InvalidDates)?;
         let p = self.proj.ok_or(E::MissingProjectionCurve)?;
-        let (df_s, df_e) = (df_at(p, s)?, df_at(p, e)?);
-        Ok((df_s - df_e) / (df_e * alpha))
+        Ok(forward_growth(p, s, e)? / alpha)
     }
 
-    fn overnight_cf(
+    fn overnight_excess(
         &self,
         start: Date,
         end: Date,
@@ -205,36 +224,52 @@ impl<T: Real> RateCtx<'_, T> {
     ) -> Res<T> {
         if start >= end {
             return if self.proj.is_none() && start == end {
-                Ok(T::one())
+                Ok(T::zero())
             } else {
                 Err(E::InvalidDates)
             };
         }
-        let (mut cf, mut d) = (T::one(), start);
+        let preceding = BusinessDayConvention::Preceding;
+        let last_reset = cal.try_adjust(end, preceding)?;
+        let (mut log, mut d) = (T::zero(), start);
+        let mut fix = cal.try_adjust(start, preceding)?;
         while d < end {
-            let use_hist = self.proj.is_none()
-                || d < self.as_of
-                || (d == self.as_of && !self.forecast_today && self.hist.contains_key(&d));
-            if !use_hist {
+            // Only complete forecast periods telescope. Stubs accrue the
+            // preceding business day's overnight rate for the days held.
+            if d == fix && d < last_reset && !self.historical(fix) {
                 let p = self.proj.ok_or(E::MissingProjectionCurve)?;
-                cf *= df_at(p, d)? / df_at(p, end)?;
-                break;
+                let (a, pa) = curve_df(p, d)?;
+                let (b, pb) = curve_df(p, last_reset)?;
+                log += log_discount_ratio(p.0, a, pa, b, pb);
+                d = last_reset;
+                fix = last_reset;
+                continue;
             }
-            let &r_d = self.hist.get(&d).ok_or(E::MissingRateFixing(d))?;
-            ensure(r_d.all_lanes_finite(), E::InvalidInput)?;
-            let d_next = advance_bdays(cal, d, 1)?.min(end);
+            let next_fix = advance_bdays(cal, fix, 1)?;
+            let r_d = self.ibor(
+                fix,
+                fix,
+                next_fix,
+                dc.year_fraction(fix, next_fix, None, None),
+            )?;
+            let d_next = next_fix.min(end);
             let delta = dc.year_fraction(d, d_next, None, None);
             ensure(
                 d_next > d && delta.is_finite() && delta > 0.0,
                 E::InvalidDates,
             )?;
-            let step = T::one() + r_d * delta;
-            ensure(pos_finite(step), E::InvalidInput)?;
-            cf *= step;
+            let step = r_d * delta;
+            ensure(step.all_lanes_finite() && step.val() > -1., E::InvalidInput)?;
+            log += step.ln_1p();
             d = d_next;
+            fix = next_fix;
         }
-        ensure(pos_finite(cf), E::InvalidInput)?;
-        Ok(cf)
+        let excess = log.exp_m1();
+        ensure(
+            excess.all_lanes_finite() && excess.val() > -1.,
+            E::InvalidInput,
+        )?;
+        Ok(excess)
     }
 }
 
@@ -274,7 +309,7 @@ fn valid_pos_times(times: &[f64]) -> bool {
 }
 
 impl<T: Real> BondCreditCurve<T> {
-    fn meta(&self) -> (Date, &DayCounter) {
+    pub(crate) fn meta(&self) -> (Date, &DayCounter) {
         match self {
             Self::FlatHazardRate {
                 reference_date,
@@ -324,9 +359,7 @@ impl<T: Real> BondCreditCurve<T> {
                     && survival_probs
                         .iter()
                         .all(|&s| pos_finite(s) && s.val() <= 1.0)
-                    && survival_probs
-                        .windows(2)
-                        .all(|w| w[1].val() <= w[0].val() + 1e-15)
+                    && survival_probs.windows(2).all(|w| w[1].val() <= w[0].val())
             }
         };
         ensure(ok, E::InvalidCreditCurve)
@@ -342,56 +375,64 @@ impl<T: Real> BondCreditCurve<T> {
                 return Ok(T::one());
             }
             let t = dc.year_fraction(ref_date, date, None, None);
-            ensure(t.is_finite() && t >= 0.0, E::InvalidDates)?;
-            let sp = match self {
-                Self::FlatHazardRate { hazard_rate, .. } => (-(*hazard_rate) * t).exp(),
-                Self::PiecewiseHazardRate {
-                    times,
-                    hazard_rates,
-                    ..
-                } => {
-                    let (mut cum, mut prev) = (T::zero(), 0.0);
-                    for (&ti, &hi) in times.iter().zip(hazard_rates) {
-                        let dt = t.min(ti) - prev;
-                        if dt > 0.0 {
-                            cum += hi * dt;
-                            prev = t.min(ti);
-                        }
-                    }
-                    if t > prev {
-                        cum += *hazard_rates.last().ok_or(E::InvalidCreditCurve)? * (t - prev);
-                    }
-                    (-cum).exp()
-                }
-                Self::SurvivalProbabilities {
-                    times: ts,
-                    survival_probs: sp_v,
-                    ..
-                } => {
-                    let n = ts.len();
-                    let log_s = if t <= ts[0] {
-                        sp_v[0].ln() * (t / ts[0])
-                    } else if t >= ts[n - 1] {
-                        let slope = if n == 1 {
-                            sp_v[0].ln() / ts[0]
-                        } else {
-                            (sp_v[n - 1].ln() - sp_v[n - 2].ln()) / (ts[n - 1] - ts[n - 2])
-                        };
-                        sp_v[n - 1].ln() + slope * (t - ts[n - 1])
-                    } else {
-                        let i = ts.partition_point(|&x| x <= t).saturating_sub(1);
-                        let (l, r) = (sp_v[i].ln(), sp_v[i + 1].ln());
-                        l + (r - l) * ((t - ts[i]) / (ts[i + 1] - ts[i]))
-                    };
-                    log_s.exp()
-                }
-            };
-            ensure(
-                pos_finite(sp) && sp.val() <= 1.0 + 1e-12,
-                E::InvalidCreditCurve,
-            )?;
-            Ok(sp)
+            self.survival_at_time(t)
         })
+    }
+
+    /// The caller validates the curve once before evaluating its time grid.
+    pub(crate) fn survival_at_time(&self, t: f64) -> Res<T> {
+        ensure(t.is_finite() && t >= 0.0, E::InvalidDates)?;
+        if t == 0. {
+            return Ok(T::one());
+        }
+        let sp = match self {
+            Self::FlatHazardRate { hazard_rate, .. } => (-(*hazard_rate) * t).exp(),
+            Self::PiecewiseHazardRate {
+                times,
+                hazard_rates,
+                ..
+            } => {
+                let (mut cum, mut prev) = (T::zero(), 0.0);
+                for (&ti, &hi) in times.iter().zip(hazard_rates) {
+                    let dt = t.min(ti) - prev;
+                    if dt > 0.0 {
+                        cum += hi * dt;
+                        prev = t.min(ti);
+                    }
+                }
+                if t > prev {
+                    cum += *hazard_rates.last().ok_or(E::InvalidCreditCurve)? * (t - prev);
+                }
+                (-cum).exp()
+            }
+            Self::SurvivalProbabilities {
+                times: ts,
+                survival_probs: sp_v,
+                ..
+            } => {
+                let n = ts.len();
+                let log_s = if t <= ts[0] {
+                    sp_v[0].ln() * (t / ts[0])
+                } else if t >= ts[n - 1] {
+                    let slope = if n == 1 {
+                        sp_v[0].ln() / ts[0]
+                    } else {
+                        (sp_v[n - 1].ln() - sp_v[n - 2].ln()) / (ts[n - 1] - ts[n - 2])
+                    };
+                    sp_v[n - 1].ln() + slope * (t - ts[n - 1])
+                } else {
+                    let i = ts.partition_point(|&x| x <= t).saturating_sub(1);
+                    let (l, r) = (sp_v[i].ln(), sp_v[i + 1].ln());
+                    l + (r - l) * ((t - ts[i]) / (ts[i + 1] - ts[i]))
+                };
+                log_s.exp()
+            }
+        };
+        ensure(
+            pos_finite(sp) && sp.val() <= 1.0 + 1e-12,
+            E::InvalidCreditCurve,
+        )?;
+        Ok(sp)
     }
 }
 
@@ -668,7 +709,9 @@ pub struct DatedBondTrsValuation<T: Real = f64> {
     pub net_npv: T,
     pub funding_annuity: T,
     pub fair_funding_spread: Option<T>,
+    /// Zero after redemption, even when the swap still owes a payment.
     pub spot_bond_dirty_price: T,
+    /// Zero after redemption, even when the swap still owes a payment.
     pub spot_bond_clean_price: T,
 }
 
@@ -897,6 +940,13 @@ impl<T: Real> TrsCtx<'_, T> {
             return Ok((quoted, dirty));
         }
         let hist = self.m.historical_bond_prices;
+        // After the principal pass-through a default-free bond has no residual cash.
+        if settle == self.trs.bond.redemption_date()
+            && !self.m.credit.has_credit_risk()
+            && !hist.contains_key(&val_date)
+        {
+            return Ok((T::zero(), T::zero()));
+        }
         if val_date < self.as_of
             || (val_date == self.as_of && !self.forecast_today && hist.contains_key(&val_date))
         {
@@ -950,8 +1000,7 @@ impl DiscountingBondTrsEngine {
                 && m.bond_income_curve
                     .is_none_or(|(c, _)| c.reference_date() == as_of)
                 && m.funding_projection_curve
-                    .is_none_or(|(c, _)| c.reference_date() == as_of)
-                && as_of <= trs.bond.redemption_date(),
+                    .is_none_or(|(c, _)| c.reference_date() == as_of),
             E::InvalidDates,
         )?;
         m.credit.validate(as_of)?;
@@ -973,8 +1022,12 @@ impl DiscountingBondTrsEngine {
             as_of,
             forecast_today: self.forecast_todays_fixings,
         };
-        let spot_dirty = trs_unconditional_bond_dirty_price(&trs.bond, as_of, as_of, m)?;
-        let spot_clean = spot_dirty - bond_accrued_per_100(&trs.bond, as_of)?;
+        let (spot_dirty, spot_clean) = if as_of > trs.bond.redemption_date() {
+            (T::zero(), T::zero())
+        } else {
+            let dirty = trs_unconditional_bond_dirty_price(&trs.bond, as_of, as_of, m)?;
+            (dirty, dirty - bond_accrued_per_100(&trs.bond, as_of)?)
+        };
 
         let v0 = trs.valuation_dates[0];
         let settles: Vec<Date> = trs
@@ -992,18 +1045,22 @@ impl DiscountingBondTrsEngine {
         let mult = if trs.pay_total_return_leg { -1.0 } else { 1.0 };
 
         // 1. Price-return sub-leg (QuantExt leg #0)
+        let mut has_payment = false;
         let mut price_ret_pv = T::zero();
         for k in 0..trs.payment_dates.len() {
             let pay = trs.payment_dates[k];
             if pay <= as_of {
                 continue;
             }
+            has_payment = true;
             let (bs, _) = ctx.bond_prices(trs.valuation_dates[k], settles[k], k == 0)?;
             let (be, _) = ctx.bond_prices(trs.valuation_dates[k + 1], settles[k + 1], false)?;
-            let (fxs, fxe) = (
-                ctx.fx(trs.valuation_dates[k], k == 0)?,
-                ctx.fx(trs.valuation_dates[k + 1], false)?,
-            );
+            let fxs = ctx.fx(trs.valuation_dates[k], k == 0)?;
+            let fxe = if passive_zero(be) {
+                T::one()
+            } else {
+                ctx.fx(trs.valuation_dates[k + 1], false)?
+            };
             price_ret_pv +=
                 units * (be * fxe - bs * fxs) * ctx.disc_df(pay)? * ctx.leg_surv(pay)?;
         }
@@ -1036,6 +1093,7 @@ impl DiscountingBondTrsEngine {
             if cf_pay <= as_of {
                 continue;
             }
+            has_payment = true;
             let surv_cf = m
                 .credit
                 .effective_survival(cf_pay, as_of, m.bond_curve_dc)?;
@@ -1054,7 +1112,9 @@ impl DiscountingBondTrsEngine {
             forecast_today: self.forecast_todays_fixings,
         };
         let init_notional = match fl.notional_mode {
-            BondTrsFundingNotional::InitialMarketValue => {
+            BondTrsFundingNotional::InitialMarketValue
+                if fl.periods.iter().any(|p| p.payment_date > as_of) =>
+            {
                 Some(units * ctx.bond_prices(v0, settles[0], true)?.1 * ctx.fx(v0, true)?)
             }
             _ => None,
@@ -1064,6 +1124,7 @@ impl DiscountingBondTrsEngine {
             if p.payment_date <= as_of {
                 continue;
             }
+            has_payment = true;
             let alpha = fl
                 .day_counter
                 .year_fraction(p.accrual_start, p.accrual_end, None, None);
@@ -1083,6 +1144,7 @@ impl DiscountingBondTrsEngine {
             };
             ensure(pos_finite(notional), E::InvalidInput)?;
             let idx_rate = match &fl.rate {
+                _ if passive_zero(fl.gearing) => T::zero(),
                 BondTrsFundingRate::Fixed { fixed_rate } => *fixed_rate,
                 BondTrsFundingRate::FloatingIbor => {
                     rctx.ibor(p.fixing_date, p.accrual_start, p.accrual_end, alpha)?
@@ -1091,8 +1153,7 @@ impl DiscountingBondTrsEngine {
                     calendar,
                     overnight_dc,
                 } => {
-                    (rctx.overnight_cf(p.accrual_start, p.accrual_end, calendar, overnight_dc)?
-                        - T::one())
+                    rctx.overnight_excess(p.accrual_start, p.accrual_end, calendar, overnight_dc)?
                         / alpha
                 }
             };
@@ -1102,6 +1163,10 @@ impl DiscountingBondTrsEngine {
             fund_base_pv += pv01 * (fl.gearing * idx_rate);
         }
 
+        ensure(
+            has_payment || as_of <= trs.bond.redemption_date(),
+            E::InvalidDates,
+        )?;
         let fund_pv = fund_base_pv + fund_annuity * fl.funding_spread;
         let tr_pv = price_ret_pv + bond_cfs_pv;
         let fair_funding_spread = if fund_annuity.val() > 0.0 {
@@ -1323,7 +1388,9 @@ pub struct DatedBondRepoValuation<T: Real = f64> {
     pub net_npv: T,
     pub purchase_cash: T,
     pub effective_repo_rate: T,
+    /// Zero after delivery when only a manufactured coupon remains.
     pub forward_bond_clean_price: T,
+    /// Zero after delivery when only a manufactured coupon remains.
     pub forward_bond_dirty_price: T,
     pub end_date_accrued_per_100: f64,
     pub implied_repo_rate: Option<T>,
@@ -1512,48 +1579,95 @@ define_repo_engine!(
     false
 );
 
-fn repo_coupon_income<T: Real>(
-    bond: &DatedBondTerms,
-    start: Date,
-    end: Date,
-    repo_curve: CurveRef<'_, T>,
-) -> Res<T> {
-    let as_of = repo_curve.0.reference_date();
-    let mut income = T::zero();
-    for (detach, c) in bond.coupon_claims() {
-        if start < detach && detach <= end && c.payment_date > as_of && c.coupon_per_100 > 0.0 {
-            income += df_at(repo_curve, c.payment_date)? * c.coupon_per_100;
-        }
-    }
-    Ok(income)
+struct RepoCollateral<T> {
+    start_dirty: T,
+    end_dirty: T,
+    manufactured: T,
+    security_pv: T,
 }
 
-fn repo_spot_and_forward_dirty<T: Real>(
-    bond: &DatedBondTerms,
-    delivery: Date,
+// One ownership pass. A retained coupon contributes the issuer/repo
+// discount difference to delivery and its full repo PV to income.
+fn repo_collateral<T: Real>(
+    repo: &DatedBondRepo<T>,
     m: &BondRepoMarket<'_, T>,
-) -> Res<(T, T, T)> {
+    df_start: T,
+    df_end: T,
+) -> Res<RepoCollateral<T>> {
     let bc: CurveRef<'_, T> = (m.bond_discount_curve, m.bond_curve_dc);
     let rc: CurveRef<'_, T> = (m.repo_discount_curve, m.repo_curve_dc);
     let as_of = rc.0.reference_date();
-    ensure(
-        delivery >= as_of && delivery <= bond.redemption_date(),
-        E::InvalidDates,
-    )?;
-    if as_of == bond.redemption_date() {
-        // Today's redemption and final coupon are already settled.
-        return Ok((T::zero(), T::zero(), T::zero()));
+    let (start, end) = (repo.start_date, repo.end_date);
+    let bond = &repo.bond;
+    let mut spot = T::zero();
+    let mut delivery = T::zero();
+    let mut during = T::zero();
+    let mut pending = T::zero();
+    let mut has_pending = false;
+    for (detach, pay, amount) in bond.coupons_in_window(start.min(as_of), bond.redemption_date()) {
+        if pay <= as_of {
+            continue;
+        }
+        if detach <= as_of {
+            // Entitlement transferred during a seasoned repo. The claim
+            // can still be outstanding after the collateral was returned.
+            if repo.pass_through_coupons && detach <= end {
+                pending += df_at(rc, pay)? * amount;
+                has_pending = true;
+            }
+        } else if as_of <= end {
+            let issuer = df_at(bc, pay)?;
+            spot += issuer * amount;
+            if detach <= end {
+                let income = df_at(rc, pay)?;
+                delivery += (issuer - income) * amount;
+                if detach > start {
+                    during += income * amount;
+                }
+            } else {
+                delivery += issuer * amount;
+            }
+        }
     }
-
-    let mut spot_dirty = T::zero();
-    for (_, cf_date, amt) in bond.cashflows_in_window(as_of, bond.redemption_date()) {
-        spot_dirty += df_at(bc, cf_date)? * amt;
+    if as_of > end {
+        ensure(has_pending, E::InvalidDates)?;
+    } else if as_of < bond.redemption_date() {
+        let principal = df_at(bc, bond.redemption_date())? * bond.redemption_per_100();
+        spot += principal;
+        delivery += principal;
+        ensure(pos_finite(delivery), E::InvalidInput)?;
     }
-    let income_pv = repo_coupon_income(bond, as_of, delivery, rc)?;
-    let fwd_dirty = (spot_dirty - income_pv) / df_at(rc, delivery)?;
-    check_finite(&[spot_dirty, income_pv, fwd_dirty])?;
-    ensure(fwd_dirty.val() > 0.0, E::InvalidInput)?;
-    Ok((spot_dirty, income_pv, fwd_dirty))
+    let end_dirty = delivery / df_end;
+    let start_dirty = if start > as_of {
+        (delivery + during) / df_start
+    } else {
+        spot
+    };
+    check_finite(&[spot, start_dirty, end_dirty, during, pending])?;
+    if start > as_of {
+        ensure(start_dirty.val() > 0., E::InvalidInput)?;
+    }
+    let manufactured = if repo.pass_through_coupons {
+        during + pending
+    } else {
+        T::zero()
+    };
+    let security_pv = if end <= as_of {
+        pending
+    } else if start > as_of {
+        // Delivery less purchase equals minus the intervening income.
+        manufactured - during
+    } else if repo.pass_through_coupons {
+        spot + pending
+    } else {
+        delivery
+    };
+    Ok(RepoCollateral {
+        start_dirty,
+        end_dirty,
+        manufactured,
+        security_pv,
+    })
 }
 
 fn price_bond_repo_core<T: Real>(
@@ -1570,26 +1684,33 @@ fn price_bond_repo_core<T: Real>(
             && m.ois_discount_curve
                 .is_none_or(|(c, _)| c.reference_date() == as_of)
             && m.floating_projection_curve
-                .is_none_or(|(c, _)| c.reference_date() == as_of)
-            && repo.end_date >= as_of,
+                .is_none_or(|(c, _)| c.reference_date() == as_of),
         E::InvalidDates,
     )?;
     validate_repo_compounding(repo.compounding)?;
 
     let mult = if repo.cash_leg_pays { -1.0 } else { 1.0 };
-    let (is_fwd, is_exp) = (repo.start_date > as_of, repo.end_date == as_of);
-
-    let (spot_dirty, inc_end, fwd_dirty) =
-        repo_spot_and_forward_dirty(&repo.bond, repo.end_date, m)?;
+    let (is_fwd, is_exp) = (repo.start_date > as_of, repo.end_date <= as_of);
     let end_ai = bond_accrued_per_100(&repo.bond, repo.end_date)?;
-    let fwd_clean = fwd_dirty - end_ai;
-    let df_end = df_at(rc, repo.end_date)?;
-    let (df_start, inc_start, start_dirty_mkt) = if is_fwd {
-        let (_, inc_s, fwd_s) = repo_spot_and_forward_dirty(&repo.bond, repo.start_date, m)?;
-        (df_at(rc, repo.start_date)?, inc_s, fwd_s)
+    let (t_end, df_end) = if is_exp {
+        (0., T::one())
     } else {
-        (T::one(), T::zero(), spot_dirty)
+        curve_df(rc, repo.end_date)?
     };
+    let (t_start, df_start) = if is_fwd {
+        curve_df(rc, repo.start_date)?
+    } else {
+        (0., T::one())
+    };
+    let collateral = repo_collateral(repo, m, df_start, df_end)?;
+    let fwd_dirty = collateral.end_dirty;
+    let fwd_clean = if repo.end_date < as_of {
+        T::zero()
+    } else {
+        fwd_dirty - end_ai
+    };
+    let mfg_pv = repo.security_multiplier * collateral.manufactured;
+    let sec_npv = repo.security_multiplier * collateral.security_pv * (-mult);
 
     let c0 = match repo.purchase_cash {
         RepoPurchaseCash::Explicit(c) => c,
@@ -1600,7 +1721,7 @@ fn price_bond_repo_core<T: Real>(
             let sd = if repo.start_date < as_of {
                 historical_start_dirty_price.ok_or(E::MissingBondFixing(repo.start_date))?
             } else {
-                start_dirty_mkt
+                collateral.start_dirty
             };
             repo.security_multiplier * sd * (T::one() - haircut)
         }
@@ -1609,28 +1730,6 @@ fn price_bond_repo_core<T: Real>(
 
     let yf = |a, b| repo.repo_day_counter.year_fraction(a, b, None, None);
     let eff_start = repo.start_date.max(as_of);
-    let mfg_pv = if repo.pass_through_coupons {
-        let mut income = inc_end - inc_start;
-        if repo.start_date < as_of && repo.bond.has_ex_coupons() {
-            // A detached coupon can still be outstanding after the bond is returned.
-            income += repo_coupon_income(&repo.bond, repo.start_date, as_of, rc)?;
-        }
-        repo.security_multiplier * income
-    } else {
-        T::zero()
-    };
-    let sec_npv = if is_exp {
-        mfg_pv * (-mult)
-    } else {
-        let end_pv = repo.security_multiplier * fwd_dirty * df_end + mfg_pv;
-        let net_c = if is_fwd {
-            end_pv - repo.security_multiplier * start_dirty_mkt * df_start
-        } else {
-            end_pv
-        };
-        net_c * (-mult)
-    };
-
     let alpha_full = yf(repo.start_date, repo.end_date);
     let alpha_acc = if repo.start_date < as_of && !is_exp {
         yf(repo.start_date, as_of)
@@ -1650,7 +1749,7 @@ fn price_bond_repo_core<T: Real>(
             spread,
             gearing,
         } => {
-            let idx = if is_exp {
+            let idx = if is_exp || passive_zero(*gearing) {
                 T::zero()
             } else {
                 match index {
@@ -1683,10 +1782,10 @@ fn price_bond_repo_core<T: Real>(
                             hist: m.historical_rate_fixings,
                             forecast_today,
                         };
-                        let cf =
-                            rctx.overnight_cf(repo.start_date, on_end, calendar, overnight_dc)?;
+                        let excess =
+                            rctx.overnight_excess(repo.start_date, on_end, calendar, overnight_dc)?;
                         if on_alpha > 0.0 {
-                            (cf - T::one()) / on_alpha
+                            excess / on_alpha
                         } else {
                             T::zero()
                         }
@@ -1708,50 +1807,59 @@ fn price_bond_repo_core<T: Real>(
             .transpose()
     };
 
-    let (cash_nom, cash_acc, cash_npv, implied_repo_rate) = if is_exp || (is_accrual && is_fwd) {
-        (T::zero(), T::zero(), T::zero(), None)
-    } else if !is_accrual {
-        let (g_full, _) = compound_growth_and_excess(eff_rate, alpha_full, repo.compounding)?;
-        if is_fwd {
-            let ex = (c0 * (df_start - df_end) - sec_used * mult) / (c0 * df_end);
-            (
-                T::zero(),
-                T::zero(),
-                c0 * (g_full * df_end - df_start) * mult,
-                inv(ex, alpha_full)?,
-            )
+    let (cash_nom, cash_acc, cash_npv, net_npv, implied_repo_rate) =
+        if is_exp || (is_accrual && is_fwd) {
+            (T::zero(), T::zero(), T::zero(), sec_used, None)
         } else {
-            let imp = if include_security_leg {
-                inv(
-                    (sec_used * (-mult) - c0 * df_end) / (c0 * df_end),
-                    alpha_full,
-                )?
+            let alpha = if is_accrual { alpha_acc } else { alpha_full };
+            let (factor, excess) = compound_growth_and_excess(eff_rate, alpha, repo.compounding)?;
+            let discount = if is_accrual { T::one() } else { df_end };
+            let principal_pv = c0 * discount;
+            let base = if !is_fwd {
+                principal_pv
+            } else if (df_end.val() - df_start.val()).abs() <= f64::EPSILON.sqrt() * df_end.val() {
+                // Forward carry can be material even when both discounts rounded to one.
+                -principal_pv * discount_growth(rc.0, t_start, df_start, t_end, df_end)
+            } else {
+                c0 * (df_end - df_start)
+            };
+            let carry = principal_pv * excess;
+            let (cash, net) = if excess.val() < -0.5 {
+                // A very small positive gross repayment can round away in 1 + excess.
+                let mut gross = principal_pv * factor;
+                if is_fwd {
+                    gross -= c0 * df_start;
+                }
+                (gross * mult, gross * mult + sec_used)
+            } else {
+                // Net matched principal first. A small interest payment can
+                // be worth real cash even when the gross legs round together.
+                (
+                    (base + carry) * mult,
+                    (base * mult + sec_used) + carry * mult,
+                )
+            };
+            let implied = if (is_fwd || include_security_leg) && alpha > 0. {
+                inv((-sec_used * mult - base) / principal_pv, alpha)?
             } else {
                 None
             };
-            (c0 * mult, T::zero(), c0 * g_full * df_end * mult, imp)
-        }
-    } else {
-        let (_, ex_acc) = compound_growth_and_excess(eff_rate, alpha_acc, repo.compounding)?;
-        let (nom, acc) = (c0 * mult, c0 * ex_acc * mult);
-        let imp = if include_security_leg && alpha_acc > 0.0 {
-            inv((sec_used * (-mult) - c0) / c0, alpha_acc)?
-        } else {
-            None
+            (
+                if is_fwd { T::zero() } else { c0 * mult },
+                if is_accrual { carry * mult } else { T::zero() },
+                cash,
+                net,
+                implied,
+            )
         };
-        (nom, acc, nom + acc, imp)
-    };
-
-    let net_npv = cash_npv + sec_used;
     let specialness_spread_over_ois = if let Some(r_imp) = implied_repo_rate {
         let oc = m
             .ois_discount_curve
             .unwrap_or((m.bond_discount_curve, m.bond_curve_dc));
         let alpha_ois = yf(eff_start, repo.end_date);
         if alpha_ois.is_finite() && alpha_ois > 0.0 {
-            let (df_os, df_oe) = (df_at(oc, eff_start)?, df_at(oc, repo.end_date)?);
-            let sp = r_imp
-                - invert_compound_excess((df_os - df_oe) / df_oe, alpha_ois, repo.compounding)?;
+            let excess = forward_growth(oc, eff_start, repo.end_date)?;
+            let sp = r_imp - invert_compound_excess(excess, alpha_ois, repo.compounding)?;
             ensure(sp.all_lanes_finite(), E::InvalidInput)?;
             Some(sp)
         } else {

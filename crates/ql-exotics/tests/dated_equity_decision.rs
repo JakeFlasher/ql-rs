@@ -257,3 +257,91 @@ fn subsequent_delivery_reprices_the_selected_leg_and_only_unpaid_cash() {
         0.
     );
 }
+
+#[test]
+fn matching_fixings_and_same_expiry_forwards_share_their_recorded_risk() {
+    use ql_ad::{TapeScope, TapeVar};
+    let guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(100.));
+    let c = TapeVar::from_f64;
+    let m = market(0, [c(0.); 4]);
+    let expiry = today().add_days(120);
+    let flat = EquityDiscountCurve::new(today(), Dc::Act365Fixed, vec![(expiry, c(1.))]).unwrap();
+    let deterministic = DatedEquityMarket {
+        risk_free: flat.clone(),
+        carry: flat,
+        variance: EquityVarianceCurve::new(today(), Dc::Act365Fixed, vec![(expiry, c(0.))])
+            .unwrap(),
+    };
+    for (days, market) in [(0, &m), (120, &deterministic)] {
+        let tr = DatedEquityDecision::new(
+            today(),
+            c(1.),
+            Rights::Compound {
+                mother: Side::Put,
+                daughter: Vanilla {
+                    strike: x,
+                    ..leg(true, 100., days, days)
+                },
+                premium: cash(5., 0),
+            },
+        )
+        .unwrap();
+        let live = tr.price(today(), x, market).unwrap().npv;
+        let paid = tr
+            .price_elected(today(), x, market, Pick::First, None, true)
+            .unwrap();
+        for v in [live, paid] {
+            assert_eq!(v.val(), 5.);
+            assert_eq!(TapeScope::gradient_from(v).gradient(x), 0.);
+        }
+    }
+    let chooser = DatedEquityDecision::new(
+        expiry,
+        c(1.),
+        Rights::Chooser {
+            call: leg(true, 100., 120, 120),
+            put: leg(false, 100., 120, 120),
+        },
+    )
+    .unwrap();
+    let pv = chooser.price(today(), x, &m).unwrap().npv;
+    let t = 120. / 365_f64;
+    let d1 = (0.02 + 0.5 * 0.29 * 0.29) * t.sqrt() / 0.29;
+    let tape = guard.stop().unwrap();
+    near(
+        tape.gradient_from(pv).gradient(x),
+        (-0.015 * t).exp() * (2. * ql_math::norm_cdf(d1) - 1.),
+        1e-13,
+    );
+}
+
+#[test]
+fn failed_dated_marks_restore_the_callers_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(100.));
+    let c = TapeVar::from_f64;
+    let m = market(0, [c(0.); 4]);
+    let tr = DatedEquityDecision::new(
+        today(),
+        c(1.),
+        Rights::Compound {
+            mother: Side::Put,
+            daughter: leg(true, 100., 0, 0),
+            premium: cash(5., 0),
+        },
+    )
+    .unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        tr.price(today(), x, &m),
+        Err(DatedEquityDecisionError::Law(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(matches!(
+        tr.price_elected(today(), x, &m, Pick::First, None, true),
+        Err(DatedEquityDecisionError::InvalidTerms)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}

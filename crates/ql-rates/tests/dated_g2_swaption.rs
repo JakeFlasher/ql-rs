@@ -437,3 +437,53 @@ fn payment_date_measure_adjustment_matches_independent_g2_bond_integration() {
         close(value, golden, if future { 20. } else { 1e-5 });
     }
 }
+
+#[test]
+fn opposing_speeds_preserve_the_integrated_second_factor() {
+    use ql_curves::YieldTermStructure;
+    let c = case(false, true, 0., None);
+    let mut last = case(false, true, 0., None);
+    let right = *last.opt.exercise_rights().last().unwrap();
+    last.opt = DatedBermudanSwaption::new(
+        last.opt.underlying_swap().clone(),
+        vec![right],
+        0.031,
+        1.,
+        0.,
+    )
+    .unwrap();
+    let t = (right.notice - c.ds.origin) as f64 / 365.;
+    let tau = (d(2029, 1, 15) - right.effective) as f64 / 365.;
+    // At speeds 0 and h, opposite loadings of 0.01/h give instantaneous
+    // bond-ratio volatility 0.01 * tau * (u + tau/2) in the limit h -> 0.
+    let width = 0.01 * tau * (t * ((t + tau).powi(2) / 4. + t * t / 12.)).sqrt();
+    let exact = 1e6
+        * ql_vol::black76_undiscounted(
+            c.ds.discount_factor(t),
+            c.ds.discount_factor(t + tau) * (1. + 0.031 * tau),
+            width,
+            1.,
+            true,
+        );
+    let mut bermudans = vec![];
+    for gap in [1e-8, 1e-12] {
+        let scale = 0.01 / gap;
+        for (a, b) in [(0., gap), (gap, 0.)] {
+            let m = G2PlusPlus {
+                a,
+                b,
+                sigma: scale,
+                eta: scale,
+                rho: -1.,
+            };
+            let one = last.value(&m, grid(121)).unwrap();
+            let many = c.value(&m, grid(61)).unwrap();
+            close(one, exact, 35.);
+            assert!(many > one);
+            bermudans.push(many);
+        }
+    }
+    for &pv in &bermudans[1..] {
+        close(pv, bermudans[0], 0.001);
+    }
+}

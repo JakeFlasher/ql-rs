@@ -2,10 +2,17 @@
 
 use super::{
     CbAnalyticsContext, accrued_interest_per_100, evaluate_cb_unified_contract_analytics_bridge,
+    parity_per_100,
 };
-use crate::analytics::common::{all_finite, analytics_spot};
+use crate::analytics::common::{
+    all_finite, analytics_spot, barrier_probabilities, reported_call, upcoming_events,
+};
+use crate::contract::{HolderPutWindow, IssuerCallWindow, ResetRule};
+use crate::errors::CbPricingError;
+use crate::events::EventKind;
 use crate::market::ConvertibleMarketSnapshot;
-use crate::resolve::ResolvedConvertibleBond;
+use crate::resolve::{ClauseOwner, ResolvedConvertibleBond, clause_owner, frozen_clause_active};
+use crate::risk::cash_to_per_100;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,34 +108,19 @@ pub fn evaluate_cb_put_protection_window_and_reset_game(
         (spec.remaining_maturity_years - spec.put_window_start_remaining_years).max(0.0);
     let put_trigger_stock_price = spec.put_trigger_ratio * spec.current_conversion_price;
     let current_conversion_parity = 100.0 * spec.spot_price / spec.current_conversion_price;
-    let first_passage_put_touch_probability = if spec.spot_price <= put_trigger_stock_price {
-        1.0
-    } else {
-        let mu = spec.risk_free_rate
-            - spec.dividend_yield
-            - 0.5 * spec.stock_volatility * spec.stock_volatility;
-        let sigma = spec.stock_volatility;
-        let sqrt_t = spec.remaining_maturity_years.sqrt();
-        let log_b_s = (put_trigger_stock_price / spec.spot_price).ln();
-        let denominator = sigma * sqrt_t;
-        if !mu.is_finite() || !log_b_s.is_finite() || !denominator.is_finite() || denominator <= 0.0
-        {
-            return Err(crate::errors::CcbError::InvalidRequest(
-                "first-passage barrier inputs are non-finite".into(),
-            ));
-        }
-        let z1 = (log_b_s - mu * spec.remaining_maturity_years) / denominator;
-        let z2 = (log_b_s + mu * spec.remaining_maturity_years) / denominator;
-        let exponent = (2.0 * mu * log_b_s / (sigma * sigma)).clamp(-80.0, 80.0);
-        let probability =
-            (ql_math::norm_cdf(z1) + exponent.exp() * ql_math::norm_cdf(z2)).clamp(0.0, 1.0);
-        if !probability.is_finite() {
-            return Err(crate::errors::CcbError::InvalidRequest(
-                "first-passage probability is non-finite".into(),
-            ));
-        }
-        probability
-    };
+    let distance = ql_math::scaled_math::log_ratio(spec.spot_price, put_trigger_stock_price);
+    let drift = spec.risk_free_rate
+        - spec.dividend_yield
+        - 0.5 * spec.stock_volatility * spec.stock_volatility;
+    let (_, first_passage_put_touch_probability, _) = barrier_probabilities(
+        distance,
+        drift,
+        spec.stock_volatility,
+        spec.remaining_maturity_years,
+    )
+    .map_err(|_| {
+        CbPricingError::InvalidRequest("first-passage barrier inputs are non-finite".into())
+    })?;
     let window_discount = (-0.5 * years_until_put_window_opens).exp();
     let accumulation_progress =
         (spec.already_accumulated_below_put_days as f64 / 30.0).clamp(0.0, 1.0);
@@ -234,8 +226,54 @@ pub struct CbClauseLifecycleReport {
     pub issuer_optimal_action: CbIssuerClauseAction,
 }
 
+#[derive(Default)]
+struct UpcomingClauses<'a> {
+    call: Option<(i32, &'a IssuerCallWindow)>,
+    put: Option<(i32, &'a HolderPutWindow, f64)>,
+    reset: Option<(i32, &'a ResetRule)>,
+}
+
+fn upcoming_clauses(
+    contract: &ResolvedConvertibleBond,
+) -> Result<UpcomingClauses<'_>, CbPricingError> {
+    let spec = &contract.spec.spec;
+    let mut next = UpcomingClauses::default();
+    for event in upcoming_events(contract) {
+        let needed = match event.kind {
+            EventKind::IssuerCall { .. } => next.call.is_none(),
+            EventKind::HolderPut { .. } => next.put.is_none(),
+            EventKind::Reset { .. } => next.reset.is_none(),
+            _ => false,
+        };
+        if !needed {
+            continue;
+        }
+        let days = event.date - contract.valuation_date;
+        match clause_owner(contract, event)? {
+            ClauseOwner::Call(i) => next.call = spec.issuer_calls.get(i).map(|call| (days, call)),
+            ClauseOwner::Put(i) => {
+                next.put = spec
+                    .holder_puts
+                    .get(i)
+                    .map(|put| (days, put, event.cash_amount))
+            }
+            ClauseOwner::Reset(i) => next.reset = spec.resets.get(i).map(|reset| (days, reset)),
+        }
+    }
+    Ok(next)
+}
+
+// Parity per 100 times the prevailing conversion price. A reset scales the
+// existing share entitlement and preserves independently quoted ratios.
+fn parity_times_strike(contract: &ResolvedConvertibleBond, spot: f64) -> f64 {
+    let face = contract.spec.spec.face_per_unit;
+    100. * spot * (contract.state.conversion_ratio / (face / contract.state.conversion_price))
+}
+
 /// Evaluate conversion, call, reset, and put boundaries together with the
-/// issuer's deterministic put-defence decision rule.
+/// issuer's deterministic put-defence decision rule. Each boundary uses the
+/// next eligible exchange date. Trigger tests use the current spot as a proxy
+/// for prospective observations, without replaying the full qualifying window.
 pub fn evaluate_cb_clause_lifecycle_boundaries(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -265,87 +303,59 @@ pub fn evaluate_cb_clause_lifecycle_boundaries(
     let days_to_conversion_open =
         (contract.spec.spec.conversion.window_start - valuation_date).max(0);
     let conversion_open = contract.conversion_is_available(valuation_date);
-    let conv_price = contract.state.conversion_price.max(1e-12);
+    let conv_price = contract.state.conversion_price;
 
-    let days_to_call_window = contract
-        .spec
-        .spec
-        .issuer_calls
-        .iter()
-        .map(|call| (call.start_date - valuation_date).max(0))
-        .min();
-    let call_trigger_spot = contract
-        .spec
-        .spec
-        .issuer_calls
-        .iter()
-        .find_map(|call| call.trigger.map(|trigger| trigger.threshold * conv_price));
+    let next = upcoming_clauses(contract)?;
+    let days_to_call_window = next.call.map(|(days, _)| days);
+    let call_trigger = next.call.and_then(|(_, call)| call.trigger);
+    let call_trigger_spot = call_trigger.map(|rule| rule.threshold * conv_price);
     let spot_distance_to_call_pct = call_trigger_spot.map(|call_spot| (call_spot - spot) / spot);
-
-    let days_to_reset_window = contract
-        .spec
-        .spec
-        .resets
-        .iter()
-        .map(|reset| (reset.effective_date - valuation_date).max(0))
-        .min();
-    let reset_trigger_spot = contract
-        .spec
-        .spec
-        .resets
-        .iter()
-        .find_map(|reset| reset.trigger.map(|trigger| trigger.threshold * conv_price));
+    let days_to_reset_window = next.reset.map(|(days, _)| days);
+    let reset_trigger = next.reset.and_then(|(_, reset)| reset.trigger);
+    let reset_trigger_spot = reset_trigger.map(|rule| rule.threshold * conv_price);
     let spot_distance_to_reset_pct =
         reset_trigger_spot.map(|reset_spot| (spot - reset_spot) / spot);
-
-    let days_to_put_window = contract
-        .spec
-        .spec
-        .holder_puts
-        .iter()
-        .map(|put| (put.start_date - valuation_date).max(0))
-        .min();
-    let put_trigger_spot = contract
-        .spec
-        .spec
-        .holder_puts
-        .iter()
-        .find_map(|put| put.trigger.map(|trigger| trigger.threshold * conv_price));
-    let accrued_100 = accrued_interest_per_100(contract);
-    let effective_put_price_100 = contract.spec.spec.holder_puts.first().map(|put| {
-        let put_100 = put.price * 100.0 / contract.spec.spec.face_per_unit;
-        if put.clean_price {
-            put_100 + accrued_100
-        } else {
-            put_100
-        }
-    });
+    let days_to_put_window = next.put.map(|(days, _, _)| days);
+    let put_trigger = next.put.and_then(|(_, put, _)| put.trigger);
+    let put_trigger_spot = put_trigger.map(|rule| rule.threshold * conv_price);
+    // The resolved exercise ledger includes the scheduled balance and clean accrual.
+    let effective_put_price_100 = next
+        .put
+        .map(|(_, _, amount)| cash_to_per_100(contract, amount));
     let put_defense_target_conversion_price = effective_put_price_100.map(|put_100| {
-        let parity_defense_x = 100.0 * spot / put_100.max(1e-12);
-        let trigger_defense_x = contract.spec.spec.holder_puts.iter().find_map(|put| {
-            put.trigger
-                .map(|trigger| spot / trigger.threshold.max(1e-12))
-        });
-        trigger_defense_x.map_or(parity_defense_x, |trigger_x| {
-            parity_defense_x.min(trigger_x)
-        })
+        let parity_limit = parity_times_strike(contract, spot) / put_100;
+        put_trigger.map_or(parity_limit, |rule| parity_limit.min(spot / rule.threshold))
     });
-    let csrc_statutory_floor = ma20_spot
-        .max(prev_close)
-        .max(audited_bps)
-        .max(par_floor)
-        .max(1e-12);
+    let csrc_statutory_floor = ma20_spot.max(prev_close).max(audited_bps).max(par_floor);
     let put_defense_feasible_above_csrc_floor =
         put_defense_target_conversion_price.map(|target| target >= csrc_statutory_floor);
 
     let call_ready = days_to_call_window == Some(0)
-        && !contract.state.in_call_waiver
-        && call_trigger_spot.is_none_or(|call_spot| spot >= call_spot);
-    let parity_100 =
-        contract.state.conversion_ratio * spot / contract.spec.spec.face_per_unit * 100.0;
+        && call_trigger.is_none_or(|rule| rule.qualifies(spot, conv_price));
+    let parity_100 = parity_per_100(
+        contract.state.conversion_ratio,
+        contract.spec.spec.face_per_unit,
+        spot,
+    );
+    if !parity_100.is_finite()
+        || ![
+            call_trigger_spot,
+            spot_distance_to_call_pct,
+            reset_trigger_spot,
+            spot_distance_to_reset_pct,
+            put_trigger_spot,
+            effective_put_price_100,
+            put_defense_target_conversion_price,
+        ]
+        .into_iter()
+        .flatten()
+        .all(f64::is_finite)
+    {
+        return Err(CbPricingError::NonFiniteResult);
+    }
     let horizon = i32::try_from(put_defense_horizon_days).unwrap_or(i32::MAX);
     let put_threatened = days_to_put_window.is_some_and(|days| days <= horizon)
-        && (put_trigger_spot.is_some_and(|put_spot| spot <= put_spot)
+        && (put_trigger.is_some_and(|rule| rule.qualifies(spot, conv_price))
             || effective_put_price_100.is_some_and(|put_100| parity_100 < put_100));
     let issuer_optimal_action = if call_ready {
         CbIssuerClauseAction::ForceCallRedemption
@@ -355,7 +365,7 @@ pub fn evaluate_cb_clause_lifecycle_boundaries(
         } else {
             CbIssuerClauseAction::PreparePutCashOutflow
         }
-    } else if reset_trigger_spot.is_some_and(|reset_spot| spot <= reset_spot)
+    } else if reset_trigger.is_some_and(|rule| rule.qualifies(spot, conv_price))
         && csrc_statutory_floor < conv_price
     {
         CbIssuerClauseAction::ProactiveResetForEquityConversion
@@ -388,7 +398,9 @@ pub struct CallRedemptionRiskReport {
     pub current_qualifying_days: usize,
     pub required_days: usize,
     pub remaining_qualifying_days: usize,
+    /// Aggregate disclosure across all call windows.
     pub in_call_waiver: bool,
+    /// Eligibility of the live call only, including its own trigger history.
     pub call_active: bool,
     pub effective_call_price_100: f64,
     pub parity_100: f64,
@@ -414,42 +426,38 @@ pub fn evaluate_call_redemption_risk(
             "dirty market price and spot must be finite and positive".into(),
         ));
     }
-    let active_call = contract
-        .spec
-        .spec
-        .issuer_calls
-        .iter()
-        .find(|call| {
-            contract.valuation_date >= call.start_date && contract.valuation_date <= call.end_date
-        })
-        .or_else(|| contract.spec.spec.issuer_calls.first());
-    let call_window_active = active_call.is_some_and(|call| {
-        contract.valuation_date >= call.start_date && contract.valuation_date <= call.end_date
-    });
+    let (active_call, event) = reported_call(contract)?;
     let trigger = active_call.and_then(|call| call.trigger);
     let call_trigger_spot = trigger.map(|rule| rule.threshold * contract.state.conversion_price);
     let required_days = trigger.map_or(0, |rule| rule.required_days);
     let remaining_qualifying_days = required_days.saturating_sub(current_qualifying_days);
     let in_call_waiver = contract.state.in_call_waiver;
-    let call_active = call_window_active
-        && !in_call_waiver
-        && active_call.is_some_and(|call| {
-            call.trigger.is_none()
-                || contract.state.soft_call_active
-                || current_qualifying_days >= call.trigger.map_or(0, |rule| rule.required_days)
-        });
-    let accrued_100 = accrued_interest_per_100(contract);
-    let effective_call_price_100 = active_call.map_or(dirty_market_price, |call| {
-        let clean_100 = call.price * 100.0 / contract.spec.spec.face_per_unit;
-        if call.clean_price {
-            clean_100 + accrued_100
-        } else {
-            clean_100
-        }
-    });
-    let parity_100 = contract.state.conversion_ratio * analytics_spot(market)
-        / contract.spec.spec.face_per_unit
-        * 100.0;
+    let call_active = if let Some(event) = event {
+        trigger.is_none()
+            || current_qualifying_days >= required_days
+            || frozen_clause_active(contract, event)?
+    } else {
+        false
+    };
+    // Live windows have a dated exercise amount. A scenario-only quote
+    // retains the current-accrual convention when no decision is available.
+    let effective_call_price_100 = if let Some(e) = event {
+        cash_to_per_100(contract, e.cash_amount)
+    } else if let Some(call) = active_call {
+        call.price * 100. / contract.spec.spec.face_per_unit
+            + if call.clean_price {
+                accrued_interest_per_100(contract)
+            } else {
+                0.0
+            }
+    } else {
+        dirty_market_price
+    };
+    let parity_100 = parity_per_100(
+        contract.state.conversion_ratio,
+        contract.spec.spec.face_per_unit,
+        analytics_spot(market),
+    );
     let report = CallRedemptionRiskReport {
         call_trigger_spot,
         current_qualifying_days,
@@ -516,34 +524,21 @@ pub fn evaluate_downward_reset_game(
             "reset-game inputs must be finite and in domain".into(),
         ));
     }
-    let trigger = contract
-        .spec
-        .spec
-        .resets
-        .iter()
-        .find_map(|rule| rule.trigger);
+    let next = upcoming_clauses(contract)?;
+    let trigger = next.reset.and_then(|(_, reset)| reset.trigger);
     let reset_trigger_spot = trigger.map(|rule| rule.threshold * contract.state.conversion_price);
     let required_days = trigger.map_or(0, |rule| rule.required_days);
     let remaining_qualifying_days = required_days.saturating_sub(current_qualifying_days);
-    let days_to_put_window = contract
-        .spec
-        .spec
-        .holder_puts
-        .iter()
-        .map(|put| (put.start_date - contract.valuation_date).max(0))
-        .min();
-    let csrc_statutory_floor = ma20_spot
-        .max(prev_close)
-        .max(audited_bps)
-        .max(par_floor)
-        .max(1e-12);
-    let current_parity_100 = contract.state.conversion_ratio * analytics_spot(market)
-        / contract.spec.spec.face_per_unit
-        * 100.0;
-    let effective_new_price = csrc_statutory_floor
-        .min(contract.state.conversion_price)
-        .max(1e-12);
-    let max_post_reset_parity_100 = 100.0 * analytics_spot(market) / effective_new_price;
+    let days_to_put_window = next.put.map(|(days, _, _)| days);
+    let csrc_statutory_floor = ma20_spot.max(prev_close).max(audited_bps).max(par_floor);
+    let current_parity_100 = parity_per_100(
+        contract.state.conversion_ratio,
+        contract.spec.spec.face_per_unit,
+        analytics_spot(market),
+    );
+    let effective_new_price = csrc_statutory_floor.min(contract.state.conversion_price);
+    let max_post_reset_parity_100 =
+        parity_times_strike(contract, analytics_spot(market)) / effective_new_price;
     let report = DownwardResetGameReport {
         reset_trigger_spot,
         current_qualifying_days,
@@ -595,7 +590,6 @@ impl CbFinalTradingDaysSpec {
     /// Redemption uses the stated maturity percentage; aggregate par, retail
     /// participation, fees and borrow availability are illustrative defaults.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
         let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
         let spec = Self {
             trading_days_until_redemption_date: (bridge.remaining_maturity_years * 252.0).ceil()
@@ -840,15 +834,17 @@ pub fn evaluate_cb_conversion_share_supply_shock_and_feedback_spiral(
     let post_shock_t1_stock_price =
         spec.pre_shock_stock_price * (1.0 - total_t1_stock_price_drop_ratio);
     let pre_shock_conversion_parity_100 =
-        100.0 * spec.pre_shock_stock_price / spec.conversion_price;
+        parity_per_100(1., spec.conversion_price, spec.pre_shock_stock_price);
     let post_shock_t1_conversion_parity_100 =
-        100.0 * post_shock_t1_stock_price / spec.conversion_price;
+        parity_per_100(1., spec.conversion_price, post_shock_t1_stock_price);
     let parity_erosion_per_100_par =
-        pre_shock_conversion_parity_100 - post_shock_t1_conversion_parity_100;
-    let remaining_cb_mark_to_market_spillover_loss_million_yuan = spec
-        .remaining_unconverted_cb_par_million_yuan
-        * (parity_erosion_per_100_par / 100.0)
-        * spec.remaining_cb_effective_delta;
+        pre_shock_conversion_parity_100 * total_t1_stock_price_drop_ratio;
+    let remaining_cb_mark_to_market_spillover_loss_million_yuan =
+        (ql_ad::ScaledJetCoeff::from_f64(parity_erosion_per_100_par)
+            * spec.remaining_unconverted_cb_par_million_yuan
+            * spec.remaining_cb_effective_delta
+            / 100.)
+            .to_f64();
     let report = CbConversionSupplyShockSpiralReport {
         newly_created_unrestricted_shares_million,
         post_conversion_free_float_shares_million,

@@ -12,7 +12,7 @@ pub(super) struct Section<T> {
 fn asym(a: Branch<f64>, b: Branch<f64>, upper: bool) -> Result<f64, E> {
     let (am, ac) = a.limits(upper);
     let (bm, bc) = b.limits(upper);
-    let (m, c) = (finite(am - bm)?, finite(ac - bc)?);
+    let (m, c) = (finite(am - bm)?, finite((ac - bc) + (a.cash - b.cash))?);
     Ok(if upper {
         if m != 0. { m } else { c }
     } else if c != 0. {
@@ -36,7 +36,7 @@ fn root<T: Real>(
     upper: Option<f64>,
 ) -> Result<Option<T>, E> {
     let (ap, bp) = (a.raw(), b.raw());
-    let fun = |x: f64| finite(gap(ap, bp, x));
+    let fun = |x: f64| comparison(ap, bp, x);
     let fl = if let Some(x) = lower {
         fun(x)?
     } else {
@@ -93,28 +93,45 @@ fn root<T: Real>(
     }
     // Both residual and spatial derivatives are multiplied by the same fixed
     // scale at the root; mixed parameter derivatives therefore survive the IFT.
-    let m = x.min(0.).exp();
-    let (da, d2a) = a.slopes(x, m);
-    let (db, d2b) = b.slopes(x, m);
-    let y = gap(a, b, T::from_f64(x));
-    let lifted = try_ift_lift_1d(x, |_| y - T::from_f64(y.val()), da - db, d2a - d2b)
-        .map_err(|_| E::Boundary)?;
+    let (y, dx, dxx) = chooser_tail(a, b, T::from_f64(x)).unwrap_or_else(|| {
+        let m = x.min(0.).exp();
+        let (da, d2a) = a.slopes(x, m);
+        let (db, d2b) = b.slopes(x, m);
+        (gap(a, b, T::from_f64(x)), da - db, d2a - d2b)
+    });
+    let lifted =
+        try_ift_lift_1d(x, |_| y - T::from_f64(y.val()), dx, dxx).map_err(|_| E::Boundary)?;
     Ok(Some(lifted))
 }
+impl<T: Real> DecisionVanilla<T> {
+    /// Logarithmic diffusion multiplier at which the continuation equals the fee.
+    pub(crate) fn compound_boundary(self, fee: T) -> Result<T, E> {
+        root(Branch::from(self, 1., -fee), Branch::zero(), None, None)?.ok_or(E::Boundary)
+    }
+}
+
 impl<T: Real> Choices<T> {
     pub(super) fn sections(self) -> Result<Vec<Section<T>>, E> {
         let mut cuts = vec![];
+        let mut previous = None;
         for b in [self.a, self.b] {
             if let Some(v) = b.v
                 && v.strike.val() > 0.
                 && v.stddev.val() == 0.
             {
+                if let Some((k, f)) = previous
+                    && v.strike.same_value_and_risk(&k)
+                    && v.forward.same_value_and_risk(&f)
+                {
+                    continue;
+                }
+                previous = Some((v.strike, v.forward));
                 cuts.push(log_ratio(v.strike, v.forward));
             }
         }
         if cuts.len() == 2
             && cuts[0].val() == cuts[1].val()
-            && (cuts[0] - cuts[1]).has_nonzero_derivative_lanes()
+            && !cuts[0].same_value_and_risk(&cuts[1])
         {
             return Err(E::Boundary);
         }

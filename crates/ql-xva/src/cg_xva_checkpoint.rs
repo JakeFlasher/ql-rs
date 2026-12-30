@@ -11,14 +11,16 @@ use crate::cg_xva_extensions::{
     try_convert_legacy_ir_par_swaption_vegas,
 };
 use crate::cg_xva_sensi::{
-    CgSimulationGrid, CgXvaConfig, CgXvaGradientBundle, CgXvaMarketInputs, CgXvaTradeSpec,
-    CgXvaValuation, FittedBermudanPolicy, MvaDimMode, Q_99, build_tv_market, eval_trade_at_ext,
+    CashflowWindow, CgSimulationGrid, CgXvaConfig, CgXvaGradientBundle, CgXvaMarketInputs,
+    CgXvaTradeSpec, CgXvaValuation, FittedBermudanPolicy, MvaDimMode, Q_99,
+    accumulate_discounted_exposure, build_tv_market, clean_pnl, eval_trade_at_ext,
     eval_trade_cashflows_in_interval_ext, eval_vanilla_swap_at,
     eval_vanilla_swap_cashflows_in_interval, fit_conditional_dim_regression_f64,
-    fit_single_bermudan_policy, safe_pos_sqrt, time_in_interval, time_tol, validate_cg_inputs_ext,
+    fit_single_bermudan_policy, gaussian_dim, time_tol, validate_cg_inputs_ext,
 };
 use crate::cube::path_buffer;
-use ql_ad::{ArenaTape, CONST_IDX, IftSystemSensitivity, Real, TapeScope, TapeVar};
+use crate::metrics::ExposureSum;
+use ql_ad::{ArenaTape, CONST_IDX, IftSystemSensitivity, Real, ScaledJetCoeff, TapeScope, TapeVar};
 use ql_curves::{YieldTermStructure, ZeroCurve};
 use ql_models::{CrossAssetModel, CrossAssetStepPropagator};
 
@@ -183,7 +185,14 @@ pub fn try_pullback_cg_xva_gradients_to_par_quotes(
                     ));
                 }
                 // D = exp(-z * t) => dz/dD = -1 / (t * D) = -exp(z * t) / t.
-                pillar_adj.push(-gz * (z * t).exp() / t);
+                let log = z * t;
+                let reciprocal = log.exp();
+                let weighted = -gz * reciprocal;
+                pillar_adj.push(if reciprocal.is_normal() && weighted.is_normal() {
+                    weighted / t
+                } else {
+                    (ScaledJetCoeff::from_log_product(-gz, log) / t).to_f64()
+                });
             } else {
                 pillar_adj.push(gz);
             }
@@ -205,6 +214,11 @@ pub fn try_pullback_cg_xva_gradients_to_par_quotes(
         pillar_adj.extend_from_slice(&gradients.d_fx_spots);
         pillar_adj.extend_from_slice(&gradients.d_cpty_hazard_rates);
         pillar_adj.extend_from_slice(&gradients.d_own_hazard_rates);
+    }
+    if pillar_adj.iter().any(|x| !x.is_finite()) {
+        return Err(CamAmcCubeError::NonFiniteValue(
+            "non-finite pillar sensitivity in par-quote pullback".into(),
+        ));
     }
     let par = pullback.sensitivity.vjp(&pillar_adj);
     if par.iter().any(|x| !x.is_finite()) {
@@ -602,13 +616,6 @@ pub(crate) struct BermudanFoldedOmegas {
     pub(crate) t0: Vec<Vec<f64>>,
 }
 
-/// Lower bound of the instantaneous date-cashflow window `(lo, t_m]` clamped to `prev_t`.
-#[inline]
-pub(crate) fn date_window_lo(t_m: f64, prev_t: f64) -> Option<f64> {
-    let tol = time_tol(t_m);
-    (t_m > prev_t && t_m > 32.0 * tol).then_some((t_m - 16.0 * tol).max(prev_t))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fold_bermudan_cotangents_f64(
     berm_policies: &[FittedBermudanPolicy],
@@ -653,14 +660,14 @@ pub(crate) fn fold_bermudan_cotangents_f64(
         if matches!(pol.settlement, BermudanSettlement::CashSettled) {
             let mut prev_t_cf = 0.0_f64;
             for (m, &t_m) in exposure_times.iter().enumerate() {
-                let t_dlo = date_window_lo(t_m, prev_t_cf);
+                let window = CashflowWindow::new(prev_t_cf, t_m);
                 for p in 0..n_paths {
                     let Some(j_star) = pol.tau_star[p] else {
                         continue;
                     };
                     let t_ex = pol.ex_times[j_star];
-                    let in_int = t_m > prev_t_cf && time_in_interval(t_ex, prev_t_cf, t_m);
-                    let in_dt = t_dlo.is_some_and(|lo| time_in_interval(t_ex, lo, t_m));
+                    let in_int = window.contains(t_ex);
+                    let in_dt = window.on_date().contains(t_ex);
                     let idx = m * n_paths + p;
                     let intr = pol.intrinsic_def_f64[j_star * n_paths + p];
                     let n0_m = n0_all[idx];
@@ -792,9 +799,10 @@ pub(crate) fn run_cg_xva_pass1_ext(
     } else {
         Vec::new()
     };
+    let pairs = crate::cg_xva_sensi::OffsetPairs::new(trades);
     let mut t0_mtm = 0.0_f64;
     for (ti, tr) in trades.iter().enumerate() {
-        t0_mtm += eval_trade_at_ext(
+        let mark = eval_trade_at_ext(
             &cam_f64,
             &curves_f64,
             tr,
@@ -804,6 +812,7 @@ pub(crate) fn run_cg_xva_pass1_ext(
             &x0_f64,
             |idx, _| Some(x0_f64[idx]),
         );
+        t0_mtm += pairs.net(ti, mark);
     }
 
     let eval_non_berm_step = |m: usize,
@@ -820,7 +829,7 @@ pub(crate) fn run_cg_xva_pass1_ext(
         let state_at = |f_idx, ts| lookup_state_at_time(sim_grid, s_slice, s_stride, f_idx, ts);
         let (mut v, mut cf) = (0.0, 0.0);
         for (ti, tr) in trades.iter().enumerate() {
-            v += eval_trade_at_ext(
+            let mark = eval_trade_at_ext(
                 &cam_f64,
                 &curves_f64,
                 tr,
@@ -830,14 +839,14 @@ pub(crate) fn run_cg_xva_pass1_ext(
                 st,
                 state_at,
             );
+            v += pairs.net(ti, mark);
             if dt > 0.0 {
-                cf += eval_trade_cashflows_in_interval_ext(
+                let mark = eval_trade_cashflows_in_interval_ext(
                     &cam_f64,
                     &curves_f64,
                     tr,
                     &precomp_f64.entries[ti],
-                    prev_t_loop,
-                    t_m,
+                    CashflowWindow::new(prev_t_loop, t_m),
                     sim_grid,
                     s_slice,
                     s_stride,
@@ -845,6 +854,7 @@ pub(crate) fn run_cg_xva_pass1_ext(
                     n_stride,
                     n0_m,
                 );
+                cf += pairs.net(ti, mark);
             }
         }
         (v, cf)
@@ -908,8 +918,7 @@ pub(crate) fn run_cg_xva_pass1_ext(
                                         &cam_f64,
                                         &curves_f64,
                                         &pol.ex_swaps[j_star],
-                                        prev_t_loop.max(t_ex),
-                                        t_m,
+                                        CashflowWindow::new(prev_t_loop.max(t_ex), t_m),
                                         sim_grid,
                                         &states_f64[p * state_dim..],
                                         n_paths * state_dim,
@@ -919,7 +928,7 @@ pub(crate) fn run_cg_xva_pass1_ext(
                                     );
                                 }
                                 BermudanSettlement::CashSettled => {
-                                    if time_in_interval(t_ex, prev_t_loop, t_m) {
+                                    if CashflowWindow::new(prev_t_loop, t_m).contains(t_ex) {
                                         cf += pol.intrinsic_def_f64[j_star * n_paths + p] * n0_m;
                                     }
                                 }
@@ -1012,7 +1021,7 @@ pub(crate) fn run_cg_xva_pass1_ext(
 
     for (m, &t_m) in exposure_times.iter().enumerate() {
         let dt = t_m - prev_t;
-        let (mut sum_pos, mut sum_neg, mut sum_dv) = (0.0, 0.0, 0.0);
+        let mut exposures = [ExposureSum::new(); 2];
         for p in 0..n_paths {
             let v = v_all[m * n_paths + p];
             let cf = cf_all[m * n_paths + p];
@@ -1022,17 +1031,11 @@ pub(crate) fn run_cg_xva_pass1_ext(
                 v_all[(m - 1) * n_paths + p]
             };
             let n0 = n0_all[m * n_paths + p];
-            let dv = v + cf - v_prev;
+            let dv = clean_pnl(v, cf, v_prev);
             dv_buf[p] = dv;
-            sum_dv += dv;
-            let exp = market.csa_threshold.map_or(v, |h| v.clamp(-h, h));
-            if exp > 0.0 {
-                sum_pos += exp / n0;
-            } else if exp < 0.0 {
-                sum_neg -= exp / n0;
-            }
+            accumulate_discounted_exposure(&mut exposures, v, dv, n0, market.csa_threshold)?;
         }
-        let (epe_m, ene_m) = (sum_pos * inv_np, sum_neg * inv_np);
+        let [epe_m, ene_m] = exposures.map(|sum| sum.per_path_with_zeros(inv_np));
         discounted_epe.push(epe_m);
         discounted_ene.push(ene_m);
 
@@ -1042,8 +1045,14 @@ pub(crate) fn run_cg_xva_pass1_ext(
         let mut dim_m = 0.0;
         if dt > 0.0 {
             let df0 = curves_f64[0].discount_factor(t_m);
-            let w_cva = market.lgd_counterparty * sb_prev * (sc_prev - sc_curr);
-            let w_dva = market.lgd_own * sc_prev * (sb_prev - sb_curr);
+            let dsc = market
+                .cpty_hazard
+                .interval_default_mass(prev_t, t_m, sc_prev);
+            let dsb = market
+                .own_hazard
+                .interval_default_mass(prev_t, t_m, sb_prev);
+            let w_cva = market.lgd_counterparty * sb_prev * dsc;
+            let w_dva = market.lgd_own * sc_prev * dsb;
             let w_fca = market.funding_borrow_spread * sc_curr * sb_curr * dt;
             let w_fba = market.funding_lend_spread * sc_curr * sb_curr * dt;
             cva += w_cva * epe_m;
@@ -1055,11 +1064,8 @@ pub(crate) fn run_cg_xva_pass1_ext(
                 let dim_scale = Q_99 * (config.mpor_years / dt).sqrt();
                 match config.dim_mode {
                     MvaDimMode::UnconditionalGaussian => {
-                        let mean_dv = sum_dv * inv_np;
-                        let var_dv =
-                            dv_buf.iter().map(|&dv| (dv - mean_dv).powi(2)).sum::<f64>() * inv_np;
-                        let sigma_dv = safe_pos_sqrt(var_dv);
-                        dim_m = dim_scale * sigma_dv;
+                        let (sigma_dv, cash_scale) = gaussian_dim(&mut dv_buf, inv_np)?;
+                        dim_m = dim_scale * (sigma_dv * cash_scale);
                         let w_mva = market.im_funding_spread * df0 * sc_curr * sb_curr * dt;
                         d_df0_tot[m] += market.im_funding_spread * dim_m * sc_curr * sb_curr * dt;
                         let mva_coeff = if sigma_dv > 0.0 {
@@ -1068,13 +1074,10 @@ pub(crate) fn run_cg_xva_pass1_ext(
                             0.0
                         };
                         if mva_coeff != 0.0 {
-                            let mean_mva_g = dv_buf
-                                .iter()
-                                .map(|&dv| mva_coeff * (dv - mean_dv))
-                                .sum::<f64>()
-                                * inv_np;
+                            let mean_mva_g =
+                                dv_buf.iter().map(|&dv| mva_coeff * dv).sum::<f64>() * inv_np;
                             for (p, &dv) in dv_buf.iter().enumerate() {
-                                let g = mva_coeff * (dv - mean_dv) - mean_mva_g;
+                                let g = mva_coeff * dv - mean_mva_g;
                                 alpha_tot[m * n_paths + p] += g;
                                 cf_tot[m * n_paths + p] += g;
                                 if m > 0 && exp_to_sim[m - 1] != 0 {
@@ -1129,11 +1132,11 @@ pub(crate) fn run_cg_xva_pass1_ext(
 
             if m > 0 {
                 d_sc_cva[m - 1] += market.lgd_counterparty * sb_prev * epe_m;
-                d_sb_cva[m - 1] += market.lgd_counterparty * (sc_prev - sc_curr) * epe_m;
-                d_sc_tot[m - 1] += market.lgd_counterparty * sb_prev * epe_m
-                    - market.lgd_own * (sb_prev - sb_curr) * ene_m;
-                d_sb_tot[m - 1] += market.lgd_counterparty * (sc_prev - sc_curr) * epe_m
-                    - market.lgd_own * sc_prev * ene_m;
+                d_sb_cva[m - 1] += market.lgd_counterparty * dsc * epe_m;
+                d_sc_tot[m - 1] +=
+                    market.lgd_counterparty * sb_prev * epe_m - market.lgd_own * dsb * ene_m;
+                d_sb_tot[m - 1] +=
+                    market.lgd_counterparty * dsc * epe_m - market.lgd_own * sc_prev * ene_m;
             }
             d_sc_cva[m] -= market.lgd_counterparty * sb_prev * epe_m;
             d_sc_tot[m] += -market.lgd_counterparty * sb_prev * epe_m
@@ -1186,11 +1189,20 @@ pub(crate) fn run_cg_xva_pass1_ext(
     }
 
     let total_xva = cva - dva + fca - fba + mva;
-    if !total_xva.is_finite() || !cva.is_finite() || !mva.is_finite() {
-        return Err(CamAmcCubeError::NonFiniteValue(
-            "checkpointed CG XVA valuation produced non-finite values".into(),
-        ));
+    let valuation = CgXvaValuation {
+        exposure_times: exposure_times.to_vec(),
+        discounted_epe,
+        discounted_ene,
+        dynamic_im_profile,
+        t0_mtm,
+        cva,
+        dva,
+        fca,
+        fba,
+        mva,
+        total_xva,
     }
+    .checked()?;
 
     // Fold pre-exercise Bermudan continuation adjoints and cash-settled exercise cashflow
     // adjoints into exercise payoff weights via Pi_m.
@@ -1219,19 +1231,7 @@ pub(crate) fn run_cg_xva_pass1_ext(
         layout,
         grid,
         berm_policies,
-        valuation: CgXvaValuation {
-            exposure_times: exposure_times.to_vec(),
-            discounted_epe,
-            discounted_ene,
-            dynamic_im_profile,
-            t0_mtm,
-            cva,
-            dva,
-            fca,
-            fba,
-            mva,
-            total_xva,
-        },
+        valuation,
         alpha_cva,
         beta_cva,
         alpha_tot,
@@ -1385,8 +1385,12 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_extensions(
                 .iter()
                 .map(|&t| tv_market.own_hazard.survival_probability(t))
                 .collect();
+            let pairs = crate::cg_xva_sensi::OffsetPairs::new(trades);
             let mut t0_analyt_tv = TapeVar::zero();
             for (ti, tr) in trades.iter().enumerate() {
+                if !pairs.keep(ti) {
+                    continue;
+                }
                 t0_analyt_tv += eval_trade_at_ext(
                     &cam_tv,
                     &curves_tv,
@@ -1454,6 +1458,9 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_extensions(
                     let mut v = TapeVar::zero();
                     let mut cf = TapeVar::zero();
                     for (ti, tr) in trades.iter().enumerate() {
+                        if !pairs.keep(ti) {
+                            continue;
+                        }
                         v += eval_trade_at_ext(
                             &cam_tv,
                             &curves_tv,
@@ -1470,8 +1477,7 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_extensions(
                                 &curves_tv,
                                 tr,
                                 &precomp_tv.entries[ti],
-                                prev_t_path,
-                                t_m,
+                                CashflowWindow::new(prev_t_path, t_m),
                                 &sim_grid,
                                 &states_p,
                                 state_dim,
@@ -1500,8 +1506,10 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_extensions(
                                         &cam_tv,
                                         &curves_tv,
                                         &pol.ex_swaps[j_star],
-                                        prev_t_path.max(pol.ex_times[j_star]),
-                                        t_m,
+                                        CashflowWindow::new(
+                                            prev_t_path.max(pol.ex_times[j_star]),
+                                            t_m,
+                                        ),
                                         &sim_grid,
                                         &states_p,
                                         state_dim,

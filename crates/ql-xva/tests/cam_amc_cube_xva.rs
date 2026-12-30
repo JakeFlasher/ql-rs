@@ -23,6 +23,28 @@ use ql_xva::{
 };
 use std::sync::Arc;
 
+#[test]
+fn cam_market_data_retains_fx_carry_between_adjacent_times() {
+    let c = Dual2::<2>::from_value;
+    let ir = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.)).unwrap();
+    let model = CrossAssetModel::try_ir_fx(
+        vec![ir.clone(), ir],
+        vec![FxBsComponent::constant(c(1.), c(0.)).unwrap()],
+        CrossAssetModel::identity_correlation(3),
+    )
+    .unwrap();
+    let dom = FlatForwardCurve::new(Date(0), Dual2::variable(0.035, 0));
+    let foreign = FlatForwardCurve::new(Date(0), Dual2::variable(0.02, 1));
+    let market = CamMarketData::from_ir_curves(vec![&dom, &foreign]);
+    let grid = [1., 1f64.next_up()];
+    let propagator = ql_models::CrossAssetStepPropagator::new(&model, &market, &grid).unwrap();
+    let end = propagator.propagate_terminal(&[c(0.); 3]).unwrap();
+    let carry = end[model.fx_state_idx(0)] / (grid[1] - grid[0]);
+    assert!((carry.val - 0.015).abs() < 1e-16);
+    assert_eq!(carry.d1, [1., -1.]);
+    assert_eq!(carry.d2, [[0.; 2]; 2]);
+}
+
 /// Exact 1D LGM1F Gauss-Hermite backward-induction reference pricer for a co-terminal
 /// Bermudan swaption (continuous-state equivalent of a converged Hull-White trinomial tree).
 #[allow(clippy::too_many_arguments)]
@@ -394,6 +416,113 @@ fn test1_single_currency_vanilla_swap_matches_hw1f_martingale_zciis_and_numerair
 }
 
 #[test]
+fn cam_bermudan_intercept_remains_finite_when_path_sum_overflows() {
+    type D = Dual<1>;
+    let c = D::from_value;
+    let ir = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.)).unwrap();
+    let model = CrossAssetModel::try_ir_fx(vec![ir], vec![], vec![vec![c(1.)]]).unwrap();
+    let usd = FlatForwardCurve::new(Date(0), D::variable(0.05, 0));
+    let market = CamMarketData::from_ir_curves(vec![&usd]);
+    let n = 1e307;
+    let trade = CamNettingTrade::AmcBermudanSwaption(CamAmcBermudanSwaption {
+        ccy_idx: 0,
+        notional: c(n),
+        fixed_rate: c(-0.5),
+        exercise_times: vec![1.],
+        swap_start_times: None,
+        payment_times: vec![2.],
+        accruals: vec![1.],
+        is_payer: true,
+        settlement: BermudanSettlement::Physical,
+        exercise_half_width: 0.,
+    });
+    let engine = CrossAssetAmcCubeEngine::new(
+        CamAmcCubeConfig::default()
+            .with_paths(64, 64)
+            .with_value_mode(CamCubeValueMode::NumeraireDeflatedDomestic),
+    );
+    let out = engine
+        .simulate_single_netting_set(&model, &market, &[trade], &[0., 0.5, 1.])
+        .unwrap();
+    let (a, b) = ((-0.05_f64).exp(), (-0.10_f64).exp());
+    for x in out.cube.data {
+        assert!((x.val / n - (a - 0.5 * b)).abs() < 1e-14);
+        assert!((x.d[0] / n - (b - a)).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn reset_principal_is_separate_from_initial_and_final_exchange() {
+    type D = Dual<1>;
+    let c = D::from_value;
+    let ir = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.)).unwrap();
+    let cam = CrossAssetModel::try_ir_fx(
+        vec![ir.clone(), ir],
+        vec![FxBsComponent::constant(D::variable(1.1, 0), c(0.)).unwrap()],
+        CrossAssetModel::identity_correlation(3),
+    )
+    .unwrap();
+    let usd = FlatForwardCurve::new(Date(0), c(0.05));
+    let eur = FlatForwardCurve::new(Date(0), c(0.01));
+    let market = CamMarketData::from_ir_curves(vec![&usd, &eur]);
+    let engine = CrossAssetAmcCubeEngine::new(CamAmcCubeConfig::default().with_paths(2, 0));
+    let times = [0., 0.25, 0.75, 1., 1.5, 2., 2.5, 3.];
+    for (initial, last) in [(false, false), (true, false), (false, true), (true, true)] {
+        for floating in [false, true] {
+            let swap = CamNettingTrade::FxResetSwap(CamFxResetSwap {
+                foreign_ccy_idx: 1,
+                foreign_notional: c(1e6),
+                start_time: 0.25,
+                payment_times: vec![1., 2., 3.],
+                accruals: vec![0.75, 1., 1.],
+                domestic_leg: if floating {
+                    XccyLegKind::Floating { spread: c(0.) }
+                } else {
+                    XccyLegKind::Fixed { rate: c(0.) }
+                },
+                foreign_leg: XccyLegKind::Fixed { rate: c(0.) },
+                receive_foreign_leg: true,
+                exchange_initial_notional: initial,
+                exchange_final_notional: last,
+            });
+            let out = engine
+                .simulate_single_netting_set(&cam, &market, &[swap], &times)
+                .unwrap();
+            // The two opening exchanges net to zero. At each reset the holder
+            // receives the new domestic principal and returns the old one.
+            let spot = |t: f64| 1.1 * (0.04 * t).exp();
+            for (m, &horizon) in times.iter().enumerate() {
+                let mut pv = 0.;
+                for (s, t) in [(0.25, 1.), (1., 2.), (2., 3.)] {
+                    if t > horizon {
+                        let principal = if t < 3. || last {
+                            spot(t) - spot(s)
+                        } else {
+                            0.
+                        };
+                        let coupon = if floating {
+                            spot(s) * (0.05 * (t - s)).exp_m1()
+                        } else {
+                            0.
+                        };
+                        pv += 1e6 * (principal - coupon) * (-0.05 * (t - horizon)).exp();
+                    }
+                }
+                let mark = out.cube.time_slice(0, m)[0];
+                assert!(
+                    (mark.val - pv).abs() < 2e-9,
+                    "t={horizon}, {mark:?} vs {pv}"
+                );
+                assert!((mark.d[0] - pv / 1.1).abs() < 2e-9);
+                if m == 0 {
+                    assert_eq!(out.t0_trade_values[0][0].into_parts(), mark.into_parts());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test2_multi_currency_fx_fwd_const_xccy_vs_fx_reset_swap_epe_and_martingale() {
     let ref_date = Date::from_ymd(2025, 1, 2).unwrap();
     let dom_curve = FlatForwardCurve::new(ref_date, 0.042);
@@ -515,6 +644,184 @@ fn test2_multi_currency_fx_fwd_const_xccy_vs_fx_reset_swap_epe_and_martingale() 
         reset_ff_epe_4y < 0.05 * const_epe_4y,
         "4Y float-float FX-resetting EPE ({reset_ff_epe_4y:.2}) should nearly vanish at reset date vs const ({const_epe_4y:.2})"
     );
+}
+
+fn small_bermudan_cube<T: Real>(
+    rate: T,
+    vol: f64,
+    width: f64,
+    settlement: BermudanSettlement,
+    second: Option<f64>,
+    config: &CamAmcCubeConfig,
+    times: &[f64],
+) -> Result<ql_xva::CamAmcCubeOutput<T>, CamAmcCubeError> {
+    let curve = FlatForwardCurve::new(Date::from_ymd(2025, 1, 2).unwrap(), T::from_f64(0.04));
+    let market = CamMarketData::from_ir_curves(vec![&curve]);
+    let ir = IrLgm1fParametrization::from_hull_white_constant(T::from_f64(0.05), T::from_f64(vol))?;
+    let cam = CrossAssetModel::try_ir_fx(vec![ir], vec![], vec![vec![T::one()]])?;
+    let berm = CamNettingTrade::AmcBermudanSwaption(CamAmcBermudanSwaption {
+        ccy_idx: 0,
+        notional: T::from_f64(1e6),
+        fixed_rate: rate,
+        exercise_times: std::iter::once(1.).chain(second).collect(),
+        swap_start_times: None,
+        payment_times: if second.is_some() {
+            vec![2., 3., 4.]
+        } else {
+            vec![2.]
+        },
+        accruals: vec![1.; if second.is_some() { 3 } else { 1 }],
+        is_payer: true,
+        settlement,
+        exercise_half_width: width,
+    });
+    CrossAssetAmcCubeEngine::new(config.clone()).simulate_single_netting_set(
+        &cam,
+        &market,
+        &[berm],
+        times,
+    )
+}
+
+#[test]
+fn smooth_exercise_excludes_losing_swaps_and_preserves_settlement_weights() {
+    let cfg = CamAmcCubeConfig::default()
+        .with_paths(8, 8)
+        .with_value_mode(CamCubeValueMode::NumeraireDeflatedDomestic);
+    let times = [0., 0.5, 1., 1.5, 2.];
+    for settlement in [
+        BermudanSettlement::Physical,
+        BermudanSettlement::CashSettled,
+    ] {
+        let value = |rate: f64| {
+            small_bermudan_cube(rate, 0., 1000., settlement, None, &cfg, &times)
+                .unwrap()
+                .t0_trade_values[0][0]
+        };
+        let loss = small_bermudan_cube(0.0412, 0., 1000., settlement, None, &cfg, &times).unwrap();
+        assert_eq!(loss.t0_trade_values[0][0], 0.);
+        assert!(loss.cube.data.iter().all(|&x| x == 0.));
+
+        let rate = 0.0404;
+        let jet = small_bermudan_cube(
+            Dual::<1>::variable(rate, 0),
+            0.,
+            1000.,
+            settlement,
+            None,
+            &cfg,
+            &times,
+        )
+        .unwrap();
+        let pv = jet.t0_trade_values[0][0];
+        assert!(pv.val > 0. && pv.val < 1000.);
+        let h = 1e-8;
+        let fd = (value(rate + h) - value(rate - h)) / (2. * h);
+        assert!((pv.d[0] / fd - 1.).abs() < 1e-8);
+        let mark = jet.cube.time_slice(0, 2)[0];
+        if settlement == BermudanSettlement::Physical {
+            assert!((mark.val - pv.val).abs() < 1e-10);
+            assert!((mark.d[0] / pv.d[0] - 1.).abs() < 1e-12);
+        } else {
+            assert_eq!((mark.val, mark.d), (0., [0.]));
+        }
+    }
+}
+
+#[test]
+fn bermudan_exposure_rows_sharing_a_simulation_date_keep_the_same_mark() {
+    let cfg = CamAmcCubeConfig::default().with_paths(32, 32);
+    let times = [0.5, 0.5 + 5e-13, 0.5 + 8e-13, 1.];
+    for vol in [0., 0.011] {
+        let out = small_bermudan_cube(
+            0.035,
+            vol,
+            0.,
+            BermudanSettlement::CashSettled,
+            None,
+            &cfg,
+            &times,
+        )
+        .unwrap();
+        assert_eq!(out.cube.times, times);
+        let first = out.cube.time_slice(0, 0);
+        assert!(first.iter().any(|&v| v > 0.));
+        assert_eq!(first, out.cube.time_slice(0, 1));
+        assert_eq!(first, out.cube.time_slice(0, 2));
+        assert!(out.cube.time_slice(0, 3).iter().all(|&v| v == 0.));
+    }
+}
+
+#[test]
+fn stochastic_amc_regressions_require_disjoint_effective_streams() {
+    for (generator, train, val) in [
+        (CamPathGenerator::PhiloxAntithetic, 7, 7),
+        (CamPathGenerator::SobolQmc, 7, 7 ^ 0x1_0000_0001),
+        (CamPathGenerator::SobolQmc, 0, 1),
+    ] {
+        let cfg = CamAmcCubeConfig::default()
+            .with_paths(4, 4)
+            .with_path_generator(generator)
+            .with_seeds(val, train);
+        let run = |vol, two, times: &[f64]| {
+            small_bermudan_cube(
+                0.035,
+                vol,
+                0.,
+                BermudanSettlement::Physical,
+                if two { Some(2.) } else { None },
+                &cfg,
+                times,
+            )
+        };
+        assert!(run(0., true, &[0., 0.5]).is_ok());
+        assert!(run(0.011, false, &[0., 1.]).is_ok());
+        for result in [run(0.011, true, &[0.]), run(0.011, false, &[0., 0.5])] {
+            assert!(matches!(
+                result,
+                Err(CamAmcCubeError::InvalidConfiguration(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn bermudan_continuation_ends_after_all_rights_on_the_same_simulation_date() {
+    let cfg = CamAmcCubeConfig::default()
+        .with_paths(32, 32)
+        .with_value_mode(CamCubeValueMode::NumeraireDeflatedDomestic);
+    for (gap, same) in [(1e-13, true), (5e-12, false)] {
+        let dates = [1., 1. + gap, 1.5];
+        let run = |vol, width, settlement| {
+            small_bermudan_cube(
+                Dual::<1>::variable(0.0404, 0),
+                vol,
+                width,
+                settlement,
+                Some(dates[1]),
+                &cfg,
+                &dates,
+            )
+            .unwrap()
+        };
+        for (vol, width) in [(0., 4000.), (0.011, 0.)] {
+            let cash = run(vol, width, BermudanSettlement::CashSettled);
+            let final_row = usize::from(!same);
+            for &x in &cash.cube.data[final_row * cfg.n_paths..] {
+                assert_eq!(x.into_parts(), (0., [0.]));
+            }
+            if !same && vol == 0. {
+                assert!(cash.cube.time_slice(0, 0)[0].val > 0.);
+            }
+        }
+        let physical = run(0., 4000., BermudanSettlement::Physical);
+        let entry = physical.t0_trade_values[0][0];
+        for m in usize::from(!same)..dates.len() {
+            let value = physical.cube.time_slice(0, m)[0];
+            assert!((value.val - entry.val).abs() < 1e-7);
+            assert!((value.d[0] - entry.d[0]).abs() < 1e-4);
+        }
+    }
 }
 
 #[test]
@@ -2559,32 +2866,129 @@ fn test9_multi_netting_set_numeraire_xva_replacement_additivity_and_ad() {
     assert!((adj.gradient(tv_lend) - d_rep.bilateral.total_xva.d[1]).abs() < 1e-10);
 }
 
+fn single_step_output<T: Real>(t: f64, vals: &[T], numeraire: &[T]) -> ql_xva::CamAmcCubeOutput<T> {
+    let n_paths = vals.len();
+    let mut cube = ql_xva::NpvCube::new(1, vec![t], n_paths);
+    for (p, &v) in vals.iter().enumerate() {
+        cube.set(0, 0, p, v);
+    }
+    ql_xva::CamAmcCubeOutput {
+        cube,
+        value_mode: CamCubeValueMode::UndiscountedDomesticMtm,
+        state_dim: 1,
+        numeraire: numeraire.to_vec(),
+        states: vec![T::zero(); n_paths],
+        short_rates: vec![T::zero(); n_paths],
+        t0_trade_values: vec![vec![T::zero()]],
+        t0_trade_mc_std_errors: vec![vec![0.0]],
+        t0_netting_set_values: vec![T::zero()],
+    }
+}
+
+#[test]
+fn checked_xva_requires_a_valid_default_distribution_from_time_zero() {
+    use ql_xva::{CollateralAllocationError, XvaAllocationMethod, try_allocate_netting_set_xva};
+    let spec = BilateralFundingSpec {
+        lgd_counterparty: 1.,
+        lgd_own: 1.,
+        funding_borrow_spread: 0.,
+        funding_lend_spread: 0.,
+        collateral_pay_spread: 0.,
+        collateral_rec_spread: 0.,
+        close_out: XvaCloseOutConvention::RiskFree,
+    };
+    for (start, invalid) in [(0., [0.99, 0.9]), (1., [0.99, 0.99_f64.next_up()])] {
+        let mut out = single_step_output(start, &[0.], &[1.]);
+        out.cube.times.push(2.);
+        out.cube.data.push(1e16);
+        out.numeraire.push(1.);
+        out.short_rates.push(0.);
+        out.states.push(0.);
+        let cam = |c, o| compute_cam_numeraire_xva(&out, None, c, o, &spec);
+        let allocate = |c, o| {
+            try_allocate_netting_set_xva(
+                std::slice::from_ref(&out.cube),
+                None,
+                &[1.; 2],
+                c,
+                o,
+                0.,
+                0.,
+                &spec,
+                XvaAllocationMethod::MarginalPykhtinRosen,
+            )
+        };
+        let valid = [if start == 0. { 1. } else { 0.99 }, 0.99];
+        assert!(cam(&valid, &valid).is_ok() && allocate(&valid, &valid).is_ok());
+        for (c, o) in [(&invalid, &valid), (&valid, &invalid)] {
+            assert!(matches!(
+                cam(c, o),
+                Err(CamAmcCubeError::InvalidConfiguration(_))
+            ));
+            assert!(matches!(
+                allocate(c, o),
+                Err(CollateralAllocationError::InvalidAllocationInput(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn cam_replacement_retains_raw_exposure_and_rejects_singular_closeout() {
+    let spec = BilateralFundingSpec {
+        lgd_counterparty: 1.0,
+        lgd_own: 1.0,
+        funding_borrow_spread: 0.0,
+        funding_lend_spread: 0.0,
+        collateral_pay_spread: 0.0,
+        collateral_rec_spread: 0.0,
+        close_out: XvaCloseOutConvention::Replacement,
+    };
+    for (v, collateral, expected) in [(1e6, 0.0, 1.0), (1e308, -1e308, 1.0), (1.0, 1e308, -1.0)] {
+        let out = single_step_output(1.0, &[v], &[1.0]);
+        let csa = CsaTerms {
+            collateral,
+            threshold: 1.0,
+        };
+        let report = compute_cam_numeraire_xva(&out, Some(&csa), &[0.2], &[0.2], &spec).unwrap();
+        let deterministic =
+            compute_bilateral_xva(&out.cube, Some(&csa), &[1.0], &[0.2], &[0.2], &spec);
+        assert_eq!(report.bilateral, deterministic);
+        assert_eq!(
+            report.discounted_epe_profile[0] - report.discounted_ene_profile[0],
+            expected
+        );
+        assert!((report.bilateral.total_xva - expected * 4.0 / 9.0).abs() < 1e-15);
+    }
+    let mut deflated = single_step_output(1.0, &[1e-200], &[1e-200]);
+    deflated.value_mode = CamCubeValueMode::NumeraireDeflatedDomestic;
+    let r = compute_cam_numeraire_xva(&deflated, None, &[0.2], &[1.0], &spec).unwrap();
+    assert_eq!(r.discounted_epe_profile[0], 1e-200);
+    assert!((r.bilateral.cva * 1e200 - 4.0 / 9.0).abs() < 1e-15);
+
+    let singular = BilateralFundingSpec {
+        funding_borrow_spread: -1.0,
+        ..spec
+    };
+    assert!(matches!(
+        compute_cam_numeraire_xva(
+            &single_step_output(1.0, &[1.0], &[1.0]),
+            None,
+            &[1.0],
+            &[1.0],
+            &singular
+        ),
+        Err(CamAmcCubeError::InvalidConfiguration(_))
+    ));
+}
+
 #[test]
 fn cam_numeraire_replacement_semismooth_newton_ad_parity() {
     use ql_ad::{Dual, Dual2, Real, TapeScope};
 
-    fn make_output<T: Real>(t: f64, vals: &[T], numeraire: &[T]) -> ql_xva::CamAmcCubeOutput<T> {
-        let n_paths = vals.len();
-        let mut cube = ql_xva::NpvCube::new(1, vec![t], n_paths);
-        for (p, &v) in vals.iter().enumerate() {
-            cube.set(0, 0, p, v);
-        }
-        ql_xva::CamAmcCubeOutput {
-            cube,
-            value_mode: CamCubeValueMode::UndiscountedDomesticMtm,
-            state_dim: 1,
-            numeraire: numeraire.to_vec(),
-            states: vec![T::zero(); n_paths],
-            short_rates: vec![T::zero(); n_paths],
-            t0_trade_values: vec![vec![T::zero()]],
-            t0_trade_mc_std_errors: vec![vec![0.0]],
-            t0_netting_set_values: vec![T::zero()],
-        }
-    }
-
     // 1. Symmetric s_b = s_l = 0.10 counterexample: exact 1st & 2nd derivatives.
     fn run_sym<T: Real>(sb: T) -> ql_xva::CamNumeraireXvaReport<T> {
-        let out = make_output(
+        let out = single_step_output(
             1.0,
             &[T::from_f64(100.0), T::from_f64(-100.0)],
             &[T::one(), T::one()],
@@ -2622,7 +3026,7 @@ fn cam_numeraire_replacement_semismooth_newton_ad_parity() {
 
     // 2. Coarse 5Y stressed step (dt = 5.0, S_C = 0.60, s_b = 0.04) with stochastic numeraire.
     fn run_stressed<T: Real>(sb: T, sc: T, v0: T) -> ql_xva::CamNumeraireXvaReport<T> {
-        let out = make_output(
+        let out = single_step_output(
             5.0,
             &[
                 v0,
@@ -2768,5 +3172,201 @@ fn cam_amc_dsl_script_rejects_inline_exercise_and_cond_exp_up_front() {
             matches!(err, Err(CamAmcCubeError::InvalidTrade(_))),
             "{label} should fail up-front with InvalidTrade, got {err:?}"
         );
+    }
+}
+
+#[test]
+fn resolved_swap_conversion_preserves_projected_cash_and_rejects_missing_resets() {
+    let today = Date::from_ymd(2025, 1, 2).unwrap();
+    let effective = Date::from_ymd(2026, 1, 2).unwrap();
+    let spec = VanillaSwapSpec {
+        effective_date: effective,
+        termination_date: Date::from_ymd(2029, 1, 2).unwrap(),
+        notional: 100_000.,
+        fixed_rate_or_coupon: 0.036,
+        fixed_tenor: Period::Years(1),
+        float_tenor: Period::Years(1),
+        calendar: Arc::new(BitsetCalendar::weekends_only()),
+        bdc: BusinessDayConvention::ModifiedFollowing,
+        fixed_dc: DayCounter::Act365Fixed,
+        float_dc: DayCounter::Act365Fixed,
+        swap_type: SwapType::Payer,
+    };
+    let resolved = spec.clone().resolve(today);
+    let convert = |s: &ql_instruments::ResolvedVanillaSwap| {
+        CamVanillaSwap::<f64>::from_resolved_vanilla_swap(s, 0)
+    };
+    let original = convert(&resolved).unwrap();
+    assert_eq!(original.notional, spec.notional);
+    assert_eq!(original.fixed_rate, spec.fixed_rate_or_coupon);
+    assert_eq!(original.accruals, resolved.fixed_leg.year_fractions);
+    let cam = CrossAssetModel::try_ir_fx(
+        vec![IrLgm1fParametrization::from_lgm_constant(0.03, 0.01).unwrap()],
+        vec![],
+        vec![vec![1.]],
+    )
+    .unwrap();
+    let mut geared = resolved.clone();
+    geared.swap_type = SwapType::Receiver;
+    geared.floating_leg.gearings.fill(0.75);
+    geared.floating_leg.rates_or_spreads.fill(0.003);
+    geared.fixed_leg.notionals[1] *= 0.9;
+    geared.floating_leg.year_fractions[1] *= 1.03;
+    assert_eq!(convert(&geared).unwrap().notional, 75_000.);
+    for s in [&resolved, &geared] {
+        let tr = CamNettingTrade::VanillaSwap(convert(s).unwrap());
+        for r in [-0.01, 0.03, 0.11] {
+            let curve = FlatForwardCurve::new(today, r);
+            let market = CamMarketData::from_ir_curves(vec![&curve]);
+            let p = analytical_t0_trade_value(&cam, &market, &tr)
+                .unwrap()
+                .unwrap();
+            assert!((p - s.npv(&curve, &curve)).abs() < 1e-9);
+        }
+    }
+    // A reference date payment is settled. Its successor resets today.
+    let first = resolved.floating_leg.payment_dates[0];
+    let settled = spec.clone().resolve(first);
+    let remaining = convert(&settled).unwrap();
+    assert_eq!(remaining.start_time, 0.);
+    assert_eq!(
+        remaining.payment_times,
+        settled.fixed_leg.payment_times[1..]
+    );
+    let curve = FlatForwardCurve::new(first, 0.03);
+    let market = CamMarketData::from_ir_curves(vec![&curve]);
+    let p = analytical_t0_trade_value(&cam, &market, &CamNettingTrade::VanillaSwap(remaining))
+        .unwrap()
+        .unwrap();
+    assert!((p - settled.npv(&curve, &curve)).abs() < 1e-9);
+    let reject = |s: &ql_instruments::ResolvedVanillaSwap| {
+        assert!(matches!(convert(s), Err(CamAmcCubeError::InvalidTrade(_))))
+    };
+    reject(
+        &VanillaSwapSpec {
+            float_tenor: Period::Months(6),
+            ..spec.clone()
+        }
+        .resolve(today),
+    );
+    reject(
+        &VanillaSwapSpec {
+            float_dc: DayCounter::Act360,
+            ..spec.clone()
+        }
+        .resolve(today),
+    );
+    reject(&spec.clone().resolve(Date::from_ymd(2026, 3, 2).unwrap()));
+    let mut s = resolved.clone();
+    s.floating_leg.notionals[1] *= 0.5;
+    reject(&s);
+    let mut s = resolved.clone();
+    s.fixed_leg.rates_or_spreads.pop();
+    reject(&s);
+    let mut s = resolved.clone();
+    s.floating_leg.accrual_end_times[0] -= 0.001;
+    reject(&s);
+    let mut s = resolved;
+    s.floating_leg.gearings[0] = f64::NAN;
+    reject(&s);
+}
+
+#[test]
+fn cube_offsets_preserve_trade_marks_and_independent_active_notionals() {
+    let c = Dual::<2>::from_value;
+    let cam = CrossAssetModel::try_ir_fx(
+        vec![IrLgm1fParametrization::from_lgm_constant(c(0.03), c(0.01)).unwrap()],
+        vec![],
+        vec![vec![c(1.)]],
+    )
+    .unwrap();
+    let curve = FlatForwardCurve::new(Date(0), Dual::variable(0.01, 0));
+    let m = CamMarketData::from_ir_curves(vec![&curve]);
+    let swap = |n, p| {
+        CamNettingTrade::VanillaSwap(CamVanillaSwap {
+            ccy_idx: 0,
+            notional: n,
+            fixed_rate: c(0.),
+            start_time: 0.,
+            payment_times: vec![1.],
+            accruals: vec![1.],
+            is_payer: p,
+        })
+    };
+    let engine = CrossAssetAmcCubeEngine::new(CamAmcCubeConfig::default().with_paths(9, 8));
+    let unit = swap(c(1.), true);
+    let eval = |trades: &[CamNettingTrade<Dual<2>>]| {
+        engine
+            .simulate_single_netting_set(&cam, &m, trades, &[0., 0.25, 1.])
+            .unwrap()
+    };
+    let direct = eval(std::slice::from_ref(&unit));
+    let book = eval(&[swap(c(1e18), true), unit, swap(c(1e18), false)]);
+    assert_eq!(
+        book.t0_trade_values[0][0].val,
+        -book.t0_trade_values[0][2].val
+    );
+    assert_eq!(
+        book.t0_netting_set_values.len(),
+        direct.t0_netting_set_values.len()
+    );
+    for (a, b) in book
+        .t0_netting_set_values
+        .iter()
+        .zip(&direct.t0_netting_set_values)
+    {
+        assert_eq!(a.into_parts(), b.into_parts());
+    }
+    for (a, b) in book.cube.data.iter().zip(&direct.cube.data) {
+        assert_eq!((a.val, a.d), (b.val, b.d));
+    }
+    // Equal primal amounts alone are insufficient to remove a risk.
+    let active = eval(&[swap(Dual::variable(1., 1), true), swap(c(1.), false)]);
+    for (a, b) in active.cube.data.iter().zip(&direct.cube.data) {
+        assert_eq!((a.val, a.d), (0., [0., b.val]));
+    }
+}
+
+#[test]
+fn tiny_signed_forward_preserves_legacy_and_fixed_reset_conventions() {
+    let hw = HullWhite1F { a: 0.03, sigma: 0. };
+    let cam = CrossAssetModel::try_ir_fx(
+        vec![IrLgm1fParametrization::from_lgm_constant(0.03, 0.).unwrap()],
+        vec![],
+        vec![vec![1.]],
+    )
+    .unwrap();
+    let unit = NettingSetSwap {
+        notional: 1e20,
+        fixed_rate: 0.,
+        payment_times: vec![1.],
+        accruals: vec![1.],
+        is_payer: true,
+    };
+    let times = [0., 0.25, 0.75, 1.];
+    let tr = [CamNettingTrade::VanillaSwap(
+        CamVanillaSwap::from_netting_set_swap(&unit, 0),
+    )];
+    for r in [1e-20_f64, -1e-20, 1e-8, -1e-7] {
+        let curve = FlatForwardCurve::new(Date(0), r);
+        let m = CamMarketData::from_ir_curves(vec![&curve]);
+        let out = CrossAssetAmcCubeEngine::new(CamAmcCubeConfig::default().with_paths(3, 4))
+            .simulate_single_netting_set(&cam, &m, &tr, &times)
+            .unwrap();
+        let h = simulate_hw1f_exposure_cube(&hw, &curve, std::slice::from_ref(&unit), &times, 3, 7);
+        let deflated = out.deflated_cube();
+        let expected = -(-r).exp_m1() * unit.notional;
+        assert!((out.t0_netting_set_values[0] - expected).abs() < 2e-15 * expected.abs());
+        for (i, &t) in times.iter().enumerate() {
+            let reset = -(-r * (1. - t)).exp_m1() * unit.notional;
+            assert!((unit.npv_at(&hw, &curve, t, r) - reset).abs() < 2e-15 * expected.abs());
+            for p in 0..3 {
+                assert!((h.get(0, i, p) - reset).abs() < 2e-15 * expected.abs());
+                assert!(
+                    (deflated.get(0, i, p) - if t < 1. { expected } else { 0. }).abs()
+                        < 2e-15 * expected.abs()
+                );
+            }
+        }
     }
 }

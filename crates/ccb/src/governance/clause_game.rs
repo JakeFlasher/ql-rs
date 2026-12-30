@@ -1384,36 +1384,13 @@ impl<'a> Game<'a> {
             / self.strikes[state.strike]
             * self.points[state.step].principal
             / self.contract.state.outstanding_principal;
-        let cash = if self.contract.spec.spec.conversion.accrued_interest
-            || self
-                .contract
-                .spec
-                .spec
-                .conversion_settlement
-                .accrued_interest_on_conversion
-        {
-            crate::cashflows::exercise_accrued_amount(
-                &self.contract.coupons,
-                date,
-                self.contract.spec.spec.face_per_unit,
-            )
-        } else {
-            0.0
-        };
+        let cash = self.contract.conversion_accrual(date);
         Outcome {
             cash,
             equity: ratio * spot,
             shareholder: self.shareholder_exit(spot, cash, ratio),
             holder: HolderGovernanceAction::Convert,
             ..Outcome::zero()
-        }
-    }
-
-    fn partial_scale(&self, step: usize) -> f64 {
-        if step == 0 {
-            1.0
-        } else {
-            self.points[step].principal / self.points[step - 1].principal.max(1e-12)
         }
     }
 
@@ -1433,12 +1410,8 @@ impl<'a> Game<'a> {
                 spot: state.spot + branch as i32 - 1,
                 ..state
             };
-            let scale = self.partial_scale(next.step);
-            if scale != 1.0 {
-                for pending in [&mut next.call, &mut next.put].into_iter().flatten() {
-                    pending.cash = (f64::from_bits(pending.cash) * scale).to_bits();
-                }
-            }
+            // Pending quotes already use the principal after installments
+            // through exercise. Each installment pays separately on its date.
             let spot = self.check_spot(next)?;
             if let Some(date) = self.points[next.step].date {
                 if self.bps.is_some() {
@@ -1480,7 +1453,7 @@ impl<'a> Game<'a> {
     fn holder(&mut self, state: GameState) -> Result<Outcome, EvaluationError> {
         let mut result = self.holder_ex_cash(state)?;
         if let Some(date) = self.points[state.step].date {
-            let events = self.contract.events_on(date);
+            let events = self.contract.live_events_on(date);
             if !events.iter().any(|e| matches!(e.kind, EventKind::Default)) {
                 let cash = events
                     .iter()
@@ -1501,7 +1474,7 @@ impl<'a> Game<'a> {
             return self.continuation(state);
         };
         let spot = self.check_spot(state)?;
-        let events = self.contract.events_on(date).to_vec();
+        let events = self.contract.live_events_on(date);
         if let Some(e) = events.iter().find(|e| matches!(e.kind, EventKind::Default)) {
             return Ok(self.cash_exit(
                 spot,
@@ -1541,15 +1514,8 @@ impl<'a> Game<'a> {
         if self.contract.conversion_is_available(date) {
             choices.push(self.conversion(state, spot, date));
         }
-        let priority = &self.contract.event_book.conflict_policy.priority;
-        let put_over_call = priority
-            .iter()
-            .position(|p| *p == ExerciseConflictPriority::HolderPut)
-            < priority
-                .iter()
-                .position(|p| *p == ExerciseConflictPriority::IssuerCall);
-        if state.call.is_none() || put_over_call {
-            for event in &events {
+        if state.call.is_none() || self.contract.event_book.conflict_policy.put_precedes_call() {
+            for event in events {
                 if let EventKind::HolderPut { price, trigger, .. } = event.kind
                     && self.active(state, 1, trigger)
                     && (trigger.is_none() || self.put_allowed(date))
@@ -1648,14 +1614,14 @@ impl<'a> Game<'a> {
         if state.call.is_some() || state.put.is_some() {
             return Ok(choices[0]);
         }
-        let events = self.contract.events_on(date).to_vec();
+        let events = self.contract.live_events_on(date);
         if events
             .iter()
             .any(|e| matches!(e.kind, EventKind::Default | EventKind::MandatoryConversion))
         {
             return Ok(choices[0]);
         }
-        for event in &events {
+        for event in events {
             if let EventKind::IssuerCall { price, trigger, .. } = event.kind
                 && self.active(state, 0, trigger)
                 && (state.waiver_until == 0 || self.points[state.step].close > state.waiver_until)
@@ -1793,7 +1759,7 @@ impl<'a> Game<'a> {
         self.check_spot(state)?;
         let mut result = if self.reference {
             if let Some(date) = self.points[state.step].date {
-                for event in self.contract.events_on(date) {
+                for event in self.contract.live_events_on(date) {
                     if let EventKind::Reset { price, trigger, .. } = event.kind
                         && self.active(state, 2, trigger)
                         && price < self.strikes[state.strike]
@@ -1905,10 +1871,11 @@ pub fn price_joint_clause_reference(
         ..Default::default()
     };
     let (mut game, state) = Game::new(contract, market, &game_config, true)?;
-    let call_active_at_spot = contract.events_on(contract.valuation_date).iter().any(|e| {
+    let events = contract.live_events_on(contract.valuation_date);
+    let call_active_at_spot = events.iter().any(|e| {
         matches!(e.kind, EventKind::IssuerCall { trigger, .. } if game.active(state, 0, trigger))
     });
-    let put_active_at_spot = contract.events_on(contract.valuation_date).iter().any(|e| {
+    let put_active_at_spot = events.iter().any(|e| {
         matches!(e.kind, EventKind::HolderPut { trigger, .. } if game.active(state, 1, trigger))
     });
     let result = game.value(state)?;

@@ -904,6 +904,155 @@ fn full_cross_gamma_oracle_matches_central_fd_unpenalized_and_penalized() {
     assert_full_cross_gamma_against_central_fd(&penalized_quotes, true);
 }
 
+fn deposit_stage() -> MultiCurveStageSpec {
+    let template =
+        CompositeCurveTemplate::new("deposits", Date(0), DayCounter::Act365Fixed, 3., vec![]);
+    let instruments = (1..=3)
+        .map(|i| CompositeInstrumentSpec::Deposit {
+            curve_idx: 0,
+            start_t: 0.,
+            end_t: i as f64,
+            accrual: i as f64,
+            quote: 0.06,
+        })
+        .collect();
+    MultiCurveStageSpec::new(
+        "deposits",
+        vec![StageCurveEntry::new(0, template)],
+        instruments,
+    )
+}
+
+#[test]
+fn exact_deposits_reprice_independently_of_weights_and_reject_nonpositive_growth() {
+    let cfg = GlobalCurveSolverConfig::default();
+    for weights in [vec![1e-13; 3], vec![1e7; 3], vec![1., 1e-13, 1e7]] {
+        let stage = deposit_stage().with_weights(weights);
+        let sys = solve_chained_multicurve_system(&[stage], &cfg).unwrap();
+        let (delta, gamma) = sys
+            .portfolio_quote_delta_and_cross_gamma(|c| c[0].discount_factor(3.))
+            .unwrap();
+        let df = 1. / 1.18;
+        assert!(sys.max_exact_stage_residual < 1e-13);
+        assert!((sys.curves[0].discount_factor(3.) - df).abs() < 1e-13);
+        assert!((delta[2] + 3. * df * df).abs() < 1e-12);
+        assert!((gamma[2][2] - 18. * df * df * df).abs() < 1e-11);
+    }
+    let mut stage = deposit_stage();
+    for (i, inst) in stage.instruments.iter_mut().enumerate() {
+        assert!(matches!(
+            inst.with_quote(-1.).validate(1),
+            Err(CompositeSolverError::InvalidInstrument(_))
+        ));
+        // The gradient can already round to the tolerance when the growth ratio is still inaccurate.
+        *inst = inst.with_quote((1e-6 - 1.) / (i + 1) as f64);
+    }
+    let sys = solve_chained_multicurve_system(&[stage], &cfg).unwrap();
+    assert!(sys.max_exact_stage_residual < 1e-13);
+    assert!((sys.curves[0].discount_factor(3.) / 1e6 - 1.).abs() < 1e-7);
+}
+
+#[test]
+fn relative_weights_and_regularization_survive_objective_rescaling() {
+    let solve = |scale: f64, penalty: f64, quote: f64| {
+        let mut stage = deposit_stage();
+        stage
+            .instruments
+            .push(stage.instruments[2].with_quote(quote));
+        stage.weights = vec![scale, scale, scale, 3. * scale];
+        stage.roughness_penalty = penalty * scale;
+        solve_chained_multicurve_system(&[stage], &GlobalCurveSolverConfig::default()).unwrap()
+    };
+    for penalty in [0., 0.01] {
+        let df = |scale, q| solve(scale, penalty, q).curves[0].discount_factor(3.);
+        let base = df(1., 0.04);
+        if penalty == 0. {
+            // The incompatible 3Y quotes fit to their 1:3 weighted mean of 4.5%.
+            assert!((base - 1. / 1.135).abs() < 1e-13);
+        }
+        let h = 1e-4;
+        let up = df(1., 0.04 + h);
+        let down = df(1., 0.04 - h);
+        for scale in [1e-15, 1e9] {
+            let sys = solve(scale, penalty, 0.04);
+            assert!((sys.curves[0].discount_factor(3.) - base).abs() < 1e-13);
+            let (delta, gamma) = sys
+                .portfolio_quote_delta_and_cross_gamma(|c| c[0].discount_factor(3.))
+                .unwrap();
+            assert!((delta[3] - (up - down) / (2. * h)).abs() < 1e-6);
+            assert!((gamma[3][3] - (up - 2. * base + down) / (h * h)).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn stale_composite_calibration_rejects_risk_before_pricing() {
+    let original =
+        solve_chained_multicurve_system(&[deposit_stage()], &GlobalCurveSolverConfig::default())
+            .unwrap();
+    for change in 0..7 {
+        let mut stale = original.clone();
+        match change {
+            0 => stale.parameters.truncate(2),
+            1 => stale.quotes.truncate(2),
+            2 => stale.quotes.push(0.1),
+            3 => stale.quotes[2] += 0.01,
+            4 => stale.curves.clear(),
+            5 => stale.stage_execution_order.clear(),
+            _ => {
+                stale.parameters[2] += 0.01;
+                stale.curves[0] = stale.curves[0].to_ad_curve(&stale.parameters).unwrap();
+            }
+        }
+        assert!(matches!(
+            stale.portfolio_quote_delta_and_cross_gamma(|_| panic!("stale pricer called")),
+            Err(CompositeSolverError::InvalidStageConfig(_))
+        ));
+    }
+}
+
+#[test]
+fn composite_fit_rejects_a_full_rank_saddle() {
+    // At the initial flat 2.5% curve each basis function divided by t is
+    // quadratic. Its third difference vanishes, so JᵀWr is exactly zero.
+    // A cubic displacement t(t−10)(t−30) only changes the 20Y and 40Y
+    // residuals, both with negative loss curvature in log discounts.
+    let template =
+        CompositeCurveTemplate::new("zero", Date::EPOCH, DayCounter::Act365Fixed, 40., vec![]);
+    let mut instruments = Vec::new();
+    let mut weights = Vec::new();
+    for (t, difference) in [(10., 1.), (20., -3.), (30., 3.), (40., -1.)] {
+        let growth = (0.025_f64 * t).exp();
+        let residual = if difference > 0. {
+            0.005
+        } else {
+            -1.1 * growth / t
+        };
+        weights.push(difference / (residual * growth));
+        instruments.push(CompositeInstrumentSpec::Deposit {
+            curve_idx: 0,
+            start_t: 0.,
+            end_t: t,
+            accrual: t,
+            quote: (growth - 1.) / t - residual,
+        });
+    }
+    let stage = MultiCurveStageSpec::new(
+        "saddle",
+        vec![StageCurveEntry::new(0, template)],
+        instruments,
+    );
+    for unit in [1e-100, 1., 1e100] {
+        let case = stage
+            .clone()
+            .with_weights(weights.iter().map(|w| w * unit).collect());
+        assert!(matches!(
+            solve_chained_multicurve_system(&[case], &GlobalCurveSolverConfig::default()),
+            Err(CompositeSolverError::SingularSystem { .. })
+        ));
+    }
+}
+
 #[test]
 fn failure_contracts_reject_unsorted_knots_invalid_turn_singular_and_cycle() {
     let ref_date = Date::from_ymd(2026, 1, 2).unwrap();
@@ -1069,4 +1218,328 @@ fn failure_contracts_reject_unsorted_knots_invalid_turn_singular_and_cycle() {
         solve_chained_multicurve_system(&[s0, s1], &cfg),
         Err(CompositeSolverError::CyclicStageDependency)
     ));
+}
+
+#[test]
+fn positive_step_and_turn_intervals_keep_their_own_knots_and_average_carry() {
+    let curve = CompositeDiscountCurve::try_new(
+        Date::EPOCH,
+        DayCounter::Act365Fixed,
+        LogDfBSpline::new(1., &[], vec![0.; 3]),
+        vec![1e-15],
+        vec![0.015],
+        vec![TurnWindowSpec::new(2e-15, 3e-15)],
+        vec![0.085],
+    )
+    .unwrap();
+    assert_eq!(curve.integration_knots(), [1e-15, 2e-15, 3e-15, 1.]);
+    let expected = (0.015 * 3. + 0.085) / 4.;
+    assert!((curve.zero_rate(4e-15) - expected).abs() < 2e-16);
+}
+
+#[test]
+fn a_one_tick_turn_forward_includes_the_underlying_continuous_carry() {
+    let a = 1_f64;
+    let b = a.next_up();
+    let turn = TurnWindowSpec::new(a, b);
+    let template =
+        CompositeCurveTemplate::new("one tick", Date::EPOCH, DayCounter::Act365Fixed, 3., vec![])
+            .with_turn_windows(vec![turn]);
+    let mut params = template.initial_parameters(0.125).unwrap();
+    params[3] = 0.375;
+    let curve = CompositeDiscountCurve::from_template_and_params(&template, &params).unwrap();
+    let row = CompositeInstrumentSpec::TurnForwardSwap {
+        curve_idx: 0,
+        start_t: a,
+        end_t: b,
+        accrual: b - a,
+        quote: 0.,
+    };
+    let expected = ((b - a) * 0.5).exp_m1() / (b - a);
+    let quote = row.implied_quote(&[curve]);
+    assert!((quote - expected).abs() < 2e-15, "{quote} vs {expected}");
+}
+
+#[test]
+fn one_period_composite_rate_fx_and_basis_quotes_keep_signed_sub_tick_carry() {
+    let template =
+        CompositeCurveTemplate::new("carry", Date::EPOCH, DayCounter::Act365Fixed, 3., vec![]);
+    let curve = |r| {
+        CompositeDiscountCurve::from_template_and_params(
+            &template,
+            &template.initial_parameters(r).unwrap(),
+        )
+        .unwrap()
+    };
+    for r in [1e-20_f64, -1e-20] {
+        let curves = [curve(r), curve(0.)];
+        let ois = CompositeInstrumentSpec::OisSwap {
+            curve_idx: 0,
+            payment_times: vec![1.],
+            accruals: vec![1.],
+            quote: 0.,
+        };
+        let ibor = CompositeInstrumentSpec::TenorIborSwap {
+            disc_curve_idx: 1,
+            proj_curve_idx: 0,
+            fixed_times: vec![1.],
+            fixed_accruals: vec![1.],
+            float_times: vec![1.],
+            float_accruals: vec![1.],
+            quote: 0.,
+        };
+        let fx = CompositeInstrumentSpec::FxForwardPoints {
+            dom_disc_idx: 0,
+            for_disc_idx: 1,
+            spot_fx: 1.5,
+            maturity_t: 1.,
+            quote: 0.,
+        };
+        let basis = |is_mtm_resetting| CompositeInstrumentSpec::XccyBasisSwap {
+            dom_disc_idx: 1,
+            dom_proj_idx: 0,
+            for_disc_idx: 1,
+            for_proj_idx: 1,
+            payment_times: vec![1.],
+            accruals: vec![1.],
+            is_mtm_resetting,
+            quote: 0.,
+        };
+        for (row, w) in [
+            (ois, 1.),
+            (ibor, 1.),
+            (fx, 1.5),
+            (basis(false), 1.),
+            (basis(true), 1.),
+        ] {
+            let quote = row.implied_quote(&curves);
+            assert!((quote / r - w).abs() < 1e-14, "{row:?} {quote}");
+        }
+    }
+}
+
+#[test]
+fn forward_roughness_integrates_every_distinct_polynomial_span() {
+    let a = 1_f64.next_up();
+    let b = a.next_up();
+    let template = CompositeCurveTemplate::new(
+        "adjacent",
+        Date::EPOCH,
+        DayCounter::Act365Fixed,
+        3.,
+        vec![a, b],
+    );
+    let curve =
+        CompositeDiscountCurve::from_template_and_params(&template, &[0., 1., 0., 0., 0.]).unwrap();
+    // The third derivative is constant on each half-open interval.
+    let expected = [0., a, b, 3.]
+        .windows(2)
+        .map(|p| {
+            let d = curve.spline().forward_derivative(p[0], 2);
+            (p[1] - p[0]) * d * d
+        })
+        .sum::<f64>();
+    let rough = curve.forward_roughness_l2();
+    assert!((rough / expected - 1.).abs() < 1e-13, "{rough} {expected}");
+    assert!((template.roughness_matrix().unwrap()[(1, 1)] / expected - 1.).abs() < 1e-13);
+    let flat =
+        CompositeCurveTemplate::new("flat", Date::EPOCH, DayCounter::Act365Fixed, 3., vec![]);
+    let c = CompositeDiscountCurve::from_template_and_params(
+        &flat,
+        &flat.initial_parameters(0.125).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(c.forward_roughness_l2(), 0.);
+}
+
+#[test]
+fn checked_curve_initialization_rejects_nonfinite_guesses_and_penalties() {
+    let mut t =
+        CompositeCurveTemplate::new("domain", Date::EPOCH, DayCounter::Act365Fixed, 3., vec![]);
+    for r in [f64::NAN, f64::INFINITY, f64::MAX] {
+        assert!(matches!(
+            t.initial_parameters(r),
+            Err(CompositeSolverError::NonFiniteValue(_))
+        ));
+    }
+    t.t_max = 1e-100;
+    assert!(matches!(
+        t.roughness_matrix(),
+        Err(CompositeSolverError::NonFiniteValue(_))
+    ));
+}
+
+#[test]
+fn chained_curve_risk_restores_saved_quotes_and_the_callers_ad_tape() {
+    let mut sys = solve_chained_multicurve_system(&[deposit_stage()], &Default::default()).unwrap();
+    let saved = sys.parameter_quote_jacobian().clone();
+    let quote = sys.quotes[1];
+    sys.quotes[1] = 0.025;
+    let stale = sys.parameter_quote_jacobian();
+    assert_eq!(stale.shape(), saved.shape());
+    assert!(stale.iter().all(|v| v.is_nan()));
+    sys.quotes[1] = quote;
+    assert_eq!(sys.parameter_quote_jacobian(), &saved);
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(1.));
+    let length = || TapeScope::with_active(|t| t.len());
+    let before = length();
+    for fail in [false, true] {
+        let result = sys.portfolio_quote_delta_and_cross_gamma(|c| {
+            let _trial = TapeScope::with_active(|t| t.input(1.));
+            if fail {
+                Dual2::from_value(f64::NAN)
+            } else {
+                c[0].discount_factor(1.)
+            }
+        });
+        assert_eq!(result.is_err(), fail);
+        assert_eq!(length(), before);
+    }
+    let y = x * x;
+    assert_eq!(guard.stop().unwrap().gradient_from(y).gradient(x), 2.);
+}
+
+#[test]
+fn reversed_stage_and_quote_order_keep_fx_delta_and_gamma_in_original_columns() {
+    // At three years Dd=(1+3q)^-1, Df=Dd*(1+p/spot).
+    let spot = 1.25;
+    for (q, p) in [(0.06, 0.015), (-0.02, -0.025)] {
+        let mut deposits = deposit_stage();
+        deposits.instruments[2] = deposits.instruments[2].with_quote(q);
+        let fx = MultiCurveStageSpec::new(
+            "points",
+            vec![StageCurveEntry::new(
+                1,
+                CompositeCurveTemplate::new("FX", Date(0), DayCounter::Act365Fixed, 3., vec![]),
+            )],
+            (1..=3)
+                .map(|i| CompositeInstrumentSpec::FxForwardPoints {
+                    dom_disc_idx: 0,
+                    for_disc_idx: 1,
+                    spot_fx: spot,
+                    maturity_t: i as f64,
+                    quote: if i == 3 { p } else { 0.005 },
+                })
+                .collect(),
+        );
+        let mut reversed = [fx.clone(), deposits.clone()];
+        reversed[0].instruments.rotate_right(1);
+        reversed[1].instruments.rotate_left(1);
+        for (stages, iq, ip) in [([deposits, fx], 2, 5), (reversed, 4, 0)] {
+            let sys = solve_chained_multicurve_system(&stages, &Default::default()).unwrap();
+            let d = 1. / (1. + 3. * q);
+            let f = d * (1. + p / spot);
+            let jac = sys.parameter_quote_jacobian();
+            let (g, h) = sys
+                .portfolio_quote_delta_and_cross_gamma(|c| c[1].discount_factor(3.))
+                .unwrap();
+            assert!((sys.curves[1].discount_factor(3.) - f).abs() < 2e-13);
+            for j in 0..6 {
+                let adj = if j == iq {
+                    -3. * d
+                } else if j == ip {
+                    1. / (spot + p)
+                } else {
+                    0.
+                };
+                assert!((jac[(5, j)] - adj).abs() < 2e-12, "{jac}");
+                assert!((g[j] - f * adj).abs() < 2e-12);
+                for (k, &entry) in h[j].iter().enumerate() {
+                    let gamma = if j == iq && k == iq {
+                        18. * d * d * f
+                    } else if (j == iq && k == ip) || (j == ip && k == iq) {
+                        -3. * d * d / spot
+                    } else {
+                        0.
+                    };
+                    assert!((entry - gamma).abs() < 2e-10, "{j} {k} {entry} {gamma}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn flat_foreign_deposits_cancel_their_annuity_and_preserve_small_risk() {
+    // When domestic projection equals discounting, both foreign principal
+    // conventions give exp(s) - exp(r) on a unit-accrual annual strip.
+    let curve = |r: Dual2<2>| {
+        let template =
+            CompositeCurveTemplate::new("term", Date::EPOCH, DayCounter::Act365Fixed, 3., vec![]);
+        CompositeDiscountCurve::from_template_and_params(&template, &[-r, -r * 2., -r * 3.])
+            .unwrap()
+    };
+    for is_mtm_resetting in [false, true] {
+        let row = CompositeInstrumentSpec::XccyBasisSwap {
+            dom_disc_idx: 0,
+            dom_proj_idx: 0,
+            for_disc_idx: 1,
+            for_proj_idx: 2,
+            payment_times: vec![1., 2., 3.],
+            accruals: vec![1.; 3],
+            is_mtm_resetting,
+            quote: 0.,
+        };
+        let s = Dual2::variable(0., 0);
+        let r = Dual2::variable(20., 1);
+        let b = row.implied_quote(&[curve(Dual2::from_value(0.)), curve(s), curve(r)]);
+        assert!((b.val / (1. - 20_f64.exp()) - 1.).abs() < 1e-13);
+        assert!((b.d1[0] - 1.).abs() < 1e-13, "{b:?}");
+        assert!((b.d2[0][0] - 1.).abs() < 1e-13, "{b:?}");
+        assert!(b.d2[0][1].abs() < 1e-13, "{b:?}");
+    }
+}
+
+#[test]
+fn equal_knot_fx_curves_resolve_a_single_tick_of_foreign_spread() {
+    let curve = |r: f64| {
+        let template =
+            CompositeCurveTemplate::new("term", Date::EPOCH, DayCounter::Act365Fixed, 3., vec![]);
+        CompositeDiscountCurve::from_template_and_params(&template, &[-r, -r * 2., -r * 3.])
+            .unwrap()
+    };
+    let a = 0.03125_f64;
+    let b = a.next_down();
+    let row = CompositeInstrumentSpec::FxForwardPoints {
+        dom_disc_idx: 0,
+        for_disc_idx: 1,
+        spot_fx: 1.75,
+        maturity_t: 1.,
+        quote: 0.,
+    };
+    // At 1y the cubic weights are 4/9, 2/9 and 1/27.
+    let expected = ((a - b) * 8. / 9. + (3. * a - 3. * b) / 27.).exp_m1() * 1.75;
+    let points = row.implied_quote(&[curve(a), curve(b)]);
+    assert!(
+        (points / expected - 1.).abs() < 1e-14,
+        "{points} vs {expected}"
+    );
+}
+
+#[test]
+fn one_tick_deposits_can_have_finite_growth_when_second_basis_derivatives_overflow() {
+    // At t = horizon / 3, the cubic reproduces an exactly linear log DF.
+    let a = 1e-200_f64;
+    let b = a.next_up();
+    let rate = 0.0625;
+    let curve = CompositeDiscountCurve::try_new(
+        Date::EPOCH,
+        DayCounter::Act365Fixed,
+        LogDfBSpline::new(3. * a, &[], vec![-a * rate, -2. * a * rate, -3. * a * rate]),
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let row = CompositeInstrumentSpec::Deposit {
+        curve_idx: 0,
+        start_t: a,
+        end_t: b,
+        accrual: b - a,
+        quote: rate,
+    };
+    let actual = row.implied_quote(&[curve]);
+    assert!((actual / rate - 1.).abs() < 1e-14, "{actual}");
 }

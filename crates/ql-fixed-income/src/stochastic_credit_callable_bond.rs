@@ -12,22 +12,21 @@
 //!   $y_0 \ge 0$, $\mathrm{Corr}(dW_t^r, dW_t^\lambda) = \rho_{r,\lambda} \in (-1, 1)$.
 //!
 //! Generic over `<T: Real>` (`f64`, `Dual`, `Dual2`, `TapeVar`) with
-//! [`TapeScope::rollback_on_err`] and 1st-/2nd-order IFT lifting via [`ql_ad::try_ift_lift_1d`].
+//! [`TapeScope::rollback_on_err`] and implicit differentiation via [`ql_instruments::try_lift_cashflow_rate`].
 
+use crate::callable_bond::exercise_bound;
 use crate::dated_bond_trs_and_repo::BondCreditCurve;
 use crate::lgm_callable_and_bond_basket::{
-    LgmCallPutPriceQuote, LgmCallableBondCallPutEvent, LgmCallableBondCoupon, LgmCallableBondSpec,
+    GridPoint, LgmCallPutPriceQuote, LgmCallableBondCallPutEvent, LgmCallableBondCoupon,
+    LgmCallableBondError, LgmCallableBondSpec, accrued_at_fractional_day, eval_curve_df_rel,
 };
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual2, Real, TapeScope, try_ift_lift_1d};
+use ql_ad::{Dual2, Real, TapeScope};
 use ql_curves::YieldTermStructure;
 use ql_math::ou_moments::{decay_ratio, integrated_decay_square};
 use ql_math::sample_moments::AntitheticStats;
-use ql_math::{CirRiccatiError, PhiloxRng, brent_solve, cir_riccati, norm_cdf};
-use ql_time::{
-    BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, DayCounter, Frequency, Period,
-    ScheduleBuilder, TimeError,
-};
+use ql_math::{CirRiccatiError, PhiloxRng, cir_riccati, norm_cdf, try_brent_solve};
+use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Frequency, TimeError};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -91,57 +90,43 @@ const MAX_PDE_NY: usize = 2_048;
 const MAX_STEPS_PER_YEAR: usize = 2_048;
 const MAX_TIME_STEPS: usize = 65_536;
 const MAX_PDE_WORK: usize = 64_000_000;
+const OPTION_TOLERANCE: f64 = 1e-10;
 const MAX_MC_PATHS: usize = 10_000_000;
 const MAX_MC_WORK: usize = 500_000_000;
 
 #[inline]
 fn nonneg_yf(dc: &DayCounter, a: Date, b: Date) -> Res<f64> {
     ensure!(b >= a, BadDate("target precedes reference"));
-    if a == b {
-        return Ok(0.0);
-    }
-    let t = dc.year_fraction(a, b, None, None);
+    let t = ql_curves::curve_time(dc, a, b);
     ensure!(t.is_finite() && t >= 0.0, BadDate("invalid year fraction"));
     Ok(t)
 }
-#[inline]
-fn signed_yf(dc: &DayCounter, a: Date, b: Date) -> Res<f64> {
-    if a == b {
-        return Ok(0.0);
+
+fn lgm_error(error: LgmCallableBondError) -> StochasticCreditBondError {
+    use LgmCallableBondError as L;
+    match error {
+        L::InvalidInput(m) => BadIn(m),
+        L::InvalidDates(m) => BadDate(m),
+        L::Numerical(m) => Num(m),
+        L::SpreadSolveFailed(m) => OasErr(m),
+        L::Time(e) => e.into(),
+        L::Math(e) => e.into(),
     }
-    let t = dc.year_fraction(a, b, None, None);
-    ensure!(t.is_finite(), BadDate("non-finite year fraction"));
-    Ok(t)
 }
+
 #[inline]
 fn smax<T: Real>(a: T, b: T, eps: Option<f64>) -> T {
-    match eps {
-        Some(e) if e > 0.0 => crate::smooth_max(a, b, T::from_f64(e * e)),
-        _ => a.max_val(b),
-    }
+    exercise_bound(a, b, 1., eps.unwrap_or(0.)).0
 }
 #[inline]
 fn smin<T: Real>(a: T, b: T, eps: Option<f64>) -> T {
-    match eps {
-        Some(e) if e > 0.0 => crate::smooth_min(a, b, T::from_f64(e * e)),
-        _ => a.min_val(b),
-    }
+    exercise_bound(a, b, -1., eps.unwrap_or(0.)).0
 }
 #[inline]
 fn apply_opt_jet<T: Real>(v: T, vs: T, k: T, eps: Option<f64>, is_put: bool) -> (T, T) {
-    let sgn = if is_put { 1.0 } else { -1.0 };
-    if let Some(e) = eps.filter(|&e| e > 0.0) {
-        let d = v - k;
-        let r = (d * d + e * e).sqrt();
-        (
-            (v + k + r * sgn) * 0.5,
-            vs * ((T::one() + (d / r) * sgn) * 0.5),
-        )
-    } else if sgn * (v.val() - k.val()) >= 0.0 {
-        (v, vs)
-    } else {
-        (k, T::zero())
-    }
+    let sign = if is_put { 1. } else { -1. };
+    let (price, weight) = exercise_bound(v, k, sign, eps.unwrap_or(0.));
+    (price, vs * weight)
 }
 
 /// Smooth Il'in / Scharfetter–Gummel effective diffusivity `2 D_eff = b (a/b) / tanh(a/b)`
@@ -168,7 +153,22 @@ fn ilin_two_d_eff<T: Real>(b: T, a: T) -> T {
     }
 }
 
-fn cubic_lagrange_stencil<T: Real>(nodes: &[f64], z: T) -> ([usize; 4], [T; 4]) {
+#[derive(Clone, Copy, PartialEq)]
+enum SpatialScheme {
+    Centered,
+    Directional,
+}
+
+fn origin_stencil<T: Real>(nodes: &[f64], z: T, scheme: SpatialScheme) -> ([usize; 4], [T; 4]) {
+    if scheme == SpatialScheme::Directional {
+        // The retry must not extrapolate a nonnegative option through zero.
+        let i = nodes
+            .partition_point(|&v| v < z.val())
+            .saturating_sub(1)
+            .min(nodes.len() - 2);
+        let w = (z - nodes[i]) / (nodes[i + 1] - nodes[i]);
+        return ([i, i + 1, i, i], [T::one() - w, w, T::zero(), T::zero()]);
+    }
     let s = nodes
         .partition_point(|&v| v < z.val())
         .saturating_sub(2)
@@ -357,7 +357,7 @@ impl<T: Real> SsrdRateCreditModel<T> {
     #[inline]
     fn rf_zcb_from_moments(&self, t: (f64, f64), p0: (T, T), mom: (T, T), x: T) -> T {
         if t.1 <= t.0 + 1e-14 {
-            return T::one();
+            return p0.1 / p0.0;
         }
         let b = self.b_r(t.0, t.1);
         (p0.1 / p0.0) * (-b * (x + mom.1) - (b * b) * mom.0 * 0.5).exp()
@@ -385,13 +385,13 @@ impl<T: Real> SsrdRateCreditModel<T> {
                 times.iter().all(|t| t.is_finite() && *t >= 0.0),
                 BadIn("invalid times")
             );
-            let (cr_ref, cr_dc) = credit_meta(credit_curve);
+            let (cr_ref, cr_dc) = credit_curve.meta();
             let t0 = nonneg_yf(cr_dc, cr_ref, as_of)?;
-            let q0 = eval_survival_at_time(Some(credit_curve), t0, T::one(), 0.0)?;
+            let q0 = survival(Some(credit_curve), t0, T::one())?;
             times
                 .iter()
                 .map(|&t| {
-                    let q = eval_survival_at_time(Some(credit_curve), t0, q0, t)?;
+                    let q = survival(Some(credit_curve), t0 + t, q0)?;
                     self.cir_integrated_shift_at(t, q)
                 })
                 .collect()
@@ -663,47 +663,24 @@ impl<T: Real> StochasticCreditCallableBondSpec<T> {
         events: Vec<StochasticCreditCallPutEvent<T>>,
     ) -> Res<Self> {
         TapeScope::rollback_on_err(|| {
-            ensure!(
-                effective_date < maturity_date,
-                BadDate("effective >= maturity")
-            );
-            let ok = fin_pos(notional)
-                && fin_nonneg(coupon_rate)
-                && !matches!(frequency, Frequency::Once | Frequency::NoFrequency);
-            ensure!(ok, BadIn("invalid fixed schedule terms"));
-            let sched = ScheduleBuilder::new(
+            let fixed = LgmCallableBondSpec::from_fixed_schedule(
                 effective_date,
                 maturity_date,
-                Period::from(frequency),
+                notional,
+                coupon_rate,
+                frequency,
                 calendar,
-            )
-            .convention(bdc)
-            .termination_convention(bdc)
-            .rule(DateGenerationRule::Backward)
-            .try_build()?;
-            let ds = sched.dates();
-            ensure!(ds.len() >= 2, BadDate("schedule requires >= 2 dates"));
-            let mut coupons = Vec::with_capacity(ds.len() - 1);
-            for w in ds.windows(2) {
-                let tau = coupon_dc.year_fraction(w[0], w[1], Some(w[0]), Some(w[1]));
-                ensure!(
-                    tau.is_finite() && tau > 0.0,
-                    BadDate("non-positive accrual")
-                );
-                coupons.push(LgmCallableBondCoupon {
-                    accrual_start: w[0],
-                    accrual_end: w[1],
-                    payment_date: w[1],
-                    amount: notional * coupon_rate * tau,
-                    notional,
-                });
-            }
-            Self::new(
-                coupons,
-                *ds.last().unwrap(),
-                notional,
-                notional,
+                bdc,
                 coupon_dc,
+                Vec::new(),
+            )
+            .map_err(lgm_error)?;
+            Self::new(
+                fixed.coupons,
+                fixed.redemption_date,
+                fixed.redemption_amount,
+                notional,
+                fixed.coupon_dc,
                 events,
             )
         })
@@ -742,7 +719,16 @@ impl<T: Real> StochasticCreditCallableBondSpec<T> {
     }
 
     pub fn accrued_interest_at(&self, date: Date) -> Res<T> {
-        TapeScope::rollback_on_err(|| accrued_at_fractional_day(self, date.days() as f64))
+        TapeScope::rollback_on_err(|| {
+            self.validate()?;
+            accrued_at_fractional_day(
+                &self.coupons,
+                self.redemption_date,
+                &self.coupon_dc,
+                date.days() as f64,
+            )
+            .map_err(lgm_error)
+        })
     }
 }
 
@@ -813,6 +799,17 @@ pub struct StochasticCreditBondValuation<T: Real = f64> {
 }
 
 impl<T: Real> StochasticCreditBondValuation<T> {
+    fn option_bounds_hold(&self, face: T, signed_expiry: bool) -> bool {
+        // An inactive right must retain the plain bond's grid and risk.
+        if signed_expiry && self.embedded_option_value.val() != 0. {
+            return false;
+        }
+        self.call_option_value
+            .val()
+            .min(self.put_option_value.val())
+            >= -OPTION_TOLERANCE * face.val()
+    }
+
     fn straight(dirty_npv: T, accrued_interest: T) -> Self {
         let z = T::zero();
         Self {
@@ -858,259 +855,23 @@ pub struct StochasticCreditBondOasReport<T: Real = f64> {
 
 // --- Credit Curve, Anchor & Accrued Helpers ---
 
-fn credit_meta<T: Real>(cc: &BondCreditCurve<T>) -> (Date, &DayCounter) {
-    use BondCreditCurve::*;
-    match cc {
-        FlatHazardRate {
-            reference_date: r,
-            day_counter: d,
-            ..
-        }
-        | PiecewiseHazardRate {
-            reference_date: r,
-            day_counter: d,
-            ..
-        }
-        | SurvivalProbabilities {
-            reference_date: r,
-            day_counter: d,
-            ..
-        } => (*r, d),
-    }
-}
-
 fn validate_credit_curve<T: Real>(cc: &BondCreditCurve<T>) -> Res<()> {
-    use BondCreditCurve::*;
-    cc.validate().map_err(|_| BadIn("invalid credit curve"))?;
-    let ok_t = |ts: &[f64]| {
-        !ts.is_empty()
-            && ts.iter().all(|t| t.is_finite() && *t > 0.0)
-            && ts.windows(2).all(|w| w[1] > w[0])
-    };
-    let ok = match cc {
-        FlatHazardRate { hazard_rate: h, .. } => fin_nonneg(*h),
-        PiecewiseHazardRate {
-            times: t,
-            hazard_rates: h,
-            ..
-        } => ok_t(t) && t.len() == h.len() && h.iter().all(|&x| fin_nonneg(x)),
-        SurvivalProbabilities {
-            times: t,
-            survival_probs: s,
-            ..
-        } => {
-            ok_t(t)
-                && t.len() == s.len()
-                && s.iter().all(|&x| fin_pos(x) && x.val() <= 1.0)
-                && s.windows(2).all(|w| w[1].val() <= w[0].val())
-        }
-    };
-    ensure!(
-        ok,
-        BadIn("invalid credit curve or non-monotone survival probabilities")
-    );
-    Ok(())
+    cc.validate().map_err(|_| BadIn("invalid credit curve"))
 }
 
-fn credit_curve_knots<T: Real>(
-    cc: Option<&BondCreditCurve<T>>,
-    t_asof: f64,
-    t_cr_red: f64,
-    t_curve_red: f64,
-) -> Vec<f64> {
-    use BondCreditCurve::*;
-    let scale = if t_cr_red > 1e-12 && t_curve_red > 1e-12 {
-        t_curve_red / t_cr_red
-    } else {
-        1.0
-    };
-    match cc {
-        Some(PiecewiseHazardRate { times, .. } | SurvivalProbabilities { times, .. }) => times
-            .iter()
-            .map(|&t| (t - t_asof) * scale)
-            .filter(|&tr| tr > 1e-11 && tr < t_curve_red - 1e-11)
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn credit_time_rel_at_day<T: Real>(
-    credit: Option<&BondCreditCurve<T>>,
-    t_cr_asof: f64,
-    day: f64,
-) -> Res<f64> {
-    let Some(cc) = credit else {
-        return Ok(0.0);
-    };
-    let (cr_ref, cr_dc) = credit_meta(cc);
-    let d_lo = day.floor();
-    let frac = day - d_lo;
-    let d0 = Date::from_days(d_lo as i32);
-    let t0 = signed_yf(cr_dc, cr_ref, d0)?;
-    let t_abs = if frac <= 1e-12 {
-        t0
-    } else {
-        let t1 = signed_yf(cr_dc, cr_ref, Date::from_days(d0.days() + 1))?;
-        t0 + (t1 - t0) * frac
-    };
-    Ok((t_abs - t_cr_asof).max(0.0))
-}
-
-fn resolve_curve_anchors<T: Real, C: YieldTermStructure<T> + ?Sized>(
-    as_of: Date,
-    reference_curve: &C,
-    curve_dc: &DayCounter,
-    credit_curve: Option<&BondCreditCurve<T>>,
-) -> Res<(f64, T, f64, T)> {
-    let t_ref = nonneg_yf(curve_dc, reference_curve.reference_date(), as_of)?;
-    let df_ref = if t_ref == 0.0 {
-        T::one()
-    } else {
-        reference_curve.discount_factor(t_ref)
-    };
-    ensure!(fin_pos(df_ref), Num("non-positive df_asof"));
-    let (t_cr, q_cr) = if let Some(cc) = credit_curve {
-        validate_credit_curve(cc)?;
-        let (cr_ref, cr_dc) = credit_meta(cc);
-        let t0 = nonneg_yf(cr_dc, cr_ref, as_of)?;
-        (t0, eval_survival_at_time(Some(cc), t0, T::one(), 0.0)?)
-    } else {
-        (0.0, T::one())
-    };
-    Ok((t_ref, df_ref, t_cr, q_cr))
-}
-
-fn eval_curve_df_rel<T: Real, C: YieldTermStructure<T> + ?Sized>(
-    curve: &C,
-    t_asof: f64,
-    df_asof: T,
-    t_rel: f64,
-) -> Res<T> {
-    let t = t_asof + t_rel;
-    ensure!(t.is_finite() && t >= 0.0, BadDate("negative curve time"));
-    let df = if t == 0.0 {
-        T::one()
-    } else {
-        curve.discount_factor(t)
-    };
-    let rel = df / df_asof;
-    ensure!(fin_pos(df) && fin_pos(rel), Num("non-positive DF"));
-    Ok(rel)
-}
-
-fn eval_survival_at_time<T: Real>(
-    credit: Option<&BondCreditCurve<T>>,
-    t_asof: f64,
-    q_asof: T,
-    t_rel: f64,
-) -> Res<T> {
-    use BondCreditCurve::*;
+fn survival<T: Real>(credit: Option<&BondCreditCurve<T>>, time: f64, q_asof: T) -> Res<T> {
     let Some(cc) = credit else {
         return Ok(T::one());
     };
-    let t = t_asof + t_rel;
-    ensure!(t.is_finite() && t >= 0.0, BadDate("negative credit time"));
-    let q = match cc {
-        FlatHazardRate { hazard_rate: h, .. } => (-(*h) * t).exp(),
-        PiecewiseHazardRate {
-            times,
-            hazard_rates,
-            ..
-        } => {
-            let (mut cum, mut prev) = (T::zero(), 0.0);
-            for (&ti, &hi) in times.iter().zip(hazard_rates) {
-                let dt = t.min(ti) - prev;
-                if dt > 0.0 {
-                    cum += hi * dt;
-                    prev = t.min(ti);
-                }
-            }
-            if t > prev {
-                cum += *hazard_rates.last().ok_or(BadIn("empty hazard"))? * (t - prev);
-            }
-            (-cum).exp()
-        }
-        SurvivalProbabilities { .. } if t == 0.0 => T::one(),
-        SurvivalProbabilities {
-            times: ts,
-            survival_probs: sp,
-            ..
-        } => {
-            let n = ts.len();
-            let (t0, t1, l0, l1) = if t <= ts[0] || n == 1 {
-                (0.0, ts[0], T::zero(), sp[0].ln())
-            } else {
-                let i = ts.partition_point(|&x| x <= t).saturating_sub(1).min(n - 2);
-                (ts[i], ts[i + 1], sp[i].ln(), sp[i + 1].ln())
-            };
-            (l0 + (l1 - l0) * ((t - t0) / (t1 - t0))).exp()
-        }
-    };
-    let rel = q / q_asof;
+    let rel = cc
+        .survival_at_time(time)
+        .map_err(|_| Num("invalid survival probability"))?
+        / q_asof;
     ensure!(
         fin_pos(rel) && rel.val() <= 1.0 + 1e-12,
         Num("invalid survival probability")
     );
     Ok(rel)
-}
-
-fn notional_for_time<T: Real>(windows: &[(f64, f64, f64, T)], default_notl: T, t: f64) -> T {
-    windows
-        .iter()
-        .find(|&&(ts, te, _, _)| t >= ts - 1e-11 && t < te - 1e-11)
-        .or_else(|| {
-            windows
-                .iter()
-                .find(|&&(_, te, tp, _)| t >= te - 1e-11 && t < tp - 1e-11)
-        })
-        .map_or(default_notl, |&(_, _, _, n)| n)
-}
-
-fn accrued_at_fractional_day<T: Real>(
-    bond: &StochasticCreditCallableBondSpec<T>,
-    day_f: f64,
-) -> Res<T> {
-    if day_f >= (bond.redemption_date.days() as f64) - 1e-9 {
-        return Ok(T::zero());
-    }
-    let mut acc = T::zero();
-    for c in &bond.coupons {
-        let (s, e, p) = (c.accrual_start, c.accrual_end, c.payment_date);
-        let (sd, ed, pd) = (s.days() as f64, e.days() as f64, p.days() as f64);
-        if day_f > sd + 1e-9 && day_f < ed - 1e-9 {
-            let full = bond.coupon_dc.year_fraction(s, e, Some(s), Some(e));
-            ensure!(
-                full.is_finite() && full > 0.0,
-                BadDate("invalid accrued dc")
-            );
-            let n_lo = (day_f.floor() as i32).clamp(s.days(), e.days() - 1);
-            let frac = (day_f - n_lo as f64).clamp(0.0, 1.0);
-            let yf = |d: i32| {
-                if d <= s.days() {
-                    0.0
-                } else if d >= e.days() {
-                    full
-                } else {
-                    bond.coupon_dc
-                        .year_fraction(s, Date::from_days(d), Some(s), Some(e))
-                }
-            };
-            let p0 = yf(n_lo);
-            let part = if frac <= 1e-12 {
-                p0
-            } else {
-                p0 + frac * (yf(n_lo + 1) - p0)
-            };
-            ensure!(
-                part.is_finite() && part >= 0.0,
-                BadDate("invalid accrued dc")
-            );
-            acc += c.amount * (part / full);
-        } else if day_f >= ed - 1e-9 && day_f < pd - 1e-9 {
-            acc += c.amount;
-        }
-    }
-    Ok(acc)
 }
 
 // --- Unit Stretched Sinh Grids, Live-Scaled M-Matrix Operators & HV-ADI Solvers ---
@@ -1296,6 +1057,7 @@ struct StepOps<'a, T: Real>(
     &'a TridiagOp<T>,
     &'a TridiagOp<T>,
     T,
+    SpatialScheme,
 );
 
 fn apply_tridiag_2d<T: Real, const TPOSE: bool, const ALONG_Y: bool>(
@@ -1349,6 +1111,33 @@ impl<T: Real> StepOps<'_, T> {
         let (nx, ny) = self.dims();
         out.fill(T::zero());
         if self.5.val() == 0.0 && !self.5.has_nonzero_derivative_lanes() {
+            return;
+        }
+        if self.6 == SpatialScheme::Directional {
+            // Pair opposite quadrant differences along the correlation sign.
+            // Scatter the same seven-point weights for the calibration adjoint.
+            let positive = self.5.val() >= 0.0;
+            let scale = if positive { self.5 } else { -self.5 };
+            for i in 1..nx - 1 {
+                for j in 1..ny - 1 {
+                    let center = i * ny + j;
+                    for dx in 0..=1 {
+                        let dy = if positive { dx } else { 1 - dx };
+                        let (ii, jj) = (i + 2 * dx - 1, j + 2 * dy - 1);
+                        let w = scale * (0.5 * self.2[j] / (self.0.h[i][dx] * self.1.h[j][dy]));
+                        let (corner, across, up) = (ii * ny + jj, ii * ny + j, i * ny + jj);
+                        if TPOSE {
+                            let mass = v[center] * w;
+                            out[corner] += mass;
+                            out[across] -= mass;
+                            out[up] -= mass;
+                            out[center] += mass;
+                        } else {
+                            out[center] += ((v[corner] - v[across]) - (v[up] - v[center])) * w;
+                        }
+                    }
+                }
+            }
             return;
         }
         for i in 1..nx - 1 {
@@ -1450,14 +1239,13 @@ impl<T: Real> StepOps<'_, T> {
         u: &mut [T],
         b: (&TridiagFactor<T>, &TridiagFactor<T>),
         h: f64,
-        g_mid: Option<&[T]>,
         ws: &mut AdiWorkspace<T>,
     ) {
         let (nx, ny) = self.dims();
         self.apply_a0::<false>(u, &mut ws.a[0]);
         apply_tridiag_2d::<T, false, true>(u, self.4, nx, ny, &mut ws.a[2]);
         for k in 0..nx * ny {
-            ws.rhs[k] = u[k] + (ws.a[0][k] + ws.a[2][k] + g_mid.map_or(T::zero(), |s| s[k])) * h;
+            ws.rhs[k] = u[k] + (ws.a[0][k] + ws.a[2][k]) * h;
         }
         self.solve_xy(b, &ws.rhs, &ws.a[2], h, (&mut ws.y[1], &mut ws.b[0]), u);
     }
@@ -1534,9 +1322,6 @@ fn hv_1d_x_adjoint_step<T: Real>(
 struct MwTerm<T: Real> {
     spread: T,
     floor_d: T,
-    rf_after: T,
-    shift: T,
-    w_ex: T,
 }
 
 impl<T: Real> MwTerm<T> {
@@ -1545,55 +1330,22 @@ impl<T: Real> MwTerm<T> {
         MwTerm {
             spread: f(self.spread),
             floor_d: f(self.floor_d),
-            rf_after: f(self.rf_after),
-            shift: f(self.shift),
-            w_ex: f(self.w_ex),
-        }
-    }
-}
-
-#[derive(Clone)]
-struct K0ExerciseStep<T: Real> {
-    call: Option<T>,
-    put: Option<T>,
-    mw: Vec<MwTerm<T>>,
-    /// For `RecoveryOfTreasury` on collapsed future `ex_d > as_of` (`m > 1`),
-    /// pre-exercise default recovery scale `recovery_rate * (1 - q_ex)` applied to `P_rf(0, x) + frt_rf_after`.
-    frt_rec_scale: T,
-    frt_rf_after: T,
-}
-
-impl<T: Real> K0ExerciseStep<T> {
-    fn freeze_to<U: Real>(&self) -> K0ExerciseStep<U> {
-        let f = |x: T| U::from_f64(x.val());
-        K0ExerciseStep {
-            call: self.call.map(f),
-            put: self.put.map(f),
-            mw: self.mw.iter().map(MwTerm::freeze_to).collect(),
-            frt_rec_scale: f(self.frt_rec_scale),
-            frt_rf_after: f(self.frt_rf_after),
         }
     }
 }
 
 #[derive(Clone)]
 struct ResolvedSsrdBondGrid<T: Real> {
+    single_expiry: Option<usize>,
     times: Vec<f64>,
+    days: Vec<f64>,
     p_ref_grid: Vec<T>,
     q_surv_grid: Vec<T>,
     cf_at_grid: Vec<T>,
     cf_indices: Vec<usize>,
     redemption_amount: T,
     terminal_cash: T,
-    /// Credit-weighted $t = 0^+$ cashflows entitled by `c.payment_date > as_of`
-    /// whose `curve_dc` year fraction collapses to $\le 10^{-11}$ (e.g. `Thirty360` 30th -> 31st).
-    immediate_cash: T,
-    /// Per-date collapsed-time coupons `(payment_date, raw_amount, weighted_amount)`.
-    immediate_coupons: Vec<(Date, T, T)>,
-    /// Credit-weighted redemption (+ FRP recovery if any) when `t_red <= 1e-11` (`m == 1`).
-    m1_redemption_cash: T,
-    /// Ordered per-date collapsed exercise steps at $k = 0$ (both `m == 1` and `m > 1`).
-    k0_collapsed_steps: Vec<K0ExerciseStep<T>>,
+    terminal_coupons: T,
     notional_at_grid: Vec<T>,
     call_at_grid: Vec<Option<T>>,
     put_at_grid: Vec<Option<T>>,
@@ -1609,17 +1361,16 @@ impl<T: Real> ResolvedSsrdBondGrid<T> {
     fn matured() -> Self {
         let (z, o) = (T::zero(), T::one());
         Self {
+            single_expiry: None,
             times: vec![0.0],
+            days: vec![0.0],
             p_ref_grid: vec![o],
             q_surv_grid: vec![o],
             cf_at_grid: vec![z],
             cf_indices: Vec::new(),
             redemption_amount: z,
             terminal_cash: z,
-            immediate_cash: z,
-            immediate_coupons: Vec::new(),
-            m1_redemption_cash: z,
-            k0_collapsed_steps: Vec::new(),
+            terminal_coupons: z,
             notional_at_grid: vec![z],
             call_at_grid: vec![None],
             put_at_grid: vec![None],
@@ -1635,25 +1386,16 @@ impl<T: Real> ResolvedSsrdBondGrid<T> {
     fn freeze_to<U: Real>(&self) -> ResolvedSsrdBondGrid<U> {
         let f = |x: T| U::from_f64(x.val());
         ResolvedSsrdBondGrid {
+            single_expiry: self.single_expiry,
             times: self.times.clone(),
+            days: self.days.clone(),
             p_ref_grid: freeze_vec(&self.p_ref_grid),
             q_surv_grid: freeze_vec(&self.q_surv_grid),
             cf_at_grid: freeze_vec(&self.cf_at_grid),
             cf_indices: self.cf_indices.clone(),
             redemption_amount: f(self.redemption_amount),
             terminal_cash: f(self.terminal_cash),
-            immediate_cash: f(self.immediate_cash),
-            immediate_coupons: self
-                .immediate_coupons
-                .iter()
-                .map(|&(d, raw, w)| (d, f(raw), f(w)))
-                .collect(),
-            m1_redemption_cash: f(self.m1_redemption_cash),
-            k0_collapsed_steps: self
-                .k0_collapsed_steps
-                .iter()
-                .map(K0ExerciseStep::freeze_to)
-                .collect(),
+            terminal_coupons: f(self.terminal_coupons),
             notional_at_grid: freeze_vec(&self.notional_at_grid),
             call_at_grid: self.call_at_grid.iter().map(|o| o.map(f)).collect(),
             put_at_grid: self.put_at_grid.iter().map(|o| o.map(f)).collect(),
@@ -1670,83 +1412,33 @@ impl<T: Real> ResolvedSsrdBondGrid<T> {
         }
     }
 
-    fn immediate_cash_after(&self, cutoff: Date) -> T {
-        self.immediate_coupons
-            .iter()
-            .filter(|&&(d, _, _)| d > cutoff)
-            .fold(T::zero(), |acc, &(_, _, w)| acc + w)
-    }
-
-    fn european_option_payoff_at_m1(
-        &self,
-        option: &EuropeanRiskyBondOptionSpec<T>,
-        as_of: Date,
-    ) -> Res<T> {
-        if as_of >= option.bond.redemption_date {
-            return Ok(T::zero());
-        }
-        let v_bond = self.m1_redemption_cash + self.immediate_cash_after(option.expiry_date);
-        let strike_d = option
-            .strike
-            .to_dirty(option.bond.accrued_interest_at(option.expiry_date)?);
-        let raw = if option.is_call {
-            v_bond - strike_d
-        } else {
-            strike_d - v_bond
-        };
-        Ok(smax(raw, T::zero(), self.smooth_eps))
-    }
-
     fn filtered_events(&self, keep_calls: bool, keep_puts: bool) -> Self {
         let m = self.times.len();
         let mut out = self.clone();
         if !keep_calls {
             out.call_at_grid = vec![None; m];
             out.mw_at_grid = vec![Vec::new(); m];
-            for step in &mut out.k0_collapsed_steps {
-                step.call = None;
-                step.mw.clear();
-            }
             out.has_calls = false;
         }
         if !keep_puts {
             out.put_at_grid = vec![None; m];
-            for step in &mut out.k0_collapsed_steps {
-                step.put = None;
-            }
             out.has_puts = false;
         }
-        if m <= 1 {
-            let mut v = self.cf_at_grid[0];
-            for step in out.k0_collapsed_steps.iter().rev() {
-                if let Some(put) = step.put {
-                    v = smax(v, put, self.smooth_eps);
-                }
-                if let Some(call) = step.call {
-                    v = smin(v, call, self.smooth_eps);
-                }
-            }
-            out.terminal_cash = v;
-        } else {
-            let mut p = self.redemption_amount;
-            if let Some(put) = out.put_at_grid[m - 1] {
-                p = smax(p, put, self.smooth_eps);
-            }
-            if let Some(call) = out.call_at_grid[m - 1] {
-                p = smin(p, call, self.smooth_eps);
-            }
-            out.terminal_cash = (self.cf_at_grid[m - 1] - self.redemption_amount) + p;
+        let mut p = self.redemption_amount;
+        if let Some(put) = out.put_at_grid[m - 1] {
+            p = smax(p, put, self.smooth_eps);
         }
+        if let Some(call) = out.call_at_grid[m - 1] {
+            p = smin(p, call, self.smooth_eps);
+        }
+        out.terminal_cash = self.terminal_coupons + p;
         out
     }
 
-    fn expiry_index(&self, t_exp: f64) -> Res<usize> {
-        let k = nearest_grid_idx(&self.times, t_exp);
-        ensure!(
-            (self.times[k] - t_exp).abs() <= 1e-9,
-            BadDate("expiry not on grid")
-        );
-        Ok(k)
+    fn expiry_index(&self, date: Date) -> Res<usize> {
+        self.days
+            .binary_search_by(|day| day.total_cmp(&f64::from(date.days())))
+            .map_err(|_| BadDate("expiry not on grid"))
     }
 
     fn rannacher_mask(&self) -> Vec<bool> {
@@ -1759,17 +1451,6 @@ impl<T: Real> ResolvedSsrdBondGrid<T> {
         (0..m.saturating_sub(1))
             .map(|k| ex(k + 1) && (k + 2 >= m || !ex(k + 2)))
             .collect()
-    }
-}
-
-fn nearest_grid_idx(times: &[f64], target: f64) -> usize {
-    let (m, p) = (times.len(), times.partition_point(|&x| x < target));
-    if p == 0 {
-        0
-    } else if p >= m || (times[p - 1] - target).abs() <= (times[p] - target).abs() {
-        p - 1
-    } else {
-        p
     }
 }
 
@@ -1790,33 +1471,15 @@ fn recovery_gamma_and_src<T: Real>(
     }
 }
 
-fn collapsed_cf_weight<T: Real>(q: T, recovery_rate: T, mode: StochasticCreditRecoveryMode) -> T {
-    use StochasticCreditRecoveryMode as Rm;
-    match mode {
-        Rm::RecoveryOfPar => q,
-        Rm::RecoveryOfTreasury => q + recovery_rate * (T::one() - q),
-        Rm::RecoveryOfMarketValue => {
-            let gamma = T::one() - recovery_rate;
-            if (gamma.val() == 0.0 && !gamma.has_nonzero_derivative_lanes())
-                || ((q.val() - 1.0).abs() <= 1e-15 && !q.has_nonzero_derivative_lanes())
-            {
-                T::one()
-            } else {
-                q.pow(gamma)
-            }
-        }
-    }
+#[derive(Default)]
+struct GridBuildOpts<'a> {
+    steps_per_year: usize,
+    extra_dates: &'a [Date],
+    rate_knots: &'a [f64],
+    discount_knots: &'a [f64],
+    smooth_eps: Option<f64>,
+    max_dt: Option<f64>,
 }
-
-struct GridBuildOpts<'a, T: Real>(
-    usize,
-    &'a [Date],
-    &'a [f64],
-    Option<f64>,
-    Option<f64>,
-    T,
-    StochasticCreditRecoveryMode,
-);
 
 /// Computes an exact primal upper bound on `x_scale` over `[0, t_red]` so time-grid
 /// construction guarantees the M-matrix stability bound $\max(\theta_{\mathrm{HV}}, 1) \Delta t\, x_{\mathrm{scale}} \le 0.5 < 1$.
@@ -1846,119 +1509,101 @@ fn max_dt_for_m_matrix<T: Real>(
     Ok(Some(0.5 / (config.hv_theta.max(1.0) * x_scale)))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_k0_collapsed_steps<T: Real>(
+// Keep dated cashflows and decisions in calendar order. A day-count plateau
+// can stop the model clock while the credit or reference curve still moves.
+fn market_grid<T: Real, C: YieldTermStructure<T> + ?Sized>(
     bond: &StochasticCreditCallableBondSpec<T>,
     as_of: Date,
-    cand_dates: &[Date],
-    immediate_coupons: &[(Date, T, T)],
+    reference_curve: &C,
+    curve_dc: &DayCounter,
     credit_curve: Option<&BondCreditCurve<T>>,
-    t_cr: f64,
-    q_cr: T,
-    recovery_rate: T,
-    recovery_mode: StochasticCreditRecoveryMode,
-    redemption_at_k0: Option<T>,
-    eps: Option<f64>,
-) -> Res<(Vec<K0ExerciseStep<T>>, bool, bool)> {
-    use StochasticCreditCallPutEvent::*;
-    let (mut steps, mut has_calls, mut has_puts) = (Vec::new(), false, false);
-    for &ex_d in cand_dates {
-        let (mut paid_before, mut rf_after) = (T::zero(), T::zero());
-        for &(d, raw, w) in immediate_coupons {
-            if d <= ex_d {
-                paid_before += w;
-            } else {
-                rf_after += raw;
-            }
-        }
-        let (w_ex, rec_ex, frt_rec_scale) = if ex_d == as_of || credit_curve.is_none() {
-            (T::one(), T::zero(), T::zero())
-        } else {
-            let t_cr_ex = credit_time_rel_at_day(credit_curve, t_cr, ex_d.days() as f64)?;
-            let q_ex = eval_survival_at_time(credit_curve, t_cr, q_cr, t_cr_ex)?;
-            match recovery_mode {
-                StochasticCreditRecoveryMode::RecoveryOfPar => (
-                    q_ex,
-                    recovery_rate * bond.notional * (T::one() - q_ex),
-                    T::zero(),
-                ),
-                StochasticCreditRecoveryMode::RecoveryOfTreasury => {
-                    let scale = recovery_rate * (T::one() - q_ex);
-                    if let Some(red_amt) = redemption_at_k0 {
-                        (q_ex, scale * (red_amt + rf_after), T::zero())
-                    } else {
-                        (q_ex, T::zero(), scale)
-                    }
-                }
-                StochasticCreditRecoveryMode::RecoveryOfMarketValue => (
-                    collapsed_cf_weight(q_ex, recovery_rate, recovery_mode),
-                    T::zero(),
-                    T::zero(),
-                ),
-            }
-        };
-        let shift = paid_before + rec_ex;
-        let acc_d = bond.accrued_interest_at(ex_d)?;
-        let (mut call_d, mut put_d, mut mw_d) = (None::<T>, None::<T>, Vec::new());
-        for ev in &bond.events {
-            let (s_d, e_d) = ev.dates();
-            if ex_d < s_d || ex_d > e_d {
-                continue;
-            }
-            match *ev {
-                Call { strike, .. } => {
-                    let dk = shift + w_ex * strike.to_dirty(acc_d);
-                    call_d = Some(call_d.map_or(dk, |p| smin(p, dk, eps)));
-                }
-                Put { strike, .. } => {
-                    let dk = shift + w_ex * strike.to_dirty(acc_d);
-                    put_d = Some(put_d.map_or(dk, |p| smax(p, dk, eps)));
-                }
-                MakeWholeCall {
-                    make_whole_spread: spread,
-                    par_floor,
-                    ..
-                } => {
-                    let fd = par_floor.to_dirty(acc_d);
-                    if let Some(red_amt) = redemption_at_k0 {
-                        let k_d = if ex_d < bond.redemption_date {
-                            smax(fd, red_amt + rf_after, eps)
-                        } else {
-                            fd
-                        };
-                        let k_cum = shift + w_ex * k_d;
-                        call_d = Some(call_d.map_or(k_cum, |p| smin(p, k_cum, eps)));
-                    } else {
-                        mw_d.push(MwTerm {
-                            spread,
-                            floor_d: fd,
-                            rf_after,
-                            shift,
-                            w_ex,
-                        });
-                    }
-                }
-            }
-        }
-        if let (Some(p), Some(c)) = (put_d, call_d) {
-            ensure!(
-                p.val() <= c.val() + 1e-12,
-                BadIn("put strike > call strike")
-            );
-        }
-        if call_d.is_some() || put_d.is_some() || !mw_d.is_empty() {
-            has_calls |= call_d.is_some() || !mw_d.is_empty();
-            has_puts |= put_d.is_some();
-            steps.push(K0ExerciseStep {
-                call: call_d,
-                put: put_d,
-                mw: mw_d,
-                frt_rec_scale,
-                frt_rf_after: rf_after,
-            });
+    opts: &GridBuildOpts<'_>,
+) -> Res<(Vec<GridPoint>, T, T)> {
+    if let Some(cc) = credit_curve {
+        validate_credit_curve(cc)?;
+    }
+    let point = |d| {
+        GridPoint::from_date(
+            d,
+            as_of,
+            reference_curve.reference_date(),
+            curve_dc,
+            credit_curve,
+        )
+        .map_err(lgm_error)
+    };
+    let origin = point(as_of)?;
+    let df_asof =
+        eval_curve_df_rel(reference_curve, T::one(), origin.discount).map_err(lgm_error)?;
+    let q_asof = survival(credit_curve, origin.credit, T::one())?;
+    let mut points = vec![origin];
+    if bond.redemption_date <= as_of {
+        return Ok((points, df_asof, q_asof));
+    }
+    let mut dates = vec![bond.redemption_date];
+    dates.extend_from_slice(opts.extra_dates);
+    for c in &bond.coupons {
+        if c.payment_date > as_of {
+            dates.extend([c.accrual_start, c.accrual_end, c.payment_date]);
         }
     }
-    Ok((steps, has_calls, has_puts))
+    for ev in &bond.events {
+        let (s, e) = ev.dates();
+        dates.extend([s, e]);
+    }
+    dates.sort_unstable();
+    dates.dedup();
+
+    let credit_knots = match credit_curve {
+        Some(
+            BondCreditCurve::PiecewiseHazardRate { times, .. }
+            | BondCreditCurve::SurvivalProbabilities { times, .. },
+        ) => times.as_slice(),
+        _ => &[],
+    };
+    let mut left = origin;
+    let mut fractions = Vec::new();
+    for date in dates.into_iter().filter(|&d| d > as_of) {
+        let right = point(date)?;
+        fractions.clear();
+        // Locate market knots on their native clock, within adjacent dated anchors.
+        for (start, end, knots) in [
+            (left.model, right.model, opts.rate_knots),
+            (left.discount, right.discount, opts.discount_knots),
+            (left.credit, right.credit, credit_knots),
+        ] {
+            ensure!(end >= start, BadDate("decreasing curve time"));
+            let lo = knots.partition_point(|t| *t <= start + 1e-11);
+            let hi = knots.partition_point(|t| *t < end - 1e-11);
+            if hi > lo {
+                fractions.extend(knots[lo..hi].iter().map(|t| (t - start) / (end - start)));
+            }
+        }
+        fractions.sort_by(f64::total_cmp);
+        fractions.dedup_by(|a, b| (*a - *b).abs() <= 1e-11);
+        for f in fractions.iter().copied().chain([1.0]) {
+            let next = if f == 1. {
+                right
+            } else {
+                left.interpolate(right, f)
+            };
+            let prev = *points.last().unwrap();
+            let dt = next.model - prev.model;
+            let steps = ((dt * opts.steps_per_year as f64).ceil() as usize)
+                .max(opts.max_dt.map_or(1, |limit| (dt / limit).ceil() as usize))
+                .max(1);
+            ensure!(
+                points.len().saturating_add(steps) <= MAX_TIME_STEPS,
+                BadIn("time grid exceeds maximum step cap")
+            );
+            for j in 1..steps {
+                points.push(prev.interpolate(next, j as f64 / steps as f64));
+            }
+            points.push(next);
+        }
+        left = right;
+    }
+    Ok((points, df_asof, q_asof))
 }
 
 fn build_resolved_ssrd_grid<T: Real, C: YieldTermStructure<T> + ?Sized>(
@@ -1967,366 +1612,132 @@ fn build_resolved_ssrd_grid<T: Real, C: YieldTermStructure<T> + ?Sized>(
     reference_curve: &C,
     curve_dc: &DayCounter,
     credit_curve: Option<&BondCreditCurve<T>>,
-    opts: GridBuildOpts<'_, T>,
+    opts: GridBuildOpts<'_>,
 ) -> Res<ResolvedSsrdBondGrid<T>> {
     use StochasticCreditCallPutEvent::*;
     bond.validate()?;
-    let (recovery_rate, recovery_mode) = (opts.5, opts.6);
-    ensure!(
-        fin_nonneg(recovery_rate) && recovery_rate.val() <= 1.0,
-        BadIn("invalid recovery/OAS")
-    );
-    let (t_ref, df_ref, t_cr, q_cr) =
-        resolve_curve_anchors(as_of, reference_curve, curve_dc, credit_curve)?;
-    let t_rel = |d: Date| -> Res<f64> { signed_yf(curve_dc, as_of, d) };
-    if as_of >= bond.redemption_date {
+    let (points, df_asof, q_asof) =
+        market_grid(bond, as_of, reference_curve, curve_dc, credit_curve, &opts)?;
+    if points.len() <= 1 {
         return Ok(ResolvedSsrdBondGrid::matured());
     }
     let accrued_as_of = bond.accrued_interest_at(as_of)?;
-    let t_red = t_rel(bond.redemption_date)?.max(0.0);
-
-    // Date-entitled future bond whose curve_dc year fraction collapses to <= 1e-11
-    // (e.g. Thirty360 30th -> 31st, Act365NoLeap Feb 28 -> Feb 29, Business252 Sat -> Sun):
-    // retain credit-survival/recovery-weighted redemption + entitled coupons + active exercise.
-    if t_red <= 1e-11 {
-        let t_cr_red =
-            credit_time_rel_at_day(credit_curve, t_cr, bond.redemption_date.days() as f64)?;
-        let q_red = eval_survival_at_time(credit_curve, t_cr, q_cr, t_cr_red)?;
-        let frp_rec = if credit_curve.is_some()
-            && recovery_mode == StochasticCreditRecoveryMode::RecoveryOfPar
-        {
-            recovery_rate * bond.notional * (T::one() - q_red)
-        } else {
-            T::zero()
-        };
-        let m1_redemption_cash = bond.redemption_amount
-            * collapsed_cf_weight(q_red, recovery_rate, recovery_mode)
-            + frp_rec;
-        let mut immediate_coupons = Vec::new();
-        let mut imm_sum = T::zero();
-        for c in &bond.coupons {
-            if c.payment_date > as_of {
-                let t_cr_p =
-                    credit_time_rel_at_day(credit_curve, t_cr, c.payment_date.days() as f64)?;
-                let q_p = eval_survival_at_time(credit_curve, t_cr, q_cr, t_cr_p)?;
-                let w_amt = c.amount * collapsed_cf_weight(q_p, recovery_rate, recovery_mode);
-                immediate_coupons.push((c.payment_date, c.amount, w_amt));
-                imm_sum += w_amt;
-            }
-        }
-        let straight_terminal = m1_redemption_cash + imm_sum;
-        let eps = opts.3;
-        let mut cand_dates = vec![as_of, bond.redemption_date];
-        for &(d, _, _) in &immediate_coupons {
-            cand_dates.push(d);
-        }
-        for ev in &bond.events {
-            let (s_d, e_d) = ev.dates();
-            if e_d >= as_of {
-                cand_dates.push(s_d.max(as_of).min(bond.redemption_date));
-                cand_dates.push(e_d.max(as_of).min(bond.redemption_date));
-            }
-        }
-        cand_dates.sort();
-        cand_dates.dedup();
-        let (k0_collapsed_steps, has_calls, has_puts) = build_k0_collapsed_steps(
-            bond,
-            as_of,
-            &cand_dates,
-            &immediate_coupons,
-            credit_curve,
-            t_cr,
-            q_cr,
-            recovery_rate,
-            recovery_mode,
-            Some(bond.redemption_amount),
-            eps,
-        )?;
-        let mut terminal_cash = straight_terminal;
-        for step in k0_collapsed_steps.iter().rev() {
-            if let Some(put) = step.put {
-                terminal_cash = smax(terminal_cash, put, eps);
-            }
-            if let Some(call) = step.call {
-                terminal_cash = smin(terminal_cash, call, eps);
-            }
-        }
-        return Ok(ResolvedSsrdBondGrid {
-            times: vec![0.0],
-            p_ref_grid: vec![T::one()],
-            q_surv_grid: vec![T::one()],
-            cf_at_grid: vec![straight_terminal],
-            cf_indices: Vec::new(),
-            redemption_amount: bond.redemption_amount,
-            terminal_cash,
-            immediate_cash: T::zero(),
-            immediate_coupons,
-            m1_redemption_cash,
-            k0_collapsed_steps,
-            notional_at_grid: vec![bond.notional],
-            call_at_grid: vec![None],
-            put_at_grid: vec![None],
-            mw_at_grid: vec![Vec::new()],
-            accrued_as_of,
-            has_calls,
-            has_puts,
-            has_credit: credit_curve.is_some(),
-            smooth_eps: eps,
-        });
+    let m = points.len();
+    let mut p_ref_grid = Vec::with_capacity(m);
+    let mut q_surv_grid = Vec::with_capacity(m);
+    for p in &points {
+        p_ref_grid
+            .push(eval_curve_df_rel(reference_curve, df_asof, p.discount).map_err(lgm_error)?);
+        q_surv_grid.push(survival(credit_curve, p.credit, q_asof)?);
     }
-
-    let (d0_ref, d1_ref) = (as_of.days() as f64, bond.redemption_date.days() as f64);
-    // 1. Collect exact Date anchors first so non-date knots interpolate piecewise-linearly
-    //    between adjacent date anchors and days[k] stays strictly monotone across coupons.
-    let mut date_anchors: Vec<(f64, f64)> = vec![(0.0, d0_ref), (t_red, d1_ref)];
-    for &d in opts.1 {
-        if d > as_of && d < bond.redemption_date {
-            let td = t_rel(d)?.clamp(0.0, t_red);
-            if td > 1e-11 && td < t_red - 1e-11 {
-                date_anchors.push((td, d.days() as f64));
-            }
-        }
-    }
-
-    let mut cwin = Vec::with_capacity(bond.coupons.len());
-    let mut cpay = Vec::with_capacity(bond.coupons.len());
-    for c in &bond.coupons {
-        let (ts, te, tp) = (
-            t_rel(c.accrual_start)?,
-            t_rel(c.accrual_end)?,
-            t_rel(c.payment_date)?,
-        );
-        cwin.push((ts, te, tp, c.notional));
-        cpay.push((c.payment_date, tp, c.amount));
-        if c.payment_date > as_of && tp > 1e-11 {
-            date_anchors.push((tp.min(t_red), c.payment_date.days() as f64));
-        }
-        if c.payment_date > c.accrual_end && c.accrual_end > as_of && te > 1e-11 {
-            date_anchors.push((te.min(t_red), c.accrual_end.days() as f64));
-        }
-    }
-
-    let mut evs = Vec::new();
-    for ev in &bond.events {
-        let (s_d, e_d) = ev.dates();
-        if e_d < as_of {
-            continue;
-        }
-        let (sd, ed) = (s_d.max(as_of), e_d.max(as_of));
-        let (ts, te) = (t_rel(sd)?.clamp(0.0, t_red), t_rel(ed)?.clamp(0.0, t_red));
-        date_anchors.extend([(ts, sd.days() as f64), (te, ed.days() as f64)]);
-        evs.push((ts, te, *ev));
-    }
-
-    date_anchors.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-    date_anchors.dedup_by(|b, a| (b.0 - a.0).abs() <= 1e-11);
-
-    let interp_day = |kt: f64| -> f64 {
-        let idx = date_anchors.partition_point(|&(t, _)| t <= kt);
-        if idx == 0 {
-            date_anchors[0].1
-        } else if idx >= date_anchors.len() {
-            date_anchors[date_anchors.len() - 1].1
-        } else {
-            let (t0, d0) = date_anchors[idx - 1];
-            let (t1, d1) = date_anchors[idx];
-            if t1 - t0 <= 1e-12 {
-                d0
-            } else {
-                d0 + (d1 - d0) * ((kt - t0) / (t1 - t0))
-            }
-        }
-    };
-
-    let mut raw: Vec<(f64, f64, bool)> = date_anchors.iter().map(|&(t, d)| (t, d, true)).collect();
-    let t_cr_red = credit_time_rel_at_day(credit_curve, t_cr, d1_ref)?;
-    for kt in opts
-        .2
-        .iter()
-        .copied()
-        .chain(credit_curve_knots(credit_curve, t_cr, t_cr_red, t_red))
-    {
-        if kt > 1e-11 && kt < t_red - 1e-11 {
-            raw.push((kt, interp_day(kt), false));
-        }
-    }
-
-    raw.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.2.cmp(&a.2)));
-    raw.dedup_by(|b, a| {
-        let dup = (b.0 - a.0).abs() <= 1e-11;
-        if dup && !a.2 && b.2 {
-            (a.1, a.2) = (b.1, true);
-        }
-        dup
-    });
-
-    let (mut times, mut days) = (vec![raw[0].0], vec![raw[0].1]);
-    for w in raw.windows(2) {
-        let dt = w[1].0 - w[0].0;
-        if dt > 1e-11 {
-            let n_sub_cfg = (dt * opts.0 as f64).ceil() as usize;
-            let n_sub_m = opts.4.map_or(1, |md| (dt / md).ceil() as usize);
-            let n_sub = n_sub_cfg.max(n_sub_m).max(1);
-            ensure!(
-                times.len().saturating_add(n_sub) <= MAX_TIME_STEPS,
-                BadIn("time grid exceeds maximum step cap")
-            );
-            for j in 1..n_sub {
-                let a = (j as f64) / (n_sub as f64);
-                times.push(w[0].0 + dt * a);
-                days.push(w[0].1 + (w[1].1 - w[0].1) * a);
-            }
-        }
-        ensure!(
-            times.len() < MAX_TIME_STEPS,
-            BadIn("time grid exceeds maximum step cap")
-        );
-        times.push(w[1].0);
-        days.push(w[1].1);
-    }
-
-    let m = times.len();
-    let (mut p_ref_grid, mut q_surv_grid) = (Vec::with_capacity(m), Vec::with_capacity(m));
-    for (&t, &day) in times.iter().zip(&days) {
-        p_ref_grid.push(eval_curve_df_rel(reference_curve, t_ref, df_ref, t)?);
-        let t_cr_k = credit_time_rel_at_day(credit_curve, t_cr, day)?;
-        q_surv_grid.push(eval_survival_at_time(credit_curve, t_cr, q_cr, t_cr_k)?);
-    }
-
+    let index = |d: Date| points.partition_point(|p| p.day < f64::from(d.days()));
     let mut cf_at_grid = vec![T::zero(); m];
-    let mut immediate_cash = T::zero();
-    let mut immediate_coupons = Vec::new();
-    cf_at_grid[nearest_grid_idx(&times, t_red)] += bond.redemption_amount;
-    for &(pay_date, tp, amt) in &cpay {
-        if pay_date > as_of {
-            if tp > 1e-11 {
-                cf_at_grid[nearest_grid_idx(&times, tp.min(t_red))] += amt;
-            } else {
-                let t_cr_p = credit_time_rel_at_day(credit_curve, t_cr, pay_date.days() as f64)?;
-                let q_p = eval_survival_at_time(credit_curve, t_cr, q_cr, t_cr_p)?;
-                let w_amt = amt * collapsed_cf_weight(q_p, recovery_rate, recovery_mode);
-                immediate_cash += w_amt;
-                immediate_coupons.push((pay_date, amt, w_amt));
-            }
+    for c in &bond.coupons {
+        if c.payment_date > as_of {
+            cf_at_grid[index(c.payment_date)] += c.amount;
         }
     }
+    let terminal_coupons = cf_at_grid[m - 1];
+    cf_at_grid[m - 1] += bond.redemption_amount;
     let cf_indices = (1..m)
         .filter(|&k| cf_at_grid[k].val() != 0.0 || cf_at_grid[k].has_nonzero_derivative_lanes())
         .collect();
-    let notional_at_grid = times
+    let notional_at_grid = points
         .iter()
-        .map(|&t| notional_for_time(&cwin, bond.notional, t))
+        .map(|p| p.notional(&bond.coupons, bond.notional))
         .collect();
 
-    let mut k0_cand_dates = vec![as_of];
-    for &(d, _, _) in &immediate_coupons {
-        k0_cand_dates.push(d);
-    }
-    for &(ts, _te, ev) in &evs {
-        if ts <= 1e-11 {
-            let (s_d, e_d) = ev.dates();
-            let sd = s_d.max(as_of);
-            let ed = e_d.max(as_of);
-            if t_rel(sd)? <= 1e-11 {
-                k0_cand_dates.push(sd);
-            }
-            if t_rel(ed)? <= 1e-11 {
-                k0_cand_dates.push(ed);
-            }
-        }
-    }
-    k0_cand_dates.sort();
-    k0_cand_dates.dedup();
-    let eps = opts.3;
-    let (k0_collapsed_steps, mut has_calls, mut has_puts) = build_k0_collapsed_steps(
-        bond,
-        as_of,
-        &k0_cand_dates,
-        &immediate_coupons,
-        credit_curve,
-        t_cr,
-        q_cr,
-        recovery_rate,
-        recovery_mode,
-        None,
-        eps,
-    )?;
-
+    let eps = opts.smooth_eps;
+    let (mut has_calls, mut has_puts) = (false, false);
     let (mut call_at_grid, mut put_at_grid, mut mw_at_grid) =
         (vec![None; m], vec![None; m], vec![Vec::new(); m]);
-    for &(ts, te, ev) in &evs {
-        let amer = te > ts + 1e-11;
-        for (k, &t) in times.iter().enumerate().skip(1) {
-            let active = if amer {
-                t >= ts - 1e-11 && t <= te + 1e-11
-            } else {
-                (t - ts).abs() <= 1e-11
-            };
-            if !active {
-                continue;
-            }
-            let acc = accrued_at_fractional_day(bond, days[k])?;
+    for &ev in &bond.events {
+        let (start, end) = ev.dates();
+        if end < as_of {
+            continue;
+        }
+        for k in index(start.max(as_of))..=index(end) {
+            let acc = accrued_at_fractional_day(
+                &bond.coupons,
+                bond.redemption_date,
+                &bond.coupon_dc,
+                points[k].day,
+            )
+            .map_err(lgm_error)?;
             match ev {
                 Call { strike, .. } => {
                     let dk = strike.to_dirty(acc);
                     call_at_grid[k] = Some(call_at_grid[k].map_or(dk, |p| smin(p, dk, eps)));
-                    has_calls |= k < m - 1;
+                    has_calls = true;
                 }
                 Put { strike, .. } => {
                     let dk = strike.to_dirty(acc);
                     put_at_grid[k] = Some(put_at_grid[k].map_or(dk, |p| smax(p, dk, eps)));
-                    has_puts |= k < m - 1;
+                    has_puts = true;
                 }
                 MakeWholeCall {
                     make_whole_spread: spread,
                     par_floor,
                     ..
                 } => {
-                    let fd = par_floor.to_dirty(acc);
+                    let floor_d = par_floor.to_dirty(acc);
                     if k < m - 1 {
-                        mw_at_grid[k].push(MwTerm {
-                            spread,
-                            floor_d: fd,
-                            rf_after: T::zero(),
-                            shift: T::zero(),
-                            w_ex: T::one(),
-                        });
-                        has_calls = true;
+                        mw_at_grid[k].push(MwTerm { spread, floor_d });
                     } else {
-                        call_at_grid[k] = Some(call_at_grid[k].map_or(fd, |p| smin(p, fd, eps)));
+                        call_at_grid[k] =
+                            Some(call_at_grid[k].map_or(floor_d, |p| smin(p, floor_d, eps)));
                     }
+                    has_calls = true;
                 }
             }
         }
     }
-
     let mut principal = bond.redemption_amount;
     if let Some(put) = put_at_grid[m - 1] {
         principal = smax(principal, put, eps);
-        has_puts = true;
     }
     if let Some(call) = call_at_grid[m - 1] {
         ensure!(
-            put_at_grid[m - 1].is_none_or(|p| p.val() <= call.val() + 1e-12),
+            put_at_grid[m - 1].is_none_or(|p| p.val() <= call.val()),
             BadIn("put strike > call strike")
         );
         principal = smin(principal, call, eps);
-        has_calls = true;
     }
-    let terminal_cash = (cf_at_grid[m - 1] - bond.redemption_amount) + principal;
+
+    // Count resolved decisions. A fixed call at or below every make-whole
+    // floor on the same day already determines the hard exercise strike.
+    let single_expiry = match opts.extra_dates {
+        [expiry] => Some(index(*expiry)),
+        [] if has_calls != has_puts => {
+            let mut dates = (0..m).filter(|&k| {
+                call_at_grid[k].is_some() || put_at_grid[k].is_some() || !mw_at_grid[k].is_empty()
+            });
+            dates.next().filter(|&k| {
+                dates.next().is_none()
+                    && (mw_at_grid[k].is_empty()
+                        || (eps.unwrap_or(0.) == 0.
+                            && call_at_grid[k].is_some_and(|strike| {
+                                mw_at_grid[k]
+                                    .iter()
+                                    .all(|mw| strike.val() <= mw.floor_d.val())
+                            })))
+            })
+        }
+        _ => None,
+    }
+    .filter(|&k| k > 0 && k < m - 1);
 
     Ok(ResolvedSsrdBondGrid {
-        times,
+        single_expiry,
+        times: points.iter().map(|p| p.model).collect(),
+        days: points.iter().map(|p| p.day).collect(),
         p_ref_grid,
         q_surv_grid,
         cf_at_grid,
         cf_indices,
         redemption_amount: bond.redemption_amount,
-        terminal_cash,
-        immediate_cash,
-        immediate_coupons,
-        m1_redemption_cash: T::zero(),
-        k0_collapsed_steps,
+        terminal_cash: terminal_coupons + principal,
+        terminal_coupons,
         notional_at_grid,
         call_at_grid,
         put_at_grid,
@@ -2341,6 +1752,8 @@ fn build_resolved_ssrd_grid<T: Real, C: YieldTermStructure<T> + ?Sized>(
 
 #[derive(Clone)]
 struct CalibratedSsrdPde<T: Real> {
+    signed_expiry: bool,
+    scheme: SpatialScheme,
     gx: UnitSinhGrid1D,
     gy: UnitSinhGrid1D,
     sqrt_y_unit: Vec<f64>,
@@ -2360,6 +1773,8 @@ impl<T: Real> CalibratedSsrdPde<T> {
     fn freeze_to<U: Real>(&self) -> CalibratedSsrdPde<U> {
         let f = |x: T| U::from_f64(x.val());
         CalibratedSsrdPde {
+            signed_expiry: self.signed_expiry,
+            scheme: self.scheme,
             gx: self.gx.clone(),
             gy: self.gy.clone(),
             sqrt_y_unit: self.sqrt_y_unit.clone(),
@@ -2387,6 +1802,46 @@ impl<T: Real> CalibratedSsrdPde<T> {
             }
         }
         acc
+    }
+
+    // Dampen the residual after removing the option's affine secant over
+    // the origin stencil. Opposite rights have the same residual, so the
+    // calibrated HV scheme prices the forward in put-call parity.
+    fn option_secant(
+        &self,
+        u: &[T],
+        du: Option<&[T]>,
+        k: T,
+        is_call: bool,
+    ) -> Option<([T; 2], [T; 2])> {
+        let ny = self.gy.nodes.len();
+        let mut lo = self.ox.0[0] * ny + self.oy.0[0];
+        let mut hi = lo;
+        for i in self.ox.0 {
+            for j in self.oy.0 {
+                let idx = i * ny + j;
+                if u[idx].val() < u[lo].val() {
+                    lo = idx;
+                }
+                if u[idx].val() > u[hi].val() {
+                    hi = idx;
+                }
+            }
+        }
+        let (a, b) = if is_call { (lo, hi) } else { (hi, lo) };
+        let side = if is_call { 1. } else { -1. };
+        if (u[b].val() - k.val()) * side <= 0. {
+            return None;
+        }
+        if (u[a].val() - k.val()) * side >= 0. {
+            return Some(([T::one(), k], [T::zero(); 2]));
+        }
+        let width = u[b] - u[a];
+        let w = (u[b] - k) / width;
+        let (dw, da) = du.map_or((T::zero(), T::zero()), |d| {
+            (((T::one() - w) * d[b] + w * d[a]) / width, d[a])
+        });
+        Some(([w, u[a]], [dw, da]))
     }
 
     fn shifted(&self, d_phi: f64, d_psi: f64) -> Self {
@@ -2419,7 +1874,9 @@ fn calibrate_ssrd_pde<T: Real>(
     model: &SsrdRateCreditModel<T>,
     grid: &ResolvedSsrdBondGrid<T>,
     config: &StochasticCreditPdeConfig,
+    scheme: SpatialScheme,
 ) -> Res<CalibratedSsrdPde<T>> {
+    let mut signed_expiry = false;
     model.validate()?;
     config.validate()?;
     if config.calibration_mode == SurvivalCalibrationMode::CirRiccati {
@@ -2490,8 +1947,8 @@ fn calibrate_ssrd_pde<T: Real>(
     let gx = UnitSinhGrid1D::build(config.nx, config.x_stretch, true)?;
     let gy = UnitSinhGrid1D::build(config.ny, config.y_stretch, false)?;
     let sqrt_y_unit: Vec<f64> = gy.nodes.iter().map(|&y| y.max(0.0).sqrt()).collect();
-    let ox = cubic_lagrange_stencil(&gx.nodes, T::zero());
-    let oy = cubic_lagrange_stencil(&gy.nodes, model.y0 / y_scale);
+    let ox = origin_stencil(&gx.nodes, T::zero(), scheme);
+    let oy = origin_stencil(&gy.nodes, model.y0 / y_scale, scheme);
     let (nx, ny) = (gx.nodes.len(), gy.nodes.len());
 
     let (mut phi_bar, mut psi_bar) = (
@@ -2507,18 +1964,22 @@ fn calibrate_ssrd_pde<T: Real>(
                 let mut prev = T::zero();
                 for k in 0..m - 1 {
                     let dt = grid.times[k + 1] - grid.times[k];
-                    ensure!(dt > 0.0, BadDate("non-increasing time grid"));
-                    phi_bar.push(
-                        (-(grid.p_ref_grid[k + 1] / grid.p_ref_grid[k]).ln()
-                            + (half_vx_int[k + 1] - half_vx_int[k]))
-                            / dt,
-                    );
                     let psi_int = if grid.has_credit {
                         model.cir_integrated_shift_at(grid.times[k + 1], grid.q_surv_grid[k + 1])?
                     } else {
                         T::zero()
                     };
-                    psi_bar.push((psi_int - prev) / dt);
+                    if dt == 0. {
+                        phi_bar.push(T::zero());
+                        psi_bar.push(T::zero());
+                    } else {
+                        phi_bar.push(
+                            (-(grid.p_ref_grid[k + 1] / grid.p_ref_grid[k]).ln()
+                                + (half_vx_int[k + 1] - half_vx_int[k]))
+                                / dt,
+                        );
+                        psi_bar.push((psi_int - prev) / dt);
+                    }
                     prev = psi_int;
                 }
             }
@@ -2543,7 +2004,11 @@ fn calibrate_ssrd_pde<T: Real>(
                 for k in 0..m - 1 {
                     let (t0, t1) = (grid.times[k], grid.times[k + 1]);
                     let dt = t1 - t0;
-                    ensure!(dt > 0.0, BadDate("non-increasing time grid"));
+                    if dt == 0. {
+                        phi_bar.push(T::zero());
+                        psi_bar.push(T::zero());
+                        continue;
+                    }
                     let sig_r = model.sigma_r_at(0.5 * (t0 + t1));
                     let ax = TridiagOp::build_x(&gx, x_scale, model.kappa_r, sig_r);
                     let fac = T::from_f64(config.hv_theta * dt);
@@ -2572,10 +2037,18 @@ fn calibrate_ssrd_pde<T: Real>(
                         &ax,
                         &ay,
                         model.rho * sig_r * model.sigma_lambda * inv_cs,
+                        scheme,
                     );
                     ops.hv_adjoint_forward(&mut p_2d, (&b1_t, &b2_t), dt, config.hv_theta, &mut ws);
                     let a_joint = p_2d.iter().copied().fold(T::zero(), |a, v| a + v);
                     ensure!(fin_pos(a_joint), CalErr("non-positive 2D FP survival sum"));
+                    // Select the mesh from the discounted state prices at exercise.
+                    // A sign test on each option alone can reverse strike ordering.
+                    if scheme == SpatialScheme::Centered && grid.single_expiry == Some(k + 1) {
+                        signed_expiry = p_2d
+                            .iter()
+                            .any(|w| w.val() < -OPTION_TOLERANCE * a_joint.val());
+                    }
                     let tgt = df_rf * (grid.q_surv_grid[k + 1] / grid.q_surv_grid[k]);
                     let psi_k = (-tgt.ln() + (a_joint / prev_aj).ln()) / dt - phi_k;
                     ensure!(fin(psi_k), CalErr("non-finite psi calibration"));
@@ -2589,14 +2062,13 @@ fn calibrate_ssrd_pde<T: Real>(
         }
     }
 
-    let min_intensity_shift = if grid.has_credit && !psi_bar.is_empty() {
-        psi_bar
-            .iter()
-            .map(|p| p.val())
-            .fold(f64::INFINITY, f64::min)
-    } else {
-        0.0
-    };
+    let min_intensity_shift = psi_bar
+        .iter()
+        .zip(grid.times.windows(2))
+        .filter(|(_, pair)| pair[1] > pair[0])
+        .map(|(p, _)| p.val())
+        .reduce(f64::min)
+        .unwrap_or(0.);
     if config.enforce_nonnegative_intensity && grid.has_credit {
         ensure!(
             min_intensity_shift >= -1e-12,
@@ -2605,6 +2077,8 @@ fn calibrate_ssrd_pde<T: Real>(
     }
 
     Ok(CalibratedSsrdPde {
+        signed_expiry,
+        scheme,
         gx,
         gy,
         sqrt_y_unit,
@@ -2623,7 +2097,7 @@ fn calibrate_ssrd_pde<T: Real>(
 
 // --- Backward 2D HV-ADI Pricer Context (Bond, Tangent dV/ds, & European Option) ---
 
-struct RollbackSpec<'a, T: Real>((usize, usize), T, T, (bool, bool, bool, bool), &'a [bool]);
+struct RollbackSpec<'a, T: Real>((usize, usize), T, T, (bool, bool, bool), &'a [bool]);
 
 struct PdeContext<'a, T: Real>(
     &'a SsrdRateCreditModel<T>,
@@ -2705,21 +2179,20 @@ impl<T: Real> PdeContext<'_, T> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_exercise_step(
+    fn apply_exercise_at(
         &self,
         grid: &ResolvedSsrdBondGrid<T>,
         k: usize,
-        put_k: Option<T>,
-        call_k: Option<T>,
-        mw_terms: &[MwTerm<T>],
-        frt_rec: (T, T),
         u: &mut [T],
         mut du: Option<&mut [T]>,
-        rf_0: &mut [T],
         mw_k: &mut [T],
         call_eff: &mut [T],
     ) -> Res<()> {
+        let (put_k, call_k, mw_terms) = (
+            grid.put_at_grid[k],
+            grid.call_at_grid[k],
+            &grid.mw_at_grid[k],
+        );
         let has_mw = !mw_terms.is_empty();
         if put_k.is_none() && call_k.is_none() && !has_mw {
             return Ok(());
@@ -2730,14 +2203,6 @@ impl<T: Real> PdeContext<'_, T> {
             self.2.smooth_exercise_eps,
             call_k.is_some() || has_mw,
         );
-        let (frt_rec_scale, frt_rf_after) = frt_rec;
-        let has_frt = frt_rec_scale.val() != 0.0 || frt_rec_scale.has_nonzero_derivative_lanes();
-        if has_frt {
-            self.eval_rf_bond_x(grid, k, k + 1, T::zero(), rf_0);
-            for v in rf_0.iter_mut() {
-                *v = frt_rec_scale * (*v + frt_rf_after);
-            }
-        }
         if has_call {
             if let Some(ck) = call_k {
                 call_eff.fill(ck);
@@ -2745,7 +2210,7 @@ impl<T: Real> PdeContext<'_, T> {
             for (mwi, &mw) in mw_terms.iter().enumerate() {
                 self.eval_rf_bond_x(grid, k, k + 1, mw.spread, mw_k);
                 for i in 0..nx {
-                    let s_i = mw.shift + mw.w_ex * smax(mw.floor_d, mw_k[i] + mw.rf_after, eps);
+                    let s_i = smax(mw.floor_d, mw_k[i], eps);
                     call_eff[i] = if call_k.is_some() || mwi > 0 {
                         smin(call_eff[i], s_i, eps)
                     } else {
@@ -2758,17 +2223,12 @@ impl<T: Real> PdeContext<'_, T> {
             && has_call
         {
             ensure!(
-                call_eff.iter().all(|c| pk.val() <= c.val() + 1e-12),
+                call_eff.iter().all(|c| pk.val() <= c.val()),
                 BadIn("put strike > effective call strike")
             );
         }
         for (i, &ck_val) in call_eff.iter().enumerate() {
-            let off_i = if has_frt { rf_0[i] } else { T::zero() };
-            let (row, pk_i, ck_i) = (
-                i * ny,
-                put_k.map(|pk| pk + off_i),
-                has_call.then_some(ck_val + off_i),
-            );
+            let (row, pk_i, ck_i) = (i * ny, put_k, has_call.then_some(ck_val));
             if let Some(du_s) = du.as_deref_mut() {
                 for j in 0..ny {
                     let (mut v, mut vs) = (u[row + j], du_s[row + j]);
@@ -2796,59 +2256,16 @@ impl<T: Real> PdeContext<'_, T> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_exercise_at(
-        &self,
-        grid: &ResolvedSsrdBondGrid<T>,
-        k: usize,
-        u: &mut [T],
-        mut du: Option<&mut [T]>,
-        rf_0: &mut [T],
-        mw_k: &mut [T],
-        call_eff: &mut [T],
-    ) -> Res<()> {
-        if k == 0 {
-            for step in grid.k0_collapsed_steps.iter().rev() {
-                self.apply_exercise_step(
-                    grid,
-                    0,
-                    step.put,
-                    step.call,
-                    &step.mw,
-                    (step.frt_rec_scale, step.frt_rf_after),
-                    u,
-                    du.as_deref_mut(),
-                    rf_0,
-                    mw_k,
-                    call_eff,
-                )?;
-            }
-            return Ok(());
-        }
-        self.apply_exercise_step(
-            grid,
-            k,
-            grid.put_at_grid[k],
-            grid.call_at_grid[k],
-            &grid.mw_at_grid[k],
-            (T::zero(), T::zero()),
-            u,
-            du,
-            rf_0,
-            mw_k,
-            call_eff,
-        )
-    }
-
     fn rollback_range(
         &self,
         grid: &ResolvedSsrdBondGrid<T>,
         u: &mut [T],
         mut du: Option<&mut [T]>,
         rs: &RollbackSpec<'_, T>,
+        initial_jump: Option<Vec<T>>,
     ) -> Res<()> {
         let (nx, ny) = (self.1.gx.nodes.len(), self.1.gy.nodes.len());
-        let (n, cds, (has, apply_ev, add_cf, add_imm0)) = (nx * ny, du.is_some(), rs.3);
+        let (n, cds, (has, apply_ev, add_cf)) = (nx * ny, du.is_some(), rs.3);
         let ay = TridiagOp::build_y(
             &self.1.gy,
             self.1.y_scale,
@@ -2860,109 +2277,161 @@ impl<T: Real> PdeContext<'_, T> {
         let inv_cs = T::one() / (self.1.x_scale * self.1.y_scale.sqrt());
         let mut ws = AdiWorkspace::<T>::new(nx, ny);
         let z = |on: bool| if on { vec![T::zero(); n] } else { Vec::new() };
-        let [mut g0, mut g1, mut gm] = std::array::from_fn(|_| z(has));
-        let [mut dg0, mut dg1, mut dgm] = std::array::from_fn(|_| z(has && cds));
+        let [mut g0, mut g1] = std::array::from_fn(|_| z(has));
+        let [mut dg0, mut dg1] = std::array::from_fn(|_| z(has && cds));
         let [mut rf_r, mut rf_l, mut mw_k, mut call_eff] =
             std::array::from_fn(|_| vec![T::zero(); nx]);
 
+        let damp = apply_ev && self.2.rannacher_steps > 0 && rs.4.iter().any(|&v| v);
+        let mut has_jump = initial_jump.is_some();
+        let mut jump = initial_jump.unwrap_or_else(|| z(damp));
+        let mut djump = z(damp && cds);
         for k in (rs.0.1..rs.0.0).rev() {
             let (t0, t1) = (grid.times[k], grid.times[k + 1]);
             let dt = t1 - t0;
-            let sig_r = self.0.sigma_r_at(0.5 * (t0 + t1));
-            let ax = TridiagOp::build_x(&self.1.gx, self.1.x_scale, self.0.kappa_r, sig_r);
-            let ops = StepOps(
-                &self.1.gx,
-                &self.1.gy,
-                &self.1.sqrt_y_unit,
-                &ax,
-                &ay,
-                self.0.rho * sig_r * self.0.sigma_lambda * inv_cs,
-            );
-            let c_k = self.1.phi_bar[k] + rs.1 + rs.2 * self.1.psi_bar[k];
-            let (exp_ck, inv_exp_ck) = ((c_k * dt).exp(), (-c_k * dt).exp());
-            if has {
-                self.fill_source(grid, k, exp_ck, (&mut rf_r, &mut rf_l), (&mut g0, &mut g1));
-            }
-            if rs.4.get(k).copied().unwrap_or(false) && self.2.rannacher_steps > 0 {
-                let nr = self.2.rannacher_steps;
-                let h_sub = dt / (nr as f64);
-                let (b1, b2) = TridiagFactor::pair(&ax, &ay, T::from_f64(h_sub), false)?;
-                for q in 0..nr {
-                    let a = ((q as f64) + 0.5) / (nr as f64);
-                    let tm = a * dt;
-                    if has {
-                        let em = (c_k * tm).exp();
-                        for idx in 0..n {
-                            let v = (g0[idx] * (1.0 - a) + (g1[idx] * inv_exp_ck) * a) * em;
-                            gm[idx] = v;
-                            if cds {
-                                dgm[idx] = v * tm;
-                            }
-                        }
-                    }
-                    ops.douglas_rannacher(
-                        u,
-                        (&b1, &b2),
-                        h_sub,
-                        has.then_some(gm.as_slice()),
-                        &mut ws,
-                    );
-                    if let Some(du_s) = du.as_deref_mut() {
-                        ops.douglas_rannacher(
-                            du_s,
-                            (&b1, &b2),
-                            h_sub,
-                            has.then_some(dgm.as_slice()),
-                            &mut ws,
-                        );
-                    }
+            if dt == 0. {
+                // No diffusion or OAS time passes. Apply the market curve ratios
+                // directly and include any recovery before processing date k.
+                let df = grid.p_ref_grid[k + 1] / grid.p_ref_grid[k];
+                let q = grid.q_surv_grid[k + 1] / grid.q_surv_grid[k];
+                let factor = df * q.pow(rs.2);
+                for v in u.iter_mut() {
+                    *v *= factor;
                 }
-            } else {
-                let (b1, b2) =
-                    TridiagFactor::pair(&ax, &ay, T::from_f64(self.2.hv_theta * dt), false)?;
-                let g = (has.then_some(g0.as_slice()), has.then_some(g1.as_slice()));
-                ops.hv_backward(u, (&b1, &b2), dt, self.2.hv_theta, g, &mut ws);
                 if let Some(du_s) = du.as_deref_mut() {
-                    if has {
-                        for idx in 0..n {
-                            dg1[idx] = g1[idx] * dt;
-                        }
-                        dg0.fill(T::zero());
+                    for v in du_s {
+                        *v *= factor;
                     }
-                    let dg = (has.then_some(dg0.as_slice()), has.then_some(dg1.as_slice()));
-                    ops.hv_backward(du_s, (&b1, &b2), dt, self.2.hv_theta, dg, &mut ws);
                 }
-            }
-            if let Some(du_s) = du.as_deref_mut() {
-                for idx in 0..n {
-                    let vn = u[idx] * inv_exp_ck;
-                    (u[idx], du_s[idx]) = (vn, du_s[idx] * inv_exp_ck - vn * dt);
+                if has {
+                    if self.2.recovery_mode == StochasticCreditRecoveryMode::RecoveryOfTreasury {
+                        self.eval_rf_bond_x(grid, k, k + 1, T::zero(), &mut rf_l);
+                    } else {
+                        rf_l.fill(grid.notional_at_grid[k] * (T::one() + df) * 0.5);
+                    }
+                    let recovery = self.3 * (T::one() - q);
+                    for (row, &base) in u.chunks_exact_mut(ny).zip(&rf_l) {
+                        let amount = recovery * base;
+                        for v in row {
+                            *v += amount;
+                        }
+                    }
                 }
             } else {
-                for v in u.iter_mut() {
-                    *v *= inv_exp_ck;
+                let sig_r = self.0.sigma_r_at(0.5 * (t0 + t1));
+                let ax = TridiagOp::build_x(&self.1.gx, self.1.x_scale, self.0.kappa_r, sig_r);
+                let ops = StepOps(
+                    &self.1.gx,
+                    &self.1.gy,
+                    &self.1.sqrt_y_unit,
+                    &ax,
+                    &ay,
+                    self.0.rho * sig_r * self.0.sigma_lambda * inv_cs,
+                    self.1.scheme,
+                );
+                let c_k = self.1.phi_bar[k] + rs.1 + rs.2 * self.1.psi_bar[k];
+                let (exp_ck, inv_exp_ck) = ((c_k * dt).exp(), (-c_k * dt).exp());
+                if has {
+                    self.fill_source(grid, k, exp_ck, (&mut rf_r, &mut rf_l), (&mut g0, &mut g1));
+                }
+                let damp_whole = !has_jump && !apply_ev && rs.4[k] && self.2.rannacher_steps > 0;
+                if has_jump || damp_whole {
+                    let nr = self.2.rannacher_steps;
+                    let h_sub = dt / nr as f64;
+                    let (b1, b2) = TridiagFactor::pair(&ax, &ay, T::from_f64(h_sub), false)?;
+                    for _ in 0..nr {
+                        let j = if has_jump { &mut jump[..] } else { &mut *u };
+                        ops.douglas_rannacher(j, (&b1, &b2), h_sub, &mut ws);
+                        if cds {
+                            ops.douglas_rannacher(&mut djump, (&b1, &b2), h_sub, &mut ws);
+                        }
+                    }
+                }
+                if !damp_whole {
+                    let (b1, b2) =
+                        TridiagFactor::pair(&ax, &ay, T::from_f64(self.2.hv_theta * dt), false)?;
+                    let g = (has.then_some(g0.as_slice()), has.then_some(g1.as_slice()));
+                    ops.hv_backward(u, (&b1, &b2), dt, self.2.hv_theta, g, &mut ws);
+                    if let Some(du_s) = du.as_deref_mut() {
+                        if has {
+                            for idx in 0..n {
+                                dg1[idx] = g1[idx] * dt;
+                            }
+                            dg0.fill(T::zero());
+                        }
+                        let dg = (has.then_some(dg0.as_slice()), has.then_some(dg1.as_slice()));
+                        ops.hv_backward(du_s, (&b1, &b2), dt, self.2.hv_theta, dg, &mut ws);
+                    }
+                }
+                if has_jump {
+                    for (v, dv) in u.iter_mut().zip(&jump) {
+                        *v += *dv;
+                    }
+                    if let Some(du_s) = du.as_deref_mut() {
+                        for (v, dv) in du_s.iter_mut().zip(&djump) {
+                            *v += *dv;
+                        }
+                    }
+                    has_jump = false;
+                }
+                if let Some(du_s) = du.as_deref_mut() {
+                    for idx in 0..n {
+                        let vn = u[idx] * inv_exp_ck;
+                        (u[idx], du_s[idx]) = (vn, du_s[idx] * inv_exp_ck - vn * dt);
+                    }
+                } else {
+                    for v in u.iter_mut() {
+                        *v *= inv_exp_ck;
+                    }
                 }
             }
-            if add_imm0
-                && k == 0
-                && (grid.immediate_cash.val() != 0.0
-                    || grid.immediate_cash.has_nonzero_derivative_lanes())
-            {
-                let imm = grid.immediate_cash;
-                for v in u.iter_mut() {
-                    *v += imm;
+            if damp && k > 0 && rs.4[k - 1] && grid.times[k - 1] < grid.times[k] {
+                jump.copy_from_slice(u);
+                if let Some(du_s) = du.as_deref() {
+                    djump.copy_from_slice(du_s);
                 }
-            }
-            if apply_ev {
                 self.apply_exercise_at(
                     grid,
                     k,
-                    u,
-                    du.as_deref_mut(),
-                    &mut rf_l,
+                    &mut jump,
+                    cds.then_some(&mut djump[..]),
                     &mut mw_k,
                     &mut call_eff,
                 )?;
+                if jump.iter().all(|v| v.val() == jump[0].val()) {
+                    u.copy_from_slice(&jump);
+                    if let Some(du_s) = du.as_deref_mut() {
+                        du_s.copy_from_slice(&djump);
+                    }
+                } else {
+                    if grid.single_expiry == Some(k)
+                        && let Some(strike) = grid.call_at_grid[k].or(grid.put_at_grid[k])
+                        && let Some(([w, anchor], [dw, da])) =
+                            self.1
+                                .option_secant(u, du.as_deref(), strike, grid.has_calls)
+                    {
+                        let hold = T::one() - w;
+                        if let Some(ds) = du.as_deref_mut() {
+                            for (d, &v) in ds.iter_mut().zip(u.iter()) {
+                                *d = hold * *d - dw * (v - anchor) + w * da;
+                            }
+                        }
+                        for v in u.iter_mut() {
+                            *v = hold * *v + w * anchor;
+                        }
+                    }
+                    for (v, &base) in jump.iter_mut().zip(u.iter()) {
+                        *v -= base;
+                    }
+                    if let Some(du_s) = du.as_deref() {
+                        for (v, &base) in djump.iter_mut().zip(du_s) {
+                            *v -= base;
+                        }
+                    }
+                    has_jump = true;
+                }
+            } else if apply_ev {
+                self.apply_exercise_at(grid, k, u, du.as_deref_mut(), &mut mw_k, &mut call_eff)?;
             }
             if add_cf
                 && k > rs.0.1
@@ -3005,8 +2474,14 @@ impl<T: Real> PdeContext<'_, T> {
                 Vec::new()
             },
         );
-        let rs = RollbackSpec((m - 1, 0), oas, gamma, (has_src, true, true, true), ran);
-        self.rollback_range(grid, &mut u, compute_ds.then_some(du.as_mut_slice()), &rs)?;
+        let rs = RollbackSpec((m - 1, 0), oas, gamma, (has_src, true, true), ran);
+        self.rollback_range(
+            grid,
+            &mut u,
+            compute_ds.then_some(du.as_mut_slice()),
+            &rs,
+            None,
+        )?;
         let (dirty, d_ds) = (
             self.1.eval_at_origin(&u),
             if compute_ds {
@@ -3102,28 +2577,57 @@ impl<T: Real> StochasticCreditCallableBondEngine<T> {
         credit_curve: Option<&BondCreditCurve<T>>,
         recovery_rate: T,
         extra_dates: &[Date],
+        scheme: SpatialScheme,
     ) -> Res<(ResolvedSsrdBondGrid<T>, CalibratedSsrdPde<T>)> {
         self.model.validate()?;
         self.config.validate()?;
         let t_red = if as_of >= bond.redemption_date {
             0.0
         } else {
-            signed_yf(curve_dc, as_of, bond.redemption_date)?.max(0.0)
+            nonneg_yf(curve_dc, as_of, bond.redemption_date)?
         };
         let max_dt = max_dt_for_m_matrix(&self.model, &self.config, t_red)?;
-        let opts = GridBuildOpts(
-            self.config.steps_per_year,
-            extra_dates,
-            &self.model.rate_vol_times,
-            self.config.smooth_exercise_eps,
-            max_dt,
-            recovery_rate,
-            self.config.recovery_mode,
+        ensure!(
+            fin_nonneg(recovery_rate) && recovery_rate.val() <= 1.0,
+            BadIn("invalid recovery/OAS")
         );
+        let opts = GridBuildOpts {
+            steps_per_year: self.config.steps_per_year,
+            extra_dates,
+            rate_knots: &self.model.rate_vol_times,
+            smooth_eps: self.config.smooth_exercise_eps,
+            max_dt,
+            ..Default::default()
+        };
         let grid =
             build_resolved_ssrd_grid(bond, as_of, reference_curve, curve_dc, credit_curve, opts)?;
-        let cal = calibrate_ssrd_pde(&self.model, &grid, &self.config)?;
+        let cal = calibrate_ssrd_pde(&self.model, &grid, &self.config, scheme)?;
         Ok((grid, cal))
+    }
+
+    // Signed mixed differences and cubic interpolation can undershoot a far wing.
+    // Retry once, discarding the failed tape and preserving the full input contract.
+    fn with_option_bounds<R>(
+        &self,
+        evaluate: impl Fn(&Self, SpatialScheme) -> Res<Option<R>>,
+    ) -> Res<R> {
+        let trial = |engine: &Self, scheme| {
+            TapeScope::rollback_on_err(|| evaluate(engine, scheme).map_err(Some)?.ok_or(None))
+        };
+        match trial(self, SpatialScheme::Centered) {
+            Ok(report) => Ok(report),
+            Err(Some(e)) => Err(e),
+            Err(None) => {
+                let mut refined = self.clone();
+                let standard = StochasticCreditPdeConfig::default();
+                refined.config.nx = (2 * self.config.nx - 1).clamp(standard.nx, MAX_PDE_NX);
+                refined.config.ny = (2 * self.config.ny - 1).clamp(standard.ny, MAX_PDE_NY);
+                refined.config.steps_per_year = (2 * self.config.steps_per_year)
+                    .clamp(standard.steps_per_year, MAX_STEPS_PER_YEAR);
+                trial(&refined, SpatialScheme::Directional)
+                    .map_err(|e| e.unwrap_or(Num("negative option value on refined mesh")))
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3137,8 +2641,8 @@ impl<T: Real> StochasticCreditCallableBondEngine<T> {
         credit_curve: Option<&BondCreditCurve<T>>,
         recovery_rate: T,
     ) -> Res<StochasticCreditBondValuation<T>> {
-        TapeScope::rollback_on_err(|| {
-            let (grid, cal) = self.prepare(
+        self.with_option_bounds(|engine, scheme| {
+            let (grid, cal) = engine.prepare(
                 bond,
                 as_of,
                 reference_curve,
@@ -3146,9 +2650,13 @@ impl<T: Real> StochasticCreditCallableBondEngine<T> {
                 credit_curve,
                 recovery_rate,
                 &[],
+                scheme,
             )?;
-            PdeContext(&self.model, &cal, &self.config, recovery_rate)
-                .price_valuation(&grid, oas_spread)
+            let rep = PdeContext(&engine.model, &cal, &engine.config, recovery_rate)
+                .price_valuation(&grid, oas_spread)?;
+            Ok(rep
+                .option_bounds_hold(bond.notional, cal.signed_expiry)
+                .then_some(rep))
         })
     }
 
@@ -3165,15 +2673,18 @@ impl<T: Real> StochasticCreditCallableBondEngine<T> {
         credit_curve: Option<&BondCreditCurve<T>>,
         recovery_rate: T,
     ) -> Res<T> {
-        TapeScope::rollback_on_err(|| {
+        self.with_option_bounds(|engine, scheme| {
             option.validate()?;
             ensure!(
                 fin_nonneg(recovery_rate) && recovery_rate.val() <= 1.0 && fin(oas_spread),
                 BadIn("invalid recovery/OAS")
             );
-            let t_exp = nonneg_yf(curve_dc, as_of, option.expiry_date)?;
+            ensure!(
+                option.expiry_date >= as_of,
+                BadDate("expiry precedes valuation")
+            );
             let extra = [option.expiry_date];
-            let (grid, cal) = self.prepare(
+            let (grid, cal) = engine.prepare(
                 &option.bond,
                 as_of,
                 reference_curve,
@@ -3181,46 +2692,63 @@ impl<T: Real> StochasticCreditCallableBondEngine<T> {
                 credit_curve,
                 recovery_rate,
                 &extra,
+                scheme,
             )?;
-            let m = grid.times.len();
-            if m <= 1 {
-                return grid.european_option_payoff_at_m1(option, as_of);
+            if cal.signed_expiry {
+                return Ok(None);
             }
-            let k_exp = grid.expiry_index(t_exp)?;
+            let m = grid.times.len();
+            let k_exp = grid.expiry_index(option.expiry_date)?;
             let strike_d = option
                 .strike
                 .to_dirty(option.bond.accrued_interest_at(option.expiry_date)?);
-            let ctx = PdeContext(&self.model, &cal, &self.config, recovery_rate);
+            let ctx = PdeContext(&engine.model, &cal, &engine.config, recovery_rate);
             let (gamma, has_src) =
-                recovery_gamma_and_src(self.config.recovery_mode, recovery_rate, grid.has_credit);
+                recovery_gamma_and_src(engine.config.recovery_mode, recovery_rate, grid.has_credit);
             let mut u = vec![grid.terminal_cash; cal.gx.nodes.len() * cal.gy.nodes.len()];
             let no_ran = vec![false; m - 1];
             let leg1 = RollbackSpec(
                 (m - 1, k_exp),
                 oas_spread,
                 gamma,
-                (has_src, false, true, false),
+                (has_src, false, true),
                 &no_ran,
             );
-            ctx.rollback_range(&grid, &mut u, None, &leg1)?;
-            let val = if k_exp == 0 {
-                // At expiry (zero Leg-2 steps): evaluate smooth bond value at origin before the
-                // payoff kink, including only collapsed-time coupons strictly after `expiry_date`.
-                let v_bond = cal.eval_at_origin(&u) + grid.immediate_cash_after(option.expiry_date);
+            ctx.rollback_range(&grid, &mut u, None, &leg1, None)?;
+            let val = if grid.times[k_exp] == 0. {
+                // No state uncertainty before expiry. Evaluate the kink once at
+                // the origin, then knock out both legs before the exercise date.
+                let v_bond = cal.eval_at_origin(&u);
                 let raw = if option.is_call {
                     v_bond - strike_d
                 } else {
                     strike_d - v_bond
                 };
-                smax(raw, T::zero(), self.config.smooth_exercise_eps)
+                grid.p_ref_grid[k_exp]
+                    * grid.q_surv_grid[k_exp]
+                    * smax(raw, T::zero(), engine.config.smooth_exercise_eps)
             } else {
+                let secant = if engine.config.rannacher_steps > 0
+                    && grid.times[k_exp - 1] < grid.times[k_exp]
+                {
+                    cal.option_secant(&u, None, strike_d, option.is_call)
+                } else {
+                    None
+                };
+                let mut initial_jump = secant.map(|_| Vec::with_capacity(u.len()));
+                let difference = |v: T, k: T| if option.is_call { v - k } else { k - v };
                 for v in &mut u {
-                    let raw = if option.is_call {
-                        *v - strike_d
+                    let payoff = smax(
+                        difference(*v, strike_d),
+                        T::zero(),
+                        engine.config.smooth_exercise_eps,
+                    );
+                    if let (Some(([w, anchor], _)), Some(j)) = (secant, initial_jump.as_mut()) {
+                        *v = difference(*v, anchor) * w;
+                        j.push(payoff - *v);
                     } else {
-                        strike_d - *v
-                    };
-                    *v = smax(raw, T::zero(), self.config.smooth_exercise_eps);
+                        *v = payoff;
+                    }
                 }
                 let mut opt_ran = vec![false; m - 1];
                 opt_ran[k_exp - 1] = true;
@@ -3229,14 +2757,14 @@ impl<T: Real> StochasticCreditCallableBondEngine<T> {
                     (k_exp, 0),
                     oas_spread,
                     leg2_g,
-                    (false, false, false, false),
+                    (false, false, false),
                     &opt_ran,
                 );
-                ctx.rollback_range(&grid, &mut u, None, &leg2)?;
+                ctx.rollback_range(&grid, &mut u, None, &leg2, initial_jump)?;
                 cal.eval_at_origin(&u)
             };
             ensure!(fin(val), Num("non-finite European risky bond option price"));
-            Ok(val)
+            Ok((val.val() >= -OPTION_TOLERANCE * option.bond.notional.val()).then_some(val))
         })
     }
 }
@@ -3252,8 +2780,8 @@ const GL8: [(f64, f64); 8] = [
     (0.960_289_856_497_536_3, 0.101_228_536_290_376_26),
 ];
 
-/// Exact closed-form `LGM1F x CIR++` analytical valuation for a non-callable defaultable bond
-/// at $\rho_{r,\lambda} = 0$ across FRP, FRT, and RMV (reusing [`ql_math::cir_riccati`]).
+/// Zero-correlation `LGM1F x CIR++` valuation for a non-callable defaultable bond
+/// across FRP, FRT, and RMV. FRP integrates the dated recovery leg by Gauss-Legendre quadrature.
 #[allow(clippy::too_many_arguments)]
 pub fn price_stochastic_credit_bond_analytical_zero_corr<
     T: Real,
@@ -3286,69 +2814,28 @@ pub fn price_stochastic_credit_bond_analytical_zero_corr<
             BadIn("invalid recovery/OAS")
         );
 
-        let (t_ref, df_ref, t_cr, q_cr) =
-            resolve_curve_anchors(as_of, reference_curve, curve_dc, credit_curve)?;
-        if as_of >= bond.redemption_date {
+        let opts = GridBuildOpts {
+            steps_per_year: 2,
+            discount_knots: reference_curve.integration_knots(),
+            ..Default::default()
+        };
+        let (points, df_ref, q_ref) =
+            market_grid(bond, as_of, reference_curve, curve_dc, credit_curve, &opts)?;
+        if points.len() <= 1 {
             return Ok(StochasticCreditBondValuation::straight(
                 T::zero(),
                 T::zero(),
             ));
         }
         let accrued = bond.accrued_interest_at(as_of)?;
-        let t_red = signed_yf(curve_dc, as_of, bond.redemption_date)?.max(0.0);
-        let t_cr_red =
-            credit_time_rel_at_day(credit_curve, t_cr, bond.redemption_date.days() as f64)?;
-        let cr_ratio = if t_red > 1e-12 && t_cr_red > 1e-12 {
-            t_cr_red / t_red
-        } else {
-            1.0
+        let discount = |p: GridPoint| {
+            eval_curve_df_rel(reference_curve, df_ref, p.discount).map_err(lgm_error)
         };
-
-        let mut cfs = vec![(t_red, t_cr_red, bond.redemption_amount)];
-        let mut knots = vec![0.0, t_red];
-        knots.extend(credit_curve_knots(credit_curve, t_cr, t_cr_red, t_red));
-        knots.extend(
-            reference_curve
-                .integration_knots()
-                .iter()
-                .map(|&k| k - t_ref)
-                .filter(|&tr| tr > 1e-11 && tr < t_red - 1e-11),
-        );
-        let mut cwin = Vec::with_capacity(bond.coupons.len());
+        let mut cfs = vec![(points.len() - 1, bond.redemption_amount)];
         for c in &bond.coupons {
-            let (ts, te, tp) = (
-                signed_yf(curve_dc, as_of, c.accrual_start)?,
-                signed_yf(curve_dc, as_of, c.accrual_end)?,
-                signed_yf(curve_dc, as_of, c.payment_date)?,
-            );
-            cwin.push((ts, te, tp, c.notional));
             if c.payment_date > as_of {
-                let tp_pos = tp.max(0.0);
-                let t_cr_p =
-                    credit_time_rel_at_day(credit_curve, t_cr, c.payment_date.days() as f64)?;
-                cfs.push((tp_pos, t_cr_p, c.amount));
-                if tp_pos > 1e-11 {
-                    knots.push(tp_pos);
-                }
-            }
-            if c.accrual_end > as_of && te > 1e-11 && te < t_red - 1e-11 {
-                knots.push(te);
-            }
-        }
-        knots.sort_by(f64::total_cmp);
-        knots.dedup_by(|b, a| (*b - *a).abs() <= 1e-11);
-        let mut segs = Vec::with_capacity(knots.len() * 2);
-        for w in knots.windows(2) {
-            let dt = w[1] - w[0];
-            if dt <= 1e-12 {
-                continue;
-            }
-            let n_sub = ((dt / 0.5).ceil() as usize).max(1);
-            for j in 0..n_sub {
-                segs.push((
-                    w[0] + dt * j as f64 / n_sub as f64,
-                    w[0] + dt * (j + 1) as f64 / n_sub as f64,
-                ));
+                let idx = points.partition_point(|p| p.day < f64::from(c.payment_date.days()));
+                cfs.push((idx, c.amount));
             }
         }
 
@@ -3369,16 +2856,11 @@ pub fn price_stochastic_credit_bond_analytical_zero_corr<
                 || credit_curve.is_none()
                 || (model.sigma_lambda.val() == 0.0
                     && !model.sigma_lambda.has_nonzero_derivative_lanes());
-            for &(tj, t_cr_j, cf) in &cfs {
-                let p_rf = eval_curve_df_rel(reference_curve, t_ref, df_ref, tj)?;
-                let q = eval_survival_at_time(credit_curve, t_cr, q_cr, t_cr_j)?;
-                let q_pow = if skip_g
-                    || ((q.val() - 1.0).abs() <= 1e-15 && !q.has_nonzero_derivative_lanes())
-                {
-                    T::one()
-                } else {
-                    q.pow(gamma)
-                };
+            for &(k, cf) in &cfs {
+                let tj = points[k].model;
+                let p_rf = discount(points[k])?;
+                let q = survival(credit_curve, points[k].credit, q_ref)?;
+                let q_pow = if skip_g { T::one() } else { q.pow(gamma) };
                 let conv = if skip_c || tj <= 1e-12 {
                     T::one()
                 } else {
@@ -3410,71 +2892,52 @@ pub fn price_stochastic_credit_bond_analytical_zero_corr<
                 dirty += cf * p_rf * (-oas_spread * tj).exp() * q_pow * conv;
             }
         } else {
-            for &(tj, t_cr_j, cf) in &cfs {
-                let p_rf = eval_curve_df_rel(reference_curve, t_ref, df_ref, tj)?;
-                let q = eval_survival_at_time(credit_curve, t_cr, q_cr, t_cr_j)?;
-                dirty += cf * p_rf * (-oas_spread * tj).exp() * q;
+            for &(k, cf) in &cfs {
+                let p = points[k];
+                let q = survival(credit_curve, p.credit, q_ref)?;
+                dirty += cf * discount(p)? * (-oas_spread * p.model).exp() * q;
             }
             if live_rec && credit_curve.is_some() {
-                if recovery_mode == Rm::RecoveryOfPar {
-                    if segs.is_empty() {
-                        let q_red = eval_survival_at_time(credit_curve, t_cr, q_cr, t_cr_red)?;
-                        dirty += recovery_rate * bond.notional * (T::one() - q_red);
+                let mut qa = T::one();
+                let mut frt = vec![
+                    T::zero();
+                    if recovery_mode == Rm::RecoveryOfTreasury {
+                        points.len()
+                    } else {
+                        0
                     }
-                    for &(a, b) in &segs {
-                        let (qa, qb, dt) = (
-                            eval_survival_at_time(credit_curve, t_cr, q_cr, a * cr_ratio)?,
-                            eval_survival_at_time(credit_curve, t_cr, q_cr, b * cr_ratio)?,
-                            b - a,
-                        );
-                        let h = -(qb / qa).ln() / dt;
-                        if h.val() <= 0.0 && !h.has_nonzero_derivative_lanes() {
-                            continue;
-                        }
-                        let (half, mid, mut acc) = (0.5 * dt, 0.5 * (a + b), T::zero());
-                        for &(gx, gw) in &GL8 {
-                            let t = mid + half * gx;
-                            let df = eval_curve_df_rel(reference_curve, t_ref, df_ref, t)?;
-                            acc +=
-                                df * (-oas_spread * t).exp() * (h * qa * (-h * (t - a)).exp()) * gw;
-                        }
-                        dirty += recovery_rate
-                            * notional_for_time(&cwin, bond.notional, mid)
-                            * acc
-                            * half;
-                    }
-                } else {
-                    let frt_seg = |a: f64, b: f64| -> Res<T> {
-                        let (qa, qb, dt) = (
-                            eval_survival_at_time(credit_curve, t_cr, q_cr, a * cr_ratio)?,
-                            eval_survival_at_time(credit_curve, t_cr, q_cr, b * cr_ratio)?,
-                            b - a,
-                        );
-                        let h = -(qb / qa).ln() / dt;
-                        Ok(h * qa
-                            * (-oas_spread * a).exp()
-                            * (decay_ratio((oas_spread + h) * dt) * dt))
-                    };
-                    let mut seg_c = Vec::with_capacity(segs.len());
-                    for &(a, b) in &segs {
-                        seg_c.push((a, b, frt_seg(a, b)?));
-                    }
-                    for &(tj, t_cr_j, cf) in &cfs {
-                        let p_rf = eval_curve_df_rel(reference_curve, t_ref, df_ref, tj)?;
-                        let mut def_int = T::zero();
-                        if tj <= 1e-11 {
-                            let q = eval_survival_at_time(credit_curve, t_cr, q_cr, t_cr_j)?;
-                            def_int = T::one() - q;
-                        } else {
-                            for &(a, b, c) in &seg_c {
-                                if b <= tj + 1e-11 {
-                                    def_int += c;
-                                } else if a < tj - 1e-11 {
-                                    def_int += frt_seg(a, tj)?;
-                                }
+                ];
+                for (i, pair) in points.windows(2).enumerate() {
+                    let (a, b) = (pair[0], pair[1]);
+                    let qb = survival(credit_curve, b.credit, q_ref)?;
+                    // Parameterize the default integral by fraction of this
+                    // date interval, even if its model duration is zero.
+                    let h = -(qb / qa).ln();
+                    if recovery_mode == Rm::RecoveryOfTreasury {
+                        let decay = decay_ratio(h + oas_spread * (b.model - a.model));
+                        frt[i + 1] = frt[i] + qa * h * (-oas_spread * a.model).exp() * decay;
+                    } else if h.val() > 0. || h.has_nonzero_derivative_lanes() {
+                        // Resolve a concentrated default density within the GL8 panels.
+                        let panels = ((h.val() / 2.).ceil() as usize).max(1);
+                        let mut acc = T::zero();
+                        for j in 0..panels {
+                            for &(gx, gw) in &GL8 {
+                                let f = (j as f64 + 0.5 * (1. + gx)) / (panels as f64);
+                                let p = a.interpolate(b, f);
+                                acc += discount(p)? * (-oas_spread * p.model - h * f).exp() * gw;
                             }
                         }
-                        dirty += cf * p_rf * recovery_rate * def_int;
+                        dirty += recovery_rate
+                            * a.notional(&bond.coupons, bond.notional)
+                            * qa
+                            * h
+                            * (acc * (0.5 / panels as f64));
+                    }
+                    qa = qb;
+                }
+                if !frt.is_empty() {
+                    for &(k, cf) in &cfs {
+                        dirty += cf * discount(points[k])? * recovery_rate * frt[k];
                     }
                 }
             }
@@ -3515,7 +2978,7 @@ fn frozen_solve_s<T: Real, U: Real>(
 }
 
 /// Solve for the Option-Adjusted Spread (`OAS`) matching `target_price` (`Clean` or `Dirty`)
-/// via bracketed Brent + Newton polish + exact 1st-/2nd-order IFT lifting ([`ql_ad::try_ift_lift_1d`]),
+/// via bracketed Brent, Newton polishing and implicit differentiation,
 /// returning `OAD`, `OAC`, `CS01`, credit-spread duration/convexity, and embedded call/put values.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_stochastic_credit_bond_oas<T: Real, C: YieldTermStructure<T> + ?Sized>(
@@ -3529,7 +2992,7 @@ pub fn solve_stochastic_credit_bond_oas<T: Real, C: YieldTermStructure<T> + ?Siz
     target_price: LgmCallPutPriceQuote<T>,
     spread_bracket: (f64, f64),
 ) -> Res<StochasticCreditBondOasReport<T>> {
-    TapeScope::rollback_on_err(|| {
+    engine.with_option_bounds(|engine, scheme| {
         let (lo, hi) = spread_bracket;
         let ok_in = lo.is_finite()
             && hi.is_finite()
@@ -3549,9 +3012,10 @@ pub fn solve_stochastic_credit_bond_oas<T: Real, C: YieldTermStructure<T> + ?Siz
             credit_curve,
             recovery_rate,
             &[],
+            scheme,
         )?;
         ensure!(
-            grid_t.times.len() > 1,
+            grid_t.times.last().is_some_and(|&t| t > 0.),
             BadIn("bond has no future cashflows")
         );
         let target_dirty_t = target_price.to_dirty(grid_t.accrued_as_of);
@@ -3574,46 +3038,44 @@ pub fn solve_stochastic_credit_bond_oas<T: Real, C: YieldTermStructure<T> + ?Siz
             !(f_lo == 0.0 && f_hi == 0.0),
             OasErr("flat OAS objective on bracket")
         );
-        ensure!(f_lo * f_hi <= 0.0, OasErr("target price not bracketed"));
-
-        let mut s_star = if f_lo == 0.0 {
-            lo
-        } else if f_hi == 0.0 {
-            hi
-        } else {
-            let mut err = None;
-            let root = brent_solve(
-                |s| {
-                    if s == lo {
-                        f_lo
-                    } else if s == hi {
-                        f_hi
-                    } else {
-                        eval_f(s).map_or_else(
-                            |e| {
-                                err = Some(e);
-                                f64::NAN
-                            },
-                            |v| v - tgt_f,
-                        )
+        if f_lo != 0. && f_hi != 0. && f_lo.signum() == f_hi.signum() {
+            // A quote from price() can lie just outside the coarse bracket
+            // when an endpoint has triggered the option-bound retry.
+            if scheme == SpatialScheme::Centered && (g_f.has_calls || g_f.has_puts) {
+                for s in [lo, hi] {
+                    if !ctx_f
+                        .price_valuation(&g_f, s)?
+                        .option_bounds_hold(bond.notional.val(), c_f.signed_expiry)
+                    {
+                        return Ok(None);
                     }
-                },
-                lo,
-                hi,
-                4.0 * f64::EPSILON,
-                128,
-            )?;
-            if let Some(e) = err {
-                return Err(e);
+                }
             }
-            root
-        };
+            return Err(OasErr("target price not bracketed"));
+        }
+
+        let mut s_star = try_brent_solve(
+            |s| {
+                if s == lo {
+                    Ok(f_lo)
+                } else if s == hi {
+                    Ok(f_hi)
+                } else {
+                    eval_f(s).map(|v| v - tgt_f)
+                }
+            },
+            lo,
+            hi,
+            4. * f64::EPSILON,
+            128,
+            StochasticCreditBondError::Math,
+        )?;
 
         let (mut best_s, mut best_abs_res, mut best_slope) = (s_star, f64::INFINITY, 0.0);
         for iter in 0..4 {
             let (v, slope) = ctx_f.solve_bond(&g_f, s_star, true, &ran)?;
             ensure!(
-                slope.is_finite() && slope.abs() > 1e-16 * tgt_f.max(1.0),
+                slope.is_finite() && slope.abs() / tgt_f > 1e-16,
                 OasErr("singular OAS slope")
             );
             let resid = v - tgt_f;
@@ -3621,9 +3083,7 @@ pub fn solve_stochastic_credit_bond_oas<T: Real, C: YieldTermStructure<T> + ?Siz
                 (best_s, best_abs_res, best_slope) = (s_star, resid.abs(), slope);
             }
             let cand = s_star - resid / slope;
-            if iter == 3
-                || resid.abs() <= 4.0 * f64::EPSILON * tgt_f.max(1.0)
-                || !(lo..=hi).contains(&cand)
+            if iter == 3 || resid.abs() / tgt_f <= 4.0 * f64::EPSILON || !(lo..=hi).contains(&cand)
             {
                 break;
             }
@@ -3644,19 +3104,23 @@ pub fn solve_stochastic_credit_bond_oas<T: Real, C: YieldTermStructure<T> + ?Siz
             (T::from_f64(dp_ds_f), 0.0)
         };
 
-        let oas =
-            try_ift_lift_1d(s_star, |_| val_t - target_dirty_t, f_x, f_ss).map_err(
-                |e| match e {
-                    ql_ad::AdError::SingularJacobian => OasErr("singular OAS Jacobian"),
-                    ql_ad::AdError::NonFiniteJacobian => Num("non-finite lifted OAS"),
-                },
-            )?;
+        let oas = ql_instruments::try_lift_cashflow_rate(
+            s_star,
+            || (val_t - target_dirty_t) / tgt_f,
+            f_x / tgt_f,
+            f_ss / tgt_f,
+            |s| Ok((ctx_t.solve_bond(&grid_t, s, false, &ran)?.0 - target_dirty_t) / tgt_f),
+            |e| match e {
+                ql_ad::AdError::SingularJacobian => OasErr("singular OAS Jacobian"),
+                ql_ad::AdError::NonFiniteJacobian => Num("non-finite lifted OAS"),
+            },
+        )?;
         ensure!(fin(oas), Num("non-finite lifted OAS"));
 
         let rep = ctx_t.price_valuation(&grid_t, oas)?;
         let repricing_error = (rep.dirty_npv.val() - tgt_f).abs();
         ensure!(
-            repricing_error <= 1e-9 * tgt_f.max(1.0),
+            repricing_error / tgt_f <= 1e-9,
             OasErr("OAS repricing residual exceeded tolerance")
         );
 
@@ -3698,7 +3162,7 @@ pub fn solve_stochastic_credit_bond_oas<T: Real, C: YieldTermStructure<T> + ?Siz
             Num("non-finite OAS risk metrics")
         );
 
-        Ok(StochasticCreditBondOasReport {
+        let quote = StochasticCreditBondOasReport {
             oas,
             dirty_npv: rep.dirty_npv,
             clean_npv: rep.clean_npv,
@@ -3713,7 +3177,10 @@ pub fn solve_stochastic_credit_bond_oas<T: Real, C: YieldTermStructure<T> + ?Siz
             credit_spread_duration,
             credit_spread_convexity,
             repricing_error,
-        })
+        };
+        Ok(rep
+            .option_bounds_hold(bond.notional, cal_t.signed_expiry)
+            .then_some(quote))
     })
 }
 
@@ -3850,14 +3317,15 @@ impl<'a> McRunner<'a> {
             for k in 0..m - 1 {
                 let pi =
                     model.cir_integrated_shift_at(grid.times[k + 1], grid.q_surv_grid[k + 1])?;
-                psi.push((pi - prev) / (grid.times[k + 1] - grid.times[k]));
+                let dt = grid.times[k + 1] - grid.times[k];
+                psi.push(if dt > 0. { (pi - prev) / dt } else { 0. });
                 prev = pi;
             }
             psi
         } else {
             let mut cal_cfg = cfg.calibration_pde_config;
             cal_cfg.calibration_mode = SurvivalCalibrationMode::ForwardFokkerPlanck;
-            calibrate_ssrd_pde(model, grid, &cal_cfg)?.psi_bar
+            calibrate_ssrd_pde(model, grid, &cal_cfg, SpatialScheme::Centered)?.psi_bar
         };
         let kr = model.kappa_r;
         let steps = (0..m - 1)
@@ -3885,7 +3353,11 @@ impl<'a> McRunner<'a> {
                     c,
                     sb,
                     phi_dt,
-                    psi_bar[k] * dt,
+                    if dt > 0. {
+                        psi_bar[k] * dt
+                    } else {
+                        -(grid.q_surv_grid[k + 1] / grid.q_surv_grid[k]).ln()
+                    },
                 ]
             })
             .collect();
@@ -3980,9 +3452,15 @@ impl<'a> McRunner<'a> {
         let (mut x, mut y, mut ir, mut il, mut w_exp, mut xe, mut ye) =
             (0.0, self.model.y0, 0.0, 0.0, 1.0, 0.0, self.model.y0);
         let (mut irr, mut ilr, mut drp, mut srp, mut y_cont) = (0.0, 0.0, 1.0, 1.0, 0.0);
+        let mut draw = 0_u32;
         for (k, st) in self.steps.iter().enumerate() {
-            let (x_n, y_n, dr_s, dl_s) =
-                self.step_state(st, x, y, rng.normal4(pid, k as u32), sign);
+            let (x_n, y_n, dr_s, dl_s) = if st[0] == 0. {
+                (x, y, st[6], st[7])
+            } else {
+                let state = self.step_state(st, x, y, rng.normal4(pid, draw), sign);
+                draw += 1;
+                state
+            };
             if k < k_exp {
                 (ir, il) = (ir + dr_s, il + dl_s);
                 if k + 1 == k_exp {
@@ -4054,18 +3532,16 @@ fn mc_prepare<C: YieldTermStructure<f64> + ?Sized>(
     let t_red = if m.0 >= bond.redemption_date {
         0.0
     } else {
-        signed_yf(m.2, m.0, bond.redemption_date)?.max(0.0)
+        nonneg_yf(m.2, m.0, bond.redemption_date)?
     };
     let max_dt = max_dt_for_m_matrix(model, &config.calibration_pde_config, t_red)?;
-    let opts = GridBuildOpts(
-        config.steps_per_year,
+    let opts = GridBuildOpts {
+        steps_per_year: config.steps_per_year,
         extra_dates,
-        &model.rate_vol_times,
-        None,
+        rate_knots: &model.rate_vol_times,
         max_dt,
-        m.5,
-        config.recovery_mode,
-    );
+        ..Default::default()
+    };
     let grid = build_resolved_ssrd_grid(bond, m.0, m.1, m.2, m.3, opts)?;
     ensure!(
         config
@@ -4115,7 +3591,7 @@ pub fn price_stochastic_credit_bond_mc<C: YieldTermStructure<f64> + ?Sized>(
     let (mc_mean, standard_error) = mc_antithetic_estimate(config.num_paths, |pid, sign| {
         runner.sim_split_path(&rng, pid, sign, 0).3
     })?;
-    let dirty_npv = mc_mean + grid.immediate_cash;
+    let dirty_npv = mc_mean;
     Ok(StochasticCreditMcValuation {
         dirty_npv,
         clean_npv: dirty_npv - grid.accrued_as_of,
@@ -4180,7 +3656,10 @@ pub fn price_stochastic_credit_bond_option_mc<C: YieldTermStructure<f64> + ?Size
     config: &StochasticCreditMcConfig,
 ) -> Res<StochasticCreditMcValuation> {
     option.validate()?;
-    let t_exp = nonneg_yf(curve_dc, as_of, option.expiry_date)?;
+    ensure!(
+        option.expiry_date >= as_of,
+        BadDate("expiry precedes valuation")
+    );
     let extra = [option.expiry_date];
     let mkt = McMarket(
         as_of,
@@ -4191,37 +3670,30 @@ pub fn price_stochastic_credit_bond_option_mc<C: YieldTermStructure<f64> + ?Size
         recovery_rate,
     );
     let grid = mc_prepare(model, &option.bond, &mkt, config, &extra)?;
-    if grid.times.len() <= 1 {
-        let payoff = grid.european_option_payoff_at_m1(option, as_of)?;
-        return Ok(StochasticCreditMcValuation {
-            dirty_npv: payoff,
-            clean_npv: payoff,
-            accrued_interest: 0.0,
-            standard_error: 0.0,
-            num_paths: config.num_paths,
-        });
-    }
-    let k_exp = grid.expiry_index(t_exp)?;
+    let k_exp = grid.expiry_index(option.expiry_date)?;
     let strike_d = option
         .strike
         .to_dirty(option.bond.accrued_interest_at(option.expiry_date)?);
     let runner = McRunner::build(model, &grid, oas_spread, recovery_rate, config)?;
-    if k_exp == 0 {
+    if grid.times[k_exp] == 0. {
         let price_rng = PhiloxRng::new(config.seed);
         let (mc_bond, se) = mc_antithetic_estimate(config.num_paths, |pid, sign| {
-            runner.sim_split_path(&price_rng, pid, sign, 0).3
+            runner.sim_split_path(&price_rng, pid, sign, k_exp).3
         })?;
-        let bond_val = mc_bond + grid.immediate_cash_after(option.expiry_date);
+        let expiry_weight = grid.p_ref_grid[k_exp] * grid.q_surv_grid[k_exp];
+        let bond_val = mc_bond;
         let payoff = if option.is_call {
             (bond_val - strike_d).max(0.0)
         } else {
             (strike_d - bond_val).max(0.0)
         };
+        let payoff = payoff * expiry_weight;
+        ensure!(payoff.is_finite(), Num("non-finite option price"));
         return Ok(StochasticCreditMcValuation {
             dirty_npv: payoff,
             clean_npv: payoff,
             accrued_interest: 0.0,
-            standard_error: se,
+            standard_error: se * expiry_weight,
             num_paths: config.num_paths,
         });
     }

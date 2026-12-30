@@ -1,13 +1,16 @@
-//! Extended 1D root-finders with `try_ift_lift_1d` AD wrappers and unconstrained /
+//! Extended 1D root-finders with implicit AD wrappers and unconstrained /
 //! box-constrained gradient & global metaheuristic optimizers matching QuantLib
 //! `ql/math/solvers1d` and `ql/math/optimization`.
+//! Bracketed AD callbacks must preserve root derivatives on narrow intervals,
+//! as described by [`crate::brent_solve_ad`].
 
 use crate::optimization::{box_wolfe_line_search, dot_slice, projected_grad_inf};
 use crate::philox::PhiloxRng;
 use crate::solvers::{
-    MathError, RootBracket, checked_bracket, lift_scaled_root, root_tolerance, solve_root_detached,
+    MathError, RootBracket, checked_bracket, lift_scaled_root, root_error, root_tolerance,
+    scalar_trials, solve_root_detached,
 };
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff, TapeScope, sum_products};
 use std::fmt;
 
 // ============================================================================
@@ -16,12 +19,13 @@ use std::fmt;
 
 /// Bracketed bisection 1D solver matching `QuantLib::Bisection`.
 pub fn bisection_solve<F: FnMut(f64) -> f64>(
-    mut f: F,
+    f: F,
     a: f64,
     b: f64,
     tol: f64,
     max_iter: usize,
 ) -> Result<f64, MathError> {
+    let mut f = scalar_trials(f);
     let (mut root, mut hi) = match checked_bracket(&mut f, a, b, tol)? {
         RootBracket::Exact(x) => return Ok(x),
         RootBracket::OppositeSigns(fa, _) if fa < 0.0 => (a, b),
@@ -84,12 +88,13 @@ fn secant_point(x: f64, fx: f64, y: f64, fy: f64) -> Result<f64, MathError> {
 /// Bracketed false-position (regula falsi) 1D solver matching `QuantLib::FalsePosition`
 /// with Illinois anti-stagnation scaling when one endpoint stays fixed repeatedly.
 pub fn false_position_solve<F: FnMut(f64) -> f64>(
-    mut f: F,
+    f: F,
     a: f64,
     b: f64,
     tol: f64,
     max_iter: usize,
 ) -> Result<f64, MathError> {
+    let mut f = scalar_trials(f);
     let (mut xl, mut fl, mut xh, mut fh) = match checked_bracket(&mut f, a, b, tol)? {
         RootBracket::Exact(x) => return Ok(x),
         RootBracket::OppositeSigns(fa, fb) if fa < 0.0 => (a, fa, b, fb),
@@ -133,12 +138,13 @@ pub fn false_position_solve<F: FnMut(f64) -> f64>(
 
 /// Two-point secant 1D solver matching `QuantLib::Secant`.
 pub fn secant_solve<F: FnMut(f64) -> f64>(
-    mut f: F,
+    f: F,
     x0: f64,
     x1: f64,
     tol: f64,
     max_iter: usize,
 ) -> Result<f64, MathError> {
+    let mut f = scalar_trials(f);
     if !x0.is_finite() || !x1.is_finite() || !tol.is_finite() || tol < 0.0 {
         return Err(MathError::NotBracketed);
     }
@@ -198,12 +204,13 @@ pub fn secant_solve<F: FnMut(f64) -> f64>(
 
 /// Ridders' exponential false-position 1D solver matching `QuantLib::Ridder`.
 pub fn ridder_solve<F: FnMut(f64) -> f64>(
-    mut f: F,
+    f: F,
     a: f64,
     b: f64,
     tol: f64,
     max_iter: usize,
 ) -> Result<f64, MathError> {
+    let mut f = scalar_trials(f);
     let (mut x_min, mut fx_min, mut x_max, mut fx_max) = match checked_bracket(&mut f, a, b, tol)? {
         RootBracket::Exact(x) => return Ok(x),
         RootBracket::OppositeSigns(fa, fb) if a <= b => (a, fa, b, fb),
@@ -225,9 +232,12 @@ pub fn ridder_solve<F: FnMut(f64) -> f64>(
         let fh_s = fx_max / scale;
         let s = (fm_s * fm_s - fl_s * fh_s).sqrt();
         let sign = if fx_min >= fx_max { 1.0 } else { -1.0 };
-        // Bisect when the scaled radicand underflows or interpolation stalls.
+        // A good endpoint can round directly back to itself. Sample just
+        // inside the bracket and verify the sign before accepting a root.
         let candidate = if s > 0.0 {
-            x_mid + (x_mid - x_min) * (sign * fm_s / s)
+            let trial = x_mid + (x_mid - x_min) * (sign * fm_s / s);
+            let margin = root_tolerance(trial, tol) * 0.5;
+            trial.clamp((x_min + margin).min(x_mid), (x_max - margin).max(x_mid))
         } else {
             x_mid
         };
@@ -274,13 +284,14 @@ pub fn ridder_solve<F: FnMut(f64) -> f64>(
 /// Safeguarded bracketed Newton–Raphson 1D solver with explicit initial guess in `[a, b]`,
 /// matching `QuantLib::NewtonSafe`.
 pub fn newton_safe_solve_with_guess<F: FnMut(f64) -> (f64, f64)>(
-    mut f: F,
+    f: F,
     a: f64,
     b: f64,
     guess: f64,
     tol: f64,
     max_iter: usize,
 ) -> Result<f64, MathError> {
+    let mut f = scalar_trials(f);
     if !a.is_finite() || !b.is_finite() || !guess.is_finite() || !tol.is_finite() || tol < 0.0 {
         return Err(MathError::NotBracketed);
     }
@@ -377,10 +388,139 @@ pub fn newton_safe_solve<F: FnMut(f64) -> (f64, f64)>(
     newton_safe_solve_with_guess(f, a, b, mid, tol, max_iter)
 }
 
+struct RootStencil {
+    root: f64,
+    lo: f64,
+    hi: f64,
+}
+
+impl RootStencil {
+    fn new(root: f64, a: f64, b: f64) -> Self {
+        let (mut lo, mut hi) = (a.min(b), a.max(b));
+        // A single supplied root has historically used a right-hand stencil.
+        if lo == hi {
+            if root < f64::MAX {
+                hi = f64::MAX;
+            } else {
+                lo = f64::MIN;
+            }
+        }
+        Self { root, lo, hi }
+    }
+
+    fn local_step(&self) -> f64 {
+        let distance = (self.root - self.lo).min(self.hi - self.root);
+        if distance > 0. {
+            (0.01 * distance).max(4. * f64::EPSILON * self.root.abs())
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    fn step(&self, relative: f64) -> f64 {
+        let x = self.root.abs();
+        (relative * (1. + x))
+            .min(self.local_step().max(relative * x))
+            .min(0.25 * (self.hi - self.lo))
+    }
+
+    fn narrow_for_curvature(&self) -> bool {
+        0.25 * (self.hi - self.lo) < 1e-4 * (1. + self.root.abs())
+    }
+
+    // Keep a useful step near either bound by sampling into the bracket.
+    fn points(&self, h: f64) -> [f64; 3] {
+        let Self { root, lo, hi } = *self;
+        let left = (root - h).min(root.next_down());
+        let right = (root + h).max(root.next_up());
+        if left < lo && right < hi {
+            [root, right, (root + 2. * h).max(right.next_up()).min(hi)]
+        } else if right > hi && left > lo {
+            [(root - 2. * h).min(left.next_down()).max(lo), left, root]
+        } else {
+            [left.max(lo), root, right.min(hi)]
+        }
+    }
+}
+
+// Differentiate the interpolating quadratic using the actual rounded coordinates.
+fn quadratic_derivatives<T: Real>(root: f64, [a, b, c]: [f64; 3], [fa, fb, fc]: [T; 3]) -> (T, T) {
+    let left = (fb - fa) / (b - a);
+    let right = (fc - fb) / (c - b);
+    let curvature = (right - left) / (c - a);
+    (left + curvature * ((root - a) + (root - b)), curvature * 2.)
+}
+
+// When rounded probes coincide, two slope checks can sample the same
+// abscissae. Use an independent root seed where the AD type supports one.
+trait RootSlope: Real {
+    fn seeded_slope(s: &RootStencil, f: &mut impl FnMut(Self) -> Self) -> Option<f64>;
+}
+
+impl<T: Real> RootSlope for T {
+    default fn seeded_slope(_: &RootStencil, _: &mut impl FnMut(Self) -> Self) -> Option<f64> {
+        None
+    }
+}
+
+fn forward_slope<T: Real, V: Real>(
+    s: &RootStencil,
+    f: &mut impl FnMut(T) -> T,
+    lane: impl Fn(&mut T) -> Option<&mut V>,
+) -> Option<f64> {
+    let mut x = T::from_f64(s.root);
+    let mut residual = f(x);
+    let baseline = lane(&mut residual)?.val();
+    let mut seed = 1.;
+    if baseline != 0. {
+        // Balance the root seed against an existing parameter sensitivity.
+        // A unit perturbation could be lost entirely in their sum.
+        let edge = if s.root - s.lo > s.hi - s.root {
+            s.lo
+        } else {
+            s.hi
+        };
+        let secant = (f(T::from_f64(edge)).val() - residual.val()) / (edge - s.root);
+        let estimate = -baseline / secant;
+        if estimate.is_finite() && estimate != 0. {
+            seed = estimate;
+        }
+    }
+    *lane(&mut x)? = V::from_f64(seed);
+    Some((lane(&mut f(x))?.val() - baseline) / seed)
+}
+
+impl<const N: usize> RootSlope for ql_ad::Dual<N> {
+    fn seeded_slope(s: &RootStencil, f: &mut impl FnMut(Self) -> Self) -> Option<f64> {
+        forward_slope(s, f, |x| x.d.first_mut())
+    }
+}
+
+impl<const N: usize> RootSlope for ql_ad::Dual2<N> {
+    fn seeded_slope(s: &RootStencil, f: &mut impl FnMut(Self) -> Self) -> Option<f64> {
+        // A pure second-order input seed is multiplied by f_x alone.
+        forward_slope(s, f, |x| x.d2.first_mut()?.first_mut())
+    }
+}
+
+impl<T: Real, const D2: bool> RootSlope for ql_ad::Jet1<T, D2> {
+    fn seeded_slope(s: &RootStencil, f: &mut impl FnMut(Self) -> Self) -> Option<f64> {
+        forward_slope(s, f, |x| Some(&mut x.dv))
+    }
+}
+
+impl RootSlope for ql_ad::TapeVar {
+    fn seeded_slope(s: &RootStencil, f: &mut impl FnMut(Self) -> Self) -> Option<f64> {
+        let x = ql_ad::TapeScope::try_with_active(|t| t.input(s.root))?;
+        ql_ad::TapeScope::try_gradient_from(f(x))?
+            .try_gradient(x)
+            .ok()
+    }
+}
+
 pub(crate) fn lift_scalar_root_with_stencil<T, F, S>(
     mut f: F,
-    bound_lo: Option<f64>,
-    bound_hi: Option<f64>,
+    bounds: Option<(f64, f64)>,
     solve_primal: S,
 ) -> Result<T, MathError>
 where
@@ -391,71 +531,102 @@ where
     ql_ad::TapeScope::rollback_on_err(|| {
         let recording = ql_ad::TapeScope::try_with_active(|_| ()).is_some();
         let root = solve_root_detached(&mut f, solve_primal)?;
+        let (a, b) = bounds.unwrap_or((f64::MIN, f64::MAX));
+        let stencil = RootStencil::new(root, a, b);
+        if stencil.lo.next_up() == stencil.hi {
+            // Only two distinct samples exist. A curvature is unidentifiable.
+            if T::needs_second_order() {
+                return Err(MathError::Singular);
+            }
+            let fa = f(T::from_f64(stencil.lo));
+            let fb = f(T::from_f64(stencil.hi));
+            let fx = (fb - fa) / (stencil.hi - stencil.lo);
+            return lift_scaled_root(root, f, fx, 0.);
+        }
+        // A small interval amplifies second-difference roundoff. Nested
+        // tangents can also require terms beyond the local quadratic.
+        if stencil.narrow_for_curvature() || T::has_nested_derivatives() {
+            let mut valid = true;
+            let slope = ql_ad::TapeScope::probe(|| {
+                T::seeded_slope(&stencil, &mut |x| {
+                    let y = f(x);
+                    valid &= y.all_lanes_finite();
+                    y
+                })
+            });
+            if !valid {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            if let Some(slope) = slope {
+                return ql_ad::try_ift_lift_1d_iterated(root, slope, f).map_err(root_error);
+            }
+        }
 
-        let derivatives =
-            |f: &mut F, h_nom: f64, detach_tape: bool| -> Result<(T, f64), MathError> {
-                let mut h = h_nom;
-                if let (Some(lo), Some(hi)) = (bound_lo, bound_hi) {
-                    let span = hi - lo;
-                    if span > 0.0 {
-                        h = h.min(0.25 * span);
-                    }
-                    if root > lo && root < hi {
-                        h = h.min(0.01 * (root - lo).min(hi - root));
-                    }
-                }
-                let mut points = match (bound_lo, bound_hi) {
-                    (Some(lo), _) if root == lo => (root, root + h, root + 2.0 * h),
-                    (_, Some(hi)) if root == hi => (root - 2.0 * h, root - h, root),
-                    _ => (root - h, root, root + h),
+        enum Estimate {
+            Slope,
+            Secant,
+            Curvature,
+            RecordedSlope,
+        }
+        let derivatives = |f: &mut F, h: f64, estimate: Estimate| -> Result<(T, f64), MathError> {
+            let points @ [x0, x1, x2] = stencil.points(h);
+            let mut sample = |x| {
+                let mut checked = || {
+                    let y = f(T::from_f64(x));
+                    y.all_lanes_finite()
+                        .then_some(y)
+                        .ok_or(MathError::NonFiniteEvaluation)
                 };
-                if points.0 == points.1 || points.1 == points.2 {
-                    points = match (bound_lo, bound_hi) {
-                        (Some(lo), _) if root == lo => {
-                            let x1 = root.next_up();
-                            (root, x1, x1.next_up())
-                        }
-                        (_, Some(hi)) if root == hi => {
-                            let x1 = root.next_down();
-                            (x1.next_down(), x1, root)
-                        }
-                        _ => (root.next_down(), root, root.next_up()),
-                    };
+                if recording && !matches!(estimate, Estimate::RecordedSlope) {
+                    ql_ad::TapeScope::probe(|| checked().map(|y| T::from_f64(y.val())))
+                } else {
+                    checked()
                 }
-                let (x0, x1, x2) = points;
-                if x0 == x1 || x1 == x2 || !x0.is_finite() || !x1.is_finite() || !x2.is_finite() {
-                    return Err(MathError::NonFiniteEvaluation);
-                }
-                let mut sample = |x| {
-                    let mut checked = || {
-                        let y = f(T::from_f64(x));
-                        y.all_lanes_finite()
-                            .then_some(y)
-                            .ok_or(MathError::NonFiniteEvaluation)
-                    };
-                    if recording && detach_tape {
-                        ql_ad::TapeScope::probe(|| checked().map(|y| T::from_f64(y.val())))
-                    } else {
-                        checked()
-                    }
-                };
-                let f0 = sample(x0)?;
-                let f1 = sample(x1)?;
-                let f2 = sample(x2)?;
-                let left = (f1 - f0) / (x1 - x0);
-                let right = (f2 - f1) / (x2 - x1);
-                let curvature = (right - left) / (x2 - x0);
-                let slope = left + curvature * (2.0 * root - x0 - x1);
-                let curvature2 = curvature * 2.0;
-                if !slope.all_lanes_finite() || !curvature2.all_lanes_finite() {
-                    return Err(MathError::NonFiniteEvaluation);
-                }
-                Ok((slope, curvature2.val()))
             };
+            let f0 = sample(x0)?;
+            let f1 = sample(x1)?;
+            let f2 = sample(x2)?;
+            if matches!(estimate, Estimate::Secant) {
+                return Ok(((f2 - f0) / (x2 - x0), 0.));
+            }
+            let (slope, curvature) = quadratic_derivatives(root, points, [f0, f1, f2]);
+            if !slope.all_lanes_finite() || !curvature.all_lanes_finite() {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            let mut fxx = curvature.val();
+            if matches!(estimate, Estimate::Curvature) && x1 != root {
+                // A one-sided second difference has a first-order bias.
+                // Cancel its cubic term with one more interior sample.
+                let mid = root.midpoint(x1);
+                if mid != root && mid != x1 {
+                    let (far, fr) = if root == x0 { (x2, f0) } else { (x0, f2) };
+                    let (_, finer) = quadratic_derivatives(
+                        root,
+                        [root, mid, x1],
+                        [fr.val(), sample(mid)?.val(), f1.val()],
+                    );
+                    fxx += (finer - fxx) * (((x1 - root) + (far - root)) / (far - mid));
+                }
+            }
+            Ok((slope, fxx))
+        };
 
-        let h = 1e-7 * (1.0 + root.abs());
-        let (fx_detached, _) = derivatives(&mut f, h, true)?;
-        let (fx_half, _) = derivatives(&mut f, 0.5 * h, true)?;
+        let mut h = stencil.step(1e-7);
+        let (mut fx_detached, mut curvature) = derivatives(&mut f, h, Estimate::Slope)?;
+        // A genuine domain boundary (e.g. sqrt(x - a)) may make the
+        // derivative vary rapidly even on the scale of the slope probes.
+        let local = stencil.local_step();
+        if local < h && h * curvature.abs() > 0.01 * fx_detached.val().abs() {
+            h = local;
+            (fx_detached, curvature) = derivatives(&mut f, h, Estimate::Slope)?;
+        }
+        // Halve the step after bounding it so the two slope checks stay distinct.
+        let check = if stencil.points(h) == stencil.points(0.5 * h) {
+            Estimate::Secant
+        } else {
+            Estimate::Slope
+        };
+        let (fx_half, _) = derivatives(&mut f, 0.5 * h, check)?;
         let scale = fx_detached.val().abs();
         if !fx_detached.val().is_finite()
             || scale == 0.0
@@ -464,12 +635,15 @@ where
         {
             return Err(MathError::Singular);
         }
-        let (_, fxx) = derivatives(&mut f, 1e-4 * (1.0 + root.abs()), true)?;
+        let h2 = stencil
+            .step(1e-4)
+            .min(local.max(0.001 * (scale / curvature.abs())));
+        let (_, fxx) = derivatives(&mut f, h2, Estimate::Curvature)?;
         if !fxx.is_finite() {
             return Err(MathError::Singular);
         }
         let fx = if recording {
-            derivatives(&mut f, h, false)?.0
+            derivatives(&mut f, h, Estimate::RecordedSlope)?.0
         } else {
             fx_detached
         };
@@ -477,7 +651,7 @@ where
     })
 }
 
-/// Checked AD-lifted bisection solver via [`ql_ad::try_ift_lift_1d`].
+/// Checked AD-lifted bisection solver.
 pub fn try_bisection_solve_ad<T: Real, F: FnMut(T) -> T>(
     f: F,
     a: f64,
@@ -485,14 +659,12 @@ pub fn try_bisection_solve_ad<T: Real, F: FnMut(T) -> T>(
     tol: f64,
     max_iter: usize,
 ) -> Result<T, MathError> {
-    let lo = a.min(b);
-    let hi = a.max(b);
-    lift_scalar_root_with_stencil(f, Some(lo), Some(hi), |fp| {
+    lift_scalar_root_with_stencil(f, Some((a, b)), |fp| {
         bisection_solve(fp, a, b, tol, max_iter)
     })
 }
 
-/// Checked AD-lifted false-position solver via [`ql_ad::try_ift_lift_1d`].
+/// Checked AD-lifted false-position solver.
 pub fn try_false_position_solve_ad<T: Real, F: FnMut(T) -> T>(
     f: F,
     a: f64,
@@ -500,9 +672,7 @@ pub fn try_false_position_solve_ad<T: Real, F: FnMut(T) -> T>(
     tol: f64,
     max_iter: usize,
 ) -> Result<T, MathError> {
-    let lo = a.min(b);
-    let hi = a.max(b);
-    lift_scalar_root_with_stencil(f, Some(lo), Some(hi), |fp| {
+    lift_scalar_root_with_stencil(f, Some((a, b)), |fp| {
         false_position_solve(fp, a, b, tol, max_iter)
     })
 }
@@ -515,10 +685,10 @@ pub fn try_secant_solve_ad<T: Real, F: FnMut(T) -> T>(
     tol: f64,
     max_iter: usize,
 ) -> Result<T, MathError> {
-    lift_scalar_root_with_stencil(f, None, None, |fp| secant_solve(fp, x0, x1, tol, max_iter))
+    lift_scalar_root_with_stencil(f, None, |fp| secant_solve(fp, x0, x1, tol, max_iter))
 }
 
-/// Checked AD-lifted Ridders' solver via [`ql_ad::try_ift_lift_1d`].
+/// Checked AD-lifted Ridders' solver.
 pub fn try_ridder_solve_ad<T: Real, F: FnMut(T) -> T>(
     f: F,
     a: f64,
@@ -526,14 +696,10 @@ pub fn try_ridder_solve_ad<T: Real, F: FnMut(T) -> T>(
     tol: f64,
     max_iter: usize,
 ) -> Result<T, MathError> {
-    let lo = a.min(b);
-    let hi = a.max(b);
-    lift_scalar_root_with_stencil(f, Some(lo), Some(hi), |fp| {
-        ridder_solve(fp, a, b, tol, max_iter)
-    })
+    lift_scalar_root_with_stencil(f, Some((a, b)), |fp| ridder_solve(fp, a, b, tol, max_iter))
 }
 
-/// Checked AD-lifted safeguarded Newton–Raphson solver via [`ql_ad::try_ift_lift_1d`],
+/// Checked AD-lifted safeguarded Newton–Raphson solver,
 /// using the exact analytical slope $f_x(x^*, \theta)$ returned by `f` for mixed partials.
 pub fn try_newton_safe_solve_ad<T: Real, F: FnMut(T) -> (T, T)>(
     mut f: F,
@@ -543,20 +709,18 @@ pub fn try_newton_safe_solve_ad<T: Real, F: FnMut(T) -> (T, T)>(
     max_iter: usize,
 ) -> Result<T, MathError> {
     ql_ad::TapeScope::rollback_on_err(|| {
-        let mut probe = |x| {
-            ql_ad::TapeScope::probe(|| {
-                let (v, dv) = f(T::from_f64(x));
-                if v.all_lanes_finite() && dv.all_lanes_finite() {
-                    Ok((v.val(), dv.val()))
-                } else {
-                    Err(MathError::NonFiniteEvaluation)
-                }
-            })
+        let mut evaluate = |x| {
+            let (v, dv) = f(T::from_f64(x));
+            if v.all_lanes_finite() && dv.all_lanes_finite() {
+                Ok((v.val(), dv.val()))
+            } else {
+                Err(MathError::NonFiniteEvaluation)
+            }
         };
         let mut nonfinite = false;
         let result = newton_safe_solve(
             |x| {
-                probe(x).unwrap_or_else(|_| {
+                evaluate(x).unwrap_or_else(|_| {
                     nonfinite = true;
                     (f64::NAN, f64::NAN)
                 })
@@ -570,41 +734,44 @@ pub fn try_newton_safe_solve_ad<T: Real, F: FnMut(T) -> (T, T)>(
             return Err(MathError::NonFiniteEvaluation);
         }
         let root = result?;
-
-        let lo = a.min(b);
-        let hi = a.max(b);
-        let mut h = 1e-6 * (1.0 + root.abs());
-        if hi > lo {
-            h = h.min(0.25 * (hi - lo));
-            if root > lo && root < hi {
-                h = h.min(0.05 * (root - lo).min(hi - root));
-            }
+        let mut probe = |x| TapeScope::probe(|| evaluate(x));
+        let stencil = RootStencil::new(root, a, b);
+        if T::derivative_order() > 2 || T::needs_second_order() && stencil.narrow_for_curvature() {
+            let (_, slope) = probe(root)?;
+            return ql_ad::try_ift_lift_1d_iterated(root, slope, |x| {
+                let (v, dv) = f(x);
+                if dv.all_lanes_finite() {
+                    v
+                } else {
+                    T::from_f64(f64::NAN)
+                }
+            })
+            .map_err(root_error);
         }
-        let (x_minus, x_plus) = if root == lo {
-            (root, (root + h).max(root.next_up()))
-        } else if root == hi {
-            ((root - h).min(root.next_down()), root)
-        } else {
-            let xm = root - h;
-            let xp = root + h;
-            if xm == xp {
-                (root.next_down(), root.next_up())
+        let mut curvature = |h| -> Result<_, MathError> {
+            let points @ [x_minus, center, x_plus] = stencil.points(h);
+            let (_, df_m) = probe(x_minus)?;
+            let (_, df_p) = probe(x_plus)?;
+            let fxx = if center == root {
+                (df_p - df_m) / (x_plus - x_minus)
             } else {
-                (xm, xp)
-            }
+                let (_, df_center) = probe(center)?;
+                quadratic_derivatives(root, points, [df_m, df_center, df_p]).0
+            };
+            Ok((fxx, df_m.abs().max(df_p.abs())))
         };
-        if x_minus == x_plus || !x_minus.is_finite() || !x_plus.is_finite() {
-            return Err(MathError::NonFiniteEvaluation);
+        let h = stencil.step(1e-6);
+        let (mut fxx, scale) = curvature(h)?;
+        let local = stencil.local_step();
+        if local < h && h * fxx.abs() > 0.01 * scale {
+            fxx = curvature(local)?.0;
         }
-        let (_, df_m) = probe(x_minus)?;
-        let (_, df_p) = probe(x_plus)?;
-        let fxx = (df_p - df_m) / (x_plus - x_minus);
-        // Evaluate f_x in T once (recording on reverse tape if active) for exact mixed Hessians.
-        let (_, fx) = f(T::from_f64(root));
+        // Retain one evaluation for the residual and its exact mixed partials.
+        let (residual, fx) = f(T::from_f64(root));
         if !fx.all_lanes_finite() || !fxx.is_finite() {
             return Err(MathError::NonFiniteEvaluation);
         }
-        lift_scaled_root(root, |x| f(x).0, fx, fxx)
+        lift_scaled_root(root, |_| residual, fx, fxx)
     })
 }
 
@@ -659,38 +826,20 @@ fn validate_optional_bounds(
     upper: &[f64],
     require_finite: bool,
 ) -> Result<(Vec<f64>, Vec<f64>), OptimizationError> {
-    let lo = if lower.is_empty() {
-        if require_finite {
-            return Err(OptimizationError::DimensionMismatch {
+    let bounds = |values: &[f64], unbounded| {
+        if values.is_empty() && !require_finite {
+            Ok(vec![unbounded; n])
+        } else if values.len() == n {
+            Ok(values.to_vec())
+        } else {
+            Err(OptimizationError::DimensionMismatch {
                 expected: n,
-                actual: 0,
-            });
+                actual: values.len(),
+            })
         }
-        vec![f64::NEG_INFINITY; n]
-    } else if lower.len() != n {
-        return Err(OptimizationError::DimensionMismatch {
-            expected: n,
-            actual: lower.len(),
-        });
-    } else {
-        lower.to_vec()
     };
-    let hi = if upper.is_empty() {
-        if require_finite {
-            return Err(OptimizationError::DimensionMismatch {
-                expected: n,
-                actual: 0,
-            });
-        }
-        vec![f64::INFINITY; n]
-    } else if upper.len() != n {
-        return Err(OptimizationError::DimensionMismatch {
-            expected: n,
-            actual: upper.len(),
-        });
-    } else {
-        upper.to_vec()
-    };
+    let lo = bounds(lower, f64::NEG_INFINITY)?;
+    let hi = bounds(upper, f64::INFINITY)?;
     for i in 0..n {
         if lo[i].is_nan()
             || hi[i].is_nan()
@@ -716,8 +865,11 @@ impl<F: FnMut(&[f64]) -> f64> CheckedEval<F> {
     }
 
     fn eval(&mut self, x: &[f64]) -> Result<f64, OptimizationError> {
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(OptimizationError::NonFiniteEvaluation);
+        }
         self.evals += 1;
-        let v = (self.f)(x);
+        let v = TapeScope::probe(|| (self.f)(x));
         if v.is_finite() {
             Ok(v)
         } else {
@@ -746,36 +898,104 @@ fn clamp_vec(x: &[f64], lo: &[f64], hi: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-fn compute_simplex_size(vertices: &[Vec<f64>]) -> f64 {
+#[cold]
+fn simplex_coordinate(
+    vertices: &[Vec<f64>],
+    j: usize,
+    weight: impl Fn(usize) -> ScaledJetCoeff,
+) -> f64 {
+    let terms: Vec<_> = vertices
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (weight(i), [v[j]]))
+        .collect();
+    sum_products(&terms)
+}
+
+fn simplex_trial(vertices: &[Vec<f64>], sum: &[f64], worst: usize, factor: f64, trial: &mut [f64]) {
+    let n = trial.len() as f64;
+    let a = (1. - factor) / n;
+    let b = a - factor;
+    for (j, value) in trial.iter_mut().enumerate() {
+        *value = sum[j] * a - vertices[worst][j] * b;
+        if !value.is_finite() {
+            let other = ScaledJetCoeff::from_f64(1. - factor) / n;
+            *value = simplex_coordinate(vertices, j, |i| {
+                if i == worst {
+                    ScaledJetCoeff::from_f64(factor)
+                } else {
+                    other
+                }
+            });
+        }
+    }
+}
+
+fn replace_vertex(sum: &mut [f64], vertex: &mut [f64], trial: &[f64]) {
+    for (s, (&x, &old)) in sum.iter_mut().zip(trial.iter().zip(vertex.iter())) {
+        *s += x - old;
+    }
+    vertex.copy_from_slice(trial);
+}
+
+fn simplex_sum_and_size(vertices: &[Vec<f64>]) -> (Vec<f64>, f64) {
     let m = vertices.len();
     let n = vertices[0].len();
-    let mut center = vec![0.0; n];
+    let mut sum = vec![0.0; n];
     for v in vertices {
-        for (c, &vi) in center.iter_mut().zip(v) {
+        for (c, &vi) in sum.iter_mut().zip(v) {
             *c += vi;
         }
     }
     let inv_m = 1.0 / m as f64;
-    for c in &mut center {
-        *c *= inv_m;
-    }
     let mut acc = 0.0;
     for v in vertices {
         let mut sq = 0.0;
         for j in 0..n {
-            let d = v[j] - center[j];
+            let d = v[j] - sum[j] * inv_m;
             sq += d * d;
+        }
+        if !sq.is_normal() {
+            // Extremely small or large distances can be representable
+            // even though their squares, or the coordinate sums, are not.
+            let weight = ScaledJetCoeff::from_f64(1.) / m as f64;
+            let center: Vec<_> = (0..n)
+                .map(|j| {
+                    if sum[j].is_finite() {
+                        sum[j] * inv_m
+                    } else {
+                        simplex_coordinate(vertices, j, |_| weight)
+                    }
+                })
+                .collect();
+            let radius = vertices
+                .iter()
+                .map(|v| {
+                    v.iter().zip(&center).fold(0_f64, |norm, (&x, &c)| {
+                        let d = x - c;
+                        let scaled = if d.is_finite() {
+                            d * inv_m
+                        } else {
+                            x * inv_m - c * inv_m
+                        };
+                        norm.hypot(scaled)
+                    })
+                })
+                .sum();
+            return (sum, radius);
         }
         acc += sq.sqrt();
     }
-    acc * inv_m
+    (sum, acc * inv_m)
 }
 
 /// Configuration for [`minimize_nelder_mead`] (`QuantLib::Simplex`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NelderMeadConfig {
     pub step_size: f64,
+    /// Maximum mean distance to the simplex center at convergence.
     pub x_tol: f64,
+    /// Maximum absolute spread of the vertex objectives at convergence.
     pub f_tol: f64,
     pub max_iterations: usize,
     pub lower: Vec<f64>,
@@ -855,40 +1075,27 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
         let mut factor = factor_in;
         let mut p_try = vec![0.0; n];
         loop {
-            let factor1 = (1.0 - factor) / n as f64;
-            let factor2 = factor1 - factor;
-            for j in 0..n {
-                p_try[j] = sum[j] * factor1 - vertices[i_highest][j] * factor2;
-            }
+            simplex_trial(vertices, sum, i_highest, factor, &mut p_try);
             if in_box(&p_try, &lo, &hi) {
                 break;
             }
-            factor *= 0.5;
-            if factor.abs() <= f64::EPSILON {
+            // Reflecting almost onto the centroid can collapse the simplex
+            // along a box face. Prefer contraction if a half-step is blocked.
+            if factor.abs() <= 0.5 {
                 return Ok((values[i_highest], factor));
             }
+            factor *= 0.5;
         }
         let v_try = eval.eval(&p_try)?;
         if v_try < values[i_highest] {
             values[i_highest] = v_try;
-            for (s_j, (&pt_j, &vh_j)) in sum.iter_mut().zip(p_try.iter().zip(&vertices[i_highest]))
-            {
-                *s_j += pt_j - vh_j;
-            }
-            vertices[i_highest].copy_from_slice(&p_try);
+            replace_vertex(sum, &mut vertices[i_highest], &p_try);
         }
         Ok((v_try, factor))
     };
 
     let mut iterations = 0_usize;
     loop {
-        let mut sum = vec![0.0; n];
-        for v in &vertices {
-            for j in 0..n {
-                sum[j] += v[j];
-            }
-        }
-
         let mut i_lowest = 0;
         let (mut i_highest, mut i_next_highest) = if values[0] < values[1] {
             (1, 0)
@@ -907,28 +1114,22 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
             }
         }
 
-        let simplex_size = compute_simplex_size(&vertices);
-        if simplex_size <= config.x_tol {
+        let (mut sum, simplex_size) = simplex_sum_and_size(&vertices);
+        let converged =
+            simplex_size <= config.x_tol && values[i_highest] - values[i_lowest] <= config.f_tol;
+        if converged || iterations >= config.max_iterations {
             return Ok(OptimizerResult {
                 solution: vertices[i_lowest].clone(),
                 objective: values[i_lowest],
                 iterations,
                 evaluations: eval.evals,
-                converged: true,
-            });
-        }
-        if iterations >= config.max_iterations {
-            return Ok(OptimizerResult {
-                solution: vertices[i_lowest].clone(),
-                objective: values[i_lowest],
-                iterations,
-                evaluations: eval.evals,
-                converged: false,
+                converged,
             });
         }
         iterations += 1;
 
-        let (mut v_try, mut factor_used) = extrapolate(
+        let previous_worst = values[i_highest];
+        let (v_try, factor_used) = extrapolate(
             &mut vertices,
             &mut values,
             &mut sum,
@@ -936,8 +1137,9 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
             -1.0,
             &mut eval,
         )?;
-        if v_try <= values[i_lowest] && factor_used == -1.0 {
-            let (_, f2) = extrapolate(
+        // Expanding a rejected tie would repeat the same simplex forever.
+        if v_try < previous_worst && v_try <= values[i_lowest] && factor_used == -1.0 {
+            extrapolate(
                 &mut vertices,
                 &mut values,
                 &mut sum,
@@ -945,10 +1147,11 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
                 2.0,
                 &mut eval,
             )?;
-            factor_used = f2;
-        } else if factor_used.abs() > f64::EPSILON && v_try >= values[i_next_highest] {
+        } else if v_try >= values[i_next_highest] {
+            // A bound may block every outward reflection. Contraction toward
+            // the other vertices is still feasible.
             let v_save = values[i_highest];
-            (v_try, factor_used) = extrapolate(
+            let (contracted, _) = extrapolate(
                 &mut vertices,
                 &mut values,
                 &mut sum,
@@ -956,27 +1159,17 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
                 0.5,
                 &mut eval,
             )?;
-            if v_try >= v_save && factor_used.abs() > f64::EPSILON {
+            if contracted >= v_save {
                 let best_v = vertices[i_lowest].clone();
                 for i in 0..=n {
                     if i != i_lowest {
                         for j in 0..n {
-                            vertices[i][j] = 0.5 * (vertices[i][j] + best_v[j]);
+                            vertices[i][j] = vertices[i][j].midpoint(best_v[j]);
                         }
                         values[i] = eval.eval(&vertices[i])?;
                     }
                 }
             }
-        }
-
-        if factor_used.abs() <= f64::EPSILON {
-            return Ok(OptimizerResult {
-                solution: vertices[i_lowest].clone(),
-                objective: values[i_lowest],
-                iterations,
-                evaluations: eval.evals,
-                converged: simplex_size <= 10.0 * config.x_tol,
-            });
         }
     }
 }
@@ -1018,7 +1211,7 @@ struct CheckedGradEval<F> {
 impl<F: FnMut(&[f64]) -> (f64, Vec<f64>)> CheckedGradEval<F> {
     fn eval(&mut self, pt: &[f64]) -> Result<(f64, Vec<f64>), OptimizationError> {
         self.evals += 1;
-        let (v, g) = (self.f)(pt);
+        let (v, g) = TapeScope::probe(|| (self.f)(pt));
         if g.len() != self.dim {
             return Err(OptimizationError::DimensionMismatch {
                 expected: self.dim,
@@ -1433,6 +1626,38 @@ impl UniformStream {
     fn next_usize(&mut self, upper_exclusive: usize) -> usize {
         ((self.next_u01() * upper_exclusive as f64) as usize).min(upper_exclusive.saturating_sub(1))
     }
+
+    fn between(&mut self, lo: f64, hi: f64) -> f64 {
+        let u = self.next_u01();
+        let span = hi - lo;
+        if span.is_finite() {
+            lo + u * span
+        } else {
+            lo * (1. - u) + hi * u
+        }
+    }
+}
+
+fn population_buffer<T>(size: usize) -> Result<Vec<T>, OptimizationError> {
+    crate::checked_buffer(
+        size,
+        OptimizationError::InvalidConfig("population too large"),
+    )
+}
+
+// Weighted displacements in a finite box can be finite even when the
+// unweighted span overflows. Keep the ordinary proposal order and draws.
+fn displaced<const N: usize>(base: f64, moves: [(f64, f64, f64); N]) -> f64 {
+    let trial = moves.iter().fold(base, |v, &(w, a, b)| v + w * (a - b));
+    if trial.is_finite() {
+        return trial;
+    }
+    let mut terms = vec![(ScaledJetCoeff::from_f64(1.), [base])];
+    for (w, a, b) in moves {
+        let c = ScaledJetCoeff::from_f64(w);
+        terms.extend([(c, [a]), (-c, [b])]);
+    }
+    sum_products(&terms)
 }
 
 /// Mutation strategy for [`minimize_differential_evolution`] (`QuantLib::DifferentialEvolution::Strategy`).
@@ -1507,13 +1732,13 @@ pub fn minimize_differential_evolution<F: FnMut(&[f64]) -> f64>(
     let mut rng = UniformStream::new(config.seed);
     let mut eval = CheckedEval::new(objective);
 
-    let mut pop = Vec::with_capacity(pop_size);
-    let mut costs = Vec::with_capacity(pop_size);
+    let mut pop = population_buffer(pop_size)?;
+    let mut costs = population_buffer(pop_size)?;
     let mut best_idx = 0;
     for i in 0..pop_size {
         let mut ind = Vec::with_capacity(n);
         for d in 0..n {
-            ind.push(lo[d] + rng.next_u01() * (hi[d] - lo[d]));
+            ind.push(rng.between(lo[d], hi[d]));
         }
         let c = eval.eval(&ind)?;
         if i == 0 || c < costs[best_idx] {
@@ -1557,20 +1782,23 @@ pub fn minimize_differential_evolution<F: FnMut(&[f64]) -> f64>(
             for d in 0..n {
                 if d == j_rand || rng.next_u01() < config.crossover_probability {
                     let mut v = match config.strategy {
-                        DifferentialEvolutionStrategy::Rand1Bin => {
-                            pop[r1][d] + config.stepsize_weight * (pop[r2][d] - pop[r3][d])
-                        }
+                        DifferentialEvolutionStrategy::Rand1Bin => displaced(
+                            pop[r1][d],
+                            [(config.stepsize_weight, pop[r2][d], pop[r3][d])],
+                        ),
                         DifferentialEvolutionStrategy::BestMemberWithJitter => {
                             let jitter = 1.0 + 0.001 * (rng.next_u01() - 0.5);
-                            gen_best_x[d]
-                                + config.stepsize_weight * jitter * (pop[r1][d] - pop[r2][d])
+                            displaced(
+                                gen_best_x[d],
+                                [(config.stepsize_weight * jitter, pop[r1][d], pop[r2][d])],
+                            )
                         }
                     };
                     // Bounce/clamp within box bounds.
                     if v < lo[d] {
-                        v = lo[d] + 0.5 * rng.next_u01() * (pop[i][d] - lo[d]);
+                        v = displaced(lo[d], [(0.5 * rng.next_u01(), pop[i][d], lo[d])]);
                     } else if v > hi[d] {
-                        v = hi[d] - 0.5 * rng.next_u01() * (hi[d] - pop[i][d]);
+                        v = displaced(hi[d], [(-0.5 * rng.next_u01(), hi[d], pop[i][d])]);
                     }
                     trial[d] = v.clamp(lo[d], hi[d]);
                 } else {
@@ -1715,7 +1943,7 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
     let spans: Vec<f64> = (0..n)
         .map(|i| {
             if lo[i].is_finite() && hi[i].is_finite() {
-                ((hi[i] - lo[i]) * config.step_size.min(0.5)).max(config.x_tol * 10.0)
+                displaced(0., [(config.step_size.min(0.5), hi[i], lo[i])]).max(config.x_tol * 10.0)
             } else {
                 (config.step_size * x0[i].abs().max(1.0)).max(config.x_tol * 10.0)
             }
@@ -1768,7 +1996,7 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
     let mut iteration = 0_usize;
     let mut p_try = vec![0.0_f64; n];
 
-    loop {
+    'anneal: while iteration < config.max_iterations {
         if temp <= 1e-12 && !quench_reseeded {
             quench_reseeded = true;
             vertices = build_simplex(&best_x, 0.05);
@@ -1801,7 +2029,10 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
                 curr_f = f_prop;
                 curr_x.copy_from_slice(&p_try);
             }
-            if compute_simplex_size(&vertices) < 0.02 * avg_span * hop_scale {
+            if iteration == config.max_iterations {
+                break;
+            }
+            if simplex_sum_and_size(&vertices).1 < 0.02 * avg_span * hop_scale {
                 let anchor = if rng.next_u01() < 0.5 {
                     &curr_x
                 } else {
@@ -1812,18 +2043,18 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
             }
         }
 
-        let iter_t = iteration;
         let inner_budget = match config.scheme {
             SimulatedAnnealingScheme::ConstantFactor { moves_per_step, .. } => moves_per_step,
             SimulatedAnnealingScheme::ConstantBudget { .. } => 1,
         };
 
-        while iteration < iter_t + inner_budget {
-            let mut sum = vec![0.0_f64; n];
-            for v in &vertices {
-                for j in 0..n {
-                    sum[j] += v[j];
-                }
+        let end = iteration
+            .saturating_add(inner_budget)
+            .min(config.max_iterations);
+        while iteration < end {
+            let (mut sum, s_size) = simplex_sum_and_size(&vertices);
+            if temp <= 1e-12 && s_size <= config.x_tol {
+                break 'anneal;
             }
 
             // Add positive thermal upward fluctuations (-temp * ln(u)) to vertex values.
@@ -1854,17 +2085,6 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
                 }
             }
 
-            let s_size = compute_simplex_size(&vertices);
-            if (temp <= 1e-12 && s_size <= config.x_tol) || iteration >= config.max_iterations {
-                return Ok(OptimizerResult {
-                    solution: best_x,
-                    objective: best_f,
-                    iterations: iteration,
-                    evaluations: eval.evals,
-                    converged: s_size <= config.x_tol,
-                });
-            }
-
             let mut amotsa = |vertices: &mut [Vec<f64>],
                               values: &mut [f64],
                               sum: &mut [f64],
@@ -1873,16 +2093,11 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
                               best_f_ref: &mut f64,
                               fac: f64|
              -> Result<f64, OptimizationError> {
-                let fac1 = (1.0 - fac) / n as f64;
-                let fac2 = fac1 - fac;
+                simplex_trial(vertices, sum, ihi, fac, &mut p_try);
                 for j in 0..n {
-                    p_try[j] = (sum[j] * fac1 - vertices[ihi][j] * fac2).clamp(lo[j], hi[j]);
+                    p_try[j] = p_try[j].clamp(lo[j], hi[j]);
                 }
-                let y_try = if in_box(&p_try, &lo, &hi) {
-                    eval.eval(&p_try)?
-                } else {
-                    f64::MAX * 0.25
-                };
+                let y_try = eval.eval(&p_try)?;
                 if y_try < *best_f_ref {
                     *best_f_ref = y_try;
                     best_x_ref.copy_from_slice(&p_try);
@@ -1891,17 +2106,12 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
                 if y_flu < *yhi_ref {
                     values[ihi] = y_try;
                     *yhi_ref = y_flu;
-                    for (s_j, (&pt_j, &vh_j)) in
-                        sum.iter_mut().zip(p_try.iter().zip(&vertices[ihi]))
-                    {
-                        *s_j += pt_j - vh_j;
-                    }
-                    vertices[ihi].copy_from_slice(&p_try);
+                    replace_vertex(sum, &mut vertices[ihi], &p_try);
                 }
                 Ok(y_flu)
             };
 
-            iteration += 2;
+            iteration += 1;
             let y_try = amotsa(
                 &mut vertices,
                 &mut values,
@@ -1911,7 +2121,11 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
                 &mut best_f,
                 -1.0,
             )?;
+            if iteration == config.max_iterations {
+                break 'anneal;
+            }
             if y_try <= ylo {
+                iteration += 1;
                 amotsa(
                     &mut vertices,
                     &mut values,
@@ -1922,6 +2136,7 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
                     2.0,
                 )?;
             } else if y_try >= ynhi {
+                iteration += 1;
                 let y_save = yhi;
                 let y_contract = amotsa(
                     &mut vertices,
@@ -1936,8 +2151,12 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
                     let v_lo = vertices[ilo].clone();
                     for i in 0..=n {
                         if i != ilo {
+                            if iteration == config.max_iterations {
+                                break 'anneal;
+                            }
+                            iteration += 1;
                             for j in 0..n {
-                                vertices[i][j] = 0.5 * (vertices[i][j] + v_lo[j]);
+                                vertices[i][j] = vertices[i][j].midpoint(v_lo[j]);
                             }
                             let fv = eval.eval(&vertices[i])?;
                             if fv < best_f {
@@ -1947,10 +2166,7 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
                             values[i] = fv;
                         }
                     }
-                    iteration += n;
                 }
-            } else {
-                iteration = iteration.saturating_sub(1);
             }
         }
 
@@ -1971,6 +2187,13 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
             }
         }
     }
+    Ok(OptimizerResult {
+        solution: best_x,
+        objective: best_f,
+        iterations: iteration,
+        evaluations: eval.evals,
+        converged: temp <= 1e-12 && simplex_sum_and_size(&vertices).1 <= config.x_tol,
+    })
 }
 
 /// Configuration for [`minimize_particle_swarm`] (`QuantLib::ParticleSwarmOptimization`, Clerc & Kennedy 2002).
@@ -2042,10 +2265,10 @@ pub fn minimize_particle_swarm<F: FnMut(&[f64]) -> f64>(
     let mut rng = UniformStream::new(config.seed);
     let mut eval = CheckedEval::new(objective);
 
-    let mut pos = Vec::with_capacity(m);
-    let mut vel = Vec::with_capacity(m);
-    let mut p_best_x = Vec::with_capacity(m);
-    let mut p_best_f = Vec::with_capacity(m);
+    let mut pos = population_buffer(m)?;
+    let mut vel = population_buffer(m)?;
+    let mut p_best_x = population_buffer(m)?;
+    let mut p_best_f = population_buffer(m)?;
     let mut g_best_x = vec![0.0_f64; n];
     let mut g_best_f = f64::INFINITY;
 
@@ -2054,8 +2277,13 @@ pub fn minimize_particle_swarm<F: FnMut(&[f64]) -> f64>(
         let mut v_i = Vec::with_capacity(n);
         for d in 0..n {
             let span = hi[d] - lo[d];
-            x_i.push(lo[d] + rng.next_u01() * span);
-            v_i.push((rng.next_u01() - 0.5) * span * 0.25);
+            x_i.push(rng.between(lo[d], hi[d]));
+            let u = rng.next_u01() - 0.5;
+            v_i.push(if span.is_finite() {
+                u * span * 0.25
+            } else {
+                u * hi[d].midpoint(-lo[d]) * 0.5
+            });
         }
         let f_i = eval.eval(&x_i)?;
         if f_i < g_best_f {
@@ -2079,10 +2307,15 @@ pub fn minimize_particle_swarm<F: FnMut(&[f64]) -> f64>(
             for d in 0..n {
                 let r1 = rng.next_u01();
                 let r2 = rng.next_u01();
-                let v_max = 0.5 * (hi[d] - lo[d]);
-                let mut vd = config.inertia * vel[i][d]
-                    + config.cognitive_c1 * r1 * (p_best_x[i][d] - pos[i][d])
-                    + config.social_c2 * r2 * (g_best_x[d] - pos[i][d]);
+                let v_max = hi[d].midpoint(-lo[d]);
+                let mut vd = displaced(
+                    0.,
+                    [
+                        (config.inertia, vel[i][d], 0.),
+                        (config.cognitive_c1 * r1, p_best_x[i][d], pos[i][d]),
+                        (config.social_c2 * r2, g_best_x[d], pos[i][d]),
+                    ],
+                );
                 vd = vd.clamp(-v_max, v_max);
                 let mut xd = pos[i][d] + vd;
                 if xd < lo[d] {

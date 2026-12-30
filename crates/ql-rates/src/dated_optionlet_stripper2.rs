@@ -1,10 +1,12 @@
 //! `OptionletStripper2`: reconcile 1D ATM cap/floor term volatilities onto a
 //! stripped 2D optionlet volatility surface via additive spread adjustments.
 
+use crate::dated_optionlet_strip::StripLeg;
 use crate::{
     DatedStripPeriod, OptionletError, OptionletModel, OptionletSurfaceError,
     StrippedOptionletSurface,
 };
+use ql_ad::{ScaledJetCoeff as Wide, sum_products};
 use ql_curves::{
     CashflowDiscount, DatedCashflowError, RateIndex, RateIndexError, YieldTermStructure,
 };
@@ -12,7 +14,7 @@ use ql_instruments::{
     IborCoupon, IborCouponConvention, IborCouponError, IborCouponForecast, IndexMarket,
     OvernightCoupon, OvernightCouponError,
 };
-use ql_math::{Interpolator1D, LinearInterpolator, brent_solve};
+use ql_math::{Interpolator1D, LinearInterpolator, try_brent_solve};
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, DayCounter, Period,
     ScheduleBuilder, TimeError,
@@ -63,13 +65,14 @@ pub enum OptionletStripper2Error {
 pub enum OptionletStripper2Mode {
     /// Solve sequential additive spreads $\Delta \sigma_j$ across intermediate
     /// caplet groups $[c_{j-1}, c_j)$ and shift each group's optionlet smile rows
-    /// in parallel, preserving a rectangular `StrippedOptionletSurface` and
+    /// in parallel with a zero floor at each knot, preserving a rectangular `StrippedOptionletSurface` and
     /// repricing every ATM cap exactly even when ATM strikes coincide.
     #[default]
     PiecewiseGroupSpread,
     /// Upstream QuantLib `OptionletStripper2` mode: solve independent prefix
     /// spreads against the unadjusted surface and insert `(K_ATM_j, vol + spread_j)`
-    /// knots into optionlet smiles `0..c_j` (requires distinct ATM strikes if spreads differ).
+    /// knots into optionlet smiles `0..c_j`. A conflicting value at an existing
+    /// strike, including an original market knot, is rejected.
     QuantLibKnotInsert,
 }
 
@@ -85,27 +88,29 @@ impl AtmCapFloorBenchmark {
         periods: Vec<DatedStripPeriod>,
         atm_term_vol: f64,
     ) -> Result<Self, OptionletStripper2Error> {
-        if periods.is_empty() {
-            return Err(OptionletStripper2Error::EmptyCapLeg(0));
-        }
-        if !atm_term_vol.is_finite() || atm_term_vol < 0. {
-            return Err(OptionletStripper2Error::InvalidQuote(0));
-        }
-        for (i, p) in periods.iter().enumerate() {
-            if p.payment < p.fixing
-                || !p.forward.is_finite()
-                || ![p.expiry, p.accrual, p.discount]
-                    .iter()
-                    .all(|v| v.is_finite() && *v > 0.)
-                || (i > 0 && periods[i - 1].fixing >= p.fixing)
-            {
-                return Err(OptionletStripper2Error::InvalidQuote(0));
-            }
-        }
-        Ok(Self {
+        let benchmark = Self {
             periods,
             atm_term_vol,
-        })
+        };
+        benchmark.validate(0)?;
+        Ok(benchmark)
+    }
+
+    fn validate(&self, j: usize) -> Result<(), OptionletStripper2Error> {
+        if self.periods.is_empty() {
+            return Err(OptionletStripper2Error::EmptyCapLeg(j));
+        }
+        if !self.atm_term_vol.is_finite()
+            || self.atm_term_vol < 0.
+            || self
+                .periods
+                .iter()
+                .enumerate()
+                .any(|(i, p)| !p.valid_after(self.periods[..i].last()))
+        {
+            return Err(OptionletStripper2Error::InvalidQuote(j));
+        }
+        Ok(())
     }
 
     /// Build a spot-starting IBOR ATM cap benchmark of length `cap_tenor` (excluding
@@ -135,7 +140,7 @@ impl AtmCapFloorBenchmark {
         let cal = Arc::new(index.fixing_calendar().clone());
         let bdc = index.business_day_convention();
         let spot = index.value_date(cal.try_adjust(as_of, BusinessDayConvention::Following)?)?;
-        let end = spot.add_period(cap_tenor, false);
+        let end = spot.try_add_period(cap_tenor, false)?;
         if end <= spot {
             return Err(OptionletStripper2Error::EmptyCapLeg(0));
         }
@@ -263,17 +268,23 @@ impl AtmCapFloorBenchmark {
 
     /// Par swap/cap ATM rate $K_{\text{ATM}} = \frac{\sum \delta_k D_k f_k}{\sum \delta_k D_k}$.
     pub fn atm_strike(&self) -> Result<f64, OptionletStripper2Error> {
-        let mut num = 0.;
-        let mut den = 0.;
-        for p in &self.periods {
-            let w = p.accrual * p.discount;
-            num = p.forward.mul_add(w, num);
-            den += w;
-        }
-        if !den.is_finite() || den <= 0. || !num.is_finite() {
-            return Err(OptionletStripper2Error::InvalidQuote(0));
-        }
-        Ok(num / den)
+        self.validate(0)?;
+        self.strike(0)
+    }
+
+    fn strike(&self, j: usize) -> Result<f64, OptionletStripper2Error> {
+        let weights = self.periods.iter().map(annuity).collect::<Vec<_>>();
+        let total = weights.iter().copied().fold(Wide::ZERO, |a, b| a + b);
+        let terms = self
+            .periods
+            .iter()
+            .zip(weights)
+            .map(|(p, w)| (w / total, [p.forward]))
+            .collect::<Vec<_>>();
+        let k = sum_products(&terms);
+        k.is_finite()
+            .then_some(k)
+            .ok_or(OptionletStripper2Error::InvalidQuote(j))
     }
 
     /// Target unit-notional ATM cap price at `atm_strike` under flat `atm_term_vol`.
@@ -282,24 +293,133 @@ impl AtmCapFloorBenchmark {
         model: OptionletModel<f64>,
         atm_strike: f64,
     ) -> Result<f64, OptionletStripper2Error> {
-        let mut pv = 0.;
-        for p in &self.periods {
-            let unit =
-                model.unit_price(p.forward, atm_strike, p.expiry, self.atm_term_vol, true)?;
-            pv = unit.mul_add(p.accrual * p.discount, pv);
-        }
-        if !pv.is_finite() || pv < 0. {
-            return Err(OptionletStripper2Error::InvalidQuote(0));
-        }
-        Ok(pv)
+        self.validate(0)?;
+        self.cap_pv(model, atm_strike, |_| Ok(self.atm_term_vol))
     }
+
+    fn cap_pv(
+        &self,
+        model: OptionletModel<f64>,
+        strike: f64,
+        mut sigma: impl FnMut(Date) -> Result<f64, OptionletStripper2Error>,
+    ) -> Result<f64, OptionletStripper2Error> {
+        let mut pv = Wide::ZERO;
+        for p in &self.periods {
+            pv = pv + mark(model, p, strike, sigma(p.fixing)?)?.pv(true);
+        }
+        checked_price(pv, 0)
+    }
+}
+
+fn checked_price(pv: Wide, j: usize) -> Result<f64, OptionletStripper2Error> {
+    let pv = pv.to_f64();
+    (pv.is_finite() && pv >= 0.)
+        .then_some(pv)
+        .ok_or(OptionletStripper2Error::InvalidQuote(j))
+}
+
+fn mark(
+    model: OptionletModel,
+    p: &DatedStripPeriod,
+    strike: f64,
+    vol: f64,
+) -> Result<StripLeg, OptionletError> {
+    StripLeg::new(model, p.forward, strike, p.expiry, annuity(p), vol)
+}
+
+fn annuity(p: &DatedStripPeriod) -> Wide {
+    Wide::from_f64(p.accrual) * p.discount
+}
+
+// A small positive fitted volatility can be less than one ulp of
+// the downward spread. Keep the final correction through knot insertion.
+#[derive(Clone, Copy)]
+struct Shift(f64, f64);
+impl Shift {
+    fn apply(self, vol: f64) -> f64 {
+        (vol + self.0) + self.1
+    }
+}
+
+fn solve_spread(
+    j: usize,
+    lower: f64,
+    quote: f64,
+    mut residual: impl FnMut(Shift) -> Result<f64, OptionletStripper2Error>,
+) -> Result<Shift, OptionletStripper2Error> {
+    use OptionletStripper2Error::{BelowMinimumPrice, NoConvergence};
+    let f0 = residual(Shift(0., 0.))?;
+    if f0 == 0. {
+        return Ok(Shift(0., 0.));
+    }
+    let (a, b) = if f0 > 0. {
+        if lower >= 0. || residual(Shift(lower, 0.))? > 0. {
+            return Err(BelowMinimumPrice(j));
+        }
+        (lower, 0.)
+    } else {
+        // A short final payment can require a large annual volatility.
+        // Start at the quote so a zero base fits it exactly, even in a tail.
+        let mut hi = quote;
+        while residual(Shift(hi, 0.))? < 0. {
+            if hi == f64::MAX || hi == 0. {
+                return Err(NoConvergence(j));
+            }
+            hi = (hi * 2.).min(f64::MAX);
+        }
+        (0., hi)
+    };
+    let root = try_brent_solve(
+        |s| residual(Shift(s, 0.)),
+        a,
+        b,
+        0.,
+        256,
+        |_| NoConvergence(j),
+    )?;
+    let mut fitted = Shift(root, 0.);
+    if root < 0. {
+        let f = residual(fitted)?;
+        if f != 0. {
+            // Recover only the rounding residual left inside Brent's terminal
+            // bracket. The active knots may nearly cancel the coarse shift.
+            let step = (8. * f64::EPSILON * root.abs()).max(f64::from_bits(1));
+            let end = (-step.copysign(f)).clamp(a - root, b - root);
+            let opposite = residual(Shift(root, end))?;
+            if opposite == 0. || opposite.is_sign_positive() != f.is_sign_positive() {
+                fitted.1 = try_brent_solve(
+                    |v| residual(Shift(root, v)),
+                    end.min(0.),
+                    end.max(0.),
+                    0.,
+                    256,
+                    |_| NoConvergence(j),
+                )?;
+            }
+        }
+    }
+    if residual(fitted)?.abs() > 5e-12 {
+        return Err(NoConvergence(j));
+    }
+    Ok(fitted)
+}
+
+type Row = LinearInterpolator<f64>;
+
+#[derive(Debug, Clone)]
+enum Smiles {
+    Rectangular(StrippedOptionletSurface),
+    Inserted {
+        rows: Vec<Row>,
+        min_strike: f64,
+        max_strike: f64,
+    },
 }
 
 /// Reconciled 2D optionlet volatility surface produced by `OptionletStripper2`.
 #[derive(Clone, Debug)]
 pub struct OptionletStripper2 {
     model: OptionletModel<f64>,
-    mode: OptionletStripper2Mode,
     reference: Date,
     clock: DayCounter,
     dates: Vec<Date>,
@@ -308,14 +428,15 @@ pub struct OptionletStripper2 {
     atm_prices: Vec<f64>,
     spreads_vol: Vec<f64>,
     group_ranges: Vec<Range<usize>>,
-    rectangular_surface: Option<StrippedOptionletSurface>,
-    ragged_smiles: Vec<LinearInterpolator<f64>>,
-    min_strike: f64,
-    max_strike: f64,
+    smiles: Smiles,
 }
 
 impl OptionletStripper2 {
     /// Reconcile `benchmarks` onto `base_surface` under `model` and `mode`.
+    /// Coverage includes every node used in time interpolation, including
+    /// the upper neighbor of an off-grid last fixing.
+    /// `extrapolate_beyond_surface` permits later fixing dates. As in QuantLib,
+    /// ATM strike lookups always extend the smile's end intervals.
     pub fn reconcile(
         base_surface: &StrippedOptionletSurface,
         model: OptionletModel<f64>,
@@ -323,345 +444,203 @@ impl OptionletStripper2 {
         mode: OptionletStripper2Mode,
         extrapolate_beyond_surface: bool,
     ) -> Result<Self, OptionletStripper2Error> {
+        use OptionletStripper2Error::*;
         if benchmarks.is_empty() {
-            return Err(OptionletStripper2Error::InvalidBenchmarks);
+            return Err(InvalidBenchmarks);
         }
         let reference = base_surface.reference_date();
         let clock = base_surface.clock().clone();
-        let dates = base_surface.dates().to_vec();
-        let times = base_surface.times().to_vec();
-        let base_strikes = base_surface.strikes().to_vec();
-        let n_nodes = dates.len();
-
-        let mut base_rows = Vec::with_capacity(n_nodes);
-        for &d in &dates {
-            let mut row = Vec::with_capacity(base_strikes.len());
-            for &k in &base_strikes {
-                row.push(base_surface.volatility(d, k, true)?);
-            }
-            base_rows.push(row);
-        }
-
-        let mut counts = Vec::with_capacity(benchmarks.len());
+        let dates = base_surface.dates();
+        let times = base_surface.times();
+        let strikes = base_surface.strikes();
+        let mut rows = base_surface.rows().to_vec();
+        let piecewise = mode == OptionletStripper2Mode::PiecewiseGroupSpread;
+        let mut start = 0;
         let mut atm_strikes = Vec::with_capacity(benchmarks.len());
         let mut atm_prices = Vec::with_capacity(benchmarks.len());
-
-        for (j, b) in benchmarks.iter().enumerate() {
-            if b.periods.is_empty() {
-                return Err(OptionletStripper2Error::EmptyCapLeg(j));
+        let mut spreads_vol = Vec::with_capacity(benchmarks.len());
+        let mut group_ranges = Vec::with_capacity(benchmarks.len());
+        let mut min_strike = strikes[0];
+        let mut max_strike = strikes[strikes.len() - 1];
+        for (j, cap) in benchmarks.iter().enumerate() {
+            cap.validate(j)?;
+            let first = cap.periods[0].fixing;
+            let last = cap.periods[cap.periods.len() - 1].fixing;
+            if first <= reference {
+                return Err(InvalidQuote(j));
             }
-            if !b.atm_term_vol.is_finite() || b.atm_term_vol < 0. {
-                return Err(OptionletStripper2Error::InvalidQuote(j));
+            if !extrapolate_beyond_surface && last > dates[dates.len() - 1] {
+                return Err(OutOfSurfaceDomain(j));
             }
-            let first_fix = b.periods[0].fixing;
-            let last_fix = b.periods.last().expect("non-empty").fixing;
-            if first_fix <= reference {
-                return Err(OptionletStripper2Error::InvalidQuote(j));
-            }
-            if !extrapolate_beyond_surface && last_fix > dates[n_nodes - 1] {
-                return Err(OptionletStripper2Error::OutOfSurfaceDomain(j));
-            }
-            let mut count = dates.partition_point(|&d| d <= last_fix).min(n_nodes);
-            if first_fix < dates[0] {
-                if n_nodes < 2 {
-                    return Err(OptionletStripper2Error::InsufficientNodesForFrontStub(j));
+            let mut end = (dates.partition_point(|&d| d < last) + 1).min(dates.len());
+            if first < dates[0] {
+                if dates.len() < 2 {
+                    return Err(InsufficientNodesForFrontStub(j));
                 }
-                count = count.max(2);
+                end = end.max(2);
             }
-            if count == 0 {
-                return Err(OptionletStripper2Error::EmptyCapLeg(j));
+            if end <= start {
+                return Err(InvalidBenchmarks);
             }
-            let k_atm = b
-                .atm_strike()
-                .map_err(|_| OptionletStripper2Error::InvalidQuote(j))?;
-            let p_atm = b
-                .target_price(model, k_atm)
-                .map_err(|_| OptionletStripper2Error::InvalidQuote(j))?;
-            counts.push(count);
-            atm_strikes.push(k_atm);
-            atm_prices.push(p_atm);
-        }
-
-        match mode {
-            OptionletStripper2Mode::PiecewiseGroupSpread => {
-                for w in counts.windows(2) {
-                    if w[1] <= w[0] {
-                        return Err(OptionletStripper2Error::InvalidBenchmarks);
-                    }
-                }
-                let mut rows = base_rows;
-                let mut spreads_vol = Vec::with_capacity(benchmarks.len());
-                let mut group_ranges = Vec::with_capacity(benchmarks.len());
-                let mut start_idx = 0usize;
-
-                for (j, b) in benchmarks.iter().enumerate() {
-                    let end_idx = counts[j];
-                    let k_atm = atm_strikes[j];
-                    let target_pv = atm_prices[j];
-
-                    // Base smile evaluation at k_atm across nodes in [start_idx..end_idx].
-                    let mut min_group_vol = f64::INFINITY;
-                    let mut group_base_at_atm = Vec::with_capacity(end_idx - start_idx);
-                    for row in &rows[start_idx..end_idx] {
-                        let interp = LinearInterpolator::try_new(base_strikes.clone(), row.clone())
-                            .map_err(|_| OptionletStripper2Error::InvalidQuote(j))?;
-                        let v = interp.eval(k_atm);
-                        min_group_vol = min_group_vol.min(v);
-                        group_base_at_atm.push(v);
-                    }
-                    let mut fixed_at_atm = vec![0.; n_nodes];
-                    for i in 0..n_nodes {
-                        if i < start_idx || i >= end_idx {
-                            let interp =
-                                LinearInterpolator::try_new(base_strikes.clone(), rows[i].clone())
-                                    .map_err(|_| OptionletStripper2Error::InvalidQuote(j))?;
-                            fixed_at_atm[i] = interp.eval(k_atm);
-                        }
-                    }
-
-                    // Also ensure shifted row strikes stay nonnegative across all strikes if possible,
-                    // while allowing full reduction to 0 at k_atm on the active group.
-                    let min_row_strike_vol = rows[start_idx..end_idx]
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .fold(min_group_vol, f64::min);
-                    let min_spread = -min_row_strike_vol.max(0.);
-
-                    let eval_diff = |spread: f64| -> Result<f64, OptionletStripper2Error> {
-                        let mut col = fixed_at_atm.clone();
-                        for (offset, &base_v) in group_base_at_atm.iter().enumerate() {
-                            col[start_idx + offset] = (base_v + spread).max(0.);
-                        }
-                        let time_interp = LinearInterpolator::try_new(times.clone(), col)
-                            .map_err(|_| OptionletStripper2Error::InvalidQuote(j))?;
-                        let mut pv = 0.;
-                        for p in &b.periods {
-                            let t_surf = clock.year_fraction(reference, p.fixing, None, None);
-                            let sigma = time_interp.eval(t_surf);
-                            if !sigma.is_finite() || sigma < 0. {
-                                return Err(OptionletStripper2Error::BelowMinimumPrice(j));
-                            }
-                            let unit = model.unit_price(p.forward, k_atm, p.expiry, sigma, true)?;
-                            pv = unit.mul_add(p.accrual * p.discount, pv);
-                        }
-                        Ok(pv - target_pv)
-                    };
-
-                    let f0 = eval_diff(0.)?;
-                    let spread = if f0.abs() <= 1e-14 * (1. + target_pv) {
-                        0.
-                    } else if f0 > 0. {
-                        let lo = -min_group_vol.max(0.);
-                        if lo == 0. {
-                            return Err(OptionletStripper2Error::BelowMinimumPrice(j));
-                        }
-                        let f_lo = eval_diff(lo)?;
-                        if f_lo > 1e-13 * (1. + target_pv) {
-                            return Err(OptionletStripper2Error::BelowMinimumPrice(j));
-                        }
-                        let s = if f_lo.abs() <= 1e-14 * (1. + target_pv) {
-                            lo
-                        } else {
-                            brent_solve(|x| eval_diff(x).unwrap_or(f64::NAN), lo, 0., 1e-14, 200)
-                                .map_err(|_| OptionletStripper2Error::NoConvergence(j))?
-                        };
-                        if s < min_spread {
-                            // Clamp wing knots at zero if an extreme downward ATM shift dips a wing below 0.
-                            s
-                        } else {
-                            s
-                        }
-                    } else {
-                        let mut hi = 0.1;
-                        let mut found = false;
-                        for _ in 0..16 {
-                            if let Ok(f_hi) = eval_diff(hi)
-                                && f_hi >= 0.
-                            {
-                                found = true;
-                                break;
-                            }
-                            hi *= 2.;
-                        }
-                        if !found {
-                            return Err(OptionletStripper2Error::NoConvergence(j));
-                        }
-                        brent_solve(|x| eval_diff(x).unwrap_or(f64::NAN), 0., hi, 1e-14, 200)
-                            .map_err(|_| OptionletStripper2Error::NoConvergence(j))?
-                    };
-
-                    for row in &mut rows[start_idx..end_idx] {
-                        for v in row.iter_mut() {
-                            *v = (*v + spread).max(0.);
-                        }
-                    }
-                    spreads_vol.push(spread);
-                    group_ranges.push(start_idx..end_idx);
-                    start_idx = end_idx;
-                }
-
-                let smiles = rows
+            let k = cap.strike(j)?;
+            let group = start..end;
+            let source = if piecewise {
+                &rows[..]
+            } else {
+                base_surface.rows()
+            };
+            let base = source[..end].iter().map(|r| r.eval(k)).collect::<Vec<_>>();
+            if base.iter().any(|v| !v.is_finite() || *v < 0.) {
+                return Err(InvalidQuote(j));
+            }
+            // A caplet's intrinsic value is independent of the volatility.
+            // Compare time values before summing so that even a large
+            // intrinsic coupon cannot hide a change on the next fixing.
+            let mut options = Vec::with_capacity(cap.periods.len());
+            let mut target = Wide::ZERO;
+            let mut scale = Wide::ZERO;
+            let mut fixed = Wide::ZERO;
+            let mut ceiling = Wide::ZERO;
+            let mut lower = if piecewise {
+                -source[group.clone()]
                     .iter()
-                    .map(|r| {
-                        LinearInterpolator::try_new(base_strikes.clone(), r.clone())
-                            .map_err(|_| OptionletSurfaceError::InvalidGrid)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let surface = StrippedOptionletSurface::new(
-                    reference,
-                    clock.clone(),
-                    dates.clone(),
-                    base_strikes.clone(),
-                    rows,
-                )?;
-                Ok(Self {
-                    model,
-                    mode,
-                    reference,
-                    clock,
-                    dates,
-                    times,
-                    atm_strikes,
-                    atm_prices,
-                    spreads_vol,
-                    group_ranges,
-                    rectangular_surface: Some(surface),
-                    ragged_smiles: smiles,
-                    min_strike: base_strikes[0],
-                    max_strike: *base_strikes.last().expect("non-empty"),
-                })
+                    .flat_map(|r| r.y.iter().copied())
+                    .fold(0., f64::max)
+            } else {
+                -base.iter().copied().fold(f64::INFINITY, f64::min)
+            };
+            for p in &cap.periods {
+                let t = clock.try_year_fraction(reference, p.fixing, None, None)?;
+                if t < 0. || (end < times.len() && t > times[end - 1]) {
+                    return Err(InvalidQuote(j));
+                }
+                let mut market = mark(model, p, k, cap.atm_term_vol)?;
+                let bv = Row::eval_with(times, t, |i| base[i]);
+                if !bv.is_finite() || bv < 0. {
+                    return Err(InvalidQuote(j));
+                }
+                if !piecewise {
+                    lower = lower.max(-bv);
+                }
+                target = target + market.pv(true);
+                // A period supported only on earlier groups is independent of
+                // this trial spread. Front extrapolation uses the first two rows.
+                if start > 0 && t <= times[start - 1] && (t >= times[0] || start >= 2) {
+                    fixed = fixed + market.revalue(model, cap.atm_term_vol, bv)?;
+                    continue;
+                }
+                if let OptionletModel::ShiftedLognormal { shift } = model {
+                    ceiling = ceiling + annuity(p) * (p.forward.min(k) + shift);
+                }
+                scale = scale + market.time_value();
+                options.push((t, market));
             }
-
-            OptionletStripper2Mode::QuantLibKnotInsert => {
-                let mut spreads_vol = Vec::with_capacity(benchmarks.len());
-                let mut group_ranges = Vec::with_capacity(benchmarks.len());
-
-                for (j, b) in benchmarks.iter().enumerate() {
-                    let k_atm = atm_strikes[j];
-                    let target_pv = atm_prices[j];
-                    let mut min_base = f64::INFINITY;
-                    let mut base_vols = Vec::with_capacity(b.periods.len());
-                    for p in &b.periods {
-                        let v = base_surface.volatility(p.fixing, k_atm, true)?;
-                        min_base = min_base.min(v);
-                        base_vols.push(v);
+            let target = checked_price(target, j)?;
+            // Scale and certify against the premium that is still adjustable.
+            scale = scale - fixed;
+            if scale.hi < 0. {
+                return Err(BelowMinimumPrice(j));
+            }
+            if matches!(model, OptionletModel::ShiftedLognormal { .. }) && (scale - ceiling).hi > 0.
+            {
+                return Err(NoConvergence(j));
+            }
+            if scale.is_zero() {
+                scale = cap
+                    .periods
+                    .iter()
+                    .map(annuity)
+                    .fold(Wide::ZERO, |a, b| a + b);
+            }
+            let node = |i: usize, spread: Shift| {
+                if !group.contains(&i) {
+                    return base[i];
+                }
+                if !piecewise {
+                    return spread.apply(base[i]);
+                }
+                // Shift, floor, then interpolate, exactly as on the published grid.
+                let row = &source[i];
+                Row::eval_with(&row.x, k, |h| spread.apply(row.y[h]).max(0.))
+            };
+            let residual = |spread: Shift| {
+                let mut difference = fixed;
+                for &(t, mut market) in &options {
+                    let sigma = Row::eval_with(times, t, |i| node(i, spread));
+                    if !sigma.is_finite() {
+                        return Err(InvalidQuote(j));
                     }
-                    if min_base < 0. || !min_base.is_finite() {
-                        return Err(OptionletStripper2Error::InvalidQuote(j));
+                    difference =
+                        difference + market.revalue(model, cap.atm_term_vol, sigma.max(0.))?;
+                }
+                let relative = (difference / scale).to_f64();
+                Ok(relative.clamp(-f64::MAX, f64::MAX))
+            };
+            let spread = solve_spread(j, lower, cap.atm_term_vol, residual)?;
+            for &(t, _) in &options {
+                if Row::eval_with(times, t, |i| node(i, spread)) < 0. {
+                    return Err(BelowMinimumPrice(j));
+                }
+            }
+            if piecewise {
+                for row in &mut rows[group.clone()] {
+                    for v in &mut row.y {
+                        *v = spread.apply(*v).max(0.);
                     }
-
-                    let eval_diff = |spread: f64| -> Result<f64, OptionletStripper2Error> {
-                        let mut pv = 0.;
-                        for (p, &bv) in b.periods.iter().zip(&base_vols) {
-                            let sigma = bv + spread;
-                            if sigma < 0. {
-                                return Err(OptionletStripper2Error::BelowMinimumPrice(j));
-                            }
-                            let unit = model.unit_price(p.forward, k_atm, p.expiry, sigma, true)?;
-                            pv = unit.mul_add(p.accrual * p.discount, pv);
-                        }
-                        Ok(pv - target_pv)
-                    };
-
-                    let f0 = eval_diff(0.)?;
-                    let spread = if f0.abs() <= 1e-14 * (1. + target_pv) {
-                        0.
-                    } else if f0 > 0. {
-                        if min_base == 0. {
-                            return Err(OptionletStripper2Error::BelowMinimumPrice(j));
-                        }
-                        let lo = -min_base;
-                        let f_lo = eval_diff(lo)?;
-                        if f_lo > 1e-13 * (1. + target_pv) {
-                            return Err(OptionletStripper2Error::BelowMinimumPrice(j));
-                        }
-                        if f_lo.abs() <= 1e-14 * (1. + target_pv) {
-                            lo
-                        } else {
-                            brent_solve(|x| eval_diff(x).unwrap_or(f64::NAN), lo, 0., 1e-14, 200)
-                                .map_err(|_| OptionletStripper2Error::NoConvergence(j))?
+                }
+                start = end;
+            } else {
+                min_strike = min_strike.min(k);
+                max_strike = max_strike.max(k);
+                for i in group.clone() {
+                    let v = spread.apply(base[i]);
+                    if !v.is_finite() || v < 0. {
+                        return Err(InvalidQuote(j));
+                    }
+                    let row = &mut rows[i];
+                    let pos = row.x.partition_point(|&s| s < k);
+                    if row.x.get(pos) == Some(&k) {
+                        if (row.y[pos] - v).abs() > 64. * f64::EPSILON * row.y[pos].max(v) {
+                            return Err(ConflictingAtmStrike(j));
                         }
                     } else {
-                        let mut hi = 0.1;
-                        let mut found = false;
-                        for _ in 0..16 {
-                            if let Ok(f_hi) = eval_diff(hi)
-                                && f_hi >= 0.
-                            {
-                                found = true;
-                                break;
-                            }
-                            hi *= 2.;
-                        }
-                        if !found {
-                            return Err(OptionletStripper2Error::NoConvergence(j));
-                        }
-                        brent_solve(|x| eval_diff(x).unwrap_or(f64::NAN), 0., hi, 1e-14, 200)
-                            .map_err(|_| OptionletStripper2Error::NoConvergence(j))?
-                    };
-
-                    spreads_vol.push(spread);
-                    group_ranges.push(0..counts[j]);
-                }
-
-                let mut node_strikes = vec![base_strikes.clone(); n_nodes];
-                let mut node_vols = base_rows;
-                let mut min_k = base_strikes[0];
-                let mut max_k = *base_strikes.last().expect("non-empty");
-
-                for j in 0..benchmarks.len() {
-                    let k_atm = atm_strikes[j];
-                    min_k = min_k.min(k_atm);
-                    max_k = max_k.max(k_atm);
-                    for i in 0..counts[j] {
-                        let unadj = base_surface.volatility_at_time(times[i], k_atm, true)?;
-                        let adj = unadj + spreads_vol[j];
-                        if !adj.is_finite() || adj < 0. {
-                            return Err(OptionletStripper2Error::InvalidQuote(j));
-                        }
-                        let pos = node_strikes[i].partition_point(|&k| k < k_atm);
-                        if pos < node_strikes[i].len()
-                            && (node_strikes[i][pos] - k_atm).abs() <= 1e-14
-                        {
-                            if (node_vols[i][pos] - adj).abs() > 1e-10 {
-                                return Err(OptionletStripper2Error::ConflictingAtmStrike(j));
-                            }
-                            node_vols[i][pos] = adj;
-                        } else {
-                            node_strikes[i].insert(pos, k_atm);
-                            node_vols[i].insert(pos, adj);
-                        }
+                        row.x.insert(pos, k);
+                        row.y.insert(pos, v);
                     }
                 }
-
-                let smiles = node_strikes
-                    .into_iter()
-                    .zip(node_vols)
-                    .map(|(ks, vs)| {
-                        LinearInterpolator::try_new(ks, vs)
-                            .map_err(|_| OptionletSurfaceError::InvalidGrid)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                Ok(Self {
-                    model,
-                    mode,
-                    reference,
-                    clock,
-                    dates,
-                    times,
-                    atm_strikes,
-                    atm_prices,
-                    spreads_vol,
-                    group_ranges,
-                    rectangular_surface: None,
-                    ragged_smiles: smiles,
-                    min_strike: min_k,
-                    max_strike: max_k,
-                })
             }
+            spreads_vol.push(spread.0 + spread.1);
+            group_ranges.push(group);
+            atm_strikes.push(k);
+            atm_prices.push(target);
         }
+        let smiles = if piecewise {
+            Smiles::Rectangular(StrippedOptionletSurface::new(
+                reference,
+                clock.clone(),
+                dates.to_vec(),
+                strikes.to_vec(),
+                rows.into_iter().map(|r| r.y).collect(),
+            )?)
+        } else {
+            Smiles::Inserted {
+                rows,
+                min_strike,
+                max_strike,
+            }
+        };
+        Ok(Self {
+            model,
+            reference,
+            clock,
+            dates: dates.to_vec(),
+            times: times.to_vec(),
+            atm_strikes,
+            atm_prices,
+            spreads_vol,
+            group_ranges,
+            smiles,
+        })
     }
 
     pub fn model(&self) -> OptionletModel<f64> {
@@ -669,7 +648,17 @@ impl OptionletStripper2 {
     }
 
     pub fn mode(&self) -> OptionletStripper2Mode {
-        self.mode
+        match self.smiles {
+            Smiles::Rectangular(_) => OptionletStripper2Mode::PiecewiseGroupSpread,
+            Smiles::Inserted { .. } => OptionletStripper2Mode::QuantLibKnotInsert,
+        }
+    }
+
+    fn rows(&self) -> &[Row] {
+        match &self.smiles {
+            Smiles::Rectangular(s) => s.rows(),
+            Smiles::Inserted { rows, .. } => rows,
+        }
     }
 
     pub fn reference_date(&self) -> Date {
@@ -692,6 +681,9 @@ impl OptionletStripper2 {
         &self.atm_prices
     }
 
+    /// Rounded additive spread for each benchmark. Use the actual fitted
+    /// knots for repricing near zero, where subtracting two quotes can
+    /// lose a residual smaller than the spread's rounding unit.
     pub fn spreads_vol(&self) -> &[f64] {
         &self.spreads_vol
     }
@@ -702,17 +694,20 @@ impl OptionletStripper2 {
 
     /// Rectangular `StrippedOptionletSurface` when `mode == PiecewiseGroupSpread`.
     pub fn stripped_surface(&self) -> Option<&StrippedOptionletSurface> {
-        self.rectangular_surface.as_ref()
+        match &self.smiles {
+            Smiles::Rectangular(s) => Some(s),
+            Smiles::Inserted { .. } => None,
+        }
     }
 
     /// Optionlet strike knots for fixing node `i` (includes inserted ATM knots in `QuantLibKnotInsert`).
     pub fn optionlet_strikes(&self, i: usize) -> Option<&[f64]> {
-        self.ragged_smiles.get(i).map(|s| s.x.as_slice())
+        self.rows().get(i).map(|s| s.x.as_slice())
     }
 
     /// Optionlet volatilities for fixing node `i`.
     pub fn optionlet_volatilities(&self, i: usize) -> Option<&[f64]> {
-        self.ragged_smiles.get(i).map(|s| s.y.as_slice())
+        self.rows().get(i).map(|s| s.y.as_slice())
     }
 
     pub fn volatility(
@@ -721,32 +716,28 @@ impl OptionletStripper2 {
         strike: f64,
         extrapolate: bool,
     ) -> Result<f64, OptionletSurfaceError> {
-        if let Some(s) = &self.rectangular_surface {
-            return s.volatility(date, strike, extrapolate);
-        }
-        if date < self.reference || (!extrapolate && date > *self.dates.last().expect("non-empty"))
-        {
-            return Err(OptionletSurfaceError::OutOfRange);
-        }
-        let t = self.clock.year_fraction(self.reference, date, None, None);
-        if !t.is_finite()
-            || t < 0.
-            || !strike.is_finite()
-            || (!extrapolate
-                && (t > *self.times.last().expect("non-empty")
-                    || strike < self.min_strike
-                    || strike > self.max_strike))
-        {
-            return Err(OptionletSurfaceError::OutOfRange);
-        }
-        let section: Vec<f64> = self.ragged_smiles.iter().map(|s| s.eval(strike)).collect();
-        let vol = LinearInterpolator::try_new(self.times.clone(), section)
-            .map_err(|_| OptionletSurfaceError::InvalidVolatility)?
-            .eval(t);
-        if vol.is_finite() && vol >= 0. {
-            Ok(vol)
-        } else {
-            Err(OptionletSurfaceError::InvalidVolatility)
+        match &self.smiles {
+            Smiles::Rectangular(s) => s.volatility(date, strike, extrapolate),
+            Smiles::Inserted {
+                rows,
+                min_strike,
+                max_strike,
+            } => {
+                let t = self.clock.year_fraction(self.reference, date, None, None);
+                if date < self.reference
+                    || !t.is_finite()
+                    || t < 0.
+                    || !strike.is_finite()
+                    || (!extrapolate
+                        && (date > self.dates[self.dates.len() - 1]
+                            || t > self.times[self.times.len() - 1]
+                            || strike < *min_strike
+                            || strike > *max_strike))
+                {
+                    return Err(OptionletSurfaceError::OutOfRange);
+                }
+                crate::optionlet_surface::linear_section(&self.times, rows, t, strike)
+            }
         }
     }
 
@@ -757,14 +748,9 @@ impl OptionletStripper2 {
         strike: f64,
         extrapolate: bool,
     ) -> Result<f64, OptionletStripper2Error> {
-        let mut pv = 0.;
-        for p in &benchmark.periods {
-            let sigma = self.volatility(p.fixing, strike, extrapolate)?;
-            let unit = self
-                .model
-                .unit_price(p.forward, strike, p.expiry, sigma, true)?;
-            pv = unit.mul_add(p.accrual * p.discount, pv);
-        }
-        Ok(pv)
+        benchmark.validate(0)?;
+        benchmark.cap_pv(self.model, strike, |date| {
+            Ok(self.volatility(date, strike, extrapolate)?)
+        })
     }
 }

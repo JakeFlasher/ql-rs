@@ -15,7 +15,11 @@ fn close(x: f64, y: f64, e: f64) {
 fn rel(x: f64, y: f64, e: f64) {
     close(x, y, e * y.abs());
 }
-fn fixed<T: Real>(rates: &[f64], forward: T) -> DailySpreadAccrual<T> {
+fn observed(
+    rates: &[f64],
+    clock: DayCounter,
+    daily_spread: bool,
+) -> (OvernightCoupon, IndexFixings) {
     let ix = Arc::new(RateIndex::estr());
     let mut at = d(0);
     let mut fix = vec![];
@@ -27,29 +31,52 @@ fn fixed<T: Real>(rates: &[f64], forward: T) -> DailySpreadAccrual<T> {
             .unwrap();
     }
     let h = IndexFixings::try_new(&ix, fix).unwrap();
-    let curve = FlatForwardCurve::new(at, forward);
-    let market = IndexMarket {
-        as_of: at,
-        history: &h,
-        policy: FixingPolicy::default(),
-        forward: &curve,
-        curve_clock: &DayCounter::Act365Fixed,
-    };
-    OvernightCoupon::resolve(
+    let coupon = OvernightCoupon::resolve(
         ix,
         d(0),
         at,
         at,
-        DayCounter::Act365Fixed,
+        clock,
         OvernightConvention {
-            daily_spread: true,
+            daily_spread,
             ..Default::default()
         },
     )
-    .unwrap()
-    .daily_spread_accrual(&market)
-    .unwrap()
+    .unwrap();
+    (coupon, h)
 }
+fn market<'a, T: Real>(
+    history: &'a IndexFixings,
+    forward: &'a FlatForwardCurve<T>,
+) -> IndexMarket<'a, FlatForwardCurve<T>> {
+    IndexMarket {
+        as_of: forward.reference_date,
+        history,
+        policy: FixingPolicy::default(),
+        forward,
+        curve_clock: &forward.day_counter,
+    }
+}
+fn fixed<T: Real>(rates: &[f64], forward: T) -> DailySpreadAccrual<T> {
+    let (coupon, h) = observed(rates, DayCounter::Act365Fixed, true);
+    let curve = FlatForwardCurve::new(coupon.accrual_end(), forward);
+    coupon.daily_spread_accrual(&market(&h, &curve)).unwrap()
+}
+#[test]
+fn nested_daily_spread_round_trips_three_equal_gross_factors() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let coupon = fixed(&[0., 0., 0.], J::zero());
+    let s = J::variable(Dual2::variable(0.06, 0));
+    let target = ((s / 360. + 1.).powf(3.) - 1.) * (360. / 365.);
+    let quote = ql_instruments::implied_daily_spread(&[(J::one(), coupon)], target)
+        .unwrap()
+        .unwrap();
+    close(quote.val(), s.val(), 1e-13);
+    close(quote.dv.val, 1., 1e-13);
+    close(quote.dv.d1[0], 0., 1e-13);
+    close(quote.dv.d2[0][0], 0., 1e-13);
+}
+
 #[test]
 fn three_daily_gross_factors_have_their_own_spread_jet_not_a_plain_annuity() {
     type J = Dual2<1>;
@@ -278,6 +305,33 @@ fn scaled_prefix_products_return_to_finite_cash_and_risk() {
         1e-22 * g.val,
         2e-14,
     );
+
+    // The collar's product stays close to one throughout the same path.
+    // Sharing the unbounded product's exponent would erase the cap risk.
+    type J = Dual2<1>;
+    let cap = J::new(0.05, 0);
+    let floor = J::from_value(-0.05);
+    let mut expected = J::one();
+    for (i, &weight) in w.iter().enumerate() {
+        let r = if i < 48 { cap } else { floor };
+        expected *= r * weight + 1.;
+    }
+    let (coupon, history) = observed(&rates, DayCounter::Act365Fixed, true);
+    let curve = FlatForwardCurve::new(at, J::zero());
+    let collar = coupon
+        .local_bounded_value(
+            &market(&history, &curve),
+            1.,
+            J::one(),
+            J::zero(),
+            ql_instruments::OvernightLocalBounds::Collar { floor, cap },
+            ql_instruments::OvernightLocalProjection::KnownOnly,
+        )
+        .unwrap()
+        .bounded_amount;
+    close(collar.val, (expected.val - 1.) * scale, 4e-15);
+    rel(collar.d1[0], expected.d1[0] * scale, 2e-14);
+    rel(collar.d2[0][0], expected.d2[0][0] * scale, 2e-14);
 
     let one = fixed(&[1e308], 0.);
     rel(one.cash_change(0., -1e308).unwrap(), -1e308 / 365., 2e-15);
@@ -547,5 +601,96 @@ fn overnight_daily_spread_cdi_and_ibor_tape_rollback_on_err_zero_leak() {
 
     if let Some(mut tape) = guard.stop() {
         tape.clear();
+    }
+}
+
+#[test]
+fn the_cash_coupon_and_its_inverse_use_the_same_daily_factors() {
+    type J = Dual2<1>;
+    for (rates, spread) in [
+        (vec![0.04], (-0.04_f64).next_up()),
+        (vec![1e-16, -1e-16], 0.),
+        (vec![1e-16, -1e-16], 1e-38),
+        (vec![1e-150, 1e-150, -1e-150, -1e-150], 0.),
+        (vec![1e200], -1e200),
+    ] {
+        let (coupon, history) = observed(&rates, DayCounter::Act365Fixed, true);
+        let end = coupon.accrual_end();
+        let forward = FlatForwardCurve::new(end, J::zero());
+        let market = market(&history, &forward);
+        let s = J::new(spread, 0);
+        let c = coupon.daily_spread_accrual(&market).unwrap();
+        let (cash, _, _) = c.cash_jet(s).unwrap();
+        let v = coupon
+            .local_bounded_value(
+                &market,
+                1.,
+                J::one(),
+                s,
+                ql_instruments::OvernightLocalBounds::Cap(J::from_value(1.)),
+                ql_instruments::OvernightLocalProjection::KnownOnly,
+            )
+            .unwrap();
+        let w = 1. / 360.;
+        let expected = if rates.len() == 1 {
+            (rates[0] + spread) / 365.
+        } else if rates.len() == 4 {
+            // (1-x²)² - 1 to binary64 precision.
+            -2. * (rates[0] * w).powi(2) * (360. / 365.)
+        } else {
+            // (1+(s+r)w)(1+(s-r)w)-1 has a negative second-order term.
+            (2. * spread * w + (spread * spread - rates[0] * rates[0]) * w * w) * (360. / 365.)
+        };
+        rel(v.plain.amount.val, expected, 2e-15);
+        rel(v.plain.amount.val, cash.val, 2e-15);
+        rel(v.plain.amount.d1[0], cash.d1[0], 2e-15);
+        rel(v.plain.amount.d2[0][0], cash.d2[0][0], 2e-15);
+        assert_eq!(v.plain.amount.into_parts(), v.bounded_amount.into_parts());
+        assert_eq!(v.plain.rate.into_parts(), v.bounded_rate.into_parts());
+        let accrued = coupon
+            .accrued_amount(end, &market, 1., J::one(), s)
+            .unwrap();
+        assert_eq!(accrued.into_parts(), v.plain.amount.into_parts());
+    }
+}
+
+#[test]
+fn daily_strike_comparison_retains_the_unrounded_inside_spread() {
+    use ql_instruments::{OvernightLocalBounds as Bounds, OvernightLocalProjection::KnownOnly};
+    type J = Dual2<2>;
+    let (c, history) = observed(&[0.04], DayCounter::Act360, true);
+    let forward = FlatForwardCurve::new(c.accrual_end(), J::zero());
+    let market = market(&history, &forward);
+    let k = J::new(0.04, 1);
+    for (bound, s) in [(Bounds::Cap(k), 1e-20), (Bounds::Floor(k), -1e-20)] {
+        let value = |x| {
+            c.local_bounded_value(
+                &market,
+                360.,
+                J::from_value(-1.),
+                J::new(x, 0),
+                bound,
+                KnownOnly,
+            )
+            .unwrap()
+        };
+        let v = value(s);
+        assert_eq!(v.plain.amount.d1, [-1., 0.]);
+        assert_eq!(v.bounded_amount.d1, [0., -1.]);
+        assert_eq!(value(0.).bounded_amount.d1, [-1., 0.]);
+    }
+}
+
+#[test]
+fn tiny_index_return_survives_annualization_and_notional_scaling() {
+    let tiny = f64::from_bits(1);
+    let forward = FlatForwardCurve::new(d(1), 0.);
+    for daily_spread in [false, true] {
+        let (c, h) = observed(&[tiny], DayCounter::Act365Fixed, daily_spread);
+        let market = market(&h, &forward);
+        let v = c.value(&market, 1e300, -1., 0.).unwrap();
+        assert_eq!(v.effective_index_rate, tiny);
+        assert_eq!(v.rate, -tiny);
+        rel(v.amount, -tiny * (1e300 / 365.), 1e-15);
     }
 }

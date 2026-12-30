@@ -7,7 +7,13 @@ use super::{
     EnergyObservation, EnergyPriceSource, StandardCommodityUnit, convert_price, exchange_rate,
     market::label, normalize_observations,
 };
-use ql_ad::{Real, TapeScope};
+use crate::apo_moments::{
+    centered_covariance, in_units, log_covariance, match_lognormal, quoted_vols, term_covariance,
+    vol_unit, weighted_variance,
+};
+use crate::apo_spread_and_swaption::black_std;
+use crate::spreads::{kirk_deviation, kirk_residual, spread_gap};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
 use ql_curves::{CashflowDiscount, SwapValuationDates};
 use ql_instruments::OptionType;
 use ql_time::{Date, DayCounter};
@@ -338,6 +344,13 @@ pub struct DatedEnergyAveragePriceOption<T: Real = f64> {
     periods: Vec<DatedEnergyApoPeriod<T>>,
 }
 
+fn fixing_time(clock: &DayCounter, reference: Date, fixing: Date) -> Result<f64, EnergyError> {
+    let time = ql_curves::curve_time(clock, reference, fixing);
+    (fixing >= reference && time.is_finite() && time >= 0.)
+        .then_some(time)
+        .ok_or(EnergyError::InvalidTerms)
+}
+
 impl<T: Real> DatedEnergyAveragePriceOption<T> {
     pub fn new(
         index: EnergyIndex,
@@ -421,11 +434,6 @@ impl<T: Real> DatedEnergyAveragePriceOption<T> {
                 leg_market.discount_clock,
                 dates.npv_date,
             )?;
-            let idx_mkt = leg_market
-                .index
-                .as_ref()
-                .ok_or(EnergyError::MissingMarket)?;
-
             let mut rate = |from: &str, to: &str, d: Date, purpose: EnergyFxUse| {
                 exchange_rate(&mut fx, from, to, d, purpose)
             };
@@ -437,6 +445,10 @@ impl<T: Real> DatedEnergyAveragePriceOption<T> {
                 if !dates.entitled(p.payment_date) {
                     continue;
                 }
+                let idx_mkt = leg_market
+                    .index
+                    .as_ref()
+                    .ok_or(EnergyError::MissingMarket)?;
                 let df = disc.at(p.payment_date)?;
                 let idx_unit_factor = self
                     .physical_bridge
@@ -456,10 +468,16 @@ impl<T: Real> DatedEnergyAveragePriceOption<T> {
 
                 let mut realized_avg = T::zero();
                 let mut realized_count = 0usize;
+                let mut future_count = 0usize;
+                let mut future_avg = T::zero();
+                let mut immediate = T::zero();
                 let mut future_fwds: Vec<T> = Vec::new();
                 let mut future_weights: Vec<f64> = Vec::new();
                 let mut future_times: Vec<f64> = Vec::new();
                 let mut future_vols: Vec<T> = Vec::new();
+                // Net each observation against the converted strike before
+                // rounding the published and projected subtotals.
+                let mut gap_terms = Vec::new();
 
                 for o in &p.observations {
                     if o.weight == 0.0 {
@@ -474,12 +492,16 @@ impl<T: Real> DatedEnergyAveragePriceOption<T> {
                         fx_date,
                         fx_use,
                     )?;
+                    let weight = Wide::from_f64(o.weight);
+                    gap_terms.push((weight * idx_unit_factor, [raw_px, ex]));
+                    gap_terms.push((-weight * strike_unit_factor, [p.strike.amount, strike_fx]));
                     let mut conv_px = convert_price(raw_px, ex, idx_unit_factor);
                     if let Some(b) = &self.basis {
                         let bf = self
                             .physical_bridge
                             .price_factor_in(b.unit, p.quantity_unit)?;
                         let bex = rate(&b.currency, &self.payment_currency, fx_date, fx_use)?;
+                        gap_terms.push((weight * bf, [b.amount, bex]));
                         conv_px += convert_price(b.amount, bex, bf);
                     }
                     if !conv_px.all_lanes_finite() {
@@ -492,19 +514,18 @@ impl<T: Real> DatedEnergyAveragePriceOption<T> {
                             realized_count += 1;
                         }
                         EnergyPriceSource::Forecast => {
+                            future_count += 1;
+                            let weighted = conv_px * o.weight;
+                            future_avg += weighted;
+                            let t_fix = fixing_time(vol_clock, vol_reference, o.fixing_date)?;
+                            // A forecast at the model origin retains its forward risk,
+                            // but shifts the strike like a known fixing.
+                            if t_fix == 0. {
+                                immediate += weighted;
+                                continue;
+                            }
                             if !is_normal && conv_px.val() <= 0.0 {
                                 return Err(EnergyError::InvalidPrice);
-                            }
-                            if o.fixing_date < vol_reference {
-                                return Err(EnergyError::InvalidTerms);
-                            }
-                            let t_fix = if o.fixing_date == vol_reference {
-                                0.0
-                            } else {
-                                vol_clock.year_fraction(vol_reference, o.fixing_date, None, None)
-                            };
-                            if !t_fix.is_finite() || t_fix < 0.0 {
-                                return Err(EnergyError::InvalidTerms);
                             }
                             let vol = volatility(o.fixing_date, t_fix, conv_px)?;
                             if !vol.all_lanes_finite() || vol.val() < 0.0 {
@@ -518,20 +539,24 @@ impl<T: Real> DatedEnergyAveragePriceOption<T> {
                     }
                 }
 
-                let future_count = future_fwds.len();
-                let m1: T = future_fwds
-                    .iter()
-                    .zip(future_weights.iter())
-                    .fold(T::zero(), |acc, (&f, &w)| acc + f * w);
                 let k_eff = k_conv - realized_avg;
-
-                let unit_option_undisc = if future_count == 0 {
-                    vanilla_intrinsic(p.option_type, realized_avg - k_conv)
+                let gap = T::sum_products(&gap_terms);
+                let unit_option_undisc = if future_fwds.is_empty() {
+                    vanilla_intrinsic(p.option_type, gap)
                 } else {
+                    let live_avg = if future_count == future_fwds.len() {
+                        future_avg
+                    } else {
+                        future_fwds
+                            .iter()
+                            .zip(&future_weights)
+                            .fold(T::zero(), |acc, (&f, &w)| acc + f * w)
+                    };
                     price_apo_future_slice(
                         p.option_type,
-                        k_eff,
-                        m1,
+                        k_eff - immediate,
+                        live_avg,
+                        gap,
                         &future_fwds,
                         &future_weights,
                         &future_times,
@@ -549,9 +574,16 @@ impl<T: Real> DatedEnergyAveragePriceOption<T> {
                     EnergyFxUse::Reporting,
                 )?;
                 let reporting_pv = local_pv * rep_fx;
-                if ![realized_avg, m1, k_conv, k_eff, local_pv, reporting_pv]
-                    .iter()
-                    .all(|x| x.all_lanes_finite())
+                if ![
+                    realized_avg,
+                    future_avg,
+                    k_conv,
+                    k_eff,
+                    local_pv,
+                    reporting_pv,
+                ]
+                .iter()
+                .all(|x| x.all_lanes_finite())
                 {
                     return Err(EnergyError::InvalidValue);
                 }
@@ -563,8 +595,8 @@ impl<T: Real> DatedEnergyAveragePriceOption<T> {
                     realized_count,
                     future_count,
                     realized_prefix_average: realized_avg,
-                    future_expected_average: m1,
-                    total_expected_average: realized_avg + m1,
+                    future_expected_average: future_avg,
+                    total_expected_average: realized_avg + future_avg,
                     converted_strike: k_conv,
                     effective_strike: k_eff,
                     local_pv,
@@ -592,35 +624,23 @@ fn vanilla_intrinsic<T: Real>(option_type: OptionType, forward_minus_strike: T) 
 }
 
 #[inline]
-fn black_undiscounted<T: Real>(option_type: OptionType, forward: T, strike: T, std_dev: T) -> T {
-    if strike.val() <= 0.0 {
-        return match option_type {
-            OptionType::Call => forward - strike,
-            OptionType::Put => T::zero(),
-        };
-    }
-    if std_dev.val() <= 1e-15 {
-        return vanilla_intrinsic(option_type, forward - strike);
-    }
-    ql_vol::black76_undiscounted(forward, strike, std_dev, T::one(), option_type.is_call())
-}
-
-#[inline]
 fn bachelier_undiscounted<T: Real>(
     option_type: OptionType,
     forward: T,
     strike: T,
     std_dev: T,
 ) -> T {
-    if std_dev.val() <= 1e-15 {
+    if std_dev.val() <= 0. {
         return vanilla_intrinsic(option_type, forward - strike);
     }
-    let diff = forward - strike;
-    let d = diff / std_dev;
-    match option_type {
-        OptionType::Call => diff * d.norm_cdf() + std_dev * d.norm_pdf(),
-        OptionType::Put => (-diff) * (-d).norm_cdf() + std_dev * d.norm_pdf(),
-    }
+    ql_vol::bachelier_price(
+        forward,
+        strike,
+        std_dev,
+        T::one(),
+        T::one(),
+        option_type.is_call(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -628,6 +648,7 @@ fn price_apo_future_slice<T: Real>(
     option_type: OptionType,
     k_eff: T,
     m1: T,
+    gap: T,
     fwds: &[T],
     weights: &[f64],
     times: &[f64],
@@ -636,98 +657,94 @@ fn price_apo_future_slice<T: Real>(
     model: EnergyApoModel<T>,
 ) -> Result<T, EnergyError> {
     let n = fwds.len();
+    if !matches!(model, EnergyApoModel::Bachelier { .. }) && k_eff.val() <= 0. {
+        return Ok(if option_type.is_call() {
+            gap
+        } else {
+            T::zero()
+        });
+    }
+    let black = |sd: T| {
+        if sd.val() <= 0. {
+            vanilla_intrinsic(option_type, gap)
+        } else {
+            ql_vol::black76_with_difference(m1, k_eff, gap, sd, T::one(), option_type.is_call())
+        }
+    };
+    // Repeated deliveries fixed by one shock reduce to a single option.
+    // Equal quoted vols may have independent active seeds.
+    if n == 1
+        || (times.iter().all(|&t| t == times[0])
+            && vols
+                .iter()
+                .all(|v| v.val() == vols[0].val() && !v.has_nonzero_derivative_lanes()))
+    {
+        let sd = vols[0] * times[0].sqrt();
+        return Ok(if matches!(model, EnergyApoModel::Bachelier { .. }) {
+            bachelier_undiscounted(
+                option_type,
+                gap,
+                T::zero(),
+                sd * weights.iter().sum::<f64>(),
+            )
+        } else {
+            black(sd)
+        });
+    }
+    let (unit, vols) = quoted_vols(vols, times);
+    let cov = |i, j| term_covariance(&vols, times, beta, i, j);
+    let shares = || {
+        fwds.iter()
+            .zip(weights)
+            .map(|(&f, &w)| f * w / m1)
+            .collect::<Vec<_>>()
+    };
     match model {
         EnergyApoModel::Bachelier { .. } => {
-            let mut var_n = T::zero();
-            for i in 0..n {
-                var_n += vols[i] * vols[i] * (weights[i] * weights[i] * times[i]);
-                for j in 0..i {
-                    let dt = (times[i] - times[j]).abs();
-                    let t_min = times[i].min(times[j]);
-                    let rho = (-beta * dt).exp();
-                    var_n += rho * vols[i] * vols[j] * (2.0 * weights[i] * weights[j] * t_min);
-                }
-            }
-            let sd = var_n.max_val(T::zero()).sqrt();
-            Ok(bachelier_undiscounted(option_type, m1, k_eff, sd))
+            let w: Vec<T> = weights.iter().copied().map(T::from_f64).collect();
+            let sd = spread_std_dev(weighted_variance(&w, cov))? * unit;
+            Ok(bachelier_undiscounted(option_type, gap, T::zero(), sd))
         }
         EnergyApoModel::TurnbullWakeman { .. } => {
-            // Guaranteed exercise / OTM when k_eff <= 0 (`turnbullwakemanasianengine.cpp:63-80`).
-            if k_eff.val() <= 0.0 {
-                return Ok(match option_type {
-                    OptionType::Call => m1 - k_eff,
-                    OptionType::Put => T::zero(),
-                });
-            }
-            let mut mu2 = T::zero();
-            for i in 0..n {
-                let xi = fwds[i] * weights[i];
-                let d_ii = (vols[i] * vols[i] * times[i]).exp_m1();
-                mu2 += xi * xi * d_ii;
-                for j in 0..i {
-                    let xj = fwds[j] * weights[j];
-                    let dt = (times[i] - times[j]).abs();
-                    let t_min = times[i].min(times[j]);
-                    let rho = (-beta * dt).exp();
-                    let d_ij = (rho * vols[i] * vols[j] * t_min).exp_m1();
-                    mu2 += xi * xj * d_ij * 2.0;
-                }
-            }
-            let rel_var = (mu2 / (m1 * m1)).max_val(T::zero());
-            let std_dev = rel_var.ln_1p().max_val(T::zero()).sqrt();
-            Ok(black_undiscounted(option_type, m1, k_eff, std_dev))
+            let (sd, _) = match_lognormal(&shares(), unit, cov);
+            Ok(black(sd))
         }
         EnergyApoModel::Vorst { .. } => {
-            if k_eff.val() <= 0.0 {
-                return Ok(match option_type {
-                    OptionType::Call => m1 - k_eff,
-                    OptionType::Put => T::zero(),
-                });
-            }
             let w_sum: f64 = weights.iter().sum();
-            let w_tilde: Vec<f64> = weights.iter().map(|&w| w / w_sum).collect();
-            let mut mu_g = T::zero();
-            let mut v_g = T::zero();
+            let w: Vec<T> = weights.iter().map(|&w| T::from_f64(w / w_sum)).collect();
+            let mut mu = T::zero();
             for i in 0..n {
-                let c_ii = vols[i] * vols[i] * times[i];
-                mu_g += (fwds[i].ln() - c_ii * 0.5) * w_tilde[i];
-                v_g += c_ii * (w_tilde[i] * w_tilde[i]);
-                for j in 0..i {
-                    let dt = (times[i] - times[j]).abs();
-                    let t_min = times[i].min(times[j]);
-                    let rho = (-beta * dt).exp();
-                    let c_ij = rho * vols[i] * vols[j] * t_min;
-                    v_g += c_ij * (2.0 * w_tilde[i] * w_tilde[j]);
-                }
+                mu += (fwds[i].ln() - cov(i, i) * unit * unit * 0.5) * w[i];
             }
-            let eg_unit = (mu_g + v_g * 0.5).exp();
-            let eg_scaled = eg_unit * w_sum;
-            // Vorst (1992) strike adjustment: K_vorst = K_eff - (E[A] - E[G]).
-            let k_vorst = k_eff - (m1 - eg_scaled);
-            let sd_g = v_g.max_val(T::zero()).sqrt();
-            Ok(black_undiscounted(option_type, eg_scaled, k_vorst, sd_g))
+            let variance = weighted_variance(&w, cov);
+            let sd = spread_std_dev(variance)? * unit;
+            let eg = (mu + variance * unit * unit * 0.5).exp() * w_sum;
+            // Vorst's mean adjustment preserves the arithmetic exercise gap.
+            Ok(if sd.val() == 0. {
+                vanilla_intrinsic(option_type, gap)
+            } else {
+                ql_vol::black76_with_difference(
+                    eg,
+                    eg - gap,
+                    gap,
+                    sd,
+                    T::one(),
+                    option_type.is_call(),
+                )
+            })
         }
         EnergyApoModel::ExactMomentMatchedShiftedLognormal { .. } => {
-            if k_eff.val() <= 0.0 {
-                return Ok(match option_type {
-                    OptionType::Call => m1 - k_eff,
-                    OptionType::Put => T::zero(),
-                });
-            }
-            // Tabulate d_ij = expm1(C_ij) to evaluate central moments (mu2, mu3) without cancellation.
-            let x: Vec<T> = fwds
-                .iter()
-                .zip(weights.iter())
-                .map(|(&f, &w)| f * w)
-                .collect();
-            let mut d_mat = vec![T::zero(); n * n];
+            // Central moments in units of E[A] and the common volatility.
+            let x = shares();
+            let size = n.checked_mul(n).ok_or(EnergyError::InvalidTerms)?;
+            let mut d_mat = Vec::new();
+            d_mat
+                .try_reserve_exact(size)
+                .map_err(|_| EnergyError::InvalidTerms)?;
+            d_mat.resize(size, T::zero());
             for i in 0..n {
-                d_mat[i * n + i] = (vols[i] * vols[i] * times[i]).exp_m1();
-                for j in 0..i {
-                    let dt = (times[i] - times[j]).abs();
-                    let t_min = times[i].min(times[j]);
-                    let rho = (-beta * dt).exp();
-                    let d = (rho * vols[i] * vols[j] * t_min).exp_m1();
+                for j in 0..=i {
+                    let d = centered_covariance(cov(i, j), unit, unit);
                     d_mat[i * n + j] = d;
                     d_mat[j * n + i] = d;
                 }
@@ -748,17 +765,18 @@ fn price_apo_future_slice<T: Real>(
                 mu2 += x[i] * row_i;
                 mu3_deg2 += x[i] * row_i * row_i;
             }
-            if mu2.val() <= 1e-24 * (m1.val() * m1.val()).max(1.0) {
-                return Ok(vanilla_intrinsic(option_type, m1 - k_eff));
+            if mu2.val() <= 0. {
+                return Ok(vanilla_intrinsic(option_type, gap));
             }
-            let raw_mu3 = mu3_deg2 * 3.0 + mu3_deg3;
+            let raw_mu3 = mu3_deg2 * 3.0 + mu3_deg3 * unit * unit;
             let mu3 = if raw_mu3.val() < 0.0 {
                 T::zero()
             } else {
                 raw_mu3
             };
-            let sd = mu2.sqrt();
-            let skew = mu3 / (mu2 * sd);
+            let relative_sd = mu2.sqrt();
+            let sd = relative_sd * unit * m1;
+            let skew = (mu3 / (mu2 * relative_sd)) * unit;
             // Solve s^3 + 3 s - skew = 0 without subtraction: u^3 = (skew + sqrt(skew^2 + 4)) / 2,
             // s = u - 1/u = skew / (u^2 + 1 + u^-2).
             let u3 = (skew + (skew * skew + 4.0).sqrt()) * 0.5;
@@ -766,8 +784,8 @@ fn price_apo_future_slice<T: Real>(
             let u2 = u * u;
             let s = skew / (u2 + 1.0 + T::one() / u2);
             if skew.val() <= 1e-4 {
-                let base = bachelier_undiscounted(option_type, m1, k_eff, sd);
-                let d = (m1 - k_eff) / sd;
+                let base = bachelier_undiscounted(option_type, gap, T::zero(), sd);
+                let d = (gap) / sd;
                 if d.val().abs() > 38.0 {
                     return Ok(base);
                 }
@@ -780,8 +798,15 @@ fn price_apo_future_slice<T: Real>(
             let w = s * s;
             let eta = w.ln_1p().max_val(T::zero()).sqrt();
             let mu_y = sd / s;
-            let strike_y = mu_y + (k_eff - m1);
-            Ok(black_undiscounted(option_type, mu_y, strike_y, eta))
+            let strike_y = mu_y - gap;
+            Ok(ql_vol::black76_with_difference(
+                mu_y,
+                strike_y,
+                gap,
+                eta,
+                T::one(),
+                option_type.is_call(),
+            ))
         }
     }
 }
@@ -801,9 +826,9 @@ pub enum EnergySpreadOptionModel {
     Bachelier,
 }
 
-/// Checked standalone Bjerksund–Stensland (2011) spread option formula matching
-/// `QuantLib::BjerksundStenslandSpreadEngine` (`bjerksundstenslandspreadengine.cpp` at `156c70ecb`),
-/// generalized to distinct leg fixing times `(t1, t2)` for calendar spreads and exact negative-strike symmetry.
+/// Bjerksund–Stensland spread option with distinct fixing times and signed strikes.
+/// Use the QuantLib projection when it beats or ties unconditional exercise.
+/// Otherwise take the higher of the always-exercise and never-exercise values.
 #[allow(clippy::too_many_arguments)]
 pub fn bjerksund_stensland_spread_option<T: Real>(
     f1: T,
@@ -821,7 +846,7 @@ pub fn bjerksund_stensland_spread_option<T: Real>(
         EnergySpreadOptionModel::BjerksundStensland,
         (f1, vol1, t1),
         (f2, vol2, t2),
-        strike,
+        (strike, None),
         rho,
         discount_factor,
         option_type,
@@ -847,7 +872,7 @@ pub fn kirk_spread_option_dated<T: Real>(
         EnergySpreadOptionModel::Kirk,
         (f1, vol1, t1),
         (f2, vol2, t2),
-        strike,
+        (strike, None),
         rho,
         discount_factor,
         option_type,
@@ -872,7 +897,7 @@ pub fn bachelier_spread_option<T: Real>(
         EnergySpreadOptionModel::Bachelier,
         (f1, normal_vol1, t1),
         (f2, normal_vol2, t2),
-        strike,
+        (strike, None),
         rho,
         discount_factor,
         option_type,
@@ -883,7 +908,7 @@ fn price_two_leg_spread<T: Real>(
     model: EnergySpreadOptionModel,
     (f1, vol1, t1): (T, T, f64),
     (f2, vol2, t2): (T, T, f64),
-    strike: T,
+    (strike, strip_gap): (T, Option<T>),
     rho: T,
     df: T,
     opt: OptionType,
@@ -905,12 +930,31 @@ fn price_two_leg_spread<T: Real>(
         {
             return Err(EnergyError::InvalidTerms);
         }
+        // A fixing at the origin shifts the strike exactly, as it does for
+        // a strip with one live leg. Its quoted volatility is immaterial.
+        let ([f1, f2], strike, unit) = if normal {
+            ([f1, f2], strike, 1.)
+        } else {
+            ql_vol::scaled_spread_inputs([f1, f2], strike, false)
+        };
+        let gap = strip_gap.map_or_else(|| spread_gap(f1, f2, strike), |d| d * unit.recip());
         let value = df
-            * if normal {
+            * if t1 == 0. || t2 == 0. {
+                let (f, k, d, sd, direction) = if t1 == 0. {
+                    (f2, f1 - strike, -gap, vol2 * t2.sqrt(), flipped(opt))
+                } else {
+                    (f1, f2 + strike, gap, vol1 * t1.sqrt(), opt)
+                };
+                if normal {
+                    bachelier_undiscounted(direction, d, T::zero(), sd)
+                } else {
+                    ql_vol::black76_with_difference(f, k, d, sd, T::one(), direction.is_call())
+                }
+            } else if normal {
                 bachelier_undiscounted(
                     opt,
-                    f1 - f2,
-                    strike,
+                    gap,
+                    T::zero(),
                     two_leg_std_dev(vol1, vol2, t1, t2, rho)?,
                 )
             } else {
@@ -920,10 +964,11 @@ fn price_two_leg_spread<T: Real>(
                     [vol1, vol2],
                     [t1, t2],
                     rho,
-                    strike,
+                    (strike, gap),
                     opt,
                 )?
             };
+        let value = value * unit;
         value
             .all_lanes_finite()
             .then_some(value)
@@ -951,21 +996,25 @@ fn spread_std_dev<T: Real>(variance: T) -> Result<T, EnergyError> {
 }
 
 fn two_leg_std_dev<T: Real>(v1: T, v2: T, t1: f64, t2: f64, rho: T) -> Result<T, EnergyError> {
-    let common = t1.min(t2);
-    let gap = v1 - v2;
-    if t1 == t2 && rho.val() == 1.0 && !rho.has_nonzero_derivative_lanes() {
-        return Ok(if gap.val() == 0.0 {
-            T::zero()
+    if t1 == t2 {
+        let sd = ql_math::correlated_difference_std_dev(v1, v2, rho) * t1.sqrt();
+        return if sd.all_lanes_finite() {
+            Ok(sd)
         } else {
-            gap.abs() * common.sqrt()
-        });
+            Err(EnergyError::InvalidValue)
+        };
     }
+    let common = t1.min(t2);
+    let unit = vol_unit([v1, v2]);
+    let (v1, v2) = (in_units(v1, unit), in_units(v2, unit));
+    let gap = v1 - v2;
     // On the shared fixing interval, square the difference before adding decorrelation risk.
-    spread_std_dev(
-        (gap * gap + (T::one() - rho) * v1 * v2 * 2.0) * common
-            + v1 * v1 * (t1 - common)
-            + v2 * v2 * (t2 - common),
-    )
+    Ok(unit
+        * spread_std_dev(
+            (gap * gap + (T::one() - rho) * v1 * v2 * 2.0) * common
+                + v1 * v1 * (t1 - common)
+                + v2 * v2 * (t2 - common),
+        )?)
 }
 
 fn lognormal_spread_undiscounted<T: Real>(
@@ -974,37 +1023,103 @@ fn lognormal_spread_undiscounted<T: Real>(
     vols: [T; 2],
     times: [f64; 2],
     rho: T,
-    strike: T,
+    (strike, gap): (T, T),
     opt: OptionType,
 ) -> Result<T, EnergyError> {
     // Swapping the legs for negative strikes keeps b in (0, 1].
-    let (i, j, k, opt) = if strike.val() < 0.0 {
-        (1, 0, -strike, flipped(opt))
+    let (i, j, k, gap, opt) = if strike.val() < 0.0 {
+        (1, 0, -strike, -gap, flipped(opt))
     } else {
-        (0, 1, strike, opt)
+        (0, 1, strike, gap, opt)
     };
     let (f1, f2) = (forwards[i], forwards[j]);
     let (v1, v2) = (vols[i], vols[j]);
     let (t1, t2) = (times[i], times[j]);
+    // On identical shocks the stochastic legs cancel, even if adding K
+    // to either forward rounds back to the original quote.
+    if model == EnergySpreadOptionModel::BjerksundStensland
+        && rho.val() == 1.
+        && t1 == t2
+        && v1.val() == v2.val()
+        && f1.val() == f2.val()
+        && gap.val() == -k.val()
+    {
+        return Ok(vanilla_intrinsic(opt, gap));
+    }
     let a = f2 + k;
     let b = f2 / a;
-    let sd = two_leg_std_dev(v1, b * v2, t1, t2, rho)?;
-    // Both models reduce to the exchange option for a fixed zero strike.
+    let sd = if t1 == t2 {
+        kirk_deviation(f2, k, v1, v2, rho) * t1.sqrt()
+    } else {
+        two_leg_std_dev(v1, b * v2, t1, t2, rho)?
+    };
+    if sd.val() <= 0. {
+        return Ok(vanilla_intrinsic(opt, gap));
+    }
+    let kirk = |side: OptionType| {
+        ql_vol::black76_with_difference(f1, a, gap, sd, T::one(), side.is_call())
+    };
     if model == EnergySpreadOptionModel::Kirk
         || (k.val() == 0.0 && !k.has_nonzero_derivative_lanes())
+        || (v2.val() == 0. && !v2.has_nonzero_derivative_lanes())
     {
-        return Ok(black_undiscounted(opt, f1, a, sd));
+        return Ok(kirk(opt));
     }
-    if sd.val() <= 1e-14 {
-        return Ok(vanilla_intrinsic(opt, f1 - f2 - k));
-    }
-    let log_m = (f1 / a).ln();
-    let shift = (rho * v1 * t1.min(t2) - b * v2 * t2) * v2 / sd;
+    let log_m = if gap.val().abs() < a.val() * 1e-6 {
+        (gap / a).ln_1p()
+    } else {
+        (f1 / a).ln()
+    };
+    let numerator = if t1 == t2 && rho.val() == 1. && k.val() < f2.val() {
+        (kirk_residual(f2, k, v1, v2) + (rho - 1.) * v1) * t1
+    } else {
+        rho * v1 * t1.min(t2) - b * v2 * t2
+    };
+    let shift = if sd.val() < 1e-80 {
+        ql_math::scaled_math::mul_ratio(v2, numerator, sd)
+    } else {
+        numerator * v2 / sd
+    };
     let d1 = log_m / sd + sd * 0.5;
-    let d2 = d1 - sd + (T::one() - b) * shift;
-    let d3 = d2 - shift;
-    let cp = if opt.is_call() { 1.0 } else { -1.0 };
-    Ok((f1 * (d1 * cp).norm_cdf() - f2 * (d2 * cp).norm_cdf() - k * (d3 * cp).norm_cdf()) * cp)
+    let d0 = d1 - sd;
+
+    // Use one projection for both sides, then add intrinsic by parity.
+    let side = if gap.val() > 0. {
+        OptionType::Put
+    } else {
+        OptionType::Call
+    };
+    // Relative to Kirk the two shifted probabilities have cancelling
+    // linear terms. Expand the small remainder, including its curvature.
+    let projected = if shift.val().abs() < 1e-3 {
+        if d0.val().abs() > 39. {
+            return Ok(kirk(opt));
+        }
+        let (u, v) = ((k / a) * shift, -b * shift);
+        let d = d0;
+        let d2 = d * d;
+        let rem = |h: T| {
+            h * h
+                * (-d * 0.5
+                    + h * ((d2 - 1.) / 6.
+                        + h * (d * (-d2 + 3.) / 24. + h * ((d2 - 6.) * d2 + 3.) / 120.)))
+        };
+        kirk(side) - d.norm_pdf() * (f2 * rem(u) + k * rem(v))
+    } else {
+        let cp = if side.is_call() { 1.0 } else { -1.0 };
+        let inc = |h: T| ql_math::normal_cdf_increment(d1 * cp, (h - sd) * cp);
+        (gap * (d1 * cp).norm_cdf() - f2 * inc((k / a) * shift) - k * inc(-b * shift)) * cp
+    };
+    if !projected.all_lanes_finite() {
+        return Err(EnergyError::InvalidValue);
+    }
+    // Both unconditional rules are feasible and preserve call–put parity.
+    let time_value = projected.max_val(T::zero());
+    Ok(if opt == side {
+        time_value
+    } else {
+        time_value + if opt.is_call() { gap } else { -gap }
+    })
 }
 
 /// Definition of one commodity leg in a [`DatedEnergySpreadStripOption`].
@@ -1135,6 +1250,8 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
     /// - `volatility(leg_idx, fixing_date, t_fix, converted_leg_price)` returns annualized Black
     ///   (or normal, for `Bachelier` — per unit of converted leg price before `signed_weight`) volatility.
     /// - `correlation(leg_i, leg_j, fix_i, fix_j)` returns pairwise correlation $\rho_{ij} \in [-1, 1]$.
+    ///   For two opposite lognormal legs, a zero volatility with active sensitivities
+    ///   still needs its correlation with a live leg. It does not increase `live_legs`.
     #[allow(clippy::too_many_arguments)]
     pub fn price(
         &self,
@@ -1201,8 +1318,10 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                 }
 
                 let mut weighted_forwards = Vec::with_capacity(n_legs);
-                let mut realized_sum = T::zero();
+                let mut realized_sum = ql_math::sample_moments::OrderedSum::default();
+                let mut total = ql_math::sample_moments::OrderedSum::default();
                 let mut live: Vec<LiveLeg<T>> = Vec::with_capacity(n_legs);
+                let mut active_zero = None;
 
                 for l_idx in 0..n_legs {
                     let leg = &self.legs[l_idx];
@@ -1226,35 +1345,32 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                         return Err(EnergyError::InvalidValue);
                     }
                     weighted_forwards.push(w_val);
+                    total.add(w_val);
 
                     match src {
                         EnergyPriceSource::Known | EnergyPriceSource::Fixed => {
-                            realized_sum += w_val;
+                            realized_sum.add(w_val);
                         }
                         EnergyPriceSource::Forecast => {
+                            let t_fix = fixing_time(vol_clock, vol_reference, fix_d)?;
+                            if t_fix == 0. {
+                                realized_sum.add(w_val);
+                                continue;
+                            }
                             if !is_normal && conv.val() <= 0.0 {
                                 return Err(EnergyError::InvalidPrice);
-                            }
-                            if fix_d < vol_reference {
-                                return Err(EnergyError::InvalidTerms);
-                            }
-                            let t_fix = if fix_d == vol_reference {
-                                0.0
-                            } else {
-                                vol_clock.year_fraction(vol_reference, fix_d, None, None)
-                            };
-                            if !t_fix.is_finite() || t_fix < 0.0 {
-                                return Err(EnergyError::InvalidTerms);
                             }
                             let vol = volatility(l_idx, fix_d, t_fix, conv)?;
                             if !vol.all_lanes_finite() || vol.val() < 0.0 {
                                 return Err(EnergyError::InvalidTerms);
                             }
-                            if t_fix == 0.0
-                                || (vol.val() == 0.0
-                                    && (!is_normal || !vol.has_nonzero_derivative_lanes()))
+                            if vol.val() == 0.0
+                                && (!is_normal || !vol.has_nonzero_derivative_lanes())
                             {
-                                realized_sum += w_val;
+                                if n_legs == 2 && vol.has_nonzero_derivative_lanes() {
+                                    active_zero = Some((vol, t_fix));
+                                }
+                                realized_sum.add(w_val);
                             } else {
                                 live.push(LiveLeg {
                                     leg_idx: l_idx,
@@ -1268,33 +1384,59 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                     }
                 }
 
-                let expected_spread = weighted_forwards
-                    .iter()
-                    .copied()
-                    .fold(T::zero(), |a, b| a + b);
-                let k_rem = k_conv - realized_sum;
+                let expected_spread = total.value();
+                total.add(-k_conv);
+                let gap = total.value();
+                realized_sum.add(-k_conv);
+                let k_rem = -realized_sum.value();
                 let live_legs = live.len();
 
                 let unit_pv = match live_legs {
-                    0 => df * vanilla_intrinsic(p.option_type, -k_rem),
+                    0 => df * vanilla_intrinsic(p.option_type, gap),
                     1 => {
                         let l0 = live[0];
                         let w_abs = self.legs[l0.leg_idx].signed_weight.abs();
                         if is_normal {
                             let sd = l0.vol * (w_abs * l0.t_fix.sqrt());
-                            df * bachelier_undiscounted(p.option_type, l0.signed_val, k_rem, sd)
-                        } else if l0.signed_val.val() > 0.0 {
-                            let sd = l0.vol * l0.t_fix.sqrt();
-                            df * black_undiscounted(p.option_type, l0.signed_val, k_rem, sd)
+                            df * bachelier_undiscounted(p.option_type, gap, T::zero(), sd)
                         } else {
-                            // Payoff max(cp * (-|X| - k_rem), 0) == max((-cp) * (|X| - (-k_rem)), 0)
+                            let negative = l0.signed_val.val() < 0.;
+                            let sign = if negative { -1. } else { 1. };
+                            let f = l0.signed_val * sign;
                             let sd = l0.vol * l0.t_fix.sqrt();
-                            df * black_undiscounted(
-                                flipped(p.option_type),
-                                -l0.signed_val,
-                                -k_rem,
+                            let is_call = p.option_type.is_call() != negative;
+                            let price = ql_vol::black76_price_with_difference(
+                                f,
+                                k_rem * sign,
+                                gap * sign,
                                 sd,
-                            )
+                                T::one(),
+                                df,
+                                is_call,
+                            );
+                            // Keep the exact one-asset primal and the joint
+                            // covariance limit of a quoted zero volatility.
+                            if let Some((vol, t)) = active_zero
+                                && weighted_forwards[1 - l0.leg_idx].val() * sign < 0.
+                            {
+                                let dates = &p.leg_fixing_dates;
+                                let rho = correlation(0, 1, dates[0], dates[1])?;
+                                if !rho.all_lanes_finite() || rho.val().abs() > 1. {
+                                    return Err(EnergyError::InvalidTerms);
+                                }
+                                let joint = ql_vol::lognormal_spread_price(
+                                    [f, -weighted_forwards[1 - l0.leg_idx] * sign],
+                                    [sd, vol * t.sqrt()],
+                                    rho * (t.min(l0.t_fix) / t.max(l0.t_fix)).sqrt(),
+                                    k_conv * sign,
+                                    is_call,
+                                )
+                                .map_err(|_| EnergyError::InvalidValue)?
+                                    * df;
+                                T::from_f64(price.val()) + (joint - joint.val())
+                            } else {
+                                price
+                            }
                         }
                     }
                     2 => {
@@ -1309,16 +1451,13 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                             let nv0 = l0.vol * w0.abs();
                             let nv1 = l1.vol * w1.abs();
                             let sgn = if (w0 > 0.0) == (w1 > 0.0) { -1.0 } else { 1.0 };
-                            bachelier_spread_option(
-                                l0.signed_val,
-                                -l1.signed_val,
-                                k_rem,
-                                nv0,
-                                nv1,
+                            price_two_leg_spread(
+                                model,
+                                (l0.signed_val, nv0, l0.t_fix),
+                                (-l1.signed_val, nv1, l1.t_fix),
+                                (k_rem, Some(gap)),
                                 rho * sgn,
                                 df,
-                                l0.t_fix,
-                                l1.t_fix,
                                 p.option_type,
                             )?
                         } else if (l0.signed_val.val() > 0.0) != (l1.signed_val.val() > 0.0) {
@@ -1331,7 +1470,7 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                                 model,
                                 (pos.signed_val, pos.vol, pos.t_fix),
                                 (-neg.signed_val, neg.vol, neg.t_fix),
-                                k_rem,
+                                (k_rem, Some(gap)),
                                 rho,
                                 df,
                                 p.option_type,
@@ -1343,7 +1482,7 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                                 [l0.vol, l1.vol],
                                 [l0.t_fix, l1.t_fix],
                                 [[T::one(), rho], [rho, T::one()]],
-                                k_rem,
+                                (k_rem, gap),
                                 p.option_type,
                             )?
                         }
@@ -1356,11 +1495,7 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                         if ![r01, r02, r12]
                             .iter()
                             .all(|r| r.all_lanes_finite() && r.val().abs() <= 1.0)
-                            || 1.0 + 2.0 * r01.val() * r02.val() * r12.val()
-                                - r01.val().powi(2)
-                                - r02.val().powi(2)
-                                - r12.val().powi(2)
-                                < -1e-12
+                            || !ql_math::is_psd_correlation3(r01.val(), r02.val(), r12.val())
                         {
                             return Err(EnergyError::InvalidTerms);
                         }
@@ -1373,6 +1508,8 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                             let ls = [l0, l1, l2];
                             // Form each covariance row's net exposure before the quadratic form.
                             let loads = ls.map(|l| l.vol * self.legs[l.leg_idx].signed_weight);
+                            let unit = vol_unit(loads.map(Real::abs));
+                            let loads = loads.map(|v| in_units(v, unit));
                             let mut var = T::zero();
                             for i in 0..3 {
                                 let mut row = T::zero();
@@ -1381,12 +1518,11 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                                 }
                                 var += loads[i] * row;
                             }
-                            let fwd = l0.signed_val + l1.signed_val + l2.signed_val;
                             df * bachelier_undiscounted(
                                 p.option_type,
-                                fwd,
-                                k_rem,
-                                spread_std_dev(var)?,
+                                gap,
+                                T::zero(),
+                                spread_std_dev(var)? * unit,
                             )
                         } else {
                             df * lognormal_basket_undiscounted(
@@ -1395,7 +1531,7 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                                 [l0.vol, l1.vol, l2.vol],
                                 [l0.t_fix, l1.t_fix, l2.t_fix],
                                 rmat,
-                                k_rem,
+                                (k_rem, gap),
                                 p.option_type,
                             )?
                         }
@@ -1448,7 +1584,7 @@ fn lognormal_basket_undiscounted<T: Real, const N: usize>(
     vols: [T; N],
     times: [f64; N],
     rhos: [[T; N]; N],
-    k: T,
+    (k, gap): (T, T),
     opt: OptionType,
 ) -> Result<T, EnergyError> {
     let side = signed_vals.map(|v| usize::from(v.val() < 0.0));
@@ -1457,6 +1593,8 @@ fn lognormal_basket_undiscounted<T: Real, const N: usize>(
         means[side[i]] += signed_vals[i].abs();
     }
     let weights: [T; N] = std::array::from_fn(|i| signed_vals[i].abs() / means[side[i]]);
+    let units = [0, 1].map(|p| vol_unit((0..N).filter(|&i| side[i] == p).map(|i| vols[i])));
+    let vols: [T; N] = std::array::from_fn(|i| in_units(vols[i], units[side[i]]));
     let log_cov = |p: usize, q: usize| {
         if means[p].val() == 0.0 || means[q].val() == 0.0 {
             return T::zero();
@@ -1464,6 +1602,13 @@ fn lognormal_basket_undiscounted<T: Real, const N: usize>(
         let pairs = (0..N)
             .filter(|&i| side[i] == p)
             .flat_map(|i| (0..N).filter(|&j| side[j] == q).map(move |j| (i, j)));
+        if units[p].val() != 1. || units[q].val() != 1. {
+            let sum = pairs.fold(T::zero(), |sum, (i, j)| {
+                let c = rhos[i][j] * vols[i] * vols[j] * times[i].min(times[j]);
+                sum + weights[i] * weights[j] * centered_covariance(c, units[p], units[q])
+            });
+            return log_covariance(sum, units[p], units[q]);
+        }
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
         let mut shift = f64::NEG_INFINITY;
@@ -1492,21 +1637,19 @@ fn lognormal_basket_undiscounted<T: Real, const N: usize>(
         }
     };
 
-    let [vp, vn] = [log_cov(0, 0), log_cov(1, 1)];
+    let (sp, sn) = (
+        spread_std_dev(log_cov(0, 0))?,
+        spread_std_dev(log_cov(1, 1))?,
+    );
     if means[1].val() == 0.0 {
-        return Ok(black_undiscounted(opt, means[0], k, spread_std_dev(vp)?));
+        return Ok(black_std(opt, means[0], k, gap, sp * units[0]));
     }
     if means[0].val() == 0.0 {
-        return Ok(black_undiscounted(
-            flipped(opt),
-            means[1],
-            -k,
-            spread_std_dev(vn)?,
-        ));
+        return Ok(black_std(flipped(opt), means[1], -k, -gap, sn * units[1]));
     }
 
     let cov = log_cov(0, 1);
-    let limit = spread_std_dev(vp * vn)?;
+    let limit = sp * sn;
     let rho = if limit.val() == 0.0 {
         T::zero()
     } else if cov.val().abs() > limit.val() {
@@ -1514,13 +1657,13 @@ fn lognormal_basket_undiscounted<T: Real, const N: usize>(
     } else {
         cov / limit
     };
-    lognormal_spread_undiscounted(
+    price_two_leg_spread(
         model,
-        means,
-        [spread_std_dev(vp)?, spread_std_dev(vn)?],
-        [1.0; 2],
+        (means[0], sp * units[0], 1.),
+        (means[1], sn * units[1], 1.),
+        (k, Some(gap)),
         rho,
-        k,
+        T::one(),
         opt,
     )
 }

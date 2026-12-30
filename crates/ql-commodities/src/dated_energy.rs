@@ -223,6 +223,7 @@ pub struct EnergyPayment<T: Real = f64> {
 }
 #[derive(Clone, Debug)]
 pub struct EnergySwapValue<T: Real = f64> {
+    /// Discounted and converted net cash before rounding the two leg reports.
     pub npv: T,
     pub pay_leg_pv: T,
     pub receive_leg_pv: T,
@@ -288,16 +289,16 @@ impl<T: Real> DatedEnergySwap<T> {
         dates: SwapValuationDates,
         fx: impl FnMut(EnergyFxQuery<'_>) -> Result<T, EnergyError>,
     ) -> Result<EnergySwapValue<T>, EnergyError> {
-        self.price_with_pv_terms::<false>(m, dates, fx, |_, _, _, _, _| {})
+        self.price_with_pv_terms(m, dates, fx, &mut Vec::new())
     }
-    // Both reporting cuts use the identical resolved quantities, price data
-    // and FX calls. A fee-inclusive net may need their pre-rounding factors.
-    fn price_with_pv_terms<const EMIT: bool>(
+    // Keep each physical amount, price, conversion, discount and reporting
+    // FX mark separate until the swap and any additional costs are netted.
+    fn price_with_pv_terms(
         &self,
         m: &EnergyMarket<'_, T>,
         dates: SwapValuationDates,
         mut fx: impl FnMut(EnergyFxQuery<'_>) -> Result<T, EnergyError>,
-        mut emit: impl FnMut(T, T, T, T, Wide),
+        terms: &mut Vec<(Wide, [T; 4])>,
     ) -> Result<EnergySwapValue<T>, EnergyError> {
         TapeScope::rollback_on_err(|| {
             if dates.settlement < m.as_of || !market::label(m.report_currency) {
@@ -335,7 +336,7 @@ impl<T: Real> DatedEnergySwap<T> {
                     .at(date)?;
                     let sign = if side == EnergySide::Pay { -1. } else { 1. };
                     let mut cash = T::zero();
-                    let mut components = Vec::new();
+                    let first = terms.len();
                     let mut observations = Vec::with_capacity(clause.observations.len());
                     for o in &clause.observations {
                         if o.weight == 0. {
@@ -345,13 +346,10 @@ impl<T: Real> DatedEnergySwap<T> {
                         let mut convert = |price: T, ccy: &str, unit| {
                             let physical = p.unit.units_in(unit)?;
                             let exchange = rate(ccy, &leg.payment_currency, fx_date, kind)?;
-                            if EMIT {
-                                components.push((
-                                    price,
-                                    exchange,
-                                    Wide::from_f64(sign) * p.quantity * o.weight * physical,
-                                ));
-                            }
+                            terms.push((
+                                Wide::from_f64(sign) * p.quantity * o.weight * physical,
+                                [price, exchange, df, T::one()],
+                            ));
                             Ok::<T, EnergyError>(convert_price(price, exchange, physical))
                         };
                         let (price, source, index_level) = match &leg.price {
@@ -398,10 +396,8 @@ impl<T: Real> DatedEnergySwap<T> {
                         EnergyFxUse::Reporting,
                     )?;
                     let reporting_pv = local_pv * reporting_fx;
-                    if EMIT {
-                        for (price, ex, units) in components {
-                            emit(price, ex, df, reporting_fx, units);
-                        }
+                    for (_, factors) in &mut terms[first..] {
+                        factors[3] = reporting_fx;
                     }
                     if ![cash, local_pv, reporting_pv]
                         .iter()
@@ -426,7 +422,7 @@ impl<T: Real> DatedEnergySwap<T> {
                     });
                 }
             }
-            out.npv = out.pay_leg_pv + out.receive_leg_pv;
+            out.npv = T::sum_products(terms);
             if !out.npv.all_lanes_finite()
                 || !out.pay_leg_pv.all_lanes_finite()
                 || !out.receive_leg_pv.all_lanes_finite()

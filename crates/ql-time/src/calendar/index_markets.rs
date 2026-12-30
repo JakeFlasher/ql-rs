@@ -4,43 +4,48 @@ use std::sync::Arc;
 impl BitsetCalendar {
     /// Sydney banking settlement calendar, including NSW bank-only holidays.
     pub fn australia_settlement() -> Self {
-        Self::australia(true)
+        let mut cal = Self::australian_market("Australia settlement");
+        for y in 1900..=2155 {
+            if y <= 2010 {
+                cal.observed_fixed(y, 4, 25, false);
+            }
+            cal.nth_weekday(y, 8, Weekday::Monday, 1);
+            cal.nth_weekday(y, 10, Weekday::Monday, 1);
+        }
+        cal.add_fixed(2007, 9, 7);
+        cal.add_fixed(2011, 4, 26);
+        cal.add_fixed(2026, 4, 27);
+        cal.add_fixed(2027, 4, 26);
+        cal
     }
+
+    /// RBA overnight cash-rate fixing days. [RITS](https://www.rba.gov.au/payments-and-infrastructure/rits/business-hours.html)
+    /// opens when banks in either Sydney or Melbourne are open.
+    pub fn australia_cash_rate() -> Self {
+        let mut cal = Self::australian_market("Australia cash rate");
+        // Additional closures in RBA F1, series FIRMMCRID.
+        cal.add_fixed(2007, 9, 7);
+        cal.add_fixed(2010, 4, 26);
+        cal.add_fixed(2011, 4, 26);
+        cal
+    }
+
     /// ASX cash-market trading calendar, distinct from Sydney bank holidays.
     pub fn australia_asx() -> Self {
-        Self::australia(false)
+        Self::australian_market("Australia exchange")
     }
-    fn australia(settlement: bool) -> Self {
+
+    fn australian_market(name: &'static str) -> Self {
         let mut cal = Self::weekend_only();
-        cal.name = Arc::from(if settlement {
-            "Australia settlement"
-        } else {
-            "Australia exchange"
-        });
+        cal.name = Arc::from(name);
         for y in 1900..=2155 {
             cal.observe_on_monday(y, 1, 1);
             cal.observe_on_monday(y, 1, 26);
             cal.add_easter(y, -2);
             cal.add_easter(y, 1);
+            cal.add_fixed(y, 4, 25);
             cal.nth_weekday(y, 6, Weekday::Monday, 2);
             cal.christmas_boxing_substitutes(y);
-            if settlement {
-                if y <= 2010 {
-                    cal.observed_fixed(y, 4, 25, false);
-                } else {
-                    cal.add_fixed(y, 4, 25);
-                }
-                cal.nth_weekday(y, 8, Weekday::Monday, 1);
-                cal.nth_weekday(y, 10, Weekday::Monday, 1);
-                match y {
-                    2007 => cal.add_fixed(y, 9, 7),
-                    2011 | 2027 => cal.add_fixed(y, 4, 26),
-                    2026 => cal.add_fixed(y, 4, 27),
-                    _ => {}
-                }
-            } else {
-                cal.add_fixed(y, 4, 25);
-            }
         }
         cal.add_fixed(2022, 9, 22);
         cal

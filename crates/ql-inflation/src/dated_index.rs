@@ -1,7 +1,7 @@
 //! Monthly and quarterly CPI levels. Index availability and cashflow observation
 //! lag are distinct. Forecasts are requested only for periods the index may project.
-use crate::ZeroInflationCurve;
-use ql_ad::{Real, TapeScope};
+
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
 use ql_time::{Date, TimeError, days_in_month};
 use thiserror::Error;
 
@@ -37,7 +37,7 @@ pub fn cpi_quarter_start(date: Date) -> Result<Date, DatedCpiError> {
     let start_m = m - (m - 1) % 3;
     Ok(Date::from_ymd(y, start_m, 1)?)
 }
-///Inclusive `(quarter_start, quarter_end)` matching QuantLib `inflationPeriod(d, Quarterly)`.
+/// Inclusive `(quarter_start, quarter_end)` matching QuantLib `inflationPeriod(d, Quarterly)`.
 pub fn cpi_quarter_period(date: Date) -> Result<(Date, Date), DatedCpiError> {
     let (y, m, _) = date.ymd();
     let start_m = m - (m - 1) % 3;
@@ -60,6 +60,20 @@ fn months_back(lag: u32) -> Result<i32, DatedCpiError> {
         .map(|n| -n)
         .map_err(|_| DatedCpiError::InvalidConvention)
 }
+// Keep the signed spread as separate terms. The difference of
+// two opposite risk seeds can overflow before interpolation.
+pub(crate) fn interpolate<T: Real>(a: T, b: T, (elapsed, total): (u16, u16)) -> T {
+    let n = f64::from(elapsed);
+    let d = f64::from(total);
+    let delta = b - a;
+    if delta.all_lanes_finite() {
+        return delta.mul_add(T::from_f64(n / d), a);
+    }
+    let c = ScaledJetCoeff::from_f64;
+    let w = c(n) / d;
+    T::sum_products(&[(c(1.) - w, [a]), (w, [b])])
+}
+
 fn checked_level<T: Real>(v: T) -> Result<T, DatedCpiError> {
     (v.all_lanes_finite() && v.val() > 0.)
         .then_some(v)
@@ -99,16 +113,25 @@ fn lookup_historical_fixing<I: PartialEq>(
     if index != history_index {
         return Err(DatedCpiError::WrongHistory);
     }
-    let period = period()?;
-    let boundary = boundary()?;
+    published_fixing(levels, period()?, boundary()?, DatedCpiError::MissingFixing)
+}
+
+// The release month/quarter is optional in the supplied vintage.
+// A stored later observation must never override a projection.
+pub(crate) fn published_fixing<E>(
+    rows: &[(Date, f64)],
+    period: Date,
+    boundary: Date,
+    missing: fn(Date) -> E,
+) -> Result<Option<f64>, E> {
     if period > boundary {
         return Ok(None);
     }
-    let known = lookup_month(levels, period);
-    if period < boundary && known.is_none() {
-        return Err(DatedCpiError::MissingFixing(period));
+    match rows.binary_search_by_key(&period, |&(d, _)| d) {
+        Ok(i) => Ok(Some(rows[i].1)),
+        Err(_) if period < boundary => Err(missing(period)),
+        Err(_) => Ok(None),
     }
-    Ok(known)
 }
 fn resolve_level<T: Real, E: From<DatedCpiError>>(
     historical: Option<f64>,
@@ -172,6 +195,8 @@ impl MonthlyCpiIndex {
         self.availability_lag_months
     }
     /// The single month for which either a print or a projection is admissible.
+    /// The caller supplies the history vintage available as of the pricing date.
+    /// An availability lag does not specify a release day within this month.
     pub fn availability_month(&self, as_of: Date) -> Result<Date, DatedCpiError> {
         cpi_month_offset(as_of, months_back(self.availability_lag_months)?)
     }
@@ -204,11 +229,6 @@ impl MonthlyCpiIndex {
     }
 }
 
-pub(crate) fn lookup_month(rows: &[(Date, f64)], month: Date) -> Option<f64> {
-    rows.binary_search_by_key(&month, |&(d, _)| d)
-        .ok()
-        .map(|i| rows[i].1)
-}
 pub(crate) fn normalize_months(rows: &mut [(Date, f64)]) -> Result<(), DatedCpiError> {
     normalize_periods(rows, cpi_month_start)
 }
@@ -253,9 +273,8 @@ pub enum CpiInterpolation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpiObservation {
     first: Date,
-    second: Option<Date>,
-    day: u8,
-    days: u8,
+    // The contractual day only matters when it weights a second observation.
+    second: Option<(Date, u8, u8)>,
 }
 impl CpiObservation {
     pub fn resolve(
@@ -266,27 +285,26 @@ impl CpiObservation {
         let first = cpi_month_offset(contract_date, months_back(lag_months)?)?;
         let (y, m, day) = contract_date.ymd();
         let second = if day > 1 && style == CpiInterpolation::Linear {
-            Some(cpi_month_offset(first, 1)?)
+            Some((cpi_month_offset(first, 1)?, day, days_in_month(y, m)))
         } else {
             None
         };
-        Ok(Self {
-            first,
-            second,
-            day,
-            days: days_in_month(y, m),
-        })
+        Ok(Self { first, second })
     }
     pub fn first_month(self) -> Date {
         self.first
     }
+    pub(crate) fn weighted_month(self) -> Option<(Date, (u16, u16))> {
+        self.second
+            .map(|(d, day, days)| (d, (u16::from(day - 1), u16::from(days))))
+    }
     /// Second fixing and its weight in the unlagged contract month, if required.
     pub fn second_month(self) -> Option<(Date, f64)> {
-        self.second
-            .map(|d| (d, f64::from(self.day - 1) / f64::from(self.days)))
+        self.weighted_month()
+            .map(|(d, (elapsed, total))| (d, f64::from(elapsed) / f64::from(total)))
     }
     pub fn latest_month(self) -> Date {
-        self.second.unwrap_or(self.first)
+        self.second.map_or(self.first, |x| x.0)
     }
     /// Preserve the caller's forecast error. Known prints carry no forecast AD.
     pub fn level<T: Real, E: From<DatedCpiError>>(
@@ -298,13 +316,11 @@ impl CpiObservation {
     ) -> Result<T, E> {
         TapeScope::rollback_on_err(|| {
             let first = index.monthly_level(self.first, as_of, history, &mut forecast)?;
-            let Some(month) = self.second else {
+            let Some((month, w)) = self.weighted_month() else {
                 return Ok(first);
             };
             let second = index.monthly_level(month, as_of, history, forecast)?;
-            Ok(checked_level(ZeroInflationCurve::interpolated_cpi(
-                first, second, self.day, self.days,
-            ))?)
+            Ok(checked_level(interpolate(first, second, w))?)
         })
     }
 }
@@ -343,7 +359,8 @@ impl QuarterlyCpiIndex {
     }
     /// Quarter-start of `as_of - availability_lag_months`: the latest quarter for which
     /// a published print is admissible (earlier quarters must be published; later quarters
-    /// must be projected).
+    /// must be projected). The supplied history must reflect the actual
+    /// releases available as of the pricing date.
     pub fn availability_quarter(&self, as_of: Date) -> Result<Date, DatedCpiError> {
         let lagged = cpi_month_offset(as_of, months_back(self.availability_lag_months)?)?;
         cpi_quarter_start(lagged)
@@ -417,9 +434,7 @@ impl QuarterlyCpiHistory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuarterlyCpiObservation {
     first: Date,
-    second: Option<Date>,
-    elapsed_days: u16,
-    period_days: u16,
+    second: Option<(Date, u16, u16)>,
 }
 
 impl QuarterlyCpiObservation {
@@ -430,37 +445,37 @@ impl QuarterlyCpiObservation {
     ) -> Result<Self, DatedCpiError> {
         let lagged = cpi_month_offset(contract_date, months_back(lag_months)?)?;
         let first = cpi_quarter_start(lagged)?;
-        let (interp_start, interp_end) = cpi_quarter_period(contract_date)?;
-        let elapsed = u16::try_from(contract_date - interp_start)
-            .map_err(|_| DatedCpiError::InvalidConvention)?;
-        let total = u16::try_from((interp_end - interp_start) + 1)
-            .map_err(|_| DatedCpiError::InvalidConvention)?;
-        let second = if elapsed > 0 && style == CpiInterpolation::Linear {
-            Some(cpi_quarter_offset(first, 1)?)
+        let second = if style == CpiInterpolation::Linear {
+            // Period length is a calendar property. The unlagged
+            // quarter-end itself need not be a representable Date.
+            let (y, m, d) = contract_date.ymd();
+            let start = m - (m - 1) % 3;
+            let days = |end| {
+                (start..end)
+                    .map(|k| u16::from(days_in_month(y, k)))
+                    .sum::<u16>()
+            };
+            let elapsed = days(m) + u16::from(d) - 1;
+            if elapsed == 0 {
+                None
+            } else {
+                Some((cpi_quarter_offset(first, 1)?, elapsed, days(start + 3)))
+            }
         } else {
             None
         };
-        Ok(Self {
-            first,
-            second,
-            elapsed_days: elapsed,
-            period_days: total,
-        })
+        Ok(Self { first, second })
     }
     pub fn first_quarter(self) -> Date {
         self.first
     }
     /// Second quarter start and its interpolation weight in the unlagged contract quarter, if required.
     pub fn second_quarter(self) -> Option<(Date, f64)> {
-        self.second.map(|q| {
-            (
-                q,
-                f64::from(self.elapsed_days) / f64::from(self.period_days),
-            )
-        })
+        self.second
+            .map(|(q, elapsed, total)| (q, f64::from(elapsed) / f64::from(total)))
     }
     pub fn latest_quarter(self) -> Date {
-        self.second.unwrap_or(self.first)
+        self.second.map_or(self.first, |x| x.0)
     }
     pub fn level<T: Real, E: From<DatedCpiError>>(
         self,
@@ -471,11 +486,11 @@ impl QuarterlyCpiObservation {
     ) -> Result<T, E> {
         TapeScope::rollback_on_err(|| {
             let a = index.quarterly_level(self.first, as_of, history, &mut forecast)?;
-            let Some((second_q, w)) = self.second_quarter() else {
+            let Some((second_q, elapsed, total)) = self.second else {
                 return Ok(a);
             };
             let b = index.quarterly_level(second_q, as_of, history, forecast)?;
-            Ok(checked_level((b - a).mul_add(T::from_f64(w), a))?)
+            Ok(checked_level(interpolate(a, b, (elapsed, total)))?)
         })
     }
 }

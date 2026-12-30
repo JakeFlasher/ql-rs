@@ -28,10 +28,42 @@ fn benchmark_cli_keeps_report_writes_explicit_and_checks_scale() {
         &["--scale", "0"],
         &["--scale", "-1"],
         &["--write"],
+        &["--extended", "--write-report"],
+        &["--write-report", "--extended"],
     ] {
         assert!(parse(args).is_err());
     }
     assert!(parse(&["--scale", &usize::MAX.to_string()]).is_err());
+}
+
+#[test]
+fn cli_closed_output_preserves_exit_status() {
+    let program = env!("CARGO_BIN_EXE_ql-benches");
+    for (flag, code) in [("--help", 0), ("--unknown", 2)] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let status = std::process::Command::new(program)
+            .arg(flag)
+            .stdout(writer.try_clone().unwrap())
+            .stderr(writer)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(code));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_rejects_non_unicode_scale_as_a_parse_error() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ql-benches"))
+        .arg("--scale")
+        .arg(OsStr::from_bytes(b"\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Usage:"));
 }
 
 #[test]
@@ -266,6 +298,28 @@ fn nonfinite_measurements_survive_later_finite_results() {
         let (_, _, result) = measure_ns(cfg, || values.next().unwrap());
         assert_eq!(values.len(), 0);
         assert_eq!(result.to_bits(), expected.to_bits());
+    }
+}
+
+#[test]
+fn a_nonfinite_tolerance_cannot_certify_a_comparison() {
+    let cfg = ql_benches::BenchConfig {
+        warmup_iters: 0,
+        samples: 1,
+        iters_per_sample: 1,
+    };
+    for (a, b) in [(1., 2.), (f64::MAX, -f64::MAX)] {
+        let report = std::panic::catch_unwind(|| {
+            ql_benches::run_comparison(
+                "bad",
+                "non-finite tolerance",
+                cfg,
+                f64::INFINITY,
+                || a,
+                || b,
+            )
+        });
+        assert!(report.is_err());
     }
 }
 
@@ -722,15 +776,29 @@ fn single_sample_pair_uses_warmup_and_multi_sample_iqr_at_higher_scale() {
 #[test]
 fn upgraded_suites_184_to_199_achieve_real_parity_and_positive_speedup() {
     use ql_benches::*;
+    // The grid solvers run just one or two iterations per sample. Pair
+    // adjacent timings to limit load drift and check every price.
+    fn paired(suite: fn(usize) -> ComparisonRow, scale: usize) -> ComparisonRow {
+        let mut pairs: [ComparisonRow; 15] = std::array::from_fn(|_| {
+            let row = harness::with_config_override(1, 1, || suite(scale));
+            assert!(
+                row.parity_ok && row.max_abs_diff <= row.parity_tol,
+                "{row:?}"
+            );
+            row
+        });
+        pairs.sort_unstable_by(|a, b| a.speedup.total_cmp(&b.speedup));
+        pairs[7].clone()
+    }
     let suites: [fn(usize) -> ComparisonRow; 13] = [
         benchmark_mvncdf_plackett_expm_frechet_aaa,
-        benchmark_hhw3d_adi_and_american_sv_lcp_ift,
+        |scale| paired(benchmark_hhw3d_adi_and_american_sv_lcp_ift, scale),
         benchmark_compiled_soa_amc_script_aad,
-        benchmark_fx_lsv_tarf_adi_and_cross_smile,
+        |scale| paired(benchmark_fx_lsv_tarf_adi_and_cross_smile, scale),
         benchmark_inflation_spline_seasonality_ift_lpi,
         benchmark_commodities_carma_bess_primal_dual_sdp,
         benchmark_lifted_qrh_riccati_spx_vix,
-        benchmark_g2_bermudan_fft_conv_cheyette_cir,
+        |scale| paired(benchmark_g2_bermudan_fft_conv_cheyette_cir, scale),
         benchmark_mbs_cmo_burnout_rqmc_oas_krd,
         benchmark_ccb_csdc_repo_mandate_pide_cross2_coopt,
         benchmark_chebyshev_tt_cross_differential_greeks,

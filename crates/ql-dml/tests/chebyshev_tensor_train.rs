@@ -2,6 +2,148 @@ use ql_ad::{Dual, Dual2};
 use ql_dml::{ChebyshevTensorTrain, ChebyshevTtConfig};
 
 #[test]
+fn shifted_narrow_domains_keep_endpoint_values_and_one_sided_derivatives() {
+    let cfg = ChebyshevTtConfig {
+        degree: 1,
+        ..Default::default()
+    };
+    for (a, b) in [
+        (1., 1_f64.next_up()),
+        (100., 100_f64.next_up()),
+        (-100_f64.next_up(), -100.),
+        (1., 1. + 3. * f64::EPSILON),
+    ] {
+        let tt =
+            ChebyshevTensorTrain::<f64>::from_function(&[a], &[b], &cfg, |x| (x[0] - a) / (b - a))
+                .unwrap();
+        for (x, expected, slope) in [
+            (a.next_down(), 0., 0.),
+            (a, 0., 1.),
+            (b, 1., 1.),
+            (b.next_up(), 1., 0.),
+        ] {
+            let point = [Dual::<1>::variable(x, 0)];
+            let y = tt.evaluate_generic(&point).unwrap();
+            let report = tt.eval_value_delta_gamma_generic(&point).unwrap();
+            assert!((y.val - expected).abs() < 1e-15, "{x:?} -> {y:?}");
+            assert!((y.d[0] * (b - a) - slope).abs() < 1e-15);
+            assert_eq!(report.value.into_parts(), y.into_parts());
+            assert_eq!(report.delta[0].val, y.d[0]);
+            assert_eq!(tt.evaluate(&[x]).unwrap(), y.val);
+        }
+    }
+}
+
+#[test]
+fn narrow_lobatto_grids_fit_the_representable_nodes_only() {
+    use ql_dml::ChebyshevTtError;
+    let a = 1.;
+    for (steps, degree) in [(3, 2), (100, 5)] {
+        let b = a + steps as f64 * f64::EPSILON;
+        let tt = ChebyshevTensorTrain::<f64>::from_function(
+            &[a],
+            &[b],
+            &ChebyshevTtConfig {
+                degree,
+                ..Default::default()
+            },
+            |x| (x[0] - a) / (b - a),
+        )
+        .unwrap();
+        for i in 0..=steps {
+            let x = a + i as f64 * f64::EPSILON;
+            let report = tt.eval_value_delta_gamma(&[x]).unwrap();
+            assert!((report.value - (x - a) / (b - a)).abs() < 1e-14);
+            assert!((report.delta[0] * (b - a) - 1.).abs() < 1e-13);
+            assert!((report.cross_gamma[0][0] * (b - a) * (b - a)).abs() < 1e-12);
+        }
+    }
+
+    // Three distinct nodes cannot fit between adjacent floating-point values.
+    let result = ChebyshevTensorTrain::<f64>::from_function(
+        &[a],
+        &[a.next_up()],
+        &ChebyshevTtConfig {
+            degree: 2,
+            ..Default::default()
+        },
+        |_| panic!("duplicate grid must fail before sampling"),
+    );
+    assert_eq!(result, Err(ChebyshevTtError::InvalidDomain));
+}
+
+#[test]
+fn chebyshev_gamma_respects_extreme_but_finite_units() {
+    use ql_ad::TapeScope;
+    let _guard = TapeScope::guard();
+    for w in [1e-160, 1e160, 1e-240, 1e240, 1e-307, 1e308] {
+        // w T₂(x/w) = 2 x²/w − w.
+        let mut tt = ChebyshevTensorTrain::<f64> {
+            lower: vec![-w],
+            upper: vec![w],
+            degree: 2,
+            ranks: vec![1, 1],
+            cores: vec![vec![0., 0., w]],
+        };
+        for z in [0., 0.5, 1., 1.001] {
+            let point = [w * z];
+            let report = tt.eval_value_delta_gamma(&point).unwrap();
+            let generic = tt.eval_value_delta_gamma_generic(&point).unwrap();
+            assert_eq!(generic, report);
+            assert!((report.value / w - (2. * z.min(1.).powi(2) - 1.)).abs() < 1e-13);
+            let curvature = if z <= 1. { 4. } else { 0. };
+            assert!((report.delta[0] - z * curvature).abs() < 1e-13);
+            assert!((report.cross_gamma[0][0] * w - curvature).abs() < 1e-13);
+        }
+        let x = [Dual2::<1>::variable(0., 0)];
+        let value = tt.evaluate_generic(&x).unwrap();
+        let active = tt.eval_value_delta_gamma_generic(&x).unwrap();
+        assert!((value.d2[0][0] * w - 4.).abs() < 1e-13);
+        assert!((active.delta[0].d1[0] * w - 4.).abs() < 1e-13);
+        let scalar = tt.to_scalar().eval_value_delta_gamma(&x).unwrap();
+        assert_eq!(active, scalar);
+        let [a, b] = [active, scalar]
+            .map(|v| [v.value, v.delta[0], v.cross_gamma[0][0]].map(Dual2::into_parts));
+        assert_eq!(a, b);
+
+        let input = TapeScope::with_active(|t| t.input(0.5 * w));
+        let report = tt.eval_value_delta_gamma_generic(&[input]).unwrap();
+        let gamma = TapeScope::gradient_from(report.delta[0]).gradient(input);
+        assert!((gamma * w - 4.).abs() < 1e-13);
+        if w < 1. {
+            // T₂(x/w) alone has a genuinely unrepresentable gamma.
+            tt.cores[0][2] = 1.;
+            let before = TapeScope::with_active(|t| t.len());
+            assert!(tt.eval_value_delta_gamma_generic(&[input]).is_err());
+            assert_eq!(before, TapeScope::with_active(|t| t.len()));
+        }
+    }
+}
+
+#[test]
+fn tensor_train_compression_preserves_extreme_output_units() {
+    let cfg = ChebyshevTtConfig {
+        degree: 4,
+        ..Default::default()
+    };
+    for d in [2, 3] {
+        for unit in [1e-240, 1e160, 1e240] {
+            let tt = ChebyshevTensorTrain::<f64>::from_function(
+                &vec![-1.; d],
+                &vec![1.; d],
+                &cfg,
+                |x| unit * (1. + x[0] * x[1]),
+            )
+            .unwrap();
+            let report = tt.eval_value_delta_gamma(&vec![0.5; d]).unwrap();
+            assert!((report.value / unit - 1.25).abs() < 1e-13);
+            assert!((report.delta[0] / unit - 0.5).abs() < 1e-12);
+            assert!((report.cross_gamma[0][1] / unit - 1.0).abs() < 1e-11);
+        }
+    }
+}
+
+#[test]
 fn tt_interpolant_returns_finite_greeks() {
     let tt = ChebyshevTensorTrain::<f64>::from_function(
         &[-1.0, -1.0],

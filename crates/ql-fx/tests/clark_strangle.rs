@@ -22,16 +22,16 @@ fn spec<T: Real>(v: [T; 8], dt: usize) -> Spec<T> {
     }
 }
 const BASE: [f64; 8] = [1.17, 0.053, 0.012, 1.4, 0.17, 0.065, 0.009, 1.134];
-fn premiums(s: &Spec<f64>, c: &Report<f64>) -> (f64, f64) {
+fn premiums<T: Real>(s: &Spec<T>, c: &Report<T>) -> (T, T) {
     let f = s.spot * ((s.r_dom - s.r_for) * s.expiry).exp();
     let df = (-s.r_dom * s.expiry).exp();
-    let ks = [c.k_25d_put_smile, c.k_atm_dns, c.k_25d_call_smile].map(f64::ln);
+    let ks = [c.k_25d_put_smile, c.k_atm_dns, c.k_25d_call_smile].map(Real::ln);
     let v = [
         s.atm_vol + c.calibrated_smile_bf_25d - s.rr_25d / 2.,
         s.atm_vol,
         s.atm_vol + c.calibrated_smile_bf_25d + s.rr_25d / 2.,
     ];
-    let quote = |k: f64| {
+    let quote = |k: T| {
         let x = k.ln();
         (0..3)
             .map(|i| {
@@ -39,7 +39,7 @@ fn premiums(s: &Spec<f64>, c: &Report<f64>) -> (f64, f64) {
                 let b = (i + 2) % 3;
                 v[i] * (x - ks[a]) * (x - ks[b]) / ((ks[i] - ks[a]) * (ks[i] - ks[b]))
             })
-            .sum::<f64>()
+            .fold(T::zero(), |a, b| a + b)
     };
     let price = |k, v, call| black76_price(f, k, v, s.expiry, df, call);
     let ms = s.atm_vol + s.market_strangle_25d;
@@ -91,6 +91,18 @@ fn market_strangle_reprices_native_signed_wings_and_off_grid_call() {
             calibrate_clark_fx_delta_smile(&s).query_call_price,
             c.query_call_price
         );
+    }
+}
+#[test]
+fn nested_risk_reversal_risk_matches_the_market_strangle_premium() {
+    use ql_ad::Jet1;
+    for dt in 0..4 {
+        let mut p = BASE.map(Jet1::<Dual2<1>>::from_f64);
+        p[5] = Jet1::variable(Dual2::variable(BASE[5], 0));
+        let input = spec(p, dt);
+        let fit = try_calibrate_clark_fx_delta_smile(&input).unwrap();
+        let (quoted, fitted) = premiums(&input, &fit);
+        close((quoted - fitted).dv.d2[0][0], 0., 1e-10);
     }
 }
 #[test]
@@ -174,4 +186,159 @@ fn impossible_quotes_and_invalid_smile_wings_do_not_get_volatility_floors() {
         try_calibrate_clark_fx_delta_smile(&spec(inputs, 1)),
         Err(ClarkSmileError::InvalidInput)
     ));
+}
+
+#[test]
+fn clark_smile_quote_and_hedge_are_invariant_to_domestic_currency_units() {
+    for dt in 0..4 {
+        let reference = try_calibrate_clark_fx_delta_smile(&spec(BASE, dt)).unwrap();
+        for unit in [1e-310, 1e-200, 1e200] {
+            let mut scaled = BASE;
+            scaled[0] *= unit;
+            scaled[7] *= unit;
+            let fit = try_calibrate_clark_fx_delta_smile(&spec(scaled, dt)).unwrap();
+            close(
+                fit.calibrated_smile_bf_25d,
+                reference.calibrated_smile_bf_25d,
+                2e-12,
+            );
+            close(fit.query_implied_vol, reference.query_implied_vol, 2e-12);
+            close(
+                fit.query_call_price / unit,
+                reference.query_call_price,
+                2e-12,
+            );
+            close(
+                fit.query_premium_adjusted_delta,
+                reference.query_premium_adjusted_delta,
+                2e-12,
+            );
+        }
+    }
+}
+
+mod broker_quote {
+    use super::{Dual2, Real, close as near};
+    use ql_fx::{
+        WystupMalzFxSmileInversionSpec, evaluate_wystup_malz_fx_broker_fly_smile_inversion,
+        garman_kohlhagen_price, garman_kohlhagen_spot_delta,
+    };
+    fn broker<T: Real>(spot: T, t: T, rr: T) -> ql_fx::WystupMalzFxSmileInversionReport<T> {
+        let c = T::from_f64;
+        evaluate_wystup_malz_fx_broker_fly_smile_inversion(&WystupMalzFxSmileInversionSpec {
+            spot_fx_s0: spot,
+            domestic_rate_rd: c(0.053),
+            foreign_rate_rf: c(0.012),
+            expiry_years_t: t,
+            atm_dns_vol_sigma_atm: c(0.17),
+            risk_reversal_25d_rr: rr,
+            butterfly_25d_bf: c(0.009),
+        })
+    }
+    #[test]
+    fn broker_butterfly_fits_the_quoted_pair_premium_and_both_spot_deltas() {
+        // Independent 75-digit inverse-normal and fixed-strike Black premium solve.
+        for (rr, bf, put, call) in [
+            (0., 0.009, 1.101627721033617, 1.4577236354397438),
+            (
+                -0.047,
+                0.010709905864736642,
+                1.0874417559317227,
+                1.4257528529502157,
+            ),
+            (
+                0.065,
+                0.015283210098972768,
+                1.1176308909277122,
+                1.518906580276529,
+            ),
+        ] {
+            let v = broker(1.17, 1.4, rr);
+            let (vp, vc) = (v.implied_25d_put_vol, v.implied_25d_call_vol);
+            near(vp, 0.17 + bf - rr / 2., 5e-14);
+            near(vc, 0.17 + bf + rr / 2., 5e-14);
+            near(v.inverted_25d_put_strike_k25p, put, 5e-14);
+            near(v.inverted_25d_call_strike_k25c, call, 5e-14);
+            near(
+                v.smile_strangle_minus_broker_fly_bps,
+                1e4 * (bf - 0.009),
+                5e-10,
+            );
+            let knots = [
+                v.inverted_25d_put_strike_k25p,
+                v.atm_delta_neutral_strike_k_dns,
+                v.inverted_25d_call_strike_k25c,
+            ];
+            let vols = [vp, 0.17, vc];
+            let price = |k: f64, is_call| {
+                let vol = (0..3)
+                    .map(|i| {
+                        let j = (i + 1) % 3;
+                        let l = (i + 2) % 3;
+                        vols[i] * (k / knots[j]).ln() * (k / knots[l]).ln()
+                            / ((knots[i] / knots[j]).ln() * (knots[i] / knots[l]).ln())
+                    })
+                    .sum::<f64>();
+                garman_kohlhagen_price(1.17, k, vol, 1.4, 0.053, 0.012, is_call)
+            };
+            near(
+                price(1.101627721033617, false) + price(1.4577236354397438, true),
+                0.0750665425476944,
+                1e-13,
+            );
+            near(v.call_25d_target_delta_error, 0., 1e-14);
+            near(
+                garman_kohlhagen_spot_delta(1.17, knots[0], vp, 1.4, 0.053, 0.012, false),
+                -0.25,
+                1e-14,
+            );
+        }
+    }
+    #[test]
+    fn broker_report_keeps_a_representable_forward_and_total_width() {
+        for (spot, rd, rf, t, vol) in [
+            (1e-200_f64, 700., -20., 1., 0.2),
+            (1., 0., 0., 1e-320, 2e159),
+        ] {
+            let r = evaluate_wystup_malz_fx_broker_fly_smile_inversion(
+                &WystupMalzFxSmileInversionSpec {
+                    spot_fx_s0: spot,
+                    domestic_rate_rd: rd,
+                    foreign_rate_rf: rf,
+                    expiry_years_t: t,
+                    atm_dns_vol_sigma_atm: vol,
+                    risk_reversal_25d_rr: 0.,
+                    butterfly_25d_bf: 0.,
+                },
+            );
+            let f = spot * (-rf * t).exp() / (-rd * t).exp();
+            near(r.forward_fx_rate / f, 1., 1e-13);
+            near(
+                r.atm_delta_neutral_strike_k_dns / f,
+                ((vol * t.sqrt()).powi(2) * 0.5).exp(),
+                2e-15,
+            );
+            near(r.implied_25d_call_vol / vol, 1., 2e-15);
+            near(r.call_25d_target_delta_error, 0., 1e-12);
+        }
+    }
+
+    #[test]
+    fn broker_wings_retain_active_short_tenor_and_spot_scale() {
+        let t = 1. / 365.;
+        let s = 1e-8;
+        let r = 0.012;
+        let v = broker(
+            Dual2::<2>::variable(s, 0),
+            Dual2::variable(t, 1),
+            Dual2::from_value(r),
+        );
+        let f = s * ((0.053_f64 - 0.012) * t).exp();
+        near(v.forward_fx_rate.val / f, 1., 2e-15);
+        let k = v.inverted_25d_call_strike_k25c;
+        near(k.d1[0] * s / k.val, 1., 3e-14);
+        let h = t * 1e-4;
+        let at = |t| broker(1., t, r).inverted_25d_call_strike_k25c;
+        near(k.d2[0][1], (at(t + h) - at(t - h)) / (2. * h), 1e-8);
+    }
 }

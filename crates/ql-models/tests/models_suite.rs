@@ -1,35 +1,33 @@
+fn markovian_rough_spec<T: ql_ad::Real>(
+    hurst: T,
+    expiry: T,
+    factors: usize,
+) -> ql_models::BayerFrizGatheralMarkovianRoughSpec<T> {
+    ql_models::BayerFrizGatheralMarkovianRoughSpec {
+        spot: T::from_f64(100.0),
+        strike: T::from_f64(100.0),
+        expiry,
+        rate: T::from_f64(0.03),
+        div_yield: T::zero(),
+        xi0: T::from_f64(0.04),
+        eta: T::from_f64(0.5),
+        rho: T::from_f64(-0.7),
+        hurst,
+        num_markov_factors: factors,
+        is_call: true,
+    }
+}
+
 #[test]
 fn markov_gammas_match_exact_exponents_and_dual_sensitivities() {
     use ql_ad::{Dual, Real};
-    use ql_models::{
-        BayerFrizGatheralMarkovianRoughSpec, evaluate_bayer_friz_gatheral_markovian_rough,
-    };
-
-    fn spec<T: Real>(
-        hurst: T,
-        expiry: T,
-        factors: usize,
-    ) -> BayerFrizGatheralMarkovianRoughSpec<T> {
-        BayerFrizGatheralMarkovianRoughSpec {
-            spot: T::from_f64(100.0),
-            strike: T::from_f64(100.0),
-            expiry,
-            rate: T::from_f64(0.03),
-            div_yield: T::zero(),
-            xi0: T::from_f64(0.04),
-            eta: T::from_f64(0.5),
-            rho: T::from_f64(-0.7),
-            hurst,
-            num_markov_factors: factors,
-            is_call: true,
-        }
-    }
+    use ql_models::evaluate_bayer_friz_gatheral_markovian_rough;
 
     let h = 0.12;
     let t = 1.7;
     for m in 2..=16 {
-        let report = evaluate_bayer_friz_gatheral_markovian_rough(&spec(h, t, m));
-        let ad = evaluate_bayer_friz_gatheral_markovian_rough(&spec(
+        let report = evaluate_bayer_friz_gatheral_markovian_rough(&markovian_rough_spec(h, t, m));
+        let ad = evaluate_bayer_friz_gatheral_markovian_rough(&markovian_rough_spec(
             Dual::<2>::variable(h, 0),
             Dual::variable(t, 1),
             m,
@@ -72,8 +70,7 @@ fn markov_gammas_match_exact_exponents_and_dual_sensitivities() {
                 variance_t += raw[i] * raw[j] * decay;
             }
         }
-        let correction = 1.0 - 0.02 / (m * m) as f64;
-        let scale = t.powf(h) * correction / variance.sqrt();
+        let scale = t.powf(h) / variance.sqrt();
         for i in 0..m {
             let weight = raw[i] * scale;
             let dh = weight * (t.ln() - gammas[i].ln() - 0.5 * variance_h / variance);
@@ -84,16 +81,138 @@ fn markov_gammas_match_exact_exponents_and_dual_sensitivities() {
             assert!((ad.markov_weights[i].d[1] - dt).abs() < 1e-12);
         }
         let exact = t.powf(2.0 * h);
-        for (got, expected) in [
-            (ad.kernel_variance_exact, exact),
-            (ad.kernel_variance_markov, exact * correction * correction),
-        ] {
-            assert!((got.val - expected).abs() < 1e-13);
-            assert!((got.d[0] - 2.0 * t.ln() * expected).abs() < 1e-12);
-            assert!((got.d[1] - 2.0 * h / t * expected).abs() < 1e-12);
+        for got in [ad.kernel_variance_exact, ad.kernel_variance_markov] {
+            assert!((got.val - exact).abs() < 1e-13);
+            assert!((got.d[0] - 2.0 * t.ln() * exact).abs() < 1e-12);
+            assert!((got.d[1] - 2.0 * h / t * exact).abs() < 1e-12);
         }
         assert!((ad.option_price.val - report.option_price).abs() < 1e-11);
         assert!(ad.option_price.all_lanes_finite());
+    }
+}
+
+#[test]
+fn markovian_rough_smile_uses_the_quoted_exponential_kernel() {
+    use ql_ad::{Dual2, Jet1};
+    use ql_models::evaluate_bayer_friz_gatheral_markovian_rough as evaluate;
+    // Independent integration of the normalized exponential sum on [0,T].
+    // The two-factor values also follow from the common-driver Bergomi model.
+    for (m, t, iv, skew, ssr) in [
+        (
+            2,
+            0.4,
+            0.18797976690573037,
+            -0.13152544051552396,
+            1.849460983866915,
+        ),
+        (
+            2,
+            1.7,
+            0.19121963776782788,
+            -0.08061958048916218,
+            1.5510857393384014,
+        ),
+        (
+            16,
+            1.7,
+            0.19131591528651913,
+            -0.08016210081282381,
+            1.546065289529015,
+        ),
+    ] {
+        let mut s = markovian_rough_spec(0.12, t, m);
+        s.strike = 108.;
+        let r = evaluate(&s);
+        let p = ql_vol::black_scholes_price(s.spot, s.strike, iv, t, s.rate, 0., true);
+        assert!((r.implied_vol - iv).abs() < 2e-14);
+        assert!((r.atm_skew - skew).abs() < 2e-14);
+        assert!((r.skew_stickiness_ratio_ssr - ssr).abs() < 2e-14);
+        assert!((r.option_price - p).abs() < 1e-12);
+    }
+
+    let mut s = markovian_rough_spec(0.5, 1e-14, 4);
+    s.rate = 0.;
+    s.rho = 0.;
+    let r = evaluate(&s);
+    assert!((r.kernel_variance_markov / s.expiry - 1.).abs() < 1e-14);
+    assert!((r.skew_stickiness_ratio_ssr - 2.).abs() < 1e-13);
+    s.expiry = 1.;
+    let r = evaluate(&s);
+    assert_eq!(r.atm_skew, 0.);
+    assert!(r.implied_vol < s.xi0.sqrt());
+    s.eta = 0.;
+    assert_eq!(evaluate(&s).implied_vol, s.xi0.sqrt());
+
+    // Differentiate the two-factor flat-curve formulas with the weight
+    // normalization active in both expiry and H.
+    let h = Jet1::<Dual2<2>>::constant(Dual2::variable(0.12, 1));
+    let t = Jet1::variable(Dual2::variable(0.4, 0));
+    let mut s = markovian_rough_spec(h, t, 2);
+    s.rate = Jet1::default();
+    let r = evaluate(&s);
+    assert!((r.implied_vol.dv.d2[0][0] + 0.014098423760640163).abs() < 1e-13);
+    assert!((r.atm_skew.dv.d2[0][1] - 1.7136455761771848).abs() < 1e-13);
+    assert!((r.skew_stickiness_ratio_ssr.dv.d2[0][0] + 0.1698319434075738).abs() < 1e-12);
+}
+
+#[test]
+fn markovian_rough_quote_reprices_even_below_the_nonpositive_guard() {
+    use ql_models::evaluate_bayer_friz_gatheral_markovian_rough as evaluate;
+    let mut s = markovian_rough_spec(0.12, 1., 4);
+    s.rate = 0.;
+    s.rho = 0.;
+    for (eta, xi0, expected) in [(0., 1e-20, 1e-10), (100., 0.04, 1e-8)] {
+        s.eta = eta;
+        s.xi0 = xi0;
+        let r = evaluate(&s);
+        assert_eq!(r.implied_vol, expected);
+        let p =
+            ql_vol::black_scholes_price(s.spot, s.strike, r.implied_vol, s.expiry, 0., 0., true);
+        assert_eq!(r.option_price, p);
+    }
+    s.eta = f64::NAN;
+    let r = evaluate(&s);
+    assert!(r.implied_vol.is_nan() && r.option_price.is_nan());
+}
+
+#[test]
+fn bergomi_diffusion_limit_matches_one_exponential_factor() {
+    use ql_models::{Bergomi2FParams, bergomi_2f_smile_moments_bg};
+    use ql_vol::{
+        BourgeyGatheralBergomiGuyonSmileSpec, evaluate_bourgey_gatheral_bergomi_guyon_expansion,
+    };
+    for x in [0., 1e-12, 0.1, 1., 1.00001, 4., 128.] {
+        let t = 0.35;
+        let p = Bergomi2FParams {
+            xi0: 0.04,
+            omega: 0.5,
+            theta: 0.,
+            k1: x / t,
+            k2: 1.,
+            rho12: 0.,
+            rho_s1: -0.7,
+            rho_s2: 0.,
+        };
+        let (atm, skew, curv) = bergomi_2f_smile_moments_bg(&p, t);
+        let r = evaluate_bourgey_gatheral_bergomi_guyon_expansion(
+            &BourgeyGatheralBergomiGuyonSmileSpec {
+                forward_price: 100.,
+                strike_price: 100.,
+                maturity: t,
+                initial_instantaneous_vol: p.xi0.sqrt(),
+                vol_of_vol_eta: p.omega,
+                spot_vol_corr_rho: p.rho_s1,
+                hurst_exponent: 0.5,
+                mean_reversion_lambda: p.k1,
+            },
+        );
+        for (lhs, rhs) in [
+            (r.strike_implied_vol, atm),
+            (r.atm_skew_st, skew),
+            (r.atm_curvature_kt, curv),
+        ] {
+            assert!((lhs - rhs).abs() < 2e-14, "x={x} got {lhs}, expected {rhs}");
+        }
     }
 }
 
@@ -128,6 +247,27 @@ mod models_suite {
     fn complex_fn<T: Real>(re: T, im: T) -> Complex<T> {
         let z = Complex::new(re, im);
         (z.exp() + z.ln()) * z.sqrt() / (z + Complex::from_f64(0.5, -0.2))
+    }
+
+    #[test]
+    fn complex_functions_keep_finite_results_outside_the_squaring_range() {
+        for scale in [1e-200, 1e200] {
+            let z = Complex::<f64>::from_f64(3. * scale, 4. * scale);
+            assert!((z.abs() / scale - 5.).abs() < 1e-14);
+            let root = z.sqrt();
+            assert!((root.re / scale.sqrt() - 2.).abs() < 1e-14);
+            assert!((root.im / scale.sqrt() - 1.).abs() < 1e-14);
+            let ratio = z / z.conj();
+            assert!((ratio.re + 0.28).abs() < 1e-14 && (ratio.im - 0.96).abs() < 1e-14);
+            assert!((z.ln().re - (5. * scale).ln()).abs() < 1e-13);
+        }
+        let axis = Complex::new(Dual2::<1>::variable(1e-200, 0), Dual2::one()).arg();
+        assert_eq!(axis.d1[0], -1.);
+        assert!(axis.all_lanes_finite());
+        let large = Complex::new(1e308, 1e308) / Complex::new(10., 10.);
+        assert!((large.re / 1e307 - 1.).abs() < 1e-15 && large.im == 0.);
+        let large = Complex::new(1., 1.) / Complex::new(1e-308, 1e-308);
+        assert!((large.re / 1e308 - 1.).abs() < 1e-15 && large.im == 0.);
     }
 
     #[test]
@@ -235,6 +375,45 @@ mod models_suite {
     }
 
     #[test]
+    fn heston_stock_moment_and_frequency_sensitivity_survive_negative_share_measure_speed() {
+        type D = Dual2<2>;
+        let c = D::from_value;
+        let p = HestonParams {
+            v0: D::variable(0.04, 0),
+            kappa: c(0.25),
+            theta: c(0.04),
+            sigma_v: c(2.),
+            rho: c(0.75),
+        };
+        let z = Complex::from_f64(0., -1.);
+        let t = 32.;
+        let stock = p.char_func_unit_spot(z, c(0.03), c(0.01), c(t));
+        assert!((stock.re.val - (0.02 * t).exp()).abs() < 1e-14, "{stock:?}");
+        assert_eq!(stock.re.d1, [0.; 2]);
+        assert_eq!(stock.im.val, 0.);
+
+        // d phi(u-i)/du at zero is i times the share-measure mean log return.
+        let u = Complex::new(D::variable(0., 1), c(-1.));
+        let ptd = PiecewiseTimeDependentHestonModel::from_constant(&p, vec![0., t]);
+        let growth = p.rho.val * p.sigma_v.val - p.kappa.val;
+        let duration = (growth * t).exp_m1() / growth;
+        let integrated_v =
+            p.v0.val * duration + p.kappa.val * p.theta.val * (duration - t) / growth;
+        for stock in [
+            p.char_func_unit_forward(u, c(t)),
+            ptd.char_func_zero_rate(u, c(t)),
+        ] {
+            assert!(
+                stock.re.all_lanes_finite() && stock.im.all_lanes_finite(),
+                "{stock:?}"
+            );
+            assert!((stock.im.d1[1] / integrated_v - 0.5).abs() < 1e-13);
+            assert!((stock.im.d2[0][1] / duration - 0.5).abs() < 1e-13);
+        }
+        assert_eq!(ptd.char_func_zero_rate(z, c(1000.)).re.val, 1.);
+    }
+
+    #[test]
     fn calibrate_heston_recovers_synthetic_surface() {
         let true_params = HestonParams {
             v0: 0.04,
@@ -265,6 +444,221 @@ mod models_suite {
         };
         let cal = calibrate_heston(100.0, 0.03, 0.0, guess, &quotes).unwrap();
         assert!(cal.rmse < 1e-4, "rmse={}", cal.rmse);
+        for start in [
+            HestonParams { v0: 0., ..guess },
+            HestonParams { rho: -1., ..guess },
+        ] {
+            let fit = calibrate_heston(100., 0.03, 0., start, &quotes).unwrap();
+            assert!(fit.rmse < 1e-8, "{fit:?}");
+        }
+
+        // Moving all quotes along the same model parameter should recover it.
+        let h = 1e-5;
+        let direction: Vec<_> = quotes
+            .iter()
+            .map(|q| {
+                let price = |kappa| {
+                    engine.price(
+                        &HestonParams {
+                            kappa,
+                            ..cal.params
+                        },
+                        100.,
+                        q.strike,
+                        0.03,
+                        0.,
+                        q.expiry,
+                        q.is_call,
+                    )
+                };
+                (price(cal.params.kappa + h) - price(cal.params.kappa - h)) / (2. * h)
+            })
+            .collect();
+        let risk = cal.sensitivity.jvp(&direction);
+        for (&value, expected) in risk.iter().zip([0., 1., 0., 0., 0.]) {
+            assert!((value - expected).abs() < 1e-5, "{risk:?}");
+        }
+
+        for scale in [1e-8, 1e6] {
+            let scaled: Vec<_> = quotes
+                .iter()
+                .map(|q| HestonMarketQuote {
+                    strike: q.strike * scale,
+                    market_price: q.market_price * scale,
+                    ..*q
+                })
+                .collect();
+            let start = HestonParams {
+                kappa: 1.79,
+                ..true_params
+            };
+            let fit = calibrate_heston(100. * scale, 0.03, 0., start, &scaled).unwrap();
+            assert!((fit.params.kappa - 1.8).abs() < 1e-7, "{fit:?}");
+            assert!(fit.rmse / scale < 1e-8);
+            let bump: Vec<_> = direction.iter().map(|d| d * scale).collect();
+            assert!((fit.sensitivity.jvp(&bump)[1] - 1.).abs() < 1e-5);
+        }
+
+        // An exact fit to one repeated quote does not determine five parameters.
+        assert!(matches!(
+            calibrate_heston(100., 0.03, 0., true_params, &[quotes[0]; 5]),
+            Err(ql_math::MathError::Singular)
+        ));
+    }
+
+    fn mixed_heston_quotes(noise: f64, unit: f64) -> Vec<HestonMarketQuote> {
+        // Lewis integral of the Heston characteristic function on the half line,
+        // v0=.04, kappa=1.8, theta=.045, sigma=.35, rho=-.65. Puts below 100.
+        let prices = [
+            0.3799682008903176,
+            1.9130458162322697,
+            4.183351521931073,
+            1.9611291832945597,
+            0.2031257995351865,
+            1.1102613075562147,
+            3.1952212409177037,
+            6.02166952737241,
+            3.615913425017524,
+            0.916193636497141,
+            2.3620870232362705,
+            4.918664169597378,
+            8.76371863494721,
+            6.269569832530706,
+            2.7650318731253236,
+            4.169666520936957,
+            7.128350884261181,
+            12.896141467523691,
+            10.429949566861396,
+            6.46588003410092,
+        ];
+        prices
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let strike = [85., 95., 100., 105., 115.][i % 5];
+                HestonMarketQuote {
+                    strike: strike * unit,
+                    expiry: [0.25, 0.5, 1., 2.][i / 5],
+                    market_price: (p + ((i * 13 % 7) as f64 - 3.) * noise) * unit,
+                    is_call: strike >= 100.,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn heston_calibration_recovers_a_clipped_trial_and_mixed_quote_risk() {
+        let start = HestonParams {
+            v0: 0.04,
+            kappa: 1.8,
+            theta: 0.,
+            sigma_v: 0.35,
+            rho: -0.65,
+        };
+        let exact = calibrate_heston(
+            100.,
+            0.03,
+            0.01,
+            HestonParams {
+                theta: 0.045,
+                rho: 1.,
+                ..start
+            },
+            &mixed_heston_quotes(0., 1.),
+        )
+        .unwrap();
+        assert!(exact.rmse < 1e-8);
+        assert!((exact.params.kappa - 1.8).abs() < 2e-8);
+        for unit in [1., 1e-120, 1e120] {
+            let q = mixed_heston_quotes(0.002, unit);
+            let seed = if unit == 1. {
+                start
+            } else {
+                HestonParams {
+                    theta: 0.045,
+                    ..start
+                }
+            };
+            let fit = calibrate_heston(100. * unit, 0.03, 0.01, seed, &q).unwrap();
+            // Nonzero residual. Independent Lewis prices and finite differences
+            // of the normal equations include the residual-weighted curvature.
+            assert!((fit.rmse / unit - 0.003340960368000895).abs() < 1e-8);
+            let mut direction = [0.; 20];
+            direction[7] = unit;
+            let risk = fit.sensitivity.jvp(&direction);
+            let expected = [
+                0.002125865313360337,
+                -0.08567726085693289,
+                -0.0035511081688324913,
+                -0.16968814073902522,
+                -0.2656097164177395,
+            ];
+            for (&v, w) in risk.iter().zip(expected) {
+                assert!((v - w).abs() < 1e-6, "{v} vs {w}");
+            }
+            let adjoint = fit.sensitivity.vjp(&[0., 1., 0., 0., 0.]);
+            assert!((adjoint[7] * unit - risk[1]).abs() < 1e-12);
+            if unit == 1. {
+                // Strike ordering and each single-strike COS window are unchanged.
+                let p = fit.params;
+                let model = HestonParams {
+                    v0: Dual2::<5>::variable(p.v0, 0),
+                    kappa: Dual2::variable(p.kappa, 1),
+                    theta: Dual2::variable(p.theta, 2),
+                    sigma_v: Dual2::variable(p.sigma_v, 3),
+                    rho: Dual2::variable(p.rho, 4),
+                };
+                let c = Dual2::from_value;
+                for (i, quote) in q.iter().enumerate() {
+                    let single = CosHestonEngine::default().price(
+                        &model,
+                        c(100.),
+                        c(quote.strike),
+                        c(0.03),
+                        c(0.01),
+                        c(quote.expiry),
+                        quote.is_call,
+                    );
+                    for (j, delta) in single.d1.into_iter().enumerate() {
+                        assert_eq!(fit.sensitivity.j_q[(j, i)], -delta);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn heston_fit_on_a_bound_does_not_quote_an_unconstrained_risk() {
+        let p = HestonParams {
+            v0: 0.04,
+            kappa: 1.8,
+            theta: 0.045,
+            sigma_v: 0.35,
+            rho: -0.995,
+        };
+        let mut quotes = mixed_heston_quotes(0., 1.);
+        for q in &mut quotes {
+            q.market_price = CosHestonEngine::default()
+                .price(&p, 100., q.strike, 0.03, 0.01, q.expiry, q.is_call);
+        }
+        let seed = HestonParams {
+            v0: 0.035,
+            kappa: 1.4,
+            theta: 0.04,
+            sigma_v: 0.3,
+            rho: -0.55,
+        };
+        let _guard = TapeScope::guard_with_capacity(64);
+        let anchor = TapeScope::with_active(|t| t.input(2.));
+        let before = TapeScope::with_active(|t| t.len());
+        for x in [p, seed] {
+            assert!(matches!(
+                calibrate_heston(100., 0.03, 0.01, x, &quotes),
+                Err(ql_math::MathError::Singular)
+            ));
+            assert_eq!(TapeScope::with_active(|t| t.len()), before);
+        }
+        assert_eq!(TapeScope::gradient_from(anchor * 3.).gradient(anchor), 3.);
     }
 
     #[test]
@@ -344,7 +738,106 @@ mod models_suite {
         };
         let a = CosHestonEngine::default().price(&p, 100., 100., 0.02, 0., 1., true);
         let b = lifted_heston_cos_price(100., 100., 1., 0.02, 0., &l, 160, 12., 128, true);
-        assert!((a - b).abs() < 1e-4);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn lifted_heston_stiff_and_classical_limits() {
+        let p = LiftedHestonParams {
+            v0: 0.04,
+            lambda: 30.,
+            theta: 0.04,
+            nu: 0.,
+            rho: -0.7,
+            hurst: 0.05,
+            n_factors: 1,
+            r_n: 2.,
+        };
+        // With flat deterministic variance all kernels have the same transform.
+        let expected = Complex::from_f64(-0.4, -0.4).exp();
+        let bs = ql_vol::black_scholes_price(100., 100., 0.2, 20., 0., 0., true);
+        for n_factors in [1, 20] {
+            let p = LiftedHestonParams { n_factors, ..p };
+            let cf = lifted_heston_char_func_unit_spot(1., 20., 0., 0., &p, 64);
+            assert!((cf - expected).abs() < 1e-12, "{cf:?}");
+            let call = lifted_heston_cos_price(100., 100., 20., 0., 0., &p, 160, 12., 64, true);
+            let strip =
+                lifted_heston_cos_price_strip(100., &[100.], 20., 0., 0., &p, 160, 12., 64, true);
+            for price in [call, strip[0]] {
+                assert!((price - bs).abs() < 1e-9, "{price} vs {bs}");
+            }
+        }
+        let p = LiftedHestonParams {
+            n_factors: 20,
+            lambda: 1.5,
+            nu: 0.4,
+            ..p
+        };
+        // DOP853 applied to the factor ODE and original g0 convolution
+        // (Abi Jaber, Lifting the Heston model, equations 2.10–2.12).
+        for (u, re, im, tol) in [
+            (1., 0.9783643571462877, -0.017272790314191704, 5e-8),
+            (10., 0.261915400304146, 0.17946465135375225, 1e-5),
+            (40., 0.0014337633684452843, -0.0009328101822765545, 2e-6),
+            (80., 7.750835930721551e-7, 5.414964356098889e-7, 4e-9),
+        ] {
+            let reference = Complex::from_f64(re, im);
+            for (steps, target) in [(64, tol), (256, tol * 0.2)] {
+                let cf = lifted_heston_char_func_unit_spot(u, 1., 0., 0., &p, steps);
+                assert!((cf - reference).abs() < target, "{u} {steps} {cf:?}");
+            }
+        }
+        let price =
+            |steps| lifted_heston_cos_price(100., 100., 1., 0., 0., &p, 160, 12., steps, true);
+        assert!((price(64) - price(256)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn lifted_heston_vol_of_vol_jets_match_tangent_ode() {
+        type D = ql_ad::Dual2<1>;
+        let c = D::from_value;
+        // First and second variations of the factor ODE, integrated with DOP853.
+        for (nu, d_re, d_im, dd_re, dd_im) in [
+            (
+                0.,
+                0.06742337776365993,
+                0.6697506913812397,
+                1.629078646182428,
+                -0.31708521085737407,
+            ),
+            (
+                0.4,
+                0.46415621507791294,
+                0.29545546110902143,
+                0.060069521469025666,
+                -1.0957830330881437,
+            ),
+        ] {
+            let p = LiftedHestonParams {
+                v0: c(0.04),
+                theta: c(0.04),
+                lambda: c(1.5),
+                rho: c(-0.7),
+                nu: D::variable(nu, 0),
+                hurst: 0.05,
+                n_factors: 20,
+                r_n: 2.,
+            };
+            let cf = lifted_heston_char_func_unit_spot(c(10.), c(1.), c(0.), c(0.), &p, 1024);
+            for (jet, d, dd) in [(cf.re, d_re, dd_re), (cf.im, d_im, dd_im)] {
+                assert!((jet.d1[0] - d).abs() < 3e-7, "{jet:?}");
+                assert!((jet.d2[0][0] - dd).abs() < 1e-6, "{jet:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn lifted_heston_kernel_narrow_geometric_intervals() {
+        let ratio = 1_f64.next_up();
+        let (c, g) = lifted_heston_kernel(0.05, 20, ratio);
+        // As the geometric interval shrinks each barycentre tends to 1.
+        assert!(c.iter().all(|w| *w > 0.));
+        assert!(g.iter().all(|x| (x - 1.).abs() < 1e-14));
     }
 
     #[test]
@@ -1149,7 +1642,10 @@ mod smooth_boundary_regressions {
                     ..s
                 });
             assert!((bumped.pre_calibration_normal_vol.val / sigma - right.val).abs() < 1e-12);
-            assert_eq!(bumped.calibrated_normal_vol, r.calibrated_normal_vol);
+            assert_eq!(
+                bumped.calibrated_normal_vol.into_parts(),
+                r.calibrated_normal_vol.into_parts()
+            );
         }
         let first =
             evaluate_gairat_polala_cheyette_local_vol_caplet(&GairatPolalaCheyetteCapletSpec {
@@ -1823,6 +2319,41 @@ fn hull_white_swaption_jamshidian_extreme_rstar_and_tape_rollback() {
 }
 
 #[test]
+fn bergomi_zero_decay_retains_variance_and_convexity() {
+    use ql_ad::Dual2 as D;
+    use ql_models::{
+        Bergomi2FParams, BergomiForwardStartAndVarStripSpec,
+        evaluate_bergomi_forward_start_and_var_strip,
+    };
+    let c = D::<1>::from_value;
+    let report =
+        evaluate_bergomi_forward_start_and_var_strip(&BergomiForwardStartAndVarStripSpec {
+            params: Bergomi2FParams {
+                xi0: c(0.04),
+                omega: c(0.6),
+                theta: c(0.35),
+                k1: c(0.),
+                k2: c(0.),
+                rho12: c(0.3),
+                rho_s1: c(0.),
+                rho_s2: c(0.),
+            },
+            xi_long_run: c(0.09),
+            xi_curve_decay: D::variable(0., 0),
+            forward_start_t1: c(0.5),
+            expiry_t2: c(1.5),
+            log_moneyness_k: c(0.),
+        });
+    let var = report.forward_variance_swap_fair_vol * report.forward_variance_swap_fair_vol;
+    // At k1 = k2 = 0 the normalized factors give a single Brownian shock.
+    let vol = 0.2 * (-0.6_f64.powi(2) * 0.5 / 8.).exp();
+    assert!((report.volatility_swap_fair_strike.val - vol).abs() < 1e-14);
+    assert!((var.val - 0.04).abs() < 1e-15);
+    assert!((var.d1[0] - 0.05).abs() < 1e-15);
+    assert!((var.d2[0][0] + 0.05 * (1.5_f64.powi(3) - 0.5_f64.powi(3)) / 3.).abs() < 1e-15);
+}
+
+#[test]
 fn bergomi_zero_correlation_ssr_is_finite_and_mc_rolls_back_tape() {
     use ql_ad::{Dual2, Real, TapeScope, TapeVar};
     use ql_models::{
@@ -1849,6 +2380,16 @@ fn bergomi_zero_correlation_ssr_is_finite_and_mc_rolls_back_tape() {
         log_moneyness_k: 0.0,
     };
     let rep = evaluate_bergomi_forward_start_and_var_strip(&spec_zero_corr);
+    // Coarse OU steps can conceal an indefinite instantaneous Brownian correlation.
+    let invalid = Bergomi2FParams {
+        k1: 10.,
+        k2: 20.,
+        rho12: 0.,
+        rho_s1: 0.8,
+        rho_s2: 0.8,
+        ..spec_zero_corr.params
+    };
+    assert!(try_bergomi_2f_mc_price(&invalid, (100., 100., 0., 0., 1.), 1, 4, true, 42).is_err());
     assert!(
         rep.bergomi_skew_stickiness_ratio_ssr.is_finite()
             && (1.0..=2.0).contains(&rep.bergomi_skew_stickiness_ratio_ssr),
@@ -1997,4 +2538,717 @@ fn damodaran_rd_capitalization_validation_and_tape_rollback() {
     );
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
+}
+
+#[test]
+fn rbergomi_hybrid_preserves_units_total_variance_and_the_projected_drift() {
+    use ql_models::{RoughBergomiParams, rbergomi_hybrid_mc_price};
+    let p = RoughBergomiParams {
+        xi0: 0.04,
+        eta: 1.9,
+        rho: -0.8,
+        hurst: 0.1,
+    };
+    let price = |s, call| rbergomi_hybrid_mc_price(s, s, 1., 0., 0., &p, 32, 256, call, 42) / s;
+    let base = price(1., true);
+    for s in [1e-15, 1e-170, 1e170] {
+        assert!((price(s, true) - base).abs() < 1e-13);
+        assert!((price(s, false) - base).abs() < 1e-13);
+    }
+    let p = RoughBergomiParams { rho: 0., ..p };
+    // Seed 42, one antithetic pair. The two conditional ATM prices
+    // are erf(sqrt(I/8)), with the third-step variance dt^(2H)*(1+w2²).
+    let got = rbergomi_hybrid_mc_price(1., 1., 1., 0., 0., &p, 3, 2, true, 42);
+    assert!((got - 0.12322857658075367).abs() < 1e-14);
+    let p = RoughBergomiParams { eta: 0., ..p };
+    for t in [0., 1e-20, 1e-14, 1.] {
+        let v = rbergomi_hybrid_mc_price(1., 1., t, 0., 0., &p, 32, 8, true, 42);
+        let bs = ql_vol::black_scholes_price(1., 1., 0.2, t, 0., 0., true);
+        assert!((v - bs).abs() <= 1e-13 * bs);
+    }
+}
+
+fn rough_mc_prices<T: ql_ad::Real>(
+    spot: T,
+    strike: T,
+    expiry: T,
+    sigma: T,
+    rate: T,
+    paths: usize,
+) -> [T; 3] {
+    use ql_models::{GuyonPdvParams, QuadraticRoughHestonParams, pdv_mc_price, qrh_mc_price};
+    let zero = T::zero();
+    let qrh = QuadraticRoughHestonParams {
+        hurst: 0.1,
+        nu: zero,
+        lambda: zero,
+        a: zero,
+        b: zero,
+        c: sigma * sigma,
+        z0: zero,
+    };
+    let pdv = GuyonPdvParams {
+        beta0: sigma,
+        beta1: zero,
+        beta2: zero,
+        theta1: zero,
+        theta2: zero,
+        r10: zero,
+        r11: zero,
+        r20: zero,
+        r21: zero,
+    };
+    let q = |call| {
+        qrh_mc_price(
+            &qrh,
+            spot,
+            strike,
+            rate,
+            zero,
+            expiry,
+            8,
+            paths,
+            call,
+            0x5044_5634,
+        )
+    };
+    [
+        q(true),
+        pdv_mc_price(&pdv, spot, strike, expiry, rate, sigma, paths),
+        q(false),
+    ]
+}
+
+#[test]
+fn legacy_rough_mc_has_exact_expiry_and_zero_variance_payoffs() {
+    for (t, sigma) in [(0., 0.2), (1., 0.)] {
+        assert_eq!(rough_mc_prices(100., 100., t, sigma, 0., 3), [0.; 3]);
+        assert_eq!(rough_mc_prices(101., 100., t, sigma, 0., 3), [1., 1., 0.]);
+        assert_eq!(rough_mc_prices(99., 100., t, sigma, 0., 3), [0., 0., 1.]);
+    }
+    let memory = ql_models::GuyonPdvParams {
+        beta0: 0.,
+        beta1: 0.,
+        beta2: 0.4,
+        theta1: 0.4,
+        theta2: 0.2,
+        r10: 0.,
+        r11: 0.,
+        r20: 0.,
+        r21: 0.,
+    };
+    assert_eq!(
+        ql_models::pdv_mc_price(&memory, 100., 100., 1., 0., 0., 32),
+        0.
+    );
+    // One antithetic pair with moment matching has growth 1 ± tanh(shock).
+    let t = 1e-36;
+    let rng = ql_math::PhiloxRng::new(0x5044_5634);
+    let z: f64 = (0..8).map(|i| rng.normal4(0, i)[0]).sum();
+    let expected = 0.5 * (0.2 * (t / 8_f64).sqrt() * z).tanh().abs();
+    for price in rough_mc_prices(1., 1., t, 0.2, 0., 2) {
+        assert!(
+            (price - expected).abs() < 1e-13 * expected,
+            "{price} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn legacy_rough_mc_matches_seeded_black_paths_across_units_and_smooth_greeks() {
+    use ql_ad::{Dual, Real};
+    let rng = ql_math::PhiloxRng::new(0x5044_5634);
+    let growth = [0, 1, 2].map(|i| {
+        let z: f64 = (0..8).map(|j| rng.normal4(i / 2, j)[0]).sum();
+        (0.2 * z / 8_f64.sqrt() * if i % 2 == 0 { 1. } else { -1. }).exp()
+    });
+    let mean = growth.iter().sum::<f64>() / 3.;
+    let df = (-0.03_f64).exp();
+    let expected = |sign: f64| {
+        let mut price = 0.;
+        let mut delta = 0.;
+        for g in growth {
+            let gap = sign * (g / mean - 1.02 * df);
+            if gap > 0. {
+                price += gap / 3.;
+                delta += sign * g / mean / 3.;
+            }
+        }
+        (price, delta)
+    };
+    let big = rough_mc_prices(1e307, 1e307, 1., 0.2, 0., 512);
+    for (x, y) in big
+        .into_iter()
+        .zip(rough_mc_prices(1., 1., 1., 0.2, 0., 512))
+    {
+        assert!((x / 1e307 - y).abs() < 1e-14);
+    }
+    for unit in [1e-170, 1., 1e170] {
+        let prices = rough_mc_prices(
+            Dual::<1>::variable(unit, 0),
+            Dual::from_f64(1.02 * unit),
+            Dual::from_f64(1.),
+            Dual::from_f64(0.2),
+            Dual::from_f64(0.03),
+            3,
+        );
+        for (price, sign) in prices.into_iter().zip([1., 1., -1.]) {
+            let (value, delta) = expected(sign);
+            assert!(
+                (price.val / unit - value).abs() < 1e-13,
+                "{price:?} vs {value}"
+            );
+            assert!((price.d[0] - delta).abs() < 1e-13, "{price:?} vs {delta}");
+        }
+    }
+}
+
+#[test]
+fn qrh_factor_uses_the_equity_shock_in_the_antithetic_pair() {
+    use ql_ad::{Dual, Real};
+    use ql_models::{QuadraticRoughHestonParams, qrh_mc_price};
+    type D = Dual<1>;
+    let p = QuadraticRoughHestonParams {
+        hurst: 0.1,
+        nu: D::variable(0., 0),
+        lambda: D::zero(),
+        a: D::from_value(0.45),
+        b: D::from_value(0.2),
+        c: D::from_value(0.04),
+        z0: D::zero(),
+    };
+    let t = 0.25;
+    let call = qrh_mc_price(
+        &p,
+        D::one(),
+        D::one(),
+        D::zero(),
+        D::zero(),
+        D::from_value(t),
+        4,
+        2,
+        true,
+        42,
+    );
+
+    // Normalizing two antithetic paths gives returns 1 ± tanh(G), where
+    // G is half the log-return difference. At zero nu the common shock
+    // gives a telescoping fractional integral in the derivative of G.
+    let dt = t / 4.;
+    let rng = ql_math::PhiloxRng::new(42);
+    let dw = [0, 1, 2, 3].map(|i| dt.sqrt() * rng.normal4(0, i)[0]);
+    let vol = f64::sqrt(0.45 * 0.2 * 0.2 + 0.04);
+    let r = (vol * dw.iter().sum::<f64>()).tanh();
+    let integral = dw
+        .iter()
+        .enumerate()
+        .map(|(i, z)| z * ((3 - i) as f64 * dt).powf(0.6))
+        .sum::<f64>()
+        / libm::tgamma(1.6);
+    let expected = 0.5 * r.signum() * (1. - r * r) * 0.45 * 0.2 * vol * integral;
+    assert!(
+        (call.d[0] - expected).abs() < 1e-14,
+        "{call:?} vs {expected}"
+    );
+}
+
+#[test]
+fn qrh_smiles_match_signed_log_strike_derivatives_and_vix_parity() {
+    use ql_models::{
+        GatheralRosenbaumJointSpxVixQrhSpec, QuadraticRoughHestonParams,
+        evaluate_gatheral_rosenbaum_joint_spx_vix_qrh, qrh_implied_vol_expansion,
+    };
+    let t = 0.25;
+    let df = f64::exp(-0.02 * t);
+    let gh = ql_math::gauss_hermite(9, 0.).unwrap();
+    for z0 in [0., 0.2, 0.3] {
+        let p = QuadraticRoughHestonParams {
+            hurst: 0.1,
+            nu: 0.35,
+            lambda: 0.,
+            a: 0.45,
+            b: 0.2,
+            c: 0.04,
+            z0,
+        };
+        let report = |vix_strike| {
+            evaluate_gatheral_rosenbaum_joint_spx_vix_qrh(&GatheralRosenbaumJointSpxVixQrhSpec {
+                params: p,
+                spot: 100.,
+                spx_strike: 107.,
+                vix_strike,
+                expiry: t,
+                rate: 0.02,
+            })
+        };
+        let r = report(0.25);
+        let f = r.vix_futures_fair_value;
+        let h = 1e-6;
+        let spx = |k: f64| qrh_implied_vol_expansion(&p, 100. / df, 100. / df * k.exp(), t);
+        let vix = |k: f64| report(f * k.exp()).vix_implied_vol;
+        assert!(
+            (r.spx_atm_skew - (spx(h) - spx(-h)) / (2. * h)).abs() < 1e-8,
+            "{r:?}"
+        );
+        assert!(
+            (r.vix_atm_upside_skew - (vix(h) - vix(-h)) / (2. * h)).abs() < 1e-7,
+            "{r:?}"
+        );
+
+        // Price the put independently with a physicists' Hermite rule.
+        let v0 = p.a * (z0 - p.b).powi(2) + p.c;
+        let variance = |u: f64| p.nu.powi(2) * v0 * u.powf(0.2) / (0.2 * libm::tgamma(0.6).powi(2));
+        for k in [0.18, f, 0.25, 0.32] {
+            let r = report(k);
+            let black = ql_vol::black76_undiscounted(f, k, r.vix_implied_vol, t, true);
+            assert!(
+                (r.vix_call_option_price - df * black).abs() < 2e-14,
+                "{r:?}"
+            );
+            let put = gh
+                .nodes()
+                .iter()
+                .zip(gh.weights())
+                .map(|(&x, &w)| {
+                    let z = z0 + x * (2. * variance(t)).sqrt();
+                    let level = (p.a * ((z - p.b).powi(2) + variance(30. / 365.)) + p.c).sqrt();
+                    let d = k - level;
+                    let image = -k - level;
+                    w * 0.5 * ((d + d.hypot(1e-6)) - (image + image.hypot(1e-6)))
+                })
+                .sum::<f64>()
+                / std::f64::consts::PI.sqrt();
+            assert!((r.vix_call_option_price / df - put - (f - k)).abs() < 2e-14);
+        }
+    }
+}
+
+#[test]
+fn qrh_vix_has_no_time_value_on_deterministic_paths_and_respects_small_units() {
+    use ql_models::{
+        GatheralRosenbaumJointSpxVixQrhSpec, QuadraticRoughHestonParams,
+        evaluate_gatheral_rosenbaum_joint_spx_vix_qrh,
+    };
+    for (a, nu, t) in [
+        (0., 0.35, 1.),
+        (0.45, 0., 1.),
+        (0.45, 0.35, 0.),
+        (0.45, 0.35, 1.),
+    ] {
+        for unit in [1., 1e-9] {
+            let p = QuadraticRoughHestonParams {
+                hurst: 0.1,
+                nu,
+                lambda: 1.2,
+                a,
+                b: 0.2 * unit,
+                c: 0.04 * unit * unit,
+                z0: 0.,
+            };
+            let report = |vix_strike| {
+                evaluate_gatheral_rosenbaum_joint_spx_vix_qrh(
+                    &GatheralRosenbaumJointSpxVixQrhSpec {
+                        params: p,
+                        spot: 100.,
+                        spx_strike: 100.,
+                        vix_strike,
+                        expiry: t,
+                        rate: 0.,
+                    },
+                )
+            };
+            let f = report(0.25 * unit).vix_futures_fair_value;
+            assert!(f < 0.5 * unit && f > 0.1 * unit);
+            for k in [0., 1e-14 * unit, f, 0.3 * unit] {
+                let r = report(k);
+                if a * nu * t == 0. {
+                    assert_eq!(r.vix_call_option_price, (f - k).max(0.));
+                    assert_eq!(r.vix_implied_vol, 0.);
+                    assert_eq!(r.vix_atm_upside_skew, 0.);
+                }
+                assert!(
+                    r.vix_implied_vol.is_finite() && r.vix_implied_vol >= 0.,
+                    "{r:?}"
+                );
+                assert!(
+                    ((f - k).max(0.)..=f).contains(&r.vix_call_option_price),
+                    "{r:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn signature_asian_uses_elapsed_path_time() {
+    use ql_models::{
+        BayerHorvathOberhauserPathSignatureSpec, evaluate_bayer_oberhauser_signature_option_pricing,
+    };
+    for t in [
+        vec![0., 2.],
+        vec![5., 7.],
+        vec![5., 7., 8.],
+        vec![0., 1e-18],
+    ] {
+        let report = evaluate_bayer_oberhauser_signature_option_pricing(
+            &BayerHorvathOberhauserPathSignatureSpec {
+                time_grid: t,
+                sample_paths: vec![vec![100., 120.]],
+                strike: 100.,
+                discount_factor: 1.,
+                ridge_lambda: 0.1,
+            },
+        );
+        let expected = (10. + 10_f64.hypot(1e-4)) * 0.5;
+        assert!(
+            (report.exact_asian_call_price - expected).abs() < 1e-12,
+            "{report:?}"
+        );
+    }
+}
+
+#[test]
+fn qrh_constant_and_absorbing_variances_have_no_artificial_floor() {
+    use ql_models::{QuadraticRoughHestonParams, qrh_implied_vol_expansion};
+    for (a, c) in [(0., 0.), (0., 1e-20), (0.45, 0.)] {
+        let p = QuadraticRoughHestonParams {
+            hurst: 0.1,
+            nu: 0.35,
+            lambda: 1.2,
+            a,
+            b: 0.,
+            c,
+            z0: 0.,
+        };
+        for k in [0.8, 1., 1.2] {
+            let got = qrh_implied_vol_expansion(&p, 1., k, 0.25);
+            assert_eq!(got, c.sqrt());
+        }
+    }
+}
+
+#[test]
+fn bergomi_smile_matches_flat_variance_covariance_integrals() {
+    use ql_models::{Bergomi2FParams, bergomi_2f_smile_moments_bg};
+    let params = Bergomi2FParams {
+        xi0: 0.04,
+        omega: 0.6,
+        theta: 0.,
+        k1: 0.,
+        k2: 0.,
+        rho12: 0.,
+        rho_s1: -0.5,
+        rho_s2: 0.,
+    };
+    for rho in [-0.5, 0., 0.5] {
+        let p = Bergomi2FParams {
+            rho_s1: rho,
+            ..params
+        };
+        for t in [1., 1e-14] {
+            let (_, s, c) = bergomi_2f_smile_moments_bg(&p, t);
+            // Zero decay gives J(s)=s. C_mu = rho² omega² xi0² T³/4.
+            let skew = rho * p.omega / 4. + 0.2 * rho * rho * p.omega * p.omega * t / 32.;
+            let curvature = p.omega * p.omega * (2. - 3. * rho * rho) / (24. * 0.2);
+            assert!((s - skew).abs() < 2e-15, "{t} {s} {skew}");
+            assert!((c - curvature).abs() < 2e-15, "{t} {c} {curvature}");
+        }
+    }
+    // Independent time integration of all three covariance functionals
+    // in Bayer, Friz and Gatheral (7.3) and Appendix A.
+    for (t, k1, k2, expected) in [
+        (
+            1.,
+            0.7,
+            3.2,
+            [
+                0.19705335898179602,
+                -0.058726448726921336,
+                0.03589015277067529,
+            ],
+        ),
+        (
+            1.2,
+            1.3,
+            1.3,
+            [
+                0.19714387086655855,
+                -0.050852030225862044,
+                0.028526242604832178,
+            ],
+        ),
+    ] {
+        let p = Bergomi2FParams {
+            theta: 0.35,
+            k1,
+            k2,
+            rho12: 0.3,
+            rho_s1: -0.55,
+            rho_s2: -0.25,
+            ..params
+        };
+        let (a, s, c) = bergomi_2f_smile_moments_bg(&p, t);
+        for (u, v) in [a, s, c].into_iter().zip(expected) {
+            assert!((u - v).abs() < 2e-14);
+        }
+    }
+}
+
+#[test]
+fn bergomi_convexity_and_mc_payoffs_preserve_units() {
+    use ql_models::{
+        Bergomi2FParams, BergomiForwardStartAndVarStripSpec,
+        evaluate_bergomi_forward_start_and_var_strip, try_bergomi_2f_mc_price,
+    };
+    let p = Bergomi2FParams {
+        xi0: 0.04,
+        omega: 0.6,
+        theta: 0.5,
+        k1: 0.,
+        k2: 0.,
+        rho12: 0.,
+        rho_s1: -0.5,
+        rho_s2: 0.,
+    };
+    for xi in [1e-100_f64, 1e-12, 0.04, 1e10] {
+        for omega in [0., 1e-8, 0.6] {
+            let r =
+                evaluate_bergomi_forward_start_and_var_strip(&BergomiForwardStartAndVarStripSpec {
+                    params: Bergomi2FParams {
+                        xi0: xi,
+                        omega,
+                        ..p
+                    },
+                    xi_long_run: xi,
+                    xi_curve_decay: 0.,
+                    forward_start_t1: 0.5,
+                    expiry_t2: 1.5,
+                    log_moneyness_k: 0.,
+                });
+            let e = -omega * omega * 0.5 / 8.;
+            assert!((r.volatility_swap_fair_strike / xi.sqrt() - e.exp()).abs() < 1e-14);
+            let spread = -e.exp_m1() * 10000.;
+            assert!((r.vol_swap_convexity_spread_bps / xi.sqrt() - spread).abs() <= 1e-13 * spread);
+        }
+    }
+    let b = Bergomi2FParams {
+        k1: 0.7,
+        k2: 2.1,
+        ..p
+    };
+    let price = |s| try_bergomi_2f_mc_price(&b, (s, s, 0.02, 0., 1.), 4, 33, true, 42).unwrap() / s;
+    let base = price(100.);
+    for s in [1e-180, 1., 1e180, 1e307] {
+        assert!((price(s) - base).abs() < 2e-14);
+    }
+}
+
+#[test]
+fn rough_pricers_resolve_tiny_deterministic_carry() {
+    let prices = rough_mc_prices(1e16, 1e16, 1., 0., 1e-18, 5);
+    for p in &prices[..2] {
+        assert!((*p - 0.01_f64).abs() < 1e-16);
+    }
+    assert_eq!(prices[2], 0.);
+    let p = ql_models::RoughBergomiParams {
+        xi0: 0.,
+        eta: 0.,
+        rho: 0.,
+        hurst: 0.1,
+    };
+    let rb = ql_models::rbergomi_hybrid_mc_price(1e16, 1e16, 1., 1e-18, 0., &p, 4, 5, true, 42);
+    assert!((rb - 0.01_f64).abs() < 1e-16);
+}
+
+#[test]
+fn bergomi_offsetting_loadings_keep_the_limit_and_the_rate_sensitivities() {
+    use ql_ad::Dual2;
+    use ql_models::{
+        Bergomi2FParams, BergomiForwardStartAndVarStripSpec, bergomi_2f_smile_moments_bg,
+        evaluate_bergomi_forward_start_and_var_strip, try_bergomi_2f_mc_price,
+    };
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let bump = D::variable(0., 0);
+    let theta = 0.49999;
+    let p = Bergomi2FParams {
+        xi0: c(0.04),
+        omega: c(0.5),
+        theta: c(theta),
+        k1: c(1.2),
+        k2: c(1.2) + bump * (1. - 2. * theta),
+        rho12: c(-1.),
+        rho_s1: c(-0.6),
+        rho_s2: c(0.6),
+    };
+    let strip = |params| {
+        evaluate_bergomi_forward_start_and_var_strip(&BergomiForwardStartAndVarStripSpec {
+            params,
+            xi_long_run: c(0.04),
+            xi_curve_decay: c(0.),
+            forward_start_t1: c(0.5),
+            expiry_t2: c(1.5),
+            log_moneyness_k: c(0.),
+        })
+    };
+    let (a, s, k) = bergomi_2f_smile_moments_bg(&p, c(1.));
+    // Integrate the signed exposure ((1-theta) B1 - theta B2)/(1-2 theta)
+    // at 48 decimal digits, holding the first rate fixed.
+    for (z, v, d, dd) in [
+        (
+            a,
+            0.197_749_587_409_516_04,
+            -4.930_765_271_030_858e-4,
+            -5.530_209_003_420_694e-5,
+        ),
+        (
+            s,
+            -0.051_929_458_590_513_56,
+            -7.038_069_963_135_551e-3,
+            1.057_689_906_742_467e-5,
+        ),
+        (
+            k,
+            0.019_511_350_711_998_35,
+            6.415_434_714_599_945e-3,
+            1.246_679_349_373_172e-3,
+        ),
+        (
+            strip(p).volatility_swap_fair_strike,
+            0.199_381_929_968_670_56,
+            -3.719_230_406_707_335e-4,
+            -1.172_717_924_784_606e-4,
+        ),
+    ] {
+        for (x, want) in [(z.val, v), (z.d1[0], d), (z.d2[0][0], dd)] {
+            assert!((x - want).abs() < 2e-14, "{x} vs {want}");
+        }
+    }
+    let near = Bergomi2FParams {
+        theta: c(0.499_999_999_99),
+        ..p
+    };
+    let (a1, s1, k1) = bergomi_2f_smile_moments_bg(&near, c(1.));
+    for (x, want) in [(a1.val, a.val), (s1.val, s.val), (k1.val, k.val)] {
+        assert!((x - want).abs() < 2e-14);
+    }
+    // Same 16 addressed Philox paths and a 55-digit Cholesky decomposition.
+    let p_mc = Bergomi2FParams {
+        k2: c(1.2 + 1e-9) + bump * 1e-5,
+        ..p
+    };
+    let price = try_bergomi_2f_mc_price(
+        &p_mc,
+        (c(1.), c(1.), c(0.02), c(0.), c(1.)),
+        8,
+        16,
+        true,
+        42,
+    )
+    .unwrap();
+    assert!(
+        (price.val - 0.159_819_178_265_567_45).abs() < 3e-14,
+        "{price:?}"
+    );
+    assert!(
+        (price.d1[0] + 0.001_905_275_355_263_246).abs() < 3e-13,
+        "{price:?}"
+    );
+    assert!(
+        (price.d2[0][0] - 2.019_319_401_165_233e-5).abs() < 2e-11,
+        "{price:?}"
+    );
+}
+
+#[test]
+fn bergomi_zero_loading_requires_zero_vol_of_vol() {
+    use ql_models::{Bergomi2FParams, bergomi_2f_smile_moments_bg, try_bergomi_2f_mc_price};
+    let p = Bergomi2FParams {
+        xi0: 0.04,
+        omega: 0.5,
+        theta: 0.5,
+        k1: 1.2,
+        k2: 1.41,
+        rho12: -1.,
+        rho_s1: -0.6,
+        rho_s2: 0.6,
+    };
+    let price = |p| try_bergomi_2f_mc_price(p, (1., 1., 0.02, 0., 1.), 8, 16, true, 42);
+    assert!(price(&p).is_err());
+    assert!(bergomi_2f_smile_moments_bg(&p, 1.).0.is_nan());
+    let p = Bergomi2FParams { omega: 0., ..p };
+    assert_eq!(bergomi_2f_smile_moments_bg(&p, 1.), (0.2, 0., 0.));
+    assert_eq!(
+        price(&p).unwrap(),
+        ql_vol::black_scholes_price(1., 1., 0.2, 1., 0.02, 0., true)
+    );
+}
+
+#[test]
+fn bergomi_ssr_and_fast_factor_spread_match_the_one_factor_integrals() {
+    use ql_ad::Dual2;
+    use ql_models::{
+        Bergomi2FParams, BergomiForwardStartAndVarStripSpec,
+        evaluate_bergomi_forward_start_and_var_strip,
+    };
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let value = |k, theta| {
+        let speed = D::variable(k, 0);
+        evaluate_bergomi_forward_start_and_var_strip(&BergomiForwardStartAndVarStripSpec {
+            params: Bergomi2FParams {
+                xi0: c(0.04),
+                omega: c(0.5),
+                theta: c(theta),
+                k1: if theta == 0. { speed } else { c(0.) },
+                k2: speed,
+                rho12: c(0.),
+                rho_s1: c(-0.6),
+                rho_s2: c(-0.6),
+            },
+            xi_long_run: c(0.04),
+            xi_curve_decay: c(0.),
+            forward_start_t1: c(0.5),
+            expiry_t2: c(1.5),
+            log_moneyness_k: c(0.),
+        })
+    };
+    // Bergomi (Smile Dynamics IV, sec. 3). The ratio is the integral
+    // of exp(-k t) divided by the integral of (1-t) exp(-k t).
+    let s = value(1.2, 0.).bergomi_skew_stickiness_ratio_ssr;
+    assert!((s.val - 1.673_137_729_396_315_3).abs() < 2e-14, "{s:?}");
+    assert!((s.d1[0] + 0.217_399_731_677_004_4).abs() < 2e-14);
+    assert!((s.d2[0][0] - 0.081_518_003_164_956_93).abs() < 2e-14);
+    // Expand exp(c exp(-k(u+v))) and integrate each power exactly.
+    // Relative variance is sum c^n/n! [(1-exp(-nk))/(nk)]², n>=1,
+    // where c=(1-exp(-k))/(8k). Swapping the sole active factor is immaterial.
+    for theta in [0., 1.] {
+        for (k, v, d, dd) in [
+            (
+                100.,
+                3.125_488_151_893_125e-5,
+                -9.376_952_258_367_658e-7,
+                3.750_975_910_598_093e-8,
+            ),
+            (
+                1e3,
+                3.125_048_828_809_507e-8,
+                -9.375_195_315_702_81e-11,
+                3.750_097_658_039_85e-13,
+            ),
+            (
+                1e6,
+                3.125_000_048_828_126e-17,
+                -9.375_000_195_312_504e-23,
+                3.750_000_097_656_253e-28,
+            ),
+        ] {
+            let z = value(k, theta).vol_swap_convexity_spread_bps;
+            for (x, w) in [(z.val, v), (z.d1[0], d), (z.d2[0][0], dd)] {
+                assert!((x / w - 1.).abs() < 2e-11, "{k} {theta} {x} vs {w}");
+            }
+        }
+        let skew = value(1e18, theta).forward_start_atm_skew;
+        assert!((skew.val / (-1.5e-19) - 1.).abs() < 1e-14, "{skew:?}");
+    }
 }

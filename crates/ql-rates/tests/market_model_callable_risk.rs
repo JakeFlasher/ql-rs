@@ -437,3 +437,119 @@ fn the_deterministic_cancellation_base_differences_individual_coupons() {
     assert_eq!(r.reapplied.mark.mean, 1.);
     assert_eq!(r.reapplied.physical, r.reapplied.mark);
 }
+
+#[test]
+fn the_fee_residual_drives_both_mark_and_delivery_sensitivities() {
+    let t = [0., 0.5, 1.];
+    let tau = [0.5; 2];
+    let path = Path::new(&t, &tau, &[0.; 2], 1.).unwrap();
+    let m = Grid::new(&t, &[0.5])
+        .unwrap()
+        .bind(vec![
+            ForwardStep::new(&tau, Law::Normal, 1, &[0.; 2], 1, 2).unwrap(),
+        ])
+        .unwrap();
+    let driver = Driver::Forward(&m, ForwardScheme::Euler);
+    let tiny = 2f64.powi(-61);
+    for kind in [Kind::EnterCash, Kind::EnterPhysical] {
+        let c = [1., 1.5, 0.5].map(|scale| {
+            let coupons =
+                [-0.25, -2. * tiny * scale].map(|fixed_rate| ql_rates::ExerciseSwapCoupon {
+                    notional: 1.,
+                    fixed_rate,
+                    fixed_accrual: 0.5,
+                    floating_accrual: 0.5,
+                });
+            Swap::from_coupons(
+                kind,
+                true,
+                0,
+                coupons.to_vec(),
+                &[Right {
+                    notice: 0,
+                    effective: 0,
+                    fee: 0.125,
+                }],
+            )
+            .unwrap()
+        });
+        let p = c
+            .each_ref()
+            .map(|trade| Policy::train_driver(&path, driver, trade, 2, 1234).unwrap());
+        let r = p[0]
+            .paired_risk(
+                Shock::Retrained(&p[1]),
+                Shock::Retrained(&p[2]),
+                0.5 * tiny,
+                2,
+                2345,
+            )
+            .unwrap();
+        for v in [r.locked, r.reapplied, r.retrained.unwrap()] {
+            assert_eq!(v.mark.mean, 1.);
+            assert_eq!(v.mark, v.physical);
+            assert_eq!(v.mark.standard_error, 0.);
+        }
+        assert_eq!(r.boundary.mark.mean, 0.);
+        assert_eq!(r.training_effect.unwrap().physical.mean, 0.);
+    }
+}
+
+#[test]
+fn cancellation_mark_delta_retains_a_small_pre_effective_coupon() {
+    let t = [0., 0.5, 1.];
+    let tau = [0.5; 2];
+    let path = Path::new(&t, &tau, &[0.; 2], 1.).unwrap();
+    let m = Grid::new(&t, &[0.5])
+        .unwrap()
+        .bind(vec![
+            ForwardStep::new(&tau, Law::Normal, 1, &[0.; 2], 1, 2).unwrap(),
+        ])
+        .unwrap();
+    let driver = Driver::Forward(&m, ForwardScheme::Euler);
+    let tiny = 2f64.powi(-61);
+    for effective in [1, 0] {
+        let contracts = [1., 1.5, 0.5].map(|scale| {
+            let coupons = [-2. * tiny, 0.25].map(|fixed_rate| ql_rates::ExerciseSwapCoupon {
+                // With immediate cancellation vary only the small surrendered coupon.
+                notional: if effective == 0 && fixed_rate > 0. {
+                    1.
+                } else {
+                    scale
+                },
+                fixed_rate,
+                fixed_accrual: 0.5,
+                floating_accrual: 0.5,
+            });
+            Swap::from_coupons(
+                Kind::Cancel,
+                true,
+                0,
+                coupons.to_vec(),
+                &[Right {
+                    notice: 0,
+                    effective,
+                    fee: 0.,
+                }],
+            )
+            .unwrap()
+        });
+        let policies = contracts
+            .each_ref()
+            .map(|trade| Policy::train_driver(&path, driver, trade, 2, 1).unwrap());
+        let r = policies[0]
+            .paired_risk(
+                Shock::Retrained(&policies[1]),
+                Shock::Retrained(&policies[2]),
+                0.5 * tiny,
+                3,
+                2,
+            )
+            .unwrap();
+        assert_eq!(r.base, policies[0].price(3, 2).unwrap());
+        for estimate in [r.locked, r.reapplied, r.retrained.unwrap()] {
+            assert_eq!(estimate.physical.mean, effective as f64);
+            assert_eq!(estimate.mark, estimate.physical);
+        }
+    }
+}

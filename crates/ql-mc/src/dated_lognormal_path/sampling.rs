@@ -48,14 +48,15 @@ impl From<EquityPathSampling> for EquitySamplingPlan<'_> {
 }
 impl EquityPathEstimate {
     fn sampled(m: MonteCarloMoments, paths: usize, iid: bool) -> Result<Self> {
-        let se = if iid && m.count() > 1 {
-            Some(m.estimate()?.1)
+        let (mean, standard_error) = if iid && m.count() > 1 {
+            let (mean, se) = m.estimate()?;
+            (mean, Some(se))
         } else {
-            None
+            (m.sample_mean()?, None)
         };
         Ok(Self {
-            mean: m.sample_mean()?,
-            standard_error: se,
+            mean,
+            standard_error,
             paths,
             independent_samples: iid.then_some(m.count()),
         })
@@ -176,7 +177,7 @@ impl DatedLognormalPath {
             .iter()
             .map(|c| (i64::from(c.end.days()) - i64::from(self.as_of.days())) as f64 / 365.)
             .collect();
-        let mut sample = |cfg: EquityPathSampling| -> std::result::Result<_, E> {
+        let source = |cfg: EquityPathSampling| -> Result<_> {
             let iid = matches!(
                 cfg.driver,
                 MultiAssetPathDriver::Philox { .. } | MultiAssetPathDriver::Mt19937 { .. }
@@ -185,18 +186,19 @@ impl DatedLognormalPath {
                 || iid && cfg.qmc_skip != 0
                 || !iid && cfg.paths as u128 + u128::from(cfg.qmc_skip) > u128::from(u32::MAX)
             {
-                return Err(EquityPathError::Sampling.into());
+                return Err(EquityPathError::Sampling);
             }
-            let mut src =
-                NormalPathSource::try_new(cfg.driver, n, times.clone(), cfg.seed, cfg.qmc_skip)
-                    .map_err(EquityPathError::from)?;
+            let src = NormalPathSource::try_new(cfg.driver, n, times, cfg.seed, cfg.qmc_skip)?;
+            if src.is_antithetic() && !cfg.paths.is_multiple_of(2) {
+                return Err(EquityPathError::Sampling);
+            }
+            Ok((src, iid))
+        };
+        let mut sample = |src: &mut NormalPathSource, paths: usize| -> std::result::Result<_, E> {
             let pair = src.is_antithetic();
-            if pair && !cfg.paths.is_multiple_of(2) {
-                return Err(EquityPathError::Sampling.into());
-            }
             let mut moments = [MonteCarloMoments::default(); K];
             let mut first = [0_f64; K];
-            for i in 0..cfg.paths {
+            for i in 0..paths {
                 src.next_standard_normals(&mut z)
                     .map_err(EquityPathError::from)?;
                 let v = stats(&z)?;
@@ -207,26 +209,24 @@ impl DatedLognormalPath {
                     first = v;
                 } else {
                     for j in 0..K {
-                        moments[j]
-                            .push(if pair { first[j].midpoint(v[j]) } else { v[j] })
-                            .map_err(EquityPathError::from)?;
+                        if pair {
+                            moments[j].push_pair(first[j], v[j])
+                        } else {
+                            moments[j].push(v[j])
+                        }
+                        .map_err(EquityPathError::from)?;
                     }
                 }
             }
-            Ok((moments, iid))
+            Ok(moments)
         };
         let (moments, total, iid) = match plan {
             EquitySamplingPlan::Single(cfg) => {
-                let (m, iid) = sample(cfg)?;
-                (m, cfg.paths, iid)
+                let (mut src, iid) = source(cfg)?;
+                (sample(&mut src, cfg.paths)?, cfg.paths, iid)
             }
-            EquitySamplingPlan::Scrambles { per_net, seeds } => {
-                let MultiAssetPathDriver::BurleyBridge {
-                    family,
-                    direction_seed,
-                    ordering,
-                    ..
-                } = per_net.driver
+            EquitySamplingPlan::Scrambles { mut per_net, seeds } => {
+                let MultiAssetPathDriver::BurleyBridge { scramble_seed, .. } = &mut per_net.driver
                 else {
                     return Err(EquityPathError::Sampling.into());
                 };
@@ -235,22 +235,23 @@ impl DatedLognormalPath {
                     .checked_mul(seeds.len())
                     .ok_or(EquityPathError::Sampling)?;
                 let mut unique = HashSet::new();
-                if seeds.len() < 2 || seeds.iter().any(|&s| !unique.insert(s.max(1))) {
+                if seeds.len() < 2
+                    || seeds
+                        .iter()
+                        .any(|&s| !unique.insert(crate::QuantLibBurleySobol::first_group(s.max(1))))
+                {
                     return Err(EquityPathError::Sampling.into());
                 }
+                *scramble_seed = seeds[0];
+                let (mut src, _) = source(per_net)?;
                 let mut m = [MonteCarloMoments::default(); K];
-                for &s in seeds {
-                    let driver = MultiAssetPathDriver::BurleyBridge {
-                        family,
-                        direction_seed,
-                        ordering,
-                        scramble_seed: s,
-                    };
-                    for (dst, src) in m
-                        .iter_mut()
-                        .zip(sample(EquityPathSampling { driver, ..per_net })?.0)
-                    {
-                        dst.push(src.sample_mean().map_err(EquityPathError::from)?)
+                for (i, &s) in seeds.iter().enumerate() {
+                    if i != 0 {
+                        src.reseed_burley(s, per_net.qmc_skip)
+                            .map_err(EquityPathError::from)?;
+                    }
+                    for (dst, rep) in m.iter_mut().zip(sample(&mut src, per_net.paths)?) {
+                        dst.push_replicate_mean(&rep)
                             .map_err(EquityPathError::from)?;
                     }
                 }

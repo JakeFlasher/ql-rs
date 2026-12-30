@@ -212,6 +212,529 @@ fn midpoint_and_integral_match_quantlib_156c70ecb_cached_and_settlement_cases() 
 }
 
 #[test]
+fn dated_discount_rejects_nonfinite_anchor_and_collapsed_times() {
+    let dates = [1, 30, 31].map(|day| Date::from_ymd(2026, 1, day).unwrap());
+    let dc = DayCounter::Thirty360(Thirty360Convention::European);
+    assert_eq!(
+        dated_discount_curve_from_dates(&dates, &[1., 0.99, 0.98], &dc),
+        Err(CreditError::InvalidInput)
+    );
+    assert_eq!(
+        dated_discount_curve_from_dates(&dates[..2], &[f64::NAN, 0.99], &dc),
+        Err(CreditError::InvalidInput)
+    );
+    let mut anchor = Dual::<1>::from_value(1.);
+    anchor.d[0] = f64::INFINITY;
+    assert_eq!(
+        dated_discount_curve_from_dates(&dates[..2], &[anchor, Dual::from_value(0.99)], &dc),
+        Err(CreditError::InvalidInput)
+    );
+}
+
+#[test]
+fn rolled_payment_remains_due_after_protection_expires() {
+    let trade = Date::from_ymd(2026, 6, 12).unwrap();
+    let maturity = Date::from_ymd(2026, 6, 20).unwrap(); // Saturday
+    let today = maturity.add_days(1);
+    let dc = DayCounter::Act365Fixed;
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let schedule = ScheduleBuilder::new(trade, maturity, Period::Months(3), cal.clone())
+        .termination_convention(BusinessDayConvention::Unadjusted)
+        .try_build()
+        .unwrap();
+    let cds = DatedCds::try_new(
+        &schedule,
+        &cal,
+        BusinessDayConvention::Following,
+        trade,
+        trade,
+        trade,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(cds.latest_payment_date(), today.add_days(1));
+    let prepaid = DatedCds::try_new(
+        &schedule,
+        &cal,
+        BusinessDayConvention::Preceding,
+        trade,
+        trade,
+        trade,
+        false,
+        false,
+    )
+    .unwrap();
+    let helpers = [prepaid, cds.clone()].map(|contract| {
+        DatedCdsHelper::new(
+            contract,
+            DatedCdsHelperQuote::ParSpread(0.01),
+            0.4,
+            CdsBootstrapEngine::MidPoint,
+        )
+    });
+    // The first default leg extends past its payment pillar. Fitting the
+    // second hazard could change the first helper's price.
+    assert_eq!(
+        PiecewiseDefaultCurve::bootstrap(
+            trade,
+            trade,
+            dc.clone(),
+            DefaultCurveTarget::BackwardFlatHazard,
+            &helpers,
+            &FlatForwardCurve::new(trade, 0.03),
+            &dc,
+        ),
+        Err(CreditError::InvalidInput)
+    );
+    let spec = DatedCdsPricingSpec::standard(today, CdsSide::Buyer, 36_000., 0.01, 0.4);
+    let disc = FlatForwardCurve::new(today, 0.03);
+    let credit = SurvivalProbabilityCurve::new(today, vec![1.], vec![0.02]);
+    assert_eq!(
+        IntegralCdsEngine::new(Period::Days(-1)).price(&cds, &spec, &disc, &dc, &credit, &dc),
+        Err(CreditError::InvalidInput)
+    );
+    for v in [
+        MidPointCdsEngine::new().price(&cds, &spec, &disc, &dc, &credit, &dc),
+        IntegralCdsEngine::new(Period::Days(1)).price(&cds, &spec, &disc, &dc, &credit, &dc),
+    ] {
+        let v = v.unwrap();
+        assert_eq!(v.default_leg_npv, 0.);
+        assert_eq!(v.accrual_on_default_npv, 0.);
+        assert_eq!(v.npv, v.scheduled_premium_npv);
+        assert_close(
+            v.npv,
+            -8. * (-0.05_f64 / 365.).exp(),
+            1e-14,
+            "rolled premium",
+        );
+    }
+}
+
+#[test]
+fn piecewise_credit_integrates_small_and_conditional_default_probabilities_directly() {
+    use DefaultCurveTarget::*;
+    let d = Date::from_ymd(2026, 1, 5).unwrap();
+    let curve = |target, nodes: Vec<f64>| {
+        let dates = (1..=nodes.len())
+            .map(|i| d.add_days(i as i32 * 365))
+            .collect();
+        PiecewiseDefaultCurve::try_new(d, DayCounter::Act365Fixed, target, dates, nodes).unwrap()
+    };
+    for target in [
+        BackwardFlatHazard,
+        LinearHazard,
+        BackwardFlatDefaultDensity,
+        LinearDefaultDensity,
+    ] {
+        let c = curve(target, vec![1e-18]);
+        assert_close(c.default_probability(0., 1.), 1e-18, 1e-32, "tiny PD");
+        assert_close(c.default_probability(1., 0.5), -5e-19, 1e-32, "signed PD");
+        assert_close(
+            c.conditional_default_probability(0.5, 1.),
+            5e-19,
+            1e-32,
+            "tiny conditional PD",
+        );
+    }
+    let log_curve = curve(LogLinearSurvival, vec![0.95]);
+    let step = 0.5_f64.next_up() - 0.5;
+    let q = -(0.95_f64.ln() * step).exp_m1();
+    assert_close(
+        log_curve.conditional_default_probability(0.5, 0.5 + step),
+        q,
+        1e-31,
+        "log node PD",
+    );
+    for target in [BackwardFlatHazard, LinearHazard] {
+        let c = curve(target, vec![800., 0.02]);
+        assert_eq!(c.survival_probability(2.), 0.);
+        assert_close(
+            c.conditional_default_probability(2., 2.5),
+            -(-0.01_f64).exp_m1(),
+            1e-16,
+            "after underflow",
+        );
+    }
+    for target in [LinearHazard, LinearDefaultDensity] {
+        let c = curve(target, vec![0.1, 0.3]);
+        let mass = if target == LinearHazard {
+            -(-0.075_f64).exp_m1() * (-0.1_f64).exp()
+        } else {
+            0.075
+        };
+        assert_close(
+            c.default_probability(1., 1.5),
+            mass,
+            1e-15,
+            "linear midpoint integral",
+        );
+    }
+    for target in [BackwardFlatDefaultDensity, LinearDefaultDensity] {
+        let c = curve(target, vec![0.25]);
+        assert_eq!(c.default_probability(3., 5.), 0.25);
+        assert_eq!(c.survival_probability(5.), 0.);
+        assert_eq!(c.default_probability(5., 6.), 0.);
+        assert_eq!(c.default_density(5.), 0.);
+        assert!(c.conditional_default_probability(5., 6.).is_nan());
+    }
+}
+
+fn annual_cds() -> (Date, DayCounter, DatedCds) {
+    let date = Date::from_ymd(2026, 1, 5).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let schedule = ScheduleBuilder::new(date, date.add_days(365), Period::Years(1), cal.clone())
+        .try_build()
+        .unwrap();
+    let cds = DatedCds::try_new_with_day_count(
+        &schedule,
+        &cal,
+        BusinessDayConvention::Unadjusted,
+        date,
+        date,
+        date,
+        false,
+        false,
+        dc.clone(),
+    )
+    .unwrap();
+    (date, dc, cds)
+}
+
+#[test]
+fn dated_engines_reject_impossible_default_mass_from_an_external_curve() {
+    struct BadMass(Date);
+    impl DefaultProbabilityTermStructure for BadMass {
+        fn reference_date(&self) -> Date {
+            self.0
+        }
+        fn survival_probability(&self, _: f64) -> f64 {
+            1.
+        }
+        fn hazard_rate(&self, _: f64) -> f64 {
+            0.
+        }
+        fn default_probability(&self, _: f64, _: f64) -> f64 {
+            1.1
+        }
+        fn conditional_default_probability(&self, _: f64, _: f64) -> f64 {
+            1.1
+        }
+    }
+    let (date, dc, cds) = annual_cds();
+    let spec = DatedCdsPricingSpec::standard(date, CdsSide::Buyer, 1., 0.01, 0.4);
+    let discount = FlatForwardCurve::new(date, 0.03);
+    let curve = BadMass(date);
+    for result in [
+        MidPointCdsEngine::new().price(&cds, &spec, &discount, &dc, &curve, &dc),
+        IntegralCdsEngine::new(Period::Months(3)).price(&cds, &spec, &discount, &dc, &curve, &dc),
+    ] {
+        assert_eq!(result, Err(CreditError::InvalidInput));
+    }
+}
+
+#[test]
+fn one_coupon_survival_risk_is_independent_of_the_bootstrap_coordinate() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let (date, dc, cds) = annual_cds();
+    let spread = J::variable(Dual2::variable(0.015, 0));
+    let helper = DatedCdsHelper::new(
+        cds,
+        DatedCdsHelperQuote::ParSpread(spread),
+        J::from_f64(0.4),
+        CdsBootstrapEngine::MidPoint,
+    )
+    .with_accrual_settlement(false);
+    // Coupon discounted to day 365, protection to day 182.
+    let a = (-0.03_f64 * 183. / 365.).exp() / 0.6;
+    let probability = (1. + a * 0.015).recip();
+    for target in [
+        DefaultCurveTarget::BackwardFlatHazard,
+        DefaultCurveTarget::LinearHazard,
+        DefaultCurveTarget::LogLinearSurvival,
+        DefaultCurveTarget::LinearDefaultDensity,
+        DefaultCurveTarget::BackwardFlatDefaultDensity,
+    ] {
+        let fit = PiecewiseDefaultCurve::bootstrap(
+            date,
+            date,
+            dc.clone(),
+            target,
+            std::slice::from_ref(&helper),
+            &FlatForwardCurve::new(date, J::from_f64(0.03)),
+            &dc,
+        )
+        .unwrap();
+        let s = fit.survival_probability(1.);
+        assert_close(s.v.val, probability, 1e-14, "survival");
+        assert_close(s.dv.val, -a * probability.powi(2), 1e-13, "delta");
+        assert_close(
+            s.dv.d1[0],
+            2. * a.powi(2) * probability.powi(3),
+            1e-12,
+            "gamma",
+        );
+        assert_close(
+            s.dv.d2[0][0],
+            -6. * a.powi(3) * probability.powi(4),
+            1e-11,
+            "third derivative",
+        );
+    }
+}
+
+#[test]
+fn one_coupon_bootstrap_matches_exact_rate_and_quote_risk() {
+    let (date, dc, cds) = annual_cds();
+    let rate = Dual2::<2>::variable(0.03, 0);
+    for par in [0., 1e-18, 0.015] {
+        let spread = Dual2::<2>::variable(par, 1);
+        let helper = DatedCdsHelper::new(
+            cds.clone(),
+            DatedCdsHelperQuote::ParSpread(spread),
+            Dual2::from_value(0.4),
+            CdsBootstrapEngine::MidPoint,
+        )
+        .with_accrual_settlement(false);
+        let curve = PiecewiseDefaultCurve::bootstrap(
+            date,
+            date,
+            dc.clone(),
+            DefaultCurveTarget::BackwardFlatHazard,
+            &[helper],
+            &FlatForwardCurve::new(date, rate),
+            &dc,
+        )
+        .unwrap();
+        // Premium paid at day 365, protection paid at day 182.
+        let expected = (spread * (-rate * (183. / 365.)).exp() / 0.6).ln_1p();
+        let h = curve.nodes()[0];
+        assert_close(h.val(), expected.val(), par * 1e-13, "flat hazard");
+        for i in 0..2 {
+            assert_close(h.d1[i], expected.d1[i], 1e-13, "first derivative");
+            for j in 0..2 {
+                assert_close(h.d2[i][j], expected.d2[i][j], 1e-12, "second derivative");
+            }
+        }
+        let quote =
+            DatedCdsPricingSpec::standard(date, CdsSide::Buyer, 1., spread, Dual2::from_value(0.4))
+                .with_accrual_settlement(false);
+        let v = MidPointCdsEngine::new()
+            .price(
+                &cds,
+                &quote,
+                &FlatForwardCurve::new(date, rate),
+                &dc,
+                &curve,
+                &dc,
+            )
+            .unwrap();
+        assert_close(
+            v.fair_spread.unwrap().val(),
+            par,
+            par * 1e-13,
+            "helper repricing",
+        );
+    }
+
+    // Changing the number of primal root trials must not enlarge the tape.
+    let recorded = |par| {
+        let _guard = TapeScope::guard();
+        let r = TapeScope::with_active(|t| t.input(0.03));
+        let helper = DatedCdsHelper::new(
+            cds.clone(),
+            DatedCdsHelperQuote::ParSpread(ql_ad::TapeVar::from_f64(par)),
+            ql_ad::TapeVar::from_f64(0.4),
+            CdsBootstrapEngine::MidPoint,
+        )
+        .with_accrual_settlement(false);
+        let curve = PiecewiseDefaultCurve::bootstrap(
+            date,
+            date,
+            dc.clone(),
+            DefaultCurveTarget::BackwardFlatHazard,
+            &[helper],
+            &FlatForwardCurve::new(date, r),
+            &dc,
+        )
+        .unwrap();
+        let h = curve.nodes()[0];
+        let risk = TapeScope::gradient_from(h).gradient(r);
+        assert_close(
+            risk,
+            (183. / 365.) * (-h.val()).exp_m1(),
+            1e-14,
+            "discount risk",
+        );
+        TapeScope::with_active(|t| t.len())
+    };
+    assert_eq!(recorded(0.005), recorded(0.25));
+}
+
+#[test]
+fn tiny_par_spread_can_have_unit_hazard_when_recovery_is_near_one() {
+    use DefaultCurveTarget::*;
+    let (date, dc, cds) = annual_cds();
+    let lgd = f64::EPSILON;
+    let quote = lgd * 1_f64.exp_m1();
+    let helper = DatedCdsHelper::new(
+        cds,
+        DatedCdsHelperQuote::ParSpread(Dual2::<1>::variable(quote, 0)),
+        Dual2::from_value(1. - lgd),
+        CdsBootstrapEngine::MidPoint,
+    )
+    .with_accrual_settlement(false);
+    let discount = FlatForwardCurve::new(date, Dual2::from_value(0.));
+    for target in [
+        LogLinearSurvival,
+        BackwardFlatHazard,
+        LinearHazard,
+        BackwardFlatDefaultDensity,
+        LinearDefaultDensity,
+    ] {
+        let curve = PiecewiseDefaultCurve::bootstrap(
+            date,
+            date,
+            dc.clone(),
+            target,
+            std::slice::from_ref(&helper),
+            &discount,
+            &dc,
+        )
+        .unwrap();
+        // S = LGD / (LGD + spread) for a single coupon without default accrual.
+        let s = curve.survival_probability(1.);
+        let expected = (-1_f64).exp();
+        assert_close(s.val, expected, 1e-14, "near-full recovery");
+        assert_close(s.d1[0] * lgd, -expected.powi(2), 1e-14, "scaled delta");
+        assert_close(
+            s.d2[0][0] * lgd * lgd,
+            2. * expected.powi(3),
+            1e-13,
+            "scaled gamma",
+        );
+    }
+}
+
+#[test]
+fn density_bootstrap_reaches_the_last_positive_survival_values() {
+    let (date, dc, cds) = annual_cds();
+    let discount = FlatForwardCurve::new(date, 0.);
+    let lgd = f64::EPSILON;
+    for k in [38, 40, 48, 53] {
+        let survival = 2_f64.powi(-k);
+        let par = lgd * (1. - survival) / survival;
+        let helper = DatedCdsHelper::new(
+            cds.clone(),
+            DatedCdsHelperQuote::ParSpread(par),
+            1. - lgd,
+            CdsBootstrapEngine::MidPoint,
+        )
+        .with_accrual_settlement(false);
+        for target in [
+            DefaultCurveTarget::LinearDefaultDensity,
+            DefaultCurveTarget::BackwardFlatDefaultDensity,
+        ] {
+            let curve = PiecewiseDefaultCurve::bootstrap(
+                date,
+                date,
+                dc.clone(),
+                target,
+                std::slice::from_ref(&helper),
+                &discount,
+                &dc,
+            )
+            .unwrap();
+            assert_eq!(curve.survival_probability(1.), survival);
+        }
+    }
+}
+
+#[test]
+fn large_notional_does_not_overflow_before_applying_the_coupon() {
+    let (date, dc, cds) = annual_cds();
+    let discount = FlatForwardCurve::new(date, -0.05);
+    let credit = SurvivalProbabilityCurve::new(date, vec![1.], vec![0.02]);
+    for side in [CdsSide::Buyer, CdsSide::Seller] {
+        let spec = DatedCdsPricingSpec::standard(date, side, f64::MAX, 0.01, 0.4)
+            .with_accrual_settlement(false);
+        for result in [
+            MidPointCdsEngine::new().price(&cds, &spec, &discount, &dc, &credit, &dc),
+            IntegralCdsEngine::new(Period::Months(3))
+                .price(&cds, &spec, &discount, &dc, &credit, &dc),
+        ] {
+            let v = result.unwrap();
+            let annuity = 0.03_f64.exp() * if side == CdsSide::Buyer { -1. } else { 1. };
+            assert_close(
+                v.scheduled_premium_npv / f64::MAX,
+                annuity * 0.01,
+                1e-17,
+                "coupon",
+            );
+            assert_close(
+                v.coupon_leg_bps.unwrap() / f64::MAX,
+                annuity * 1e-4,
+                1e-19,
+                "unit coupon risk",
+            );
+        }
+    }
+}
+
+#[test]
+fn subnormal_cash_preserves_par_spread_and_unit_risk() {
+    let (date, dc, cds) = annual_cds();
+    let discount = FlatForwardCurve::new(date, 0.0);
+    let credit = SurvivalProbabilityCurve::new(date, vec![1.], vec![0.02]);
+    let tiny = f64::from_bits(1);
+    let spec = DatedCdsPricingSpec::standard(date, CdsSide::Buyer, 1., tiny, 0.4)
+        .with_accrual_settlement(false)
+        .with_upfront(tiny);
+    let v = MidPointCdsEngine::new()
+        .with_include_todays_cash_flows(Some(true))
+        .price(&cds, &spec, &discount, &dc, &credit, &dc)
+        .unwrap();
+    assert_eq!(v.upfront_bps, Some(-1e-4));
+    assert_close(
+        v.fair_spread.unwrap(),
+        0.6 * 0.02_f64.exp_m1(),
+        1e-16,
+        "par spread",
+    );
+    assert_close(
+        v.coupon_leg_bps.unwrap(),
+        -1e-4 * (-0.02_f64).exp(),
+        1e-17,
+        "unit coupon risk",
+    );
+}
+
+#[test]
+fn piecewise_curve_validation_is_a_tape_probe() {
+    let date = Date::from_ymd(2026, 1, 5).unwrap();
+    let _guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(0.03));
+    let n = TapeScope::with_active(|t| t.len());
+    let curve = PiecewiseDefaultCurve::try_new(
+        date,
+        DayCounter::Act365Fixed,
+        DefaultCurveTarget::BackwardFlatHazard,
+        vec![date.add_days(365)],
+        vec![x],
+    )
+    .unwrap();
+    assert_eq!(TapeScope::with_active(|t| t.len()), n);
+    let surv = curve.survival_probability(1.);
+    assert_close(
+        TapeScope::gradient_from(surv).gradient(x),
+        -surv.val(),
+        1e-15,
+        "hazard risk",
+    );
+}
+
+#[test]
 fn cached_market_value_mixed_day_counters_matches_quantlib() {
     let eval_date = Date::from_ymd(2006, 6, 9).unwrap();
     let cal = Arc::new(BitsetCalendar::us_government_bond());
@@ -754,6 +1277,18 @@ fn piecewise_default_curve_all_traits_spread_upfront_isda_and_jacobian_match_qua
         )
         .unwrap(),
     ];
+    assert_eq!(
+        PiecewiseDefaultCurve::bootstrap(
+            today,
+            today,
+            DayCounter::Act365Fixed,
+            DefaultCurveTarget::LogLinearSurvival,
+            &isda_helpers,
+            &isda_disc_f64,
+            &DayCounter::Act360,
+        ),
+        Err(CreditError::InvalidInput)
+    );
     let isda_curve = PiecewiseDefaultCurve::bootstrap(
         today,
         today,
@@ -1387,4 +1922,123 @@ fn red_team_default_density_clamping_strict_survival_single_coupon_dc_and_rollba
     let mut stopped: ArenaTape<f64> = guard.stop().expect("tape");
     stopped.clear();
     drop(stopped);
+}
+
+#[test]
+fn piecewise_density_retains_the_last_live_hazard_and_quote() {
+    let (date, dc, _) = annual_cds();
+    let end = date.add_days(3 * 365);
+    let p = Dual2::<1>::variable(1. / 3., 0);
+    // 3 times the nearest f64 to 1/3 rounds to 1, but the live mass is 2^-54.
+    let remaining = (-p.val).mul_add(3., 1.);
+    for target in [
+        DefaultCurveTarget::BackwardFlatDefaultDensity,
+        DefaultCurveTarget::LinearDefaultDensity,
+    ] {
+        let curve = |density| {
+            PiecewiseDefaultCurve::try_new(date, dc.clone(), target, vec![end], vec![density])
+        };
+        let live = curve(p).unwrap();
+        let survival = live.survival_probability(3.);
+        assert_eq!(survival.val, remaining);
+        assert_eq!(survival.d1[0], -3.);
+        assert_eq!(live.hazard_rate(3.).val, p.val / remaining);
+        assert_eq!(live.survival_probability(3f64.next_up()).val, 0.);
+        assert_eq!(live.conditional_default_probability(3., 4.).val, 1.);
+        assert!(curve(Dual2::from_value(p.val.next_up())).is_err());
+    }
+}
+
+#[test]
+fn density_bootstrap_includes_a_last_live_density_equal_to_the_rounded_ceiling() {
+    let (date, dc, _) = annual_cds();
+    let end = date.add_days(3 * 365);
+    let cal = Arc::new(BitsetCalendar::null_calendar());
+    let schedule = ScheduleBuilder::new(date, end, Period::Years(3), cal.clone())
+        .try_build()
+        .unwrap();
+    let cds = DatedCds::try_new_with_day_count(
+        &schedule,
+        &cal,
+        BusinessDayConvention::Unadjusted,
+        date,
+        date,
+        date,
+        false,
+        false,
+        dc.clone(),
+    )
+    .unwrap();
+    let lgd = f64::EPSILON;
+    let survival = 2_f64.powi(-54);
+    let spread = lgd * (1. - survival) / (3. * survival);
+    let helper = DatedCdsHelper::new(
+        cds,
+        DatedCdsHelperQuote::ParSpread(spread),
+        1. - lgd,
+        CdsBootstrapEngine::MidPoint,
+    )
+    .with_accrual_settlement(false);
+    for target in [
+        DefaultCurveTarget::BackwardFlatDefaultDensity,
+        DefaultCurveTarget::LinearDefaultDensity,
+    ] {
+        let fit = PiecewiseDefaultCurve::bootstrap(
+            date,
+            date,
+            dc.clone(),
+            target,
+            std::slice::from_ref(&helper),
+            &FlatForwardCurve::new(date, 0.),
+            &dc,
+        )
+        .unwrap();
+        assert_eq!(fit.nodes()[0], 1. / 3.);
+        assert_eq!(fit.survival_probability(3.), survival);
+    }
+}
+
+#[test]
+fn piecewise_default_density_survives_a_zero_printed_survival() {
+    let (d, dc, _) = annual_cds();
+    let q = f64::from_bits(1);
+    let curve = PiecewiseDefaultCurve::try_new(
+        d,
+        dc.clone(),
+        DefaultCurveTarget::LogLinearSurvival,
+        vec![d.add_days(365)],
+        vec![q],
+    )
+    .unwrap();
+    let h = -q.ln();
+    assert_eq!(curve.survival_probability(1.002), 0.);
+    assert_eq!(curve.default_density(1.002), (h.ln() - h * 1.002).exp());
+
+    let t = 7.5e-306;
+    let h = Dual2::<1>::variable(1., 0) * 1e308;
+    let z = h.val * t;
+    let expected = (h.val.ln() - z).exp();
+    for target in [
+        DefaultCurveTarget::BackwardFlatHazard,
+        DefaultCurveTarget::LinearHazard,
+    ] {
+        let curve =
+            PiecewiseDefaultCurve::try_new(d, dc.clone(), target, vec![d.add_days(365)], vec![h])
+                .unwrap();
+        let got = curve.default_density(t);
+        assert_eq!(curve.survival_probability(t).val, 0.);
+        assert_close(got.val / expected, 1., 1e-13, "hazard-weighted survival");
+        assert_close(
+            got.d1[0] / (expected * (1. - z)),
+            1.,
+            1e-13,
+            "density delta",
+        );
+        assert_close(
+            got.d2[0][0] / (expected * z * (z - 2.)),
+            1.,
+            1e-13,
+            "density gamma",
+        );
+    }
 }

@@ -5,35 +5,15 @@
 
 use super::fx_eq_com::ComSchwartzComponent;
 use super::implied_ts_and_lgm_eq::CrossAssetImpliedTermStructures;
-use super::lgm1f::{IrLgm1fParametrization, merge_sorted_knots};
+use super::lgm1f::merge_sorted_knots;
 use super::{
-    CommodityForwardCurve, CrossAssetCurveProvider, CrossAssetError, CrossAssetModel,
-    integrate_avg_clamped_1d, integrate_clamped_1d, ir_rate_scale,
+    CamResult, CommodityForwardCurve, CrossAssetCurveProvider, CrossAssetError, CrossAssetModel,
+    IntegrationNode, cfin, check_ccy, checked_variance, cpos, cwin, integrate_avg_clamped_1d,
+    integrate_clamped_1d, ir_rate_scale, req,
 };
 use ql_ad::{Real, TapeScope};
 use ql_math::ou_moments::decay_ratio;
-use ql_vol::black76_undiscounted;
 
-type CamResult<R> = Result<R, CrossAssetError>;
-
-#[inline]
-fn req(ok: bool, err: CrossAssetError) -> CamResult<()> {
-    if ok { Ok(()) } else { Err(err) }
-}
-#[inline]
-fn cfin<T: Real>(x: T, label: &'static str) -> CamResult<T> {
-    req(x.all_lanes_finite(), CrossAssetError::NonFiniteInput(label)).map(|()| x)
-}
-#[inline]
-fn cpos<T: Real>(x: T, label: &'static str) -> CamResult<T> {
-    let ok = x.all_lanes_finite() && x.val() > 0.0;
-    req(ok, CrossAssetError::NonFiniteInput(label)).map(|()| x)
-}
-#[inline]
-fn cwin(t0: f64, t1: f64, msg: &'static str) -> CamResult<()> {
-    let ok = t0.is_finite() && t1.is_finite() && t0 >= 0.0 && t1 >= t0;
-    req(ok, CrossAssetError::InvalidTimeWindow(msg))
-}
 #[inline]
 fn cwin3(t0: f64, te: f64, tf: f64, msg: &'static str) -> CamResult<()> {
     let ok =
@@ -41,79 +21,102 @@ fn cwin3(t0: f64, te: f64, tf: f64, msg: &'static str) -> CamResult<()> {
     req(ok, CrossAssetError::InvalidTimeWindow(msg))
 }
 #[inline]
-fn check_ccy<T: Real>(m: &CrossAssetModel<T>, index: usize) -> CamResult<()> {
-    let count = m.num_currencies();
-    let e = CrossAssetError::InvalidCurrencyIndex { index, count };
-    req(index < count, e)
-}
-#[inline]
 fn check_com<T: Real>(m: &CrossAssetModel<T>, index: usize) -> CamResult<()> {
     let count = m.com.len();
     let e = CrossAssetError::InvalidComponentIndex { index, count };
     req(index < count, e)
 }
-fn checked_var<T: Real>(v: T) -> CamResult<T> {
-    let ok = v.all_lanes_finite() && v.val() > -1e-14;
-    req(ok, CrossAssetError::NonFiniteInput("invalid com variance"))?;
-    Ok(if v.val() < 0.0 { T::zero() } else { v })
-}
-fn scaled_var<T: Real>(avg: T, dt: f64) -> CamResult<T> {
-    if dt <= 0.0 {
-        Ok(T::zero())
+
+// Factor the exponential at the larger endpoint of the slab. The
+// remaining mean-square decay is bounded by one for either sign of κ.
+pub(super) fn com_slab<T: Real>(kappa: T, a: f64, b: f64, tf: f64) -> (T, T) {
+    let (rate, lag) = if kappa.val() < 0. {
+        (-kappa, tf - a)
     } else {
-        checked_var(avg * dt)
-    }
+        (kappa, tf - b)
+    };
+    let dt = b - a;
+    let decay = if rate.val() * dt > 1e150 {
+        T::from_f64(std::f64::consts::FRAC_1_SQRT_2) / rate.sqrt() / dt.sqrt()
+    } else {
+        decay_ratio(rate * dt * 2.).sqrt()
+    };
+    (-kappa * lag, decay)
 }
 
-/// Closed-form time-averaged Schwartz forward variance on `[t0, te]` for delivery `tf`.
-fn avg_com_forward_var<T: Real>(com: &ComSchwartzComponent<T>, t0: f64, te: f64, tf: f64) -> T {
-    let (kappa, dt_tot) = (com.kappa(), te - t0);
-    if dt_tot <= 0.0 {
-        let s = (-kappa * (tf - t0)).exp() * com.sigma(t0);
-        return s * s;
-    }
-    let (times, vols) = (com.knot_times(), com.vols());
-    let mut total = T::zero();
-    for m in times.partition_point(|&k| k <= t0)..=times.len() {
-        let a = t0.max(if m == 0 { 0.0 } else { times[m - 1] });
-        let b = te.min(times.get(m).copied().unwrap_or(f64::INFINITY));
-        if b > a {
-            let (dt, sig) = (b - a, vols[m]);
-            let dec = (-kappa * (2.0 * (tf - b))).exp();
-            total += sig * sig * dec * decay_ratio(kappa * (2.0 * dt)) * (dt / dt_tot);
-        }
-        if b == te {
-            break;
-        }
-    }
-    total
+// Keep each segment in annualized width units until the final sum.
+// An interval variance can exist even if its annualization cannot.
+fn com_loadings<'a, T: Real>(
+    kappa: T,
+    times: &'a [f64],
+    vols: &'a [T],
+    t0: f64,
+    te: f64,
+    tf: f64,
+) -> impl ExactSizeIterator<Item = (T, f64)> + 'a {
+    let first = times.partition_point(|&k| k <= t0);
+    let last = times.partition_point(|&k| k < te).max(first);
+    vols[first..=last].iter().enumerate().map(move |(i, &s)| {
+        let m = first + i;
+        let a = if m == first { t0 } else { times[m - 1] };
+        let b = if m == last { te } else { times[m] };
+        let (log, decay) = com_slab(kappa, a, b, tf);
+        (super::apply_log_growth(s, log) * decay, b - a)
+    })
 }
 
-fn com_vol_and_avg<T: Real>(
+pub(super) fn com_forward_variance<T: Real>(
     com: &ComSchwartzComponent<T>,
     t0: f64,
     te: f64,
     tf: f64,
-) -> CamResult<(T, T)> {
-    let avg = checked_var(avg_com_forward_var(com, t0, te, tf))?;
-    let kappa = com.kappa();
-    if te == t0 {
-        return Ok((
-            cfin((-kappa * (tf - t0)).exp() * com.sigma(t0), "com vol")?,
-            avg,
-        ));
+    average: bool,
+) -> T {
+    use ql_ad::ScaledJetCoeff as Wide;
+    let terms = com_loadings(com.kappa(), com.knot_times(), com.vols(), t0, te, tf)
+        .map(|(s, dt)| {
+            let weight = if !average {
+                Wide::from_f64(dt)
+            } else if te == t0 {
+                Wide::from_f64(1.)
+            } else {
+                Wide::from_f64(dt) / (te - t0)
+            };
+            (weight, [s, s])
+        })
+        .collect::<Vec<_>>();
+    T::sum_products(&terms)
+}
+
+pub(super) fn com_forward_vol<T: Real>(
+    kappa: T,
+    times: &[f64],
+    vols: &[T],
+    t0: f64,
+    te: f64,
+    tf: f64,
+) -> CamResult<T> {
+    use ql_ad::ScaledJetCoeff as Wide;
+    if vols.is_empty() {
+        return Ok(T::zero());
     }
-    if avg.val() > 0.0 {
-        return Ok((cfin(avg.sqrt(), "com implied vol")?, avg));
+    let mut loads = com_loadings(kappa, times, vols, t0, te, tf);
+    if loads.len() == 1
+        && let Some((s, _)) = loads.next()
+    {
+        return cfin(s, "com vol");
     }
-    let kt = com.knot_times();
-    let vol = if kt.partition_point(|&k| k <= t0) == kt.partition_point(|&k| k < te) {
-        let fac = (-kappa * (2.0 * (tf - te))).exp() * decay_ratio(kappa * (2.0 * (te - t0)));
-        com.sigma(t0) * fac.sqrt()
-    } else {
-        T::zero()
-    };
-    Ok((cfin(vol, "com implied vol")?, avg))
+    let (values, weights): (Vec<_>, Vec<_>) = loads
+        .map(|(s, dt)| (s, Wide::from_f64(dt) / (te - t0)))
+        .unzip();
+    cfin(
+        super::fx_eq_com::weighted_rms(&values, &weights),
+        "com implied vol",
+    )
+}
+
+fn com_vol<T: Real>(com: &ComSchwartzComponent<T>, t0: f64, te: f64, tf: f64) -> CamResult<T> {
+    com_forward_vol(com.kappa(), com.knot_times(), com.vols(), t0, te, tf)
 }
 
 fn ir_com_integral<T: Real>(
@@ -122,7 +125,7 @@ fn ir_com_integral<T: Real>(
     t0: f64,
     t1: f64,
     delivery: f64,
-    mut weight: impl FnMut(&IrLgm1fParametrization<T>, f64) -> T,
+    weight: impl Fn(IntegrationNode) -> T,
 ) -> T {
     if t1 <= t0 {
         return T::zero();
@@ -137,13 +140,13 @@ fn ir_com_integral<T: Real>(
     let knots = merge_sorted_knots(ir.knot_times(), com.knot_times());
     let rate = ir_rate_scale(ir).max(kappa.val().abs() * 2.0);
     rho * integrate_clamped_1d(t0, t1, &knots, rate, |u| {
-        weight(ir, u) * ir.alpha(u) * (-kappa * (delivery - u)).exp() * com.sigma(u)
+        weight(u) * (-kappa * u.until(delivery)).exp() * com.sigma(u.time)
     })
 }
 
 fn com_ir_convexity_drift<T: Real>(m: &CrossAssetModel<T>, k: usize, t: f64, mat: f64) -> T {
-    let hc_mat = m.ir[m.com[k].currency_idx()].h(mat);
-    ir_com_integral(m, k, 0.0, t, mat, |ir, u| hc_mat - ir.h(u))
+    let ir = &m.ir[m.com[k].currency_idx()];
+    ir_com_integral(m, k, 0.0, t, mat, ir.bond_loading(mat))
 }
 
 fn com_timing_adj_log<T: Real>(m: &CrossAssetModel<T>, k: usize, t0: f64, te: f64, tf: f64) -> T {
@@ -151,7 +154,7 @@ fn com_timing_adj_log<T: Real>(m: &CrossAssetModel<T>, k: usize, t0: f64, te: f6
         return T::zero();
     }
     let ir = &m.ir[m.com[k].currency_idx()];
-    (ir.h(tf) - ir.h(te)) * ir_com_integral(m, k, t0, te, tf, |_, _| T::one())
+    ir.h_increment(te, tf) * ir_com_integral(m, k, t0, te, tf, |u| ir.alpha(u.time))
 }
 
 fn com_numeraire_state_mean<T: Real>(m: &CrossAssetModel<T>, k: usize, t: f64) -> T {
@@ -177,8 +180,9 @@ fn com_numeraire_state_mean<T: Real>(m: &CrossAssetModel<T>, k: usize, t: f64) -
         knots = merge_sorted_knots(&knots, m.fx[ccy - 1].knot_times());
     }
     let rate = ir_rate_scale(ir0).max(kappa.val().abs() * 2.0);
-    integrate_clamped_1d(0.0, t, &knots, rate, |u| {
-        let g = (-kappa * (t - u)).exp() * com.sigma(u);
+    integrate_clamped_1d(0.0, t, &knots, rate, |node| {
+        let u = node.time;
+        let g = (-kappa * node.until(t)).exp() * com.sigma(u);
         let fx = if ccy > 0 {
             rho_fx * m.fx[ccy - 1].sigma(u)
         } else {
@@ -203,7 +207,7 @@ fn com_cond_forward<T: Real>(
     mat: f64,
     z: T,
 ) -> CamResult<T> {
-    cwin(t, mat, "requires 0 <= t <= T")?;
+    cwin(t, mat, false, "requires 0 <= t <= T")?;
     let f0 = cpos(f0, "F(0, T) > 0")?;
     if t == 0.0 && z.val() == 0.0 && !z.has_nonzero_derivative_lanes() {
         return Ok(f0);
@@ -249,7 +253,7 @@ impl<'a, T: Real, C: CommodityForwardCurve<T>> CamImpliedComForwardCurve<'a, T, 
         TapeScope::rollback_on_err(|| {
             model.validate()?;
             check_com(model, com_idx)?;
-            cwin(0.0, horizon, "horizon t >= 0")?;
+            cwin(0.0, horizon, false, "horizon t >= 0")?;
             cfin(state_z, "z_com(t)")?;
             cpos(initial_curve.forward(horizon), "F(0, t) > 0")?;
             Ok(Self {
@@ -264,7 +268,7 @@ impl<'a, T: Real, C: CommodityForwardCurve<T>> CamImpliedComForwardCurve<'a, T, 
 
     pub fn move_state(&mut self, horizon: f64, state_z: T) -> CamResult<()> {
         TapeScope::rollback_on_err(|| {
-            cwin(0.0, horizon, "horizon t >= 0")?;
+            cwin(0.0, horizon, false, "horizon t >= 0")?;
             cfin(state_z, "z_com(t)")?;
             cpos(self.initial_curve.forward(horizon), "F(0, t) > 0")?;
             (self.horizon, self.state_z) = (horizon, state_z);
@@ -292,7 +296,7 @@ impl<'a, T: Real, C: CommodityForwardCurve<T>> CamImpliedComForwardCurve<'a, T, 
     /// Schwartz decay loading $\beta(t, T) = e^{-\kappa_c(T - t)}$ for $T \ge t$.
     pub fn beta(&self, maturity: f64) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
-            cwin(self.horizon, maturity, "requires 0 <= t <= T")?;
+            cwin(self.horizon, maturity, false, "requires 0 <= t <= T")?;
             let k = self.model.com[self.com_idx].kappa();
             cpos((-k * (maturity - self.horizon)).exp(), "beta > 0")
         })
@@ -308,7 +312,7 @@ impl<'a, T: Real, C: CommodityForwardCurve<T>> CamImpliedComForwardCurve<'a, T, 
     /// Maturity-dependent commodity-currency IR convexity drift $\mu_{\mathrm{ir}}(t, T)$.
     pub fn ir_convexity_drift(&self, maturity: f64) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
-            cwin(self.horizon, maturity, "requires 0 <= t <= T")?;
+            cwin(self.horizon, maturity, false, "requires 0 <= t <= T")?;
             let mu = com_ir_convexity_drift(self.model, self.com_idx, self.horizon, maturity);
             cfin(mu, "IR convexity drift")
         })
@@ -336,7 +340,7 @@ impl<'a, T: Real, C: CommodityForwardCurve<T>> CamImpliedComForwardCurve<'a, T, 
     }
 
     fn eval_curve_at(&self, maturity: f64, z: T) -> CamResult<T> {
-        cwin(self.horizon, maturity, "requires 0 <= t <= T")?;
+        cwin(self.horizon, maturity, false, "requires 0 <= t <= T")?;
         let f0 = cpos(self.initial_curve.forward(maturity), "F(0, T) > 0")?;
         com_cond_forward(self.model, self.com_idx, f0, self.horizon, maturity, z)
     }
@@ -389,7 +393,7 @@ impl<'a, T: Real> CamImpliedComVol<'a, T> {
         TapeScope::rollback_on_err(|| {
             model.validate()?;
             check_com(model, com_idx)?;
-            cwin(0.0, horizon, "horizon t >= 0")?;
+            cwin(0.0, horizon, false, "horizon t >= 0")?;
             Ok(Self {
                 model,
                 com_idx,
@@ -400,7 +404,7 @@ impl<'a, T: Real> CamImpliedComVol<'a, T> {
 
     pub fn move_time(&mut self, horizon: f64) -> CamResult<()> {
         TapeScope::rollback_on_err(|| {
-            cwin(0.0, horizon, "horizon t >= 0")?;
+            cwin(0.0, horizon, false, "horizon t >= 0")?;
             self.horizon = horizon;
             Ok(())
         })
@@ -420,19 +424,20 @@ impl<'a, T: Real> CamImpliedComVol<'a, T> {
     }
 
     pub fn forward_instantaneous_vol(&self, delivery: f64) -> CamResult<T> {
-        TapeScope::rollback_on_err(|| {
-            cwin(self.horizon, delivery, "0 <= t <= delivery")?;
-            let com = &self.model.com[self.com_idx];
-            let v = (-com.kappa() * (delivery - self.horizon)).exp() * com.sigma(self.horizon);
-            cfin(v, "com inst vol")
-        })
+        self.implied_vol_for_delivery(self.horizon, delivery)
     }
 
     pub fn average_variance_for_delivery(&self, expiry: f64, delivery: f64) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
             cwin3(self.horizon, expiry, delivery, "0 <= t <= expiry <= del")?;
             let com = &self.model.com[self.com_idx];
-            checked_var(avg_com_forward_var(com, self.horizon, expiry, delivery))
+            checked_variance(com_forward_variance(
+                com,
+                self.horizon,
+                expiry,
+                delivery,
+                true,
+            ))
         })
     }
 
@@ -442,10 +447,9 @@ impl<'a, T: Real> CamImpliedComVol<'a, T> {
 
     pub fn forward_variance_for_delivery(&self, expiry: f64, delivery: f64) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
-            scaled_var(
-                self.average_variance_for_delivery(expiry, delivery)?,
-                expiry - self.horizon,
-            )
+            cwin3(self.horizon, expiry, delivery, "0 <= t <= expiry <= del")?;
+            let com = &self.model.com[self.com_idx];
+            checked_variance(com.integrated_forward_variance(self.horizon, expiry, delivery))
         })
     }
 
@@ -457,7 +461,7 @@ impl<'a, T: Real> CamImpliedComVol<'a, T> {
         TapeScope::rollback_on_err(|| {
             cwin3(self.horizon, expiry, delivery, "0 <= t <= expiry <= del")?;
             let com = &self.model.com[self.com_idx];
-            Ok(com_vol_and_avg(com, self.horizon, expiry, delivery)?.0)
+            com_vol(com, self.horizon, expiry, delivery)
         })
     }
 
@@ -580,18 +584,7 @@ impl<T: Real> AnalyticCrossAssetLgmComEngine<T> {
         self.settlement_ccy_idx
     }
 
-    #[inline]
-    fn sparse_inner(&self, a: &[(usize, T)], b: &[(usize, T)]) -> T {
-        let mut acc = T::zero();
-        for &(fa, va) in a {
-            for &(fb, vb) in b {
-                acc += va * self.model.corr[fa][fb] * vb;
-            }
-        }
-        acc
-    }
-
-    fn push_fx_fwd(&self, u: f64, hi_te: T, hd_te: T, out: &mut [(usize, T); 5], len: &mut usize) {
+    fn push_fx_fwd(&self, u: f64, gi: T, gd: T, out: &mut [(usize, T); 5], len: &mut usize) {
         let (i, d) = (self.commodity_ccy_idx(), self.settlement_ccy_idx);
         if i == d {
             return;
@@ -610,20 +603,24 @@ impl<T: Real> AnalyticCrossAssetLgmComEngine<T> {
             );
             *len += 1;
         }
-        let gd = (hd_te - self.model.ir[d].h(u)) * self.model.ir[d].alpha(u);
-        let gi = (hi_te - self.model.ir[i].h(u)) * self.model.ir[i].alpha(u);
         out[*len] = (self.model.ir_factor_idx(d), gd);
         out[*len + 1] = (self.model.ir_factor_idx(i), -gi);
         *len += 2;
     }
 
-    fn composite_loadings(&self, u: f64, hi_te: T, hd_te: T, del: f64) -> (usize, [(usize, T); 5]) {
+    fn composite_loadings(
+        &self,
+        u: IntegrationNode,
+        gi: T,
+        gd: T,
+        del: f64,
+    ) -> (usize, [(usize, T); 5]) {
         let com = &self.model.com[self.com_idx];
         let mut out = [(0usize, T::zero()); 5];
-        let cl = (-com.kappa() * (del - u)).exp() * com.sigma(u);
+        let cl = (-com.kappa() * u.until(del)).exp() * com.sigma(u.time);
         out[0] = (self.model.com_factor_idx(self.com_idx), cl);
         let mut len = 1;
-        self.push_fx_fwd(u, hi_te, hd_te, &mut out, &mut len);
+        self.push_fx_fwd(u.time, gi, gd, &mut out, &mut len);
         (len, out)
     }
 
@@ -652,27 +649,36 @@ impl<T: Real> AnalyticCrossAssetLgmComEngine<T> {
             if i == d {
                 return self.average_commodity_variance(t0, expiry, delivery);
             }
-            let (hi_te, hd_te) = (self.model.ir[i].h(expiry), self.model.ir[d].h(expiry));
+            let (gi, gd) = (
+                self.model.ir[i].bond_loading(expiry),
+                self.model.ir[d].bond_loading(expiry),
+            );
             let v = if expiry == t0 {
-                let (len, load) = self.composite_loadings(t0, hi_te, hd_te, delivery);
-                self.sparse_inner(&load[..len], &load[..len])
+                let (len, load) = self.composite_loadings(
+                    IntegrationNode::exact(t0),
+                    T::zero(),
+                    T::zero(),
+                    delivery,
+                );
+                super::sparse_inner(&self.model.corr, &load[..len], &load[..len])
             } else {
                 let (knots, rate) = (self.model.collect_all_knots(), self.model.max_rate_scale());
                 integrate_avg_clamped_1d(t0, expiry, &knots, rate, |u| {
-                    let (len, load) = self.composite_loadings(u, hi_te, hd_te, delivery);
-                    self.sparse_inner(&load[..len], &load[..len])
+                    let (len, load) = self.composite_loadings(u, gi(u), gd(u), delivery);
+                    super::sparse_inner(&self.model.corr, &load[..len], &load[..len])
                 })
             };
-            checked_var(v)
+            checked_variance(v)
         })
     }
 
     pub fn composite_variance(&self, t0: f64, expiry: f64, delivery: f64) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
-            scaled_var(
-                self.average_composite_variance(t0, expiry, delivery)?,
-                expiry - t0,
-            )
+            if self.commodity_ccy_idx() == self.settlement_ccy_idx {
+                return self.forward_commodity_variance(t0, expiry, delivery);
+            }
+            let avg = self.average_composite_variance(t0, expiry, delivery)?;
+            checked_variance(avg * (expiry - t0))
         })
     }
 
@@ -688,14 +694,17 @@ impl<T: Real> AnalyticCrossAssetLgmComEngine<T> {
                 return Ok(T::zero());
             }
             let com = &self.model.com[self.com_idx];
-            let (hi_te, hd_te) = (self.model.ir[i].h(expiry), self.model.ir[d].h(expiry));
+            let (gi, gd) = (
+                self.model.ir[i].bond_loading(expiry),
+                self.model.ir[d].bond_loading(expiry),
+            );
             let (knots, rate) = (self.model.collect_all_knots(), self.model.max_rate_scale());
             let avg = integrate_avg_clamped_1d(t0, expiry, &knots, rate, |u| {
-                let cl = (-com.kappa() * (delivery - u)).exp() * com.sigma(u);
+                let cl = (-com.kappa() * u.until(delivery)).exp() * com.sigma(u.time);
                 let c_load = [(self.model.com_factor_idx(self.com_idx), cl)];
                 let (mut x_load, mut x_len) = ([(0usize, T::zero()); 5], 0);
-                self.push_fx_fwd(u, hi_te, hd_te, &mut x_load, &mut x_len);
-                self.sparse_inner(&c_load, &x_load[..x_len])
+                self.push_fx_fwd(u.time, gi(u), gd(u), &mut x_load, &mut x_len);
+                super::sparse_inner(&self.model.corr, &c_load, &x_load[..x_len])
             });
             cfin(avg * dt, "com quanto covariance")
         })
@@ -716,16 +725,16 @@ impl<T: Real> AnalyticCrossAssetLgmComEngine<T> {
         delivery: f64,
         mode: CrossAssetLgmComPayoffMode<T>,
     ) -> CamResult<T> {
-        TapeScope::rollback_on_err(|| Ok(self.vol_and_avg(t0, expiry, delivery, mode)?.0))
+        TapeScope::rollback_on_err(|| self.volatility(t0, expiry, delivery, mode))
     }
 
-    fn vol_and_avg(
+    fn volatility(
         &self,
         t0: f64,
         te: f64,
         tf: f64,
         mode: CrossAssetLgmComPayoffMode<T>,
-    ) -> CamResult<(T, T)> {
+    ) -> CamResult<T> {
         if let CrossAssetLgmComPayoffMode::Quanto { fx_conversion_rate } = mode {
             cpos(fx_conversion_rate, "quanto fx_conversion_rate > 0")?;
         }
@@ -738,10 +747,10 @@ impl<T: Real> AnalyticCrossAssetLgmComEngine<T> {
             } else {
                 T::zero()
             };
-            Ok((cfin(vol, "com composite vol")?, avg))
+            cfin(vol, "com composite vol")
         } else {
             cwin3(t0, te, tf, "0 <= t0 <= expiry <= delivery")?;
-            com_vol_and_avg(&self.model.com[self.com_idx], t0, te, tf)
+            com_vol(&self.model.com[self.com_idx], t0, te, tf)
         }
     }
 
@@ -761,28 +770,12 @@ impl<T: Real> AnalyticCrossAssetLgmComEngine<T> {
             cpos(com_forward, "com forward > 0")?;
             cpos(discount, "discount > 0")?;
             cpos(strike, "strike > 0")?;
-            let vol = com_vol_and_avg(&self.model.com[self.com_idx], t0, expiry, delivery)?.0;
-            let t_adj = com_timing_adj_log(&self.model, self.com_idx, t0, expiry, delivery).exp();
-            let eff_fwd = cpos(com_forward * t_adj, "eff fwd > 0")?;
-            let p = discount
-                * black76_undiscounted(eff_fwd, strike, vol, T::from_f64(expiry - t0), is_call);
+            let vol = com_vol(&self.model.com[self.com_idx], t0, expiry, delivery)?;
+            let t_log = com_timing_adj_log(&self.model, self.com_idx, t0, expiry, delivery);
+            let fwd = super::CamForward::new(com_forward, t_log)?;
+            let p = fwd.black(strike, vol, T::from_f64(expiry - t0), discount, is_call);
             cfin(p, "com option price")
         })
-    }
-
-    fn fx_spot_i_to_d(&self, state: &[T]) -> CamResult<T> {
-        let (i, d) = (self.commodity_ccy_idx(), self.settlement_ccy_idx);
-        if i == d {
-            return Ok(T::one());
-        }
-        let mut lx = T::zero();
-        if i > 0 {
-            lx += cfin(state[self.model.fx_state_idx(i - 1)], "com-ccy log FX")?;
-        }
-        if d > 0 {
-            lx -= cfin(state[self.model.fx_state_idx(d - 1)], "settle log FX")?;
-        }
-        cpos(lx.exp(), "FX spot > 0")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -811,48 +804,55 @@ impl<T: Real> AnalyticCrossAssetLgmComEngine<T> {
             let z_i = cfin(state[self.model.ir_state_idx(i)], "com-ccy z_ir")?;
             let z_d = cfin(state[self.model.ir_state_idx(d)], "settle z_ir")?;
             let z_com = cfin(state[self.model.com_state_idx(self.com_idx)], "z_com")?;
-            let fx_spot = self.fx_spot_i_to_d(state)?;
+            let fx_spot = super::cross_fx_spot(i, d, |j| {
+                (self.model.fx[j].spot0(), state[self.model.fx_state_idx(j)])
+            })?;
 
-            let cond_df = |ccy: usize, zc: T| -> CamResult<T> {
-                let pt = cpos(curves.ir_discount_factor(ccy, t0), "P(0, t0) > 0")?;
-                let pm = cpos(curves.ir_discount_factor(ccy, expiry), "P(0, T) > 0")?;
-                if dt == 0.0 {
-                    return Ok(T::one());
-                }
-                let ir = &self.model.ir[ccy];
-                let (ht, hm) = (ir.h(t0), ir.h(expiry));
-                let dh = hm - ht;
-                let df = (pm / pt) * (-dh * zc - dh * (hm + ht) * ir.zeta(t0) * 0.5).exp();
-                cpos(df, "cond df > 0")
+            let cond_df = |ccy: usize, zc: T| {
+                super::conditional_bond(&self.model.ir[ccy], curves, ccy, t0, expiry, zc)
             };
 
-            let p_i = cond_df(i, z_i)?;
-            let p_d = if d == i { p_i } else { cond_df(d, z_d)? };
-            let f_t0 = com_cond_forward(&self.model, self.com_idx, fwd0, t0, delivery, z_com)?;
+            let (pi, gi) = cond_df(i, z_i)?;
+            let (pd, gd) = if d == i { (pi, gi) } else { cond_df(d, z_d)? };
+            cpos(fwd0, "F(0, T) > 0")?;
+            let log_f = com_forward_exp(&self.model, self.com_idx, t0, delivery, z_com);
+            cpos(fwd0 * log_f.exp(), "conditional com forward > 0")?;
             let t_log = com_timing_adj_log(&self.model, self.com_idx, t0, expiry, delivery);
             let t_adj = cpos(t_log.exp(), "timing adj > 0")?;
-            let (vol, avg) = self.vol_and_avg(t0, expiry, delivery, mode)?;
-
-            let (eff_fwd, df, q_adj, scale) = match mode {
-                CrossAssetLgmComPayoffMode::Native => (f_t0 * t_adj, p_i, T::one(), fx_spot),
-                CrossAssetLgmComPayoffMode::Composite => {
-                    let cf = fx_spot * (p_i / p_d) * f_t0 * t_adj;
-                    (cf, p_d, T::one(), T::one())
-                }
-                CrossAssetLgmComPayoffMode::Quanto { fx_conversion_rate } => {
-                    let qc = self.quanto_covariance(t0, expiry, delivery)?;
-                    let q_adj = cpos((-qc).exp(), "quanto adj > 0")?;
-                    (f_t0 * t_adj * q_adj, p_d, q_adj, fx_conversion_rate)
-                }
+            let vol = self.volatility(t0, expiry, delivery, mode)?;
+            let total_variance = if vol.val() > 0. {
+                let width = vol * dt.sqrt();
+                width * width
+            } else if matches!(mode, CrossAssetLgmComPayoffMode::Composite) {
+                self.composite_variance(t0, expiry, delivery)?
+            } else {
+                // Keep the variance Hessian when the norm vanishes.
+                self.forward_commodity_variance(t0, expiry, delivery)?
             };
 
-            cpos(eff_fwd, "effective com forward > 0")?;
-            let undisc = black76_undiscounted(eff_fwd, strike, vol, T::from_f64(dt), is_call);
+            let (base, extra, df, q_adj, scale) = match mode {
+                CrossAssetLgmComPayoffMode::Native => (fwd0, T::zero(), pi, T::one(), fx_spot),
+                CrossAssetLgmComPayoffMode::Composite => {
+                    (fx_spot * fwd0, gd - gi, pd, T::one(), T::one())
+                }
+                CrossAssetLgmComPayoffMode::Quanto { fx_conversion_rate } => {
+                    let log_q = -self.quanto_covariance(t0, expiry, delivery)?;
+                    (
+                        fwd0,
+                        log_q,
+                        pd,
+                        cpos(log_q.exp(), "quanto adj > 0")?,
+                        fx_conversion_rate,
+                    )
+                }
+            };
+            let fwd = super::CamForward::new(base, log_f + t_log + extra)?;
+            let price = fwd.black(strike, vol, T::from_f64(dt), scale * df, is_call);
             Ok(CrossAssetLgmComValuation {
-                price: cfin(scale * df * undisc, "com option price")?,
-                effective_forward: eff_fwd,
+                price: cfin(price, "com option price")?,
+                effective_forward: fwd.level,
                 discount_factor: df,
-                total_variance: cfin(avg * dt, "com total variance")?,
+                total_variance: cfin(total_variance, "com total variance")?,
                 implied_vol: cfin(vol, "com implied vol")?,
                 quanto_adjustment: q_adj,
                 timing_adjustment: t_adj,
@@ -891,7 +891,7 @@ impl<T: Real> AnalyticCrossAssetLgmComEngine<T> {
         mode: CrossAssetLgmComPayoffMode<T>,
     ) -> CamResult<CrossAssetLgmComValuation<T>> {
         TapeScope::rollback_on_err(|| {
-            cwin(0.0, delivery, "delivery >= 0")?;
+            cwin(0.0, delivery, false, "delivery >= 0")?;
             let f0 = cpos(forward_curve.forward(delivery), "F(0, delivery) > 0")?;
             self.valuation(curves, f0, expiry, delivery, strike, is_call, mode)
         })

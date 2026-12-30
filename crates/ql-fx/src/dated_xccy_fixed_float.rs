@@ -2,21 +2,19 @@
 //! (`ql/instruments/constnotionalcrosscurrencyfixedvsfloatingswap.cpp`,
 //! `ql/experimental/termstructures/crosscurrencyratehelpers.cpp`).
 
-use crate::dated_xccy::coupon::{Coupon, LegValue};
-use crate::dated_xccy::positive;
+use crate::dated_xccy::{DatedXccyLegTerms, FloatingLeg, net_principal};
 use crate::{
     DatedXccyError, DatedXccyMarket, FxPair, XccyBasisError, XccyCouponConvention, XccyLeg,
     XccyProjection, XccyQuoteSchedule,
 };
-use ql_ad::{Dual, Dual2, Real};
+use ql_ad::Real;
 use ql_curves::{
-    CashflowDiscount, DiscountCurve, FixedCouponPeriod, FrozenDiscount, RateIndex,
-    SingleCurveHelper, SingleCurveJet2Evaluator, SwapPayment, SwapValuationDates,
-    YieldTermStructure,
+    CashflowDiscount, FixedCouponPeriod, FrozenDiscount, RateIndex, SwapPayment,
+    SwapValuationDates, YieldTermStructure,
 };
 use ql_instruments::{IborCouponConvention, IndexMarket, SwapType};
 use ql_time::{Date, DayCounter, Frequency, Period, Schedule};
-use std::{any::Any, sync::Arc};
+use std::sync::Arc;
 
 pub struct DatedFixedXccyLegTerms<'a> {
     pub notional: f64,
@@ -98,19 +96,13 @@ impl<'a, T: Real> DatedFixedVsFloatXccyMarket<'a, T> {
         {
             return Err(DatedXccyError::InvalidMarket);
         }
-        if date == self.spot_date {
-            return Ok(self.spot);
-        }
-        let b =
-            CashflowDiscount::new(self.base_discount, self.base_discount_clock, self.spot_date)?
-                .at(date)?;
-        let q = CashflowDiscount::new(
-            self.quote_discount,
-            self.quote_discount_clock,
+        crate::dated_xccy::projected_fx(
+            self.spot,
             self.spot_date,
-        )?
-        .at(date)?;
-        positive(self.spot * (b / q))
+            date,
+            (self.base_discount, self.base_discount_clock),
+            (self.quote_discount, self.quote_discount_clock),
+        )
     }
 }
 
@@ -159,21 +151,13 @@ struct FixedXccyLeg {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct FloatXccyLeg {
-    notional: f64,
-    coupons: Vec<Coupon>,
-    initial: Date,
-    final_date: Date,
-    gearing: f64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub struct DatedFixedVsFloatXccySwap {
     pair: FxPair,
     side: SwapType,
     fixed_leg_side: XccyLeg,
     fixed: FixedXccyLeg,
-    floating: FloatXccyLeg,
+    floating: FloatingLeg,
+    floating_notional: f64,
     start: Date,
     end: Date,
     last_pay: Date,
@@ -220,35 +204,21 @@ impl DatedFixedVsFloatXccySwap {
             final_date: terms.fixed.principal_payment.pay(end)?,
         };
 
-        let float_conv = terms.floating.coupon_convention.into();
-        let float_bdc = match float_conv {
-            XccyCouponConvention::Ibor(_) => float_schedule.convention,
-            XccyCouponConvention::Overnight(_) => terms.floating.coupon_payment.convention,
-        };
-        let float_refs =
-            float_schedule.floating_coupon_reference_periods(terms.floating.tenor, float_bdc)?;
-        let float_coupons = float_schedule
-            .dates()
-            .windows(2)
-            .zip(float_refs)
-            .map(|(w, r)| {
-                Coupon::resolve(
-                    terms.floating.index.clone(),
-                    w,
-                    terms.floating.coupon_payment.pay(w[1])?,
-                    terms.floating.accrual_clock.clone(),
-                    float_conv,
-                    r,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let floating = FloatXccyLeg {
-            notional: terms.floating.notional,
-            coupons: float_coupons,
-            initial: terms.floating.principal_payment.pay(start)?,
-            final_date: terms.floating.principal_payment.pay(end)?,
-            gearing: terms.floating.gearing,
-        };
+        let t = terms.floating;
+        let floating = FloatingLeg::build(
+            float_schedule,
+            DatedXccyLegTerms {
+                tenor: t.tenor,
+                index: t.index,
+                accrual_clock: t.accrual_clock,
+                coupon_convention: t.coupon_convention,
+                coupon_payment: t.coupon_payment,
+                principal_payment: t.principal_payment,
+                gearing: t.gearing,
+            },
+            start,
+            end,
+        )?;
 
         let mut last_pay = fixed
             .final_date
@@ -270,6 +240,7 @@ impl DatedFixedVsFloatXccySwap {
             fixed_leg_side: terms.fixed_leg,
             fixed,
             floating,
+            floating_notional: t.notional,
             start,
             end,
             last_pay,
@@ -296,7 +267,7 @@ impl DatedFixedVsFloatXccySwap {
         self.fixed.notional
     }
     pub fn floating_notional(&self) -> f64 {
-        self.floating.notional
+        self.floating_notional
     }
     pub fn fixed_coupons(&self) -> &[FixedCouponPeriod] {
         &self.fixed.coupons
@@ -393,10 +364,16 @@ impl DatedFixedVsFloatXccySwap {
             }
             Ok(fix_df.as_ref().unwrap().at(pay)?)
         };
-        let mut fixed_principal_unsigned = T::zero();
-        if dates.entitled(self.fixed.initial) {
-            fixed_principal_unsigned -= fix_discount(self.fixed.initial)? * self.fixed.notional;
-        }
+        let fixed_face = T::from_f64(self.fixed.notional);
+        let advance = if dates.entitled(self.fixed.initial) {
+            Some((
+                self.fixed.initial,
+                fixed_face,
+                fix_discount(self.fixed.initial)?,
+            ))
+        } else {
+            None
+        };
         let mut fixed_annuity_native = T::zero();
         for p in &self.fixed.coupons {
             if !p.fraction.is_finite() || p.fraction < 0.0 {
@@ -407,64 +384,34 @@ impl DatedFixedVsFloatXccySwap {
                     fix_discount(p.payment_date)? * (p.fraction * self.fixed.notional);
             }
         }
-        if dates.entitled(self.fixed.final_date) {
-            fixed_principal_unsigned += fix_discount(self.fixed.final_date)? * self.fixed.notional;
-        }
+        let repayment = if dates.entitled(self.fixed.final_date) {
+            Some((
+                self.fixed.final_date,
+                fixed_face,
+                fix_discount(self.fixed.final_date)?,
+            ))
+        } else {
+            None
+        };
+        let fixed_principal_unsigned =
+            net_principal(fix_disc_curve, fix_disc_clock, advance, repayment);
         let fixed_leg_native =
             (fixed_principal_unsigned + fixed_rate * fixed_annuity_native) * fixed_sign;
 
         // 2. Floating leg (in its native currency)
-        let mut flt_df = None;
-        let mut flt_discount = |pay: Date| -> Result<T, DatedXccyError> {
-            if flt_df.is_none() {
-                flt_df = Some(CashflowDiscount::new(
-                    flt_disc_curve,
-                    flt_disc_clock,
-                    dates.npv_date,
-                )?);
-            }
-            Ok(flt_df.as_ref().unwrap().at(pay)?)
-        };
-        let mut flt_net = T::zero();
-        let mut flt_annuity = T::zero();
-        let mut flt_inner = Vec::new();
-        if dates.entitled(self.floating.initial) {
-            flt_net -= flt_discount(self.floating.initial)? * self.floating.notional;
-        }
-        for c in &self.floating.coupons {
-            if dates.entitled(c.payment_date())
-                && !c.ex_coupon_date().is_some_and(|ex| ex <= dates.settlement)
-            {
-                let p = flt_discount(c.payment_date())?;
-                if let Coupon::Overnight(on) = c
-                    && on.convention().daily_spread
-                {
-                    if self.floating.gearing != 0.0 {
-                        flt_inner.push((on, p * (self.floating.notional * float_sign)));
-                    }
-                } else {
-                    flt_net += p
-                        * (c.zero_spread(&market.float_rates, self.floating.gearing)?
-                            * self.floating.notional);
-                    flt_annuity += p * (self.floating.notional * c.accrual_fraction());
-                }
-            }
-        }
-        if dates.entitled(self.floating.final_date) {
-            flt_net += flt_discount(self.floating.final_date)? * self.floating.notional;
-        }
-        let flt_lv = LegValue {
-            base: flt_net * float_sign,
-            annuity: flt_annuity * float_sign,
-            inner: flt_inner,
-            gearing: self.floating.gearing,
-            has_cash: flt_df.is_some(),
-        };
+        let flt_lv = self.floating.value(
+            &market.float_rates,
+            (flt_disc_curve, flt_disc_clock),
+            dates,
+            float_sign,
+            None,
+            |_, _| Ok(T::from_f64(self.floating_notional)),
+        )?;
         let floating_leg_native = flt_lv.pv(&market.float_rates, floating_spread)?;
-        let floating_annuity_native = flt_annuity;
+        let floating_annuity_native = flt_lv.annuity * float_sign;
 
         // 3. Convert between base and quote currencies at `dates.npv_date`
-        let has_any_cash = fix_df.is_some() || flt_df.is_some();
+        let has_any_cash = fix_df.is_some() || flt_lv.has_cash;
         let fx = if has_any_cash {
             market.fx(dates.npv_date)?
         } else {
@@ -637,7 +584,8 @@ impl DatedFixedVsFloatXccyRateHelper {
         })
     }
 
-    /// Spot-starting IBOR fixed-vs-floating cross-currency helper matching
+    /// Spot-starting IBOR quote with the same principal convention as
+    /// [`Self::from_mixed_tenor`]. At unit spot this matches
     /// `QuantLib::ConstNotionalCrossCurrencySwapRateHelper`.
     #[allow(clippy::too_many_arguments)]
     pub fn from_tenor(
@@ -671,6 +619,8 @@ impl DatedFixedVsFloatXccyRateHelper {
     }
 
     /// Spot-starting IBOR or compounded/averaged overnight fixed-vs-floating cross-currency helper.
+    /// Exchanges one base unit against its spot amount in the quote currency.
+    /// For bespoke principal amounts use [`Self::new`].
     #[allow(clippy::too_many_arguments)]
     pub fn from_mixed_tenor<C: Into<XccyCouponConvention>>(
         pair: FxPair,
@@ -686,7 +636,10 @@ impl DatedFixedVsFloatXccyRateHelper {
         market: Arc<XccyFixedVsFloatMarket>,
         quote: f64,
     ) -> Result<Self, XccyBasisError> {
-        if matches!(fixed_frequency, Frequency::NoFrequency | Frequency::Once) {
+        if matches!(fixed_frequency, Frequency::NoFrequency | Frequency::Once)
+            || !market.spot.is_finite()
+            || market.spot <= 0.
+        {
             return Err(XccyBasisError::InvalidMarket);
         }
         let fixed_tenor = Period::Frequency(1, fixed_frequency);
@@ -722,6 +675,10 @@ impl DatedFixedVsFloatXccyRateHelper {
             lag_business_days: 0,
         };
         let float_clock = float_index.day_counter().clone();
+        let (fixed_notional, floating_notional) = match fixed_leg {
+            XccyLeg::Base => (1., market.spot),
+            XccyLeg::Quote => (market.spot, 1.),
+        };
         let swap = DatedFixedVsFloatXccySwap::from_mixed_schedules(
             &fixed_sched,
             &float_sched,
@@ -730,14 +687,14 @@ impl DatedFixedVsFloatXccyRateHelper {
                 side: SwapType::Payer,
                 fixed_leg,
                 fixed: DatedFixedXccyLegTerms {
-                    notional: 1.0,
+                    notional: fixed_notional,
                     tenor: fixed_tenor,
                     accrual_clock: fixed_day_count,
                     coupon_payment: coupon_pay,
                     principal_payment: principal_pay,
                 },
                 floating: DatedFloatXccyLegTerms {
-                    notional: 1.0,
+                    notional: floating_notional,
                     index: float_index,
                     tenor: float_tenor,
                     accrual_clock: float_clock,
@@ -842,85 +799,8 @@ impl DatedFixedVsFloatXccyRateHelper {
     }
 }
 
-impl SingleCurveHelper for DatedFixedVsFloatXccyRateHelper {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn pillar_time(&self, reference_date: Date) -> f64 {
-        self.market.trial_clock.year_fraction(
-            reference_date,
-            self.latest_relevant_date(),
-            None,
-            None,
-        )
-    }
-    fn quote_value(&self) -> f64 {
-        self.quote
-    }
-    fn residual_curve(&self, c: &DiscountCurve<f64>) -> f64 {
-        self.residual(c).unwrap_or(f64::NAN)
-    }
-    fn residual_curve_dual(&self, c: &DiscountCurve<Dual<1>>) -> Dual<1> {
-        self.residual(c)
-            .unwrap_or_else(|_| Dual::from_value(f64::NAN))
-    }
-    fn residual_curve_jet2(
-        &self,
-        c: &DiscountCurve<Dual2<2>>,
-        quote: Dual2<2>,
-    ) -> Option<Dual2<2>> {
-        let out = match self.implied_quote(c) {
-            Ok(imp) => {
-                let diff = imp - quote;
-                if diff.all_lanes_finite() {
-                    diff
-                } else {
-                    Dual2::from_value(f64::NAN)
-                }
-            }
-            Err(_) => Dual2::from_value(f64::NAN),
-        };
-        Some(out)
-    }
-    fn boxed_jet2_evaluator(&self) -> Option<SingleCurveJet2Evaluator> {
-        let this = self.clone();
-        Some(Arc::new(move |curve, quote| {
-            <Self as SingleCurveHelper>::residual_curve_jet2(&this, curve, quote)
-                .unwrap_or_else(|| Dual2::from_value(f64::NAN))
-        }))
-    }
-    fn residual_yts(&self, c: &dyn YieldTermStructure<f64>) -> Option<f64> {
-        Some(self.residual(&c).unwrap_or(f64::NAN))
-    }
-    fn residual_yts_dual(&self, c: &dyn YieldTermStructure<Dual<1>>) -> Option<Dual<1>> {
-        Some(
-            self.residual(&c)
-                .unwrap_or_else(|_| Dual::from_value(f64::NAN)),
-        )
-    }
-    fn residual_yts_jet2(
-        &self,
-        c: &dyn YieldTermStructure<Dual2<2>>,
-        quote: Dual2<2>,
-    ) -> Option<Dual2<2>> {
-        let out = match self.implied_quote(&c) {
-            Ok(imp) => {
-                let diff = imp - quote;
-                if diff.all_lanes_finite() {
-                    diff
-                } else {
-                    Dual2::from_value(f64::NAN)
-                }
-            }
-            Err(_) => Dual2::from_value(f64::NAN),
-        };
-        Some(out)
-    }
-    fn boxed_yts_jet2_evaluator(&self) -> Option<ql_curves::SingleCurveYtsJet2Evaluator> {
-        let this = self.clone();
-        Some(Arc::new(move |curve, quote| {
-            <Self as SingleCurveHelper>::residual_yts_jet2(&this, curve, quote)
-                .unwrap_or_else(|| Dual2::from_value(f64::NAN))
-        }))
-    }
-}
+ql_curves::impl_single_curve_helper!(DatedFixedVsFloatXccyRateHelper, |h| (
+    &h.market.trial_clock,
+    h.latest_relevant_date(),
+    h.quote
+));

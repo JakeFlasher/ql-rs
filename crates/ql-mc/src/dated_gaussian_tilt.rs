@@ -3,11 +3,12 @@
 //! the payoff must have the corresponding Gaussian-weighted moments.
 use crate::{
     DatedLognormalPath, EquityPathError as Error, EquityPathEstimate, EquityPathScenario,
-    EquitySamplingPlan, MultiAssetPathDriver,
+    EquitySamplingPlan, MultiAssetPathDriver, QuantLibBurleySobol,
 };
 use num_rational::BigRational as Q;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use ql_ad::ScaledJetCoeff as Wide;
+use ql_math::sample_moments::OrderedSum;
 use ql_math::scaled_math::{scaled_exp, scaled_exp_m1};
 use std::collections::{HashMap, HashSet};
 
@@ -79,10 +80,12 @@ fn balance(a: f64, b: f64, odds: Wide) -> f64 {
     }
 }
 
-/// For independent standard normals Z, perturb their mean to εh; the
+/// For independent standard normals Z, perturb their mean to εh. The
 /// observed law Y=m+BZ then has mean m+εBh. This is neither a spot delta
 /// nor a change in volatility. Different h with the same Bh can differ in
-/// sampling variance. No inversion or regularization of B is performed.
+/// sampling variance. Scenario callbacks can also observe intermediate
+/// cell endpoints through bridge probabilities. Their risks therefore
+/// depend on the shifts of individual cells within an observation.
 #[derive(Clone, Debug)]
 pub struct DatedGaussianTilt<'a> {
     path: &'a DatedLognormalPath,
@@ -105,6 +108,7 @@ impl<'a> DatedGaussianTilt<'a> {
         let mut increments = vec![0.; path.dates().len().checked_mul(n).ok_or(Error::Shape)?];
         let q: Vec<_> = h.iter().copied().map(rational).collect();
         let mut offset = 0;
+        let mut cell_shift = false;
         for cells in path
             .cells()
             .chunk_by(|a, b| a.observation_index() == b.observation_index())
@@ -118,6 +122,8 @@ impl<'a> DatedGaussianTilt<'a> {
                             d += rational(b) * h;
                         }
                     }
+                    // Opposing cell shifts may vanish only at the row end.
+                    cell_shift |= !d.is_zero();
                 }
                 *output = direction(&d)?;
             }
@@ -126,10 +132,10 @@ impl<'a> DatedGaussianTilt<'a> {
         // Every nonzero exact direction has survived conversion. No rank
         // tolerance or rounded-to-zero dot product certifies a null risk.
         let noop = increments.iter().all(|&x| x == 0.);
-        let exact_h2 = if noop {
-            Q::zero()
-        } else {
+        let exact_h2 = if cell_shift {
             q.iter().map(|x| x * x).sum()
+        } else {
+            Q::zero()
         };
         let h2 = h.iter().fold(Wide::ZERO, |a, &x| a + Wide::from_f64(x) * x);
         Ok(Self {
@@ -198,17 +204,21 @@ impl<'a> DatedGaussianTilt<'a> {
     }
 
     /// [cash, first, second] contributions on the same supplied normal path.
-    /// Cash must depend on economic observations, not directly on unobserved
-    /// factor noise. The fixed centering amount is in the same units as cash;
-    /// do not substitute the mean of the same sample.
+    /// Cash must depend only on observation rows. For continuous barrier
+    /// payoffs use [Self::evaluate_scenario]. Choose a fixed center in cash
+    /// units independently of the valuation sample.
     pub fn contributions(&self, z: &[f64], cash: f64, center: f64) -> Result<[f64; 3]> {
+        self.score(z, cash, center, self.noop)
+    }
+
+    fn score(&self, z: &[f64], cash: f64, center: f64, null: bool) -> Result<[f64; 3]> {
         if z.len() != self.h.len() {
             return Err(Error::Shape);
         }
         require_finite(z)?;
         finite(cash)?;
         finite(center)?;
-        if self.noop || cash == center {
+        if null || cash == center {
             return Ok([cash, 0., 0.]);
         }
         let (u, l1) = self.dot(z);
@@ -238,11 +248,15 @@ impl<'a> DatedGaussianTilt<'a> {
         center: f64,
         cash: impl FnOnce(&[f64]) -> std::result::Result<f64, E>,
     ) -> std::result::Result<[f64; 3], E> {
-        self.evaluate_scenario(normals, center, |s| cash(s.increments()))
+        finite(center)?;
+        let mut rows = vec![0.; self.increments.len()];
+        self.path.log_increments(normals, &mut rows)?;
+        Ok(self.contributions(normals, cash(&rows)?, center)?)
     }
 
     /// Like evaluate, but retains common-factor contrasts before rounding
-    /// individual increments. Suitable for a payoff decided by a close rank.
+    /// individual increments. Scores include intermediate cell shifts even
+    /// when their sum vanishes at the observation date.
     pub fn evaluate_scenario<E: From<Error>>(
         &self,
         normals: &[f64],
@@ -252,7 +266,7 @@ impl<'a> DatedGaussianTilt<'a> {
         finite(center)?;
         let mut rows = vec![0.; self.increments.len()];
         let sc = self.path.scenario(normals, &mut rows)?;
-        Ok(self.contributions(normals, cash(sc)?, center)?)
+        Ok(self.score(normals, cash(sc)?, center, self.exact_h2.is_zero())?)
     }
 
     /// MC pairs or randomized-net replicates, shared by all three estimates.
@@ -262,11 +276,17 @@ impl<'a> DatedGaussianTilt<'a> {
         center: f64,
         mut cash: impl FnMut(&[f64]) -> std::result::Result<f64, E>,
     ) -> std::result::Result<[EquityPathEstimate; 3], E> {
+        if self.noop {
+            finite(center)?;
+            let z = EquityPathEstimate::exact(0.)?;
+            return Ok([self.path.estimate(plan, cash)?, z, z]);
+        }
         self.estimate_scenarios(plan, center, |s| cash(s.increments()))
     }
 
-    /// Scenario-aware price and the two mean-shift risks. A proven null
-    /// direction has exact zero risks even when its price still needs sampling.
+    /// Scenario-aware price and the two mean-shift risks. A direction null
+    /// on every cell has exact zero risks. For observation-only cash,
+    /// [Self::estimate] also detects shifts cancelling between cells.
     pub fn estimate_scenarios<'s, E: From<Error>>(
         &self,
         plan: impl Into<EquitySamplingPlan<'s>>,
@@ -274,13 +294,13 @@ impl<'a> DatedGaussianTilt<'a> {
         mut cash: impl FnMut(crate::EquityPathScenario<'_>) -> std::result::Result<f64, E>,
     ) -> std::result::Result<[EquityPathEstimate; 3], E> {
         finite(center)?;
-        if self.noop {
+        let null = self.exact_h2.is_zero();
+        if null {
             let z = EquityPathEstimate::exact(0.)?;
             return Ok([self.path.estimate_scenarios(plan, cash)?, z, z]);
         }
-        self.path.estimate_joint(plan, |sc, z| {
-            Ok(self.contributions(z, cash(sc)?, center)?)
-        })
+        self.path
+            .estimate_joint(plan, |sc, z| Ok(self.score(z, cash(sc)?, center, null)?))
     }
 
     /// One change-of-measure contribution from independent standard normals.
@@ -418,6 +438,7 @@ impl<'a> DatedGaussianMixture<'a> {
             if t.noop {
                 t.h.fill(0.);
                 t.h2 = Wide::ZERO;
+                t.exact_h2 = Q::zero();
             }
             let w = Wide::from_f64(mass);
             total = total + w;
@@ -473,13 +494,17 @@ impl<'a> DatedGaussianMixture<'a> {
     /// Deterministic-count stratified mixture importance sampling using the
     /// balance heuristic with mixture weights matched to the realized stratum
     /// base-path counts. Strata must use independent streams and total at most
-    /// `2^53` paths.
+    /// `2^53` paths. Randomized replicates require distinct Burley first groups
+    /// across strata, even when the point windows are disjoint.
     pub fn estimate_stratified<'s, E: From<Error>>(
         path: &'a DatedLognormalPath,
         strata: &[(EquitySamplingPlan<'s>, &[f64])],
         mut cash: impl FnMut(EquityPathScenario<'_>) -> std::result::Result<f64, E>,
     ) -> std::result::Result<EquityPathEstimate, E> {
         const MAX_EXACT_PATHS: u64 = 1 << 53;
+        // Both totals must remain representable at the full path budget.
+        // Scale huge cash separately so that subnormal legs survive.
+        const LARGE_UNIT: f64 = 2. * MAX_EXACT_PATHS as f64;
         if strata.is_empty() {
             return Err(Error::Sampling.into());
         }
@@ -487,8 +512,9 @@ impl<'a> DatedGaussianMixture<'a> {
         let mut weighted_shifts = Vec::with_capacity(strata.len());
         let mut philox_seeds = HashSet::new();
         let mut mt_seeds = HashSet::new();
-        type Window = (std::ops::Range<u32>, crate::SobolFamily, u32);
-        let mut qmc_windows: HashMap<(u32, u8), Vec<Window>> = HashMap::new();
+        let mut replicate_seeds = HashSet::new();
+        type Window = (std::ops::Range<u32>, crate::SobolFamily, u32, u32);
+        let mut qmc_windows: HashMap<(Option<u32>, u8), Vec<Window>> = HashMap::new();
         let qmc_dim = path.normal_count();
         let mut total_paths: usize = 0;
 
@@ -560,24 +586,39 @@ impl<'a> DatedGaussianMixture<'a> {
                     };
                     for &s in scrambles.unwrap_or(std::slice::from_ref(&seed)) {
                         let scramble = if seed == 0 { 0 } else { s.max(1) };
-                        let slots = qmc_windows.entry((scramble, order as u8)).or_default();
-                        for (prev, f, d) in slots.iter() {
+                        let group =
+                            (scramble != 0).then(|| QuantLibBurleySobol::first_group(scramble));
+                        // A shared scramble induces dependence across windows.
+                        // Single nets carry no independent-replicate statistic.
+                        if scrambles.is_some() && !replicate_seeds.insert(group) {
+                            return Err(Error::Sampling.into());
+                        }
+                        let slots = qmc_windows.entry((group, order as u8)).or_default();
+                        for (prev, f, d, previous_seed) in slots.iter() {
                             if prev.end <= window.start || window.end <= prev.start {
                                 continue;
                             }
-                            // Different families can use the same direction rows at
-                            // this dimension. Compare only ambiguous overlapping nets.
-                            if (*f, *d) == (family, dir)
-                                || matches!(
-                                    (crate::SobolGenerator::try_with_family(qmc_dim, *f, *d),
-                                     crate::SobolGenerator::try_with_family(qmc_dim, family, dir)),
+                            // Single nets carry no replicate error estimate. Compare
+                            // their full streams if only the first group is known equal.
+                            let same = if scramble != *previous_seed {
+                                matches!(
+                                    (QuantLibBurleySobol::try_with_family(qmc_dim, *f, *d, *previous_seed),
+                                     QuantLibBurleySobol::try_with_family(qmc_dim, family, dir, scramble)),
                                     (Ok(a), Ok(b)) if a == b
                                 )
-                            {
+                            } else {
+                                (*f, *d) == (family, dir)
+                                    || matches!(
+                                        (crate::SobolGenerator::try_with_family(qmc_dim, *f, *d),
+                                         crate::SobolGenerator::try_with_family(qmc_dim, family, dir)),
+                                        (Ok(a), Ok(b)) if a == b
+                                    )
+                            };
+                            if same {
                                 return Err(Error::Sampling.into());
                             }
                         }
-                        slots.push((window.clone(), family, dir));
+                        slots.push((window.clone(), family, dir, scramble));
                     }
                 }
             }
@@ -620,6 +661,9 @@ impl<'a> DatedGaussianMixture<'a> {
 
         let total_wide = Wide::from_f64(total_paths as f64);
         let mut mean = Wide::ZERO;
+        let weight = Wide::from_f64(1.) / total_wide;
+        let mut terms = Vec::with_capacity(strata.len());
+        let mut peak = 0_f64;
         let mut var = Wide::ZERO;
         let mut total_indep: usize = 0;
         let mut all_iid = true;
@@ -627,9 +671,28 @@ impl<'a> DatedGaussianMixture<'a> {
 
         for (i, (&(plan, _), &n_i)) in strata.iter().zip(&counts).enumerate() {
             let mut sample = mix.payoff(Some(i), &mut cash);
-            let [est_i] = path.run_normals(plan, false, |z| sample(z).map(|p| [p]))?;
+            let mut raw = OrderedSum::default();
+            let mut large = OrderedSum::default();
+            let [est_i] = path.run_normals(plan, false, |z| {
+                let p = sample(z)?;
+                if p.abs() > f64::MAX / LARGE_UNIT {
+                    large.add(p / LARGE_UNIT);
+                } else {
+                    raw.add(p);
+                }
+                peak = peak.max(p.abs());
+                Ok::<_, E>([p])
+            })?;
             let w_i = Wide::from_f64(n_i as f64) / total_wide;
             mean = mean + w_i * Wide::from_f64(est_i.mean);
+            for (sum, coeff) in [(raw, weight), (large, weight * LARGE_UNIT)] {
+                let (hi, lo) = sum.split_value();
+                for x in [hi, lo] {
+                    if x != 0. {
+                        terms.push((coeff, [x]));
+                    }
+                }
+            }
             if let Some(indep_i) = est_i.independent_samples {
                 if all_iid {
                     total_indep = total_indep.checked_add(indep_i).ok_or(Error::Sampling)?;
@@ -648,7 +711,13 @@ impl<'a> DatedGaussianMixture<'a> {
             }
         }
 
-        let mean = finite(mean.to_f64())?;
+        // Every sampled payoff has weight 1 / total_paths. Keep low parts
+        // across strata when cancellation occurs after rounding their means.
+        let mean = if near_cancellation(mean, Wide::from_f64(peak)) {
+            finite(ql_ad::sum_products(&terms))?
+        } else {
+            finite(mean.to_f64())?
+        };
         let standard_error = if can_estimate_se {
             let se = if var.is_zero() {
                 0.

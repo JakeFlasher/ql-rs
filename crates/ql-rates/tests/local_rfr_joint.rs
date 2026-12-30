@@ -226,3 +226,62 @@ fn common_tail_outside_twelve_sigmas_is_not_a_zero_payoff() {
     let v = local_rfr_joint_excess(&r, m).unwrap();
     close(v / 7.612229833134511e-93, 1., 1e-12);
 }
+
+#[test]
+fn reciprocal_known_factors_retain_a_small_intervening_reset() {
+    // Gross factors 2 and 0.5 cancel exactly on either side of the small factor.
+    let resets = [1., 1e-18, -0.5]
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| LocalRfrExposure {
+            fixing_date: date(i),
+            weight: 1.,
+            fixing: LocalRfrFixing::Known(x),
+        })
+        .collect::<Vec<_>>();
+    let m = LocalRfrJointModel {
+        floor: -0.75,
+        cap: 1.,
+        ..model(true, 0.5)
+    };
+    assert_eq!(local_rfr_joint_excess(&resets, m).unwrap(), 1e-18);
+}
+
+#[test]
+fn shifted_clipping_respects_the_floor_and_costs_the_upper_tail() {
+    let r = LocalRfrExposure {
+        fixing_date: date(0),
+        weight: 1. / 360.,
+        fixing: LocalRfrFixing::Future {
+            mean: 0.,
+            total_std_dev: 0.92,
+        },
+    };
+    let m = LocalRfrJointModel {
+        floor: 0.,
+        cap: 1e-17,
+        ..model(false, 0.5)
+    };
+    // On a thin interval only the capped atom contributes at leading order.
+    use ql_ad::Real;
+    let e = local_rfr_joint_excess(&[r], m).unwrap();
+    close(e / (m.cap * r.weight), (-0.46f64).norm_cdf(), 1e-15);
+
+    let r = LocalRfrExposure {
+        fixing: LocalRfrFixing::Future {
+            mean: 0.,
+            total_std_dev: 0.5,
+        },
+        ..r
+    };
+    let m = LocalRfrJointModel {
+        floor: -0.05,
+        cap: 5.,
+        marginal: OptionletModel::ShiftedLognormal { shift: 0.05 },
+        ..m
+    };
+    let e = local_rfr_joint_excess(&[r], m).unwrap();
+    // Floor at the support minimum. Only the cap can change the mean.
+    let upper = m.marginal.unit_price(0., m.cap, 1., 0.5, true).unwrap();
+    close(e / (-r.weight * upper), 1., 1e-12);
+}

@@ -43,7 +43,8 @@ pub struct CdiSwapValue<T: Real = f64> {
     pub floating_interest: T,
     pub net_cash: T,
     pub npv: T,
-    /// Break-even annual-effective fixed quote; absent for settled cash.
+    /// Break-even annual-effective fixed quote, absent for settled cash
+    /// or when annualizing the realized growth rounds to the open floor −1.
     pub fair_fixed_rate: Option<T>,
     pub known_resets: usize,
     pub projected_resets: usize,
@@ -299,12 +300,16 @@ impl DatedCdiSwap {
             };
             let annualized = floating.wide() / tau;
             let (g, a) = annual::factors(annualized)?;
-            let fair = finite(T::lift_jet2_fn(
-                &[float_log],
-                a.to_f64(),
-                |_| g / tau,
-                |_, _| g / tau / tau,
-            ))?;
+            let fair = if a.to_f64() <= -1. {
+                None
+            } else {
+                Some(finite(T::lift_jet2_fn(
+                    &[float_log],
+                    a.to_f64(),
+                    |_| g / tau,
+                    |_, _| g / tau / tau,
+                ))?)
+            };
             Ok(CdiSwapValue {
                 fixed_interest: finite(T::lift_jet2_fn(
                     &[fixed],
@@ -315,7 +320,7 @@ impl DatedCdiSwap {
                 floating_interest: interest(float_log, ev, ifloat)?,
                 net_cash: cash(T::one())?,
                 npv: cash(df)?,
-                fair_fixed_rate: Some(fair),
+                fair_fixed_rate: fair,
                 known_resets: known,
                 projected_resets: projected,
             })

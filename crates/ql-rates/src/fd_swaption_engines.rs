@@ -8,14 +8,13 @@
 //!   supporting European, Bermudan, and American dated swaptions under [`G2PlusPlus`]
 //!   (`QuantLib::FdG2SwaptionEngine`).
 
-use crate::g2::decay_ratio;
 use crate::{
     CashAnnuityModel, DatedBermudanSwaption, DatedEuropeanSwaption, DatedGsrError, DatedGsrModel,
     DatedSwaptionSettlement, G2PlusPlus, HwExerciseRight,
 };
 use ql_ad::Real;
 use ql_curves::{CashflowDiscount, DatedCashflowError, RateIndexError, YieldTermStructure};
-use ql_instruments::{DatedIborSwap, IndexMarket, SwapType};
+use ql_instruments::{DatedIborSwap, IndexMarket, SwapType, YieldCashflow, YieldCouponDates};
 use ql_math::{
     Interpolator1D, MathError, NaturalCubicSpline, solve_tridiagonal, try_inv_norm_cdf_f64,
 };
@@ -117,8 +116,11 @@ pub enum FdSwaptionExercise {
 // =============================================================================
 
 /// Non-uniform 1D spatial mesh matching `QuantLib::FdmSimpleProcess1dMesher(size, ou, maturity, 1, invEps)`.
-struct Fdm1dQuantileMesher {
-    locations: Vec<f64>,
+struct Fdm1dQuantileMesher<T: Real> {
+    // Differentiate the physical state, keeping the finite differences in
+    // standard-normal units so their weights need no volatility floor.
+    locations: Vec<T>,
+    standardized: Vec<f64>,
     d1_lower: Vec<f64>,
     d1_diag: Vec<f64>,
     d1_upper: Vec<f64>,
@@ -127,26 +129,35 @@ struct Fdm1dQuantileMesher {
     d2_upper: Vec<f64>,
 }
 
-impl Fdm1dQuantileMesher {
-    fn new(size: usize, terminal_std_dev: f64, inv_eps: f64) -> Result<Self, FdSwaptionError> {
-        if size < 3 || !terminal_std_dev.is_finite() || terminal_std_dev < 0.0 {
+impl<T: Real> Fdm1dQuantileMesher<T> {
+    fn new(size: usize, terminal_std_dev: T, inv_eps: f64) -> Result<Self, FdSwaptionError> {
+        if size < 3
+            || !terminal_std_dev.all_lanes_finite()
+            || terminal_std_dev.val() < 0.0
+            || std::alloc::Layout::array::<T>(size).is_err()
+        {
             return Err(FdSwaptionError::InvalidTerms);
         }
         if !inv_eps.is_finite() || inv_eps <= 0.0 || inv_eps >= 0.5 {
             return Err(FdSwaptionError::InvalidTerms);
         }
-        let sd = terminal_std_dev.max(1e-7);
-        let q_min = (sd * try_inv_norm_cdf_f64(inv_eps)?).min(0.0);
-        let q_max = (sd * try_inv_norm_cdf_f64(1.0 - inv_eps)?).max(0.0);
-        let dp = (1.0 - 2.0 * inv_eps) / (size - 1) as f64;
-
-        let mut locations = Vec::with_capacity(size);
-        locations.push(q_min);
-        for i in 1..size - 1 {
-            let p = inv_eps + (i as f64) * dp;
-            locations.push(sd * try_inv_norm_cdf_f64(p)?);
+        let dp = (1. - 2. * inv_eps) / (size - 1) as f64;
+        let mut locations = Vec::new();
+        locations
+            .try_reserve_exact(size)
+            .map_err(|_| FdSwaptionError::InvalidTerms)?;
+        for i in 0..size {
+            let j = i.min(size - 1 - i);
+            let z = if i == size - 1 - i {
+                0.
+            } else {
+                try_inv_norm_cdf_f64(inv_eps + j as f64 * dp)?
+            };
+            locations.push(if i == j { z } else { -z });
         }
-        locations.push(q_max);
+        if locations.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(FdSwaptionError::InvalidTerms);
+        }
 
         let mut d1_lower = vec![0.0; size];
         let mut d1_diag = vec![0.0; size];
@@ -180,8 +191,11 @@ impl Fdm1dQuantileMesher {
             d2_upper[i] = 2.0 / zetap1;
         }
 
+        let standardized = locations;
+        let locations = standardized.iter().map(|&z| terminal_std_dev * z).collect();
         Ok(Self {
             locations,
+            standardized,
             d1_lower,
             d1_diag,
             d1_upper,
@@ -316,8 +330,20 @@ struct IborForecast<T: Real> {
     t_val: f64,
     t_end: f64,
     index_dcf: f64,
-    df_f_val: T,
+    log_growth: T,
     df_f_end: T,
+}
+
+impl<T: Real> IborForecast<T> {
+    fn initial_log_growth(&self, t: f64, df_t: T) -> T {
+        if self.t_end <= t {
+            T::zero()
+        } else if self.t_val >= t {
+            self.log_growth
+        } else {
+            ql_math::scaled_math::log_ratio(df_t, self.df_f_end)
+        }
+    }
 }
 
 impl<T: Real> PrecomputedSwapSchedule<T> {
@@ -346,7 +372,7 @@ impl<T: Real> PrecomputedSwapSchedule<T> {
             if d < origin {
                 return Err(FdSwaptionError::InvalidClock);
             }
-            let t = model_clock.year_fraction(origin, d, None, None);
+            let t = ql_curves::curve_time(model_clock, origin, d);
             (t.is_finite() && t >= 0.0)
                 .then_some(t)
                 .ok_or(FdSwaptionError::InvalidClock)
@@ -394,16 +420,17 @@ impl<T: Real> PrecomputedSwapSchedule<T> {
                 if !index_dcf.is_finite() || index_dcf <= 0.0 {
                     return Err(FdSwaptionError::InvalidTerms);
                 }
-                let (t_val, df_f_val) = if s >= origin {
-                    (mtime(s)?, disc_f.at(s)?)
-                } else {
-                    (0.0, T::one())
-                };
+                let start = s.max(origin);
                 Some(IborForecast {
-                    t_val,
+                    t_val: mtime(start)?,
                     t_end: mtime(e)?,
                     index_dcf,
-                    df_f_val,
+                    log_growth: ql_curves::forecast_log_growth(
+                        start,
+                        e,
+                        market.forward,
+                        market.curve_clock,
+                    )?,
                     df_f_end: disc_f.at(e)?,
                 })
             };
@@ -503,23 +530,17 @@ impl<T: Real> PrecomputedSwapSchedule<T> {
             if pay < last {
                 return Err(FdSwaptionError::InvalidTerms);
             }
-            let dt = if pay == last {
-                0.0
-            } else {
-                let frac = |from, to| {
-                    self.fixed_clock.year_fraction(
-                        from,
-                        to,
-                        Some(f.reference_start),
-                        Some(f.reference_end),
-                    )
-                };
-                if last != f.accrual_start {
-                    frac(f.accrual_start, pay) - frac(f.accrual_start, last)
-                } else {
-                    frac(last, pay)
-                }
-            };
+            let dt = YieldCashflow {
+                payment_date: pay,
+                amount: f.fraction,
+                coupon: Some(YieldCouponDates {
+                    accrual_start: f.accrual_start,
+                    reference_start: f.reference_start,
+                    reference_end: f.reference_end,
+                    ex_coupon_date: None,
+                }),
+            }
+            .step_time(&self.fixed_clock, last, first.accrual_start);
             if !dt.is_finite() || dt < 0.0 {
                 return Err(FdSwaptionError::InvalidClock);
             }
@@ -531,14 +552,14 @@ impl<T: Real> PrecomputedSwapSchedule<T> {
     }
 
     /// Evaluate the exercise value at `t` given pre-filtered active coupon indices and affine
-    /// bond evaluators `(t_mat, p0_mat) -> P(t, t_mat)`.
+    /// bond and forward log-growth evaluators.
     #[inline]
     fn inner_value_with_active(
         &self,
         t: f64,
         active: &ActiveCoupons,
         mut zb_discount: impl FnMut(f64, T) -> T,
-        mut zb_forward: impl FnMut(f64, T) -> T,
+        mut growth: impl FnMut(&IborForecast<T>) -> T,
     ) -> Result<T, FdSwaptionError> {
         let mut fixed_annuity = T::zero();
         for &idx in &active.fixed {
@@ -550,13 +571,7 @@ impl<T: Real> PrecomputedSwapSchedule<T> {
         for &idx in &active.floating {
             let c = &self.float_coupons[idx];
             let rate = if let Some(reset) = &c.forecast {
-                let ps = if reset.t_val <= t {
-                    T::one()
-                } else {
-                    zb_forward(reset.t_val, reset.df_f_val)
-                };
-                let pe = zb_forward(reset.t_end, reset.df_f_end);
-                let ibor = (ps / pe - T::one()) / reset.index_dcf;
+                let ibor = growth(reset).exp_m1() / reset.index_dcf;
                 self.gearing * ibor + c.known_rate
             } else {
                 c.known_rate
@@ -613,10 +628,10 @@ impl<T: Real> PrecomputedSwapSchedule<T> {
         notice: Date,
         effective: Date,
         zb_discount: impl FnMut(f64, T) -> T,
-        zb_forward: impl FnMut(f64, T) -> T,
+        growth: impl FnMut(&IborForecast<T>) -> T,
     ) -> Result<T, FdSwaptionError> {
         let active = self.active_coupons(t, Some(notice), Some(effective))?;
-        self.inner_value_with_active(t, &active, zb_discount, zb_forward)
+        self.inner_value_with_active(t, &active, zb_discount, growth)
     }
 }
 
@@ -648,6 +663,9 @@ fn rollback_stopping_times<T: Real>(
         return Ok(());
     }
     let dt = (from - to) / (steps as f64);
+    if from - dt >= from {
+        return Err(FdSwaptionError::InvalidTerms);
+    }
     if let Some(&last_stop) = stopping_times.last()
         && (last_stop - from).abs() <= 1e-12
     {
@@ -1053,7 +1071,13 @@ impl FdHullWhiteSwaptionEngine {
                 return Ok(price);
             }
 
-            let sd_mat = model.state_variance(maturity).val().max(0.0).sqrt();
+            let single = model.step_times().first().is_none_or(|&k| k >= maturity);
+            let (sd_mat, unit_sigma) = if single {
+                let b = G2PlusPlus::b_fn(model.reversion_at(0.) * 2., maturity).sqrt();
+                (model.sigma_at(0.) * b, Some(T::one() / b))
+            } else {
+                (model.bond_volatility_scale(maturity, maturity), None)
+            };
             let mesher = Fdm1dQuantileMesher::new(self.x_grid, sd_mat, self.inv_eps)?;
 
             let n = self.x_grid;
@@ -1064,6 +1088,7 @@ impl FdHullWhiteSwaptionEngine {
                 let p0_d_t = exercise_discount(discount, &disc_d, t, notice_date)?;
                 let p0_f_t = exercise_discount(market.forward, &disc_f, t, notice_date)?;
                 let rn_shift = model.expectation_rn(0.0, T::zero(), t);
+                let half_var = model.state_variance(t) * 0.5;
                 let active = sched.active_coupons(t, notice_date, effective_date)?;
                 let mut out = Vec::with_capacity(n);
                 for &x_ou in &mesher.locations {
@@ -1072,7 +1097,13 @@ impl FdHullWhiteSwaptionEngine {
                         t,
                         &active,
                         |tp, df0| model.zerobond(p0_d_t, df0, t, tp, x_gsr),
-                        |tp, df0| model.zerobond(p0_f_t, df0, t, tp, x_gsr),
+                        |r| {
+                            let s = r.t_val.max(t);
+                            let g_s = model.g_factor(t, s);
+                            let dg = model.mean_reversion_decay(t, s) * model.g_factor(s, r.t_end);
+                            r.initial_log_growth(t, p0_f_t)
+                                + dg * (x_gsr + (g_s * 2. + dg) * half_var)
+                        },
                     )?;
                     out.push(iv);
                 }
@@ -1097,9 +1128,40 @@ impl FdHullWhiteSwaptionEngine {
                     }
                     let t1 = (t_now - dt).max(0.0);
                     let t2 = t_now;
-                    let t_mid = 0.5 * (t1 + t2);
-                    let kappa = model.reversion_at(t_mid);
-                    let sigma = model.sigma_at(t_mid);
+                    let knots = model.step_times();
+                    let first = knots.partition_point(|&t| t <= t1);
+                    let (kappa, sigma) = if let Some(s) = unit_sigma {
+                        (model.reversion_at(0.), s)
+                    } else if knots.get(first).is_none_or(|&t| t >= t2) {
+                        let s = if sd_mat.val() > 0. {
+                            model.sigma_at(t1) / sd_mat
+                        } else {
+                            T::zero()
+                        };
+                        (model.reversion_at(t1), s)
+                    } else {
+                        // Match the exact OU conditional mean and variance over
+                        // this step, including every coefficient jump it spans.
+                        let mut kappa = T::zero();
+                        let mut lo = t1;
+                        for hi in knots[first..]
+                            .iter()
+                            .copied()
+                            .take_while(|&t| t < t2)
+                            .chain([t2])
+                        {
+                            kappa += model.reversion_at(lo) * (hi - lo);
+                            lo = hi;
+                        }
+                        kappa = kappa / (t2 - t1);
+                        let sigma = if sd_mat.val() > 0. {
+                            let width = model.deviation(t1, t2) / sd_mat;
+                            width / G2PlusPlus::b_fn(kappa * 2., t2 - t1).sqrt()
+                        } else {
+                            T::zero()
+                        };
+                        (kappa, sigma)
+                    };
                     let half_sig2 = sigma * sigma * 0.5;
                     let phi1 = discount.instantaneous_forward(t1)
                         + model.expectation_rn(0.0, T::zero(), t1);
@@ -1112,7 +1174,7 @@ impl FdHullWhiteSwaptionEngine {
                     let exp_w = 1.0 - th;
                     for i in 0..n {
                         let xi = mesher.locations[i];
-                        let drift = -kappa * xi;
+                        let drift = -kappa * mesher.standardized[i];
                         let l_lo = drift * mesher.d1_lower[i] + half_sig2 * mesher.d2_lower[i];
                         let l_di =
                             drift * mesher.d1_diag[i] + half_sig2 * mesher.d2_diag[i] - (phi + xi);
@@ -1161,7 +1223,7 @@ impl FdHullWhiteSwaptionEngine {
                 eval_inner_slice,
             )?;
 
-            let spline = NaturalCubicSpline::try_new(mesher.locations, rhs)
+            let spline = NaturalCubicSpline::try_new(mesher.standardized, rhs)
                 .map_err(|_| FdSwaptionError::Numerical)?;
             let npv = spline.eval(T::zero());
             (npv.all_lanes_finite() && npv.val() >= -1e-12)
@@ -1178,8 +1240,8 @@ impl FdHullWhiteSwaptionEngine {
 struct FdmG2Operator<T: Real> {
     nx: usize,
     ny: usize,
-    x_mesh: Fdm1dQuantileMesher,
-    y_mesh: Fdm1dQuantileMesher,
+    x_mesh: Fdm1dQuantileMesher<T>,
+    y_mesh: Fdm1dQuantileMesher<T>,
     dx_lo: Vec<T>,
     dx_di_base: Vec<T>,
     dx_up: Vec<T>,
@@ -1193,19 +1255,21 @@ struct FdmG2Operator<T: Real> {
 impl<T: Real> FdmG2Operator<T> {
     fn new(
         model: &G2PlusPlus<T>,
-        x_mesh: Fdm1dQuantileMesher,
-        y_mesh: Fdm1dQuantileMesher,
+        x_mesh: Fdm1dQuantileMesher<T>,
+        y_mesh: Fdm1dQuantileMesher<T>,
+        unit_sigma: T,
+        unit_eta: T,
     ) -> Self {
         let nx = x_mesh.locations.len();
         let ny = y_mesh.locations.len();
-        let half_s2 = model.sigma * model.sigma * 0.5;
-        let half_e2 = model.eta * model.eta * 0.5;
+        let half_s2 = unit_sigma * unit_sigma * 0.5;
+        let half_e2 = unit_eta * unit_eta * 0.5;
 
         let mut dx_lo = vec![T::zero(); nx];
         let mut dx_di_base = vec![T::zero(); nx];
         let mut dx_up = vec![T::zero(); nx];
         for i in 0..nx {
-            let xi = x_mesh.locations[i];
+            let xi = x_mesh.standardized[i];
             let drift = -model.a * xi;
             dx_lo[i] = drift * x_mesh.d1_lower[i] + half_s2 * x_mesh.d2_lower[i];
             dx_di_base[i] = drift * x_mesh.d1_diag[i] + half_s2 * x_mesh.d2_diag[i];
@@ -1216,7 +1280,7 @@ impl<T: Real> FdmG2Operator<T> {
         let mut dy_di_base = vec![T::zero(); ny];
         let mut dy_up = vec![T::zero(); ny];
         for j in 0..ny {
-            let yj = y_mesh.locations[j];
+            let yj = y_mesh.standardized[j];
             let drift = -model.b * yj;
             dy_lo[j] = drift * y_mesh.d1_lower[j] + half_e2 * y_mesh.d2_lower[j];
             dy_di_base[j] = drift * y_mesh.d1_diag[j] + half_e2 * y_mesh.d2_diag[j];
@@ -1234,7 +1298,7 @@ impl<T: Real> FdmG2Operator<T> {
             dy_lo,
             dy_di_base,
             dy_up,
-            corr_coeff: model.rho * model.sigma * model.eta,
+            corr_coeff: model.rho * unit_sigma * unit_eta,
             phi: T::zero(),
         }
     }
@@ -1663,6 +1727,24 @@ impl FdG2SwaptionEngine {
                 discount_clock,
             )?;
 
+            // Identical OU factors driven by opposite shocks cancel pathwise.
+            // A two-dimensional mixed stencil otherwise creates time value
+            // off the support of the process, including for American exercise.
+            let cancelled;
+            let model = if model.rho.val() == -1.
+                && model.a.val() == model.b.val()
+                && model.sigma.val() == model.eta.val()
+            {
+                cancelled = G2PlusPlus {
+                    sigma: T::zero(),
+                    eta: T::zero(),
+                    rho: T::zero(),
+                    ..*model
+                };
+                &cancelled
+            } else {
+                model
+            };
             let deterministic = model.sigma.val() == 0.0
                 && model.eta.val() == 0.0
                 && !model.sigma.has_nonzero_derivative_lanes()
@@ -1671,15 +1753,16 @@ impl FdG2SwaptionEngine {
                 return Ok(price);
             }
 
-            let sd_x =
-                model.sigma.val() * (decay_ratio(model.a.val() * 2.0 * maturity) * maturity).sqrt();
-            let sd_y =
-                model.eta.val() * (decay_ratio(model.b.val() * 2.0 * maturity) * maturity).sqrt();
-            let x_mesh = Fdm1dQuantileMesher::new(self.x_grid, sd_x, self.inv_eps)?;
-            let y_mesh = Fdm1dQuantileMesher::new(self.y_grid, sd_y, self.inv_eps)?;
             let nx = self.x_grid;
             let ny = self.y_grid;
-            let total = nx * ny;
+            let total = nx
+                .checked_mul(ny)
+                .filter(|&n| std::alloc::Layout::array::<T>(n).is_ok())
+                .ok_or(FdSwaptionError::InvalidTerms)?;
+            let unit_x = G2PlusPlus::b_fn(model.a * 2., maturity).sqrt();
+            let unit_y = G2PlusPlus::b_fn(model.b * 2., maturity).sqrt();
+            let x_mesh = Fdm1dQuantileMesher::new(nx, model.sigma * unit_x, self.inv_eps)?;
+            let y_mesh = Fdm1dQuantileMesher::new(ny, model.eta * unit_y, self.inv_eps)?;
 
             // Pre-evaluate fast inner-value slices at time `t`:
             // Under G2++, P_c(t, T; x, y) = (P_c(0, T) / P_c(0, t)) * exp(0.5*(V(T-t) - V(T) + V(t)) - B_a(T-t)x - B_b(T-t)y).
@@ -1697,12 +1780,11 @@ impl FdG2SwaptionEngine {
                 // Cache (v_shift, ba, bb) for all unique horizons needed at `t`
                 let zb_coeff = |tp: f64| -> (T, T, T) {
                     if tp <= t {
-                        return (T::one(), T::zero(), T::zero());
+                        return (T::zero(), T::zero(), T::zero());
                     }
                     let tau = tp - t;
-                    let a_exp = ((model.v_fn(tau) - model.v_fn(tp) + vt) * 0.5).exp();
                     (
-                        a_exp,
+                        (model.v_fn(tau) - model.v_fn(tp) + vt) * 0.5,
                         G2PlusPlus::b_fn(model.a, tau),
                         G2PlusPlus::b_fn(model.b, tau),
                     )
@@ -1715,7 +1797,7 @@ impl FdG2SwaptionEngine {
                     .map(|&idx| {
                         let f = &sched.fixed_coupons[idx];
                         let (ae, ba, bb) = zb_coeff(f.t_pay);
-                        (f.fraction, f.df_d_pay / p0_d_t * ae, ba, bb)
+                        (f.fraction, f.df_d_pay / p0_d_t * ae.exp(), ba, bb)
                     })
                     .collect();
                 let flt_cache: Vec<_> = active
@@ -1724,16 +1806,20 @@ impl FdG2SwaptionEngine {
                     .map(|&idx| {
                         let c = &sched.float_coupons[idx];
                         let forecast = c.forecast.as_ref().map(|reset| {
-                            let (ae_s, ba_s, bb_s) = zb_coeff(reset.t_val);
-                            let (ae_e, ba_e, bb_e) = zb_coeff(reset.t_end);
+                            let (log_s, _, _) = zb_coeff(reset.t_val);
+                            let (log_e, _, _) = zb_coeff(reset.t_end);
+                            let dt = (reset.t_val - t).max(0.);
+                            let tenor = (reset.t_end - reset.t_val.max(t)).max(0.);
+                            let b = |k: T| (-k * dt).exp() * G2PlusPlus::b_fn(k, tenor);
                             (
-                                reset,
-                                (reset.df_f_val / p0_f_t * ae_s, ba_s, bb_s),
-                                (reset.df_f_end / p0_f_t * ae_e, ba_e, bb_e),
+                                reset.index_dcf,
+                                reset.initial_log_growth(t, p0_f_t) + (log_s - log_e),
+                                b(model.a),
+                                b(model.b),
                             )
                         });
                         let (ae_p, ba_p, bb_p) = zb_coeff(c.t_pay);
-                        (c, forecast, (c.df_d_pay / p0_d_t * ae_p, ba_p, bb_p))
+                        (c, forecast, (c.df_d_pay / p0_d_t * ae_p.exp(), ba_p, bb_p))
                     })
                     .collect();
 
@@ -1743,7 +1829,7 @@ impl FdG2SwaptionEngine {
                         let coeff = match cash_model {
                             CashAnnuityModel::DiscountCurve if first.t_start > t + 1e-12 => {
                                 let (ae, ba, bb) = zb_coeff(first.t_start);
-                                Some((first.df_d_start / p0_d_t * ae, ba, bb))
+                                Some((first.df_d_start / p0_d_t * ae.exp(), ba, bb))
                             }
                             _ => None,
                         };
@@ -1766,19 +1852,12 @@ impl FdG2SwaptionEngine {
                         let mut float_leg = T::zero();
                         for &(c, forecast, (bp, bap, bbp)) in &flt_cache {
                             let zp = bp * (-bap * xi - bbp * yj).exp();
-                            let rate =
-                                if let Some((reset, (bs, bas, bbs), (be, bae, bbe))) = forecast {
-                                    let zs = if reset.t_val <= t {
-                                        T::one()
-                                    } else {
-                                        bs * (-bas * xi - bbs * yj).exp()
-                                    };
-                                    let ze = be * (-bae * xi - bbe * yj).exp();
-                                    sched.gearing * ((zs / ze - T::one()) / reset.index_dcf)
-                                        + c.known_rate
-                                } else {
-                                    c.known_rate
-                                };
+                            let rate = if let Some((tau, base, ba, bb)) = forecast {
+                                sched.gearing * ((base + ba * xi + bb * yj).exp_m1() / tau)
+                                    + c.known_rate
+                            } else {
+                                c.known_rate
+                            };
                             float_leg += rate * (sched.notional * c.accrual_fraction) * zp;
                         }
 
@@ -1825,7 +1904,8 @@ impl FdG2SwaptionEngine {
             };
 
             let mut rhs = eval_inner_2d(maturity, Some(term_notice), Some(term_eff))?;
-            let mut op = FdmG2Operator::new(model, x_mesh, y_mesh);
+            let mut op =
+                FdmG2Operator::new(model, x_mesh, y_mesh, T::one() / unit_x, T::one() / unit_y);
 
             // Scratch buffers reused across all ADI steps
             let mut tmp1 = vec![T::zero(); total];
@@ -1957,11 +2037,14 @@ impl FdG2SwaptionEngine {
             let mut col_at_x0 = Vec::with_capacity(ny);
             for j in 0..ny {
                 let row = j * nx;
-                let sp_x = NaturalCubicSpline::try_new(x_locs.clone(), rhs[row..row + nx].to_vec())
-                    .map_err(|_| FdSwaptionError::Numerical)?;
+                let sp_x = NaturalCubicSpline::try_new(
+                    op.x_mesh.standardized.clone(),
+                    rhs[row..row + nx].to_vec(),
+                )
+                .map_err(|_| FdSwaptionError::Numerical)?;
                 col_at_x0.push(sp_x.eval(T::zero()));
             }
-            let sp_y = NaturalCubicSpline::try_new(y_locs, col_at_x0)
+            let sp_y = NaturalCubicSpline::try_new(op.y_mesh.standardized, col_at_x0)
                 .map_err(|_| FdSwaptionError::Numerical)?;
             let npv = sp_y.eval(T::zero());
             (npv.all_lanes_finite() && npv.val() >= -1e-12)
@@ -1999,7 +2082,13 @@ impl ResolvedFdExercise {
     ) -> Result<Option<T>, FdSwaptionError> {
         let (maturity, notice, effective) = self.terminal;
         if maturity == 0.0 {
-            let value = sched.inner_value(0.0, notice, effective, |_, df| df, |_, df| df)?;
+            let value = sched.inner_value(
+                0.,
+                notice,
+                effective,
+                |_, df| df,
+                |r| r.initial_log_growth(0., T::one()),
+            )?;
             return Ok(Some(value));
         }
         if !deterministic || self.american_start.is_some() {
@@ -2017,7 +2106,7 @@ impl ResolvedFdExercise {
                 notice,
                 effective,
                 |tp, df| bond(tp, df, p0_d_t),
-                |tp, df| bond(tp, df, p0_f_t),
+                |r| r.initial_log_growth(t, p0_f_t),
             )?;
             let pv = p0_d_t * iv;
             if !pv.all_lanes_finite() {
@@ -2041,17 +2130,23 @@ impl ResolvedFdExercise {
             if self.american_start.is_some_and(|start| t + 1e-12 < start) {
                 return Ok(());
             }
-            let exact = self
-                .dates
-                .iter()
-                .find(|&&(tk, _, _)| (tk - t).abs() <= 1e-11);
-            let (notice, effective) = match exact {
-                Some(&(_, n, e)) => (Some(n), Some(e)),
-                None if self.american_start.is_some() => (None, None),
-                None => return Ok(()),
+            let mut apply_right = |notice, effective| -> Result<(), FdSwaptionError> {
+                for (value, exercise) in values.iter_mut().zip(intrinsic(t, notice, effective)?) {
+                    *value = value.max_val(exercise);
+                }
+                Ok(())
             };
-            for (value, exercise) in values.iter_mut().zip(intrinsic(t, notice, effective)?) {
-                *value = value.max_val(exercise);
+            // Distinct business dates can share one model time but deliver
+            // different coupon tails. Exercise all of them before stepping.
+            let mut dated = false;
+            for &(tk, n, e) in &self.dates {
+                if (tk - t).abs() <= 1e-11 {
+                    apply_right(Some(n), Some(e))?;
+                    dated = true;
+                }
+            }
+            if !dated && self.american_start.is_some() {
+                apply_right(None, None)?;
             }
             Ok(())
         };

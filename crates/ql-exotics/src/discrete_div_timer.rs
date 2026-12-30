@@ -1,8 +1,10 @@
-use ql_ad::{Real, ift_lift_1d};
-use ql_math::ou_moments::decay_ratio;
-use ql_math::{brent_solve, norm_cdf};
+use ql_ad::{Real, try_ift_lift_1d};
+use ql_math::brent_solve;
+use ql_math::ou_moments::{decay_ratio, mean_reverting_average, mean_reverting_weights};
+use ql_math::sample_moments::AntitheticMean;
+use ql_math::scaled_math::{crr_probability, forward_log_ratio, log_ratio};
 use ql_models::HestonParams;
-use ql_vol::black_scholes_price;
+use ql_vol::{bachelier_price, black_scholes_price, black76_with_difference};
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DiscreteDividend<T: Real = f64> {
@@ -10,6 +12,9 @@ pub struct DiscreteDividend<T: Real = f64> {
     pub cash: T,
     pub proportional: T,
 }
+/// Bos–Vandermark near/far approximation for affine dividends. At each
+/// ex-date apply the proportional reduction before subtracting cash.
+/// Events at the same time retain their input order.
 #[allow(clippy::too_many_arguments)]
 pub fn price_european_discrete_dividends_bv<T: Real>(
     spot: T,
@@ -24,20 +29,33 @@ pub fn price_european_discrete_dividends_bv<T: Real>(
     let mut prop = T::one();
     let mut ds = T::zero();
     let mut dk = T::zero();
-    let exp_safe = expiry.max_val(T::from_f64(1e-12));
-    for d in dividends
+    let mut events: Vec<_> = dividends
         .iter()
-        .filter(|d| d.time > 0.0 && d.time <= expiry.val())
-    {
-        prop *= T::one() - d.proportional;
-        let pv = d.cash * (-rate * d.time).exp();
-        ds += pv * (expiry - T::from_f64(d.time)) / exp_safe;
-        dk += pv * d.time / exp_safe;
+        .filter(|d| d.time > 0. && d.time <= expiry.val())
+        .collect();
+    events.sort_by(|a, b| a.time.total_cmp(&b.time));
+    for d in events {
+        let factor = T::one() - d.proportional;
+        prop *= factor;
+        ds *= factor;
+        dk *= factor;
+        if d.cash.val() != 0. || d.cash.has_nonzero_derivative_lanes() {
+            let time = T::from_f64(d.time);
+            let remaining = expiry - time;
+            let carry = rate - div;
+            ds += d.cash * (remaining / expiry) * (-carry * time).exp();
+            dk += d.cash * (time / expiry) * (carry * remaining).exp();
+        }
     }
-    let exp_div = (div * expiry).exp();
-    let sstar = spot * prop - ds * exp_div;
-    let kstar = strike + dk * (rate * expiry).exp();
-    black_scholes_price(sstar, kstar, vol, expiry, rate, div, is_call)
+    black_scholes_price(
+        spot * prop - ds,
+        strike + dk,
+        vol,
+        expiry,
+        rate,
+        div,
+        is_call,
+    )
 }
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TimerOptionSpec<T: Real = f64> {
@@ -55,79 +73,185 @@ pub struct TimerOptionValuation<T: Real> {
     pub variance_budget: T,
 }
 
-pub fn price_timer_option_analytic<T: Real>(
+fn timer_budget<T: Real>(budget: T) -> T {
+    if budget.val() >= 0. {
+        budget
+    } else {
+        T::from_f64(1e-14)
+    }
+}
+
+fn never_hits<T: Real>(h: &HestonParams<T>, budget: T) -> bool {
+    (h.v0.val() == 0. && (h.kappa.val() == 0. || h.theta.val() == 0.))
+        || (h.theta.val() == 0.
+            && h.sigma_v.val() == 0.
+            && h.kappa.val() > 0.
+            && h.kappa.val().mul_add(budget.val(), -h.v0.val()) >= 0.)
+}
+
+fn timer_limit<T: Real>(
     s: &TimerOptionSpec<T>,
     h: &HestonParams<T>,
-) -> TimerOptionValuation<T> {
-    let neg_exp = |tau: T| {
-        if h.kappa.val() * tau.val() > 1500.0 {
-            T::zero()
-        } else {
-            (-h.kappa * tau).exp()
-        }
-    };
-    let b = s.variance_budget.max_val(T::from_f64(1e-14));
-    let t_guess = (b / h.theta.max_val(T::from_f64(1e-12))).max_val(T::from_f64(1e-8));
-    let mean_scalar = |tv: f64| {
-        h.theta.val() * tv + (h.v0.val() - h.theta.val()) * tv * decay_ratio(h.kappa.val() * tv)
-    };
-    let mut hi = (t_guess.val() * 2.0).max(1e-6);
-    while mean_scalar(hi) < b.val() && hi < 1.0e6 {
-        hi *= 2.0;
+) -> Option<TimerOptionValuation<T>> {
+    if s.variance_budget.val() == 0. {
+        let d = s.spot - s.strike;
+        return Some(TimerOptionValuation {
+            npv: (if s.is_call { d } else { -d }).max_val(T::zero()),
+            effective_expiry: T::zero(),
+            variance_budget: T::zero(),
+        });
     }
-    let root =
-        brent_solve(|tv| mean_scalar(tv) - b.val(), 0.0, hi, 1e-13, 128).unwrap_or(t_guess.val());
-    let t = {
-        let u = h.kappa * T::from_f64(root);
-        let exp_neg_u = neg_exp(T::from_f64(root));
-        let mean = (h.theta + (h.v0 - h.theta) * decay_ratio(u)) * root;
-        let der = h.v0 * exp_neg_u + h.theta * (T::one() - exp_neg_u);
-        let second = -h.kappa.val() * (h.v0.val() - h.theta.val()) * exp_neg_u.val();
-        if der.val().abs() > 1e-14 {
-            ift_lift_1d(root, |_| mean - b, der, second)
-        } else {
-            T::from_f64(root)
-        }
-    };
-    let exp_neg_kt = neg_exp(t);
-    let sqrt_b = b.sqrt();
-    let bs_at = |tau: T, spot_adj: T| {
-        let ts = tau.max_val(T::from_f64(1e-8));
-        black_scholes_price(
-            spot_adj,
-            s.strike,
-            sqrt_b / ts.sqrt(),
-            ts,
-            s.rate,
-            s.div_yield,
-            s.is_call,
-        )
-    };
-    let vend = (h.v0 * exp_neg_kt + h.theta * (T::one() - exp_neg_kt)).max_val(T::from_f64(1e-8));
-    let adj = if h.kappa.val() >= 1e-8 {
-        ((vend - h.v0) / h.kappa + (b - h.theta * t)) / (sqrt_b * vend.sqrt())
+    if s.variance_budget.val() > 0. && never_hits(h, s.variance_budget) {
+        return Some(TimerOptionValuation {
+            npv: T::zero(),
+            effective_expiry: T::from_f64(f64::INFINITY),
+            variance_budget: s.variance_budget,
+        });
+    }
+    None
+}
+
+fn expected_variance<T: Real>(h: &HestonParams<T>, t: T) -> T {
+    let u = h.kappa.val() * t.val();
+    if u > 1500. {
+        h.theta
+    } else if u > 0.5 {
+        h.theta + (h.v0 - h.theta) * (-h.kappa * t).exp()
     } else {
-        (vend - h.v0 + h.kappa * (b - h.theta * t)) / (T::from_f64(1e-8) * sqrt_b * vend.sqrt())
+        h.v0 - (h.theta - h.v0) * (-h.kappa * t).exp_m1()
+    }
+}
+
+// Solve the deterministic variance clock (Li and Mercurio, eq. 18).
+// Its slope is the expected instantaneous variance at the stopping time.
+fn timer_clock<T: Real>(h: &HestonParams<T>, b: T) -> Result<T, &'static str> {
+    let (k, v, theta) = (h.kappa.val(), h.v0.val(), h.theta.val());
+    let root = if k == 0. || v == theta {
+        b.val() / v
+    } else if theta == 0. {
+        let residual = (-k).mul_add(b.val(), v);
+        if residual <= 0. {
+            return Err("unreachable timer clock");
+        }
+        if residual < 0.5 * v {
+            log_ratio(v, residual) / k
+        } else if k * b.val() <= f64::EPSILON * v {
+            b.val() / v
+        } else {
+            -(-k * b.val() / v).ln_1p() / k
+        }
+    } else {
+        // For zero initial variance x−1+exp(−x) >= x²/(x+2).
+        let d = b.val() / theta;
+        let upper = d + (2. * d).sqrt() / k.sqrt();
+        let hi = (b.val() / v.min(theta)).min(upper).next_up().min(f64::MAX);
+        brent_solve(
+            |t| {
+                let x = k * t;
+                let average = if x == 0. {
+                    v
+                } else if v < 0.125 * theta && x < 0.25 {
+                    mean_reverting_average(v, theta, x)
+                } else {
+                    (v - theta).mul_add(-(-x).exp_m1() / x, theta)
+                };
+                (average * t - b.val()).min(f64::MAX)
+            },
+            0.,
+            hi,
+            f64::from_bits(1),
+            256,
+        )
+        .map_err(|_| "unconverged timer clock")?
     };
-    let spot_lev = s.spot * (h.rho * h.sigma_v * adj * 0.1).exp();
-    let v0 = bs_at(t, spot_lev);
-    let omega = if s.is_call { 1.0 } else { -1.0 };
-    let spot_df = spot_lev * (-s.div_yield * t).exp();
+    let t = T::from_f64(root);
+    if ![h.kappa, h.v0, h.theta, b]
+        .iter()
+        .any(Real::has_nonzero_derivative_lanes)
+    {
+        return Ok(t);
+    }
+    let slope = expected_variance(h, t);
+    let curvature = k * (-k * root).exp() * (theta - v);
+    try_ift_lift_1d(
+        root,
+        |t| mean_reverting_average(h.v0, h.theta, h.kappa * t) * t - b,
+        slope,
+        curvature,
+    )
+    .map_err(|_| "unrepresentable timer clock risk")
+}
+
+// On the timer clock the total variance is already known. Using unit time
+// avoids dividing the volatility by a very short stopping time.
+fn timer_black<T: Real>(s: &TimerOptionSpec<T>, t: T, budget: T) -> T {
+    black_scholes_price(
+        s.spot,
+        s.strike,
+        budget.sqrt(),
+        T::one(),
+        s.rate * t,
+        s.div_yield * t,
+        s.is_call,
+    )
+}
+
+// Calendar-time curvature of Black at fixed total variance.
+fn timer_time_curvature<T: Real>(s: &TimerOptionSpec<T>, t: T, b: T) -> T {
+    let omega = if s.is_call { 1. } else { -1. };
+    let spot_df = s.spot * (-s.div_yield * t).exp();
     let strike_df = s.strike * (-s.rate * t).exp();
-    let d1 = ((spot_lev.ln() - s.strike.ln()) + (s.rate - s.div_yield) * t + b * 0.5) / sqrt_b;
-    let d2 = spot_df * s.div_yield * s.div_yield * omega * (d1 * omega).norm_cdf()
+    let carry = s.rate - s.div_yield;
+    let sqrt_b = b.sqrt();
+    let d1 = forward_log_ratio(s.spot, s.strike, carry * t) / sqrt_b + sqrt_b * 0.5;
+    spot_df * s.div_yield * s.div_yield * omega * (d1 * omega).norm_cdf()
         - strike_df * s.rate * s.rate * omega * ((d1 - sqrt_b) * omega).norm_cdf()
-        + (s.rate - s.div_yield) * (s.rate - s.div_yield) * spot_df * d1.norm_pdf() / sqrt_b;
-    let k_eff = h.kappa.max_val(T::from_f64(1e-4));
-    let weighted = (((d2 * (b * 0.5)) * h.sigma_v) / k_eff) / vend;
-    let var_corr = ((weighted * h.sigma_v) / k_eff) / vend;
+        + carry * carry * spot_df * d1.norm_pdf() / sqrt_b
+}
+
+fn timer_analytic_at<T: Real>(
+    s: &TimerOptionSpec<T>,
+    h: &HestonParams<T>,
+    b: T,
+    t: T,
+) -> TimerOptionValuation<T> {
+    // At the clock root (E[V_t] - v0)/kappa + B - theta*t = 0.
+    let mut npv = timer_black(s, t, b);
+    if h.sigma_v.val() != 0. || h.sigma_v.has_nonzero_derivative_lanes() {
+        let vend = expected_variance(h, t);
+        let d2 = timer_time_curvature(s, t, b);
+        let k_eff = h.kappa.max_val(T::from_f64(1e-4));
+        let weighted = (((d2 * (b * 0.5)) * h.sigma_v) / k_eff) / vend;
+        npv += ((weighted * h.sigma_v) / k_eff) / vend;
+    }
     TimerOptionValuation {
-        npv: (v0 + var_corr).max_val(T::zero()),
+        npv: npv.max_val(T::zero()),
         effective_expiry: t,
         variance_budget: b,
     }
 }
-#[allow(clippy::too_many_arguments)]
+
+/// Perpetual timer approximation. A zero budget settles immediately.
+/// An unreachable deterministic target has zero payment and infinite
+/// exercise time. At either boundary the time and price sensitivity to
+/// the budget are held fixed.
+pub fn price_timer_option_analytic<T: Real>(
+    s: &TimerOptionSpec<T>,
+    h: &HestonParams<T>,
+) -> TimerOptionValuation<T> {
+    if let Some(value) = timer_limit(s, h) {
+        return value;
+    }
+    let b = timer_budget(s.variance_budget);
+    let t = timer_clock(h, b).unwrap_or_else(|_| b / h.theta.max_val(T::from_f64(1e-12)));
+    timer_analytic_at(s, h, b, t)
+}
+
+/// Match the conditional CIR moments before truncating negative variance
+/// and use the integrated conditional mean for the exercise clock. The
+/// Philox coordinates are (pair,step), with an unpaired final path if odd.
+/// Zero and unreachable deterministic budgets follow [`price_timer_option_analytic`].
+/// A stochastic path still open after 2.5 mean-clock horizons settles then.
 pub fn price_timer_option_heston_mc_ad<T: Real>(
     s: &TimerOptionSpec<T>,
     h: &HestonParams<T>,
@@ -135,64 +259,108 @@ pub fn price_timer_option_heston_mc_ad<T: Real>(
     n_paths: usize,
     seed: u64,
 ) -> TimerOptionValuation<T> {
-    let base = price_timer_option_analytic(s, h);
-    let b = s.variance_budget.max_val(T::from_f64(1e-14));
+    if let Some(value) = timer_limit(s, h) {
+        return value;
+    }
+    let b = timer_budget(s.variance_budget);
+    let t = timer_clock(h, b).unwrap_or_else(|_| b / h.theta.max_val(T::from_f64(1e-12)));
     let steps = n_steps.max(8);
     let paths = n_paths.max(2);
-    let horizon = base.effective_expiry * 2.5;
-    let dt = horizon / steps as f64;
-    let sqrt_dt = dt.sqrt();
+    let dt = t * (2.5 / steps as f64);
+    let x = h.kappa * dt;
+    let (a, c) = mean_reverting_weights(x);
+    let decay = (-x).exp();
+    let rise = -(-x).exp_m1();
+    let deterministic = h.sigma_v.val() == 0. && !h.sigma_v.has_nonzero_derivative_lanes();
     let rho_comp = (T::one() - h.rho * h.rho).max_val(T::zero()).sqrt();
     let rng = ql_mc::PhiloxRng::new(seed);
-    let log_spot = s.spot.ln();
-    let v0_init = h.v0.max_val(T::from_f64(1e-8));
-    let mut sum = T::zero();
-    let mut tau_sum = T::zero();
-    for path in 0..paths {
-        let anti = path % 2 == 1;
-        let id = (path / 2) as u64;
-        let mut log_s = log_spot;
-        let mut v = v0_init;
-        let mut iv = T::zero();
-        let mut tau = T::zero();
+    let mut value = AntitheticMean::new(false);
+    let mut times = AntitheticMean::new(false);
+    for pair in 0..paths.div_ceil(2) {
+        let count = (paths - 2 * pair).min(2);
+        let mut log_moves = [T::zero(); 2];
+        let mut levels = [h.v0; 2];
+        let mut accrued = [T::zero(); 2];
+        let mut dates = [T::zero(); 2];
+        let mut live = count;
+        let mut hit_already = [false; 2];
         for step in 0..steps {
-            let q = rng.normal4(id, step as u32);
-            let sign = if anti { -1.0 } else { 1.0 };
-            let z1 = q[0] * sign;
-            let z2 = q[1] * sign;
-            let vp = v.max_val(T::from_f64(1e-8));
-            let sqrt_vp = vp.sqrt();
-            let div = vp * dt;
-            if (iv + div).val() >= b.val() {
-                let frac = ((b - iv) / div.max_val(T::from_f64(1e-12)))
-                    .max_val(T::zero())
-                    .min_val(T::one());
-                let de = dt * frac;
-                log_s += (s.rate - s.div_yield - vp * 0.5) * de
-                    + sqrt_vp * (h.rho * z1 + rho_comp * z2) * de.sqrt();
-                tau += de;
+            let q = rng.normal4(pair as u64, step as u32);
+            let stock = h.rho * q[0] + rho_comp * q[1];
+            for j in 0..count {
+                if hit_already[j] {
+                    continue;
+                }
+                let sign = if j == 0 { 1. } else { -1. };
+                let vp = if levels[j].val() > 0. {
+                    levels[j]
+                } else {
+                    T::zero()
+                };
+                let average = if a.val() < 0.5 {
+                    (vp - h.theta).mul_add(a, h.theta)
+                } else {
+                    (h.theta - vp).mul_add(c, vp)
+                };
+                let variance_step = average * dt;
+                let remaining = b - accrued[j];
+                let hit = variance_step.val() >= remaining.val();
+                let elapsed = if !hit {
+                    dt
+                } else if deterministic {
+                    t - dates[j]
+                } else {
+                    let current = HestonParams { v0: vp, ..*h };
+                    timer_clock(&current, remaining)
+                        .unwrap_or_else(|_| dt * (remaining / variance_step))
+                        .min_val(dt)
+                };
+                let variance = if hit { remaining } else { variance_step };
+                let shock = if variance.val() > 0. {
+                    variance.sqrt()
+                } else {
+                    T::zero()
+                };
+                log_moves[j] +=
+                    (s.rate - s.div_yield) * elapsed - variance * 0.5 + shock * (stock * sign);
+                dates[j] += elapsed;
+                if hit {
+                    hit_already[j] = true;
+                    live -= 1;
+                    continue;
+                }
+                let end = if x.val() > 0.5 {
+                    h.theta + (vp - h.theta) * decay
+                } else {
+                    vp + (h.theta - vp) * rise
+                };
+                let var = dt * a * (vp * decay + h.theta * rise * 0.5);
+                levels[j] = if var.val() > 0. {
+                    end + h.sigma_v * (q[0] * sign) * var.sqrt()
+                } else {
+                    end
+                };
+                accrued[j] += variance_step;
+            }
+            if live == 0 {
                 break;
             }
-            log_s += (s.rate - s.div_yield - vp * 0.5) * dt
-                + sqrt_vp * (h.rho * z1 + rho_comp * z2) * sqrt_dt;
-            v = (v + h.kappa * (h.theta - vp) * dt + h.sigma_v * sqrt_vp * z1 * sqrt_dt)
-                .max_val(T::from_f64(1e-8));
-            iv += div;
-            tau += dt;
         }
-        let st = log_s.exp();
-        let diff = if s.is_call {
-            st - s.strike
-        } else {
-            s.strike - st
-        };
-        let e = 1e-4;
-        sum += ((diff + (diff * diff + e * e).sqrt()) * 0.5) * (-s.rate * tau).exp();
-        tau_sum += tau;
+        for j in 0..count {
+            let (log_move, tau) = (log_moves[j], dates[j]);
+            let gap = if log_move.val().abs() < 0.5 {
+                s.spot.mul_add(log_move.exp_m1(), s.spot - s.strike)
+            } else {
+                s.spot.mul_add(log_move.exp(), -s.strike)
+            };
+            let payoff = if s.is_call { gap } else { -gap };
+            value.push(payoff.max_val(T::zero()) * (-s.rate * tau).exp());
+            times.push(tau);
+        }
     }
     TimerOptionValuation {
-        npv: sum / paths as f64,
-        effective_expiry: tau_sum / paths as f64,
+        npv: value.finish().expect("at least two timer paths"),
+        effective_expiry: times.finish().expect("at least two timer paths"),
         variance_budget: b,
     }
 }
@@ -208,85 +376,93 @@ pub struct PassportOptionSpec<T: Real = f64> {
     pub expiry: T,
     pub n_steps: usize,
 }
+/// Positive part of the terminal trading account with holdings in [-1,1].
+/// The account accrues at `account_rate` and the stock position is financed
+/// at `rate - cost_of_carry_rate`.
 pub fn price_passport_option<T: Real>(s: &PassportOptionSpec<T>) -> T {
+    let a = s.initial_account;
+    let premium = s.cost_of_carry_rate - s.div_yield;
+    let growth = s.rate - s.div_yield;
+    let drift = s.account_rate - growth;
+    if s.expiry.val() <= 0. {
+        return a.max_val(T::zero());
+    }
+    let symmetric = drift.val() == 0. && premium.val() == 0.;
+    if s.vol.val() == 0. && !symmetric {
+        // With deterministic carry hold one share with the better sign.
+        let earnings = premium.abs() * s.spot * s.expiry * decay_ratio(drift * s.expiry);
+        return (a + earnings).max_val(T::zero()) * ((s.account_rate - s.rate) * s.expiry).exp();
+    }
+
+    // In the stock numeraire driftless log(1+|account/stock|) reflects
+    // at zero. Integrating the two terms in its maximum law gives Black
+    // and normal calls (Nagayama, Pricing of Passport Option, §5).
     let st = s.vol * s.expiry.sqrt();
-    let sym = s.spot
-        * (-s.div_yield * s.expiry).exp()
-        * ((T::one() + st * st * 0.5) * ((st * 0.5).norm_cdf() * 2.0 - 1.0)
-            + st * T::from_f64((0.5 / std::f64::consts::PI).sqrt()) * (-st * st / 8.0).exp()
-            - st * st * 0.5)
-        * 0.5;
-    if s.initial_account.val().abs() <= 1e-12
-        && (s.account_rate - s.div_yield).val().abs() <= 1e-12
-        && (s.cost_of_carry_rate - s.div_yield).val().abs() <= 1e-12
+    let balance = a.abs();
+    let k = s.spot + balance;
+    let barrier = if balance.val() <= s.spot.val() {
+        (balance / s.spot).ln_1p()
+    } else {
+        log_ratio(k, s.spot)
+    };
+    let lognormal = black76_with_difference(s.spot, k, -balance, s.vol, s.expiry, true);
+    let normal = bachelier_price(st * st * 0.5, barrier, st, T::one(), s.spot, true);
+    let sym = (a.max_val(T::zero()) + (lognormal + normal) * 0.5) * (-s.div_yield * s.expiry).exp();
+    if symmetric
+        && (s.vol.val() == 0.
+            || (!drift.has_nonzero_derivative_lanes() && !premium.has_nonzero_derivative_lanes()))
     {
         return sym;
     }
+
     let n = s.n_steps.clamp(8, 64);
     let dt = s.expiry / n as f64;
     let step = s.vol * dt.sqrt();
-    let uf = step.exp();
-    let df = T::one() / uf;
-    let gs = ((s.rate - s.div_yield) * dt).exp();
-    let prob = ((gs - df) / (uf - df).max_val(T::from_f64(1e-12)))
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.99));
-    let dfs = (-s.rate * dt).exp();
-    let carry = ((s.rate - s.cost_of_carry_rate) * dt).exp();
-    let acc = (s.account_rate * dt).exp();
-    let m = 2 * n + 1;
-    let wm = (s.initial_account.abs() / s.spot.max_val(T::from_f64(1e-8)) + st * 2.5)
-        .max_val(T::from_f64(0.5));
-    let dw = (wm * 2.0) / (m - 1) as f64;
-    let grid = |i: usize| -wm + dw * i as f64;
-    let smooth = |x: T| ((x + (x * x + 1e-8).sqrt()) * 0.5).max_val(T::zero());
-    let interp_pair = |w: T| {
-        let pos = ((w + wm) / dw)
-            .max_val(T::zero())
-            .min_val(T::from_f64((m - 1) as f64));
-        let i = (pos.val().floor() as usize).min(m - 2);
-        let a = (pos - i as f64).max_val(T::zero()).min_val(T::one());
-        (i, a)
+    // Evolve account/stock under the share measure. Its drift with
+    // position h is drift*y + h*premium, diffusion vol*(h-y).
+    let up = (-step).exp_m1();
+    let down = step.exp_m1();
+    let pd = crr_probability(T::zero(), step);
+    let pu = T::one() - pd;
+    let size = 2 * n + 1;
+    let w0 = a / s.spot;
+    let width = w0.abs() + st * 4. + premium.abs() * s.expiry;
+    let dw = width / n as f64;
+    let grid = |i: usize| dw * (i as f64 - n as f64);
+    let interp = |arr: &[T], w: T| {
+        let pos = w / dw + n as f64;
+        if pos.val() <= 0. {
+            return arr[0];
+        }
+        // Extrapolate the nearly linear upper tail instead of capping wealth.
+        let i = (pos.val() as usize).min(size - 2);
+        arr[i] + (arr[i + 1] - arr[i]) * (pos - i as f64)
     };
-    let interp_cached = |arr: &[T], (i, a): (usize, T)| arr[i] * (T::one() - a) + arr[i + 1] * a;
-    let interp = |arr: &[T], w: T| interp_cached(arr, interp_pair(w));
-    let eval_tree = |acc_step: T, carry_step: T| -> Vec<T> {
-        let pairs: Vec<[(usize, T); 4]> = (0..m)
-            .map(|i| {
-                let w = grid(i);
-                [
-                    interp_pair((w * acc_step + (uf - carry_step)) / uf),
-                    interp_pair((w * acc_step + (df - carry_step)) / df),
-                    interp_pair((w * acc_step - (uf - carry_step)) / uf),
-                    interp_pair((w * acc_step - (df - carry_step)) / df),
-                ]
-            })
-            .collect();
-        let mut vals: Vec<T> = (0..m).map(|i| smooth(grid(i))).collect();
-        let mut next = vec![T::zero(); m];
+    let eval_tree = |factor: T, income: T| {
+        let mut vals: Vec<T> = (0..size).map(|i| grid(i).max_val(T::zero())).collect();
+        let mut next = vec![T::zero(); size];
+        let mut origin = T::zero();
+        let best = income.abs();
         for _ in 0..n {
-            for (i, next_value) in next.iter_mut().enumerate() {
-                let [wu_p, wd_p, wu_m, wd_m] = pairs[i];
-                let cp = dfs
-                    * (prob * uf * interp_cached(&vals, wu_p)
-                        + (T::one() - prob) * df * interp_cached(&vals, wd_p));
-                let cm = dfs
-                    * (prob * uf * interp_cached(&vals, wu_m)
-                        + (T::one() - prob) * df * interp_cached(&vals, wd_m));
-                let diff = cp - cm;
-                *next_value = (cp + cm + (diff * diff + 1e-12).sqrt()) * 0.5;
+            // Keep a grid point at the deterministic break-even account.
+            for (i, v) in next.iter_mut().enumerate() {
+                let continuation = |position: f64| {
+                    let center = grid(i) * factor + (income * position - best);
+                    let exposure = center + origin - position;
+                    pu * interp(&vals, center + exposure * up)
+                        + pd * interp(&vals, center + exposure * down)
+                };
+                *v = continuation(1.).max_val(continuation(-1.));
             }
+            origin = (origin - best) / factor;
             std::mem::swap(&mut vals, &mut next);
         }
-        vals
+        interp(&vals, w0 - origin)
     };
-    let vals = eval_tree(acc, carry);
-    let sym_step = (s.div_yield * dt).exp();
-    let vals_sym = eval_tree(sym_step, gs);
-    let w0 = s.initial_account / s.spot.max_val(T::from_f64(1e-8));
-    let raw = s.spot * interp(&vals, w0);
-    let raw0_sym = s.spot * interp(&vals_sym, T::zero());
-    (raw - raw0_sym + sym).max_val(T::zero())
+    let acc = (drift * dt).exp();
+    let income = premium * dt * decay_ratio(-drift * dt);
+    let correction = eval_tree(acc, income) - eval_tree(T::one(), T::zero());
+    (s.spot * (-s.div_yield * s.expiry).exp() * correction + sym).max_val(T::zero())
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -300,106 +476,149 @@ pub struct FiniteCapTimerOptionSpec<T: Real = f64> {
     pub is_call: bool,
 }
 
+// Truncated inverse-Gaussian mass and first moment. Writing the
+// exponential image as φ(z) M(x) avoids exp(2/c²) at small dispersion.
+fn capped_clock<T: Real>(mu: T, cap: T, c: T, z: T) -> (T, T, T) {
+    let a = cap.sqrt() / mu.sqrt();
+    let x = z.abs();
+    let h = if z.val() >= 0. { T::one() / a } else { a } * 2. / c;
+    let pdf = z.norm_pdf();
+    let image = pdf * ql_math::normal_mills_ratio_ad(x + h);
+    let (early, late) = if h.val() < 0.05 * (1. + x.val()) {
+        // At high dispersion M(x)-M(x+h) is tiny. Integrate -M' directly.
+        let rule = ql_math::quadrature::gauss_legendre(8);
+        let mut diff = T::zero();
+        for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+            let y = x + h * (0.5 * (1. + node));
+            diff += (T::one() - y * ql_math::normal_mills_ratio_ad(y)) * (0.5 * weight);
+        }
+        let small = pdf * h * diff;
+        let large = small + ql_math::normal_cdf_increment(-x, x * 2.);
+        if z.val() >= 0. {
+            (large, small)
+        } else {
+            (small, large)
+        }
+    } else {
+        (z.norm_cdf() - image, (-z).norm_cdf() - image)
+    };
+    let time = mu * early + cap * late;
+    (z.norm_cdf() + image, late, time)
+}
+
+/// Inverse-Gaussian clock approximation with exercise at the earlier of
+/// the variance-budget hit and the cap. The deterministic limit uses the
+/// integrated mean-reverting variance at exercise (Li and Mercurio, eq. 59).
 pub fn price_capped_timer_option_quadrature<T: Real>(
     s: &FiniteCapTimerOptionSpec<T>,
     h: &HestonParams<T>,
 ) -> TimerOptionValuation<T> {
-    let base = price_timer_option_analytic(
-        &TimerOptionSpec {
-            spot: s.spot,
-            strike: s.strike,
-            rate: s.rate,
-            div_yield: s.div_yield,
-            variance_budget: s.variance_budget,
-            is_call: s.is_call,
-        },
-        h,
-    );
-    let mu_tau = base.effective_expiry.max_val(T::from_f64(1e-6));
-    let t_cap = s.t_max.max_val(T::from_f64(1e-6));
-    let v_bar = (h.v0 * 0.5 + h.theta * 0.5).max_val(T::from_f64(1e-6));
-    let sig_tau = (h.sigma_v / (h.kappa.max_val(T::from_f64(0.1)) * v_bar.sqrt()))
-        .max_val(T::from_f64(0.05))
-        * mu_tau;
-
-    // 8-point Gauss-Legendre quadrature on [0, t_cap] for the Inverse-Gaussian stopping time density
-    let gl_x = [
-        -0.9602898564975363,
-        -0.7966664774136267,
-        -0.525_532_409_916_329,
-        -0.1834346424956498,
-        0.1834346424956498,
-        0.525_532_409_916_329,
-        0.7966664774136267,
-        0.9602898564975363,
-    ];
-    let gl_w = [
-        0.1012285362903763,
-        0.2223810344533745,
-        0.3137066458778873,
-        0.362_683_783_378_362,
-        0.362_683_783_378_362,
-        0.3137066458778873,
-        0.2223810344533745,
-        0.1012285362903763,
-    ];
-    let lam_ig = (mu_tau * mu_tau * mu_tau) / (sig_tau * sig_tau).max_val(T::from_f64(1e-8));
-    let b_budget = s.variance_budget.max_val(T::from_f64(1e-8));
-
-    let mut p_hit = T::zero();
-    let mut npv_hit = T::zero();
-    let mut t_hit = T::zero();
-    for (&xi, &wi) in gl_x.iter().zip(gl_w.iter()) {
-        let t_q = t_cap * (0.5 * (xi + 1.0));
-        let dt_w = t_cap * (0.5 * wi);
-        let z_ig = (t_q - mu_tau) / (mu_tau * (t_q / lam_ig).sqrt()).max_val(T::from_f64(1e-8));
-        let pdf_ig = (lam_ig
-            / (t_q * t_q * t_q * (2.0 * std::f64::consts::PI)).max_val(T::from_f64(1e-12)))
-        .sqrt()
-            * (-z_ig * z_ig * 0.5).exp();
-        let w_q = pdf_ig * dt_w;
-        let vol_eff = (b_budget / t_q.max_val(T::from_f64(1e-8))).sqrt();
-        let c_q = black_scholes_price(
-            s.spot,
-            s.strike,
-            vol_eff,
-            t_q,
-            s.rate,
-            s.div_yield,
-            s.is_call,
-        );
-        p_hit += w_q;
-        npv_hit += w_q * c_q;
-        t_hit += w_q * t_q;
-    }
-    let p_hit_clamped = p_hit.min_val(T::one()).max_val(T::zero());
-    let p_cap = T::one() - p_hit_clamped;
-    let var_at_cap = (v_bar * t_cap).min_val(b_budget);
-    let vol_cap = (var_at_cap / t_cap).sqrt();
-    let c_cap = black_scholes_price(
-        s.spot,
-        s.strike,
-        vol_cap,
-        t_cap,
-        s.rate,
-        s.div_yield,
-        s.is_call,
-    );
-
-    let scale_hit = if p_hit.val() > 1.0 {
-        T::one() / p_hit
-    } else {
-        T::one()
+    let b = timer_budget(s.variance_budget);
+    let timer = TimerOptionSpec {
+        spot: s.spot,
+        strike: s.strike,
+        rate: s.rate,
+        div_yield: s.div_yield,
+        variance_budget: b,
+        is_call: s.is_call,
     };
-    let npv = npv_hit * scale_hit + p_cap * c_cap;
-    let eff_t = t_hit * scale_hit + p_cap * t_cap;
-    let eff_v = b_budget * p_hit_clamped + var_at_cap * p_cap;
+    if s.variance_budget.val() == 0. {
+        return price_timer_option_analytic(&timer, h);
+    }
+    let cap = s.t_max.max_val(T::zero());
+    let mu = if never_hits(h, b) {
+        T::from_f64(f64::INFINITY)
+    } else {
+        timer_clock(h, b).unwrap_or_else(|_| b / h.theta.max_val(T::from_f64(1e-12)))
+    };
+    let capped_variance = if cap.val() < mu.val() {
+        mean_reverting_average(h.v0, h.theta, h.kappa * cap) * cap
+    } else {
+        b
+    };
+    let at_cap = || TimerOptionValuation {
+        npv: timer_black(&timer, cap, capped_variance),
+        effective_expiry: cap,
+        variance_budget: capped_variance,
+    };
+    if cap.val() == 0. || mu.val() == f64::INFINITY {
+        return at_cap();
+    }
+    let v_bar = h.v0 * 0.5 + h.theta * 0.5;
+    let c = h.sigma_v / (h.kappa.max_val(T::from_f64(0.1)) * v_bar.sqrt());
+    if c.val() <= 0. {
+        return if cap.val() < mu.val() {
+            at_cap()
+        } else {
+            TimerOptionValuation {
+                npv: timer_black(&timer, mu, b),
+                effective_expiry: mu,
+                variance_budget: b,
+            }
+        };
+    }
+
+    // z = (t-mu)/(c sqrt(mu t)). With r = sqrt(t/mu), the
+    // density becomes 2 φ(z)/(1+r²), regardless of the scale in years.
+    let z = (cap - mu) / cap.sqrt() / mu.sqrt() / c;
+    if z.val() <= -12. {
+        return at_cap();
+    }
+    let (hit, late, time) = if z.val() >= 12. {
+        (T::one(), T::zero(), mu)
+    } else {
+        capped_clock(mu, cap, c, z)
+    };
+    let rule = ql_math::quadrature::gauss_legendre(16);
+    let (mut value, mut mass) = (T::zero(), T::zero());
+    // A broad clock in years has a sharp transition around z=0 over
+    // width 2/c. Subdivide only until that transition is resolved.
+    let mut cut = 3.;
+    let mut splits = vec![cut];
+    while c.val() * cut > 4. && cut > f64::EPSILON {
+        cut *= 0.25;
+        splits.push(cut);
+    }
+    let edges = splits
+        .iter()
+        .map(|&x| -x)
+        .chain([0.])
+        .chain(splits.iter().copied().rev())
+        .chain([12.]);
+    let mut left = -12.;
+    for right in edges {
+        let end = z.min_val(T::from_f64(right));
+        let half = (end - left) * 0.5;
+        for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+            let y = half * (1. + node) + left;
+            let u = y * c * 0.5;
+            let v = (u * u + 1.).sqrt();
+            let r = if u.val() < 0. {
+                T::one() / (v - u)
+            } else {
+                v + u
+            };
+            let t = mu * r * r;
+            let w = half * (2. * weight) * y.norm_pdf() / (r * r + 1.);
+            mass += w;
+            value += w * timer_black(&timer, t, b);
+        }
+        if z.val() <= right {
+            break;
+        }
+        left = right;
+    }
+    let mut npv = hit * (value / mass);
+    if late.val() > 0. {
+        npv += late * at_cap().npv;
+    }
     TimerOptionValuation {
         npv,
-        effective_expiry: eff_t,
-        variance_budget: eff_v,
+        effective_expiry: time,
+        variance_budget: b * hit + capped_variance * late,
     }
 }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BouzoubaaTimerOptionVarianceClockSpec<T: Real = f64> {
     pub spot_price: T,
@@ -424,38 +643,45 @@ pub struct BouzoubaaTimerOptionVarianceClockReport<T: Real = f64> {
     pub timer_savings_over_vanilla: T,
 }
 
+/// Independent variance-clock approximation without dividends. The rate
+/// adjustment is the second-order expansion at the mean stopping time.
 pub fn evaluate_bouzoubaa_timer_option_variance_clock<T: Real>(
     spec: &BouzoubaaTimerOptionVarianceClockSpec<T>,
 ) -> BouzoubaaTimerOptionVarianceClockReport<T> {
-    let s0 = spec.spot_price.max_val(T::from_f64(1e-6));
-    let k = spec.strike_price.max_val(T::from_f64(1e-6));
-    let t_nom = spec.nominal_horizon_years.max_val(T::from_f64(1e-6));
-    let bv = (spec.target_budget_vol * spec.target_budget_vol * t_nom).max_val(T::from_f64(1e-8));
-    let real_v2 =
-        (spec.expected_realized_vol * spec.expected_realized_vol).max_val(T::from_f64(1e-6));
+    let s0 = spec.spot_price;
+    let k = spec.strike_price;
+    let t_nom = spec.nominal_horizon_years.max_val(T::zero());
+    let bv = spec.target_budget_vol * spec.target_budget_vol * t_nom;
+    let v = spec.expected_realized_vol * spec.expected_realized_vol;
+    let real_v2 = if v.val() > 0. { v } else { T::from_f64(1e-6) };
     let exp_tau = bv / real_v2;
-    let var_tau = (spec.vol_of_vol_xi * spec.vol_of_vol_xi * bv) / (real_v2 * real_v2 * real_v2);
-
-    let ln_s0_k = (s0 / k).ln();
-    let sqrt_bv = bv.sqrt();
-    let d1_0 = (ln_s0_k + T::from_f64(0.5) * bv) / sqrt_bv;
-    let d2_0 = d1_0 - sqrt_bv;
-    let dds_zero_call = s0 * norm_cdf(d1_0) - k * norm_cdf(d2_0);
-
-    let r = spec.risk_free_rate;
-    let d1_tau = (ln_s0_k + r * exp_tau + T::from_f64(0.5) * bv) / sqrt_bv;
-    let d2_tau = d1_tau - sqrt_bv;
-    let disc_strike_cdf = k * (-r * exp_tau).exp() * norm_cdf(d2_tau);
-    let base_timer = s0 * norm_cdf(d1_tau) - disc_strike_cdf;
-    let conv_adj = T::from_f64(0.5) * r * r * var_tau * disc_strike_cdf;
+    let relative_noise = spec.vol_of_vol_xi / real_v2;
+    let var_tau = exp_tau * relative_noise * relative_noise;
+    let timer = TimerOptionSpec {
+        spot: s0,
+        strike: k,
+        rate: spec.risk_free_rate,
+        div_yield: T::zero(),
+        variance_budget: bv,
+        is_call: true,
+    };
+    let dds_zero_call = timer_black(&timer, T::zero(), bv);
+    let base_timer = timer_black(&timer, exp_tau, bv);
+    let conv_adj = if bv.val() > 0. {
+        timer_time_curvature(&timer, exp_tau, bv) * var_tau * 0.5
+    } else {
+        T::zero()
+    };
     let timer_pv = base_timer + conv_adj;
-
-    let st_van = (spec.market_implied_vol * t_nom.sqrt()).max_val(T::from_f64(1e-6));
-    let d1_v = (ln_s0_k
-        + (r + T::from_f64(0.5) * spec.market_implied_vol * spec.market_implied_vol) * t_nom)
-        / st_van;
-    let d2_v = d1_v - st_van;
-    let van_pv = s0 * norm_cdf(d1_v) - k * (-r * t_nom).exp() * norm_cdf(d2_v);
+    let van_pv = black_scholes_price(
+        s0,
+        k,
+        spec.market_implied_vol,
+        t_nom,
+        spec.risk_free_rate,
+        T::zero(),
+        true,
+    );
 
     BouzoubaaTimerOptionVarianceClockReport {
         variance_budget_bv: bv,
@@ -502,11 +728,13 @@ pub fn try_price_timer_option_analytic<T: Real>(
         {
             return Err("unsupported timer approximation inputs");
         }
-        let r = price_timer_option_analytic(s, h);
+        let expiry = timer_clock(h, s.variance_budget)?;
+        let r = timer_analytic_at(s, h, s.variance_budget, expiry);
         let t = r.effective_expiry.val();
-        let mean =
-            (h.theta.val() + (h.v0.val() - h.theta.val()) * decay_ratio(h.kappa.val() * t)) * t;
-        if !r.npv.all_lanes_finite()
+        let mean = mean_reverting_average(h.v0.val(), h.theta.val(), h.kappa.val() * t) * t;
+        if !mean.is_finite()
+            || t <= 0.
+            || !r.npv.all_lanes_finite()
             || !r.effective_expiry.all_lanes_finite()
             || !r.variance_budget.all_lanes_finite()
             || (mean - s.variance_budget.val()).abs() > 1e-11 * s.variance_budget.val()

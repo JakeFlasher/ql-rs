@@ -73,7 +73,7 @@ pub fn yoy_vol_base_date(
     let back = -i32::try_from(lag_months).map_err(|_| DatedCpiError::InvalidConvention)?;
     match interpolation {
         CpiInterpolation::Flat => cpi_month_offset(reference_date, back),
-        CpiInterpolation::Linear => Ok(reference_date.add_months(back, false)),
+        CpiInterpolation::Linear => Ok(reference_date.try_add_period(Period::Months(back), false)?),
     }
 }
 
@@ -177,6 +177,36 @@ pub struct DatedYoyCapFloorValue<T: Real = f64> {
     pub optionlets: Vec<DatedYoyOptionletValue<T>>,
 }
 
+/// The par fixing over positive discounted coupon notionals. Normalize by
+/// the running annuity before multiplying to keep the rate in rate units.
+pub(crate) struct YoyRateSum<T> {
+    pub(crate) annuity: T,
+    pub(crate) par: Option<T>,
+}
+impl<T: Real> YoyRateSum<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            annuity: T::zero(),
+            par: None,
+        }
+    }
+
+    pub(crate) fn add(&mut self, weight: T, rate: T) {
+        use ql_math::scaled_math::mul_ratio;
+        let total = self.annuity + weight;
+        if weight.val() > 0. {
+            self.par = Some(match self.par {
+                None => rate,
+                Some(previous) if weight.val() <= self.annuity.val() => {
+                    previous + mul_ratio(rate - previous, weight, total)
+                }
+                Some(previous) => rate + mul_ratio(previous - rate, self.annuity, total),
+            });
+        }
+        self.annuity = total;
+    }
+}
+
 fn valid_strikes<T: Real>(s: DatedYoyStrike<T>) -> bool {
     match s {
         DatedYoyStrike::Cap(k) | DatedYoyStrike::Floor(k) => k.all_lanes_finite(),
@@ -197,7 +227,7 @@ fn valid_optionlet<T: Real>(row: &DatedYoyOptionlet<T>) -> bool {
         && valid_strikes(row.strikes)
 }
 
-fn resolve_coupon_rate<T: Real>(
+pub(crate) fn resolve_coupon_rate<T: Real>(
     observation: YoyObservation,
     as_of: Date,
     history: YoyHistory<'_>,
@@ -226,47 +256,63 @@ fn resolve_coupon_rate<T: Real>(
     Ok((rate, !used_forecast.get()))
 }
 
+pub(crate) fn optionlet_expiry(
+    fixed: bool,
+    obs: Date,
+    base: Date,
+    clock: &DayCounter,
+) -> Result<f64, DatedYoyCapFloorError> {
+    if fixed || obs <= base {
+        return Ok(0.);
+    }
+    let t = clock.year_fraction(base, obs, None, None);
+    (t.is_finite() && t >= 0.)
+        .then_some(t)
+        .ok_or(DatedYoyCapFloorError::InvalidDates)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn price_single_leg<T: Real>(
     forward: T,
-    is_fixed: bool,
     vol_obs_date: Date,
-    vol_base_date: Date,
-    vol_clock: &DayCounter,
+    expiry: f64,
     gearing: T,
     spread: T,
     strike: T,
     is_cap: bool,
     model: YoyVolModel<T>,
-    mut vol: impl FnMut(Date, T) -> Result<T, OptionletError>,
-) -> Result<(T, f64), DatedYoyCapFloorError> {
-    let expiry = if !is_fixed && vol_obs_date > vol_base_date {
-        let t = vol_clock.year_fraction(vol_base_date, vol_obs_date, None, None);
-        if !t.is_finite() || t < 0. {
-            return Err(DatedYoyCapFloorError::InvalidDates);
-        }
-        t
+    vol: &mut impl FnMut(Date, T) -> Result<T, OptionletError>,
+) -> Result<T, DatedYoyCapFloorError> {
+    // Preserve the residual of spread minus strike when one term is much smaller.
+    let offset = spread - strike;
+    let gap = if offset.val().is_finite() {
+        let residual = if spread.val().abs() >= strike.val().abs() {
+            (spread.val() - offset.val()) - strike.val()
+        } else {
+            spread.val() - (offset.val() + strike.val())
+        };
+        gearing.mul_add(forward, offset) + residual
     } else {
-        0.
+        gearing.mul_add(forward, spread) - strike
     };
     if expiry == 0. {
-        let coupon_rate = gearing.mul_add(forward, spread);
-        let intrinsic = (if is_cap {
-            coupon_rate - strike
-        } else {
-            strike - coupon_rate
-        })
-        .max_val(T::zero());
-        return Ok((intrinsic, 0.));
+        return Ok((if is_cap { gap } else { -gap }).max_val(T::zero()));
     }
-    let k_eff = (strike - spread) / gearing;
+    let k_eff = -offset / gearing;
     if !k_eff.all_lanes_finite() {
         return Err(DatedYoyCapFloorError::InvalidTerms);
     }
     let sigma = vol(vol_obs_date, k_eff)?;
     let is_call = is_cap == (gearing.val() > 0.);
-    let unit = gearing.abs() * model.unit_price(forward, k_eff, expiry, sigma, is_call)?;
-    Ok((unit, expiry))
+    Ok(gearing.abs()
+        * model.to_optionlet_model().unit_price_with_difference(
+            forward,
+            k_eff,
+            gap / gearing,
+            expiry,
+            sigma,
+            is_call,
+        )?)
 }
 
 impl<T: Real> DatedYoyCapFloor<T> {
@@ -366,8 +412,7 @@ impl<T: Real> DatedYoyCapFloor<T> {
             }
             let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
             let mut npv = T::zero();
-            let mut ya = T::zero();
-            let mut projected = T::zero();
+            let mut rates = YoyRateSum::new();
             let mut out = Vec::with_capacity(self.lets.len());
             for row in &self.lets {
                 if !dates.entitled(row.payment_date) {
@@ -391,63 +436,27 @@ impl<T: Real> DatedYoyCapFloor<T> {
                     &mut forecast_yoy,
                     &mut forecast_cpi,
                 )?;
-                ya += scale;
-                projected = fwd.mul_add(scale, projected);
-                let (unit, expiry) = match row.strikes {
-                    DatedYoyStrike::Cap(k) => price_single_leg(
+                rates.add(scale, fwd);
+                let expiry =
+                    optionlet_expiry(is_fixed, row.vol_observation_date, vol_base_date, vol_clock)?;
+                let mut price = |k, cap| {
+                    price_single_leg(
                         fwd,
-                        is_fixed,
                         row.vol_observation_date,
-                        vol_base_date,
-                        vol_clock,
+                        expiry,
                         row.gearing,
                         row.spread,
                         k,
-                        true,
+                        cap,
                         model,
                         &mut vol,
-                    )?,
-                    DatedYoyStrike::Floor(k) => price_single_leg(
-                        fwd,
-                        is_fixed,
-                        row.vol_observation_date,
-                        vol_base_date,
-                        vol_clock,
-                        row.gearing,
-                        row.spread,
-                        k,
-                        false,
-                        model,
-                        &mut vol,
-                    )?,
+                    )
+                };
+                let unit = match row.strikes {
+                    DatedYoyStrike::Cap(k) => price(k, true)?,
+                    DatedYoyStrike::Floor(k) => price(k, false)?,
                     DatedYoyStrike::Collar { cap, floor } => {
-                        let (c_unit, exp_c) = price_single_leg(
-                            fwd,
-                            is_fixed,
-                            row.vol_observation_date,
-                            vol_base_date,
-                            vol_clock,
-                            row.gearing,
-                            row.spread,
-                            cap,
-                            true,
-                            model,
-                            &mut vol,
-                        )?;
-                        let (f_unit, _) = price_single_leg(
-                            fwd,
-                            is_fixed,
-                            row.vol_observation_date,
-                            vol_base_date,
-                            vol_clock,
-                            row.gearing,
-                            row.spread,
-                            floor,
-                            false,
-                            model,
-                            &mut vol,
-                        )?;
-                        (c_unit - f_unit, exp_c)
+                        price(cap, true)? - price(floor, false)?
                     }
                 };
                 let pv = unit * scale;
@@ -462,7 +471,7 @@ impl<T: Real> DatedYoyCapFloor<T> {
                     npv: pv,
                 });
             }
-            let atm = (ya.val() > 0.).then(|| projected / ya);
+            let (ya, atm) = (rates.annuity, rates.par);
             if !ya.all_lanes_finite() || atm.is_some_and(|v| !v.all_lanes_finite()) {
                 return Err(DatedYoyCapFloorError::InvalidValue);
             }
@@ -597,45 +606,51 @@ impl<T: Real> CappedFlooredYoyCoupon<T> {
                 &mut forecast_cpi,
             )?;
             let vanilla = self.gearing.mul_add(fwd, self.spread);
-            let floor_opt = match self.floor {
-                None => T::zero(),
-                Some(f) => {
+            let eff_rate = if self.cap.is_none() && self.floor.is_none() {
+                vanilla
+            } else {
+                let expiry = optionlet_expiry(
+                    is_fixed,
+                    self.vol_observation_date,
+                    vol_base_date,
+                    vol_clock,
+                )?;
+                // By put-call parity, anchor at a binding strike and add
+                // only the remaining time value on each side.
+                let mut anchor = vanilla;
+                let mut price = |k: T, cap: bool| {
+                    let binds = if cap {
+                        vanilla.val() > k.val()
+                    } else {
+                        vanilla.val() < k.val()
+                    };
+                    if binds {
+                        anchor = k;
+                    }
                     price_single_leg(
                         fwd,
-                        is_fixed,
                         self.vol_observation_date,
-                        vol_base_date,
-                        vol_clock,
+                        expiry,
                         self.gearing,
                         self.spread,
-                        f,
-                        false,
+                        k,
+                        cap != binds,
                         model,
                         &mut vol,
-                    )?
-                    .0
-                }
+                    )
+                };
+                let floor = self
+                    .floor
+                    .map(|k| price(k, false))
+                    .transpose()?
+                    .unwrap_or_else(T::zero);
+                let cap = self
+                    .cap
+                    .map(|k| price(k, true))
+                    .transpose()?
+                    .unwrap_or_else(T::zero);
+                anchor + (floor - cap)
             };
-            let cap_opt = match self.cap {
-                None => T::zero(),
-                Some(c) => {
-                    price_single_leg(
-                        fwd,
-                        is_fixed,
-                        self.vol_observation_date,
-                        vol_base_date,
-                        vol_clock,
-                        self.gearing,
-                        self.spread,
-                        c,
-                        true,
-                        model,
-                        &mut vol,
-                    )?
-                    .0
-                }
-            };
-            let eff_rate = vanilla + floor_opt - cap_opt;
             let npv = eff_rate * (df * (self.accrual_fraction * self.notional));
             if ![vanilla, eff_rate, npv]
                 .iter()

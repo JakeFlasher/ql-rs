@@ -3,6 +3,7 @@ use crate::{
     AffineCondition, AffineDefaultInterval, AffineSurvivalError, DatedAffineSurvival, IsdaDiscount,
 };
 use ql_ad::{Real, ScaledJetCoeff as Wide, sum_products};
+use ql_math::scaled_math::log_ratio;
 #[derive(Debug)]
 pub(crate) enum CashError {
     Input,
@@ -24,13 +25,6 @@ pub(crate) fn finite<T: Real>(x: T) -> Result<T> {
 pub(crate) fn passive_zero<T: Real>(x: T) -> bool {
     x.val() == 0. && !x.has_nonzero_derivative_lanes()
 }
-fn log_ratio<T: Real>(a: T, b: T) -> T {
-    if (b.val() - a.val()).abs() <= 0.5 * a.val() {
-        ((b - a) / a).ln_1p()
-    } else {
-        b.ln() - a.ln()
-    }
-}
 /// Log discount at t and its local slope on the segment immediately after t.
 /// Times are relative to the discount curve's own origin; no tiny DF division.
 pub(crate) fn affine_discount_segment<T: Real>(d: &IsdaDiscount<T>, t: f64) -> Result<(T, T)> {
@@ -51,7 +45,7 @@ pub(crate) fn affine_discount_segment<T: Real>(d: &IsdaDiscount<T>, t: f64) -> R
             } else {
                 let j = next.min(n - 1);
                 let i = j - 1;
-                let r = log_ratio(c.discounts[i], c.discounts[j]) / (c.times[j] - c.times[i]);
+                let r = log_ratio(c.discounts[j], c.discounts[i]) / (c.times[j] - c.times[i]);
                 let base = if next == n { j } else { i };
                 (
                     r.mul_add(T::from_f64(t - c.times[base]), c.discounts[base].ln()),
@@ -61,6 +55,79 @@ pub(crate) fn affine_discount_segment<T: Real>(d: &IsdaDiscount<T>, t: f64) -> R
         }
     };
     Ok((finite(v)?, finite(r)?))
+}
+
+// A calendar knot has an exact integer-day displacement. Other knots retain
+// their supplied year fractions.
+fn calendar_day(t: f64) -> Option<f64> {
+    let day = (365. * t).round();
+    (day.abs() <= u32::MAX as f64 && day / 365. == t).then_some(day)
+}
+
+fn rebase(t: f64, offset: f64) -> f64 {
+    match calendar_day(t) {
+        Some(day) => (day + offset) / 365.,
+        None => t + offset / 365.,
+    }
+}
+
+fn elapsed(a: f64, b: f64) -> f64 {
+    match (calendar_day(a), calendar_day(b)) {
+        (Some(lo), Some(hi)) => (hi - lo) / 365.,
+        _ => b - a,
+    }
+}
+
+/// Map the discount clock to the original credit clock, preserving the
+/// local ACT/365F duration separately from both absolute endpoint times.
+pub(crate) struct AffineCashClock {
+    offset: f64,
+    knots: Vec<(f64, f64)>,
+}
+
+impl AffineCashClock {
+    pub(crate) fn new<T: Real>(discount: &IsdaDiscount<T>, law: &DatedAffineSurvival<T>) -> Self {
+        let offset = (i64::from(discount.reference_date().days())
+            - i64::from(law.reference_date().days())) as f64;
+        let mut knots: Vec<_> = law
+            .knot_times()
+            .iter()
+            .map(|&k| (rebase(k, -offset), k))
+            .chain(discount.knots().iter().map(|&k| (k, rebase(k, offset))))
+            .filter(|p| p.0 > 0.)
+            .collect();
+        knots.sort_by(|a, b| a.0.total_cmp(&b.0));
+        knots.dedup_by(|a, b| a.0 == b.0);
+        Self { offset, knots }
+    }
+
+    pub(crate) fn anchor(&self) -> f64 {
+        self.offset / 365.
+    }
+
+    pub(crate) fn model_time(&self, t: f64) -> f64 {
+        if let Ok(i) = self.knots.binary_search_by(|p| p.0.total_cmp(&t)) {
+            self.knots[i].1
+        } else {
+            rebase(t, self.offset)
+        }
+    }
+
+    pub(crate) fn between(&self, lo: f64, hi: f64) -> impl Iterator<Item = f64> + '_ {
+        let first = self.knots.partition_point(|p| p.0 <= lo);
+        let last = self.knots.partition_point(|p| p.0 < hi);
+        self.knots[first..last].iter().map(|p| p.0)
+    }
+
+    pub(crate) fn window(&self, a: f64, b: f64) -> [f64; 5] {
+        [
+            self.anchor(),
+            self.model_time(a),
+            self.model_time(b),
+            a,
+            elapsed(a, b),
+        ]
+    }
 }
 
 /// Inputs on a single smooth interval; payout is linear in elapsed time and
@@ -165,11 +232,10 @@ fn integrate<T: Real>(
 pub(crate) fn affine_default_cash_segment<T: Real>(
     law: &DatedAffineSurvival<T>,
     condition: AffineCondition<T>,
-    anchor: f64,
-    left: f64,
-    right: f64,
+    window: [f64; 5],
     cash: AffineDefaultCash<T>,
 ) -> Result<T> {
+    let [anchor, left, right, age, duration] = window;
     let AffineDefaultCash {
         log_discount_start: l,
         log_discount_increment: v,
@@ -180,8 +246,8 @@ pub(crate) fn affine_default_cash_segment<T: Real>(
     if ![l, v, p, q].iter().all(Real::all_lanes_finite) || !scale.hi.is_finite() {
         return Err(CashError::Input);
     }
-    let full = law.interval_times(anchor, left, right, condition)?;
-    if left == right || scale.is_zero() {
+    let full = law.interval(window, condition)?;
+    if duration == 0. || scale.is_zero() {
         return Ok(T::zero());
     }
     // Q(u) ≤ Q(left) and D is log-linear. If even the scale-separated
@@ -230,7 +296,10 @@ pub(crate) fn affine_default_cash_segment<T: Real>(
             terms.push((
                 Wide::from_f64(1.),
                 [affine_default_cash_segment(
-                    law, condition, anchor, a, b, sub,
+                    law,
+                    condition,
+                    [anchor, a, b, duration.mul_add(z, age), duration * (w - z)],
+                    sub,
                 )?],
             ));
         }
@@ -240,12 +309,43 @@ pub(crate) fn affine_default_cash_segment<T: Real>(
     // right-end form for decreasing payouts, avoiding a large subtraction.
     // When the payout starts at zero (accrued premium), a very fast default
     // must not be reconstructed by subtracting two almost complete coupons.
-    let rise = if p.val() == 0. && q.val() == 0. {
+    let from_left = if p.val() == 0. && q.val() == 0. {
         v.val() >= 0.
     } else {
         p.val().abs() <= q.val().abs() * v.val().exp()
     };
-    let main = if rise {
+    let price = |left| integrate_mass(law, condition, window, full, cash, dp, left);
+    // When credit decays first, keep the short duration of a constant
+    // recovery. Two full-period funding slopes would almost cancel. Fall
+    // back to the discounted endpoint if the left reference overflows.
+    if !from_left
+        && passive_zero(dp)
+        && full.log_survival_over_interval.val() < v.val().min(-1.)
+        && let Ok(x) = ql_ad::TapeScope::rollback_on_err(|| price(true))
+    {
+        return Ok(x);
+    }
+    price(from_left)
+}
+
+fn integrate_mass<T: Real>(
+    law: &DatedAffineSurvival<T>,
+    condition: AffineCondition<T>,
+    window: [f64; 5],
+    full: AffineDefaultInterval<T>,
+    cash: AffineDefaultCash<T>,
+    dp: T,
+    from_left: bool,
+) -> Result<T> {
+    let [anchor, left, right, age, duration] = window;
+    let AffineDefaultCash {
+        log_discount_start: l,
+        log_discount_increment: v,
+        payout_start: p,
+        payout_end: q,
+        scale,
+    } = cash;
+    let main = if from_left {
         full.discounted_mass(l, p, scale)?
     } else {
         full.discounted_mass(l + v, q, scale)?
@@ -254,7 +354,7 @@ pub(crate) fn affine_default_cash_segment<T: Real>(
     // A zero printed loss can still have a live initial-state/parameter
     // sensitivity on the Riccati relaxation time scale. Monitor that profile
     // independently so a smooth (or identically zero) primal cannot hide it.
-    let (op_span, phase, changed_clock) = law.relaxation_geometry(left, right)?;
+    let (op_span, phase, changed_clock) = law.relaxation_geometry(left, right, duration)?;
     if !phase.is_finite() {
         return Err(CashError::Integration);
     }
@@ -265,7 +365,7 @@ pub(crate) fn affine_default_cash_segment<T: Real>(
         0.5
     };
     let mut sample = |z: f64| -> Result<Sample<T>> {
-        let zero_mass = rise && z == 1. || !rise && z == 0.;
+        let zero_mass = from_left && z == 1. || !from_left && z == 0.;
         if zero_mass {
             return Ok(Sample {
                 cash: T::zero(),
@@ -273,16 +373,28 @@ pub(crate) fn affine_default_cash_segment<T: Real>(
                 relaxation: 0.,
             });
         }
-        let (sub, rel) = if rise && z == 0. || !rise && z == 1. {
+        let (sub, rel) = if from_left && z == 0. || !from_left && z == 1. {
             (full, T::zero())
         } else {
             let u = (right - left).mul_add(z, left);
-            if u <= left || u >= right {
+            // Just after an old origin, u can round back to the left knot.
+            // A positive local span still lies in its right-hand bucket.
+            let step = z * duration;
+            if step <= 0. || step >= duration || u >= right {
                 return Err(CashError::Integration);
             }
-            let first = law.interval_times(anchor, left, u, condition)?;
-            if rise {
-                let last = law.interval_times(anchor, u, right, condition)?;
+            let first = law.interval([anchor, left, u, age, step], condition)?;
+            if from_left {
+                let last = law.interval(
+                    [
+                        anchor,
+                        u,
+                        right,
+                        duration.mul_add(z, age),
+                        (1. - z) * duration,
+                    ],
+                    condition,
+                )?;
                 (
                     AffineDefaultInterval {
                         log_survival_to_left: full.log_survival_to_left,
@@ -296,7 +408,7 @@ pub(crate) fn affine_default_cash_segment<T: Real>(
         };
         let f = if unit > 0. {
             (-sub.log_survival_over_interval.val().exp_m1() / unit) * rel.val().exp()
-        } else if rise {
+        } else if from_left {
             1. - z
         } else {
             z
@@ -304,14 +416,14 @@ pub(crate) fn affine_default_cash_segment<T: Real>(
         let payout = dp.mul_add(T::from_f64(z), p);
         let dw = v.mul_add(payout, dp);
         let discount = (l + rel) + v * z;
-        let (elapsed, remaining) = law.relaxation_position(left, right, z, op_span)?;
+        let (elapsed, remaining) = law.relaxation_position(left, right, duration, z, op_span)?;
         Ok(Sample {
-            cash: sub.discounted_mass(discount, if rise { dw } else { -dw }, scale)?,
+            cash: sub.discounted_mass(discount, if from_left { dw } else { -dw }, scale)?,
             shape: f * (v.val() * z).exp(),
             relaxation: (v.val() * z).exp()
                 * if phase < 1. {
-                    if rise { remaining } else { elapsed }
-                } else if rise {
+                    if from_left { remaining } else { elapsed }
+                } else if from_left {
                     (-phase * elapsed).exp() * -(-phase * remaining).exp_m1() / fast
                 } else {
                     -(-phase * elapsed).exp_m1() / fast
@@ -329,18 +441,18 @@ pub(crate) fn affine_default_cash_segment<T: Real>(
     let mut at = 0.5;
     while interior.shape < 0.5 * (v.val() * at).exp() {
         width *= 0.5;
-        at = if rise { width } else { 1. - width };
+        at = if from_left { width } else { 1. - width };
         if at <= 0. || at >= 1. || budget == 0 {
             return Err(CashError::Integration);
         }
         budget -= 1;
         interior = sample(at)?;
     }
-    let endpoint = if rise { samples[0] } else { samples[2] };
+    let endpoint = if from_left { samples[0] } else { samples[2] };
     let floors = (
         width * interior.shape,
         width * interior.cash.val().abs().max(endpoint.cash.val().abs()),
-        (if rise { median } else { 1. - median }) * v.val().min(0.).exp() * 0.5,
+        (if from_left { median } else { 1. - median }) * v.val().min(0.).exp() * 0.5,
         changed_clock,
     );
     let correction = integrate(&mut sample, 0., 1., samples, floors, 0, &mut budget)?;

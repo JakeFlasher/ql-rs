@@ -40,28 +40,30 @@ impl<T: Real> DatedHwSwaption<T> {
         model_clock: &DayCounter,
         control: HwFixingMemoryGrid,
     ) -> Result<T, DatedHwSwaptionError> {
-        let grid = control.grid;
-        validate(model, grid)?;
-        if model.sigma.val() == 0. {
-            return self.price(model, market, discount, discount_clock, model_clock, grid);
-        }
-        let Some(set) = self.events_for_model(
-            market,
-            discount,
-            discount_clock,
-            model_clock,
-            Fixings::SingleMemory,
-        )?
-        else {
-            return Ok(T::zero());
-        };
-        if let [right] = set.rights.as_slice()
-            && let Some(pv) = single_deposit(right, model)?
-        {
-            return Ok(pv);
-        }
-        check_work(&set, control)?;
-        rollback(&set, model, grid)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let grid = control.grid;
+            validate(model, grid)?;
+            if model.sigma.val() == 0. {
+                return self.price(model, market, discount, discount_clock, model_clock, grid);
+            }
+            let Some(set) = self.events_for_model(
+                market,
+                discount,
+                discount_clock,
+                model_clock,
+                Fixings::SingleMemory,
+            )?
+            else {
+                return Ok(T::zero());
+            };
+            if let [right] = set.rights.as_slice()
+                && let Some(pv) = single_deposit(right, model)?
+            {
+                return Ok(pv);
+            }
+            check_work(&set, control)?;
+            rollback(&set, model, grid)
+        })
     }
 }
 
@@ -103,7 +105,8 @@ fn single_deposit<T: Real>(
     if !log.all_lanes_finite() {
         return Err(DatedHwSwaptionError::InvalidValue);
     }
-    let k = T::one() - cash / mult;
+    let offset = cash / mult;
+    let k = T::one() - offset;
     let t = e.time.min(c.fixing);
     let value = if t == 0. {
         (cash + mult * log.exp_m1()).max_val(T::zero())
@@ -117,7 +120,14 @@ fn single_deposit<T: Real>(
         let vol = m.sigma * unit_var(m, t).sqrt() * (m.b_factor(t, c.end) - m.b_factor(t, c.value));
         mult.abs()
             * OptionletModel::ShiftedLognormal { shift: T::zero() }
-                .unit_price(log.exp(), k, 1., vol, mult.val() > 0.)
+                .unit_price_with_difference(
+                    log.exp(),
+                    k,
+                    log.exp_m1() + offset,
+                    1.,
+                    vol,
+                    mult.val() > 0.,
+                )
                 .map_err(|_| DatedHwSwaptionError::InvalidValue)?
     };
     Ok(Some(finite(value * first.discount)?))

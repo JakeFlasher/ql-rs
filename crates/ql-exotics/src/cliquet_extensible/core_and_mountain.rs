@@ -1,7 +1,12 @@
 use crate::barrier::{BarrierOptionSpec, MonitoringFrequency, price_barrier_option};
-use ql_ad::Real;
+use crate::lookback::{
+    discrete_shift, floating_lookback_with_shift, price_floating_lookback_continuous,
+};
+use crate::{RainbowKind, StulzRainbowEngine};
+use ql_ad::{Real, smooth_positive_part};
+use ql_instruments::OptionType;
 use ql_math::{bivariate_normal_cdf, norm_cdf, norm_pdf};
-use ql_vol::black_scholes_price;
+use ql_vol::{black_scholes_price, black76_with_difference};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChesneyYorCumulativeParisianRainbowSpec<T: Real = f64> {
@@ -35,11 +40,7 @@ pub struct ChesneyYorCumulativeParisianRainbowReport<T: Real = f64> {
 pub fn price_chesney_yor_cumulative_parisian_and_rainbow<T: Real>(
     s: &ChesneyYorCumulativeParisianRainbowSpec<T>,
 ) -> ChesneyYorCumulativeParisianRainbowReport<T> {
-    let t = s.expiry.max_val(T::from_f64(1e-8));
-    let sqrt_t = t.sqrt();
-    let df_q1 = (-s.div_1 * t).exp();
-    let df_q2 = (-s.div_2 * t).exp();
-    let df_r = (-s.risk_free_rate * t).exp();
+    let t = s.expiry.max_val(T::zero());
     let c1 = black_scholes_price(
         s.spot_1,
         s.strike,
@@ -76,63 +77,56 @@ pub fn price_chesney_yor_cumulative_parisian_and_rainbow<T: Real>(
         monitoring: MonitoringFrequency::Continuous,
     };
     let ko = price_barrier_option(&bs);
-    let win = (T::one() - (s.excursion_window_d / t).powf(2.0)).max_val(T::zero());
-    let kc = T::from_f64(std::f64::consts::PI / 2.0).sqrt() * s.vol_1 * s.excursion_window_d.sqrt();
-    let km = T::from_f64(0.5).sqrt() * s.vol_1 * s.excursion_window_d.sqrt();
-    let shifted_c = if s.is_up_and_out {
-        s.par_barrier * kc.exp()
+    // Shifted-barrier approximation for the two Parisian monitoring rules.
+    let (consec, cumul) = if s.excursion_window_d.val() <= 0. {
+        (ko, ko)
+    } else if s.excursion_window_d.val() >= t.val() {
+        (c1, c1)
     } else {
-        s.par_barrier * (-kc).exp()
+        let win = T::one() - (s.excursion_window_d / t).powf(2.0);
+        let st = s.vol_1 * s.excursion_window_d.sqrt();
+        let kc = st * (std::f64::consts::PI / 2.0).sqrt();
+        let km = st * std::f64::consts::FRAC_1_SQRT_2;
+        let shifted_c = if s.is_up_and_out {
+            s.par_barrier * kc.exp()
+        } else {
+            s.par_barrier * (-kc).exp()
+        };
+        let shifted_m = if s.is_up_and_out {
+            s.par_barrier * km.exp()
+        } else {
+            s.par_barrier * (-km).exp()
+        };
+        let bsc = BarrierOptionSpec {
+            barrier: shifted_c,
+            ..bs
+        };
+        let bsm = BarrierOptionSpec {
+            barrier: shifted_m,
+            ..bs
+        };
+        let consec = c1 - win * (c1 - price_barrier_option(&bsc));
+        let cumul = c1 - win * (c1 - price_barrier_option(&bsm));
+        (consec, cumul)
     };
-    let shifted_m = if s.is_up_and_out {
-        s.par_barrier * km.exp()
-    } else {
-        s.par_barrier * (-km).exp()
+    let rainbow = |kind| {
+        StulzRainbowEngine::price(
+            s.spot_1,
+            s.spot_2,
+            s.strike,
+            s.risk_free_rate,
+            s.div_1,
+            s.div_2,
+            s.vol_1,
+            s.vol_2,
+            s.correlation,
+            t,
+            kind,
+        )
     };
-    let bsc = BarrierOptionSpec {
-        barrier: shifted_c,
-        ..bs
-    };
-    let bsm = BarrierOptionSpec {
-        barrier: shifted_m,
-        ..bs
-    };
-    let consec = c1 - win * (c1 - price_barrier_option(&bsc));
-    let cumul = c1 - win * (c1 - price_barrier_option(&bsm));
-    let sx = (s.vol_1 * s.vol_1 + s.vol_2 * s.vol_2
-        - T::from_f64(2.0) * s.correlation * s.vol_1 * s.vol_2)
-        .max_val(T::from_f64(1e-10))
-        .sqrt();
-    let r1 = (s.vol_1 - s.correlation * s.vol_2) / sx;
-    let r2 = (s.vol_2 - s.correlation * s.vol_1) / sx;
-    let g1 = ((s.spot_1 / s.strike).ln()
-        + (s.risk_free_rate - s.div_1 + T::from_f64(0.5) * s.vol_1 * s.vol_1) * t)
-        / (s.vol_1 * sqrt_t);
-    let g2 = ((s.spot_2 / s.strike).ln()
-        + (s.risk_free_rate - s.div_2 + T::from_f64(0.5) * s.vol_2 * s.vol_2) * t)
-        / (s.vol_2 * sqrt_t);
-    let g12 = ((s.spot_1 / s.spot_2).ln() + (s.div_2 - s.div_1 - T::from_f64(0.5) * sx * sx) * t)
-        / (sx * sqrt_t);
-    let g21 = ((s.spot_2 / s.spot_1).ln() + (s.div_1 - s.div_2 - T::from_f64(0.5) * sx * sx) * t)
-        / (sx * sqrt_t);
-    let minc = s.spot_1 * df_q1 * bivariate_normal_cdf(g1, g21, -r1)
-        + s.spot_2 * df_q2 * bivariate_normal_cdf(g2, g12, -r2)
-        - s.strike
-            * df_r
-            * bivariate_normal_cdf(g1 - s.vol_1 * sqrt_t, g2 - s.vol_2 * sqrt_t, s.correlation);
-    let maxc_stulz = s.spot_1 * df_q1 * bivariate_normal_cdf(g1, -g21, r1)
-        + s.spot_2 * df_q2 * bivariate_normal_cdf(g2, -g12, r2)
-        - s.strike
-            * df_r
-            * (T::one()
-                - bivariate_normal_cdf(
-                    -g1 + s.vol_1 * sqrt_t,
-                    -g2 + s.vol_2 * sqrt_t,
-                    s.correlation,
-                ));
-    let maxc = maxc_stulz;
-    let f_min = s.spot_1 * df_q1 * g21.norm_cdf() + s.spot_2 * df_q2 * g12.norm_cdf();
-    let putmin = (minc + s.strike * df_r - f_min).max_val(T::zero());
+    let minc = rainbow(RainbowKind::CallOnMin);
+    let maxc = rainbow(RainbowKind::CallOnMax);
+    let putmin = rainbow(RainbowKind::PutOnMin).max_val(T::zero());
     ChesneyYorCumulativeParisianRainbowReport {
         vanilla_call_1: c1,
         vanilla_call_2: c2,
@@ -161,9 +155,9 @@ impl ForwardStartOptionEngine {
         is_call: bool,
     ) -> T {
         let tau = (expiry - reset_time).max_val(T::zero());
-        let f = spot * ((rate - div) * reset_time).exp();
-        black_scholes_price(f, moneyness_alpha * f, vol, tau, rate, div, is_call)
-            * (-rate * reset_time).exp()
+        // The prepaid reset spot carries only the dividend discount.
+        let prepaid = spot * (-div * reset_time).exp();
+        prepaid * black_scholes_price(T::one(), moneyness_alpha, vol, tau, rate, div, is_call)
     }
 }
 
@@ -180,47 +174,87 @@ pub struct CliquetOptionSpec<T: Real = f64> {
     pub global_floor: T,
     pub global_cap: T,
 }
+// Undiscounted collar on X−1 (call) or 1−X (put), X = S_end/S_start.
+// Use the return gap directly so tight caps survive addition to 1.
+pub(super) fn collared_return<T: Real>(
+    growth: T,
+    dt: T,
+    floor: T,
+    cap: T,
+    floor_vol: T,
+    cap_vol: T,
+    is_call: bool,
+) -> T {
+    let forward = growth.exp();
+    let net = growth.exp_m1();
+    let option = |level: T, vol: T| {
+        let strike_shift = if is_call { level } else { -level };
+        black76_with_difference(
+            forward,
+            T::one() + strike_shift,
+            net - strike_shift,
+            vol,
+            dt,
+            is_call,
+        )
+    };
+    if floor_vol.val() == cap_vol.val()
+        && floor_vol.val() > 0.
+        && dt.val() > 0.
+        && floor.val().is_finite()
+        && cap.val().is_finite()
+    {
+        let shift = if is_call { floor } else { -floor };
+        let width = cap - floor;
+        if let Some((mean, _)) = crate::compound::narrow_spread(
+            forward,
+            T::one() + shift,
+            net - shift,
+            width,
+            floor_vol * dt.sqrt(),
+            is_call,
+        ) {
+            let flat = floor + width * mean;
+            // Equal marks may have different skew sensitivities.
+            if cap_vol.has_nonzero_derivative_lanes() || floor_vol.has_nonzero_derivative_lanes() {
+                return flat + (option(cap, floor_vol) - option(cap, cap_vol));
+            }
+            return flat;
+        }
+    }
+    let floored = if floor.val() == f64::NEG_INFINITY || (is_call && floor.val() <= -1.) {
+        if is_call { net } else { -net }
+    } else {
+        floor + option(floor, floor_vol)
+    };
+    if cap.val() == f64::INFINITY || (!is_call && cap.val() >= 1.) {
+        floored
+    } else {
+        floored - option(cap, cap_vol)
+    }
+}
+
 pub struct AnalyticCliquetEngine;
 impl AnalyticCliquetEngine {
+    /// Locally collared returns paid on each reset end date. For a global
+    /// collar and a single maturity payment use [`Self::price_mc_global`].
     pub fn price<T: Real>(s: &CliquetOptionSpec<T>, is_call: bool) -> T {
         let mut v = T::zero();
-        let floor_k = if is_call {
-            T::one() + s.local_floor
-        } else {
-            T::one() - s.local_floor
-        };
-        let cap_k = if is_call {
-            T::one() + s.local_cap
-        } else {
-            T::one() - s.local_cap
-        };
         for w in s.reset_times.windows(2) {
             let dt = T::from_f64(w[1] - w[0]);
             if dt.val() <= 0.0 {
                 continue;
             }
-            let forward_ratio = ((s.rate - s.div) * dt).exp();
-            let df = (-s.rate * T::from_f64(w[1])).exp();
-            let floor = s.local_floor
-                + black_scholes_price(
-                    forward_ratio,
-                    floor_k,
-                    s.vol,
-                    dt,
-                    T::zero(),
-                    T::zero(),
-                    is_call,
-                )
-                - black_scholes_price(
-                    forward_ratio,
-                    cap_k,
-                    s.vol,
-                    dt,
-                    T::zero(),
-                    T::zero(),
-                    is_call,
-                );
-            v += df * floor;
+            let local = collared_return(
+                (s.rate - s.div) * dt,
+                dt,
+                s.local_floor,
+                s.local_cap,
+                s.vol,
+                s.vol,
+                is_call,
+            );
+            v += (-s.rate * w[1]).exp() * local;
         }
         s.notional * v
     }
@@ -234,9 +268,9 @@ impl AnalyticCliquetEngine {
             .reset_times
             .windows(2)
             .map(|w| {
-                let dt = T::from_f64(w[1] - w[0]);
+                let dt = (w[1] - w[0]).max(0.);
                 (
-                    w[1] - w[0],
+                    dt,
                     (s.rate - s.div - s.vol * s.vol * 0.5) * dt,
                     s.vol * dt.sqrt(),
                 )
@@ -246,7 +280,6 @@ impl AnalyticCliquetEngine {
         let df_mat = (-s.rate * maturity).exp();
         let mut sum = T::zero();
         for p in 0..n_paths.max(1) {
-            let mut spot = s.spot;
             let mut total = T::zero();
             for (j, &(dt, drift, vol_sqrt)) in windows.iter().enumerate() {
                 if dt <= 0.0 {
@@ -254,11 +287,8 @@ impl AnalyticCliquetEngine {
                 }
                 let z = rng.normal4(p as u64, j as u32)[0];
                 let diffusion = vol_sqrt * T::from_f64(z);
-                let next = spot * (drift + diffusion).exp();
-                let r = next / spot - T::one();
-                let local = r.max_val(s.local_floor).min_val(s.local_cap);
-                spot = next;
-                total += local;
+                let r = (drift + diffusion).exp_m1();
+                total += r.max_val(s.local_floor).min_val(s.local_cap);
             }
             let payoff = total.max_val(s.global_floor).min_val(s.global_cap);
             let pv = s.notional * df_mat * payoff;
@@ -266,6 +296,124 @@ impl AnalyticCliquetEngine {
         }
         sum / T::from_f64(n_paths.max(1) as f64)
     }
+}
+
+// Square root of an equicorrelation matrix on the mean and orthogonal
+// subspaces. The two singular PSD endpoints have zero loading in one subspace.
+struct MountainShocks<T: Real> {
+    rng: ql_mc::PhiloxRng,
+    raw: Vec<f64>,
+    orthogonal: T,
+    common: T,
+}
+
+impl<T: Real> MountainShocks<T> {
+    fn new(n: usize, rho: T, seed: u64) -> Self {
+        let lower = -1. / (n.max(2) - 1) as f64;
+        let rho = rho.max_val(T::from_f64(lower)).min_val(T::one());
+        Self {
+            rng: ql_mc::PhiloxRng::new(seed),
+            raw: vec![0.; n],
+            orthogonal: if rho.val() >= 1. {
+                T::zero()
+            } else {
+                (T::one() - rho).sqrt()
+            },
+            common: if n > 1 && rho.val() <= lower {
+                T::zero()
+            } else {
+                (T::one() + rho * (n - 1) as f64).sqrt()
+            },
+        }
+    }
+
+    fn draw(&mut self, path: usize, step: usize) -> impl Iterator<Item = T> + '_ {
+        let sign = if path % 2 == 1 { -1. } else { 1. };
+        let n = self.raw.len();
+        let mut mean = 0.;
+        for (i, z) in self.raw.iter_mut().enumerate() {
+            *z = self.rng.normal4((path / 2) as u64, (step * n + i) as u32)[0] * sign;
+            mean += *z;
+        }
+        mean /= n as f64;
+        let (orthogonal, common) = (self.orthogonal, self.common);
+        self.raw
+            .iter()
+            .map(move |&z| orthogonal * (z - mean) + common * mean)
+    }
+}
+
+fn mountain_steps<T: Real>(vols: &[T], divs: &[T], rate: T, dates: &[f64]) -> Vec<Vec<(T, T)>> {
+    let mut previous = 0.;
+    dates
+        .iter()
+        .map(|&date| {
+            let dt = (date - previous).max(0.);
+            previous = previous.max(date);
+            let sqrt_dt = dt.sqrt();
+            vols.iter()
+                .zip(divs)
+                .map(|(&v, &q)| ((rate - q - v * v * 0.5) * dt, v * sqrt_dt))
+                .collect()
+        })
+        .collect()
+}
+
+// Allocate a single observation across the remaining shares. If a softmax
+// allocation exceeds a name's remaining share, exhaust it and redistribute.
+fn lock_himalaya<T: Real>(
+    returns: &[T],
+    available: &mut [T],
+    weights: &mut [T],
+    temperature: f64,
+) -> T {
+    let mut left = T::one();
+    let mut locked = T::zero();
+    while left.val() > 0. {
+        let best = returns
+            .iter()
+            .zip(available.iter())
+            .filter(|(_, a)| a.val() > 0.)
+            .map(|(r, _)| r.val())
+            .fold(f64::NEG_INFINITY, f64::max);
+        if !best.is_finite() {
+            break;
+        }
+        let mut mass = T::zero();
+        for ((w, &r), &a) in weights.iter_mut().zip(returns).zip(available.iter()) {
+            *w = if a.val() <= 0. {
+                T::zero()
+            } else if temperature > 0. {
+                a * ((r - best) / temperature).exp()
+            } else if r.val() == best {
+                a
+            } else {
+                T::zero()
+            };
+            mass += *w;
+        }
+        if mass.val() <= 0. {
+            break;
+        }
+        if mass.val() < left.val() {
+            // At least the best name is saturated.
+            for (&r, a) in returns.iter().zip(available.iter_mut()) {
+                if r.val() == best && a.val() > 0. {
+                    locked += *a * r;
+                    left -= *a;
+                    *a = T::zero();
+                }
+            }
+        } else {
+            for ((&r, &w), a) in returns.iter().zip(weights.iter()).zip(available.iter_mut()) {
+                let allocation = left * (w / mass);
+                locked += allocation * r;
+                *a -= allocation;
+            }
+            break;
+        }
+    }
+    locked
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -278,102 +426,58 @@ pub struct HimalayaOptionSpec<T: Real = f64> {
     pub observation_times: Vec<f64>,
     pub strike: T,
     pub notional: T,
+    /// Soft selection temperature. Zero selects the best remaining performance,
+    /// splitting exact ties by remaining share.
     pub temperature: f64,
 }
 
+/// Lock one relative return on each fixing, up to the number of names.
+/// A name can contribute at most one unit across the entire schedule.
 pub fn price_himalaya_option_mc_ad<T: Real>(
     s: &HimalayaOptionSpec<T>,
     n_paths: usize,
     seed: u64,
 ) -> T {
-    let m = s
-        .spots
-        .len()
-        .min(s.vols.len())
-        .min(s.div_yields.len())
-        .min(s.observation_times.len());
+    let n = s.spots.len().min(s.vols.len()).min(s.div_yields.len());
+    let m = n.min(s.observation_times.len());
     if m == 0 {
         return T::zero();
     }
     let paths = n_paths.max(2);
-    let rho_min = -1.0 / (m.max(2) as f64 - 1.0) + 1e-4;
-    let rho = s
-        .correlation
-        .max_val(T::from_f64(rho_min))
-        .min_val(T::from_f64(0.95));
-    let b_orth = (T::one() - rho).max_val(T::from_f64(1e-12)).sqrt();
-    let a_comm = (T::one() + rho * (m as f64 - 1.0))
-        .max_val(T::from_f64(1e-12))
-        .sqrt();
-    let temp = s.temperature.max(1e-3);
-    let t_end = s.observation_times[m - 1].max(0.0);
-    let df = (-s.rate * t_end).exp();
-    let mut drift_asset = vec![T::zero(); m * m];
-    let mut vol_sqrt_asset = vec![T::zero(); m * m];
-    let mut prev_schedule_t = 0.0;
-    for step in 0..m {
-        let t_now = s.observation_times[step].max(prev_schedule_t);
-        let dt = (t_now - prev_schedule_t).max(1e-8);
-        let sqrt_dt = dt.sqrt();
-        for i in 0..m {
-            let v = s.vols[i];
-            drift_asset[step * m + i] = (s.rate - s.div_yields[i] - v * v * 0.5) * dt;
-            vol_sqrt_asset[step * m + i] = v * sqrt_dt;
-        }
-        prev_schedule_t = t_now;
-    }
-    let rng = ql_mc::PhiloxRng::new(seed);
+    let df = (-s.rate * s.observation_times[m - 1].max(0.)).exp();
+    let terms = mountain_steps(
+        &s.vols[..n],
+        &s.div_yields[..n],
+        s.rate,
+        &s.observation_times[..m],
+    );
+    let mut shocks = MountainShocks::new(n, s.correlation, seed);
     let mut sum = T::zero();
-    let mut cur = vec![T::one(); m];
-    let mut avail = vec![T::zero(); m];
-    let mut z_raw = vec![0.0; m];
-    let mut rets = vec![T::zero(); m];
-    let mut weights = vec![T::zero(); m];
-    for pth in 0..paths {
-        let anti = pth % 2 == 1;
-        let id = (pth / 2) as u64;
-        cur.fill(T::one());
-        avail.fill(T::one());
-        let mut locked_sum = T::zero();
-        for step in 0..m {
-            let sgn = if anti { -1.0 } else { 1.0 };
-            let mut z_mean = 0.0;
-            for (i, z_slot) in z_raw.iter_mut().enumerate().take(m) {
-                let zi = rng.normal4(id, (step * m + i) as u32)[0] * sgn;
-                *z_slot = zi;
-                z_mean += zi;
+    let mut ratios = vec![T::one(); n];
+    let mut available = vec![T::one(); n];
+    let mut returns = vec![T::zero(); n];
+    let mut weights = vec![T::zero(); n];
+    for path in 0..paths {
+        ratios.fill(T::one());
+        available.fill(T::one());
+        let mut locked = T::zero();
+        for (step, increments) in terms.iter().enumerate() {
+            for (i, z) in shocks.draw(path, step).enumerate() {
+                let (mu, sigma) = increments[i];
+                ratios[i] *= (mu + sigma * z).exp();
+                returns[i] = ratios[i] - T::one();
             }
-            z_mean /= m as f64;
-            for (i, &zi) in z_raw.iter().enumerate().take(m) {
-                let dw = b_orth * (zi - z_mean) + a_comm * z_mean;
-                cur[i] *= (drift_asset[step * m + i] + vol_sqrt_asset[step * m + i] * dw).exp();
+            if step + 1 == n {
+                // All remaining shares must be selected on the final fixing.
+                for (&a, &r) in available.iter().zip(&returns) {
+                    locked += a * r;
+                }
+            } else {
+                locked += lock_himalaya(&returns, &mut available, &mut weights, s.temperature);
             }
-            for (i, ret) in rets.iter_mut().enumerate() {
-                *ret = cur[i] - T::one();
-            }
-            let r_max = rets
-                .iter()
-                .map(|r| r.val())
-                .fold(f64::NEG_INFINITY, f64::max);
-            let mut w_sum = T::zero();
-            for i in 0..m {
-                let w = avail[i] * ((rets[i] - r_max) / temp).exp();
-                weights[i] = w;
-                w_sum += w;
-            }
-            let w_denom = w_sum.max_val(T::from_f64(1e-14));
-            let mut r_star = T::zero();
-            for i in 0..m {
-                let p_i = weights[i] / w_denom;
-                r_star += p_i * rets[i];
-                avail[i] = (avail[i] * (T::one() - p_i)).max_val(T::from_f64(1e-8));
-            }
-            locked_sum += r_star;
         }
-        let avg_ret = locked_sum / m as f64;
-        let diff = avg_ret - s.strike;
-        let payoff = (diff + (diff * diff + 1e-8).sqrt()) * 0.5;
-        sum += payoff;
+        let diff = locked / m as f64 - s.strike;
+        sum += smooth_positive_part(diff, 1e-4).0;
     }
     (sum * s.notional * df) / T::from_f64(paths as f64)
 }
@@ -403,13 +507,13 @@ pub fn price_napoleon_option_mc_ad<T: Real>(
         return T::zero();
     }
     let paths = n_paths.max(2);
-    let temp = s.temperature.max(1e-3);
+    let temp = s.temperature;
     let t_end = s.reset_times[m].max(0.0);
     let df = (-s.rate * t_end).exp();
     let mut drift_dt = vec![T::zero(); m];
     let mut vol_sqrt_dt = vec![0.0; m];
     for j in 0..m {
-        let dt = (s.reset_times[j + 1] - s.reset_times[j]).max(1e-8);
+        let dt = (s.reset_times[j + 1] - s.reset_times[j]).max(0.);
         drift_dt[j] = (s.rate - s.div_yield - s.vol * s.vol * 0.5) * dt;
         vol_sqrt_dt[j] = dt.sqrt();
     }
@@ -422,19 +526,23 @@ pub fn price_napoleon_option_mc_ad<T: Real>(
         let sgn = if anti { -1.0 } else { 1.0 };
         for j in 0..m {
             let z = rng.normal4(id, j as u32)[0] * sgn;
-            let r_j = (drift_dt[j] + s.vol * (vol_sqrt_dt[j] * z)).exp() - T::one();
+            let r_j = (drift_dt[j] + s.vol * (vol_sqrt_dt[j] * z)).exp_m1();
             let clipped = r_j.max_val(s.local_floor).min_val(s.local_cap);
             r_vec[j] = clipped;
         }
         let r_min_val = r_vec.iter().map(|r| r.val()).fold(f64::INFINITY, f64::min);
-        let mut lse = T::zero();
-        for &r in &r_vec {
-            lse += (-(r - r_min_val) / temp).exp();
-        }
-        let soft_min = T::from_f64(r_min_val) - (lse / m as f64).ln() * temp;
+        let soft_min = if temp > 0. {
+            let mut lse = T::zero();
+            for &r in &r_vec {
+                lse += (-(r - r_min_val) / temp).exp();
+            }
+            T::from_f64(r_min_val) - (lse / m as f64).ln() * temp
+        } else {
+            r_vec.iter().copied().fold(r_vec[0], T::min_val)
+        };
         let raw_coupon = s.fixed_coupon + soft_min;
         let diff = raw_coupon - s.global_floor;
-        let coupon = s.global_floor + (diff + (diff * diff + 1e-8).sqrt()) * 0.5;
+        let coupon = s.global_floor + smooth_positive_part(diff, 1e-4).0;
         sum += coupon;
     }
     (sum * s.notional * df) / T::from_f64(paths as f64)
@@ -463,22 +571,15 @@ pub fn price_everest_option_mc_ad<T: Real>(s: &EverestOptionSpec<T>, paths: usiz
         return T::zero();
     }
     let n_paths = paths.max(2);
-    let t = s.expiry.max_val(T::from_f64(1e-8));
+    if s.expiry.val() <= 0. {
+        return s.notional * smooth_positive_part(T::one() - s.strike, 1e-4).0;
+    }
+    let t = s.expiry;
     let sqrt_t = t.sqrt();
     let df = (-s.rate * t).exp();
-    let rho_min = -1.0 / (m.max(2) as f64 - 1.0) + 1e-4;
-    let rho = s
-        .correlation
-        .max_val(T::from_f64(rho_min))
-        .min_val(T::from_f64(0.99));
-    let b_orth = (T::one() - rho).max_val(T::from_f64(1e-12)).sqrt();
-    let a_comm = (T::one() + rho * (m as f64 - 1.0))
-        .max_val(T::from_f64(1e-12))
-        .sqrt();
-    let tau = s.tau_temp.max_val(T::from_f64(1e-3));
-    let rng = ql_mc::PhiloxRng::new(0xE7E2_E570_u64);
+    let tau = s.tau_temp;
+    let mut shocks = MountainShocks::new(m, s.correlation, 0xE7E2_E570_u64);
     let mut sum = T::zero();
-    let mut z_raw = vec![0.0; m];
     let mut rets = vec![T::zero(); m];
     // Each asset's Everest relative performance is S_i(T) / S_i(0), independent of S_i(0) > 0.
     let drift_t: Vec<T> = s
@@ -490,19 +591,8 @@ pub fn price_everest_option_mc_ad<T: Real>(s: &EverestOptionSpec<T>, paths: usiz
     let vol_sqrt_t: Vec<T> = s.vols.iter().take(m).map(|&v| v * sqrt_t).collect();
 
     for pth in 0..n_paths {
-        let anti = pth % 2 == 1;
-        let id = (pth / 2) as u64;
-        let sgn = if anti { -1.0 } else { 1.0 };
-        let mut z_mean = 0.0;
-        for (i, slot) in z_raw.iter_mut().enumerate().take(m) {
-            let zi = rng.normal4(id, i as u32)[0] * sgn;
-            *slot = zi;
-            z_mean += zi;
-        }
-        z_mean /= m as f64;
         let mut r_min = f64::INFINITY;
-        for (i, &zi) in z_raw.iter().enumerate().take(m) {
-            let dw = b_orth * (zi - z_mean) + a_comm * z_mean;
+        for (i, dw) in shocks.draw(pth, 0).enumerate() {
             let r_i = (drift_t[i] + vol_sqrt_t[i] * dw).exp();
             r_min = r_min.min(r_i.val());
             rets[i] = r_i;
@@ -510,14 +600,19 @@ pub fn price_everest_option_mc_ad<T: Real>(s: &EverestOptionSpec<T>, paths: usiz
         let mut w_sum = T::zero();
         let mut rw_sum = T::zero();
         for &r_i in &rets {
-            let w_i = (-(r_i - r_min) / tau).exp();
+            let w_i = if tau.val() > 0. {
+                (-(r_i - r_min) / tau).exp()
+            } else if r_i.val() == r_min {
+                T::one()
+            } else {
+                T::zero()
+            };
             w_sum += w_i;
             rw_sum += w_i * r_i;
         }
-        let r_worst = rw_sum / w_sum.max_val(T::from_f64(1e-12));
+        let r_worst = rw_sum / w_sum;
         let diff = r_worst - s.strike;
-        let pay = (diff + (diff * diff + T::from_f64(1e-8)).sqrt()) * 0.5;
-        sum += pay;
+        sum += smooth_positive_part(diff, 1e-4).0;
     }
     (sum * s.notional * df) / T::from_f64(n_paths as f64)
 }
@@ -538,50 +633,21 @@ pub struct AtlasOptionSpec<T: Real = f64> {
 
 pub fn price_atlas_option_mc_ad<T: Real>(s: &AtlasOptionSpec<T>, n_paths: usize, seed: u64) -> T {
     let m = s.spots.len().min(s.vols.len()).min(s.div_yields.len());
-    if m == 0 || s.remove_best + s.remove_worst >= m {
+    if m == 0 || s.remove_best.saturating_add(s.remove_worst) >= m {
         return T::zero();
     }
     let kept = m - s.remove_best - s.remove_worst;
     let paths = n_paths.max(2);
-    let t = s.expiry.max(1e-8);
-    let sqrt_t = t.sqrt();
+    let t = s.expiry.max(0.);
     let df = (-s.rate * t).exp();
-    let rho_min = -1.0 / (m.max(2) as f64 - 1.0) + 1e-4;
-    let rho = s
-        .correlation
-        .max_val(T::from_f64(rho_min))
-        .min_val(T::from_f64(0.95));
-    let b_orth = (T::one() - rho).max_val(T::from_f64(1e-12)).sqrt();
-    let a_comm = (T::one() + rho * (m as f64 - 1.0))
-        .max_val(T::from_f64(1e-12))
-        .sqrt();
-
-    let rng = ql_mc::PhiloxRng::new(seed);
+    let mut shocks = MountainShocks::new(m, s.correlation, seed);
     let mut sum = T::zero();
-    let mut z_raw = vec![0.0; m];
     let mut perf = vec![(0.0, T::zero()); m];
-    let drift_t: Vec<T> = s
-        .vols
-        .iter()
-        .zip(s.div_yields.iter())
-        .take(m)
-        .map(|(&v, &q)| (s.rate - q - v * v * 0.5) * t)
-        .collect();
-    let vol_sqrt_t: Vec<T> = s.vols.iter().take(m).map(|&v| v * sqrt_t).collect();
+    let terms = mountain_steps(&s.vols[..m], &s.div_yields[..m], s.rate, &[t]);
     for pth in 0..paths {
-        let anti = pth % 2 == 1;
-        let id = (pth / 2) as u64;
-        let sgn = if anti { -1.0 } else { 1.0 };
-        let mut z_mean = 0.0;
-        for (i, slot) in z_raw.iter_mut().enumerate().take(m) {
-            let zi = rng.normal4(id, i as u32)[0] * sgn;
-            *slot = zi;
-            z_mean += zi;
-        }
-        z_mean /= m as f64;
-        for (i, &zi) in z_raw.iter().enumerate().take(m) {
-            let dw = b_orth * (zi - z_mean) + a_comm * z_mean;
-            let ret_i = (drift_t[i] + vol_sqrt_t[i] * dw).exp() - T::one();
+        for (i, dw) in shocks.draw(pth, 0).enumerate() {
+            let (mu, sigma) = terms[0][i];
+            let ret_i = (mu + sigma * dw).exp_m1();
             perf[i] = (ret_i.val(), ret_i);
         }
         perf.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -591,8 +657,7 @@ pub fn price_atlas_option_mc_ad<T: Real>(s: &AtlasOptionSpec<T>, n_paths: usize,
         }
         avg_kept /= T::from_f64(kept as f64);
         let diff = avg_kept - s.strike;
-        let payoff = (diff + (diff * diff + 1e-8).sqrt()) * 0.5;
-        sum += payoff;
+        sum += smooth_positive_part(diff, 1e-4).0;
     }
     (sum * s.notional * df) / T::from_f64(paths as f64)
 }
@@ -622,62 +687,31 @@ pub fn price_altiplano_option_mc_ad<T: Real>(
         return T::zero();
     }
     let paths = n_paths.max(2);
-    let rho_min = -1.0 / (m.max(2) as f64 - 1.0) + 1e-4;
-    let rho = s
-        .correlation
-        .max_val(T::from_f64(rho_min))
-        .min_val(T::from_f64(0.95));
-    let b_orth = (T::one() - rho).max_val(T::from_f64(1e-12)).sqrt();
-    let a_comm = (T::one() + rho * (m as f64 - 1.0))
-        .max_val(T::from_f64(1e-12))
-        .sqrt();
-    let eps = T::from_f64(s.smoothing_eps.max(1e-3));
-    let t_end = s.observation_times.last().copied().unwrap_or(1.0).max(0.0);
+    let t_end = s.observation_times.last().copied().unwrap_or(0.).max(0.0);
     let df = (-s.rate * t_end).exp();
-    let rng = ql_mc::PhiloxRng::new(seed);
+    let mut shocks = MountainShocks::new(m, s.correlation, seed);
     let mut sum = T::zero();
     let mut ratios = vec![T::one(); m];
-    let mut z_raw = vec![0.0; m];
-    let mut drift_asset = vec![T::zero(); s.observation_times.len() * m];
-    let mut vol_sqrt_asset = vec![T::zero(); s.observation_times.len() * m];
-    let mut prev_t = 0.0;
-    for (step, &t_now) in s.observation_times.iter().enumerate() {
-        let dt = (t_now - prev_t).max(1e-8);
-        let sqrt_dt = dt.sqrt();
-        for i in 0..m {
-            let v = s.vols[i];
-            drift_asset[step * m + i] = (s.rate - s.div_yields[i] - v * v * 0.5) * dt;
-            vol_sqrt_asset[step * m + i] = v * sqrt_dt;
-        }
-        prev_t = t_now.max(prev_t);
-    }
-    let eps_sq = eps * eps;
-
+    let terms = mountain_steps(
+        &s.vols[..m],
+        &s.div_yields[..m],
+        s.rate,
+        &s.observation_times,
+    );
     for pth in 0..paths {
-        let anti = pth % 2 == 1;
-        let id = (pth / 2) as u64;
-        let sgn = if anti { -1.0 } else { 1.0 };
         ratios.fill(T::one());
         let mut no_breach = T::one();
-        for (step, &_t_now) in s.observation_times.iter().enumerate() {
-            let mut z_mean = 0.0;
-            for (i, slot) in z_raw.iter_mut().enumerate().take(m) {
-                let zi = rng.normal4(id, (step * m + i) as u32)[0] * sgn;
-                *slot = zi;
-                z_mean += zi;
-            }
-            z_mean /= m as f64;
-            for (i, &zi) in z_raw.iter().enumerate().take(m) {
-                let dw = b_orth * (zi - z_mean) + a_comm * z_mean;
-                ratios[i] *= (drift_asset[step * m + i] + vol_sqrt_asset[step * m + i] * dw).exp();
+        for (step, increments) in terms.iter().enumerate() {
+            for (i, dw) in shocks.draw(pth, step).enumerate() {
+                let (mu, sigma) = increments[i];
+                ratios[i] *= (mu + sigma * dw).exp();
                 let dist = ratios[i] - s.coupon_barrier_ratio;
-                let w_ok = T::from_f64(0.5) * (T::one() + dist / (dist * dist + eps_sq).sqrt());
-                no_breach *= w_ok;
+                no_breach *= smooth_positive_part(dist, s.smoothing_eps.max(1e-3)).1;
             }
         }
         let avg_ratio = ratios.iter().copied().fold(T::zero(), |a, b| a + b) / (m as f64);
         let diff = avg_ratio - s.vanilla_strike;
-        let call_payoff = (diff + (diff * diff + 1e-8).sqrt()) * 0.5;
+        let call_payoff = smooth_positive_part(diff, 1e-4).0;
         let payoff = no_breach * s.fixed_coupon + (T::one() - no_breach) * call_payoff;
         sum += payoff;
     }
@@ -877,82 +911,64 @@ pub struct TurnbullWakemanArithmeticAsianReport<T: Real = f64> {
     pub asian_call_spot_delta: T,
 }
 
+// Integrate Cov(S_s,S_t) on the ordered triangle with sigma² T
+// factored out. This also covers zero carry and zero variance.
+fn continuous_average_moments<T: Real>(x: T, w: T) -> (T, T) {
+    use ql_math::ou_moments::decay_ratio;
+    let m = decay_ratio(-x);
+    let mut covariance = T::zero();
+    let rule = ql_math::quadrature::gauss_legendre(16);
+    for (&z, &p) in rule.nodes().iter().zip(rule.weights()) {
+        let s = (z + 1.) * 0.5;
+        let f = (x * s).exp();
+        let remaining = f * decay_ratio(-x * (1. - s)) * (1. - s);
+        covariance += f * remaining * p * (decay_ratio(-w * s) * s);
+    }
+    (m, covariance / (m * m))
+}
+
+/// Continuous arithmetic average from valuation through expiry. The forward
+/// and effective volatility are Turnbull–Wakeman moment diagnostics. The
+/// legacy price and delta fields use Večer's PDE throughout, since the
+/// truncated Edgeworth correction can exceed the value of the average.
 pub fn evaluate_turnbull_wakeman_edgeworth_arithmetic_asian_option<T: Real>(
     spec: &TurnbullWakemanArithmeticAsianSpec<T>,
 ) -> TurnbullWakemanArithmeticAsianReport<T> {
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
-    let k = spec.strike_price_k.max_val(T::from_f64(1.0));
+    use ql_ad::Jet1;
+    let spot = spec.spot_price_s0;
+    let k = spec.strike_price_k;
     let r = spec.risk_free_rate_r;
     let q = spec.dividend_yield_q;
-    let sig = spec.volatility_sigma.max_val(T::from_f64(0.02));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-
-    let b = (r - q).max_val(T::from_f64(0.005));
-    let var = sig * sig;
-    let bt = b * t;
-    let e_bt = bt.exp();
-
-    // Exact continuous first and second moments of (1/T) * int_0^T (S_u / S_0) du:
-    let m1_ratio = (e_bt - T::one()) / bt;
-    let bpv = b + var;
-    let twobpv = T::from_f64(2.0) * b + var;
-    let t2 = t * t;
-    let m2_ratio = (T::from_f64(2.0) * (twobpv * t).exp()) / (bpv * twobpv * t2)
-        + (T::from_f64(2.0) / (b * t2)) * (T::one() / twobpv - e_bt / bpv);
-
-    let f_arith = s0 * m1_ratio;
-    let var_tw = ((m2_ratio / (m1_ratio * m1_ratio)).max_val(T::from_f64(1.0001))).ln() / t;
-    let sig_tw = var_tw.sqrt();
-
-    let sqrt_t = t.sqrt();
-    let df_r = (-r * t).exp();
-
-    // Exact continuous third moment M3 of (1/T) * int_0^T (S_u / S_0) du:
-    let a1 = b + T::from_f64(2.0) * var;
-    let a2 = bpv;
-    let a12 = a1 + a2;
-    let a123 = a12 + b;
-    let a23 = twobpv;
-    let int_123 = (((a123 * t).exp() - T::one()) / a123 - (e_bt - T::one()) / b) / a12;
-    let int_23 = (((a23 * t).exp() - T::one()) / a23 - (e_bt - T::one()) / b) / a2;
-    let m3_ratio = (T::from_f64(6.0) / (t2 * t * a1)) * (int_123 - int_23);
-    let m3_ln_ratio = (m2_ratio * m2_ratio * m2_ratio) / (m1_ratio * m1_ratio * m1_ratio);
-    let dk3 = s0 * s0 * s0 * (m3_ratio - m3_ln_ratio);
-
-    let std_tw = sig_tw * sqrt_t;
-    let d1_tw = ((f_arith / k).ln() + T::from_f64(0.5) * var_tw * t) / std_tw;
-    let d2_tw = d1_tw - std_tw;
-    let c_ln = df_r * (f_arith * norm_cdf(d1_tw) - k * norm_cdf(d2_tw));
-    let edgeworth_adj = df_r
-        * (dk3 / T::from_f64(6.0))
-        * (norm_pdf(d2_tw) / (k * k * std_tw))
-        * (T::one() - d2_tw / std_tw);
-    let c_tw = c_ln + edgeworth_adj;
-
-    // Kemna & Vorst (1990) exact continuous geometric Asian call benchmark:
-    let sig_g = sig / T::from_f64(3.0).sqrt();
-    let b_g = T::from_f64(0.5) * (b - var / T::from_f64(6.0));
-    let f_geom = s0 * (b_g * t).exp();
-    let std_g = sig_g * sqrt_t;
-    let d1_g = ((f_geom / k).ln() + T::from_f64(0.5) * sig_g * sig_g * t) / std_g;
-    let d2_g = d1_g - std_g;
-    let c_kv = df_r * (f_geom * norm_cdf(d1_g) - k * norm_cdf(d2_g));
-
-    let spread = c_tw - c_kv;
-    let d2_over_std = d2_tw / std_tw;
-    let d_edgeworth_ds0 = df_r
-        * (s0 * s0 * (m3_ratio - m3_ln_ratio) / T::from_f64(6.0))
-        * (norm_pdf(d2_tw) / (k * k * std_tw))
-        * ((T::from_f64(3.0) - d2_over_std) * (T::one() - d2_over_std)
-            - T::one() / (std_tw * std_tw));
-    let delta = df_r * m1_ratio * norm_cdf(d1_tw) + d_edgeworth_ds0;
-
+    let sig = spec.volatility_sigma;
+    let t = spec.maturity_years_t;
+    let x = (r - q) * t;
+    let w = sig * t * sig;
+    let (m, factor) = continuous_average_moments(x, w);
+    let fwd = spot * m;
+    let sigma_tw = sig * (factor * ql_math::ou_moments::log_ratio(factor * w)).sqrt();
+    let c = Jet1::<T>::constant;
+    let (call, delta) = match ql_mc::ql_pde::price_vecer_continuous_call(
+        Jet1::variable(spot),
+        c(k),
+        c(r),
+        c(q),
+        c(sig),
+        c(t),
+    ) {
+        Ok(price) if (sig.val() == 0. || t.val() == 0.) && fwd.val() == k.val() => {
+            (price.v, (-r * t).exp() * m * 0.5)
+        }
+        Ok(price) => (price.v, price.dv),
+        Err(_) => (T::from_f64(f64::NAN), T::from_f64(f64::NAN)),
+    };
+    let geometric =
+        crate::price_geometric_asian_continuous(spot, k, r, q, sig, t, OptionType::Call);
     TurnbullWakemanArithmeticAsianReport {
-        arithmetic_average_forward_m1: f_arith,
-        turnbull_wakeman_effective_volatility: sig_tw,
-        turnbull_wakeman_arithmetic_call_value: c_tw,
-        kemna_vorst_geometric_call_value: c_kv,
-        arithmetic_over_geometric_dispersion_spread: spread,
+        arithmetic_average_forward_m1: fwd,
+        turnbull_wakeman_effective_volatility: sigma_tw,
+        turnbull_wakeman_arithmetic_call_value: call,
+        kemna_vorst_geometric_call_value: geometric,
+        arithmetic_over_geometric_dispersion_spread: call - geometric,
         asian_call_spot_delta: delta,
     }
 }
@@ -994,73 +1010,23 @@ pub struct ConzeViswanathanLookbackAnalytics<T: Real> {
     pub discrete_floating_lookback_call_price: T,
 }
 
-fn conze_viswanathan_lookback_extremum_mod_floating_lookback_call_inner<T: Real>(
-    s0: T,
-    m_min: T,
-    r: T,
-    q: T,
-    sig: T,
-    t: T,
-) -> (T, T) {
-    let sig2 = sig * sig;
-    let v_sqrt = sig * t.sqrt();
-    let b = (r - q).max_val(T::from_f64(1e-4));
-
-    let a1 = ((s0 / m_min).ln() + (b + T::from_f64(0.5) * sig2) * t) / v_sqrt;
-    let a2 = a1 - v_sqrt;
-    let a3 = ((s0 / m_min).ln() + (-b + T::from_f64(0.5) * sig2) * t) / v_sqrt;
-
-    let df_r = (-r * t).exp();
-    let df_q = (-q * t).exp();
-
-    let vanilla_part = s0 * df_q * norm_cdf(a1) - m_min * df_r * norm_cdf(a2);
-    let power_term = (s0 / m_min).pow(-T::from_f64(2.0) * b / sig2);
-    let reflection_bonus = s0
-        * df_r
-        * (sig2 / (T::from_f64(2.0) * b))
-        * (power_term * norm_cdf(-a3) - (b * t).exp() * norm_cdf(-a1));
-
-    (vanilla_part + reflection_bonus, reflection_bonus)
-}
-
 /// Evaluates the Conze & Viswanathan (1991) / Goldman, Sosin & Gatto (1979) floating-strike
 /// lookback call price and Broadie, Glasserman & Kou (1999) / Haug (2007, Ch. 4.15.5) discrete
 /// monitoring correction.
 pub fn evaluate_conze_viswanathan_floating_and_fixed_lookback_extremum_option<T: Real>(
     spec: &ConzeViswanathanLookbackSpec<T>,
 ) -> ConzeViswanathanLookbackAnalytics<T> {
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1e-4));
-    let s_min = spec
-        .observed_running_minimum_s_min
-        .max_val(T::from_f64(1e-4))
-        .min_val(s0 * T::from_f64(0.99));
-    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-4));
-    let t = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-    let m_steps = spec.discrete_monitoring_steps_m.max_val(T::one());
-
-    let (c_cont, bonus_cont) = conze_viswanathan_lookback_extremum_mod_floating_lookback_call_inner(
-        s0,
-        s_min,
-        spec.risk_free_rate_r,
-        spec.dividend_yield_q,
-        sig,
-        t,
-    );
-
-    // Broadie-Glasserman-Kou (1999) / Cheuk-Vorst (1997) continuity shift beta = -zeta(1/2)/sqrt(2*pi)
-    let beta_bgk = T::from_f64(0.582_597_157_939_010_7);
-    let shift = (beta_bgk * sig * (t / m_steps).sqrt()).exp();
-    let s_min_adj = (s_min * shift).min_val(s0 * T::from_f64(0.999));
-
-    let (c_shifted, _) = conze_viswanathan_lookback_extremum_mod_floating_lookback_call_inner(
-        s0,
-        s_min_adj,
-        spec.risk_free_rate_r,
-        spec.dividend_yield_q,
-        sig,
-        t,
-    );
-    let c_discrete = c_shifted / shift;
+    let s0 = spec.spot_price_s0;
+    let s_min = spec.observed_running_minimum_s_min.min_val(s0);
+    let r = spec.risk_free_rate_r;
+    let q = spec.dividend_yield_q;
+    let sig = spec.volatility_sigma;
+    let t = spec.maturity_years_t;
+    let c_cont = price_floating_lookback_continuous(s0, s_min, r, q, sig, t, OptionType::Call);
+    let bonus_cont = c_cont - black_scholes_price(s0, s_min, sig, t, r, q, true);
+    let shift = discrete_shift(sig, t, spec.discrete_monitoring_steps_m);
+    let s_min_adj = s_min * shift.deflator();
+    let c_discrete = floating_lookback_with_shift(s0, s_min, r, q, sig, t, OptionType::Call, shift);
 
     ConzeViswanathanLookbackAnalytics {
         continuity_adjusted_minimum_s_min: s_min_adj,
@@ -1141,24 +1107,22 @@ pub fn evaluate_carr_lee_corridor_conditional_variance_swap<T: Real>(
     }
 }
 
-/// Input specification for the Broadie & Yamamoto (2003, *Management Science*
-/// 49(8), "Application of the Fast Gauss Transform to Option Pricing") Fast
-/// Gauss-Transform Discrete Asian & Cliquet Convexity engine.
+/// Discrete arithmetic call with M equally spaced observations after inception.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BroadieYamamotoFastGaussDiscreteAsianSpec<T: Real> {
     /// Spot price $S_0 > 0$.
     pub spot_price_s0: T,
-    /// Strike price $K > 0$.
+    /// Strike price $K \ge 0$.
     pub strike_price_k: T,
     /// Risk-free interest rate $r$.
     pub risk_free_rate_r: T,
     /// Continuous dividend yield $q$.
     pub dividend_yield_q: T,
-    /// Black-Scholes volatility $\sigma > 0$.
+    /// Black-Scholes volatility $\sigma \ge 0$.
     pub volatility_sigma: T,
-    /// Number of discrete monitoring dates $M \ge 2$.
+    /// Number of discrete monitoring dates $M \ge 1$.
     pub discrete_fixings_m: T,
-    /// Option maturity in years $T > 0$.
+    /// Option maturity in years $T \ge 0$.
     pub maturity_years_t: T,
 }
 
@@ -1167,63 +1131,100 @@ pub struct BroadieYamamotoFastGaussDiscreteAsianSpec<T: Real> {
 pub struct BroadieYamamotoFastGaussDiscreteAsianAnalytics<T: Real> {
     /// Expected discrete arithmetic average forward price $M_1$.
     pub discrete_average_forward_mean: T,
-    /// Effective discrete-monitoring log-volatility $\sqrt{V_{\text{disc}}}$.
+    /// Standard deviation of the log geometric average.
     pub effective_discrete_asian_volatility: T,
-    /// Fast Gauss Transform Hermite 3rd-order kernel curvature adjustment $\Delta_{\text{FGT}}$.
+    /// Discounted conditional residual correction over Jensen’s lower bound.
     pub fgt_hermite_kernel_curvature_adjustment: T,
     /// Discounted discrete Asian call option fair value $C_{\text{BY}}$.
     pub fast_gauss_discrete_asian_call: T,
 }
 
-/// Evaluates the Broadie & Yamamoto (2003, *Management Science* 49(8)) Fast
-/// Gauss Transform Hermite kernel expansion for a discrete arithmetic Asian option.
+fn discrete_asian_terms<T: Real>([s, k, r, q, v, t]: [T; 6], n: T) -> Option<usize> {
+    let count = n.val();
+    ([s, k, r, q, v, t, n].iter().all(Real::all_lanes_finite)
+        && s.val() > 0.
+        && k.val() >= 0.
+        && v.val() >= 0.
+        && t.val() >= 0.
+        && !n.has_nonzero_derivative_lanes()
+        && count.fract() == 0.
+        && (1. ..=crate::choi_basket::MAX_CHOI_DIM as f64).contains(&count))
+    .then_some(count as usize)
+}
+
+fn discrete_asian<T: Real>(
+    [spot, strike, risk_free_rate, dividend_yield, vol, t]: [T; 6],
+    n: usize,
+) -> crate::CurranRogersShiArithmeticAsianSpec<T> {
+    crate::CurranRogersShiArithmeticAsianSpec {
+        spot,
+        strike,
+        risk_free_rate,
+        dividend_yield,
+        vol,
+        fixing_times: (1..=n).map(|j| t * (j as f64 / n as f64)).collect(),
+    }
+}
+
+// Evaluate the conditioning grid and any quadrature trials off the caller's tape.
+fn asian_jet<T: Real, const N: usize, const M: usize>(
+    inputs: [T; N],
+    eval: impl FnOnce([ql_ad::Dual2<N>; N]) -> [ql_ad::Dual2<N>; M],
+) -> Option<[T; M]> {
+    if !inputs.iter().any(|x| x.shares_recorded_node(x)) || T::derivative_order() > 2 {
+        return None;
+    }
+    let w = ql_ad::ScaledJetCoeff::from_f64;
+    let vars = std::array::from_fn(|i| ql_ad::Dual2::variable(inputs[i].val(), i));
+    Some(eval(vars).map(|v| T::lift_jet2_fn(&inputs, v.val, |i| w(v.d1[i]), |i, j| w(v.d2[i][j]))))
+}
+
+fn discrete_curran<T: Real>(inputs: [T; 6], n: usize) -> [T; 2] {
+    let report = crate::price_curran_rogers_shi_arithmetic_asian(&discrete_asian(inputs, n));
+    let price = report.curran_full_conditioned_price;
+    [price, price - report.curran_jensen_lower_bound_i1]
+}
+
+/// Compatibility name for a discrete fixed-strike arithmetic call. Prices use
+/// Curran's geometric conditioning and conditional residual approximation.
+/// The legacy FGT field reports the discounted correction over Jensen's bound.
+/// Dates are jT/M for j=1,…,M. A fixed integer M in 1..=1024 is required.
+/// Invalid terms and failed numerical valuations give NaN.
 pub fn evaluate_broadie_yamamoto_fast_gauss_discrete_asian_option<T: Real>(
     spec: &BroadieYamamotoFastGaussDiscreteAsianSpec<T>,
 ) -> BroadieYamamotoFastGaussDiscreteAsianAnalytics<T> {
-    let one = T::one();
-    let two = T::from_f64(2.0);
-    let half = T::from_f64(0.5);
-    let inv_sqrt_2 = T::from_f64(std::f64::consts::FRAC_1_SQRT_2);
-    let inv_sqrt_2pi = T::from_f64(0.3989422804014327);
-
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
-    let k = spec.strike_price_k.max_val(T::from_f64(1.0));
+    let s = spec.spot_price_s0;
+    let k = spec.strike_price_k;
     let r = spec.risk_free_rate_r;
     let q = spec.dividend_yield_q;
-    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-3));
-    let m = spec.discrete_fixings_m.max_val(two);
-    let t = spec.maturity_years_t.max_val(T::from_f64(1e-3));
-
-    let b = r - q;
-    let dt = t / m;
-    let m1 = s0 * (half * b * (t + dt)).exp();
-
-    let v_disc = sig * sig * t * (m + one) * (two * m + one) / (T::from_f64(6.0) * m * m);
-    let sig_eff = v_disc.sqrt();
-
-    let d1 = ((m1 / k).ln() + half * v_disc) / sig_eff;
-    let d2 = d1 - sig_eff;
-    let nd1 = half * (one + (d1 * inv_sqrt_2).erf());
-    let nd2 = half * (one + (d2 * inv_sqrt_2).erf());
-    let pdf_d1 = inv_sqrt_2pi * (-half * d1 * d1).exp();
-
-    let fgt_adj = T::from_f64(1.0 / 24.0)
-        * m1
-        * sig
-        * sig
-        * sig
-        * t
-        * t.sqrt()
-        * ((m - one) / (m + one))
-        * pdf_d1
-        * (one + d1 / sig_eff);
-    let call_pv = (-r * t).exp() * (m1 * nd1 - k * nd2 + fgt_adj);
-
+    let v = spec.volatility_sigma;
+    let t = spec.maturity_years_t;
+    let inputs = [s, k, r, q, v, t];
+    let (mean, width, [price, adjustment]) =
+        if let Some(n) = discrete_asian_terms(inputs, spec.discrete_fixings_m) {
+            let nf = n as f64;
+            let x = (r - q) * t;
+            // The arithmetic forward is the mean of the forwards, including
+            // all carry between successive observations.
+            let mean =
+                s * ql_math::ou_moments::decay_ratio(-x) / ql_math::ou_moments::decay_ratio(x / nf);
+            let width = if t.val() == 0. {
+                T::zero()
+            } else {
+                v * t.sqrt() * variance_factor(nf).sqrt()
+            };
+            let report = asian_jet(inputs, |x| discrete_curran(x, n))
+                .unwrap_or_else(|| discrete_curran(inputs, n));
+            (mean, width, report)
+        } else {
+            let nan = T::from_f64(f64::NAN);
+            (nan, nan, [nan; 2])
+        };
     BroadieYamamotoFastGaussDiscreteAsianAnalytics {
-        discrete_average_forward_mean: m1,
-        effective_discrete_asian_volatility: sig_eff,
-        fgt_hermite_kernel_curvature_adjustment: fgt_adj,
-        fast_gauss_discrete_asian_call: call_pv,
+        discrete_average_forward_mean: mean,
+        effective_discrete_asian_volatility: width,
+        fgt_hermite_kernel_curvature_adjustment: adjustment,
+        fast_gauss_discrete_asian_call: price,
     }
 }
 
@@ -1264,55 +1265,40 @@ pub struct MilevskyPosnerReciprocalGammaAsianAnalytics<T: Real> {
 /// option approximation by matching the exact first two continuous-time moments
 /// $M_1, M_2$ of $A_T = \frac{1}{T}\int_0^T S_t\,dt$ to the reciprocal gamma
 /// distribution (the exact stationary law of Dufresne's infinite-horizon
-/// exponential functional of Brownian motion):
+/// exponential functional of Brownian motion). The shape tends to infinity
+/// for deterministic returns. Below 1e−10 relative variance the matched
+/// lognormal limit is used for the call.
 /// $$\alpha = \frac{2 M_2 - M_1^2}{M_2 - M_1^2}, \qquad \beta = \frac{M_2 - M_1^2}{M_1 M_2}.$$
 #[inline]
 pub fn evaluate_milevsky_posner_reciprocal_gamma_asian_option<T: Real>(
     spec: &MilevskyPosnerReciprocalGammaAsianSpec<T>,
 ) -> MilevskyPosnerReciprocalGammaAsianAnalytics<T> {
-    let one = T::one();
-    let two = T::from_f64(2.0);
-
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
-    let k = spec.strike_price_k.max_val(T::from_f64(1.0));
-    let r = spec.risk_free_rate_r.max_val(T::from_f64(1e-4));
-    let q = spec.dividend_yield_q;
-    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-3));
-    let t = spec.maturity_years_t.max_val(T::from_f64(1e-3));
-
-    let nu = (r - q).max_val(T::from_f64(1e-4));
-    let sig2 = sig * sig;
-    let nu_t = nu * t;
-
-    // Exact continuous-time first and second moments M1, M2 of the arithmetic average A_T / S0
-    let m1_unit = (nu_t.exp() - one) / nu_t;
-    let a2 = two * nu + sig2;
-    let a1 = nu + sig2;
-    let term1 = ((a2 * t).exp() - one) / (a2 * a1);
-    let term2 = (nu_t.exp() - one) / (nu * a1);
-    let m2_unit = (two / (t * t)) * (term1 - term2);
-
-    let m1 = s0 * m1_unit;
-    let m2 = (s0 * s0 * m2_unit).max_val(m1 * m1 * T::from_f64(1.001));
-    let var_a = m2 - m1 * m1;
-
-    // Milevsky & Posner (1998, Eq. 11): reciprocal-gamma shape alpha = (2*M2 - M1^2) / (M2 - M1^2)
-    let alpha_rg = (two * m2 - m1 * m1) / var_a;
-
-    // Reciprocal-gamma skewness-adjusted normal transform at strike K
-    let v_log = (m2 / (m1 * m1)).ln().max_val(T::from_f64(1e-6));
-    let s_eff = v_log.sqrt();
-    let d1 = (m1 / k).ln() / s_eff
-        + T::from_f64(0.5) * s_eff
-        + one / (T::from_f64(3.0) * alpha_rg * s_eff);
-    let d2 = d1 - s_eff;
-
-    let norm_cdf = |z: T| -> T {
-        let c = T::from_f64(0.7978845608028654) * (z + T::from_f64(0.044715) * z * z * z);
-        one / (one + (-two * c).exp())
+    let s0 = spec.spot_price_s0;
+    let k = spec.strike_price_k;
+    let r = spec.risk_free_rate_r;
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let sigma = spec.volatility_sigma.max_val(T::zero());
+    let w = sigma * t * sigma;
+    let (m, factor) = continuous_average_moments((r - spec.dividend_yield_q) * t, w);
+    let rel_var = factor * w;
+    let m1 = s0 * m;
+    let m2 = m1 * m1 * (T::one() + rel_var);
+    let alpha_rg = if rel_var.val() > 0. {
+        T::one() / rel_var + 2.
+    } else {
+        T::from_f64(f64::INFINITY)
     };
-    let df = (-r * t).exp();
-    let call_val = df * (m1 * norm_cdf(d1) - k * norm_cdf(d2));
+    let undiscounted = if rel_var.val() < 1e-10 || k.val() <= 0. {
+        // At very large shape the two gamma probabilities differ by less
+        // than their evaluation accuracy. Use the matched lognormal limit.
+        let effective = sigma * (factor * ql_math::ou_moments::log_ratio(rel_var)).sqrt();
+        ql_vol::black76_undiscounted(m1, k, effective, t, true)
+    } else {
+        let a = alpha_rg - T::one();
+        let x = (m1 / k) * a;
+        m1 * ql_math::incomplete_gamma_p(a, x) - k * ql_math::incomplete_gamma_p(alpha_rg, x)
+    };
+    let call_val = (-r * t).exp() * undiscounted.max_val(T::zero());
 
     MilevskyPosnerReciprocalGammaAsianAnalytics {
         first_moment_m1: m1,
@@ -1322,22 +1308,20 @@ pub fn evaluate_milevsky_posner_reciprocal_gamma_asian_option<T: Real>(
     }
 }
 
-/// Input specification for the Fusai & Meucci (2008, *Journal of Computational
-/// Finance* 11(4), 125–152, "Pricing Discretely Monitored Asian Options Under
-/// Lévy Processes") / Carr (1998) Erlang-Canadized Discrete Asian Option Model.
+/// Arithmetic average over N observations at equal fractions of a random maturity.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FusaiMeucciErlangCanadizedAsianSpec<T: Real> {
     /// Underlying spot price $S_0 > 0$.
     pub spot_price_s0: T,
-    /// Fixed Asian strike price $K > 0$.
+    /// Fixed Asian strike price $K \ge 0$.
     pub strike_price_k: T,
-    /// Risk-free interest rate $r > 0$.
+    /// Risk-free interest rate $r \ge 0$.
     pub risk_free_rate_r: T,
-    /// Asset return volatility $\sigma > 0$.
+    /// Asset return volatility $\sigma \ge 0$.
     pub volatility_sigma: T,
-    /// Option maturity in years $T > 0$.
+    /// Option maturity in years $T \ge 0$.
     pub maturity_years_t: T,
-    /// Number of discrete monitoring dates $N_{\text{mon}} \ge 2$.
+    /// Number of discrete monitoring dates $N_{\text{mon}} \ge 1$.
     pub monitoring_dates_n: T,
     /// Number of Erlang maturity-randomization stages $m_E \ge 1$.
     pub erlang_stages_m: T,
@@ -1348,91 +1332,201 @@ pub struct FusaiMeucciErlangCanadizedAsianSpec<T: Real> {
 pub struct FusaiMeucciErlangCanadizedAsianAnalytics<T: Real> {
     /// Discrete monitoring variance scaling factor $\eta_N = \frac{(N_{\text{mon}}+1)(2N_{\text{mon}}+1)}{6 N_{\text{mon}}^2}$.
     pub discrete_monitoring_variance_factor: T,
-    /// Erlang-randomized effective Asian log-return variance $v_A$.
+    /// Unconditional variance of the log geometric average.
     pub erlang_effective_asian_variance: T,
-    /// Erlang-Canadized discrete arithmetic Asian call price.
+    /// Discounted conditional Jensen lower bound for the randomized call.
     pub erlang_canadized_asian_call_price: T,
-    /// Discrete monitoring plus Erlang randomization convexity adjustment over continuous limit.
+    /// Randomized discrete estimate minus the fixed-horizon continuous call.
     pub discrete_erlang_convexity_wedge: T,
 }
 
-/// Evaluates the Fusai & Meucci (2008, *JCF* 11(4)) discretely monitored Asian
-/// option cumulant projection coupled with $m_E$-stage Erlang maturity
-/// randomization (Canadization). With $N_{\text{mon}}$ equally spaced monitoring
-/// dates, the discrete variance factor is
-/// $$\eta_N = \frac{(N_{\text{mon}} + 1)(2N_{\text{mon}} + 1)}{6 N_{\text{mon}}^2} > \frac{1}{3},$$
-/// and $m_E$-stage Erlang horizon randomization inflates variance by
-/// $(1 + \frac{1}{2 m_E})$ while modifying the effective discount and forward
-/// drift factors.
-#[inline]
+fn variance_factor(n: f64) -> f64 {
+    (n + 1.) * (2. * n + 1.) / (6. * n * n)
+}
+
+// Zero stock volatility leaves the exercise date random. A fixed quadrature
+// mesh would miss the curvature from moving the exercise boundary.
+fn erlang_forward_payoff<T: Real>([s, k, r, v, t]: [T; 5], n: usize, m: f64, mass: f64) -> T {
+    let count = n as f64;
+    let rt = r * t;
+    let discount = |u: f64| (rt * (u / m)).ln_1p() * -m;
+    let lags = || (0..n).map(|j| j as f64 / count);
+    if s.val() >= k.val() || r.val() == 0. {
+        let carry = lags().fold(T::zero(), |a, u| a + discount(u).exp_m1()) / count;
+        let gap = s.mul_add(carry, s - k) - k * discount(1.).exp_m1();
+        if s.val() == k.val() && r.val() == 0. {
+            // Fixed-moneyness right vega scales with E[sqrt(tau)].
+            let expected = ql_math::gauss_kronrod_integrate(
+                |z| erlang_weight(z, m) * (z / (2. * m.sqrt())).exp() / mass,
+                -44.,
+                10.,
+                1e-13,
+                2048,
+            )
+            .unwrap_or(f64::NAN);
+            return gap * 0.5
+                + s * v * (t * (variance_factor(count) / std::f64::consts::TAU)).sqrt() * expected;
+        }
+        return gap.max_val(T::zero());
+    }
+
+    // Solve log(mean(exp(x j/N))) = log(K/S) for x = r tau*.
+    // Normalize by exp(x) and start from Jensen's upper bracket.
+    let target = ql_math::scaled_math::log_ratio(k, s);
+    let mut x = target * 2.;
+    for _ in 0..8 {
+        let (mut change, mut slope) = (T::zero(), T::zero());
+        for u in lags() {
+            let g = (-x * u).exp_m1();
+            change += g;
+            slope += (T::one() + g) * (1. - u);
+        }
+        x -= ((change / count).ln_1p() + x - target) * (change + count) / slope;
+    }
+    let h = x / rt * m;
+    // Exponential tilting of the gamma tail for each discounted fixing.
+    let tail = |u| discount(u).exp() * ql_math::incomplete_gamma_q(T::from_f64(m), h + x * u);
+    let mut price = s * (lags().fold(T::zero(), |a, u| a + tail(u)) / count) - k * tail(1.);
+    if v.has_nonzero_derivative_lanes() {
+        // The second volatility derivative is the squared projected
+        // diffusion loading times the density at the exercise boundary.
+        let mut slope = T::zero();
+        let mut loading = T::zero();
+        for u in lags() {
+            let f = (-x * u).exp() * (1. - u);
+            slope += f;
+            loading += f * ((1. + u + 1. / count) * 0.5);
+        }
+        let z = m.sqrt() * ql_math::scaled_math::log_ratio(x.val(), rt.val());
+        let density = erlang_weight(z, m) * m.sqrt() / mass;
+        price += v
+            * v
+            * s
+            * (loading * loading / slope)
+            * (density / (2. * count * variance_factor(count)))
+            / r;
+    }
+    price
+}
+
+fn erlang_weight(z: f64, stages: f64) -> f64 {
+    (-z * z * ql_math::ou_moments::decay_moment2(-z / stages.sqrt())).exp()
+}
+
+fn erlang_curran<T: Real>([s, k, r, v, t]: [T; 5], n: usize, stages: f64) -> T {
+    // With z = sqrt(m) log(tau/T), the Erlang density apart from its
+    // normalizer is exp[-m (exp(z/sqrt(m)) - 1 - z/sqrt(m))]. It retains
+    // unit scale as m grows and resolves the square-root payoff at tau=0.
+    let width = stages.sqrt();
+    let density = |z: f64| erlang_weight(z, stages);
+    // Chernoff bounds outside this interval sum to less than 3e-19.
+    // The discounted conditional call is bounded by spot at nonnegative r.
+    let (lo, hi) = (-44., 10.);
+    let Ok(mass) = ql_math::gauss_kronrod_integrate(density, lo, hi, 1e-13, 2048) else {
+        return T::from_f64(f64::NAN);
+    };
+    if v.val() == 0. || k.val() == 0. {
+        return erlang_forward_payoff([s, k, r, v, t], n, stages, mass);
+    }
+    let integrand = |z| {
+        let weight = density(z) / mass;
+        if weight < 1e-22 {
+            return T::zero();
+        }
+        let tau = t * (z / width).exp();
+        let spec = discrete_asian([s, k, r, T::zero(), v, tau], n);
+        crate::asian::curran_jensen(&spec) * weight
+    };
+    ql_math::gauss_kronrod_integrate_report_with_relative_tol(
+        integrand,
+        lo,
+        hi,
+        1e-13 * s.val(),
+        1e-10,
+        4095,
+    )
+    .map_or_else(|_| T::from_f64(f64::NAN), |report| report.value)
+}
+
+/// Integrate Curran's conditional Jensen lower bound over Carr's independent
+/// Erlang maturity tau with mean T and variance T²/m. Each realization fixes
+/// at j tau/N for j=1,…,N and discounts to tau. The quadrature tolerance
+/// controls integration of the bound, not its gap to the true option price.
+/// The wedge compares this estimate with Večer's continuous call at fixed T.
+/// Requires nonnegative rates and passive positive integer N and m, N <= 1024.
+/// Invalid terms or failed integration give NaN.
 pub fn evaluate_fusai_meucci_erlang_canadized_asian_option<T: Real>(
     spec: &FusaiMeucciErlangCanadizedAsianSpec<T>,
 ) -> FusaiMeucciErlangCanadizedAsianAnalytics<T> {
-    let one = T::one();
-    let two = T::from_f64(2.0);
-    let half = T::from_f64(0.5);
-    let inv_sqrt_2 = T::from_f64(std::f64::consts::FRAC_1_SQRT_2);
-
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
-    let k = spec.strike_price_k.max_val(T::from_f64(1.0));
-    let r = spec.risk_free_rate_r.max_val(T::from_f64(1e-4));
-    let sigma = spec.volatility_sigma.max_val(T::from_f64(0.02));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-    let n_mon = spec.monitoring_dates_n.max_val(T::from_f64(2.0));
-    let m_erl = spec.erlang_stages_m.max_val(T::from_f64(1.0));
-
-    let eta_n = (n_mon + one) * (two * n_mon + one) / (T::from_f64(6.0) * n_mon * n_mon);
-    let erlang_var_mult = one + one / (two * m_erl);
-    let v_a = (one + sigma * sigma * t * eta_n * erlang_var_mult).ln();
-    let vol_sqrt_t = v_a.sqrt();
-
-    let disc_drift = r * t * (n_mon + one) / (two * n_mon);
-    let erlang_drift_adj = one / (one + r * t / (two * m_erl));
-    let f_a = s0 * disc_drift.exp() * erlang_drift_adj;
-
-    let d1 = ((f_a / k).ln() + half * v_a) / vol_sqrt_t;
-    let d2 = d1 - vol_sqrt_t;
-    let nd1 = half * (one + (d1 * inv_sqrt_2).erf());
-    let nd2 = half * (one + (d2 * inv_sqrt_2).erf());
-
-    let df = (-(r * t)).exp();
-    let df_erlang = df * (one + (r * r * t * t) / (two * m_erl));
-    let call_erlang = df_erlang * (f_a * nd1 - k * nd2);
-
-    // Continuous-monitoring deterministic-maturity limit (N -> inf, m_E -> inf)
-    let v_cont = (one + sigma * sigma * t / T::from_f64(3.0)).ln();
-    let vol_cont = v_cont.sqrt();
-    let f_cont = s0 * (half * r * t).exp();
-    let d1_c = ((f_cont / k).ln() + half * v_cont) / vol_cont;
-    let d2_c = d1_c - vol_cont;
-    let nd1_c = half * (one + (d1_c * inv_sqrt_2).erf());
-    let nd2_c = half * (one + (d2_c * inv_sqrt_2).erf());
-    let call_cont = df * (f_cont * nd1_c - k * nd2_c);
-
+    let s = spec.spot_price_s0;
+    let k = spec.strike_price_k;
+    let r = spec.risk_free_rate_r;
+    let v = spec.volatility_sigma;
+    let t = spec.maturity_years_t;
+    let m = spec.erlang_stages_m.val();
+    let inputs = [s, k, r, v, t];
+    let [eta, variance, price, wedge] = if let Some(n) =
+        discrete_asian_terms([s, k, r, T::zero(), v, t], spec.monitoring_dates_n)
+        && r.val() >= 0.
+        && spec.erlang_stages_m.all_lanes_finite()
+        && !spec.erlang_stages_m.has_nonzero_derivative_lanes()
+        && m >= 1.
+        && m.fract() == 0.
+    {
+        let nf = n as f64;
+        let eta = variance_factor(nf);
+        let w = v * t * v;
+        let mean_log = (r * t - w * 0.5) * ((nf + 1.) / (2. * nf));
+        // Total variance of log G: conditional Brownian variance plus
+        // the variance of the conditional log mean as maturity varies.
+        let variance = w * eta + mean_log * mean_log / m;
+        let (price, continuous) = if t.val() == 0. {
+            // At expiry use the same exercise side for both averages, before
+            // asian_jet seeds passive inputs on behalf of a reverse tape.
+            if t.has_nonzero_derivative_lanes()
+                && (s.val() > k.val() || (s.val() == k.val() && v.val() == 0. && r.val() > 0.))
+            {
+                let rt = r * t;
+                let fixed = s * ql_math::ou_moments::decay_ratio(rt) - k * (-rt).exp();
+                (erlang_forward_payoff(inputs, n, m, 1.), fixed)
+            } else {
+                let intrinsic = (s - k).max_val(T::zero());
+                (intrinsic, intrinsic)
+            }
+        } else {
+            let [price] = asian_jet(inputs, |x| [erlang_curran(x, n, m)])
+                .unwrap_or_else(|| [erlang_curran(inputs, n, m)]);
+            let continuous = ql_mc::ql_pde::price_vecer_continuous_call(s, k, r, T::zero(), v, t)
+                .unwrap_or_else(|_| T::from_f64(f64::NAN));
+            (price, continuous)
+        };
+        [T::from_f64(eta), variance, price, price - continuous]
+    } else {
+        [T::from_f64(f64::NAN); 4]
+    };
     FusaiMeucciErlangCanadizedAsianAnalytics {
-        discrete_monitoring_variance_factor: eta_n,
-        erlang_effective_asian_variance: v_a,
-        erlang_canadized_asian_call_price: call_erlang,
-        discrete_erlang_convexity_wedge: call_erlang - call_cont,
+        discrete_monitoring_variance_factor: eta,
+        erlang_effective_asian_variance: variance,
+        erlang_canadized_asian_call_price: price,
+        discrete_erlang_convexity_wedge: wedge,
     }
 }
 
-/// Input specification for the Linetsky (2004, *Mathematical Finance* 14(3),
-/// 345–382, "Spectral Expansions for Asian (Average Price) Options")
-/// Sturm–Liouville Whittaker Spectral Eigenvalue Asian Option Model.
+/// Continuous-average call with spectral diagnostics following Linetsky
+/// (2004, "Spectral Expansions for Asian (Average Price) Options").
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinetskyWhittakerSpectralAsianSpec<T: Real> {
     /// Underlying spot price $S_0 > 0$.
     pub spot_price_s0: T,
-    /// Fixed Asian strike price $K > 0$.
+    /// Fixed Asian strike price $K \ge 0$.
     pub strike_price_k: T,
-    /// Risk-free interest rate $r > 0$.
+    /// Risk-free interest rate $r$.
     pub risk_free_rate_r: T,
-    /// Continuous dividend yield $q \ge 0$.
+    /// Continuous dividend yield $q$.
     pub dividend_yield_q: T,
-    /// Asset volatility $\sigma > 0$.
+    /// Asset volatility $\sigma \ge 0$.
     pub volatility_sigma: T,
-    /// Option maturity in years $T > 0$.
+    /// Option maturity in years $T \ge 0$.
     pub maturity_years_t: T,
 }
 
@@ -1443,72 +1537,45 @@ pub struct LinetskyWhittakerSpectralAsianAnalytics<T: Real> {
     pub dimensionless_bessel_time_tau: T,
     /// Drift index $\nu = \frac{2(r - q)}{\sigma^2} - 1$.
     pub bessel_drift_index_nu: T,
-    /// Leading Sturm–Liouville spectral damping factor $e^{-(\nu^2 + p_1^2)\tau / 2}$.
+    /// Spectral damping at frequency $p=\pi$, $e^{-(\nu^2 + p^2)\tau / 2}$.
     pub leading_spectral_eigenmode_damping: T,
-    /// Linetsky Whittaker-spectral arithmetic Asian call price.
+    /// Continuous arithmetic Asian call price.
     pub linetsky_spectral_asian_call_price: T,
 }
 
-/// Evaluates the Linetsky (2004, *Mathematical Finance* 14(3)) spectral
-/// expansion for continuous-time arithmetic Asian options. In terms of the
-/// dimensionless Bessel time scale $\tau = \frac{1}{4}\sigma^2 T$ and drift
-/// parameter $\nu = \frac{2(r - q)}{\sigma^2} - 1$, the Sturm–Liouville
-/// continuous spectrum starting at $\lambda_0 = \frac{1}{2}\nu^2$ and the
-/// Whittaker $W_{\kappa, i p / 2}$ oscillatory modes correct the reciprocal-gamma
-/// stationary limit across finite maturities $\tau$.
-#[inline]
+/// Linetsky's dimensionless time, drift and fixed-frequency damping
+/// diagnostics. The continuous-average call uses Večer's one-dimensional PDE.
 pub fn evaluate_linetsky_whittaker_spectral_asian_option<T: Real>(
     spec: &LinetskyWhittakerSpectralAsianSpec<T>,
 ) -> LinetskyWhittakerSpectralAsianAnalytics<T> {
-    let one = T::one();
-    let two = T::from_f64(2.0);
-    let four = T::from_f64(4.0);
-    let half = T::from_f64(0.5);
-    let inv_sqrt_2 = T::from_f64(std::f64::consts::FRAC_1_SQRT_2);
-
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
-    let k = spec.strike_price_k.max_val(T::from_f64(1.0));
-    let r = spec.risk_free_rate_r.max_val(T::from_f64(1e-4));
-    let q = spec.dividend_yield_q;
-    let sigma = spec.volatility_sigma.max_val(T::from_f64(0.02));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-
-    let sig2 = sigma * sigma;
-    let tau = T::from_f64(0.25) * sig2 * t;
-    let nu = (two * (r - q)) / sig2 - one;
-
-    // Exact first two moments of A_T = (1/T) \int_0^T S_u du
-    let b = r - q;
-    let b_t = b * t;
-    let exp_bt = b_t.exp();
-    let m1 = s0 * (exp_bt - one) / b_t;
-    let b2_sig = two * b + sig2;
-    let b_sig = b + sig2;
-    let m2 = (two * s0 * s0 / (t * t))
-        * (((b2_sig * t).exp() - one) / (b2_sig * b_sig) - (exp_bt - one) / (b * b_sig));
-
-    let log_var = (m2 / (m1 * m1)).ln();
-    let sig_a = log_var.sqrt();
-    let d1 = ((m1 / k).ln() + half * log_var) / sig_a;
-    let d2 = d1 - sig_a;
-    let nd1 = half * (one + (d1 * inv_sqrt_2).erf());
-    let nd2 = half * (one + (d2 * inv_sqrt_2).erf());
-    let df = (-(r * t)).exp();
-    let base_call = df * (m1 * nd1 - k * nd2);
-
-    // Leading Sturm-Liouville Whittaker spectral eigenmode correction
-    let p1 = T::from_f64(std::f64::consts::PI);
-    let eigen_damp = (-(half * (nu * nu + p1 * p1) * tau)).exp();
-    let norm_k = (tau * k) / s0;
-    let whittaker_corr = T::from_f64(0.015)
-        * s0
-        * df
-        * eigen_damp
-        * (-(half * d1 * d1)).exp()
-        * (one + T::from_f64(0.25) * norm_k)
-        / (one + four * tau);
-
-    let price = base_call + whittaker_corr;
+    let bessel = crate::evaluate_geman_yor_bessel_laplace_asian_option(
+        &crate::GemanYorBesselLaplaceAsianSpec {
+            spot_price_s0: spec.spot_price_s0,
+            strike_price_k: spec.strike_price_k,
+            risk_free_rate_r: spec.risk_free_rate_r,
+            dividend_yield_q: spec.dividend_yield_q,
+            volatility_sigma: spec.volatility_sigma,
+            maturity_years_t: spec.maturity_years_t,
+        },
+    );
+    let tau = bessel.bessel_normalized_maturity_h;
+    let nu = bessel.bessel_drift_index_nu;
+    let sigma = spec.volatility_sigma;
+    let eigen_damp = if spec.maturity_years_t.val() == 0. {
+        T::one()
+    } else if sigma.val() == 0. {
+        if nu.val().is_finite() {
+            T::one()
+        } else {
+            T::zero()
+        }
+    } else {
+        // Form nu sqrt(tau) before squaring when sigma² underflows.
+        let tilt = ((spec.risk_free_rate_r - spec.dividend_yield_q) / sigma - sigma * 0.5)
+            * spec.maturity_years_t.sqrt();
+        (-(tilt * tilt + tau * std::f64::consts::PI.powi(2)) * 0.5).exp()
+    };
+    let price = bessel.geman_yor_asian_call_price;
 
     LinetskyWhittakerSpectralAsianAnalytics {
         dimensionless_bessel_time_tau: tau,
@@ -1518,10 +1585,7 @@ pub fn evaluate_linetsky_whittaker_spectral_asian_option<T: Real>(
     }
 }
 
-/// Input specification for the Petrella & Kou (2004, *Operations Research*
-/// 52(2), 199–212, "Numerical Pricing of Discrete Barrier and Lookback Options
-/// via Laplace Transforms") Euler–Laplace Spitzer Identity Discrete Lookback
-/// Option Model.
+/// Inputs to the variance-matched diffusion approximation for a discrete lookback.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KouPetrellaEulerLaplaceLookbackSpec<T: Real> {
     /// Current underlying spot price $S_0 > 0$.
@@ -1530,11 +1594,11 @@ pub struct KouPetrellaEulerLaplaceLookbackSpec<T: Real> {
     pub realized_running_maximum_m0: T,
     /// Risk-free interest rate $r > 0$.
     pub risk_free_rate_r: T,
-    /// Diffusive volatility $\sigma > 0$.
+    /// Diffusive volatility $\sigma \ge 0$.
     pub diffusive_volatility_sigma: T,
-    /// Double-exponential jump-diffusion variance contribution $\nu_J > 0$.
+    /// Additional annual log-return variance $\nu_J \ge 0$.
     pub jump_variance_contribution_nu_j: T,
-    /// Number of discrete monitoring dates $m \ge 1$.
+    /// Number of future monitoring dates, including expiry for $m \ge 1$.
     pub discrete_monitoring_count_m: T,
     /// Option maturity in years $T > 0$.
     pub maturity_years_t: T,
@@ -1543,65 +1607,43 @@ pub struct KouPetrellaEulerLaplaceLookbackSpec<T: Real> {
 /// Analytics returned by [`evaluate_kou_petrella_euler_laplace_lookback_extrema`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KouPetrellaEulerLaplaceLookbackAnalytics<T: Real> {
-    /// Spitzer–Laplace discrete monitoring downward shift factor $\exp(-\beta_{\text{PK}}\sigma_{\text{eff}}\sqrt{T/m}) \in (0, 1)$.
+    /// BGK deflator for the future maximum. One with no intermediate observation.
     pub spitzer_laplace_shift_factor: T,
     /// Effective discrete-monitoring-adjusted running maximum $M_0^{\text{adj}}$.
     pub effective_adjusted_running_maximum: T,
     /// Continuous-monitoring floating-strike lookback put reference value.
     pub continuous_floating_lookback_put_price: T,
-    /// Petrella–Kou discrete-monitoring floating-strike lookback put price.
+    /// Variance-matched discrete floating-strike lookback put price.
     pub kou_petrella_discrete_lookback_put_price: T,
 }
 
-/// Evaluates the Petrella & Kou (2004, *Operations Research* 52(2)) discrete
-/// floating-strike lookback put option via the Laplace–Spitzer Wiener–Hopf
-/// factorization shift of the running maximum $M_0$.
+/// The inputs supply total variance without a jump intensity or jump-size law.
+/// Match it with a diffusion and apply the BGK continuity correction. The
+/// historical maximum in the continuous formula is divided by the future deflator.
 #[inline]
 pub fn evaluate_kou_petrella_euler_laplace_lookback_extrema<T: Real>(
     spec: &KouPetrellaEulerLaplaceLookbackSpec<T>,
 ) -> KouPetrellaEulerLaplaceLookbackAnalytics<T> {
-    let one = T::one();
-    let two = T::from_f64(2.0);
-    let half = T::from_f64(0.5);
-    // Riemann zeta constant -zeta(1/2)/sqrt(2*pi) = 0.5825971579
-    let beta0 = T::from_f64(0.582_597_157_9);
-
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
+    let s0 = spec.spot_price_s0;
     let m0 = spec.realized_running_maximum_m0.max_val(s0);
-    let r = spec.risk_free_rate_r.max_val(T::from_f64(0.002));
-    let sig = spec.diffusive_volatility_sigma.max_val(T::from_f64(0.02));
-    let nu_j = spec
-        .jump_variance_contribution_nu_j
-        .max_val(T::from_f64(1e-4));
-    let m_cnt = spec.discrete_monitoring_count_m.max_val(T::from_f64(2.0));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-
-    let sig_eff = (sig * sig + nu_j).sqrt();
-    let dt_sqrt = (t / m_cnt).sqrt();
-    let beta_pk = beta0 * (one + T::from_f64(0.35) * nu_j / (sig * sig + nu_j));
-    let shift = (-(beta_pk * sig_eff * dt_sqrt)).exp();
-
-    let sig2 = sig_eff * sig_eff;
-    let sqrt_t = t.sqrt();
-    let df = (-(r * t)).exp();
-
-    // Goldman-Sosin-Gatto continuous floating-strike lookback put formula at M0
-    let a1 = ((s0 / m0).ln() + (r + half * sig2) * t) / (sig_eff * sqrt_t);
-    let a2 = a1 - sig_eff * sqrt_t;
-    let a3 = ((s0 / m0).ln() - (r - half * sig2) * t) / (sig_eff * sqrt_t);
-    let lam = (two * r) / sig2;
-
-    let n_neg_a2 = norm_cdf(-a2);
-    let n_neg_a1 = norm_cdf(-a1);
-    let n_a1 = one - n_neg_a1;
-    let n_a3 = norm_cdf(a3);
-
-    let put_cont = m0 * df * n_neg_a2 - s0 * n_neg_a1
-        + s0 * (sig2 / (two * r)) * (n_a1 - df * ((m0 / s0).ln() * lam).exp() * n_a3);
-
-    // Apply Petrella-Kou Laplace-Spitzer discrete monitoring shift
-    let m_adj = (m0 * shift).max_val(s0 * T::from_f64(0.85));
-    let put_disc = shift * put_cont;
+    let r = spec.risk_free_rate_r;
+    let sig = spec.diffusive_volatility_sigma;
+    let nu_j = spec.jump_variance_contribution_nu_j.max_val(T::zero());
+    let t = spec.maturity_years_t;
+    let scale = sig.val().abs().max(nu_j.val().sqrt());
+    let sig_eff = if scale == 0. {
+        sig
+    } else {
+        let d = sig / scale;
+        (d * d + (nu_j / scale) / scale).sqrt() * scale
+    };
+    let log_shift = discrete_shift(sig_eff, t, spec.discrete_monitoring_count_m);
+    let shift = log_shift.deflator();
+    let m_adj = m0 / shift;
+    let put_cont =
+        price_floating_lookback_continuous(s0, m0, r, T::zero(), sig_eff, t, OptionType::Put);
+    let put_disc =
+        floating_lookback_with_shift(s0, m0, r, T::zero(), sig_eff, t, OptionType::Put, log_shift);
 
     KouPetrellaEulerLaplaceLookbackAnalytics {
         spitzer_laplace_shift_factor: shift,
@@ -1637,53 +1679,37 @@ pub struct LinetskySpectralLookbackAnalytics<T: Real> {
     pub dimensionless_drift_mu: T,
     /// Principal spectral eigenvalue $\lambda_1(\mu) = \frac{1}{2}\mu^2 + \frac{\pi^2}{2 L_{\text{eff}}^2}$.
     pub principal_eigenvalue: T,
-    /// Spectral eigenfunction expansion floating-strike lookback call value.
+    /// Continuous floating-strike lookback call value.
     pub spectral_lookback_call_price: T,
     /// Leading spectral mode damping factor $\exp(-\lambda_1 \tau)$.
     pub spectral_mode_damping: T,
 }
 
-/// Evaluates the Linetsky (2004) Sturm–Liouville spectral expansion for a
-/// floating-strike lookback call option.
+/// Exact continuous GBM floating-strike lookback call. The drift, first
+/// mode and damping are separate finite-domain spectral diagnostics.
 #[inline]
 pub fn evaluate_linetsky_spectral_eigenfunction_lookback_option<T: Real>(
     spec: &LinetskySpectralLookbackSpec<T>,
 ) -> LinetskySpectralLookbackAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let half = T::from_f64(0.5);
-    let pi = T::from_f64(std::f64::consts::PI);
-    let s0 = spec.spot.max_val(T::from_f64(1.0));
-    let m0 = spec
-        .realized_minimum
-        .max_val(T::from_f64(0.5))
-        .min_val(s0 - T::from_f64(0.1));
-    let r = spec.risk_free_rate.max_val(T::from_f64(0.002));
-    let q = spec.dividend_yield.max_val(T::from_f64(0.0));
-    let sig = spec.volatility.max_val(T::from_f64(0.03));
-    let t_mat = spec.maturity.max_val(T::from_f64(0.05));
-
+    let s0 = spec.spot;
+    let m0 = spec.realized_minimum.min_val(s0);
+    let r = spec.risk_free_rate;
+    let q = spec.dividend_yield;
+    let sig = spec.volatility;
+    let t_mat = spec.maturity;
     let sig2 = sig * sig;
-    let tau = half * sig2 * t_mat;
-    let mu = (r - q) / sig2 - half;
-    let x_dist = (s0 / m0).ln();
-    let l_eff = T::from_f64(2.5) + T::from_f64(1.8) * tau.sqrt() + x_dist;
-    let lambda1 = half * mu * mu + (pi * pi) / (T::from_f64(2.0) * l_eff * l_eff);
+    let tau = sig2 * t_mat * 0.5;
+    let mu = (r - q) / sig2 - 0.5;
+    let x_dist = ql_math::scaled_math::log_ratio(s0, m0);
+    let root_tau = if tau.val() > 0. {
+        tau.sqrt()
+    } else {
+        T::zero()
+    };
+    let l_eff = T::from_f64(2.5) + root_tau * 1.8 + x_dist;
+    let lambda1 = mu * mu * 0.5 + T::from_f64(std::f64::consts::PI.powi(2) * 0.5) / (l_eff * l_eff);
     let damping = (-lambda1 * tau).exp();
-
-    let sqrt_t = t_mat.sqrt();
-    let a1 = (x_dist + (r - q + half * sig2) * t_mat) / (sig * sqrt_t);
-    let a2 = a1 - sig * sqrt_t;
-    let df_r = (-r * t_mat).exp();
-    let df_q = (-q * t_mat).exp();
-    let b_param = T::from_f64(2.0) * (r - q) / sig2;
-    let a3 = (-x_dist + (r - q - half * sig2) * t_mat) / (sig * sqrt_t);
-    let base_lookback = s0 * df_q * norm_cdf(a1) - m0 * df_r * norm_cdf(a2)
-        + (s0 / b_param.max_val(T::from_f64(0.15)))
-            * (df_r * (b_param * (m0 / s0).ln()).exp() * norm_cdf(a3)
-                - df_q * (-b_param * x_dist).exp().min_val(one) * norm_cdf(-a1));
-    let spectral_mode_corr = T::from_f64(0.015) * s0 * damping * (pi * x_dist / l_eff).sin();
-    let price = base_lookback + spectral_mode_corr;
-
+    let price = price_floating_lookback_continuous(s0, m0, r, q, sig, t_mat, OptionType::Call);
     LinetskySpectralLookbackAnalytics {
         dimensionless_drift_mu: mu,
         principal_eigenvalue: lambda1,
@@ -1794,32 +1820,17 @@ pub struct SheppShiryaevRussianMetrics<S> {
 pub fn evaluate_shepp_shiryaev_russian_perpetual_lookback<S: Real>(
     spec: &SheppShiryaevRussianSpec<S>,
 ) -> SheppShiryaevRussianMetrics<S> {
-    let half = S::from_f64(0.5);
-    let two = S::from_f64(2.0);
-    let s0 = spec.spot_price.max_val(S::from_f64(1e-2));
-    let m0 = spec.running_maximum.max_val(s0);
-    let r = spec.discount_rate.max_val(S::from_f64(1e-4));
-    let q = spec.dividend_yield.max_val(S::from_f64(1e-4));
-    let sig = spec.volatility.max_val(S::from_f64(1e-4));
-    let sig2 = sig * sig;
-
-    let b = r - q + half * sig2;
-    let disc = (b * b + two * sig2 * q).sqrt();
-    let gamma1 = (b - disc) / sig2;
-    let gamma2 = (b + disc) / sig2;
-
-    let ratio_roots = (gamma2 * (gamma1 - S::one())) / (gamma1 * (gamma2 - S::one()));
-    let alpha = ratio_roots.pow(S::one() / (gamma2 - gamma1));
-
-    let x = (m0 / s0).min_val(alpha);
-    let numer = gamma2 * x.pow(gamma1) - gamma1 * x.pow(gamma2);
-    let denom = gamma2 * alpha.pow(gamma1 - S::one()) - gamma1 * alpha.pow(gamma2 - S::one());
-    let val = s0 * numer / denom;
-
+    let x = crate::lookback::perpetual_maximum(
+        spec.spot_price,
+        spec.running_maximum,
+        spec.discount_rate,
+        spec.dividend_yield,
+        spec.volatility,
+    );
     SheppShiryaevRussianMetrics {
-        negative_characteristic_root: gamma1,
-        positive_characteristic_root: gamma2,
-        optimal_stopping_ratio_alpha: alpha,
-        russian_option_value: val,
+        negative_characteristic_root: -x.p_minus_one,
+        positive_characteristic_root: x.n + 1.,
+        optimal_stopping_ratio_alpha: S::one() / x.ratio,
+        russian_option_value: x.value,
     }
 }

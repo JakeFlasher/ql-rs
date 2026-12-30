@@ -1621,3 +1621,644 @@ fn w16_treasury_opening_supply_and_issue_completion_clock() {
     c.clocks.issue_end = at(2024, 1, 10);
     assert!(validate_w15_k3a_config(&c).is_err());
 }
+
+fn strict_step(
+    c: &W15K3aConfigV15,
+    s: &W15K3aStateV15,
+    context: &W15K3aContextV16,
+    when: InstitutionalInstant,
+    kind: W15K3aNodeKindV15,
+    owner: &str,
+    a: W15K3aActionV15,
+) -> Result<(W15K3aStateV15, W15K3aContextV16), CbPricingError> {
+    let owner = actor(owner);
+    let n = W15K3aNodeV15 {
+        at: when,
+        kind,
+        stages: vec![W15K3aStageV15 {
+            actor: owner.clone(),
+            actions: vec![("act".into(), a.clone())],
+        }],
+        successors: vec![],
+    };
+    advance_w15_k3a_with_context_v16(c, s, context, &n, &BTreeMap::from([(owner, a)]))
+}
+#[test]
+fn dated_actions_cannot_bypass_authority_or_node_kind_by_substituting_wait() {
+    let (c, s) = fixture();
+    let x = W15K3aContextV16 {
+        notice_received_on: Some(date(2024, 1, 5)),
+        ..Default::default()
+    };
+    let demand = W15K3aActionV15::Demand(W15K3aCreditorChoiceV15::DemandRepayment);
+    let go = |kind, who| strict_step(&c, &s, &x, at(2024, 1, 6), kind, who, demand.clone());
+    assert!(go(W15K3aNodeKindV15::Terminal, "creditor").is_err());
+    assert!(go(W15K3aNodeKindV15::CreditorDemand, "board").is_err());
+    assert!(go(W15K3aNodeKindV15::CreditorDemand, "creditor").is_ok());
+}
+#[test]
+fn notice_and_publication_are_one_shot_and_the_actual_publication_starts_the_clock() {
+    use W15K3aActionV15 as A;
+    use W15K3aNodeKindV15 as N;
+    let (c, mut s) = fixture();
+    s.egm_resolved = true;
+    let (s, x) = strict_step(
+        &c,
+        &s,
+        &W15K3aContextV16::default(),
+        at(2024, 1, 5),
+        N::CreditorNotice,
+        "board",
+        A::SendCreditorNotice,
+    )
+    .unwrap();
+    assert!(x.notice_received_on.is_none());
+    assert!(
+        strict_step(
+            &c,
+            &s,
+            &x,
+            at(2024, 1, 6),
+            N::CreditorNotice,
+            "board",
+            A::SendCreditorNotice
+        )
+        .is_err()
+    );
+    let (s, x) = strict_step(
+        &c,
+        &s,
+        &x,
+        at(2024, 1, 8),
+        N::Announcement,
+        "board",
+        A::PublishAnnouncement,
+    )
+    .unwrap();
+    assert_eq!(x.publication_on, Some(date(2024, 1, 8)));
+    assert!(
+        strict_step(
+            &c,
+            &s,
+            &x,
+            at(2024, 1, 9),
+            N::Announcement,
+            "board",
+            A::PublishAnnouncement
+        )
+        .is_err()
+    );
+    let deadline = date(2024, 1, 8).add_days(45);
+    for days in [0, 1] {
+        let q = strict_step(
+            &c,
+            &s,
+            &x,
+            InstitutionalInstant {
+                date: deadline.add_days(days),
+                phase: 0,
+                sequence: 0,
+            },
+            N::CreditorDemand,
+            "creditor",
+            A::Demand(W15K3aCreditorChoiceV15::DemandRepayment),
+        );
+        assert_eq!(q.is_ok(), days == 0);
+    }
+}
+#[test]
+fn closed_ballot_tally_cannot_be_forged_to_authorize_another_strike() {
+    let (c, mut s) = fixture();
+    s.last_at = Some(c.clocks.effective_at.clone());
+    s.ballot_closed = true;
+    s.shareholder_attending = 100;
+    s.shareholder_yes = 100;
+    assert!(validate_w15_k3a_state(&c, &s).is_err());
+    let result = k3a_step(
+        &c,
+        &s,
+        at(2024, 1, 24),
+        W15K3aNodeKindV15::Vote,
+        actor("board"),
+        W15K3aActionV15::AdjustStrike {
+            movement: W15K3aStrikeMoveV15::Downward,
+        },
+    );
+    assert!(result.is_err());
+}
+#[test]
+fn malformed_time_id_and_empty_cancellation_inputs_fail_before_mutation() {
+    let (c, mut s) = fixture();
+    s.announcement_published = true;
+    assert!(
+        k3a_step(
+            &c,
+            &s,
+            c.clocks.buyback_at.clone(),
+            W15K3aNodeKindV15::Cancellation,
+            actor("board"),
+            W15K3aActionV15::CancelTreasury { shares: 0 }
+        )
+        .is_err()
+    );
+    let mut invalid = c.clone();
+    invalid.clocks.notice_by = invalid.clocks.resolution_at.date.add_days(-1);
+    invalid.clocks.creditor_notice_deadline = invalid.clocks.notice_by.add_days(30);
+    assert!(validate_w15_k3a_config(&invalid).is_err());
+    let mut invalid = c.clone();
+    invalid.purpose = W15K3aPurposeV15::CapitalReduction;
+    invalid.reduction_target_shares = 1;
+    invalid.reduction_denominator = 100;
+    invalid.exchange_filing_id = invalid.egm_resolution_id.clone();
+    assert!(validate_w15_k3a_config(&invalid).is_err());
+}
+fn reduction_fixture() -> (W15K3aConfigV15, W15K3aStateV15, W15K3aContextV16) {
+    let (mut c, mut s) = fixture();
+    c.purpose = W15K3aPurposeV15::CapitalReduction;
+    c.reduction_target_shares = 1;
+    c.reduction_denominator = 100;
+    c.clocks.buyback_at = at(2024, 3, 1);
+    c.clocks.cancel_by = c.clocks.buyback_at.date.add_days(10);
+    c.initial_registered_shares.insert(actor("holder"), 98);
+    c.initial_treasury_lots.insert("lot".into(), 2);
+    s.registered_shares = c.initial_registered_shares.clone();
+    s.treasury_shares = 2;
+    s.treasury_lots = c.initial_treasury_lots.clone();
+    s.egm_resolved = true;
+    s.csrc_filed = true;
+    s.exchange_filed = true;
+    s.notice_sent = true;
+    s.announcement_published = true;
+    s.creditor_paid_fen = ExactRatio::integer(100);
+    s.unresolved_claim_fen = ExactRatio::integer(0);
+    s.cash_fen.insert(actor("creditor"), 10100);
+    s.cash_fen.insert(actor("issuer"), 9900);
+    s.last_at = Some(c.clocks.buyback_at.clone());
+    let x = W15K3aContextV16 {
+        reduction_authorization: "authorized".into(),
+        treasury: BTreeMap::from([(
+            "lot".into(),
+            W15K3aTreasuryLotContextV16 {
+                purpose: c.purpose,
+                acquired_at: c.clocks.buyback_at.date,
+                shares: 2,
+                cost_fen: ExactRatio::integer(160),
+            },
+        )]),
+        publication_on: Some(c.clocks.announcement_by),
+        ..Default::default()
+    };
+    (c, s, x)
+}
+#[test]
+fn strict_cancellation_applies_only_the_authorized_count_and_cost_once() {
+    use W15K3aActionV15 as A;
+    use W15K3aNodeKindV15 as N;
+    let (c, s, x) = reduction_fixture();
+    let cancel = |shares| {
+        strict_step(
+            &c,
+            &s,
+            &x,
+            at(2024, 3, 6),
+            N::Cancellation,
+            "board",
+            A::CancelTreasury { shares },
+        )
+    };
+    assert!(cancel(2).is_err());
+    let (s, x) = cancel(1).unwrap();
+    assert_eq!((s.treasury_shares, s.cancelled_shares), (1, 1));
+    assert_eq!(x.treasury["lot"].cost_fen, ExactRatio::integer(80));
+    let adjust = A::AdjustStrike {
+        movement: W15K3aStrikeMoveV15::Downward,
+    };
+    let (s, x) = strict_step(&c, &s, &x, at(2024, 3, 7), N::Vote, "board", adjust.clone()).unwrap();
+    assert_eq!(s.strike_fen, ExactRatio::new(4920, 99).unwrap());
+    assert!(strict_step(&c, &s, &x, at(2024, 3, 8), N::Vote, "board", adjust).is_err());
+}
+#[test]
+fn fictitious_cancellation_cannot_reset_an_unchanged_register() {
+    let (c, s, mut x) = reduction_fixture();
+    x.cancellations.push(W15K3aCancellationContextV16 {
+        at: c.clocks.buyback_at.clone(),
+        before_shares: 100,
+        cancelled_shares: 1,
+        before_strike_fen: s.strike_fen.clone(),
+        attributable_cost_fen: ExactRatio::integer(80),
+        adjusted: false,
+    });
+    let r = strict_step(
+        &c,
+        &s,
+        &x,
+        at(2024, 3, 7),
+        W15K3aNodeKindV15::Vote,
+        "board",
+        W15K3aActionV15::AdjustStrike {
+            movement: W15K3aStrikeMoveV15::Downward,
+        },
+    );
+    assert!(r.is_err());
+}
+#[test]
+fn dated_reset_uses_the_previous_twenty_sessions_even_for_a_weekend_vote() {
+    use W15K3aActionV15 as A;
+    use W15K3aNodeKindV15 as N;
+    let (mut c, mut s) = fixture();
+    c.actors.shareholders = BTreeMap::from([(actor("voter"), 100)]);
+    c.initial_registered_shares = c.actors.shareholders.clone();
+    c.initial_cash_fen.insert(actor("voter"), 1000);
+    s.cash_fen = c.initial_cash_fen.clone();
+    s.registered_shares = c.initial_registered_shares.clone();
+    let mut x = W15K3aContextV16 {
+        contractual_reset_floor_fen: Some(ExactRatio::integer(20)),
+        ..Default::default()
+    };
+    let mut d = c.clocks.vote_at.date;
+    assert!(!c.calendar.is_business_day(d).unwrap());
+    while x.reset_observations.len() < 20 {
+        d = d.add_days(-1);
+        if c.calendar.is_business_day(d).unwrap() {
+            x.reset_observations.push(ShortSwingObservationV16 {
+                date: d,
+                turnover_fen: ExactRatio::integer(10),
+                volume_shares: 1,
+            });
+        }
+    }
+    x.reset_observations.reverse();
+    x.reset_observations[0].volume_shares = 20;
+    x.reset_observations[0].turnover_fen = ExactRatio::integer(800);
+    let (s, mut x) = strict_step(
+        &c,
+        &s,
+        &x,
+        c.clocks.vote_at.clone(),
+        N::Vote,
+        "voter",
+        A::VoteDownward { yes: true },
+    )
+    .unwrap();
+    let adjust = |context: &W15K3aContextV16| {
+        strict_step(
+            &c,
+            &s,
+            context,
+            c.clocks.effective_at.clone(),
+            N::Vote,
+            "board",
+            A::AdjustStrike {
+                movement: W15K3aStrikeMoveV15::Downward,
+            },
+        )
+    };
+    assert_eq!(
+        adjust(&x).unwrap().0.strike_fen,
+        ExactRatio::new(990, 39).unwrap()
+    );
+    x.reset_observations[19].turnover_fen = ExactRatio::integer(44);
+    assert_eq!(adjust(&x).unwrap().0.strike_fen, ExactRatio::integer(44));
+    x.contractual_reset_floor_fen = Some(ExactRatio::integer(45));
+    assert_eq!(adjust(&x).unwrap().0.strike_fen, ExactRatio::integer(45));
+    for field in 0..5 {
+        let mut bad = x.clone();
+        let o = &mut bad.reset_observations[4];
+        match field {
+            0 => o.turnover_fen = ExactRatio::integer(0),
+            1 => o.volume_shares = 0,
+            2 => o.date = x.reset_observations[3].date,
+            3 => {
+                bad.reset_observations.remove(12);
+            }
+            _ => bad.contractual_reset_floor_fen = Some(ExactRatio::integer(51)),
+        }
+        assert!(adjust(&bad).is_err());
+    }
+}
+
+#[test]
+fn forged_pending_adjustment_and_votes_without_record_ownership_are_rejected() {
+    let (c, mut s) = fixture();
+    s.last_at = Some(c.clocks.vote_at.clone());
+    s.pending_strike_fen = Some(ExactRatio::integer(1));
+    assert!(validate_w15_k3a_state(&c, &s).is_err());
+    s.pending_strike_fen = None;
+    s.record_cb_holders = c.actors.cb_holders.clone();
+    assert!(
+        k3a_step(
+            &c,
+            &s,
+            at(2024, 1, 22),
+            W15K3aNodeKindV15::Vote,
+            actor("holder"),
+            W15K3aActionV15::VoteDownward { yes: true }
+        )
+        .is_err()
+    );
+    s.ballots.insert(actor("holder"), true);
+    assert!(validate_w15_k3a_state(&c, &s).is_err());
+    s.record_shareholders = c.actors.shareholders.clone();
+    assert!(validate_w15_k3a_state(&c, &s).is_err());
+}
+#[test]
+fn legacy_adjustment_applies_once_in_its_declared_window() {
+    use W15K3aActionV15 as A;
+    use W15K3aNodeKindV15 as N;
+    let (mut c, mut s) = fixture();
+    c.purpose = W15K3aPurposeV15::CapitalReduction;
+    c.reduction_target_shares = 1;
+    c.reduction_denominator = 100;
+    s.registered_shares.insert(actor("holder"), 99);
+    s.cancelled_shares = 1;
+    s.buyback_paid_fen = 80;
+    let adjust = |s: &W15K3aStateV15, when| {
+        k3a_step(
+            &c,
+            s,
+            when,
+            N::Vote,
+            actor("board"),
+            A::AdjustStrike {
+                movement: W15K3aStrikeMoveV15::Downward,
+            },
+        )
+    };
+    let s = adjust(&s, c.clocks.vote_at.clone()).unwrap();
+    assert_eq!(s.strike_fen, ExactRatio::integer(50));
+    assert_eq!(
+        s.pending_strike_fen,
+        Some(ExactRatio::new(4920, 99).unwrap())
+    );
+    assert!(adjust(&s, at(2024, 1, 22)).is_err());
+    assert!(adjust(&s, c.clocks.effective_at.clone()).is_err());
+    let mut bad = s.clone();
+    bad.pending_strike_fen = Some(ExactRatio::integer(1));
+    assert!(validate_w15_k3a_state(&c, &bad).is_err());
+    let s = k3a_step(
+        &c,
+        &s,
+        c.clocks.effective_at.clone(),
+        N::Vote,
+        actor("board"),
+        A::Wait,
+    )
+    .unwrap();
+    assert_eq!(s.strike_fen, ExactRatio::new(4920, 99).unwrap());
+    assert!(adjust(&s, at(2024, 1, 24)).is_err());
+}
+
+#[test]
+fn converted_shares_do_not_restore_a_sellers_reduction_quota() {
+    use W15K3aActionV15 as A;
+    use W15K3aNodeKindV15 as N;
+    let (mut c, mut s) = fixture();
+    c.purpose = W15K3aPurposeV15::CapitalReduction;
+    c.reduction_target_shares = 1;
+    c.reduction_denominator = 100;
+    c.clocks.buyback_at = at(2024, 7, 2);
+    c.clocks.cancel_by = c.clocks.buyback_at.date.add_days(10);
+    s.announcement_published = true;
+    let buy = |s: &W15K3aStateV15, when| {
+        k3a_step(
+            &c,
+            s,
+            when,
+            N::Buyback,
+            actor("board"),
+            A::Buyback {
+                owner: actor("holder"),
+                shares: 1,
+                price_fen: 20,
+            },
+        )
+    };
+    let s = buy(&s, c.clocks.buyback_at.clone()).unwrap();
+    let s = k3a_step(
+        &c,
+        &s,
+        c.clocks.convert_open_at.clone(),
+        N::Conversion,
+        actor("holder"),
+        A::Convert {
+            holder: actor("holder"),
+            units: 1,
+            source: W15K3aConversionSourceV15::NewIssue,
+        },
+    )
+    .unwrap();
+    assert_eq!(s.registered_shares[&actor("holder")], 101);
+    assert!(buy(&s, at(2024, 7, 4)).is_err());
+}
+#[test]
+fn unfunded_or_overlarge_transfers_do_not_erase_a_feasible_wait() {
+    use W15K3aActionV15 as A;
+    use W15K3aNodeKindV15 as N;
+    let (mut c, mut s) = fixture();
+    c.initial_cash_fen.insert(actor("issuer"), 10);
+    s.cash_fen = c.initial_cash_fen.clone();
+    let nodes = vec![
+        W15K3aNodeV15 {
+            at: c.clocks.resolution_at.clone(),
+            kind: N::Resolution,
+            stages: vec![],
+            successors: vec![ExactEdgeV11 {
+                child: 1,
+                probability: ExactRatio::integer(1),
+                discount: ExactRatio::integer(1),
+            }],
+        },
+        W15K3aNodeV15 {
+            at: c.clocks.settlement_at.clone(),
+            kind: N::Settlement,
+            stages: vec![W15K3aStageV15 {
+                actor: actor("board"),
+                actions: vec![
+                    ("excess".into(), A::PayCreditor { fen: 101 }),
+                    ("unfunded".into(), A::PayCreditor { fen: 11 }),
+                    ("wait".into(), A::Wait),
+                ],
+            }],
+            successors: vec![],
+        },
+    ];
+    let result = solve_w15_k3a(&c, &s, &nodes).unwrap();
+    assert_eq!(result.policy.choices.values().next().unwrap(), "wait");
+    verify_w15_k3a_deviation(&c, &s, &nodes, &result.policy).unwrap();
+}
+#[test]
+fn dated_cancellation_rounds_only_at_the_published_quote_and_uses_its_live_basis() {
+    // 2025-07-22 Yake convertible adjustment. Use fen throughout.
+    let e = W15K3aCancellationContextV16 {
+        at: at(2025, 7, 22),
+        before_shares: 1_251_700_032,
+        cancelled_shares: 3_570_000,
+        before_strike_fen: ExactRatio::integer(538),
+        attributable_cost_fen: ExactRatio::integer(3_570_000 * 447 / 2),
+        adjusted: false,
+    };
+    let price = cancellation_strike_with_context_v16(&e).unwrap();
+    // Independently apply the published negative new-issue ratio in half-fen units.
+    let expected = (
+        538 * 2 * 1_251_700_032u128 - 447 * 3_570_000,
+        2 * (1_251_700_032u128 - 3_570_000),
+    );
+    assert_eq!(price, ExactRatio::new(expected.0, expected.1).unwrap());
+    assert_eq!(
+        (2 * price.numerator + price.denominator) / (2 * price.denominator),
+        539
+    );
+}
+#[test]
+fn strict_partial_cancellations_conserve_lot_cost_and_chain_event_supply() {
+    use W15K3aActionV15 as A;
+    use W15K3aNodeKindV15 as N;
+    let (mut c, s, mut x) = reduction_fixture();
+    c.reduction_target_shares = 2;
+    x.treasury.get_mut("lot").unwrap().cost_fen = ExactRatio::integer(161);
+    let cancel = A::CancelTreasury { shares: 1 };
+    let adjust = A::AdjustStrike {
+        movement: W15K3aStrikeMoveV15::Downward,
+    };
+    let (s, x) = strict_step(
+        &c,
+        &s,
+        &x,
+        at(2024, 3, 6),
+        N::Cancellation,
+        "board",
+        cancel.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        x.cancellations[0].attributable_cost_fen,
+        ExactRatio::new(161, 2).unwrap()
+    );
+    assert_eq!(
+        x.treasury["lot"].cost_fen,
+        x.cancellations[0].attributable_cost_fen
+    );
+    assert!(
+        strict_step(
+            &c,
+            &s,
+            &x,
+            at(2024, 3, 7),
+            N::Cancellation,
+            "board",
+            cancel.clone()
+        )
+        .is_err()
+    );
+    let (s, x) = strict_step(&c, &s, &x, at(2024, 3, 7), N::Vote, "board", adjust.clone()).unwrap();
+    let (s, x) = strict_step(
+        &c,
+        &s,
+        &x,
+        at(2024, 3, 11),
+        N::Cancellation,
+        "board",
+        cancel,
+    )
+    .unwrap();
+    assert_eq!(x.cancellations[1].before_shares, 99);
+    assert_eq!(x.treasury["lot"].cost_fen, ExactRatio::integer(0));
+    let (s, x) = strict_step(&c, &s, &x, at(2024, 3, 12), N::Vote, "board", adjust).unwrap();
+    assert_eq!(s.strike_fen, ExactRatio::new(5000 - 161, 98).unwrap());
+    for field in 0..5 {
+        let mut bad = x.clone();
+        match field {
+            0 => bad.cancellations[0].before_shares = 101,
+            1 => bad.cancellations[1].at = bad.cancellations[0].at.clone(),
+            2 => bad.cancellations[0].adjusted = false,
+            3 => bad.cancellations[0].attributable_cost_fen = ExactRatio::integer(1),
+            _ => bad.treasury.get_mut("lot").unwrap().cost_fen = ExactRatio::integer(1),
+        }
+        assert!(strict_step(&c, &s, &bad, at(2024, 3, 13), N::Terminal, "board", A::Wait).is_err());
+    }
+}
+
+#[test]
+fn treasury_and_converted_shares_cannot_be_fabricated_by_balancing_the_register() {
+    let (c, s) = fixture();
+    let mut invalid = s.clone();
+    invalid.registered_shares.insert(actor("holder"), 101);
+    invalid.conversion_new_shares = 1;
+    invalid.conversion_delivered_shares = 1;
+    assert!(validate_w15_k3a_state(&c, &invalid).is_err());
+    let mut invalid = s;
+    invalid.registered_shares.insert(actor("holder"), 99);
+    invalid.treasury_shares = 1;
+    invalid.treasury_lots.insert("gift".into(), 1);
+    assert!(validate_w15_k3a_state(&c, &invalid).is_err());
+}
+
+#[test]
+fn treasury_eligibility_checked_before_delivery_and_not_backdated_to_checkpoint() {
+    use W15K3aActionV15 as A;
+    use W15K3aNodeKindV15 as N;
+    let (mut c, mut s) = fixture();
+    c.initial_registered_shares.insert(actor("holder"), 99);
+    c.initial_treasury_lots.insert("lot".into(), 1);
+    c.clocks.treasury_dispose_by = c.clocks.convert_open_at.date;
+    s.registered_shares = c.initial_registered_shares.clone();
+    s.treasury_lots = c.initial_treasury_lots.clone();
+    s.treasury_shares = 1;
+    s.last_at = Some(c.clocks.buyback_at.clone());
+    let a = A::Convert {
+        holder: actor("holder"),
+        units: 1,
+        source: W15K3aConversionSourceV15::TreasuryFirst,
+    };
+    assert!(
+        k3a_step(
+            &c,
+            &s,
+            at(2024, 7, 4),
+            N::Conversion,
+            actor("holder"),
+            a.clone()
+        )
+        .is_err()
+    );
+    let mut x = W15K3aContextV16 {
+        treasury: BTreeMap::from([(
+            "lot".into(),
+            W15K3aTreasuryLotContextV16 {
+                purpose: c.purpose,
+                acquired_at: date(2024, 1, 23),
+                shares: 1,
+                cost_fen: ExactRatio::integer(39),
+            },
+        )]),
+        ..Default::default()
+    };
+    assert!(
+        strict_step(
+            &c,
+            &s,
+            &x,
+            c.clocks.convert_open_at.clone(),
+            N::Conversion,
+            "holder",
+            a.clone()
+        )
+        .is_err()
+    );
+    x.treasury.get_mut("lot").unwrap().acquired_at = c.clocks.buyback_at.date;
+    let (s, x) = strict_step(
+        &c,
+        &s,
+        &x,
+        c.clocks.convert_open_at.clone(),
+        N::Conversion,
+        "holder",
+        a,
+    )
+    .unwrap();
+    assert_eq!(
+        (s.conversion_treasury_shares, s.conversion_new_shares),
+        (1, 1)
+    );
+    assert_eq!(x.treasury["lot"].cost_fen, ExactRatio::integer(0));
+}

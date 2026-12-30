@@ -3,7 +3,7 @@ use crate::{
     Complex, HestonParams, PtdHestonPiece, ptd_heston_and_asian::ptd_riccati_step,
     short_rate::decay_integral_ratio,
 };
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff};
 use ql_math::{MathError, gauss_kronrod_integrate_report};
 use thiserror::Error;
 
@@ -110,7 +110,33 @@ impl HestonForwardStart {
         }
     }
 
-    fn legs(&self, units: ForwardStartUnits, recorded: Option<f64>, k: f64) -> Result<Legs> {
+    fn legs(
+        &self,
+        units: ForwardStartUnits,
+        recorded: Option<f64>,
+        k: f64,
+        log_carry: Option<f64>,
+    ) -> Result<Legs> {
+        if let Some(growth) = log_carry {
+            let [p0, p1, q0, q1] = [
+                self.discount_reset,
+                self.discount_expiry,
+                self.dividend_discount_reset,
+                self.dividend_discount_expiry,
+            ];
+            let implied = (q1.ln() - q0.ln()) - (p1.ln() - p0.ln());
+            // Log discounts can be better resolved than their exponentials.
+            let tolerance = [p0, p1, q0, q1]
+                .into_iter()
+                .map(|d| 8. * f64::EPSILON * (1. + d.ln().abs()) + f64::from_bits(1) / d)
+                .sum::<f64>();
+            if !growth.is_finite()
+                || (self.expiry_time == self.reset_time && growth != 0.)
+                || (growth - implied).abs() > tolerance
+            {
+                return Err(ForwardStartError::InvalidInput);
+            }
+        }
         let (a, b, c, d, scale, divisor) = if let Some(fix) = recorded {
             (
                 self.spot,
@@ -142,27 +168,30 @@ impl HestonForwardStart {
                 },
             )
         };
-        let asset = leg(&[a, b, scale], divisor);
-        let cash = leg(&[c, d, k, scale], divisor);
+        let unit = ScaledJetCoeff::from_f64(1.);
+        let w = unit / divisor;
+        let asset = f64::sum_products(&[(w, [a, b, scale])]);
+        let cash = f64::sum_products(&[(w, [c, d, k, scale])]);
         if ![asset, cash].iter().all(|v| v.is_finite() && *v > 0.) {
             return Err(ForwardStartError::Numerical);
         }
-        let mut difference = asset - cash;
-        // Compute ab - cdk *before* rounding a forward strike to spot
-        // moneyness, or subtracting separately discounted cash legs.
-        if difference.abs() < 0.5 * cash {
-            let cd = c * d;
-            let cdk = cd * k;
-            let residual = cd.mul_add(k, -cdk) + c.mul_add(d, -cd) * k;
-            let net = a.mul_add(b, -cdk) - residual;
-            if cd.is_normal() && cdk.is_normal() && net.is_finite() {
-                difference = if net == 0. {
-                    0.
-                } else {
-                    leg(&[net.abs(), scale], divisor).copysign(net)
-                };
+        // Net before rounding the forward or either discounted leg.
+        let difference = if let Some(growth) = log_carry.filter(|x| x.abs() < 0.01)
+            && (asset - cash).abs() < 0.5 * cash
+        {
+            let change = growth.exp_m1();
+            if let Some(level) = recorded {
+                f64::sum_products(&[
+                    (w, [self.spot, d, 1.]),
+                    (w, [self.spot, d, change]),
+                    (-w, [k, level, d]),
+                ])
+            } else {
+                f64::sum_products(&[(w, [c, d, scale, 1. - k]), (w, [c, d, scale, change])])
             }
-        }
+        } else {
+            f64::sum_products(&[(w, [a, b, 1., scale]), (-w, [c, d, k, scale])])
+        };
         Ok(Legs {
             asset,
             cash,
@@ -193,12 +222,27 @@ impl HestonForwardStart {
         known_reset: Option<f64>,
         integration: ForwardStartIntegration,
     ) -> Result<ForwardStartPrice> {
+        self.price_with_reset_and_log_carry(p, units, is_call, known_reset, None, integration)
+    }
+
+    /// Like [Self::price_with_reset], with optional log(Q/P) from the later
+    /// of today and reset to expiry. The interval growth must agree with the
+    /// supplied discounts and can carry information below their resolution.
+    pub fn price_with_reset_and_log_carry(
+        &self,
+        p: &HestonParams<f64>,
+        units: ForwardStartUnits,
+        is_call: bool,
+        known_reset: Option<f64>,
+        log_carry: Option<f64>,
+        integration: ForwardStartIntegration,
+    ) -> Result<ForwardStartPrice> {
         self.check(p, known_reset, integration)?;
         let Legs {
             asset,
             cash,
             difference,
-        } = self.legs(units, known_reset, self.moneyness)?;
+        } = self.legs(units, known_reset, self.moneyness, log_carry)?;
         let intrinsic = if is_call {
             difference.max(0.)
         } else {
@@ -206,10 +250,10 @@ impl HestonForwardStart {
         };
         let upper = if is_call { asset } else { cash };
         let law = Law::new(self, p, units)?;
-        if law.variance == 0. {
+        if law.width == 0. {
             return exact(intrinsic);
         }
-        let sd = law.variance.sqrt();
+        let sd = law.width;
         let base = law.survival
             * ql_vol::black76_with_difference(asset, cash, difference, sd, 1., difference <= 0.);
         if p.sigma_v == 0. {
@@ -222,13 +266,14 @@ impl HestonForwardStart {
         };
         let scale = asset.sqrt() * cash.sqrt() / std::f64::consts::PI;
         let tol = integration.abs_tolerance + integration.rel_tolerance * (intrinsic + base);
+        let (phase, pairs) = law.tail();
         let (corr, quad, used) = fourier(
-            |y| law.difference(y),
-            log_fk,
+            |y| law.rotated(y, phase),
+            log_fk - phase,
             sd,
             scale,
             tol,
-            law.log_atom.is_finite(),
+            pairs,
             integration,
         )?;
         let tv = base - corr;
@@ -264,6 +309,30 @@ impl HestonForwardStart {
         local: (f64, f64),
         integration: ForwardStartIntegration,
     ) -> Result<ForwardStartPrice> {
+        self.price_clipped_return_with_log_carry(
+            p,
+            units,
+            is_call,
+            known_reset,
+            local,
+            None,
+            integration,
+        )
+    }
+
+    /// Like [Self::price_clipped_return], with interval log(Q/P) as in
+    /// [Self::price_with_reset_and_log_carry].
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_clipped_return_with_log_carry(
+        &self,
+        p: &HestonParams<f64>,
+        units: ForwardStartUnits,
+        is_call: bool,
+        known_reset: Option<f64>,
+        local: (f64, f64),
+        log_carry: Option<f64>,
+        integration: ForwardStartIntegration,
+    ) -> Result<ForwardStartPrice> {
         self.check(p, known_reset, integration)?;
         let (mut lo, mut hi) = local;
         if self.moneyness != 1. || !lo.is_finite() || !hi.is_finite() || lo > hi {
@@ -276,7 +345,7 @@ impl HestonForwardStart {
             hi = hi.min(1.).max(lo);
             -1.
         };
-        let m = self.legs(units, known_reset, 1.)?;
+        let m = self.legs(units, known_reset, 1., log_carry)?;
         let anchor = m.cash;
         if lo == hi {
             return exact(lo * anchor);
@@ -284,7 +353,7 @@ impl HestonForwardStart {
         let law = Law::new(self, p, units)?;
         let ret = m.difference / anchor;
         let intrinsic = (sign * ret).clamp(lo, hi);
-        if law.variance == 0. {
+        if law.width == 0. {
             return exact(intrinsic * anchor);
         }
         let width = hi - lo;
@@ -292,7 +361,7 @@ impl HestonForwardStart {
         if !payment.is_finite() || payment <= 0. {
             return Err(ForwardStartError::Numerical);
         }
-        let sd = law.variance.sqrt();
+        let sd = law.width;
         let log_f = if ret.abs() < 0.5 {
             ret.ln_1p()
         } else {
@@ -368,6 +437,7 @@ impl HestonForwardStart {
         };
         let fk = log_ratio(high);
         let factor = payment * (0.5 * fk).exp() / std::f64::consts::PI;
+        let (phase, pairs) = law.tail();
         let diff = |y: f64| {
             let z = C::new(0.5, -y);
             let shape = if gap == 0. {
@@ -377,17 +447,17 @@ impl HestonForwardStart {
             } else {
                 -exp_difference(z * lr, 0.) / gap
             };
-            law.difference(y) * shape
+            law.rotated(y, phase) * shape
         };
         let mut cfg = integration;
         cfg.max_evaluations -= used;
         let (adjust, e, evals) = fourier(
             diff,
-            fk,
+            fk - phase,
             sd,
             factor,
             integration.abs_tolerance + integration.rel_tolerance * base.abs(),
-            law.log_atom.is_finite(),
+            pairs,
             cfg,
         )?;
         let price = sign.mul_add(adjust, base);
@@ -448,12 +518,13 @@ fn checked_price(
 struct Law {
     dt: f64,
     piece: PtdHestonPiece<f64>,
-    v0_decay: f64,
-    immigration_time: f64,
-    lambda: f64,
+    reset: f64,
+    tilt: C,
+    v0: f64,
     log_atom: f64,
     survival: f64,
     variance: f64,
+    width: f64,
 }
 impl Law {
     fn new(
@@ -463,62 +534,107 @@ impl Law {
     ) -> Result<Self> {
         let t = s.reset_time;
         let dt = s.expiry_time - t;
-        let a = p.kappa * p.theta;
+        let no_source = p.kappa == 0. || p.theta == 0.;
         let b = if units == ForwardStartUnits::Currency {
             p.kappa - p.rho * p.sigma_v
         } else {
             p.kappa
         };
-        let clock = t * decay_integral_ratio(b * t);
-        let v0_decay = p.v0 * (-b * t).exp();
-        let lambda = 0.5 * p.sigma_v * p.sigma_v * clock;
-        let kdt = p.kappa * dt;
-        let phi = decay_integral_ratio(kdt);
-        let complement = if kdt < 1e-4 {
-            kdt * (0.5 - kdt * (1. / 6. - kdt / 24.))
-        } else {
-            1. - phi
-        };
-        let integrated = dt * ((v0_decay + a * clock) * phi + p.theta * complement);
-        let log_atom = if a == 0. && lambda > 0. {
-            -v0_decay / lambda
+        let x = b * t;
+        // For b<0 cancel exp(−bt) in the reset atom before it overflows.
+        let clock = t * decay_integral_ratio(x.abs());
+        let decay = (-x.max(0.)).exp();
+        let log_atom = if no_source && p.sigma_v > 0. && t > 0. {
+            let weight = ScaledJetCoeff::from_log_product(-2., -x.max(0.));
+            (weight * p.v0 / p.sigma_v / p.sigma_v / clock).to_f64()
         } else {
             f64::NEG_INFINITY
         };
         let survival = -log_atom.exp_m1();
-        let variance = if dt == 0. || (p.v0 == 0. && a == 0.) {
-            0.
+        let immigration = if b == p.kappa {
+            p.theta * (-(-x).exp_m1())
         } else {
-            let v = integrated / survival;
-            if !(v.is_finite() && v > 0. && lambda.is_finite()) {
+            p.theta * (p.kappa * clock)
+        };
+        let reset_mean = p.v0 * decay + immigration;
+        let integrated = dt
+            * crate::heston::mean_reverting_average(
+                reset_mean,
+                p.theta * x.min(0.).exp(),
+                p.kappa * dt,
+            );
+        let (variance, width) = if dt == 0. || (p.v0 == 0. && no_source) {
+            (0., 0.)
+        } else if p.sigma_v == 0. {
+            let sd = crate::geometric_heston_asian::deterministic_width(
+                p,
+                1,
+                &[t],
+                Some(s.expiry_time),
+                integrated,
+            );
+            if !sd.is_finite() {
                 return Err(ForwardStartError::Numerical);
             }
-            v
+            (integrated, sd)
+        } else {
+            // Only the Gaussian control and the frequency map use the
+            // conditional mean. Bound their width to resolve the Lewis
+            // denominator even when the stock-tilted mean is enormous.
+            let expected =
+                crate::cross_asset_model::apply_log_growth(integrated / survival, -x.min(0.));
+            if expected.is_nan() || expected <= 0. {
+                return Err(ForwardStartError::Numerical);
+            }
+            let v = expected.min(16.);
+            (v, v.sqrt())
         };
         Ok(Self {
             dt,
             piece: PtdHestonPiece::from_heston(p),
-            v0_decay,
-            immigration_time: a * clock,
-            lambda,
+            reset: t,
+            tilt: if units == ForwardStartUnits::Currency {
+                C::from_f64(0., -1.)
+            } else {
+                C::zero()
+            },
+            v0: p.v0,
             log_atom,
             survival,
             variance,
+            width,
         })
+    }
+    // At |ρ|=1 the root in the Heston solution grows as √|y|.
+    // Move the remaining linear phase to the Fourier kernel so its
+    // half-period pairing damps the slow oscillatory tail.
+    fn tail(&self) -> (f64, usize) {
+        let p = &self.piece;
+        if p.rho.abs() == 1. {
+            let initial = if self.reset == 0. { self.v0 } else { 0. };
+            let phase = p.rho * (p.kappa * p.theta * self.dt + initial) / p.sigma_v;
+            if phase != 0. && phase.abs() < 4. * self.width {
+                return (phase, 4);
+            }
+        }
+        (0., if self.log_atom.is_finite() { 2 } else { 0 })
+    }
+    fn rotated(&self, y: f64, phase: f64) -> C {
+        let difference = self.difference(y);
+        if phase == 0. {
+            difference
+        } else {
+            difference * C::new(0., phase * y).exp()
+        }
     }
     fn difference(&self, y: f64) -> C {
         let (bv, av) = ptd_riccati_step(&self.piece, self.dt, C::new(y, -0.5), C::zero());
-        let beta = bv * self.lambda;
-        let one = C::one() - beta;
-        // -log(1−beta)/beta is analytic at zero; no division by κ−ρσ.
-        let l = if beta.re.hypot(beta.im) < 0.05 {
-            (1..=14)
-                .rev()
-                .fold(C::from_real(1. / 15.), |a, j| a * beta + 1. / j as f64)
+        let (d, a) = if self.reset > 0. {
+            ptd_riccati_step(&self.piece, self.reset, self.tilt, bv)
         } else {
-            -one.ln() / beta
+            (bv, C::zero())
         };
-        let log_h = av + bv * (l * self.immigration_time + C::from_real(self.v0_decay) / one);
+        let log_h = av + a + d * self.v0;
         let log_bs = -0.5 * self.variance * (y * y + 0.25);
         if self.log_atom.is_finite() {
             exp_difference(log_h, self.log_atom) - self.survival * log_bs.exp()
@@ -534,7 +650,7 @@ pub(super) fn fourier<T: Real>(
     sd: f64,
     scale: T,
     tol: f64,
-    has_atom: bool,
+    pairs: usize,
     integration: ForwardStartIntegration,
 ) -> Result<(T, f64, usize)> {
     if ![sd, scale.val(), tol]
@@ -553,11 +669,11 @@ pub(super) fn fourier<T: Real>(
     let mut used = 0;
     // An absorbed reset leaves an algebraic continuous tail. For an
     // oscillatory kernel H use I(H)=½∫₀ᵃ e^{imy}Hdy+½I(H−H(·+a)),
-    // a=π/|m|, twice. Exact half-period pairing damps the slow tail
+    // a=π/|m|, twice or four times. Half-period pairing damps the tail
     // without dropping it or integrating a spurious deterministic atom.
     let half_period = std::f64::consts::PI / log_fk.val().abs();
-    let paired = has_atom && (half_period * sd).is_finite() && half_period * sd < 1e6;
-    let cost = if paired { 3 } else { 1 };
+    let paired = pairs > 0 && (half_period * sd).is_finite() && half_period * sd < 1e6;
+    let cost = if paired { pairs + 1 } else { 1 };
     let mut sweep = |s: f64, n: usize| -> Result<(T, f64)> {
         let (mut value, mut err) = (T::zero(), 0.0);
         let cut = if paired {
@@ -578,7 +694,18 @@ pub(super) fn fourier<T: Real>(
                 };
                 let h1 = shifted(1.0);
                 let h2 = shifted(2.0);
-                h = if x < cut {
+                h = if pairs == 4 {
+                    let h3 = shifted(3.0);
+                    let h4 = shifted(4.0);
+                    if x < cut {
+                        h - h1 * T::from_f64(15. / 16.) + h2 * T::from_f64(11. / 16.)
+                            - h3 * T::from_f64(5. / 16.)
+                            + h4 * T::from_f64(1. / 16.)
+                    } else {
+                        (h - (h1 + h3) * T::from_f64(4.) + h2 * T::from_f64(6.) + h4)
+                            * T::from_f64(1. / 16.)
+                    }
+                } else if x < cut {
                     h - h1 * T::from_f64(0.75) + h2 * T::from_f64(0.25)
                 } else {
                     (h - h1 * T::from_f64(2.0) + h2) * T::from_f64(0.25)
@@ -627,15 +754,6 @@ fn quadrature_error(e: MathError) -> ForwardStartError {
         ForwardStartError::Numerical
     } else {
         ForwardStartError::NoConvergence
-    }
-}
-
-fn leg(factors: &[f64], divisor: f64) -> f64 {
-    let v = factors.iter().product::<f64>() / divisor;
-    if v.is_normal() {
-        v
-    } else {
-        (factors.iter().map(|x| x.ln()).sum::<f64>() - divisor.ln()).exp()
     }
 }
 

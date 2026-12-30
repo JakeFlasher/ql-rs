@@ -14,8 +14,8 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use crate::harness::{
-    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, patch_row_parity,
-    run_comparison_ordered, zero_sample_row,
+    ComparisonRow, bench_pair, configured_counts, def_ordered_forwarders, max_rel_diff,
+    patch_row_parity, zero_sample_row,
 };
 use ql_ad::{Dual, Real};
 use ql_commodities::{
@@ -79,42 +79,23 @@ pub(super) fn bench_parity_pair(
     base: impl Fn() -> Vec<f64>,
     sota: impl Fn() -> Vec<f64>,
 ) -> ComparisonRow {
-    let cfg = BenchConfig::one_per_sample(1, 5);
-    if cfg.samples == 0 {
-        return zero_sample_row(id, desc, tol);
-    }
-    let (mut lb, mut ls) = (None, None);
-    let mut row = run_comparison_ordered(
+    let summarize = |out: Vec<f64>| {
+        assert_eq!(out.len(), weights.len(), "{tag} weights length mismatch");
+        let sum = out.iter().zip(weights).map(|(&v, &w)| v * w).sum::<f64>() / out.len() as f64;
+        (out, sum)
+    };
+    let Some((mut row, b, s)) = bench_pair(
         id,
         desc,
-        cfg,
         tol,
         rev,
-        || {
-            let out = base();
-            let s = weighted_checksum(&out, weights);
-            lb = Some(out);
-            s
-        },
-        || {
-            let out = sota();
-            let s = weighted_checksum(&out, weights);
-            ls = Some(out);
-            s
-        },
-    );
-    let (Some(b), Some(s)) = (lb, ls) else {
+        || summarize(base()),
+        || summarize(sota()),
+    ) else {
         return zero_sample_row(id, desc, tol);
     };
-    assert_eq!(b.len(), weights.len(), "{tag} weights length mismatch");
-    let md = max_rel_diff(&s, &b, tol, tag);
-    patch_row_parity(&mut row, md);
+    patch_row_parity(&mut row, max_rel_diff(&s, &b, tol, tag));
     row
-}
-
-fn weighted_checksum(out: &[f64], weights: &[f64]) -> f64 {
-    debug_assert_eq!(out.len(), weights.len());
-    out.iter().zip(weights).map(|(&v, &w)| v * w).sum::<f64>() / out.len() as f64
 }
 
 pub(super) fn central_fd_vec<const N: usize, const M: usize>(
@@ -166,20 +147,6 @@ pub(super) fn central_fd_clone<S: Clone>(
     bump(&mut up, h);
     bump(&mut dn, -h);
     (f(&up) - f(&dn)) / (2.0 * h)
-}
-
-fn max_rel_diff(sota: &[f64], base: &[f64], lim: f64, tag: &str) -> f64 {
-    assert_eq!(sota.len(), base.len(), "{tag} length mismatch");
-    let mut md = 0.0_f64;
-    for (i, (&s, &b)) in sota.iter().zip(base).enumerate() {
-        let rel = (s - b).abs() / b.abs().max(1.0);
-        assert!(
-            rel < lim,
-            "{tag}[{i}] sota={s:.8e} base={b:.8e} rel={rel:.3e} >= {lim:.3e}"
-        );
-        md = md.max(rel);
-    }
-    md
 }
 
 // ============================================================================

@@ -1,7 +1,8 @@
-use crate::cev_gjr_clv::ln_gamma_real;
+use crate::cev_gjr_clv::{ln_gamma_real, log_gamma_pdf_real, log_quadratic};
+use crate::cross_asset_model::heston_sv::smooth_sqrt_pos;
 use crate::{BatesParams, ModelsError};
 use ql_ad::{Real, TapeScope};
-use ql_math::ou_moments::decay_ratio;
+use ql_math::ou_moments::{decay_ratio, log_ratio};
 use ql_math::quadrature::gauss_legendre;
 use ql_math::quadrature_ode::gauss_laguerre;
 pub fn replicate_cboe_vix_index<T: Real>(expiry: T, rate: T, forward: T, quotes: &[(T, T)]) -> T {
@@ -26,7 +27,7 @@ pub fn replicate_cboe_vix_index<T: Real>(expiry: T, rate: T, forward: T, quotes:
     }
     // Duplicate strikes do not define a finite integration cell.  Keep the
     // first occurrence to avoid double-counting their option quote.
-    q.dedup_by(|a, b| (a.0.val() - b.0.val()).abs() <= 1e-14);
+    q.dedup_by(|a, b| a.0.val() == b.0.val());
     if q.len() < 2 {
         return T::zero();
     }
@@ -43,7 +44,7 @@ pub fn replicate_cboe_vix_index<T: Real>(expiry: T, rate: T, forward: T, quotes:
         if dk.val() <= 0.0 {
             return T::zero();
         }
-        sum += dk / (k * k) * q[i].1.max_val(T::zero());
+        sum += (dk / k) * (q[i].1.max_val(T::zero()) / k);
     }
     let k0 = q
         .iter()
@@ -51,7 +52,7 @@ pub fn replicate_cboe_vix_index<T: Real>(expiry: T, rate: T, forward: T, quotes:
         .map(|(k, _)| *k)
         .last()
         .unwrap_or(q[0].0);
-    let fk_m1 = forward / k0 - T::one();
+    let fk_m1 = (forward - k0) / k0;
     let var = (sum * T::from_f64(2.0) / expiry) * (rate * expiry).exp() - fk_m1 * fk_m1 / expiry;
     T::from_f64(100.0) * var.max_val(T::zero()).sqrt()
 }
@@ -62,48 +63,79 @@ pub struct VixOptionValuation<T: Real> {
     pub put_price: T,
 }
 
-fn invert_vix_call_implied_vol<T: Real>(
-    vix_fut: T,
-    strike: T,
-    t_exp: T,
-    vix_call_undisc: T,
-    fallback_vol: T,
-) -> T {
-    let f_val = vix_fut.val().max(1e-8);
-    let k_val = strike.val().max(1e-8);
-    let t_val = t_exp.val().max(1e-8);
-    let intrinsic_val = (f_val - k_val).max(0.0);
-    let target_val = vix_call_undisc.val();
-    if target_val <= intrinsic_val + 1e-5 {
-        return fallback_vol;
+fn integrate_legendre<T: Real>(lo: T, hi: T, panels: usize, order: usize, f: impl Fn(T) -> T) -> T {
+    let rule = gauss_legendre(order);
+    let width = (hi - lo) / (panels as f64);
+    let mut sum = T::zero();
+    for panel in 0..panels {
+        for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+            let z = lo + width * (panel as f64 + (node + 1.) * 0.5);
+            sum += f(z) * weight;
+        }
     }
-    let bs_undisc_f64 =
-        |vol: f64| -> f64 { ql_vol::black_scholes_price(f_val, k_val, vol, t_val, 0.0, 0.0, true) };
-    let mut hi = 5.0;
-    while bs_undisc_f64(hi) < target_val && hi < 1e4 {
-        hi *= 2.0;
-    }
-    let Ok(iv_root) =
-        ql_math::brent_solve(|vol| bs_undisc_f64(vol) - target_val, 1e-8, hi, 1e-12, 100)
-    else {
-        return fallback_vol;
-    };
-    let iv_t = T::from_f64(iv_root);
-    let st = iv_t * t_exp.sqrt();
-    let d1 = (vix_fut.ln() - strike.ln()) / st + st * 0.5;
-    let f_x = vix_fut * t_exp.sqrt() * d1.norm_pdf();
-    let f_xx = f_x.val() * d1.val() * (d1.val() - st.val()) / iv_root;
-    ql_ad::ift_lift_1d(
-        iv_root,
-        |s| {
-            ql_vol::black_scholes_price(vix_fut, strike, s, t_exp, T::zero(), T::zero(), true)
-                - vix_call_undisc
-        },
-        f_x,
-        f_xx,
-    )
+    sum * width * 0.5
 }
 
+// VIX² = a v_T + b. The CIR transition equals a Poisson mixture of
+// gamma laws with scale sigma_v² * decay_time / 2.
+struct CirVix<T> {
+    a: T,
+    b: T,
+    initial: T,
+    target: T,
+    mean_v: T,
+    mean_vix2: T,
+    decay_time: T,
+    sigma: T,
+}
+
+impl<T: Real> CirVix<T> {
+    fn new(p: &BatesParams<T>, expiry: T, window: f64) -> Self {
+        let h = p.heston;
+        let kt = h.kappa * expiry;
+        let e = (-kt).exp();
+        let change = -(-kt).exp_m1();
+        let initial = h.v0 * e;
+        let target = h.theta * change;
+        let mean_v = if change.val() <= 0.5 {
+            h.v0 + (h.theta - h.v0) * change
+        } else {
+            h.theta + (h.v0 - h.theta) * e
+        };
+        let (a, weight) = crate::heston::mean_reverting_weights(h.kappa * window);
+        let jump = if crate::cos::passive_zero(p.lambda) {
+            T::zero()
+        } else {
+            -crate::heston::merton_jump_drift(p.mu_j, p.sigma_j, p.lambda) * 2.
+        };
+        let b = h.theta * weight + jump;
+        let mean_vix2 = if weight.val() <= 0.5 {
+            mean_v + (h.theta - mean_v) * weight + jump
+        } else {
+            h.theta + (mean_v - h.theta) * a + jump
+        };
+        Self {
+            a,
+            b,
+            initial,
+            target,
+            mean_v,
+            mean_vix2,
+            decay_time: expiry * decay_ratio(kt),
+            sigma: h.sigma_v,
+        }
+    }
+
+    fn unit_variance(&self) -> T {
+        self.decay_time * (self.initial + self.target * 0.5)
+    }
+
+    fn variance(&self) -> T {
+        self.sigma * self.sigma * self.unit_variance()
+    }
+}
+
+/// Lognormal moment approximation to the VIX future and its options, in decimal volatility units.
 pub fn heston_bates_vix_future_and_option_price<T: Real>(
     p: &BatesParams<T>,
     expiry: T,
@@ -111,118 +143,29 @@ pub fn heston_bates_vix_future_and_option_price<T: Real>(
     strike: T,
     discount_factor: T,
 ) -> VixOptionValuation<T> {
-    if !expiry.all_lanes_finite()
-        || expiry.val() < 0.0
-        || !vix_window.is_finite()
-        || vix_window <= 0.0
-        || !strike.all_lanes_finite()
-        || strike.val() <= 0.0
-        || !discount_factor.all_lanes_finite()
-        || discount_factor.val() < 0.0
-        || [
-            p.heston.v0,
-            p.heston.kappa,
-            p.heston.theta,
-            p.heston.sigma_v,
-            p.heston.rho,
-            p.lambda,
-            p.mu_j,
-            p.sigma_j,
-        ]
-        .iter()
-        .any(|x| !x.all_lanes_finite())
-    {
+    if validate_bates_vix_inputs(p, expiry, vix_window, strike, discount_factor).is_err() {
         return VixOptionValuation {
             vix_future: T::zero(),
             call_price: T::zero(),
             put_price: T::zero(),
         };
     }
-    let k = p.heston.kappa;
-    let e_k_exp = (-k * expiry).exp();
-    let kw = k * T::from_f64(vix_window);
-    let a = if kw.val().abs() < 1e-6 {
-        T::one() - kw * 0.5 + kw * kw / 6.0
+    let law = CirVix::new(p, expiry, vix_window);
+    let rel_std = if law.mean_vix2.val() > 0. && law.unit_variance().val() > 0. {
+        law.sigma * law.a * law.unit_variance().sqrt() / law.mean_vix2
     } else {
-        (T::one() - (-kw).exp()) / kw
+        T::zero()
     };
-    let kappa_j = (p.mu_j + p.sigma_j * p.sigma_j * 0.5).exp() - T::one();
-    let jump = p.lambda * (kappa_j - p.mu_j);
-    let b = p.heston.theta * (T::one() - a) + T::from_f64(2.0) * jump;
-    let mean = p.heston.v0 * e_k_exp + p.heston.theta * (T::one() - e_k_exp);
-    let mu_var = (a * mean + b).max_val(T::from_f64(1e-12));
-    let t_exp = expiry.max_val(T::from_f64(1e-8));
-    let e_k = (-k * t_exp).exp();
-    let kt = k * t_exp;
-    let var_v = if kt.val().abs() < 1e-6 {
-        p.heston.sigma_v
-            * p.heston.sigma_v
-            * t_exp
-            * (p.heston.v0 + (p.heston.theta * 0.5 - p.heston.v0) * kt).max_val(T::zero())
-    } else {
-        let s2_k = p.heston.sigma_v * p.heston.sigma_v / k;
-        (p.heston.v0 * s2_k * (e_k - e_k * e_k)
-            + p.heston.theta * s2_k * 0.5 * (T::one() - e_k) * (T::one() - e_k))
-            .max_val(T::zero())
+    let rel_var = rel_std * rel_std;
+    let f = law.mean_vix2.sqrt() * (rel_var.ln_1p() * -0.125).exp();
+    let total_std = rel_std * log_ratio(rel_var).sqrt() * 0.5;
+    let price = |is_call| {
+        ql_vol::black76_undiscounted(f, strike, total_std, T::one(), is_call) * discount_factor
     };
-    let rel_var = (a * a * var_v) / (mu_var * mu_var);
-    let total_vix_var = (T::one() + rel_var).ln() * 0.25;
-    let vvol = (total_vix_var / t_exp).max_val(T::from_f64(1e-12)).sqrt();
-    let f = mu_var.sqrt() * (-total_vix_var * 0.5).exp();
-    if expiry.val() <= 0.0 {
-        return VixOptionValuation {
-            vix_future: f,
-            call_price: (f - strike).max_val(T::zero()) * discount_factor,
-            put_price: (strike - f).max_val(T::zero()) * discount_factor,
-        };
-    }
-    let c = ql_vol::black_scholes_price(f, strike, vvol, t_exp, T::zero(), T::zero(), true)
-        * discount_factor;
-    let put = ql_vol::black_scholes_price(f, strike, vvol, t_exp, T::zero(), T::zero(), false)
-        * discount_factor;
     VixOptionValuation {
         vix_future: f,
-        call_price: c,
-        put_price: put,
-    }
-}
-
-/// Cancellation-free `ln(1 + d) - d` for `d > -1`.
-#[inline]
-fn vix_ln1p_minus_delta<T: Real>(d: T) -> T {
-    if d.val().abs() < 0.15 {
-        let mut sum = T::zero();
-        let mut power = T::one();
-        for m in 0..18 {
-            sum += power / T::from_f64((m + 2) as f64);
-            power *= -d;
-        }
-        -d * d * sum
-    } else {
-        (T::one() + d).ln() - d
-    }
-}
-
-/// Cancellation-free log Gamma PDF `ln(x^(a-1) * exp(-x) / Gamma(a))` for `a > 0, x > 0`.
-#[inline]
-fn log_gamma_pdf_real<T: Real>(a: T, x: T) -> T {
-    if a.val() >= 15.0 && (x.val() - a.val()).abs() <= 0.5 * a.val() {
-        let d = (x - a) / a;
-        let inv_a = T::one() / a;
-        let inv_a2 = inv_a * inv_a;
-        let stirling_rem = inv_a
-            * (T::from_f64(1.0 / 12.0)
-                + inv_a2
-                    * (-T::from_f64(1.0 / 360.0)
-                        + inv_a2
-                            * (T::from_f64(1.0 / 1260.0)
-                                + inv_a2
-                                    * (-T::from_f64(1.0 / 1680.0)
-                                        + inv_a2 * T::from_f64(1.0 / 1188.0)))));
-        a * vix_ln1p_minus_delta(d) - x.ln() + (a / T::from_f64(std::f64::consts::TAU)).ln() * 0.5
-            - stirling_rem
-    } else {
-        (a - T::one()) * x.ln() - x - ln_gamma_real(a)
+        call_price: price(true),
+        put_price: price(false),
     }
 }
 
@@ -239,16 +182,19 @@ fn cir_half_nc_chi2_density_inner<T: Real>(alpha: T, mu: T, y: T, include_n0: bo
     if y.val() <= 0.0 {
         return T::zero();
     }
-    if mu.val() <= 0.0 {
-        if !include_n0 || alpha.val() <= 0.0 {
-            return T::zero();
+    if y.val().sqrt() - (alpha.val() + mu.val()).sqrt() > 40. {
+        return T::zero();
+    }
+    // At vanishing noncentrality the n=1 and n=2 Poisson terms still
+    // contribute to the first and second derivatives. Avoid log(mu).
+    if mu.val() * y.val() <= 0.01 * (alpha.val() + 1.) {
+        let prefactor = (log_gamma_pdf_real(alpha + T::one(), y) - mu).exp();
+        let central = if include_n0 { alpha / y } else { T::zero() };
+        let mut tail = T::one();
+        for n in (2..=10).rev() {
+            tail = T::one() + tail * mu * y / ((alpha + (n - 1) as f64) * n as f64);
         }
-        let lp = log_gamma_pdf_real(alpha, y);
-        return if lp.val() < -730.0 {
-            T::zero()
-        } else {
-            lp.exp()
-        };
+        return prefactor * (central + mu * tail);
     }
 
     let sqrt_y = y.sqrt();
@@ -284,11 +230,9 @@ fn cir_half_nc_chi2_density_inner<T: Real>(alpha: T, mu: T, y: T, include_n0: bo
         }
         let scaled_i = sum / (z * std::f64::consts::TAU).sqrt();
         let full = log_pref.exp() * scaled_i;
-        if !include_n0 && alpha.val() > 0.0 {
-            let log_n0 = log_gamma_pdf_real(alpha, y) - mu;
-            if log_n0.val() > -730.0 {
-                return (full - log_n0.exp()).max_val(T::zero());
-            }
+        if !include_n0 {
+            let n0 = (log_gamma_pdf_real(alpha + T::one(), y) - mu).exp() * (alpha / y);
+            return (full - n0).max_val(T::zero());
         }
         return full;
     }
@@ -297,7 +241,7 @@ fn cir_half_nc_chi2_density_inner<T: Real>(alpha: T, mu: T, y: T, include_n0: bo
     let a_val = alpha.val();
     let m_val = mu.val();
     let y_val = y.val();
-    let n_min = usize::from(!include_n0 || a_val <= 0.0);
+    let n_min = usize::from(!include_n0);
     let disc = ((a_val - 1.0) * (a_val - 1.0) + 4.0 * m_val * y_val).sqrt();
     let n_star = (((1.0 - a_val + disc) * 0.5).floor().max(n_min as f64)) as usize;
     let n_star_t = T::from_f64(n_star as f64);
@@ -341,11 +285,8 @@ pub(crate) fn cir_half_nc_chi2_density<T: Real>(alpha: T, mu: T, y: T) -> T {
     cir_half_nc_chi2_density_inner(alpha, mu, y, true)
 }
 
-/// Integrates a smooth payoff `g(r)` against the continuous CIR density `2 r f_Y(r^2) dr`
-/// on `[r_a, r_b]` (`0 <= r_a <= r_b`). Near `r = 0` with small `alpha < 1.5`, separates
-/// the singular `n = 0` Gamma(`alpha`, 1) component via the exact uniformizing CDF change
-/// of variables `u = (y / y_split)^alpha in [0, 1]` from the smooth `n >= 1` series so unit
-/// mass and smooth `alpha -> 0^+` convergence hold across all Feller-violated regimes.
+/// Integrates `g(r)` under the CIR law, including its possible atom at the origin.
+/// Near zero, separate the singular n=0 Gamma component from the smooth n>=1 tail.
 fn integrate_cir_r_interval<T: Real>(
     alpha: T,
     mu: T,
@@ -364,64 +305,32 @@ fn integrate_cir_r_interval<T: Real>(
 
     let mut total = T::zero();
     let mut start = r_a;
-    if r_a.val() == 0.0 && alpha.val() > 0.0 && alpha.val() < 1.5 {
-        let r_split_val = r_b.val().min(1.0);
-        let r_split = if r_b.val() <= 1.0 {
-            r_b
-        } else {
-            T::from_f64(r_split_val)
-        };
+    if r_a.val() == 0.0 && alpha.val() < 1.5 {
+        let r_split = r_b.min_val(T::one());
         let y_split = r_split * r_split;
 
-        // 1. Exact log-variable decomposition of the n = 0 Gamma(alpha, 1) term:
-        //    Substitute y = y_split * exp(-s) for s in [0, S_CUT], plus the exact
-        //    remaining tail s = S_CUT + v / alpha (v >= 0) via Gauss-Laguerre.
-        //    Using 1/Gamma(alpha) = alpha / Gamma(alpha + 1) stays finite and smooth
-        //    all the way down to alpha -> 0^+.
-        const S_CUT: f64 = 40.0;
+        // y = y_split exp(-s). Integrate the constant g(0) term analytically,
+        // which also captures the atom and its derivative at alpha = 0.
+        // The remainder decays at least as exp(-s/2) for Lipschitz g.
         let log_pref0 = -mu + alpha * y_split.ln() - ln_gamma_real(alpha + T::one());
         if log_pref0.val() > -730.0 {
-            let pref0 = log_pref0.exp();
-            // 1a. Smooth finite log-range s in [0, 40] (spans [e^-40 * y_split, y_split]).
-            const S_EDGES: [f64; 5] = [0.0, 2.0, 8.0, 20.0, S_CUT];
-            let mut sub_s = T::zero();
-            for win in S_EDGES.windows(2) {
+            let g0 = integrand_g(T::zero());
+            let mut residual = T::zero();
+            for win in [0., 2., 8., 20., 40., 80.].windows(2) {
                 let s_mid = 0.5 * (win[0] + win[1]);
                 let s_half = 0.5 * (win[1] - win[0]);
                 let mut panel = T::zero();
                 for (&x, &w) in nodes.iter().zip(weights.iter()) {
                     let s = s_mid + s_half * x;
                     let r = r_split * (-0.5 * s).exp();
-                    let y = r * r;
-                    panel += integrand_g(r) * (-y - alpha * s).exp() * w;
+                    panel += (integrand_g(r) * (-(r * r)).exp() - g0) * (-alpha * s).exp() * w;
                 }
-                sub_s += panel * s_half;
+                residual += panel * s_half;
             }
-            total += pref0 * alpha * sub_s;
-
-            // 1b. Exact residual tail s >= S_CUT via v = alpha * (s - S_CUT) in [0, inf):
-            //     pref0 * exp(-alpha * S_CUT) * int_0^inf g(r(v)) exp(-y(v)) exp(-v) dv.
-            let tail_pref = pref0 * (-alpha * S_CUT).exp();
-            if tail_pref.val() > 0.0 || tail_pref.has_nonzero_derivative_lanes() {
-                if let Ok(lag) = gauss_laguerre(12, 0.0) {
-                    let mut sub_tail = T::zero();
-                    for (&v, &w) in lag.nodes().iter().zip(lag.weights().iter()) {
-                        let expo = T::from_f64(-0.5 * S_CUT) - T::from_f64(0.5 * v) / alpha;
-                        let r = if expo.val() < -745.0 {
-                            T::zero()
-                        } else {
-                            r_split * expo.exp()
-                        };
-                        sub_tail += integrand_g(r) * (-(r * r)).exp() * w;
-                    }
-                    total += tail_pref * sub_tail;
-                } else {
-                    total += tail_pref * integrand_g(T::zero());
-                }
-            }
+            total += log_pref0.exp() * (g0 + alpha * residual);
         }
 
-        // 2. Smooth n >= 1 component on [0, r_split] using quadratic map r = r_split * t^2
+        // Smooth n >= 1 component on [0, r_split] using quadratic map r = r_split * t^2
         //    so r^{2*alpha + 1} dr = 2 r_split^{2*alpha + 2} t^{4*alpha + 3} dt is >= C^3 smooth.
         let mut sub_rest = T::zero();
         for (&x, &w) in nodes.iter().zip(weights.iter()) {
@@ -483,8 +392,7 @@ fn integrate_cir_r_tail<T: Real>(
     Ok(sum)
 }
 
-/// Exact CIR non-central $\chi^2$ transition moments $(\mathbb{E}\[v_T\], \mathrm{Var}(v_T))$
-/// integrated directly against the exact CIR transition density in `<T: Real>`.
+/// Exact CIR moments `(E[v_T], Var[v_T], E[VIX_T²])` from the affine transition law.
 pub fn try_heston_bates_cir_vix_exact_moments<T: Real>(
     p: &BatesParams<T>,
     expiry: T,
@@ -492,64 +400,15 @@ pub fn try_heston_bates_cir_vix_exact_moments<T: Real>(
 ) -> Result<(T, T, T), ModelsError> {
     TapeScope::rollback_on_err(|| {
         validate_bates_vix_inputs(p, expiry, vix_window, T::one(), T::one())?;
-        let k = p.heston.kappa;
-        let a = decay_ratio(k * vix_window);
-        let kappa_j = (p.mu_j + p.sigma_j * p.sigma_j * 0.5).exp() - T::one();
-        let b = p.heston.theta * (T::one() - a) + p.lambda * (kappa_j - p.mu_j) * 2.0;
-
-        if expiry.val() == 0.0 || p.heston.sigma_v.val() == 0.0 {
-            let e_kt = (-k * expiry).exp();
-            let mean_v = p.heston.v0 * e_kt + p.heston.theta * (T::one() - e_kt);
-            let mean_vix2 = a * mean_v + b;
-            return Ok((mean_v, T::zero(), mean_vix2));
-        }
-
-        let dr_t = decay_ratio(k * expiry);
-        let sig2 = p.heston.sigma_v * p.heston.sigma_v;
-        let c_t = T::from_f64(2.0) / (sig2 * expiry * dr_t);
-        let alpha = k * p.heston.theta * 2.0 / sig2;
-        let mu = c_t * p.heston.v0 * (-k * expiry).exp();
-        let inv_c = T::one() / c_t;
-
-        let r_center = (alpha.val() + mu.val()).max(0.0).sqrt();
-        let r_lo = (r_center - 9.5).max(0.0);
-        let r_hi = r_center + 9.5 + 2.0 * (alpha.val() / (alpha.val() + mu.val() + 1.0)).sqrt();
-
-        let m1_y = integrate_cir_r_interval(
-            alpha,
-            mu,
-            T::from_f64(r_lo),
-            T::from_f64(r_hi),
-            6,
-            32,
-            |r| r * r,
-        ) + integrate_cir_r_tail(alpha, mu, T::from_f64(r_hi), |r| r * r)?;
-        let m2_y = integrate_cir_r_interval(
-            alpha,
-            mu,
-            T::from_f64(r_lo),
-            T::from_f64(r_hi),
-            6,
-            32,
-            |r| {
-                let y = r * r;
-                y * y
-            },
-        ) + integrate_cir_r_tail(alpha, mu, T::from_f64(r_hi), |r| {
-            let y = r * r;
-            y * y
-        })?;
-
-        let mean_v = m1_y * inv_c;
-        let var_v = (m2_y - m1_y * m1_y) * inv_c * inv_c;
-        let mean_vix2 = a * mean_v + b;
-        if ![mean_v, var_v, mean_vix2]
+        let law = CirVix::new(p, expiry, vix_window);
+        let variance = law.variance();
+        if ![law.mean_v, variance, law.mean_vix2]
             .iter()
             .all(Real::all_lanes_finite)
         {
             return Err(ModelsError::InvalidInput("non-finite exact CIR moments"));
         }
-        Ok((mean_v, var_v, mean_vix2))
+        Ok((law.mean_v, variance, law.mean_vix2))
     })
 }
 
@@ -560,31 +419,15 @@ fn validate_bates_vix_inputs<T: Real>(
     strike: T,
     discount_factor: T,
 ) -> Result<(), ModelsError> {
-    if ![
-        expiry,
-        strike,
-        discount_factor,
-        p.heston.v0,
-        p.heston.kappa,
-        p.heston.theta,
-        p.heston.sigma_v,
-        p.heston.rho,
-        p.lambda,
-        p.mu_j,
-        p.sigma_j,
-    ]
-    .iter()
-    .all(Real::all_lanes_finite)
+    if !p.heston.is_valid()
+        || ![expiry, strike, discount_factor, p.lambda, p.mu_j, p.sigma_j]
+            .iter()
+            .all(Real::all_lanes_finite)
         || !vix_window.is_finite()
         || vix_window <= 0.0
         || expiry.val() < 0.0
         || strike.val() <= 0.0
         || discount_factor.val() < 0.0
-        || p.heston.v0.val() < 0.0
-        || p.heston.kappa.val() < 0.0
-        || p.heston.theta.val() < 0.0
-        || p.heston.sigma_v.val() < 0.0
-        || p.heston.rho.val().abs() > 1.0
         || p.lambda.val() < 0.0
         || p.sigma_j.val() < 0.0
     {
@@ -593,6 +436,99 @@ fn validate_bates_vix_inputs<T: Real>(
         ));
     }
     Ok(())
+}
+
+// At a point mass with positive mean m, the central second, third and
+// fourth moments contribute to the two expiry derivatives of E[sqrt(W)].
+// For CIR and Gaussian quadratics the fourth cumulant is O(t³), leaving
+// just 3 variance² in the fourth moment through second order.
+pub(super) fn deterministic_vix_future<T: Real>(mean: T, variance: T, third: T) -> T {
+    let root = mean.sqrt();
+    if mean.val() <= 0.
+        || (!variance.has_nonzero_derivative_lanes() && !third.has_nonzero_derivative_lanes())
+    {
+        return root;
+    }
+    let v = variance / mean / mean;
+    let skew = third / mean / mean / mean;
+    root * (T::one() - v * 0.125 + skew / 16. - v * v * (15. / 128.))
+}
+
+fn checked_vix_price<T: Real>(
+    f: T,
+    call: T,
+    put: T,
+    discount: T,
+) -> Result<VixOptionValuation<T>, ModelsError> {
+    let call_price = call * discount;
+    let put_price = put * discount;
+    if ![f, call_price, put_price]
+        .iter()
+        .all(Real::all_lanes_finite)
+    {
+        return Err(ModelsError::InvalidInput("non-finite VIX valuation"));
+    }
+    Ok(VixOptionValuation {
+        vix_future: f,
+        call_price,
+        put_price,
+    })
+}
+
+// Large noncentrality or shape makes the Poisson sum expensive and its
+// integration limits almost coincident. Work in standard deviations instead.
+fn concentrated_vix_price<T: Real>(
+    law: &CirVix<T>,
+    strike: T,
+    discount: T,
+) -> Result<VixOptionValuation<T>, ModelsError> {
+    let d = law.initial * 2. + law.target;
+    let x = law.initial / d;
+    let y = law.target / d;
+    let eps = law.sigma * (law.decay_time * 0.5 / d).sqrt();
+    let eps2 = eps * eps;
+    let nu = y - eps2;
+    let root = law.mean_vix2.sqrt();
+    let sd = law.a * d * eps;
+    // DLMF 10.41.3, uniform Bessel expansion through U2. Complete
+    // the square in the exponent before dividing by the tiny scale.
+    let density = |z: T| {
+        let h = (nu * nu + x * 4. * (x + y + eps * z)).sqrt();
+        let w = (z + eps) * 2. / (nu + x * 2. + h);
+        let exponent = -w * w * (x + nu * log_quadratic(eps * w));
+        let p2 = (nu / h) * (nu / h);
+        let r = eps2 / h;
+        let u1 = (T::from_f64(3.) - p2 * 5.) / 24.;
+        let u2 = (T::from_f64(81.) + p2 * (p2 * 385. - 462.)) / 1152.;
+        exponent.exp() * (T::one() + r * (u1 + r * u2)) / (h * std::f64::consts::TAU).sqrt()
+    };
+    let integrate = |lo: T, hi: T, payoff: &dyn Fn(T) -> T| {
+        integrate_legendre(lo, hi, 8, 32, |z| {
+            let displacement = sd * z;
+            let diff = displacement / ((law.mean_vix2 + displacement).sqrt() + root);
+            payoff(diff) * density(z)
+        })
+    };
+    let limit = T::from_f64(14.);
+    // E[VIX²] is known, hence E[VIX] = root - E[(VIX-root)²]/(2 root).
+    let future = root - integrate(-limit, limit, &|diff| diff * diff) / (root * 2.);
+    let gap = strike - root;
+    let cutoff = if sd.val() > 0. {
+        (gap * (strike + root) / sd).min_val(limit).max_val(-limit)
+    } else if gap.val() != 0. {
+        limit * gap.val().signum()
+    } else {
+        T::zero()
+    };
+    let parity = future - strike;
+    let (call, put) = if strike >= future {
+        let call = integrate(cutoff, limit, &|diff| diff - gap);
+        (call, call - parity)
+    } else {
+        let put = integrate(-limit, cutoff, &|diff| gap - diff);
+        (put + parity, put)
+    };
+    checked_vix_price(future, call, put, discount)
 }
 
 /// Exact CIR non-central $\chi^2$ VIX future and European call/put pricer under Heston/Bates.
@@ -611,44 +547,43 @@ pub fn try_price_heston_bates_vix_exact_chi2<T: Real>(
     TapeScope::rollback_on_err(|| {
         validate_bates_vix_inputs(p, expiry, vix_window, strike, discount_factor)?;
 
-        let k = p.heston.kappa;
-        let a = decay_ratio(k * vix_window);
-        let kappa_j = (p.mu_j + p.sigma_j * p.sigma_j * 0.5).exp() - T::one();
-        let jump_var = p.lambda * (kappa_j - p.mu_j) * 2.0;
-        let b = (p.heston.theta * (T::one() - a) + jump_var).max_val(T::zero());
-
-        if expiry.val() == 0.0 || p.heston.sigma_v.val() == 0.0 {
-            let e_kt = (-k * expiry).exp();
-            let mean_v = p.heston.v0 * e_kt + p.heston.theta * (T::one() - e_kt);
-            let f = (a * mean_v + b).max_val(T::zero()).sqrt();
-            let call = (f - strike).max_val(T::zero()) * discount_factor;
-            let put = (strike - f).max_val(T::zero()) * discount_factor;
-            if ![f, call, put].iter().all(Real::all_lanes_finite) {
-                return Err(ModelsError::InvalidInput(
-                    "non-finite deterministic VIX valuation",
-                ));
-            }
-            return Ok(VixOptionValuation {
-                vix_future: f,
-                call_price: call,
-                put_price: put,
-            });
+        let law = CirVix::new(p, expiry, vix_window);
+        let b = law.b;
+        if !law.mean_vix2.all_lanes_finite() || !b.all_lanes_finite() {
+            return Err(ModelsError::InvalidInput("non-finite VIX variance"));
         }
-
-        let dr_t = decay_ratio(k * expiry);
-        let sig2 = p.heston.sigma_v * p.heston.sigma_v;
-        let c_t = T::from_f64(2.0) / (sig2 * expiry * dr_t);
-        let alpha = k * p.heston.theta * 2.0 / sig2;
-        let mu = c_t * p.heston.v0 * (-k * expiry).exp();
-        let beta_t = a / c_t;
-
-        // Absorbing-barrier atom mass at y = 0 when alpha == 0 (kappa * theta == 0).
-        let atom0 = if alpha.val() == 0.0 {
-            (-mu).exp()
-        } else {
-            T::zero()
-        };
-        let vix0 = b.sqrt();
+        if expiry.val() == 0.
+            || crate::cos::passive_zero(law.sigma)
+            || crate::cos::zero_variance(&p.heston)
+        {
+            let root = if expiry.val() == 0. && expiry.has_nonzero_derivative_lanes() {
+                let scale = law.sigma * law.sigma * law.decay_time * 0.5;
+                let variance = law.a * law.a * law.variance();
+                let third =
+                    law.a * law.a * law.a * scale * scale * (law.target + law.initial * 3.) * 2.;
+                deterministic_vix_future(law.mean_vix2, variance, third)
+            } else {
+                law.mean_vix2.sqrt()
+            };
+            let gap = root - strike;
+            return checked_vix_price(
+                root,
+                gap.max_val(T::zero()),
+                (-gap).max_val(T::zero()),
+                discount_factor,
+            );
+        }
+        let scale = law.sigma * law.sigma * law.decay_time * 0.5;
+        let d = law.initial * 2. + law.target;
+        if d.val() > 0. && scale.val() <= 1e-5 * d.val() {
+            return concentrated_vix_price(&law, strike, discount_factor);
+        }
+        if scale.val() <= 0. || !scale.all_lanes_finite() {
+            return Err(ModelsError::InvalidInput("invalid VIX transition scale"));
+        }
+        let alpha = p.heston.feller_ratio();
+        let mu = law.initial / scale;
+        let beta_t = law.a * scale;
 
         let r_center = (alpha.val() + mu.val()).max(0.0).sqrt();
         let r_lo = (r_center - 9.5).max(0.0);
@@ -657,17 +592,15 @@ pub fn try_price_heston_bates_vix_exact_chi2<T: Real>(
         let vix_of_r = |r: T| -> T { (beta_t * (r * r) + b).sqrt() };
 
         // 1. Exact VIX future E[sqrt(a v_T + b)].
-        let vix_future = atom0 * vix0
-            + integrate_cir_r_interval(
-                alpha,
-                mu,
-                T::from_f64(r_lo),
-                T::from_f64(r_hi),
-                6,
-                32,
-                vix_of_r,
-            )
-            + integrate_cir_r_tail(alpha, mu, T::from_f64(r_hi), vix_of_r)?;
+        let vix_future = integrate_cir_r_interval(
+            alpha,
+            mu,
+            T::from_f64(r_lo),
+            T::from_f64(r_hi),
+            6,
+            32,
+            vix_of_r,
+        ) + integrate_cir_r_tail(alpha, mu, T::from_f64(r_hi), vix_of_r)?;
 
         // 2. Strike-split exact OTM option evaluation + exact put-call parity.
         let k2_minus_b = strike * strike - b;
@@ -678,15 +611,15 @@ pub fn try_price_heston_bates_vix_exact_chi2<T: Real>(
             let r_k = (k2_minus_b / beta_t).sqrt();
             if r_k.val() <= r_center {
                 // OTM/ATM put: integrate (K - sqrt(beta_t * r^2 + b)) on [r_lo, r_k].
-                let put_cont = if r_k.val() <= r_lo {
+                let put_u = if r_k.val() <= r_lo {
                     T::zero()
                 } else {
                     integrate_cir_r_interval(alpha, mu, T::from_f64(r_lo), r_k, 6, 32, |r| {
                         strike - vix_of_r(r)
                     })
                 };
-                let put_u = (atom0 * (strike - vix0) + put_cont).max_val(T::zero());
-                let call_u = put_u + vix_future - strike;
+                let put_u = put_u.max_val(T::zero());
+                let call_u = put_u + (vix_future - strike);
                 (call_u, put_u)
             } else {
                 // OTM call: integrate (sqrt(beta_t * r^2 + b) - K) on [r_k, +inf).
@@ -705,22 +638,117 @@ pub fn try_price_heston_bates_vix_exact_chi2<T: Real>(
             }
         };
 
-        let call_price = call_undisc * discount_factor;
-        let put_price = put_undisc * discount_factor;
-        if ![vix_future, call_price, put_price]
-            .iter()
-            .all(Real::all_lanes_finite)
-        {
-            return Err(ModelsError::InvalidInput(
-                "non-finite exact chi2 VIX valuation",
-            ));
-        }
-        Ok(VixOptionValuation {
-            vix_future,
-            call_price,
-            put_price,
-        })
+        checked_vix_price(vix_future, call_undisc, put_undisc, discount_factor)
     })
+}
+
+// The quadrature weights are probabilities. The width is in the same units
+// as the nodes, either decimal volatility (QRH) or VIX points (quintic OU).
+pub(crate) struct VixQuadrature<T: Real, const N: usize> {
+    levels: [T; N],
+    weights: [f64; N],
+    expiry: T,
+    width: f64,
+    scale: T,
+    pub(crate) forward: T,
+}
+
+impl<T: Real, const N: usize> VixQuadrature<T, N> {
+    pub(crate) fn new(levels: [T; N], weights: [f64; N], expiry: T, width: f64) -> Self {
+        let low = levels.iter().copied().fold(levels[0], T::min_val);
+        let high = levels.iter().copied().fold(levels[0], T::max_val);
+        // Centering also reproduces a constant level exactly.
+        let mut forward = low;
+        for (x, w) in levels.into_iter().zip(weights) {
+            forward += (x - low) * w;
+        }
+        Self {
+            levels,
+            weights,
+            expiry,
+            width,
+            scale: ((high - low) / width).min_val(T::one()),
+            forward,
+        }
+    }
+
+    // Reflect the smooth positive part at zero. The difference
+    // s(y−k)−s(−y−k) preserves convexity, parity and both Black bounds.
+    fn premium_and_digital(&self, strike: T, call: bool) -> (T, T) {
+        let scale = self.scale;
+        if scale.val() == 0. || strike.val() < 0. {
+            let gap = self.forward - strike;
+            let x = if call { gap } else { -gap };
+            return if x.val() == 0. {
+                (x * 0.5, T::from_f64(0.5))
+            } else {
+                ql_ad::smooth_positive_part(x, 0.)
+            };
+        }
+        let smooth = |x: T| {
+            if scale.val() == 1. {
+                ql_ad::smooth_positive_part(x, self.width)
+            } else if (x.val() / scale.val()).is_finite() {
+                let (p, d) = ql_ad::smooth_positive_part(x / scale, self.width);
+                (scale * p, d)
+            } else {
+                ql_ad::smooth_positive_part(x, 0.)
+            }
+        };
+        let mut premium = T::zero();
+        let mut digital = T::zero();
+        for (level, w) in self.levels.into_iter().zip(self.weights) {
+            let (y, k) = if call {
+                (level, strike)
+            } else {
+                (strike, level)
+            };
+            let (price, slope) = smooth(y - k);
+            let (image, image_slope) = smooth(-y - k);
+            // Rationalize the difference when y is small relative to k.
+            let sum = price + image;
+            premium += (y / (k + sum)) * sum * w;
+            digital += (if call {
+                slope - image_slope
+            } else {
+                slope + image_slope
+            }) * w;
+        }
+        (premium, digital)
+    }
+
+    pub(crate) fn option(&self, strike: T) -> (T, T, T) {
+        let gap = self.forward - strike;
+        let call = gap.val() <= 0.;
+        let (otm, _) = self.premium_and_digital(strike, call);
+        let iv = vix_implied_vol(self.forward, strike, self.expiry, otm, call);
+        if call {
+            (otm, otm - gap, iv)
+        } else {
+            (otm + gap, otm, iv)
+        }
+    }
+
+    pub(crate) fn atm_skew(&self) -> T {
+        let (price, digital) = self.premium_and_digital(self.forward, true);
+        if price.val() == 0. || self.expiry.val() <= 0. {
+            return T::zero();
+        }
+        let vol = vix_implied_vol(self.forward, self.forward, self.expiry, price, true);
+        let root_t = self.expiry.sqrt();
+        let d1 = vol * root_t * 0.5;
+        // Differentiate the Black equation in log strike at K=F.
+        ((-d1).norm_cdf() - digital) / (d1.norm_pdf() * root_t)
+    }
+}
+
+fn vix_implied_vol<T: Real>(forward: T, strike: T, expiry: T, otm: T, call: bool) -> T {
+    if expiry.val() <= 0. || otm.val() == 0. {
+        T::zero()
+    } else {
+        ql_vol::implied_black_vol(forward, strike, expiry, otm, call)
+            .unwrap_or_else(|_| T::from_f64(f64::NAN))
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -735,6 +763,8 @@ pub struct QuinticOuParams<T: Real = f64> {
     pub alpha5: T,
 }
 
+/// VIX futures and discounted premiums are in index points (20 for 20%).
+/// Volatilities are annualized decimals. The SPX skew is a local approximation.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct QuinticOuVixSpxReport<T: Real> {
     pub vix_future: T,
@@ -745,6 +775,10 @@ pub struct QuinticOuVixSpxReport<T: Real> {
     pub spx_atm_skew: T,
 }
 
+/// Standardized quintic OU with eight-node Gaussian quadrature. The polynomial
+/// acts on the unit-variance factor. Its positive diffusion scale cancels from
+/// VIX, while zero diffusion selects deterministic VIX. Supply the strike in
+/// VIX points. Black volatility is zero for no time value and NaN on failure.
 pub fn evaluate_quintic_ou_spx_vix<T: Real>(
     p: &QuinticOuParams<T>,
     expiry: T,
@@ -774,17 +808,25 @@ pub fn evaluate_quintic_ou_spx_vix<T: Real>(
         0.00011261453837536777,
     ];
 
-    let t_exp = expiry.max_val(T::from_f64(1e-6));
+    let t_exp = expiry.max_val(T::zero());
     let delta = vix_window.max(1e-4);
+    // The common polynomial scale cancels before either square is taken.
+    let coeffs = [p.alpha0, p.alpha1, p.alpha3, p.alpha5];
+    let scale = coeffs.iter().map(|x| x.val().abs()).fold(0., f64::max);
+    let [a0, a1, a3, a5] = if scale == 0. {
+        [T::one(), T::zero(), T::zero(), T::zero()]
+    } else {
+        coeffs.map(|x| x / scale)
+    };
     let poly_sq_exp = |m_z: T, s_z: T| -> T {
         let mut s = T::zero();
         for (&z_i, &w_i) in GH_Z.iter().zip(GH_W.iter()) {
             let x = m_z + s_z * z_i;
             let x2 = x * x;
-            let p_x = p.alpha0 + p.alpha1 * x + p.alpha3 * x * x2 + p.alpha5 * x * x2 * x2;
+            let p_x = a0 + x * (a1 + x2 * (a3 + x2 * a5));
             s += p_x * p_x * w_i;
         }
-        s.max_val(T::from_f64(1e-12))
+        s
     };
 
     // Unconditional normalization E[P(Z)^2] so E[sigma_u^2] == xi0 identically
@@ -804,56 +846,45 @@ pub fn evaluate_quintic_ou_spx_vix<T: Real>(
         0.3478548451374538,
     ];
 
-    let var_x_t =
-        p.nu * p.nu * t_exp * crate::short_rate::decay_integral_ratio(p.kappa * t_exp * 2.0);
-    let mut vix_fut = T::zero();
-    let mut vix_call_undisc = T::zero();
-    let eps = T::from_f64(1e-4);
+    let variance = |dt: T| dt * crate::short_rate::decay_integral_ratio(p.kappa * dt * 2.);
+    let var_x_t = if p.nu.val() == 0. {
+        T::zero()
+    } else {
+        variance(t_exp)
+    };
     let mut rho_u = [T::zero(); 4];
     let mut s_cond = [T::zero(); 4];
     for (i, &gx) in GL_X.iter().enumerate() {
         let tau = 0.5 * delta * (gx + 1.0);
         let decay = (-p.kappa * (2.0 * tau)).exp();
-        let var_inc =
-            p.nu * p.nu * tau * crate::short_rate::decay_integral_ratio(p.kappa * (2.0 * tau));
-        let var_u = var_x_t * decay + var_inc;
-        rho_u[i] = ((var_x_t * decay) / var_u.max_val(T::from_f64(1e-12)))
-            .max_val(T::zero())
-            .min_val(T::from_f64(0.999999))
-            .sqrt();
-        s_cond[i] = (T::one() - rho_u[i] * rho_u[i])
-            .max_val(T::from_f64(1e-12))
-            .sqrt();
+        let carried = var_x_t * decay;
+        let var_inc = variance(T::from_f64(tau));
+        let var_u = carried + var_inc;
+        rho_u[i] = smooth_sqrt_pos(carried / var_u);
+        s_cond[i] = smooth_sqrt_pos(var_inc / var_u);
     }
 
-    for (&z_node, &w_node) in GH_Z.iter().zip(GH_W.iter()) {
+    let levels = GH_Z.map(|z_node| {
         let mut vix2_z = T::zero();
         for (i, &gw) in GL_W.iter().enumerate() {
             let m_cond = rho_u[i] * z_node;
             let cond_exp = p.xi0 * poly_sq_exp(m_cond, s_cond[i]) / norm_denom;
             vix2_z += cond_exp * (0.5 * gw);
         }
-        let vix_z = T::from_f64(100.0) * vix2_z.max_val(T::from_f64(1e-12)).sqrt();
-        vix_fut += vix_z * w_node;
-        let diff = vix_z - vix_strike;
-        let call_payoff = (diff + (diff * diff + eps * eps).sqrt()) * 0.5;
-        vix_call_undisc += call_payoff * w_node;
-    }
+        smooth_sqrt_pos(vix2_z) * 100.
+    });
+    let quotes = VixQuadrature::new(levels, GH_W, t_exp, 1e-4);
+    let (call, put, vix_iv) = quotes.option(vix_strike);
+    let atm_poly_deriv = a1 + a3 * 3.0 + a5 * 15.0;
+    let eff_vvol = p.nu * atm_poly_deriv.abs() / norm_denom.sqrt();
 
-    let vix_call_price = discount_factor * vix_call_undisc;
-    let vix_put_price = vix_call_price - discount_factor * (vix_fut - vix_strike);
-    let atm_poly_deriv = p.alpha1 + p.alpha3 * 3.0 + p.alpha5 * 15.0;
-    let eff_vvol = (p.nu * atm_poly_deriv.abs() / norm_denom.sqrt()).max_val(T::from_f64(0.05));
-
-    let vix_iv = invert_vix_call_implied_vol(vix_fut, vix_strike, t_exp, vix_call_undisc, eff_vvol);
-    let spx_atm_vol = p.xi0.max_val(T::from_f64(1e-12)).sqrt();
-    let spx_atm_skew = p.rho * eff_vvol * (T::one() - (-p.kappa * t_exp).exp())
-        / (p.kappa * t_exp).max_val(T::from_f64(1e-6));
+    let spx_atm_vol = smooth_sqrt_pos(p.xi0);
+    let spx_atm_skew = p.rho * eff_vvol * decay_ratio(p.kappa * t_exp);
 
     QuinticOuVixSpxReport {
-        vix_future: vix_fut,
-        vix_call_price,
-        vix_put_price,
+        vix_future: quotes.forward,
+        vix_call_price: discount_factor * call,
+        vix_put_price: discount_factor * put,
         vix_implied_vol: vix_iv,
         spx_atm_vol,
         spx_atm_skew,
@@ -884,226 +915,219 @@ pub struct MixedRoughBergomiVixReport<T: Real = f64> {
     pub vix_atm_skew_proxy: T,
 }
 
-/// Bourgey, De Marco & Gobet (2022) Theorem 3.1 & Proposition 9 Mixed Rough Bergomi
-/// VIX Futures & Option Weak-Mixing Expansion (`papers/bourgey_demarco_gobet_2022_bergomi_expansions.pdf`).
+// Kernel moments in the weak expansion. The two singular corners occur at
+// u=T and t=T. A sixth-power change of variables resolves both endpoints.
+fn mixed_kernel_moments<T: Real>(h: T, expiry: T, window: f64) -> [T; 5] {
+    if window == 0. {
+        let v = expiry.pow(h * 2.);
+        return [v, v, T::zero(), T::zero(), T::zero()];
+    }
+    const N: usize = 24;
+    let rule = gauss_legendre(N);
+    let mut u = [0.; N];
+    let mut weights = [0.; N];
+    for i in 0..N {
+        let x = 0.5 * (1. + rule.nodes()[i]);
+        u[i] = x.powi(6);
+        weights[i] = rule.weights()[i] * 3. * x.powi(5);
+    }
+    let h2 = h * 2.;
+    let root_h2 = h2.sqrt();
+    let mut variance = [T::zero(); N];
+    let mut covariance = [T::zero(); N];
+    for i in 0..N {
+        let tau = T::from_f64(u[i] * window);
+        variance[i] = -(expiry + tau).pow(h2) * (-h2 * (expiry / tau).ln_1p()).exp_m1();
+        let mut kernel = [T::zero(); N];
+        let mut mean = T::zero();
+        let remaining = expiry * u[i];
+        for j in 0..N {
+            kernel[j] = root_h2 * (remaining + u[j] * window).pow(h - 0.5);
+            mean += kernel[j] * weights[j];
+        }
+        let factor = mean * expiry * weights[i];
+        for j in 0..N {
+            covariance[j] += kernel[j] * factor;
+        }
+    }
+    let average = |a: &[T; N]| {
+        a.iter()
+            .zip(weights)
+            .fold(T::zero(), |sum, (&x, w)| sum + x * w)
+    };
+    let v = average(&variance);
+    let c = average(&covariance);
+    let mut vv = T::zero();
+    let mut vc = T::zero();
+    let mut cc = T::zero();
+    for i in 0..N {
+        let dv = variance[i] - v;
+        let dc = covariance[i] - c;
+        vv += dv * dv * weights[i];
+        vc += dc * dv * weights[i];
+        cc += dc * dc * weights[i];
+    }
+    [v, c, vv, vc, cc]
+}
+
+/// Bourgey, De Marco & Gobet (2022), Theorem 3.1, with a normalized kernel
+/// `nu sqrt(2H) (u-t)^(H-1/2)`. Futures, strikes and premiums use VIX points.
+/// This is a weak expansion, with the option integrated on its exercise region.
+/// Black vol is annualized in decimals. Outside the quadrature range zero time
+/// value gives zero vol, except when the exact lognormal law is available.
 pub fn evaluate_mixed_rough_bergomi_vix<T: Real>(
     spec: &MixedRoughBergomiVixSpec<T>,
 ) -> MixedRoughBergomiVixReport<T> {
-    const GL4_X: [f64; 4] = [
-        -0.861_136_311_594_052_6,
-        -0.339_981_043_584_856_3,
-        0.339_981_043_584_856_3,
-        0.861_136_311_594_052_6,
-    ];
-    const GL4_W: [f64; 4] = [
-        0.347_854_845_137_453_8,
-        0.652_145_154_862_546_1,
-        0.652_145_154_862_546_1,
-        0.347_854_845_137_453_8,
-    ];
-    const GH9_X: [f64; 9] = [
-        -3.190_993_201_781_528,
-        -2.266_580_584_531_843,
-        -1.468_553_289_216_668,
-        -0.723_551_018_752_837_6,
-        0.0,
-        0.723_551_018_752_837_6,
-        1.468_553_289_216_668,
-        2.266_580_584_531_843,
-        3.190_993_201_781_528,
-    ];
-    const GH9_W: [f64; 9] = [
-        3.960697726326438e-05,
-        0.004943624275536947,
-        0.08847452739437657,
-        0.432_651_559_002_555_8,
-        0.720_235_215_606_051,
-        0.432_651_559_002_555_8,
-        0.08847452739437657,
-        0.004943624275536947,
-        3.960697726326438e-05,
-    ];
-
-    let t_exp = spec.expiry.max_val(T::from_f64(1e-4));
-    let delta = spec.vix_window.max(1e-4);
-    let h = spec
-        .hurst
-        .max_val(T::from_f64(0.02))
-        .min_val(T::from_f64(0.49));
-    let two_h = h * 2.0;
+    let t = spec.expiry;
+    let level = smooth_sqrt_pos(spec.xi0) * 100.;
+    let gap = spec.strike - level;
     let lam = spec
         .mixing_weight_lambda
         .max_val(T::zero())
         .min_val(T::one());
-
-    // Proposition 9 & Theorem 3.1: fractional Riemann-Liouville kernel K_0(u, t) = sqrt(2H)(u - t)^{H - 1/2}
-    // integrated over t in [0, T] via desingularized substitution t = T(1 - s^2), dt = 2 T s ds on s in [0, 1].
-    let sqrt_2h = two_h.sqrt();
-    let h_minus_half = h - T::from_f64(0.5);
-    let mut u_weights = [0.0_f64; 4];
-    let mut tau_nodes = [0.0_f64; 4];
-    let mut v_nodes = [T::zero(); 4];
-    let mut v_bar = T::zero();
-    for i in 0..4 {
-        let tau_i = 0.5 * delta * (1.0 + GL4_X[i]);
-        let wi = 0.5 * GL4_W[i];
-        tau_nodes[i] = tau_i;
-        u_weights[i] = wi;
-        let u_i = t_exp + tau_i;
-        let v_i = u_i.pow(two_h) - T::from_f64(tau_i).pow(two_h);
-        v_nodes[i] = v_i;
-        v_bar += v_i * wi;
+    let other = T::one() - lam;
+    let n1 = spec.nu1.max_val(T::zero());
+    let n2 = spec.nu2.max_val(T::zero());
+    let absent = |x: T| crate::cos::passive_zero(x);
+    if t.val() <= 0.
+        || level.val() == 0.
+        || ((absent(lam) || absent(n1)) && (absent(other) || absent(n2)))
+    {
+        return MixedRoughBergomiVixReport {
+            vix_future: level,
+            vix_call_price: (-gap).max_val(T::zero()) * spec.discount_factor,
+            vix_put_price: gap.max_val(T::zero()) * spec.discount_factor,
+            vix_implied_vol: T::zero(),
+            proxy_sigma1: T::zero(),
+            proxy_sigma2: T::zero(),
+            vix_atm_skew_proxy: T::zero(),
+        };
     }
-
-    let mut c_nodes = [T::zero(); 4];
-    for m in 0..4 {
-        let s_m = 0.5 * (1.0 + GL4_X[m]);
-        let ws_m = 0.5 * GL4_W[m];
-        let dt_m = t_exp * (2.0 * s_m * ws_m);
-        let t_rem_m = t_exp * (s_m * s_m); // T - t_m = T s_m^2
-        let mut k_col = [T::zero(); 4];
-        let mut k_bar_m = T::zero();
-        for i in 0..4 {
-            let k_im = sqrt_2h * (t_rem_m + tau_nodes[i]).pow(h_minus_half);
-            k_col[i] = k_im;
-            k_bar_m += k_im * u_weights[i];
-        }
-        for i in 0..4 {
-            c_nodes[i] += k_col[i] * k_bar_m * dt_m;
-        }
+    let h = if spec.hurst.val() > 0. {
+        spec.hurst.min_val(T::from_f64(0.5))
+    } else {
+        T::from_f64(0.02)
+    };
+    let window = spec.vix_window.max(0.);
+    // With no kernel variation across the window, a single leg is exactly
+    // lognormal, even in the wings beyond the Gaussian integration limits.
+    if (window == 0. || absent(h - 0.5)) && (absent(lam) || absent(other) || absent(n1 - n2)) {
+        let th = t.pow(h);
+        let sigma = (if absent(lam) { n2 } else { n1 }) * th * 0.5;
+        let shift = -sigma * sigma * 0.5;
+        let future = level * shift.exp();
+        let parity = if shift.val() > -0.5 {
+            level * shift.exp_m1() - gap
+        } else {
+            future - spec.strike
+        };
+        let vol = sigma / t.sqrt();
+        let premium = |call| {
+            spec.discount_factor
+                * ql_vol::black76_with_difference(future, spec.strike, parity, vol, t, call)
+        };
+        return MixedRoughBergomiVixReport {
+            vix_future: future,
+            vix_call_price: premium(true),
+            vix_put_price: premium(false),
+            vix_implied_vol: vol,
+            proxy_sigma1: n1 * th,
+            proxy_sigma2: n2 * th,
+            vix_atm_skew_proxy: T::zero(),
+        };
     }
+    let [v, c, vv, vc, cc] = if h.has_nonzero_derivative_lanes() || t.has_nonzero_derivative_lanes()
+    {
+        mixed_kernel_moments(h, t, window)
+    } else {
+        mixed_kernel_moments(h.val(), t.val(), window).map(T::from_f64)
+    };
+    let sqrt_c = c.sqrt();
+    // Cancel powers of nu before dividing the likelihood-ratio corrections
+    // by sigma and sigma². A zero-amplitude leg then has zero correction.
+    let leg = |n: T| {
+        let n2 = n * n;
+        [
+            -n2 * v * 0.5,
+            n * sqrt_c,
+            n2 * ((v - c) * 0.5 + n2 * vv * 0.125),
+            -n2 * n * vc * 0.5 / sqrt_c,
+            n2 * cc * 0.5 / c,
+        ]
+    };
+    let [m1, s1, a1, b1, d1] = leg(n1);
+    let [m2, s2, a2, b2, d2] = leg(n2);
+    let displacement = |z: T| lam * (m1 + s1 * z).exp_m1() + other * (m2 + s2 * z).exp_m1();
+    let amounts = |z: T| (lam * (m1 + s1 * z).exp(), other * (m2 + s2 * z).exp());
+    let corrected_gap = |z: T| {
+        let (x, y) = amounts(z);
+        let root = (x + y).sqrt();
+        let change = if root.val() < 0.5 {
+            root - T::one()
+        } else {
+            displacement(z) / (root + T::one())
+        };
+        let z2 = z * z - T::one();
+        let corr = x * (a1 + b1 * z + d1 * z2) + y * (a2 + b2 * z + d2 * z2);
+        level * (change + corr * 0.5 / root)
+    };
 
-    let mut c_bar = T::zero();
-    for i in 0..4 {
-        c_bar += c_nodes[i] * u_weights[i];
+    // The proxy is monotone. Split the call/put integral where its value
+    // crosses the strike, including the moving boundary in the AD graph.
+    const LIMIT: f64 = 12.;
+    let limit = T::from_f64(LIMIT);
+    let threshold = (gap / level) * (spec.strike / level + T::one());
+    let residual = |z: T| displacement(z) - threshold;
+    let cutoff = if lam.val() * s1.val() + other.val() * s2.val() == 0. && gap.val() == 0. {
+        T::zero()
+    } else if spec.strike.val() <= 0. || residual(-limit).val() >= 0. {
+        -limit
+    } else if residual(limit).val() <= 0. {
+        limit
+    } else {
+        ql_math::solvers::brent_solve_ad_analytic(
+            residual,
+            |z| {
+                let (x, y) = amounts(T::from_f64(z));
+                let (p, q) = (x * s1, y * s2);
+                (p + q, p.val() * s1.val() + q.val() * s2.val())
+            },
+            -LIMIT,
+            LIMIT,
+            1e-13,
+            100,
+        )
+        .unwrap_or_else(|_| T::from_f64(f64::NAN))
+    };
+    let integrate = |lo: T, hi: T, k: T| {
+        integrate_legendre(lo, hi, 4, 24, |z| (corrected_gap(z) - k) * z.norm_pdf())
+    };
+    let mean_change = integrate(-limit, limit, T::zero());
+    let future = level + mean_change;
+    let parity = mean_change - gap;
+    let is_call = parity.val() <= 0.;
+    let otm = if is_call {
+        integrate(cutoff, limit, gap)
+    } else {
+        -integrate(-limit, cutoff, gap)
     }
-    let mut var_v = T::zero();
-    let mut cov_cv = T::zero();
-    let mut var_c = T::zero();
-    for i in 0..4 {
-        let dv = v_nodes[i] - v_bar;
-        let dc = c_nodes[i] - c_bar;
-        let wi = u_weights[i];
-        var_v += dv * dv * wi;
-        cov_cv += dc * dv * wi;
-        var_c += dc * dc * wi;
-    }
-
-    let c_bar_pos = c_bar.max_val(T::from_f64(1e-14));
-    let sigma1 = (spec.nu1 * c_bar_pos.sqrt()).max_val(T::from_f64(1e-6));
-    let sigma2 = (spec.nu2 * c_bar_pos.sqrt()).max_val(T::from_f64(1e-6));
-    let inv_sig1 = T::one() / sigma1;
-    let inv_sig2 = T::one() / sigma2;
-    let inv_sig1_sq = inv_sig1 * inv_sig1;
-    let inv_sig2_sq = inv_sig2 * inv_sig2;
-    let mu1 = -spec.nu1 * spec.nu1 * v_bar * 0.5;
-    let mu2 = -spec.nu2 * spec.nu2 * v_bar * 0.5;
-
-    let res_vc = (v_bar - c_bar).max_val(T::zero());
-    let nu1_2 = spec.nu1 * spec.nu1;
-    let nu2_2 = spec.nu2 * spec.nu2;
-    let nu1_4 = nu1_2 * nu1_2;
-    let nu2_4 = nu2_2 * nu2_2;
-    let gamma1_1 = nu1_4 * var_v * 0.125 + nu1_2 * res_vc * 0.5;
-    let gamma1_2 = nu2_4 * var_v * 0.125 + nu2_2 * res_vc * 0.5;
-    let gamma2_1 = -nu1_4 * cov_cv * 0.5;
-    let gamma2_2 = -nu2_4 * cov_cv * 0.5;
-    let gamma3_1 = nu1_4 * var_c * 0.5;
-    let gamma3_2 = nu2_4 * var_c * 0.5;
-
-    // Express VIX in percentage points (100 * sqrt(V)) matching evaluate_quintic_ou_spx_vix
-    let scale_xi0 = spec.xi0.max_val(T::from_f64(1e-10)) * 10_000.0;
-    let inv_sqrt_pi = 1.0 / std::f64::consts::PI.sqrt();
-    let eps = T::from_f64(1e-3);
-
-    let mut fut_p0 = T::zero();
-    let mut fut_p1_1 = T::zero();
-    let mut fut_p1_2 = T::zero();
-    let mut fut_p2_1 = T::zero();
-    let mut fut_p2_2 = T::zero();
-    let mut fut_p3_1 = T::zero();
-    let mut fut_p3_2 = T::zero();
-
-    let mut call_p0 = T::zero();
-    let mut call_p1_1 = T::zero();
-    let mut call_p1_2 = T::zero();
-    let mut call_p2_1 = T::zero();
-    let mut call_p2_2 = T::zero();
-    let mut call_p3_1 = T::zero();
-    let mut call_p3_2 = T::zero();
-
-    for m in 0..9 {
-        let z = T::from_f64(GH9_X[m] * std::f64::consts::SQRT_2);
-        let w = GH9_W[m] * inv_sqrt_pi;
-        let comp1 = scale_xi0 * lam * (mu1 + sigma1 * z).exp();
-        let comp2 = scale_xi0 * (T::one() - lam) * (mu2 + sigma2 * z).exp();
-        let vp = (comp1 + comp2).max_val(T::from_f64(1e-10));
-        let vix_z = vp.sqrt();
-        let dphi_fut = T::from_f64(0.5) / vix_z;
-
-        let psi1_f = dphi_fut * comp1;
-        let psi2_f = dphi_fut * comp2;
-        fut_p0 += vix_z * w;
-        fut_p1_1 += psi1_f * w;
-        fut_p1_2 += psi2_f * w;
-        fut_p2_1 += (z * psi1_f * inv_sig1) * w;
-        fut_p2_2 += (z * psi2_f * inv_sig2) * w;
-        fut_p3_1 += ((z * z - T::one()) * psi1_f * inv_sig1_sq) * w;
-        fut_p3_2 += ((z * z - T::one()) * psi2_f * inv_sig2_sq) * w;
-
-        let diff = vix_z - spec.strike;
-        let rad = (diff * diff + eps * eps).sqrt();
-        let call_payoff = (diff + rad - eps) * 0.5;
-        let dcall_dvix = (T::one() + diff / rad) * 0.5;
-        let dphi_call = dcall_dvix * dphi_fut;
-
-        let psi1_c = dphi_call * comp1;
-        let psi2_c = dphi_call * comp2;
-        call_p0 += call_payoff * w;
-        call_p1_1 += psi1_c * w;
-        call_p1_2 += psi2_c * w;
-        call_p2_1 += (z * psi1_c * inv_sig1) * w;
-        call_p2_2 += (z * psi2_c * inv_sig2) * w;
-        call_p3_1 += ((z * z - T::one()) * psi1_c * inv_sig1_sq) * w;
-        call_p3_2 += ((z * z - T::one()) * psi2_c * inv_sig2_sq) * w;
-    }
-
-    let vix_fut = (fut_p0
-        + gamma1_1 * fut_p1_1
-        + gamma1_2 * fut_p1_2
-        + gamma2_1 * fut_p2_1
-        + gamma2_2 * fut_p2_2
-        + gamma3_1 * fut_p3_1
-        + gamma3_2 * fut_p3_2)
-        .max_val(T::from_f64(1e-4));
-
-    let raw_call = call_p0
-        + gamma1_1 * call_p1_1
-        + gamma1_2 * call_p1_2
-        + gamma2_1 * call_p2_1
-        + gamma2_2 * call_p2_2
-        + gamma3_1 * call_p3_1
-        + gamma3_2 * call_p3_2;
-    let intrinsic = (vix_fut - spec.strike).max_val(T::zero());
-    let vix_call_undisc = raw_call.max_val(intrinsic);
-    let vix_put_undisc = (vix_call_undisc - (vix_fut - spec.strike)).max_val(T::zero());
-    let vix_call_price = spec.discount_factor * vix_call_undisc;
-    let vix_put_price = spec.discount_factor * vix_put_undisc;
-
-    let eff_sig = (lam * sigma1 + (T::one() - lam) * sigma2) * 0.5 / t_exp.sqrt();
-    let vix_iv = invert_vix_call_implied_vol(vix_fut, spec.strike, t_exp, vix_call_undisc, eff_sig);
-
-    // Bourgey-De Marco-Gobet Theorem 3.1 Eq. 3.1: positive VIX ATM skew generated by nu1 != nu2
-    let vix_atm_skew_proxy =
-        lam * (T::one() - lam) * (sigma2 - sigma1) * (sigma2 - sigma1) / (eff_sig * t_exp);
-
+    .max_val(T::zero());
+    let call = if is_call { otm } else { otm + parity };
+    let put = if is_call { otm - parity } else { otm };
+    let eff = (lam * s1 + other * s2) * 0.5 / t.sqrt();
+    let iv = vix_implied_vol(future, spec.strike, t, otm, is_call);
+    let skew = if eff.val() > 0. {
+        lam * other * (s2 - s1) * (s2 - s1) / (eff * t)
+    } else {
+        T::zero()
+    };
     MixedRoughBergomiVixReport {
-        vix_future: vix_fut,
-        vix_call_price,
-        vix_put_price,
-        vix_implied_vol: vix_iv,
-        proxy_sigma1: sigma1,
-        proxy_sigma2: sigma2,
-        vix_atm_skew_proxy,
+        vix_future: future,
+        vix_call_price: spec.discount_factor * call,
+        vix_put_price: spec.discount_factor * put,
+        vix_implied_vol: iv,
+        proxy_sigma1: s1,
+        proxy_sigma2: s2,
+        vix_atm_skew_proxy: skew,
     }
 }

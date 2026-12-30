@@ -7,8 +7,10 @@
 //! - Boyd, S., Busseti, E., Diamond, S., Kahn, R. N., Koh, K., Nystrup, P., & Speth, J. (2017).
 //!   "Multi-Period Trading via Convex Optimization." *Foundations and Trends in Optimization*, 3(1).
 
-use nalgebra::{Cholesky, DMatrix, DVector, SymmetricEigen};
-use ql_ad::{IftSystemSensitivity, Real, TapeScope};
+use crate::smrc_and_multistate_npv::abs_ad;
+use nalgebra::{Cholesky, DMatrix, DVector};
+use ql_ad::{IftSystemSensitivity, Real, ScaledJetCoeff, TapeScope};
+use ql_math::sample_moments::OrderedRiskSum;
 use thiserror::Error;
 
 /// Errors returned by Schur-complement, Vecchia knot NCO, and multi-period allocation solvers.
@@ -99,7 +101,8 @@ pub struct HierarchicalMinimumVarianceSpec<T: Real = f64> {
     pub covariance: Vec<Vec<T>>,
     /// Optional target vector `u` (`None` defaults to `1_p` for minimum-variance allocation).
     pub signal: Option<Vec<T>>,
-    /// Off-diagonal Schur damping parameter `\gamma \in [0, 1]`.
+    /// Off-diagonal damping `\gamma \in [0, 1]`. Scaling the cross
+    /// blocks before elimination scales the Schur correction by `\gamma^2`.
     pub gamma: T,
     /// Optional explicit binary split tree over `0..p`.
     pub tree: Option<HmvTreeNode>,
@@ -138,8 +141,8 @@ pub struct HierarchicalMinimumVarianceReport<T: Real = f64> {
 
 /// Solve unclamped two-subspace Hierarchical Minimum Variance (`HMV`) across `\gamma \in [0, 1]`.
 ///
-/// At `\gamma = 0` and `u = 1`, `w_HMV(0)` equals classical recursive inverse-variance bisection
-/// `HRP` to machine precision. At `\gamma = 1`, exact Schur-complement block elimination and
+/// At `\gamma = 0` and `u = 1`, each split uses inverse variances of the recursively
+/// allocated child portfolios. At `\gamma = 1`, exact Schur-complement block elimination and
 /// unclamped root-only normalization recover exact global Markowitz `\Sigma^{-1} u / (1^T \Sigma^{-1} u)`
 /// even when `\Sigma^{-1} u` has large negative short positions.
 pub fn solve_hierarchical_minimum_variance<T: Real>(
@@ -155,14 +158,10 @@ fn solve_hierarchical_minimum_variance_inner<T: Real>(
     if p == 0 || spec.covariance.iter().any(|r| r.len() != p) {
         return Err(SchurAllocationError::InvalidInput);
     }
-    if !spec.gamma.all_lanes_finite()
-        || !spec.gamma.val().is_finite()
-        || spec.gamma.val() < -1e-12
-        || spec.gamma.val() > 1.0 + 1e-12
-    {
+    if !spec.gamma.all_lanes_finite() || !(0.0..=1.0).contains(&spec.gamma.val()) {
         return Err(SchurAllocationError::InvalidInput);
     }
-    let cov_f64 = validate_spd_covariance_t(&spec.covariance)?;
+    let cov_f64 = validated_covariance(&spec.covariance, false)?;
 
     let u_vec: Vec<T> = match &spec.signal {
         Some(sig) => {
@@ -187,45 +186,72 @@ fn solve_hierarchical_minimum_variance_inner<T: Real>(
     };
 
     let seriated_order = tree.leaves();
-    // Permute covariance and signal into tree leaf order so every subtree corresponds to a
-    // contiguous slice 0..m of its local subproblem.
+    // Congruence by a frozen diagonal leaves each subspace projection
+    // unchanged in the original coordinates. Use it when an asset would
+    // otherwise overwhelm a smaller pivot or even the symmetric sum.
+    let diag = (0..p).map(|i| cov_f64[i][i]);
+    let peak = diag.clone().fold(0., f64::max);
+    let equilibrate = !(1e-60..=1e60).contains(&peak) || diag.clone().any(|d| d / peak < 1e-10);
+    let units: Vec<_> = diag
+        .map(|d| if equilibrate { d.sqrt() } else { 1. })
+        .collect();
     let mut perm_cov = vec![vec![T::zero(); p]; p];
     let mut perm_u = vec![T::zero(); p];
-    let mut perm_ones = vec![T::one(); p];
-    for (i_local, &i_orig) in seriated_order.iter().enumerate() {
-        perm_u[i_local] = u_vec[i_orig];
-        perm_ones[i_local] = T::one();
-        for (j_local, &j_orig) in seriated_order.iter().enumerate() {
-            perm_cov[i_local][j_local] = spec.covariance[i_orig][j_orig];
+    for (i, &a) in seriated_order.iter().enumerate() {
+        let scale = |x: T, b: usize| {
+            if equilibrate {
+                x / units[a].min(units[b]) / units[a].max(units[b])
+            } else {
+                x
+            }
+        };
+        perm_u[i] = if equilibrate {
+            u_vec[a] / units[a]
+        } else {
+            u_vec[a]
+        };
+        perm_cov[i][i] = scale(spec.covariance[a][a], a);
+        for (j, &b) in seriated_order[..i].iter().enumerate() {
+            let sym = (scale(spec.covariance[a][b], b) + scale(spec.covariance[b][a], b)) * 0.5;
+            perm_cov[i][j] = sym;
+            perm_cov[j][i] = sym;
         }
     }
 
-    // Map original indices in tree to contiguous positions 0..p.
-    let mut inv_perm = vec![0usize; p];
-    for (pos, &orig) in seriated_order.iter().enumerate() {
-        inv_perm[orig] = pos;
-    }
-    let local_tree = remap_tree_leaves(&tree, &inv_perm);
-
-    let d_perm =
-        hmv_schur_subspace_recurse(&local_tree, &perm_cov, &perm_ones, &perm_u, spec.gamma)?;
+    // At full coupling the exact solve also retains sensitivities when an
+    // entire child portfolio vanishes. A live gamma still needs the recursion.
+    let d_perm = if spec.gamma.val() == 1. && !spec.gamma.has_nonzero_derivative_lanes() {
+        solve_linear_single_rhs_t(&perm_cov, &perm_u)?
+    } else {
+        hmv_schur_subspace_recurse(&tree, &perm_cov, &perm_u, spec.gamma)?
+    };
 
     let mut unnormalized_root_vector = vec![T::zero(); p];
     for (pos, &orig) in seriated_order.iter().enumerate() {
-        unnormalized_root_vector[orig] = d_perm[pos];
+        unnormalized_root_vector[orig] = if equilibrate {
+            d_perm[pos] / units[orig]
+        } else {
+            d_perm[pos]
+        };
     }
 
+    let signal_scale = unnormalized_root_vector
+        .iter()
+        .map(|x| x.val().abs())
+        .fold(0., f64::max);
+    let unit = crate::allocation::extreme_unit(signal_scale);
+    let normalized = |v: T| if unit == 1. { v } else { v / unit };
     let budget_denom = unnormalized_root_vector
         .iter()
-        .copied()
-        .fold(T::zero(), |a, b| a + b);
-    if !budget_denom.all_lanes_finite() || budget_denom.val().abs() <= 1e-14 {
+        .fold(T::zero(), |a, &b| a + normalized(b));
+    if !budget_denom.all_lanes_finite() || budget_denom.val().abs() <= 1e-14 * (signal_scale / unit)
+    {
         return Err(SchurAllocationError::InfeasibleConstraints);
     }
 
     let weights: Vec<T> = unnormalized_root_vector
         .iter()
-        .map(|&v| v / budget_denom)
+        .map(|&v| normalized(v) / budget_denom)
         .collect();
     let portfolio_variance = quad_form_t(&spec.covariance, &weights);
     let expected_signal_exposure = dot_t(&u_vec, &weights);
@@ -269,38 +295,51 @@ pub fn estimate_optimal_hmv_gamma(
         return Ok(0.0);
     }
 
-    let full_cov = regularized_sample_covariance_f64(returns, None)?;
-    let fixed_tree = build_hmv_tree(&full_cov, linkage)?;
-
-    // Use exact leave-one-out for small samples and 10-fold contiguous block CV for larger panels.
+    // Fit both covariance and clustering on the training rows of each
+    // fold. Keep that hierarchy fixed across all candidate gamma values.
     let n_folds = if n_obs <= 20 { n_obs } else { 10 };
-    let mut fold_covs = Vec::with_capacity(n_folds);
-    let mut fold_ranges = Vec::with_capacity(n_folds);
+    let mut folds = Vec::with_capacity(n_folds);
     for fold in 0..n_folds {
         let start = (fold * n_obs) / n_folds;
         let end = ((fold + 1) * n_obs) / n_folds;
-        if start >= end {
-            continue;
-        }
-        let cov_k = regularized_sample_covariance_f64(returns, Some((start, end)))?;
-        fold_covs.push(cov_k);
-        fold_ranges.push((start, end));
+        let covariance = training_covariance(returns, start, end)?;
+        let tree = build_hmv_tree(&covariance, linkage)?;
+        let spec = HierarchicalMinimumVarianceSpec {
+            covariance,
+            signal: None,
+            gamma: 0.,
+            tree: Some(tree),
+            linkage,
+        };
+        folds.push((&returns[start..end], spec));
     }
 
-    let eval_oos_var = |gamma: f64| -> Result<f64, SchurAllocationError> {
-        let g = gamma.clamp(0.0, 1.0);
+    // One common unit for comparing out-of-sample variances. It never
+    // enters a training covariance or the construction of a fold's tree.
+    // A common cash offset has no effect on a fully invested book's
+    // variance. Remove it before the dot, avoiding amplification of a
+    // one-ulp budget error by an arbitrarily large common return.
+    let mut anchor = returns[0][0];
+    let mut score_unit = returns
+        .iter()
+        .flatten()
+        .map(|x| (x - anchor).abs())
+        .fold(f64::MIN_POSITIVE, f64::max);
+    if !score_unit.is_finite() {
+        anchor = 0.;
+        score_unit = f64::MAX;
+    }
+    let mut eval_oos_var = |gamma: f64| -> Result<f64, SchurAllocationError> {
         let mut oos_returns = Vec::with_capacity(n_obs);
-        for (cov_k, &(start, end)) in fold_covs.iter().zip(&fold_ranges) {
-            let spec = HierarchicalMinimumVarianceSpec {
-                covariance: cov_k.clone(),
-                signal: None,
-                gamma: g,
-                tree: Some(fixed_tree.clone()),
-                linkage,
-            };
-            let rep = solve_hierarchical_minimum_variance(&spec)?;
-            for row in &returns[start..end] {
-                let r_p: f64 = row.iter().zip(&rep.weights).map(|(r, w)| r * w).sum();
+        for (held_out, spec) in &mut folds {
+            spec.gamma = gamma;
+            let rep = solve_hierarchical_minimum_variance(spec)?;
+            for row in *held_out {
+                let r_p: f64 = row
+                    .iter()
+                    .zip(&rep.weights)
+                    .map(|(r, w)| ((r - anchor) / score_unit) * w)
+                    .sum();
                 oos_returns.push(r_p);
             }
         }
@@ -367,197 +406,90 @@ pub fn estimate_optimal_hmv_gamma(
     }
 }
 
-fn remap_tree_leaves(node: &HmvTreeNode, inv_perm: &[usize]) -> HmvTreeNode {
-    match node {
-        HmvTreeNode::Leaf(orig) => HmvTreeNode::Leaf(inv_perm[*orig]),
-        HmvTreeNode::Internal { left, right } => HmvTreeNode::Internal {
-            left: Box::new(remap_tree_leaves(left, inv_perm)),
-            right: Box::new(remap_tree_leaves(right, inv_perm)),
-        },
-    }
-}
-
-/// Recursive unclamped Schur-complement two-subspace reduction on contiguous leaf subtrees.
-///
-/// Propagates a 2-column subspace `(d^{(1)}, d^{(u)})` (collapsing cleanly to 1 column per child
-/// when `u` is collinear with `1`) with damped Schur-complement cross-elimination
-/// `A_c(\gamma) = A - \gamma^2 B D^{-1} C`, `r_{A,c}(\gamma) = r_A - \gamma B D^{-1} r_D`,
-/// and solves the unclamped subspace system on `\Sigma_block(\gamma) = [[A, \gamma B], [\gamma C, D]]`
-/// without any intermediate normalization or weight clamping.
+/// Recursive Schur reduction on contiguous leaf subtrees. Each child
+/// eliminates its sibling, then supplies one direction for the parent solve.
 fn hmv_schur_subspace_recurse<T: Real>(
     node: &HmvTreeNode,
     cov: &[Vec<T>],
-    ones_rhs: &[T],
-    u_rhs: &[T],
+    rhs: &[T],
     gamma: T,
 ) -> Result<Vec<T>, SchurAllocationError> {
-    let (_, _, d_u) = hmv_schur_two_rhs_recurse(node, cov, ones_rhs, u_rhs, gamma)?;
-    Ok(d_u)
+    let HmvTreeNode::Internal { left, right } = node else {
+        return Ok(vec![rhs[0] / cov[0][0]]);
+    };
+    let n = cov.len();
+    let split = left.leaves().len();
+    let child =
+        |subtree: &HmvTreeNode, own: std::ops::Range<usize>, other: std::ops::Range<usize>| {
+            // A singleton spans its whole coordinate even when the solution is
+            // exactly zero. Dropping that column would lose its sensitivity.
+            if own.len() == 1 {
+                return Ok(vec![T::one()]);
+            }
+            let mut a: Vec<_> = cov[own.clone()]
+                .iter()
+                .map(|r| r[own.clone()].to_vec())
+                .collect();
+            let mut b = rhs[own.clone()].to_vec();
+            if gamma.val() != 0. || gamma.has_nonzero_derivative_lanes() {
+                // Solve D X = [C, r_D] once, then form A - γ² B D⁻¹ C and r_A - γ B D⁻¹ r_D.
+                let d: Vec<_> = cov[other.clone()]
+                    .iter()
+                    .map(|r| r[other.clone()].to_vec())
+                    .collect();
+                let augmented: Vec<_> = other
+                    .clone()
+                    .map(|j| {
+                        let mut row = cov[j][own.clone()].to_vec();
+                        row.push(rhs[j]);
+                        row
+                    })
+                    .collect();
+                let x = solve_linear_multi_rhs_t(&d, &augmented)?;
+                let g2 = gamma * gamma;
+                for (i, row) in cov[own.clone()].iter().enumerate() {
+                    let product = |j| {
+                        row[other.clone()]
+                            .iter()
+                            .zip(&x)
+                            .fold(T::zero(), |s, (&v, xk)| s + v * xk[j])
+                    };
+                    b[i] = product(own.len());
+                    for (j, value) in a[i].iter_mut().enumerate() {
+                        *value -= g2 * product(j);
+                    }
+                }
+                // If r_A - γ a vanishes, its local limiting direction is a,
+                // where a = B D⁻¹ r_D. Only the column scale has vanished.
+                let own_rhs = &rhs[own];
+                if b.iter()
+                    .zip(own_rhs)
+                    .any(|(x, r)| gamma.val() * x.val() != r.val())
+                {
+                    for (x, &r) in b.iter_mut().zip(own_rhs) {
+                        *x = r - gamma * *x;
+                    }
+                }
+            }
+            let mut direction = hmv_schur_subspace_recurse(subtree, &a, &b, gamma)?;
+            // Eq. (9) is invariant to independent nonzero column rescaling.
+            let peak = direction.iter().map(|v| v.val().abs()).fold(0., f64::max);
+            if peak > 0. {
+                for x in &mut direction {
+                    *x = *x / peak;
+                }
+            }
+            Ok(direction)
+        };
+    let dl = child(left, 0..split, split..n)?;
+    let dr = child(right, split..n, 0..split)?;
+    project_two_child_subspace(cov, gamma, &dl, &dr, rhs)
 }
 
-fn hmv_schur_two_rhs_recurse<T: Real>(
-    node: &HmvTreeNode,
-    cov: &[Vec<T>],
-    r1: &[T],
-    r2: &[T],
-    gamma: T,
-) -> Result<(usize, Vec<T>, Vec<T>), SchurAllocationError> {
-    match node {
-        HmvTreeNode::Leaf(idx) => {
-            if cov.len() != 1 || r1.len() != 1 || r2.len() != 1 {
-                return Err(SchurAllocationError::InvalidInput);
-            }
-            let s00 = cov[0][0];
-            if s00.val() <= 0.0 {
-                return Err(SchurAllocationError::NonPositiveDefinite);
-            }
-            Ok((*idx, vec![r1[0] / s00], vec![r2[0] / s00]))
-        }
-        HmvTreeNode::Internal { left, right } => {
-            let n = cov.len();
-            let n1 = left.leaves().len();
-            let n2 = right.leaves().len();
-            if n1 == 0 || n2 == 0 || n1 + n2 != n {
-                return Err(SchurAllocationError::InvalidInput);
-            }
-
-            let mut a = vec![vec![T::zero(); n1]; n1];
-            let mut b = vec![vec![T::zero(); n2]; n1];
-            let mut c = vec![vec![T::zero(); n1]; n2];
-            let mut d = vec![vec![T::zero(); n2]; n2];
-            for i in 0..n1 {
-                for j in 0..n1 {
-                    a[i][j] = cov[i][j];
-                }
-                for j in 0..n2 {
-                    b[i][j] = cov[i][n1 + j];
-                    c[j][i] = cov[n1 + j][i];
-                }
-            }
-            for i in 0..n2 {
-                for j in 0..n2 {
-                    d[i][j] = cov[n1 + i][n1 + j];
-                }
-            }
-
-            let g2 = gamma * gamma;
-
-            // Solve D X = [C, r1_D, r2_D] and A Y = [B, r1_A, r2_A] without forming explicit inverses
-            // when gamma == 0; when gamma != 0, solve multi-RHS in T.
-            let (a_c, r1_a, r2_a, d_c, r1_d, r2_d) =
-                if gamma.val() == 0.0 && !gamma.has_nonzero_derivative_lanes() {
-                    (
-                        a.clone(),
-                        r1[..n1].to_vec(),
-                        r2[..n1].to_vec(),
-                        d.clone(),
-                        r1[n1..].to_vec(),
-                        r2[n1..].to_vec(),
-                    )
-                } else {
-                    // D_inv * C (n2 x n1) and D_inv * r_D
-                    let mut rhs_d_mat = vec![vec![T::zero(); n1 + 2]; n2];
-                    for row in 0..n2 {
-                        for col in 0..n1 {
-                            rhs_d_mat[row][col] = c[row][col];
-                        }
-                        rhs_d_mat[row][n1] = r1[n1 + row];
-                        rhs_d_mat[row][n1 + 1] = r2[n1 + row];
-                    }
-                    let d_sol = solve_linear_multi_rhs_t(&d, &rhs_d_mat)?;
-
-                    let mut a_schur = a.clone();
-                    let mut r1_a_out = vec![T::zero(); n1];
-                    let mut r2_a_out = vec![T::zero(); n1];
-                    for i in 0..n1 {
-                        let mut bd_r1 = T::zero();
-                        let mut bd_r2 = T::zero();
-                        for k in 0..n2 {
-                            bd_r1 += b[i][k] * d_sol[k][n1];
-                            bd_r2 += b[i][k] * d_sol[k][n1 + 1];
-                        }
-                        r1_a_out[i] = r1[i] - gamma * bd_r1;
-                        r2_a_out[i] = r2[i] - gamma * bd_r2;
-                        for j in 0..n1 {
-                            let mut bdc = T::zero();
-                            for k in 0..n2 {
-                                bdc += b[i][k] * d_sol[k][j];
-                            }
-                            a_schur[i][j] -= g2 * bdc;
-                        }
-                    }
-
-                    // A_inv * B (n1 x n2) and A_inv * r_A
-                    let mut rhs_a_mat = vec![vec![T::zero(); n2 + 2]; n1];
-                    for row in 0..n1 {
-                        for col in 0..n2 {
-                            rhs_a_mat[row][col] = b[row][col];
-                        }
-                        rhs_a_mat[row][n2] = r1[row];
-                        rhs_a_mat[row][n2 + 1] = r2[row];
-                    }
-                    let a_sol = solve_linear_multi_rhs_t(&a, &rhs_a_mat)?;
-
-                    let mut d_schur = d.clone();
-                    let mut r1_d_out = vec![T::zero(); n2];
-                    let mut r2_d_out = vec![T::zero(); n2];
-                    for i in 0..n2 {
-                        let mut ca_r1 = T::zero();
-                        let mut ca_r2 = T::zero();
-                        for k in 0..n1 {
-                            ca_r1 += c[i][k] * a_sol[k][n2];
-                            ca_r2 += c[i][k] * a_sol[k][n2 + 1];
-                        }
-                        r1_d_out[i] = r1[n1 + i] - gamma * ca_r1;
-                        r2_d_out[i] = r2[n1 + i] - gamma * ca_r2;
-                        for j in 0..n2 {
-                            let mut cab = T::zero();
-                            for k in 0..n1 {
-                                cab += c[i][k] * a_sol[k][j];
-                            }
-                            d_schur[i][j] -= g2 * cab;
-                        }
-                    }
-
-                    (a_schur, r1_a_out, r2_a_out, d_schur, r1_d_out, r2_d_out)
-                };
-
-            let (first_leaf, d1_left, d2_left) =
-                hmv_schur_two_rhs_recurse(left, &a_c, &r1_a, &r2_a, gamma)?;
-            let (_, d1_right, d2_right) =
-                hmv_schur_two_rhs_recurse(right, &d_c, &r1_d, &r2_d, gamma)?;
-
-            // Build damped node covariance \Sigma_block(\gamma) = [[A, \gamma B], [\gamma C, D]].
-            let mut sig_gamma = vec![vec![T::zero(); n]; n];
-            for i in 0..n1 {
-                for j in 0..n1 {
-                    sig_gamma[i][j] = a[i][j];
-                }
-                for j in 0..n2 {
-                    let v = gamma * b[i][j];
-                    sig_gamma[i][n1 + j] = v;
-                    sig_gamma[n1 + j][i] = gamma * c[j][i];
-                }
-            }
-            for i in 0..n2 {
-                for j in 0..n2 {
-                    sig_gamma[n1 + i][n1 + j] = d[i][j];
-                }
-            }
-
-            let out1 = project_two_child_subspace(&sig_gamma, &d1_left, &d1_right, r1)?;
-            let out2 = project_two_child_subspace(&sig_gamma, &d2_left, &d2_right, r2)?;
-
-            Ok((first_leaf, out1, out2))
-        }
-    }
-}
-
-/// Unclamped 2-dimensional block-subspace projection `D_node (D_node^T \Sigma(\gamma) D_node)^{-1} D_node^T r`
-/// where `D_node = blkdiag(d_L, d_R)`. Handles zero child vectors smoothly without intermediate
-/// `1^T d` division or `[0, 1]` clamping.
+/// Unclamped projection D (Dᵀ Σ(γ) D)⁻¹ Dᵀ r with D = blkdiag(d_L, d_R).
 fn project_two_child_subspace<T: Real>(
-    sig_gamma: &[Vec<T>],
+    cov: &[Vec<T>],
+    gamma: T,
     d_left: &[T],
     d_right: &[T],
     rhs: &[T],
@@ -571,7 +503,7 @@ fn project_two_child_subspace<T: Real>(
     for i in 0..n1 {
         b_l += d_left[i] * rhs[i];
         for j in 0..n1 {
-            q_ll += d_left[i] * sig_gamma[i][j] * d_left[j];
+            q_ll += d_left[i] * cov[i][j] * d_left[j];
         }
     }
 
@@ -580,26 +512,32 @@ fn project_two_child_subspace<T: Real>(
     for i in 0..n2 {
         b_r += d_right[i] * rhs[n1 + i];
         for j in 0..n2 {
-            q_rr += d_right[i] * sig_gamma[n1 + i][n1 + j] * d_right[j];
+            q_rr += d_right[i] * cov[n1 + i][n1 + j] * d_right[j];
         }
     }
 
     let mut q_lr = T::zero();
     for i in 0..n1 {
         for j in 0..n2 {
-            q_lr += d_left[i] * sig_gamma[i][n1 + j] * d_right[j];
+            q_lr += d_left[i] * (gamma * cov[i][n1 + j]) * d_right[j];
         }
     }
 
-    let left_zero = q_ll.val() <= 1e-30;
-    let right_zero = q_rr.val() <= 1e-30;
+    let left_zero = q_ll.val() == 0.;
+    let right_zero = q_rr.val() == 0.;
     let (alpha_l, alpha_r) = match (left_zero, right_zero) {
         (true, true) => (T::zero(), T::zero()),
         (true, false) => (T::zero(), b_r / q_rr),
         (false, true) => (b_l / q_ll, T::zero()),
         (false, false) => {
+            let scale = q_ll.val().max(q_rr.val());
+            q_ll = q_ll / scale;
+            q_rr = q_rr / scale;
+            q_lr = q_lr / scale;
+            b_l = b_l / scale;
+            b_r = b_r / scale;
             let det = q_ll * q_rr - q_lr * q_lr;
-            if det.val() <= 1e-28 * (q_ll.val() * q_rr.val()).max(1.0) {
+            if det.val() <= 0. {
                 return Err(SchurAllocationError::NonPositiveDefinite);
             }
             let al = (q_rr * b_l - q_lr * b_r) / det;
@@ -630,20 +568,6 @@ fn validate_tree_partition(tree: &HmvTreeNode, p: usize) -> Result<(), SchurAllo
         }
         seen[idx] = true;
     }
-    fn check_non_empty(node: &HmvTreeNode) -> bool {
-        match node {
-            HmvTreeNode::Leaf(_) => true,
-            HmvTreeNode::Internal { left, right } => {
-                !left.leaves().is_empty()
-                    && !right.leaves().is_empty()
-                    && check_non_empty(left)
-                    && check_non_empty(right)
-            }
-        }
-    }
-    if !check_non_empty(tree) {
-        return Err(SchurAllocationError::InvalidInput);
-    }
     Ok(())
 }
 
@@ -655,98 +579,68 @@ fn build_hmv_tree(
     if p == 1 {
         return Ok(HmvTreeNode::Leaf(0));
     }
-    let euclid_d = crate::allocation::correlation_profile_distances(cov);
-
+    let distance = crate::allocation::correlation_profile_distances(cov);
     match linkage {
         HmvLinkage::Single => {
-            // Identical deterministic single-linkage seriation + midpoint bisection as classical HRP.
-            let mut clusters: Vec<Vec<usize>> = (0..p).map(|i| vec![i]).collect();
-            while clusters.len() > 1 {
-                let mut best = (0usize, 1usize, f64::INFINITY);
-                for i in 0..clusters.len() {
-                    for j in (i + 1)..clusters.len() {
-                        let mut d_min = f64::INFINITY;
-                        for &a in &clusters[i] {
-                            for &b in &clusters[j] {
-                                d_min = d_min.min(euclid_d[a][b]);
-                            }
-                        }
-                        if d_min < best.2 {
-                            best = (i, j, d_min);
-                        }
-                    }
-                }
-                let right = clusters.remove(best.1);
-                let mut left = clusters.remove(best.0);
-                left.extend(right);
-                clusters.push(left);
-            }
-            let order = clusters.pop().ok_or(SchurAllocationError::InvalidInput)?;
+            let order = crate::allocation::single_link_order(&distance);
             HmvTreeNode::from_seriated_order(&order)
         }
-        HmvLinkage::Ward => {
-            // Minimum-variance Ward agglomerative dendrogram using Lance–Williams squared distances.
-            let mut nodes: Vec<(HmvTreeNode, usize)> =
-                (0..p).map(|i| (HmvTreeNode::Leaf(i), 1usize)).collect();
-            let mut d2 = vec![vec![0.0_f64; p]; p];
-            for i in 0..p {
-                for j in (i + 1)..p {
-                    let sq = euclid_d[i][j] * euclid_d[i][j];
-                    d2[i][j] = sq;
-                    d2[j][i] = sq;
-                }
-            }
-            while nodes.len() > 1 {
-                let m = nodes.len();
-                let mut best = (0usize, 1usize, f64::INFINITY);
-                for (i, row_d2) in d2.iter().enumerate().take(m) {
-                    for (j, &dij) in row_d2.iter().enumerate().take(m).skip(i + 1) {
-                        if dij < best.2 {
-                            best = (i, j, dij);
-                        }
-                    }
-                }
-                let (a, b, _) = best;
-                let na = nodes[a].1 as f64;
-                let nb = nodes[b].1 as f64;
-                let mut new_dists = Vec::with_capacity(m - 2);
-                for k in 0..m {
-                    if k == a || k == b {
-                        continue;
-                    }
-                    let nk = nodes[k].1 as f64;
-                    let denom = na + nb + nk;
-                    let lw = ((na + nk) * d2[a][k] + (nb + nk) * d2[b][k] - nk * d2[a][b]) / denom;
-                    new_dists.push(lw.max(0.0));
-                }
-
-                let (right_node, right_sz) = nodes.remove(b);
-                let (left_node, left_sz) = nodes.remove(a);
-                let merged = (
-                    HmvTreeNode::Internal {
-                        left: Box::new(left_node),
-                        right: Box::new(right_node),
-                    },
-                    left_sz + right_sz,
-                );
-
-                // Rebuild reduced distance matrix deterministically.
-                let rem = nodes.len();
-                let mut next_d2 = vec![vec![0.0_f64; rem + 1]; rem + 1];
-                let old_indices: Vec<usize> = (0..m).filter(|&idx| idx != a && idx != b).collect();
-                for (u_new, &u_old) in old_indices.iter().enumerate() {
-                    for (v_new, &v_old) in old_indices.iter().enumerate() {
-                        next_d2[u_new][v_new] = d2[u_old][v_old];
-                    }
-                    next_d2[u_new][rem] = new_dists[u_new];
-                    next_d2[rem][u_new] = new_dists[u_new];
-                }
-                nodes.push(merged);
-                d2 = next_d2;
-            }
-            Ok(nodes.pop().ok_or(SchurAllocationError::InvalidInput)?.0)
-        }
+        HmvLinkage::Ward => ward_forest(distance, 1)
+            .pop()
+            .ok_or(SchurAllocationError::InvalidInput),
     }
+}
+
+// Both the HMV dendrogram and knot NCO cut the same deterministic Ward
+// tree. Maintain live node sizes and update squared distances in place.
+fn ward_forest(mut d2: Vec<Vec<f64>>, k: usize) -> Vec<HmvTreeNode> {
+    let mut nodes: Vec<_> = (0..d2.len())
+        .map(|i| (HmvTreeNode::Leaf(i), 1usize))
+        .collect();
+    for x in d2.iter_mut().flatten() {
+        *x *= *x;
+    }
+    while nodes.len() > k {
+        let mut best = (0, 1, f64::INFINITY);
+        for (i, row) in d2.iter().enumerate() {
+            for (j, &d) in row.iter().enumerate().skip(i + 1) {
+                if d < best.2 {
+                    best = (i, j, d);
+                }
+            }
+        }
+        let (a, b, _) = best;
+        let na = nodes[a].1 as f64;
+        let nb = nodes[b].1 as f64;
+        let mut merged = Vec::with_capacity(nodes.len() - 1);
+        for (i, (_, count)) in nodes.iter().enumerate() {
+            if i == a || i == b {
+                continue;
+            }
+            let ni = *count as f64;
+            let lw = ((na + ni) * d2[a][i] + (nb + ni) * d2[b][i] - ni * d2[a][b]) / (na + nb + ni);
+            merged.push(lw.max(0.));
+        }
+        d2.remove(b);
+        d2.remove(a);
+        for (row, &value) in d2.iter_mut().zip(&merged) {
+            row.remove(b);
+            row.remove(a);
+            row.push(value);
+        }
+        merged.push(0.);
+        d2.push(merged);
+        let (right, nr) = nodes.remove(b);
+        let (left, nl) = nodes.remove(a);
+        nodes.push((
+            HmvTreeNode::Internal {
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            nl + nr,
+        ));
+    }
+    nodes.into_iter().map(|(node, _)| node).collect()
 }
 
 // ============================================================================
@@ -768,7 +662,7 @@ pub struct VecchiaKnotNcoSpec<T: Real = f64> {
     pub clusters: Option<Vec<Vec<usize>>>,
     /// Optional explicit global representative knot indices `K \subset \{0, ..., p-1\}`.
     pub knot_indices: Option<Vec<usize>>,
-    /// Diagonal ridge regularization applied on the explicit rank-deficient fallback path.
+    /// Fallback ridge as a fraction of mean diagonal variance.
     pub fallback_ridge: f64,
 }
 
@@ -814,10 +708,9 @@ pub struct VecchiaKnotNcoReport<T: Real = f64> {
 
 /// Solve Sherman–Morrison Vecchia Knot Nested Clustered Optimization (`NCO`).
 ///
-/// Conditions cross-cluster covariances on `k` global representative knot assets `K` and uses
-/// Sherman–Morrison–Woodbury rank-`k` updates when `\det(I_k - U_c^T A_c^{-1} U_c \Sigma_{KK}^{-1}) > 10^{-10}`,
-/// falling back cleanly to regularized block Cholesky/LU solves when collinearity makes either
-/// `\Sigma_{KK}` or the Woodbury capacitance matrix near-singular.
+/// All knots condition the cross-cluster covariances. Within each cluster,
+/// a block solve applies the Woodbury correction for its own knots. Near-singular
+/// knot correlation or a capacitance determinant at most `1e-10` triggers the ridge.
 pub fn solve_vecchia_knot_nco<T: Real>(
     spec: &VecchiaKnotNcoSpec<T>,
 ) -> Result<VecchiaKnotNcoReport<T>, SchurAllocationError> {
@@ -835,9 +728,8 @@ fn solve_vecchia_knot_nco_inner<T: Real>(
     {
         return Err(SchurAllocationError::InvalidInput);
     }
-    let cov_f64 = validate_psd_symmetric_t(&spec.covariance)?;
-
-    let signal: Vec<T> = match &spec.expected_returns {
+    let cov_f64 = validated_covariance(&spec.covariance, true)?;
+    let mut signal: Vec<T> = match &spec.expected_returns {
         Some(mu) => {
             if mu.len() != p
                 || mu
@@ -880,8 +772,10 @@ fn solve_vecchia_knot_nco_inner<T: Real>(
             knots.clone()
         }
         None => {
-            let k = spec.num_knots.clamp(1, p);
-            select_medoid_knots(&cov_f64, k)
+            if !(1..=p).contains(&spec.num_knots) {
+                return Err(SchurAllocationError::InvalidInput);
+            }
+            select_medoid_knots(&cov_f64, spec.num_knots)
         }
     };
     let k = knot_indices.len();
@@ -891,90 +785,80 @@ fn solve_vecchia_knot_nco_inner<T: Real>(
         is_knot[idx] = true;
     }
 
-    // Check primal conditioning of \Sigma_{KK} and per-cluster Woodbury capacitance matrices
-    // C_cap = I_k - U_c^T A_c^{-1} U_c \Sigma_{KK}^{-1}.
-    let tr_avg = (0..p).map(|i| cov_f64[i][i].abs()).sum::<f64>() / (p as f64);
-    let scale_floor = tr_avg.max(1e-12);
-    let ridge = spec.fallback_ridge * scale_floor;
+    // A small positive variance has no bearing on the rank of the
+    // correlation matrix. Test conditioning there before adding any ridge.
+    let vol: Vec<_> = (0..p).map(|i| cov_f64[i][i].sqrt()).collect();
+    let min_cap_det = vecchia_capacitance(&cov_f64, &vol, &clusters, &knot_indices, &is_knot);
+    let mut use_fallback = min_cap_det <= 1e-10;
 
-    let mut sig_kk_f64 = DMatrix::zeros(k, k);
-    for a in 0..k {
-        for b in 0..k {
-            sig_kk_f64[(a, b)] = cov_f64[knot_indices[a]][knot_indices[b]];
-        }
-    }
-
-    let mut min_cap_det = f64::INFINITY;
-    let mut use_fallback = false;
-
-    let chol_kk_opt = Cholesky::new(sig_kk_f64.clone());
-    if let Some(chol_kk) = &chol_kk_opt {
-        let l_kk = chol_kk.l();
-        let min_diag = (0..k).map(|i| l_kk[(i, i)]).fold(f64::INFINITY, f64::min);
-        if min_diag * min_diag <= 1e-10 * scale_floor {
-            use_fallback = true;
-            min_cap_det = 0.0;
-        } else {
-            let sig_kk_inv = chol_kk.inverse();
-            for cluster in &clusters {
-                let rem: Vec<usize> = cluster.iter().copied().filter(|&i| !is_knot[i]).collect();
-                if rem.is_empty() {
-                    min_cap_det = min_cap_det.min(1.0);
-                    continue;
-                }
-                let nr = rem.len();
-                let mut a_c = DMatrix::zeros(nr, nr);
-                let mut u_c = DMatrix::zeros(nr, k);
-                for r_idx in 0..nr {
-                    for c_idx in 0..nr {
-                        a_c[(r_idx, c_idx)] = cov_f64[rem[r_idx]][rem[c_idx]];
-                    }
-                    for ka in 0..k {
-                        u_c[(r_idx, ka)] = cov_f64[rem[r_idx]][knot_indices[ka]];
-                    }
-                }
-                if let Some(chol_ac) = Cholesky::new(a_c) {
-                    let ac_inv_uc = chol_ac.solve(&u_c);
-                    let cap =
-                        DMatrix::identity(k, k) - (&u_c.transpose() * ac_inv_uc) * &sig_kk_inv;
-                    let det = cap.determinant();
-                    min_cap_det = min_cap_det.min(det);
-                    if !det.is_finite() || det <= 1e-10 {
-                        use_fallback = true;
-                    }
-                } else {
-                    use_fallback = true;
-                    min_cap_det = 0.0;
-                }
-            }
-        }
+    // Solve in volatility units if the raw covariance would swamp a
+    // pivot. A true rank deficiency still uses the cash-space ridge.
+    let peak = (0..p).map(|i| cov_f64[i][i]).fold(0., f64::max);
+    let mixed = !use_fallback && (0..p).any(|i| cov_f64[i][i] / peak < 1e-10);
+    let unit = if mixed {
+        1.
     } else {
-        use_fallback = true;
-        min_cap_det = 0.0;
-    }
-    if !min_cap_det.is_finite() {
-        min_cap_det = 1.0;
+        crate::allocation::extreme_unit(peak)
+    };
+    let cov = if mixed {
+        std::borrow::Cow::Owned(
+            spec.covariance
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    row.iter()
+                        .enumerate()
+                        .map(|(j, &x)| x / vol[i].min(vol[j]) / vol[i].max(vol[j]))
+                        .collect()
+                })
+                .collect::<Vec<Vec<T>>>(),
+        )
+    } else {
+        crate::allocation::normalized(&spec.covariance, unit)
+    };
+    let sd = |i: usize| if mixed { vol[i] } else { 1. };
+
+    // The direction and all budgets are homogeneous in the signal.
+    let one = ScaledJetCoeff::from_f64(1.);
+    let exponent = signal
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| x.val() != 0.)
+        .map(|(i, x)| (ScaledJetCoeff::from_f64(x.val()) / sd(i)).exp2)
+        .max()
+        .unwrap_or_default();
+    if mixed || !(-200..=200).contains(&exponent) {
+        let factor = one.scale_exp2(-exponent);
+        for (i, x) in signal.iter_mut().enumerate() {
+            *x = T::sum_products(&[(factor / sd(i), [*x])]);
+        }
     }
 
-    // Build Vecchia knot-conditioned covariance \hat{\Sigma}_Vecchia in T:
-    // Within each cluster C_c: exact \Sigma_{C_c, C_c} (+ ridge on fallback).
-    // Across distinct clusters C_a != C_b: \Sigma_{C_a, K} (\Sigma_{KK} [+ ridge I])^{-1} \Sigma_{K, C_b}.
-    let ridge_t = T::from_f64(ridge);
-    let mut sig_kk_t = vec![vec![T::zero(); k]; k];
-    for a in 0..k {
-        for b in 0..k {
-            sig_kk_t[a][b] = spec.covariance[knot_indices[a]][knot_indices[b]];
+    // Within a cluster use the original block, adding a common
+    // fraction of average variance only if the rank check failed.
+    let ridge = |basis_unit: f64| {
+        if peak == 0. {
+            return T::from_f64(spec.fallback_ridge * 1e-12);
         }
-        if use_fallback {
-            sig_kk_t[a][a] += ridge_t;
-        }
-    }
-    let mut sig_k_all = vec![vec![T::zero(); p]; k];
-    for ka in 0..k {
-        for j in 0..p {
-            sig_k_all[ka][j] = spec.covariance[knot_indices[ka]][j];
-        }
-    }
+        let coeff = one * spec.fallback_ridge / (p as f64) / unit / basis_unit / basis_unit;
+        let terms = (0..p)
+            .map(|i| (coeff, [spec.covariance[i][i]]))
+            .collect::<Vec<_>>();
+        T::sum_products(&terms)
+    };
+    let ridge_t = if use_fallback { ridge(1.) } else { T::zero() };
+    let sig_k_all: Vec<_> = knot_indices.iter().map(|&i| cov[i].clone()).collect();
+    let sig_kk_t: Vec<_> = sig_k_all
+        .iter()
+        .enumerate()
+        .map(|(a, row)| {
+            let mut block: Vec<_> = knot_indices.iter().map(|&j| row[j]).collect();
+            if use_fallback {
+                block[a] += ridge_t;
+            }
+            block
+        })
+        .collect();
     // Solve \Sigma_{KK} * B^T = \Sigma_{K, all} -> B^T is k x p.
     let bt_mat = solve_linear_multi_rhs_t(&sig_kk_t, &sig_k_all)?;
 
@@ -989,7 +873,7 @@ fn solve_vecchia_knot_nco_inner<T: Real>(
     for i in 0..p {
         for j in i..p {
             let v = if cluster_of[i] == cluster_of[j] {
-                let mut base = spec.covariance[i][j];
+                let mut base = cov[i][j];
                 if use_fallback && i == j {
                     base += ridge_t;
                 }
@@ -997,7 +881,7 @@ fn solve_vecchia_knot_nco_inner<T: Real>(
             } else {
                 let mut cross = T::zero();
                 for ka in 0..k {
-                    cross += spec.covariance[i][knot_indices[ka]] * bt_mat[ka][j];
+                    cross += cov[i][knot_indices[ka]] * bt_mat[ka][j];
                 }
                 cross
             };
@@ -1006,8 +890,6 @@ fn solve_vecchia_knot_nco_inner<T: Real>(
         }
     }
 
-    // Solve intra-cluster allocations using Sherman–Morrison–Woodbury on non-knot conditioned
-    // precision when well-conditioned, or direct regularized block solve on fallback.
     let mut intra_cluster_weights = Vec::with_capacity(m);
     for cluster in &clusters {
         let nc = cluster.len();
@@ -1016,48 +898,60 @@ fn solve_vecchia_knot_nco_inner<T: Real>(
             continue;
         }
         let u_c_sig: Vec<T> = cluster.iter().map(|&idx| signal[idx]).collect();
-        let raw_w = if !use_fallback {
-            solve_cluster_woodbury_t(
-                cluster,
-                &knot_indices,
-                &is_knot,
-                &spec.covariance,
-                &sig_kk_t,
-                &u_c_sig,
-            )?
-        } else {
-            let mut sub_cov = vec![vec![T::zero(); nc]; nc];
-            for a in 0..nc {
-                for b in 0..nc {
-                    sub_cov[a][b] = vecchia_cov[cluster[a]][cluster[b]];
+        let block = || {
+            cluster
+                .iter()
+                .map(|&i| cluster.iter().map(|&j| vecchia_cov[i][j]).collect())
+                .collect::<Vec<_>>()
+        };
+        let budget = |mut raw: Vec<T>, tol| {
+            if mixed {
+                for (x, &i) in raw.iter_mut().zip(cluster) {
+                    *x = *x / vol[i];
                 }
             }
-            solve_linear_single_rhs_t(&sub_cov, &u_c_sig)?
+            normalize_direction(raw, tol)
         };
+        let w_c = TapeScope::rollback_on_err(|| {
+            let raw = if use_fallback {
+                solve_linear_single_rhs_t(&block(), &u_c_sig)?
+            } else {
+                solve_cluster_woodbury_t(cluster, &is_knot, &cov, &u_c_sig)?
+            };
+            budget(raw, 1e-12)
+        });
+        let weights = match w_c {
+            // A dollar-neutral direction cannot carry a cluster budget.
+            Err(SchurAllocationError::InfeasibleConstraints) => {
+                let ones = cluster
+                    .iter()
+                    .map(|&i| T::one() / sd(i))
+                    .collect::<Vec<_>>();
+                let raw = solve_linear_single_rhs_t(&block(), &ones)?;
+                budget(raw, 1e-14)?
+            }
+            result => result?,
+        };
+        intra_cluster_weights.push(weights);
+    }
 
-        let sum_raw = raw_w.iter().copied().fold(T::zero(), |a, b| a + b);
-        let w_c = if sum_raw.val().abs() > 1e-12 {
-            raw_w.into_iter().map(|v| v / sum_raw).collect()
-        } else {
-            // Fallback to minimum-variance intra-cluster direction if signal is dollar-neutral on cluster.
-            let ones_c = vec![T::one(); nc];
-            let mut sub_cov = vec![vec![T::zero(); nc]; nc];
-            for a in 0..nc {
-                for b in 0..nc {
-                    sub_cov[a][b] = vecchia_cov[cluster[a]][cluster[b]];
-                }
-                if use_fallback {
-                    sub_cov[a][a] += ridge_t;
-                }
+    // Each reduced direction is D w_c in correlation units. A
+    // passive rescaling of its column cancels from the final budget.
+    let mut basis = std::borrow::Cow::Borrowed(intra_cluster_weights.as_slice());
+    let mut basis_units = vec![1.; m];
+    if mixed {
+        for (c, cluster) in clusters.iter().enumerate() {
+            let column = &mut basis.to_mut()[c];
+            let scale = column
+                .iter()
+                .zip(cluster)
+                .map(|(w, &i)| w.val().abs() * vol[i])
+                .fold(0., f64::max);
+            basis_units[c] = scale;
+            for (w, &i) in column.iter_mut().zip(cluster) {
+                *w = T::sum_products(&[(one * vol[i] / scale, [*w])]);
             }
-            let mv_raw = solve_linear_single_rhs_t(&sub_cov, &ones_c)?;
-            let mv_sum = mv_raw.iter().copied().fold(T::zero(), |a, b| a + b);
-            if mv_sum.val().abs() <= 1e-14 {
-                return Err(SchurAllocationError::NonPositiveDefinite);
-            }
-            mv_raw.into_iter().map(|v| v / mv_sum).collect()
-        };
-        intra_cluster_weights.push(w_c);
+        }
     }
 
     // Inter-cluster reduced m x m Vecchia covariance \Omega_{ab} = w_a^T \hat{\Sigma}_Vecchia w_b.
@@ -1066,41 +960,40 @@ fn solve_vecchia_knot_nco_inner<T: Real>(
     for a in 0..m {
         let mut mu_a = T::zero();
         for (loc_i, &glob_i) in clusters[a].iter().enumerate() {
-            mu_a += intra_cluster_weights[a][loc_i] * signal[glob_i];
+            mu_a += basis[a][loc_i] * signal[glob_i];
         }
         mu_inter[a] = mu_a;
 
         for b in a..m {
             let mut quad = T::zero();
             for (loc_i, &glob_i) in clusters[a].iter().enumerate() {
-                let wi = intra_cluster_weights[a][loc_i];
+                let wi = basis[a][loc_i];
                 for (loc_j, &glob_j) in clusters[b].iter().enumerate() {
-                    quad += wi * vecchia_cov[glob_i][glob_j] * intra_cluster_weights[b][loc_j];
+                    quad += wi * vecchia_cov[glob_i][glob_j] * basis[b][loc_j];
                 }
-            }
-            if use_fallback && a == b {
-                quad += ridge_t;
             }
             omega_inter[a][b] = quad;
             omega_inter[b][a] = quad;
         }
     }
 
-    let inter_raw = match solve_linear_single_rhs_t(&omega_inter, &mu_inter) {
-        Ok(sol) => sol,
-        Err(_) => {
-            use_fallback = true;
-            for (a, row) in omega_inter.iter_mut().enumerate() {
-                row[a] += ridge_t;
+    let mut inter_raw =
+        match TapeScope::rollback_on_err(|| solve_linear_single_rhs_t(&omega_inter, &mu_inter)) {
+            Ok(sol) => sol,
+            Err(_) => {
+                use_fallback = true;
+                for (a, row) in omega_inter.iter_mut().enumerate() {
+                    row[a] += ridge(basis_units[a]);
+                }
+                solve_linear_single_rhs_t(&omega_inter, &mu_inter)?
             }
-            solve_linear_single_rhs_t(&omega_inter, &mu_inter)?
+        };
+    if mixed {
+        for (x, unit) in inter_raw.iter_mut().zip(basis_units) {
+            *x = *x / unit;
         }
-    };
-    let inter_sum = inter_raw.iter().copied().fold(T::zero(), |a, b| a + b);
-    if !inter_sum.all_lanes_finite() || inter_sum.val().abs() <= 1e-14 {
-        return Err(SchurAllocationError::InfeasibleConstraints);
     }
-    let inter_cluster_weights: Vec<T> = inter_raw.into_iter().map(|v| v / inter_sum).collect();
+    let inter_cluster_weights = normalize_direction(inter_raw, 1e-14)?;
 
     let mut weights = vec![T::zero(); p];
     for (c_id, cls) in clusters.iter().enumerate() {
@@ -1109,8 +1002,25 @@ fn solve_vecchia_knot_nco_inner<T: Real>(
             weights[glob_i] = eta_c * intra_cluster_weights[c_id][loc_i];
         }
     }
+    if mixed || unit != 1. {
+        for i in 0..p {
+            for j in i..p {
+                let value = if !mixed {
+                    vecchia_cov[i][j] * unit
+                } else if cluster_of[i] == cluster_of[j] || is_knot[i] || is_knot[j] {
+                    // Conditioning reproduces these entries exactly.
+                    spec.covariance[i][j]
+                } else {
+                    T::sum_products(&[(one * vol[i] * vol[j], [vecchia_cov[i][j]])])
+                };
+                vecchia_cov[i][j] = value;
+                vecchia_cov[j][i] = value;
+            }
+        }
+    }
     let portfolio_variance = quad_form_t(&vecchia_cov, &weights);
     if !weights.iter().all(|x| x.all_lanes_finite())
+        || !vecchia_cov.iter().flatten().all(Real::all_lanes_finite)
         || !inter_cluster_weights.iter().all(|x| x.all_lanes_finite())
         || !intra_cluster_weights
             .iter()
@@ -1134,229 +1044,135 @@ fn solve_vecchia_knot_nco_inner<T: Real>(
     })
 }
 
-/// Solve `\Sigma_{C,C} x = rhs` via Sherman–Morrison–Woodbury conditioning on global knots `K`.
-///
-/// For non-knot assets `R = C \ K`, inverts the conditional covariance
-/// `S_R = A_R - U_R \Sigma_{KK}^{-1} U_R^T` via the `k x k` Woodbury capacitance matrix
-/// `C_cap = I_k - \Sigma_{KK}^{-1} U_R^T A_R^{-1} U_R`:
-/// `S_R^{-1} = A_R^{-1} + A_R^{-1} U_R C_cap^{-1} \Sigma_{KK}^{-1} U_R^T A_R^{-1}`,
-/// and couples any knot assets `K_C = C \cap K` via exact Schur block elimination.
+// det(I − Uᵀ A⁻¹ U K⁻¹) is invariant under diagonal congruence.
+// Conditioning on correlations avoids an explicit ill-scaled K inverse.
+fn vecchia_capacitance(
+    cov: &[Vec<f64>],
+    vol: &[f64],
+    clusters: &[Vec<usize>],
+    knots: &[usize],
+    is_knot: &[bool],
+) -> f64 {
+    if vol.contains(&0.) {
+        return 0.;
+    }
+    let block = |rows: &[usize], cols: &[usize]| {
+        DMatrix::from_fn(rows.len(), cols.len(), |r, c| {
+            let i = rows[r];
+            let j = cols[c];
+            if i == j {
+                1.
+            } else {
+                cov[i][j] / vol[i].min(vol[j]) / vol[i].max(vol[j])
+            }
+        })
+    };
+    let Some(kc) = Cholesky::new(block(knots, knots)) else {
+        return 0.;
+    };
+    if kc.l().diagonal().iter().any(|d| d * d <= 1e-10) {
+        return 0.;
+    }
+    let k = knots.len();
+    let mut min_det = 1_f64;
+    for cluster in clusters {
+        let rem: Vec<_> = cluster.iter().copied().filter(|&i| !is_knot[i]).collect();
+        if rem.is_empty() {
+            continue;
+        }
+        let Some(ac) = Cholesky::new(block(&rem, &rem)) else {
+            return 0.;
+        };
+        if ac
+            .l()
+            .diagonal()
+            .iter()
+            .any(|d| d * d <= 64. * f64::EPSILON * rem.len() as f64)
+        {
+            return 0.;
+        }
+        let u = block(&rem, knots);
+        let cap = DMatrix::identity(k, k) - kc.solve(&(u.transpose() * ac.solve(&u)));
+        let det = cap.determinant();
+        if !det.is_finite() {
+            return 0.;
+        }
+        min_det = min_det.min(det);
+    }
+    min_det
+}
+
+fn normalize_direction<T: Real>(mut raw: Vec<T>, tol: f64) -> Result<Vec<T>, SchurAllocationError> {
+    let peak = raw.iter().map(|x| x.val().abs()).fold(0., f64::max);
+    let unit = crate::allocation::extreme_unit(peak);
+    if unit != 1. {
+        for x in &mut raw {
+            *x = *x / unit;
+        }
+    }
+    let total = raw.iter().fold(T::zero(), |sum, &v| sum + v);
+    if !total.all_lanes_finite() || total.val().abs() <= tol * (peak / unit) {
+        return Err(SchurAllocationError::InfeasibleConstraints);
+    }
+    for x in &mut raw {
+        *x /= total;
+    }
+    Ok(raw)
+}
+
+// The local block is [[A,B],[B',D]] with D indexed by its own knots.
+// Eliminating the non-knots once gives the rank-k Woodbury correction.
+// Global knots outside this cluster only enter the inter-cluster covariance.
 fn solve_cluster_woodbury_t<T: Real>(
     cluster: &[usize],
-    knot_indices: &[usize],
     is_knot: &[bool],
     cov: &[Vec<T>],
-    sig_kk: &[Vec<T>],
     rhs: &[T],
 ) -> Result<Vec<T>, SchurAllocationError> {
-    let nc = cluster.len();
-    let k = knot_indices.len();
-
-    let mut rem_pos = Vec::new();
-    let mut knot_pos = Vec::new();
-    for (pos, &asset) in cluster.iter().enumerate() {
-        if is_knot[asset] {
-            knot_pos.push(pos);
-        } else {
-            rem_pos.push(pos);
-        }
-    }
-
-    if rem_pos.is_empty() {
-        let mut sub = vec![vec![T::zero(); nc]; nc];
-        for a in 0..nc {
-            for b in 0..nc {
-                sub[a][b] = cov[cluster[a]][cluster[b]];
-            }
-        }
-        return solve_linear_single_rhs_t(&sub, rhs);
-    }
-
-    let nr = rem_pos.len();
-    let mut a_r = vec![vec![T::zero(); nr]; nr];
-    let mut u_r = vec![vec![T::zero(); k]; nr];
-    for a in 0..nr {
-        let ga = cluster[rem_pos[a]];
-        for b in 0..nr {
-            a_r[a][b] = cov[ga][cluster[rem_pos[b]]];
-        }
-        for ka in 0..k {
-            u_r[a][ka] = cov[ga][knot_indices[ka]];
-        }
-    }
-
-    // Helper applying S_R^{-1} to an nr x cols matrix V via rank-k Woodbury:
-    // S_R^{-1} V = A_R^{-1} V + A_R^{-1} U_R (\Sigma_{KK} - U_R^T A_R^{-1} U_R)^{-1} U_R^T A_R^{-1} V
-    // where (\Sigma_{KK} - U_R^T A_R^{-1} U_R) = \Sigma_{KK} (I_k - \Sigma_{KK}^{-1} U_R^T A_R^{-1} U_R).
-    let ar_inv_ur = solve_linear_multi_rhs_t(&a_r, &u_r)?; // nr x k
-    let mut ur_t_ar_inv_ur = vec![vec![T::zero(); k]; k];
-    for ka in 0..k {
-        for kb in 0..k {
-            let mut s = T::zero();
-            for r in 0..nr {
-                s += u_r[r][ka] * ar_inv_ur[r][kb];
-            }
-            ur_t_ar_inv_ur[ka][kb] = s;
-        }
-    }
-    let kk_inv_m = solve_linear_multi_rhs_t(sig_kk, &ur_t_ar_inv_ur)?;
-    let mut cap_mat = vec![vec![T::zero(); k]; k];
-    for ka in 0..k {
-        for kb in 0..k {
-            cap_mat[ka][kb] = -kk_inv_m[ka][kb];
-        }
-        cap_mat[ka][ka] += T::one();
-    }
-
-    let apply_sr_inv = |v_mat: &[Vec<T>]| -> Result<Vec<Vec<T>>, SchurAllocationError> {
-        let cols = v_mat[0].len();
-        let ar_inv_v = solve_linear_multi_rhs_t(&a_r, v_mat)?; // nr x cols
-        let mut ur_t_w = vec![vec![T::zero(); cols]; k];
-        for ka in 0..k {
-            for c_idx in 0..cols {
-                let mut s = T::zero();
-                for r in 0..nr {
-                    s += u_r[r][ka] * ar_inv_v[r][c_idx];
-                }
-                ur_t_w[ka][c_idx] = s;
-            }
-        }
-        let kk_inv_rhs = solve_linear_multi_rhs_t(sig_kk, &ur_t_w)?;
-        let cap_sol = solve_linear_multi_rhs_t(&cap_mat, &kk_inv_rhs)?;
-        let mut out = ar_inv_v;
-        for r in 0..nr {
-            for c_idx in 0..cols {
-                let mut corr = T::zero();
-                for ka in 0..k {
-                    corr += ar_inv_ur[r][ka] * cap_sol[ka][c_idx];
-                }
-                out[r][c_idx] += corr;
-            }
-        }
-        Ok(out)
+    let (knots, rem): (Vec<_>, Vec<_>) = (0..cluster.len()).partition(|&i| is_knot[cluster[i]]);
+    let entry = |i: usize, j: usize| cov[cluster[i]][cluster[j]];
+    let block = |indices: &[usize]| {
+        indices
+            .iter()
+            .map(|&i| indices.iter().map(|&j| entry(i, j)).collect())
+            .collect::<Vec<Vec<T>>>()
     };
-
-    // Now notice on R: A_R = S_R + U_R \Sigma_{KK}^{-1} U_R^T.
-    // If C contains no knots (knot_pos.is_empty()), \Sigma_{C,C} = A_R = S_R + U_R \Sigma_{KK}^{-1} U_R^T,
-    // which we invert from S_R^{-1} via the dual rank-k Woodbury update!
-    // If C also contains local knots K_C, conditioning on all K gives exact conditional precision S_R^{-1}
-    // on R coupled to K_C! Let's handle both uniformly and exactly:
-    let mut sr_rhs = vec![vec![T::zero(); 1 + k]; nr];
-    for r in 0..nr {
-        sr_rhs[r][0] = rhs[rem_pos[r]];
-        for ka in 0..k {
-            sr_rhs[r][1 + ka] = u_r[r][ka];
+    if knots.is_empty() || rem.is_empty() {
+        let all: Vec<_> = (0..cluster.len()).collect();
+        return solve_linear_single_rhs_t(&block(&all), rhs);
+    }
+    // A⁻¹ [r, B] from one elimination.
+    let cols = rem
+        .iter()
+        .map(|&i| {
+            std::iter::once(rhs[i])
+                .chain(knots.iter().map(|&j| entry(i, j)))
+                .collect()
+        })
+        .collect::<Vec<_>>();
+    let solved = solve_linear_multi_rhs_t(&block(&rem), &cols)?;
+    let mut schur = block(&knots);
+    let mut reduced = Vec::with_capacity(knots.len());
+    for (i, &ki) in knots.iter().enumerate() {
+        let product = |j: usize| {
+            rem.iter()
+                .zip(&solved)
+                .fold(T::zero(), |a, (&r, row)| a + entry(ki, r) * row[j])
+        };
+        reduced.push(rhs[ki] - product(0));
+        for (j, x) in schur[i].iter_mut().enumerate() {
+            *x -= product(j + 1);
         }
     }
-    let sr_sol = apply_sr_inv(&sr_rhs)?; // nr x (1 + k): [S_R^{-1} rhs_R, S_R^{-1} U_R]
-
-    // Invert A_R = S_R + U_R \Sigma_{KK}^{-1} U_R^T using S_R^{-1}:
-    // A_R^{-1} V = S_R^{-1} V - S_R^{-1} U_R (\Sigma_{KK} + U_R^T S_R^{-1} U_R)^{-1} U_R^T S_R^{-1} V.
-    let mut dual_cap = sig_kk.to_vec();
-    for ka in 0..k {
-        for kb in 0..k {
-            let mut s = T::zero();
-            for r in 0..nr {
-                s += u_r[r][ka] * sr_sol[r][1 + kb];
-            }
-            dual_cap[ka][kb] += s;
-        }
+    let z = solve_linear_single_rhs_t(&schur, &reduced)?;
+    let mut out = vec![T::zero(); cluster.len()];
+    for (&i, &x) in knots.iter().zip(&z) {
+        out[i] = x;
     }
-
-    if knot_pos.is_empty() {
-        let mut ur_t_sr_rhs = vec![T::zero(); k];
-        for ka in 0..k {
-            let mut s = T::zero();
-            for r in 0..nr {
-                s += u_r[r][ka] * sr_sol[r][0];
-            }
-            ur_t_sr_rhs[ka] = s;
-        }
-        let gamma_k = solve_linear_single_rhs_t(&dual_cap, &ur_t_sr_rhs)?;
-        let mut x_out = vec![T::zero(); nc];
-        for r in 0..nr {
-            let mut corr = T::zero();
-            for ka in 0..k {
-                corr += sr_sol[r][1 + ka] * gamma_k[ka];
-            }
-            x_out[rem_pos[r]] = sr_sol[r][0] - corr;
-        }
-        return Ok(x_out);
+    for (&i, row) in rem.iter().zip(&solved) {
+        out[i] = row[0] - dot_t(&row[1..], &z);
     }
-
-    // General case where cluster C contains both non-knot assets R and local knot assets K_C:
-    // Solve block 2x2 [[A_R, B_{R, K_C}], [B_{K_C, R}, \Sigma_{K_C, K_C}]] using A_R^{-1} from S_R^{-1}.
-    let nk = knot_pos.len();
-    let mut b_rk = vec![vec![T::zero(); nk]; nr];
-    for r in 0..nr {
-        for kc in 0..nk {
-            b_rk[r][kc] = cov[cluster[rem_pos[r]]][cluster[knot_pos[kc]]];
-        }
-    }
-    let sr_inv_brk = apply_sr_inv(&b_rk)?; // nr x nk
-
-    // Compute A_R^{-1} [rhs_R, B_{R, K_C}] from sr_sol and sr_inv_brk.
-    let total_cols = 1 + nk;
-    let mut sr_combined = vec![vec![T::zero(); total_cols]; nr];
-    for r in 0..nr {
-        sr_combined[r][0] = sr_sol[r][0];
-        for kc in 0..nk {
-            sr_combined[r][1 + kc] = sr_inv_brk[r][kc];
-        }
-    }
-    let mut ur_t_comb = vec![vec![T::zero(); total_cols]; k];
-    for ka in 0..k {
-        for col in 0..total_cols {
-            let mut s = T::zero();
-            for r in 0..nr {
-                s += u_r[r][ka] * sr_combined[r][col];
-            }
-            ur_t_comb[ka][col] = s;
-        }
-    }
-    let dual_sol = solve_linear_multi_rhs_t(&dual_cap, &ur_t_comb)?;
-    let mut ar_inv_comb = sr_combined;
-    for r in 0..nr {
-        for col in 0..total_cols {
-            let mut corr = T::zero();
-            for ka in 0..k {
-                corr += sr_sol[r][1 + ka] * dual_sol[ka][col];
-            }
-            ar_inv_comb[r][col] -= corr;
-        }
-    }
-
-    // Schur complement onto K_C (nk x nk, nk <= k << p):
-    let mut schur_kc = vec![vec![T::zero(); nk]; nk];
-    let mut rhs_kc = vec![T::zero(); nk];
-    for a in 0..nk {
-        let ga = cluster[knot_pos[a]];
-        let mut br_ar_rhs = T::zero();
-        for r in 0..nr {
-            br_ar_rhs += b_rk[r][a] * ar_inv_comb[r][0];
-        }
-        rhs_kc[a] = rhs[knot_pos[a]] - br_ar_rhs;
-        for b in 0..nk {
-            let mut s = cov[ga][cluster[knot_pos[b]]];
-            for r in 0..nr {
-                s -= b_rk[r][a] * ar_inv_comb[r][1 + b];
-            }
-            schur_kc[a][b] = s;
-        }
-    }
-    let x_kc = solve_linear_single_rhs_t(&schur_kc, &rhs_kc)?;
-    let mut x_out = vec![T::zero(); nc];
-    for a in 0..nk {
-        x_out[knot_pos[a]] = x_kc[a];
-    }
-    for r in 0..nr {
-        let mut s = ar_inv_comb[r][0];
-        for a in 0..nk {
-            s -= ar_inv_comb[r][1 + a] * x_kc[a];
-        }
-        x_out[rem_pos[r]] = s;
-    }
-    Ok(x_out)
+    Ok(out)
 }
 
 fn validate_clusters(clusters: &[Vec<usize>], p: usize) -> Result<(), SchurAllocationError> {
@@ -1381,64 +1197,22 @@ fn validate_clusters(clusters: &[Vec<usize>], p: usize) -> Result<(), SchurAlloc
 }
 
 fn build_ward_clusters(cov: &[Vec<f64>], num_clusters: usize) -> Vec<Vec<usize>> {
-    let p = cov.len();
-    let euclid_d = crate::allocation::correlation_profile_distances(cov);
-    let mut clusters: Vec<Vec<usize>> = (0..p).map(|i| vec![i]).collect();
-    let mut d2 = vec![vec![0.0_f64; p]; p];
-    for i in 0..p {
-        for j in (i + 1)..p {
-            let sq = euclid_d[i][j] * euclid_d[i][j];
-            d2[i][j] = sq;
-            d2[j][i] = sq;
-        }
-    }
-    while clusters.len() > num_clusters {
-        let m = clusters.len();
-        let mut best = (0usize, 1usize, f64::INFINITY);
-        for (i, row_d2) in d2.iter().enumerate().take(m) {
-            for (j, &dij) in row_d2.iter().enumerate().take(m).skip(i + 1) {
-                if dij < best.2 {
-                    best = (i, j, dij);
-                }
-            }
-        }
-        let (a, b, _) = best;
-        let na = clusters[a].len() as f64;
-        let nb = clusters[b].len() as f64;
-        let mut new_dists = Vec::with_capacity(m - 2);
-        for k in 0..m {
-            if k == a || k == b {
-                continue;
-            }
-            let nk = clusters[k].len() as f64;
-            let lw = ((na + nk) * d2[a][k] + (nb + nk) * d2[b][k] - nk * d2[a][b]) / (na + nb + nk);
-            new_dists.push(lw.max(0.0));
-        }
-
-        let right = clusters.remove(b);
-        let mut left = clusters.remove(a);
-        left.extend(right);
-        left.sort_unstable();
-
-        let rem = clusters.len();
-        let mut next_d2 = vec![vec![0.0_f64; rem + 1]; rem + 1];
-        let old_indices: Vec<usize> = (0..m).filter(|&idx| idx != a && idx != b).collect();
-        for (u_new, &u_old) in old_indices.iter().enumerate() {
-            for (v_new, &v_old) in old_indices.iter().enumerate() {
-                next_d2[u_new][v_new] = d2[u_old][v_old];
-            }
-            next_d2[u_new][rem] = new_dists[u_new];
-            next_d2[rem][u_new] = new_dists[u_new];
-        }
-        clusters.push(left);
-        d2 = next_d2;
-    }
-    clusters
+    ward_forest(
+        crate::allocation::correlation_profile_distances(cov),
+        num_clusters,
+    )
+    .into_iter()
+    .map(|node| {
+        let mut group = node.leaves();
+        group.sort_unstable();
+        group
+    })
+    .collect()
 }
 
 fn select_medoid_knots(cov: &[Vec<f64>], k: usize) -> Vec<usize> {
     let p = cov.len();
-    let sd: Vec<f64> = (0..p).map(|i| cov[i][i].max(1e-30).sqrt()).collect();
+    let sd: Vec<f64> = (0..p).map(|i| cov[i][i].sqrt()).collect();
     let mut scores: Vec<(usize, f64)> = (0..p)
         .map(|i| {
             let mut sum_abs_corr = 0.0;
@@ -1496,11 +1270,11 @@ pub struct MultiPeriodConvexAllocationReport<T: Real = f64> {
     pub weights_trajectory: Vec<Vec<T>>,
     /// Total net multi-period utility maximized at the optimal trajectory.
     pub total_net_utility: T,
-    /// Per-horizon L1 turnover `||w_h - w_{h-1}||_1` (`H`).
+    /// Per-horizon L1 turnover `||w_h - w_{h-1}||_1` (`H`), with zero subgradient for an exact tie.
     pub period_turnovers: Vec<T>,
     /// Total L1 turnover `\sum_{h=1}^H ||w_h - w_{h-1}||_1`.
     pub total_turnover: T,
-    /// Maximum primal-dual KKT stationarity/feasibility/complementarity residual in `f64`.
+    /// Maximum KKT residual after normalizing objective and factor units.
     pub kkt_residual: f64,
     /// Maximum absolute budget residual `\max_h |1^T w_h - 1|` in `f64`.
     pub max_budget_error: f64,
@@ -1510,9 +1284,8 @@ pub struct MultiPeriodConvexAllocationReport<T: Real = f64> {
     pub iterations: usize,
 }
 
-/// Solve the multi-period constrained convex allocation problem to KKT residual `< 1e-11` in `f64`
-/// and lift exact first- and second-order sensitivities (`f64`, `Dual<N>`, `Dual2<N>`, `TapeVar`)
-/// via active-face reduced KKT Implicit Function Theorem (`IFT`).
+/// Solve the multi-period problem and lift sensitivities through the active-face
+/// KKT equations. The report includes the normalized primal and dual residual.
 pub fn solve_multi_period_convex_allocation<T: Real>(
     spec: &MultiPeriodConvexAllocationSpec<T>,
 ) -> Result<MultiPeriodConvexAllocationReport<T>, SchurAllocationError> {
@@ -1564,15 +1337,15 @@ fn solve_multi_period_convex_allocation_inner<T: Real>(
         if cov_h.len() != p || cov_h.iter().any(|r| r.len() != p) {
             return Err(SchurAllocationError::InvalidInput);
         }
-        covs_f64.push(validate_spd_covariance_t(cov_h)?);
+        covs_f64.push(validated_covariance(cov_h, false)?);
     }
 
-    let tc_mat_f64 = match &spec.transaction_cost_matrix {
+    let mut tc_mat_f64 = match &spec.transaction_cost_matrix {
         Some(tc) => {
             if tc.len() != p || tc.iter().any(|r| r.len() != p) {
                 return Err(SchurAllocationError::InvalidInput);
             }
-            validate_psd_symmetric_t(tc)?
+            validated_covariance(tc, true)?
         }
         None => {
             let mut eye = vec![vec![0.0_f64; p]; p];
@@ -1583,7 +1356,7 @@ fn solve_multi_period_convex_allocation_inner<T: Real>(
         }
     };
 
-    let smooth_rates_f64 = match &spec.smooth_tc_rates {
+    let mut smooth_rates_f64 = match &spec.smooth_tc_rates {
         Some(rates) => {
             if rates.len() != p
                 || rates
@@ -1626,7 +1399,7 @@ fn solve_multi_period_convex_allocation_inner<T: Real>(
     let lb_f64: Vec<f64> = spec.lower_bounds.iter().map(|x| x.val()).collect();
     let ub_f64: Vec<f64> = spec.upper_bounds.iter().map(|x| x.val()).collect();
     for i in 0..p {
-        if lb_f64[i] > ub_f64[i] + 1e-14 {
+        if lb_f64[i] > ub_f64[i] {
             return Err(SchurAllocationError::InfeasibleConstraints);
         }
     }
@@ -1638,20 +1411,60 @@ fn solve_multi_period_convex_allocation_inner<T: Real>(
     // (row 0 is budget 1^T w_h = 1, followed by linearly independent columns of B^T w_h = 0).
     let (a_eq_rows, b_eq_rows, kept_factor_cols) =
         extract_independent_equalities(&spec.factor_exposure_matrix, p, k_f)?;
-    let m_eq_1 = a_eq_rows.len();
 
     // Find a strictly interior (on non-fixed coordinates) feasible single-period point w_init.
     let w_feas_1 = find_strictly_interior_single_period(&a_eq_rows, &b_eq_rows, &lb_f64, &ub_f64)?;
 
     // Solve primal-dual interior-point + exact active-face KKT polish in f64.
-    let mu_f64: Vec<Vec<f64>> = spec
+    let mut mu_f64: Vec<Vec<f64>> = spec
         .expected_returns
         .iter()
-        .map(|row| row.iter().map(|x| x.val()).collect())
+        .map(|row| row.iter().map(|x| x.val() - row[0].val()).collect())
         .collect();
     let w0_f64: Vec<f64> = spec.initial_weights.iter().map(|x| x.val()).collect();
     let lam_f64 = spec.risk_aversion.val();
-    let kappa_f64: Vec<f64> = spec.turnover_penalties.iter().map(|x| x.val()).collect();
+    let mut kappa_f64: Vec<f64> = spec.turnover_penalties.iter().map(|x| x.val()).collect();
+
+    // A common return per horizon is constant on the budget plane. Scale
+    // the remaining objective as a whole before applying KKT tolerances.
+    let cov_peak = covs_f64
+        .iter()
+        .flatten()
+        .flatten()
+        .copied()
+        .fold(0., f64::max);
+    let tc_peak = tc_mat_f64.iter().flatten().copied().fold(0., f64::max);
+    let objective_scale = mu_f64
+        .iter()
+        .flatten()
+        .map(|x| x.abs())
+        .chain(kappa_f64.iter().map(|k| k * tc_peak))
+        .chain(smooth_rates_f64.iter().flatten().copied())
+        .fold(lam_f64 * cov_peak, f64::max);
+    if !objective_scale.is_finite() || objective_scale <= 0. {
+        return Err(SchurAllocationError::ConvergenceFailed);
+    }
+    // Apply each coefficient before division into objective units. A
+    // representable normalized Hessian can have λ / scale above MAX.
+    for x in covs_f64.iter_mut().flatten().flatten() {
+        *x = (*x * lam_f64) / objective_scale;
+    }
+    if tc_peak > 0. {
+        for x in tc_mat_f64.iter_mut().flatten() {
+            *x /= tc_peak;
+        }
+    }
+    for k in &mut kappa_f64 {
+        *k *= tc_peak;
+    }
+    for value in mu_f64
+        .iter_mut()
+        .flatten()
+        .chain(&mut kappa_f64)
+        .chain(smooth_rates_f64.iter_mut().flatten())
+    {
+        *value /= objective_scale;
+    }
 
     let lb_ad_active: Vec<bool> = spec
         .lower_bounds
@@ -1668,7 +1481,6 @@ fn solve_multi_period_convex_allocation_inner<T: Real>(
         &mu_f64,
         &covs_f64,
         &w0_f64,
-        lam_f64,
         &kappa_f64,
         &tc_mat_f64,
         smooth_rates_f64.as_deref(),
@@ -1680,47 +1492,55 @@ fn solve_multi_period_convex_allocation_inner<T: Real>(
         &a_eq_rows,
         &b_eq_rows,
         &w_feas_1,
+        spec_has_active_derivatives(spec),
     )?;
 
-    // Compute exact primal constraint diagnostics across all H horizons.
+    // Net offsetting signed exposures before rounding to the caller's units.
     let mut max_budget_error = 0.0_f64;
     let mut max_factor_exposure_abs = 0.0_f64;
-    for h in 0..h_len {
-        let wh = &primal_sol.x[h * p..(h + 1) * p];
-        let sum_w: f64 = wh.iter().sum();
+    let mut terms = Vec::new();
+    for wh in primal_sol.x.chunks_exact(p) {
+        let sum_w = crate::wdro_evar_allocation::sum(wh);
+        if !sum_w.is_finite() {
+            return Err(SchurAllocationError::ConvergenceFailed);
+        }
         max_budget_error = max_budget_error.max((sum_w - 1.0).abs());
         for f_col in 0..k_f {
-            let exp_f: f64 = spec
-                .factor_exposure_matrix
-                .iter()
-                .zip(wh)
-                .map(|(row, &wi)| row[f_col].val() * wi)
-                .sum();
+            terms.clear();
+            terms.extend(
+                spec.factor_exposure_matrix
+                    .iter()
+                    .map(|row| row[f_col].val()),
+            );
+            let exp_f = crate::risk_measures::dot(&terms, wh);
+            if !exp_f.is_finite() {
+                return Err(SchurAllocationError::ConvergenceFailed);
+            }
             max_factor_exposure_abs = max_factor_exposure_abs.max(exp_f.abs());
         }
     }
 
-    // Check whether any T inputs carry active derivative lanes.
-    let has_active_ad = spec_has_active_derivatives(spec);
-
-    let weights_trajectory: Vec<Vec<T>> = if !has_active_ad {
-        (0..h_len)
-            .map(|h| {
-                primal_sol.x[h * p..(h + 1) * p]
-                    .iter()
-                    .copied()
-                    .map(T::from_f64)
-                    .collect()
-            })
-            .collect()
+    let weights_trajectory = if let Some(inverse) = &primal_sol.kkt_inv {
+        lift_multi_period_active_face_ift(
+            spec,
+            &primal_sol,
+            inverse,
+            &kept_factor_cols,
+            smooth_eps,
+            objective_scale,
+        )?
     } else {
-        lift_multi_period_active_face_ift(spec, &primal_sol, m_eq_1, &kept_factor_cols, smooth_eps)?
+        primal_sol
+            .x
+            .chunks_exact(p)
+            .map(|w| w.iter().copied().map(T::from_f64).collect())
+            .collect()
     };
 
     // Evaluate net multi-period utility and turnover diagnostics in T.
-    let mut total_net_utility = T::zero();
+    let mut utility = OrderedRiskSum::default();
     let mut period_turnovers = Vec::with_capacity(h_len);
-    let mut total_turnover = T::zero();
+    let mut turnover = OrderedRiskSum::default();
     for h in 0..h_len {
         let wh = &weights_trajectory[h];
         let w_prev = if h == 0 {
@@ -1730,38 +1550,37 @@ fn solve_multi_period_convex_allocation_inner<T: Real>(
         };
         let dw: Vec<T> = (0..p).map(|i| wh[i] - w_prev[i]).collect();
 
-        let ret_term = dot_t(&spec.expected_returns[h], wh);
-        let risk_term = spec.risk_aversion * quad_form_t(&spec.covariances[h], wh) * 0.5;
-        let tc_quad = match &spec.transaction_cost_matrix {
-            Some(tc) => quad_form_t(tc, &dw),
-            None => dot_t(&dw, &dw),
-        };
-        let tc_term = spec.turnover_penalties[h] * tc_quad * 0.5;
-        let smooth_term = match &spec.smooth_tc_rates {
-            Some(rates) => {
-                let eps2 = smooth_eps * smooth_eps;
-                let mut acc = T::zero();
-                for i in 0..p {
-                    acc += rates[i] * ((dw[i] * dw[i] + eps2).sqrt() - smooth_eps);
-                }
-                acc
-            }
-            None => T::zero(),
-        };
-        total_net_utility += ret_term - risk_term - tc_term - smooth_term;
-
-        // Smooth C^\infty L1 turnover when dw_i == 0 could occur, or exact abs on nonzero steps.
-        let mut turn_h = T::zero();
-        for &d in &dw {
-            if d.val().abs() > 1e-12 {
-                turn_h += d.abs();
-            } else {
-                turn_h += (d * d + 1e-28).sqrt() - 1e-14;
+        utility.add(crate::wdro_evar_allocation::dot(
+            &spec.expected_returns[h],
+            wh,
+        ));
+        utility.add(-quadratic_charge(
+            wh,
+            Some(&spec.covariances[h]),
+            spec.risk_aversion,
+        ));
+        utility.add(-quadratic_charge(
+            &dw,
+            spec.transaction_cost_matrix.as_deref(),
+            spec.turnover_penalties[h],
+        ));
+        if let Some(rates) = &spec.smooth_tc_rates {
+            for (&d, &rate) in dw.iter().zip(rates) {
+                utility.add(-rate * abs_ad(d, smooth_eps));
             }
         }
-        total_turnover += turn_h;
-        period_turnovers.push(turn_h);
+        let mut traded = OrderedRiskSum::default();
+        for d in dw {
+            if d.val() != 0. {
+                traded.add(d.abs());
+            }
+        }
+        let period = traded.value();
+        turnover.add(period);
+        period_turnovers.push(period);
     }
+    let total_net_utility = utility.value();
+    let total_turnover = turnover.value();
 
     let report = MultiPeriodConvexAllocationReport {
         weights_trajectory,
@@ -1786,6 +1605,28 @@ fn solve_multi_period_convex_allocation_inner<T: Real>(
     }
 
     Ok(report)
+}
+
+// Keep the multiplier inside each product. The unweighted quadratic
+// form may overflow even though its actual monetary penalty is finite.
+fn quadratic_charge<T: Real>(w: &[T], matrix: Option<&[Vec<T>]>, coefficient: T) -> T {
+    if coefficient.val() == 0. && !coefficient.has_nonzero_derivative_lanes() {
+        return T::zero();
+    }
+    let half = ScaledJetCoeff::from_f64(0.5);
+    let mut terms = Vec::new();
+    if let Some(m) = matrix {
+        for (&x, row) in w.iter().zip(m) {
+            for (&y, &a) in w.iter().zip(row) {
+                if a.val() != 0. || a.has_nonzero_derivative_lanes() {
+                    terms.push((half, [coefficient, a, x, y]));
+                }
+            }
+        }
+    } else {
+        terms.extend(w.iter().map(|&x| (half, [coefficient, T::one(), x, x])));
+    }
+    T::sum_products(&terms)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1923,7 +1764,7 @@ struct MultiPeriodPrimalSolution {
     nu: Vec<f64>,
     bound_states: Vec<BoundState>,
     free_indices: Vec<usize>,
-    kkt_inv: DMatrix<f64>,
+    kkt_inv: Option<DMatrix<f64>>,
     kkt_residual: f64,
     iterations: usize,
 }
@@ -1933,7 +1774,6 @@ fn solve_multi_period_primal_f64(
     mu: &[Vec<f64>],
     covs: &[Vec<Vec<f64>>],
     w0: &[f64],
-    risk_aversion: f64,
     kappa: &[f64],
     tc_mat: &[Vec<f64>],
     smooth_rates: Option<&[f64]>,
@@ -1945,6 +1785,7 @@ fn solve_multi_period_primal_f64(
     a_eq_1: &[Vec<f64>],
     b_eq_1: &[f64],
     w_feas_1: &[f64],
+    need_ift: bool,
 ) -> Result<MultiPeriodPrimalSolution, SchurAllocationError> {
     let h_len = mu.len();
     let p = w0.len();
@@ -1969,7 +1810,7 @@ fn solve_multi_period_primal_f64(
             l_vec[idx] = lb[i];
             u_vec[idx] = ub[i];
             x[idx] = if fixed_mask[i] {
-                0.5 * (lb[i] + ub[i])
+                lb[i].midpoint(ub[i])
             } else {
                 w_feas_1[i]
             };
@@ -1994,7 +1835,6 @@ fn solve_multi_period_primal_f64(
     let eval_grad_hess = |x_cur: &[f64]| -> (Vec<f64>, DMatrix<f64>) {
         let mut grad = vec![0.0_f64; n_tot];
         let mut hess = DMatrix::zeros(n_tot, n_tot);
-        let eps2 = smooth_eps * smooth_eps;
 
         for h in 0..h_len {
             let off = h * p;
@@ -2010,7 +1850,7 @@ fn solve_multi_period_primal_f64(
             for i in 0..p {
                 let mut sg = 0.0;
                 for j in 0..p {
-                    let hij = risk_aversion * covs[h][i][j];
+                    let hij = covs[h][i][j];
                     sg += hij * wh[j];
                     hess[(off + i, off + j)] += hij;
                 }
@@ -2045,9 +1885,9 @@ fn solve_multi_period_primal_f64(
                     let tau_i = rates[i];
                     if tau_i > 0.0 {
                         let dw = wh[i] - w_prev[i];
-                        let rad = (dw * dw + eps2).sqrt();
-                        let g_i = tau_i * dw / rad;
-                        let h_ii = tau_i * eps2 / (rad * rad * rad);
+                        let rad = dw.hypot(smooth_eps);
+                        let g_i = tau_i * (dw / rad);
+                        let h_ii = tau_i * (smooth_eps / rad).powi(2) / rad;
                         grad[off + i] += g_i;
                         hess[(off + i, off + i)] += h_ii;
                         if h > 0 {
@@ -2191,10 +2031,8 @@ fn solve_multi_period_primal_f64(
             let step_d = alpha_dual.clamp(0.0, 1.0);
             for j in 0..n_tot {
                 if !fixed_mask[j % p] {
-                    x[j] = (x[j] + step_p * sol[j]).clamp(
-                        l_vec[j] + 1e-15 * (u_vec[j] - l_vec[j]),
-                        u_vec[j] - 1e-15 * (u_vec[j] - l_vec[j]),
-                    );
+                    let pad = 1e-15 * (u_vec[j] - l_vec[j]).min(1.);
+                    x[j] = (x[j] + step_p * sol[j]).clamp(l_vec[j] + pad, u_vec[j] - pad);
                     z_l[j] = (z_l[j] + step_d * dz_l[j]).max(1e-16);
                     z_u[j] = (z_u[j] + step_d * dz_u[j]).max(1e-16);
                 }
@@ -2271,7 +2109,7 @@ fn solve_multi_period_primal_f64(
 
         // Inner equality-constrained Newton steps on free face.
         let mut hit_new_bound = false;
-        for _newton in 0..8 {
+        for _newton in 0..32 {
             iterations += 1;
             let (grad, hess) = eval_grad_hess(&x);
             let x_dv = DVector::from_column_slice(&x);
@@ -2303,7 +2141,7 @@ fn solve_multi_period_primal_f64(
             if max_f < 1e-14 {
                 break;
             }
-            let Some(step) = kkt_f.clone().lu().solve(&rhs_f) else {
+            let Some(step) = kkt_f.lu().solve(&rhs_f) else {
                 break;
             };
 
@@ -2327,6 +2165,44 @@ fn solve_multi_period_primal_f64(
                 }
             }
 
+            // A full Newton step can jump across a narrow pseudo-Huber
+            // transition. On a feasible face the directional slope of the
+            // quadratic model is (t-1) dᵀHd. Replace just the nonlinear
+            // part with its exact slope and bracket the minimum if crossed.
+            if let Some(rates) = smooth_rates
+                && r_prim.amax() < 1e-10
+                && alpha > 0.0
+            {
+                let descent = step.rows(0, n_free).dot(&rhs_f.rows(0, n_free));
+                let mut dx = vec![0.0; n_tot];
+                for (fa, &ia) in free_indices.iter().enumerate() {
+                    dx[ia] = step[fa];
+                }
+                let slope = |t: f64| {
+                    let mut s = (t - 1.0) * descent;
+                    for j in 0..n_tot {
+                        let u = x[j] - if j < p { w0[j] } else { x[j - p] };
+                        let v = dx[j] - if j < p { 0.0 } else { dx[j - p] };
+                        let r = u.hypot(smooth_eps);
+                        let y = u + t * v;
+                        let linear = u / r + (t * v / r) * (smooth_eps / r).powi(2);
+                        s += rates[j % p] * v * (y / y.hypot(smooth_eps) - linear);
+                    }
+                    s
+                };
+                if descent > 0.0 && slope(alpha) > 0.25 * descent {
+                    let mut low = 0.0;
+                    for _ in 0..32 {
+                        let mid = 0.5 * (low + alpha);
+                        if slope(mid) > 0.0 {
+                            alpha = mid;
+                        } else {
+                            low = mid;
+                        }
+                    }
+                    blocking = None;
+                }
+            }
             for (fa, &ia) in free_indices.iter().enumerate() {
                 x[ia] += alpha * step[fa];
             }
@@ -2378,7 +2254,7 @@ fn solve_multi_period_primal_f64(
         }
     }
 
-    // Build final reduced KKT matrix and verify KKT residual < 1e-11.
+    // Verify the polished solution before computing any sensitivities.
     let (grad, hess) = eval_grad_hess(&x);
     let x_dv = DVector::from_column_slice(&x);
     let nu_dv = DVector::from_column_slice(&nu);
@@ -2406,25 +2282,27 @@ fn solve_multi_period_primal_f64(
     let free_indices: Vec<usize> = (0..n_tot)
         .filter(|&j| bound_states[j] == BoundState::Free)
         .collect();
-    let n_free = free_indices.len();
-    let dim = n_free + m_tot;
-    let mut kkt_f = DMatrix::zeros(dim, dim);
-    for (fa, &ia) in free_indices.iter().enumerate() {
-        for (fb, &ib) in free_indices.iter().enumerate() {
-            kkt_f[(fa, fb)] = hess[(ia, ib)];
-        }
-    }
-    for r in 0..m_tot {
+    let kkt_inv = need_ift.then(|| {
+        let n_free = free_indices.len();
+        let dim = n_free + m_tot;
+        let mut kkt_f = DMatrix::zeros(dim, dim);
         for (fa, &ia) in free_indices.iter().enumerate() {
-            let v = a_tot[(r, ia)];
-            kkt_f[(fa, n_free + r)] = v;
-            kkt_f[(n_free + r, fa)] = v;
+            for (fb, &ib) in free_indices.iter().enumerate() {
+                kkt_f[(fa, fb)] = hess[(ia, ib)];
+            }
         }
-    }
-    // Use IftSystemSensitivity (-J_q = I_dim => jacobian_dtheta_dq = -K_0^{-1}) for exact KKT inverse.
-    let neg_eye = -DMatrix::<f64>::identity(dim, dim);
-    let ift_sys = IftSystemSensitivity::new(kkt_f, neg_eye);
-    let kkt_inv = ift_sys.jacobian_dtheta_dq();
+        for r in 0..m_tot {
+            for (fa, &ia) in free_indices.iter().enumerate() {
+                let v = a_tot[(r, ia)];
+                kkt_f[(fa, n_free + r)] = v;
+                kkt_f[(n_free + r, fa)] = v;
+            }
+        }
+        // With J_q = -I, the IFT Jacobian equals K_0^{-1}.
+        let neg_eye = -DMatrix::<f64>::identity(dim, dim);
+        let ift_sys = IftSystemSensitivity::new(kkt_f, neg_eye);
+        ift_sys.jacobian_dtheta_dq()
+    });
 
     Ok(MultiPeriodPrimalSolution {
         x,
@@ -2437,21 +2315,19 @@ fn solve_multi_period_primal_f64(
     })
 }
 
-/// Lift the active-face reduced KKT solution `z = (x_F, \nu)` into `T: Real` using exact first-
-/// and second-order implicit Newton residual steps against the cached primal `f64` LU factorization:
-/// - Pass 1: `z_1 = z^* - K_0^{-1} G(z^*; \theta)` (exact 1st-order `Dual<N>` and `ArenaTape` IFT),
-/// - Pass 2 (when `T::needs_second_order()`): `z_2 = z_1 - K_0^{-1} G(z_1; \theta)` (exact 2nd-order
-///   `Dual2<N>` IFT including `\dot{K}\dot{z}`, `\ddot{K}z`, and higher-order smooth cost curvature).
+/// Each residual correction with the frozen KKT inverse recovers one derivative order.
 fn lift_multi_period_active_face_ift<T: Real>(
     spec: &MultiPeriodConvexAllocationSpec<T>,
     primal: &MultiPeriodPrimalSolution,
-    m_eq_1: usize,
-    kept_factor_cols: &[usize],
+    kkt_inv: &DMatrix<f64>,
+    kept_factor_cols: &[(usize, f64)],
     smooth_eps: f64,
+    objective_scale: f64,
 ) -> Result<Vec<Vec<T>>, SchurAllocationError> {
     let h_len = spec.expected_returns.len();
     let p = spec.initial_weights.len();
     let n_tot = h_len * p;
+    let m_eq_1 = 1 + kept_factor_cols.len();
     let m_tot = h_len * m_eq_1;
     let n_free = primal.free_indices.len();
     let dim = n_free + m_tot;
@@ -2480,11 +2356,18 @@ fn lift_multi_period_active_face_ift<T: Real>(
         x_full
     };
 
+    let weighted = |a: &[Vec<T>], i: usize, j: usize, weight: T| {
+        let v = weight * a[i][j];
+        if i == j {
+            v
+        } else {
+            v * 0.5 + (weight * a[j][i]) * 0.5
+        }
+    };
     let eval_kkt_residual_t = |z_cur: &[T]| -> Vec<T> {
         let x_cur = assemble_x(z_cur);
         let nu_cur = &z_cur[n_free..];
         let mut grad = vec![T::zero(); n_tot];
-        let eps2 = smooth_eps * smooth_eps;
 
         for h in 0..h_len {
             let off = h * p;
@@ -2498,11 +2381,10 @@ fn lift_multi_period_active_face_ift<T: Real>(
 
             for i in 0..p {
                 let mut sg = T::zero();
-                for j in 0..p {
-                    let cov_sym_ij = (spec.covariances[h][i][j] + spec.covariances[h][j][i]) * 0.5;
-                    sg += cov_sym_ij * wh[j];
+                for (j, &weight) in wh.iter().enumerate() {
+                    sg += weighted(&spec.covariances[h], i, j, spec.risk_aversion) * weight;
                 }
-                grad[off + i] += -spec.expected_returns[h][i] + spec.risk_aversion * sg;
+                grad[off + i] += (spec.expected_returns[h][0] - spec.expected_returns[h][i]) + sg;
             }
 
             if kap.val() > 0.0 || kap.has_nonzero_derivative_lanes() {
@@ -2511,10 +2393,9 @@ fn lift_multi_period_active_face_ift<T: Real>(
                         Some(tc) => {
                             let mut s = T::zero();
                             for j in 0..p {
-                                let tc_sym_ij = (tc[i][j] + tc[j][i]) * 0.5;
-                                s += tc_sym_ij * (wh[j] - w_prev[j]);
+                                s += weighted(tc, i, j, kap) * (wh[j] - w_prev[j]);
                             }
-                            kap * s
+                            s
                         }
                         None => kap * (wh[i] - w_prev[i]),
                     };
@@ -2528,8 +2409,8 @@ fn lift_multi_period_active_face_ift<T: Real>(
             if let Some(rates) = &spec.smooth_tc_rates {
                 for i in 0..p {
                     let dw = wh[i] - w_prev[i];
-                    let rad = (dw * dw + eps2).sqrt();
-                    let g_i = rates[i] * dw / rad;
+                    let rad = ql_math::scaled_math::hypot(dw, T::from_f64(smooth_eps));
+                    let g_i = rates[i] * (dw / rad);
                     grad[off + i] += g_i;
                     if h > 0 {
                         grad[(h - 1) * p + i] -= g_i;
@@ -2549,16 +2430,16 @@ fn lift_multi_period_active_face_ift<T: Real>(
             let nu_budget = nu_cur[off_m];
             for i in 0..p {
                 sum_w += x_cur[off_x + i];
-                grad[off_x + i] += nu_budget;
+                grad[off_x + i] = grad[off_x + i] / objective_scale + nu_budget;
             }
             eq_res[off_m] = sum_w - 1.0;
 
             // Factor neutrality rows: B_{:, col}^T w_h = 0
-            for (r_local, &f_col) in kept_factor_cols.iter().enumerate() {
+            for (r_local, &(f_col, unit)) in kept_factor_cols.iter().enumerate() {
                 let nu_r = nu_cur[off_m + 1 + r_local];
                 let mut f_exp = T::zero();
                 for i in 0..p {
-                    let b_if = spec.factor_exposure_matrix[i][f_col];
+                    let b_if = spec.factor_exposure_matrix[i][f_col] / unit;
                     f_exp += b_if * x_cur[off_x + i];
                     grad[off_x + i] += b_if * nu_r;
                 }
@@ -2574,11 +2455,10 @@ fn lift_multi_period_active_face_ift<T: Real>(
         res
     };
 
-    let passes = if T::needs_second_order() { 2 } else { 1 };
-    for _ in 0..passes {
+    for _ in 0..T::derivative_order() {
         let res = eval_kkt_residual_t(&z_t);
         let neg_res: Vec<T> = res.into_iter().map(|v| -v).collect();
-        let dz = apply_f64_mat_to_t_vec(&primal.kkt_inv, &neg_res);
+        let dz = apply_f64_mat_to_t_vec(kkt_inv, &neg_res);
         for k in 0..dim {
             let updated = z_t[k] + dz[k];
             // Pin primal f64 component to converged root while preserving all derivative lanes.
@@ -2592,7 +2472,7 @@ fn lift_multi_period_active_face_ift<T: Real>(
         .collect())
 }
 
-type IndependentEqualities = (Vec<Vec<f64>>, Vec<f64>, Vec<usize>);
+type IndependentEqualities = (Vec<Vec<f64>>, Vec<f64>, Vec<(usize, f64)>);
 
 /// Extract linearly independent single-period equality rows `[1^T; B_indep^T]` and verify consistency
 /// of any dependent factor columns with `1^T w = 1, B^T w = 0`.
@@ -2611,11 +2491,15 @@ fn extract_independent_equalities<T: Real>(
     let mut q_rhs: Vec<f64> = vec![1.0 / norm0];
 
     for col in 0..k_f {
-        let cand: Vec<f64> = b_mat.iter().take(p).map(|row| row[col].val()).collect();
-        let cand_norm = cand.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if cand_norm <= 1e-13 {
+        let unit = b_mat
+            .iter()
+            .map(|row| row[col].val().abs())
+            .fold(0., f64::max);
+        if unit == 0. {
             continue;
         }
+        let cand: Vec<f64> = b_mat.iter().map(|row| row[col].val() / unit).collect();
+        let cand_norm = cand.iter().map(|x| x * x).sum::<f64>().sqrt();
         let mut orth = cand.clone();
         let mut implied_rhs = 0.0_f64;
         for (q, &qr) in q_basis.iter().zip(&q_rhs) {
@@ -2632,16 +2516,13 @@ fn extract_independent_equalities<T: Real>(
                 return Err(SchurAllocationError::InfeasibleConstraints);
             }
         } else {
-            if rows.len() >= p {
-                // Full p independent equality constraints fix a unique w; check after loop.
-            }
             let q_new: Vec<f64> = orth.into_iter().map(|v| v / rem_norm).collect();
             let qr_new = -implied_rhs / rem_norm;
             q_basis.push(q_new);
             q_rhs.push(qr_new);
             rows.push(cand);
             rhs.push(0.0);
-            kept_cols.push(col);
+            kept_cols.push((col, unit));
         }
     }
 
@@ -2663,12 +2544,13 @@ fn find_strictly_interior_single_period(
     let m = a_eq.len();
     let p = lb.len();
 
-    // Target center m_i = clamp(1/p, l_i + 0.35*(u_i - l_i), u_i - 0.35*(u_i - l_i)).
+    // Bound the starting margin in units of the portfolio budget. A loose
+    // short or long limit must not move the initial point arbitrarily far.
     let mut center = vec![0.0_f64; p];
     for i in 0..p {
-        let span = (ub[i] - lb[i]).max(0.0);
+        let span = (ub[i] - lb[i]).min(1.0);
         if span <= 1e-13 {
-            center[i] = 0.5 * (lb[i] + ub[i]);
+            center[i] = lb[i].midpoint(ub[i]);
         } else {
             let lo_in = lb[i] + 0.35 * span;
             let hi_in = ub[i] - 0.35 * span;
@@ -2696,85 +2578,71 @@ fn find_strictly_interior_single_period(
         w
     };
 
-    let solve_projection = |lo: &[f64],
-                            hi: &[f64],
-                            nu_init: &mut DVector<f64>|
-     -> Option<Vec<f64>> {
-        for _ in 0..80 {
-            let w = eval_w(nu_init, lo, hi);
-            let res = &a_mat * &w - &b_vec;
-            if res.amax() < 1e-13 {
-                return Some(w.iter().copied().collect());
-            }
-            let at_nu = a_mat.transpose() * &*nu_init;
-            let mut jac = DMatrix::zeros(m, m);
-            for i in 0..p {
-                let raw_i = center[i] + at_nu[i];
-                if hi[i] > lo[i] + 1e-13 && raw_i > lo[i] && raw_i < hi[i] {
-                    for r1 in 0..m {
-                        for r2 in 0..m {
-                            jac[(r1, r2)] += a_mat[(r1, i)] * a_mat[(r2, i)];
+    let solve_projection =
+        |lo: &[f64], hi: &[f64], nu_init: &mut DVector<f64>| -> Option<Vec<f64>> {
+            for _ in 0..80 {
+                let w = eval_w(nu_init, lo, hi);
+                let res = &a_mat * &w - &b_vec;
+                if res.amax() < 1e-13 {
+                    return Some(w.iter().copied().collect());
+                }
+                let at_nu = a_mat.transpose() * &*nu_init;
+                let mut jac = DMatrix::zeros(m, m);
+                for i in 0..p {
+                    let raw_i = center[i] + at_nu[i];
+                    if hi[i] > lo[i] + 1e-13 && raw_i > lo[i] && raw_i < hi[i] {
+                        for r1 in 0..m {
+                            for r2 in 0..m {
+                                jac[(r1, r2)] += a_mat[(r1, i)] * a_mat[(r2, i)];
+                            }
                         }
                     }
                 }
-            }
-            for r in 0..m {
-                jac[(r, r)] += 1e-11;
-            }
-            let step = jac.svd(true, true).solve(&(-&res), 1e-14).ok()?;
-            // Backtracking line search on dual objective \phi(\nu) = 0.5 ||w(\nu) - center||^2 - \nu^T (A w(\nu) - b)...
-            // Equivalent strictly convex dual objective:
-            // \Psi(\nu) = \sum_i 0.5 (clamp(c_i + (A^T \nu)_i) - (c_i + (A^T \nu)_i))^2?
-            // More directly: \Phi(\nu) = \sum_i \int_0^{(A^T \nu)_i} clamp(c_i + s, lo_i, hi_i) ds - b^T \nu,
-            // whose gradient is A w(\nu) - b = res!
-            let dual_obj = |cand_nu: &DVector<f64>| -> f64 {
-                let y = a_mat.transpose() * cand_nu;
-                let mut val = -b_vec.dot(cand_nu);
-                for i in 0..p {
-                    let u = center[i] + y[i];
-                    let integral = if u <= lo[i] {
-                        lo[i] * y[i]
-                    } else if u >= hi[i] {
-                        let y_lo = lo[i] - center[i];
-                        let y_hi = hi[i] - center[i];
-                        lo[i] * y_lo + 0.5 * (hi[i] * hi[i] - lo[i] * lo[i]) + hi[i] * (y[i] - y_hi)
-                    } else {
-                        let y_lo = lo[i] - center[i];
-                        lo[i] * y_lo + 0.5 * (u * u - lo[i] * lo[i])
-                    };
-                    val += integral;
+                for r in 0..m {
+                    jac[(r, r)] += 1e-11;
                 }
-                val
-            };
-            let f0 = dual_obj(nu_init);
-            let slope = res.dot(&step);
-            let mut alpha = 1.0_f64;
-            while alpha > 1e-10 {
-                let cand = &*nu_init + alpha * &step;
-                if dual_obj(&cand) <= f0 + 1e-4 * alpha * slope.min(0.0) {
-                    *nu_init = cand;
-                    break;
+                let step = jac.svd(true, true).solve(&(-&res), 1e-14).ok()?;
+                // Antiderivative of clamp(u, lo, hi), up to a constant.
+                // Avoid squaring a distant bound when u lies inside the box.
+                let dual_obj = |cand_nu: &DVector<f64>| -> f64 {
+                    let y = a_mat.transpose() * cand_nu;
+                    let mut val = -b_vec.dot(cand_nu);
+                    for i in 0..p {
+                        let u = center[i] + y[i];
+                        let w = u.clamp(lo[i], hi[i]);
+                        val += w * (u - 0.5 * w);
+                    }
+                    val
+                };
+                let f0 = dual_obj(nu_init);
+                let slope = res.dot(&step);
+                let mut alpha = 1.0_f64;
+                while alpha > 1e-10 {
+                    let cand = &*nu_init + alpha * &step;
+                    if dual_obj(&cand) <= f0 + 1e-4 * alpha * slope.min(0.0) {
+                        *nu_init = cand;
+                        break;
+                    }
+                    alpha *= 0.5;
                 }
-                alpha *= 0.5;
+                if alpha <= 1e-10 {
+                    *nu_init += 0.1 * step;
+                }
             }
-            if alpha <= 1e-10 {
-                *nu_init += 0.1 * step;
+            let w = eval_w(nu_init, lo, hi);
+            if (&a_mat * &w - &b_vec).amax() < 1e-10 {
+                Some(w.iter().copied().collect())
+            } else {
+                None
             }
-        }
-        let w = eval_w(nu_init, lo, hi);
-        if (&a_mat * &w - &b_vec).amax() < 1e-10 {
-            Some(w.iter().copied().collect())
-        } else {
-            None
-        }
-    };
+        };
 
     // First try strictly tightened bounds to get a well-centered interior starting point for IPM.
     let mut lo_tight = vec![0.0_f64; p];
     let mut hi_tight = vec![0.0_f64; p];
     for i in 0..p {
-        let span = (ub[i] - lb[i]).max(0.0);
-        let pad = (1e-3 * span).min(1e-3);
+        let span = (ub[i] - lb[i]).min(1.0);
+        let pad = 1e-3 * span;
         lo_tight[i] = lb[i] + pad;
         hi_tight[i] = ub[i] - pad;
     }
@@ -2790,7 +2658,7 @@ fn find_strictly_interior_single_period(
 
     // Nudge non-fixed boundary coordinates slightly inside if null space allows, else keep boundary-safe clip.
     for i in 0..p {
-        let span = ub[i] - lb[i];
+        let span = (ub[i] - lb[i]).min(1.);
         if span > 1e-13 {
             w_feas[i] = w_feas[i].clamp(lb[i] + 1e-9 * span, ub[i] - 1e-9 * span);
         }
@@ -2861,128 +2729,64 @@ fn apply_f64_mat_to_t_vec<T: Real>(mat: &DMatrix<f64>, rhs: &[T]) -> Vec<T> {
 // Shared Linear Algebra & Validation Helpers over T: Real
 // ============================================================================
 
-fn validate_spd_covariance_t<T: Real>(
+fn validated_covariance<T: Real>(
     cov: &[Vec<T>],
+    allow_singular: bool,
 ) -> Result<Vec<Vec<f64>>, SchurAllocationError> {
-    let p = cov.len();
-    let mut out = vec![vec![0.0_f64; p]; p];
-    for i in 0..p {
-        for j in 0..p {
-            let x = cov[i][j];
-            if !x.all_lanes_finite() || !x.val().is_finite() {
-                return Err(SchurAllocationError::InvalidInput);
-            }
-            out[i][j] = x.val();
-        }
-        if out[i][i] <= 0.0 {
-            return Err(SchurAllocationError::NonPositiveDefinite);
-        }
-    }
-    for i in 0..p {
-        for j in (i + 1)..p {
-            let scale = 1.0 + out[i][i].abs() + out[j][j].abs();
-            if (out[i][j] - out[j][i]).abs() > 1e-9 * scale {
-                return Err(SchurAllocationError::InvalidInput);
-            }
-            let sym = 0.5 * (out[i][j] + out[j][i]);
-            out[i][j] = sym;
-            out[j][i] = sym;
-        }
-    }
-    let flat: Vec<f64> = out.iter().flatten().copied().collect();
-    let dm = DMatrix::from_row_slice(p, p, &flat);
-    if Cholesky::new(dm).is_none() {
-        return Err(SchurAllocationError::NonPositiveDefinite);
-    }
-    Ok(out)
-}
-
-fn validate_psd_symmetric_t<T: Real>(
-    cov: &[Vec<T>],
-) -> Result<Vec<Vec<f64>>, SchurAllocationError> {
-    let p = cov.len();
-    let mut out = vec![vec![0.0_f64; p]; p];
-    for i in 0..p {
-        for j in 0..p {
-            let x = cov[i][j];
-            if !x.all_lanes_finite() || !x.val().is_finite() {
-                return Err(SchurAllocationError::InvalidInput);
-            }
-            out[i][j] = x.val();
-        }
-        if out[i][i] < 0.0 {
-            return Err(SchurAllocationError::NonPositiveDefinite);
-        }
-    }
-    let mut max_diag = 0.0_f64;
-    for i in 0..p {
-        max_diag = max_diag.max(out[i][i].abs());
-        for j in (i + 1)..p {
-            let scale = 1.0 + out[i][i].abs() + out[j][j].abs();
-            if (out[i][j] - out[j][i]).abs() > 1e-9 * scale {
-                return Err(SchurAllocationError::InvalidInput);
-            }
-            let sym = 0.5 * (out[i][j] + out[j][i]);
-            out[i][j] = sym;
-            out[j][i] = sym;
-        }
-    }
-    if max_diag == 0.0 {
-        if out.iter().flatten().any(|&v| v != 0.0) {
-            return Err(SchurAllocationError::NonPositiveDefinite);
-        }
-        return Ok(out);
-    }
-    let flat: Vec<f64> = out.iter().flatten().copied().collect();
-    let eig = SymmetricEigen::new(DMatrix::from_row_slice(p, p, &flat));
-    let min_ev = eig
-        .eigenvalues
+    crate::allocation::validate_covariance(cov, allow_singular).map_err(|error| match error {
+        crate::AllocationError::SingularCovariance => SchurAllocationError::NonPositiveDefinite,
+        _ => SchurAllocationError::InvalidInput,
+    })?;
+    Ok(cov
         .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    if min_ev < -1e-8 * max_diag {
-        return Err(SchurAllocationError::NonPositiveDefinite);
-    }
-    Ok(out)
+        .enumerate()
+        .map(|(i, row)| {
+            row.iter()
+                .enumerate()
+                .map(|(j, x)| x.val().midpoint(cov[j][i].val()))
+                .collect()
+        })
+        .collect())
 }
 
-fn regularized_sample_covariance_f64(
+fn training_covariance(
     returns: &[Vec<f64>],
-    exclude_range: Option<(usize, usize)>,
+    start: usize,
+    end: usize,
 ) -> Result<Vec<Vec<f64>>, SchurAllocationError> {
     let p = returns[0].len();
-    let mut mean = vec![0.0_f64; p];
-    let mut count = 0usize;
-    for (idx, row) in returns.iter().enumerate() {
-        if let Some((lo, hi)) = exclude_range
-            && idx >= lo
-            && idx < hi
-        {
-            continue;
-        }
-        for j in 0..p {
-            mean[j] += row[j];
-        }
-        count += 1;
-    }
+    let training = returns[..start].iter().chain(&returns[end..]);
+    let count = returns.len() - (end - start);
     if count < 2 {
         return Err(SchurAllocationError::InvalidInput);
+    }
+    // Fit each column relative to the first training observation.
+    // The held-out rows do not enter either the origins or the scale.
+    let mut origin = training.clone().next().unwrap().clone();
+    let mut unit = training
+        .clone()
+        .flat_map(|row| row.iter().zip(&origin))
+        .map(|(v, a)| (v - a).abs())
+        .fold(f64::MIN_POSITIVE, f64::max);
+    if !unit.is_finite() {
+        origin.fill(0.);
+        unit = f64::MAX;
+    }
+    let mut mean = vec![0.0_f64; p];
+    for row in training.clone() {
+        for j in 0..p {
+            mean[j] += (row[j] - origin[j]) / unit;
+        }
     }
     for m in &mut mean {
         *m /= count as f64;
     }
     let mut cov = vec![vec![0.0_f64; p]; p];
-    for (idx, row) in returns.iter().enumerate() {
-        if let Some((lo, hi)) = exclude_range
-            && idx >= lo
-            && idx < hi
-        {
-            continue;
-        }
+    for row in training {
         for i in 0..p {
-            let di = row[i] - mean[i];
+            let di = (row[i] - origin[i]) / unit - mean[i];
             for j in i..p {
-                cov[i][j] += di * (row[j] - mean[j]);
+                cov[i][j] += di * ((row[j] - origin[j]) / unit - mean[j]);
             }
         }
     }
@@ -2997,7 +2801,7 @@ fn regularized_sample_covariance_f64(
         tr += cov[i][i];
     }
     // Mild adaptive shrinkage toward scaled identity when p >= count - 1 so CV folds stay SPD.
-    let avg_var = (tr / (p as f64)).max(1e-10);
+    let avg_var = if tr > 0. { tr / p as f64 } else { 1. };
     let alpha = if p + 1 >= count { 0.05 } else { 1e-8 };
     for (i, row) in cov.iter_mut().enumerate().take(p) {
         for cell in row.iter_mut().take(p) {
@@ -3049,38 +2853,8 @@ fn solve_linear_multi_rhs_t<T: Real>(
         .collect();
 
     let pivot_tol = 64.0 * f64::EPSILON * (n as f64) * scale;
-    for k in 0..n {
-        let mut best_row = k;
-        let mut best_abs = aug[k][k].val().abs();
-        for (r, row_r) in aug.iter().enumerate().take(n).skip(k + 1) {
-            let cand = row_r[k].val().abs();
-            if cand > best_abs {
-                best_abs = cand;
-                best_row = r;
-            }
-        }
-        if best_abs <= pivot_tol {
-            return Err(SchurAllocationError::NonPositiveDefinite);
-        }
-        aug.swap(k, best_row);
-
-        let piv = aug[k][k];
-        for cell in aug[k].iter_mut().take(total).skip(k) {
-            *cell /= piv;
-        }
-        for r in 0..n {
-            if r != k {
-                let factor = aug[r][k];
-                if factor.val() != 0.0 || factor.has_nonzero_derivative_lanes() {
-                    for c in k..total {
-                        let pkc = aug[k][c];
-                        aug[r][c] -= factor * pkc;
-                    }
-                }
-            }
-        }
-    }
-
+    crate::allocation::reduce_augmented(&mut aug, pivot_tol)
+        .map_err(|_| SchurAllocationError::NonPositiveDefinite)?;
     Ok(aug.into_iter().map(|row| row[n..].to_vec()).collect())
 }
 

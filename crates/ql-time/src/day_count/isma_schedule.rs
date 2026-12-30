@@ -1,5 +1,5 @@
 //! ICMA reference periods derived from the whole coupon schedule.
-use crate::{Date, Period, Schedule, TimeError};
+use crate::{Date, Period, Schedule, TimeError, schedule::MAX_SCHEDULE_PERIODS};
 use serde::{Deserialize, Serialize, Serializer};
 use std::sync::Arc;
 
@@ -36,36 +36,56 @@ impl TryFrom<Vec<Date>> for IsmaSchedule {
 }
 
 impl IsmaSchedule {
+    /// Extend irregular end coupons from their adjacent coupon dates. A lone
+    /// irregular coupon has no interior anchor, so its two endpoint rolls
+    /// may meet but cannot cross or span more than two tenors.
     pub fn from_schedule(s: &Schedule, tenor: Period) -> Result<Self, TimeError> {
         let dates = s.dates();
-        if dates.len() < 2
+        let n = dates.len();
+        if !(2..=MAX_SCHEDULE_PERIODS + 1).contains(&n)
             || dates.windows(2).any(|w| w[0] >= w[1])
-            || s.is_regular.len() != dates.len() - 1
+            || s.is_regular.len() != n - 1
         {
             return Err(TimeError::InvalidSchedule("invalid ISMA coupon schedule"));
         }
         let back = tenor
             .backward_tenor()
             .ok_or(TimeError::InvalidSchedule("nonrecurring ISMA tenor"))?;
-        let advance = |date, p| {
-            s.calendar
-                .try_advance(date, p, s.convention, s.end_of_month)
+        let extend = |grid: &mut Vec<Date>, mut anchor: Date, endpoint: Date, step| {
+            grid.pop();
+            let limit = if n == 2 {
+                grid.len() + 2
+            } else {
+                MAX_SCHEDULE_PERIODS + 1
+            };
+            let direction = anchor.cmp(&endpoint);
+            while anchor.cmp(&endpoint) == direction {
+                if grid.len() >= limit {
+                    return Err(TimeError::InvalidSchedule(
+                        "ISMA reference grid exceeds schedule limits",
+                    ));
+                }
+                let next = s
+                    .calendar
+                    .try_advance(anchor, step, s.convention, s.end_of_month)?;
+                if anchor.cmp(&next) != direction {
+                    return Err(TimeError::InvalidSchedule(
+                        "ISMA reference dates fail to advance",
+                    ));
+                }
+                grid.push(next);
+                anchor = next;
+            }
+            Ok(())
         };
-        let n = dates.len();
         let mut boundaries = dates.to_vec();
         if !s.is_regular[0] {
-            let first = advance(dates[1], back)?;
-            boundaries[0] = first;
-            if first > dates[0] {
-                boundaries.insert(0, advance(first, back)?);
-            }
+            boundaries.reverse();
+            extend(&mut boundaries, dates[1], dates[0], back)?;
+            boundaries.reverse();
         }
         if !s.is_regular[n - 2] {
-            let last = advance(dates[n - 2], tenor)?;
-            *boundaries.last_mut().unwrap() = last;
-            if last < dates[n - 1] {
-                boundaries.push(advance(last, tenor)?);
-            }
+            extend(&mut boundaries, dates[n - 2], dates[n - 1], tenor)?;
         }
         // With a single double-length stub the two central quasi-dates can
         // coincide. Such an empty period contributes nothing.

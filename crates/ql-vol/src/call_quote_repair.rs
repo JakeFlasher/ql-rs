@@ -119,19 +119,21 @@ pub fn repair_call_quotes(
                     return Ok(false);
                 }
                 if save {
-                    let mut cash = price * slice.forward;
-                    if (cash / slice.forward - price).abs() > 8.0 * f64::EPSILON * price {
+                    let raw = slice.quotes[prices.len()];
+                    let time = price - (1. - q.strike).max(0.);
+                    let extrinsic = time * slice.forward;
+                    if (extrinsic / slice.forward - time).abs() > 8.0 * f64::EPSILON * time {
                         return Err(Numerical("premium underflow"));
                     }
+                    let mut cash = (slice.forward - raw.strike).max(0.) + extrinsic;
                     if width == 0.0 {
-                        let raw = slice.quotes[prices.len()];
                         cash = cash.clamp(raw.bid, raw.ask);
                     }
                     prices.push(cash);
                 }
             }
             if save {
-                let (normalized_strikes, probabilities) = marginal(&hull)?;
+                let (normalized_strikes, probabilities) = marginal(&hull, row, slice, width)?;
                 fitted.push(RepairedCallSlice {
                     expiry: slice.expiry,
                     forward: slice.forward,
@@ -146,8 +148,9 @@ pub fn repair_call_quotes(
 
     // The upper bracket allows the intrinsic curve. Bisect the ordered positive
     // float encodings so even very small wing premiums retain relative precision.
-    let mut width = 0.0;
-    if !feasible(0.0, false)? {
+    let width = if feasible(0.0, false)? {
+        rounded_calendar_width(slices, &rows)
+    } else {
         let upper = rows.iter().flatten().map(|q| q.bid).fold(1.0_f64, f64::max);
         let (mut lo, mut hi) = (0_u64, upper.to_bits());
         while hi - lo > 1 {
@@ -158,8 +161,8 @@ pub fn repair_call_quotes(
                 lo = mid;
             }
         }
-        width = f64::from_bits(hi);
-    }
+        f64::from_bits(hi)
+    };
     if !feasible(width, true)? {
         return Err(Numerical("inconsistent repair bounds"));
     }
@@ -168,6 +171,54 @@ pub fn repair_call_quotes(
         normalized_widening: width,
         slices: fitted,
     })
+}
+
+// Preserve the spread before dividing each price by its own forward.
+// If the true normalized strikes differ, a violation requires both the
+// call and the parity-equivalent put to be dearer at the earlier expiry.
+fn calendar_spreads(f: f64, a: CallQuote, g: f64, b: CallQuote) -> (f64, f64) {
+    if a.bid == f - a.strike && b.ask == g - b.strike {
+        return (0., 0.);
+    }
+    let scale = ScaledJetCoeff::from_f64(1.) / f / g;
+    let early = (scale, [a.bid, g]);
+    let late = (-scale, [b.ask, f]);
+    let call = sum_products(&[early, late]);
+    let put = sum_products(&[early, late, (scale, [a.strike, g]), (-scale, [b.strike, f])]);
+    (call, put)
+}
+
+// Equal rounded prices can hide a crossed calendar. Track the cheapest
+// later ask at each shared strike, including across intermediate wide bands.
+fn rounded_calendar_width(slices: &[CallQuoteSlice], rows: &[Vec<CallQuote>]) -> f64 {
+    if slices.len() == 1 {
+        return 0.;
+    }
+    let mut asks = std::collections::BTreeMap::new();
+    let mut gap = 0_f64;
+    for (s, row) in slices.iter().zip(rows).rev() {
+        let f = s.forward;
+        for (&q, &raw) in row.iter().zip(&s.quotes) {
+            let best = asks.entry(q.strike.to_bits()).or_insert((q.ask, f, raw));
+            let (price, g, later) = *best;
+            if q.bid == price && (f != g || raw.bid > later.ask) {
+                let (call, put) = calendar_spreads(f, raw, g, later);
+                gap = gap.max(call.min(put));
+            }
+            let ask = CallQuote {
+                bid: raw.ask,
+                ..raw
+            };
+            if q.ask < price
+                || (q.ask == price
+                    && (f != g || raw.ask < later.ask)
+                    && calendar_spreads(f, ask, g, later).0 < 0.)
+            {
+                *best = (q.ask, f, raw);
+            }
+        }
+    }
+    gap * 0.5
 }
 
 fn normalized_quotes(
@@ -215,13 +266,13 @@ fn normalized_quotes(
         if row.last().is_some_and(|p: &CallQuote| p.strike >= x) {
             return Err(Numerical("normalized strikes coincide"));
         }
-        // (F-K)/F and 1-K/F can differ by roundoff. Scale this tolerance by
-        // premium, never by forward, to preserve tiny ATM and OTM prices.
+        // (F-K)/F and 1-K/F can differ by many premium ulps near ATM.
+        // Normalize time value in contract units on both sides of the
+        // band. Even one ulp can carry mass between adjacent strikes.
         let premium = |v| {
             let y = normalize(v)?;
-            let intrinsic = (1.0 - x).max(0.0);
-            Ok(if (y - intrinsic).abs() <= 4.0 * f64::EPSILON * y {
-                intrinsic
+            Ok(if strike < f {
+                (1. - x) + (v - (f - strike)) / f
             } else {
                 y
             })
@@ -355,7 +406,31 @@ fn push_vertex(hull: &mut Vec<Point>, point: Point) {
     hull.push(point);
 }
 
-fn marginal(hull: &[Point]) -> Result<(Vec<f64>, Vec<f64>), CallQuoteRepairError> {
+fn marginal(
+    hull: &[Point],
+    row: &[CallQuote],
+    slice: &CallQuoteSlice,
+    width: f64,
+) -> Result<(Vec<f64>, Vec<f64>), CallQuoteRepairError> {
+    // Contract-unit butterflies can carry mass even when the normalized
+    // premiums are collinear. Retain every extra knot imposed by later asks.
+    if width == 0. && slice.quotes.iter().all(|q| q.bid == q.ask) {
+        let mut grid = Vec::with_capacity(row.len() + 2);
+        grid.push(0.);
+        let mut next = 1;
+        for q in row {
+            grid.push(q.strike);
+            if q.strike == hull[next].0 {
+                next += 1;
+            }
+        }
+        grid.push(hull[hull.len() - 1].0);
+        if next + 1 == hull.len()
+            && let Some(mass) = strip_masses(&grid, slice)
+        {
+            return Ok(grid.into_iter().zip(mass).filter(|&(_, p)| p > 0.).unzip());
+        }
+    }
     let (mut support, mut mass) = (Vec::new(), Vec::new());
     let mut left = Tails {
         put: 0.0,
@@ -392,6 +467,16 @@ fn marginal(hull: &[Point]) -> Result<(Vec<f64>, Vec<f64>), CallQuoteRepairError
         left = right;
     }
     Ok((support, mass))
+}
+
+// Both pricing APIs return detached f64 reports, even when the payoff
+// closes over active risk factors.
+fn payoff_table(x: &[f64], y: &[f64], payoff: impl Fn(f64, f64) -> f64) -> Vec<Vec<f64>> {
+    ql_ad::TapeScope::probe(|| {
+        x.iter()
+            .map(|&s| y.iter().map(|&t| payoff(s, t)).collect())
+            .collect()
+    })
 }
 
 impl RepairedCallSlice {
@@ -439,10 +524,7 @@ impl RepairedCallSlice {
                 .collect::<Result<Vec<_>, _>>()
         };
         let (x, y) = (spots(self)?, spots(later)?);
-        let table: Vec<_> = x
-            .iter()
-            .map(|&s| y.iter().map(|&t| payoff(s, t)).collect())
-            .collect();
+        let table = payoff_table(&x, &y, payoff);
         ql_ad::try_transport_bounds(
             &self.probabilities,
             &later.probabilities,

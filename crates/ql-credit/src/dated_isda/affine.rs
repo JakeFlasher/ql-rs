@@ -4,7 +4,8 @@ use super::{CdsLegs, DatedCds, DatedCdsValue, IsdaDiscount, days};
 use crate::{
     AffineCondition, AffineSurvivalError, CreditError, DatedAffineSurvival, ProtectionSide,
     affine_default_cash::{
-        AffineDefaultCash, CashError, affine_default_cash_segment, affine_discount_segment,
+        AffineCashClock, AffineDefaultCash, CashError, affine_default_cash_segment,
+        affine_discount_segment,
     },
     dated_affine_survival::weighted_cash,
 };
@@ -76,36 +77,20 @@ struct Cash<'a, T: Real> {
     discount: &'a IsdaDiscount<T>,
     law: &'a DatedAffineSurvival<T>,
     condition: AffineCondition<T>,
-    anchor: f64,
-    anchor_days: f64,
-    knots: &'a [(f64, f64)],
+    clock: &'a AffineCashClock,
     scale: Wide,
 }
-// When a knot is a calendar date, change origins in integer days before
-// dividing by 365. Adding two rounded year fractions can leave a closed horizon.
-fn rebase(t: f64, offset_days: f64) -> f64 {
-    let day = (365. * t).round();
-    if day.abs() <= u32::MAX as f64 && day / 365. == t {
-        (day + offset_days) / 365.
-    } else {
-        t + offset_days / 365.
-    }
-}
 impl<T: Real> Cash<'_, T> {
-    fn model_time(&self, t: f64) -> f64 {
-        if let Ok(i) = self.knots.binary_search_by(|p| p.0.total_cmp(&t)) {
-            self.knots[i].1
-        } else {
-            rebase(t, self.anchor_days)
-        }
-    }
-
     fn scheduled(&self, pay: f64, life: f64, fraction: f64) -> Result<T> {
         let l = if life <= 0. {
             T::zero()
         } else {
-            self.law
-                .log_survival_span(self.anchor, self.model_time(life), life, self.condition)?
+            self.law.log_survival_span(
+                self.clock.anchor(),
+                self.clock.model_time(life),
+                life,
+                self.condition,
+            )?
         };
         let (df, _) = affine_discount_segment(self.discount, pay)?;
         Ok(weighted_cash(l, None, df, T::one(), self.scale * fraction)?)
@@ -127,25 +112,22 @@ impl<T: Real> Cash<'_, T> {
         };
         let mut a = lo;
         let mut values = Vec::new();
-        let k = &self.knots
-            [self.knots.partition_point(|p| p.0 <= lo)..self.knots.partition_point(|p| p.0 < hi)];
         let deferred = fixed
             .map(|t| affine_discount_segment(self.discount, t).map(|p| p.0))
             .transpose()?;
-        for b in k.iter().map(|p| p.0).chain([hi]) {
+        for b in self.clock.between(lo, hi).chain([hi]) {
+            let window = self.clock.window(a, b);
             let (l, v) = match deferred {
                 Some(x) => (x, T::zero()),
                 None => {
                     let (x, slope) = affine_discount_segment(self.discount, a)?;
-                    (x, slope * (b - a))
+                    (x, slope * window[4])
                 }
             };
             let x = affine_default_cash_segment(
                 self.law,
                 self.condition,
-                self.anchor,
-                self.model_time(a),
-                self.model_time(b),
+                window,
                 AffineDefaultCash {
                     log_discount_start: l,
                     log_discount_increment: v,
@@ -257,23 +239,7 @@ pub fn price_dated_affine_cds<T: Real>(
         {
             return Err(AffineCdsError::Input);
         }
-        let anchor_days = days(law.reference_date(), eval);
-        let anchor = anchor_days / 365.;
-        // On a floating market knot preserve the supplied time itself.
-        let mut knots: Vec<_> = law
-            .knot_times()
-            .iter()
-            .map(|&k| (rebase(k, -anchor_days), k))
-            .chain(
-                discount
-                    .knots()
-                    .iter()
-                    .map(|&k| (k, rebase(k, anchor_days))),
-            )
-            .filter(|p| p.0 > 0.)
-            .collect();
-        knots.sort_by(|a, b| a.0.total_cmp(&b.0));
-        knots.dedup_by(|a, b| a.0 == b.0);
+        let clock = AffineCashClock::new(discount, law);
         let w = Wide::from_f64(1.);
         let mark = |scale: Wide| -> Result<_> {
             TapeScope::rollback_on_err(|| {
@@ -281,9 +247,7 @@ pub fn price_dated_affine_cds<T: Real>(
                     discount,
                     law,
                     condition,
-                    anchor,
-                    anchor_days,
-                    knots: &knots,
+                    clock: &clock,
                     scale,
                 };
                 let legs = match convention {

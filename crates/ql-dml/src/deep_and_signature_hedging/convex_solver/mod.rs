@@ -1,4 +1,4 @@
-//! Globally convex path-signature optimization: safeguarded damped Newton,
+//! Path-signature optimization with safeguarded damped Newton,
 //! smooth-CVaR and friction continuation, and matrix-free preconditioned
 //! Newton-Krylov (block-tridiagonal PCG + low-rank Woodbury) polishing.
 
@@ -18,27 +18,6 @@ const MAX_BLOCK_TRIDIAG_DIM: usize = 128;
 const MAX_WOODBURY_RANK: usize = 1024;
 
 #[inline]
-fn add_sym_full_outer_lower(hess: &mut DMatrix<f64>, v: &[f64], scale: f64) {
-    if scale == 0.0 {
-        return;
-    }
-    let n = v.len();
-    let nrows = hess.nrows();
-    let data = hess.as_mut_slice();
-    for col in 0..n {
-        let vc = scale * v[col];
-        if vc == 0.0 {
-            continue;
-        }
-        let col_slice = &mut data[col * nrows + col..col * nrows + n];
-        let v_slice = &v[col..n];
-        for (dst, &vr) in col_slice.iter_mut().zip(v_slice) {
-            *dst += vc * vr;
-        }
-    }
-}
-
-#[inline]
 fn mirror_lower_to_upper(hess: &mut DMatrix<f64>, n: usize) {
     for col in 0..n {
         for row in (col + 1)..n {
@@ -48,30 +27,27 @@ fn mirror_lower_to_upper(hess: &mut DMatrix<f64>, n: usize) {
 }
 
 #[inline]
-fn add_sym_mat_outer(mat: &mut DMatrix<f64>, off1: usize, off2: usize, v: &[f64], scale: f64) {
+fn add_sym_mat_outer_lower(
+    mat: &mut DMatrix<f64>,
+    off1: usize,
+    off2: usize,
+    v: &[f64],
+    scale: f64,
+) {
     if scale == 0.0 {
         return;
     }
-    let n = v.len();
-    if off1 == off2 {
-        for a in 0..n {
-            let va = scale * v[a];
-            for b in a..n {
-                let add = va * v[b];
-                mat[(off1 + a, off1 + b)] += add;
-                if a != b {
-                    mat[(off1 + b, off1 + a)] += add;
-                }
-            }
+    debug_assert!(off1 == off2 || off1 + v.len() <= off2);
+    for (a, &va) in v.iter().enumerate() {
+        let x = scale * va;
+        if x == 0.0 {
+            continue;
         }
-    } else {
-        for a in 0..n {
-            let va = scale * v[a];
-            for b in 0..n {
-                let add = va * v[b];
-                mat[(off1 + a, off2 + b)] += add;
-                mat[(off2 + b, off1 + a)] += add;
-            }
+        let first = if off1 == off2 { a } else { 0 };
+        let mut col = mat.column_mut(off1 + a);
+        let dst = &mut col.as_mut_slice()[off2 + first..off2 + v.len()];
+        for (d, &y) in dst.iter_mut().zip(&v[first..]) {
+            *d += x * y;
         }
     }
 }
@@ -88,32 +64,11 @@ fn add_rect_mat_outer(
     if scale == 0.0 {
         return;
     }
-    for (r, &vr) in v_row.iter().enumerate() {
-        let sr = scale * vr;
-        for (c, &vc) in v_col.iter().enumerate() {
-            mat[(row_off + r, col_off + c)] += sr * vc;
-        }
-    }
-}
-
-#[inline]
-fn add_rect_sym_outer(
-    hess: &mut DMatrix<f64>,
-    off1: usize,
-    phi1: &[f64],
-    off2: usize,
-    phi2: &[f64],
-    scale: f64,
-) {
-    if scale == 0.0 {
-        return;
-    }
-    for (a, &p1) in phi1.iter().enumerate() {
-        let pa = scale * p1;
-        for (b, &p2) in phi2.iter().enumerate() {
-            let add = pa * p2;
-            hess[(off1 + a, off2 + b)] += add;
-            hess[(off2 + b, off1 + a)] += add;
+    for (c, &vc) in v_col.iter().enumerate() {
+        let mut col = mat.column_mut(col_off + c);
+        let dst = &mut col.as_mut_slice()[row_off..row_off + v_row.len()];
+        for (d, &vr) in dst.iter_mut().zip(v_row) {
+            *d += (scale * vr) * vc;
         }
     }
 }

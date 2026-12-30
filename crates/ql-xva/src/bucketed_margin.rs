@@ -1,22 +1,10 @@
 //! Versioned, checked bucketed vega/curvature margin convention.
 
+use crate::sa_cva::{capped_bucket_norm, net_sensitivities};
+use crate::simm::margin_cash_product;
 use crate::{MarginDerivativeScope, SensitivityImScalar, SimmRiskClass};
+use ql_ad::ScaledJetCoeff;
 use std::collections::BTreeMap;
-
-fn jets_equal<T: ql_ad::Real>(left: T, right: T) -> bool {
-    // `Real::PartialEq` intentionally compares only primals.  At the rare
-    // clamp-contact diagnostic, Debug exposes every stored first/second lane
-    // for Dual/Dual2, allowing the branch test to distinguish an identity
-    // from a true jet mismatch without changing the public trait.
-    if left.val() == 0.0
-        && right.val() == 0.0
-        && !left.has_nonzero_derivative_lanes()
-        && !right.has_nonzero_derivative_lanes()
-    {
-        return true;
-    }
-    format!("{left:?}") == format!("{right:?}")
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BucketedVolQuoteUnitV14 {
@@ -58,7 +46,9 @@ pub struct BucketedVegaCurvatureImSpecV14 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BucketedVegaInputV14<T> {
     pub factor_id: String,
+    /// Nonnegative volatility in the registry's decimal quote unit.
     pub volatility: T,
+    /// Signed sensitivity to one unit of decimal volatility.
     pub cash_vega_per_unit_vol: T,
 }
 
@@ -123,45 +113,12 @@ struct BucketLayout {
 pub struct CheckedBucketedVegaCurvatureImModel {
     spec: BucketedVegaCurvatureImSpecV14,
     layouts: Vec<BucketLayout>,
-    factor_bucket: Vec<usize>,
+    factor_group: Vec<usize>,
+    groups: Vec<Vec<usize>>,
 }
 
 fn matrix_ok(m: &[Vec<f64>], n: usize) -> bool {
-    if m.len() != n || m.iter().any(|r| r.len() != n) {
-        return false;
-    }
-    for i in 0..n {
-        if !m[i][i].is_finite() || (m[i][i] - 1.0).abs() > 1e-10 {
-            return false;
-        }
-        for j in 0..n {
-            if !m[i][j].is_finite() || (m[i][j] - m[j][i]).abs() > 1e-10 {
-                return false;
-            }
-        }
-    }
-    // A Cholesky-style pivot test is sufficient for the small checked
-    // correlation matrices used by this reduced convention.
-    let mut l = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        for j in 0..=i {
-            let mut x = m[i][j];
-            for k in 0..j {
-                x -= l[i][k] * l[j][k];
-            }
-            if i == j {
-                if x < -1e-10 || !x.is_finite() {
-                    return false;
-                }
-                l[i][j] = x.max(0.0).sqrt();
-            } else if l[j][j] > 1e-14 {
-                l[i][j] = x / l[j][j];
-            } else if x.abs() > 1e-10 {
-                return false;
-            }
-        }
-    }
-    true
+    m.len() == n && crate::frtb::psd_symmetric(m, "bucketed margin").is_ok()
 }
 
 impl CheckedBucketedVegaCurvatureImModel {
@@ -180,7 +137,9 @@ impl CheckedBucketedVegaCurvatureImModel {
         }
         let mut seen = BTreeMap::new();
         let mut layouts = Vec::<BucketLayout>::new();
-        let mut factor_bucket = vec![0; spec.factors.len()];
+        let mut factor_group = Vec::with_capacity(spec.factors.len());
+        let mut groups = Vec::<Vec<usize>>::new();
+        let mut group_index = BTreeMap::new();
         for (i, f) in spec.factors.iter().enumerate() {
             if f.id.trim().is_empty()
                 || f.bucket_id.trim().is_empty()
@@ -210,20 +169,17 @@ impl CheckedBucketedVegaCurvatureImModel {
                 layouts.len() - 1
             };
             layouts[b].factors.push(i);
-            factor_bucket[i] = b;
+            let group = *group_index
+                .entry((b, f.concentration_group))
+                .or_insert_with(|| {
+                    groups.push(Vec::new());
+                    groups.len() - 1
+                });
+            groups[group].push(i);
+            factor_group.push(group);
         }
         if spec.within_bucket_correlations.len() != layouts.len()
             || spec.curvature_within_bucket_correlations.len() != layouts.len()
-            || spec.between_bucket_correlations.len() != layouts.len()
-            || spec.curvature_between_bucket_correlations.len() != layouts.len()
-            || spec
-                .between_bucket_correlations
-                .iter()
-                .any(|r| r.len() != layouts.len())
-            || spec
-                .curvature_between_bucket_correlations
-                .iter()
-                .any(|r| r.len() != layouts.len())
         {
             return Err(BucketedVegaCurvatureImErrorV14::InvalidCorrelation);
         }
@@ -245,7 +201,8 @@ impl CheckedBucketedVegaCurvatureImModel {
         Ok(Self {
             spec,
             layouts,
-            factor_bucket,
+            factor_group,
+            groups,
         })
     }
 
@@ -260,11 +217,11 @@ impl CheckedBucketedVegaCurvatureImModel {
     fn inputs<T: SensitivityImScalar>(
         &self,
         vega: &[BucketedVegaInputV14<T>],
-    ) -> Result<Vec<T>, BucketedVegaCurvatureImErrorV14> {
+    ) -> Result<Vec<[T; 3]>, BucketedVegaCurvatureImErrorV14> {
         if vega.len() != self.spec.factors.len() {
             return Err(BucketedVegaCurvatureImErrorV14::MissingFactor);
         }
-        let mut out = vec![T::zero(); vega.len()];
+        let mut out = Vec::with_capacity(vega.len());
         for (i, x) in vega.iter().enumerate() {
             let f = &self.spec.factors[i];
             if x.factor_id != f.id {
@@ -273,104 +230,99 @@ impl CheckedBucketedVegaCurvatureImModel {
             if !x.volatility.finite() || !x.cash_vega_per_unit_vol.finite() {
                 return Err(BucketedVegaCurvatureImErrorV14::NonFinite);
             }
-            out[i] = x.volatility * x.cash_vega_per_unit_vol;
+            if x.volatility.val() < 0. {
+                return Err(BucketedVegaCurvatureImErrorV14::InvalidUnits);
+            }
+            out.push([x.volatility, x.cash_vega_per_unit_vol, T::one()]);
         }
         Ok(out)
     }
 
     fn aggregate<T: SensitivityImScalar>(
         &self,
-        values: &[T],
+        values: &[[T; 3]],
         within: &[Vec<Vec<f64>>],
         between: &[Vec<f64>],
     ) -> Result<(T, Vec<T>, bool), BucketedVegaCurvatureImErrorV14> {
         let mut k = Vec::with_capacity(self.layouts.len());
         let mut s = Vec::with_capacity(self.layouts.len());
         let mut nondiff = false;
-        let mut groups = std::collections::BTreeMap::new();
-        for (i, f) in self.spec.factors.iter().enumerate() {
-            *groups
-                .entry((self.factor_bucket[i], f.concentration_group))
-                .or_insert_with(T::zero) += values[i];
+        let mut concentration = Vec::with_capacity(self.groups.len());
+        for group in &self.groups {
+            let group_net =
+                net_sensitivities(group.iter().map(|&i| margin_cash_product(values[i]))).abs();
+            if !group_net.finite() {
+                return Err(BucketedVegaCurvatureImErrorV14::NonFinite);
+            }
+            let threshold =
+                self.spec.concentration_thresholds[self.spec.factors[group[0]].concentration_group];
+            nondiff |= group_net.val() == threshold;
+            let cr = if group_net.val() <= threshold {
+                T::one()
+            } else if (group_net.val() / threshold).is_finite() {
+                (group_net / threshold).sqrt()
+            } else {
+                group_net.sqrt() / threshold.sqrt()
+            };
+            concentration.push((cr, group_net));
         }
+        let nonfinite = |_| BucketedVegaCurvatureImErrorV14::NonFinite;
         for (b, layout) in self.layouts.iter().enumerate() {
             let mut weighted = Vec::with_capacity(layout.factors.len());
             for &i in &layout.factors {
-                let f = &self.spec.factors[i];
-                let group_net = groups[&(b, f.concentration_group)];
-                let threshold = self.spec.concentration_thresholds[f.concentration_group];
-                let ratio = group_net.abs() / T::from_f64(threshold);
-                let cr = if ratio.val() > 1.0 {
-                    ratio.sqrt()
-                } else {
-                    if ratio.val() == 1.0 {
-                        nondiff = true;
-                    }
-                    T::one()
-                };
-                weighted.push(values[i] * T::from_f64(f.risk_weight) * cr);
+                let w = self.spec.factors[i].risk_weight;
+                let (cr, net) = concentration[self.factor_group[i]];
+                let [vol, vega, scale] = values[i];
+                let weight = T::from_f64(w);
+                let mut ws = margin_cash_product([vol, vega, scale, weight, cr]);
+                if !ws.finite() && !cr.finite() {
+                    // For a tiny group net the concentration Hessian alone
+                    // can overflow. Differentiate v · w · sqrt(net / t) jointly.
+                    let v = margin_cash_product(values[i]);
+                    let t = self.spec.concentration_thresholds
+                        [self.spec.factors[i].concentration_group];
+                    let d = ScaledJetCoeff::from_f64(net.val().sqrt()) * w / t.sqrt();
+                    let cross = d * 0.5 / net.val();
+                    ws = T::lift_jet2_fn(
+                        &[v, net],
+                        (d * v.val()).to_f64(),
+                        |i| if i == 0 { d } else { cross * v.val() },
+                        |i, j| match i + j {
+                            0 => ScaledJetCoeff::ZERO,
+                            1 => cross,
+                            _ => cross * (-0.5) * v.val() / net.val(),
+                        },
+                    );
+                }
+                weighted.push(ws);
             }
-            if weighted.iter().any(|x| !x.finite()) {
+            let sum = net_sensitivities(weighted.iter().copied());
+            if !sum.finite() {
                 return Err(BucketedVegaCurvatureImErrorV14::NonFinite);
             }
-            let zero_active = weighted.iter().any(|x| x.has_nonzero_derivative_lanes());
-            let mut q2 = T::zero();
-            for i in 0..weighted.len() {
-                for j in 0..weighted.len() {
-                    q2 += T::from_f64(within[b][i][j]) * weighted[i] * weighted[j];
-                }
-            }
-            if !q2.finite() {
-                return Err(BucketedVegaCurvatureImErrorV14::NonFinite);
-            }
-            let q2_nonnegative = q2.max_val(T::zero());
-            let kb = if q2_nonnegative.val() == 0.0 {
-                if zero_active || q2_nonnegative.has_nonzero_derivative_lanes() {
-                    nondiff = true;
-                }
-                T::zero()
-            } else {
-                q2_nonnegative.sqrt()
-            };
-            let sum = weighted.iter().copied().fold(T::zero(), |a, x| a + x);
-            let sb = sum.max_val(-kb).min_val(kb);
-            // At a clamp contact compare the complete stored jets, not only
-            // the primal magnitudes.  A one-factor `sum == Kb` identity is
-            // therefore smooth, while a multi-factor contact with differing
-            // first/second lanes is explicitly diagnosed.
-            if (sum.val() == kb.val() && !jets_equal(sum, kb))
-                || (sum.val() == -kb.val() && !jets_equal(sum, -kb))
-            {
-                nondiff = true;
+            let (kb, zero) =
+                crate::sa_cva::norm_v16(&weighted, |i, j| T::from_f64(within[b][i][j]))
+                    .map_err(nonfinite)?;
+            nondiff |= zero
+                && weighted
+                    .iter()
+                    .any(|x| x.val() != 0. || x.has_nonzero_derivative_lanes());
+            // At a clamp contact compare the complete jets. A one-factor
+            // identity is smooth, a competing first or second derivative is not.
+            if sum.val().abs() == kb.val() {
+                let contact = if sum.val() < 0. { -kb } else { kb };
+                nondiff |= (sum - contact).has_nonzero_derivative_lanes();
             }
             k.push(kb);
-            s.push(sb);
+            s.push(sum.max_val(-kb).min_val(kb));
         }
-        let mut total2 = T::zero();
-        for i in 0..k.len() {
-            total2 += k[i] * k[i] - s[i] * s[i];
-            for j in 0..k.len() {
-                total2 += T::from_f64(between[i][j]) * s[i] * s[j];
-            }
-        }
-        if !total2.finite() {
-            return Err(BucketedVegaCurvatureImErrorV14::NonFinite);
-        }
-        let total2_nonnegative = total2.max_val(T::zero());
-        let margin = if total2_nonnegative.val() == 0.0 {
-            if total2_nonnegative.has_nonzero_derivative_lanes() {
-                nondiff = true;
-            }
-            T::zero()
-        } else {
-            total2_nonnegative.sqrt()
-        };
-        if !margin.finite() {
-            return Err(BucketedVegaCurvatureImErrorV14::NonFinite);
-        }
+        let margin = capped_bucket_norm(&k, &s, between).map_err(nonfinite)?;
+        nondiff |= margin.val() == 0. && k.iter().any(|v| v.val() != 0.);
         Ok((margin, k, nondiff))
     }
 
+    /// Adds the supplied `delta_margin` to the two proxy margins. Supply
+    /// a nonnegative amount for gross IM. Signed adjustments are accepted.
     pub fn evaluate<T: SensitivityImScalar>(
         &self,
         delta_margin: T,
@@ -398,7 +350,7 @@ impl CheckedBucketedVegaCurvatureImModel {
                 .enumerate()
                 .map(|(i, f)| {
                     let scale = 0.5 * (1.0_f64).min(14.0 / f.expiry_days);
-                    values[i] * T::from_f64(scale)
+                    [values[i][0], values[i][1], T::from_f64(scale)]
                 })
                 .collect::<Vec<_>>(),
             BucketedCurvatureConventionV14::SymmetricRepricingProxy => {
@@ -416,10 +368,16 @@ impl CheckedBucketedVegaCurvatureImModel {
                         {
                             return Err(BucketedVegaCurvatureImErrorV14::NonFinite);
                         }
-                        Ok(
-                            (x.up_value + x.down_value - T::from_f64(2.0) * x.base_value)
-                                * T::from_f64(0.5),
-                        )
+                        let half = ScaledJetCoeff::from_f64(0.5);
+                        Ok([
+                            T::sum_products(&[
+                                (half, [x.up_value]),
+                                (half, [x.down_value]),
+                                (ScaledJetCoeff::from_f64(-1.), [x.base_value]),
+                            ]),
+                            T::one(),
+                            T::one(),
+                        ])
                     })
                     .collect::<Result<Vec<_>, _>>()?
             }
@@ -430,7 +388,7 @@ impl CheckedBucketedVegaCurvatureImModel {
             &self.spec.curvature_between_bucket_correlations,
         )?;
         nondiff |= curvature_kink;
-        let total = delta_margin + vega_margin + curvature_margin;
+        let total = net_sensitivities([delta_margin, vega_margin, curvature_margin].into_iter());
         if !total.finite() {
             return Err(BucketedVegaCurvatureImErrorV14::NonFinite);
         }

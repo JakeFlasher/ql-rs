@@ -1,4 +1,5 @@
 use crate::TabId;
+use ql_math::scaled_math::mul_ratio;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ScenarioKind {
@@ -117,10 +118,27 @@ impl ConvertibleMarginDeskSnapshot {
     }
 }
 
+fn same_book_amount(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 16. * f64::EPSILON * a.abs().max(b.abs())
+}
+
 impl ConvertibleDeskSnapshot {
+    pub(crate) fn valid_display_labels(&self) -> bool {
+        !self.model.trim().is_empty()
+            && !self.risk_method.trim().is_empty()
+            && [
+                Some(self.model.as_str()),
+                Some(self.risk_method.as_str()),
+                self.governance_action.as_deref(),
+                self.structural_comparison_basis.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .all(|label| !label.contains(char::is_control))
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.model.trim().is_empty()
-            || self.risk_method.trim().is_empty()
+        if !self.valid_display_labels()
             || [
                 self.face_per_unit,
                 self.signed_face_notional,
@@ -144,7 +162,6 @@ impl ConvertibleDeskSnapshot {
         {
             return Err("invalid convertible desk fields");
         }
-        let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * (1.0 + a.abs().max(b.abs()));
         let denominator = if self.net_face_notional == 0.0 {
             self.gross_face_notional
         } else {
@@ -153,13 +170,20 @@ impl ConvertibleDeskSnapshot {
         let dirty = if denominator == 0.0 {
             0.0
         } else {
-            100.0 * (self.total_cash_pv / denominator)
+            mul_ratio(100., self.total_cash_pv, denominator)
         };
-        if !near(
-            self.dirty_price_per_100 - self.clean_price_per_100,
-            self.accrued_interest_per_100,
-        ) || !near(self.dirty_price_per_100, dirty)
-            || (self.gross_face_notional == 0.0 && self.total_cash_pv != 0.0)
+        // A quoted clean price can differ by one rounding. Check the
+        // accrued amount as well when subtraction cancels the clean price.
+        let clean = self.dirty_price_per_100 - self.accrued_interest_per_100;
+        if ((clean - self.clean_price_per_100).abs()
+            > f64::EPSILON * self.clean_price_per_100.abs()
+            && !same_book_amount(
+                self.dirty_price_per_100 - self.clean_price_per_100,
+                self.accrued_interest_per_100,
+            ))
+            || !same_book_amount(self.dirty_price_per_100, dirty)
+            || (self.gross_face_notional == 0.0
+                && (self.total_cash_pv != 0.0 || self.accrued_interest_per_100 != 0.0))
         {
             return Err("inconsistent convertible cash/per-100 normalization");
         }
@@ -167,10 +191,9 @@ impl ConvertibleDeskSnapshot {
             let b = &frontier.book;
             if b.valuation_date != self.as_of
                 || b.currency != self.currency
-                || !near(b.net_face_notional, self.net_face_notional)
-                || !near(b.gross_face_notional, self.gross_face_notional)
-                || !b.total_cash_pv.is_finite()
-                || !near(b.total_cash_pv, self.total_cash_pv)
+                || !same_book_amount(b.net_face_notional, self.net_face_notional)
+                || !same_book_amount(b.gross_face_notional, self.gross_face_notional)
+                || !same_book_amount(b.total_cash_pv, self.total_cash_pv)
             {
                 return Err("frontier report differs from desk book");
             }
@@ -206,14 +229,11 @@ impl ConvertibleDeskSnapshot {
         {
             return Err("netting trade identities do not match the bound book");
         }
-        let near = |a: f64, b: f64| {
-            a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0)
-        };
         if report.gross_face_notional < report.net_face_notional.abs()
             || self.as_of != report.as_of
             || self.currency != report.currency
-            || !near(self.net_face_notional, report.net_face_notional)
-            || !near(self.gross_face_notional, report.gross_face_notional)
+            || !same_book_amount(self.net_face_notional, report.net_face_notional)
+            || !same_book_amount(self.gross_face_notional, report.gross_face_notional)
         {
             return Err("netting XVA does not match snapshot date, currency or book notionals");
         }
@@ -227,11 +247,9 @@ impl ConvertibleDeskSnapshot {
         mut self,
         trades: &[ql_portfolio::ConvertibleNettingSetTradeSpec<'_>],
     ) -> Result<Self, &'static str> {
-        let net: f64 = trades.iter().map(|t| t.signed_face_notional).sum();
-        let gross: f64 = trades.iter().map(|t| t.signed_face_notional.abs()).sum();
+        let (net, gross) = ql_portfolio::ConvertibleNettingSetTradeSpec::face_totals(trades)
+            .map_err(|_| "netting book does not match desk identity/notionals")?;
         if trades.is_empty()
-            || !net.is_finite()
-            || !gross.is_finite()
             || net != self.net_face_notional
             || gross != self.gross_face_notional
             || trades.iter().any(|t| {
@@ -241,21 +259,8 @@ impl ConvertibleDeskSnapshot {
         {
             return Err("netting book does not match desk identity/notionals");
         }
-        self.netting_trade_bindings = Some(std::sync::Arc::new(
-            trades
-                .iter()
-                .map(|t| ql_portfolio::ConvertibleNettingTradeBinding {
-                    trade_id: t.trade_id.into(),
-                    issuer_id: t.issuer_id.into(),
-                    equity_id: t.equity_id.into(),
-                    signed_face_notional: t.signed_face_notional,
-                    contract: t.prepared.contract().clone(),
-                    market: t.prepared.market().clone(),
-                    model: *t.prepared.model(),
-                    payoff: t.payoff.clone(),
-                })
-                .collect(),
-        ));
+        self.netting_trade_bindings =
+            Some(std::sync::Arc::new(trades.iter().map(Into::into).collect()));
         self.netting_set_xva = None;
         self.netting_set_xva_risk = None;
         Ok(self)
@@ -453,7 +458,7 @@ impl ConvertibleDeskSnapshot {
             signed_face_notional,
             net_face_notional: signed_face_notional,
             gross_face_notional: signed_face_notional.abs(),
-            total_cash_pv: dirty_price_per_100 / 100.0 * signed_face_notional,
+            total_cash_pv: mul_ratio(signed_face_notional, dirty_price_per_100, 100.),
             frontier_analysis: None,
             netting_set_xva: None,
             netting_set_xva_risk: None,
@@ -500,9 +505,9 @@ impl ConvertibleDeskSnapshot {
         let dirty = if denominator == 0.0 && cash_pv == 0.0 {
             0.0
         } else {
-            100.0 * (cash_pv / denominator)
+            mul_ratio(100., cash_pv, denominator)
         };
-        let accrued = 100.0 * accrued_cash / face_per_unit.max(f64::MIN_POSITIVE);
+        let accrued = mul_ratio(100., accrued_cash, face_per_unit);
         let mut snapshot = Self::new(
             as_of,
             scenario,
@@ -560,7 +565,7 @@ impl ConvertibleDeskSnapshot {
             if denominator == 0.0 {
                 0.0
             } else {
-                100.0 * (cash / denominator)
+                mul_ratio(100., cash, denominator)
             }
         };
         let mut snapshot = Self::new(
@@ -583,9 +588,17 @@ impl ConvertibleDeskSnapshot {
         }
         snapshot.gross_face_notional = gross_face_notional;
         snapshot.total_cash_pv = total_cash_pv;
+        snapshot.validate()?;
         Ok(snapshot)
     }
 }
+
+pub(crate) const IRS_ROW: &str = "IRS 5Y PayFix";
+pub(crate) const BARRIER_ROW: &str = "EXOT-BAR-DN-OUT-1Y";
+pub(crate) const COMMODITY_ROW: &str = "CMDTY-WTI-SS2F-1Y";
+pub(crate) const LEVY_ROW: &str = "LEVY-VG-COS-1Y";
+pub(crate) const TF_BOND_ROW: &str = "CONV-TF-BOND-3Y";
+pub(crate) const EQUITY_ES_ROW: &str = "Equity Δ ES 97.5% 1d";
 
 macro_rules! define_workstation_frame_data {
     (
@@ -601,6 +614,7 @@ macro_rules! define_workstation_frame_data {
             pub portfolio_warning: Option<&'static str>,
             pub(crate) market: ql_portfolio::MarketSnapshot,
             pub(crate) chart: (ChartMode, std::sync::Arc<crate::BrailleCanvas>),
+            /// Time to build this frame, including chart and cache work, before rendering.
             pub eval_micros: f64,
             pub dag_recomputed_trades: usize,
             pub dag_total_trades: usize,
@@ -609,14 +623,18 @@ macro_rules! define_workstation_frame_data {
             pub intraday_pnl: f64,
             pub(crate) npv_sparkline: String,
             pub eq_delta: f64,
+            /// One-year Heston call PV sensitivity to its initial volatility.
             pub eq_vega: f64,
+            /// Representative 25-delta FX smile call, per unit of spot.
             pub fx_spot_delta: f64,
             pub inflation_par_delta_sum: f64,
             pub cva: f64,
             pub dva: f64,
             pub fva: f64,
             pub mva: f64,
+            /// Illustrative bucket weights with SIMM cross-class aggregation.
             pub simm_initial_margin: f64,
+            /// Calibrated portfolio trade rate buckets, excluding the CDS and CPI overlays.
             pub ir_dv01_buckets: Vec<(String, f64)>,
             pub credit_cs01_buckets: Vec<(String, f64)>,
             pub jump_to_default: f64,
@@ -642,15 +660,19 @@ macro_rules! define_workstation_frame_data {
 
             /// Returns the cached value, or None when the model has no finite mark.
             ///
-            /// Base tabs expose a representative book-level value; specialized tabs
-            /// expose the exact metric computed during [`crate::DeskWorkstation::step_tick`].
+            /// Base tabs expose book measures or representative blotter marks.
+            /// Multi-model tabs combine outputs in different units for telemetry.
             pub fn tab_live_metric(&self, tab: TabId) -> Option<f64> {
+                let mark = |label: &str| {
+                    self.blotter_rows.iter().find(|row| row.0 == label).map(|row| row.1)
+                };
+                let ladder = |buckets: &[(String, f64)]| {
+                    (!buckets.is_empty()).then(|| buckets.iter().map(|(_, value)| *value).sum())
+                };
                 match tab {
                     TabId::Market => Some(self.total_npv),
-                    TabId::Rates => Some(self.ir_dv01_buckets.iter().map(|(_, value)| *value).sum()),
-                    TabId::Credit => {
-                        Some(self.credit_cs01_buckets.iter().map(|(_, value)| *value).sum())
-                    }
+                    TabId::Rates => ladder(&self.ir_dv01_buckets),
+                    TabId::Credit => ladder(&self.credit_cs01_buckets),
                     TabId::Inflation => Some(self.inflation_par_delta_sum),
                     TabId::Fx => Some(self.fx_spot_delta),
                     TabId::Equities => Some(self.eq_delta),
@@ -658,13 +680,13 @@ macro_rules! define_workstation_frame_data {
                     // The exposure engine reports DVA as a positive benefit.
                     TabId::Xva => Some(self.cva - self.dva + self.fva + self.mva),
                     TabId::Portfolio => Some(self.total_npv),
-                    TabId::Exotics => Some(self.vix_parisian_robust_metric),
-                    TabId::Commodities => Some(self.mtmxccs_colva_zabr_weather_enb_metric),
-                    TabId::Levy => Some(self.sinhou_mb_rbergomi_choi_afs_expectile_metric),
-                    TabId::FixedIncome => Some(self.bermudan_sabr_metric),
+                    TabId::Exotics => mark(BARRIER_ROW),
+                    TabId::Commodities => mark(COMMODITY_ROW),
+                    TabId::Levy => mark(LEVY_ROW),
+                    TabId::FixedIncome => mark(TF_BOND_ROW),
                     TabId::MonteCarlo => Some(self.slv_rough_worst_of_metric),
-                    TabId::Analytics => Some(self.frtb_cvar_execution_metric),
-                    TabId::Blotter => self.blotter_rows.first().map(|(_, value, _)| *value),
+                    TabId::Analytics => mark(EQUITY_ES_ROW),
+                    TabId::Blotter => mark(IRS_ROW),
                     $(TabId::$spec_var => Some(self.$field),)*
                 }.filter(|value| value.is_finite())
             }

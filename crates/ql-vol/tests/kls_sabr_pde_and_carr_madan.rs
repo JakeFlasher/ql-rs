@@ -1906,3 +1906,507 @@ fn carr_madan_surface_generic_real_prices_implied_local_vols_and_rollback() {
     }
     drop(guard);
 }
+
+#[test]
+fn carr_madan_checks_both_sets_of_calendar_knots() {
+    // At m = 0.5 the early chord is worth 0.125 and the later knot only 0.05.
+    // The later chord lies above the early quotes at both shared early rays.
+    let surface = CarrMadanSurface::from_call_prices(
+        vec![1., 2.],
+        vec![1., 1.5],
+        vec![0., 1., 2.],
+        vec![vec![1.05, 0.20, 0.05], vec![1.55, 0.63, 0.05]],
+        CarrMadanVolQuoteKind::Normal,
+    )
+    .unwrap();
+    assert!(surface.slices().iter().all(|s| s.arbitrage_free()));
+    assert!(surface.call_price(1., 1.5).unwrap() > surface.call_price(2., 2.).unwrap());
+    assert!(surface.has_calendar_arbitrage());
+    assert_eq!(surface.arbitrage_summary(), ".44\n..4\n");
+
+    // The same issue occurs in shifted units. Scaling the levels cannot
+    // change the diagnostics, including when both forwards are tiny.
+    for scale in [1., 1e-20] {
+        let shifted = CarrMadanSurface::from_call_prices(
+            vec![1., 2.],
+            vec![scale, scale * 1.25],
+            vec![0., scale, scale * 2.],
+            vec![
+                vec![scale, 0.25 * scale, 0.05 * scale],
+                vec![1.25 * scale, 0.55 * scale, 0.05 * scale],
+            ],
+            CarrMadanVolQuoteKind::lognormal(),
+        )
+        .unwrap();
+        assert!(shifted.slices().iter().all(|s| s.arbitrage_free()));
+        assert!(shifted.has_calendar_arbitrage());
+    }
+}
+
+#[test]
+fn carr_madan_rejects_nonfinite_arithmetic_and_restores_tape() {
+    let _guard = TapeScope::guard();
+    let f = TapeScope::with_active(|t| t.input(1.));
+    let c = TapeVar::from_f64;
+    let mark = TapeScope::with_active(|t| t.len());
+    let bad = CarrMadanMarginalProbability::from_call_prices(
+        vec![c(0.), c(f64::from_bits(1))],
+        f,
+        c(1.),
+        vec![f, c(0.)],
+        CarrMadanVolQuoteKind::Normal,
+    );
+    assert!(bad.is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), mark);
+    let slice = CarrMadanMarginalProbability::from_call_prices(
+        vec![0., 1.],
+        0.,
+        1.,
+        vec![f64::MAX, 0.],
+        CarrMadanVolQuoteKind::Normal,
+    )
+    .unwrap();
+    assert!(slice.call_price(-f64::MAX).is_err());
+    let bad = CarrMadanMarginalProbability::from_call_prices(
+        vec![0., 1.],
+        f64::MAX,
+        1.,
+        vec![1., 0.],
+        CarrMadanVolQuoteKind::shifted_lognormal(f64::MAX),
+    );
+    assert!(bad.is_err());
+}
+
+#[test]
+fn carr_madan_spots_intrinsic_and_upper_bound_violations_in_forward_units() {
+    for f in [1., 1e-20] {
+        let s = CarrMadanMarginalProbability::from_call_prices(
+            vec![0., f],
+            f,
+            1.,
+            vec![1.25 * f, f],
+            CarrMadanVolQuoteKind::lognormal(),
+        )
+        .unwrap();
+        assert!(!s.arbitrage_free());
+        assert!(s.call_spread_arbitrage()[0]);
+    }
+    let s = CarrMadanMarginalProbability::from_call_prices(
+        vec![1., 2.],
+        1.,
+        1.,
+        vec![0.1, -0.05],
+        CarrMadanVolQuoteKind::lognormal(),
+    )
+    .unwrap();
+    assert!(s.implied_vol(2.).is_err());
+}
+
+#[test]
+fn kls_correlation_limit_preserves_the_small_exponential_wing() {
+    for rho in [1. - f64::EPSILON, -1. + f64::EPSILON] {
+        let pde = KlsSabrPdeDensity::new(KlsSabrParams {
+            forward: 1.,
+            expiry: 1.,
+            alpha: 0.15,
+            beta: 0.5,
+            nu: 1.,
+            rho,
+            shift: 0.,
+        })
+        .unwrap();
+        for z in [18., 35., 50.] {
+            let z = -rho.signum() * z;
+            let y = 0.075 * ((1. + rho) * z.exp_m1() - (1. - rho) * (-z).exp_m1());
+            assert!((pde.y_of_z(z) / y - 1.).abs() < 1e-14);
+            assert!((pde.z_of_y(y) - z).abs() < 1e-7);
+        }
+    }
+}
+
+#[test]
+fn kls_stiff_grid_conserves_probability_and_mean() {
+    let pde = KlsSabrPdeDensity::try_new(
+        KlsSabrParams {
+            forward: 1.,
+            expiry: 5.,
+            alpha: 2.,
+            beta: 0.,
+            nu: 5.,
+            rho: 0.5,
+            shift: 0.,
+        },
+        KlsSabrGridConfig {
+            z_steps: 28,
+            t_steps: 3,
+            n_std_dev: 5.,
+        },
+    )
+    .unwrap();
+    assert!((pde.total_probability() - 1.).abs() < 1e-11);
+    assert!((pde.numerical_forward() - 1.).abs() < 1e-10);
+    assert!(pde.probability_masses().iter().all(|&q| q >= 0.));
+}
+
+#[test]
+fn carr_madan_rejects_a_flat_positive_tail_but_permits_zero_calls() {
+    // A free vertical spread forces zero mass above the lower strike.
+    for c in [0., 0.1] {
+        let s = CarrMadanMarginalProbability::from_call_prices(
+            vec![1., 2., 3.],
+            1.,
+            1.,
+            vec![0.2, c, c],
+            CarrMadanVolQuoteKind::lognormal(),
+        )
+        .unwrap();
+        assert_eq!(s.arbitrage_free(), c == 0.);
+    }
+}
+
+#[test]
+fn kls_oversized_grids_and_overflowing_shifts_fail_before_work() {
+    for cfg in [
+        KlsSabrGridConfig {
+            z_steps: usize::MAX,
+            ..Default::default()
+        },
+        KlsSabrGridConfig {
+            t_steps: usize::MAX,
+            ..Default::default()
+        },
+    ] {
+        assert!(cfg.validate().is_err());
+    }
+    let params = KlsSabrParams {
+        forward: f64::MAX,
+        expiry: 1.,
+        alpha: 0.15,
+        beta: 0.5,
+        nu: 1.,
+        rho: 0.,
+        shift: f64::MAX,
+    };
+    assert!(params.validate().is_err());
+}
+
+#[test]
+fn carr_madan_preserves_small_terminal_quotes_and_extrapolates_to_intrinsic() {
+    let calls = CarrMadanMarginalProbability::from_call_prices(
+        vec![1., 2., 3.],
+        1.,
+        1.,
+        vec![0.4, 0.1, 1e-50],
+        CarrMadanVolQuoteKind::lognormal(),
+    )
+    .unwrap();
+    assert_eq!(calls.call_price(3.).unwrap(), 1e-50);
+    let iv = calls.implied_vol(3.).unwrap();
+    assert!((black76_undiscounted(1., 3., iv, 1., true) / 1e-50 - 1.).abs() < 1e-10);
+
+    let normal = |prices| {
+        CarrMadanMarginalProbability::from_call_prices(
+            vec![-1., 0., 1.],
+            0.,
+            1.,
+            prices,
+            CarrMadanVolQuoteKind::normal(),
+        )
+        .unwrap()
+    };
+    let put = normal(vec![1.125, 0.25, 0.125]);
+    assert!(put.arbitrage_free());
+    assert_eq!(put.call_price(-3.).unwrap(), 3.);
+    // The first two calls imply equal, positive puts at distinct strikes.
+    assert!(!normal(vec![1.125, 0.125, 0.05]).arbitrage_free());
+}
+
+#[test]
+fn kls_tail_at_the_lower_boundary_excludes_only_its_atom() {
+    let pde = KlsSabrPdeDensity::new(KlsSabrParams {
+        forward: 1.,
+        expiry: 1.,
+        alpha: 1e9,
+        beta: 0.,
+        nu: 0.,
+        rho: 0.,
+        shift: 0.,
+    })
+    .unwrap();
+    let expected = pde.probability_masses().iter().sum::<f64>() + pde.boundary_probs().1;
+    assert!((pde.digital_call_price(pde.f_min(), 1.) / expected - 1.).abs() < 1e-13);
+}
+
+#[test]
+fn kls_stiff_trial_preserves_reverse_and_forward_sensitivities() {
+    fn price<T: Real>(alpha: T) -> T {
+        let c = T::from_f64;
+        let pde = KlsSabrPdeDensity::try_new(
+            KlsSabrParams {
+                forward: c(1.),
+                expiry: c(5.),
+                alpha,
+                beta: c(0.),
+                nu: c(5.),
+                rho: c(0.5),
+                shift: c(0.),
+            },
+            KlsSabrGridConfig {
+                z_steps: 28,
+                t_steps: 3,
+                n_std_dev: 5.,
+            },
+        )
+        .unwrap();
+        pde.call_price(c(1.25), c(1.))
+    }
+    let ad = price(Dual2::<1>::variable(2., 0));
+    let h = 1e-4;
+    assert!((ad.d1[0] - (price(2. + h) - price(2. - h)) / (2. * h)).abs() < 1e-8);
+    assert!(
+        (ad.d2[0][0] - (price(2. + h) - 2. * price(2.) + price(2. - h)) / (h * h)).abs() < 1e-6
+    );
+    let _guard = TapeScope::guard();
+    let a = TapeScope::with_active(|t| t.input(2.));
+    let rev = TapeScope::gradient_from(price(a));
+    assert!((rev.gradient(a) - ad.d1[0]).abs() < 1e-12);
+}
+
+#[test]
+fn displaced_spreads_preserve_the_cash_gap_and_the_forward_cap() {
+    let calls = CarrMadanMarginalProbability::from_implied_vols(
+        vec![0.75, 1., 1.25],
+        1.,
+        1.,
+        &[0.; 3],
+        CarrMadanVolQuoteKind::shifted_lognormal(1e16),
+    )
+    .unwrap();
+    assert_eq!(calls.call_prices(), &[0.25, 0., 0.]);
+    let invalid = CarrMadanMarginalProbability::from_call_prices(
+        vec![1e12, 2e12],
+        1.,
+        1.,
+        vec![1.1, 1.],
+        CarrMadanVolQuoteKind::lognormal(),
+    )
+    .unwrap();
+    assert!(!invalid.arbitrage_free());
+}
+
+#[test]
+fn kls_inverse_preserves_small_survival_probabilities_and_quantile_risk() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let pde = KlsSabrPdeDensity::try_new(
+        KlsSabrParams {
+            forward: c(1.),
+            expiry: c(1.),
+            alpha: c(0.2),
+            beta: c(1.),
+            rho: c(0.),
+            nu: c(0.),
+            shift: c(0.),
+        },
+        KlsSabrGridConfig {
+            z_steps: 102,
+            t_steps: 60,
+            n_std_dev: 12.,
+        },
+    )
+    .unwrap();
+    assert!(pde.boundary_probs().1.val < f64::EPSILON * 0.5);
+    for p in [0.12, 0.78, 1. - 1e-10, 1. - 1e-14, 1_f64.next_down()] {
+        let q = pde.inverse_cdf(J::variable(p, 0));
+        assert!(q.val < pde.f_max().val);
+        let digital = pde.digital_call_price(q, c(1.));
+        assert_close(digital.val / (1. - p), 1., 1e-11, "survival");
+        assert_close(digital.d1[0], -1., 1e-11, "inverse CDF slope");
+        assert_close(
+            pde.density(q).val * q.d1[0],
+            1.,
+            1e-11,
+            "density times quantile derivative",
+        );
+    }
+}
+
+#[test]
+fn kls_lower_atom_vanilla_delta_matches_the_strict_digital() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let pde = KlsSabrPdeDensity::try_new(
+        KlsSabrParams {
+            forward: c(-0.01),
+            expiry: c(2.),
+            alpha: c(0.15),
+            beta: c(0.5),
+            rho: c(0.),
+            nu: c(0.),
+            shift: c(0.03),
+        },
+        KlsSabrGridConfig {
+            z_steps: 42,
+            t_steps: 12,
+            n_std_dev: 5.,
+        },
+    )
+    .unwrap();
+    let k = J::variable(pde.f_min().val, 0);
+    let atom = pde.boundary_probs().0.val;
+    let call = pde.call_price(k, c(1.));
+    let put = pde.put_price(k, c(1.));
+    assert!(atom > 0.3);
+    assert_close(
+        call.d1[0],
+        -pde.digital_call_price(k, c(1.)).val,
+        1e-13,
+        "strike right derivative",
+    );
+    assert_close(put.d1[0], atom, 1e-13, "inclusive put");
+    assert_close(call.d1[0] - put.d1[0], -1., 1e-13, "parity slope");
+    let h = 1e-8;
+    let right = (-3. * call.val + 4. * pde.call_price(c(k.val + h), c(1.)).val
+        - pde.call_price(c(k.val + 2. * h), c(1.)).val)
+        / (2. * h);
+    assert_close(right, call.d1[0], 2e-8, "one-sided slope");
+}
+
+#[test]
+fn shifted_surface_keeps_distinct_strikes_even_when_shifted_levels_round_together() {
+    let kind = CarrMadanVolQuoteKind::shifted_lognormal(1e16);
+    let s = CarrMadanSurface::from_implied_vols(
+        vec![1., 2.],
+        vec![0., 0.],
+        vec![-0.25, 0., 0.25],
+        &[vec![1e-16; 3], vec![1e-16; 3]],
+        kind,
+    )
+    .unwrap();
+    for (i, k) in [-0.25, 0., 0.25].into_iter().enumerate() {
+        let prices: Vec<_> = s.slices().iter().map(|row| row.call_prices()[i]).collect();
+        for row in s.slices() {
+            assert_close(
+                row.implied_vol(k).unwrap() * 1e16,
+                1.,
+                1e-13,
+                "marginal inverse",
+            );
+            assert_close(
+                s.implied_vol(row.expiry(), k).unwrap() * 1e16,
+                1.,
+                1e-13,
+                "surface inverse",
+            );
+        }
+        assert_close(
+            s.call_price(1.5, k).unwrap(),
+            (prices[0] + prices[1]) * 0.5,
+            1e-14,
+            "ray interpolation",
+        );
+        assert_close(
+            s.call_price(0.5, k).unwrap(),
+            (prices[0] + (-k).max(0.)) * 0.5,
+            1e-14,
+            "short-end mixture",
+        );
+    }
+}
+
+#[test]
+fn kls_quantile_stays_monotone_between_the_two_tails() {
+    let pde = KlsSabrPdeDensity::try_new(
+        KlsSabrParams {
+            forward: 1.,
+            expiry: 1.,
+            alpha: 0.2,
+            beta: 1.,
+            nu: 0.,
+            rho: 0.,
+            shift: 0.,
+        },
+        KlsSabrGridConfig {
+            n_std_dev: 9.,
+            z_steps: 202,
+            t_steps: 200,
+        },
+    )
+    .unwrap();
+    let left = pde.inverse_cdf(0.5);
+    assert!(pde.inverse_cdf(0.5_f64.next_up()) >= left);
+}
+
+#[test]
+fn carr_madan_checks_the_first_spread_even_below_a_tiny_strike() {
+    for k in [1e-10, 1e-12, 1e-14] {
+        let fit = |c| {
+            CarrMadanMarginalProbability::from_call_prices(
+                vec![k, 1., 2.],
+                1.,
+                1.,
+                vec![c, 0.125, 0.],
+                CarrMadanVolQuoteKind::lognormal(),
+            )
+            .unwrap()
+        };
+        let valid = fit(1. - k);
+        assert!(valid.arbitrage_free());
+        assert_eq!(valid.call_price(k * 0.5).unwrap(), 1. - k * 0.5);
+        // First slope -1/4, second about -7/8: an arbitrage at the first interior knot.
+        assert!(!fit(1. - k * 0.25).arbitrage_free());
+    }
+}
+
+#[test]
+fn carr_madan_normal_dupire_preserves_the_volatility_unit() {
+    let price = |scale| {
+        let strikes = vec![-0.2 * scale, 0., 0.2 * scale];
+        let vols = vec![0.4 * scale; 3];
+        let mat = CarrMadanSurface::from_implied_vols(
+            vec![1.],
+            vec![0.],
+            strikes,
+            &[vols],
+            CarrMadanVolQuoteKind::normal(),
+        )
+        .unwrap();
+        mat.local_vol(1., 0.).unwrap() / scale
+    };
+    for scale in [1e-180, 1e180] {
+        assert_close(price(scale), price(1.), 1e-13, "normal volatility");
+    }
+}
+
+#[test]
+fn kls_survival_is_conditioned_on_the_small_continuous_tail_after_absorption() {
+    let law = KlsSabrPdeDensity::try_new(
+        KlsSabrParams {
+            forward: 1.,
+            expiry: 5.,
+            alpha: 1.,
+            beta: 0.6,
+            nu: 5.,
+            rho: 0.95,
+            shift: 0.,
+        },
+        KlsSabrGridConfig {
+            z_steps: 28,
+            t_steps: 3,
+            n_std_dev: 5.,
+        },
+    )
+    .unwrap();
+    let (left, right) = law.boundary_probs();
+    assert!(left > 0.999999);
+    for p in [1. - 2.4e-9, 1. - 2.2e-9, 1. - 2e-9] {
+        assert!(p > left && 1. - p > right);
+        let x = law.inverse_cdf(p);
+        assert_close(
+            law.digital_call_price(x, 1.) / (1. - p),
+            1.,
+            1e-12,
+            "small tail after absorption",
+        );
+    }
+}

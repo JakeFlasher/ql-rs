@@ -505,6 +505,138 @@ fn compounded_fixed_dated_ois_and_helper_match_quantlib_156c70e_di_pre_and_all_c
 }
 
 #[test]
+fn daily_basis_and_ibor_substitute_share_cash_and_par_spreads_at_settlement() {
+    use ql_instruments::{
+        DatedOvernightBasisSwap, DatedOvernightBasisSwapTerms, DatedOvernightIborBasisSwap,
+        DatedOvernightIborBasisSwapTerms,
+    };
+    let start = d(2025, 1, 7);
+    let end = d(2025, 1, 9);
+    let cal = Arc::new(BitsetCalendar::target());
+    let tenor = Period::Days(2);
+    let schedule = ScheduleBuilder::new(start, end, tenor, cal.clone())
+        .try_build()
+        .unwrap();
+    let payment = SwapPayment {
+        calendar: &cal,
+        convention: Following,
+        lag_business_days: 0,
+    };
+    let dc = DayCounter::Act360;
+    let on = Arc::new(RateIndex::estr());
+    let ibor = Arc::new(RateIndex::euribor(Period::Months(3)).unwrap());
+    let daily = OvernightConvention {
+        daily_spread: true,
+        ..Default::default()
+    };
+    let mixed = DatedOvernightIborBasisSwap::from_schedules(
+        &schedule,
+        &schedule,
+        DatedOvernightIborBasisSwapTerms {
+            side: SwapType::Payer,
+            notional: 360.,
+            overnight_index: on.clone(),
+            ibor_index: ibor.clone(),
+            overnight_tenor: tenor,
+            ibor_tenor: tenor,
+            overnight_clock: dc.clone(),
+            ibor_clock: dc.clone(),
+            overnight_payment: payment,
+            ibor_payment: payment,
+            overnight_convention: daily,
+            ibor_convention: Default::default(),
+        },
+    )
+    .unwrap();
+    let pair = DatedOvernightBasisSwap::from_schedules(
+        &schedule,
+        &schedule,
+        DatedOvernightBasisSwapTerms {
+            side: SwapType::Receiver,
+            notional: 360.,
+            base_index: on.clone(),
+            other_index: on.clone(),
+            base_tenor: tenor,
+            other_tenor: tenor,
+            base_clock: dc.clone(),
+            other_clock: dc.clone(),
+            base_payment: payment,
+            other_payment: payment,
+            base_convention: daily,
+            other_convention: OvernightConvention {
+                averaging: OvernightAveraging::Arithmetic,
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    let index = IndexFixings::try_new(&on, vec![(start, 0.03), (start.add_days(1), 0.07)]).unwrap();
+    let term =
+        IndexFixings::try_new(&ibor, vec![(mixed.ibor_leg()[0].fixing_date(), 0.05)]).unwrap();
+    let flat = FlatForwardCurve::new(end, 0.04);
+    let market = IndexMarket {
+        as_of: end,
+        history: &index,
+        policy: FixingPolicy::default(),
+        forward: &flat,
+        curve_clock: &dc,
+    };
+    let term_market = IndexMarket {
+        history: &term,
+        ..market
+    };
+    let dates = SwapValuationDates {
+        include_settlement_payments: true,
+        ..SwapValuationDates::at(end)
+    };
+    let price = |s, u| {
+        mixed
+            .price_full(&market, &term_market, &flat, &dc, dates, 1.2, s, -0.8, u)
+            .unwrap()
+    };
+    let (a, b) = (0.005, -0.002);
+    let v = price(a, b);
+    let w = pair
+        .price_full(&market, &market, &flat, &dc, dates, 1.2, a, -0.8, b)
+        .unwrap();
+    let expected_daily = 1.2 * (0.03 + a + 0.07 + a + (0.03 + a) * (0.07 + a) / 360.);
+    close(v.overnight_leg_npv, -expected_daily, 1e-14);
+    close(v.ibor_leg_npv, (-0.8 * 0.05 + b) * 2., 1e-14);
+    close(v.npv, -w.npv, 1e-14);
+    close(
+        v.fair_overnight_spread.unwrap(),
+        w.fair_base_spread.unwrap(),
+        1e-14,
+    );
+    close(
+        v.fair_ibor_spread.unwrap(),
+        w.fair_other_spread.unwrap(),
+        1e-14,
+    );
+    close(price(w.fair_base_spread.unwrap(), b).npv, 0., 1e-13);
+    close(price(a, w.fair_other_spread.unwrap()).npv, 0., 1e-13);
+    let expired = pair
+        .price(
+            &market,
+            &market,
+            &flat,
+            &dc,
+            SwapValuationDates::at(end),
+            a,
+            b,
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            expired.npv,
+            expired.fair_base_spread,
+            expired.fair_other_spread
+        ),
+        (0., None, None)
+    );
+}
+
+#[test]
 fn ibor_ibor_basis_swap_and_helper_match_quantlib_156c70e_and_all_three_targets() {
     let today = d(2024, 6, 18);
     let cal = Arc::new(BitsetCalendar::us_government_bond());
@@ -1334,4 +1466,98 @@ fn arithmetic_ois_multiple_resets_and_funding_helpers_match_quantlib_156c70e() {
         ),
         Err(DatedBasisSwapError::InvalidTerms)
     ));
+}
+
+#[test]
+fn funding_principal_exchanges_retain_tiny_signed_discount_margins_and_risk() {
+    let a = d(2024, 6, 18);
+    let b = d(2024, 6, 20);
+    let calendar = Arc::new(BitsetCalendar::weekend_only());
+    let dc = DayCounter::Act360;
+    let index = Arc::new(RateIndex::overnight("ON", calendar.clone(), 0, 0, dc.clone()).unwrap());
+    let history = IndexFixings::empty(&index);
+    let helper = DatedOvernightIndexedFundingRateHelper::from_dates(
+        a,
+        0.,
+        a,
+        b,
+        calendar,
+        Following,
+        false,
+        index,
+        history,
+        FixingPolicy::default(),
+        Arc::new(FlatForwardCurve::new(a, 0.)),
+        dc.clone(),
+        dc.clone(),
+        Period::Months(1),
+        dc,
+        0,
+        Zero,
+        FundingPillarChoice::LastRelevantDate,
+    )
+    .unwrap();
+    let t = 2. / 360.;
+    for r in [-1e-20, 1e-20] {
+        let q = helper
+            .implied_quote(&FlatForwardCurve::new(a, Dual2::<1>::variable(r, 0)))
+            .unwrap();
+        // D(a)/D(b) = exp(r t), and the projected overnight return is zero.
+        close(q.val, (r * t).exp_m1() / t, 1e-35);
+        close(q.d1[0], (r * t).exp(), 2e-15);
+        close(q.d2[0][0], t * (r * t).exp(), 2e-17);
+    }
+}
+
+#[test]
+fn funding_principal_nets_before_an_overflowing_gross_repayment() {
+    use ql_instruments::DatedOvernightIndexedFundingSwap;
+    let as_of = d(2024, 6, 17);
+    let a = as_of.add_days(1);
+    let b = d(2024, 12, 18);
+    let calendar = Arc::new(BitsetCalendar::weekend_only());
+    let dc = DayCounter::Act360;
+    let tenor = Period::Months(6);
+    let schedule = ScheduleBuilder::new(a, b, tenor, calendar.clone())
+        .try_build()
+        .unwrap();
+    let index = Arc::new(RateIndex::overnight("ON", calendar.clone(), 0, 0, dc.clone()).unwrap());
+    let history = IndexFixings::empty(&index);
+    let notional = 1.79e308;
+    let swap = DatedOvernightIndexedFundingSwap::from_schedule(
+        &schedule,
+        notional,
+        index,
+        tenor,
+        dc.clone(),
+        SwapPayment {
+            calendar: &calendar,
+            convention: Following,
+            lag_business_days: 0,
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let market = IndexMarket {
+        as_of,
+        history: &history,
+        policy: FixingPolicy::default(),
+        forward: &FlatForwardCurve::new(as_of, 0.),
+        curve_clock: &dc,
+    };
+    let curve = FlatForwardCurve::new(as_of, -0.03);
+    let mark = swap
+        .price(&market, &curve, &dc, SwapValuationDates::at(as_of), 0., 0.)
+        .unwrap();
+    let tau = f64::from(b - a) / 360.;
+    close(
+        mark.exchange_leg_npv / notional,
+        -(0.03f64 / 360.).exp() * (0.03 * tau).exp_m1(),
+        3e-16,
+    );
+    close(
+        mark.fair_margin.unwrap(),
+        (-0.03 * tau).exp_m1() / tau,
+        5e-16,
+    );
 }

@@ -2,10 +2,27 @@
 
 use super::super::common::all_finite;
 use super::super::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use ql_ad::ScaledJetCoeff;
+use ql_math::scaled_math::{mul_ratio, scaled_exp, scaled_exp_m1, scaled_sqrt};
 use serde::{Deserialize, Serialize};
 
+// Selling a fraction of pledged inventory destroys the same fraction
+// of remaining quota. Exhaust inventory if even a full sale cannot cure.
+fn liquidation(shortfall: f64, inventory: f64, market_value: f64, quota: f64) -> f64 {
+    let available = market_value - quota;
+    if shortfall <= 0. {
+        0.
+    } else if shortfall >= available {
+        inventory
+    } else {
+        mul_ratio(inventory, shortfall, available)
+    }
+}
+
 /// Specification for Chinese convertible bond rating downgrade, CSDC repo
-/// haircut, and forced de-leveraging impact.
+/// haircut, and forced de-leveraging impact. Supply published factors
+/// as financing quota per unit of face, as defined in the SSE general
+/// pledged repo guideline no. 2.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CbRepoDeleveragingSpec {
     /// Outstanding CB par amount (RMB, `> 0`).
@@ -52,7 +69,8 @@ pub struct CbRepoDeleveragingReport {
     pub post_downgrade_repo_capacity_rmb: f64,
     /// Aggregate repo collateral margin shortfall (RMB).
     pub aggregate_repo_margin_shortfall_rmb: f64,
-    /// Uncovered shortfall raised by forced CB liquidation (RMB).
+    /// Gross sale at the post-credit mark, capped at pledged inventory
+    /// (RMB). A funding deficiency may remain even after full liquidation.
     pub forced_deleveraging_sell_notional_rmb: f64,
     /// Fundamental credit-spread price drop (bps).
     pub fundamental_price_drop_bps: f64,
@@ -64,8 +82,10 @@ pub struct CbRepoDeleveragingReport {
     pub total_downgrade_drawdown_pct: f64,
 }
 
-/// Evaluate the feedback loop between a rating downgrade, a CSDC repo haircut,
-/// and forced convertible-bond deleveraging.
+/// Size liquidation at the fundamental mark after a rating downgrade.
+/// Assume interim funding permits de-pledging before sale. Sale proceeds
+/// repay debt while released face loses its financing quota. Apply the
+/// resulting market impact once, with no second margin call.
 pub fn evaluate_cb_repo_haircut_and_deleveraging_spiral(
     spec: &CbRepoDeleveragingSpec,
 ) -> Result<CbRepoDeleveragingReport, crate::errors::CbPricingError> {
@@ -112,36 +132,41 @@ pub fn evaluate_cb_repo_haircut_and_deleveraging_spiral(
         ));
     }
 
-    let pledged_par_rmb = spec.outstanding_par_rmb * spec.repo_pledged_par_share;
-    let initial_pledged_market_value_rmb = pledged_par_rmb * (spec.initial_clean_price_100 / 100.0);
+    let wide = ScaledJetCoeff::from_f64;
+    let pledged = wide(spec.outstanding_par_rmb) * spec.repo_pledged_par_share;
+    let initial_value = pledged * spec.initial_clean_price_100 / 100.;
+    let initial_pledged_market_value_rmb = initial_value.to_f64();
     let initial_repo_borrowing_capacity_rmb =
-        initial_pledged_market_value_rmb * spec.initial_csdc_conversion_factor;
+        (pledged * spec.initial_csdc_conversion_factor).to_f64();
     let active_repo_debt_rmb =
         initial_repo_borrowing_capacity_rmb * spec.pledged_account_utilization_ratio;
-    let fundamental_return_shock =
-        -spec.credit_spread_duration * (1e-4 * spec.downgrade_credit_spread_widening_bps);
+    let shock =
+        -wide(spec.credit_spread_duration) * spec.downgrade_credit_spread_widening_bps / 10_000.;
+    let factor = scaled_exp(shock);
     let fundamental_post_downgrade_clean_price_100 =
-        spec.initial_clean_price_100 * fundamental_return_shock.exp();
-    let fundamental_price_drop_bps = 10_000.0
-        * (1.0 - fundamental_post_downgrade_clean_price_100 / spec.initial_clean_price_100);
-    let post_downgrade_repo_capacity_rmb = pledged_par_rmb
-        * (fundamental_post_downgrade_clean_price_100 / 100.0)
-        * spec.post_downgrade_csdc_conversion_factor;
+        (factor * spec.initial_clean_price_100).to_f64();
+    let fundamental_price_drop_bps = (-scaled_exp_m1(shock) * 10_000.).to_f64();
+    let post_downgrade_repo_capacity_rmb =
+        (pledged * spec.post_downgrade_csdc_conversion_factor).to_f64();
     let aggregate_repo_margin_shortfall_rmb =
-        (active_repo_debt_rmb - post_downgrade_repo_capacity_rmb).max(0.0);
-    let forced_deleveraging_sell_notional_rmb =
-        aggregate_repo_margin_shortfall_rmb * (1.0 - spec.external_cash_buffer_coverage_ratio);
-    let stressed_adv_rmb =
-        spec.average_daily_turnover_rmb * spec.post_downgrade_liquidity_retention;
-    let forced_deleveraging_impact_bps = 10_000.0
+        (active_repo_debt_rmb - post_downgrade_repo_capacity_rmb).max(0.);
+    let uncovered =
+        aggregate_repo_margin_shortfall_rmb * (1. - spec.external_cash_buffer_coverage_ratio);
+    let market_value = (initial_value * factor).to_f64();
+    let forced_deleveraging_sell_notional_rmb = liquidation(
+        uncovered,
+        market_value,
+        market_value,
+        post_downgrade_repo_capacity_rmb,
+    );
+    let adv = wide(spec.average_daily_turnover_rmb) * spec.post_downgrade_liquidity_retention;
+    let impact = scaled_sqrt(wide(forced_deleveraging_sell_notional_rmb) / adv)
         * spec.impact_coeff
-        * spec.daily_volatility
-        * (forced_deleveraging_sell_notional_rmb / stressed_adv_rmb).sqrt();
+        * spec.daily_volatility;
+    let forced_deleveraging_impact_bps = (impact * 10_000.).to_f64();
     let equilibrium_stressed_clean_price_100 =
-        fundamental_post_downgrade_clean_price_100 * (-1e-4 * forced_deleveraging_impact_bps).exp();
-    let total_downgrade_drawdown_pct = (spec.initial_clean_price_100
-        - equilibrium_stressed_clean_price_100)
-        / spec.initial_clean_price_100;
+        (scaled_exp(shock - impact) * spec.initial_clean_price_100).to_f64();
+    let total_downgrade_drawdown_pct = (-scaled_exp_m1(shock - impact)).to_f64();
     let report = CbRepoDeleveragingReport {
         initial_pledged_market_value_rmb,
         initial_repo_borrowing_capacity_rmb,
@@ -176,6 +201,9 @@ pub fn evaluate_cb_repo_haircut_and_deleveraging_spiral(
     Ok(report)
 }
 
+/// Financing ratios are fractions of market value. For a face-based
+/// factor use `100 * factor / price_per_100`. A sale assumes the position
+/// can first be released from pledge.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CbExchangeRepoStandardBondHaircutSpec {
     pub cb_holding_par_million_yuan: f64,
@@ -239,7 +267,7 @@ pub fn evaluate_cb_exchange_repo_standard_bond_conversion_ratio_and_haircut_shoc
         * spec.utilization_fraction_of_standard_bond_quota)
         .min(max_mandate_borrowing);
     let net_equity_million_yuan =
-        (initial_market_value_million_yuan - repo_borrowing_balance_million_yuan).max(1e-6);
+        initial_market_value_million_yuan - repo_borrowing_balance_million_yuan;
     let effective_portfolio_leverage_multiplier =
         initial_market_value_million_yuan / net_equity_million_yuan;
     let levered_net_annual_carry_yield_rate = spec.cb_expected_annual_carry_yield_rate
@@ -250,11 +278,12 @@ pub fn evaluate_cb_exchange_repo_standard_bond_conversion_ratio_and_haircut_shoc
     let standard_bond_deficit_shortfall_million_yuan = (repo_borrowing_balance_million_yuan
         - post_shock_standard_bond_quota_million_yuan)
         .max(0.0);
-    let cash_freed_per_par_sold = (spec.cb_clean_price_per_100 / 100.0)
-        * (1.0 - spec.shocked_standard_bond_conversion_ratio).max(0.05);
-    let forced_cb_liquidation_par_to_cure_deficit_million_yuan =
-        (standard_bond_deficit_shortfall_million_yuan / cash_freed_per_par_sold)
-            .min(spec.cb_holding_par_million_yuan);
+    let forced_cb_liquidation_par_to_cure_deficit_million_yuan = liquidation(
+        standard_bond_deficit_shortfall_million_yuan,
+        spec.cb_holding_par_million_yuan,
+        initial_market_value_million_yuan,
+        post_shock_standard_bond_quota_million_yuan,
+    );
     let is_standard_bond_deficit_triggered = standard_bond_deficit_shortfall_million_yuan > 0.0;
 
     let report = CbExchangeRepoStandardBondHaircutReport {
@@ -402,6 +431,9 @@ pub fn evaluate_cb_rating_downgrade_repo_ineligibility_and_forced_selling_cliff(
     Ok(report)
 }
 
+/// Financing ratios are fractions of market value. For a face-based
+/// factor use `100 * factor / price_per_100`. A sale assumes the position
+/// can first be released from pledge.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CbCsdcStandardBondRepoHaircutSpec {
     pub held_cb_par_million_yuan: f64,
@@ -420,6 +452,8 @@ pub struct CbCsdcStandardBondRepoHaircutReport {
     pub post_shock_standard_bond_quota_million_yuan: f64,
     pub standard_bond_collateral_deficit_million_yuan: f64,
     pub unbuffered_margin_shortfall_million_yuan: f64,
+    /// Gross sale capped at the post-shock market value. Any residual
+    /// deficit still requires outside support.
     pub forced_cb_liquidation_market_value_million_yuan: f64,
     pub liquidation_share_of_daily_turnover: f64,
     pub estimated_fire_sale_price_impact_bps: f64,
@@ -458,9 +492,9 @@ pub fn evaluate_cb_csdc_standard_bond_repo_haircut_and_deleveraging(
     let pre_shock_standard_bond_quota_million_yuan = spec.held_cb_par_million_yuan
         * (spec.pre_shock_cb_price_yuan / 100.0)
         * spec.pre_shock_csdc_conversion_factor;
-    let post_shock_standard_bond_quota_million_yuan = spec.held_cb_par_million_yuan
-        * (spec.post_shock_cb_price_yuan / 100.0)
-        * spec.post_shock_csdc_conversion_factor;
+    let post_market_value = spec.held_cb_par_million_yuan * (spec.post_shock_cb_price_yuan / 100.);
+    let post_shock_standard_bond_quota_million_yuan =
+        post_market_value * spec.post_shock_csdc_conversion_factor;
     let standard_bond_collateral_deficit_million_yuan = (spec
         .outstanding_repo_borrowing_million_yuan
         - post_shock_standard_bond_quota_million_yuan)
@@ -468,10 +502,12 @@ pub fn evaluate_cb_csdc_standard_bond_repo_haircut_and_deleveraging(
     let unbuffered_margin_shortfall_million_yuan = (standard_bond_collateral_deficit_million_yuan
         - spec.available_cash_margin_buffer_million_yuan)
         .max(0.0);
-    let effective_cash_release_per_yuan_sold =
-        (1.0 - spec.post_shock_csdc_conversion_factor).max(0.10);
-    let forced_cb_liquidation_market_value_million_yuan =
-        unbuffered_margin_shortfall_million_yuan / effective_cash_release_per_yuan_sold;
+    let forced_cb_liquidation_market_value_million_yuan = liquidation(
+        unbuffered_margin_shortfall_million_yuan,
+        post_market_value,
+        post_market_value,
+        post_shock_standard_bond_quota_million_yuan,
+    );
     let liquidation_share_of_daily_turnover =
         forced_cb_liquidation_market_value_million_yuan / spec.daily_market_turnover_million_yuan;
     let estimated_fire_sale_price_impact_bps = 150.0 * liquidation_share_of_daily_turnover.sqrt();
@@ -1037,6 +1073,8 @@ pub struct CbProgrammaticOrderReportingAndHighFrequencyFeeTierSpec {
     pub is_programmatic_account_pre_reported: bool,
     pub peak_orders_and_cancels_per_second: f64,
     pub daily_total_orders_and_cancels: f64,
+    /// Fraction of combined messages modeled as nonexecuting. Remaining
+    /// messages each contribute one trade to the turnover estimate.
     pub cancel_to_order_ratio: f64,
     pub average_executed_trade_notional_yuan: f64,
     pub gross_intraday_t0_alpha_bps: f64,
@@ -1592,12 +1630,19 @@ pub fn evaluate_cb_pledged_bond_tri_party_basket_repo_and_cross_rating_substitut
     Ok(report)
 }
 
-/// Supplied swap-facility funding and buyback re-lending support assumptions.
+/// Supplied swap and buyback assumptions. The fee applies to gross
+/// collateral and funding to the haircut-adjusted amount. Price support
+/// includes one year of positive funding savings on the full dirty price.
+/// The leverage figure assumes repeated reinvestment at a constant haircut.
+/// These are scenario assumptions, separate from facility eligibility.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CbPbocSfisfSwapAndBuybackRelendingSupportSpec {
     pub current_cb_dirty_price_per_100: f64,
     pub current_conversion_parity_per_100: f64,
     pub current_cb_bond_floor_per_100: f64,
+    /// Price sensitivity to one unit of conversion parity. The context
+    /// bridge uses the clipped engine delta as a proxy or 0.50 if absent.
+    /// Supply a parity-normalized delta for a direct sensitivity estimate.
     pub cb_effective_delta: f64,
     pub sfisf_pledge_haircut_ratio: f64,
     pub pboc_sfisf_swap_fee_rate: f64,

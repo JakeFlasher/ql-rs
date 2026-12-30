@@ -7,7 +7,8 @@ use crate::{
     AffineCdsConvention, AffineCdsError, AffineCondition, AffineSurvivalError, CirIntensity,
     DatedAffineSurvival, DatedCds, IsdaDiscount, ProtectionSide,
     affine_default_cash::{
-        AffineDefaultCash, CashError, affine_default_cash_segment, affine_discount_segment,
+        AffineCashClock, AffineDefaultCash, CashError, affine_default_cash_segment,
+        affine_discount_segment,
     },
     price_dated_affine_cds,
 };
@@ -214,7 +215,8 @@ struct Bounds {
     pay: f64,
     variation: f64,
     slope_variation: f64,
-    loading: f64,
+    min_loading: f64,
+    max_loading: f64,
     earliest: f64,
     monotone: bool,
     initial_variation: f64,
@@ -222,10 +224,11 @@ struct Bounds {
 }
 impl Bounds {
     fn variation_on(&self, lo: f64, width: f64, n: i32, spread: bool, weight: f64) -> f64 {
+        // Maximize B^n exp(−lo B) on the support of the survival loadings.
         let b = if lo > 0. {
-            self.loading.min(n as f64 / lo)
+            self.max_loading.min((n as f64 / lo).max(self.min_loading))
         } else {
-            self.loading
+            self.max_loading
         };
         let tv = if spread {
             self.slope_variation
@@ -322,7 +325,7 @@ fn bounds(
     // payment bounds the signed survival coefficients by |w(a)|+|w(b)|+TV(w).
     let slope_tv = (3. * max_df + var) * fractions + max_df * (fractions + rebate);
     let loss_tv = count * loss * (2. * max_df + var);
-    let p = law.exercise_prior(e, e, AffineCondition::State(0.))?.0;
+    let p = law.exercise_prior(e, e, 0., AffineCondition::State(0.))?.0;
     let survival_end = match convention {
         AffineCdsConvention::Contract {
             premium_entitlement: crate::CdsPremiumEntitlement::PaymentDate,
@@ -333,15 +336,23 @@ fn bounds(
         }
         _ => cds.maturity(),
     };
-    let u = law.operational_span(e, years(law.reference_date(), survival_end))?;
-    let loading = ql_math::cir_riccati(p.kappa, p.sigma, u)
-        .map_err(AffineSurvivalError::from)?
-        .b;
+    let loading = |day| -> Result<f64> {
+        let u = law.operational_span_over(e, years(law.reference_date(), day), years(ep, day))?;
+        Ok(ql_math::cir_riccati(p.kappa, p.sigma, u)
+            .map_err(AffineSurvivalError::from)?
+            .b)
+    };
+    // CIR B is increasing. Even under ISDA no state-dependent payment
+    // uses survival before the day preceding protection start. Upfront
+    // and rebate are constant in the exercise state.
+    let first = cds.protection_start().add_days(-1);
+    let min_loading = if first > ep { loading(first)? } else { 0. };
+    let max_loading = loading(survival_end)?;
     let pay =
         finite((n * max_df * (loss + k * (2. * fractions + rebate) + o.upfront.abs())).to_f64())?;
     // Variation of the realized payoff before the first future event: only
     // default payment/elapsed accrual can move. A gap before protection pays neither.
-    let gap = cds.protection_start() > ep.add_days(1);
+    let gap = first > ep;
     let slope = affine_discount_segment(d, 0.)?.1.abs();
     let time_var = if gap {
         0.
@@ -375,7 +386,8 @@ fn bounds(
         pay,
         variation: finite((n * (loss_tv + k * slope_tv)).to_f64())?,
         slope_variation: finite((n * slope_tv).to_f64())?,
-        loading,
+        min_loading,
+        max_loading,
         earliest,
         monotone,
         initial_variation: time_var,
@@ -386,12 +398,13 @@ fn bounds(
 fn fep(
     cds: &DatedAffineSurvival<f64>,
     d: &IsdaDiscount,
-    s: f64,
-    e: f64,
     cond: AffineCondition<f64>,
     o: &DatedAffineCdsOption,
 ) -> Result<f64> {
-    if o.pre_exercise == CdsOptionDefault::Knockout || s == e || o.recovery == 1. {
+    if o.pre_exercise == CdsOptionDefault::Knockout
+        || d.reference_date() == o.exercise
+        || o.recovery == 1.
+    {
         return Ok(0.);
     }
     let n = Wide::from_f64(o.notional);
@@ -401,29 +414,20 @@ fn fep(
             .interval_dates(d.reference_date(), d.reference_date(), o.exercise, cond)?
             .discounted_mass(df, 1. - o.recovery, n)?);
     }
-    let mut cuts: Vec<_> = d
-        .knots()
-        .iter()
-        .map(|&x| s + x)
-        .chain(cds.knot_times().iter().copied())
-        .filter(|&x| s < x && x < e)
-        .collect();
-    cuts.sort_by(f64::total_cmp);
-    cuts.dedup();
-    cuts.push(e);
-    let mut left = s;
+    let clock = AffineCashClock::new(d, cds);
+    let time = years(d.reference_date(), o.exercise);
+    let mut left = 0.;
     let mut v = 0.;
-    for right in cuts {
-        let (ld, r) = affine_discount_segment(d, left - s)?;
+    for right in clock.between(0., time).chain([time]) {
+        let window = clock.window(left, right);
+        let (ld, r) = affine_discount_segment(d, left)?;
         v += affine_default_cash_segment(
             cds,
             cond,
-            s,
-            left,
-            right,
+            window,
             AffineDefaultCash {
                 log_discount_start: ld,
-                log_discount_increment: r * (right - left),
+                log_discount_increment: r * window[4],
                 payout_start: 1. - o.recovery,
                 payout_end: 1. - o.recovery,
                 scale: n,
@@ -482,7 +486,7 @@ pub fn price_dated_affine_cds_option(
     let d = rebase(discount, ep)?;
     let ld = affine_discount_segment(discount, years(eval, ep))?.0;
     let beta = ql_math::scaled_math::scaled_exp(Wide::from_f64(surv) + Wide::from_f64(ld));
-    let front = fep(law, discount, s, e, condition, o)?;
+    let front = fep(law, discount, condition, o)?;
     let bd = bounds(cds, o, &d, law, e, beta, convention)?;
     let mut marks = Marks {
         cds,
@@ -494,7 +498,7 @@ pub fn price_dated_affine_cds_option(
         cache: BTreeMap::new(),
         remaining: accuracy.max_evaluations,
     };
-    let (p, x, dt, b, bp) = law.exercise_prior(s, e, condition)?;
+    let (p, x, dt, b, bp) = law.exercise_prior(s, e, years(eval, ep), condition)?;
     let money = bd
         .pay
         .max(bd.slope_variation * 0.01)

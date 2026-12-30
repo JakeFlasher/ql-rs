@@ -4,8 +4,11 @@
 //! evaluator while this module owns deterministic ordering, robust fitting, the
 //! active-set gates, and twofold basis attribution.
 
-use crate::calibration::{DataSvd, VwapPanelChart};
+use super::bond_halt_queue_panel as panel;
+use super::joint_and_svd::{standardized_difference, weighted_huber_loss};
+use crate::calibration::{DataSvd, VwapPanelChart, prior_loss};
 use crate::errors::CbPricingError;
+use ql_ad::{ScaledJetCoeff, TapeScope};
 use std::collections::BTreeSet;
 
 #[derive(Debug, thiserror::Error)]
@@ -75,7 +78,7 @@ pub struct PriceCageMmCoordinateV17 {
     pub chart: VwapPanelChart,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PriceCageMmWorkLimitsV17 {
     pub max_calls: u64,
     pub max_backend_work: u64,
@@ -137,7 +140,7 @@ pub enum PriceCageMmUnavailableV17 {
     NumericalSupport,
     SingularQuoteTransform,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PriceCageMmTangentV17 {
     Smooth(f64),
     OneSided { left: f64, right: f64 },
@@ -152,7 +155,7 @@ pub struct PriceCageMmEvaluationRequestV17<'a> {
     pub fidelity: PriceCageMmFidelityV17,
     pub lane: PriceCageMmQuoteLaneV17,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PriceCageMmRowJetV17 {
     pub native_quote: f64,
     pub quote_derivatives: Vec<PriceCageMmTangentV17>,
@@ -160,7 +163,7 @@ pub struct PriceCageMmRowJetV17 {
     pub liquidity_cash: Option<f64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PriceCageMmWorkV17 {
     limits: PriceCageMmWorkLimitsV17,
     used_calls: u64,
@@ -248,10 +251,11 @@ pub struct PreparedPriceCageMmPanelV17<'a> {
     rows: Vec<PriceCageMmRowV17>,
     config: PriceCageMmFitConfigV17,
     canonical_to_caller: Vec<usize>,
+    free: Vec<usize>,
     evaluator: &'a dyn PriceCageMmQuoteEvaluatorV17,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PriceCageMmEvaluationV17 {
     pub row_ids: Vec<String>,
     pub physical_x: Vec<f64>,
@@ -267,7 +271,7 @@ pub enum PriceCageMmTerminationV17 {
     Stagnation,
     NoDescent,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PriceCageMmFitReportV17 {
     pub evaluation: PriceCageMmEvaluationV17,
     pub physical_fit: Vec<f64>,
@@ -315,14 +319,14 @@ pub enum PriceCageMmRiskValueV17 {
     Point(f64),
     Interval { lower: f64, upper: f64 },
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PriceCageMmRiskSensitivityV17 {
     pub row_id: String,
     pub lane: PriceCageMmQuoteLaneV17,
     pub column: usize,
     pub value: PriceCageMmRiskValueV17,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PriceCageMmQuoteRiskV17 {
     pub method: PriceCageMmRiskMethodV17,
     pub availability: PriceCageMmRiskAvailabilityV17,
@@ -423,51 +427,32 @@ fn key_lane(l: PriceCageMmQuoteLaneV17) -> u8 {
     }
 }
 fn lane_loss(row: &PriceCageMmRowV17, q: f64) -> Result<f64, PriceCageMmPanelErrorV17> {
-    let t = lane_target(row);
-    let r = match row.lane {
-        PriceCageMmQuoteLaneV17::Bid => (q - t).min(0.0),
-        PriceCageMmQuoteLaneV17::Mid => q - t,
-        PriceCageMmQuoteLaneV17::Ask => (q - t).max(0.0),
-    };
-    finite(r / row.scale)
+    let r = standardized_difference(q, lane_target(row), row.scale);
+    finite(match row.lane {
+        PriceCageMmQuoteLaneV17::Bid => r.min(0.0),
+        PriceCageMmQuoteLaneV17::Mid => r,
+        PriceCageMmQuoteLaneV17::Ask => r.max(0.0),
+    })
 }
-fn huber_loss(r: f64, delta: f64) -> f64 {
-    if r.abs() <= delta {
-        0.5 * r * r
-    } else {
-        delta * (r.abs() - 0.5 * delta)
+fn numerical_error(e: panel::BondHaltQueuePanelError) -> PriceCageMmPanelErrorV17 {
+    match e {
+        panel::BondHaltQueuePanelError::NonFinite => PriceCageMmPanelErrorV17::NonFinite,
+        _ => PriceCageMmPanelErrorV17::Factorization(e.to_string()),
     }
 }
-fn two_sum(a: f64, b: f64) -> Result<PriceCageMmTwofoldV17, PriceCageMmPanelErrorV17> {
-    finite(a)?;
-    finite(b)?;
-    let hi = finite(a + b)?;
-    let bv = finite(hi - a)?;
-    let av = finite(hi - bv)?;
-    let lo = finite((a - av) + (b - bv))?;
-    Ok(PriceCageMmTwofoldV17 { hi, lo })
+
+impl From<panel::BondHaltQueueTwofold> for PriceCageMmTwofoldV17 {
+    fn from(v: panel::BondHaltQueueTwofold) -> Self {
+        Self { hi: v.hi, lo: v.lo }
+    }
 }
+
 fn two_diff(a: f64, b: f64) -> Result<PriceCageMmTwofoldV17, PriceCageMmPanelErrorV17> {
-    finite(a)?;
-    finite(b)?;
-    let hi = finite(a - b)?;
-    let bv = finite(a - hi)?;
-    let av = finite(hi + bv)?;
-    let lo = finite((a - av) + (bv - b))?;
-    Ok(PriceCageMmTwofoldV17 { hi, lo })
+    panel::checked_two_diff(a, b)
+        .map(Into::into)
+        .map_err(numerical_error)
 }
-fn expansion(
-    values: impl IntoIterator<Item = f64>,
-) -> Result<PriceCageMmTwofoldV17, PriceCageMmPanelErrorV17> {
-    let mut h = 0.0;
-    let mut l = 0.0;
-    for v in values {
-        let s = two_sum(h, v)?;
-        h = s.hi;
-        l = finite(l + s.lo)?;
-    }
-    two_sum(h, l)
-}
+
 fn norm(v: &[f64]) -> Result<f64, PriceCageMmPanelErrorV17> {
     v.iter()
         .try_fold(0.0_f64, |m, &x| Ok(m.max(finite(x)?.abs())))
@@ -565,7 +550,7 @@ pub fn prepare_price_cage_mm_panel_v17<'a>(
         if lane_weight(r) < 0.0 || (r.weight > 0.0 && lane_weight(r) == 0.0) {
             return Err(invalid("lane weight"));
         }
-        evaluator.validate(r, &config.coordinates)?;
+        TapeScope::probe(|| evaluator.validate(r, &config.coordinates))?;
     }
     if !rows.iter().any(|r| r.weight > 0.0 && lane_weight(r) > 0.0) {
         return Err(invalid("no positive-weight information"));
@@ -582,6 +567,12 @@ pub fn prepare_price_cage_mm_panel_v17<'a>(
         rows: rows.to_vec(),
         config: config.clone(),
         canonical_to_caller,
+        free: config
+            .coordinates
+            .iter()
+            .enumerate()
+            .filter_map(|(j, c)| (c.physical_bounds.0 < c.physical_bounds.1).then_some(j))
+            .collect(),
         evaluator,
     })
 }
@@ -595,7 +586,6 @@ fn evaluate_row(
     fidelity: PriceCageMmFidelityV17,
     work: &mut PriceCageMmWorkV17,
 ) -> Result<PriceCageMmRowJetV17, PriceCageMmPanelErrorV17> {
-    work.charge(1, 0)?;
     let req = PriceCageMmEvaluationRequestV17 {
         row,
         physical_x: x,
@@ -604,11 +594,32 @@ fn evaluate_row(
         fidelity,
         lane: row.lane,
     };
-    let result = p.evaluator.evaluate(&req, work);
+    let limits = work.limits;
+    let cap = p.config.work_limits;
+    work.limits = PriceCageMmWorkLimitsV17 {
+        max_calls: limits.max_calls.min(cap.max_calls),
+        max_backend_work: limits.max_backend_work.min(cap.max_backend_work),
+        max_total: limits.max_total.min(cap.max_total),
+    };
+    let result = work
+        .charge(1, 0)
+        .and_then(|_| TapeScope::probe(|| p.evaluator.evaluate(&req, work)));
+    work.limits = limits;
     work.charge(0, 0)?;
     let jet = result?;
+    if jet.quote_derivatives.len() != columns.len() {
+        return Err(PriceCageMmPanelErrorV17::Shape(
+            "row derivative lanes".into(),
+        ));
+    }
     if !jet.native_quote.is_finite()
-        || jet.quote_derivatives.len() != columns.len()
+        || jet.quote_derivatives.iter().any(|t| match t {
+            PriceCageMmTangentV17::Smooth(x) => !x.is_finite(),
+            PriceCageMmTangentV17::OneSided { left, right } => {
+                !left.is_finite() || !right.is_finite()
+            }
+            PriceCageMmTangentV17::Unavailable(_) => false,
+        })
         || jet.dirty_cash.is_some_and(|v| !v.is_finite())
         || jet.liquidity_cash.is_some_and(|v| !v.is_finite())
     {
@@ -625,6 +636,15 @@ pub fn evaluate_price_cage_mm_panel_v17(
     physical_x: &[f64],
     work: &mut PriceCageMmWorkV17,
 ) -> Result<PriceCageMmEvaluationV17, PriceCageMmPanelErrorV17> {
+    evaluate_at(prepared, physical_x, PriceCageMmFidelityV17::Fit, work)
+}
+
+fn evaluate_at(
+    prepared: &PreparedPriceCageMmPanelV17<'_>,
+    physical_x: &[f64],
+    fidelity: PriceCageMmFidelityV17,
+    work: &mut PriceCageMmWorkV17,
+) -> Result<PriceCageMmEvaluationV17, PriceCageMmPanelErrorV17> {
     if physical_x.len() != prepared.config.coordinates.len() {
         return Err(PriceCageMmPanelErrorV17::Shape(
             "physical coordinates".into(),
@@ -633,27 +653,24 @@ pub fn evaluate_price_cage_mm_panel_v17(
     for (c, &x) in prepared.config.coordinates.iter().zip(physical_x) {
         chart_check(c, x)?;
     }
-    let free: Vec<usize> = prepared
-        .config
-        .coordinates
-        .iter()
-        .enumerate()
-        .filter_map(|(j, c)| (c.physical_bounds.0 < c.physical_bounds.1).then_some(j))
-        .collect();
     let mut jets: Vec<Option<PriceCageMmRowJetV17>> =
         (0..prepared.rows.len()).map(|_| None).collect();
     let mut residuals = vec![0.0; prepared.rows.len()];
     let mut losses = Vec::new();
     for &i in &prepared.canonical_to_caller {
         let row = &prepared.rows[i];
-        let cols = if row.weight > 0.0 { &free[..] } else { &[] };
+        let cols = if row.weight > 0.0 {
+            &prepared.free[..]
+        } else {
+            &[]
+        };
         let mut jet = evaluate_row(
             prepared,
             row,
             physical_x,
             cols,
             PriceCageMmStageV17::FullQuote,
-            PriceCageMmFidelityV17::Fit,
+            fidelity,
             work,
         )?;
         let mut all = vec![PriceCageMmTangentV17::Smooth(0.0); prepared.config.coordinates.len()];
@@ -665,29 +682,25 @@ pub fn evaluate_price_cage_mm_panel_v17(
         residuals[i] = r;
         if row.weight > 0.0 && lane_weight(row) > 0.0 {
             let delta = prepared.config.huber_delta.unwrap_or(f64::INFINITY);
-            losses.push(
-                row.weight
-                    * lane_weight(row)
-                    * if delta.is_finite() {
-                        huber_loss(r, delta)
-                    } else {
-                        0.5 * r * r
-                    },
-            );
+            losses.push(weighted_huber_loss(r, delta, row.weight, lane_weight(row)));
         }
         jets[i] = Some(jet);
     }
     for (j, c) in prepared.config.coordinates.iter().enumerate() {
         if c.prior_precision > 0.0 {
-            let r = (physical_x[j] - c.prior_center_x) / c.scale_x;
-            losses.push(0.5 * c.prior_precision * r * r);
+            losses.push(prior_loss(
+                physical_x[j],
+                c.prior_center_x,
+                c.prior_precision,
+                c.scale_x,
+            ));
         }
     }
-    let objective = losses.into_iter().try_fold(0.0, |s, v| finite(s + v))?;
+    let objective = panel::stable_sum(losses).map_err(numerical_error)?;
     Ok(PriceCageMmEvaluationV17 {
         row_ids: prepared.rows.iter().map(|r| r.id.clone()).collect(),
         physical_x: physical_x.to_vec(),
-        rows: jets.into_iter().map(Option::unwrap).collect(),
+        rows: jets.into_iter().flatten().collect(),
         standardized_residuals: residuals,
         objective,
     })
@@ -724,6 +737,7 @@ fn active(row: &PriceCageMmRowV17, q: f64) -> bool {
     }
 }
 struct PriceCageMmSystemV17 {
+    indices: Vec<usize>,
     data: Vec<Vec<f64>>,
     augmented: Vec<Vec<f64>>,
     rhs: Vec<f64>,
@@ -732,56 +746,54 @@ struct PriceCageMmSystemV17 {
 fn system(
     p: &PreparedPriceCageMmPanelV17<'_>,
     e: &PriceCageMmEvaluationV17,
+    interval: bool,
 ) -> Result<PriceCageMmSystemV17, PriceCageMmPanelErrorV17> {
-    let free: Vec<usize> = p
-        .config
-        .coordinates
-        .iter()
-        .enumerate()
-        .filter_map(|(j, c)| (c.physical_bounds.0 < c.physical_bounds.1).then_some(j))
-        .collect();
+    let free = &p.free;
+    let mut indices = Vec::new();
     let mut data = Vec::new();
     let mut aug = Vec::new();
     let mut rhs = Vec::new();
     for &i in &p.canonical_to_caller {
         let row = &p.rows[i];
-        if row.weight == 0.0 || !active(row, e.rows[i].native_quote) {
+        if row.weight == 0.0 || (!interval && !active(row, e.rows[i].native_quote)) {
             continue;
         }
-        let alpha = p.config.huber_delta.map_or(1.0, |d| {
-            let r = e.standardized_residuals[i].abs();
-            if r > d { d / r } else { 1.0 }
-        });
-        let base: Vec<f64> = free
+        let r = e.standardized_residuals[i];
+        let scale = panel::robust_scale(r, p.config.huber_delta);
+        let weight = row.weight.sqrt() * lane_weight(row).sqrt();
+        let base: Vec<_> = free
             .iter()
             .map(|&j| {
-                Ok(row.weight.sqrt()
-                    * lane_weight(row).sqrt()
-                    * smooth(&e.rows[i], &row.id, j)?
-                    * p.config.coordinates[j].scale_x
-                    / row.scale)
+                finite(panel::panel_jacobian(
+                    weight,
+                    smooth(&e.rows[i], &row.id, j)?,
+                    p.config.coordinates[j].scale_x,
+                    row.scale,
+                ))
             })
-            .collect::<Result<_, PriceCageMmPanelErrorV17>>()?;
-        let robust: Vec<_> = base.iter().map(|v| v * alpha.sqrt()).collect();
+            .collect::<Result<_, _>>()?;
+        indices.push(i);
+        aug.push(base.iter().map(|v| v * scale).collect());
         data.push(base);
-        aug.push(robust);
-        rhs.push(
-            -row.weight.sqrt()
-                * lane_weight(row).sqrt()
-                * alpha.sqrt()
-                * e.standardized_residuals[i],
-        );
+        rhs.push(finite(panel::panel_jacobian(-weight, scale, r, 1.0))?);
     }
     for (k, &j) in free.iter().enumerate() {
         let c = &p.config.coordinates[j];
         let mut r = vec![0.0; free.len()];
         r[k] = c.prior_precision.sqrt();
         aug.push(r);
-        rhs.push(-c.prior_precision.sqrt() * (e.physical_x[j] - c.prior_center_x) / c.scale_x);
+        rhs.push(finite(panel::prior_rhs(
+            c.prior_precision,
+            e.physical_x[j],
+            c.prior_center_x,
+            c.scale_x,
+        ))?);
     }
     let grad: Vec<f64> = (0..free.len())
-        .map(|k| aug.iter().zip(&rhs).map(|(r, b)| -r[k] * b).sum())
-        .collect();
+        .map(|k| {
+            panel::stable_sum(aug.iter().zip(&rhs).map(|(r, b)| -r[k] * b)).map_err(numerical_error)
+        })
+        .collect::<Result<_, _>>()?;
     let projected: Vec<f64> = free
         .iter()
         .enumerate()
@@ -798,6 +810,7 @@ fn system(
         })
         .collect();
     Ok(PriceCageMmSystemV17 {
+        indices,
         data,
         augmented: aug,
         rhs,
@@ -809,13 +822,7 @@ pub fn calibrate_price_cage_mm_panel_v17(
     prepared: &PreparedPriceCageMmPanelV17<'_>,
     work: &mut PriceCageMmWorkV17,
 ) -> Result<PriceCageMmFitReportV17, PriceCageMmPanelErrorV17> {
-    let free: Vec<usize> = prepared
-        .config
-        .coordinates
-        .iter()
-        .enumerate()
-        .filter_map(|(j, c)| (c.physical_bounds.0 < c.physical_bounds.1).then_some(j))
-        .collect();
+    let free = &prepared.free;
     let mut e = evaluate_price_cage_mm_panel_v17(
         prepared,
         &prepared
@@ -830,11 +837,11 @@ pub fn calibrate_price_cage_mm_panel_v17(
     let mut it = 0;
     let mut trials = 0;
     let mut termination = PriceCageMmTerminationV17::IterationLimit;
+    let mut sys = system(prepared, &e, false)?;
     loop {
-        let system = system(prepared, &e)?;
-        let aug = &system.augmented;
-        let rhs = &system.rhs;
-        let projected = system.projected;
+        let aug = &sys.augmented;
+        let rhs = &sys.rhs;
+        let projected = sys.projected;
         if free.is_empty() {
             termination = PriceCageMmTerminationV17::AllPinned;
             break;
@@ -847,22 +854,18 @@ pub fn calibrate_price_cage_mm_panel_v17(
             break;
         }
         it += 1;
-        let h: Vec<f64> = (0..free.len())
-            .map(|k| aug.iter().map(|r| r[k] * r[k]).sum::<f64>().max(1.0))
-            .collect();
+        let h = panel::damping_diagonal(aug, free.len()).map_err(numerical_error)?;
         let mut accepted = false;
         for _ in 0..prepared.config.max_trials_per_iteration {
             let mut a = aug.clone();
             let mut b = rhs.clone();
             for (k, &v) in h.iter().enumerate() {
                 let mut r = vec![0.0; free.len()];
-                r[k] = (damping * v).sqrt();
+                r[k] = finite(damping * v)?.sqrt();
                 a.push(r);
                 b.push(0.0);
             }
-            let step = DataSvd::checked(&a)
-                .map_err(|e| PriceCageMmPanelErrorV17::Factorization(e.to_string()))?
-                .solve(&b, prepared.config.singular_relative_tolerance);
+            let step = factor(&a)?.solve(&b, prepared.config.singular_relative_tolerance);
             let mut trial = e.physical_x.clone();
             let mut realized = Vec::new();
             for (k, &j) in free.iter().enumerate() {
@@ -879,17 +882,22 @@ pub fn calibrate_price_cage_mm_panel_v17(
             trials += 1;
             let candidate = match evaluate_price_cage_mm_panel_v17(prepared, &trial, work) {
                 Ok(v) => v,
-                Err(PriceCageMmPanelErrorV17::WorkLimit) => {
-                    return Err(PriceCageMmPanelErrorV17::WorkLimit);
+                Err(e @ PriceCageMmPanelErrorV17::Pricing(CbPricingError::ResourceLimit(_))) => {
+                    return Err(e);
                 }
-                Err(_) => {
+                Err(
+                    PriceCageMmPanelErrorV17::InvalidInput(_)
+                    | PriceCageMmPanelErrorV17::Pricing(_),
+                ) => {
                     damping = finite(damping * 10.0)?;
                     continue;
                 }
+                Err(e) => return Err(e),
             };
             let actual = e.objective - candidate.objective;
             if actual > 0.0 {
                 e = candidate;
+                sys = system(prepared, &e, false)?;
                 damping = finite(damping * 0.5)?.max(f64::MIN_POSITIVE);
                 accepted = true;
                 break;
@@ -903,49 +911,93 @@ pub fn calibrate_price_cage_mm_panel_v17(
             break;
         }
     }
-    let system = system(prepared, &e)?;
-    let data_svd = DataSvd::checked(&system.data)
-        .map_err(|x| PriceCageMmPanelErrorV17::Factorization(x.to_string()))?;
-    let robust_data: Vec<Vec<f64>> = system
-        .augmented
-        .iter()
-        .take(system.data.len())
-        .cloned()
-        .collect();
-    let effective = DataSvd::checked(&robust_data).ok();
-    let robust_vals = effective
+    let factors = factors(&sys)?;
+    if prepared.config.validate_refinement {
+        evaluate_at(
+            prepared,
+            &e.physical_x,
+            PriceCageMmFidelityV17::Refined,
+            work,
+        )?;
+    }
+    Ok(fit_report(
+        prepared,
+        e,
+        &factors,
+        (it, trials, termination),
+        work,
+    ))
+}
+
+fn factor(a: &[Vec<f64>]) -> Result<DataSvd, PriceCageMmPanelErrorV17> {
+    DataSvd::checked(a).map_err(|e| PriceCageMmPanelErrorV17::Factorization(e.to_string()))
+}
+
+struct Factors {
+    data: DataSvd,
+    effective: Option<DataSvd>,
+}
+
+fn factors(sys: &PriceCageMmSystemV17) -> Result<Factors, PriceCageMmPanelErrorV17> {
+    let effective = &sys.augmented[..sys.data.len()];
+    Ok(Factors {
+        data: factor(&sys.data)?,
+        effective: (effective != sys.data)
+            .then(|| factor(effective))
+            .transpose()?,
+    })
+}
+
+fn same_price(a: f64, b: f64) -> bool {
+    (a - b).abs() <= f64::EPSILON * a.abs().max(b.abs())
+}
+
+fn fit_report(
+    prepared: &PreparedPriceCageMmPanelV17<'_>,
+    e: PriceCageMmEvaluationV17,
+    factors: &Factors,
+    (it, trials, termination): (usize, usize, PriceCageMmTerminationV17),
+    work: &PriceCageMmWorkV17,
+) -> PriceCageMmFitReportV17 {
+    let data = factors.data.singular_values();
+    let robust = factors
+        .effective
         .as_ref()
-        .map_or_else(Vec::new, |s| s.singular_values().to_vec());
-    let robust_rank = effective
-        .as_ref()
-        .map_or(0, |s| s.rank(prepared.config.singular_relative_tolerance));
-    let robust_cond = robust_vals
+        .unwrap_or(&factors.data)
+        .singular_values();
+    let rank = |s: &[f64]| {
+        panel::observable_rank(
+            s,
+            prepared.config.singular_absolute_tolerance,
+            prepared.config.singular_relative_tolerance,
+        )
+    };
+    let robust_cond = robust
         .last()
-        .filter(|v| **v > 0.0)
-        .map(|v| robust_vals[0] / v);
+        .map(|lo| robust[0] / lo)
+        .filter(|v| v.is_finite());
     let mut model_bands = Vec::with_capacity(prepared.rows.len());
     let mut cages = Vec::with_capacity(prepared.rows.len());
     let mut bands = Vec::with_capacity(prepared.rows.len());
     for (i, row) in prepared.rows.iter().enumerate() {
         let q = e.rows[i].native_quote;
-        let cage = if (q - row.price_cage.0).abs() <= f64::EPSILON {
+        let cage = if same_price(q, row.price_cage.0) {
             Some(PriceCageMmActiveSideV17::Lower)
-        } else if (q - row.price_cage.1).abs() <= f64::EPSILON {
+        } else if same_price(q, row.price_cage.1) {
             Some(PriceCageMmActiveSideV17::Upper)
         } else {
             None
         };
         let t = lane_target(row);
-        let bs =
-            if (q - t).abs() <= f64::EPSILON && !matches!(row.lane, PriceCageMmQuoteLaneV17::Mid) {
-                Some(if matches!(row.lane, PriceCageMmQuoteLaneV17::Bid) {
-                    PriceCageMmActiveSideV17::Lower
-                } else {
-                    PriceCageMmActiveSideV17::Upper
-                })
+        let bs = if same_price(q, t) && !matches!(row.lane, PriceCageMmQuoteLaneV17::Mid) {
+            Some(if matches!(row.lane, PriceCageMmQuoteLaneV17::Bid) {
+                PriceCageMmActiveSideV17::Lower
             } else {
-                None
-            };
+                PriceCageMmActiveSideV17::Upper
+            })
+        } else {
+            None
+        };
         cages.push(cage);
         bands.push(bs);
         let b = row.quote_band.unwrap_or(PriceCageMmBandV17 {
@@ -962,8 +1014,7 @@ pub fn calibrate_price_cage_mm_panel_v17(
             PriceCageMmQuoteLaneV17::Ask => PriceCageMmBandV17 { ask: q, ..b },
         });
     }
-    let mut report = PriceCageMmFitReportV17 {
-        evaluation: e.clone(),
+    PriceCageMmFitReportV17 {
         physical_fit: e.physical_x.clone(),
         model_bands,
         active_coordinate_bounds: prepared
@@ -976,10 +1027,10 @@ pub fn calibrate_price_cage_mm_panel_v17(
         active_quote_cage_sides: cages,
         active_band_sides: bands,
         standardized_residuals: e.standardized_residuals.clone(),
-        data_singular_values: data_svd.singular_values().to_vec(),
-        data_rank: data_svd.rank(prepared.config.singular_relative_tolerance),
-        robust_effective_singular_values: robust_vals,
-        robust_effective_rank: robust_rank,
+        data_singular_values: data.to_vec(),
+        data_rank: rank(data),
+        robust_effective_singular_values: robust.to_vec(),
+        robust_effective_rank: rank(robust),
         robust_effective_condition: robust_cond,
         objective: e.objective,
         converged: termination == PriceCageMmTerminationV17::ProjectedStationarity
@@ -989,12 +1040,81 @@ pub fn calibrate_price_cage_mm_panel_v17(
         termination,
         work: work.clone(),
         quote_risk: None,
-    };
-    if prepared.config.validate_refinement {
-        let _ = evaluate_price_cage_mm_panel_v17(prepared, &report.physical_fit, work)?;
-        report.work = work.clone();
+        evaluation: e,
     }
-    Ok(report)
+}
+
+fn verify_fit(
+    p: &PreparedPriceCageMmPanelV17<'_>,
+    fit: &PriceCageMmFitReportV17,
+    work: &mut PriceCageMmWorkV17,
+) -> Result<(PriceCageMmSystemV17, Factors), PriceCageMmPanelErrorV17> {
+    let m = p.rows.len();
+    let n = p.config.coordinates.len();
+    let e = &fit.evaluation;
+    if e.row_ids.iter().ne(p.rows.iter().map(|r| &r.id))
+        || fit.physical_fit.len() != n
+        || e.physical_x != fit.physical_fit
+        || e.rows.len() != m
+        || e.rows.iter().any(|r| r.quote_derivatives.len() != n)
+        || e.standardized_residuals.len() != m
+        || fit.standardized_residuals.len() != m
+        || fit.model_bands.len() != m
+        || fit.active_coordinate_bounds.len() != n
+        || fit.active_band_sides.len() != m
+        || fit.active_quote_cage_sides.len() != m
+    {
+        return Err(PriceCageMmPanelErrorV17::Shape(
+            "fit does not match prepared panel".into(),
+        ));
+    }
+    let fresh = evaluate_price_cage_mm_panel_v17(p, &fit.physical_fit, work)?;
+    if fresh != *e {
+        return Err(invalid("fit quotes or derivatives disagree with evaluator"));
+    }
+    let sys = system(p, &fresh, false)?;
+    let factors = factors(&sys)?;
+    use PriceCageMmTerminationV17 as T;
+    let stationary = sys.projected <= p.config.gradient_tolerance;
+    let valid_reason = match fit.termination {
+        T::AllPinned => p.free.is_empty() && fit.iterations == 0,
+        T::ProjectedStationarity => !p.free.is_empty() && stationary,
+        T::IterationLimit => !stationary && fit.iterations == p.config.max_iterations,
+        T::Stagnation | T::NoDescent => !stationary && fit.iterations > 0,
+    };
+    if !valid_reason
+        || fit.iterations > p.config.max_iterations
+        || fit.trial_evaluations
+            > fit
+                .iterations
+                .saturating_mul(p.config.max_trials_per_iteration)
+        || (fit.iterations == 0
+            && fit
+                .physical_fit
+                .iter()
+                .ne(p.config.coordinates.iter().map(|c| &c.initial_x)))
+        || *fit
+            != fit_report(
+                p,
+                fresh,
+                &factors,
+                (fit.iterations, fit.trial_evaluations, fit.termination),
+                &fit.work,
+            )
+    {
+        return Err(invalid("stale or inconsistent fit report"));
+    }
+    Ok((sys, factors))
+}
+
+fn active_side(
+    p: &PreparedPriceCageMmPanelV17<'_>,
+    sides: &[Option<PriceCageMmActiveSideV17>],
+) -> bool {
+    p.rows
+        .iter()
+        .zip(sides)
+        .any(|(r, s)| r.weight > 0.0 && s.is_some())
 }
 
 fn gate(
@@ -1002,14 +1122,17 @@ fn gate(
     n: usize,
     cfg: &PriceCageMmRiskConfigV17,
 ) -> Result<Option<f64>, PriceCageMmRiskAvailabilityV17> {
-    if values.is_empty() || values.iter().any(|x| !x.is_finite()) {
+    if n == 0
+        || panel::observable_rank(
+            values,
+            cfg.singular_absolute_tolerance,
+            cfg.singular_relative_tolerance,
+        ) != n
+    {
         return Err(PriceCageMmRiskAvailabilityV17::RankDeficient);
     }
     let hi = values[0];
-    let lo = *values.last().unwrap();
-    if n == 0 || lo < cfg.singular_absolute_tolerance + cfg.singular_relative_tolerance * hi {
-        return Err(PriceCageMmRiskAvailabilityV17::RankDeficient);
-    }
+    let lo = values[n - 1];
     let c = hi / lo;
     if !c.is_finite() || c > cfg.max_condition {
         return Err(PriceCageMmRiskAvailabilityV17::IllConditioned);
@@ -1041,6 +1164,11 @@ pub fn checked_price_cage_mm_quote_risk_v17(
     {
         return Err(invalid("invalid ridge"));
     }
+    let (mut sys, mut svd) = verify_fit(
+        prepared,
+        fit,
+        &mut PriceCageMmWorkV17::new(prepared.config.work_limits),
+    )?;
     let mut out = PriceCageMmQuoteRiskV17 {
         method: config.method,
         availability: PriceCageMmRiskAvailabilityV17::Available,
@@ -1051,13 +1179,7 @@ pub fn checked_price_cage_mm_quote_risk_v17(
         robust_effective_condition: fit.robust_effective_condition,
         scaled_backward_residual: None,
     };
-    let free: Vec<usize> = prepared
-        .config
-        .coordinates
-        .iter()
-        .enumerate()
-        .filter_map(|(j, c)| (c.physical_bounds.0 < c.physical_bounds.1).then_some(j))
-        .collect();
+    let free = &prepared.free;
     if free.is_empty() {
         out.availability = PriceCageMmRiskAvailabilityV17::NoFreeCoordinates;
         return Ok(out);
@@ -1066,165 +1188,133 @@ pub fn checked_price_cage_mm_quote_risk_v17(
         out.availability = PriceCageMmRiskAvailabilityV17::Nonconverged;
         return Ok(out);
     }
-    if fit
-        .active_coordinate_bounds
+    use PriceCageMmRiskAvailabilityV17 as A;
+    use PriceCageMmRiskMethodV17 as Method;
+    if free.iter().any(|&j| fit.active_coordinate_bounds[j])
+        || active_side(prepared, &fit.active_quote_cage_sides)
+    {
+        out.availability = A::ActiveSetBoundary;
+        return Ok(out);
+    }
+    if active_side(prepared, &fit.active_band_sides) {
+        out.availability = A::BandBoundary;
+        return Ok(out);
+    }
+    if prepared
+        .rows
+        .iter()
+        .zip(&fit.standardized_residuals)
+        .any(|(row, r)| row.weight > 0.0 && r.abs() > config.standardized_quote_tolerance)
+    {
+        out.availability = A::Nonexact;
+        return Ok(out);
+    }
+    let interval = matches!(config.method, Method::IntervalActiveSet);
+    let exact = matches!(config.method, Method::ExactSquareIft);
+    let inactive = prepared
+        .rows
         .iter()
         .enumerate()
-        .any(|(j, b)| *b && free.contains(&j))
-    {
-        out.availability = PriceCageMmRiskAvailabilityV17::ActiveSetBoundary;
-        return Ok(out);
+        .any(|(i, row)| row.weight > 0.0 && !active(row, fit.evaluation.rows[i].native_quote));
+    if interval && inactive {
+        // Only interval risk includes slack inequalities in the response matrix.
+        sys = match system(prepared, &fit.evaluation, true) {
+            Ok(sys) => sys,
+            Err(PriceCageMmPanelErrorV17::DerivativeUnavailable { .. }) => {
+                out.availability = A::Nonsmooth;
+                return Ok(out);
+            }
+            Err(e) => return Err(e),
+        };
+        svd = factors(&sys)?;
+        out.singular_values = svd.data.singular_values().to_vec();
     }
-    if fit.active_quote_cage_sides.iter().any(Option::is_some) {
-        out.availability = PriceCageMmRiskAvailabilityV17::ActiveSetBoundary;
-        return Ok(out);
-    }
-    if fit.active_band_sides.iter().any(Option::is_some) {
-        out.availability = PriceCageMmRiskAvailabilityV17::BandBoundary;
-        return Ok(out);
-    }
-    if fit
-        .standardized_residuals
-        .iter()
-        .any(|r| r.abs() > config.standardized_quote_tolerance)
-    {
-        out.availability = PriceCageMmRiskAvailabilityV17::Nonexact;
-        return Ok(out);
-    }
-    let mut data = Vec::new();
-    let mut robust = Vec::new();
-    let mut rows = Vec::new();
-    let interval_method = matches!(config.method, PriceCageMmRiskMethodV17::IntervalActiveSet);
-    for (i, row) in prepared.rows.iter().enumerate() {
-        if row.weight == 0.0
-            || (!active(row, fit.evaluation.rows[i].native_quote) && !interval_method)
-        {
-            continue;
-        }
-        if free.iter().any(|&j| {
-            !matches!(
-                fit.evaluation.rows[i].quote_derivatives[j],
-                PriceCageMmTangentV17::Smooth(_)
-            )
-        }) {
-            out.availability = PriceCageMmRiskAvailabilityV17::Nonsmooth;
-            return Ok(out);
-        }
-        let mut base = Vec::new();
-        for &j in &free {
-            base.push(
-                row.weight.sqrt()
-                    * lane_weight(row).sqrt()
-                    * smooth(&fit.evaluation.rows[i], &row.id, j)?
-                    * prepared.config.coordinates[j].scale_x
-                    / row.scale,
-            );
-        }
-        let alpha = prepared.config.huber_delta.map_or(1.0, |d| {
-            let r = fit.standardized_residuals[i].abs();
-            if r > d { d / r } else { 1.0 }
-        });
-        data.push(base.clone());
-        robust.push(base.iter().map(|v| v * alpha.sqrt()).collect());
-        rows.push(i);
-    }
-    let svd = DataSvd::checked(&data)
-        .map_err(|e| PriceCageMmPanelErrorV17::Factorization(e.to_string()))?;
-    out.singular_values = svd.singular_values().to_vec();
-    if svd.rank(config.singular_relative_tolerance) != free.len() {
-        out.availability = PriceCageMmRiskAvailabilityV17::RankDeficient;
+    let cfg = &prepared.config;
+    let rows = &sys.indices;
+    if cfg.huber_delta.is_some_and(|d| {
+        rows.iter()
+            .any(|&i| fit.standardized_residuals[i].abs() == d)
+    }) {
+        out.availability = A::Nonsmooth;
         return Ok(out);
     }
     match gate(&out.singular_values, free.len(), config) {
-        Ok(condition) => out.condition = condition,
-        Err(availability) => {
-            out.availability = availability;
+        Ok(v) => out.condition = v,
+        Err(a) => {
+            out.availability = a;
             return Ok(out);
         }
     }
-    let frozen = matches!(
-        config.method,
-        PriceCageMmRiskMethodV17::FrozenHuberGaussNewton { .. }
-    );
-    let method_matrix = if frozen { &robust } else { &data };
-    let eff = DataSvd::checked(method_matrix)
-        .map_err(|e| PriceCageMmPanelErrorV17::Factorization(e.to_string()))?;
-    if frozen {
-        out.robust_effective_singular_values = eff.singular_values().to_vec();
-        if let (Some(&hi), Some(&lo)) = (
-            out.robust_effective_singular_values.first(),
-            out.robust_effective_singular_values.last(),
-        ) {
-            let condition = hi / lo;
-            if condition.is_finite() {
-                out.robust_effective_condition = Some(condition);
-            }
-        }
+    if exact
+        && (inactive
+            || rows.len() != free.len()
+            || free
+                .iter()
+                .any(|&j| cfg.coordinates[j].prior_precision > 0.0)
+            || cfg.huber_delta.is_some_and(|d| {
+                rows.iter()
+                    .any(|&i| fit.standardized_residuals[i].abs() >= d)
+            }))
+    {
+        out.availability = A::Nonexact;
+        return Ok(out);
+    }
+    let frozen = matches!(config.method, Method::FrozenHuberGaussNewton { .. });
+    let (a, factor) = if frozen {
         match gate(&out.robust_effective_singular_values, free.len(), config) {
-            Ok(condition) => out.robust_effective_condition = condition,
-            Err(availability) => {
-                out.availability = availability;
+            Ok(v) => out.robust_effective_condition = v,
+            Err(a) => {
+                out.availability = a;
                 return Ok(out);
             }
         }
-    }
-    let exact = matches!(config.method, PriceCageMmRiskMethodV17::ExactSquareIft);
-    if exact
-        && (rows.len() != free.len()
-            || prepared
-                .config
-                .coordinates
-                .iter()
-                .any(|c| c.prior_precision > 0.0)
-            || prepared
-                .config
-                .huber_delta
-                .is_some_and(|d| fit.standardized_residuals.iter().any(|r| r.abs() >= d)))
-    {
-        out.availability = PriceCageMmRiskAvailabilityV17::Nonexact;
-        return Ok(out);
-    }
-    if exact
-        && prepared.rows.iter().enumerate().any(|(i, row)| {
-            matches!(
-                row.lane,
-                PriceCageMmQuoteLaneV17::Bid | PriceCageMmQuoteLaneV17::Ask
-            ) && !active(row, fit.evaluation.rows[i].native_quote)
+        (
+            &sys.augmented[..rows.len()],
+            svd.effective.as_ref().unwrap_or(&svd.data),
+        )
+    } else {
+        (&sys.data[..], &svd.data)
+    };
+    let diagonal: Vec<_> = free
+        .iter()
+        .map(|&j| match config.method {
+            Method::FrozenHuberGaussNewton { ridge } => {
+                finite(cfg.coordinates[j].prior_precision + ridge)
+            }
+            _ => Ok(0.0),
         })
-    {
-        out.availability = PriceCageMmRiskAvailabilityV17::Nonexact;
-        return Ok(out);
-    }
-    let mut aug = method_matrix.clone();
-    if let PriceCageMmRiskMethodV17::FrozenHuberGaussNewton { ridge } = config.method {
-        if !ridge.is_finite() || ridge < 0.0 {
-            return Err(invalid("ridge"));
-        }
-        for (k, &j) in free.iter().enumerate() {
-            let mut r = vec![0.0; free.len()];
-            r[k] = (prepared.config.coordinates[j].prior_precision + ridge).sqrt();
-            aug.push(r);
-        }
-    }
-    let factor = DataSvd::checked(&aug)
-        .map_err(|e| PriceCageMmPanelErrorV17::Factorization(e.to_string()))?;
-    let mut worst = 0.0_f64;
-    for (k, &i) in rows.iter().enumerate() {
-        let mut rhs = vec![0.0; aug.len()];
-        rhs[k] = prepared.rows[i].weight.sqrt() * lane_weight(&prepared.rows[i]).sqrt()
-            / prepared.rows[i].scale;
-        let u = factor.solve(&rhs, config.singular_relative_tolerance);
-        let mut err = 0.0;
-        for (r, b) in aug.iter().zip(&rhs) {
-            err += (r.iter().zip(&u).map(|(x, y)| x * y).sum::<f64>() - *b).abs();
-        }
-        worst = worst.max(err / (norm(&rhs)?.max(1.0)));
-        for (kk, &j) in free.iter().enumerate() {
-            let v = prepared.config.coordinates[j].scale_x * u[kk];
-            let val = if interval_method
-                && !matches!(prepared.rows[i].lane, PriceCageMmQuoteLaneV17::Mid)
-                && !active(&prepared.rows[i], fit.evaluation.rows[i].native_quote)
-            {
+        .collect::<Result<_, _>>()?;
+    let xs: Vec<_> = free.iter().map(|&j| cfg.coordinates[j].scale_x).collect();
+    let qs: Vec<_> = rows
+        .iter()
+        .map(|&i| {
+            let scale = if frozen {
+                panel::robust_scale(fit.standardized_residuals[i], cfg.huber_delta)
+            } else {
+                1.0
+            };
+            let row = &prepared.rows[i];
+            ScaledJetCoeff::from_f64(row.weight.sqrt()) * lane_weight(row).sqrt() * scale
+                / row.scale
+        })
+        .collect();
+    let (columns, worst) = panel::quote_projection(
+        a,
+        factor,
+        &diagonal,
+        &xs,
+        &qs,
+        config.singular_relative_tolerance,
+        exact,
+    )
+    .map_err(numerical_error)?;
+    let mut caller: Vec<_> = rows.iter().copied().zip(columns).collect();
+    caller.sort_unstable_by_key(|(i, _)| *i);
+    for (i, column) in caller {
+        let row = &prepared.rows[i];
+        let slack = interval && !active(row, fit.evaluation.rows[i].native_quote);
+        for (&j, v) in free.iter().zip(column) {
+            let value = if slack {
                 PriceCageMmRiskValueV17::Interval {
                     lower: -v.abs(),
                     upper: v.abs(),
@@ -1233,17 +1323,17 @@ pub fn checked_price_cage_mm_quote_risk_v17(
                 PriceCageMmRiskValueV17::Point(v)
             };
             out.lane_major.push(PriceCageMmRiskSensitivityV17 {
-                row_id: prepared.rows[i].id.clone(),
-                lane: prepared.rows[i].lane,
+                row_id: row.id.clone(),
+                lane: row.lane,
                 column: j,
-                value: val,
+                value,
             });
         }
-        for j in 0..prepared.config.coordinates.len() {
-            if !free.contains(&j) {
+        for (j, c) in cfg.coordinates.iter().enumerate() {
+            if c.physical_bounds.0 == c.physical_bounds.1 {
                 out.lane_major.push(PriceCageMmRiskSensitivityV17 {
-                    row_id: prepared.rows[i].id.clone(),
-                    lane: prepared.rows[i].lane,
+                    row_id: row.id.clone(),
+                    lane: row.lane,
                     column: j,
                     value: PriceCageMmRiskValueV17::Point(0.0),
                 });
@@ -1269,48 +1359,6 @@ fn stage_quote(
     jet.dirty_cash
         .ok_or_else(|| PriceCageMmPanelErrorV17::Unsupported("basis requires dirty cash".into()))
 }
-fn strip_oas(stage: f64, strip: &PriceCageMmDebtStripV17) -> Option<f64> {
-    if !stage.is_finite()
-        || strip.times.len() != strip.discounted_promised_cash.len()
-        || strip.times.is_empty()
-        || strip.times.iter().any(|x| !x.is_finite() || *x <= 0.0)
-        || strip
-            .discounted_promised_cash
-            .iter()
-            .any(|x| !x.is_finite() || *x <= 0.0)
-        || !strip.bracket.0.is_finite()
-        || !strip.bracket.1.is_finite()
-        || strip.bracket.0 >= strip.bracket.1
-        || !strip.root_tolerance.is_finite()
-        || strip.root_tolerance <= 0.0
-    {
-        return None;
-    }
-    let pv = |o: f64| {
-        strip
-            .times
-            .iter()
-            .zip(&strip.discounted_promised_cash)
-            .map(|(t, c)| c * (-o * t).exp())
-            .sum::<f64>()
-    };
-    let mut lo = strip.bracket.0;
-    let mut hi = strip.bracket.1;
-    let target = stage;
-    let pv_lo = pv(lo);
-    let pv_hi = pv(hi);
-    if !pv_lo.is_finite() || !pv_hi.is_finite() || !(pv_lo >= target && target >= pv_hi) {
-        return None;
-    }
-    for _ in 0..100 {
-        let m = 0.5 * (lo + hi);
-        if (hi - lo).abs() <= strip.root_tolerance {
-            return Some(m);
-        }
-        if pv(m) > target { lo = m } else { hi = m }
-    }
-    Some(0.5 * (lo + hi))
-}
 pub fn attribute_price_cage_mm_basis_v17(
     prepared: &PreparedPriceCageMmPanelV17<'_>,
     fit: &PriceCageMmFitReportV17,
@@ -1318,18 +1366,22 @@ pub fn attribute_price_cage_mm_basis_v17(
     strip: Option<&PriceCageMmDebtStripV17>,
     work: &mut PriceCageMmWorkV17,
 ) -> Result<PriceCageMmBasisV17, PriceCageMmPanelErrorV17> {
-    if !fit.converged
-        || fit.active_coordinate_bounds.iter().any(|x| *x)
-        || fit.active_quote_cage_sides.iter().any(Option::is_some)
-        || fit.active_band_sides.iter().any(Option::is_some)
-    {
-        return Err(invalid("basis requires an interior converged fit"));
-    }
     let i = prepared
         .rows
         .iter()
         .position(|r| r.id == row_id)
         .ok_or_else(|| invalid("unknown basis row"))?;
+    verify_fit(prepared, fit, work)?;
+    if !fit.converged
+        || prepared
+            .free
+            .iter()
+            .any(|&j| fit.active_coordinate_bounds[j])
+        || active_side(prepared, &fit.active_quote_cage_sides)
+        || active_side(prepared, &fit.active_band_sides)
+    {
+        return Err(invalid("basis requires an interior converged fit"));
+    }
     let stages = [
         PriceCageMmStageV17::DebtFloor,
         PriceCageMmStageV17::ExecutableMid,
@@ -1346,39 +1398,39 @@ pub fn attribute_price_cage_mm_basis_v17(
     let fitted_full = fit.evaluation.rows[i]
         .dirty_cash
         .ok_or_else(|| PriceCageMmPanelErrorV17::Unsupported("fit has no dirty cash".into()))?;
-    let scale = fitted_full.abs().max(vals[6].abs()).max(1.0);
-    if ((fitted_full - vals[6]) / scale).abs() > 128.0 * f64::EPSILON {
+    let scale = fitted_full.abs().max(vals[6].abs());
+    if (fitted_full - vals[6]).abs() > 128.0 * f64::EPSILON * scale {
         return Err(invalid("basis full stage differs from fitted full value"));
     }
     let mut wedges = [PriceCageMmTwofoldV17::default(); 6];
     for k in 0..6 {
         wedges[k] = two_diff(vals[k + 1], vals[k])?;
     }
-    let mut closure_terms = vec![vals[0], -vals[6]];
-    for wedge in &wedges {
-        closure_terms.push(wedge.hi);
-        closure_terms.push(wedge.lo);
-    }
-    let closure = expansion(closure_terms)?;
-    let closure_scale = norm(&vals)?.max(1.0);
-    if finite(closure.hi + closure.lo)?.abs() / closure_scale > 128.0 * f64::EPSILON {
+    let closure: PriceCageMmTwofoldV17 = panel::expansion_sum(
+        [vals[0], -vals[6]]
+            .into_iter()
+            .chain(wedges.iter().flat_map(|w| [w.hi, w.lo])),
+    )
+    .map_err(numerical_error)?
+    .into();
+    if finite(closure.hi + closure.lo)?.abs() > 128.0 * f64::EPSILON * norm(&vals)? {
         return Err(PriceCageMmPanelErrorV17::Factorization(
             "basis closure failed".into(),
         ));
     }
     let spread = strip.map(|s| {
-        let mut oas = [0.0; 7];
-        for (k, &v) in vals.iter().enumerate() {
-            match strip_oas(v, s) {
-                Some(x) => oas[k] = x,
-                None => {
-                    return PriceCageMmSpreadBasisV17::Unavailable {
-                        stage: k,
-                        reason: "nonpositive or out-of-bracket debt strip".into(),
-                    };
-                }
+        let oas = match panel::spread_stages(
+            &s.times,
+            &s.discounted_promised_cash,
+            s.bracket,
+            s.root_tolerance,
+            &vals,
+        ) {
+            Ok(v) => v,
+            Err((stage, reason)) => {
+                return PriceCageMmSpreadBasisV17::Unavailable { stage, reason };
             }
-        }
+        };
         let mut ws = [PriceCageMmTwofoldV17::default(); 6];
         for k in 0..6 {
             match two_diff(oas[k + 1], oas[k]) {

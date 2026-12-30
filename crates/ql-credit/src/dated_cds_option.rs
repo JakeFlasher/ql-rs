@@ -1,11 +1,12 @@
 //! European single-name options on running-spread and post-Big-Bang fixed-coupon
-//! CDS contracts. Exercise precedes the first coupon.
-use crate::{
-    CreditError, DatedCds, DatedCdsValue, IsdaDiscount, ProtectionSide, SurvivalProbabilityCurve,
-    black_cds_option_price, price_dated_isda_cds,
-};
-use ql_ad::{Dual, Real, TapeScope};
-use ql_math::brent_solve;
+//! CDS contracts. Exercise precedes both maturity and the first coupon payment.
+//! [ISDA, Part B](https://www.isda.org/a/cMtEE/Part-7-%E2%80%93-Single-Name-CDS-Swaption-Standard-Terms-Supplement.pdf#page=8)
+//! makes exercise the trade date. Protection starts no earlier than the next
+//! calendar day, including when the supplied CDS starts on exercise.
+use crate::cds_option::{cash_spread_payoff, exercise_protection};
+use crate::{CreditError, DatedCds, IsdaDiscount, ProtectionSide, SurvivalProbabilityCurve};
+use ql_ad::{Dual, Real, ScaledJetCoeff, TapeScope, sum_products};
+use ql_math::try_brent_solve;
 use ql_time::Date;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -31,9 +32,10 @@ pub struct DatedCdsOptionValue<T: Real = f64> {
     pub front_end_protection_npv: T,
 }
 
-/// Post-Big-Bang European single-name swaption on a fixed-coupon CDS (e.g. `100` or
-/// `500` bps running coupon) with strike-spread upfront exercise matching ORE's
-/// `QuantExt::BlackCdsOptionEngine` (`forwardRiskyAnnuityStrike`) convention.
+/// European single-name swaption on a fixed-coupon CDS. As in ORE's
+/// `forwardRiskyAnnuityStrike`, the strike annuity is conditional on survival
+/// under its own flat hazard. Here both legs use the supplied ISDA schedule,
+/// the exercise upfront requires survival, and the effective strike is unfloored.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DatedFixedCouponCdsOption<T: Real = f64> {
     pub exercise: Date,
@@ -70,57 +72,55 @@ pub struct DatedFixedCouponCdsOptionReport<T: Real = f64> {
     pub strike_implied_hazard: T,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn price_forward_option_cds<T: Real>(
+fn forward_spread_annuity<T: Real>(
     cds: &DatedCds,
     exercise: Date,
-    notional: f64,
-    spread: T,
     recovery: T,
     discount: &IsdaDiscount<T>,
     credit: &SurvivalProbabilityCurve<T>,
-) -> Result<DatedCdsValue<T>, CreditError> {
-    if cds.start < exercise {
-        // When the underlying CDS starts before option expiry, forward protection
-        // entered upon exercise runs strictly from `exercise` onward so pre-expiry
-        // default risk is never double-counted with front-end protection.
+) -> Result<(T, T), CreditError> {
+    let stepped = cds.start <= exercise;
+    let forward_cds;
+    let underlying = if stepped {
+        // The ISDA leg integrates from the close preceding its step-in date.
+        // Leave the exercise date itself to front-end protection.
         let step = Date::from_days(
             exercise
                 .days()
                 .checked_add(1)
                 .ok_or(CreditError::InvalidInput)?,
         );
-        let forward_cds = DatedCds {
+        forward_cds = DatedCds {
             start: step,
             cash: cds.cash.max(exercise),
             ..cds.clone()
         };
-        crate::dated_isda::price_dated_isda_cds_flags(
-            &forward_cds,
-            ProtectionSide::Buyer,
-            notional,
-            spread,
-            T::zero(),
-            recovery,
-            discount,
-            credit,
-            true,
-            false,
-        )
+        &forward_cds
     } else {
-        price_dated_isda_cds(
-            cds,
-            ProtectionSide::Buyer,
-            notional,
-            spread,
-            T::zero(),
-            recovery,
-            discount,
-            credit,
-        )
+        cds
+    };
+    // Both quantities are per unit notional and independent of the strike.
+    let v = crate::dated_isda::price_dated_isda_cds_flags(
+        underlying,
+        ProtectionSide::Buyer,
+        1.0,
+        T::zero(),
+        T::zero(),
+        recovery,
+        discount,
+        credit,
+        stepped,
+        false,
+    )?;
+    let forward = v.fair_spread.ok_or(CreditError::ZeroRiskyAnnuity)?;
+    if !v.clean_annuity.all_lanes_finite() || v.clean_annuity.val() <= 0.0 {
+        return Err(CreditError::ZeroRiskyAnnuity);
     }
+    Ok((forward, v.clean_annuity))
 }
 
+/// Price a running-spread option. Exercise must precede maturity and the
+/// first payment. Protection can start on the next day or later.
 pub fn price_dated_cds_option<T: Real>(
     cds: &DatedCds,
     opt: &DatedCdsOption<T>,
@@ -135,7 +135,9 @@ pub fn price_dated_cds_option<T: Real>(
             || !opt.recovery.all_lanes_finite()
             || !(0.0..=1.0).contains(&opt.recovery.val())
             || credit.reference_date != eval
-            || opt.exercise >= cds.first_payment_date()
+            || !discount.valid()
+            || credit.validate_nodes().is_err()
+            || opt.exercise >= cds.first_payment_date().min(cds.maturity())
             || !opt.strike.all_lanes_finite()
             || opt.strike.val() < 0.
             || !opt.volatility.all_lanes_finite()
@@ -153,20 +155,8 @@ pub fn price_dated_cds_option<T: Real>(
                 front_end_protection_npv: T::zero(),
             });
         }
-        let v = price_forward_option_cds(
-            cds,
-            opt.exercise,
-            opt.notional,
-            opt.strike,
-            opt.recovery,
-            discount,
-            credit,
-        )?;
-        let forward = v.fair_spread.ok_or(CreditError::ZeroRiskyAnnuity)?;
-        let clean_annuity = v.clean_annuity;
-        if !clean_annuity.all_lanes_finite() || clean_annuity.val() <= 0.0 {
-            return Err(CreditError::ZeroRiskyAnnuity);
-        }
+        let (forward, clean_annuity) =
+            forward_spread_annuity(cds, opt.exercise, opt.recovery, discount, credit)?;
         let t = (i64::from(opt.exercise.days()) - i64::from(eval.days())) as f64 / 365.;
         let df = discount.discount_factor(t);
         let pd = credit.default_probability(0., t);
@@ -180,23 +170,19 @@ pub fn price_dated_cds_option<T: Real>(
         }
         let payer = opt.side == ProtectionSide::Buyer;
         let notional = T::from_f64(opt.notional);
-        let spread_leg = black_cds_option_price(
+        let spread_leg = cash_spread_payoff(
             forward,
             opt.strike,
             clean_annuity,
             opt.volatility,
             T::from_f64(t),
-            pd,
-            df,
-            opt.recovery,
-            notional,
             payer,
-            true,
+            notional,
         );
         // For a single name the non-knockout payer also receives the default claim
         // to exercise. It is not a shift of the strike or the Black forward.
         let fep = if payer && !opt.knocks_out {
-            notional * (T::one() - opt.recovery) * pd * df
+            exercise_protection(notional, opt.recovery, pd, df)
         } else {
             T::zero()
         };
@@ -230,9 +216,7 @@ fn solve_strike_flat_hazard<T: Real>(
     let disc_f64 = discount.map(|x| x.val());
     let eval_fair_f64 = |lam: f64| -> Result<f64, CreditError> {
         let c = SurvivalProbabilityCurve::try_new(eval, vec![t_pillar], vec![lam])?;
-        price_forward_option_cds(cds, exercise, 1.0, 0.0, r0, &disc_f64, &c)?
-            .fair_spread
-            .ok_or(CreditError::ZeroRiskyAnnuity)
+        Ok(forward_spread_annuity(cds, exercise, r0, &disc_f64, &c)?.0)
     };
     let lam_star = if k0 == 0.0 {
         0.0
@@ -246,8 +230,14 @@ fn solve_strike_flat_hazard<T: Real>(
                 ));
             }
         }
-        let mut f = |lam: f64| eval_fair_f64(lam.max(0.0)).unwrap_or(f64::NAN) - k0;
-        brent_solve(&mut f, 0.0, hi, 1e-15, 200).map_err(|e| CreditError::Solver(e.to_string()))?
+        try_brent_solve(
+            |lam| Ok(eval_fair_f64(lam.max(0.0))? - k0),
+            0.0,
+            hi,
+            1e-15,
+            200,
+            |e| CreditError::Solver(e.to_string()),
+        )?
     };
 
     if r0 >= 1.0 {
@@ -259,47 +249,39 @@ fn solve_strike_flat_hazard<T: Real>(
         vec![t_pillar],
         vec![Dual::<1>::variable(lam_star, 0)],
     )?;
-    let slope = price_forward_option_cds(
-        cds,
-        exercise,
-        1.0,
-        Dual::<1>::zero(),
-        Dual::<1>::from_value(r0),
-        &disc_d1,
-        &c_d1,
-    )?
-    .fair_spread
-    .ok_or(CreditError::ZeroRiskyAnnuity)?
-    .d[0];
+    let slope = forward_spread_annuity(cds, exercise, Dual::<1>::from_value(r0), &disc_d1, &c_d1)?
+        .0
+        .d[0];
     if !slope.is_finite() || slope <= 0.0 {
         return Err(CreditError::Solver(
             "non-positive spread sensitivity at strike-implied hazard".into(),
         ));
     }
 
-    let mut lam = T::from_f64(lam_star);
-    let n_ift = if T::needs_second_order() { 2 } else { 1 };
-    for _ in 0..n_ift {
-        let c_t = SurvivalProbabilityCurve::try_new(eval, vec![t_pillar], vec![lam])?;
-        let fs = price_forward_option_cds(cds, exercise, 1.0, T::zero(), recovery, discount, &c_t)?
-            .fair_spread
-            .ok_or(CreditError::ZeroRiskyAnnuity)?;
-        let err = fs - strike_spread;
-        lam -= err / slope;
-        if lam.val() < 0.0 && lam_star == 0.0 {
-            lam -= T::from_f64(lam.val());
-        }
-    }
-    if !lam.all_lanes_finite() || lam.val() < 0.0 {
+    let lam = ql_ad::try_ift_lift_1d_fallible(
+        lam_star,
+        slope,
+        |lam| {
+            let c = SurvivalProbabilityCurve::try_new(eval, vec![t_pillar], vec![lam])?;
+            let err =
+                forward_spread_annuity(cds, exercise, recovery, discount, &c)?.0 - strike_spread;
+            Ok(if lam_star == 0.0 && err.val() > 0.0 {
+                err - err.val()
+            } else {
+                err
+            })
+        },
+        |_| CreditError::InvalidInput,
+    )?;
+    if lam.val() < 0.0 {
         return Err(CreditError::InvalidInput);
     }
     Ok(lam)
 }
 
-/// Price a post-Big-Bang fixed-coupon (`100`/`500` bps) European single-name CDS swaption
-/// with upfront strike exercise matching ORE's `QuantExt::BlackCdsOptionEngine`
-/// (`forwardRiskyAnnuityStrike`) and exact knock-out vs non-knock-out (`+ FEP`) Black-76
-/// valuation in `<T: Real>`.
+/// Price a [fixed-coupon swaption](DatedFixedCouponCdsOption) with Black-76.
+/// A non-knockout payer also receives front-end protection at expiry.
+/// The same exercise and step-in rules apply as in [`price_dated_cds_option`].
 pub fn try_price_dated_fixed_coupon_cds_option<T: Real>(
     cds: &DatedCds,
     opt: &DatedFixedCouponCdsOption<T>,
@@ -322,7 +304,7 @@ pub fn try_price_dated_fixed_coupon_cds_option<T: Real>(
             || credit.reference_date != eval
             || !discount.valid()
             || credit.validate_nodes().is_err()
-            || opt.exercise >= cds.first_payment_date()
+            || opt.exercise >= cds.first_payment_date().min(cds.maturity())
         {
             return Err(CreditError::InvalidInput);
         }
@@ -340,20 +322,8 @@ pub fn try_price_dated_fixed_coupon_cds_option<T: Real>(
             });
         }
 
-        let v = price_forward_option_cds(
-            cds,
-            opt.exercise,
-            1.0,
-            opt.fixed_coupon,
-            opt.recovery,
-            discount,
-            credit,
-        )?;
-        let forward = v.fair_spread.ok_or(CreditError::ZeroRiskyAnnuity)?;
-        let forward_risky_annuity = v.clean_annuity;
-        if !forward_risky_annuity.all_lanes_finite() || forward_risky_annuity.val() <= 0.0 {
-            return Err(CreditError::ZeroRiskyAnnuity);
-        }
+        let (forward, forward_risky_annuity) =
+            forward_spread_annuity(cds, opt.exercise, opt.recovery, discount, credit)?;
 
         let t = (i64::from(opt.exercise.days()) - i64::from(eval.days())) as f64 / 365.0;
         let df = discount.discount_factor(t);
@@ -382,46 +352,38 @@ pub fn try_price_dated_fixed_coupon_cds_option<T: Real>(
         )?;
         let strike_curve =
             SurvivalProbabilityCurve::try_new(eval, vec![t_pillar], vec![strike_implied_hazard])?;
-        let v_k = price_forward_option_cds(
-            cds,
-            opt.exercise,
-            1.0,
-            opt.fixed_coupon,
-            opt.recovery,
-            discount,
-            &strike_curve,
-        )?;
+        let (_, strike_annuity) =
+            forward_spread_annuity(cds, opt.exercise, opt.recovery, discount, &strike_curve)?;
         let q_k_te = strike_curve.survival_probability(t);
-        if !v_k.clean_annuity.all_lanes_finite()
-            || v_k.clean_annuity.val() <= 0.0
-            || !q_k_te.all_lanes_finite()
-            || q_k_te.val() <= 0.0
-        {
+        if !q_k_te.all_lanes_finite() || q_k_te.val() <= 0.0 {
             return Err(CreditError::ZeroRiskyAnnuity);
         }
-        let forward_risky_annuity_strike = v_k.clean_annuity / (df * q_k_te);
+        let forward_risky_annuity_strike = strike_annuity / (df * q_k_te);
         let strike_upfront_fraction =
             (opt.strike_spread - opt.fixed_coupon) * forward_risky_annuity_strike;
-        let adjusted_strike_spread =
-            opt.fixed_coupon + (df * q_te * strike_upfront_fraction) / forward_risky_annuity;
+        // Cancel the exercise discount and net the two coupon cash amounts
+        // before adding the strike. Rounding the upfront first loses tiny strikes.
+        let w = ScaledJetCoeff::from_f64;
+        let scale = w(1.) / w(q_k_te.val()) / w(forward_risky_annuity.val());
+        let adjusted_strike_spread = sum_products(&[
+            (scale, [opt.fixed_coupon, q_k_te, forward_risky_annuity]),
+            (-scale, [opt.fixed_coupon, q_te, strike_annuity]),
+            (scale, [opt.strike_spread, q_te, strike_annuity]),
+        ]) / sum_products(&[(scale, [q_k_te, forward_risky_annuity])]);
 
         let payer = opt.side == ProtectionSide::Buyer;
         let notional = T::from_f64(opt.notional);
-        let knockout_npv = black_cds_option_price(
+        let knockout_npv = cash_spread_payoff(
             forward,
             adjusted_strike_spread,
             forward_risky_annuity,
             opt.volatility,
             T::from_f64(t),
-            pd,
-            df,
-            opt.recovery,
-            notional,
             payer,
-            true,
+            notional,
         );
         let front_end_protection_npv = if payer && !opt.knocks_out {
-            notional * (T::one() - opt.recovery) * pd * df
+            exercise_protection(notional, opt.recovery, pd, df)
         } else {
             T::zero()
         };

@@ -2,12 +2,14 @@
 //! and sticky-strike vs sticky-delta vega Jacobians with exact `<T: Real>` AD.
 
 use crate::black_delta::{
-    FxDeltaCalculator, FxDeltaConvention, FxDeltaError, FxOptionSide, log_ratio,
+    FxDeltaCalculator, FxDeltaConvention, FxDeltaError, FxOptionSide, log_pa_at_strike, log_ratio,
+    strike_at,
 };
 use crate::{garman_kohlhagen_price, garman_kohlhagen_spot_delta, garman_kohlhagen_vega};
 use nalgebra::{Matrix3, Vector3};
-use ql_ad::{Dual, Dual2, Real, try_ift_lift_1d};
-use ql_math::try_inv_norm_cdf;
+use ql_ad::{Dual, Dual2, Jet1, Real};
+use ql_math::normal_inverse_mills_ratio_ad as hazard;
+use ql_vol::{AdSabrSmile, sabr_quote_sensitivities};
 use thiserror::Error;
 
 /// Errors returned by SABR FX delta-smile evaluation, strike inversion, and calibration.
@@ -221,6 +223,16 @@ impl<T: Real> FxMarketSmileQuotes<T> {
         self.rr_10d.is_some() && self.bf_10d.is_some()
     }
 
+    fn entries(&self) -> [T; 5] {
+        [
+            self.atm_dns_vol,
+            self.rr_25d,
+            self.bf_25d,
+            self.rr_10d.unwrap_or_else(T::zero),
+            self.bf_10d.unwrap_or_else(T::zero),
+        ]
+    }
+
     pub fn validate(&self) -> Result<(), SabrFxSmileError> {
         if ![self.atm_dns_vol, self.rr_25d, self.bf_25d]
             .iter()
@@ -308,80 +320,47 @@ pub struct SabrFxCalibrationResult<T: Real = f64> {
     pub iterations: usize,
 }
 
-// -----------------------------------------------------------------------------
-// Smooth C-infinity Hagan lognormal SABR kernel + local Jet<T, M> helper
-// -----------------------------------------------------------------------------
-
-/// Smooth cancellation-free $z / \chi(z)$ across $z = 0$ (both $K \to F$ and $\nu \to 0$)
-/// for any `T: Real` (`f64`, `Dual`, `Dual2`, `TapeVar`).
-///
-/// For $|z| \le 0.05$, integrates the Legendre generating function
-/// $\chi'(z) = (1 - 2\rho z + z^2)^{-1/2} = \sum_{n=0}^\infty P_n(\rho) z^n$ term-by-term:
-/// $\chi(z)/z = \sum_{n=0}^{16} \frac{P_n(\rho)}{n+1} z^n$, truncation error $< 5 \times 10^{-24}$.
-fn sabr_z_over_chi<T: Real>(z: T, rho: T) -> T {
-    if z.val().abs() <= 0.05 {
-        let mut coeffs = [T::one(); 17];
-        let (mut prev, mut curr) = (T::one(), rho);
-        coeffs[1] = rho * 0.5;
-        for (n, coeff) in coeffs.iter_mut().enumerate().skip(2) {
-            let next = (rho * curr * (2 * n - 1) as f64 - prev * (n - 1) as f64) / n as f64;
-            *coeff = next / (n + 1) as f64;
-            (prev, curr) = (curr, next);
-        }
-        let mut poly = coeffs[16];
-        for &c in coeffs[..16].iter().rev() {
-            poly = poly * z + c;
-        }
-        T::one() / poly
-    } else {
-        let u = z * (z - rho * 2.0);
-        let d = (T::one() + u).sqrt();
-        let dm1 = u / (d + 1.0);
-        let chi = if z.val() >= rho.val() {
-            ((dm1 + z) / (T::one() - rho)).ln_1p()
-        } else {
-            -((dm1 - z) / (T::one() + rho)).ln_1p()
-        };
-        z / chi
+// Use the same Hagan (2002) Eq. 2.17 kernel for prices, strike
+// inversion and quote sensitivities. The FX boundary also admits T=0.
+fn hagan<T: Real, U: Real>(
+    forward: T,
+    expiry: T,
+    p: &SabrFxSmileParams<T>,
+    lift: impl Fn(T) -> U,
+) -> AdSabrSmile<U> {
+    AdSabrSmile {
+        forward: lift(forward),
+        expiry: lift(expiry),
+        alpha: lift(p.alpha),
+        beta: lift(p.beta),
+        rho: lift(p.rho),
+        nu: lift(p.nu),
     }
 }
 
-/// Evaluates Hagan lognormal SABR implied volatility at log-moneyness $x = \ln(K / F)$.
-#[inline]
-fn sabr_lognormal_vol_at_x<T: Real>(
-    x: T,
-    forward: T,
-    expiry: T,
-    params: &SabrFxSmileParams<T>,
-) -> T {
-    let l = -x; // ln(F / K)
-    let alpha = params.alpha;
-    let beta = params.beta;
-    let rho = params.rho;
-    let nu = params.nu;
-
-    let const_beta_one = beta.val() == 1.0 && !beta.has_nonzero_derivative_lanes();
-    let (m, x0, c_cev) = if const_beta_one {
-        (T::one(), alpha, T::zero())
-    } else {
-        let omb = T::one() - beta;
-        let m = ((forward.ln() * 2.0 + x) * (omb * 0.5)).exp();
-        let gl = omb * l;
-        let gl2 = gl * gl;
-        let d_log = T::one() + gl2 / 24.0 + gl2 * gl2 / 1920.0;
-        let x0 = alpha / (m * d_log);
-        let omb_a_over_m = omb * alpha / m;
-        let c_cev = omb_a_over_m * omb_a_over_m / 24.0;
-        (m, x0, c_cev)
+fn vol_at_x<T: Real>(x: T, model: AdSabrSmile<T>) -> T {
+    let Ok(k) = strike_at(model.forward, x) else {
+        return T::from_f64(f64::NAN);
     };
+    let gap = if x.val().abs() <= 0.5 {
+        -model.forward * x.exp_m1()
+    } else {
+        model.forward - k
+    };
+    model.vol_with_difference(k, gap)
+}
 
-    let c_cross = rho * beta * nu * alpha / (m * 4.0);
-    let c_vv = (T::from_f64(2.0) - rho * rho * 3.0) * nu * nu / 24.0;
-    let x1 = T::one() + expiry * (c_cev + c_cross + c_vv);
+fn sabr_lognormal_vol_at_x<T: Real>(x: T, f: T, t: T, p: &SabrFxSmileParams<T>) -> T {
+    vol_at_x(x, hagan(f, t, p, |v| v))
+}
 
-    let z = (nu / alpha) * m * l;
-    let x2 = sabr_z_over_chi(z, rho);
-    x0 * x1 * x2
+fn lift_log_moneyness<T: Real>(
+    x_star: f64,
+    slope: f64,
+    residual: impl Fn(T) -> T,
+) -> Result<T, SabrFxSmileError> {
+    ql_ad::try_ift_lift_1d_iterated(x_star, slope, residual)
+        .map_err(|_| SabrFxSmileError::DeltaSolverFailed("invalid delta strike lift"))
 }
 
 /// Validated Hagan (2002) lognormal SABR implied volatility $\sigma_{\mathrm{SABR}}(K, F, T; \alpha, \beta, \rho, \nu)$.
@@ -406,8 +385,7 @@ pub fn try_sabr_lognormal_vol<T: Real>(
                 "strike and forward must be positive and finite; expiry must be finite and >= 0",
             ));
         }
-        let x = log_ratio(strike, forward);
-        let vol = sabr_lognormal_vol_at_x(x, forward, expiry, params);
+        let vol = hagan(forward, expiry, params, |v| v).vol(strike);
         if !vol.all_lanes_finite() || vol.val() <= 0.0 {
             return Err(SabrFxSmileError::InvalidInput(
                 "SABR implied volatility is non-finite or non-positive",
@@ -417,299 +395,18 @@ pub fn try_sabr_lognormal_vol<T: Real>(
     })
 }
 
-/// Lightweight local first-order forward jet over `T: Real` for exact analytical partials
-/// preserving all outer AD lanes (`Dual`, `Dual2`, `TapeVar`).
-#[derive(Copy, Clone)]
-struct Jet<T: Real, const M: usize> {
-    v: T,
-    d: [T; M],
-}
-
-impl<T: Real, const M: usize> Jet<T, M> {
-    #[inline]
-    fn c(v: T) -> Self {
-        Self {
-            v,
-            d: [T::zero(); M],
-        }
-    }
-
-    #[inline]
-    fn var(v: T, idx: usize) -> Self {
-        let mut d = [T::zero(); M];
-        d[idx] = T::one();
-        Self { v, d }
-    }
-
-    #[inline]
-    fn add(self, rhs: Self) -> Self {
-        let mut d = [T::zero(); M];
-        for i in 0..M {
-            d[i] = self.d[i] + rhs.d[i];
-        }
-        Self {
-            v: self.v + rhs.v,
-            d,
-        }
-    }
-
-    #[inline]
-    fn sub(self, rhs: Self) -> Self {
-        let mut d = [T::zero(); M];
-        for i in 0..M {
-            d[i] = self.d[i] - rhs.d[i];
-        }
-        Self {
-            v: self.v - rhs.v,
-            d,
-        }
-    }
-
-    #[inline]
-    fn neg(self) -> Self {
-        let mut d = [T::zero(); M];
-        for i in 0..M {
-            d[i] = -self.d[i];
-        }
-        Self { v: -self.v, d }
-    }
-
-    #[inline]
-    fn scale(self, s: f64) -> Self {
-        let mut d = [T::zero(); M];
-        for i in 0..M {
-            d[i] = self.d[i] * s;
-        }
-        Self { v: self.v * s, d }
-    }
-
-    #[inline]
-    fn mul(self, rhs: Self) -> Self {
-        let mut d = [T::zero(); M];
-        for i in 0..M {
-            d[i] = self.d[i] * rhs.v + self.v * rhs.d[i];
-        }
-        Self {
-            v: self.v * rhs.v,
-            d,
-        }
-    }
-
-    #[inline]
-    fn div(self, rhs: Self) -> Self {
-        let inv = T::one() / rhs.v;
-        let q = self.v * inv;
-        let mut d = [T::zero(); M];
-        for i in 0..M {
-            d[i] = (self.d[i] - q * rhs.d[i]) * inv;
-        }
-        Self { v: q, d }
-    }
-
-    #[inline]
-    fn unary(self, v: T, slope: T) -> Self {
-        let mut d = [T::zero(); M];
-        for i in 0..M {
-            d[i] = slope * self.d[i];
-        }
-        Self { v, d }
-    }
-
-    #[inline]
-    fn ln(self) -> Self {
-        self.unary(self.v.ln(), T::one() / self.v)
-    }
-
-    #[inline]
-    fn ln_1p(self) -> Self {
-        self.unary(self.v.ln_1p(), T::one() / (T::one() + self.v))
-    }
-
-    #[inline]
-    fn exp(self) -> Self {
-        let e = self.v.exp();
-        self.unary(e, e)
-    }
-
-    #[inline]
-    fn sqrt(self) -> Self {
-        let s = self.v.sqrt();
-        self.unary(s, T::from_f64(0.5) / s)
-    }
-
-    #[inline]
-    fn norm_cdf(self) -> Self {
-        self.unary(self.v.norm_cdf(), self.v.norm_pdf())
-    }
-}
-
-fn sabr_z_over_chi_jet<T: Real, const M: usize>(z: Jet<T, M>, rho: Jet<T, M>) -> Jet<T, M> {
-    let one = Jet::c(T::one());
-    if z.v.val().abs() <= 0.05 {
-        let mut coeffs = [one; 17];
-        let (mut prev, mut curr) = (one, rho);
-        coeffs[1] = rho.scale(0.5);
-        for (n, coeff) in coeffs.iter_mut().enumerate().skip(2) {
-            let next = rho
-                .mul(curr)
-                .scale((2 * n - 1) as f64)
-                .sub(prev.scale((n - 1) as f64))
-                .scale(1.0 / n as f64);
-            *coeff = next.scale(1.0 / (n + 1) as f64);
-            (prev, curr) = (curr, next);
-        }
-        let mut poly = coeffs[16];
-        for &c in coeffs[..16].iter().rev() {
-            poly = poly.mul(z).add(c);
-        }
-        one.div(poly)
-    } else {
-        let u = z.mul(z.sub(rho.scale(2.0)));
-        let d = one.add(u).sqrt();
-        let dm1 = u.div(d.add(one));
-        let chi = if z.v.val() >= rho.v.val() {
-            dm1.add(z).div(one.sub(rho)).ln_1p()
-        } else {
-            dm1.sub(z).div(one.add(rho)).ln_1p().neg()
-        };
-        z.div(chi)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sabr_lognormal_vol_at_x_jet<T: Real, const M: usize>(
-    x: Jet<T, M>,
-    forward: Jet<T, M>,
-    expiry: Jet<T, M>,
-    alpha: Jet<T, M>,
-    beta: Jet<T, M>,
-    rho: Jet<T, M>,
-    nu: Jet<T, M>,
-) -> Jet<T, M> {
-    let one = Jet::c(T::one());
-    let l = x.neg();
-    let const_beta_one = beta.v.val() == 1.0
-        && !beta.v.has_nonzero_derivative_lanes()
-        && beta
-            .d
-            .iter()
-            .all(|di| di.val() == 0.0 && !di.has_nonzero_derivative_lanes());
-    let (m, x0, c_cev) = if const_beta_one {
-        (one, alpha, Jet::c(T::zero()))
-    } else {
-        let omb = one.sub(beta);
-        let m = forward.ln().scale(2.0).add(x).mul(omb.scale(0.5)).exp();
-        let gl = omb.mul(l);
-        let gl2 = gl.mul(gl);
-        let d_log = one
-            .add(gl2.scale(1.0 / 24.0))
-            .add(gl2.mul(gl2).scale(1.0 / 1920.0));
-        let x0 = alpha.div(m.mul(d_log));
-        let omb_a_over_m = omb.mul(alpha).div(m);
-        let c_cev = omb_a_over_m.mul(omb_a_over_m).scale(1.0 / 24.0);
-        (m, x0, c_cev)
-    };
-    let c_cross = rho.mul(beta).mul(nu).mul(alpha).div(m.scale(4.0));
-    let c_vv = Jet::c(T::from_f64(2.0))
-        .sub(rho.mul(rho).scale(3.0))
-        .mul(nu)
-        .mul(nu)
-        .scale(1.0 / 24.0);
-    let x1 = one.add(expiry.mul(c_cev.add(c_cross).add(c_vv)));
-    let z = nu.div(alpha).mul(m).mul(l);
-    let x2 = sabr_z_over_chi_jet(z, rho);
-    x0.mul(x1).mul(x2)
-}
-
-// -----------------------------------------------------------------------------
-// Cancellation-free Gaussian tail helpers (aligned with black_delta.rs)
-// -----------------------------------------------------------------------------
-
-fn mills<T: Real>(y: T) -> T {
-    let inv = T::one() / y;
-    let inv2 = inv * inv;
-    let mut term = T::one();
-    let mut sum = term;
-    for j in 1..48 {
-        term = term * inv2 * (-((2 * j - 1) as f64));
-        sum += term;
-        if term.val().abs() <= f64::EPSILON * sum.val().abs() {
-            break;
-        }
-    }
-    inv * sum
-}
-
-fn hazard<T: Real>(z: T) -> T {
-    if z.val() < -12.0 {
-        T::one() / mills(-z)
-    } else {
-        z.norm_pdf() / z.norm_cdf()
-    }
-}
-
-fn log_phi_jet<T: Real, const M: usize>(z: Jet<T, M>) -> Jet<T, M> {
-    if z.v.val() < -12.0 {
-        let neg_z = z.neg();
-        let inv = Jet::c(T::one()).div(neg_z);
-        let inv2 = inv.mul(inv);
-        let mut term = Jet::c(T::one());
-        let mut sum = term;
-        for j in 1..48 {
-            term = term.mul(inv2).scale(-((2 * j - 1) as f64));
-            sum = sum.add(term);
-            if term.v.val().abs() <= f64::EPSILON * sum.v.val().abs() {
-                break;
-            }
-        }
-        let m = inv.mul(sum);
-        z.mul(z)
-            .scale(-0.5)
-            .sub(Jet::c(T::from_f64(0.5 * std::f64::consts::TAU.ln())))
-            .add(m.ln())
-    } else if z.v.val() >= 0.0 {
-        z.neg().norm_cdf().neg().ln_1p()
-    } else {
-        z.norm_cdf().ln()
-    }
-}
-
-fn log_pa_jet<T: Real, const M: usize>(x: Jet<T, M>, s: Jet<T, M>, phi: f64) -> Jet<T, M> {
-    let z = x.neg().div(s).sub(s.scale(0.5)).scale(phi);
-    if z.v.val() < -12.0 {
-        let h = z.add(s.scale(phi));
-        let neg_z = z.neg();
-        let inv = Jet::c(T::one()).div(neg_z);
-        let inv2 = inv.mul(inv);
-        let mut term = Jet::c(T::one());
-        let mut sum = term;
-        for j in 1..48 {
-            term = term.mul(inv2).scale(-((2 * j - 1) as f64));
-            sum = sum.add(term);
-            if term.v.val().abs() <= f64::EPSILON * sum.v.val().abs() {
-                break;
-            }
-        }
-        let m = inv.mul(sum);
-        h.mul(h)
-            .scale(-0.5)
-            .sub(Jet::c(T::from_f64(0.5 * std::f64::consts::TAU.ln())))
-            .add(m.ln())
-    } else {
-        x.add(log_phi_jet(z))
+// L = x + log Phi(z). Keep the combined tail exponents in L itself.
+fn log_pa_jet<T: Real>(x: Jet1<T>, s: Jet1<T>, phi: f64) -> Jet1<T> {
+    let z = (-x / s - s * 0.5) * phi;
+    Jet1 {
+        v: log_pa_at_strike(x.v, z.v, s.v, phi),
+        dv: x.dv + hazard(z.v) * z.dv,
     }
 }
 
 fn log_pa_real<T: Real>(x: T, s: T, phi: f64) -> T {
     let z = (-x / s - s * 0.5) * phi;
-    if z.val() < -12.0 {
-        let h = z + s * phi;
-        -h * h * 0.5 - 0.5 * std::f64::consts::TAU.ln() + mills(-z).ln()
-    } else if z.val() >= 0.0 {
-        x + (-(-z).norm_cdf()).ln_1p()
-    } else {
-        x + z.norm_cdf().ln()
-    }
+    log_pa_at_strike(x, z, s, phi)
 }
 
 /// Invert a $3 \times 3$ matrix over `T: Real` using partial pivoting on primal magnitude.
@@ -782,6 +479,18 @@ fn invert_3x3<T: Real>(a: [[T; 3]; 3]) -> Result<[[T; 3]; 3], SabrFxSmileError> 
 // Safeguarded 1D primal root solvers for ATM-DNS and Strike-from-Delta
 // -----------------------------------------------------------------------------
 
+fn strike_bounds(f: f64) -> Result<(f64, f64), SabrFxSmileError> {
+    if !f.is_finite() || f <= 0. {
+        return Err(SabrFxSmileError::InvalidInput("unrepresentable FX forward"));
+    }
+    let log = f.ln();
+    Ok((f64::from_bits(1).ln() - log, f64::MAX.ln() - log))
+}
+
+fn newton_tolerance(x: f64) -> f64 {
+    1e-14 * (1.0 + x.abs())
+}
+
 fn safeguarded_newton_1d(
     mut x: f64,
     x_min: f64,
@@ -799,7 +508,7 @@ fn safeguarded_newton_1d(
         if !fx.is_finite() || !dfx.is_finite() {
             return None;
         }
-        if fx.abs() <= 1e-14 * (1.0 + x.abs()) {
+        if fx.abs() <= newton_tolerance(x) {
             if dfx.abs() > 1e-15 {
                 let polished = (x - fx / dfx).clamp(lo, hi);
                 if let Some((fp, _)) = eval(polished)
@@ -968,18 +677,7 @@ fn primal_sabr_vol_d1(
     params: &SabrFxSmileParams<f64>,
 ) -> Option<(f64, f64)> {
     let xd = Dual::<1>::variable(x, 0);
-    let p_d = SabrFxSmileParams {
-        alpha: Dual::from_value(params.alpha),
-        beta: Dual::from_value(params.beta),
-        rho: Dual::from_value(params.rho),
-        nu: Dual::from_value(params.nu),
-    };
-    let v = sabr_lognormal_vol_at_x(
-        xd,
-        Dual::from_value(forward),
-        Dual::from_value(expiry),
-        &p_d,
-    );
+    let v = vol_at_x(xd, hagan(forward, expiry, params, Dual::from_value));
     if v.val.is_finite() && v.val > 0.0 && v.d[0].is_finite() {
         Some((v.val, v.d[0]))
     } else {
@@ -994,18 +692,7 @@ fn primal_sabr_vol_d2(
     params: &SabrFxSmileParams<f64>,
 ) -> Option<Dual2<1>> {
     let xd = Dual2::<1>::variable(x, 0);
-    let p_d = SabrFxSmileParams {
-        alpha: Dual2::from_value(params.alpha),
-        beta: Dual2::from_value(params.beta),
-        rho: Dual2::from_value(params.rho),
-        nu: Dual2::from_value(params.nu),
-    };
-    let v = sabr_lognormal_vol_at_x(
-        xd,
-        Dual2::from_value(forward),
-        Dual2::from_value(expiry),
-        &p_d,
-    );
+    let v = vol_at_x(xd, hagan(forward, expiry, params, Dual2::from_value));
     if v.all_lanes_finite() && v.val > 0.0 {
         Some(v)
     } else {
@@ -1082,7 +769,7 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
 
     #[inline]
     pub fn forward(&self) -> T {
-        self.spot * ((self.r_dom - self.r_for) * self.expiry).exp()
+        crate::black_delta::forward_level(self.spot, (self.r_dom - self.r_for) * self.expiry)
     }
 
     #[inline]
@@ -1125,18 +812,14 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
                     "strike must be finite and strictly positive",
                 ));
             }
-            let f = self.forward();
-            let x = log_ratio(strike, f);
-            let jet = sabr_lognormal_vol_at_x_jet(
-                Jet::<T, 1>::var(x, 0),
-                Jet::c(f),
-                Jet::c(self.expiry),
-                Jet::c(self.params.alpha),
-                Jet::c(self.params.beta),
-                Jet::c(self.params.rho),
-                Jet::c(self.params.nu),
-            );
-            let dsig_dk = jet.d[0] / strike;
+            let jet = hagan(
+                self.forward(),
+                self.expiry,
+                &self.params,
+                Jet1::<T>::constant,
+            )
+            .vol(Jet1::variable(strike));
+            let dsig_dk = jet.dv;
             if !jet.v.all_lanes_finite() || jet.v.val() <= 0.0 || !dsig_dk.all_lanes_finite() {
                 return Err(SabrFxSmileError::InvalidInput(
                     "non-finite or non-positive SABR volatility/slope",
@@ -1173,6 +856,7 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
         self.validate_section()?;
         let f = self.forward();
         let f0 = f.val();
+        let (xmin, xmax) = strike_bounds(f0)?;
         let t0 = self.expiry.val();
         let p0 = self.params.primal();
         let eta = self.delta_convention.atm_eta();
@@ -1182,7 +866,7 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
         )?;
         let x_init = eta * v_atmf * v_atmf * t0;
 
-        let x_star = safeguarded_newton_1d(x_init, -20.0, 20.0, |x| {
+        let x_star = safeguarded_newton_1d(x_init, xmin, xmax, |x| {
             let (sig, dsig_dx) = primal_sabr_vol_d1(x, f0, t0, &p0)?;
             let g = x - eta * sig * sig * t0;
             let dg = 1.0 - 2.0 * eta * sig * dsig_dx * t0;
@@ -1192,36 +876,19 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
             "failed to converge ATM-DNS strike on SABR smile",
         ))?;
 
-        let x0_t = T::from_f64(x_star);
-        let sig_jet = sabr_lognormal_vol_at_x_jet(
-            Jet::<T, 1>::var(x0_t, 0),
-            Jet::c(f),
-            Jet::c(self.expiry),
-            Jet::c(self.params.alpha),
-            Jet::c(self.params.beta),
-            Jet::c(self.params.rho),
-            Jet::c(self.params.nu),
-        );
-        let g_val = x0_t - sig_jet.v * sig_jet.v * self.expiry * eta;
-        let g_x = T::one() - sig_jet.v * sig_jet.d[0] * self.expiry * (2.0 * eta);
-        if g_x.val().abs() <= 1e-12 {
+        let (sig, ds) = primal_sabr_vol_d1(x_star, f0, t0, &p0).ok_or(
+            SabrFxSmileError::DeltaSolverFailed("invalid SABR volatility at ATM-DNS"),
+        )?;
+        let slope = 1. - 2. * eta * sig * ds * t0;
+        if slope.abs() <= 1e-12 {
             return Err(SabrFxSmileError::DeltaSolverFailed(
                 "singular ATM-DNS strike derivative",
             ));
         }
-
-        let g_xx = if T::needs_second_order() {
-            let sig_d2 = primal_sabr_vol_d2(x_star, f0, t0, &p0).ok_or(
-                SabrFxSmileError::DeltaSolverFailed("failed ATM-DNS curvature evaluation"),
-            )?;
-            let g_d2 = Dual2::<1>::variable(x_star, 0) - sig_d2 * sig_d2 * (eta * t0);
-            g_d2.d2[0][0]
-        } else {
-            0.0
-        };
-
-        try_ift_lift_1d(x_star, |_| g_val, g_x, g_xx)
-            .map_err(|_| SabrFxSmileError::DeltaSolverFailed("ATM-DNS IFT lift failed"))
+        lift_log_moneyness(x_star, slope, |x| {
+            let v = sabr_lognormal_vol_at_x(x, f, self.expiry, &self.params);
+            x - v * v * self.expiry * eta
+        })
     }
 
     /// Exact ATM delta-neutral straddle strike $K_{\mathrm{ATM}}$ and implied volatility
@@ -1230,7 +897,7 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
         ql_ad::TapeScope::rollback_on_err(|| {
             let x_atm = self.try_atm_dns_log_moneyness()?;
             let f = self.forward();
-            let k_atm = f * x_atm.exp();
+            let k_atm = strike_at(f, x_atm)?;
             let vol_atm = sabr_lognormal_vol_at_x(x_atm, f, self.expiry, &self.params);
             if !k_atm.all_lanes_finite()
                 || k_atm.val() <= 0.0
@@ -1273,6 +940,7 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
         let weight = self.delta_weight();
         let sqrt_t = self.expiry.sqrt();
         let f0 = f.val();
+        let (xmin, xmax) = strike_bounds(f0)?;
         let t0 = self.expiry.val();
         let sqrt_t0 = sqrt_t.val();
         let p0 = self.params.primal();
@@ -1282,16 +950,21 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
         )?;
         let s0 = v0 * sqrt_t0;
 
-        if !self.delta_convention.is_premium_adjusted() {
-            let p_target = abs_delta / weight;
-            if p_target.val() <= 0.0 || p_target.val() >= 1.0 {
-                return Err(SabrFxSmileError::DeltaSolverFailed(
-                    "unadjusted delta out of attainable open interval (0, weight)",
-                ));
-            }
-            let z_target = try_inv_norm_cdf(p_target).map_err(|_| {
-                SabrFxSmileError::DeltaSolverFailed("inverse normal CDF failed for target delta")
-            })?;
+        let black = |sd| {
+            FxDeltaCalculator::new(
+                side,
+                self.delta_convention.into(),
+                self.spot.val(),
+                (-self.r_dom.val() * t0).exp(),
+                (-self.r_for.val() * t0).exp(),
+                sd,
+            )
+        };
+        let x = if !self.delta_convention.is_premium_adjusted() {
+            let z_target =
+                crate::black_delta::unadjusted_quantile(abs_delta, weight).map_err(|_| {
+                    SabrFxSmileError::DeltaSolverFailed("unadjusted delta has no finite inverse")
+                })?;
             let zt0 = z_target.val();
             let x_init = s0 * (0.5 * s0 - phi * zt0);
 
@@ -1304,45 +977,21 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
                 Some((g, dg))
             };
 
-            let x_star = safeguarded_newton_1d(x_init, -25.0, 25.0, eval_unadj).ok_or(
+            let x_star = safeguarded_newton_1d(x_init, xmin, xmax, eval_unadj).ok_or(
                 SabrFxSmileError::DeltaSolverFailed(
                     "failed to solve strike from unadjusted FX delta on SABR smile",
                 ),
             )?;
 
-            let x0_t = T::from_f64(x_star);
-            let sig_jet = sabr_lognormal_vol_at_x_jet(
-                Jet::<T, 1>::var(x0_t, 0),
-                Jet::c(f),
-                Jet::c(self.expiry),
-                Jet::c(self.params.alpha),
-                Jet::c(self.params.beta),
-                Jet::c(self.params.rho),
-                Jet::c(self.params.nu),
-            );
-            let s_t = sig_jet.v * sqrt_t;
-            let ds_t = sig_jet.d[0] * sqrt_t;
-            let g_val = x0_t - s_t * (s_t * 0.5 - z_target * phi);
-            let g_x = T::one() - ds_t * (s_t - z_target * phi);
-            if g_x.val() <= 1e-12 {
-                return Err(SabrFxSmileError::DeltaSolverFailed(
+            let (_, slope) = eval_unadj(x_star).filter(|(_, s)| *s > 1e-12).ok_or(
+                SabrFxSmileError::DeltaSolverFailed(
                     "non-monotone or singular unadjusted FX delta strike root",
-                ));
-            }
-
-            let g_xx = if T::needs_second_order() {
-                let sig_d2 = primal_sabr_vol_d2(x_star, f0, t0, &p0).ok_or(
-                    SabrFxSmileError::DeltaSolverFailed("unadjusted delta curvature eval failed"),
-                )?;
-                let s_d2 = sig_d2 * sqrt_t0;
-                let g_d2 = Dual2::<1>::variable(x_star, 0) - s_d2 * (s_d2 * 0.5 - phi * zt0);
-                g_d2.d2[0][0]
-            } else {
-                0.0
-            };
-
-            try_ift_lift_1d(x_star, |_| g_val, g_x, g_xx)
-                .map_err(|_| SabrFxSmileError::DeltaSolverFailed("unadjusted delta IFT failed"))
+                ),
+            )?;
+            lift_log_moneyness(x_star, slope, |x| {
+                let v = sabr_lognormal_vol_at_x(x, f, self.expiry, &self.params) * sqrt_t;
+                x - v * (v * 0.5 - z_target * phi)
+            })
         } else {
             // Premium-adjusted convention: L(x) = x + ln Phi(phi * d2(x, s(x))) = ln(abs_delta / weight).
             let lp = log_ratio(abs_delta, weight);
@@ -1350,30 +999,23 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
 
             let eval_pa = |x: f64| -> Option<(f64, f64)> {
                 let (sig, dsig_dx) = primal_sabr_vol_d1(x, f0, t0, &p0)?;
-                let s_jet = Jet::<f64, 1> {
+                let s_jet = Jet1 {
                     v: sig * sqrt_t0,
-                    d: [dsig_dx * sqrt_t0],
+                    dv: dsig_dx * sqrt_t0,
                 };
-                let l_jet = log_pa_jet(Jet::<f64, 1>::var(x, 0), s_jet, phi);
-                if l_jet.v.is_finite() && l_jet.d[0].is_finite() {
-                    Some((l_jet.v - lp0, l_jet.d[0]))
+                let l_jet = log_pa_jet(Jet1::variable(x), s_jet, phi);
+                if l_jet.v.is_finite() && l_jet.dv.is_finite() {
+                    Some((l_jet.v - lp0, l_jet.dv))
                 } else {
                     None
                 }
             };
 
             // Flat-vol seed from FxDeltaCalculator.
-            let flat_seed_x = FxDeltaCalculator::new(
-                side,
-                self.delta_convention.into(),
-                self.spot.val(),
-                self.domestic_df().val(),
-                self.foreign_df().val(),
-                s0,
-            )
-            .ok()
-            .and_then(|c| c.strike_from_delta(signed_delta.val()).ok())
-            .map(|k| (k / f0).ln());
+            let flat_seed_x = black(s0)
+                .ok()
+                .and_then(|c| c.strike_from_delta(signed_delta.val()).ok())
+                .map(|k| log_ratio(k, f0));
 
             let x_star = if phi > 0.0 {
                 // Premium-adjusted call: locate stationary peak x_peak where L'(x) = 0,
@@ -1395,7 +1037,7 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
                 let mut x_peak = -s0 * (flat_peak_z + 0.5 * s0);
 
                 // Refine x_peak via safeguarded Newton on L'(x) = 0, falling back to bisection.
-                if let Some(p) = safeguarded_newton_1d(x_peak, -15.0, 15.0, |x| {
+                if let Some(p) = safeguarded_newton_1d(x_peak, xmin, xmax, |x| {
                     let d2 = eval_l_d2(x)?;
                     Some((d2.d1[0], d2.d2[0][0]))
                 }) {
@@ -1432,32 +1074,35 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
                     ));
                 }
 
-                // Bracket right of x_peak where L(x) - lp0 crosses from > 0 to < 0.
+                // The Black seed can already be the root. Check the right boundary
+                // as well when doubling would skip over it.
                 let mut hi = flat_seed_x
                     .filter(|&xs| xs > x_peak + 1e-6)
                     .unwrap_or(x_peak + (s0 * 0.7).max(0.05));
-                let mut bracketed = false;
+                let mut seed = None;
                 for _ in 0..40 {
-                    if let Some((f_hi, _)) = eval_pa(hi)
-                        && f_hi < 0.0
-                    {
-                        bracketed = true;
+                    if let Some((f_hi, _)) = eval_pa(hi) {
+                        if f_hi.abs() <= newton_tolerance(hi) {
+                            seed = Some(hi);
+                            break;
+                        }
+                        if f_hi < 0.0 {
+                            seed = Some(
+                                flat_seed_x
+                                    .filter(|&xs| xs > x_peak && xs < hi)
+                                    .unwrap_or(0.5 * (x_peak + hi)),
+                            );
+                            break;
+                        }
+                    }
+                    if hi >= xmax {
                         break;
                     }
-                    hi = x_peak + (hi - x_peak) * 2.0 + 0.1;
-                    if hi > 25.0 {
-                        break;
-                    }
+                    hi = (x_peak + (hi - x_peak) * 2.0 + 0.1).min(xmax);
                 }
-                if !bracketed {
-                    return Err(SabrFxSmileError::DeltaSolverFailed(
-                        "failed to bracket premium-adjusted call high-strike branch",
-                    ));
-                }
-
-                let seed = flat_seed_x
-                    .filter(|&xs| xs > x_peak && xs < hi)
-                    .unwrap_or(0.5 * (x_peak + hi));
+                let seed = seed.ok_or(SabrFxSmileError::DeltaSolverFailed(
+                    "failed to bracket premium-adjusted call high-strike branch",
+                ))?;
                 safeguarded_newton_1d(seed, x_peak + 1e-12, hi, eval_pa)
                     .or_else(|| {
                         bisect_monotone_1d(x_peak + 1e-12, hi, |x| eval_pa(x).map(|(v, _)| v))
@@ -1468,7 +1113,7 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
             } else {
                 // Premium-adjusted put: L(x) is strictly increasing with x.
                 let seed = flat_seed_x.unwrap_or(-s0 * 0.6745 - 0.5 * s0 * s0);
-                safeguarded_newton_1d(seed, -25.0, 25.0, eval_pa)
+                safeguarded_newton_1d(seed, xmin, xmax, eval_pa)
                     .or_else(|| {
                         let mut lo = seed - 0.5;
                         let mut hi = seed + 0.5;
@@ -1479,10 +1124,10 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
                                 break;
                             }
                             if flo >= 0.0 {
-                                lo = (lo - 1.0).max(-25.0);
+                                lo = (lo - 1.0).max(xmin);
                             }
                             if fhi <= 0.0 {
-                                hi = (hi + 1.0).min(25.0);
+                                hi = (hi + 1.0).min(xmax);
                             }
                         }
                         bisect_monotone_1d(lo, hi, |x| eval_pa(x).map(|(v, _)| v))
@@ -1492,43 +1137,27 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
                     ))?
             };
 
-            let x0_t = T::from_f64(x_star);
-            let sig_jet = sabr_lognormal_vol_at_x_jet(
-                Jet::<T, 1>::var(x0_t, 0),
-                Jet::c(f),
-                Jet::c(self.expiry),
-                Jet::c(self.params.alpha),
-                Jet::c(self.params.beta),
-                Jet::c(self.params.rho),
-                Jet::c(self.params.nu),
-            );
-            let s_jet = Jet::<T, 1> {
-                v: sig_jet.v * sqrt_t,
-                d: [sig_jet.d[0] * sqrt_t],
-            };
-            let l_jet = log_pa_jet(Jet::<T, 1>::var(x0_t, 0), s_jet, phi);
-            let g_val = l_jet.v - lp;
-            let g_x = l_jet.d[0];
-            if (phi > 0.0 && g_x.val() >= -1e-12) || (phi < 0.0 && g_x.val() <= 1e-12) {
-                return Err(SabrFxSmileError::DeltaSolverFailed(
+            let (_, slope) = eval_pa(x_star).filter(|(_, s)| *s * phi < -1e-12).ok_or(
+                SabrFxSmileError::DeltaSolverFailed(
                     "singular or wrong-branch premium-adjusted delta strike root",
-                ));
-            }
-
-            let g_xx = if T::needs_second_order() {
-                let sig_d2 = primal_sabr_vol_d2(x_star, f0, t0, &p0).ok_or(
-                    SabrFxSmileError::DeltaSolverFailed("PA delta curvature eval failed"),
-                )?;
-                let s_d2 = sig_d2 * sqrt_t0;
-                let l_d2 = log_pa_real(Dual2::<1>::variable(x_star, 0), s_d2, phi);
-                l_d2.d2[0][0]
-            } else {
-                0.0
-            };
-
-            try_ift_lift_1d(x_star, |_| g_val, g_x, g_xx)
-                .map_err(|_| SabrFxSmileError::DeltaSolverFailed("PA delta IFT lift failed"))
+                ),
+            )?;
+            lift_log_moneyness(x_star, slope, |x| {
+                let v = sabr_lognormal_vol_at_x(x, f, self.expiry, &self.params) * sqrt_t;
+                log_pa_real(x, v, phi) - lp
+            })
+        }?;
+        // The root lives in log strike. A representable K can still round
+        // onto a different probability when the distribution is narrow.
+        let k = strike_at(f0, x.val())?;
+        let vol = try_sabr_lognormal_vol(k, f0, t0, &p0)?;
+        let observed = black(vol * sqrt_t0)?.delta_from_strike(k)?;
+        if ((observed - signed_delta.val()) / signed_delta.val()).abs() > f64::EPSILON.sqrt() {
+            return Err(SabrFxSmileError::DeltaSolverFailed(
+                "rounded strike misses the target delta",
+            ));
         }
+        Ok(x)
     }
 
     /// Exact strike $K(\Delta)$ for signed market delta `signed_delta` (`+0.25` for 25D Call,
@@ -1540,13 +1169,7 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
     ) -> Result<T, SabrFxSmileError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             let x = self.try_log_moneyness_from_delta(side, signed_delta)?;
-            let k = self.forward() * x.exp();
-            if !k.all_lanes_finite() || k.val() <= 0.0 {
-                return Err(SabrFxSmileError::DeltaSolverFailed(
-                    "non-finite strike recovered from delta",
-                ));
-            }
-            Ok(k)
+            Ok(strike_at(self.forward(), x)?)
         })
     }
 
@@ -1559,7 +1182,7 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
         ql_ad::TapeScope::rollback_on_err(|| {
             let x = self.try_log_moneyness_from_delta(side, signed_delta)?;
             let f = self.forward();
-            let k = f * x.exp();
+            let k = strike_at(f, x)?;
             let vol = sabr_lognormal_vol_at_x(x, f, self.expiry, &self.params);
             if !k.all_lanes_finite()
                 || k.val() <= 0.0
@@ -1604,6 +1227,17 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
         })
     }
 
+    fn smile_partials(&self, k: T) -> (T, T, [T; 3], T) {
+        let f = self.forward();
+        let jet = hagan(f, self.expiry, &self.params, Jet1::<T>::constant).vol(Jet1::variable(k));
+        let model = hagan(f, self.expiry, &self.params, |v| v);
+        let [a, _, r, n] = sabr_quote_sensitivities(&model, k);
+        // At fixed x, F enters only through alpha / F^(1-beta).
+        let slope_f =
+            ql_math::scaled_math::mul_ratio(a * (self.params.beta - 1.), self.params.alpha, f);
+        (jet.v, jet.dv * k, [a, r, n], slope_f)
+    }
+
     /// Evaluates $(\sigma, \partial_x\sigma, \partial_\alpha\sigma, \partial_\rho\sigma, \partial_\nu\sigma, (\partial_F\sigma)_x)$
     /// at log-moneyness `x` in `T`, together with the moving-strike multiplier $G_x / (G_x + G_\sigma \sigma_x)$
     /// for either ATM-DNS (`side = None`) or constant-delta (`side = Some(Call | Put)`).
@@ -1612,23 +1246,9 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
         x: T,
         side: Option<FxOptionSide>,
     ) -> Result<(T, [T; 3], T), SabrFxSmileError> {
-        let f = self.forward();
-        // Lanes: 0 = x, 1 = alpha, 2 = rho, 3 = nu, 4 = F (holding x fixed!)
-        let jet = sabr_lognormal_vol_at_x_jet(
-            Jet::<T, 5>::var(x, 0),
-            Jet::var(f, 4),
-            Jet::c(self.expiry),
-            Jet::var(self.params.alpha, 1),
-            Jet::c(self.params.beta),
-            Jet::var(self.params.rho, 2),
-            Jet::var(self.params.nu, 3),
-        );
-        let sig = jet.v;
-        let sig_x = jet.d[0];
+        let (sig, sig_x, grad, d_f) = self.smile_partials(strike_at(self.forward(), x)?);
         let mult = self.sticky_delta_multiplier(x, sig, sig_x, side)?;
-        let d_theta = [jet.d[1] * mult, jet.d[2] * mult, jet.d[3] * mult];
-        let d_f = jet.d[4] * mult;
-        Ok((sig, d_theta, d_f))
+        Ok((sig, grad.map(|d| d * mult), d_f * mult))
     }
 
     /// Exact factor $G_x / (G_x + G_\sigma \sigma_x)$ converting fixed-strike vol sensitivities
@@ -1719,11 +1339,26 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
             dquote_dparam[1][j] = d_25c[j] - d_25p[j];
             dquote_dparam[2][j] = (d_25c[j] + d_25p[j]) * 0.5 - d_atm[j];
         }
-        let dparam_dquote = invert_3x3(dquote_dparam)?;
+        // Alpha scales as F^(1-beta). Test conditioning in common volatility
+        // units and return both Jacobians in the original quote units.
+        let scale = T::from_f64(f.val().powf(1. - self.params.beta.val()));
+        let mut normalized = dquote_dparam;
+        for row in &mut normalized {
+            row[0] *= scale;
+        }
+        let mut dparam_dquote = invert_3x3(normalized)?;
+        for v in &mut dparam_dquote[0] {
+            *v *= scale;
+            if !v.all_lanes_finite() {
+                return Err(SabrFxSmileError::SingularJacobian(
+                    "unrepresentable inverse SABR Jacobian",
+                ));
+            }
+        }
 
-        let k_25p = f * x_25p.exp();
-        let k_atm = f * x_atm.exp();
-        let k_25c = f * x_25c.exp();
+        let k_25p = strike_at(f, x_25p)?;
+        let k_atm = strike_at(f, x_atm)?;
+        let k_25c = strike_at(f, x_25c)?;
         let rr_25 = v_25c - v_25p;
         let bf_25 = (v_25c + v_25p) * 0.5 - v_atm;
 
@@ -1775,22 +1410,9 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
             let (jac, dq_df) = self.try_quote_jacobian_with_forward_sensi()?;
 
             let f = self.forward();
-            let x = log_ratio(strike, f);
-            // Lanes: 0 = x, 1 = alpha, 2 = rho, 3 = nu, 4 = F (at fixed x).
-            let jet = sabr_lognormal_vol_at_x_jet(
-                Jet::<T, 5>::var(x, 0),
-                Jet::var(f, 4),
-                Jet::c(self.expiry),
-                Jet::var(self.params.alpha, 1),
-                Jet::c(self.params.beta),
-                Jet::var(self.params.rho, 2),
-                Jet::var(self.params.nu, 3),
-            );
-            let sig = jet.v;
-            let sig_x = jet.d[0];
-            let dsig_dtheta_fixed_k = [jet.d[1], jet.d[2], jet.d[3]];
-            // At fixed K, dx/dF = -1/F, so (d sigma / dF)|_K = (d sigma / dF)|_x - sig_x / F.
-            let dsig_df_fixed_k = jet.d[4] - sig_x / f;
+            let (sig, sig_x, dsig_dtheta_fixed_k, dsig_df_fixed_x) = self.smile_partials(strike);
+            // At fixed K, dx/dF = -1/F.
+            let dsig_df_fixed_k = dsig_df_fixed_x - sig_x / f;
             let df_ds = f / self.spot;
             let dsig_ds_fixed_k = dsig_df_fixed_k * df_ds;
 
@@ -1848,6 +1470,7 @@ impl<T: Real> SabrFxDeltaSmileSection<T> {
             let sticky_delta_delta = sticky_sabr_delta - spot_recal_corr;
 
             // Sticky-delta vol weights (holding option's own Black delta fixed as quotes move).
+            let x = log_ratio(strike, f);
             let sd_mult = self.sticky_delta_multiplier(x, sig, sig_x, Some(side))?;
             let sticky_delta_vol_weights = [
                 sticky_strike_vol_weights[0] * sd_mult,
@@ -1916,7 +1539,7 @@ fn eval_calibration_residuals_generic<T: Real>(
     mkt: &CalibrationMarket<T>,
     theta: [T; 3],
     quotes: &FxMarketSmileQuotes<T>,
-) -> Result<Vec<T>, SabrFxSmileError> {
+) -> Result<[T; 5], SabrFxSmileError> {
     let params = SabrFxSmileParams::try_new(theta[0], mkt.beta, theta[1], theta[2])?;
     let smile = SabrFxDeltaSmileSection::try_new(
         mkt.spot,
@@ -1927,17 +1550,9 @@ fn eval_calibration_residuals_generic<T: Real>(
         mkt.delta_convention,
     )?;
     let model = smile.try_implied_market_quotes(quotes.has_10d())?;
-    let mut res = Vec::with_capacity(if quotes.has_10d() { 5 } else { 3 });
-    res.push(model.atm_dns_vol - quotes.atm_dns_vol);
-    res.push(model.rr_25d - quotes.rr_25d);
-    res.push(model.bf_25d - quotes.bf_25d);
-    if let (Some(m_rr10), Some(m_bf10), Some(q_rr10), Some(q_bf10)) =
-        (model.rr_10d, model.bf_10d, quotes.rr_10d, quotes.bf_10d)
-    {
-        res.push(m_rr10 - q_rr10);
-        res.push(m_bf10 - q_bf10);
-    }
-    Ok(res)
+    let values = model.entries();
+    let target = quotes.entries();
+    Ok(std::array::from_fn(|i| values[i] - target[i]))
 }
 
 /// Evaluates normal-equation gradient $g(\theta) = J_\theta(\theta)^\top r(\theta) \in T^3$
@@ -1958,60 +1573,24 @@ fn eval_least_squares_normal_eq<T: Real>(
     )?;
 
     let x_atm = smile.try_atm_dns_log_moneyness()?;
-    let x_25p = smile.try_log_moneyness_from_delta(FxOptionSide::Put, T::from_f64(-0.25))?;
-    let x_25c = smile.try_log_moneyness_from_delta(FxOptionSide::Call, T::from_f64(0.25))?;
-
-    let (v_atm, d_atm, _) = smile.pillar_vol_and_sensis(x_atm, None)?;
-    let (v_25p, d_25p, _) = smile.pillar_vol_and_sensis(x_25p, Some(FxOptionSide::Put))?;
-    let (v_25c, d_25c, _) = smile.pillar_vol_and_sensis(x_25c, Some(FxOptionSide::Call))?;
-
-    let mut rows: Vec<(T, [T; 3])> = Vec::with_capacity(5);
-    rows.push((v_atm - quotes.atm_dns_vol, d_atm));
-    rows.push((
-        (v_25c - v_25p) - quotes.rr_25d,
-        [
-            d_25c[0] - d_25p[0],
-            d_25c[1] - d_25p[1],
-            d_25c[2] - d_25p[2],
-        ],
-    ));
-    rows.push((
-        (v_25c + v_25p) * 0.5 - v_atm - quotes.bf_25d,
-        [
-            (d_25c[0] + d_25p[0]) * 0.5 - d_atm[0],
-            (d_25c[1] + d_25p[1]) * 0.5 - d_atm[1],
-            (d_25c[2] + d_25p[2]) * 0.5 - d_atm[2],
-        ],
-    ));
-
-    if let (Some(q_rr10), Some(q_bf10)) = (quotes.rr_10d, quotes.bf_10d) {
-        let x_10p = smile.try_log_moneyness_from_delta(FxOptionSide::Put, T::from_f64(-0.10))?;
-        let x_10c = smile.try_log_moneyness_from_delta(FxOptionSide::Call, T::from_f64(0.10))?;
-        let (v_10p, d_10p, _) = smile.pillar_vol_and_sensis(x_10p, Some(FxOptionSide::Put))?;
-        let (v_10c, d_10c, _) = smile.pillar_vol_and_sensis(x_10c, Some(FxOptionSide::Call))?;
-        rows.push((
-            (v_10c - v_10p) - q_rr10,
-            [
-                d_10c[0] - d_10p[0],
-                d_10c[1] - d_10p[1],
-                d_10c[2] - d_10p[2],
-            ],
-        ));
-        rows.push((
-            (v_10c + v_10p) * 0.5 - v_atm - q_bf10,
-            [
-                (d_10c[0] + d_10p[0]) * 0.5 - d_atm[0],
-                (d_10c[1] + d_10p[1]) * 0.5 - d_atm[1],
-                (d_10c[2] + d_10p[2]) * 0.5 - d_atm[2],
-            ],
-        ));
-    }
-
-    let mut grad = [T::zero(); 3];
-    for (rk, jk) in &rows {
-        for j in 0..3 {
-            grad[j] += *rk * jk[j];
+    let (atm, d_atm, _) = smile.pillar_vol_and_sensis(x_atm, None)?;
+    let mut grad = d_atm.map(|d| (atm - quotes.atm_dns_vol) * d);
+    let mut pair = |delta: f64, rr: T, bf: T| -> Result<(), SabrFxSmileError> {
+        let xp = smile.try_log_moneyness_from_delta(FxOptionSide::Put, T::from_f64(-delta))?;
+        let xc = smile.try_log_moneyness_from_delta(FxOptionSide::Call, T::from_f64(delta))?;
+        let (p, dp, _) = smile.pillar_vol_and_sensis(xp, Some(FxOptionSide::Put))?;
+        let (c, dc, _) = smile.pillar_vol_and_sensis(xc, Some(FxOptionSide::Call))?;
+        let reversal = c - p - rr;
+        let fly = (c + p) * 0.5 - atm - bf;
+        for i in 0..3 {
+            grad[i] += reversal * (dc[i] - dp[i]);
+            grad[i] += fly * ((dc[i] + dp[i]) * 0.5 - d_atm[i]);
         }
+        Ok(())
+    };
+    pair(0.25, quotes.rr_25d, quotes.bf_25d)?;
+    if let (Some(rr), Some(bf)) = (quotes.rr_10d, quotes.bf_10d) {
+        pair(0.10, rr, bf)?;
     }
     Ok(grad)
 }
@@ -2038,10 +1617,15 @@ fn run_primal_lm_from_seed(
         beta: Dual::from_value(mkt.beta),
         delta_convention: mkt.delta_convention,
     };
-    let eval_d1 = |th: [f64; 3]| -> Result<(Vec<f64>, Vec<[f64; 3]>), SabrFxSmileError> {
+    let check_trial = |th: [f64; 3]| {
         if th[0] <= 1e-8 || th[0] > 1e4 || th[1].abs() >= 0.9999 || th[2] < 0.0 || th[2] > 20.0 {
-            return Err(SabrFxSmileError::CalibrationFailed("trial out of domain"));
+            Err(SabrFxSmileError::CalibrationFailed("trial out of domain"))
+        } else {
+            Ok(())
         }
+    };
+    let eval_d1 = |th: [f64; 3]| -> Result<_, SabrFxSmileError> {
+        check_trial(th)?;
         let q_d = FxMarketSmileQuotes {
             atm_dns_vol: Dual::<3>::from_value(quotes.atm_dns_vol),
             rr_25d: Dual::from_value(quotes.rr_25d),
@@ -2055,14 +1639,12 @@ fn run_primal_lm_from_seed(
             Dual::variable(th[2], 2),
         ];
         let res = eval_calibration_residuals_generic(&mkt_d1, th_d, &q_d)?;
-        let r_vals = res.iter().map(|v| v.val).collect();
-        let j_rows = res.iter().map(|v| v.d).collect();
-        Ok((r_vals, j_rows))
+        Ok((res.map(|v| v.val), res.map(|v| v.d)))
     };
 
     let mut theta = seed;
     let (mut r, mut j_rows) = eval_d1(theta)?;
-    let m = r.len();
+    let m = if is_5pt { 5 } else { 3 };
     let mut cost: f64 = 0.5 * r.iter().map(|v| v * v).sum::<f64>();
     let mut lambda = 1e-3_f64;
     let mut iters = 0usize;
@@ -2100,19 +1682,12 @@ fn run_primal_lm_from_seed(
             if let Ok((r_new, j_new)) = eval_d1(cand) {
                 let cost_new: f64 = 0.5 * r_new.iter().map(|v| v * v).sum::<f64>();
                 if cost_new < cost || (!is_5pt && cost_new <= 1e-28) {
-                    let step_norm = step.amax();
                     theta = cand;
                     r = r_new;
                     j_rows = j_new;
                     cost = cost_new;
                     lambda = (lambda * 0.25).max(1e-15);
                     accepted = true;
-                    if step_norm <= 1e-14 * (1.0 + theta[0].abs().max(theta[2].abs()))
-                        && ((!is_5pt && r.iter().map(|v| v.abs()).fold(0.0, f64::max) <= 1e-13)
-                            || (is_5pt && grad_inf <= 1e-12))
-                    {
-                        break;
-                    }
                     break;
                 }
             }
@@ -2184,14 +1759,7 @@ fn run_primal_lm_from_seed(
         };
         let eval_d2 =
             |th: [f64; 3]| -> Result<(f64, Vector3<f64>, Matrix3<f64>), SabrFxSmileError> {
-                if th[0] <= 1e-8
-                    || th[0] > 1e4
-                    || th[1].abs() >= 0.9999
-                    || th[2] < 0.0
-                    || th[2] > 20.0
-                {
-                    return Err(SabrFxSmileError::CalibrationFailed("trial out of domain"));
-                }
+                check_trial(th)?;
                 let q_d2 = FxMarketSmileQuotes {
                     atm_dns_vol: Dual2::<3>::from_value(quotes.atm_dns_vol),
                     rr_25d: Dual2::from_value(quotes.rr_25d),
@@ -2262,6 +1830,11 @@ fn run_primal_lm_from_seed(
                 "5-point SABR least-squares calibration did not converge to a stationary point",
             ));
         }
+        if hess.cholesky().is_none() {
+            return Err(SabrFxSmileError::CalibrationFailed(
+                "5-point SABR loss Hessian is not positive definite",
+            ));
+        }
         let rms = (2.0 * obj / 5.0).sqrt();
         Ok(PrimalFit {
             theta,
@@ -2299,12 +1872,11 @@ pub fn try_calibrate_sabr_fx_smile<T: Real>(
         }
         quotes.validate()?;
 
-        let s0 = spot.val();
-        let rd0 = r_dom.val();
+        // In units of the forward, the smile depends on alpha/F^(1-beta)
+        // and spot deltas still use the original foreign discount factor.
         let rf0 = r_for.val();
         let t0 = expiry.val();
         let b0 = beta.val();
-        let f0 = s0 * ((rd0 - rf0) * t0).exp();
         let q0 = FxMarketSmileQuotes {
             atm_dns_vol: quotes.atm_dns_vol.val(),
             rr_25d: quotes.rr_25d.val(),
@@ -2314,7 +1886,7 @@ pub fn try_calibrate_sabr_fx_smile<T: Real>(
         };
 
         // Hagan asymptotic initial guess + deterministic backup seeds.
-        let alpha_init = q0.atm_dns_vol * f0.powf(1.0 - b0);
+        let alpha_init = q0.atm_dns_vol;
         let sqrt_t0 = t0.sqrt();
         let bf_eff = q0.bf_25d.max(5e-4);
         let nu_asymp = (12.0 * bf_eff / (0.455 * q0.atm_dns_vol * t0))
@@ -2331,8 +1903,8 @@ pub fn try_calibrate_sabr_fx_smile<T: Real>(
         ];
 
         let mkt_f64 = CalibrationMarket {
-            spot: s0,
-            r_dom: rd0,
+            spot: 1.,
+            r_dom: rf0,
             r_for: rf0,
             expiry: t0,
             beta: b0,
@@ -2366,12 +1938,10 @@ pub fn try_calibrate_sabr_fx_smile<T: Real>(
         }
         let inv_sys = invert_3x3(sys_arr)?;
 
-        // Fixed-Jacobian Newton lift:
-        // - 1 step gives exact 1st-order AD sensitivities (Dual, 1st-order TapeVar).
-        // - 2 steps give exact 1st AND 2nd-order AD sensitivities (Dual2, Hessian TapeVar).
+        // The fitted Jacobian stays fixed during the implicit lift.
         let mkt_t = CalibrationMarket {
-            spot,
-            r_dom,
+            spot: T::one(),
+            r_dom: r_for,
             r_for,
             expiry,
             beta,
@@ -2393,8 +1963,9 @@ pub fn try_calibrate_sabr_fx_smile<T: Real>(
             T::from_f64(fit.theta[2]),
         ];
 
-        let lift_steps = if T::needs_second_order() { 2 } else { 1 };
-        for _ in 0..lift_steps {
+        // Polish once in every scalar mode. Further corrections only
+        // recover the next order of sensitivities at that same value.
+        for pass in 0..T::derivative_order().max(1) {
             let f_val = eval_sys(theta_t)?;
             let mut next = theta_t;
             for i in 0..3 {
@@ -2402,20 +1973,41 @@ pub fn try_calibrate_sabr_fx_smile<T: Real>(
                 for j in 0..3 {
                     delta_i += f_val[j] * inv_sys[i][j];
                 }
-                next[i] -= delta_i;
+                next[i] -= if pass == 0 {
+                    delta_i
+                } else {
+                    delta_i - delta_i.val()
+                };
             }
             theta_t = next;
         }
 
-        let params = SabrFxSmileParams::try_new(theta_t[0], beta, theta_t[1], theta_t[2])?;
+        let scale = if beta.val() == 1. && !beta.has_nonzero_derivative_lanes() {
+            T::one()
+        } else {
+            ((T::one() - beta) * (spot.ln() + (r_dom - r_for) * expiry)).exp()
+        };
+        let params = SabrFxSmileParams::try_new(theta_t[0] * scale, beta, theta_t[1], theta_t[2])?;
         let smile =
             SabrFxDeltaSmileSection::try_new(spot, r_dom, r_for, expiry, params, delta_convention)?;
         let fitted_quotes = smile.try_implied_market_quotes(is_5pt)?;
 
+        let rss = fitted_quotes
+            .entries()
+            .iter()
+            .zip(quotes.entries())
+            .map(|(a, b)| (a.val() - b.val()).powi(2))
+            .sum::<f64>();
+        let rms_error = (rss / if is_5pt { 5. } else { 3. }).sqrt();
+        if !rms_error.is_finite() {
+            return Err(SabrFxSmileError::CalibrationFailed(
+                "non-finite fitted FX smile error",
+            ));
+        }
         Ok(SabrFxCalibrationResult {
             smile,
             fitted_quotes,
-            rms_error: fit.rms_error,
+            rms_error,
             iterations: fit.iterations,
         })
     })

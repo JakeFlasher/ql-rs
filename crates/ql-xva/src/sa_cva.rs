@@ -3,6 +3,7 @@
 
 use crate::sa_ccr_capital::RegulatoryProfileV15;
 use ql_ad::{Real, ScaledJetCoeff};
+use ql_math::scaled_math::{frexp, scalbn};
 
 pub const SA_CVA_HEDGE_DISALLOWANCE_R_V16: f64 = 0.01;
 pub const DEFAULT_M_CVA_V16: f64 = 1.0;
@@ -72,6 +73,8 @@ pub struct SaCvaFactorV16 {
     pub sector: Option<u8>,
     pub quality: Option<SaCvaQualityV16>,
     pub tenor: SaCvaTenorV16,
+    /// Counterparty or index identity. Sector, credit quality and legal
+    /// group are common to every tenor of a given name and series.
     pub name_id: Option<String>,
     pub legal_group_id: Option<String>,
     pub index_series: Option<String>,
@@ -102,6 +105,20 @@ pub struct SaCvaHedgeV16 {
     pub credit_designation: Option<SaCvaRiskClassV16>,
 }
 
+impl SaCvaHedgeV16 {
+    /// Whether this hedge can have a nonzero sensitivity in the specified class.
+    pub fn allows_sensitivity(&self, class: SaCvaRiskClassV16) -> bool {
+        use SaCvaRiskClassV16::{CounterpartyCredit, ReferenceCredit};
+        match class {
+            CounterpartyCredit if self.kind == SaCvaHedgeKindV16::MarketRisk => false,
+            CounterpartyCredit | ReferenceCredit => {
+                self.credit_designation.is_none_or(|d| d == class)
+            }
+            _ => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaCvaSpecV16 {
     pub reporting_currency: String,
@@ -112,7 +129,10 @@ pub struct SaCvaSpecV16 {
 
 #[derive(Clone, Copy, Debug)]
 pub struct SaCvaInputV16<'a, T: Real> {
+    /// Aggregate CVA changes per unit shock in prepared factor order.
     pub cva: &'a [T],
+    /// Signed hedge value changes per unit shock, trade-major then factor.
+    /// MAR50.52 subtracts the combined eligible hedge from CVA.
     pub hedges: &'a [T],
 }
 
@@ -188,7 +208,6 @@ pub struct PreparedSaCvaV16 {
 
 #[derive(Clone, Debug)]
 pub struct SaCvaWorkspaceV16<T: Real> {
-    weighted_cva: Vec<T>,
     weighted_hedges: Vec<T>,
     net: Vec<T>,
     bucket_numbers: Vec<SaCvaBucketNumbersV16<T>>,
@@ -237,7 +256,6 @@ impl<T: Real> SaCvaWorkspaceV16<T> {
             non_differentiable: false,
         };
         Self {
-            weighted_cva: vec![T::zero(); prepared.spec.factors.len()],
             weighted_hedges: vec![T::zero(); prepared.spec.factors.len()],
             net: vec![T::zero(); prepared.spec.factors.len()],
             bucket_numbers: vec![zero; prepared.buckets.len()],
@@ -266,10 +284,10 @@ pub fn prepare_sa_cva_v16(spec: &SaCvaSpecV16) -> Result<PreparedSaCvaV16, SaCva
         risk_weights.push(factor_weight(factor, &spec.reporting_currency)?);
         if spec.factors[..i]
             .iter()
-            .any(|other| same_economic_factor(other, factor))
+            .any(|other| conflicting_factors(other, factor))
         {
             return Err(SaCvaErrorV16::InvalidFactor(format!(
-                "duplicate economic factor: {}",
+                "duplicate or inconsistent economic factor: {}",
                 factor.factor_id
             )));
         }
@@ -450,16 +468,14 @@ pub fn resolve_sa_cva_index_mapping_v16(
         SaCvaRiskClassV16::Equity => 4,
         _ => return Err(SaCvaErrorV16::InvalidFactor("index risk class".into())),
     };
-    let mut sectors = [0.0; 8];
-    let mut total = 0.0;
+    let mut sectors = [false; 8];
     for &(sector, weight) in &spec.constituent_sector_weights {
         if sector == 0 || sector > max_sector || !weight.is_finite() || weight < 0.0 {
             return Err(SaCvaErrorV16::InvalidParameter("index constituents".into()));
         }
-        sectors[usize::from(sector - 1)] += weight;
-        total += weight;
+        sectors[usize::from(sector - 1)] |= weight > 0.;
     }
-    if !total.is_finite() || total <= 0.0 {
+    if !sectors.contains(&true) {
         return Err(SaCvaErrorV16::InvalidParameter("index total weight".into()));
     }
     if !spec.use_qualified_treatment
@@ -467,11 +483,23 @@ pub fn resolve_sa_cva_index_mapping_v16(
     {
         return Ok(SaCvaIndexMappingV16::LookThrough);
     }
-    for (i, weight) in sectors.iter().enumerate() {
-        if weight / total > 0.75 {
-            return Ok(SaCvaIndexMappingV16::SingleSector {
-                sector: (i + 1) as u8,
-            });
+    // MAR50.50 is strict. Compare W_sector - 3 W_other in one reduction
+    // so the total weight need never be representable as a single number.
+    let mut terms = Vec::with_capacity(spec.constituent_sector_weights.len());
+    for (i, present) in sectors.into_iter().enumerate() {
+        if !present {
+            continue;
+        }
+        let sector = (i + 1) as u8;
+        terms.clear();
+        terms.extend(spec.constituent_sector_weights.iter().map(|&(s, w)| {
+            (
+                ScaledJetCoeff::from_f64(if s == sector { 1. } else { -3. }),
+                [w],
+            )
+        }));
+        if f64::sum_products(&terms) > 0. {
+            return Ok(SaCvaIndexMappingV16::SingleSector { sector });
         }
     }
     Ok(SaCvaIndexMappingV16::QualifiedIndex)
@@ -610,7 +638,7 @@ fn canonical_currency(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_uppercase())
 }
 
-fn same_economic_factor(a: &SaCvaFactorV16, b: &SaCvaFactorV16) -> bool {
+fn conflicting_factors(a: &SaCvaFactorV16, b: &SaCvaFactorV16) -> bool {
     if a.risk_class != b.risk_class || a.risk_type != b.risk_type {
         return false;
     }
@@ -620,7 +648,12 @@ fn same_economic_factor(a: &SaCvaFactorV16, b: &SaCvaFactorV16) -> bool {
         }
         SaCvaRiskClassV16::ForeignExchange => a.currency == b.currency,
         SaCvaRiskClassV16::CounterpartyCredit => {
-            a.name_id == b.name_id && a.index_series == b.index_series && a.tenor == b.tenor
+            a.name_id == b.name_id
+                && a.index_series == b.index_series
+                && (a.tenor == b.tenor
+                    || a.sector != b.sector
+                    || a.quality != b.quality
+                    || a.legal_group_id != b.legal_group_id)
         }
         _ => a.bucket == b.bucket,
     }
@@ -945,32 +978,71 @@ fn finite<T: Real>(x: T, name: &str) -> Result<T, SaCvaErrorV16> {
     }
 }
 
+// A derivative can cancel independently of cash. Retain the original
+// factor order and ordinary binary64 sum away from cash cancellation.
+pub(crate) fn net_sensitivities<T: Real>(xs: impl Iterator<Item = T> + Clone) -> T {
+    weighted_net(xs, 1.)
+}
+
+pub(super) fn weighted_net<T: Real>(xs: impl Iterator<Item = T> + Clone, weight: f64) -> T {
+    let (mut sum, mut scale, mut active) = (0., 0_f64, 0usize);
+    for x in xs.clone() {
+        sum += x.val();
+        scale = scale.max(x.val().abs());
+        active += usize::from(x.has_nonzero_derivative_lanes());
+    }
+    let recover = !sum.is_finite() || (scale != 0. && sum.abs() <= f64::EPSILON.sqrt() * scale);
+    if !recover && active < 2 {
+        let net = xs.fold(T::zero(), |a, b| a + b);
+        return if weight == 1. { net } else { net * weight };
+    }
+    let coefficient = ScaledJetCoeff::from_f64(weight);
+    let terms: Vec<_> = xs
+        .filter(|x| recover || x.has_nonzero_derivative_lanes())
+        .map(|x| (coefficient, [if recover { x } else { x - x.val() }]))
+        .collect();
+    let result = T::sum_products(&terms);
+    if recover {
+        result
+    } else {
+        result + sum * weight
+    }
+}
+
+// Sum each K² followed by its off-diagonal terms in original bucket order.
+// The augmented quadratic retains the dependence between K and capped S.
+pub(crate) fn capped_bucket_norm<T: Real>(
+    k: &[T],
+    s: &[T],
+    between: &[Vec<f64>],
+) -> Result<T, SaCvaErrorV16> {
+    if k.len() == 1 {
+        return Ok(k[0]);
+    }
+    quadratic_norm_v16(
+        2 * k.len(),
+        |i| if i % 2 == 0 { k[i / 2] } else { s[i / 2] },
+        |i, j| {
+            T::from_f64(if i % 2 == 0 && i == j {
+                1.
+            } else if i % 2 == 1 && j % 2 == 1 && i != j {
+                between[i / 2][j / 2]
+            } else {
+                0.
+            })
+        },
+    )
+}
+
 // Scale before squaring; the error bound is gamma_n * sum(abs(terms)) for
 // the rounded quadratic reduction, not an epsilon smoothing of its norm.
-fn quadratic_root(q: f64, abs_sum: f64, operations: usize) -> Result<f64, SaCvaErrorV16> {
+fn validate_quadratic(q: f64, abs_sum: f64, operations: usize) -> Result<(), SaCvaErrorV16> {
     finite(q, "quadratic form")?;
     let ne = operations as f64 * f64::EPSILON;
     if ne >= 1.0 || q < -(ne / (1.0 - ne)) * abs_sum {
         return Err(SaCvaErrorV16::Numerical("negative quadratic form".into()));
     }
-    if q <= 0.0 {
-        Ok(0.0)
-    } else {
-        finite(q.sqrt(), "quadratic norm")
-    }
-}
-
-// Power-of-two scaling, including subnormal normalization and a single final
-// subnormal rounding. No reciprocal of the (possibly unrepresentable) scale.
-fn norm_scalbn(mut x: f64, mut exp: i32) -> f64 {
-    if exp > 1023 {
-        x *= f64::from_bits(2046_u64 << 52);
-        exp -= 1023;
-    } else if exp < -1022 {
-        x *= f64::from_bits(54_u64 << 52); // 2^-969
-        exp += 969;
-    }
-    x * f64::from_bits(((exp + 1023) as u64) << 52)
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -978,6 +1050,130 @@ enum NormCoordinate {
     Value(usize),
     Tangent(usize),
     Correlation(usize, usize),
+}
+
+// A near hedge can lose even the sign of x'Mx in a binary64 reduction.
+// Accumulate the original products before rounding and move the binary
+// exponent down if the residual is much smaller than the largest position.
+fn cancelled_quadratic_norm<T: Real>(
+    x: &[T],
+    matrix: &[T],
+    mut exp: i32,
+) -> Result<(T, f64), SaCvaErrorV16> {
+    let original = exp;
+    use NormCoordinate::{Correlation, Value};
+    use ScaledJetCoeff as Wide;
+    let n = x.len();
+    let mut terms = Vec::new();
+    for (k, c) in matrix.iter().enumerate() {
+        if c.val() != 0. {
+            let weight = Wide::from_f64(c.val()).scale_exp2(-2 * i64::from(exp));
+            terms.push((weight, [x[k / n].val(), x[k % n].val()]));
+        }
+    }
+    let square = loop {
+        let q = ql_ad::sum_products(&terms);
+        if q.is_normal() || exp <= -1074 {
+            break q;
+        }
+        exp -= 512;
+        for (c, _) in &mut terms {
+            *c = c.scale_exp2(1024);
+        }
+    };
+    // SbM uses the signed square to decide whether to cap and retry.
+    let mut q = scalbn(square, 2 * (exp - original));
+    if q == 0. && square != 0. {
+        q = f64::from_bits(1).copysign(square);
+    }
+    if square <= 0. {
+        return Ok((T::zero(), q));
+    }
+    let r = Wide::from_f64(square.sqrt()).scale_exp2(i64::from(exp));
+    let capital = finite(r.to_f64(), "quadratic norm range")?;
+    if capital == 0. {
+        return Err(SaCvaErrorV16::Numerical("quadratic norm range".into()));
+    }
+    let entry = |i: usize, j: usize| {
+        (Wide::from_f64(matrix[i * n + j].val()) + Wide::from_f64(matrix[j * n + i].val())) * 0.5
+    };
+    let mut inputs = Vec::new();
+    let mut coords = Vec::new();
+    let mut g = Vec::new();
+    for (i, &v) in x.iter().enumerate() {
+        if v.has_nonzero_derivative_lanes() {
+            let row: Vec<_> = (0..n).map(|j| (entry(i, j), [x[j].val()])).collect();
+            inputs.push(v);
+            coords.push(Value(i));
+            g.push(Wide::from_f64(ql_ad::sum_products(&row)) / r);
+        }
+    }
+    for (k, &c) in matrix.iter().enumerate() {
+        if c.has_nonzero_derivative_lanes() {
+            let (i, j) = (k / n, k % n);
+            inputs.push(c);
+            coords.push(Correlation(i, j));
+            g.push(Wide::from_f64(x[i].val()) * x[j].val() * 0.5 / r);
+        }
+    }
+    if inputs.is_empty() {
+        return Ok((T::from_f64(capital), q));
+    }
+    // For Q = x'Mx and g = grad sqrt(Q), H = (H_Q/2 - gg') / r.
+    // Contract the two terms separately so large opposing derivatives
+    // through the capped sums and bucket magnitudes cannot erase H_Q.
+    let count = inputs.len();
+    if T::needs_second_order() {
+        inputs.extend_from_within(..);
+    }
+    let hessian = |a: usize, b: usize| {
+        if a >= count || b >= count {
+            return if a >= count && b >= count {
+                -(g[a - count] * g[b - count]) / r
+            } else {
+                Wide::ZERO
+            };
+        }
+        let half_h = match (coords[a], coords[b]) {
+            (Value(i), Value(j)) => entry(i, j),
+            (Value(k), Correlation(i, j)) | (Correlation(i, j), Value(k)) => {
+                let a = if k == i { x[j].val() } else { 0. };
+                let b = if k == j { x[i].val() } else { 0. };
+                (Wide::from_f64(a) + Wide::from_f64(b)) * 0.5
+            }
+            _ => Wide::ZERO,
+        };
+        half_h / r
+    };
+    let grad = |i: usize| g.get(i).copied().unwrap_or(Wide::ZERO);
+    finite(
+        T::lift_jet2_fn(&inputs, capital, grad, hessian),
+        "quadratic norm jet",
+    )
+    .map(|value| (value, q))
+}
+
+// Project changes onto directions transverse to the largest component.
+// A parallel move has no norm curvature, even at very small cash scales.
+pub(crate) fn norm_tangents<T: Real>(
+    delta: &[T],
+    u: &[f64],
+    pivot: usize,
+    mut push: impl FnMut(usize, T),
+) {
+    if T::needs_second_order() {
+        for i in 0..u.len() {
+            if i != pivot {
+                let left = delta[i] * u[pivot];
+                let right = if u[i] == 0. {
+                    T::zero()
+                } else {
+                    delta[pivot] * u[i]
+                };
+                push(i, left - right);
+            }
+        }
+    }
 }
 
 // The primal reduction never depends on derivative seeds or the Real backend.
@@ -989,21 +1185,17 @@ pub(crate) fn quadratic_norm_v16<T: Real>(
     corr: impl Fn(usize, usize) -> T,
 ) -> Result<T, SaCvaErrorV16> {
     let mut max_abs = 0.0_f64;
-    let mut pivot = 0;
     let mut active = false;
     for i in 0..n {
         let x = value(i);
         if !x.all_lanes_finite() {
             return Err(SaCvaErrorV16::NonFinite("norm inputs".into()));
         }
-        if x.val().abs() > max_abs {
-            max_abs = x.val().abs();
-            pivot = i;
-        }
+        max_abs = max_abs.max(x.val().abs());
         active |= x.has_nonzero_derivative_lanes();
     }
-    let exp = ScaledJetCoeff::from_f64(max_abs).exp2 as i32;
-    let unit = |i| norm_scalbn(value(i).val(), -exp);
+    let exp = frexp(max_abs).1;
+    let unit = |i| scalbn(value(i).val(), -exp);
     let mut q = 0.0;
     let mut abs_sum = 0.0;
     for i in 0..n {
@@ -1016,31 +1208,45 @@ pub(crate) fn quadratic_norm_v16<T: Real>(
             abs_sum += term.abs();
         }
     }
-    let radius = quadratic_root(q, abs_sum, 8 * n * n)?;
-    if radius == 0.0 {
-        return Ok(T::zero());
+    validate_quadratic(q, abs_sum, 8 * n * n)?;
+    lift_quadratic_norm(n, value, corr, exp, q, abs_sum, active).map(|p| p.0)
+}
+
+// Lift an already reduced quadratic. SA-CVA rejects negative forms above,
+// while MAR21 floors or retries them using the returned scaled square.
+pub(crate) fn lift_quadratic_norm<T: Real>(
+    n: usize,
+    value: impl Fn(usize) -> T,
+    corr: impl Fn(usize, usize) -> T,
+    exp: i32,
+    q: f64,
+    abs_sum: f64,
+    active: bool,
+) -> Result<(T, f64), SaCvaErrorV16> {
+    if abs_sum > 0. && q.abs() <= f64::EPSILON.sqrt() * abs_sum {
+        let x: Vec<_> = (0..n).map(value).collect();
+        let matrix: Vec<_> = (0..n)
+            .flat_map(|i| (0..n).map(move |j| (i, j)))
+            .map(|(i, j)| corr(i, j))
+            .collect();
+        return cancelled_quadratic_norm(&x, &matrix, exp);
     }
-    let capital = norm_scalbn(radius, exp);
+    if q <= 0.0 {
+        return Ok((T::zero(), q));
+    }
+    let radius = q.sqrt();
+    let capital = scalbn(radius, exp);
     if !capital.is_finite() || capital == 0.0 {
         return Err(SaCvaErrorV16::Numerical("quadratic norm range".into()));
     }
     // In particular, f64 takes this allocation-free O(n^2) path.
     if !active {
-        return Ok(T::from_f64(capital));
+        return Ok((T::from_f64(capital), q));
     }
-    let u: Vec<_> = (0..n).map(unit).collect();
+    let u: Vec<_> = (0..n).map(|i| scalbn(value(i).val(), -exp)).collect();
+    let pivot = (1..n).fold(0, |p, i| if u[i].abs() > u[p].abs() { i } else { p });
     let u_p_sq = u[pivot] * u[pivot];
     let delta: Vec<_> = (0..n).map(|i| value(i) - value(i).val()).collect();
-    let correlations: Vec<_> = (0..n)
-        .flat_map(|i| (0..n).map(move |j| (i, j)))
-        .map(|(i, j)| corr(i, j))
-        .collect();
-    let matrix = |i: usize, j: usize| {
-        0.5 * correlations[i * n + j].val() + 0.5 * correlations[j * n + i].val()
-    };
-    let g: Vec<_> = (0..n)
-        .map(|i| (0..n).map(|j| matrix(i, j) * u[j]).sum::<f64>() / radius)
-        .collect();
     let mut inputs = Vec::new();
     let mut coordinates = Vec::new();
     let mut push = |x: T, coordinate| {
@@ -1052,26 +1258,23 @@ pub(crate) fn quadratic_norm_v16<T: Real>(
     for (i, &x) in delta.iter().enumerate() {
         push(x, NormCoordinate::Value(i));
     }
-    if T::needs_second_order() {
-        for i in 0..n {
-            if i != pivot {
-                // The largest-magnitude pivot has 0.25 <= u_p_sq < 1.
-                let left = delta[i] * u[pivot];
-                let right = if u[i] == 0.0 {
-                    T::zero()
-                } else {
-                    delta[pivot] * u[i]
-                };
-                push(left - right, NormCoordinate::Tangent(i));
+    norm_tangents(&delta, &u, pivot, |i, x| {
+        push(x, NormCoordinate::Tangent(i))
+    });
+    let mut correlations = Vec::with_capacity(n * n);
+    for i in 0..n {
+        for j in 0..n {
+            let c = corr(i, j);
+            correlations.push(c.val());
+            if c.has_nonzero_derivative_lanes() {
+                push(c - c.val(), NormCoordinate::Correlation(i, j));
             }
         }
     }
-    for i in 0..n {
-        for j in 0..n {
-            let c = correlations[i * n + j];
-            push(c - c.val(), NormCoordinate::Correlation(i, j));
-        }
-    }
+    let matrix = |i: usize, j: usize| 0.5 * correlations[i * n + j] + 0.5 * correlations[j * n + i];
+    let g: Vec<_> = (0..n)
+        .map(|i| (0..n).map(|j| matrix(i, j) * u[j]).sum::<f64>() / radius)
+        .collect();
     let gradient = |i| match coordinates.get(i) {
         Some(&NormCoordinate::Value(k)) => ScaledJetCoeff::from_f64(g[k]),
         Some(&NormCoordinate::Correlation(a, b)) => {
@@ -1108,7 +1311,7 @@ pub(crate) fn quadratic_norm_v16<T: Real>(
     } else {
         T::lift_jet2_fn(&inputs, capital, gradient, hessian)
     };
-    finite(out, "quadratic norm jet")
+    finite(out, "quadratic norm jet").map(|v| (v, q))
 }
 
 #[inline]
@@ -1129,49 +1332,51 @@ fn evaluate_inner<T: Real>(
     {
         return Err(SaCvaErrorV16::NonFinite("sensitivity lanes".into()));
     }
-    w.weighted_cva.resize(n, T::zero());
     w.weighted_hedges.resize(n, T::zero());
     w.net.resize(n, T::zero());
-    w.weighted_hedges.fill(T::zero());
     for (h, hedge) in p.spec.hedges.iter().enumerate() {
         for (k, f) in p.spec.factors.iter().enumerate() {
             let x = input.hedges[h * n + k];
-            let forbidden = match f.risk_class {
-                SaCvaRiskClassV16::CounterpartyCredit => {
-                    hedge.kind == SaCvaHedgeKindV16::MarketRisk
-                        || (hedge.credit_designation.is_some()
-                            && hedge.credit_designation != Some(f.risk_class))
-                }
-                SaCvaRiskClassV16::ReferenceCredit => {
-                    hedge.credit_designation.is_some()
-                        && hedge.credit_designation != Some(f.risk_class)
-                }
-                _ => false,
-            };
-            if forbidden && (x.val() != 0.0 || x.has_nonzero_derivative_lanes()) {
+            if !hedge.allows_sensitivity(f.risk_class)
+                && (x.val() != 0.0 || x.has_nonzero_derivative_lanes())
+            {
                 return Err(SaCvaErrorV16::InvalidHedge(hedge.trade_id.clone()));
-            }
-            if hedge.recognition != SaCvaHedgeRecognitionV16::Ineligible {
-                w.weighted_hedges[k] += x;
             }
         }
     }
     for k in 0..n {
-        w.weighted_cva[k] = finite(input.cva[k] * p.risk_weights[k], "weighted CVA")?;
-        w.weighted_hedges[k] = finite(w.weighted_hedges[k] * p.risk_weights[k], "weighted hedge")?;
-        w.net[k] = finite(w.weighted_cva[k] - w.weighted_hedges[k], "net sensitivity")?;
+        let hedges = p
+            .spec
+            .hedges
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.recognition != SaCvaHedgeRecognitionV16::Ineligible)
+            .map(|(i, _)| input.hedges[i * n + k]);
+        let weight = p.risk_weights[k];
+        w.weighted_hedges[k] = finite(weighted_net(hedges.clone(), weight), "weighted hedge")?;
+        // The rounded hedge total suffices for disallowance. A smaller
+        // residual against CVA can still matter to the signed bucket cap.
+        let net = std::iter::once(input.cva[k]).chain(hedges.map(|x| -x));
+        w.net[k] = finite(weighted_net(net, weight), "net sensitivity")?;
     }
     let mut nondiff = false;
     for b in &p.buckets {
         // Presence of a genuine weighted factor, even with no visible AD lane,
         // makes an origin/null norm active. Inspect this before any squaring.
         let active = !b.factor_indices.is_empty();
-        let mut sum = T::zero();
-        let mut hs = T::zero();
-        for &k in &b.factor_indices {
-            sum += w.net[k];
-            hs += w.weighted_hedges[k] * w.weighted_hedges[k];
-        }
+        let sum = net_sensitivities(b.factor_indices.iter().map(|&k| w.net[k]));
+        let hedges = b.factor_indices.iter().map(|&k| w.weighted_hedges[k]);
+        let hs = if hedges.len() > 1
+            && hedges.clone().any(|h| {
+                h.has_nonzero_derivative_lanes()
+                    || (h.val() != 0. && h.val().abs() < f64::MIN_POSITIVE.sqrt())
+            }) {
+            let one = ScaledJetCoeff::from_f64(1.);
+            let terms: Vec<_> = hedges.map(|x| (one, [x, x])).collect();
+            T::sum_products(&terms)
+        } else {
+            hedges.fold(T::zero(), |s, x| s + x * x)
+        };
         finite(sum, "bucket sum")?;
         finite(hs, "hedge square sum")?;
         let m = b.factor_indices.len();
@@ -1246,8 +1451,8 @@ fn evaluate_inner<T: Real>(
         };
         target[c.risk_class as usize] = value;
     }
-    let delta = delta_by_class.iter().copied().fold(T::zero(), |a, x| a + x);
-    let vega = vega_by_class.iter().copied().fold(T::zero(), |a, x| a + x);
+    let delta = net_sensitivities(delta_by_class.iter().copied());
+    let vega = net_sensitivities(vega_by_class.iter().copied());
     let total = finite(delta + vega, "SA-CVA total")?;
     let rwa = finite(total * 12.5, "SA-CVA RWA")?;
     Ok(SaCvaTotalsV16 {
@@ -1271,8 +1476,38 @@ pub fn try_discounted_annuity_v16<T: Real>(rate: T, maturity: T) -> Result<T, Sa
         if maturity.val() < 0.0 {
             return Err(SaCvaErrorV16::InvalidParameter("annuity maturity".into()));
         }
-        finite(maturity * phi1_decay_v16(rate * maturity), "annuity")
+        finite(scaled_annuity(rate, T::zero(), maturity), "annuity")
     })
+}
+
+// A = ∫exp(−rs)ds. Keep terminal discount and derivatives scaled until
+// contraction with the requested seeds, even if exp(−rT) alone overflows.
+pub(crate) fn scaled_annuity<T: Real>(rate: T, decay: T, maturity: T) -> T {
+    let [discount, spread, t] = [rate, decay, maturity].map(|x| ScaledJetCoeff::from_f64(x.val()));
+    let r = discount + spread;
+    let x = r * t;
+    let end = ql_math::scaled_math::scaled_exp(-x);
+    let (a, dr, drr) = if x.to_f64().abs() <= 0.5 {
+        let moments = ql_math::ou_moments::exponential_moment_values(x.to_f64());
+        (t * moments[0], -t * t * moments[1], t * t * t * moments[2])
+    } else {
+        let a = (ScaledJetCoeff::from_f64(1.) - end) / r;
+        let dr = (t * end - a) / r;
+        (a, dr, (-t * t * end - dr * 2.) / r)
+    };
+    let mixed = -t * end;
+    T::lift_jet2(
+        &[rate, decay, maturity],
+        a.to_f64(),
+        &ql_ad::Jet2Term {
+            grad: [dr, dr, end],
+            hess: [
+                [drr, drr, mixed],
+                [drr, drr, mixed],
+                [mixed, mixed, -r * end],
+            ],
+        },
+    )
 }
 
 // Degree 18 at |x|<=1/2: the value/first/second remainders are below 2e-20.

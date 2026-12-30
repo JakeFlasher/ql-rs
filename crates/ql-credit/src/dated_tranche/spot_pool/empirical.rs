@@ -274,32 +274,16 @@ struct Piece {
     issuer: usize,
     amount: Sum,
 }
-impl Piece {
-    fn new(issuer: usize, w: f64, lgd: f64) -> Self {
-        let scaled = w * MARK_SCALE;
-        let hi = scaled * lgd;
-        Self {
-            issuer,
-            amount: Sum {
-                hi,
-                lo: scaled.mul_add(lgd, -hi),
-            },
-        }
-    }
-}
 #[derive(Clone, Copy)]
 struct Band {
     a: f64,
     d: f64,
 }
-fn plus(s: Sum, x: Sum) -> Sum {
-    s.add(x.hi).add(x.lo)
-}
 impl Band {
     // Length of [before, before+mark] intersect [a,d]. Do not subtract two
     // nearly saturated cumulative tranche losses or two rounded residual strikes.
     fn absorbs(self, before: Sum, mark: Sum) -> f64 {
-        let after = plus(before, mark);
+        let after = before.add_mark(mark);
         ((after.hi - self.a) + after.lo)
             .min((self.d - before.hi) - before.lo)
             .min(self.d - self.a)
@@ -312,7 +296,7 @@ impl Band {
             if v > 0. {
                 out.push((m.issuer, v));
             }
-            before = plus(before, m.amount);
+            before = before.add_mark(m.amount);
         }
     }
     fn block(
@@ -323,8 +307,8 @@ impl Band {
         budget: &mut usize,
         out: &mut Vec<(usize, f64)>,
     ) -> Build<Sum> {
-        let total = marks.iter().fold(Sum::zero(), |s, m| plus(s, m.amount));
-        let end = plus(before, total);
+        let total = marks.iter().fold(Sum::zero(), |s, m| s.add_mark(m.amount));
+        let end = before.add_mark(total);
         let credit = self.absorbs(before, total);
         if credit == 0. {
             return Ok(total);
@@ -398,7 +382,7 @@ fn uniform(band: Band, before: Sum, marks: &[Piece], out: &mut Vec<(usize, f64)>
                 self.each(i + 1, before, missing);
                 self.each(
                     i + 1,
-                    plus(before, self.marks[i].amount),
+                    before.add_mark(self.marks[i].amount),
                     missing & !(1 << i),
                 );
             } else if missing != 0 {
@@ -446,15 +430,28 @@ impl DatedSpotRankPanel {
             a: attachment * MARK_SCALE,
             d: detachment * MARK_SCALE,
         };
+        let piece = |path, issuer, lgd| {
+            let w = self.weights[issuer] * MARK_SCALE;
+            let hi = w * lgd;
+            let lo = if lgd == 1. {
+                self.adjustments.get(&(path, issuer)).copied().unwrap_or(0.) * MARK_SCALE
+            } else {
+                w.mul_add(lgd, -hi)
+            };
+            Piece {
+                issuer,
+                amount: Sum { hi, lo },
+            }
+        };
         let cumulative = basis == SpotLossBasis::Cumulative;
         let mut hist = Sum::zero();
         let mut fixed = vec![0.; self.name_count()];
         for e in self.observed() {
-            let m = Piece::new(e.issuer, self.weights[e.issuer], e.loss_given_default).amount;
+            let m = piece(None, e.issuer, e.loss_given_default).amount;
             if cumulative {
                 fixed[e.issuer] = band.absorbs(hist, m);
             }
-            hist = plus(hist, m);
+            hist = hist.add_mark(m);
         }
         let known = if cumulative { self.observed().len() } else { 0 };
         let mut bins = Bins::default();
@@ -472,7 +469,7 @@ impl DatedSpotRankPanel {
         } else {
             let mut parts = Vec::new();
             let mut names = Vec::new();
-            for path in &self.paths {
+            for (p, path) in self.paths.iter().enumerate() {
                 let n = path.partition_point(|e| e.date <= date);
                 let mut i = 0;
                 let mut future = Sum::zero();
@@ -484,19 +481,15 @@ impl DatedSpotRankPanel {
                         j += 1;
                     }
                     for e in &path[i..j] {
-                        parts.push(Piece::new(
-                            e.issuer,
-                            self.weights[e.issuer],
-                            e.loss_given_default,
-                        ));
+                        parts.push(piece(Some(p), e.issuer, e.loss_given_default));
                     }
                     let increment =
-                        band.block(plus(hist, future), &parts, ties, &mut budget, &mut names)?;
-                    future = plus(future, increment);
+                        band.block(hist.add_mark(future), &parts, ties, &mut budget, &mut names)?;
+                    future = future.add_mark(increment);
                     i = j;
                 }
                 let y = if cumulative {
-                    band.absorbs(Sum::zero(), plus(hist, future))
+                    band.absorbs(Sum::zero(), hist.add_mark(future))
                 } else {
                     band.absorbs(hist, future)
                 };

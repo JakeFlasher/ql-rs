@@ -1,5 +1,5 @@
 //! Fixed cash ex-dates and deterministic equity discount, carry and Black variance curves.
-use ql_ad::{Real, ScaledJetCoeff as Wide, sum_products};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope, sum_products};
 use ql_time::{Date, DayCounter};
 use std::collections::BTreeMap;
 
@@ -51,13 +51,16 @@ impl<T: Real> Knots<T> {
             {
                 return Err(DatedEquityMarketError("dated equity curve knots"));
             }
+            let mut value = y;
+            if matches!(kind, Ordinate::Discount) {
+                value = y.ln();
+                if !value.all_lanes_finite() {
+                    return Err(DatedEquityMarketError("dated equity curve knots"));
+                }
+            }
             dates.push(d);
             times.push(t);
-            values.push(if matches!(kind, Ordinate::Discount) {
-                y.ln()
-            } else {
-                y
-            });
+            values.push(value);
         }
         Ok(Self {
             origin,
@@ -77,10 +80,7 @@ impl<T: Real> Knots<T> {
         }
         Ok(t)
     }
-    fn increment(&self, from: Date, to: Date) -> Result<T, DatedEquityMarketError> {
-        self.increment_in_units(from, to, None)
-    }
-    fn increment_in_units(
+    fn increment(
         &self,
         from: Date,
         to: Date,
@@ -89,37 +89,49 @@ impl<T: Real> Knots<T> {
         if to < from {
             return Err(DatedEquityMarketError("reversed equity curve interval"));
         }
-        let (mut t, end) = (self.time(from)?, self.time(to)?);
-        if end < t {
+        let (start, end) = (self.time(from)?, self.time(to)?);
+        if end < start {
             return Err(DatedEquityMarketError("decreasing curve clock"));
         }
-        let mut i = self.times.partition_point(|&x| x <= t);
-        let (mut sum, mut rem) = (T::zero(), T::zero());
-        while t < end {
-            let stop = end.min(self.times[i]);
-            let w = (stop - t) / (self.times[i] - self.times[i - 1]);
-            let dy = if let Some(unit) = unit {
-                let c = unit * w;
-                sum_products(&[(c, [self.values[i]]), (-c, [self.values[i - 1]])])
-            } else {
-                let delta = self.values[i] - self.values[i - 1];
-                if delta.all_lanes_finite() {
-                    delta * w
-                } else {
-                    self.values[i] * w - self.values[i - 1] * w
-                }
-            };
-            let next = sum + dy;
-            rem += if sum.val().abs() >= dy.val().abs() {
-                (sum - next) + dy
-            } else {
-                (dy - next) + sum
-            };
-            sum = next;
-            i += 1;
-            t = stop;
+        if end == start {
+            return Ok(T::zero());
         }
-        let inc = sum + rem;
+        let first = self.times.partition_point(|&x| x <= start);
+        let last = self.times.partition_point(|&x| x < end);
+        let w = Wide::from_f64;
+        let inc = if first == last || (start == self.times[first - 1] && end == self.times[last]) {
+            // A single interval, or two exact knots. Subtract before
+            // weighting so adjacent ordinates retain their small spread.
+            let (a, b) = (self.values[first - 1], self.values[last]);
+            let factor = (end - start) / (self.times[last] - self.times[first - 1]);
+            if let Some(unit) = unit {
+                let scale = unit * factor;
+                sum_products(&[(scale, [b]), (-scale, [a])])
+            } else {
+                let delta = b - a;
+                if delta.all_lanes_finite() {
+                    delta * factor
+                } else {
+                    sum_products(&[(w(factor), [b]), (-w(factor), [a])])
+                }
+            }
+        } else {
+            // Interior segments telescope exactly. Keep the weights of all
+            // four endpoint ordinates unrounded until subtraction.
+            let unit = unit.unwrap_or_else(|| w(1.));
+            let (a, b) = (self.times[first - 1], self.times[first]);
+            let (c, d) = (self.times[last - 1], self.times[last]);
+            let lo = unit * ((w(b) - w(start)) / (w(b) - w(a)));
+            let hi = unit * ((w(end) - w(c)) / (w(d) - w(c)));
+            sum_products(&[
+                (-lo, [self.values[first - 1]]),
+                (lo, [self.values[first]]),
+                (-unit, [self.values[first]]),
+                (unit, [self.values[last - 1]]),
+                (-hi, [self.values[last - 1]]),
+                (hi, [self.values[last]]),
+            ])
+        };
         if inc.all_lanes_finite() {
             Ok(inc)
         } else {
@@ -128,12 +140,26 @@ impl<T: Real> Knots<T> {
     }
     fn at(&self, date: Date) -> Result<T, DatedEquityMarketError> {
         let t = self.time(date)?;
-        let i = self.times.partition_point(|z| *z < t).max(1);
+        let i = self.times.partition_point(|z| *z < t);
         if t == self.times[i] {
             return Ok(self.values[i]);
         }
         let w = (t - self.times[i - 1]) / (self.times[i] - self.times[i - 1]);
-        Ok((self.values[i] - self.values[i - 1]).mul_add(T::from_f64(w), self.values[i - 1]))
+        let (left, right) = (self.values[i - 1], self.values[i]);
+        let delta = right - left;
+        let value = if delta.all_lanes_finite() {
+            delta.mul_add(T::from_f64(w), left)
+        } else {
+            // Opposite sensitivities can have a finite mean but overflow on subtraction.
+            sum_products(&[
+                (Wide::from_f64(1. - w), [left]),
+                (Wide::from_f64(w), [right]),
+            ])
+        };
+        value
+            .all_lanes_finite()
+            .then_some(value)
+            .ok_or(DatedEquityMarketError("unrepresentable curve value"))
     }
 }
 
@@ -147,12 +173,9 @@ impl<T: Real> EquityDiscountCurve<T> {
         clock: DayCounter,
         knots: Vec<(Date, T)>,
     ) -> Result<Self, DatedEquityMarketError> {
-        Ok(Self(Knots::new(
-            reference,
-            clock,
-            knots,
-            Ordinate::Discount,
-        )?))
+        TapeScope::rollback_on_err(|| {
+            Knots::new(reference, clock, knots, Ordinate::Discount).map(Self)
+        })
     }
     /// Supply log factors directly when a small carry would round its
     /// discount factor to one. The log factor is zero at the reference.
@@ -161,16 +184,11 @@ impl<T: Real> EquityDiscountCurve<T> {
         clock: DayCounter,
         knots: Vec<(Date, T)>,
     ) -> Result<Self, DatedEquityMarketError> {
-        Ok(Self(Knots::new(
-            reference,
-            clock,
-            knots,
-            Ordinate::LogDiscount,
-        )?))
+        Knots::new(reference, clock, knots, Ordinate::LogDiscount).map(Self)
     }
-    /// log D(to)−log D(from), accumulating only the intervening curve segments.
+    /// log D(to)−log D(from) using only the two endpoint segments.
     pub fn log_discount_change(&self, from: Date, to: Date) -> Result<T, DatedEquityMarketError> {
-        self.0.increment(from, to)
+        TapeScope::rollback_on_err(|| self.0.increment(from, to, None))
     }
     pub fn reference_date(&self) -> Date {
         self.0.origin
@@ -185,10 +203,12 @@ impl<T: Real> EquityDiscountCurve<T> {
         if from > to {
             return Err(DatedEquityMarketError("discount interval"));
         }
-        let df = self.log_discount_change(from, to)?.exp();
-        (df.all_lanes_finite() && df.val() > 0.)
-            .then_some(df)
-            .ok_or(DatedEquityMarketError("unrepresentable equity discount"))
+        TapeScope::rollback_on_err(|| {
+            let df = self.0.increment(from, to, None)?.exp();
+            (df.all_lanes_finite() && df.val() > 0.)
+                .then_some(df)
+                .ok_or(DatedEquityMarketError("unrepresentable equity discount"))
+        })
     }
     pub fn discount_factor(&self, date: Date) -> Result<T, DatedEquityMarketError> {
         self.relative_discount(self.reference_date(), date)
@@ -203,12 +223,7 @@ impl<T: Real> EquityVarianceCurve<T> {
         clock: DayCounter,
         knots: Vec<(Date, T)>,
     ) -> Result<Self, DatedEquityMarketError> {
-        Ok(Self(Knots::new(
-            reference,
-            clock,
-            knots,
-            Ordinate::Variance,
-        )?))
+        Knots::new(reference, clock, knots, Ordinate::Variance).map(Self)
     }
     pub fn reference_date(&self) -> Date {
         self.0.origin
@@ -223,10 +238,7 @@ impl<T: Real> EquityVarianceCurve<T> {
         if from > to {
             return Err(DatedEquityMarketError("variance interval"));
         }
-        let dv = self.0.increment(from, to)?;
-        (dv.val() >= 0. && dv.all_lanes_finite())
-            .then_some(dv)
-            .ok_or(DatedEquityMarketError("decreasing equity variance"))
+        self.variance_change(from, to, None)
     }
     /// Weight the intervening variance before narrowing a short or subnormal increment.
     pub fn weighted_variance_increment(
@@ -238,13 +250,23 @@ impl<T: Real> EquityVarianceCurve<T> {
         if weight.hi < 0. || !weight.hi.is_finite() {
             return Err(DatedEquityMarketError("invalid variance units"));
         }
-        let v = self.0.increment_in_units(from, to, Some(weight))?;
-        (v.val() >= 0.)
-            .then_some(v)
-            .ok_or(DatedEquityMarketError("decreasing equity variance"))
+        self.variance_change(from, to, Some(weight))
+    }
+    fn variance_change(
+        &self,
+        from: Date,
+        to: Date,
+        weight: Option<Wide>,
+    ) -> Result<T, DatedEquityMarketError> {
+        TapeScope::rollback_on_err(|| {
+            let v = self.0.increment(from, to, weight)?;
+            (v.val() >= 0.)
+                .then_some(v)
+                .ok_or(DatedEquityMarketError("decreasing equity variance"))
+        })
     }
     pub fn total_variance(&self, date: Date) -> Result<T, DatedEquityMarketError> {
-        self.0.at(date)
+        TapeScope::rollback_on_err(|| self.0.at(date))
     }
 }
 #[derive(Clone, Debug)]

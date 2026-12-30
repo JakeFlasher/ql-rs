@@ -376,13 +376,17 @@ pub fn calibrate_global_dated_yoy<T: Real, D: YieldTermStructure<T> + ?Sized>(
             base: vol_base_date,
             vc: vol_clock,
         };
-        let mut ps = legs(
-            market,
-            &ks,
-            &book,
-            support,
-            options.calibration.pv_tolerance,
-        )?;
+        // The exact projection needs only primal cash. The live witness
+        // below records the pricing and fixing risks once.
+        let mut ps = TapeScope::probe(|| {
+            legs(
+                market,
+                &ks,
+                &book,
+                support,
+                options.calibration.pv_tolerance,
+            )
+        })?;
         let mut front = vec![Interval::point(Rat::zero())];
         for (j, p) in ps.iter().enumerate() {
             let mut s = p.law.clone();

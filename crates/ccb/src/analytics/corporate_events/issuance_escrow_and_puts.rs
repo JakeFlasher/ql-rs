@@ -1,8 +1,30 @@
 //! Issuance eligibility, net-asset and sector caps, audit/sponsor pipeline hazards, refinancing rollovers, raised-fund escrow supervision, and fundraising-change additional put analytics.
 
-use crate::analytics::common::all_finite;
+use super::{cash_products, cash_sum, decimal_product, price_difference};
+use crate::analytics::common::{all_finite, validated_bridge};
 use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use ql_ad::ScaledJetCoeff;
+use ql_math::scaled_math::{log_ratio, mul_ratio};
 use serde::{Deserialize, Serialize};
+
+fn issuance_headroom(assets: f64, cap: f64, debt: f64) -> f64 {
+    cash_products([[assets, cap], [-debt, 1.0]]).max(0.0)
+}
+
+// Keep the accrued coupon separate from principal in the exercise comparison.
+// Withholding reduces investor proceeds. The issuer funds the gross payout.
+fn funded_put(
+    principal: f64,
+    interest: f64,
+    tax_rate: f64,
+    dirty: f64,
+    funding: f64,
+) -> (f64, f64, f64) {
+    let withheld = decimal_product(interest, tax_rate);
+    let net = cash_sum([principal, interest, -withheld]);
+    let spread = cash_sum([principal, interest, -withheld, -dirty, -funding]);
+    (principal + interest, net, spread)
+}
 
 /// Specification for a Chinese convertible bond fundraising-purpose-change
 /// additional put (`附加回售条款`) event.
@@ -92,7 +114,7 @@ pub fn evaluate_cb_additional_put_capex_change_event(
     if spec.outstanding_par_rmb <= 0.0
         || spec.changed_proceeds_rmb <= 0.0
         || spec.total_raised_proceeds_rmb <= 0.0
-        || spec.changed_proceeds_rmb > spec.total_raised_proceeds_rmb + 1e-9
+        || spec.changed_proceeds_rmb > spec.total_raised_proceeds_rmb
         || spec.current_clean_price_100 <= 0.0
         || spec.accrued_interest_100 < 0.0
         || spec.additional_put_clean_price_100 < 100.0
@@ -110,29 +132,49 @@ pub fn evaluate_cb_additional_put_capex_change_event(
         ));
     }
 
-    let changed_proceeds_ratio =
-        (spec.changed_proceeds_rmb / spec.total_raised_proceeds_rmb).clamp(0.0, 1.0);
+    let changed_proceeds_ratio = spec.changed_proceeds_rmb / spec.total_raised_proceeds_rmb;
     let pre_tax_put_payout_dirty_100 =
         spec.additional_put_clean_price_100 + spec.accrued_interest_100;
-    let post_tax_put_payout_dirty_100 = spec.additional_put_clean_price_100
-        + spec.accrued_interest_100 * (1.0 - spec.put_interest_tax_rate);
+    let tax = decimal_product(spec.accrued_interest_100, spec.put_interest_tax_rate);
+    let post_tax_put_payout_dirty_100 = cash_sum([
+        spec.additional_put_clean_price_100,
+        spec.accrued_interest_100,
+        -tax,
+    ]);
     let current_dirty_price_100 = spec.current_clean_price_100 + spec.accrued_interest_100;
-    let all_in_buy_cost_100 =
-        current_dirty_price_100 * (1.0 + 1e-4 * spec.transaction_and_financing_cost_bps);
-    let net_put_arbitrage_spread_100 = post_tax_put_payout_dirty_100 - all_in_buy_cost_100;
+    let cost = mul_ratio(
+        current_dirty_price_100,
+        spec.transaction_and_financing_cost_bps,
+        10_000.,
+    );
+    let all_in_buy_cost_100 = current_dirty_price_100 + cost;
+    let gap = cash_sum([
+        spec.additional_put_clean_price_100,
+        -spec.current_clean_price_100,
+        -tax,
+    ]);
+    let net_put_arbitrage_spread_100 = price_difference(gap, cost);
     let annualized_put_arbitrage_yield = (net_put_arbitrage_spread_100 / all_in_buy_cost_100)
         * (252.0 / spec.settlement_horizon_days as f64);
     let sigma_h = spec.cb_daily_volatility * (spec.settlement_horizon_days as f64).sqrt();
-    let z = ((post_tax_put_payout_dirty_100 / current_dirty_price_100).ln()
-        + 0.5 * sigma_h * sigma_h)
-        / sigma_h;
+    let log_moneyness = if gap.abs() <= 0.5 * current_dirty_price_100 {
+        (gap / current_dirty_price_100).ln_1p()
+    } else {
+        log_ratio(post_tax_put_payout_dirty_100, current_dirty_price_100)
+    };
+    let z = log_moneyness / sigma_h + 0.5 * sigma_h;
     let rational_put_exercise_probability = ql_math::norm_cdf(z).clamp(0.0, 1.0);
-    let expected_unhedged_put_outflow_rmb = spec.outstanding_par_rmb
-        * (pre_tax_put_payout_dirty_100 / 100.0)
-        * rational_put_exercise_probability;
+    let expected_unhedged_put_outflow_rmb = (ScaledJetCoeff::from_f64(spec.outstanding_par_rmb)
+        * pre_tax_put_payout_dirty_100
+        * rational_put_exercise_probability
+        / 100.0)
+        .to_f64();
     let put_deterrence_target_conversion_price =
-        100.0 * spec.current_spot_price * (1.0 + spec.post_reset_valuation_premium_rate)
-            / spec.additional_put_clean_price_100;
+        (ScaledJetCoeff::from_f64(spec.current_spot_price)
+            * 100.0
+            * (1.0 + spec.post_reset_valuation_premium_rate)
+            / spec.additional_put_clean_price_100)
+            .to_f64();
     let preemptive_reset_deterrence_feasible =
         put_deterrence_target_conversion_price >= spec.statutory_reset_floor_price;
     let report = CbAdditionalPutEventReport {
@@ -344,20 +386,25 @@ pub fn evaluate_cb_additional_put_fundraising_change_arbitrage_and_issuer_drain(
 
     let reallocated_fundraising_fraction = spec.reallocated_fundraising_amount_million_yuan
         / spec.total_initial_fundraising_amount_million_yuan;
-    let gross_additional_put_payout_yuan =
-        spec.put_par_price_yuan + spec.current_year_accrued_coupon_yuan;
-    let tax_deduction = if spec.is_subject_to_20pct_coupon_withholding_tax {
-        0.20 * spec.current_year_accrued_coupon_yuan
+    let tax = if spec.is_subject_to_20pct_coupon_withholding_tax {
+        0.20
     } else {
         0.0
     };
-    let after_tax_additional_put_payout_yuan = gross_additional_put_payout_yuan - tax_deduction;
     let funding_cost_yuan = spec.pre_announcement_cb_price_yuan
         * spec.annualized_funding_cost_rate
         * (spec.days_to_put_cash_settlement as f64 / 365.0);
-    let net_additional_put_arbitrage_spread_yuan = after_tax_additional_put_payout_yuan
-        - spec.pre_announcement_cb_price_yuan
-        - funding_cost_yuan;
+    let (
+        gross_additional_put_payout_yuan,
+        after_tax_additional_put_payout_yuan,
+        net_additional_put_arbitrage_spread_yuan,
+    ) = funded_put(
+        spec.put_par_price_yuan,
+        spec.current_year_accrued_coupon_yuan,
+        tax,
+        spec.pre_announcement_cb_price_yuan,
+        funding_cost_yuan,
+    );
     let period_return =
         net_additional_put_arbitrage_spread_yuan / spec.pre_announcement_cb_price_yuan;
     let annualized_additional_put_arb_return =
@@ -414,8 +461,7 @@ impl CbRefinancingRolloverBridgeSpec {
     /// balance sheet, issuance size, quota and utilization are scenario defaults;
     /// the per-unit core principal is not treated as an issuer-wide balance.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             issuer_net_assets_billion_yuan: 10.0,
             existing_non_cb_bond_balance_billion_yuan: 2.0,
@@ -477,8 +523,10 @@ pub fn evaluate_cb_refinancing_rollover_and_quota_bridge(
         ));
     }
 
-    let maximum_regulatory_bond_quota_billion_yuan =
-        spec.issuer_net_assets_billion_yuan * spec.regulatory_bond_to_net_asset_cap;
+    let maximum_regulatory_bond_quota_billion_yuan = decimal_product(
+        spec.issuer_net_assets_billion_yuan,
+        spec.regulatory_bond_to_net_asset_cap,
+    );
     let unconverted_post_issuance_bond_ratio = (spec.existing_non_cb_bond_balance_billion_yuan
         + spec.old_cb_remaining_balance_billion_yuan
         + spec.planned_new_cb_issuance_billion_yuan)
@@ -487,13 +535,16 @@ pub fn evaluate_cb_refinancing_rollover_and_quota_bridge(
         + spec.planned_new_cb_issuance_billion_yuan)
         / (spec.issuer_net_assets_billion_yuan + spec.old_cb_remaining_balance_billion_yuan);
     let minimum_old_cb_conversion_fraction_for_quota =
-        if spec.old_cb_remaining_balance_billion_yuan > 1e-9 {
-            ((spec.existing_non_cb_bond_balance_billion_yuan
-                + spec.old_cb_remaining_balance_billion_yuan
-                + spec.planned_new_cb_issuance_billion_yuan
-                - maximum_regulatory_bond_quota_billion_yuan)
-                / (spec.old_cb_remaining_balance_billion_yuan
-                    * (1.0 + spec.regulatory_bond_to_net_asset_cap)))
+        if spec.old_cb_remaining_balance_billion_yuan > 0.0 {
+            let excess = cash_sum([
+                spec.existing_non_cb_bond_balance_billion_yuan,
+                spec.old_cb_remaining_balance_billion_yuan,
+                spec.planned_new_cb_issuance_billion_yuan,
+                -maximum_regulatory_bond_quota_billion_yuan,
+            ]);
+            (excess
+                / spec.old_cb_remaining_balance_billion_yuan
+                / (1.0 + spec.regulatory_bond_to_net_asset_cap))
                 .clamp(0.0, 1.0)
         } else {
             0.0
@@ -560,8 +611,7 @@ impl CbAdditionalPutFundraisingChangeSpec {
         issuer_max_acceptable_put_outflow_million_yuan: f64,
         holding_period_calendar_days: usize,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             secondary_market_dirty_price_per_100: bridge.effective_dirty_price_per_100,
             current_year_accrued_interest_per_100: bridge.accrued_interest_per_100.clamp(0.0, 5.0),
@@ -633,11 +683,17 @@ pub fn evaluate_cb_additional_put_fundraising_change_arbitrage(
         ));
     }
 
-    let gross_additional_put_price_per_100 = 100.0 + spec.current_year_accrued_interest_per_100;
-    let after_tax_additional_put_proceeds_per_100 = 100.0
-        + spec.current_year_accrued_interest_per_100 * (1.0 - spec.interest_withholding_tax_rate);
-    let unconditional_put_spread_per_100 =
-        after_tax_additional_put_proceeds_per_100 - spec.secondary_market_dirty_price_per_100;
+    let (
+        gross_additional_put_price_per_100,
+        after_tax_additional_put_proceeds_per_100,
+        unconditional_put_spread_per_100,
+    ) = funded_put(
+        100.0,
+        spec.current_year_accrued_interest_per_100,
+        spec.interest_withholding_tax_rate,
+        spec.secondary_market_dirty_price_per_100,
+        0.0,
+    );
     let is_additional_put_in_the_money = unconditional_put_spread_per_100 > 0.0;
     let projected_total_put_cash_demand_million_yuan = if is_additional_put_in_the_money {
         spec.outstanding_cb_par_million_yuan
@@ -716,8 +772,7 @@ impl CbRaisedFundEscrowBurnRateSpec {
         structured_deposit_annual_yield: f64,
         scheduled_project_completion_ratio: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let spec = Self {
             net_cb_proceeds_raised_million_yuan,
             working_capital_replenishment_share,
@@ -772,30 +827,37 @@ pub fn evaluate_cb_raised_fund_escrow_burn_rate_and_solvency(
         && (0.0..=0.10).contains(&spec.structured_deposit_annual_yield)
         && (10.0..=50_000.0).contains(&spec.outstanding_cb_par_million_yuan)
         && (0.0..=1.0).contains(&spec.scheduled_project_completion_ratio);
-    let dedicated_capex_escrow_budget_million_yuan =
-        spec.net_cb_proceeds_raised_million_yuan * (1.0 - spec.working_capital_replenishment_share);
-    let capex_within_budget = spec.cumulative_capex_disbursed_million_yuan
-        <= dedicated_capex_escrow_budget_million_yuan + 1e-9;
-    let unspent_escrow_total_balance_million_yuan = (dedicated_capex_escrow_budget_million_yuan
-        - spec.cumulative_capex_disbursed_million_yuan)
-        .max(0.0);
-    let diversions_within_balance = spec.temporary_working_capital_loan_from_escrow_million_yuan
-        + spec.structured_deposit_cash_management_million_yuan
-        <= unspent_escrow_total_balance_million_yuan + 1e-9;
-    if !finite_and_bounded || !capex_within_budget || !diversions_within_balance {
-        return Err(crate::errors::CcbError::InvalidSpec(
-            "invalid cb raised fund escrow burn rate spec".to_string(),
-        ));
+    let invalid = || {
+        crate::errors::CcbError::InvalidSpec("invalid cb raised fund escrow burn rate spec".into())
+    };
+    if !finite_and_bounded {
+        return Err(invalid());
     }
-
-    let immediately_recoverable_escrow_cash_million_yuan =
-        (unspent_escrow_total_balance_million_yuan
-            - spec.temporary_working_capital_loan_from_escrow_million_yuan)
-            .max(0.0);
+    let dedicated_capex_escrow_budget_million_yuan = decimal_product(
+        spec.net_cb_proceeds_raised_million_yuan,
+        price_difference(1.0, spec.working_capital_replenishment_share),
+    );
+    let unspent_escrow_total_balance_million_yuan = price_difference(
+        dedicated_capex_escrow_budget_million_yuan,
+        spec.cumulative_capex_disbursed_million_yuan,
+    );
+    let remaining_cash = |deposit: f64| {
+        cash_sum([
+            dedicated_capex_escrow_budget_million_yuan,
+            -spec.cumulative_capex_disbursed_million_yuan,
+            -spec.temporary_working_capital_loan_from_escrow_million_yuan,
+            -deposit,
+        ])
+    };
+    // Deposits remain recoverable, but cannot also fund capex or a temporary loan.
+    if remaining_cash(spec.structured_deposit_cash_management_million_yuan) < 0.0 {
+        return Err(invalid());
+    }
+    let immediately_recoverable_escrow_cash_million_yuan = remaining_cash(0.0);
     let annual_escrow_cash_management_income_million_yuan =
         spec.structured_deposit_cash_management_million_yuan * spec.structured_deposit_annual_yield;
-    let realized_capex_completion_ratio = spec.cumulative_capex_disbursed_million_yuan
-        / dedicated_capex_escrow_budget_million_yuan.max(1.0);
+    let realized_capex_completion_ratio =
+        spec.cumulative_capex_disbursed_million_yuan / dedicated_capex_escrow_budget_million_yuan;
     let capex_schedule_lag_gap =
         (spec.scheduled_project_completion_ratio - realized_capex_completion_ratio).max(0.0);
     let liquid_escrow_to_cb_par_coverage_ratio =
@@ -862,8 +924,7 @@ impl CbIssuanceAuditValidityPipelineSpec {
         ambush_holding_funding_cost_annual: f64,
         expected_placement_allotment_gain_pct_of_stock: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         Ok(Self {
             days_elapsed_since_last_financial_statement_cutoff,
             has_one_month_regulatory_validity_extension,
@@ -1020,8 +1081,7 @@ impl CbFundChangeOfUseAdditionalPutAndSweetenerArbitrageSpec {
         declaration_to_payout_funding_rate: f64,
         total_settlement_cycle_days: usize,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             pre_event_cb_dirty_price_yuan: bridge.effective_dirty_price_per_100,
             proposal_withdrawn_fallback_price_yuan,
@@ -1092,23 +1152,34 @@ pub fn evaluate_cb_fund_change_of_use_additional_put_and_sweetener_arbitrage(
     {
         return Err(invalid());
     }
-    let gross_additional_put_payout_yuan =
-        spec.additional_put_base_principal_yuan + spec.additional_put_accrued_interest_yuan;
-    let net_after_tax_put_payout_yuan = spec.additional_put_base_principal_yuan
-        + spec.additional_put_accrued_interest_yuan * (1.0 - spec.investor_coupon_tax_rate);
-    let settlement_funding_drag_yuan = spec.pre_event_cb_dirty_price_yuan
-        * spec.declaration_to_payout_funding_rate
-        * (spec.total_settlement_cycle_days as f64 / 365.0);
-    let direct_put_execution_net_profit_yuan = net_after_tax_put_payout_yuan
-        - spec.pre_event_cb_dirty_price_yuan
-        - settlement_funding_drag_yuan;
-    let companion_reset_sweetener_net_profit_yuan = (spec.companion_reset_sweetener_cb_price_yuan
-        - spec.pre_event_cb_dirty_price_yuan
-        - settlement_funding_drag_yuan)
-        .max(direct_put_execution_net_profit_yuan);
-    let proposal_withdrawn_net_pnl_yuan = spec.proposal_withdrawn_fallback_price_yuan
-        - spec.pre_event_cb_dirty_price_yuan
-        - settlement_funding_drag_yuan;
+    let settlement_funding_drag_yuan =
+        (ScaledJetCoeff::from_f64(spec.pre_event_cb_dirty_price_yuan)
+            * spec.declaration_to_payout_funding_rate
+            * spec.total_settlement_cycle_days as f64
+            / 365.0)
+            .to_f64();
+    let (
+        gross_additional_put_payout_yuan,
+        net_after_tax_put_payout_yuan,
+        direct_put_execution_net_profit_yuan,
+    ) = funded_put(
+        spec.additional_put_base_principal_yuan,
+        spec.additional_put_accrued_interest_yuan,
+        spec.investor_coupon_tax_rate,
+        spec.pre_event_cb_dirty_price_yuan,
+        settlement_funding_drag_yuan,
+    );
+    let profit = |proceeds| {
+        cash_sum([
+            proceeds,
+            -spec.pre_event_cb_dirty_price_yuan,
+            -settlement_funding_drag_yuan,
+        ])
+    };
+    let companion_reset_sweetener_net_profit_yuan =
+        profit(spec.companion_reset_sweetener_cb_price_yuan)
+            .max(direct_put_execution_net_profit_yuan);
+    let proposal_withdrawn_net_pnl_yuan = profit(spec.proposal_withdrawn_fallback_price_yuan);
     let pass_probability = 1.0 - spec.proposal_withdrawal_or_veto_probability;
     let conditional_pass_pnl = (1.0 - spec.companion_reset_adoption_probability)
         * direct_put_execution_net_profit_yuan
@@ -1190,8 +1261,7 @@ impl CbRegistrationRegimeSectorNegativeListAndIssuanceCapSpec {
         sector_outstanding_cb_float_cny: f64,
         scarcity_elasticity_bps_per_pct_shrinkage: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let candidate = Self {
             latest_audited_net_assets_cny,
             existing_bond_and_cb_balance_cny,
@@ -1262,8 +1332,11 @@ pub fn evaluate_cb_registration_regime_sector_negative_list_and_issuance_cap(
         return Err(invalid());
     }
     let max_statutory_bond_balance_50pct_cny = 0.50 * spec.latest_audited_net_assets_cny;
-    let remaining_statutory_issuance_headroom_cny =
-        (max_statutory_bond_balance_50pct_cny - spec.existing_bond_and_cb_balance_cny).max(0.0);
+    let remaining_statutory_issuance_headroom_cny = issuance_headroom(
+        spec.latest_audited_net_assets_cny,
+        0.5,
+        spec.existing_bond_and_cb_balance_cny,
+    );
     let passes_50pct_cumulative_bond_cap =
         spec.proposed_cb_issuance_size_cny <= remaining_statutory_issuance_headroom_cny;
     let quasi_financial_to_net_assets_ratio =
@@ -1400,6 +1473,7 @@ pub struct CbConvertibleIssuanceFinancialRedlineAndCategoryEligibilityReport {
 
 /// Apply supplied ROE, cumulative debt, financial-investment and cash-dividend
 /// thresholds, with the six-month investment deduction applied before the debt cap.
+/// The debt, investment and payout ratio screens each allow 1e-12 tolerance.
 pub fn evaluate_cb_convertible_issuance_financial_redline_and_category_eligibility(
     spec: &CbConvertibleIssuanceFinancialRedlineAndCategoryEligibilitySpec,
 ) -> Result<
@@ -1472,10 +1546,11 @@ pub fn evaluate_cb_convertible_issuance_financial_redline_and_category_eligibili
         + spec.proposed_cb_issue_par_million_yuan;
     let post_issue_bond_to_net_asset_ratio =
         post_issue_cumulative_bond_balance_million_yuan / spec.latest_net_assets_million_yuan;
-    let max_bond_cap_headroom_million_yuan = (spec.statutory_bond_to_net_asset_cap_ratio
-        * spec.latest_net_assets_million_yuan
-        - spec.existing_cumulative_bond_balance_million_yuan)
-        .max(0.0);
+    let max_bond_cap_headroom_million_yuan = issuance_headroom(
+        spec.latest_net_assets_million_yuan,
+        spec.statutory_bond_to_net_asset_cap_ratio,
+        spec.existing_cumulative_bond_balance_million_yuan,
+    );
     let financial_investment_to_net_asset_ratio =
         spec.current_financial_type_investments_million_yuan / spec.latest_net_assets_million_yuan;
     let three_year_cumulative_dividend_payout_ratio = spec
@@ -1616,8 +1691,9 @@ pub struct CbConvertibleIssuanceEscrowAccountSupervisionAndWorkingCapitalCapRepo
 }
 
 /// Evaluate the specified 30% allocation cap and clipped escrow carry model.
-/// Capex completion below 50% is a risk proxy, not a legal put determination;
-/// loan tenor, project IRR and bondholder approvals are not modeled inputs.
+/// The allocation flag allows 1e-12 in the ratio. Excess is reported in full.
+/// Capex completion below 50% is a proxy for put risk. Loan tenor, project
+/// IRR and bondholder approvals are outside this scenario.
 pub fn evaluate_cb_convertible_issuance_escrow_account_supervision_and_working_capital_cap(
     spec: &CbConvertibleIssuanceEscrowAccountSupervisionAndWorkingCapitalCapSpec,
 ) -> Result<
@@ -1752,8 +1828,7 @@ pub struct CbConvertibleIssuanceNetAssetCapAndCumulativeCorporateBondCeilingSpec
 impl CbConvertibleIssuanceNetAssetCapAndCumulativeCorporateBondCeilingSpec {
     /// Source the annual rate from the market's one-year discount-curve zero rate.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let risk_free_rate = ctx
             .market
             .discount_view(crate::market::CurveExtrapolation::FlatForward)
@@ -1836,11 +1911,15 @@ pub fn evaluate_cb_convertible_issuance_net_asset_cap_and_cumulative_corporate_b
         ));
     }
 
-    let max_cumulative_bond_balance_million_yuan = spec.latest_audited_net_assets_million_yuan
-        * spec.statutory_cumulative_bond_to_net_asset_cap_ratio;
-    let net_asset_headroom_for_new_cb_million_yuan = (max_cumulative_bond_balance_million_yuan
-        - spec.existing_counted_corporate_bond_balance_million_yuan)
-        .max(0.0);
+    let max_cumulative_bond_balance_million_yuan = decimal_product(
+        spec.latest_audited_net_assets_million_yuan,
+        spec.statutory_cumulative_bond_to_net_asset_cap_ratio,
+    );
+    let net_asset_headroom_for_new_cb_million_yuan = issuance_headroom(
+        spec.latest_audited_net_assets_million_yuan,
+        spec.statutory_cumulative_bond_to_net_asset_cap_ratio,
+        spec.existing_counted_corporate_bond_balance_million_yuan,
+    );
     let profit_coverage_implied_max_cb_size_million_yuan = spec
         .three_year_average_distributable_profit_million_yuan
         / spec.expected_weighted_average_annual_cb_coupon_rate;
@@ -1912,8 +1991,7 @@ impl CbConvertibleIssuanceSponsorDueDiligencePenaltyAndRegistrationWithdrawalHaz
     /// positioning and aggregate supply are explicit scenario defaults, not
     /// facts inferred from one resolved bond.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             applicant_yoy_deducted_net_profit_change_rate: -0.35,
             sponsor_broker_recent_project_withdrawal_rate: 0.15,

@@ -230,15 +230,19 @@ impl GaussianSpotRecovery {
             return Ok(self.market);
         }
         let y = inv_norm_cdf_f64(pd);
-        let l_minus_cy = dot(
-            self.recoveries
-                .iter()
-                .copied()
-                .zip(factors.iter().copied())
-                .chain(std::iter::once((-self.c, y))),
-            0.,
-        );
-        let z = (self.lambda / self.v).mul_add(l_minus_cy, self.r) / self.h;
+        let terms = self
+            .recoveries
+            .iter()
+            .copied()
+            .zip(factors.iter().copied())
+            .chain(std::iter::once((-self.c, y)));
+        let l_minus_cy = dot(terms.clone(), 0.);
+        let z = if l_minus_cy.is_finite() {
+            (self.lambda / self.v).mul_add(l_minus_cy, self.r)
+        } else {
+            // The unscaled factor sum can overflow before a large shape damps it.
+            dot(terms.map(|(l, m)| (l, self.lambda * m)), 0.) / self.v + self.r
+        } / self.h;
         (!z.is_nan())
             .then(|| norm_cdf(z))
             .ok_or(TrancheError::Numerical)
@@ -290,21 +294,31 @@ impl GaussianSpotRecovery {
             return Ok(cp);
         }
         let z = inv_norm_cdf_f64(threshold);
-        // Keep the standardized cutoff when shape is huge and threshold is
-        // close to 1−R. Compute Q(k)−Q(1−R) from the small probability gap.
-        let dp = dot([(1., threshold), (1., self.market)].into_iter(), -1.);
-        let delta = dp / norm_pdf(self.r);
-        let shift = if delta.abs() * (1. + self.r.abs()) < 2e-5 {
-            delta * (1. + delta * (-0.5 * self.r + delta * (1. + 2. * self.r * self.r) / 6.))
+        let offset = if self.kappa <= self.lambda {
+            // Retain κz even when 1 + κ rounds to one.
+            self.kappa.mul_add(z, self.r) / self.lambda
         } else {
-            z + self.r
+            // At large shape and k near 1−R use the small probability gap
+            // for Q(k)−Q(1−R), and 1−κ = λ²/(1+κ).
+            let dp = dot([(1., threshold), (1., self.market)].into_iter(), -1.);
+            let delta = dp / norm_pdf(self.r);
+            let shift = if delta.abs() * (1. + self.r.abs()) < 2e-5 {
+                delta * (1. + delta * (-0.5 * self.r + delta * (1. + 2. * self.r * self.r) / 6.))
+            } else {
+                z + self.r
+            };
+            shift / self.lambda - z * self.lambda / (1. + self.kappa)
         };
-        let off = shift / self.lambda - z * self.lambda / (1. + self.kappa);
-        let ym = dot(
-            self.residual.iter().copied().zip(factors.iter().copied()),
-            0.,
-        );
-        let y = -(ym + off) / self.default_idio.hypot(self.recovery_idio);
+        let terms = self.residual.iter().copied().zip(factors.iter().copied());
+        let cutoff = if offset.is_finite() {
+            dot(terms, offset)
+        } else {
+            dot(
+                terms.map(|(l, m)| (l, self.lambda * m)),
+                self.kappa.mul_add(z, self.r),
+            ) / self.lambda
+        };
+        let y = -cutoff / self.default_idio.hypot(self.recovery_idio);
         joint(x, y, self.default_idio, self.recovery_idio, cp)
     }
 

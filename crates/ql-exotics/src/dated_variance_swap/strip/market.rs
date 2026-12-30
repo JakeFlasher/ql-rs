@@ -465,7 +465,7 @@ impl DatedVariancePremiumStrip {
         let (mut c, mut s) = (h.cash.clone(), h.stock.clone());
         let mut units = vec![Q::zero(); self.quotes.len()];
         for (k, y) in &h.puts {
-            if k <= &self.floor {
+            if y.is_zero() || k <= &self.floor {
                 continue;
             }
             if self.cap.as_ref().is_some_and(|v| k >= v) {

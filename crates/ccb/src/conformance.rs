@@ -9,9 +9,9 @@
 use crate::TfLatticeConfig;
 use crate::afv::{
     AfvPdeConfig, AfvPdeResult, CtmcConfig, TwoFactorCbConfig, price_afv_pde, price_ctmc_cb,
-    price_two_factor_cb,
+    price_two_factor_cb_only,
 };
-use crate::contract::{InstrumentClass, TriggerRule};
+use crate::contract::TriggerRule;
 use crate::diagnostics::{ComputedEngineCapability, DiagnosticsRequest};
 use crate::errors::{CbPricingError, CcbError};
 use crate::events::EventPhase;
@@ -20,7 +20,7 @@ use crate::lsmc::{LsmcConfig, price_lsmc_cb};
 use crate::market::ConvertibleMarketSnapshot;
 use crate::resolve::ResolvedConvertibleBond;
 use crate::risk::{CbEngineKind, CbModel};
-use crate::state::{FutureTriggerMode, TriggerStateSpace};
+use crate::state::{FutureTriggerMode, TriggerStateDistribution, TriggerStateSpace};
 use ql_time::Date;
 use serde::{Deserialize, Serialize};
 
@@ -72,20 +72,35 @@ impl ConformanceCase {
         tolerance: f64,
         expected_event_trace: Vec<ConformanceEvent>,
     ) -> Result<Self, CbPricingError> {
-        let id = id.into();
-        if id.trim().is_empty() || !tolerance.is_finite() || tolerance < 0.0 {
+        let case = Self {
+            id: id.into(),
+            expected_tf_price,
+            expected_afv_price,
+            tolerance,
+            expected_event_trace,
+        };
+        case.validate()?;
+        Ok(case)
+    }
+
+    fn validate(&self) -> Result<(), CbPricingError> {
+        if self.id.trim().is_empty() || !self.tolerance.is_finite() || self.tolerance < 0.0 {
             return Err(CbPricingError::InvalidRequest(
                 "conformance id must be non-empty and tolerance must be finite/non-negative".into(),
             ));
         }
-        for (name, value) in [("TF", expected_tf_price), ("AFV", expected_afv_price)] {
+        for (name, value) in [
+            ("TF", self.expected_tf_price),
+            ("AFV", self.expected_afv_price),
+        ] {
             if value.is_some_and(|price| !price.is_finite()) {
                 return Err(CbPricingError::InvalidRequest(format!(
                     "conformance {name} expected price must be finite"
                 )));
             }
         }
-        if expected_event_trace
+        if self
+            .expected_event_trace
             .iter()
             .any(|event| !event.cash_amount.is_finite() || event.source_id.is_empty())
         {
@@ -93,13 +108,7 @@ impl ConformanceCase {
                 "conformance event trace must contain finite cash amounts and source ids".into(),
             ));
         }
-        Ok(Self {
-            id,
-            expected_tf_price,
-            expected_afv_price,
-            tolerance,
-            expected_event_trace,
-        })
+        Ok(())
     }
 
     /// Evaluate already-computed model results against this immutable case.
@@ -125,16 +134,14 @@ impl ConformanceCase {
                 self.tolerance,
             )
         });
-        let versions = tf
-            .map(|r| &r.diagnostics.event_state_version)
-            .into_iter()
-            .chain(afv.map(|r| &r.diagnostics.event_state_version));
         let event_state_version_matches = (tf.is_some() || afv.is_some()).then(|| {
-            versions
-                .into_iter()
-                .all(|v| *v == contract.state.event_version)
+            let version = contract.current_event_version();
+            let count = contract.event_book.events.len();
+            tf.is_none_or(|r| r.diagnostics.matches_ledger(&version, count))
+                && afv.is_none_or(|r| r.diagnostics.matches_ledger(&version, count))
         });
-        let passed = event_trace_matches
+        let passed = self.validate().is_ok()
+            && event_trace_matches
             && event_state_version_matches.unwrap_or(true)
             && tf_observation
                 .as_ref()
@@ -163,6 +170,7 @@ impl ConformanceCase {
         afv_config: Option<&AfvPdeConfig>,
         request: &DiagnosticsRequest,
     ) -> Result<ConformanceReport, CbPricingError> {
+        self.validate()?;
         let tf = tf_config
             .map(|config| price_tf_lattice(contract, market, config, request))
             .transpose()?;
@@ -257,23 +265,20 @@ pub fn evaluate_engine_capability(
     if market.currency != contract.spec.spec.currency {
         return invalid_capability("market currency must match contract currency");
     }
-    let Some(surface) = market.equity_surface.as_ref() else {
+    if market.equity_surface.is_none() {
         return invalid_capability("equity volatility surface is required");
-    };
-    if let Err(error) = surface.validate() {
+    }
+    if let Err(error) = contract.validate_settled_state() {
         return invalid_capability(error.to_string());
     }
-    if surface.valuation_date != market.valuation_date {
-        return invalid_capability(
-            "equity volatility valuation date must match market valuation date",
+    let maturity = contract.pricing_horizon();
+    let settles_today = contract.closed_lifecycle()
+        || matches!(
+            engine,
+            CbModel::Lsmc(_) | CbModel::HwHazardAmc { .. } | CbModel::SlvLsmc(_)
         );
-    }
-    if !market.spot.is_finite() || market.spot <= 0.0 {
-        return invalid_capability("market spot must be finite and positive");
-    }
-    let maturity = contract_maturity(contract);
-    if !maturity.is_finite() || maturity <= 0.0 {
-        return invalid_capability("contract maturity must be finite and positive");
+    if !maturity.is_finite() || maturity < 0.0 || (maturity == 0.0 && !settles_today) {
+        return invalid_capability("invalid remaining maturity for the requested engine");
     }
 
     let spec = &contract.spec.spec;
@@ -289,12 +294,11 @@ pub fn evaluate_engine_capability(
         return invalid_capability("contract recovery/default terms are outside their domain");
     }
 
-    let trigger_rules = contract_trigger_rules(contract);
-    if let Some(rule) = trigger_rules.iter().find(|rule| !valid_trigger_rule(rule)) {
+    if let Some(rule) = contract_trigger_rules(contract).find(|rule| !rule.valid()) {
         return invalid_capability(format!("trigger rule is invalid: {rule:?}"));
     }
 
-    match engine {
+    let result = match engine {
         CbModel::TfLattice(config) => evaluate_tf_capability(contract, market, config, maturity),
         CbModel::AfvPde(config) => evaluate_afv_capability(contract, market, config),
         CbModel::CoupledClauseAfv(config) => {
@@ -308,18 +312,18 @@ pub fn evaluate_engine_capability(
                 Err(error) => configuration_error_capability(error),
             }
         }
-        CbModel::Lsmc(config) => evaluate_lsmc_capability(contract, market, config, maturity),
+        CbModel::Lsmc(config) => evaluate_lsmc_capability(contract, market, config),
         CbModel::HwHazardAmc { model, lsmc } => {
             if let Err(error) = model.validate() {
                 return configuration_error_capability(error);
             }
-            evaluate_hybrid_capability(contract, market, lsmc, maturity)
+            evaluate_hybrid_capability(contract, market, lsmc)
         }
         CbModel::SlvLsmc(config) => {
             if let Err(error) = config.validate() {
                 return configuration_error_capability(error);
             }
-            evaluate_hybrid_capability(contract, market, &config.lsmc, maturity)
+            evaluate_hybrid_capability(contract, market, &config.lsmc)
         }
         CbModel::WillowTree(config) => {
             if !(5..=255).contains(&config.spatial_nodes)
@@ -355,19 +359,7 @@ pub fn evaluate_engine_capability(
             {
                 return invalid_capability("CTMC grid_concentration must be in (0, 5]");
             }
-            let proxy = AfvPdeConfig {
-                spot_nodes: config.state_count,
-                time_steps: config.time_steps,
-                log_half_width: config.log_half_width,
-                max_working_cells: config.max_working_cells,
-                future_trigger_mode: config.future_trigger_mode,
-                enable_extended_clauses: config.enable_extended_clauses,
-                jdcev: config.jdcev,
-                dilution: config.dilution,
-                mandatory_terms: config.mandatory_terms,
-                use_volatility_smile: config.use_volatility_smile,
-                ..AfvPdeConfig::default()
-            };
+            let proxy = config.afv_config();
             numerical_capability(
                 evaluate_afv_capability(contract, market, &proxy),
                 "finite-state CTMC generator approximation",
@@ -377,17 +369,7 @@ pub fn evaluate_engine_capability(
             if let Err(error) = crate::afv::validate_two_factor_config(config) {
                 return configuration_error_capability(error);
             }
-            let proxy = AfvPdeConfig {
-                spot_nodes: config.spot_nodes,
-                time_steps: config.time_steps,
-                max_working_cells: 4_000_000 / config.rate_states,
-                future_trigger_mode: FutureTriggerMode::ImpliedBarrierApproximation,
-                enable_extended_clauses: true,
-                jdcev: config.jdcev,
-                dilution: config.dilution,
-                mandatory_terms: config.mandatory_terms,
-                ..AfvPdeConfig::default()
-            };
+            let proxy = config.afv_config();
             numerical_capability(
                 evaluate_afv_capability(contract, market, &proxy),
                 "finite equity/short-rate grid approximation",
@@ -397,22 +379,22 @@ pub fn evaluate_engine_capability(
             if let Err(error) = crate::afv::validate_heston_config(config) {
                 return configuration_error_capability(error);
             }
-            let proxy = AfvPdeConfig {
-                spot_nodes: config.spot_nodes,
-                time_steps: config.time_steps,
-                max_working_cells: 4_000_000 / config.variance_states,
-                future_trigger_mode: config.future_trigger_mode,
-                enable_extended_clauses: config.enable_extended_clauses,
-                jdcev: config.jdcev,
-                dilution: config.dilution,
-                mandatory_terms: config.mandatory_terms,
-                ..AfvPdeConfig::default()
-            };
+            let proxy = config.afv_config();
             numerical_capability(
                 evaluate_afv_capability(contract, market, &proxy),
                 "finite equity/variance grid approximation",
             )
         }
+    };
+    if contract.closed_lifecycle()
+        && matches!(
+            result,
+            ComputedEngineCapability::SupportedWithApproximation { .. }
+        )
+    {
+        ComputedEngineCapability::SupportedExact
+    } else {
+        result
     }
 }
 
@@ -420,7 +402,6 @@ fn evaluate_hybrid_capability(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
     config: &LsmcConfig,
-    maturity: f64,
 ) -> ComputedEngineCapability {
     if market.cross_currency.is_some()
         || market.equity_smile.is_some()
@@ -433,7 +414,7 @@ fn evaluate_hybrid_capability(
         );
     }
     numerical_capability(
-        evaluate_lsmc_capability(contract, market, config, maturity),
+        evaluate_lsmc_capability(contract, market, config),
         "common-random-number Monte Carlo with fitted exercise regression",
     )
 }
@@ -483,19 +464,7 @@ fn approximation_capability(
     }
 }
 
-fn contract_maturity(contract: &ResolvedConvertibleBond) -> f64 {
-    contract
-        .event_grid
-        .times
-        .last()
-        .copied()
-        .or_else(|| contract.payment_times.last().copied())
-        .unwrap_or_else(|| {
-            (contract.spec.spec.maturity_date - contract.valuation_date) as f64 / 365.0
-        })
-}
-
-fn contract_trigger_rules(contract: &ResolvedConvertibleBond) -> Vec<TriggerRule> {
+fn contract_trigger_rules(contract: &ResolvedConvertibleBond) -> impl Iterator<Item = TriggerRule> {
     contract
         .spec
         .spec
@@ -518,30 +487,6 @@ fn contract_trigger_rules(contract: &ResolvedConvertibleBond) -> Vec<TriggerRule
                 .iter()
                 .filter_map(|reset| reset.trigger),
         )
-        .collect()
-}
-
-fn valid_trigger_rule(rule: &TriggerRule) -> bool {
-    rule.threshold.is_finite()
-        && rule.threshold > 0.0
-        && rule.window_days >= 1
-        && rule.required_days >= 1
-        && rule.required_days <= rule.window_days
-}
-
-fn has_triggered_call_or_put(contract: &ResolvedConvertibleBond) -> bool {
-    contract
-        .spec
-        .spec
-        .issuer_calls
-        .iter()
-        .any(|call| call.trigger.is_some())
-        || contract
-            .spec
-            .spec
-            .holder_puts
-            .iter()
-            .any(|put| put.trigger.is_some())
 }
 
 fn has_triggered_reset(contract: &ResolvedConvertibleBond) -> bool {
@@ -557,9 +502,7 @@ pub(crate) fn trigger_approximation_reason(
     contract: &ResolvedConvertibleBond,
     mode: FutureTriggerMode,
 ) -> Option<&'static str> {
-    if !has_triggered_call_or_put(contract) && !has_triggered_reset(contract) {
-        return None;
-    }
+    contract_trigger_rules(contract).next()?;
     match mode {
         FutureTriggerMode::ExactDiscreteState => Some(
             "ExactDiscreteState uses a scalar independent-hit probability-mixture approximation, \
@@ -573,7 +516,7 @@ pub(crate) fn trigger_approximation_reason(
     }
 }
 
-fn has_notice_period(contract: &ResolvedConvertibleBond) -> bool {
+pub(crate) fn has_notice_period(contract: &ResolvedConvertibleBond) -> bool {
     contract
         .spec
         .spec
@@ -588,7 +531,7 @@ fn has_notice_period(contract: &ResolvedConvertibleBond) -> bool {
             .any(|put| put.notice_days > 0)
 }
 
-fn has_clean_exercise_quote(contract: &ResolvedConvertibleBond) -> bool {
+pub(crate) fn has_clean_exercise_quote(contract: &ResolvedConvertibleBond) -> bool {
     contract
         .spec
         .spec
@@ -606,34 +549,14 @@ fn has_clean_exercise_quote(contract: &ResolvedConvertibleBond) -> bool {
 fn validate_common_engine_contract(
     contract: &ResolvedConvertibleBond,
     extended_clauses: bool,
-    allow_exchangeable: bool,
-    allow_private: bool,
-    allow_secured: bool,
-    allow_mandatory_class: bool,
+    mandatory_terms: bool,
 ) -> Option<ComputedEngineCapability> {
-    let class = &contract.spec.spec.instrument_class;
-    let class_supported = matches!(class, InstrumentClass::PublicOffering)
-        || ((extended_clauses || allow_mandatory_class)
-            && ((allow_exchangeable && matches!(class, InstrumentClass::Exchangeable))
-                || matches!(class, InstrumentClass::MandatoryConversion)
-                || (allow_private && matches!(class, InstrumentClass::PrivatePlacement))
-                || (allow_secured && matches!(class, InstrumentClass::SecuredOrGuaranteed))));
-    if !class_supported {
-        return Some(unsupported_capability(format!(
-            "instrument class {class:?} is not enabled by this engine"
-        )));
-    }
-    let policy = contract.spec.spec.default_terms.policy;
-    if !policy.deterministic_supported() && !extended_clauses {
-        return Some(unsupported_capability(format!(
-            "default resolution policy {policy:?} requires extended settlement support"
-        )));
-    }
-    let credit = &contract.spec.spec.credit_support;
-    if !extended_clauses && (credit.secured || credit.guarantor.is_some()) {
-        return Some(unsupported_capability(
-            "secured or guaranteed credit support is not enabled",
-        ));
+    if let Err(error) = crate::contract::admit_backend_contract(
+        &contract.spec.spec,
+        extended_clauses,
+        mandatory_terms,
+    ) {
+        return Some(unsupported_capability(error.to_string()));
     }
     if !extended_clauses && contract.spec.spec.make_whole.is_some() {
         return Some(unsupported_capability(
@@ -700,23 +623,20 @@ fn evaluate_tf_capability(
     if let Some(capability) = validate_common_engine_contract(
         contract,
         config.enable_extended_clauses,
-        config.enable_extended_clauses || config.mandatory_terms.is_some(),
-        false,
-        false,
         config.mandatory_terms.is_some(),
     ) {
         return capability;
     }
-    if config.dividend_policy == crate::lattice::DiscreteDividendPolicy::StrictReject
-        && !market.dividends.is_empty()
-    {
+    if crate::lattice::strict_dividend_conflict(contract, market, config.dividend_policy) {
         return unsupported_capability("discrete dividends are rejected by strict lattice policy");
     }
-    if let Err(error) = crate::lattice::check_tf_geometry(contract, market, config, maturity) {
+    if !contract.closed_lifecycle()
+        && let Err(error) = crate::lattice::check_tf_geometry(contract, market, config, maturity)
+    {
         return unsupported_capability(error.to_string());
     }
     let mut reasons = Vec::new();
-    if has_triggered_call_or_put(contract) || has_triggered_reset(contract) {
+    if contract_trigger_rules(contract).next().is_some() {
         match config.future_trigger_mode {
             FutureTriggerMode::UnsupportedClause => {
                 return unsupported_capability(
@@ -780,21 +700,17 @@ fn evaluate_afv_capability(
     ) {
         return capability;
     }
-    if let Some(capability) = validate_common_engine_contract(
-        contract,
-        config.enable_extended_clauses,
-        config.enable_extended_clauses,
-        config.enable_extended_clauses,
-        config.enable_extended_clauses,
-        config.mandatory_terms.is_some(),
-    ) {
-        return capability;
+    if let Err(error) = config
+        .validate_class(contract)
+        .and_then(|_| config.validate_clauses(contract))
+    {
+        return unsupported_capability(error.to_string());
     }
     if let Err(error) = crate::afv::afv_working_cells(contract, market, config) {
         return unsupported_capability(error.to_string());
     }
     let mut reasons = Vec::new();
-    if has_triggered_call_or_put(contract) || has_triggered_reset(contract) {
+    if contract_trigger_rules(contract).next().is_some() {
         if config.future_trigger_mode == FutureTriggerMode::UnsupportedClause {
             return unsupported_capability("PDE future trigger mode is not enabled");
         }
@@ -830,49 +746,15 @@ fn evaluate_afv_capability(
 
 fn evaluate_lsmc_capability(
     contract: &ResolvedConvertibleBond,
-    _market: &ConvertibleMarketSnapshot,
+    market: &ConvertibleMarketSnapshot,
     config: &LsmcConfig,
-    maturity: f64,
 ) -> ComputedEngineCapability {
-    if config.num_paths < 2 || config.steps_per_year == 0 || config.basis_degree > 12 {
+    // Conformance needs a sampling pair. Direct pricing also accepts a single path.
+    if config.num_paths < 2 {
         return invalid_capability("LSMC path and basis parameters are outside their domain");
     }
-    if !config.downward_reset_probability.is_finite()
-        || !(0.0..=1.0).contains(&config.downward_reset_probability)
-        || config
-            .downward_reset_floor
-            .is_some_and(|floor| !floor.is_finite() || floor <= 0.0)
-        || config
-            .daily_stock_price_limit_pct
-            .is_some_and(|limit| !limit.is_finite() || limit <= 0.0 || limit > 1.0)
-        || config
-            .daily_suspension_probability
-            .is_some_and(|probability| {
-                !probability.is_finite() || !(0.0..1.0).contains(&probability)
-            })
-        || config.endogenous_reset.is_some_and(|policy| {
-            !policy.put_defense_parity_threshold.is_finite()
-                || policy.put_defense_parity_threshold < 0.0
-                || !policy.normal_approval_probability.is_finite()
-                || !(0.0..=1.0).contains(&policy.normal_approval_probability)
-                || !policy.below_bps_approval_probability.is_finite()
-                || !(0.0..=1.0).contains(&policy.below_bps_approval_probability)
-                || !policy.target_ma20_multiplier.is_finite()
-                || policy.target_ma20_multiplier <= 0.0
-                || !policy.audited_bps.is_finite()
-                || policy.audited_bps < 0.0
-                || !policy.par_floor.is_finite()
-                || policy.par_floor < 0.0
-        })
-        || config.face_value_delisting.is_some_and(|rule| {
-            !rule.face_threshold.is_finite()
-                || rule.face_threshold <= 0.0
-                || rule.consecutive_trading_days == 0
-                || !rule.delisting_recovery_rate.is_finite()
-                || !(0.0..=1.0).contains(&rule.delisting_recovery_rate)
-        })
-    {
-        return invalid_capability("LSMC path controls are outside their domain");
+    if let Err(error) = config.validate_path_controls() {
+        return invalid_capability(error.to_string());
     }
     if let Some(capability) = validate_optional_terms(
         config.jdcev.as_ref(),
@@ -884,17 +766,12 @@ fn evaluate_lsmc_capability(
     if let Some(capability) = validate_common_engine_contract(
         contract,
         config.enable_extended_clauses,
-        config.enable_extended_clauses || config.mandatory_terms.is_some(),
-        false,
-        false,
         config.mandatory_terms.is_some(),
     ) {
         return capability;
     }
-    let steps = (maturity * config.steps_per_year as f64).ceil().max(1.0) as usize;
-    let cells = config.num_paths.checked_mul(steps.saturating_add(1));
-    if steps > 20_000 || cells.is_none_or(|value| value > 50_000_000) {
-        return unsupported_capability("LSMC max_paths/working-grid resource limit is exceeded");
+    if let Err(error) = crate::lsmc::lsmc_time_grid(contract, market, config) {
+        return configuration_error_capability(error);
     }
     let error_bound = None;
     let mut reasons = vec!["Monte Carlo sampling".to_owned()];
@@ -974,6 +851,7 @@ pub struct CrossEngineConformanceReport {
     pub lsmc_price: f64,
     pub lsmc_standard_error: f64,
     pub two_factor_price: f64,
+    /// Dirty price of the deterministic control, on the same basis as the other engines.
     pub two_factor_1d_baseline_price: f64,
     pub tf_bond_floor: f64,
     pub afv_bond_floor: f64,
@@ -1017,12 +895,17 @@ pub fn evaluate_cross_engine_conformance(
     let afv = price_afv_pde(contract, market, &config.afv_config, &request)?;
     let ctmc = price_ctmc_cb(contract, market, &config.ctmc_config, &request)?;
     let lsmc = price_lsmc_cb(contract, market, &config.lsmc_config)?;
-    let two_factor = price_two_factor_cb(contract, market, &config.two_factor_config)?;
+    let two_factor = price_two_factor_cb_only(contract, market, &config.two_factor_config)?;
+    let baseline = price_two_factor_cb_only(
+        contract,
+        market,
+        &config.two_factor_config.one_factor_control(),
+    )?;
     let deterministic_prices = [
         tf.total_price,
         afv.total_price,
         ctmc.total_price,
-        two_factor.baseline_1d_clean_price,
+        baseline.total_price,
     ];
     let deterministic_mean_price = deterministic_prices.iter().sum::<f64>() * 0.25;
     let max_deterministic_spread = deterministic_prices
@@ -1032,20 +915,21 @@ pub fn evaluate_cross_engine_conformance(
             (min.min(value), max.max(value))
         });
     let max_deterministic_spread = max_deterministic_spread.1 - max_deterministic_spread.0;
+    let version = contract.current_event_version();
     let event_state_versions_aligned = [
-        &tf.diagnostics.event_state_version,
-        &afv.diagnostics.event_state_version,
-        &ctmc.diagnostics.event_state_version,
-        &lsmc.diagnostics.event_state_version,
-        &two_factor.report.diagnostics.event_state_version,
+        &tf.diagnostics,
+        &afv.diagnostics,
+        &ctmc.diagnostics,
+        &lsmc.diagnostics,
+        &two_factor.diagnostics,
     ]
     .iter()
-    .all(|version| **version == contract.state.event_version);
+    .all(|d| d.matches_ledger(&version, contract.event_book.events.len()));
     let no_arbitrage_bounds_satisfied = tf.total_price >= tf.bond_floor - 1e-8
         && afv.total_price >= afv.bond_floor - 1e-8
         && ctmc.total_price >= ctmc.bond_floor - 1e-8
         && lsmc.total_price >= lsmc.bond_floor - 1e-8
-        && two_factor.report.total_price >= two_factor.report.bond_floor - 1e-8;
+        && two_factor.total_price >= two_factor.bond_floor - 1e-8;
     let lsmc_standard_error = lsmc
         .monte_carlo_confidence_interval()
         .standard_error
@@ -1065,8 +949,8 @@ pub fn evaluate_cross_engine_conformance(
         ctmc_price: ctmc.total_price,
         lsmc_price: lsmc.total_price,
         lsmc_standard_error,
-        two_factor_price: two_factor.report.total_price,
-        two_factor_1d_baseline_price: two_factor.baseline_1d_clean_price,
+        two_factor_price: two_factor.total_price,
+        two_factor_1d_baseline_price: baseline.total_price,
         tf_bond_floor: tf.bond_floor,
         afv_bond_floor: afv.bond_floor,
         ctmc_bond_floor: ctmc.bond_floor,
@@ -1235,20 +1119,9 @@ pub fn rolling_trigger_active_probability(
     for &hit in history {
         state = space.next_state(state, hit);
     }
-    let mut mass = vec![0.0; space.state_count];
-    mass[state] = 1.0;
+    let mut distribution = TriggerStateDistribution::from_state(space, state);
     for &p in probabilities {
-        let mut next = vec![0.0; mass.len()];
-        for (state, m) in mass.iter().enumerate() {
-            next[space.next_state(state, true)] += m * p;
-            next[space.next_state(state, false)] += m * (1.0 - p);
-        }
-        mass = next;
+        distribution.advance(p);
     }
-    Ok(mass
-        .iter()
-        .enumerate()
-        .filter(|(s, _)| space.is_triggered(*s))
-        .map(|(_, m)| m)
-        .sum())
+    Ok(distribution.active_probability())
 }

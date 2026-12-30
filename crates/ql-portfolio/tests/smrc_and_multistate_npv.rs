@@ -2,8 +2,8 @@ use ql_ad::{Dual, Real, TapeScope, TapeVar};
 use ql_portfolio::{
     MultiStateCsaSpec, MultiStateNettingSetConfig, MultiStateNpvAggregator,
     MultiStatePortfolioCube, MultiStateTradeValuation, MultiStateTransitionInput, SmrcAssetClass,
-    SmrcCapitalCalculator, SmrcCapitalConfig, SmrcNettingRule, SmrcTradeInput, SmrcTradeKind,
-    smrc_supervisory_risk_weight,
+    SmrcCapitalCalculator, SmrcCapitalConfig, SmrcMultiStateError, SmrcNettingRule, SmrcTradeInput,
+    SmrcTradeKind, smrc_supervisory_risk_weight,
 };
 use std::collections::BTreeMap;
 
@@ -14,6 +14,82 @@ fn assert_close(actual: f64, expected: f64, rel_tol: f64, abs_tol: f64, label: &
         diff <= bound,
         "{label}: actual={actual:.12e}, expected={expected:.12e}, diff={diff:.3e} > bound={bound:.3e}"
     );
+}
+
+#[test]
+fn offsetting_trades_retain_live_net_capital_and_default_loss() {
+    let calculator = SmrcCapitalCalculator::try_new(SmrcCapitalConfig {
+        netting_rule: SmrcNettingRule::SupervisoryOffset { gross_floor: 0. },
+        ..Default::default()
+    })
+    .unwrap();
+    let c = Dual::<1>::from_value;
+    let lots = [c(1e20), Dual::variable(1., 0), c(-1e20)];
+    let trades: Vec<_> = lots
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| {
+            SmrcTradeInput::new(
+                i.to_string(),
+                "NS",
+                SmrcTradeKind::EquityForward,
+                "EQ",
+                n,
+                "USD",
+                1.,
+            )
+            .with_npv(n, "USD")
+        })
+        .collect();
+    let r = calculator.try_evaluate(&trades, &BTreeMap::new()).unwrap();
+    assert_eq!(r.total_net_charge, lots[1] * 0.25);
+    assert_eq!(r.total_net_charge.d, [0.25]);
+    assert_eq!(
+        r.buckets[0].net_signed_notional_base.into_parts(),
+        lots[1].into_parts()
+    );
+    assert_eq!(
+        r.netting_sets["NS"].total_npv_base.into_parts(),
+        lots[1].into_parts()
+    );
+
+    let cfg = MultiStateNettingSetConfig {
+        initial_state: 0,
+        transition: MultiStateTransitionInput::ProbabilityVector(vec![c(0.5), c(0.5)]),
+        csa: None,
+    };
+    let cfgs = BTreeMap::from([("NS".to_string(), cfg)]);
+    let agg = MultiStateNpvAggregator::try_new(2, 0.75, None, None).unwrap();
+    for explicit in [true, false] {
+        let vals: Vec<_> = lots
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                if explicit {
+                    MultiStateTradeValuation::from_full_states(
+                        i.to_string(),
+                        "NS",
+                        vec![n, n * 0.25],
+                    )
+                } else {
+                    MultiStateTradeValuation::from_non_default_and_recovery(
+                        i.to_string(),
+                        "NS",
+                        vec![n],
+                        c(0.25),
+                    )
+                }
+            })
+            .collect();
+        let r = agg.try_aggregate_snapshot(&vals, &cfgs).unwrap();
+        assert_eq!(r.total_initial_state_npv.into_parts(), lots[1].into_parts());
+        assert_eq!(
+            r.sum_netting_set_var.into_parts(),
+            (lots[1] * 0.75).into_parts()
+        );
+        assert_eq!(r.sum_netting_set_expected_shortfall, lots[1] * 0.75);
+        assert_eq!(r.sum_netting_set_expected_shortfall.d, [0.75]);
+    }
 }
 
 #[test]
@@ -701,29 +777,29 @@ fn multistate_npv_probability_conservation_zero_migration_csa_var_es_and_euler()
         MultiStateNettingSetConfig {
             initial_state: 1,
             transition: MultiStateTransitionInput::TransitionMatrix(valid_mat.clone()),
-            csa: Some(MultiStateCsaSpec::new(30.0, 30.0, 10.0, 0.0)), // H+MTA = 40 -> C0 = 120, uncoll = 40/160 = 0.25
+            csa: Some(MultiStateCsaSpec::new(30.0, 30.0, 10.0, 0.0)),
         },
     );
     let rep_csa = agg.try_aggregate_snapshot(&trades, &cfgs_csa).unwrap();
     let ns_csa = &rep_csa.netting_sets["NS1"];
     assert_close(
         ns_csa.collateral_held,
-        120.0,
+        130.0,
         1e-14,
         1e-12,
         "CSA collateral held",
     );
     assert_close(
         ns_csa.uncollateralized_default_ratio,
-        0.25,
+        30.0 / 160.0,
         1e-14,
         1e-12,
         "CSA uncoll ratio",
     );
-    // Mitigated default loss = 0.25 * 90 = 22.5 -> state 3 loss drops from 90 to 22.5 (< state 2 loss 25!).
+    // The full transfer leaves 30 of unsecured exposure and a default loss below 25.
     assert_close(
         ns_csa.migration_loss_by_state[3],
-        22.5,
+        16.875,
         1e-14,
         1e-12,
         "CSA mitigated default loss",
@@ -1833,6 +1909,120 @@ fn discrete_es_exact_boundary_clarke_subgradient_and_weight_conservation() {
 }
 
 #[test]
+fn migration_applies_fx_multiplier_and_recovery_before_rounding_cash() {
+    let c = MultiStateNettingSetConfig {
+        initial_state: 0,
+        transition: MultiStateTransitionInput::ProbabilityVector(vec![0.9, 0.1]),
+        csa: None,
+    };
+    let cfg = BTreeMap::from([("NS".to_string(), c)]);
+    let agg = MultiStateNpvAggregator::try_new(2, 0.95, None, None).unwrap();
+    for (v, m, fx, r) in [
+        (1e-200, 1e200, 1e200, 0.5),
+        (1e200, 1e-200, 1e-200, 0.5),
+        (1e20, 1., 1., 1e-20),
+    ] {
+        let tr = MultiStateTradeValuation::from_non_default_and_recovery("T", "NS", vec![v], r)
+            .with_multiplier(m)
+            .with_fx_to_base(fx);
+        let result = agg.try_aggregate_snapshot(&[tr], &cfg).unwrap();
+        let ns = &result.netting_sets["NS"];
+        assert_eq!(ns.state_npvs, [v * m * fx, v * m * fx * r]);
+        assert_eq!(ns.trade_attributions[0].effective_state_npvs, ns.state_npvs);
+    }
+}
+
+#[test]
+fn migration_ties_require_equal_losses_in_any_cash_unit() {
+    let agg = MultiStateNpvAggregator::try_new(3, 0.95, None, None).unwrap();
+    let cfg = BTreeMap::from([(
+        "NS".to_string(),
+        MultiStateNettingSetConfig {
+            initial_state: 0,
+            transition: MultiStateTransitionInput::ProbabilityVector(vec![0.8, 0.1, 0.1]),
+            csa: None,
+        },
+    )]);
+    for scale in [1e-25_f64, 1., 1e12] {
+        for high in [scale, scale.next_up()] {
+            let tr = MultiStateTradeValuation::from_full_states("T", "NS", vec![0., -scale, -high]);
+            let rep = agg.try_aggregate_snapshot(&[tr], &cfg).unwrap();
+            let ns = &rep.netting_sets["NS"];
+            assert_eq!(ns.migration_var, high);
+            assert_eq!(ns.migration_expected_shortfall, high);
+            let weights = if scale == high {
+                [0., 0.5, 0.5]
+            } else {
+                [0., 0., 1.]
+            };
+            assert_eq!(ns.es_state_weights, weights);
+        }
+    }
+}
+
+#[test]
+fn smoothed_capital_preserves_nonnegative_cash_and_curvature_at_extreme_scales() {
+    for (v, w) in [(1e-10, 1.), (1e-200, 1e-200), (1e200, 1.), (1., 1e200)] {
+        let c = SmrcCapitalCalculator::try_new(SmrcCapitalConfig {
+            smooth_abs_eps: w,
+            ..Default::default()
+        })
+        .unwrap();
+        let trade = SmrcTradeInput::new(
+            "T",
+            "N",
+            SmrcTradeKind::EquityOption,
+            "S",
+            4. * v,
+            "USD",
+            1.,
+        );
+        let value = c
+            .try_evaluate(&[trade], &BTreeMap::new())
+            .unwrap()
+            .total_capital;
+        let expected = v * (v / (f64::hypot(v, w) + w));
+        assert_close(value, expected, 1e-14, 0., "stable smooth absolute");
+    }
+    for w in [1., 1e-200, 1e200] {
+        let c = SmrcCapitalCalculator::try_new(SmrcCapitalConfig {
+            smooth_abs_eps: w,
+            ..Default::default()
+        })
+        .unwrap();
+        let cash = ql_ad::Dual2::<1>::variable(1., 0) * w * 4.;
+        let trade =
+            SmrcTradeInput::new("T", "N", SmrcTradeKind::EquityOption, "S", cash, "USD", 1.);
+        let value = c
+            .try_evaluate(&[trade], &BTreeMap::new())
+            .unwrap()
+            .total_capital;
+        assert_close(
+            value.d1[0] / w,
+            std::f64::consts::FRAC_1_SQRT_2,
+            1e-14,
+            0.,
+            "smooth slope",
+        );
+        assert_close(
+            value.d2[0][0] / w,
+            0.5 * std::f64::consts::FRAC_1_SQRT_2,
+            1e-14,
+            0.,
+            "smooth curvature",
+        );
+    }
+}
+
+#[test]
+fn oversized_state_count_fails_before_allocating_default_labels() {
+    assert!(MultiStateNpvAggregator::<f64>::try_new(usize::MAX, 0.95, None, None).is_err());
+    assert!(
+        MultiStatePortfolioCube::<f64>::try_new(vec![1.], usize::MAX, None, vec![vec![]]).is_err()
+    );
+}
+
+#[test]
 fn extreme_confidence_keeps_rare_loss_and_cube_labels() {
     let tail = f64::EPSILON / 2.0;
     let agg = MultiStateNpvAggregator::try_new(2, 1.0 - tail, None, None).unwrap();
@@ -1923,4 +2113,699 @@ fn default_is_absorbing_for_direct_rows_and_totals_must_be_finite() {
     );
     let cfg = BTreeMap::from([("A".into(), row(0.0)), ("B".into(), row(0.0))]);
     assert!(agg.try_aggregate_snapshot(&trades, &cfg).is_err());
+}
+
+#[test]
+fn explicit_default_with_a_zero_or_small_signed_deposit_keeps_the_entire_cash_and_risk() {
+    let c = Dual::<1>::from_value;
+    let agg = MultiStateNpvAggregator::try_new(2, 0.95, None, None).unwrap();
+    let tr = MultiStateTradeValuation::from_full_states("T", "NS", vec![c(1e20), c(1.)]);
+    for (balance, expected) in [(0., 1.), (1., 2.), (-1., 1e-20)] {
+        let terms = MultiStateCsaSpec::new(c(0.), c(0.), c(0.), c(0.))
+            .with_initial_collateral(Dual::variable(balance, 0));
+        let cfg = MultiStateNettingSetConfig {
+            initial_state: 0,
+            transition: MultiStateTransitionInput::ProbabilityVector(vec![c(0.9), c(0.1)]),
+            csa: Some(terms),
+        };
+        let report = agg
+            .try_aggregate_snapshot(
+                std::slice::from_ref(&tr),
+                &BTreeMap::from([("NS".into(), cfg)]),
+            )
+            .unwrap();
+        let ns = &report.netting_sets["NS"];
+        let cash = ns.state_npvs[1];
+        assert_close(cash.val, expected, 1e-14, 0., "default cash");
+        assert_close(cash.d[0], 1., 1e-14, 0., "collateral risk");
+        assert_eq!(
+            cash.into_parts(),
+            ns.trade_attributions[0].effective_state_npvs[1].into_parts()
+        );
+    }
+}
+
+fn assert_jet(actual: ql_ad::Dual2<2>, expected: ql_ad::Dual2<2>) {
+    assert_close(actual.val, expected.val, 2e-14, 0., "value");
+    for i in 0..2 {
+        assert_close(actual.d1[i], expected.d1[i], 2e-14, 0., "gradient");
+        for j in 0..2 {
+            assert_close(actual.d2[i][j], expected.d2[i][j], 2e-14, 0., "Hessian");
+        }
+    }
+}
+
+#[test]
+fn migration_states_and_netting_sets_net_in_both_value_and_risk() {
+    use ql_ad::Dual2;
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let x = D::variable(1., 0) * D::variable(1., 1);
+    let cfg = |p| MultiStateNettingSetConfig {
+        initial_state: 0,
+        transition: MultiStateTransitionInput::ProbabilityVector(p),
+        csa: None,
+    };
+    let agg = MultiStateNpvAggregator::try_new(4, 0.75, None, None).unwrap();
+    let conf = BTreeMap::from([("NS".to_string(), cfg(vec![c(0.25); 4]))]);
+    for states in [[0., 1e20, 1., -1e20], [0., 1e20, -1e20, 1.]] {
+        let trade =
+            MultiStateTradeValuation::from_full_states("T", "NS", states.map(|a| x * a).to_vec());
+        let r = agg.try_aggregate_snapshot(&[trade], &conf).unwrap();
+        assert_jet(r.total_expected_npv, x * 0.25);
+        assert_jet(r.total_expected_migration_adjustment, x * 0.25);
+        assert_jet(
+            r.netting_sets["NS"].trade_attributions[0].expected_migration_adjustment,
+            x * 0.25,
+        );
+    }
+    let agg = MultiStateNpvAggregator::try_new(2, 0.75, None, None).unwrap();
+    let conf = BTreeMap::from(["A", "B", "C"].map(|ns| (ns.to_string(), cfg(vec![c(0.5); 2]))));
+    let trades = ["A", "B", "C"]
+        .into_iter()
+        .zip([1e20, 1., -1e20])
+        .map(|(ns, n)| MultiStateTradeValuation::from_full_states(ns, ns, vec![x * n, x * n]))
+        .collect::<Vec<_>>();
+    let r = agg.try_aggregate_snapshot(&trades, &conf).unwrap();
+    assert_jet(r.total_initial_state_npv, x);
+    assert_jet(r.total_expected_npv, x);
+}
+
+#[test]
+fn smrc_applies_one_weight_to_the_actual_bucket_net_and_preserves_derivatives() {
+    use ql_ad::Dual2;
+    type D = Dual2<2>;
+    let calc = SmrcCapitalCalculator::try_new(SmrcCapitalConfig {
+        netting_rule: SmrcNettingRule::SupervisoryOffset { gross_floor: 0. },
+        ..Default::default()
+    })
+    .unwrap();
+    let base = 1e18_f64;
+    let pair = [base, -base.next_up()]
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| {
+            SmrcTradeInput::new(
+                i.to_string(),
+                "NS",
+                SmrcTradeKind::FxForward,
+                "FX",
+                n,
+                "USD",
+                1.,
+            )
+        })
+        .collect::<Vec<_>>();
+    let report = calc.try_evaluate(&pair, &BTreeMap::new()).unwrap();
+    assert_eq!(report.total_net_charge, (base.next_up() - base) * 0.06);
+    let x = D::variable(0., 0) * D::variable(1., 1);
+    for offsets in [[1., 1., 1.], [1., 0., -1.]] {
+        let trades = offsets
+            .into_iter()
+            .zip([1e20, 1., -1e20])
+            .enumerate()
+            .map(|(i, (v, d))| {
+                let n = x * d + v;
+                SmrcTradeInput::new(
+                    i.to_string(),
+                    "NS",
+                    SmrcTradeKind::EquityForward,
+                    "EQ",
+                    n,
+                    "USD",
+                    1.,
+                )
+                .with_npv(n, "USD")
+            })
+            .collect::<Vec<_>>();
+        let r = calc.try_evaluate(&trades, &BTreeMap::new()).unwrap();
+        let expected = x + offsets.iter().sum::<f64>();
+        assert_jet(r.buckets[0].net_signed_notional_base, expected);
+        assert_jet(r.netting_sets["NS"].total_npv_base, expected);
+        if expected.val > 0. {
+            assert_jet(r.total_net_charge, expected * 0.25);
+            assert_jet(r.total_gross_charge, expected * 0.25);
+        }
+    }
+}
+
+#[test]
+fn smrc_nets_fx_products_and_preserves_risk_across_hedge_sets() {
+    use ql_ad::Dual2;
+    type D = Dual2<2>;
+    let calc = SmrcCapitalCalculator::try_new(SmrcCapitalConfig {
+        netting_rule: SmrcNettingRule::SupervisoryOffset { gross_floor: 0. },
+        ..Default::default()
+    })
+    .unwrap();
+    let x = D::variable(0., 0) * D::variable(1., 1);
+    let lots = [1e20, 1., -1e20];
+    for separate_sets in [false, true] {
+        let vals = lots
+            .into_iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let ns = if separate_sets {
+                    i.to_string()
+                } else {
+                    "NS".to_string()
+                };
+                SmrcTradeInput::new(
+                    i.to_string(),
+                    ns,
+                    SmrcTradeKind::EquityForward,
+                    i.to_string(),
+                    x * a + 1.,
+                    "USD",
+                    1.,
+                )
+            })
+            .collect::<Vec<_>>();
+        let r = calc.try_evaluate(&vals, &BTreeMap::new()).unwrap();
+        let wanted = (x + 3.) * 0.25;
+        assert_jet(r.total_net_charge, wanted);
+        assert_jet(r.total_gross_charge, wanted);
+        assert_jet(r.total_capital, wanted);
+        assert_jet(r.asset_class_capital[&SmrcAssetClass::Equity], wanted);
+        if !separate_sets {
+            assert_jet(r.netting_sets["NS"].total_capital, wanted);
+            assert_jet(
+                r.netting_sets["NS"].asset_class_capital[&SmrcAssetClass::Equity],
+                wanted,
+            );
+        }
+    }
+    let fx = D::variable(1.17, 0);
+    let a = 1e18f64;
+    let vals = [a, -a.next_up()]
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let n = D::variable(1., 1) * v;
+            SmrcTradeInput::new(
+                i.to_string(),
+                "NS",
+                SmrcTradeKind::EquityForward,
+                "EQ",
+                n,
+                "EUR",
+                1.,
+            )
+            .with_npv(n, "EUR")
+        })
+        .collect::<Vec<_>>();
+    let r = calc
+        .try_evaluate(&vals, &BTreeMap::from([("EUR".to_string(), fx)]))
+        .unwrap();
+    let net = D::variable(1., 1) * fx * (a - a.next_up());
+    assert_jet(r.netting_sets["NS"].total_npv_base, net);
+    assert_jet(r.buckets[0].net_signed_notional_base, net);
+    assert_jet(r.total_net_charge, net * (-0.25));
+}
+
+#[test]
+fn unchanged_large_valuation_does_not_mask_migration_pnl_or_euler_risk() {
+    let agg = MultiStateNpvAggregator::try_new(3, 0.75, None, None).unwrap();
+    let cfg = MultiStateNettingSetConfig {
+        initial_state: 0,
+        transition: MultiStateTransitionInput::ProbabilityVector(vec![0.25, 0.25, 0.5]),
+        csa: None,
+    };
+    let cfg = BTreeMap::from([("NS".to_string(), cfg)]);
+    let mut trades = [
+        MultiStateTradeValuation::from_full_states("unchanged", "NS", vec![1e20; 3]),
+        MultiStateTradeValuation::from_full_states("decline", "NS", vec![2., 1., 0.]),
+    ];
+    for _ in 0..2 {
+        let r = agg.try_aggregate_snapshot(&trades, &cfg).unwrap();
+        let ns = &r.netting_sets["NS"];
+        assert_eq!(ns.migration_pnl_by_state, [0., -1., -2.]);
+        assert_eq!(ns.expected_migration_adjustment, -1.25);
+        assert_eq!(ns.migration_var, 2.);
+        assert_eq!(ns.migration_expected_shortfall, 2.);
+        assert_eq!(
+            ns.trade_attributions
+                .iter()
+                .map(|t| t.expected_shortfall_attribution)
+                .sum::<f64>(),
+            2.
+        );
+        trades.reverse();
+    }
+}
+
+#[test]
+fn small_csa_window_keeps_default_pnl_before_rounding_the_balance() {
+    use ql_ad::Dual2;
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let agg = MultiStateNpvAggregator::try_new(2, 0.75, None, None).unwrap();
+    let r = D::variable(0.5, 0);
+    let h = D::variable(1., 1);
+    let csa = MultiStateCsaSpec::new(h, c(0.), c(0.5), c(0.25));
+    let cfg = MultiStateNettingSetConfig {
+        initial_state: 0,
+        transition: MultiStateTransitionInput::ProbabilityVector(vec![c(0.5), c(0.5)]),
+        csa: Some(csa),
+    };
+    let cfg = BTreeMap::from([("NS".to_string(), cfg)]);
+    let b = c(1e20);
+    for tr in [
+        MultiStateTradeValuation::from_non_default_and_recovery("T", "NS", vec![b], r),
+        MultiStateTradeValuation::from_full_states("T", "NS", vec![b, b * r]),
+    ] {
+        let rep = agg.try_aggregate_snapshot(&[tr], &cfg).unwrap();
+        let ns = &rep.netting_sets["NS"];
+        let loss = (c(1.) - r) * (h - 0.25);
+        assert_jet(ns.uncollateralized_default_ratio, (h - 0.25) / b);
+        assert_jet(ns.migration_pnl_by_state[1], -loss);
+        assert_jet(ns.migration_expected_shortfall, loss);
+        assert_jet(
+            ns.trade_attributions[0].expected_shortfall_attribution,
+            loss,
+        );
+    }
+}
+
+#[test]
+fn weighted_recovery_survives_gross_exposure_beyond_binary64() {
+    let agg = MultiStateNpvAggregator::try_new(2, 0.75, None, None).unwrap();
+    let cfg = MultiStateNettingSetConfig {
+        initial_state: 0,
+        transition: MultiStateTransitionInput::ProbabilityVector(vec![0.5, 0.5]),
+        csa: None,
+    };
+    let cfg = BTreeMap::from([("NS".to_string(), cfg)]);
+    let trades = [1e308, -1e308, 100.]
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            MultiStateTradeValuation::from_non_default_and_recovery(
+                i.to_string(),
+                "NS",
+                vec![v],
+                0.5,
+            )
+        })
+        .collect::<Vec<_>>();
+    let r = agg.try_aggregate_snapshot(&trades, &cfg).unwrap();
+    let ns = &r.netting_sets["NS"];
+    assert_eq!(ns.state_npvs, [100., 50.]);
+    assert_eq!(ns.migration_expected_shortfall, 50.);
+}
+
+#[test]
+fn net_default_loss_precedes_rounding_opposite_trade_allocations() {
+    let agg = MultiStateNpvAggregator::try_new(2, 0.75, None, None).unwrap();
+    let cfg = MultiStateNettingSetConfig {
+        initial_state: 0,
+        transition: MultiStateTransitionInput::ProbabilityVector(vec![0.5, 0.5]),
+        csa: None,
+    };
+    let cfg = BTreeMap::from([("NS".to_string(), cfg)]);
+    for a in [1e15f64, 1e18, 1e20] {
+        let trades = [a.next_up(), -a]
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                MultiStateTradeValuation::from_non_default_and_recovery(
+                    i.to_string(),
+                    "NS",
+                    vec![v],
+                    0.3,
+                )
+            })
+            .collect::<Vec<_>>();
+        let r = agg.try_aggregate_snapshot(&trades, &cfg).unwrap();
+        let ns = &r.netting_sets["NS"];
+        let net = a.next_up() - a;
+        assert_close(
+            ns.migration_expected_shortfall,
+            0.7 * net,
+            1e-14,
+            0.,
+            "net ES",
+        );
+        assert_close(
+            ns.expected_migration_adjustment,
+            -0.35 * net,
+            1e-14,
+            0.,
+            "net EMVA",
+        );
+    }
+}
+
+#[test]
+fn tiny_probability_atoms_change_the_quantile_and_tail_without_rounding_to_the_cutoff() {
+    type D = Dual<1>;
+    let c = D::from_value;
+    let run = |probs: Vec<D>, states: [f64; 4]| {
+        let cfg = MultiStateNettingSetConfig {
+            initial_state: 0,
+            transition: MultiStateTransitionInput::ProbabilityVector(probs),
+            csa: None,
+        };
+        let agg = MultiStateNpvAggregator::try_new(4, 0.75, None, None).unwrap();
+        let trade = MultiStateTradeValuation::from_full_states("T", "NS", states.map(c).to_vec());
+        agg.try_aggregate_snapshot(&[trade], &BTreeMap::from([("NS".to_string(), cfg)]))
+            .unwrap()
+    };
+    let a = 2_f64.powi(-55);
+    // F(1) = .75 − a is strictly below .75, F(5) = .75.
+    let r = run(
+        [0.5, 0.25 - a, a, 0.25].map(c).to_vec(),
+        [0., -1., -5., -20.],
+    );
+    assert_eq!(r.netting_sets["NS"].migration_var.val, 5.);
+    // The top quarter includes both a/2 atoms. A shift from the zero-loss
+    // state to the large gain still contributes to the right derivative.
+    let x = D::variable(0., 0);
+    let r = run(
+        vec![c(0.25 - a) - x, c(a / 2.), c(a / 2.) + x, c(0.75)],
+        [0., 1., 1e20, 2e20],
+    );
+    let ns = &r.netting_sets["NS"];
+    assert_eq!(ns.es_state_weights[2].val, 2. * a);
+    assert_eq!(ns.migration_expected_shortfall.val, -2. * a * 1e20);
+    assert_eq!(ns.migration_expected_shortfall.d, [-4e20]);
+    assert_eq!(ns.es_state_weights.iter().map(|w| w.d[0]).sum::<f64>(), 0.);
+}
+
+#[test]
+fn smoothed_capital_preserves_nested_risk_in_extreme_cash_units() {
+    type J = ql_ad::Jet1<ql_ad::Dual2<1>>;
+    type Q = ql_ad::Jet1<J>;
+    for unit in [1e-200, 1., 1e200] {
+        let c = SmrcCapitalCalculator::try_new(SmrcCapitalConfig {
+            smooth_abs_eps: unit,
+            ..Default::default()
+        })
+        .unwrap();
+        for x in [-1., 0., 1.] {
+            let multiplier = Q::variable(J::variable(ql_ad::Dual2::variable(x, 0)));
+            // The risk weight is 1/4, so charge/unit = sqrt(1+x²)−1.
+            let trade = SmrcTradeInput::new(
+                "T",
+                "N",
+                SmrcTradeKind::EquityOption,
+                "S",
+                multiplier * (4. * unit),
+                "USD",
+                1.,
+            );
+            let value = c
+                .try_evaluate(&[trade], &BTreeMap::new())
+                .unwrap()
+                .total_capital;
+            let r = x.hypot(1.);
+            assert_close(
+                value.dv.v.d2[0][0] / unit,
+                -3. * x / r.powi(5),
+                1e-13,
+                0.,
+                "third",
+            );
+            assert_close(
+                value.dv.dv.d2[0][0] / unit,
+                3. * (4. * x * x - 1.) / r.powi(7),
+                1e-13,
+                0.,
+                "fourth",
+            );
+        }
+    }
+}
+
+#[test]
+fn minimum_transfer_amount_gates_the_full_margin_call_on_each_side() {
+    type D = Dual<1>;
+    let c = D::from_value;
+    let csa = MultiStateCsaSpec::new(c(30.), c(20.), D::variable(10., 0), c(2.));
+    let agg = MultiStateNpvAggregator::try_new(2, 0.75, None, Some(csa)).unwrap();
+    let cfg = MultiStateNettingSetConfig {
+        initial_state: 0,
+        transition: MultiStateTransitionInput::ProbabilityVector(vec![c(0.5), c(0.5)]),
+        csa: None,
+    };
+    let cfg = BTreeMap::from([("NS".to_string(), cfg)]);
+    for (base, vm) in [
+        (39., 0.),
+        (40., 10.),
+        (160., 130.),
+        (-29., 0.),
+        (-30., -10.),
+        (-60., -40.),
+    ] {
+        let trade = MultiStateTradeValuation::from_non_default_and_recovery(
+            "T",
+            "NS",
+            vec![c(base)],
+            c(0.5),
+        )
+        .with_default_exposure(c(200.));
+        let report = agg.try_aggregate_snapshot(&[trade], &cfg).unwrap();
+        let ns = &report.netting_sets["NS"];
+        let held = vm + 2.;
+        assert_eq!(
+            ns.collateral_held.into_parts(),
+            c(held).into_parts(),
+            "base {base}"
+        );
+        assert_eq!(
+            ns.state_npvs[1].into_parts(),
+            c((200. + held) / 2.).into_parts()
+        );
+    }
+}
+
+#[test]
+fn explicit_default_rejects_an_ignored_recovery_exposure() {
+    let agg = MultiStateNpvAggregator::try_new(2, 0.95, None, None).unwrap();
+    let cfg = MultiStateNettingSetConfig {
+        initial_state: 0,
+        transition: MultiStateTransitionInput::ProbabilityVector(vec![0.9, 0.1]),
+        csa: None,
+    };
+    let cfg = BTreeMap::from([("NS".to_string(), cfg)]);
+    for override_value in [10., f64::NAN] {
+        let tr = MultiStateTradeValuation::from_full_states("T", "NS", vec![100., 25.])
+            .with_default_exposure(override_value);
+        let error = agg
+            .try_aggregate_snapshot(std::slice::from_ref(&tr), &cfg)
+            .unwrap_err();
+        assert!(if override_value.is_finite() {
+            matches!(error, SmrcMultiStateError::InvalidInput(_))
+        } else {
+            matches!(error, SmrcMultiStateError::NonFiniteInput(_))
+        });
+        assert_eq!(
+            error,
+            MultiStatePortfolioCube::try_new(vec![1.], 2, None, vec![vec![tr]]).unwrap_err()
+        );
+    }
+}
+
+#[test]
+fn migration_nets_foreign_cash_before_rounding_scaled_marks_and_risk() {
+    type D = ql_ad::Dual2<2>;
+    let c = D::from_value;
+    let agg = MultiStateNpvAggregator::try_new(3, 0.875, None, None).unwrap();
+    let cfg = MultiStateNettingSetConfig {
+        initial_state: 0,
+        transition: MultiStateTransitionInput::ProbabilityVector(vec![c(0.5), c(0.25), c(0.25)]),
+        csa: None,
+    };
+    let cfg = BTreeMap::from([("NS".to_string(), cfg)]);
+    let fx = D::variable(1.1, 0);
+    let qty = D::variable(1.3, 1);
+    let a = 1e16_f64;
+    let delta = c(a.next_up() - a) * qty * fx;
+    let explicit = MultiStateTradeValuation::from_full_states(
+        "T",
+        "NS",
+        vec![c(a.next_up()), c(a), c(a.next_down())],
+    )
+    .with_multiplier(qty)
+    .with_fx_to_base(fx);
+    let report = agg.try_aggregate_snapshot(&[explicit], &cfg).unwrap();
+    let ns = &report.netting_sets["NS"];
+    assert_jet(ns.migration_loss_by_state[1], delta);
+    assert_jet(ns.migration_expected_shortfall, delta * 2.);
+    assert_jet(
+        ns.trade_attributions[0].expected_shortfall_attribution,
+        delta * 2.,
+    );
+    let recovery = [("asset", a.next_up()), ("offset", -a)].map(|(id, v)| {
+        MultiStateTradeValuation::from_non_default_and_recovery(id, "NS", vec![c(v), c(v)], c(0.5))
+            .with_multiplier(qty)
+            .with_fx_to_base(fx)
+    });
+    let report = agg.try_aggregate_snapshot(&recovery, &cfg).unwrap();
+    let ns = &report.netting_sets["NS"];
+    assert_jet(ns.initial_state_npv, delta);
+    assert_jet(ns.state_npvs[2], delta * 0.5);
+    assert_jet(ns.migration_expected_shortfall, delta * 0.5);
+}
+
+#[test]
+fn smoothed_net_to_gross_reconstructs_supervisory_offset() {
+    for unit in [1.0, 1e-225, 1e150] {
+        let c = SmrcCapitalCalculator::try_new(SmrcCapitalConfig {
+            smooth_abs_eps: unit,
+            netting_rule: SmrcNettingRule::SupervisoryOffset { gross_floor: 0.6 },
+            ..Default::default()
+        })
+        .unwrap();
+        let longs = ["A", "B"].map(|id| {
+            SmrcTradeInput::new(
+                id,
+                "NS",
+                SmrcTradeKind::EquityOption,
+                "SPX",
+                4. * unit,
+                "USD",
+                0.5,
+            )
+        });
+        let report = c.try_evaluate(&longs, &BTreeMap::new()).unwrap();
+        let bucket = &report.buckets[0];
+        let exact = (5_f64.sqrt() - 1.) / (2. * (2_f64.sqrt() - 1.));
+        assert_close(
+            bucket.net_to_gross_ratio,
+            exact,
+            2e-14,
+            0.,
+            "smoothed ratio",
+        );
+        assert_close(
+            bucket.capital_charge,
+            bucket.gross_weighted_charge * (0.6 + 0.4 * bucket.net_to_gross_ratio),
+            2e-14,
+            0.,
+            "NGR reconstruction",
+        );
+    }
+}
+
+#[test]
+fn exposure_overrides_retain_signed_mark_movements_across_margin_and_recovery() {
+    let agg = MultiStateNpvAggregator::try_new(2, 0.75, None, None).unwrap();
+    let terms = MultiStateCsaSpec::new(100., 100., 1., 0.);
+    let fx = 1.1_f64;
+    let a = 1e16;
+    let fx_remainder = a.mul_add(fx, -1.1e16);
+    for (v, e, r, csa, expected) in [
+        (1., a, 0., None, -fx),
+        (a.next_up(), 2. * a, 0.5, None, -2. * fx),
+        (
+            a.next_up(),
+            2. * a,
+            0.5,
+            Some(terms.clone().with_initial_collateral(0.)),
+            -2. * fx,
+        ),
+        (a, a + 2., 0.5, Some(terms.clone()), fx - 50.),
+        (
+            a,
+            a,
+            0.5,
+            Some(terms.with_initial_collateral(1.1e16)),
+            -0.5 * fx_remainder,
+        ),
+    ] {
+        let cfg = MultiStateNettingSetConfig {
+            initial_state: 0,
+            transition: MultiStateTransitionInput::ProbabilityVector(vec![0.5, 0.5]),
+            csa,
+        };
+        let tr = MultiStateTradeValuation::from_non_default_and_recovery("T", "NS", vec![v], r)
+            .with_default_exposure(e)
+            .with_fx_to_base(fx);
+        let zero =
+            MultiStateTradeValuation::from_non_default_and_recovery("zero", "NS", vec![0.], 0.7);
+        let rows = [tr, zero];
+        let cfg = BTreeMap::from([("NS".into(), cfg)]);
+        for trades in [&rows[..1], &rows[..]] {
+            let report = agg.try_aggregate_snapshot(trades, &cfg).unwrap();
+            let ns = &report.netting_sets["NS"];
+            if cfg["NS"].csa.is_none() {
+                assert_eq!(ns.raw_state_npvs, ns.state_npvs);
+            }
+            assert_close(
+                ns.migration_pnl_by_state[1],
+                expected,
+                2e-14,
+                0.,
+                "net close-out",
+            );
+            assert_close(
+                ns.trade_attributions[0].migration_pnl_by_state[1],
+                expected,
+                2e-14,
+                0.,
+                "trade close-out",
+            );
+        }
+    }
+}
+
+#[test]
+fn finite_net_totals_do_not_mask_unrepresentable_trade_marks() {
+    let agg = MultiStateNpvAggregator::try_new(2, 0.75, None, None).unwrap();
+    let cfg = MultiStateNettingSetConfig {
+        initial_state: 0,
+        transition: MultiStateTransitionInput::ProbabilityVector(vec![0.5, 0.5]),
+        csa: None,
+    };
+    let pair = [("asset", 1e308), ("offset", -1e308)].map(|(id, v)| {
+        MultiStateTradeValuation::from_full_states(id, "NS", vec![v, v]).with_multiplier(2.)
+    });
+    assert!(
+        agg.try_aggregate_snapshot(&pair, &BTreeMap::from([("NS".into(), cfg)]))
+            .is_err()
+    );
+}
+
+#[test]
+fn explicit_default_payouts_survive_an_inactive_csa_on_a_nonpositive_book() {
+    type D = Dual<1>;
+    let c = D::from_value;
+    let agg = MultiStateNpvAggregator::try_new(2, 0.75, None, None).unwrap();
+    let inactive = MultiStateCsaSpec::new(c(1e6), c(1e6), c(10.), c(0.));
+    for initial in [0., -50.] {
+        let payment = D::variable(initial - 20., 0);
+        let trade =
+            MultiStateTradeValuation::from_full_states("T", "NS", vec![c(initial), payment]);
+        for csa in [
+            None,
+            Some(inactive.clone()),
+            Some(inactive.clone().with_initial_collateral(c(0.))),
+        ] {
+            let ratio = if csa.is_some() { 0. } else { 1. };
+            let cfg = MultiStateNettingSetConfig {
+                initial_state: 0,
+                transition: MultiStateTransitionInput::ProbabilityVector(vec![c(0.5), c(0.5)]),
+                csa,
+            };
+            let report = agg
+                .try_aggregate_snapshot(
+                    std::slice::from_ref(&trade),
+                    &BTreeMap::from([("NS".into(), cfg)]),
+                )
+                .unwrap();
+            let ns = &report.netting_sets["NS"];
+            assert_eq!(ns.collateral_held.val, 0.);
+            assert_eq!(ns.uncollateralized_default_ratio.val, ratio);
+            assert_eq!(ns.state_npvs[1].into_parts(), payment.into_parts());
+            let loss = (c(initial) - payment).into_parts();
+            assert_eq!(ns.migration_expected_shortfall.into_parts(), loss);
+            assert_eq!(
+                ns.trade_attributions[0]
+                    .expected_shortfall_attribution
+                    .into_parts(),
+                loss
+            );
+        }
+    }
 }

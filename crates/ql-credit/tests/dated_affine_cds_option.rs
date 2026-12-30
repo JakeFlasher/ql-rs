@@ -581,3 +581,142 @@ fn isda_half_day_rolled_payments_cover_prior_payment_survival_and_saturday_exerc
     .unwrap();
     close(payer.npv - receiver.npv, fwd.npv, 2e-8);
 }
+
+#[test]
+fn forward_gap_controls_the_curvature_bound_before_the_state_tail() {
+    // All nonconstant survival terms start after a long protection gap.
+    let start = 1095 + 273;
+    let end = start + 730;
+    let c = trade(&[start, end], 0, start);
+    let law = curve(0.75, true);
+    let k = 0.04;
+    let at = |side| price(&c, &law, option(k, side), 0, Alive, false, 1e-7);
+    let (p, r) = (at(Buyer), at(Seller));
+    let df = (-0.025 * end as f64 / 365.).exp();
+    let q = |day: i32| (-0.07 * day as f64 / 365.).exp();
+    // Two annual accrual units, all default cash deferred to the coupon date.
+    let fwd = 100. * df * (0.6 * (q(start) - q(end)) - 2. * k * q(end));
+    close(p.npv - r.npv, fwd, 2e-7);
+    close(
+        p.spread_delta.unwrap() - r.spread_delta.unwrap(),
+        -200. * df * q(end),
+        2e-5,
+    );
+    close(p.exercise_probability + r.exercise_probability, 1., 5e-14);
+}
+
+#[test]
+fn short_expiry_keeps_calendar_days_before_and_after_exercise() {
+    for n in [548, 7300, 36500] {
+        let cds = trade(&[n + 1, n + 2], n, n + 1);
+        let disc = IsdaDiscount::Flat(FlatForwardCurve::new(d(n), 0.));
+        let law = DatedAffineSurvival::from_shift(
+            d(0),
+            DayCounter::Act365Fixed,
+            CirIntensity {
+                x0: 365.,
+                kappa: 365.,
+                theta: 0.,
+                sigma: 0.,
+            },
+            vec![(d(0), 0.)],
+            AffineTail::Flat,
+        )
+        .unwrap();
+        // Conditional hazard is 365 exp(−365t) with t measured from today.
+        let s1 = (-1_f64).exp_m1().exp();
+        let s2 = (-2_f64).exp_m1().exp();
+        for when in [
+            CdsOptionDefault::PayerAtDefault,
+            CdsOptionDefault::PayerAtExercise,
+        ] {
+            let mut o = option(0., Buyer);
+            o.exercise = d(n + 1);
+            o.pre_exercise = when;
+            let v = price_dated_affine_cds_option(
+                &cds,
+                &o,
+                &disc,
+                &law,
+                State(365.),
+                convention(false),
+                Default::default(),
+            )
+            .unwrap();
+            close(v.front_end_protection_npv, 60. * (1. - s1), 2e-14);
+            close(v.knockout_npv, 60. * (s1 - s2), 2e-14);
+            close(v.npv, 60. * (1. - s2), 3e-14);
+        }
+    }
+}
+
+#[test]
+fn fast_mean_reversion_keeps_the_central_gamma_law_and_the_zero_shape_atom() {
+    let cds = trade(&[1095, 1460], 0, 1095);
+    let law = |x0, theta| {
+        DatedAffineSurvival::from_shift(
+            d(0),
+            DayCounter::Act365Fixed,
+            CirIntensity {
+                x0,
+                kappa: 256.,
+                theta,
+                sigma: 1.,
+            },
+            vec![(d(0), 0.)],
+            AffineTail::Flat,
+        )
+        .unwrap()
+    };
+    // The survivor Poisson mean is 7.33e−333. Shape one leaves an
+    // exponential state. Integrate the one-year affine payoff above the
+    // exercise threshold and tilt its tail by the bond loading.
+    let gamma = law(0.05, 1. / 512.);
+    let k = 0.0011730111965623012;
+    let pay = price(&cds, &gamma, option(k, Buyer), 0, Alive, false, 1e-9);
+    let rec = price(&cds, &gamma, option(k, Seller), 0, Alive, false, 1e-9);
+    close(pay.npv, 0.00015145475983112143, 2e-14);
+    close(rec.npv, 0.00015145475982552904, 2e-14);
+    close(pay.exercise_probability, 0.36788084449926386, 3e-13);
+    close(
+        pay.exercise_probability + rec.exercise_probability,
+        1.,
+        2e-14,
+    );
+    close(pay.spread_delta.unwrap(), -33.02174385612612, 2e-10);
+    close(rec.spread_delta.unwrap(), 56.741_004_821_754_61, 2e-10);
+    close(pay.spread_gamma.unwrap(), 7_199_799.383_998_944, 3e-5);
+    let discount = (-0.1_f64).exp();
+    let s = gamma.survival_probability(3.);
+    let t = gamma.survival_probability(4.);
+    close(
+        pay.npv - rec.npv,
+        100. * discount * (0.6 * (s - t) - k * t),
+        3e-14,
+    );
+    let zero = law(0.05, 0.);
+    let contract = price(&cds, &zero, option(0.01, Seller), 0, Alive, false, 1e-9);
+    close(
+        contract.npv,
+        discount * zero.survival_probability(3.),
+        3e-15,
+    );
+    assert_eq!(contract.exercise_probability, 1.);
+    assert!(contract.omitted_probability_bound > 0. && contract.estimated_error <= 1e-9);
+    assert_eq!(contract.spread_gamma, None);
+    let tie = price(&cds, &zero, option(0., Buyer), 0, Alive, false, 1e-9);
+    assert_eq!((tie.exercise_probability, tie.spread_delta), (0., None));
+    let exact = price(
+        &cds,
+        &law(0., 0.),
+        option(0.01, Seller),
+        0,
+        Alive,
+        false,
+        1e-9,
+    );
+    assert_eq!(
+        (exact.omitted_probability_bound, exact.spread_gamma),
+        (0., Some(0.))
+    );
+}

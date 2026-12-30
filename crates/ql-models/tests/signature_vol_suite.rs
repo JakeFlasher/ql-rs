@@ -2797,6 +2797,67 @@ fn b4_joint_calibration_warm_start_square_singular_and_neg_price() {
 }
 
 #[test]
+fn spx_pair_errors_scale_in_cash_and_constant_paths_retain_carry() {
+    let bank =
+        SignaturePathBank::try_simulate_on_grid(1., 1., vec![0., 0.5, 1.], 16, 1, 77).unwrap();
+    let mut model = SignatureVolModel {
+        ell: vec![0.2, 0.04, 0.15],
+        rho: -0.75,
+        lambda: 1.,
+        eta: 1.,
+        level: 1,
+    };
+    let price = |s| try_price_spx_strip(&model, &bank, s, 0.03, 0.01, 1., &[s]).unwrap();
+    let unit = price(1.);
+    assert!(unit.call_standard_errors[0] > 0.);
+    for scale in [1e-200, 1e200] {
+        let p = price(scale);
+        for (x, y) in [
+            (p.call_prices[0], unit.call_prices[0]),
+            (p.put_prices[0], unit.put_prices[0]),
+            (p.call_standard_errors[0], unit.call_standard_errors[0]),
+            (p.put_standard_errors[0], unit.put_standard_errors[0]),
+        ] {
+            assert!((x / scale / y - 1.).abs() < 1e-10, "{scale:e} {x:e} {y:e}");
+        }
+    }
+    model.rho = 0.;
+    model.ell = vec![1e-18, 0., 0.];
+    let p = try_price_spx_strip(&model, &bank, 1e18, 1e-18, 0., 1., &[1e18]).unwrap();
+    assert!((p.call_prices[0] - 1.083_315_470_587_686_4).abs() < 1e-14);
+    assert!((p.call_prices[0] - p.put_prices[0] - 1.).abs() < 1e-14);
+    assert_eq!(p.call_standard_errors, [0.]);
+    assert_eq!(p.put_standard_errors, [0.]);
+    assert!(try_price_spx_strip(&model, &bank, 1., 0., 0., 2., &[1.]).is_err());
+}
+
+#[test]
+fn smoothed_vix_payoffs_keep_the_smaller_tail_and_its_sensitivities() {
+    let c = Dual2::<1>::from_value;
+    let model = PureOuPolynomialVolModel {
+        coeffs: vec![Dual2::variable(0.2, 0)],
+        rho: c(0.),
+        lambda: c(1.),
+        eta: c(1.),
+    };
+    let p = model
+        .try_price_vix_strip_gauss_hermite(c(1.), c(0.1), &[c(120.)], c(1.), 100., 1e-8)
+        .unwrap();
+    // Smoothed positive part at -100 is eps²/(4*100) to this precision.
+    let call = p.call_prices[0];
+    for (got, expected) in [
+        (call.val, 2.5e-19),
+        (call.d1[0], 2.5e-19),
+        (call.d2[0][0], 5e-19),
+    ] {
+        assert!(
+            (got / expected - 1.).abs() < 1e-12,
+            "{got:e} vs {expected:e}"
+        );
+    }
+}
+
+#[test]
 fn spx_constant_vol_preserves_tiny_black_prices_and_derivatives() {
     type D = Dual2<1>;
     let c = D::from_value;
@@ -2914,6 +2975,36 @@ fn off_grid_expiry_uses_the_same_ou_transition_as_a_shorter_last_step() {
             assert_eq!(at_node, bank.path_state_at_step(path, 1));
         }
     }
+}
+
+#[test]
+fn signature_bank_rejects_changed_factor_units_and_stale_paths() {
+    let model = SignatureVolModel {
+        ell: vec![0., 0., 1e17],
+        lambda: 0.,
+        eta: 1e-17,
+        level: 1,
+        rho: 0.,
+    };
+    let mut bank = SignaturePathBank::try_simulate_uniform(0., 1e-12, 1., 10, 32, 1, 42).unwrap();
+    let price = |b: &SignaturePathBank| try_price_vix_strip(&model, b, 1., 0.1, &[], 1., 1., 0.);
+    assert!(matches!(
+        price(&bank),
+        Err(SignatureVolError::InvalidInput(_))
+    ));
+    bank.eta = model.eta;
+    assert!(matches!(
+        price(&bank),
+        Err(SignatureVolError::InvalidInput(_))
+    ));
+    let mut bank =
+        SignaturePathBank::try_simulate_uniform(0., model.eta, 1., 10, 32, 1, 42).unwrap();
+    assert!(price(&bank).is_ok());
+    bank.time_grid[1] = 0.15;
+    assert!(bank.path_sig_2n_at_time(0, 0.12).is_err());
+    bank.time_grid[1] = 0.1;
+    bank.seed += 1;
+    assert!(bank.path_sig_2n_at_time(0, 0.12).is_err());
 }
 
 #[test]
@@ -3137,4 +3228,450 @@ fn b4_smooth_tiny_vix2_floor_derivatives() {
         "GH tiny vix2 d(vix_var_swap)/d(c_0) expected ~1.0, got {}",
         vix_tiny_pure.vix_variance_swap_strike.d[0]
     );
+}
+
+#[test]
+fn pure_ou_vix_invariant_under_factor_rescaling() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let price = |scale| {
+        let model = PureOuPolynomialVolModel {
+            coeffs: vec![c(0.), c(1. / scale)],
+            lambda: c(0.),
+            eta: D::variable(1., 0) * scale,
+            rho: c(0.),
+        };
+        model
+            .try_price_vix_strip_gauss_hermite(c(1.), c(0.1), &[c(0.8)], c(0.99), 1., 0.)
+            .unwrap()
+    };
+    let base = price(1.);
+    for scale in [1e-200, 1e-17, 1e10, 1e156] {
+        let rescaled = price(scale);
+        // sigma = x / scale and X_t = scale * W_t imply E[VIX²] = T + delta/2.
+        let k = rescaled.vix_variance_swap_strike;
+        assert!((k.val - 1.05_f64.sqrt()).abs() < 1e-13, "{k:?}");
+        assert!((k.d1[0] - k.val).abs() < 1e-13 && k.d2[0][0].abs() < 1e-13);
+        for (a, b) in [
+            (base.vix_future, rescaled.vix_future),
+            (base.call_prices[0], rescaled.call_prices[0]),
+            (base.put_prices[0], rescaled.put_prices[0]),
+        ] {
+            let err = a - b;
+            assert!(
+                err.val.abs() < 1e-13 && err.d1[0].abs() < 1e-13 && err.d2[0][0].abs() < 1e-13,
+                "{err:?}"
+            );
+        }
+    }
+    let large = PureOuPolynomialVolModel {
+        coeffs: vec![0., 1e-10],
+        lambda: 1.5,
+        eta: 1e10,
+        rho: 0.,
+    };
+    let unit = PureOuPolynomialVolModel {
+        coeffs: vec![0., 1.],
+        eta: 1.,
+        ..large
+    };
+    let expected = unit.vix2_at_state(0.8, 0.1).unwrap();
+    assert!((large.vix2_at_state(8e9, 0.1).unwrap() - expected).abs() < 1e-13);
+}
+
+#[test]
+fn pure_ou_vix_rejects_nonfinite_outputs_and_preserves_tape() {
+    let _guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(1e155));
+    let before = TapeScope::with_active(|t| t.len());
+    let c = TapeVar::from_f64;
+    let m = PureOuPolynomialVolModel {
+        coeffs: vec![x],
+        lambda: c(1.),
+        eta: c(1.),
+        rho: c(0.),
+    };
+    assert!(matches!(
+        m.vix2_polynomial_coeffs(c(0.1)),
+        Err(SignatureVolError::NonFinite(_))
+    ));
+    assert!(matches!(
+        m.vix2_at_state(c(1.), c(0.1)),
+        Err(SignatureVolError::NonFinite(_))
+    ));
+    let m = PureOuPolynomialVolModel {
+        coeffs: vec![c(0.), c(0.), c(1e308)],
+        ..m
+    };
+    assert!(matches!(
+        m.to_signature_ell(2),
+        Err(SignatureVolError::NonFinite(_))
+    ));
+    let m = PureOuPolynomialVolModel {
+        coeffs: vec![c(2.)],
+        ..m
+    };
+    assert!(matches!(
+        m.try_price_vix_strip_gauss_hermite(c(1.), c(0.1), &[], c(1.), 1e308, 0.),
+        Err(SignatureVolError::NonFinite(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn signature_vix_variance_average_avoids_premature_overflow() {
+    let bank = SignaturePathBank::try_simulate_uniform(1., 1., 1., 10, 32, 1, 42).unwrap();
+    let m = SignatureVolModel {
+        ell: vec![1e154, 0., 0.],
+        lambda: 1.,
+        eta: 1.,
+        level: 1,
+        rho: 0.,
+    };
+    let r = try_price_vix_strip(&m, &bank, 1., 0.1, &[], 1., 100., 0.).unwrap();
+    assert!(rel_err(r.vix_variance_swap_strike, 1e156) < 1e-14, "{r:?}");
+}
+
+#[test]
+fn signature_counts_and_checked_outputs_are_total_at_machine_limits() {
+    let n = usize::BITS as usize;
+    assert_eq!(signature_word_count(n - 1), usize::MAX);
+    assert_eq!(poly_sig_basis_dim(n - 2), usize::MAX - n);
+    assert_eq!(signature_word_count(usize::MAX), usize::MAX);
+    assert_eq!(poly_sig_basis_dim(usize::MAX), usize::MAX);
+}
+
+#[test]
+fn rejected_signature_outputs_restore_the_active_tape() {
+    let _guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(1e200));
+    let c = TapeVar::from_f64;
+    let before = TapeScope::with_active(|t| t.len());
+    let a = [c(1.), c(0.), x, c(0.), c(0.), c(0.), c(0.)];
+    assert!(matches!(
+        step_signature(c(1.), x, 2),
+        Err(SignatureVolError::NonFinite(_))
+    ));
+    assert!(matches!(
+        chen_multiply(&a, &a, 2),
+        Err(SignatureVolError::NonFinite(_))
+    ));
+    assert!(matches!(
+        expected_brownian_signature(c(1.), x, 2),
+        Err(SignatureVolError::NonFinite(_))
+    ));
+    assert!(matches!(
+        build_ou_poly_sig_generator(c(0.), x, 2),
+        Err(SignatureVolError::NonFinite(_))
+    ));
+    let phi = DMatrix::from_element(11, 11, c(1.));
+    assert!(matches!(
+        vix2_quadratic_form_matrix(&a, x, &phi, 1),
+        Err(SignatureVolError::NonFinite(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let huge_slope = Dual::<1>::variable(1., 0) * 1e308 - 1e308 + 1.;
+    assert!(matches!(
+        step_signature(huge_slope, Dual::from_value(4.), 2),
+        Err(SignatureVolError::NonFinite(_))
+    ));
+}
+
+#[test]
+fn brownian_signature_scales_the_variance_before_tensor_powers() {
+    let c = Dual2::<1>::from_value;
+    let t = 1e-200;
+    let eta = Dual2::variable(1., 0) * 1e100;
+    let sig = expected_brownian_signature(c(t), eta, 6).unwrap();
+    // E[X_t^6] / 6! = (η² t)³ / 48, and e₁ ⊗ e₂₂ has coefficient η² t²/4.
+    let x6 = sig[word_to_index(&[2; 6]).unwrap()];
+    assert!((x6.val - 1. / 48.).abs() < 1e-15);
+    assert!((x6.d1[0] - 1. / 8.).abs() < 1e-15);
+    assert!((x6.d2[0][0] - 5. / 8.).abs() < 2e-15);
+    for w in [[1, 2, 2], [2, 2, 1]] {
+        assert!((sig[word_to_index(&w).unwrap()].val / t - 0.25).abs() < 1e-15);
+    }
+    let sig = step_signature(1e50, -1e-190, 6).unwrap();
+    for w in [[2, 2, 1, 1, 1, 1], [1, 1, 1, 1, 2, 2]] {
+        assert!((sig[word_to_index(&w).unwrap()] / 1e-180 * 720. - 1_f64).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn pointwise_polynomial_variance_keeps_state_units_and_small_root_width() {
+    let c = Dual2::<1>::from_value;
+    for eta in [1e-200, 1., 1e200] {
+        let model = PureOuPolynomialVolModel {
+            coeffs: vec![c(0.), c(1. / eta)],
+            lambda: c(0.),
+            eta: c(eta),
+            rho: c(0.),
+        };
+        let v = model
+            .vix2_at_state(Dual2::variable(0.8, 0) * eta, c(0.1))
+            .unwrap();
+        assert!((v.val - 0.69).abs() < 1e-15);
+        assert!((v.d1[0] - 1.6).abs() < 1e-15 && (v.d2[0][0] - 2.).abs() < 1e-15);
+    }
+    for h in [1e-12, 1e-24, 1e-100, 1e-200] {
+        let model = PureOuPolynomialVolModel {
+            coeffs: vec![c(0.2), c(0.1)],
+            lambda: c(0.),
+            eta: c(0.5),
+            rho: c(0.),
+        };
+        // At the root, σ_{t+u}=.05 W_u and the conditional average is .05² h/2.
+        let v = model.vix2_at_state(Dual2::variable(-2., 0), c(h)).unwrap();
+        assert!((v.val / h - 0.00125).abs() < 2e-17, "{v:?}");
+        assert!(v.d1[0].abs() < 1e-15 && (v.d2[0][0] - 0.02).abs() < 1e-15);
+    }
+}
+
+#[test]
+fn frozen_signature_bank_factor_units_preserve_off_grid_prices_and_mixed_risk() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let price = |eta: f64, level| {
+        let bank = SignaturePathBank::try_simulate_on_grid(
+            0.3,
+            eta,
+            vec![0., 0.15, 0.4, 0.7, 1.],
+            16,
+            level,
+            31,
+        )
+        .unwrap();
+        let mut ell = vec![c(0.); signature_word_count(level)];
+        ell[0] = D::variable(0.2, 0);
+        ell[2] = D::variable(0.1, 1) / eta;
+        if level >= 2 {
+            ell[6] = c(0.03 / eta.powi(2));
+        }
+        if level >= 3 {
+            ell[14] = c(0.005 / eta.powi(3));
+        }
+        let m = SignatureVolModel {
+            ell,
+            rho: c(-0.4),
+            lambda: c(0.3),
+            eta: c(eta),
+            level,
+        };
+        let spx = try_price_spx_strip(&m, &bank, c(1.), c(0.02), c(0.), c(0.8), &[c(1.)]).unwrap();
+        let vix =
+            try_price_vix_strip(&m, &bank, c(0.8), c(0.1), &[c(0.21)], c(0.98), 1., 0.005).unwrap();
+        [
+            spx.call_prices[0],
+            spx.put_prices[0],
+            spx.raw_effective_forward_mean,
+            c(spx.call_standard_errors[0]),
+            vix.vix_future,
+            vix.call_prices[0],
+            vix.vix_variance_swap_strike,
+        ]
+    };
+    for (level, scale) in [(1, 1e200), (2, 1e100), (3, 1e75)] {
+        let reference = price(1., level);
+        for eta in [scale, 1. / scale] {
+            for (p, q) in price(eta, level).into_iter().zip(reference) {
+                let err = p - q;
+                assert!(
+                    err.val.abs() < 5e-14
+                        && err.d1.iter().all(|v| v.abs() < 2e-13)
+                        && err.d2.iter().flatten().all(|v| v.abs() < 2e-11),
+                    "{eta} {level} {err:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn normalized_bank_calibration_keeps_the_physical_ridge_and_quote_jacobian() {
+    let c = Dual::<3>::from_value;
+    let eta = 2048.;
+    let bank = SignaturePathBank::try_simulate_uniform(0.3, eta, 1., 4, 16, 1, 7001).unwrap();
+    let prior = vec![0.2, 0.01, 0.07 / eta];
+    let model = SignatureVolModel {
+        ell: prior
+            .iter()
+            .enumerate()
+            .map(|(i, &a)| Dual::variable(a, i))
+            .collect(),
+        rho: c(-0.4),
+        lambda: c(0.3),
+        eta: c(eta),
+        level: 1,
+    };
+    let price = try_price_vix_strip(&model, &bank, c(0.8), c(0.1), &[], c(1.), 1., 0.)
+        .unwrap()
+        .vix_future;
+    let quote = VixFutureQuote {
+        expiry: 0.8,
+        vix_window: 0.1,
+        market_price: Dual::variable(price.val, 0),
+        weight: 0.8,
+    };
+    let config = SignatureVolCalibrationConfig {
+        calibrate_rho: false,
+        ridge_lambda: 0.04,
+        ell_prior: Some(prior),
+        ..Default::default()
+    };
+    let fit = try_calibrate_signature_vol_joint_ift(
+        &model,
+        &bank,
+        c(1.),
+        c(0.),
+        c(0.),
+        &[],
+        &[quote],
+        &[],
+        &config,
+    )
+    .unwrap();
+    assert!(fit.objective.val < 1e-22, "{:?}", fit.objective);
+    // At an exact fit to the prior, H=μI+w JᵀJ, hence H⁻¹ wJᵀ=wJᵀ/(μ+wJJᵀ).
+    let denom = config.ridge_lambda + quote.weight * price.d.iter().map(|v| v * v).sum::<f64>();
+    for i in 0..3 {
+        let expected = quote.weight * price.d[i] / denom;
+        assert!((fit.model.ell[i].d[0] - expected).abs() < 2e-10);
+        assert!((fit.ift_jacobian_dtheta_dq[(i, 0)] - expected).abs() < 2e-10);
+    }
+}
+
+#[test]
+fn conditional_spx_retains_tiny_individual_forward_gaps_in_pricing_and_calibration() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let seed = 715;
+    let paths = 16;
+    let bank = SignaturePathBank::try_simulate_uniform(0., 1., 1., 1, paths, 0, seed).unwrap();
+    let rho = -0.6_f64;
+    let rate = 0.8;
+    let residual = (1. - rho * rho).sqrt();
+    // In the small-vol limit each path has a Bachelier call with shift
+    // r + ρ z and residual width √(1−ρ²), both in units of volatility.
+    let mut oracle = [0.; 3];
+    for pair in 0..paths / 2 {
+        let z = PhiloxRng::new(seed).normal4(pair as u64, 0)[0];
+        for shock in [z, -z] {
+            let drift = rho * shock;
+            let d = (rate + drift) / residual;
+            oracle[0] += ((rate + drift) * d.norm_cdf() + residual * d.norm_pdf()) / paths as f64;
+            oracle[1] += (drift * d.norm_cdf() + residual * d.norm_pdf()) / paths as f64;
+            oracle[2] += rate * rate * d.norm_pdf() / (residual * paths as f64);
+        }
+    }
+    let h = 1e-20;
+    let model = SignatureVolModel {
+        ell: vec![D::variable(1., 0) * h],
+        rho: c(rho),
+        lambda: c(0.),
+        eta: c(1.),
+        level: 0,
+    };
+    let price =
+        try_price_spx_strip(&model, &bank, c(1.), c(rate * h), c(0.), c(1.), &[c(1.)]).unwrap();
+    let call = price.call_prices[0] / h;
+    for (x, y) in [call.val, call.d1[0], call.d2[0][0]]
+        .into_iter()
+        .zip(oracle)
+    {
+        assert!((x - y).abs() < 2e-13, "{x} vs {y}");
+    }
+    assert!((call.val - price.put_prices[0].val / h - rate).abs() < 1e-14);
+
+    let fit = try_calibrate_signature_vol_joint_ift(
+        &model,
+        &bank,
+        c(1.),
+        c(rate * h),
+        c(0.),
+        &[SpxOptionQuote {
+            expiry: 1.,
+            strike: c(1.),
+            is_call: true,
+            market_price: D::variable(oracle[0], 0) * h,
+            weight: 1.,
+        }],
+        &[],
+        &[],
+        &SignatureVolCalibrationConfig {
+            calibrate_rho: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sigma = fit.model.ell[0] / h;
+    assert!((fit.spx_model_prices[0].val / h - oracle[0]).abs() < 2e-13);
+    assert!((sigma.d1[0] * oracle[1] - 1.).abs() < 1e-12);
+    assert!((sigma.d2[0][0] * oracle[1].powi(3) + oracle[2]).abs() < 2e-11);
+}
+
+#[test]
+fn short_clock_ou_operators_preserve_finite_diffusion_without_squaring_first() {
+    let c = Dual2::<1>::from_value;
+    for (eta, h) in [(1e155, 1e-310), (1e160, 1e-320)] {
+        let factor = Dual2::variable(1., 0) * eta;
+        let width = (h * eta) * eta;
+        let e = ou_signature_propagator_expm(c(0.), factor, c(h), 2).unwrap();
+        let (p, avg) = ou_signature_time_averaged_propagator(c(0.), factor, c(h), 2).unwrap();
+        for (z, want) in [
+            (e[(10, 0)], 0.5 * width),
+            (p[(10, 0)], 0.5 * width),
+            (avg[(10, 0)], 0.25 * width),
+        ] {
+            assert!((z.val - want).abs() < 1e-14);
+            assert!((z.d1[0] - 2. * want).abs() < 2e-14 && (z.d2[0][0] - 2. * want).abs() < 2e-14);
+        }
+        let model = PureOuPolynomialVolModel {
+            coeffs: vec![c(0.), c(1.)],
+            lambda: c(0.),
+            eta: factor,
+            rho: c(0.),
+        };
+        let coeff = model.vix2_polynomial_coeffs(c(h)).unwrap();
+        assert!((coeff[0].val - 0.5 * width).abs() < 2e-15 && (coeff[2].val - 1.).abs() < 2e-15);
+        let strip = model
+            .try_price_vix_strip_gauss_hermite(c(h), c(h), &[], c(1.), 1., 0.)
+            .unwrap();
+        let k = strip.vix_variance_swap_strike;
+        assert!((k.val - (1.5 * width).sqrt()).abs() < 2e-14);
+        assert!((k.d1[0] - k.val).abs() < 1e-14 && k.d2[0][0].abs() < 2e-14);
+    }
+}
+
+#[test]
+fn stochastic_signature_prices_keep_extreme_but_finite_cash_and_carry() {
+    let bank = SignaturePathBank::try_simulate_uniform(0., 1., 1., 4, 64, 1, 1).unwrap();
+    let model = SignatureVolModel {
+        level: 1,
+        ell: vec![0.2, 0.01, 0.05],
+        lambda: 0.,
+        eta: 1.,
+        rho: -0.6,
+    };
+    let unit = try_price_spx_strip(&model, &bank, 1., 0., 0., 1., &[1.]).unwrap();
+    for (spot, r) in [(1e307, 0_f64), (1e-180, 400.), (1e180, -400.)] {
+        let prepaid = spot * r.exp();
+        let forward = prepaid / (-r).exp();
+        let p = try_price_spx_strip(&model, &bank, spot, r, -r, 1., &[forward]).unwrap();
+        assert!((p.forward / forward - 1.).abs() < 1e-13);
+        assert!(
+            (p.raw_effective_forward_mean / forward - unit.raw_effective_forward_mean).abs()
+                < 1e-13
+        );
+        for (scaled, base) in [
+            (p.call_prices[0], unit.call_prices[0]),
+            (p.put_prices[0], unit.put_prices[0]),
+            (p.call_standard_errors[0], unit.call_standard_errors[0]),
+            (p.put_standard_errors[0], unit.put_standard_errors[0]),
+        ] {
+            assert!(
+                (scaled / prepaid - base).abs() < 1e-13,
+                "{scaled} {prepaid} {base}"
+            );
+        }
+    }
 }

@@ -414,8 +414,7 @@ fn record_ex_date_dividend_and_antidilution_update_exact_state() {
     assert_eq!(t1.claim_residual, ExactValueV11::from_fen(0).unwrap());
 }
 
-#[test]
-fn securities_lending_recall_and_buyin_remain_line_bound() {
+fn lending_case() -> AhConnectConfigV14 {
     let d0 = day(7, 1);
     let d1 = day(7, 2);
     let d2 = day(7, 3);
@@ -440,7 +439,7 @@ fn securities_lending_recall_and_buyin_remain_line_bound() {
     });
     let mut c = base_config(
         AhConnectCalendarRegimeV14::EnhancedFrom20230424,
-        rows.clone(),
+        rows,
         opening,
     );
     c.dividends.push(AhConnectDividendV14 {
@@ -487,6 +486,198 @@ fn securities_lending_recall_and_buyin_remain_line_bound() {
         extension_requested: false,
         extension_accepted: false,
     });
+    c
+}
+
+fn borrowed(c: &AhConnectConfigV14) -> AhConnectStateV14 {
+    let s = initialize_ah_connect_governance_v14(c).unwrap();
+    let id = &c.loan_offers[0].loan_id;
+    advance_ah_connect_governance_v14(
+        c,
+        &s,
+        &node(&c.sessions[0]),
+        &[
+            (
+                actor("arb"),
+                AhConnectActionV14::RequestLoan {
+                    loan_id: id.clone(),
+                },
+            ),
+            (
+                actor("lender"),
+                AhConnectActionV14::AcceptLoan {
+                    loan_id: id.clone(),
+                    accept: true,
+                },
+            ),
+        ],
+    )
+    .unwrap()
+    .state
+}
+
+fn loan_quote(trade: u8, value: u8, ask: bool) -> AhConnectQuoteV14 {
+    AhConnectQuoteV14 {
+        quote_id: "book:1".into(),
+        route: AhConnectRouteV14::Northbound,
+        line: AhConnectLineV14::MainlandA,
+        counterparty: actor("lender"),
+        ask,
+        currency: AhConnectCurrencyV14::CnyFen,
+        price_minor_per_share: ExactRatio::integer(3),
+        capacity_shares: 4,
+        from: instant(day(7, trade)),
+        through: instant(day(7, trade)),
+        stock_value_at: instant(day(7, value)),
+        cash_value_at: instant(day(7, value)),
+        fx_fixing_id: None,
+    }
+}
+
+#[test]
+fn pending_buyins_reserve_loan_quantity_and_bind_the_full_identifier() {
+    for id in ["借:loan:01", "loan"] {
+        let mut c = lending_case();
+        c.opening.stock[0].shares = 6;
+        c.loan_offers[0].loan_id = id.into();
+        let s = borrowed(&c);
+        let mut n = node(&c.sessions[1]);
+        n.quotes.push(loan_quote(2, 3, true));
+        let buyin = AhConnectActionV14::BuyToReturn {
+            loan_id: id.into(),
+            quote_id: "book:1".into(),
+            shares: 2,
+        };
+        let act =
+            |s, action| advance_ah_connect_governance_v14(&c, s, &n, &[(actor("arb"), action)]);
+        let t = act(&s, buyin.clone()).unwrap();
+        assert_eq!(t.state.loans[0].returned_shares, 0);
+        assert_eq!(t.state.loans[0].restricted_proceeds_fen, 4);
+        let done =
+            advance_ah_connect_governance_v14(&c, &t.state, &node(&c.sessions[2]), &[]).unwrap();
+        assert_eq!(done.state.loans[0].returned_shares, 2);
+        assert_eq!(done.state.loans[0].restricted_proceeds_fen, 0);
+        assert!(act(&t.state, buyin).is_err());
+        assert!(
+            act(
+                &t.state,
+                AhConnectActionV14::ReturnLoan {
+                    loan_id: id.into(),
+                    shares: 1
+                }
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn covered_short_can_sell_before_earliest_return() {
+    let mut c = lending_case();
+    c.loan_offers[0].earliest_return_at = instant(day(7, 2));
+    c.loan_offers[0].contractual_due_at = instant(day(7, 3));
+    let s = borrowed(&c);
+    let mut n = node(&c.sessions[0]);
+    n.quotes.push(loan_quote(1, 2, false));
+    let act = |action| advance_ah_connect_governance_v14(&c, &s, &n, &[(actor("arb"), action)]);
+    assert!(
+        act(AhConnectActionV14::ReturnLoan {
+            loan_id: "loan".into(),
+            shares: 1
+        })
+        .is_err()
+    );
+    let sale = act(AhConnectActionV14::Trade {
+        quote_id: "book:1".into(),
+        shares: 1,
+    })
+    .unwrap();
+    assert_eq!(sale.state.pending_stock.len(), 1);
+    assert_eq!(sale.state.loans[0].returned_shares, 0);
+}
+
+#[test]
+fn direct_actions_use_the_same_released_session_as_the_game() {
+    let c = lending_case();
+    let s = initialize_ah_connect_governance_v14(&c).unwrap();
+    let mut n = node(&c.sessions[0]);
+    n.session.open.insert(AhConnectClockV14::SouthboundTrading);
+    assert!(advance_ah_connect_governance_v14(&c, &s, &n, &[]).is_err());
+    assert!(solve_ah_connect_governance_game_v14(&c, &s, &[n]).is_err());
+}
+
+#[test]
+fn northbound_loan_purpose_limits_term_and_expired_offers() {
+    let mut c = lending_case();
+    let s = initialize_ah_connect_governance_v14(&c).unwrap();
+    let expired = advance_ah_connect_governance_v14(
+        &c,
+        &s,
+        &node(&c.sessions[1]),
+        &[
+            (
+                actor("arb"),
+                AhConnectActionV14::RequestLoan {
+                    loan_id: "loan".into(),
+                },
+            ),
+            (
+                actor("lender"),
+                AhConnectActionV14::AcceptLoan {
+                    loan_id: "loan".into(),
+                    accept: true,
+                },
+            ),
+        ],
+    );
+    assert!(expired.is_err());
+    c.loan_offers[0].purpose = AhConnectLoanPurposeV14::PreTradeCheck;
+    assert!(initialize_ah_connect_governance_v14(&c).is_err());
+    c.loan_offers[0].extension_due_at = None;
+    c.loan_offers[0].contractual_due_at = instant(day(7, 3));
+    assert!(initialize_ah_connect_governance_v14(&c).is_err());
+    c.loan_offers[0].contractual_due_at = instant(day(7, 1));
+    initialize_ah_connect_governance_v14(&c).unwrap();
+    c.loan_offers[0].purpose = AhConnectLoanPurposeV14::CoveredShort;
+    c.loan_offers[0].contractual_due_at = instant(day(7, 31));
+    initialize_ah_connect_governance_v14(&c).unwrap();
+    c.loan_offers[0].contractual_due_at = instant(day(8, 1));
+    assert!(initialize_ah_connect_governance_v14(&c).is_err());
+    c.loan_offers[0].route = AhConnectRouteV14::MainlandLocal;
+    initialize_ah_connect_governance_v14(&c).unwrap();
+}
+
+#[test]
+fn northbound_loan_month_end_and_one_day_term_apply_to_both_venues() {
+    let mut c = lending_case();
+    for venue in [Venue::Sse, Venue::Szse] {
+        c.mainland_venue = venue;
+        let loan = &mut c.loan_offers[0];
+        loan.start_at = instant(day(1, 31));
+        loan.earliest_return_at = loan.start_at.clone();
+        loan.recall_notice_at = loan.start_at.clone();
+        loan.recall_due_at = loan.start_at.clone();
+        loan.contractual_due_at = instant(day(2, 29));
+        loan.purpose = AhConnectLoanPurposeV14::CoveredShort;
+        loan.extension_due_at = None;
+        initialize_ah_connect_governance_v14(&c).unwrap();
+        c.loan_offers[0].extension_due_at = Some(instant(day(3, 1)));
+        assert!(initialize_ah_connect_governance_v14(&c).is_err());
+        let loan = &mut c.loan_offers[0];
+        loan.purpose = AhConnectLoanPurposeV14::PreTradeCheck;
+        loan.extension_due_at = None;
+        loan.contractual_due_at = instant(day(2, 1));
+        initialize_ah_connect_governance_v14(&c).unwrap();
+        c.loan_offers[0].contractual_due_at = instant(day(2, 2));
+        assert!(initialize_ah_connect_governance_v14(&c).is_err());
+    }
+}
+
+#[test]
+fn securities_lending_recall_and_buyin_remain_line_bound() {
+    let c = lending_case();
+    let rows = &c.sessions;
+    let [d0, d1, d2] = [day(7, 1), day(7, 2), day(7, 3)];
     let s = initialize_ah_connect_governance_v14(&c).unwrap();
     let n0 = node(&rows[0]);
     let n1 = node(&rows[1]);

@@ -5,9 +5,14 @@
 
 use crate::{
     BootstrapError, CalibrationHelper, Compounding, InterestRate, IrsSwapInstrument,
-    SingleCurveHelper, YieldTermStructure,
+    SingleCurveHelper, SingleCurveYtsJet2Evaluator, YieldTermStructure,
+    bootstrap::{CurveJets, CurveLayout, EquilibratedIft, HoldingHessian, SnapshotRisk},
+    curves::{
+        curve_time, linear_slice_value_derivative, log_discount_at, log_discount_ratio,
+        regular_discount,
+    },
 };
-use nalgebra::{DMatrix, DVector, LU};
+use nalgebra::{DMatrix, DVector};
 use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real, TapeScope, TapeVar};
 use ql_time::{
     BitsetCalendar, BusinessDayConvention as Bdc, Date, DayCounter, Frequency, Period, TimeError,
@@ -55,6 +60,9 @@ macro_rules! impl_forwarding_yield_term_structure {
             impl<T: Real, $c: YieldTermStructure<T> + ?Sized> YieldTermStructure<T> for $ty {
                 fn as_discount_curve(&self) -> Option<&crate::DiscountCurve<T>> {
                     (**self).as_discount_curve()
+                }
+                fn flat_zero_rate(&self) -> Option<T> {
+                    (**self).flat_zero_rate()
                 }
                 fn reference_date(&self) -> Date {
                     (**self).reference_date()
@@ -175,13 +183,13 @@ fn validate_spread_pillar_dates<T: Real>(
     }
     Ok(dates
         .iter()
-        .map(|&d| day_counter.year_fraction(ref_date, d, None, None))
+        .map(|&d| curve_time(day_counter, ref_date, d))
         .collect())
 }
 
 #[inline]
 fn effective_base_zero_rate<T: Real, C: YieldTermStructure<T> + ?Sized>(base: &C, t: f64) -> T {
-    if t.abs() < 1e-14 {
+    if t == 0. {
         base.instantaneous_forward(0.0)
     } else {
         base.zero_rate(t)
@@ -196,33 +204,21 @@ fn anchored_discount<T: Real>(curve: &impl YieldTermStructure<T>, t: f64) -> T {
     }
 }
 
-fn regular_discount<T: Real>(d: T) -> bool {
-    d.val().is_normal() && d.all_lanes_finite()
+fn shifted_discount<T: Real>(base: &impl YieldTermStructure<T>, t: f64, log_shift: T) -> T {
+    shifted_discount_at(base, t, base.discount_factor(t), log_shift)
 }
 
-fn log_discount_at<T: Real>(curve: &impl YieldTermStructure<T>, t: f64, df: T) -> T {
-    // Recover lost range or sensitivities only if the zero rate reproduces the quoted discount.
-    if !regular_discount(df) && df.val() >= 0. {
-        let log_df = -curve.zero_rate(t) * t;
-        if log_df.all_lanes_finite() && log_df.val().exp() == df.val() {
-            return log_df;
-        }
-    }
-    df.ln()
-}
-
-fn log_discount_ratio<T: Real>(
-    curve: &impl YieldTermStructure<T>,
-    start: f64,
-    d0: T,
-    end: f64,
-    d1: T,
+pub(crate) fn shifted_discount_at<T: Real>(
+    base: &impl YieldTermStructure<T>,
+    t: f64,
+    df: T,
+    log_shift: T,
 ) -> T {
-    if regular_discount(d0) && regular_discount(d1) && (d0.val() - d1.val()).abs() <= 0.5 * d1.val()
-    {
-        ((d0 - d1) / d1).ln_1p()
+    if regular_discount(df) && log_shift.val().abs() < 700. {
+        df * log_shift.exp()
     } else {
-        log_discount_at(curve, start, d0) - log_discount_at(curve, end, d1)
+        // Opposing carry can cancel even when one factor overflows.
+        (log_discount_at(base, t, df) + log_shift).exp()
     }
 }
 
@@ -234,7 +230,7 @@ fn merge_knots(a: &[f64], b: &[f64]) -> Vec<f64> {
         .filter(|t| t.is_finite() && *t > 0.0)
         .collect();
     knots.sort_by(f64::total_cmp);
-    knots.dedup_by(|x, y| (*x - *y).abs() <= 1e-14);
+    knots.dedup();
     knots
 }
 
@@ -250,6 +246,22 @@ fn validate_spread_compounding(compounding: Compounding) -> Result<(), YieldAdap
     }
 }
 
+/// One-period factor for a continuous zero rate plus a nominal spread.
+/// Near the pole retain the distance to −m before dividing by the frequency.
+#[doc(hidden)]
+pub fn periodic_spread_factor<T: Real>(zero: T, spread: T, m: f64) -> T {
+    let x = zero / m;
+    if spread.val() < -0.5 * m && x.val().abs() < 1e-6 {
+        return x.exp_m1().mul_add(T::from_f64(m), spread + m) / m;
+    }
+    let gross = x.exp();
+    if spread.val() < -0.5 * m * gross.val() {
+        gross.mul_add(T::from_f64(m), spread) / m
+    } else {
+        gross + spread / m
+    }
+}
+
 fn check_compounding_base<T: Real, C: YieldTermStructure<T>>(
     base: &C,
     t: f64,
@@ -261,7 +273,7 @@ fn check_compounding_base<T: Real, C: YieldTermStructure<T>>(
         Compounding::Compounded(freq) => {
             let f = freq.periods_per_year() as f64;
             let z_b = effective_base_zero_rate(base, t);
-            let base_factor = (z_b / f).exp() + s / f;
+            let base_factor = periodic_spread_factor(z_b, s, f);
             if !base_factor.all_lanes_finite() || base_factor.val() <= 0.0 {
                 return Err(YieldAdapterError::NonPositiveCompoundingBase);
             }
@@ -279,6 +291,67 @@ fn check_compounding_base<T: Real, C: YieldTermStructure<T>>(
     }
 }
 
+// A negative spread can cross a compounding pole between two valid
+// quotes. Check the interior minimum for log-linear discounts (simple)
+// or linear zero yields (periodic). Test the actual base at the candidate.
+fn check_spread_intervals<T: Real>(
+    base: &impl YieldTermStructure<T>,
+    knots: &[f64],
+    comp: Compounding,
+    spread: impl Fn(f64) -> T,
+) -> Result<(), YieldAdapterError> {
+    if comp == Compounding::Continuous {
+        return Ok(());
+    }
+    let check = |t| check_compounding_base(base, t, spread(t), comp);
+    let mut left = 0.;
+    check(left)?;
+    for &right in knots {
+        check(right)?;
+        let s0 = spread(left).val();
+        let s1 = spread(right).val();
+        if s0.min(s1) < 0. {
+            let dt = right - left;
+            let b = (s1 - s0) / dt;
+            let z0 = effective_base_zero_rate(base, left).val();
+            let z1 = effective_base_zero_rate(base, right).val();
+            let t = match comp {
+                Compounding::Simple => {
+                    // With s(t) = a + b t and D'(t) = -f D(t), the derivative
+                    // of t s(t) D(t) has the sign of a + (2b - fa)t - fb t².
+                    let f = (z1 * right - z0 * left) / dt;
+                    let a = s0 - b * left;
+                    let linear = 2. * b - f * a;
+                    let disc = (2. * b).hypot(f * a);
+                    if linear > 0. {
+                        -2. * a / (linear + disc)
+                    } else if f * b != 0. {
+                        (linear - disc) / (2. * f * b)
+                    } else {
+                        left
+                    }
+                }
+                Compounding::Compounded(freq) if z1 != z0 => {
+                    // d/dt [m exp(z(t)/m) + s(t)] = z' exp(z(t)/m) + b.
+                    let dz = (z1 - z0) / dt;
+                    if b.is_sign_positive() != dz.is_sign_positive() && b != 0. {
+                        let m = freq.periods_per_year() as f64;
+                        left + (m * (-b / dz).ln() - z0) / dz
+                    } else {
+                        left
+                    }
+                }
+                _ => left,
+            };
+            if t > left && t < right {
+                check(t)?;
+            }
+        }
+        left = right;
+    }
+    Ok(())
+}
+
 fn spreaded_zero_rate<T: Real, C: YieldTermStructure<T>>(
     base: &C,
     t: f64,
@@ -291,24 +364,23 @@ fn spreaded_zero_rate<T: Real, C: YieldTermStructure<T>>(
         Compounding::Compounded(freq) => {
             let f = freq.periods_per_year() as f64;
             let ratio = (s / f) * (-z_b / f).exp();
-            if ratio.val() <= -1.0 {
-                T::from_f64(f64::NAN)
-            } else if ratio.val() < -0.5 {
-                ((z_b / f).exp() + s / f).ln() * f
+            if ratio.val() < -0.5 || !ratio.val().is_finite() {
+                let factor = periodic_spread_factor(z_b, s, f);
+                if factor.val() <= 0. {
+                    return T::from_f64(f64::NAN);
+                }
+                factor.ln() * f
             } else {
                 z_b + ratio.ln_1p() * f
             }
         }
         Compounding::Simple => {
-            if t.abs() < 1e-12 {
-                z_b + s
+            let increment = s * anchored_discount(base, t);
+            let x = increment * t;
+            if x.val() <= -1. {
+                T::from_f64(f64::NAN)
             } else {
-                let x = s * t * base.discount_factor(t);
-                if x.val() <= -1.0 {
-                    T::from_f64(f64::NAN)
-                } else {
-                    z_b + x.ln_1p() / t
-                }
+                z_b + increment * ql_math::ou_moments::log_ratio(x)
             }
         }
         _ => T::from_f64(f64::NAN),
@@ -325,7 +397,7 @@ fn spreaded_discount_factor<T: Real, C: YieldTermStructure<T>>(
         return T::one();
     }
     match compounding {
-        Compounding::Continuous => base.discount_factor(t) * (-s * t).exp(),
+        Compounding::Continuous => shifted_discount(base, t, -s * t),
         Compounding::Compounded(_) => (-spreaded_zero_rate(base, t, s, compounding) * t).exp(),
         Compounding::Simple => {
             let df_b = base.discount_factor(t);
@@ -355,11 +427,12 @@ fn spreaded_instantaneous_forward<T: Real, C: YieldTermStructure<T>>(
             let z_b = effective_base_zero_rate(base, t);
             let z_new = spreaded_zero_rate(base, t, s, compounding);
             let exp_neg = (-z_b / f).exp();
-            let denom = T::one() + (s / f) * exp_neg;
-            if denom.val() <= 0.0 {
-                T::from_f64(f64::NAN)
+            let ratio = (s / f) * exp_neg;
+            if ratio.val() < -0.5 || !ratio.val().is_finite() {
+                let denom = periodic_spread_factor(z_b, s, f);
+                z_new + ((f_b - z_b) * (z_b / f).exp() + ds_dt * t) / denom
             } else {
-                z_new + ((f_b - z_b) + ds_dt * t * exp_neg) / denom
+                z_new + ((f_b - z_b) + ds_dt * t * exp_neg) / (T::one() + ratio)
             }
         }
         Compounding::Simple => {
@@ -406,7 +479,7 @@ impl<T: Real, C: YieldTermStructure<T>> ImpliedYieldCurve<T, C> {
                     implied: new_reference_date,
                 });
             }
-            let t_ref = day_counter.year_fraction(base_ref, new_reference_date, None, None);
+            let t_ref = curve_time(&day_counter, base_ref, new_reference_date);
             if !t_ref.is_finite() || t_ref < 0.0 {
                 return Err(YieldAdapterError::NonFiniteInput);
             }
@@ -477,7 +550,9 @@ impl_yield_adapter_yts!(
             (-log_discount_ratio(&s.base, s.t_ref, s.ref_df, end, df)).exp()
         }
     },
-    zero: |s, t| if t.abs() < 1e-14 {
+    zero: |s, t| if s.t_ref == 0. {
+        effective_base_zero_rate(&s.base, t)
+    } else if s.t_ref + t == s.t_ref {
         s.base.instantaneous_forward(s.t_ref)
     } else {
         let end = s.t_ref + t;
@@ -507,16 +582,15 @@ impl<T: Real, C: YieldTermStructure<T>> ZeroSpreadedCurve<T, C> {
         spread: T,
         compounding: Compounding,
     ) -> Result<Self, YieldAdapterError> {
-        TapeScope::rollback_on_err(|| {
+        // Only pre-existing inputs are retained. The knot evaluations are validation trials.
+        TapeScope::probe(|| {
             if !spread.all_lanes_finite() {
                 return Err(YieldAdapterError::NonFiniteInput);
             }
             validate_spread_compounding(compounding)?;
-            check_compounding_base(&base, 0.0, spread, compounding)?;
-            for &knot in base.integration_knots() {
-                if knot.is_finite() && knot >= 0.0 {
-                    check_compounding_base(&base, knot, spread, compounding)?;
-                }
+            if compounding != Compounding::Continuous {
+                let knots = merge_knots(base.integration_knots(), &[]);
+                check_spread_intervals(&base, &knots, compounding, |_| spread)?;
             }
             Ok(Self {
                 base,
@@ -595,7 +669,7 @@ impl<T: Real, C: YieldTermStructure<T>> PiecewiseZeroSpreadedCurve<T, C> {
         compounding: Compounding,
         extrapolation: SpreadExtrapolation,
     ) -> Result<Self, YieldAdapterError> {
-        TapeScope::rollback_on_err(|| {
+        TapeScope::probe(|| {
             validate_spread_pillars(&times, &spreads)?;
             validate_spread_compounding(compounding)?;
             let knots = merge_knots(base.integration_knots(), &times);
@@ -607,21 +681,9 @@ impl<T: Real, C: YieldTermStructure<T>> PiecewiseZeroSpreadedCurve<T, C> {
                 extrapolation,
                 knots,
             };
-            for (&t_i, &s_i) in curve.times.iter().zip(curve.spreads.iter()) {
-                check_compounding_base(&curve.base, t_i, s_i, compounding)?;
-            }
-            if !matches!(compounding, Compounding::Continuous) {
-                if curve.times[0] > 0.0 {
-                    let s0 = curve.spread_at(0.0);
-                    check_compounding_base(&curve.base, 0.0, s0, compounding)?;
-                }
-                for &knot in curve.base.integration_knots() {
-                    if knot.is_finite() && knot > 0.0 {
-                        let s_k = curve.spread_at(knot);
-                        check_compounding_base(&curve.base, knot, s_k, compounding)?;
-                    }
-                }
-            }
+            check_spread_intervals(&curve.base, &curve.knots, compounding, |t| {
+                curve.spread_at(t)
+            })?;
             Ok(curve)
         })
     }
@@ -678,34 +740,16 @@ impl<T: Real, C: YieldTermStructure<T>> PiecewiseZeroSpreadedCurve<T, C> {
     }
 
     fn spread_and_slope(&self, t: f64) -> (T, T) {
-        let n = self.times.len();
-        if n == 1 {
-            return (self.spreads[0], T::zero());
+        if self.extrapolation == SpreadExtrapolation::Flat {
+            let last = self.times.len() - 1;
+            if t <= self.times[0] {
+                return (self.spreads[0], T::zero());
+            }
+            if t >= self.times[last] {
+                return (self.spreads[last], T::zero());
+            }
         }
-        if t <= self.times[0] {
-            return match self.extrapolation {
-                SpreadExtrapolation::Flat => (self.spreads[0], T::zero()),
-                SpreadExtrapolation::Linear => {
-                    let h = self.times[1] - self.times[0];
-                    let slope = (self.spreads[1] - self.spreads[0]) / h;
-                    (self.spreads[0] + slope * (t - self.times[0]), slope)
-                }
-            };
-        }
-        if t >= self.times[n - 1] {
-            return match self.extrapolation {
-                SpreadExtrapolation::Flat => (self.spreads[n - 1], T::zero()),
-                SpreadExtrapolation::Linear => {
-                    let h = self.times[n - 1] - self.times[n - 2];
-                    let slope = (self.spreads[n - 1] - self.spreads[n - 2]) / h;
-                    (self.spreads[n - 1] + slope * (t - self.times[n - 1]), slope)
-                }
-            };
-        }
-        let i = self.times.partition_point(|&x| x <= t).saturating_sub(1);
-        let h = self.times[i + 1] - self.times[i];
-        let slope = (self.spreads[i + 1] - self.spreads[i]) / h;
-        (self.spreads[i] + slope * (t - self.times[i]), slope)
+        linear_slice_value_derivative(&self.times, &self.spreads, t)
     }
 }
 
@@ -867,67 +911,34 @@ impl<T: Real, C: YieldTermStructure<T>> ForwardSpreadedCurve<T, C> {
         if n <= 1 || t < 0.0 {
             return self.spreads[0] * t;
         }
-        match self.interpolation {
-            ForwardSpreadInterpolation::BackwardFlat => {
-                let mut acc = T::zero();
-                let mut prev = 0.0;
-                for (&knot, &s_i) in self.times.iter().zip(self.spreads.iter()) {
-                    let end = t.min(knot);
-                    if end > prev {
-                        acc += s_i * (end - prev);
-                    }
-                    if t <= knot {
-                        return acc;
-                    }
-                    prev = knot;
-                }
-                if t > prev {
-                    acc += self.spreads[n - 1] * (t - prev);
-                }
-                acc
+        use ForwardSpreadInterpolation::*;
+        // Forward-flat holds the initial quote through the second knot.
+        let first = usize::from(self.interpolation == ForwardFlat);
+        let mut acc = ql_math::sample_moments::OrderedSum::default();
+        acc.add(self.spreads[0] * t.min(self.times[first]));
+        for i in first..n - 1 {
+            let left = self.times[i];
+            if t <= left {
+                return acc.value();
             }
-            ForwardSpreadInterpolation::ForwardFlat => {
-                let mut acc = self.spreads[0] * t.min(self.times[1]);
-                if t <= self.times[1] {
-                    return acc;
+            let right = self.times[i + 1];
+            let dt = t.min(right) - left;
+            let average = match self.interpolation {
+                BackwardFlat => self.spreads[i + 1],
+                ForwardFlat => self.spreads[i],
+                Linear => {
+                    // Average the two endpoint levels at the partial
+                    // interval's midpoint without forming a large slope.
+                    let w = 0.5 * (dt / (right - left));
+                    self.spreads[i] * (1. - w) + self.spreads[i + 1] * w
                 }
-                for i in 1..n - 1 {
-                    let end = t.min(self.times[i + 1]);
-                    if end > self.times[i] {
-                        acc += self.spreads[i] * (end - self.times[i]);
-                    }
-                    if t <= self.times[i + 1] {
-                        return acc;
-                    }
-                }
-                if t > self.times[n - 1] {
-                    acc += self.spreads[n - 1] * (t - self.times[n - 1]);
-                }
-                acc
-            }
-            ForwardSpreadInterpolation::Linear => {
-                let mut acc = self.spreads[0] * t.min(self.times[0]);
-                if t <= self.times[0] {
-                    return acc;
-                }
-                for i in 0..n - 1 {
-                    let t0 = self.times[i];
-                    let t1 = self.times[i + 1];
-                    let dt = t.min(t1) - t0;
-                    if dt > 0.0 {
-                        let slope = (self.spreads[i + 1] - self.spreads[i]) / (t1 - t0);
-                        acc += (self.spreads[i] + slope * (0.5 * dt)) * dt;
-                    }
-                    if t <= t1 {
-                        return acc;
-                    }
-                }
-                if t > self.times[n - 1] {
-                    acc += self.spreads[n - 1] * (t - self.times[n - 1]);
-                }
-                acc
-            }
+            };
+            acc.add(average * dt);
         }
+        if t > self.times[n - 1] {
+            acc.add(self.spreads[n - 1] * (t - self.times[n - 1]));
+        }
+        acc.value()
     }
 }
 
@@ -938,9 +949,9 @@ impl_yield_adapter_yts!(
     df: |s, t| if t == 0.0 {
         T::one()
     } else {
-        s.base.discount_factor(t) * (-s.integrated_spread(t)).exp()
+        shifted_discount(&s.base, t, -s.integrated_spread(t))
     },
-    zero: |s, t| if t.abs() < 1e-14 {
+    zero: |s, t| if t == 0. {
         effective_base_zero_rate(&s.base, 0.0) + s.spreads[0]
     } else {
         effective_base_zero_rate(&s.base, t) + s.integrated_spread(t) / t
@@ -1085,6 +1096,16 @@ where
         self.sigma_fx
     }
 
+    fn rate_shift(&self, t: f64) -> T {
+        let basis = self
+            .rate_diff
+            .as_ref()
+            .map_or_else(T::zero, |(dom, foreign)| {
+                effective_base_zero_rate(dom, t) - effective_base_zero_rate(foreign, t)
+            });
+        basis + self.quanto_adjustment()
+    }
+
     /// Constant continuous quanto adjustment `rho * sigma_s * sigma_fx`.
     pub fn quanto_adjustment(&self) -> T {
         self.rho * self.sigma_s * self.sigma_fx
@@ -1109,42 +1130,27 @@ where
         if t == 0.0 {
             return T::one();
         }
-        let base_df = match &self.rate_diff {
-            None => self.dividend.discount_factor(t),
-            Some((dom, foreign)) => {
-                self.dividend.discount_factor(t) * dom.discount_factor(t)
-                    / foreign.discount_factor(t)
-            }
-        };
-        base_df * (-self.quanto_adjustment() * t).exp()
+        shifted_discount(&self.dividend, t, -self.rate_shift(t) * t)
     }
 
     fn zero_rate(&self, t: f64) -> T {
         if t.is_nan() {
             return T::from_f64(f64::NAN);
         }
-        let base_z = match &self.rate_diff {
-            None => effective_base_zero_rate(&self.dividend, t),
-            Some((dom, foreign)) => {
-                effective_base_zero_rate(&self.dividend, t) + effective_base_zero_rate(dom, t)
-                    - effective_base_zero_rate(foreign, t)
-            }
-        };
-        base_z + self.quanto_adjustment()
+        effective_base_zero_rate(&self.dividend, t) + self.rate_shift(t)
     }
 
     fn instantaneous_forward(&self, t: f64) -> T {
         if t.is_nan() {
             return T::from_f64(f64::NAN);
         }
-        let base_f = match &self.rate_diff {
-            None => self.dividend.instantaneous_forward(t),
-            Some((dom, foreign)) => {
-                self.dividend.instantaneous_forward(t) + dom.instantaneous_forward(t)
-                    - foreign.instantaneous_forward(t)
-            }
-        };
-        base_f + self.quanto_adjustment()
+        let basis = self
+            .rate_diff
+            .as_ref()
+            .map_or_else(T::zero, |(dom, foreign)| {
+                dom.instantaneous_forward(t) - foreign.instantaneous_forward(t)
+            });
+        self.dividend.instantaneous_forward(t) + (basis + self.quanto_adjustment())
     }
 
     fn integration_knots(&self) -> &[f64] {
@@ -1237,11 +1243,11 @@ impl<T: Real, C: YieldTermStructure<T>> UltimateForwardCurve<T, C> {
             return Err(YieldAdapterError::NonFiniteInput);
         }
         let ref_date = base.reference_date();
-        let cutoff_date = ref_date.add_period(first_smoothing_point, false);
+        let cutoff_date = ref_date.try_add_period(first_smoothing_point, false)?;
         if cutoff_date <= ref_date {
             return Err(YieldAdapterError::InvalidLastLiquidPoint);
         }
-        let llp = day_counter.year_fraction(ref_date, cutoff_date, None, None);
+        let llp = curve_time(day_counter, ref_date, cutoff_date);
         Self::build(base, llp, llfr, ufr, alpha)
     }
 
@@ -1252,7 +1258,7 @@ impl<T: Real, C: YieldTermStructure<T>> UltimateForwardCurve<T, C> {
         ufr: T,
         alpha: T,
     ) -> Result<Self, YieldAdapterError> {
-        TapeScope::rollback_on_err(|| {
+        TapeScope::probe(|| {
             if !llp.is_finite() || llp <= 0.0 {
                 return Err(YieldAdapterError::InvalidLastLiquidPoint);
             }
@@ -1326,7 +1332,7 @@ impl_yield_adapter_yts!(
         s.base.discount_factor(t)
     } else {
         let delta_t = t - s.llp;
-        s.base.discount_factor(s.llp) * (-s.extrapolated_average_forward(delta_t) * delta_t).exp()
+        shifted_discount(&s.base, s.llp, -s.extrapolated_average_forward(delta_t) * delta_t)
     },
     zero: |s, t| if t <= s.llp {
         s.base.zero_rate(t)
@@ -1379,7 +1385,7 @@ impl<T: Real, B: YieldTermStructure<f64>> YieldTermStructure<T> for ConstantBase
 /// `ql/termstructures/yield/piecewisezerospreadedtermstructure.hpp`).
 #[derive(Clone, PartialEq)]
 pub struct PiecewiseSpreadYieldCurve<T: Real = f64, C = Arc<dyn YieldTermStructure<T>>> {
-    inner: PiecewiseZeroSpreadedCurve<T, C>,
+    inner: Arc<PiecewiseZeroSpreadedCurve<T, C>>,
 }
 
 impl<T: Real, C> std::fmt::Debug for PiecewiseSpreadYieldCurve<T, C> {
@@ -1401,16 +1407,10 @@ impl<T: Real, C: YieldTermStructure<T>> PiecewiseSpreadYieldCurve<T, C> {
         compounding: Compounding,
         extrapolation: SpreadExtrapolation,
     ) -> Result<Self, YieldAdapterError> {
-        TapeScope::rollback_on_err(|| {
-            Ok(Self {
-                inner: PiecewiseZeroSpreadedCurve::try_new(
-                    base,
-                    times,
-                    spreads,
-                    compounding,
-                    extrapolation,
-                )?,
-            })
+        let inner =
+            PiecewiseZeroSpreadedCurve::try_new(base, times, spreads, compounding, extrapolation)?;
+        Ok(Self {
+            inner: Arc::new(inner),
         })
     }
 
@@ -1447,18 +1447,9 @@ impl<T: Real, C: YieldTermStructure<T>> PiecewiseSpreadYieldCurve<T, C> {
         compounding: Compounding,
         extrapolation: SpreadExtrapolation,
     ) -> Result<Self, YieldAdapterError> {
-        TapeScope::rollback_on_err(|| {
-            Ok(Self {
-                inner: PiecewiseZeroSpreadedCurve::try_from_dates(
-                    base,
-                    dates,
-                    spreads,
-                    day_counter,
-                    compounding,
-                    extrapolation,
-                )?,
-            })
-        })
+        let times =
+            validate_spread_pillar_dates(base.reference_date(), dates, &spreads, day_counter)?;
+        Self::try_new(base, times, spreads, compounding, extrapolation)
     }
 
     pub fn try_with_spreads<S: Real, CS: YieldTermStructure<S>>(
@@ -1466,15 +1457,13 @@ impl<T: Real, C: YieldTermStructure<T>> PiecewiseSpreadYieldCurve<T, C> {
         ad_base: CS,
         spreads: Vec<S>,
     ) -> Result<PiecewiseSpreadYieldCurve<S, CS>, YieldAdapterError> {
-        TapeScope::rollback_on_err(|| {
-            PiecewiseSpreadYieldCurve::try_new(
-                ad_base,
-                self.inner.times.clone(),
-                spreads,
-                self.inner.compounding,
-                self.inner.extrapolation,
-            )
-        })
+        PiecewiseSpreadYieldCurve::try_new(
+            ad_base,
+            self.inner.times.clone(),
+            spreads,
+            self.inner.compounding,
+            self.inner.extrapolation,
+        )
     }
 
     pub fn base(&self) -> &C {
@@ -1511,17 +1500,8 @@ impl_yield_adapter_yts!(
     fwd: |s, t| s.inner.instantaneous_forward(t),
 );
 
-type SpreadRowJet2Evaluator = Arc<
-    dyn Fn(
-            &PiecewiseSpreadYieldCurve<Dual2<2>, ConstantBaseCurve<&dyn YieldTermStructure<f64>>>,
-            Dual2<2>,
-        ) -> Option<Dual2<2>>
-        + Send
-        + Sync,
->;
-
 #[derive(Clone)]
-struct RetainedSpreadRowJet2(SpreadRowJet2Evaluator);
+struct RetainedSpreadRowJet2(SingleCurveYtsJet2Evaluator);
 
 impl std::fmt::Debug for RetainedSpreadRowJet2 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1529,19 +1509,70 @@ impl std::fmt::Debug for RetainedSpreadRowJet2 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct SpreadSystemSnapshot {
-    times: Vec<f64>,
-    spreads: Vec<f64>,
+// An off-pillar base discount can change even when all spread pillars
+// are unchanged. Retain the base inputs of the final cashflow equations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum BaseField {
+    Discount,
+    Zero,
+    Forward,
+}
+
+impl BaseField {
+    fn read(self, base: &dyn YieldTermStructure, t: f64) -> f64 {
+        match self {
+            Self::Discount => base.discount_factor(t),
+            Self::Zero => base.zero_rate(t),
+            Self::Forward => base.instantaneous_forward(t),
+        }
+    }
+}
+
+struct SpreadBase<'a> {
+    base: &'a dyn YieldTermStructure,
+    samples: std::sync::Mutex<Vec<(BaseField, f64, f64)>>,
+}
+
+impl SpreadBase<'_> {
+    fn sample(&self, field: BaseField, t: f64) -> f64 {
+        let x = field.read(self.base, t);
+        self.samples.lock().unwrap().push((field, t, x));
+        x
+    }
+}
+
+impl YieldTermStructure for SpreadBase<'_> {
+    fn reference_date(&self) -> Date {
+        self.base.reference_date()
+    }
+    fn integration_knots(&self) -> &[f64] {
+        self.base.integration_knots()
+    }
+    fn discount_factor(&self, t: f64) -> f64 {
+        self.sample(BaseField::Discount, t)
+    }
+    fn zero_rate(&self, t: f64) -> f64 {
+        self.sample(BaseField::Zero, t)
+    }
+    fn instantaneous_forward(&self, t: f64) -> f64 {
+        self.sample(BaseField::Forward, t)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SpreadSystemSnapshot<C> {
+    curve: Arc<PiecewiseZeroSpreadedCurve<f64, C>>,
+    reference_date: Date,
+    base_knots: Vec<f64>,
+    samples: Vec<(BaseField, f64, f64)>,
     quotes: Vec<f64>,
-    compounding: Compounding,
-    extrapolation: SpreadExtrapolation,
-    j_s: DMatrix<f64>,
-    j_q: DMatrix<f64>,
+    sensitivity: IftSystemSensitivity,
 }
 
 /// Calibrated piecewise zero-spread curve system with exact first- and second-order
 /// implicit-function par-quote sensitivities (`dv01`, `gamma`, `vjp`, `jvp`).
+/// Checked risk rejects a changed snapshot. Infallible risk returns NaNs
+/// with its calibrated dimensions until the snapshot is restored.
 #[derive(Debug, Clone)]
 pub struct CalibratedSpreadCurveSystem<C = Arc<dyn YieldTermStructure<f64>>> {
     pub curve: PiecewiseSpreadYieldCurve<f64, C>,
@@ -1552,7 +1583,7 @@ pub struct CalibratedSpreadCurveSystem<C = Arc<dyn YieldTermStructure<f64>>> {
     pub extrapolation: SpreadExtrapolation,
     pub sensitivity: IftSystemSensitivity,
     row_jets: Vec<Option<RetainedSpreadRowJet2>>,
-    snapshot: Option<SpreadSystemSnapshot>,
+    snapshot: Arc<SpreadSystemSnapshot<C>>,
 }
 
 impl<C: YieldTermStructure<f64>> YieldTermStructure<f64> for CalibratedSpreadCurveSystem<C> {
@@ -1576,9 +1607,9 @@ impl<C: YieldTermStructure<f64>> YieldTermStructure<f64> for CalibratedSpreadCur
     }
 }
 
-fn eval_helper_on_spread_curve_f64<B: YieldTermStructure<f64>>(
+fn eval_helper_on_spread_curve_f64(
     helper: &dyn SingleCurveHelper,
-    sc: &PiecewiseSpreadYieldCurve<f64, B>,
+    sc: &impl YieldTermStructure<f64>,
 ) -> Option<f64> {
     if let Some(v) = helper.residual_yts(sc) {
         Some(v)
@@ -1589,9 +1620,9 @@ fn eval_helper_on_spread_curve_f64<B: YieldTermStructure<f64>>(
     }
 }
 
-fn eval_helper_on_spread_curve_dual<B: YieldTermStructure<Dual<1>>>(
+fn eval_helper_on_spread_curve_dual(
     helper: &dyn SingleCurveHelper,
-    sc: &PiecewiseSpreadYieldCurve<Dual<1>, B>,
+    sc: &impl YieldTermStructure<Dual<1>>,
 ) -> Option<Dual<1>> {
     if let Some(v) = helper.residual_yts_dual(sc) {
         Some(v)
@@ -1603,12 +1634,12 @@ fn eval_helper_on_spread_curve_dual<B: YieldTermStructure<Dual<1>>>(
     }
 }
 
-fn make_spread_row_jet2(helper: &dyn SingleCurveHelper) -> Option<SpreadRowJet2Evaluator> {
+fn make_spread_row_jet2(helper: &dyn SingleCurveHelper) -> Option<SingleCurveYtsJet2Evaluator> {
     if let Some(eval) = helper.boxed_yts_jet2_evaluator() {
-        Some(Arc::new(move |sc, q| Some(eval(sc, q))))
+        Some(eval)
     } else if let Some(x) = helper.as_any().downcast_ref::<IrsSwapInstrument>().cloned() {
         Some(Arc::new(move |sc, q| {
-            Some(x.par_rate_with_discount(sc, sc) - q)
+            x.par_rate_with_discount(&sc, &sc) - q
         }))
     } else {
         None
@@ -1617,36 +1648,19 @@ fn make_spread_row_jet2(helper: &dyn SingleCurveHelper) -> Option<SpreadRowJet2E
 
 fn spread_lower_bound<C: YieldTermStructure<f64>>(
     base: &C,
-    times: &[f64],
+    t: f64,
     compounding: Compounding,
 ) -> f64 {
     match compounding {
         Compounding::Continuous => -20.0,
         Compounding::Compounded(freq) => {
             let f = freq.periods_per_year() as f64;
-            let mut bound = -20.0_f64;
-            for &t in times {
-                let zb = effective_base_zero_rate(base, t);
-                let lim = -f * (zb / f).exp() * (1.0 - 1e-7);
-                bound = bound.max(lim);
-            }
-            bound
+            -f * (effective_base_zero_rate(base, t) / f).exp()
         }
-        Compounding::Simple => {
-            let mut bound = -20.0_f64;
-            for &t in times {
-                if t > 0.0 {
-                    let df = base.discount_factor(t);
-                    if df > 0.0 && df.is_finite() {
-                        let lim = -(1.0 - 1e-7) / (t * df);
-                        bound = bound.max(lim);
-                    }
-                }
-            }
-            bound
-        }
+        Compounding::Simple => -1. / (t * base.discount_factor(t)),
         _ => -20.0,
     }
+    .max(-20.)
 }
 
 /// Calibrate a [`PiecewiseSpreadYieldCurve`] (with `Compounding::Continuous` and
@@ -1675,101 +1689,48 @@ pub fn bootstrap_piecewise_spread_curve_with_conventions<C: YieldTermStructure<f
     CalibratedSpreadCurveSystem::from_helpers(base, helpers, compounding, extrapolation)
 }
 
-struct SpreadEquilibratedIft {
-    row_scales: Vec<f64>,
-    b_hat: DMatrix<f64>,
-    lu: LU<f64, nalgebra::Dyn, nalgebra::Dyn>,
-    lu_t: LU<f64, nalgebra::Dyn, nalgebra::Dyn>,
+struct SpreadJets<'a, C> {
+    curve: PiecewiseZeroSpreadedCurve<Dual2<2>, ConstantBaseCurve<&'a C>>,
+    rows: &'a [Option<RetainedSpreadRowJet2>],
 }
 
-impl SpreadEquilibratedIft {
-    fn try_from_system<C: YieldTermStructure<f64>>(
-        sys: &CalibratedSpreadCurveSystem<C>,
-        require_jets: bool,
-    ) -> Result<Self, BootstrapError> {
-        let k = sys.spreads.len();
-        if k == 0
-            || sys.quotes.len() != k
-            || sys.times.len() != k
-            || sys.sensitivity.j_theta.nrows() != k
-            || sys.sensitivity.j_theta.ncols() != k
-            || sys.sensitivity.j_q.nrows() != k
-            || sys.sensitivity.j_q.ncols() != k
-            || sys.spreads.iter().any(|s| !s.is_finite())
-            || sys.quotes.iter().any(|q| !q.is_finite())
-        {
-            return Err(BootstrapError::InvalidInput);
+impl<C: YieldTermStructure<f64>> CurveJets for SpreadJets<'_, C> {
+    fn seed(&mut self, u: &[f64], v: &[f64]) {
+        for (i, s) in self.curve.spreads.iter_mut().enumerate() {
+            s.d1 = [u[i], v[i]];
         }
-        if require_jets && sys.row_jets.iter().any(Option::is_none) {
-            return Err(BootstrapError::Solver(
-                "incomplete exact second-order spread calibration evaluators".into(),
-            ));
-        }
-        if !sys.matches_snapshot() {
-            return Err(BootstrapError::Solver(
-                "stale or mutated calibrated spread curve snapshot".into(),
-            ));
-        }
+    }
 
-        let a = &sys.sensitivity.j_theta;
-        let b = &sys.sensitivity.j_q;
-        let mut row_scales = Vec::with_capacity(k);
-        let mut phys_scales = Vec::with_capacity(k);
-        for i in 0..k {
-            let mut r_max = 0.0_f64;
-            let mut p_max = 0.0_f64;
-            for j in 0..k {
-                let a_ij = a[(i, j)];
-                if !a_ij.is_finite() {
-                    return Err(BootstrapError::Solver(
-                        "non-finite spread calibration Jacobian".into(),
-                    ));
-                }
-                r_max = r_max.max(a_ij.abs());
-                let p_ij = (a_ij / sys.times[j].max(1e-4)).abs();
-                p_max = p_max.max(p_ij);
-            }
-            if r_max == 0.0 || !r_max.is_finite() || p_max == 0.0 || !p_max.is_finite() {
-                return Err(BootstrapError::Solver(
-                    "singular spread calibration Jacobian".into(),
-                ));
-            }
-            row_scales.push(r_max);
-            phys_scales.push(p_max);
-        }
-
-        let a_hat = DMatrix::from_fn(k, k, |i, j| a[(i, j)] / row_scales[i]);
-        let b_hat = DMatrix::from_fn(k, k, |i, j| b[(i, j)] / row_scales[i]);
-        let m_hat = DMatrix::from_fn(k, k, |i, j| {
-            (a[(i, j)] / sys.times[j].max(1e-4)) / phys_scales[i]
-        });
-        let sv = m_hat.svd(false, false).singular_values;
-        let s_max = sv.iter().copied().fold(0.0_f64, f64::max);
-        let s_min = sv.iter().copied().fold(f64::INFINITY, f64::min);
-        if sv.iter().any(|s| !s.is_finite()) || s_max == 0.0 || s_min <= 1e-12 * s_max {
+    fn residual(&self, row: usize, quote: Dual2<2>) -> Result<Dual2<2>, BootstrapError> {
+        let Some(RetainedSpreadRowJet2(eval)) = self.rows[row].as_ref() else {
             return Err(BootstrapError::Solver(
-                "rank-deficient spread calibration Jacobian".into(),
+                "missing second-order spread evaluator".into(),
             ));
-        }
-
-        let lu = a_hat.clone().lu();
-        let lu_t = a_hat.transpose().lu();
-        if !lu.is_invertible() || !lu_t.is_invertible() {
-            return Err(BootstrapError::Solver(
-                "singular spread calibration Jacobian".into(),
-            ));
-        }
-
-        Ok(Self {
-            row_scales,
-            b_hat,
-            lu,
-            lu_t,
-        })
+        };
+        Ok(eval(&self.curve, quote))
     }
 }
 
 impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
+    fn checked_ift(&self, require_jets: bool) -> Result<EquilibratedIft<'_>, BootstrapError> {
+        if !self.matches_snapshot() {
+            return Err(BootstrapError::Solver(
+                "stale or mutated calibrated spread curve snapshot".into(),
+            ));
+        }
+        if require_jets && self.row_jets.iter().any(Option::is_none) {
+            return Err(BootstrapError::Solver(
+                "incomplete exact second-order spread calibration evaluators".into(),
+            ));
+        }
+        EquilibratedIft::factor(
+            &self.spreads,
+            &self.quotes,
+            &self.snapshot.sensitivity,
+            CurveLayout::Spread(&self.times),
+        )
+    }
+
     pub fn from_helpers_continuous(
         base: C,
         helpers: &[&dyn SingleCurveHelper],
@@ -1788,12 +1749,25 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
         compounding: Compounding,
         extrapolation: SpreadExtrapolation,
     ) -> Result<Self, BootstrapError> {
+        TapeScope::probe(|| Self::calibrate(base, helpers, compounding, extrapolation))
+    }
+
+    fn calibrate(
+        base: C,
+        helpers: &[&dyn SingleCurveHelper],
+        compounding: Compounding,
+        extrapolation: SpreadExtrapolation,
+    ) -> Result<Self, BootstrapError> {
         if helpers.is_empty() {
             return Err(BootstrapError::InvalidInput);
         }
         validate_spread_compounding(compounding).map_err(|_| BootstrapError::InvalidInput)?;
         let ref_date = base.reference_date();
-        let d0 = base.discount_factor(0.0);
+        let observed = SpreadBase {
+            base: &base,
+            samples: Default::default(),
+        };
+        let d0 = observed.discount_factor(0.0);
         if !d0.is_finite() || d0 <= 0.0 {
             return Err(BootstrapError::InvalidInput);
         }
@@ -1807,7 +1781,7 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
             if !t.is_finite() || t <= 0.0 || !q.is_finite() {
                 return Err(BootstrapError::InvalidInput);
             }
-            let df_b = base.discount_factor(t);
+            let df_b = observed.discount_factor(t);
             if !df_b.is_finite() || df_b <= 0.0 {
                 return Err(BootstrapError::InvalidInput);
             }
@@ -1818,28 +1792,24 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
             return Err(BootstrapError::InvalidInput);
         }
 
-        let s_lo = spread_lower_bound(&base, &times, compounding);
         let s_hi = 20.0_f64;
 
-        // Stage 1: Sequential 1D Brent initialization across pillars 0..k.
-        let mut spreads = vec![0.0_f64; k];
+        // The unsolved tail is temporary. Check the full interpolation once
+        // every pillar has its own spread.
+        let mut trial = PiecewiseZeroSpreadedCurve {
+            base: &base,
+            times: times.clone(),
+            spreads: vec![0.; k],
+            compounding,
+            extrapolation,
+            knots: merge_knots(base.integration_knots(), &times),
+        };
         for idx in 0..k {
             let h = helpers[idx];
-            let eval_1d = |s_val: f64, cur_spreads: &[f64]| -> Option<f64> {
-                let mut trial = cur_spreads.to_vec();
-                for tail in &mut trial[idx..] {
-                    *tail = s_val;
-                }
-                let Ok(sc) = PiecewiseSpreadYieldCurve::try_new(
-                    &base,
-                    times.clone(),
-                    trial,
-                    compounding,
-                    extrapolation,
-                ) else {
-                    return Some(f64::NAN);
-                };
-                eval_helper_on_spread_curve_f64(h, &sc)
+            let s_lo = spread_lower_bound(&base, times[idx], compounding);
+            let mut eval_1d = |s_val: f64| {
+                trial.spreads[idx..].fill(s_val);
+                eval_helper_on_spread_curve_f64(h, &trial)
             };
 
             let grid = [
@@ -1855,6 +1825,7 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
                 0.95 * s_lo,
                 5.0,
                 0.999 * s_lo,
+                (1. - 1e-12) * s_lo,
                 s_hi,
             ];
             let mut neg_pt = None;
@@ -1864,7 +1835,7 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
                 if cand <= s_lo || cand > s_hi {
                     continue;
                 }
-                let y = eval_1d(cand, &spreads).ok_or(BootstrapError::InvalidInput)?;
+                let y = eval_1d(cand).ok_or(BootstrapError::InvalidInput)?;
                 if y == 0.0 {
                     exact_pt = Some(cand);
                     break;
@@ -1883,7 +1854,7 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
                 ex
             } else if let (Some(a), Some(b)) = (neg_pt, pos_pt) {
                 ql_math::brent_solve(
-                    |x| eval_1d(x, &spreads).unwrap_or(f64::NAN),
+                    |x| eval_1d(x).unwrap_or(f64::NAN),
                     a.min(b),
                     a.max(b),
                     2e-15,
@@ -1895,41 +1866,43 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
                     "no identifiable spread root on valid compounding domain".into(),
                 ));
             };
-            for tail in &mut spreads[idx..] {
-                *tail = s_k;
-            }
+            trial.spreads[idx] = s_k;
         }
+        let mut spreads = trial.spreads;
 
         // Stage 2: Simultaneous analytical Dual<1> Newton polish (exact under both Flat and Linear
         // boundary extrapolation).
-        let eval_vec = |sp: &[f64]| -> Result<DVector<f64>, BootstrapError> {
-            let sc = PiecewiseSpreadYieldCurve::try_new(
-                &base,
-                times.clone(),
-                sp.to_vec(),
-                compounding,
-                extrapolation,
-            )
-            .map_err(|_| BootstrapError::Solver("spread step left valid domain".into()))?;
-            let mut r = DVector::zeros(k);
-            for (i, &h) in helpers.iter().enumerate() {
-                let v =
-                    eval_helper_on_spread_curve_f64(h, &sc).ok_or(BootstrapError::InvalidInput)?;
-                if !v.is_finite() {
-                    return Err(BootstrapError::Solver("non-finite spread residual".into()));
+        let eval_vec =
+            |sp: &[f64], source: &dyn YieldTermStructure| -> Result<DVector<f64>, BootstrapError> {
+                let sc = PiecewiseZeroSpreadedCurve::try_new(
+                    source,
+                    times.clone(),
+                    sp.to_vec(),
+                    compounding,
+                    extrapolation,
+                )
+                .map_err(|_| BootstrapError::Solver("spread step left valid domain".into()))?;
+                let mut r = DVector::zeros(k);
+                for (i, &h) in helpers.iter().enumerate() {
+                    let v = eval_helper_on_spread_curve_f64(h, &sc)
+                        .ok_or(BootstrapError::InvalidInput)?;
+                    if !v.is_finite() {
+                        return Err(BootstrapError::Solver("non-finite spread residual".into()));
+                    }
+                    r[i] = v;
                 }
-                r[i] = v;
-            }
-            Ok(r)
-        };
+                Ok(r)
+            };
 
-        let eval_jac = |sp: &[f64]| -> Result<DMatrix<f64>, BootstrapError> {
+        let eval_jac = |sp: &[f64],
+                        source: &dyn YieldTermStructure|
+         -> Result<DMatrix<f64>, BootstrapError> {
             let mut js = DMatrix::zeros(k, k);
             let mut dual_sp: Vec<Dual<1>> = sp.iter().copied().map(Dual::from_value).collect();
             for j in 0..k {
                 dual_sp[j].d[0] = 1.0;
-                let sc = PiecewiseSpreadYieldCurve::try_new(
-                    ConstantBaseCurve(&base),
+                let sc = PiecewiseZeroSpreadedCurve::try_new(
+                    ConstantBaseCurve(source),
                     times.clone(),
                     dual_sp.clone(),
                     compounding,
@@ -1945,16 +1918,16 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
                         let mut sp_lo = sp.to_vec();
                         sp_hi[j] += eps;
                         sp_lo[j] -= eps;
-                        let sc_hi = PiecewiseSpreadYieldCurve::try_new(
-                            &base,
+                        let sc_hi = PiecewiseZeroSpreadedCurve::try_new(
+                            source,
                             times.clone(),
                             sp_hi,
                             compounding,
                             extrapolation,
                         )
                         .map_err(|_| BootstrapError::Solver("invalid FD spread state".into()))?;
-                        let sc_lo = PiecewiseSpreadYieldCurve::try_new(
-                            &base,
+                        let sc_lo = PiecewiseZeroSpreadedCurve::try_new(
+                            source,
                             times.clone(),
                             sp_lo,
                             compounding,
@@ -1978,44 +1951,53 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
         };
 
         for _ in 0..40 {
-            let r = eval_vec(&spreads)?;
-            let js = eval_jac(&spreads)?;
+            let r = eval_vec(&spreads, &base)?;
+            let js = eval_jac(&spreads, &base)?;
             let mut row_eq = vec![1.0_f64; k];
             for i in 0..k {
                 let mut m_i = 0.0_f64;
                 for j in 0..k {
                     m_i = m_i.max(js[(i, j)].abs());
                 }
-                row_eq[i] = m_i.max(1e-30);
+                if m_i > 0. {
+                    row_eq[i] = m_i;
+                }
             }
             let r_eq = DVector::from_fn(k, |i, _| r[i] / row_eq[i]);
             let j_eq = DMatrix::from_fn(k, k, |i, j| js[(i, j)] / row_eq[i]);
             let Some(ds) = j_eq.lu().solve(&(-&r_eq)) else {
                 break;
             };
+            // The one-dimensional root tolerance can exceed a small
+            // spread. Polish those quotes down to the local spread tick.
             if ds.iter().any(|x| !x.is_finite())
-                || (r.amax() <= 1e-15 && ds.amax() <= 1e-14)
-                || ds.amax() <= 1e-16
+                || ds.iter().zip(&spreads).all(|(d, s)| {
+                    s + d == *s
+                        || (s.abs() > 1e-14
+                            && d.abs() <= 1e-14
+                            && d.abs() <= f64::EPSILON.sqrt() * s.abs())
+                })
             {
                 break;
             }
-            let phi0 = 0.5 * r_eq.norm_squared();
+            let norm = |r: &DVector<f64>| {
+                r.iter()
+                    .zip(&row_eq)
+                    .fold(0_f64, |acc, (v, s)| acc.hypot(v / s))
+            };
+            let phi0 = norm(&r);
             let mut alpha = 1.0_f64;
             let mut accepted = false;
             for _ in 0..30 {
                 let trial: Vec<f64> = (0..k).map(|j| spreads[j] + alpha * ds[j]).collect();
-                if trial.iter().all(|&v| v > s_lo && v < s_hi)
-                    && let Ok(r_try) = eval_vec(&trial)
-                {
-                    let phi_try = 0.5
-                        * (0..k)
-                            .map(|i| {
-                                let v = r_try[i] / row_eq[i];
-                                v * v
-                            })
-                            .sum::<f64>();
+                if trial == spreads {
+                    break;
+                }
+                if let Ok(r_try) = eval_vec(&trial, &base) {
+                    let phi_try = norm(&r_try);
                     if phi_try.is_finite()
-                        && (phi_try <= (1.0 - 1e-4 * alpha) * phi0 || phi_try <= 1e-30)
+                        && phi_try < phi0
+                        && phi_try <= (1. - 5e-5 * alpha) * phi0
                     {
                         spreads = trial;
                         accepted = true;
@@ -2029,14 +2011,14 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
             }
         }
 
-        let final_r = eval_vec(&spreads)?;
-        let j_s = eval_jac(&spreads)?;
+        let final_r = eval_vec(&spreads, &observed)?;
+        let j_s = eval_jac(&spreads, &observed)?;
         for i in 0..k {
-            let mut r_scale = quotes[i].abs().max(1.0);
+            let mut r_scale = 0_f64;
             for j in 0..k {
-                r_scale = r_scale.max(j_s[(i, j)].abs());
+                r_scale = r_scale.max(j_s[(i, j)].abs() * spreads[j].abs().max(1.));
             }
-            if final_r[i].abs() > 1e-10 * r_scale {
+            if !r_scale.is_finite() || final_r[i].abs() > 1e-10 * r_scale {
                 return Err(BootstrapError::Solver(format!(
                     "piecewise spread residual {i} failed verification: {:.3e}",
                     final_r[i]
@@ -2048,8 +2030,8 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
         let mut j_q = DMatrix::zeros(k, k);
         let mut row_jets = Vec::with_capacity(k);
         let d2_spreads: Vec<Dual2<2>> = spreads.iter().copied().map(Dual2::from_value).collect();
-        let base_dyn: &dyn YieldTermStructure<f64> = &base;
-        let sc_d2 = PiecewiseSpreadYieldCurve::try_new(
+        let base_dyn: &dyn YieldTermStructure<f64> = &observed;
+        let sc_d2 = PiecewiseZeroSpreadedCurve::try_new(
             ConstantBaseCurve(base_dyn),
             times.clone(),
             d2_spreads,
@@ -2060,10 +2042,16 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
 
         for (i, &h) in helpers.iter().enumerate() {
             let jet = make_spread_row_jet2(h);
-            if let Some(ref f) = jet
-                && let Some(q_eval) = f(&sc_d2, Dual2::variable(quotes[i], 0))
-                && q_eval.all_lanes_finite()
-            {
+            let q = Dual2::variable(quotes[i], 0);
+            let q_eval = h
+                .residual_yts_jet2(&sc_d2, q)
+                .or_else(|| jet.as_ref().map(|f| f(&sc_d2, q)));
+            if let Some(q_eval) = q_eval {
+                if !q_eval.all_lanes_finite() {
+                    return Err(BootstrapError::Solver(
+                        "non-finite spread quote derivative".into(),
+                    ));
+                }
                 j_q[(i, i)] = q_eval.d1[0];
             } else {
                 j_q[(i, i)] = -1.0;
@@ -2071,6 +2059,10 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
             row_jets.push(jet.map(RetainedSpreadRowJet2));
         }
 
+        let mut samples = observed.samples.into_inner().unwrap();
+        let mut seen = std::collections::HashSet::new();
+        samples.retain(|&(field, t, x)| seen.insert((field, t.to_bits(), x.to_bits())));
+        let base_knots = base.integration_knots().to_vec();
         let curve = PiecewiseSpreadYieldCurve::try_new(
             base,
             times.clone(),
@@ -2080,48 +2072,49 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
         )
         .map_err(|_| BootstrapError::InvalidInput)?;
 
-        let mut sys = Self {
+        let sensitivity = IftSystemSensitivity::new(j_s, j_q);
+        let snapshot = Arc::new(SpreadSystemSnapshot {
+            curve: Arc::clone(&curve.inner),
+            reference_date: ref_date,
+            base_knots,
+            samples,
+            quotes: quotes.clone(),
+            sensitivity: sensitivity.clone(),
+        });
+        let sys = Self {
             curve,
             times,
             spreads,
             quotes,
             compounding,
             extrapolation,
-            sensitivity: IftSystemSensitivity::new(j_s, j_q),
+            sensitivity,
             row_jets,
-            snapshot: None,
+            snapshot,
         };
-        sys.capture_snapshot();
         // Verify full physical rank at calibrated spreads.
-        let _ = SpreadEquilibratedIft::try_from_system(&sys, false)?;
+        sys.checked_ift(false)?;
         Ok(sys)
     }
 
-    fn capture_snapshot(&mut self) {
-        self.snapshot = Some(SpreadSystemSnapshot {
-            times: self.times.clone(),
-            spreads: self.spreads.clone(),
-            quotes: self.quotes.clone(),
-            compounding: self.compounding,
-            extrapolation: self.extrapolation,
-            j_s: self.sensitivity.j_theta.clone(),
-            j_q: self.sensitivity.j_q.clone(),
-        });
-    }
-
+    /// Check the original curve, or its clone, and the base inputs of the fitted rows.
     pub fn matches_snapshot(&self) -> bool {
-        let Some(snap) = &self.snapshot else {
-            return false;
-        };
-        self.times == snap.times
-            && self.spreads == snap.spreads
-            && self.quotes == snap.quotes
-            && self.compounding == snap.compounding
-            && self.extrapolation == snap.extrapolation
-            && self.curve.times() == self.times.as_slice()
-            && self.curve.spreads() == self.spreads.as_slice()
-            && self.sensitivity.j_theta == snap.j_s
-            && self.sensitivity.j_q == snap.j_q
+        TapeScope::probe(|| {
+            let snap = &self.snapshot;
+            Arc::ptr_eq(&self.curve.inner, &snap.curve)
+                && self.curve.reference_date() == snap.reference_date
+                && self.quotes == snap.quotes
+                && self.compounding == self.curve.compounding()
+                && self.extrapolation == self.curve.extrapolation()
+                && self.curve.times() == self.times.as_slice()
+                && self.curve.spreads() == self.spreads.as_slice()
+                && crate::bootstrap::same_jacobians(&self.sensitivity, &snap.sensitivity)
+                && self.curve.base().integration_knots() == snap.base_knots
+                && snap
+                    .samples
+                    .iter()
+                    .all(|&(field, t, x)| field.read(self.curve.base(), t).to_bits() == x.to_bits())
+        })
     }
 
     /// Construct an AD [`PiecewiseSpreadYieldCurve`] over `spread_vars` holding `base` fixed.
@@ -2148,50 +2141,37 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
             .expect("valid AD spread curve variables")
     }
 
+    fn risk(&self) -> SnapshotRisk<'_> {
+        SnapshotRisk {
+            sensitivity: &self.snapshot.sensitivity,
+            current: self.matches_snapshot(),
+        }
+    }
     /// Analytical spread-to-quote Jacobian $\partial s / \partial q$ (`K x K`).
     pub fn jacobian_ds_dq(&self) -> DMatrix<f64> {
-        self.sensitivity.jacobian_dtheta_dq()
+        self.risk().jacobian()
     }
 
     pub fn vjp(&self, spread_sensitivities: &[f64]) -> Vec<f64> {
-        self.sensitivity.vjp(spread_sensitivities)
+        self.risk().vjp(spread_sensitivities)
     }
 
     pub fn jvp(&self, quote_tangents: &[f64]) -> Vec<f64> {
-        self.sensitivity.jvp(quote_tangents)
+        self.risk().jvp(quote_tangents)
     }
 
     pub fn value_and_par_dv01<F>(&self, pricer: F) -> (f64, Vec<f64>)
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let (val, g_s) = TapeScope::value_and_gradient(&self.spreads, pricer);
-        (val, self.sensitivity.vjp(&g_s))
+        self.risk().value(&self.spreads, pricer)
     }
 
     pub fn try_value_and_par_dv01<F>(&self, pricer: F) -> Result<(f64, Vec<f64>), BootstrapError>
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let ift = SpreadEquilibratedIft::try_from_system(self, false)?;
-        let (val, g_s) = TapeScope::value_and_gradient(&self.spreads, pricer);
-        if !val.is_finite() || g_s.iter().any(|x| !x.is_finite()) {
-            return Err(BootstrapError::Solver(
-                "non-finite holding value or spread gradient".into(),
-            ));
-        }
-        let hat_lambda = ift
-            .lu_t
-            .solve(&DVector::from_column_slice(&g_s))
-            .ok_or_else(|| BootstrapError::Solver("singular spread Jacobian".into()))?;
-        let dv: Vec<f64> = (-&ift.b_hat.transpose() * hat_lambda)
-            .iter()
-            .copied()
-            .collect();
-        if dv.iter().any(|x| !x.is_finite()) {
-            return Err(BootstrapError::Solver("non-finite quote DV01".into()));
-        }
-        Ok((val, dv))
+        self.checked_ift(false)?.value_and_par_dv01(pricer)
     }
 
     /// Exact value, par-quote DV01, and second-order quote Hessian $\partial^2 V / \partial q^2$.
@@ -2202,103 +2182,26 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let ift = SpreadEquilibratedIft::try_from_system(self, true)?;
-        let guard = TapeScope::guard_with_hessian();
-        let vars: Vec<_> =
-            TapeScope::with_active(|t| self.spreads.iter().map(|&v| t.input(v)).collect());
-        let out = pricer(&vars);
-        let mut tape = guard.stop().expect("active Hessian tape");
-        let (val, g_s, h_ss) = tape.value_grad_and_hessian(&out, &vars);
-        tape.clear();
-        if !val.is_finite()
-            || g_s.iter().any(|x| !x.is_finite())
-            || h_ss.iter().any(|r| r.iter().any(|x| !x.is_finite()))
-        {
-            return Err(BootstrapError::Solver(
-                "non-finite holding value, gradient, or Hessian".into(),
-            ));
-        }
-
-        let k = self.spreads.len();
-        let x_mat = ift
-            .lu
-            .solve(&(-&ift.b_hat))
-            .ok_or_else(|| BootstrapError::Solver("singular spread Jacobian".into()))?;
-        let hat_lambda = ift
-            .lu_t
-            .solve(&DVector::from_column_slice(&g_s))
-            .ok_or_else(|| BootstrapError::Solver("singular spread Jacobian".into()))?;
-        let dv01: Vec<f64> = (-&ift.b_hat.transpose() * &hat_lambda)
-            .iter()
-            .copied()
-            .collect();
-
-        let h_mat = DMatrix::from_fn(k, k, |i, j| h_ss[i][j]);
-        let mut gamma = x_mat.transpose() * h_mat * &x_mat;
-
-        let base_dyn: &dyn YieldTermStructure<f64> = self.curve.base();
-        let mut d2_sp: Vec<Dual2<2>> = self
-            .spreads
-            .iter()
-            .copied()
-            .map(Dual2::from_value)
-            .collect();
-
-        for a in 0..k {
-            for b in a..k {
-                for p in 0..k {
-                    d2_sp[p].d1 = [x_mat[(p, a)], x_mat[(p, b)]];
-                }
-                let sc_d2 = PiecewiseSpreadYieldCurve::try_new(
-                    ConstantBaseCurve(base_dyn),
-                    self.times.clone(),
-                    d2_sp.clone(),
-                    self.compounding,
-                    self.extrapolation,
-                )
-                .map_err(|_| BootstrapError::Solver("invalid Dual2 spread state".into()))?;
-
-                let mut corr = 0.0_f64;
-                for r in 0..k {
-                    if hat_lambda[r] == 0.0 {
-                        continue;
-                    }
-                    let q_seed = Dual2 {
-                        val: self.quotes[r],
-                        d1: [
-                            if r == a { 1.0 } else { 0.0 },
-                            if r == b { 1.0 } else { 0.0 },
-                        ],
-                        d2: [[0.0; 2]; 2],
-                    };
-                    let Some(RetainedSpreadRowJet2(ref eval)) = self.row_jets[r] else {
-                        return Err(BootstrapError::Solver(
-                            "missing second-order spread evaluator".into(),
-                        ));
-                    };
-                    let res = eval(&sc_d2, q_seed).ok_or_else(|| {
-                        BootstrapError::Solver("failed second-order spread residual".into())
-                    })?;
-                    if !res.all_lanes_finite() {
-                        return Err(BootstrapError::Solver(
-                            "non-finite second-order spread residual".into(),
-                        ));
-                    }
-                    corr += hat_lambda[r] * (res.d2[0][1] / ift.row_scales[r]);
-                }
-                gamma[(a, b)] -= corr;
-                if a != b {
-                    gamma[(b, a)] -= corr;
-                }
-            }
-        }
-
-        if dv01.iter().any(|x| !x.is_finite()) || gamma.iter().any(|x| !x.is_finite()) {
-            return Err(BootstrapError::Solver(
-                "non-finite spread quote sensitivities".into(),
-            ));
-        }
-        Ok((val, dv01, gamma))
+        let ift = self.checked_ift(true)?;
+        let holding = HoldingHessian::record(&self.spreads, &[], |s, _| pricer(s));
+        ift.quote_hessian(&holding, || {
+            let curve = PiecewiseZeroSpreadedCurve::try_new(
+                ConstantBaseCurve(self.curve.base()),
+                self.times.clone(),
+                self.spreads
+                    .iter()
+                    .copied()
+                    .map(Dual2::from_value)
+                    .collect(),
+                self.compounding,
+                self.extrapolation,
+            )
+            .map_err(|_| BootstrapError::Solver("invalid Dual2 spread state".into()))?;
+            Ok(SpreadJets {
+                curve,
+                rows: &self.row_jets,
+            })
+        })
     }
 }
 
@@ -2357,7 +2260,7 @@ impl<C1, C2> SplicedYieldCurve<C1, C2> {
         C1: YieldTermStructure<T>,
         C2: YieldTermStructure<T>,
     {
-        TapeScope::rollback_on_err(|| {
+        TapeScope::probe(|| {
             if curve1.reference_date() != curve2.reference_date() {
                 return Err(YieldAdapterError::ReferenceDateMismatch {
                     expected: curve1.reference_date(),
@@ -2380,13 +2283,13 @@ impl<C1, C2> SplicedYieldCurve<C1, C2> {
         C1: YieldTermStructure<T>,
         C2: YieldTermStructure<T>,
     {
-        TapeScope::rollback_on_err(|| {
+        TapeScope::probe(|| {
             let ref1 = curve1.reference_date();
-            if switch_date < ref1 {
+            if switch_date < ref1 || switch_date < curve2.reference_date() {
                 return Err(YieldAdapterError::InvalidPillarTime);
             }
-            let switch_time = day_counter.year_fraction(ref1, switch_date, None, None);
-            let offset = day_counter.year_fraction(ref1, curve2.reference_date(), None, None);
+            let switch_time = curve_time(day_counter, ref1, switch_date);
+            let offset = curve_time(day_counter, ref1, curve2.reference_date());
             Self::from_times(curve1, curve2, switch_time, offset)
         })
     }
@@ -2498,9 +2401,8 @@ where
             let front = anchored_discount(&self.curve1, self.switch_time);
             let d0 = anchored_discount(&self.curve2, start);
             let d1 = self.curve2.discount_factor(end);
-            (log_discount_ratio(&self.curve2, start, d0, end, d1)
-                - log_discount_at(&self.curve1, self.switch_time, front))
-                / t
+            let carry = log_discount_ratio(&self.curve1, 0., T::one(), self.switch_time, front);
+            (carry + log_discount_ratio(&self.curve2, start, d0, end, d1)) / t
         }
     }
 
@@ -2557,7 +2459,7 @@ impl<C> ShiftedYieldCurve<C> {
     where
         C: YieldTermStructure<T>,
     {
-        TapeScope::rollback_on_err(|| {
+        TapeScope::probe(|| {
             let d0 = base.discount_factor(0.0);
             if !d0.all_lanes_finite() || d0.val() <= 0.0 {
                 return Err(YieldAdapterError::InvalidBaseDiscount);
@@ -2671,8 +2573,22 @@ where
     C2: YieldTermStructure<T>,
     F: Fn(T, T) -> T,
 {
-    let z1 = effective_base_zero_rate(c1, t);
-    let z2 = effective_base_zero_rate(c2, t);
+    combine_rates(
+        effective_base_zero_rate(c1, t),
+        effective_base_zero_rate(c2, t),
+        op,
+        compounding,
+        t,
+    )
+}
+
+fn combine_rates<T: Real>(
+    z1: T,
+    z2: T,
+    op: &impl Fn(T, T) -> T,
+    compounding: Compounding,
+    t: f64,
+) -> T {
     match compounding {
         Compounding::Continuous => op(z1, z2),
         Compounding::Compounded(freq) => {
@@ -2680,26 +2596,31 @@ where
             let r1 = (z1 / m).exp_m1() * m;
             let r2 = (z2 / m).exp_m1() * m;
             let rc = op(r1, r2);
-            let u = rc / m;
-            if u.val() <= -1.0 {
+            if rc.val() <= -m {
                 T::from_f64(f64::NAN)
+            } else if rc.val() < -0.5 * m {
+                periodic_spread_factor(T::zero(), rc, m).ln() * m
             } else {
-                u.ln_1p() * m
+                (rc / m).ln_1p() * m
             }
         }
         Compounding::Simple => {
-            if t.abs() < 1e-12 {
-                op(z1, z2)
-            } else {
-                let r1 = (z1 * t).exp_m1() / t;
-                let r2 = (z2 * t).exp_m1() / t;
-                let rc = op(r1, r2);
-                let u = rc * t;
-                if u.val() <= -1.0 {
-                    T::from_f64(f64::NAN)
+            let simple = |z: T| {
+                let x = z * t;
+                if x.val().abs() <= 0.5 {
+                    z * ql_math::ou_moments::decay_ratio(-x)
                 } else {
-                    u.ln_1p() / t
+                    x.exp_m1() / t
                 }
+            };
+            let rc = op(simple(z1), simple(z2));
+            let x = rc * t;
+            if x.val() <= -1. {
+                T::from_f64(f64::NAN)
+            } else if x.val().abs() <= 0.25 {
+                rc * ql_math::ou_moments::log_ratio(x)
+            } else {
+                x.ln_1p() / t
             }
         }
         _ => T::from_f64(f64::NAN),
@@ -2730,7 +2651,7 @@ impl<C1, C2, F> CompositeZeroCurve<C1, C2, F> {
         C2: YieldTermStructure<T>,
         F: Fn(T, T) -> T,
     {
-        TapeScope::rollback_on_err(|| {
+        TapeScope::probe(|| {
             if curve1.reference_date() != curve2.reference_date() {
                 return Err(YieldAdapterError::ReferenceDateMismatch {
                     expected: curve1.reference_date(),
@@ -2806,8 +2727,8 @@ where
         if t.is_nan() {
             return T::from_f64(f64::NAN);
         }
-        if t.abs() < 1e-12 {
-            return self.zero_rate(0.0);
+        if t == 0. {
+            return self.zero_rate(0.);
         }
         let g = |u: f64| -> T { self.zero_rate(u) * u };
         let idx = self.knots.partition_point(|&k| k <= t);
@@ -2817,16 +2738,35 @@ where
             self.knots[idx - 1]
         };
         let right_knot = self.knots.get(idx).copied();
-        let base_h = 1e-6 * t.abs().max(1.0);
+        let base_h = 1e-6 * t.abs();
+        // When the next knot is too close for a time stencil, differentiate
+        // the user operation along t dz/dt = f-z on each input's own side.
+        if right_knot.is_some_and(|k| k - t <= 2. * base_h) || base_h == 0. {
+            let z1 = self.curve1.zero_rate(t);
+            let z2 = self.curve2.zero_rate(t);
+            let d1 = self.curve1.instantaneous_forward(t) - z1;
+            let d2 = self.curve2.instantaneous_forward(t) - z2;
+            let scale = 1_f64
+                .max(d1.val().abs() / z1.val().abs().max(1.))
+                .max(d2.val().abs() / z2.val().abs().max(1.));
+            let h = f64::EPSILON.cbrt() / scale;
+            let value = |u| {
+                combine_rates(
+                    z1 + d1 * u,
+                    z2 + d2 * u,
+                    &self.op,
+                    self.compounding,
+                    t * (1. + u),
+                )
+            };
+            return value(0.) + (value(h) - value(-h)) / (2. * h);
+        }
 
         if (t - left_knot) > 2.0 * base_h && right_knot.is_none_or(|rk| (rk - t) > 2.0 * base_h) {
             (g(t + base_h) - g(t - base_h)) / (2.0 * base_h)
-        } else if right_knot.is_none_or(|rk| (rk - t) > 1e-9) {
-            let h = right_knot.map_or(base_h, |rk| base_h.min(0.25 * (rk - t)));
-            (g(t) * -3.0 + g(t + h) * 4.0 - g(t + 2.0 * h)) / (2.0 * h)
         } else {
-            let h = base_h.min(0.25 * (t - left_knot).max(1e-9));
-            (g(t) * 3.0 - g(t - h) * 4.0 + g(t - 2.0 * h)) / (2.0 * h)
+            let h = base_h;
+            (g(t) * -3. + g(t + h) * 4. - g(t + 2. * h)) / (2. * h)
         }
     }
 

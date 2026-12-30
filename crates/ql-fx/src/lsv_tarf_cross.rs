@@ -3,13 +3,11 @@
 //! Each time slice holds normalized, moment-matched cell masses. TARF pricing
 //! integrates the leverage-weighted variance of these slices.
 
-use ql_ad::{Jet2Term, Real, ScaledJetCoeff, TapeScope, try_ift_lift_1d};
-use ql_math::ou_moments::{decay_ratio, exponential_b};
+use ql_ad::{Real, TapeScope, try_ift_lift_1d};
+use ql_math::ou_moments::{decay_ratio, exponential_b, mean_reverting_weights};
 use ql_math::quadrature::gauss_legendre;
-use ql_math::{
-    GaussianQuadratureRule, erf, norm_cdf, norm_pdf, normal_mills_ratio, probabilist_gauss_hermite,
-    scaled_normal_mills_drop,
-};
+use ql_math::{GaussianQuadratureRule, norm_cdf, norm_pdf, probabilist_gauss_hermite};
+use ql_vol::{black76_price, black76_with_difference};
 use std::sync::LazyLock;
 use thiserror::Error;
 
@@ -178,8 +176,9 @@ fn validate_params<T: Real>(p: &FxHestonSlvParams<T>) -> Result<(), FxLsvTarfErr
 }
 
 /// Build a mass-conservative forward surface.  The nodal density is a
-/// Gaussian/CIR moment-matched approximation; the conservative normalization
-/// and leverage ratio are exact for the discrete grid.
+/// Gaussian/CIR moment-matched approximation. A deterministic variance within
+/// the grid is represented by its two neighboring cells. The conditional
+/// moment at each log-forward node is regularized towards the CIR mean.
 pub fn try_calibrate_fx_lsv_fokker_planck<T: Real>(
     cfg: &FxLsvFokkerPlanckConfig,
     params: &FxHestonSlvParams<T>,
@@ -213,6 +212,12 @@ pub fn try_calibrate_fx_lsv_fokker_planck<T: Real>(
             .map(|i| cfg.x_min + i as f64 * dx)
             .collect::<Vec<_>>();
         let v_grid = (0..nv).map(|j| j as f64 * dv).collect::<Vec<_>>();
+        if [x_grid.as_slice(), v_grid.as_slice()]
+            .iter()
+            .any(|g| g.windows(2).any(|p| p[1] <= p[0] || !p[1].is_finite()))
+        {
+            return Err(FxLsvTarfError::InvalidInput("invalid FP grid spacing"));
+        }
         let mut times = Vec::with_capacity(slices);
         let mut density = vec![T::zero(); nodes];
         let mut leverage = vec![T::zero(); nodes];
@@ -231,16 +236,16 @@ pub fn try_calibrate_fx_lsv_fokker_planck<T: Real>(
             times.push(t.val());
             let kt = params.kappa * t;
             let exp_kt = (-kt).exp();
-            let dr = decay_ratio(kt);
-            let mean_v = theta + (v0 - theta) * exp_kt;
-            let int_var_heston = theta * t + (v0 - theta) * t * dr;
+            let (dr, drift_weight) = mean_reverting_weights(kt);
+            let one_minus_exp = -(-kt).exp_m1();
+            let mean_v = v0 * exp_kt + theta * one_minus_exp;
+            let int_var_heston = t * (v0 * dr + theta * drift_weight);
             let int_var_x = lev_sq * int_var_heston;
             let mean_x = -T::from_f64(0.5) * int_var_x;
             // Include one cell's variance floor so the t=0 Dirac mass and narrow
             // slices stay smoothly normalized in <T: Real> without underflow.
             let var_x = int_var_x + x_floor;
-            let cir_var_v =
-                xi2 * t * dr * (v0 * exp_kt + theta * (T::one() - exp_kt) * T::from_f64(0.5));
+            let cir_var_v = xi2 * t * dr * (v0 * exp_kt + theta * one_minus_exp * T::from_f64(0.5));
             let var_v = cir_var_v + v_floor;
             let cov_xv = params.rho
                 * params.leverage
@@ -277,27 +282,54 @@ pub fn try_calibrate_fx_lsv_fokker_planck<T: Real>(
             for idx in 0..cells {
                 density[k * cells + idx] *= inv_mass;
             }
-            // Gyongy leverage calibrated from the discrete conditional variance at each x-node.
-            for i in 0..nx {
-                let row_base = k * cells + i * nv;
-                let mut p_x = T::zero();
-                let mut pv_x = T::zero();
-                for (j, &v_val) in v_grid.iter().enumerate() {
-                    let p = density[row_base + j];
-                    p_x += p;
-                    pv_x += p * T::from_f64(v_val);
-                }
-                let cond_v = (pv_x + reg * mean_v) / (p_x + reg);
-                let lev_i = params.leverage * ((mean_v + reg) / (cond_v + reg)).sqrt();
-                for j in 0..nv {
-                    leverage[row_base + j] = lev_i;
+            // A deterministic CIR variance is a point mass. Spread it
+            // between neighboring nodes, preserving its mean and the
+            // absorbing zero boundary before applying regularization.
+            let fixed = k == 0 || mean_v.val() == 0. || params.vol_of_vol.val() == 0.;
+            let bracket = (fixed && mean_v.val() <= v_grid[nv - 1]).then(|| {
+                let j = v_grid
+                    .partition_point(|&v| v <= mean_v.val())
+                    .saturating_sub(1)
+                    .min(nv - 2);
+                let w = (mean_v - v_grid[j]) / (v_grid[j + 1] - v_grid[j]);
+                (j, w)
+            });
+            let slice = k * cells..(k + 1) * cells;
+            for (row, lev) in density[slice.clone()]
+                .chunks_exact_mut(nv)
+                .zip(leverage[slice].chunks_exact_mut(nv))
+            {
+                let p_x = row.iter().fold(T::zero(), |sum, &p| sum + p);
+                if let Some((j, w)) = bracket {
+                    row.fill(T::zero());
+                    row[j] = p_x * (T::one() - w);
+                    row[j + 1] = p_x * w;
+                    lev.fill(params.leverage);
+                } else {
+                    // Regularize the conditional variance while retaining
+                    // the target CIR mean in Gyöngy's leverage ratio.
+                    let pv_x = row
+                        .iter()
+                        .zip(&v_grid)
+                        .fold(T::zero(), |sum, (&p, &v)| sum + p * v);
+                    let mass = p_x + reg;
+                    let cond_v = pv_x / mass + mean_v * (reg / mass);
+                    let lev_i = if cond_v.val() > 0.0 {
+                        params.leverage * (mean_v.sqrt() / cond_v.sqrt())
+                    } else {
+                        params.leverage
+                    };
+                    lev.fill(lev_i);
                 }
             }
-            forward[k] = params.spot * ((params.domestic_rate - params.foreign_rate) * t).exp();
+            let carry = (params.domestic_rate - params.foreign_rate) * t;
+            forward[k] = crate::black_delta::forward_level(params.spot, carry);
         }
         if density.iter().any(|x| !x.all_lanes_finite())
             || leverage.iter().any(|x| !x.all_lanes_finite())
-            || forward.iter().any(|x| !x.all_lanes_finite())
+            || forward
+                .iter()
+                .any(|x| !x.all_lanes_finite() || x.val() <= 0.)
         {
             return Err(FxLsvTarfError::NonFiniteOutput);
         }
@@ -462,6 +494,22 @@ impl<T: Real> Jet2<T> {
         }
     }
 
+    fn exp_m1(self) -> Self {
+        Self {
+            v: self.v.exp_m1(),
+            ..self.exp()
+        }
+    }
+    fn ln_1p(self) -> Self {
+        let d = self.v + 1.;
+        let d1 = self.d1 / d;
+        Self {
+            v: self.v.ln_1p(),
+            d1,
+            d2: self.d2 / d - d1 * d1,
+        }
+    }
+
     #[inline]
     fn sqrt(self) -> Self {
         let s = self.v.sqrt();
@@ -473,6 +521,9 @@ impl<T: Real> Jet2<T> {
 
     #[inline]
     fn norm_cdf(self) -> Self {
+        if self.v.val().abs() > 40. {
+            return Self::constant(norm_cdf(self.v));
+        }
         let p = norm_pdf(self.v);
         Self {
             v: norm_cdf(self.v),
@@ -483,6 +534,9 @@ impl<T: Real> Jet2<T> {
 
     #[inline]
     fn norm_pdf(self) -> Self {
+        if self.v.val().abs() > 40. {
+            return Self::zero();
+        }
         let p = norm_pdf(self.v);
         Self {
             v: p,
@@ -596,10 +650,9 @@ impl<T: Real> std::ops::Div for Jet2<T> {
     type Output = Self;
     #[inline]
     fn div(self, rhs: Self) -> Self {
-        let inv = T::one() / rhs.v;
-        let q = self.v * inv;
-        let q1 = (self.d1 - q * rhs.d1) * inv;
-        let q2 = (self.d2 - q1 * rhs.d1 * T::from_f64(2.0) - q * rhs.d2) * inv;
+        let q = self.v / rhs.v;
+        let q1 = (self.d1 - q * rhs.d1) / rhs.v;
+        let q2 = (self.d2 - q1 * rhs.d1 * 2. - q * rhs.d2) / rhs.v;
         Self {
             v: q,
             d1: q1,
@@ -608,8 +661,6 @@ impl<T: Real> std::ops::Div for Jet2<T> {
     }
 }
 
-const TARF_VAR_ZERO_TOL: f64 = 1e-24;
-const TARF_SIG_ZERO_TOL: f64 = 1e-12;
 const SMOOTH_EPS_EXACT_MIN: f64 = 1e-50;
 const TARF_Z_CUTOFF: f64 = 8.0;
 const TARF_MAX_GL_PANEL: f64 = 4.0;
@@ -619,57 +670,6 @@ const TARF_DP_NU: usize = 33;
 static GH16: LazyLock<GaussianQuadratureRule> = LazyLock::new(|| {
     probabilist_gauss_hermite(16).expect("fixed 16-point probabilist Gauss-Hermite rule")
 });
-
-#[inline]
-fn smooth_pos_t<T: Real>(x: T, eps: f64) -> T {
-    let xv = x.val();
-    let scale = xv.abs().max(1.0);
-    if eps <= 0.0 || eps < SMOOTH_EPS_EXACT_MIN * scale {
-        return if xv > 0.0 {
-            x
-        } else if xv < 0.0 {
-            T::zero()
-        } else {
-            x * T::from_f64(0.5)
-        };
-    }
-    let c = xv.abs().max(eps);
-    let inv_c = 1.0 / c;
-    let xs = x * T::from_f64(inv_c);
-    let es = eps * inv_c;
-    let es2 = T::from_f64(es * es);
-    let rs = (xs * xs + es2).sqrt();
-    if xv >= 0.0 {
-        (xs + rs) * T::from_f64(0.5 * c)
-    } else {
-        (es2 / ((rs - xs) * T::from_f64(2.0))) * T::from_f64(c)
-    }
-}
-
-#[inline]
-fn smooth_heaviside_left_c2_t<T: Real>(x: T, threshold: T, half_width: f64) -> T {
-    let diff = x - threshold;
-    let dv = diff.val();
-    if dv >= 0.0 {
-        return T::one();
-    }
-    let scale = x.val().abs().max(threshold.val().abs()).max(1.0);
-    if half_width <= 0.0 || half_width < SMOOTH_EPS_EXACT_MIN * scale || dv * 0.5 <= -half_width {
-        return T::zero();
-    }
-    let u = diff * T::from_f64(1.0 / half_width) + T::one();
-    if u.val() <= -1.0 {
-        T::zero()
-    } else if u.val() >= 1.0 {
-        T::one()
-    } else {
-        let u2 = u * u;
-        let u3 = u2 * u;
-        let u5 = u3 * u2;
-        T::from_f64(0.5) + u * T::from_f64(15.0 / 16.0) - u3 * T::from_f64(5.0 / 8.0)
-            + u5 * T::from_f64(3.0 / 16.0)
-    }
-}
 
 #[inline]
 fn cdf_diff_t<T: Real>(lo: Option<T>, hi: Option<T>) -> T {
@@ -695,10 +695,71 @@ fn cdf_diff_jet2<T: Real>(lo: Option<Jet2<T>>, hi: Option<Jet2<T>>) -> Jet2<T> {
     }
 }
 
+// Probability and E[(S/K-1) 1{lo < log(S/K) < hi}]. In narrow
+// intervals integrate the excess directly, avoiding a subtraction of cash legs.
+fn small_log_moments<T: Real>(
+    mean: Jet2<T>,
+    sig: T,
+    lo: Option<Jet2<T>>,
+    hi: Option<Jet2<T>>,
+) -> Option<(Jet2<T>, Jet2<T>)> {
+    if let (Some(a), Some(b)) = (lo, hi)
+        && b.v.val() - a.v.val() <= 0.1 * sig.val()
+    {
+        let w = b - a;
+        let gl = gauss_legendre(8);
+        let mut p = Jet2::zero();
+        let mut gain = Jet2::zero();
+        for (&node, &weight) in gl.nodes().iter().zip(gl.weights()) {
+            let y = a + w.scale(0.5 * (node + 1.));
+            let z = (y - mean) / Jet2::constant(sig);
+            let d = z.norm_pdf().scale(0.5 * weight);
+            p = p + d;
+            gain = gain + d * y.exp_m1();
+        }
+        let scaled = w / Jet2::constant(sig);
+        return Some((p * scaled, gain * scaled));
+    }
+    if sig.val() > 1e-4 {
+        return None;
+    }
+    let to_z = |y| (y - mean) / Jet2::constant(sig);
+    let (a, b) = (lo.map(to_z), hi.map(to_z));
+    let p = cdf_diff_jet2(a, b);
+    // Difference between the share and cash measures over a short shift.
+    // Midpoint integration with the normal-density curvature correction.
+    let shifted_pdf = |z: Option<Jet2<T>>| {
+        let Some(z) = z else {
+            return Jet2::zero();
+        };
+        if z.v.val().abs() > 40. {
+            return Jet2::zero();
+        }
+        let u = z - Jet2::constant(sig * 0.5);
+        u.norm_pdf() * (Jet2::one() + (u * u - Jet2::one()).mul_scalar(sig * sig / 24.))
+    };
+    let shift = (shifted_pdf(a) - shifted_pdf(b)).mul_scalar(sig);
+    let excess = (mean + Jet2::constant(sig * sig * 0.5)).exp_m1();
+    Some((p, excess * p + (excess + Jet2::one()) * shift))
+}
+
 #[inline]
-fn lognormal_moments_t<T: Real>(mean: T, sig: T, lo: Option<T>, hi: Option<T>) -> (T, T) {
+pub(super) fn lognormal_moments_t<T: Real>(
+    mean: T,
+    sig: T,
+    lo: Option<T>,
+    hi: Option<T>,
+) -> (T, T) {
     if lo.zip(hi).is_some_and(|(a, b)| b.val() <= a.val()) {
         return (T::zero(), T::zero());
+    }
+    if let Some((p, x)) = small_log_moments(
+        Jet2::constant(mean),
+        sig,
+        lo.map(Jet2::constant),
+        hi.map(Jet2::constant),
+    ) {
+        return (p.v, x.v);
     }
     let inv_s = T::one() / sig;
     let sig_sq = sig * sig;
@@ -712,7 +773,7 @@ fn lognormal_moments_t<T: Real>(mean: T, sig: T, lo: Option<T>, hi: Option<T>) -
             lo.map(|v| (v - mean_shift) * inv_s),
             hi.map(|v| (v - mean_shift) * inv_s),
         );
-    (prob, exp_s)
+    (prob, exp_s - prob)
 }
 
 #[inline]
@@ -724,6 +785,9 @@ fn lognormal_moments_jet2<T: Real>(
 ) -> (Jet2<T>, Jet2<T>) {
     if lo.zip(hi).is_some_and(|(a, b)| b.v.val() <= a.v.val()) {
         return (Jet2::zero(), Jet2::zero());
+    }
+    if let Some(result) = small_log_moments(mean, sig, lo, hi) {
+        return result;
     }
     let inv_s = T::one() / sig;
     let sig_sq = sig * sig;
@@ -738,65 +802,130 @@ fn lognormal_moments_jet2<T: Real>(
             lo.map(|v| (v - mean_shift).mul_scalar(inv_s)),
             hi.map(|v| (v - mean_shift).mul_scalar(inv_s)),
         );
-    (prob, exp_s)
+    (prob, exp_s - prob)
 }
 
-#[inline]
-fn jet_call_prob<T: Real>(
-    fwd: Jet2<T>,
-    level: Jet2<T>,
-    sigma_t: Jet2<T>,
-    half_w: Jet2<T>,
-) -> (Jet2<T>, Jet2<T>) {
-    let d1_val = ((fwd.v.val() / level.v.val()).ln() + half_w.v.val()) / sigma_t.v.val();
-    let d2_val = d1_val - sigma_t.v.val();
-    if d1_val > 40.0 && d2_val > 40.0 {
-        return (fwd - level, Jet2::one());
-    }
-    if d1_val < -40.0 && d2_val < -40.0 {
-        return (Jet2::zero(), Jet2::zero());
-    }
-    let d1 = ((fwd / level).ln() + half_w) / sigma_t;
-    let d2 = d1 - sigma_t;
-    let n2 = d2.norm_cdf();
-    (fwd * d1.norm_cdf() - level * n2, n2)
+#[derive(Clone, Copy)]
+struct FixingCut<T: Real> {
+    strike: T,
+    gap: T,
+    d2: T,
 }
 
-#[inline]
-fn jet_put_prob<T: Real>(
-    fwd: Jet2<T>,
-    level: Jet2<T>,
-    sigma_t: Jet2<T>,
-    half_w: Jet2<T>,
-) -> (Jet2<T>, Jet2<T>) {
-    let d1_val = ((fwd.v.val() / level.v.val()).ln() + half_w.v.val()) / sigma_t.v.val();
-    let d2_val = d1_val - sigma_t.v.val();
-    if d1_val > 40.0 && d2_val > 40.0 {
-        return (Jet2::zero(), Jet2::zero());
-    }
-    if d1_val < -40.0 && d2_val < -40.0 {
-        return (level - fwd, Jet2::one());
-    }
-    let d1 = ((fwd / level).ln() + half_w) / sigma_t;
-    let d2 = d1 - sigma_t;
-    let n_m2 = (-d2).norm_cdf();
-    (level * n_m2 - fwd * (-d1).norm_cdf(), n_m2)
+struct LognormalFixing<T: Real> {
+    spot: T,
+    carry: T,
+    forward: T,
+    sigma: T,
 }
 
-#[inline]
-fn jet_prob_between<T: Real>(
-    fwd: Jet2<T>,
-    lower: Jet2<T>,
-    upper: Jet2<T>,
-    sigma_t: Jet2<T>,
-    half_w: Jet2<T>,
-) -> Jet2<T> {
-    if upper.v.val() <= lower.v.val() {
-        return Jet2::zero();
+impl<T: Real> LognormalFixing<T> {
+    fn new(spot: T, carry: T, sigma: T) -> Self {
+        Self {
+            spot,
+            carry,
+            forward: spot * carry,
+            sigma,
+        }
     }
-    let z_lo = ((lower / fwd).ln() + half_w) / sigma_t;
-    let z_hi = ((upper / fwd).ln() + half_w) / sigma_t;
-    cdf_diff_jet2(Some(z_lo), Some(z_hi))
+    fn cut(&self, base: T, extra: T) -> FixingCut<T> {
+        let strike = base + extra;
+        let gap = (self.forward - base) - extra;
+        let log = if gap.val().abs() <= 0.5 * strike.val() {
+            (gap / strike).ln_1p()
+        } else {
+            ql_math::scaled_math::log_ratio(self.forward, strike)
+        };
+        FixingCut {
+            strike,
+            gap,
+            d2: log / self.sigma - self.sigma * 0.5,
+        }
+    }
+    fn option(&self, cut: FixingCut<T>, call: bool) -> Jet2<T> {
+        let v = black76_with_difference(
+            self.forward,
+            cut.strike,
+            cut.gap,
+            self.sigma,
+            T::one(),
+            call,
+        );
+        let d1 = cut.d2 + self.sigma;
+        let sign = if call { 1. } else { -1. };
+        let delta = norm_cdf(d1 * sign) * (self.carry * sign);
+        let gamma = self.carry * norm_pdf(d1) / self.sigma / self.spot;
+        Jet2 {
+            v,
+            d1: delta,
+            d2: gamma,
+        }
+    }
+    fn digital(&self, cut: FixingCut<T>, above: bool, cash: T) -> Jet2<T> {
+        let sign = if above { 1. } else { -1. };
+        let v = norm_cdf(cut.d2 * sign) * cash;
+        if cut.d2.val().abs() > 40. {
+            return Jet2::constant(v);
+        }
+        let d1 = norm_pdf(cut.d2) * sign * cash / self.sigma / self.spot;
+        let d2 = -d1 * (cut.d2 / self.sigma + 1.) / self.spot;
+        Jet2 { v, d1, d2 }
+    }
+    fn between(&self, u: FixingCut<T>, b: Option<FixingCut<T>>, cash: T) -> Jet2<T> {
+        match b {
+            Some(b) if b.strike.val() <= u.strike.val() => Jet2::zero(),
+            Some(b) if u.d2.val() > 0. => {
+                self.digital(b, false, cash) - self.digital(u, false, cash)
+            }
+            Some(b) => self.digital(u, true, cash) - self.digital(b, true, cash),
+            None => self.digital(u, true, cash),
+        }
+    }
+
+    // Receive the gain between K and U, then its cap U-K up to the barrier.
+    // Taking the barrier at U gives the zero-knockout payoff.
+    fn bounded_gain(
+        &self,
+        k: FixingCut<T>,
+        u: FixingCut<T>,
+        width: T,
+        barrier: Option<FixingCut<T>>,
+    ) -> Jet2<T> {
+        let rel = width / k.strike;
+        if rel.val() <= 0.05 && rel.val() <= self.sigma.val() * 0.1 {
+            // The interval is narrow even in standard deviations. Integrate
+            // against its lognormal density before K + width rounds to K.
+            let mut out = self.between(u, barrier, width);
+            let gl = gauss_legendre(8);
+            for (&node, &weight) in gl.nodes().iter().zip(gl.weights()) {
+                let x = (node + 1.) * 0.5;
+                let z = k.d2 - (rel * x).ln_1p() / self.sigma;
+                if z.val().abs() > 40. {
+                    continue;
+                }
+                let value = (rel / self.sigma) / (rel * x + 1.)
+                    * norm_pdf(z)
+                    * (width * (x * weight * 0.5));
+                let slope = value / self.sigma / self.spot;
+                out.v += value;
+                out.d1 -= slope * z;
+                out.d2 += slope * (z * (z + self.sigma) - 1.) / self.sigma / self.spot;
+            }
+            return out;
+        }
+        // On the ITM side put parity removes the common forward.
+        if self.forward.val() > u.strike.val() {
+            let below = barrier
+                .map(|b| self.digital(b, false, width))
+                .unwrap_or_else(|| Jet2::constant(width));
+            self.option(k, false) - self.option(u, false) + below
+        } else {
+            let above = barrier
+                .map(|b| self.digital(b, true, width))
+                .unwrap_or_else(Jet2::zero);
+            self.option(k, true) - self.option(u, true) - above
+        }
+    }
 }
 
 fn integrated_lsv_variance<T: Real>(times: &[T], slice_vars: &[T], tm: f64) -> T {
@@ -838,13 +967,12 @@ fn integrated_lsv_variance<T: Real>(times: &[T], slice_vars: &[T], tm: f64) -> T
 }
 
 struct Spline1D {
-    offs: Vec<f64>,
-    h: Vec<f64>,
+    n: usize,
+    h: f64,
     cp: Vec<f64>,
-    id: Vec<f64>,
 }
 
-enum XLoc<T: Real> {
+enum XLoc<T: Copy> {
     Left {
         dy: T,
     },
@@ -858,50 +986,42 @@ enum XLoc<T: Real> {
     },
 }
 
-enum XLocJet2<T: Real> {
-    Left {
-        dy: Jet2<T>,
-    },
-    Right {
-        dy: Jet2<T>,
-    },
-    Interior {
-        i: usize,
-        w_sp: [Jet2<T>; 4],
-        w_hm: [Jet2<T>; 4],
-    },
+type XLocJet2<T> = XLoc<Jet2<T>>;
+
+fn same_nonzero_sign(a: f64, b: f64) -> bool {
+    a > 0. && b > 0. || a < 0. && b < 0.
 }
 
 #[inline]
 fn pchip_slope_t<T: Real>(fm: T, f0: T, fp: T, hl: f64, hr: f64) -> T {
     let sl = (f0 - fm) * T::from_f64(1.0 / hl);
     let sr = (fp - f0) * T::from_f64(1.0 / hr);
-    if sl.val() * sr.val() <= 0.0 {
+    if !same_nonzero_sign(sl.val(), sr.val()) {
         return T::zero();
     }
-    let w1 = T::from_f64(2.0 * hr + hl);
-    let w2 = T::from_f64(hr + 2.0 * hl);
-    let den = w1 * sr + w2 * sl;
-    if den.val().abs() <= 1e-140 {
-        T::zero()
+    let (a, b, ha, hb) = if sl.val().abs() <= sr.val().abs() {
+        (sl, sr, hl, hr)
     } else {
-        (T::from_f64(3.0 * (hl + hr)) * sl * sr) / den
-    }
+        (sr, sl, hr, hl)
+    };
+    let w = (2. * hb + ha) / (3. * (ha + hb));
+    a / ((a / b) * (1. - w) + w)
 }
 
 #[inline]
 fn pchip_slope_jet2<T: Real>(fm: Jet2<T>, f0: Jet2<T>, fp: Jet2<T>, hl: f64, hr: f64) -> Jet2<T> {
     let sl = (f0 - fm).scale(1.0 / hl);
     let sr = (fp - f0).scale(1.0 / hr);
-    if sl.v.val() * sr.v.val() <= 0.0 {
+    if !same_nonzero_sign(sl.v.val(), sr.v.val()) {
         return Jet2::zero();
     }
-    let den = sr.scale(2.0 * hr + hl) + sl.scale(hr + 2.0 * hl);
-    if den.v.val().abs() <= 1e-140 {
-        Jet2::zero()
+    let (a, b, ha, hb) = if sl.v.val().abs() <= sr.v.val().abs() {
+        (sl, sr, hl, hr)
     } else {
-        (sl * sr).scale(3.0 * (hl + hr)) / den
-    }
+        (sr, sl, hr, hl)
+    };
+    let w = (2. * hb + ha) / (3. * (ha + hb));
+    a / ((a / b).scale(1. - w) + Jet2::constant(T::from_f64(w)))
 }
 
 #[inline]
@@ -909,7 +1029,7 @@ fn hyman_slope_t<T: Real>(vm2: T, vm1: T, v0: T, vp1: T, vp2: T, h: f64) -> T {
     let inv_h = T::from_f64(1.0 / h);
     let sl = (v0 - vm1) * inv_h;
     let sr = (vp1 - v0) * inv_h;
-    if sl.val() * sr.val() <= 0.0 {
+    if !same_nonzero_sign(sl.val(), sr.val()) {
         return T::zero();
     }
     let d4 = ((vp1 - vm1) * T::from_f64(8.0) - (vp2 - vm2)) * T::from_f64(1.0 / (12.0 * h));
@@ -939,7 +1059,7 @@ fn hyman_slope_jet2<T: Real>(
 ) -> Jet2<T> {
     let sl = (v0 - vm1).scale(1.0 / h);
     let sr = (vp1 - v0).scale(1.0 / h);
-    if sl.v.val() * sr.v.val() <= 0.0 {
+    if !same_nonzero_sign(sl.v.val(), sr.v.val()) {
         return Jet2::zero();
     }
     let d4 = ((vp1 - vm1).scale(8.0) - (vp2 - vm2)).scale(1.0 / (12.0 * h));
@@ -983,73 +1103,55 @@ fn compute_uniform_monotone_slopes<T: Real>(h: f64, v: &[T], out: &mut [T]) {
 }
 
 impl Spline1D {
-    fn new(offs: Vec<f64>) -> Self {
-        let h: Vec<f64> = offs.windows(2).map(|w| w[1] - w[0]).collect();
-        let m = offs.len().saturating_sub(2);
-        let mut cp = vec![0.0; m];
-        let mut id = vec![0.0; m];
-        for k in 0..m {
-            let b = 2.0 * (h[k] + h[k + 1]);
-            id[k] = 1.0 / if k == 0 { b } else { b - h[k] * cp[k - 1] };
-            if k + 1 < m {
-                cp[k] = h[k + 1] * id[k];
-            }
+    fn new(n: usize, h: f64) -> Self {
+        let mut cp = Vec::with_capacity(n - 2);
+        let mut prev = 0.;
+        for _ in 1..n - 1 {
+            prev = 1. / (4. - prev);
+            cp.push(prev);
         }
-        Self { offs, h, cp, id }
+        Self { n, h, cp }
     }
 
+    // Uniform natural cubic. Solve for h times the second derivative
+    // so the evaluation weights never have to square a short mesh step.
     fn solve_m<T: Real>(&self, v: &[T], out: &mut [T]) {
-        let n = self.offs.len();
         out[0] = T::zero();
-        out[n - 1] = T::zero();
-        let m = n.saturating_sub(2);
-        for k in 0..m {
+        out[self.n - 1] = T::zero();
+        let inv = 1. / self.h;
+        for (k, &c) in self.cp.iter().enumerate() {
             let i = k + 1;
-            let rhs = ((v[i + 1] - v[i]) * T::from_f64(1.0 / self.h[i])
-                - (v[i] - v[i - 1]) * T::from_f64(1.0 / self.h[i - 1]))
-                * T::from_f64(6.0);
-            let num = if k == 0 {
-                rhs
-            } else {
-                rhs - out[i - 1] * T::from_f64(self.h[i - 1])
-            };
-            out[i] = num * T::from_f64(self.id[k]);
+            let rhs = ((v[i + 1] - v[i]) * inv - (v[i] - v[i - 1]) * inv) * 6.;
+            out[i] = (rhs - out[i - 1]) * c;
         }
-        for k in (0..m.saturating_sub(1)).rev() {
-            let delta = out[k + 2] * T::from_f64(self.cp[k]);
-            out[k + 1] -= delta;
+        for k in (0..self.cp.len() - 1).rev() {
+            out[k + 1] -= out[k + 2] * self.cp[k];
         }
     }
 
     fn compute_pchip_slopes<T: Real>(&self, v: &[T], out: &mut [T]) {
-        compute_uniform_monotone_slopes(self.h[0], v, out);
+        compute_uniform_monotone_slopes(self.h, v, out);
     }
 
     #[inline]
     fn locate<T: Real>(&self, org: f64, y: T) -> XLoc<T> {
         let s = y - T::from_f64(org);
-        let last = self.offs.len() - 1;
+        let last = self.n - 1;
         let sv = s.val();
-        if sv <= self.offs[0] {
-            XLoc::Left {
-                dy: s - T::from_f64(self.offs[0]),
-            }
-        } else if sv >= self.offs[last] {
+        if sv <= 0.0 {
+            XLoc::Left { dy: s }
+        } else if sv >= last as f64 * self.h {
             XLoc::Right {
-                dy: s - T::from_f64(self.offs[last]),
+                dy: s - T::from_f64(last as f64 * self.h),
             }
         } else {
-            let i = self
-                .offs
-                .partition_point(|&o| o <= sv)
-                .saturating_sub(1)
-                .min(last - 1);
-            let hi = self.h[i];
-            let b = (s - T::from_f64(self.offs[i])) * T::from_f64(1.0 / hi);
+            let i = ((sv / self.h) as usize).min(last - 1);
+            let hi = self.h;
+            let b = (s - T::from_f64(i as f64 * self.h)) * T::from_f64(1.0 / hi);
             let a = T::one() - b;
             let b2 = b * b;
             let b3 = b2 * b;
-            let c = T::from_f64(hi * hi / 6.0);
+            let c = T::from_f64(hi / 6.0);
             let w_sp = [a, b, (a * a * a - a) * c, (b3 - b) * c];
             let h01 = T::from_f64(3.0) * b2 - T::from_f64(2.0) * b3;
             let h00 = T::one() - h01;
@@ -1066,28 +1168,22 @@ impl Spline1D {
     #[inline]
     fn locate_jet2<T: Real>(&self, org: f64, y: Jet2<T>) -> XLocJet2<T> {
         let s = y - Jet2::constant(T::from_f64(org));
-        let last = self.offs.len() - 1;
+        let last = self.n - 1;
         let sv = s.v.val();
-        if sv <= self.offs[0] {
-            XLocJet2::Left {
-                dy: s - Jet2::constant(T::from_f64(self.offs[0])),
-            }
-        } else if sv >= self.offs[last] {
+        if sv <= 0.0 {
+            XLocJet2::Left { dy: s }
+        } else if sv >= last as f64 * self.h {
             XLocJet2::Right {
-                dy: s - Jet2::constant(T::from_f64(self.offs[last])),
+                dy: s - Jet2::constant(T::from_f64(last as f64 * self.h)),
             }
         } else {
-            let i = self
-                .offs
-                .partition_point(|&o| o <= sv)
-                .saturating_sub(1)
-                .min(last - 1);
-            let hi = self.h[i];
-            let b = (s - Jet2::constant(T::from_f64(self.offs[i]))).scale(1.0 / hi);
+            let i = ((sv / self.h) as usize).min(last - 1);
+            let hi = self.h;
+            let b = (s - Jet2::constant(T::from_f64(i as f64 * self.h))).scale(1.0 / hi);
             let a = Jet2::one() - b;
             let b2 = b * b;
             let b3 = b2 * b;
-            let c = hi * hi / 6.0;
+            let c = hi / 6.0;
             let w_sp = [a, b, (a * a * a - a).scale(c), (b3 - b).scale(c)];
             let h01 = b2.scale(3.0) - b3.scale(2.0);
             let h00 = Jet2::one() - h01;
@@ -1206,7 +1302,7 @@ impl<T: Real> SurfaceGrid<T> {
         exp_right: bool,
         monotone_x: bool,
     ) -> Self {
-        let nx = xg.offs.len();
+        let nx = xg.n;
         let mut mx = vec![T::zero(); nx * nu];
         let mut col_v = vec![T::zero(); nx];
         let mut col_m = vec![T::zero(); nx];
@@ -1278,14 +1374,14 @@ impl<T: Real> SurfaceGrid<T> {
                 let sl = if self.monotone_x {
                     self.mx[k]
                 } else {
-                    let h0 = xg.h[0];
+                    let h0 = xg.h;
                     (self.vals[nu + k] - vb) * T::from_f64(1.0 / h0)
-                        - self.mx[nu + k] * T::from_f64(h0 / 6.0)
+                        - self.mx[nu + k] * T::from_f64(1. / 6.0)
                 };
-                vb + sl * (dy.exp() - T::one())
+                vb + sl * dy.exp_m1()
             }
             XLoc::Right { dy } => {
-                let l = xg.offs.len() - 1;
+                let l = xg.n - 1;
                 let vb = self.vals[l * nu + k];
                 if !self.exp_right {
                     return vb;
@@ -1293,11 +1389,11 @@ impl<T: Real> SurfaceGrid<T> {
                 let sl = if self.monotone_x {
                     self.mx[l * nu + k]
                 } else {
-                    let hl = xg.h[l - 1];
+                    let hl = xg.h;
                     (vb - self.vals[(l - 1) * nu + k]) * T::from_f64(1.0 / hl)
-                        + self.mx[(l - 1) * nu + k] * T::from_f64(hl / 6.0)
+                        + self.mx[(l - 1) * nu + k] * T::from_f64(1. / 6.0)
                 };
-                vb + sl * (dy.exp() - T::one())
+                vb + sl * dy.exp_m1()
             }
         }
     }
@@ -1328,10 +1424,10 @@ impl<T: Real> SurfaceGrid<T> {
     #[inline]
     fn eval_2d(&self, xg: &Spline1D, loc: &XLoc<T>, ku: usize, wu: &[T; 4], nu: usize) -> T {
         if self.monotone_x {
-            let nx = xg.offs.len();
+            let nx = xg.n;
             return match *loc {
                 XLoc::Interior { i, w_hm, .. } => {
-                    let h = xg.h[0];
+                    let h = xg.h;
                     let v0 = self.val_u(i, ku, wu, nu);
                     let v1 = self.val_u(i + 1, ku, wu, nu);
                     let vm1 = if i >= 1 {
@@ -1368,8 +1464,8 @@ impl<T: Real> SurfaceGrid<T> {
                         return vb;
                     }
                     let v1 = self.val_u(1, ku, wu, nu);
-                    let sl = (v1 - vb) * T::from_f64(1.0 / xg.h[0]);
-                    vb + sl * (dy.exp() - T::one())
+                    let sl = (v1 - vb) * T::from_f64(1.0 / xg.h);
+                    vb + sl * dy.exp_m1()
                 }
                 XLoc::Right { dy } => {
                     let l = nx - 1;
@@ -1378,8 +1474,8 @@ impl<T: Real> SurfaceGrid<T> {
                         return vb;
                     }
                     let vp = self.val_u(l - 1, ku, wu, nu);
-                    let sl = (vb - vp) * T::from_f64(1.0 / xg.h[l - 1]);
-                    vb + sl * (dy.exp() - T::one())
+                    let sl = (vb - vp) * T::from_f64(1.0 / xg.h);
+                    vb + sl * dy.exp_m1()
                 }
             };
         }
@@ -1395,20 +1491,20 @@ impl<T: Real> SurfaceGrid<T> {
                     return vb;
                 }
                 let (v1, m1) = self.row_u(1, ku, wu, nu);
-                let h0 = xg.h[0];
-                let sl = (v1 - vb) * T::from_f64(1.0 / h0) - m1 * T::from_f64(h0 / 6.0);
-                vb + sl * (dy.exp() - T::one())
+                let h0 = xg.h;
+                let sl = (v1 - vb) * T::from_f64(1.0 / h0) - m1 * T::from_f64(1. / 6.0);
+                vb + sl * dy.exp_m1()
             }
             XLoc::Right { dy } => {
-                let l = xg.offs.len() - 1;
+                let l = xg.n - 1;
                 let (vb, _) = self.row_u(l, ku, wu, nu);
                 if !self.exp_right {
                     return vb;
                 }
                 let (vp, mp) = self.row_u(l - 1, ku, wu, nu);
-                let hl = xg.h[l - 1];
-                let sl = (vb - vp) * T::from_f64(1.0 / hl) + mp * T::from_f64(hl / 6.0);
-                vb + sl * (dy.exp() - T::one())
+                let hl = xg.h;
+                let sl = (vb - vp) * T::from_f64(1.0 / hl) + mp * T::from_f64(1. / 6.0);
+                vb + sl * dy.exp_m1()
             }
         }
     }
@@ -1433,14 +1529,14 @@ impl<T: Real> SurfaceGrid<T> {
                 let sl = if self.monotone_x {
                     self.mx[k]
                 } else {
-                    let h0 = xg.h[0];
+                    let h0 = xg.h;
                     (self.vals[nu + k] - self.vals[k]) * T::from_f64(1.0 / h0)
-                        - self.mx[nu + k] * T::from_f64(h0 / 6.0)
+                        - self.mx[nu + k] * T::from_f64(1. / 6.0)
                 };
-                vb + (dy.exp() - Jet2::one()).mul_scalar(sl)
+                vb + dy.exp_m1().mul_scalar(sl)
             }
             XLocJet2::Right { dy } => {
-                let l = xg.offs.len() - 1;
+                let l = xg.n - 1;
                 let vb = Jet2::constant(self.vals[l * nu + k]);
                 if !self.exp_right {
                     return vb;
@@ -1448,11 +1544,11 @@ impl<T: Real> SurfaceGrid<T> {
                 let sl = if self.monotone_x {
                     self.mx[l * nu + k]
                 } else {
-                    let hl = xg.h[l - 1];
+                    let hl = xg.h;
                     (self.vals[l * nu + k] - self.vals[(l - 1) * nu + k]) * T::from_f64(1.0 / hl)
-                        + self.mx[(l - 1) * nu + k] * T::from_f64(hl / 6.0)
+                        + self.mx[(l - 1) * nu + k] * T::from_f64(1. / 6.0)
                 };
-                vb + (dy.exp() - Jet2::one()).mul_scalar(sl)
+                vb + dy.exp_m1().mul_scalar(sl)
             }
         }
     }
@@ -1496,10 +1592,10 @@ impl<T: Real> SurfaceGrid<T> {
         nu: usize,
     ) -> Jet2<T> {
         if self.monotone_x {
-            let nx = xg.offs.len();
+            let nx = xg.n;
             return match *loc {
                 XLocJet2::Interior { i, w_hm, .. } => {
-                    let h = xg.h[0];
+                    let h = xg.h;
                     let v0 = self.val_u_jet2(i, ku, wu, nu);
                     let v1 = self.val_u_jet2(i + 1, ku, wu, nu);
                     let vm1 = if i >= 1 {
@@ -1536,8 +1632,8 @@ impl<T: Real> SurfaceGrid<T> {
                         return vb;
                     }
                     let v1 = self.val_u_jet2(1, ku, wu, nu);
-                    let sl = (v1 - vb).scale(1.0 / xg.h[0]);
-                    vb + sl * (dy.exp() - Jet2::one())
+                    let sl = (v1 - vb).scale(1.0 / xg.h);
+                    vb + sl * dy.exp_m1()
                 }
                 XLocJet2::Right { dy } => {
                     let l = nx - 1;
@@ -1546,8 +1642,8 @@ impl<T: Real> SurfaceGrid<T> {
                         return vb;
                     }
                     let vp = self.val_u_jet2(l - 1, ku, wu, nu);
-                    let sl = (vb - vp).scale(1.0 / xg.h[l - 1]);
-                    vb + sl * (dy.exp() - Jet2::one())
+                    let sl = (vb - vp).scale(1.0 / xg.h);
+                    vb + sl * dy.exp_m1()
                 }
             };
         }
@@ -1563,20 +1659,20 @@ impl<T: Real> SurfaceGrid<T> {
                     return vb;
                 }
                 let (v1, m1) = self.row_u_jet2(1, ku, wu, nu);
-                let h0 = xg.h[0];
-                let sl = (v1 - vb).scale(1.0 / h0) - m1.scale(h0 / 6.0);
-                vb + sl * (dy.exp() - Jet2::one())
+                let h0 = xg.h;
+                let sl = (v1 - vb).scale(1.0 / h0) - m1.scale(1. / 6.0);
+                vb + sl * dy.exp_m1()
             }
             XLocJet2::Right { dy } => {
-                let l = xg.offs.len() - 1;
+                let l = xg.n - 1;
                 let (vb, _) = self.row_u_jet2(l, ku, wu, nu);
                 if !self.exp_right {
                     return vb;
                 }
                 let (vp, mp) = self.row_u_jet2(l - 1, ku, wu, nu);
-                let hl = xg.h[l - 1];
-                let sl = (vb - vp).scale(1.0 / hl) + mp.scale(hl / 6.0);
-                vb + sl * (dy.exp() - Jet2::one())
+                let hl = xg.h;
+                let sl = (vb - vp).scale(1.0 / hl) + mp.scale(1. / 6.0);
+                vb + sl * dy.exp_m1()
             }
         }
     }
@@ -1734,6 +1830,7 @@ struct TarfStep<T: Real> {
     t_m: f64,
     mu: T,
     sig: T,
+    total_sig: T,
     df: T,
 }
 
@@ -1753,163 +1850,148 @@ struct TarfRawOut<T: Real> {
 
 fn price_single_fixing_tarf<T: Real>(
     spec: &FxExactTarfScheduleSpec<T>,
-    tm: f64,
-    tm_settle: f64,
-    w1: T,
+    step: &TarfStep<T>,
 ) -> TarfRawOut<T> {
-    let spot_j = Jet2::variable(spec.spot);
-    let strike_j = Jet2::constant(spec.strike);
-    let cap_j = Jet2::constant(spec.target_cap);
-    let downside_j = Jet2::constant(spec.downside_leverage);
-    let barrier_j = spec.knockout_barrier.map(Jet2::constant);
-    let carry = ((spec.domestic_rate - spec.foreign_rate) * T::from_f64(tm)).exp();
-    let df = (-spec.domestic_rate * T::from_f64(tm_settle)).exp();
-    let fwd = spot_j.mul_scalar(carry);
-    let cap_level = strike_j + cap_j;
-
-    let (gain, loss, p_ko_bar, p_ko_cap) = if w1.val() <= TARF_VAR_ZERO_TOL {
-        let eps = spec.smoothing_eps;
-        let p_bar = barrier_j
-            .map(|b| fwd.smooth_heaviside_left_c2(b, eps))
-            .unwrap_or_else(Jet2::zero);
-        let surv_bar = Jet2::one() - p_bar;
-        let raw_gain = (fwd - strike_j).smooth_pos(eps);
-        let raw_loss = (strike_j - fwd).smooth_pos(eps) * downside_j;
-        let h_cap = fwd.smooth_heaviside_left_c2(cap_level, eps);
-        let gain = match spec.redemption_style {
-            TargetRedemptionStyle::FullCoupon => raw_gain * surv_bar,
-            TargetRedemptionStyle::ExactCap => {
-                if cap_j.v.val() <= 0.0 {
-                    h_cap * cap_j * surv_bar
-                } else {
-                    ((Jet2::one() - h_cap) * raw_gain + h_cap * cap_j) * surv_bar
-                }
-            }
-            TargetRedemptionStyle::ZeroKnockout => raw_gain * (Jet2::one() - h_cap) * surv_bar,
-        };
-        let loss = raw_loss * surv_bar;
-        let p_cap = h_cap * surv_bar;
-        (gain, loss, p_bar, p_cap)
+    let (tm, sigma, df) = (step.t_m, step.sig, step.df);
+    let carry = ((spec.domestic_rate - spec.foreign_rate) * tm).exp();
+    let f = LognormalFixing::new(spec.spot, carry, sigma);
+    let k = f.cut(spec.strike, T::zero());
+    let u = f.cut(spec.strike, spec.target_cap);
+    let barrier = spec.knockout_barrier.map(|b| f.cut(b, T::zero()));
+    let p_bar = barrier.map(|b| norm_cdf(b.d2)).unwrap_or_else(T::zero);
+    let (gain, loss, reach) = if let Some(b) = barrier
+        && b.strike.val() <= spec.strike.val()
+    {
+        (
+            Jet2::zero(),
+            f.option(b, false) + f.digital(b, false, spec.strike - b.strike),
+            T::zero(),
+        )
     } else {
-        let sigma_t = Jet2::constant(w1.sqrt());
-        let half_w = Jet2::constant(w1 * T::from_f64(0.5));
-        match barrier_j {
-            None => {
-                let (call_k, _) = jet_call_prob(fwd, strike_j, sigma_t, half_w);
-                let (put_k, _) = jet_put_prob(fwd, strike_j, sigma_t, half_w);
-                let (call_cap, p_cap) = jet_call_prob(fwd, cap_level, sigma_t, half_w);
-                let gain = match spec.redemption_style {
-                    TargetRedemptionStyle::FullCoupon => call_k,
-                    TargetRedemptionStyle::ExactCap => call_k - call_cap,
-                    TargetRedemptionStyle::ZeroKnockout => call_k - call_cap - cap_j * p_cap,
-                };
-                (gain, put_k * downside_j, Jet2::zero(), p_cap)
+        let reached = f.between(u, barrier, T::one()).v;
+        let gain = match barrier {
+            Some(b)
+                if b.strike.val() <= u.strike.val()
+                    || spec.redemption_style == TargetRedemptionStyle::FullCoupon =>
+            {
+                f.bounded_gain(k, b, b.strike - spec.strike, Some(b))
             }
-            Some(b) if b.v.val() <= strike_j.v.val() => {
-                let (put_b, p_lt_b) = jet_put_prob(fwd, b, sigma_t, half_w);
-                let (_, p_ge_b) = jet_call_prob(fwd, b, sigma_t, half_w);
-                let loss = (put_b + (strike_j - b) * p_lt_b) * downside_j;
-                (Jet2::zero(), loss, p_ge_b, Jet2::zero())
-            }
-            Some(b) => {
-                let (call_k, _) = jet_call_prob(fwd, strike_j, sigma_t, half_w);
-                let (put_k, _) = jet_put_prob(fwd, strike_j, sigma_t, half_w);
-                let (call_b, p_ge_b) = jet_call_prob(fwd, b, sigma_t, half_w);
-                let loss = put_k * downside_j;
-                if b.v.val() <= cap_level.v.val() {
-                    let gain = call_k - call_b - (b - strike_j) * p_ge_b;
-                    (gain, loss, p_ge_b, Jet2::zero())
-                } else {
-                    let (call_u, p_ge_u) = jet_call_prob(fwd, cap_level, sigma_t, half_w);
-                    let gain = match spec.redemption_style {
-                        TargetRedemptionStyle::FullCoupon => {
-                            call_k - call_b - (b - strike_j) * p_ge_b
-                        }
-                        TargetRedemptionStyle::ExactCap => call_k - call_u - cap_j * p_ge_b,
-                        TargetRedemptionStyle::ZeroKnockout => call_k - call_u - cap_j * p_ge_u,
-                    };
-                    let p_ko_cap = jet_prob_between(fwd, cap_level, b, sigma_t, half_w);
-                    (gain, loss, p_ge_b, p_ko_cap)
+            _ => match spec.redemption_style {
+                TargetRedemptionStyle::FullCoupon => f.option(k, true),
+                TargetRedemptionStyle::ExactCap => f.bounded_gain(k, u, spec.target_cap, barrier),
+                TargetRedemptionStyle::ZeroKnockout => {
+                    f.bounded_gain(k, u, spec.target_cap, Some(u))
                 }
-            }
-        }
+            },
+        };
+        (gain, f.option(k, false), reached)
     };
-
     TarfRawOut {
-        pv: (gain - loss).mul_scalar(df),
+        pv: (gain - loss.mul_scalar(spec.downside_leverage)).mul_scalar(df),
         acc: gain.v,
-        reach: p_ko_cap.v,
-        ko: (p_ko_bar.v + p_ko_cap.v) * T::from_f64(tm),
+        reach,
+        ko: (p_bar + reach) * tm,
     }
 }
 
 fn price_deterministic_tarf<T: Real>(
     spec: &FxExactTarfScheduleSpec<T>,
-    settlement_times: &[f64],
+    steps: &[TarfStep<T>],
 ) -> TarfRawOut<T> {
     let spot_j = Jet2::variable(spec.spot);
-    let strike_j = Jet2::constant(spec.strike);
-    let target_cap_j = Jet2::constant(spec.target_cap);
-    let downside_j = Jet2::constant(spec.downside_leverage);
-    let barrier_j = spec.knockout_barrier.map(Jet2::constant);
-    let eps = spec.smoothing_eps;
+    let fixings = steps.iter().map(|step| {
+        let carry = ((spec.domestic_rate - spec.foreign_rate) * step.t_m).exp();
+        (spot_j.mul_scalar(carry), step.df, step.t_m)
+    });
+    deterministic_tarf_prefix(spec, fixings, None).0
+}
 
-    let mut pv = Jet2::zero();
-    let mut acc_out = Jet2::zero();
-    let mut acc_track = Jet2::zero();
-    let mut reach = Jet2::zero();
-    let mut ko = Jet2::zero();
+// Before the first random fixing, use the same cash coupons and spot jets as
+// the fully deterministic contract. Only the continuation needs a grid coordinate.
+fn deterministic_tarf_prefix<T: Real>(
+    spec: &FxExactTarfScheduleSpec<T>,
+    fixings: impl Iterator<Item = (Jet2<T>, T, f64)>,
+    continuation: Option<AccrualMode>,
+) -> (TarfRawOut<T>, Jet2<T>, Jet2<T>) {
+    let strike = Jet2::constant(spec.strike);
+    let target = Jet2::constant(spec.target_cap);
+    let eps = spec.smoothing_eps;
+    let exact = eps < SMOOTH_EPS_EXACT_MIN;
+    let single = spec.fixing_times.len() == 1;
+    let uncapped = continuation == Some(AccrualMode::Unreachable);
+    let mut out = TarfRawOut {
+        pv: Jet2::zero(),
+        acc: T::zero(),
+        reach: T::zero(),
+        ko: T::zero(),
+    };
+    let mut accrued = Jet2::zero();
+    let mut rounding = 0.0;
     let mut alive = Jet2::one();
 
-    for (&tm, &ts) in spec.fixing_times.iter().zip(settlement_times.iter()) {
-        let carry = ((spec.domestic_rate - spec.foreign_rate) * T::from_f64(tm)).exp();
-        let df = (-spec.domestic_rate * T::from_f64(ts)).exp();
-        let fwd = spot_j.mul_scalar(carry);
-        let rem_raw = target_cap_j - acc_track;
-        let room = if rem_raw.v.val() <= 0.0 {
-            Jet2::zero()
-        } else {
-            rem_raw
-        };
-        let cap_level = strike_j + room;
-        let p_bar = barrier_j
-            .map(|b| fwd.smooth_heaviside_left_c2(b, eps))
+    for (fwd, df, tm) in fixings {
+        let p_bar = spec
+            .knockout_barrier
+            .map(|b| fwd.smooth_heaviside_left_c2(Jet2::constant(b), eps))
             .unwrap_or_else(Jet2::zero);
         let surv_bar = Jet2::one() - p_bar;
-        let h_cap = fwd.smooth_heaviside_left_c2(cap_level, eps);
-        let p_cap = h_cap * surv_bar;
-        let raw_gain = (fwd - strike_j).smooth_pos(eps);
-        let gain_cap = if rem_raw.v.val() <= 0.0 {
-            Jet2::zero()
+        let x = fwd - strike;
+        let gain = x.smooth_pos(eps);
+        let loss = (-x).smooth_pos(eps).mul_scalar(spec.downside_leverage) * surv_bar;
+        let mut prior = accrued;
+        prior.v = prior.v + rounding;
+        let mut room = target - prior;
+        if !single && room.v.val() <= 0.0 {
+            room = Jet2::zero();
+        }
+        let reached = if exact {
+            let post = crate::tarf::accrue_gain(&mut accrued.v, &mut rounding, gain.v);
+            accrued.d1 += gain.d1;
+            accrued.d2 += gain.d2;
+            post >= target.v.val()
         } else {
-            ((Jet2::one() - h_cap) * raw_gain + h_cap * room) * surv_bar
+            accrued = accrued + gain;
+            false
         };
+        let h_cap = if uncapped {
+            Jet2::zero()
+        } else if exact && target.v.val() > 0. {
+            if reached { Jet2::one() } else { Jet2::zero() }
+        } else {
+            fwd.smooth_heaviside_left_c2(strike + room, eps)
+        };
+        let surv_cap = Jet2::one() - h_cap;
+        let p_cap = h_cap * surv_bar;
         let coupon = match spec.redemption_style {
-            TargetRedemptionStyle::FullCoupon => raw_gain * surv_bar,
-            TargetRedemptionStyle::ExactCap => gain_cap,
-            TargetRedemptionStyle::ZeroKnockout => raw_gain * (Jet2::one() - h_cap) * surv_bar,
+            _ if uncapped => gain * surv_bar,
+            TargetRedemptionStyle::FullCoupon => gain * surv_bar,
+            TargetRedemptionStyle::ExactCap if room.v.val() > 0.0 => {
+                (surv_cap * gain + h_cap * room) * surv_bar
+            }
+            // A one-date zero cap keeps its right-hand target sensitivity.
+            TargetRedemptionStyle::ExactCap if single => h_cap * target * surv_bar,
+            TargetRedemptionStyle::ZeroKnockout if continuation != Some(AccrualMode::ZeroCap) => {
+                gain * surv_cap * surv_bar
+            }
+            _ => Jet2::zero(),
         };
-        let loss = (strike_j - fwd).smooth_pos(eps) * downside_j * surv_bar;
-        pv = pv + (alive * (coupon - loss)).mul_scalar(df);
-        acc_out = acc_out + alive * coupon;
-        acc_track = acc_track + raw_gain;
-        reach = reach + alive * p_cap;
-        ko = ko + (alive * (p_bar + p_cap)).scale(tm);
-        alive = alive * surv_bar * (Jet2::one() - h_cap);
+        out.pv = out.pv + (alive * (coupon - loss)).mul_scalar(df);
+        out.acc += alive.v * coupon.v;
+        out.reach += alive.v * p_cap.v;
+        out.ko += alive.v * (p_bar.v + p_cap.v) * T::from_f64(tm);
+        alive = if continuation.is_some() {
+            alive * (surv_bar * surv_cap)
+        } else {
+            alive * surv_bar * surv_cap
+        };
     }
-
-    TarfRawOut {
-        pv,
-        acc: acc_out.v,
-        reach: reach.v,
-        ko: ko.v,
-    }
+    accrued.v = accrued.v + rounding;
+    (out, accrued, alive)
 }
 
 fn price_uncapped_strip_tarf<T: Real>(
     spec: &FxExactTarfScheduleSpec<T>,
-    settlement_times: &[f64],
-    cum_vars: &[T],
+    steps: &[TarfStep<T>],
 ) -> TarfRawOut<T> {
     let spot_j = Jet2::variable(spec.spot);
     let strike_j = Jet2::constant(spec.strike);
@@ -1917,27 +1999,19 @@ fn price_uncapped_strip_tarf<T: Real>(
     let eps = spec.smoothing_eps;
     let mut pv = Jet2::zero();
     let mut acc = T::zero();
-    for ((&tm, &ts), &wm) in spec
-        .fixing_times
-        .iter()
-        .zip(settlement_times.iter())
-        .zip(cum_vars.iter())
-    {
-        let carry = ((spec.domestic_rate - spec.foreign_rate) * T::from_f64(tm)).exp();
-        let df = (-spec.domestic_rate * T::from_f64(ts)).exp();
+    for step in steps {
+        let carry = ((spec.domestic_rate - spec.foreign_rate) * step.t_m).exp();
+        let df = step.df;
         let fwd = spot_j.mul_scalar(carry);
-        let (call_k, put_k) = if wm.val() <= TARF_VAR_ZERO_TOL {
+        let (call_k, put_k) = if step.total_sig.val() <= 0.0 {
             (
                 (fwd - strike_j).smooth_pos(eps),
                 (strike_j - fwd).smooth_pos(eps),
             )
         } else {
-            let sigma_t = Jet2::constant(wm.sqrt());
-            let half_w = Jet2::constant(wm * T::from_f64(0.5));
-            (
-                jet_call_prob(fwd, strike_j, sigma_t, half_w).0,
-                jet_put_prob(fwd, strike_j, sigma_t, half_w).0,
-            )
+            let fixing = LognormalFixing::new(spec.spot, carry, step.total_sig);
+            let cut = fixing.cut(spec.strike, T::zero());
+            (fixing.option(cut, true), fixing.option(cut, false))
         };
         pv = pv + (call_k - put_k * downside_j).mul_scalar(df);
         acc += call_k.v;
@@ -2019,84 +2093,20 @@ fn det_chain_breakpoints_t<T: Real>(
     if det_steps.is_empty() {
         return Vec::new();
     }
-    let mut y_alive_max = hi;
-    let mut pts = Vec::new();
-    let mut cum_mu = T::zero();
-    let mut cs = Vec::with_capacity(det_steps.len() + 1);
-    if include_self_gain {
-        cs.push(T::one());
-    }
-    for step in det_steps {
-        cum_mu += step.mu;
-        cs.push(cum_mu.exp());
-        if let Some(yb) = y_b {
-            let y_b_j = yb - cum_mu;
-            if lo.is_some_and(|l| y_b_j.val() <= l.val()) {
-                break;
-            }
-            if y_alive_max.is_none_or(|h| y_b_j.val() < h.val()) {
-                pts.push(y_b_j);
-                y_alive_max = Some(y_b_j);
-            }
-        }
-        let y_k_j = y_k - cum_mu;
-        if lo.is_none_or(|l| y_k_j.val() > l.val())
-            && y_alive_max.is_none_or(|h| y_k_j.val() < h.val())
-        {
-            pts.push(y_k_j);
-        }
-        match eff_mode {
-            AccrualMode::Unreachable => {}
-            AccrualMode::ZeroCap => {
-                if lo.is_some_and(|l| y_k_j.val() <= l.val()) {
-                    break;
-                }
-                if y_alive_max.is_none_or(|h| y_k_j.val() < h.val()) {
-                    y_alive_max = Some(y_k_j);
-                }
-            }
-            AccrualMode::Active => {
-                let mut sorted_c = cs.clone();
-                sorted_c.sort_by(|a, b| b.val().total_cmp(&a.val()));
-                let mut sum_c = T::zero();
-                let mut y_cap_j = T::zero();
-                for r in 0..sorted_c.len() {
-                    sum_c += sorted_c[r];
-                    let count = T::from_f64((r + 1) as f64);
-                    let s_star = (rem_base + count * spec.strike) / sum_c;
-                    let fits = r + 1 == sorted_c.len()
-                        || s_star.val() <= spec.strike.val() / sorted_c[r + 1].val();
-                    if fits {
-                        y_cap_j = s_star.ln();
-                        break;
-                    }
-                }
-                if lo.is_some_and(|l| y_cap_j.val() <= l.val()) {
-                    break;
-                }
-                if y_alive_max.is_none_or(|h| y_cap_j.val() < h.val()) {
-                    pts.push(y_cap_j);
-                    y_alive_max = Some(y_cap_j);
-                }
-            }
-        }
-    }
-    pts.sort_by(|a, b| a.val().total_cmp(&b.val()));
-    let mut dedup = Vec::with_capacity(pts.len());
-    for p in pts {
-        let pv = p.val();
-        if lo.is_some_and(|l| pv <= l.val() + 1e-13) || hi.is_some_and(|h| pv >= h.val() - 1e-13) {
-            continue;
-        }
-        if dedup
-            .last()
-            .is_some_and(|prev: &T| (pv - prev.val()).abs() <= 1e-13)
-        {
-            continue;
-        }
-        dedup.push(p);
-    }
-    dedup
+    det_chain_breakpoints_jet2(
+        spec,
+        det_steps,
+        eff_mode,
+        Jet2::constant(y_k),
+        y_b.map(Jet2::constant),
+        include_self_gain,
+        Jet2::constant(rem_base),
+        lo.map(Jet2::constant),
+        hi.map(Jet2::constant),
+    )
+    .into_iter()
+    .map(|p| p.v)
+    .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2120,11 +2130,11 @@ fn det_chain_breakpoints_jet2<T: Real>(
     let mut cum_mu = T::zero();
     let mut cs = Vec::with_capacity(det_steps.len() + 1);
     if include_self_gain {
-        cs.push(T::one());
+        cs.push(T::zero());
     }
     for step in det_steps {
         cum_mu += step.mu;
-        cs.push(cum_mu.exp());
+        cs.push(cum_mu.exp_m1());
         let cum_mu_j = Jet2::constant(cum_mu);
         if let Some(yb) = y_b {
             let y_b_j = yb - cum_mu_j;
@@ -2159,12 +2169,13 @@ fn det_chain_breakpoints_jet2<T: Real>(
                 let mut y_cap_j = Jet2::zero();
                 for r in 0..sorted_c.len() {
                     sum_c += sorted_c[r];
-                    let s_star =
-                        (rem_base + strike_j.scale((r + 1) as f64)).mul_scalar(T::one() / sum_c);
+                    let count = (r + 1) as f64;
+                    let shift = (rem_base / strike_j - Jet2::constant(sum_c))
+                        / Jet2::constant(sum_c + count);
                     let fits = r + 1 == sorted_c.len()
-                        || s_star.v.val() <= spec.strike.val() / sorted_c[r + 1].val();
+                        || shift.v.val() <= -sorted_c[r + 1].val() / (1. + sorted_c[r + 1].val());
                     if fits {
-                        y_cap_j = s_star.ln();
+                        y_cap_j = shift.ln_1p();
                         break;
                     }
                 }
@@ -2182,14 +2193,12 @@ fn det_chain_breakpoints_jet2<T: Real>(
     let mut dedup = Vec::with_capacity(pts.len());
     for p in pts {
         let pv = p.v.val();
-        if lo.is_some_and(|l| pv <= l.v.val() + 1e-13)
-            || hi.is_some_and(|h| pv >= h.v.val() - 1e-13)
-        {
+        if lo.is_some_and(|l| pv <= l.v.val()) || hi.is_some_and(|h| pv >= h.v.val()) {
             continue;
         }
         if dedup
             .last()
-            .is_some_and(|prev: &Jet2<T>| (pv - prev.v.val()).abs() <= 1e-13)
+            .is_some_and(|prev: &Jet2<T>| pv == prev.v.val())
         {
             continue;
         }
@@ -2211,6 +2220,8 @@ fn eval_det_chain_t<T: Real>(
 ) -> [T; 4] {
     let mut cur_y = y;
     let mut cur_u = u_in;
+    let mut cash = u_in.val() * spec.target_cap.val();
+    let mut rounding = 0.;
     let mut u_unchanged = k_opt.is_some();
     let mut pv = T::zero();
     let mut acc = T::zero();
@@ -2219,16 +2230,18 @@ fn eval_det_chain_t<T: Real>(
     let mut alive = true;
     for step in det_steps {
         cur_y += step.mu;
-        let s = cur_y.exp();
-        if spec.knockout_barrier.is_some_and(|b| s.val() >= b.val()) {
+        let g = cur_y.exp_m1() * spec.strike;
+        if spec
+            .knockout_barrier
+            .is_some_and(|b| g.val() >= b.val() - spec.strike.val())
+        {
             ko += T::from_f64(step.t_m);
             alive = false;
             break;
         }
-        if s.val() < spec.strike.val() {
-            pv -= spec.downside_leverage * (spec.strike - s) * step.df;
+        if g.val() < 0. {
+            pv += spec.downside_leverage * g * step.df;
         } else {
-            let g = s - spec.strike;
             match mode {
                 AccrualMode::Unreachable => {
                     pv += g * step.df;
@@ -2250,7 +2263,9 @@ fn eval_det_chain_t<T: Real>(
                 }
                 AccrualMode::Active => {
                     let rem = spec.target_cap * (T::one() - cur_u);
-                    if g.val() >= rem.val() {
+                    if crate::tarf::accrue_gain(&mut cash, &mut rounding, g.val())
+                        >= spec.target_cap.val()
+                    {
                         let coupon = match spec.redemption_style {
                             TargetRedemptionStyle::FullCoupon => g,
                             TargetRedemptionStyle::ExactCap => rem,
@@ -2314,20 +2329,24 @@ fn eval_det_chain_pv_jet2<T: Real>(
     let strike_j = Jet2::constant(spec.strike);
     let mut cur_y = y;
     let mut cur_u = u_in;
+    let mut cash = u_in.v.val() * spec.target_cap.val();
+    let mut rounding = 0.;
     let mut u_unchanged = u_is_zero_knot;
     let mut pv = Jet2::zero();
     let mut alive = true;
     for step in det_steps {
         cur_y = cur_y + Jet2::constant(step.mu);
-        let s = cur_y.exp();
-        if spec.knockout_barrier.is_some_and(|b| s.v.val() >= b.val()) {
+        let g = cur_y.exp_m1() * strike_j;
+        if spec
+            .knockout_barrier
+            .is_some_and(|b| g.v.val() >= b.val() - spec.strike.val())
+        {
             alive = false;
             break;
         }
-        if s.v.val() < spec.strike.val() {
-            pv = pv - (strike_j - s).mul_scalar(spec.downside_leverage * step.df);
+        if g.v.val() < 0. {
+            pv = pv + g.mul_scalar(spec.downside_leverage * step.df);
         } else {
-            let g = s - strike_j;
             match mode {
                 AccrualMode::Unreachable => {
                     pv = pv + g.mul_scalar(step.df);
@@ -2345,7 +2364,9 @@ fn eval_det_chain_pv_jet2<T: Real>(
                 }
                 AccrualMode::Active => {
                     let rem = (Jet2::one() - cur_u).mul_scalar(spec.target_cap);
-                    if g.v.val() >= rem.v.val() {
+                    if crate::tarf::accrue_gain(&mut cash, &mut rounding, g.v.val())
+                        >= spec.target_cap.val()
+                    {
                         let coupon = match spec.redemption_style {
                             TargetRedemptionStyle::FullCoupon => g,
                             TargetRedemptionStyle::ExactCap => rem,
@@ -2403,8 +2424,8 @@ fn eval_dp_step_t<T: Real>(
     let sig = step.sig;
     let has_cont = !det_tail.is_empty() || next.is_some();
 
-    let (p_loss, es_loss) = lognormal_moments_t(mean, sig, None, Some(y_lo));
-    let loss_pay = lev * (strike * p_loss - es_loss);
+    let (_, es_loss) = lognormal_moments_t(mean, sig, None, Some(y_lo));
+    let loss_pay = -lev * (strike * es_loss);
     let p_bar = y_b
         .map(|yb| cdf_diff_t(Some((yb - mean) / sig), None))
         .unwrap_or(T::zero());
@@ -2436,119 +2457,47 @@ fn eval_dp_step_t<T: Real>(
         [T::zero(); 4]
     };
 
-    let (coupon, p_cap, cont_gain) = if y_b.is_some_and(|yb| yb.val() <= y_k.val()) {
-        (T::zero(), T::zero(), [T::zero(); 4])
+    // Gains below the upper cutoff survive. The next interval redeems
+    // under the contractual final-coupon rule. The spot barrier acts first.
+    let cap = (rem_base / strike).ln_1p();
+    let redeem = mode != AccrualMode::Unreachable && y_b.is_none_or(|b| b.val() > cap.val());
+    let upper = if redeem { Some(cap) } else { y_b };
+    let (p_cap, cap_pay) = if redeem {
+        let (p, e) = lognormal_moments_t(mean, sig, Some(cap), y_b);
+        let value = match spec.redemption_style {
+            TargetRedemptionStyle::FullCoupon => e * strike,
+            TargetRedemptionStyle::ExactCap => rem_base * p,
+            TargetRedemptionStyle::ZeroKnockout => T::zero(),
+        };
+        (p, value)
     } else {
-        match mode {
-            AccrualMode::Unreachable => {
-                let (p_g, es_g) = lognormal_moments_t(mean, sig, Some(y_k), y_b);
-                let c_gain = if has_cont {
-                    let splits = det_chain_breakpoints_t(
-                        spec,
-                        det_tail,
-                        AccrualMode::Unreachable,
-                        y_k,
-                        y_b,
-                        true,
-                        T::zero(),
-                        Some(y_k),
-                        y_b,
-                    );
-                    quad_integrate_split_4(mean, sig, Some(y_k), y_b, &splits, |y| {
-                        eval_det_chain_t(
-                            spec,
-                            det_tail,
-                            AccrualMode::Unreachable,
-                            inv_cap,
-                            next,
-                            y,
-                            T::zero(),
-                            Some(0),
-                        )
-                    })
-                } else {
-                    [T::zero(); 4]
-                };
-                (es_g - strike * p_g, T::zero(), c_gain)
-            }
-            AccrualMode::ZeroCap => {
-                let (p_cap, es_cap) = lognormal_moments_t(mean, sig, Some(y_k), y_b);
-                let c = match spec.redemption_style {
-                    TargetRedemptionStyle::FullCoupon => es_cap - strike * p_cap,
-                    TargetRedemptionStyle::ExactCap | TargetRedemptionStyle::ZeroKnockout => {
-                        T::zero()
-                    }
-                };
-                (c, p_cap, [T::zero(); 4])
-            }
-            AccrualMode::Active if at_cap => {
-                let (p_cap, es_cap) = lognormal_moments_t(mean, sig, Some(y_k), y_b);
-                let c = match spec.redemption_style {
-                    TargetRedemptionStyle::FullCoupon => es_cap - strike * p_cap,
-                    TargetRedemptionStyle::ExactCap | TargetRedemptionStyle::ZeroKnockout => {
-                        T::zero()
-                    }
-                };
-                (c, p_cap, [T::zero(); 4])
-            }
-            AccrualMode::Active => {
-                let y_cap = (strike + rem_base).ln();
-                if y_b.is_some_and(|yb| yb.val() <= y_cap.val()) {
-                    let (p_g, es_g) = lognormal_moments_t(mean, sig, Some(y_k), y_b);
-                    let c_gain = if has_cont {
-                        let splits = det_chain_breakpoints_t(
-                            spec,
-                            det_tail,
-                            AccrualMode::Active,
-                            y_k,
-                            y_b,
-                            true,
-                            rem_base,
-                            Some(y_k),
-                            y_b,
-                        );
-                        quad_integrate_split_4(mean, sig, Some(y_k), y_b, &splits, |y| {
-                            let u_next = u_in + (y.exp() - strike) * inv_cap;
-                            eval_det_chain_t(spec, det_tail, mode, inv_cap, next, y, u_next, None)
-                        })
-                    } else {
-                        [T::zero(); 4]
-                    };
-                    (es_g - strike * p_g, T::zero(), c_gain)
-                } else {
-                    let (p_g, es_g) = lognormal_moments_t(mean, sig, Some(y_k), Some(y_cap));
-                    let (p_cap, es_cap) = lognormal_moments_t(mean, sig, Some(y_cap), y_b);
-                    let gain_surv = es_g - strike * p_g;
-                    let gain_cap = match spec.redemption_style {
-                        TargetRedemptionStyle::FullCoupon => es_cap - strike * p_cap,
-                        TargetRedemptionStyle::ExactCap => rem_base * p_cap,
-                        TargetRedemptionStyle::ZeroKnockout => T::zero(),
-                    };
-                    let c_gain = if has_cont {
-                        let splits = det_chain_breakpoints_t(
-                            spec,
-                            det_tail,
-                            AccrualMode::Active,
-                            y_k,
-                            y_b,
-                            true,
-                            rem_base,
-                            Some(y_k),
-                            Some(y_cap),
-                        );
-                        quad_integrate_split_4(mean, sig, Some(y_k), Some(y_cap), &splits, |y| {
-                            let u_next = u_in + (y.exp() - strike) * inv_cap;
-                            eval_det_chain_t(spec, det_tail, mode, inv_cap, next, y, u_next, None)
-                        })
-                    } else {
-                        [T::zero(); 4]
-                    };
-                    (gain_surv + gain_cap, p_cap, c_gain)
-                }
-            }
-        }
+        (T::zero(), T::zero())
     };
-
+    let (_, gain) = lognormal_moments_t(mean, sig, Some(y_k), upper);
+    let coupon = gain * strike + cap_pay;
+    let cont_gain = if has_cont && upper.is_none_or(|hi| hi.val() > 0.) {
+        let splits = det_chain_breakpoints_t(
+            spec,
+            det_tail,
+            mode,
+            y_k,
+            y_b,
+            true,
+            rem_base,
+            Some(y_k),
+            upper,
+        );
+        quad_integrate_split_4(mean, sig, Some(y_k), upper, &splits, |y| {
+            let (u, k) = if mode == AccrualMode::Unreachable {
+                (T::zero(), Some(0))
+            } else {
+                (u_in + y.exp_m1() * strike * inv_cap, None)
+            };
+            eval_det_chain_t(spec, det_tail, mode, inv_cap, next, y, u, k)
+        })
+    } else {
+        [T::zero(); 4]
+    };
     [
         (coupon - loss_pay) * step.df + cont_loss[0] + cont_gain[0],
         coupon + cont_loss[1] + cont_gain[1],
@@ -2581,8 +2530,8 @@ fn eval_dp_step0_pv_jet2<T: Real>(
     let y_lo_j = Jet2::constant(y_lo);
     let has_cont = !det_tail.is_empty() || next.is_some();
 
-    let (p_loss, es_loss) = lognormal_moments_jet2(mean, sig, None, Some(y_lo_j));
-    let loss_pay = (p_loss.mul_scalar(spec.strike) - es_loss).mul_scalar(lev);
+    let (_, es_loss) = lognormal_moments_jet2(mean, sig, None, Some(y_lo_j));
+    let loss_pay = (-es_loss).mul_scalar(spec.strike).mul_scalar(lev);
 
     let at_cap = mode == AccrualMode::Active && u_in.v.val() >= 1.0;
     let rem_base = if mode == AccrualMode::Active && !at_cap {
@@ -2611,201 +2560,100 @@ fn eval_dp_step0_pv_jet2<T: Real>(
         Jet2::zero()
     };
 
-    let (coupon, cont_gain) = if y_b.is_some_and(|yb| yb.val() <= y_k.val()) {
-        (Jet2::zero(), Jet2::zero())
-    } else {
-        match mode {
-            AccrualMode::Unreachable => {
-                let (p_g, es_g) = lognormal_moments_jet2(mean, sig, Some(y_k_j), y_b_j);
-                let c_gain = if has_cont {
-                    let splits = det_chain_breakpoints_jet2(
-                        spec,
-                        det_tail,
-                        AccrualMode::Unreachable,
-                        y_k_j,
-                        y_b_j,
-                        true,
-                        Jet2::zero(),
-                        Some(y_k_j),
-                        y_b_j,
-                    );
-                    quad_integrate_split_jet2(mean, sig, Some(y_k_j), y_b_j, &splits, |y| {
-                        eval_det_chain_pv_jet2(
-                            spec,
-                            det_tail,
-                            AccrualMode::Unreachable,
-                            inv_cap,
-                            next,
-                            y,
-                            Jet2::zero(),
-                            true,
-                        )
-                    })
-                } else {
-                    Jet2::zero()
-                };
-                (es_g - p_g.mul_scalar(spec.strike), c_gain)
-            }
-            AccrualMode::ZeroCap => {
-                let (p_cap, es_cap) = lognormal_moments_jet2(mean, sig, Some(y_k_j), y_b_j);
-                let c = match spec.redemption_style {
-                    TargetRedemptionStyle::FullCoupon => es_cap - p_cap.mul_scalar(spec.strike),
-                    TargetRedemptionStyle::ExactCap | TargetRedemptionStyle::ZeroKnockout => {
-                        Jet2::zero()
-                    }
-                };
-                (c, Jet2::zero())
-            }
-            AccrualMode::Active if at_cap => {
-                let (p_cap, es_cap) = lognormal_moments_jet2(mean, sig, Some(y_k_j), y_b_j);
-                let c = match spec.redemption_style {
-                    TargetRedemptionStyle::FullCoupon => es_cap - p_cap.mul_scalar(spec.strike),
-                    TargetRedemptionStyle::ExactCap | TargetRedemptionStyle::ZeroKnockout => {
-                        Jet2::zero()
-                    }
-                };
-                (c, Jet2::zero())
-            }
-            AccrualMode::Active => {
-                let y_cap = (strike_j + rem_base).ln();
-                if y_b.is_some_and(|yb| yb.val() <= y_cap.v.val()) {
-                    let (p_g, es_g) = lognormal_moments_jet2(mean, sig, Some(y_k_j), y_b_j);
-                    let c_gain = if has_cont {
-                        let splits = det_chain_breakpoints_jet2(
-                            spec,
-                            det_tail,
-                            AccrualMode::Active,
-                            y_k_j,
-                            y_b_j,
-                            true,
-                            rem_base,
-                            Some(y_k_j),
-                            y_b_j,
-                        );
-                        quad_integrate_split_jet2(mean, sig, Some(y_k_j), y_b_j, &splits, |y| {
-                            let u_next = u_in + (y.exp() - strike_j).mul_scalar(inv_cap);
-                            eval_det_chain_pv_jet2(
-                                spec, det_tail, mode, inv_cap, next, y, u_next, false,
-                            )
-                        })
-                    } else {
-                        Jet2::zero()
-                    };
-                    (es_g - p_g.mul_scalar(spec.strike), c_gain)
-                } else {
-                    let (p_g, es_g) = lognormal_moments_jet2(mean, sig, Some(y_k_j), Some(y_cap));
-                    let (p_cap, es_cap) = lognormal_moments_jet2(mean, sig, Some(y_cap), y_b_j);
-                    let gain_surv = es_g - p_g.mul_scalar(spec.strike);
-                    let gain_cap = match spec.redemption_style {
-                        TargetRedemptionStyle::FullCoupon => es_cap - p_cap.mul_scalar(spec.strike),
-                        TargetRedemptionStyle::ExactCap => p_cap * rem_base,
-                        TargetRedemptionStyle::ZeroKnockout => Jet2::zero(),
-                    };
-                    let c_gain = if has_cont {
-                        let splits = det_chain_breakpoints_jet2(
-                            spec,
-                            det_tail,
-                            AccrualMode::Active,
-                            y_k_j,
-                            y_b_j,
-                            true,
-                            rem_base,
-                            Some(y_k_j),
-                            Some(y_cap),
-                        );
-                        quad_integrate_split_jet2(
-                            mean,
-                            sig,
-                            Some(y_k_j),
-                            Some(y_cap),
-                            &splits,
-                            |y| {
-                                let u_next = u_in + (y.exp() - strike_j).mul_scalar(inv_cap);
-                                eval_det_chain_pv_jet2(
-                                    spec, det_tail, mode, inv_cap, next, y, u_next, false,
-                                )
-                            },
-                        )
-                    } else {
-                        Jet2::zero()
-                    };
-                    (gain_surv + gain_cap, c_gain)
-                }
-            }
+    let cap = (rem_base / strike_j).ln_1p();
+    let redeem = mode != AccrualMode::Unreachable && y_b.is_none_or(|b| b.val() > cap.v.val());
+    let upper = if redeem { Some(cap) } else { y_b_j };
+    let cap_pay = if redeem {
+        let (p, e) = lognormal_moments_jet2(mean, sig, Some(cap), y_b_j);
+        match spec.redemption_style {
+            TargetRedemptionStyle::FullCoupon => e.mul_scalar(spec.strike),
+            TargetRedemptionStyle::ExactCap => rem_base * p,
+            TargetRedemptionStyle::ZeroKnockout => Jet2::zero(),
         }
+    } else {
+        Jet2::zero()
     };
-
+    let (_, gain) = lognormal_moments_jet2(mean, sig, Some(y_k_j), upper);
+    let coupon = gain.mul_scalar(spec.strike) + cap_pay;
+    let cont_gain = if has_cont && upper.is_none_or(|hi| hi.v.val() > 0.) {
+        let splits = det_chain_breakpoints_jet2(
+            spec,
+            det_tail,
+            mode,
+            y_k_j,
+            y_b_j,
+            true,
+            rem_base,
+            Some(y_k_j),
+            upper,
+        );
+        quad_integrate_split_jet2(mean, sig, Some(y_k_j), upper, &splits, |y| {
+            let (u, k) = if mode == AccrualMode::Unreachable {
+                (Jet2::zero(), true)
+            } else {
+                (
+                    u_in + y.exp_m1().mul_scalar(spec.strike).mul_scalar(inv_cap),
+                    false,
+                )
+            };
+            eval_det_chain_pv_jet2(spec, det_tail, mode, inv_cap, next, y, u, k)
+        })
+    } else {
+        Jet2::zero()
+    };
     (coupon - loss_pay).mul_scalar(step.df) + cont_loss + cont_gain
 }
 
 fn build_slice_x_grid(center: f64, sig_scale: f64) -> (f64, Spline1D) {
-    let half_w = (8.5 * sig_scale).max(1e-10 * center.abs().max(1.0));
+    let half_w = (8.5 * sig_scale).max(128. * f64::EPSILON * center.abs());
     let target_dx = (2.0 * half_w) / (TARF_DP_NX_MIN - 1) as f64;
-    let dx = 2.0_f64.powf(target_dx.log2().floor()).max(1e-12);
+    let dx = 2.0_f64.powf(target_dx.log2().floor());
     let k_lo = ((center - half_w) / dx).floor();
     let k_hi = ((center + half_w) / dx).ceil();
     let n_steps = ((k_hi - k_lo) as usize).max(TARF_DP_NX_MIN - 1);
     let x_lo = k_lo * dx;
-    let x_offs: Vec<f64> = (0..=n_steps).map(|i| i as f64 * dx).collect();
-    (x_lo, Spline1D::new(x_offs))
+    (x_lo, Spline1D::new(n_steps + 1, dx))
 }
 
-fn price_multi_fixing_tarf_dp<T: Real>(
+fn price_tarf_schedule<T: Real>(
     spec: &FxExactTarfScheduleSpec<T>,
-    settlement_times: &[f64],
-    cum_vars: &[T],
-    step_vars: &[T],
+    steps: &[TarfStep<T>],
 ) -> TarfRawOut<T> {
-    let m_fix = spec.fixing_times.len();
-    let mut steps = Vec::with_capacity(m_fix);
+    let m_fix = steps.len();
+    let mut cm = 0.;
+    let mut max_cm = 0f64;
     let mut cm_list = Vec::with_capacity(m_fix);
-    let mut cum_var_list = Vec::with_capacity(m_fix);
-    let mut total_var = 0.0_f64;
-    let mut cm = 0.0_f64;
-    let mut max_cm = 0.0_f64;
-    for m in 0..m_fix {
-        let t_m = spec.fixing_times[m];
-        let t_prev = if m == 0 {
-            0.0
-        } else {
-            spec.fixing_times[m - 1]
-        };
-        let dt = t_m - t_prev;
-        let dw = step_vars[m];
-        total_var += dw.val().max(0.0);
-        let sig = if dw.val() <= TARF_VAR_ZERO_TOL {
-            T::zero()
-        } else {
-            dw.sqrt()
-        };
-        let mu = (spec.domestic_rate - spec.foreign_rate) * T::from_f64(dt) - dw * T::from_f64(0.5);
-        let df = (-spec.domestic_rate * T::from_f64(settlement_times[m])).exp();
-        cm += mu.val();
+    let mut pos_steps = Vec::with_capacity(m_fix);
+    for (m, step) in steps.iter().enumerate() {
+        cm += step.mu.val();
         max_cm = max_cm.max(cm);
         cm_list.push(cm);
-        cum_var_list.push(total_var);
-        steps.push(TarfStep { t_m, mu, sig, df });
+        if step.sig.val() > 0. {
+            pos_steps.push(m);
+        }
+    }
+    if pos_steps.is_empty() {
+        return price_deterministic_tarf(spec, steps);
+    }
+    if m_fix == 1 {
+        return price_single_fixing_tarf(spec, &steps[0]);
     }
 
-    let pos_steps: Vec<usize> = (0..m_fix)
-        .filter(|&m| steps[m].sig.val() > TARF_SIG_ZERO_TOL)
-        .collect();
-    if total_var <= TARF_VAR_ZERO_TOL || pos_steps.is_empty() {
-        return price_deterministic_tarf(spec, settlement_times);
-    }
-
-    let ln_s0 = spec.spot.val().ln();
-    let sig_tot = total_var.sqrt();
-    let s_extreme = (ln_s0 + max_cm + 12.0 * sig_tot).exp();
-    let max_single_gain = match spec.knockout_barrier {
-        Some(b) => (b.val().min(s_extreme) - spec.strike.val()).max(0.0),
-        None => (s_extreme - spec.strike.val()).max(0.0),
-    };
+    let log_spot = ql_math::scaled_math::log_ratio(spec.spot, spec.strike);
+    let ln_s0 = log_spot.val();
+    let sig_tot = steps[m_fix - 1].total_sig.val();
+    let extreme = spec.strike.val() * (ln_s0 + max_cm + 12. * sig_tot).exp_m1();
+    let max_single_gain = spec
+        .knockout_barrier
+        .map(|b| b.val() - spec.strike.val())
+        .unwrap_or(f64::INFINITY)
+        .min(extreme)
+        .max(0.);
     let cap_unreachable = spec.target_cap.val() > 0.0
         && max_single_gain * (m_fix as f64) < spec.target_cap.val() * 0.95;
 
     if cap_unreachable && spec.knockout_barrier.is_none() {
-        return price_uncapped_strip_tarf(spec, settlement_times, cum_vars);
+        return price_uncapped_strip_tarf(spec, steps);
     }
 
     let mode = if cap_unreachable {
@@ -2836,8 +2684,10 @@ fn price_multi_fixing_tarf_dp<T: Real>(
     } else {
         T::zero()
     };
-    let y_k = spec.strike.ln();
-    let y_b = spec.knockout_barrier.map(Real::ln);
+    let y_k = T::zero();
+    let y_b = spec
+        .knockout_barrier
+        .map(|b| ql_math::scaled_math::log_ratio(b, spec.strike));
     let y_lo = match y_b {
         Some(yb) if yb.val() < y_k.val() => yb,
         _ => y_k,
@@ -2854,9 +2704,9 @@ fn price_multi_fixing_tarf_dp<T: Real>(
             m_fix
         };
         let det_tail = &steps[m + 1..det_end];
-        let sig_prev = cum_var_list[m - 1].sqrt();
+        let sig_prev = steps[m - 1].total_sig.val();
         let (x_lo_cur, xg_cur) = build_slice_x_grid(ln_s0 + cm_list[m - 1], sig_prev);
-        let nx = xg_cur.offs.len();
+        let nx = xg_cur.n;
         let next_slice = next_state.as_ref().map(|(xl, xg, g)| NextSlice {
             x_lo: *xl,
             xg,
@@ -2865,8 +2715,8 @@ fn price_multi_fixing_tarf_dp<T: Real>(
             grids: g,
         });
         let mut cur = core::array::from_fn::<Vec<T>, 4, _>(|_| vec![T::zero(); nx * nu]);
-        for (i, &x_off) in xg_cur.offs.iter().enumerate() {
-            let x = T::from_f64(x_lo_cur + x_off);
+        for i in 0..nx {
+            let x = T::from_f64(x_lo_cur + i as f64 * xg_cur.h);
             for (k, &u_k) in u_nodes.iter().enumerate() {
                 let res = eval_dp_step_t(
                     spec,
@@ -2889,7 +2739,7 @@ fn price_multi_fixing_tarf_dp<T: Real>(
             }
         }
         let [v_pv, v_acc, v_reach, v_ko] = cur;
-        let dx = xg_cur.h[0];
+        let dx = xg_cur.h;
         let pchip_payoff = steps[m].sig.val() < 1.5 * dx;
         let grids = [
             SurfaceGrid::build(
@@ -2924,135 +2774,25 @@ fn price_multi_fixing_tarf_dp<T: Real>(
     };
     let det_tail_0 = &steps[p0 + 1..det_end_0];
 
-    let strike_j = Jet2::constant(spec.strike);
-    let target_cap_j = Jet2::constant(spec.target_cap);
-    let barrier_j = spec.knockout_barrier.map(Jet2::constant);
-    let eps = spec.smoothing_eps;
-
-    let mut s_t = spec.spot;
-    let mut s_j = Jet2::variable(spec.spot);
-    let mut x_t = spec.spot.ln();
-    let mut x_j = s_j.ln();
-    let mut acc_track_t = T::zero();
-    let mut acc_track_j = Jet2::zero();
-    let mut pv_j = Jet2::zero();
-    let mut acc_out = T::zero();
-    let mut reach = T::zero();
-    let mut ko = T::zero();
-    let mut alive_t = T::one();
-    let mut alive_j = Jet2::one();
-
-    for step in &steps[0..p0] {
-        let carry = step.mu.exp();
-        s_t *= carry;
-        s_j = s_j.mul_scalar(carry);
-        x_t += step.mu;
+    // Bound the spot-jet direction for very small widths. The true gamma
+    // remains representable when the square of a standardized jet does not.
+    let scale = if sig_tot < 1e-100 { sig_tot } else { 1. };
+    let mut spot = Jet2 {
+        d1: T::from_f64(scale),
+        ..Jet2::variable(spec.spot)
+    };
+    let mut x_j = Jet2 {
+        v: log_spot,
+        ..spot.ln()
+    };
+    let prefix = steps[..p0].iter().map(|step| {
+        spot = spot.mul_scalar(step.mu.exp());
         x_j = x_j + Jet2::constant(step.mu);
+        (spot, step.df, step.t_m)
+    });
+    let (mut out, acc_track_j, alive_j) = deterministic_tarf_prefix(spec, prefix, Some(mode));
 
-        let p_bar_t = spec
-            .knockout_barrier
-            .map(|b| smooth_heaviside_left_c2_t(s_t, b, eps))
-            .unwrap_or(T::zero());
-        let p_bar_j = barrier_j
-            .map(|b| s_j.smooth_heaviside_left_c2(b, eps))
-            .unwrap_or_else(Jet2::zero);
-        let surv_bar_t = T::one() - p_bar_t;
-        let surv_bar_j = Jet2::one() - p_bar_j;
-
-        let raw_gain_t = smooth_pos_t(s_t - spec.strike, eps);
-        let raw_gain_j = (s_j - strike_j).smooth_pos(eps);
-        let loss_j = (strike_j - s_j)
-            .smooth_pos(eps)
-            .mul_scalar(spec.downside_leverage)
-            * surv_bar_j;
-
-        let (coupon_t, p_cap_t, surv_step_t) = match mode {
-            AccrualMode::Unreachable => (raw_gain_t * surv_bar_t, T::zero(), surv_bar_t),
-            AccrualMode::ZeroCap => {
-                let h_cap = smooth_heaviside_left_c2_t(s_t, spec.strike, eps);
-                let c = match spec.redemption_style {
-                    TargetRedemptionStyle::FullCoupon => raw_gain_t * surv_bar_t,
-                    TargetRedemptionStyle::ExactCap | TargetRedemptionStyle::ZeroKnockout => {
-                        T::zero()
-                    }
-                };
-                (c, h_cap * surv_bar_t, surv_bar_t * (T::one() - h_cap))
-            }
-            AccrualMode::Active => {
-                let rem_raw = spec.target_cap - acc_track_t;
-                let rem = if rem_raw.val() <= 0.0 {
-                    T::zero()
-                } else {
-                    rem_raw
-                };
-                let cap_lvl = spec.strike + rem;
-                let h_cap = smooth_heaviside_left_c2_t(s_t, cap_lvl, eps);
-                let c = match spec.redemption_style {
-                    TargetRedemptionStyle::FullCoupon => raw_gain_t * surv_bar_t,
-                    TargetRedemptionStyle::ExactCap => {
-                        if rem_raw.val() <= 0.0 {
-                            T::zero()
-                        } else {
-                            ((T::one() - h_cap) * raw_gain_t + h_cap * rem) * surv_bar_t
-                        }
-                    }
-                    TargetRedemptionStyle::ZeroKnockout => {
-                        raw_gain_t * (T::one() - h_cap) * surv_bar_t
-                    }
-                };
-                (c, h_cap * surv_bar_t, surv_bar_t * (T::one() - h_cap))
-            }
-        };
-
-        let (coupon_j, surv_step_j) = match mode {
-            AccrualMode::Unreachable => (raw_gain_j * surv_bar_j, surv_bar_j),
-            AccrualMode::ZeroCap => {
-                let h_cap = s_j.smooth_heaviside_left_c2(strike_j, eps);
-                let c = match spec.redemption_style {
-                    TargetRedemptionStyle::FullCoupon => raw_gain_j * surv_bar_j,
-                    TargetRedemptionStyle::ExactCap | TargetRedemptionStyle::ZeroKnockout => {
-                        Jet2::zero()
-                    }
-                };
-                (c, surv_bar_j * (Jet2::one() - h_cap))
-            }
-            AccrualMode::Active => {
-                let rem_raw = target_cap_j - acc_track_j;
-                let rem = if rem_raw.v.val() <= 0.0 {
-                    Jet2::zero()
-                } else {
-                    rem_raw
-                };
-                let cap_lvl = strike_j + rem;
-                let h_cap = s_j.smooth_heaviside_left_c2(cap_lvl, eps);
-                let c = match spec.redemption_style {
-                    TargetRedemptionStyle::FullCoupon => raw_gain_j * surv_bar_j,
-                    TargetRedemptionStyle::ExactCap => {
-                        if rem_raw.v.val() <= 0.0 {
-                            Jet2::zero()
-                        } else {
-                            ((Jet2::one() - h_cap) * raw_gain_j + h_cap * rem) * surv_bar_j
-                        }
-                    }
-                    TargetRedemptionStyle::ZeroKnockout => {
-                        raw_gain_j * (Jet2::one() - h_cap) * surv_bar_j
-                    }
-                };
-                (c, surv_bar_j * (Jet2::one() - h_cap))
-            }
-        };
-
-        pv_j = pv_j + (alive_j * (coupon_j - loss_j)).mul_scalar(step.df);
-        acc_out += alive_t * coupon_t;
-        reach += alive_t * p_cap_t;
-        ko += alive_t * (p_bar_t + p_cap_t) * T::from_f64(step.t_m);
-        acc_track_t += raw_gain_t;
-        acc_track_j = acc_track_j + raw_gain_j;
-        alive_t *= surv_step_t;
-        alive_j = alive_j * surv_step_j;
-    }
-
-    if alive_t.val() > 0.0 {
+    if alive_j.v.val() > 0.0 {
         let next_slice_0 = next_state.as_ref().map(|(xl, xg, g)| NextSlice {
             x_lo: *xl,
             xg,
@@ -3070,7 +2810,7 @@ fn price_multi_fixing_tarf_dp<T: Real>(
         let (u0_t, k0_opt) = if p0 == 0 {
             (T::from_f64(u_nodes[0]), Some(0))
         } else if mode == AccrualMode::Active {
-            ((acc_track_t * inv_cap).min_val(T::one()), None)
+            ((acc_track_j.v * inv_cap).min_val(T::one()), None)
         } else {
             (T::from_f64(u_nodes[0]), Some(0))
         };
@@ -3092,7 +2832,7 @@ fn price_multi_fixing_tarf_dp<T: Real>(
             y_b,
             y_lo,
             next_slice_0.as_ref(),
-            x_t,
+            x_j.v,
             u0_t,
             k0_opt,
         );
@@ -3110,27 +2850,26 @@ fn price_multi_fixing_tarf_dp<T: Real>(
             u0_j,
             p0 == 0,
         );
-        pv_j = pv_j + alive_j * cont_pv_j;
-        acc_out += alive_t * out_t[1];
-        reach += alive_t * out_t[2];
-        ko += alive_t * out_t[3];
+        out.pv = out.pv + alive_j * cont_pv_j;
+        out.acc += alive_j.v * out_t[1];
+        out.reach += alive_j.v * out_t[2];
+        out.ko += alive_j.v * out_t[3];
     }
-
-    TarfRawOut {
-        pv: pv_j,
-        acc: acc_out,
-        reach,
-        ko,
+    if scale != 1. {
+        out.pv.d1 = out.pv.d1 / scale;
+        out.pv.d2 = out.pv.d2 / scale / scale;
     }
+    out
 }
 
 /// Price an exact-fixing FX TARF using the calibrated LSV surface (`density`,
 /// `leverage`, `variance_grid`) for integrated local-stochastic variance at each
 /// fixing date (falling back to `spec.volatility` only when all surface slices
-/// have zero variance), evaluating exact truncated lognormal expectations for
-/// single-fixing TARFs and 2D `(log-spot, accumulated-profit)` backward Markov
-/// dynamic programming for multi-fixing TARFs, with exact spot `delta` and
-/// `gamma` through the full schedule.
+/// have zero variance), evaluating truncated lognormal expectations for
+/// single-fixing TARFs and 2D `(log-moneyness, accumulated-profit)` backward Markov
+/// dynamic programming for multi-fixing TARFs. The spot derivatives follow
+/// the same quadrature and interpolation as the price. Discontinuous
+/// payments require a resolved grid near their cash thresholds.
 pub fn try_price_fx_lsv_tarf_pde<T: Real>(
     surface: &CalibratedFxLsvSurface<T>,
     spec: &FxExactTarfScheduleSpec<T>,
@@ -3207,7 +2946,11 @@ pub fn try_price_fx_lsv_tarf_pde<T: Real>(
                 for (j, &v_val) in surface.variance_grid.iter().enumerate() {
                     let p = surface.density[row + j];
                     let l = surface.leverage[row + j];
-                    if !p.all_lanes_finite() || !l.all_lanes_finite() || p.val() < 0.0 {
+                    if !p.all_lanes_finite()
+                        || !l.all_lanes_finite()
+                        || p.val() < 0.0
+                        || l.val() < 0.0
+                    {
                         return Err(FxLsvTarfError::InvalidInput("invalid LSV surface"));
                     }
                     mass_k += p;
@@ -3245,29 +2988,72 @@ pub fn try_price_fx_lsv_tarf_pde<T: Real>(
 
         let use_spec_vol_fallback =
             slice_vars.iter().all(|v| v.val() <= 0.0) && spec.volatility.val() > 0.0;
-        let mut cum_vars = Vec::with_capacity(spec.fixing_times.len());
-        let mut step_vars = Vec::with_capacity(spec.fixing_times.len());
+        let mut steps = Vec::with_capacity(spec.fixing_times.len());
         let mut prev_w = T::zero();
-        for &tm in &spec.fixing_times {
-            let w_m = if use_spec_vol_fallback {
-                spec.volatility * spec.volatility * T::from_f64(tm)
+        let mut prev_t = 0.;
+        let positive_root = |v: T| if v.val() > 0. { v.sqrt() } else { T::zero() };
+        for (&t_m, &ts) in spec.fixing_times.iter().zip(&settlement_times) {
+            let dt = t_m - prev_t;
+            let (dw, sig, total_sig) = if use_spec_vol_fallback {
+                // A positive width can survive even if its square underflows.
+                let sig = spec.volatility * dt.sqrt();
+                (sig * sig, sig, spec.volatility * t_m.sqrt())
             } else {
-                integrated_lsv_variance(&live_times, &slice_vars, tm)
+                let w = integrated_lsv_variance(&live_times, &slice_vars, t_m);
+                let dw = if w.val() > prev_w.val() {
+                    let dw = w - prev_w;
+                    prev_w = w;
+                    dw
+                } else {
+                    T::zero()
+                };
+                (dw, positive_root(dw), positive_root(w))
             };
-            let dw = w_m - prev_w;
-            if dw.val() > 0.0 {
-                step_vars.push(dw);
-                prev_w = w_m;
-            } else {
-                step_vars.push(T::zero());
+            let mu = (spec.domestic_rate - spec.foreign_rate) * dt - dw * 0.5;
+            let df = (-spec.domestic_rate * ts).exp();
+            if !sig.all_lanes_finite()
+                || !total_sig.all_lanes_finite()
+                || !df.all_lanes_finite()
+                || (!mu.all_lanes_finite() && spec.fixing_times.len() > 1)
+            {
+                return Err(FxLsvTarfError::NonFiniteOutput);
             }
-            cum_vars.push(w_m);
+            steps.push(TarfStep {
+                t_m,
+                mu,
+                sig,
+                total_sig,
+                df,
+            });
+            prev_t = t_m;
         }
 
-        let raw = if spec.fixing_times.len() == 1 {
-            price_single_fixing_tarf(spec, spec.fixing_times[0], settlement_times[0], cum_vars[0])
+        // A power-of-two unit preserves cash ties while keeping the
+        // intermediate probability derivatives and spot gamma in range.
+        let unit = ql_ad::scalbn_bits(1., ql_ad::frexp_bits(spec.spot.val()).1 - 1);
+        let raw = if !(1e-40..=1e40).contains(&spec.spot.val())
+            && (spec.strike.val() / unit).is_normal()
+            && (spec.target_cap.val() == 0. || (spec.target_cap.val() / unit).is_normal())
+            && (spec.smoothing_eps / unit).is_finite()
+            && spec
+                .knockout_barrier
+                .is_none_or(|b| (b.val() / unit).is_normal())
+        {
+            let scaled = FxExactTarfScheduleSpec {
+                spot: spec.spot / unit,
+                strike: spec.strike / unit,
+                target_cap: spec.target_cap / unit,
+                knockout_barrier: spec.knockout_barrier.map(|b| b / unit),
+                smoothing_eps: spec.smoothing_eps / unit,
+                ..spec.clone()
+            };
+            let mut out = price_tarf_schedule(&scaled, &steps);
+            out.pv.v = out.pv.v * unit;
+            out.pv.d2 = out.pv.d2 / unit;
+            out.acc = out.acc * unit;
+            out
         } else {
-            price_multi_fixing_tarf_dp(spec, &settlement_times, &cum_vars, &step_vars)
+            price_tarf_schedule(spec, &steps)
         };
 
         let mass_error = last_mass - T::one();
@@ -3328,182 +3114,8 @@ pub struct FxTriangularSmileReport<T: Real = f64> {
     pub effective_volatility: T,
     pub call_prices: Vec<T>,
     pub implied_volatilities: Vec<T>,
+    /// First-strike put-call residual, C + DF K − (P + DF F).
     pub parity_error: T,
-}
-
-fn black_call_jet<T: Real>(f: T, k: T, vt: T, df: T, d1_val: f64, d2_val: f64) -> T {
-    let w = ScaledJetCoeff::from_f64;
-    let f0 = f.val();
-    let k0 = k.val();
-    let vt0 = vt.val();
-    let df0 = df.val();
-    let f_sc = w(f0);
-    let k_sc = w(k0);
-    let vt_sc = w(vt0);
-    let df_sc = w(df0);
-    let half_ln_tau = 0.5 * std::f64::consts::TAU.ln();
-    let pdf_scaled = |d: f64| -> ScaledJetCoeff {
-        if d.abs() < 37.0 {
-            w(norm_pdf(d))
-        } else {
-            ScaledJetCoeff::from_log_product(1.0, -0.5 * d * d - half_ln_tau)
-        }
-    };
-    let vega_sc = if d1_val.abs() <= d2_val.abs() {
-        f_sc * pdf_scaled(d1_val)
-    } else {
-        k_sc * pdf_scaled(d2_val)
-    };
-    let phi_d1_sc = if d1_val > 37.0 {
-        w(1.0)
-    } else if d1_val >= -37.0 {
-        w(norm_cdf(d1_val))
-    } else {
-        (vega_sc * w(normal_mills_ratio(-d1_val))) / f_sc
-    };
-    let phi_d2_sc = if d2_val > 37.0 {
-        w(1.0)
-    } else if d2_val >= -37.0 {
-        w(norm_cdf(d2_val))
-    } else {
-        (vega_sc * w(normal_mills_ratio(-d2_val))) / k_sc
-    };
-    let c_sc = if d1_val <= 0.0 {
-        vega_sc * scaled_normal_mills_drop(-d1_val, vt0)
-    } else if d2_val >= 0.0 {
-        w(f0 - k0) + vega_sc * scaled_normal_mills_drop(d2_val, vt0)
-    } else if d1_val > 10.0 {
-        let k_phi2_sc = if d2_val < -10.0 {
-            vega_sc * w(normal_mills_ratio(-d2_val))
-        } else {
-            k_sc * w(norm_cdf(d2_val))
-        };
-        f_sc - (vega_sc * w(normal_mills_ratio(d1_val)) + k_phi2_sc)
-    } else if d2_val < -10.0 {
-        f_sc * w(norm_cdf(d1_val)) - vega_sc * w(normal_mills_ratio(-d2_val))
-    } else {
-        let diff_cdf = 0.5
-            * (erf(d1_val * std::f64::consts::FRAC_1_SQRT_2)
-                + erf(-d2_val * std::f64::consts::FRAC_1_SQRT_2));
-        w(f0 - k0) * w(norm_cdf(d2_val)) + f_sc * w(diff_cdf)
-    };
-    let value = (df_sc * c_sc).to_f64();
-    let mut term = Jet2Term::<4>::zero();
-    term.grad = [
-        df_sc * phi_d1_sc,
-        -(df_sc * phi_d2_sc),
-        df_sc * vega_sc,
-        c_sc,
-    ];
-    if T::needs_second_order() {
-        let df_vega_over_vt = (df_sc * vega_sc) / vt_sc;
-        let c_ff = df_vega_over_vt / (f_sc * f_sc);
-        let c_kk = df_vega_over_vt / (k_sc * k_sc);
-        let c_fk = -(df_vega_over_vt / (f_sc * k_sc));
-        let c_fv = -(df_vega_over_vt * d2_val) / f_sc;
-        let c_kv = (df_vega_over_vt * d1_val) / k_sc;
-        let c_vv = (df_vega_over_vt * d1_val) * d2_val;
-        term.hess = [
-            [c_ff, c_fk, c_fv, phi_d1_sc],
-            [c_fk, c_kk, c_kv, -phi_d2_sc],
-            [c_fv, c_kv, c_vv, vega_sc],
-            [phi_d1_sc, -phi_d2_sc, vega_sc, ScaledJetCoeff::ZERO],
-        ];
-    }
-    T::lift_jet2(&[f, k, vt, df], value, &term)
-}
-
-fn black_call<T: Real>(f: T, k: T, vol: T, t: T, df: T) -> T {
-    if vol.val() <= 0.0 || t.val() <= 0.0 {
-        return df * (f - k).max_val(T::zero());
-    }
-    let vt_val = vol.val() * t.val().sqrt();
-    if !vt_val.is_finite() {
-        return df * f;
-    }
-    if vt_val <= 0.0 {
-        return df * (f - k).max_val(T::zero());
-    }
-    let f0 = f.val();
-    let k0 = k.val();
-    let ratio = f0 / k0;
-    let log_fk = if (0.5..=2.0).contains(&ratio) {
-        ((f0 - k0) / k0).ln_1p()
-    } else if ratio.is_normal() {
-        ratio.ln()
-    } else {
-        f0.ln() - k0.ln()
-    };
-    let d1_val = log_fk / vt_val + 0.5 * vt_val;
-    let d2_val = log_fk / vt_val - 0.5 * vt_val;
-    if d1_val > 70.0 && d2_val > 70.0 {
-        return df * (f - k);
-    }
-    if d1_val < -70.0 && d2_val < -70.0 {
-        return T::zero();
-    }
-    if d1_val > 70.0 && d2_val < -70.0 {
-        return df * f;
-    }
-    if vt_val <= 1e-4
-        && (1e-75..=1e75).contains(&f0)
-        && (1e-75..=1e75).contains(&k0)
-        && ((f0 - k0) / k0).abs() <= 1e-4
-    {
-        return ql_vol::black76_price(f, k, vol * t.sqrt(), T::one(), df, true);
-    }
-    black_call_jet(f, k, vol * t.sqrt(), df, d1_val, d2_val)
-}
-
-fn cross_effective_vol<T: Real>(a: T, b: T, rho: T) -> T {
-    let a0 = a.val();
-    let b0 = b.val();
-    let s = a0.abs().max(b0.abs());
-    if s <= 0.0 {
-        return T::zero();
-    }
-    let rho0 = rho.val();
-    let ua = a0 / s;
-    let ub = b0 / s;
-    let q0 = if rho0 > 0.0 {
-        let diff = ua - ub;
-        diff * diff + 2.0 * (1.0 - rho0) * ua * ub
-    } else {
-        ua * ua + ub * ub - 2.0 * rho0 * ua * ub
-    };
-    if q0 <= 0.0 {
-        return T::zero();
-    }
-    let r0 = q0.sqrt();
-    let v0 = s * r0;
-    if v0 <= 0.0 {
-        return T::zero();
-    }
-    let ga = if rho0 > 0.0 {
-        ((ua - ub) + (1.0 - rho0) * ub) / r0
-    } else {
-        (ua - rho0 * ub) / r0
-    };
-    let gb = if rho0 > 0.0 {
-        ((ub - ua) + (1.0 - rho0) * ua) / r0
-    } else {
-        (ub - rho0 * ua) / r0
-    };
-    let grho = -(s * (ua * ub / r0));
-    let da = a - T::from_f64(a0);
-    let db = b - T::from_f64(b0);
-    let drho = rho - T::from_f64(rho0);
-    let lin = T::from_f64(v0) + da * ga + db * gb + drho * grho;
-    if !T::needs_second_order() {
-        return lin;
-    }
-    let one_m_rho2 = (1.0 - rho0) * (1.0 + rho0);
-    let w = db * ua - da * ub;
-    let q_ab = (w * w) * (0.5 * one_m_rho2 / q0) / v0;
-    let q_ar = (da * drho) * (-(ub * ub * gb / q0));
-    let q_br = (db * drho) * (-(ua * ua * ga / q0));
-    let q_rr = (drho * drho) * (-0.5 * s * (ua * ub) * (ua * ub) / (q0 * r0));
-    lin + q_ab + q_ar + q_br + q_rr
 }
 
 pub fn try_synthesize_fx_triangular_cross_smile<T: Real>(
@@ -3533,25 +3145,25 @@ pub fn try_synthesize_fx_triangular_cross_smile<T: Real>(
             return Err(FxLsvTarfError::InvalidInput("triangular smile domain"));
         }
         let f = spec.spot_a_u / spec.spot_b_u;
-        let vol = cross_effective_vol(spec.volatility_a_u, spec.volatility_b_u, spec.correlation);
+        let vol = ql_math::correlated_difference_std_dev(
+            spec.volatility_a_u,
+            spec.volatility_b_u,
+            spec.correlation,
+        );
         let calls = spec
             .strikes
             .iter()
             .copied()
-            .map(|k| black_call(f, k, vol, spec.maturity, spec.discount_factor_u))
+            .map(|k| black76_price(f, k, vol, spec.maturity, spec.discount_factor_u, true))
             .collect::<Vec<_>>();
         if vol.val() <= 0.0 && spec.strikes.iter().any(|k| k.val() != f.val()) {
             return Err(FxLsvTarfError::CalibrationFailed("implied volatility IFT"));
         }
         let iv = vec![vol; calls.len()];
-        let parity = calls.first().copied().unwrap_or(T::zero())
-            - black_call(
-                f,
-                spec.strikes[0],
-                vol,
-                spec.maturity,
-                spec.discount_factor_u,
-            );
+        let k = spec.strikes[0];
+        let df = spec.discount_factor_u;
+        let put = black76_price(f, k, vol, spec.maturity, df, false);
+        let parity = (calls[0] + df * k) - (put + df * f);
         if !f.all_lanes_finite()
             || !vol.all_lanes_finite()
             || !parity.all_lanes_finite()
@@ -3634,7 +3246,7 @@ pub fn try_ndf_lag_convexity_forward<T: Real>(
         }
         let lag = s.settlement_time - s.fixing_time;
         let t = s.fixing_time;
-        let factor = if s.inverse_usd_settlement {
+        let log_factor = if s.inverse_usd_settlement {
             // Foreign (USD) T_s-forward measure adjustment for inverse-settled NDF:
             // K_inv = 1 / E^{Q_f^{T_s}}[1 / S(T_f)].
             let bf = lag * decay_ratio(s.foreign_mean_reversion * lag);
@@ -3645,7 +3257,7 @@ pub fn try_ndf_lag_convexity_forward<T: Real>(
             let bracket = -s.correlation_spot_foreign * s.spot_volatility * bf01
                 + T::from_f64(0.5) * s.foreign_volatility * bf01 * bf01
                 - s.correlation_domestic_foreign * s.domestic_volatility * fd_int;
-            (s.foreign_volatility * bf * bracket).exp()
+            s.foreign_volatility * bf * bracket
         } else {
             let bd = lag * decay_ratio(s.domestic_mean_reversion * lag);
             let xd = s.domestic_mean_reversion * t;
@@ -3655,10 +3267,11 @@ pub fn try_ndf_lag_convexity_forward<T: Real>(
             let bracket = s.correlation_spot_domestic * s.spot_volatility * bd01
                 + T::from_f64(0.5) * s.domestic_volatility * bd01 * bd01
                 - s.correlation_domestic_foreign * s.foreign_volatility * df_int;
-            (-s.domestic_volatility * bd * bracket).exp()
+            -s.domestic_volatility * bd * bracket
         };
+        let factor = log_factor.exp();
         let lag_forward = s.delivery_forward * factor;
-        let smile_shift = factor - T::one();
+        let smile_shift = log_factor.exp_m1();
         if ![lag_forward, factor, smile_shift, lag]
             .iter()
             .all(|x| x.all_lanes_finite())

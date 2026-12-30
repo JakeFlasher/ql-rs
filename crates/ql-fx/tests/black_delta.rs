@@ -187,6 +187,52 @@ fn independent_carry_vol_and_quote_risks_include_the_moving_strike() {
     assert!(c.strike_from_delta(Dual::<1>::from_value(0.25)).unwrap().d[0] < -10000.);
 }
 #[test]
+fn nested_delta_and_vol_risk_cancel_at_the_quoted_strike() {
+    use ql_ad::{Jet1, Real};
+    type J = Jet1<Dual2<2>>;
+    let c = J::from_f64;
+    for dt in DT {
+        for (side, delta) in [(Side::Put, -0.25), (Side::Call, 0.25)] {
+            for lane in 0..2 {
+                let width = J {
+                    v: Dual2::variable(0.2, 0),
+                    dv: Dual2::from_value(f64::from(lane == 0)),
+                };
+                let target = J {
+                    v: Dual2::variable(delta, 1),
+                    dv: Dual2::from_value(f64::from(lane == 1)),
+                };
+                let calc = Calc::new(side, dt, c(1.11), c(0.951), c(0.982), width).unwrap();
+                let strike = calc.strike_from_delta(target).unwrap();
+                let residual = calc.delta_from_strike(strike).unwrap() - target;
+                for value in residual.dv.d2.into_iter().flatten() {
+                    close(value, 0., 1e-10);
+                }
+            }
+        }
+    }
+}
+#[test]
+fn nested_tail_strike_risk_survives_an_underflowing_unit_delta() {
+    use ql_ad::{Jet1, Real};
+    type J = Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let scale = J::variable(Dual2::variable(1., 0));
+    // Decimal inverse-function derivatives of K(delta * scale) at z = −40.
+    for (dt, delta, d3) in [
+        (D::Spot, 3.6558935409150296e-50, -0.274959335495687),
+        (
+            D::PremiumAdjustedSpot,
+            1.9860948984137683e-48,
+            -0.27290656029613963,
+        ),
+    ] {
+        let calc = Calc::new(Side::Call, dt, c(1.), c(1e300), c(1e300), c(0.1)).unwrap();
+        let strike = calc.strike_from_delta(scale * delta).unwrap();
+        close(strike.dv.d2[0][0], d3, 5e-12);
+    }
+}
+#[test]
 fn price_space_vanna_volga_recovers_anchors_and_has_an_independent_heldout_price() {
     let s = 1.11;
     let dd = (-0.04_f64).exp();
@@ -394,4 +440,148 @@ fn fx_vv_anchors_roll_back_arena_tape_on_err() {
     );
     assert_eq!(TapeScope::with_active(|t| t.len()), before_px);
     drop(guard.stop());
+}
+
+#[test]
+fn scaled_spot_delta_round_trips_gaussian_tails_beyond_float_range() {
+    // Decimal Mills expansion times the discount factor, before rounding.
+    for (distance, expected) in [
+        (38., 2.8854283600687843e-16),
+        (40., 3.65589354091503e-50),
+        (52., 5.231265056916667e-290),
+    ] {
+        for (side, sign) in [(Side::Call, 1.), (Side::Put, -1.)] {
+            let k = ((0.05 + distance * sign) * 0.1_f64).exp();
+            let calc = Calc::new(side, D::Spot, 1., 1e300, 1e300, 0.1).unwrap();
+            let delta = calc.delta_from_strike(k).unwrap();
+            close(delta / (sign * expected), 1., 2e-12);
+            close(
+                calc.strike_from_delta(sign * expected).unwrap() / k,
+                1.,
+                5e-14,
+            );
+        }
+    }
+    type J = Dual2<1>;
+    let calc = Calc::new(
+        Side::Call,
+        D::Spot,
+        J::from_value(1.),
+        J::from_value(1e300),
+        J::from_value(1e300),
+        J::from_value(0.1),
+    )
+    .unwrap();
+    let k = J::variable(4.005_f64.exp(), 0);
+    let delta = calc.delta_from_strike(k).unwrap();
+    let hazard = 40.02496884720726;
+    close(delta.d1[0] * k.val / delta.val, -10. * hazard, 2e-10);
+    let round = calc.strike_from_delta(delta).unwrap();
+    close(round.val / k.val, 1., 5e-14);
+    close(round.d1[0], 1., 1e-12);
+    close(round.d2[0][0], 0., 1e-12);
+}
+
+#[test]
+fn wide_vanna_volga_wings_recover_flat_and_pillar_prices() {
+    let strikes = [(-5_f64).exp(), 1., 5_f64.exp()];
+    for vols in [[0.1; 3], [0.12, 0.1, 0.11]] {
+        let anchors = FxVvAnchors::from_strikes(1., 1., 1., 1., strikes, vols).unwrap();
+        for (k, v) in strikes.into_iter().zip(vols) {
+            for side in [Side::Put, Side::Call] {
+                assert_eq!(
+                    anchors.vanilla_price(k, side).unwrap(),
+                    black76_price(1., k, v, 1., 1., side == Side::Call)
+                );
+            }
+        }
+        if vols == [0.1; 3] {
+            let k = 1.01;
+            assert_eq!(
+                anchors.vanilla_price(k, Side::Call).unwrap(),
+                black76_price(1., k, 0.1, 1., 1., true)
+            );
+        }
+    }
+}
+
+#[test]
+fn flat_wing_vega_survives_when_the_pillar_density_underflows() {
+    type J = Dual2<1>;
+    let d = J::from_value;
+    let k = 1.01_f64;
+    let strikes = [(-5_f64).exp(), 1., 5_f64.exp()];
+    let a = FxVvAnchors::from_strikes(
+        d(1.),
+        d(1.),
+        d(1.),
+        1.,
+        strikes.map(d),
+        [d(0.1), d(0.1), J::variable(0.1, 0)],
+    )
+    .unwrap();
+    let value = a.vanilla_price(d(k), Side::Call).unwrap();
+    // At a flat smile the pillar vega cancels its own inverse weight.
+    let lagrange = (k.ln() + 5.) * k.ln() / 50.;
+    let vega = ql_vol::black76_greeks(1., k, 0.1, 1., 1., true).3;
+    close(value.d1[0], lagrange * vega, 1e-15);
+    close(
+        value.d2[0][0],
+        lagrange * vega * (-50. + 0.05) * (-50. - 0.05) / 0.1,
+        1e-12,
+    );
+}
+
+#[test]
+fn remote_smile_premium_cancels_the_vega_ratio_before_rounding() {
+    type J = Dual2<1>;
+    let d = J::from_value;
+    let strikes = [(-5_f64).exp(), 1., 5_f64.exp()];
+    // 120-digit Black premium differences, times the original VV hedge ratio.
+    for (i, k, side, wing, pv, vega, volga) in [
+        (
+            2,
+            1.01,
+            Side::Call,
+            0.09999,
+            0.03527506485544964,
+            0.0003093777430775775,
+            7.736756640486357,
+        ),
+        (
+            2,
+            1.01,
+            Side::Call,
+            0.10005,
+            0.03527510792699288,
+            0.0013852863236148944,
+            34.580227108742016,
+        ),
+        (
+            0,
+            0.99,
+            Side::Put,
+            0.09999,
+            0.0348782760728476,
+            0.000309352953447361,
+            7.736136714391207,
+        ),
+        (
+            0,
+            0.99,
+            Side::Put,
+            0.10005,
+            0.034_878_319_140_939_63,
+            0.001385175324241233,
+            34.57745628549436,
+        ),
+    ] {
+        let mut vols = [d(0.1); 3];
+        vols[i] = J::variable(wing, 0);
+        let a = FxVvAnchors::from_strikes(d(1.), d(1.), d(1.), 1., strikes.map(d), vols).unwrap();
+        let value = a.vanilla_price(d(k), side).unwrap();
+        close(value.val, pv, 1e-15);
+        close(value.d1[0] / vega, 1., 1e-10);
+        close(value.d2[0][0] / volga, 1., 1e-10);
+    }
 }

@@ -4,10 +4,10 @@
 use crate::{
     BondCallPut, CallableBondMarket, CallableBondValue, DatedCallableBond, DatedCallableBondError,
 };
-use ql_ad::{Dual, Real};
+use ql_ad::{Dual, Real, TapeScope};
 use ql_curves::{CashflowDiscount, Compounding, DatedCashflowError, YieldTermStructure};
 use ql_instruments::DatedBondPrice;
-use ql_math::{MathError, brent_solve};
+use ql_math::{MathError, try_brent_solve};
 use ql_models::HullWhite1F;
 use ql_time::{Date, DayCounter, Frequency};
 use thiserror::Error;
@@ -72,7 +72,8 @@ impl<T: Real> QuoteScale<T> {
         finite(s)?;
         if let Some((n, base)) = self.base {
             let q = finite((s * (self.tm / n)).exp_m1() * base * (n / self.tq))?;
-            self.model(q)?; // A finite quote can round to its unattainable lower bound.
+            // A finite quote can round to its unattainable lower bound.
+            TapeScope::probe(|| self.model(q).map(|_| ()))?;
             Ok(q)
         } else {
             finite(s * (self.tm / self.tq))
@@ -90,7 +91,7 @@ impl CallableOasConvention<'_> {
         if start < curve.reference_date() || start >= mat {
             return Err(E::InvalidInput);
         }
-        let t = |d| m.model_clock.year_fraction(m.as_of, d, None, None);
+        let t = |d| ql_curves::curve_time(m.model_clock, m.as_of, d);
         let tm = t(mat) - t(start);
         let tq = self.quote_clock.year_fraction(start, mat, None, None);
         if ![tm, tq].iter().all(|&x| x.is_finite() && x > 0.) {
@@ -125,7 +126,7 @@ impl CallableOasConvention<'_> {
         maturity: Date,
         quote: T,
     ) -> Result<T, E> {
-        self.scale(m, curve, maturity)?.model(quote)
+        TapeScope::rollback_on_err(|| self.scale(m, curve, maturity)?.model(quote))
     }
     pub fn quoted_spread<T: Real>(
         &self,
@@ -134,7 +135,7 @@ impl CallableOasConvention<'_> {
         maturity: Date,
         model_spread: T,
     ) -> Result<T, E> {
-        self.scale(m, curve, maturity)?.quote(model_spread)
+        TapeScope::rollback_on_err(|| self.scale(m, curve, maturity)?.quote(model_spread))
     }
     pub fn price<T: Real>(
         &self,
@@ -143,8 +144,10 @@ impl CallableOasConvention<'_> {
         curve: &dyn YieldTermStructure<T>,
         quote: T,
     ) -> Result<CallableBondValue<T>, E> {
-        let s = self.model_spread(m, curve, bond.maturity(), quote)?;
-        Ok(bond.price(m, curve, s)?)
+        TapeScope::rollback_on_err(|| {
+            let s = self.scale(m, curve, bond.maturity())?.model(quote)?;
+            Ok(bond.price(m, curve, s)?)
+        })
     }
 
     /// Solve on the specified continuous model-spread bracket; select a locally
@@ -153,6 +156,17 @@ impl CallableOasConvention<'_> {
     /// curve and contractual strike sensitivities. A resolvable spread-direction
     /// kink is reported instead of a spurious smooth inverse.
     pub fn implied<T: Real>(
+        &self,
+        bond: &DatedCallableBond<T>,
+        m: CallableBondMarket<'_, T>,
+        curve: &dyn YieldTermStructure<T>,
+        target: DatedBondPrice<T>,
+        model_bracket: [f64; 2],
+    ) -> Result<T, E> {
+        TapeScope::rollback_on_err(|| self.implied_inner(bond, m, curve, target, model_bracket))
+    }
+
+    fn implied_inner<T: Real>(
         &self,
         bond: &DatedCallableBond<T>,
         m: CallableBondMarket<'_, T>,
@@ -216,8 +230,11 @@ impl CallableOasConvention<'_> {
             grid: m.grid,
         };
         let eval = |x: f64| -> Result<D, E> {
-            let v = frozen.price(mm, &ym, D::variable(x, 0))?;
-            Ok(v.dirty_per_100)
+            // The frozen curve can still call into a live reverse-mode curve.
+            TapeScope::probe(|| {
+                let v = frozen.price(mm, &ym, D::variable(x, 0))?;
+                Ok(v.dirty_per_100)
+            })
         };
         let lhs = eval(lo)?.val;
         let rhs = eval(hi)?.val;
@@ -227,24 +244,14 @@ impl CallableOasConvention<'_> {
         if lhs < target_value.val() || rhs > target_value.val() {
             return Err(E::Solve(MathError::NotBracketed));
         }
-        let mut err = None;
-        let root = brent_solve(
-            |x| match eval(x) {
-                Ok(v) => v.val - target_value.val(),
-                Err(e) => {
-                    err = Some(e);
-                    f64::NAN
-                }
-            },
+        let root = try_brent_solve(
+            |x| eval(x).map(|v| v.val - target_value.val()),
             lo,
             hi,
             4. * f64::EPSILON,
             128,
-        );
-        if let Some(e) = err {
-            return Err(e);
-        }
-        let root = root?;
+            E::Solve,
+        )?;
         let v = eval(root)?;
         let slope = v.d[0];
         if !slope.is_finite() || slope >= -(f64::EPSILON * target_value.val() / (1. + root.abs())) {
@@ -268,11 +275,11 @@ impl CallableOasConvention<'_> {
             s = finite(s - residual / slope)?;
         }
         let q = scale.quote(s)?;
-        let v = bond.price(m, curve, scale.model(q)?)?;
-        let px = v.dirty_per_100;
-        if v.dirty_per_100.val() <= 0.
-            || (px.val() - target_value.val()).abs()
-                > 256. * f64::EPSILON * (1. + target_value.val())
+        let px = TapeScope::probe(|| -> Result<f64, E> {
+            Ok(bond.price(m, curve, scale.model(q)?)?.dirty_per_100.val())
+        })?;
+        if px <= 0.
+            || (px - target_value.val()).abs() > 256. * f64::EPSILON * (1. + target_value.val())
         {
             return Err(E::Numerical);
         }
@@ -283,6 +290,17 @@ impl CallableOasConvention<'_> {
     /// continuous zero shift per *curve* year holding the continuous model
     /// spread fixed, not a bump of the quoted OAS. Both reoptimize exercise.
     pub fn effective_risk<T: Real>(
+        &self,
+        bond: &DatedCallableBond<T>,
+        m: CallableBondMarket<'_, T>,
+        curve: &dyn YieldTermStructure<T>,
+        quote: T,
+        bump: f64,
+    ) -> Result<CallableOasRisk<T>, E> {
+        TapeScope::rollback_on_err(|| self.effective_risk_inner(bond, m, curve, quote, bump))
+    }
+
+    fn effective_risk_inner<T: Real>(
         &self,
         bond: &DatedCallableBond<T>,
         m: CallableBondMarket<'_, T>,

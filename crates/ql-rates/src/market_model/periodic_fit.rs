@@ -1,6 +1,7 @@
 use super::{
     ForwardDynamics, HomogeneityError, HomogeneityPriority, MarketModelError,
     MaxHomogeneityCalibration, MaxHomogeneityFit, PeriodicSwaptionPrior, TenorCurve,
+    calibration::{check_roots, frozen_vol, identity, swap_sd},
 };
 use nalgebra::{DMatrix, DVector};
 use thiserror::Error;
@@ -70,14 +71,6 @@ struct QuoteMap<'a> {
     from_forwards: Vec<f64>,
 }
 
-fn identity(n: usize) -> std::result::Result<Vec<f64>, MarketModelError> {
-    let mut m = vec![0.; n.checked_mul(n).ok_or(MarketModelError::Shape)?];
-    for j in 0..n {
-        m[j * n + j] = 1.;
-    }
-    Ok(m)
-}
-
 impl<'a> QuoteMap<'a> {
     fn new(
         curve: &TenorCurve<f64>,
@@ -113,7 +106,16 @@ impl<'a> QuoteMap<'a> {
                 Ok(out)
             };
         let from_forwards = product(&z, &y, m)?;
-        let coarse = product(&from_forwards, &fine, n)?;
+        let mut coarse = product(&from_forwards, &fine, n)?;
+        // A common suffix has exactly the same par swaps and displacements.
+        // Avoid fictitious loadings from multiplying two inverse Jacobians.
+        for j in (0..m).rev() {
+            let i = p.coarse_bonds()[j];
+            if n - i != m - j || coarse_curve.accruals()[j] != curve.accruals()[i] {
+                break;
+            }
+            coarse[j * n..(j + 1) * n].copy_from_slice(&id[i * n..(i + 1) * n]);
+        }
         Ok(Self {
             resets,
             coarse_bonds: p.coarse_bonds(),
@@ -154,27 +156,8 @@ impl<'a> QuoteMap<'a> {
     ) -> std::result::Result<(Vec<f64>, Vec<f64>), MarketModelError> {
         let n = self.resets.len();
         let k = self.factors;
-        if roots.len() != n || roots.iter().any(|r| n.checked_mul(k) != Some(r.len())) {
-            return Err(MarketModelError::Shape);
-        }
-        for (h, r) in roots.iter().enumerate() {
-            if r.iter().any(|x| !x.is_finite()) || r[..h * k].iter().any(|&x| x != 0.) {
-                return Err(MarketModelError::Domain);
-            }
-        }
-        let eval = |j: usize, w: &[f64]| {
-            let mut s = 0.0_f64;
-            for r in &roots[..=j] {
-                for f in 0..k {
-                    let b = (j..n).fold(0., |v, i| w[i].mul_add(r[i * k + f], v));
-                    s = s.hypot(b);
-                }
-            }
-            let v = s / self.resets[j].sqrt();
-            v.is_finite()
-                .then_some(v)
-                .ok_or(MarketModelError::Numerical)
-        };
+        check_roots(roots, n, k)?;
+        let eval = |i: usize, w: &[f64]| frozen_vol(roots, w, i, k, self.resets[i]);
         let f = self
             .fine
             .chunks_exact(n)
@@ -294,11 +277,7 @@ impl Market<'_> {
         let base = self.prior.roots(&scales, self.caps[n - 1])?;
         let anchor_vol = self.anchor.map(|(p, _)| {
             let k = self.map.factors;
-            let sd = base[..=p]
-                .iter()
-                .flat_map(|r| &r[p * k..(p + 1) * k])
-                .copied()
-                .fold(0., f64::hypot);
+            let sd = swap_sd(&base, p, k);
             sd / self.map.resets[p].sqrt() * self.map.fine[p * n + p].abs()
         });
         let (fit, (fine, coarse)) = if let Some((p, _)) = self.anchor
@@ -471,12 +450,7 @@ impl PeriodicCalibration {
                 let target = caplet_vols[p];
                 if (v - target).abs() > 32. * n as f64 * f64::EPSILON * v.max(target) {
                     let mut scales = current.scales.clone();
-                    let x = scales[j] * (target / v);
-                    scales[j] = if x.is_normal() {
-                        x
-                    } else {
-                        (scales[j].ln() + target.ln() - v.ln()).exp()
-                    };
+                    scales[j] = ql_math::scaled_math::mul_ratio(scales[j], target, v);
                     if !scales[j].is_finite() || scales[j] <= 0. {
                         return Err(MarketModelError::Numerical.into());
                     }

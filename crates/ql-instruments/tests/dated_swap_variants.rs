@@ -1,12 +1,13 @@
 #![allow(clippy::excessive_precision)]
 
 use ql_ad::{Dual2, Real};
-use ql_curves::{BmaIndex, FixingPolicy, FlatForwardCurve, IndexFixings, RateIndex};
+use ql_curves::{BmaIndex, DiscountCurve, FixingPolicy, FlatForwardCurve, IndexFixings, RateIndex};
 use ql_instruments::{
-    DatedArithmeticAverageOis, DatedArithmeticAverageOisTerms, DatedBmaSwap, DatedBmaSwapTerms,
-    DatedMultipleResetsSwap, DatedMultipleResetsTerms, DatedZeroCouponSwap, IborCouponConvention,
-    IndexMarket, KatsumiTakadaConvexity, OvernightConvention, SubPeriodMethod, SwapPayment,
-    SwapType, SwapValuationDates, ZeroCouponFixedLeg,
+    DatedArithmeticAverageOis, DatedArithmeticAverageOisTerms, DatedArithmeticOisRateHelper,
+    DatedBmaSwap, DatedBmaSwapTerms, DatedMultipleResetsSwap, DatedMultipleResetsTerms,
+    DatedZeroCouponSwap, IborCouponConvention, IndexMarket, KatsumiTakadaConvexity,
+    OvernightConvention, SubPeriodMethod, SwapPayment, SwapType, SwapValuationDates,
+    ZeroCouponFixedLeg,
 };
 use ql_time::{
     BitsetCalendar, BusinessDayConvention as Bdc, Date, DateGenerationRule, DayCounter, Period,
@@ -450,6 +451,198 @@ fn multiple_resets_swap_matches_cpp_quantlib_and_solves_exact_compounded_par_spr
     assert!(mrs_16.latest_relevant_date() >= d(2017, 1, 10));
 }
 
+fn arithmetic_ois_window(start: Date, end: Date, index: RateIndex) -> DatedArithmeticAverageOis {
+    let cal = Arc::new(index.fixing_calendar().clone());
+    let tenor = Period::Days(end.days() - start.days());
+    let sch = ScheduleBuilder::new(start, end, tenor, cal.clone())
+        .rule(DateGenerationRule::Zero)
+        .convention(Bdc::Unadjusted)
+        .termination_convention(Bdc::Unadjusted)
+        .try_build()
+        .unwrap();
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: Bdc::Following,
+        lag_business_days: 0,
+    };
+    DatedArithmeticAverageOis::from_schedules(
+        &sch,
+        &sch,
+        DatedArithmeticAverageOisTerms {
+            side: SwapType::Payer,
+            notional: 100.,
+            index: Arc::new(index),
+            fixed_tenor: tenor,
+            overnight_tenor: tenor,
+            fixed_clock: DayCounter::Act360,
+            overnight_clock: DayCounter::Act360,
+            fixed_payment: pay,
+            overnight_payment: pay,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn arithmetic_ois_cannot_telescope_over_an_unobserved_deposit() {
+    let today = d(2025, 8, 1);
+    let index = RateIndex::hibor(Period::Days(1)).unwrap();
+    let history = IndexFixings::empty(&index);
+    let swap = arithmetic_ois_window(d(2025, 8, 4), d(2025, 8, 7), index);
+    // Both observed deposits have zero growth. The curve only moves
+    // Aug 5–6, when there was no new HIBOR fixing.
+    let curve = DiscountCurve::new(
+        today,
+        vec![3. / 365., 4. / 365., 5. / 365., 6. / 365.],
+        vec![1., 1., 0.9997, 0.9997],
+    );
+    let helper = DatedArithmeticOisRateHelper::try_new(
+        swap,
+        today,
+        history,
+        FixingPolicy::default(),
+        DayCounter::Act365Fixed,
+        0.,
+        Some(KatsumiTakadaConvexity {
+            mean_reversion: 0.,
+            volatility: 0.,
+            telescopic_approximation: true,
+        }),
+        0.,
+    )
+    .unwrap();
+    assert_eq!(helper.implied_quote(&curve).unwrap(), 0.);
+}
+
+#[test]
+fn arithmetic_ois_weekend_stubs_count_only_the_days_held() {
+    let today = d(2025, 1, 2);
+    let friday = today.add_days(1);
+    let saturday = friday.add_days(1);
+    let monday = friday.add_days(3);
+    let kt = KatsumiTakadaConvexity {
+        mean_reversion: 0.,
+        volatility: 0.,
+        telescopic_approximation: true,
+    };
+    for (start, end) in [
+        (friday, monday),
+        (friday, saturday),
+        (saturday, monday),
+        (saturday, saturday.add_days(1)),
+    ] {
+        let swap = arithmetic_ois_window(start, end, RateIndex::estr());
+        let helper = DatedArithmeticOisRateHelper::try_new(
+            swap,
+            today,
+            IndexFixings::empty(&RateIndex::estr()),
+            FixingPolicy::default(),
+            DayCounter::Act360,
+            0.,
+            Some(kt),
+            0.,
+        )
+        .unwrap();
+        for rate in [-0.06, 0.06] {
+            let curve = FlatForwardCurve::new(today, Dual2::<1>::variable(rate, 0));
+            let quote = helper.implied_quote(&curve).unwrap();
+            // Only a complete Friday deposit can use the log-discount approximation.
+            let tau = 3. / 360.;
+            let (expected, slope) = if (start, end) == (friday, monday) {
+                (rate, 1.)
+            } else {
+                ((rate * tau).exp_m1() / tau, (rate * tau).exp())
+            };
+            close(quote.val, expected, 3e-14);
+            close(quote.d1[0], slope, 1e-14);
+        }
+    }
+}
+
+#[test]
+fn arithmetic_ois_partial_first_reset_scales_its_convexity_and_known_interest() {
+    let today = d(2025, 1, 2);
+    let friday = today.add_days(1);
+    let monday = friday.add_days(3);
+    let swap = arithmetic_ois_window(friday.add_days(1), monday.add_days(1), RateIndex::estr());
+    let index = RateIndex::estr();
+    let dc = DayCounter::Act360;
+    let price = |as_of, history: &IndexFixings, rate, vol, approx| {
+        let curve = FlatForwardCurve::new(as_of, rate);
+        let market = IndexMarket {
+            as_of,
+            history,
+            policy: FixingPolicy::default(),
+            forward: &curve,
+            curve_clock: &dc,
+        };
+        let hw = KatsumiTakadaConvexity {
+            mean_reversion: 0.,
+            volatility: vol,
+            telescopic_approximation: approx,
+        };
+        swap.price(
+            &market,
+            &curve,
+            &dc,
+            SwapValuationDates::at(as_of),
+            0.,
+            1.,
+            0.,
+            Some(hw),
+        )
+        .unwrap()
+        .fair_fixed_rate
+        .unwrap()
+    };
+    // At zero mean reversion log adjustment = -sigma^2 * t_start * dt * delay.
+    // Only two days of the Friday reset accrue. Monday has no delay.
+    let vol = 0.12_f64;
+    let adj = (-vol.powi(2) * 3. / 360_f64.powi(3)).exp_m1();
+    for approx in [false, true] {
+        let quote = price(today, &IndexFixings::empty(&index), 0., vol, approx);
+        close(quote, adj * (2. / 3.) / (3. / 360.), 1e-18);
+    }
+    // A clipped historical reset leaves Monday's forecast eligible to telescope.
+    let fixed = IndexFixings::try_new(&index, vec![(friday, 0.03)]).unwrap();
+    close(price(monday, &fixed, 0.06, 0., true), 0.04, 1e-14);
+}
+
+#[test]
+fn two_reset_arithmetic_ois_at_curve_origin_has_no_reset_convexity() {
+    let a = d(2025, 1, 7);
+    let swap = arithmetic_ois_window(a, a.add_days(2), RateIndex::estr());
+    let history = IndexFixings::empty(&RateIndex::estr());
+    let dc = DayCounter::Act360IncludeLast;
+    let curve = FlatForwardCurve::new(a, 0.);
+    let market = IndexMarket {
+        as_of: a,
+        history: &history,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &dc,
+    };
+    // The first observation starts today. The second matures at payment.
+    let hw = KatsumiTakadaConvexity {
+        mean_reversion: 0.,
+        volatility: 0.1,
+        telescopic_approximation: false,
+    };
+    let pv = swap
+        .price(
+            &market,
+            &curve,
+            &dc,
+            SwapValuationDates::at(a),
+            0.,
+            1.,
+            0.,
+            Some(hw),
+        )
+        .unwrap();
+    assert_eq!(pv.npv, 0.);
+}
+
 #[test]
 fn arithmetic_average_ois_matches_cpp_quantlib_plain_hw_and_katsumi_takada() {
     // Matches C++ QuantLib 2bcbddf [ARITHMETICOIS] oracle:
@@ -672,6 +865,51 @@ fn arithmetic_average_ois_matches_cpp_quantlib_plain_hw_and_katsumi_takada() {
 }
 
 #[test]
+fn bma_holiday_start_uses_the_previous_rate_until_the_new_value_date() {
+    let index = BmaIndex::new();
+    let thanksgiving = d(2025, 11, 27);
+    let friday = d(2025, 11, 28);
+    let start = d(2025, 11, 26);
+    let end = d(2025, 12, 1);
+    assert_eq!(index.value_date(start).unwrap(), friday);
+    let history = IndexFixings::try_new(
+        index.as_rate_index(),
+        vec![(d(2025, 11, 19), 0.02), (start, 0.05)],
+    )
+    .unwrap();
+    let market = IndexMarket {
+        as_of: end,
+        history: &history,
+        policy: FixingPolicy::default(),
+        forward: &FlatForwardCurve::new(end, 0.0),
+        curve_clock: &DayCounter::Act360,
+    };
+    let cash = |a, b| {
+        ql_instruments::AverageBmaCoupon::resolve(
+            index.clone(),
+            a,
+            b,
+            end,
+            DayCounter::Act360,
+            None,
+        )
+        .unwrap()
+        .value(&market, 360.0, 1.0, 0.0)
+        .unwrap()
+        .amount
+    };
+    let whole = cash(start, end);
+    close(whole, 2.0 * 0.02 + 3.0 * 0.05, 1e-15);
+    close(
+        cash(start, thanksgiving) + cash(thanksgiving, end),
+        whole,
+        1e-15,
+    );
+    close(cash(thanksgiving, friday), 0.02, 1e-15);
+    close(cash(friday, end), 3.0 * 0.05, 1e-15);
+}
+
+#[test]
 fn bma_swap_matches_cpp_quantlib_and_supports_overnight_funding_and_ad() {
     // Matches C++ QuantLib 2bcbddf [BMASWAP] oracle:
     let muni_cal = Arc::new(BitsetCalendar::us_government_bond());
@@ -758,6 +996,38 @@ fn bma_swap_matches_cpp_quantlib_and_supports_overnight_funding_and_ad() {
         .unwrap()
         .amount;
     close(first_cpn, 7055.2429132327316, 1e-9);
+
+    let future = d(2024, 3, 21);
+    let later_history = IndexFixings::try_new(
+        bma_idx.as_rate_index(),
+        vec![
+            (d(2024, 2, 28), 0.0275),
+            (d(2024, 3, 6), 0.0280),
+            (d(2024, 3, 13), 0.0282),
+            (d(2024, 3, 20), 0.08),
+        ],
+    )
+    .unwrap();
+    let later_bma = IndexMarket {
+        as_of: future,
+        history: &later_history,
+        ..bma_mkt
+    };
+    assert_eq!(
+        bma_swap.price(
+            &later_bma,
+            &libor_mkt,
+            &disc_curve,
+            &dc,
+            SwapValuationDates {
+                settlement: future,
+                ..SwapValuationDates::at(today)
+            },
+            0.70,
+            0.0012,
+        ),
+        Err(ql_instruments::DatedSwapVariantError::InvalidTerms)
+    );
 
     let val = bma_swap
         .price(
@@ -974,4 +1244,613 @@ fn bma_swap_matches_cpp_quantlib_and_supports_overnight_funding_and_ad() {
         (eval_sifma(0.031, 0.045 + h) - eval_sifma(0.031, 0.045 - h)) / (2.0 * h),
         1e-7,
     );
+}
+
+#[test]
+fn ibor_funding_stubs_use_the_accrual_schedule_roll_in_every_trade() {
+    use ql_instruments::{
+        DatedEquityIndex, DatedEquityTotalReturnSwap, DatedEquityTrsTerms, DatedFloatingRateBond,
+        FloatingBondPayments, resolve_ibor_leg,
+    };
+    use ql_time::Frequency;
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let tenor = Period::Months(3);
+    let schedule = ScheduleBuilder::new(d(2025, 1, 6), d(2025, 5, 6), tenor, cal.clone())
+        .rule(DateGenerationRule::Forward)
+        .convention(Bdc::Unadjusted)
+        .try_build()
+        .unwrap();
+    // The contractual stub ends on May 6. The reference end is Sunday
+    // July 6. Rolling interest payments to Monday must leave it unchanged.
+    let clock = DayCounter::ActActIcma {
+        frequency: Frequency::Quarterly,
+    };
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: Bdc::Following,
+        lag_business_days: 1,
+    };
+    let idx = Arc::new(RateIndex::euribor(tenor).unwrap());
+    let standard = resolve_ibor_leg(
+        &schedule,
+        tenor,
+        &clock,
+        pay,
+        idx.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    let expected = 30. / (4. * 91.);
+    assert_eq!(standard[1].accrual_fraction(), expected);
+    let bond = DatedFloatingRateBond::from_ibor_schedule(
+        None,
+        &schedule,
+        tenor,
+        idx.clone(),
+        clock.clone(),
+        &[100.],
+        &[],
+        &[],
+        Default::default(),
+        FloatingBondPayments::par(&cal, Bdc::Following),
+    )
+    .unwrap();
+    let bma = DatedBmaSwap::from_schedules(
+        &schedule,
+        &schedule,
+        DatedBmaSwapTerms {
+            side: SwapType::Payer,
+            notional: 100.,
+            bma_index: BmaIndex::new(),
+            funding_index: idx.clone(),
+            bma_tenor: tenor,
+            funding_tenor: tenor,
+            bma_clock: DayCounter::Act360,
+            funding_clock: clock.clone(),
+            bma_payment: pay,
+            funding_payment: pay,
+            ibor_convention: Default::default(),
+            overnight_convention: Default::default(),
+        },
+    )
+    .unwrap();
+    let trs = DatedEquityTotalReturnSwap::from_funding_schedule(
+        &schedule,
+        DatedEquityTrsTerms {
+            side: SwapType::Payer,
+            notional: 100.,
+            equity_index: Arc::new(DatedEquityIndex::price_index("EQ", cal.clone()).unwrap()),
+            funding_index: idx,
+            funding_tenor: tenor,
+            funding_clock: clock,
+            payment: pay,
+            equity_payment_frequency: Frequency::Once,
+            equity_schedule_rule: DateGenerationRule::Forward,
+            dividend_pass_through: 1.,
+            ibor_convention: Default::default(),
+            overnight_convention: Default::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        [
+            bond.coupons()[1].coupon.accrual_fraction(),
+            bma.funding_leg()[1].accrual_fraction(),
+            trs.funding_leg()[1].accrual_fraction()
+        ],
+        [expected; 3]
+    );
+}
+
+fn reset_fixture() -> (Arc<RateIndex>, Arc<BitsetCalendar>, ql_time::Schedule) {
+    let cal = Arc::new(BitsetCalendar::null_calendar());
+    let tenor = Period::Years(1);
+    let index = Arc::new(
+        RateIndex::ibor(
+            "annual",
+            tenor,
+            cal.clone(),
+            0,
+            Bdc::Unadjusted,
+            false,
+            DayCounter::Act365Fixed,
+        )
+        .unwrap(),
+    );
+    let schedule = ScheduleBuilder::new(d(2021, 1, 1), d(2023, 1, 1), tenor, cal.clone())
+        .try_build()
+        .unwrap();
+    (index, cal, schedule)
+}
+
+#[test]
+fn signed_reset_product_and_spread_inverse_retain_the_quadratic_term() {
+    let (index, cal, schedule) = reset_fixture();
+    let x = 1e-18;
+    let history =
+        IndexFixings::try_new(&index, vec![(d(2021, 1, 1), x), (d(2022, 1, 1), -x)]).unwrap();
+    let today = d(2022, 6, 1);
+    let curve = FlatForwardCurve::new(today, 0.);
+    let market = IndexMarket {
+        as_of: today,
+        history: &history,
+        policy: Default::default(),
+        forward: &curve,
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: Bdc::Unadjusted,
+        lag_business_days: 0,
+    };
+    let swap = DatedMultipleResetsSwap::from_schedules(
+        &schedule,
+        &schedule,
+        2,
+        DatedMultipleResetsTerms {
+            side: SwapType::Payer,
+            notional: 1e30,
+            index,
+            fixed_tenor: Period::Years(1),
+            fixed_clock: DayCounter::Act365Fixed,
+            float_clock: None,
+            fixed_payment: pay,
+            float_payment: pay,
+            fixing_days: None,
+            method: SubPeriodMethod::Compounding,
+        },
+    )
+    .unwrap();
+    for outside in [0., 0.125] {
+        let pv = swap
+            .price_full(
+                &market,
+                &curve,
+                &DayCounter::Act365Fixed,
+                SwapValuationDates::at(today),
+                2. * outside,
+                1.,
+                0.,
+                outside,
+            )
+            .unwrap();
+        close(pv.npv / (-x * x * 1e30), 1., 4e-15);
+        close(pv.fair_spread.unwrap() / (0.5 * x * x), 1., 4e-15);
+    }
+}
+
+#[test]
+fn rate_spread_can_restore_positive_growth_to_a_known_reset() {
+    let (index, cal, schedule) = reset_fixture();
+    let history =
+        IndexFixings::try_new(&index, vec![(d(2021, 1, 1), -2.), (d(2022, 1, 1), -2.)]).unwrap();
+    let today = d(2022, 6, 1);
+    let c = Dual2::<1>::from_value;
+    let curve = FlatForwardCurve::new(today, c(0.));
+    let market = IndexMarket {
+        as_of: today,
+        history: &history,
+        policy: Default::default(),
+        forward: &curve,
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: Bdc::Unadjusted,
+        lag_business_days: 0,
+    };
+    for gearing in [-2., 2.] {
+        let swap = DatedMultipleResetsSwap::from_schedules(
+            &schedule,
+            &schedule,
+            2,
+            DatedMultipleResetsTerms {
+                side: SwapType::Payer,
+                notional: 1e-120,
+                index: index.clone(),
+                fixed_tenor: Period::Years(1),
+                fixed_clock: DayCounter::Act365Fixed,
+                float_clock: None,
+                fixed_payment: pay,
+                float_payment: pay,
+                fixing_days: None,
+                method: SubPeriodMethod::Compounding,
+            },
+        )
+        .unwrap();
+        let price = |s| {
+            swap.price_full(
+                &market,
+                &curve,
+                &DayCounter::Act365Fixed,
+                SwapValuationDates::at(today),
+                Dual2::variable(1.25 * gearing, 0),
+                c(gearing),
+                c(s),
+                c(0.),
+            )
+        };
+        assert!(price(1.).is_err());
+        let mark = price(2.5).unwrap();
+        close(mark.npv.val / 1e-120, 0., 1e-14);
+        // K = gearing * ((s - 1)^2 - 1), one annual fixed coupon remains.
+        let s = mark.fair_spread.unwrap();
+        close(s.val, 2.5, 2e-15);
+        close(s.d1[0], 1. / (3. * gearing), 2e-15);
+        close(s.d2[0][0], -2. / (27. * gearing * gearing), 2e-15);
+    }
+}
+
+#[test]
+fn zero_coupon_swap_compound_quote_and_inverse_preserve_signed_low_carry() {
+    let (index, cal, _) = reset_fixture();
+    let start = d(2021, 1, 1);
+    let end = d(2023, 1, 1);
+    let c = Dual2::<1>::from_value;
+    let dc = DayCounter::Act365Fixed;
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: Bdc::Unadjusted,
+        lag_business_days: 0,
+    };
+    let swap =
+        DatedZeroCouponSwap::from_ibor(SwapType::Payer, 1e18, start, end, index.clone(), pay)
+            .unwrap();
+    let today = d(2020, 12, 31);
+    let history = IndexFixings::empty(&index);
+    for f in [-1e-18_f64, 1e-18] {
+        let curve = FlatForwardCurve::new(today, Dual2::variable(f, 0));
+        let market = IndexMarket {
+            as_of: today,
+            history: &history,
+            policy: Default::default(),
+            forward: &curve,
+            curve_clock: &dc,
+        };
+        let rate = ZeroCouponFixedLeg::CompoundedRate {
+            rate: c(f),
+            day_counter: dc.clone(),
+        };
+        let mark = swap
+            .price(
+                &market,
+                &curve,
+                &dc,
+                SwapValuationDates::at(today),
+                &rate,
+                None,
+            )
+            .unwrap();
+        close(mark.fixed_payment.val, 2e18 * f, 2e-15);
+        let fair = mark.fair_fixed_rate.unwrap();
+        close(fair.val / f, 1., 2e-15);
+        close(fair.d1[0], 1., 2e-15);
+        close(fair.d2[0][0], 1., 4e-15);
+    }
+}
+
+#[test]
+fn arithmetic_overnight_fixed_and_spread_offsets_keep_tiny_index_cash() {
+    let a = d(2021, 1, 7);
+    let b = d(2021, 1, 8);
+    let cal = Arc::new(BitsetCalendar::target());
+    let tenor = Period::Days(1);
+    let index = Arc::new(RateIndex::estr());
+    let sch = ScheduleBuilder::new(a, b, tenor, cal.clone())
+        .try_build()
+        .unwrap();
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: Bdc::Unadjusted,
+        lag_business_days: 0,
+    };
+    let dc = DayCounter::Act360;
+    let history = IndexFixings::empty(&index);
+    let swap = DatedArithmeticAverageOis::from_schedules(
+        &sch,
+        &sch,
+        DatedArithmeticAverageOisTerms {
+            side: SwapType::Payer,
+            notional: 3.6e20,
+            index: index.clone(),
+            fixed_tenor: tenor,
+            overnight_tenor: tenor,
+            fixed_clock: dc.clone(),
+            overnight_clock: dc.clone(),
+            fixed_payment: pay,
+            overnight_payment: pay,
+        },
+    )
+    .unwrap();
+    let curve = FlatForwardCurve::new(a, 1e-18);
+    let market = IndexMarket {
+        as_of: a,
+        history: &history,
+        forward: &curve,
+        curve_clock: &dc,
+        policy: Default::default(),
+    };
+    let val = swap
+        .price(
+            &market,
+            &curve,
+            &dc,
+            SwapValuationDates::at(a),
+            0.125,
+            1.,
+            0.125,
+            None,
+        )
+        .unwrap();
+    close(val.npv, 1., 1e-14);
+}
+
+#[test]
+fn payment_cannot_precede_the_final_term_fixing() {
+    use ql_instruments::{DatedSwapVariantError, MultipleResetsCoupon};
+    let cal = Arc::new(BitsetCalendar::null_calendar());
+    let index = Arc::new(
+        RateIndex::ibor(
+            "annual",
+            Period::Years(1),
+            cal,
+            0,
+            Bdc::Unadjusted,
+            false,
+            DayCounter::Act365Fixed,
+        )
+        .unwrap(),
+    );
+    let dates = [d(2021, 1, 1), d(2022, 1, 1), d(2023, 1, 1)];
+    let resolve =
+        |p| MultipleResetsCoupon::resolve_from_dates(index.clone(), &dates, p, None, None, None);
+    assert!(matches!(
+        resolve(d(2021, 12, 31)),
+        Err(DatedSwapVariantError::InvalidTerms)
+    ));
+    assert!(resolve(dates[1]).is_ok());
+    assert!(resolve(dates[2]).is_ok());
+}
+
+#[test]
+fn municipal_and_funding_cash_keep_both_sides_of_a_common_spread() {
+    let a = d(2025, 1, 16);
+    let b = d(2025, 2, 13);
+    let today = d(2025, 1, 2);
+    let cal = Arc::new(BitsetCalendar::null_calendar());
+    let tenor = Period::Weeks(4);
+    let dc = DayCounter::Act360;
+    let funding = Arc::new(
+        RateIndex::ibor(
+            "four weeks",
+            tenor,
+            cal.clone(),
+            0,
+            Bdc::Unadjusted,
+            false,
+            dc.clone(),
+        )
+        .unwrap(),
+    );
+    let muni = BmaIndex::sifma();
+    let schedule = ScheduleBuilder::new(a, b, tenor, cal.clone())
+        .try_build()
+        .unwrap();
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: Bdc::Unadjusted,
+        lag_business_days: 0,
+    };
+    let swap = DatedBmaSwap::from_schedules(
+        &schedule,
+        &schedule,
+        DatedBmaSwapTerms {
+            side: SwapType::Payer,
+            notional: 3.6e20,
+            bma_index: muni.clone(),
+            funding_index: funding.clone(),
+            bma_tenor: tenor,
+            funding_tenor: tenor,
+            bma_clock: dc.clone(),
+            funding_clock: dc.clone(),
+            bma_payment: pay,
+            funding_payment: pay,
+            ibor_convention: Default::default(),
+            overnight_convention: Default::default(),
+        },
+    )
+    .unwrap();
+    let h1 = IndexFixings::empty(muni.as_rate_index());
+    let h2 = IndexFixings::empty(&funding);
+    let small = FlatForwardCurve::new(today, 1e-18);
+    let flat = FlatForwardCurve::new(today, 0.);
+    let m1 = IndexMarket {
+        as_of: today,
+        history: &h1,
+        policy: Default::default(),
+        forward: &small,
+        curve_clock: &dc,
+    };
+    let m2 = IndexMarket { history: &h2, ..m1 };
+    for (g1, g2) in [(1., 2.), (-1., 1.)] {
+        let price = |s| {
+            swap.price_full(
+                &m1,
+                &m2,
+                &flat,
+                &dc,
+                SwapValuationDates::at(today),
+                g1,
+                s,
+                g2,
+                s,
+            )
+            .unwrap()
+        };
+        let base = price(0.);
+        let shifted = price(0.125);
+        close(shifted.npv, base.npv, 1e-12);
+        close(
+            shifted.fair_bma_fraction.unwrap(),
+            base.fair_bma_fraction.unwrap(),
+            1e-14,
+        );
+        close(
+            shifted.fair_funding_fraction.unwrap(),
+            base.fair_funding_fraction.unwrap(),
+            1e-14,
+        );
+    }
+}
+
+#[test]
+fn ungeared_accrual_requires_no_historical_reset_and_keeps_ex_coupon_sign() {
+    use ql_instruments::{AverageBmaCoupon, MultipleResetsCoupon};
+    let a = d(2025, 1, 16);
+    let b = d(2025, 2, 13);
+    let ex = b.add_days(-2);
+    let dc = DayCounter::Act360;
+    let c = Dual2::<1>::from_value;
+    let curve = FlatForwardCurve::new(ex, c(0.));
+    let index = Arc::new(RateIndex::euribor(Period::Months(1)).unwrap());
+    let history = IndexFixings::empty(&index);
+    let market = IndexMarket {
+        as_of: ex,
+        forward: &curve,
+        history: &history,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    let term =
+        MultipleResetsCoupon::resolve_from_dates(index, &[a, b], b, Some(dc.clone()), None, None)
+            .unwrap()
+            .with_ex_coupon_date(ex)
+            .unwrap();
+    let muni = BmaIndex::sifma();
+    let h = IndexFixings::empty(muni.as_rate_index());
+    let other = IndexMarket {
+        history: &h,
+        ..market
+    };
+    let avg = AverageBmaCoupon::resolve(muni, a, b, b, dc.clone(), None)
+        .unwrap()
+        .with_ex_coupon_date(ex)
+        .unwrap();
+    let spread = Dual2::variable(0.125, 0);
+    for (date, dt) in [(ex.add_days(-1), 25.), (ex, -2.)] {
+        let v1 = |g| {
+            term.accrued_amount(
+                date,
+                &market,
+                SubPeriodMethod::Compounding,
+                360.,
+                g,
+                c(0.01),
+                spread,
+            )
+        };
+        let v2 = |g| avg.accrued_amount(date, &other, 360., g, spread);
+        for amount in [v1(c(0.)).unwrap(), v2(c(0.)).unwrap()] {
+            close(amount.val, 0.125 * dt, 1e-14);
+            close(amount.d1[0], dt, 1e-13);
+        }
+        assert!(v1(Dual2::variable(0., 0)).is_err());
+        assert!(v2(Dual2::variable(0., 0)).is_err());
+    }
+}
+
+#[test]
+fn signed_two_reset_strip_matches_a_direct_portfolio_polynomial_and_mixed_risk() {
+    type J = Dual2<2>;
+    let today = d(2021, 1, 1);
+    let maturity = d(2023, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let cal = Arc::new(BitsetCalendar::null_calendar());
+    let schedule = |t| {
+        ScheduleBuilder::new(today, maturity, Period::Months(t), cal.clone())
+            .try_build()
+            .unwrap()
+    };
+    let index = Arc::new(
+        RateIndex::ibor(
+            "quarter",
+            Period::Months(3),
+            cal.clone(),
+            0,
+            Bdc::Unadjusted,
+            false,
+            dc.clone(),
+        )
+        .unwrap(),
+    );
+    let history = IndexFixings::empty(&index);
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: Bdc::Unadjusted,
+        lag_business_days: 2,
+    };
+    let swap = DatedMultipleResetsSwap::from_schedules(
+        &schedule(6),
+        &schedule(3),
+        2,
+        DatedMultipleResetsTerms {
+            side: SwapType::Payer,
+            notional: 1e6,
+            index,
+            fixed_tenor: Period::Months(6),
+            fixed_clock: dc.clone(),
+            float_clock: None,
+            fixed_payment: pay,
+            float_payment: pay,
+            fixing_days: None,
+            method: SubPeriodMethod::Compounding,
+        },
+    )
+    .unwrap();
+    for (f, k) in [(0.035, 0.02), (-0.02, 0.05), (1e-18, -1e-18)] {
+        let r = J::variable(f, 0);
+        let strike = J::variable(k, 1);
+        let fwd = FlatForwardCurve::new(today, r);
+        let disc = FlatForwardCurve::new(today, J::from_value(0.03));
+        let market = IndexMarket {
+            as_of: today,
+            history: &history,
+            forward: &fwd,
+            curve_clock: &dc,
+            policy: Default::default(),
+        };
+        let price = |s| {
+            swap.price(
+                &market,
+                &disc,
+                &dc,
+                SwapValuationDates::at(today),
+                strike,
+                s,
+            )
+            .unwrap()
+        };
+        let actual = price(J::zero()).fair_spread.unwrap();
+        // P(s) = a*s² + b*s + c. A flat forecast makes each pair's
+        // gross deposit at s=0 equal to exp(r*(x+y)).
+        let (mut a, mut b, mut c) = (0., J::zero(), J::zero());
+        for coupon in swap.floating_leg() {
+            let time = dc.year_fraction(today, coupon.payment_date(), None, None);
+            let weight = (-0.03 * time).exp();
+            let x = coupon.resets()[0].dt;
+            let y = coupon.resets()[1].dt;
+            a += weight * x * y;
+            b += ((r * x).exp() * y + (r * y).exp() * x) * weight;
+            c += ((r * (x + y)).exp_m1() - strike * coupon.accrual_fraction()) * weight;
+        }
+        let exact = -c * 2. / (b + (b * b - c * (4. * a)).sqrt());
+        close(actual.val / exact.val, 1., 2e-13);
+        for i in 0..2 {
+            close(actual.d1[i], exact.d1[i], 2e-13);
+            for j in 0..2 {
+                close(actual.d2[i][j], exact.d2[i][j], 2e-12);
+            }
+        }
+        close(price(actual).npv.val, 0., 1e-9);
+    }
 }

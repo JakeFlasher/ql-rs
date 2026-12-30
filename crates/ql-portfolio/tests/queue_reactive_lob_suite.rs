@@ -730,6 +730,161 @@ fn philox_gillespie_mc_agrees_within_3_se_across_2d_moves_and_fifo_fill() {
     }
 }
 
+#[test]
+fn gillespie_times_and_uncertainty_follow_the_clock_without_changing_event_selection() {
+    fn compare(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 3e-13 * expected.abs(),
+            "{actual} vs {expected}"
+        );
+    }
+    let cfg = QueueReactiveMcConfig::new(1024, 23);
+    let sample = |unit: f64| {
+        let level = QueueLevelIntensities::new(0., 0., unit);
+        let model = QueueReactiveModelI::symmetric_constant_rates(1, level).unwrap();
+        let grid = QueueReactiveModel2D::from_model_i(&model).unwrap();
+        let moves = simulate_queue_reactive_mc(&grid, 1, 1, cfg).unwrap();
+        let competing =
+            simulate_fifo_competing_risk_mc(&grid, OrderSide::Bid, 1, 1, 1, cfg).unwrap();
+        let fills = simulate_fifo_fill_time_mc(&model.bid, 1, 1, Some(1. / unit), cfg).unwrap();
+        assert_eq!(
+            moves.truncated_paths + competing.truncated_paths + fills.truncated_paths,
+            0
+        );
+        compare(competing.fill_probability, 1. - moves.up_move_probability);
+        compare(
+            competing.expected_stopping_time * 2.,
+            fills.expected_fill_time,
+        );
+        compare(
+            competing.expected_stopping_time_se * 2.,
+            fills.expected_fill_time_se,
+        );
+        (
+            (
+                moves.up_move_probability,
+                moves.up_move_probability_se,
+                fills.fill_probability_within_horizon,
+            ),
+            [
+                moves.expected_time_to_move,
+                moves.expected_time_to_move_se,
+                fills.expected_fill_time,
+                fills.expected_fill_time_se,
+            ]
+            .map(|x| x * unit),
+        )
+    };
+    let (events, clocks) = sample(1.);
+    for unit in [1e-200, 1e200, 1.2e308] {
+        let (actual, times) = sample(unit);
+        assert_eq!(actual, events);
+        for (t, reference) in times.into_iter().zip(clocks) {
+            compare(t, reference);
+        }
+    }
+}
+
+#[test]
+fn gillespie_subnormal_rate_cannot_select_an_impossible_queue_transition() {
+    let level = QueueLevelIntensities::new(0., 0., f64::from_bits(1));
+    let model = QueueReactiveModelI::symmetric_constant_rates(1, level).unwrap();
+    let grid = QueueReactiveModel2D::from_model_i(&model).unwrap();
+    let cfg = QueueReactiveMcConfig::new(4, 23);
+    assert!(matches!(
+        simulate_fifo_fill_time_mc(&model.bid, 1, 1, None, cfg),
+        Err(QueueReactiveLobError::NonFinite(_))
+    ));
+    assert!(matches!(
+        simulate_queue_reactive_mc(&grid, 1, 1, cfg),
+        Err(QueueReactiveLobError::NonFinite(_))
+    ));
+    assert!(matches!(
+        simulate_fifo_competing_risk_mc(&grid, OrderSide::Ask, 1, 1, 1, cfg),
+        Err(QueueReactiveLobError::NonFinite(_))
+    ));
+    // A finite observation window still only sees the censored interval.
+    let log = simulate_lob_event_log_1d(&model.bid, 1, 1., 23, 1).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].kind, LobEventKind::SojournOnly);
+}
+
+#[test]
+fn gillespie_fifo_uses_only_live_rates_and_counts_truncations() {
+    let level = QueueLevelIntensities::new(f64::MAX, 1.2e308, 1.2e308);
+    let cfg = QueueReactiveMcConfig {
+        num_paths: 512,
+        seed: 53,
+        max_events_per_path: 1,
+    };
+    let model = QueueReactiveModelI::symmetric_constant_rates(1, level).unwrap();
+    let grid = QueueReactiveModel2D::from_model_i(&model).unwrap();
+    let observed = simulate_fifo_competing_risk_mc(&grid, OrderSide::Ask, 1, 1, 1, cfg).unwrap();
+    // Only the tagged order's fill and the two opposing depletion channels are live.
+    let rng = ql_math::PhiloxRng::new(cfg.seed);
+    let mut filled = 0;
+    let mut clock = 0.;
+    for path in 0..cfg.num_paths {
+        let [u_t, u_e, _, _] = rng.uniform4(path as u64, 0);
+        filled += usize::from(u_e < 1. / 3.);
+        clock += -u_t.ln() / 3.;
+    }
+    assert_eq!(observed.truncated_paths, 0);
+    assert!((observed.fill_probability - filled as f64 / cfg.num_paths as f64).abs() < 2e-15);
+    assert!(
+        (observed.expected_stopping_time * 1.2e308 - clock / cfg.num_paths as f64).abs() < 2e-15
+    );
+
+    let slow = QueueLevelIntensities::new(f64::MAX, f64::MAX, 1e-200);
+    let fill = simulate_fifo_fill_time_mc(&[slow, slow], 1, 1, None, cfg).unwrap();
+    assert!((fill.expected_fill_time * 1e-200 - 3. * clock / cfg.num_paths as f64).abs() < 5e-15);
+    let partial = simulate_fifo_fill_time_mc(&[level; 3], 2, 2, Some(1.), cfg).unwrap();
+    assert_eq!(partial.truncated_paths, cfg.num_paths);
+    assert_eq!(partial.fill_probability_within_horizon, Some(0.));
+    assert!(partial.expected_fill_time > 0.);
+}
+
+#[test]
+fn birth_death_reflecting_keeps_finite_durations_and_derivatives_at_extreme_rates() {
+    use ql_ad::{Dual2, Real, TapeScope};
+    let zero = QueueLevelIntensities::new(0., 0., 0.);
+    let cap = QueueLevelIntensities::new(0., 1.2e308, 1.2e308);
+    let at_cap = try_birth_death_hitting(&[zero, cap])
+        .unwrap()
+        .expected_depletion_times_reflecting
+        .unwrap();
+    assert_eq!(at_cap[1], 0.5 / 1.2e308);
+
+    // From q=1 the chain waits 1/d₁ plus λ₁/d₁ excursions of mean 1/d₂.
+    fn reflected<T: Real>(d: T, rate: f64) -> T {
+        let z = T::zero();
+        let a = T::from_f64(rate);
+        let levels = [
+            QueueLevelIntensities::new(z, z, z),
+            QueueLevelIntensities::new(a, z, a),
+            QueueLevelIntensities::new(z, z, d / rate),
+        ];
+        try_birth_death_hitting(&levels)
+            .unwrap()
+            .expected_depletion_times_reflecting
+            .unwrap()[2]
+            / rate
+    }
+    // At 1e154 only the Hessian of λ * delta overflows. At 1e200 its value also overflows.
+    for rate in [1e154, 1e200] {
+        let y = reflected(Dual2::<1>::variable(1., 0), rate);
+        let guard = TapeScope::guard_with_hessian();
+        let x = TapeScope::with_active(|t| t.input(1.));
+        let output = reflected(x, rate);
+        let (v, g, h) = guard.stop().unwrap().value_grad_and_hessian(&output, &[x]);
+        for [val, grad, hess] in [[v, g[0], h[0][0]], [y.val, y.d1[0], y.d2[0][0]]] {
+            assert!((val - 2.).abs() < 1e-14);
+            assert!((grad + 2.).abs() < 1e-14);
+            assert!((hess - 4.).abs() < 1e-14);
+        }
+    }
+}
+
 // ============================================================================
 // Oracle 6: Structural Monotonicity Invariants
 // ============================================================================
@@ -2088,6 +2243,186 @@ fn multiscale_equilibration_and_time_scale_invariance() {
 }
 
 #[test]
+fn fifo_fill_is_invariant_to_rate_units_and_inaccessible_stiff_states() {
+    use ql_ad::Dual2;
+    let c = Dual2::<1>::from_value;
+    let level = |rate| QueueLevelIntensities::new(c(0.), c(0.), rate);
+    for (rate, other) in [(1., 1.), (1., 1e18), (1e-28, 1e-28), (1e-36, 1e-36)] {
+        let rates = [level(c(0.)), level(c(rate)), level(c(other))];
+        let horizon = Dual2::variable(1., 0) / rate;
+        let result = try_fifo_fill_analytics(&rates, Some(horizon)).unwrap();
+        let p = result.fill_probability_within_horizon(1, 1).unwrap();
+        // No arrivals or cancellations. A resting front lot cannot reach q=2.
+        let survival = (-1_f64).exp();
+        assert!(
+            (p.val - (1. - survival)).abs() < 2e-13,
+            "{rate} {other} {p:?}"
+        );
+        assert!((p.d1[0] - survival).abs() < 2e-13);
+        assert!((p.d2[0][0] + survival).abs() < 2e-13);
+    }
+}
+
+#[test]
+fn rapid_transitions_preserve_slow_absorption_time_and_risk() {
+    // Both interior states have the same unit exit hazard. Cycling between
+    // them arbitrarily quickly leaves the absorption law exponential.
+    let l = QueueLevelIntensities::new;
+    for (rate, ratio) in [(1e-100, 1e13), (1., 1e13), (1e100, 1e13), (1., 1e18)] {
+        let churn = rate * ratio;
+        let empty = l(0., 0., 0.);
+        let drain = l(0., 0., rate);
+        let hit = try_birth_death_hitting(&[empty, l(churn, 0., rate), l(rate, 0., churn), drain])
+            .unwrap();
+        let other = vec![empty, l(churn, 0., 0.), l(0., 0., churn)];
+        let book = QueueReactiveModelI::new(vec![empty, drain, drain], other.clone()).unwrap();
+        let mid = try_mid_price_move_analytics_model_i(&book).unwrap();
+        let front = try_fifo_fill_before_move_constant_rate_2d(rate, 0., &other).unwrap();
+        let full = try_fifo_fill_before_move_3d_model_i(&book, OrderSide::Bid).unwrap();
+        for q in [1, 2] {
+            for time in [
+                hit.expected_exit_times[q],
+                mid.expected_time_to_move(1, q).unwrap(),
+                front.expected_stopping_time(1, q).unwrap(),
+                full.expected_stopping_time(1, 1, q).unwrap(),
+            ] {
+                assert!((time * rate - 1.).abs() < 2e-14, "{time} at {rate}");
+            }
+        }
+    }
+
+    use ql_ad::Dual2;
+    let rate = Dual2::<1>::variable(1., 0);
+    let c = Dual2::from_value;
+    let l = QueueLevelIntensities::new;
+    let fifo = try_fifo_fill_analytics(
+        &[
+            l(c(0.), c(0.), c(0.)),
+            l(rate * 1e18, c(0.), rate),
+            l(c(0.), rate * 2e18, rate),
+        ],
+        Some(c(1.)),
+    )
+    .unwrap();
+    for q in [1, 2] {
+        let time = fifo.expected_fill_time(1, q).unwrap();
+        assert!((time.val - 1.).abs() < 2e-14);
+        assert!((time.d1[0] + 1.).abs() < 2e-14);
+        assert!((time.d2[0][0] - 2.).abs() < 2e-14);
+        let p = fifo.fill_probability_within_horizon(1, q).unwrap();
+        assert!((p.val - (1. - (-1_f64).exp())).abs() < 2e-14);
+    }
+
+    // At depth two the market order races a cancellation. A first-step
+    // calculation gives E[t] = (a + b + y)/(a*y) when the front has no fills
+    // at depth one, arrival rate a, cancellation rate b and depth-two rate y.
+    fn asymmetric<T: Real>(p: &[T; 1]) -> T {
+        let l = QueueLevelIntensities::new;
+        let z = T::zero();
+        let rates = [
+            l(z, z, z),
+            l(p[0] * 1e21, z, z),
+            l(z, p[0] * 2e30, p[0] * 2.),
+        ];
+        try_fifo_fill_analytics(&rates, None)
+            .unwrap()
+            .expected_fill_time(1, 1)
+            .unwrap()
+            / 500_000_000.5
+    }
+    assert_ad_full_parity(
+        "relative FIFO clock",
+        [1.],
+        asymmetric,
+        asymmetric,
+        asymmetric,
+        asymmetric,
+        asymmetric,
+    );
+    // At depth two both neighboring depths are reachable. Differentiating
+    // the two competing jump rates requires both adjacent time differences.
+    fn three_depths<T: Real>(p: &[T; 2]) -> T {
+        let l = QueueLevelIntensities::new;
+        let z = T::zero();
+        let a = T::from_f64(1e18);
+        let rates = [
+            l(z, z, z),
+            l(a, z, T::one()),
+            l(p[0] * a, p[1] * a * 2., T::from_f64(0.1)),
+            l(z, a * 1.5, T::from_f64(3.)),
+        ];
+        try_fifo_fill_analytics(&rates, None)
+            .unwrap()
+            .expected_fill_time(1, 2)
+            .unwrap()
+    }
+    assert_ad_full_parity(
+        "competing FIFO arrivals and cancels",
+        [1., 1.],
+        three_depths,
+        three_depths,
+        three_depths,
+        three_depths,
+        three_depths,
+    );
+}
+
+#[test]
+fn event_log_checks_exit_intensity_after_applying_queue_limits() {
+    let zero = QueueLevelIntensities::new(0., 0., 0.);
+    let high = QueueLevelIntensities::new(1e308, 1e308, 0.);
+    assert!(matches!(
+        simulate_lob_event_log_1d(&[zero, high, zero], 1, 1., 42, 8),
+        Err(QueueReactiveLobError::NonFinite(
+            "event-log total intensity"
+        ))
+    ));
+    for (levels, q, first) in [
+        ([high, zero], 0, LobEventKind::LimitArrival),
+        ([zero, high], 1, LobEventKind::Cancel),
+    ] {
+        let log = simulate_lob_event_log_1d(&levels, q, 1., 42, 1).unwrap();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].sojourn_time > 0.);
+        assert_eq!(log[0].kind, first);
+        assert_eq!(log[1].kind, LobEventKind::SojournOnly);
+    }
+}
+
+#[test]
+fn event_budget_censors_only_after_the_requested_observation_window() {
+    let l = QueueLevelIntensities::new;
+    let levels = [l(1., 0., 0.), l(0., 0., 1.)];
+    let log = simulate_lob_event_log_1d(&levels, 0, 100., 0x111, 1000).unwrap();
+    assert!(matches!(
+        simulate_lob_event_log_1d(&levels, 0, 100., 0x111, 1),
+        Err(QueueReactiveLobError::InvalidInput(_))
+    ));
+    let horizon = log[0].sojourn_time + 0.5 * log[1].sojourn_time;
+    let capped = simulate_lob_event_log_1d(&levels, 0, horizon, 0x111, 1).unwrap();
+    assert_eq!(
+        capped,
+        simulate_lob_event_log_1d(&levels, 0, horizon, 0x111, 100).unwrap()
+    );
+    assert_eq!(capped[0], log[0]);
+    assert_eq!(capped[1].kind, LobEventKind::SojournOnly);
+    assert_eq!(capped[1].sojourn_time, horizon - capped[0].sojourn_time);
+    let boundary = simulate_lob_event_log_1d(&levels, 0, log[0].sojourn_time, 0x111, 1).unwrap();
+    assert_eq!(boundary[0].kind, LobEventKind::SojournOnly);
+    let absorbing = [levels[0], l(1., 0., 0.)];
+    let censored = simulate_lob_event_log_1d(&absorbing, 0, 100., 0x111, 1).unwrap();
+    assert_eq!(censored[0], log[0]);
+    assert_eq!(
+        censored[1],
+        LobQueueEvent {
+            queue_size: 1,
+            sojourn_time: 100. - log[0].sojourn_time,
+            kind: LobEventKind::SojournOnly
+        }
+    );
+}
+
+#[test]
 fn stiff_uniformization_binary_squaring_ad_and_tape_budget() {
     // Stiff quote-churn queue (Q_max = 2, lambda = c = 1e5, mu = 1, t = 1): exact P = 1 - e^{-1}.
     let stiff_levels = vec![
@@ -2906,4 +3241,137 @@ fn product_form_outward_ad_tiny_rates_and_deep_valley() {
     );
     let mut tape_d = guard_d.stop().unwrap();
     tape_d.clear();
+}
+
+#[test]
+fn rare_resets_still_identify_the_unique_stationary_class() {
+    type D = ql_ad::Dual2<1>;
+    let c = D::from_value;
+    for (eps, unit) in [(0.01, 1.), (1e-20, 1.), (1e-170, 1e170), (1e-170, 1e-170)] {
+        let z = D::zero();
+        let state =
+            |bid, ask| QueueStateIntensities2D::new(z, z, c(bid * unit), z, z, c(ask * unit));
+        let mut states = vec![state(1., 1.); 9];
+        states[5] = state(4., 0.); // (1,2) only depletes the bid.
+        states[7] = state(0., 2.); // (2,1) only depletes the ask.
+        let model = QueueReactiveModel2D::new(2, states).unwrap();
+        let kernel = |a: D, b: D| RegenerationKernel::ResetOnDepletion {
+            on_ask_depletion: vec![z, a, D::one() - a, z],
+            on_bid_depletion: vec![z, D::one() - b, b, z],
+        };
+        let report =
+            try_stationary_distribution_2d(&model, &kernel(D::variable(1., 0) * eps, c(2. * eps)))
+                .unwrap();
+        // Non-self jump rates are 2*x*eps and 8*eps. Thus p(2,1) = 4/(4+x).
+        let p = report.probability(2, 1).unwrap();
+        assert!((p.val - 0.8).abs() < 2e-14);
+        assert!((p.d1[0] + 0.16).abs() < 2e-14);
+        assert!((p.d2[0][0] - 0.064).abs() < 2e-14);
+        assert!((report.up_move_intensity.unwrap().val / unit - 1.6).abs() < 1e-14);
+        assert!((report.down_move_intensity.unwrap().val / unit - 0.8).abs() < 1e-14);
+        assert!(matches!(
+            try_stationary_distribution_2d(&model, &kernel(z, z)),
+            Err(QueueReactiveLobError::SingularGenerator(_))
+        ));
+    }
+}
+
+#[test]
+fn nested_hitting_and_fill_times_retain_each_order_of_the_generator() {
+    type J = ql_ad::Jet1<ql_ad::Dual2<1>>;
+    type Q = ql_ad::Jet1<J>;
+    let x = Q::variable(J::variable(ql_ad::Dual2::variable(1., 0)));
+    let c = Q::from_f64;
+    let z = Q::zero();
+    let level = QueueLevelIntensities::new;
+    let model = QueueReactiveModelI::constant_rates(2, level(z, z, x), level(z, z, c(1.))).unwrap();
+    let r = try_mid_price_move_analytics_model_i(&model).unwrap();
+    // Two exponential clocks. The up-move probability and waiting time
+    // both equal 1/(1+x) when each side has a single order.
+    for y in [
+        r.up_move_probability(1, 1).unwrap(),
+        r.expected_time_to_move(1, 1).unwrap(),
+    ] {
+        assert_eq!(y.dv.v.d2[0][0], -0.375);
+        assert_eq!(y.dv.dv.d2[0][0], 0.75);
+    }
+
+    // The front order can fill only at depth two. At that depth it
+    // competes with a cancellation rate of 1e30. The exact mean is
+    // 1/2 + (1e30+2)/(2e21 x), even when adjacent times round equal.
+    let levels = [
+        level(z, z, z),
+        level(x * 1e21, z, z),
+        level(z, c(2e30), c(2.)),
+    ];
+    let fifo = try_fifo_fill_analytics(&levels, None).unwrap();
+    let time = fifo.expected_fill_time(1, 1).unwrap() / 5e8;
+    assert!((time.dv.v.d2[0][0] + 6.).abs() < 1e-12);
+    assert!((time.dv.dv.d2[0][0] - 24.).abs() < 1e-12);
+}
+
+#[test]
+fn event_log_1d_handles_subnormal_races_censored_sojourn_and_clock_stall() {
+    // 1. q = 0 subnormal limit_arrival must never underflow q - 1.
+    let subnormal_arrival = [
+        QueueLevelIntensities::new(2e-308, 0.0, 0.0),
+        QueueLevelIntensities::new(0.0, 0.0, 0.0),
+    ];
+    let mut saw_arrival = false;
+    for seed in 0..32_u64 {
+        let log = simulate_lob_event_log_1d(&subnormal_arrival, 0, 1e308, seed, 8).unwrap();
+        assert_eq!(log.last().unwrap().kind, LobEventKind::SojournOnly);
+        for ev in &log[..log.len() - 1] {
+            assert_eq!(ev.kind, LobEventKind::LimitArrival);
+            assert_eq!(ev.queue_size, 0);
+            saw_arrival = true;
+        }
+    }
+    assert!(saw_arrival);
+
+    // 2. r_mo = 0 subnormal levels must never emit spurious MarketOrder events.
+    let subnormal_no_mo = [
+        QueueLevelIntensities::new(2e-308, 0.0, 0.0),
+        QueueLevelIntensities::new(2e-308, 2e-308, 0.0),
+        QueueLevelIntensities::new(0.0, 2e-308, 0.0),
+    ];
+    let mut saw_transition = false;
+    for seed in 0..32_u64 {
+        let log = simulate_lob_event_log_1d(&subnormal_no_mo, 1, 1e308, seed, 64).unwrap();
+        assert_eq!(log.last().unwrap().kind, LobEventKind::SojournOnly);
+        for ev in &log[..log.len() - 1] {
+            assert_ne!(ev.kind, LobEventKind::MarketOrder);
+            saw_transition = true;
+        }
+    }
+    assert!(saw_transition);
+
+    // 3. Tiny subnormal intensity with +inf waiting time censors to exact SojournOnly.
+    let tiny = f64::from_bits(1);
+    let tiny_levels = [
+        QueueLevelIntensities::new(tiny, 0.0, 0.0),
+        QueueLevelIntensities::new(0.0, tiny, 0.0),
+    ];
+    let censored = simulate_lob_event_log_1d(&tiny_levels, 0, 1.0, 42, 10).unwrap();
+    assert_eq!(
+        censored,
+        vec![LobQueueEvent {
+            sojourn_time: 1.0,
+            queue_size: 0,
+            kind: LobEventKind::SojournOnly,
+        }]
+    );
+
+    // 4. Huge rate after positive elapsed time stalls t + dt == t -> NonFinite
+    //    (checked before the max_events transition budget).
+    let stall_levels = [
+        QueueLevelIntensities::new(1.0, 0.0, 0.0),
+        QueueLevelIntensities::new(0.0, 1e308, 0.0),
+    ];
+    for max_events in [1, 10] {
+        assert!(matches!(
+            simulate_lob_event_log_1d(&stall_levels, 0, 100.0, 42, max_events),
+            Err(QueueReactiveLobError::NonFinite("event-log clock stall"))
+        ));
+    }
 }

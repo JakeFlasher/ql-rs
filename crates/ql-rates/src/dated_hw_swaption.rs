@@ -133,22 +133,24 @@ impl<T: Real> DatedHwSwaption<T> {
         model_clock: &DayCounter,
         grid: HwSwaptionGrid,
     ) -> Result<T, DatedHwSwaptionError> {
-        validate(model, grid)?;
-        let Some(events) = self.events_for_model(
-            market,
-            discount,
-            discount_clock,
-            model_clock,
-            if model.sigma.val() == 0. {
-                events::Fixings::Deterministic
-            } else {
-                events::Fixings::Markov
-            },
-        )?
-        else {
-            return Ok(T::zero());
-        };
-        rollback(&events, model, grid)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            validate(model, grid)?;
+            let Some(events) = self.events_for_model(
+                market,
+                discount,
+                discount_clock,
+                model_clock,
+                if model.sigma.val() == 0. {
+                    events::Fixings::Deterministic
+                } else {
+                    events::Fixings::Markov
+                },
+            )?
+            else {
+                return Ok(T::zero());
+            };
+            rollback(&events, model, grid)
+        })
     }
 }
 fn validate<T: Real>(
@@ -196,12 +198,9 @@ fn ratio_coefficients<T: Real>(growth: T, ls: T, le: T) -> (T, T) {
     let load = ls - le;
     (growth - load * (ls + le) * 0.5, load)
 }
-fn bonds<T: Real>(
-    ex: &ExerciseEvents<T>,
-    terminal: f64,
-    terminal_df: T,
-    m: &HullWhite1F<T>,
-) -> Vec<Bond<T>> {
+// Express all deflated amounts in valuation-date currency. The common
+// terminal discount cancels before it can overflow an intermediate ratio.
+fn bonds<T: Real>(ex: &ExerciseEvents<T>, terminal: f64, m: &HullWhite1F<T>) -> Vec<Bond<T>> {
     let t = ex.time;
     let dev = if t == 0. {
         T::zero()
@@ -226,7 +225,7 @@ fn bonds<T: Real>(
             });
             Bond {
                 amount: f.amount,
-                scale: f.discount / terminal_df * (-l * l * 0.5).exp(),
+                scale: f.discount * (-l * l * 0.5).exp(),
                 load: l,
                 growth,
             }
@@ -253,20 +252,23 @@ fn signed_value<T: Real>(bonds: &[Bond<T>], z: f64) -> Result<T, DatedHwSwaption
 fn intrinsic<T: Real>(bonds: &[Bond<T>], z: f64) -> Result<T, DatedHwSwaptionError> {
     Ok(signed_value(bonds, z)?.max_val(T::zero()))
 }
-/// Integrate a piecewise-linear grid against N(mean,sd²), flat beyond the two endpoints.
-pub(crate) fn expectation<T: Real>(
-    values: &[T],
+// Stream weights for one row or store them when several rows share the
+// same Gaussian transition. Keep both endpoint tails separate.
+fn linear_cells<T: Real, A>(
+    n: usize,
     grid: HwSwaptionGrid,
     step: f64,
     mean: T,
     sd: T,
-) -> T {
+    init: impl FnOnce(T) -> A,
+    mut add: impl FnMut(&mut A, usize, T, T),
+) -> (A, T) {
     let mut a = (T::from_f64(-grid.std_devs) - mean) / sd;
     let mut pa = a.norm_cdf();
     let mut qa = (-a).norm_cdf();
     let mut phi = a.norm_pdf();
-    let mut total = values[0] * pa;
-    for (i, w) in values.windows(2).enumerate() {
+    let mut out = init(pa);
+    for i in 0..n - 1 {
         let left = step.mul_add(i as f64, -grid.std_devs);
         let b = (T::from_f64(left + step) - mean) / sd;
         let pb = b.norm_cdf();
@@ -279,10 +281,73 @@ pub(crate) fn expectation<T: Real>(
         let m = (((mean - left) * prob + sd * (phi - phib)) / step)
             .max_val(T::zero())
             .min_val(prob);
-        total += w[0] * (prob - m) + w[1] * m;
+        add(&mut out, i, prob - m, m);
         (a, pa, qa, phi) = (b, pb, qb, phib);
     }
-    total + *values.last().unwrap() * qa
+    (out, qa)
+}
+
+pub(crate) struct LinearWeights<T> {
+    grid: HwSwaptionGrid,
+    step: f64,
+    left: T,
+    cells: Vec<(T, T)>,
+    right: T,
+}
+
+impl<T: Real> LinearWeights<T> {
+    pub(crate) fn for_grid(grid: HwSwaptionGrid, step: f64) -> Option<Self> {
+        let mut cells = Vec::new();
+        cells.try_reserve_exact(grid.points.checked_sub(1)?).ok()?;
+        Some(Self {
+            grid,
+            step,
+            left: T::zero(),
+            cells,
+            right: T::zero(),
+        })
+    }
+
+    pub(crate) fn set(&mut self, mean: T, sd: T) {
+        self.cells.clear();
+        (self.left, self.right) = linear_cells(
+            self.grid.points,
+            self.grid,
+            self.step,
+            mean,
+            sd,
+            |p| p,
+            |_, _, l, r| self.cells.push((l, r)),
+        );
+    }
+
+    pub(crate) fn expectation(&self, values: &[T]) -> T {
+        let mut total = values[0] * self.left;
+        for (pair, &(l, r)) in values.windows(2).zip(&self.cells) {
+            total += pair[0] * l + pair[1] * r;
+        }
+        total + *values.last().unwrap() * self.right
+    }
+}
+
+/// Integrate a piecewise-linear grid against N(mean,sd²), flat beyond the two endpoints.
+pub(crate) fn expectation<T: Real>(
+    values: &[T],
+    grid: HwSwaptionGrid,
+    step: f64,
+    mean: T,
+    sd: T,
+) -> T {
+    let (total, tail) = linear_cells(
+        values.len(),
+        grid,
+        step,
+        mean,
+        sd,
+        |left| values[0] * left,
+        |v, i, l, r| *v += values[i] * l + values[i + 1] * r,
+    );
+    total + *values.last().unwrap() * tail
 }
 pub(crate) fn transition<T: Real>(m: &HullWhite1F<T>, from: f64, to: f64) -> Option<(T, T)> {
     if to <= from {
@@ -306,12 +371,9 @@ fn rollback<T: Real>(
     if m.sigma.val() == 0. {
         let mut best = T::zero();
         for e in &events.rights {
-            best = best.max_val(intrinsic(
-                &bonds(e, events.terminal_time, events.terminal_df, m),
-                0.,
-            )?);
+            best = best.max_val(intrinsic(&bonds(e, events.terminal_time, m), 0.)?);
         }
-        return finite(best * events.terminal_df);
+        return finite(best);
     }
     let step = 2. * grid.std_devs / (grid.points - 1) as f64;
     if !step.is_finite() || step <= 0. {
@@ -320,7 +382,7 @@ fn rollback<T: Real>(
     let mut values: Vec<T> = vec![];
     let mut later = None;
     for e in events.rights.iter().rev() {
-        let basis = bonds(e, events.terminal_time, events.terminal_df, m);
+        let basis = bonds(e, events.terminal_time, m);
         let trans = later.and_then(|next| transition(m, e.time, next));
         let memory = e.memory_time.filter(|&u| u < e.time);
         // A zero-time decision has one state, regardless of how many rights fall on that model time.
@@ -365,7 +427,7 @@ fn rollback<T: Real>(
     } else {
         expectation(&values, grid, step, T::zero(), T::one())
     };
-    finite(events.terminal_df * reduced)
+    finite(reduced)
 }
 fn finite<T: Real>(p: T) -> Result<T, DatedHwSwaptionError> {
     (p.all_lanes_finite() && p.val() >= 0.)

@@ -2,9 +2,7 @@
 //! swaptions under [`DatedGsrModel`], supporting capped/floored IBOR, CMS, and CMS-spread legs
 //! with multi-curve projection and discounting (`Gaussian1dFloatFloatSwaptionEngine`).
 
-use super::grid::{
-    GsrGridIntegration, GsrSwaptionGrid, UniformLagrangeSpline, rollback_expectation_at,
-};
+use super::grid::{GsrSwaptionGrid, RollbackGrid};
 use super::{DatedNonstandardSwaptionError, ExerciseRebate, GsrProbabilityMode};
 use crate::{DatedGsrModel, DatedSwapIndex, DatedSwapIndexMarket};
 use ql_ad::Real;
@@ -137,16 +135,6 @@ fn build_leg_flows<T: Real>(
         if s >= e || !notionals[i].is_finite() {
             return Err(DatedNonstandardSwaptionError::InvalidTerms);
         }
-        if !gearings[i].all_lanes_finite()
-            || !spreads[i].all_lanes_finite()
-            || caps[i].is_some_and(|c| !c.all_lanes_finite())
-            || floors[i].is_some_and(|f| !f.all_lanes_finite())
-            || (caps[i].is_some()
-                && floors[i].is_some()
-                && floors[i].unwrap().val() > caps[i].unwrap().val())
-        {
-            return Err(DatedNonstandardSwaptionError::InvalidTerms);
-        }
         let tau = terms.day_counter.year_fraction(s, e, Some(s), Some(e));
         if !tau.is_finite() || tau <= 0.0 {
             return Err(DatedNonstandardSwaptionError::InvalidTerms);
@@ -230,6 +218,9 @@ impl<T: Real> DatedFloatFloatSwap<T> {
                     || !f.spread.all_lanes_finite()
                     || f.cap.is_some_and(|c| !c.all_lanes_finite())
                     || f.floor.is_some_and(|fl| !fl.all_lanes_finite())
+                    || f.floor
+                        .zip(f.cap)
+                        .is_some_and(|(lo, hi)| lo.val() > hi.val())
                     || f.redemption.is_some_and(|r| !r.is_finite())
                 {
                     return Err(DatedNonstandardSwaptionError::InvalidTerms);
@@ -358,6 +349,7 @@ impl<T: Real> DatedFloatFloatSwap<T> {
                     return Err(DatedNonstandardSwaptionError::InvalidTerms);
                 }
                 let fixing = match idx {
+                    _ if !super::floating_exposure(f.gearing) => T::zero(),
                     FloatFloatIndex::Ibor(r) => {
                         if let Some(h) = r.historical_fixing(
                             f.fixing_date,
@@ -483,6 +475,14 @@ impl<T: Real> DatedFloatFloatSwap<T> {
         // so Net_new = Net - sign * ds * ann1 = 0 => ds = Net / (sign * ann1) = (pv2 - pv1) / ann1!
         let fair1 = (ann1.val().abs() > 0.0).then(|| s1_current + (net * sign) / ann1);
         let fair2 = (ann2.val().abs() > 0.0).then(|| s2_current - (net * sign) / ann2);
+        if ![net, pv1, pv2, ann1, ann2]
+            .iter()
+            .all(Real::all_lanes_finite)
+            || fair1.is_some_and(|v| !v.all_lanes_finite())
+            || fair2.is_some_and(|v| !v.all_lanes_finite())
+        {
+            return Err(DatedNonstandardSwaptionError::InvalidValue);
+        }
         Ok((net, pv1, pv2, fair1, fair2))
     }
 }
@@ -707,7 +707,7 @@ impl<T: Real> DatedFloatFloatSwaption<T> {
         include_exercise_on_origin: bool,
         compute_probs: bool,
     ) -> Result<DatedFloatFloatSwaptionValue<T>, DatedNonstandardSwaptionError> {
-        if !grid.valid() || model.has_zero_vol_with_nonzero_derivatives() {
+        if !grid.valid_for::<T>() || model.has_zero_vol_with_nonzero_derivatives() {
             return Err(DatedNonstandardSwaptionError::InvalidGrid);
         }
         let origin = model.reference_date();
@@ -754,26 +754,10 @@ impl<T: Real> DatedFloatFloatSwaption<T> {
         let is_call = self.swap.side == SwapType::Payer;
         let sign = if is_call { 1.0 } else { -1.0 };
         let n_pts = grid.total_points();
-        let step = 2.0 * grid.std_devs / (n_pts - 1) as f64;
-        let z_nodes = grid.z_nodes();
-        let gh_storage = match grid.integration {
-            GsrGridIntegration::GaussHermite { order } => Some(
-                ql_math::probabilist_gauss_hermite(order)
-                    .map_err(|_| DatedNonstandardSwaptionError::InvalidValue)?,
-            ),
-            _ => None,
-        };
-        let gh_ref = gh_storage.as_ref().map(|r| (r.nodes(), r.weights()));
+        let rollback = RollbackGrid::new(grid, is_call)
+            .map_err(|_| DatedNonstandardSwaptionError::InvalidValue)?;
 
         let disc = CashflowDiscount::new(market.discount, market.discount_clock, origin)?;
-        let raw_p0_star = market
-            .discount
-            .discount_factor(model.forward_measure_time());
-        let p0_t_star = if raw_p0_star.all_lanes_finite() && raw_p0_star.val() > 0.0 {
-            raw_p0_star
-        } else {
-            T::one()
-        };
         let disc_model_curve =
             CashflowDiscount::new(market.forward1, market.forward1_clock, origin)?;
 
@@ -786,7 +770,6 @@ impl<T: Real> DatedFloatFloatSwaption<T> {
 
         let live_ex_start = self.exercises.partition_point(|&d| d < cutoff);
         let no_ex = self.exercises.len() - live_ex_start;
-        let mut ex_idx = no_ex;
         let want_probs = compute_probs && self.probabilities != GsrProbabilityMode::None;
 
         let mut npv1 = vec![T::zero(); n_pts];
@@ -812,121 +795,22 @@ impl<T: Real> DatedFloatFloatSwaption<T> {
             };
             let event0_time = model.time_from_reference(event0)?;
             let ex_pos = self.exercises.binary_search(&event0).ok();
-            let is_exercise = is_event_date && ex_pos.is_some();
 
-            let need_spline = !matches!(grid.integration, GsrGridIntegration::PiecewiseLinear);
-            let spline0 = if event1_time.is_some() && need_spline {
-                Some(UniformLagrangeSpline::fit(-grid.std_devs, step, &npv1))
-            } else {
-                None
-            };
-            let spline0a = if event1_time.is_some() && need_spline {
-                Some(UniformLagrangeSpline::fit(-grid.std_devs, step, &npv1a))
-            } else {
-                None
-            };
-            let prob_splines: Vec<UniformLagrangeSpline<T>> =
-                if want_probs && event1_time.is_some() && need_spline {
-                    npvp1
-                        .iter()
-                        .map(|m| UniformLagrangeSpline::fit(-grid.std_devs, step, m))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-
-            let rollback_z_df = match (event1_time, self.oas) {
-                (Some(t1), Some(oas)) => (-oas * (t1 - event0_time)).exp(),
-                _ => T::one(),
-            };
-            let trans = event1_time.and_then(|t1| model.standardized_transition(event0_time, t1));
-
-            let active_nodes = if event0 > expiry_origin { n_pts } else { 1 };
-            let mut npv0 = vec![T::zero(); n_pts];
-            let mut npv0a = vec![T::zero(); n_pts];
-            let mut npvp0: Vec<Vec<T>> = if want_probs {
-                vec![vec![T::zero(); n_pts]; no_ex + 1]
-            } else {
-                Vec::new()
-            };
-
+            let state = (event0 == expiry_origin).then_some(y_state);
+            let project =
+                rollback.discounted_step(model, event0_time, event1_time, self.oas, state)?;
+            let mut npv0 = project(&npv1);
+            let mut npv0a = project(&npv1a);
+            let mut npvp0: Vec<_> = npvp1.iter().map(|row| project(row)).collect();
             let p0_event0 = disc.at(event0)?;
-
-            for k in 0..active_nodes {
-                let zk_f64 = if event0 > expiry_origin {
-                    z_nodes[k]
-                } else {
-                    y_state.val()
-                };
-                let zk = if event0 > expiry_origin {
-                    T::from_f64(z_nodes[k])
-                } else {
-                    y_state
-                };
-
-                let (mut price, mut price_a) = (T::zero(), T::zero());
-                if let Some((rho, sd)) = trans {
-                    price = rollback_expectation_at(
-                        &npv1,
-                        spline0.as_ref(),
-                        gh_ref,
-                        grid,
-                        &z_nodes,
-                        rho,
-                        sd,
-                        zk_f64,
-                        is_call,
-                    ) * rollback_z_df;
-                    price_a = rollback_expectation_at(
-                        &npv1a,
-                        spline0a.as_ref(),
-                        gh_ref,
-                        grid,
-                        &z_nodes,
-                        rho,
-                        sd,
-                        zk_f64,
-                        is_call,
-                    ) * rollback_z_df;
-                    if want_probs {
-                        let z_prob = if event0 > expiry_origin {
-                            z_nodes[k]
-                        } else {
-                            0.0
-                        };
-                        for m in 0..npvp0.len() {
-                            npvp0[m][k] = rollback_expectation_at(
-                                &npvp1[m],
-                                prob_splines.get(m),
-                                gh_ref,
-                                grid,
-                                &z_nodes,
-                                rho,
-                                sd,
-                                z_prob,
-                                is_call,
-                            ) * rollback_z_df;
-                        }
-                    }
+            let deflator = model.rollback_discount(p0_event0, event0_time)?;
+            for k in 0..npv0.len() {
+                let zk = state.unwrap_or_else(|| T::from_f64(rollback.nodes[k]));
+                if !npv0[k].all_lanes_finite() || !npv0a[k].all_lanes_finite() {
+                    return Err(DatedNonstandardSwaptionError::InvalidValue);
                 }
-
-                npv0[k] = price;
-                npv0a[k] = price_a;
-
                 if is_event_date {
-                    let numeraire = model.numeraire(p0_event0, p0_t_star, event0_time, zk);
-                    let oas_df = |pay_date: Date| -> T {
-                        match self.oas {
-                            Some(oas) => {
-                                let dt = model
-                                    .model_clock()
-                                    .year_fraction(event0, pay_date, None, None);
-                                (-oas * dt).exp()
-                            }
-                            None => T::one(),
-                        }
-                    };
-
+                    let df = deflator.at(zk)?;
                     // Leg 1 (paid by Payer -> subtracted) and Leg 2 (received by Payer -> added).
                     let legs = [
                         (
@@ -953,20 +837,24 @@ impl<T: Real> DatedFloatFloatSwaption<T> {
                             let amount = if let Some(red) = f.redemption {
                                 T::from_f64(red)
                             } else {
-                                let est = Self::estimate_index(
-                                    model,
-                                    index,
-                                    f.fixing_date,
-                                    event0,
-                                    zk,
-                                    market.as_of,
-                                    history,
-                                    market.policy,
-                                    forward,
-                                    forward_clock,
-                                    cms_disc,
-                                    market.today_cms,
-                                )?;
+                                let est = if super::floating_exposure(f.gearing) {
+                                    Self::estimate_index(
+                                        model,
+                                        index,
+                                        f.fixing_date,
+                                        event0,
+                                        zk,
+                                        market.as_of,
+                                        history,
+                                        market.policy,
+                                        forward,
+                                        forward_clock,
+                                        cms_disc,
+                                        market.today_cms,
+                                    )?
+                                } else {
+                                    T::zero()
+                                };
                                 let mut rate = f.gearing.mul_add(est, f.spread);
                                 if let Some(c) = f.cap {
                                     rate = rate.min_val(c);
@@ -984,7 +872,10 @@ impl<T: Real> DatedFloatFloatSwaption<T> {
                                 t_pay,
                                 zk,
                             );
-                            let pv = amount * zb / numeraire * oas_df(f.payment_date);
+                            let pv = amount
+                                * zb
+                                * df
+                                * super::oas_discount(self.oas, event0_time, t_pay);
                             if receive {
                                 npv0a[k] += pv;
                             } else {
@@ -1005,42 +896,34 @@ impl<T: Real> DatedFloatFloatSwaption<T> {
                                 t_reb,
                                 zk,
                             );
-                            r.amount * zb_reb * oas_df(r.payment_date) / numeraire
+                            r.amount
+                                * zb_reb
+                                * super::oas_discount(self.oas, event0_time, t_reb)
+                                * df
                         } else {
                             T::zero()
                         };
                         let exercise_value = npv0a[k] * sign + rebate_term;
 
-                        if want_probs {
-                            let indicator = match self.probabilities {
-                                GsrProbabilityMode::None => T::zero(),
-                                GsrProbabilityMode::Naive => T::one(),
-                                GsrProbabilityMode::Digital => T::one() / (p0_event0 * numeraire),
-                            };
-                            if ex_idx == no_ex {
-                                npvp0[no_ex][k] = indicator;
-                            }
-                            if exercise_value.val() >= npv0[k].val() {
-                                npvp0[ex_idx - 1][k] = indicator;
-                                for slot in &mut npvp0[ex_idx..=no_ex] {
-                                    slot[k] = T::zero();
-                                }
-                            }
+                        if !exercise_value.all_lanes_finite() {
+                            return Err(DatedNonstandardSwaptionError::InvalidValue);
                         }
-
+                        self.probabilities.record(
+                            &mut npvp0,
+                            j_ex - live_ex_start,
+                            k,
+                            df,
+                            p0_event0,
+                            exercise_value.val() >= npv0[k].val(),
+                        );
                         npv0[k] = npv0[k].max_val(exercise_value);
                     }
                 }
             }
 
-            if is_exercise {
-                ex_idx -= 1;
-            }
             npv1 = npv0;
             npv1a = npv0a;
-            if want_probs {
-                npvp1 = npvp0;
-            }
+            npvp1 = npvp0;
             event1_time = Some(event0_time);
 
             if idx < 0 {
@@ -1051,23 +934,16 @@ impl<T: Real> DatedFloatFloatSwaption<T> {
 
         let final_time = event1_time.unwrap_or(0.0);
         let p0_origin = disc.at(expiry_origin)?;
-        let num_origin = model.numeraire(p0_origin, p0_t_star, final_time, y_state);
-        let npv = npv1[0] * num_origin;
-        let underlying_npv = npv1a[0] * num_origin * sign;
+        let df_origin = model
+            .rollback_discount(p0_origin, final_time)?
+            .at(y_state)?;
+        let npv = npv1[0] / df_origin;
+        let underlying_npv = npv1a[0] / df_origin * sign;
         if !npv.all_lanes_finite() || !underlying_npv.all_lanes_finite() {
             return Err(DatedNonstandardSwaptionError::InvalidValue);
         }
 
-        let probabilities = if want_probs {
-            let scale = match self.probabilities {
-                GsrProbabilityMode::Naive => T::one(),
-                GsrProbabilityMode::Digital => p0_t_star,
-                GsrProbabilityMode::None => T::zero(),
-            };
-            Some(npvp1.into_iter().map(|v| v[0] * scale).collect())
-        } else {
-            None
-        };
+        let probabilities = super::collect_probabilities(npvp1)?;
 
         Ok(DatedFloatFloatSwaptionValue {
             npv,

@@ -448,3 +448,603 @@ fn cms_optionlet_put_call_parity_convexity_monotonicity_and_dual_ad() {
     near(d2.d2[0][1], fd_rv, 1e-4);
     near(d2.d2[1][1], fd_vv, 1e-3);
 }
+
+fn annual_index(tenor: Period, fixed: Period) -> Result<CmsSwapIndex, DatedCmsBondError> {
+    CmsSwapIndex::try_new(
+        "annual",
+        tenor,
+        0,
+        Arc::new(BitsetCalendar::null_calendar()),
+        fixed,
+        Bdc::Unadjusted,
+        DayCounter::Act365Fixed,
+        None,
+    )
+}
+
+#[test]
+fn cms_rejects_unrepresentable_month_counts() {
+    let overflow = Period::Years(i32::MAX);
+    let year = Period::Years(1);
+    for (tenor, fixed) in [(overflow, year), (year, overflow)] {
+        assert!(matches!(
+            annual_index(tenor, fixed),
+            Err(DatedCmsBondError::InvalidTerms(_))
+        ));
+    }
+}
+
+#[test]
+fn cms_curve_origin_and_ex_coupon_accrual_are_zero_on_equal_dates() {
+    let index = annual_index(Period::Years(1), Period::Years(1)).unwrap();
+    let start = Date::from_ymd(2025, 1, 1).unwrap();
+    let end = Date::from_ymd(2026, 1, 1).unwrap();
+    let pay = end.add_days(7);
+    let pricer =
+        CmsCouponPricer::hagan_standard(CmsSwaptionVol::normal(0., DayCounter::Act365Fixed));
+    for dc in [DayCounter::Act360, DayCounter::Act360IncludeLast] {
+        let curve = FlatForwardCurve::new(start, 0.06);
+        let rate = index
+            .forecast_swap_rate(start, &curve, &curve, &dc)
+            .unwrap();
+        near(
+            rate,
+            (0.06 * dc.year_fraction(start, end, None, None)).exp_m1(),
+            1e-14,
+        );
+
+        let c = DatedCmsBondCoupon::try_new(
+            &index,
+            start,
+            end,
+            None,
+            pay,
+            Some(end.add_days(-2)),
+            dc.clone(),
+            Some(0),
+            Bdc::Preceding,
+            100.,
+            1.,
+            0.,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let bond = DatedCmsRateBond::try_new(
+            start,
+            vec![c.clone()],
+            vec![ql_instruments::DatedPrincipal {
+                payment_date: pay,
+                face_repaid: 100.,
+                amount: 100.,
+            }],
+        )
+        .unwrap();
+        let price = |date| {
+            bond.value_single_curve(
+                date,
+                SwapValuationDates::at(date),
+                &FlatForwardCurve::new(date, 0.),
+                &dc,
+                &BTreeMap::new(),
+                &pricer,
+            )
+        };
+        assert!(matches!(
+            price(end.add_days(-1)),
+            Err(DatedCmsBondError::MissingFixing(_))
+        ));
+        for date in [end, end.add_days(1)] {
+            assert_eq!(c.accrued_period(date), 0.);
+            let v = price(date).unwrap();
+            assert_eq!((v.clean_price, v.accrued_amount), (100., 0.));
+        }
+    }
+}
+
+#[test]
+fn linear_tsr_has_no_time_from_fixing_to_same_day_payment() {
+    let index = annual_index(Period::Years(1), Period::Years(1)).unwrap();
+    let start = Date::from_ymd(2025, 1, 1).unwrap();
+    let pay = Date::from_ymd(2026, 1, 1).unwrap();
+    let coupon = DatedCmsBondCoupon::try_new(
+        &index,
+        start,
+        pay,
+        None,
+        pay,
+        None,
+        DayCounter::Act365Fixed,
+        Some(0),
+        Bdc::Preceding,
+        100.,
+        1.,
+        0.,
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+    let curve = FlatForwardCurve::new(start, 0.);
+    for clock in [DayCounter::Act360, DayCounter::Act360IncludeLast] {
+        let pricer = CmsCouponPricer::linear_tsr(CmsSwaptionVol::normal(0.02, clock.clone()), 0.);
+        let v = coupon
+            .evaluate(
+                start,
+                &curve,
+                &curve,
+                &curve,
+                &DayCounter::Act365Fixed,
+                start,
+                &BTreeMap::new(),
+                &pricer,
+            )
+            .unwrap();
+        // One annual fixed payment at zero rates gives unit annuity and
+        // unit linear slope when G(fixing, payment) = G(fixing, fixing) = 0.
+        near(
+            v.convexity_adjustment,
+            0.02 * 0.02 * clock.year_fraction(start, pay, None, None),
+            1e-15,
+        );
+    }
+}
+
+#[test]
+fn hagan_cms_convexity_and_rate_risk_are_regular_through_zero() {
+    use ql_ad::Real;
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let start = Date::from_ymd(2025, 1, 1).unwrap();
+    let pay = Date::from_ymd(2026, 1, 1).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    for years in [1, 2] {
+        let index = annual_index(Period::Years(years), Period::Years(1)).unwrap();
+        let coupon = DatedCmsBondCoupon::try_new(
+            &index,
+            start,
+            pay,
+            None,
+            pay,
+            None,
+            dc.clone(),
+            Some(0),
+            Bdc::Preceding,
+            100.,
+            1.,
+            0.,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        for r in [0., 1e-14, -1e-9, -0.025, 0.04] {
+            let rate = D::variable(r, 0);
+            let curve = FlatForwardCurve::new(start, rate);
+            let u = rate.exp();
+            // The fixing and coupon payment coincide. With u=1+S and
+            // annual periods the inverse annuity is u or u²/(u+1).
+            let ratio = if years == 1 {
+                c(1.) / u
+            } else {
+                (u + 2.) / (u * (u + 1.))
+            };
+            let expected = ratio * 0.0004;
+            for yc in [
+                HaganYieldCurveModel::Standard,
+                HaganYieldCurveModel::ExactYield,
+                HaganYieldCurveModel::ParallelShifts,
+                HaganYieldCurveModel::NonParallelShifts {
+                    mean_reversion: c(if years == 1 { 0.05 } else { 0. }),
+                },
+            ] {
+                let pricer = CmsCouponPricer::new(
+                    CmsSwaptionVol::normal(c(0.02), dc.clone()),
+                    CmsPricerModel::HaganAnalytic(yc),
+                );
+                let adjustment = coupon
+                    .evaluate(
+                        start,
+                        &curve,
+                        &curve,
+                        &curve,
+                        &dc,
+                        start,
+                        &BTreeMap::new(),
+                        &pricer,
+                    )
+                    .unwrap()
+                    .convexity_adjustment;
+                near(adjustment.val, expected.val, 2e-15);
+                near(adjustment.d1[0], expected.d1[0], 2e-14);
+                near(adjustment.d2[0][0], expected.d2[0][0], 2e-13);
+            }
+        }
+    }
+}
+
+#[test]
+fn cms_caps_retain_zero_volatility_convexity_in_normal_and_shifted_black() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let start = Date::from_ymd(2025, 1, 1).unwrap();
+    let pay = Date::from_ymd(2026, 1, 1).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let index = annual_index(Period::Years(1), Period::Years(1)).unwrap();
+    let curve = FlatForwardCurve::new(start, c(0.));
+    for k in [0., -0.025] {
+        let coupon = DatedCmsBondCoupon::try_new(
+            &index,
+            start,
+            pay,
+            None,
+            pay,
+            None,
+            dc.clone(),
+            Some(0),
+            Bdc::Preceding,
+            100.,
+            1.,
+            0.,
+            Some(k),
+            None,
+            true,
+        )
+        .unwrap();
+        for v in [0., 1e-14] {
+            let sigma = D::variable(v, 0);
+            for (vol, level) in [
+                (CmsSwaptionVol::normal(sigma, dc.clone()), 1.),
+                (
+                    CmsSwaptionVol::shifted_lognormal(sigma, c(0.1), dc.clone()),
+                    0.1,
+                ),
+            ] {
+                let pricer = CmsCouponPricer::linear_tsr(vol, c(0.));
+                let out = coupon
+                    .evaluate(
+                        start,
+                        &curve,
+                        &curve,
+                        &curve,
+                        &dc,
+                        start,
+                        &BTreeMap::new(),
+                        &pricer,
+                    )
+                    .unwrap();
+                // The ATM caplet receives half the second-order CMS adjustment.
+                if k == 0. {
+                    near(
+                        out.caplet_rate.d1[0],
+                        level / std::f64::consts::TAU.sqrt(),
+                        2e-14,
+                    );
+                    near(out.caplet_rate.d2[0][0], level * level, 2e-13);
+                    if v > 0. {
+                        near(
+                            out.caplet_rate.val / v,
+                            level / std::f64::consts::TAU.sqrt(),
+                            2e-14,
+                        );
+                    }
+                } else {
+                    near(out.coupon_rate.val, k, 1e-15);
+                    near(out.coupon_rate.d2[0][0], 0., 2e-13);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn long_parallel_cms_shift_preserves_dual_curve_cash_rates() {
+    let start = Date::from_ymd(2025, 1, 1).unwrap();
+    let pay = Date::from_ymd(2026, 1, 1).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let index = annual_index(Period::Years(40), Period::Years(1)).unwrap();
+    let coupon = DatedCmsBondCoupon::try_new(
+        &index,
+        start,
+        pay,
+        None,
+        pay,
+        None,
+        dc.clone(),
+        Some(0),
+        Bdc::Preceding,
+        100.,
+        1.,
+        0.,
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+    let discount = FlatForwardCurve::new(start, 0.01);
+    let pricer = CmsCouponPricer::new(
+        CmsSwaptionVol::normal(0.02, dc.clone()),
+        CmsPricerModel::HaganAnalytic(HaganYieldCurveModel::ParallelShifts),
+    );
+    // Independent high-precision repricing under a flat parallel-shifted yield.
+    for (forward_rate, expected) in [(0.03, 0.009216036533540542), (-0.02, 0.005005878853229278)] {
+        let v = coupon
+            .evaluate(
+                start,
+                &FlatForwardCurve::new(start, forward_rate),
+                &discount,
+                &discount,
+                &dc,
+                start,
+                &BTreeMap::new(),
+                &pricer,
+            )
+            .unwrap();
+        near(v.convexity_adjustment, expected, 2e-14);
+    }
+}
+
+#[test]
+fn cms_cash_is_checked_for_fixed_historical_and_live_coupons() {
+    let index = annual_index(Period::Years(1), Period::Years(1)).unwrap();
+    let start = Date::from_ymd(2025, 1, 1).unwrap();
+    let end = start.add_months(24, false);
+    let dc = DayCounter::Act365Fixed;
+    let pricer = CmsCouponPricer::hagan_standard(CmsSwaptionVol::normal(0., dc.clone()));
+    let mut coupon = DatedCmsBondCoupon::try_new(
+        &index,
+        start,
+        end,
+        None,
+        end,
+        None,
+        dc.clone(),
+        Some(0),
+        Bdc::Preceding,
+        1e308,
+        1.,
+        0.02,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let fixings = BTreeMap::from([(start, 0.)]);
+    for as_of in [start, start.add_days(-1)] {
+        let curve = FlatForwardCurve::new(as_of, 0.);
+        let eval = |c: &DatedCmsBondCoupon| {
+            c.evaluate(as_of, &curve, &curve, &curve, &dc, as_of, &fixings, &pricer)
+        };
+        for gearing in [0., 1.] {
+            coupon.gearing = gearing;
+            coupon.spread = 1.;
+            assert!(matches!(
+                eval(&coupon),
+                Err(DatedCmsBondError::NonFiniteValue)
+            ));
+            coupon.spread = 0.02;
+            let v = eval(&coupon).unwrap();
+            near(v.expected_amount / 1e308, 0.04, 1e-14);
+            assert_eq!(v.discounted_pv, v.expected_amount);
+        }
+    }
+}
+
+#[test]
+fn an_irregular_frequency_in_a_one_payment_swap_has_one_coupon_in_hagan_g() {
+    let a = Date::from_ymd(2025, 1, 1).unwrap();
+    let b = a.add_days(365);
+    let dc = DayCounter::Thirty360Euro;
+    let flat = FlatForwardCurve::new(a, 0.);
+    for months in [5, 12, 18] {
+        let tenor = Period::Months(months);
+        let index = CmsSwapIndex::try_new(
+            "single payment",
+            tenor,
+            0,
+            Arc::new(BitsetCalendar::null_calendar()),
+            tenor,
+            Bdc::Unadjusted,
+            dc.clone(),
+            None,
+        )
+        .unwrap();
+        let c = DatedCmsBondCoupon::try_new(
+            &index,
+            a,
+            b,
+            None,
+            b,
+            None,
+            dc.clone(),
+            Some(0),
+            Bdc::Preceding,
+            100.,
+            1.,
+            0.,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let vol = CmsSwaptionVol::normal(0.02, dc.clone());
+        for p in [
+            CmsCouponPricer::hagan_standard(vol.clone()),
+            CmsCouponPricer::hagan_exact_yield(vol),
+        ] {
+            let v = c
+                .evaluate(a, &flat, &flat, &flat, &dc, a, &BTreeMap::new(), &p)
+                .unwrap();
+            // The fixing and coupon pay together, so G(S) = (1 + tau S) / tau.
+            near(
+                v.convexity_adjustment,
+                0.02 * 0.02 * f64::from(months) / 12.,
+                1e-16,
+            );
+        }
+    }
+}
+
+#[test]
+fn cms_fixed_spread_and_zero_width_collar_keep_the_contractual_rate_and_no_risk() {
+    let a = Date::from_ymd(2025, 1, 1).unwrap();
+    let b = a.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let index = annual_index(Period::Years(2), Period::Years(1)).unwrap();
+    let mut c = DatedCmsBondCoupon::try_new(
+        &index,
+        a,
+        b,
+        None,
+        b,
+        None,
+        dc.clone(),
+        Some(0),
+        Bdc::Preceding,
+        100.,
+        0.,
+        0.02,
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+    let curve = FlatForwardCurve::new(a, Dual2::<1>::variable(0., 0));
+    let eval = |c: &DatedCmsBondCoupon, v| {
+        c.evaluate(
+            a,
+            &curve,
+            &curve,
+            &curve,
+            &dc,
+            a,
+            &BTreeMap::new(),
+            &CmsCouponPricer::hagan_standard(v),
+        )
+    };
+    let black = CmsSwaptionVol::lognormal(Dual2::from_value(0.2), dc.clone());
+    let fixed = eval(&c, black).unwrap();
+    assert_eq!(
+        fixed.coupon_rate.into_parts(),
+        Dual2::from_value(0.02).into_parts()
+    );
+    assert_eq!(
+        fixed.expected_amount.into_parts(),
+        Dual2::from_value(2.).into_parts()
+    );
+    c.floor = Some(1e-18);
+    c.cap = c.floor;
+    for g in [1., -1.] {
+        c.gearing = g;
+        let normal = CmsSwaptionVol::normal(Dual2::from_value(0.25), dc.clone());
+        let v = eval(&c, normal).unwrap();
+        assert_eq!(
+            v.coupon_rate.into_parts(),
+            Dual2::from_value(1e-18).into_parts()
+        );
+    }
+}
+
+#[test]
+fn cms_coupon_rechecks_mutable_terms_and_observes_its_fixing_by_payment() {
+    let a = Date::from_ymd(2025, 1, 1).unwrap();
+    let b = a.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let index = annual_index(Period::Years(2), Period::Years(1)).unwrap();
+    let make = |pay| {
+        DatedCmsBondCoupon::try_new(
+            &index,
+            a,
+            b,
+            None,
+            pay,
+            None,
+            dc.clone(),
+            Some(0),
+            Bdc::Preceding,
+            100.,
+            1.,
+            0.,
+            None,
+            None,
+            true,
+        )
+    };
+    assert!(matches!(
+        make(b.add_days(-1)),
+        Err(DatedCmsBondError::InvalidTerms(_))
+    ));
+    let curve = FlatForwardCurve::new(a, 0.02);
+    let p = CmsCouponPricer::hagan_standard(CmsSwaptionVol::normal(0., dc.clone()));
+    let c = make(b).unwrap();
+    let mut rows = vec![c; 4];
+    rows[0].notional = -100.;
+    rows[1].accrual_fraction = 0.;
+    rows[2].fixing_date = b.add_days(-1);
+    rows[3].cap = Some(0.);
+    rows[3].floor = Some(1.);
+    for c in rows {
+        assert!(matches!(
+            c.evaluate(a, &curve, &curve, &curve, &dc, a, &BTreeMap::new(), &p),
+            Err(DatedCmsBondError::InvalidTerms(_))
+        ));
+    }
+}
+
+#[test]
+fn failed_cms_forecast_rolls_back_swap_discount_nodes() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    let guard = TapeScope::guard();
+    let a = Date::from_ymd(2025, 1, 1).unwrap();
+    let index = annual_index(Period::Years(2), Period::Years(1)).unwrap();
+    let r = TapeScope::with_active(|tx| tx.input(0.02));
+    let discount = FlatForwardCurve::new(a, r);
+    let forward = FlatForwardCurve::new(a, TapeVar::from_f64(10000.));
+    let before = TapeScope::with_active(|tx| tx.len());
+    assert!(matches!(
+        index.forecast_swap_rate(a, &forward, &discount, &DayCounter::Act365Fixed),
+        Err(DatedCmsBondError::NonFiniteValue)
+    ));
+    assert_eq!(guard.stop().unwrap().len(), before);
+}
+
+#[test]
+fn cms_price_denominator_follows_the_entitled_principal() {
+    use ql_instruments::DatedPrincipal;
+    let a = Date::from_ymd(2025, 1, 1).unwrap();
+    let b = a.add_days(365);
+    let c = b.add_days(365);
+    let principal = |payment_date, face_repaid| DatedPrincipal {
+        payment_date,
+        face_repaid,
+        amount: face_repaid,
+    };
+    let bond =
+        DatedCmsRateBond::try_new(a, vec![], vec![principal(b, 75.), principal(c, 25.)]).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let p = CmsCouponPricer::hagan_standard(CmsSwaptionVol::normal(0., dc.clone()));
+    for (settlement, include, cash) in [(b, false, 25.), (b, true, 100.), (c, true, 25.)] {
+        let dates = SwapValuationDates {
+            settlement,
+            npv_date: a,
+            include_settlement_payments: include,
+        };
+        let mark = bond
+            .value_single_curve(
+                a,
+                dates,
+                &FlatForwardCurve::new(a, 0.),
+                &dc,
+                &BTreeMap::new(),
+                &p,
+            )
+            .unwrap();
+        assert_eq!(mark.npv, cash);
+        assert_eq!(mark.dirty_price, 100.);
+    }
+    assert!(
+        DatedCmsRateBond::try_new(a, vec![], vec![principal(b, 1e308), principal(c, 1e308)])
+            .is_err()
+    );
+}

@@ -5,6 +5,12 @@ use ql_curves::{CashflowDiscount, YieldTermStructure, forecast_log_growth};
 use ql_instruments::{IndexMarket, SwapType};
 use ql_time::{Date, DayCounter};
 
+pub(crate) fn acquired_coupon(c: &ql_instruments::IborCoupon, effective: Date) -> bool {
+    c.accrual_start() >= effective
+        && ql_curves::SwapValuationDates::at(effective)
+            .entitled_coupon(c.payment_date(), c.ex_coupon_date())
+}
+
 pub(crate) struct ResolvedExerciseSet<T> {
     pub terminal_time: f64,
     pub terminal_df: T,
@@ -73,7 +79,7 @@ impl<T: Real> DatedHwSwaption<T> {
             return Ok(None);
         }
         let time = |d: Date| {
-            let t = model_clock.year_fraction(market.as_of, d, None, None);
+            let t = ql_curves::curve_time(model_clock, market.as_of, d);
             if d < market.as_of || !t.is_finite() || t < 0. {
                 Err(Error::InvalidClock)
             } else {
@@ -132,11 +138,12 @@ impl<T: Real> DatedHwSwaption<T> {
                     forecast: None,
                 });
             }
-            for c in self.swap.floating_leg().iter().filter(|c| {
-                c.accrual_start() >= r.effective
-                    && c.payment_date() > r.effective
-                    && c.ex_coupon_date().is_none_or(|d| d > r.effective)
-            }) {
+            for c in self
+                .swap
+                .floating_leg()
+                .iter()
+                .filter(|c| acquired_coupon(c, r.effective))
+            {
                 let pay = c.payment_date();
                 let payment = time(pay)?;
                 if payment < t {

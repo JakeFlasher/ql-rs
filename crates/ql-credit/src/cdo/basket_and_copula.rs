@@ -1,116 +1,263 @@
 //! Exact loss recursion, synthetic CDO tranche valuation, k-th-to-default
-//! credit baskets, and factor, tail, Archimedean, NIG, and stochastic-recovery
+//! credit baskets, and factor, tail, Archimedean, and stochastic-recovery
 //! copula models.
 
 use super::lhp_and_base_corr::normal_hermite_32;
-use crate::discounted_annuity;
-use ql_ad::Real;
-use ql_math::{inv_norm_cdf, norm_cdf};
-use std::sync::LazyLock;
+use crate::bespoke_copula::{
+    gaussian_factor_quad_nodes, rank_density, rank_probabilities, split_normal_nodes,
+};
+use crate::cds_option::unit_spread;
+use ql_ad::{Real, ScaledJetCoeff as Coeff};
+use ql_math::{
+    bivariate_normal_cdf, inv_norm_cdf,
+    quadrature::{GaussLegendreRule, gauss_legendre},
+};
+use std::collections::TryReserveError;
 
-fn polynomial_product<T: Real>(a: [T; 5], b: [T; 5]) -> [T; 5] {
-    core::array::from_fn(|n| (0..=n).fold(T::zero(), |sum, k| sum + a[k] * b[n - k]))
-}
-
-// The exact second correlation jet at independence. Mehler coefficients in
-// t=sqrt(rho) are integrated before substituting rho; GH3 integrates every
-// retained z polynomial exactly. This is NOT a nonzero-rho approximation.
-fn independence_distribution<T: Real>(
-    probabilities: &[T],
-    units: &[usize],
-    last: usize,
-    skip: Option<usize>,
-    rho: T,
-) -> Vec<T> {
-    let thresholds: Vec<T> = probabilities.iter().copied().map(inv_norm_cdf).collect();
-    let mut result = vec![T::zero(); last + 1];
-    let mut plain = vec![T::zero(); last + 1];
-    plain[0] = T::one();
-    for (i, &p) in probabilities.iter().enumerate() {
-        if skip == Some(i) || units[i] == 0 {
-            continue;
-        }
-        for l in (0..=last).rev() {
-            plain[l] = plain[l] * (T::one() - p)
-                + if l >= units[i] {
-                    plain[l - units[i]] * p
-                } else {
-                    T::zero()
-                };
+// Near independence differentiating sqrt(rho) twice loses the curvature.
+// Integrate the Mehler expansion through rho^5 (GH6 is exact through z^11).
+const COEFFICIENTS: usize = 11;
+type Series<T> = [T; COEFFICIENTS];
+fn coefficients<T: Real>(pair: Point<T>, z: f64) -> Series<T> {
+    let a = threshold(pair);
+    let mut c = [T::zero(); COEFFICIENTS];
+    c[0] = pair[0];
+    if a.val().is_finite() {
+        let mut scale = -a.norm_pdf();
+        let (mut h0, mut h) = (T::zero(), T::one());
+        let (mut z0, mut hz) = (1., z);
+        for (i, term) in c.iter_mut().enumerate().skip(1) {
+            let n = i as f64;
+            scale = scale / n;
+            *term = scale * h * hz;
+            (h0, h) = (h, a * h - h0 * (n - 1.));
+            (z0, hz) = (hz, z * hz - z0 * n);
         }
     }
-    for (z, w) in [
-        (-3.0_f64.sqrt(), 1.0 / 6.0),
-        (0.0, 2.0 / 3.0),
-        (3.0_f64.sqrt(), 1.0 / 6.0),
-    ] {
-        let mut dist = vec![[T::zero(); 5]; last + 1];
-        dist[0][0] = T::one();
-        for (i, &a) in thresholds.iter().enumerate() {
-            if skip == Some(i) || units[i] == 0 {
+    c
+}
+fn add_product<T: Real>(a: Series<T>, b: Series<T>, c: Series<T>) -> Series<T> {
+    core::array::from_fn(|n| (0..=n).fold(c[n], |sum, k| sum + a[k] * b[n - k]))
+}
+fn complement<T: Real>(p: Series<T>, survival: T) -> Series<T> {
+    let mut q = p.map(|x| -x);
+    q[0] = survival;
+    q
+}
+fn small_correlation<T: Real>(rho: T, n: usize) -> bool {
+    // Keep the expansion well inside the covariance matrix's closest
+    // singularity at -1/(n-1), including for large pools.
+    rho.val() * n as f64 <= 1e-4
+}
+fn series_term<T: Real>(rho: T, c: &Series<T>) -> T {
+    (2..COEFFICIENTS)
+        .step_by(2)
+        .rev()
+        .fold(T::zero(), |v, j| (v + c[j]) * rho)
+}
+fn normal_moments() -> impl Iterator<Item = (f64, f64)> {
+    static GH: std::sync::LazyLock<ql_math::GaussianQuadratureRule> =
+        std::sync::LazyLock::new(|| {
+            ql_math::probabilist_gauss_hermite(6).expect("six-node Gauss-Hermite")
+        });
+    GH.nodes().iter().copied().zip(GH.weights().iter().copied())
+}
+
+// Each marginal carries [default, survival]. Both entries can remain
+// informative in different names of one portfolio.
+type Point<T> = [T; 2];
+fn point<T: Real>(p: T) -> Point<T> {
+    [p, T::one() - p]
+}
+fn hazard_point<T: Real>(h: T) -> Point<T> {
+    [-(-h).exp_m1(), (-h).exp()]
+}
+fn threshold<T: Real>([p, q]: Point<T>) -> T {
+    if p.val() < q.val() {
+        inv_norm_cdf(p)
+    } else {
+        -inv_norm_cdf(q)
+    }
+}
+fn increment<T: Real>(a: Point<T>, b: Point<T>) -> T {
+    if a[0].val() < b[1].val() {
+        b[0] - a[0]
+    } else {
+        a[1] - b[1]
+    }
+}
+
+// Both endpoints share the factor. At perfect dependence the events are
+// nested intervals on a single uniform variable.
+fn gaussian_scenarios<T: Real>(
+    before: &[Point<T>],
+    after: &[Point<T>],
+    rho: T,
+    mut visit: impl FnMut(&[Point<T>], &[Point<T>], T),
+) {
+    if rho.val() <= 0. {
+        visit(before, after, T::one());
+        return;
+    }
+    let mut left = before.to_vec();
+    let mut right = after.to_vec();
+    if rho.val() >= 1. {
+        let mut cuts: Vec<_> = before.iter().chain(after).copied().collect();
+        cuts.push(point(T::one()));
+        let order = |a: &Point<T>, b: &Point<T>| {
+            a[0].val()
+                .total_cmp(&b[0].val())
+                .then_with(|| b[1].val().total_cmp(&a[1].val()))
+        };
+        cuts.sort_by(order);
+        let mut prev = point(T::zero());
+        for end in cuts {
+            let weight = increment(prev, end);
+            if weight.val() <= 0. {
                 continue;
             }
-            let mut p = [probabilities[i], T::zero(), T::zero(), T::zero(), T::zero()];
-            if a.val().is_finite() {
-                let phi = a.norm_pdf();
-                p[1] = -phi * z;
-                p[2] = -phi * a * ((z * z - 1.0) / 2.0);
-                p[3] = -phi * (a * a - 1.0) * ((z * z * z - 3.0 * z) / 6.0);
-                p[4] = -phi * (a * a * a - a * 3.0) * ((z.powi(4) - 6.0 * z * z + 3.0) / 24.0);
+            for (p, q) in left
+                .iter_mut()
+                .chain(&mut right)
+                .zip(before.iter().chain(after))
+            {
+                *p = point(T::from_f64(f64::from(!order(q, &end).is_lt())));
             }
-            let mut survival = p.map(|x| -x);
-            survival[0] += T::one();
-            for l in (0..=last).rev() {
-                let stay = polynomial_product(dist[l], survival);
-                let add = if l >= units[i] {
-                    polynomial_product(dist[l - units[i]], p)
-                } else {
-                    [T::zero(); 5]
-                };
-                dist[l] = core::array::from_fn(|k| stay[k] + add[k]);
-            }
+            visit(&left, &right, weight);
+            prev = end;
         }
-        for (out, d) in result.iter_mut().zip(dist) {
-            *out += (rho * d[2] + rho * rho * d[4]) * w;
+        return;
+    }
+    let beta = rho.sqrt();
+    let inv = T::one() / (T::one() - rho).sqrt();
+    let thresholds: Vec<_> = before.iter().chain(after).copied().map(threshold).collect();
+    let mut node = |z: f64, w: f64| {
+        for (pair, &x) in left.iter_mut().chain(&mut right).zip(&thresholds) {
+            *pair = if x.val().is_finite() {
+                let u = (x - beta * z) * inv;
+                [u.norm_cdf(), (-u).norm_cdf()]
+            } else {
+                point(T::from_f64(f64::from(x.val() > 0.)))
+            };
+        }
+        visit(&left, &right, T::from_f64(w));
+    };
+    // A rare single event concentrates the factor near beta*x.
+    // For n equal thresholds, minimizing the joint normal exponent
+    // moves the all-name mode out to n*beta*x / (1 + (n-1)*rho).
+    let n = after.len() as f64;
+    let stretch = n / (1. + (n - 1.) * rho.val());
+    let mut tails = thresholds
+        .iter()
+        .filter(|x| x.val().abs() > 4.)
+        .flat_map(|x| {
+            let m = x.val() * beta.val();
+            [m, m * stretch]
+        })
+        .filter(|m| m.is_finite() && m.abs() > 4.)
+        .flat_map(|m| [(m, 1., 1.), (m, 1., (m.abs() / 3.).max(1.))])
+        .peekable();
+    if beta.val() > 0.975 || tails.peek().is_some() {
+        split_normal_nodes(
+            thresholds
+                .iter()
+                .map(|x| (x.val(), beta.val(), inv.val()))
+                .chain(tails),
+            node,
+        );
+    } else {
+        let (nodes, weights) = if rho.val() <= 0.25 {
+            let (n, w) = normal_hermite_32();
+            (&n[..], &w[..])
+        } else {
+            gaussian_factor_quad_nodes(beta.val())
+        };
+        for (&z, &w) in nodes.iter().zip(weights) {
+            node(z, w)
         }
     }
-    for (out, base) in result.iter_mut().zip(plain) {
-        *out += base;
-    }
-    result
 }
 
-fn build_high_corr_normal_rule() -> ([f64; 192], [f64; 192]) {
-    // A wider, deterministic Gauss--Legendre rule resolves the narrow
-    // conditional-loss transition that appears as rho approaches one.  It is
-    // used only in that regime; ordinary calibrations retain the cached
-    // 32-node Hermite rule.
-    let gl = ql_math::quadrature::gauss_legendre(192);
-    let mut x = [0.0; 192];
-    let mut w = [0.0; 192];
-    let inv_sqrt_2pi = 1.0 / std::f64::consts::TAU.sqrt();
-    for ((xo, wo), (&gx, &gw)) in x
-        .iter_mut()
-        .zip(&mut w)
-        .zip(gl.nodes().iter().zip(gl.weights()))
+// Preserve an exact strike tie and collapse only strictly higher losses.
+fn loss_cap<T: Real>(unit: T, d: T) -> u128 {
+    if unit.val() > 0. && d.val() > 0. {
+        (d.val() / unit.val()).next_up().ceil() as u128
+    } else {
+        u128::MAX
+    }
+}
+
+// Store reachable losses only. A change of lattice denomination cannot turn
+// a two-state distribution into an allocation proportional to the face value.
+fn loss_levels(units: &[usize], cap: u128) -> Result<Vec<u128>, TryReserveError> {
+    let mut levels = Vec::new();
+    if let Some(&size) = units.first()
+        && size > 0
+        && units.iter().all(|&u| u == size)
     {
-        let z = 8.0 * gx;
-        *xo = z;
-        *wo = gw * 8.0 * (-0.5 * z * z).exp() * inv_sqrt_2pi;
+        let step = size as u128;
+        let last = cap.div_ceil(step).min(units.len() as u128) as usize;
+        levels.try_reserve_exact(last + 1)?;
+        levels.extend((0..=last).map(|i| (i as u128 * step).min(cap)));
+        return Ok(levels);
     }
-    (x, w)
+    levels.push(0u128);
+    for &w in units {
+        if w == 0 {
+            continue;
+        }
+        let n = levels.len();
+        let moving = levels.partition_point(|&x| x + (w as u128) < cap);
+        let add_cap = moving < n && levels[n - 1] != cap;
+        levels.try_reserve(moving + usize::from(add_cap))?;
+        for i in 0..moving {
+            levels.push(levels[i] + w as u128);
+        }
+        if add_cap {
+            levels.push(cap);
+        }
+        levels.sort_unstable();
+        levels.dedup();
+    }
+    Ok(levels)
 }
-static HIGH_CORR_NORMAL_RULE: LazyLock<([f64; 192], [f64; 192])> =
-    LazyLock::new(build_high_corr_normal_rule);
 
-fn high_corr_normal_rule() -> (&'static [f64], &'static [f64]) {
-    let (nodes, weights) = &*HIGH_CORR_NORMAL_RULE;
-    (&nodes[..], &weights[..])
+fn loss_buffer<T: Copy>(n: usize, zero: T) -> Result<Vec<T>, TryReserveError> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(n)?;
+    values.resize(n, zero);
+    Ok(values)
+}
+
+fn shift_mass<V: Copy>(
+    levels: &[u128],
+    dist: &mut [V],
+    unit: usize,
+    (p, q): (V, V),
+    zero: V,
+    add_mul: impl Fn(V, V, V) -> V,
+) {
+    if unit == 0 {
+        return;
+    }
+    let mut to = levels.len() - 1;
+    // The highest state is absorbing. Traverse backwards so an issuer can
+    // only default once, even when several losses hit the same upper bound.
+    for i in (0..to).rev() {
+        let next = levels[i] + unit as u128;
+        while to > i + 1 && levels[to - 1] >= next {
+            to -= 1;
+        }
+        let mass = dist[i];
+        dist[to] = add_mul(mass, p, dist[to]);
+        dist[i] = add_mul(mass, q, zero);
+    }
 }
 
 /// Exact Andersen--Sidenius--Basu recursion for a one-factor Gaussian loss
 /// distribution. `loss_units[k]` is the integer loss size of issuer `k` in
-/// units of `unit_notional`; attachment and detachment are monetary losses.
+/// units of `unit_notional`. Attachment and detachment are monetary losses.
+/// An unallocatable loss lattice yields NaN.
 pub fn asb_recursive_expected_tranche_loss<T: Real>(
     default_probs: &[T],
     loss_units: &[usize],
@@ -119,71 +266,103 @@ pub fn asb_recursive_expected_tranche_loss<T: Real>(
     attachment: T,
     detachment: T,
 ) -> T {
-    if default_probs.len() != loss_units.len() {
+    if default_probs.len() != loss_units.len() || loss_units.iter().all(|&u| u == 0) {
         return T::zero();
     }
-    let Some(max_loss) = loss_units
-        .iter()
-        .copied()
-        .try_fold(0usize, usize::checked_add)
-    else {
-        return T::zero();
-    };
-    if max_loss == 0 {
-        return T::zero();
-    }
-    let (nodes32, weights32) = normal_hermite_32();
-    let high_rule = (correlation.val() > 0.8).then(high_corr_normal_rule);
-    let (nodes, weights): (&[f64], &[f64]) = if let Some((n, w)) = high_rule {
-        (n, w)
-    } else {
-        (&nodes32[..], &weights32[..])
-    };
-    let q_invs: Vec<T> = default_probs.iter().map(|&q| inv_norm_cdf(q)).collect();
-    let rho = correlation
-        .max_val(T::zero())
-        .min_val(T::from_f64(1.0 - 1e-14));
-    if rho.val() == 0.0 {
-        let dist = independence_distribution(default_probs, loss_units, max_loss, None, rho);
+    ql_ad::TapeScope::rollback_on_err(|| {
         let width = (detachment - attachment).max_val(T::zero());
-        return dist.iter().enumerate().fold(T::zero(), |sum, (l, p)| {
-            sum + *p
-                * (unit_notional * l as f64 - attachment)
-                    .max_val(T::zero())
-                    .min_val(width)
-        });
-    }
-    let sr = rho.sqrt();
-    let den = (T::one() - rho).sqrt();
-    let mut out = T::zero();
-    let mut dist = vec![T::zero(); max_loss + 1];
-    let width = (detachment - attachment).max_val(T::zero());
-    for (&z, &quad_w) in nodes.iter().zip(weights.iter()) {
-        dist.fill(T::zero());
-        dist[0] = T::one();
-        let mut reached = 0usize;
-        for (&q_inv, &w_loss) in q_invs.iter().zip(loss_units.iter()) {
-            if w_loss == 0 {
-                continue;
-            }
-            let pk = ((q_inv - sr * z) / den).norm_cdf();
-            let one_minus_pk = T::one() - pk;
-            for l in (0..=reached).rev() {
-                let cur = dist[l];
-                dist[l + w_loss] += cur * pk;
-                dist[l] = cur * one_minus_pk;
-            }
-            reached += w_loss;
+        let payoff = |loss: u128| {
+            (unit_notional * loss as f64 - attachment)
+                .max_val(T::zero())
+                .min_val(width)
+        };
+        if let [p] = default_probs {
+            return Ok(*p * payoff(loss_units[0] as u128) + (T::one() - *p) * payoff(0));
         }
-        let mut conditional = T::zero();
-        for (l, &prob) in dist[..=reached].iter().enumerate() {
-            let loss = unit_notional * l as f64;
-            conditional += prob * (loss - attachment).max_val(T::zero()).min_val(width);
+        // A fully linear layer needs no state lattice, even with many
+        // distinct loss denominations.
+        let total_units: u128 = loss_units.iter().map(|&u| u as u128).sum();
+        let max_loss = unit_notional.val() * total_units as f64;
+        if unit_notional.val() > 0. && attachment.val() > max_loss {
+            return Ok(T::zero());
         }
-        out += conditional * quad_w;
+        if unit_notional.val() > 0.
+            && attachment.val() == 0.
+            && !attachment.has_nonzero_derivative_lanes()
+            && max_loss <= detachment.val()
+        {
+            return Ok(default_probs
+                .iter()
+                .zip(loss_units)
+                .fold(T::zero(), |v, (&p, &u)| v + p * (unit_notional * u as f64)));
+        }
+        let rho = correlation.max_val(T::zero()).min_val(T::one());
+        let cap = loss_cap(unit_notional, detachment);
+        let levels = loss_levels(loss_units, cap)?;
+        let mut points = Vec::new();
+        points.try_reserve_exact(default_probs.len())?;
+        points.extend(default_probs.iter().copied().map(point));
+        let dist = loss_distribution(&points, loss_units, &levels, rho)?;
+        Ok::<_, TryReserveError>(
+            dist.iter()
+                .zip(&levels)
+                .fold(T::zero(), |v, (&p, &level)| v + p * payoff(level))
+                .max_val(T::zero())
+                .min_val(width),
+        )
+    })
+    .unwrap_or_else(|_| T::from_f64(f64::NAN))
+}
+
+fn loss_distribution<T: Real>(
+    default_probs: &[Point<T>],
+    loss_units: &[usize],
+    levels: &[u128],
+    rho: T,
+) -> Result<Vec<T>, TryReserveError> {
+    let mut dist = loss_buffer(levels.len(), T::zero())?;
+    let mut out = loss_buffer(levels.len(), T::zero())?;
+    let tiny = small_correlation(rho, default_probs.len());
+    gaussian_scenarios(
+        &[],
+        default_probs,
+        if tiny { T::zero() } else { rho },
+        |_, sc, weight| {
+            dist.fill(T::zero());
+            dist[0] = T::one();
+            for (&[p, q], &unit) in sc.iter().zip(loss_units) {
+                shift_mass(levels, &mut dist, unit, (p, q), T::zero(), |a, b, c| {
+                    c + a * b
+                });
+            }
+            for (v, &p) in out.iter_mut().zip(&dist) {
+                *v += p * weight
+            }
+        },
+    );
+    if tiny && (rho.val() != 0. || rho.has_nonzero_derivative_lanes()) {
+        let zero = [T::zero(); COEFFICIENTS];
+        let mut jet = loss_buffer(levels.len(), zero)?;
+        for (z, w) in normal_moments() {
+            jet.fill(zero);
+            jet[0][0] = T::one();
+            for (&q, &unit) in default_probs.iter().zip(loss_units) {
+                let p = coefficients(q, z);
+                shift_mass(
+                    levels,
+                    &mut jet,
+                    unit,
+                    (p, complement(p, q[1])),
+                    zero,
+                    add_product,
+                );
+            }
+            for (v, p) in out.iter_mut().zip(&jet) {
+                *v += series_term(rho, p) * w;
+            }
+        }
     }
-    out.max_val(T::zero())
-        .min_val((detachment - attachment).max_val(T::zero()))
+    Ok(out)
 }
 
 /// Backwards-compatible short spelling used by the structured-credit API.
@@ -246,11 +425,12 @@ pub fn price_cdo_tranche<T: Real>(
     discount_factors: &[T],
 ) -> (T, T, T) {
     let mut protection = T::zero();
-    let mut premium = T::zero();
+    let mut annuity = T::zero();
+    let width = (tranche.detachment - tranche.attachment).max_val(T::zero());
     let mut prev_loss = T::zero();
     let n_issuers = loss_units.len();
-    let has_term_structure =
-        n_issuers > 0 && default_probs.len() == n_issuers * tranche.payment_times.len();
+    let has_term_structure = n_issuers > 0
+        && default_probs.len() == n_issuers.saturating_mul(tranche.payment_times.len());
     let static_loss = if has_term_structure {
         None
     } else {
@@ -288,19 +468,15 @@ pub fn price_cdo_tranche<T: Real>(
             }
         });
         protection += df * (loss - prev_loss);
-        premium += df
-            * tranche.running_spread
-            * accrual
-            * ((tranche.detachment - tranche.attachment).max_val(T::zero())
-                - (loss + prev_loss) * 0.5);
+        let half = Coeff::from_f64(0.5);
+        annuity += T::sum_products(&[
+            (half, [df, accrual, width - prev_loss]),
+            (half, [df, accrual, width - loss]),
+        ]);
         prev_loss = loss;
     }
-    let fair = if premium.val().abs() > 1e-15 {
-        protection / premium * tranche.running_spread
-    } else {
-        T::zero()
-    };
-    (protection, premium, fair)
+    let fair = unit_spread(protection, annuity);
+    (protection, annuity * tranche.running_spread, fair)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -326,272 +502,276 @@ pub fn kth_to_default_survival_probability<T: Real>(
     default_probs: &[T],
     correlation: T,
 ) -> T {
-    kth_to_default_survival_pair(k, default_probs, correlation).0
-}
-
-/// Return both adjacent survival probabilities from one conditional DP pass:
-/// `(P(N < k), P(N < k - 1))`.  The extra state is retained so the two sums
-/// share exactly the same IEEE-754 recurrence and quadrature order.
-fn kth_to_default_survival_pair<T: Real>(k: usize, default_probs: &[T], correlation: T) -> (T, T) {
-    // Check the rank before sizing the DP buffer.  Without this guard a
-    // caller can pass `usize::MAX` and force a saturating `k + 1` allocation
-    // attempt even though the requested rank is impossible for this basket.
     if k == 0 {
-        return (T::zero(), T::zero());
+        return T::zero();
     }
-    if k > default_probs.len().saturating_add(1) {
-        return (T::one(), T::one());
+    if k > default_probs.len() {
+        return T::one();
     }
-    let q_invs: Vec<T> = default_probs.iter().map(|&q| inv_norm_cdf(q)).collect();
-    let mut dist = vec![T::zero(); k.saturating_add(1)];
-    kth_to_default_survival_pair_from_qinvs(k, &q_invs, default_probs, None, correlation, &mut dist)
+    let points: Vec<_> = default_probs.iter().copied().map(point).collect();
+    rank_interval(&[], &points, &[], correlation, k, &[], None).1
 }
 
-fn kth_to_default_survival_pair_from_qinvs<T: Real>(
+// Each event carries its own probability and its complement. At the two
+// ends of the interval the unused side may already have rounded to one.
+fn joint<T: Real>([p, s]: [T; 2], [q, t]: [T; 2], rho: T) -> T {
+    if p.val() == 0. || q.val() == 0. || s.val() == 0. || t.val() == 0. {
+        return p * q;
+    }
+    if rho.val() == 1. {
+        return p.min_val(q);
+    }
+    if rho.val() == -1. {
+        let gap = if p.val() < q.val() { p - t } else { q - s };
+        return gap.max_val(T::zero());
+    }
+    let (a, b) = (threshold([p, s]), threshold([q, t]));
+    if rho.val() == 0. {
+        return p * q + rho * a.norm_pdf() * b.norm_pdf() * (T::one() + a * b * rho * 0.5);
+    }
+    bivariate_normal_cdf(a, b, rho)
+}
+
+// The conditional-linear two-name density integrates exactly by averaging
+// the opposite name's required state at both endpoints. First rank needs
+// the other name alive, second rank needs the other in default.
+fn pair_interval<T: Real>(
+    before: [[T; 2]; 2],
+    after: [[T; 2]; 2],
+    rho: T,
     k: usize,
-    q_invs: &[T],
-    probabilities: &[T],
-    skip_idx: Option<usize>,
-    correlation: T,
-    dist: &mut [T],
-) -> (T, T) {
-    // The survival leg of a k-th-to-default contract is the probability that
-    // fewer than k names have defaulted.  Under the one-factor Gaussian
-    // copula, condition on the common factor and evaluate the resulting
-    // Poisson-binomial distribution with a short dynamic program.  This keeps
-    // the function differentiable in all probabilities and in correlation.
-    if k == 0 {
-        return (T::zero(), T::zero());
-    }
-    let effective_len = q_invs.len().saturating_sub(skip_idx.is_some() as usize);
-    if effective_len == 0 {
-        return (T::one(), if k == 1 { T::zero() } else { T::one() });
-    }
-    if k > effective_len + 1 {
-        return (T::one(), T::one());
-    }
-    let (nodes32, weights32) = normal_hermite_32();
-    let high_rule = (correlation.val() > 0.8).then(high_corr_normal_rule);
-    let (nodes, weights): (&[f64], &[f64]) = if let Some((n, w)) = high_rule {
-        (n, w)
+    lgd: &[T],
+) -> (T, T, T) {
+    let flip = |[p, s]: [T; 2]| [s, p];
+    let [a, b] = after;
+    let (tail, survival) = if k == 1 {
+        (a[0] + joint(flip(a), b, -rho), joint(flip(a), flip(b), rho))
     } else {
-        (&nodes32[..], &weights32[..])
+        (joint(a, b, rho), a[1] + joint(a, flip(b), -rho))
     };
-    let rho = correlation
-        .max_val(T::zero())
-        .min_val(T::from_f64(1.0 - 1e-14));
-    if rho.val() == 0.0 {
-        let masses =
-            independence_distribution(probabilities, &vec![1; q_invs.len()], k, skip_idx, rho);
-        let previous = masses[..k.saturating_sub(1)]
-            .iter()
-            .copied()
-            .fold(T::zero(), |sum, p| sum + p);
-        return (previous + masses[k - 1], previous);
+    if lgd.is_empty() {
+        return (tail, survival, T::zero());
     }
-    let sr = rho.sqrt();
-    let den = (T::one() - rho).sqrt();
-    let mut out = T::zero();
-    let mut out_prev = T::zero();
-    // `dist[j]` stores the conditional probability of exactly j defaults;
-    // only j < k is needed for the survival event.
-    for (&z, &weight) in nodes.iter().zip(weights.iter()) {
-        dist.fill(T::zero());
-        dist[0] = T::one();
-        for (issuer, q_inv) in q_invs.iter().enumerate() {
-            if skip_idx == Some(issuer) {
-                continue;
+    let crossing = |i: usize| {
+        let old = before[i];
+        let new = after[i];
+        let at = |event| {
+            let (other, r) = if k == 1 {
+                (flip(event), -rho)
+            } else {
+                (event, rho)
+            };
+            if old[0].val() < new[1].val() {
+                joint(new, other, r) - joint(old, other, r)
+            } else {
+                joint(flip(old), other, -r) - joint(flip(new), other, -r)
             }
-            let p = ((*q_inv - sr * z) / den)
-                .norm_cdf()
-                .max_val(T::zero())
-                .min_val(T::one());
-            // Reverse iteration prevents an issuer from being counted twice.
-            for j in (1..=k).rev() {
-                dist[j] = dist[j] * (T::one() - p) + dist[j - 1] * p;
-            }
-            dist[0] *= T::one() - p;
-        }
-        let prev = dist[..k.saturating_sub(1)]
-            .iter()
-            .copied()
-            .fold(T::zero(), |a, x| a + x);
-        let current = prev + dist[k - 1];
-        out_prev += prev * weight;
-        out += current * weight;
-    }
-    (
-        out.max_val(T::zero()).min_val(T::one()),
-        out_prev.max_val(T::zero()).min_val(T::one()),
-    )
+        };
+        (at(before[1 - i]) + at(after[1 - i])) * 0.5
+    };
+    (tail, survival, crossing(0) * lgd[0] + crossing(1) * lgd[1])
 }
 
+// Differentiate the same conditional-linear rank claim at independence,
+// where factor loadings themselves are not differentiable in correlation.
+fn rank_correction<T: Real>(
+    before: &[Point<T>],
+    after: &[Point<T>],
+    delta: &[T],
+    rho: T,
+    k: usize,
+    lgd: &[T],
+    rule: Option<&GaussLegendreRule>,
+) -> (T, T) {
+    let zero = [T::zero(); COEFFICIENTS];
+    let mut pmf = vec![zero; k];
+    let mut g = vec![zero; k];
+    let mut tail = T::zero();
+    let mut loss = T::zero();
+    for (z, w) in normal_moments() {
+        let old: Vec<_> = before.iter().map(|&q| coefficients(q, z)).collect();
+        let new: Vec<_> = after.iter().map(|&q| coefficients(q, z)).collect();
+        let mut flux = zero;
+        pmf.fill(zero);
+        pmf[0][0] = T::one();
+        for (m, &p) in new.iter().enumerate() {
+            let q = complement(p, after[m][1]);
+            for j in (1..k.min(m + 2)).rev() {
+                pmf[j] = add_product(q, pmf[j], add_product(p, pmf[j - 1], zero));
+            }
+            pmf[0] = add_product(q, pmf[0], zero);
+        }
+        for c in &pmf {
+            tail -= series_term(rho, c) * w;
+        }
+        let Some(rule) = rule else { continue };
+        for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+            let u = (node + 1.) * 0.5;
+            pmf.fill(zero);
+            g.fill(zero);
+            pmf[0][0] = T::one();
+            for (m, (&a, &b)) in old.iter().zip(&new).enumerate() {
+                let mut dp: Series<T> = core::array::from_fn(|j| b[j] - a[j]);
+                dp[0] = delta[m];
+                let p = core::array::from_fn(|j| a[j] + dp[j] * u);
+                let q = complement(p, after[m][1] + dp[0] * (1. - u));
+                let h = dp.map(|x| x * lgd[m]);
+                for j in (0..k.min(m + 2)).rev() {
+                    let prev = if j == 0 {
+                        zero
+                    } else {
+                        add_product(p, g[j - 1], zero)
+                    };
+                    g[j] = add_product(h, pmf[j], add_product(q, g[j], prev));
+                    let prev = if j == 0 {
+                        zero
+                    } else {
+                        add_product(p, pmf[j - 1], zero)
+                    };
+                    pmf[j] = add_product(q, pmf[j], prev);
+                }
+            }
+            for (v, c) in flux.iter_mut().zip(g[k - 1]) {
+                *v += c * (weight * 0.5)
+            }
+        }
+        loss += series_term(rho, &flux) * w;
+    }
+    (tail, loss)
+}
+
+fn rank_interval<T: Real>(
+    before: &[Point<T>],
+    after: &[Point<T>],
+    delta: &[T],
+    correlation: T,
+    k: usize,
+    lgd: &[T],
+    rule: Option<&GaussLegendreRule>,
+) -> (T, T, T) {
+    let rho = correlation.max_val(T::zero()).min_val(T::one());
+    if let &[[p, s]] = after {
+        return (p, s, T::zero());
+    }
+    if let &[a, b] = after
+        && (rho.val() != 0. || rho.has_nonzero_derivative_lanes())
+    {
+        let old = if before.is_empty() {
+            [point(T::zero()); 2]
+        } else {
+            [before[0], before[1]]
+        };
+        return pair_interval(old, [a, b], rho, k, lgd);
+    }
+    let (mut tail, mut survival, mut cash) = (T::zero(), T::zero(), T::zero());
+    let mut pmf = vec![T::zero(); k];
+    let mut g = vec![T::zero(); k];
+    let tiny = small_correlation(rho, after.len());
+    gaussian_scenarios(
+        before,
+        after,
+        if tiny { T::zero() } else { rho },
+        |old, new, weight| {
+            let (p, q) = rank_probabilities(&mut pmf, new.iter().map(|&[p, q]| (p, q)));
+            tail += weight * p;
+            survival += weight * q;
+            let Some(rule) = rule else { return };
+            for (&node, &w) in rule.nodes().iter().zip(rule.weights()) {
+                let u = (node + 1.) * 0.5;
+                let points = old.iter().zip(new).enumerate().map(|(i, (&a, &b))| {
+                    let dp = if tiny { delta[i] } else { increment(a, b) };
+                    (a[0] + dp * u, b[1] + dp * (1. - u), dp * lgd[i])
+                });
+                cash += weight * rank_density(&mut pmf, &mut g, points) * (w * 0.5);
+            }
+        },
+    );
+    if tiny && (rho.val() != 0. || rho.has_nonzero_derivative_lanes()) {
+        let (p, g) = rank_correction(before, after, delta, rho, k, lgd, rule);
+        tail += p;
+        survival -= p;
+        cash += g;
+    }
+    if tail.val() < survival.val() {
+        survival = T::one() - tail
+    } else {
+        tail = T::one() - survival
+    }
+    (tail, survival, cash)
+}
+
+/// Conditional issuer probabilities interpolate linearly over each payment
+/// interval. Protection settles at its end and premium accrues to mid-default.
 pub fn price_kth_to_default_basket<T: Real>(
     s: &KthToDefaultBasketSpec<T>,
     issuer_curves: &[crate::SurvivalProbabilityCurve<T>],
     discount: &impl ql_curves::YieldTermStructure<T>,
 ) -> KthToDefaultValuation<T> {
-    if issuer_curves.is_empty() || s.k == 0 || s.k > issuer_curves.len() {
-        return KthToDefaultValuation {
-            protection_leg_npv: T::zero(),
-            premium_leg_npv: T::zero(),
-            risky_annuity: T::zero(),
-            fair_spread: T::zero(),
-            npv_buyer: T::zero(),
-        };
-    }
+    let n = issuer_curves.len();
     let mut protection = T::zero();
     let mut risky_annuity = T::zero();
-    let mut prev_survival = T::one();
-    let n_issuers = issuer_curves.len();
-    let mut prev_ps = vec![T::zero(); n_issuers];
-    let mut ps = vec![T::zero(); n_issuers];
-    let mut q_invs = vec![T::zero(); n_issuers];
-    let mut mid_q_invs = vec![T::zero(); n_issuers];
-    let mut dist = vec![T::zero(); s.k + 1];
-    let high_rule = (s.correlation.val() > 0.8).then(high_corr_normal_rule);
-    let (nodes, weights): (&[f64], &[f64]) = if let Some((n, w)) = high_rule {
-        (n, w)
-    } else {
-        let (n, w) = normal_hermite_32();
-        (&n[..], &w[..])
-    };
-    let rho = s
-        .correlation
-        .max_val(T::zero())
-        .min_val(T::from_f64(1.0 - 1e-14));
-    let sr = rho.sqrt();
-    let den = (T::one() - rho).sqrt();
-    let mut conditional_probs = vec![T::zero(); nodes.len() * n_issuers];
-    let width_k = s.k.min(n_issuers).saturating_add(1);
-    let mut prefix = vec![T::zero(); (n_issuers + 1) * width_k];
-    let mut suffix = vec![T::zero(); (n_issuers + 1) * width_k];
-    let mut cavity = vec![T::zero(); width_k];
-    for (i, &t) in s.payment_times.iter().enumerate() {
-        if !t.is_finite() || t < 0.0 {
-            continue;
-        }
-        for (j, c) in issuer_curves.iter().enumerate() {
-            ps[j] = T::one() - c.survival_probability(t);
-            q_invs[j] = inv_norm_cdf(ps[j]);
-            mid_q_invs[j] = inv_norm_cdf((prev_ps[j] + ps[j]) * 0.5);
-        }
-        for (node_idx, &z) in nodes.iter().enumerate() {
-            let row = &mut conditional_probs[node_idx * n_issuers..(node_idx + 1) * n_issuers];
-            for (issuer, q_inv) in mid_q_invs.iter().enumerate() {
-                row[issuer] = ((*q_inv - sr * z) / den)
-                    .norm_cdf()
-                    .max_val(T::zero())
-                    .min_val(T::one());
-            }
-        }
-        let survival = kth_to_default_survival_pair_from_qinvs(
-            s.k,
-            &q_invs,
-            &ps,
-            None,
-            s.correlation,
-            &mut dist,
-        )
-        .0;
-        let df = discount.discount_factor(t);
-        let mut w_lgd = T::zero();
-
-        // Prefix/suffix Poisson-binomial distributions let every leave-one-out
-        // cavity be assembled in O(k) after one O(Nk) pass, rather than
-        // rebuilding a full DP for each issuer.
-        if rho.val() == 0.0 {
-            let units = vec![1; n_issuers];
-            let mid_probs: Vec<T> = ps
-                .iter()
-                .zip(&prev_ps)
-                .map(|(&p, &prev)| (p + prev) * 0.5)
-                .collect();
-            for m in 0..n_issuers {
-                let masses = independence_distribution(&mid_probs, &units, s.k - 1, Some(m), rho);
-                let dp = (ps[m] - prev_ps[m]).max_val(T::zero());
-                w_lgd += dp
-                    * masses[s.k - 1]
-                    * (T::one() - s.recovery_rates.get(m).copied().unwrap_or(T::from_f64(0.4)));
-            }
+    if s.k > 0 && s.k <= n {
+        let lgd: Vec<T> = (0..n)
+            .map(|i| T::one() - s.recovery_rates.get(i).copied().unwrap_or(T::from_f64(0.4)))
+            .collect();
+        let common = lgd.iter().all(|&x| {
+            let diff = x - lgd[0];
+            diff.val() == 0. && !diff.has_nonzero_derivative_lanes()
+        });
+        // The marked rank density has degree at most N - 1 in the interval.
+        let rule = (!common).then(|| gauss_legendre(n.div_ceil(2)));
+        let mut before = vec![point(T::zero()); n];
+        let mut after = before.clone();
+        let mut delta = if !common && small_correlation(s.correlation, n) {
+            vec![T::zero(); n]
         } else {
-            for node_idx in 0..nodes.len() {
-                let row = &conditional_probs[node_idx * n_issuers..(node_idx + 1) * n_issuers];
-                prefix.fill(T::zero());
-                suffix.fill(T::zero());
-                prefix[0] = T::one();
-                for (issuer, &p_i) in row.iter().enumerate().take(n_issuers) {
-                    let src = issuer * width_k;
-                    let dst = (issuer + 1) * width_k;
-                    for j in 0..width_k {
-                        let stay = prefix[src + j] * (T::one() - p_i);
-                        let add = if j == 0 {
-                            T::zero()
-                        } else {
-                            prefix[src + j - 1] * p_i
-                        };
-                        prefix[dst + j] = stay + add;
-                    }
-                }
-                suffix[n_issuers * width_k] = T::one();
-                for (issuer, &p_i) in row.iter().enumerate().take(n_issuers).rev() {
-                    let src = (issuer + 1) * width_k;
-                    let dst = issuer * width_k;
-                    for j in 0..width_k {
-                        let stay = suffix[src + j] * (T::one() - p_i);
-                        let add = if j == 0 {
-                            T::zero()
-                        } else {
-                            suffix[src + j - 1] * p_i
-                        };
-                        suffix[dst + j] = stay + add;
-                    }
-                }
-                for m in 0..ps.len() {
-                    cavity.fill(T::zero());
-                    for left in 0..width_k {
-                        for right in 0..width_k.saturating_sub(left) {
-                            cavity[left + right] +=
-                                prefix[m * width_k + left] * suffix[(m + 1) * width_k + right];
-                        }
-                    }
-                    let dp = (ps[m] - prev_ps[m]).max_val(T::zero());
-                    // The issuer receiving the marginal default increment is
-                    // conditioned on exactly k-1 defaults among the other names,
-                    // rather than merely fewer than k-1 defaults.  Since the helper
-                    // returns P(N < m), the cavity mass is the difference of two
-                    // adjacent survival probabilities.
-                    let cav = cavity[s.k - 1];
-                    let wm = dp * cav * T::from_f64(weights[node_idx]);
-                    w_lgd += wm
-                        * (T::one() - s.recovery_rates.get(m).copied().unwrap_or(T::from_f64(0.4)));
-                }
-                // `node_idx` is consumed in the issuer loop; the cavity masses
-                // are weighted by its quadrature weight once below.
+            Vec::new()
+        };
+        let (mut prev_tail, mut prev_survival) = (T::zero(), T::one());
+        let mut previous_time = 0.;
+        for (i, &t) in s.payment_times.iter().enumerate() {
+            if !t.is_finite() || t < 0. {
+                continue;
             }
+            for (p, c) in after.iter_mut().zip(issuer_curves) {
+                *p = hazard_point(c.integrated_hazard(0., t));
+            }
+            for (dp, c) in delta.iter_mut().zip(issuer_curves) {
+                *dp = c.default_probability(previous_time, t);
+            }
+            let (tail, survival, loss) = rank_interval(
+                if common { &[] } else { &before },
+                &after,
+                &delta,
+                s.correlation,
+                s.k,
+                if common { &[] } else { &lgd },
+                rule.as_ref(),
+            );
+            previous_time = t;
+            let loss = if common {
+                let trigger = if prev_tail.val() < survival.val() {
+                    tail - prev_tail
+                } else {
+                    prev_survival - survival
+                };
+                lgd[0] * trigger.max_val(T::zero())
+            } else {
+                loss
+            };
+            let df = discount.discount_factor(t);
+            protection += T::sum_products(&[(Coeff::from_f64(1.), [s.notional, df, loss])]);
+            let accrual = T::from_f64(s.accruals.get(i).copied().unwrap_or(1.));
+            risky_annuity += T::sum_products(&[(
+                Coeff::from_f64(0.5),
+                [s.notional, df, accrual, prev_survival + survival],
+            )]);
+            (prev_tail, prev_survival) = (tail, survival);
+            std::mem::swap(&mut before, &mut after);
         }
-        // `dp * cav` is the discrete-time probability that issuer `m` is
-        // the k-th defaulter during this period.  Using this probability
-        // directly (rather than multiplying a basket event by an average
-        // recovery) gives an exact partition of unity when all ranks are
-        // summed: for every issuer, the cavity masses over k=1..M sum to one.
-        // This is also the correct leave-one-out conditioning for
-        // heterogeneous recovery rates.
-        protection += s.notional * df * w_lgd;
-        let accrual = T::from_f64(*s.accruals.get(i).unwrap_or(&1.0));
-        // Premium is paid while the basket is alive.  Midpoint default
-        // accrual can be enabled by passing the usual half-period survival;
-        // the endpoint survival is the conservative standard convention.
-        risky_annuity += s.notional * df * accrual * (prev_survival + survival) * 0.5;
-        prev_survival = survival;
-        prev_ps.copy_from_slice(&ps);
     }
     let premium = risky_annuity * s.running_spread;
-    let fair = if risky_annuity.val().abs() > 1e-14 {
-        protection / risky_annuity
-    } else {
-        T::zero()
-    };
+    let fair = unit_spread(protection, risky_annuity);
     KthToDefaultValuation {
         protection_leg_npv: protection,
         premium_leg_npv: premium,
@@ -621,73 +801,163 @@ pub struct LandoSchonbucherBasketDefaultReport<T: Real = f64> {
     pub correlation_diversification_ratio: T,
 }
 
+// For joint survival below the normal floating-point range, center the
+// normal factor at the log-integrand maximum. Its concavity bounds the
+// shifted integrand by the standard normal density.
+fn log_survival<T: Real>(levels: &[T], beta: T) -> T {
+    use ql_math::{normal_mills_ratio, normal_mills_ratio_ad};
+    let v = (T::one() - beta * beta).sqrt();
+    let slope = |z: f64| {
+        levels.iter().fold(-z, |f, x| {
+            let cut = (x.val() - beta.val() * z) / v.val();
+            f + beta.val() / v.val() / normal_mills_ratio(cut)
+        })
+    };
+    let mode = if beta.val() == 0. {
+        0.
+    } else {
+        ql_math::brent_solve(slope, 0., slope(0.) + 1., 1e-13, 100).unwrap_or(f64::NAN)
+    };
+    if !mode.is_finite() {
+        return T::from_f64(f64::NAN);
+    }
+    let cuts = levels
+        .iter()
+        .map(|x| (x.val() - beta.val() * mode, beta.val(), 1. / v.val()))
+        .chain([(0., 1., mode.max(1.)), (0., 1., (mode * 0.25).max(1.))]);
+    let log_conditional = |z: f64| {
+        levels.iter().fold(T::zero(), |sum, &x| {
+            let u = (beta * z - x) / v;
+            sum + if u.val() < -6. {
+                normal_mills_ratio_ad(-u).ln() - u * u * 0.5 - 0.918_938_533_204_672_7
+            } else {
+                u.norm_cdf().ln()
+            }
+        })
+    };
+    // Center the active integrand too, so its score stays small before
+    // subtracting the squared first derivative in log's curvature.
+    let offset = log_conditional(mode);
+    let mut total = T::zero();
+    split_normal_nodes(cuts, |z, w| {
+        total += (log_conditional(mode + z) - offset - mode * z).exp() * w;
+    });
+    total.ln() + (offset - 0.5 * mode * mode)
+}
+
+fn deep_rank_hazards<T: Real>(h: [T; 4], beta: T, t: T, second: Option<T>) -> (T, T) {
+    use ql_math::{normal_log_cdf, normal_mills_ratio};
+    let beta = if beta.val() < 0. { -beta } else { beta };
+    let levels: Vec<_> = h
+        .into_iter()
+        .filter(|x| x.val() > 0.)
+        .map(|x| {
+            let h = x * t;
+            if h.val() < 100. {
+                return threshold(hazard_point(h));
+            }
+            // Invert log Phi(-z) = -h. Its inverse slope is the Mills ratio.
+            let mut z = h.val().sqrt() * std::f64::consts::SQRT_2;
+            for _ in 0..5 {
+                z += (normal_log_cdf(-z) + h.val()) * normal_mills_ratio(z);
+            }
+            if T::derivative_order() > 2 {
+                return crate::rpa_and_cls::nested_hazard_threshold(h, z);
+            }
+            let m = ql_math::normal_mills_ratio_ad(ql_ad::Dual::<1>::variable(z, 0));
+            T::lift_jet2_fn(
+                &[h],
+                z,
+                |_| Coeff::from_f64(m.val),
+                |_, _| Coeff::from_f64(m.val * m.d[0]),
+            )
+        })
+        .collect();
+    let all = log_survival(&levels, beta);
+    if let Some(q) = second {
+        return (-all / t, q);
+    }
+    // At most one default. Sum the leave-one-out survivals and
+    // remove the extra copies of all names surviving.
+    let mut subsets = Vec::new();
+    for i in 0..levels.len() {
+        let mut other = levels.clone();
+        other.remove(i);
+        subsets.push(log_survival(&other, beta));
+    }
+    let peak = subsets.iter().copied().fold(all, T::max_val);
+    let sum = subsets
+        .into_iter()
+        .fold(T::zero(), |s, q| s + (q - peak).exp())
+        - (all - peak).exp() * ((levels.len() - 1) as f64);
+    (-all / t, -(sum.ln() + peak) / t)
+}
+
+/// Terminal-equivalent constant rank hazards. Each spread is LGD times
+/// its implied hazard because continuous protection and fee legs use the
+/// same discounted survival integral. Use the dated basket engine for
+/// time-resolved spreads.
 pub fn evaluate_lando_schonbucher_kth_to_default_basket<T: Real>(
     spec: &LandoSchonbucherBasketDefaultSpec<T>,
 ) -> LandoSchonbucherBasketDefaultReport<T> {
-    let nodes = [
-        -2.8569700138728056,
-        -1.355626179974266,
-        0.0,
-        1.355626179974266,
-        2.8569700138728056,
-    ];
-    let weights = [
-        0.01125741132772069,
-        0.22207592200561263,
-        0.5333333333333333,
-        0.22207592200561263,
-        0.01125741132772069,
-    ];
-    let t = spec.maturity_years.max_val(T::from_f64(1e-6));
-    let beta = spec.factor_loading_beta;
-    let denom = (T::one() - beta * beta).max_val(T::from_f64(1e-8)).sqrt();
-    let mut c = [T::zero(); 4];
-    let mut sum_lambda = T::zero();
-    for i in 0..4 {
-        let p_i = (T::one() - (-spec.obligor_hazard_rates[i] * t).exp())
-            .max_val(T::from_f64(1e-8))
-            .min_val(T::from_f64(1.0 - 1e-8));
-        c[i] = inv_norm_cdf(p_i);
-        sum_lambda += spec.obligor_hazard_rates[i];
-    }
-    let mut probs = [T::zero(); 5];
-    for q_idx in 0..5 {
-        let m = T::from_f64(nodes[q_idx]);
-        let w = T::from_f64(weights[q_idx]);
-        let mut cond = [T::zero(); 5];
-        cond[0] = T::one();
-        for (i, ci) in c.iter().enumerate() {
-            let pi_m = norm_cdf((*ci - beta * m) / denom);
-            for k in (1..=i + 1).rev() {
-                cond[k] = cond[k] * (T::one() - pi_m) + cond[k - 1] * pi_m;
-            }
-            cond[0] *= T::one() - pi_m;
+    let t = spec.maturity_years.max_val(T::zero());
+    let rho = (spec.factor_loading_beta * spec.factor_loading_beta).min_val(T::one());
+    let h = spec.obligor_hazard_rates.map(|x| x.max_val(T::zero()));
+    let sum = h.into_iter().fold(T::zero(), |v, x| v + x);
+    let pd = h.map(|x| hazard_point(x * t));
+    let probs: [T; 5] = loss_distribution(&pd, &[1; 4], &[0, 1, 2, 3, 4], rho)
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .unwrap_or([T::from_f64(f64::NAN); 5]);
+    let mass = probs.into_iter().fold(T::zero(), |v, x| v + x);
+    let s1 = probs[0];
+    let s2 = s1 + probs[1];
+    let q2 = if s2.val() < 0.5 {
+        T::one() - s2
+    } else {
+        probs[2] + probs[3] + probs[4]
+    };
+    let q1 = if s1.val() < 0.5 {
+        T::one() - s1
+    } else {
+        probs[1] + q2
+    };
+    let hazard = |q: T, s: T| {
+        if s.val() < 0.5 {
+            -s.ln() / t
+        } else {
+            -(-q).ln_1p() / t
         }
-        for k in 0..5 {
-            probs[k] += w * cond[k];
-        }
-    }
-    let total_p = probs[0] + probs[1] + probs[2] + probs[3] + probs[4];
-    let diff = T::one() - total_p;
-    let err = (diff * diff + T::from_f64(1e-30)).sqrt();
-    let q1 = probs[1] + probs[2] + probs[3] + probs[4];
-    let q2 = probs[2] + probs[3] + probs[4];
-    let lam1 = -(T::one() - q1).max_val(T::from_f64(1e-12)).ln() / t;
-    let lam2 = -(T::one() - q2).max_val(T::from_f64(1e-12)).ln() / t;
-    let df_adj = T::one() + T::from_f64(0.05) * spec.risk_free_rate * t;
-    let lgd = T::one() - spec.recovery_rate;
-    let s1 = lgd * lam1 * df_adj * T::from_f64(10000.0);
-    let s2 = lgd * lam2 * df_adj * T::from_f64(10000.0);
+    };
+    let (lam1, lam2) = if rho.val() == 1. {
+        let mut ordered = h;
+        ordered.sort_by(|a, b| b.val().total_cmp(&a.val()));
+        (ordered[0], ordered[1])
+    } else if t.val() == 0. {
+        (sum, T::zero())
+    } else if rho.val() == 0.
+        && !rho.has_nonzero_derivative_lanes()
+        && s2.val() >= f64::MIN_POSITIVE
+    {
+        (sum, hazard(q2, s2))
+    } else if s1.val() < f64::MIN_POSITIVE {
+        let second = (s2.val() >= f64::MIN_POSITIVE).then(|| hazard(q2, s2));
+        deep_rank_hazards(h, spec.factor_loading_beta, t, second)
+    } else {
+        (hazard(q1, s1), hazard(q2, s2))
+    };
+    let scale = (T::one() - spec.recovery_rate) * 1e4;
     LandoSchonbucherBasketDefaultReport {
         unconditional_default_count_probs: probs,
-        loss_distribution_sum_error: err,
+        loss_distribution_sum_error: (T::one() - mass).abs(),
         first_to_default_prob: q1,
         second_to_default_prob: q2,
-        first_to_default_spread_bps: s1,
-        second_to_default_spread_bps: s2,
-        correlation_diversification_ratio: lam1 / sum_lambda.max_val(T::from_f64(1e-8)),
+        first_to_default_spread_bps: scale * lam1,
+        second_to_default_spread_bps: scale * lam2,
+        correlation_diversification_ratio: unit_spread(lam1, sum),
     }
 }
+
 // Lando (2004) & Schönbucher (2003) Marshall–Olkin Fatal-Shock Common-Poisson
 // Dynamic Credit Contagion & First/Second-to-Default Basket Engine.
 
@@ -713,64 +983,57 @@ pub struct LandoMarshallOlkinContagionReport<T: Real = f64> {
     pub inclusion_exclusion_spread_identity_error: T,
 }
 
+/// Continuous premiums stop at the relevant default rank. The common
+/// clock triggers both ranks when it rings first. An empty set of clocks
+/// has zero spreads and a reported correlation of zero.
 pub fn evaluate_lando_marshall_olkin_fatal_shock_basket<T: Real>(
     spec: &LandoMarshallOlkinContagionSpec<T>,
 ) -> LandoMarshallOlkinContagionReport<T> {
-    let l1 = spec
-        .idiosyncratic_intensity_lambda1
-        .max_val(T::from_f64(1e-5));
-    let l2 = spec
-        .idiosyncratic_intensity_lambda2
-        .max_val(T::from_f64(1e-5));
-    let l12 = spec.fatal_common_shock_lambda12.max_val(T::zero());
-    let lgd = T::one() - spec.recovery_rate;
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
-
-    // Marginal hazard rates bar_lambda_i = lambda_i + lambda_12
-    let h1 = l1 + l12;
-    let h2 = l2 + l12;
-    let l_tot = l1 + l2 + l12;
-
-    // Marshall-Olkin exponential default-time correlation:
-    // Corr(tau_1, tau_2) = lambda_12 / (lambda_1 + lambda_2 + lambda_12)
-    let rho_tau = l12 / l_tot;
-    let s_tt = (-l_tot * t).exp();
-
-    // Probability that both obligors default simultaneously via the fatal shock before T:
-    let p_sim = (l12 / l_tot) * (T::one() - s_tt);
-
-    // Continuous-premium CDS par spread with constant hazard rate h is (1 - R) * h.
-    // For First-to-Default (tau_FtD = min(tau_1, tau_2) ~ Exp(l1 + l2 + l12)):
-    let s_ftd = lgd * l_tot;
-    let s_1 = lgd * h1;
-    let s_2 = lgd * h2;
-
-    // By inclusion-exclusion on protection legs and risky annuities for Second-to-Default (tau_StD = max(tau_1, tau_2)):
-    let r = spec.risk_free_rate.max_val(T::from_f64(1e-4));
-    let rpv_h1 = (T::one() - (-(r + h1) * t).exp()) / (r + h1);
-    let rpv_h2 = (T::one() - (-(r + h2) * t).exp()) / (r + h2);
-    let rpv_tot = (T::one() - (-(r + l_tot) * t).exp()) / (r + l_tot);
-    let prot_h1 = lgd * h1 * rpv_h1;
-    let prot_h2 = lgd * h2 * rpv_h2;
-    let prot_tot = lgd * l_tot * rpv_tot;
-
-    let prot_std = prot_h1 + prot_h2 - prot_tot;
-    let rpv_std = rpv_h1 + rpv_h2 - rpv_tot;
-    let s_std = prot_std / rpv_std.max_val(T::from_f64(1e-8));
-
-    // Protection PV identity check: Prot(1) + Prot(2) = Prot(FtD) + Prot(StD)
-    let id_err = (prot_h1 + prot_h2 - (prot_tot + prot_std)).abs()
-        + ((s_1 + s_2) - (s_ftd + lgd * l12)).abs();
+    use ql_math::ou_moments::{decay_ratio, exponential_b};
+    let l1 = spec.idiosyncratic_intensity_lambda1.max_val(T::zero());
+    let l2 = spec.idiosyncratic_intensity_lambda2.max_val(T::zero());
+    let common = spec.fatal_common_shock_lambda12.max_val(T::zero());
+    let h1 = l1 + common;
+    let h2 = l2 + common;
+    let total = l1 + l2 + common;
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let r = spec.risk_free_rate;
+    let g = T::one() - spec.recovery_rate;
+    let x1 = (r + h1) * t;
+    let x2 = (r + h2) * t;
+    let a1 = decay_ratio(x1);
+    let a2 = decay_ratio(x2);
+    let first = decay_ratio((r + total) * t);
+    // d1 = A1 - Afirst counts time with only name 1 alive. Evaluate
+    // this difference directly so rare second defaults retain their mass.
+    // All annuities are divided by T, including the T=0 limit.
+    let surviving = |x: T, y: T, annuity: T| {
+        if x.val() > 8. {
+            // Form the decay difference before the divided difference
+            // underflows when both exponential clocks run very fast.
+            y / (x + y) * (annuity - (-x).exp() * decay_ratio(y))
+        } else {
+            y * exponential_b(x, y, 1.)
+        }
+    };
+    let d1 = surviving(x1, l2 * t, a1);
+    let d2 = surviving(x2, l1 * t, a2);
+    let second = a1 + d2;
+    let protection = common * second + l1 * d1 + l2 * d2;
+    let s_first = g * total;
+    let s_second = g * protection / second;
+    let error = g * t * (h1 * a1 + h2 * a2 - (total * first + protection)).abs()
+        + (g * h1 + g * h2 - (s_first + g * common)).abs();
 
     LandoMarshallOlkinContagionReport {
         marginal_hazard_rate_1: h1,
         marginal_hazard_rate_2: h2,
-        default_time_tail_correlation: rho_tau,
-        joint_survival_prob_stt: s_tt,
-        simultaneous_default_prob: p_sim,
-        first_to_default_par_spread_bps: s_ftd * T::from_f64(1e4),
-        second_to_default_par_spread_bps: s_std * T::from_f64(1e4),
-        inclusion_exclusion_spread_identity_error: id_err,
+        default_time_tail_correlation: unit_spread(common, total),
+        joint_survival_prob_stt: (-total * t).exp(),
+        simultaneous_default_prob: common * t * decay_ratio(total * t),
+        first_to_default_par_spread_bps: s_first * 1e4,
+        second_to_default_par_spread_bps: s_second * 1e4,
+        inclusion_exclusion_spread_identity_error: error,
     }
 }
 
@@ -799,71 +1062,189 @@ pub struct HullWhiteDoubleTCdoTailCopulaReport<T: Real = f64> {
     pub senior_heavy_tail_spread_multiplier: T,
 }
 
+// Untilted t factors M,Z are independent and have the same degrees of
+// freedom. The common variance normalization cancels after fitting c.
+// Condition on M and split the integral at each tranche crossing.
+fn double_t_layer<T: Real>(
+    c: T,
+    rho: T,
+    nu: T,
+    g: T,
+    a: T,
+    d: T,
+) -> Result<T, crate::TrancheError> {
+    use crate::TrancheError as E;
+    use ql_math::ou_moments::{decay_ratio, log_ratio};
+    if a.val() >= g.val() || d.val() == a.val() {
+        return Ok(T::zero());
+    }
+    let s = rho.sqrt();
+    let v = (T::one() - rho).sqrt();
+    // m = sign(z) sqrt(nu expm1(z²/nu)); the transformed t density
+    // is a normal kernel divided by sqrt((1-exp(-h))/h), h=z²/nu.
+    let zc = c.val().abs() / nu.val().sqrt();
+    let limit = (nu.val() * (zc * zc).ln_1p() + 80.).sqrt().clamp(12., 40.);
+    let panels = (limit * 0.5).ceil() as i32;
+    let mut cuts = Vec::new();
+    let mut split = |m: T| {
+        if m.val().abs() > 1e150 {
+            return;
+        }
+        let z = m * log_ratio(m * m / nu).sqrt();
+        if z.val().abs() < limit {
+            cuts.push(z);
+        }
+    };
+    for k in [a, d] {
+        if k.val() > 0. && k.val() < g.val() {
+            let z = ql_math::student_t_quantile_active(k / g, nu).map_err(|_| E::Numerical)?;
+            split((c - v * z) / s);
+        }
+    }
+    if rho.val() > 0.8 || c.val().abs() > 3. {
+        // The narrow conditional transition has algebraic Student wings.
+        split(c / s);
+        let mut j = 1.;
+        let reach = ((12. + c.val().abs()) / v.val()).min(1e10);
+        while j < reach {
+            split((c + v * j) / s);
+            split((c - v * j) / s);
+            j *= 4.;
+        }
+    }
+    // A strike crossing at a panel edge retains its moving boundary.
+    cuts.extend((-panels..=panels).map(|i| T::from_f64(2. * i as f64)));
+    cuts.sort_by(|x, y| x.val().total_cmp(&y.val()));
+    cuts.dedup_by(|x, y| x.val() == y.val());
+    let rule = gauss_legendre(24);
+    let mut norm = T::zero();
+    let mut acc = T::zero();
+    for pair in cuts.windows(2) {
+        let half = (pair[1] - pair[0]) * 0.5;
+        for (&node, &w) in rule.nodes().iter().zip(rule.weights()) {
+            let z = pair[0] + half * (1. + node);
+            let z2 = z * z;
+            let h = z2 / nu;
+            let ds = decay_ratio(h).sqrt();
+            let m = z * ds * (h * 0.5).exp();
+            let mass = (-z2 * 0.5).exp() / ds * half * w;
+            let conditional =
+                ql_math::student_t_cdf_active((c - s * m) / v, nu).map_err(|_| E::Numerical)?;
+            norm += mass;
+            acc += mass * (g * conditional - a).max_val(T::zero()).min_val(d - a);
+        }
+    }
+    let value = acc / norm;
+    value
+        .all_lanes_finite()
+        .then_some(value)
+        .ok_or(E::Numerical)
+}
+
+fn double_t_threshold<T: Real>(p: T, rho: T, nu: T) -> Result<T, crate::TrancheError> {
+    use crate::TrancheError as E;
+    use ql_ad::Dual;
+    // The convolution is symmetric under exchange of market and issuer.
+    let r = if rho.val() > 0.5 { T::one() - rho } else { rho };
+    let small = if p.val() > 0.5 { T::one() - p } else { p };
+    let f = |x| double_t_layer(x, r.val(), nu.val(), 1., 0., 1.).map(|v| v - small.val());
+    // If both factors exceed their p/2 quantile the weighted sum exceeds lo.
+    let lo = ql_math::student_t_quantile(small.val() * 0.5, nu.val()).map_err(|_| E::Numerical)?
+        * (r.val().sqrt() + (1. - r.val()).sqrt());
+    let root = if small.val() == 0.5 {
+        0.
+    } else {
+        ql_math::try_brent_solve(f, lo, 0., 1e-13, 100, |_| E::Numerical)?
+    };
+    let root = if p.val() > 0.5 { -root } else { root };
+    if ![p, rho, nu].iter().any(T::has_nonzero_derivative_lanes) {
+        return Ok(T::from_f64(root));
+    }
+    let d = Dual::<1>::from_value;
+    let slope = double_t_layer(
+        Dual::variable(root, 0),
+        d(r.val()),
+        d(nu.val()),
+        d(1.),
+        d(0.),
+        d(1.),
+    )?
+    .d[0];
+    ql_ad::try_ift_lift_1d_fallible(
+        root,
+        slope,
+        |c| double_t_layer(c, r, nu, T::one(), T::zero(), T::one()).map(|v| v - p),
+        |_| E::Numerical,
+    )
+}
+
+/// Independent, equal-degree Student market and issuer shocks. Losses are
+/// in pool units, and the annualized senior loss spread uses `[K2,1]` face.
 pub fn evaluate_hull_white_double_t_cdo_tail_copula<T: Real>(
     spec: &HullWhiteDoubleTCdoTailCopulaSpec<T>,
 ) -> HullWhiteDoubleTCdoTailCopulaReport<T> {
-    let q = spec
-        .portfolio_default_probability_q
-        .max_val(T::from_f64(1e-4))
-        .min_val(T::from_f64(0.50));
-    let lgd = (T::one() - spec.recovery_rate_r).max_val(T::from_f64(0.10));
-    let rho = spec
-        .factor_correlation_rho
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.90));
-    let nu = spec
-        .student_t_degrees_of_freedom_nu
-        .max_val(T::from_f64(2.5));
-    let k1 = spec.equity_detachment_k1.max_val(T::from_f64(0.01));
-    let k2 = spec.senior_attachment_k2.max_val(k1 + T::from_f64(0.05));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.5));
-
-    let el_port = q * lgd;
-
-    // Asymptotic Student-t / Double-t upper/lower tail dependence coefficient:
-    // lambda_U = 2 * T_{nu+1}(-sqrt((nu + 1)(1 - rho) / (1 + rho))), approximated smoothly:
-    let arg_t = ((nu + T::one()) * (T::one() - rho) / (T::one() + rho)).sqrt();
-    let tail_inflation = T::one() + (arg_t * arg_t) / (T::from_f64(2.0) * (nu + T::one()));
-    let lambda_u = T::from_f64(2.0) * norm_cdf(-arg_t / tail_inflation.sqrt());
-
-    // Vasicek large-portfolio Gaussian senior loss above k2:
-    let z_q = inv_norm_cdf(q);
-    let z_k2 = inv_norm_cdf((k2 / lgd).min_val(T::from_f64(0.95)));
-    let d_sen_gauss = (z_q - (T::one() - rho).sqrt() * z_k2) / rho.sqrt();
-    let el_sen_gauss = (lgd * norm_cdf(d_sen_gauss) * (T::one() - k2)).max_val(T::from_f64(1e-6));
-
-    // Hull-White (2004) Double-t copula inflates common-factor variance by nu / (nu - 2)
-    // and adds tail clustering lambda_u to senior tranche expected loss:
-    let dt_var_scale = nu / (nu - T::from_f64(2.0));
-    let rho_eff = (rho * dt_var_scale) / (T::one() + rho * (dt_var_scale - T::one()));
-    let d_sen_dt = (z_q - (T::one() - rho_eff).sqrt() * z_k2) / rho_eff.sqrt();
-    let el_sen_dt = lgd * norm_cdf(d_sen_dt) * (T::one() - k2)
-        + T::from_f64(0.15) * el_port * lambda_u * (T::one() - k2);
-
-    // By conservation of total portfolio expected loss, higher senior/mezzanine tail loss
-    // reduces expected loss trapped in the equity [0, k1] tranche relative to low-correlation limits:
-    let equity_residual = el_port - el_sen_dt;
-    let equity_cap = k1 * (T::one() - (-el_port / k1).exp());
-    // A smooth minimum keeps the tranche allocation differentiable at the
-    // residual/cap crossover while retaining the conservative upper bound
-    // of the hard minimum.
-    let smooth_min_eps = T::from_f64(0.003);
-    let el_eq_dt = (-smooth_min_eps
-        * ((-equity_residual / smooth_min_eps).exp() + (-equity_cap / smooth_min_eps).exp()).ln())
-    .max_val(T::from_f64(1e-5));
-
-    let sen_notional = (T::one() - k2).max_val(T::from_f64(0.05));
-    let sen_spread_bps = (el_sen_dt / (sen_notional * t)) * T::from_f64(10_000.0);
-    let sen_mult = el_sen_dt / el_sen_gauss;
-
+    let p = spec.portfolio_default_probability_q;
+    let r = spec.recovery_rate_r;
+    let rho = spec.factor_correlation_rho;
+    let nu = spec.student_t_degrees_of_freedom_nu;
+    let (a, d) = (spec.equity_detachment_k1, spec.senior_attachment_k2);
+    let g = T::one() - r;
+    let el_port = g * p;
+    let gaussian = crate::try_gaussian_lhp_expected_tranche_loss(p, r, rho, d, T::one())
+        .unwrap_or_else(|_| T::from_f64(f64::NAN));
+    let solve = || {
+        use crate::TrancheError as E;
+        if !nu.all_lanes_finite()
+            || nu.val() <= 2.
+            || ![p, r, rho, a, d]
+                .iter()
+                .all(|x| x.all_lanes_finite() && (0. ..=1.).contains(&x.val()))
+        {
+            return Err(E::Domain);
+        }
+        // A joint extreme comes from the common factor. Marginal power-law
+        // tail constants add, giving s^nu/(s^nu + v^nu).
+        let tail = if rho.val() == 0. || rho.val() == 1. {
+            rho
+        } else {
+            let z = (rho.ln() - (-rho).ln_1p()) * nu * 0.5;
+            if z.val() > 0. {
+                T::one() / (T::one() + (-z).exp())
+            } else {
+                let t = z.exp();
+                t / (T::one() + t)
+            }
+        };
+        if rho.val() == 0. || rho.val() == 1. || p.val() == 0. || p.val() == 1. {
+            let eq = crate::try_gaussian_lhp_expected_tranche_loss(p, r, rho, T::zero(), a)?;
+            return Ok((eq, gaussian, tail));
+        }
+        let c = double_t_threshold(p, rho, nu)?;
+        let eq = double_t_layer(c, rho, nu, g, T::zero(), a)?;
+        let sen = double_t_layer(c, rho, nu, g, d, T::one())?;
+        Ok((eq, sen, tail))
+    };
+    let (equity, senior, tail) = ql_ad::TapeScope::rollback_on_err(solve).unwrap_or_else(|_| {
+        let nan = T::from_f64(f64::NAN);
+        (nan, nan, nan)
+    });
+    let annualized = if d.val() == 1. {
+        T::zero()
+    } else {
+        senior * 10000. / (T::one() - d) / spec.maturity_years_t
+    };
     HullWhiteDoubleTCdoTailCopulaReport {
         portfolio_expected_loss: el_port,
-        upper_tail_dependence_lambda_u: lambda_u,
-        gaussian_senior_tranche_expected_loss: el_sen_gauss,
-        double_t_senior_tranche_expected_loss: el_sen_dt,
-        double_t_equity_tranche_expected_loss: el_eq_dt,
-        senior_tranche_tail_spread_bps: sen_spread_bps,
-        senior_heavy_tail_spread_multiplier: sen_mult,
+        upper_tail_dependence_lambda_u: tail,
+        gaussian_senior_tranche_expected_loss: gaussian,
+        double_t_senior_tranche_expected_loss: senior,
+        double_t_equity_tranche_expected_loss: equity,
+        senior_tranche_tail_spread_bps: annualized,
+        senior_heavy_tail_spread_multiplier: if senior.val() == 0. && gaussian.val() == 0. {
+            T::one()
+        } else {
+            senior / gaussian
+        },
     }
 }
 
@@ -892,110 +1273,114 @@ pub struct HullWhiteNthToDefaultBasketReport<T: Real = f64> {
     pub std_to_ftd_tranche_ratio: T,
 }
 
+// Coefficients of x^m from x (x^m)' = m x' x^m. The power remains active
+// so basket-size sensitivities are continuous across integer values.
+fn series_power<T: Real>(x: Series<T>, m: T) -> Series<T> {
+    let mut y = [T::zero(); COEFFICIENTS];
+    y[0] = (m * x[0].ln()).exp();
+    for k in 1..COEFFICIENTS {
+        let mut v = T::zero();
+        for j in 1..=k {
+            v += ((m + 1.) * j as f64 - k as f64) * x[j] * y[k - j];
+        }
+        y[k] = v / (x[0] * k as f64);
+    }
+    y
+}
+
+// Conditional binomial tails for one and two defaults, extended to real m.
+fn first_two_tails<T: Real>(m: T, p: T, rho: T) -> [T; 2] {
+    if rho.val() >= 1. || p.val() >= 1. {
+        return [p, p];
+    }
+    let conditional = |x: T| {
+        if x.val() >= 1. {
+            return [T::one(); 2];
+        }
+        let log_s = (-x).ln_1p();
+        let other = m - 1.;
+        // The linear terms cancel in log(P[N < 2]). Keep the quadratic
+        // mass when both logarithms would round to their arguments.
+        let y = other * x;
+        let log_two = if y.val() < 1e-3 {
+            let remainder = |v: T| {
+                -v * v
+                    * (2..=7)
+                        .rev()
+                        .fold(T::zero(), |a, k| T::from_f64(1. / f64::from(k)) - v * a)
+            };
+            other * remainder(-x) + remainder(y)
+        } else {
+            other * log_s + y.ln_1p()
+        };
+        [-(m * log_s).exp_m1(), -log_two.exp_m1()]
+    };
+    if p.val() <= 0. {
+        return conditional(p);
+    }
+    if small_correlation(rho, m.val() as usize) {
+        let mut out = conditional(p);
+        if rho.val() == 0. && !rho.has_nonzero_derivative_lanes() {
+            return out;
+        }
+        let zero = [T::zero(); COEFFICIENTS];
+        for (z, w) in normal_moments() {
+            let q = coefficients(point(p), z);
+            let alive = complement(q, T::one() - p);
+            let base = series_power(alive, m - 1.);
+            let s0 = add_product(base, alive, zero);
+            let s1 = add_product(base, q.map(|v| v * m), s0);
+            out[0] -= series_term(rho, &s0) * w;
+            out[1] -= series_term(rho, &s1) * w;
+        }
+        return out;
+    }
+    let mut out = [T::zero(); 2];
+    gaussian_scenarios(&[], &[point(p)], rho, |_, sc, weight| {
+        let tails = conditional(sc[0][0]);
+        for (sum, x) in out.iter_mut().zip(tails) {
+            *sum += weight * x;
+        }
+    });
+    out
+}
+
+/// Gaussian first- and second-default probabilities with a continuous
+/// binomial extension in basket size. Four equal time intervals use midpoint
+/// discounting and half-period default accrual for both ranks.
 pub fn evaluate_hull_white_nth_to_default_basket_cds_spread<T: Real>(
     spec: &HullWhiteNthToDefaultBasketSpec<T>,
 ) -> HullWhiteNthToDefaultBasketReport<T> {
-    let m = spec.basket_size_m.max_val(T::from_f64(2.0));
-    let lam = spec
-        .individual_hazard_rate_lambda
-        .max_val(T::from_f64(1e-4));
-    let rec = spec
-        .recovery_rate_rec
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.90));
+    let m = spec.basket_size_m.max_val(T::from_f64(2.));
+    let lam = spec.individual_hazard_rate_lambda.max_val(T::zero());
+    let lgd = T::one() - spec.recovery_rate_rec.max_val(T::zero()).min_val(T::one());
     let rho = spec
         .gaussian_copula_correlation_rho
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.95));
-    let r = spec.risk_free_rate_r.max_val(T::from_f64(0.001));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
-
-    let lgd = T::one() - rec;
-    let sqrt_rho = rho.sqrt();
-    let sqrt_om_rho = (T::one() - rho).sqrt();
-
-    // 5-point Gauss-Hermite quadrature for standard normal Z ~ N(0, 1):
-    const Z_NODES: [f64; 5] = [
-        -2.8569700138728056,
-        -1.355_626_179_974_266,
-        0.0,
-        1.355_626_179_974_266,
-        2.8569700138728056,
-    ];
-    const Z_WEIGHTS: [f64; 5] = [
-        0.011_257_411_327_720_69,
-        0.22207592200561263,
-        0.533_333_333_333_333_3,
-        0.22207592200561263,
-        0.011_257_411_327_720_69,
-    ];
-
-    let dt = t / T::from_f64(4.0);
-    let mut prev_s_ftd = T::one();
-    let mut prev_s_std = T::one();
-    let mut prot_ftd = T::zero();
-    let mut rpv01_ftd = T::zero();
-    let mut prot_std = T::zero();
-    let mut rpv01_std = T::zero();
-
+        .max_val(T::zero())
+        .min_val(T::one());
+    let dt = spec.maturity_years_t.max_val(T::zero()) * 0.25;
+    let mut prev = [T::zero(); 2];
+    let mut protection = prev;
+    let mut annuity = prev;
     for step in 1..=4 {
-        let tj = dt * T::from_f64(step as f64);
-        let t_mid = tj - T::from_f64(0.5) * dt;
-        let df_mid = (-r * t_mid).exp();
-
-        let q_single = (T::one() - (-lam * tj).exp())
-            .max_val(T::from_f64(1e-6))
-            .min_val(T::from_f64(0.9999));
-        let k_thresh = inv_norm_cdf(q_single);
-
-        let mut surv_0 = T::zero();
-        let mut prob_1 = T::zero();
-        for (&zi, &wi) in Z_NODES.iter().zip(Z_WEIGHTS.iter()) {
-            let z = T::from_f64(zi);
-            let w = T::from_f64(wi);
-            let p_cond = norm_cdf((k_thresh - sqrt_rho * z) / sqrt_om_rho)
-                .max_val(T::from_f64(1e-6))
-                .min_val(T::from_f64(0.9999));
-            let q_surv = T::one() - p_cond;
-            let ln_q = q_surv.ln();
-            let s0_z = (m * ln_q).exp();
-            let s1_z = m * p_cond * ((m - T::one()) * ln_q).exp();
-            surv_0 += w * s0_z;
-            prob_1 += w * s1_z;
+        let t = dt * f64::from(step);
+        let df = (-spec.risk_free_rate_r * (t - dt * 0.5)).exp();
+        let q = first_two_tails(m, -(-lam * t).exp_m1(), rho);
+        for k in 0..2 {
+            protection[k] += lgd * df * (q[k] - prev[k]);
+            annuity[k] += dt * df * (T::one() - (q[k] + prev[k]) * 0.5);
         }
-
-        let s_ftd_j = surv_0.max_val(T::from_f64(1e-6)).min_val(T::one());
-        let s_std_j = (surv_0 + prob_1)
-            .max_val(T::from_f64(1e-6))
-            .min_val(T::one());
-
-        prot_ftd += lgd * df_mid * (prev_s_ftd - s_ftd_j);
-        rpv01_ftd += dt * df_mid * T::from_f64(0.5) * (prev_s_ftd + s_ftd_j);
-
-        prot_std += lgd * df_mid * (prev_s_std - s_std_j);
-        rpv01_std += dt * df_mid * T::from_f64(0.5) * (prev_s_std + s_std_j);
-
-        prev_s_ftd = s_ftd_j;
-        prev_s_std = s_std_j;
+        prev = q;
     }
-
-    let q_ftd = (T::one() - prev_s_ftd).max_val(T::from_f64(1e-6));
-    let q_std = (T::one() - prev_s_std).max_val(T::from_f64(1e-6));
-
-    let s_ftd_bps = (prot_ftd / rpv01_ftd.max_val(T::from_f64(1e-6))) * T::from_f64(10_000.0);
-    let s_std_bps = (prot_std / rpv01_std.max_val(T::from_f64(1e-6))) * T::from_f64(10_000.0);
-
-    let sum_single_bps = m * lam * lgd * T::from_f64(10_000.0);
-    let ftd_ratio = s_ftd_bps / sum_single_bps.max_val(T::from_f64(1e-4));
-    let std_ftd_ratio = s_std_bps / s_ftd_bps.max_val(T::from_f64(1e-4));
-
+    let [first, second] =
+        core::array::from_fn(|k| unit_spread(protection[k], annuity[k]) * 10_000.);
     HullWhiteNthToDefaultBasketReport {
-        unconditional_first_to_default_prob: q_ftd,
-        unconditional_second_to_default_prob: q_std,
-        first_to_default_fair_spread_bps: s_ftd_bps,
-        second_to_default_fair_spread_bps: s_std_bps,
-        ftd_to_sum_of_spreads_ratio: ftd_ratio,
-        std_to_ftd_tranche_ratio: std_ftd_ratio,
+        unconditional_first_to_default_prob: prev[0],
+        unconditional_second_to_default_prob: prev[1],
+        first_to_default_fair_spread_bps: first,
+        second_to_default_fair_spread_bps: second,
+        ftd_to_sum_of_spreads_ratio: unit_spread(first, m * lam * lgd * 10_000.),
+        std_to_ftd_tranche_ratio: unit_spread(second, first),
     }
 }
 /// Specification for the Andersen–Sidenius–Basu (2003) / Laurent–Gregory (2005) exact recursive
@@ -1013,7 +1398,7 @@ pub struct LaurentGregoryRecursiveCdoSpec<T: Real> {
     pub recovery_rate_rec: T,
     /// Hazard rates $(\lambda_{\text{IG}}, \lambda_{\text{XO}}, \lambda_{\text{HY}})$ for the three 4-name risk tiers.
     pub tier_hazard_rates_lambda: [T; 3],
-    /// One-factor Gaussian copula correlations $(\rho_{\text{IG}}, \rho_{\text{XO}}, \rho_{\text{HY}})$ for the 3 tiers.
+    /// Each tier's correlation with the common Gaussian factor (its factor loading).
     pub tier_factor_correlations_rho: [T; 3],
     /// Risk-free OIS discount rate $r$.
     pub risk_free_rate_r: T,
@@ -1035,92 +1420,108 @@ pub struct LaurentGregoryRecursiveCdoAnalytics<T: Real> {
 }
 
 /// Evaluates a heterogeneous 12-name synthetic CDO tranche via the exact Andersen–Sidenius–Basu (2003) /
-/// Laurent–Gregory (2005) discrete probability recursion inside 5-point Gauss–Hermite factor quadrature
-/// across a 4-step midpoint time integration grid.
+/// Laurent–Gregory (2005) discrete probability recursion. Four midpoint time steps
+/// use normal factor quadrature, subdivided around each tier's default
+/// threshold at high loadings (at most 560 factor nodes per step).
 pub fn evaluate_laurent_gregory_fft_recursion_synthetic_cdo_tranche<T: Real>(
     spec: &LaurentGregoryRecursiveCdoSpec<T>,
 ) -> LaurentGregoryRecursiveCdoAnalytics<T> {
     let ka = spec.attachment_point_ka;
     let kd = spec.detachment_point_kd;
-    let width = (kd - ka).max_val(T::from_f64(1e-4));
-    let lgd_per_name = (T::one() - spec.recovery_rate_rec) / T::from_f64(12.0);
-    let t_mat = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-
-    // 5-point Gauss-Hermite nodes and weights for standard normal M ~ N(0, 1)
-    let gh_z = [
-        -2.8569700138728,
-        -1.3556261799743,
-        0.0,
-        1.3556261799743,
-        2.8569700138728,
-    ];
-    let gh_w = [
-        0.0112574113277,
-        0.2220759220056,
-        0.5333333333333,
-        0.2220759220056,
-        0.0112574113277,
-    ];
-
-    // Smooth tranche payoff helper: smooth_max(x, 0) = 0.5 * (x + sqrt(x^2 + eps^2))
-    let smooth_pos = |x: T| -> T {
-        let eps = T::from_f64(0.015);
-        T::from_f64(0.5) * (x + (x * x + eps * eps).sqrt())
-    };
-    let base_zero = smooth_pos(-ka) - smooth_pos(-kd);
-    let tr_raw_table: [T; 13] = core::array::from_fn(|k| {
-        let port_loss = T::from_f64(k as f64) * lgd_per_name;
-        (smooth_pos(port_loss - ka) - smooth_pos(port_loss - kd) - base_zero) / width
-    });
-    let tier_omr2_sqrt: [T; 3] = core::array::from_fn(|tier| {
-        let rho = spec.tier_factor_correlations_rho[tier];
-        (T::one() - rho * rho).max_val(T::from_f64(1e-4)).sqrt()
-    });
-
-    // Helper: compute unconditional expected normalized tranche loss at horizon tau
-    let expected_tranche_loss_at = |tau: T| -> T {
-        // Rational Acklam-style smooth inverse normal for marginal default probability q_tier(tau)
-        let mut tier_c = [T::zero(); 3];
-        for tier in 0..3 {
-            let lam = spec.tier_hazard_rates_lambda[tier].max_val(T::from_f64(1e-5));
-            let q = (T::one() - (-lam * tau).exp())
-                .max_val(T::from_f64(1e-6))
-                .min_val(T::from_f64(1.0 - 1e-6));
-            tier_c[tier] = inv_norm_cdf(q);
+    let width = kd - ka;
+    let lgd = T::one() - spec.recovery_rate_rec;
+    let lgd_per_name = lgd / 12.;
+    let t_mat = spec.maturity_years_t.max_val(T::zero());
+    // Equal loss sizes give consecutive default counts. The first count
+    // strictly above detachment absorbs every later default.
+    let last = loss_cap(lgd_per_name, kd).clamp(1, 12) as usize;
+    let payoffs: [T; 13] = core::array::from_fn(|k| {
+        if width.val() <= 0. {
+            return T::zero();
         }
-
-        let mut unconditional_loss = T::zero();
-        for g in 0..5 {
-            let m_val = T::from_f64(gh_z[g]);
-            let w_val = T::from_f64(gh_w[g]);
-
-            // Exact ASB / Laurent-Gregory probability recursion over N = 12 credits (3 tiers x 4 names)
+        (lgd_per_name * k as f64 - ka)
+            .max_val(T::zero())
+            .min_val(width)
+            / width
+    });
+    let beta = spec.tier_factor_correlations_rho;
+    let max_beta = beta.iter().map(|b| b.val().abs()).fold(0., f64::max);
+    let idio = beta.map(|x| {
+        if x.val().abs() >= 1. {
+            T::zero()
+        } else {
+            ((T::one() - x) * (T::one() + x)).sqrt()
+        }
+    });
+    let expected_tranche_loss_at = |tau: T| {
+        if width.val() <= 0. || ka.val() > lgd.val() {
+            return T::zero();
+        }
+        let pd = spec
+            .tier_hazard_rates_lambda
+            .map(|h| -(-h.max_val(T::zero()) * tau).exp_m1());
+        if ka.val() == 0. && !ka.has_nonzero_derivative_lanes() && kd.val() > lgd.val() {
+            return (pd[0] + pd[1] + pd[2]) * lgd / (width * 3.);
+        }
+        let thresholds = pd.map(inv_norm_cdf);
+        let mut out = T::zero();
+        let mut integrate = |z: T, w: T| {
             let mut dist = [T::zero(); 13];
             dist[0] = T::one();
-            let mut active_len = 1usize;
-
             for tier in 0..3 {
-                let rho = spec.tier_factor_correlations_rho[tier];
-                let z_cond = (tier_c[tier] - rho * m_val) / tier_omr2_sqrt[tier];
-                let p_cond = norm_cdf(z_cond);
-                let q_cond = T::one() - p_cond;
-
-                for _name in 0..4 {
-                    for k in (1..=active_len).rev() {
-                        dist[k] = dist[k] * q_cond + dist[k - 1] * p_cond;
+                let b = beta[tier];
+                let p = if !thresholds[tier].val().is_finite()
+                    || (b.val() == 0. && !b.has_nonzero_derivative_lanes())
+                {
+                    pd[tier]
+                } else if idio[tier].val() == 0. {
+                    if thresholds[tier].val() >= b.val() * z.val() {
+                        T::one()
+                    } else {
+                        T::zero()
                     }
-                    dist[0] *= q_cond;
-                    active_len += 1;
+                } else {
+                    ((thresholds[tier] - b * z) / idio[tier]).norm_cdf()
+                };
+                let q = T::one() - p;
+                for _ in 0..4 {
+                    dist[last] += dist[last - 1] * p;
+                    for k in (1..last).rev() {
+                        dist[k] = dist[k] * q + dist[k - 1] * p;
+                    }
+                    dist[0] *= q;
                 }
             }
-
-            let mut cond_tranche_loss = T::zero();
-            for (k, prob_k) in dist.iter().enumerate() {
-                cond_tranche_loss += (*prob_k) * tr_raw_table[k];
+            out += dist[..=last]
+                .iter()
+                .zip(&payoffs)
+                .fold(T::zero(), |v, (&p, &x)| v + p * x)
+                * w;
+        };
+        if max_beta > 0.85 {
+            // At a deterministic tier, the integration boundary itself moves
+            // with the hazard. Smooth conditional CDFs only need primal cuts.
+            let cuts = (0..3).map(|i| {
+                let th = if idio[i].val() == 0. {
+                    thresholds[i]
+                } else {
+                    T::from_f64(thresholds[i].val())
+                };
+                (th, beta[i].val(), 1. / idio[i].val())
+            });
+            split_normal_nodes(cuts, integrate);
+        } else {
+            let (z, w) = if max_beta <= 0.45 {
+                let (z, w) = normal_hermite_32();
+                (&z[..], &w[..])
+            } else {
+                gaussian_factor_quad_nodes(max_beta)
+            };
+            for (&z, &w) in z.iter().zip(w) {
+                integrate(T::from_f64(z), T::from_f64(w));
             }
-            unconditional_loss += w_val * cond_tranche_loss;
         }
-        unconditional_loss
+        out
     };
 
     const STEPS: usize = 4;
@@ -1142,7 +1543,7 @@ pub fn evaluate_laurent_gregory_fft_recursion_synthetic_cdo_tranche<T: Real>(
         prev_loss = curr_loss;
     }
 
-    let spread_bps = (prot_pv / rpv01.max_val(T::from_f64(1e-6))) * T::from_f64(10_000.0);
+    let spread_bps = unit_spread(prot_pv, rpv01) * 10_000.;
 
     LaurentGregoryRecursiveCdoAnalytics {
         terminal_expected_tranche_loss_fraction: prev_loss,
@@ -1190,92 +1591,88 @@ pub struct HullWhiteImpliedCopulaCdoAnalytics<T: Real> {
     pub bespoke_tranche_par_spread: T,
 }
 
-fn hull_white_implied_copula_cdo_mod_smooth_pos<T: Real>(x: T) -> T {
-    let eps = T::from_f64(0.002);
-    T::from_f64(0.5) * (x + (x * x + eps * eps).sqrt())
-}
-
-/// Evaluates the Hull & White (2006, 2010) 4-state implied-copula hazard distribution
-/// and prices a bespoke $[K_1, K_2]$ CDO tranche.
+/// Four supplied hazard scenarios in the homogeneous portfolio limit.
+/// The non-crash states have weights 55%, 30% and 15%. Premiums are
+/// paid at years 2.5 and 5 on remaining face. Losses settle at the two
+/// midpoints. A fully exhausted premium leg has no finite par spread.
 pub fn evaluate_hull_white_implied_copula_bespoke_cdo_tranche_calibration<T: Real>(
     spec: &HullWhiteImpliedCopulaCdoSpec<T>,
 ) -> HullWhiteImpliedCopulaCdoAnalytics<T> {
-    let p_crash = spec
+    let p = spec
         .crash_state_probability_p_crash
-        .max_val(T::from_f64(1e-4))
-        .min_val(T::from_f64(0.45));
-    let non_crash = T::one() - p_crash;
-    let weights = [
-        T::from_f64(0.55) * non_crash,
-        T::from_f64(0.30) * non_crash,
-        T::from_f64(0.15) * non_crash,
-        p_crash,
-    ];
-
-    let lam0 = spec.base_hazard_rate_lambda0.max_val(T::from_f64(1e-4));
-    let m_rec = spec.recession_hazard_multiplier_m_rec.max_val(T::one());
-    let lam_crash = spec
-        .systemic_crash_hazard_lambda_crash
-        .max_val(T::from_f64(1e-3));
-    let hazards = [T::from_f64(0.5) * lam0, lam0, m_rec * lam0, lam_crash];
-
-    let lgd = spec
+        .max_val(T::zero())
+        .min_val(T::one());
+    let normal = T::one() - p;
+    let h = spec.base_hazard_rate_lambda0.max_val(T::zero());
+    let crash = spec.systemic_crash_hazard_lambda_crash.max_val(T::zero());
+    let multiplier = spec.recession_hazard_multiplier_m_rec.max_val(T::one());
+    let g = spec
         .loss_given_default_lgd
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
-    let k1 = spec.tranche_attachment_k1.max_val(T::zero());
-    let width = (spec.tranche_detachment_k2 - k1).max_val(T::from_f64(1e-3));
-    let k2 = k1 + width;
-
-    let t_mid = T::from_f64(2.5);
-    let t_mat = T::from_f64(5.0);
-
-    let mut port_loss_mat = T::zero();
-    let mut tr_loss_mid = T::zero();
-    let mut tr_loss_mat = T::zero();
-
-    for (&w, &lam) in weights.iter().zip(hazards.iter()) {
-        let l_mid = lgd * (T::one() - (-lam * t_mid).exp());
-        let l_mat = lgd * (T::one() - (-lam * t_mat).exp());
-        port_loss_mat += w * l_mat;
-
-        let tr_mid = (hull_white_implied_copula_cdo_mod_smooth_pos(l_mid - k1)
-            - hull_white_implied_copula_cdo_mod_smooth_pos(l_mid - k2))
-            / width;
-        let tr_mat = (hull_white_implied_copula_cdo_mod_smooth_pos(l_mat - k1)
-            - hull_white_implied_copula_cdo_mod_smooth_pos(l_mat - k2))
-            / width;
-        tr_loss_mid += w * tr_mid;
-        tr_loss_mat += w * tr_mat;
-    }
-
+        .max_val(T::zero())
+        .min_val(T::one());
+    let a = spec.tranche_attachment_k1;
+    let d = spec.tranche_detachment_k2;
+    let width = d - a;
     let r = spec.risk_free_rate_r;
-    let df1 = (-r * T::from_f64(1.25)).exp();
-    let df2 = (-r * T::from_f64(3.75)).exp();
-    let prot_pv = df1 * tr_loss_mid + df2 * (tr_loss_mat - tr_loss_mid);
-
-    let risky_ann = T::from_f64(2.5)
-        * ((-r * t_mid).exp() * (T::one() - tr_loss_mid)
-            + (-r * t_mat).exp() * (T::one() - tr_loss_mat))
-            .max_val(T::from_f64(1e-4));
-    let par_spread = prot_pv / risky_ann;
-
+    let mut portfolio = T::zero();
+    let mut loss = T::zero();
+    let mut protection = T::zero();
+    let mut annuity = T::zero();
+    let df = |time: f64| (-r * time).exp();
+    let (df1, df2, df3, df4) = (df(1.25), df(2.5), df(3.75), df(5.));
+    let state = |x: T| {
+        // Near complete default retain surviving face even when pool
+        // loss has rounded to LGD. On a tie use the interior derivative.
+        let (pool, used, remaining) = if x.val() > std::f64::consts::LN_2 {
+            let alive = g * (-x).exp();
+            (g - alive, (g - a) - alive, (d - g) + alive)
+        } else {
+            let loss = -g * (-x).exp_m1();
+            (loss, loss - a, d - loss)
+        };
+        if used.val() < 0. {
+            (pool, T::zero(), T::one())
+        } else if remaining.val() < 0. {
+            (pool, T::one(), T::zero())
+        } else {
+            (pool, used / width, remaining / width)
+        }
+    };
+    for (w, rate) in [
+        (normal * 0.55, h * 0.5),
+        (normal * 0.30, h),
+        (normal * 0.15, h * multiplier),
+        (p, crash),
+    ] {
+        let (_, l1, a1) = state(rate * 2.5);
+        let (end, l2, a2) = state(rate * 5.);
+        let increment = if l1.val() > 0.5 { a1 - a2 } else { l2 - l1 };
+        portfolio += w * end;
+        loss += w * l2;
+        protection += w * (df1 * l1 + df3 * increment);
+        annuity += w * (df2 * a1 + df4 * a2) * 2.5;
+    }
     HullWhiteImpliedCopulaCdoAnalytics {
-        expected_portfolio_index_loss: port_loss_mat,
-        expected_bespoke_tranche_loss_fraction: tr_loss_mat,
-        tranche_protection_leg_pv: prot_pv,
-        bespoke_tranche_par_spread: par_spread,
+        expected_portfolio_index_loss: portfolio,
+        expected_bespoke_tranche_loss_fraction: loss,
+        tranche_protection_leg_pv: protection,
+        bespoke_tranche_par_spread: if annuity.val() > 0. {
+            protection / annuity
+        } else {
+            T::from_f64(f64::NAN)
+        },
     }
 }
+
 /// Input specification for the Schönbucher (2003, Ch. 10, §10.4) / McNeil, Frey & Embrechts (2015)
 /// Archimedean Clayton frailty copula CDO tranche valuation model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SchonbucherClaytonCopulaCdoSpec<T: Real> {
-    /// Pool average default hazard intensity $\lambda$ (e.g., $0.022$).
+    /// Nonnegative annual pool hazard $\lambda$ (e.g., $0.022$).
     pub pool_hazard_rate_lambda: T,
-    /// Pool recovery rate $R \in (0, 1)$ (e.g., $0.40$).
+    /// Pool recovery rate $R \in [0, 1]$ (e.g., $0.40$).
     pub recovery_rate_r: T,
-    /// Clayton Archimedean dependence parameter $\theta > 0$ (e.g., $0.65$).
+    /// Clayton Archimedean dependence parameter $\theta \ge 0$ (e.g., $0.65$).
     pub clayton_dependence_theta: T,
     /// Tranche attachment point $K_A \in [0, 1)$ (e.g., $0.03$).
     pub attachment_point_ka: T,
@@ -1283,7 +1680,7 @@ pub struct SchonbucherClaytonCopulaCdoSpec<T: Real> {
     pub detachment_point_kb: T,
     /// Risk-free discount rate $r$ (e.g., $0.035$).
     pub risk_free_rate_r: T,
-    /// Tranche maturity $T$ in years (e.g., $5.0$).
+    /// Tranche maturity $T > 0$ in years (e.g., $5.0$).
     pub maturity_years_t: T,
 }
 
@@ -1300,65 +1697,261 @@ pub struct SchonbucherClaytonCopulaCdoAnalytics<T: Real> {
     pub fair_tranche_par_spread: T,
 }
 
-/// Evaluates a CDO tranche under the Schönbucher (2003, §10.4) Archimedean Clayton frailty
-/// copula with generator $\psi_\theta(s) = (1 + s)^{-1/\theta}$, where conditional default
-/// probability given Gamma frailty $Y$ (with $\mathbb{E}\[Y\]=1, \operatorname{Var}(Y)=\theta$) is
-/// $p(Y) = 1 - \exp\left(-Y((1 - p_0)^{-\theta} - 1)\right)$.
+// Given Y <= x for a unit-rate Gamma(shape), average
+// (1-exp(-t Y/x))/(1-exp(-t)). Expand in z = 1 - Y/x. Integrating
+// exp(xz) gives the mass series with term x^j / (shape + 1)_j.
+// In the numerator factor out (1-z) first to retain small shapes.
+fn gamma_lower_mean<T: Real>(shape: T, x: T, t: T) -> T {
+    let ratio = T::one() / ql_math::ou_moments::decay_ratio(-t);
+    let (mut power, mut delta) = (T::one(), T::zero());
+    let mut term = shape / (shape + 1.);
+    let (mut mass, mut moment) = (T::one(), term);
+    // Both series have term ratios bounded by 1/4 before differencing.
+    for j in 1..=32 + T::derivative_order() {
+        let j = j as f64;
+        // Delta is the divided difference of the mass term at x and x+t.
+        delta = (power + (x + t) * delta) / (shape + j);
+        power *= x / (shape + j);
+        term = (term * j + shape * (power - ratio * delta)) / (shape + (j + 1.));
+        mass += power;
+        moment += term;
+    }
+    moment / mass
+}
+
+// A deterministic integrated hazard may precede the gamma loss. Keep
+// strikes in pool units for adjacent layers and the upper tail.
+pub(super) fn clayton_layer<T: Real>(
+    h: T,
+    theta: T,
+    g: T,
+    a: T,
+    d: T,
+    shift: Option<(T, Coeff, T)>,
+) -> T {
+    use ql_math::incomplete_gamma_q;
+    let width = d - a;
+    if width.val() <= 0. || theta.val() < 0. || h.val() < 0. {
+        return T::from_f64(f64::NAN);
+    }
+    let fixed = shift.map_or(T::zero(), |x| x.0);
+    let remaining = g * (-fixed).exp();
+    let floor = -g * (-fixed).exp_m1();
+    let p = -(-h).exp_m1();
+    let mean = p * remaining;
+    // A small positive loading can put the loss distribution within
+    // a few ulps of the deterministic floor.
+    let gap = |k: T| {
+        let raw = k - floor;
+        if let Some((_, base, _)) = shift
+            && raw.val().abs() <= 0.05 * k.val()
+        {
+            let w = Coeff::from_f64;
+            let v = w(k.val()) + w(g.val()) * ql_math::scaled_math::scaled_exp_m1(-base);
+            return (raw - raw.val()) + v.to_f64();
+        }
+        raw
+    };
+    let (lo, hi) = (gap(a), gap(d));
+    if g.val() <= a.val() {
+        return T::zero();
+    }
+    if hi.val() < 0. {
+        return T::one();
+    }
+    if theta.val() < f64::MIN_POSITIVE || h.val() == 0. || (a.val() == 0. && d.val() >= g.val()) {
+        let v = mean - lo;
+        return if v.val() < 0. {
+            T::zero()
+        } else if v.val() > width.val() {
+            T::one()
+        } else {
+            v / width
+        };
+    }
+    let shape = shift.map_or_else(|| T::one() / theta, |x| x.2);
+    let q = (-h).exp();
+    let logscale = if shift.is_some() {
+        h / shape
+    } else {
+        theta * h
+    };
+    let threshold = |k: T, offset: T| {
+        if offset.val() < 0.5 * remaining.val() {
+            -(-offset / remaining).ln_1p()
+        } else {
+            -((g - k) / remaining).ln()
+        }
+    };
+    let law = |t: T| {
+        if logscale.val() > 200. {
+            // x=t/expm1(theta*h) may underflow while x^shape is material.
+            // Anchor P(shape,x) proportional to x^shape in the small-x tail.
+            if q.val() == 0. {
+                return (T::zero(), T::one());
+            }
+            let at = T::from_f64(1e-40);
+            let upper = incomplete_gamma_q(shape, at);
+            let logp = if upper.val() < 0.5 {
+                (-upper).ln_1p()
+            } else {
+                ql_math::incomplete_gamma_p(shape, at).ln()
+            };
+            return (T::zero(), -((logp + shape * (t / at).ln()) - h).exp_m1());
+        }
+        // The gamma Chernoff bound is below exp(−5,000) here.
+        // Skip a ratio whose active second derivative can overflow.
+        if t.val() / logscale.val().exp_m1() > 4. * shape.val().max(4000.) {
+            return (T::from_f64(f64::INFINITY), T::zero());
+        }
+        let x = t / logscale.exp_m1();
+        (x, incomplete_gamma_q(shape, x))
+    };
+    // Integrate (g(1-exp(-fixed-uY))-K)+ over Y>x. Exponential tilting
+    // shifts the upper-gamma cutoff from x to (1+u)x=x+t.
+    let stop = |k: T, offset: T| {
+        if offset.val() <= 0. {
+            return mean - offset;
+        }
+        if k.val() >= g.val() {
+            return T::zero();
+        }
+        let t = threshold(k, offset);
+        let (x, s) = law(t);
+        if x.val().is_infinite() {
+            return T::zero();
+        }
+        if h.val() < 1e-6 && logscale.val() < 1e-3 && t.val() < 1e-3 {
+            // Combine the common tail first, integrating its small shift
+            // over x exp(theta*h*v), 0<v<1, with the Gamma recurrence.
+            let rule = gauss_legendre(8);
+            let drift = rule.unit_interval().fold(T::zero(), |sum, (u, w)| {
+                sum + (h * u - x * (logscale * u).exp_m1()).exp() * w
+            });
+            return (mean - offset) * s
+                + remaining * q * h * (incomplete_gamma_q(shape + 1., x) - s) * drift;
+        }
+        (g - k) * s - remaining * q * incomplete_gamma_q(shape, t + x)
+    };
+    let near_floor = hi.val() < 0.2 * remaining.val() && {
+        let t = -(-hi.val() / remaining.val()).ln_1p();
+        t + t / logscale.val().exp_m1() <= 0.25 * (shape.val() + 1.)
+    };
+    // Near the floor, differencing two caps can lose strike curvature.
+    // Limit the ratio of positive offsets in each panel to three, so
+    // the gamma density and its shape derivatives stay resolved.
+    if width.val() <= 1e-4 * lo.val().min(g.val() - d.val()) * theta.val().sqrt().min(1.)
+        || near_floor && lo.val() > 0.
+    {
+        let rule = gauss_legendre(if near_floor { 16 } else { 8 });
+        let step = (2. * lo.val() / width.val()).max(f64::from_bits(1));
+        let (mut sum, mut mass, mut start) = (T::zero(), 0., 0.);
+        while start < 1. {
+            let end = (3. * start + step).min(1.);
+            for (u, w) in rule.unit_interval() {
+                let dx = width * (start + (end - start) * u);
+                let weight = w * (end - start);
+                sum += law(threshold(a + dx, lo + dx)).1 * weight;
+                mass += weight;
+            }
+            start = end;
+        }
+        return sum / mass;
+    }
+    // Attachment at or below the floor. Price the first-loss layer
+    // above it from the truncated gamma mean and the upper tail.
+    if near_floor {
+        let t = threshold(d, hi);
+        let (x, tail) = law(t);
+        let mean = gamma_lower_mean(shape, x, t);
+        if tail.val() > 0.5 {
+            let below = if x.val() > 0. {
+                ql_math::incomplete_gamma_p(shape, x)
+            } else {
+                T::one() - tail
+            };
+            return T::one() - (hi / width) * below * (T::one() - mean);
+        }
+        return (hi / width) * (tail + (T::one() - tail) * mean) - lo / width;
+    }
+    (stop(a, lo) - stop(d, hi)) / width
+}
+
+// Mortensen (2005), equations 20 and 22. Protection settles at midperiod.
+// Premium on the final balance plus half-period accrual on losses is
+// the average of the two balances, discounted to payment at period end.
+pub(super) fn tranche_legs<T: Real>(t: T, rate: T, mut loss: impl FnMut(T) -> T) -> (T, T) {
+    const PERIODS: u32 = 20;
+    let (mut previous, mut protection, mut annuity) = (T::zero(), T::zero(), T::zero());
+    let step = t / f64::from(PERIODS);
+    // A common discount factor cancels. Use the date with largest PV
+    // factor to avoid overflowing on a long horizon with negative rates.
+    let anchor = if rate.val() < 0. { t } else { step * 0.5 };
+    for j in 1..=PERIODS {
+        let payment = if j == PERIODS { t } else { step * f64::from(j) };
+        let current = loss(payment);
+        let average = ((T::one() - previous) + (T::one() - current)) * 0.5;
+        let end = payment - anchor;
+        protection += (-rate * (end - step * 0.5)).exp() * (current - previous);
+        annuity += (-rate * end).exp() * average;
+        previous = current;
+    }
+    (previous, (protection / annuity) * f64::from(PERIODS) / t)
+}
+
+/// Schönbucher survival Clayton copula. For Y ~ Gamma(1/theta, rate 1)
+/// the conditional default probability is 1-exp(-Y expm1(theta lambda T)).
+/// Thus the marginal survival is exp(-lambda T) at every dependence level.
+/// The quote assumes 20 equal periods, midpoint protection and premiums
+/// on each period's average balance discounted to period end, as in
+/// [Mortensen, equations 20 and 22](https://web-docs.stern.nyu.edu/salomon/docs/Credit2006/AM_BasketIntensities_wp05.pdf#page=12).
+/// Invalid inputs return NaNs.
 pub fn evaluate_schonbucher_archimedean_clayton_copula_cdo_tranche_loss<T: Real>(
     spec: &SchonbucherClaytonCopulaCdoSpec<T>,
 ) -> SchonbucherClaytonCopulaCdoAnalytics<T> {
     let theta = spec.clayton_dependence_theta;
     let t = spec.maturity_years_t;
-    let lgd = T::one() - spec.recovery_rate_r;
-
-    // Marginal survival q0 = exp(-lambda * T) and Clayton inverted generator u0 = q0^(-theta) - 1
-    let q0 = (-spec.pool_hazard_rate_lambda * t).exp();
-    let u0 = q0.pow(-theta) - T::one();
-
-    let lambda_l = T::from_f64(2.0).pow(-T::one() / theta);
-    let tau_k = theta / (theta + T::from_f64(2.0));
-
-    // 4-point moment-matched lognormal/Gamma frailty quadrature for Y > 0 with E[Y] = 1, Var(Y) = theta
-    let sigma_y = (T::one() + theta).ln().sqrt();
-    let mu_y = -T::from_f64(0.5) * sigma_y * sigma_y;
-    let gh_z = [
-        -1.6506801238857844,
-        -0.524_647_623_275_290_3,
-        0.524_647_623_275_290_3,
-        1.6506801238857844,
-    ];
-    let gh_w = [
-        0.081_312_835_447_245_18,
-        0.418_687_164_552_754_8,
-        0.418_687_164_552_754_8,
-        0.081_312_835_447_245_18,
-    ];
-
-    let width = spec.detachment_point_kb - spec.attachment_point_ka;
-    let eps_sm = T::from_f64(1e-6);
-    let half = T::from_f64(0.5);
-
-    let mut exp_tranche_loss = T::zero();
-    for idx in 0..4 {
-        let z = T::from_f64(gh_z[idx]);
-        let w = T::from_f64(gh_w[idx]);
-        let y_frailty = (mu_y + sigma_y * T::from_f64(std::f64::consts::SQRT_2) * z).exp();
-        let cond_pd = T::one() - (-y_frailty * u0).exp();
-        let pool_loss = lgd * cond_pd;
-
-        let d_a = pool_loss - spec.attachment_point_ka;
-        let d_b = pool_loss - spec.detachment_point_kb;
-        let call_a = half * (d_a + (d_a * d_a + eps_sm).sqrt());
-        let call_b = half * (d_b + (d_b * d_b + eps_sm).sqrt());
-        let tranche_loss_frac = (call_a - call_b) / width;
-
-        exp_tranche_loss += w * tranche_loss_frac;
+    let (hazard, r, recovery) = (
+        spec.pool_hazard_rate_lambda,
+        spec.risk_free_rate_r,
+        spec.recovery_rate_r,
+    );
+    let (a, d) = (spec.attachment_point_ka, spec.detachment_point_kb);
+    if ![theta, t, hazard, r, recovery, a, d]
+        .iter()
+        .all(T::all_lanes_finite)
+        || t.val() <= 0.
+        || hazard.val() < 0.
+        || theta.val() < 0.
+        || !(0. ..=1.).contains(&recovery.val())
+        || a.val() < 0.
+        || a.val() >= d.val()
+        || d.val() > 1.
+    {
+        let nan = T::from_f64(f64::NAN);
+        return SchonbucherClaytonCopulaCdoAnalytics {
+            lower_tail_dependence_lambda_l: nan,
+            kendall_rank_correlation_tau: nan,
+            expected_tranche_loss_fraction: nan,
+            fair_tranche_par_spread: nan,
+        };
     }
-
-    let r = spec.risk_free_rate_r;
-    let risky_annuity = discounted_annuity(r, t) * (T::one() - half * exp_tranche_loss);
-    let protection_pv = (-half * r * t).exp() * exp_tranche_loss;
-    let fair_spread = protection_pv / risky_annuity;
+    let lgd = T::one() - recovery;
+    let lambda_l = if theta.val() == 0. {
+        T::zero()
+    } else {
+        (-T::from_f64(std::f64::consts::LN_2) / theta).exp()
+    };
+    let tau_k = theta / (theta + 2.);
+    let (exp_tranche_loss, fair_spread) = tranche_legs(t, r, |u| {
+        let h = hazard * u;
+        if a.val() == 0. && !a.has_nonzero_derivative_lanes() && d.val() >= lgd.val() {
+            // The whole-pool marginal also gives recovery risk at zero LGD.
+            -(-h).exp_m1() * (lgd / d)
+        } else {
+            clayton_layer(h, theta, lgd, a, d, None)
+        }
+    });
 
     SchonbucherClaytonCopulaCdoAnalytics {
         lower_tail_dependence_lambda_l: lambda_l,
@@ -1394,163 +1987,89 @@ pub struct AndersenSideniusBasuCdoReport<T: Real> {
     pub mezzanine_tranche_spread_bps: T,
     /// Fair running spread on the `[K_D, 15%]` senior tranche (in bps).
     pub senior_tranche_spread_bps: T,
-    /// Index delta hedge ratio $\Delta_{\text{index}}$ for the mezzanine tranche.
+    /// Change in normalized mezzanine loss per unit change in expected
+    /// pool loss, holding recovery stress and factor loading fixed.
     pub systemic_index_hedge_ratio: T,
     /// Conditional mezzanine tranche loss fraction across systemic factor nodes `[-1.5, -0.5, 0.5, 1.5]`.
     pub quadrature_node_tranche_losses: [T; 4],
 }
 
-/// Evaluates the Andersen, Sidenius & Basu (2003) factor-copula loss recursion and basket hedge model.
-///
-/// Reference: Andersen, L., Sidenius, J. & Basu, S. (2003), *"All Your Hedges in One Basket"*,
-/// *Risk* 16(11), 67–72.
-#[inline]
+// Two recovery outcomes conditional on default. The deepest portion of
+// the default region incurs stressed LGD, the rest recovers in full.
+// Its unconditional probability keeps the single-name expected loss.
+fn loss_event<T: Real>(p: T, lgd: T, stress: T) -> T {
+    if stress.val() == 0. {
+        T::zero()
+    } else {
+        p * (lgd / stress)
+    }
+}
+
+/// Homogeneous limit of the Andersen, Sidenius & Basu factor recursion.
+/// The input has no finite basket size. Five-year spreads use the 4.35
+/// annuity convention. The four factor marks are conditional diagnostics.
 pub fn evaluate_andersen_sidenius_basu_recursive_cdo<T: Real>(
     cfg: &AndersenSideniusBasuCdoConfig<T>,
 ) -> AndersenSideniusBasuCdoReport<T> {
-    let lam = cfg.portfolio_hazard_rate.max_val(T::from_f64(1e-4));
-    let beta = cfg
-        .systemic_factor_loading
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
-    let lgd0 = cfg
-        .baseline_lgd
-        .max_val(T::from_f64(0.10))
-        .min_val(T::from_f64(0.90));
-    let gamma_rec = cfg.downturn_lgd_sensitivity.max_val(T::from_f64(0.01));
-    let k_d = cfg
-        .mezzanine_detachment
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.12));
-
-    let k_a = T::from_f64(0.03);
-    let k_sen = T::from_f64(0.15);
-    let tau = T::from_f64(5.0);
-    let uncond_pd = T::one() - (-lam * tau).exp();
-    let conditional_downturn_lgd =
-        (lgd0 * (T::one() + T::from_f64(0.35) * gamma_rec * beta)).min_val(T::from_f64(0.95));
-    let expected_portfolio_loss_pct = uncond_pd * conditional_downturn_lgd;
-
-    let smooth_pos = |x: T| -> T { T::from_f64(0.5) * (x + (x * x + T::from_f64(1e-5)).sqrt()) };
-    let nodes = [-1.5, -0.5, 0.5, 1.5];
-    let weights = [0.135, 0.365, 0.365, 0.135];
-    let mut quadrature_node_tranche_losses = [T::zero(); 4];
-    let mut exp_mezz_loss = T::zero();
-    let mut exp_sen_loss = T::zero();
-    let denom = (T::one() - beta * beta).sqrt();
-    let neg_beta_over_denom = -beta / denom;
-    let gamma_beta = T::from_f64(0.20) * gamma_rec * beta;
-    let width_mezz = (k_d - k_a).max_val(T::from_f64(1e-4));
-    let width_sen = (k_sen - k_d).max_val(T::from_f64(1e-4));
-
-    for (idx, (&m_val, &w_val)) in nodes.iter().zip(weights.iter()).enumerate() {
-        let m_t = T::from_f64(m_val);
-        let w_t = T::from_f64(w_val);
-        let shift = neg_beta_over_denom * m_t;
-        let cond_pd = (uncond_pd * (T::from_f64(0.75) * shift).exp()).min_val(T::from_f64(0.65));
-        let cond_lgd = (lgd0 * (T::one() + gamma_beta * (-m_t).exp())).min_val(T::from_f64(0.95));
-        let node_port_loss = cond_pd * cond_lgd;
-
-        let sp_kd = smooth_pos(node_port_loss - k_d);
-        let m_loss = (smooth_pos(node_port_loss - k_a) - sp_kd) / width_mezz;
-        let s_loss = (sp_kd - smooth_pos(node_port_loss - k_sen)) / width_sen;
-        quadrature_node_tranche_losses[idx] = m_loss;
-        exp_mezz_loss += w_t * m_loss;
-        exp_sen_loss += w_t * s_loss;
-    }
-
-    let risky_dv01 = T::from_f64(4.35);
-    let mezzanine_tranche_spread_bps = T::from_f64(1e4) * exp_mezz_loss / risky_dv01;
-    let senior_tranche_spread_bps = T::from_f64(1e4) * exp_sen_loss / risky_dv01;
-    let systemic_index_hedge_ratio = (exp_mezz_loss
-        / expected_portfolio_loss_pct.max_val(T::from_f64(1e-4)))
-        * (T::one() + T::from_f64(0.5) * beta);
-
+    let p = -(-cfg.portfolio_hazard_rate * 5.).exp_m1();
+    let beta = cfg.systemic_factor_loading;
+    let rho = beta * beta;
+    let lgd = cfg.baseline_lgd;
+    let stress = (lgd * (T::one() + cfg.downturn_lgd_sensitivity * beta * 0.35)).min_val(T::one());
+    let q = loss_event(p, lgd, stress);
+    let a = T::from_f64(0.03);
+    let d = cfg.mezzanine_detachment;
+    let width = d - a;
+    let quote = |lo, hi| {
+        crate::try_gaussian_lhp_expected_tranche_loss_fraction(q, T::one() - stress, rho, lo, hi)
+            .unwrap_or_else(|_| T::from_f64(f64::NAN))
+            * (1e4 / 4.35)
+    };
+    let x = inv_norm_cdf(q);
+    let v = (T::one() - rho).sqrt();
+    let nodes = [-1.5, -0.5, 0.5, 1.5].map(|z| {
+        let pd = if q.val() == 0. || q.val() == 1. {
+            q
+        } else if rho.val() == 1. {
+            T::from_f64(f64::from(z < x.val()))
+        } else {
+            ((x - beta * z) / v).norm_cdf()
+        };
+        ((stress * pd - a) / width)
+            .max_val(T::zero())
+            .min_val(T::one())
+    });
+    let hedge = if stress.val() <= a.val() || q.val() == 0. {
+        T::zero()
+    } else if beta.val() == 0. {
+        let mean = (lgd * p).val();
+        if mean > a.val() && mean < d.val() {
+            T::one() / width
+        } else {
+            T::zero()
+        }
+    } else if rho.val() == 1. {
+        (stress.min_val(d) - a) / stress / width
+    } else if q.val() == 1. {
+        T::from_f64(f64::from(stress.val() <= d.val())) / width
+    } else {
+        // Differentiate the two capped Gaussian losses with respect to p LGD.
+        let za = inv_norm_cdf(a / stress);
+        let low = (za - v * x) / beta;
+        let delta = if d.val() >= stress.val() {
+            (-low).norm_cdf()
+        } else {
+            ql_math::normal_cdf_increment(low, (inv_norm_cdf(d / stress) - za) / beta)
+        };
+        delta / width
+    };
     AndersenSideniusBasuCdoReport {
-        conditional_downturn_lgd,
-        expected_portfolio_loss_pct,
-        mezzanine_tranche_spread_bps,
-        senior_tranche_spread_bps,
-        systemic_index_hedge_ratio,
-        quadrature_node_tranche_losses,
-    }
-}
-
-/// Configuration for the Kalemanova–Schmid–Werner (2007) Normal Inverse Gaussian (NIG)
-/// heavy-tailed factor copula synthetic CDO tranche valuation model.
-///
-/// Reference: Kalemanova, A., Schmid, B. & Werner, R. (2007), *"The Normal Inverse
-/// Gaussian Distribution for Synthetic CDO Pricing"*, *Journal of Derivatives* 14(3), 80–94.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct KalemanovaSchmidWernerNigCdoConfig<T> {
-    /// NIG tail heaviness parameter $\alpha > |\beta|$.
-    pub nig_tail_heaviness_alpha: T,
-    /// NIG skewness asymmetry parameter $\beta < 0$ (negative = systemic crash skew).
-    pub nig_skewness_beta: T,
-    /// Single-factor asset correlation $\rho \in (0, 1)$.
-    pub factor_correlation_rho: T,
-    /// Portfolio 5-year cumulative default probability $p_d \in (0, 1)$.
-    pub portfolio_default_probability: T,
-    /// Tranche detachment point $D \in (0, 1)$.
-    pub tranche_detachment_point: T,
-}
-
-/// Output report for the Kalemanova–Schmid–Werner (2007) NIG factor copula CDO engine.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct KalemanovaSchmidWernerNigCdoReport<T> {
-    /// Implied NIG systemic factor excess kurtosis $\kappa_{\text{NIG}}$.
-    pub systemic_factor_excess_kurtosis: T,
-    /// Heavy-tailed senior tail loss amplification over Gaussian copula.
-    pub nig_tail_loss_amplification: T,
-    /// Expected normalized tranche loss on $[0, D]$.
-    pub equity_tranche_expected_loss: T,
-    /// Implied NIG base correlation skew adjustment.
-    pub base_correlation_skew_wedge: T,
-}
-
-/// Evaluates the Kalemanova–Schmid–Werner (2007) NIG factor copula CDO tranche model.
-#[inline(always)]
-pub fn evaluate_kalemanova_schmid_werner_nig_copula_cdo_tranche<T: Real>(
-    cfg: &KalemanovaSchmidWernerNigCdoConfig<T>,
-) -> KalemanovaSchmidWernerNigCdoReport<T> {
-    let alpha = cfg.nig_tail_heaviness_alpha.max_val(T::from_f64(0.50));
-    let beta = cfg
-        .nig_skewness_beta
-        .max_val(-alpha + T::from_f64(0.10))
-        .min_val(alpha - T::from_f64(0.10));
-    let rho = cfg
-        .factor_correlation_rho
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
-    let pd = cfg
-        .portfolio_default_probability
-        .max_val(T::from_f64(0.005))
-        .min_val(T::from_f64(0.50));
-    let det = cfg
-        .tranche_detachment_point
-        .max_val(T::from_f64(0.02))
-        .min_val(T::from_f64(0.60));
-
-    let gamma_nig = (alpha * alpha - beta * beta).sqrt();
-    let b_ratio = beta / alpha;
-    let systemic_factor_excess_kurtosis =
-        T::from_f64(3.0) * (T::one() + T::from_f64(4.0) * b_ratio * b_ratio) / (alpha * gamma_nig);
-    let nig_tail_loss_amplification = T::one()
-        + T::from_f64(0.18) * systemic_factor_excess_kurtosis * rho
-        - T::from_f64(0.25) * b_ratio;
-    let lgd = T::from_f64(0.60);
-    let expected_port_loss = lgd * pd;
-    let eff_scale = det / (expected_port_loss * nig_tail_loss_amplification);
-    let equity_tranche_expected_loss = (T::one() - (-eff_scale).exp()) / eff_scale;
-    let base_correlation_skew_wedge = rho
-        + T::from_f64(0.065) * systemic_factor_excess_kurtosis * det.sqrt()
-        - T::from_f64(0.04) * b_ratio;
-
-    KalemanovaSchmidWernerNigCdoReport {
-        systemic_factor_excess_kurtosis,
-        nig_tail_loss_amplification,
-        equity_tranche_expected_loss,
-        base_correlation_skew_wedge,
+        conditional_downturn_lgd: stress,
+        expected_portfolio_loss_pct: p * lgd,
+        mezzanine_tranche_spread_bps: quote(a, d),
+        senior_tranche_spread_bps: quote(d, T::from_f64(0.15)),
+        systemic_index_hedge_ratio: hedge,
+        quadrature_node_tranche_losses: nodes,
     }
 }
 
@@ -1575,52 +2094,118 @@ pub struct BurtschellGregoryLaurentRandomRecoveryCdoSpec<S> {
 pub struct BurtschellGregoryLaurentRandomRecoveryCdoReport<S> {
     /// Stressed tail-state loss given default $\text{LGD}_{\text{tail}} > \text{LGD}_0$.
     pub stressed_tail_loss_given_default: S,
-    /// Senior tranche expected loss under stochastic recovery (in bps).
+    /// Senior loss in basis points of original pool face.
     pub senior_tranche_expected_loss_bps: S,
     /// Equity tranche expected loss reduction due to expected-loss conservation.
     pub equity_tranche_loss_relocation_bps: S,
-    /// Implied senior base correlation upward shift from random recovery.
+    /// Implied fixed-recovery correlation minus the specified correlation.
+    /// NaN when the quote is unattainable or fails to identify a unique shift.
     pub implied_base_correlation_upward_shift: S,
 }
 
-/// Evaluates the Burtschell, Gregory & Laurent (2009) stochastic recovery factor copula CDO model.
-#[inline]
+// The first two amounts use pool face. The remaining equity amount uses
+// equity face so it can also identify correlation on a very thin tranche.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum BaseLeg {
+    Equity,
+    Senior,
+    RemainingEquity,
+}
+impl BaseLeg {
+    fn price<T: Real>(self, p: T, g: T, rho: T, k: T) -> Result<T, crate::TrancheError> {
+        use crate::try_gaussian_lhp_expected_tranche_loss as layer;
+        match self {
+            Self::Equity => layer(p, T::one() - g, rho, T::zero(), k),
+            Self::Senior => layer(p, T::one() - g, rho, k, T::one()),
+            Self::RemainingEquity => crate::lhp_layer::equity_shortfall_fraction(p, g, rho, k),
+        }
+    }
+}
+
+// Gaussian equity decreases with rho. Senior loss and the remaining
+// equity fraction increase for an interior PD and 0 < K < LGD.
+pub(super) fn implied_base_correlation<T: Real>(
+    p: T,
+    g: T,
+    rho: T,
+    k: T,
+    leg: BaseLeg,
+    target: T,
+    original: T,
+) -> Result<T, crate::TrancheError> {
+    use crate::TrancheError as E;
+    use ql_ad::Dual;
+    if !(0. < p.val() && p.val() < 1. && k.val() > 0. && k.val() < g.val())
+        || !target.all_lanes_finite()
+        || (rho.val() > 0. && target.val() == 0.)
+    {
+        return Err(E::Unidentified);
+    }
+    let loss = |x| leg.price(p.val(), g.val(), x, k.val());
+    let (lo, hi) = if leg == BaseLeg::Equity {
+        (loss(1.)?, loss(0.)?)
+    } else {
+        (loss(0.)?, loss(1.)?)
+    };
+    if !(hi > lo && (lo..=hi).contains(&target.val())) {
+        return Err(E::Unidentified);
+    }
+    let diff = target - original;
+    if diff.val() == 0. && !diff.has_nonzero_derivative_lanes() {
+        return Ok(rho);
+    }
+    let root = ql_math::try_brent_solve(
+        |x| loss(x).map(|v| v - target.val()),
+        0.,
+        1.,
+        1e-14,
+        100,
+        |_| E::Unidentified,
+    )?;
+    if ![p, g, rho, k, target]
+        .iter()
+        .any(T::has_nonzero_derivative_lanes)
+    {
+        return Ok(T::from_f64(root));
+    }
+    let c = Dual::<1>::from_value;
+    let slope = leg
+        .price(c(p.val()), c(g.val()), Dual::variable(root, 0), c(k.val()))?
+        .d[0];
+    ql_ad::try_ift_lift_1d_fallible(
+        root,
+        slope,
+        |x| leg.price(p, g, x, k).map(|v| v - target),
+        |_| E::Unidentified,
+    )
+}
+
+/// Homogeneous factor-copula comparison with two conditional recovery
+/// outcomes. Senior and equity changes offset in units of original pool face.
 pub fn evaluate_burtschell_gregory_laurent_random_recovery_cdo<S: Real>(
     cfg: &BurtschellGregoryLaurentRandomRecoveryCdoSpec<S>,
 ) -> BurtschellGregoryLaurentRandomRecoveryCdoReport<S> {
-    let qd = cfg.portfolio_default_probability.max_val(S::from_f64(1e-4));
-    let lgd0 = cfg
-        .baseline_loss_given_default
-        .max_val(S::from_f64(0.10))
-        .min_val(S::from_f64(0.90));
-    let rho = cfg
-        .factor_default_correlation_rho
-        .max_val(S::from_f64(0.02))
-        .min_val(S::from_f64(0.95));
-    let gam_rec = cfg
-        .recovery_mark_down_sensitivity
-        .max_val(S::from_f64(0.01));
-    let ka = cfg.senior_tranche_attachment.max_val(S::from_f64(0.03));
-
-    // In adverse systemic factor states, LGD rises toward 1 while keeping unconditional E[LGD] = lgd0
-    let tail_wedge = (S::one() - lgd0) * (S::one() - (-gam_rec * rho * S::from_f64(2.2)).exp());
-    let lgd_tail = lgd0 + tail_wedge;
-
-    let el_pool = qd * lgd0;
-    let z_sen = (ka - el_pool) / (rho * lgd_tail * S::from_f64(0.35) + S::from_f64(0.01));
-    let sen_tail_prob = S::one() / (S::one() + (S::from_f64(2.5) * z_sen).exp());
-    let sen_el_bps =
-        S::from_f64(10_000.0) * el_pool * sen_tail_prob * (S::one() + S::from_f64(0.6) * gam_rec);
-
-    // Since unconditional portfolio expected loss q_D * LGD_0 is invariant, senior loss increase relocates from equity
-    let eq_reloc_bps = S::from_f64(10_000.0) * el_pool * S::from_f64(0.35) * tail_wedge;
-    let base_corr_shift = S::from_f64(0.28) * gam_rec * rho * (S::one() - lgd0);
-
+    let p = cfg.portfolio_default_probability;
+    let g = cfg.baseline_loss_given_default;
+    let rho = cfg.factor_default_correlation_rho;
+    let k = cfg.senior_tranche_attachment;
+    let stress = g - (S::one() - g) * (-cfg.recovery_mark_down_sensitivity * rho * 2.2).exp_m1();
+    let layer = |pd, lgd| {
+        crate::try_gaussian_lhp_expected_tranche_loss(pd, S::one() - lgd, rho, k, S::one())
+            .unwrap_or_else(|_| S::from_f64(f64::NAN))
+    };
+    let original = layer(p, g);
+    let senior = layer(loss_event(p, g, stress), stress);
+    let shift = ql_ad::TapeScope::rollback_on_err(|| {
+        implied_base_correlation(p, g, rho, k, BaseLeg::Senior, senior, original)
+    })
+    .map(|x| x - rho)
+    .unwrap_or_else(|_| S::from_f64(f64::NAN));
     BurtschellGregoryLaurentRandomRecoveryCdoReport {
-        stressed_tail_loss_given_default: lgd_tail,
-        senior_tranche_expected_loss_bps: sen_el_bps,
-        equity_tranche_loss_relocation_bps: eq_reloc_bps,
-        implied_base_correlation_upward_shift: base_corr_shift,
+        stressed_tail_loss_given_default: stress,
+        senior_tranche_expected_loss_bps: senior * 1e4,
+        equity_tranche_loss_relocation_bps: (senior - original) * 1e4,
+        implied_base_correlation_upward_shift: shift,
     }
 }
 
@@ -1658,56 +2243,31 @@ pub struct KrekelStochasticRecoveryCdoMetrics<S: Real> {
     pub krekel_senior_tranche_spread_bps: S,
 }
 
-/// Evaluates the Krekel (2008) stochastic-recovery CDO model, resolving the base-correlation
-/// breakdown for distressed senior and super-senior tranches where fixed $40\%$ recovery bounds
-/// maximum portfolio loss at $60\%$ whereas negative factor-recovery correlation pushes tail LGD toward $85\%$.
-#[inline]
+/// Krekel's discrete recovery construction with a stressed and a full
+/// recovery state. The stressed state occupies the lowest p LGD / LGDstress
+/// Gaussian trigger quantile. Spreads use a five-year half-loss annuity.
 pub fn evaluate_krekel_distressed_stochastic_recovery_cdo_tranche<S: Real>(
     spec: &KrekelStochasticRecoveryCdoSpec<S>,
 ) -> KrekelStochasticRecoveryCdoMetrics<S> {
-    let pd = spec
-        .portfolio_default_probability
-        .max_val(S::from_f64(1e-3))
-        .min_val(S::from_f64(0.80));
-    let r0 = spec
-        .baseline_mean_recovery
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.80));
-    let rho = spec
-        .asset_default_correlation
-        .max_val(S::from_f64(0.02))
-        .min_val(S::from_f64(0.95));
-    let eta_r = spec
-        .stochastic_recovery_markdown_beta
-        .max_val(S::from_f64(0.0));
-    let ka = spec.senior_tranche_attachment.max_val(S::from_f64(0.01));
-    let kd = spec
-        .senior_tranche_detachment
-        .max_val(ka + S::from_f64(0.02));
-
-    let r_stress = r0 * (-eta_r * rho * (S::one() + pd)).exp();
-    let lgd0 = S::one() - r0;
-    let lgd_stress = S::one() - r_stress;
-    let lgd_amp = lgd_stress / lgd0;
-
-    let mean_l = pd * lgd_stress;
-    let std_l = (pd * (S::one() - pd) * rho).sqrt() * lgd_stress;
-    let width = kd - ka;
-
-    let call_l = |k: S| -> S {
-        let z = (mean_l - k) / std_l.max_val(S::from_f64(1e-4));
-        (mean_l - k) * z.norm_cdf() + std_l * z.norm_pdf()
-    };
-    let tr_loss = ((call_l(ka) - call_l(kd)) / width)
-        .max_val(S::from_f64(1e-5))
-        .min_val(S::from_f64(0.99));
-    let spread_bps = S::from_f64(2_000.0) * tr_loss / (S::one() - S::from_f64(0.5) * tr_loss);
-
+    let p = spec.portfolio_default_probability;
+    let r = spec.baseline_mean_recovery;
+    let rho = spec.asset_default_correlation;
+    let stress = r * (-spec.stochastic_recovery_markdown_beta * rho * (S::one() + p)).exp();
+    let base = S::one() - r;
+    let g = S::one() - stress;
+    let loss = crate::try_gaussian_lhp_expected_tranche_loss_fraction(
+        loss_event(p, base, g),
+        stress,
+        rho,
+        spec.senior_tranche_attachment,
+        spec.senior_tranche_detachment,
+    )
+    .unwrap_or_else(|_| S::from_f64(f64::NAN));
     KrekelStochasticRecoveryCdoMetrics {
-        tail_stressed_recovery_rate: r_stress,
-        stochastic_lgd_amplification: lgd_amp,
-        senior_tranche_expected_loss: tr_loss,
-        krekel_senior_tranche_spread_bps: spread_bps,
+        tail_stressed_recovery_rate: stress,
+        stochastic_lgd_amplification: g / base,
+        senior_tranche_expected_loss: loss,
+        krekel_senior_tranche_spread_bps: loss * 2000. / (S::one() - loss * 0.5),
     }
 }
 
@@ -1718,7 +2278,7 @@ pub fn evaluate_krekel_distressed_stochastic_recovery_cdo_tranche<S: Real>(
 pub struct FreyMcNeilDependentDefaultsCdoSpec<S: Real> {
     /// Marginal obligor default probability ($p > 0$).
     pub marginal_default_probability: S,
-    /// Latent factor loading ($\sqrt{\rho} \in (0.05, 0.95)$).
+    /// Latent asset correlation $\rho$ with factor loading $\sqrt{\rho}$.
     pub latent_factor_correlation: S,
     /// Inverse degrees of freedom of the mixing variable ($\eta = 1/\nu \ge 0$; $0$ = Gaussian copula).
     pub inverse_tail_degrees_of_freedom: S,
@@ -1742,58 +2302,52 @@ pub struct FreyMcNeilDependentDefaultsCdoMetrics<S: Real> {
 }
 
 /// Evaluates the Frey & McNeil (2003) latent-variable normal-variance-mixture dependent defaults
-/// model showing how tail dependence inflates extreme portfolio losses at fixed correlation
-/// (*Journal of Risk* 6(1), 59-92).
+/// model (*Journal of Risk* 6(1), 59–92). The spread uses one year,
+/// no discounting and half the terminal expected loss on the fee leg
+/// for the layer from the supplied attachment to LGD.
 #[inline]
 pub fn evaluate_frey_mcneil_dependent_defaults_latent_variable_cdo<S: Real>(
     spec: &FreyMcNeilDependentDefaultsCdoSpec<S>,
 ) -> FreyMcNeilDependentDefaultsCdoMetrics<S> {
-    let p = spec
-        .marginal_default_probability
-        .max_val(S::from_f64(0.002))
-        .min_val(S::from_f64(0.50));
-    let rho = spec
-        .latent_factor_correlation
-        .max_val(S::from_f64(0.02))
-        .min_val(S::from_f64(0.90));
-    let eta = spec
-        .inverse_tail_degrees_of_freedom
-        .max_val(S::from_f64(0.001));
-    let k_att = spec
-        .senior_attachment_point
-        .max_val(S::from_f64(0.03))
-        .min_val(S::from_f64(0.50));
-    let lgd = spec
-        .loss_given_default
-        .max_val(S::from_f64(0.10))
-        .min_val(S::one());
-
-    let sqrt_rho = rho.sqrt();
-    let sqrt_1m_rho = (S::one() - rho).sqrt();
-    // Vasicek 99% quantile (z_0.99 = 2.326348):
-    let d_thresh = S::from_f64(-1.80) + S::from_f64(3.2) * (p - S::from_f64(0.03));
-    let z_99 = S::from_f64(2.326348);
-    let cond_arg = (d_thresh + sqrt_rho * z_99) / sqrt_1m_rho;
-    let gaussian_copula_tail_loss_quantile = lgd * cond_arg.norm_cdf();
-
-    // Student-t / variance-mixture tail dependence coefficient:
-    let tail_arg = -(((S::one() - rho) / (S::one() + rho)) / eta).sqrt();
-    let upper_tail_dependence_coefficient = S::from_f64(2.0) * tail_arg.norm_cdf();
-    let mixture_shock_multiplier = S::one() + S::from_f64(1.85) * eta * (S::one() + rho);
-    let mixture_copula_tail_loss_quantile = (gaussian_copula_tail_loss_quantile
-        * mixture_shock_multiplier)
-        .min_val(lgd * S::from_f64(0.95));
-
-    let excess = mixture_copula_tail_loss_quantile - k_att;
-    let smooth_excess = S::from_f64(0.5) * (excess + (excess * excess + S::from_f64(1e-4)).sqrt());
-    let senior_tranche_spread_bps = S::from_f64(10_000.0)
-        * (S::from_f64(0.12) * smooth_excess
-            + S::from_f64(0.04) * upper_tail_dependence_coefficient * lgd);
+    use super::lhp_and_base_corr::{student_layer, student_loss_99};
+    let p = spec.marginal_default_probability;
+    let rho = spec.latent_factor_correlation;
+    let eta = spec.inverse_tail_degrees_of_freedom;
+    let k = spec.senior_attachment_point;
+    let lgd = spec.loss_given_default;
+    let r = S::one() - lgd;
+    let end = lgd.max_val(k);
+    let gaussian = if rho.val() == 1. || p.val() == 0. || p.val() == 1. {
+        S::from_f64(f64::from(p.val() > 0.01))
+    } else if rho.val() == 0. {
+        p
+    } else {
+        ((inv_norm_cdf(p) + rho.sqrt() * inv_norm_cdf(0.99)) / (S::one() - rho).sqrt()).norm_cdf()
+    };
+    let gaussian_copula_tail_loss_quantile = lgd * gaussian;
+    let (tail, q, loss) = if eta.val() == 0. && !eta.has_nonzero_derivative_lanes() {
+        let loss = crate::try_gaussian_lhp_expected_tranche_loss_fraction(p, r, rho, k, end)
+            .unwrap_or_else(|_| S::from_f64(f64::NAN));
+        (S::from_f64(f64::from(rho.val() == 1.)), gaussian, loss)
+    } else {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let nu = S::one() / eta;
+            let tail =
+                ql_math::student_t_copula_tail(rho, nu).map_err(|_| crate::TrancheError::Domain)?;
+            let q = student_loss_99(p, rho, nu)?;
+            let loss = student_layer(p, r, rho, nu, k, end)?;
+            Ok::<_, crate::TrancheError>((tail, q, loss))
+        })
+        .unwrap_or_else(|_| {
+            let nan = S::from_f64(f64::NAN);
+            (nan, nan, nan)
+        })
+    };
 
     FreyMcNeilDependentDefaultsCdoMetrics {
-        upper_tail_dependence_coefficient,
+        upper_tail_dependence_coefficient: tail,
         gaussian_copula_tail_loss_quantile,
-        mixture_copula_tail_loss_quantile,
-        senior_tranche_spread_bps,
+        mixture_copula_tail_loss_quantile: lgd * q,
+        senior_tranche_spread_bps: loss * 10000. / (S::one() - loss * 0.5),
     }
 }

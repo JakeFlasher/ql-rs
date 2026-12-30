@@ -5,7 +5,8 @@ use crate::{
     DatedSwapIndexMarket, DatedSwaptionVolMatrix, SwapIndexError, SwaptionMatrixError,
     SwaptionVolQuery, SwaptionVolQuote,
 };
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
+use ql_math::scaled_math::mul_ratio;
 use ql_time::{BusinessDayConvention, Date, Period, TimeError};
 use ql_vol::OptionletModel;
 use thiserror::Error;
@@ -38,6 +39,33 @@ pub struct DatedSwaptionSmile<'a, T: Real = f64> {
     offsets: &'a [f64],
     vols: Vec<T>,
 }
+
+// Anchor each segment at the nearer mark, so an exact tiny upper mark
+// survives the subtraction of a much larger lower one. Keep the live slope.
+fn interpolate_offset<T: Real>(offsets: &[f64], m: T, value: impl Fn(usize) -> T) -> T {
+    let i = offsets
+        .partition_point(|k| *k <= m.val())
+        .saturating_sub(1)
+        .min(offsets.len() - 2);
+    let (a, b) = (offsets[i], offsets[i + 1]);
+    let j = if (m.val() - a).abs() <= (m.val() - b).abs() {
+        i
+    } else {
+        i + 1
+    };
+    let (gap, width) = if (b - a).is_finite() && (m.val() - offsets[j]).is_finite() {
+        (m - offsets[j], b - a)
+    } else {
+        (m * 0.5 - offsets[j] * 0.5, b * 0.5 - a * 0.5)
+    };
+    let change = value(i + 1) - value(i);
+    if (1e-60..=1e60).contains(&width) && (gap.val() == 0. || (gap.val() / width).is_normal()) {
+        change.mul_add(gap / width, value(j))
+    } else {
+        value(j) + mul_ratio(change, gap, T::from_f64(width))
+    }
+}
+
 impl<T: Real> DatedSwaptionSmile<'_, T> {
     pub fn annual_vols(&self) -> &[T] {
         &self.vols
@@ -45,20 +73,21 @@ impl<T: Real> DatedSwaptionSmile<'_, T> {
     /// Linear interpolation in strike (including linear wing extrapolation).
     /// Reject a negative result rather than returning zero volatility.
     pub fn quote(&self, strike: T) -> Result<SwaptionVolQuote<T>, SwaptionCubeError> {
-        let m = strike - self.atm_forward;
-        let i = self
-            .offsets
-            .partition_point(|k| *k <= m.val())
-            .saturating_sub(1)
-            .min(self.offsets.len() - 2);
-        let w = (m - self.offsets[i]) / (self.offsets[i + 1] - self.offsets[i]);
-        let volatility = (self.vols[i + 1] - self.vols[i]).mul_add(w, self.vols[i]);
-        if !m.all_lanes_finite() || !volatility.all_lanes_finite() || volatility.val() < 0. {
-            return Err(SwaptionCubeError::InvalidVolatility);
-        }
-        Ok(SwaptionVolQuote {
-            model: self.model,
-            volatility,
+        TapeScope::rollback_on_err(|| {
+            if let OptionletModel::ShiftedLognormal { shift } = self.model
+                && (!shift.all_lanes_finite() || shift.val() < 0.)
+            {
+                return Err(SwaptionCubeError::InvalidVolatility);
+            }
+            let m = strike - self.atm_forward;
+            let volatility = interpolate_offset(self.offsets, m, |i| self.vols[i]);
+            if !m.all_lanes_finite() || !volatility.all_lanes_finite() || volatility.val() < 0. {
+                return Err(SwaptionCubeError::InvalidVolatility);
+            }
+            Ok(SwaptionVolQuote {
+                model: self.model,
+                volatility,
+            })
         })
     }
 }
@@ -96,6 +125,9 @@ impl<T: Real> DatedSwaptionSmileCube<T> {
     }
     pub fn strike_offsets(&self) -> &[f64] {
         &self.offsets
+    }
+    pub(crate) fn node_spread(&self, i: usize, j: usize, offset: T) -> T {
+        interpolate_offset(&self.offsets, offset, |k| self.spreads[k][i][j])
     }
     pub fn atm_surface(&self) -> &DatedSwaptionVolMatrix<T> {
         &self.atm
@@ -135,29 +167,28 @@ impl<T: Real> DatedSwaptionSmileCube<T> {
         long: &DatedSwapIndexMarket<'_, T>,
         allow_extrapolation: bool,
     ) -> Result<DatedSwaptionSmile<'_, T>, SwaptionCubeError> {
-        let length = tenor_length(tenor)?;
-        let atm = self
-            .atm
-            .quote(exercise, length, T::zero(), allow_extrapolation)?;
-        let forward = self.market_forward(exercise, tenor, short, long)?;
-        let t = self
-            .atm
-            .clock()
-            .year_fraction(self.atm.reference_date(), exercise, None, None);
-        let cell = self.grid.cell(t, length, false);
-        let vols = self
-            .spreads
-            .iter()
-            .map(|z| atm.volatility + cell.interpolate(z))
-            .collect::<Vec<_>>();
-        if vols.iter().any(|v| !v.all_lanes_finite() || v.val() < 0.) {
-            return Err(SwaptionCubeError::InvalidVolatility);
-        }
-        Ok(DatedSwaptionSmile {
-            atm_forward: forward,
-            model: atm.model,
-            offsets: &self.offsets,
-            vols,
+        TapeScope::rollback_on_err(|| {
+            let length = tenor_length(tenor)?;
+            let t = self.atm.exercise_time(exercise, allow_extrapolation)?;
+            let atm = self
+                .atm
+                .quote_at_time(t, length, T::zero(), allow_extrapolation)?;
+            let forward = self.market_forward(exercise, tenor, short, long)?;
+            let cell = self.grid.cell(t, length, false);
+            let vols = self
+                .spreads
+                .iter()
+                .map(|z| atm.volatility + cell.interpolate(z))
+                .collect::<Vec<_>>();
+            if vols.iter().any(|v| !v.all_lanes_finite() || v.val() < 0.) {
+                return Err(SwaptionCubeError::InvalidVolatility);
+            }
+            Ok(DatedSwaptionSmile {
+                atm_forward: forward,
+                model: atm.model,
+                offsets: &self.offsets,
+                vols,
+            })
         })
     }
     /// QuantLib's time/length path reconstructs an option date by interpolating
@@ -172,45 +203,51 @@ impl<T: Real> DatedSwaptionSmileCube<T> {
         long: &DatedSwapIndexMarket<'_, T>,
         allow: bool,
     ) -> Result<SwaptionVolQuote<T>, SwaptionCubeError> {
-        let model = self.atm.quote_at_time(t, length, strike, allow)?.model;
-        let m = (12. * length).round();
-        if m < 1. || m > f64::from(i32::MAX) {
-            return Err(SwaptionCubeError::InvalidGrid);
-        }
-        let tenor = Period::Months(m as i32);
-        let i = self
-            .grid
-            .times
-            .partition_point(|v| *v < t)
-            .min(self.grid.times.len() - 1);
-        let (low, d0) = if i == 0 {
-            (0., self.atm.reference_date())
-        } else {
-            (self.grid.times[i - 1], self.grid.expiries[i - 1])
-        };
-        let d1 = self.grid.expiries[i];
-        let span = (i64::from(d1.days()) - i64::from(d0.days())) as f64;
-        let days = (span / (self.grid.times[i] - low))
-            .mul_add(t - low, f64::from(d0.days()))
-            .floor();
-        if days < f64::from(i32::MIN) || days > f64::from(i32::MAX) {
-            return Err(TimeError::OutOfRange.into());
-        }
-        let date = self
-            .family(tenor, short, long)?
-            .index
-            .fixing_calendar()
-            .try_adjust(
-                Date::from_days(days as i32),
-                BusinessDayConvention::Following,
-            )?;
-        let vol = self
-            .smile(date, tenor, short, long, true)?
-            .quote(strike)?
-            .volatility;
-        Ok(SwaptionVolQuote {
-            model,
-            volatility: vol,
+        TapeScope::rollback_on_err(|| {
+            let model = self.atm.quote_at_time(t, length, strike, allow)?.model;
+            let m = (12. * length).round();
+            if m < 1. || m > f64::from(i32::MAX) {
+                return Err(SwaptionCubeError::InvalidGrid);
+            }
+            let tenor = Period::Months(m as i32);
+            let i = self
+                .grid
+                .times
+                .partition_point(|v| *v < t)
+                .min(self.grid.times.len() - 1);
+            let (low, d0) = if i == 0 {
+                (0., self.atm.reference_date())
+            } else {
+                (self.grid.times[i - 1], self.grid.expiries[i - 1])
+            };
+            let d1 = self.grid.expiries[i];
+            let span = (i64::from(d1.days()) - i64::from(d0.days())) as f64;
+            let days = if t == self.grid.times[i] {
+                f64::from(d1.days())
+            } else {
+                (span / (self.grid.times[i] - low))
+                    .mul_add(t - low, f64::from(d0.days()))
+                    .floor()
+            };
+            if days < f64::from(i32::MIN) || days > f64::from(i32::MAX) {
+                return Err(TimeError::OutOfRange.into());
+            }
+            let date = self
+                .family(tenor, short, long)?
+                .index
+                .fixing_calendar()
+                .try_adjust(
+                    Date::from_days(days as i32),
+                    BusinessDayConvention::Following,
+                )?;
+            let vol = self
+                .smile(date, tenor, short, long, true)?
+                .quote(strike)?
+                .volatility;
+            Ok(SwaptionVolQuote {
+                model,
+                volatility: vol,
+            })
         })
     }
     pub fn quote_for_swaption(
@@ -220,15 +257,7 @@ impl<T: Real> DatedSwaptionSmileCube<T> {
         long: &DatedSwapIndexMarket<'_, T>,
         allow: bool,
     ) -> Result<SwaptionVolQuote<T>, SwaptionCubeError> {
-        if q.exercise < self.atm.reference_date()
-            || !allow && q.exercise > *self.atm.expiries().last().unwrap()
-        {
-            return Err(SwaptionMatrixError::OutOfRange.into());
-        }
-        let t = self
-            .atm
-            .clock()
-            .year_fraction(self.atm.reference_date(), q.exercise, None, None);
+        let t = self.atm.exercise_time(q.exercise, allow)?;
         self.quote_at_time(t, q.swap_length, q.strike, short, long, allow)
     }
 }

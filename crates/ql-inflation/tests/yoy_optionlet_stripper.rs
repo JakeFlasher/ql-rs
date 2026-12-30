@@ -918,3 +918,880 @@ fn eu_hicp_thirty_year_cap_floor_grids_spline_surface_and_sloped_stripper_repric
         fwd_fn,
     );
 }
+#[test]
+fn yoy_stripper_retains_zero_atm_right_risk_and_base_clock() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let start = d(2025, 6, 15);
+    let maturity = d(2026, 6, 15);
+    let idx = MonthlyCpiIndex::uk_rpi();
+    let hist = MonthlyYoyHistory::empty(&idx);
+    let dc = DayCounter::Act365Fixed;
+    let vol_dc = DayCounter::Act360IncludeLast;
+    let disc = FlatForwardCurve::new(start, c(-0.02));
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let sched = ScheduleBuilder::new(start, maturity, Period::Years(1), cal.clone())
+        .convention(B::Unadjusted)
+        .try_build()
+        .unwrap();
+    let leg = YoyStripLegSpec {
+        index: YoySwapIndex::Quoted(idx.clone()),
+        yoy_tenor: Period::Years(1),
+        yoy_clock: dc.clone(),
+        yoy_payment: SwapPayment {
+            calendar: &cal,
+            convention: B::Unadjusted,
+            lag_business_days: 0,
+        },
+        observation_lag_months: 2,
+        interpolation: CpiInterpolation::Flat,
+    };
+    let base = yoy_vol_base_date(start, 2, CpiInterpolation::Flat).unwrap();
+    let t: f64 = 366. / 360.;
+    let alpha = 1. - 0.1 * t;
+    let k = 0.02;
+    let discounted_vega = 0.02_f64.exp() * (t / std::f64::consts::TAU).sqrt();
+    let other_lag = YoyCapFloorTermPriceSurface::new(
+        YoyTermPriceBasis {
+            reference_date: start,
+            index: idx.clone(),
+            lag_months: 3,
+            interpolation: CpiInterpolation::Flat,
+            clock: dc.clone(),
+        },
+        vec![YoyTermPriceSlice {
+            maturity,
+            annuity: c(0.02_f64.exp()),
+            atm_swap_rate: Some(c(k)),
+            quotes: vec![YoyTermPriceQuote {
+                annual_strike: k,
+                is_cap: true,
+                unit_price: c(0.01),
+            }],
+        }],
+        YoyPriceInterpolation::Bilinear,
+        YoyPriceWings::Bounded,
+    )
+    .unwrap();
+    assert!(matches!(
+        YoyOptionletStripper::strip_surface(
+            &other_lag,
+            std::slice::from_ref(&sched),
+            &leg,
+            start,
+            YoyHistory::Quoted(&hist),
+            &disc,
+            &dc,
+            SwapValuationDates::at(start),
+            YoyVolModel::Bachelier,
+            base,
+            &vol_dc,
+            |_| Ok(c(k)),
+            None,
+            YoyOptionletStripperConfig::default(),
+        ),
+        Err(YoyOptionletStripError::InvalidConfig)
+    ));
+    for sigma in [0., 1e-24, 0.015] {
+        let quote = D::variable(sigma * discounted_vega, 0);
+        let surface = YoyOptionletStripper::strip_term_quotes(
+            &[maturity],
+            std::slice::from_ref(&sched),
+            &leg,
+            &[(k, vec![(true, quote)])],
+            start,
+            YoyHistory::Quoted(&hist),
+            &disc,
+            &dc,
+            SwapValuationDates::at(start),
+            YoyVolModel::Bachelier,
+            base,
+            &vol_dc,
+            |_| Ok(c(k)),
+            None,
+            YoyOptionletStripperConfig {
+                initial_slope: 0.1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let value = surface.nodes_for_strike(0).unwrap()[1].volatility;
+        near(value.val, sigma, 1e-12 * sigma);
+        near(value.d1[0], 1. / discounted_vega, 1e-12);
+        near(value.d2[0][0], 0., 1e-10);
+        let at_base = surface.volatility(base, c(k)).unwrap();
+        near(at_base.val, alpha * sigma, 1e-12 * sigma);
+        near(at_base.d1[0], alpha / discounted_vega, 1e-12);
+    }
+}
+
+#[test]
+fn yoy_term_surface_arbitrage_checks_are_relative_to_annuity() {
+    let today = d(2025, 1, 1);
+    let basis = YoyTermPriceBasis {
+        reference_date: today,
+        index: MonthlyCpiIndex::uk_rpi(),
+        lag_months: 3,
+        interpolation: CpiInterpolation::Flat,
+        clock: DayCounter::Act365Fixed,
+    };
+    let almost_minus_one = (-1_f64).next_up();
+    for (annuity, forward, annual_strike, is_cap, unit_price) in [
+        (1., 0.03, 0.02, true, 0.),
+        (1e-18, 0.03, 0.02, true, 0.),
+        (1., 0.03, almost_minus_one, false, 1e-14),
+        (1., almost_minus_one, 0.03, true, 1e-14),
+    ] {
+        let result = YoyCapFloorTermPriceSurface::new(
+            basis.clone(),
+            vec![YoyTermPriceSlice {
+                maturity: d(2026, 1, 1),
+                annuity,
+                atm_swap_rate: Some(forward),
+                quotes: vec![YoyTermPriceQuote {
+                    annual_strike,
+                    is_cap,
+                    unit_price,
+                }],
+            }],
+            YoyPriceInterpolation::Bilinear,
+            YoyPriceWings::Bounded,
+        );
+        assert!(matches!(result, Err(YoyTermPriceError::StaticArbitrage)));
+    }
+}
+fn yoy_basis() -> YoyTermPriceBasis {
+    YoyTermPriceBasis {
+        reference_date: d(2025, 1, 1),
+        index: MonthlyCpiIndex::uk_rpi(),
+        lag_months: 2,
+        interpolation: CpiInterpolation::Flat,
+        clock: DayCounter::Act365Fixed,
+    }
+}
+
+fn disjoint_yoy_atm<T: Real>(q: T) -> Result<T, YoyTermPriceError> {
+    let c = T::from_f64;
+    let maturity = d(2026, 1, 1);
+    let quotes = [
+        (false, 0., c(0.001)),
+        (false, 0.01, c(0.003)),
+        (true, 0.03, c(0.003)),
+        (true, 0.04, q),
+    ]
+    .map(|(is_cap, annual_strike, unit_price)| YoyTermPriceQuote {
+        is_cap,
+        annual_strike,
+        unit_price,
+    });
+    let surface = YoyCapFloorTermPriceSurface::new(
+        yoy_basis(),
+        vec![YoyTermPriceSlice {
+            maturity,
+            annuity: c(1.),
+            atm_swap_rate: None,
+            quotes: quotes.to_vec(),
+        }],
+        YoyPriceInterpolation::Bilinear,
+        YoyPriceWings::Bounded,
+    )?;
+    surface.atm_yoy_swap_rate(maturity)
+}
+
+#[test]
+fn nested_yoy_atm_risk_matches_the_end_secant_intersection() {
+    use ql_ad::{Jet1, TapeScope};
+
+    // S(q) = 0.03 - 0.004 / (0.2 - (q - 0.003)/0.01).
+    let s = disjoint_yoy_atm(Jet1::<Dual2<1>>::variable(Dual2::variable(0.001, 0))).unwrap();
+    near(s.val(), 0.02, 1e-14);
+    near(s.dv.val, -2.5, 1e-12);
+    near(s.dv.d1[0], -1250., 1e-10);
+    near(s.dv.d2[0][0], -937500., 1e-8);
+
+    let _guard = TapeScope::guard();
+    let (price, parallel) = TapeScope::with_active(|t| (t.input(0.001), t.input(0.005)));
+    let atm = disjoint_yoy_atm(price).unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        disjoint_yoy_atm(parallel),
+        Err(YoyTermPriceError::Parity)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    near(TapeScope::gradient_from(atm).gradient(price), -2.5, 1e-12);
+}
+
+#[test]
+fn off_grid_yoy_swap_rate_and_cap_floor_parity_use_the_same_annuity() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let quote = |y, a, r: D| YoyTermPriceSlice {
+        maturity: d(y, 1, 1),
+        annuity: c(a),
+        atm_swap_rate: Some(r),
+        quotes: vec![YoyTermPriceQuote {
+            annual_strike: 0.02,
+            is_cap: true,
+            unit_price: (r - 0.02).max_val(D::zero()) * a,
+        }],
+    };
+    let mid = d(2027, 1, 1);
+    for mode in [
+        YoyPriceInterpolation::Bilinear,
+        YoyPriceInterpolation::Spline,
+    ] {
+        let q = vec![
+            quote(2026, 1., c(0.01)),
+            quote(2028, 3., D::variable(0.03, 0)),
+        ];
+        let s =
+            YoyCapFloorTermPriceSurface::new(yoy_basis(), q, mode, YoyPriceWings::Bounded).unwrap();
+        let pv = s.unit_prices(mid, c(0.02)).unwrap();
+        let r = s.atm_yoy_swap_rate(mid).unwrap();
+        near(r.val, 0.025, 1e-15);
+        near(r.d1[0], 0.75, 1e-15);
+        near(pv.atm_swap_rate.val, r.val, 1e-15);
+        near(pv.atm_swap_rate.d1[0], r.d1[0], 1e-15);
+        near((pv.cap - pv.floor).val, 2. * (r.val - 0.02), 1e-15);
+    }
+}
+#[test]
+fn distinct_yoy_strikes_are_preserved_and_bounded_queries_are_exact() {
+    let maturity = d(2026, 1, 1);
+    let k = 0.02_f64;
+    let make = |ks: Vec<f64>| {
+        YoyCapFloorTermPriceSurface::new(
+            yoy_basis(),
+            vec![YoyTermPriceSlice {
+                maturity,
+                annuity: 1.,
+                atm_swap_rate: Some(0.019),
+                quotes: ks
+                    .into_iter()
+                    .map(|annual_strike| YoyTermPriceQuote {
+                        annual_strike,
+                        is_cap: true,
+                        unit_price: 0.,
+                    })
+                    .collect(),
+            }],
+            YoyPriceInterpolation::Bilinear,
+            YoyPriceWings::Bounded,
+        )
+        .unwrap()
+    };
+    let two = make(vec![k, k.next_up()]);
+    assert_eq!(two.strikes(), &[k, k.next_up()]);
+    assert!(matches!(
+        make(vec![k]).unit_prices(maturity, k.next_up()),
+        Err(YoyTermPriceError::OutsideDomain)
+    ));
+}
+#[test]
+fn large_yoy_annuity_cancels_before_pricing_or_returns_a_typed_error() {
+    for mode in [
+        YoyPriceInterpolation::Bilinear,
+        YoyPriceInterpolation::Spline,
+    ] {
+        let q = [2026, 2028, 2030].map(|y| YoyTermPriceSlice {
+            maturity: d(y, 1, 1),
+            annuity: 1e308,
+            atm_swap_rate: Some(3.),
+            quotes: [3., 3.01]
+                .map(|annual_strike| YoyTermPriceQuote {
+                    annual_strike,
+                    is_cap: true,
+                    unit_price: 0.,
+                })
+                .to_vec(),
+        });
+        let s = YoyCapFloorTermPriceSurface::new(
+            yoy_basis(),
+            q.to_vec(),
+            mode,
+            YoyPriceWings::LinearToIntrinsic,
+        )
+        .unwrap();
+        let p = s.unit_prices(d(2027, 1, 1), 3.).unwrap();
+        near(p.atm_swap_rate, 3., 1e-14);
+        assert_eq!((p.cap, p.floor), (0., 0.));
+        assert!(s.unit_prices(d(2026, 1, 1), 1e308).is_err());
+    }
+}
+#[test]
+fn yoy_strip_accepts_a_zero_business_time_coupon_before_a_live_pillar() {
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let today = d(2025, 8, 30);
+    let mat = d(2026, 11, 15);
+    let vol_dc = DayCounter::Business252(cal.clone());
+    let dc = DayCounter::Act365Fixed;
+    let idx = MonthlyCpiIndex::uk_rpi();
+    let history = MonthlyYoyHistory::empty(&idx);
+    let disc = FlatForwardCurve::new(today, 0.);
+    let sched = ScheduleBuilder::new(d(2024, 11, 15), mat, Period::Years(1), cal.clone())
+        .convention(B::Unadjusted)
+        .termination_convention(B::Unadjusted)
+        .try_build()
+        .unwrap();
+    let spec = YoyStripLegSpec {
+        index: YoySwapIndex::Quoted(idx.clone()),
+        yoy_tenor: Period::Years(1),
+        yoy_clock: dc.clone(),
+        yoy_payment: SwapPayment {
+            calendar: &cal,
+            convention: B::Unadjusted,
+            lag_business_days: 0,
+        },
+        observation_lag_months: 2,
+        interpolation: CpiInterpolation::Flat,
+    };
+    let expiry = vol_dc.year_fraction(today, d(2026, 9, 1), None, None);
+    assert_eq!(vol_dc.year_fraction(today, d(2025, 9, 1), None, None), 0.);
+    let k = 0.02;
+    let q = 0.1 * (expiry / std::f64::consts::TAU).sqrt();
+    let surface = YoyOptionletStripper::strip_term_quotes(
+        &[mat],
+        std::slice::from_ref(&sched),
+        &spec,
+        &[(k, vec![(true, q)])],
+        today,
+        YoyHistory::Quoted(&history),
+        &disc,
+        &dc,
+        SwapValuationDates::at(today),
+        YoyVolModel::Bachelier,
+        today,
+        &vol_dc,
+        |_| Ok(k),
+        None,
+        YoyOptionletStripperConfig::default(),
+    )
+    .unwrap();
+    near(
+        surface.nodes_for_strike(0).unwrap()[1].volatility,
+        0.1,
+        1e-14,
+    );
+    assert!(surface.volatility(d(2026, 9, 1), k.next_up()).is_err());
+}
+#[test]
+fn out_of_range_lags_fail_consistently_for_linear_and_flat_terms() {
+    for mode in [CpiInterpolation::Flat, CpiInterpolation::Linear] {
+        assert!(yoy_vol_base_date(d(2025, 1, 1), i32::MAX as u32, mode).is_err());
+        assert!(cpi_vol_observation_date(d(2025, 1, 1), i32::MAX as u32, mode).is_err());
+    }
+    assert_eq!(
+        yoy_vol_base_date(d(2024, 3, 31), 1, CpiInterpolation::Linear).unwrap(),
+        d(2024, 2, 29)
+    );
+}
+fn strip_one_year_normal_caplet<T: Real>(k: f64, premium: T) -> T {
+    strip_flat_term(
+        d(2026, 1, 1),
+        T::zero(),
+        k,
+        true,
+        premium,
+        YoyVolModel::Bachelier,
+        T::zero(),
+    )
+    .unwrap()
+}
+
+fn strip_flat_term<T: Real>(
+    mat: Date,
+    forward: T,
+    k: f64,
+    cap: bool,
+    premium: T,
+    model: YoyVolModel<T>,
+    rate: T,
+) -> Result<T, YoyOptionletStripError> {
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let today = d(2025, 1, 1);
+
+    let dc = DayCounter::Act365Fixed;
+    let idx = MonthlyCpiIndex::uk_rpi();
+    let history = MonthlyYoyHistory::empty(&idx);
+    let disc = FlatForwardCurve::new(today, rate);
+    let sched = ScheduleBuilder::new(today, mat, Period::Years(1), cal.clone())
+        .convention(B::Unadjusted)
+        .termination_convention(B::Following)
+        .try_build()
+        .unwrap();
+    let spec = YoyStripLegSpec {
+        index: YoySwapIndex::Quoted(idx.clone()),
+        yoy_tenor: Period::Years(1),
+        yoy_clock: dc.clone(),
+        yoy_payment: SwapPayment {
+            calendar: &cal,
+            convention: B::Unadjusted,
+            lag_business_days: 0,
+        },
+        observation_lag_months: 2,
+        interpolation: CpiInterpolation::Flat,
+    };
+    let s = YoyOptionletStripper::strip_term_quotes(
+        &[mat],
+        std::slice::from_ref(&sched),
+        &spec,
+        &[(k, vec![(cap, premium)])],
+        today,
+        YoyHistory::Quoted(&history),
+        &disc,
+        &dc,
+        SwapValuationDates::at(today),
+        model,
+        d(2024, 11, 1),
+        &dc,
+        |_| Ok(forward),
+        None,
+        YoyOptionletStripperConfig::default(),
+    )?;
+    Ok(s.nodes_for_strike(0).unwrap()[1].volatility)
+}
+
+#[test]
+fn tiny_yoy_otm_premium_identifies_the_whole_optionlet_volatility() {
+    for k in [1e-14, 1e-20, 1e-100, 1e-260] {
+        let q = k * 0.004245351308414819;
+        near(strip_one_year_normal_caplet(k, q) / k, 0.5, 1e-13);
+    }
+}
+
+#[test]
+fn nested_yoy_stripped_volatility_matches_inverse_bachelier_risk() {
+    let q = ql_ad::Jet1::<Dual2<1>>::variable(Dual2::variable(0.02 * 0.004245351308414819, 0));
+    let v = strip_one_year_normal_caplet(0.02, q);
+    // At K = 2σ the premium derivatives are φ(2) times 1, 4/σ and 4/σ².
+    let vega = Real::norm_pdf(2.);
+    near(v.val(), 0.01, 1e-14);
+    near(v.dv.val * vega, 1., 1e-12);
+    near(v.dv.d1[0] * 0.01 * vega.powi(2), -4., 1e-12);
+    near(v.dv.d2[0][0] * 0.01_f64.powi(2) * vega.powi(3), 44., 1e-11);
+}
+
+#[test]
+fn positive_flat_wing_quotes_require_an_impossible_yoy_distribution() {
+    // A positive put (call) implies positive probability below (above)
+    // that strike, so the adjacent outside-tail secant cannot be flat.
+    for cap in [false, true] {
+        let ks = if cap { [0.05, 0.10] } else { [-0.10, -0.05] };
+        let q = YoyTermPriceSlice {
+            maturity: d(2026, 1, 1),
+            annuity: 1.,
+            atm_swap_rate: Some(0.),
+            quotes: ks
+                .map(|annual_strike| YoyTermPriceQuote {
+                    annual_strike,
+                    is_cap: cap,
+                    unit_price: 0.01,
+                })
+                .to_vec(),
+        };
+        let res = YoyCapFloorTermPriceSurface::new(
+            yoy_basis(),
+            vec![q],
+            YoyPriceInterpolation::Bilinear,
+            YoyPriceWings::Bounded,
+        );
+        assert!(matches!(res, Err(YoyTermPriceError::StaticArbitrage)));
+    }
+}
+
+#[test]
+fn yoy_strip_requires_matching_maturity_annuity_and_forward_and_restores_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard();
+    let t = TapeVar::<f64>::from_f64;
+    let basis = yoy_basis();
+    let start = basis.reference_date;
+    let mat = d(2026, 1, 1);
+    let idx = basis.index.clone();
+    let hist = MonthlyYoyHistory::empty(&idx);
+    let dc = &basis.clock;
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let sched = ScheduleBuilder::new(start, mat, Period::Years(1), cal.clone())
+        .convention(B::Unadjusted)
+        .termination_convention(B::Unadjusted)
+        .try_build()
+        .unwrap();
+    let spec = YoyStripLegSpec {
+        index: YoySwapIndex::Quoted(idx.clone()),
+        yoy_tenor: Period::Years(1),
+        yoy_clock: dc.clone(),
+        yoy_payment: SwapPayment {
+            calendar: &cal,
+            convention: B::Unadjusted,
+            lag_business_days: 0,
+        },
+        observation_lag_months: 2,
+        interpolation: CpiInterpolation::Flat,
+    };
+    let input = |v| TapeScope::with_active(|t| t.input(v));
+    let rate = input(0.);
+    let disc = FlatForwardCurve::new(start, rate);
+    let active = input(0.005);
+    let redundant_floor = input(0.005);
+    for (maturity, annuity, forward, strike, side) in [
+        (d(2027, 1, 1), 1., 0.02, 0.02, None),
+        (mat, 2., 0.02, 0.02, None),
+        (mat, 1., 0.01, 0.02, None),
+        (mat, 1., 0.02, 0.02, None),
+        (mat, 1., 0.02, 0.018, Some(true)),
+        (mat, 1., 0.02, 0.022, Some(false)),
+        (mat, 1., 0.02, 0.02, Some(false)),
+    ] {
+        let f = input(forward);
+        let surface = YoyCapFloorTermPriceSurface::new(
+            basis.clone(),
+            vec![YoyTermPriceSlice {
+                maturity,
+                annuity: t(annuity),
+                atm_swap_rate: Some(t(0.02)),
+                quotes: [true, false]
+                    .into_iter()
+                    .filter(|&call| side.is_none_or(|s| s == call))
+                    .map(|is_cap| YoyTermPriceQuote {
+                        annual_strike: strike,
+                        is_cap,
+                        unit_price: if side.is_none() && !is_cap {
+                            redundant_floor
+                        } else {
+                            active
+                        },
+                    })
+                    .collect(),
+            }],
+            YoyPriceInterpolation::Bilinear,
+            YoyPriceWings::Bounded,
+        )
+        .unwrap();
+        let size = TapeScope::with_active(|t| t.len());
+        let stripped = YoyOptionletStripper::strip_surface(
+            &surface,
+            std::slice::from_ref(&sched),
+            &spec,
+            start,
+            YoyHistory::Quoted(&hist),
+            &disc,
+            dc,
+            SwapValuationDates::at(start),
+            YoyVolModel::Bachelier,
+            d(2024, 11, 1),
+            dc,
+            |_| Ok(f),
+            None,
+            YoyOptionletStripperConfig::default(),
+        );
+        if (maturity, annuity, forward) == (mat, 1., 0.02) {
+            let v = stripped.unwrap().nodes_for_strike(0).unwrap()[1].volatility;
+            if side.is_none() {
+                near(v.val(), 0.005 * std::f64::consts::TAU.sqrt(), 1e-14);
+                near(
+                    TapeScope::gradient_from(v).gradient(active),
+                    std::f64::consts::TAU.sqrt(),
+                    1e-13,
+                );
+            }
+            // Reprice exactly the supplied side, with the par level held
+            // in a separate market coordinate from the forecast.
+            let mark = (-rate).exp()
+                * YoyVolModel::Bachelier
+                    .unit_price(f, t(strike), 1., v, side.unwrap_or(true))
+                    .unwrap();
+            near(mark.val(), active.val(), 1e-14);
+            let grad = TapeScope::gradient_from(mark);
+            near(grad.gradient(active), 1., 1e-13);
+            for axis in [rate, f, redundant_floor] {
+                near(grad.gradient(axis), 0., 1e-13);
+            }
+        } else {
+            assert!(matches!(
+                stripped,
+                Err(YoyOptionletStripError::InvalidConfig)
+            ));
+            assert_eq!(size, TapeScope::with_active(|t| t.len()));
+        }
+    }
+}
+
+#[test]
+fn finite_yoy_time_values_are_not_replaced_by_zero_or_an_artificial_volatility_cap() {
+    let q = 0.1_f64 + 1e-15;
+    let sigma = strip_one_year_normal_caplet(-0.1, q);
+    let actual = YoyVolModel::Bachelier
+        .unit_price(0., -0.1, 1., sigma, false)
+        .unwrap();
+    near(actual / (q - 0.1), 1., 1e-13);
+    for cash in [20., 1e80] {
+        let vol = strip_one_year_normal_caplet(0., Dual2::<1>::variable(cash, 0));
+        near(vol.val / cash, std::f64::consts::TAU.sqrt(), 1e-13);
+        near(vol.d1[0], std::f64::consts::TAU.sqrt(), 1e-13);
+        assert_eq!(vol.d2[0][0], 0.);
+    }
+}
+
+#[test]
+fn yoy_strike_spline_preserves_positive_digital_and_butterfly_values() {
+    let maturity = d(2026, 1, 1);
+    let knots = [(0., 0.03), (0.02, 0.015), (0.04, 0.013), (0.06, 0.012)];
+    let build = |knots: &[(f64, f64)]| {
+        let quotes = knots
+            .iter()
+            .copied()
+            .map(|(annual_strike, unit_price)| YoyTermPriceQuote {
+                annual_strike,
+                is_cap: true,
+                unit_price,
+            })
+            .collect();
+        YoyCapFloorTermPriceSurface::new(
+            yoy_basis(),
+            vec![YoyTermPriceSlice {
+                maturity,
+                annuity: 1.,
+                atm_swap_rate: Some(0.02),
+                quotes,
+            }],
+            YoyPriceInterpolation::Spline,
+            YoyPriceWings::LinearToIntrinsic,
+        )
+        .unwrap()
+    };
+    // At a zero wing premium the outer derivative is intrinsic. An
+    // admissible natural segment can stay cubic up to that boundary.
+    let smooth = build(&[(0., 0.02), (0.02, 0.005), (0.04, 0.)]);
+    near(smooth.cap_price(maturity, 0.01).unwrap(), 0.0115625, 1e-16);
+    let s = build(&knots);
+    for (k, c) in knots {
+        near(s.cap_price(maturity, k).unwrap(), c, 1e-16);
+    }
+    let mut prev = -1.;
+    for i in -39..=360 {
+        let k = f64::from(i) * 0.001;
+        let price = s.unit_prices(maturity, k).unwrap();
+        let a = s.cap_price(maturity, k - 0.001).unwrap();
+        near(price.cap - price.floor, 0.02 - k, 1e-16);
+        let slope = (price.cap - a) / 0.001;
+        assert!(
+            slope >= prev - 1e-12 && slope <= 1e-12,
+            "{k}: {prev} to {slope}"
+        );
+        prev = slope;
+    }
+}
+
+#[test]
+fn spline_time_weights_preserve_butterflies_and_leave_admissible_cells_cubic() {
+    type D = Dual2<1>;
+    let c = D::from_f64;
+    let slices = [1, 2, 3].map(|i| {
+        let a = f64::from(i);
+        let mid = if i < 3 {
+            c(0.02 * a)
+        } else {
+            D::variable(0.045, 0)
+        };
+        YoyTermPriceSlice {
+            maturity: d(2025 + i, 1, 1),
+            annuity: c(a),
+            atm_swap_rate: Some(c(0.02)),
+            quotes: [(0., c(0.03 * a)), (0.02, mid), (0.04, c(0.01 * a))]
+                .map(|(annual_strike, unit_price)| YoyTermPriceQuote {
+                    annual_strike,
+                    is_cap: true,
+                    unit_price,
+                })
+                .to_vec(),
+        }
+    });
+    for wings in [YoyPriceWings::Bounded, YoyPriceWings::LinearToIntrinsic] {
+        let surface = YoyCapFloorTermPriceSurface::new(
+            yoy_basis(),
+            slices.to_vec(),
+            YoyPriceInterpolation::Spline,
+            wings,
+        )
+        .unwrap();
+        let cap = |m, k| surface.cap_price(m, c(k)).unwrap();
+        let early = d(2026, 7, 1);
+        let [a, b, e] = [0., 0.02, 0.04].map(|k| cap(early, k));
+        // The first two slices have zero curvature. A negative weight on
+        // the third would yield a negative butterfly here.
+        near((a + e - 2. * b).val, 0., 1e-16);
+        near(b.d1[0], 0., 1e-16);
+        // The next interval has a positive butterfly. Natural cubic
+        // second derivative on the shared maturity knot is -0.0225.
+        let w = 181_f64 / 365.;
+        let mid = cap(d(2027, 7, 1), 0.02);
+        let z = 1. - w;
+        near(
+            mid.val,
+            0.04 + 0.005 * w + (z - z.powi(3)) * 0.0225 / 6.,
+            1e-15,
+        );
+        near(mid.d1[0], w - (z - z.powi(3)) / 4., 1e-14);
+        if wings == YoyPriceWings::Bounded {
+            let quarter = cap(d(2028, 1, 1), 0.01);
+            near(quarter.val, 0.0675 - 0.045 / 16., 1e-15);
+            near(quarter.d1[0], 0.5 + 3. / 16., 1e-14);
+        }
+    }
+}
+
+#[test]
+fn discounted_normal_and_black_quotes_retain_their_units_and_derivatives() {
+    type D = Dual2<1>;
+    let c = D::from_f64;
+    let sigma = 0.1_f64;
+    for model in [
+        YoyVolModel::Bachelier,
+        YoyVolModel::Black,
+        YoyVolModel::unit_displaced_black(),
+    ] {
+        let (price, vega, curve) = if model == YoyVolModel::Bachelier {
+            (sigma * 0_f64.norm_pdf(), 0_f64.norm_pdf(), 0.)
+        } else {
+            let f = if model == YoyVolModel::Black {
+                0.02
+            } else {
+                1.02
+            };
+            (
+                f * (2. * (sigma / 2.).norm_cdf() - 1.),
+                f * (sigma / 2.).norm_pdf(),
+                sigma / 4.,
+            )
+        };
+        for r in [-180_f64, 0., 180.] {
+            for cap in [true, false] {
+                let target = D::variable(price, 0) * (-r).exp();
+                let iv = strip_flat_term(d(2026, 1, 1), c(0.02), 0.02, cap, target, model, c(r))
+                    .unwrap();
+                near(iv.val, sigma, 1e-13);
+                near(iv.d1[0] * vega, 1., 1e-12);
+                near(iv.d2[0][0] * vega * vega, curve, 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn shifted_yoy_cash_reprices_each_side_at_the_displayed_price_limit() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let mat = d(2026, 1, 1);
+    // 130-digit inversions using the unrounded shifted inputs at expiry.
+    for (a, b, shift, sigma, dq) in [
+        (
+            0.02_f64,
+            0.02,
+            1.,
+            16.443346064980105,
+            1.1715331054401265e15,
+        ),
+        (1.3, 0.2, 0.5, 16.446416357687507, 1.079860170216516e15),
+        (0.2, 1.3, 0.5, 16.515255813976417, 1.4339756938753045e15),
+    ] {
+        for (f, k, call) in [(a, b, true), (b, a, false)] {
+            let solve = |cash| {
+                strip_flat_term(
+                    mat,
+                    c(f),
+                    k,
+                    call,
+                    cash,
+                    YoyVolModel::ShiftedBlack { shift: c(shift) },
+                    c(0.),
+                )
+            };
+            let bound = a + shift;
+            let v = solve(D::variable(bound.next_down(), 0)).unwrap();
+            near(v.val, sigma, 1e-12);
+            near(v.d1[0] / dq, 1., 1e-11);
+            assert!(matches!(
+                solve(c(bound)),
+                Err(YoyOptionletStripError::PriceAboveBound { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn sparse_black_tail_and_singular_optionlets_are_checked() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard();
+    let c = TapeVar::from_f64;
+    let input = |x| TapeScope::with_active(|t| t.input(x));
+    let state = || TapeScope::with_active(|t| (t.len(), t.mark()));
+    let mat = d(2027, 1, 1);
+    // For one- and two-year ATM caplets the shortfall from 2F equals
+    // F [erfc(sigma / sqrt(8)) + erfc(sigma / 2)]. The displaced
+    // level in the cash equation is 1 + binary64(0.02) at 130 digits.
+    // The displayed limit still uses the rounded sum.
+    for (model, f, sigma) in [
+        (YoyVolModel::Black, 0.02_f64, 16.311552180011383),
+        (YoyVolModel::unit_displaced_black(), 1.02, 16.27629758965659),
+    ] {
+        let q = input((2. * f).next_down());
+        let iv = strip_flat_term(mat, c(0.02), 0.02, true, q, model, c(0.)).unwrap();
+        near(iv.val(), sigma, 1e-13);
+        let rt = 2_f64.sqrt();
+        let vega = f * ((sigma / 2.).norm_pdf() + rt * (sigma / rt).norm_pdf());
+        near(TapeScope::gradient_from(iv).gradient(q) * vega, 1., 1e-12);
+        let bound = input(2. * f);
+        TapeScope::set_mark();
+        let before = state();
+        assert!(matches!(
+            strip_flat_term(mat, c(0.02), 0.02, true, bound, model, c(0.)),
+            Err(YoyOptionletStripError::PriceAboveBound { .. })
+        ));
+        assert_eq!(state(), before);
+    }
+    // A one-year ITM quote needs the same check in its original units.
+    let bound = 1.1_f64;
+    for (f, k, call) in [(bound, 0.2, true), (0.2, bound, false)] {
+        let solve = |p| strip_flat_term(d(2026, 1, 1), f, k, call, p, YoyVolModel::Black, 0.);
+        near(solve(bound.next_down()).unwrap(), 16.234970031338264, 1e-13);
+        assert!(matches!(
+            solve(bound),
+            Err(YoyOptionletStripError::PriceAboveBound { .. })
+        ));
+    }
+    let zero = input(0.);
+    let before = state();
+    for model in [YoyVolModel::Bachelier, YoyVolModel::unit_displaced_black()] {
+        assert!(matches!(
+            strip_flat_term(mat, c(0.), 0.02, true, zero, model, c(0.)),
+            Err(YoyOptionletStripError::NoConvergence { .. })
+        ));
+        assert_eq!(state(), before);
+    }
+    assert!(matches!(
+        strip_flat_term(mat, c(0.02), 0., true, c(0.04), YoyVolModel::Black, c(0.)),
+        Err(YoyOptionletStripError::Optionlet(
+            ql_vol::OptionletError::NotIdentified
+        ))
+    ));
+    assert_eq!(state(), before);
+}
+
+#[test]
+fn raw_maturity_can_roll_differently_from_regular_coupon_dates() {
+    let sigma = 0.1;
+    // Saturday December 27 rolls to Monday. The coupon accrues 362
+    // days from Jan 1, but the lagged October observation has 334 days.
+    let price = sigma * (334. / 365. / std::f64::consts::TAU).sqrt() * (362. / 365.);
+    let got = strip_flat_term(
+        d(2025, 12, 27),
+        0.,
+        0.,
+        true,
+        price,
+        YoyVolModel::Bachelier,
+        0.,
+    )
+    .unwrap();
+    near(got, sigma, 1e-14);
+}

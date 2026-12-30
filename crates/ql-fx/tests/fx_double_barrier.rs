@@ -24,6 +24,21 @@ fn relative(x: f64, y: f64, t: f64) {
 }
 
 #[test]
+fn touched_option_preserves_a_representable_prepaid_forward() {
+    let v = FxDoubleBarrier {
+        spot: 1e-200,
+        domestic_df: 1e-200,
+        foreign_df: 1e200,
+        previously_touched: true,
+        ..regular()
+    }
+    .price()
+    .unwrap();
+    near(v.knock_out, 0., 0.);
+    near(v.knock_in, 1., 5e-16);
+}
+
+#[test]
 fn two_wall_terminal_vanilla_and_cash_match_compiled_quantlib_and_analytic_greeks() {
     let p = regular();
     let kind = p.price().unwrap();
@@ -296,4 +311,142 @@ fn fx_double_barrier_rolls_back_tape_on_err() {
     assert_eq!(res, Err(FxDoubleBarrierError::Numerical));
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
+}
+
+#[test]
+fn double_barrier_at_the_quoted_forward_retains_tiny_volatility_and_its_risk() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let f = ql_fx::fx_forward_rate(1.11, 0.95, 0.98);
+    for side in [Call, Put] {
+        let v = J::variable(1e-8, 0);
+        let x = FxDoubleBarrier {
+            side,
+            spot: c(1.11),
+            strike: c(f),
+            lower: c(0.7),
+            upper: c(1.6),
+            time: 1.,
+            domestic_df: c(0.95),
+            foreign_df: c(0.98),
+            volatility: v,
+            previously_touched: false,
+        }
+        .price()
+        .unwrap();
+        let vanilla = ql_vol::black76_price(c(f), c(f), v, c(1.), c(0.95), side == Call);
+        assert_eq!(
+            (x.knock_out + x.knock_in).into_parts(),
+            vanilla.into_parts()
+        );
+        relative(
+            x.knock_out.d1[0],
+            0.95 * f / (2. * std::f64::consts::PI).sqrt(),
+            1e-14,
+        );
+        assert_eq!(x.knock_in.into_parts(), c(0.).into_parts());
+    }
+    let tiny = FxDoubleBarrier {
+        spot: 1.,
+        strike: 1.,
+        lower: 0.8,
+        upper: 1.2,
+        domestic_df: 1.,
+        foreign_df: 1.,
+        volatility: 1e-200,
+        ..regular()
+    }
+    .price()
+    .unwrap();
+    relative(
+        tiny.knock_out,
+        1e-200 / (2. * std::f64::consts::PI).sqrt(),
+        2e-14,
+    );
+}
+
+#[test]
+fn double_barrier_cash_and_asset_tails_can_outlive_their_unit_probabilities() {
+    // 95-digit Pelsser sine moments for a tight interval, followed by
+    // image moments for the far walls. The volatility jets are per unit.
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let tight = FxDoubleBarrier {
+        side: Call,
+        spot: c(1.),
+        strike: c(1.),
+        lower: c(0.9920319148370607),
+        upper: c(1.0080320855042735),
+        time: 1.,
+        domestic_df: c(1e150),
+        foreign_df: c(1e150),
+        volatility: J::variable(0.2, 0),
+        previously_touched: false,
+    }
+    .price()
+    .unwrap();
+    assert_eq!(tight.survival_probability.val, 0.);
+    relative(tight.no_touch_cash.val, 1.7155407012332611e-185, 2e-11);
+    relative(tight.no_touch_cash.d1[0], -1.3227982695112936e-181, 2e-11);
+    relative(tight.knock_out.val, 2.4935726326151146e-188, 2e-11);
+    relative(tight.knock_out.d2[0][0], 1.481581329529147e-180, 2e-11);
+    let wide = FxDoubleBarrier {
+        side: Call,
+        spot: c(1e150),
+        strike: c(9.5e149),
+        lower: c(6.666666666666666e149),
+        upper: c(1.4999999999999999e150),
+        time: 1.,
+        domestic_df: c(1.),
+        foreign_df: c(1.),
+        volatility: J::variable(0.0105, 0),
+        previously_touched: false,
+    }
+    .price()
+    .unwrap();
+    relative(wide.knock_in.val, 1.454_910_085_487_566e-176, 2e-11);
+    relative(wide.knock_in.d1[0], 2.0675974154048976e-171, 2e-10);
+    relative(wide.knock_in.d2[0][0], 2.932392989473993e-166, 2e-9);
+    for out in [tight, wide] {
+        let combined = out.knock_out + out.knock_in;
+        assert_eq!(combined.val, out.vanilla.val);
+        assert_eq!(combined.d1, out.vanilla.d1);
+        assert_eq!(combined.d2, out.vanilla.d2);
+    }
+}
+
+#[test]
+fn double_barrier_can_use_prepaid_amounts_when_the_outright_overflows() {
+    let x = FxDoubleBarrier {
+        spot: 1e200,
+        strike: 1.,
+        lower: 1e199,
+        upper: 1e201,
+        domestic_df: 1e-250,
+        foreign_df: 1e-100,
+        volatility: 0.2,
+        ..regular()
+    }
+    .price()
+    .unwrap();
+    relative(x.knock_in, 1e100, 2e-14);
+    assert_eq!(x.touch_cash, 1e-250);
+    assert_eq!(x.no_touch_cash, 0.);
+    let c = Dual::<1>::from_value;
+    let y = FxDoubleBarrier {
+        side: Call,
+        spot: Dual::variable(1e-200, 0),
+        strike: c(1.),
+        lower: c(1e-201),
+        upper: c(1e-199),
+        time: 1.,
+        domestic_df: c(1e-200),
+        foreign_df: c(1e200),
+        volatility: c(0.1),
+        previously_touched: true,
+    }
+    .price()
+    .unwrap();
+    relative(y.knock_in.d[0], 1e200, 2e-14);
+    assert_eq!(y.knock_out.into_parts(), c(0.).into_parts());
 }

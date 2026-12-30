@@ -70,24 +70,48 @@ pub(crate) fn cut_probit(g: f64, hi: f64, lo: f64) -> f64 {
 
 // (Φ(a+h)−Φ(a))/φ(a), by integrating exp(−ah t−h²t²/2) on [0,1].
 // Used only for |h|(1+|a|)<0.2.
-fn local_increment(a: f64, h: f64) -> f64 {
+pub(crate) fn local_increment<T: Real>(a: T, h: T) -> T {
     let (x, y) = (-a * h, -h * h);
-    let (mut last, mut cur) = (1., x);
-    let mut s = 1. + x * 0.5;
-    for n in 2..=18 {
-        let v = x.mul_add(cur, y * last) / (n as f64);
+    let (mut last, mut cur) = (T::one(), x);
+    let mut s = T::one() + x * 0.5;
+    for n in 2..=18 + T::derivative_order() {
+        let v = x.mul_add(cur, y * last) / n as f64;
         s += v / ((n + 1) as f64);
         last = cur;
         cur = v;
     }
     h * s
 }
-fn local_inverse(a: f64, v: f64) -> f64 {
+fn local_inverse<T: Real>(a: T, v: T) -> T {
     let mut h = v;
-    for _ in 0..3 {
-        h += (v - local_increment(a, h)) / (-h * (a + 0.5 * h)).exp();
+    for _ in 0..3.max(T::newton_lift_steps()) {
+        h += (v - local_increment(a, h)) / (-h * (a + h * 0.5)).exp();
     }
     h
+}
+
+// Near perfect correlation even rounding sqrt(rho) can change which tranche
+// is hit. Invert the small probability gap before dividing by sqrt(1−rho).
+pub(crate) fn complementary_threshold<T: Real>(
+    pd: T,
+    alpha: T,
+    base: T,
+    z: T,
+    r: T,
+    s: T,
+) -> Option<T> {
+    if r.val() < 0.9 || (base.val() + z.val()).abs() * (1. + z.val().abs()) >= 0.05 {
+        return None;
+    }
+    let gap = if alpha.val() >= 0.5 {
+        pd - (T::one() - alpha)
+    } else if pd.val() >= 0.5 {
+        alpha - (T::one() - pd)
+    } else {
+        (pd - 0.5) + (alpha - 0.5)
+    };
+    let dz = local_inverse(-z, gap / z.norm_pdf());
+    Some(dz / s - z * s / (T::one() + r))
 }
 
 /// Systematic-factor cut at a two-part portfolio strike hi+lo. Parameters
@@ -229,7 +253,7 @@ impl GaussianLhpLossLaw {
             return Ok(if high { w } else { 0. });
         }
         let layer = FactorLayer::new(*self, a, d, w);
-        Ok(layer.value(probit(confidence)))
+        Ok(layer.value(probit(confidence), Some(confidence)))
     }
 
     /// Mean loss in the top (1−confidence) probability mass. This takes only
@@ -254,10 +278,16 @@ impl GaussianLhpLossLaw {
         }
         let l = FactorLayer::new(*self, a, d, w);
         let z = probit(confidence);
-        if z >= l.cap {
+        let minimum = l.value(z, Some(confidence));
+        if minimum == w {
             return Ok(w);
         }
         let log_tail = (-confidence).ln_1p();
+        if l.s < 1e-3 {
+            let bounds = [l.xa, cut_probit(self.lgd, d.min(self.lgd), 0.)];
+            let avg = conditional_log_mean(bounds, self.probit, l.r, l.s, z, log_tail)?;
+            return Ok((w * avg.exp()).clamp(minimum, w));
+        }
         let lower = z.max(l.floor).max(-42.);
         let upper = l.cap.min(42.);
         // At |Z|>42 the unconditional omitted mass is <1e-385;
@@ -305,7 +335,6 @@ impl GaussianLhpLossLaw {
             }
         }
         let loss = total.exp();
-        let minimum = l.value(z);
         let ulp_floor = f64::from_bits(2);
         if !loss.is_finite()
             || loss - w > (2e-11 * w).max(ulp_floor)
@@ -341,13 +370,7 @@ impl FactorLayer {
             xa: cut_probit(law.lgd, a, 0.),
         }
     }
-    fn value(&self, z: f64) -> f64 {
-        if z <= self.floor {
-            return 0.;
-        }
-        if z >= self.cap {
-            return self.w;
-        }
+    fn value(&self, z: f64, confidence: Option<f64>) -> f64 {
         let Self {
             law,
             a,
@@ -357,12 +380,28 @@ impl FactorLayer {
             xa,
             ..
         } = *self;
-        let x = r.mul_add(z, law.probit) / s;
-        // The small difference in CDFs near attachment is a normal mass,
-        // not a subtraction of two rounded loss levels.
-        let da = (z - self.floor) * (r / s);
-        let dp = (r / s) * (z + law.probit * r / (1. + s));
-        let v = if a > 0. && da.abs() * (1. + xa.abs()) < 0.1 {
+        let local = confidence
+            .and_then(|alpha| complementary_threshold(law.pd, alpha, law.probit, z, r, s));
+        let (x, da, dp) = if let Some(x) = local {
+            (x, x - xa, x - law.probit)
+        } else {
+            if z <= self.floor {
+                return 0.;
+            }
+            if z >= self.cap {
+                return w;
+            }
+            (
+                r.mul_add(z, law.probit) / s,
+                (z - self.floor) * (r / s),
+                (r / s) * (z + law.probit * r / (1. + s)),
+            )
+        };
+        // The small difference in CDFs near attachment is a normal mass.
+        let v = if local.is_some() && x.abs() < 0.1 {
+            let from_median = Real::erf(x * std::f64::consts::FRAC_1_SQRT_2) * 0.5;
+            law.lgd.mul_add(from_median, law.lgd.mul_add(0.5, -a))
+        } else if a > 0. && da.abs() * (1. + xa.abs()) < 0.1 {
             (law.lgd * xa.norm_pdf()) * local_increment(xa, da)
         } else if dp.abs() * (1. + law.probit.abs()) < 0.1 {
             (law.lgd * law.probit.norm_pdf())
@@ -386,7 +425,7 @@ impl FactorLayer {
         if self.a == 0. {
             return self.w.ln().min(g.ln() + log_sf(-x));
         }
-        let v = self.value(z);
+        let v = self.value(z, None);
         if v.is_normal() {
             return v.ln();
         }
@@ -397,19 +436,60 @@ impl FactorLayer {
             (g.ln() - 0.5 * self.xa * self.xa - LOG_SQRT_2PI + local_increment(self.xa, dx).ln())
                 .min(self.w.ln())
         } else {
-            let (big, small) = if x <= 0. {
-                (g.ln() + log_sf(-x), self.a.ln())
-            } else {
-                ((g - self.a).ln(), g.ln() + log_sf(x))
-            };
-            if small >= big {
-                f64::NEG_INFINITY
-            } else {
-                (big + (-(small - big).exp_m1()).ln()).min(self.w.ln())
-            }
+            log_excess(x, g, self.a, g - self.a).min(self.w.ln())
         }
     }
 }
+// log(g Phi(x) - a) for a positive ramp too small to round directly.
+pub(crate) fn log_excess(x: f64, g: f64, a: f64, upper: f64) -> f64 {
+    let (big, small) = if x <= 0. {
+        (g.ln() + log_sf(-x), a.ln())
+    } else {
+        (upper.ln(), g.ln() + log_sf(x))
+    };
+    if small >= big {
+        f64::NEG_INFINITY
+    } else {
+        big + (-(small - big).exp_m1()).ln()
+    }
+}
+
+// Near unit correlation a whole conditional-normal transition can lie
+// inside a few ulps of the common factor. Integrate the capped tail probability
+// over strike, using u = Phi^-1(strike / LGD) and its Gaussian density.
+// The ratio also handles adjacent strikes whose probits almost coincide.
+pub(crate) fn conditional_log_mean(
+    [lo, hi]: [f64; 2],
+    a: f64,
+    r: f64,
+    s: f64,
+    z: f64,
+    log_tail: f64,
+) -> Result<f64> {
+    let tail = |u: f64| (log_sf(s.mul_add(u, -a) / r) - log_tail).min(0.);
+    if lo >= hi {
+        return Ok(tail(lo));
+    }
+    // For s < 10^-3 and finite p, |d log(tail)/du| < .04 on [-72,72].
+    // Outside 12 standard deviations of the density peak within the
+    // interval, the omitted share is below 10^-29 even with this tilt.
+    let peak = 0_f64.clamp(lo, hi);
+    let (l, h) = (lo.max(peak - 12.), hi.min(peak + 12.));
+    let split = (r.mul_add(z, a) / s).clamp(l, h);
+    let density = |u: f64| -0.5 * u * u;
+    let (mut value, mut total) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (x, y) in [(l, split), (split, h)] {
+        let n = ((y - x) * 0.5).ceil() as usize;
+        for i in 0..n {
+            let at = |i| x + (y - x) * (i as f64 / n as f64);
+            let (left, right) = (at(i), at(i + 1));
+            value = log_add(value, log_panel(&|u| density(u) + tail(u), left, right, 0)?);
+            total = log_add(total, log_panel(&density, left, right, 0)?);
+        }
+    }
+    Ok((value - total).min(0.))
+}
+
 pub(crate) fn log_add(a: f64, b: f64) -> f64 {
     let hi = a.max(b);
     if hi == f64::NEG_INFINITY {

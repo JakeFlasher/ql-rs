@@ -36,6 +36,41 @@ fn solve(q: f64, f: fn(f64, f64) -> f64) -> Result<f64, ql_curves::BootstrapErro
     Ok(bootstrap_piecewise_curve_helpers(Date::EPOCH, &[&h])?.discounts[0])
 }
 #[test]
+fn log_brackets_resolve_exact_discount_quotes_in_curve_units() {
+    for ticks in [1, 2, 17, 1000, 49_999, 50_000, 65_536] {
+        let quote = f64::from_bits(ticks);
+        assert_eq!(solve(quote, linear).unwrap(), quote);
+        assert_eq!(solve(quote, |d, q| q - d).unwrap(), quote);
+    }
+    for e in [-980, -450, -60, -1, 0, 40, 440, 960] {
+        for m in [1.01, 1.375, 1.75, 1.993] {
+            let quote = 2_f64.powi(e) * m;
+            assert_eq!(solve(quote, linear).unwrap(), quote);
+            assert_eq!(solve(quote, |d, q| (q - d) / q).unwrap(), quote);
+        }
+    }
+}
+
+#[test]
+fn all_discount_trials_restore_the_caller_tape() {
+    use ql_ad::TapeScope;
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(1.));
+    let length = || TapeScope::with_active(|t| t.len());
+    let before = length();
+    for quote in [0.83, -1.] {
+        let row = solve(quote, |d, q| {
+            let _trial = TapeScope::with_active(|t| t.input(d));
+            d - q
+        });
+        assert_eq!(row.is_ok(), quote > 0.);
+        assert_eq!(length(), before);
+    }
+    let y = x * x;
+    assert_eq!(guard.stop().unwrap().gradient_from(y).gradient(x), 2.);
+}
+
+#[test]
 fn identifies_discount_factors_outside_seed_interval_without_an_absolute_slope_floor() {
     for q in [1e-300, 1e-8, 1e-6, 0.95, 1., 2., 3., 1e90] {
         let df = solve(q, linear).unwrap();

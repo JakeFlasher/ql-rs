@@ -1,4 +1,7 @@
-use super::{OvernightAveraging, OvernightCoupon, OvernightCouponError as E, OvernightMarket};
+use super::{
+    OvernightAveraging, OvernightBoundedValue, OvernightCoupon, OvernightCouponError as E,
+    OvernightCouponValue, OvernightLocalBounds, OvernightMarket,
+};
 use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
 use ql_curves::YieldTermStructure;
 type Result<T> = std::result::Result<T, E>;
@@ -30,35 +33,20 @@ impl OvernightCoupon {
                 return Err(E::InvalidConvention);
             }
             let mut resets = Vec::with_capacity(self.resets.len());
-            let mut last = None;
+            let mut last = T::zero();
             let mut lower = f64::NEG_INFINITY;
-            for r in &self.resets {
-                let d = r.observation.fixing_date;
-                let known =
-                    self.index
-                        .historical_fixing(d, market.as_of, market.policy, market.history)?;
-                let rate = self.applied_fixing(d, known, market, &mut last)?;
-                lower = lower.max(factor_floor(
-                    rate.val(),
-                    if self.index.is_annual_effective() {
-                        1.
-                    } else {
-                        r.weight
-                    },
-                ));
-                // Annual CDI stores business counts, so the full period's
-                // power has an exact integer numerator over 252.
-                let weight = if self.index.is_annual_effective() {
-                    f64::from(
-                        self.index
-                            .fixing_calendar()
-                            .business_days_between(r.weight_start, r.weight_end),
-                    )
+            self.visit_market(market, self.end, self.resets.len(), None, |input| {
+                let (rate, weight) =
+                    input.fixing(&self.index, &mut last, std::convert::identity)?;
+                let span = if self.index.is_annual_effective() {
+                    1.
                 } else {
-                    r.weight
+                    weight
                 };
+                lower = lower.max(factor_floor(rate.val(), span));
                 resets.push((rate, weight));
-            }
+                Ok(())
+            })?;
             let scale = self.accrual / self.compounding_fraction()?;
             if !scale.is_finite() || scale <= 0. {
                 return Err(E::InvalidPeriod);
@@ -205,46 +193,327 @@ fn factor_scale(f: Wide, g: Wide, w: f64) -> i64 {
     if (-256..=256).contains(&e) { 0 } else { e }
 }
 
-// Within a factor of two of par, carry P−1 directly: a whole sequence
-// of subnormal daily returns can add up to a representable gain.
-struct Compound {
-    gross: Wide,
-    gain: Option<Wide>,
+// Near par keep the linear fixing sum separate from product terms and
+// sub-ULP spreads. In particular (1+x)(1-x) - 1 is exactly -x².
+enum Compound {
+    Near {
+        linear: (f64, f64),
+        extra: (f64, f64),
+    },
+    Scaled {
+        gross: Wide,
+        gain: Option<(Wide, Wide)>,
+    },
 }
 impl Compound {
     fn new() -> Self {
-        Self {
-            gross: Wide::from_f64(1.),
-            gain: Some(Wide::ZERO),
+        Self::Near {
+            linear: (0., 0.),
+            extra: (0., 0.),
         }
     }
+    #[inline]
     fn apply(&mut self, r: f64, s: f64, w: f64) -> Result<Wide> {
-        let z = growth(r, s, w);
-        let factor = gross(r, s, w, z);
+        // A small spread can balance a product of opposite fixings.
+        // Keep it out of the larger, exactly cancelling linear terms.
+        let (quote, tail) = if s.abs() < r.abs() * 0.125 {
+            (r, s)
+        } else {
+            two_sum(r, s)
+        };
+        if let Self::Near { linear, extra } = self {
+            let z = quote * w;
+            if z.abs() < 0.125
+                && (quote == 0. || z.abs() > 1e-140)
+                && (tail == 0. || (tail * w).is_normal())
+                && (linear.0 + extra.0).abs() < 0.5
+            {
+                let add_pair = |a: (f64, f64), x: f64, e: f64| {
+                    let (h, l) = two_sum(a.0, x);
+                    two_sum(h, a.1 + (l + e))
+                };
+                let (p, rem) = add_pair(*linear, extra.0, extra.1);
+                let dz = quote.mul_add(w, -z);
+                let cross = p * z;
+                let small = p.mul_add(z, -cross) + rem * z + p * dz;
+                *linear = add_pair(*linear, z, dz);
+                *extra = add_pair(*extra, cross, small);
+                if tail != 0. {
+                    let t = tail * w;
+                    let dt = tail.mul_add(w, -t);
+                    let c = p * t;
+                    *extra = add_pair(*extra, t, dt);
+                    *extra = add_pair(*extra, c, p.mul_add(t, -c) + rem * t + p * dt);
+                }
+                return Ok(Wide::from_f64(1. + (r + s) * w));
+            }
+        }
+        let (z, t) = if quote.is_finite() {
+            (Wide::from_f64(quote) * w, Wide::from_f64(tail) * w)
+        } else {
+            (growth(r, s, w), Wide::ZERO)
+        };
+        let factor = gross(r, s, w, z + t);
+        self.accumulate(z, t, factor)
+    }
+    fn accumulate(&mut self, z: Wide, t: Wide, factor: Wide) -> Result<Wide> {
         if factor.hi <= 0. || !factor.hi.is_finite() {
             return Err(E::InvalidGrowth);
         }
-        self.gross = product(self.gross, factor);
-        self.gain = if (0..=1).contains(&self.gross.exp2) {
-            Some(self.gain.map_or_else(
-                || add(self.gross, Wide::from_f64(-1.)),
-                |g| add(add(g, z), product(g, z)),
+        let gross = self.gross() * factor;
+        let previous = match self {
+            Self::Near { linear, extra } => Some((
+                Wide::from_dd_exp2(linear.0, linear.1, 0),
+                Wide::from_dd_exp2(extra.0, extra.1, 0),
+            )),
+            Self::Scaled { gain, .. } => *gain,
+        };
+        let gain = if (0..=1).contains(&gross.exp2) {
+            Some(previous.map_or_else(
+                || (gross - Wide::from_f64(1.), Wide::ZERO),
+                |(l, e)| (l + z, e + (l + e) * z + t + (l + e) * t),
             ))
         } else {
             None
         };
+        *self = Self::Scaled { gross, gain };
         Ok(factor)
     }
+    fn gross(&self) -> Wide {
+        match self {
+            Self::Near { .. } => self.gain() + Wide::from_f64(1.),
+            Self::Scaled { gross, .. } => *gross,
+        }
+    }
     fn gain(&self) -> Wide {
-        self.gain
-            .unwrap_or_else(|| add(self.gross, Wide::from_f64(-1.)))
+        match self {
+            Self::Near { linear, extra } => {
+                Wide::from_dd_exp2(linear.0, linear.1, 0) + Wide::from_dd_exp2(extra.0, extra.1, 0)
+            }
+            Self::Scaled { gross, gain } => {
+                gain.map_or_else(|| *gross - Wide::from_f64(1.), |(l, e)| l + e)
+            }
+        }
     }
     fn cash(&self, scale: f64) -> Result<f64> {
         finite(product(self.gain(), Wide::from_f64(scale)).to_f64())
     }
 }
 
+// Simple-rate deposits use the same factors as the nonlinear spread solver.
+// Track the divided difference of paid and unspread products so a small
+// inside spread keeps its value and risk, even at zero.
+pub(super) struct CouponGrowth<T> {
+    base: Compound,
+    paid: Compound,
+    bounded: Compound,
+    state: [T; 3],
+    exponent: i64,
+    clipped: [T; 1],
+    clipped_exponent: i64,
+}
+impl<T: Real> CouponGrowth<T> {
+    pub(super) fn new(daily: bool) -> Self {
+        Self {
+            base: Compound::new(),
+            paid: Compound::new(),
+            bounded: Compound::new(),
+            state: [
+                T::one(),
+                if daily { T::one() } else { T::zero() },
+                T::zero(),
+            ],
+            exponent: 0,
+            clipped: [T::one()],
+            clipped_exponent: 0,
+        }
+    }
+    pub(super) fn project(&mut self, log: T) -> Result<()> {
+        if log.val().abs() < 0.125 {
+            let gain = log.exp_m1();
+            self.base.apply(gain.val(), 0., 1.)?;
+            self.state[0] *= gain + 1.;
+            return Ok(());
+        }
+        let (f, gain) = super::annual::factors(Wide::from_f64(log.val()))?;
+        self.base.accumulate(gain, Wide::ZERO, f)?;
+        let scale = factor_scale(f, f, 1.);
+        let k = f.scale_exp2(-scale);
+        self.state[0] *= T::lift_jet2_fn(&[log], k.to_f64(), |_| k, |_, _| k);
+        self.exponent += scale;
+        normalize(&mut self.state, &mut self.exponent);
+        Ok(())
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        rate: T,
+        inside: Option<T>,
+        weight: f64,
+        bounds: Option<OvernightLocalBounds<T>>,
+    ) -> Result<()> {
+        let s = inside.unwrap_or(T::zero());
+        let f = self.base.apply(rate.val(), 0., weight)?;
+        let paid = if inside.is_some() {
+            self.paid.apply(rate.val(), s.val(), weight)?
+        } else {
+            f
+        };
+        let scaled_weight = |e: i64| {
+            if e == 0 {
+                weight
+            } else {
+                Wide::from_f64(weight).scale_exp2(-e).to_f64()
+            }
+        };
+        let factor = |r: T, s: T, x: Wide, near: bool, e: i64| {
+            if near {
+                (r + s) * weight + 1.
+            } else {
+                delta(r, s, scaled_weight(e)) + x.scale_exp2(-e).to_f64()
+            }
+        };
+        let near = matches!(self.base, Compound::Near { .. })
+            && matches!(self.paid, Compound::Near { .. });
+        let scale = if near {
+            0
+        } else {
+            factor_scale(f, paid, weight)
+        };
+        let [base, applied, divided] = self.state;
+        self.state[0] = base * factor(rate, T::zero(), f, near, scale);
+        if inside.is_some() {
+            let g = factor(rate, s, paid, near, scale);
+            self.state[1] = applied * g;
+            self.state[2] = divided.mul_add(g, base * scaled_weight(scale));
+        }
+        // A cap can keep its product near one during an unbounded
+        // prefix above 2^1024. Its sensitivities need their own scale.
+        if let Some(b) = bounds {
+            let (r, s) = b.apply_inside(rate, s);
+            let f = self.bounded.apply(r.val(), s.val(), weight)?;
+            let near = matches!(self.bounded, Compound::Near { .. });
+            let e = if near { 0 } else { factor_scale(f, f, weight) };
+            self.clipped[0] *= factor(r, s, f, near, e);
+            if !near {
+                self.clipped_exponent += e;
+                normalize(&mut self.clipped, &mut self.clipped_exponent);
+            }
+        }
+        if !near {
+            self.exponent += scale;
+            normalize(&mut self.state, &mut self.exponent);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn result(
+        self,
+        gearing: T,
+        spread: T,
+        notional: f64,
+        amount_fraction: f64,
+        tau: f64,
+        daily: bool,
+        bounded: bool,
+        all_known: bool,
+    ) -> Result<OvernightBoundedValue<T>> {
+        let [base, paid, divided] = self.state;
+        let unit = |exp| Wide::from_f64(1.).scale_exp2(exp) / tau;
+        let measure =
+            |(product, active, exp): (&Compound, T, i64), gear: T, outside: T, cash: bool| {
+                let amount = if cash { notional * amount_fraction } else { 1. };
+                if exp == 0
+                    && let Compound::Near { linear, extra } = product
+                {
+                    let (x, y) = two_sum(linear.0, extra.0);
+                    let gain = x + (y + (linear.1 + extra.1));
+                    let rate = gear.val().mul_add(gain / tau, outside.val());
+                    if (outside.val() == 0. && (gear.val() == 0. || gain == 0.)
+                        || rate.is_normal() && rate.abs() > 1e-8 * outside.val().abs())
+                        && amount.is_normal()
+                    {
+                        let index = ((active - active.val()) + gain) / tau;
+                        return finite(gear.mul_add(index, outside) * amount);
+                    }
+                }
+                let units = if cash {
+                    Wide::from_f64(notional) * amount_fraction
+                } else {
+                    Wide::from_f64(1.)
+                };
+                let gain = product.gain() / tau;
+                let value = (gain * gear.val() + Wide::from_f64(outside.val())) * units;
+                let slope = unit(exp) * units;
+                finite(T::lift_jet2_fn(
+                    &[active, gear, outside],
+                    value.to_f64(),
+                    |i| match i {
+                        0 => slope * gear.val(),
+                        1 => gain * units,
+                        _ => units,
+                    },
+                    |i, j| if i + j == 1 { slope } else { Wide::ZERO },
+                ))
+            };
+        let index = (&self.base, base, self.exponent);
+        let (product, outside) = if daily {
+            ((&self.paid, paid, self.exponent), T::zero())
+        } else {
+            (index, spread)
+        };
+        let plain = OvernightCouponValue {
+            rate: measure(product, gearing, outside, false)?,
+            amount: measure(product, gearing, outside, true)?,
+            effective_index_rate: measure(index, T::one(), T::zero(), false)?,
+            effective_spread: if daily {
+                if self.exponent == 0 && (divided.val() / tau).is_normal() {
+                    finite(spread * (divided / tau))?
+                } else {
+                    finite(ql_ad::sum_products(&[(
+                        unit(self.exponent),
+                        [divided, spread],
+                    )]))?
+                }
+            } else {
+                spread
+            },
+        };
+        let (bounded_rate, bounded_amount) = if bounded {
+            let clipped = (&self.bounded, self.clipped[0], self.clipped_exponent);
+            (
+                measure(clipped, gearing, outside, false)?,
+                measure(clipped, gearing, outside, true)?,
+            )
+        } else {
+            (plain.rate, plain.amount)
+        };
+        Ok(OvernightBoundedValue {
+            plain,
+            bounded_rate,
+            bounded_amount,
+            all_known,
+        })
+    }
+}
+
 impl<T: Real> DailySpreadAccrual<T> {
+    // Term-index resets have the same positive simple factors and
+    // inside spread as overnight deposits. Their own accrual scales the rate.
+    pub(crate) fn from_simple_resets(resets: Vec<(T, f64)>) -> Self {
+        let lower = resets
+            .iter()
+            .map(|(r, dt)| factor_floor(r.val(), *dt))
+            .fold(f64::NEG_INFINITY, f64::max);
+        Self {
+            resets,
+            scale: 1.,
+            lower,
+            annual: false,
+        }
+    }
+
     /// Largest inadmissible representable spread (possibly negative infinity).
     /// The spread must exceed this open lower bound on every applied factor.
     pub fn lower_bound(&self) -> f64 {
@@ -266,9 +535,9 @@ impl<T: Real> DailySpreadAccrual<T> {
                 l = l + super::annual::weighted_log(r.val(), s, Wide::from_f64(w) / 252.)?.1;
             }
             let (gross, gain) = super::annual::factors(l)?;
-            return Ok(Compound {
+            return Ok(Compound::Scaled {
                 gross,
-                gain: Some(gain),
+                gain: Some((gain, Wide::ZERO)),
             });
         }
         let mut p = Compound::new();
@@ -305,7 +574,7 @@ impl<T: Real> DailySpreadAccrual<T> {
                 ];
                 exponent += e;
                 state[0] = (state[0] - state[0].val())
-                    + product(wide.gross, scale).scale_exp2(-exponent).to_f64();
+                    + product(wide.gross(), scale).scale_exp2(-exponent).to_f64();
                 normalize(&mut state, &mut exponent);
             }
             let k = Wide::from_f64(1.).scale_exp2(exponent);
@@ -376,6 +645,53 @@ impl<T: Real> DailySpreadAccrual<T> {
     }
 }
 
+// With at most two simple resets per payment the equation is quadratic.
+// Use the root with positive slope and verify it on the actual cash factors.
+fn short_spread<T: Real>(
+    periods: &[(T, DailySpreadAccrual<T>)],
+    weights: &[Wide],
+    exp: i64,
+    lower: f64,
+    residual: &impl Fn(f64) -> Option<Wide>,
+) -> Option<(f64, Wide)> {
+    let (mut a, mut b) = (0., 0.);
+    for ((_, c), w) in periods.iter().zip(weights) {
+        if c.annual {
+            return None;
+        }
+        let w = w.scale_exp2(-exp).to_f64();
+        match c.resets.as_slice() {
+            [(_, x)] => b += w * x,
+            [(r, x), (s, y)] => {
+                a += w * x * y;
+                b += w * (x * s.val().mul_add(*y, 1.) + y * r.val().mul_add(*x, 1.));
+            }
+            _ => return None,
+        }
+    }
+    let c = residual(0.)?.to_f64();
+    let slope = (-4. * a).mul_add(c, b * b).sqrt();
+    if !(b > 0. && slope.is_normal() && slope > b * 0.125) {
+        return None;
+    }
+    let root = -c / (0.5 * b + 0.5 * slope);
+    if root - lower <= 1e-8 * root.abs() {
+        return None;
+    }
+    let error = residual(root)?;
+    let step = (error / slope).to_f64();
+    if step.abs() > 64. * f64::EPSILON * root.abs() {
+        return None;
+    }
+    let corrected = root - step;
+    let r = if corrected == root {
+        error
+    } else {
+        residual(corrected)?
+    };
+    ((r / slope).to_f64().abs() <= f64::EPSILON * corrected.abs()).then_some((corrected, r))
+}
+
 /// Solve Σ weight × coupon_cash(s) = target on the common positive-factor
 /// domain. Weights include discounting (and any positive notional factors).
 /// An empty or unattainable/unrepresentable root returns None. Sensitivities
@@ -424,7 +740,7 @@ pub fn implied_daily_spread<T: Real>(
             let mut v = if gross { -gross_target } else { -target_w };
             for ((_, c), &w) in periods.iter().zip(&weights) {
                 let p = c.compound_at(s).ok()?;
-                v = add(v, product(w, if gross { p.gross } else { p.gain() }));
+                v = add(v, product(w, if gross { p.gross() } else { p.gain() }));
             }
             Some(v.scale_exp2(-exp))
         };
@@ -438,27 +754,41 @@ pub fn implied_daily_spread<T: Real>(
                 })
             })
         };
-        let first = lower.next_up();
-        let edge = eval(first);
-        if edge.is_some_and(|x| x > 0.) {
-            return Err(None);
-        }
-        let anchor = if edge == Some(0.) || eval(0.).is_none() {
-            first
+        let (root, r) = if let Some(guess) = short_spread(periods, &weights, exp, lower, &residual)
+        {
+            if !target.has_nonzero_derivative_lanes()
+                && periods.iter().all(|(w, c)| {
+                    !w.has_nonzero_derivative_lanes()
+                        && c.resets
+                            .iter()
+                            .all(|(f, _)| !f.has_nonzero_derivative_lanes())
+                })
+            {
+                return Ok(T::from_f64(guess.0));
+            }
+            guess
         } else {
-            0.
+            let first = lower.next_up();
+            let edge = eval(first);
+            if edge.is_some_and(|x| x > 0.) {
+                return Err(None);
+            }
+            let (anchor, initial) = match (edge, eval(0.)) {
+                (Some(0.), _) => (first, 0.),
+                (_, Some(zero)) => (0., zero),
+                (Some(bound), None) => (first, bound),
+                _ => return Err(None),
+            };
+            let dx = ql_math::solve_monotone_spread_brent(
+                initial,
+                -initial.signum(),
+                190,
+                None,
+                |shift| Ok(eval(anchor + shift)),
+            )?;
+            let root = anchor + dx;
+            (root, residual(root).ok_or(None)?)
         };
-        let Some(initial) = eval(anchor) else {
-            return Err(None);
-        };
-        let Ok(dx) =
-            ql_math::solve_monotone_spread_brent(initial, -initial.signum(), 190, (), |shift| {
-                Ok(eval(anchor + shift))
-            })
-        else {
-            return Err(None);
-        };
-        let root = anchor + dx;
         let norm = Wide::from_f64(1.).scale_exp2(-exp);
         let mut f = -scaled(target, norm);
         let mut slope = T::zero();
@@ -476,19 +806,30 @@ pub fn implied_daily_spread<T: Real>(
         if !(fx > 0. && fx.is_finite()) {
             return Err(None);
         }
-        let Some(r) = residual(root) else {
-            return Err(None);
-        };
         let error = ((f - f.val()) + r.to_f64()) / fx;
         if !error.all_lanes_finite() || error.val().abs() > 1e-11 * root.abs().max(1.) {
             return Err(None);
         }
         // Lift the displacement from the solved spread. A huge absolute
         // spread is not a singularity of the normalized local slope.
-        let lifted = ql_ad::try_ift_lift_1d(0., |_| error, slope / fx, curvature / fx)
-            .ok()
-            .map(|d| d + root)
-            .filter(|x| x.all_lanes_finite() && eval(x.val()).is_some());
+        let lifted = crate::try_lift_cashflow_rate(
+            0.,
+            || error,
+            slope / fx,
+            curvature / fx,
+            |shift| {
+                let mut value = -scaled(target, norm);
+                for (weight, coupon) in periods {
+                    let cash = coupon.cash_jet(shift + root)?.0;
+                    value = scaled(*weight, norm).mul_add(cash, value);
+                }
+                Ok(value / fx)
+            },
+            |_| E::InvalidValue,
+        )
+        .ok()
+        .map(|d| d + root)
+        .filter(|x| x.all_lanes_finite() && eval(x.val()).is_some());
         lifted.ok_or(None)
     }) {
         Ok(x) => Ok(Some(x)),

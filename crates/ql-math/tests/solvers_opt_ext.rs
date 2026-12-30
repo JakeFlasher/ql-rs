@@ -108,6 +108,28 @@ fn root_solvers_require_progress_on_unbalanced_residuals() {
 }
 
 #[test]
+fn ridder_confirms_a_rounded_endpoint_without_restarting_bisection() {
+    // The exponential interpolation rounds to the same endpoint while
+    // the opposite endpoint is still far from the solution.
+    for (a, b) in [(0., 4.), (4., 0.)] {
+        let x = ridder_solve(|x| x.exp() - 35., a, b, 1e-12, 8).unwrap();
+        assert_close(x, 35_f64.ln(), 1e-12, "near-endpoint Ridder");
+        // A rounded step alone does not establish convergence.
+        let skewed = |x: f64| (x - 3.) * if x < 3. { 1e-100 } else { 1e100 };
+        assert_eq!(
+            ridder_solve(skewed, a, b, 1e-12, 1),
+            Err(MathError::MaxIterations)
+        );
+        assert_close(
+            ridder_solve(skewed, a, b, 1e-12, 50).unwrap(),
+            3.,
+            1e-12,
+            "skewed Ridder",
+        );
+    }
+}
+
+#[test]
 fn secant_uses_the_last_nonzero_slope_before_rounding_stalls() {
     for scale in [1.0, 1e-200, 1e200] {
         let root = secant_solve(|x| scale * (x * x - 7.0), 2.0, 4.0, 1e-12, 100).unwrap();
@@ -163,6 +185,88 @@ fn root_solvers_keep_newton_probes_in_bounds_at_any_residual_scale() {
 }
 
 #[test]
+fn newton_safe_lifts_endpoint_curvature_on_either_side() {
+    for root in [1., 2.] {
+        let p = Dual2::<1>::variable(root * root * root, 0);
+        let x = try_newton_safe_solve_ad(
+            |x: Dual2<1>| {
+                assert!((1.0..=2.0).contains(&x.val));
+                (x * x * x - p, x * x * 3.)
+            },
+            2.,
+            1.,
+            1e-14,
+            100,
+        )
+        .unwrap();
+        assert_close(
+            x.d2[0][0],
+            -2. / (9. * root.powi(5)),
+            1e-9,
+            "cubic curvature",
+        );
+    }
+}
+
+#[test]
+fn fallible_brent_preserves_the_first_pricing_error_and_the_callers_tape() {
+    use ql_math::try_brent_solve;
+    let guard = TapeScope::guard_with_hessian();
+    let p = TapeScope::with_active(|tx| tx.input(1.));
+    let mark = || TapeScope::with_active(|tx| (tx.len(), tx.mark()));
+    let before = mark();
+    for (reject, expected) in [(0., 1), (1., 2), (0.5, 3)] {
+        let mut calls = 0;
+        let root = try_brent_solve(
+            |x| {
+                calls += 1;
+                let value = (p * x - 0.5).val();
+                if x == reject { Err("price") } else { Ok(value) }
+            },
+            0.,
+            1.,
+            0.,
+            8,
+            |_| "solver",
+        );
+        assert_eq!(root, Err("price"));
+        assert_eq!(calls, expected);
+        assert_eq!(mark(), before);
+    }
+    assert_eq!(
+        try_brent_solve(Ok, 1., 2., 0., 8, |e| e),
+        Err(MathError::NotBracketed)
+    );
+    guard.stop();
+}
+
+#[test]
+fn scalar_root_trials_are_disposable_even_when_the_callback_records() {
+    use ql_math::{brent_solve, halley_solve, newton_solve};
+    let guard = TapeScope::guard_with_hessian();
+    let p = TapeScope::with_active(|tx| tx.input(1.));
+    let mark = || TapeScope::with_active(|tx| (tx.len(), tx.mark()));
+    let before = mark();
+    let f = |x: f64| (p * x - 0.5).val();
+    let df = |x| (f(x), 1.);
+    for result in [
+        brent_solve(f, 0., 1., 0., 8),
+        bisection_solve(f, 0., 1., 0., 8),
+        false_position_solve(f, 0., 1., 0., 8),
+        secant_solve(f, 0., 1., 0., 8),
+        ridder_solve(f, 0., 1., 0., 8),
+        newton_solve(df, 0., 0., 8),
+        newton_safe_solve(df, 0., 1., 0., 8),
+        halley_solve(|x| (f(x), 1., 0.), 0., 0., 8),
+    ] {
+        assert_eq!(result, Ok(0.5));
+    }
+    assert!(brent_solve(f, 1., 2., 0., 8).is_err());
+    assert_eq!(mark(), before);
+    guard.stop();
+}
+
+#[test]
 fn rejected_root_probes_do_not_rewind_a_replacement_tape() {
     let replace_recording = || {
         TapeScope::start_recording();
@@ -181,6 +285,28 @@ fn rejected_root_probes_do_not_rewind_a_replacement_tape() {
         assert_eq!(solve, Err(MathError::NonFiniteEvaluation));
         let tape = guard.stop().unwrap();
         assert_eq!((tape.len(), tape.mark()), (2, 0));
+    }
+}
+
+#[test]
+fn nested_root_solvers_recover_the_third_derivative_on_both_brackets() {
+    use ql_ad::Jet1;
+    use ql_math::{brent_solve_ad, brent_solve_ad_analytic};
+    type J = Jet1<Dual2<1>>;
+    let p = J::variable(Dual2::variable(4., 0));
+    let f = |x: J| x * x - p;
+    for (a, b) in [(1., 3.), (1.999999, 2.000001)] {
+        for root in [
+            brent_solve_ad(f, a, b, 1e-14, 100),
+            brent_solve_ad_analytic(f, |x| (J::from_f64(2. * x), 2.), a, b, 1e-14, 100),
+            try_newton_safe_solve_ad(|x| (f(x), x * 2.), a, b, 1e-14, 100),
+        ] {
+            let x = root.unwrap();
+            assert_close(x.val(), 2., 1e-13, "square root");
+            assert_close(x.dv.val, 0.25, 1e-12, "first");
+            assert_close(x.dv.d1[0], -1. / 32., 1e-12, "second");
+            assert_close(x.dv.d2[0][0], 3. / 256., 1e-12, "third");
+        }
     }
 }
 
@@ -377,6 +503,204 @@ fn simplex_bfgs_and_conjugate_gradient_solve_rosenbrock_and_constrained_bowls() 
     assert!(bfgs_box.converged);
     assert_close(bfgs_box.solution[0], 2.0, 1e-10, "BFGS active upper bound");
     assert_close(bfgs_box.solution[1], -1.0, 1e-10, "BFGS active lower bound");
+}
+
+#[test]
+fn simplex_needs_both_tolerances_and_contracts_at_a_bound() {
+    let cfg = NelderMeadConfig {
+        x_tol: 0.1,
+        f_tol: 1e-14,
+        ..Default::default()
+    };
+    let result = minimize_nelder_mead(&[0.], &cfg, |x| (x[0] - 0.03).powi(2)).unwrap();
+    assert!(result.converged && result.objective < 1e-12, "{result:?}");
+
+    let at_bound = NelderMeadConfig {
+        lower: vec![0.],
+        upper: vec![1.],
+        ..Default::default()
+    };
+    let result = minimize_nelder_mead(&[0.], &at_bound, |x| {
+        assert!((0. ..=1.).contains(&x[0]));
+        x[0]
+    })
+    .unwrap();
+    assert!(result.converged && result.solution == [0.], "{result:?}");
+
+    for (width, start, target, step_size) in [
+        (0.1, [0., 0.], [0.05, 0.05], 0.1),
+        (0.1, [0.03, 0.07], [0.01, 0.06], 0.1),
+        (0.2, [0.2, 0.2], [0., 0.2], 0.01),
+        (1., [0.3, 0.7], [0.9, 0.7], 0.1),
+    ] {
+        let cfg = NelderMeadConfig {
+            step_size,
+            lower: vec![0.; 2],
+            upper: vec![width; 2],
+            ..Default::default()
+        };
+        let result = minimize_nelder_mead(&start, &cfg, |x| {
+            assert!(x.iter().all(|v| (0. ..=width).contains(v)));
+            (x[0] - target[0]).powi(2) + (x[1] - target[1]).powi(2)
+        })
+        .unwrap();
+        assert!(result.converged && result.objective < 1e-12, "{result:?}");
+    }
+}
+
+#[test]
+fn simplex_geometry_respects_parameter_units_at_both_ends_of_the_range() {
+    for scale in [1., 1e-250, 1e280, 1e308] {
+        let lower = vec![0.9 * scale];
+        let upper = vec![1.1 * scale];
+        let x_tol = 1e-8 * scale;
+        let nm = NelderMeadConfig {
+            step_size: 0.25,
+            f_tol: 0.01,
+            x_tol,
+            lower: lower.clone(),
+            upper: upper.clone(),
+            max_iterations: 100,
+        };
+        let sa = SimulatedAnnealingConfig {
+            x_tol,
+            initial_temperature: 0.,
+            max_iterations: 100,
+            ..SimulatedAnnealingConfig::with_bounds(lower, upper)
+        };
+        let objective = |x: &[f64]| (x[0] / scale - 1.025).powi(2);
+        for result in [
+            minimize_nelder_mead(&[scale], &nm, objective),
+            minimize_simulated_annealing(&[scale], &sa, objective),
+        ] {
+            let report = result.unwrap();
+            assert!(report.converged, "{report:?}");
+            assert_close(report.solution[0] / scale, 1.025, 1e-7, "simplex position");
+        }
+    }
+}
+
+#[test]
+fn optimizer_probes_do_not_append_to_the_callers_hessian_tape() {
+    use ql_math::{LbfgsbConfig, minimize_lbfgsb, minimize_projected_lbfgs};
+    let guard = TapeScope::guard_with_hessian();
+    let p = TapeScope::with_active(|t| t.input(1.));
+    let mark = || TapeScope::with_active(|t| (t.len(), t.mark()));
+    let before = mark();
+    let objective = |x: &[f64]| {
+        let error = p - x[0];
+        (error * error).val()
+    };
+    let gradient = |x: &[f64]| (objective(x), vec![2. * (x[0] - 1.)]);
+    let bounds = LbfgsbConfig {
+        lower: vec![-2.],
+        upper: vec![2.],
+        ..Default::default()
+    };
+    minimize_nelder_mead(&[0.], &Default::default(), objective).unwrap();
+    assert_eq!(mark(), before);
+    minimize_bfgs(&[0.], &Default::default(), gradient).unwrap();
+    assert_eq!(mark(), before);
+    minimize_lbfgsb(&[0.], &bounds, |x| Ok(gradient(x))).unwrap();
+    assert_eq!(mark(), before);
+    assert!(
+        minimize_projected_lbfgs(&[0.], &bounds, |x| {
+            let (v, g) = gradient(x);
+            Ok((if x[0] == 0. { v } else { f64::NAN }, g))
+        })
+        .is_err()
+    );
+    assert_eq!(mark(), before);
+    guard.stop();
+}
+
+#[test]
+fn annealing_respects_short_budgets_even_during_expansion_or_shrinkage() {
+    for (temperature, budget) in [(0., 1), (10., 2), (10., 3)] {
+        let cfg = SimulatedAnnealingConfig {
+            initial_temperature: temperature,
+            max_iterations: budget,
+            scheme: SimulatedAnnealingScheme::ConstantFactor {
+                epsilon: 0.2,
+                moves_per_step: usize::MAX,
+            },
+            ..SimulatedAnnealingConfig::with_bounds(vec![-1.], vec![1.])
+        };
+        let mut calls = 0;
+        let result = minimize_simulated_annealing(&[0.], &cfg, |x| {
+            calls += 1;
+            x[0] * x[0]
+        })
+        .unwrap();
+        assert_eq!(result.iterations, budget);
+        assert_eq!(result.evaluations, calls);
+        assert_eq!(calls, 2 + budget);
+        assert_eq!(result.objective, 0.);
+    }
+}
+
+#[test]
+fn population_methods_keep_finite_candidates_when_box_width_overflows() {
+    let lo = vec![-1e308];
+    let hi = vec![1e308];
+    let check = |x: &[f64]| {
+        assert!((-1e308..=1e308).contains(&x[0]));
+        0.
+    };
+    let mut de = DifferentialEvolutionConfig::with_bounds(lo.clone(), hi.clone());
+    let mut pso = ParticleSwarmConfig::with_bounds(lo, hi);
+    for result in [
+        minimize_differential_evolution(&de, check),
+        minimize_particle_swarm(&pso, check),
+    ] {
+        assert!(result.unwrap().solution[0].is_finite());
+    }
+    de.population_size = usize::MAX;
+    pso.swarm_size = usize::MAX;
+    for result in [
+        minimize_differential_evolution(&de, |_| unreachable!()),
+        minimize_particle_swarm(&pso, |_| unreachable!()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(ql_math::OptimizationError::InvalidConfig(_))
+        ));
+    }
+}
+
+#[test]
+fn disabled_mutation_and_attraction_do_not_multiply_an_infinite_displacement() {
+    let run = |scale: f64| {
+        let lo = vec![-scale];
+        let hi = vec![scale];
+        let de = DifferentialEvolutionConfig {
+            stepsize_weight: 0.,
+            max_generations: 4,
+            ..DifferentialEvolutionConfig::with_bounds(lo.clone(), hi.clone())
+        };
+        let ps = ParticleSwarmConfig {
+            cognitive_c1: 0.,
+            social_c2: 0.,
+            max_iterations: 4,
+            ..ParticleSwarmConfig::with_bounds(lo, hi)
+        };
+        let objective = |x: &[f64]| (x[0] / scale - 0.7).powi(2);
+        [
+            minimize_differential_evolution(&de, objective).unwrap(),
+            minimize_particle_swarm(&ps, objective).unwrap(),
+        ]
+    };
+    let scale = 1.79e308;
+    for (ordinary, large) in run(1.).into_iter().zip(run(scale)) {
+        assert_eq!(ordinary.evaluations, large.evaluations);
+        assert_eq!(ordinary.iterations, large.iterations);
+        assert_close(
+            large.solution[0] / scale,
+            ordinary.solution[0],
+            1e-14,
+            "proposal",
+        );
+    }
 }
 
 #[test]

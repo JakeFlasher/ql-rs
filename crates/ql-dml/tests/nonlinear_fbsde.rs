@@ -5,6 +5,213 @@ use ql_ad::{Dual, Dual2, Real, SimdTapeScope, TapeScope, TapeVar};
 use ql_dml::nonlinear_fbsde::*;
 use ql_math::sample_moments::AntitheticStats;
 
+#[test]
+fn ou_transition_preserves_the_brownian_limit_and_fast_reversion_noise() {
+    let paths = |k, mean, vol, dt| {
+        let ou = ForwardSdeSpec::ou_equicorrelated(1, 1.0, k, mean, vol, 0.0);
+        simulate_fbsde_paths(&ou, dt, 1, 2, true, 115).unwrap()
+    };
+    let free = paths(0.0, 0.0, 0.2, 1.0);
+    assert_eq!(free.states, paths(0.0, 1e200, 0.2, 1.0).states);
+    let weak = paths(1e-200, 1e200, 0.2, 1.0);
+    let center = |p: &SimulatedFbsdePaths| p.states[1][0][0].midpoint(p.states[1][1][0]);
+    assert!((center(&weak) - 2.0).abs() <= 2.0 * f64::EPSILON);
+    // Both dimensionless times k Δt are one and both σ √Δt are one.
+    let unit = paths(1.0, 0.0, 1.0, 1.0);
+    let fast = paths(1e308, 0.0, 1e154, 1e-308);
+    for (x, y) in unit.states[1].iter().zip(&fast.states[1]) {
+        assert!((x[0] - y[0]).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn backward_regressions_preserve_brownian_hedges_under_state_rescaling() {
+    // dX = sigma dW and V = 1 + X/sigma give Z = sigma dV/dX = 1.
+    let problem = |sigma: f64| NonlinearFbsdeProblem {
+        forward_sde: ForwardSdeSpec::ou_equicorrelated(1, 0., 0., 0., sigma, 0.),
+        driver: FbsdeDriverSpec::KnightianAmbiguity {
+            rate: 0.,
+            kappa: 0.,
+            upper_expectation: true,
+            smoothing_eps: 0.,
+        },
+        terminal_payoff: FbsdePayoffKind::LinearStateSum {
+            constant: 1.,
+            weights: vec![1. / sigma],
+        },
+        obstacle: FbsdeObstacleSpec::Unreflected,
+        maturity: 1.,
+        n_steps: 4,
+    };
+    for basis in [
+        FbsdeBasisKind::HermitePolynomial { degree: 1 },
+        FbsdeBasisKind::ChebyshevPolynomial {
+            degree: 3,
+            clip_sigma: 3.,
+        },
+        FbsdeBasisKind::CosineRandomFourier {
+            num_features: 4,
+            length_scale: None,
+            seed: 42,
+        },
+    ] {
+        let fit = |sigma| {
+            let p = problem(sigma);
+            let model = try_solve_dbdp(
+                &p,
+                &DbdpConfig {
+                    basis,
+                    n_paths: 128,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let (value, z) = model.eval_slice_u_and_z(1, &[sigma]).unwrap();
+            let bd = try_solve_bender_denk(
+                &p,
+                &BenderDenkConfig {
+                    basis,
+                    n_paths: 128,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            [value, z[0], model.y0, model.z0[0], bd.y0, bd.z0[0]]
+        };
+        let reference = fit(1.);
+        if matches!(basis, FbsdeBasisKind::HermitePolynomial { .. }) {
+            // A small ridge penalty remains at every interior date.
+            assert!((reference[0] - 2.).abs() < 2e-6);
+            assert!((reference[1] - 1.).abs() < 1e-6);
+        }
+        for sigma in [1e-9, 1e-12, 1e180] {
+            for (actual, expected) in fit(sigma).into_iter().zip(reference) {
+                assert!(
+                    (actual - expected).abs() < 1e-10,
+                    "{basis:?}, {sigma}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    // At two sample standard deviations, tanh(20) rounds to 1 but a
+    // degree-one Chebyshev policy still has nonzero Brownian exposure.
+    let p = problem(1.);
+    let cfg = DbdpConfig {
+        basis: FbsdeBasisKind::ChebyshevPolynomial {
+            degree: 1,
+            clip_sigma: 0.1,
+        },
+        n_paths: 128,
+        ..Default::default()
+    };
+    let mut model = try_solve_dbdp(&p, &cfg).unwrap();
+    model.slices[0].theta = vec![0., 1e15];
+    let paths = simulate_fbsde_paths(
+        &p.forward_sde,
+        p.maturity,
+        p.n_steps,
+        cfg.n_paths,
+        true,
+        cfg.seed,
+    )
+    .unwrap();
+    let sd = (paths.coords[1].iter().map(|x| x[0] * x[0]).sum::<f64>() / cfg.n_paths as f64).sqrt();
+    let expected = 1e15 / (0.1 * sd * 20_f64.cosh().powi(2));
+    for sign in [-1., 1.] {
+        let (_, z) = model.eval_slice_u_and_z(1, &[sign * 2. * sd]).unwrap();
+        assert!((z[0] / expected - 1.).abs() < 1e-12);
+    }
+
+    // A positive diffusion can produce a constant observed column at a large
+    // offset. The deterministic continuation remains defined with ridge.
+    let mut constant = problem(1.);
+    constant.forward_sde = ForwardSdeSpec::ou_equicorrelated(1, 1e30, 0., 0., 1., 0.);
+    constant.terminal_payoff = FbsdePayoffKind::LinearStateSum {
+        constant: 1.,
+        weights: vec![0.],
+    };
+    let config = DbdpConfig {
+        n_paths: 16,
+        ..Default::default()
+    };
+    let fit = try_solve_dbdp(&constant, &config).unwrap();
+    assert!((fit.y0 - 1.).abs() < 1e-12);
+    assert!(fit.z0[0].abs() < 1e-12);
+    constant.forward_sde = ForwardSdeSpec::ou_equicorrelated(1, 0., 0., 0., 0., 0.);
+    assert!(try_solve_dbdp(&constant, &config).is_err());
+}
+
+#[test]
+fn cole_hopf_closed_forms_preserve_rescaled_quadratic_terms() {
+    // A unit volatility with drift 1/2 gives exactly zero log drift.
+    for (weight, gamma, rate) in [(1e200, 1e-200, 0.), (1e-200, 1e200, 0.), (1., 1., 1.1e-8)] {
+        let (y, z) = cole_hopf_affine_closed_form(
+            &[0.5],
+            &[0.],
+            &[1.],
+            &[vec![1.]],
+            1.,
+            rate,
+            gamma,
+            0.,
+            &[weight],
+        )
+        .unwrap();
+        let disc = (-rate).exp();
+        let discount_integral = if rate == 0.0 {
+            1.0
+        } else {
+            -(-rate).exp_m1() / rate
+        };
+        let expected = 0.5 * gamma * weight * weight * disc * discount_integral;
+        assert!((y / expected - 1.).abs() < 1e-14);
+        assert_eq!(z[0], disc * weight);
+    }
+    let (y, z) = cole_hopf_log_sum_exp_closed_form(
+        &[0.5],
+        &[0.],
+        &[1.],
+        &[vec![1.]],
+        1.,
+        1e200,
+        &[1.],
+        &[vec![1e-200]],
+    )
+    .unwrap();
+    assert!((y / 5e-201 - 1.).abs() < 1e-14);
+    assert_eq!(z[0], 1e-200);
+}
+
+#[test]
+fn gbm_log_coordinates_survive_unrepresentable_price_ratios() {
+    let gbm = ForwardSdeSpec::gbm_equicorrelated(1, 1e-300, 900., 0., 0.2, 0.);
+    let paths = simulate_fbsde_paths(&gbm, 1., 1, 2, true, 115).unwrap();
+    let payoffs = [
+        FbsdePayoffKind::AffineLogSpot {
+            constant: 0.0,
+            weights: vec![1.0],
+            anchor_spots: paths.anchor.clone(),
+        },
+        FbsdePayoffKind::LogSumExpLogSpot {
+            gamma: 1.0,
+            weights: vec![1.0],
+            loadings: vec![vec![1.0]],
+            anchor_spots: paths.anchor.clone(),
+        },
+    ];
+    for (s, x) in paths.states[1].iter().zip(&paths.coords[1]) {
+        let mut coord = [0.];
+        gbm.state_to_coords_f64(s, &paths.anchor, &mut coord);
+        assert!((coord[0] - x[0]).abs() < 1e-12);
+        for payoff in &payoffs {
+            let v = payoff.eval_real(&[Dual::<1>::variable(s[0], 0)], 0.);
+            assert!((v.val - x[0]).abs() < 1e-12);
+            assert!((v.d[0] * s[0] - 1.0).abs() < 1e-14);
+        }
+    }
+}
+
 fn rel_err(a: f64, b: f64) -> f64 {
     (a - b).abs() / (1.0 + b.abs())
 }
@@ -989,7 +1196,7 @@ fn test_doubly_reflected_dynkin_game_and_convergence_to_bermudan() {
             );
         }
         if idx == 1 {
-            // Certify primal-dual bracket on active doubly-reflected Dynkin game.
+            // Compare both estimates for the active doubly-reflected Dynkin game.
             let pd = try_certify_fbsde_primal_dual(
                 &dynkin_prob,
                 &sol,
@@ -2472,6 +2679,15 @@ fn test_antithetic_se_and_implicit_euler_pole_guards() {
     assert!((simd_even.eval_y0 - m_even).abs() < 1e-12);
     assert!((simd_even.eval_std_err - se_even).abs() < 1e-12);
 
+    // At weak reversion the drift is still one when the target is very large.
+    let mut weak = ou_prob.clone();
+    weak.forward_sde = ForwardSdeSpec::ou_equicorrelated(1, 1.0, 1e-200, 1e200, 0.5, 0.);
+    let (price, _) = try_eval_fbsde_frozen_policy_primal(&weak, &ou_pol, &even_cfg).unwrap();
+    let simd = try_compute_fbsde_simd8_sensitivities(&weak, &ou_pol, &even_cfg).unwrap();
+    assert!((price - 12.0).abs() < 1e-12);
+    assert!((simd.eval_y0 - price).abs() < 1e-12);
+    assert!((simd.d_spots[0] - 1.0).abs() < 1e-12);
+
     // Non-antithetic has strictly positive SE (~ 0.5 / sqrt(64) ~ 0.06).
     let no_anti_cfg = FbsdeSimd8Config {
         antithetic: false,
@@ -3492,4 +3708,634 @@ fn test_try_solve_dbdp_rejects_unconverged_smooth_c2_driver() {
     ));
     let sol_b = try_solve_dbdp(&bergman_prob, &ok_cfg).expect("smoothed Bergman should converge");
     assert!(sol_b.max_stationarity_residual < 1e-10);
+}
+
+#[test]
+fn polynomial_slices_use_each_total_degree_term_once() {
+    let problem = NonlinearFbsdeProblem {
+        forward_sde: ForwardSdeSpec::ou_equicorrelated(2, 0., 0., 0., 0.3, 0.),
+        driver: FbsdeDriverSpec::KnightianAmbiguity {
+            rate: 0.,
+            kappa: 0.,
+            upper_expectation: true,
+            smoothing_eps: 0.,
+        },
+        terminal_payoff: FbsdePayoffKind::LinearStateSum {
+            constant: 2.,
+            weights: vec![1., -1.],
+        },
+        obstacle: FbsdeObstacleSpec::Unreflected,
+        maturity: 1.,
+        n_steps: 2,
+    };
+    for basis in [
+        FbsdeBasisKind::HermitePolynomial { degree: 2 },
+        FbsdeBasisKind::ChebyshevPolynomial {
+            degree: 2,
+            clip_sigma: 3.,
+        },
+    ] {
+        let fit = try_solve_dbdp(
+            &problem,
+            &DbdpConfig {
+                basis,
+                n_paths: 64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // 1, x, y, x², xy, y²
+        assert_eq!(fit.slices[0].theta.len(), 6);
+        assert!(fit.eval_slice_u_and_z(1, &[1.]).is_err());
+        assert!(fit.eval_slice_u_and_z(0, &[1., f64::NAN]).is_err());
+        assert!(fit.slices[0].eval_u_and_z(&[1., 1.], &[vec![1.]]).is_err());
+        let mut bad = fit.clone();
+        bad.slices[0].theta.pop();
+        assert!(bad.eval_slice_u_and_z(1, &[1., 1.]).is_err());
+        bad = fit;
+        bad.times[1] = 0.9;
+        assert!(bad.validate_for_problem(&problem).is_err());
+    }
+}
+
+#[test]
+fn linear_primal_dual_values_use_the_same_implicit_discount_on_both_sides() {
+    let mut problem = NonlinearFbsdeProblem {
+        forward_sde: ForwardSdeSpec::ou_equicorrelated(1, 0., 0., 0., 0.3, 0.),
+        driver: FbsdeDriverSpec::KnightianAmbiguity {
+            rate: 0.,
+            kappa: 0.,
+            upper_expectation: true,
+            smoothing_eps: 0.,
+        },
+        terminal_payoff: FbsdePayoffKind::LinearStateSum {
+            constant: 10.,
+            weights: vec![0.],
+        },
+        obstacle: FbsdeObstacleSpec::Unreflected,
+        maturity: 1.,
+        n_steps: 1,
+    };
+    // A suboptimal initial mark yields the same exact bound for a deterministic claim.
+    let mut policy = try_solve_dbdp(
+        &problem,
+        &DbdpConfig {
+            n_paths: 16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    policy.y0 = 0.;
+    policy.continuation_y0 = 0.;
+    policy.z0.fill(0.);
+    let cfg = FbsdePrimalDualConfig {
+        n_eval_paths: 8,
+        ..Default::default()
+    };
+    for (upper_expectation, mark) in [(true, 0.), (false, 0.), (true, 1e18), (false, -1e18)] {
+        policy.y0 = mark;
+        for rate in [0.5, -0.75, -1.] {
+            problem.driver = FbsdeDriverSpec::KnightianAmbiguity {
+                rate,
+                kappa: 0.,
+                upper_expectation,
+                smoothing_eps: 0.,
+            };
+            let report = try_certify_fbsde_primal_dual(&problem, &policy, &cfg);
+            if rate == -1. {
+                assert!(matches!(
+                    report,
+                    Err(NonlinearFbsdeError::ConvergenceFailure(_))
+                ));
+            } else {
+                let report = report.unwrap();
+                let expected = 10. / (1. + rate);
+                assert!(
+                    (report.y0_lower_bound - expected).abs() < 1e-12,
+                    "{report:?}"
+                );
+                assert!(
+                    (report.y0_upper_bound - expected).abs() < 1e-12,
+                    "{report:?}"
+                );
+                assert_eq!(report.lower_bound_std_err, 0.);
+                assert_eq!(report.upper_bound_std_err, 0.);
+            }
+        }
+    }
+}
+
+#[test]
+fn fbsde_dimensions_and_overflow_fail_before_invalid_paths_are_exposed() {
+    let basis = FbsdeBasisKind::CosineRandomFourier {
+        num_features: usize::MAX,
+        length_scale: None,
+        seed: 1,
+    };
+    assert!(basis.validate(2).is_err());
+    let sde = ForwardSdeSpec::gbm_equicorrelated(1, 10., 0., 0., 0.1, 0.);
+    assert!(simulate_fbsde_paths(&sde, 1., usize::MAX, 2, false, 1).is_err());
+    assert!(simulate_fbsde_paths(&sde, 1., 2, usize::MAX, false, 1).is_err());
+    assert!(simulate_fbsde_paths(&sde, f64::from_bits(2), 3, 4, true, 1).is_err());
+    let sde = ForwardSdeSpec::gbm_equicorrelated(1, 10., 1e4, 0., 0.1, 0.);
+    assert!(simulate_fbsde_paths(&sde, 1., 2, 2, false, 1).is_err());
+}
+
+#[test]
+fn obstacle_bounds_reject_invalid_public_inputs_and_crossings_in_small_units() {
+    let active = |lower_payoff| FbsdeObstacleSpec::SinglyReflected {
+        lower_payoff,
+        exercise_mask: None,
+    };
+    let max = active(FbsdePayoffKind::MaxCall { strike: 1. });
+    assert!(max.eval_bounds_f64(0, &[], 0.).is_err());
+    assert!(max.eval_bounds_f64(0, &[1.], -1.).is_err());
+    let basket = active(FbsdePayoffKind::ArithmeticBasketCall {
+        strike: 1.,
+        weights: vec![1., 2.],
+    });
+    assert!(basket.eval_bounds_f64(0, &[1.], 0.).is_err());
+    let put = active(FbsdePayoffKind::EuropeanPut {
+        strike: 1.,
+        asset_index: 1,
+    });
+    assert!(put.eval_bounds_f64(0, &[1.], 0.).is_err());
+    let payoff = |constant| FbsdePayoffKind::LinearStateSum {
+        constant,
+        weights: vec![0.],
+    };
+    let walls = FbsdeObstacleSpec::DoublyReflected {
+        lower_payoff: payoff(2e-10),
+        upper_payoff: payoff(1e-10),
+        exercise_mask: None,
+        cancel_mask: None,
+    };
+    assert!(walls.eval_bounds_f64(0, &[1.], 0.).is_err());
+}
+
+#[test]
+fn fbsde_checked_pricers_reject_nonfinite_forward_states_and_negative_discounts() {
+    let mut p = NonlinearFbsdeProblem {
+        forward_sde: ForwardSdeSpec::gbm_equicorrelated(1, 1., 0., 0., 0.3, 0.),
+        driver: FbsdeDriverSpec::KnightianAmbiguity {
+            rate: 0.02,
+            kappa: 0.,
+            upper_expectation: true,
+            smoothing_eps: 0.,
+        },
+        terminal_payoff: FbsdePayoffKind::EuropeanPut {
+            strike: 1.,
+            asset_index: 0,
+        },
+        obstacle: FbsdeObstacleSpec::Unreflected,
+        maturity: 1.,
+        n_steps: 2,
+    };
+    let mut policy = try_solve_dbdp(
+        &p,
+        &DbdpConfig {
+            n_paths: 32,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let c = FbsdePrimalDualConfig {
+        n_eval_paths: 16,
+        ..Default::default()
+    };
+    let sc = FbsdeSimd8Config {
+        n_eval_paths: 16,
+        ..Default::default()
+    };
+    let reject = |p: &NonlinearFbsdeProblem| {
+        assert!(try_certify_fbsde_primal_dual(p, &policy, &c).is_err());
+        assert!(try_eval_fbsde_frozen_policy_primal(p, &policy, &sc).is_err());
+        assert!(try_compute_fbsde_simd8_sensitivities(p, &policy, &sc).is_err());
+    };
+    for drift in [1000., -1000.] {
+        p.forward_sde = ForwardSdeSpec::gbm_equicorrelated(1, 1., drift, 0., 0.3, 0.);
+        reject(&p);
+    }
+    p.forward_sde = ForwardSdeSpec::gbm_equicorrelated(1, 1., 0., 0., 0.3, 0.);
+    let mut invalid = p.clone();
+    invalid.driver = FbsdeDriverSpec::Bergman {
+        lending_rate: -3.,
+        borrowing_rate: -3.,
+        ref_rate: -3.,
+        smoothing_eps: 0.,
+    };
+    reject(&invalid);
+    policy.max_stationarity_residual = f64::NAN;
+    assert!(policy.validate_for_problem(&p).is_err());
+    policy.max_stationarity_residual = 0.;
+    policy.slices[0].stationarity_residual = f64::NAN;
+    assert!(policy.validate_for_problem(&p).is_err());
+    policy.slices[0].stationarity_residual = 0.;
+    policy.sigma0[0][0] = 0.;
+    assert!(policy.validate_for_problem(&p).is_err());
+}
+
+#[test]
+fn primal_dual_errors_include_uncertainty_of_the_hedging_dispersion() {
+    let mut p = NonlinearFbsdeProblem {
+        forward_sde: ForwardSdeSpec::ou_equicorrelated(1, 0., 0., 0., 0.3, 0.),
+        driver: FbsdeDriverSpec::KnightianAmbiguity {
+            rate: 0.02,
+            kappa: 0.4,
+            upper_expectation: true,
+            smoothing_eps: 0.,
+        },
+        terminal_payoff: FbsdePayoffKind::LinearStateSum {
+            constant: 0.,
+            weights: vec![1.],
+        },
+        obstacle: FbsdeObstacleSpec::Unreflected,
+        maturity: 1.,
+        n_steps: 1,
+    };
+    let mut policy = try_solve_dbdp(
+        &p,
+        &DbdpConfig {
+            n_paths: 32,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    policy.y0 = 0.;
+    policy.continuation_y0 = 0.;
+    policy.z0.fill(0.);
+    let cfg = FbsdePrimalDualConfig {
+        n_eval_paths: 16,
+        seed: 42,
+        ..Default::default()
+    };
+    // Every pair has zero mean residual. Only the squared shock is random.
+    let paths = simulate_fbsde_paths(
+        &p.forward_sde,
+        1.,
+        1,
+        16,
+        true,
+        cfg.seed ^ 0x5555_6666_7777_8888,
+    )
+    .unwrap();
+    let squared: Vec<_> = paths.states[1]
+        .iter()
+        .step_by(2)
+        .map(|s| (s[0] / 1.02).powi(2))
+        .collect();
+    let mean_sq = squared.iter().sum::<f64>() / 8.;
+    let se_sq = (squared.iter().map(|x| (x - mean_sq).powi(2)).sum::<f64>() / (7. * 8.)).sqrt();
+    let correction = (0.16_f64.exp_m1() * mean_sq * 16. / 15.).sqrt();
+    let expected_error = correction * se_sq / (2. * mean_sq);
+    for upper in [true, false] {
+        p.driver = FbsdeDriverSpec::KnightianAmbiguity {
+            rate: 0.02,
+            kappa: 0.4,
+            upper_expectation: upper,
+            smoothing_eps: 0.,
+        };
+        let report = try_certify_fbsde_primal_dual(&p, &policy, &cfg).unwrap();
+        let (actual, error) = if upper {
+            (report.y0_upper_bound, report.upper_bound_std_err)
+        } else {
+            (-report.y0_lower_bound, report.lower_bound_std_err)
+        };
+        assert!((actual - correction).abs() < 1e-14);
+        assert!((error - expected_error).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn primal_dual_paths_follow_the_requested_market_after_a_volatility_change() {
+    let mut problem = NonlinearFbsdeProblem {
+        forward_sde: ForwardSdeSpec::ou_equicorrelated(1, 0., 0., 0., 0.3, 0.),
+        driver: FbsdeDriverSpec::KnightianAmbiguity {
+            rate: 0.,
+            kappa: 0.,
+            upper_expectation: true,
+            smoothing_eps: 0.,
+        },
+        terminal_payoff: FbsdePayoffKind::LinearStateSum {
+            constant: 0.,
+            weights: vec![1.],
+        },
+        obstacle: FbsdeObstacleSpec::Unreflected,
+        maturity: 1.,
+        n_steps: 1,
+    };
+    let mut policy = try_solve_dbdp(
+        &problem,
+        &DbdpConfig {
+            n_paths: 16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    policy.y0 = 0.;
+    policy.continuation_y0 = 0.;
+    policy.z0.fill(0.);
+    let cfg = FbsdePrimalDualConfig {
+        n_eval_paths: 16,
+        antithetic: false,
+        ..Default::default()
+    };
+    let base = try_certify_fbsde_primal_dual(&problem, &policy, &cfg).unwrap();
+    problem.forward_sde = ForwardSdeSpec::ou_equicorrelated(1, 0., 0., 0., 0.6, 0.);
+    let bumped = try_certify_fbsde_primal_dual(&problem, &policy, &cfg).unwrap();
+    for (small, large) in [
+        (base.y0_lower_bound, bumped.y0_lower_bound),
+        (base.y0_upper_bound, bumped.y0_upper_bound),
+        (base.lower_bound_std_err, bumped.lower_bound_std_err),
+        (base.upper_bound_std_err, bumped.upper_bound_std_err),
+    ] {
+        assert!(
+            small != 0. && (large - 2. * small).abs() < 1e-14,
+            "{small} -> {large}"
+        );
+    }
+    // A unit state hedge has exposure sigma in each market.
+    policy.z0[0] = 0.3;
+    let hedged = try_certify_fbsde_primal_dual(&problem, &policy, &cfg).unwrap();
+    assert!(hedged.y0_lower_bound.abs() < 1e-14 && hedged.y0_upper_bound.abs() < 1e-14);
+    assert!(hedged.lower_bound_std_err < 1e-14 && hedged.upper_bound_std_err < 1e-14);
+    let cfg = FbsdeSimd8Config {
+        n_eval_paths: 16,
+        ..Default::default()
+    };
+    let aad = try_compute_fbsde_simd8_sensitivities(&problem, &policy, &cfg).unwrap();
+    assert!(aad.malliavin_ito_z0_l2_diff < 1e-14);
+    problem.terminal_payoff = FbsdePayoffKind::LinearStateSum {
+        constant: 0.,
+        weights: vec![1e160],
+    };
+    let scaled = try_compute_fbsde_simd8_sensitivities(&problem, &policy, &cfg).unwrap();
+    assert!((scaled.malliavin_ito_z0_l2_diff / 1e160 - 0.6).abs() < 1e-14);
+}
+
+#[test]
+fn bergman_smoothed_gradient_and_dual_keep_both_tails() {
+    let c = Dual2::<1>::from_value;
+    let d = FbsdeDriverSpec::Bergman {
+        lending_rate: c(0.),
+        borrowing_rate: c(1.),
+        ref_rate: c(0.),
+        smoothing_eps: 1e-8,
+    };
+    for u in [-100_f64, 0., 100.] {
+        let r = u.hypot(1e-8);
+        let x = Dual2::variable(u, 0);
+        let mut grad = [c(0.)];
+        let (price, dy) = d.eval_val_and_grad_real(c(0.), &[x], &[c(1.)], &mut grad);
+        let dual = d.to_primal().fenchel_dual_point(0., &[u], &[1.]);
+        let gap = 0.5e-8 * (1e-8 / r);
+        assert!((grad[0].val / price.d1[0] - 1.).abs() < 1e-14);
+        assert!((grad[0].d1[0] / (gap / r / r) - 1.).abs() < 1e-14);
+        assert!((price.d2[0][0] / (gap / r / r) - 1.).abs() < 1e-14);
+        assert_eq!(dy.val, -grad[0].val);
+        assert_eq!(dual.beta, grad[0].val);
+        assert_eq!(dual.gamma[0], -grad[0].val);
+        assert!((dual.conjugate_value / gap + 1.).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn knightian_values_gradients_and_duals_keep_exposure_units() {
+    for (x, eps) in [
+        (1e180_f64, 0.),
+        (1e-200, 0.),
+        (1e-6, 1.),
+        (1., 1e180),
+        (1., 1e-8),
+    ] {
+        let d = FbsdeDriverSpec::KnightianAmbiguity {
+            rate: 0.,
+            kappa: 1.,
+            upper_expectation: true,
+            smoothing_eps: eps,
+        };
+        let mut grad = [0.];
+        let (value, _) = d.eval_val_and_grad_f64(0., &[x], &[1.], &mut grad);
+        let dual = d.fenchel_dual_point(0., &[x], &[1.]);
+        let r = x.hypot(eps);
+        let expected = x * (x / r) / (1. + eps / r);
+        assert!((value / expected - 1.).abs() < 1e-14);
+        assert!((grad[0] / (x / r) - 1.).abs() < 1e-14);
+        assert_eq!(dual.gamma[0], -grad[0]);
+        if eps > 0. {
+            assert!((dual.conjugate_value / (expected * (eps / r)) - 1.).abs() < 1e-14);
+        } else {
+            assert_eq!(dual.conjugate_value, 0.);
+        }
+    }
+}
+
+#[test]
+fn continuous_ambiguity_and_euler_discount_have_distinct_mesh_biases() {
+    // At kappa=1, sigma=rate=1/2, Y=S and Z=sigma*S solve the
+    // continuous BSDE. The conditional Euler projections give the same
+    // answer since E[S_next*dW | S] = sigma*S*dt.
+    let mut previous = f64::INFINITY;
+    for n_steps in [1, 8] {
+        let problem = NonlinearFbsdeProblem {
+            forward_sde: ForwardSdeSpec::gbm_equicorrelated(1, 1., 0., 0., 0.5, 0.),
+            driver: FbsdeDriverSpec::KnightianAmbiguity {
+                rate: 0.5,
+                kappa: 1.,
+                upper_expectation: true,
+                smoothing_eps: 0.,
+            },
+            terminal_payoff: FbsdePayoffKind::EuropeanCall {
+                strike: 0.,
+                asset_index: 0,
+            },
+            obstacle: FbsdeObstacleSpec::Unreflected,
+            maturity: 1.,
+            n_steps,
+        };
+        let policy = try_solve_dbdp(
+            &problem,
+            &DbdpConfig {
+                basis: FbsdeBasisKind::HermitePolynomial { degree: 1 },
+                n_paths: 4096,
+                seed: 456,
+                ..DbdpConfig::default()
+            },
+        )
+        .unwrap();
+        // An affine log-spot policy has state-independent Z. Positive Z
+        // selects the same drift shift on every step of every sample.
+        for k in 0..n_steps {
+            assert!(policy.eval_slice_u_and_z(k, &[0.]).unwrap().1[0] > 0.);
+        }
+        let cfg = FbsdePrimalDualConfig {
+            n_eval_paths: 8192,
+            seed: 5643,
+            ..FbsdePrimalDualConfig::default()
+        };
+        let r = try_evaluate_fbsde_primal_dual(&problem, &policy, &cfg).unwrap();
+        let lower = r.y0_lower_bound;
+        let se = r.lower_bound_std_err;
+        let expected = 0.5_f64.exp() / (1. + 0.5 / n_steps as f64).powi(n_steps as i32);
+        assert!((lower - expected).abs() < 6. * se);
+        if n_steps == 1 {
+            assert_eq!(
+                r,
+                try_certify_fbsde_primal_dual(&problem, &policy, &cfg).unwrap()
+            );
+            assert!(lower - 8. * se > 1.);
+            assert!((r.y0_dbdp - 1.).abs() < 0.03);
+        }
+        assert!(lower < previous);
+        previous = lower;
+    }
+}
+
+#[test]
+fn at_the_money_black_and_knightian_limits_keep_tiny_diffusion() {
+    for s in [1., 100.] {
+        for vol in [1e-16, 1e-170] {
+            for call in [true, false] {
+                let (price, delta) = fbsde_black_scholes_call_put(s, s, 0., 0., vol, 1., call);
+                let (basket, z) = knightian_geometric_basket_closed_form(
+                    &[s],
+                    &[0.],
+                    &[0.],
+                    &[vol],
+                    &[vec![1.]],
+                    1.,
+                    0.,
+                    0.,
+                    true,
+                    s,
+                    &[1.],
+                    call,
+                )
+                .unwrap();
+                // For S=K, r=q=0 and T=1, both options cost S*erf(sigma/sqrt(8)).
+                let expected = s * vol / (2. * std::f64::consts::PI).sqrt();
+                let slope = if call { 0.5 } else { -0.5 };
+                for value in [price, basket] {
+                    assert!((value / expected - 1.).abs() < 1e-13);
+                }
+                assert!((delta - slope).abs() < 1e-14);
+                assert!((z[0] / (s * vol) - slope).abs() < 1e-14);
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_strike_and_zero_width_discounting_is_resolved_in_cash() {
+    let (price, delta) = fbsde_black_scholes_call_put(1e300, 0., 0., 800., 0.2, 1., true);
+    let expected = 1e300 * (-400f64).exp() * (-400f64).exp();
+    assert!(
+        (price / expected - 1.).abs() < 1e-14 && delta == 0.,
+        "zero-strike got {price:e}, delta {delta}, expected {expected:e}"
+    );
+}
+
+#[test]
+fn deterministic_forward_gap_preserves_tiny_carry() {
+    for call in [true, false] {
+        let r = if call { 1e-18_f64 } else { -1e-18 };
+        let (price, delta) = fbsde_black_scholes_call_put(100., 100., r, 0., 0., 1., call);
+        let expected = 100. * (-r).exp_m1().abs();
+        assert!(
+            (price / expected - 1.).abs() < 1e-14 && delta == r.signum(),
+            "r={r:e} price={price:e} expected {expected:e} delta={delta}"
+        );
+        assert_eq!(
+            fbsde_black_scholes_call_put(100., 100., 0., 0., 0., 1., call),
+            (0., 0.)
+        );
+    }
+}
+
+#[test]
+fn tiny_ambiguity_shift_is_independent_of_funding_discount() {
+    let value = |rate| {
+        knightian_geometric_basket_closed_form(
+            &[100.],
+            &[0.],
+            &[0.],
+            &[1e-16],
+            &[vec![1.]],
+            1.,
+            rate,
+            0.3,
+            true,
+            100.,
+            &[1.],
+            true,
+        )
+        .unwrap()
+    };
+    let (a, z) = value(0.);
+    let (b, g) = value(0.1);
+    let df = (-0.1f64).exp();
+    assert!(
+        (a * df / b - 1.).abs() < 1e-13 && (z[0] * df / g[0] - 1.).abs() < 1e-13,
+        "got {b:e} vs {:e}, z={:e} vs {:e}",
+        a * df,
+        g[0],
+        z[0] * df
+    );
+}
+
+#[test]
+fn geometric_basket_keeps_ties_and_neighboring_spot_returns() {
+    let k = 100_f64;
+    let call = FbsdePayoffKind::GeometricBasketCall {
+        strike: k,
+        weights: vec![0.5, 0.5],
+    };
+    let put = FbsdePayoffKind::GeometricBasketPut {
+        strike: k,
+        weights: vec![0.5, 0.5],
+    };
+    let spots = [k, k.next_up(), k.next_down(), 1., 200., 95., 101., k];
+    let _guard = SimdTapeScope::guard();
+    for (payoff, sign) in [(&call, 1.), (&put, -1.)] {
+        let lanes = payoff
+            .eval_simd8(&[ql_ad::TapeVar8::from_array(spots); 2], 0.)
+            .to_array();
+        for (i, s) in spots.into_iter().enumerate() {
+            let state = [Dual::<1>::variable(s, 0), Dual::from_value(s)];
+            let cash = payoff.eval_real(&state, 0.);
+            let expected = (sign * (s - k)).max(0.);
+            let slope = if expected > 0. { 0.5 * sign } else { 0. };
+            let tol = 1e-13 * expected;
+            assert!((cash.val - expected).abs() <= tol, "{s} {cash:?}");
+            assert!((lanes[i] - expected).abs() <= tol, "{s} {:?}", lanes);
+            assert!((cash.d[0] - slope).abs() < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn subnormal_geometric_basket_slope_survives_reciprocal_overflow() {
+    let strike = 1e-310f64;
+    let s = strike.next_up();
+    let payoff = FbsdePayoffKind::GeometricBasketCall {
+        strike,
+        weights: vec![0.5, 0.5],
+    };
+    let v = payoff.eval_real(&[Dual::<1>::variable(s, 0), Dual::from_value(s)], 0.);
+    let _guard = SimdTapeScope::guard();
+    let x = SimdTapeScope::input_splat(s);
+    SimdTapeScope::set_mark();
+    let y = payoff.eval_simd8(&[x, ql_ad::TapeVar8::from_f64(s)], 0.);
+    SimdTapeScope::propagate_to_mark(y);
+    SimdTapeScope::propagate_mark_to_start();
+    let avg = SimdTapeScope::reduce_lanes_to_f64(x.idx) / 8.;
+    assert_eq!(v.val, s - strike);
+    assert!((v.d[0] - 0.5).abs() < 1e-14);
+    assert!((avg - 0.5).abs() < 1e-14);
+    // The local curve under a relative spot bump is s * sqrt(1+h) - K.
+    let mut bumped = Dual2::<1>::from_value(s);
+    bumped.d1[0] = s;
+    let v = payoff.eval_real(&[bumped, Dual2::from_value(s)], 0.);
+    assert!((v.d1[0] / s - 0.5).abs() < 1e-12);
+    assert!((v.d2[0][0] / s + 0.25).abs() < 1e-12);
 }

@@ -174,8 +174,10 @@ pub(super) fn price(
 ) -> Result<Value> {
     let mut out = Value::empty();
     let mix = match dist {
-        ExerciseLaw::Point(y) => {
-            let v = marks.at(y)?;
+        ExerciseLaw::Point { state, omitted } => {
+            let v = marks.at(state)?;
+            out.omitted_probability_bound = omitted;
+            out.estimated_error = omitted * b.pay;
             out.knockout_npv = v.v.max(0.);
             out.exercise_probability = f64::from(v.v > 0.);
             out.spread_delta = if v.v == 0. && v.k != 0. {
@@ -183,7 +185,7 @@ pub(super) fn price(
             } else {
                 Some(if v.v > 0. { v.k } else { 0. })
             };
-            out.spread_gamma = out.spread_delta.map(|_| 0.);
+            out.spread_gamma = out.spread_delta.filter(|_| omitted == 0.).map(|_| 0.);
             return Ok(out);
         }
         ExerciseLaw::Random(v) => v,

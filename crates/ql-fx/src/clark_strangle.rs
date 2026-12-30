@@ -3,7 +3,7 @@
 //! 25-delta put/call strikes move with the two calibrated absolute volatilities.
 use super::{
     ClarkFxDeltaConventionSpec as Input, ClarkFxSmileCalibrationReport as Report, FxAtmConvention,
-    FxDeltaCalculator, FxDeltaConvention, FxDeltaError, FxOptionSide, black_delta::log_ratio,
+    FxDeltaCalculator, FxDeltaConvention, FxDeltaError, FxOptionSide, black_delta::vv_weight,
 };
 use ql_ad::{Dual, Real};
 use ql_vol::black76_price;
@@ -151,10 +151,8 @@ impl<T: Real> Market<T> {
     }
     /// Legacy log-strike quadratic, evaluated without floors; its wings extrapolate.
     fn vol(&self, w: &Wings<T>, k: T) -> Result<T, ClarkSmileError> {
-        let a = log_ratio(k, self.katm) / log_ratio(w.put, self.katm) * log_ratio(k, w.call)
-            / log_ratio(w.put, w.call);
-        let c = log_ratio(k, w.put) / log_ratio(w.call, w.put) * log_ratio(k, self.katm)
-            / log_ratio(w.call, self.katm);
+        let a = vv_weight(k, w.put, self.katm, w.call);
+        let c = vv_weight(k, w.call, w.put, self.katm);
         let v = a.mul_add(w.vp - self.atm, c.mul_add(w.vc - self.atm, self.atm));
         if v.all_lanes_finite() && v.val() >= 0. {
             Ok(v)
@@ -257,12 +255,12 @@ pub fn try_calibrate_clark_fx_delta_smile<T: Real>(
             }
         }
         let (root, slope) = result.ok_or(ClarkSmileError::NoConvergence)?;
-        let mut fitted = T::from_f64(root);
-        // The fixed-slope Newton map has zero derivative in the iterate at the root.
-        // Two jet corrections recover implicit delta and Hessian, including moving knots.
-        for _ in 0..2 {
-            fitted -= market.residual(fitted, s.rr_25d)? / slope;
-        }
+        let fitted = ql_ad::try_ift_lift_1d_fallible(
+            root,
+            slope,
+            |mean| market.residual(mean, s.rr_25d),
+            |_| ClarkSmileError::NotIdentified,
+        )?;
         let w = market.wings(fitted, s.rr_25d)?;
         if market.cost_error(&w)?.val().abs() > 5e-13 {
             return Err(ClarkSmileError::NoConvergence);

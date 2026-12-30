@@ -1,9 +1,14 @@
 //! Adaptive & orthogonal quadratures, oscillatory Filon integration, 2D iterated
 //! integration, Cash–Karp RK45 adaptive ODE solver, and Diethelm–Ford–Freed
 //! fractional Adams solver matching QuantLib `ql/math/integrals` and `ql/math/ode`.
+//!
+//! Adaptive meshes and error estimates use primal values. AD differentiates
+//! the accepted mesh. When a small or zero primal conceals oscillating
+//! sensitivities, check convergence using a fixed mesh, for example
+//! [`gauss_jacobi`] with both parameters zero and increasing order.
 
 use crate::solvers::MathError;
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff};
 
 /// Result of an adaptive quadrature call with error estimate and evaluation count.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -18,6 +23,53 @@ fn checked_value<T: Real>(value: T) -> Result<T, MathError> {
         .all_lanes_finite()
         .then_some(value)
         .ok_or(MathError::NonFiniteEvaluation)
+}
+
+// A rejected panel or ODE step must leave the preceding path intact.
+// Function evaluation counts and any other callback effects still advance.
+fn adaptive_trial<T>(
+    trial: impl FnOnce() -> Result<Option<T>, MathError>,
+) -> Result<Option<T>, MathError> {
+    match ql_ad::TapeScope::rollback_on_err(|| trial().map_err(Some)?.ok_or(None)) {
+        Ok(value) => Ok(Some(value)),
+        Err(None) => Ok(None),
+        Err(Some(e)) => Err(e),
+    }
+}
+
+// Allow room for the unnormalized Lobatto weights and for subnormal
+// samples that a long interval can return to the normal range.
+fn needs_scaled_panel<T: Real>(half: f64, values: &[T]) -> bool {
+    !(f64::MIN_POSITIVE * 4096. ..=2.0_f64.powi(128)).contains(&half)
+        || values.iter().any(|v| {
+            let x = v.val().abs();
+            x > f64::MAX / 4096. || (x > 0. && x < f64::MIN_POSITIVE * 4096.)
+        })
+}
+
+#[cold]
+fn scaled_panel<T: Real, const N: usize>(
+    a: f64,
+    b: f64,
+    y: &[T; N],
+    center: usize,
+    weight: impl Fn(usize) -> f64,
+) -> T {
+    let width = ScaledJetCoeff::from_f64(b) - ScaledJetCoeff::from_f64(a);
+    // Complete the unit mass before rounding subnormal half-way cases.
+    let half = width.scale_exp2(-1);
+    let mut remaining = ScaledJetCoeff::from_f64(2.);
+    let mut terms: [_; N] = std::array::from_fn(|i| {
+        let w = if i == center {
+            ScaledJetCoeff::ZERO
+        } else {
+            ScaledJetCoeff::from_f64(weight(i))
+        };
+        remaining = remaining - w;
+        (half * w, [y[i]])
+    });
+    terms[center].0 = half * remaining;
+    T::sum_products(&terms)
 }
 
 // 17-digit QUADPACK G7-K15 abscissae and weights on [-1, 1] (symmetric: 0..=7 from 0 outward).
@@ -68,37 +120,46 @@ fn gk15_recursive<T: Real, F: FnMut(f64) -> T>(
     let half = b.midpoint(-a);
     let center = a.midpoint(b);
 
-    let fc = checked_value(f(center))?;
-    let mut g7 = fc * G7_W[0];
-    let mut k15 = fc * K15_W[0];
-
-    let mut pair = |j: usize| -> Result<T, MathError> {
-        let t = half * K15_T[j];
-        let (left, right) = (f(center - t), f(center + t));
-        Ok(checked_value(left)? + checked_value(right)?)
-    };
-    for (j, &gw) in G7_W.iter().enumerate().skip(1) {
-        let j2 = 2 * j;
-        let fsum = pair(j2)?;
-        g7 += fsum * gw;
-        k15 += fsum * K15_W[j2];
-    }
-
-    for j2 in [1, 3, 5, 7] {
-        k15 += pair(j2)? * K15_W[j2];
-    }
-
-    g7 = g7 * half;
-    k15 = k15 * half;
+    let panel = adaptive_trial(|| {
+        let mut y = [T::zero(); 15];
+        y[0] = checked_value(f(center))?;
+        let order = [2, 4, 6, 1, 3, 5, 7];
+        for j in order {
+            let t = half * K15_T[j];
+            let (left, right) = (f(center - t), f(center + t));
+            y[2 * j - 1] = checked_value(left)?;
+            y[2 * j] = checked_value(right)?;
+        }
+        let scaled = needs_scaled_panel(half, &y);
+        let mut g7 = 0.;
+        let mut k15 = T::zero();
+        if !scaled {
+            g7 = y[0].val() * G7_W[0];
+            k15 = y[0] * K15_W[0];
+            for j in order {
+                let pair = y[2 * j - 1] + y[2 * j];
+                if j % 2 == 0 {
+                    g7 += pair.val() * G7_W[j / 2];
+                }
+                k15 += pair * K15_W[j];
+            }
+            k15 = k15 * half;
+            g7 *= half;
+        }
+        if scaled || !k15.all_lanes_finite() || !g7.is_finite() {
+            k15 = scaled_panel(a, b, &y, 0, |i| K15_W[i.div_ceil(2)]);
+            g7 = scaled_panel(a, b, &y.map(Real::val), 0, |i| {
+                let j = i.div_ceil(2);
+                if j % 2 == 0 { G7_W[j / 2] } else { 0. }
+            });
+        }
+        let error = checked_value((k15.val() - g7).abs())?;
+        Ok((error <= tol + relative * k15.val().abs()).then_some((k15, error)))
+    })?;
     *evals += 15;
-
-    let local_err = (k15.val() - g7.val()).abs();
-    if !local_err.is_finite() {
-        return Err(MathError::NonFiniteEvaluation);
-    }
-    if local_err <= tol + relative * k15.val().abs() {
-        *err_accum += local_err;
-        Ok(k15)
+    if let Some((value, error)) = panel {
+        *err_accum += error;
+        Ok(value)
     } else {
         if *evals + 30 > max_evals || !(a < center && center < b) || depth >= 256 {
             return Err(MathError::MaxIterations);
@@ -210,64 +271,90 @@ pub fn gauss_kronrod_integrate<T: Real, F: FnMut(f64) -> T>(
     Ok(gauss_kronrod_integrate_report(f, a, b, abs_tol, max_evals)?.value)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn gauss_lobatto_step<T: Real, F: FnMut(f64) -> T>(
-    f: &mut F,
-    a: f64,
-    b: f64,
-    fa: T,
-    fb: T,
-    acc: f64,
+fn lobatto_estimate<T: Real>(lo: f64, hi: f64, y: [T; 7], scaled: bool) -> T {
+    if !scaled {
+        let [a, b, c, d, e, f, g] = y;
+        let v = ((a + g) * 77.0 + (b + f) * 432.0 + (c + e) * 625.0 + d * 672.0)
+            * (hi.midpoint(-lo) / 1470.0);
+        if v.all_lanes_finite() {
+            return v;
+        }
+    }
+    scaled_panel(lo, hi, &y, 3, |i| {
+        [77., 432., 625., 672.][i.min(6 - i)] / 1470.
+    })
+}
+
+fn lobatto_panel<T: Real>(
+    f: &mut impl FnMut(f64) -> T,
+    x: [f64; 7],
+    y: [T; 7],
+    mut tol: f64,
+    convergence: Option<f64>,
     max_evals: usize,
     evals: &mut usize,
 ) -> Result<T, MathError> {
-    if *evals + 5 > max_evals {
-        return Err(MathError::MaxIterations);
-    }
-    let alpha = (2.0_f64 / 3.0).sqrt();
-    let beta = 1.0 / 5.0_f64.sqrt();
-    let h = b.midpoint(-a);
-    let m = a.midpoint(b);
-    let mll = m - alpha * h;
-    let ml = m - beta * h;
-    let mr = m + beta * h;
-    let mrr = m + alpha * h;
-
-    let fmll = f(mll);
-    let fml = f(ml);
-    let fm = f(m);
-    let fmr = f(mr);
-    let fmrr = f(mrr);
-    if !fmll.all_lanes_finite()
-        || !fml.all_lanes_finite()
-        || !fm.all_lanes_finite()
-        || !fmr.all_lanes_finite()
-        || !fmrr.all_lanes_finite()
-    {
+    if y.iter().any(|v| !v.all_lanes_finite()) {
         return Err(MathError::NonFiniteEvaluation);
     }
-    *evals += 5;
-
-    let integral2 = (fa + fb + (fml + fmr) * 5.0) * (h / 6.0);
-    let integral1 = ((fa + fb) * 77.0 + (fmll + fmrr) * 432.0 + (fml + fmr) * 625.0 + fm * 672.0)
-        * (h / 1470.0);
-
-    let diff = integral1.val() - integral2.val();
-    let dist = std::hint::black_box(acc + diff);
-    if dist == acc || mll <= a || b <= mrr {
-        if !(m > a && b > m) {
+    let h = x[6].midpoint(-x[0]);
+    let scaled = needs_scaled_panel(h, &y);
+    let f0 = y.map(Real::val);
+    let fine = lobatto_estimate(x[0], x[6], f0, scaled);
+    let coarse = if scaled {
+        scaled_panel(x[0], x[6], &f0, 3, |i| [1., 0., 5., 0.][i.min(6 - i)] / 6.)
+    } else {
+        (f0[0] + f0[6] + (f0[2] + f0[4]) * 5.) * (h / 6.)
+    };
+    if let Some(estimate) = convergence {
+        let r = (fine - estimate).abs() / (coarse - estimate).abs();
+        if r > 0. && r < 1. {
+            tol /= r;
+        }
+    }
+    let diff = fine - coarse;
+    let acc = tol / f64::EPSILON;
+    let converged = if acc.is_finite() {
+        std::hint::black_box(acc + diff) == acc
+    } else {
+        diff.abs() <= tol
+    };
+    if converged || x[1] <= x[0] || x[6] <= x[5] {
+        if !(x[0] < x[3] && x[3] < x[6]) {
             return Err(MathError::MaxIterations);
         }
-        Ok(integral1)
-    } else {
-        let s1 = gauss_lobatto_step(f, a, mll, fa, fmll, acc, max_evals, evals)?;
-        let s2 = gauss_lobatto_step(f, mll, ml, fmll, fml, acc, max_evals, evals)?;
-        let s3 = gauss_lobatto_step(f, ml, m, fml, fm, acc, max_evals, evals)?;
-        let s4 = gauss_lobatto_step(f, m, mr, fm, fmr, acc, max_evals, evals)?;
-        let s5 = gauss_lobatto_step(f, mr, mrr, fmr, fmrr, acc, max_evals, evals)?;
-        let s6 = gauss_lobatto_step(f, mrr, b, fmrr, fb, acc, max_evals, evals)?;
-        Ok(s1 + s2 + s3 + s4 + s5 + s6)
+        return checked_value(lobatto_estimate(x[0], x[6], y, scaled));
     }
+    let mut child = |i: usize| {
+        if *evals + 5 > max_evals {
+            return Err(MathError::MaxIterations);
+        }
+        let z = lobatto_nodes(x[i], x[i + 1]);
+        let v = [y[i], f(z[1]), f(z[2]), f(z[3]), f(z[4]), f(z[5]), y[i + 1]];
+        *evals += 5;
+        lobatto_panel(f, z, v, tol, None, max_evals, evals)
+    };
+    let mut total = child(0)?;
+    for i in 1..6 {
+        total += child(i)?;
+    }
+    Ok(total)
+}
+
+fn lobatto_nodes(a: f64, b: f64) -> [f64; 7] {
+    let alpha = (2.0_f64 / 3.0).sqrt();
+    let beta = 1.0 / 5.0_f64.sqrt();
+    let m = a.midpoint(b);
+    let h = b.midpoint(-a);
+    [
+        a,
+        m - alpha * h,
+        m - beta * h,
+        m,
+        m + beta * h,
+        m + alpha * h,
+        b,
+    ]
 }
 
 /// Adaptive 4-point Gauss–Lobatto quadrature with Gander–Gautschi 7/13-point Kronrod
@@ -298,105 +385,65 @@ pub fn gauss_lobatto_integrate_with_options<T: Real, F: FnMut(f64) -> T>(
         }
         let (lo, hi, sign) = if a < b { (a, b, 1.0) } else { (b, a, -1.0) };
 
-        let alpha = (2.0_f64 / 3.0).sqrt();
-        let beta = 1.0 / 5.0_f64.sqrt();
-        let x1 = 0.942_882_415_695_479_7;
-        let x2 = 0.641_853_342_345_781_3;
-        let x3 = 0.236_383_199_662_149_88;
-
-        let m = lo.midpoint(hi);
+        let x = lobatto_nodes(lo, hi);
+        let y = x.map(&mut f);
+        // Only the seven shared samples enter the accepted quadrature.
+        let extra = ql_ad::TapeScope::probe(|| {
+            let h = hi.midpoint(-lo);
+            let mut values = [0.; 6];
+            for (ij, t) in [
+                0.942_882_415_695_479_7,
+                0.641_853_342_345_781_3,
+                0.236_383_199_662_149_88,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                values[2 * ij] = checked_value(f(x[3] - t * h))?.val();
+                values[2 * ij + 1] = checked_value(f(x[3] + t * h))?.val();
+            }
+            Ok(values)
+        })?;
+        let [y1, y3, y5, y7, y9, y11, y13] = y.map(Real::val);
+        let [f1, f2, f3, f4, f5, f6] = extra;
+        let marks = [y1, f1, y3, f3, y5, f5, y7, f6, y9, f4, y11, f2, y13];
+        let weights = [
+            0.015_827_191_973_480_183,
+            0.094_273_840_218_850_05,
+            0.155_071_987_336_585_4,
+            0.188_821_573_960_182_45,
+            0.199_773_405_226_858_53,
+            0.224_926_465_333_339_53,
+            0.242_611_071_901_407_73,
+        ];
         let h = hi.midpoint(-lo);
-
-        let y1 = f(lo);
-        let y3 = f(m - alpha * h);
-        let y5 = f(m - beta * h);
-        let y7 = f(m);
-        let y9 = f(m + beta * h);
-        let y11 = f(m + alpha * h);
-        let y13 = f(hi);
-
-        let f1 = f(m - x1 * h);
-        let f2 = f(m + x1 * h);
-        let f3 = f(m - x2 * h);
-        let f4 = f(m + x2 * h);
-        let f5 = f(m - x3 * h);
-        let f6 = f(m + x3 * h);
-
-        for v in [
-            &y1, &y3, &y5, &y7, &y9, &y11, &y13, &f1, &f2, &f3, &f4, &f5, &f6,
-        ] {
-            if !v.all_lanes_finite() {
-                return Err(MathError::NonFiniteEvaluation);
-            }
-        }
-
-        let acc_est = h
-            * (0.015_827_191_973_480_183 * (y1.val() + y13.val())
-                + 0.094_273_840_218_850_05 * (f1.val() + f2.val())
-                + 0.155_071_987_336_585_4 * (y3.val() + y11.val())
-                + 0.188_821_573_960_182_45 * (f3.val() + f4.val())
-                + 0.199_773_405_226_858_53 * (y5.val() + y9.val())
-                + 0.224_926_465_333_339_53 * (f5.val() + f6.val())
-                + 0.242_611_071_901_407_73 * y7.val());
-
-        let integral2 = (y1 + y13 + (y5 + y9) * 5.0) * (h / 6.0);
-        let integral1 = ((y1 + y13) * 77.0 + (y3 + y11) * 432.0 + (y5 + y9) * 625.0 + y7 * 672.0)
-            * (h / 1470.0);
-
-        let mut r = 1.0;
-        if use_convergence_estimate {
-            let i2 = integral2.val();
-            let i1 = integral1.val();
-            let denom = (i2 - acc_est).abs();
-            if denom != 0.0 {
-                r = (i1 - acc_est).abs() / denom;
-            }
-            if r == 0.0 || r > 1.0 || !r.is_finite() {
-                r = 1.0;
-            }
-        }
-
-        let eff_tol = match rel_tol {
-            Some(rt) => {
-                if acc_est == 0.0
-                    && (f1.val() != 0.0
-                        || f2.val() != 0.0
-                        || f3.val() != 0.0
-                        || f4.val() != 0.0
-                        || f5.val() != 0.0
-                        || f6.val() != 0.0)
-                {
-                    return Err(MathError::Singular);
-                }
-                let rt_eff = rt.max(f64::EPSILON);
-                abs_tol.min(acc_est.abs() * rt_eff) / (r * f64::EPSILON)
-            }
-            None => abs_tol / (r * f64::EPSILON),
-        };
-
-        // Check root 7-point Lobatto convergence on the already-evaluated 13-point
-        // panel before spending further evaluations on child subdivisions.
-        let mll = m - alpha * h;
-        let ml = m - beta * h;
-        let mr = m + beta * h;
-        let mrr = m + alpha * h;
-        let diff = integral1.val() - integral2.val();
-        let dist = std::hint::black_box(eff_tol + diff);
-        let integral = if dist == eff_tol || mll <= lo || hi <= mrr {
-            if !(m > lo && hi > m) {
-                return Err(MathError::MaxIterations);
-            }
-            integral1
+        let acc_est = if needs_scaled_panel(h, &marks) {
+            scaled_panel(lo, hi, &marks, 6, |i| weights[i.min(12 - i)])
         } else {
-            let mut evals = 13;
-            let s1 = gauss_lobatto_step(&mut f, lo, mll, y1, y3, eff_tol, max_evals, &mut evals)?;
-            let s2 = gauss_lobatto_step(&mut f, mll, ml, y3, y5, eff_tol, max_evals, &mut evals)?;
-            let s3 = gauss_lobatto_step(&mut f, ml, m, y5, y7, eff_tol, max_evals, &mut evals)?;
-            let s4 = gauss_lobatto_step(&mut f, m, mr, y7, y9, eff_tol, max_evals, &mut evals)?;
-            let s5 = gauss_lobatto_step(&mut f, mr, mrr, y9, y11, eff_tol, max_evals, &mut evals)?;
-            let s6 = gauss_lobatto_step(&mut f, mrr, hi, y11, y13, eff_tol, max_evals, &mut evals)?;
-            s1 + s2 + s3 + s4 + s5 + s6
+            let mut sum = 0.;
+            for i in 0..6 {
+                sum += weights[i] * (marks[i] + marks[12 - i]);
+            }
+            h * (sum + weights[6] * marks[6])
         };
+        let tol = if let Some(rt) = rel_tol {
+            if acc_est == 0. && extra.iter().any(|v| *v != 0.) {
+                return Err(MathError::Singular);
+            }
+            abs_tol.min(acc_est.abs() * rt.max(f64::EPSILON))
+        } else {
+            abs_tol
+        };
+        let mut evals = 13;
+        let integral = lobatto_panel(
+            &mut f,
+            x,
+            y,
+            tol,
+            use_convergence_estimate.then_some(acc_est),
+            max_evals,
+            &mut evals,
+        )?;
         checked_value(integral * sign)
     })
 }
@@ -412,8 +459,162 @@ pub fn gauss_lobatto_integrate<T: Real, F: FnMut(f64) -> T>(
     gauss_lobatto_integrate_with_options(f, a, b, abs_tol, None, true, max_evals)
 }
 
+struct DeSample<T> {
+    first: T,
+    second: Option<T>,
+    weight: f64,
+}
+
+// Both double-exponential rules start with unit spacing and then add
+// only odd nodes. The finite rule pairs its two rays, the half-infinite
+// rule walks the negative ray before the positive one.
+fn double_exponential<T: Real>(
+    half: Option<f64>,
+    rel_tol: f64,
+    max_refinements: usize,
+    mut sample: impl FnMut(f64) -> Result<Option<DeSample<T>>, MathError>,
+) -> Result<T, MathError> {
+    let (rays, min_tail, tail_factor): (&[f64], _, _) = if half.is_some() {
+        (&[1.], 4, 1.)
+    } else {
+        (&[-1., 1.], 3, 0.1)
+    };
+    let tol = rel_tol.max(4. * f64::EPSILON);
+    let width = half.unwrap_or(1.);
+    let mut h = 1.;
+    let (mut sum, mut l1) = (0., 0.);
+    let (mut prev, mut prev_diff) = (0., f64::INFINITY);
+    let mut shift = 0_i32;
+    let mut risks = Vec::new();
+    for level in 0..=max_refinements {
+        let (mut layer, mut norm) = (0., 0.);
+        let mut add = |node: DeSample<T>| -> Result<_, MathError> {
+            let DeSample {
+                first,
+                second,
+                weight,
+            } = node;
+            let w = ScaledJetCoeff::from_f64(weight);
+            // The chosen mesh must depend only on cash. A derivative can
+            // have an entirely different exponent. Contract the live terms
+            // with their final mesh weights once the step is known.
+            for x in [Some(first), second].into_iter().flatten() {
+                if x.has_nonzero_derivative_lanes() {
+                    let change = x - x.val();
+                    if half.is_some() {
+                        risks.push((w, [change]));
+                    } else {
+                        // This rule checks the transformed half-line
+                        // integrand, including its stored sensitivities.
+                        risks.push((
+                            ScaledJetCoeff::from_f64(1.),
+                            [checked_value(change * weight)?],
+                        ));
+                    }
+                }
+            }
+            let a = first.val();
+            let b = second.map_or(0., Real::val);
+            let peak = a.abs().max(b.abs());
+            let room = f64::MAX * 2_f64.powi(-65) / weight.max(1.);
+            if shift == 0 && l1 + norm == 0. && peak > 0. && peak < f64::MIN_POSITIVE * 4096. {
+                shift = 512;
+            }
+            if shift >= 0 && peak > room * 2_f64.powi(-shift) {
+                let unit = 2_f64.powi(-64 - shift);
+                shift = -64;
+                sum *= unit;
+                layer *= unit;
+                l1 *= unit;
+                norm *= unit;
+                prev *= unit;
+                prev_diff *= unit;
+            }
+            let (v, mass) = if shift == 0 {
+                ((a + b) * weight, (a.abs() + b.abs()) * weight)
+            } else {
+                let k = w.scale_exp2(i64::from(shift));
+                (
+                    (k * a + k * b).to_f64(),
+                    (k * a.abs() + k * b.abs()).to_f64(),
+                )
+            };
+            layer += v;
+            norm += mass;
+            Ok((v.abs(), l1 + norm))
+        };
+        if level == 0
+            && let Some(center) = sample(0.)?
+        {
+            add(center)?;
+        }
+        for &ray in rays {
+            let mut k = 1_usize;
+            while let Some(node) = sample(ray * (k as f64 * h))? {
+                let (size, running) = add(node)?;
+                if level == 0 {
+                    if running > 0.
+                        && k >= min_tail
+                        && size <= tail_factor * f64::EPSILON * running.max(f64::MIN_POSITIVE)
+                    {
+                        break;
+                    }
+                    k += 1;
+                } else {
+                    if running > 0.
+                        && k as f64 * h > 2.
+                        && h * size <= 0.1 * f64::EPSILON * (running * h).max(f64::MIN_POSITIVE)
+                    {
+                        break;
+                    }
+                    k += 2;
+                }
+            }
+        }
+        sum += layer;
+        l1 += norm;
+        if !sum.is_finite() || !l1.is_finite() {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        let estimate = sum * h;
+        let diff = (estimate - prev).abs();
+        let limit = tol * (l1 * h).max(estimate.abs()).max(f64::MIN_POSITIVE);
+        let error = if prev_diff > 0. && diff < prev_diff {
+            (diff * (diff / prev_diff)).max(diff * f64::EPSILON.sqrt())
+        } else {
+            diff
+        };
+        // A vanishing integrand supplies no estimate of resolution.
+        // As with the ray cutoff, retain the full window in this case.
+        let min_level = if l1 == 0. { 5 } else { 2 };
+        if (level >= min_level && error <= limit)
+            || (level == max_refinements && diff <= 10. * limit)
+        {
+            let area = ScaledJetCoeff::from_f64(width) * h;
+            let value = if shift == 0 && (width * h).is_normal() {
+                sum * (width * h)
+            } else {
+                (area.scale_exp2(-i64::from(shift)) * sum).to_f64()
+            };
+            let cash = T::from_f64(value);
+            if risks.is_empty() {
+                return checked_value(cash);
+            }
+            for (w, _) in &mut risks {
+                *w = *w * area;
+            }
+            return checked_value(cash + T::sum_products(&risks));
+        }
+        prev = estimate;
+        prev_diff = diff;
+        h *= 0.5;
+    }
+    Err(MathError::MaxIterations)
+}
+
 /// Takahasi–Mori double-exponential `tanh-sinh` quadrature on `[a, b]`
 /// (`QuantLib::TanhSinhIntegral`), handling integrable endpoint singularities.
+/// Adjacent floating-point limits admit only the rounded midpoint sample.
 pub fn tanh_sinh_integrate<T: Real, F: FnMut(f64) -> T>(
     mut f: F,
     a: f64,
@@ -432,126 +633,45 @@ pub fn tanh_sinh_integrate<T: Real, F: FnMut(f64) -> T>(
             return Ok(T::zero());
         }
         let (lo, hi, sign) = if a < b { (a, b, 1.0) } else { (b, a, -1.0) };
-        let half_len = hi.midpoint(-lo);
-        let center = lo.midpoint(hi);
-        let tol = rel_tol.max(4.0 * f64::EPSILON);
-
-        // At t = 0: u = 0, weight = pi / 2.
-        let f0 = checked_value(f(center))?;
-        let w0 = std::f64::consts::FRAC_PI_2;
-        let mut sum = f0 * w0;
-        let mut l1 = f0.val().abs() * w0;
-
-        // Helper evaluating symmetric pair at t > 0 using endpoint complement delta = 2 / (exp(2s) + 1)
-        // so lo + half_len * delta retains full mantissa precision near both endpoints.
-        let eval_pair = |f: &mut F, t: f64| -> Result<Option<(T, f64)>, MathError> {
-            let sh = t.sinh();
-            let s = std::f64::consts::FRAC_PI_2 * sh;
-            if s > 350.0 {
-                return Ok(None);
-            }
-            let ch_t = t.cosh();
-            let exp_neg_2s = (-2.0 * s).exp();
-            let one_plus = 1.0 + exp_neg_2s;
-            // 1 / cosh^2(s) = 4 * exp(-2s) / (1 + exp(-2s))^2
-            let sech2_s = 4.0 * exp_neg_2s / (one_plus * one_plus);
-            let weight = std::f64::consts::FRAC_PI_2 * ch_t * sech2_s;
-            if weight <= 4.0 * f64::MIN_POSITIVE {
-                return Ok(None);
-            }
-            // 1 - tanh(s) = 2 * exp(-2s) / (1 + exp(-2s))
-            let delta = 2.0 * exp_neg_2s / one_plus;
-            let offset = half_len * delta;
-            let xl = lo + offset;
-            let xr = hi - offset;
-            let has_left = xl > lo;
-            let has_right = xr < hi;
-            if !has_left && !has_right {
-                return Ok(None);
-            }
-            let mut pair = T::zero();
-            let mut abs_sum = 0.0_f64;
-            if has_left {
-                let fl = checked_value(f(xl))?;
-                pair += fl;
-                abs_sum += fl.val().abs();
-            }
-            if has_right {
-                let fr = checked_value(f(xr))?;
-                pair += fr;
-                abs_sum += fr.val().abs();
-            }
-            let pair_sum = pair * weight;
-            let pair_l1 = abs_sum * weight;
-            Ok(Some((pair_sum, pair_l1)))
-        };
-
-        // Level 0: h = 1.0, j = 1, 2, ...
-        let mut j = 1_usize;
-        while let Some((ps, pl1)) = eval_pair(&mut f, j as f64)? {
-            sum += ps;
-            l1 += pl1;
-            if ps.val().abs() <= f64::EPSILON * l1.max(f64::MIN_POSITIVE) && j >= 4 {
-                break;
-            }
-            j += 1;
-            if j > 64 {
-                break;
-            }
+        if lo.next_up() == hi {
+            return checked_value(checked_value(f(lo.midpoint(hi)))? * (b - a));
         }
-
-        let mut prev_est = sum * half_len;
-        let mut prev_l1 = l1 * half_len;
-        let mut prev_diff = f64::INFINITY;
-        let mut h = 1.0_f64;
-
-        for level in 1..=max_refinements {
-            h *= 0.5;
-            let mut odd_sum = T::zero();
-            let mut odd_l1 = 0.0_f64;
-            let mut k = 1_usize;
-            while let Some((ps, pl1)) = eval_pair(&mut f, k as f64 * h)? {
-                let t = k as f64 * h;
-                odd_sum += ps;
-                odd_l1 += pl1;
-                let scale_ref = ((l1 + odd_l1) * h).max(f64::MIN_POSITIVE);
-                if h * ps.val().abs() <= 0.1 * f64::EPSILON * scale_ref && t > 2.0 {
-                    break;
-                }
-                k += 2;
-                if k > (1_usize << (level + 6)) {
-                    break;
-                }
+        let half = hi.midpoint(-lo);
+        let value = double_exponential(Some(half), rel_tol, max_refinements, |t| {
+            let c = std::f64::consts::FRAC_PI_2;
+            if t == 0. {
+                return Ok(Some(DeSample {
+                    first: checked_value(f(lo.midpoint(hi)))?,
+                    second: None,
+                    weight: c,
+                }));
             }
-            sum += odd_sum;
-            l1 += odd_l1;
-            let est = sum * (half_len * h);
-            let est_l1 = l1 * (half_len * h);
-            let diff = (est.val() - prev_est.val()).abs();
-
-            // Double-exponential error estimate: quadratic decay once asymptotic regime is entered.
-            let err_est = if level >= 2 && prev_diff > 0.0 && diff < prev_diff {
-                (diff * (diff / prev_diff)).max(diff * f64::EPSILON.sqrt())
-            } else {
-                diff
+            let s = c * t.sinh();
+            if s > 350. {
+                return Ok(None);
+            }
+            let z = (-2. * s).exp();
+            let den = 1. + z;
+            let weight = c * t.cosh() * (4. * z / (den * den));
+            if weight <= 4. * f64::MIN_POSITIVE {
+                return Ok(None);
+            }
+            // Use 1−tanh(s) directly to retain endpoint resolution.
+            let offset = half * (2. * z / den);
+            let (x, y) = (lo + offset, hi - offset);
+            let (first, second) = match (x > lo, y < hi) {
+                (true, true) => (checked_value(f(x))?, Some(checked_value(f(y))?)),
+                (true, false) => (checked_value(f(x))?, None),
+                (false, true) => (checked_value(f(y))?, None),
+                (false, false) => return Ok(None),
             };
-            if level >= 2
-                && (err_est <= tol * est_l1.max(est.val().abs()).max(f64::MIN_POSITIVE)
-                    || diff == 0.0)
-            {
-                return checked_value(est * sign);
-            }
-            prev_diff = diff;
-            prev_est = est;
-            prev_l1 = est_l1;
-        }
-
-        // Return converged finest level if residual change is within loose tolerance, else error.
-        if prev_diff <= 10.0 * tol * prev_l1.max(prev_est.val().abs()).max(f64::MIN_POSITIVE) {
-            checked_value(prev_est * sign)
-        } else {
-            Err(MathError::MaxIterations)
-        }
+            Ok(Some(DeSample {
+                first,
+                second,
+                weight,
+            }))
+        })?;
+        Ok(value * sign)
     })
 }
 
@@ -570,109 +690,29 @@ pub fn exp_sinh_integrate<T: Real, F: FnMut(f64) -> T>(
         if max_refinements == 0 {
             return Err(MathError::MaxIterations);
         }
-        let tol = rel_tol.max(4.0 * f64::EPSILON);
-
-        let eval_point = |f: &mut F, t: f64| -> Result<Option<(T, f64)>, MathError> {
-            if t.abs() > 7.0 {
-                return Ok(None);
-            }
+        double_exponential(None, rel_tol, max_refinements, |t| {
             let s = std::f64::consts::FRAC_PI_2 * t.sinh();
             if !(-700.0..=700.0).contains(&s) {
                 return Ok(None);
             }
             let u = s.exp();
-            let w = std::f64::consts::FRAC_PI_2 * t.cosh() * u;
-            if !u.is_finite() || !w.is_finite() || w <= 4.0 * f64::MIN_POSITIVE {
-                return Ok(None);
-            }
+            let weight = std::f64::consts::FRAC_PI_2 * t.cosh() * u;
             let x = a + u;
-            if !x.is_finite() || (s < -40.0 && x == a) {
+            if !x.is_finite() || (s < -40. && x == a) || weight <= 4. * f64::MIN_POSITIVE {
                 return Ok(None);
             }
-            let fx = f(x);
-            // Far out in the upper tail f(x) may underflow cleanly to 0; if x is huge and
-            // an expression overflows inside f(x) beyond integrable decay, stop the tail.
-            if !fx.all_lanes_finite() {
-                if t > 3.5 && !fx.val().is_finite() {
-                    return Ok(None);
-                }
-                return Err(MathError::NonFiniteEvaluation);
+            let first = f(x);
+            // Preserve the truncation convention for overflowing expressions
+            // in the far upper tail of an otherwise decaying integrand.
+            if t > 3.5 && !first.val().is_finite() {
+                return Ok(None);
             }
-            let term = checked_value(fx * w)?;
-            Ok(Some((term, term.val().abs())))
-        };
-
-        // Level 0: h = 1.0, t = 0, +-1, +-2, ...
-        let (mut sum, mut l1) = match eval_point(&mut f, 0.0)? {
-            Some((v, a0)) => (v, a0),
-            None => (T::zero(), 0.0),
-        };
-        for sign in [-1.0_f64, 1.0_f64] {
-            let mut j = 1_usize;
-            while let Some((v, av)) = eval_point(&mut f, sign * j as f64)? {
-                sum += v;
-                l1 += av;
-                if av <= 0.1 * f64::EPSILON * l1.max(f64::MIN_POSITIVE) && j >= 3 {
-                    break;
-                }
-                j += 1;
-                if j > 16 {
-                    break;
-                }
-            }
-        }
-
-        let mut prev_est = sum;
-        let mut prev_l1 = l1;
-        let mut prev_diff = f64::INFINITY;
-        let mut h = 1.0_f64;
-
-        for level in 1..=max_refinements {
-            h *= 0.5;
-            let mut odd_sum = T::zero();
-            let mut odd_l1 = 0.0_f64;
-            for sign in [-1.0_f64, 1.0_f64] {
-                let mut k = 1_usize;
-                while let Some((v, av)) = eval_point(&mut f, sign * (k as f64 * h))? {
-                    let t = sign * (k as f64 * h);
-                    odd_sum += v;
-                    odd_l1 += av;
-                    let ref_l1 = ((l1 + odd_l1) * h).max(f64::MIN_POSITIVE);
-                    if h * av <= 0.1 * f64::EPSILON * ref_l1 && t.abs() > 2.0 {
-                        break;
-                    }
-                    k += 2;
-                    if k > (1_usize << (level + 5)) {
-                        break;
-                    }
-                }
-            }
-            sum += odd_sum;
-            l1 += odd_l1;
-            let est = sum * h;
-            let est_l1 = l1 * h;
-            let diff = (est.val() - prev_est.val()).abs();
-            let err_est = if level >= 2 && prev_diff > 0.0 && diff < prev_diff {
-                (diff * (diff / prev_diff)).max(diff * f64::EPSILON.sqrt())
-            } else {
-                diff
-            };
-            if level >= 2
-                && (err_est <= tol * est_l1.max(est.val().abs()).max(f64::MIN_POSITIVE)
-                    || diff == 0.0)
-            {
-                return checked_value(est);
-            }
-            prev_diff = diff;
-            prev_est = est;
-            prev_l1 = est_l1;
-        }
-
-        if prev_diff <= 10.0 * tol * prev_l1.max(prev_est.val().abs()).max(f64::MIN_POSITIVE) {
-            checked_value(prev_est)
-        } else {
-            Err(MathError::MaxIterations)
-        }
+            Ok(Some(DeSample {
+                first: checked_value(first)?,
+                second: None,
+                weight,
+            }))
+        })
     })
 }
 
@@ -717,6 +757,90 @@ pub struct GaussianQuadratureRule {
     nodes: Vec<f64>,
     weights: Vec<f64>,
     quantlib_weights: Vec<f64>,
+    // Preserve cash scaling when a raw weight rounds away in the f64 slice.
+    tiny_weights: Box<[(usize, ScaledJetCoeff)]>,
+}
+
+// Check the product before it rounds away or a partial sum overflows.
+// The square-root bound leaves room for any addressable number of terms.
+#[inline]
+fn ordinary_product(x: f64, weight: f64) -> bool {
+    (f64::MIN_POSITIVE..f64::MAX.sqrt()).contains(&(x * weight).abs()) || x == 0. || weight == 0.
+}
+
+// Forward risk can have very different units from the primal. Inspect
+// stored lanes directly, without creating any trial operations on a tape.
+trait QuadratureSample: Real {
+    fn fits(self, weight: f64) -> bool;
+}
+
+impl<T: Real> QuadratureSample for T {
+    default fn fits(self, weight: f64) -> bool {
+        !Self::has_nested_derivatives() && ordinary_product(self.val(), weight)
+    }
+}
+
+impl<const N: usize> QuadratureSample for ql_ad::Dual<N> {
+    fn fits(self, weight: f64) -> bool {
+        ordinary_product(self.val, weight) && self.d.iter().all(|&x| ordinary_product(x, weight))
+    }
+}
+
+impl<const N: usize> QuadratureSample for ql_ad::Dual2<N> {
+    fn fits(self, weight: f64) -> bool {
+        ordinary_product(self.val, weight)
+            && self
+                .d1
+                .iter()
+                .chain(self.d2.iter().flatten())
+                .all(|&x| ordinary_product(x, weight))
+    }
+}
+
+impl<T: Real, const D2: bool> QuadratureSample for ql_ad::Jet1<T, D2> {
+    fn fits(self, weight: f64) -> bool {
+        self.v.fits(weight) && self.dv.fits(weight)
+    }
+}
+
+// Preserve the usual arrival order. If a partial sum or an individual
+// weight exhausts its range, retain the scale through the final reduction.
+fn weighted_integral<T: Real>(
+    points: impl IntoIterator<Item = (T, f64)>,
+    scale: ScaledJetCoeff,
+) -> T {
+    weighted_integral_with_tails(points, scale, &[])
+}
+
+fn weighted_integral_with_tails<T: Real>(
+    points: impl IntoIterator<Item = (T, f64)>,
+    scale: ScaledJetCoeff,
+    mut tails: &[(usize, ScaledJetCoeff)],
+) -> T {
+    let mut sum = T::zero();
+    let mut wide = Vec::new();
+    let unit = scale.to_f64();
+    let mut ordinary = unit.is_normal();
+    for (i, (sample, weight)) in points.into_iter().enumerate() {
+        if let Some(&(j, w)) = tails.first()
+            && i == j
+        {
+            wide.push((scale * w, [sample]));
+            tails = &tails[1..];
+            continue;
+        }
+        if ordinary && sample.fits(weight) {
+            sum += sample * weight;
+            continue;
+        }
+        ordinary = false;
+        wide.push((scale * weight, [sample]));
+    }
+    if wide.is_empty() {
+        return sum * unit;
+    }
+    wide.push((scale, [sum]));
+    T::sum_products(&wide)
 }
 
 impl GaussianQuadratureRule {
@@ -725,6 +849,7 @@ impl GaussianQuadratureRule {
             nodes: Vec::new(),
             weights: Vec::new(),
             quantlib_weights: Vec::new(),
+            tiny_weights: Box::default(),
         }
     }
 
@@ -743,45 +868,133 @@ impl GaussianQuadratureRule {
     }
 
     /// Approximate $\int g(x) \omega(x)\,dx \approx \sum_i w_i g(x_i)$.
+    /// The reduction retains tiny coefficients that underflow in [`Self::weights`].
     pub fn integrate_weighted<T: Real, F: FnMut(f64) -> T>(&self, mut g: F) -> T {
-        let mut sum = T::zero();
-        for (&x, &w) in self.nodes.iter().zip(&self.weights) {
-            sum += g(x) * w;
-        }
-        sum
+        let points = self
+            .nodes
+            .iter()
+            .zip(&self.weights)
+            .map(|(&x, &w)| (g(x), w));
+        weighted_integral_with_tails(points, ScaledJetCoeff::from_f64(1.), &self.tiny_weights)
     }
 
     /// Approximate $\int f(x)\,dx \approx \sum_i q_i f(x_i)$ (`QuantLib::GaussianQuadrature::operator()`).
     pub fn integrate_unweighted<T: Real, F: FnMut(f64) -> T>(&self, mut f: F) -> T {
-        let mut sum = T::zero();
-        for (&x, &qw) in self.nodes.iter().zip(&self.quantlib_weights) {
-            sum += f(x) * qw;
-        }
-        sum
+        self.unweighted_sum(&mut f, ScaledJetCoeff::from_f64(1.))
+    }
+
+    fn unweighted_sum<T: Real>(&self, mut f: impl FnMut(f64) -> T, scale: ScaledJetCoeff) -> T {
+        let points = self
+            .nodes
+            .iter()
+            .zip(&self.quantlib_weights)
+            .map(|(&x, &w)| (f(x), w));
+        weighted_integral(points, scale)
     }
 
     /// Map a `[-1, 1]` quadrature rule onto `[a, b]` (`QuantLib::GaussianQuadratureIntegrator`).
     pub fn integrate_interval<T: Real, F: FnMut(f64) -> T>(&self, mut f: F, a: f64, b: f64) -> T {
         let c1 = b.midpoint(-a);
         let c2 = a.midpoint(b);
-        self.integrate_unweighted(|u| f(c1 * u + c2)) * c1
+        let width = ScaledJetCoeff::from_f64(b) - ScaledJetCoeff::from_f64(a);
+        self.unweighted_sum(|u| f(c1 * u + c2), width.scale_exp2(-1))
     }
 }
 
-/// Implicit Wilkinson-shift symmetric tridiagonal QL solver computing eigenvalues and
-/// the first row `z0` of the orthogonal eigenvector matrix in $O(n^2)$ time.
-fn golub_welsch_tridiagonal(
+fn integration_buffer<T>(capacity: usize) -> Result<Vec<T>, MathError> {
+    crate::checked_buffer(capacity, MathError::MaxIterations)
+}
+
+/// Sorted eigenvalues and the first eigenvector row of a Jacobi matrix.
+/// Supply the diagonal and its `n - 1` off-diagonal entries. The squared
+/// row entries are quadrature weights for a probability measure.
+#[doc(hidden)]
+pub fn golub_welsch_tridiagonal(
     mut d: Vec<f64>,
     mut e: Vec<f64>,
 ) -> Result<(Vec<f64>, Vec<f64>), MathError> {
     let n = d.len();
+    if e.len() != n.saturating_sub(1) {
+        return Err(MathError::NotBracketed);
+    }
+    if d.iter().chain(&e).any(|x| !x.is_finite()) {
+        return Err(MathError::NonFiniteEvaluation);
+    }
     if n == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-    e.resize(n, 0.0);
-    e[n - 1] = 0.0;
-    let mut z0 = vec![0.0_f64; n];
+    e.try_reserve_exact(1)
+        .map_err(|_| MathError::MaxIterations)?;
+    e.push(0.);
+    let mut z0 = integration_buffer(n)?;
+    z0.resize(n, 0.0);
     z0[0] = 1.0;
+
+    // Scale connected blocks independently. One large diagonal must not
+    // erase a disconnected, much smaller part of the spectrum.
+    let mut start = 0;
+    for end in 1..=n {
+        if e[end - 1] == 0. {
+            solve_jacobi_block(&mut d[start..end], &mut e[start..end], &mut z0[start..end])?;
+            start = end;
+        }
+    }
+
+    let mut pairs = integration_buffer(n)?;
+    pairs.extend(d.iter().copied().zip(z0.iter().copied()));
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (i, (node, v)) in pairs.into_iter().enumerate() {
+        if !node.is_finite() || !v.is_finite() {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        d[i] = node;
+        z0[i] = v;
+    }
+    Ok((d, z0))
+}
+
+// Rotate the larger diagonal towards the larger-magnitude eigenvalue.
+// Divide the exact determinant by that eigenvalue to recover the other
+// root, including the zero of a rank-one Jacobi block.
+fn jacobi_pair(d: &mut [f64], b: f64, z: &mut [f64]) {
+    let i = usize::from(d[0].abs() < d[1].abs());
+    let j = 1 - i;
+    let unit = crate::sample_moments::magnitude_unit(d[i].abs().max(b.abs()));
+    let a = d[i] / unit;
+    let h = b / unit;
+    let gap = (a - d[j] / unit).abs() * 0.5;
+    let t = if gap == 0. {
+        1_f64.copysign(b) * 1_f64.copysign(a)
+    } else {
+        h / (gap + gap.hypot(h)).copysign(a)
+    };
+    let big = t.mul_add(h, a);
+    let inverse = ScaledJetCoeff::from_f64(1.) / big / unit;
+    d[j] = f64::sum_products(&[(inverse, [d[i], d[j]]), (-inverse, [b, b])]);
+    d[i] = big * unit;
+    let cosine = 1. / t.hypot(1.);
+    let sine = t * cosine;
+    (z[i], z[j]) = (cosine * z[i] + sine * z[j], cosine * z[j] - sine * z[i]);
+}
+
+fn solve_jacobi_block(d: &mut [f64], e: &mut [f64], z0: &mut [f64]) -> Result<(), MathError> {
+    use crate::scaled_math::{frexp, scalbn};
+    let n = d.len();
+    if n == 1 {
+        return Ok(());
+    }
+    if n == 2 {
+        jacobi_pair(d, e[0], z0);
+        return Ok(());
+    }
+    let peak = d.iter().chain(e.iter()).map(|x| x.abs()).fold(0., f64::max);
+    let exponent = frexp(peak).1;
+    let shift = exponent - exponent.clamp(-500, 500);
+    if shift != 0 {
+        for x in d.iter_mut().chain(e.iter_mut()) {
+            *x = scalbn(*x, -shift);
+        }
+    }
 
     for l in 0..n {
         let mut iter = 0_usize;
@@ -789,7 +1002,13 @@ fn golub_welsch_tridiagonal(
             let mut m = l;
             while m + 1 < n {
                 let dd = d[m].abs() + d[m + 1].abs();
-                if e[m].abs() <= f64::EPSILON * dd || (e[m].abs() + dd == dd) {
+                // The normwise cutoff alone can deflate a small eigenvalue
+                // whose first nonzero term is the square of this coupling.
+                let link = e[m].abs();
+                if link == 0.
+                    || (link <= f64::EPSILON * dd
+                        && link <= f64::EPSILON.sqrt() * d[m].abs().sqrt() * d[m + 1].abs().sqrt())
+                {
                     break;
                 }
                 m += 1;
@@ -839,56 +1058,111 @@ fn golub_welsch_tridiagonal(
         }
     }
 
-    let mut pairs: Vec<(f64, f64)> = d.into_iter().zip(z0).collect();
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let nodes: Vec<f64> = pairs.iter().map(|p| p.0).collect();
-    let ev0: Vec<f64> = pairs.iter().map(|p| p.1).collect();
-    Ok((nodes, ev0))
+    if shift != 0 {
+        for x in d {
+            *x = scalbn(*x, shift);
+        }
+    }
+    Ok(())
 }
 
-fn build_quadrature_rule<W: Fn(f64) -> (f64, f64)>(
-    mu_0: f64,
-    diag: Vec<f64>,
-    subdiag: Vec<f64>,
-    weight_and_log_w: W,
+// If the first eigenvector entry is tiny, a normwise accurate eigenvector
+// can have no correct bits there. Reconstruct its square from the norm of
+// the eigenvector with p0=1 (the Christoffel function). Rescale in powers
+// of two so that dividing by the density later can recover a finite weight.
+fn christoffel_mass(n: usize, x: f64, recurrence: &impl Fn(usize) -> (f64, f64)) -> ScaledJetCoeff {
+    const BIG: f64 = f64::from_bits((1023 + 256) << 52);
+    let mut norm = 1.;
+    let mut exponent = 0;
+    let (mut prev, mut p, mut left) = (0., 1., 0.);
+    for i in 0..n - 1 {
+        let (diagonal, right) = recurrence(i);
+        (prev, p) = (p, (x - diagonal).mul_add(p, -left * prev) / right);
+        left = right;
+        if p.abs() > BIG {
+            p /= BIG;
+            prev /= BIG;
+            norm /= BIG * BIG;
+            exponent -= 512;
+        }
+        norm = p.mul_add(p, norm);
+    }
+    ScaledJetCoeff::from_f64(norm.recip()).scale_exp2(exponent)
+}
+
+// The recurrence returns the diagonal and the coupling to the next node.
+// The density callback can refine an endpoint before evaluating log ω.
+fn build_quadrature_rule(
+    n: usize,
+    log_mass: f64,
+    generalized: bool,
+    recurrence: impl Fn(usize) -> (f64, f64),
+    density: impl Fn(usize, &mut f64) -> Option<f64>,
 ) -> Result<GaussianQuadratureRule, MathError> {
-    if !mu_0.is_finite() || mu_0 <= 0.0 {
+    if n == 0 {
+        return Ok(GaussianQuadratureRule::empty());
+    }
+    let mut diag = integration_buffer(n)?;
+    let mut subdiag = integration_buffer(n - 1)?;
+    if !log_mass.is_finite() || log_mass > f64::MAX.ln() + (n as f64).ln() {
         return Err(MathError::NonFiniteEvaluation);
     }
-    let (nodes, ev0) = golub_welsch_tridiagonal(diag, subdiag)?;
-    let n = nodes.len();
-    let mut weights = Vec::with_capacity(n);
-    let mut quantlib_weights = Vec::with_capacity(n);
-    let log_mu0 = mu_0.ln();
-
     for i in 0..n {
-        let v = ev0[i];
-        let wi = mu_0 * v * v;
-        weights.push(wi);
-
-        let (wx, log_wx) = weight_and_log_w(nodes[i]);
-        let mut qwi = if wx > 0.0 {
-            wi / wx
-        } else if v != 0.0 {
-            (log_mu0 + 2.0 * v.abs().ln() - log_wx).exp()
-        } else {
-            0.0
-        };
-        if !qwi.is_finite() {
-            qwi = if v != 0.0 {
-                let retry = (log_mu0 + 2.0 * v.abs().ln() - log_wx).exp();
-                if retry.is_finite() { retry } else { 0.0 }
-            } else {
-                0.0
-            };
+        let (a, b) = recurrence(i);
+        diag.push(a);
+        if i + 1 < n {
+            subdiag.push(b);
         }
-        quantlib_weights.push(qwi);
     }
-
+    let (mut nodes, mut weights) = golub_welsch_tridiagonal(diag, subdiag)?;
+    let mut quantlib_weights = integration_buffer(n)?;
+    let mut tiny = Vec::new();
+    let mass = log_mass.exp();
+    let wide_mass = ScaledJetCoeff::from_log_product(1., log_mass);
+    // At a tiny spectral weight the absolute error of the eigenvector
+    // may dominate it for nonzero shape parameters. Retain the standard
+    // Hermite and Laguerre rows until the squared entry loses precision.
+    let threshold = if generalized {
+        f64::EPSILON.sqrt()
+    } else {
+        f64::MIN_POSITIVE
+    };
+    for (i, (x, w)) in nodes.iter_mut().zip(&mut weights).enumerate() {
+        let log_density = density(i, x);
+        let v = *w;
+        let ordinary = mass * v * v;
+        let wide = if v * v < threshold {
+            wide_mass * christoffel_mass(n, *x, &recurrence)
+        } else if !ordinary.is_normal() {
+            wide_mass * v * v
+        } else {
+            ScaledJetCoeff::from_f64(ordinary)
+        };
+        *w = wide.to_f64();
+        if *w < 2. * f64::MIN_POSITIVE {
+            tiny.try_reserve(1).map_err(|_| MathError::MaxIterations)?;
+            tiny.push((i, wide));
+        }
+        let q = if let Some(log_w) = log_density {
+            let wx = log_w.exp();
+            if wx.is_normal() && w.is_normal() {
+                *w / wx
+            } else {
+                (wide / ScaledJetCoeff::from_log_product(1., log_w)).to_f64()
+            }
+        } else {
+            0.
+        };
+        if !w.is_finite() || !q.is_finite() || (q == 0. && log_density.is_some()) {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        quantlib_weights.push(q);
+    }
     Ok(GaussianQuadratureRule {
         nodes,
         weights,
         quantlib_weights,
+        tiny_weights: tiny.into_boxed_slice(),
     })
 }
 
@@ -898,47 +1172,45 @@ pub fn gauss_laguerre(n: usize, s: f64) -> Result<GaussianQuadratureRule, MathEr
     if !s.is_finite() || s <= -1.0 {
         return Err(MathError::NotBracketed);
     }
-    if n == 0 {
-        return Ok(GaussianQuadratureRule::empty());
-    }
-    let mu_0 = libm::lgamma(s + 1.0).exp();
-    let diag: Vec<f64> = (0..n).map(|i| 2.0 * i as f64 + 1.0 + s).collect();
-    let subdiag: Vec<f64> = (1..n).map(|i| (i as f64 * (i as f64 + s)).sqrt()).collect();
-    build_quadrature_rule(mu_0, diag, subdiag, |x| {
-        let log_w = if s == 0.0 { -x } else { s * x.ln() - x };
-        (x.powf(s) * (-x).exp(), log_w)
-    })
+    build_quadrature_rule(
+        n,
+        libm::lgamma(s + 1.),
+        s != 0.,
+        |i| {
+            let k = (i + 1) as f64;
+            (2. * i as f64 + 1. + s, (k * (k + s)).sqrt())
+        },
+        |_, x| Some(if s == 0. { -*x } else { s.mul_add(x.ln(), -*x) }),
+    )
 }
 
 /// Generalized Gauss–Hermite quadrature of order `n` with parameter `mu > -0.5`
 /// ($\omega(x) = |x|^{2\mu} e^{-x^2}$ on $(-\infty, \infty)$), matching `QuantLib::GaussHermiteIntegration`.
+/// For odd orders and nonzero `mu` the unweighted quotient at the origin
+/// is singular and is reported as zero. Use the weighted rule or an even order.
 pub fn gauss_hermite(n: usize, mu: f64) -> Result<GaussianQuadratureRule, MathError> {
     if !mu.is_finite() || mu <= -0.5 {
         return Err(MathError::NotBracketed);
     }
-    if n == 0 {
-        return Ok(GaussianQuadratureRule::empty());
-    }
-    let mu_0 = libm::lgamma(mu + 0.5).exp();
-    let diag = vec![0.0; n];
-    let subdiag: Vec<f64> = (1..n)
-        .map(|i| {
-            let beta = if i % 2 != 0 {
-                0.5 * i as f64 + mu
+    build_quadrature_rule(
+        n,
+        libm::lgamma(mu + 0.5),
+        mu != 0.,
+        |i| {
+            let b = 0.5 * (i + 1) as f64 + if i % 2 == 0 { mu } else { 0. };
+            (0., b.sqrt())
+        },
+        |i, x| {
+            if mu == 0. {
+                Some(-*x * *x)
+            } else if n % 2 == 1 && i == n / 2 {
+                *x = 0.;
+                None
             } else {
-                0.5 * i as f64
-            };
-            beta.sqrt()
-        })
-        .collect();
-    build_quadrature_rule(mu_0, diag, subdiag, |x| {
-        let log_w = if mu == 0.0 {
-            -x * x
-        } else {
-            2.0 * mu * x.abs().ln() - x * x
-        };
-        (x.abs().powf(2.0 * mu) * (-x * x).exp(), log_w)
-    })
+                Some((2. * mu).mul_add(x.abs().ln(), -*x * *x))
+            }
+        },
+    )
 }
 
 /// Probabilists' Gauss–Hermite quadrature of order `n` for the standard normal density
@@ -954,107 +1226,155 @@ pub fn probabilist_gauss_hermite(n: usize) -> Result<GaussianQuadratureRule, Mat
     for w in &mut rule.weights {
         *w /= sqrt_pi;
     }
+    for (i, w) in &mut rule.tiny_weights {
+        *w = *w / sqrt_pi;
+        rule.weights[*i] = w.to_f64();
+    }
     for qw in &mut rule.quantlib_weights {
         *qw *= std::f64::consts::SQRT_2;
     }
     Ok(rule)
 }
 
+// Solve the terminating 2F1(−n,n+α+β+1;α+1;t) for the closest root
+// to the endpoint, retaining t=(1−x)/2 even if x rounds to one.
+// For α near −1, the constant and linear terms give the starting value.
+fn jacobi_edge(n: usize, a: f64, b: f64) -> f64 {
+    let order = n as f64;
+    let shift = (order - 1.) + a + b;
+    let mut t = a / order / shift;
+    for _ in 0..6 {
+        let (mut term, mut sum, mut slope) = (1., 1., 0.);
+        for j in 0..n {
+            let k = j as f64;
+            term *= (k - order) * (shift + k) * t / ((a + k) * (k + 1.));
+            sum += term;
+            slope += (k + 1.) * term;
+            if term.abs() <= f64::EPSILON {
+                break;
+            }
+        }
+        let correction = sum / slope;
+        t *= 1. - correction;
+        if correction.abs() <= f64::EPSILON {
+            break;
+        }
+    }
+    2. * t
+}
+
 /// Gauss–Jacobi quadrature of order `n` with parameters `alpha > -1, beta > -1`
 /// ($\omega(x) = (1 - x)^\alpha (1 + x)^\beta$ on $[-1, 1]$), matching `QuantLib::GaussJacobiIntegration`
 /// including exact removable-singularity handling at $\alpha + \beta \in \{0, -1\}$.
+/// A node within half an ulp of an endpoint can round to it. Its unweighted
+/// coefficient uses the unrounded distance, but callbacks see the rounded node.
 pub fn gauss_jacobi(n: usize, alpha: f64, beta: f64) -> Result<GaussianQuadratureRule, MathError> {
-    if !alpha.is_finite()
-        || !beta.is_finite()
-        || alpha <= -1.0
-        || beta <= -1.0
-        || alpha + beta <= -2.0
-    {
+    if !alpha.is_finite() || !beta.is_finite() || alpha <= -1. || beta <= -1. {
         return Err(MathError::NotBracketed);
     }
+    let (a, b) = (alpha + 1., beta + 1.);
+    let half_sum = 0.5 * a + 0.5 * b;
+    let half_diff = 0.5 * (beta - alpha);
+    // μ0 = 2^(a+b−1) B(a,b). Form it via the centered binomial mass
+    // to avoid cancellation of three large log gamma values and a+b.
+    let log_mass = (0.5 / a + 0.5 / b).ln()
+        - crate::copulas_stats_ext::log_binomial_mass(a, b, 0.5, half_diff);
+    build_quadrature_rule(
+        n,
+        log_mass,
+        true,
+        |i| {
+            let k = i as f64;
+            let h = k + half_sum;
+            let diag = if i == 0 {
+                half_diff / half_sum
+            } else {
+                half_diff / ((k - 1.) + half_sum) * ((0.5 * alpha + 0.5 * beta) / h)
+            };
+            let ratio = if i == 0 {
+                1.
+            } else {
+                (0.5 * (k - 1.) + half_sum) / (h - 0.5)
+            };
+            let off = (((a + k) / h) * ((b + k) / h) * ratio * (0.5 * (k + 1.))).sqrt()
+                / (h + 0.5).sqrt();
+            (diag, off)
+        },
+        |i, x| {
+            if n == 1 && alpha.min(beta) < -0.5 {
+                Some(alpha * (a / half_sum).ln() + beta * (b / half_sum).ln())
+            } else if i + 1 == n && alpha < -0.5 {
+                let d = jacobi_edge(n, a, b);
+                *x = 1. - d;
+                Some(alpha * d.ln() + beta * (2. - d).ln())
+            } else if i == 0 && beta < -0.5 {
+                let d = jacobi_edge(n, b, a);
+                *x = d - 1.;
+                Some(beta * d.ln() + alpha * (2. - d).ln())
+            } else if x.abs() <= 0.5 {
+                let common = alpha.min(beta);
+                Some(
+                    common * (-*x * *x).ln_1p()
+                        + (alpha - common) * (-*x).ln_1p()
+                        + (beta - common) * x.ln_1p(),
+                )
+            } else {
+                Some(alpha * (-*x).ln_1p() + beta * x.ln_1p())
+            }
+        },
+    )
+}
+
+fn chebyshev_rule(n: usize, second: bool) -> Result<GaussianQuadratureRule, MathError> {
     if n == 0 {
         return Ok(GaussianQuadratureRule::empty());
     }
-    let ab = alpha + beta;
-    // Sum the positive shifts first to retain precision when both exponents approach -1.
-    let shifted_sum = (alpha + 1.0) + (beta + 1.0);
-    let log_beta = libm::lgamma(alpha + 1.0) + libm::lgamma(beta + 1.0) - libm::lgamma(shifted_sum);
-    let mu_0 = if ab + 1.0 >= f64::MAX_EXP as f64 {
-        ((ab + 1.0) * std::f64::consts::LN_2 + log_beta).exp()
-    } else {
-        2.0_f64.powf(ab + 1.0) * log_beta.exp()
-    };
-
-    let mut diag = Vec::with_capacity(n);
-    diag.push((beta - alpha) / shifted_sum);
-    let mut subdiag = Vec::with_capacity(n - 1);
-    for i in 1..n {
-        let two_i_ab = 2.0 * (i - 1) as f64 + shifted_sum;
-        diag.push((beta - alpha) * ab / (two_i_ab * (two_i_ab + 2.0)));
-        let b_i = if i == 1 {
-            4.0 * (1.0 + alpha) * (1.0 + beta) / (two_i_ab * two_i_ab * (two_i_ab + 1.0))
+    let mut nodes = integration_buffer::<f64>(n)?;
+    let mut weights = integration_buffer(n)?;
+    let mut quantlib_weights = integration_buffer(n)?;
+    let scale = std::f64::consts::PI / (n as f64 + if second { 1. } else { 0. });
+    for i in 0..n {
+        let j = n - 1 - i;
+        if i > j {
+            nodes.push(-nodes[j]);
+            weights.push(weights[j]);
+            quantlib_weights.push(quantlib_weights[j]);
         } else {
-            let fi = i as f64;
-            let num = 4.0 * fi * (fi + alpha) * (fi + beta) * (fi - 2.0 + shifted_sum);
-            let denom = two_i_ab * two_i_ab * (two_i_ab * two_i_ab - 1.0);
-            num / denom
-        };
-        if !b_i.is_finite() || b_i < 0.0 {
-            return Err(MathError::Singular);
+            let angle = (i as f64 + if second { 1. } else { 0.5 }) * scale;
+            let (s, c) = angle.sin_cos();
+            nodes.push(if i == j { 0. } else { -c });
+            weights.push(if second { scale * s * s } else { scale });
+            quantlib_weights.push(scale * s);
         }
-        subdiag.push(b_i.sqrt());
     }
-
-    build_quadrature_rule(mu_0, diag, subdiag, |x| {
-        let log_w = alpha * (-x).ln_1p() + beta * x.ln_1p();
-        ((1.0 - x).powf(alpha) * (1.0 + x).powf(beta), log_w)
+    Ok(GaussianQuadratureRule {
+        nodes,
+        weights,
+        quantlib_weights,
+        tiny_weights: Box::default(),
     })
 }
 
-/// Closed-form Gauss–Chebyshev quadrature of the first kind ($\omega(x) = (1 - x^2)^{-1/2}$ on $[-1, 1]$),
-/// matching `QuantLib::GaussChebyshevIntegration`.
-pub fn gauss_chebyshev(n: usize) -> GaussianQuadratureRule {
-    if n == 0 {
-        return GaussianQuadratureRule::empty();
-    }
-    let w = std::f64::consts::PI / n as f64;
-    let mut nodes = Vec::with_capacity(n);
-    let weights = vec![w; n];
-    let mut quantlib_weights = Vec::with_capacity(n);
-    for i in 0..n {
-        let theta = (i as f64 + 0.5) * std::f64::consts::PI / n as f64;
-        nodes.push(-theta.cos());
-        quantlib_weights.push(w * theta.sin());
-    }
-    GaussianQuadratureRule {
-        nodes,
-        weights,
-        quantlib_weights,
-    }
+/// Closed-form Gauss–Chebyshev rule for $(1-x^2)^{-1/2}$ on $[-1,1]$.
+/// Returns a capacity error if the requested vectors cannot be allocated.
+pub fn try_gauss_chebyshev(n: usize) -> Result<GaussianQuadratureRule, MathError> {
+    chebyshev_rule(n, false)
 }
 
-/// Closed-form Gauss–Chebyshev quadrature of the second kind ($\omega(x) = (1 - x^2)^{1/2}$ on $[-1, 1]$),
-/// matching `QuantLib::GaussChebyshev2ndIntegration`.
+/// First-kind Gauss–Chebyshev rule. See [`try_gauss_chebyshev`] for fallible allocation.
+pub fn gauss_chebyshev(n: usize) -> GaussianQuadratureRule {
+    try_gauss_chebyshev(n).expect("Gauss-Chebyshev capacity")
+}
+
+/// Closed-form Gauss–Chebyshev rule for $(1-x^2)^{1/2}$ on $[-1,1]$.
+/// Returns a capacity error if the requested vectors cannot be allocated.
+pub fn try_gauss_chebyshev_second_kind(n: usize) -> Result<GaussianQuadratureRule, MathError> {
+    chebyshev_rule(n, true)
+}
+
+/// Second-kind Gauss–Chebyshev rule. See [`try_gauss_chebyshev_second_kind`] for fallible allocation.
 pub fn gauss_chebyshev_second_kind(n: usize) -> GaussianQuadratureRule {
-    if n == 0 {
-        return GaussianQuadratureRule::empty();
-    }
-    let scale = std::f64::consts::PI / (n + 1) as f64;
-    let mut nodes = Vec::with_capacity(n);
-    let mut weights = Vec::with_capacity(n);
-    let mut quantlib_weights = Vec::with_capacity(n);
-    for i in 0..n {
-        let theta = (i + 1) as f64 * scale;
-        let s = theta.sin();
-        nodes.push(-theta.cos());
-        weights.push(scale * s * s);
-        quantlib_weights.push(scale * s);
-    }
-    GaussianQuadratureRule {
-        nodes,
-        weights,
-        quantlib_weights,
-    }
+    try_gauss_chebyshev_second_kind(n).expect("Gauss-Chebyshev capacity")
 }
 
 /// Oscillatory kernel type for [`filon_integrate`] (`QuantLib::FilonIntegral::Type`).
@@ -1127,9 +1447,7 @@ pub fn filon_integrate<T: Real, F: FnMut(f64) -> T>(
             (alpha, beta, gamma)
         };
 
-        let mut v = Vec::new();
-        v.try_reserve_exact(intervals + 1)
-            .map_err(|_| MathError::MaxIterations)?;
+        let mut v = integration_buffer(intervals + 1)?;
         for idx in 0..=intervals {
             v.push(checked_value(f(point(idx)))?);
         }
@@ -1399,26 +1717,29 @@ pub fn adaptive_runge_kutta<T: Real, F: FnMut(f64, &[T]) -> Vec<T>>(
                 if h == 0.0 || !h.is_finite() {
                     return Err(MathError::MaxIterations);
                 }
-                let (ytemp, yerr) = rkck_step(&y, &dydx, x, x_next, &mut ode)?;
                 let mut errmax = 0.0_f64;
-                for i in 0..n {
-                    let scale = y[i].val().abs() + (dydx[i].val() * h).abs() + TINY;
-                    if !scale.is_finite() || !yerr[i].is_finite() {
+                let Some(ytemp) = adaptive_trial(|| {
+                    let (ytemp, yerr) = rkck_step(&y, &dydx, x, x_next, &mut ode)?;
+                    for i in 0..n {
+                        let scale = y[i].val().abs() + (dydx[i].val() * h).abs() + TINY;
+                        if !scale.is_finite() || !yerr[i].is_finite() {
+                            return Err(MathError::NonFiniteEvaluation);
+                        }
+                        errmax = errmax.max((yerr[i] / scale).abs());
+                    }
+                    errmax /= config.eps;
+                    if !errmax.is_finite() {
                         return Err(MathError::NonFiniteEvaluation);
                     }
-                    errmax = errmax.max((yerr[i] / scale).abs());
-                }
-                errmax /= config.eps;
-                if !errmax.is_finite() {
-                    return Err(MathError::NonFiniteEvaluation);
-                }
-                if errmax > 1.0 {
+                    Ok((errmax <= 1.).then_some(ytemp))
+                })?
+                else {
                     h *= (SAFETY * errmax.powf(PSHRINK)).max(0.1);
                     if h.abs() <= config.hmin || x + h == x_next {
                         return Err(MathError::MaxIterations);
                     }
                     continue;
-                }
+                };
                 if x_next == x2 {
                     return Ok(ytemp);
                 }
@@ -1450,6 +1771,62 @@ pub fn adaptive_runge_kutta_1d<T: Real, F: FnMut(f64, T) -> T>(
 ) -> Result<T, MathError> {
     let out = adaptive_runge_kutta(|x, ys| vec![ode(x, ys[0])], &[y1], x1, x2, config)?;
     Ok(out[0])
+}
+
+enum FractionalRule {
+    Adams,
+    Integral,
+}
+
+// History weights at a lag of k grid intervals. The first is a backward
+// difference of x^alpha. The others integrate the initial ramp and an
+// interior hat against the same fractional kernel.
+fn fractional_weights(k: usize, alpha: f64, rule: FractionalRule) -> [f64; 3] {
+    let n = k as f64;
+    let power = n.powf(alpha);
+    // Keep QuantLib's order of powers until the second difference
+    // amplifies rounding by roughly n²/alpha > 2^17.
+    if n * n <= 131_072. * alpha {
+        let l = n - 1.;
+        let r = n + 1.;
+        let prev = l.powf(alpha);
+        let (left, mid, right) = match rule {
+            FractionalRule::Adams => (l * prev, n * power, r * r.powf(alpha)),
+            FractionalRule::Integral => {
+                (l.powf(alpha + 1.), n.powf(alpha + 1.), r.powf(alpha + 1.))
+            }
+        };
+        return [
+            power - prev,
+            left - (l - alpha) * power,
+            right + left - 2. * mid,
+        ];
+    }
+    if k == 1 {
+        return [1., alpha, 2. * (alpha * std::f64::consts::LN_2).exp_m1()];
+    }
+    let predictor = -power * (alpha * (-1. / n).ln_1p()).exp_m1();
+    if alpha > 0.5 * n {
+        let left = (n - 1.) * predictor;
+        let right = (n + 1.) * power * (alpha * (1. / n).ln_1p()).exp_m1();
+        return [predictor, alpha * power - left, right - left];
+    }
+    // Expand (1−1/n)^(1+alpha) after removing the constant and
+    // linear terms. The symmetric hat keeps twice the even terms.
+    // Successive magnitudes decrease by at least a factor of two.
+    let mut term = 0.5 * (1. + alpha) * alpha * (power / n);
+    let (mut first, mut even) = (term, term);
+    for j in 3..=64 {
+        term *= ((j - 2) as f64 - alpha) / (j as f64 * n);
+        first += term;
+        if j % 2 == 0 {
+            even += term;
+        }
+        if term.abs() <= f64::EPSILON * first.abs() {
+            break;
+        }
+    }
+    [predictor, first, 2. * even]
 }
 
 /// Diethelm–Ford–Freed (2002) fractional Adams–Bashforth–Moulton predictor–corrector
@@ -1497,28 +1874,13 @@ pub fn fractional_adams_system<T: Real, F: FnMut(f64, &[T]) -> Vec<T>>(
         if dt == 0.0 || (steps - 1) as f64 * dt >= t_max {
             return Err(MathError::MaxIterations);
         }
-        let mut y = Vec::new();
-        y.try_reserve_exact(nodes)
-            .map_err(|_| MathError::MaxIterations)?;
+        let mut y = integration_buffer(nodes)?;
         let dt_alpha = dt.powf(alpha);
         let scale_pred = dt_alpha / libm::tgamma(alpha + 1.0);
         let scale_corr = dt_alpha / libm::tgamma(alpha + 2.0);
 
-        let mut alpha_powers = vec![0.0_f64; nodes + 1];
-        let mut alpha_plus_one_powers = vec![0.0_f64; nodes + 1];
-        for k in 0..=nodes {
-            let kf = k as f64;
-            alpha_powers[k] = kf.powf(alpha);
-            alpha_plus_one_powers[k] = alpha_powers[k] * kf;
-        }
-
-        let mut predictor_weights = vec![0.0_f64; steps];
-        let mut corrector_weights = vec![0.0_f64; steps];
-        for k in 0..steps {
-            predictor_weights[k] = alpha_powers[k + 1] - alpha_powers[k];
-            corrector_weights[k] = alpha_plus_one_powers[k + 2] + alpha_plus_one_powers[k]
-                - 2.0 * alpha_plus_one_powers[k + 1];
-        }
+        let mut weights = integration_buffer(steps)?;
+        weights.extend((1..=steps).map(|k| fractional_weights(k, alpha, FractionalRule::Adams)));
 
         let mut f_hist = Vec::with_capacity(nodes);
         y.push(y0.to_vec());
@@ -1530,17 +1892,16 @@ pub fn fractional_adams_system<T: Real, F: FnMut(f64, &[T]) -> Vec<T>>(
             } else {
                 (n + 1) as f64 * dt
             };
-            let a0 = alpha_plus_one_powers[n] - (n as f64 - alpha) * alpha_powers[n + 1];
+            let [b0, a0, _] = weights[n];
 
             let mut pred_sum = vec![T::zero(); dim];
             let mut corr_sum = vec![T::zero(); dim];
             for d in 0..dim {
-                pred_sum[d] = f_hist[0][d] * predictor_weights[n];
+                pred_sum[d] = f_hist[0][d] * b0;
                 corr_sum[d] = f_hist[0][d] * a0;
             }
             for j in 1..=n {
-                let bw = predictor_weights[n - j];
-                let cw = corrector_weights[n - j];
+                let [bw, _, cw] = weights[n - j];
                 for d in 0..dim {
                     let fjd = f_hist[j][d];
                     pred_sum[d] += fjd * bw;
@@ -1565,6 +1926,30 @@ pub fn fractional_adams_system<T: Real, F: FnMut(f64, &[T]) -> Vec<T>>(
     })
 }
 
+// Combine the step, powers and gamma denominator before rounding any
+// weight. Each factor alone may be outside the range of a binary64 value.
+#[cold]
+fn scaled_fractional_integral<T: Real>(y: &[T], alpha: f64, dt: f64) -> Result<T, MathError> {
+    use crate::scaled_math::{scaled_exp, scaled_ln};
+    let n = y.len() - 1;
+    let unit = ScaledJetCoeff::from_f64(dt);
+    let log_gamma = ScaledJetCoeff::from_f64(libm::lgamma(alpha + 2.));
+    let mut powers = integration_buffer(y.len())?;
+    powers.push(ScaledJetCoeff::ZERO);
+    powers.extend((1..=n).map(|k| scaled_exp(scaled_ln(unit * k as f64) * alpha - log_gamma)));
+    let mut terms = integration_buffer(y.len())?;
+    let left = powers[n - 1] * (n - 1) as f64 - powers[n] * ((n - 1) as f64 - alpha);
+    terms.push((left, [y[0]]));
+    terms.push((powers[1], [y[n]]));
+    for (j, &v) in y.iter().enumerate().take(n).skip(1) {
+        let k = n - j;
+        let weight = powers[k + 1] * (k + 1) as f64 + powers[k - 1] * (k - 1) as f64
+            - powers[k] * (2. * k as f64);
+        terms.push((weight, [v]));
+    }
+    checked_value(ql_ad::sum_products(&terms))
+}
+
 /// Product-trapezoidal Riemann–Liouville fractional integral $I^\alpha y(t_N)$ on a uniform
 /// grid of spacing `dt`, matching `QuantLib::riemannLiouvilleIntegral`.
 pub fn riemann_liouville_integral<T: Real>(y: &[T], alpha: f64, dt: f64) -> Result<T, MathError> {
@@ -1576,18 +1961,19 @@ pub fn riemann_liouville_integral<T: Real>(y: &[T], alpha: f64, dt: f64) -> Resu
             return Err(MathError::NonFiniteEvaluation);
         }
         let steps = y.len() - 1;
-        let gamma = libm::tgamma(alpha + 2.0);
-        let mut pow_a1 = vec![0.0_f64; steps + 2];
-        for (m, slot) in pow_a1.iter_mut().enumerate() {
-            *slot = (m as f64).powf(alpha + 1.0);
+        if alpha == 0. {
+            return Ok(y[steps]);
         }
-        let w0 = pow_a1[steps - 1] - (steps as f64 - 1.0 - alpha) * (steps as f64).powf(alpha);
-        let mut sum = y[0] * w0 + y[steps];
-        for (j, &yj) in y.iter().enumerate().take(steps).skip(1) {
-            let k = steps - j;
-            let wj = pow_a1[k + 1] + pow_a1[k - 1] - 2.0 * pow_a1[k];
-            sum += yj * wj;
+        let scale = dt.powf(alpha) / libm::tgamma(alpha + 2.);
+        if !scale.is_normal() || (alpha + 1.) * ((steps + 1) as f64).ln() > 700. {
+            return scaled_fractional_integral(y, alpha, dt);
         }
-        checked_value(sum * (dt.powf(alpha) / gamma))
+        let [_, w0, _] = fractional_weights(steps, alpha, FractionalRule::Integral);
+        let interior = y.iter().enumerate().take(steps).skip(1).map(|(j, &yj)| {
+            let [_, _, wj] = fractional_weights(steps - j, alpha, FractionalRule::Integral);
+            (yj, wj)
+        });
+        let samples = [(y[0], w0), (y[steps], 1.)].into_iter().chain(interior);
+        checked_value(weighted_integral(samples, ScaledJetCoeff::from_f64(scale)))
     })
 }

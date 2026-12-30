@@ -89,8 +89,8 @@ fn turning_points_constant_wings_and_knot_side_are_explicit() {
     );
     let flat = FxSmileSection::new(nodes(), FinancialCubic, true).unwrap();
     assert_eq!(
-        flat.volatility(J::variable(2., 2)).unwrap(),
-        flat.knots()[4].1
+        flat.volatility(J::variable(2., 2)).unwrap().into_parts(),
+        flat.knots()[4].1.into_parts()
     );
     let linear = FxSmileSection::new(nodes(), Linear, true).unwrap();
     let (k, _) = linear.knots()[1];
@@ -177,4 +177,26 @@ fn fx_smile_section_rolls_back_tape_on_err() {
     assert_eq!(TapeScope::with_active(|t| t.len()), before_new);
     assert!(before <= before_new);
     drop(guard.stop());
+}
+
+#[test]
+fn cubic_smile_is_invariant_to_strike_units_even_near_subnormal_scales() {
+    for method in [NaturalCubic, FinancialCubic] {
+        let knots = vec![(1., 0.1), (1. + 1e-8, 0.2), (1e307, 0.3)];
+        let mixed = FxSmileSection::new(knots, method, false).unwrap();
+        near(mixed.volatility(1. + 0.5e-8).unwrap(), 0.16875, 1e-14);
+    }
+    for method in [NaturalCubic, FinancialCubic, CubicSpline, Linear] {
+        let eval = |scale: f64| {
+            let knots = vec![(scale, 0.12), (2. * scale, 0.13), (3. * scale, 0.15)];
+            FxSmileSection::new(knots, method, false)
+                .unwrap()
+                .volatility(1.5 * scale)
+                .unwrap()
+        };
+        let benchmark = eval(1.);
+        for scale in [1e-310, 1e-200, 1e200, 1e307] {
+            near(eval(scale), benchmark, 2e-14);
+        }
+    }
 }

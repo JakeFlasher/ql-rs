@@ -4,9 +4,10 @@
 //! Crank-Nicolson / Rannacher backward PDE pricing, conservative forward Fokker-Planck
 //! density evolution, and `Alternating` / `Simultaneous` calibration with exact `<T: Real>` AD.
 
-use crate::cross_asset_model::DividendYieldSpec;
+use crate::cross_asset_model::{DividendYieldSpec, forward_hazard};
 use ql_ad::{Dual, Real, TapeScope};
 use ql_curves::YieldTermStructure;
+use ql_math::scaled_math::{hypot, log_ratio};
 use ql_math::{MathError, solve_tridiagonal};
 use ql_vol::{black76_price, black76_undiscounted, implied_black_vol};
 use thiserror::Error;
@@ -173,13 +174,16 @@ impl<T: Real> DejdMarketPoint<T> {
             cpos(atm_vol, "ATM vol > 0")?;
             cpos(survival_prob, "survival probability > 0")?;
             req(
-                survival_prob.val() <= 1.0 + 1e-14,
+                survival_prob.val() <= 1.0,
                 DejdError::InvalidParameter("survival probability <= 1"),
             )?;
-            let df = cpos(rate_curve.discount_factor(maturity), "P(0, T) > 0")?;
+            cpos(rate_curve.discount_factor(maturity), "P(0, T) > 0")?;
             let qdf = cpos(div_spec.discount_factor(maturity), "Q_div(0, T) > 0")?;
-            let fwd = spot0 * qdf / df;
-            let call_price = black76_price(fwd, fwd, atm_vol, T::from_f64(maturity), df, true);
+            // At the forward strike the discount cancels by homogeneity.
+            let call_price = cnneg(
+                black76_price(spot0, spot0, atm_vol, T::from_f64(maturity), qdf, true),
+                "invalid ATM premium",
+            )?;
             Ok(Self {
                 maturity,
                 survival_prob,
@@ -199,6 +203,10 @@ pub struct DejdDensitySlice<T: Real = f64> {
     pub spot_index: usize,
     pub surviving_masses: Vec<T>,
     pub surviving_density: Vec<T>,
+    /// Post-default mass in the same log coordinate as the surviving
+    /// shares. The recovered share price at node x is
+    /// `(1 - eta) * spot0 * exp(x)`. For passive total loss only the atom
+    /// `default_absorbed_mass` is needed and the vector stays zero.
     pub post_default_masses: Vec<T>,
     pub survival_probability: T,
     pub default_absorbed_mass: T,
@@ -298,40 +306,33 @@ impl LogGrid {
 }
 
 #[inline]
-fn exp_fitted<T: Real>(mu: T, diff: T, dx: f64) -> (T, T) {
-    let (inv_dx, dv, mv) = (1.0 / dx, diff.val(), mu.val());
-    if dv <= 1e-18 {
-        return if mv > 0.0 {
-            (T::zero(), mu * inv_dx)
-        } else if mv < 0.0 {
-            (-mu * inv_dx, T::zero())
-        } else {
-            (T::zero(), T::zero())
-        };
-    }
-    let pe_abs = (mv * dx / (2.0 * dv)).abs();
-    if pe_abs < 1e-3 {
-        let pe = mu * (0.5 * dx) / diff;
-        let p2 = pe * pe;
-        let rho = T::one()
-            + p2 * (T::from_f64(1.0 / 3.0) + p2 * (T::from_f64(-1.0 / 45.0) + p2 * (2.0 / 945.0)));
-        let (deff, hmu) = (diff * rho * (inv_dx * inv_dx), mu * (0.5 * inv_dx));
-        (deff - hmu, deff + hmu)
-    } else if pe_abs <= 35.0 {
-        let tpe = mu * dx / diff;
-        if mv > 0.0 {
-            let e = (-tpe).exp();
-            let u = mu * inv_dx / (T::one() - e);
-            (u * e, u)
-        } else {
-            let e = tpe.exp();
-            let l = -mu * inv_dx / (T::one() - e);
-            (l, l * e)
-        }
-    } else if mv > 0.0 {
-        (T::zero(), mu * inv_dx)
+fn exp_fitted<T: Real>(carry: T, diff: T, dx: f64) -> (T, T) {
+    // Preserve the fitted up/down ratio exp((carry−D) dx / D).
+    // Fix the common scale by L exp(x) = carry exp(x), so the drift
+    // compensates the jump exactly, even in the zero-diffusion limit.
+    let up = 1. / dx.exp_m1();
+    let down = -1. / (-dx).exp_m1();
+    let positive = carry.val() >= 0.;
+    let c = if positive { carry } else { -carry };
+    // Keep the historical upwind limit only when diffusion is unresolved
+    // on this mesh. Individual O(1/D) curvatures otherwise swamp the
+    // finite carry risk when neighboring mass jets are rounded.
+    let unresolved = diff.val() <= 1e-18 && diff.val() <= f64::EPSILON * dx * dx;
+    let (main, other) = if unresolved || c.val() * dx > 750. * diff.val() {
+        (c, T::zero())
     } else {
-        (-mu * inv_dx, T::zero())
+        let z = c * dx / diff;
+        let main = if z.val() < 0.5 {
+            (diff / dx) / ql_math::ou_moments::decay_ratio(z)
+        } else {
+            c / -(-z).exp_m1()
+        };
+        (main, main * (-z).exp())
+    };
+    if positive {
+        (other * down, main * up)
+    } else {
+        (main * down, other * up)
     }
 }
 
@@ -348,23 +349,23 @@ fn intrinsic<T: Real>(spot: T, strike: T, is_call: bool) -> T {
 #[inline]
 fn cell_payoff<T: Real>(xi: f64, dx: f64, spot0: T, strike: T, xk: T, is_call: bool) -> T {
     let (a, b) = (xi - 0.5 * dx, xi + 0.5 * dx);
-    let (xkv, ea, eb) = (xk.val(), a.exp(), b.exp());
-    let cell_s = spot0 * ((eb - ea) / dx);
-    if is_call {
-        if xkv <= a {
-            cell_s - strike
-        } else if xkv >= b {
-            T::zero()
-        } else {
-            (spot0 * eb - strike * (T::from_f64(1.0 + b) - xk)) / dx
-        }
-    } else if xkv >= b {
-        strike - cell_s
-    } else if xkv <= a {
-        T::zero()
-    } else {
-        (strike * (xk - (1.0 + a)) + spot0 * ea) / dx
+    let k = xk.val();
+    if (is_call && k >= b) || (!is_call && k <= a) {
+        return T::zero();
     }
+    if k > a && k < b {
+        // K (exp(y)−1−y) / dx, with the appropriate cell endpoint.
+        let y = T::from_f64(if is_call { b } else { a }) - xk;
+        return strike * (y / dx) * y * ql_math::ou_moments::decay_moment2(-y);
+    }
+    let spread = if dx < 1e-4 && (xi - k).abs() < 1e-4 {
+        let w = dx * dx;
+        let correction = (w / 24.) * (1. + w / 80.);
+        strike * ((T::from_f64(xi) - xk).exp_m1() * (1. + correction) + correction)
+    } else {
+        spot0 * (a.exp() * (dx.exp_m1() / dx)) - strike
+    };
+    if is_call { spread } else { -spread }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -379,17 +380,25 @@ fn integrate_masses<T: Real>(
     eta: T,
     is_call: bool,
 ) -> T {
-    let tot_loss = (eta.val() - 1.0).abs() <= 1e-15 && !eta.has_nonzero_derivative_lanes();
-    let mut sum = if tot_loss && !is_call {
+    let recovery = (T::one() - eta) * spot0;
+    let xk = log_ratio(strike, spot0);
+    let recovered_strike = (recovery.val() > 0.).then(|| log_ratio(strike, recovery));
+    let mut sum = if eta.val() == 1. && !is_call {
         def_mass * strike
     } else {
         T::zero()
     };
-    let xk = (strike / spot0).ln();
     for i in 0..x.len() {
         let p = cell_payoff(x[i], dx, spot0, strike, xk, is_call);
-        if p.val() != 0.0 || p.has_nonzero_derivative_lanes() {
-            sum += if tot_loss { ms[i] } else { ms[i] + md[i] } * p;
+        if p.val() != 0. || p.has_nonzero_derivative_lanes() {
+            sum += ms[i] * p;
+        }
+        if let Some(k) = recovered_strike {
+            sum += md[i] * cell_payoff(x[i], dx, recovery, strike, k, is_call);
+        } else if !is_call && recovery.has_nonzero_derivative_lanes() {
+            // Derivative of the put payoff at total loss. Its constant
+            // strike component was priced by the absorbed mass above.
+            sum -= md[i] * recovery * ((x[i] - 0.5 * dx).exp() * (dx.exp_m1() / dx));
         }
     }
     sum
@@ -450,7 +459,7 @@ impl<T: Real> TriWs<T> {
 
     fn fill_zero_flux(&mut self, g: &LogGrid, st: SubStep<T>, p: T, eta: T, h_max: f64) {
         let (n, diff) = (g.x.len(), st.sigma * st.sigma * 0.5);
-        let base = st.r - st.q - diff;
+        let base = st.r - st.q;
         let coefficients = |x| {
             let h = clamped_hazard(st.h0, p, x, h_max);
             (h, exp_fitted(base + eta * h, diff, g.dx))
@@ -548,29 +557,14 @@ fn fp_step<T: Real>(
     ws.fill_zero_flux(g, st, cfg.p, cfg.eta, cfg.h_max);
     ws.solve_step(ms, false, dt, st.theta, true, false);
     if cfg.track_post {
-        ws.src.fill(T::zero());
-        let log_j = (T::one() - cfg.eta).max_val(T::from_f64(1e-12)).ln();
-        let (x0, xn) = (g.x[0], g.x[n - 1]);
-        for i in 0..n {
-            let dm = ws.h[i] * (ms[i] * (1.0 - st.theta) + ws.out[i] * st.theta) * dt;
-            if dm.val() == 0.0 && !dm.has_nonzero_derivative_lanes() {
-                continue;
-            }
-            let xp = T::from_f64(g.x[i]) + log_j;
-            let xpv = xp.val();
-            if xpv <= x0 {
-                ws.src[0] += dm;
-            } else if xpv >= xn {
-                ws.src[n - 1] += dm;
-            } else {
-                let idx = (((xpv - x0) / dx).floor() as usize).min(n - 2);
-                let w = (xp - g.x[idx]) / dx;
-                ws.src[idx] += dm * (T::one() - w);
-                ws.src[idx + 1] += dm * w;
-            }
+        // Post-default GBM is homogeneous. Track the share divided by
+        // the recovered fraction, so default transfers mass at the same
+        // node even when the recovered price lies far below the mesh.
+        for (i, &m) in ms.iter().enumerate() {
+            ws.src[i] = ws.h[i] * (m * (1. - st.theta) + ws.out[i] * st.theta) * dt;
         }
         let diff = st.sigma * st.sigma * 0.5;
-        let (lbs, ubs) = exp_fitted(st.r - st.q - diff, diff, dx);
+        let (lbs, ubs) = exp_fitted(st.r - st.q, diff, dx);
         for i in 0..n {
             let li = if i == 0 { T::zero() } else { lbs };
             let ui = if i + 1 == n { T::zero() } else { ubs };
@@ -598,11 +592,13 @@ fn fwd_rates<T: Real>(
         cpos(rc.discount_factor(ta), "P(0,t)>0")?,
         cpos(rc.discount_factor(tb), "P(0,t)>0")?,
     );
-    let (qa, qb) = (
-        cpos(ds.discount_factor(ta), "Q(0,t)>0")?,
-        cpos(ds.discount_factor(tb), "Q(0,t)>0")?,
-    );
-    Ok((-(pb / pa).ln() / dt, -(qb / qa).ln() / dt))
+    let growth = ds
+        .log_growth(ta, tb)
+        .map_err(|_| DejdError::InvalidParameter("invalid dividend carry"))?;
+    Ok((
+        ql_curves::log_discount_ratio(rc, ta, pa, tb, pb) / dt,
+        growth / dt,
+    ))
 }
 
 fn push_strip_steps<T: Real>(
@@ -614,7 +610,11 @@ fn push_strip_steps<T: Real>(
     out: &mut Vec<SubStep<T>>,
 ) -> DejdResult<()> {
     let ((ta, tb), (spy, rann, rann_end), (h0, sigma)) = (win, disc, par);
-    let n = (((tb - ta) * (spy as f64)).ceil() as usize).max(2);
+    let n = if ta.next_up() == tb {
+        1
+    } else {
+        (((tb - ta) * (spy as f64)).ceil() as usize).max(2)
+    };
     let (dt, nr) = ((tb - ta) / (n as f64), (rann / 2).min(n));
     out.try_reserve(n.saturating_add(nr))
         .map_err(|_| DejdError::InvalidTimeGrid("time grid too large"))?;
@@ -626,7 +626,12 @@ fn push_strip_steps<T: Real>(
             ta + ((s + 1) as f64) * dt
         };
         if if rann_end { s >= n - nr } else { s < nr } {
-            let m = 0.5 * (a + b);
+            let m = a.midpoint(b);
+            if !(a < m && m < b) {
+                let (r, q) = fwd_rates(rc, ds, a, b)?;
+                out.push(SubStep::new(a, b, r, q, 1., h0, sigma));
+                continue;
+            }
             for &(sa, sb) in &[(a, m), (m, b)] {
                 let (r, q) = fwd_rates(rc, ds, sa, sb)?;
                 out.push(SubStep::new(sa, sb, r, q, 1.0, h0, sigma));
@@ -756,7 +761,7 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
     #[inline]
     fn tidx(&self, t: f64) -> usize {
         self.step_times
-            .partition_point(|&tk| tk < t - 1e-13 * (1.0 + tk.abs().max(t.abs())))
+            .partition_point(|&tk| tk < t)
             .min(self.step_times.len() - 1)
     }
     #[inline]
@@ -787,47 +792,58 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
             let mult = if self.p.val() == 0.0 && !self.p.has_nonzero_derivative_lanes() {
                 T::one()
             } else {
-                smooth_cap_upper(-self.p * (spot / self.spot0).ln(), 20.0, 0.5).exp()
+                smooth_cap_upper(-self.p * log_ratio(spot, self.spot0), 20., 0.5).exp()
             };
-            Ok(smooth_cap_upper(
-                h0 * mult,
-                self.max_hazard_rate,
-                hazard_width(self.max_hazard_rate),
-            ))
+            cnneg(
+                smooth_cap_upper(
+                    h0 * mult,
+                    self.max_hazard_rate,
+                    hazard_width(self.max_hazard_rate),
+                ),
+                "invalid hazard",
+            )
         })
     }
 
-    fn int_pw(&self, vals: &[T], t0: f64, t1: f64, transform: impl Fn(T) -> T) -> T {
-        if t1 <= t0 {
-            return T::zero();
-        }
-        let mut acc = T::zero();
-        let start = self
-            .step_times
-            .partition_point(|&t| t <= t0)
-            .min(vals.len() - 1);
-        for m in start..vals.len() {
-            let a = t0.max(if m == 0 { 0.0 } else { self.step_times[m - 1] });
-            let b = t1.min(if m + 1 == self.step_times.len() {
-                f64::INFINITY
-            } else {
-                self.step_times[m]
-            });
-            if b > a {
-                acc += transform(vals[m]) * (b - a);
-            }
-            if b >= t1 {
-                break;
-            }
-        }
-        acc
+    fn strips(&self, t0: f64, t1: f64) -> impl Iterator<Item = (usize, f64)> + '_ {
+        let n = self.step_times.len();
+        let start = self.step_times.partition_point(|&t| t <= t0).min(n - 1);
+        (start..n)
+            .map(move |i| {
+                let a = t0.max(if i == 0 { 0. } else { self.step_times[i - 1] });
+                let b = if i + 1 == n {
+                    t1
+                } else {
+                    t1.min(self.step_times[i])
+                };
+                (i, b - a)
+            })
+            .take_while(|&(_, dt)| dt > 0.)
+    }
+
+    fn width(&self, t0: f64, t1: f64) -> T {
+        self.strips(t0, t1)
+            .map(|(i, dt)| self.sigma[i] * dt.sqrt())
+            .reduce(hypot)
+            .unwrap_or_else(T::zero)
     }
 
     pub fn integrated_variance(&self, t0: f64, t1: f64) -> T {
-        self.int_pw(&self.sigma, t0, t1, |v| v * v)
+        self.strips(t0, t1).fold(T::zero(), |sum, (i, dt)| {
+            let sd = self.sigma[i] * dt.sqrt();
+            sum + sd * sd
+        })
     }
+
     pub fn integrated_h0(&self, t0: f64, t1: f64) -> T {
-        self.int_pw(&self.h0, t0, t1, |v| v)
+        self.strips(t0, t1)
+            .fold(T::zero(), |sum, (i, dt)| sum + self.h0[i] * dt)
+    }
+
+    fn cumulative_hazard(&self, maturity: f64) -> T {
+        self.strips(0., maturity).fold(T::zero(), |sum, (i, dt)| {
+            sum + clamped_hazard(self.h0[i], T::zero(), 0., self.max_hazard_rate) * dt
+        })
     }
 
     pub fn analytic_survival_p0(&self, maturity: f64) -> DejdResult<T> {
@@ -840,10 +856,10 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
                 self.p.val() == 0.0 && !self.p.has_nonzero_derivative_lanes(),
                 DejdError::InvalidParameter("requires constant p == 0"),
             )?;
-            let h = self.int_pw(&self.h0, 0.0, maturity, |v| {
-                clamped_hazard(v, T::zero(), 0.0, self.max_hazard_rate)
-            });
-            Ok((-h).exp())
+            cnneg(
+                (-self.cumulative_hazard(maturity)).exp(),
+                "invalid survival probability",
+            )
         })
     }
 
@@ -865,7 +881,7 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
             req(
                 self.p.val() == 0.0
                     && !self.p.has_nonzero_derivative_lanes()
-                    && (self.eta.val() - 1.0).abs() <= 1e-14
+                    && self.eta.val() == 1.
                     && !self.eta.has_nonzero_derivative_lanes(),
                 DejdError::InvalidParameter("requires p == 0 and eta == 1"),
             )?;
@@ -873,23 +889,29 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
                 return Ok(intrinsic(self.spot0, strike, is_call));
             }
             let df = cpos(rate_curve.discount_factor(maturity), "P(0, T) > 0")?;
-            let qdf = cpos(div_spec.discount_factor(maturity), "Q_div(0, T) > 0")?;
-            let qs = self.analytic_survival_p0(maturity)?;
-            // Scale the strike by survival to avoid an infinite conditional forward.
-            let fwd = self.spot0 * qdf / df;
-            let var = self.integrated_variance(0.0, maturity);
-            let vol = if var.val() > 0.0 {
-                (var / maturity).sqrt()
-            } else {
+            let rate = ql_curves::log_discount_ratio(rate_curve, 0., T::one(), maturity, df);
+            let div = div_spec
+                .log_growth(0., maturity)
+                .map_err(|_| DejdError::InvalidParameter("invalid dividend carry"))?;
+            let h = self.cumulative_hazard(maturity);
+            // The surviving law has extra carry h and discount exp(−h).
+            // At unit time the integrated rates and total width go directly
+            // into the common Black kernel. Puts also own the atom at zero.
+            let value = ql_vol::black_scholes_price(
+                self.spot0,
+                strike,
+                self.width(0., maturity),
+                T::one(),
+                rate + h,
+                div,
+                is_call,
+            );
+            let atom = if is_call {
                 T::zero()
-            };
-            let px =
-                df * black76_undiscounted(fwd, strike * qs, vol, T::from_f64(maturity), is_call);
-            Ok(if is_call {
-                px
             } else {
-                px + df * (T::one() - qs) * strike
-            })
+                -(strike * df) * (-h).exp_m1()
+            };
+            cnneg(value + atom, "invalid defaultable Black value")
         })
     }
 
@@ -899,7 +921,7 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
             self.step_times
                 .iter()
                 .copied()
-                .filter(|&tk| tk > 1e-13 && tk < maturity - 1e-13),
+                .filter(|&tk| tk > 0. && tk < maturity),
         );
         pts.push(maturity);
         pts
@@ -923,12 +945,9 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
             if t > 0.0 {
                 let df = cpos(rc.discount_factor(t), "P(0,t)>0")?.val();
                 let qdf = cpos(ds.discount_factor(t), "Q(0,t)>0")?.val();
-                hazard += self
-                    .int_pw(&self.h0, w[0], t, |v| {
-                        T::from_f64(clamped_hazard(v.val(), 0.0, 0.0, self.max_hazard_rate))
-                    })
-                    .val();
-                let d = (qdf / df).ln() + self.eta.val() * hazard;
+                hazard +=
+                    clamped_hazard(self.h0_at(t).val(), 0., 0., self.max_hazard_rate) * (t - w[0]);
+                let d = log_ratio(qdf, df) + self.eta.val() * hazard;
                 (d_min, d_max) = (d_min.min(d), d_max.max(d));
             }
         }
@@ -939,11 +958,8 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
             .max(0.05 * maturity.sqrt().max(0.1));
         let half = cfg.std_dev_width * s_tot;
         let (mut lo, mut hi) = ((d_min - half).min(-0.5), (d_max + half).max(0.5));
-        if self.eta.val() > 0.0 && self.eta.val() < 0.999 {
-            lo = lo.min(d_min + (1.0 - self.eta.val()).ln() - 0.5 * half);
-        }
         if let Some(k) = strike {
-            let xk = (k.val() / self.spot0.val()).ln();
+            let xk = log_ratio(k.val(), self.spot0.val());
             (lo, hi) = (lo.min(xk - 2.5 * s_tot), hi.max(xk + 2.5 * s_tot));
         }
         LogGrid::build(lo, hi, cfg.space_steps)
@@ -962,13 +978,12 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
         let mut out = Vec::new();
         for i in 0..ns {
             let (ta, tb) = (bnd[i], bnd[i + 1]);
-            let tm = 0.5 * (ta + tb);
             let r = if (rann_end && i + 1 == ns) || (!rann_end && i == 0) {
                 cfg.rannacher_steps
             } else {
                 0
             };
-            let par = (self.h0_at(tm), self.sigma_at(tm));
+            let par = (self.h0_at(tb), self.sigma_at(tb));
             push_strip_steps(
                 rc,
                 ds,
@@ -1004,8 +1019,7 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
                     p: self.p,
                     eta: self.eta,
                     h_max: self.max_hazard_rate,
-                    track_post: (self.eta.val() - 1.0).abs() > 1e-15
-                        || self.eta.has_nonzero_derivative_lanes(),
+                    track_post: self.eta.val() != 1. || self.eta.has_nonzero_derivative_lanes(),
                 };
                 let steps = self.all_substeps(rate_curve, div_spec, maturity, config, false)?;
                 let mut ws = TriWs::new(n);
@@ -1090,7 +1104,7 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
                     .map(|&xi| intrinsic(self.spot0 * xi.exp(), strike, is_call))
                     .collect()
             } else {
-                let xk = (strike / self.spot0).ln();
+                let xk = log_ratio(strike, self.spot0);
                 g.x.iter()
                     .map(|&xi| cell_payoff(xi, dx, self.spot0, strike, xk, is_call))
                     .collect()
@@ -1099,67 +1113,49 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
             if maturity > 0.0 {
                 let df_e = cpos(rate_curve.discount_factor(maturity), "P(0, T) > 0")?;
                 let qdf_e = cpos(div_spec.discount_factor(maturity), "Q_div(0, T) > 0")?;
-                let tot_loss = (self.eta.val() - 1.0).abs() <= 1e-15
-                    && !self.eta.has_nonzero_derivative_lanes();
+                let tot_loss = self.eta.val() == 1. && !self.eta.has_nonzero_derivative_lanes();
                 let steps = self.all_substeps(rate_curve, div_spec, maturity, config, true)?;
                 let mut ws = TriWs::new(n);
                 let (mut f_lo, mut f_hi) = (vec![T::zero(); n], vec![T::zero(); n]);
                 let (edx, emdx) = (dx.exp(), (-dx).exp());
 
-                let eval_rec = |te: f64, ha: &[T], out: &mut [T]| -> DejdResult<()> {
+                let eval_rec = |te: f64, out: &mut [T]| -> DejdResult<()> {
                     if tot_loss && is_call {
                         out.fill(T::zero());
                         return Ok(());
                     }
                     let pr = df_e / cpos(rate_curve.discount_factor(te), "P(0,t)>0")?;
                     if tot_loss {
-                        let vd = strike * pr;
-                        for i in 0..n {
-                            out[i] = ha[i] * vd;
-                        }
+                        out.fill(strike * pr);
                         return Ok(());
                     }
                     let qr = qdf_e / cpos(div_spec.discount_factor(te), "Q(0,t)>0")?;
-                    let (rt, rv) = (maturity - te, self.integrated_variance(te, maturity));
-                    let rvol = if rt > 1e-14 && rv.val() > 0.0 {
-                        (rv / rt).sqrt()
-                    } else {
-                        T::zero()
-                    };
+                    let rvol = self.width(te, maturity);
                     let ome = (T::one() - self.eta).max_val(T::zero());
                     let sc = ome * self.spot0 * (qr / pr);
-                    for i in 0..n {
-                        let vd = if rt <= 1e-14 {
-                            let sp = ome * self.spot0 * g.x[i].exp();
+                    for (&x, price) in g.x.iter().zip(out) {
+                        *price = if te == maturity {
+                            let sp = ome * self.spot0 * x.exp();
                             intrinsic(sp, strike, is_call)
                         } else {
-                            pr * black76_undiscounted(
-                                sc * g.x[i].exp(),
-                                strike,
-                                rvol,
-                                T::from_f64(rt),
-                                is_call,
-                            )
+                            pr * black76_undiscounted(sc * x.exp(), strike, rvol, T::one(), is_call)
                         };
-                        out[i] = ha[i] * vd;
                     }
                     Ok(())
                 };
 
+                // Adjacent steps share the Black recovery value, but can
+                // have different hazard coefficients at a strip boundary.
+                let mut saved_time = None;
                 for &st in steps.iter().rev() {
                     let (dt, diff) = (st.t_hi - st.t_lo, st.sigma * st.sigma * 0.5);
-                    let base = st.r - st.q - diff;
-                    for i in 0..n {
-                        ws.h[i] = clamped_hazard(st.h0, self.p, g.x[i], self.max_hazard_rate);
-                    }
-                    eval_rec(st.t_lo, &ws.h, &mut f_lo)?;
-                    if st.theta < 1.0 {
-                        eval_rec(st.t_hi, &ws.h, &mut f_hi)?;
-                    } else {
-                        f_hi.fill(T::zero());
+                    let base = st.r - st.q;
+                    eval_rec(st.t_lo, &mut f_lo)?;
+                    if st.theta < 1. && saved_time != Some(st.t_hi) {
+                        eval_rec(st.t_hi, &mut f_hi)?;
                     }
                     for i in 0..n {
-                        let hi = ws.h[i];
+                        let hi = clamped_hazard(st.h0, self.p, g.x[i], self.max_hazard_rate);
                         let (lf, uf) = exp_fitted(base + self.eta * hi, diff, dx);
                         if i == 0 {
                             let c0 = uf - lf * emdx;
@@ -1170,8 +1166,15 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
                         } else {
                             (ws.l[i], ws.d[i], ws.u[i]) = (lf, -(lf + uf) - (st.r + hi), uf);
                         }
-                        ws.src[i] = (f_lo[i] * st.theta + f_hi[i] * (1.0 - st.theta)) * dt;
+                        let end = if st.theta < 1. {
+                            hi * f_hi[i] * (1. - st.theta)
+                        } else {
+                            T::zero()
+                        };
+                        ws.src[i] = (hi * f_lo[i] * st.theta + end) * dt;
                     }
+                    std::mem::swap(&mut f_lo, &mut f_hi);
+                    saved_time = Some(st.t_lo);
                     ws.solve_step(&v, true, dt, st.theta, false, false);
                     v.copy_from_slice(&ws.out);
                 }
@@ -1231,7 +1234,7 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
                 ws.solve_step(&v, false, st.t_hi - st.t_lo, st.theta, false, false);
                 v.copy_from_slice(&ws.out);
             }
-            Ok(v[g.i0])
+            cnneg(v[g.i0], "invalid PDE survival probability")
         })
     }
 
@@ -1267,7 +1270,8 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
     }
 
     /// Bootstraps piecewise-constant $(h_0(t_k), \sigma(t_k))$ to market survival probabilities
-    /// and vanilla call prices with exact `<T: Real>` (`Dual` and `ArenaTape`) IFT sensitivities.
+    /// and vanilla call prices with first- and second-order implicit sensitivities
+    /// on the calibrated grid. The grid is held fixed when differentiating.
     #[allow(clippy::too_many_arguments)]
     pub fn calibrate(
         spot0: T,
@@ -1293,6 +1297,10 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
                 DejdError::InvalidTimeGrid("requires >= 1 market point"),
             )?;
 
+            // The log-price grid and calibrated parameters are invariant to
+            // currency units. Put the price residuals on a per-100 basis.
+            let unit = (spot0.val() / 100.).max(f64::from_bits(1));
+            let spot = cpos(spot0 / unit, "normalized spot")?;
             let mut pil = Vec::with_capacity(market_points.len());
             for (k, pt) in market_points.iter().enumerate() {
                 req(
@@ -1304,32 +1312,30 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
                 }
                 cpos(pt.survival_prob, "Q_mkt > 0")?;
                 req(
-                    pt.survival_prob.val() <= 1.0 + 1e-14,
+                    pt.survival_prob.val() <= 1.0,
                     DejdError::InvalidParameter("Q_mkt <= 1"),
                 )?;
-                if k > 0
-                    && pt.survival_prob.val() > market_points[k - 1].survival_prob.val() + 1e-14
-                {
+                if k > 0 && pt.survival_prob.val() > market_points[k - 1].survival_prob.val() {
                     return Err(DejdError::CalendarArbitrage {
                         step: k,
                         expiry: pt.maturity,
                     });
                 }
-                cpos(pt.call_price, "call_price > 0")?;
+                let call = cpos(pt.call_price / unit, "call_price > 0")?;
                 let df = cpos(rate_curve.discount_factor(pt.maturity), "P(0,T_k)>0")?;
                 let qdf = cpos(div_spec.discount_factor(pt.maturity), "Q(0,T_k)>0")?;
-                let fwd = spot0 * qdf / df;
+                let fwd = cpos(spot * qdf / df, "normalized forward")?;
                 let strike = match pt.strike {
-                    Some(kv) => cpos(kv, "strike > 0")?,
+                    Some(kv) => cpos(kv / unit, "strike > 0")?,
                     None => fwd,
                 };
-                if pt.call_price.val() <= (df * (fwd - strike).max_val(T::zero())).val() + 1e-15 {
+                if call.val() <= (df * (fwd - strike).max_val(T::zero())).val() + 1e-15 {
                     return Err(cal_err(k, "call <= intrinsic"));
                 }
                 pil.push(CalPillar {
                     t: pt.maturity,
                     q: pt.survival_prob,
-                    c: pt.call_price,
+                    c: call,
                     df,
                     qdf,
                     fwd,
@@ -1340,19 +1346,19 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
             if !config.force_fokker_planck
                 && p.val() == 0.0
                 && !p.has_nonzero_derivative_lanes()
-                && (eta.val() - 1.0).abs() <= 1e-15
+                && eta.val() == 1.
                 && !eta.has_nonzero_derivative_lanes()
             {
                 return calibrate_analytic_p0(spot0, p, eta, &pil, mode, config);
             }
 
-            let g = build_cal_grid(spot0.val(), &pil, eta.val(), config)?;
+            let g = build_cal_grid(spot.val(), &pil, eta.val(), config)?;
             let n = g.x.len();
             let fp_cfg = FpCfg {
                 p,
                 eta,
                 h_max: config.max_hazard_rate,
-                track_post: (eta.val() - 1.0).abs() > 1e-15 || eta.has_nonzero_derivative_lanes(),
+                track_post: eta.val() != 1. || eta.has_nonzero_derivative_lanes(),
             };
             let (mut ms_t, mut md_t) = (vec![T::zero(); n], vec![T::zero(); n]);
             ms_t[g.i0] = T::one();
@@ -1414,7 +1420,7 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
                         h_max: config.max_hazard_rate,
                         track_post: fp_cfg.track_post,
                     },
-                    spot0: spot0.val(),
+                    spot0: spot.val(),
                     df: df_f,
                     strike: k_f,
                     ms0: &ms_f,
@@ -1436,46 +1442,58 @@ impl<T: Real> DefaultableEquityJumpDiffusion<T> {
                 max_q_err = max_q_err.max((qd.val - qt).abs());
                 max_c_err = max_c_err.max((cd.val - ct).abs() / ct.max(1e-12));
 
-                let (mut ms_e, mut md_e) = (ms_t.clone(), md_t.clone());
-                for &(mut st) in &st_t {
-                    (st.h0, st.sigma) = (T::from_f64(hs), T::from_f64(ss));
-                    fp_step(&g, st, fp_cfg, &mut ms_e, &mut md_e, &mut ws_t);
-                }
-                let qe = ms_e.iter().copied().fold(T::zero(), |a, b| a + b);
-                let ce = pl.df * g.integrate_call(&ms_e, &md_e, qe, spot0, pl.k, eta);
-                let (rq, rc_e) = (qe - pl.q, ce - pl.c);
                 let (j11, j12, j21, j22) = (qd.d[0], qd.d[1], cd.d[0], cd.d[1]);
                 let det = j11 * j22 - j12 * j21;
-                let (hl, sl) = if zero_h {
-                    if det.is_finite() && det.abs() > 1e-24 {
-                        let rq_l = rq - T::from_f64(rq.val());
-                        let rc_l = rc_e - T::from_f64(rc_e.val());
-                        (
-                            (rc_l * j12 - rq_l * j22) / det,
-                            T::from_f64(ss) - (rc_e * j11 - rq_l * j21) / det,
-                        )
-                    } else {
-                        req(
-                            cd.d[1].is_finite() && cd.d[1].abs() > 1e-18,
-                            cal_err(k, "singular 1D IFT"),
-                        )?;
-                        (T::zero(), T::from_f64(ss) - rc_e / cd.d[1])
-                    }
-                } else {
+                let coupled = det.is_finite() && det.abs() > 1e-24;
+                if !coupled {
+                    req(zero_h, cal_err(k, "singular 2x2 IFT"))?;
                     req(
-                        det.is_finite() && det.abs() > 1e-24,
-                        cal_err(k, "singular 2x2 IFT"),
+                        j22.is_finite() && j22.abs() > 1e-18,
+                        cal_err(k, "singular 1D IFT"),
                     )?;
-                    (
-                        T::from_f64(hs) - (rq * j22 - rc_e * j12) / det,
-                        T::from_f64(ss) - (rc_e * j11 - rq * j21) / det,
-                    )
-                };
-
-                for &(mut st) in &st_t {
-                    (st.h0, st.sigma) = (hl, sl);
-                    fp_step(&g, st, fp_cfg, &mut ms_t, &mut md_t, &mut ws_t);
                 }
+                let correction = |rq: T, rc: T| {
+                    if coupled {
+                        ((rc * j12 - rq * j22) / det, (rq * j21 - rc * j11) / det)
+                    } else {
+                        (T::zero(), -rc / j22)
+                    }
+                };
+                let advance = |h, s, ms: &mut [T], md: &mut [T], ws: &mut TriWs<T>| {
+                    for &step in &st_t {
+                        let st = SubStep {
+                            h0: h,
+                            sigma: s,
+                            ..step
+                        };
+                        fp_step(&g, st, fp_cfg, ms, md, ws);
+                    }
+                };
+                let mut residual = |h, s| {
+                    let (mut ms, mut md) = (ms_t.clone(), md_t.clone());
+                    advance(h, s, &mut ms, &mut md, &mut ws_t);
+                    let q = ms.iter().copied().fold(T::zero(), |a, b| a + b);
+                    let c = pl.df * g.integrate_call(&ms, &md, q, spot, pl.k, eta);
+                    (q - pl.q, c - pl.c)
+                };
+                let (rq, rc) = residual(T::from_f64(hs), T::from_f64(ss));
+                let centered = |x: T| x - x.val();
+                let (dh, ds) = correction(if zero_h { centered(rq) } else { rq }, rc);
+                let mut hl = if zero_h {
+                    centered(dh)
+                } else {
+                    T::from_f64(hs) + dh
+                };
+                let mut sl = T::from_f64(ss) + ds;
+                if T::needs_second_order() {
+                    // With first-order roots in the residual, its curvature
+                    // includes both parameter and mixed parameter/quote terms.
+                    let (rq, rc) = residual(hl, sl);
+                    let (dh, ds) = correction(centered(rq), centered(rc));
+                    hl += dh;
+                    sl += ds;
+                }
+                advance(hl, sl, &mut ms_t, &mut md_t, &mut ws_t);
                 h0s.push(hl);
                 sigs.push(sl);
                 (prev_t, prev_h, prev_s) = (tk, hs.max(1e-4), ss.max(0.02));
@@ -1527,21 +1545,7 @@ fn calibrate_analytic_p0<T: Real>(
     let (mut pt, mut pq, mut cvar) = (0.0_f64, T::one(), T::zero());
     for (k, pl) in pil.iter().enumerate() {
         let (tk, qk, dt) = (pl.t, pl.q, pl.t - pt);
-        let ratio = qk / pq;
-        let hk = if ratio.val() >= 1.0 {
-            if (ratio.val() - 1.0).abs() <= 1e-14 && ratio.has_nonzero_derivative_lanes() {
-                let raw = -ratio.ln() / dt;
-                if raw.val() < 0.0 {
-                    raw - T::from_f64(raw.val())
-                } else {
-                    raw
-                }
-            } else {
-                T::zero()
-            }
-        } else {
-            -ratio.ln() / dt
-        };
+        let hk = forward_hazard(pq, qk, dt);
         let (fs, us) = (pl.fwd / qk, pl.c / (pl.df * qk));
         if us.val() <= (fs.val() - pl.k.val()).max(0.0) + 1e-15 {
             return Err(DejdError::CalendarArbitrage {
@@ -1620,11 +1624,8 @@ fn build_cal_grid<T: Real>(
     let st = ms.max(0.10);
     let half = cfg.std_dev_width * st;
     let (mut lo, mut hi) = ((d_min - half).min(-0.5), (d_max + half).max(0.5));
-    if eta > 0.0 && eta < 0.999 {
-        lo = lo.min(d_min + (1.0 - eta).ln() - 0.5 * half);
-    }
     for pl in pil {
-        let xk = (pl.k.val() / spot0).ln();
+        let xk = log_ratio(pl.k.val(), spot0);
         (lo, hi) = (lo.min(xk - 2.5 * st), hi.max(xk + 2.5 * st));
     }
     LogGrid::build(lo, hi, cfg.space_steps)

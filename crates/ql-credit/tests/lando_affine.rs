@@ -27,6 +27,41 @@ fn close(x: f64, y: f64, tol: f64) {
 }
 
 #[test]
+fn flat_hazard_third_order_price_includes_default_time_recovery() {
+    use ql_ad::Jet1;
+    type J = Jet1<Dual2<1>>;
+    for r in [0., 0.025, -0.02] {
+        let mut s = book::<J>();
+        s.maturity = J::from_f64(3.);
+        s.risk_free_rate = J::from_f64(r);
+        s.base_default_hazard = J::variable(Dual2::variable(0.02, 0));
+        s.initial_credit_intensity_y0 = J::zero();
+        s.credit_kappa = J::zero();
+        s.credit_sigma = J::zero();
+        let v = price(&s).unwrap();
+        let h = s.base_default_hazard;
+        let q = (-(h + r) * s.maturity).exp();
+        let recovery = if r == -0.02 {
+            // ∫₀ᵀ h exp(−(h+r)t)dt differentiated at h+r=0.
+            0.4 * (27. - 0.02 * 81. / 4.)
+        } else {
+            (h * s.recovery_rate * (J::one() - q) / (h + r)).dv.d2[0][0]
+        };
+        close(
+            v.survival_probability.dv.d2[0][0],
+            -27. * (-0.06_f64).exp(),
+            2e-14,
+        );
+        close(v.recovery_leg_pv.dv.d2[0][0], recovery, 2e-10);
+        close(
+            v.risky_corporate_bond_price.dv.d2[0][0],
+            q.dv.d2[0][0] + recovery,
+            2e-10,
+        );
+    }
+}
+
+#[test]
 fn positive_credit_kills_mass_and_recovery_uses_the_maturity_density() {
     // Linked CIR bond transform and independent 69-digit integration at default.
     type J = Dual2<2>;
@@ -173,7 +208,10 @@ fn full_recovery_identity_preserves_a_risk_under_a_zero_rounded_survival() {
     close(r.survival_probability.d1[0], -d, 1e-13 * d);
     close(r.recovery_leg_pv.d1[0], d, 1e-13 * d);
     close(r.recovery_leg_pv.d2[0][0], -dd, 3e-13 * dd);
-    assert_eq!(r.risky_corporate_bond_price, J::from_value(1.));
+    assert_eq!(
+        r.risky_corporate_bond_price.into_parts(),
+        J::from_value(1.).into_parts()
+    );
 }
 
 #[test]
@@ -202,4 +240,170 @@ fn an_independent_zero_state_seed_does_not_change_the_time_lane_of_the_fraction(
         price(&s),
         Err(ql_credit::LandoCoxError::UnidentifiedFraction)
     ));
+}
+
+#[test]
+fn a_failed_lando_fraction_restores_the_callers_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let guard = TapeScope::guard_with_capacity(1024);
+    let mut s = book::<TapeVar>();
+    s.maturity = TapeVar::zero();
+    s.base_default_hazard = TapeVar::zero();
+    s.initial_credit_intensity_y0 = TapeScope::with_active(|t| t.input(0.));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        price(&s),
+        Err(ql_credit::LandoCoxError::UnidentifiedFraction)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(legacy(&s).survival_probability.val().is_nan());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
+}
+
+#[test]
+fn active_funding_keeps_the_independent_credit_lane_and_duration() {
+    type J = Dual2<2>;
+    let z = J::from_value;
+    let seed = 1e150;
+    // At full recovery and zero funding P=1, dP/dr=−∫S and
+    // d²P/(dr dψ)=∫tS. CIR moments below use independent 90-digit quadrature.
+    for (lambda, stochastic, area, moment) in [
+        (0.01, true, 0.982331011897286, 0.488_022_298_452_366_4),
+        (800., false, 1. / 800., 1. / 640000.),
+        (100_000., false, 1e-5, 1e-10),
+        (800., true, 0.0012499687117504514, 1.5624217316037977e-6),
+        (100_000., true, 9.9999979999804e-6, 9.9999959999412e-11),
+    ] {
+        let mut s = book::<J>();
+        s.maturity = z(1.);
+        s.base_default_hazard = z(lambda);
+        s.base_default_hazard.d1[0] = seed;
+        s.risk_free_rate = J::variable(0., 1);
+        s.initial_credit_intensity_y0 = z(if stochastic { 0.02 } else { 0. });
+        s.credit_kappa = z(if stochastic { 0.5 } else { 0. });
+        s.credit_sigma = z(if stochastic { 0.3 } else { 0. });
+        s.recovery_rate = z(1.);
+        let r = price(&s).unwrap();
+        let p = r.risky_corporate_bond_price;
+        assert_eq!((p.val, p.d1[0], p.d2[0][0]), (1., 0., 0.));
+        close(p.d1[1] / area, -1., 2e-13);
+        close(p.d2[0][1] / seed / moment, 1., 2e-13);
+        s.risk_free_rate = z(0.);
+        let ref_leg = price(&s).unwrap().recovery_leg_pv;
+        assert_eq!(r.recovery_leg_pv.d1[0], ref_leg.d1[0]);
+        assert_eq!(r.recovery_leg_pv.d2[0][0], ref_leg.d2[0][0]);
+    }
+
+    // At short maturities the recovery duration itself is only O(T²).
+    let mut s = book::<J>();
+    s.maturity = z(1e-18);
+    s.initial_liquidity_intensity_z0 = z(0.01);
+    s.risk_free_rate = J::variable(-0.01, 1);
+    let leg = price(&s).unwrap().recovery_leg_pv;
+    close(leg.d1[1] / (-0.4 * 0.047 * 0.5e-36), 1., 1e-14);
+}
+
+#[test]
+fn zero_initial_cir_liquidity_preserves_its_own_sensitivity_at_par() {
+    type J = Dual2<2>;
+    let c = J::from_value;
+    let mut s = book::<J>();
+    s.maturity = c(1.);
+    s.recovery_rate = c(1.);
+    s.base_default_hazard = c(0.01);
+    s.base_default_hazard.d1[0] = 1e150;
+    s.initial_credit_intensity_y0 = c(0.02);
+    s.credit_kappa = c(0.5);
+    s.credit_sigma = c(0.3);
+    s.risk_free_rate = c(0.);
+    s.initial_liquidity_intensity_z0 = J::variable(0., 1);
+    s.liquidity_sigma = c(0.2);
+    s.liquidity_kappa = c(0.5);
+    let p = price(&s).unwrap().risky_corporate_bond_price;
+    assert_eq!((p.val, p.d1[0], p.d2[0][0]), (1., 0., 0.));
+    // Independent integrals of −B′_liq S and t B′_liq S.
+    close(p.d1[1], -0.7703008364391493, 5e-15);
+    close(p.d2[0][1] / 1e150, 0.349716327749993, 5e-15);
+}
+
+#[test]
+fn flat_recovery_matches_the_annuity_across_decay_and_funding_boundaries() {
+    type J = Dual2<1>;
+    let z = J::from_value;
+    for lambda in [0.25, 1., 1f64.next_up(), 10., 10_000., 10_000f64.next_up()] {
+        for rate in [
+            -lambda,
+            -0.75 * lambda,
+            0.,
+            lambda.next_down(),
+            lambda,
+            lambda.next_up(),
+        ] {
+            let mut s = book::<J>();
+            s.base_default_hazard = z(lambda);
+            s.initial_credit_intensity_y0 = z(0.);
+            s.credit_kappa = z(0.);
+            s.credit_sigma = z(0.);
+            s.maturity = z(1.);
+            s.risk_free_rate = J::variable(rate, 0);
+            let leg = price(&s).unwrap().recovery_leg_pv;
+            let a = lambda + rate;
+            let annuity = if a == 0. { 1. } else { -(-a).exp_m1() / a };
+            let moment = if a == 0. {
+                0.5
+            } else {
+                (annuity - (-a).exp()) / a
+            };
+            close(leg.val / (0.4 * lambda * annuity), 1., 2e-14);
+            close(leg.d1[0] / (0.4 * lambda * moment), -1., 2e-13);
+        }
+    }
+}
+
+#[test]
+fn flat_recovery_maturity_lanes_retain_the_terminal_default_density() {
+    use ql_ad::{TapeScope, TapeVar};
+    let setup = |psi: f64, r: f64, z: f64| {
+        let c = Dual2::<1>::from_value;
+        let mut s = book::<Dual2<1>>();
+        s.base_default_hazard = c(psi);
+        s.initial_credit_intensity_y0 = c(0.);
+        s.credit_kappa = c(0.);
+        s.credit_sigma = c(0.);
+        s.initial_liquidity_intensity_z0 = c(z);
+        s.maturity = c(1.);
+        s.risk_free_rate = c(r);
+        s
+    };
+    let mut s = setup(800., 0.25, 0.);
+    s.maturity.d1[0] = 1e150;
+    let leg = price(&s).unwrap().recovery_leg_pv;
+    let d = 320. * (-800.25 + 1e150_f64.ln()).exp();
+    let dd = -800.25 * 320. * (-800.25 + 2. * 1e150_f64.ln()).exp();
+    close(leg.d1[0] / d, 1., 2e-13);
+    close(leg.d2[0][0] / dd, 1., 2e-13);
+
+    // High-precision integration on the represented inputs. The first
+    // credit derivative almost cancels when λT=2 and total carry is tiny.
+    let mut s = setup(2., -2.015, 0.015);
+    s.base_default_hazard.d1[0] = 1.;
+    let dx = price(&s).unwrap().recovery_leg_pv.d1[0];
+    close(dx, -8.326672684688675e-18, 3e-32);
+
+    let _guard = TapeScope::guard_with_hessian();
+    let mut s = book::<TapeVar>();
+    s.initial_credit_intensity_y0 = TapeVar::zero();
+    s.credit_kappa = TapeVar::zero();
+    s.credit_sigma = TapeVar::zero();
+    s.base_default_hazard = TapeScope::with_active(|a| a.input(2.));
+    s.risk_free_rate = TapeScope::with_active(|a| a.input(-2.015));
+    s.initial_liquidity_intensity_z0 = TapeVar::from_f64(0.015);
+    s.maturity = TapeVar::one();
+    let v = price(&s).unwrap().recovery_leg_pv;
+    let (_, g, h) = TapeScope::with_active(|a| {
+        a.value_grad_and_hessian(&v, &[s.base_default_hazard, s.risk_free_rate])
+    });
+    close(g[0], dx, 3e-32);
+    close(h[0][1], 1. / 15., 2e-16);
 }

@@ -1,8 +1,16 @@
 //! Share buyback cancellation, treasury-share conversion sources, follow-on offerings, private placements, rights placements, and lockup/exit analytics.
 
-use crate::analytics::common::all_finite;
+use super::{cash_products, decimal_product, price_difference, share_change_price};
+use crate::analytics::common::{all_finite, validated_bridge};
 use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
 use serde::{Deserialize, Serialize};
+
+// Signed issuance rate k. Keep the unrounded change when the issue or
+// repurchase price is close to the prevailing price.
+fn capital_adjustment(price: f64, issue: f64, k: f64) -> (f64, f64) {
+    let change = ql_math::scaled_math::mul_ratio(issue - price, k, 1.0 + k);
+    (price + change, change)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CbShareBuybackTreasuryConversionSpec {
@@ -23,8 +31,7 @@ impl CbShareBuybackTreasuryConversionSpec {
         buyback_execution_price_per_share: f64,
         cb_outstanding_principal_million_cny: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let current_conversion_price = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date);
@@ -119,12 +126,17 @@ pub fn evaluate_cb_share_buyback_cancellation_vs_treasury_conversion(
         spec.buyback_shares_million / spec.pre_buyback_total_shares_million;
     let buyback_total_cash_outlay_million_cny =
         spec.buyback_shares_million * spec.buyback_execution_price_per_share;
-    let post_cancellation_adjusted_conversion_price = ((spec.current_conversion_price
-        - spec.buyback_execution_price_per_share * buyback_share_capital_ratio_k)
-        / (1.0 - buyback_share_capital_ratio_k))
-        .max(1.0);
-    let cancellation_conversion_price_change =
-        post_cancellation_adjusted_conversion_price - spec.current_conversion_price;
+    let (price, change) = capital_adjustment(
+        spec.current_conversion_price,
+        spec.buyback_execution_price_per_share,
+        -buyback_share_capital_ratio_k,
+    );
+    let post_cancellation_adjusted_conversion_price = price.max(1.0);
+    let cancellation_conversion_price_change = if price < 1.0 {
+        1.0 - spec.current_conversion_price
+    } else {
+        change
+    };
     let full_conversion_new_shares_under_cancellation_million =
         spec.cb_outstanding_principal_million_cny / post_cancellation_adjusted_conversion_price;
     let post_conversion_total_shares_under_cancellation_million =
@@ -254,20 +266,21 @@ pub fn evaluate_cb_share_repurchase_cancellation_conversion_price_and_bps_shift(
         ));
     }
 
-    let post_cancellation_conversion_price_yuan = (spec.pre_cancellation_conversion_price_yuan
-        - spec.average_repurchase_price_per_share_yuan * cancelled_share_fraction_k)
-        / (1.0 - cancelled_share_fraction_k);
-    let conversion_price_passive_change_yuan =
-        post_cancellation_conversion_price_yuan - spec.pre_cancellation_conversion_price_yuan;
+    let adjust = |level| {
+        capital_adjustment(
+            level,
+            spec.average_repurchase_price_per_share_yuan,
+            -cancelled_share_fraction_k,
+        )
+    };
+    let (post_cancellation_conversion_price_yuan, conversion_price_passive_change_yuan) =
+        adjust(spec.pre_cancellation_conversion_price_yuan);
     let pre_cancellation_parity_100 =
         100.0 * spec.current_stock_price_yuan / spec.pre_cancellation_conversion_price_yuan;
     let post_cancellation_parity_100 =
         100.0 * spec.current_stock_price_yuan / post_cancellation_conversion_price_yuan;
-    let post_cancellation_audited_bps_floor_yuan = (spec.pre_cancellation_audited_bps_yuan
-        - spec.average_repurchase_price_per_share_yuan * cancelled_share_fraction_k)
-        / (1.0 - cancelled_share_fraction_k);
-    let bps_floor_change_yuan =
-        post_cancellation_audited_bps_floor_yuan - spec.pre_cancellation_audited_bps_yuan;
+    let (post_cancellation_audited_bps_floor_yuan, bps_floor_change_yuan) =
+        adjust(spec.pre_cancellation_audited_bps_yuan);
     let pre_cancellation_put_trigger_stock_price_yuan =
         spec.conditional_put_trigger_ratio * spec.pre_cancellation_conversion_price_yuan;
     let post_cancellation_put_trigger_stock_price_yuan =
@@ -282,8 +295,8 @@ pub fn evaluate_cb_share_repurchase_cancellation_conversion_price_and_bps_shift(
         bps_floor_change_yuan,
         pre_cancellation_put_trigger_stock_price_yuan,
         post_cancellation_put_trigger_stock_price_yuan,
-        does_repurchase_passively_raise_conversion_price: post_cancellation_conversion_price_yuan
-            > spec.pre_cancellation_conversion_price_yuan,
+        does_repurchase_passively_raise_conversion_price: conversion_price_passive_change_yuan
+            > 0.0,
     };
     let numeric_fields = [
         report.cancelled_share_fraction_k,
@@ -439,12 +452,17 @@ pub fn evaluate_cb_follow_on_offering_conversion_price_and_parity_shift(
         ));
     }
 
-    let raw_formula_conversion_price_yuan = (spec.pre_offering_conversion_price_yuan
-        + spec.offering_issue_price_yuan * spec.newly_issued_share_ratio_k)
-        / (1.0 + spec.newly_issued_share_ratio_k);
-    let was_upward_conversion_price_adjustment_blocked = spec
-        .has_anti_upward_adjustment_protection_clause
-        && raw_formula_conversion_price_yuan > spec.pre_offering_conversion_price_yuan;
+    let adjust = |level| {
+        capital_adjustment(
+            level,
+            spec.offering_issue_price_yuan,
+            spec.newly_issued_share_ratio_k,
+        )
+    };
+    let (raw_formula_conversion_price_yuan, shift) =
+        adjust(spec.pre_offering_conversion_price_yuan);
+    let was_upward_conversion_price_adjustment_blocked =
+        spec.has_anti_upward_adjustment_protection_clause && shift > 0.0;
     let effective_post_offering_conversion_price_yuan =
         if was_upward_conversion_price_adjustment_blocked {
             spec.pre_offering_conversion_price_yuan
@@ -455,10 +473,12 @@ pub fn evaluate_cb_follow_on_offering_conversion_price_and_parity_shift(
         (100.0 / spec.pre_offering_conversion_price_yuan) * spec.stock_price_yuan;
     let post_offering_parity_yuan =
         (100.0 / effective_post_offering_conversion_price_yuan) * spec.stock_price_yuan;
-    let parity_shift_yuan = post_offering_parity_yuan - pre_offering_parity_yuan;
-    let post_offering_bps_yuan = (spec.pre_offering_bps_yuan
-        + spec.offering_issue_price_yuan * spec.newly_issued_share_ratio_k)
-        / (1.0 + spec.newly_issued_share_ratio_k);
+    let parity_shift_yuan = if was_upward_conversion_price_adjustment_blocked {
+        0.0
+    } else {
+        -pre_offering_parity_yuan * shift / effective_post_offering_conversion_price_yuan
+    };
+    let post_offering_bps_yuan = adjust(spec.pre_offering_bps_yuan).0;
     let report = CbFollowOnOfferingConversionPriceShiftReport {
         raw_formula_conversion_price_yuan,
         effective_post_offering_conversion_price_yuan,
@@ -506,8 +526,7 @@ impl CbShareBuybackCancellationAntiDilutionSpec {
         average_buyback_execution_price_yuan: f64,
         put_trigger_ratio: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         if !ctx.market.spot.is_finite() || ctx.market.spot <= 0.0 {
             return Err(crate::errors::CcbError::InvalidMarketData(
                 "current stock price must be finite and positive".into(),
@@ -590,10 +609,15 @@ pub fn evaluate_cb_share_buyback_cancellation_anti_dilution(
 
     let share_capital_change_rate_k =
         -spec.cancelled_buyback_shares_million / spec.pre_cancellation_total_shares_million;
-    let unrounded_post_cancellation_conversion_price_yuan = (spec
-        .pre_cancellation_conversion_price_yuan
-        + spec.average_buyback_execution_price_yuan * share_capital_change_rate_k)
-        / (1.0 + share_capital_change_rate_k);
+    let (
+        unrounded_post_cancellation_conversion_price_yuan,
+        post_cancellation_conversion_price_yuan,
+    ) = share_change_price(
+        spec.pre_cancellation_conversion_price_yuan,
+        -spec.cancelled_buyback_shares_million,
+        spec.pre_cancellation_total_shares_million,
+        spec.average_buyback_execution_price_yuan,
+    );
     if !unrounded_post_cancellation_conversion_price_yuan.is_finite()
         || unrounded_post_cancellation_conversion_price_yuan <= 0.01
     {
@@ -601,10 +625,10 @@ pub fn evaluate_cb_share_buyback_cancellation_anti_dilution(
             "post-cancellation conversion price is invalid".into(),
         ));
     }
-    let post_cancellation_conversion_price_yuan =
-        (unrounded_post_cancellation_conversion_price_yuan * 100.0).round() / 100.0;
-    let conversion_price_shift_yuan =
-        post_cancellation_conversion_price_yuan - spec.pre_cancellation_conversion_price_yuan;
+    let conversion_price_shift_yuan = price_difference(
+        post_cancellation_conversion_price_yuan,
+        spec.pre_cancellation_conversion_price_yuan,
+    );
     let pre_cancellation_parity_per_100 =
         (100.0 / spec.pre_cancellation_conversion_price_yuan) * spec.current_stock_price_yuan;
     let post_cancellation_parity_per_100 =
@@ -674,8 +698,7 @@ impl CbSoeStateShareholderSubscriptionAndLockSpec {
         latest_audited_bps_yuan: f64,
         reset_lock_option_decay_factor: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             total_common_shares_million,
             state_shareholder_initial_ownership_ratio,
@@ -779,25 +802,29 @@ pub fn evaluate_cb_soe_state_shareholder_subscription_and_lock(
         };
     let full_conversion_new_shares_million =
         spec.outstanding_cb_par_million_yuan / sasac_floor_locked_conversion_price_yuan;
-    let state_initial_shares =
-        spec.state_shareholder_initial_ownership_ratio * spec.total_common_shares_million;
-    let post_conversion_state_ownership_ratio = (state_initial_shares
-        + spec.state_shareholder_initial_ownership_ratio
-            * spec.state_shareholder_planned_subscription_fraction
-            * full_conversion_new_shares_million)
-        / (spec.total_common_shares_million + full_conversion_new_shares_million);
-    let required_min_preemptive_subscription_fraction = ((spec
-        .sasac_minimum_control_redline_ratio
-        * (spec.total_common_shares_million + full_conversion_new_shares_million)
-        - state_initial_shares)
-        / (spec.state_shareholder_initial_ownership_ratio * full_conversion_new_shares_million))
-        .clamp(0.0, 1.0);
-    let required_state_subscription_cash_million_yuan = spec
-        .state_shareholder_initial_ownership_ratio
-        * required_min_preemptive_subscription_fraction
-        * spec.outstanding_cb_par_million_yuan;
+    let stake = spec.state_shareholder_initial_ownership_ratio;
+    let minimum = spec.sasac_minimum_control_redline_ratio;
+    let planned = spec.state_shareholder_planned_subscription_fraction;
+    let old = spec.total_common_shares_million;
+    let new = full_conversion_new_shares_million;
+    let par = spec.outstanding_cb_par_million_yuan;
+    let price = sasac_floor_locked_conversion_price_yuan;
+    let post_conversion_state_ownership_ratio = stake * ((old + planned * new) / (old + new));
+    // New par required to preserve control is minimum*par minus the
+    // existing share surplus valued at the conversion price.
+    let required_state_subscription_cash_million_yuan = cash_products([
+        [minimum, par, 1.0],
+        [minimum, old, price],
+        [-stake, old, price],
+    ])
+    .max(0.0);
+    let required_min_preemptive_subscription_fraction = if minimum == stake {
+        1.0
+    } else {
+        (required_state_subscription_cash_million_yuan / par / stake).clamp(0.0, 1.0)
+    };
     let breaches_sasac_control_redline_without_topup =
-        post_conversion_state_ownership_ratio < spec.sasac_minimum_control_redline_ratio;
+        planned < required_min_preemptive_subscription_fraction;
     let option_value_destruction_from_sasac_lock_per_100 = if is_downward_reset_frozen_by_low_pb {
         spec.unblocked_embedded_option_value_per_100 * (1.0 - spec.reset_lock_option_decay_factor)
     } else {
@@ -868,8 +895,7 @@ impl CbFollowOnPrivatePlacementAntiDilutionAndFloorGameSpec {
         placement_underwriting_fee_rate: f64,
         project_npv_surplus_per_new_share_yuan: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let spec = Self {
             pre_placement_stock_price_yuan: ctx.market.spot,
             pre_placement_20d_vwap_yuan,
@@ -907,6 +933,7 @@ pub struct CbFollowOnPrivatePlacementAntiDilutionAndFloorGameReport {
 }
 
 /// Evaluate the weighted placement adjustment, downward-only clause, then audited floor.
+/// The placement screen allows 1e-9 yuan on price and 1e-9 on expansion rate.
 pub fn evaluate_cb_follow_on_private_placement_anti_dilution_and_floor_game(
     spec: &CbFollowOnPrivatePlacementAntiDilutionAndFloorGameSpec,
 ) -> Result<CbFollowOnPrivatePlacementAntiDilutionAndFloorGameReport, crate::errors::CcbError> {
@@ -949,15 +976,18 @@ pub fn evaluate_cb_follow_on_private_placement_anti_dilution_and_floor_game(
     }
     let share_expansion_rate_k =
         spec.placement_new_shares_issued_million / spec.pre_placement_total_shares_million;
-    let csrc_80pct_vwap_pricing_floor_yuan = 0.80 * spec.pre_placement_20d_vwap_yuan;
+    let csrc_80pct_vwap_pricing_floor_yuan =
+        decimal_product(0.80, spec.pre_placement_20d_vwap_yuan);
     let complies_with_csrc_80pct_vwap_and_30pct_share_cap = spec.placement_issue_price_yuan + 1e-9
         >= csrc_80pct_vwap_pricing_floor_yuan
         && share_expansion_rate_k <= 0.30 + 1e-9;
-    let unrounded_formula_conversion_price_yuan = (spec.pre_placement_conversion_price_yuan
-        + spec.placement_issue_price_yuan * share_expansion_rate_k)
-        / (1.0 + share_expansion_rate_k);
-    let rounded_formula_conversion_price_yuan =
-        ((unrounded_formula_conversion_price_yuan * 100.0).round() / 100.0).max(0.01);
+    let (unrounded_formula_conversion_price_yuan, rounded_formula_conversion_price_yuan) =
+        share_change_price(
+            spec.pre_placement_conversion_price_yuan,
+            spec.placement_new_shares_issued_million,
+            spec.pre_placement_total_shares_million,
+            spec.placement_issue_price_yuan,
+        );
     let clause_price = if spec.has_downward_only_adjustment_clause {
         rounded_formula_conversion_price_yuan.min(spec.pre_placement_conversion_price_yuan)
     } else {
@@ -1048,8 +1078,7 @@ impl CbShareBuybackCancellationConversionPriceResetAndPutAvoidanceSpec {
         buyback_daily_adv_participation_ratio: f64,
         buyback_price_support_elasticity: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let candidate = Self {
             pre_buyback_total_shares_million,
             repurchased_shares_million,
@@ -1124,29 +1153,29 @@ pub fn evaluate_cb_share_buyback_cancellation_conversion_price_reset_and_put_avo
             "invalid cb share buyback cancellation conversion price reset spec".into(),
         ));
     }
-    let signed_share_change_rate_k = if spec.retain_as_treasury_without_cancellation {
+    let cancelled = if spec.retain_as_treasury_without_cancellation {
         0.0
     } else {
-        -(spec.repurchased_shares_million / spec.pre_buyback_total_shares_million)
+        -spec.repurchased_shares_million
     };
-    let unrounded_formula_conversion_price_yuan = ((spec.pre_buyback_conversion_price_yuan
-        + spec.repurchase_execution_vwap_yuan * signed_share_change_rate_k)
-        / (1.0 + signed_share_change_rate_k))
-        .max(0.01);
-    let rounded_formula_conversion_price_yuan =
-        ((unrounded_formula_conversion_price_yuan * 100.0).round() / 100.0).max(0.01);
-    let raw_price_diff =
-        (rounded_formula_conversion_price_yuan - spec.pre_buyback_conversion_price_yuan).abs();
-    let effective_post_buyback_conversion_price_yuan = if spec
+    let signed_share_change_rate_k = cancelled / spec.pre_buyback_total_shares_million;
+    let (raw, rounded) = share_change_price(
+        spec.pre_buyback_conversion_price_yuan,
+        cancelled,
+        spec.pre_buyback_total_shares_million,
+        spec.repurchase_execution_vwap_yuan,
+    );
+    let unrounded_formula_conversion_price_yuan = raw.max(0.01);
+    let candidate = rounded.max(0.01);
+    let change = price_difference(candidate, spec.pre_buyback_conversion_price_yuan);
+    let (effective_post_buyback_conversion_price_yuan, conversion_price_change_yuan) = if spec
         .retain_as_treasury_without_cancellation
-        || raw_price_diff < spec.prospectus_min_adjustment_threshold_yuan
+        || change.abs() < spec.prospectus_min_adjustment_threshold_yuan
     {
-        spec.pre_buyback_conversion_price_yuan
+        (spec.pre_buyback_conversion_price_yuan, 0.0)
     } else {
-        rounded_formula_conversion_price_yuan
+        (candidate, change)
     };
-    let conversion_price_change_yuan =
-        effective_post_buyback_conversion_price_yuan - spec.pre_buyback_conversion_price_yuan;
     let triggers_paradoxical_upward_conversion_price_reset = conversion_price_change_yuan > 0.0;
     let pre_buyback_parity_per_100 =
         (100.0 / spec.pre_buyback_conversion_price_yuan) * spec.current_stock_price_yuan;
@@ -1271,9 +1300,9 @@ pub struct CbListedCompanyTreasuryShareDedicatedAccountConversionSourceReport {
     pub faces_36month_mandatory_treasury_cancellation_cliff: bool,
 }
 
-/// Use the specified total-issued-share denominators for EPS/stake comparisons,
-/// not a time-weighted outstanding-share accounting calculation. The cliff flag
-/// is an early-warning scenario at month 30, not a cancellation instruction.
+/// Issued shares include unused treasury shares. Endpoint EPS and voting
+/// stakes exclude them. The pure issuance alternative assumes no repurchase.
+/// The cliff flag gives six months' warning before the 36-month deadline.
 pub fn evaluate_cb_listed_company_treasury_share_dedicated_account_conversion_source(
     spec: &CbListedCompanyTreasuryShareDedicatedAccountConversionSourceSpec,
 ) -> Result<
@@ -1332,18 +1361,18 @@ pub fn evaluate_cb_listed_company_treasury_share_dedicated_account_conversion_so
         spec.pre_conversion_total_issued_shares_million + newly_minted_shares_issued_million;
     let pure_new_issuance_counterfactual_shares_million =
         spec.pre_conversion_total_issued_shares_million + total_conversion_shares_required_million;
-    let eps_with_treasury_share_source_yuan = spec.annual_net_profit_attributable_million_yuan
-        / post_conversion_total_issued_shares_million;
+    let outstanding_shares_million =
+        post_conversion_total_issued_shares_million - remaining_unconverted_treasury_shares_million;
+    let eps_with_treasury_share_source_yuan =
+        spec.annual_net_profit_attributable_million_yuan / outstanding_shares_million;
     let eps_under_pure_new_issuance_yuan = spec.annual_net_profit_attributable_million_yuan
         / pure_new_issuance_counterfactual_shares_million;
     let treasury_source_eps_accretion_bps =
-        10_000.0 * (eps_with_treasury_share_source_yuan / eps_under_pure_new_issuance_yuan - 1.0);
-    let stake_with_treasury =
-        spec.controlling_shareholder_shares_million / post_conversion_total_issued_shares_million;
+        10_000.0 * spec.dedicated_repurchase_treasury_shares_million / outstanding_shares_million;
     let stake_pure_new = spec.controlling_shareholder_shares_million
         / pure_new_issuance_counterfactual_shares_million;
     let controller_voting_stake_preservation_bps =
-        10_000.0 * (stake_with_treasury - stake_pure_new);
+        stake_pure_new * treasury_source_eps_accretion_bps;
     let total_derecognized_cb_carrying_million_yuan =
         spec.converted_cb_par_million_yuan * (spec.derecognized_cb_carrying_value_per_100 / 100.0);
     let treasury_cost_released_million_yuan =
@@ -1425,8 +1454,7 @@ pub struct CbShareCancellationRepurchaseAndPassiveConversionPriceUpwardAdjustmen
 
 impl CbShareCancellationRepurchaseAndPassiveConversionPriceUpwardAdjustmentSpec {
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let pre_repurchase_conversion_price_yuan = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date)
@@ -1514,11 +1542,18 @@ pub fn evaluate_cb_share_cancellation_repurchase_and_passive_conversion_price_up
 
     let share_cancellation_shrinkage_ratio =
         spec.cancelled_repurchase_shares_million / spec.pre_repurchase_total_shares_million;
-    let theoretical_post_cancellation_conversion_price_yuan = (numerator / post_shares).max(0.01);
-    let rounded_post_cancellation_conversion_price_yuan =
-        ((theoretical_post_cancellation_conversion_price_yuan * 100.0).round() / 100.0).max(0.01);
-    let conversion_price_passive_shift_yuan =
-        rounded_post_cancellation_conversion_price_yuan - spec.pre_repurchase_conversion_price_yuan;
+    let (raw, rounded) = share_change_price(
+        spec.pre_repurchase_conversion_price_yuan,
+        -spec.cancelled_repurchase_shares_million,
+        spec.pre_repurchase_total_shares_million,
+        spec.average_repurchase_price_yuan,
+    );
+    let theoretical_post_cancellation_conversion_price_yuan = raw.max(0.01);
+    let rounded_post_cancellation_conversion_price_yuan = rounded.max(0.01);
+    let conversion_price_passive_shift_yuan = price_difference(
+        rounded_post_cancellation_conversion_price_yuan,
+        spec.pre_repurchase_conversion_price_yuan,
+    );
     let conversion_price_passive_shift_bps = (conversion_price_passive_shift_yuan
         / spec.pre_repurchase_conversion_price_yuan)
         * 10_000.0;
@@ -1593,8 +1628,7 @@ pub struct CbPrivatePlacementPreAllotmentLockupAndControllerBlockTradeExitSpec {
 impl CbPrivatePlacementPreAllotmentLockupAndControllerBlockTradeExitSpec {
     /// Derive prices and financing from the bridge, with explicit scenario defaults.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let current_cb_price_yuan = bridge.effective_dirty_price_per_100.clamp(90.0, 240.0);
         let spec = Self {
             current_cb_price_yuan,
@@ -1785,8 +1819,7 @@ impl CbTreasuryStockRepurchaseCancellationPassiveResetVsBoardExemptionGameSpec {
         board_waives_adverse_upward_adjustment: bool,
         cb_option_delta_to_parity: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             pre_cancellation_total_shares_million,
             cancelled_repurchased_shares_million,
@@ -1864,17 +1897,22 @@ pub fn evaluate_cb_treasury_stock_repurchase_cancellation_passive_reset_vs_board
         spec.cancelled_repurchased_shares_million / spec.pre_cancellation_total_shares_million;
     let numerator = spec.pre_cancellation_conversion_price_yuan
         - spec.average_repurchase_execution_price_yuan * share_shrinkage_ratio_abs;
-    let denominator = (1.0 - share_shrinkage_ratio_abs).max(0.50);
     if numerator <= 0.05 {
         return Err(invalid());
     }
-    let unrounded_formula_post_cancellation_conversion_price_yuan = numerator / denominator;
-    let rounded_formula_post_cancellation_conversion_price_yuan =
-        ((unrounded_formula_post_cancellation_conversion_price_yuan * 100.0).round() / 100.0)
-            .max(0.01);
-    let formula_conversion_price_shift_yuan =
-        rounded_formula_post_cancellation_conversion_price_yuan
-            - spec.pre_cancellation_conversion_price_yuan;
+    let (
+        unrounded_formula_post_cancellation_conversion_price_yuan,
+        rounded_formula_post_cancellation_conversion_price_yuan,
+    ) = share_change_price(
+        spec.pre_cancellation_conversion_price_yuan,
+        -spec.cancelled_repurchased_shares_million,
+        spec.pre_cancellation_total_shares_million,
+        spec.average_repurchase_execution_price_yuan,
+    );
+    let formula_conversion_price_shift_yuan = price_difference(
+        rounded_formula_post_cancellation_conversion_price_yuan,
+        spec.pre_cancellation_conversion_price_yuan,
+    );
     let is_adverse_upward_conversion_price_shift = formula_conversion_price_shift_yuan > 0.0;
     let is_deferred_by_minimum_step_threshold =
         formula_conversion_price_shift_yuan.abs() < spec.prospectus_minimum_adjustment_step_yuan;

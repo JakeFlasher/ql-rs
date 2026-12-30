@@ -1,10 +1,86 @@
 use crate::black::VolError;
+use crate::piecewise_variance_surface::{linear_segment, sqrt_ratio};
 use crate::{
     EssviSlice, GlobalEssviMotError, GlobalEssviSpec, calibrate_global_essvi, evaluate_essvi_slice,
 };
 use nalgebra::{DMatrix, DVector};
 use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real};
+use ql_math::scaled_math::{log_ratio, mul_ratio};
 use ql_math::{MathError, levenberg_marquardt};
+use std::borrow::Cow;
+
+// Annualize a linear interpolation of total variances. Propagate the
+// weighted norm itself: either volatility can be too small to square.
+pub(crate) fn variance_blend<T: Real>(t: T, t0: T, t1: T, v0: T, v1: T) -> T {
+    use ql_ad::{Jet2Term, ScaledJetCoeff as W};
+    let inputs = [v0, v1, t, t0, t1];
+    let active = inputs.iter().any(Real::has_nonzero_derivative_lanes);
+    if !active && (1e-60..=1e60).contains(&t0.val()) && t1.val() <= 1e60 {
+        let dt = t1.val() - t0.val();
+        let a = ((t1.val() - t.val()) / dt) * (t0.val() / t.val());
+        let b = ((t.val() - t0.val()) / t.val()) * (t1.val() / dt);
+        return T::from_f64((v0.val() * a.sqrt()).hypot(v1.val() * b.sqrt()));
+    }
+
+    // Differentiate the two time weights before rounding them. A weight
+    // can be smaller than MIN_SUBNORMAL while its variance term is large.
+    let [u, v, t, l, r] = inputs.map(|x| W::from_f64(x.val()));
+    let dt = r - l;
+    let a = l * (r - t) / dt / t;
+    let b = r * (t - l) / dt / t;
+    let q = ql_math::scaled_math::scaled_sqrt(a * u * u + b * v * v);
+    if !active || q.is_zero() || !q.to_f64().is_finite() {
+        return T::from_f64(q.to_f64());
+    }
+    if T::derivative_order() > 2 {
+        // Work in units of the blended variance. Keep the two annual
+        // volatilities and both time gaps active in the ratio.
+        let [v0, v1, time, t0, t1] = inputs;
+        let inv = W::from_f64(1.) / dt / t;
+        let scale = inv / q / q;
+        let norm = T::sum_products(&[
+            (scale, [v0, v0, t0, t1 - time]),
+            (scale, [v1, v1, t1, time - t0]),
+        ]);
+        let clock = T::sum_products(&[(inv, [time, t1 - t0])]);
+        let ratio = (norm / clock).sqrt();
+        return T::from_f64(q.to_f64()) + T::sum_products(&[(q, [ratio - ratio.val()])]);
+    }
+    let da = [
+        -l * r / dt / t / t,
+        r * (r - t) / dt / dt / t,
+        l * (t - l) / dt / dt / t,
+    ];
+    let dl = -r * r / dt / dt / t / t;
+    let dr = l * l / dt / dt / t / t;
+    let lr = (r * (t - l) - l * (r - t)) / dt / dt / dt / t;
+    let dda = [
+        [-da[0] * 2. / t, dl, dr],
+        [dl, da[1] * 2. / dt, lr],
+        [dr, lr, -da[2] * 2. / dt],
+    ];
+    let (du, dv, dw) = (a * u / q, b * v / q, (u - v) * (u + v) * 0.5 / q);
+    // In the two volatilities the Hessian is rank one.
+    let h = a * b / q / q / q;
+    let mut jet = Jet2Term::zero();
+    jet.grad[0] = du;
+    jet.grad[1] = dv;
+    jet.hess[0][0] = h * v * v;
+    jet.hess[1][1] = h * u * u;
+    jet.hess[0][1] = -h * u * v;
+    jet.hess[1][0] = jet.hess[0][1];
+    for i in 0..3 {
+        jet.grad[i + 2] = dw * da[i];
+        jet.hess[0][i + 2] = (u - du * dw) * da[i] / q;
+        jet.hess[1][i + 2] = (-v - dv * dw) * da[i] / q;
+        jet.hess[i + 2][0] = jet.hess[0][i + 2];
+        jet.hess[i + 2][1] = jet.hess[1][i + 2];
+        for j in 0..3 {
+            jet.hess[i + 2][j + 2] = dw * (dda[i][j] - dw * da[i] * da[j] / q);
+        }
+    }
+    T::lift_jet2(&inputs, q.to_f64(), &jet)
+}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct BourgeyGatheralBergomiGuyonSmileSpec<T: Real = f64> {
@@ -20,6 +96,7 @@ pub struct BourgeyGatheralBergomiGuyonSmileSpec<T: Real = f64> {
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct BourgeyGatheralBergomiGuyonSmileReport<T: Real = f64> {
+    /// Quoted ATM volatility squared times maturity.
     pub total_variance_w: T,
     pub spot_variance_functional_c_x_xi: T,
     pub variance_autocorr_functional_c_xi_xi: T,
@@ -63,72 +140,189 @@ pub fn gamma_real<T: Real>(z: T) -> T {
     }
 }
 
+// Shared by the fractional, exponential-sum and two-factor Bergomi engines.
+#[doc(hidden)]
+pub mod bergomi_bg {
+    use super::{BourgeyGatheralBergomiGuyonSmileReport, gamma_real};
+    use ql_ad::Real;
+
+    pub fn positive_or<T: Real>(v: T, fallback: f64) -> T {
+        if v.val().is_finite() && v.val() <= 0. {
+            T::from_f64(fallback)
+        } else {
+            v
+        }
+    }
+
+    pub fn hurst<T: Real>(h: T, fallback: f64) -> T {
+        if h.val().is_finite() && h.val() > 0.5 {
+            T::from_f64(0.5)
+        } else {
+            positive_or(h, fallback)
+        }
+    }
+
+    // Flat forward variance. Time in the loading integrals runs from zero to one.
+    // Expand the square root of the total variance polynomial through order two
+    // in omega (Bourgey and Gatheral, arXiv:2609.17869, equations 2.5–2.7).
+    pub fn smile_moments<T: Real>(
+        s0: T,
+        w0: T,
+        expiry: T,
+        omega: T,
+        leverage: T,
+        cxx: T,
+        cmu: T,
+    ) -> (T, T, T) {
+        let leverage2 = leverage * leverage;
+        let omega2 = omega * omega;
+        let atm = s0
+            * (T::one()
+                + omega * s0 * expiry * leverage * 0.25
+                + omega2 * expiry * (leverage2 * 12. - (w0 + 4.) * cxx + (w0 - 4.) * cmu * 4.)
+                    / 32.);
+        let skew = omega * leverage * 0.5 + s0 * omega2 * expiry * (cmu * 4. - leverage2 * 3.) / 8.;
+        let curv = omega2 * (cmu * 4. + cxx - leverage2 * 6.) / (s0 * 4.);
+        (atm, skew, curv)
+    }
+
+    /// For a scalar loading g on `[0,1]` with primitive G starting at zero.
+    /// The five entries are G(1) and the integrals of G(u), G(u)^2,
+    /// G(u)G(1-u) and g(u)G(1-u), respectively.
+    #[derive(Default)]
+    pub struct KernelMoments<T: Real> {
+        pub mass: T,
+        pub area: T,
+        pub square: T,
+        pub cross: T,
+        pub convolution: T,
+    }
+
+    impl<T: Real> KernelMoments<T> {
+        pub fn expansion(
+            self,
+            sigma: T,
+            t: T,
+            omega: T,
+            rho: T,
+            k: T,
+        ) -> BourgeyGatheralBergomiGuyonSmileReport<T> {
+            let w0 = sigma * sigma * t;
+            let q = omega * sigma * t;
+            let leverage = rho * self.area;
+            let pair = self.square + self.cross;
+            let cmu = rho * rho * pair * 0.5;
+            let (atm, skew, curvature) =
+                smile_moments(sigma, w0, t, omega, leverage, self.square, cmu);
+
+            // Bourgey, Delemotte and De Marco, expansion of beta / ATM skew.
+            // Cancel the common rho * omega before dividing, also at zero.
+            let ssr = self.mass / self.area;
+            let correction = (self.convolution / self.mass + self.mass) * 0.25
+                + (self.area - pair / self.area) * 0.5;
+            BourgeyGatheralBergomiGuyonSmileReport {
+                total_variance_w: atm * atm * t,
+                spot_variance_functional_c_x_xi: leverage * q * w0,
+                variance_autocorr_functional_c_xi_xi: self.square * q * q * w0,
+                cross_derivative_functional_c_mu: cmu * q * q * w0,
+                atm_implied_vol_second_order: atm,
+                atm_skew_st: skew,
+                atm_curvature_kt: curvature,
+                strike_implied_vol: atm + skew * k + curvature * k * k * 0.5,
+                first_order_ssr: ssr,
+                second_order_ssr: ssr * (T::one() + rho * q * correction),
+            }
+        }
+    }
+
+    // g(u) = u^(a-1) exp(-xu) / Gamma(a). For large x absorb x^-a
+    // into the caller's amplitude so both normalizing integrals stay O(1).
+    pub(super) fn fractional_kernel<T: Real>(a: T, x: T) -> (KernelMoments<T>, T) {
+        let aa = a * 2.;
+        let (gamma, gamma2) = (gamma_real(a), gamma_real(aa));
+        if x.val() <= 1. {
+            // Integrate exp(-xu) term by term. For G² split at the diagonal
+            // and use A_n = integral_0^1 v^(a-1) (1+v)^n dv.
+            let mut moments = KernelMoments::<T>::default();
+            let (mut coeff, mut inner, mut two_n) = (T::one(), T::zero(), 1.);
+            let terms = T::derivative_order() + if x.val() == 0. { 0 } else { 24 };
+            for n in 0..=terms {
+                let n = n as f64;
+                inner = (inner * n + two_n) / (a + n);
+                let one = coeff / (a + n);
+                let two = coeff / (aa + n);
+                let triangle = two / (aa + (n + 1.));
+                moments.mass += one;
+                moments.area += one / (a + (n + 1.));
+                moments.square += inner * triangle * 2.;
+                moments.cross += triangle;
+                moments.convolution += two;
+                coeff = -x * coeff / (n + 1.);
+                two_n *= 2.;
+            }
+            let normalized = KernelMoments {
+                mass: moments.mass / gamma,
+                area: moments.area / gamma,
+                square: moments.square / (gamma * gamma),
+                cross: moments.cross / gamma2,
+                convolution: moments.convolution / gamma2,
+            };
+            return (normalized, T::one());
+        }
+
+        // Convolution doubles the gamma shape. Integration by parts gives
+        // the two areas and reduces the square to a single gamma integral.
+        use ql_math::incomplete_gamma_p;
+        let mass = incomplete_gamma_p(a, x);
+        let convolution = incomplete_gamma_p(aa, x);
+        let log_x = x.ln();
+        let boundary = |p: T| (p * log_x - x).exp();
+        let edge = boundary(a) / gamma;
+        let overlap = gamma2 / (gamma * gamma)
+            * (-aa * std::f64::consts::LN_2).exp()
+            * incomplete_gamma_p(aa, x * 2.);
+        let moments = KernelMoments {
+            mass,
+            area: mass + (edge - a * mass) / x,
+            square: mass * mass * (T::one() - a / x) + (edge * mass - overlap) * 2. / x,
+            cross: convolution + (boundary(aa) / gamma2 - aa * convolution) / x,
+            convolution,
+        };
+        (moments, (-a * log_x).exp())
+    }
+}
+
+/// Flat forward variance with volatility-of-variance loading
+/// `eta * u^(H-1/2) * exp(-lambda*u) / Gamma(H+1/2)` at lag u.
+/// For `0 < H <= 1/2` and `lambda >= 0`. The untempered leading SSR
+/// is H + 3/2. At zero leverage both ratios use their continuous limits.
+/// A finite nonpositive ATM or strike quote is reported at 1e-6.
+/// This guard signals a breakdown of the local smile expansion.
 pub fn evaluate_bourgey_gatheral_bergomi_guyon_expansion<T: Real>(
     s: &BourgeyGatheralBergomiGuyonSmileSpec<T>,
 ) -> BourgeyGatheralBergomiGuyonSmileReport<T> {
-    let t = s.maturity.max_val(T::from_f64(1e-8));
-    let h = s
-        .hurst_exponent
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.49));
-    let lam = s.mean_reversion_lambda.max_val(T::from_f64(1e-8));
-    let lt = lam * t;
-    let damp1 = if lt.abs().val() < 1e-4 {
-        T::one() - lt / T::from_f64(2.0) + lt * lt / T::from_f64(6.0)
+    use bergomi_bg::{fractional_kernel, hurst, positive_or};
+    let t = positive_or(s.maturity, 1e-8);
+    let h = hurst(s.hurst_exponent, 0.01);
+    let sigma = positive_or(s.initial_instantaneous_vol, 1e-6);
+    let k = log_ratio(s.strike_price, positive_or(s.forward_price, 1e-12));
+    let lambda = s.mean_reversion_lambda;
+    let x = if lambda.val().is_finite() && lambda.val() < 0. {
+        T::zero()
     } else {
-        (T::one() - (-lt).exp()) / lt
+        lambda * t
     };
-    let damp2 = if (T::from_f64(2.0) * lt).abs().val() < 1e-4 {
-        T::one() - lt + T::from_f64(2.0) * lt * lt / T::from_f64(3.0)
-    } else {
-        (T::one() - (-T::from_f64(2.0) * lt).exp()) / (T::from_f64(2.0) * lt)
-    };
-    let sigma0 = s.initial_instantaneous_vol.max_val(T::from_f64(1e-6));
-    let xi0 = sigma0 * sigma0;
-    let gh = gamma_real(h + T::from_f64(0.5));
-    let cxxi = (s.spot_vol_corr_rho * s.vol_of_vol_eta * xi0.pow(T::from_f64(1.5))
-        / (gh * (h + T::from_f64(0.5)) * (h + T::from_f64(1.5))))
-        * t.pow(h + T::from_f64(1.5))
-        * damp1;
-    let cxi = (s.vol_of_vol_eta * s.vol_of_vol_eta * xi0 * xi0
-        / (gh * gh * (T::from_f64(2.0) * h + T::one()) * (h + T::one())))
-        * t.pow(T::from_f64(2.0) * h + T::from_f64(2.0))
-        * damp2;
-    let cmu = (s.spot_vol_corr_rho
-        * s.spot_vol_corr_rho
-        * s.vol_of_vol_eta
-        * s.vol_of_vol_eta
-        * xi0
-        * xi0
-        / (gh
-            * gh
-            * (h + T::from_f64(0.5))
-            * (T::from_f64(2.0) * h + T::one())
-            * (h + T::from_f64(2.0))))
-        * t.pow(T::from_f64(2.0) * h + T::from_f64(2.0))
-        * damp1
-        * damp1;
-    let w = xi0 * t + cxi + T::from_f64(2.0) * cxxi + cmu;
-    let atm_vol = (w / t).max_val(T::zero()).sqrt();
-    let skew = cxxi / (T::from_f64(2.0) * xi0 * t * t);
-    let curvature = (cxi + cmu) / (xi0 * t * t).max_val(T::from_f64(1e-12));
-    let k = (s.strike_price / s.forward_price.max_val(T::from_f64(1e-12))).ln();
-    let strike_vol =
-        (atm_vol + skew * k + T::from_f64(0.5) * curvature * k * k).max_val(T::from_f64(1e-6));
-    let ssr1 = (h + T::from_f64(1.5)) / (h + T::from_f64(0.5));
-    let ssr2 = ssr1 * (T::one() + s.vol_of_vol_eta * s.vol_of_vol_eta * t / T::from_f64(6.0));
-    BourgeyGatheralBergomiGuyonSmileReport {
-        total_variance_w: w,
-        spot_variance_functional_c_x_xi: cxxi,
-        variance_autocorr_functional_c_xi_xi: cxi,
-        cross_derivative_functional_c_mu: cmu,
-        atm_implied_vol_second_order: atm_vol,
-        atm_skew_st: skew,
-        atm_curvature_kt: curvature,
-        strike_implied_vol: strike_vol,
-        first_order_ssr: ssr1,
-        second_order_ssr: ssr2,
+    let (moments, scale) = fractional_kernel(h + 0.5, x);
+    let omega = s.vol_of_vol_eta * t.pow(h - 0.5) * scale;
+    let mut report = moments.expansion(sigma, t, omega, s.spot_vol_corr_rho, k);
+    if report.atm_implied_vol_second_order.val().is_finite()
+        && report.atm_implied_vol_second_order.val() <= 0.
+    {
+        report.atm_implied_vol_second_order = T::from_f64(1e-6);
+        report.total_variance_w = t * 1e-12;
     }
+    report.strike_implied_vol = positive_or(report.strike_implied_vol, 1e-6);
+    report
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -276,9 +470,7 @@ fn evaluate_latent_slices<T: Real>(
             let q = (u * u + d).sqrt();
             let wp = slice.psi * 0.5 * (slice.rho + u / q);
             let wpp = slice.psi * phi * d / (q * q * q * 2.);
-            let g = (T::one() - k * wp / (w * 2.)).powf(2.)
-                - wp * wp * 0.25 * (T::one() / w + 0.25)
-                + wpp * 0.5;
+            let (_, g) = durrleman_terms(k, w, wp, wpp);
             if !g.all_lanes_finite() {
                 return Err(NonFinite);
             }
@@ -530,80 +722,10 @@ pub fn evaluate_guyon_markovian_projection_lsv_smile<T: Real>(
                 + eta * i2r / i2t.max_val(T::from_f64(1e-12))),
     }
 }
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct AdSviSmile<T: Real> {
-    pub forward: T,
-    pub expiry: T,
-    pub a: T,
-    pub b: T,
-    pub rho: T,
-    pub m: T,
-    pub sigma: T,
-}
-impl<T: Real> AdSviSmile<T> {
-    pub fn try_new(
-        forward: T,
-        expiry: T,
-        a: T,
-        b: T,
-        rho: T,
-        m: T,
-        sigma: T,
-    ) -> Result<Self, VolError> {
-        if !forward.all_lanes_finite()
-            || !expiry.all_lanes_finite()
-            || !a.all_lanes_finite()
-            || !b.all_lanes_finite()
-            || !rho.all_lanes_finite()
-            || !m.all_lanes_finite()
-            || !sigma.all_lanes_finite()
-            || forward.val() <= 0.0
-            || expiry.val() <= 0.0
-            || b.val() < 0.0
-            || sigma.val() <= 0.0
-            || rho.val().abs() >= 1.0
-        {
-            return Err(VolError::InvalidInput);
-        }
-        Ok(Self {
-            forward,
-            expiry,
-            a,
-            b,
-            rho,
-            m,
-            sigma,
-        })
-    }
-    pub fn new(forward: T, expiry: T, a: T, b: T, rho: T, m: T, sigma: T) -> Self {
-        Self::try_new(forward, expiry, a, b, rho, m, sigma).expect("valid SVI parameters")
-    }
-    pub fn from_svi(s: &SviSmile) -> Self {
-        Self::new(
-            T::from_f64(s.forward()),
-            T::from_f64(s.expiry()),
-            T::from_f64(s.a()),
-            T::from_f64(s.b()),
-            T::from_f64(s.rho()),
-            T::from_f64(s.m()),
-            T::from_f64(s.sigma()),
-        )
-    }
-    pub fn total_variance(&self, strike: T) -> T {
-        let k = (strike / self.forward).ln();
-        let d = k - self.m;
-        self.a + self.b * (self.rho * d + (d * d + self.sigma * self.sigma).sqrt())
-    }
-    pub fn vol(&self, strike: T) -> T {
-        (self.total_variance(strike) / self.expiry).sqrt()
-    }
-    pub fn eval(&self, strike: T) -> T {
-        self.vol(strike)
-    }
-    pub fn variance(&self, strike: T) -> T {
-        self.total_variance(strike)
-    }
-}
+mod svi;
+use svi::svi_durrleman_g_and_grad;
+pub use svi::*;
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AdSabrSmile<T: Real> {
     pub forward: T,
@@ -660,25 +782,114 @@ impl<T: Real> AdSabrSmile<T> {
         )
     }
     pub fn vol(&self, strike: T) -> T {
-        let f = self.forward;
-        let k = strike;
-        let omb = T::one() - self.beta;
-        let ln = (f / k).ln();
-        let mid = (f * k).pow(omb / T::from_f64(2.0));
-        let omb_ln2 = omb * omb * ln * ln;
-        let denom = mid
-            * (T::one() + omb_ln2 / T::from_f64(24.0) + omb_ln2 * omb_ln2 / T::from_f64(1920.0));
-        let z = self.nu / self.alpha * mid * ln;
-        let ratio = crate::normal_sabr::sabr_z_over_chi(z, self.rho);
-        let corr = T::one()
-            + self.expiry
-                * (omb * omb * self.alpha * self.alpha / (T::from_f64(24.0) * mid * mid)
-                    + self.rho * self.beta * self.nu * self.alpha / (T::from_f64(4.0) * mid)
-                    + (T::from_f64(2.0) - T::from_f64(3.0) * self.rho * self.rho)
-                        * self.nu
-                        * self.nu
-                        / T::from_f64(24.0));
-        self.alpha / denom * ratio * corr
+        self.vol_with_difference(strike, self.forward - strike)
+    }
+
+    /// Hagan lognormal volatility with a forward-minus-strike gap
+    /// evaluated before applying a common displacement to both levels.
+    pub fn vol_with_difference(&self, strike: T, gap: T) -> T {
+        self.hagan::<false>(strike, gap).0
+    }
+
+    // HKLW (2.17), parameterized by the dimensionless local volatility
+    // a = alpha/(FK)^((1−beta)/2). Use the same price and z/χ in calibration.
+    fn hagan<const RISK: bool>(&self, k: T, gap: T) -> (T, [T; 4]) {
+        let Self {
+            forward: f,
+            expiry: t,
+            alpha,
+            beta,
+            rho,
+            nu,
+        } = *self;
+        let one = T::one();
+        let b = one - beta;
+        let log = crate::sabr::sabr_log(f, k, gap);
+        let mid = crate::sabr::sabr_mid(f, k, b);
+        let a = alpha / mid;
+        let w = b * log;
+        let w2 = w * w;
+        let denom = one + w2 / 24. + w2 * w2 / 1920.;
+        let q = nu * log;
+        let log_scale = q.val().abs() > 1e17 * a.val();
+        let (leading, da, slope, drho) = if log_scale {
+            // χ = sign(q) log(2|q| / (a(1−sign(q)ρ))) to machine precision.
+            // Work in logs before q/a or its derivatives overflow.
+            let sign = q.val().signum();
+            let (chi, den) = crate::sabr::wing_chi(a, q, rho);
+            let v = q / chi;
+            if RISK {
+                (
+                    v,
+                    (v / chi) * sign,
+                    (one - T::from_f64(sign) / chi) / chi,
+                    -(v / chi) / den,
+                )
+            } else {
+                (v, T::zero(), T::zero(), T::zero())
+            }
+        } else {
+            let z = q / a;
+            let offset = crate::sabr::chi_offset(z, rho, || {
+                crate::sabr::sabr_z_wide(
+                    f.val(),
+                    k.val(),
+                    gap.val(),
+                    alpha.val(),
+                    beta.val(),
+                    nu.val(),
+                )
+            });
+            let (ratio, slope) = crate::sabr::z_over_chi::<_, RISK>(z, rho, offset);
+            let leading = a * ratio;
+            if RISK {
+                // For L=a z/χ(z), z=q/a, L_a=R²/D, L_q=R', R=z/χ.
+                let d = crate::sabr::chi_denominator(z, rho, offset);
+                let da = ratio * (ratio / d);
+                let cross = (one - rho) * (one + rho);
+                let h = offset.map_or_else(|| (-rho).mul_add(z, one), |dz| cross - rho * dz);
+                let drho = if h.val() >= 0. {
+                    -da * (q / (d + h))
+                } else {
+                    -leading * (ratio / z) * (one - h / d) / cross
+                };
+                (leading, da, slope, drho)
+            } else {
+                (leading, T::zero(), T::zero(), T::zero())
+            }
+        };
+        let ba = b * a;
+        let rho_term = T::from_f64(2.) - rho * rho * 3.;
+        let corr =
+            one + t * (ba * ba / 24. + rho * beta * nu * a * 0.25 + rho_term * nu * nu / 24.);
+        let vol = leading * corr / denom;
+        if !RISK {
+            return (vol, [T::zero(); 4]);
+        }
+
+        let c_a = ba * b / 12. + rho * beta * nu * 0.25;
+        let c_b = -ba * a / 12. + rho * nu * a * 0.25;
+        let c_r = nu * (beta * a - rho * nu) * 0.25;
+        let c_n = rho * beta * a * 0.25 + rho_term * nu / 12.;
+        let d_b = -w * log * (T::from_f64(1. / 12.) + w2 / 480.);
+        // Differentiate in log(a) only in the far wing. At the money,
+        // dividing a nearly linear function by alpha loses its curvature.
+        let (scale, divisor) = if log_scale {
+            ((da * corr + leading * t * (a * c_a)) / denom, alpha)
+        } else {
+            ((da * corr + leading * t * c_a) / denom, mid)
+        };
+        let log_slope = if log_scale { scale } else { scale * a };
+        let log_mid = (f.ln() + k.ln()) * 0.5;
+        (
+            vol,
+            [
+                ql_math::scaled_math::mul_ratio(scale, one, divisor),
+                log_slope * log_mid + (leading * t * c_b - vol * d_b) / denom,
+                (drho * corr + leading * t * c_r) / denom,
+                (slope * log * corr + leading * t * c_n) / denom,
+            ],
+        )
     }
     pub fn eval(&self, strike: T) -> T {
         self.vol(strike)
@@ -688,226 +899,86 @@ impl<T: Real> AdSabrSmile<T> {
         v * v * self.expiry
     }
 }
-pub fn svi_quote_sensitivities<T: Real>(smile: &AdSviSmile<T>, strike: T) -> [T; 5] {
-    let k = (strike / smile.forward).ln();
-    let d = k - smile.m;
-    let q = (d * d + smile.sigma * smile.sigma).sqrt();
-    [
-        T::one(),
-        smile.rho * d + q,
-        smile.b * d,
-        -smile.b * (smile.rho + d / q),
-        smile.b * smile.sigma / q,
-    ]
-}
 fn sabr_vol_and_sensitivities<T: Real>(smile: &AdSabrSmile<T>, strike: T) -> (T, [T; 4]) {
-    // A small forward-mode jet keeps the quote sensitivities in the same AD
-    // domain as the supplied smile.  Converting an inner `Dual<4>` to f64
-    // would otherwise discard, e.g., mixed derivatives when `T` itself is a
-    // Dual or TapeVar.
-    #[derive(Copy, Clone)]
-    struct Jet<U: Real> {
-        v: U,
-        d: [U; 4],
-    }
-    let constant = |v: T| Jet {
-        v,
-        d: [T::zero(); 4],
-    };
-    let variable = |v: T, i: usize| {
-        let mut d = [T::zero(); 4];
-        d[i] = T::one();
-        Jet { v, d }
-    };
-    let add = |a: Jet<T>, b: Jet<T>| Jet {
-        v: a.v + b.v,
-        d: std::array::from_fn(|i| a.d[i] + b.d[i]),
-    };
-    let sub = |a: Jet<T>, b: Jet<T>| Jet {
-        v: a.v - b.v,
-        d: std::array::from_fn(|i| a.d[i] - b.d[i]),
-    };
-    let mul = |a: Jet<T>, b: Jet<T>| Jet {
-        v: a.v * b.v,
-        d: std::array::from_fn(|i| a.d[i] * b.v + a.v * b.d[i]),
-    };
-    let div = |a: Jet<T>, b: Jet<T>| Jet {
-        v: a.v / b.v,
-        d: std::array::from_fn(|i| (a.d[i] * b.v - a.v * b.d[i]) / (b.v * b.v)),
-    };
-    let scale = |a: Jet<T>, c: T| Jet {
-        v: a.v * c,
-        d: std::array::from_fn(|i| a.d[i] * c),
-    };
-    let ln = |a: Jet<T>| Jet {
-        v: a.v.ln(),
-        d: std::array::from_fn(|i| a.d[i] / a.v),
-    };
-    let sqrt = |a: Jet<T>| {
-        let v = a.v.sqrt();
-        if v.val().abs() < 1e-15 {
-            Jet {
-                v,
-                d: [T::zero(); 4],
-            }
-        } else {
-            Jet {
-                v,
-                d: std::array::from_fn(|i| a.d[i] / (T::from_f64(2.0) * v)),
-            }
-        }
-    };
-    let f = constant(smile.forward);
-    let k = constant(strike);
-    let expiry = constant(smile.expiry);
-    let alpha = variable(smile.alpha, 0);
-    let beta = variable(smile.beta, 1);
-    let rho = variable(smile.rho, 2);
-    let nu = variable(smile.nu, 3);
-    let omb = sub(constant(T::one()), beta);
-    let ln_fk = ln(div(f, k));
-    // The exponent depends on beta, so construct it as a jet rather than
-    // using `powf` with a scalar exponent.
-    let mid = {
-        let log_fk = ln(mul(f, k));
-        let exponent = scale(omb, T::from_f64(0.5));
-        let v = (log_fk.v * exponent.v).exp();
-        Jet {
-            v,
-            d: std::array::from_fn(|i| v * (log_fk.d[i] * exponent.v + log_fk.v * exponent.d[i])),
-        }
-    };
-    let l2 = mul(ln_fk, ln_fk);
-    let l4 = mul(l2, l2);
-    let omb2 = mul(omb, omb);
-    let omb4 = mul(omb2, omb2);
-    let one = constant(T::one());
-    let denom_corr = add(
-        one,
-        add(
-            scale(mul(omb2, l2), T::from_f64(1.0 / 24.0)),
-            scale(mul(omb4, l4), T::from_f64(1.0 / 1920.0)),
-        ),
-    );
-    let denom = mul(mid, denom_corr);
-    let z = div(mul(nu, mul(mid, ln_fk)), alpha);
-    let ratio = if z.v.val().abs() <= 0.05 {
-        let mut coefficients = [one; 17];
-        let (mut prev, mut current) = (one, rho);
-        coefficients[1] = scale(rho, T::from_f64(0.5));
-        for (n, coefficient) in coefficients.iter_mut().enumerate().skip(2) {
-            let next = scale(
-                sub(
-                    scale(mul(rho, current), T::from_f64((2 * n - 1) as f64)),
-                    scale(prev, T::from_f64((n - 1) as f64)),
-                ),
-                T::from_f64(1.0 / n as f64),
-            );
-            *coefficient = scale(next, T::from_f64(1.0 / (n + 1) as f64));
-            (prev, current) = (current, next);
-        }
-        let mut p = coefficients[16];
-        for &coefficient in coefficients[..16].iter().rev() {
-            p = add(mul(p, z), coefficient);
-        }
-        div(one, p)
-    } else {
-        let numerator = mul(z, sub(z, scale(rho, T::from_f64(2.0))));
-        let d = sqrt(add(one, numerator));
-        let dm1 = div(numerator, add(d, one));
-        let log1p = |a: Jet<T>| Jet {
-            v: a.v.ln_1p(),
-            d: std::array::from_fn(|i| a.d[i] / (T::one() + a.v)),
-        };
-        let chi = if z.v.val() >= rho.v.val() {
-            log1p(div(add(dm1, z), sub(one, rho)))
-        } else {
-            scale(log1p(div(sub(dm1, z), add(one, rho))), -T::one())
-        };
-        div(z, chi)
-    };
-    let fk_pow_omb = mul(mid, mid);
-    let term1 = div(
-        scale(mul(omb2, mul(alpha, alpha)), T::from_f64(1.0 / 24.0)),
-        fk_pow_omb,
-    );
-    let term2 = div(
-        scale(mul(mul(rho, beta), mul(nu, alpha)), T::from_f64(0.25)),
-        mid,
-    );
-    let term3 = scale(
-        mul(
-            sub(
-                constant(T::from_f64(2.0)),
-                scale(mul(rho, rho), T::from_f64(3.0)),
-            ),
-            mul(nu, nu),
-        ),
-        T::from_f64(1.0 / 24.0),
-    );
-    let corr = add(one, mul(expiry, add(term1, add(term2, term3))));
-    let vol = mul(div(alpha, denom), mul(ratio, corr));
-    (vol.v, vol.d)
+    smile.hagan::<true>(strike, smile.forward - strike)
 }
 pub fn sabr_quote_sensitivities<T: Real>(smile: &AdSabrSmile<T>, strike: T) -> [T; 4] {
     sabr_vol_and_sensitivities(smile, strike).1
 }
 
-struct SviDurrlemanTerms<T> {
-    g: T,
-    k: T,
-    d: T,
-    sig2: T,
-    q: T,
-    w: T,
-    wp: T,
-    u: T,
-}
-
-fn svi_durrleman_terms<T: Real>(smile: &AdSviSmile<T>, strike: T) -> SviDurrlemanTerms<T> {
-    let k = (strike / smile.forward).ln();
-    let d = k - smile.m;
-    let sig2 = smile.sigma * smile.sigma;
-    let q = (d * d + sig2).sqrt();
-    let w = smile.a + smile.b * (smile.rho * d + q);
-    let wp = smile.b * (smile.rho + d / q);
-    let wpp = smile.b * sig2 / (q * q * q);
-    let u = T::one() - k * wp / (w * 2.0);
-    let g = u * u - wp * wp * 0.25 * (T::one() / w + 0.25) + wpp * 0.5;
-    SviDurrlemanTerms {
-        g,
-        k,
-        d,
-        sig2,
-        q,
-        w,
-        wp,
-        u,
+// Gatheral and Jacquier (2.1). The first term is also used in calibration.
+pub(super) fn durrleman_terms<T: Real>(k: T, w: T, wp: T, wpp: T) -> (T, T) {
+    if !T::has_nested_derivatives() && needs_scaled_durrleman(k.val(), w.val(), wp.val()) {
+        return scaled_durrleman_terms(k, w, wp, wpp);
     }
+    let relative = wp / w;
+    let u = T::one() - k * relative * 0.5;
+    let g = u * u - wp * (relative + wp * 0.25) * 0.25 + wpp * 0.5;
+    (u, g)
 }
 
-pub fn svi_durrleman_g<T: Real>(smile: &AdSviSmile<T>, strike: T) -> T {
-    svi_durrleman_terms(smile, strike).g
+fn needs_scaled_durrleman(k: f64, w: f64, wp: f64) -> bool {
+    w > 0.
+        && w.is_finite()
+        && (!(1e-40..=1e40).contains(&w)
+            || (k != 0. && wp.abs() < 1e-40)
+            || (k != 0. && k.abs() < 1e-30))
 }
 
-pub fn svi_risk_neutral_density<T: Real>(smile: &AdSviSmile<T>, strike: T) -> T {
-    let k = (strike / smile.forward).ln();
-    let w = smile.total_variance(strike).max_val(T::from_f64(1e-14));
-    let sqrt_w = w.sqrt();
-    let dm = -k / sqrt_w - sqrt_w * 0.5;
-    svi_durrleman_g(smile, strike) / (strike * (T::from_f64(2.0 * std::f64::consts::PI) * w).sqrt())
-        * (-dm * dm * 0.5).exp()
+// Scale the partials before applying the seeds. In either wing w'/w
+// or its derivatives can underflow even if the final density is ordinary.
+#[cold]
+fn scaled_durrleman_terms<T: Real>(k: T, w: T, wp: T, wpp: T) -> (T, T) {
+    use ql_ad::ScaledJetCoeff as W;
+    let args = [k, w, wp, wpp];
+    let [(u, du), (g, dg)] = durrleman_jets(args.map(|x| W::from_f64(x.val())));
+    (
+        T::lift_jet2(&args, u.to_f64(), &du),
+        T::lift_jet2(&args, g.to_f64(), &dg),
+    )
 }
 
-impl<T: Real> AdSviSmile<T> {
-    pub fn is_butterfly_arbitrage_free(&self, k_grid: &[f64]) -> bool {
-        self.a.val() + self.b.val() * self.sigma.val() * (1.0 - self.rho.val().powi(2)).sqrt()
-            >= -1e-12
-            && self.b.val() * (1.0 + self.rho.val().abs()) <= 2.0 + 1e-12
-            && k_grid
-                .iter()
-                .all(|&k| svi_durrleman_g(self, self.forward * T::from_f64(k.exp())).val() >= -1e-9)
+pub(crate) fn durrleman_jets(
+    [x, v, p, q]: [ql_ad::ScaledJetCoeff; 4],
+) -> [(ql_ad::ScaledJetCoeff, ql_ad::Jet2Term<4>); 2] {
+    use ql_ad::{Jet2Term, ScaledJetCoeff as W};
+    let c = W::from_f64;
+    let z = W::ZERO;
+    let r = p / v;
+    let u = c(1.) - x * r * 0.5;
+    let first = [r * (-0.5), x * r * 0.5 / v, x * (-0.5) / v, z];
+    let mut second = [[z; 4]; 4];
+    second[0][1] = r * 0.5 / v;
+    second[0][2] = c(-0.5) / v;
+    second[1][1] = -x * r / v / v;
+    second[1][2] = x * 0.5 / v / v;
+    for i in 0..3 {
+        for j in i + 1..3 {
+            second[j][i] = second[i][j];
+        }
     }
+    let g = u * u - p * (r + p * 0.25) * 0.25 + q * 0.5;
+    let mut grad = first.map(|d| d * u * 2.);
+    grad[1] = grad[1] + r * r * 0.25;
+    grad[2] = grad[2] - r * 0.5 - p * 0.125;
+    grad[3] = c(0.5);
+    let mut hess = std::array::from_fn(|i| {
+        std::array::from_fn(|j| (first[i] * first[j] + u * second[i][j]) * 2.)
+    });
+    hess[1][1] = hess[1][1] - r * r * 0.5 / v;
+    hess[1][2] = hess[1][2] + r * 0.5 / v;
+    hess[2][1] = hess[1][2];
+    hess[2][2] = hess[2][2] - c(0.5) / v - c(0.125);
+    [
+        (
+            u,
+            Jet2Term {
+                grad: first,
+                hess: second,
+            },
+        ),
+        (g, Jet2Term { grad, hess }),
+    ]
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -922,6 +993,8 @@ pub struct CalibratedSabrSmile {
     pub smile: AdSabrSmile<f64>,
     pub quotes: Vec<SmileStrikeQuote>,
     pub rmse: f64,
+    /// Jacobians of the quote residuals at exact square interior fits,
+    /// or of the weighted stationarity equations for least-squares fits.
     pub sensitivity: IftSystemSensitivity,
 }
 
@@ -931,6 +1004,8 @@ pub struct CalibratedSviSmile {
     pub quotes: Vec<SmileStrikeQuote>,
     pub rmse: f64,
     pub min_durrleman_g: f64,
+    /// Jacobians of the quote residuals at exact square interior fits,
+    /// or of the penalized stationarity equations for least-squares fits.
     pub sensitivity: IftSystemSensitivity,
 }
 
@@ -946,14 +1021,102 @@ fn valid_smile_quotes(quotes: &[SmileStrikeQuote], min_len: usize) -> bool {
         })
 }
 
+fn require_distinct_strikes(quotes: &[SmileStrikeQuote], count: usize) -> Result<(), MathError> {
+    let mut strikes = Vec::with_capacity(count);
+    for q in quotes {
+        if q.weight > 0. && !strikes.contains(&q.strike) {
+            strikes.push(q.strike);
+            if strikes.len() == count {
+                return Ok(());
+            }
+        }
+    }
+    Err(MathError::Singular)
+}
+
+// Keep the optimizer stopping test in relative weight units.
+fn relative_weights(quotes: &[SmileStrikeQuote]) -> (Cow<'_, [SmileStrikeQuote]>, f64) {
+    let scale = quotes.iter().map(|q| q.weight).fold(0., f64::max);
+    let mut normalized = Cow::Borrowed(quotes);
+    if scale != 1. {
+        for q in normalized.to_mut() {
+            q.weight /= scale;
+        }
+    }
+    (normalized, scale)
+}
+
+fn fit_smile(
+    x0: DVector<f64>,
+    residual: impl Fn(&DVector<f64>) -> (DVector<f64>, DMatrix<f64>),
+) -> Result<DVector<f64>, MathError> {
+    let mut sol = levenberg_marquardt(x0, &residual, 1e-13, 200)?;
+    for _ in 0..4 {
+        let (r, j) = residual(&sol);
+        let cost = r.norm_squared();
+        if cost <= 1e-30 {
+            break;
+        }
+        let Ok(step) = j.svd(true, true).solve(&(-&r), 1e-14) else {
+            break;
+        };
+        let cand = &sol + &step;
+        if !cand.iter().all(|v| v.is_finite()) {
+            break;
+        }
+        if residual(&cand).0.norm_squared() < cost {
+            sol = cand;
+        } else {
+            break;
+        }
+    }
+    Ok(sol)
+}
+
+// A negative direction rules out an interior minimum. Flat directions can
+// still give a usable primal fit, but cannot identify its quote sensitivity.
+pub(crate) fn check_loss_curvature(
+    h: &DMatrix<f64>,
+    params_per_expiry: usize,
+) -> Result<bool, MathError> {
+    if !h.iter().all(|x| x.is_finite()) {
+        return Err(MathError::NonFiniteEvaluation);
+    }
+    let mut identified = true;
+    for i in (0..h.nrows()).step_by(params_per_expiry) {
+        let block = h.view((i, i), (params_per_expiry, params_per_expiry));
+        let ev = block.symmetric_eigenvalues();
+        let tolerance = 64. * f64::EPSILON * ev.amax();
+        if !ev.iter().all(|v| v.is_finite()) || ev.min() < -tolerance {
+            return Err(MathError::Singular);
+        }
+        identified &= ev.min() > tolerance;
+    }
+    Ok(identified)
+}
+
+pub(crate) fn smile_sensitivity(
+    h: DMatrix<f64>,
+    jq: DMatrix<f64>,
+    params_per_expiry: usize,
+) -> Result<IftSystemSensitivity, MathError> {
+    if !jq.iter().all(|x| x.is_finite()) {
+        return Err(MathError::NonFiniteEvaluation);
+    }
+    if !check_loss_curvature(&h, params_per_expiry)? {
+        return Err(MathError::Singular);
+    }
+    Ok(IftSystemSensitivity::new(h, jq))
+}
+
 fn fill_weighted_quote_residuals<const N: usize>(
     r: &mut DVector<f64>,
     j: &mut DMatrix<f64>,
     quotes: &[SmileStrikeQuote],
     mut eval_vol: impl FnMut(Dual<N>) -> Dual<N>,
 ) {
-    for (i, q) in quotes.iter().enumerate() {
-        let d = q.weight.max(0.0).sqrt();
+    for (i, q) in quotes.iter().enumerate().filter(|(_, q)| q.weight > 0.) {
+        let d = q.weight.sqrt();
         let y = eval_vol(Dual::from_value(q.strike));
         r[i] = d * (y.val - q.market_vol);
         for a in 0..N {
@@ -971,8 +1134,8 @@ fn accumulate_weighted_quote_ift<const N: usize>(
     mut eval_vol: impl FnMut(Dual2<N>) -> Dual2<N>,
 ) -> f64 {
     let mut rss = 0.0;
-    for (i, q) in quotes.iter().enumerate() {
-        let d = q.weight.max(0.0).sqrt();
+    for (i, q) in quotes.iter().enumerate().filter(|(_, q)| q.weight > 0.) {
+        let d = q.weight.sqrt();
         let y = eval_vol(Dual2::from_value(q.strike));
         let rv = d * (y.val - q.market_vol);
         rss += rv * rv;
@@ -1000,6 +1163,8 @@ fn perturb_calibrated_params<const N: usize, T: Real>(
     base: [f64; N],
     calibrated_quotes: &[SmileStrikeQuote],
     quotes: &[T],
+    interpolates: bool,
+    vol: impl Fn([T; N], T) -> T,
 ) -> [T; N] {
     assert_eq!(
         quotes.len(),
@@ -1015,13 +1180,121 @@ fn perturb_calibrated_params<const N: usize, T: Real>(
             p[a] += T::from_f64(j[(a, q)]) * (quotes[q] - calibrated_quotes[q].market_vol);
         }
     }
+    // A square fit has dθ/dq = J⁻¹. Leave the final correction to
+    // interpolated_vol so a pillar still reproduces its exact quote.
+    if interpolates {
+        for _ in 2..T::derivative_order() {
+            let r = std::array::from_fn(|i| {
+                let v = vol(p, T::from_f64(calibrated_quotes[i].strike)) - quotes[i];
+                v - v.val()
+            });
+            correct_parameters(&mut p, &j, r);
+        }
+    }
     p
 }
 
-fn solve_ift_hessian<const N: usize, T: Real>(
+fn correct_parameters<const N: usize, T: Real>(
+    params: &mut [T; N],
+    inverse: &DMatrix<f64>,
+    residual: [T; N],
+) {
+    for (a, pa) in params.iter_mut().enumerate() {
+        let mut delta = T::zero();
+        for (b, &r) in residual.iter().enumerate() {
+            delta += T::from_f64(inverse[(a, b)]) * r;
+        }
+        *pa -= delta;
+    }
+}
+
+// A square, exactly repricing smile solves sigma_i(theta)-q_i = 0.
+// Use these equations directly instead of squaring their condition number.
+fn exact_quotes(size: usize, quotes: &[SmileStrikeQuote], rmse: f64) -> bool {
+    quotes.len() == size
+        && quotes.iter().all(|q| {
+            let scale = q.market_vol * q.weight.sqrt();
+            q.weight > 0.
+                && scale.is_normal()
+                && rmse * (size as f64).sqrt() <= 64. * f64::EPSILON * scale
+        })
+}
+
+fn exact_svi_quotes(
+    smile: &AdSviSmile<f64>,
+    quotes: &[SmileStrikeQuote],
+    rmse: f64,
+    min_g: f64,
+) -> bool {
+    exact_quotes(5, quotes, rmse)
+        && min_g > 0.
+        && smile.b * (1. + smile.rho.abs()) < 2.
+        && smile.a + smile.b * smile.sigma * (1. - smile.rho * smile.rho).sqrt() > 0.
+}
+
+fn fitted_smile_system(
+    h: DMatrix<f64>,
+    jq: DMatrix<f64>,
+    scaled: &[SmileStrikeQuote],
+    interpolates: bool,
+) -> Result<IftSystemSensitivity, MathError> {
+    let n = h.nrows();
+    if !interpolates {
+        return smile_sensitivity(h, jq, n);
+    }
+    // Require the original identifiability check even for an exact fit.
+    if !check_loss_curvature(&h, n)? {
+        return Err(MathError::Singular);
+    }
+    let mut jac = jq.transpose();
+    for (mut row, q) in jac.row_iter_mut().zip(scaled) {
+        let weight = q.weight.sqrt();
+        row.unscale_mut(-weight * weight);
+    }
+    if !jac.iter().all(|v| v.is_finite()) {
+        return Err(MathError::NonFiniteEvaluation);
+    }
+    let system = IftSystemSensitivity::new(jac, -DMatrix::<f64>::identity(n, n));
+    if !system.lu.is_invertible() {
+        return Err(MathError::Singular);
+    }
+    Ok(system)
+}
+
+// Project the highest-order residuals directly onto the requested volatility.
+fn interpolated_vol<T: Real>(
+    strike: T,
+    base: &[SmileStrikeQuote],
+    quotes: &[T],
+    eval: impl Fn(T) -> T,
+    primal: impl Fn(f64) -> f64,
+    vega: impl Fn(f64) -> Vec<f64>,
+) -> T {
+    if let Some(i) = base.iter().position(|q| q.strike == strike.val()) {
+        // This equation identifies the entire pure quote jet. For an
+        // active strike also retain its slope, curvature and mixed terms.
+        let mut v = quotes[i] + (primal(strike.val()) - base[i].market_vol);
+        if strike.has_nonzero_derivative_lanes() {
+            v += eval(strike) - eval(T::from_f64(strike.val()));
+        }
+        return v;
+    }
+    let mut v = eval(strike);
+    if T::needs_second_order() {
+        for ((q, &x), weight) in base.iter().zip(quotes).zip(vega(strike.val())) {
+            let residual = (eval(T::from_f64(q.strike)) - primal(q.strike)) - (x - q.market_vol);
+            v -= residual * weight;
+        }
+    }
+    v
+}
+
+fn lift_stationarity<const N: usize, T: Real>(
     sensitivity: &IftSystemSensitivity,
-    grad: &[T; N],
-) -> [T; N] {
+    params: &mut [T; N],
+    base_gradient: [f64; N],
+    gradient: impl Fn([T; N]) -> [T; N],
+) {
     let eye = DMatrix::<f64>::identity(N, N);
     let h_inv = sensitivity.lu.solve(&eye).unwrap_or_else(|| {
         sensitivity
@@ -1031,13 +1304,12 @@ fn solve_ift_hessian<const N: usize, T: Real>(
             .solve(&eye, 1e-12)
             .expect("SVD IFT Hessian solve failed")
     });
-    std::array::from_fn(|a| {
-        let mut acc = T::zero();
-        for (b, &gb) in grad.iter().enumerate() {
-            acc += T::from_f64(h_inv[(a, b)]) * gb;
-        }
-        acc
-    })
+    // The initial perturbation already has the first-order response.
+    for _ in 1..T::derivative_order() {
+        let g = gradient(*params);
+        let r = std::array::from_fn(|a| g[a] - base_gradient[a]);
+        correct_parameters(params, &h_inv, r);
+    }
 }
 
 fn sabr_stationarity_grad<T: Real>(
@@ -1071,37 +1343,12 @@ fn sabr_stationarity_grad<T: Real>(
     grad
 }
 
-fn svi_durrleman_g_and_grad<T: Real>(smile: &AdSviSmile<T>, strike: T) -> (T, [T; 5]) {
-    let t = svi_durrleman_terms(smile, strike);
-    let dw = svi_quote_sensitivities(smile, strike);
-    let q2 = t.q * t.q;
-    let q3 = q2 * t.q;
-    let q5 = q3 * q2;
-    let dwp = [
-        T::zero(),
-        smile.rho + t.d / t.q,
-        smile.b,
-        -smile.b * t.sig2 / q3,
-        -smile.b * t.d * smile.sigma / q3,
-    ];
-    let dwpp = [
-        T::zero(),
-        t.sig2 / q3,
-        T::zero(),
-        smile.b * t.d * t.sig2 * 3.0 / q5,
-        smile.b * smile.sigma * (q2 * 2.0 - t.sig2 * 3.0) / q5,
-    ];
-    let dg_dw = (t.u * t.k * t.wp + t.wp * t.wp * 0.25) / (t.w * t.w);
-    let dg_dwp = -t.u * t.k / t.w - t.wp * 0.5 * (T::one() / t.w + 0.25);
-    let dg = std::array::from_fn(|j| dg_dw * dw[j] + dg_dwp * dwp[j] + dwpp[j] * 0.5);
-    (t.g, dg)
-}
-
 fn svi_stationarity_grad<T: Real>(
     forward: f64,
     expiry: f64,
     params: [T; 5],
     calibrated_quotes: &[SmileStrikeQuote],
+    penalty_weight: f64,
     quotes: &[T],
 ) -> [T; 5] {
     let smile = AdSviSmile::new(
@@ -1132,7 +1379,7 @@ fn svi_stationarity_grad<T: Real>(
         let (g, dg) = svi_durrleman_g_and_grad(&smile, T::from_f64(grid_strike));
         if g.val() < 0.0 {
             for a in 0..5 {
-                grad[a] += g * dg[a] * 100.0;
+                grad[a] += g * dg[a] * penalty_weight;
             }
         }
     }
@@ -1147,7 +1394,7 @@ fn svi_stationarity_grad<T: Real>(
             smile.b * s,
         ];
         for a in 0..5 {
-            grad[a] += floor * df[a] * 100.0;
+            grad[a] += floor * df[a] * penalty_weight;
         }
     }
     let wing = smile.b * (T::one() + smile.rho.abs()) - 2.0;
@@ -1165,7 +1412,7 @@ fn svi_stationarity_grad<T: Real>(
             T::zero(),
         ];
         for a in 0..5 {
-            grad[a] += wing * dw[a] * 100.0;
+            grad[a] += wing * dw[a] * penalty_weight;
         }
     }
     grad
@@ -1191,6 +1438,8 @@ impl CalibratedSabrSmile {
         {
             return Err(MathError::NotBracketed);
         }
+        require_distinct_strikes(quotes, 3)?;
+        let (scaled, scale) = relative_weights(quotes);
         let x0 = DVector::from_vec(vec![initial.0, initial.1, initial.2]);
         let residual = |x: &DVector<f64>| {
             let mut r = DVector::zeros(quotes.len());
@@ -1218,39 +1467,15 @@ impl CalibratedSabrSmile {
                 Dual::<3>::variable(rho, 1),
                 Dual::<3>::variable(nu, 2),
             );
-            fill_weighted_quote_residuals(&mut r, &mut j, quotes, |k| ad.vol(k));
+            fill_weighted_quote_residuals(&mut r, &mut j, &scaled, |k| ad.vol(k));
             (r, j)
         };
-        let mut sol = levenberg_marquardt(x0, residual, 1e-13, 200)?;
-        for _ in 0..4 {
-            let (r, j) = residual(&sol);
-            let cost = r.norm_squared();
-            if cost <= 1e-30 {
-                break;
-            }
-            let Some(step) = j.svd(true, true).solve(&(-&r), 1e-14).ok() else {
-                break;
-            };
-            let cand = &sol + &step;
-            if !cand.iter().all(|v| v.is_finite()) {
-                break;
-            }
-            let (rc, _) = residual(&cand);
-            if rc.norm_squared() < cost {
-                sol = cand;
-            } else {
-                break;
-            }
+        let sol = fit_smile(x0, residual)?;
+        if sol[0] <= 1e-8 || sol[1].abs() >= 0.999 || sol[2] <= 1e-8 {
+            return Err(MathError::Singular);
         }
-        let smile = AdSabrSmile::try_new(
-            forward,
-            expiry,
-            sol[0].max(1e-8),
-            beta,
-            sol[1].clamp(-0.999, 0.999),
-            sol[2].max(1e-8),
-        )
-        .map_err(|_| MathError::Singular)?;
+        let smile = AdSabrSmile::try_new(forward, expiry, sol[0], beta, sol[1], sol[2])
+            .map_err(|_| MathError::Singular)?;
         let mut h = DMatrix::zeros(3, 3);
         let mut jq = DMatrix::zeros(3, quotes.len());
         let p = AdSabrSmile::new(
@@ -1261,13 +1486,16 @@ impl CalibratedSabrSmile {
             Dual2::<3>::variable(smile.rho, 1),
             Dual2::<3>::variable(smile.nu, 2),
         );
-        let rss = accumulate_weighted_quote_ift(&mut h, &mut jq, 0, 0, quotes, |k| p.vol(k));
-        let rmse = (rss / quotes.len().max(1) as f64).sqrt();
+        let rss = accumulate_weighted_quote_ift(&mut h, &mut jq, 0, 0, &scaled, |k| p.vol(k));
+        let rmse = (rss / quotes.len() as f64).sqrt() * scale.sqrt();
+        if !rmse.is_finite() {
+            return Err(MathError::NonFiniteEvaluation);
+        }
         Ok(Self {
             smile,
             quotes: quotes.to_vec(),
             rmse,
-            sensitivity: IftSystemSensitivity::new(h, jq),
+            sensitivity: fitted_smile_system(h, jq, &scaled, exact_quotes(3, quotes, rmse))?,
         })
     }
     pub fn vol_and_quote_vega(&self, strike: f64) -> (f64, Vec<f64>) {
@@ -1275,40 +1503,63 @@ impl CalibratedSabrSmile {
         let g = [d[0], d[2], d[3]];
         (self.smile.vol(strike), self.sensitivity.vjp(&g))
     }
+    /// Seed the fitted quotes in calibration order to differentiate the
+    /// volatility at a possibly moving strike. A length mismatch panics.
     pub fn implied_vol_ad<T: Real>(&self, strike: T, quotes: &[T]) -> T {
         let base = [self.smile.alpha, self.smile.rho, self.smile.nu];
-        let mut p = perturb_calibrated_params(&self.sensitivity, base, &self.quotes, quotes);
-        if T::needs_second_order() {
-            let g_p1 = sabr_stationarity_grad(
-                self.smile.forward,
-                self.smile.expiry,
-                self.smile.beta,
-                p,
+        let model = |p: [T; 3]| {
+            AdSabrSmile::new(
+                T::from_f64(self.smile.forward),
+                T::from_f64(self.smile.expiry),
+                p[0],
+                T::from_f64(self.smile.beta),
+                p[1],
+                p[2],
+            )
+        };
+        let exact = exact_quotes(3, &self.quotes, self.rmse);
+        let mut p = perturb_calibrated_params(
+            &self.sensitivity,
+            base,
+            &self.quotes,
+            quotes,
+            exact,
+            |p, k| model(p).vol(k),
+        );
+        if exact {
+            let direct = model(p);
+            return interpolated_vol(
+                strike,
                 &self.quotes,
                 quotes,
+                |k| direct.vol(k),
+                |k| self.smile.vol(k),
+                |k| self.vol_and_quote_vega(k).1,
             );
+        }
+        if T::needs_second_order() {
+            let (scaled, _) = relative_weights(&self.quotes);
             let q0: Vec<f64> = self.quotes.iter().map(|q| q.market_vol).collect();
             let g0 = sabr_stationarity_grad(
                 self.smile.forward,
                 self.smile.expiry,
                 self.smile.beta,
                 base,
-                &self.quotes,
+                &scaled,
                 &q0,
             );
-            let g_corr: [T; 3] = std::array::from_fn(|a| g_p1[a] - g0[a]);
-            let delta = solve_ift_hessian(&self.sensitivity, &g_corr);
-            p = std::array::from_fn(|a| p[a] - delta[a]);
+            lift_stationarity(&self.sensitivity, &mut p, g0, |p| {
+                sabr_stationarity_grad(
+                    self.smile.forward,
+                    self.smile.expiry,
+                    self.smile.beta,
+                    p,
+                    &scaled,
+                    quotes,
+                )
+            });
         }
-        AdSabrSmile::new(
-            T::from_f64(self.smile.forward),
-            T::from_f64(self.smile.expiry),
-            p[0],
-            T::from_f64(self.smile.beta),
-            p[1],
-            p[2],
-        )
-        .vol(strike)
+        model(p).vol(strike)
     }
     pub fn value_and_quote_vega<F>(&self, pricer: F) -> (f64, Vec<f64>)
     where
@@ -1347,6 +1598,10 @@ impl CalibratedSviSmile {
         {
             return Err(MathError::NotBracketed);
         }
+        require_distinct_strikes(quotes, 5)?;
+        let (scaled, scale) = relative_weights(quotes);
+        // Keep all penalty-to-quote ratios unchanged when scaling the objective.
+        let penalty = 10. / scale.sqrt();
         let grid_strikes: [f64; 21] =
             std::array::from_fn(|i| forward * (-1.0 + 2.0 * i as f64 / 20.0).exp());
         let x0 = DVector::from_vec(vec![initial.0, initial.1, initial.2, initial.3, initial.4]);
@@ -1366,28 +1621,29 @@ impl CalibratedSviSmile {
                 0.0
             };
             let m = if x[3].is_finite() { x[3] } else { 0.0 };
-            let sigma = if x[4].is_finite() {
-                x[4].abs().max(1e-8)
+            let sigma = if x[4].is_finite() && x[4].abs() > 1e-8 {
+                Dual::variable(x[4], 4).abs()
             } else {
-                1e-8
+                Dual::variable(1e-8, 4)
             };
-            let ad = AdSviSmile::new(
-                Dual::<5>::from_value(forward),
-                Dual::<5>::from_value(expiry),
-                Dual::<5>::variable(a, 0),
-                Dual::<5>::variable(b, 1),
-                Dual::<5>::variable(rho, 2),
-                Dual::<5>::variable(m, 3),
-                Dual::<5>::variable(sigma, 4),
-            );
-            fill_weighted_quote_residuals(&mut r, &mut j, quotes, |k| ad.vol(k));
+            // Trial steps may violate the variance floor penalized below.
+            let ad = AdSviSmile {
+                forward: Dual::<5>::from_value(forward),
+                expiry: Dual::from_value(expiry),
+                a: Dual::variable(a, 0),
+                b: Dual::variable(b, 1),
+                rho: Dual::variable(rho, 2),
+                m: Dual::variable(m, 3),
+                sigma,
+            };
+            fill_weighted_quote_residuals(&mut r, &mut j, &scaled, |k| ad.vol(k));
             for (ngrid, &grid_strike) in grid_strikes.iter().enumerate() {
                 let strike = Dual::<5>::from_value(grid_strike);
                 let g = svi_durrleman_g(&ad, strike).min_val(Dual::<5>::zero());
                 let i = quotes.len() + ngrid;
-                r[i] = 10.0 * g.val;
+                r[i] = penalty * g.val;
                 for a in 0..5 {
-                    j[(i, a)] = 10.0 * g.d[a];
+                    j[(i, a)] = penalty * g.d[a];
                 }
             }
             let floor = ad.a + ad.b * ad.sigma * (Dual::<5>::one() - ad.rho * ad.rho).sqrt();
@@ -1400,50 +1656,27 @@ impl CalibratedSviSmile {
             .enumerate()
             {
                 let i = quotes.len() + 21 + offset;
-                r[i] = 10.0 * p.val;
+                r[i] = penalty * p.val;
                 for a in 0..5 {
-                    j[(i, a)] = 10.0 * p.d[a];
+                    j[(i, a)] = penalty * p.d[a];
                 }
             }
             (r, j)
         };
-        let mut sol = levenberg_marquardt(x0, residual, 1e-13, 200)?;
-        for _ in 0..4 {
-            let (r, j) = residual(&sol);
-            let cost = r.norm_squared();
-            if cost <= 1e-30 {
-                break;
-            }
-            let Some(step) = j.svd(true, true).solve(&(-&r), 1e-14).ok() else {
-                break;
-            };
-            let cand = &sol + &step;
-            if !cand.iter().all(|v| v.is_finite()) {
-                break;
-            }
-            let (rc, _) = residual(&cand);
-            if rc.norm_squared() < cost {
-                sol = cand;
-            } else {
-                break;
-            }
+        let sol = fit_smile(x0, residual)?;
+        if sol[1] <= 1e-8 || sol[2].abs() >= 0.999 || sol[4].abs() <= 1e-8 {
+            return Err(MathError::Singular);
         }
         let smile = AdSviSmile::try_new(
             forward,
             expiry,
             sol[0],
-            sol[1].max(1e-8),
-            sol[2].clamp(-0.999, 0.999),
+            sol[1],
+            sol[2],
             sol[3],
-            sol[4].abs().max(1e-8),
+            sol[4].abs(),
         )
         .map_err(|_| MathError::Singular)?;
-        let rmse = (quotes
-            .iter()
-            .map(|q| (smile.vol(q.strike) - q.market_vol).powi(2) * q.weight.max(0.0))
-            .sum::<f64>()
-            / quotes.len().max(1) as f64)
-            .sqrt();
         let min_g = grid_strikes
             .iter()
             .map(|&strike| svi_durrleman_g(&smile, strike).val())
@@ -1459,10 +1692,14 @@ impl CalibratedSviSmile {
             Dual2::<5>::variable(smile.m, 3),
             Dual2::<5>::variable(smile.sigma, 4),
         );
-        accumulate_weighted_quote_ift(&mut h, &mut jq, 0, 0, quotes, |k| p2.vol(k));
+        let rss = accumulate_weighted_quote_ift(&mut h, &mut jq, 0, 0, &scaled, |k| p2.vol(k));
+        let rmse = (rss / quotes.len() as f64).sqrt() * scale.sqrt();
+        if !rmse.is_finite() || !min_g.is_finite() {
+            return Err(MathError::NonFiniteEvaluation);
+        }
         for &grid_strike in &grid_strikes {
             let strike = Dual2::<5>::from_value(grid_strike);
-            let p = svi_durrleman_g(&p2, strike).min_val(Dual2::<5>::zero()) * 10.0;
+            let p = svi_durrleman_g(&p2, strike).min_val(Dual2::<5>::zero()) * penalty;
             accumulate_penalty_hessian(&mut h, p);
         }
         let floor = p2.a + p2.b * p2.sigma * (Dual2::<5>::one() - p2.rho * p2.rho).sqrt();
@@ -1471,14 +1708,19 @@ impl CalibratedSviSmile {
             (-floor).max_val(Dual2::<5>::zero()),
             wing.max_val(Dual2::<5>::zero()),
         ] {
-            accumulate_penalty_hessian(&mut h, p * 10.0);
+            accumulate_penalty_hessian(&mut h, p * penalty);
         }
         Ok(Self {
             smile,
             quotes: quotes.to_vec(),
             rmse,
             min_durrleman_g: min_g,
-            sensitivity: IftSystemSensitivity::new(h, jq),
+            sensitivity: fitted_smile_system(
+                h,
+                jq,
+                &scaled,
+                exact_svi_quotes(&smile, quotes, rmse, min_g),
+            )?,
         })
     }
     pub fn vol_and_quote_vega(&self, strike: f64) -> (f64, Vec<f64>) {
@@ -1494,6 +1736,8 @@ impl CalibratedSviSmile {
         let y = p.vol(Dual::<5>::from_value(strike));
         (y.val, self.sensitivity.vjp(&y.d))
     }
+    /// Seed the fitted quotes in calibration order to differentiate the
+    /// volatility at a possibly moving strike. A length mismatch panics.
     pub fn implied_vol_ad<T: Real>(&self, strike: T, quotes: &[T]) -> T {
         let base = [
             self.smile.a,
@@ -1502,37 +1746,60 @@ impl CalibratedSviSmile {
             self.smile.m,
             self.smile.sigma,
         ];
-        let mut p = perturb_calibrated_params(&self.sensitivity, base, &self.quotes, quotes);
-        if T::needs_second_order() {
-            let g_p1 = svi_stationarity_grad(
-                self.smile.forward,
-                self.smile.expiry,
-                p,
+        let model = |p: [T; 5]| {
+            AdSviSmile::new(
+                T::from_f64(self.smile.forward),
+                T::from_f64(self.smile.expiry),
+                p[0],
+                p[1],
+                p[2],
+                p[3],
+                p[4],
+            )
+        };
+        let exact = exact_svi_quotes(&self.smile, &self.quotes, self.rmse, self.min_durrleman_g);
+        let mut p = perturb_calibrated_params(
+            &self.sensitivity,
+            base,
+            &self.quotes,
+            quotes,
+            exact,
+            |p, k| model(p).vol(k),
+        );
+        if exact {
+            let direct = model(p);
+            return interpolated_vol(
+                strike,
                 &self.quotes,
                 quotes,
+                |k| direct.vol(k),
+                |k| self.smile.vol(k),
+                |k| self.vol_and_quote_vega(k).1,
             );
+        }
+        if T::needs_second_order() {
+            let (scaled, scale) = relative_weights(&self.quotes);
             let q0: Vec<f64> = self.quotes.iter().map(|q| q.market_vol).collect();
             let g0 = svi_stationarity_grad(
                 self.smile.forward,
                 self.smile.expiry,
                 base,
-                &self.quotes,
+                &scaled,
+                100. / scale,
                 &q0,
             );
-            let g_corr: [T; 5] = std::array::from_fn(|a| g_p1[a] - g0[a]);
-            let delta = solve_ift_hessian(&self.sensitivity, &g_corr);
-            p = std::array::from_fn(|a| p[a] - delta[a]);
+            lift_stationarity(&self.sensitivity, &mut p, g0, |p| {
+                svi_stationarity_grad(
+                    self.smile.forward,
+                    self.smile.expiry,
+                    p,
+                    &scaled,
+                    100. / scale,
+                    quotes,
+                )
+            });
         }
-        AdSviSmile::new(
-            T::from_f64(self.smile.forward),
-            T::from_f64(self.smile.expiry),
-            p[0],
-            p[1],
-            p[2],
-            p[3],
-            p[4],
-        )
-        .vol(strike)
+        model(p).vol(strike)
     }
     pub fn value_and_quote_vega<F>(&self, pricer: F) -> (f64, Vec<f64>)
     where
@@ -1571,11 +1838,35 @@ impl<T: Real> AdEssviSlice<T> {
             rho: self.rho,
             psi: self.psi,
         };
-        evaluate_essvi_slice(&slice, (strike / self.forward).ln())
+        evaluate_essvi_slice(&slice, log_ratio(strike, self.forward))
     }
-    // Mingone §5.1 interpolates θ, ψ and ρψ at the same time weight.
-    fn interpolate(&self, other: &Self, a: T, expiry: T) -> Self {
-        let lerp = |x: T, y: T| x * (T::one() - a) + y * a;
+    // Keep the first annualized smile before the first tenor (Mingone §5.2.1).
+    fn interpolate(&self, other: &Self, t: f64) -> Self {
+        if t < self.expiry.val() {
+            return *self;
+        }
+        let expiry = T::from_f64(t);
+        if self.expiry.val() == other.expiry.val() {
+            return Self { expiry, ..*self };
+        }
+        // Mingone §5.1 interpolates θ, ψ and ρψ at the same time weight.
+        // Form the smaller clock weight directly. Subtracting a rounded
+        // weight close to one can move the smile off its forward.
+        let dt = other.expiry - self.expiry;
+        let (left, right) = if t <= self.expiry.val().midpoint(other.expiry.val()) {
+            let a = (expiry - self.expiry) / dt;
+            (T::one() - a, a)
+        } else {
+            let b = (other.expiry - expiry) / dt;
+            (b, T::one() - b)
+        };
+        let lerp = |x: T, y: T| {
+            if right.val() < f64::MIN_POSITIVE {
+                linear_segment(expiry, self.expiry, other.expiry, x, y)
+            } else {
+                x * left + y * right
+            }
+        };
         let psi = lerp(self.psi, other.psi);
         let rp = lerp(self.rho * self.psi, other.rho * other.psi);
         Self {
@@ -1587,9 +1878,10 @@ impl<T: Real> AdEssviSlice<T> {
         }
     }
     pub fn implied_vol(&self, strike: T) -> T {
-        (self.total_variance(strike) / self.expiry.max_val(T::from_f64(1e-12)))
-            .max_val(T::zero())
-            .sqrt()
+        if self.expiry.val() <= 0. {
+            return T::zero();
+        }
+        sqrt_ratio(self.total_variance(strike).max_val(T::zero()), self.expiry)
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -1619,35 +1911,32 @@ impl<T: Real> AdEssviSurface<T> {
         }
         Ok(Self { slices })
     }
+    fn bracket(&self, expiry: f64) -> Option<(usize, usize)> {
+        if expiry <= 0. || !expiry.is_finite() || self.slices.is_empty() {
+            return None;
+        }
+        let i = self.slices.partition_point(|s| s.expiry.val() < expiry);
+        Some((i.saturating_sub(1), i.min(self.slices.len() - 1)))
+    }
+    fn slice_at(&self, expiry: f64) -> Option<AdEssviSlice<T>> {
+        let (lo, hi) = self.bracket(expiry)?;
+        Some(self.slices[lo].interpolate(&self.slices[hi], expiry))
+    }
+    /// Flat volatility before the first expiry and flat total variance after the last.
     pub fn total_variance(&self, expiry: f64, strike: T) -> T {
-        if self.slices.is_empty() {
+        let Some(slice) = self.slice_at(expiry) else {
             return T::zero();
+        };
+        let w = slice.total_variance(strike);
+        if expiry < slice.expiry.val() {
+            mul_ratio(w, T::from_f64(expiry), slice.expiry)
+        } else {
+            w
         }
-        let i = self
-            .slices
-            .partition_point(|s| s.expiry.val() < expiry)
-            .min(self.slices.len().saturating_sub(1));
-        if self.slices.len() < 2 || i == 0 {
-            return self.slices[0].total_variance(strike);
-        }
-        let denom = self.slices[i].expiry - self.slices[i - 1].expiry;
-        if denom.val().abs() <= 1e-15 {
-            return self.slices[i].total_variance(strike);
-        }
-        let a = ((T::from_f64(expiry) - self.slices[i - 1].expiry) / denom)
-            .max_val(T::zero())
-            .min_val(T::one());
-        self.slices[i - 1]
-            .interpolate(&self.slices[i], a, T::from_f64(expiry))
-            .total_variance(strike)
     }
     pub fn implied_vol(&self, expiry: f64, strike: T) -> T {
-        if expiry <= 0.0 || !expiry.is_finite() {
-            return T::zero();
-        }
-        (self.total_variance(expiry, strike) / T::from_f64(expiry))
-            .max_val(T::zero())
-            .sqrt()
+        self.slice_at(expiry)
+            .map_or_else(T::zero, |slice| slice.implied_vol(strike))
     }
     /// Conservative eSSVI test: Gatheral–Jacquier bounds, ordered wings and
     /// nonincreasing ψ/θ, plus actual variance spreads at common log(K/F).
@@ -1663,7 +1952,6 @@ impl<T: Real> AdEssviSurface<T> {
                 rho: s.rho.val(),
                 psi: s.psi.val(),
             };
-            let d = 1. + b.rho.abs();
             if ![s.forward.val(), b.expiry, b.theta, b.psi, b.rho]
                 .iter()
                 .all(|x| x.is_finite())
@@ -1672,20 +1960,30 @@ impl<T: Real> AdEssviSurface<T> {
                 || b.theta <= 0.
                 || b.psi < 0.
                 || b.rho.abs() >= 1.
-                || b.psi * d >= 4.
-                || b.psi * b.psi * d > 4. * b.theta
+                || !crate::essvi_global_and_sinkhorn_mot::essvi_within_caps(b.theta, b.rho, b.psi)
             {
                 return false;
             }
-            if let Some(a) = &previous
-                && (b.expiry <= a.expiry
+            if let Some(a) = &previous {
+                // Both ψ are capped at four. A common binary shift keeps
+                // ψ(1±ρ) normal even for the smallest positive slope.
+                let scale = 2_f64.powi(128);
+                let (p, q) = (a.psi * scale, b.psi * scale);
+                let phi = p / a.theta;
+                let steepens = if phi < f64::MIN_POSITIVE {
+                    q > mul_ratio(p, b.theta, a.theta)
+                } else {
+                    q / b.theta > phi
+                };
+                if b.expiry <= a.expiry
                     || b.theta < a.theta
-                    || b.psi / b.theta > a.psi / a.theta
+                    || steepens
                     || [-1., 1.]
                         .iter()
-                        .any(|sign| b.psi * (1. + sign * b.rho) < a.psi * (1. + sign * a.rho)))
-            {
-                return false;
+                        .any(|sign| q * (1. + sign * b.rho) < p * (1. + sign * a.rho))
+                {
+                    return false;
+                }
             }
             for &k in k_grid {
                 let w = evaluate_essvi_slice(&b, k);
@@ -1762,28 +2060,11 @@ impl CalibratedEssviSurface {
             {
                 return Err(MathError::MaxIterations);
             }
-            let mut strikes: Vec<_> = qs
-                .iter()
-                .filter(|q| q.weight > 0.)
-                .map(|q| q.strike)
-                .collect();
-            strikes.sort_by(f64::total_cmp);
-            strikes.dedup();
-            if strikes.len() < 3 {
-                return Err(MathError::Singular);
-            }
+            require_distinct_strikes(qs, 3)?;
             let quote_offset = quotes.len();
             quotes.extend_from_slice(qs);
-            // Common weight scaling must not change the absolute LM stopping test.
-            let scale = qs.iter().map(|q| q.weight).fold(0., f64::max);
-            let scaled: Vec<_> = qs
-                .iter()
-                .map(|&q| SmileStrikeQuote {
-                    weight: q.weight / scale,
-                    ..q
-                })
-                .collect();
-            let qs = scaled.as_slice();
+            let (scaled, _) = relative_weights(qs);
+            let qs = scaled.as_ref();
             let atm = qs.iter().map(|q| q.weight * q.market_vol).sum::<f64>()
                 / qs.iter().map(|q| q.weight).sum::<f64>();
             let x0 = DVector::from_vec(vec![
@@ -1827,21 +2108,10 @@ impl CalibratedEssviSurface {
             accumulate_weighted_quote_ift(&mut h, &mut jq, off, quote_offset, qs, |k| {
                 ad.implied_vol(k)
             });
-            let block = h.view((off, off), (3, 3));
-            if !block.iter().all(|v| v.is_finite()) {
-                return Err(MathError::NonFiniteEvaluation);
-            }
-            let ev = block.symmetric_eigenvalues();
-            if ev.min() <= 64. * f64::EPSILON * ev.max() {
-                return Err(MathError::Singular);
-            }
             fitted.push(s);
         }
-        if !jq.iter().all(|x| x.is_finite()) {
-            return Err(MathError::NonFiniteEvaluation);
-        }
+        let mut sensitivity = smile_sensitivity(h, jq, 3)?;
         let projected = project_quote_levels(&fitted, |_, _, x| x)?;
-        let mut sensitivity = IftSystemSensitivity::new(h, jq);
         if fitted
             .iter()
             .zip(&projected)
@@ -1889,50 +2159,27 @@ impl CalibratedEssviSurface {
         if self.quotes.is_empty() {
             return (self.surface.implied_vol(expiry, strike).val(), Vec::new());
         }
-        let i = self
-            .surface
-            .slices
-            .partition_point(|s| s.expiry < expiry)
-            .min(self.surface.slices.len().saturating_sub(1));
-        let mut g = vec![0.0; n];
-        let value = if self.surface.slices.len() < 2 || i == 0 {
-            let s = &self.surface.slices[0];
-            let ad = AdEssviSlice {
-                forward: Dual::<3>::from_value(s.forward),
-                expiry: Dual::<3>::from_value(expiry.max(1e-12)),
-                theta: Dual::<3>::variable(s.theta, 0),
-                rho: Dual::<3>::variable(s.rho, 1),
-                psi: Dual::<3>::variable(s.psi, 2),
-            };
-            let y = ad.implied_vol(Dual::<3>::from_value(strike));
-            g[..3].copy_from_slice(&y.d);
-            y.val
-        } else {
-            let s0 = &self.surface.slices[i - 1];
-            let s1 = &self.surface.slices[i];
-            let a = ((expiry - s0.expiry) / (s1.expiry - s0.expiry)).clamp(0.0, 1.0);
-            let ad0 = AdEssviSlice {
-                forward: Dual::<6>::from_value(s0.forward),
-                expiry: Dual::<6>::from_value(expiry),
-                theta: Dual::<6>::variable(s0.theta, 0),
-                rho: Dual::<6>::variable(s0.rho, 1),
-                psi: Dual::<6>::variable(s0.psi, 2),
-            };
-            let ad1 = AdEssviSlice {
-                forward: Dual::<6>::from_value(s1.forward),
-                expiry: Dual::<6>::from_value(expiry),
-                theta: Dual::<6>::variable(s1.theta, 3),
-                rho: Dual::<6>::variable(s1.rho, 4),
-                psi: Dual::<6>::variable(s1.psi, 5),
-            };
-            let y = ad0
-                .interpolate(&ad1, Dual::from_value(a), ad0.expiry)
-                .implied_vol(Dual::<6>::from_value(strike));
-            let off = (i - 1) * 3;
-            g[off..off + 6].copy_from_slice(&y.d);
-            y.val
+        let Some((lo, hi)) = self.surface.bracket(expiry) else {
+            return (0., vec![0.; self.quotes.len()]);
         };
-        (value, self.sensitivity.vjp(&g))
+        let seed = |i: usize| {
+            let s = self.surface.slices[i];
+            let j = 3 * (i - lo);
+            AdEssviSlice {
+                forward: Dual::<6>::from_value(s.forward),
+                expiry: Dual::from_value(s.expiry),
+                theta: Dual::variable(s.theta, j),
+                rho: Dual::variable(s.rho, j + 1),
+                psi: Dual::variable(s.psi, j + 2),
+            }
+        };
+        let y = seed(lo)
+            .interpolate(&seed(hi), expiry)
+            .implied_vol(Dual::from_value(strike));
+        let mut g = vec![0.; n];
+        let active = &mut g[3 * lo..3 * (hi + 1)];
+        active.copy_from_slice(&y.d[..active.len()]);
+        (y.val, self.sensitivity.vjp(&g))
     }
 }
 
@@ -1965,41 +2212,62 @@ pub struct GatheralLsvGyongyLeverageReport<T: Real = f64> {
     pub durrleman_g: T,
 }
 
+/// Uses a proportional SVI calendar slope and an exponential approximation
+/// to the conditional Heston variance. The skew multiplier of two applies
+/// to the harmonic-mean estimate, including its limit for flat smiles.
+///
+/// As in [`crate::evaluate_gatheral_total_variance_dupire_local_vol`], a
+/// flat variance clock gives zero local volatility at positive density.
+/// Negative calendar slopes, nonpositive density or nonpositive total
+/// variance at ATM or the evaluation point give NaN for the local volatility.
+/// Leverage is undefined (NaN) at zero conditional volatility, as is the
+/// annualized implied volatility at nonpositive expiry.
 pub fn evaluate_gatheral_gyongy_lsv_leverage<T: Real>(
     s: &GatheralLsvGyongyLeverageSpec<T>,
 ) -> GatheralLsvGyongyLeverageReport<T> {
-    let y = (s.strike / s.forward).ln();
-    let z = y - s.svi_m;
-    let root = (z * z + s.svi_sigma * s.svi_sigma).sqrt();
-    let w = s.svi_a + s.svi_b * (s.svi_rho * z + root);
-    let w0 = s.svi_a
-        + s.svi_b * (-s.svi_rho * s.svi_m + (s.svi_m * s.svi_m + s.svi_sigma * s.svi_sigma).sqrt());
-    let wp = s.svi_b * (s.svi_rho + z / root);
-    let wpp = s.svi_b * s.svi_sigma * s.svi_sigma / (root * root * root);
-    let g = (T::one() - y * wp / (w.max_val(T::from_f64(1e-12)) * 2.0)).powf(2.0)
-        - wp * wp / 4.0 * (T::one() / w.max_val(T::from_f64(1e-12)) + 0.25)
-        + wpp * 0.5;
-    let dw = s.dw_dt_atm * w / w0.max_val(T::from_f64(1e-12));
-    let loc = (dw / g.max_val(T::from_f64(1e-8)))
-        .max_val(T::from_f64(1e-12))
-        .sqrt();
+    let y = log_ratio(s.strike, s.forward);
+    let slice = |k| raw_svi_terms(k, s.svi_a, s.svi_b, s.svi_rho, s.svi_m, s.svi_sigma);
+    let w0 = slice(T::zero()).w;
+    let local = |v: &SviDurrlemanTerms<T>| {
+        if v.g.val() <= 0. || w0.val() <= 0. || v.w.val() <= 0. || s.dw_dt_atm.val() < 0. {
+            return T::from_f64(f64::NAN);
+        }
+        let dw = mul_ratio(s.dw_dt_atm, v.w, w0);
+        sqrt_ratio(dw, v.g)
+    };
+    let point = slice(y);
+    let (w, g, loc) = (point.w, point.g, local(&point));
 
-    let lam = s.heston_kappa;
-    let t = s.expiry.max_val(T::from_f64(1e-10));
-    let ev = (-lam * t).exp();
-    let bv = s.heston_theta + (s.heston_v0 - s.heston_theta) * ev;
-    let bw = s.heston_theta * t
-        + (s.heston_v0 - s.heston_theta) * t * crate::normal_sabr::decay_ratio(lam * t);
-    let first = t * crate::normal_sabr::decay_moment2(lam * t);
-    let second = t * t * crate::normal_sabr::integrated_decay_square(lam * t);
-    let hv = bv
-        * (s.heston_rho * s.heston_eta * first / bw.max_val(T::from_f64(1e-12)) * (y + bw * 0.5)
-            + s.heston_eta * s.heston_eta * (T::one() - s.heston_rho * s.heston_rho) * second
-                / (bw * 2.0).max_val(T::from_f64(1e-12))
-                * (y * y / bw.max_val(T::from_f64(1e-12)) - T::one()))
-        .exp();
-    let csv = hv.max_val(T::from_f64(1e-12)).sqrt();
-    let imp = (w / t).max_val(T::from_f64(1e-12)).sqrt();
+    let t = s.expiry;
+    let x = s.heston_kappa * t;
+    let bv = s.heston_v0 * (-x).exp() - s.heston_theta * (-x).exp_m1();
+    let eta = s.heston_eta;
+    let base_vol = if bv.val() < f64::MIN_POSITIVE && x.val() > 600. && s.heston_v0.val() > 0. {
+        // The volatility can survive underflow of the variance.
+        ql_math::scaled_math::hypot(s.heston_v0.sqrt() * (-x * 0.5).exp(), s.heston_theta.sqrt())
+    } else {
+        bv.sqrt()
+    };
+    let absorbed =
+        s.heston_v0.val() == 0. && (s.heston_theta.val() == 0. || s.heston_kappa.val() == 0.);
+    let csv = if absorbed || (eta.val() == 0. && !eta.has_nonzero_derivative_lanes()) {
+        base_vol
+    } else {
+        let mean = ql_math::ou_moments::mean_reverting_average(s.heston_v0, s.heston_theta, x);
+        let first = crate::normal_sabr::decay_moment2(x);
+        let second = crate::normal_sabr::integrated_decay_square(x);
+        // Divide out the common maturity before applying the exponential tilt.
+        let linear = s.heston_rho * eta * first * (y / mean + t * 0.5);
+        let quadratic =
+            eta * eta * (T::one() - s.heston_rho * s.heston_rho) * second * (y * y / mean - t)
+                / (mean * 2.);
+        base_vol * ((linear + quadratic) * 0.5).exp()
+    };
+    let imp = if t.val() > 0. {
+        sqrt_ratio(w, t)
+    } else {
+        T::from_f64(f64::NAN)
+    };
     let nodes = [
         -0.8611363115940526,
         -0.33998104358485626,
@@ -2012,31 +2280,15 @@ pub fn evaluate_gatheral_gyongy_lsv_leverage<T: Real>(
         0.6521451548625461,
         0.34785484513745385,
     ];
-    let loc_at = |yy: T| -> T {
-        let zz = yy - s.svi_m;
-        let rr = (zz * zz + s.svi_sigma * s.svi_sigma).sqrt();
-        let ww = s.svi_a + s.svi_b * (s.svi_rho * zz + rr);
-        let w1 = s.svi_b * (s.svi_rho + zz / rr);
-        let w2 = s.svi_b * s.svi_sigma * s.svi_sigma / (rr * rr * rr);
-        let gd = (T::one() - yy * w1 / (ww.max_val(T::from_f64(1e-12)) * 2.0)).powf(2.0)
-            - w1 * w1 / 4.0 * (T::one() / ww.max_val(T::from_f64(1e-12)) + 0.25)
-            + w2 * 0.5;
-        (s.dw_dt_atm * ww / w0.max_val(T::from_f64(1e-12)) / gd.max_val(T::from_f64(1e-8)))
-            .max_val(T::from_f64(1e-12))
-            .sqrt()
-    };
-    let geo_at = |yy: T| -> T {
-        let mut inv = T::zero();
-        for (&node, &weight) in nodes.iter().zip(weights.iter()) {
-            let u_y = yy * T::from_f64(0.5 * (node + 1.0));
-            inv += T::from_f64(0.5 * weight) / loc_at(u_y);
-        }
-        T::one() / inv.max_val(T::from_f64(1e-12))
-    };
-    let geodesic = if y.val().abs() < 1e-12 {
+    let geodesic = if loc.val() == 0. || !loc.val().is_finite() {
         loc
     } else {
-        geo_at(y)
+        let mut inv = T::zero();
+        for (&node, &weight) in nodes.iter().zip(weights.iter()) {
+            let at = slice(y * (0.5 * (node + 1.)));
+            inv += T::from_f64(0.5 * weight) / local(&at);
+        }
+        T::one() / inv
     };
     // The harmonic chord's ATM derivative is exactly half the local slope.
     let skew_ratio = T::from_f64(2.0);
@@ -2044,7 +2296,11 @@ pub fn evaluate_gatheral_gyongy_lsv_leverage<T: Real>(
         implied_vol: imp,
         dupire_local_vol: loc,
         conditional_stochastic_vol: csv,
-        gyongy_leverage_ratio: loc / csv,
+        gyongy_leverage_ratio: if csv.val() > 0. {
+            loc / csv
+        } else {
+            T::from_f64(f64::NAN)
+        },
         geodesic_implied_vol: geodesic,
         local_to_implied_atm_skew_ratio: skew_ratio,
         durrleman_g: g,
@@ -2354,102 +2610,36 @@ pub struct GatheralDemeterfiCorridorVarianceSkewReport<T: Real = f64> {
     pub gatheral_dupire_atm_local_vol_skew: T,
     pub lsv_effective_forward_skew: T,
 }
+/// Static replication in log strike. Implied volatility follows the supplied
+/// quadratic from 0.25 F through 2.5 F and is flat outside that range. The
+/// occupancy diagnostic is the terminal probability including smile slope.
+/// The two skew outputs and sampling adjustment remain approximations.
 pub fn evaluate_gatheral_demeterfi_corridor_variance_and_skew<T: Real>(
     s: &GatheralDemeterfiCorridorVarianceSkewSpec<T>,
 ) -> GatheralDemeterfiCorridorVarianceSkewReport<T> {
-    const X: [f64; 16] = [
-        -0.9894009349916499,
-        -0.9445750230732326,
-        -0.8656312023878318,
-        -0.755404408355003,
-        -0.6178762444026438,
-        -0.45801677765722737,
-        -0.2816035507792589,
-        -0.09501250983763744,
-        0.09501250983763744,
-        0.2816035507792589,
-        0.45801677765722737,
-        0.6178762444026438,
-        0.755404408355003,
-        0.8656312023878318,
-        0.9445750230732326,
-        0.9894009349916499,
-    ];
-    const W: [f64; 16] = [
-        0.027152459411754096,
-        0.062253523938647894,
-        0.09515851168249279,
-        0.12462897125553388,
-        0.14959598881657674,
-        0.16915651939500254,
-        0.18260341504492358,
-        0.1894506104550685,
-        0.1894506104550685,
-        0.18260341504492358,
-        0.16915651939500254,
-        0.14959598881657674,
-        0.12462897125553388,
-        0.09515851168249279,
-        0.062253523938647894,
-        0.027152459411754096,
-    ];
-    let f = s.forward.max_val(T::from_f64(1e-8));
-    let t = s.maturity.max_val(T::from_f64(1e-8));
-    let sqrt_t = t.sqrt();
-    let vol = s.atm_vol.max_val(T::from_f64(1e-8));
-    let uplift = (s.smile_curvature.abs() + s.atm_skew * s.atm_skew) * 0.5;
-    let k0 = s.corridor_lower_strike.max_val(T::from_f64(1e-8));
-    let k1 = s.corridor_upper_strike.max_val(k0 + T::from_f64(1e-8));
-    let integrate_otm_strip = |a: T, b: T| -> T {
-        let mut total = T::zero();
-        let integrate = |lo: T, hi: T, is_put: bool| -> T {
-            if hi.val() <= lo.val() {
-                return T::zero();
-            }
-            let mid = (lo + hi) / T::from_f64(2.0);
-            let half = (hi - lo) / T::from_f64(2.0);
-            let mut acc = T::zero();
-            for n in 0..16 {
-                let k = mid + half * T::from_f64(X[n]);
-                let lk = (f / k).ln();
-                let log_kf = -lk;
-                let smile = (s.atm_vol + s.atm_skew * log_kf + s.smile_curvature * log_kf * log_kf)
-                    .max_val(T::from_f64(1e-6));
-                let vsqrt = smile * sqrt_t;
-                let d1 = (lk + T::from_f64(0.5) * vsqrt * vsqrt) / vsqrt;
-                let d2 = d1 - vsqrt;
-                let q = if is_put {
-                    k * (-d2).norm_cdf() - f * (-d1).norm_cdf()
-                } else {
-                    f * d1.norm_cdf() - k * d2.norm_cdf()
-                };
-                acc += T::from_f64(W[n]) * q / (k * k);
-            }
-            acc * half
-        };
-        let f_hi = b.min_val(f);
-        total += integrate(a, f_hi, true);
-        total += integrate(f.max_val(a), b, false);
-        total * T::from_f64(2.0) / t
+    let f = s.forward;
+    let t = s.maturity;
+    let vol = s.atm_vol;
+    let strip = crate::forward_and_varswap::VarianceStrip {
+        atm: vol,
+        skew: s.atm_skew,
+        curvature: s.smile_curvature,
+        t,
+        flat_wings: true,
     };
-    let corridor_var = integrate_otm_strip(k0, k1);
-    let full_var = integrate_otm_strip(f * T::from_f64(0.25), f * T::from_f64(2.5));
-    let d2_at = |k: T| {
-        let lk = (f / k).ln();
-        let log_kf = -lk;
-        let sv = (s.atm_vol + s.atm_skew * log_kf + s.smile_curvature * log_kf * log_kf)
-            .max_val(T::from_f64(1e-6));
-        (lk - T::from_f64(0.5) * sv * sv * t) / (sv * sqrt_t)
-    };
-    let d2_lo = d2_at(k0);
-    let d2_hi = d2_at(k1);
-    let occ = (d2_lo.norm_cdf() - d2_hi.norm_cdf())
-        .max_val(T::zero())
-        .min_val(T::one());
+    let (lo, hi) = (s.corridor_lower_strike, s.corridor_upper_strike);
+    let full_var = strip.full();
+    let corridor_var = strip.variance(f, lo, hi);
+    let occ = strip.terminal_probability(f, lo, hi);
+    let uplift = full_var - vol * vol;
     let corr = (vol * vol * t) / (s.sampling_steps_n.max(1) as f64) * 0.5;
     GatheralDemeterfiCorridorVarianceSkewReport {
         full_variance_swap_strike_var: full_var,
-        full_variance_swap_fair_vol: full_var.sqrt(),
+        full_variance_swap_fair_vol: if full_var.val() == 0. {
+            vol
+        } else {
+            full_var.sqrt()
+        },
         smile_convexity_uplift_var: uplift,
         corridor_variance_swap_strike_var: corridor_var,
         corridor_occupancy_probability: occ,

@@ -8,6 +8,85 @@
 use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
 use ql_dml::*;
 
+#[test]
+fn lognormal_scores_and_digital_greeks_keep_original_spot_units() {
+    let sigma = 0.01;
+    let rate = 0.5 * sigma * sigma;
+    for spot in [1.0, 1e155] {
+        let (_, delta, gamma) =
+            black_scholes_digital_call_analytical(spot, spot, rate, 0.0, sigma, 1.0).unwrap();
+        // Zero log drift at the money gives S Δ = −S² Γ = DF ϕ(0) / σ.
+        let scaled = (-rate).exp() / (sigma * std::f64::consts::TAU.sqrt());
+        assert!((delta * spot / scaled - 1.0).abs() < 1e-14);
+        assert!((gamma * spot * spot / scaled + 1.0).abs() < 1e-14);
+        for terminal in [spot, 1e-200] {
+            let (g, h) = black_scholes_terminal_scores(
+                &[spot],
+                &[terminal],
+                rate,
+                &[0.0],
+                &[sigma],
+                &[vec![1.0]],
+                1.0,
+            )
+            .unwrap();
+            let u = (terminal.ln() - spot.ln()) / (sigma * sigma);
+            let second = u * u - u - 1.0 / (sigma * sigma);
+            assert!((g[0] * spot - u).abs() < 1e-14 * (1.0 + u.abs()));
+            assert!((h[0][0] * spot * spot / second - 1.0).abs() < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn twin_net_uses_distinct_initializer_rows_across_large_layers() {
+    let make = || SecondOrderTwinNet::new(1, vec![10_001, 1], SmoothActivation::Tanh, 12).unwrap();
+    let model = make();
+    // Both layers have the same Xavier multiplier, so a stream collision is visible.
+    assert_ne!(model.weights[0][10_000][0], model.weights[1][0][0]);
+    assert_eq!(model.flatten_parameters(), make().flatten_parameters());
+    let rng = ql_math::PhiloxRng::new(12);
+    let scale = (2.0_f64 / 10_002.0).sqrt();
+    assert_eq!(model.weights[0][0][0], scale * rng.normal4(0, 0)[0]);
+    assert_eq!(model.weights[1][0][0], scale * rng.normal4(10_000, 0)[0]);
+    #[cfg(target_pointer_width = "64")]
+    {
+        // Check the counter bound without allocating any oversized buffers.
+        let mut oversized = model;
+        oversized.hidden_dims = vec![4 * (u32::MAX as usize + 1) + 1];
+        assert_eq!(oversized.num_parameters(), 0);
+    }
+}
+
+#[test]
+fn twin_net_physical_gamma_and_its_loss_agree_across_units() {
+    let mut net = SecondOrderTwinNet::new(1, vec![1], SmoothActivation::Tanh, 12).unwrap();
+    net.set_parameters_from_slice(&[1.0, 0.5, 1.0, 0.0])
+        .unwrap();
+    let t = 0.5_f64.tanh();
+    let curvature = -2.0 * t * (1.0 - t * t);
+    for (x, y, w) in [(1e-200, 1e-300, 1e-200), (1e200, 1e300, 1e200)] {
+        net.x_std[0] = x;
+        net.y_std = y;
+        let (_, _, gamma) = net.predict_value_delta_gamma(&[0.0]).unwrap();
+        assert!((gamma[0][0] / (curvature * (y / x) / x) - 1.0).abs() < 1e-14);
+        let (loss, gradient) = net
+            .compute_loss_and_gradients(
+                &[vec![0.0]],
+                &[0.0],
+                &[vec![0.0]],
+                &[vec![vec![0.0]]],
+                0.0,
+                0.0,
+                w,
+                0.0,
+            )
+            .unwrap();
+        assert!((loss - curvature * curvature).abs() < 1e-14);
+        assert!((gradient[2] - 2.0 * loss).abs() < 1e-14);
+    }
+}
+
 fn geometric_basket_digital_analytical_3d(
     spot: &[f64; 3],
     strike: f64,
@@ -86,6 +165,50 @@ fn terminal_scores_use_independent_state_and_shock_draws_across_64_assets() {
                 assert!((ds.delta_labels[i][j] - paired).abs() < 1e-12);
             }
         }
+    }
+}
+
+#[test]
+fn variance_reduction_is_independent_of_label_units() {
+    let mut ds = generate_terminal_lrm_dataset(&independent_bachelier(1)).unwrap();
+    for scale in [1e-200, 1e-20, 1., 1e200] {
+        ds.delta_labels = vec![vec![scale], vec![-scale]];
+        ds.uncontrolled_delta_labels = vec![vec![2. * scale], vec![-2. * scale]];
+        assert!((ds.delta_variance_reduction_ratios()[0] - 4.).abs() < 1e-13);
+    }
+    // The sample variance is representable even though the sum of squares overflows.
+    ds.delta_labels = vec![vec![1e154], vec![-1e154], vec![1e154], vec![-1e154]];
+    assert!((ds.delta_label_variance()[0] / 1e308 - 4. / 3.).abs() < 1e-14);
+}
+
+#[test]
+fn odd_antithetic_loo_omits_both_pairs_for_each_state() {
+    // At-the-money Bachelier call. Each state includes two pairs of shocks.
+    let mut spec = independent_bachelier(1);
+    spec.spot_upper = vec![0.];
+    spec.payoff = DiscontinuousPayoffKind::VanillaCall { strike: 0. };
+    spec.n_samples = 5;
+    let ds = generate_terminal_lrm_dataset(&spec).unwrap();
+    let rng = ql_math::PhiloxRng::new(spec.seed);
+    let observations: Vec<_> = (0..5)
+        .map(|p| {
+            let a = rng.normal4(p, 16)[0];
+            let b = rng.normal4(p, 32)[0];
+            let (qa, qb) = (a * a - 1., b * b - 1.);
+            ((qa + qb) / 2., (a.abs() * qa + b.abs() * qb) / 4.)
+        })
+        .collect();
+    for (i, &(score, raw)) in observations.iter().enumerate() {
+        let mut num = 0.;
+        let mut den = 0.;
+        for (j, &(q, g)) in observations.iter().enumerate() {
+            if i != j {
+                num += q * g;
+                den += q * q;
+            }
+        }
+        let expected = raw - score * num / den;
+        assert!((ds.gamma_labels[i][0][0] - expected).abs() < 1e-13);
     }
 }
 
@@ -1162,4 +1285,646 @@ fn gamma_diff_evaluate_basis_jet2_validates_scaling_outputs_and_rolls_back_tape(
     if let Some(mut t) = guard.stop() {
         t.clear();
     }
+}
+
+#[test]
+fn quadratic_regressors_are_independent_of_the_state_unit() {
+    for scale in [1., 1e-16, 1e-140, 1e150, 1e154] {
+        let x = [vec![-scale], vec![0.], vec![scale]];
+        let y = [1., 0., 1.];
+        let d = [vec![-2. / scale], vec![0.], vec![2. / scale]];
+        let g = vec![vec![vec![2. / scale / scale]]; 3];
+        let first = DiffPolynomialRegressor::fit(&x, &y, &d, 2, 1., 0.);
+        assert!((first.predict_value(&[scale]) - 1.).abs() < 1e-13);
+        assert!((first.predict_gradient(&[scale])[0] * scale - 2.).abs() < 1e-13);
+        for basis in [
+            PolynomialBasisKind::Chebyshev,
+            PolynomialBasisKind::Monomial,
+            PolynomialBasisKind::Hermite,
+        ] {
+            let config = GammaDiffPolynomialConfig {
+                basis,
+                degree: 2,
+                ridge: 0.,
+                ..Default::default()
+            };
+            let second = GammaDiffPolynomialRegressor::fit(&x, &y, &d, &g, &config).unwrap();
+            let (value, delta, gamma) = second.predict_value_delta_gamma(&[scale]).unwrap();
+            assert!((value - 1.).abs() < 1e-13);
+            assert!((delta[0] * scale - 2.).abs() < 1e-13);
+            assert!((gamma[0][0] * scale * scale - 2.).abs() < 1e-13);
+        }
+    }
+}
+
+#[test]
+fn terminal_antithetic_scores_use_sampled_innovations_at_short_expiry() {
+    let mut spec = MultiAssetTerminalSpec {
+        law: TerminalDiffusionLaw::Bachelier,
+        spot_lower: vec![100.],
+        spot_upper: vec![100.],
+        div_yields: vec![0.02],
+        vols: vec![1e-4],
+        rate: 0.,
+        maturity: 1. / 8760.,
+        correlation: vec![vec![1.]],
+        payoff: DiscontinuousPayoffKind::DigitalCall { strike: 1. },
+        n_samples: 8,
+        antithetic_subpaths: true,
+        seed: 42,
+    };
+    for law in [
+        TerminalDiffusionLaw::BlackScholes,
+        TerminalDiffusionLaw::Bachelier,
+    ] {
+        spec.law = law;
+        let digital = generate_terminal_lrm_dataset(&spec).unwrap();
+        assert!(digital.delta_labels.iter().all(|d| d[0] == 0.));
+        assert!(digital.gamma_labels.iter().all(|q| q[0][0] == 0.));
+    }
+    spec.payoff = DiscontinuousPayoffKind::VanillaCall { strike: 0. };
+    let call = generate_terminal_lrm_dataset(&spec).unwrap();
+    let rng = ql_math::PhiloxRng::new(spec.seed);
+    for (i, label) in call.delta_labels.iter().enumerate() {
+        let z = |offset| rng.normal4(i as u64, offset)[0];
+        let expected = 0.5 * (z(16).powi(2) + z(32).powi(2));
+        assert!(
+            (label[0] - expected).abs() < 3e-8,
+            "{label:?} vs {expected}"
+        );
+        assert!(call.gamma_labels[i][0][0].abs() < 1e-8);
+    }
+}
+
+#[test]
+fn spatial_control_is_independent_of_state_units() {
+    let scores: Vec<_> = (0..24).map(|i| if i % 2 == 0 { 1. } else { -1. }).collect();
+    let payoffs: Vec<_> = (0..24).map(|i| i as f64 / 24.).collect();
+    let fit = |scale| {
+        let states: Vec<_> = payoffs.iter().map(|&v| vec![v * scale]).collect();
+        loo_spatial_cv_1d(&states, &payoffs, &scores, true)
+    };
+    let reference = fit(1.);
+    for scale in [1e-10, 1e-200, 1e200] {
+        for (x, y) in fit(scale).iter().zip(&reference) {
+            assert!((x - y).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn spatial_loo_excludes_each_score_from_the_ridge_as_well_as_the_fit() {
+    // Seventeen samples exercise the odd final row and a five-feature basis.
+    let states: Vec<_> = (-8..=8).map(|i| vec![f64::from(i)]).collect();
+    let payoff: Vec<_> = states.iter().map(|x| (x[0] * 0.8).cos()).collect();
+    let scores: Vec<_> = states.iter().map(|x| x[0] + 0.4).collect();
+    let design = nalgebra::DMatrix::from_fn(17, 5, |i, j| {
+        let u = states[i][0] / 24_f64.sqrt();
+        match j {
+            0 => 1.,
+            1 => (0.75 * u).tanh(),
+            _ => (1.8 * (u - (j as f64 - 3.))).tanh(),
+        }
+    });
+    let baseline = |omit: usize| {
+        let mut a = nalgebra::DMatrix::zeros(5, 5);
+        let mut b = nalgebra::DVector::zeros(5);
+        let mut sum = 0.;
+        for i in 0..17 {
+            if i != omit {
+                let w = scores[i].powi(2);
+                sum += w;
+                let x = design.row(i);
+                a += (x.transpose() * x) * w;
+                b += x.transpose() * (payoff[i] * w);
+            }
+        }
+        a += nalgebra::DMatrix::identity(5, 5) * (5e-4 * sum / 16.);
+        let beta = a.cholesky().unwrap().solve(&b);
+        (design.row(omit) * beta)[0]
+    };
+    for scale in [1., 1e-100, 1e100] {
+        let scaled: Vec<_> = scores.iter().map(|s| s * scale).collect();
+        let adjusted = loo_spatial_cv_1d(&states, &payoff, &scaled, true);
+        for i in 0..17 {
+            let b = payoff[i] - adjusted[i] / scaled[i];
+            assert!(
+                (b - baseline(i)).abs() < 1e-10,
+                "held-out state {i}, scale {scale}: {b} vs {}",
+                baseline(i)
+            );
+        }
+    }
+    for held_out in [2e3, 1e200] {
+        let mut dominant = scores.clone();
+        dominant[5] = held_out;
+        let adjusted = loo_spatial_cv_1d(&states, &payoff, &dominant, true);
+        assert!((payoff[5] - adjusted[5] / held_out - baseline(5)).abs() < 1e-10);
+    }
+    assert_eq!(loo_scalar_cv_1d(&[2., 3.], &[1e200, -1.]), [-1e200, -1.]);
+    for scale in [1e-200, 1., 1e200] {
+        let y = loo_scalar_cv_1d(&[2., 3.], &[scale, -scale]);
+        assert_eq!(y, [-scale, -scale]);
+    }
+}
+
+#[test]
+fn euler_discrete_likelihood_scores_cover_drift_and_scale_sensitivities() {
+    // Two multiplicative Euler steps, each X' = X * (m + v Z).
+    let mut spec = EulerDiscontinuousSpec {
+        model: EulerDiffusionModel::Cev {
+            rate: 0.2,
+            div_yield: 0.03,
+            sigma0: 0.2,
+            cev_exponent: 1.,
+        },
+        mode: DiscontinuousScoreMode::MalliavinEulerLrm,
+        spot_lower: 100.,
+        spot_upper: 100.,
+        payoff: DiscontinuousPayoffKind::VanillaCall { strike: 0. },
+        maturity: 1.,
+        n_steps: 2,
+        localization_power: 0.,
+        n_samples: 5,
+        seed: 912,
+    };
+    let mall = generate_euler_discontinuous_dataset(&spec).unwrap();
+    spec.mode = DiscontinuousScoreMode::HybridPwLr;
+    let hybrid = generate_euler_discontinuous_dataset(&spec).unwrap();
+    let rng = ql_math::PhiloxRng::new(spec.seed);
+    let m = 1. + (0.2 - 0.03) / 2.;
+    let v = 0.2 * 0.5_f64.sqrt();
+    for i in 0..spec.n_samples {
+        let [z1, z2, ..] = rng.normal4(i as u64, 16);
+        let score = |z: f64| (m / v + z) * z - 1.;
+        let (w1, w2) = (score(z1), score(z2));
+        let g = 100. * (m + v * z1) * (m + v * z2) * (-0.2_f64).exp();
+        assert!((mall.payoffs[i] - g).abs() < 1e-12);
+        assert!((mall.uncontrolled_delta_labels[i][0] - g * (w1 + w2) / 200.).abs() < 1e-12);
+        assert!((mall.uncontrolled_gamma_labels[i][0][0] - g * w1 * (w2 - 1.) / 1e4).abs() < 1e-12);
+        assert!((hybrid.naive_pathwise_delta_labels[i][0] - g / 100.).abs() < 1e-12);
+        assert!((hybrid.uncontrolled_delta_labels[i][0] - g * w2 / 100.).abs() < 1e-12);
+        let q2 = w2 * w2 - w2 - (m / v + 2. * z2) * (m / v + z2);
+        assert!((hybrid.uncontrolled_gamma_labels[i][0][0] - g * q2 / 1e4).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn checked_discontinuous_inputs_reject_invalid_shapes_and_nonfinite_results() {
+    let states = vec![vec![1.]; 17];
+    let hess = vec![vec![vec![1.]]; 17];
+    let mut bad = states.clone();
+    bad[15].clear();
+    assert!(apply_loo_control_variate_2nd_order(&bad, &[1.; 17], &hess, true).is_err());
+    assert!(apply_loo_control_variate_2nd_order(&states, &[f64::NAN; 17], &hess, true).is_err());
+    let mut bad_hess = hess.clone();
+    bad_hess[2][0][0] = f64::INFINITY;
+    assert!(apply_loo_control_variate_2nd_order(&states, &[1.; 17], &bad_hess, false).is_err());
+    assert!(
+        black_scholes_terminal_scores(&[1.], &[2.], 0., &[0.], &[1e-200], &[vec![1.]], 1.).is_err()
+    );
+    assert!(bachelier_terminal_scores(&[1.], &[2.], &[0.], &[1e-200], &[vec![1.]], 1.).is_err());
+    let mut spec = independent_bachelier(1);
+    spec.vols[0] = 1e-200;
+    assert!(generate_terminal_lrm_dataset(&spec).is_err());
+}
+
+#[test]
+fn saturated_activation_jets_match_ad_through_third_order() {
+    for (act, x) in [
+        (SmoothActivation::Tanh, -20.),
+        (SmoothActivation::Tanh, 20.),
+        (SmoothActivation::Softplus, 40.),
+        (SmoothActivation::Silu, 40.),
+    ] {
+        let (value, slope, curvature) = act.eval_jet2_generic(Dual2::<1>::variable(x, 0));
+        let (_, d1, d2, d3) = act.eval_jet3(x);
+        assert!(d2 != 0. && d3 != 0., "{act:?} at {x}");
+        for (lhs, rhs) in [
+            (d1, value.d1[0]),
+            (d2, value.d2[0][0]),
+            (d2, slope.d1[0]),
+            (d3, slope.d2[0][0]),
+            (d3, curvature.d1[0]),
+        ] {
+            assert!(
+                (lhs - rhs).abs() <= 1e-12 * lhs.abs(),
+                "{act:?}: {lhs} vs {rhs}"
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_twin_net_validates_architecture_before_mutating_or_recording() {
+    let net = SecondOrderTwinNet::new(1, vec![2], SmoothActivation::Tanh, 101).unwrap();
+    let theta = net.flatten_parameters();
+    let loss = |net: &SecondOrderTwinNet, target| {
+        net.compute_loss_and_gradients(
+            &[vec![1.]],
+            &[target],
+            &[vec![2.]],
+            &[vec![vec![1.]]],
+            1.,
+            1.,
+            1.,
+            0.,
+        )
+    };
+    assert!(loss(&net, 1.).is_ok());
+    assert!(loss(&net, f64::NAN).is_err());
+    assert!(loss(&net, f64::MAX).is_err());
+    let mut bad = net.clone();
+    bad.weights[0][0].push(4.);
+    let before = bad.clone();
+    assert!(bad.set_parameters_from_slice(&theta).is_err());
+    assert_eq!(bad, before);
+    bad.weights[0].clear();
+    assert!(loss(&bad, 1.).is_err());
+    assert!(bad.predict_value_delta_gamma(&[1.]).is_err());
+    let mut scaled = net;
+    scaled.x_std[0] = -1.;
+    assert!(scaled.predict_value_delta_gamma(&[1.]).is_err());
+    assert!(SecondOrderTwinNet::new(usize::MAX, vec![1], SmoothActivation::Tanh, 101).is_err());
+}
+
+#[test]
+fn twin_net_distinguishes_flat_claims_from_equal_values_at_payoff_roots() {
+    let cfg = SecondOrderTwinNetConfig {
+        hidden_dims: vec![8, 8],
+        ..Default::default()
+    };
+    let flat = SecondOrderTwinNet::fit(
+        &[vec![1.], vec![1.]],
+        &[3., 3.],
+        &[vec![0.], vec![0.]],
+        &[vec![vec![0.]], vec![vec![0.]]],
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(
+        flat.predict_value_delta_gamma(&[1.]).unwrap(),
+        (3., vec![0.], vec![vec![0.]])
+    );
+
+    // Both observed payoffs of V = cash (x² − 1) vanish, but both Greeks carry information.
+    for cash in [1., 1e3] {
+        let fit = SecondOrderTwinNet::fit(
+            &[vec![-1.], vec![1.]],
+            &[0., 0.],
+            &[vec![-2. * cash], vec![2. * cash]],
+            &[vec![vec![2. * cash]], vec![vec![2. * cash]]],
+            &cfg,
+        )
+        .unwrap();
+        let (price, delta, gamma) = fit.predict_value_delta_gamma(&[1.]).unwrap();
+        assert!((price / cash).abs() < 0.01);
+        assert!((delta[0] / cash - 2.).abs() < 0.05);
+        assert!((gamma[0][0] / cash - 2.).abs() < 0.05);
+    }
+}
+
+#[test]
+fn twin_net_ridge_preserves_finite_penalties_and_gradients() {
+    let mut net = SecondOrderTwinNet::new(1, vec![1], SmoothActivation::Tanh, 0).unwrap();
+    for (bias, ridge) in [(1e200, 0.), (1e200, 1e-300), (1e-200, 1e308)] {
+        net.set_parameters_from_slice(&[0., 0., 0., bias]).unwrap();
+        let (loss, gradient) = net
+            .compute_loss_and_gradients(
+                &[vec![0.]],
+                &[bias],
+                &[vec![0.]],
+                &[vec![vec![0.]]],
+                1.,
+                1.,
+                1.,
+                ridge,
+            )
+            .unwrap();
+        assert_eq!(loss, bias * ridge * bias);
+        assert_eq!(gradient, [0., 0., 0., 2. * (ridge * bias)]);
+    }
+}
+
+#[test]
+fn twin_net_own_cross_gamma_labels_have_zero_loss_and_gradient() {
+    let mut net = SecondOrderTwinNet::new(2, vec![4, 3], SmoothActivation::Silu, 0).unwrap();
+    net.x_std = vec![6.4, 4.9];
+    net.y_std = 1e16;
+    let x = vec![1.7, -0.5];
+    let (price, delta, gamma) = net.predict_value_delta_gamma(&x).unwrap();
+    let (loss, gradient) = net
+        .compute_loss_and_gradients(&[x], &[price], &[delta], &[gamma], 1., 1., 1., 0.)
+        .unwrap();
+    assert_eq!(loss, 0.);
+    assert!(gradient.iter().all(|&g| g == 0.));
+}
+
+#[test]
+fn second_order_training_preserves_independent_state_and_cash_units() {
+    // The same surface V(a,b) = a² + a + 2b² + ab/4 in different quote units.
+    let data = |sx: f64, sy: f64| {
+        let (mut x, mut y, mut delta, mut gamma) = (vec![], vec![], vec![], vec![]);
+        for a in [-1., 0., 1.] {
+            for b in [-1., 0., 1.] {
+                x.push(vec![sx * a, b]);
+                y.push(sy * (a * a + a + 2. * b * b + 0.25 * a * b));
+                delta.push(vec![
+                    sy * (2. * a + 1. + 0.25 * b) / sx,
+                    sy * (4. * b + 0.25 * a),
+                ]);
+                let cross = 0.25 * sy / sx;
+                gamma.push(vec![vec![2. * sy / sx / sx, cross], vec![cross, 4. * sy]]);
+            }
+        }
+        (x, y, delta, gamma)
+    };
+    let cfg = SecondOrderTwinNetConfig {
+        hidden_dims: vec![5, 3],
+        epochs: 8,
+        batch_size: 4,
+        ..Default::default()
+    };
+    let (x, y, delta, gamma) = data(1., 1.);
+    let reference = SecondOrderTwinNet::fit(&x, &y, &delta, &gamma, &cfg).unwrap();
+    for (sx, sy, shift) in [
+        (1e-4, 1., 0.),
+        (1e8, 1., 0.),
+        (1. / 1024., 1., 1e12),
+        (1e-180, 1e-200, 0.),
+        (1e180, 1e200, 0.),
+    ] {
+        let (mut x, y, delta, gamma) = data(sx, sy);
+        for state in &mut x {
+            state[0] += shift;
+        }
+        let net = SecondOrderTwinNet::fit(&x, &y, &delta, &gamma, &cfg).unwrap();
+        for (u, v) in net
+            .flatten_parameters()
+            .iter()
+            .zip(reference.flatten_parameters())
+        {
+            assert!((u - v).abs() < 1e-12, "state {sx}, cash {sy}, {u} vs {v}");
+        }
+        for basis in [
+            PolynomialBasisKind::Chebyshev,
+            PolynomialBasisKind::Monomial,
+            PolynomialBasisKind::Hermite,
+        ] {
+            let model = GammaDiffPolynomialRegressor::fit(
+                &x,
+                &y,
+                &delta,
+                &gamma,
+                &GammaDiffPolynomialConfig {
+                    basis,
+                    degree: 2,
+                    ridge: 0.,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let (v, d, g) = model.predict_value_delta_gamma(&[shift + sx, 1.]).unwrap();
+            for (actual, expected) in [
+                (v / sy, 4.25),
+                (d[0] * sx / sy, 3.25),
+                (d[1] / sy, 4.25),
+                (g[0][0] * sx * sx / sy, 2.),
+                (g[1][0] * sx / sy, 0.25),
+                (g[1][1] / sy, 4.),
+            ] {
+                assert!(
+                    (actual - expected).abs() < 1e-12,
+                    "{basis:?}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gamma_polynomial_fit_keeps_finite_cash_and_derivative_targets() {
+    let cfg = GammaDiffPolynomialConfig {
+        degree: 1,
+        ridge: 0.,
+        ..Default::default()
+    };
+    for cash in [1e-300, 1e308] {
+        for (y, d, expected) in [
+            ([cash, cash], 0., 1.),
+            ([-cash, cash], cash, 1.),
+            ([0., 0.], cash, 0.5),
+        ] {
+            let fit = GammaDiffPolynomialRegressor::fit(
+                &[vec![-1.], vec![1.]],
+                &y,
+                &[vec![d], vec![d]],
+                &[vec![vec![0.]], vec![vec![0.]]],
+                &cfg,
+            )
+            .unwrap();
+            let (v, delta, _) = fit.predict_value_delta_gamma(&[1.]).unwrap();
+            assert!((v / cash - expected).abs() < 1e-13);
+            assert!((delta[0] / cash - if d == 0. { 0. } else { expected }).abs() < 1e-13);
+        }
+    }
+    // At repeated states the intercept and the slope are independent.
+    for (cash, slope) in [(1e308, 1e-300), (1e-200, 1e200)] {
+        let fit = GammaDiffPolynomialRegressor::fit(
+            &[vec![1.], vec![1.]],
+            &[cash; 2],
+            &[vec![slope], vec![slope]],
+            &[vec![vec![0.]], vec![vec![0.]]],
+            &cfg,
+        )
+        .unwrap();
+        let (v, d, _) = fit.predict_value_delta_gamma(&[1.]).unwrap();
+        assert!((v / cash - 1.).abs() < 1e-13);
+        assert!((d[0] / slope - 1.).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn balanced_and_physical_fits_match_their_distinct_loss_weights() {
+    let x = [vec![-2.], vec![2.]];
+    let y = [-1., 1.];
+    let delta = [vec![1.], vec![3.]];
+    let gamma = [vec![vec![0.]], vec![vec![0.]]];
+    // Delta RMS² = 5, while zero Gamma labels use the unit floor (sx⁴ = 16).
+    for (balance, w1, w2) in [(false, 1., 1.), (true, 0.2, 16.)] {
+        let cfg = SecondOrderTwinNetConfig {
+            hidden_dims: vec![2],
+            epochs: 1,
+            w_gamma: 1.,
+            balance_label_scales: balance,
+            ..Default::default()
+        };
+        let mut initial =
+            SecondOrderTwinNet::new(1, cfg.hidden_dims.clone(), cfg.activation, cfg.seed).unwrap();
+        initial.x_std[0] = 2.;
+        let (loss, grad) = initial
+            .compute_loss_and_gradients(&x, &y, &delta, &gamma, 1., w1, w2, cfg.ridge)
+            .unwrap();
+        assert!(loss.is_finite() && grad.iter().copied().fold(0., f64::hypot) < 10.);
+        let fit = SecondOrderTwinNet::fit(&x, &y, &delta, &gamma, &cfg).unwrap();
+        for ((start, end), g) in initial
+            .flatten_parameters()
+            .iter()
+            .zip(fit.flatten_parameters())
+            .zip(grad)
+        {
+            let expected = start - cfg.learning_rate * g / (g.abs() + 1e-8);
+            assert!((end - expected).abs() < 1e-13);
+        }
+
+        // The slope minimizes (2b-1)² + q E[(b-Delta)²] + (2b)², q = 1 or 4.
+        for weight in [1., 1e-300, 1e308] {
+            let config = GammaDiffPolynomialConfig {
+                degree: 1,
+                w_value: weight,
+                w_delta: weight,
+                w_gamma: 0.,
+                ridge: weight,
+                scale_weights_by_domain: balance,
+                ..Default::default()
+            };
+            let poly = GammaDiffPolynomialRegressor::fit(&x, &y, &delta, &gamma, &config).unwrap();
+            let slope = poly.predict_value_delta_gamma(&[0.]).unwrap().1[0];
+            assert!((slope - if balance { 5. / 6. } else { 4. / 9. }).abs() < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn twin_net_restores_parameters_scored_on_the_full_sample() {
+    let x = [vec![-1.], vec![1.]];
+    let y = [-1., 1.];
+    let delta = [vec![1.], vec![1.]];
+    let gamma = [vec![vec![0.]], vec![vec![0.]]];
+    // At a fixed rate the first five epochs are identical for either budget.
+    // Initial parameters and every completed epoch are eligible checkpoints.
+    for (batch_size, lr) in [(0, 0.5), (1, 0.3)] {
+        let cfg = SecondOrderTwinNetConfig {
+            hidden_dims: vec![2],
+            batch_size,
+            learning_rate: lr,
+            min_learning_rate: lr,
+            ..Default::default()
+        };
+        let initial =
+            SecondOrderTwinNet::new(1, cfg.hidden_dims.clone(), cfg.activation, cfg.seed).unwrap();
+        let loss = |net: &SecondOrderTwinNet| {
+            net.compute_loss_and_gradients(
+                &x,
+                &y,
+                &delta,
+                &gamma,
+                cfg.w_value,
+                cfg.w_delta,
+                cfg.w_gamma,
+                cfg.ridge,
+            )
+            .unwrap()
+            .0
+        };
+        let train = |epochs| {
+            loss(
+                &SecondOrderTwinNet::fit(
+                    &x,
+                    &y,
+                    &delta,
+                    &gamma,
+                    &SecondOrderTwinNetConfig {
+                        epochs,
+                        ..cfg.clone()
+                    },
+                )
+                .unwrap(),
+            )
+        };
+        let short = train(5);
+        assert!(short <= loss(&initial));
+        assert!(train(10) <= short);
+    }
+}
+
+#[test]
+fn one_epoch_twin_net_uses_the_initial_learning_rate() {
+    let cfg = SecondOrderTwinNetConfig {
+        epochs: 1,
+        hidden_dims: vec![2],
+        min_learning_rate: 0.,
+        ..Default::default()
+    };
+    let initial =
+        SecondOrderTwinNet::new(1, cfg.hidden_dims.clone(), cfg.activation, cfg.seed).unwrap();
+    let fit = |config: &SecondOrderTwinNetConfig| {
+        SecondOrderTwinNet::fit(
+            &[vec![-1.], vec![1.]],
+            &[-1., 1.],
+            &[vec![1.], vec![1.]],
+            &[vec![vec![0.]], vec![vec![0.]]],
+            config,
+        )
+        .unwrap()
+        .flatten_parameters()
+    };
+    assert_ne!(fit(&cfg), initial.flatten_parameters());
+    // Large, finite gradients still have a direction when their squares overflow.
+    let clipped = |weight| {
+        fit(&SecondOrderTwinNetConfig {
+            w_value: weight,
+            w_delta: 0.,
+            w_gamma: 0.,
+            ridge: 0.,
+            ..cfg.clone()
+        })
+    };
+    let large = clipped(1e200);
+    assert_ne!(large, initial.flatten_parameters());
+    for (a, b) in clipped(1e6).iter().zip(large) {
+        assert!((a - b).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn heston_hybrid_extends_the_positive_terminal_spot_limit_to_nonpositive_strikes() {
+    let mut spec = EulerDiscontinuousSpec {
+        model: EulerDiffusionModel::EulerHeston {
+            rate: 0.02,
+            div_yield: 0.,
+            v0: 0.04,
+            kappa: 2.,
+            theta: 0.04,
+            xi: 0.1,
+            rho: -0.5,
+        },
+        mode: DiscontinuousScoreMode::HybridPwLr,
+        spot_lower: 100.,
+        spot_upper: 100.,
+        maturity: 1.,
+        n_steps: 2,
+        n_samples: 3,
+        payoff: DiscontinuousPayoffKind::DigitalCall { strike: -1. },
+        localization_power: 0.,
+        seed: 70,
+    };
+    let calls = generate_euler_discontinuous_dataset(&spec).unwrap();
+    assert_eq!(calls.payoffs, vec![(-0.02_f64).exp(); 3]);
+    assert!(
+        calls
+            .uncontrolled_gamma_labels
+            .iter()
+            .any(|g| g[0][0] != 0.)
+    );
+    spec.payoff = DiscontinuousPayoffKind::DigitalPut { strike: -1. };
+    assert_eq!(
+        generate_euler_discontinuous_dataset(&spec).unwrap().payoffs,
+        vec![0.; 3]
+    );
+    spec.n_steps = usize::MAX;
+    assert!(generate_euler_discontinuous_dataset(&spec).is_err());
+    spec.n_steps = 2;
+    spec.n_samples = usize::MAX;
+    assert!(generate_euler_discontinuous_dataset(&spec).is_err());
 }

@@ -40,6 +40,39 @@ fn trade(b: Basis, own: Income, cut: Option<Date>) -> (ProjectedAssetSwap, Arc<R
         idx,
     )
 }
+
+#[test]
+fn ibor_stub_reference_uses_the_schedule_roll_before_payment_adjustment() {
+    let dt = |m, d| Date::from_ymd(2025, m, d).unwrap();
+    let sched = Schedule {
+        dates: [dt(4, 30), dt(6, 30), dt(9, 30)].into_iter().collect(),
+        is_regular: [false, true].into_iter().collect(),
+        convention: BusinessDayConvention::Preceding,
+        end_of_month: false,
+        calendar: Arc::new(BitsetCalendar::target()),
+    };
+    let swap = ProjectedAssetSwap::from_schedule(
+        &sched,
+        AssetSwapTerms {
+            index: Arc::new(RateIndex::euribor(Period::Months(3)).unwrap()),
+            float_tenor: Period::Months(3),
+            float_clock: DC::ActActIsma,
+            coupon_convention: Default::default(),
+            side: Side::PayBond,
+            basis: Basis::Par,
+            income: Income::Scheduled,
+            break_date: None,
+        },
+    )
+    .unwrap();
+    let ql_rates::AssetSwapFundingLeg::Ibor(leg) = swap.funding_leg() else {
+        unreachable!()
+    };
+    // Sunday 30 March rolls back to Friday 28 March. The 61-day
+    // short first period sits in a 94-day reference quarter.
+    assert_eq!(leg[0].accrual_fraction(), 0.25 * 61. / 94.);
+    assert_eq!(leg[1].accrual_fraction(), 0.25);
+}
 fn root<T: Real>(f: Fair<T>) -> T {
     if let Fair::Value(x) = f {
         x
@@ -425,6 +458,37 @@ fn overnight_daily_spread_reprices_the_positive_product_including_its_root_jet()
         )
         .unwrap();
     assert!(fixed.floating_leg_bps.val > 0. && root(fixed.fair_spread).val < 0.);
+
+    // Keep the daily product and its inverse in the geared currency units.
+    src.face = 1e300;
+    src.dates[1].kind = Kind::Principal {
+        face_repaid: src.face,
+    };
+    src.marks[1] = J::from_value(src.face);
+    for gearing in [f64::from_bits(1), -f64::from_bits(1)] {
+        let ratio = src.face * gearing / (n * g);
+        src.marks[0] = J::from_value(amount(want) * ratio);
+        let v = sw
+            .price(
+                &mut src,
+                &m,
+                &zero,
+                &DC::Act365Fixed,
+                dates,
+                Quote {
+                    gearing: J::from_value(gearing),
+                    ..q
+                },
+                Invoice::NominalClean,
+            )
+            .unwrap();
+        assert!((v.npv.val / ratio - (amount(s0) - amount(want))).abs() < 1e-14);
+        assert!((v.npv.d1[1] / ratio - slope(s0)).abs() < 1e-14);
+        assert!(
+            (v.floating_leg_bps.val / ratio - (amount(s0 + 0.0001) - amount(s0))).abs() < 2e-16
+        );
+        assert!((root(v.fair_spread).val - want).abs() < 2e-14);
+    }
 }
 
 #[test]
@@ -1023,7 +1087,10 @@ fn failing_asset_swap_and_market_model_calls_preserve_arena_tape_length() {
             .is_err()
     );
     assert_eq!(path.time(), 0.0);
-    assert_eq!(path.forwards(), &fwds);
+    assert_eq!(path.forwards().len(), fwds.len());
+    for (now, original) in path.forwards().iter().zip(fwds) {
+        assert!(now.shares_recorded_node(&original));
+    }
     assert_eq!(TapeScope::with_active(|t| t.ops.len()), after_path);
 
     // Subsequent valid evaluation on the same tape remains uncorrupted.
@@ -1044,4 +1111,185 @@ fn failing_asset_swap_and_market_model_calls_preserve_arena_tape_length() {
     assert!(val.is_finite());
     assert!((grad[0] - 100.0).abs() < 1e-12);
     assert!((hess[0][1] - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn the_annual_funding_spread_is_applied_in_currency_before_rounding() {
+    type J = Dual<1>;
+    let face = 1e300;
+    for basis in [Basis::Par, Basis::Market] {
+        let (swap, index) = trade(basis, Income::Scheduled, None);
+        let mut bond = book::<J>(face);
+        bond.marks[0] = J::zero();
+        bond.marks[1] = J::zero();
+        let tiny = f64::from_bits(1);
+        for spread in [tiny, -tiny] {
+            let quote = Quote {
+                clean_price: J::from_value(100.),
+                spread: J::new(spread, 0),
+                gearing: J::zero(),
+                repayment: Rep::LastScheduled,
+            };
+            let v = pv(
+                &swap,
+                &index,
+                &mut bond,
+                quote,
+                Invoice::NominalClean,
+                SwapValuationDates::at(d(0)),
+            );
+            let ann = face * (14. / 360.);
+            assert!((v.npv.val / (ann * spread) - 1.).abs() < 1e-14, "{v:?}");
+            assert!((v.npv.d[0] / ann - 1.).abs() < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn signed_ibor_gearing_preserves_coupon_and_delta_on_a_large_principal() {
+    type J = Dual<1>;
+    let face = 1e300;
+    for basis in [Basis::Par, Basis::Market] {
+        let (swap, index) = trade(basis, Income::Scheduled, None);
+        let fixings = IndexFixings::empty(&index);
+        let forward = FlatForwardCurve::new(d(0), J::from_value(0.04));
+        let market = IndexMarket {
+            as_of: d(0),
+            history: &fixings,
+            policy: Default::default(),
+            forward: &forward,
+            curve_clock: &DC::Act365Fixed,
+        };
+        let discount = FlatForwardCurve::new(d(0), J::zero());
+        let mut bond = book::<J>(face);
+        bond.marks[..2].fill(J::zero());
+        let delta = face * 2. * (0.04_f64 * 7. / 365.).exp_m1();
+        for gearing in [f64::from_bits(1), -f64::from_bits(1)] {
+            let v = swap
+                .price(
+                    &mut bond,
+                    &market,
+                    &discount,
+                    &DC::Act365Fixed,
+                    SwapValuationDates::at(d(0)),
+                    Quote {
+                        gearing: J::new(gearing, 0),
+                        ..quote(J::from_value(100.), Rep::LastScheduled)
+                    },
+                    Invoice::NominalClean,
+                )
+                .unwrap();
+            assert!((v.npv.val / (gearing * delta) - 1.).abs() < 1e-13);
+            assert!((v.npv.d[0] / delta - 1.).abs() < 1e-13);
+        }
+    }
+}
+
+#[test]
+fn lagged_funding_coupon_after_principal_settlement_keeps_market_price_exposure() {
+    use ql_curves::SwapPayment;
+    use ql_rates::OvernightAssetSwapTerms;
+    let cal = Arc::new(BitsetCalendar::target());
+    let index = Arc::new(RateIndex::sofr());
+    let schedule = Schedule {
+        is_regular: [true].into_iter().collect(),
+        dates: [d(0), d(2)].into_iter().collect(),
+        convention: BusinessDayConvention::Following,
+        end_of_month: false,
+        calendar: cal.clone(),
+    };
+    let face = 1e300;
+    let mut bond = book(face);
+    bond.dates = vec![BondIncomeDate {
+        payment_date: d(2),
+        kind: Kind::Principal { face_repaid: face },
+    }];
+    bond.marks = vec![face];
+    for basis in [Basis::Market, Basis::Par] {
+        let swap = ProjectedAssetSwap::from_overnight_schedule(
+            &schedule,
+            OvernightAssetSwapTerms {
+                index: index.clone(),
+                tenor: Period::Days(2),
+                accrual_clock: DC::Act365Fixed,
+                convention: Default::default(),
+                payment: SwapPayment {
+                    calendar: &cal,
+                    lag_business_days: 2,
+                    convention: BusinessDayConvention::Following,
+                },
+                side: Side::PayBond,
+                basis,
+                income: Income::Scheduled,
+                break_date: None,
+            },
+        )
+        .unwrap();
+        let spread = f64::from_bits(1);
+        let v = pv(
+            &swap,
+            &index,
+            &mut bond,
+            Quote {
+                spread,
+                ..quote(100., Rep::LastScheduled)
+            },
+            Invoice::NominalClean,
+            SwapValuationDates::at(d(2)),
+        );
+        let expected = face * spread * 2. / 365.;
+        assert!((v.npv / expected - 1.).abs() < 1e-14);
+        assert_eq!((v.bond_leg_npv, v.floating_leg_npv), (0., v.npv));
+        assert_eq!(v.fair_final_cash, Fair::Unidentifiable);
+        assert_eq!(root(v.fair_spread), 0.);
+        if basis == Basis::Market {
+            assert!((v.clean_price_slope / (expected / 100.) - 1.).abs() < 1e-14);
+            assert_eq!(v.fair_clean_price, Fair::Inadmissible);
+        } else {
+            assert_eq!(v.clean_price_slope, 0.);
+            assert_eq!(v.fair_clean_price, Fair::Unidentifiable);
+        }
+    }
+}
+
+#[test]
+fn historical_rate_and_spread_net_before_currency_rounding() {
+    let flat = FlatForwardCurve::new(d(8), 0.);
+    for basis in [Basis::Par, Basis::Market] {
+        let (swap, index) = trade(basis, Income::Scheduled, None);
+        for (face, gearing, rate, spread) in [
+            (1e307, 1e6, 1., -1e6),
+            (100., 1e300, f64::from_bits(1), 0.),
+            (1e300, 1., f64::from_bits(1), 0.),
+        ] {
+            let history = IndexFixings::try_new(&index, vec![(d(0), rate), (d(7), rate)]).unwrap();
+            let market = IndexMarket {
+                as_of: d(8),
+                history: &history,
+                forward: &flat,
+                policy: Default::default(),
+                curve_clock: &DC::Act365Fixed,
+            };
+            let mut bond = book(face);
+            bond.marks[..2].fill(0.);
+            let v = swap
+                .price(
+                    &mut bond,
+                    &market,
+                    &flat,
+                    &DC::Act365Fixed,
+                    SwapValuationDates::at(d(8)),
+                    Quote {
+                        gearing,
+                        spread,
+                        ..quote(100., Rep::LastScheduled)
+                    },
+                    Invoice::NominalClean,
+                )
+                .unwrap();
+            let expected = face * (gearing * rate + spread) * (14. / 360.);
+            assert!((v.npv - expected).abs() <= 1e-13 * expected.abs());
+            assert_eq!(root(v.fair_spread), -gearing * rate);
+        }
+    }
 }

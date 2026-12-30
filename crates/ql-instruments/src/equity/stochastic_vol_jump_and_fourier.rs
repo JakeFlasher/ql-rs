@@ -2,7 +2,10 @@
 //! models (Heston, Bates, Merton, Kou, Fang-Oosterlee COS, Andersen QE, Variance Gamma).
 
 use crate::bond::InstrumentError;
+use ql_math::quadrature::{cos_put_vk_phasor_unscaled, cos_put_vk_zero_unscaled, gauss_legendre};
+use ql_models::{BatesParams, Complex, HestonParams, HestonQeMoments};
 use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CarrMadanHestonFourierOptionSpec {
@@ -32,31 +35,105 @@ pub struct CarrMadanHestonFourierOptionReport {
     pub heston_equivalent_bsm_implied_vol: f64,
 }
 
-fn carr_madan_c_mul((a, b): (f64, f64), (c, d): (f64, f64)) -> (f64, f64) {
-    (a * c - b * d, a * d + b * c)
+// Piecewise Gauss-Legendre with exactly the requested number of nodes.
+fn integrate(upper: f64, nodes: usize, f: impl Fn(f64) -> f64) -> f64 {
+    let order = nodes.min(32);
+    let panels = nodes / order;
+    let h = upper / panels as f64;
+    let mut sum = 0.;
+    for i in 0..panels {
+        let n = if i + 1 == panels {
+            order + nodes % order
+        } else {
+            order
+        };
+        let rule = gauss_legendre(n);
+        for (&x, &w) in rule.nodes().iter().zip(rule.weights()) {
+            sum += w * f((i as f64 + 0.5 * (1. + x)) * h);
+        }
+    }
+    sum * (0.5 * h)
 }
 
-fn carr_madan_c_div((a, b): (f64, f64), (c, d): (f64, f64)) -> (f64, f64) {
-    let den = c * c + d * d;
-    ((a * c + b * d) / den, (b * c - a * d) / den)
+// Time to the first pole of the Riccati solution at the real moment p>1.
+// Integrate 1/R(p,w) for w from zero to infinity (Keller-Ressel, §6.1).
+fn moment_horizon(h: &HestonParams<f64>, p: f64) -> f64 {
+    let chi = h.rho * h.sigma_v * p - h.kappa;
+    let disc = chi * chi - h.sigma_v * h.sigma_v * p * (p - 1.);
+    if disc < 0. {
+        let d = (-disc).sqrt();
+        2. * d.atan2(chi) / d
+    } else if chi <= 0. {
+        f64::INFINITY
+    } else if disc == 0. {
+        2. / chi
+    } else {
+        let d = disc.sqrt();
+        2. * (d / chi).atanh() / d
+    }
 }
 
-fn carr_madan_c_exp((a, b): (f64, f64)) -> (f64, f64) {
-    let ea = a.exp();
-    (ea * b.cos(), ea * b.sin())
+// The Black control cancels the shared residues, so the same integral
+// works on the positive Carr–Madan or the Lewis half-moment contour.
+fn fourier_call(
+    model: &BatesParams<f64>,
+    asset: f64,
+    cash: f64,
+    t: f64,
+    alpha: f64,
+    upper: f64,
+    n: usize,
+) -> Result<(f64, f64), InstrumentError> {
+    let h = &model.heston;
+    if alpha > 0. && t >= moment_horizon(h, alpha + 1.) {
+        return Err(InstrumentError::Valuation(
+            "Carr-Madan damping moment does not exist".into(),
+        ));
+    }
+    let mean = ql_math::ou_moments::mean_reverting_average(h.v0, h.theta, h.kappa * t);
+    let base = ql_vol::black76_undiscounted(asset, cash, mean.sqrt(), t, true);
+    let x = ql_math::scaled_math::log_ratio(asset, cash);
+    let integrand = |alpha: f64, u: f64| {
+        let z = Complex::new(u, -alpha - 1.);
+        let phi = if model.lambda == 0. {
+            h.char_func_unit_spot(z, 0., 0., t)
+        } else {
+            model.char_func_unit_spot(z, 0., 0., t)
+        };
+        let denom = Complex::new(alpha * (alpha + 1.) - u * u, (2. * alpha + 1.) * u);
+        let black = (denom * (0.5 * mean * t)).exp();
+        Complex::new(alpha * x, u * x).exp() * (phi - black) / denom
+    };
+    // Shift to Re(p)=1/2 to avoid enormous opposing moments. By the
+    // Cauchy–Riemann equations the correction at the finite cutoff U is
+    // integral Im(f(p+iU)) dp. The connector at zero has zero imaginary part.
+    let low = |end: f64, count: usize| {
+        integrate((end * 0.5).asinh(), count, |s| {
+            integrand(-0.5, 2. * s.sinh()).re * (2. * s.cosh())
+        })
+    };
+    let integral = if alpha > 0. {
+        // Resolve low frequencies on a sinh grid, then space the panels
+        // uniformly to resolve oscillations all the way to U.
+        let body = (n - 8) / 5;
+        low(16., body)
+            + integrate(upper - 16., n - 8 - body, |u| integrand(-0.5, 16. + u).re)
+            + integrate(alpha + 0.5, 8, |a| integrand(a - 0.5, upper).im)
+    } else {
+        low(upper, n)
+    };
+    let price = base + asset * (integral / PI);
+    if !price.is_finite() || price < (asset - cash).max(0.) || price > asset {
+        return Err(InstrumentError::Valuation(
+            "Fourier price violates the European bounds".into(),
+        ));
+    }
+    Ok((price, base))
 }
 
-fn carr_madan_c_ln((a, b): (f64, f64)) -> (f64, f64) {
-    (0.5 * (a * a + b * b).ln(), b.atan2(a))
-}
-
-fn carr_madan_c_sqrt((a, b): (f64, f64)) -> (f64, f64) {
-    let r = (a * a + b * b).sqrt();
-    let re = (0.5 * (r + a)).max(0.0).sqrt();
-    let im = (0.5 * (r - a)).max(0.0).sqrt().copysign(b);
-    (re, im)
-}
-
+/// Price the Black-controlled integral for the requested damping and cutoff.
+/// An exploded moment, out-of-bounds premium or unidentifiable implied
+/// volatility is an error. A finite cutoff still incurs truncation error.
 pub fn evaluate_carr_madan_heston_stochastic_vol_fourier_option(
     spec: &CarrMadanHestonFourierOptionSpec,
 ) -> Result<CarrMadanHestonFourierOptionReport, InstrumentError> {
@@ -94,104 +171,41 @@ pub fn evaluate_carr_madan_heston_stochastic_vol_fourier_option(
         ));
     }
 
-    let kappa = spec.mean_reversion_kappa;
-    let theta = spec.long_run_variance_theta;
-    let sigma = spec.vol_of_vol_sigma;
-    let rho = spec.spot_vol_correlation_rho;
-    let v0 = spec.initial_variance_v0;
+    let heston = HestonParams {
+        kappa: spec.mean_reversion_kappa,
+        theta: spec.long_run_variance_theta,
+        sigma_v: spec.vol_of_vol_sigma,
+        rho: spec.spot_vol_correlation_rho,
+        v0: spec.initial_variance_v0,
+    };
     let t = spec.expiry_years;
-    let r = spec.risk_free_rate;
-    let q = spec.dividend_yield;
-    let feller_variance_ratio = 2.0 * kappa * theta / (sigma * sigma);
+    let feller_variance_ratio = heston.feller_ratio();
     let expected_integrated_variance_per_year =
-        theta + (v0 - theta) * (1.0 - (-kappa * t).exp()) / (kappa * t);
-    let vol_bar = expected_integrated_variance_per_year.sqrt();
-    let bsm_call = |vol: f64| -> f64 {
-        let vt = vol * t.sqrt();
-        let d1 = ((spec.spot_price / spec.strike_price).ln() + (r - q + 0.5 * vol * vol) * t) / vt;
-        let d2 = d1 - vt;
-        (spec.spot_price * (-q * t).exp() * ql_math::norm_cdf(d1)
-            - spec.strike_price * (-r * t).exp() * ql_math::norm_cdf(d2))
-        .max(0.0)
+        ql_math::ou_moments::mean_reverting_average(heston.v0, heston.theta, heston.kappa * t);
+    let asset = spec.spot_price * (-spec.dividend_yield * t).exp();
+    let cash = spec.strike_price * (-spec.risk_free_rate * t).exp();
+    let pure = BatesParams {
+        heston,
+        lambda: 0.,
+        mu_j: 0.,
+        sigma_j: 0.,
     };
-    let constant_vol_bsm_call_benchmark = bsm_call(vol_bar);
-
-    let heston_char_fn = |z_re: f64, z_im: f64| -> (f64, f64) {
-        let iz = (-z_im, z_re);
-        let xi = (kappa - rho * sigma * iz.0, -rho * sigma * iz.1);
-        let z2_plus_iz = (z_re * z_re - z_im * z_im - z_im, 2.0 * z_re * z_im + z_re);
-        let d_arg = (
-            xi.0 * xi.0 - xi.1 * xi.1 + sigma * sigma * z2_plus_iz.0,
-            2.0 * xi.0 * xi.1 + sigma * sigma * z2_plus_iz.1,
-        );
-        let d = carr_madan_c_sqrt(d_arg);
-        let g = carr_madan_c_div((xi.0 - d.0, xi.1 - d.1), (xi.0 + d.0, xi.1 + d.1));
-        let exp_neg_dt = carr_madan_c_exp((-d.0 * t, -d.1 * t));
-        let g_exp = carr_madan_c_mul(g, exp_neg_dt);
-        let ln_ratio = carr_madan_c_ln(carr_madan_c_div(
-            (1.0 - g_exp.0, -g_exp.1),
-            (1.0 - g.0, -g.1),
-        ));
-        let xi_minus_d = (xi.0 - d.0, xi.1 - d.1);
-        let c_term_base = carr_madan_c_mul(((r - q) * t, 0.0), iz);
-        let c_term_variation = (
-            xi_minus_d.0 * t - 2.0 * ln_ratio.0,
-            xi_minus_d.1 * t - 2.0 * ln_ratio.1,
-        );
-        let c_term = (
-            c_term_base.0 + (kappa * theta / (sigma * sigma)) * c_term_variation.0,
-            c_term_base.1 + (kappa * theta / (sigma * sigma)) * c_term_variation.1,
-        );
-        let d_term = carr_madan_c_mul(
-            (v0 / (sigma * sigma), 0.0),
-            carr_madan_c_mul(
-                xi_minus_d,
-                carr_madan_c_div(
-                    (1.0 - exp_neg_dt.0, -exp_neg_dt.1),
-                    (1.0 - g_exp.0, -g_exp.1),
-                ),
-            ),
-        );
-        let x0 = spec.spot_price.ln();
-        let exponent = (
-            c_term.0 + d_term.0 + x0 * iz.0,
-            c_term.1 + d_term.1 + x0 * iz.1,
-        );
-        carr_madan_c_exp(exponent)
-    };
-
-    let du = spec.integration_upper_bound_u / spec.quadrature_steps as f64;
-    let alpha = spec.damping_alpha;
-    let k_log = spec.strike_price.ln();
-    let df_r = (-r * t).exp();
-    let mut sum = 0.0_f64;
-    for idx in 0..spec.quadrature_steps {
-        let v = (idx as f64 + 0.5) * du;
-        let phi = heston_char_fn(v, -(alpha + 1.0));
-        let denom = (alpha * alpha + alpha - v * v, (2.0 * alpha + 1.0) * v);
-        let psi = carr_madan_c_div((df_r * phi.0, df_r * phi.1), denom);
-        let phase = ((v * k_log).cos(), -(v * k_log).sin());
-        let integrand_re = phase.0 * psi.0 - phase.1 * psi.1;
-        sum += integrand_re * du;
-    }
-    let forward_intrinsic = spec.spot_price * (-q * t).exp() - spec.strike_price * df_r;
-    let carr_madan_heston_call_price =
-        (((-alpha * k_log).exp() / std::f64::consts::PI) * sum).max(forward_intrinsic.max(0.0));
-    let carr_madan_heston_put_price = (carr_madan_heston_call_price - forward_intrinsic).max(0.0);
+    let (carr_madan_heston_call_price, constant_vol_bsm_call_benchmark) = fourier_call(
+        &pure,
+        asset,
+        cash,
+        t,
+        spec.damping_alpha,
+        spec.integration_upper_bound_u,
+        spec.quadrature_steps,
+    )?;
+    let carr_madan_heston_put_price = carr_madan_heston_call_price - (asset - cash);
     let heston_minus_bsm_call_price_spread =
         carr_madan_heston_call_price - constant_vol_bsm_call_benchmark;
-
-    let mut implied_vol_lo = 0.005;
-    let mut implied_vol_hi = 3.0;
-    for _ in 0..50 {
-        let implied_vol_mid = 0.5 * (implied_vol_lo + implied_vol_hi);
-        if bsm_call(implied_vol_mid) < carr_madan_heston_call_price {
-            implied_vol_lo = implied_vol_mid;
-        } else {
-            implied_vol_hi = implied_vol_mid;
-        }
-    }
-    let heston_equivalent_bsm_implied_vol = 0.5 * (implied_vol_lo + implied_vol_hi);
+    let heston_equivalent_bsm_implied_vol =
+        ql_vol::implied_black_vol(asset, cash, t, carr_madan_heston_call_price, true).map_err(
+            |_| InstrumentError::Valuation("Heston premium has no finite Black volatility".into()),
+        )?;
     crate::checked_instrument_report!(
         CarrMadanHestonFourierOptionReport {
             feller_variance_ratio,
@@ -234,6 +248,8 @@ pub struct MertonPoissonJumpDiffusionOptionReport {
     pub truncation_poisson_probability_mass_captured: f64,
 }
 
+/// Includes counts 0 through `max_poisson_terms`. The two Poisson tails must
+/// each be worth at most 1e-10 of the larger discounted spot or strike.
 pub fn evaluate_merton_poisson_jump_diffusion_option(
     spec: &MertonPoissonJumpDiffusionOptionSpec,
 ) -> Result<MertonPoissonJumpDiffusionOptionReport, InstrumentError> {
@@ -263,49 +279,53 @@ pub fn evaluate_merton_poisson_jump_diffusion_option(
         ));
     }
 
-    let bsm_price = |r_eff: f64, sigma_eff: f64| -> f64 {
-        let vt = sigma_eff * spec.expiry_years.sqrt();
-        let d1 = ((spec.spot_price / spec.strike_price).ln()
-            + (r_eff - spec.dividend_yield + 0.5 * sigma_eff.powi(2)) * spec.expiry_years)
-            / vt;
-        let d2 = d1 - vt;
-        if spec.is_call {
-            (spec.spot_price
-                * (-spec.dividend_yield * spec.expiry_years).exp()
-                * ql_math::norm_cdf(d1)
-                - spec.strike_price * (-r_eff * spec.expiry_years).exp() * ql_math::norm_cdf(d2))
-            .max(0.0)
-        } else {
-            (spec.strike_price * (-r_eff * spec.expiry_years).exp() * ql_math::norm_cdf(-d2)
-                - spec.spot_price
-                    * (-spec.dividend_yield * spec.expiry_years).exp()
-                    * ql_math::norm_cdf(-d1))
-            .max(0.0)
-        }
+    let t = spec.expiry_years;
+    let bsm_price = |r_eff: f64, sigma_eff: f64| {
+        ql_vol::black_scholes_price(
+            spec.spot_price,
+            spec.strike_price,
+            sigma_eff,
+            t,
+            r_eff,
+            spec.dividend_yield,
+            spec.is_call,
+        )
     };
-
-    let expected_relative_jump_size_k =
-        (spec.log_jump_mean_mu_j + 0.5 * spec.log_jump_volatility_delta_j.powi(2)).exp() - 1.0;
-    let risk_neutral_modified_intensity_lambda_prime =
-        spec.jump_intensity_lambda * (1.0 + expected_relative_jump_size_k);
+    let jump_log = spec.log_jump_mean_mu_j + 0.5 * spec.log_jump_volatility_delta_j.powi(2);
+    let expected_relative_jump_size_k = jump_log.exp_m1();
+    let risk_neutral_modified_intensity_lambda_prime = spec.jump_intensity_lambda * jump_log.exp();
+    // A truncated call is bounded by the omitted asset leg at the share
+    // intensity. The corresponding put uses the cash intensity. Check both
+    // so the same input can support put-call parity.
+    let omitted = |lambda: f64| {
+        ql_math::try_incomplete_gamma_pq_f64((spec.max_poisson_terms + 1) as f64, lambda * t)
+            .map(|pair| pair.0)
+            .map_err(|_| InstrumentError::Valuation("invalid Merton tail probability".into()))
+    };
+    let share = spec.spot_price * (-spec.dividend_yield * t).exp();
+    let cash = spec.strike_price * (-spec.risk_free_rate * t).exp();
+    if (share * omitted(risk_neutral_modified_intensity_lambda_prime)?)
+        .max(cash * omitted(spec.jump_intensity_lambda)?)
+        > 1e-10 * share.max(cash)
+    {
+        return Err(InstrumentError::Valuation(
+            "Merton Poisson budget leaves a material price tail".into(),
+        ));
+    }
     let no_jump_bsm_baseline_price = bsm_price(spec.risk_free_rate, spec.diffusion_volatility);
     let mut merton_jump_diffusion_option_price = 0.0;
     let mut truncation_poisson_probability_mass_captured = 0.0;
-    let mut weight_n = 0.0;
+    let poisson_mean = risk_neutral_modified_intensity_lambda_prime * t;
+    let mut weight_n = (-poisson_mean).exp();
     for n in 0..=spec.max_poisson_terms {
-        if n == 0 {
-            weight_n = (-risk_neutral_modified_intensity_lambda_prime * spec.expiry_years).exp();
-        } else {
-            weight_n *=
-                (risk_neutral_modified_intensity_lambda_prime * spec.expiry_years) / (n as f64);
-        }
         let r_n = spec.risk_free_rate - spec.jump_intensity_lambda * expected_relative_jump_size_k
-            + ((n as f64) * (1.0 + expected_relative_jump_size_k).ln()) / spec.expiry_years;
+            + n as f64 * jump_log / t;
         let sigma_n = (spec.diffusion_volatility.powi(2)
-            + ((n as f64) * spec.log_jump_volatility_delta_j.powi(2)) / spec.expiry_years)
+            + n as f64 * spec.log_jump_volatility_delta_j.powi(2) / t)
             .sqrt();
         merton_jump_diffusion_option_price += weight_n * bsm_price(r_n, sigma_n);
         truncation_poisson_probability_mass_captured += weight_n;
+        weight_n *= poisson_mean / (n + 1) as f64;
     }
     let jump_tail_value_contribution =
         merton_jump_diffusion_option_price - no_jump_bsm_baseline_price;
@@ -358,6 +378,8 @@ pub struct BatesStochasticVolJumpOptionReport {
     pub bates_char_fn_imag_at_unit_freq: f64,
 }
 
+/// Price both models on the Lewis half-moment contour. This contour remains
+/// admissible even when the Heston variance process excludes higher moments.
 pub fn evaluate_bates_stochastic_vol_jump_diffusion_option(
     spec: &BatesStochasticVolJumpOptionSpec,
 ) -> Result<BatesStochasticVolJumpOptionReport, InstrumentError> {
@@ -397,147 +419,56 @@ pub fn evaluate_bates_stochastic_vol_jump_diffusion_option(
         ));
     }
 
-    let expected_relative_jump_size_k =
-        (spec.log_jump_mean_mu_j + 0.5 * spec.log_jump_volatility_delta_j.powi(2)).exp() - 1.0;
-    let kappa = spec.mean_reversion_kappa;
-    let theta = spec.long_run_variance_theta;
-    let xi = spec.vol_of_vol_xi;
-    let rho = spec.correlation_rho;
-    let v0 = spec.initial_variance_v0;
+    let heston = HestonParams {
+        kappa: spec.mean_reversion_kappa,
+        theta: spec.long_run_variance_theta,
+        sigma_v: spec.vol_of_vol_xi,
+        rho: spec.correlation_rho,
+        v0: spec.initial_variance_v0,
+    };
+    let model = BatesParams {
+        heston,
+        lambda: spec.jump_intensity_lambda,
+        mu_j: spec.log_jump_mean_mu_j,
+        sigma_j: spec.log_jump_volatility_delta_j,
+    };
+    let expected_relative_jump_size_k = (model.mu_j + 0.5 * model.sigma_j.powi(2)).exp_m1();
     let t = spec.expiry_years;
-    let r = spec.risk_free_rate;
-    let q = spec.dividend_yield;
-    let alpha = 1.5;
-    let k_log = spec.strike_price.ln();
-    let df_r = (-r * t).exp();
-    let forward_intrinsic = spec.spot_price * (-q * t).exp() - spec.strike_price * df_r;
-
-    // The existing Heston evaluator supplies the pure-SV baseline whenever
-    // its broader historical input domain accepts the Bates request.  The
-    // local fallback below keeps the Bates domain intentionally narrower in
-    // some dimensions (for example, shorter expiries and 32-point rules)
-    // without changing that public evaluator's validation contract.
-    let heston_spec = CarrMadanHestonFourierOptionSpec {
-        spot_price: spec.spot_price,
-        strike_price: spec.strike_price,
-        expiry_years: spec.expiry_years,
-        risk_free_rate: spec.risk_free_rate,
-        dividend_yield: spec.dividend_yield,
-        initial_variance_v0: spec.initial_variance_v0,
-        mean_reversion_kappa: spec.mean_reversion_kappa,
-        long_run_variance_theta: spec.long_run_variance_theta,
-        vol_of_vol_sigma: spec.vol_of_vol_xi,
-        spot_vol_correlation_rho: spec.correlation_rho,
-        damping_alpha: alpha,
-        integration_upper_bound_u: spec.integration_upper_bound,
-        quadrature_steps: spec.quadrature_steps,
-    };
-    let public_heston_report =
-        evaluate_carr_madan_heston_stochastic_vol_fourier_option(&heston_spec).ok();
-
-    let heston_char_fn = |z_re: f64, z_im: f64| -> (f64, f64) {
-        let iz = (-z_im, z_re);
-        let xi_complex = (kappa - rho * xi * iz.0, -rho * xi * iz.1);
-        let z2_plus_iz = (z_re * z_re - z_im * z_im - z_im, 2.0 * z_re * z_im + z_re);
-        let d_arg = (
-            xi_complex.0 * xi_complex.0 - xi_complex.1 * xi_complex.1 + xi * xi * z2_plus_iz.0,
-            2.0 * xi_complex.0 * xi_complex.1 + xi * xi * z2_plus_iz.1,
-        );
-        let d = carr_madan_c_sqrt(d_arg);
-        let g = carr_madan_c_div(
-            (xi_complex.0 - d.0, xi_complex.1 - d.1),
-            (xi_complex.0 + d.0, xi_complex.1 + d.1),
-        );
-        let exp_neg_dt = carr_madan_c_exp((-d.0 * t, -d.1 * t));
-        let g_exp = carr_madan_c_mul(g, exp_neg_dt);
-        let ln_ratio = carr_madan_c_ln(carr_madan_c_div(
-            (1.0 - g_exp.0, -g_exp.1),
-            (1.0 - g.0, -g.1),
-        ));
-        let xi_minus_d = (xi_complex.0 - d.0, xi_complex.1 - d.1);
-        let c_term_base = carr_madan_c_mul(((r - q) * t, 0.0), iz);
-        let c_term_variation = (
-            xi_minus_d.0 * t - 2.0 * ln_ratio.0,
-            xi_minus_d.1 * t - 2.0 * ln_ratio.1,
-        );
-        let c_term = (
-            c_term_base.0 + (kappa * theta / (xi * xi)) * c_term_variation.0,
-            c_term_base.1 + (kappa * theta / (xi * xi)) * c_term_variation.1,
-        );
-        let d_term = carr_madan_c_mul(
-            (v0 / (xi * xi), 0.0),
-            carr_madan_c_mul(
-                xi_minus_d,
-                carr_madan_c_div(
-                    (1.0 - exp_neg_dt.0, -exp_neg_dt.1),
-                    (1.0 - g_exp.0, -g_exp.1),
-                ),
-            ),
-        );
-        let x0 = spec.spot_price.ln();
-        let exponent = (
-            c_term.0 + d_term.0 + x0 * iz.0,
-            c_term.1 + d_term.1 + x0 * iz.1,
-        );
-        carr_madan_c_exp(exponent)
-    };
-
-    let bates_char_fn = |z_re: f64, z_im: f64, jump_lambda: f64| -> (f64, f64) {
-        let heston_phi = heston_char_fn(z_re, z_im);
-        let iz = (-z_im, z_re);
-        let z_squared = (z_re * z_re - z_im * z_im, 2.0 * z_re * z_im);
-        let jump_normal_exponent = (
-            spec.log_jump_mean_mu_j * iz.0
-                - 0.5 * spec.log_jump_volatility_delta_j.powi(2) * z_squared.0,
-            spec.log_jump_mean_mu_j * iz.1
-                - 0.5 * spec.log_jump_volatility_delta_j.powi(2) * z_squared.1,
-        );
-        let jump_normal_cf = carr_madan_c_exp(jump_normal_exponent);
-        let compensated_jump_exponent = (
-            jump_lambda * t * (jump_normal_cf.0 - 1.0 - expected_relative_jump_size_k * iz.0),
-            jump_lambda * t * (jump_normal_cf.1 - expected_relative_jump_size_k * iz.1),
-        );
-        carr_madan_c_mul(heston_phi, carr_madan_c_exp(compensated_jump_exponent))
-    };
-
-    let call_price_for_lambda = |jump_lambda: f64| -> f64 {
-        let du = spec.integration_upper_bound / spec.quadrature_steps as f64;
-        let mut sum = 0.0_f64;
-        for idx in 0..spec.quadrature_steps {
-            let v = (idx as f64 + 0.5) * du;
-            let phi = bates_char_fn(v, -(alpha + 1.0), jump_lambda);
-            let denom = (alpha * alpha + alpha - v * v, (2.0 * alpha + 1.0) * v);
-            let psi = carr_madan_c_div((df_r * phi.0, df_r * phi.1), denom);
-            let phase = ((v * k_log).cos(), -(v * k_log).sin());
-            let integrand_re = phase.0 * psi.0 - phase.1 * psi.1;
-            sum += integrand_re * du;
-        }
-        (((-alpha * k_log).exp() / std::f64::consts::PI) * sum).max(forward_intrinsic.max(0.0))
-    };
-
-    let pure_heston_call_price = public_heston_report
-        .map(|report| report.carr_madan_heston_call_price)
-        .unwrap_or_else(|| call_price_for_lambda(0.0));
-    let bates_call_price = call_price_for_lambda(spec.jump_intensity_lambda);
-    let option_from_call = |call_price: f64| -> f64 {
-        if spec.is_call {
-            call_price
+    let asset = spec.spot_price * (-spec.dividend_yield * t).exp();
+    let cash = spec.strike_price * (-spec.risk_free_rate * t).exp();
+    let price = |p: &BatesParams<f64>| -> Result<f64, InstrumentError> {
+        let (call, _) = fourier_call(
+            p,
+            asset,
+            cash,
+            t,
+            -0.5,
+            spec.integration_upper_bound,
+            spec.quadrature_steps,
+        )?;
+        Ok(if spec.is_call {
+            call
         } else {
-            (call_price - forward_intrinsic).max(0.0)
-        }
+            call - (asset - cash)
+        })
     };
-    let pure_heston_option_price = option_from_call(pure_heston_call_price);
-    let bates_svj_option_price = option_from_call(bates_call_price);
+    let pure_heston_option_price = price(&BatesParams {
+        lambda: 0.,
+        ..model
+    })?;
+    let bates_svj_option_price = price(&model)?;
     let jump_component_price_increment = bates_svj_option_price - pure_heston_option_price;
-    let bates_char_at_unit = bates_char_fn(1.0, 0.0, spec.jump_intensity_lambda);
+    let bates_char_at_unit =
+        model.char_func_unit_spot(Complex::one(), spec.risk_free_rate, spec.dividend_yield, t)
+            * Complex::new(0., spec.spot_price.ln()).exp();
     crate::checked_instrument_report!(
         BatesStochasticVolJumpOptionReport {
             expected_relative_jump_size_k,
             pure_heston_option_price,
             bates_svj_option_price,
             jump_component_price_increment,
-            bates_char_fn_real_at_unit_freq: bates_char_at_unit.0,
-            bates_char_fn_imag_at_unit_freq: bates_char_at_unit.1,
+            bates_char_fn_real_at_unit_freq: bates_char_at_unit.re,
+            bates_char_fn_imag_at_unit_freq: bates_char_at_unit.im,
         },
         err: InstrumentError::Valuation(
             "Bates stochastic-vol jump-diffusion option result is non-finite".into(),
@@ -611,7 +542,7 @@ pub fn evaluate_kou_double_exponential_jump_diffusion_option(
     let t = spec.expiry_years;
     let r = spec.risk_free_rate;
     let d = spec.dividend_yield;
-    let mean_relative_jump_size_zeta = (p * eta1) / (eta1 - 1.0) + (q * eta2) / (eta2 + 1.0) - 1.0;
+    let mean_relative_jump_size_zeta = p / (eta1 - 1.) - q / (eta2 + 1.);
     let risk_neutral_drift_rate =
         r - d - 0.5 * sigma * sigma - lambda * mean_relative_jump_size_zeta;
 
@@ -622,82 +553,44 @@ pub fn evaluate_kou_double_exponential_jump_diffusion_option(
     let log_return_skewness = c3 / c2.powf(1.5);
     let log_return_excess_kurtosis = c4 / (c2 * c2);
 
-    let phi_real_imag = |u: f64| {
-        let u_squared = u * u;
-        let real_exponent = -0.5 * sigma * sigma * u_squared * t
+    let asset = spec.spot_price * (-d * t).exp();
+    let cash = spec.strike_price * (-r * t).exp();
+    let pure_diffusion_bsm_price =
+        ql_vol::black76_undiscounted(asset, cash, sigma, t, spec.is_call);
+    let kou_option_price = if lambda == 0. {
+        pure_diffusion_bsm_price
+    } else {
+        // The half-moment contour is inside both jump moment bounds. A
+        // diffusion tail beyond nine standard deviations is negligible.
+        let x = ql_math::scaled_math::log_ratio(asset, cash);
+        let upper = 9. / (sigma * t.sqrt());
+        let phase = x.abs()
             + lambda
                 * t
-                * (p * eta1 * eta1 / (eta1 * eta1 + u_squared)
-                    + q * eta2 * eta2 / (eta2 * eta2 + u_squared)
-                    - 1.0);
-        let imaginary_exponent = u * risk_neutral_drift_rate * t
-            + lambda
-                * t
-                * u
-                * (p * eta1 / (eta1 * eta1 + u_squared) - q * eta2 / (eta2 * eta2 + u_squared));
-        (
-            real_exponent.exp() * imaginary_exponent.cos(),
-            real_exponent.exp() * imaginary_exponent.sin(),
-        )
+                * (mean_relative_jump_size_zeta.abs()
+                    + p * eta1 / (eta1 - 0.5).powi(2)
+                    + q * eta2 / (eta2 + 0.5).powi(2));
+        let panels = (upper * (phase / 5.).max(4.)).ceil() as usize;
+        let correction = integrate(upper, 8 * panels, |u| {
+            let z = Complex::new(0.5, u);
+            let jump = z * p / (Complex::from_real(eta1) - z)
+                - z * q / (z + eta2)
+                - z * mean_relative_jump_size_zeta;
+            let density = (-0.5 * sigma * sigma * t * (u * u + 0.25)).exp();
+            let phase = Complex::new(0., u * x).exp();
+            -(phase * ql_models::complex_expm1(jump * (lambda * t))).re * density / (u * u + 0.25)
+        });
+        let value = pure_diffusion_bsm_price + (asset * cash).sqrt() * correction / PI;
+        let bound = if spec.is_call { asset } else { cash };
+        // An independent mean-one multiplicative jump can only add value.
+        let tol = 1e-11 * asset.max(cash);
+        if !value.is_finite() || value < pure_diffusion_bsm_price - tol || value > bound + tol {
+            return Err(InstrumentError::Valuation(
+                "unresolved Kou Fourier integral".into(),
+            ));
+        }
+        value.max(pure_diffusion_bsm_price).min(bound)
     };
-    let psi_one_real_imag = |u: f64| {
-        let u_squared = u * u;
-        let eta1_shifted = eta1 - 1.0;
-        let eta2_shifted = eta2 + 1.0;
-        let real_exponent = (risk_neutral_drift_rate + 0.5 * sigma * sigma * (1.0 - u_squared)) * t
-            + lambda
-                * t
-                * (p * eta1 * eta1_shifted / (eta1_shifted * eta1_shifted + u_squared)
-                    + q * eta2 * eta2_shifted / (eta2_shifted * eta2_shifted + u_squared)
-                    - 1.0)
-            - (r - d) * t;
-        let imaginary_exponent = u * (risk_neutral_drift_rate + sigma * sigma) * t
-            + lambda
-                * t
-                * u
-                * (p * eta1 / (eta1_shifted * eta1_shifted + u_squared)
-                    - q * eta2 / (eta2_shifted * eta2_shifted + u_squared));
-        (
-            real_exponent.exp() * imaginary_exponent.cos(),
-            real_exponent.exp() * imaginary_exponent.sin(),
-        )
-    };
-
-    let log_moneyness = (spec.strike_price / spec.spot_price).ln();
-    let forward_price = spec.spot_price * ((r - d) * t).exp();
-    let discount_factor = (-r * t).exp();
-    let integration_upper_bound = (8.0 / (sigma * t.sqrt())).clamp(160.0, 2400.0);
-    let node_count_usize = ((integration_upper_bound * (3.0 + 1.5 * log_moneyness.abs())).ceil()
-        as usize)
-        .clamp(512, 2048);
-    let step = integration_upper_bound / (node_count_usize as f64);
-    let mut p_one_integral = 0.0;
-    let mut p_two_integral = 0.0;
-    for node in 0..node_count_usize {
-        let u = (node as f64 + 0.5) * step;
-        let phase_cos = (u * log_moneyness).cos();
-        let phase_sin = (u * log_moneyness).sin();
-        let (phi_one_real, phi_one_imag) = psi_one_real_imag(u);
-        let (phi_two_real, phi_two_imag) = phi_real_imag(u);
-        let rotated_one_imag = phi_one_imag * phase_cos - phi_one_real * phase_sin;
-        let rotated_two_imag = phi_two_imag * phase_cos - phi_two_real * phase_sin;
-        p_one_integral += rotated_one_imag / u;
-        p_two_integral += rotated_two_imag / u;
-    }
-    let p_one = (0.5 + p_one_integral * step / std::f64::consts::PI).clamp(0.0, 1.0);
-    let p_two = (0.5 + p_two_integral * step / std::f64::consts::PI).clamp(0.0, 1.0);
-    let call_price =
-        (discount_factor * (forward_price * p_one - spec.strike_price * p_two)).max(0.0);
-    let put_price = (call_price - discount_factor * (forward_price - spec.strike_price)).max(0.0);
-    let pure_diffusion_bsm_price = ql_vol::black76_price(
-        forward_price,
-        spec.strike_price,
-        sigma,
-        t,
-        discount_factor,
-        spec.is_call,
-    );
-    let kou_option_price = if spec.is_call { call_price } else { put_price };
     let jump_tail_value_adjustment = kou_option_price - pure_diffusion_bsm_price;
     crate::checked_instrument_report!(
         KouDoubleExponentialJumpOptionReport {
@@ -739,6 +632,32 @@ pub struct FangOosterleeCosOptionPricingReport {
     pub put_call_parity_residual: f64,
 }
 
+// Fang–Oosterlee (2008), eq. 25. Expand the bounded put and use
+// parity for calls to avoid cancellation between exponentially large terms.
+fn cosine_vanilla(
+    a: f64,
+    b: f64,
+    n: usize,
+    cash: f64,
+    asset: f64,
+    coefficient: impl Fn(f64) -> f64,
+) -> (f64, f64) {
+    let gap = asset - cash;
+    if a >= 0. || b <= 0. {
+        return (gap.max(0.), (-gap).max(0.));
+    }
+    let width = b - a;
+    let exp_m1 = a.exp_m1();
+    let mut sum = 0.5 * cos_put_vk_zero_unscaled(a, exp_m1);
+    for j in 1..n {
+        let u = j as f64 * PI / width;
+        let (sin, cos) = (-a * u).sin_cos();
+        sum += coefficient(u) * cos_put_vk_phasor_unscaled(exp_m1, u, cos, sin);
+    }
+    let put = (2. * cash * sum / width).clamp((-gap).max(0.), cash);
+    (put + gap, put)
+}
+
 pub fn evaluate_fang_oosterlee_cos_fourier_cosine_option(
     spec: &FangOosterleeCosOptionPricingSpec,
 ) -> Result<FangOosterleeCosOptionPricingReport, InstrumentError> {
@@ -773,42 +692,16 @@ pub fn evaluate_fang_oosterlee_cos_fourier_cosine_option(
     let df = (-r * t).exp();
     let c1 = x + (r - q - 0.5 * sigma * sigma) * t;
     let c2 = sigma * sigma * t;
-    let truncation_lower_bound_a = c1 - spec.truncation_cumulant_multiple_l * c2.sqrt();
-    let truncation_upper_bound_b = c1 + spec.truncation_cumulant_multiple_l * c2.sqrt();
-    let a = truncation_lower_bound_a.min(-0.5);
-    let b = truncation_upper_bound_b.max(0.5);
-    let width = b - a;
-
-    let chi = |index: usize, c: f64, d: f64| -> f64 {
-        let omega = index as f64 * std::f64::consts::PI / width;
-        let omega_squared = omega * omega;
-        ((omega * (d - a)).cos() * d.exp() - (omega * (c - a)).cos() * c.exp()
-            + omega * (omega * (d - a)).sin() * d.exp()
-            - omega * (omega * (c - a)).sin() * c.exp())
-            / (1.0 + omega_squared)
-    };
-    let psi = |index: usize, c: f64, d: f64| -> f64 {
-        let omega = index as f64 * std::f64::consts::PI / width;
-        if index == 0 {
-            d - c
-        } else {
-            ((omega * (d - a)).sin() - (omega * (c - a)).sin()) / omega
-        }
-    };
-
-    let mut call_sum = 0.0;
-    let mut put_sum = 0.0;
-    for index in 0..spec.cosine_series_terms_n {
-        let omega = index as f64 * std::f64::consts::PI / width;
-        let f_k = (-0.5 * sigma * sigma * omega * omega * t).exp() * (omega * (c1 - a)).cos();
-        let weight = if index == 0 { 0.5 } else { 1.0 };
-        let v_k_call = 2.0 / width * k * (chi(index, 0.0, b) - psi(index, 0.0, b));
-        let v_k_put = 2.0 / width * k * (-chi(index, a, 0.0) + psi(index, a, 0.0));
-        call_sum += weight * f_k * v_k_call;
-        put_sum += weight * f_k * v_k_put;
-    }
-    let cos_call = (df * call_sum).max(0.0);
-    let cos_put = (df * put_sum).max(0.0);
+    let a = c1 - spec.truncation_cumulant_multiple_l * c2.sqrt();
+    let b = c1 + spec.truncation_cumulant_multiple_l * c2.sqrt();
+    let (cos_call, cos_put) = cosine_vanilla(
+        a,
+        b,
+        spec.cosine_series_terms_n,
+        k * df,
+        spec.spot_price * (-q * t).exp(),
+        |u| (-0.5 * c2 * u * u).exp() * (u * (c1 - a)).cos(),
+    );
     let cos_series_option_price = if spec.is_call { cos_call } else { cos_put };
     let forward_price = spec.spot_price * ((r - q) * t).exp();
     let exact_black_scholes_price =
@@ -888,53 +781,46 @@ pub fn evaluate_andersen_qe_stochastic_variance_step(
     let xi = spec.vol_of_vol_xi;
     let dt = spec.step_years_dt;
     let rho = spec.spot_variance_correlation_rho;
-    let e_kappa = (-kappa * dt).exp();
-    let one_minus_e_kappa = -(-kappa * dt).exp_m1();
-    let conditional_mean_m = theta + (v - theta) * e_kappa;
-    let conditional_variance_s2 = v * xi * xi * e_kappa / kappa * one_minus_e_kappa
-        + theta * xi * xi / (2.0 * kappa) * one_minus_e_kappa.powi(2);
+    let (conditional_mean_m, variance, _) = HestonQeMoments::new(kappa, dt).evaluate(v, theta);
+    let conditional_variance_s2 = variance * xi * xi;
     let relative_dispersion_psi =
         conditional_variance_s2 / (conditional_mean_m * conditional_mean_m);
     let uses_quadratic_gaussian_branch = relative_dispersion_psi <= spec.critical_psi_threshold;
 
-    // With gamma_1 = gamma_2 = 0.5, these are the exact coefficients used by
-    // Andersen's martingale correction.  The safety caps keep the logarithm
-    // and denominators away from their moment bounds for adversarial inputs.
-    let k1 = 0.5 * dt * (kappa * rho / xi - 0.5) - rho / xi;
-    let k2 = 0.5 * dt * (kappa * rho / xi - 0.5) + rho / xi;
-    let drift_variance_term = k1 + 0.5 * dt * (1.0 - rho * rho);
-
-    let (next_variance_v_dt, martingale_corrected_drift_k0_star) = if uses_quadratic_gaussian_branch
-    {
-        let inv_psi = 1.0 / relative_dispersion_psi;
-        let b2 = 2.0 * inv_psi - 1.0 + (2.0 * inv_psi * (2.0 * inv_psi - 1.0)).sqrt();
-        let a = conditional_mean_m / (1.0 + b2);
-        let b = b2.sqrt();
-        let next_variance = a * (b + spec.standard_normal_draw_z_v).powi(2);
-        let a_safe = if k2 > 1e-12 { a.min(0.45 / k2) } else { a };
-        let denominator = 1.0 - 2.0 * k2 * a_safe;
-        let drift =
-            -(k2 * b2 * a_safe) / denominator + 0.5 * denominator.ln() - drift_variance_term * v;
-        (next_variance, drift)
+    // Equal endpoint weights. Integrating out the independent asset
+    // normal adds K3/2 and K4/2 to the start and end loadings.
+    let common = rho * dt * (0.5 * kappa / xi - 0.25 * rho);
+    let start = common - rho / xi;
+    let end = common + rho / xi;
+    let bad_moment = || InstrumentError::Valuation("Andersen QE-M moment does not exist".into());
+    let (next_variance_v_dt, log_mgf) = if uses_quadratic_gaussian_branch {
+        let root = (1. - 0.5 * relative_dispersion_psi).sqrt();
+        let a = conditional_mean_m * 0.5 * relative_dispersion_psi / (1. + root);
+        let b2 = conditional_mean_m * root;
+        let loading = 2. * end * a;
+        if loading >= 1. {
+            return Err(bad_moment());
+        }
+        let draw = b2.sqrt() + a.sqrt() * spec.standard_normal_draw_z_v;
+        (
+            draw * draw,
+            end * b2 / (1. - loading) - 0.5 * (-loading).ln_1p(),
+        )
     } else {
-        let p_atom = (relative_dispersion_psi - 1.0) / (relative_dispersion_psi + 1.0);
-        let beta = (1.0 - p_atom) / conditional_mean_m;
-        let u = ql_math::norm_cdf(spec.standard_normal_draw_z_v).clamp(1e-12, 1.0 - 1e-12);
-        let next_variance = if u <= p_atom {
-            0.0
+        let positive_mass = 2. / (1. + relative_dispersion_psi);
+        let beta = positive_mass / conditional_mean_m;
+        if end >= beta {
+            return Err(bad_moment());
+        }
+        let tail = ql_math::norm_cdf(-spec.standard_normal_draw_z_v);
+        let draw = if tail >= positive_mass {
+            0.
         } else {
-            ((1.0 - p_atom) / (1.0 - u)).ln() / beta
+            (positive_mass / tail).ln() / beta
         };
-        let beta_safe = if k2 > 0.0 {
-            beta.max(2.0 * k2 + 1e-6)
-        } else {
-            beta
-        };
-        let log_argument = p_atom + (beta_safe * (1.0 - p_atom)) / (beta_safe - k2);
-        let drift = -log_argument.ln() - drift_variance_term * v;
-        (next_variance, drift)
+        (draw, (positive_mass * end / (beta - end)).ln_1p())
     };
-
+    let martingale_corrected_drift_k0_star = -log_mgf - start * v;
     crate::checked_instrument_report!(
         AndersenQuadraticExponentialStepReport {
             conditional_mean_m,
@@ -976,7 +862,8 @@ pub struct VarianceGammaLevyOptionReport {
 }
 
 /// Price a European option under the pure-jump Variance-Gamma process with
-/// the Fang--Oosterlee Fourier-cosine expansion.
+/// the requested number of Fang–Oosterlee cosine terms. Convergence can be
+/// algebraic for a sharply peaked short-maturity law (small `T/nu`).
 pub fn evaluate_variance_gamma_levy_cos_option(
     spec: &VarianceGammaLevyOptionSpec,
 ) -> Result<VarianceGammaLevyOptionReport, InstrumentError> {
@@ -1014,7 +901,7 @@ pub fn evaluate_variance_gamma_levy_cos_option(
     let r = spec.risk_free_rate;
     let q = spec.dividend_yield;
     let x0 = (spec.spot_price / spec.strike_price).ln();
-    let omega = martingale_argument.ln() / nu;
+    let omega = (-(theta + 0.5 * sigma * sigma) * nu).ln_1p() / nu;
     let c1 = x0 + (r - q + omega + theta) * t;
     let c2 = (sigma * sigma + nu * theta * theta) * t;
     let c3 = (2.0 * theta.powi(3) * nu * nu + 3.0 * sigma * sigma * theta * nu) * t;
@@ -1026,52 +913,24 @@ pub fn evaluate_variance_gamma_levy_cos_option(
     let log_return_excess_kurtosis = c4 / (c2 * c2);
 
     let spread = 12.0 * (c2 + c4.sqrt()).sqrt();
-    let a = (c1 - spread).min(-0.8);
-    let b = (c1 + spread).max(0.8);
-    let width = b - a;
+    let a = c1 - spread;
+    let b = c1 + spread;
     let strike = spec.strike_price;
-    let chi = |index: usize, c: f64, d: f64| -> f64 {
-        let u = index as f64 * std::f64::consts::PI / width;
-        let u2 = u * u;
-        ((u * (d - a)).cos() * d.exp() - (u * (c - a)).cos() * c.exp()
-            + u * (u * (d - a)).sin() * d.exp()
-            - u * (u * (c - a)).sin() * c.exp())
-            / (1.0 + u2)
-    };
-    let psi = |index: usize, c: f64, d: f64| -> f64 {
-        let u = index as f64 * std::f64::consts::PI / width;
-        if index == 0 {
-            d - c
-        } else {
-            ((u * (d - a)).sin() - (u * (c - a)).sin()) / u
-        }
-    };
-
-    let mut call_sum = 0.0;
-    let mut put_sum = 0.0;
-    for index in 0..spec.cosine_series_terms_n {
-        let u = index as f64 * std::f64::consts::PI / width;
-        let alpha_u = 1.0 + 0.5 * sigma * sigma * nu * u * u;
-        let beta_u = -u * theta * nu;
-        let radius = (alpha_u * alpha_u + beta_u * beta_u).sqrt();
-        let phase = u * (x0 + (r - q + omega) * t - a) - (t / nu) * beta_u.atan2(alpha_u);
-        let f_k = radius.powf(-t / nu) * phase.cos();
-        let weight = if index == 0 { 0.5 } else { 1.0 };
-        let v_k_put = 2.0 / width * strike * (-chi(index, a, 0.0) + psi(index, a, 0.0));
-        put_sum += weight * f_k * v_k_put;
-        if b <= 8.0 {
-            let v_k_call = 2.0 / width * strike * (chi(index, 0.0, b) - psi(index, 0.0, b));
-            call_sum += weight * f_k * v_k_call;
-        }
-    }
     let df = (-r * t).exp();
-    let vg_put = (df * put_sum).max(0.0);
     let forward_price = spec.spot_price * ((r - q) * t).exp();
-    let vg_call = if b > 8.0 {
-        (vg_put + df * (forward_price - strike)).max(0.0)
-    } else {
-        (df * call_sum).max(0.0)
-    };
+    let (vg_call, vg_put) = cosine_vanilla(
+        a,
+        b,
+        spec.cosine_series_terms_n,
+        df * strike,
+        spec.spot_price * (-q * t).exp(),
+        |u| {
+            let re = 1. + 0.5 * sigma * sigma * nu * u * u;
+            let im = -u * theta * nu;
+            let phase = u * (x0 + (r - q + omega) * t - a) - (t / nu) * im.atan2(re);
+            re.hypot(im).powf(-t / nu) * phase.cos()
+        },
+    );
     let parity_residual = ((vg_call - vg_put) - df * (forward_price - strike)).abs();
     let (vg_cos_option_price, opposite_parity_option_price) = if spec.is_call {
         (vg_call, vg_put)

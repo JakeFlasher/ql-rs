@@ -670,3 +670,44 @@ fn lookback_shift_lockout_late_fixing_zero_vol_parity_and_tape_rollback() {
     let mut tape: ArenaTape = guard.stop().unwrap();
     tape.clear();
 }
+
+#[test]
+fn realized_daily_cap_and_its_risk_are_independent_of_the_external_spread() {
+    let index = Arc::new(RateIndex::sofr());
+    let first = d(7, 11);
+    let at = d(7, 12);
+    let c = OvernightCoupon::resolve(index.clone(), first, at, at, Dc::Act360, Default::default())
+        .unwrap();
+    let h = IndexFixings::try_new(&index, vec![(first, 0.09)]).unwrap();
+    let f = FlatForwardCurve::new(at, Jet::zero());
+    let m = IndexMarket {
+        as_of: at,
+        history: &h,
+        policy: Default::default(),
+        forward: &f,
+        curve_clock: &Dc::Act360,
+    };
+    let value = |s| {
+        price_local_rfr_midpoint(
+            &c,
+            &m,
+            360.,
+            Jet::from_value(-1.25),
+            Jet::variable(s, 1),
+            Strike::Cap(Jet::variable(0.03, 0)),
+            OptionletModel::Normal,
+            at,
+            &Dc::Act360,
+            |_, _| panic!("published"),
+        )
+        .unwrap()
+    };
+    let ordinary = value(0.);
+    let large = value(1e15);
+    near(ordinary.naked_amount.val, 0.075, 1e-16);
+    assert_eq!(
+        large.naked_amount.into_parts(),
+        ordinary.naked_amount.into_parts()
+    );
+    assert_eq!(large.naked_amount.d, [-1.25, 0.]);
+}

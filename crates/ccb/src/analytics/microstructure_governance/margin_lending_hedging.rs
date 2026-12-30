@@ -1,5 +1,6 @@
-use crate::analytics::common::all_finite;
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use crate::analytics::CbAnalyticsContext;
+use crate::analytics::common::{all_finite, cash_products, validated_bridge};
+use ql_ad::ScaledJetCoeff as Wide;
 use serde::{Deserialize, Serialize};
 
 /// Inputs for comparing direct stock borrowing, an OTC total-return swap, and
@@ -36,44 +37,48 @@ pub struct CbHedgingChannelComparisonReport {
     pub is_convertible_arbitrage_viable: bool,
 }
 
+// Each route costs exposure × (base + quantity × rate). Compare before
+// rounding the three costs or net returns. Equal costs keep caller order.
+fn hedge_channels(gross: f64, exposure: f64, routes: [[f64; 3]; 3]) -> ([f64; 3], [f64; 3], usize) {
+    let costs = routes
+        .map(|[base, qty, rate]| cash_products([[exposure, base, 1.], [exposure, qty, rate]]));
+    let net = routes.map(|[base, qty, rate]| {
+        cash_products([
+            [gross, 1., 1.],
+            [-exposure, base, 1.],
+            [-exposure, qty, rate],
+        ])
+    });
+    let mut best = 0;
+    for (i, &[base, qty, rate]) in routes.iter().enumerate().skip(1) {
+        let [b, q, r] = routes[best];
+        if cash_products([[base, 1.], [qty, rate], [-b, 1.], [-q, r]]) < 0. {
+            best = i;
+        }
+    }
+    (costs, net, best)
+}
+
 /// Compare deterministic net alpha across three practical delta-neutral
 /// hedging channels for a Chinese convertible-bond arbitrage trade.
 pub fn evaluate_cb_delta_hedge_channel_selection_and_net_arb_carry(
     spec: &CbHedgingChannelComparisonSpec,
 ) -> Result<CbHedgingChannelComparisonReport, crate::errors::CcbError> {
-    let valid = spec.cb_notional_million_yuan.is_finite()
-        && spec.cb_notional_million_yuan > 1.0
+    let valid = spec.cb_notional_million_yuan > 1.0
         && spec.cb_notional_million_yuan <= 5_000.0
-        && spec.cb_delta_hedge_ratio.is_finite()
         && spec.cb_delta_hedge_ratio > 0.10
         && spec.cb_delta_hedge_ratio <= 1.0
-        && spec
-            .expected_gross_gamma_scalping_and_coupon_alpha_rate
-            .is_finite()
         && spec.expected_gross_gamma_scalping_and_coupon_alpha_rate > 0.0
         && spec.expected_gross_gamma_scalping_and_coupon_alpha_rate <= 0.50
-        && spec.direct_stock_borrow_annual_fee_rate.is_finite()
         && (0.01..=0.30).contains(&spec.direct_stock_borrow_annual_fee_rate)
-        && spec.annual_expected_recall_events.is_finite()
         && (0.0..=20.0).contains(&spec.annual_expected_recall_events)
-        && spec.per_recall_execution_slippage_ratio.is_finite()
         && (0.0..=0.05).contains(&spec.per_recall_execution_slippage_ratio)
-        && spec.trs_total_return_swap_annual_spread_rate.is_finite()
         && (0.01..=0.30).contains(&spec.trs_total_return_swap_annual_spread_rate)
-        && spec.trs_margin_deposit_ratio.is_finite()
         && (0.10..=1.0).contains(&spec.trs_margin_deposit_ratio)
-        && spec.funding_opportunity_cost_rate.is_finite()
         && (0.0..=0.15).contains(&spec.funding_opportunity_cost_rate)
-        && spec
-            .index_futures_annualized_backwardation_drag_rate
-            .is_finite()
         && (-0.10..=0.30).contains(&spec.index_futures_annualized_backwardation_drag_rate)
-        && spec
-            .idiosyncratic_basis_tracking_error_annual_vol
-            .is_finite()
         && spec.idiosyncratic_basis_tracking_error_annual_vol > 0.0
         && spec.idiosyncratic_basis_tracking_error_annual_vol <= 0.60
-        && spec.risk_aversion_penalty_lambda.is_finite()
         && (0.0..=10.0).contains(&spec.risk_aversion_penalty_lambda);
     if !valid {
         return Err(crate::errors::CcbError::InvalidMarketData(
@@ -82,37 +87,43 @@ pub fn evaluate_cb_delta_hedge_channel_selection_and_net_arb_carry(
     }
 
     let h = spec.cb_delta_hedge_ratio;
-    let direct_borrow_all_in_annual_cost_rate = h
-        * (spec.direct_stock_borrow_annual_fee_rate
-            + spec.annual_expected_recall_events * spec.per_recall_execution_slippage_ratio);
-    let direct_borrow_net_annual_alpha_rate = spec
-        .expected_gross_gamma_scalping_and_coupon_alpha_rate
-        - direct_borrow_all_in_annual_cost_rate;
-    let trs_all_in_annual_cost_rate = h
-        * (spec.trs_total_return_swap_annual_spread_rate
-            + spec.trs_margin_deposit_ratio * spec.funding_opportunity_cost_rate);
-    let trs_net_annual_alpha_rate =
-        spec.expected_gross_gamma_scalping_and_coupon_alpha_rate - trs_all_in_annual_cost_rate;
-    let index_futures_basis_and_risk_penalty_rate = h * spec
-        .index_futures_annualized_backwardation_drag_rate
-        .max(0.0)
-        + 0.5
-            * spec.risk_aversion_penalty_lambda
-            * (h * spec.idiosyncratic_basis_tracking_error_annual_vol).powi(2);
-    let index_futures_risk_adjusted_net_alpha_rate = spec
-        .expected_gross_gamma_scalping_and_coupon_alpha_rate
-        - index_futures_basis_and_risk_penalty_rate;
-
-    let mut optimal_channel_code = 1_u8;
-    let mut optimal_channel_net_alpha_rate = direct_borrow_net_annual_alpha_rate;
-    if trs_net_annual_alpha_rate > optimal_channel_net_alpha_rate {
-        optimal_channel_code = 2_u8;
-        optimal_channel_net_alpha_rate = trs_net_annual_alpha_rate;
-    }
-    if index_futures_risk_adjusted_net_alpha_rate > optimal_channel_net_alpha_rate {
-        optimal_channel_code = 3_u8;
-        optimal_channel_net_alpha_rate = index_futures_risk_adjusted_net_alpha_rate;
-    }
+    let sigma = spec.idiosyncratic_basis_tracking_error_annual_vol;
+    // The common outer hedge ratio supplies the second power of h.
+    let risk_per_hedge = cash_products([[0.5, spec.risk_aversion_penalty_lambda, h, sigma, sigma]]);
+    let (costs, net, best) = hedge_channels(
+        spec.expected_gross_gamma_scalping_and_coupon_alpha_rate,
+        h,
+        [
+            [
+                spec.direct_stock_borrow_annual_fee_rate,
+                spec.annual_expected_recall_events,
+                spec.per_recall_execution_slippage_ratio,
+            ],
+            [
+                spec.trs_total_return_swap_annual_spread_rate,
+                spec.trs_margin_deposit_ratio,
+                spec.funding_opportunity_cost_rate,
+            ],
+            [
+                spec.index_futures_annualized_backwardation_drag_rate
+                    .max(0.),
+                1.,
+                risk_per_hedge,
+            ],
+        ],
+    );
+    let [
+        direct_borrow_all_in_annual_cost_rate,
+        trs_all_in_annual_cost_rate,
+        index_futures_basis_and_risk_penalty_rate,
+    ] = costs;
+    let [
+        direct_borrow_net_annual_alpha_rate,
+        trs_net_annual_alpha_rate,
+        index_futures_risk_adjusted_net_alpha_rate,
+    ] = net;
+    let optimal_channel_code = best as u8 + 1;
+    let optimal_channel_net_alpha_rate = net[best];
     let report = CbHedgingChannelComparisonReport {
         direct_borrow_all_in_annual_cost_rate,
         direct_borrow_net_annual_alpha_rate,
@@ -126,7 +137,7 @@ pub fn evaluate_cb_delta_hedge_channel_selection_and_net_arb_carry(
             * optimal_channel_net_alpha_rate,
         is_convertible_arbitrage_viable: optimal_channel_net_alpha_rate > 0.0,
     };
-    if [
+    if !all_finite(&[
         report.direct_borrow_all_in_annual_cost_rate,
         report.direct_borrow_net_annual_alpha_rate,
         report.trs_all_in_annual_cost_rate,
@@ -135,10 +146,7 @@ pub fn evaluate_cb_delta_hedge_channel_selection_and_net_arb_carry(
         report.index_futures_risk_adjusted_net_alpha_rate,
         report.optimal_channel_net_alpha_rate,
         report.optimal_expected_annual_net_profit_million_yuan,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "convertible-bond hedging channel result is non-finite".into(),
         ));
@@ -170,23 +178,16 @@ pub struct CbMarginShortMaintenanceStressReport {
     pub post_stress_maintenance_collateral_ratio: f64,
     pub is_margin_call_triggered: bool,
     pub required_cash_margin_top_up_million_yuan: f64,
+    /// Largest stock rally up to the 100% scenario ceiling the initial
+    /// book can absorb, excluding the separate CB compression shock.
+    /// Zero if the initial book already breaches the line.
     pub max_tolerable_stock_squeeze_return_before_margin_call: f64,
 }
 
 pub fn evaluate_cb_margin_short_collateral_maintenance_and_squeeze_stress(
     spec: &CbMarginShortMaintenanceStressSpec,
 ) -> Result<CbMarginShortMaintenanceStressReport, crate::errors::CcbError> {
-    let finite_domain = spec.cash_collateral_million_yuan.is_finite()
-        && spec.long_cb_market_value_million_yuan.is_finite()
-        && spec.short_stock_proceeds_locked_million_yuan.is_finite()
-        && spec.short_stock_market_liability_million_yuan.is_finite()
-        && spec.margin_loan_debt_million_yuan.is_finite()
-        && spec.cb_effective_delta.is_finite()
-        && spec.stress_stock_squeeze_rally_return.is_finite()
-        && spec.stress_cb_valuation_compression_drag_ratio.is_finite()
-        && spec.maintenance_margin_call_line_ratio.is_finite()
-        && spec.target_restoration_maintenance_ratio.is_finite()
-        && (0.0..=10_000.0).contains(&spec.cash_collateral_million_yuan)
+    let finite_domain = (0.0..=10_000.0).contains(&spec.cash_collateral_million_yuan)
         && spec.long_cb_market_value_million_yuan > 0.0
         && spec.long_cb_market_value_million_yuan <= 10_000.0
         && spec.short_stock_proceeds_locked_million_yuan > 0.0
@@ -206,43 +207,58 @@ pub fn evaluate_cb_margin_short_collateral_maintenance_and_squeeze_stress(
         ));
     }
 
-    let initial_total_collateral_assets_million_yuan = spec.cash_collateral_million_yuan
-        + spec.long_cb_market_value_million_yuan
-        + spec.short_stock_proceeds_locked_million_yuan;
-    let initial_total_margin_liabilities_million_yuan =
-        spec.short_stock_market_liability_million_yuan + spec.margin_loan_debt_million_yuan;
+    let cash = spec.cash_collateral_million_yuan;
+    let proceeds = spec.short_stock_proceeds_locked_million_yuan;
+    let debt = spec.margin_loan_debt_million_yuan;
+    let long = spec.long_cb_market_value_million_yuan;
+    let short = spec.short_stock_market_liability_million_yuan;
+    let delta = spec.cb_effective_delta;
+    let rally = spec.stress_stock_squeeze_rally_return;
+    let drag = spec.stress_cb_valuation_compression_drag_ratio;
+    let line = spec.maintenance_margin_call_line_ratio;
+    // Test signed collateral surplus before rounding the reported ratio.
+    // Exactly meeting the line does not trigger a restoration payment.
+    let surplus = |rate, squeeze, compression| {
+        cash_products([
+            [cash, 1., 1.],
+            [proceeds, 1., 1.],
+            [long, 1., 1.],
+            [long, delta, squeeze],
+            [-long, compression, 1.],
+            [-short, rate, 1.],
+            [-short, rate, squeeze],
+            [-debt, rate, 1.],
+        ])
+    };
+    let initial_total_collateral_assets_million_yuan = cash + long + proceeds;
+    let initial_total_margin_liabilities_million_yuan = short + debt;
     let initial_maintenance_collateral_ratio = initial_total_collateral_assets_million_yuan
         / initial_total_margin_liabilities_million_yuan;
-    let cb_stress_return = (spec.cb_effective_delta * spec.stress_stock_squeeze_rally_return
-        - spec.stress_cb_valuation_compression_drag_ratio)
-        .max(-0.50);
-    let post_stress_cb_market_value_million_yuan =
-        spec.long_cb_market_value_million_yuan * (1.0 + cb_stress_return);
-    let post_stress_short_stock_liability_million_yuan = spec
-        .short_stock_market_liability_million_yuan
-        * (1.0 + spec.stress_stock_squeeze_rally_return);
-    let post_stress_assets = spec.cash_collateral_million_yuan
-        + post_stress_cb_market_value_million_yuan
-        + spec.short_stock_proceeds_locked_million_yuan;
-    let post_stress_liabilities =
-        post_stress_short_stock_liability_million_yuan + spec.margin_loan_debt_million_yuan;
-    let post_stress_maintenance_collateral_ratio = post_stress_assets / post_stress_liabilities;
-    let is_margin_call_triggered =
-        post_stress_maintenance_collateral_ratio < spec.maintenance_margin_call_line_ratio;
-    let required_cash_margin_top_up_million_yuan = if is_margin_call_triggered {
-        (spec.target_restoration_maintenance_ratio * post_stress_liabilities - post_stress_assets)
-            .max(0.0)
+    let post_stress_cb_market_value_million_yuan = long * (1. + delta * rally - drag);
+    let post_stress_short_stock_liability_million_yuan = short * (1. + rally);
+    let post_stress_assets = cash + post_stress_cb_market_value_million_yuan + proceeds;
+    let post_stress_liabilities = post_stress_short_stock_liability_million_yuan + debt;
+    let stressed_surplus = surplus(line, rally, drag);
+    let post_stress_maintenance_collateral_ratio = if stressed_surplus == 0. {
+        line
     } else {
-        0.0
+        post_stress_assets / post_stress_liabilities
     };
-    let num = (initial_total_collateral_assets_million_yuan
-        - spec.maintenance_margin_call_line_ratio * initial_total_margin_liabilities_million_yuan)
-        .max(0.0);
-    let den = (spec.maintenance_margin_call_line_ratio
-        * spec.short_stock_market_liability_million_yuan
-        - spec.long_cb_market_value_million_yuan * spec.cb_effective_delta)
-        .max(1e-6);
-    let max_tolerable_stock_squeeze_return_before_margin_call = num / den;
+    let is_margin_call_triggered = stressed_surplus < 0.;
+    let required_cash_margin_top_up_million_yuan = if is_margin_call_triggered {
+        -surplus(spec.target_restoration_maintenance_ratio, rally, drag)
+    } else {
+        0.
+    };
+    let initial_excess = surplus(line, 0., 0.);
+    let erosion = cash_products([[line, short], [-long, delta]]);
+    let max_tolerable_stock_squeeze_return_before_margin_call = if initial_excess < 0. {
+        0.
+    } else if erosion <= initial_excess {
+        1.
+    } else {
+        initial_excess / erosion
+    };
     let report = CbMarginShortMaintenanceStressReport {
         initial_total_collateral_assets_million_yuan,
         initial_total_margin_liabilities_million_yuan,
@@ -298,19 +314,7 @@ pub struct CbShortSaleLendingRegimeSwitchReport {
 pub fn evaluate_cb_short_sale_lending_regime_switch_and_synthetic_short_cost(
     spec: &CbShortSaleLendingRegimeSwitchSpec,
 ) -> Result<CbShortSaleLendingRegimeSwitchReport, crate::errors::CcbError> {
-    let valid = [
-        spec.gross_cb_delta_arb_expected_return_bps,
-        spec.broker_securities_lending_fee_bps,
-        spec.short_margin_requirement_ratio,
-        spec.funding_opportunity_cost_bps,
-        spec.synthetic_option_put_call_parity_implied_borrow_bps,
-        spec.option_bid_ask_roll_cost_bps,
-        spec.index_futures_backwardation_drag_bps,
-        spec.idiosyncratic_basis_risk_penalty_bps,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (0.0..=5_000.0).contains(&spec.gross_cb_delta_arb_expected_return_bps)
+    let valid = (0.0..=5_000.0).contains(&spec.gross_cb_delta_arb_expected_return_bps)
         && (50.0..=3_000.0).contains(&spec.broker_securities_lending_fee_bps)
         && (0.50..=1.50).contains(&spec.short_margin_requirement_ratio)
         && (50.0..=1_000.0).contains(&spec.funding_opportunity_cost_bps)
@@ -326,29 +330,35 @@ pub fn evaluate_cb_short_sale_lending_regime_switch_and_synthetic_short_cost(
 
     let margin_capital_lockup_drag_bps =
         spec.short_margin_requirement_ratio * spec.funding_opportunity_cost_bps;
-    let all_in_direct_broker_short_cost_bps =
-        spec.broker_securities_lending_fee_bps + margin_capital_lockup_drag_bps;
-    let all_in_synthetic_option_short_cost_bps = spec
-        .synthetic_option_put_call_parity_implied_borrow_bps
-        + spec.option_bid_ask_roll_cost_bps;
-    let all_in_index_futures_beta_hedge_cost_bps =
-        spec.index_futures_backwardation_drag_bps.max(0.0)
-            + spec.idiosyncratic_basis_risk_penalty_bps;
-    let minimum_all_in_hedge_cost_bps = all_in_direct_broker_short_cost_bps
-        .min(all_in_synthetic_option_short_cost_bps)
-        .min(all_in_index_futures_beta_hedge_cost_bps);
-    let post_reform_net_cb_arb_spread_bps =
-        spec.gross_cb_delta_arb_expected_return_bps - minimum_all_in_hedge_cost_bps;
-    let optimal_hedge_channel_code = if all_in_direct_broker_short_cost_bps
-        <= all_in_synthetic_option_short_cost_bps
-        && all_in_direct_broker_short_cost_bps <= all_in_index_futures_beta_hedge_cost_bps
-    {
-        1
-    } else if all_in_synthetic_option_short_cost_bps <= all_in_index_futures_beta_hedge_cost_bps {
-        2
-    } else {
-        3
-    };
+    let (costs, net, best) = hedge_channels(
+        spec.gross_cb_delta_arb_expected_return_bps,
+        1.,
+        [
+            [
+                spec.broker_securities_lending_fee_bps,
+                spec.short_margin_requirement_ratio,
+                spec.funding_opportunity_cost_bps,
+            ],
+            [
+                spec.synthetic_option_put_call_parity_implied_borrow_bps,
+                1.,
+                spec.option_bid_ask_roll_cost_bps,
+            ],
+            [
+                spec.index_futures_backwardation_drag_bps.max(0.),
+                1.,
+                spec.idiosyncratic_basis_risk_penalty_bps,
+            ],
+        ],
+    );
+    let [
+        all_in_direct_broker_short_cost_bps,
+        all_in_synthetic_option_short_cost_bps,
+        all_in_index_futures_beta_hedge_cost_bps,
+    ] = costs;
+    let minimum_all_in_hedge_cost_bps = costs[best];
+    let post_reform_net_cb_arb_spread_bps = net[best];
+    let optimal_hedge_channel_code = best as u8 + 1;
     let report = CbShortSaleLendingRegimeSwitchReport {
         margin_capital_lockup_drag_bps,
         all_in_direct_broker_short_cost_bps,
@@ -401,8 +411,7 @@ impl CbMarginFinancingAndSecLendingRecallSpec {
         initial_short_sale_stock_price_yuan: f64,
         recall_buy_in_slippage_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             held_cb_par_million_yuan,
             current_cb_dirty_price_per_100: bridge.effective_dirty_price_per_100,
@@ -438,19 +447,7 @@ pub struct CbMarginFinancingAndSecLendingRecallReport {
 pub fn evaluate_cb_margin_financing_collateral_and_sec_lending_recall(
     spec: &CbMarginFinancingAndSecLendingRecallSpec,
 ) -> Result<CbMarginFinancingAndSecLendingRecallReport, crate::errors::CcbError> {
-    let finite_fields = [
-        spec.held_cb_par_million_yuan,
-        spec.current_cb_dirty_price_per_100,
-        spec.broker_cb_collateral_discount_factor,
-        spec.cash_margin_posted_million_yuan,
-        spec.margin_loan_balance_million_yuan,
-        spec.shorted_stock_shares_million,
-        spec.initial_short_sale_stock_price_yuan,
-        spec.current_stock_price_yuan,
-        spec.recall_buy_in_slippage_bps,
-    ];
-    let valid = all_finite(&finite_fields)
-        && (1.0..=10_000.0).contains(&spec.held_cb_par_million_yuan)
+    let valid = (1.0..=10_000.0).contains(&spec.held_cb_par_million_yuan)
         && (50.0..=300.0).contains(&spec.current_cb_dirty_price_per_100)
         && (0.10..=0.80).contains(&spec.broker_cb_collateral_discount_factor)
         && (0.0..=10_000.0).contains(&spec.cash_margin_posted_million_yuan)
@@ -465,30 +462,37 @@ pub fn evaluate_cb_margin_financing_collateral_and_sec_lending_recall(
         ));
     }
 
-    let cb_market_value =
-        spec.held_cb_par_million_yuan * (spec.current_cb_dirty_price_per_100 / 100.0);
+    let par = spec.held_cb_par_million_yuan;
+    let price = spec.current_cb_dirty_price_per_100;
+    let shares = spec.shorted_stock_shares_million;
+    let opening = spec.initial_short_sale_stock_price_yuan;
+    let spot = spec.current_stock_price_yuan;
+    let loan = spec.margin_loan_balance_million_yuan;
+    let cash = spec.cash_margin_posted_million_yuan;
+    let cb_market_value = cash_products([[par, price, 0.01]]);
     let effective_cb_margin_collateral_million_yuan =
         cb_market_value * spec.broker_cb_collateral_discount_factor;
-    let initial_short_proceeds =
-        spec.shorted_stock_shares_million * spec.initial_short_sale_stock_price_yuan;
-    let total_credit_account_assets_million_yuan =
-        spec.cash_margin_posted_million_yuan + cb_market_value + initial_short_proceeds;
-    let current_short_liability = spec.shorted_stock_shares_million * spec.current_stock_price_yuan;
-    let total_credit_account_liabilities_million_yuan =
-        spec.margin_loan_balance_million_yuan + current_short_liability;
+    let total_credit_account_assets_million_yuan = cash + cb_market_value + shares * opening;
+    let current_short_liability = shares * spot;
+    let total_credit_account_liabilities_million_yuan = loan + current_short_liability;
     let current_maintenance_guarantee_ratio =
         total_credit_account_assets_million_yuan / total_credit_account_liabilities_million_yuan;
-    let breaches_130pct_liquidation_line = current_maintenance_guarantee_ratio < 1.30;
-    let required_top_up_cash_to_140pct_million_yuan = (1.40
-        * total_credit_account_liabilities_million_yuan
-        - total_credit_account_assets_million_yuan)
-        .max(0.0);
+    let deficit = |line| {
+        cash_products([
+            [line, loan, 1.],
+            [line, shares, spot],
+            [-cash, 1., 1.],
+            [-par, price, 0.01],
+            [-shares, opening, 1.],
+        ])
+    };
+    let breaches_130pct_liquidation_line = deficit(1.30) > 0.;
+    let required_top_up_cash_to_140pct_million_yuan = deficit(1.40).max(0.);
     let forced_recall_buy_in_friction_cost_million_yuan =
         current_short_liability * (spec.recall_buy_in_slippage_bps * 1e-4);
-    let short_squeeze_mark_to_market_loss_million_yuan = (spec.shorted_stock_shares_million
-        * (spec.current_stock_price_yuan - spec.initial_short_sale_stock_price_yuan))
-        .max(0.0);
-    if [
+    let short_squeeze_mark_to_market_loss_million_yuan =
+        cash_products([[shares, spot], [-shares, opening]]).max(0.);
+    if !all_finite(&[
         effective_cb_margin_collateral_million_yuan,
         total_credit_account_assets_million_yuan,
         total_credit_account_liabilities_million_yuan,
@@ -496,10 +500,7 @@ pub fn evaluate_cb_margin_financing_collateral_and_sec_lending_recall(
         required_top_up_cash_to_140pct_million_yuan,
         forced_recall_buy_in_friction_cost_million_yuan,
         short_squeeze_mark_to_market_loss_million_yuan,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidSpec(
             "invalid cb margin financing and sec lending recall spec".to_string(),
         ));
@@ -546,8 +547,7 @@ impl CbRefinancingSecLendingAndSyntheticShortSpec {
         synthetic_option_combo_implied_borrow_rate_annual: f64,
         option_combo_roll_and_bid_ask_cost_annual: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             hedge_notional_million_yuan: (ctx.contract.state.outstanding_principal
                 * (bridge.effective_dirty_price_per_100 / 100.0))
@@ -585,19 +585,7 @@ pub struct CbRefinancingSecLendingAndSyntheticShortReport {
 pub fn evaluate_cb_refinancing_sec_lending_and_synthetic_short(
     spec: &CbRefinancingSecLendingAndSyntheticShortSpec,
 ) -> Result<CbRefinancingSecLendingAndSyntheticShortReport, crate::errors::CcbError> {
-    let valid = [
-        spec.hedge_notional_million_yuan,
-        spec.csf_wholesale_lending_rate_annual,
-        spec.broker_retail_lending_spread_annual,
-        spec.uptick_short_execution_drag_bps,
-        spec.expected_gross_gamma_scalping_yield_annual,
-        spec.t_plus_one_hedge_efficiency_haircut_ratio,
-        spec.synthetic_option_combo_implied_borrow_rate_annual,
-        spec.option_combo_roll_and_bid_ask_cost_annual,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (1.0..=10_000.0).contains(&spec.hedge_notional_million_yuan)
+    let valid = (1.0..=10_000.0).contains(&spec.hedge_notional_million_yuan)
         && (1..=242).contains(&spec.holding_horizon_trading_days)
         && (0.005..=0.25).contains(&spec.csf_wholesale_lending_rate_annual)
         && (0.0..=0.15).contains(&spec.broker_retail_lending_spread_annual)
@@ -615,15 +603,18 @@ pub fn evaluate_cb_refinancing_sec_lending_and_synthetic_short(
     let holding_horizon_years = spec.holding_horizon_trading_days as f64 / 242.0;
     let annualized_uptick_drag =
         (spec.uptick_short_execution_drag_bps / 10_000.0) / holding_horizon_years;
-    let all_in_physical_sec_lending_rate_annual = spec.csf_wholesale_lending_rate_annual
-        + spec.broker_retail_lending_spread_annual
-        + annualized_uptick_drag;
+    let all_in_physical_sec_lending_rate_annual = cash_products([
+        [spec.csf_wholesale_lending_rate_annual],
+        [spec.broker_retail_lending_spread_annual],
+        [annualized_uptick_drag],
+    ]);
     let physical_sec_lending_total_cost_million_yuan = spec.hedge_notional_million_yuan
         * all_in_physical_sec_lending_rate_annual
         * holding_horizon_years;
-    let all_in_synthetic_option_short_rate_annual = spec
-        .synthetic_option_combo_implied_borrow_rate_annual
-        + spec.option_combo_roll_and_bid_ask_cost_annual;
+    let all_in_synthetic_option_short_rate_annual = cash_products([
+        [spec.synthetic_option_combo_implied_borrow_rate_annual],
+        [spec.option_combo_roll_and_bid_ask_cost_annual],
+    ]);
     let synthetic_option_short_total_cost_million_yuan = spec.hedge_notional_million_yuan
         * all_in_synthetic_option_short_rate_annual
         * holding_horizon_years;
@@ -639,10 +630,26 @@ pub fn evaluate_cb_refinancing_sec_lending_and_synthetic_short(
         gross_gamma_pnl_physical - physical_sec_lending_total_cost_million_yuan;
     let net_arbitrage_pnl_with_synthetic_short_million_yuan =
         gross_gamma_pnl_synthetic - synthetic_option_short_total_cost_million_yuan;
-    let recommends_synthetic_option_short_substitution =
-        net_arbitrage_pnl_with_synthetic_short_million_yuan
-            > net_arbitrage_pnl_with_physical_short_million_yuan;
-    if [
+    // Cancel common notional and multiply the relative PnL by 242.
+    // The one-off uptick charge is independent of the holding horizon.
+    let days = spec.holding_horizon_trading_days as f64;
+    let recommends_synthetic_option_short_substitution = cash_products([
+        [
+            days,
+            spec.expected_gross_gamma_scalping_yield_annual,
+            spec.t_plus_one_hedge_efficiency_haircut_ratio,
+        ],
+        [days, spec.csf_wholesale_lending_rate_annual, 1.],
+        [days, spec.broker_retail_lending_spread_annual, 1.],
+        [
+            -days,
+            spec.synthetic_option_combo_implied_borrow_rate_annual,
+            1.,
+        ],
+        [-days, spec.option_combo_roll_and_bid_ask_cost_annual, 1.],
+        [242., spec.uptick_short_execution_drag_bps, 1e-4],
+    ]) > 0.;
+    if !all_finite(&[
         holding_horizon_years,
         all_in_physical_sec_lending_rate_annual,
         physical_sec_lending_total_cost_million_yuan,
@@ -651,10 +658,7 @@ pub fn evaluate_cb_refinancing_sec_lending_and_synthetic_short(
         effective_post_t1_gamma_yield_annual,
         net_arbitrage_pnl_with_physical_short_million_yuan,
         net_arbitrage_pnl_with_synthetic_short_million_yuan,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidSpec(
             "invalid cb refinancing sec lending and synthetic short spec".to_string(),
         ));
@@ -702,8 +706,7 @@ impl CbBrokerOtcIncomeSwapAndTrsLeverageMarginCallSpec {
         available_cash_buffer_cny: f64,
         cb_daily_order_book_depth_cny: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             entry_cb_dirty_price,
             current_cb_dirty_price: bridge.effective_dirty_price_per_100,
@@ -736,8 +739,10 @@ pub struct CbBrokerOtcIncomeSwapAndTrsLeverageMarginCallReport {
     pub trs_forced_liquidation_triggered: bool,
 }
 
-/// Evaluate the supplied financing, warning and liquidation thresholds without
-/// modelling a broker's actual contractual margin or execution policy.
+/// Financing uses simple ACT/365 on the initially financed principal.
+/// Falling strictly below the warning line calls for restoration to initial
+/// margin. At or below the liquidation line an unfunded call forces unwind.
+/// The thresholds and execution impact are supplied scenario assumptions.
 pub fn evaluate_cb_broker_otc_income_swap_and_trs_leverage_margin_call(
     spec: &CbBrokerOtcIncomeSwapAndTrsLeverageMarginCallSpec,
 ) -> Result<CbBrokerOtcIncomeSwapAndTrsLeverageMarginCallReport, crate::errors::CcbError> {
@@ -746,7 +751,7 @@ pub fn evaluate_cb_broker_otc_income_swap_and_trs_leverage_margin_call(
             "CB broker OTC income swap and TRS leverage margin call input is invalid".into(),
         )
     };
-    let valid = [
+    let valid = all_finite(&[
         spec.entry_cb_dirty_price,
         spec.current_cb_dirty_price,
         spec.swap_notional_cny,
@@ -756,10 +761,7 @@ pub fn evaluate_cb_broker_otc_income_swap_and_trs_leverage_margin_call(
         spec.broker_funding_rate_annual,
         spec.available_cash_buffer_cny,
         spec.cb_daily_order_book_depth_cny,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && spec.entry_cb_dirty_price > 0.0
+    ]) && spec.entry_cb_dirty_price > 0.0
         && spec.current_cb_dirty_price > 0.0
         && spec.swap_notional_cny > 0.0
         && (0.15..=1.0).contains(&spec.initial_margin_ratio)
@@ -774,33 +776,58 @@ pub fn evaluate_cb_broker_otc_income_swap_and_trs_leverage_margin_call(
     if !valid {
         return Err(invalid());
     }
-    let effective_gross_leverage_multiple = 1.0 / spec.initial_margin_ratio;
-    let initial_margin_cny = spec.swap_notional_cny * spec.initial_margin_ratio;
-    let financed_principal_cny = spec.swap_notional_cny * (1.0 - spec.initial_margin_ratio);
-    let accrued_broker_financing_cost_cny = financed_principal_cny
-        * spec.broker_funding_rate_annual
-        * (spec.holding_days_elapsed as f64 / 365.0);
-    let mark_to_market_pnl_cny = spec.swap_notional_cny
-        * ((spec.current_cb_dirty_price - spec.entry_cb_dirty_price) / spec.entry_cb_dirty_price);
-    let current_margin_equity_cny =
-        initial_margin_cny + mark_to_market_pnl_cny - accrued_broker_financing_cost_cny;
-    let current_maintenance_margin_ratio = current_margin_equity_cny / spec.swap_notional_cny;
-    let financing_drag_ratio = accrued_broker_financing_cost_cny / spec.swap_notional_cny;
-    let cb_price_at_liquidation_line = spec.entry_cb_dirty_price
-        * (1.0
-            - (spec.initial_margin_ratio - spec.liquidation_margin_ratio - financing_drag_ratio))
-            .max(0.01);
-    let variation_margin_call_required_cny =
-        if current_maintenance_margin_ratio < spec.warning_margin_ratio {
-            (initial_margin_cny - current_margin_equity_cny).max(0.0)
-        } else {
-            0.0
-        };
+    let initial = spec.initial_margin_ratio;
+    let rate = spec.broker_funding_rate_annual;
+    let days = spec.holding_days_elapsed as f64;
+    let notional = spec.swap_notional_cny;
+    let entry = spec.entry_cb_dirty_price;
+    let current = spec.current_cb_dirty_price;
+    let effective_gross_leverage_multiple = 1. / initial;
+    let financing_drag = cash_products([[rate, days, 1.], [-rate, days, initial]]) / 365.;
+    let accrued_broker_financing_cost_cny = cash_products([
+        [notional, rate, days / 365., 1.],
+        [-notional, rate, days / 365., initial],
+    ]);
+    let move_size = Wide::from_f64(cash_products([[current], [-entry]])) / entry;
+    let mark_to_market_pnl_cny = (move_size * notional).to_f64();
+    let current_maintenance_margin_ratio =
+        (Wide::from_f64(initial) + move_size - Wide::from_f64(financing_drag)).to_f64();
+    let current_margin_equity_cny = cash_products([
+        [notional, initial],
+        [mark_to_market_pnl_cny, 1.],
+        [-accrued_broker_financing_cost_cny, 1.],
+    ]);
+    let cb_price_at_liquidation_line = cash_products([
+        [entry, 1.],
+        [-entry, initial],
+        [entry, spec.liquidation_margin_ratio],
+        [entry, financing_drag],
+    ]);
+    // Scale by entry × 365 so neither ACT/365 nor the reported margin
+    // ratio is rounded before a comparison with an exact decimal line.
+    let margin_gap = |line| {
+        cash_products([
+            [current, 365., 1., 1.],
+            [-entry, 365., 1., 1.],
+            [entry, 365., initial, 1.],
+            [-entry, 365., line, 1.],
+            [-entry, rate, days, 1.],
+            [entry, rate, days, initial],
+        ])
+    };
+    let variation_margin_call_required_cny = if margin_gap(spec.warning_margin_ratio) < 0. {
+        cash_products([
+            [accrued_broker_financing_cost_cny],
+            [-mark_to_market_pnl_cny],
+        ])
+        .max(0.)
+    } else {
+        0.
+    };
     let unfunded_margin_shortfall_cny =
-        (variation_margin_call_required_cny - spec.available_cash_buffer_cny).max(0.0);
-    let trs_forced_liquidation_triggered = current_maintenance_margin_ratio
-        <= spec.liquidation_margin_ratio
-        && unfunded_margin_shortfall_cny > 0.0;
+        (variation_margin_call_required_cny - spec.available_cash_buffer_cny).max(0.);
+    let trs_forced_liquidation_triggered =
+        margin_gap(spec.liquidation_margin_ratio) <= 0. && unfunded_margin_shortfall_cny > 0.;
     let forced_t0_hedge_book_unwind_cny = if trs_forced_liquidation_triggered {
         (unfunded_margin_shortfall_cny / spec.initial_margin_ratio).min(spec.swap_notional_cny)
     } else {
@@ -821,7 +848,7 @@ pub fn evaluate_cb_broker_otc_income_swap_and_trs_leverage_margin_call(
         liquidation_slippage_bps,
         trs_forced_liquidation_triggered,
     };
-    if ![
+    if !all_finite(&[
         report.effective_gross_leverage_multiple,
         report.accrued_broker_financing_cost_cny,
         report.mark_to_market_pnl_cny,
@@ -832,10 +859,7 @@ pub fn evaluate_cb_broker_otc_income_swap_and_trs_leverage_margin_call(
         report.unfunded_margin_shortfall_cny,
         report.forced_t0_hedge_book_unwind_cny,
         report.liquidation_slippage_bps,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)
@@ -871,8 +895,7 @@ impl CbPreAgmRecordDateSecLendingRecallAndArbUnwindSqueezeSpec {
         cb_unwind_sell_impact_coeff_bps: f64,
         replacement_borrow_unavailable_fraction: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             current_cb_dirty_price_per_100: bridge.effective_dirty_price_per_100,
             current_conversion_parity_per_100: bridge.parity_per_100,
@@ -915,21 +938,7 @@ pub fn evaluate_cb_pre_agm_record_date_sec_lending_recall_and_arb_unwind_squeeze
             "CB pre-AGM record-date securities lending recall and arb unwind squeeze input is invalid".into(),
         )
     };
-    let valid = [
-        spec.current_cb_dirty_price_per_100,
-        spec.current_conversion_parity_per_100,
-        spec.cb_hedge_delta,
-        spec.total_arb_hedged_cb_par_million_yuan,
-        spec.pre_agm_lender_recall_fraction,
-        spec.stock_average_daily_turnover_million_yuan,
-        spec.cb_average_daily_turnover_million_yuan,
-        spec.stock_buy_in_impact_coeff_bps,
-        spec.cb_unwind_sell_impact_coeff_bps,
-        spec.replacement_borrow_unavailable_fraction,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (60.0..=400.0).contains(&spec.current_cb_dirty_price_per_100)
+    let valid = (60.0..=400.0).contains(&spec.current_cb_dirty_price_per_100)
         && (30.0..=400.0).contains(&spec.current_conversion_parity_per_100)
         && (0.10..=1.00).contains(&spec.cb_hedge_delta)
         && (5.0..=10_000.0).contains(&spec.total_arb_hedged_cb_par_million_yuan)
@@ -992,7 +1001,7 @@ pub fn evaluate_cb_pre_agm_record_date_sec_lending_recall_and_arb_unwind_squeeze
         arb_book_double_squeeze_loss_per_100_yuan,
         triggers_severe_pre_agm_basis_inversion,
     };
-    if ![
+    if !all_finite(&[
         report.forced_stock_buy_in_notional_million_yuan,
         report.forced_cb_unwind_notional_million_yuan,
         report.daily_stock_buy_in_adv_participation,
@@ -1002,10 +1011,7 @@ pub fn evaluate_cb_pre_agm_record_date_sec_lending_recall_and_arb_unwind_squeeze
         report.pre_squeeze_conversion_premium_rate,
         report.post_squeeze_conversion_premium_rate,
         report.arb_book_double_squeeze_loss_per_100_yuan,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)
@@ -1056,7 +1062,7 @@ pub fn evaluate_cb_margin_trading_collateral_directory_exclusion_and_leveraged_u
                 .into(),
         )
     };
-    if [
+    if !all_finite(&[
         spec.current_cb_dirty_price_per_100,
         spec.margin_accounts_cb_holding_mv_million_yuan,
         spec.margin_accounts_other_collateral_mv_million_yuan,
@@ -1067,10 +1073,7 @@ pub fn evaluate_cb_margin_trading_collateral_directory_exclusion_and_leveraged_u
         spec.shortfall_forced_cb_liquidation_fraction,
         spec.cb_average_daily_turnover_million_yuan,
         spec.deleveraging_price_impact_coeff_bps,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || !(80.0..=400.0).contains(&spec.current_cb_dirty_price_per_100)
+    ]) || !(80.0..=400.0).contains(&spec.current_cb_dirty_price_per_100)
         || !(spec.margin_accounts_cb_holding_mv_million_yuan > 0.0
             && spec.margin_accounts_cb_holding_mv_million_yuan <= 20_000.0)
         || !(0.0..=100_000.0).contains(&spec.margin_accounts_other_collateral_mv_million_yuan)
@@ -1128,7 +1131,7 @@ pub fn evaluate_cb_margin_trading_collateral_directory_exclusion_and_leveraged_u
         expected_deleveraging_price_drop_bps,
         post_deleveraging_cb_dirty_price_per_100,
     };
-    if [
+    if !all_finite(&[
         report.lost_margin_collateral_capacity_million_yuan,
         report.gross_maintenance_guarantee_ratio,
         report.post_cut_effective_maintenance_ratio,
@@ -1137,10 +1140,7 @@ pub fn evaluate_cb_margin_trading_collateral_directory_exclusion_and_leveraged_u
         report.forced_sell_flow_to_adv_ratio,
         report.expected_deleveraging_price_drop_bps,
         report.post_deleveraging_cb_dirty_price_per_100,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)

@@ -4,19 +4,20 @@
 //! and $\Delta W_v^{(c)} = \Delta W_v^{(f,1)} + \Delta W_v^{(f,2)}$ through a
 //! $C^2$-quintic-blended Andersen Quadratic-Exponential (QE-M) transition across
 //! $\psi \in [1.2, 1.8]$ with cancellation-free right tail `norm_cdf(-z_v)` and
-//! exact Simpson/trapezoidal integrated-variance log-spot coupling.
+//! mean-matched or trapezoidal integrated-variance quadrature.
 //!
-//! Strictly preserves $V_t \ge 0$ in deeply Feller-violating regimes
-//! ($2\kappa\theta < \sigma_v^2$) and maintains smooth pathwise AD derivatives
-//! across `f64`, `Dual`, `Dual2`, `TapeVar`, and 8-lane `TapeVar8`.
+//! The variance stays nonnegative. The blend weight is twice continuously
+//! differentiable. The exponential branch retains its atom at zero and the
+//! sampled transition has a kink at that atom's threshold.
 
-use super::allocator::{MlqmcLevelEvaluator, adaptive_mlqmc};
-use super::bridge::{SobolLevelParams, SobolTreeCache, for_each_replicate_tree};
+use super::allocator::{BlockEvaluator, adaptive_blocks};
+use super::bridge::{SobolLevelParams, SobolTreeCache};
 use super::gbm_local_vol::bridge_survival_1d;
 use super::{
     MlqmcConfig, MlqmcError, MlqmcFixedAllocation, MlqmcReport, MlqmcScalar, RealScalar,
     any_active_lane_le,
 };
+use crate::MonteCarloMoments;
 use ql_ad::{Real, TapeScope};
 
 /// Center and half-width of the $C^2$ quintic QE blending interval $\psi \in [1.2, 1.8]$.
@@ -24,7 +25,6 @@ const QE_PSI_MID: f64 = 1.5;
 const QE_PSI_HALF_WIDTH: f64 = 0.3;
 const QE_PSI_QUAD_CLAMP: f64 = 1.9;
 const QE_PSI_EXP_CLAMP: f64 = 1.1;
-const QE_DEN_TOL: f64 = 1e-12;
 
 /// Integrated-variance quadrature rule for the Heston log-spot transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +34,7 @@ pub enum HestonIntegratedVarRule {
     /// $\gamma = \frac{\tanh(\kappa h / 2)}{\kappa h}$ and
     /// $c_0 = \theta h (1 - 2\gamma) \ge 0$, reproducing the exact conditional
     /// CIR mean $\mathbb{E}[\int_t^{t+h} V_u\,du \mid V_t]$ to all orders in
-    /// $\kappa h$ while keeping $\mathrm{IV}_\perp > 0$ strictly when $\theta, \kappa > 0$.
+    /// $\kappa h$. Orthogonal variance vanishes at perfect correlation.
     ExactMeanSimpson,
     /// Standard Andersen trapezoidal rule $\gamma_1 = \gamma_2 = \frac{1}{2}, c_0 = 0$.
     Trapezoidal,
@@ -69,8 +69,9 @@ pub struct HestonMlqmcSpec<T = f64> {
     /// Integrated-variance quadrature rule (`ExactMeanSimpson` default).
     pub integrated_var_rule: HestonIntegratedVarRule,
     /// Analytically integrate out the orthogonal Brownian motion $W^{(\perp)}$
-    /// via Romano–Touzi conditional Black–Scholes for European & Digital payoffs
-    /// (cuts Sobol dimension in half and renders payoffs $C^\infty$-smooth).
+    /// via Romano–Touzi conditional Black–Scholes for European and digital payoffs.
+    /// This halves the Sobol dimension and smooths the payoff for positive
+    /// orthogonal variance. At zero width both sampled digital ties pay.
     pub use_conditional_pre_integration: bool,
     /// Apply Giles–Szpruch antithetic swapping of consecutive fine half-steps
     /// $\frac{1}{2}(P_\ell^{(+)} + P_\ell^{(-)}) - P_{\ell-1}$.
@@ -154,6 +155,24 @@ struct QeTimeStepConstants<S: MlqmcScalar> {
     gamma: S,
     c0_iv: S,
     a_sigma: S,
+}
+
+impl<S: MlqmcScalar> QeTimeStepConstants<S> {
+    fn integral(&self, start: S, end: S) -> S {
+        let w = self.gamma * self.dt;
+        // A very short step can lose the half-step or overflow an
+        // endpoint sum even though the integral itself fits.
+        if w.primal_lanes()[0] < f64::MIN_POSITIVE {
+            return self.c0_iv + (start.midpoint(end) * self.dt) * self.gamma.mul_f64(2.);
+        }
+        let endpoints = start + end;
+        self.c0_iv
+            + if endpoints.all_lanes_finite(S::LANES) {
+                w * endpoints
+            } else {
+                w * start + w * end
+            }
+    }
 }
 
 impl<S: MlqmcScalar> PreparedHeston<S> {
@@ -257,7 +276,10 @@ fn advance_smooth_qe_step<S: MlqmcScalar>(
     let psi = (scaled_sd * scaled_sd) / m;
 
     // C^2 quintic blend weight on psi in [1.2, 1.8]: w = 0 for psi <= 1.2, w = 1 for psi >= 1.8.
-    let w = psi.smooth_heaviside_c2(S::from_f64(QE_PSI_MID), QE_PSI_HALF_WIDTH);
+    let w = psi
+        .smooth_heaviside_c2(S::from_f64(QE_PSI_MID), QE_PSI_HALF_WIDTH)
+        .max_val(S::zero())
+        .min_val(S::one());
     let one_m_w = S::one() - w;
 
     let lanes = valid_lanes.min(S::LANES);
@@ -277,13 +299,18 @@ fn advance_smooth_qe_step<S: MlqmcScalar>(
     let mu = (m * r).sqrt();
     let amp = c.a_sigma * unit;
     let h_q = amp * sa;
-    let beta_q = amp * mu;
+    // Scale the Gaussian part by the conditional integrated variance.
+    // The projected CIR endpoint has variance (1 + gamma*kappa*dt)^2 vf,
+    // which can differ materially from E[IV] even at sigma_v = 0.
+    let expected_iv = c.integral(v, m);
+    let adjust = (c.gamma * c.dt * h.rho * scaled_sd * m.sqrt()).mul_f64(0.5);
+    let beta_q = h.rho * (expected_iv.sqrt() - adjust) * (r / (S::one() + r).mul_f64(2.)).sqrt();
     let den_q_raw = S::one() - h_q.mul_f64(2.0);
     if any_quad_active {
         let den_arr = den_q_raw.primal_lanes();
         for lane in 0..lanes {
             if psi_arr[lane] < QE_PSI_MID + QE_PSI_HALF_WIDTH
-                && (!den_arr[lane].is_finite() || den_arr[lane] <= QE_DEN_TOL)
+                && (!den_arr[lane].is_finite() || den_arr[lane] <= 0.)
             {
                 return Err(MlqmcError::Numerical(
                     "Heston QE-M quadratic exponential moment does not exist; increase base_steps",
@@ -291,11 +318,23 @@ fn advance_smooth_qe_step<S: MlqmcScalar>(
             }
         }
     }
-    let den_q = den_q_raw.max_val(S::from_f64(1e-6));
+    let den_q = (-den_q_raw).select_ge_zero(S::one(), den_q_raw);
     let draw_q = mu + sa * z_v;
     let v_quad = draw_q * draw_q;
+    // At small variance scales 1−2h can round to one, losing a first-order
+    // martingale correction. Keep the change separate in both logarithms.
+    // Bound |2h| using only model and grid inputs, identically in every lane.
+    let bound = c.a_sigma.primal_lanes()[0].abs()
+        * h.sigma_v.primal_lanes()[0]
+        * c.decay_integral.primal_lanes()[0];
+    let small = bound > 0. && bound < 1e-5;
+    let log_den = if small {
+        h_q.mul_f64(-2.).ln_1p()
+    } else {
+        den_q.ln()
+    };
     let excess_quad =
-        (beta_q * (z_v - beta_q / den_q)).mul_f64(2.0) + h_q * z_v * z_v + den_q.ln().mul_f64(0.5);
+        (beta_q * (z_v - beta_q / den_q)).mul_f64(2.0) + h_q * z_v * z_v + log_den.mul_f64(0.5);
 
     // --- Exponential + point-mass branch (exact for psi >= 1.8, smooth on psi >= 1.2) ---
     // Guard `/ h.sigma_v` behind `any_exp_active` so `sigma_v -> 0+` and `sigma_v == 0.0`
@@ -307,34 +346,41 @@ fn advance_smooth_qe_step<S: MlqmcScalar>(
         let log_tail = smooth_log_right_tail(z_v, valid_lanes);
         let draw_e = (q_prob.ln() - log_tail).max_val(S::zero());
         let v_exp = scale * draw_e;
-        let sigma_safe = h.sigma_v.max_val(S::from_f64(1e-30));
-        let rel_e = (c.a_sigma / sigma_safe) * scale;
+        // A positive psi requires positive sigma_v, shared by every lane.
+        let rel_e = (c.a_sigma / h.sigma_v) * scale;
         let den_e_raw = S::one() - rel_e;
         let den_arr = den_e_raw.primal_lanes();
         for lane in 0..lanes {
             if psi_arr[lane] > QE_PSI_MID - QE_PSI_HALF_WIDTH
-                && (!den_arr[lane].is_finite() || den_arr[lane] <= QE_DEN_TOL)
+                && (!den_arr[lane].is_finite() || den_arr[lane] <= 0.)
             {
                 return Err(MlqmcError::Numerical(
                     "Heston QE-M exponential moment does not exist; increase base_steps",
                 ));
             }
         }
-        let den_e = den_e_raw.max_val(S::from_f64(1e-6));
+        let den_e = (-den_e_raw).select_ge_zero(S::one(), den_e_raw);
         let log_mgf_e = (q_prob * (rel_e / den_e)).ln_1p();
         let excess_exp = rel_e * draw_e - log_mgf_e;
 
-        // C^2 quintic convex combination (guarantees next_v >= 0 everywhere).
-        (
-            one_m_w * v_quad + w * v_exp,
-            one_m_w * excess_quad + w * excess_exp,
-        )
+        // The weight is fixed before the shock. Blend the unit-mean stock
+        // multipliers in cash to preserve the martingale. Exclude inactive
+        // SIMD branches before taking the log-sum-exp pivot.
+        let q = (-one_m_w).select_ge_zero(excess_exp, excess_quad);
+        let e = (-w).select_ge_zero(excess_quad, excess_exp);
+        let pivot = q.max_val(e);
+        let excess = if small {
+            pivot + (one_m_w * (q - pivot).exp_m1() + w * (e - pivot).exp_m1()).ln_1p()
+        } else {
+            pivot + (one_m_w * (q - pivot).exp() + w * (e - pivot).exp()).ln()
+        };
+        (one_m_w * v_quad + w * v_exp, excess)
     } else {
         (v_quad, excess_quad)
     };
 
     // Integrated orthogonal variance over [t, t + dt].
-    let iv_total = c.c0_iv + c.gamma * c.dt * (v + next_v);
+    let iv_total = c.integral(v, next_v);
     let iv_perp = (h.one_minus_rho2 * iv_total).max_val(S::zero());
 
     Ok(SmoothQeStepResult {
@@ -344,51 +390,6 @@ fn advance_smooth_qe_step<S: MlqmcScalar>(
         psi,
         blend_weight: w,
     })
-}
-
-/// Evaluate Black–Scholes call/put or digital given forward `F_cond`, strike `K`,
-/// total orthogonal variance `iv_total`, and discount factor `df`.
-#[inline]
-fn conditional_bs_payoff<S: MlqmcScalar>(
-    df: S,
-    f_cond: S,
-    iv_total: S,
-    payoff: &HestonMlqmcPayoff<S>,
-) -> S {
-    let eps_var = S::from_f64(1e-24);
-    let var_safe = iv_total.max_val(eps_var);
-    let std_dev = var_safe.sqrt();
-    let has_vol = iv_total - S::from_f64(1e-20);
-
-    match payoff {
-        HestonMlqmcPayoff::EuropeanCall { strike } => {
-            let d1 = ((f_cond / *strike).ln() + var_safe.mul_f64(0.5)) / std_dev;
-            let d2 = d1 - std_dev;
-            let bs = f_cond * d1.norm_cdf() - *strike * d2.norm_cdf();
-            let det = (f_cond - *strike).max_val(S::zero());
-            df * has_vol.select_ge_zero(bs, det)
-        }
-        HestonMlqmcPayoff::EuropeanPut { strike } => {
-            let d1 = ((f_cond / *strike).ln() + var_safe.mul_f64(0.5)) / std_dev;
-            let d2 = d1 - std_dev;
-            let bs = *strike * (-d2).norm_cdf() - f_cond * (-d1).norm_cdf();
-            let det = (*strike - f_cond).max_val(S::zero());
-            df * has_vol.select_ge_zero(bs, det)
-        }
-        HestonMlqmcPayoff::DigitalCall { strike, payout } => {
-            let d2 = ((f_cond / *strike).ln() - var_safe.mul_f64(0.5)) / std_dev;
-            let bs = *payout * d2.norm_cdf();
-            let det = (f_cond - *strike).select_ge_zero(*payout, S::zero());
-            df * has_vol.select_ge_zero(bs, det)
-        }
-        HestonMlqmcPayoff::DigitalPut { strike, payout } => {
-            let d2 = ((f_cond / *strike).ln() - var_safe.mul_f64(0.5)) / std_dev;
-            let bs = *payout * (-d2).norm_cdf();
-            let det = (*strike - f_cond).select_ge_zero(*payout, S::zero());
-            df * has_vol.select_ge_zero(bs, det)
-        }
-        _ => unreachable!(),
-    }
 }
 
 #[inline]
@@ -434,89 +435,104 @@ fn eval_heston_single_path<S: MlqmcScalar>(
             sum_excess += step.excess_log_return;
             sum_iv_perp += step.orthogonal_integrated_var;
         }
-        let f_cond = h.spot * ((h.rate - h.div) * h.maturity + sum_excess).exp();
-        return Ok(conditional_bs_payoff(h.df, f_cond, sum_iv_perp, payoff));
+        let carry = (h.rate - h.div) * h.maturity + sum_excess;
+        let (strike, is_call, payout) = match *payoff {
+            HestonMlqmcPayoff::EuropeanCall { strike } => (strike, true, None),
+            HestonMlqmcPayoff::EuropeanPut { strike } => (strike, false, None),
+            HestonMlqmcPayoff::DigitalCall { strike, payout } => (strike, true, Some(payout)),
+            HestonMlqmcPayoff::DigitalPut { strike, payout } => (strike, false, Some(payout)),
+            _ => unreachable!(),
+        };
+        let cash = payout.map_or(h.df, |p| h.df * p);
+        return Ok(S::conditional_black(
+            [h.spot, strike, carry, sum_iv_perp.sqrt(), cash],
+            is_call,
+            payout.is_some(),
+        ));
     }
 
-    // 2-factor pathwise simulation: factor 0 = W^(v), factor 1 = W^(perp).
-    let mut v = h.v0;
-    let mut log_s = h.log_spot;
-    let carry_step = (h.rate - h.div) * c.dt;
-
-    match payoff {
-        HestonMlqmcPayoff::EuropeanCall { .. }
-        | HestonMlqmcPayoff::EuropeanPut { .. }
-        | HestonMlqmcPayoff::DigitalCall { .. }
-        | HestonMlqmcPayoff::DigitalPut { .. } => {
-            for k in 0..n_steps {
-                let idx = step_idx(k);
-                let z_v = S::from_shock(unit_dw[idx * 2]).mul_f64(inv_sqrt_h_unit);
-                let z_p = S::from_shock(unit_dw[idx * 2 + 1]).mul_f64(inv_sqrt_h_unit);
-                let step = advance_smooth_qe_step(h, &c, v, z_v, valid_lanes)?;
-                let iv = step.orthogonal_integrated_var;
-                let sqrt_iv = iv.max_val(S::zero()).sqrt();
-                log_s += carry_step + step.excess_log_return - iv.mul_f64(0.5) + sqrt_iv * z_p;
-                v = step.next_v;
-            }
-            let s_t = log_s.exp();
-            let zero = S::zero();
-            let raw = match payoff {
-                HestonMlqmcPayoff::EuropeanCall { strike } => (s_t - *strike).max_val(zero),
-                HestonMlqmcPayoff::EuropeanPut { strike } => (*strike - s_t).max_val(zero),
-                HestonMlqmcPayoff::DigitalCall { strike, payout } => {
-                    (s_t - *strike).select_ge_zero(*payout, zero)
-                }
-                HestonMlqmcPayoff::DigitalPut { strike, payout } => {
-                    (*strike - s_t).select_ge_zero(*payout, zero)
-                }
-                _ => unreachable!(),
-            };
-            Ok(h.df * raw)
-        }
-        HestonMlqmcPayoff::ArithmeticAsianCall { strike } => {
-            let inv_n = 1.0 / (n_steps as f64);
-            let mut avg = h.spot.mul_f64(0.5 * inv_n);
-            for k in 0..n_steps {
-                let idx = step_idx(k);
-                let z_v = S::from_shock(unit_dw[idx * 2]).mul_f64(inv_sqrt_h_unit);
-                let z_p = S::from_shock(unit_dw[idx * 2 + 1]).mul_f64(inv_sqrt_h_unit);
-                let step = advance_smooth_qe_step(h, &c, v, z_v, valid_lanes)?;
-                let iv = step.orthogonal_integrated_var;
-                log_s += carry_step + step.excess_log_return - iv.mul_f64(0.5)
-                    + iv.max_val(S::zero()).sqrt() * z_p;
-                v = step.next_v;
-                let w_k = if k + 1 == n_steps { 0.5 * inv_n } else { inv_n };
-                avg += log_s.exp().mul_f64(w_k);
-            }
-            Ok(h.df * (avg - *strike).max_val(S::zero()))
-        }
-        HestonMlqmcPayoff::DownAndOutCall { strike, barrier }
-        | HestonMlqmcPayoff::UpAndOutCall { strike, barrier } => {
-            let is_down = matches!(payoff, HestonMlqmcPayoff::DownAndOutCall { .. });
-            let s0 = h.spot.primal_lanes()[0];
+    // With two sampled factors all payoffs share one stock path. For a
+    // narrow law work in log(S/S₀), accumulating Asian moves from S₀.
+    let s0 = h.spot.primal_lanes()[0];
+    let centered = h.v0.primal_lanes()[0].max(h.theta.primal_lanes()[0])
+        * h.maturity.primal_lanes()[0]
+        <= 1e-8
+        && (h.rate.primal_lanes()[0] - h.div.primal_lanes()[0]).abs()
+            * h.maturity.primal_lanes()[0]
+            <= 0.01;
+    let barrier = match *payoff {
+        HestonMlqmcPayoff::DownAndOutCall { barrier, .. }
+        | HestonMlqmcPayoff::UpAndOutCall { barrier, .. } => {
+            let down = matches!(payoff, HestonMlqmcPayoff::DownAndOutCall { .. });
             let b0 = barrier.primal_lanes()[0];
-            if (is_down && s0 <= b0) || (!is_down && s0 >= b0) {
+            if (down && s0 <= b0) || (!down && s0 >= b0) {
                 return Ok(S::zero());
             }
-            let log_b = barrier.ln();
-            let mut survival = S::one();
-            for k in 0..n_steps {
-                let idx = step_idx(k);
-                let prev_log_s = log_s;
-                let z_v = S::from_shock(unit_dw[idx * 2]).mul_f64(inv_sqrt_h_unit);
-                let z_p = S::from_shock(unit_dw[idx * 2 + 1]).mul_f64(inv_sqrt_h_unit);
-                let step = advance_smooth_qe_step(h, &c, v, z_v, valid_lanes)?;
-                let iv_perp = step.orthogonal_integrated_var;
-                let iv_total =
-                    (c.c0_iv + c.gamma * c.dt * (v + step.next_v)).max_val(S::from_f64(1e-18));
-                log_s += carry_step + step.excess_log_return - iv_perp.mul_f64(0.5)
-                    + iv_perp.max_val(S::zero()).sqrt() * z_p;
-                v = step.next_v;
-                survival *= bridge_survival_1d(prev_log_s, log_s, log_b, iv_total, is_down);
-            }
-            Ok(h.df * survival * (log_s.exp() - *strike).max_val(S::zero()))
+            Some((
+                super::log_level(barrier, h.spot, h.log_spot, centered),
+                down,
+            ))
         }
+        _ => None,
+    };
+    let asian = matches!(payoff, HestonMlqmcPayoff::ArithmeticAsianCall { .. });
+    let observation = |x: S| {
+        if centered {
+            h.spot * x.exp_m1()
+        } else {
+            x.exp()
+        }
+    };
+    let inv_n = 1.0 / (n_steps as f64);
+    let mut avg = if asian && !centered {
+        h.spot.mul_f64(0.5 * inv_n)
+    } else {
+        S::zero()
+    };
+    let mut v = h.v0;
+    let mut log_s = if centered { S::zero() } else { h.log_spot };
+    let mut survival = S::one();
+    let carry_step = (h.rate - h.div) * c.dt;
+
+    for k in 0..n_steps {
+        let idx = step_idx(k);
+        let before = log_s;
+        let z_v = S::from_shock(unit_dw[idx * 2]).mul_f64(inv_sqrt_h_unit);
+        let z_p = S::from_shock(unit_dw[idx * 2 + 1]).mul_f64(inv_sqrt_h_unit);
+        let step = advance_smooth_qe_step(h, &c, v, z_v, valid_lanes)?;
+        let iv = step.orthogonal_integrated_var;
+        log_s += carry_step + step.excess_log_return - iv.mul_f64(0.5)
+            + iv.max_val(S::zero()).sqrt() * z_p;
+        if asian {
+            let w = if k + 1 == n_steps { 0.5 * inv_n } else { inv_n };
+            avg += observation(log_s).mul_f64(w);
+        }
+        if let Some((b, down)) = barrier {
+            survival *= bridge_survival_1d(before, log_s, b, c.integral(v, step.next_v), down);
+        }
+        v = step.next_v;
     }
+    let value = if asian { avg } else { observation(log_s) };
+    let residual = |k: S| if centered { k - h.spot } else { k };
+    let zero = S::zero();
+    let raw = match *payoff {
+        HestonMlqmcPayoff::EuropeanCall { strike }
+        | HestonMlqmcPayoff::ArithmeticAsianCall { strike } => {
+            (value - residual(strike)).max_val(zero)
+        }
+        HestonMlqmcPayoff::EuropeanPut { strike } => (residual(strike) - value).max_val(zero),
+        HestonMlqmcPayoff::DigitalCall { strike, payout } => {
+            (value - residual(strike)).select_ge_zero(payout, zero)
+        }
+        HestonMlqmcPayoff::DigitalPut { strike, payout } => {
+            (residual(strike) - value).select_ge_zero(payout, zero)
+        }
+        HestonMlqmcPayoff::DownAndOutCall { strike, .. }
+        | HestonMlqmcPayoff::UpAndOutCall { strike, .. } => {
+            return Ok(h.df * survival * (value - residual(strike)).max_val(zero));
+        }
+    };
+    Ok(h.df * raw)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -561,7 +577,7 @@ pub(crate) fn eval_heston_coupled_sample<S: MlqmcScalar>(
             true,
             valid_lanes,
         )?;
-        (pos + neg).mul_f64(0.5)
+        pos.midpoint(neg)
     } else {
         eval_heston_single_path(
             h,
@@ -652,8 +668,9 @@ pub(crate) fn prepare_heston_generic<S: MlqmcScalar>(
     })
 }
 
-pub(crate) fn validate_heston_payoff_generic<S: MlqmcScalar>(
-    payoff: &HestonMlqmcPayoff<S>,
+pub(crate) fn prepare_heston_payoff_generic<S: MlqmcScalar>(
+    h: &mut PreparedHeston<S>,
+    payoff: &mut HestonMlqmcPayoff<S>,
     valid_lanes: usize,
 ) -> Result<(), MlqmcError> {
     let check_pos = |x: S, msg: &'static str| -> Result<(), MlqmcError> {
@@ -664,9 +681,21 @@ pub(crate) fn validate_heston_payoff_generic<S: MlqmcScalar>(
         }
     };
     match payoff {
-        HestonMlqmcPayoff::EuropeanCall { strike }
-        | HestonMlqmcPayoff::EuropeanPut { strike }
-        | HestonMlqmcPayoff::ArithmeticAsianCall { strike } => {
+        HestonMlqmcPayoff::EuropeanCall { strike } | HestonMlqmcPayoff::EuropeanPut { strike } => {
+            check_pos(*strike, "strike must be finite and strictly positive")?;
+            if let Some((spot, k)) =
+                super::discounted_european(h.spot, *strike, h.rate, h.div, h.maturity)
+            {
+                h.spot = spot;
+                h.log_spot -= h.div * h.maturity;
+                h.rate = S::zero();
+                h.div = S::zero();
+                h.df = S::one();
+                *strike = k;
+            }
+            Ok(())
+        }
+        HestonMlqmcPayoff::ArithmeticAsianCall { strike } => {
             check_pos(*strike, "strike must be finite and strictly positive")
         }
         HestonMlqmcPayoff::DigitalCall { strike, payout }
@@ -741,6 +770,42 @@ pub(crate) fn heston_level_sample_steps(
 // Public Entry Points
 // ---------------------------------------------------------------------------
 
+type HestonInputs<T> = (
+    PreparedHeston<RealScalar<T>>,
+    HestonMlqmcPayoff<RealScalar<T>>,
+    usize,
+);
+
+fn prepare_heston<T: Real>(
+    spec: &HestonMlqmcSpec<T>,
+    payoff: &HestonMlqmcPayoff<T>,
+) -> Result<HestonInputs<T>, MlqmcError> {
+    let mut heston = prepare_heston_generic(
+        RealScalar(spec.spot),
+        RealScalar(spec.rate),
+        RealScalar(spec.dividend),
+        RealScalar(spec.maturity),
+        RealScalar(spec.v0),
+        RealScalar(spec.kappa),
+        RealScalar(spec.theta),
+        RealScalar(spec.sigma_v),
+        RealScalar(spec.rho),
+        spec.base_steps,
+        spec.integrated_var_rule,
+        spec.use_conditional_pre_integration,
+        spec.antithetic_fine_pair,
+        1,
+    )?;
+    let mut payoff_s = map_heston_payoff(payoff, RealScalar);
+    prepare_heston_payoff_generic(&mut heston, &mut payoff_s, 1)?;
+    let factors = if heston_uses_1factor(&heston, &payoff_s) {
+        1
+    } else {
+        2
+    };
+    Ok((heston, payoff_s, factors))
+}
+
 struct HestonMlqmcEvaluator {
     heston: PreparedHeston<RealScalar<f64>>,
     payoff: HestonMlqmcPayoff<RealScalar<f64>>,
@@ -754,29 +819,7 @@ impl HestonMlqmcEvaluator {
         payoff: &HestonMlqmcPayoff<f64>,
         cfg: &MlqmcConfig,
     ) -> Result<Self, MlqmcError> {
-        let heston = prepare_heston_generic(
-            RealScalar(spec.spot),
-            RealScalar(spec.rate),
-            RealScalar(spec.dividend),
-            RealScalar(spec.maturity),
-            RealScalar(spec.v0),
-            RealScalar(spec.kappa),
-            RealScalar(spec.theta),
-            RealScalar(spec.sigma_v),
-            RealScalar(spec.rho),
-            spec.base_steps,
-            spec.integrated_var_rule,
-            spec.use_conditional_pre_integration,
-            spec.antithetic_fine_pair,
-            1,
-        )?;
-        let payoff_s = map_heston_payoff(payoff, RealScalar);
-        validate_heston_payoff_generic(&payoff_s, 1)?;
-        let factors = if heston_uses_1factor(&heston, &payoff_s) {
-            1
-        } else {
-            2
-        };
+        let (heston, payoff_s, factors) = prepare_heston(spec, payoff)?;
         let tree_cache = SobolTreeCache::new(heston.base_steps, factors, cfg);
         Ok(Self {
             heston,
@@ -787,24 +830,22 @@ impl HestonMlqmcEvaluator {
     }
 }
 
-impl MlqmcLevelEvaluator for HestonMlqmcEvaluator {
-    fn eval_range(
+impl BlockEvaluator for HestonMlqmcEvaluator {
+    fn eval_block(
         &mut self,
         level: usize,
-        replicate: usize,
+        _replicate: usize,
         scramble_seed: u32,
         start_ordinal: u32,
         count: u32,
-    ) -> Result<(f64, f64), MlqmcError> {
+    ) -> Result<(MonteCarloMoments, f64), MlqmcError> {
         let cost_per = heston_level_sample_steps(
             self.heston.base_steps,
             level,
             self.heston.antithetic_fine_pair,
         );
-        let tree = self
-            .tree_cache
-            .get_or_build(level, replicate, scramble_seed)?;
-        let mut sum = 0.0;
+        let tree = self.tree_cache.get_or_build(level, scramble_seed)?;
+        let mut block = MonteCarloMoments::in_path_order();
         for i in 0..count {
             let inc = tree.sample_increments_at(start_ordinal + i)?;
             let y = eval_heston_coupled_sample(
@@ -820,9 +861,9 @@ impl MlqmcLevelEvaluator for HestonMlqmcEvaluator {
             if !y.is_finite() {
                 return Err(MlqmcError::Numerical("non-finite Heston MLQMC payoff"));
             }
-            sum += y;
+            block.push(y)?;
         }
-        Ok((sum, cost_per * (count as f64)))
+        Ok((block, cost_per * (count as f64)))
     }
 }
 
@@ -834,7 +875,12 @@ pub fn try_price_heston_mlqmc(
 ) -> Result<MlqmcReport, MlqmcError> {
     cfg.validate()?;
     let mut eval = HestonMlqmcEvaluator::new(spec, payoff, cfg)?;
-    adaptive_mlqmc(cfg, &mut eval)
+    MlqmcConfig::check_hierarchy(
+        eval.factors,
+        spec.base_steps,
+        cfg.initial_max_level.clamp(1, cfg.max_level),
+    )?;
+    adaptive_blocks(cfg, &mut eval)
 }
 
 /// Generic `<T: Real>` fixed-allocation Smooth-$C^2$ Andersen-QE Heston MLQMC
@@ -847,67 +893,21 @@ pub fn try_price_heston_mlqmc_real<T: Real>(
 ) -> Result<T, MlqmcError> {
     TapeScope::rollback_on_err(|| {
         alloc.validate()?;
-        let heston = prepare_heston_generic(
-            RealScalar(spec.spot),
-            RealScalar(spec.rate),
-            RealScalar(spec.dividend),
-            RealScalar(spec.maturity),
-            RealScalar(spec.v0),
-            RealScalar(spec.kappa),
-            RealScalar(spec.theta),
-            RealScalar(spec.sigma_v),
-            RealScalar(spec.rho),
-            spec.base_steps,
-            spec.integrated_var_rule,
-            spec.use_conditional_pre_integration,
-            spec.antithetic_fine_pair,
-            1,
-        )?;
-        let payoff_s = map_heston_payoff(payoff, RealScalar);
-        validate_heston_payoff_generic(&payoff_s, 1)?;
-        let factors = if heston_uses_1factor(&heston, &payoff_s) {
-            1
-        } else {
-            2
-        };
+        let (heston, payoff_s, factors) = prepare_heston(spec, payoff)?;
 
-        let mut total = RealScalar(T::zero());
-        let level_params = SobolLevelParams::from_alloc(heston.base_steps, factors, alloc);
-        for (level, &m_l) in alloc.log2_points_per_level.iter().enumerate() {
-            let n_points = 1_u32 << m_l;
-            let mut level_sum = RealScalar(T::zero());
-            for_each_replicate_tree(level, level_params, |tree| {
-                let mut rep_sum = RealScalar(T::zero());
-                for ordinal in 0..n_points {
-                    let inc = tree.sample_increments_at(ordinal)?;
-                    let y = eval_heston_coupled_sample(
-                        &heston,
-                        &payoff_s,
-                        level,
-                        factors,
-                        inc.fine_dw,
-                        inc.coarse_dw,
-                        1,
-                    )?;
-                    if !y.all_lanes_finite(1) {
-                        return Err(MlqmcError::Numerical(
-                            "non-finite AD lane in Heston MLQMC evaluation",
-                        ));
-                    }
-                    rep_sum += y;
-                }
-                level_sum += rep_sum.div_f64(n_points as f64);
-                Ok(())
-            })?;
-            total += level_sum.div_f64(alloc.replicates as f64);
-        }
-
-        if !total.all_lanes_finite(1) {
-            return Err(MlqmcError::Numerical(
-                "non-finite AD output in Heston MLQMC pricer",
-            ));
-        }
-        Ok(total.0)
+        let params = SobolLevelParams::from_alloc(heston.base_steps, factors, alloc);
+        super::fixed_price(alloc, params, |level, inc| {
+            Ok(eval_heston_coupled_sample(
+                &heston,
+                &payoff_s,
+                level,
+                factors,
+                inc.fine_dw,
+                inc.coarse_dw,
+                1,
+            )?
+            .0)
+        })
     })
 }
 
@@ -964,6 +964,8 @@ pub fn try_evaluate_smooth_qe_step_real<T: Real>(
         if !out.next_v.all_lanes_finite()
             || !out.excess_log_return.all_lanes_finite()
             || !out.orthogonal_integrated_var.all_lanes_finite()
+            || !out.psi.all_lanes_finite()
+            || !out.blend_weight.all_lanes_finite()
         {
             return Err(MlqmcError::Numerical(
                 "non-finite AD lane in Smooth-QE step",

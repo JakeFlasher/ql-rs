@@ -120,6 +120,189 @@ fn policy_and_qe_population_errors_are_stable_across_cash_units() {
 }
 
 #[test]
+fn averaging_preserves_an_active_cash_lane_even_when_its_sum_overflows() {
+    use ql_ad::Dual;
+    let c = Dual::<1>::from_value;
+    let policy = AmericanBasketPolicy {
+        n_assets: 2,
+        n_steps: 1,
+        basis_degree: 0,
+        polynomial_kind: LsmPolynomialKind::Monomial,
+        include_payoff_basis: false,
+        state_scale: 1.,
+        multi_indices: vec![vec![0, 0]],
+        coeffs: vec![vec![]],
+        in_sample_price: 0.,
+        in_sample_continuation: 2.,
+    };
+    let spec = McAmericanBasketAdSpec {
+        spots: vec![
+            Dual {
+                val: 2.,
+                d: [1e308]
+            };
+            2
+        ],
+        vols: vec![c(0.); 2],
+        divs: vec![c(0.); 2],
+        rate: c(0.),
+        strike: c(1.),
+        expiry: c(1.),
+        correlation: vec![vec![1., 0.], vec![0., 1.]],
+        correlation_root: CorrelationRootKind::Cholesky,
+        is_call: true,
+        payoff_kind: BasketPayoffKind::EqualWeight,
+        n_steps: 1,
+        n_valuation_paths: 4,
+        driver: MultiAssetPathDriver::Philox { antithetic: true },
+        valuation_seed: 123,
+        qmc_skip_paths: 0,
+    };
+    let price = price_mc_american_basket_ad(&spec, &policy).unwrap();
+    assert_eq!(price.val, 1.);
+    assert_eq!(price.d, [1e308]);
+}
+
+#[test]
+fn qmc_grid_preserves_large_finite_maturity() {
+    let model = GbmSoaSimulator::new(100., 0., 0., 0., f64::MAX, 4, 2, 0);
+    assert_eq!(model.price_european_qmc(99., true), 1.);
+}
+
+#[test]
+fn sub_ulp_atm_movements_retain_the_payoff_and_pathwise_delta() {
+    let vol = 1e-20;
+    let n = 2048;
+    let rng = PhiloxRng::new(7);
+    let model = GbmSoaSimulator::new(1., vol, 0., 0., 1., n, 1, rng.seed);
+    // At leading order each pair contributes |Z| / 2 times volatility.
+    let pair = |i| 0.5 * rng.normal4(i as u64, 0)[0].abs();
+    let pathwise = (0..n).map(pair).sum::<f64>() / n as f64;
+    let simd = (0..n / 8)
+        .flat_map(|i| rng.normal4(i as u64, 0))
+        .map(f64::abs)
+        .sum::<f64>()
+        / n as f64;
+    let h = HestonQeSimulator::new(
+        HestonParams {
+            v0: vol * vol,
+            theta: 0.,
+            sigma_v: 0.,
+            kappa: 0.,
+            rho: 0.,
+        },
+        1.,
+        0.,
+        0.,
+        1.,
+        n,
+        1,
+        rng.seed,
+    );
+    for call in [true, false] {
+        // SIMD uses polynomial approximations to the scalar Box–Muller map.
+        assert!((model.price_european(1., call).0 / vol - simd).abs() < 1e-10);
+        assert!((h.price_european(1., call).0 / vol - pathwise).abs() < 1e-14);
+        let phi = 1. / std::f64::consts::TAU.sqrt();
+        assert!((model.price_european_qmc(1., call) / vol - phi).abs() < 0.001);
+        for (dates, sd) in [(&[1.][..], 1.), (&[0.5, 1.][..], 0.625_f64.sqrt())] {
+            let (pv, _) =
+                price_asian_arithmetic_rqmc(1., 1., 0., 0., vol, dates, 1., call, 1024, 4, 7);
+            assert!((pv / vol - phi * sd).abs() < 0.001);
+        }
+    }
+    let (price, delta, vega, rho, _) = mc_gbm_pathwise_tape(1., vol, 0., 0., 1., 1., n, rng.seed);
+    assert!((price / vol - pathwise).abs() < 1e-14);
+    assert_eq!(delta, 0.5);
+    assert!((vega - pathwise).abs() < 1e-14);
+    assert_eq!(rho, 0.5);
+}
+
+#[test]
+fn sub_ulp_atm_movements_survive_frozen_stopping_and_nested_draws() {
+    use ql_ad::Dual;
+    let c = Dual::<1>::from_value;
+    let e = AmcEngine {
+        n_calibration_paths: 64,
+        n_valuation_paths: 256,
+        n_steps: 1,
+        basis_degree: 1,
+        seed: 7,
+    };
+    let vol = 1e-20;
+    for call in [true, false] {
+        let sign = if call { 1. } else { -1. };
+        let policy = e.calibrate_policy(1., 1., vol, 0., 1., call);
+        let value = e.price_with_policy_ad(
+            &policy,
+            Dual::variable(1., 0),
+            c(1.),
+            c(0.),
+            c(0.),
+            c(vol),
+            c(1.),
+        );
+        let rng = PhiloxRng::new(e.seed + 1_000_000);
+        let draws = (0..256).map(|p| sign * rng.normal4(p, 1)[0]);
+        let expected = draws.clone().map(|z| z.max(0.)).sum::<f64>() / 256.;
+        let fraction = draws.filter(|&z| z > 0.).count() as f64 / 256.;
+        assert!((value.val / vol - expected).abs() < 1e-14);
+        assert_eq!(value.d[0], sign * fraction);
+        let ab = e.andersen_broadie_primal_dual_bounds(
+            &policy,
+            Dual::variable(1., 0),
+            c(1.),
+            c(0.),
+            c(0.),
+            c(vol),
+            c(1.),
+            call,
+            2,
+        );
+        let outer = PhiloxRng::new(e.seed + 2_000_000);
+        let inner = PhiloxRng::new(e.seed ^ 0x9e37_79b9_7f4a_7c15);
+        let lo = (0..128).map(|p| outer.normal4(p, 0)[0].abs()).sum::<f64>() / 256.;
+        let hi = (0..256)
+            .map(|p| inner.normal4(1024 * p + 1, 0)[0].abs())
+            .sum::<f64>()
+            / 512.;
+        for (price, target) in [(ab.lower_bound, lo), (ab.upper_bound, hi.max(lo))] {
+            assert!((price.val / vol - target).abs() < 1e-14);
+            assert_eq!(price.d[0], sign * 0.5);
+        }
+    }
+}
+
+#[test]
+fn flat_paths_preserve_atm_and_single_ulp_intrinsic_values() {
+    let flat = HestonParams {
+        v0: 0.,
+        theta: 0.,
+        kappa: 1.,
+        sigma_v: 0.,
+        rho: 0.,
+    };
+    let daily = (1..=252).map(|i| f64::from(i) / 252.).collect::<Vec<_>>();
+    for spot in [100.0_f64, 100.1, 123., 1e200] {
+        let gbm = GbmSoaSimulator::new(spot, 0., 0., 0., 1., 16, 3, 42);
+        let qe = HestonQeSimulator::new(flat, spot, 0., 0., 1., 2, 3, 42);
+        for (strike, call) in [
+            (spot, true),
+            (spot.next_down(), true),
+            (spot.next_up(), false),
+        ] {
+            let expected = (spot - strike).abs();
+            assert_eq!(gbm.price_european(strike, call), (expected, 0.));
+            assert_eq!(gbm.price_european_qmc(strike, call), expected);
+            assert_eq!(qe.price_european(strike, call), (expected, 0.));
+            let asian =
+                price_asian_arithmetic_rqmc(spot, strike, 0., 0., 0., &daily, 1., call, 2, 2, 42);
+            assert_eq!(asian, (expected, 0.));
+        }
+    }
+}
+
+#[test]
 fn representable_prices_and_derivatives_survive_overflowing_cash_totals() {
     let (amc, policy) = one_step_call();
     let flat = HestonParams {
@@ -132,10 +315,10 @@ fn representable_prices_and_derivatives_survive_overflowing_cash_totals() {
     let s = 1e308;
     let qe = HestonQeSimulator::new(flat, s, 0.0, 0.0, 1.0, 2, 1, amc.seed);
     let gbm = GbmSoaSimulator::new(s, 0.0, 0.0, 0.0, 1.0, 2, 1, amc.seed);
-    assert_eq!(qe.price_european(0., true), (s.ln().exp(), 0.));
-    assert_eq!(gbm.price_european_qmc(0., true), s.ln().exp());
+    assert_eq!(qe.price_european(0., true), (s, 0.));
+    assert_eq!(gbm.price_european_qmc(0., true), s);
     let asian = price_asian_arithmetic_rqmc(s, 0., 0., 0., 0., &[0.5, 1.], 1., true, 2, 2, 42);
-    assert_eq!(asian, (s.ln().exp(), 0.));
+    assert_eq!(asian, (s, 0.));
     let (price, delta, vega, rho, _) = mc_gbm_pathwise_tape(s, 0., 0., 0., 0., 1., 4, 42);
     assert_eq!((price, delta, vega, rho), (s, 1., 0., 0.));
     assert_eq!(
@@ -250,6 +433,17 @@ fn heston_qe_matches_cos_in_feller_violating_regime() {
 }
 
 #[test]
+fn pathwise_tape_preserves_a_finite_payoff_under_extreme_carry() {
+    let strike = 1e-27;
+    let (price, delta, vega, rho, _) = mc_gbm_pathwise_tape(1e300, 0., 0., 750., strike, 1., 4, 42);
+    let half = (-375_f64).exp();
+    let expected = 1e300 * half * half - strike;
+    assert!((price / expected - 1.).abs() < 2e-15);
+    assert_eq!((delta, vega), (0., 0.));
+    assert!((rho / strike - 1.).abs() < 5e-15);
+}
+
+#[test]
 fn tape_checkpoint_pathwise_greeks_and_constant_memory() {
     let spot: f64 = 100.0;
     let vol: f64 = 0.2;
@@ -275,7 +469,13 @@ fn tape_checkpoint_pathwise_greeks_and_constant_memory() {
         (vega - bs_vega).abs() < 6e-1,
         "vega={vega} bs_vega={bs_vega}"
     );
-    assert!(len <= 20, "peak tape len={len}");
+    let prefix = mc_gbm_pathwise_tape(spot, vol, rate, div, strike, expiry, 0, 42).4;
+    let single = mc_gbm_pathwise_tape(spot, vol, rate, div, strike, expiry, 1, 42).4;
+    assert!(
+        len > prefix && len <= 20,
+        "peak tape len={len}, prefix={prefix}"
+    );
+    assert_eq!(len, single);
 }
 
 #[test]
@@ -411,6 +611,29 @@ fn amc_rank_deficient_design_preserves_deterministic_continuations() {
         policy,
         engine.calibrate_policy(100.0, 80.0, 0.0, 0.0, 1.0, false)
     );
+
+    // Every row of the calibration design is identical. A non-dividend
+    // paying call at positive rates must wait for the final date.
+    let e = AmcEngine {
+        n_steps: 6,
+        basis_degree: 2,
+        ..engine
+    };
+    let p = e.calibrate_policy(100., 121., 0., 0.1, 1., true);
+    let (price, error) = e.price_with_policy(&p, 100., 121., 0., 0.1, 1., true);
+    let ab = e.andersen_broadie_primal_dual_bounds(&p, 121., 100., 0.1, 0., 0., 1., true, 2);
+    assert_eq!(error, 0.);
+    for pv in [
+        p.in_sample_continuation,
+        price,
+        ab.lower_bound,
+        ab.upper_bound,
+    ] {
+        assert!(
+            (pv - (121. - 100. * (-0.1_f64).exp())).abs() < 2e-13,
+            "{pv}"
+        );
+    }
 }
 
 #[test]
@@ -476,6 +699,253 @@ fn amc_t0_exercise_empty_coeffs_ad_parity_and_call_policy_flag() {
         "f64={p_f64} vs ad_div={p_ad_div}"
     );
     assert!((p_f64 - p_ad).abs() < 1e-12, "f64={p_f64} vs ad={p_ad}");
+}
+
+#[test]
+fn amc_and_dual_replay_the_policy_at_the_current_spot_before_pricing() {
+    let e = AmcEngine {
+        n_calibration_paths: 256,
+        n_valuation_paths: 2,
+        n_steps: 1,
+        basis_degree: 2,
+        seed: 4,
+    };
+    let p = e.calibrate_policy(100., 110., 0.22, 0.05, 1., false);
+    let payoff = |z: f64| {
+        let growth = (0.05 - 0.5 * 0.22 * 0.22 + 0.22 * z).exp();
+        (100. - 96. * growth).max(0.) * (-0.05_f64).exp()
+    };
+    let training = PhiloxRng::new(e.seed);
+    let replay = (0..256)
+        .map(|i| payoff(training.normal4(i, 0)[0]))
+        .sum::<f64>()
+        / 256.;
+    let valuation = PhiloxRng::new(e.seed + 1_000_000);
+    let a = payoff(valuation.normal4(0, 1)[0]);
+    let b = payoff(valuation.normal4(1, 1)[0]);
+    // Both the stale training spot and the two held-out paths suggest
+    // exercising. Only the replayed policy can decide at the current spot.
+    assert!(p.in_sample_continuation < 4. && replay > 4. && a.midpoint(b) < 4.);
+    let (price, se) = e.price_with_policy(&p, 100., 96., 0.22, 0.05, 1., false);
+    assert!((price - a.midpoint(b)).abs() < 1e-12);
+    assert!((se - (a - b).abs() / (2. * std::f64::consts::SQRT_2)).abs() < 1e-12);
+    let c = ql_ad::Dual::<1>::from_value;
+    let pv = e.price_with_policy_ad(
+        &p,
+        ql_ad::Dual::variable(96., 0),
+        c(100.),
+        c(0.05),
+        c(0.),
+        c(0.22),
+        c(1.),
+    );
+    assert!((pv.val - price).abs() < 1e-12);
+    assert!(a > 0. && b > 0.);
+    assert!((pv.d[0] - (price - 100. * (-0.05_f64).exp()) / 96.).abs() < 1e-12);
+
+    let z = PhiloxRng::new(e.seed + 2_000_000).normal4(0, 0)[0];
+    let bounds = e.andersen_broadie_primal_dual_bounds(&p, 96., 100., 0.05, 0., 0.22, 1., false, 2);
+    assert!((bounds.lower_bound - payoff(z).midpoint(payoff(-z))).abs() < 1e-12);
+}
+
+#[test]
+fn amc_exercise_is_invariant_to_positive_cash_units_and_engine_basis_settings() {
+    let e = AmcEngine {
+        n_calibration_paths: 32,
+        n_valuation_paths: 8,
+        n_steps: 6,
+        basis_degree: 2,
+        seed: 1,
+    };
+    let exact = (0..=6)
+        .map(|k| 100. * (-0.2 * k as f64).exp() - 90. * (-0.5 * k as f64).exp())
+        .fold(0., f64::max);
+    for u in [1., 1e-15, 1e-17] {
+        let p = e.calibrate_policy_with_div(100. * u, 90. * u, 0., 0.2, 0.5, 6., false);
+        let v = e.price_with_policy_and_div(&p, 100. * u, 90. * u, 0., 0.2, 0.5, 6., false);
+        let b = e.andersen_broadie_primal_dual_bounds(
+            &p,
+            90. * u,
+            100. * u,
+            0.2,
+            0.5,
+            0.,
+            6.,
+            false,
+            2,
+        );
+        for value in [p.in_sample_continuation, v.0, b.lower_bound, b.upper_bound] {
+            assert!((value / u - exact).abs() < 1e-11, "{u} {value}");
+        }
+    }
+
+    // Pricing with a different engine must still evaluate the full supplied policy.
+    let p = ExerciseBoundaryPolicy {
+        coeffs: vec![vec![], vec![0., -200.]],
+        spot_scale: 100.,
+        is_call: false,
+        in_sample_continuation: f64::INFINITY,
+    };
+    let engine = AmcEngine {
+        n_steps: 2,
+        basis_degree: 0,
+        ..e
+    };
+    let (pv, _) = engine.price_with_policy(&p, 100., 70., 0., 0.05, 1., false);
+    assert!((pv - (100. * (-0.05_f64).exp() - 70.)).abs() < 1e-12);
+}
+
+#[test]
+fn amc_and_nested_paths_scale_growth_before_pricing_and_differentiating() {
+    let (engine, _) = one_step_call();
+    let (spot, strike, q) = (1e-300, 1., -720.);
+    let policy = engine.calibrate_policy_with_div(strike, spot, 0., 0., q, 1., true);
+    let terminal = spot * 360_f64.exp() * 360_f64.exp();
+    let expected = terminal - strike;
+    let (value, se) = engine.price_with_policy_and_div(&policy, strike, spot, 0., 0., q, 1., true);
+    assert_eq!(se, 0.);
+    for pv in [policy.in_sample_continuation, value] {
+        assert!((pv / expected - 1.).abs() < 2e-15);
+    }
+
+    let c = ql_ad::Dual2::<1>::from_value;
+    let q = ql_ad::Dual2::variable(q, 0);
+    let ad = engine.price_with_policy_ad(&policy, c(spot), c(strike), c(0.), q, c(0.), c(1.));
+    let ab = engine.andersen_broadie_primal_dual_bounds(
+        &policy,
+        c(spot),
+        c(strike),
+        c(0.),
+        q,
+        c(0.),
+        c(1.),
+        true,
+        2,
+    );
+    for pv in [ad, ab.lower_bound, ab.upper_bound] {
+        assert!((pv.val / expected - 1.).abs() < 2e-15);
+        assert!((pv.d1[0] / terminal + 1.).abs() < 2e-15);
+        assert!((pv.d2[0][0] / terminal - 1.).abs() < 2e-15);
+    }
+}
+
+#[test]
+fn amc_and_dual_rescale_rates_before_subtracting_opposite_carry() {
+    let e = AmcEngine {
+        n_steps: 2,
+        n_valuation_paths: 4,
+        n_calibration_paths: 8,
+        basis_degree: 1,
+        seed: 7,
+    };
+    let (r, q, t) = (1.6e308, -1.6e308, 1e-308);
+    let p = e.calibrate_policy_with_div(100., 100., 0., r, q, t, true);
+    let (v, _) = e.price_with_policy_and_div(&p, 100., 100., 0., r, q, t, true);
+    let b = e.andersen_broadie_primal_dual_bounds(&p, 100., 100., r, q, 0., t, true, 2);
+    let expected = 100. * ((-q * t).exp() - (-r * t).exp());
+    for got in [p.in_sample_continuation, v, b.lower_bound, b.upper_bound] {
+        assert!((got - expected).abs() < 1e-11, "{got} vs {expected}");
+    }
+}
+
+#[test]
+fn stopped_gbm_retains_nested_dividend_derivatives() {
+    use ql_ad::{Dual2, Jet1, Real};
+    type J = Jet1<Jet1<Dual2<1>>>;
+    let c = J::from_f64;
+    let (engine, _) = one_step_call();
+    for (s, k, q) in [(110., 100., -0.1_f64), (1e-300, 1., -720.)] {
+        let policy = engine.calibrate_policy_with_div(k, s, 0., 0., q, 1., true);
+        let at_expiry = s * (-q / 2.).exp() * (-q / 2.).exp();
+        let y = J::variable(Jet1::variable(Dual2::variable(q, 0)));
+        let ad = engine.price_with_policy_ad(&policy, c(s), c(k), c(0.), y, c(0.), c(1.));
+        let bounds = engine.andersen_broadie_primal_dual_bounds(
+            &policy,
+            c(s),
+            c(k),
+            c(0.),
+            y,
+            c(0.),
+            c(1.),
+            true,
+            2,
+        );
+        for pv in [ad, bounds.lower_bound, bounds.upper_bound] {
+            assert!((pv.v.dv.d2[0][0] / at_expiry + 1.).abs() < 2e-14);
+            assert!((pv.dv.dv.d2[0][0] / at_expiry - 1.).abs() < 2e-14);
+        }
+    }
+}
+
+#[test]
+fn stopping_averages_retain_finite_active_lanes() {
+    let (mut engine, policy) = one_step_call();
+    let d = ql_ad::Dual::<1>::from_value;
+    let spot = ql_ad::Dual {
+        val: 100.,
+        d: [1e308],
+    };
+    for n in [2, 4, 5] {
+        engine.n_valuation_paths = n;
+        let pv = engine.price_with_policy_ad(&policy, spot, d(1.), d(0.), d(0.), d(0.), d(1.));
+        let ab = engine.andersen_broadie_primal_dual_bounds(
+            &policy,
+            spot,
+            d(1.),
+            d(0.),
+            d(0.),
+            d(0.),
+            d(1.),
+            true,
+            n,
+        );
+        for value in [pv, ab.lower_bound, ab.upper_bound, ab.point_estimate] {
+            assert_eq!(value.val, 99.);
+            assert_eq!(value.d[0], 1e308);
+        }
+        assert_eq!(ab.duality_gap.into_parts(), d(0.).into_parts());
+    }
+}
+
+#[test]
+fn one_step_dual_uncertainty_depends_only_on_the_inner_draws() {
+    let (mut engine, policy) = one_step_call();
+    engine.n_valuation_paths = 4;
+    engine.seed = 4548;
+    // The drift is zero. At expiry the outer payoff cancels exactly
+    // against its martingale term, leaving each conditional mean.
+    let inner = PhiloxRng::new(engine.seed ^ 0x9e37_79b9_7f4a_7c15);
+    let means: [f64; 4] = std::array::from_fn(|p| {
+        let z = inner.normal4(1024 * p as u64 + 1, 0)[0].abs();
+        0.5 * (10. * z).exp_m1()
+    });
+    let expected = ((means[0] + means[1]) - (means[2] + means[3])).abs() / 4.;
+    let ab =
+        engine.andersen_broadie_primal_dual_bounds(&policy, 1., 1., 0., -50., 10., 1., true, 2);
+    assert!((ab.upper_se / expected - 1.).abs() < 1e-14);
+}
+
+#[test]
+fn andersen_broadie_preserves_the_outer_gbm_strike_contact() {
+    let (mut engine, policy) = one_step_call();
+    engine.n_valuation_paths = 2;
+    engine.seed = 0;
+    let z = PhiloxRng::new(2_000_000).normal4(0, 0)[0].abs();
+    let strike = 100. * (0.05 - 0.01 - 0.5 * 0.2 * 0.2 + 0.2 * z).exp();
+    let c = ql_ad::Dual::<1>::from_value;
+    let result = engine.andersen_broadie_primal_dual_bounds(
+        &policy,
+        c(100.),
+        ql_ad::Dual::variable(strike, 0),
+        c(0.05),
+        c(0.01),
+        c(0.2),
+        c(1.),
+        true,
+        2,
+    );
+    assert_eq!(result.lower_bound.val, 0.);
+    assert_eq!(result.lower_bound.d[0], -0.5 * (-0.05_f64).exp());
 }
 
 #[test]

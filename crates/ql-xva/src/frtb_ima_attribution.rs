@@ -1,13 +1,18 @@
 //! Single-reverse-pass `FRTB-IMA` DAG capital attribution, Bland-Simplex Clarke subdifferential
 //! vertex filtering, Scaringi–Bianchetti stratified antithetic Shapley desk allocation, and
 //! outward-rounded selective interval Expected Shortfall repricing (`Sui, arXiv:2609.32238`).
+//! DAG and coalition books supply standalone desk charges and use additive SA across desks.
 
 use crate::frtb_ima::{
-    BaselFrtbImaError, IMA_DENOMINATOR_FLOOR, Ima90BlockScenarioSet, ImaLiquidityHorizon,
-    ImaPeriodSet, ImaRiskClass, ImaScope, NmrfSesReport, NmrfStressBucket, PlatZone,
-    basel_backtesting_multiplier, compute_empirical_es_acerbi_tasche, compute_imcc_90_blocks,
-    compute_nmrf_ses_report, exact_tail_parameters,
+    BaselFrtbImaError, Ima90BlockScenarioSet, ImaLiquidityHorizon, ImaPeriodSet, ImaRiskClass,
+    ImaScope, Imcc90BlockReport, MIN_IMA_SCENARIOS, NmrfStressBucket, PlatZone,
+    aggregate_ima_capital, aggregate_imcc, compute_empirical_es_acerbi_tasche,
+    compute_imcc_90_blocks, empirical_tail_mean, exact_tail_parameters, ima_averages,
+    try_basel_backtesting_multiplier, try_compute_nmrf_ses,
 };
+use crate::metrics::ExposureSum;
+use crate::saccr::signed_sum;
+use ql_math::sample_moments::OrderedSum;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Trade-level stressed loss vector across `M` trades for a single `NMRF` bucket (`MAR33.16–17`).
@@ -80,7 +85,8 @@ pub struct ImaDagScenarioBook {
     pub desks: Vec<ImaDeskClassification>,
     /// `[trade m][desk d]` standalone `SA` capital contributions (`SA_d = sum_m w_m sa_{m,d}`).
     pub trade_desk_sa: Vec<Vec<f64>>,
-    /// `[trade m]` `DRC_IMA` capital contributions (`DRC_IMA = sum_m w_m drc_m`).
+    /// `[trade m]` `DRC_IMA` contributions. The aggregate must be nonnegative.
+    /// The linear allocation `w_m drc_m` includes offsets at a zero net charge.
     pub trade_drc_ima: Vec<f64>,
     /// Bank-wide 250-day `99%` VaR exception count determining `m_c in [1.5, 2.0]`.
     pub bank_wide_var_99_exceptions: usize,
@@ -92,7 +98,7 @@ pub struct ImaDagScenarioBook {
     pub rho_imcc: f64,
     /// Non-idiosyncratic `NMRF` correlation (`0.6` per `MAR33.17`).
     pub rho_ses: f64,
-    /// Whether to enforce the `MAR33.12` `75%` `ES_RC(All) / ES_FC(All)` gate on current day.
+    /// Check current group coverage against [`crate::frtb_ima::DEFAULT_REDUCED_SET_MIN_RATIO`].
     pub enforce_75pct_gate: bool,
 }
 
@@ -117,7 +123,9 @@ pub struct ImaDagAttributionReport {
     pub frozen_prior_history_acr: f64,
     /// `sum_{m=0}^{M-1} A_m^{ACR} + R^{frozen}`.
     pub euler_reconstruction_sum: f64,
-    /// `|sum_{m=0}^{M-1} A_m^{ACR} + R^{frozen} - ACR|`.
+    /// `|sum_{m=0}^{M-1} A_m^{ACR} + R^{frozen} - ACR|` from the
+    /// reported binary64 allocations. A residual smaller than the spacing
+    /// of offsetting trade amounts can survive in the portfolio charge.
     pub euler_conservation_residual: f64,
     /// Per-scope indirect stress-ratio trade attributions `a_m^{ratio}(c)` (`sum_m a_m^{ratio}(c) == 0`).
     pub scope_ratio_trade_attributions: [Vec<f64>; 6],
@@ -127,22 +135,40 @@ pub struct ImaDagAttributionReport {
     pub scenario_date_adjoints: [[[Vec<f64>; 3]; 5]; 6],
 }
 
+#[derive(Default)]
 struct RecordedBlockTail {
     num_scenarios: usize,
-    es: f64,
     active_tail: Vec<(usize, f64)>,
 }
 
 struct RecordedDayForward {
-    all_scope_synthesized: Option<[[Vec<Vec<f64>>; 3]; 5]>,
     blocks: [[[RecordedBlockTail; 3]; 5]; 6],
-    cascade_es: [[f64; 3]; 6],
-    stress_ratios: [f64; 6],
-    ratio_strictly_active: [bool; 6],
-    imcc_total: f64,
-    nmrf_totals: Vec<f64>,
-    ses_report: NmrfSesReport<f64>,
-    non_id_sum: f64,
+    imcc: Imcc90BlockReport,
+    nmrf_slopes: Vec<f64>,
+    total_ses: f64,
+}
+
+// A synthesized All scope consumes the original class rows. Rounding
+// each trade's cross-class subtotal first can erase an offsetting loss.
+fn scope_matrices<'a>(
+    scope: ImaScope,
+    classes: &'a [[[Vec<Vec<f64>>; 3]; 5]; 5],
+    all: Option<&'a [[Vec<Vec<f64>>; 3]; 5]>,
+    j: usize,
+    p: usize,
+) -> impl Iterator<Item = &'a Vec<Vec<f64>>> + Clone {
+    let single = match scope {
+        ImaScope::All => all.map(|m| &m[j][p]),
+        ImaScope::RiskClass(rc) => Some(&classes[rc.index()][j][p]),
+    };
+    let extra = if single.is_some() {
+        &classes[..0]
+    } else {
+        &classes[..]
+    };
+    single
+        .into_iter()
+        .chain(extra.iter().map(move |rc| &rc[j][p]))
 }
 
 fn validate_matrix(
@@ -150,11 +176,11 @@ fn validate_matrix(
     num_trades: usize,
     label: &str,
 ) -> Result<(), BaselFrtbImaError> {
-    if mat.len() < 20 {
+    if mat.len() < MIN_IMA_SCENARIOS {
         return Err(BaselFrtbImaError::InsufficientScenarios {
             scope: label.to_owned(),
             count: mat.len(),
-            min_required: 20,
+            min_required: MIN_IMA_SCENARIOS,
         });
     }
     for row in mat {
@@ -171,6 +197,18 @@ fn validate_matrix(
     Ok(())
 }
 
+fn nonnegative_charge(value: f64, label: &str) -> Result<f64, BaselFrtbImaError> {
+    if !value.is_finite() {
+        Err(BaselFrtbImaError::NonFiniteInput(label.into()))
+    } else if value < 0. {
+        Err(BaselFrtbImaError::InvalidParameter(format!(
+            "{label} cannot be negative"
+        )))
+    } else {
+        Ok(value)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn forward_record_day(
     num_trades: usize,
@@ -182,6 +220,7 @@ fn forward_record_day(
     rho_imcc: f64,
     rho_ses: f64,
     enforce_75pct_gate: bool,
+    record: bool,
 ) -> Result<RecordedDayForward, BaselFrtbImaError> {
     for rc in ImaRiskClass::ALL {
         let k = rc.index();
@@ -198,7 +237,7 @@ fn forward_record_day(
         }
     }
 
-    let synthesized = if let Some(explicit_all) = all_scope_blocks {
+    if let Some(explicit_all) = all_scope_blocks {
         for horizon in ImaLiquidityHorizon::ALL {
             let j = horizon.index();
             for period in ImaPeriodSet::ALL {
@@ -210,10 +249,7 @@ fn forward_record_day(
                 )?;
             }
         }
-        None
     } else {
-        let mut syn: [[Vec<Vec<f64>>; 3]; 5] =
-            std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
         for horizon in ImaLiquidityHorizon::ALL {
             let j = horizon.index();
             for period in ImaPeriodSet::ALL {
@@ -228,102 +264,56 @@ fn forward_record_day(
                         )));
                     }
                 }
-                let mut combined = vec![vec![0.0_f64; num_trades]; s_len];
-                for rc in ImaRiskClass::ALL {
-                    let src = &risk_class_blocks[rc.index()][j][p];
-                    for s in 0..s_len {
-                        for m in 0..num_trades {
-                            combined[s][m] += src[s][m];
-                        }
-                    }
-                }
-                syn[j][p] = combined;
             }
         }
-        Some(syn)
-    };
+    }
 
-    let all_ref = all_scope_blocks.unwrap_or_else(|| synthesized.as_ref().expect("synthesized"));
-
-    let mut cascade_es = [[0.0_f64; 3]; 6];
-    let mut blocks_opt: [[[Option<RecordedBlockTail>; 3]; 5]; 6] =
-        std::array::from_fn(|_| std::array::from_fn(|_| std::array::from_fn(|_| None)));
+    let mut block_es = [[[0.0; 3]; 5]; 6];
+    let mut blocks: [[[RecordedBlockTail; 3]; 5]; 6] = Default::default();
 
     let mut port_losses = Vec::new();
     for scope in ImaScope::ALL {
         let c = scope.index();
         for period in ImaPeriodSet::ALL {
             let p = period.index();
-            let mut sum_sq = 0.0_f64;
             for horizon in ImaLiquidityHorizon::ALL {
                 let j = horizon.index();
-                let mat = match scope {
-                    ImaScope::All => &all_ref[j][p],
-                    ImaScope::RiskClass(rc) => &risk_class_blocks[rc.index()][j][p],
-                };
+                let matrices = scope_matrices(scope, risk_class_blocks, all_scope_blocks, j, p);
+                let count = matrices.clone().next().unwrap().len();
                 port_losses.clear();
-                port_losses.reserve(mat.len().saturating_sub(port_losses.capacity()));
-                for row in mat {
-                    let mut loss = 0.0_f64;
-                    for m in 0..num_trades {
-                        loss += weights[m] * row[m];
+                port_losses.reserve(count);
+                port_losses.extend((0..count).map(|s| {
+                    dot_pairs(
+                        matrices
+                            .clone()
+                            .flat_map(|m| weights.iter().copied().zip(m[s].iter().copied())),
+                    )
+                }));
+                let es = compute_empirical_es_acerbi_tasche(&port_losses, confidence)?;
+                block_es[c][j][p] = es.es;
+                let block = &mut blocks[c][j][p];
+                block.num_scenarios = count;
+                if record {
+                    let k = es.tail_full_count;
+                    let fraction = es.tail_fractional_weight;
+                    let mass = k as f64 + fraction;
+                    block.active_tail.extend(
+                        es.sorted_scenario_indices[..k]
+                            .iter()
+                            .map(|&idx| (idx, 1. / mass)),
+                    );
+                    if fraction > 0. {
+                        block
+                            .active_tail
+                            .push((es.sorted_scenario_indices[k], fraction / mass));
                     }
-                    port_losses.push(loss);
                 }
-                let es_res = compute_empirical_es_acerbi_tasche(&port_losses, confidence)?;
-                let (tail_mass, k_tail, theta) = exact_tail_parameters(mat.len(), confidence)?;
-                let inv_mass = 1.0 / tail_mass;
-                let mut active_tail =
-                    Vec::with_capacity(k_tail + usize::from(theta > 0.0 && k_tail < mat.len()));
-                for &idx in es_res.sorted_scenario_indices.iter().take(k_tail) {
-                    active_tail.push((idx, inv_mass));
-                }
-                if theta > 0.0 && k_tail < mat.len() {
-                    active_tail.push((es_res.sorted_scenario_indices[k_tail], theta * inv_mass));
-                }
-                let w = horizon.cascade_weight();
-                let scaled = w * es_res.es;
-                sum_sq += scaled * scaled;
-                blocks_opt[c][j][p] = Some(RecordedBlockTail {
-                    num_scenarios: mat.len(),
-                    es: es_res.es,
-                    active_tail,
-                });
             }
-            cascade_es[c][p] = sum_sq.sqrt();
         }
     }
+    let imcc = aggregate_imcc(block_es, rho_imcc, enforce_75pct_gate)?;
 
-    let es_fc_all = cascade_es[0][ImaPeriodSet::FullCurrent.index()];
-    let es_rc_all = cascade_es[0][ImaPeriodSet::ReducedCurrent.index()];
-    if enforce_75pct_gate && es_fc_all > 0.0 && (es_rc_all / es_fc_all) < 0.75 {
-        return Err(BaselFrtbImaError::InsufficientReducedSetCoverage {
-            ratio: es_rc_all / es_fc_all,
-        });
-    }
-
-    let mut stress_ratios = [1.0_f64; 6];
-    let mut ratio_strictly_active = [false; 6];
-    let mut scope_imcc = [0.0_f64; 6];
-    for c in 0..6 {
-        let fc = cascade_es[c][ImaPeriodSet::FullCurrent.index()];
-        let rc = cascade_es[c][ImaPeriodSet::ReducedCurrent.index()];
-        let rs = cascade_es[c][ImaPeriodSet::ReducedStressed.index()];
-        if rc > IMA_DENOMINATOR_FLOOR && fc > rc {
-            stress_ratios[c] = fc / rc;
-            ratio_strictly_active[c] = true;
-        } else {
-            stress_ratios[c] = 1.0;
-            ratio_strictly_active[c] = false;
-        }
-        scope_imcc[c] = rs * stress_ratios[c];
-    }
-    let constrained_sum: f64 = scope_imcc[1..6].iter().sum();
-    let imcc_total = rho_imcc * scope_imcc[0] + (1.0 - rho_imcc) * constrained_sum;
-
-    let mut nmrf_totals = Vec::with_capacity(nmrf_buckets.len());
     let mut scalar_buckets = Vec::with_capacity(nmrf_buckets.len());
-    let mut non_id_sum = 0.0_f64;
     for b in nmrf_buckets {
         let row = b.trade_slice();
         if row.len() != num_trades {
@@ -336,45 +326,60 @@ fn forward_record_day(
                 "TradeNmrfContribution".to_owned(),
             ));
         }
-        let mut tot = 0.0_f64;
-        for m in 0..num_trades {
-            tot += weights[m] * row[m];
-        }
-        if tot < -1e-13 {
-            return Err(BaselFrtbImaError::InvalidParameter(
-                "portfolio NMRF bucket stressed ES cannot be negative".to_owned(),
-            ));
-        }
-        let tot_clamped = tot.max(0.0);
-        nmrf_totals.push(tot_clamped);
-        match b {
+        let tot_clamped =
+            nonnegative_charge(dot(weights, row), "portfolio NMRF bucket stressed ES")?;
+        scalar_buckets.push(match b {
             TradeNmrfContribution::IdiosyncraticCsr(_) => {
-                scalar_buckets.push(NmrfStressBucket::IdiosyncraticCsr(tot_clamped));
+                NmrfStressBucket::IdiosyncraticCsr(tot_clamped)
             }
             TradeNmrfContribution::IdiosyncraticEquity(_) => {
-                scalar_buckets.push(NmrfStressBucket::IdiosyncraticEquity(tot_clamped));
+                NmrfStressBucket::IdiosyncraticEquity(tot_clamped)
             }
             TradeNmrfContribution::NonIdiosyncratic(_) => {
-                non_id_sum += tot_clamped;
-                scalar_buckets.push(NmrfStressBucket::NonIdiosyncratic(tot_clamped));
+                NmrfStressBucket::NonIdiosyncratic(tot_clamped)
             }
-        }
+        });
     }
-    let ses_report = compute_nmrf_ses_report(&scalar_buckets, rho_ses);
-
-    let blocks = blocks_opt
-        .map(|by_h| by_h.map(|by_p| by_p.map(|opt| opt.expect("initialized recorded block"))));
+    let report = try_compute_nmrf_ses(&scalar_buckets, rho_ses)?;
+    if !record {
+        return Ok(RecordedDayForward {
+            blocks,
+            imcc,
+            nmrf_slopes: Vec::new(),
+            total_ses: report.total_ses,
+        });
+    }
+    let normalize = |x, norm| if norm > 0.0 { x / norm } else { 0.0 };
+    // Differentiate the correlated norm in units of SES. The unscaled
+    // sum of systematic stresses may exceed the floating-point range.
+    let systematic = |x| normalize(x, report.non_idiosyncratic_ses);
+    let common = rho_ses
+        * rho_ses
+        * scalar_buckets
+            .iter()
+            .filter_map(|&b| match b {
+                NmrfStressBucket::NonIdiosyncratic(x) => Some(systematic(x)),
+                _ => None,
+            })
+            .sum::<f64>();
+    let nmrf_slopes = scalar_buckets
+        .into_iter()
+        .map(|b| match b {
+            NmrfStressBucket::IdiosyncraticCsr(x) => normalize(x, report.idiosyncratic_csr_ses),
+            NmrfStressBucket::IdiosyncraticEquity(x) => {
+                normalize(x, report.idiosyncratic_equity_ses)
+            }
+            NmrfStressBucket::NonIdiosyncratic(x) => {
+                common + (1. - rho_ses * rho_ses) * systematic(x)
+            }
+        })
+        .collect();
 
     Ok(RecordedDayForward {
-        all_scope_synthesized: synthesized,
         blocks,
-        cascade_es,
-        stress_ratios,
-        ratio_strictly_active,
-        imcc_total,
-        nmrf_totals,
-        ses_report,
-        non_id_sum,
+        imcc,
+        nmrf_slopes,
+        total_ses: report.total_ses,
     })
 }
 
@@ -387,40 +392,31 @@ fn reverse_accumulate_day(
     nmrf_buckets: &[TradeNmrfContribution],
     recorded: &RecordedDayForward,
     rho_imcc: f64,
-    rho_ses: f64,
     bar_imcc: f64,
     bar_ses: f64,
-    trade_acr_out: &mut [f64],
-    mut unit_imcc_out: Option<&mut [f64]>,
-    mut unit_ses_out: Option<&mut [f64]>,
-    mut ratio_diag_out: Option<&mut [Vec<f64>; 6]>,
+    trade_acr_out: &mut [OrderedSum<f64>],
+    mut unit_imcc_out: Option<&mut [OrderedSum<f64>]>,
+    mut unit_ses_out: Option<&mut [OrderedSum<f64>]>,
+    mut ratio_diag_out: Option<&mut [Vec<OrderedSum<f64>>; 6]>,
     mut scenario_adjoints_out: Option<&mut [[[Vec<f64>; 3]; 5]; 6]>,
 ) {
-    let all_ref = all_scope_blocks.unwrap_or_else(|| {
-        recorded
-            .all_scope_synthesized
-            .as_ref()
-            .expect("synthesized")
-    });
-
     for scope in ImaScope::ALL {
         let c = scope.index();
         let scope_weight = if c == 0 { rho_imcc } else { 1.0 - rho_imcc };
-        let fc = recorded.cascade_es[c][ImaPeriodSet::FullCurrent.index()];
-        let rc = recorded.cascade_es[c][ImaPeriodSet::ReducedCurrent.index()];
-        let rs = recorded.cascade_es[c][ImaPeriodSet::ReducedStressed.index()];
+        let ratio = recorded.imcc.stress_ratios[c];
+        let rc = recorded.imcc.cascade_es[c][ImaPeriodSet::ReducedCurrent.index()];
+        let rs = recorded.imcc.cascade_es[c][ImaPeriodSet::ReducedStressed.index()];
 
-        let (d_imcc_c_d_fc, d_imcc_c_d_rc) = if recorded.ratio_strictly_active[c] {
-            (rs / rc, -rs * fc / (rc * rc))
+        let (d_imcc_c_d_fc, d_imcc_c_d_rc) = if ratio > 1.0 {
+            (rs / rc, -recorded.imcc.scope_imcc[c] / rc)
         } else {
             (0.0, 0.0)
         };
-        let d_imcc_c_d_rs = recorded.stress_ratios[c];
-        let d_imcc_c_d_p = [d_imcc_c_d_fc, d_imcc_c_d_rc, d_imcc_c_d_rs];
+        let d_imcc_c_d_p = [d_imcc_c_d_fc, d_imcc_c_d_rc, ratio];
 
         for period in ImaPeriodSet::ALL {
             let p = period.index();
-            let casc = recorded.cascade_es[c][p];
+            let casc = recorded.imcc.cascade_es[c][p];
             let d_scope_imcc = d_imcc_c_d_p[p];
             let unit_bar_casc = scope_weight * d_scope_imcc;
             let acr_bar_casc = bar_imcc * unit_bar_casc;
@@ -431,14 +427,14 @@ fn reverse_accumulate_day(
                 if let Some(scen_adj) = scenario_adjoints_out.as_deref_mut() {
                     scen_adj[c][j][p].resize(blk.num_scenarios, 0.0);
                 }
-                if casc <= IMA_DENOMINATOR_FLOOR {
+                if casc == 0.0 {
                     continue;
                 }
                 let w = horizon.cascade_weight();
-                let d_casc_d_es = (w * w * blk.es) / casc;
+                let d_casc_d_es = (w * w) * (recorded.imcc.block_es[c][j][p] / casc);
                 let unit_bar_es = unit_bar_casc * d_casc_d_es;
                 let acr_bar_es = acr_bar_casc * d_casc_d_es;
-                let ratio_bar_es = if p < 2 && recorded.ratio_strictly_active[c] {
+                let ratio_bar_es = if p < 2 && ratio > 1.0 {
                     d_scope_imcc * d_casc_d_es
                 } else {
                     0.0
@@ -451,13 +447,8 @@ fn reverse_accumulate_day(
                     continue;
                 }
 
-                let mat = match scope {
-                    ImaScope::All => &all_ref[j][p],
-                    ImaScope::RiskClass(rc_enum) => &risk_class_blocks[rc_enum.index()][j][p],
-                };
-
+                let matrices = scope_matrices(scope, risk_class_blocks, all_scope_blocks, j, p);
                 for &(s_idx, tail_w) in &blk.active_tail {
-                    let row = &mat[s_idx];
                     let scen_acr_adj = acr_bar_es * tail_w;
                     if let Some(scen_adj) = scenario_adjoints_out.as_deref_mut() {
                         scen_adj[c][j][p][s_idx] = scen_acr_adj;
@@ -465,16 +456,19 @@ fn reverse_accumulate_day(
                     let scen_unit_adj = unit_bar_es * tail_w;
                     let scen_ratio_adj = ratio_bar_es * tail_w;
 
-                    for m in 0..num_trades {
-                        let wm_loss = weights[m] * row[m];
-                        trade_acr_out[m] += scen_acr_adj * wm_loss;
-                        if let Some(u_imcc) = unit_imcc_out.as_deref_mut() {
-                            u_imcc[m] += scen_unit_adj * wm_loss;
-                        }
-                        if scen_ratio_adj != 0.0
-                            && let Some(r_diag) = ratio_diag_out.as_deref_mut()
-                        {
-                            r_diag[c][m] += scen_ratio_adj * wm_loss;
+                    for matrix in matrices.clone() {
+                        let row = &matrix[s_idx];
+                        for m in 0..num_trades {
+                            let contribution = |adj| weighted_loss(adj, weights[m], row[m]);
+                            trade_acr_out[m].add(contribution(scen_acr_adj));
+                            if let Some(u_imcc) = unit_imcc_out.as_deref_mut() {
+                                u_imcc[m].add(contribution(scen_unit_adj));
+                            }
+                            if scen_ratio_adj != 0.0
+                                && let Some(r_diag) = ratio_diag_out.as_deref_mut()
+                            {
+                                r_diag[c][m].add(contribution(scen_ratio_adj));
+                            }
                         }
                     }
                 }
@@ -482,45 +476,27 @@ fn reverse_accumulate_day(
         }
     }
 
-    let rho_sq = rho_ses * rho_ses;
-    for (b_idx, bucket) in nmrf_buckets.iter().enumerate() {
-        let tot = recorded.nmrf_totals[b_idx];
-        let unit_bar_bucket = match bucket {
-            TradeNmrfContribution::IdiosyncraticCsr(_) => {
-                if recorded.ses_report.idiosyncratic_csr_ses > IMA_DENOMINATOR_FLOOR {
-                    tot / recorded.ses_report.idiosyncratic_csr_ses
-                } else {
-                    0.0
-                }
-            }
-            TradeNmrfContribution::IdiosyncraticEquity(_) => {
-                if recorded.ses_report.idiosyncratic_equity_ses > IMA_DENOMINATOR_FLOOR {
-                    tot / recorded.ses_report.idiosyncratic_equity_ses
-                } else {
-                    0.0
-                }
-            }
-            TradeNmrfContribution::NonIdiosyncratic(_) => {
-                if recorded.ses_report.non_idiosyncratic_ses > IMA_DENOMINATOR_FLOOR {
-                    (rho_sq * recorded.non_id_sum + (1.0 - rho_sq) * tot)
-                        / recorded.ses_report.non_idiosyncratic_ses
-                } else {
-                    0.0
-                }
-            }
-        };
+    for (bucket, &unit_bar_bucket) in nmrf_buckets.iter().zip(&recorded.nmrf_slopes) {
         if unit_bar_bucket == 0.0 {
             continue;
         }
         let acr_bar_bucket = bar_ses * unit_bar_bucket;
         let row = bucket.trade_slice();
         for m in 0..num_trades {
-            let wm_s = weights[m] * row[m];
-            trade_acr_out[m] += acr_bar_bucket * wm_s;
+            trade_acr_out[m].add(weighted_loss(acr_bar_bucket, weights[m], row[m]));
             if let Some(u_ses) = unit_ses_out.as_deref_mut() {
-                u_ses[m] += unit_bar_bucket * wm_s;
+                u_ses[m].add(weighted_loss(unit_bar_bucket, weights[m], row[m]));
             }
         }
+    }
+}
+
+fn weighted_loss(adjoint: f64, weight: f64, loss: f64) -> f64 {
+    let amount = weight * loss;
+    if amount.is_normal() || loss == 0. || weight == 0. {
+        adjoint * amount
+    } else {
+        (ql_ad::ScaledJetCoeff::from_f64(weight) * loss * adjoint).to_f64()
     }
 }
 
@@ -528,14 +504,30 @@ fn reverse_accumulate_day(
 pub fn evaluate_frtb_ima_acr_from_dag_book(
     book: &ImaDagScenarioBook,
 ) -> Result<f64, BaselFrtbImaError> {
-    Ok(attribute_frtb_ima_acr_dag(book)?.acr_total)
+    Ok(forward_dag(book, false)?.capital.total)
 }
 
-/// Propagate exact Euler/Clarke adjoints in a single reverse pass from `ACR` down to every
-/// live trade `m` and scenario date `s` across the 90-block `FRTB-IMA` computation DAG.
-pub fn attribute_frtb_ima_acr_dag(
+struct DagForward<'a> {
+    weights: std::borrow::Cow<'a, [f64]>,
+    day0: RecordedDayForward,
+    live_prior_recorded: Vec<RecordedDayForward>,
+    capital: crate::frtb_ima::ImaCapital,
+    c_a: f64,
+    imcc_current: f64,
+    ses_current: f64,
+    drc_ima: f64,
+    sa_elig: f64,
+    sa_fallback: f64,
+    rolling_branch_active: bool,
+    has_eligible_desks: bool,
+    m_c: f64,
+}
+
+fn forward_dag(
     book: &ImaDagScenarioBook,
-) -> Result<ImaDagAttributionReport, BaselFrtbImaError> {
+    record: bool,
+) -> Result<DagForward<'_>, BaselFrtbImaError> {
+    let m_c = try_basel_backtesting_multiplier(book.bank_wide_var_99_exceptions)?;
     let m_trades = book.num_trades;
     if m_trades == 0 {
         return Err(BaselFrtbImaError::InvalidDimension(
@@ -557,24 +549,6 @@ pub fn attribute_frtb_ima_acr_dag(
             "rho_ses must lie in [0, 1]".to_owned(),
         ));
     }
-
-    let unit_weights;
-    let weights: &[f64] = if let Some(w) = &book.trade_weights {
-        if w.len() != m_trades {
-            return Err(BaselFrtbImaError::InvalidDimension(
-                "trade_weights length != num_trades".to_owned(),
-            ));
-        }
-        if w.iter().any(|x| !x.is_finite()) {
-            return Err(BaselFrtbImaError::NonFiniteInput(
-                "trade_weights".to_owned(),
-            ));
-        }
-        w
-    } else {
-        unit_weights = vec![1.0_f64; m_trades];
-        &unit_weights
-    };
 
     let d_desks = book.desks.len();
     let mut seen_desks = BTreeSet::new();
@@ -603,27 +577,34 @@ pub fn attribute_frtb_ima_acr_dag(
         ));
     }
 
-    let mut desk_sa = vec![0.0_f64; d_desks];
-    for m in 0..m_trades {
-        for d in 0..d_desks {
-            desk_sa[d] += weights[m] * book.trade_desk_sa[m][d];
+    let owned_or_borrowed = if let Some(w) = &book.trade_weights {
+        if w.len() != m_trades {
+            return Err(BaselFrtbImaError::InvalidDimension(
+                "trade_weights length != num_trades".to_owned(),
+            ));
         }
-    }
-    if desk_sa.iter().any(|&sa| sa < -1e-13) {
-        return Err(BaselFrtbImaError::InvalidParameter(
-            "aggregated desk SA cannot be negative".to_owned(),
-        ));
-    }
+        if w.iter().any(|x| !x.is_finite()) {
+            return Err(BaselFrtbImaError::NonFiniteInput(
+                "trade_weights".to_owned(),
+            ));
+        }
+        std::borrow::Cow::Borrowed(w.as_slice())
+    } else {
+        std::borrow::Cow::Owned(vec![1.0_f64; m_trades])
+    };
+    let weights = owned_or_borrowed.as_ref();
 
-    let mut raw_drc = 0.0_f64;
-    for m in 0..m_trades {
-        raw_drc += weights[m] * book.trade_drc_ima[m];
+    let mut desk_sa = Vec::with_capacity(d_desks);
+    for d in 0..d_desks {
+        let amount = dot_pairs(
+            weights
+                .iter()
+                .copied()
+                .zip(book.trade_desk_sa.iter().map(|row| row[d])),
+        );
+        desk_sa.push(nonnegative_charge(amount, "aggregated desk SA")?);
     }
-    if raw_drc < -1e-13 {
-        return Err(BaselFrtbImaError::InvalidParameter(
-            "aggregated DRC_IMA cannot be negative".to_owned(),
-        ));
-    }
+    let raw_drc = nonnegative_charge(dot(weights, &book.trade_drc_ima), "aggregated DRC_IMA")?;
 
     let has_eligible_desks = book.desks.iter().any(|d| d.zone.is_ima_eligible());
 
@@ -637,6 +618,7 @@ pub fn attribute_frtb_ima_acr_dag(
         book.rho_imcc,
         book.rho_ses,
         book.enforce_75pct_gate && has_eligible_desks,
+        record && has_eligible_desks,
     )?;
 
     let live_prior_recorded = match &book.rolling_history {
@@ -676,6 +658,7 @@ pub fn attribute_frtb_ima_acr_dag(
                     book.rho_imcc,
                     book.rho_ses,
                     false,
+                    record && has_eligible_desks,
                 )?);
             }
             rec
@@ -683,45 +666,31 @@ pub fn attribute_frtb_ima_acr_dag(
     };
 
     let imcc_current = if has_eligible_desks {
-        day0.imcc_total
+        day0.imcc.imcc_total
     } else {
         0.0
     };
     let ses_current = if has_eligible_desks {
-        day0.ses_report.total_ses
+        day0.total_ses
     } else {
         0.0
     };
-    let drc_ima = if has_eligible_desks {
-        raw_drc.max(0.0)
-    } else {
-        0.0
-    };
+    let drc_ima = if has_eligible_desks { raw_drc } else { 0.0 };
 
-    let m_c = basel_backtesting_multiplier(book.bank_wide_var_99_exceptions);
     let (avg_imcc, avg_ses) = if !has_eligible_desks {
         (0.0, 0.0)
     } else {
         match &book.rolling_history {
             ImaRollingHistoryMode::StationaryCurrentDay => (imcc_current, ses_current),
             ImaRollingHistoryMode::FrozenPrior59Days(prior) => {
-                let s_i = imcc_current + prior.iter().map(|(x, _)| *x).sum::<f64>();
-                let s_s = ses_current + prior.iter().map(|(_, y)| *y).sum::<f64>();
-                (s_i / 60.0, s_s / 60.0)
+                ima_averages((imcc_current, ses_current), prior.iter().copied())
             }
-            ImaRollingHistoryMode::LivePrior59Days(_) => {
-                let s_i = imcc_current
-                    + live_prior_recorded
-                        .iter()
-                        .map(|r| r.imcc_total)
-                        .sum::<f64>();
-                let s_s = ses_current
-                    + live_prior_recorded
-                        .iter()
-                        .map(|r| r.ses_report.total_ses)
-                        .sum::<f64>();
-                (s_i / 60.0, s_s / 60.0)
-            }
+            ImaRollingHistoryMode::LivePrior59Days(_) => ima_averages(
+                (imcc_current, ses_current),
+                live_prior_recorded
+                    .iter()
+                    .map(|r| (r.imcc.imcc_total, r.total_ses)),
+            ),
         }
     };
 
@@ -738,7 +707,7 @@ pub fn attribute_frtb_ima_acr_dag(
     let mut sa_amber = 0.0_f64;
     let mut sa_fallback = 0.0_f64;
     for (d, desk) in book.desks.iter().enumerate() {
-        let sa_d = desk_sa[d].max(0.0);
+        let sa_d = desk_sa[d];
         match desk.zone {
             PlatZone::Green => sa_green += sa_d,
             PlatZone::Amber => sa_amber += sa_d,
@@ -746,61 +715,84 @@ pub fn attribute_frtb_ima_acr_dag(
         }
     }
     let sa_elig = sa_green + sa_amber;
-    let x_amber = if sa_amber > 0.0 && sa_elig > IMA_DENOMINATOR_FLOOR {
-        sa_amber / sa_elig
-    } else {
-        0.0
-    };
-    let surcharge_active = has_eligible_desks && x_amber > 0.0 && sa_elig > c_a;
-    let amber_plat_surcharge_h = if surcharge_active {
-        0.5 * x_amber * (sa_elig - c_a)
-    } else {
-        0.0
-    };
-    let acr_total = c_a + amber_plat_surcharge_h + drc_ima + sa_fallback;
+    let ima = c_a + drc_ima;
+    let capital = aggregate_ima_capital(ima, sa_elig, sa_amber, sa_elig, sa_fallback, None)?;
+    Ok(DagForward {
+        weights: owned_or_borrowed,
+        day0,
+        live_prior_recorded,
+        capital,
+        c_a,
+        imcc_current,
+        ses_current,
+        drc_ima,
+        sa_elig,
+        sa_fallback,
+        rolling_branch_active,
+        has_eligible_desks,
+        m_c,
+    })
+}
 
-    // Single reverse pass from bar_acr = 1.0
-    let mut bar_c_a = 1.0_f64;
-    let bar_h = 1.0_f64;
-    let bar_drc = if has_eligible_desks && raw_drc > 0.0 {
-        1.0
+/// Propagate exact Euler/Clarke adjoints in a single reverse pass from `ACR` down to every
+/// live trade `m` and scenario date `s` across the 90-block `FRTB-IMA` computation DAG.
+pub fn attribute_frtb_ima_acr_dag(
+    book: &ImaDagScenarioBook,
+) -> Result<ImaDagAttributionReport, BaselFrtbImaError> {
+    let DagForward {
+        weights,
+        day0,
+        live_prior_recorded,
+        capital,
+        c_a,
+        imcc_current,
+        ses_current,
+        drc_ima,
+        sa_elig,
+        sa_fallback,
+        rolling_branch_active,
+        has_eligible_desks,
+        m_c,
+    } = forward_dag(book, true)?;
+    let weights = weights.as_ref();
+    let m_trades = book.num_trades;
+    let d_desks = book.desks.len();
+    let ima = c_a + drc_ima;
+    let amber_plat_surcharge_h = capital.surcharge;
+    let acr_total = capital.total;
+
+    // DRC and C_A have identical adjoints inside the eligible charge.
+    let active = capital.x_amber > 0.0 && sa_elig > ima;
+    let half_share = if active { 0.5 * capital.x_amber } else { 0.0 };
+    let half_relative_gap = if active {
+        0.5 * ((sa_elig - ima) / sa_elig)
     } else {
         0.0
     };
-    let mut bar_desk_sa = vec![0.0_f64; d_desks];
-
-    if surcharge_active {
-        let gap = sa_elig - c_a;
-        let bar_x_amber = 0.5 * gap * bar_h;
-        let bar_sa_elig = 0.5 * x_amber * bar_h;
-        bar_c_a -= 0.5 * x_amber * bar_h;
-        let d_x_d_green = -sa_amber / (sa_elig * sa_elig);
-        let d_x_d_amber = sa_green / (sa_elig * sa_elig);
-        for (d, desk) in book.desks.iter().enumerate() {
-            match desk.zone {
-                PlatZone::Green => {
-                    bar_desk_sa[d] += bar_sa_elig + bar_x_amber * d_x_d_green;
-                }
-                PlatZone::Amber => {
-                    bar_desk_sa[d] += bar_sa_elig + bar_x_amber * d_x_d_amber;
-                }
-                PlatZone::Red | PlatZone::BacktestDisqualified => {}
-            }
-        }
-    }
+    let bar_c_a = 1.0 - half_share;
+    let bar_drc = if has_eligible_desks { bar_c_a } else { 0.0 };
+    let green_slope = if active {
+        half_share * (ima / sa_elig)
+    } else {
+        0.
+    };
+    let mut bar_desk_sa = vec![0.0; d_desks];
     for (d, desk) in book.desks.iter().enumerate() {
-        if !desk.zone.is_ima_eligible() {
-            bar_desk_sa[d] += 1.0;
-        }
+        bar_desk_sa[d] = match desk.zone {
+            PlatZone::Green => green_slope,
+            PlatZone::Amber => green_slope + half_relative_gap,
+            PlatZone::Red | PlatZone::BacktestDisqualified => 1.0,
+        };
     }
 
-    let mut trade_acr_attributions = vec![0.0_f64; m_trades];
+    let sums = || vec![OrderedSum::<f64>::default(); m_trades];
+    let mut trade_acr_attributions = sums();
     for m in 0..m_trades {
-        let mut sa_contrib = 0.0_f64;
-        for d in 0..d_desks {
-            sa_contrib += bar_desk_sa[d] * book.trade_desk_sa[m][d];
+        let contribution = &mut trade_acr_attributions[m];
+        contribution.add(weighted_loss(bar_drc, weights[m], book.trade_drc_ima[m]));
+        for (&adj, &sa) in bar_desk_sa.iter().zip(&book.trade_desk_sa[m]) {
+            contribution.add(weighted_loss(adj, weights[m], sa));
         }
-        trade_acr_attributions[m] += weights[m] * (bar_drc * book.trade_drc_ima[m] + sa_contrib);
     }
 
     let mut frozen_prior_history_acr = 0.0_f64;
@@ -812,21 +804,15 @@ pub fn attribute_frtb_ima_acr_dag(
         match &book.rolling_history {
             ImaRollingHistoryMode::StationaryCurrentDay => (bar_c_a * m_c, bar_c_a),
             ImaRollingHistoryMode::FrozenPrior59Days(prior) => {
-                let frozen_c_a: f64 = prior
-                    .iter()
-                    .map(|(imcc_u, ses_u)| (m_c / 60.0) * *imcc_u + (*ses_u / 60.0))
-                    .sum();
+                let (prior_i, prior_s) = ima_averages((0., 0.), prior.iter().copied());
+                let frozen_c_a = m_c * prior_i + prior_s;
                 frozen_prior_history_acr = bar_c_a * frozen_c_a;
                 (bar_c_a * (m_c / 60.0), bar_c_a / 60.0)
             }
             ImaRollingHistoryMode::LivePrior59Days(days) => {
                 let bar_imcc_u = bar_c_a * (m_c / 60.0);
                 let bar_ses_u = bar_c_a / 60.0;
-                let mut prior_sum = vec![0.0_f64; m_trades];
-                let mut prior_comp = vec![0.0_f64; m_trades];
-                let mut day_buf = vec![0.0_f64; m_trades];
                 for (day_spec, rec_u) in days.iter().zip(live_prior_recorded.iter()) {
-                    day_buf.fill(0.0);
                     reverse_accumulate_day(
                         m_trades,
                         weights,
@@ -835,34 +821,23 @@ pub fn attribute_frtb_ima_acr_dag(
                         &day_spec.nmrf_buckets,
                         rec_u,
                         book.rho_imcc,
-                        book.rho_ses,
                         bar_imcc_u,
                         bar_ses_u,
-                        &mut day_buf,
+                        &mut trade_acr_attributions,
                         None,
                         None,
                         None,
                         None,
                     );
-                    for m in 0..m_trades {
-                        let y = day_buf[m] - prior_comp[m];
-                        let t = prior_sum[m] + y;
-                        prior_comp[m] = (t - prior_sum[m]) - y;
-                        prior_sum[m] = t;
-                    }
-                }
-                for m in 0..m_trades {
-                    trade_acr_attributions[m] += prior_sum[m];
                 }
                 (bar_imcc_u, bar_ses_u)
             }
         }
     };
 
-    let mut trade_imcc_current_attributions = vec![0.0_f64; m_trades];
-    let mut trade_ses_current_attributions = vec![0.0_f64; m_trades];
-    let mut scope_ratio_trade_attributions: [Vec<f64>; 6] =
-        std::array::from_fn(|_| vec![0.0_f64; m_trades]);
+    let mut trade_imcc_current_attributions = sums();
+    let mut trade_ses_current_attributions = sums();
+    let mut scope_ratio_trade_attributions = std::array::from_fn(|_| sums());
     let mut scenario_date_adjoints: [[[Vec<f64>; 3]; 5]; 6] =
         std::array::from_fn(|_| std::array::from_fn(|_| std::array::from_fn(|_| Vec::new())));
 
@@ -875,7 +850,6 @@ pub fn attribute_frtb_ima_acr_dag(
             &book.nmrf_buckets,
             &day0,
             book.rho_imcc,
-            book.rho_ses,
             bar_imcc_0,
             bar_ses_0,
             &mut trade_acr_attributions,
@@ -894,11 +868,47 @@ pub fn attribute_frtb_ima_acr_dag(
         }
     }
 
-    let scope_ratio_cancellation_residuals: [f64; 6] =
-        std::array::from_fn(|c| scope_ratio_trade_attributions[c].iter().sum::<f64>().abs());
-    let euler_reconstruction_sum =
-        trade_acr_attributions.iter().sum::<f64>() + frozen_prior_history_acr;
+    // Keep the low part even for well-conditioned totals. A live history
+    // can accumulate many thousands of contributions to a single trade.
+    let values = |xs: Vec<OrderedSum<f64>>| {
+        xs.into_iter()
+            .map(|sum| {
+                let (high, low) = sum.split_value();
+                if high.is_finite() && low.is_finite() {
+                    high + low
+                } else {
+                    sum.value()
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let trade_acr_attributions = values(trade_acr_attributions);
+    let trade_imcc_current_attributions = values(trade_imcc_current_attributions);
+    let trade_ses_current_attributions = values(trade_ses_current_attributions);
+    let scope_ratio_trade_attributions = scope_ratio_trade_attributions.map(values);
+    let scope_ratio_cancellation_residuals: [f64; 6] = std::array::from_fn(|c| {
+        signed_sum(scope_ratio_trade_attributions[c].iter().copied()).abs()
+    });
+    let euler_reconstruction_sum = signed_sum(
+        trade_acr_attributions
+            .iter()
+            .copied()
+            .chain(std::iter::once(frozen_prior_history_acr)),
+    );
     let euler_conservation_residual = (euler_reconstruction_sum - acr_total).abs();
+
+    if !euler_conservation_residual.is_finite()
+        || trade_imcc_current_attributions
+            .iter()
+            .chain(trade_ses_current_attributions.iter())
+            .chain(scope_ratio_cancellation_residuals.iter())
+            .chain(scenario_date_adjoints.iter().flatten().flatten().flatten())
+            .any(|v| !v.is_finite())
+    {
+        return Err(BaselFrtbImaError::NonFiniteInput(
+            "FRTB-IMA attribution overflow".into(),
+        ));
+    }
 
     Ok(ImaDagAttributionReport {
         acr_total,
@@ -964,13 +974,25 @@ fn run_bland_simplex_phase(
                 rc[j] = 0.0;
             } else {
                 let mut z_j = 0.0_f64;
+                let mut scale = costs[j].abs();
                 for i in 0..m {
                     let cb = costs[basis[i]];
                     if cb != 0.0 {
-                        z_j += cb * tableau[i][j];
+                        let term = cb * tableau[i][j];
+                        z_j += term;
+                        scale += term.abs();
                     }
                 }
-                rc[j] = costs[j] - z_j;
+                if !scale.is_finite() {
+                    return Err(BaselFrtbImaError::LpSolverFailure(
+                        "reduced cost range".into(),
+                    ));
+                }
+                rc[j] = if scale > 0. {
+                    (costs[j] - z_j) / scale
+                } else {
+                    0.
+                };
             }
         }
 
@@ -987,7 +1009,7 @@ fn run_bland_simplex_phase(
             let a_ie = tableau[i][enter];
             if a_ie > 1e-11 {
                 let ratio = rhs[i].max(0.0) / a_ie;
-                let tol = 1e-12 * (1.0 + best_ratio.min(ratio));
+                let tol = 1e-12 * best_ratio.min(ratio);
                 match best_row {
                     None => {
                         best_row = Some(i);
@@ -1065,6 +1087,29 @@ fn pivot_gauss_jordan(
     basis[leave_row] = enter_col;
 }
 
+fn dot(x: &[f64], y: &[f64]) -> f64 {
+    dot_pairs(x.iter().copied().zip(y.iter().copied()))
+}
+
+fn dot_pairs(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> f64 {
+    // A close offset can be lost when each weight times loss is
+    // rounded separately, changing both the tail and its adjoints.
+    let mut peak = 0_f64;
+    let mut tiny = false;
+    let v = signed_sum(pairs.clone().map(|(a, b)| {
+        let term = a * b;
+        tiny |= term.abs() < f64::MIN_POSITIVE && a != 0. && b != 0.;
+        peak = peak.max(term.abs());
+        term
+    }));
+    if !tiny && v.is_finite() && (peak == 0. || v.abs() > f64::EPSILON.sqrt() * peak) {
+        return v;
+    }
+    let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+    let terms: Vec<_> = pairs.map(|(a, b)| (one, [a, b])).collect();
+    ql_ad::sum_products(&terms)
+}
+
 /// Self-contained Two-Phase Simplex LP solver with Bland's anti-cycling rule for
 /// `max c^T x` subject to `A_ub x <= b_ub` and `x >= 0`.
 pub fn solve_lp_two_phase_bland(
@@ -1090,7 +1135,7 @@ pub fn solve_lp_two_phase_bland(
     }
 
     if m == 0 {
-        if c_max.iter().any(|&c| c > 1e-12) {
+        if c_max.iter().any(|&c| c > 0.) {
             return Ok(BlandSimplexSolution {
                 status: BlandSimplexStatus::Unbounded,
                 primal: vec![0.0; n],
@@ -1108,30 +1153,75 @@ pub fn solve_lp_two_phase_bland(
         });
     }
 
-    let neg_rows: Vec<usize> = (0..m).filter(|&i| b_ub[i] < -1e-13).collect();
-    let n_art = neg_rows.len();
+    let n_art = b_ub.iter().filter(|&&b| b < 0.).count();
     let total_vars = n + m + n_art;
 
     let mut tableau = vec![vec![0.0_f64; total_vars]; m];
     let mut rhs = vec![0.0_f64; m];
     let mut basis = vec![0_usize; m];
-    let mut art_counter = 0_usize;
+    let mut artificial_rhs = Vec::with_capacity(n_art);
 
+    // In x_j = 2^e_j y_j, a nonzero RHS suggests the unit |b_i / A_ij|.
+    // Take exponents before dividing, then equilibrate rows and costs in
+    // these same units. This preserves the variable order in Bland's rule.
+    use ql_math::scaled_math::{frexp, scalbn};
+    let units: Vec<_> = (0..n)
+        .map(|j| {
+            a_ub.iter()
+                .zip(b_ub)
+                .filter(|(row, b)| row[j] != 0. && **b != 0.)
+                .map(|(row, &b)| frexp(b).1 - frexp(row[j]).1)
+                .min()
+                .unwrap_or_else(|| {
+                    // A variable can be restricted only by homogeneous rows (b_i = 0).
+                    a_ub.iter()
+                        .filter(|row| row[j] != 0.)
+                        .map(|row| {
+                            let peak = row.iter().map(|x| x.abs()).fold(0., f64::max);
+                            frexp(peak).1 - frexp(row[j]).1
+                        })
+                        .min()
+                        .unwrap_or(0)
+                })
+        })
+        .collect();
+    let normalize = |row: &[f64], out: &mut [f64]| {
+        let exponent = row
+            .iter()
+            .zip(&units)
+            .filter(|(x, _)| **x != 0.)
+            .map(|(&x, &unit)| frexp(x).1 + unit)
+            .max()?;
+        for ((target, &x), &unit) in out.iter_mut().zip(row).zip(&units) {
+            *target = scalbn(x, unit - exponent);
+        }
+        Some(exponent)
+    };
     for i in 0..m {
-        if b_ub[i] < -1e-13 {
-            for j in 0..n {
-                tableau[i][j] = -a_ub[i][j];
+        let negative = b_ub[i] < 0.;
+        let sign = if negative { -1. } else { 1. };
+        if let Some(exponent) = normalize(&a_ub[i], &mut tableau[i]) {
+            if negative {
+                for x in &mut tableau[i][..n] {
+                    *x = -*x;
+                }
             }
-            tableau[i][n + i] = -1.0;
-            let art_col = n + m + art_counter;
-            tableau[i][art_col] = 1.0;
-            rhs[i] = -b_ub[i];
-            basis[i] = art_col;
-            art_counter += 1;
+            rhs[i] = scalbn(b_ub[i].abs(), -exponent);
+            if !rhs[i].is_finite() || (rhs[i] == 0. && b_ub[i] != 0.) {
+                return Err(BaselFrtbImaError::LpSolverFailure(
+                    "constraint range".into(),
+                ));
+            }
         } else {
-            tableau[i][..n].copy_from_slice(&a_ub[i]);
-            tableau[i][n + i] = 1.0;
-            rhs[i] = b_ub[i].max(0.0);
+            rhs[i] = if b_ub[i] == 0. { 0. } else { 1. };
+        }
+        tableau[i][n + i] = sign;
+        if negative {
+            let art_col = n + m + artificial_rhs.len();
+            tableau[i][art_col] = 1.;
+            basis[i] = art_col;
+            artificial_rhs.push(rhs[i]);
+        } else {
             basis[i] = n + i;
         }
     }
@@ -1160,13 +1250,17 @@ pub fn solve_lp_two_phase_bland(
                 phase2_pivots: 0,
             });
         }
-        let mut art_sum = 0.0_f64;
-        for i in 0..m {
-            if basis[i] >= n + m {
-                art_sum += rhs[i];
-            }
+        if rhs.iter().any(|x| !x.is_finite()) {
+            return Err(BaselFrtbImaError::LpSolverFailure(
+                "phase one overflow".into(),
+            ));
         }
-        if art_sum > 1e-8 {
+        // A slack on an unrelated constraint cannot explain a nonzero artificial variable.
+        if basis
+            .iter()
+            .zip(&rhs)
+            .any(|(&j, &x)| j >= n + m && x > 1e-10 * artificial_rhs[j - n - m])
+        {
             return Ok(BlandSimplexSolution {
                 status: BlandSimplexStatus::Infeasible,
                 primal: vec![0.0; n],
@@ -1206,7 +1300,7 @@ pub fn solve_lp_two_phase_bland(
 
     let phase2_vars = n + m;
     let mut p2_costs = vec![0.0_f64; phase2_vars];
-    p2_costs[..n].copy_from_slice(c_max);
+    normalize(c_max, &mut p2_costs);
 
     let (p2_status, phase2_pivots) = run_bland_simplex_phase(
         &mut tableau,
@@ -1230,10 +1324,28 @@ pub fn solve_lp_two_phase_bland(
     let mut primal = vec![0.0_f64; n];
     for (i, &b_col) in basis.iter().enumerate() {
         if b_col < n {
-            primal[b_col] = rhs[i].max(0.0);
+            primal[b_col] = scalbn(rhs[i].max(0.0), units[b_col]);
         }
     }
-    let objective: f64 = primal.iter().zip(c_max.iter()).map(|(x, c)| x * c).sum();
+    let objective = dot(&primal, c_max);
+    if !objective.is_finite() || primal.iter().any(|x| !x.is_finite()) {
+        return Err(BaselFrtbImaError::LpSolverFailure(
+            "non-finite optimum".into(),
+        ));
+    }
+
+    for (row, &bound) in a_ub.iter().zip(b_ub) {
+        let used = dot(row, &primal);
+        let scale = row
+            .iter()
+            .zip(&primal)
+            .fold(bound.abs(), |s, (&a, &x)| s.max((a * x).abs()));
+        if !used.is_finite() || used - bound > 1e-9 * scale {
+            return Err(BaselFrtbImaError::LpSolverFailure(
+                "constraint residual".into(),
+            ));
+        }
+    }
 
     Ok(BlandSimplexSolution {
         status: BlandSimplexStatus::Optimal,
@@ -1344,7 +1456,17 @@ impl ClarkeSubdiffAnalysis {
         }
         let mut best = f64::NEG_INFINITY;
         for g in &self.realizable_vertices {
-            let dir_val: f64 = g.iter().zip(delta_w.iter()).map(|(gi, di)| gi * di).sum();
+            if g.len() != delta_w.len() {
+                return Err(BaselFrtbImaError::InvalidDimension(
+                    "vertex length mismatch".into(),
+                ));
+            }
+            let dir_val = dot(g, delta_w);
+            if !dir_val.is_finite() {
+                return Err(BaselFrtbImaError::NonFiniteInput(
+                    "Clarke directional derivative".into(),
+                ));
+            }
             if dir_val > best {
                 best = dir_val;
             }
@@ -1364,37 +1486,61 @@ fn generate_combinations(
     if k > n {
         return Ok(Vec::new());
     }
-    let mut results = Vec::new();
-    let mut current = Vec::with_capacity(k);
-
-    fn backtrack(
-        start: usize,
-        n: usize,
-        k: usize,
-        max_count: usize,
-        current: &mut Vec<usize>,
-        results: &mut Vec<Vec<usize>>,
-    ) -> Result<(), BaselFrtbImaError> {
-        if current.len() == k {
-            if results.len() >= max_count {
-                return Err(BaselFrtbImaError::InvalidParameter(format!(
-                    "tie combination count exceeds limit {max_count}"
-                )));
-            }
-            results.push(current.clone());
-            return Ok(());
-        }
-        let needed = k - current.len();
-        for idx in start..=(n - needed) {
-            current.push(idx);
-            backtrack(idx + 1, n, k, max_count, current, results)?;
-            current.pop();
-        }
-        Ok(())
+    // A nontrivial binomial coefficient is at least n. Avoid recursion
+    // proportional to the number of selected tied scenarios.
+    let too_many = || {
+        BaselFrtbImaError::InvalidParameter(format!(
+            "tie combination count exceeds limit {max_count}"
+        ))
+    };
+    if k < n && n > max_count {
+        return Err(too_many());
     }
-
-    backtrack(0, n, k, max_count, &mut current, &mut results)?;
+    let mut current: Vec<_> = (0..k).collect();
+    let mut results = Vec::new();
+    loop {
+        if results.len() >= max_count {
+            return Err(too_many());
+        }
+        results.push(current.clone());
+        let Some(i) = (0..k).rev().find(|&i| current[i] < n - k + i) else {
+            break;
+        };
+        current[i] += 1;
+        for j in i + 1..k {
+            current[j] = current[j - 1] + 1;
+        }
+    }
     Ok(results)
+}
+
+// Compare rows on their own scale. Unrelated bulk losses must not
+// collapse distinct vertices on the active face.
+fn same_direction(a: &[f64], b: &[f64], weights: &[f64], tie_tol: f64, relative: f64) -> bool {
+    let peak = a.iter().chain(b).map(|x| x.abs()).fold(0., f64::max);
+    a.iter().zip(b).zip(weights).all(|((&x, &y), &w)| {
+        let diff = (x - y).abs();
+        // Preserve the supplied cash tie tolerance for roundoff on held
+        // trades. A zero holding can still carry a new directional exposure.
+        diff <= relative * x.abs().max(y.abs())
+            || (w != 0. && tie_tol > 0. && diff <= relative * peak && diff * w.abs() <= tie_tol)
+    })
+}
+
+// Positive rescaling leaves the strict separating directions unchanged.
+fn separating_normal(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let half = a.iter().zip(b).any(|(&x, &y)| !(x - y).is_finite());
+    let mut row: Vec<_> = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| if half { x * 0.5 - y * 0.5 } else { x - y })
+        .collect();
+    let scale = row.iter().map(|x| x.abs()).fold(0., f64::max);
+    let norm = row.iter().map(|&x| (x / scale).powi(2)).sum::<f64>().sqrt();
+    for x in &mut row {
+        *x = (*x / scale) / norm;
+    }
+    row
 }
 
 /// Analyze the Clarke subdifferential `partial_C ES_alpha(w_0)` of empirical Expected Shortfall
@@ -1433,39 +1579,16 @@ pub fn analyze_es_clarke_subdifferential(
         }
     }
 
-    let (tail_mass, k_tail, theta) = exact_tail_parameters(s_count, alpha)?;
-    if k_tail == 0 && theta <= 0.0 {
-        return Err(BaselFrtbImaError::InvalidParameter(
-            "empty tail in Clarke ES analysis".to_owned(),
-        ));
-    }
-
-    let mut losses = vec![0.0_f64; s_count];
-    for s in 0..s_count {
-        losses[s] = scenario_trade_losses[s]
-            .iter()
-            .zip(weights.iter())
-            .map(|(l, w)| l * w)
-            .sum();
-    }
-    let mut order: Vec<usize> = (0..s_count).collect();
-    order.sort_by(|&a, &b| losses[b].total_cmp(&losses[a]).then_with(|| a.cmp(&b)));
-
-    let mut weighted_sum = 0.0_f64;
-    for &idx in order.iter().take(k_tail) {
-        weighted_sum += losses[idx];
-    }
-    if theta > 0.0 && k_tail < s_count {
-        weighted_sum += theta * losses[order[k_tail]];
-    }
-    let es_value = weighted_sum / tail_mass;
-
-    let cutoff_rank = if theta > 0.0 && k_tail < s_count {
-        k_tail
-    } else {
-        k_tail - 1
-    };
-    let var_cutoff = losses[order[cutoff_rank]];
+    let losses: Vec<_> = scenario_trade_losses
+        .iter()
+        .map(|row| dot(row, weights))
+        .collect();
+    let es = crate::frtb_ima::empirical_es(&losses, alpha)?;
+    let es_value = es.es;
+    let var_cutoff = es.var_quantile;
+    let k_tail = es.tail_full_count;
+    let theta = es.tail_fractional_weight;
+    let tail_mass = k_tail as f64 + theta;
 
     let mut sure_tail_scenarios = Vec::new();
     let mut tied_scenarios = Vec::new();
@@ -1477,321 +1600,117 @@ pub fn analyze_es_clarke_subdifferential(
         }
     }
 
-    let mut base_grad = vec![0.0_f64; m_trades];
-    for &s in &sure_tail_scenarios {
-        for m in 0..m_trades {
-            base_grad[m] += scenario_trade_losses[s][m];
-        }
-    }
-
-    let p = sure_tail_scenarios.len();
+    // Only one equivalence class can straddle the cutoff. With a
+    // fractional slot its class must be that boundary class.
     let q = tied_scenarios.len();
-    let inv_mass = 1.0 / tail_mass;
-
-    let max_abs_loss = scenario_trade_losses
-        .iter()
-        .flat_map(|row| row.iter())
-        .map(|x| x.abs())
-        .fold(0.0_f64, f64::max);
-    let loss_scale = max_abs_loss.max(f64::MIN_POSITIVE);
-    let row_equiv_tol = 1e-13 * loss_scale;
-    let dedup_tol = 1e-12 * loss_scale;
-
-    let normalize_diff_rows = |raw_rows: Vec<Vec<f64>>| -> Vec<Vec<f64>> {
-        let mut out = Vec::with_capacity(raw_rows.len());
-        for row in raw_rows {
-            let max_abs = row.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
-            if max_abs <= row_equiv_tol {
-                continue;
-            }
-            let unit_norm = row
-                .iter()
-                .map(|&x| {
-                    let u = x / max_abs;
-                    u * u
-                })
-                .sum::<f64>()
-                .sqrt();
-            if unit_norm > 0.0 && unit_norm.is_finite() {
-                out.push(row.into_iter().map(|x| (x / max_abs) / unit_norm).collect());
-            }
-        }
-        out
-    };
-
-    // Partition tied scenarios into equivalence classes of identical trade-loss vectors
-    // (`||L_a - L_b||_inf <= 1e-13 * loss_scale`) so duplicate rows never inject zero
-    // constraints into the directional separation LP.
-    let mut class_of_pos = vec![0_usize; q];
-    let mut class_rep_rows: Vec<&[f64]> = Vec::new();
-    let mut class_sizes: Vec<usize> = Vec::new();
-    for (pos, &scen_idx) in tied_scenarios.iter().enumerate() {
-        let row = &scenario_trade_losses[scen_idx];
-        if let Some(cid) = class_rep_rows.iter().position(|rep| {
-            rep.iter()
-                .zip(row.iter())
-                .all(|(a, b)| (a - b).abs() <= row_equiv_tol)
-        }) {
-            class_of_pos[pos] = cid;
-            class_sizes[cid] += 1;
-        } else {
-            let cid = class_rep_rows.len();
-            class_rep_rows.push(row.as_slice());
-            class_sizes.push(1);
-            class_of_pos[pos] = cid;
-        }
+    let full_count = k_tail - sure_tail_scenarios.len();
+    let tail_slots_from_tied = full_count + usize::from(theta > 0.);
+    let mut classes: Vec<&[f64]> = Vec::new();
+    let mut sizes = Vec::new();
+    let mut class = Vec::with_capacity(q);
+    for &idx in &tied_scenarios {
+        let row = &scenario_trade_losses[idx];
+        let id = classes
+            .iter()
+            .position(|v| same_direction(row, v, weights, tie_tol, 1e-13))
+            .unwrap_or_else(|| {
+                classes.push(row);
+                sizes.push(0usize);
+                sizes.len() - 1
+            });
+        class.push(id);
+        sizes[id] += 1;
     }
-    let num_classes = class_rep_rows.len();
 
     let mut candidate_vertices = Vec::new();
-    let mut class_consistent = Vec::new();
-    let tail_slots_from_tied: usize;
-
-    let build_candidate_vertex = |selected: Vec<usize>,
-                                  subgradient: Vec<f64>,
-                                  diff_rows: Option<Vec<Vec<f64>>>|
-     -> Result<ClarkeCandidateVertex, BaselFrtbImaError> {
-        let (margin, witness, pivots, is_realizable) = match diff_rows {
-            None => (0.0, vec![0.0; m_trades], 0, false),
-            Some(rows) => {
-                let norm_rows = normalize_diff_rows(rows);
-                if norm_rows.is_empty() {
-                    (1.0, vec![0.0; m_trades], 0, true)
-                } else {
-                    let (m, w, pv) = solve_directional_realizability_lp(m_trades, &norm_rows)?;
-                    (m, w, pv, m > 1e-9)
-                }
-            }
-        };
-        Ok(ClarkeCandidateVertex {
-            selected_tied_scenarios: selected,
-            subgradient,
-            realizability_margin: margin,
-            witness_direction: witness,
-            is_realizable,
-            simplex_pivots: pivots,
-        })
-    };
-
-    if theta == 0.0 {
-        let r = k_tail.saturating_sub(p);
-        tail_slots_from_tied = r;
-        if r == 0 || r >= q {
-            let mut g = base_grad.clone();
-            for &s in tied_scenarios.iter().take(r) {
-                for m in 0..m_trades {
-                    g[m] += scenario_trade_losses[s][m];
-                }
-            }
-            for gm in &mut g {
-                *gm *= inv_mass;
-            }
-            candidate_vertices.push(ClarkeCandidateVertex {
-                selected_tied_scenarios: tied_scenarios.iter().copied().take(r).collect(),
-                subgradient: g.clone(),
-                realizability_margin: 1.0,
-                witness_direction: vec![0.0; m_trades],
-                is_realizable: true,
-                simplex_pivots: 0,
-            });
-            class_consistent.push(true);
-        } else {
-            let combos = generate_combinations(q, r, 4096)?;
-            for combo in combos {
-                let mut sel_count = vec![0_usize; num_classes];
-                for &c_idx in &combo {
-                    sel_count[class_of_pos[c_idx]] += 1;
-                }
-                let selected: Vec<usize> =
-                    combo.iter().map(|&c_idx| tied_scenarios[c_idx]).collect();
-
-                let mut g = base_grad.clone();
-                for &s_in in &selected {
-                    for m in 0..m_trades {
-                        g[m] += scenario_trade_losses[s_in][m];
-                    }
-                }
-                for gm in &mut g {
-                    *gm *= inv_mass;
-                }
-
-                let mut full_classes = Vec::new();
-                let mut partial_classes = Vec::new();
-                let mut empty_classes = Vec::new();
-                for cid in 0..num_classes {
-                    if sel_count[cid] == class_sizes[cid] {
-                        full_classes.push(cid);
-                    } else if sel_count[cid] == 0 {
-                        empty_classes.push(cid);
-                    } else {
-                        partial_classes.push(cid);
-                    }
-                }
-
-                let is_consistent = partial_classes.len() <= 1;
-                let diff_rows = is_consistent.then(|| {
-                    let mut rows = Vec::new();
-                    if let Some(&c_part) = partial_classes.first() {
-                        for &c_in in &full_classes {
-                            rows.push(
-                                (0..m_trades)
-                                    .map(|m| class_rep_rows[c_in][m] - class_rep_rows[c_part][m])
-                                    .collect::<Vec<f64>>(),
-                            );
-                        }
-                        for &c_out in &empty_classes {
-                            rows.push(
-                                (0..m_trades)
-                                    .map(|m| class_rep_rows[c_part][m] - class_rep_rows[c_out][m])
-                                    .collect::<Vec<f64>>(),
-                            );
-                        }
-                    } else {
-                        for &c_in in &full_classes {
-                            for &c_out in &empty_classes {
-                                rows.push(
-                                    (0..m_trades)
-                                        .map(|m| class_rep_rows[c_in][m] - class_rep_rows[c_out][m])
-                                        .collect::<Vec<f64>>(),
-                                );
-                            }
-                        }
-                    }
-                    rows
-                });
-                candidate_vertices.push(build_candidate_vertex(selected, g, diff_rows)?);
-                class_consistent.push(is_consistent);
-            }
-        }
-    } else {
-        let r_full = k_tail.saturating_sub(p);
-        tail_slots_from_tied = r_full + 1;
-        if q <= 1 {
-            let mut g = base_grad.clone();
-            if let Some(&s_frac) = tied_scenarios.first() {
-                for m in 0..m_trades {
-                    g[m] += theta * scenario_trade_losses[s_frac][m];
-                }
-            }
-            for gm in &mut g {
-                *gm *= inv_mass;
-            }
-            candidate_vertices.push(ClarkeCandidateVertex {
-                selected_tied_scenarios: tied_scenarios.clone(),
-                subgradient: g,
-                realizability_margin: 1.0,
-                witness_direction: vec![0.0; m_trades],
-                is_realizable: true,
-                simplex_pivots: 0,
-            });
-            class_consistent.push(true);
-        } else {
-            let full_combos = generate_combinations(q, r_full, 4096)?;
-            for combo in full_combos {
-                let mut is_full = vec![false; q];
-                let mut full_count = vec![0_usize; num_classes];
-                for &idx in &combo {
-                    is_full[idx] = true;
-                    full_count[class_of_pos[idx]] += 1;
-                }
-                let full_scens: Vec<usize> = combo.iter().map(|&idx| tied_scenarios[idx]).collect();
-                let rem_positions: Vec<usize> = (0..q).filter(|&idx| !is_full[idx]).collect();
-
-                // When rem_positions.len() == 1, the unique remaining scenario gets theta automatically.
-                for &frac_pos in &rem_positions {
-                    let s_frac = tied_scenarios[frac_pos];
-                    let c_frac = class_of_pos[frac_pos];
-                    let mut zero_count = vec![0_usize; num_classes];
-                    for &pos in &rem_positions {
-                        if pos != frac_pos {
-                            zero_count[class_of_pos[pos]] += 1;
-                        }
-                    }
-
-                    let mut g = base_grad.clone();
-                    for &s_in in &full_scens {
-                        for m in 0..m_trades {
-                            g[m] += scenario_trade_losses[s_in][m];
-                        }
-                    }
-                    for m in 0..m_trades {
-                        g[m] += theta * scenario_trade_losses[s_frac][m];
-                    }
-                    for gm in &mut g {
-                        *gm *= inv_mass;
-                    }
-
-                    let split_other_class = (0..num_classes)
-                        .any(|cid| cid != c_frac && full_count[cid] > 0 && zero_count[cid] > 0);
-                    let is_consistent = !split_other_class;
-                    let diff_rows = is_consistent.then(|| {
-                        let mut rows = Vec::new();
-                        for cid in 0..num_classes {
-                            if cid == c_frac {
-                                continue;
-                            }
-                            if full_count[cid] > 0 {
-                                rows.push(
-                                    (0..m_trades)
-                                        .map(|m| class_rep_rows[cid][m] - class_rep_rows[c_frac][m])
-                                        .collect::<Vec<f64>>(),
-                                );
-                            } else if zero_count[cid] > 0 {
-                                rows.push(
-                                    (0..m_trades)
-                                        .map(|m| class_rep_rows[c_frac][m] - class_rep_rows[cid][m])
-                                        .collect::<Vec<f64>>(),
-                                );
-                            }
-                        }
-                        rows
-                    });
-                    let mut selected = full_scens.clone();
-                    selected.push(s_frac);
-                    candidate_vertices.push(build_candidate_vertex(selected, g, diff_rows)?);
-                    class_consistent.push(is_consistent);
-                }
-            }
-        }
-    }
-
-    // If no candidate passed strict positive margin, promote only the best class-consistent
-    // candidate (never a candidate disqualified by `split_other_class` or `partial_classes > 1`).
-    if candidate_vertices.iter().all(|v| !v.is_realizable)
-        && let Some((best_idx, _)) = candidate_vertices
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| class_consistent[*idx])
-            .max_by(|(_, a), (_, b)| a.realizability_margin.total_cmp(&b.realizability_margin))
-    {
-        candidate_vertices[best_idx].is_realizable = true;
-    }
-
-    let total_algebraic_candidates = candidate_vertices.len();
     let mut realizable_vertices: Vec<Vec<f64>> = Vec::new();
-    let mut realizable_subsets: Vec<Vec<usize>> = Vec::new();
-    for v in &candidate_vertices {
-        if v.is_realizable {
-            let is_dup = realizable_vertices.iter().any(|existing| {
-                existing
-                    .iter()
-                    .zip(v.subgradient.iter())
-                    .all(|(a, b)| (a - b).abs() <= dedup_tol)
-            });
-            if !is_dup {
-                realizable_vertices.push(v.subgradient.clone());
-                realizable_subsets.push(v.selected_tied_scenarios.clone());
+    let mut realizable_subsets = Vec::new();
+    for combo in generate_combinations(q, full_count, 4096)? {
+        let mut full = vec![0usize; sizes.len()];
+        let mut selected = Vec::with_capacity(tail_slots_from_tied);
+        for &idx in &combo {
+            full[class[idx]] += 1;
+            selected.push(tied_scenarios[idx]);
+        }
+        let choices = if theta > 0. { 0..q } else { q..q + 1 };
+        for pos in choices {
+            if combo.binary_search(&pos).is_ok() {
+                continue;
             }
+            let fraction = tied_scenarios.get(pos).copied();
+            let mut boundary = class.get(pos).copied();
+            let mut consistent = true;
+            for (i, &n) in full.iter().enumerate() {
+                if n > 0 && n < sizes[i] && *boundary.get_or_insert(i) != i {
+                    consistent = false;
+                    break;
+                }
+            }
+
+            let mut candidate = selected.clone();
+            candidate.extend(fraction);
+            let subgradient: Vec<_> = (0..m_trades)
+                .map(|m| {
+                    let loss = |&idx: &usize| scenario_trade_losses[idx][m];
+                    empirical_tail_mean(
+                        sure_tail_scenarios.iter().chain(&selected).map(loss),
+                        fraction.as_ref().map(|idx| (theta, loss(idx))),
+                        tail_mass,
+                    )
+                })
+                .collect();
+            let (margin, witness, pivots) = if consistent {
+                let mut rows = Vec::new();
+                if let Some(mid) = boundary {
+                    for (i, &n) in full.iter().enumerate() {
+                        if i == mid {
+                            continue;
+                        }
+                        let (hi, lo) = if n > 0 { (i, mid) } else { (mid, i) };
+                        rows.push(separating_normal(classes[hi], classes[lo]));
+                    }
+                } else {
+                    for (i, &n) in full.iter().enumerate() {
+                        if n == 0 {
+                            continue;
+                        }
+                        for (j, &k) in full.iter().enumerate() {
+                            if k == 0 {
+                                rows.push(separating_normal(classes[i], classes[j]));
+                            }
+                        }
+                    }
+                }
+                solve_directional_realizability_lp(m_trades, &rows)?
+            } else {
+                (0., vec![0.; m_trades], 0)
+            };
+            let is_realizable = margin > 1e-9;
+            if is_realizable
+                && !realizable_vertices
+                    .iter()
+                    .any(|g| same_direction(g, &subgradient, weights, tie_tol, 1e-12))
+            {
+                realizable_vertices.push(subgradient.clone());
+                realizable_subsets.push(candidate.clone());
+            }
+            candidate_vertices.push(ClarkeCandidateVertex {
+                selected_tied_scenarios: candidate,
+                subgradient,
+                realizability_margin: margin,
+                witness_direction: witness,
+                is_realizable,
+                simplex_pivots: pivots,
+            });
         }
     }
-
-    let is_differentiable = realizable_vertices.len() == 1
-        || realizable_vertices.windows(2).all(|w| {
-            w[0].iter()
-                .zip(w[1].iter())
-                .all(|(a, b)| (a - b).abs() <= dedup_tol)
-        });
-
+    if realizable_vertices.is_empty() {
+        return Err(BaselFrtbImaError::LpSolverFailure(
+            "no strictly separated ES vertex".into(),
+        ));
+    }
+    let total_algebraic_candidates = candidate_vertices.len();
+    let is_differentiable = realizable_vertices.len() == 1;
     Ok(ClarkeSubdiffAnalysis {
         es_value,
         var_cutoff,
@@ -1807,7 +1726,8 @@ pub fn analyze_es_clarke_subdifferential(
 }
 
 /// Return only the strictly LP-realizable Clarke extreme vertices at `weights`,
-/// deduplicated by subgradient within `1e-12 * max |L_{s,m}|`.
+/// deduplicated to relative tolerance 1e−12 per coordinate. Held positions
+/// within the supplied cash tie tolerance also allow relative row roundoff.
 pub fn filter_realizable_clarke_es_vertices(
     scenario_trade_losses: &[Vec<f64>],
     weights: &[f64],
@@ -1816,29 +1736,17 @@ pub fn filter_realizable_clarke_es_vertices(
 ) -> Result<Vec<ClarkeCandidateVertex>, BaselFrtbImaError> {
     let analysis =
         analyze_es_clarke_subdifferential(scenario_trade_losses, weights, alpha, tie_tol)?;
-    let max_abs_loss = scenario_trade_losses
-        .iter()
-        .flat_map(|row| row.iter())
-        .map(|x| x.abs())
-        .fold(0.0_f64, f64::max);
-    let dedup_tol = 1e-12 * max_abs_loss.max(f64::MIN_POSITIVE);
-    let mut unique: Vec<ClarkeCandidateVertex> = Vec::new();
-    for v in analysis.candidate_vertices {
-        if !v.is_realizable {
-            continue;
-        }
-        let is_dup = unique.iter().any(|existing| {
-            existing
-                .subgradient
-                .iter()
-                .zip(v.subgradient.iter())
-                .all(|(a, b)| (a - b).abs() <= dedup_tol)
-        });
-        if !is_dup {
-            unique.push(v);
-        }
-    }
-    Ok(unique)
+    let mut selected = analysis.realizable_subsets.into_iter().peekable();
+    Ok(analysis
+        .candidate_vertices
+        .into_iter()
+        .filter(|v| {
+            v.is_realizable
+                && selected
+                    .next_if(|s| *s == v.selected_tied_scenarios)
+                    .is_some()
+        })
+        .collect())
 }
 
 /// Desk-level slice of a multi-desk `FRTB-IMA` book for coalition Shapley capital allocation.
@@ -1856,6 +1764,7 @@ pub struct ImaDeskCoalitionSlice {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImaMultiDeskBook {
     pub desks: Vec<ImaDeskCoalitionSlice>,
+    /// Bank-wide exception count in the 250-day 99% VaR backtest.
     pub bank_wide_var_99_exceptions: usize,
     pub confidence: f64,
     pub rho_imcc: f64,
@@ -1930,17 +1839,64 @@ pub fn evaluate_desk_coalition_acr(
     book: &ImaMultiDeskBook,
     coalition_mask: u64,
 ) -> Result<f64, BaselFrtbImaError> {
-    if coalition_mask == 0 {
-        return Ok(0.0);
+    let m_c = validate_multi_desk_book(book)?;
+    if coalition_mask >> book.desks.len() != 0 {
+        return Err(BaselFrtbImaError::InvalidDimension(
+            "coalition mask references an unknown desk".into(),
+        ));
     }
-    let d_count = book.desks.len();
+    Ok(coalition_acr(book, coalition_mask, m_c)?.total)
+}
+
+#[derive(Clone, Copy, Default)]
+struct CoalitionCapital {
+    total: f64,
+    market: f64,
+    ses: f64,
+    surcharge: f64,
+}
+
+impl CoalitionCapital {
+    fn marginal(self, without: Self, desk: &ImaDeskCoalitionSlice) -> f64 {
+        let delta = self.total - without.total;
+        if delta.abs() > f64::EPSILON.sqrt() * self.total.max(without.total) {
+            return delta;
+        }
+        // An additive desk can be smaller than one ulp of the coalition.
+        // Recover its own charge before combining the non-additive changes.
+        if !desk.zone.is_ima_eligible() {
+            return desk.standalone_sa_capital;
+        }
+        signed_sum(
+            [
+                self.market,
+                -without.market,
+                self.ses,
+                -without.ses,
+                self.surcharge,
+                -without.surcharge,
+                desk.drc_ima_contribution,
+            ]
+            .into_iter(),
+        )
+    }
+}
+
+fn coalition_acr(
+    book: &ImaMultiDeskBook,
+    coalition_mask: u64,
+    m_c: f64,
+) -> Result<CoalitionCapital, BaselFrtbImaError> {
+    if coalition_mask == 0 {
+        return Ok(CoalitionCapital::default());
+    }
     let mut sa_green = 0.0_f64;
     let mut sa_amber = 0.0_f64;
     let mut sa_fallback = 0.0_f64;
     let mut drc_ima = 0.0_f64;
     let mut eligible_indices = Vec::new();
 
-    for (d, desk) in book.desks.iter().enumerate().take(d_count) {
+    for (d, desk) in book.desks.iter().enumerate() {
         if ((coalition_mask >> d) & 1) == 0 {
             continue;
         }
@@ -1962,25 +1918,31 @@ pub fn evaluate_desk_coalition_acr(
     }
 
     if eligible_indices.is_empty() {
-        return Ok(sa_fallback);
+        return Ok(CoalitionCapital {
+            total: nonnegative_charge(sa_fallback, "fallback SA")?,
+            ..Default::default()
+        });
     }
 
     let first_d = eligible_indices[0];
-    let mut pooled_scenarios = book.desks[first_d].imcc_scenarios.clone();
-    for &d in &eligible_indices[1..] {
-        let other = &book.desks[d].imcc_scenarios;
+    let mut pooled_scenarios = std::borrow::Cow::Borrowed(&book.desks[first_d].imcc_scenarios);
+    if eligible_indices.len() > 1 {
+        let pooled = pooled_scenarios.to_mut();
         for c in 0..6 {
             for j in 0..5 {
                 for p in 0..3 {
-                    let dst = &mut pooled_scenarios.blocks[c][j][p];
-                    let src = &other.blocks[c][j][p];
-                    if dst.len() != src.len() {
+                    let dst = &mut pooled.blocks[c][j][p];
+                    let block = |d: usize| &book.desks[d].imcc_scenarios.blocks[c][j][p];
+                    if eligible_indices
+                        .iter()
+                        .any(|&d| block(d).len() != dst.len())
+                    {
                         return Err(BaselFrtbImaError::InvalidDimension(
                             "desk scenario block length mismatch in coalition".to_owned(),
                         ));
                     }
-                    for s in 0..dst.len() {
-                        dst[s] += src[s];
+                    for (s, x) in dst.iter_mut().enumerate() {
+                        *x = signed_sum(eligible_indices.iter().map(|&d| block(d)[s]));
                     }
                 }
             }
@@ -1994,26 +1956,27 @@ pub fn evaluate_desk_coalition_acr(
 
     let imcc = compute_imcc_90_blocks(&pooled_scenarios, book.confidence, book.rho_imcc, false)?
         .imcc_total;
-    let ses = compute_nmrf_ses_report(&pooled_nmrf, book.rho_ses).total_ses;
-    let m_c = basel_backtesting_multiplier(book.bank_wide_var_99_exceptions);
-    let c_a = (imcc + ses).max(m_c * imcc + ses);
-
+    let ses = try_compute_nmrf_ses(&pooled_nmrf, book.rho_ses)?.total_ses;
+    let market = m_c * imcc;
     let sa_elig = sa_green + sa_amber;
-    let x_amber = if sa_amber > 0.0 && sa_elig > IMA_DENOMINATOR_FLOOR {
-        sa_amber / sa_elig
-    } else {
-        0.0
-    };
-    let h = if x_amber > 0.0 && sa_elig > c_a {
-        0.5 * x_amber * (sa_elig - c_a)
-    } else {
-        0.0
-    };
-
-    Ok(c_a + h + drc_ima + sa_fallback)
+    let capital = aggregate_ima_capital(
+        market + ses + drc_ima,
+        sa_elig,
+        sa_amber,
+        sa_elig,
+        sa_fallback,
+        None,
+    )?;
+    Ok(CoalitionCapital {
+        total: capital.total,
+        market,
+        ses,
+        surcharge: capital.surcharge,
+    })
 }
 
-fn validate_multi_desk_book(book: &ImaMultiDeskBook) -> Result<(), BaselFrtbImaError> {
+// The same backtesting multiplier applies to every coalition.
+fn validate_multi_desk_book(book: &ImaMultiDeskBook) -> Result<f64, BaselFrtbImaError> {
     if book.desks.is_empty() || book.desks.len() > 60 {
         return Err(BaselFrtbImaError::InvalidDimension(
             "ImaMultiDeskBook requires 1..=60 desks".to_owned(),
@@ -2029,6 +1992,7 @@ fn validate_multi_desk_book(book: &ImaMultiDeskBook) -> Result<(), BaselFrtbImaE
             "rho_ses must lie in [0, 1]".to_owned(),
         ));
     }
+    exact_tail_parameters(1, book.confidence)?;
     let mut ids = BTreeSet::new();
     for desk in &book.desks {
         if desk.desk_id.trim().is_empty() || !ids.insert(desk.desk_id.as_str()) {
@@ -2045,7 +2009,7 @@ fn validate_multi_desk_book(book: &ImaMultiDeskBook) -> Result<(), BaselFrtbImaE
             )));
         }
     }
-    Ok(())
+    try_basel_backtesting_multiplier(book.bank_wide_var_99_exceptions)
 }
 
 /// Allocate `FRTB-IMA` `ACR` across trading desks via exact bitmask Shapley or
@@ -2054,24 +2018,44 @@ pub fn allocate_frtb_ima_shapley_stratified(
     book: &ImaMultiDeskBook,
     mode: ShapleyAllocationMode,
 ) -> Result<ShapleyDeskReport, BaselFrtbImaError> {
-    validate_multi_desk_book(book)?;
+    let m_c = validate_multi_desk_book(book)?;
     let d_count = book.desks.len();
     let full_mask: u64 = (1_u64 << d_count) - 1;
 
-    let mut cache: BTreeMap<u64, f64> = BTreeMap::new();
-    let mut eval_mask = |mask: u64| -> Result<f64, BaselFrtbImaError> {
+    let sample_count = match mode {
+        ShapleyAllocationMode::StratifiedAntithetic {
+            strata_samples_per_size: n,
+            ..
+        } if d_count > 1 => n
+            .checked_mul(2 * ((d_count - 1) / 2))
+            .and_then(|x| x.checked_add(2)),
+        ShapleyAllocationMode::NaivePermutationMc {
+            num_permutations: n,
+            ..
+        } => Some(n),
+        _ => Some(1),
+    };
+    if sample_count.and_then(|n| n.checked_mul(d_count)).is_none() {
+        return Err(BaselFrtbImaError::InvalidDimension(
+            "Shapley marginal count overflow".into(),
+        ));
+    }
+
+    let mut cache: BTreeMap<u64, CoalitionCapital> = BTreeMap::new();
+    let mut eval_mask = |mask: u64| -> Result<CoalitionCapital, BaselFrtbImaError> {
         if let Some(&v) = cache.get(&mask) {
             return Ok(v);
         }
-        let v = evaluate_desk_coalition_acr(book, mask)?;
+        let v = coalition_acr(book, mask, m_c)?;
         cache.insert(mask, v);
         Ok(v)
     };
 
-    let empty_acr = eval_mask(0)?;
-    let grand_acr = eval_mask(full_mask)?;
-    let total_gain = grand_acr - empty_acr;
+    let empty = eval_mask(0)?;
+    let grand = eval_mask(full_mask)?;
+    let total_gain = grand.total - empty.total;
 
+    let means = || vec![ExposureSum::new(); d_count];
     let mut raw_phi = vec![0.0_f64; d_count];
     let mut shapley_allocations = vec![0.0_f64; d_count];
     let mut marginal_evaluations = 0_usize;
@@ -2086,17 +2070,9 @@ pub fn allocate_frtb_ima_shapley_stratified(
             for mask in 0..=full_mask {
                 eval_mask(mask)?;
             }
-            let mut binom = vec![vec![0_u64; d_count]; d_count];
-            for n in 0..d_count {
-                binom[n][0] = 1;
-                binom[n][n] = 1;
-                for k in 1..n {
-                    binom[n][k] = binom[n - 1][k - 1] + binom[n - 1][k];
-                }
-            }
             for (d, phi_d) in raw_phi.iter_mut().enumerate() {
                 let d_bit = 1_u64 << d;
-                let mut strata_sums = vec![0.0_f64; d_count];
+                let mut strata = means();
                 for mask in 0..=full_mask {
                     if (mask & d_bit) != 0 {
                         continue;
@@ -2104,14 +2080,14 @@ pub fn allocate_frtb_ima_shapley_stratified(
                     let k = mask.count_ones() as usize;
                     let v_with = cache[&(mask | d_bit)];
                     let v_without = cache[&mask];
-                    strata_sums[k] += v_with - v_without;
+                    strata[k].push(v_with.marginal(v_without, &book.desks[d]));
                     marginal_evaluations += 1;
                 }
-                let mut sum_strata = 0.0_f64;
-                for k in 0..d_count {
-                    sum_strata += strata_sums[k] / (binom[d_count - 1][k] as f64);
+                let mut all = ExposureSum::new();
+                for samples in strata {
+                    all.push(samples.mean());
                 }
-                *phi_d = sum_strata / (d_count as f64);
+                *phi_d = all.mean();
             }
             shapley_allocations.copy_from_slice(&raw_phi);
         }
@@ -2137,54 +2113,56 @@ pub fn allocate_frtb_ima_shapley_stratified(
                     let mut strata_means = vec![0.0_f64; d_count];
 
                     // Exact boundary strata k = 0 (S = empty) and k = D - 1 (S = N \ {d}).
-                    strata_means[0] = eval_mask(d_bit)? - empty_acr;
-                    strata_means[d_count - 1] = grand_acr - eval_mask(others_mask)?;
+                    let desk = &book.desks[d];
+                    strata_means[0] = eval_mask(d_bit)?.marginal(empty, desk);
+                    strata_means[d_count - 1] = grand.marginal(eval_mask(others_mask)?, desk);
                     marginal_evaluations += 2;
 
                     // Interior strata paired with exact antithetic complement S^c = (N \ {d}) \ S.
                     let max_pair_k = (d_count - 1) / 2;
                     for k in 1..=max_pair_k {
                         let k_comp = (d_count - 1) - k;
-                        if k == k_comp {
-                            let mut acc = 0.0_f64;
-                            for _ in 0..strata_samples_per_size {
-                                rng.shuffle(&mut others);
-                                let mut s_mask = 0_u64;
-                                for &idx in others.iter().take(k) {
-                                    s_mask |= 1_u64 << idx;
-                                }
-                                let sc_mask = others_mask ^ s_mask;
-                                let m1 = eval_mask(s_mask | d_bit)? - eval_mask(s_mask)?;
-                                let m2 = eval_mask(sc_mask | d_bit)? - eval_mask(sc_mask)?;
-                                acc += 0.5 * (m1 + m2);
-                                marginal_evaluations += 2;
+                        let mut first = ExposureSum::new();
+                        let mut second = ExposureSum::new();
+                        for _ in 0..strata_samples_per_size {
+                            rng.shuffle(&mut others);
+                            let mut s_mask = 0_u64;
+                            for &idx in others.iter().take(k) {
+                                s_mask |= 1_u64 << idx;
                             }
-                            strata_means[k] = acc / (strata_samples_per_size as f64);
-                        } else {
-                            let mut acc_k = 0.0_f64;
-                            let mut acc_comp = 0.0_f64;
-                            for _ in 0..strata_samples_per_size {
-                                rng.shuffle(&mut others);
-                                let mut s_mask = 0_u64;
-                                for &idx in others.iter().take(k) {
-                                    s_mask |= 1_u64 << idx;
-                                }
-                                let sc_mask = others_mask ^ s_mask;
-                                acc_k += eval_mask(s_mask | d_bit)? - eval_mask(s_mask)?;
-                                acc_comp += eval_mask(sc_mask | d_bit)? - eval_mask(sc_mask)?;
-                                marginal_evaluations += 2;
+                            let sc_mask = others_mask ^ s_mask;
+                            let m1 = eval_mask(s_mask | d_bit)?.marginal(eval_mask(s_mask)?, desk);
+                            let m2 =
+                                eval_mask(sc_mask | d_bit)?.marginal(eval_mask(sc_mask)?, desk);
+                            if k == k_comp {
+                                let pair = m1 + m2;
+                                first.push(if pair.is_finite() {
+                                    pair * 0.5
+                                } else {
+                                    m1 * 0.5 + m2 * 0.5
+                                });
+                            } else {
+                                first.push(m1);
+                                second.push(m2);
                             }
-                            strata_means[k] = acc_k / (strata_samples_per_size as f64);
-                            strata_means[k_comp] = acc_comp / (strata_samples_per_size as f64);
+                            marginal_evaluations += 2;
+                        }
+                        strata_means[k] = first.mean();
+                        if k != k_comp {
+                            strata_means[k_comp] = second.mean();
                         }
                     }
-
-                    *phi_d = strata_means.iter().sum::<f64>() / (d_count as f64);
+                    *phi_d = crate::metrics::exposure_mean(&strata_means);
                 }
 
                 // Unbiased additive Ruiz–Valenciano–Zarzuelo efficiency bridge:
-                let raw_sum: f64 = raw_phi.iter().sum();
-                let shift = (total_gain - raw_sum) / (d_count as f64);
+                let raw_sum = signed_sum(raw_phi.iter().copied());
+                let gap = total_gain - raw_sum;
+                let shift = if gap.is_finite() {
+                    gap / d_count as f64
+                } else {
+                    total_gain / d_count as f64 - crate::metrics::exposure_mean(&raw_phi)
+                };
                 for d in 0..d_count {
                     shapley_allocations[d] = raw_phi[d] + shift;
                 }
@@ -2201,35 +2179,45 @@ pub fn allocate_frtb_ima_shapley_stratified(
             }
             let mut rng = SplitMix64::new(seed);
             let mut perm: Vec<usize> = (0..d_count).collect();
+            let mut samples = means();
             for _ in 0..num_permutations {
                 rng.shuffle(&mut perm);
                 let mut cur_mask = 0_u64;
-                let mut prev_val = empty_acr;
+                let mut prev_val = empty;
                 for &d in &perm {
                     cur_mask |= 1_u64 << d;
                     let next_val = eval_mask(cur_mask)?;
-                    raw_phi[d] += next_val - prev_val;
+                    samples[d].push(next_val.marginal(prev_val, &book.desks[d]));
                     prev_val = next_val;
                     marginal_evaluations += 1;
                 }
             }
-            let inv_perm = 1.0 / (num_permutations as f64);
-            for v in &mut raw_phi {
-                *v *= inv_perm;
+            for (v, mean) in raw_phi.iter_mut().zip(samples) {
+                *v = mean.per_path_with_zeros(1. / num_permutations as f64);
             }
             shapley_allocations.copy_from_slice(&raw_phi);
         }
     }
 
-    let allocated_sum: f64 = shapley_allocations.iter().sum();
+    let allocated_sum = signed_sum(shapley_allocations.iter().copied());
     let efficiency_residual = (allocated_sum - total_gain).abs();
+    if !efficiency_residual.is_finite()
+        || raw_phi
+            .iter()
+            .chain(&shapley_allocations)
+            .any(|x| !x.is_finite())
+    {
+        return Err(BaselFrtbImaError::NonFiniteInput(
+            "Shapley allocation".into(),
+        ));
+    }
 
     Ok(ShapleyDeskReport {
         desk_ids: book.desks.iter().map(|d| d.desk_id.clone()).collect(),
         shapley_allocations,
         raw_unbridged_allocations: raw_phi,
-        grand_coalition_acr: grand_acr,
-        empty_coalition_acr: empty_acr,
+        grand_coalition_acr: grand.total,
+        empty_coalition_acr: empty.total,
         efficiency_residual,
         unique_coalitions_evaluated: cache.len(),
         marginal_evaluations,
@@ -2262,33 +2250,47 @@ pub struct SelectiveIntervalEsEnclosure {
 impl SelectiveIntervalEsEnclosure {
     /// Reprice exact empirical `ES_alpha` at an interior portfolio state by invoking
     /// `reprice_scenario(s)` ONLY on `sure_tail_indices` and `straddling_scenario_indices`,
-    /// never touching any strictly safe bulk scenario (`O(|sure_tail| + |straddle| log |straddle|)`).
+    /// skipping every strictly safe bulk scenario. Validate the public partition first.
     pub fn reprice_exact_es_selectively(
         &self,
         mut reprice_scenario: impl FnMut(usize) -> f64,
     ) -> Result<f64, BaselFrtbImaError> {
         let (tail_mass, k_tail, theta) =
             exact_tail_parameters(self.total_scenarios, self.confidence)?;
-        let mut weighted_sum = 0.0_f64;
-        for &s in &self.sure_tail_indices {
-            weighted_sum += reprice_scenario(s);
-        }
-
-        let rem_full = k_tail.saturating_sub(self.sure_tail_indices.len());
-        let mut straddle_vals: Vec<(usize, f64)> = self
-            .straddling_scenario_indices
+        let sure = self.sure_tail_indices.len();
+        let indices = self
+            .sure_tail_indices
             .iter()
-            .map(|&s| (s, reprice_scenario(s)))
-            .collect();
-        straddle_vals.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        for &(_, loss) in straddle_vals.iter().take(rem_full) {
-            weighted_sum += loss;
+            .chain(&self.straddling_scenario_indices);
+        let count = sure + self.straddling_scenario_indices.len();
+        let mut seen = BTreeSet::new();
+        if self.total_scenarios < 2
+            || sure > k_tail
+            || count < k_tail + usize::from(theta > 0.0)
+            || count.checked_add(self.strictly_safe_bulk_count) != Some(self.total_scenarios)
+            || k_tail != self.tail_full_count
+            || theta != self.tail_fractional_weight
+            || indices
+                .clone()
+                .any(|&i| i >= self.total_scenarios || !seen.insert(i))
+        {
+            return Err(BaselFrtbImaError::InvalidDimension(
+                "inconsistent selective tail".into(),
+            ));
         }
-        if theta > 0.0 && rem_full < straddle_vals.len() {
-            weighted_sum += theta * straddle_vals[rem_full].1;
+        let mut tail: Vec<_> = indices.map(|&s| (s, reprice_scenario(s))).collect();
+        if tail.iter().any(|(_, x)| !x.is_finite()) {
+            return Err(BaselFrtbImaError::NonFiniteInput(
+                "selective ES loss".into(),
+            ));
         }
-        Ok(weighted_sum / tail_mass)
+        tail[sure..].sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let fractional = (theta > 0.0).then(|| (theta, tail[k_tail].1));
+        Ok(empirical_tail_mean(
+            tail[..k_tail].iter().map(|&(_, x)| x),
+            fractional,
+            tail_mass,
+        ))
     }
 }
 
@@ -2401,8 +2403,14 @@ pub fn enclose_es_selective_interval(
         sum_hi = add_up(sum_hi, frac_hi);
     }
 
-    let es_lo = div_pos_down(sum_lo, tau_lo, tau_hi).next_down();
-    let es_hi = div_pos_up(sum_hi, tau_lo, tau_hi).next_up();
+    // A convex tail average lies between the cutoff and largest loss
+    // even if an outward-rounded endpoint sum exceeds f64 range.
+    let es_lo = div_pos_down(sum_lo, tau_lo, tau_hi)
+        .next_down()
+        .max(var_quantile_lo);
+    let es_hi = div_pos_up(sum_hi, tau_lo, tau_hi)
+        .next_up()
+        .min(hi_sorted[0]);
 
     let mut sure_tail_indices = Vec::new();
     let mut straddling_scenario_indices = Vec::new();

@@ -4,6 +4,8 @@ use super::super::common::all_finite;
 use super::super::{
     CbAnalyticsContext, accrued_interest_per_100, evaluate_cb_unified_contract_analytics_bridge,
 };
+use ql_ad::ScaledJetCoeff;
+use ql_math::scaled_math::{log_ratio, mul_ratio, scaled_exp, scaled_exp_m1, scaled_ln_1p};
 use serde::{Deserialize, Serialize};
 
 /// Resolution routes observed in distressed Chinese convertible-bond cases.
@@ -50,6 +52,8 @@ pub struct ChineseCbDefaultRestructuringReport {
     pub delisted_liquidation_recovery_rate: f64,
     pub expected_recovery_pv: f64,
     pub expected_recovery_per_100_par: f64,
+    /// Hypothetical gain if each split receives a fresh positive cap.
+    /// A plan can instead aggregate the creditor's accounts.
     pub small_account_split_arbitrage_gain: f64,
     pub dominant_resolution_path: ChineseCbDefaultResolutionPath,
 }
@@ -127,55 +131,67 @@ pub fn evaluate_chinese_cb_default_and_restructuring(
 
     let claim_multiplier = 1.0 + spec.unpaid_accrued_per_100 / 100.0;
     let total_claim_amount = spec.holding_par_amount * claim_multiplier;
-    let mut ext_unit_recovery = 0.0;
-    for (index, (&time, &weight)) in spec
+    let wide = ScaledJetCoeff::from_f64;
+    let mut previous_time = 0.;
+    let mut paid = 0.0_f64;
+    let mut extension = ScaledJetCoeff::ZERO;
+    let mut shortfall = ScaledJetCoeff::ZERO;
+    for (&time, &weight) in spec
         .extension_years
         .iter()
-        .zip(spec.extension_principal_weights.iter())
-        .enumerate()
+        .zip(&spec.extension_principal_weights)
     {
-        let previous_time = if index == 0 {
-            0.0
-        } else {
-            spec.extension_years[index - 1]
-        };
-        let delta_t = time - previous_time;
-        let remaining_principal = 1.0
-            - spec.extension_principal_weights[..index]
-                .iter()
-                .copied()
-                .sum::<f64>();
-        let cashflow = weight + remaining_principal * spec.extension_coupon_rate * delta_t;
-        ext_unit_recovery += cashflow * (-spec.distressed_discount_rate * time).exp();
+        let remaining = (1. - paid).max(0.);
+        let principal = weight.min(remaining);
+        let coupon = wide(remaining) * spec.extension_coupon_rate * (time - previous_time);
+        let exponent = -wide(spec.distressed_discount_rate) * time;
+        let df = scaled_exp(exponent);
+        extension = extension + (wide(principal) + coupon) * df;
+        // Keep the discount even when the reported value rounds to par.
+        shortfall = shortfall - scaled_exp_m1(exponent) * principal - coupon * df;
+        previous_time = time;
+        paid += principal;
     }
-    let maturity_extension_pv = total_claim_amount * ext_unit_recovery;
+    let ext_unit_recovery = extension.to_f64();
+    let maturity_extension_pv = (extension * total_claim_amount).to_f64();
 
     let priority_par = spec.holding_par_amount.min(spec.small_holder_cap_par);
-    let excess_par = (spec.holding_par_amount - priority_par).max(0.0);
+    let excess_claim = (spec.holding_par_amount - priority_par) * claim_multiplier;
     let small_investor_priority_pv =
-        priority_par * claim_multiplier + excess_par * claim_multiplier * ext_unit_recovery;
+        priority_par * claim_multiplier + (extension * excess_claim).to_f64();
     let small_investor_recovery_rate = small_investor_priority_pv / total_claim_amount;
-    let small_account_split_arbitrage_gain =
-        (total_claim_amount - small_investor_priority_pv).max(0.0);
+    let small_account_split_arbitrage_gain = if priority_par == 0. {
+        0.
+    } else {
+        ((shortfall + wide((1. - paid).max(0.))) * excess_claim)
+            .to_f64()
+            .max(0.)
+    };
 
-    let immediate_cash_claim =
-        total_claim_amount.min(spec.reorg_immediate_cash_cap_par * claim_multiplier);
-    let residual_claim = (total_claim_amount - immediate_cash_claim).max(0.0);
-    let stock_claim = residual_claim * spec.reorg_stock_allocation_fraction;
+    let cash_par = spec
+        .holding_par_amount
+        .min(spec.reorg_immediate_cash_cap_par);
+    let immediate_cash_claim = cash_par * claim_multiplier;
+    let residual_claim = wide(spec.holding_par_amount - cash_par) * claim_multiplier;
     let stock_pv =
-        stock_claim * (spec.current_stock_price / spec.reorg_administrative_transfer_price);
-    let trust_claim = residual_claim * (1.0 - spec.reorg_stock_allocation_fraction);
-    let trust_pv =
-        trust_claim * spec.reorg_trust_recovery_rate * (-spec.distressed_discount_rate).exp();
+        (residual_claim * spec.reorg_stock_allocation_fraction * spec.current_stock_price
+            / spec.reorg_administrative_transfer_price)
+            .to_f64();
+    let year_df = scaled_exp(-wide(spec.distressed_discount_rate));
+    let trust_pv = (residual_claim
+        * (1. - spec.reorg_stock_allocation_fraction)
+        * spec.reorg_trust_recovery_rate
+        * year_df)
+        .to_f64();
     let court_reorganization_pv = immediate_cash_claim + stock_pv + trust_pv;
     let court_reorganization_recovery_rate = court_reorganization_pv / total_claim_amount;
 
     let unsecured_pool =
         (spec.enterprise_liquidation_value - spec.priority_and_secured_claims).max(0.0);
-    let liquidation_rate = (unsecured_pool / spec.total_unsecured_pari_passu_claims)
-        .clamp(0.0, 1.0)
-        * (-spec.distressed_discount_rate).exp();
-    let delisted_liquidation_pv = total_claim_amount * liquidation_rate;
+    let liquidation = year_df * unsecured_pool.min(spec.total_unsecured_pari_passu_claims)
+        / spec.total_unsecured_pari_passu_claims;
+    let liquidation_rate = liquidation.to_f64();
+    let delisted_liquidation_pv = (liquidation * total_claim_amount).to_f64();
 
     let path_pvs = [
         small_investor_priority_pv,
@@ -462,46 +478,37 @@ fn validate_cb_spc_bond_dispute_collective_claim_spec(
 }
 
 /// Evaluate gross price-drop loss, issuer recovery, and capped intermediary
-/// compensation for a Chinese CB collective representative action.
+/// compensation for a Chinese CB collective representative action. This
+/// scenario uses supplied prices, deductions and liability caps. Actual
+/// awards depend on the holding history and adjudication of each claim.
 pub fn evaluate_cb_spc_bond_dispute_collective_claim(
     spec: &CbSpcBondDisputeCollectiveClaimSpec,
 ) -> Result<CbSpcBondDisputeCollectiveClaimReport, crate::errors::CcbError> {
     validate_cb_spc_bond_dispute_collective_claim_spec(spec)?;
-    let units_of_100_par = spec.holder_cb_par_principal_yuan / 100.0;
-    let gross_price_drop_claim_yuan = units_of_100_par
-        * (spec.acquisition_dirty_price_per_100 - spec.post_disclosure_benchmark_price_per_100);
-    let issuer_direct_payout_yuan =
-        spec.holder_cb_par_principal_yuan * spec.insolvent_issuer_direct_recovery_rate_of_par;
-    let unrecovered_principal_shortfall_yuan =
-        (units_of_100_par * spec.acquisition_dirty_price_per_100 - issuer_direct_payout_yuan)
-            .max(0.0);
-    let compensable_misrepresentation_loss_base_yuan = gross_price_drop_claim_yuan
-        .min(unrecovered_principal_shortfall_yuan)
-        * (1.0 - spec.spc_systemic_market_risk_deduction_ratio);
+    // Price the incremental award per 100 before scaling to the holding.
+    // The issuer's separate payment is neither delayed nor charged a fee.
+    let amount = |per_100| mul_ratio(spec.holder_cb_par_principal_yuan, per_100, 100.);
+    let drop = spec.acquisition_dirty_price_per_100 - spec.post_disclosure_benchmark_price_per_100;
+    let issuer = 100. * spec.insolvent_issuer_direct_recovery_rate_of_par;
+    let shortfall = (spec.acquisition_dirty_price_per_100 - issuer).max(0.);
+    let compensable = drop.min(shortfall) * (1. - spec.spc_systemic_market_risk_deduction_ratio);
     let combined_intermediary_joint_liability_cap_ratio = (spec
         .lead_underwriter_joint_liability_cap_ratio
         + spec.auditor_and_rating_joint_liability_cap_ratio)
-        .min(1.0);
-    let third_party_intermediary_compensation_yuan = compensable_misrepresentation_loss_base_yuan
-        * combined_intermediary_joint_liability_cap_ratio;
-    let litigation_discount_factor =
-        (-spec.annual_litigation_discount_rate * spec.expected_litigation_collection_years).exp();
-    let net_litigation_recovery_yuan = issuer_direct_payout_yuan
-        + third_party_intermediary_compensation_yuan
-            * (1.0 - spec.trustee_collective_litigation_fee_rate)
-            * litigation_discount_factor;
+        .min(1.);
+    let award = compensable * combined_intermediary_joint_liability_cap_ratio;
+    let litigation_incremental_uplift_per_100_par_yuan = award
+        * (1. - spec.trustee_collective_litigation_fee_rate)
+        * (-spec.annual_litigation_discount_rate * spec.expected_litigation_collection_years).exp();
     let net_discounted_total_recovery_per_100_par_yuan =
-        100.0 * net_litigation_recovery_yuan / spec.holder_cb_par_principal_yuan;
-    let litigation_incremental_uplift_per_100_par_yuan =
-        net_discounted_total_recovery_per_100_par_yuan
-            - 100.0 * spec.insolvent_issuer_direct_recovery_rate_of_par;
+        issuer + litigation_incremental_uplift_per_100_par_yuan;
     let report = CbSpcBondDisputeCollectiveClaimReport {
-        gross_price_drop_claim_yuan,
-        issuer_direct_payout_yuan,
-        unrecovered_principal_shortfall_yuan,
-        compensable_misrepresentation_loss_base_yuan,
+        gross_price_drop_claim_yuan: amount(drop),
+        issuer_direct_payout_yuan: amount(issuer),
+        unrecovered_principal_shortfall_yuan: amount(shortfall),
+        compensable_misrepresentation_loss_base_yuan: amount(compensable),
         combined_intermediary_joint_liability_cap_ratio,
-        third_party_intermediary_compensation_yuan,
+        third_party_intermediary_compensation_yuan: amount(award),
         net_discounted_total_recovery_per_100_par_yuan,
         litigation_incremental_uplift_per_100_par_yuan,
         is_collective_litigation_net_accretive: litigation_incremental_uplift_per_100_par_yuan
@@ -636,7 +643,7 @@ pub fn evaluate_cb_bankruptcy_reorganization_debt_equity_waterfall(
     let y = spec.post_reorg_credit_discount_yield;
     let t = spec.retained_debt_extension_years;
     let df_retained = (-y * t).exp();
-    let annuity_factor = -(-y * t).exp_m1() / y;
+    let annuity_factor = (-scaled_exp_m1(-ScaledJetCoeff::from_f64(y) * t) / y).to_f64();
     let retained_debt_present_value_yuan =
         retained_debt_par_yuan * (spec.retained_debt_coupon_rate * annuity_factor + df_retained);
     let equity_swap_claim_yuan =
@@ -814,7 +821,9 @@ impl CbSubParCreditVsLiquidityDecompositionSpec {
 }
 
 /// Evaluate the credit-stress versus liquidity-discount and default-adjusted
-/// yield decomposition for a Chinese convertible bond.
+/// yield decomposition for a Chinese convertible bond. The recovery
+/// hurdle is clipped to [0, 1] and reported as zero at zero hazard,
+/// when the payoff is independent of recovery.
 pub fn evaluate_cb_sub_par_credit_vs_liquidity_decomposition(
     spec: &CbSubParCreditVsLiquidityDecompositionSpec,
 ) -> Result<CbSubParCreditVsLiquidityDecompositionReport, crate::errors::CcbError> {
@@ -824,40 +833,38 @@ pub fn evaluate_cb_sub_par_credit_vs_liquidity_decomposition(
         + 50.0 * (spec.short_term_debt_to_cash_ratio - 1.0).max(0.0)
         + 200.0 * (spec.major_shareholder_pledge_ratio - 0.50).max(0.0)
         + spec.audit_opinion_penalty_bps;
-    let fundamental_credit_bond_floor = spec.risk_free_bond_floor
-        * (-(fundamental_credit_spread_bps / 10_000.0) * spec.modified_duration_years).exp();
-    let fundamental_credit_discount_component = (spec.risk_free_bond_floor
-        - fundamental_credit_bond_floor)
-        .max(0.0)
-        .min(total_sub_rf_discount);
+    let wide = ScaledJetCoeff::from_f64;
+    let spread_time = wide(fundamental_credit_spread_bps) * spec.modified_duration_years / 10_000.;
+    let credit_discount = (-scaled_exp_m1(-spread_time) * spec.risk_free_bond_floor).to_f64();
+    let fundamental_credit_bond_floor = spec.risk_free_bond_floor - credit_discount;
+    let fundamental_credit_discount_component = credit_discount.min(total_sub_rf_discount);
     let residual_liquidity_overshoot_discount =
-        (total_sub_rf_discount - fundamental_credit_discount_component).max(0.0);
-    let liquidity_share_of_total_discount = if total_sub_rf_discount > 1e-12 {
+        total_sub_rf_discount - fundamental_credit_discount_component;
+    let liquidity_share_of_total_discount = if total_sub_rf_discount > 0. {
         residual_liquidity_overshoot_discount / total_sub_rf_discount
     } else {
-        0.0
+        0.
     };
-    let cumulative_survival_probability =
-        (-spec.annual_default_hazard_rate * spec.remaining_years).exp();
-    let expected_terminal_payoff = cumulative_survival_probability * spec.maturity_redemption_price
-        + (1.0 - cumulative_survival_probability) * (100.0 * spec.distressed_recovery_rate_of_par);
-    let unadjusted_continuous_ytm =
-        (spec.maturity_redemption_price / spec.market_clean_price).ln() / spec.remaining_years;
-    let default_adjusted_expected_ytm = if expected_terminal_payoff > 1e-12 {
-        (expected_terminal_payoff / spec.market_clean_price).ln() / spec.remaining_years
+
+    let t = spec.remaining_years;
+    let redemption = spec.maturity_redemption_price;
+    let price = spec.market_clean_price;
+    let default_probability = -scaled_exp_m1(-wide(spec.annual_default_hazard_rate) * t);
+    let cumulative_survival_probability = (-spec.annual_default_hazard_rate * t).exp();
+    let loss = default_probability * (redemption - 100. * spec.distressed_recovery_rate_of_par);
+    let expected_terminal_payoff = (wide(redemption) - loss).to_f64();
+    let unadjusted_continuous_ytm = log_ratio(redemption, price) / t;
+    let gain = wide(redemption) - wide(price) - loss;
+    let default_adjusted_expected_ytm = (scaled_ln_1p(gain / price) / t).to_f64();
+    let breakeven_recovery_rate_at_hurdle = if default_probability.is_zero() {
+        0.
     } else {
-        -1.0
-    };
-    let required_expected_payoff =
-        spec.market_clean_price * (spec.target_hurdle_yield * spec.remaining_years).exp();
-    let default_probability = 1.0 - cumulative_survival_probability;
-    let breakeven_recovery_rate_at_hurdle = if default_probability <= 1e-12 {
-        0.0
-    } else {
-        ((required_expected_payoff
-            - cumulative_survival_probability * spec.maturity_redemption_price)
-            / (100.0 * default_probability))
-            .clamp(0.0, 1.0)
+        let required_gain = scaled_exp_m1(wide(spec.target_hurdle_yield) * t) * price;
+        let required_recovery =
+            wide(price) - wide(redemption) + required_gain + default_probability * redemption;
+        (required_recovery / default_probability / 100.)
+            .to_f64()
+            .clamp(0., 1.)
     };
     let is_golden_pit_liquidity_mispricing = spec.market_clean_price
         < fundamental_credit_bond_floor
@@ -1140,7 +1147,8 @@ pub struct CbJudicialRestructuringDebtToEquityAndSmallHolderCashProtectionReport
     pub distressed_entry_net_return_ratio: f64,
 }
 
-/// Value the excess tier economically rather than at the court's share issue price.
+/// Value excess-tier equity at its expected market price. Cash takes
+/// priority over retained debt within the allocation rounding tolerance.
 pub fn evaluate_cb_judicial_restructuring_debt_to_equity_and_small_holder_cash_protection(
     spec: &CbJudicialRestructuringDebtToEquityAndSmallHolderCashProtectionSpec,
 ) -> Result<
@@ -1186,23 +1194,26 @@ pub fn evaluate_cb_judicial_restructuring_debt_to_equity_and_small_holder_cash_p
     let excess_tier_claim_amount_yuan = (spec.creditor_total_confirmed_claim_yuan
         - spec.small_claim_full_cash_threshold_yuan)
         .max(0.0);
-    let debt_to_equity_ratio =
-        (1.0 - spec.excess_claim_immediate_cash_ratio - spec.excess_claim_retained_debt_ratio)
-            .max(0.0);
-    let excess_tier_immediate_cash_yuan =
-        excess_tier_claim_amount_yuan * spec.excess_claim_immediate_cash_ratio;
-    let excess_tier_retained_debt_pv_yuan = excess_tier_claim_amount_yuan
-        * spec.excess_claim_retained_debt_ratio
-        * spec.retained_debt_pv_recovery_factor;
-    let excess_tier_debt_to_equity_shares = excess_tier_claim_amount_yuan * debt_to_equity_ratio
-        / spec.court_plan_debt_to_equity_price_yuan;
+    let cash = spec.excess_claim_immediate_cash_ratio;
+    let debt = spec.excess_claim_retained_debt_ratio.min(1. - cash);
+    let equity = (1. - (cash + debt)).max(0.);
+    let excess_tier_immediate_cash_yuan = excess_tier_claim_amount_yuan * cash;
+    let excess_tier_retained_debt_pv_yuan =
+        excess_tier_claim_amount_yuan * debt * spec.retained_debt_pv_recovery_factor;
+    let excess_tier_debt_to_equity_shares = mul_ratio(
+        excess_tier_claim_amount_yuan,
+        equity,
+        spec.court_plan_debt_to_equity_price_yuan,
+    );
     let excess_tier_equity_market_value_yuan =
         excess_tier_debt_to_equity_shares * spec.expected_post_reorg_stock_price_yuan;
-    let excess_tier_economic_recovery_rate = spec.excess_claim_immediate_cash_ratio
-        + spec.excess_claim_retained_debt_ratio * spec.retained_debt_pv_recovery_factor
-        + debt_to_equity_ratio
-            * (spec.expected_post_reorg_stock_price_yuan
-                / spec.court_plan_debt_to_equity_price_yuan);
+    let excess_tier_economic_recovery_rate = cash
+        + debt * spec.retained_debt_pv_recovery_factor
+        + mul_ratio(
+            equity,
+            spec.expected_post_reorg_stock_price_yuan,
+            spec.court_plan_debt_to_equity_price_yuan,
+        );
     let total_creditor_economic_recovery_yuan = small_tier_protected_cash_yuan
         + excess_tier_immediate_cash_yuan
         + excess_tier_retained_debt_pv_yuan

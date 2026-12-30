@@ -88,6 +88,30 @@ fn two_rate_exposure_at_zero_curve_and_tiny_or_degenerate_volatility() {
 }
 
 #[test]
+fn zero_variance_one_period_swaption_distinguishes_a_shared_strike_from_a_live_tie() {
+    use ql_ad::{TapeScope, TapeVar};
+    let guard = TapeScope::guard();
+    let [f, k] = TapeScope::with_active(|t| [t.input(0.01), t.input(0.01)]);
+    let curve = TenorCurve::from_forwards(&[0.5], &[f]).unwrap();
+    let price = |strike| {
+        curve.frozen_swaption(
+            0..1,
+            &[],
+            OptionletModel::Normal,
+            strike,
+            true,
+            TapeVar::one(),
+        )
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert_eq!(price(k).unwrap_err(), MarketModelError::UndefinedRisk);
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+    let pv = price(f).unwrap().npv;
+    assert_eq!(pv.val(), 0.);
+    assert_eq!(guard.stop().unwrap().gradient_from(pv).gradient(f), 0.);
+}
+
+#[test]
 fn abcd_quotes_to_reduced_rank_frozen_swaption() {
     use ql_rates::TenorCovariance;
     use ql_vol::AbcdFunction;

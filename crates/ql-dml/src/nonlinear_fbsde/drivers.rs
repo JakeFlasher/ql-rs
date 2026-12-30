@@ -6,57 +6,110 @@ use super::{
     smooth_pos_and_d1_simd8, validate_and_factor_corr_f64,
 };
 use nalgebra::DMatrix;
-use ql_ad::{F64x8, Real, TapeVar8};
-use ql_math::{inv_norm_cdf_f64, norm_cdf};
+use ql_ad::{F64x8, Real, ScaledJetCoeff, TapeVar8};
+use ql_math::{inv_norm_cdf_f64, scaled_math::log_ratio};
 
+// The curvature and Fenchel gap of (u + hypot(u, eps)) / 2. Computing
+// the gap from the slope loses it once the slope rounds to zero or one.
 #[inline]
-pub(crate) fn smooth_pos_val_d1_d2_f64(u: f64, eps: f64) -> (f64, f64, f64) {
-    if u.is_nan() {
-        return (f64::NAN, f64::NAN, f64::NAN);
+fn positive_curvature_and_gap(u: f64, eps: f64) -> (f64, f64) {
+    if eps <= 0. {
+        return (0., 0.);
     }
-    if eps <= 0.0 {
-        return if u > 0.0 {
-            (u, 1.0, 0.0)
-        } else {
-            (0.0, 0.0, 0.0)
-        };
-    }
-    let r = u.hypot(eps);
-    let val = if u >= 0.0 {
-        0.5 * (u + r)
+    let scale = eps.max(u.abs());
+    let r = (u / scale).hypot(eps / scale);
+    let p = (eps / scale) / r;
+    ((0.5 * p * p / r) / scale, 0.5 * eps * p)
+}
+
+// Preserve the usual dot-product order unless squaring can lose the norm.
+fn norm_scale(max: f64, eps: f64) -> f64 {
+    if (max > 0. && max < 1e-150) || max.max(eps) > 1e150 {
+        max.max(eps)
     } else {
-        0.5 * eps * eps / (r - u)
-    };
-    (val, 0.5 * (1.0 + u / r), 0.5 * eps * eps / (r * r * r))
+        1.
+    }
 }
 
 #[inline]
 pub(crate) fn smooth_norm_real<T: Real>(z: &[T], eps: f64) -> (T, T) {
-    let nsq = z.iter().fold(T::zero(), |a, &zi| a + zi * zi);
-    if eps <= 0.0 {
-        if nsq.val() <= 0.0 {
-            (T::zero(), T::zero())
+    let peak = z.iter().fold(0.0_f64, |m, x| m.max(x.val().abs()));
+    let scale = norm_scale(peak, eps);
+    let nsq = z.iter().fold(T::zero(), |a, &zi| {
+        let w = if scale == 1. { zi } else { zi / scale };
+        a + w * w
+    });
+    let e = eps / scale;
+    if eps <= 0. {
+        let r = if nsq.val() == 0. {
+            T::zero()
         } else {
-            let r = nsq.sqrt();
-            (r, r)
-        }
-    } else {
-        let r = (nsq + T::from_f64(eps * eps)).sqrt();
-        (nsq / (r + T::from_f64(eps)), r)
+            nsq.sqrt() * scale
+        };
+        return (r, r);
     }
+    let r = (nsq + e * e).sqrt();
+    let v = if scale == 1. {
+        nsq / (r + e)
+    } else {
+        z.iter()
+            .fold(T::zero(), |a, &zi| a + zi * ((zi / scale) / (r + e)))
+    };
+    (v, r * scale)
 }
 
 #[inline]
 pub(crate) fn smooth_norm_simd8(z: &[TapeVar8], eps: f64) -> (TapeVar8, TapeVar8) {
-    let nsq = z.iter().fold(TapeVar8::zero(), |a, &zi| a + zi * zi);
-    if eps <= 0.0 {
-        let r = nsq.sqrt();
-        (r, r)
-    } else {
-        let ev = F64x8::splat(eps);
-        let r = (nsq + ev * ev).sqrt();
-        (nsq / (r + ev), r)
+    use core::simd::prelude::SimdFloat;
+    let peak = z
+        .iter()
+        .fold(F64x8::splat(0.), |m, x| m.simd_max(x.val().abs()));
+    let scale = F64x8::from_array(peak.to_array().map(|m| norm_scale(m, eps)));
+    let ordinary = scale == F64x8::splat(1.);
+    let nsq = z.iter().fold(TapeVar8::zero(), |a, &zi| {
+        let w = if ordinary { zi } else { zi / scale };
+        a + w * w
+    });
+    if eps <= 0. {
+        let r = nsq.sqrt() * scale;
+        return (r, r);
     }
+    let e = F64x8::splat(eps) / scale;
+    let r = (nsq + e * e).sqrt();
+    let v = if ordinary {
+        nsq / (r + e)
+    } else {
+        z.iter()
+            .fold(TapeVar8::zero(), |a, &zi| a + zi * ((zi / scale) / (r + e)))
+    };
+    (v, r * scale)
+}
+
+fn norm_gradient<T: Real>(z: &[T], r: T, coefficient: T, grad: &mut [T]) {
+    if r.val() <= 0. {
+        grad.fill(T::zero());
+    } else if (coefficient.val() / r.val()).is_normal() {
+        let factor = coefficient / r;
+        for i in 0..z.len() {
+            grad[i] = factor * z[i];
+        }
+    } else {
+        for i in 0..z.len() {
+            grad[i] = coefficient * (z[i] / r);
+        }
+    }
+}
+
+fn norm_dual(z: &[f64], eps: f64, coefficient: f64) -> (Vec<f64>, f64) {
+    let (value, r) = smooth_norm_real(z, eps);
+    let mut gamma = vec![0.; z.len()];
+    norm_gradient(z, r, coefficient, &mut gamma);
+    let gap = if eps > 0. {
+        coefficient.abs() * (value.min(eps) * (value.max(eps) / r))
+    } else {
+        0.
+    };
+    (gamma, gap)
 }
 
 /// Sign convention for [`FbsdeDriverSpec::EndogenousImXva`].
@@ -89,7 +142,7 @@ pub struct FbsdeFenchelDualPoint {
     pub conjugate_value: f64,
 }
 
-/// Lipschitz and curvature metadata needed for non-nested dual certification.
+/// Lipschitz and curvature metadata for the primal-dual diagnostics.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DriverDualBoundsMeta {
     pub curvature: FbsdeDriverCurvature,
@@ -390,16 +443,7 @@ impl<T: Real> FbsdeDriverSpec<T> {
                         )
                     }
                 };
-                if norm_r.val() > 0.0 {
-                    let inv_r = z_sign / norm_r;
-                    for i in 0..d {
-                        df_dz_out[i] = inv_r * z[i];
-                    }
-                } else {
-                    for slot in df_dz_out.iter_mut() {
-                        *slot = T::zero();
-                    }
-                }
+                norm_gradient(z, norm_r, z_sign, df_dz_out);
                 (val, df_dy)
             }
             Self::KnightianAmbiguity {
@@ -410,16 +454,7 @@ impl<T: Real> FbsdeDriverSpec<T> {
             } => {
                 let sign = if upper_expectation { 1.0 } else { -1.0 };
                 let (norm_val, norm_r) = smooth_norm_real(z, eps);
-                if norm_r.val() > 0.0 {
-                    let fac = (kappa * sign) / norm_r;
-                    for i in 0..d {
-                        df_dz_out[i] = fac * z[i];
-                    }
-                } else {
-                    for slot in df_dz_out.iter_mut() {
-                        *slot = T::zero();
-                    }
-                }
+                norm_gradient(z, norm_r, kappa * sign, df_dz_out);
                 (-r * y + kappa * norm_val * sign, -r)
             }
             Self::ColeHopfQuadratic { rate: r, gamma } => {
@@ -571,7 +606,7 @@ impl FbsdeDriverSpec<f64> {
                 ..
             } if eps > 0.0 && rb != rl => {
                 let pi = dot_f64(inv_sigma0_ones, z);
-                let d2 = smooth_pos_val_d1_d2_f64(pi - y, eps).2;
+                let d2 = positive_curvature_and_gap(pi - y, eps).0;
                 let coeff = -weight_r_dt * (rb - rl) * d2;
                 if coeff == 0.0 {
                     return;
@@ -610,7 +645,7 @@ impl FbsdeDriverSpec<f64> {
                 };
                 if eps > 0.0 {
                     let y_coeff =
-                        -weight_r_dt * e_sign * q * q * smooth_pos_val_d1_d2_f64(e_arg, eps).2;
+                        -weight_r_dt * e_sign * q * q * positive_curvature_and_gap(e_arg, eps).0;
                     if y_coeff != 0.0 {
                         for r in 0..b_dim {
                             let pr = y_coeff * phi[r];
@@ -647,7 +682,7 @@ impl FbsdeDriverSpec<f64> {
     }
 
     pub fn dual_bounds_meta(&self, inv_sigma0_ones: &[f64]) -> DriverDualBoundsMeta {
-        let w_norm = inv_sigma0_ones.iter().map(|&v| v * v).sum::<f64>().sqrt();
+        let w_norm = smooth_norm_real(inv_sigma0_ones, 0.).0;
         match *self {
             Self::Bergman {
                 lending_rate: rl,
@@ -728,7 +763,6 @@ impl FbsdeDriverSpec<f64> {
         z: &[f64],
         inv_sigma0_ones: &[f64],
     ) -> FbsdeFenchelDualPoint {
-        let d = z.len();
         match *self {
             Self::Bergman {
                 lending_rate: rl,
@@ -737,7 +771,7 @@ impl FbsdeDriverSpec<f64> {
                 smoothing_eps: eps,
             } => {
                 let pi = dot_f64(inv_sigma0_ones, z);
-                let s = smooth_pos_val_d1_d2_f64(pi - y, eps).1.clamp(0.0, 1.0);
+                let s = smooth_pos_and_d1_real(pi - y, eps).1;
                 let r_star = rl + (rb - rl) * s;
                 FbsdeFenchelDualPoint {
                     beta: r_star,
@@ -745,11 +779,7 @@ impl FbsdeDriverSpec<f64> {
                         .iter()
                         .map(|&w| -(r_star - ref_rate) * w)
                         .collect(),
-                    conjugate_value: if eps > 0.0 {
-                        -(rb - rl) * eps * (s * (1.0 - s)).max(0.0).sqrt()
-                    } else {
-                        0.0
-                    },
+                    conjugate_value: -(rb - rl) * positive_curvature_and_gap(pi - y, eps).1,
                 }
             }
             Self::EndogenousImXva {
@@ -771,31 +801,14 @@ impl FbsdeDriverSpec<f64> {
                 let a_pos = sfp + lam_c * (1.0 - rec_c);
                 let a_neg = sfn + lam_b * (1.0 - rec_b);
                 let c_im = self.im_coeff();
-                let (_, norm_r) = smooth_norm_real(z, eps);
                 let is_val = matches!(convention, FbsdeXvaSignConvention::ValuationAdjustment);
-                let s = smooth_pos_val_d1_d2_f64(if is_val { e } else { -e }, eps)
-                    .1
-                    .clamp(0.0, 1.0);
+                let x = if is_val { e } else { -e };
+                let s = smooth_pos_and_d1_real(x, eps).1;
                 let a_eff = a_neg + (a_pos - a_neg) * s;
-                let z_fac = if norm_r > 0.0 && c_im > 0.0 {
-                    (if is_val { c_im } else { -c_im }) / norm_r
-                } else {
-                    0.0
-                };
-                let gamma: Vec<f64> = z.iter().map(|&zi| z_fac * zi).collect();
-                let g_sq: f64 = gamma.iter().map(|&g| g * g).sum();
-                let mut conj = if is_val {
-                    a_eff * c_const
-                } else {
-                    -a_eff * c_const
-                };
-                if eps > 0.0 {
-                    conj -= (a_pos - a_neg) * eps * (s * (1.0 - s)).max(0.0).sqrt();
-                    if c_im > 0.0 {
-                        let ratio = (g_sq / (c_im * c_im)).clamp(0.0, 1.0);
-                        conj += c_im * eps * (1.0 - (1.0 - ratio).sqrt());
-                    }
-                }
+                let (gamma, margin_gap) = norm_dual(z, eps, if is_val { c_im } else { -c_im });
+                let funding_gap = (a_pos - a_neg) * positive_curvature_and_gap(x, eps).1;
+                let offset = a_eff * c_const;
+                let conj = (if is_val { offset } else { -offset }) - funding_gap + margin_gap;
                 FbsdeFenchelDualPoint {
                     beta: r + q * a_eff,
                     gamma,
@@ -808,19 +821,8 @@ impl FbsdeDriverSpec<f64> {
                 upper_expectation,
                 smoothing_eps: eps,
             } => {
-                let (_, norm_r) = smooth_norm_real(z, eps);
-                let fac = if norm_r > 0.0 && kappa > 0.0 {
-                    (if upper_expectation { -kappa } else { kappa }) / norm_r
-                } else {
-                    0.0
-                };
-                let gamma: Vec<f64> = (0..d).map(|i| fac * z[i]).collect();
-                let g_sq: f64 = gamma.iter().map(|&g| g * g).sum();
-                let conj = if eps > 0.0 && kappa > 0.0 {
-                    kappa * eps * (1.0 - (1.0 - (g_sq / (kappa * kappa)).clamp(0.0, 1.0)).sqrt())
-                } else {
-                    0.0
-                };
+                let (gamma, conj) =
+                    norm_dual(z, eps, if upper_expectation { -kappa } else { kappa });
                 FbsdeFenchelDualPoint {
                     beta: r,
                     gamma,
@@ -1071,8 +1073,19 @@ pub fn fbsde_black_scholes_call_put(
             )
         };
     }
-    let (df_r, df_q) = ((-rate * maturity).exp(), (-dividend * maturity).exp());
-    if vol <= 0.0 || strike <= 0.0 || spot <= 0.0 {
+    if strike == 0. && spot > 0. {
+        return if is_call {
+            let log_df = -dividend * maturity;
+            (
+                ScaledJetCoeff::from_log_product(spot, log_df).to_f64(),
+                log_df.exp(),
+            )
+        } else {
+            (0., 0.)
+        };
+    }
+    if strike < 0.0 || spot <= 0.0 {
+        let (df_r, df_q) = ((-rate * maturity).exp(), (-dividend * maturity).exp());
         let (s_pv, k_pv) = (spot * df_q, strike * df_r);
         return if is_call {
             ((s_pv - k_pv).max(0.0), if s_pv > k_pv { df_q } else { 0.0 })
@@ -1083,19 +1096,28 @@ pub fn fbsde_black_scholes_call_put(
             )
         };
     }
-    let vol_sqrt_t = vol * maturity.sqrt();
-    let d1 = ((spot / strike).ln() + (rate - dividend + 0.5 * vol * vol) * maturity) / vol_sqrt_t;
-    let d2 = d1 - vol_sqrt_t;
-    if is_call {
-        let nd1 = norm_cdf(d1);
-        (spot * df_q * nd1 - strike * df_r * norm_cdf(d2), df_q * nd1)
+    let vol = vol.max(0.);
+    let price = ql_vol::black_scholes_price(spot, strike, vol, maturity, rate, dividend, is_call);
+    // Keep the historical zero delta at a deterministic tie.
+    let delta = if vol == 0. && price == 0. {
+        0.
     } else {
-        let nmd1 = norm_cdf(-d1);
-        (
-            strike * df_r * norm_cdf(-d2) - spot * df_q * nmd1,
-            -df_q * nmd1,
-        )
+        ql_vol::black_scholes_delta(spot, strike, vol, maturity, rate, dividend, is_call)
+    };
+    (price, delta)
+}
+
+// Keep the scale outside the squared norm until the complete product fits.
+fn scaled_half_square(z: &[f64], a: f64, b: f64) -> f64 {
+    let norm_sq = dot_f64(z, z);
+    let scaled = 0.5 * a * norm_sq;
+    if norm_sq.is_normal() && scaled.is_normal() {
+        return scaled * b;
     }
+    let sum = z.iter().fold(ScaledJetCoeff::ZERO, |sum, &x| {
+        sum + ScaledJetCoeff::from_f64(x) * x
+    });
+    (sum * a * b * 0.5).to_f64()
 }
 
 /// Exact closed-form `(Y_0, Z_0)` for Cole--Hopf quadratic-$Z$ BSDE with affine log-spot payoff.
@@ -1132,18 +1154,13 @@ pub fn cole_hopf_affine_closed_form(
     let v: Vec<f64> = (0..d)
         .map(|j| (j..d).map(|i| vols[i] * chol[i][j] * weights[i]).sum())
         .collect();
-    let v_norm_sq = dot_f64(&v, &v);
     let drift_dot: f64 = (0..d)
         .map(|i| weights[i] * (drifts[i] - dividends[i] - 0.5 * vols[i] * vols[i]))
         .sum();
     let disc = (-rate * maturity).exp();
-    let quad_fac = if (rate * maturity).abs() <= 1e-8 {
-        let rt = rate * maturity;
-        maturity * (1.0 - 1.5 * rt + (7.0 / 6.0) * rt * rt)
-    } else {
-        (disc - (-2.0 * rate * maturity).exp()) / rate
-    };
-    let y0 = constant * disc + drift_dot * maturity * disc + 0.5 * gamma * v_norm_sq * quad_fac;
+    let quad_fac = disc * maturity * ql_math::ou_moments::decay_ratio(rate * maturity);
+    let y0 =
+        constant * disc + drift_dot * maturity * disc + scaled_half_square(&v, gamma, quad_fac);
     let z0: Vec<f64> = v.into_iter().map(|vj| disc * vj).collect();
     if !y0.is_finite() || z0.iter().any(|x| !x.is_finite()) {
         return Err(NonlinearFbsdeError::NonFinite("cole_hopf_affine output"));
@@ -1196,9 +1213,8 @@ pub fn cole_hopf_log_sum_exp_closed_form(
         let v: Vec<f64> = (0..d)
             .map(|j| (j..d).map(|i| vols[i] * chol[i][j] * a[i]).sum())
             .collect();
-        let v_sq = dot_f64(&v, &v);
         let ab = dot_f64(a, &b);
-        let lt = w.ln() + (gamma * ab + 0.5 * gamma * gamma * v_sq) * maturity;
+        let lt = w.ln() + (gamma * ab + scaled_half_square(&v, gamma, gamma)) * maturity;
         max_log = max_log.max(lt);
         log_terms.push(lt);
         sig_t_a.push(v);
@@ -1262,13 +1278,20 @@ pub fn knightian_geometric_basket_closed_form(
     let v_g: Vec<f64> = (0..d)
         .map(|j| (j..d).map(|i| vols[i] * chol[i][j] * weights[i]).sum())
         .collect();
-    let sigma_g = dot_f64(&v_g, &v_g).sqrt();
-    let g0 = spots
+    let sigma_g = smooth_norm_real(&v_g, 0.).0;
+    // At small diffusion exp(ln(S)) can shift an ATM strike by more than
+    // the entire time value. Factor out the common scale of a weighted mean.
+    let anchor = if weights.iter().sum::<f64>() == 1. {
+        spots[0]
+    } else {
+        1.
+    };
+    let log_level = spots
         .iter()
         .zip(weights)
-        .map(|(&s, &a)| a * s.ln())
-        .sum::<f64>()
-        .exp();
+        .map(|(&s, &a)| a * log_ratio(s, anchor))
+        .sum::<f64>();
+    let g0 = super::gbm_level(anchor, log_level);
     let mean_log_drift: f64 = (0..d)
         .map(|i| weights[i] * (drifts[i] - dividends[i] - 0.5 * vols[i] * vols[i]))
         .sum();
@@ -1276,10 +1299,28 @@ pub fn knightian_geometric_basket_closed_form(
         * (if is_call { 1.0 } else { -1.0 })
         * kappa
         * sigma_g;
-    let q_eff = rate - (mean_log_drift + 0.5 * sigma_g * sigma_g + shift);
-    let (price, dg) =
-        fbsde_black_scholes_call_put(g0, strike, rate, q_eff, sigma_g, maturity, is_call);
-    let z0: Vec<f64> = v_g.into_iter().map(|vj| g0 * dg * vj).collect();
+    // Keep the ambiguity shift independent of funding. Recovering a tiny
+    // growth rate by subtracting an implied dividend can erase the shift.
+    let growth = mean_log_drift + 0.5 * sigma_g * sigma_g + shift;
+    let (value, delta) =
+        fbsde_black_scholes_call_put(g0, strike, 0., -growth, sigma_g, maturity, is_call);
+    let (price, dg) = if value.is_normal() && delta.is_normal() {
+        let df = ScaledJetCoeff::from_log_product(1., -rate * maturity);
+        ((df * value).to_f64(), df * delta)
+    } else {
+        // A discounted option can fit even when the expectation does not.
+        let (price, delta) = fbsde_black_scholes_call_put(
+            g0,
+            strike,
+            rate,
+            rate - growth,
+            sigma_g,
+            maturity,
+            is_call,
+        );
+        (price, ScaledJetCoeff::from_f64(delta))
+    };
+    let z0: Vec<f64> = v_g.into_iter().map(|vj| (dg * g0 * vj).to_f64()).collect();
     if !price.is_finite() || z0.iter().any(|x| !x.is_finite()) {
         return Err(NonlinearFbsdeError::NonFinite("knightian_geo output"));
     }

@@ -6,21 +6,24 @@
 //! References upstream ORE/QuantExt `worstofbasketswap.{hpp,cpp}`, `strikeresettableoption.hpp`,
 //! `forwardvolatilityagreement.hpp`, and `analyticeuropeanengineautodeltahedge.hpp`.
 
+use crate::accumulator_and_tarf::FixingPrice;
 use nalgebra::DMatrix;
-use ql_ad::{CONST_IDX, Real, TapeScope, TapeVar};
+use ql_ad::{CONST_IDX, Real, ScaledJetCoeff, TapeScope, TapeVar, sum_products};
 use ql_instruments::{
     DatedEquityMarket, DatedEquityMarketError, EquityDiscountCurve, EquityVarianceCurve, OptionType,
 };
 use ql_math::quadrature::{GaussLegendreRule, gauss_legendre};
-use ql_math::sample_moments::AntitheticStats;
-use ql_math::{MathError, PhiloxRng, bivariate_normal_cdf, probabilist_gauss_hermite};
+use ql_math::sample_moments::{AntitheticMean, AntitheticStats, OrderedSum};
+use ql_math::scaled_math::{forward_gap, forward_log_ratio, log_ratio};
+use ql_math::{
+    MathError, PhiloxRng, normal_cdf_increment, probabilist_gauss_hermite,
+    scaled_bivariate_normal_cdf,
+};
 use ql_mc::{MAX_SOBOL_DIMENSION, SobolGenerator};
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
 
-const ZERO_VAR_TOL: f64 = 1e-30;
 const PSD_EIG_TOL: f64 = 1e-10;
-const CHOL_PIVOT_TOL: f64 = 1e-14;
 const SENS_ZERO_TOL: f64 = 1e-12;
 const Z_CUTOFF: f64 = 9.0;
 const MAX_GL_PANEL: f64 = 3.5;
@@ -150,7 +153,7 @@ fn safe_sqrt_var<T: Real>(v: T) -> Result<T> {
     if !v.all_lanes_finite() || v.val() < 0.0 {
         return Err(inv("negative or non-finite variance"));
     }
-    if v.val() <= ZERO_VAR_TOL {
+    if v.val() == 0. {
         return (!has_material_sensitivity(v, 1.0))
             .then_some(T::zero())
             .ok_or(WorstOfResettableFvaError::DeterministicKink);
@@ -166,8 +169,8 @@ fn indicator_ge_zero<T: Real>(x: T, eps: f64) -> T {
     }
     let u = x / eps;
     match u.val() {
-        v if v >= 40.0 => T::one(),
-        v if v <= -40.0 => T::zero(),
+        v if v >= 746.0 => T::one(),
+        v if v <= -746.0 => T::zero(),
         v if v >= 0.0 => T::one() / (T::one() + (-u).exp()),
         _ => {
             let e = u.exp();
@@ -184,8 +187,8 @@ fn smooth_pos_part<T: Real>(x: T, eps: f64) -> T {
     }
     let u = x / eps;
     match u.val() {
-        v if v >= 40.0 => x,
-        v if v <= -40.0 => T::zero(),
+        v if v >= 746.0 => x,
+        v if v <= -746.0 => T::zero(),
         v if v >= 0.0 => x + (-u).exp().ln_1p() * eps,
         _ => u.exp().ln_1p() * eps,
     }
@@ -198,6 +201,10 @@ fn soft_min_lse<T: Real>(xs: &[T], temp: f64) -> T {
     if temp <= 0.0 || xs.len() == 1 {
         return m;
     }
+    if temp < f64::MIN_POSITIVE.sqrt() {
+        // Preserve the unnormalized convention and use the shared scaled jet.
+        return ql_ad::smooth_min_slice(xs, temp) - temp * (xs.len() as f64).ln();
+    }
     let mv = m.val();
     let sum = xs
         .iter()
@@ -207,16 +214,54 @@ fn soft_min_lse<T: Real>(xs: &[T], temp: f64) -> T {
     m - sum.ln() * temp
 }
 
-/// Undiscounted Black-76 option (`is_straddle == false`) or straddle (`is_straddle == true`).
-#[inline]
-fn bs_unit<T: Real>(kind: OptionType, straddle: bool, fwd: T, strike: T, s: T) -> Result<T> {
-    if s.val() <= ZERO_VAR_TOL {
-        let diff = if straddle || matches!(kind, OptionType::Call) {
-            fwd - strike
+// At a common forward and strike the intrinsic values cancel. Across nearby
+// quotes, integrate Black vega instead of subtracting two rounded premiums.
+fn time_value_change<T: Real>(f: T, k: T, gap: T, vol: T, other: T, root: f64) -> T {
+    let dv = vol - other;
+    let min_vol = vol.val().min(other.val());
+    if min_vol > 0. && dv.val().abs() <= 0.01 * min_vol {
+        let log_m = if gap.val().abs() < 0.5 * k.val() {
+            (gap / k).ln_1p()
         } else {
-            strike - fwd
+            log_ratio(f, k)
         };
-        if diff.val().abs() <= 1e-14
+        let d1 = |v: T| {
+            let sd = v * root;
+            log_m / sd + sd * 0.5
+        };
+        let (a, b) = TapeScope::probe(|| (d1(vol).val(), d1(other).val()));
+        if (a - b).abs() * (1. + a.abs().max(b.abs())) <= 0.5 {
+            let rule = gauss_legendre(8);
+            let density = rule
+                .nodes()
+                .iter()
+                .zip(rule.weights())
+                .fold(T::zero(), |sum, (&x, &w)| {
+                    sum + d1(other + dv * ((1. + x) * 0.5)).norm_pdf() * (0.5 * w)
+                });
+            return sum_products(&[(ScaledJetCoeff::from_f64(root), [f, dv, density])]);
+        }
+    }
+    let premium =
+        |v: T| ql_vol::black76_with_difference(f, k, gap, v * root, T::one(), gap.val() < 0.);
+    premium(vol) - premium(other)
+}
+
+fn bs_with_gap<T: Real>(
+    kind: OptionType,
+    straddle: bool,
+    fwd: T,
+    strike: T,
+    gap: T,
+    s: T,
+) -> Result<T> {
+    if s.val() == 0. {
+        let diff = if straddle || matches!(kind, OptionType::Call) {
+            gap
+        } else {
+            -gap
+        };
+        if diff.val() == 0.
             && (has_material_sensitivity(diff, strike.val().abs())
                 || has_material_sensitivity(s, 1.0))
         {
@@ -228,21 +273,15 @@ fn bs_unit<T: Real>(kind: OptionType, straddle: bool, fwd: T, strike: T, s: T) -
             diff.max_val(T::zero())
         });
     }
-    let d1 = ((fwd / strike).ln() + s * s * 0.5) / s;
-    let d2 = d1 - s;
-    let ge = d1.val() >= 0.0;
-    let otm = if ge {
-        strike * (-d2).norm_cdf() - fwd * (-d1).norm_cdf()
-    } else {
-        fwd * d1.norm_cdf() - strike * d2.norm_cdf()
-    };
+    let ge = gap.val() >= 0.;
+    let otm = ql_vol::black76_with_difference(fwd, strike, gap, s, T::one(), !ge);
     Ok(if straddle {
-        (if ge { fwd - strike } else { strike - fwd }) + otm * 2.0
+        (if ge { gap } else { -gap }) + otm * 2.0
     } else {
         match (kind, ge) {
-            (OptionType::Call, true) => (fwd - strike) + otm,
+            (OptionType::Call, true) => gap + otm,
             (OptionType::Call, false) | (OptionType::Put, true) => otm,
-            (OptionType::Put, false) => (strike - fwd) + otm,
+            (OptionType::Put, false) => -gap + otm,
         }
     })
 }
@@ -260,14 +299,14 @@ impl<T: Real> NotAKnotSpline<T> {
         let n = y.len();
         debug_assert!(n >= 4 && u_max > 0.0);
         let h = u_max / (n - 1) as f64;
-        let inv_h2 = 1.0 / (h * h);
+        // Store curvature in cell units. No reciprocal square of a tiny mesh.
         let mut m = vec![T::zero(); n];
-        m[1] = (y[2] - y[1] * 2.0 + y[0]) * inv_h2;
-        m[n - 2] = (y[n - 1] - y[n - 2] * 2.0 + y[n - 3]) * inv_h2;
+        m[1] = y[2] - y[1] * 2.0 + y[0];
+        m[n - 2] = y[n - 1] - y[n - 2] * 2.0 + y[n - 3];
         if n > 4 {
             let k_len = n - 4;
             let (mut cp, mut dp) = (vec![0.0_f64; k_len], vec![T::zero(); k_len]);
-            let scale = 6.0 * inv_h2;
+            let scale = 6.0;
             for k in 0..k_len {
                 let i = k + 2;
                 let mut rhs = (y[i + 1] - y[i] * 2.0 + y[i - 1]) * scale;
@@ -314,8 +353,7 @@ impl<T: Real> NotAKnotSpline<T> {
         let b = (u - T::from_f64(u0)) / self.h;
         a * self.y[idx]
             + b * self.y[idx + 1]
-            + ((a * a * a - a) * self.m[idx] + (b * b * b - b) * self.m[idx + 1])
-                * (self.h * self.h / 6.0)
+            + ((a * a * a - a) * self.m[idx] + (b * b * b - b) * self.m[idx + 1]) / 6.
     }
 }
 
@@ -328,7 +366,7 @@ fn integrate_normal_panels<T: Real>(
     mut f: impl FnMut(T) -> Result<T>,
 ) -> Result<T> {
     let span = b.val() - a.val();
-    if span <= 1e-15 {
+    if span <= 0. {
         return Ok(T::zero());
     }
     let panels = ((span / MAX_GL_PANEL).ceil() as usize).max(1);
@@ -348,8 +386,7 @@ fn integrate_normal_panels<T: Real>(
     Ok(sum)
 }
 
-/// Validates and computes lower-triangular Cholesky $L$ ($L L^\top = \Sigma$) for PSD correlation $\Sigma$.
-fn validate_and_cholesky_corr<T: Real>(corr: &[Vec<T>], d: usize) -> Result<Vec<T>> {
+pub(crate) fn validate_corr<T: Real>(corr: &[Vec<T>], d: usize) -> Result<()> {
     use WorstOfResettableFvaError::InvalidCorrelation as BadCorr;
     if d == 0 || corr.len() != d || corr.iter().any(|r| r.len() != d) {
         return Err(BadCorr(
@@ -365,7 +402,7 @@ fn validate_and_cholesky_corr<T: Real>(corr: &[Vec<T>], d: usize) -> Result<Vec<
             }
             let v = entry.val();
             if (i == j && (v - 1.0).abs() > 1e-12)
-                || (i != j && (v.abs() > 1.0 + 1e-12 || (v - corr[j][i].val()).abs() > 1e-12))
+                || (i != j && (v.abs() > 1. || (v - corr[j][i].val()).abs() > 1e-12))
             {
                 return Err(BadCorr(
                     "correlation must be symmetric with unit diagonal in [-1, 1]",
@@ -374,35 +411,72 @@ fn validate_and_cholesky_corr<T: Real>(corr: &[Vec<T>], d: usize) -> Result<Vec<
             primal[(i, j)] = 0.5 * (v + corr[j][i].val());
         }
     }
+    if !ql_math::consistent_correlation_loadings(d, |i, j| corr[i][j].val()) {
+        return Err(BadCorr("inconsistent signed correlation loadings"));
+    }
     let min_eig = primal.symmetric_eigenvalues().min();
     if !min_eig.is_finite() || min_eig < -PSD_EIG_TOL {
         return Err(BadCorr("correlation matrix is not positive semi-definite"));
     }
+    Ok(())
+}
+
+/// Validates and computes lower-triangular Cholesky $L$ ($L L^\top = \Sigma$) for PSD correlation $\Sigma$.
+pub(crate) fn validate_and_cholesky_corr<T: Real>(corr: &[Vec<T>], d: usize) -> Result<Vec<T>> {
+    use WorstOfResettableFvaError::InvalidCorrelation as BadCorr;
+    validate_corr(corr, d)?;
     let mut l = vec![T::zero(); d * d];
+    let entry = |i: usize, j: usize| {
+        if i == j {
+            corr[i][i]
+        } else {
+            (corr[i][j] + corr[j][i]) * 0.5
+        }
+    };
     for i in 0..d {
+        let duplicate = (0..i).any(|j| corr[i][j].val().abs() == 1.);
         for j in 0..=i {
-            let mut s = if i == j {
-                corr[i][i]
-            } else {
-                (corr[i][j] + corr[j][i]) * 0.5
-            };
+            let raw = entry(i, j);
+            let mut s = raw;
             for k in 0..j {
                 s -= l[i * d + k] * l[j * d + k];
             }
+            // Re-evaluate a small Schur complement before deciding rank.
+            // A positive conditional variance, however small, still has risk.
+            if j > 0 && s.val().abs() <= PSD_EIG_TOL {
+                let w = ScaledJetCoeff::from_f64(1.);
+                let mut terms = Vec::with_capacity(j + 1);
+                terms.push((w, [raw, T::one()]));
+                terms.extend((0..j).map(|k| (-w, [l[i * d + k], l[j * d + k]])));
+                s = sum_products(&terms);
+                if i == 2
+                    && j == 2
+                    && l[d + 1].val() > 0.
+                    && (0..3).all(|k| {
+                        corr[k][k].val() == 1. && !corr[k][k].has_nonzero_derivative_lanes()
+                    })
+                {
+                    let det =
+                        ql_math::correlation3_determinant(entry(1, 0), entry(2, 0), entry(2, 1));
+                    s = det / (l[d + 1] * l[d + 1]);
+                }
+            }
             if i == j {
-                if s.val() > CHOL_PIVOT_TOL {
+                if s.val() > 0. && !duplicate {
                     l[i * d + i] = s.sqrt();
-                } else if s.val() >= -PSD_EIG_TOL {
-                    if has_material_sensitivity(s, 1.0) {
-                        return Err(WorstOfResettableFvaError::DeterministicKink);
-                    }
-                } else {
+                } else if s.val().abs() > PSD_EIG_TOL || !s.val().is_finite() {
                     return Err(BadCorr(
                         "correlation matrix failed PSD Cholesky factorization",
                     ));
+                } else if has_material_sensitivity(s, 1.) {
+                    return Err(WorstOfResettableFvaError::DeterministicKink);
                 }
-            } else if l[j * d + j].val() > CHOL_PIVOT_TOL {
+            } else if l[j * d + j].val() > 0. {
                 l[i * d + j] = s / l[j * d + j];
+            } else if s.val().abs() > PSD_EIG_TOL {
+                return Err(BadCorr("nonzero loading on a null correlation pivot"));
+            } else if has_material_sensitivity(s, 1.) {
+                return Err(WorstOfResettableFvaError::DeterministicKink);
             }
         }
     }
@@ -460,7 +534,9 @@ impl<T: Real> WorstOfSwapObsDate<T> {
 pub enum WorstOfSwapKnockInStyle {
     #[default]
     None,
+    /// Hit at or below the barrier on the last observation.
     European,
+    /// Hit strictly below the barrier at any observation.
     Bermudan,
 }
 
@@ -534,7 +610,7 @@ impl<T: Real> WorstOfSwapMarket<T> {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let _ = validate_and_cholesky_corr(&correlation, d)?;
+            TapeScope::probe(|| validate_and_cholesky_corr(&correlation, d).map(drop))?;
             Ok(Self {
                 as_of,
                 day_counter,
@@ -585,6 +661,7 @@ pub struct DatedWorstOfBasketSwap<T: Real = f64> {
 /// Valuation decomposition for [`DatedWorstOfBasketSwap`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorstOfBasketSwapValuation<T: Real = f64> {
+    /// Net cash retains small payments even when the displayed legs round to equal amounts.
     pub swap_npv: T,
     pub structured_leg_npv: T,
     pub funding_leg_npv: T,
@@ -707,10 +784,11 @@ impl<T: Real> DatedWorstOfBasketSwap<T> {
                     .discount_curve
                     .relative_discount(market.as_of, obs.payment_date)?,
             );
-            let lk = obs
-                .floating_rate_override
-                .unwrap_or_else(|| ((-lr).exp() - T::one()) / obs.accrual_fraction);
-            fund_rate.push((lk + obs.floating_spread) * obs.accrual_fraction);
+            fund_rate.push(if let Some(lk) = obs.floating_rate_override {
+                (lk + obs.floating_spread) * obs.accrual_fraction
+            } else {
+                (-lr).exp_m1() + obs.floating_spread * obs.accrual_fraction
+            });
             for j in 0..d {
                 let lq = market.assets[j]
                     .carry_curve
@@ -724,8 +802,8 @@ impl<T: Real> DatedWorstOfBasketSwap<T> {
             prev_d = obs.observation_date;
         }
 
-        let init_perf: Vec<T> = (0..d)
-            .map(|j| market.assets[j].spot / self.initial_levels[j])
+        let init_perf: Vec<_> = (0..d)
+            .map(|j| FixingPrice::from(market.assets[j].spot / self.initial_levels[j]))
             .collect();
         let dim = m * d;
         let mut sobol = (dim <= MAX_SOBOL_DIMENSION)
@@ -739,18 +817,21 @@ impl<T: Real> DatedWorstOfBasketSwap<T> {
         };
         let inv_s = 1.0 / signs.len() as f64;
         let n_samples = config.num_paths.div_ceil(signs.len());
+        let mut levels = init_perf.clone();
         let (mut raw_z, mut perf, mut corr_z) =
             (vec![0.0_f64; dim], vec![T::zero(); d], vec![T::zero(); d]);
         let (mut ac_buf, mut sum_ac) = (vec![T::zero(); m], vec![T::zero(); m]);
-        let (mut sum_st, mut sum_fu, mut sum_pu) = (T::zero(), T::zero(), T::zero());
+        let [mut sum_st, mut sum_fu, mut sum_pu, mut sum_net] =
+            core::array::from_fn(|_| AntitheticMean::new(signs.len() == 2));
         let mut stats = AntitheticStats::new(config.antithetic);
         let numerical = |_| WorstOfResettableFvaError::Numerical;
         let (eps, temp) = (config.indicator_eps, config.smooth_min_temp);
 
-        let mut eval_path = |z_vec: &[f64], sign: f64, ac_out: &mut [T]| -> (T, T, T) {
-            perf.copy_from_slice(&init_perf);
-            let (mut alive, mut unpaid, mut ki_surv) = (T::one(), T::zero(), T::one());
-            let (mut pv_st, mut pv_fu, mut last_w) = (T::zero(), T::zero(), T::zero());
+        let mut eval_path = |z_vec: &[f64], sign: f64, ac_out: &mut [T]| {
+            levels.copy_from_slice(&init_perf);
+            let (mut alive, mut unpaid, mut knocked_in) = (T::one(), T::zero(), T::zero());
+            let (mut pv_st, mut pv_fu, mut put_gap) =
+                (OrderedSum::default(), OrderedSum::default(), T::zero());
 
             for (k, obs) in self.schedule.iter().enumerate() {
                 // Asset-major Sobol layout: factor j uses coordinates j*m + k so factor 0 matches
@@ -763,45 +844,84 @@ impl<T: Real> DatedWorstOfBasketSwap<T> {
                     corr_z[i] = zc;
                 }
                 for i in 0..d {
-                    perf[i] *= (drift[k * d + i] + sigma[k * d + i] * corr_z[i]).exp();
+                    levels[i] = levels[i].advance(drift[k * d + i] + sigma[k * d + i] * corr_z[i]);
                 }
+                let shift = FixingPrice::performances(&levels, &mut perf, |_| 1.);
                 let w = soft_min_lse(&perf, temp);
-                last_w = w;
-
-                pv_fu += alive * df_pay[k] * fund_rate[k];
-                let ind_cpn = indicator_ge_zero(w - obs.coupon_barrier, eps);
-                let cpn = if self.memory_coupon {
-                    let pool = unpaid + obs.coupon_rate;
-                    unpaid = (T::one() - ind_cpn) * pool;
-                    alive * ind_cpn * pool
-                } else {
-                    alive * ind_cpn * obs.coupon_rate
-                };
-                pv_st += df_pay[k] * cpn;
-
-                if matches!(self.knock_in_style, WorstOfSwapKnockInStyle::Bermudan) {
-                    ki_surv *= indicator_ge_zero(w - self.knock_in_barrier, eps);
+                let coupon_barrier = obs.coupon_barrier - shift;
+                let ki_barrier = self.knock_in_barrier - shift;
+                if k + 1 == m {
+                    put_gap = self.put_strike - shift - w;
                 }
-                if let Some(b_ko) = obs.autocall_barrier {
-                    let ind_ko = indicator_ge_zero(w - b_ko, eps);
-                    ac_out[k] = alive * ind_ko;
-                    alive *= T::one() - ind_ko;
+
+                pv_fu.add(alive * df_pay[k] * fund_rate[k]);
+                // One smoothed performance decides every trigger on a date.
+                // Unpaid coupons and the knock-in mass already carry survival.
+                let below = |barrier: T, event: T| {
+                    if eps > 0. && w.val() > barrier.val() {
+                        indicator_ge_zero(barrier - w, eps)
+                    } else {
+                        T::one() - event
+                    }
+                };
+                let no_call = if let Some(b) = obs.autocall_barrier {
+                    let b = b - shift;
+                    let call = indicator_ge_zero(w - b, eps);
+                    ac_out[k] = alive * call;
+                    below(b, call)
                 } else {
                     ac_out[k] = T::zero();
+                    T::one()
+                };
+                let coupon = indicator_ge_zero(w - coupon_barrier, eps);
+                let pool = unpaid + alive * obs.coupon_rate;
+                pv_st.add(df_pay[k] * (coupon * pool));
+                if self.memory_coupon {
+                    let no_reset = if obs
+                        .autocall_barrier
+                        .is_some_and(|b| b.val() < obs.coupon_barrier.val())
+                    {
+                        no_call
+                    } else {
+                        below(coupon_barrier, coupon)
+                    };
+                    unpaid = no_reset * pool;
                 }
+                let remaining = alive * no_call;
+                if self.knock_in_style == WorstOfSwapKnockInStyle::Bermudan
+                    || self.knock_in_style == WorstOfSwapKnockInStyle::European && k + 1 == m
+                {
+                    knocked_in = if obs
+                        .autocall_barrier
+                        .is_some_and(|b| b.val() <= self.knock_in_barrier.val())
+                    {
+                        remaining
+                    } else {
+                        let hit = if eps == 0.
+                            && self.knock_in_style == WorstOfSwapKnockInStyle::Bermudan
+                        {
+                            T::from_f64((w.val() < ki_barrier.val()) as u8 as f64)
+                        } else {
+                            indicator_ge_zero(ki_barrier - w, eps)
+                        };
+                        knocked_in * no_call + (alive - knocked_in) * hit
+                    };
+                }
+                alive = remaining;
             }
-            let ki_hit = match self.knock_in_style {
-                WorstOfSwapKnockInStyle::None => return (pv_st, pv_fu, T::zero()),
-                WorstOfSwapKnockInStyle::European => {
-                    indicator_ge_zero(self.knock_in_barrier - last_w, eps)
-                }
-                WorstOfSwapKnockInStyle::Bermudan => T::one() - ki_surv,
+            let put = if self.knock_in_style == WorstOfSwapKnockInStyle::None {
+                T::zero()
+            } else {
+                df_pay[m - 1] * knocked_in * smooth_pos_part(put_gap, eps)
             };
-            (
-                pv_st,
-                pv_fu,
-                df_pay[m - 1] * alive * ki_hit * smooth_pos_part(self.put_strike - last_w, eps),
-            )
+            let (st, fu) = (pv_st.value(), pv_fu.value());
+            let (main, low) = pv_fu.split_value();
+            pv_st.add(-put);
+            pv_st.add(-main);
+            if low.val() != 0. || low.has_nonzero_derivative_lanes() {
+                pv_st.add(-low);
+            }
+            (st, fu, put, pv_st.value())
         };
 
         for s in 0..n_samples {
@@ -814,32 +934,42 @@ impl<T: Real> DatedWorstOfBasketSwap<T> {
                     chunk.copy_from_slice(&philox.normal4(s as u64, ci as u32)[..chunk.len()]);
                 }
             }
-            let (mut st, mut fu, mut pu) = (T::zero(), T::zero(), T::zero());
             // An unpaired final draw retains the same weight as each paired path.
             for &sgn in signs.iter().take(config.num_paths - s * signs.len()) {
-                let (a, b, c) = eval_path(&raw_z, sgn, &mut ac_buf);
+                let (a, b, c, net) = eval_path(&raw_z, sgn, &mut ac_buf);
                 stats
-                    .push((a.val() - c.val() - b.val()) * self.notional.val())
+                    .push(net.val() * self.notional.val())
                     .map_err(numerical)?;
-                st += a * inv_s;
-                fu += b * inv_s;
-                pu += c * inv_s;
+                sum_st.push(a);
+                sum_fu.push(b);
+                sum_pu.push(c);
+                sum_net.push(net);
                 for k in 0..m {
                     sum_ac[k] += ac_buf[k] * inv_s;
                 }
             }
-            sum_st += st;
-            sum_fu += fu;
-            sum_pu += pu;
         }
 
         let inv_n = signs.len() as f64 / config.num_paths as f64;
-        let (st, fu, pu) = (
-            sum_st * self.notional * inv_n,
-            sum_fu * self.notional * inv_n,
-            sum_pu * self.notional * inv_n,
-        );
-        let swap_npv = st - pu - fu;
+        let leg = |sum: AntitheticMean<T>| {
+            sum.finish_by(|total, n| {
+                if (total.val() * self.notional.val()).is_finite() {
+                    total * self.notional * (1. / n)
+                } else {
+                    (total / n) * self.notional
+                }
+            })
+            .map_err(numerical)
+        };
+        let (st, fu, pu) = (leg(sum_st)?, leg(sum_fu)?, leg(sum_pu)?);
+        let from_legs = st - pu - fu;
+        let swap_npv = if from_legs.val().abs()
+            <= 1e-8 * st.val().abs().max(fu.val().abs()).max(pu.val().abs())
+        {
+            leg(sum_net)?
+        } else {
+            from_legs
+        };
         let autocall_probabilities: Vec<T> = sum_ac.into_iter().map(|p| p * inv_n).collect();
         let (_, std_error) = stats.finish().map_err(numerical)?;
         check_num(&[swap_npv, st, fu, pu])?;
@@ -889,7 +1019,8 @@ impl Default for StrikeResetGridConfig {
     }
 }
 
-/// Dated European strike-resettable option (`OREData::StrikeResettableOption`).
+/// European option ratcheting the strike to a proportion of each reset spot.
+/// ORE's similarly named trade instead uses a trigger and fixed reset strike.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DatedStrikeResettableOption<T: Real = f64> {
     pub option_type: OptionType,
@@ -916,28 +1047,43 @@ fn market_log_fwd<T: Real>(m: &DatedEquityMarket<T>, a: Date, b: Date) -> Result
     Ok(m.carry.log_discount_change(a, b)? - m.risk_free.log_discount_change(a, b)?)
 }
 
-/// Undiscounted $\mathbb{E}[\mathbf{1}_{\{S \in [lo, hi]\}} (c_1 S + c_0)]$ for lognormal $S$.
-fn lognormal_band_lin<T: Real>(fwd: T, sig: T, lo: Option<T>, hi: Option<T>, c1: T, c0: T) -> T {
-    if let (Some(l), Some(h)) = (lo, hi)
-        && l.val() >= h.val()
-    {
-        return T::zero();
+// The represented product alpha * spot can round onto the old strike.
+fn reset_log_ratio<T: Real>(alpha: T, spot: T, k: T) -> T {
+    let w = ScaledJetCoeff::from_f64;
+    let gap = sum_products(&[(w(1.), [alpha, spot]), (w(-1.), [k, T::one()])]);
+    if gap.val().abs() <= 0.5 * k.val() {
+        (gap / k).ln_1p()
+    } else {
+        log_ratio(spot, k) + alpha.ln()
     }
-    let cdf_band = |shift: T| -> T {
-        let (dn, up) = (
-            lo.map(|l| ((l / fwd).ln() + shift) / sig),
-            hi.map(|h| ((h / fwd).ln() + shift) / sig),
-        );
-        match (dn, up) {
-            (None, None) => T::one(),
-            (None, Some(b)) => b.norm_cdf(),
-            (Some(a), None) => (-a).norm_cdf(),
-            (Some(a), Some(b)) if a.val() + b.val() > 0.0 => (-a).norm_cdf() - (-b).norm_cdf(),
-            (Some(a), Some(b)) => b.norm_cdf() - a.norm_cdf(),
-        }
+}
+
+// Fixed-strike leg when the post-reset increment is deterministic. The reset
+// and exercise events then reduce to one normal half-line or a bounded band.
+fn fixed_reset_leg<T: Real>(gap: T, f: T, sd: T, side: f64, aligned: bool, a: T, b: T) -> T {
+    let (a, b) = (a * side, b * side);
+    let delta = sd * side;
+    let (prob, extra) = if aligned {
+        let z = a.min_val(b);
+        (z.norm_cdf(), normal_cdf_increment(z, delta))
+    } else if b.val() > a.val() {
+        let prob = normal_cdf_increment(a, b - a);
+        let extra = normal_cdf_increment(b, delta) - normal_cdf_increment(a, delta);
+        (prob, extra)
+    } else {
+        return T::zero();
     };
-    let vh = sig * sig * 0.5;
-    c1 * fwd * cdf_band(-vh) + c0 * cdf_band(vh)
+    (gap * prob + f * extra) * side
+}
+
+// Difference of two bivariate CDFs separated by (rho*h, h). The
+// conditional argument in the second-coordinate partial stays constant.
+fn reset_mass_increment<T: Real>(a: T, b: T, rho: T, orthogonal: T, h: T) -> T {
+    let first = normal_cdf_increment(b, h) * ((a - rho * b) / orthogonal).norm_cdf();
+    let offset = (b - rho * a) / orthogonal;
+    let f = |x: T| (a + rho * x).norm_pdf() * (offset + orthogonal * x).norm_cdf();
+    // Simpson's remainder is O(h^5) on this small-shift branch.
+    first + rho * h * (f(T::zero()) + f(h * 0.5) * 4. + f(h)) / 6.
 }
 
 impl<T: Real> DatedStrikeResettableOption<T> {
@@ -1067,11 +1213,12 @@ impl<T: Real> DatedStrikeResettableOption<T> {
             let df_pay = market
                 .risk_free
                 .relative_discount(as_of, self.settlement_date)?;
-            let (r1, r12) = (
-                market_log_fwd(market, as_of, d1)?.exp(),
-                market_log_fwd(market, d1, d2)?.exp(),
+            let (g1, g12) = (
+                market_log_fwd(market, as_of, d1)?,
+                market_log_fwd(market, d1, d2)?,
             );
-            let r2 = r1 * r12;
+            let g2 = g1 + g12;
+            let (f1, r12, f2) = (spot * g1.exp(), g12.exp(), spot * g2.exp());
             let (v1, v12) = (
                 market.variance.variance_increment(as_of, d1)?,
                 market.variance.variance_increment(d1, d2)?,
@@ -1079,62 +1226,52 @@ impl<T: Real> DatedStrikeResettableOption<T> {
             let v2 = v1 + v12;
             let (sig1, sig12, sig2) = (safe_sqrt_var(v1)?, safe_sqrt_var(v12)?, safe_sqrt_var(v2)?);
             let alpha = self.reset_proportion;
-            let vanilla_price =
-                df_pay * bs_unit(self.option_type, false, spot * r2, k0, sig2)? * self.notional;
-            let undiscounted = if v1.val() <= ZERO_VAR_TOL {
-                let s1 = spot * r1;
-                let k_eff = match self.reset_direction {
-                    StrikeResetDirection::MinimumStrike => k0.min_val(alpha * s1),
-                    StrikeResetDirection::MaximumStrike => k0.max_val(alpha * s1),
-                };
-                bs_unit(self.option_type, false, s1 * r12, k_eff, sig12)?
-            } else if v12.val() <= ZERO_VAR_TOL {
-                let (k_star, k_ex) = (k0 / alpha, k0 / r12);
-                let a1 = ((spot * r1 / k_star).ln() + v1 * 0.5) / sig1;
-                let (c1, c0) = match self.option_type {
-                    OptionType::Call => (r12, -k0),
-                    OptionType::Put => (-r12, k0),
-                };
-                let (lo, hi) = match (self.option_type, self.reset_direction) {
-                    (OptionType::Call, StrikeResetDirection::MinimumStrike) => {
-                        (Some(k_star.max_val(k_ex)), None)
-                    }
-                    (OptionType::Put, StrikeResetDirection::MaximumStrike) => {
-                        (None, Some(k_star.min_val(k_ex)))
-                    }
-                    (OptionType::Call, StrikeResetDirection::MaximumStrike) => {
-                        (Some(k_ex), Some(k_star))
-                    }
-                    (OptionType::Put, StrikeResetDirection::MinimumStrike) => {
-                        (Some(k_star), Some(k_ex))
-                    }
-                };
-                let prob = match self.reset_direction {
-                    StrikeResetDirection::MinimumStrike => (-a1).norm_cdf(),
-                    StrikeResetDirection::MaximumStrike => a1.norm_cdf(),
-                };
-                lognormal_band_lin(spot * r1, sig1, lo, hi, c1, c0)
-                    + spot * r1 * prob * bs_unit(self.option_type, false, r12, alpha, T::zero())?
+            let gap2 = forward_gap(spot, k0, g2, f2);
+            let gap12 = forward_gap(T::one(), alpha, g12, r12);
+            let vanilla = bs_with_gap(self.option_type, false, f2, k0, gap2, sig2)?;
+            let vanilla_price = df_pay * vanilla * self.notional;
+            let sc = if self.option_type.is_call() { 1. } else { -1. };
+            let sd = if self.reset_direction == StrikeResetDirection::MinimumStrike {
+                1.
             } else {
-                let rho = sig1 / sig2;
-                let a1 = ((spot * r1 / (k0 / alpha)).ln() + v1 * 0.5) / sig1;
-                let (a2, b1) = (a1 - sig1, ((spot * r2 / k0).ln() + v2 * 0.5) / sig2);
-                let b2 = b1 - sig2;
-                let fwd_opt = bs_unit(self.option_type, false, r12, alpha, sig12)?;
-                let sc = if matches!(self.option_type, OptionType::Call) {
-                    1.0
+                -1.
+            };
+            let reset = reset_log_ratio(alpha, spot, k0) + g1;
+            let forward_start = || bs_with_gap(self.option_type, false, r12, alpha, gap12, sig12);
+            let undiscounted = if v1.val() == 0. {
+                if reset.val() * sd < 0. {
+                    f1 * forward_start()?
                 } else {
-                    -1.0
-                };
-                let sd = if matches!(self.reset_direction, StrikeResetDirection::MinimumStrike) {
-                    1.0
+                    vanilla
+                }
+            } else {
+                let a1 = (reset + v1 * 0.5) / sig1;
+                let b1 = (forward_log_ratio(spot, k0, g2) + v2 * 0.5) / sig2;
+                let (a2, b2) = (a1 - sig1, b1 - sig2);
+                let fixed = if v12.val() == 0. {
+                    fixed_reset_leg(gap2, f2, sig2, sc, sd == sc, a2, b2)
                 } else {
-                    -1.0
+                    let corr = sig1 / sig2 * (sd * sc);
+                    let orthogonal = sig12 / sig2;
+                    let joint = |a: T, b: T| {
+                        scaled_bivariate_normal_cdf(
+                            T::zero(),
+                            a * sd,
+                            b * sc,
+                            corr,
+                            orthogonal.val(),
+                        )
+                    };
+                    let lower = joint(a2, b2);
+                    if sig2.val() < 1e-5 {
+                        let extra =
+                            reset_mass_increment(a2 * sd, b2 * sc, corr, orthogonal, sig2 * sc);
+                        (gap2 * lower + f2 * extra) * sc
+                    } else {
+                        (f2 * joint(a1, b1) - k0 * lower) * sc
+                    }
                 };
-                (spot * r2 * bivariate_normal_cdf(a1 * sd, b1 * sc, rho * (sd * sc))
-                    - k0 * bivariate_normal_cdf(a2 * sd, b2 * sc, rho * (sd * sc)))
-                    * sc
-                    + spot * r1 * (-a1 * sd).norm_cdf() * fwd_opt
+                fixed + f1 * (-a1 * sd).norm_cdf() * forward_start()?
             };
             let price = df_pay * undiscounted * self.notional;
             let reset_premium = price - vanilla_price;
@@ -1174,6 +1311,8 @@ impl<T: Real> DatedStrikeResettableOption<T> {
         if config.grid_points < 16
             || config.gl_points < 8
             || config.gh_points < 8
+            || std::alloc::Layout::array::<T>(config.grid_points).is_err()
+            || std::alloc::Layout::array::<f64>(config.gl_points).is_err()
             || !config.n_std.is_finite()
             || config.n_std < 4.0
         {
@@ -1183,14 +1322,17 @@ impl<T: Real> DatedStrikeResettableOption<T> {
         let df_pay = market
             .risk_free
             .relative_discount(as_of, self.settlement_date)?;
-        let r_tot = market_log_fwd(market, as_of, self.expiry_date)?.exp();
+        let growth = market_log_fwd(market, as_of, self.expiry_date)?;
+        let r_tot = growth.exp();
+        let gap = forward_gap(spot, k0, growth, spot * r_tot);
         let sig_tot = safe_sqrt_var(
             market
                 .variance
                 .variance_increment(as_of, self.expiry_date)?,
         )?;
-        let vanilla_price =
-            df_pay * bs_unit(self.option_type, false, spot * r_tot, k0, sig_tot)? * self.notional;
+        let vanilla_price = df_pay
+            * bs_with_gap(self.option_type, false, spot * r_tot, k0, gap, sig_tot)?
+            * self.notional;
 
         if future.is_empty() {
             check_num(&[vanilla_price, k0])?;
@@ -1212,7 +1354,7 @@ impl<T: Real> DatedStrikeResettableOption<T> {
         for r in 0..=m {
             let lr = market_log_fwd(market, dates[r], dates[r + 1])?;
             let v = market.variance.variance_increment(dates[r], dates[r + 1])?;
-            steps.push((lr.exp(), lr + v * 0.5, safe_sqrt_var(v)?));
+            steps.push((lr.exp(), lr + v * 0.5, safe_sqrt_var(v)?, lr));
         }
         let mut r_to_exp = vec![T::one(); m + 1];
         r_to_exp[m] = steps[m].0;
@@ -1230,45 +1372,55 @@ impl<T: Real> DatedStrikeResettableOption<T> {
         let use_put_excess = !is_min && matches!(self.option_type, OptionType::Put);
 
         let eval_term = |u: T| -> Result<T> {
-            let (kind, k_rat) = if use_put_excess {
-                (OptionType::Call, alpha * u.exp())
+            let kind = if use_put_excess {
+                OptionType::Call
             } else {
-                (self.option_type, alpha * (-u * sgn).exp())
+                self.option_type
             };
-            bs_unit(kind, false, steps[m].0, k_rat, steps[m].2)
+            let log = -u * sgn;
+            let strike = alpha * log.exp();
+            let gap =
+                -steps[m].0 * forward_gap(alpha, T::one(), log - steps[m].3, strike / steps[m].0);
+            bs_with_gap(kind, false, steps[m].0, strike, gap, steps[m].2)
         };
 
-        let raw_umax =
-            (r_tot.val() / alpha.val()).ln().abs() + config.n_std * sig_tot.val().max(0.15) + 2.5;
-        let u_max = (raw_umax * 2.0).ceil() * 0.5;
+        let reach = alpha.val().ln().abs()
+            + steps.iter().map(|step| step.1.val().abs()).sum::<f64>()
+            + config.n_std * sig_tot.val();
+        // Keep the grid on the scale of the drift and shocks. A fixed width
+        // puts every subsequent reset into its first cell as variance vanishes.
+        let u_max = if reach > 0. && reach < 1. {
+            2f64.powf(reach.log2().ceil())
+        } else {
+            let raw = (growth.val() - alpha.val().ln()).abs()
+                + config.n_std * sig_tot.val().max(0.15)
+                + 2.5;
+            (raw * 2.0).ceil() * 0.5
+        };
         let (n_grid, h_grid) = (config.grid_points, u_max / (config.grid_points - 1) as f64);
 
         let step_back =
             |r: usize, u: T, next_0: T, eval_next: &dyn Fn(T) -> Result<T>| -> Result<T> {
                 let (rr, mu_eff, sig) = (steps[r].0, steps[r].1 * sgn, steps[r].2);
-                if sig.val() <= ZERO_VAR_TOL {
+                if sig.val() == 0. {
                     let u_n = u + mu_eff;
-                    if use_put_excess {
-                        let g_n = if u_n.val() <= 0.0 {
-                            next_0 + alpha - r_to_exp[r + 1]
+                    let value = if u_n.val() <= 0. {
+                        if use_put_excess {
+                            next_0 - alpha * u_n.exp_m1()
                         } else {
-                            eval_next(u_n)? + alpha * u_n.exp() - r_to_exp[r + 1]
-                        };
-                        return Ok(rr * g_n - (alpha * u.exp() - r_to_exp[r]));
-                    }
-                    return Ok(rr
-                        * if u_n.val() <= 0.0 {
                             next_0
-                        } else {
-                            eval_next(u_n)?
-                        });
+                        }
+                    } else {
+                        eval_next(u_n)?
+                    };
+                    return Ok(rr * value);
                 }
                 let w_star = -(u + mu_eff) / sig;
                 let wsv = w_star.val();
-                let term_zero = r == m - 1 && steps[m].2.val() <= ZERO_VAR_TOL;
+                let narrow = r == m - 1 && steps[m].2.val() * MAX_GL_PANEL < sig.val();
                 let smooth_int = if wsv >= Z_CUTOFF {
                     T::zero()
-                } else if wsv <= -gh_cut && !term_zero {
+                } else if wsv <= -gh_cut && !narrow {
                     let mut acc = T::zero();
                     for (&wn, &ww) in gh.nodes().iter().zip(gh.weights()) {
                         acc += eval_next(u + mu_eff + sig * wn)? * ww;
@@ -1282,33 +1434,37 @@ impl<T: Real> DatedStrikeResettableOption<T> {
                     };
                     let hi_w = T::from_f64(Z_CUTOFF);
                     let mut f_w = |w: T| eval_next(u + mu_eff + sig * w);
-                    if term_zero {
-                        let wk = ((alpha / steps[m].0).ln() * sgn - u - mu_eff) / sig;
-                        if wk.val() > lo_w.val() + 1e-12 && wk.val() < hi_w.val() - 1e-12 {
-                            integrate_normal_panels(lo_w, wk, &gl, &mut f_w)?
-                                + integrate_normal_panels(wk, hi_w, &gl, &mut f_w)?
-                        } else {
-                            integrate_normal_panels(lo_w, hi_w, &gl, f_w)?
+                    // Resolve the narrow terminal exercise transition before
+                    // applying the panel rule. At zero width split at its kink.
+                    let mut lo = lo_w;
+                    let mut value = T::zero();
+                    if narrow {
+                        let wk = ((alpha.ln() - steps[m].3) * sgn - u - mu_eff) / sig;
+                        let radius = steps[m].2 / sig * Z_CUTOFF;
+                        for cut in [wk - radius, wk, wk + radius] {
+                            if cut.val() > lo.val() && cut.val() < hi_w.val() {
+                                value += integrate_normal_panels(lo, cut, &gl, &mut f_w)?;
+                                lo = cut;
+                            }
                         }
-                    } else {
-                        integrate_normal_panels(lo_w, hi_w, &gl, f_w)?
                     }
+                    value + integrate_normal_panels(lo, hi_w, &gl, f_w)?
                 };
+                let base = rr * (next_0 * w_star.norm_cdf() + smooth_int);
                 if use_put_excess {
-                    let g_n0 = next_0 + alpha - r_to_exp[r + 1];
-                    Ok(rr * (g_n0 * w_star.norm_cdf() + smooth_int)
-                        - alpha * u.exp() * (w_star - sig).norm_cdf()
-                        + r_to_exp[r] * w_star.norm_cdf())
+                    // The change in the removed linear term at a reset is a
+                    // call with forward rr and strike exp(u), by parity.
+                    let strike = u.exp();
+                    let gap = -rr * forward_gap(T::one(), T::one(), u - steps[r].3, strike / rr);
+                    Ok(base
+                        + alpha
+                            * ql_vol::black76_with_difference(rr, strike, gap, sig, T::one(), true))
                 } else {
-                    Ok(rr * (next_0 * w_star.norm_cdf() + smooth_int))
+                    Ok(base)
                 }
             };
 
-        let u0 = if is_min {
-            (alpha * spot / k0).ln()
-        } else {
-            (k0 / (alpha * spot)).ln()
-        };
+        let u0 = reset_log_ratio(alpha, spot, k0) * sgn;
         let term_0 = eval_term(T::zero())?;
         let reduced_0 = if m == 1 {
             step_back(0, u0, term_0, &eval_term)?
@@ -1332,7 +1488,7 @@ impl<T: Real> DatedStrikeResettableOption<T> {
         };
 
         let undisc = if use_put_excess {
-            reduced_0 + k0 / spot - r_tot
+            reduced_0 - gap / spot
         } else {
             reduced_0
         };
@@ -1429,7 +1585,11 @@ pub struct FvaMarket<'a, T: Real = f64> {
     pub vol_input: FvaVolInput<'a, T>,
 }
 
-/// Dated Forward Volatility Agreement (`OREData::ForwardVolatilityAgreement`).
+/// Dated forward volatility agreement with a single settlement date.
+/// The straddle comparison uses the same discount lag for both premiums.
+/// Settlement strictly between start and expiry discounts from start, while
+/// settlement after expiry discounts from expiry. The linear quote settles on
+/// the specified date. ORE exposes separate fixing and premium dates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DatedForwardVolatilityAgreement<T: Real = f64> {
     pub position: FvaPosition,
@@ -1524,42 +1684,83 @@ impl<T: Real> DatedForwardVolatilityAgreement<T> {
                 return Err(inv("invalid FVA year fractions (require 0 < t1 < t2)"));
             }
             let tau = t2 - t1;
-            let (w1, w2) = match market.vol_input {
+            let from_variance = |w: T| {
+                if !w.all_lanes_finite() {
+                    return Err(WorstOfResettableFvaError::Numerical);
+                }
+                if w.val() < 0. {
+                    return Err(WorstOfResettableFvaError::CalendarVarianceArbitrage);
+                }
+                if w.val() > 0. && !(w.val() / tau).is_normal() {
+                    Ok(safe_sqrt_var(w)? / tau.sqrt())
+                } else {
+                    safe_sqrt_var(w / tau)
+                }
+            };
+            let unadjusted_forward_vol = match market.vol_input {
                 FvaVolInput::SpotVols {
                     vol_start,
                     vol_expiry,
                 } => {
                     req_nonneg(&[vol_start, vol_expiry], "spot vols >= 0")?;
-                    (vol_start * vol_start * t1, vol_expiry * vol_expiry * t2)
+                    // Retain both products until subtraction. A common binary
+                    // scale keeps even a tiny positive volatility squareable.
+                    let peak = vol_start.val().max(vol_expiry.val());
+                    let e = ScaledJetCoeff::from_f64(peak).exp2.clamp(-1022, 1023);
+                    let weight = |t| ScaledJetCoeff::from_f64(t).scale_exp2(-2 * e);
+                    let w = sum_products(&[
+                        (weight(t2), [vol_expiry.val(); 2]),
+                        (weight(-t1), [vol_start.val(); 2]),
+                    ]);
+                    if w > 0. {
+                        let sigma = (w / tau).sqrt() * (e as f64).exp2();
+                        crate::volatility_jet(&[vol_start, vol_expiry], &[-t1, t2], tau, sigma)
+                    } else if w < 0. {
+                        return Err(WorstOfResettableFvaError::CalendarVarianceArbitrage);
+                    } else if peak == 0. {
+                        // Squaring erases first-order risk at the origin. A
+                        // common move of both total standard deviations cancels.
+                        if TapeScope::probe(|| {
+                            has_material_sensitivity(
+                                vol_expiry * t2.sqrt() - vol_start * t1.sqrt(),
+                                1.,
+                            )
+                        }) {
+                            return Err(WorstOfResettableFvaError::DeterministicKink);
+                        }
+                        T::zero()
+                    } else {
+                        // Keep the original variance lanes at a genuine zero.
+                        from_variance(sum_products(&[
+                            (ScaledJetCoeff::from_f64(t2), [vol_expiry; 2]),
+                            (ScaledJetCoeff::from_f64(-t1), [vol_start; 2]),
+                        ]))?
+                    }
                 }
                 FvaVolInput::TotalVariances {
                     var_start,
                     var_expiry,
                 } => {
                     req_nonneg(&[var_start, var_expiry], "total variances >= 0")?;
-                    (var_start, var_expiry)
+                    from_variance(var_expiry - var_start)?
                 }
-                FvaVolInput::VarianceCurve(vc) => (
-                    vc.variance_increment(market.as_of, self.start_date)?,
-                    vc.variance_increment(market.as_of, self.expiry_date)?,
-                ),
+                FvaVolInput::VarianceCurve(vc) => {
+                    // Validate coverage from valuation, but measure just the forward
+                    // interval so a short increment survives a large common prefix.
+                    TapeScope::probe(|| {
+                        vc.variance_increment(market.as_of, self.start_date)
+                            .map(drop)
+                    })?;
+                    from_variance(vc.variance_increment(self.start_date, self.expiry_date)?)?
+                }
             };
-            let w_fwd = w2 - w1;
-            if !w_fwd.all_lanes_finite() {
-                return Err(WorstOfResettableFvaError::Numerical);
-            }
-            if w_fwd.val() < 0.0 {
-                return Err(WorstOfResettableFvaError::CalendarVarianceArbitrage);
-            }
-            let unadjusted_forward_vol = safe_sqrt_var(w_fwd / tau)?;
             let xi = self.convexity_vol_of_vol;
-            let fair_forward_vol = if matches!(self.payoff_style, FvaPayoffStyle::ForwardVolDiff)
-                && (xi.val() > 0.0 || xi.has_nonzero_derivative_lanes())
-            {
-                unadjusted_forward_vol * (-xi * xi * (t1 * 0.125)).exp()
+            let adjustment = if self.payoff_style == FvaPayoffStyle::ForwardVolDiff {
+                -xi * xi * (t1 * 0.125)
             } else {
-                unadjusted_forward_vol
+                T::zero()
             };
+            let fair_forward_vol = unadjusted_forward_vol * adjustment.exp();
 
             let (dc_r, dc_q) = (market.discount_curve, market.carry_curve);
             let df_settle = dc_r.relative_discount(market.as_of, self.settlement_date)?;
@@ -1575,36 +1776,66 @@ impl<T: Real> DatedForwardVolatilityAgreement<T> {
             } else {
                 T::one()
             };
-            let base = self.notional * market.spot * df_q1 * post_df;
-            let (scale, unit_fwd) = match self.strike_basis {
-                FvaStrikeBasis::Forward => (base * df_q12, T::one()),
-                FvaStrikeBasis::Spot => (base * df_r12, df_q12 / df_r12),
+            let (last_df, unit_fwd, gap) = match self.strike_basis {
+                FvaStrikeBasis::Forward => (df_q12, T::one(), T::one() - self.strike_moneyness),
+                FvaStrikeBasis::Spot => {
+                    let unit = df_q12 / df_r12;
+                    let growth = dc_q.log_discount_change(self.start_date, self.expiry_date)?
+                        - dc_r.log_discount_change(self.start_date, self.expiry_date)?;
+                    (
+                        df_r12,
+                        unit,
+                        forward_gap(T::one(), self.strike_moneyness, growth, unit),
+                    )
+                }
             };
             let sqrt_tau = tau.sqrt();
-            let fair_straddle_premium = scale
-                * bs_unit(
+            let scale = |p| {
+                sum_products(&[(
+                    ScaledJetCoeff::from_f64(1.),
+                    [self.notional, market.spot, df_q1, post_df, last_df, p],
+                )])
+            };
+            let straddle = |v: T| {
+                bs_with_gap(
                     OptionType::Call,
                     true,
                     unit_fwd,
                     self.strike_moneyness,
-                    fair_forward_vol * sqrt_tau,
-                )?;
-            let contracted_straddle_premium = scale
-                * bs_unit(
-                    OptionType::Call,
-                    true,
-                    unit_fwd,
-                    self.strike_moneyness,
-                    self.strike_vol * sqrt_tau,
-                )?;
+                    gap,
+                    v * sqrt_tau,
+                )
+                .map(scale)
+            };
+            let fair_straddle_premium = straddle(fair_forward_vol)?;
+            let contracted_straddle_premium = straddle(self.strike_vol)?;
             let sign = self.position.sign();
             let npv = match self.payoff_style {
                 FvaPayoffStyle::ForwardStraddlePriceDiff => {
-                    (fair_straddle_premium - contracted_straddle_premium) * sign
+                    scale(
+                        time_value_change(
+                            unit_fwd,
+                            self.strike_moneyness,
+                            gap,
+                            fair_forward_vol,
+                            self.strike_vol,
+                            sqrt_tau,
+                        ) * 2.,
+                    ) * sign
                 }
-                FvaPayoffStyle::ForwardVolDiff => {
-                    df_settle * self.notional * (fair_forward_vol - self.strike_vol) * sign
-                }
+                FvaPayoffStyle::ForwardVolDiff => sum_products(&[(
+                    ScaledJetCoeff::from_f64(sign),
+                    [
+                        df_settle,
+                        self.notional,
+                        forward_gap(
+                            unadjusted_forward_vol,
+                            self.strike_vol,
+                            adjustment,
+                            fair_forward_vol,
+                        ),
+                    ],
+                )]),
             };
             check_num(&[
                 npv,
@@ -1678,7 +1909,9 @@ pub struct AutoDeltaHedgedReport<T: Real = f64> {
     pub steps: Vec<AutoDeltaHedgeStep<T>>,
 }
 
-/// Discrete auto-delta-hedged European call/put engine (`QuantExt::AnalyticEuropeanEngineAutoDeltaHedge`).
+/// Discrete self-financing Black–Scholes hedge on a supplied spot path.
+/// Expected P&L omits transaction costs. A long option earns its realized-vol
+/// value less the hedge-vol premium, with both marks on the same carry curve.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AnalyticAutoDeltaHedgedOptionEngine<T: Real = f64> {
     pub option_type: OptionType,
@@ -1753,10 +1986,9 @@ impl<T: Real> AnalyticAutoDeltaHedgedOptionEngine<T> {
 
     fn bs_value_delta_gamma(&self, time: f64, spot: T, vol: T) -> Result<(T, T, T)> {
         let tau = self.maturity - time;
-        if tau <= 1e-15 {
+        if tau <= 0. {
             let diff = spot - self.strike;
-            if diff.val().abs() <= 1e-14 && has_material_sensitivity(diff, self.strike.val().abs())
-            {
+            if diff.val() == 0. && has_material_sensitivity(diff, self.strike.val().abs()) {
                 return Err(WorstOfResettableFvaError::DeterministicKink);
             }
             let payoff = match self.option_type {
@@ -1767,16 +1999,11 @@ impl<T: Real> AnalyticAutoDeltaHedgedOptionEngine<T> {
         }
         let s = vol * tau.sqrt();
         let (df_r, df_q) = ((-self.rate * tau).exp(), (-self.div_yield * tau).exp());
-        let price = df_r
-            * bs_unit(
-                self.option_type,
-                false,
-                spot * (df_q / df_r),
-                self.strike,
-                s,
-            )?;
-        let d1 =
-            ((spot / self.strike).ln() + (self.rate - self.div_yield + vol * vol * 0.5) * tau) / s;
+        let carry = (self.rate - self.div_yield) * tau;
+        let fwd = spot * (df_q / df_r);
+        let gap = forward_gap(spot, self.strike, carry, fwd);
+        let price = df_r * bs_with_gap(self.option_type, false, fwd, self.strike, gap, s)?;
+        let d1 = (log_ratio(spot, self.strike) + carry) / s + s * 0.5;
         let delta = match self.option_type {
             OptionType::Call => df_q * d1.norm_cdf(),
             OptionType::Put => -df_q * (-d1).norm_cdf(),
@@ -1784,30 +2011,41 @@ impl<T: Real> AnalyticAutoDeltaHedgedOptionEngine<T> {
         Ok((price, delta, df_q * d1.norm_pdf() / (spot * s)))
     }
 
+    fn expected_pnl(&self, spot: T, realized_vol: T, tau: f64, discounted: bool) -> Result<T> {
+        self.validate()?;
+        req_pos(&[spot, realized_vol], "spot_0 and realized_vol must be > 0")?;
+        let carry = (self.rate - self.div_yield) * tau;
+        let fwd = spot * carry.exp();
+        let gap = forward_gap(spot, self.strike, carry, fwd);
+        let spread = time_value_change(
+            fwd,
+            self.strike,
+            gap,
+            realized_vol,
+            self.hedge_vol,
+            tau.sqrt(),
+        );
+        let df = if discounted {
+            (-self.rate * tau).exp()
+        } else {
+            T::one()
+        };
+        let result = sum_products(&[(
+            ScaledJetCoeff::from_f64(self.position.sign()),
+            [spread, self.notional, df],
+        )]);
+        check_num(&[result])?;
+        Ok(result)
+    }
+
     /// Exact analytical $\mathbb{Q}$-expected terminal P&L at $T$ (with $\kappa = 0$).
     pub fn expected_terminal_pnl(&self, spot_0: T, realized_vol: T) -> Result<T> {
-        TapeScope::rollback_on_err(|| {
-            let out = self.expected_discounted_pnl(spot_0, realized_vol)?
-                * (self.rate * self.maturity).exp();
-            check_num(&[out])?;
-            Ok(out)
-        })
+        TapeScope::rollback_on_err(|| self.expected_pnl(spot_0, realized_vol, self.maturity, false))
     }
 
     /// Exact analytical $\mathbb{Q}$-expected discounted P&L at $t = 0$ (with $\kappa = 0$).
     pub fn expected_discounted_pnl(&self, spot_0: T, realized_vol: T) -> Result<T> {
-        TapeScope::rollback_on_err(|| {
-            self.validate()?;
-            req_pos(
-                &[spot_0, realized_vol],
-                "spot_0 and realized_vol must be > 0",
-            )?;
-            let (v_r, _, _) = self.bs_value_delta_gamma(0.0, spot_0, realized_vol)?;
-            let (v_h, _, _) = self.bs_value_delta_gamma(0.0, spot_0, self.hedge_vol)?;
-            let out = (v_r - v_h) * self.notional * self.position.sign();
-            check_num(&[out])?;
-            Ok(out)
-        })
+        TapeScope::rollback_on_err(|| self.expected_pnl(spot_0, realized_vol, self.maturity, true))
     }
 
     /// Evaluates exact discrete self-financing delta-hedged P&L and gamma-theta-variance
@@ -1889,15 +2127,24 @@ impl<T: Real> AnalyticAutoDeltaHedgedOptionEngine<T> {
                 let (grow_r, grow_q) = ((self.rate * dt).exp(), (self.div_yield * dt).exp());
                 let comp_to_t = (self.rate * (self.maturity - tk)).exp();
                 let (vk, delta_k, gamma_k) = self.bs_value_delta_gamma(tk, sk, self.hedge_vol)?;
-                let trade_unit = delta_k - prev_delta * grow_q;
+                let trade_unit = if (self.div_yield.val() * dt).abs() < 1e-8 {
+                    (-prev_delta).mul_add((self.div_yield * dt).exp_m1(), delta_k - prev_delta)
+                } else {
+                    delta_k - prev_delta * grow_q
+                };
                 let tc_step = if idx < n_steps && has_tc {
                     self.transaction_cost_rate * signed_abs(trade_unit) * sk * self.notional
                 } else {
                     T::zero()
                 };
-                let step_pnl =
-                    (vk - prev_v * grow_r - prev_delta * (sk * grow_q - prev_s * grow_r)) * scale
-                        - tc_step;
+                let carry = (self.rate - self.div_yield) * dt;
+                let financed_spot = if carry.val().abs() < 1e-8 {
+                    prev_s.mul_add(carry.exp_m1(), prev_s - sk) * grow_q
+                } else {
+                    prev_s * grow_r - sk * grow_q
+                };
+                let financed_option = forward_gap(prev_v, vk, self.rate * dt, prev_v * grow_r);
+                let step_pnl = (prev_delta * financed_spot - financed_option) * scale - tc_step;
                 let ret = (sk - prev_s) / prev_s;
                 let gt_step = prev_gamma
                     * prev_s
@@ -1914,13 +2161,21 @@ impl<T: Real> AnalyticAutoDeltaHedgedOptionEngine<T> {
                 (prev_v, prev_delta, prev_gamma, prev_s, prev_t) = (vk, delta_k, gamma_k, sk, tk);
             }
 
-            let terminal_pnl = (prev_v + cash_unit) * scale - tc_term;
+            // A premium smaller than one ulp of the stock hedge can vanish
+            // from the cash account. Its financed amount remains in step P&L.
+            let mut terminal_pnl = (prev_v + cash_unit) * scale - tc_term;
+            if terminal_pnl.val().abs() < 1e-8 * path[0].1.val() * self.notional.val() {
+                let mut pnl = OrderedSum::default();
+                for step in &steps[1..] {
+                    pnl.add(step.step_pnl * (self.rate * (self.maturity - step.time)).exp());
+                }
+                terminal_pnl = pnl.value();
+            }
             let discounted_pnl = terminal_pnl * (-self.rate * (self.maturity - t0)).exp();
             let hedging_residual_terminal = terminal_pnl - (gt_term - tc_term);
             let expected_pnl_terminal = match realized_vol {
                 Some(rv) if !has_tc => {
-                    let (v_r, _, _) = self.bs_value_delta_gamma(t0, path[0].1, rv)?;
-                    Some((v_r - v0) * (self.rate * (self.maturity - t0)).exp() * scale)
+                    Some(self.expected_pnl(path[0].1, rv, self.maturity - t0, false)?)
                 }
                 _ => None,
             };

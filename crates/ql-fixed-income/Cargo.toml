@@ -6,6 +6,7 @@ repository.workspace = true
 description = "Parametric curves, callable and convertible bonds"
 keywords = ["finance", "fixed-income"]
 categories = ["finance"]
+
 [dependencies]
 thiserror.workspace = true
 ql-ad.workspace = true
@@ -19,5 +20,6 @@ ql-mc.workspace = true
 nalgebra.workspace = true
 
 [lib]
+bench = false
 test = false
 doctest = false

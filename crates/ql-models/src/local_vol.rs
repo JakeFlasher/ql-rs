@@ -16,18 +16,28 @@ pub fn dupire_local_vol_from_total_variance_derivatives<T: Real>(
         if w.val() <= 0.0 || w_t.val() < 0.0 {
             return Err("Dupire requires positive total variance and nonnegative time slope");
         }
-        // Form the relative slope before squaring to avoid underflow in w².
-        let relative = w_y / w;
-        let level = T::one() - y * relative * 0.5;
-        let denom = level * level - w_y * (relative + w_y * 0.25) * 0.25 + w_yy * 0.5;
+        // A very large relative slope can overflow its square even
+        // when local volatility is representable. Divide the denominator
+        // by (w_y/w)^2 in that regime before taking its square root.
+        let (scale, denom) = if (w_y.val() / w.val()).abs() > 1e150 {
+            let z = w / w_y;
+            let level = z - y * 0.5;
+            (
+                z.abs(),
+                level * level - w * 0.25 - w * w * 0.0625 + w_yy * z * z * 0.5,
+            )
+        } else {
+            let relative = w_y / w;
+            let level = T::one() - y * relative * 0.5;
+            (
+                T::one(),
+                level * level - w_y * (relative + w_y * 0.25) * 0.25 + w_yy * 0.5,
+            )
+        };
         if !denom.all_lanes_finite() || denom.val() <= 0.0 {
             return Err("Dupire denominator must be finite and positive");
         }
-        let variance = w_t / denom;
-        if !variance.all_lanes_finite() {
-            return Err("Dupire local variance must be finite");
-        }
-        let lv = variance.sqrt();
+        let lv = scale * (w_t.sqrt() / denom.sqrt());
         if !lv.all_lanes_finite() {
             return Err("Dupire local volatility must be finite");
         }
@@ -98,6 +108,9 @@ pub struct AndreasenHugeSliceResult<T: Real> {
     pub implied_densities: Vec<T>,
 }
 
+/// Solve one implicit forward Dupire step on an equally spaced strike grid.
+/// The forward and strike spacing must be finite and positive, the time step
+/// finite and nonnegative, and an optional prior must cover the effective grid.
 pub fn solve_andreasen_huge_step<T: Real>(
     spec: &AndreasenHugeGridSpec<T>,
     prior_undiscounted_calls: Option<&[T]>,
@@ -115,12 +128,13 @@ pub fn solve_andreasen_huge_step<T: Real>(
         );
     }
     let dk = (spec.strike_max - spec.strike_min) / (g as f64 - 1.0);
-    let dk_safe = dk.max_val(T::from_f64(1e-8));
-    let fwd_safe = spec.forward.max_val(T::from_f64(1e-8));
-    let dt_safe = spec.dt;
-    let eps = T::from_f64(1e-8);
-    let dt_over_2dk2 = dt_safe / (dk_safe * dk_safe * 2.0);
-    let inv_dk2 = T::one() / (dk_safe * dk_safe);
+    assert!(
+        dk.all_lanes_finite()
+            && dk.val() > 0.
+            && spec.forward.all_lanes_finite()
+            && spec.forward.val() > 0.,
+        "Andreasen-Huge forward and strike spacing must be finite and positive"
+    );
 
     let mut strikes = Vec::with_capacity(g);
     let mut local_vols = Vec::with_capacity(g);
@@ -128,48 +142,44 @@ pub fn solve_andreasen_huge_step<T: Real>(
     for i in 0..g {
         let k_i = spec.strike_min + dk * (i as f64);
         strikes.push(k_i);
-        let m_i = (k_i - spec.forward) / fwd_safe;
-        let lv = (spec.local_vol_atm
-            + spec.local_vol_skew * m_i
-            + spec.local_vol_smile * m_i * m_i * 0.5)
-            .max_val(T::from_f64(0.01));
-        local_vols.push(lv);
+        let m_i = (k_i - spec.forward) / spec.forward;
+        let lv =
+            spec.local_vol_atm + spec.local_vol_skew * m_i + spec.local_vol_smile * m_i * m_i * 0.5;
+        // Retain the right jet of the zero-diffusion limit.
+        local_vols.push(if lv.val() < 0. { T::zero() } else { lv });
         if let Some(prev) = prior_undiscounted_calls {
             rhs.push(prev[i]);
         } else {
             let diff = spec.forward - k_i;
-            let intrinsic = (diff + (diff * diff + eps * eps).sqrt()) * 0.5;
-            rhs.push(intrinsic);
+            // Exact payoff with the symmetric first derivative at the kink.
+            rhs.push(if diff.val() == 0.0 {
+                diff * 0.5
+            } else {
+                diff.max_val(T::zero())
+            });
         }
     }
 
     let mut c_prime = vec![T::zero(); g];
-    let mut d_prime = vec![T::zero(); g];
-    c_prime[0] = T::zero();
-    d_prime[0] = rhs[0];
-    for i in 1..g {
-        let (a_i, b_i, c_i) = if i + 1 < g {
-            let alpha = dt_over_2dk2 * local_vols[i] * local_vols[i] * strikes[i] * strikes[i];
-            (-alpha, T::one() + alpha * 2.0, -alpha)
-        } else {
-            (T::zero(), T::one(), T::zero())
-        };
-        let denom = (b_i - a_i * c_prime[i - 1]).max_val(T::from_f64(1e-14));
-        c_prime[i] = c_i / denom;
-        d_prime[i] = (rhs[i] - a_i * d_prime[i - 1]) / denom;
+    let mut u_calls = rhs;
+    // Both endpoints are fixed. The interior stencil depends on K/dK only.
+    for i in 1..g - 1 {
+        let scaled_vol = local_vols[i] * (strikes[i] / dk);
+        let alpha = spec.dt * 0.5 * scaled_vol * scaled_vol;
+        let denom = T::one() + alpha * (c_prime[i - 1] + 2.0);
+        c_prime[i] = -alpha / denom;
+        u_calls[i] = u_calls[i] / denom - c_prime[i] * u_calls[i - 1];
     }
-    let mut u_calls = vec![T::zero(); g];
-    u_calls[g - 1] = d_prime[g - 1];
-    for i in (0..(g - 1)).rev() {
-        u_calls[i] = d_prime[i] - c_prime[i] * u_calls[i + 1];
+    for i in (1..g - 1).rev() {
+        u_calls[i] = u_calls[i] - c_prime[i] * u_calls[i + 1];
     }
 
-    let df = (-spec.rate * dt_safe).exp();
+    let df = (-spec.rate * spec.dt).exp();
     let call_prices: Vec<T> = u_calls.iter().map(|&c_val| c_val * df).collect();
     let mut densities = vec![T::zero(); g];
     for i in 1..(g - 1) {
-        densities[i] =
-            ((u_calls[i + 1] - u_calls[i] * 2.0 + u_calls[i - 1]) * inv_dk2).max_val(T::zero());
+        let difference = (u_calls[i + 1] - u_calls[i]) - (u_calls[i] - u_calls[i - 1]);
+        densities[i] = (difference / dk / dk).max_val(T::zero());
     }
 
     AndreasenHugeSliceResult {
@@ -197,7 +207,7 @@ pub fn interpolate_andreasen_huge_call<T: Real>(
     }
     let idx = slice.strikes[..g].partition_point(|x| x.val() < target_strike.val());
     let i = idx.saturating_sub(1).min(g - 2);
-    let dk = (slice.strikes[i + 1] - slice.strikes[i]).max_val(T::from_f64(1e-12));
+    let dk = slice.strikes[i + 1] - slice.strikes[i];
     let w = (target_strike - slice.strikes[i]) / dk;
     slice.call_prices[i] * (T::one() - w) + slice.call_prices[i + 1] * w
 }
@@ -225,22 +235,6 @@ pub struct CheckedZabrSmileQuote<T: Real> {
     /// or unrepresentable vega: no differentiable finite Black IV is available.
     pub black_vol: Option<T>,
     pub call_price: T,
-}
-
-fn pow_real<T: Real>(base: T, exp: T) -> T {
-    (base.max_val(T::from_f64(1e-12)).ln() * exp).exp()
-}
-
-fn sinhc<T: Real>(x: T) -> T {
-    if x.val().abs() < 1e-2 {
-        let x2 = x * x;
-        T::one()
-            + x2 * (T::from_f64(1.0 / 6.0)
-                + x2 * (T::from_f64(1.0 / 120.0)
-                    + x2 * (T::from_f64(1.0 / 5040.0) + x2 / 362880.0)))
-    } else {
-        (x.exp() - (-x).exp()) / (x * 2.0)
-    }
 }
 
 /// Undiscounted normal-model quote with an exactly repricing Black IV.
@@ -292,52 +286,28 @@ pub fn try_evaluate_zabr_smile<T: Real>(
         }
         let (f, k, t, alpha) = (forward, strike, expiry, p.alpha);
         let beta = p.beta;
-        let one_m_beta = T::one() - beta;
-        let f_mid = ((f.ln() + k.ln()) * 0.5).exp();
-        let log_fk = f.ln() - k.ln();
-        let f_mid_beta = (f_mid.ln() * beta).exp();
-        let f_mid_one_m_beta = f_mid / f_mid_beta;
-
-        // Exact CEV distance and divided difference, smooth at beta=1 and F=K.
-        let u = one_m_beta * log_fk * 0.5;
-        let sinh_over_u = sinhc(u);
-        let log_sinhc = sinhc(log_fk * 0.5);
-        let i_cev = f_mid_one_m_beta * log_fk * sinh_over_u;
-        let f_m_over_i = f_mid_beta * log_sinhc / sinh_over_u;
-        if alpha.val() == 0.0 {
-            if p.nu.val() != 0.0 {
+        let normal_vol = if alpha.val() == 0. {
+            if p.nu.val() != 0. {
                 return Err("ZABR zero-alpha stochastic-volatility expansion is singular");
             }
-            // Right alpha derivative of the deterministic CEV limit, including
-            // mixed derivatives of its smooth divided-difference factor.
-            let normal_vol = alpha * f_m_over_i;
-            if !normal_vol.all_lanes_finite() {
-                return Err("invalid ZABR normal-volatility expansion");
-            }
-            let call_price = ql_vol::bachelier_price(f, k, normal_vol, t, T::one(), true);
-            if !call_price.all_lanes_finite() {
-                return Err("non-finite ZABR normal call price");
-            }
-            return Ok(CheckedZabrSmileQuote {
-                normal_vol,
-                black_vol: None,
-                call_price,
-            });
-        }
-        let alpha_gm1 = (alpha.ln() * (p.gamma - T::one())).exp();
-        let alpha_gm2 = alpha_gm1 / alpha;
-
-        let y = alpha_gm2 * i_cev;
-        let nu_tilde = (T::from_f64(2.0) - p.gamma) * p.nu * alpha_gm1;
-        let z = nu_tilde * y;
-        let y_over_x = ql_vol::normal_sabr::sabr_z_over_chi(z, p.rho);
-        let sig_atm_n = alpha * f_mid_beta;
-        let time_corr = T::one()
-            + (beta * (beta - T::from_f64(2.0)) * sig_atm_n * sig_atm_n / (f_mid * f_mid * 24.0)
-                + p.rho * beta * alpha * nu_tilde / (f_mid_one_m_beta * 4.0)
-                + (T::from_f64(2.0) - p.rho * p.rho * 3.0) * nu_tilde * nu_tilde / 24.0)
-                * t;
-        let normal_vol = alpha * f_m_over_i * y_over_x * time_corr;
+            // The right alpha derivative is the reciprocal CEV chord.
+            alpha * ql_vol::normal_sabr_vol(f, k, T::zero(), T::one(), beta, p.rho, T::zero())
+        } else if (p.gamma.val() == 1. && !p.gamma.has_nonzero_derivative_lanes())
+            || crate::cos::passive_zero(p.nu)
+        {
+            ql_vol::normal_sabr_vol(f, k, t, alpha, beta, p.rho, p.nu)
+        } else {
+            // In this expansion the leading CEV chord and the time
+            // correction use different effective volatilities of volatility.
+            let power = (alpha.ln() * (p.gamma - T::one())).exp();
+            let nu = (T::from_f64(2.) - p.gamma) * p.nu * power;
+            let leading = ql_vol::normal_sabr_vol(f, k, T::zero(), alpha, beta, p.rho, nu * power);
+            let log_mid = (f.ln() + k.ln()) * 0.5;
+            let a = alpha / ((T::one() - beta) * log_mid).exp();
+            let correction = beta * a * ((beta - T::from_f64(2.)) * a / 24. + p.rho * nu * 0.25)
+                + (T::from_f64(2.) - p.rho * p.rho * 3.) * nu * nu / 24.;
+            leading * (T::one() + correction * t)
+        };
         if !normal_vol.all_lanes_finite() || normal_vol.val() < 0.0 {
             return Err("invalid ZABR normal-volatility expansion");
         }
@@ -347,32 +317,11 @@ pub fn try_evaluate_zabr_smile<T: Real>(
         }
         let intrinsic = (f.val() - k.val()).max(0.0);
         let black_vol =
-            if t.val() > 0.0 && call_price.val() > intrinsic && call_price.val() < f.val() {
-                // Check the scalar inversion/vega before the generic IFT primitive,
-                // whose legacy singular-Jacobian behavior would drop parameter jets.
-                let sigma =
-                    ql_vol::implied_black_vol(f.val(), k.val(), t.val(), call_price.val(), true)
-                        .map_err(|_| "ZABR equivalent Black IV inversion failed")?;
-                let st = sigma * t.val().sqrt();
-                let d1 = (log_fk.val() + 0.5 * st * st) / st;
-                let vega = f.val() * d1.norm_pdf() * t.val().sqrt();
-                if sigma.is_finite() && sigma > 0.0 && vega.is_finite() && vega > 1e-14 {
-                    let iv0 = sigma;
-                    let (_, _, _, vega_t, _, _, _, volga_t) =
-                        ql_vol::black76_greeks(f, k, T::from_f64(iv0), t, T::one(), true);
-                    let iv = ql_ad::ift_lift_1d(
-                        iv0,
-                        |v| ql_vol::black76_undiscounted(f, k, v, t, true) - call_price,
-                        vega_t,
-                        volga_t.val(),
-                    );
-                    if !iv.all_lanes_finite() || iv.val() <= 0.0 {
-                        return Err("non-finite ZABR equivalent Black IV");
-                    }
-                    Some(iv)
-                } else {
-                    None
-                }
+            if t.val() > 0. && call_price.val() > intrinsic && call_price.val() < f.val() {
+                Some(
+                    ql_vol::implied_black_vol(f, k, t, call_price, true)
+                        .map_err(|_| "ZABR equivalent Black IV inversion failed")?,
+                )
             } else {
                 None
             };
@@ -392,6 +341,9 @@ pub struct FeldmanSabrCalibrationResult<T: Real> {
     pub rho: T,
 }
 
+/// Feldman (2020), equations (2)–(5). The five undiscounted calls are
+/// ordered by strike from F−2h to F+2h. Nonpositive inputs or butterflies
+/// and infeasible inferred parameters retain compatibility fallbacks.
 pub fn feldman_analytic_sabr_calibration<T: Real>(
     forward: T,
     shift: T,
@@ -400,50 +352,44 @@ pub fn feldman_analytic_sabr_calibration<T: Real>(
     h: T,
     c: [T; 5],
 ) -> FeldmanSabrCalibrationResult<T> {
-    let f_s = (forward + shift).max_val(T::from_f64(1e-6));
-    let t = expiry.max_val(T::from_f64(1e-8));
-    let h_s = h.max_val(T::from_f64(1e-6));
-    let atm = c[2].max_val(T::from_f64(1e-8));
-    let denom_atm = (c[1] + c[3] - atm * 2.0).max_val(T::from_f64(1e-10));
-    let f_s_beta = pow_real(f_s, beta);
-    // Feldman (2020) Theorem 1 Eq. (2) / Eq. (32)
-    let alpha = (h_s / (f_s_beta * t.sqrt())) * (atm / denom_atm).sqrt();
+    let positive = |x: T, floor: f64| if x.val() > 0. { x } else { T::from_f64(floor) };
+    let f = positive(forward + shift, 1e-6);
+    let t = positive(expiry, 1e-8);
+    let norm = |x| ql_math::scaled_math::mul_ratio(T::one(), x, f);
+    let h = norm(positive(h, 1e-6));
+    let c = c.map(norm);
+    let atm = positive(c[2], 1e-8);
+    let butterfly = |i: usize| positive((c[i - 1] - c[i]) + (c[i + 1] - c[i]), 1e-10);
+    let z0 = atm / butterfly(2);
+    let z_minus = positive(c[1] - h, 1e-10) / butterfly(1);
+    let z_plus = positive(c[3], 1e-10) / butterfly(3);
+    let alpha_rel = h * z0.sqrt() / t.sqrt();
+    let alpha = alpha_rel * ((T::one() - beta) * f.ln()).exp();
 
-    // Adjacent second-difference curvature ratios z_- and z_+ (Feldman Eq. 5)
-    let z_minus = (c[1] - h_s).max_val(T::from_f64(1e-10))
-        / (c[0] + atm - c[1] * 2.0).max_val(T::from_f64(1e-10));
-    let z_plus =
-        c[3].max_val(T::from_f64(1e-10)) / (c[4] + atm - c[3] * 2.0).max_val(T::from_f64(1e-10));
-
-    let sig_sqrt_t = atm * (2.0 * std::f64::consts::PI).sqrt();
-    let xi = h_s / sig_sqrt_t.max_val(T::from_f64(1e-8));
-    let mills = (-xi).norm_cdf() / xi.norm_pdf().max_val(T::from_f64(1e-12));
-    let kappa_h = (T::one() - xi * mills).max_val(T::from_f64(1e-6));
-
-    let one_m_beta = T::one() - beta;
-    let cev_dist = |k_sh: T| -> T {
-        let ks = k_sh.max_val(T::from_f64(1e-6));
-        let log_fk = f_s.ln() - ks.ln();
-        pow_real(ks, one_m_beta)
-            * log_fk
-            * crate::short_rate::decay_integral_ratio(-one_m_beta * log_fk)
-            / alpha
+    // On the uniform mesh z_± are half the tridiagonal coefficients,
+    // just as κ_h = κ(F±h)/2. These factors cancel in (30) and (31).
+    let xi = h / (atm * std::f64::consts::TAU.sqrt());
+    let kh = positive(T::one() - xi * ql_math::normal_mills_ratio_ad(xi), 1e-6);
+    let equation = |offset: T, z: T| {
+        let log_k = if offset.val() > -1. {
+            offset.ln_1p()
+        } else {
+            T::from_f64(1e-6f64.ln())
+        };
+        let y = -log_k * crate::short_rate::decay_integral_ratio(-(T::one() - beta) * log_k)
+            / alpha_rel;
+        let r = (z / (z0 * kh * (beta * log_k * 2.).exp()) - T::one()) / y;
+        (y, r)
     };
-    let y_minus = cev_dist(f_s - h_s);
-    let y_plus = cev_dist(f_s + h_s);
-
-    let lv_m2 = pow_real((f_s - h_s).max_val(T::from_f64(1e-6)), beta * 2.0);
-    let lv_p2 = pow_real(f_s + h_s, beta * 2.0);
-    let hs2 = h_s * h_s;
-    let two_t_kh_a2 = t * kappa_h * alpha * alpha * 2.0;
-    let r_minus = ((z_minus * hs2) / (two_t_kh_a2 * lv_m2) - T::one()) / y_minus;
-    let r_plus = ((z_plus * hs2) / (two_t_kh_a2 * lv_p2) - T::one()) / y_plus;
-
-    let nu2 = ((r_minus - r_plus) / (y_minus - y_plus)).max_val(T::from_f64(1e-10));
+    let (ym, rm) = equation(-h, z_minus);
+    let (yp, rp) = equation(h, z_plus);
+    let nu2 = positive((rm - rp) / (ym - yp), 1e-10);
     let nu = nu2.sqrt();
-    let rho = ((nu2 * y_minus - r_minus) / (nu * 2.0))
-        .max_val(T::from_f64(-0.999))
-        .min_val(T::from_f64(0.999));
-
+    let rho = (nu2 * ym - rm) / (nu * 2.);
+    let rho = if rho.val().abs() > 1. {
+        T::from_f64(0.999_f64.copysign(rho.val()))
+    } else {
+        rho
+    };
     FeldmanSabrCalibrationResult { alpha, nu, rho }
 }

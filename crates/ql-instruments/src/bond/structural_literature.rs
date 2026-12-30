@@ -4,6 +4,19 @@ use super::{InstrumentError, brc_log_price_ratio, cont_annuity, de_spiegeleer_bs
 use ql_math::{norm_cdf, norm_pdf};
 use serde::{Deserialize, Serialize};
 
+// Merton debt pays min(V_T,F). Keep the usual equity subtraction where
+// well conditioned. For low leverage use positive asset and cash digitals.
+fn merton_debt(asset_pv: f64, face_pv: f64, width: f64, equity: f64) -> f64 {
+    if face_pv == 0. {
+        return 0.;
+    }
+    if equity <= 0.5 * asset_pv {
+        return asset_pv - equity;
+    }
+    let z = ql_math::scaled_math::log_ratio(asset_pv, face_pv) / width;
+    asset_pv * norm_cdf(-z - 0.5 * width) + face_pv * norm_cdf(z - 0.5 * width)
+}
+
 /// Inputs for the contingent-claims structural convertible model of
 /// Ingersoll (1977).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -62,7 +75,9 @@ fn ingersoll_structural_inputs_valid(spec: &IngersollStructuralConvertibleSpec) 
         && spec.firm_volatility_sigma <= 1.50
 }
 
-/// Evaluate the foundational Ingersoll structural convertible decomposition.
+/// A structural debt floor and an up-and-out conversion warrant with
+/// continuous monitoring at the Ingersoll call level. Notice protection uses
+/// a hit-weighted ATM put capped by the zero-notice call right.
 pub fn evaluate_ingersoll_structural_convertible(
     spec: &IngersollStructuralConvertibleSpec,
 ) -> Result<IngersollStructuralConvertibleReport, InstrumentError> {
@@ -93,7 +108,12 @@ pub fn evaluate_ingersoll_structural_convertible(
 
     let call_on_debt = de_spiegeleer_bsm_call(v0, b, q, t, r, sigma);
     let discounted_firm_value = v0 * (-q * t).exp();
-    let merton_risky_straight_debt_value = discounted_firm_value - call_on_debt;
+    let merton_risky_straight_debt_value = merton_debt(
+        discounted_firm_value,
+        b * (-r * t).exp(),
+        sigma * t.sqrt(),
+        call_on_debt,
+    );
     let non_callable_conversion_warrant_value =
         gamma * de_spiegeleer_bsm_call(v0, conversion_firm_threshold_at_maturity, q, t, r, sigma);
     let non_callable_convertible_value =
@@ -110,22 +130,29 @@ pub fn evaluate_ingersoll_structural_convertible(
         let mills_ratio = if norm_pdf(z2) > 1e-300 {
             norm_cdf(z2) / norm_pdf(z2)
         } else {
-            let mut tail = 0.0;
-            for order in (1..=32).rev() {
-                tail = order as f64 / (-z2 + tail);
-            }
-            1.0 / (-z2 + tail)
+            ql_math::normal_mills_ratio(-z2)
         };
         (-0.5 * z1 * z1).exp() / (2.0 * std::f64::consts::PI).sqrt() * mills_ratio
     };
     let first_passage_forced_call_probability = (norm_cdf(z1) + reflected_hit).clamp(0.0, 1.0);
-    let issuer_call_right_at_zero = (gamma
-        * de_spiegeleer_bsm_call(v0, optimal_forced_conversion_firm_barrier, q, t, r, sigma)
-        * (1.0 + first_passage_forced_call_probability)
-        * 0.5)
-        .min(non_callable_conversion_warrant_value);
-    let callable_up_and_out_warrant_value =
-        (non_callable_conversion_warrant_value - issuer_call_right_at_zero).max(0.0);
+    // Surviving terminal calls require B/gamma < V_T < K/gamma. In
+    // signed log distance below the upper wall, this is (0, log(K/B)).
+    let cut = ql_math::scaled_math::log_ratio(k, b);
+    let callable_up_and_out_warrant_value = if let Some(alive) =
+        super::convertible_indentures::narrow_knockout_fraction(h, -mu * t, sigma_sqrt_t, cut, true)
+    {
+        b * (-r * t).exp() * alive
+    } else {
+        let alive = |log_drift: f64| {
+            crate::single_barrier_probabilities(h, -log_drift * t, sigma_sqrt_t, cut, false).3
+        };
+        gamma
+            * (discounted_firm_value * alive(r - q + 0.5 * sigma * sigma)
+                - conversion_firm_threshold_at_maturity * (-r * t).exp() * alive(mu))
+    }
+    .clamp(0., non_callable_conversion_warrant_value.max(0.));
+    let issuer_call_right_at_zero =
+        (non_callable_conversion_warrant_value - callable_up_and_out_warrant_value).max(0.);
 
     let call_notice_period_protective_put_value = if tau_notice > 0.0 {
         let sigma_sqrt_notice = sigma * tau_notice.sqrt();
@@ -966,11 +993,7 @@ pub fn evaluate_henriksson_merton_convertible_asymmetry_and_capture(
     let t = spec.maturity_years;
     let y = spec.risk_free_rate + spec.credit_spread;
     let x = y * t;
-    let annuity_factor = if x.abs() < 1e-3 {
-        t * (1.0 - x / 2.0 + x * x / 6.0 - x.powi(3) / 24.0 + x.powi(4) / 120.0)
-    } else {
-        -(-x).exp_m1() / y
-    };
+    let annuity_factor = cont_annuity(y, t);
     let risky_straight_bond_floor =
         spec.par_value * spec.annual_coupon_rate * annuity_factor + spec.par_value * (-x).exp();
     let effective_terminal_conversion_strike =
@@ -1154,29 +1177,12 @@ pub fn evaluate_contingent_coupon_tax_shield_convertible(
     }
     let df_comp_maturity = (-comparable_straight_yield * spec.maturity_years).exp();
     let df_comp_start = (-comparable_straight_yield * spec.contingent_coupon_start_year).exp();
-    let (annuity_full, annuity_contingent_window) =
-        if (comparable_straight_yield * spec.maturity_years).abs() < 1e-4 {
-            let annuity_series = |t: f64| {
-                let x = comparable_straight_yield * t;
-                t * (1.0 - 0.5 * x + x.powi(2) / 6.0 - x.powi(3) / 24.0 + x.powi(4) / 120.0
-                    - x.powi(5) / 720.0)
-            };
-            (
-                annuity_series(spec.maturity_years),
-                df_comp_start
-                    * annuity_series(spec.maturity_years - spec.contingent_coupon_start_year),
-            )
-        } else {
-            (
-                -(-comparable_straight_yield * spec.maturity_years).exp_m1()
-                    / comparable_straight_yield,
-                -df_comp_start
-                    * (-comparable_straight_yield
-                        * (spec.maturity_years - spec.contingent_coupon_start_year))
-                        .exp_m1()
-                    / comparable_straight_yield,
-            )
-        };
+    let annuity_full = cont_annuity(comparable_straight_yield, spec.maturity_years);
+    let annuity_contingent_window = df_comp_start
+        * cont_annuity(
+            comparable_straight_yield,
+            spec.maturity_years - spec.contingent_coupon_start_year,
+        );
     let straight_bond_floor =
         spec.base_coupon_rate * spec.face_value * annuity_full + spec.face_value * df_comp_maturity;
     if !crate::all_normal_positive(&[
@@ -1258,6 +1264,49 @@ pub fn evaluate_contingent_coupon_tax_shield_convertible(
             "contingent-coupon tax convertible result is non-finite or underflowed".into(),
         ),
     )
+}
+
+// A full coupon is due even on the first stub. Both instruments exclude
+// a time-zero coupon and add the redemption after the chronological sum.
+fn backward_bond_floor(
+    par: f64,
+    coupon_rate: f64,
+    frequency: usize,
+    t: f64,
+    rate: f64,
+) -> Option<f64> {
+    let dt = 1. / frequency as f64;
+    let coupon = par * coupon_rate / frequency as f64;
+    let steps = (t / dt).ceil();
+    if !coupon.is_finite() || !rate.is_finite() || steps >= usize::MAX as f64 || t - dt == t {
+        return None;
+    }
+    let time = |k: usize| t - k as f64 * dt;
+    let mut pv = 0.;
+    if coupon != 0. && t > 1e-12 {
+        let mut last = steps as usize;
+        while time(last) <= 1e-12 {
+            last -= 1;
+        }
+        if last < 65_536 {
+            for k in (0..=last).rev() {
+                pv += coupon * (-rate * time(k)).exp();
+            }
+        } else {
+            // An unbounded horizon could otherwise spend trillions of
+            // additions on a geometric series and lose the late payments.
+            let n = (last + 1) as f64;
+            let x = -rate * dt;
+            let sum = if x == 0. {
+                n
+            } else {
+                (x * n).exp_m1() / x.exp_m1()
+            };
+            pv = coupon * (-rate * time(last)).exp() * sum;
+        }
+    }
+    let floor = pv + par * (-rate * t).exp();
+    (floor.is_finite() && floor >= f64::MIN_POSITIVE).then_some(floor)
 }
 
 /// European combination-settlement convertible and a supplied EPS scenario.
@@ -1347,46 +1396,46 @@ pub fn evaluate_net_share_settled_convertible_and_eps_dilution(
     let conversion_parity = spec.conversion_ratio * spec.spot_price;
     let t = spec.maturity_years;
     let risky_rate = spec.risk_free_rate + spec.credit_spread;
-    let frequency = spec.coupon_frequency_per_year as f64;
-    let dt = 1.0 / frequency;
-    let coupon_per_period = spec.par_principal * spec.annual_coupon_rate / frequency;
     let sigma_sqrt_t = spec.equity_volatility * t.sqrt();
-    let coupon_steps = (t / dt).ceil();
     if !conversion_price.is_finite()
         || conversion_price <= 0.0
         || !conversion_parity.is_finite()
         || conversion_parity <= 0.0
         || !sigma_sqrt_t.is_finite()
         || sigma_sqrt_t <= 0.0
-        || !coupon_steps.is_finite()
-        || coupon_steps >= usize::MAX as f64
-        || t - dt == t
     {
         return Err(invalid());
     }
-    // Reversing the backward schedule visits exactly its positive coupon times
-    // in ascending order, without allocating a separate sorted time vector.
-    let mut risky_straight_bond_floor = 0.0;
-    for k in (0..=coupon_steps as usize).rev() {
-        let time = t - k as f64 * dt;
-        if time > 1e-12 {
-            risky_straight_bond_floor += coupon_per_period * (-risky_rate * time).exp();
-        }
-    }
+    let risky_straight_bond_floor = backward_bond_floor(
+        spec.par_principal,
+        spec.annual_coupon_rate,
+        spec.coupon_frequency_per_year,
+        t,
+        risky_rate,
+    )
+    .ok_or_else(invalid)?;
     let df_r = (-spec.risk_free_rate * t).exp();
-    let df_risky = (-risky_rate * t).exp();
     let df_q = (-spec.dividend_yield * t).exp();
-    risky_straight_bond_floor += spec.par_principal * df_risky;
     let sigma_sq = spec.equity_volatility * spec.equity_volatility;
     let d1 = (brc_log_price_ratio(spec.spot_price, conversion_price)
         + (spec.risk_free_rate - spec.dividend_yield + 0.5 * sigma_sq) * t)
         / sigma_sqrt_t;
     let d2 = d1 - sigma_sqrt_t;
-    let d3 = d2 - sigma_sqrt_t;
     let cdf_d1 = norm_cdf(d1);
     let cdf_d2 = norm_cdf(d2);
-    let cdf_d3 = norm_cdf(d3);
-    let call_per_share = spec.spot_price * df_q * cdf_d1 - conversion_price * df_r * cdf_d2;
+    let call_per_share = if sigma_sqrt_t <= 1e-4 {
+        ql_vol::black_scholes_price(
+            spec.spot_price,
+            conversion_price,
+            spec.equity_volatility,
+            t,
+            spec.risk_free_rate,
+            spec.dividend_yield,
+            true,
+        )
+    } else {
+        spec.spot_price * df_q * cdf_d1 - conversion_price * df_r * cdf_d2
+    };
     let physical_settlement_call_option_value = spec.conversion_ratio * call_per_share.max(0.0);
     let physical_settlement_convertible_value =
         risky_straight_bond_floor + physical_settlement_call_option_value;
@@ -1399,7 +1448,9 @@ pub fn evaluate_net_share_settled_convertible_and_eps_dilution(
     {
         return Err(invalid());
     }
-    let raw_haircut = cash_fraction * spec.par_principal * (df_r - df_risky) * cdf_d2;
+    let cash_discount_loss =
+        cash_fraction * spec.par_principal * (df_r * -(-spec.credit_spread * t).exp_m1());
+    let raw_haircut = cash_discount_loss * cdf_d2;
     let net_share_cash_par_credit_haircut =
         raw_haircut.clamp(0.0, physical_settlement_call_option_value);
     let net_share_settled_convertible_value = risky_straight_bond_floor
@@ -1410,34 +1461,27 @@ pub fn evaluate_net_share_settled_convertible_and_eps_dilution(
         (1.0 - cash_fraction) * spec.conversion_ratio
             + cash_fraction * spec.conversion_ratio * (1.0 - conversion_price / spec.spot_price)
     };
-    let inverse_spot_expectation = if cdf_d3 == 0.0 {
-        0.0
+    // E[(1-K/S_T)^+] is a call divided by spot with rate r-q-σ².
+    // The scaled Black kernel retains the inverse-spot tail even for
+    // exp(σ²T) outside the floating-point range.
+    let net_fraction = ql_vol::black_scholes_price(
+        spec.spot_price,
+        conversion_price,
+        spec.equity_volatility,
+        t,
+        spec.risk_free_rate - spec.dividend_yield - sigma_sq,
+        0.,
+        true,
+    ) / spec.spot_price;
+    let expected_risk_neutral_net_shares_delivered = spec.conversion_ratio
+        * ((1. - cash_fraction) * cdf_d2 + cash_fraction * net_fraction).clamp(0., 1.);
+    let net_share_settled_equity_delta = if raw_haircut > physical_settlement_call_option_value {
+        0.
     } else {
-        let ratio = conversion_price / spec.spot_price;
-        let exponent = -(spec.risk_free_rate - spec.dividend_yield - sigma_sq) * t;
-        let direct = ratio * exponent.exp() * cdf_d3;
-        if direct.is_finite() {
-            direct
-        } else {
-            let log_ratio = if ratio.is_finite() && ratio > 0.0 {
-                ratio.ln()
-            } else {
-                conversion_price.ln() - spec.spot_price.ln()
-            };
-            (log_ratio + exponent + cdf_d3.ln()).exp()
-        }
+        (physical_settlement_equity_delta
+            - cash_discount_loss * (norm_pdf(d2) / (spec.spot_price * sigma_sqrt_t)))
+            .clamp(0.0, physical_settlement_equity_delta)
     };
-    if !inverse_spot_expectation.is_finite() {
-        return Err(invalid());
-    }
-    let expected_risk_neutral_net_shares_delivered =
-        spec.conversion_ratio * (cdf_d2 - cash_fraction * inverse_spot_expectation).clamp(0.0, 1.0);
-    let net_share_settled_equity_delta = (physical_settlement_equity_delta
-        - cash_fraction
-            * spec.par_principal
-            * (df_r - df_risky)
-            * (norm_pdf(d2) / (spec.spot_price * sigma_sqrt_t)))
-        .clamp(0.0, physical_settlement_equity_delta);
     let basic_eps = spec.annual_net_income_per_bond / spec.basic_shares_outstanding_per_bond;
     let diluted_income = spec.annual_net_income_per_bond
         + (1.0 - cash_fraction) * spec.after_tax_interest_addback_per_bond;
@@ -1568,10 +1612,6 @@ pub fn evaluate_warrant_bond_vs_embedded_convertible_decomposition(
     let stated_conversion_price_k = spec.par_notional / spec.conversion_ratio_shares;
     let conversion_parity = spec.conversion_ratio_shares * spec.spot_price_s0;
     let risky_rate = spec.risk_free_rate_r + spec.credit_spread_s;
-    let m = spec.coupon_frequency_per_year as f64;
-    let dt = 1.0 / m;
-    let coupon_per_period = spec.par_notional * spec.coupon_rate_annual / m;
-    let coupon_steps = (t / dt).ceil();
     let risk_free_cash_strike_pv = spec.par_notional * (-spec.risk_free_rate_r * t).exp();
     let total_shares = spec.existing_shares_per_bond_n0 + spec.conversion_ratio_shares;
     let dilution_ownership_factor = if total_shares.is_finite() {
@@ -1588,8 +1628,6 @@ pub fn evaluate_warrant_bond_vs_embedded_convertible_decomposition(
     if !crate::all_finite(&[
         stated_conversion_price_k,
         conversion_parity,
-        risky_rate,
-        coupon_per_period,
         risk_free_cash_strike_pv,
         dilution_ownership_factor,
         exchange_variance,
@@ -1598,30 +1636,21 @@ pub fn evaluate_warrant_bond_vs_embedded_convertible_decomposition(
         || risk_free_cash_strike_pv <= 0.0
         || dilution_ownership_factor <= 0.0
         || dilution_ownership_factor >= 1.0
-        || !coupon_steps.is_finite()
-        || coupon_steps >= usize::MAX as f64
-        || t - dt == t
     {
         return Err(invalid());
     }
     let margrabe_exchange_volatility = exchange_variance.max(1e-16).sqrt();
-    // Reverse the backward-grid indices to sum coupon PVs chronologically.
-    let mut risky_straight_bond_floor = 0.0;
-    if coupon_per_period != 0.0 {
-        for k in (0..=coupon_steps as usize).rev() {
-            let time = t - k as f64 * dt;
-            if time > 1e-12 {
-                risky_straight_bond_floor += coupon_per_period * (-risky_rate * time).exp();
-            }
-        }
-    }
-    risky_straight_bond_floor += spec.par_notional * (-risky_rate * t).exp();
+    let risky_straight_bond_floor = backward_bond_floor(
+        spec.par_notional,
+        spec.coupon_rate_annual,
+        spec.coupon_frequency_per_year,
+        t,
+        risky_rate,
+    )
+    .ok_or_else(invalid)?;
     let asset_pv =
         dilution_ownership_factor * conversion_parity * (-spec.dividend_yield_q * t).exp();
-    if !risky_straight_bond_floor.is_finite()
-        || risky_straight_bond_floor < f64::MIN_POSITIVE
-        || !asset_pv.is_finite()
-    {
+    if !asset_pv.is_finite() {
         return Err(invalid());
     }
     let exchange_call = |asset_pv: f64, strike_pv: f64, vol: f64| -> f64 {
@@ -1792,11 +1821,7 @@ pub fn evaluate_convertible_milestone_anti_dilution_ratchet(
     let y = spec.risk_free_rate + spec.credit_spread;
     let t = spec.maturity_years;
     let x = y * t;
-    let annuity = if x.abs() < 1e-3 {
-        t * (1.0 - x / 2.0 + x * x / 6.0 - x.powi(3) / 24.0 + x.powi(4) / 120.0)
-    } else {
-        -(-x).exp_m1() / y
-    };
+    let annuity = cont_annuity(y, t);
     let risky_straight_bond_floor =
         spec.par_value * spec.annual_coupon_rate * annuity + spec.par_value * (-x).exp();
     let initial_conversion_ratio = spec.par_value / spec.initial_conversion_price;
@@ -2001,18 +2026,15 @@ pub fn evaluate_convertible_debt_overhang_and_contingent_interest_tax_shield(
         {
             return None;
         }
-        let ratio = asset_v / strike_k;
-        let log_vk = if ratio.is_finite() && ratio > 0.0 {
-            ratio.ln()
-        } else {
-            asset_v.ln() - strike_k.ln()
-        };
-        let d1 = (log_vk
-            + (spec.risk_free_rate + 0.5 * spec.asset_volatility * spec.asset_volatility)
-                * spec.maturity_years)
-            / v;
-        let d2 = d1 - v;
-        Some((asset_v * norm_cdf(d1) - strike_k * df_r * norm_cdf(d2)).clamp(0.0, asset_v))
+        Some(ql_vol::black_scholes_price(
+            asset_v,
+            strike_k,
+            spec.asset_volatility,
+            spec.maturity_years,
+            spec.risk_free_rate,
+            0.,
+            true,
+        ))
     };
     let v0 = spec.firm_asset_value;
     let v1 = v0 + spec.growth_option_asset_value_add;
@@ -2020,23 +2042,21 @@ pub fn evaluate_convertible_debt_overhang_and_contingent_interest_tax_shield(
         return Err(invalid());
     }
     let e0 = merton_call(v0, f_tot).ok_or_else(invalid)?;
-    let baseline_straight_debt_value = (v0 - e0).max(0.0);
+    let baseline_straight_debt_value = merton_debt(v0, f_tot * df_r, v, e0);
     let e1 = merton_call(v1, f_tot).ok_or_else(invalid)?;
-    let post_investment_straight_debt_value = (v1 - e1).max(baseline_straight_debt_value);
+    let post_investment_straight_debt_value =
+        merton_debt(v1, f_tot * df_r, v, e1).max(baseline_straight_debt_value);
     let straight_debt_overhang_wealth_transfer =
         (post_investment_straight_debt_value - baseline_straight_debt_value).max(0.0);
     let shareholder_net_npv_under_straight_debt =
         first_best_growth_option_npv - straight_debt_overhang_wealth_transfer;
     let conv_opt_0 =
         spec.conversion_ownership_fraction * merton_call(v0, k_conv).ok_or_else(invalid)?;
-    let conv_opt_1 =
-        spec.conversion_ownership_fraction * merton_call(v1, k_conv).ok_or_else(invalid)?;
     let baseline_convertible_value = baseline_straight_debt_value + conv_opt_0;
-    let post_investment_convertible_value =
-        (post_investment_straight_debt_value + conv_opt_1).max(baseline_convertible_value);
-    let raw_cb_gain = (post_investment_convertible_value - baseline_convertible_value)
+    // The warrant is increasing in firm value. Its nonnegative gain drops
+    // out of min(straight gain, convertible gain, ownership cap).
+    let effective_cb_transfer = straight_debt_overhang_wealth_transfer
         .min(spec.conversion_ownership_fraction * spec.growth_option_asset_value_add);
-    let effective_cb_transfer = straight_debt_overhang_wealth_transfer.min(raw_cb_gain);
     let shareholder_net_npv_under_convertible =
         first_best_growth_option_npv - effective_cb_transfer;
     let convertible_overhang_mitigation_gain = (shareholder_net_npv_under_convertible.max(0.0)
@@ -2049,7 +2069,7 @@ pub fn evaluate_convertible_debt_overhang_and_contingent_interest_tax_shield(
     let cpdi_comparable_yield_tax_shield_pv =
         spec.corporate_tax_rate * baseline_convertible_value * disc_factor_shield;
     let cpdi_over_ifrs_tax_shield_uplift =
-        (cpdi_comparable_yield_tax_shield_pv - ifrs_bifurcated_tax_shield_pv).max(0.0);
+        spec.corporate_tax_rate * conv_opt_0 * disc_factor_shield;
     crate::checked_instrument_report!(
         MyersKorkeamakiConvertibleOverhangTaxReport {
             first_best_growth_option_npv,
@@ -2155,11 +2175,7 @@ pub fn evaluate_hillion_vermaelen_death_spiral_convertible(
     let t = spec.maturity_years;
     let y = spec.risk_free_rate + spec.credit_spread;
     let x = y * t;
-    let annuity = if x.abs() < 1e-3 {
-        t * (1.0 - 0.5 * x + x * x / 6.0 - x.powi(3) / 24.0 + x.powi(4) / 120.0)
-    } else {
-        -(-x).exp_m1() / y
-    };
+    let annuity = cont_annuity(y, t);
     let df_risky = (-x).exp();
     let risky_straight_bond_floor =
         spec.coupon_rate * spec.par_value * annuity + spec.par_value * df_risky;
@@ -2355,11 +2371,34 @@ pub fn evaluate_distressed_convertible_exchange_and_uptiering(
         let call = (v_pv * norm_cdf(d1) - strike * df_r * norm_cdf(d2)).max(0.0);
         (call, d1)
     };
-    let (c_ds, _) = asset_call_and_d1(spec.senior_secured_debt_face);
-    let pre_exchange_senior_debt_value = (v_pv - c_ds).max(0.0);
+    let senior = spec.senior_secured_debt_face;
+    let (c_ds, _) = asset_call_and_d1(senior);
+    let debt = |strike: f64, call: f64| merton_debt(v_pv, strike * df_r, v, call);
+    let pre_exchange_senior_debt_value = debt(senior, c_ds);
+    let junior = |base: f64, amount: f64, low: f64, high: f64| {
+        if amount <= 1e-4 * base * v.min(1.) {
+            // Differentiate the call spread in strike. Two-point Gauss
+            // integration retains both sides even if base + amount == base.
+            let z = ql_math::scaled_math::log_ratio(spec.firm_asset_value, base)
+                + (spec.risk_free_rate
+                    - spec.asset_payout_yield
+                    - 0.5 * spec.asset_volatility.powi(2))
+                    * spec.maturity_years;
+            let digital = |u: f64| norm_cdf((z - (amount / base * u).ln_1p()) / v);
+            let d = 0.5 / 3_f64.sqrt();
+            return amount * df_r * (0.5 * (digital(0.5 - d) + digital(0.5 + d)));
+        }
+        let value = if low <= 0.5 * v_pv {
+            low - high
+        } else {
+            debt(base + amount, high) - debt(base, low)
+        };
+        value.max(0.)
+    };
     let d_tot_old = spec.senior_secured_debt_face + spec.convertible_debt_face;
     let (c_dtot_old, d1_old) = asset_call_and_d1(d_tot_old);
-    let pre_exchange_convertible_straight_floor = (c_ds - c_dtot_old).max(0.0);
+    let pre_exchange_convertible_straight_floor =
+        junior(senior, spec.convertible_debt_face, c_ds, c_dtot_old);
     let k_conv_old = spec.senior_secured_debt_face
         + spec.convertible_debt_face / spec.initial_conversion_ownership_share;
     let (c_kconv_old, _) = asset_call_and_d1(k_conv_old);
@@ -2372,7 +2411,7 @@ pub fn evaluate_distressed_convertible_exchange_and_uptiering(
         (1.0 - spec.exchange_principal_haircut_fraction) * spec.convertible_debt_face;
     let d_tot_new = spec.senior_secured_debt_face + exchanged_new_senior_face;
     let (c_dtot_new, d1_new) = asset_call_and_d1(d_tot_new);
-    let tendering_uptiered_debt_floor = (c_ds - c_dtot_new).max(0.0);
+    let tendering_uptiered_debt_floor = junior(senior, exchanged_new_senior_face, c_ds, c_dtot_new);
     let k_conv_new = spec.senior_secured_debt_face
         + exchanged_new_senior_face / spec.repriced_conversion_ownership_share;
     let (c_kconv_new, _) = asset_call_and_d1(k_conv_new);
@@ -2385,7 +2424,7 @@ pub fn evaluate_distressed_convertible_exchange_and_uptiering(
     );
     let holdout_subordinated_value_with_exit_consent = (1.0
         - spec.holdout_covenant_strip_recovery_penalty)
-        * ((c_dtot_new - c_sub_end).max(0.0)
+        * (junior(d_tot_new, spec.convertible_debt_face, c_dtot_new, c_sub_end)
             + spec.initial_conversion_ownership_share * c_sub_conv);
     let (c_free_conv, _) = asset_call_and_d1(
         spec.senior_secured_debt_face

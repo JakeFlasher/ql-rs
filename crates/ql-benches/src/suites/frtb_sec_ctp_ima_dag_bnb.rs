@@ -216,13 +216,10 @@ fn fixture<const Q: usize>(wide: bool) -> FrtbCtpImaBnbSpec<Q> {
                 bucket_id: 1,
                 pool_id: "CDX.NA.IG".into(),
                 maturity_years: 1.0,
-                instrument: FrtbCtpInstrumentKind::UntranchedIndex {
-                    is_long: false,
-                    index_notional: 50.0,
-                    mtm_pnl: 0.0,
-                    lgd: 0.60,
-                    default_risk_weight: 0.02,
-                },
+                instrument: FrtbCtpInstrumentKind::try_index_at_market_value(
+                    false, 50.0, 30.0, 0.02,
+                )
+                .expect("valid index market value"),
             }],
             unit_sbm_deltas: vec![FrtbCtpBucketSensitivityDelta {
                 bucket_id: 1,

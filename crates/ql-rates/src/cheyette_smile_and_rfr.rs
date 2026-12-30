@@ -4,17 +4,18 @@
 
 use crate::capfloor::RatesError;
 use crate::g2::{decay_ratio, integrated_decay_square};
-use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real, TapeScope, try_ift_lift_1d};
+use crate::smile_calibration::{Calibration, bachelier_forward_cash};
+use crate::sv_cheyette::PrimalCurveRef;
+use ql_ad::{Dual, IftSystemSensitivity, Real, TapeScope, try_ift_lift_1d};
 use ql_curves::YieldTermStructure;
-use ql_math::{PhiloxRng, brent_solve, levenberg_marquardt, sample_moments::AntitheticStats};
-use ql_vol::bachelier_price;
+use ql_math::{PhiloxRng, brent_solve, sample_moments::AntitheticStats, scaled_math::hypot};
+use ql_models::hull_white::price_fixed_swaption;
 
 // ---------------------------------------------------------------------------
 // Internal complex & special-function helpers over `T: Real`
 // ---------------------------------------------------------------------------
 
-use crate::sv_cheyette_swaption_cms::{Cplx, cplx_decay_ratio, cplx_log1p_over_x};
+use crate::sv_cheyette::{Cplx, cplx_decay_ratio, cplx_log1p_over_x};
 
 #[inline]
 fn b_factor_ad<T: Real>(theta: T, tau: f64) -> T {
@@ -25,12 +26,13 @@ fn b_factor_ad<T: Real>(theta: T, tau: f64) -> T {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Exact 1F & 2F Cheyette 3rd-Order Local Volatility & Swaption Density
+// 1. Explicit 1F & 2F Cheyette 3rd-Order Local Volatility & Swaption Density
 //    (Gairat, Gorovoy & Shcherbakov, arXiv:2506.23876v3)
 // ---------------------------------------------------------------------------
 
-/// Exact 1-factor Cheyette 3rd-order local variance `sigma^2(T, k)` (Gairat, Gorovoy &
-/// Shcherbakov Eq. 12 & Eq. 32), retaining the unscaled `+(dw_dk)^3` third-order term.
+/// One-factor Cheyette local variance approximation (Gairat, Gorovoy &
+/// Shcherbakov, Eq. 12). The cubic correction `+(dw_dk)^3` lies outside
+/// the first-order quotient.
 pub fn explicit_cheyette_1f_local_variance_exact<T: Real>(
     mu: T,
     k: T,
@@ -53,15 +55,12 @@ pub fn explicit_cheyette_1f_local_variance_exact<T: Real>(
                 "total variance w must be strictly positive".into(),
             ));
         }
-        let two_w = w * 2.0;
-        let alpha = T::one() - (k * dw_dk) / two_w;
-        let den = alpha * alpha + (d2w_dk2 - (dw_dk * dw_dk) / two_w) * 0.5;
+        let (num, den) = crate::Cheyette1F::local_variance_parts(mu, k, w, dw_dt, dw_dk, d2w_dk2);
         if !den.all_lanes_finite() || den.val() <= 1e-14 {
             return Err(RatesError::InvalidInput(
                 "non-positive Durrleman denominator in Cheyette local variance".into(),
             ));
         }
-        let num = dw_dt + (mu * 2.0 + dw_dk) * w * alpha;
         let sigma_sq = num / den + dw_dk * dw_dk * dw_dk;
         if !sigma_sq.all_lanes_finite() || sigma_sq.val() < 0.0 {
             return Err(RatesError::InvalidInput(
@@ -124,10 +123,9 @@ impl<T: Real> Cheyette2FLocalVol<T> {
                     "Cheyette2FLocalVol correlation rho must lie in (-1, 1)".into(),
                 ));
             }
-            let inst_var = self.sigma1 * self.sigma1
-                + self.sigma2 * self.sigma2
-                + self.rho * self.sigma1 * self.sigma2 * 2.0;
-            if !inst_var.all_lanes_finite() || inst_var.val() <= 0.0 {
+            // Strictly interior correlation makes every nonzero vector
+            // of loadings positive definite, even below the squaring range.
+            if self.sigma1.val() == 0. && self.sigma2.val() == 0. {
                 return Err(RatesError::InvalidInput(
                     "Cheyette2FLocalVol instantaneous total variance must be positive".into(),
                 ));
@@ -136,46 +134,81 @@ impl<T: Real> Cheyette2FLocalVol<T> {
         })
     }
 
-    fn kernel_components(&self, maturity: f64) -> Result<(T, T, T), RatesError> {
+    // Return the common volatility unit and time-averaged Var(X1+X2)
+    // and Cov(X2, X1+X2) in squared units.
+    fn kernel_components(&self, maturity: f64) -> Result<(f64, T, T), RatesError> {
+        use ql_math::ou_moments::{exponential_b, exponential_difference_square};
         self.validate()?;
         if !maturity.is_finite() || maturity < 0.0 {
             return Err(RatesError::InvalidInput(
                 "Cheyette2FLocalVol maturity must be finite and non-negative".into(),
             ));
         }
-        let v1_bar = self.sigma1 * self.sigma1 * decay_ratio(self.mu1 * (2.0 * maturity));
-        let v2_bar = self.sigma2 * self.sigma2 * decay_ratio(self.mu2 * (2.0 * maturity));
-        let v12_bar = self.sigma1 * self.sigma2 * decay_ratio((self.mu1 + self.mu2) * maturity);
-        Ok((v1_bar, v2_bar, v12_bar))
+        let scale = self.sigma1.val().max(self.sigma2.val());
+        let (x, y) = (self.sigma1 / scale, self.sigma2 / scale);
+        let m = (self.mu1 + self.mu2) * maturity;
+        let d = (self.mu2 - self.mu1) * maturity;
+        let mean = decay_ratio(m);
+        let fast = m.val() - d.val().abs() > 80.;
+        let (var, cov) = if self.rho.val() < -0.9 && (d.val().abs() <= 0.25 || fast) {
+            // Integrate the squared loading difference before adding the
+            // residual correlation. D(m) is the exponential decay ratio.
+            // diff = D(m) - D(m+d), sq = D(m-d) + D(m+d) - 2 D(m).
+            let (diff, sq) = if fast {
+                let diff = mean * (d / (m + d));
+                (diff, diff * (d / (m - d)) * 2.)
+            } else {
+                (
+                    d * exponential_b(m, d, 1.),
+                    d * d * exponential_difference_square(m, d),
+                )
+            };
+            let gap = x - y;
+            let residual = (self.rho + 1.) * x * y * mean;
+            (
+                gap * gap * mean + gap * (x + y) * diff + x * x * sq + residual * 2.,
+                residual - y * (gap * mean + y * diff),
+            )
+        } else {
+            let a = x * x * decay_ratio(self.mu1 * (2. * maturity));
+            let b = y * y * decay_ratio(self.mu2 * (2. * maturity));
+            let c = self.rho * x * y * mean;
+            (a + b + c * 2., b + c)
+        };
+        if !var.all_lanes_finite() || var.val() <= 0. || !cov.all_lanes_finite() {
+            return Err(RatesError::InvalidInput(
+                "singular 2F Cheyette variance denominator".into(),
+            ));
+        }
+        Ok((scale, var, cov))
     }
 
     /// Baseline Gaussian total variance `V_0(T) = int_0^T (v_1 + v_2 + 2*rho*v_12) dt`.
     pub fn baseline_total_variance(&self, maturity: f64) -> Result<T, RatesError> {
         TapeScope::rollback_on_err(|| {
-            let (v1_bar, v2_bar, v12_bar) = self.kernel_components(maturity)?;
-            let denom_bar = v1_bar + v2_bar + self.rho * v12_bar * 2.0;
-            if denom_bar.val() <= 0.0 {
+            let (scale, var, _) = self.kernel_components(maturity)?;
+            let unit = ql_ad::ScaledJetCoeff::from_f64(scale) * scale * maturity;
+            let total = T::sum_products(&[(unit, [var])]);
+            if !total.all_lanes_finite() {
                 return Err(RatesError::InvalidInput(
-                    "non-positive 2F Cheyette integrated variance".into(),
+                    "non-finite 2F Cheyette integrated variance".into(),
                 ));
             }
-            Ok(denom_bar * maturity)
+            Ok(total)
         })
     }
 
     /// Effective 2-factor mean reversion `mu_eff(T)` projecting `(X_1, X_2)` onto `X_T = X_1 + X_2`.
     pub fn effective_mean_reversion(&self, maturity: f64) -> Result<T, RatesError> {
         TapeScope::rollback_on_err(|| {
-            let (v1_bar, v2_bar, v12_bar) = self.kernel_components(maturity)?;
-            let denom_bar = v1_bar + v2_bar + self.rho * v12_bar * 2.0;
-            if !denom_bar.all_lanes_finite() || denom_bar.val() <= 1e-16 {
+            let (_, var, cov) = self.kernel_components(maturity)?;
+            let mu = self.mu1 + (self.mu2 - self.mu1) * (cov / var);
+            if !mu.all_lanes_finite() {
                 return Err(RatesError::InvalidInput(
-                    "singular 2F Cheyette variance denominator".into(),
+                    "non-finite 2F Cheyette projection".into(),
                 ));
             }
-            let num_bar =
-                self.mu1 * v1_bar + self.mu2 * v2_bar + self.rho * (self.mu1 + self.mu2) * v12_bar;
-            Ok(num_bar / denom_bar)
+            Ok(mu)
         })
     }
 
@@ -210,8 +243,8 @@ pub fn explicit_cheyette_2f_local_variance<T: Real>(
     })
 }
 
-/// Arbitrage-free Bachelier (`beta = 0`) SABR swaption smile for analytical
-/// Breeden-Litzenberger swap-rate density evaluation.
+/// Bachelier (`beta = 0`) SABR swaption smile. The analytical
+/// Breeden-Litzenberger density is checked at each requested strike.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CheyetteBachelierSabrSmile<T: Real = f64> {
     pub alpha: T,
@@ -244,7 +277,7 @@ impl<T: Real> CheyetteBachelierSabrSmile<T> {
         }
         let time_corr = 1.0
             + (2.0 - 3.0 * self.rho.val() * self.rho.val()) / 24.0 * self.nu.val().powi(2) * expiry;
-        if time_corr <= 0.0 {
+        if !time_corr.is_finite() || time_corr <= 0.0 {
             return Err(RatesError::InvalidInput(
                 "Bachelier SABR time-correction factor must be positive".into(),
             ));
@@ -266,73 +299,26 @@ impl<T: Real> CheyetteBachelierSabrSmile<T> {
                     "non-finite forward or strike in Bachelier SABR smile".into(),
                 ));
             }
-            let c_time = T::one()
-                + (T::from_f64(2.0) - self.rho * self.rho * 3.0)
-                    * (self.nu * self.nu)
-                    * (expiry / 24.0);
-            let dk = strike - forward;
-            let xi = (self.nu / self.alpha) * dk;
-            // Evaluate h(xi) = chi_tilde(xi) / xi = int_0^1 (1 + 2*rho*xi*w + xi^2*w^2)^(-1/2) dw
-            // near xi = 0 via 8-point Gauss-Legendre on [0, 1] (error < 1e-22 for |xi| <= 0.05),
-            // and exact closed form away from xi = 0.
-            let (g, dg, d2g) = if xi.val().abs() <= 0.05 {
-                const GL8_U: [f64; 8] = [
-                    0.019_855_071_751_231_884,
-                    0.101_666_761_293_186_63,
-                    0.237_233_795_041_835_5,
-                    0.408_282_678_752_175_1,
-                    0.591_717_321_247_825,
-                    0.762_766_204_958_164_5,
-                    0.898_333_238_706_813_4,
-                    0.980_144_928_248_768_1,
-                ];
-                const GL8_W: [f64; 8] = [
-                    0.050_614_268_145_188_13,
-                    0.111_190_517_226_687_23,
-                    0.156_853_322_938_943_64,
-                    0.181_341_891_689_181,
-                    0.181_341_891_689_181,
-                    0.156_853_322_938_943_64,
-                    0.111_190_517_226_687_23,
-                    0.050_614_268_145_188_13,
-                ];
-                let mut h = T::zero();
-                let mut dh = T::zero();
-                let mut d2h = T::zero();
-                for (&u, &wt) in GL8_U.iter().zip(GL8_W.iter()) {
-                    let q = T::one() + (self.rho * 2.0 + xi * u) * (xi * u);
-                    let inv_sqrt_q = T::one() / q.sqrt();
-                    let inv_q = T::one() / q;
-                    // dq/dxi = 2*u*(rho + u*xi), d^2q/dxi^2 = 2*u^2
-                    let b = (self.rho + xi * u) * u;
-                    let dh_term = -inv_sqrt_q * inv_q * b;
-                    let d2h_term = inv_sqrt_q * inv_q * (inv_q * b * b * 3.0 - T::from_f64(u * u));
-                    h += inv_sqrt_q * wt;
-                    dh += dh_term * wt;
-                    d2h += d2h_term * wt;
-                }
-                let g_val = T::one() / h;
-                let dg_val = -dh * g_val * g_val;
-                let d2g_val = (dh * dh * 2.0 - h * d2h) * g_val * g_val * g_val;
-                (g_val, dg_val, d2g_val)
-            } else {
-                let q = T::one() + self.rho * xi * 2.0 + xi * xi;
-                let r = q.sqrt();
-                let chi = ((r + xi + self.rho) / (T::one() + self.rho)).ln();
-                let dchi = T::one() / r;
-                let d2chi = -(xi + self.rho) / (r * q);
-                let inv_chi = T::one() / chi;
-                let g_val = xi * inv_chi;
-                let num1 = chi - xi * dchi;
-                let dg_val = num1 * inv_chi * inv_chi;
-                let d2g_val = (-xi * d2chi * chi - dchi * num1 * 2.0) * inv_chi * inv_chi * inv_chi;
-                (g_val, dg_val, d2g_val)
-            };
-            let scale = self.alpha * c_time;
-            let sigma_n = scale * g;
-            let d_sigma_n = self.nu * c_time * dg;
-            let d2_sigma_n = (self.nu * self.nu / self.alpha) * c_time * d2g;
-            Ok((sigma_n, d_sigma_n, d2_sigma_n))
+            // Two independent strike tangents through the shared beta-zero
+            // SABR kernel give the slope and mixed (second) derivative.
+            type StrikeJet<T> = ql_ad::Jet1<T, true>;
+            let c = |x| StrikeJet::constant(StrikeJet::constant(x));
+            let k = StrikeJet::variable(StrikeJet::variable(strike));
+            let vol = ql_vol::sabr::try_normal_sabr_vol(
+                c(forward),
+                k,
+                c(T::from_f64(expiry)),
+                c(self.alpha),
+                c(T::zero()),
+                c(self.rho),
+                c(self.nu),
+            )
+            .map_err(|_| {
+                RatesError::InvalidInput(
+                    "invalid Bachelier SABR volatility or strike derivatives".into(),
+                )
+            })?;
+            Ok((vol.v.v, vol.v.dv, vol.dv.dv))
         })
     }
 
@@ -347,17 +333,19 @@ impl<T: Real> CheyetteBachelierSabrSmile<T> {
         is_payer: bool,
     ) -> Result<T, RatesError> {
         TapeScope::rollback_on_err(|| {
-            let (vol, _, _) = self.normal_vol_and_strike_derivatives(forward, strike, expiry)?;
-            Ok(notional
-                * annuity
-                * bachelier_price(
-                    forward,
-                    strike,
-                    vol,
-                    T::from_f64(expiry),
-                    T::one(),
-                    is_payer,
-                ))
+            self.validate(expiry)?;
+            let vol = ql_vol::sabr::try_normal_sabr_vol(
+                forward,
+                strike,
+                T::from_f64(expiry),
+                self.alpha,
+                T::zero(),
+                self.rho,
+                self.nu,
+            )
+            .map_err(|_| RatesError::InvalidInput("invalid Bachelier SABR volatility".into()))?;
+            bachelier_forward_cash(notional, forward, annuity, strike, vol, expiry, is_payer)
+                .ok_or_else(|| RatesError::InvalidInput("invalid Bachelier SABR cash price".into()))
         })
     }
 
@@ -373,7 +361,7 @@ impl<T: Real> CheyetteBachelierSabrSmile<T> {
                 self.normal_vol_and_strike_derivatives(forward, strike, expiry)?;
             let sqrt_t = expiry.sqrt();
             let v = sigma_n * sqrt_t;
-            if v.val() <= 1e-15 {
+            if !v.all_lanes_finite() || v.val() <= 0. {
                 return Err(RatesError::InvalidInput(
                     "degenerate zero normal volatility in Breeden-Litzenberger density".into(),
                 ));
@@ -454,6 +442,59 @@ impl<T: Real> CheyetteShortRateDensityCalibration<T> {
     }
 }
 
+// Solve P_start - P_end - K A = 0. Remove a common exponential
+// using the latest payment on the left and the earliest on the right.
+// Every remaining exponent is nonpositive as the bracket expands.
+struct SwapEquation<T> {
+    residual: T,
+    slope: T,
+    curvature: f64,
+    annuity: T,
+    log_factor: T,
+}
+
+fn swap_equation<T: Real>(bonds: &[(f64, T, T)], base_gap: T, k: T, x: T) -> SwapEquation<T> {
+    let last = bonds.len() - 1;
+    let pivot = if x.val() < 0. {
+        bonds[last].2
+    } else {
+        bonds[0].2
+    };
+    let (mut residual, mut slope, mut annuity) = (T::zero(), T::zero(), T::zero());
+    let mut curvature = 0.;
+    for (i, &(tau, base, g)) in bonds.iter().enumerate() {
+        let d = pivot - g;
+        let bond = base * (d * x).exp();
+        let cash = if i == 0 {
+            bond
+        } else {
+            annuity += bond * tau;
+            let principal = if i == last { T::one() } else { T::zero() };
+            -k.mul_add(T::from_f64(tau), principal) * bond
+        };
+        residual += cash;
+        slope += cash * d;
+        curvature += cash.val() * d.val() * d.val();
+    }
+    if k.val().abs() * bonds[last].0 < f64::EPSILON.sqrt() {
+        // Keep sub-ulp coupon rates separate from the terminal principal.
+        let dx = (bonds[last].2 - bonds[0].2) * x;
+        let change = if x.val() < 0. {
+            bonds[0].1 * dx.exp_m1()
+        } else {
+            -bonds[last].1 * (-dx).exp_m1()
+        };
+        residual = base_gap + change - k * annuity;
+    }
+    SwapEquation {
+        residual,
+        slope,
+        curvature,
+        annuity,
+        log_factor: -pivot * x,
+    }
+}
+
 /// Inverts `S(T, x_K; y_bar) = K` via Brent + `ql_ad::try_ift_lift_1d` and maps the
 /// Breeden-Litzenberger swaption density `p_S^{mkt}(T, K)` to the `T`-forward short-rate
 /// density `p_x(T, x_K) = A_0 * |S'(x_K)| / A(T, x_K) * p_S^{mkt}(T, K)`.
@@ -497,132 +538,102 @@ pub fn calibrate_cheyette_short_rate_density<T: Real, C: YieldTermStructure<T>>(
             None => model.baseline_total_variance(expiry)?,
         };
 
-        let m = swap_times.len() - 1;
-        let p_t0 = curve.discount_factor(swap_times[0]);
-        let g_t0 = b_factor_ad(mu_eff, (swap_times[0] - expiry).max(0.0));
-        let mut taus = Vec::with_capacity(m);
-        let mut p_dates = Vec::with_capacity(m);
-        let mut g_dates = Vec::with_capacity(m);
+        use crate::sv_cheyette_swaption_cms::swap_discount;
+        let mut bonds = Vec::with_capacity(swap_times.len());
         let mut a0 = T::zero();
-        for j in 0..m {
-            let tau = swap_times[j + 1] - swap_times[j];
-            let pj = curve.discount_factor(swap_times[j + 1]);
-            let gj = b_factor_ad(mu_eff, swap_times[j + 1] - expiry);
-            a0 += pj * tau;
-            taus.push(tau);
-            p_dates.push(pj);
-            g_dates.push(gj);
+        let mut prev = swap_times[0];
+        let mut scale = 0_f64;
+        for &t in swap_times {
+            let tau = t - prev;
+            let df = swap_discount(curve, t)?;
+            let g = b_factor_ad(mu_eff, (t - expiry).max(0.));
+            a0 += df * tau;
+            scale = scale.max(df.val());
+            bonds.push((tau, df, g));
+            prev = t;
         }
-        if !a0.all_lanes_finite() || a0.val() <= 1e-14 {
+        let last = bonds.len() - 1;
+        if !a0.all_lanes_finite() || a0.val() <= 0. {
             return Err(RatesError::InvalidInput(
-                "non-positive initial swap annuity".into(),
+                "invalid initial swap annuity".into(),
             ));
         }
-        let p_tm = p_dates[m - 1];
-        let s0 = (p_t0 - p_tm) / a0;
-
-        let base_0 = p_t0 * (-g_t0 * g_t0 * y_bar * 0.5).exp();
-        let base_j: Vec<T> = (0..m)
-            .map(|j| p_dates[j] * (-g_dates[j] * g_dates[j] * y_bar * 0.5).exp())
+        let (_, start_df, start_g) = bonds[0];
+        let (_, end_df, end_g) = bonds[last];
+        let log_growth =
+            ql_curves::log_discount_ratio(curve, swap_times[0], start_df, swap_times[last], end_df);
+        let floating = if log_growth.val().abs() < f64::EPSILON.sqrt() {
+            end_df * log_growth.exp_m1()
+        } else {
+            start_df - end_df
+        };
+        let s0 = floating / a0;
+        for (_, df, g) in &mut bonds {
+            *df = (*df / scale) * (-*g * *g * y_bar * 0.5).exp();
+        }
+        let log_base = log_growth + (end_g - start_g) * (end_g + start_g) * (y_bar * 0.5);
+        let base_gap = if log_base.val().abs() < f64::EPSILON.sqrt() {
+            bonds[last].1 * log_base.exp_m1()
+        } else {
+            bonds[0].1 - bonds[last].1
+        };
+        let primal: Vec<_> = bonds
+            .iter()
+            .map(|&(tau, b, g)| (tau, b.val(), g.val()))
             .collect();
-
-        let eval_swap_and_slope = |x: T| -> (T, T, T) {
-            let b0 = base_0 * (-g_t0 * x).exp();
-            let db0 = -g_t0 * b0;
-            let mut ann = T::zero();
-            let mut dann = T::zero();
-            let mut bm = T::zero();
-            let mut dbm = T::zero();
-            for j in 0..m {
-                let bj = base_j[j] * (-g_dates[j] * x).exp();
-                let dbj = -g_dates[j] * bj;
-                ann += bj * taus[j];
-                dann += dbj * taus[j];
-                if j + 1 == m {
-                    bm = bj;
-                    dbm = dbj;
-                }
-            }
-            let flt = b0 - bm;
-            let dflt = db0 - dbm;
-            let swap_rate = flt / ann;
-            let slope = (dflt * ann - flt * dann) / (ann * ann);
-            (swap_rate, slope, ann)
-        };
-
-        let base_0_val = base_0.val();
-        let g_t0_val = g_t0.val();
-        let base_j_val: Vec<f64> = base_j.iter().map(|b| b.val()).collect();
-        let g_dates_val: Vec<f64> = g_dates.iter().map(|g| g.val()).collect();
-
-        let eval_scalar = |x: f64| -> f64 {
-            let b0 = base_0_val * (-g_t0_val * x).exp();
-            let mut ann = 0.0;
-            let mut bm = 0.0;
-            for j in 0..m {
-                let bj = base_j_val[j] * (-g_dates_val[j] * x).exp();
-                ann += bj * taus[j];
-                if j + 1 == m {
-                    bm = bj;
-                }
-            }
-            (b0 - bm) / ann
-        };
-
-        let eval_second_deriv_scalar = |x_star: f64| -> f64 {
-            let x2 = Dual2::<1>::variable(x_star, 0);
-            let b0 = Dual2::from_value(base_0_val) * (-x2 * g_t0_val).exp();
-            let mut ann = Dual2::<1>::zero();
-            let mut bm = Dual2::<1>::zero();
-            for j in 0..m {
-                let bj = Dual2::from_value(base_j_val[j]) * (-x2 * g_dates_val[j]).exp();
-                ann += bj * taus[j];
-                if j + 1 == m {
-                    bm = bj;
-                }
-            }
-            ((b0 - bm) / ann).d2[0][0]
-        };
-
-        let min_tau_max = -1.0 / taus.iter().copied().fold(1e-12_f64, f64::max);
+        // As x tends to negative infinity the terminal bond dominates.
+        let lower_rate = -1. / bonds[last].0;
         let mut nodes = Vec::with_capacity(strikes.len());
         for &k in strikes {
-            if k.val() <= min_tau_max + 1e-8 {
+            if k.val() <= lower_rate {
                 return Err(RatesError::InvalidInput(
-                    "strike below swap rate lower asymptote -1/tau_max".into(),
+                    "strike at or below the swap rate lower asymptote".into(),
                 ));
             }
-            let k0 = k.val();
-            let mut lo = -0.25_f64;
-            let mut hi = 0.25_f64;
-            while eval_scalar(lo) > k0 && lo > -32.0 {
-                lo *= 2.0;
+            let residual = |x| swap_equation(&primal, base_gap.val(), k.val(), x).residual;
+            let (mut lo, mut hi) = (-0.25_f64, 0.25_f64);
+            while lo.is_finite() && residual(lo) > 0. {
+                lo *= 2.;
             }
-            while eval_scalar(hi) < k0 && hi < 32.0 {
-                hi *= 2.0;
+            while hi.is_finite() && residual(hi) < 0. {
+                hi *= 2.;
             }
-            let x_star = brent_solve(|x| eval_scalar(x) - k0, lo, hi, 1e-13, 200).map_err(|e| {
+            let x_star = brent_solve(residual, lo, hi, 1e-13, 200).map_err(|e| {
                 RatesError::InvalidInput(format!("Cheyette swap-rate inversion failed: {e}"))
             })?;
-
-            let (_, fx_at_star, _) = eval_swap_and_slope(T::from_f64(x_star));
-            let fxx_at_star = eval_second_deriv_scalar(x_star);
+            let at_root = swap_equation(&bonds, base_gap, k, T::from_f64(x_star));
             let x_lifted = try_ift_lift_1d(
                 x_star,
-                |x| eval_swap_and_slope(x).0 - k,
-                fx_at_star,
-                fxx_at_star,
+                |_| at_root.residual,
+                at_root.slope,
+                at_root.curvature,
             )
             .map_err(|e| RatesError::InvalidInput(format!("Cheyette IFT lift failed: {e}")))?;
 
-            let (_, slope_x, defl_ann) = eval_swap_and_slope(x_lifted);
-            if !defl_ann.all_lanes_finite() || defl_ann.val() <= 1e-15 || slope_x.val() <= 1e-15 {
+            let state = swap_equation(&bonds, base_gap, k, x_lifted);
+            // At a par root the derivative of the residual is A times S'.
+            let slope_x = state.slope / state.annuity;
+            let defl_ann = crate::sv_cheyette::affine_bond_value(
+                T::one(),
+                state.annuity * scale,
+                state.log_factor,
+            );
+            if !defl_ann.all_lanes_finite()
+                || defl_ann.val() <= 0.
+                || !slope_x.all_lanes_finite()
+                || slope_x.val() <= 0.
+            {
                 return Err(RatesError::InvalidInput(
                     "singular swap-rate Jacobian or deflated annuity at inverted state".into(),
                 ));
             }
             let p_s_mkt = market_smile.breeden_litzenberger_density(s0, k, expiry)?;
-            let p_x = a0 * (slope_x.abs() / defl_ann) * p_s_mkt;
+            let p_x = ql_math::scaled_math::mul_ratio(slope_x * p_s_mkt, a0, defl_ann);
+            if !p_x.all_lanes_finite() {
+                return Err(RatesError::InvalidInput(
+                    "non-finite short-rate density".into(),
+                ));
+            }
             nodes.push(CheyetteDensityNode {
                 strike: k,
                 state_x: x_lifted,
@@ -758,32 +769,46 @@ impl<T: Real> RandomizedHullWhite<T> {
             .unwrap_or_else(T::zero)
     }
 
+    fn intervals(&self, t: f64) -> impl Iterator<Item = (f64, T)> {
+        self.sigma_pillars
+            .iter()
+            .copied()
+            .chain(self.sigma_pillars.last().map(|&(_, sigma)| (t, sigma)))
+            .scan(0., move |start, (end, sigma)| {
+                if *start >= t {
+                    return None;
+                }
+                let stop = t.min(end);
+                let dt = stop - *start;
+                *start = stop;
+                Some((dt, sigma))
+            })
+    }
+
     /// Exact branch short-rate variance `Var_0(r_n(t)) = int_0^t exp(-2*theta_n*(t-s)) sigma_x^2(s) ds`.
     pub fn branch_short_rate_variance(&self, theta_n: T, t: f64) -> T {
-        if t <= 0.0 {
-            return T::zero();
-        }
-        let mut var = T::zero();
-        let mut prev_t = 0.0;
-        for &(pillar_t, sigma) in &self.sigma_pillars {
-            if prev_t >= t {
-                break;
+        self.intervals(t).fold(T::zero(), |var, (dt, sigma)| {
+            let decay = (-theta_n * (2. * dt)).exp();
+            var * decay + sigma * sigma * b_factor_ad(theta_n * 2., dt)
+        })
+    }
+
+    // Work in standard deviations to preserve the right vega of a zero
+    // pillar and positive widths whose squares round to zero.
+    fn branch_std_dev(&self, theta: T, t: f64) -> T {
+        self.intervals(t).fold(T::zero(), |sd, (dt, sigma)| {
+            let step = sigma * b_factor_ad(theta * 2., dt).sqrt();
+            if sd.val() == 0. && !sd.has_nonzero_derivative_lanes() {
+                step
+            } else {
+                let carried = sd * (-theta * dt).exp();
+                if step.val() == 0. && !step.has_nonzero_derivative_lanes() {
+                    carried
+                } else {
+                    hypot(carried, step)
+                }
             }
-            let seg_end = t.min(pillar_t);
-            let dt = seg_end - prev_t;
-            if dt > 0.0 {
-                let decay = (-theta_n * (2.0 * dt)).exp();
-                var = var * decay + sigma * sigma * b_factor_ad(theta_n * 2.0, dt);
-            }
-            prev_t = seg_end;
-        }
-        if prev_t < t {
-            let dt = t - prev_t;
-            let sigma_last = self.sigma_pillars.last().unwrap().1;
-            let decay = (-theta_n * (2.0 * dt)).exp();
-            var = var * decay + sigma_last * sigma_last * b_factor_ad(theta_n * 2.0, dt);
-        }
-        var
+        })
     }
 }
 
@@ -818,8 +843,8 @@ impl<T: Real> SwaptionSmileStripSpec<T> {
     }
 }
 
-/// Prices a strike strip of European swaptions under `RandomizedHullWhite`, lifting each
-/// branch's Jamshidian exercise root `x_n^*` in one step via `ql_ad::try_ift_lift_1d`.
+/// Prices each mixture branch by exchanging the coupon bond against the
+/// start bond. The shared Gaussian solver also handles negative coupons.
 pub fn price_rhw_swaption_strip<T: Real, C: YieldTermStructure<T>>(
     model: &RandomizedHullWhite<T>,
     curve: &C,
@@ -828,7 +853,6 @@ pub fn price_rhw_swaption_strip<T: Real, C: YieldTermStructure<T>>(
     TapeScope::rollback_on_err(|| {
         spec.validate()?;
         let branches = model.quadrature_branches()?;
-        let m = spec.swap_times.len() - 1;
         let taus: Vec<f64> = spec.swap_times.windows(2).map(|w| w[1] - w[0]).collect();
         let max_tau = taus.iter().copied().fold(1e-12_f64, f64::max);
         if spec
@@ -841,134 +865,151 @@ pub fn price_rhw_swaption_strip<T: Real, C: YieldTermStructure<T>>(
             ));
         }
 
-        let p0_t0 = curve.discount_factor(spec.swap_times[0]);
-        let p0_dates: Vec<T> = spec.swap_times[1..]
-            .iter()
-            .map(|&tj| curve.discount_factor(tj))
-            .collect();
-        let omega_sign = if spec.is_payer { 1.0 } else { -1.0 };
-
         let mut totals = vec![T::zero(); spec.strikes.len()];
-        for (w_n, theta_n) in branches {
-            let var_x = model.branch_short_rate_variance(theta_n, spec.expiry);
-            let b0 = b_factor_ad(theta_n, (spec.swap_times[0] - spec.expiry).max(0.0));
-            let bj_vec: Vec<T> = spec.swap_times[1..]
-                .iter()
-                .map(|&tj| b_factor_ad(theta_n, tj - spec.expiry))
-                .collect();
-            let dbj_vec: Vec<T> = bj_vec.iter().map(|&bj| bj - b0).collect();
-
-            if var_x.val() <= 1e-18 {
-                for (s_idx, &strike) in spec.strikes.iter().enumerate() {
-                    let mut pv = p0_t0;
-                    for j in 0..m {
-                        let cj = if j + 1 == m {
-                            T::one() + strike * taus[j]
-                        } else {
-                            strike * taus[j]
-                        };
-                        pv -= cj * p0_dates[j];
-                    }
-                    let intrinsic = (pv * omega_sign).max_val(T::zero());
-                    totals[s_idx] += spec.notional * intrinsic * w_n;
-                }
-                continue;
-            }
-
-            let sig_x = var_x.sqrt();
-            // Relative discount bond factors at x = 0 divided by P_n(T_e, T_0; 0).
-            let base_rel: Vec<T> = (0..m)
-                .map(|j| {
-                    (p0_dates[j] / p0_t0) * (-(bj_vec[j] * bj_vec[j] - b0 * b0) * var_x * 0.5).exp()
-                })
-                .collect();
-            let dbj_val: Vec<f64> = dbj_vec.iter().map(|b| b.val()).collect();
-            let base_rel_val: Vec<f64> = base_rel.iter().map(|b| b.val()).collect();
-
-            for (s_idx, &strike) in spec.strikes.iter().enumerate() {
-                let coeffs: Vec<T> = (0..m)
-                    .map(|j| {
-                        if j + 1 == m {
-                            T::one() + strike * taus[j]
-                        } else {
-                            strike * taus[j]
-                        }
-                    })
-                    .collect();
-                let weights_ad: Vec<T> = (0..m).map(|j| coeffs[j] * base_rel[j]).collect();
-                let weights_val: Vec<f64> =
-                    (0..m).map(|j| coeffs[j].val() * base_rel_val[j]).collect();
-
-                let f_scalar = |x: f64| -> f64 {
-                    let mut s = -1.0;
-                    for j in 0..m {
-                        s += weights_val[j] * (-dbj_val[j] * x).exp();
-                    }
-                    s
-                };
-                let mut lo = -0.25_f64;
-                let mut hi = 0.25_f64;
-                while f_scalar(lo) < 0.0 && lo > -40.0 {
-                    lo *= 2.0;
-                }
-                while f_scalar(hi) > 0.0 && hi < 40.0 {
-                    hi *= 2.0;
-                }
-                let mut x_star = brent_solve(f_scalar, lo, hi, 1e-13, 200).map_err(|e| {
-                    RatesError::InvalidInput(format!("rHW Jamshidian Brent solve failed: {e}"))
-                })?;
-                // One scalar Newton polish step brings the primal residual to machine epsilon.
-                {
-                    let mut fv = -1.0;
-                    let mut dfv = 0.0;
-                    for j in 0..m {
-                        let term = weights_val[j] * (-dbj_val[j] * x_star).exp();
-                        fv += term;
-                        dfv -= dbj_val[j] * term;
-                    }
-                    if dfv.abs() > 1e-15 {
-                        x_star -= fv / dfv;
-                    }
-                }
-
-                let mut fx_ad = T::zero();
-                let mut fxx_val = 0.0;
-                let x_star_t = T::from_f64(x_star);
-                for j in 0..m {
-                    let term = weights_ad[j] * (-dbj_vec[j] * x_star_t).exp();
-                    fx_ad -= dbj_vec[j] * term;
-                    fxx_val += term.val() * dbj_val[j] * dbj_val[j];
-                }
-
-                let x_star_lifted = try_ift_lift_1d(
-                    x_star,
-                    |x| {
-                        let mut r = -T::one();
-                        for j in 0..m {
-                            r += weights_ad[j] * (-dbj_vec[j] * x).exp();
-                        }
-                        r
+        for (weight, theta) in branches {
+            let sd = model.branch_std_dev(theta, spec.expiry);
+            for (total, &strike) in totals.iter_mut().zip(&spec.strikes) {
+                let pv = price_fixed_swaption(
+                    curve,
+                    spec.swap_times[0],
+                    &spec.swap_times[1..],
+                    &taus,
+                    strike,
+                    spec.is_payer,
+                    |start, end| {
+                        sd * (-theta * (start - spec.expiry).max(0.)).exp()
+                            * b_factor_ad(theta, end - start)
                     },
-                    fx_ad,
-                    fxx_val,
                 )
-                .map_err(|e| {
-                    RatesError::InvalidInput(format!("rHW Jamshidian IFT lift failed: {e}"))
-                })?;
-
-                let z_star = x_star_lifted / sig_x;
-                let mut branch_pv = p0_t0 * (-(z_star + b0 * sig_x) * omega_sign).norm_cdf();
-                for j in 0..m {
-                    branch_pv -= coeffs[j]
-                        * p0_dates[j]
-                        * (-(z_star + bj_vec[j] * sig_x) * omega_sign).norm_cdf();
-                }
-                totals[s_idx] += spec.notional * branch_pv * (omega_sign * w_n);
+                .map_err(|e| RatesError::InvalidInput(format!("rHW bond exchange failed: {e}")))?;
+                *total += spec.notional * pv * weight;
             }
         }
-
+        if totals.iter().any(|v| !v.all_lanes_finite() || v.val() < 0.) {
+            return Err(RatesError::InvalidInput("invalid rHW cash price".into()));
+        }
         Ok(totals)
     })
+}
+
+// The public drift and the Heun steps use the same discounted Gaussian
+// marginals. Cache their normalizers once per time step.
+struct RhwMarginal<T> {
+    variance: T,
+    sd: T,
+    log_weight: T,
+}
+
+struct RhwPosterior<T> {
+    marginals: Vec<RhwMarginal<T>>,
+    max_sd: T,
+}
+
+impl<T: Real> RhwPosterior<T> {
+    fn new(
+        model: &RandomizedHullWhite<T>,
+        branches: &[(f64, T)],
+        t: f64,
+    ) -> Result<Self, RatesError> {
+        let mut marginals = Vec::<RhwMarginal<T>>::with_capacity(branches.len());
+        let mut max_sd = T::zero();
+        for &(w, theta) in branches {
+            let mut variance = model.branch_short_rate_variance(theta, t);
+            let sd = if variance.val().is_normal() {
+                variance.sqrt()
+            } else {
+                let sd = model.branch_std_dev(theta, t);
+                variance = sd * sd;
+                sd
+            };
+            if !variance.all_lanes_finite()
+                || !sd.all_lanes_finite()
+                || marginals.first().is_some_and(|first| {
+                    (variance.val() == 0.) != (first.variance.val() == 0.)
+                        || (sd.val() == 0.) != (first.sd.val() == 0.)
+                })
+            {
+                return Err(RatesError::InvalidInput(
+                    "invalid rHW branch variances".into(),
+                ));
+            }
+            max_sd = max_sd.max_val(sd);
+            let log_weight = T::from_f64(w.ln())
+                - if sd.val() == 0. {
+                    T::zero()
+                } else if (1e-50..1e50).contains(&variance.val()) {
+                    variance.ln() * 0.5
+                } else {
+                    ql_math::scaled_math::log_ratio(sd, T::one())
+                };
+            marginals.push(RhwMarginal {
+                variance,
+                sd,
+                log_weight,
+            });
+        }
+        Ok(Self { marginals, max_sd })
+    }
+
+    fn drift(
+        &self,
+        branches: &[(f64, T)],
+        x: T,
+        mut drift: T,
+        weights: &mut [T],
+    ) -> Result<T, RatesError> {
+        // Until volatility starts all branches have their prior weights.
+        let prior = self.max_sd.val() == 0.;
+        let mut total = T::zero();
+        if !prior {
+            let mut peak = f64::NEG_INFINITY;
+            let tail = x.val().abs() > 100. * self.max_sd.val();
+            for (m, g) in self.marginals.iter().zip(weights.iter_mut()) {
+                // In the tail subtract the widest Gaussian's quadratic
+                // exponent before squaring, preserving ties and prior odds.
+                let z = x.val() / m.sd.val();
+                let gap = if tail {
+                    (self.max_sd.val() - m.sd.val()) / self.max_sd.val()
+                } else {
+                    1.
+                };
+                *g = if gap > 0. && gap * z * z > 4096. {
+                    T::from_f64(f64::NEG_INFINITY)
+                } else if tail && z.abs() > 1e150 {
+                    m.log_weight
+                } else if !tail && (1e-50..1e50).contains(&m.variance.val()) {
+                    m.log_weight - x * x / (m.variance * 2.)
+                } else {
+                    use ql_math::scaled_math::mul_ratio;
+                    let z = mul_ratio(x, T::one(), m.sd);
+                    let fac = if tail {
+                        let d = mul_ratio(self.max_sd - m.sd, T::one(), self.max_sd);
+                        d * (T::from_f64(2.) - d)
+                    } else {
+                        T::one()
+                    };
+                    m.log_weight - fac * z * z * 0.5
+                };
+                peak = peak.max(g.val());
+            }
+            for w in weights.iter_mut() {
+                *w = (*w - peak).exp();
+                total += *w;
+            }
+        }
+        for ((m, &(w, theta)), lambda) in self.marginals.iter().zip(branches).zip(weights) {
+            *lambda = if prior {
+                T::from_f64(w)
+            } else {
+                *lambda / total
+            };
+            drift += (m.variance - theta * x) * *lambda;
+        }
+        if !drift.all_lanes_finite() {
+            return Err(RatesError::InvalidInput("non-finite rHW drift".into()));
+        }
+        Ok(drift)
+    }
 }
 
 /// Evaluates the discounted-marginal Fokker-Planck posterior weights `Lambda_n(t, y)`
@@ -992,56 +1033,16 @@ pub fn rhw_fokker_planck_drift<T: Real, C: YieldTermStructure<T>>(
             ));
         }
         let branches = model.quadrature_branches()?;
-        let f0_t = curve.instantaneous_forward(t);
-        let x_centered = short_rate_y - f0_t;
-
-        if t <= 1e-12 {
-            let mut drift = df0_dt;
-            let mut weights = Vec::with_capacity(branches.len());
-            for &(w_n, theta_n) in &branches {
-                let wt = T::from_f64(w_n);
-                drift -= theta_n * x_centered * wt;
-                weights.push(wt);
-            }
-            return Ok((drift, weights));
+        let posterior = RhwPosterior::new(model, &branches, t)?;
+        if t > 0. && posterior.max_sd.val() == 0. {
+            return Err(RatesError::InvalidInput(
+                "degenerate zero branch variance in rhw_fokker_planck_drift".into(),
+            ));
         }
-
-        let mut gammas = Vec::with_capacity(branches.len());
-        let mut vars = Vec::with_capacity(branches.len());
-        for &(w_n, theta_n) in &branches {
-            let v_n = model.branch_short_rate_variance(theta_n, t);
-            if v_n.val() <= 1e-20 {
-                return Err(RatesError::InvalidInput(
-                    "degenerate zero branch variance in rhw_fokker_planck_drift".into(),
-                ));
-            }
-            let gamma_n =
-                T::from_f64(w_n.ln()) - v_n.ln() * 0.5 - (x_centered * x_centered) / (v_n * 2.0);
-            gammas.push(gamma_n);
-            vars.push(v_n);
-        }
-
-        // Detached primal max shift keeps softmax invariant in value & all AD derivatives without overflow.
-        let gamma_max = gammas
-            .iter()
-            .map(|g| g.val())
-            .fold(f64::NEG_INFINITY, f64::max);
-        let mut exp_shifted = Vec::with_capacity(branches.len());
-        let mut sum_exp = T::zero();
-        for &g in &gammas {
-            let e = (g - gamma_max).exp();
-            sum_exp += e;
-            exp_shifted.push(e);
-        }
-
-        let mut drift = df0_dt;
-        let mut lambdas = Vec::with_capacity(branches.len());
-        for (idx, &(_, theta_n)) in branches.iter().enumerate() {
-            let lam_n = exp_shifted[idx] / sum_exp;
-            drift += (vars[idx] - theta_n * x_centered) * lam_n;
-            lambdas.push(lam_n);
-        }
-        Ok((drift, lambdas))
+        let x = short_rate_y - curve.instantaneous_forward(t);
+        let mut weights = vec![T::zero(); branches.len()];
+        let drift = posterior.drift(&branches, x, df0_dt, &mut weights)?;
+        Ok((drift, weights))
     })
 }
 
@@ -1100,79 +1101,25 @@ pub fn simulate_rhw_fokker_planck_mc<T: Real, C: YieldTermStructure<T>>(
         let dt = spec.expiry / n_steps as f64;
         let sqrt_dt = dt.sqrt();
 
-        // Precompute branch variances and log-weights on the time grid t_0..=t_{n_steps}.
-        let log_w: Vec<f64> = branches.iter().map(|(w, _)| w.ln()).collect();
         let thetas: Vec<T> = branches.iter().map(|(_, th)| *th).collect();
         let mut step_sigmas = Vec::with_capacity(n_steps);
-        let mut grid_vars = vec![vec![T::zero(); n_b]; grid_len];
-        let mut grid_half_ln_v = vec![vec![T::zero(); n_b]; grid_len];
+        let mut grid = Vec::with_capacity(grid_len);
+        grid.push(RhwPosterior::new(model, &branches, 0.)?);
         for step in 0..n_steps {
-            let t_mid = (step as f64 + 0.5) * dt;
-            step_sigmas.push(model.sigma_at(t_mid));
-            let t_next = (step + 1) as f64 * dt;
-            for b in 0..n_b {
-                let v = model.branch_short_rate_variance(thetas[b], t_next);
-                if !v.all_lanes_finite()
-                    || v.val() < 0.
-                    || (b > 0 && (v.val() == 0.) != (grid_vars[step + 1][0].val() == 0.))
-                {
-                    return Err(RatesError::InvalidInput(
-                        "invalid rHW branch variances".into(),
-                    ));
-                }
-                if v.val() > 0. {
-                    grid_half_ln_v[step + 1][b] = v.ln() * 0.5;
-                }
-                grid_vars[step + 1][b] = v;
-            }
+            step_sigmas.push(model.sigma_at((step as f64 + 0.5) * dt));
+            grid.push(RhwPosterior::new(model, &branches, (step + 1) as f64 * dt)?);
         }
-
-        let centered_drift_and_lambdas = |step_idx: usize, x: T, out_lam: &mut [T]| -> T {
-            // Until the first positive variance all branches retain their prior weight.
-            if grid_vars[step_idx][0].val() == 0.0 {
-                let mut mu_x = T::zero();
-                for b in 0..n_b {
-                    let lam = T::from_f64(branches[b].0);
-                    out_lam[b] = lam;
-                    mu_x -= thetas[b] * x * lam;
-                    if step_idx > 0 {
-                        mu_x += grid_vars[step_idx][b] * lam;
-                    }
-                }
-                return mu_x;
-            }
-            let mut gamma_max = f64::NEG_INFINITY;
-            for b in 0..n_b {
-                let v = grid_vars[step_idx][b];
-                let g = T::from_f64(log_w[b]) - grid_half_ln_v[step_idx][b] - (x * x) / (v * 2.0);
-                if g.val() > gamma_max {
-                    gamma_max = g.val();
-                }
-                out_lam[b] = g;
-            }
-            let mut sum_exp = T::zero();
-            for lam in out_lam.iter_mut() {
-                let e = (*lam - gamma_max).exp();
-                *lam = e;
-                sum_exp += e;
-            }
-            let mut mu_x = T::zero();
-            for b in 0..n_b {
-                let lam = out_lam[b] / sum_exp;
-                out_lam[b] = lam;
-                mu_x += (grid_vars[step_idx][b] - thetas[b] * x) * lam;
-            }
-            mu_x
-        };
-
-        let p0_te = curve.discount_factor(spec.expiry);
+        let centered_drift_and_lambdas =
+            |step: usize, x, out: &mut [T]| grid[step].drift(&branches, x, T::zero(), out);
+        use crate::sv_cheyette_swaption_cms::swap_discount;
+        let p0_te = swap_discount(curve, spec.expiry)?;
         let m = spec.swap_times.len() - 1;
         let taus: Vec<f64> = spec.swap_times.windows(2).map(|w| w[1] - w[0]).collect();
-        let p_ratio_0 = curve.discount_factor(spec.swap_times[0]) / p0_te;
-        let p_ratios: Vec<T> = spec.swap_times[1..]
+        let p_ratio_0 = swap_discount(curve, spec.swap_times[0])? / p0_te;
+        let p_ratios = spec.swap_times[1..]
             .iter()
-            .map(|&tj| curve.discount_factor(tj) / p0_te)
-            .collect();
+            .map(|&tj| Ok(swap_discount(curve, tj)? / p0_te))
+            .collect::<Result<Vec<T>, RatesError>>()?;
 
         let b0_branch: Vec<T> = thetas
             .iter()
@@ -1189,13 +1136,13 @@ pub fn simulate_rhw_fokker_planck_mc<T: Real, C: YieldTermStructure<T>>(
             .collect();
         let base_0_branch: Vec<T> = (0..n_b)
             .map(|b| {
-                let v_te = grid_vars[n_steps][b];
+                let v_te = grid[n_steps].marginals[b].variance;
                 p_ratio_0 * (-b0_branch[b] * b0_branch[b] * v_te * 0.5).exp()
             })
             .collect();
         let base_j_branch: Vec<Vec<T>> = (0..n_b)
             .map(|b| {
-                let v_te = grid_vars[n_steps][b];
+                let v_te = grid[n_steps].marginals[b].variance;
                 (0..m)
                     .map(|j| p_ratios[j] * (-bj_branch[b][j] * bj_branch[b][j] * v_te * 0.5).exp())
                     .collect()
@@ -1223,14 +1170,14 @@ pub fn simulate_rhw_fokker_planck_mc<T: Real, C: YieldTermStructure<T>>(
                 for (step, &sig_step) in step_sigmas.iter().enumerate() {
                     let z = rng.normal4(pair_idx as u64, step as u32)[0] * sign;
                     let dw = sig_step * (sqrt_dt * z);
-                    let drift0 = centered_drift_and_lambdas(step, x, &mut lam_buf);
+                    let drift0 = centered_drift_and_lambdas(step, x, &mut lam_buf)?;
                     let x_pred = x + drift0 * dt + dw;
-                    let drift1 = centered_drift_and_lambdas(step + 1, x_pred, &mut lam_buf);
+                    let drift1 = centered_drift_and_lambdas(step + 1, x_pred, &mut lam_buf)?;
                     let x_next = x + (drift0 + drift1) * (0.5 * dt) + dw;
                     int_x += (x + x_next) * (0.5 * dt);
                     x = x_next;
                 }
-                let _ = centered_drift_and_lambdas(n_steps, x, &mut lam_buf);
+                centered_drift_and_lambdas(n_steps, x, &mut lam_buf)?;
                 let discount_te = p0_te * (-int_x).exp();
                 zcb_sum += discount_te;
                 zcb_stats.push(discount_te.val()).map_err(sample_error)?;
@@ -1310,37 +1257,16 @@ impl RhwCoterminalSmileQuote {
         normal_vol: f64,
         is_payer: bool,
     ) -> Result<Self, RatesError> {
-        if !notional.is_finite()
-            || notional <= 0.0
-            || !expiry.is_finite()
-            || expiry <= 0.0
-            || swap_times.len() < 2
-            || swap_times.windows(2).any(|w| w[1] <= w[0])
-            || swap_times[0] < expiry - 1e-12
-            || !strike.is_finite()
-            || !normal_vol.is_finite()
-            || normal_vol < 0.0
-        {
-            return Err(RatesError::InvalidInput(
-                "invalid inputs in RhwCoterminalSmileQuote::from_bachelier_vol".into(),
-            ));
-        }
-        let mut ann = 0.0;
-        for w in swap_times.windows(2) {
-            ann += (w[1] - w[0]) * curve.discount_factor(w[1]);
-        }
-        let s0 = (curve.discount_factor(swap_times[0])
-            - curve.discount_factor(*swap_times.last().unwrap()))
-            / ann;
-        let market_price =
-            notional * ann * bachelier_price(s0, strike, normal_vol, expiry, 1.0, is_payer);
+        let q = crate::SvCheyetteSmileQuote::from_bachelier_vol(
+            curve, notional, expiry, swap_times, strike, normal_vol, 1., is_payer,
+        )?;
         Ok(Self {
             notional,
             expiry,
-            swap_times,
+            swap_times: q.swap_times,
             strike,
-            market_price,
-            weight: 1.0,
+            market_price: q.market_price,
+            weight: q.weight,
             is_payer,
         })
     }
@@ -1382,56 +1308,55 @@ pub struct CalibratedRhw {
     pub sensitivity: IftSystemSensitivity,
 }
 
-/// Wrapper lifting a `f64` discount curve into any constant AD scalar `T: Real`.
-struct ConstantCurveRef<'a, C: YieldTermStructure<f64>>(&'a C);
-
-impl<T: Real, C: YieldTermStructure<f64>> YieldTermStructure<T> for ConstantCurveRef<'_, C> {
-    fn reference_date(&self) -> ql_time::Date {
-        self.0.reference_date()
-    }
-    fn discount_factor(&self, t: f64) -> T {
-        T::from_f64(self.0.discount_factor(t))
-    }
-    fn zero_rate(&self, t: f64) -> T {
-        T::from_f64(self.0.zero_rate(t))
-    }
-    fn instantaneous_forward(&self, t: f64) -> T {
-        T::from_f64(self.0.instantaneous_forward(t))
+fn rhw_model<S: Real>(
+    pillar_times: &[f64],
+    cfg: &RhwCalibrationConfig,
+    params: &[S],
+) -> RandomizedHullWhite<S> {
+    RandomizedHullWhite {
+        a_hat: params[0],
+        b_hat: params[1],
+        theta_min: cfg.theta_min,
+        sigma_pillars: pillar_times
+            .iter()
+            .copied()
+            .zip(params[2..].iter().copied())
+            .collect(),
+        n_quad: cfg.n_quad,
     }
 }
 
 fn eval_rhw_quotes<S: Real, C: YieldTermStructure<f64>>(
     curve: &C,
-    pillar_times: &[f64],
+    model: &RandomizedHullWhite<S>,
     quotes: &[RhwCoterminalSmileQuote],
-    cfg: &RhwCalibrationConfig,
-    params: &[S],
+    groups: &[Vec<usize>],
 ) -> Result<Vec<S>, RatesError> {
-    let pillars: Vec<(f64, S)> = pillar_times
-        .iter()
-        .enumerate()
-        .map(|(k, &t)| (t, params[2 + k]))
-        .collect();
-    let rhw = RandomizedHullWhite {
-        a_hat: params[0],
-        b_hat: params[1],
-        theta_min: cfg.theta_min,
-        sigma_pillars: pillars,
-        n_quad: cfg.n_quad,
+    let curve = PrimalCurveRef {
+        curve,
+        _marker: std::marker::PhantomData::<f64>,
     };
-    let ad_curve = ConstantCurveRef(curve);
-    let mut out = Vec::with_capacity(quotes.len());
-    for q in quotes {
+    let mut prices = vec![S::zero(); quotes.len()];
+    for group in groups {
+        let q = &quotes[group[0]];
         let strip = SwaptionSmileStripSpec {
             notional: S::from_f64(q.notional),
             expiry: q.expiry,
             swap_times: q.swap_times.clone(),
-            strikes: vec![S::from_f64(q.strike)],
+            strikes: group
+                .iter()
+                .map(|&i| S::from_f64(quotes[i].strike))
+                .collect(),
             is_payer: q.is_payer,
         };
-        out.push(price_rhw_swaption_strip(&rhw, &ad_curve, &strip)?[0]);
+        for (&i, pv) in group
+            .iter()
+            .zip(price_rhw_swaption_strip(model, &curve, &strip)?)
+        {
+            prices[i] = pv;
+        }
     }
-    Ok(out)
+    Ok(prices)
 }
 
 /// Calibrates `(a_hat, b_hat, sigma_1..sigma_E)` of `RandomizedHullWhite` to co-terminal
@@ -1485,10 +1410,12 @@ pub fn calibrate_rhw_coterminal_smiles<C: YieldTermStructure<f64>>(
             || !q.expiry.is_finite()
             || q.expiry <= 0.0
             || q.swap_times.len() < 2
+            || q.swap_times.iter().any(|t| !t.is_finite())
             || q.swap_times.windows(2).any(|w| w[1] <= w[0])
             || q.swap_times[0] < q.expiry - 1e-12
             || !q.strike.is_finite()
             || !q.market_price.is_finite()
+            || q.market_price < 0.
             || !q.weight.is_finite()
             || q.weight <= 0.0
     }) {
@@ -1496,6 +1423,26 @@ pub fn calibrate_rhw_coterminal_smiles<C: YieldTermStructure<f64>>(
             "invalid quote in calibrate_rhw_coterminal_smiles".into(),
         ));
     }
+
+    // Batch strikes once, then scatter prices back to the caller's row order.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, q) in quotes.iter().enumerate() {
+        if let Some(group) = groups.iter_mut().find(|g| {
+            let a = &quotes[g[0]];
+            a.expiry == q.expiry
+                && a.is_payer == q.is_payer
+                && a.notional == q.notional
+                && a.swap_times == q.swap_times
+        }) {
+            group.push(i);
+        } else {
+            groups.push(vec![i]);
+        }
+    }
+    let calibration = Calibration::new(
+        quotes.iter().map(|q| (q.market_price, q.weight)),
+        RatesError::InvalidInput,
+    );
 
     // Log-bijection theta_k = floor_k + exp(u_k) keeps LM strictly inside the positive
     // orthant with non-vanishing gradient across all trial steps.
@@ -1521,134 +1468,50 @@ pub fn calibrate_rhw_coterminal_smiles<C: YieldTermStructure<f64>>(
     for &sig in &cfg.initial_sigmas {
         init_vec.push((sig - floor_for(2)).max(1e-6).ln());
     }
-    let x0 = DVector::from_vec(init_vec);
-
-    let sol_raw = levenberg_marquardt(
-        x0,
-        |x| {
-            let mut r_vec = DVector::zeros(m_quotes);
-            let mut j_mat = DMatrix::zeros(m_quotes, p_dim);
-            for chunk_start in (0..p_dim).step_by(8) {
-                let chunk_len = (p_dim - chunk_start).min(8);
-                let params: Vec<Dual<8>> = (0..p_dim)
-                    .map(|idx| {
-                        let d = if idx >= chunk_start && idx < chunk_start + chunk_len {
-                            Dual::<8>::variable(x[idx], idx - chunk_start)
-                        } else {
-                            Dual::<8>::from_value(x[idx])
-                        };
-                        map_param(d, idx)
-                    })
+    let raw = calibration
+        .solve(
+            init_vec,
+            |u| {
+                let params: Vec<_> = u
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &x)| map_param(x, i))
                     .collect();
-                match eval_rhw_quotes(curve, pillar_times, quotes, cfg, &params) {
-                    Ok(pvs) => {
-                        for i in 0..m_quotes {
-                            if chunk_start == 0 {
-                                r_vec[i] = quotes[i].weight * (pvs[i].val - quotes[i].market_price);
-                            }
-                            for c in 0..chunk_len {
-                                j_mat[(i, chunk_start + c)] = quotes[i].weight * pvs[i].d[c];
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        r_vec.fill(f64::NAN);
-                        break;
-                    }
-                }
-            }
-            (r_vec, j_mat)
-        },
-        cfg.tol,
-        cfg.max_iter,
-    )
-    .map_err(|e| RatesError::InvalidInput(format!("rHW LM calibration failed: {e}")))?;
-
-    // Map converged log-coordinates directly to physical model parameters
-    // and evaluate exact 2nd-order optimality derivatives wrt physical parameters theta.
-    let phys_from_u = |u: f64, idx: usize| u.clamp(-28.0, 8.0).exp() + floor_for(idx);
-    let a_star = phys_from_u(sol_raw[0], 0);
-    let b_star = phys_from_u(sol_raw[1], 1);
-    let sig_stars: Vec<f64> = (0..pillar_times.len())
-        .map(|k| phys_from_u(sol_raw[2 + k], 2 + k))
+                eval_rhw_quotes(
+                    curve,
+                    &rhw_model(pillar_times, cfg, &params),
+                    quotes,
+                    &groups,
+                )
+            },
+            cfg.tol,
+            cfg.max_iter,
+        )
+        .map_err(|e| RatesError::InvalidInput(format!("rHW LM calibration failed: {e}")))?;
+    let theta = raw
+        .iter()
+        .enumerate()
+        .map(|(i, &u)| u.clamp(-28., 8.).exp() + floor_for(i))
         .collect();
-    let mut theta_star = Vec::with_capacity(p_dim);
-    theta_star.push(a_star);
-    theta_star.push(b_star);
-    theta_star.extend_from_slice(&sig_stars);
-
-    let eval_dual2_pair = |a_idx: usize, b_idx: usize| -> Result<Vec<Dual2<2>>, RatesError> {
-        let params: Vec<Dual2<2>> = (0..p_dim)
-            .map(|idx| {
-                if idx == a_idx {
-                    Dual2::<2>::variable(theta_star[idx], 0)
-                } else if idx == b_idx {
-                    Dual2::<2>::variable(theta_star[idx], 1)
-                } else {
-                    Dual2::<2>::from_value(theta_star[idx])
-                }
-            })
-            .collect();
-        eval_rhw_quotes(curve, pillar_times, quotes, cfg, &params)
-    };
-
-    let mut residuals = vec![0.0; m_quotes];
-    let mut j_phys = vec![0.0; m_quotes * p_dim];
-    let mut d2_v = vec![0.0; m_quotes * p_dim * p_dim];
-    for a in 0..p_dim {
-        let diag_pvs = eval_dual2_pair(a, a)?;
-        for i in 0..m_quotes {
-            if a == 0 {
-                residuals[i] = quotes[i].weight * (diag_pvs[i].val - quotes[i].market_price);
-            }
-            j_phys[i * p_dim + a] = quotes[i].weight * diag_pvs[i].d1[0];
-            d2_v[(i * p_dim + a) * p_dim + a] = quotes[i].weight * diag_pvs[i].d2[0][0];
-        }
-        for b in (a + 1)..p_dim {
-            let pair_pvs = eval_dual2_pair(a, b)?;
-            for i in 0..m_quotes {
-                let h_ab = quotes[i].weight * pair_pvs[i].d2[0][1];
-                d2_v[(i * p_dim + a) * p_dim + b] = h_ab;
-                d2_v[(i * p_dim + b) * p_dim + a] = h_ab;
-            }
-        }
-    }
-
-    // Optimality system G(theta, q) = J(theta)^T r(theta, q) = 0, with q_i = market_price_i:
-    // dG_a / dtheta_b = sum_i (J_{i,a} J_{i,b} + r_i * d^2 r_i / (dtheta_a dtheta_b))
-    // dG_a / dq_i     = -w_i * J_{i,a}.
-    let mut h_opt = vec![0.0; p_dim * p_dim];
-    let mut j_q = vec![0.0; p_dim * m_quotes];
-    for a in 0..p_dim {
-        for i in 0..m_quotes {
-            j_q[a * m_quotes + i] = -quotes[i].weight * j_phys[i * p_dim + a];
-        }
-        for b in 0..p_dim {
-            let mut acc = 0.0;
-            for i in 0..m_quotes {
-                acc += j_phys[i * p_dim + a] * j_phys[i * p_dim + b]
-                    + residuals[i] * d2_v[(i * p_dim + a) * p_dim + b];
-            }
-            h_opt[a * p_dim + b] = acc;
-        }
-    }
-    let sensitivity = IftSystemSensitivity::from_matrices(&h_opt, p_dim, p_dim, &j_q, m_quotes);
-    let sq_sum: f64 = residuals.iter().map(|r| r * r).sum();
-    let rmse = (sq_sum / m_quotes as f64).sqrt();
-
-    let model = RandomizedHullWhite {
-        a_hat: a_star,
-        b_hat: b_star,
-        theta_min: cfg.theta_min,
-        sigma_pillars: pillar_times.iter().copied().zip(sig_stars).collect(),
-        n_quad: cfg.n_quad,
-    };
-
+    let fit = calibration.polish::<4>(
+        theta,
+        cfg.tol,
+        |v| {
+            v.iter()
+                .enumerate()
+                .all(|(i, &x)| x.is_finite() && x > floor_for(i))
+        },
+        |p| eval_rhw_quotes(curve, &rhw_model(pillar_times, cfg, p), quotes, &groups),
+        |p| eval_rhw_quotes(curve, &rhw_model(pillar_times, cfg, p), quotes, &groups),
+    )?;
+    let model = rhw_model(pillar_times, cfg, &fit.theta);
+    let prices = eval_rhw_quotes(curve, &model, quotes, &groups)?;
+    let (residuals, rmse, _) = calibration.diagnostics(&prices)?;
     Ok(CalibratedRhw {
         model,
         rmse,
         residuals,
-        sensitivity,
+        sensitivity: fit.sensitivity,
     })
 }
 
@@ -1666,6 +1529,17 @@ pub struct AffineRiccatiExponent<T: Real = f64> {
     pub b_im: T,
 }
 
+// Log(P(t,S)/P(t,U)) minus the initial curve's log growth. Integrating
+// B(u+s) = B(u) + exp(-a*u) B(s) avoids subtracting two long-horizon
+// integrated variances when the interval S to U is short.
+fn gaussian_state_growth<T: Real>(a: T, sigma: T, x: T, t: f64, start: f64, end: f64) -> T {
+    let b0 = b_factor_ad(a, start - t);
+    let db = (-a * (start - t)).exp() * b_factor_ad(a, end - start);
+    let sb = sigma * b_factor_ad(a, t);
+    let variance = sigma * b_factor_ad(a * 2., t) * sigma;
+    db * (x + (sb * sb + (b0 * 2. + db) * variance) * 0.5)
+}
+
 /// Complex affine Riccati interface for shifted short-rate processes `r_t = varphi(t) + X_t`
 /// calibrated identically to any initial `YieldTermStructure<T>`.
 pub trait AffineShortRateProcess<T: Real>: Send + Sync {
@@ -1677,6 +1551,13 @@ pub trait AffineShortRateProcess<T: Real>: Send + Sync {
 
     /// Unshifted state `X_t` at `valuation_t` (equals `initial_state()` when `valuation_t == 0`).
     fn state_at(&self, valuation_t: f64) -> T;
+
+    /// Optional Gaussian Ornstein-Uhlenbeck reversion and volatility.
+    /// Other affine processes use the Riccati contour.
+    #[doc(hidden)]
+    fn gaussian_ou_parameters(&self) -> Option<(T, T)> {
+        None
+    }
 
     /// Evaluates `(A^X(q, p; tau), B^X(q, p; tau))` in `C x C` such that
     /// `E[exp(-q * int_0^tau X_v dv + p * X_tau) | X_0 = x] = exp(A^X + B^X * x)`
@@ -1699,16 +1580,31 @@ pub trait AffineShortRateProcess<T: Real>: Send + Sync {
     ) -> Result<T, RatesError> {
         TapeScope::rollback_on_err(|| {
             self.validate()?;
-            if !t.is_finite() || !maturity_u.is_finite() || t < 0.0 || maturity_u < t - 1e-12 {
+            if !t.is_finite() || !maturity_u.is_finite() || t < 0.0 || maturity_u < t {
                 return Err(RatesError::InvalidInput(
                     "invalid bond dates in AffineShortRateProcess::zero_coupon_bond".into(),
                 ));
             }
-            if (maturity_u - t).abs() <= 1e-14 {
+            if maturity_u == t {
                 return Ok(T::one());
+            }
+            use crate::sv_cheyette_swaption_cms::swap_discount;
+            let pm_t = swap_discount(curve, t)?;
+            let pm_u = swap_discount(curve, maturity_u)?;
+            let matched = |exponent| {
+                crate::sv_cheyette::affine_bond(pm_t, pm_u, exponent).ok_or_else(|| {
+                    RatesError::InvalidInput("unrepresentable affine discount".into())
+                })
+            };
+            if t == 0. {
+                return matched(T::zero());
             }
             let x0 = self.initial_state();
             let xt = self.state_at(t);
+            if let Some((a, sigma)) = self.gaussian_ou_parameters() {
+                let x = xt - x0 * (-a * t).exp();
+                return matched(-gaussian_state_growth(a, sigma, x, t, t, maturity_u));
+            }
             let exp_u = self.unshifted_riccati_exponent(
                 T::one(),
                 T::zero(),
@@ -1725,11 +1621,10 @@ pub trait AffineShortRateProcess<T: Real>: Send + Sync {
                 T::zero(),
                 maturity_u - t,
             )?;
-            let pm_t = curve.discount_factor(t);
-            let pm_u = curve.discount_factor(maturity_u);
-            let phi_tu =
-                (pm_t / pm_u).ln() + (exp_u.a_re - exp_t.a_re) + (exp_u.b_re - exp_t.b_re) * x0;
-            Ok((-phi_tu + exp_tau.a_re + exp_tau.b_re * xt).exp())
+            matched(
+                exp_tau.a_re - exp_u.a_re + exp_t.a_re + exp_tau.b_re * xt
+                    - (exp_u.b_re - exp_t.b_re) * x0,
+            )
         })
     }
 }
@@ -1791,6 +1686,10 @@ impl<T: Real> AffineShortRateProcess<T> for GaussianHullWhiteProcess<T> {
         } else {
             self.current_x
         }
+    }
+
+    fn gaussian_ou_parameters(&self) -> Option<(T, T)> {
+        Some((self.a, self.sigma))
     }
 
     fn unshifted_riccati_exponent(
@@ -2057,8 +1956,13 @@ pub enum AffineRfrOptionKind {
 }
 
 /// Prices a strike strip of forward-looking, backward-looking (pre-accrual `t <= S` and
-/// in-accrual `S < t <= T`), and term-basis RFR caplets/floorlets via strike-shared
-/// `ExpSinh` quadrature along the damped contour `z = 0.5 - i * lambda`.
+/// in-accrual `S < t <= T`), and term-basis RFR caplets/floorlets. Gaussian
+/// processes use the exact bond option. Other processes share one damped
+/// `ExpSinh` quadrature across strikes.
+///
+/// After S, supply the known gross fixing for forward-looking options,
+/// or gross compounding through t for backward-looking and term-basis
+/// options. In this last period the term-basis strike includes the fixing.
 #[allow(clippy::too_many_arguments)]
 pub fn price_affine_rfr_caplet_strip<
     T: Real,
@@ -2082,7 +1986,7 @@ pub fn price_affine_rfr_caplet_strip<
             || valuation_t < 0.0
             || start_s < 0.0
             || end_t <= start_s
-            || valuation_t > end_t + 1e-12
+            || valuation_t > end_t
         {
             return Err(RatesError::InvalidInput(
                 "invalid dates in price_affine_rfr_caplet_strip (require 0 <= t <= T and S < T)"
@@ -2095,24 +1999,13 @@ pub fn price_affine_rfr_caplet_strip<
             ));
         }
         let tau = end_t - start_s;
-        if strikes.iter().any(|k| 1.0 + tau * k.val() <= 1e-10) {
+        let extended = |k: T| k.mul_add(T::from_f64(tau), T::one());
+        if strikes.iter().any(|&k| {
+            let gross = k.val().mul_add(tau, 1.);
+            !gross.is_finite() || gross <= 0.
+        }) {
             return Err(RatesError::InvalidInput(
-                "extended strike K_tilde = 1 + (T - S)*K must be strictly positive".into(),
-            ));
-        }
-
-        let in_accrual = valuation_t > start_s + 1e-14;
-        if in_accrual
-            && matches!(
-                kind,
-                AffineRfrOptionKind::ForwardLookingCaplet
-                    | AffineRfrOptionKind::ForwardLookingFloorlet
-                    | AffineRfrOptionKind::TermBasisCaplet
-            )
-            && accrued_compound.is_none()
-        {
-            return Err(RatesError::InvalidInput(
-                "accrued_compound is required when valuation_t > start_s".into(),
+                "extended strike K_tilde = 1 + (T - S)*K must be finite and positive".into(),
             ));
         }
         if let Some(acc) = accrued_compound
@@ -2123,6 +2016,110 @@ pub fn price_affine_rfr_caplet_strip<
             ));
         }
 
+        let checked = |prices: Vec<T>| {
+            if prices.iter().all(Real::all_lanes_finite) {
+                Ok(prices)
+            } else {
+                Err(RatesError::InvalidInput(
+                    "non-finite affine optionlet value".into(),
+                ))
+            }
+        };
+        let forward = matches!(
+            kind,
+            AffineRfrOptionKind::ForwardLookingCaplet | AffineRfrOptionKind::ForwardLookingFloorlet
+        );
+        let is_cap = !matches!(
+            kind,
+            AffineRfrOptionKind::ForwardLookingFloorlet
+                | AffineRfrOptionKind::BackwardLookingFloorlet
+        );
+        let p_t_end = model.zero_coupon_bond(curve, valuation_t, end_t)?;
+        let in_accrual = valuation_t > start_s;
+        let level = if in_accrual {
+            let observed = accrued_compound.ok_or_else(|| {
+                RatesError::InvalidInput(
+                    "accrued_compound is required when valuation_t > start_s".into(),
+                )
+            })?;
+            if forward || valuation_t == end_t {
+                return checked(
+                    strikes
+                        .iter()
+                        .map(|&k| {
+                            let diff = (observed - T::one()) - k * tau;
+                            p_t_end * (if is_cap { diff } else { -diff }).max_val(T::zero())
+                        })
+                        .collect(),
+                );
+            }
+            observed
+        } else {
+            model.zero_coupon_bond(curve, valuation_t, start_s)?
+        };
+        let dt_pre = (start_s - valuation_t).max(0.);
+        let basis = !in_accrual && kind == AffineRfrOptionKind::TermBasisCaplet;
+        let gaussian = model.gaussian_ou_parameters();
+        let deviation = if forward && dt_pre == 0. {
+            Some(T::zero())
+        } else {
+            gaussian.map(|(a, sigma)| {
+                use crate::rfr::{RfrRateType, hw_accrual_deviation};
+                let rate_type = if forward {
+                    RfrRateType::ForwardLooking
+                } else {
+                    RfrRateType::BackwardLooking
+                };
+                // The pre-reset term-basis payoff removes the common random
+                // S-to-T bond. Its only shock is compounding during accrual.
+                let span = end_t - valuation_t.max(start_s);
+                hw_accrual_deviation(a, sigma, if basis { 0. } else { dt_pre }, span, rate_type)
+            })
+        };
+        if let Some(sd) = deviation {
+            let strike_df = if basis { level } else { p_t_end };
+            let log_growth = if basis
+                || (level.val() - strike_df.val()).abs() > f64::EPSILON.sqrt() * strike_df.val()
+            {
+                None
+            } else if valuation_t == 0. {
+                Some(ql_curves::log_discount_ratio(
+                    curve, start_s, level, end_t, p_t_end,
+                ))
+            } else if let Some((a, sigma)) = gaussian {
+                let t = valuation_t;
+                let start = t.max(start_s);
+                let initial = ql_curves::log_discount_ratio(
+                    curve,
+                    start,
+                    curve.discount_factor(start),
+                    end_t,
+                    curve.discount_factor(end_t),
+                );
+                let x = model.state_at(t) - model.initial_state() * (-a * t).exp();
+                let realized = if in_accrual { level.ln() } else { T::zero() };
+                Some(realized + initial + gaussian_state_growth(a, sigma, x, t, start, end_t))
+            } else {
+                None
+            };
+            return checked(
+                strikes
+                    .iter()
+                    .map(|&k| {
+                        crate::rfr::hw_optionlet_pv(
+                            level,
+                            strike_df,
+                            k * tau,
+                            log_growth,
+                            sd,
+                            T::one(),
+                            is_cap,
+                        )
+                    })
+                    .collect(),
+            );
+        }
+
         let x0 = model.initial_state();
         let xt = model.state_at(valuation_t);
         let real_bond_exp = |h: f64| -> Result<(T, T), RatesError> {
@@ -2131,68 +2128,18 @@ pub fn price_affine_rfr_caplet_strip<
             Ok((exp_h.a_re, exp_h.b_re))
         };
         let shift_integral = |u1: f64, u2: f64| -> Result<T, RatesError> {
-            if (u2 - u1).abs() <= 1e-14 {
+            if u1 == u2 {
                 return Ok(T::zero());
             }
             let (a1, b1) = real_bond_exp(u1)?;
             let (a2, b2) = real_bond_exp(u2)?;
             let pm1 = curve.discount_factor(u1);
             let pm2 = curve.discount_factor(u2);
-            Ok((pm1 / pm2).ln() + (a2 - a1) + (b2 - b1) * x0)
+            Ok(ql_math::scaled_math::log_ratio(pm1, pm2) + (a2 - a1) + (b2 - b1) * x0)
         };
 
-        let p_t_end = model.zero_coupon_bond(curve, valuation_t.min(end_t), end_t)?;
-
-        // In-accrual deterministic payoff for forward-looking options already fixed at S.
-        if in_accrual
-            && matches!(
-                kind,
-                AffineRfrOptionKind::ForwardLookingCaplet
-                    | AffineRfrOptionKind::ForwardLookingFloorlet
-            )
-        {
-            let gross_fixed = accrued_compound.unwrap();
-            return Ok(strikes
-                .iter()
-                .map(|&k| {
-                    let k_tilde = T::one() + k * tau;
-                    let intrinsic = if kind == AffineRfrOptionKind::ForwardLookingCaplet {
-                        (gross_fixed - k_tilde).max_val(T::zero())
-                    } else {
-                        (k_tilde - gross_fixed).max_val(T::zero())
-                    };
-                    p_t_end * intrinsic
-                })
-                .collect());
-        }
-
         if in_accrual {
-            let a_st = accrued_compound.ok_or_else(|| {
-                RatesError::InvalidInput(
-                "accrued_compound = Some(A_{S,t}) required for in-accrual valuation_t > start_s"
-                    .into(),
-            )
-            })?;
-            let rem = (end_t - valuation_t).max(0.0);
-            if rem <= 1e-13 {
-                return Ok(strikes
-                    .iter()
-                    .map(|&k| {
-                        let k_tilde = T::one() + k * tau;
-                        match kind {
-                            AffineRfrOptionKind::BackwardLookingCaplet
-                            | AffineRfrOptionKind::TermBasisCaplet => {
-                                (a_st - k_tilde).max_val(T::zero())
-                            }
-                            AffineRfrOptionKind::BackwardLookingFloorlet => {
-                                (k_tilde - a_st).max_val(T::zero())
-                            }
-                            _ => T::zero(),
-                        }
-                    })
-                    .collect());
-            }
-
+            let rem = end_t - valuation_t;
             let phi_t_end = shift_integral(valuation_t, end_t)?;
             let eval_psi_in = |z_re: T, z_im: T| -> Result<Cplx<T>, RatesError> {
                 let z = Cplx::new(z_re, z_im);
@@ -2204,58 +2151,27 @@ pub fn price_affine_rfr_caplet_strip<
                 Ok(expo.exp())
             };
 
-            let eff_strikes: Vec<T> = strikes
-                .iter()
-                .map(|&k| (T::one() + k * tau) / a_st)
-                .collect();
-            let g_vals =
-                evaluate_damped_expsinh_strip(T::one(), p_t_end, &eff_strikes, eval_psi_in)?;
-            return Ok(strikes
-                .iter()
-                .enumerate()
-                .map(|(idx, &k)| {
-                    let k_tilde = T::one() + k * tau;
-                    let caplet = a_st * g_vals[idx];
-                    match kind {
-                        AffineRfrOptionKind::BackwardLookingCaplet
-                        | AffineRfrOptionKind::TermBasisCaplet => caplet,
-                        AffineRfrOptionKind::BackwardLookingFloorlet => {
-                            caplet - (a_st - k_tilde * p_t_end)
+            let eff_strikes: Vec<_> = strikes.iter().map(|&k| extended(k) / level).collect();
+            let caps = evaluate_damped_expsinh_strip(T::one(), p_t_end, &eff_strikes, eval_psi_in)?;
+            return checked(
+                strikes
+                    .iter()
+                    .zip(caps)
+                    .map(|(&k, cap)| {
+                        let pv = level * cap;
+                        if is_cap {
+                            pv
+                        } else {
+                            pv - (level - extended(k) * p_t_end)
                         }
-                        _ => T::zero(),
-                    }
-                })
-                .collect());
+                    })
+                    .collect(),
+            );
         }
 
-        // Pre-accrual valuation (0 <= valuation_t <= start_s).
-        let p_t_s = model.zero_coupon_bond(curve, valuation_t, start_s)?;
         let phi_t_s = shift_integral(valuation_t, start_s)?;
         let phi_s_end = shift_integral(start_s, end_t)?;
         let (a1_st, b1_st) = real_bond_exp(tau)?;
-        let dt_pre = (start_s - valuation_t).max(0.0);
-
-        // At t == S, ForwardLookingCaplet / Floorlet is deterministic given X_S = xt.
-        if dt_pre <= 1e-13
-            && matches!(
-                kind,
-                AffineRfrOptionKind::ForwardLookingCaplet
-                    | AffineRfrOptionKind::ForwardLookingFloorlet
-            )
-        {
-            return Ok(strikes
-                .iter()
-                .map(|&k| {
-                    let k_tilde = T::one() + k * tau;
-                    if kind == AffineRfrOptionKind::ForwardLookingCaplet {
-                        (T::one() - k_tilde * p_t_end).max_val(T::zero())
-                    } else {
-                        (k_tilde * p_t_end - T::one()).max_val(T::zero())
-                    }
-                })
-                .collect());
-        }
-
         let eval_psi_pre = |z_re: T, z_im: T| -> Result<Cplx<T>, RatesError> {
             let z = Cplx::new(z_re, z_im);
             match kind {
@@ -2316,27 +2232,21 @@ pub fn price_affine_rfr_caplet_strip<
             AffineRfrOptionKind::TermBasisCaplet => eval_psi_pre(T::one(), T::zero())?.re,
             _ => p_t_end,
         };
-        let k_tildes: Vec<T> = strikes.iter().map(|&k| T::one() + k * tau).collect();
-        let caplet_strip =
-            evaluate_damped_expsinh_strip(p_t_s, psi_at_one, &k_tildes, eval_psi_pre)?;
-
-        Ok(strikes
-            .iter()
-            .enumerate()
-            .map(|(idx, &k)| {
-                let k_tilde = T::one() + k * tau;
-                let cap = caplet_strip[idx];
-                match kind {
-                    AffineRfrOptionKind::ForwardLookingCaplet
-                    | AffineRfrOptionKind::BackwardLookingCaplet
-                    | AffineRfrOptionKind::TermBasisCaplet => cap,
-                    AffineRfrOptionKind::ForwardLookingFloorlet
-                    | AffineRfrOptionKind::BackwardLookingFloorlet => {
-                        cap - (p_t_s - k_tilde * p_t_end)
+        let k_tildes: Vec<T> = strikes.iter().copied().map(extended).collect();
+        let caps = evaluate_damped_expsinh_strip(level, psi_at_one, &k_tildes, eval_psi_pre)?;
+        checked(
+            k_tildes
+                .into_iter()
+                .zip(caps)
+                .map(|(k, cap)| {
+                    if is_cap {
+                        cap
+                    } else {
+                        cap - (level - k * p_t_end)
                     }
-                }
-            })
-            .collect())
+                })
+                .collect(),
+        )
     })
 }
 

@@ -1,6 +1,6 @@
 //! Certified four-branch Basel Endgame minimax branch-and-bound search with outward-rounded
 //! [`EndgameInterval`] pruning and exact [`Dual2`] winner risk lifting.
-use ql_ad::{Dual2, Real};
+use ql_ad::Dual2;
 use ql_xva::{BaselEndgameBranch, BaselEndgameSpec, try_evaluate_basel_endgame};
 use std::fmt;
 
@@ -36,7 +36,7 @@ impl EndgameInterval {
         self.hi - self.lo
     }
     pub fn midpoint(self) -> f64 {
-        (self.lo + self.hi) * 0.5
+        self.lo.midpoint(self.hi)
     }
 }
 
@@ -60,6 +60,7 @@ pub struct BaselEndgameWinner<const Q: usize> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BaselEndgameBnbReport<const Q: usize> {
     pub winner: Option<Box<BaselEndgameWinner<Q>>>,
+    /// Number of candidate scores inspected during the search, excluding preparation.
     pub nodes_visited: usize,
     pub certified_lower: f64,
     pub certified_upper: f64,
@@ -73,14 +74,14 @@ struct IntervalTreeNode {
     start: usize,
     end: usize,
     bounds: EndgameInterval,
-    left: Option<usize>,
-    right: Option<usize>,
+    children: Option<(usize, usize)>,
 }
 
 /// Precomputed outward-rounded interval branch-and-bound tree over validated Basel Endgame candidates.
 #[derive(Clone, Debug)]
 pub struct PreparedBaselEndgamePillar1Bnb {
     spec: BaselEndgamePillar1Spec,
+    scores: Vec<f64>,
     nodes: Vec<IntervalTreeNode>,
     root: usize,
 }
@@ -96,114 +97,51 @@ impl PreparedBaselEndgamePillar1Bnb {
 
 const LEAF_BLOCK_SIZE: usize = 8;
 
-/// Outward-rounded interval enclosure `[lo, hi]` for `capital_requirement(c)` over `slice`,
-/// exploiting exact monotonicity of `0.08 * max(rwa_model, rwa_standard * clamp(floor,0,1)) +
-/// max(leverage_min * (total_exposure + pfe + max(deriv_liab - deriv_asset, 0)) - tier1, 0)`.
-fn block_capital_interval(
-    slice: &[BaselEndgameSpec<f64>],
-) -> Result<EndgameInterval, BaselEndgameBnbError> {
-    let (mut std_lo, mut std_hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut mod_lo, mut mod_hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut flr_lo, mut flr_hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut exp_lo, mut exp_hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut pfe_lo, mut pfe_hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut dl_lo, mut dl_hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut da_lo, mut da_hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut lmin_lo, mut lmin_hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut t1_lo, mut t1_hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut cap_hi = 0.0_f64;
-
-    for c in slice {
-        let eval = try_evaluate_basel_endgame(c)
-            .map_err(|_| BaselEndgameBnbError::InvalidInput("invalid candidate"))?;
-        cap_hi = cap_hi.max(eval.capital_requirement.val());
-        std_lo = std_lo.min(c.rwa_standard);
-        std_hi = std_hi.max(c.rwa_standard);
-        mod_lo = mod_lo.min(c.rwa_model);
-        mod_hi = mod_hi.max(c.rwa_model);
-        let flr = c.floor.clamp(0.0, 1.0);
-        flr_lo = flr_lo.min(flr);
-        flr_hi = flr_hi.max(flr);
-        exp_lo = exp_lo.min(c.total_exposure);
-        exp_hi = exp_hi.max(c.total_exposure);
-        pfe_lo = pfe_lo.min(c.pfe);
-        pfe_hi = pfe_hi.max(c.pfe);
-        dl_lo = dl_lo.min(c.derivative_liability);
-        dl_hi = dl_hi.max(c.derivative_liability);
-        da_lo = da_lo.min(c.derivative_asset);
-        da_hi = da_hi.max(c.derivative_asset);
-        lmin_lo = lmin_lo.min(c.leverage_min);
-        lmin_hi = lmin_hi.max(c.leverage_min);
-        t1_lo = t1_lo.min(c.tier1_capital);
-        t1_hi = t1_hi.max(c.tier1_capital);
-    }
-
-    let rwa_lo = mod_lo.max(std_lo * flr_lo);
-    let rwa_hi = mod_hi.max(std_hi * flr_hi);
-    let tot_exp_lo = exp_lo + pfe_lo + (dl_lo - da_hi).max(0.0);
-    let tot_exp_hi = exp_hi + pfe_hi + (dl_hi - da_lo).max(0.0);
-    let def_lo = (lmin_lo * tot_exp_lo - t1_hi).max(0.0);
-    let def_hi = (lmin_hi * tot_exp_hi - t1_lo).max(0.0);
-    let raw_lo = rwa_lo * 0.08 + def_lo;
-    let box_hi = rwa_hi * 0.08 + def_hi;
-    // Cap at the exact block maximum when cross-candidate outer-box products overflow
-    // while every candidate's individual `capital_requirement` is finite.
-    let raw_hi = if box_hi.is_finite() { box_hi } else { cap_hi };
-    if !raw_lo.is_finite() || !raw_hi.is_finite() {
-        return Err(BaselEndgameBnbError::InvalidInput("invalid candidate"));
-    }
-    // Outward-round by 32 ULPs so certified lower/upper bounds are mathematically sound.
-    let lo = (raw_lo * (1.0 - 32.0 * f64::EPSILON)).max(0.0);
-    let hi_scaled = raw_hi * (1.0 + 32.0 * f64::EPSILON);
-    let hi_cap_scaled = cap_hi * (1.0 + 32.0 * f64::EPSILON);
-    let hi = if hi_scaled.is_finite() {
-        hi_scaled
-    } else if hi_cap_scaled.is_finite() {
-        hi_cap_scaled
-    } else {
-        f64::MAX
-    }
-    .max(cap_hi)
-    .max(lo);
-    EndgameInterval::new(lo, hi).ok_or(BaselEndgameBnbError::InvalidInput("invalid candidate"))
+fn candidate_score(c: &BaselEndgameSpec<f64>) -> Result<f64, BaselEndgameBnbError> {
+    try_evaluate_basel_endgame(c)
+        .map(|report| report.capital_requirement)
+        .map_err(|_| BaselEndgameBnbError::InvalidInput("invalid candidate"))
 }
 
+// Preparation must validate every candidate, including dominated ones.
+// Use the actual scores to bound the block without mixing unrelated inputs.
 fn build_interval_tree(
-    cands: &[BaselEndgameSpec<f64>],
+    scores: &[f64],
     start: usize,
     end: usize,
     nodes: &mut Vec<IntervalTreeNode>,
-) -> Result<usize, BaselEndgameBnbError> {
-    if end - start <= LEAF_BLOCK_SIZE {
-        let bounds = block_capital_interval(&cands[start..end])?;
-        let id = nodes.len();
-        nodes.push(IntervalTreeNode {
-            start,
-            end,
-            bounds,
-            left: None,
-            right: None,
-        });
-        return Ok(id);
-    }
-    let mid = start + (end - start) / 2;
-    let left = build_interval_tree(cands, start, mid, nodes)?;
-    let right = build_interval_tree(cands, mid, end, nodes)?;
-    let bl = nodes[left].bounds;
-    let br = nodes[right].bounds;
-    let bounds = EndgameInterval {
-        lo: bl.lo.min(br.lo),
-        hi: bl.hi.max(br.hi),
+) -> usize {
+    let (bounds, children) = if end - start <= LEAF_BLOCK_SIZE {
+        let mut b = EndgameInterval::point(scores[start]);
+        for &v in &scores[start + 1..end] {
+            b.lo = b.lo.min(v);
+            b.hi = b.hi.max(v);
+        }
+        b.lo = b.lo.next_down().max(0.);
+        b.hi = b.hi.next_up().min(f64::MAX);
+        (b, None)
+    } else {
+        let mid = start.midpoint(end);
+        let left = build_interval_tree(scores, start, mid, nodes);
+        let right = build_interval_tree(scores, mid, end, nodes);
+        let l = nodes[left].bounds;
+        let r = nodes[right].bounds;
+        (
+            EndgameInterval {
+                lo: l.lo.min(r.lo),
+                hi: l.hi.max(r.hi),
+            },
+            Some((left, right)),
+        )
     };
     let id = nodes.len();
     nodes.push(IntervalTreeNode {
         start,
         end,
         bounds,
-        left: Some(left),
-        right: Some(right),
+        children,
     });
-    Ok(id)
+    id
 }
 
 #[inline]
@@ -283,9 +221,15 @@ pub fn prepare_basel_endgame_pillar1_bnb(
         return Err(BaselEndgameBnbError::NoFeasibleWinner);
     }
     let mut nodes = Vec::with_capacity((s.candidates.len() / LEAF_BLOCK_SIZE + 1) * 2);
-    let root = build_interval_tree(&s.candidates, 0, s.candidates.len(), &mut nodes)?;
+    let scores = s
+        .candidates
+        .iter()
+        .map(candidate_score)
+        .collect::<Result<Vec<_>, _>>()?;
+    let root = build_interval_tree(&scores, 0, scores.len(), &mut nodes);
     Ok(PreparedBaselEndgamePillar1Bnb {
         spec: s.clone(),
+        scores,
         nodes,
         root,
     })
@@ -313,8 +257,8 @@ pub fn solve_prepared_basel_endgame_pillar1_bnb<const Q: usize>(
         if node.bounds.lo > cutoff {
             continue;
         }
-        match (node.left, node.right) {
-            (Some(l_id), Some(r_id)) => {
+        match node.children {
+            Some((l_id, r_id)) => {
                 // Visit the child with the smaller lower bound first to tighten the incumbent early.
                 let l_lo = prepared.nodes[l_id].bounds.lo;
                 let r_lo = prepared.nodes[r_id].bounds.lo;
@@ -333,7 +277,7 @@ pub fn solve_prepared_basel_endgame_pillar1_bnb<const Q: usize>(
                     stack.push(r_id);
                 }
             }
-            _ => {
+            None => {
                 let len = node.end - node.start;
                 for step in 0..len {
                     let i = if s.reversed {
@@ -341,10 +285,8 @@ pub fn solve_prepared_basel_endgame_pillar1_bnb<const Q: usize>(
                     } else {
                         node.start + step
                     };
-                    let r = try_evaluate_basel_endgame(&s.candidates[i])
-                        .map_err(|_| BaselEndgameBnbError::InvalidInput("invalid candidate"))?;
                     nodes_visited += 1;
-                    let val = r.capital_requirement.val();
+                    let val = prepared.scores[i];
                     if val <= s.capital_cap && is_strictly_better(val, i, best, s.reversed) {
                         best = Some((i, val));
                     }
@@ -389,9 +331,7 @@ pub fn solve_basel_endgame_pillar1_exhaustive<const Q: usize>(
     let n = s.candidates.len();
     for step in 0..n {
         let i = if s.reversed { n - 1 - step } else { step };
-        let r = try_evaluate_basel_endgame(&s.candidates[i])
-            .map_err(|_| BaselEndgameBnbError::InvalidInput("invalid candidate"))?;
-        let val = r.capital_requirement.val();
+        let val = candidate_score(&s.candidates[i])?;
         lo = lo.min(val);
         hi = hi.max(val);
         if val <= s.capital_cap && is_strictly_better(val, i, best, s.reversed) {

@@ -277,6 +277,25 @@ fn vv_double_barrier_rolls_back_arena_tape_on_err() {
 }
 
 #[test]
+fn nested_vv_spot_risk_keeps_the_flat_barrier_curvature() {
+    use ql_ad::Jet1;
+    fn price<T: Real>(spot: T) -> [T; 2] {
+        let mut m = BASE.map(T::from_f64);
+        m[0] = spot;
+        let option = option(0.92, 1.34, 1.12, Side::Call, None);
+        let v = price_fx_vv_double_barrier(&anchors(m), option).unwrap();
+        [v.survival_probability, v.knock_out]
+    }
+    let x = BASE[0];
+    let jets = price(Jet1::<Dual<1>>::variable(Dual::variable(x, 0)));
+    let h = 1e-4;
+    let [lo, mid, hi] = [x - h, x, x + h].map(price);
+    for (i, jet) in jets.iter().enumerate() {
+        close(jet.dv.d[0], (hi[i] - 2. * mid[i] + lo[i]) / (h * h), 2e-6);
+    }
+}
+
+#[test]
 fn vv_double_barrier_exact_jet_dual2_hessian_tape_and_node_reduction() {
     use ql_ad::{Dual2, Real, TapeScope, TapeVar};
     use ql_fx::FxDoubleBarrier;
@@ -401,4 +420,119 @@ fn vv_double_barrier_exact_jet_dual2_hessian_tape_and_node_reduction() {
         "analytic jet tape ({vv_nodes} nodes) should be far smaller than 7 flat evals ({})",
         7 * one_flat_nodes
     );
+}
+
+#[test]
+fn flat_double_barrier_retains_the_remote_knock_in_and_external_touch_delta() {
+    use ql_fx::FxDoubleBarrier;
+    let a = FxVvAnchors::from_strikes(1., 1., 1., 1., [0.95, 1., 1.05], [0.1; 3]).unwrap();
+    let flat = FxDoubleBarrier {
+        side: Side::Call,
+        spot: 1.,
+        strike: 1.,
+        lower: 0.25,
+        upper: 3.,
+        time: 1.,
+        domestic_df: 1.,
+        foreign_df: 1.,
+        volatility: 0.1,
+        previously_touched: false,
+    }
+    .price()
+    .unwrap();
+    let value = price_fx_vv_double_barrier(&a, option(0.25, 3., 1., Side::Call, None)).unwrap();
+    assert!(flat.knock_in > 0. && flat.touch_cash > 0.);
+    close(value.knock_in / flat.knock_in, 1., 1e-11);
+    type J = Dual<1>;
+    let v = J::from_value;
+    let a = FxVvAnchors::from_strikes(
+        v(1.),
+        v(1.),
+        v(1.),
+        1.,
+        [0.95, 1., 1.05].map(v),
+        [v(0.1); 3],
+    )
+    .unwrap();
+    let value = price_fx_vv_double_barrier(
+        &a,
+        option(0.25, 3., 1., Side::Call, Some(J::variable(flat.vanilla, 0))),
+    )
+    .unwrap();
+    close(value.knock_in.d[0] / flat.touch_cash, 1., 1e-11);
+}
+
+#[test]
+fn both_vv_barrier_hedges_are_invariant_to_currency_units_including_outer_hessians() {
+    type J = ql_ad::Dual2<2>;
+    let c = J::from_value;
+    let evaluate = |unit: f64, double: bool| {
+        let smile = FxVvAnchors::from_strikes(
+            J::variable(1.11, 0) * unit,
+            c((-0.04_f64).exp()),
+            c((-0.015_f64).exp()),
+            1.,
+            [0.95, 1.14, 1.31].map(|k| c(k * unit)),
+            [c(0.195), J::variable(0.16, 1), c(0.15)],
+        )
+        .unwrap();
+        let k = c(1.12 * unit);
+        let h = c(1.34 * unit);
+        let value = if double {
+            price_fx_vv_double_barrier(
+                &smile,
+                FxVvDoubleBarrier {
+                    strike: k,
+                    lower: c(0.92 * unit),
+                    upper: h,
+                    side: Side::Put,
+                    already_touched: false,
+                    foreign_notional: 1.,
+                    external_vanilla: None,
+                },
+            )
+            .unwrap()
+        } else {
+            price_fx_vv_barrier(
+                &smile,
+                FxVvBarrier {
+                    strike: k,
+                    barrier: h,
+                    direction: FxBarrierDirection::Up,
+                    side: Side::Put,
+                    already_touched: false,
+                    foreign_notional: 1.,
+                    external_vanilla: None,
+                },
+            )
+            .unwrap()
+        };
+        let hedge = value.hedge.unwrap();
+        let [vega, vanna, volga] = hedge.barrier_greeks;
+        [
+            value.knock_out / unit,
+            value.knock_in / unit,
+            vega / unit,
+            vanna,
+            volga / unit,
+            hedge.weights[0],
+            hedge.weights[1],
+            hedge.weights[2],
+        ]
+    };
+    for double in [false, true] {
+        let base = evaluate(1., double);
+        for unit in [1e-230, 1e-60, 1e190] {
+            for (actual, expected) in evaluate(unit, double).into_iter().zip(base) {
+                let check = |x: f64, y: f64| close(x, y, 1e-10 * (1. + y.abs()));
+                check(actual.val, expected.val);
+                for i in 0..2 {
+                    check(actual.d1[i], expected.d1[i]);
+                    for j in 0..2 {
+                        check(actual.d2[i][j], expected.d2[i][j]);
+                    }
+                }
+            }
+        }
+    }
 }

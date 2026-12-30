@@ -332,3 +332,85 @@ fn zero_strike_put_and_ultra_deep_otm_certified_zero_vs_representable_unresolved
         Err(ql_pde::PdeError::SolverFailed(msg)) if msg == "unresolved American shout scale"
     ));
 }
+
+#[test]
+fn terminal_cum_dividend_can_leave_an_affine_american_lock() {
+    // The 80 common cash survives at expiry. With no intervening
+    // carry, any lock pays 70 plus max(X_lock, X_T). The ATM time
+    // value is greatest at opening, and X is a martingale.
+    let flat = [(360, 0.)];
+    let cash = [(d(360), 80.)];
+    let dates = [d(90), d(180)];
+    for variance in [0.04_f64, 500.] {
+        let market = market(&flat, &flat, &[(360, variance)]);
+        let option = DatedEquityOption {
+            maturity_cash: Cum,
+            ..opt(90, 10., true, &cash)
+        };
+        let slope = 2. * ql_math::norm_cdf((0.75 * variance).sqrt() * 0.5);
+        let g = cfg(201, 180);
+        for v in [
+            price(&market, &option, Available, window(180, Cum, Cum), &g),
+            price_dated_equity_shout(
+                &market,
+                &DatedEquityOption {
+                    exercise: EquityExercise::Bermudan(&dates),
+                    ..option
+                },
+                Available,
+                Cum,
+                &g,
+            ),
+        ] {
+            let v = v.unwrap();
+            close(v.price, 70. + 20. * slope, 1e-10);
+            close(v.delta, slope, 1e-11);
+            close(v.gamma, 0., 1e-10);
+        }
+    }
+}
+
+#[test]
+fn wide_american_call_stays_between_bermudan_and_optional_sampling_bound() {
+    let flat = [(360, 0.)];
+    let market = market(&flat, &flat, &[(360, 50.)]);
+    let option = opt(90, 100., true, &[]);
+    let v = price(
+        &market,
+        &option,
+        Available,
+        window(180, Cum, Cum),
+        &cfg(401, 360),
+    )
+    .unwrap();
+    // The endpoint-only Bermudan is attainable. The stock at the stop
+    // and at maturity each has expectation 100.
+    assert!(v.price >= 198.15964057 && v.price <= 200.);
+    assert!((0. ..=2.).contains(&v.delta) && v.gamma >= 0.);
+}
+
+#[test]
+fn a_strictly_itm_opening_keeps_its_affine_spot_risk() {
+    // The correction to the opening signed claim is bounded by the
+    // opposite intrinsic at the close, over 16 standard deviations away.
+    let flat = [(360, 0.)];
+    let market = market(&flat, &flat, &[(360, 0.04)]);
+    let extra = ql_math::erf((0.03_f64 / 8.).sqrt());
+    for (strike, is_call, sign) in [(0.1, true, 1.), (10., false, -1.)] {
+        let option = DatedEquityOption {
+            spot: 1.,
+            ..opt(90, strike, is_call, &[])
+        };
+        let v = price(
+            &market,
+            &option,
+            Available,
+            window(180, Ex, Ex),
+            &cfg(201, 180),
+        )
+        .unwrap();
+        close(v.price, (1. - strike).abs() + extra, 1e-12);
+        close(v.delta, sign + extra, 1e-11);
+        close(v.gamma, 0., 1e-10);
+    }
+}

@@ -1,5 +1,15 @@
+use crate::apo_moments::{in_units, vol_unit};
+use crate::schwartz_smith::{
+    GemanGibsonSchwartzSpec, GibsonSchwartz2F, SchwartzSmith2F, YieldLoading, carried_price,
+    evaluate_geman_gibson_schwartz_commodity_futures,
+};
 use ql_ad::{Dual, Real, TapeScope, TapeVar};
-use ql_math::{norm_cdf, norm_pdf};
+use ql_math::norm_cdf;
+use ql_math::ou_moments::{
+    decay_moment2, decay_ratio, exponential_b, integrate_loadings, integrated_b_product,
+    integrated_decay_square, mean_reverting_weights, projected_std_dev,
+};
+use ql_vol::black76_price;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -17,10 +27,45 @@ pub struct SeasonalParams<T: Real> {
 }
 impl<T: Real> SeasonalParams<T> {
     pub fn factor(&self, t: T) -> T {
-        let two_pi_t = T::from_f64(2.0 * std::f64::consts::PI) * t;
-        let c = two_pi_t.cos();
-        let s = two_pi_t.sin();
+        // Preserve the clock derivative while avoiding phase loss over
+        // repeated seasons. Keep the existing nonfinite-angle guard.
+        let tau = std::f64::consts::TAU;
+        let phase = if (tau * t.val()).is_finite() {
+            (t - t.val().round()) * tau
+        } else {
+            return T::from_f64(f64::NAN);
+        };
+        let c = phase.cos();
+        let s = phase.sin();
         self.a1 * c + self.b1 * s + self.a2 * (c * c - s * s) + self.b2 * (s * c * 2.0)
+    }
+
+    // (factor(t) - factor(0)) / t with both derivatives regular at zero.
+    fn annual_change(&self, t: T) -> T {
+        let tau = std::f64::consts::TAU;
+        let x = t * tau;
+        if x.val().abs() > 0.125 {
+            return (self.factor(t) - (self.a1 + self.a2)) / t;
+        }
+        let sinc = |z: T| {
+            ql_math::ou_moments::lift_maclaurin(
+                z * z,
+                &[
+                    1.,
+                    -1. / 6.,
+                    1. / 120.,
+                    -1. / 5040.,
+                    1. / 362880.,
+                    -1. / 39916800.,
+                    1. / 6227020800.,
+                ],
+            )
+        };
+        let s = sinc(x);
+        let half = sinc(x * 0.5);
+        ((self.b1 + self.b2 * x.cos() * 2.) * s
+            - x * (self.a1 * half * half * 0.5 + self.a2 * s * s * 2.))
+            * tau
     }
 }
 
@@ -119,50 +164,52 @@ impl<T: Real> CommodityFuturesCurve<T> {
         Self::try_from_pillars(times, &market_futures[..n], seasonal)
             .expect("valid strictly increasing futures pillars")
     }
-    pub fn futures_price(&self, t: T) -> T {
-        if !t.all_lanes_finite() {
-            return T::from_f64(f64::NAN);
-        }
-        let finite_or_nan = |x: T| {
-            if x.all_lanes_finite() {
-                x
-            } else {
-                T::from_f64(f64::NAN)
-            }
-        };
+    // When annualizing, center the log level and divide time differences
+    // by the tenor before applying the slope.
+    fn base_log(&self, t: T, anchor: Option<T>) -> T {
         let n = self.times.len().min(self.log_base_forwards.len());
-        if n == 0 {
-            return finite_or_nan(self.seasonal.factor(t).exp());
-        }
         let times = &self.times[..n];
-        let forwards = &self.log_base_forwards[..n];
-        if times.windows(2).any(|w| w[1].val() <= w[0].val()) {
+        if !t.all_lanes_finite() || times.windows(2).any(|w| w[1].val() <= w[0].val()) {
             return T::from_f64(f64::NAN);
         }
-        if t.val() <= times[0].val() {
-            return finite_or_nan((forwards[0] + self.seasonal.factor(t)).exp());
+        let i = times
+            .partition_point(|x| x.val() <= t.val())
+            .saturating_sub(1);
+        let base = if n == 0 {
+            T::zero()
+        } else {
+            self.log_base_forwards[i]
+        };
+        let level = anchor.map_or(base, |a| (base - a) / t);
+        if i + 1 >= n || t.val() <= times[0].val() {
+            return level;
         }
-        let i = if t.val() >= times[n - 1].val() {
-            n - 1
+        let start = times[i];
+        let dt = if anchor.is_none() {
+            t - start
+        } else if start.val() == 0. && !start.has_nonzero_derivative_lanes() {
+            T::one()
         } else {
-            times
-                .partition_point(|x| x.val() <= t.val())
-                .saturating_sub(1)
+            (t - start) / t
         };
-        let base = if i + 1 >= n {
-            forwards[i]
-        } else {
-            let w = (t - times[i]) / (times[i + 1] - times[i]);
-            forwards[i] + w * (forwards[i + 1] - forwards[i])
-        };
-        finite_or_nan((base + self.seasonal.factor(t)).exp())
+        level + dt / (times[i + 1] - start) * (self.log_base_forwards[i + 1] - base)
     }
-    pub fn implied_convenience_yield(&self, spot: T, rate: T, storage_cost: T, t: T) -> T {
-        if t.val().abs() < 1e-14 {
-            rate + storage_cost
+    pub fn futures_price(&self, t: T) -> T {
+        let price = (self.base_log(t, None) + self.seasonal.factor(t)).exp();
+        if price.all_lanes_finite() {
+            price
         } else {
-            rate + storage_cost - (self.futures_price(t) / spot).ln() / t
+            T::from_f64(f64::NAN)
         }
+    }
+    /// Continuous annual yield. Exactly at inception the historical
+    /// convention returns the funding and storage rates.
+    pub fn implied_convenience_yield(&self, spot: T, rate: T, storage_cost: T, t: T) -> T {
+        if t.val() == 0. {
+            return rate + storage_cost;
+        }
+        let base_spot = spot.ln() - (self.seasonal.a1 + self.seasonal.a2);
+        rate + storage_cost - self.base_log(t, Some(base_spot)) - self.seasonal.annual_change(t)
     }
 }
 
@@ -270,9 +317,11 @@ impl CalibratedCommodityCurve {
         (value, deltas)
     }
 }
-// Routledge, Seppi & Spatt (2000, JF) & Geman (2005) Competitive Storage Rational
-// Expectations Equilibrium, Stockout Boundary & Endogenous Backwardation Volatility Engine.
 
+/// Inventory scarcity scenario inspired by Routledge, Seppi & Spatt (2000).
+/// The buffer is discretionary inventory above the critical stockout threshold,
+/// floored at zero. Both inventory quantities use the same physical units.
+/// Funding, storage and the peak convenience yield are annual decimal rates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoutledgeSeppiSpattStockoutBackwardationSpec<T: Real = f64> {
     pub spot_commodity_price_s0: T,
@@ -290,56 +339,51 @@ pub struct RoutledgeSeppiSpattStockoutBackwardationReport<T: Real = f64> {
     pub inventory_cushion_above_stockout: T,
     pub endogenous_spot_volatility: T,
     pub endogenous_convenience_yield: T,
+    /// NaN because the inventory and spot shock dynamics are unspecified.
     pub spot_forward_correlation_rho: T,
     pub equilibrium_forward_price: T,
+    /// Spot less forward as a percentage of spot.
     pub backwardation_basis_pct: T,
 }
 
+/// Uses the exponential scarcity weight from
+/// [`crate::evaluate_routledge_seppi_spatt_competitive_storage_equilibrium`]
+/// with the excess buffer. The threshold is strictly positive.
 pub fn evaluate_routledge_seppi_spatt_stockout_backwardation<T: Real>(
     spec: &RoutledgeSeppiSpattStockoutBackwardationSpec<T>,
 ) -> RoutledgeSeppiSpattStockoutBackwardationReport<T> {
-    let s0 = spec.spot_commodity_price_s0.max_val(T::from_f64(1.0));
-    let inv = spec.discretionary_inventory_i.max_val(T::from_f64(0.05));
-    let i_star = spec
-        .critical_stockout_threshold_i_star
-        .max_val(T::from_f64(0.01));
-    let sig0 = spec
-        .base_abundant_volatility_sigma0
-        .max_val(T::from_f64(0.02));
-    let eta = spec.stockout_volatility_spike_eta.max_val(T::zero());
-    let cost_c = spec.interest_plus_storage_cost_rate_c;
-    let alpha = spec.convenience_scarcity_slope_alpha.max_val(T::zero());
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-
-    let raw_gap = inv - i_star;
-    let eps = T::from_f64(0.05);
-    let cushion = T::from_f64(0.5) * (raw_gap + (raw_gap * raw_gap + eps * eps).sqrt());
-
-    // Routledge-Seppi-Spatt (2000): volatility and convenience yield surge as inventory approaches I*:
-    let scarcity_kernel = (-cushion / i_star.max_val(T::from_f64(0.10))).exp();
-    let sig_spot = sig0 * (T::one() + eta * scarcity_kernel);
-
-    // Endogenous spot-forward correlation drops below 1 during stockouts because short-term spikes mean-revert:
-    let rho_sf = T::one() / (T::one() + T::from_f64(0.35) * eta * scarcity_kernel * t).sqrt();
-
-    // Routledge, Seppi & Spatt (2000) endogenous convenience yield includes timing-option variance premium:
-    let conv_y = (alpha + T::from_f64(0.5) * sig_spot * sig_spot * (T::one() - rho_sf * rho_sf))
-        * scarcity_kernel;
-    let fwd = s0 * ((cost_c - conv_y) * t).exp();
-    let back_pct = ((s0 - fwd) / s0) * T::from_f64(100.0);
-
+    let threshold = spec.critical_stockout_threshold_i_star;
+    let excess = storage_quantity(spec.discretionary_inventory_i) - threshold;
+    let cushion = if excess.val() < 0. { T::zero() } else { excess };
+    let (_, yield_rate, spot_vol) = inventory_scarcity(
+        cushion,
+        threshold,
+        spec.convenience_scarcity_slope_alpha,
+        spec.base_abundant_volatility_sigma0,
+        spec.stockout_volatility_spike_eta,
+    );
+    let spot = spec.spot_commodity_price_s0;
+    let growth = storage_growth(
+        spot,
+        spec.interest_plus_storage_cost_rate_c - yield_rate,
+        spec.maturity_years_t,
+    );
     RoutledgeSeppiSpattStockoutBackwardationReport {
         inventory_cushion_above_stockout: cushion,
-        endogenous_spot_volatility: sig_spot,
-        endogenous_convenience_yield: conv_y,
-        spot_forward_correlation_rho: rho_sf,
-        equilibrium_forward_price: fwd,
-        backwardation_basis_pct: back_pct,
+        endogenous_spot_volatility: spot_vol,
+        endogenous_convenience_yield: yield_rate,
+        spot_forward_correlation_rho: T::from_f64(f64::NAN),
+        equilibrium_forward_price: carried_price(spot, growth),
+        backwardation_basis_pct: -growth.exp_m1() * 100.,
     }
 }
+
 // Schwartz (1997, J. Finance Model 1) & Geman (2005, Ch. 3) Mean-Reverting Log-Price
 // Commodity Futures Curve, Samuelson Volatility Attenuation & Futures Option Engine.
 
+/// Schwartz (1997) Model 1, with time in years. Supply the long-run mean
+/// of log spot under the pricing measure, including the risk adjustment
+/// and Itô correction. Volatility is per square root year.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SchwartzOneFactorLogFuturesSpec<T: Real = f64> {
     pub spot_commodity_price_s0: T,
@@ -365,41 +409,46 @@ pub struct SchwartzOneFactorLogFuturesReport<T: Real = f64> {
 pub fn evaluate_schwartz_one_factor_mean_reverting_log_futures<T: Real>(
     spec: &SchwartzOneFactorLogFuturesSpec<T>,
 ) -> SchwartzOneFactorLogFuturesReport<T> {
-    let s0 = spec.spot_commodity_price_s0.max_val(T::from_f64(1.0));
-    let mu_star = spec.risk_neutral_long_run_log_price_mu_star;
-    let kap = spec.mean_reversion_speed_kappa.max_val(T::from_f64(0.02));
-    let sig = spec.spot_log_volatility_sigma.max_val(T::from_f64(0.02));
-    let te = spec.option_expiry_years_te.max_val(T::from_f64(0.05));
-    let tf = spec
-        .futures_maturity_years_tf
-        .max_val(te + T::from_f64(0.05));
-    let k = spec.option_strike_price_k.max_val(T::from_f64(1.0));
-    let r = spec.risk_free_rate_r;
-
+    let s0 = spec.spot_commodity_price_s0;
+    let mu = spec.risk_neutral_long_run_log_price_mu_star;
+    let kap = spec.mean_reversion_speed_kappa;
+    let sig = spec.spot_log_volatility_sigma.max_val(T::zero());
+    let te = spec.option_expiry_years_te.max_val(T::zero());
+    let tf = spec.futures_maturity_years_tf.max_val(te);
     let x0 = s0.ln();
-    let e_kte = (-kap * te).exp();
-    let e_ktf = (-kap * tf).exp();
-    let e_2ktf = e_ktf * e_ktf;
-
-    // Schwartz (1997, Eq. 8): ln F(0, T_f) = e^{-kappa T_f} ln S_0 + (1 - e^{-kappa T_f}) mu^* + (sigma^2 / (4 kappa))(1 - e^{-2 kappa T_f})
-    let ln_f = e_ktf * x0
-        + (T::one() - e_ktf) * mu_star
-        + (sig * sig / (T::from_f64(4.0) * kap)) * (T::one() - e_2ktf);
-    let f0 = ln_f.exp();
-
-    // Samuelson effect: instantaneous volatility of F(t, T_f) at t = T_e is sigma * exp(-kappa (T_f - T_e)):
-    let e_k_rem = (-kap * (tf - te)).exp();
-    let sam_vol = sig * e_k_rem;
-
-    // Integrated variance of ln F(T_e, T_f) over [0, T_e] (Clewlow & Strickland 2000, Eq. 2.16):
-    let var_ln_f =
-        (sig * sig / (T::from_f64(2.0) * kap)) * (e_k_rem * e_k_rem) * (T::one() - e_kte * e_kte);
-    let std_f = var_ln_f.sqrt();
-    let eff_vol = (var_ln_f / te).sqrt();
-
-    let d1 = ((f0 / k).ln() + T::from_f64(0.5) * var_ln_f) / std_f;
-    let d2 = d1 - std_f;
-    let call_val = (-r * te).exp() * (f0 * norm_cdf(d1) - k * norm_cdf(d2));
+    // Model 1 is the single OU factor with a constant log-price level.
+    let model = SchwartzSmith2F {
+        chi0: x0 - mu,
+        xi0: mu,
+        kappa: kap,
+        sigma_chi: sig,
+        mu_xi: T::zero(),
+        sigma_xi: T::zero(),
+        rho: T::zero(),
+    };
+    let half_var = model.log_futures_variance(tf, tf) * 0.5;
+    let (ln_f, f0) = if (kap.val() * tf.val()).abs() < 0.5 {
+        let carry = model.chi0 * (-kap * tf).exp_m1() + half_var;
+        (x0 + carry, carried_price(s0, carry))
+    } else {
+        let log_price = mu + model.chi0 * (-kap * tf).exp() + half_var;
+        (log_price, log_price.exp())
+    };
+    let sam_vol = carried_price(sig, -kap * (tf - te));
+    let eff_vol = if kap.val() * te.val() > 1e100 {
+        sam_vol / (kap.sqrt() * te.sqrt()) * std::f64::consts::FRAC_1_SQRT_2
+    } else {
+        sam_vol * decay_ratio(kap * te * 2.).sqrt()
+    };
+    let var_ln_f = model.log_futures_variance(te, tf);
+    let call_val = black76_price(
+        f0,
+        spec.option_strike_price_k,
+        eff_vol,
+        te,
+        (-spec.risk_free_rate_r * te).exp(),
+        true,
+    );
 
     SchwartzOneFactorLogFuturesReport {
         exact_log_futures_price: ln_f,
@@ -410,10 +459,72 @@ pub fn evaluate_schwartz_one_factor_mean_reverting_log_futures<T: Real>(
         futures_call_option_price: call_val,
     }
 }
-// Working (1949, AER, "The Theory of Price of Storage"), Brennan (1958, AER) & Pirrong (2012,
-// Commodity Price Dynamics: A Structural Approach, Ch. 2-3) Working Storage Supply Curve,
-// Stockout Convenience Yield Hyperbola & Contango-to-Backwardation Regime Engine.
 
+// These scenario reports have no error channel. Keep invalid quantities out
+// of the affected fields without flooring small valid inputs or active zeros.
+fn storage_quantity<T: Real>(value: T) -> T {
+    if value.val() >= 0. && value.all_lanes_finite() {
+        value
+    } else {
+        T::from_f64(f64::NAN)
+    }
+}
+
+fn positive_quote<T: Real>(value: T) -> T {
+    if value.val() > 0. && value.all_lanes_finite() {
+        value
+    } else {
+        T::from_f64(f64::NAN)
+    }
+}
+
+// Exact summation retains an arbitrarily small carry when any two terms offset.
+fn net_storage_rate<T: Real>(rate: T, cost: T, income: T) -> T {
+    let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+    T::sum_products(&[(one, [rate]), (one, [cost]), (-one, [income])])
+}
+
+// Shared inventory scenario. The volatility multiplier affects risk only.
+pub(super) fn inventory_scarcity<T: Real>(
+    buffer: T,
+    threshold: T,
+    peak_yield: T,
+    base_vol: T,
+    amplification: T,
+) -> (T, T, T) {
+    let log_weight = if threshold.val() > 0. && threshold.all_lanes_finite() {
+        -storage_quantity(buffer) / threshold
+    } else {
+        T::from_f64(f64::NAN)
+    };
+    let weight = log_weight.exp();
+    let weighted = |size| {
+        let amount = storage_quantity(size);
+        if log_weight.val() < -700. {
+            carried_price(amount, log_weight)
+        } else {
+            amount * weight
+        }
+    };
+    let spot_vol = storage_quantity(base_vol) * (T::one() + weighted(amplification));
+    (weight, weighted(peak_yield), spot_vol)
+}
+
+pub(super) fn storage_growth<T: Real>(spot: T, carry: T, years: T) -> T {
+    if spot.val() > 0. && spot.all_lanes_finite() && carry.all_lanes_finite() {
+        carry * storage_quantity(years)
+    } else {
+        T::from_f64(f64::NAN)
+    }
+}
+
+/// Working–Brennan storage scenario with continuous annual rates. The
+/// convenience yield is `alpha / buffer^gamma`. For the inventory difference
+/// `d = I - I_min`, use the smooth buffer `0.02 + (d + hypot(d, 0.01))/2`.
+///
+/// Storage scenarios require positive spot, nonnegative inventory, years,
+/// physical costs, volatilities and curve parameters. Financing can be signed.
+/// Invalid inputs produce NaN in the affected outputs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WorkingBrennanStorageConvenienceYieldSpec<T: Real = f64> {
     pub spot_price_s0: T,
@@ -430,46 +541,57 @@ pub struct WorkingBrennanStorageConvenienceYieldSpec<T: Real = f64> {
 pub struct WorkingBrennanStorageConvenienceYieldReport<T: Real = f64> {
     pub implied_convenience_yield_y: T,
     pub net_cost_of_carry_rate_b: T,
+    /// Derivative of the annual net carry rate with respect to inventory.
     pub working_marginal_price_of_storage_slope: T,
     pub equilibrium_futures_price: T,
+    /// Simple annualized return in percentage points, 100 times carry at zero maturity.
     pub annualized_futures_basis_pct: T,
+    /// Inventory where net carry vanishes. NaN without a unique finite nonnegative root.
     pub critical_backwardation_inventory_threshold: T,
 }
 
 pub fn evaluate_working_brennan_storage_convenience_yield_curve<T: Real>(
     spec: &WorkingBrennanStorageConvenienceYieldSpec<T>,
 ) -> WorkingBrennanStorageConvenienceYieldReport<T> {
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
-    let inv = spec
-        .inventory_to_consumption_ratio_i
-        .max_val(T::from_f64(0.01));
-    let inv_min = spec
-        .minimum_pipeline_inventory_i_min
-        .max_val(T::from_f64(0.005));
-    let alpha = spec
-        .convenience_yield_convexity_alpha
-        .max_val(T::from_f64(1e-4));
-    let gamma = spec
-        .stockout_steepness_exponent_gamma
-        .max_val(T::from_f64(0.10));
-    let u = spec.physical_storage_cost_rate_u.max_val(T::zero());
-    let r = spec.risk_free_rate_r;
-    let t = spec.futures_maturity_years_t.max_val(T::from_f64(0.05));
+    let s0 = spec.spot_price_s0;
+    let inv = storage_quantity(spec.inventory_to_consumption_ratio_i);
+    let inv_min = storage_quantity(spec.minimum_pipeline_inventory_i_min);
+    let alpha = storage_quantity(spec.convenience_yield_convexity_alpha);
+    let gamma = storage_quantity(spec.stockout_steepness_exponent_gamma);
+    let cost = storage_quantity(spec.physical_storage_cost_rate_u);
+    let gross = spec.risk_free_rate_r + cost;
 
     let diff = inv - inv_min;
-    let rad = (diff * diff + T::from_f64(1e-4)).sqrt();
-    let excess_buf = T::from_f64(0.5) * (rad + diff) + T::from_f64(0.02);
+    let rad = projected_std_dev(diff, T::from_f64(1e-4));
+    let offset = T::from_f64(0.02);
+    let quarter_width_sq = T::from_f64(0.000025);
+    let positive = if diff.val() < 0. {
+        quarter_width_sq / (rad * 0.5 - diff * 0.5)
+    } else {
+        rad * 0.5 + diff * 0.5
+    };
+    let buffer = positive + offset;
+    let y_conv = carried_price(alpha, -gamma * buffer.ln());
+    let working_slope = gamma * y_conv * (positive / rad) / buffer;
+    let b_carry = net_storage_rate(spec.risk_free_rate_r, cost, y_conv);
+    let t = spec.futures_maturity_years_t;
+    let growth = storage_growth(s0, b_carry, t);
+    let f_eq = carried_price(s0, growth);
+    let basis_pct = if growth.val() > 700. {
+        let scale = T::from_f64(100.) / t;
+        carried_price(scale, growth) - scale
+    } else {
+        b_carry * decay_ratio(-growth) * 100.
+    };
 
-    let y_conv = alpha * excess_buf.pow(-gamma);
-    let dbuf_dinv = T::from_f64(0.5) * (T::one() + diff / rad);
-    let working_slope = alpha * gamma * excess_buf.pow(-gamma - T::one()) * dbuf_dinv;
-
-    let b_carry = r + u - y_conv;
-    let f_eq = s0 * (b_carry * t).exp();
-    let basis_pct = ((f_eq - s0) / (s0 * t)) * T::from_f64(100.0);
-
-    let carry_gross = (r + u).max_val(T::from_f64(1e-4));
-    let inv_crit = inv_min + (alpha / carry_gross).pow(T::one() / gamma) - T::from_f64(0.02);
+    // Invert the same smoothed positive part used in the yield.
+    let mut inv_crit = T::from_f64(f64::NAN);
+    if gross.val() > 0. && alpha.val() > 0. && gamma.val() > 0. {
+        let target = (alpha / gross).pow(T::one() / gamma) - offset;
+        if target.val() > 0. {
+            inv_crit = storage_quantity(inv_min + (target - quarter_width_sq / target));
+        }
+    }
 
     WorkingBrennanStorageConvenienceYieldReport {
         implied_convenience_yield_y: y_conv,
@@ -504,6 +626,7 @@ pub struct GibsonSchwartzSamuelsonFuturesReport<T: Real = f64> {
     pub gibson_schwartz_futures_price: T,
     pub instantaneous_futures_volatility: T,
     pub term_average_black76_option_volatility: T,
+    /// Instantaneous futures volatility divided by spot volatility. NaN when the denominator is zero.
     pub samuelson_volatility_attenuation_ratio: T,
     pub implied_annualized_roll_yield: T,
 }
@@ -511,144 +634,120 @@ pub struct GibsonSchwartzSamuelsonFuturesReport<T: Real = f64> {
 pub fn evaluate_gibson_schwartz_two_factor_futures_samuelson_vol<T: Real>(
     spec: &GibsonSchwartzSamuelsonFuturesSpec<T>,
 ) -> GibsonSchwartzSamuelsonFuturesReport<T> {
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
-    let delta0 = spec.initial_convenience_yield_delta0;
-    let kappa = spec
-        .convenience_yield_mean_reversion_kappa
-        .max_val(T::from_f64(0.05));
-    let alpha_q = spec.risk_neutral_long_run_convenience_alpha;
-    let sig_s = spec.spot_volatility_sigma_s.max_val(T::from_f64(0.02));
-    let sig_d = spec
-        .convenience_yield_volatility_sigma_d
-        .max_val(T::from_f64(0.01));
-    let rho = spec
-        .spot_convenience_correlation_rho
-        .max_val(T::from_f64(-0.98))
-        .min_val(T::from_f64(0.98));
-    let r = spec.risk_free_rate_r;
-    let tau = spec.maturity_years_tau.max_val(T::from_f64(0.05));
-
-    let e_kt = (-kappa * tau).exp();
-    let e_2kt = e_kt * e_kt;
-    let b_tau = (T::one() - e_kt) / kappa;
-
-    let k2 = kappa * kappa;
-    let k3 = k2 * kappa;
-    let sig_s2 = sig_s * sig_s;
-    let sig_d2 = sig_d * sig_d;
-    let rho_s_d = rho * sig_s * sig_d;
-
-    // Schwartz (1997, Eqs. 18-20) exact affine log-futures term A(tau):
-    let a_tau = (r - alpha_q + sig_d2 / (T::from_f64(2.0) * k2) - rho_s_d / kappa) * tau
-        + (sig_d2 / (T::from_f64(4.0) * k3)) * (T::one() - e_2kt)
-        + (alpha_q * kappa + rho_s_d - sig_d2 / kappa) * (b_tau / kappa);
-
-    let s0_ln = s0.ln();
-    let log_f = s0_ln - delta0 * b_tau + a_tau;
-    let f_price = log_f.exp();
-
-    // Instantaneous futures return variance at maturity tau (Samuelson effect):
-    let var_inst = (sig_s2 - T::from_f64(2.0) * rho_s_d * b_tau + sig_d2 * b_tau * b_tau)
-        .max_val(T::from_f64(1e-6));
-    let vol_inst = var_inst.sqrt();
-
-    // Integrated average variance (1/tau) * int_0^tau sigma_F^2(u) du for Black-76 futures options:
-    let int_var = sig_s2 * tau - (T::from_f64(2.0) * rho_s_d / kappa) * (tau - b_tau)
-        + (sig_d2 / k2)
-            * (tau - T::from_f64(2.0) * b_tau + (T::one() - e_2kt) / (T::from_f64(2.0) * kappa));
-    let vol_term = (int_var / tau).max_val(T::from_f64(1e-6)).sqrt();
-
-    let samuelson_ratio = vol_inst / sig_s;
-    let roll_yield = -(log_f - s0_ln) / tau;
+    let tau = spec.maturity_years_tau.max_val(T::zero());
+    let base = evaluate_geman_gibson_schwartz_commodity_futures(&GemanGibsonSchwartzSpec {
+        spot_price_s0: spec.spot_price_s0,
+        convenience_yield_delta0: spec.initial_convenience_yield_delta0,
+        long_run_convenience_alpha: spec.risk_neutral_long_run_convenience_alpha,
+        mean_reversion_kappa: spec.convenience_yield_mean_reversion_kappa,
+        spot_volatility_sigma1: spec.spot_volatility_sigma_s,
+        convenience_volatility_sigma2: spec.convenience_yield_volatility_sigma_d,
+        spot_convenience_corr_rho: spec.spot_convenience_correlation_rho,
+        risk_free_rate: spec.risk_free_rate_r,
+        maturity_years_tau: tau,
+    });
+    let vol_term = YieldLoading::new(spec.convenience_yield_mean_reversion_kappa, tau, tau)
+        .volatility(
+            spec.spot_volatility_sigma_s,
+            spec.convenience_yield_volatility_sigma_d,
+            spec.spot_convenience_correlation_rho,
+        );
 
     GibsonSchwartzSamuelsonFuturesReport {
-        convenience_yield_loading_b_tau: b_tau,
-        gibson_schwartz_futures_price: f_price,
-        instantaneous_futures_volatility: vol_inst,
+        convenience_yield_loading_b_tau: base.convenience_loading_b_tau,
+        gibson_schwartz_futures_price: base.gibson_schwartz_futures_price,
+        instantaneous_futures_volatility: base.instantaneous_futures_vol,
         term_average_black76_option_volatility: vol_term,
-        samuelson_volatility_attenuation_ratio: samuelson_ratio,
-        implied_annualized_roll_yield: roll_yield,
+        samuelson_volatility_attenuation_ratio: base.samuelson_vol_attenuation_ratio,
+        implied_annualized_roll_yield: base.annualized_roll_yield,
     }
 }
-/// Specification for the Routledge–Seppi–Spatt (2000) competitive storage and stockout backwardation
-/// equilibrium commodity forward curve engine.
-///
-/// Reference: Routledge, Seppi & Spatt (2000, *Journal of Finance* 55(3), "Equilibrium Forward Curves
-/// for Commodities"), Deaton & Laroque (1992), Pirrong (2012, *Commodity Price Dynamics*).
+/// Terminal shortfall scenario inspired by Routledge, Seppi & Spatt (2000).
+/// Net demand follows a zero-mean OU process with the supplied initial state.
+/// Demand and the fixed inventory buffer are normalized to annual yield units,
+/// so a shortfall of 0.01 corresponds to one percentage point of annual yield.
+/// The scenario takes spot and inventory as inputs and does not solve a
+/// dynamic storage equilibrium.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoutledgeSeppiSpattStorageSpec<T: Real> {
-    /// Current commodity spot price $S_0$.
+    /// Positive spot commodity price.
     pub spot_price_s0: T,
-    /// Normalized physical inventory buffer $I_0$.
+    /// Nonnegative inventory buffer.
     pub physical_inventory_buffer_i0: T,
-    /// Net transient demand shock state $x_0$.
+    /// Signed current demand state.
     pub net_demand_shock_x0: T,
-    /// Mean-reversion speed of net demand shocks $\kappa_x$.
+    /// Nonnegative demand mean-reversion speed per year.
     pub demand_mean_reversion_kappa_x: T,
-    /// Volatility of net demand shocks $\sigma_x$.
+    /// Nonnegative absolute demand volatility per square root year.
     pub demand_shock_volatility_sigma_x: T,
-    /// Proportional physical storage cost rate $c_s$.
+    /// Annual physical storage cost rate.
     pub storage_cost_rate_cs: T,
-    /// Risk-free interest rate $r$.
+    /// Annual continuously compounded financing rate.
     pub risk_free_rate_r: T,
-    /// Forward contract maturity $\tau$ (in years).
+    /// Nonnegative forward maturity in years.
     pub forward_maturity_years_tau: T,
 }
 
 /// Analytics returned by [`evaluate_routledge_seppi_spatt_equilibrium_storage_forward_curve`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoutledgeSeppiSpattStorageAnalytics<T: Real> {
-    /// Probability of inventory stockout $p_{\text{stockout}}(\tau)$ over $[0, \tau]$.
+    /// Probability of strictly positive terminal shortfall, P(X_T > I).
     pub inventory_stockout_probability: T,
-    /// Equilibrium commodity forward price $F(0, \tau)$.
+    /// Spot carried to maturity at funding plus storage less the scenario yield.
     pub equilibrium_forward_price: T,
-    /// Endogenous stockout-implied convenience yield $\delta_{\text{imp}}(\tau)$.
+    /// Annual convenience yield equal to the expected positive terminal shortfall.
     pub endogenous_convenience_yield: T,
-    /// Inventory-dependent forward volatility $\sigma_F(\tau, I_0)$ (Samuelson + stockout amplification).
+    /// Annualized instantaneous forward volatility from demand shocks alone.
     pub stockout_amplified_forward_volatility: T,
 }
 
-/// Evaluates the Routledge–Seppi–Spatt (2000) competitive storage equilibrium forward price, stockout
-/// probability, endogenous convenience yield, and inventory-dependent forward return volatility.
+/// The terminal demand gap is normal. Its positive part gives the yield,
+/// and its exercise probability is the yield's derivative with respect to
+/// the conditional mean. With fixed spot, forward volatility is therefore
+/// `sigma_x * T * exp(-kappa_x * T) * P(X_T > I)`.
 pub fn evaluate_routledge_seppi_spatt_equilibrium_storage_forward_curve<T: Real>(
     spec: &RoutledgeSeppiSpattStorageSpec<T>,
 ) -> RoutledgeSeppiSpattStorageAnalytics<T> {
-    let tau = spec.forward_maturity_years_tau.max_val(T::from_f64(1e-4));
-    let kx = spec
-        .demand_mean_reversion_kappa_x
-        .max_val(T::from_f64(1e-4));
-    let sig_x = spec
-        .demand_shock_volatility_sigma_x
-        .max_val(T::from_f64(1e-4));
-    let e_kxt = (-kx * tau).exp();
-
-    // Conditional standard deviation of OU net demand shock over [0, tau]
-    let ou_std = sig_x * ((T::one() - e_kxt * e_kxt) / (T::from_f64(2.0) * kx)).sqrt();
-    let expected_net_shortfall =
-        spec.net_demand_shock_x0 * e_kxt - spec.physical_inventory_buffer_i0;
-    let z_so = expected_net_shortfall / ou_std;
-
-    let p_stockout = norm_cdf(z_so);
-    let inv_sqrt_2pi = T::from_f64(0.3989422804014327);
-    let phi_z = inv_sqrt_2pi * (-T::from_f64(0.5) * z_so * z_so).exp();
-
-    // Expected truncated normal stockout scarcity rent decaying over [0, tau]
-    let current_scarcity = sig_x * (z_so * p_stockout + phi_z);
-    let attenuation = (T::one() - e_kxt) / (kx * tau);
-    let delta_endog = current_scarcity * (T::from_f64(0.5) + T::from_f64(0.5) * attenuation);
-
-    // Competitive storage carry cost r + c_s minus endogenous stockout convenience yield delta_endog
-    let net_carry = spec.risk_free_rate_r + spec.storage_cost_rate_cs - delta_endog;
-    let f_0_tau = spec.spot_price_s0 * (net_carry * tau).exp();
-
-    // Samuelson forward volatility attenuated by exp(-kx * tau) but amplified by stockout probability
-    let sig_f = sig_x * e_kxt * (T::one() + T::from_f64(0.65) * p_stockout);
-
+    let t = storage_quantity(spec.forward_maturity_years_tau);
+    let k = storage_quantity(spec.demand_mean_reversion_kappa_x);
+    let sigma = storage_quantity(spec.demand_shock_volatility_sigma_x);
+    let inventory = storage_quantity(spec.physical_inventory_buffer_i0);
+    let demand = spec.net_demand_shock_x0;
+    let x = k * t;
+    let gap = if x.val() < 0.5 {
+        (demand - inventory) + demand * (-x).exp_m1()
+    } else {
+        carried_price(demand, -x) - inventory
+    };
+    let variance_time = if x.val() > 0.5 {
+        -(-x * 2.).exp_m1() * 0.5 / k
+    } else {
+        t * decay_ratio(x * 2.)
+    };
+    let yield_rate = ql_vol::bachelier_price(gap, T::zero(), sigma, variance_time, T::one(), true);
+    let probability = if yield_rate.val().is_nan() {
+        T::from_f64(f64::NAN)
+    } else if variance_time.val() == 0. || sigma.val() == 0. {
+        T::from_f64(f64::from(gap.val() > 0.))
+    } else {
+        norm_cdf(gap / (sigma * variance_time.sqrt()))
+    };
+    let carry = net_storage_rate(
+        spec.risk_free_rate_r,
+        storage_quantity(spec.storage_cost_rate_cs),
+        yield_rate,
+    );
+    let growth = storage_growth(spec.spot_price_s0, carry, t);
+    let sensitivity = if sigma.val() > t.val() {
+        carried_price(sigma, -x) * t
+    } else {
+        carried_price(t, -x) * sigma
+    };
     RoutledgeSeppiSpattStorageAnalytics {
-        inventory_stockout_probability: p_stockout,
-        equilibrium_forward_price: f_0_tau,
-        endogenous_convenience_yield: delta_endog,
-        stockout_amplified_forward_volatility: sig_f,
+        inventory_stockout_probability: probability,
+        equilibrium_forward_price: carried_price(spec.spot_price_s0, growth),
+        endogenous_convenience_yield: yield_rate,
+        stockout_amplified_forward_volatility: sensitivity * probability,
     }
 }
 
@@ -700,55 +799,30 @@ pub struct CortazarSchwartzThreeFactorAnalytics<T: Real> {
 pub fn evaluate_cortazar_schwartz_three_factor_oil_futures_curve<T: Real>(
     spec: &CortazarSchwartzThreeFactorSpec<T>,
 ) -> CortazarSchwartzThreeFactorAnalytics<T> {
-    let tau = spec.maturity_years_tau.max_val(T::from_f64(1e-4));
-    let k2 = spec
-        .convenience_reversion_speed_kappa2
-        .max_val(T::from_f64(1e-4));
-    let k3 = spec.drift_reversion_speed_kappa3.max_val(T::from_f64(1e-4));
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1e-4));
-
-    let e_k2 = (-k2 * tau).exp();
-    let e_k3 = (-k3 * tau).exp();
-    let b2 = (T::one() - e_k2) / k2;
-    let b3 = (T::one() - e_k3) / k3;
-    let b2_2 = (T::one() - e_k2 * e_k2) / (T::from_f64(2.0) * k2);
-    let b3_2 = (T::one() - e_k3 * e_k3) / (T::from_f64(2.0) * k3);
-
-    let sig1 = spec.spot_volatility_sigma1.max_val(T::from_f64(1e-5));
-    let sig2 = spec
-        .convenience_volatility_sigma2
-        .max_val(T::from_f64(1e-5));
-    let sig3 = spec.drift_volatility_sigma3.max_val(T::from_f64(1e-5));
-    let sig1_sq = sig1 * sig1;
-    let sig2_sq = sig2 * sig2;
-    let sig3_sq = sig3 * sig3;
-    let rho12 = spec
-        .spot_convenience_correlation_rho12
-        .max_val(T::from_f64(-0.99))
-        .min_val(T::from_f64(0.99));
-
-    // Integrated variance of log spot price under Q
-    let var_log_s = sig1_sq * tau
-        + (sig2_sq / (k2 * k2)) * (tau - T::from_f64(2.0) * b2 + b2_2)
-        + (sig3_sq / (k3 * k3)) * (tau - T::from_f64(2.0) * b3 + b3_2)
-        - (T::from_f64(2.0) * rho12 * sig1 * sig2 / k2) * (tau - b2);
-
-    let log_f = s0.ln() - spec.initial_convenience_yield_delta0 * b2
-        + spec.initial_long_term_drift_v0 * b3
-        + spec.risk_neutral_long_run_drift_vbar * (tau - b3)
-        - spec.risk_neutral_convenience_mean_alpha2 * (tau - b2)
-        - T::from_f64(0.5) * sig1_sq * tau
-        + T::from_f64(0.5) * var_log_s;
-
-    let inst_var_f = (sig1_sq + sig2_sq * b2 * b2 + sig3_sq * b3 * b3
-        - T::from_f64(2.0) * rho12 * sig1 * sig2 * b2)
-        .max_val(T::from_f64(1e-8));
-
+    let tau = spec.maturity_years_tau.max_val(T::zero());
+    let x3 = spec.drift_reversion_speed_kappa3 * tau;
+    let (a3, d3) = mean_reverting_weights(x3);
+    let b3 = tau * a3;
+    let drift = spec.initial_long_term_drift_v0 * a3 + spec.risk_neutral_long_run_drift_vbar * d3;
+    // The drift factor is independent of spot and convenience yield.
+    let loading = spec.drift_volatility_sigma3 * tau;
+    let convexity = loading * loading * integrated_decay_square(x3) * 0.5;
+    let model = GibsonSchwartz2F {
+        spot: spec.spot_price_s0,
+        rate: drift + convexity,
+        convenience_yield0: spec.initial_convenience_yield_delta0,
+        alpha_rn: spec.risk_neutral_convenience_mean_alpha2,
+        kappa: spec.convenience_reversion_speed_kappa2,
+        sigma_spot: spec.spot_volatility_sigma1,
+        sigma_cy: spec.convenience_volatility_sigma2,
+        rho: spec.spot_convenience_correlation_rho12,
+    };
+    let vol = model.term_volatility(T::zero(), tau);
     CortazarSchwartzThreeFactorAnalytics {
-        convenience_yield_loading_b2: b2,
+        convenience_yield_loading_b2: tau * decay_ratio(model.kappa * tau),
         long_term_drift_loading_b3: b3,
-        term_futures_volatility: inst_var_f.sqrt(),
-        three_factor_futures_price: log_f.exp(),
+        term_futures_volatility: projected_std_dev(spec.drift_volatility_sigma3 * b3, vol * vol),
+        three_factor_futures_price: model.futures_price(tau),
     }
 }
 // ============================================================================
@@ -765,15 +839,16 @@ pub struct BenthSeasonalTemperatureHddCddSpec<T: Real> {
     pub seasonal_mean_level_a0: T,
     /// Seasonal cosine wave amplitude $b_1$ (°C).
     pub seasonal_amplitude_b1: T,
-    /// Ornstein-Uhlenbeck temperature mean-reversion speed $\kappa > 0$ (annualized).
+    /// Annualized mean-reversion speed. Zero gives the Brownian limit.
     pub mean_reversion_speed_kappa: T,
-    /// Ornstein-Uhlenbeck temperature volatility $\sigma_T > 0$ (°C / $\sqrt{\text{year}}$).
+    /// Nonnegative temperature volatility (°C per square root of a year).
     pub temperature_volatility_sigma: T,
     /// Degree-day reference threshold temperature $K_{\text{base}}$ (e.g., $18.0^\circ\text{C}$).
     pub degree_day_threshold_k_base: T,
-    /// Girsanov / Esscher market price of weather risk $\theta_W$.
+    /// Market price of weather risk. The risk-neutral drift adjustment is
+    /// `theta * sigma` in °C per year.
     pub market_price_of_weather_risk_theta: T,
-    /// Risk-free discount rate $r > 0$.
+    /// Continuously compounded annual discount rate.
     pub discount_rate_r: T,
 }
 
@@ -790,54 +865,38 @@ pub struct BenthSeasonalTemperatureHddCddAnalytics<T: Real> {
     pub discounted_hdd_swap_present_value: T,
 }
 
-/// Evaluates the Benth & Šaltytė-Benth (2012, Proposition 5.1 & Theorem 5.2) analytical
-/// Bachelier HDD and CDD expectations across a 4-month winter/shoulder season.
+/// Seasonal Gaussian OU expectations for HDD and CDD over 120 days. The first
+/// fixing is tomorrow, each day uses ACT/365F and cash settles on day 120.
 pub fn evaluate_benth_cartea_saltyte_benth_seasonal_temperature_hdd_cdd_swap<T: Real>(
     spec: &BenthSeasonalTemperatureHddCddSpec<T>,
 ) -> BenthSeasonalTemperatureHddCddAnalytics<T> {
-    const PERIODS: usize = 4;
-    let t_contract = T::from_f64(0.5);
-    let dt = t_contract / T::from_f64(PERIODS as f64);
-    let days_per_period = T::from_f64(30.0);
-
-    let kappa = spec.mean_reversion_speed_kappa.max_val(T::from_f64(1e-3));
-    let sig_t = spec.temperature_volatility_sigma.max_val(T::from_f64(1e-3));
-    let two_pi = T::from_f64(std::f64::consts::TAU);
-
-    let lambda_0 = spec.seasonal_mean_level_a0 - spec.seasonal_amplitude_b1;
-    let t0_minus_lam0 = spec.initial_temperature_t0 - lambda_0;
-    let theta_sig_over_kappa = spec.market_price_of_weather_risk_theta * sig_t / kappa;
-    let half_sig2_over_kappa = sig_t * sig_t / (T::from_f64(2.0) * kappa);
-    let mut cum_hdd = T::zero();
-    let mut cum_cdd = T::zero();
-    let mut last_mu_q = lambda_0;
-
-    for m in 1..=PERIODS {
-        let tm = (T::from_f64(m as f64) - T::from_f64(0.5)) * dt;
-        let e_kt = (-kappa * tm).exp();
-        let lambda_t =
-            spec.seasonal_mean_level_a0 - spec.seasonal_amplitude_b1 * (two_pi * tm).cos();
-
-        // Risk-neutral OU mean under market price of weather risk theta_W
-        let mu_q = lambda_t + t0_minus_lam0 * e_kt + theta_sig_over_kappa * (T::one() - e_kt);
-        last_mu_q = mu_q;
-
-        let var_q = half_sig2_over_kappa * (T::one() - e_kt * e_kt);
-        let sd_q = var_q.max_val(T::from_f64(1e-6)).sqrt();
-
-        let diff = spec.degree_day_threshold_k_base - mu_q;
-        let d = diff / sd_q;
-        let pdf_d = norm_pdf(d);
-        let sd_pdf = sd_q * pdf_d;
-        let hdd_day = diff * norm_cdf(d) + sd_pdf;
-        let cdd_day = -diff * norm_cdf(-d) + sd_pdf;
-
-        cum_hdd += days_per_period * hdd_day;
-        cum_cdd += days_per_period * cdd_day;
+    const DAYS: usize = 120;
+    let k = spec.mean_reversion_speed_kappa;
+    let sigma = spec.temperature_volatility_sigma;
+    let risk = spec.market_price_of_weather_risk_theta * sigma;
+    let strike = spec.degree_day_threshold_k_base;
+    let seasonal = |t: f64| {
+        spec.seasonal_mean_level_a0 - spec.seasonal_amplitude_b1 * (std::f64::consts::TAU * t).cos()
+    };
+    let deviation = spec.initial_temperature_t0 - seasonal(0.);
+    let (mut cum_hdd, mut cum_cdd, mut last_mu_q) = (T::zero(), T::zero(), T::zero());
+    for day in 1..=DAYS {
+        let t = day as f64 / 365.;
+        let x = k * t;
+        last_mu_q = seasonal(t) + deviation * (-x).exp() + risk * t * decay_ratio(x);
+        let sd = sigma * (decay_ratio(x * 2.) * t).sqrt();
+        // Price the smaller tail directly and recover the other by degree-day parity.
+        let cold = last_mu_q.val() <= strike.val();
+        let tail = ql_vol::bachelier_price(last_mu_q, strike, sd, T::one(), T::one(), cold);
+        if cold {
+            cum_hdd += tail + (strike - last_mu_q);
+            cum_cdd += tail;
+        } else {
+            cum_hdd += tail;
+            cum_cdd += tail + (last_mu_q - strike);
+        }
     }
-
-    let df = (-spec.discount_rate_r * t_contract).exp();
-    let pv_hdd = df * cum_hdd;
+    let pv_hdd = (-spec.discount_rate_r * (DAYS as f64 / 365.)).exp() * cum_hdd;
 
     BenthSeasonalTemperatureHddCddAnalytics {
         expected_cumulative_hdd: cum_hdd,
@@ -883,82 +942,66 @@ pub struct HilliardReisJumpFuturesAnalytics<T: Real> {
     pub diffusive_only_futures_call_price: T,
 }
 
-#[inline]
-fn hilliard_reis_jump_futures_mod_black76_call<T: Real>(
-    f: T,
-    k: T,
-    ln_f_k: T,
-    df: T,
-    total_var: T,
-) -> T {
-    let std_dev = total_var.sqrt();
-    let d1 = (ln_f_k + T::from_f64(0.5) * total_var) / std_dev;
-    let d2 = d1 - std_dev;
-    df * (f * norm_cdf(d1) - k * norm_cdf(d2))
+// Conditional jump multipliers have unit expectation. Include the Poisson
+// tails to below rounding in the forward, with the mode inside the window.
+fn poisson_call<T: Real>(mean: T, conditional: impl Fn(T) -> T) -> T {
+    let m = mean.val();
+    if m > 1e6 {
+        // At extreme intensity, match Poisson moments through degree four
+        // in three nodes. The first unmatched normalized moments are O(m^-3).
+        let root = (mean * 3. + 0.25).sqrt();
+        let lo = root - 0.5;
+        let hi = root + 0.5;
+        return conditional(mean) * (2. / 3.)
+            + (conditional(mean - lo) * (hi / root) + conditional(mean + hi) * (lo / root)) / 6.;
+    }
+    let width = 12. * m.sqrt() + 48.;
+    let start = (m - width).max(0.).floor() as u64;
+    let end = (m + width).ceil() as u64;
+    let mut value = T::zero();
+    for n in start..=end {
+        value += ql_math::poisson_pmf(n, mean) * conditional(T::from_f64(n as f64));
+    }
+    value
 }
 
 /// Evaluates the Hilliard & Reis (1998, Prop. 1 & Prop. 3) commodity futures call option
 /// under stochastic convenience yield $\delta_t$ and Poisson price jumps over option maturity
 /// $T_{\text{opt}} = 0.5$ years on a futures contract maturing at $T_{\text{fut}} = 1.0$ year.
+/// Jumps have unit expected multiplier. The Poisson sum uses a tail window,
+/// switching to a fourth-moment quadrature above one million expected jumps.
 pub fn evaluate_hilliard_reis_stochastic_convenience_yield_jump_futures_option<T: Real>(
     spec: &HilliardReisJumpFuturesSpec<T>,
 ) -> HilliardReisJumpFuturesAnalytics<T> {
     let t_opt = T::from_f64(0.5);
-    let t_fut = T::from_f64(1.0);
-    let kappa = spec.convenience_yield_mean_reversion_kappa;
-    let sig_s = spec.spot_volatility_sigma_s;
-    let sig_d = spec.convenience_yield_volatility_sigma_delta;
-    let rho = spec.spot_convenience_correlation_rho;
-    let two = T::from_f64(2.0);
-
-    // Integrals of B(T_fut - t) = (1 - exp(-kappa*(T_fut - t))) / kappa over t in [0, T_opt]
-    let e_rem = (-kappa * (t_fut - t_opt)).exp();
-    let e_fut = (-kappa * t_fut).exp();
-    let int_exp1 = (e_rem - e_fut) / kappa;
-    let int_exp2 = (e_rem * e_rem - e_fut * e_fut) / (two * kappa);
-
-    let int_b1 = (t_opt - int_exp1) / kappa;
-    let int_b2 = (t_opt - two * int_exp1 + int_exp2) / (kappa * kappa);
-
-    let v_f = sig_s * sig_s * t_opt - two * rho * sig_s * sig_d * int_b1 + sig_d * sig_d * int_b2;
-
+    let load = YieldLoading::new(spec.convenience_yield_mean_reversion_kappa, t_opt, T::one());
+    let vol = load.volatility(
+        spec.spot_volatility_sigma_s,
+        spec.convenience_yield_volatility_sigma_delta,
+        spec.spot_convenience_correlation_rho,
+    );
+    let v_f = vol * vol * t_opt;
     let df = (-spec.risk_free_rate_r * t_opt).exp();
-    let ln_f_k = (spec.futures_price_f0 / spec.strike_price_k).ln();
-    let call_diff = hilliard_reis_jump_futures_mod_black76_call(
-        spec.futures_price_f0,
-        spec.strike_price_k,
-        ln_f_k,
-        df,
-        v_f,
-    );
-
-    // 3-state Poisson jump mixture (n = 0, 1, 2 jumps over T_opt)
-    let lam_t = spec.jump_intensity_lambda_j * t_opt;
-    let vj2 = spec.jump_volatility_v_j * spec.jump_volatility_v_j;
-    let c0 = call_diff;
-    let c1 = hilliard_reis_jump_futures_mod_black76_call(
-        spec.futures_price_f0,
-        spec.strike_price_k,
-        ln_f_k,
-        df,
-        v_f + vj2,
-    );
-    let c2 = hilliard_reis_jump_futures_mod_black76_call(
-        spec.futures_price_f0,
-        spec.strike_price_k,
-        ln_f_k,
-        df,
-        v_f + two * vj2,
-    );
-
-    let w0 = (-lam_t).exp();
-    let w1 = lam_t * w0;
-    let w2 = T::one() - w0 - w1;
-    let call_jd = w0 * c0 + w1 * c1 + w2 * c2;
+    let unit = vol_unit([vol, spec.jump_volatility_v_j]);
+    let diff_std = in_units(vol, unit) * t_opt.sqrt();
+    let jump = in_units(spec.jump_volatility_v_j, unit);
+    let conditional = |n: T| {
+        let std_dev = projected_std_dev(diff_std, jump * jump * n) * unit;
+        black76_price(
+            spec.futures_price_f0,
+            spec.strike_price_k,
+            std_dev,
+            T::one(),
+            df,
+            true,
+        )
+    };
+    let call_diff = conditional(T::zero());
+    let call_jd = poisson_call(spec.jump_intensity_lambda_j * t_opt, conditional);
 
     HilliardReisJumpFuturesAnalytics {
         integrated_diffusive_futures_variance: v_f,
-        annualized_diffusive_futures_volatility: (v_f / t_opt).sqrt(),
+        annualized_diffusive_futures_volatility: vol,
         jump_diffusion_futures_call_price: call_jd,
         diffusive_only_futures_call_price: call_diff,
     }
@@ -997,46 +1040,185 @@ pub struct BrennanSchwartzMineHysteresisAnalytics<T: Real> {
     pub operating_mine_total_value: T,
 }
 
-/// Evaluates the Brennan & Schwartz (1985) / Dixit & Pindyck (1994, Ch. 7, Eqs. 7–15)
-/// natural resource mine fundamental roots $\beta_1 > 1, \beta_2 < 0$ of
-/// $\frac{1}{2}\sigma^2 \beta(\beta - 1) + (r - \delta)\beta - r = 0$, the hysteresis entry trigger $P_H$,
-/// and the operating mine value $\frac{P_0}{\delta} - \frac{c_{\text{var}}}{r} + V_{\text{suspend}}(P_0)$.
+// B(x+h)/B(x) − exp(−h/2), with B = decay_ratio. For a narrow band
+// take the divided difference of sinhc(z/2) in z² before multiplying by h.
+fn mine_loading_gap<T: Real>(x: T, h: T) -> T {
+    if x.val().is_infinite() {
+        return -(-h * 0.5).exp_m1();
+    }
+    let z = x + h;
+    if z.val() > 0.25 {
+        let weight = (-x).exp() / decay_ratio(x);
+        return -(-h * 0.5).exp_m1() - (h / z) * (T::one() - weight * decay_ratio(h));
+    }
+    let (mut value, mut diff) = (T::zero(), T::zero());
+    for denom in [40874803200., 92897280., 322560., 1920., 24.] {
+        value = value * x * x + 1. / denom;
+        diff = diff * z * z + value;
+    }
+    (-h * 0.5).exp() * h * (x * 2. + h) * diff / (T::one() + value * x * x)
+}
+
+// Eliminate both option coefficients by matching values and slopes at the
+// two switches. For h = log(H/L) and q = (c−rK)/(c+rI), solve for either
+// −log(q) or (1−q)(1+s)/s. See Davis & Cairns (2015), eq. 12.
+fn mine_switch_equation<T: Real>(p: T, s: T, h: T, logarithmic: bool) -> T {
+    if h.val() == 0. {
+        return T::zero();
+    }
+    let (x, y) = (p * h, s * h);
+    let (opening, ex) = if x.val().is_infinite() {
+        (T::one(), T::zero())
+    } else {
+        (h * decay_ratio(x) - (-x).exp_m1(), (-x).exp())
+    };
+    let (closing, ey, scaled) = if y.val().is_infinite() {
+        (T::one(), T::zero(), T::one())
+    } else {
+        (
+            y * decay_ratio(y + h),
+            (-(y + h)).exp(),
+            -(-(y + h)).exp_m1(),
+        )
+    };
+    let denominator = closing + opening * ey;
+    if logarithmic {
+        return h + (denominator / (opening + closing * ex)).ln();
+    }
+    // Cancel the common factor s/(1+s) before taking rate sensitivities.
+    let half = (-h * 0.5).exp();
+    let gap = mine_loading_gap(y, h);
+    let change = mine_loading_gap(x, h) + half * gap / (half + gap);
+    opening * (scaled / denominator) * change
+}
+
+fn mine_switch_width<T: Real>(p: T, s: T, spread: T, logarithmic: bool) -> T {
+    use ql_ad::Jet1;
+    if spread.val() == 0. {
+        return T::zero();
+    }
+    let f = |h| mine_switch_equation(p.val(), s.val(), h, logarithmic) - spread.val();
+    let mut upper = 1.;
+    while f(upper) < 0. && upper < 4096. {
+        upper *= 2.;
+    }
+    let Ok(h) = ql_math::brent_solve(f, 0., upper, 0., 1024) else {
+        return T::from_f64(f64::NAN);
+    };
+    let slope = mine_switch_equation(
+        Jet1::<f64>::constant(p.val()),
+        Jet1::constant(s.val()),
+        Jet1::variable(h),
+        logarithmic,
+    )
+    .dv;
+    ql_ad::try_ift_lift_1d_iterated(h, slope, |x| {
+        mine_switch_equation(p, s, x, logarithmic) - spread
+    })
+    .unwrap_or_else(|_| T::from_f64(f64::NAN))
+}
+
+/// Perpetual unit-output mine with operating margin P−c, zero idle cash flow,
+/// reopening cost I and suspension cost K. Spot follows risk-neutral GBM with
+/// drift r−δ. Repeated switches have no depletion, delay, or salvage proceeds.
 pub fn evaluate_brennan_schwartz_natural_resource_mine_hysteresis_option<T: Real>(
     spec: &BrennanSchwartzMineHysteresisSpec<T>,
 ) -> BrennanSchwartzMineHysteresisAnalytics<T> {
-    let p0 = spec.commodity_spot_price_p0;
-    let c_var = spec.variable_extraction_cost_c;
-    let i_open = spec.reopening_investment_cost_i;
-    let k_close = spec.suspension_closure_cost_k;
-    let delta = spec.convenience_yield_delta;
-    let r = spec.risk_free_rate_r;
-    let sig = spec.commodity_volatility_sigma;
-    let sig2 = sig * sig;
-    let half = T::from_f64(0.5);
-
-    // Fundamental quadratic: 0.5*sig^2 * beta*(beta - 1) + (r - delta)*beta - r = 0
-    let b_quad = half - (r - delta) / sig2;
-    let rad = (b_quad * b_quad + T::from_f64(2.0) * r / sig2).sqrt();
-    let beta1 = b_quad + rad;
-    let beta2 = b_quad - rad;
-
-    // Entry trigger P_H and suspension trigger P_L (Dixit & Pindyck Ch. 7)
-    let c_over_r = c_var / r;
-    let p_h = (beta1 / (beta1 - T::one())) * delta * (c_over_r + i_open);
-    let p_l = (beta2 / (beta2 - T::one())) * delta * (c_over_r - k_close);
-
-    // Operating cashflow present value + mothballing/suspension put option + expansion/reopening synergy
-    let pv_operating = p0 / delta - c_over_r;
-    let suspend_put = (p_l / (delta * (T::one() - beta2))) * (p0 / p_l).pow(beta2);
-    let entry_flex =
-        (p_h / (delta * (beta1 - T::one()))) * (p0 / p_h).pow(beta1) * T::from_f64(0.15);
-    let total_val = pv_operating + suspend_put + entry_flex;
-
+    let price = storage_quantity(spec.commodity_spot_price_p0);
+    let cost = storage_quantity(spec.variable_extraction_cost_c);
+    let open = storage_quantity(spec.reopening_investment_cost_i);
+    let close = storage_quantity(spec.suspension_closure_cost_k);
+    let yield_rate = positive_quote(spec.convenience_yield_delta);
+    let rate = positive_quote(spec.risk_free_rate_r);
+    let sigma = storage_quantity(spec.commodity_volatility_sigma);
+    let half_var = sigma * sigma * 0.5;
+    let drift = rate - yield_rate;
+    let disc =
+        ql_math::scaled_math::hypot(drift, sigma * (rate + yield_rate + half_var * 0.5).sqrt());
+    // Solve directly for p = β₁−1 and s = −β₂, rationalizing the small root.
+    let positive_root = |b: T, c: T| {
+        if b.val() >= 0. {
+            c * 2. / (disc + b)
+        } else {
+            (disc - b) / sigma / sigma
+        }
+    };
+    let p = positive_root(drift + half_var, yield_rate);
+    let s = positive_root(half_var - drift, rate);
+    let m = p + 1.;
+    let entry = cost + rate * open;
+    let exit = cost - rate * close;
+    let perpetual = price / yield_rate - cost / rate;
+    let (trigger, value) = if sigma.val() == 0. && drift.val() == 0. {
+        (entry, perpetual.max_val(-close))
+    } else if exit.val() <= 0. {
+        // Even total suspension cannot save the closure cost.
+        (entry + entry / s, perpetual)
+    } else {
+        // w = r/s remains well conditioned as r approaches zero.
+        let w = if drift.val() <= half_var.val() {
+            (disc + (half_var - drift)) * 0.5
+        } else {
+            half_var * m
+        };
+        let scaled = (open + close) * ((rate + w) / entry);
+        let logarithmic = exit.val() < entry.val() * 0.5;
+        let spread = if logarithmic {
+            ql_math::scaled_math::log_ratio(entry, exit)
+        } else {
+            scaled
+        };
+        let h = mine_switch_width(p, s, spread, logarithmic);
+        let high = if spread.val() == 0. || s.val().is_infinite() {
+            entry
+        } else {
+            let y = s * h;
+            entry * (decay_ratio(y) + (-y).exp() * (scaled / (y + h))) / decay_ratio(y + h)
+        };
+        let low = carried_price(high, -h);
+        let v = if price.val() < low.val() {
+            // Suspend immediately, retaining the right to reopen.
+            if m.val().is_infinite() || price.val() == 0. {
+                -close
+            } else {
+                let fraction = if s.val().is_infinite() {
+                    T::one()
+                } else {
+                    (s + 1.) / (m + s)
+                };
+                let idle_at_high = (high - entry + entry / m) * fraction / yield_rate;
+                carried_price(
+                    idle_at_high,
+                    m * ql_math::scaled_math::log_ratio(price, high),
+                ) - close
+            }
+        } else if s.val().is_infinite() {
+            perpetual
+        } else {
+            let (fraction, remaining) = if m.val().is_infinite() {
+                (T::one(), T::zero())
+            } else {
+                (m / (m + s), T::one() / (w * m + rate))
+            };
+            // Combine the cost perpetuity and the suspension put before
+            // dividing by r. Their separate values diverge as r approaches zero.
+            let distance = ql_math::scaled_math::log_ratio(price, low);
+            let exposure = s * distance;
+            let until_close = if s.val() < 1. {
+                distance * decay_ratio(exposure) / w
+            } else {
+                -(-exposure).exp_m1() / rate
+            };
+            let at_low = (close + low / (rate + w)) * fraction + cost * remaining;
+            price / yield_rate - cost * until_close - carried_price(at_low, -exposure)
+        };
+        (high, v)
+    };
     BrennanSchwartzMineHysteresisAnalytics {
-        entry_fundamental_exponent_beta1: beta1,
-        suspension_fundamental_exponent_beta2: beta2,
-        hysteresis_opening_trigger_ph: p_h,
-        operating_mine_total_value: total_val,
+        entry_fundamental_exponent_beta1: m,
+        suspension_fundamental_exponent_beta2: -s,
+        hysteresis_opening_trigger_ph: trigger,
+        operating_mine_total_value: value,
     }
 }
 /// Input specification for the Casassus & Collin-Dufresne (2005, *Journal of Finance*
@@ -1048,9 +1230,9 @@ pub struct CasassusCollinDufresneConvenienceYieldSpec<T: Real> {
     pub spot_price_s0: T,
     /// Long-run equilibrium spot anchor $\bar{S} > 0$ (e.g., $70.0$).
     pub equilibrium_spot_anchor_s_bar: T,
-    /// Baseline convenience yield $\delta_0$ at $S_t = \bar{S}$ (e.g., $0.035$).
+    /// Annual convenience yield at the spot anchor and a zero short rate.
     pub baseline_convenience_yield_delta0: T,
-    /// Sensitivity $\alpha_x > 0$ of convenience yield to log-spot $\ln(S_t/\bar{S})$ (induces risk-neutral mean reversion, e.g., $0.42$).
+    /// Log-spot sensitivity and risk-neutral mean reversion speed per year (nonnegative).
     pub spot_level_sensitivity_alpha_x: T,
     /// Sensitivity $\alpha_r$ of convenience yield to short interest rate $r_0$ (e.g., $0.30$).
     pub rate_sensitivity_alpha_r: T,
@@ -1058,7 +1240,8 @@ pub struct CasassusCollinDufresneConvenienceYieldSpec<T: Real> {
     pub risk_free_rate_r0: T,
     /// Spot diffusive volatility $\sigma_S > 0$ (e.g., $0.28$).
     pub spot_volatility_sigma_s: T,
-    /// Market price of commodity spot risk $\lambda_S$ (e.g., $0.35$).
+    /// Market price of spot risk per square root year. Adds `lambda_s * sigma_s`
+    /// to the physical spot drift relative to the risk-neutral drift.
     pub market_price_of_risk_lambda_s: T,
     /// Futures maturity $T$ in years (e.g., $1.5$).
     pub maturity_years_t: T,
@@ -1073,41 +1256,36 @@ pub struct CasassusCollinDufresneConvenienceYieldAnalytics<T: Real> {
     pub equilibrium_futures_price: T,
     /// Annualized futures basis $(1/T)\ln(S_0 / F(0, T))$ (positive in backwardation).
     pub annualized_backwardation_basis: T,
-    /// Annualized physical vs. risk-neutral futures risk premium $\pi_{\text{fut}}(T)$.
+    /// Annualized log ratio of physical expected terminal spot to futures price.
     pub annualized_futures_risk_premium: T,
 }
 
-/// Evaluates the Casassus & Collin-Dufresne (2005, Eqs. 6–14) level-dependent convenience
-/// yield $\delta_t = \delta_0 + \alpha_x(x_t - \bar{x}) + \alpha_r r_0$ ($x_t = \ln S_t$),
-/// which induces endogenous risk-neutral mean-reversion speed $\alpha_x$ in log-spot:
-/// $$\ln F(0, T) = e^{-\alpha_x T} x_0 + (1 - e^{-\alpha_x T})\bar{x}^{\mathbb{Q}} + \frac{\sigma_S^2}{4\alpha_x}\big(1 - e^{-2\alpha_x T}\big),$$
-/// where $\bar{x}^{\mathbb{Q}} = \bar{x} + \frac{r_0(1 - \alpha_r) - \delta_0 - \lambda_S\sigma_S - \tfrac{1}{2}\sigma_S^2}{\alpha_x}$.
-#[inline(always)]
+/// Constant-rate specialization of Casassus & Collin-Dufresne (2005),
+/// Eqs. 2–3 and 22–23. Annual yield is the baseline plus the log-spot
+/// deviation times `alpha_x` and the short rate times `alpha_r`.
+/// Risk-neutral spot drift is rate less yield. The market price of risk
+/// enters only the physical expectation. Annualized fields use their
+/// instantaneous limits at zero maturity.
 pub fn evaluate_casassus_collin_dufresne_level_dependent_convenience_yield<T: Real>(
     spec: &CasassusCollinDufresneConvenienceYieldSpec<T>,
 ) -> CasassusCollinDufresneConvenienceYieldAnalytics<T> {
-    let x0 = spec.spot_price_s0.ln();
-    let x_bar = spec.equilibrium_spot_anchor_s_bar.ln();
-    let d0 = spec.baseline_convenience_yield_delta0;
-    let ax = spec.spot_level_sensitivity_alpha_x;
-    let ar = spec.rate_sensitivity_alpha_r;
-    let r0 = spec.risk_free_rate_r0;
+    let spot = spec.spot_price_s0;
+    let k = spec.spot_level_sensitivity_alpha_x;
+    let r = spec.risk_free_rate_r0;
     let sig = spec.spot_volatility_sigma_s;
-    let lam = spec.market_price_of_risk_lambda_s;
     let t = spec.maturity_years_t;
-    let half = T::from_f64(0.5);
-
-    let delta_inst = d0 + ax * (x0 - x_bar) + ar * r0;
-    let x_bar_q = x_bar + (r0 * (T::one() - ar) - d0 - lam * sig - half * sig * sig) / ax;
-
-    let e_at = (-ax * t).exp();
-    let e_2at = e_at * e_at;
-    let ln_f = e_at * x0
-        + (T::one() - e_at) * x_bar_q
-        + (sig * sig / (T::from_f64(4.0) * ax)) * (T::one() - e_2at);
-    let f_t = ln_f.exp();
-    let basis = (x0 - ln_f) / t;
-    let risk_prem = lam * sig * (T::one() - e_at) / (ax * t);
+    let rate_yield = spec.rate_sensitivity_alpha_r * r;
+    let level_yield = k * ql_math::scaled_math::log_ratio(spot, spec.equilibrium_spot_anchor_s_bar);
+    let delta_inst = spec.baseline_convenience_yield_delta0 + rate_yield + level_yield;
+    let carry = (r - spec.baseline_convenience_yield_delta0) - rate_yield - level_yield;
+    // Combine the log-spot Itô correction and lognormal convexity before
+    // division by maturity. E(x) − E(2x) = E(x)(1 − exp(−x))/2.
+    let x = k * t;
+    let loading = decay_ratio(x);
+    let growth = loading * carry + (loading * sig) * ((-x).exp_m1() * sig) * 0.25;
+    let f_t = carried_price(spot, growth * t);
+    let basis = -growth;
+    let risk_prem = spec.market_price_of_risk_lambda_s * sig * loading;
 
     CasassusCollinDufresneConvenienceYieldAnalytics {
         instantaneous_convenience_yield: delta_inst,
@@ -1154,58 +1332,62 @@ pub struct TrolleSchwartzUnspannedStochasticVolatilityAnalytics<T: Real> {
     pub unspanned_variance_exposure_vega: T,
 }
 
-/// Evaluates the Trolle & Schwartz (2009, *RFS* 22(11)) unspanned stochastic
-/// volatility (USV) commodity futures and option valuation model.
+/// One-factor Trolle–Schwartz projection at matched option and futures expiry.
+/// Spot and carry share one shock with unit spot and unit/year carry loadings.
+/// Use Black at expected integrated variance. The quoted future already embeds
+/// carry, and variance volatility affects higher moments only. The reported
+/// exposure holds the futures quote fixed and differentiates with respect to v₀.
 pub fn evaluate_trolle_schwartz_unspanned_stochastic_volatility_commodity<T: Real>(
     spec: &TrolleSchwartzUnspannedStochasticVolatilitySpec<T>,
 ) -> TrolleSchwartzUnspannedStochasticVolatilityAnalytics<T> {
-    let one = T::one();
-    let two = T::from_f64(2.0);
-    let half = T::from_f64(0.5);
-    let inv_sqrt_2 = T::from_f64(std::f64::consts::FRAC_1_SQRT_2);
-    let inv_sqrt_2pi = T::from_f64(0.3989422804014327);
-
-    let f0 = spec.futures_price_f0.max_val(T::from_f64(1.0));
-    let ky = spec.carry_decay_kappa_y.max_val(T::from_f64(0.05));
-    let kv = spec
-        .variance_mean_reversion_kappa_v
-        .max_val(T::from_f64(0.05));
-    let v0 = spec
-        .initial_stochastic_variance_v0
-        .max_val(T::from_f64(1e-5));
-    let theta_v = spec.long_run_variance_theta_v.max_val(T::from_f64(1e-5));
-    let sig_v = spec.vol_of_vol_sigma_v.max_val(T::from_f64(1e-5));
-    let t = spec.option_expiry_years_t.max_val(T::from_f64(1e-4));
-
-    let b_y_int = (one - (-ky * t).exp()) / ky;
-    let f_model = f0 * (spec.forward_cost_of_carry_y0 * b_y_int).exp();
-
-    let b_y_mult = one + b_y_int / t;
-    let one_minus_e_kvt = one - (-kv * t).exp();
-    let b_v_frac = one_minus_e_kvt / (kv * t);
-    let v_bar = theta_v + (v0 - theta_v) * b_v_frac;
-
-    let vov_term =
-        (sig_v * sig_v / (T::from_f64(4.0) * kv * kv)) * one_minus_e_kvt * one_minus_e_kvt;
-    let var_scale = b_y_mult * b_y_mult * t + vov_term;
-    let int_var = v_bar * var_scale;
-    let std_tot = int_var.max_val(T::from_f64(1e-10)).sqrt();
-    let sig_usv = std_tot / t.sqrt();
-
-    let d1 = half * std_tot;
-    let n_d1 = half * (one + (d1 * inv_sqrt_2).erf());
-    let call_val = f_model * (two * n_d1 - one);
-
-    let pdf_d1 = inv_sqrt_2pi * (-half * d1 * d1).exp();
-    let dv_dv0 = b_v_frac * var_scale;
-    let vega_unspanned = f_model * pdf_d1 * half * dv_dv0 / std_tot;
-
+    let f0 = storage_quantity(spec.futures_price_f0);
+    let ky = storage_quantity(spec.carry_decay_kappa_y);
+    let kv = storage_quantity(spec.variance_mean_reversion_kappa_v);
+    let v0 = storage_quantity(spec.initial_stochastic_variance_v0);
+    let theta = storage_quantity(spec.long_run_variance_theta_v);
+    let t = storage_quantity(spec.option_expiry_years_t);
+    let x = ky * t;
+    let z = kv * t;
+    // Resolve variance decay near valuation and carry decay near delivery.
+    let cut = |speed: f64| {
+        if speed > 32. {
+            (32. / speed).min(0.5)
+        } else {
+            0.
+        }
+    };
+    let (a, b) = (cut(z.val()), 1. - cut(x.val()));
+    let rule = ql_math::quadrature::gauss_legendre(32);
+    let (mut average, mut sensitivity) = (T::zero(), T::zero());
+    for (lo, hi) in [(0., a), (a, b), (b, 1.)] {
+        if lo == hi {
+            continue;
+        }
+        for (&node, &w) in rule.nodes().iter().zip(rule.weights()) {
+            let u = lo + (hi - lo) * (node + 1.) * 0.5;
+            let loading = T::one() + t * (1. - u) * decay_ratio(x * (1. - u));
+            let weight = loading * loading * (w * (hi - lo) * 0.5);
+            let decay = -z * u;
+            let initial = weight * decay.exp();
+            average += v0 * initial - theta * (weight * decay.exp_m1());
+            sensitivity += initial;
+        }
+    }
+    let sigma = average.sqrt();
+    let root_t = t.sqrt();
+    let d1 = sigma * root_t * 0.5;
+    let call = f0 * (d1 * std::f64::consts::FRAC_1_SQRT_2).erf();
+    let vega = if t.val() == 0. {
+        T::zero()
+    } else {
+        f0 * d1.norm_pdf() * root_t * (sensitivity * 0.5 / sigma)
+    };
     TrolleSchwartzUnspannedStochasticVolatilityAnalytics {
-        spanned_futures_price: f_model,
-        integrated_unspanned_futures_variance: int_var,
-        usv_effective_implied_volatility: sig_usv,
-        usv_atm_futures_option_value: call_val,
-        unspanned_variance_exposure_vega: vega_unspanned,
+        spanned_futures_price: f0,
+        integrated_unspanned_futures_variance: average * t,
+        usv_effective_implied_volatility: sigma,
+        usv_atm_futures_option_value: call,
+        unspanned_variance_exposure_vega: vega,
     }
 }
 
@@ -1529,15 +1711,14 @@ pub struct HendersonPearsonWangClnHedgingAnalytics<T: Real> {
     pub effective_hedging_demand_share: T,
     /// Pricing-date abnormal commodity futures return $\Delta P_{\text{pricing}}$ (in bps).
     pub pricing_date_futures_abnormal_return_bps: T,
-    /// Subsequent post-pricing partial reversal $\Delta P_{\text{rev}}$ (in bps).
+    /// Magnitude of the subsequent reversal, in bps.
     pub subsequent_reversal_decay_bps: T,
     /// Net permanent financialization hedging price impact (in bps).
     pub net_permanent_hedging_price_impact_bps: T,
 }
 
-/// Evaluates the Henderson, Pearson & Wang (2015, *RFS* 28(5)) identification
-/// of non-informational financial investor flow impact on commodity futures
-/// prices via Commodity-Linked Note (CLN) pricing-date hedging trades.
+/// Pricing-date hedge scenario motivated by Henderson, Pearson & Wang (2015).
+/// The impact slopes are scenario coefficients.
 #[inline]
 pub fn evaluate_henderson_pearson_wang_commodity_linked_note_hedging<T: Real>(
     spec: &HendersonPearsonWangClnHedgingSpec<T>,
@@ -1545,26 +1726,21 @@ pub fn evaluate_henderson_pearson_wang_commodity_linked_note_hedging<T: Real>(
     let one = T::one();
     let bps = T::from_f64(10_000.0);
 
-    let n_cln = spec.cln_issuance_notional_musd.max_val(T::from_f64(1.0));
-    let delta_n = spec
-        .embedded_note_futures_delta
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(1.0));
-    let m_depth = spec
-        .futures_open_interest_depth_musd
-        .max_val(T::from_f64(50.0));
-    let gamma_a = spec
-        .arbitrageur_risk_aversion_gamma
-        .max_val(T::from_f64(0.5));
-    let sig_c = spec
-        .daily_commodity_volatility_sigma_c
-        .max_val(T::from_f64(0.002));
-    let theta_rev = spec
-        .post_pricing_reversal_fraction_theta
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.95));
+    let fraction = |x: T| {
+        if x.val() <= 1. {
+            storage_quantity(x)
+        } else {
+            T::from_f64(f64::NAN)
+        }
+    };
+    let n_cln = storage_quantity(spec.cln_issuance_notional_musd);
+    let delta_n = fraction(spec.embedded_note_futures_delta);
+    let m_depth = positive_quote(spec.futures_open_interest_depth_musd);
+    let gamma_a = storage_quantity(spec.arbitrageur_risk_aversion_gamma);
+    let sig_c = storage_quantity(spec.daily_commodity_volatility_sigma_c);
+    let theta_rev = fraction(spec.post_pricing_reversal_fraction_theta);
 
-    let q_share = (delta_n * n_cln) / m_depth;
+    let q_share = ql_math::scaled_math::mul_ratio(delta_n, n_cln, m_depth);
     let perm_slope = gamma_a * sig_c * sig_c * T::from_f64(45.0);
     let temp_slope = T::from_f64(0.28) * sig_c;
     let pricing_ret_bps = bps * q_share * (perm_slope + temp_slope);
@@ -1641,8 +1817,8 @@ pub fn evaluate_deaton_laroque_competitive_storage_stockout_kink<T: Real>(
     }
 }
 /// Specification for the Bessembinder, Coughenour, Seguin & Smoller (1995,
-/// *Journal of Finance* 50(1), 361–375) equilibrium futures term-structure
-/// test of spot commodity price mean reversion ($\partial F(t,T)/\partial S_t < 1$).
+/// *Journal of Finance* 50(1), 361–375) futures term-structure test of spot
+/// commodity price mean reversion, using a log-OU scenario.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BessembinderFuturesMeanReversionSpec<T: Real> {
     /// Current spot commodity price $S_t$ (e.g., `78.0`).
@@ -1676,20 +1852,23 @@ pub struct BessembinderFuturesMeanReversionAnalytics<T: Real> {
 pub fn evaluate_bessembinder_coughenour_seguin_smoller_futures_mean_reversion<T: Real>(
     spec: &BessembinderFuturesMeanReversionSpec<T>,
 ) -> BessembinderFuturesMeanReversionAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let s = spec.spot_price.max_val(T::from_f64(1.0));
-    let s_bar = spec.long_run_marginal_cost.max_val(T::from_f64(1.0));
-    let kappa = spec.mean_reversion_speed.max_val(T::from_f64(0.02));
-    let sig = spec.spot_volatility.max_val(T::from_f64(0.02));
-    let tau = spec.maturity_years.max_val(T::from_f64(0.10));
+    let s = positive_quote(spec.spot_price);
+    let level = positive_quote(spec.long_run_marginal_cost);
+    let kappa = storage_quantity(spec.mean_reversion_speed);
+    let sig = storage_quantity(spec.spot_volatility);
+    let tau = storage_quantity(spec.maturity_years);
 
-    let elast = (-kappa * tau).exp();
-    let var_term = T::from_f64(0.25) * sig * sig * (one - elast * elast) / kappa;
-    let s_ln = s.ln();
-    let ln_f = elast * s_ln + (one - elast) * s_bar.ln() + var_term;
-    let f_price = ln_f.exp();
-    let basis_slope = (ln_f - s_ln) / tau;
-    let sig_f = sig * elast;
+    let x = kappa * tau;
+    let gap = ql_math::scaled_math::log_ratio(level, s);
+    let convexity = sig * decay_ratio(x * 2.) * sig * 0.5;
+    let basis_slope = kappa * decay_ratio(x) * gap + convexity;
+    let elast = (-x).exp();
+    let f_price = if x.val() < 0.5 {
+        carried_price(s, basis_slope * tau)
+    } else {
+        carried_price(level, convexity * tau - elast * gap)
+    };
+    let sig_f = carried_price(sig, -x);
 
     BessembinderFuturesMeanReversionAnalytics {
         futures_to_spot_elasticity: elast,
@@ -1722,7 +1901,7 @@ pub struct LitzenbergerRabinowitzExtractionOptionSpec<T: Real> {
 pub struct LitzenbergerRabinowitzExtractionOptionAnalytics<T: Real> {
     /// Implied equilibrium annualized backwardation rate $\delta^*(\sigma_S)$ required for active production.
     pub equilibrium_backwardation_rate: T,
-    /// Real-option waiting value of unextracted reserves per barrel.
+    /// Reserve value per barrel at the active-production trigger.
     pub reserve_waiting_option_value: T,
     /// Equilibrium futures price $F(t,\tau) = S_t e^{(r - \delta^*)\tau}$.
     pub equilibrium_futures_price: T,
@@ -1730,33 +1909,23 @@ pub struct LitzenbergerRabinowitzExtractionOptionAnalytics<T: Real> {
     pub volatility_backwardation_sensitivity: T,
 }
 
-/// Evaluates the Litzenberger & Rabinowitz (1995) real-option extraction
-/// equilibrium futures backwardation and reserve option value.
+/// Infer the yield that places spot at the perpetual extraction trigger.
+/// A finite implied yield requires spot above the extraction cost.
 #[inline]
 pub fn evaluate_litzenberger_rabinowitz_extraction_option_backwardation<T: Real>(
     spec: &LitzenbergerRabinowitzExtractionOptionSpec<T>,
 ) -> LitzenbergerRabinowitzExtractionOptionAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let half = T::from_f64(0.5);
-    let s = spec.spot_price.max_val(T::from_f64(5.0));
-    let k_ext = spec.marginal_extraction_cost.max_val(T::from_f64(1.0));
-    let r = spec.risk_free_rate.max_val(T::from_f64(0.005));
-    let sig = spec.spot_volatility.max_val(T::from_f64(0.05));
-    let tau = spec.maturity_years.max_val(T::from_f64(0.10));
+    let s = positive_quote(spec.spot_price);
+    let cost = storage_quantity(spec.marginal_extraction_cost);
+    let r = spec.risk_free_rate;
+    let sig = storage_quantity(spec.spot_volatility);
+    let waiting_opt = positive_quote(s - cost);
 
-    // For immediate extraction to be optimal (S >= S^* = beta / (beta - 1) * K_ext),
-    // net convenience/backwardation rate delta^* must increase with volatility sigma^2
-    let moneyness = (s / k_ext).max_val(T::from_f64(1.08));
-    let target_beta = moneyness / (moneyness - one);
-    let sig2 = sig * sig;
-
-    // From fundamental quadratic: 0.5 * sig^2 * beta*(beta - 1) + (r - delta^*)*beta - r = 0
-    // => delta^* = r * (beta - 1)/beta + 0.5 * sig^2 * (beta - 1)
-    let delta_star = r * ((target_beta - one) / target_beta) + half * sig2 * (target_beta - one);
-    let d_delta_dsig = sig * (target_beta - one);
-
-    let waiting_opt = k_ext / (target_beta - one) * (one + T::from_f64(0.15) * sig * tau.sqrt());
-    let f_price = s * ((r - delta_star) * tau).exp();
+    // At indifference V(S) = S − K and β − 1 = K/(S − K).
+    let d_delta_dsig = ql_math::scaled_math::mul_ratio(sig, cost, waiting_opt);
+    let delta_star = r * (cost / s) + sig * d_delta_dsig * 0.5;
+    let growth = storage_growth(s, r - delta_star, spec.maturity_years);
+    let f_price = carried_price(s, growth);
 
     LitzenbergerRabinowitzExtractionOptionAnalytics {
         equilibrium_backwardation_rate: delta_star,
@@ -2065,20 +2234,20 @@ pub struct GemanNguyenInventoryForwardCurveReport<T> {
 pub fn evaluate_geman_nguyen_scarcity_forward_curve_dynamics<T: Real>(
     cfg: &GemanNguyenInventoryForwardCurveConfig<T>,
 ) -> GemanNguyenInventoryForwardCurveReport<T> {
-    let spot = cfg.spot_price.max_val(T::from_f64(0.5));
-    let inv = cfg.reconstructed_world_inventory.max_val(T::from_f64(0.03));
-    let gamma = cfg.scarcity_elasticity_gamma.max_val(T::from_f64(0.05));
+    let spot = cfg.spot_price;
+    let inv = positive_quote(cfg.reconstructed_world_inventory);
+    let gamma = storage_quantity(cfg.scarcity_elasticity_gamma);
     let harvest = cfg.seasonal_harvest_amplitude;
-    let tau = cfg.maturity_years.max_val(T::from_f64(0.05));
+    let tau = storage_quantity(cfg.maturity_years);
 
-    let inv_scarcity = T::one() / inv.pow(gamma);
+    let inv_scarcity = inv.pow(-gamma);
     let scarcity_shadow_convenience_yield =
         T::from_f64(0.038) * inv_scarcity + harvest * (T::one() + T::from_f64(0.35) * tau);
     let inventory_driven_spot_volatility = T::from_f64(0.14)
         * (T::one() + T::from_f64(0.28) * inv_scarcity + T::from_f64(0.45) * harvest.abs());
     let financing_storage_rate = T::from_f64(0.055);
     let net_carry = financing_storage_rate - scarcity_shadow_convenience_yield;
-    let equilibrium_futures_price = spot * (net_carry * tau).exp();
+    let equilibrium_futures_price = carried_price(spot, storage_growth(spot, net_carry, tau));
     let backwardation_slope_bps =
         T::from_f64(10000.0) * (scarcity_shadow_convenience_yield - financing_storage_rate);
 
@@ -2090,8 +2259,9 @@ pub fn evaluate_geman_nguyen_scarcity_forward_curve_dynamics<T: Real>(
     }
 }
 
-/// Configuration for the Fama–French (1987) commodity futures basis regression
-/// splitting the interest-adjusted basis into expected spot change and risk premium.
+/// Log-basis version of the Fama–French (1987) storage and forecast split.
+/// Supply continuously compounded carry and warehousing costs over the
+/// same horizon as the basis. The forecast regression has zero intercept.
 ///
 /// Reference: Fama, E. F. & French, K. R. (1987), *"Commodity Futures Prices: Some
 /// Evidence on Forecast Power, Premiums, and the Theory of Storage"*, *Journal of Business* 60(1), 55–73.
@@ -2101,11 +2271,11 @@ pub struct FamaFrenchCommodityStorageBasisConfig<T> {
     pub log_futures_spot_basis: T,
     /// Risk-free interest rate over contract horizon $R_{t,T}$.
     pub interest_rate_carry: T,
-    /// Physical marginal warehousing cost rate $w_{t,T} > 0$.
+    /// Nonnegative physical marginal warehousing cost over the horizon.
     pub physical_warehousing_cost: T,
-    /// Forecast-power slope coefficient $\beta_{\Delta S} \in (0, 1)$ on the basis.
+    /// Forecast slope on the log basis, from zero to one inclusive.
     pub spot_forecast_slope_beta: T,
-    /// Inventory scarcity amplification index $I_{\text{scarce}} > 0$.
+    /// Retained for compatibility. A scarcity index alone cannot determine return variances.
     pub inventory_scarcity_index: T,
 }
 
@@ -2118,7 +2288,7 @@ pub struct FamaFrenchCommodityStorageBasisReport<T> {
     pub predicted_spot_appreciation_bps: T,
     /// Basis-implied expected futures risk premium $\mathbb{E}_t[\ln S_T - \ln F_{t,T}]$ (bps).
     pub expected_futures_risk_premium_bps: T,
-    /// Storage-theory spot-to-futures variance ratio.
+    /// NaN because neither spot nor futures return variance is supplied.
     pub spot_to_futures_variance_ratio: T,
 }
 
@@ -2128,35 +2298,31 @@ pub fn evaluate_fama_french_commodity_basis_storage_split<T: Real>(
     cfg: &FamaFrenchCommodityStorageBasisConfig<T>,
 ) -> FamaFrenchCommodityStorageBasisReport<T> {
     let basis = cfg.log_futures_spot_basis;
-    let r_carry = cfg.interest_rate_carry;
-    let warehouse = cfg.physical_warehousing_cost.max_val(T::from_f64(0.002));
-    let beta_s = cfg
-        .spot_forecast_slope_beta
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
-    let scarcity = cfg.inventory_scarcity_index.max_val(T::from_f64(0.10));
+    let warehouse = storage_quantity(cfg.physical_warehousing_cost);
+    let beta = cfg.spot_forecast_slope_beta;
+    let beta = if beta.val() <= 1. {
+        storage_quantity(beta)
+    } else {
+        T::from_f64(f64::NAN)
+    };
 
-    let marginal_convenience_yield_bps = T::from_f64(10000.0)
-        * (r_carry + warehouse * (T::one() + T::from_f64(0.25) * scarcity) - basis);
-    let predicted_spot_appreciation_bps = T::from_f64(10000.0)
-        * (beta_s * basis + T::from_f64(0.12) * r_carry + T::from_f64(0.008) * scarcity);
-    let beta_p = T::one() - beta_s;
-    let expected_futures_risk_premium_bps =
-        T::from_f64(10000.0) * (-beta_p * basis + T::from_f64(0.18) * warehouse * scarcity);
-    let spot_to_futures_variance_ratio = T::one()
-        + T::from_f64(0.35) * scarcity
-        + T::from_f64(0.0004) * marginal_convenience_yield_bps.max_val(T::zero());
+    // The long futures premium is E[log S_T] − log F, so appreciation
+    // less premium equals the original log basis.
+    let marginal_convenience_yield_bps =
+        net_storage_rate(cfg.interest_rate_carry, warehouse, basis) * 10_000.;
+    let predicted_spot_appreciation_bps = beta * basis * 10_000.;
+    let expected_futures_risk_premium_bps = (beta - T::one()) * basis * 10_000.;
 
     FamaFrenchCommodityStorageBasisReport {
         marginal_convenience_yield_bps,
         predicted_spot_appreciation_bps,
         expected_futures_risk_premium_bps,
-        spot_to_futures_variance_ratio,
+        spot_to_futures_variance_ratio: T::from_f64(f64::NAN),
     }
 }
 
-/// Configuration for the Chiarella, Kang, Nikitopoulos & Tô (2013, *Journal of Futures Markets*
-/// 33(4), 328-351) hump-shaped crude oil futures volatility term structure model.
+/// Hump-shaped oil volatility after Chiarella, Kang, Nikitopoulos & Tô
+/// (2013, *Energy Economics* 40, 989–1000), with an added long-run floor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChiarellaKangNikitopoulosHumpVolSpec<S> {
     /// Short-end spot volatility intercept $\sigma_0$ (e.g. 0.32).
@@ -2176,7 +2342,7 @@ pub struct ChiarellaKangNikitopoulosHumpVolSpec<S> {
 pub struct ChiarellaKangNikitopoulosHumpVolReport<S> {
     /// Instantaneous futures return volatility $\sigma_F(\tau)$ at maturity $\tau$.
     pub instantaneous_futures_volatility: S,
-    /// Maturity $\tau^* > 0$ where the volatility term structure reaches its hump peak.
+    /// Peak maturity, zero for a declining curve or infinity for an unattained supremum.
     pub hump_peak_maturity_years: S,
     /// Hump volatility wedge $\sigma_F(\tau) - \sigma_{\text{monotone}}(\tau)$ above pure Samuelson decay.
     pub hump_volatility_wedge: S,
@@ -2189,32 +2355,42 @@ pub struct ChiarellaKangNikitopoulosHumpVolReport<S> {
 pub fn evaluate_chiarella_kang_nikitopoulos_hump_oil_futures_vol<S: Real>(
     cfg: &ChiarellaKangNikitopoulosHumpVolSpec<S>,
 ) -> ChiarellaKangNikitopoulosHumpVolReport<S> {
-    let s0 = cfg.short_spot_volatility_sigma0.max_val(S::from_f64(0.02));
-    let s1 = cfg.hump_amplitude_sigma1.max_val(S::from_f64(0.01));
-    let s_inf = cfg.long_run_volatility_floor.max_val(S::from_f64(0.01));
-    let kap = cfg.reversion_decay_kappa.max_val(S::from_f64(0.10));
-    let tau = cfg.futures_maturity_years.max_val(S::from_f64(0.05));
-
-    // Nelson-Siegel / HJM hump-shaped volatility curve: sigma_F(tau) = s_inf + (s0 - s_inf + s1 * tau) * exp(-kap * tau)
-    let exp_kt = (-kap * tau).exp();
-    let monotone_vol = s_inf + (s0 - s_inf) * exp_kt;
-    let hump_wedge = s1 * tau * exp_kt;
-    let inst_vol = monotone_vol + hump_wedge;
-
-    // Peak maturity tau* = 1/kap - (s0 - s_inf)/s1 smoothed to stay positive
-    let raw_peak = S::one() / kap - (s0 - s_inf) / (s1 + S::from_f64(0.15));
-    let peak_tau = S::from_f64(0.5) * (raw_peak + (raw_peak * raw_peak + S::from_f64(0.04)).sqrt());
-
-    // Average volatility over [0, tau]
-    let b1 = (S::one() - exp_kt) / (kap * tau);
-    let b2 = (b1 - exp_kt) / kap;
-    let int_vol = s_inf + (s0 - s_inf) * b1 + s1 * b2;
-
+    let s0 = storage_quantity(cfg.short_spot_volatility_sigma0);
+    let s1 = storage_quantity(cfg.hump_amplitude_sigma1);
+    let s_inf = storage_quantity(cfg.long_run_volatility_floor);
+    let kap = storage_quantity(cfg.reversion_decay_kappa);
+    let tau = storage_quantity(cfg.futures_maturity_years);
+    let peak = if [s0, s1, s_inf, kap].iter().any(|v| v.val().is_nan()) {
+        S::from_f64(f64::NAN)
+    } else if s1.val() == 0. {
+        if kap.val() > 0. && s_inf.val() > s0.val() {
+            S::from_f64(f64::INFINITY)
+        } else {
+            S::zero()
+        }
+    } else if kap.val() == 0. {
+        S::from_f64(f64::INFINITY)
+    } else {
+        (S::one() / kap - (s0 - s_inf) / s1).max_val(S::zero())
+    };
+    let curve = |u: S| {
+        let exponent = -kap * u;
+        let wedge = s1 * carried_price(u, exponent);
+        (
+            carried_price(s0, exponent) - s_inf * exponent.exp_m1() + wedge,
+            wedge,
+        )
+    };
+    let (instant, wedge) = curve(tau);
+    let mut rms = S::zero();
+    integrate_loadings((kap * tau).val(), 1., |u, weight| {
+        rms = ql_math::scaled_math::hypot(rms, curve(tau * u).0 * weight.sqrt());
+    });
     ChiarellaKangNikitopoulosHumpVolReport {
-        instantaneous_futures_volatility: inst_vol,
-        hump_peak_maturity_years: peak_tau,
-        hump_volatility_wedge: hump_wedge,
-        integrated_black_option_volatility: int_vol,
+        instantaneous_futures_volatility: instant,
+        hump_peak_maturity_years: peak,
+        hump_volatility_wedge: wedge,
+        integrated_black_option_volatility: rms,
     }
 }
 
@@ -2406,7 +2582,7 @@ pub struct PilipovicTwoFactorEnergySpec<S> {
     pub equilibrium_long_term_price: S,
     /// Mean-reversion speed `alpha_S` of spot price toward `L_t` (e.g. 2.6).
     pub spot_mean_reversion_speed: S,
-    /// Risk-adjusted equilibrium drift `mu_L - lambda_L * sigma_L` of `L_t` (e.g. 0.025).
+    /// Risk-neutral arithmetic drift of the equilibrium price (e.g. 0.025).
     pub risk_neutral_equilibrium_drift: S,
     /// Instantaneous spot volatility `sigma_S` (e.g. 0.44) at maturity `T = 0.75` yr.
     pub spot_volatility: S,
@@ -2421,34 +2597,41 @@ pub struct PilipovicTwoFactorEnergyMetrics<S> {
     pub transient_spot_basis_contribution: S,
     /// Term-attenuated forward return volatility `sigma_F(T)`.
     pub forward_return_volatility: S,
-    /// Implied annualized roll yield `(S_0 - F(0, T)) / (T * S_0)` in %.
+    /// Implied annualized roll yield `(S_0 - F(0, T)) / (T * S_0)` in %, undefined at zero spot.
     pub implied_roll_yield_pct: S,
 }
 
-/// Evaluates the Pilipovic (1998) two-factor energy forward price and Samuelson
-/// volatility attenuation at `T = 0.75` years.
+/// Arithmetic mean reversion dS = α(L−S)dt + σₛ S dW, with E[L(t)] = L₀ exp(μt).
+/// The 0.75-year scenario uses independent shocks and σₗ = 0.16 + 0.15 σₛ.
 #[inline]
 pub fn evaluate_pilipovic_two_factor_energy_forward<S: Real>(
     spec: &PilipovicTwoFactorEnergySpec<S>,
 ) -> PilipovicTwoFactorEnergyMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(5.0));
-    let l0 = spec.equilibrium_long_term_price.max_val(S::from_f64(5.0));
-    let alpha = spec.spot_mean_reversion_speed.max_val(S::from_f64(0.10));
-    let mu_q = spec.risk_neutral_equilibrium_drift;
-    let sig_s = spec.spot_volatility.max_val(S::from_f64(0.05));
-    let t = S::from_f64(0.75);
-
-    let decay = (-alpha * t).exp();
-    let transient = (s0 - l0) * decay;
-    let eq_component = l0 * (mu_q * t).exp();
-    let fwd_price = transient + eq_component;
-
-    let sig_l = S::from_f64(0.16) + S::from_f64(0.15) * sig_s;
-    let sig_s_decay = sig_s * decay;
-    let fwd_var =
-        sig_s_decay * sig_s_decay + sig_l * sig_l * (S::one() - S::from_f64(0.35) * decay);
-    let fwd_vol = fwd_var.sqrt();
-    let roll_yield_pct = S::from_f64(100.0) * (s0 - fwd_price) / (t * s0);
+    let s0 = storage_quantity(spec.spot_price);
+    let l0 = storage_quantity(spec.equilibrium_long_term_price);
+    let sig_s = storage_quantity(spec.spot_volatility);
+    let a = storage_quantity(spec.spot_mean_reversion_speed) * 0.75;
+    let b = spec.risk_neutral_equilibrium_drift * 0.75;
+    let transient = carried_price(s0 - l0, -a);
+    let short = carried_price(s0, -a);
+    // Factor out the larger exponential, including the removable μ = −α case.
+    let z = a + b;
+    let (shift, gap) = if z.val() >= 0. { (b, z) } else { (-a, -z) };
+    let equilibrium = carried_price(l0 * (a * decay_ratio(gap)), shift);
+    let fwd_price = short + equilibrium;
+    let sig_l = sig_s * 0.15 + 0.16;
+    let fwd_vol = ql_math::scaled_math::hypot(
+        sig_s * (short / fwd_price),
+        sig_l * (equilibrium / fwd_price),
+    );
+    // At small drift, integrate the change in equilibrium from its initial
+    // level. The roll can be nonzero even when F rounds to spot.
+    let roll = if b.val().abs() <= 0.5 {
+        (s0 - l0) * -(-a).exp_m1() - l0 * b * (a * exponential_b(-b, z, 1.))
+    } else {
+        s0 * -(-a).exp_m1() - equilibrium
+    };
+    let roll_yield_pct = roll / positive_quote(s0) * (100. / 0.75);
 
     PilipovicTwoFactorEnergyMetrics {
         pilipovic_forward_price: fwd_price,
@@ -2492,45 +2675,31 @@ pub struct CortazarNaranjoGaussianOilMetrics<S> {
     pub long_term_variance_share: S,
 }
 
-/// Evaluates the Cortazar & Naranjo (2006) multi-factor Gaussian oil futures
-/// curve and term structure of volatility at `T = 1.5` years.
+/// Independent Gaussian factors at 1.5 years with zero risk-neutral log drift.
+/// The price integrates factor variances. Return volatility and its shares are instantaneous.
 #[inline]
 pub fn evaluate_cortazar_naranjo_multifactor_oil_futures<S: Real>(
     spec: &CortazarNaranjoGaussianOilSpec<S>,
 ) -> CortazarNaranjoGaussianOilMetrics<S> {
-    let xi1 = spec.long_term_log_price_xi1.max_val(S::from_f64(2.0));
-    let xi2 = spec.short_term_scarcity_factor_xi2;
-    let xi3 = spec.medium_term_curvature_factor_xi3;
-    let kap2 = spec
-        .short_factor_reversion_kappa2
-        .max_val(S::from_f64(0.20));
-    let sig1 = spec
-        .long_factor_volatility_sigma1
-        .max_val(S::from_f64(0.05));
-    let t = S::from_f64(1.5);
-
-    let kap3 = S::from_f64(0.55);
-    let load2 = (-kap2 * t).exp();
-    let load3 = (-kap3 * t).exp();
-    let transient = xi2 * load2 + xi3 * load3;
-
+    let x = storage_quantity(spec.short_factor_reversion_kappa2) * 1.5;
+    let y = S::from_f64(0.55 * 1.5);
+    let sig1 = storage_quantity(spec.long_factor_volatility_sigma1);
+    let transient = carried_price(spec.short_term_scarcity_factor_xi2, -x)
+        + carried_price(spec.medium_term_curvature_factor_xi3, -y);
     let sig2 = S::from_f64(0.36);
     let sig3 = S::from_f64(0.18);
-    let sig1_sq = sig1 * sig1;
-    let sig2_load = sig2 * load2;
-    let sig3_load = sig3 * load3;
-    let inst_var = sig1_sq + sig2_load * sig2_load + sig3_load * sig3_load;
-    let inst_vol = inst_var.sqrt();
-
-    let log_fwd = xi1 + transient + S::from_f64(0.5) * inst_var * t * S::from_f64(0.45);
-    let fwd_price = log_fwd.exp();
-    let lt_share = sig1_sq / inst_var;
-
+    let instant = ql_math::scaled_math::hypot(
+        sig1,
+        ql_math::scaled_math::hypot(sig2 * (-x).exp(), sig3 * (-y).exp()),
+    );
+    let variance =
+        (sig1 * sig1 + sig2 * sig2 * decay_ratio(x * 2.) + sig3 * sig3 * decay_ratio(y * 2.)) * 1.5;
+    let share = sig1 / instant;
     CortazarNaranjoGaussianOilMetrics {
-        oil_futures_price: fwd_price,
+        oil_futures_price: (spec.long_term_log_price_xi1 + transient + variance * 0.5).exp(),
         transient_curve_slope_factor: transient,
-        futures_return_volatility: inst_vol,
-        long_term_variance_share: lt_share,
+        futures_return_volatility: instant,
+        long_term_variance_share: share * share,
     }
 }
 
@@ -2731,7 +2900,7 @@ pub struct MiltersenSchwartzFuturesOptionMetrics<S: Real> {
     pub integrated_futures_variance: S,
     /// Annualized effective futures implied volatility $\hat{\sigma}_F$.
     pub effective_futures_volatility: S,
-    /// Convexity drift adjustment between forward and futures price (bps).
+    /// Log futures-to-forward convexity, ln(F_fut / F_fwd) in basis points.
     pub futures_forward_convexity_bps: S,
     /// European call option price on the commodity futures contract.
     pub futures_call_option_price: S,
@@ -2742,41 +2911,83 @@ pub struct MiltersenSchwartzFuturesOptionMetrics<S: Real> {
 pub fn evaluate_miltersen_schwartz_convenience_futures_option<S: Real>(
     spec: &MiltersenSchwartzFuturesOptionSpec<S>,
 ) -> MiltersenSchwartzFuturesOptionMetrics<S> {
-    let t_opt = spec.option_expiry.max_val(S::from_f64(1e-4));
-    let dt_rem = (spec.futures_maturity - t_opt).max_val(S::from_f64(1e-4));
-    let ke = spec.convenience_mean_reversion.max_val(S::from_f64(1e-4));
-    let kf = spec.rate_mean_reversion.max_val(S::from_f64(1e-4));
-    let two = S::from_f64(2.0);
-    let half = S::from_f64(0.5);
+    let t = spec.option_expiry.max_val(S::zero());
+    let tf = spec.futures_maturity.max_val(t);
+    let e = YieldLoading::new(spec.convenience_mean_reversion, t, tf);
+    let f = YieldLoading::new(spec.rate_mean_reversion, t, tf);
+    let bond = YieldLoading::new(spec.rate_mean_reversion, t, t);
+    let product = integrated_b_product(e.x, f.x, 1.);
+    let centered = product - decay_moment2(e.x) * decay_moment2(f.x);
 
-    let b_e = (S::one() - (-ke * dt_rem).exp()) / ke + S::from_f64(0.35) / ke;
-    let b_f = (S::one() - (-kf * dt_rem).exp()) / kf + S::from_f64(0.35) / kf;
+    // Time-averaged variance of (sigma_s, -sigma_e B_e, sigma_f B_f).
+    let unit = vol_unit([
+        spec.spot_volatility,
+        spec.convenience_yield_volatility,
+        spec.interest_rate_volatility,
+    ]);
+    let s = in_units(spec.spot_volatility, unit);
+    let se = in_units(spec.convenience_yield_volatility, unit);
+    let sf = in_units(spec.interest_rate_volatility, unit);
+    let a = se * e.mean;
+    let b = sf * f.mean;
+    let rho = spec.corr_convenience_rate;
+    let u = spec.corr_spot_convenience;
+    let v = spec.corr_spot_rate;
+    let along_spot = s - u * a + v * b;
+    let residual = (S::one() - u) * (S::one() + u) * a * a
+        + (S::one() - v) * (S::one() + v) * b * b
+        - (rho - u * v) * a * b * 2.;
+    let dispersion =
+        e.dispersion(se) + f.dispersion(sf) - rho * (se * e.scale) * (sf * f.scale) * centered * 2.;
+    let mut variance = along_spot * along_spot + residual + dispersion;
 
-    let sig_s = spec.spot_volatility;
-    let sig_e = spec.convenience_yield_volatility * b_e;
-    let sig_r = spec.interest_rate_volatility * b_f;
-
-    let sig_r_sq = sig_r * sig_r;
-    let cov_sr = spec.corr_spot_rate * sig_s * sig_r;
-    let cov_er = spec.corr_convenience_rate * sig_e * sig_r;
-    let inst_var = (sig_s * sig_s + sig_e * sig_e + sig_r_sq
-        - spec.corr_spot_convenience * sig_s * sig_e * two
-        + cov_sr * two
-        - cov_er * two)
-        .max_val(S::from_f64(1e-6));
-
-    let int_var = inst_var * t_opt;
-    let eff_vol = inst_var.sqrt();
-
-    let conv_adj = (cov_sr - cov_er + sig_r_sq) * t_opt;
-
-    let sqrt_var = int_var.sqrt();
-    let f0 = spec.futures_price.max_val(S::from_f64(1e-4));
-    let k = spec.option_strike.max_val(S::from_f64(1e-4));
-    let d1 = ((f0 / k).ln() + int_var * half) / sqrt_var;
-    let d2 = d1 - sqrt_var;
-    let disc = (-spec.discount_rate * t_opt).exp();
-    let call_val = disc * (f0 * d1.norm_cdf() - k * d2.norm_cdf());
+    // Discounting to option expiry tilts the futures law by the bond loading.
+    let mut convexity = t
+        * sf
+        * (bond.mean * (v * s - rho * a + b) - rho * se * e.scale * bond.scale * centered
+            + sf * f.scale
+                * t
+                * (integrated_decay_square(f.x) - decay_moment2(f.x) * decay_moment2(f.x)));
+    if variance.val() <= 1e-8 * (a.val() * a.val() + b.val() * b.val())
+        && (a.val() != 0. || b.val() != 0.)
+    {
+        // Near a full hedge integrate the signed difference itself. Evaluate
+        // B_f-B_e as a divided difference even at equal mean reversions.
+        let (ke, kf) = (spec.convenience_mean_reversion, spec.rate_mean_reversion);
+        let (low, high) = if ke.val() <= kf.val() {
+            (ke, kf)
+        } else {
+            (kf, ke)
+        };
+        variance = S::zero();
+        convexity = S::zero();
+        integrate_loadings(low.val() * t.val(), 1., |fraction, weight| {
+            let rem = t * fraction;
+            let tau = (tf - t) + rem;
+            let be = tau * decay_ratio(ke * tau);
+            let diff = (ke - kf) * tau * tau * exponential_b(low * tau, (high - low) * tau, 1.);
+            let signed = (sf - rho * se) * be + sf * diff + v * s;
+            let cost = se * be;
+            let perp = (S::one() - v) * (S::one() + v) * s * s
+                + (S::one() - rho) * (S::one() + rho) * cost * cost
+                - (u - v * rho) * s * cost * 2.;
+            variance += (signed * signed + perp) * weight;
+            convexity += t * sf * rem * decay_ratio(kf * rem) * signed * weight;
+        });
+    }
+    let variance = variance.max_val(S::zero());
+    let eff_vol = variance.sqrt() * unit;
+    let int_var = variance * t * unit * unit;
+    let conv_adj = convexity * unit * unit;
+    let forward = spec.futures_price * (-conv_adj).exp();
+    let call_val = black76_price(
+        forward,
+        spec.option_strike,
+        eff_vol,
+        t,
+        (-spec.discount_rate * t).exp(),
+        true,
+    );
 
     MiltersenSchwartzFuturesOptionMetrics {
         integrated_futures_variance: int_var,
@@ -2792,17 +3003,17 @@ pub fn evaluate_miltersen_schwartz_convenience_futures_option<S: Real>(
 pub struct KaldorWorkingStorageCurveSpec<S: Real> {
     /// Spot commodity price $S_0 > 0$.
     pub spot_price: S,
-    /// Normalized aggregate inventory-to-consumption ratio $I_t / I^* > 0$.
+    /// Normalized aggregate inventory-to-consumption ratio $I_t / I^* \ge 0$.
     pub normalized_inventory_ratio: S,
-    /// Physical warehouse cost rate $c_{\text{store}} > 0$ (annualized).
+    /// Physical warehouse cost rate $c_{\text{store}} \ge 0$ (annualized).
     pub physical_storage_cost_rate: S,
-    /// Convenience yield scarcity asymptote $\psi_{\text{scarcity}} > 0$.
+    /// Convenience yield scarcity asymptote $\psi_{\text{scarcity}} \ge 0$.
     pub scarcity_convenience_scale: S,
-    /// Working curve steepness exponent $\alpha_{\text{work}} > 0$.
+    /// Working curve steepness exponent $\alpha_{\text{work}} \ge 0$.
     pub working_curve_steepness: S,
-    /// Risk-free interest rate $r > 0$.
+    /// Annual continuously compounded financing rate.
     pub risk_free_rate: S,
-    /// Futures maturity $T > 0$ (years).
+    /// Futures maturity $T \ge 0$ (years).
     pub maturity_years: S,
 }
 
@@ -2819,25 +3030,25 @@ pub struct KaldorWorkingStorageCurveMetrics<S: Real> {
     pub futures_basis_pct: S,
 }
 
-/// Evaluates the Kaldor (1939) & Working (1949) storage supply curve and convenience yield.
+/// Kaldor–Working scenario with exponential inventory decay. All rates
+/// are annual decimals and the basis is in percentage points.
 #[inline]
 pub fn evaluate_kaldor_working_storage_curve_convenience_yield<S: Real>(
     spec: &KaldorWorkingStorageCurveSpec<S>,
 ) -> KaldorWorkingStorageCurveMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(1e-4));
-    let inv = spec.normalized_inventory_ratio.max_val(S::from_f64(0.05));
-    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
-
-    let conv_yield = spec.scarcity_convenience_scale * (-spec.working_curve_steepness * inv).exp();
-    let net_storage = spec.risk_free_rate + spec.physical_storage_cost_rate - conv_yield;
-    let fut_price = s0 * (net_storage * t).exp();
-    let basis_pct = ((fut_price - s0) / s0) * S::from_f64(100.0);
+    let inv = storage_quantity(spec.normalized_inventory_ratio);
+    let decay = storage_quantity(spec.working_curve_steepness);
+    let scale = storage_quantity(spec.scarcity_convenience_scale);
+    let conv_yield = carried_price(scale, -decay * inv);
+    let cost = storage_quantity(spec.physical_storage_cost_rate);
+    let net_storage = net_storage_rate(spec.risk_free_rate, cost, conv_yield);
+    let growth = storage_growth(spec.spot_price, net_storage, spec.maturity_years);
 
     KaldorWorkingStorageCurveMetrics {
         marginal_convenience_yield: conv_yield,
         working_net_storage_rate: net_storage,
-        equilibrium_futures_price: fut_price,
-        futures_basis_pct: basis_pct,
+        equilibrium_futures_price: carried_price(spec.spot_price, growth),
+        futures_basis_pct: growth.exp_m1() * 100.,
     }
 }
 
@@ -2850,17 +3061,17 @@ pub fn evaluate_kaldor_working_storage_curve_convenience_yield<S: Real>(
 pub struct BrennanSupplyOfStorageSpec<S> {
     /// Spot commodity price $S_0 > 0$.
     pub spot_price: S,
-    /// Normalized aggregate inventory level $I > 0$.
+    /// Normalized aggregate inventory level $I \ge 0$.
     pub inventory_level: S,
-    /// Marginal physical storage cost slope $w_1 > 0$ (with fixed base outlay $w_0 = 0.02$).
+    /// Marginal physical storage cost slope $w_1 \ge 0$ (with fixed base outlay $w_0 = 0.02$).
     pub physical_storage_cost_slope: S,
-    /// Inventory holder risk-aversion coefficient $\gamma_{\text{risk}} > 0$.
+    /// Inventory holder risk-aversion coefficient $\gamma_{\text{risk}} \ge 0$.
     pub inventory_risk_aversion: S,
-    /// Spot price volatility $\sigma_S > 0$.
+    /// Spot price volatility $\sigma_S \ge 0$.
     pub spot_volatility: S,
-    /// Scarcity convenience yield decay rate $\beta_I > 0$ (with $c_{\max} = 0.18$).
+    /// Scarcity convenience yield decay rate $\beta_I \ge 0$ (with $c_{\max} = 0.18$).
     pub convenience_decay_rate: S,
-    /// Futures contract maturity $T$ (years; risk-free rate $r_f = 0.035$).
+    /// Futures contract maturity $T$ (years with risk-free rate $r_f = 0.035$).
     pub maturity_years: S,
 }
 
@@ -2877,27 +3088,23 @@ pub struct BrennanSupplyOfStorageMetrics<S> {
     pub equilibrium_futures_price: S,
 }
 
-/// Evaluates the Brennan (1958) supply-of-storage equilibrium convenience
-/// yield, net marginal storage cost, and futures price.
+/// Brennan-style scenario with an inventory risk charge of `gamma * sigma² * I`.
+/// All rates are annual decimals. Storage starts at 2%, funding is 3.5% and
+/// the annual convenience yield starts at 18% with exponential inventory decay.
 #[inline]
 pub fn evaluate_brennan_supply_of_storage_convenience_yield<S: Real>(
     spec: &BrennanSupplyOfStorageSpec<S>,
 ) -> BrennanSupplyOfStorageMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(1e-2));
-    let inv = spec.inventory_level.max_val(S::from_f64(1e-3));
-    let w0 = S::from_f64(0.02);
-    let w1 = spec.physical_storage_cost_slope.max_val(S::from_f64(1e-4));
-    let gamma_r = spec.inventory_risk_aversion.max_val(S::from_f64(1e-4));
-    let sig = spec.spot_volatility.max_val(S::from_f64(1e-4));
-    let beta_i = spec.convenience_decay_rate.max_val(S::from_f64(1e-4));
-    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
-    let r_f = S::from_f64(0.035);
-    let c_max = S::from_f64(0.18);
-
-    let outlay_risk = w0 + (w1 + gamma_r * sig * sig) * inv;
-    let conv_yield = c_max * (-beta_i * inv).exp();
-    let net_cost = r_f + outlay_risk - conv_yield;
-    let f_eq = s0 * (net_cost * t).exp();
+    let inv = storage_quantity(spec.inventory_level);
+    let slope = storage_quantity(spec.physical_storage_cost_slope);
+    let gamma = storage_quantity(spec.inventory_risk_aversion);
+    let sigma = storage_quantity(spec.spot_volatility);
+    let decay = storage_quantity(spec.convenience_decay_rate);
+    let outlay_risk = S::from_f64(0.02) + (slope + gamma * sigma * sigma) * inv;
+    let conv_yield = (-decay * inv).exp() * 0.18;
+    let net_cost = outlay_risk + 0.035 - conv_yield;
+    let growth = storage_growth(spec.spot_price, net_cost, spec.maturity_years);
+    let f_eq = carried_price(spec.spot_price, growth);
 
     BrennanSupplyOfStorageMetrics {
         marginal_outlay_plus_risk_rate: outlay_risk,
@@ -2916,17 +3123,17 @@ pub fn evaluate_brennan_supply_of_storage_convenience_yield<S: Real>(
 pub struct TelserStorageFuturesEquilibriumSpec<S> {
     /// Spot commodity price $S_0 > 0$.
     pub spot_price: S,
-    /// Commercial inventory stock level $I > 0$.
+    /// Commercial inventory stock level $I \ge 0$.
     pub commercial_inventory: S,
-    /// Marginal convenience-yield scale parameter $\alpha_{\text{conv}} > 0$.
+    /// Marginal convenience-yield scale parameter $\alpha_{\text{conv}} \ge 0$.
     pub convenience_scale_alpha: S,
-    /// Marginal physical storage cost slope $c_1 > 0$ (with fixed cost $c_0 = 0.02$).
+    /// Marginal physical storage cost slope $c_1 \ge 0$ (with fixed cost $c_0 = 0.02$).
     pub storage_cost_slope: S,
-    /// Speculator risk-bearing aversion $\gamma_{\text{spec}} > 0$ on unhedged stocks.
+    /// Speculator risk-bearing aversion $\gamma_{\text{spec}} \ge 0$ on unhedged stocks.
     pub speculator_risk_aversion: S,
-    /// Spot price volatility $\sigma_S > 0$.
+    /// Spot price volatility $\sigma_S \ge 0$.
     pub spot_volatility: S,
-    /// Futures maturity $T$ (years; risk-free rate $r_f = 0.035$).
+    /// Futures maturity $T$ (years with risk-free rate $r_f = 0.035$).
     pub maturity_years: S,
 }
 
@@ -2943,27 +3150,24 @@ pub struct TelserStorageFuturesEquilibriumMetrics<S> {
     pub equilibrium_futures_price: S,
 }
 
-/// Evaluates the Telser (1958) commercial storage and futures hedging
-/// equilibrium.
+/// Telser-style scenario with 35% unhedged inventory, a 2% storage intercept
+/// and 3.5% funding. Annual basis equals funding plus storage less convenience
+/// yield and the speculative premium `0.35 * gamma * sigma² * I`.
 #[inline]
 pub fn evaluate_telser_futures_trading_storage_equilibrium<S: Real>(
     spec: &TelserStorageFuturesEquilibriumSpec<S>,
 ) -> TelserStorageFuturesEquilibriumMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(1e-2));
-    let inv = spec.commercial_inventory.max_val(S::from_f64(1e-3));
-    let alpha_c = spec.convenience_scale_alpha.max_val(S::from_f64(1e-4));
-    let c1 = spec.storage_cost_slope.max_val(S::from_f64(1e-4));
-    let gamma_s = spec.speculator_risk_aversion.max_val(S::from_f64(1e-4));
-    let sig = spec.spot_volatility.max_val(S::from_f64(1e-4));
-    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
-
-    let rf = S::from_f64(0.035);
-    let c0 = S::from_f64(0.02);
-    let c_phys = c0 + c1 * inv;
-    let y_conv = alpha_c / (inv + S::from_f64(0.25));
-    let pi_spec = gamma_s * sig * sig * S::from_f64(0.35) * inv;
-    let basis_rate = rf + c_phys - y_conv - pi_spec;
-    let f_eq = s0 * (basis_rate * t).exp();
+    let inv = storage_quantity(spec.commercial_inventory);
+    let alpha = storage_quantity(spec.convenience_scale_alpha);
+    let slope = storage_quantity(spec.storage_cost_slope);
+    let gamma = storage_quantity(spec.speculator_risk_aversion);
+    let sigma = storage_quantity(spec.spot_volatility);
+    let c_phys = slope * inv + 0.02;
+    let y_conv = alpha / (inv + 0.25);
+    let pi_spec = gamma * sigma * sigma * 0.35 * inv;
+    let basis_rate = c_phys + 0.035 - y_conv - pi_spec;
+    let growth = storage_growth(spec.spot_price, basis_rate, spec.maturity_years);
+    let f_eq = carried_price(spec.spot_price, growth);
 
     TelserStorageFuturesEquilibriumMetrics {
         marginal_convenience_yield: y_conv,
@@ -3041,7 +3245,7 @@ pub fn evaluate_chambers_bailey_periodic_storage_equilibrium<S: Real>(
 /// and real-option convenience yield model (`evaluate_considine_larson_inventory_uncertainty_convenience_yield`).
 ///
 /// Reference: Considine, T. J., & Larson, D. F. (2001), "Uncertainty and the convenience yield
-/// in crude oil inventories," *Energy Economics* 23(5), 533–548.
+/// in crude oil price backwardations," *Energy Economics* 23(5), 533–548.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConsidineLarsonInventoryUncertaintySpec<S: Real> {
     /// Spot crude oil price $P_t > 0$ ($/bbl, e.g., `78.0`).
@@ -3076,16 +3280,18 @@ pub struct ConsidineLarsonInventoryUncertaintyMetrics<S: Real> {
 pub fn evaluate_considine_larson_inventory_uncertainty_convenience_yield<S: Real>(
     spec: &ConsidineLarsonInventoryUncertaintySpec<S>,
 ) -> ConsidineLarsonInventoryUncertaintyMetrics<S> {
-    let p_t = spec.spot_oil_price.max_val(S::from_f64(1.0));
-    let inv = spec.normalized_inventory_ratio.max_val(S::from_f64(0.15));
-    let sig_p = spec.oil_price_volatility.max_val(S::from_f64(1e-3));
-    let c_st = spec.marginal_storage_cost_rate.max_val(S::from_f64(1e-4));
-    let t = spec.maturity_years.max_val(S::from_f64(0.02));
+    let p_t = spec.spot_oil_price;
+    let inv = positive_quote(spec.normalized_inventory_ratio);
+    let sig_p = storage_quantity(spec.oil_price_volatility);
+    let c_st = storage_quantity(spec.marginal_storage_cost_rate);
 
-    let psi_ops = S::from_f64(0.055) / (inv * inv);
+    let psi_ops = S::from_f64(0.055) / inv / inv;
     let psi_vol = S::from_f64(0.42) * sig_p * sig_p / inv;
     let psi_tot = psi_ops + psi_vol;
-    let f_t = p_t * ((c_st - psi_tot) * t).exp();
+    let f_t = carried_price(
+        p_t,
+        storage_growth(p_t, c_st - psi_tot, spec.maturity_years),
+    );
 
     ConsidineLarsonInventoryUncertaintyMetrics {
         operational_convenience_yield: psi_ops,
@@ -3186,24 +3392,22 @@ pub struct FrechetteFacklerBackwardationMetrics<S: Real> {
     pub equilibrium_futures_price: S,
 }
 
-/// Evaluates the Frechette & Fackler (1999) model of commodity futures backwardation,
-/// testing the theory of storage (convex convenience yield in inverse stock-to-use) against
-/// asymmetric commercial hedging pressure across delivery horizons.
+/// Aggregate inventory and hedging-pressure scenario. Frechette & Fackler
+/// (1999) also consider the location of stocks, which is absent here.
 #[inline]
 pub fn evaluate_frechette_fackler_hedging_carry_backwardation<S: Real>(
     spec: &FrechetteFacklerBackwardationSpec<S>,
 ) -> FrechetteFacklerBackwardationMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
-    let carry = spec.full_carry_cost_rate.max_val(S::from_f64(1e-4));
-    let stu = spec.stock_to_use_ratio.max_val(S::from_f64(0.02));
+    let s0 = spec.spot_price;
+    let carry = spec.full_carry_cost_rate;
+    let stu = positive_quote(spec.stock_to_use_ratio);
     let h_short = spec.net_short_hedging_pressure;
-    let t = spec.maturity_years.max_val(S::from_f64(0.05));
+    let t = storage_quantity(spec.maturity_years);
 
-    let y_conv = S::from_f64(0.015) / stu + S::from_f64(0.002) / (stu * stu);
-    let pi_hedge = S::from_f64(0.085) * h_short * (S::one() - (-S::from_f64(1.5) * t).exp())
-        / (S::from_f64(1.5) * t);
-    let net_back = y_conv + pi_hedge - carry;
-    let f_price = s0 * (-net_back * t).exp();
+    let y_conv = (S::from_f64(0.015) + S::from_f64(0.002) / stu) / stu;
+    let pi_hedge = S::from_f64(0.085) * h_short * decay_ratio(t * 1.5);
+    let net_back = net_storage_rate(y_conv, pi_hedge, carry);
+    let f_price = carried_price(s0, storage_growth(s0, -net_back, t));
 
     FrechetteFacklerBackwardationMetrics {
         inventory_convenience_yield: y_conv,
@@ -3469,13 +3673,13 @@ pub fn evaluate_wright_williams_welfare_effects_commodity_storage<S: Real>(
 pub struct WorkingSupplyOfStorageSpec<S: Real> {
     /// Spot commodity price $S_0 > 0$.
     pub spot_commodity_price: S,
-    /// Current commercial inventory-to-consumption ratio $I_t / C_t > 0$.
+    /// Current commercial inventory-to-consumption ratio $I_t / C_t \ge 0$.
     pub commercial_inventory_ratio: S,
-    /// Physical marginal storage + interest cost per period $c_{\text{full}} > 0$ (%/year).
+    /// Annual physical storage cost plus interest, in decimal rates.
     pub full_physical_carry_rate: S,
-    /// Working convenience-yield scarcity curvature parameter $\alpha_{\text{Work}} > 0$.
+    /// Working convenience-yield scarcity curvature parameter $\alpha_{\text{Work}} \ge 0$.
     pub working_scarcity_curvature: S,
-    /// Calendar spread horizon $\Delta T > 0$ (years).
+    /// Calendar spread horizon $\Delta T \ge 0$ (years).
     pub calendar_spread_horizon_years: S,
 }
 
@@ -3484,7 +3688,7 @@ pub struct WorkingSupplyOfStorageSpec<S: Real> {
 pub struct WorkingSupplyOfStorageMetrics<S: Real> {
     /// Marginal convenience yield implied by the Working curve $y_{\text{conv}}(I_t/C_t)$.
     pub marginal_convenience_yield: S,
-    /// Net Working price of storage $(F_{0,\Delta T} - S_0) / S_0$ (negative in backwardation).
+    /// Fractional spread `(F - S) / S`, negative in backwardation.
     pub working_price_of_storage_pct: S,
     /// Equilibrium futures price $F_{0,\Delta T}$ along the Working storage curve.
     pub equilibrium_futures_price: S,
@@ -3492,30 +3696,25 @@ pub struct WorkingSupplyOfStorageMetrics<S: Real> {
     pub storage_supply_curve_slope: S,
 }
 
-/// Evaluates Working's (1949) supply-of-storage curve linking inter-delivery calendar spreads
-/// and inverse carrying charges to current commercial inventory ratios.
+/// Working-style scenario with the annual convenience yield
+/// `alpha * exp(-4.5 * I) + 0.015 / (I + 0.08)`. The slope refers to
+/// the fractional spread, including the exponential carry factor.
 #[inline]
 pub fn evaluate_working_supply_of_storage_negative_cost_carry_curve<S: Real>(
     spec: &WorkingSupplyOfStorageSpec<S>,
 ) -> WorkingSupplyOfStorageMetrics<S> {
-    let s0 = spec.spot_commodity_price.max_val(S::from_f64(1.0));
-    let inv_ratio = spec.commercial_inventory_ratio.max_val(S::from_f64(0.03));
-    let c_full = spec.full_physical_carry_rate.max_val(S::from_f64(0.01));
-    let alpha_w = spec.working_scarcity_curvature.max_val(S::from_f64(0.02));
-    let dt = spec
-        .calendar_spread_horizon_years
-        .max_val(S::from_f64(0.10));
-    let exp_neg_45_inv = (-S::from_f64(4.5) * inv_ratio).exp();
-    let inv_plus = inv_ratio + S::from_f64(0.08);
-
-    // Working (1949) hyperbolic/exponential scarcity convenience yield at low stocks
-    let conv_yield = alpha_w * exp_neg_45_inv + S::from_f64(0.015) / inv_plus;
-    let net_carry_rate = c_full - conv_yield;
-    let f_eq = s0 * (net_carry_rate * dt).exp();
-    let price_of_storage_pct = (f_eq - s0) / s0;
-    let curve_slope = dt
-        * (S::from_f64(4.5) * alpha_w * exp_neg_45_inv
-            + S::from_f64(0.015) / (inv_plus * inv_plus));
+    let inv = storage_quantity(spec.commercial_inventory_ratio);
+    let alpha = storage_quantity(spec.working_scarcity_curvature);
+    let dt = spec.calendar_spread_horizon_years;
+    let exponential = carried_price(alpha, inv * -4.5);
+    let shifted = inv + 0.08;
+    let hyperbolic = S::from_f64(0.015) / shifted;
+    let conv_yield = exponential + hyperbolic;
+    let net_carry = spec.full_physical_carry_rate - conv_yield;
+    let growth = storage_growth(spec.spot_commodity_price, net_carry, dt);
+    let f_eq = carried_price(spec.spot_commodity_price, growth);
+    let price_of_storage_pct = growth.exp_m1();
+    let curve_slope = carried_price(dt * (exponential * 4.5 + hyperbolic / shifted), growth);
 
     WorkingSupplyOfStorageMetrics {
         marginal_convenience_yield: conv_yield,
@@ -3661,7 +3860,7 @@ pub struct DusakCommodityFuturesCapmSpec<S: Real> {
     pub market_portfolio_volatility: S,
     /// Correlation between commodity price changes and aggregate wealth ($\rho_{C,M}$).
     pub commodity_market_correlation: S,
-    /// Market equity risk premium ($\mathbb{E}\[R_M\] - r_f > 0$).
+    /// Signed excess market return, in decimal units.
     pub market_excess_return: S,
     /// Residual hedging pressure / storage convenience imbalance ($h_{\text{imb}}$).
     pub residual_hedging_imbalance: S,
@@ -3674,7 +3873,7 @@ pub struct DusakCommodityFuturesCapmMetrics<S: Real> {
     pub systematic_futures_capm_beta: S,
     /// Systematic CAPM futures risk premium $\beta_{F,M} (\mathbb{E}\[R_M\] - r_f)$ in percent.
     pub systematic_capm_risk_premium_pct: S,
-    /// Share of total commodity futures variance that is diversifiable / idiosyncratic ($\in (0, 1]$).
+    /// Idiosyncratic share of futures variance, between zero and one inclusive.
     pub idiosyncratic_variance_share: S,
     /// Total equilibrium expected futures return in percent.
     pub total_expected_futures_return_pct: S,
@@ -3686,20 +3885,20 @@ pub struct DusakCommodityFuturesCapmMetrics<S: Real> {
 pub fn evaluate_dusak_commodity_futures_systematic_capm_risk_premium<S: Real>(
     spec: &DusakCommodityFuturesCapmSpec<S>,
 ) -> DusakCommodityFuturesCapmMetrics<S> {
-    let sig_c = spec
-        .commodity_standalone_volatility
-        .max_val(S::from_f64(0.02));
-    let sig_m = spec.market_portfolio_volatility.max_val(S::from_f64(0.02));
-    let rho = spec
-        .commodity_market_correlation
-        .max_val(S::from_f64(-0.95))
-        .min_val(S::from_f64(0.95));
-    let erp = spec.market_excess_return.max_val(S::from_f64(0.005));
+    let sig_c = storage_quantity(spec.commodity_standalone_volatility);
+    let sig_m = positive_quote(spec.market_portfolio_volatility);
+    let rho = spec.commodity_market_correlation;
+    let rho = if rho.val().abs() <= 1. && rho.all_lanes_finite() {
+        rho
+    } else {
+        S::from_f64(f64::NAN)
+    };
+    let erp = spec.market_excess_return;
     let h_imb = spec.residual_hedging_imbalance;
 
-    let systematic_futures_capm_beta = rho * sig_c / sig_m;
+    let systematic_futures_capm_beta = ql_math::scaled_math::mul_ratio(rho, sig_c, sig_m);
     let systematic_capm_risk_premium_pct = systematic_futures_capm_beta * erp * S::from_f64(100.0);
-    let idiosyncratic_variance_share = S::one() - rho * rho;
+    let idiosyncratic_variance_share = (S::one() - rho) * (S::one() + rho);
     let idiosyncratic_hedging_wedge_pct =
         h_imb * idiosyncratic_variance_share * sig_c * sig_c * S::from_f64(100.0);
     let total_expected_futures_return_pct =

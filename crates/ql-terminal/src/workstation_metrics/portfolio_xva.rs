@@ -68,8 +68,7 @@ impl DeskWorkstation {
             })
             .ok()
             .and_then(|res| res.frft_call_prices.first().copied())
-            .unwrap_or(0.0)
-            .val();
+            .unwrap_or(f64::NAN);
         let mm = ql_portfolio::solve_gueant_lehalle_bounded_market_making(
             &ql_portfolio::GueantLehalleMarketMakingSpec {
                 max_inventory_q: 2,
@@ -452,17 +451,29 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let rk_zero_rate = ql_curves::try_calibrate_filipovic_rkhs_smooth_yield_curve(
-            &ql_curves::FilipovicRkhsYieldCurveSpec {
-                cashflow_times: vec![1.0, 2.0],
-                instrument_cashflow_matrix: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
-                instrument_dirty_prices: vec![m.ois_quotes[0].max(1e-4), m.ois_quotes[1].max(1e-4)],
-                decay_alpha: 1.0,
-                ridge_penalty_lambda: 1e-8,
-                query_times: vec![1.0, 2.0],
-            },
-        )
-        .map_or(0.0, |r| r.query_zero_rates[0].val());
+        // The snapshot quotes annual par swaps. Each RKHS instrument is
+        // a unit zero coupon priced at the corresponding discount factor.
+        let times = [12, 24].map(|months| {
+            let end = m.ref_date.add_months(months, false);
+            ql_curves::curve_time(&DayCounter::Act365Fixed, m.ref_date, end)
+        });
+        let rk_zero_rate =
+            ql_curves::bootstrap_piecewise_curve(m.ref_date, &times, &m.ois_quotes[..2])
+                .ok()
+                .and_then(|curve| {
+                    ql_curves::try_calibrate_filipovic_rkhs_smooth_yield_curve(
+                        &ql_curves::FilipovicRkhsYieldCurveSpec {
+                            cashflow_times: curve.times,
+                            instrument_cashflow_matrix: vec![vec![1., 0.], vec![0., 1.]],
+                            instrument_dirty_prices: curve.discounts,
+                            decay_alpha: 1.,
+                            ridge_penalty_lambda: 1e-8,
+                            query_times: vec![times[0]],
+                        },
+                    )
+                    .ok()
+                })
+                .map_or(f64::NAN, |r| r.query_zero_rates[0]);
         let fmm = ql_rates::price_lyashenko_mercurio_fmm_caplet_and_swaption(
             &ql_rates::LyashenkoMercurioFmmSpec {
                 notional: 1.0,
@@ -686,30 +697,31 @@ impl DeskWorkstation {
                 taylor_output_weight_phi_y: 0.5,
                 inflation_mean_reversion: 0.4,
                 output_gap_mean_reversion: 0.3,
-                inflation_vol: vol,
-                output_gap_vol: vol * 0.5,
+                inflation_vol: 0.01,
+                output_gap_vol: 0.005,
                 market_price_of_inflation_risk: 0.2,
                 zlb_floor_rate: 0.0,
                 maturities: vec![1.0, 5.0, 10.0],
             },
         );
-        let dam = ql_credit::evaluate_damodaran_rsm_country_risk_and_debt_modification(
-            &ql_credit::DamodaranRsmCountryRiskAndDebtModSpec {
-                mature_market_erp: 0.05,
-                sovereign_cds_spread: 0.012 + credit_bump,
-                sovereign_default_drag_bps: 20.0,
-                emerging_equity_vol: vol * 1.4,
-                emerging_govt_bond_vol: vol.max(0.01),
-                firm_domestic_revenue_share: 0.6,
-                ebit_operating_income: 12.0,
-                annual_interest_expense: 3.0,
-                original_debt_carrying_value: 100.0,
-                original_effective_interest_rate: r,
-                modified_cashflows: vec![4.0, 4.0, 104.0],
-                modified_payment_times: vec![1.0, 2.0, 3.0],
-                modification_fees_paid: 1.0,
-            },
-        );
+        let Ok(dam) = (ql_credit::DamodaranRsmCountryRiskAndDebtModSpec {
+            mature_market_erp: 0.05,
+            sovereign_cds_spread: 0.012 + credit_bump,
+            sovereign_default_drag_bps: 20.0,
+            emerging_equity_vol: vol * 1.4,
+            emerging_govt_bond_vol: vol.max(0.01),
+            firm_domestic_revenue_share: 0.6,
+            ebit_operating_income: 12.0,
+            annual_interest_expense: 3.0,
+            original_debt_carrying_value: 100.0,
+            original_effective_interest_rate: 0.03,
+            modified_cashflows: vec![4.0, 4.0, 104.0],
+            modified_payment_times: vec![1.0, 2.0, 3.0],
+            modification_fees_paid: 1.0,
+        })
+        .try_with_market_rates(r, 0.0089 + credit_bump) else {
+            return f64::NAN;
+        };
         let var = ql_portfolio::evaluate_christoffersen_bouchaud_var_backtest_and_cumulant_es(
             &ql_portfolio::ChristoffersenBouchaudVarBacktestAndCumulantSpec {
                 total_days_t: 250,
@@ -866,7 +878,7 @@ impl DeskWorkstation {
                 target_post_resolution_cet1_ratio: 0.1,
                 liquidation_insolvency_haircut: 0.4,
                 existing_share_count: 100.0,
-                bail_in_conversion_discount: 0.2 + credit_bump * 0.01,
+                bail_in_conversion_discount: 0.2,
             },
         );
         taylor.macro_affine_zero_yields.iter().copied().sum::<f64>()
@@ -880,10 +892,13 @@ impl DeskWorkstation {
             + heck.heckman_corrected_alpha
             + en.generalized_cross_validation_gcv
             + cb.three_line_duplex_fair_value * 1e-3
-            + bail.post_bail_in_creditor_ownership_share
-            + bail.ncwo_compensation_shortfall * 1e-3
+            + bail.cet1_absorbed_loss * 1e-3
+            + (bail.at1_written_down_or_converted
+                + bail.tier2_bailed_in
+                + bail.senior_tlac_bailed_in)
+                * 1e-3
             + dam.total_cost_of_equity_ke
-            + dam.extinguishment_gain_or_loss * 1e-3
+            + dam.rsm_pv_percentage_change
             + forensic.manipulation_probit_probability
             + forensic.year1_effective_interest_expense * 1e-2
             + camp.active_security_selection_residual
@@ -2177,7 +2192,8 @@ impl DeskWorkstation {
         );
         let om = ql_portfolio::evaluate_bacon_omega_sortino_and_burke_drawdown(
             &ql_portfolio::BaconOmegaSortinoBurkeDrawdownSpec {
-                period_returns: vec![0.01 + r * 0.01, -0.005 + credit_bump, 0.02 + vols * 0.001],
+                // This sample is long credit. Widening increases its loss.
+                period_returns: vec![0.01 + r * 0.01, -0.005 - credit_bump, 0.02 + vols * 0.001],
                 mar_threshold: 0.0,
                 risk_free_rate: 0.002,
             },
@@ -2535,7 +2551,7 @@ impl DeskWorkstation {
         );
         let tlf = ql_portfolio::evaluate_bouchaud_potters_power_law_cumulant_and_smile_scaling(
             &ql_portfolio::BouchaudPottersCumulantSmileSpec {
-                single_period_vol: m.eq_vol,
+                single_period_vol: m.eq_vol / 252_f64.sqrt(),
                 single_period_skewness: -0.2,
                 single_period_excess_kurtosis: 3.0,
                 vol_of_vol_kurtosis_component: 2.0,

@@ -16,15 +16,17 @@
 //! $$R_{n+1} = R_{\min} + (R_{\max} - R_{\min})\,\sigma_{\mathrm{logis}}\!\left(\alpha_R - \beta_n \frac{n}{N}\right),
 //!   \qquad \ell_{n+1} = \frac{1 - R_{n+1}}{N}, \qquad L_n = \sum_{m=1}^{n} \ell_m.$$
 //!
-//! # Zero-Splitting-Error $O(N M_x)$ Block-Bidiagonal Solvers
+//! # Coupled block-bidiagonal solvers
 //! - **Spatial generator $G_X$**: Scharfetter–Gummel exponentially fitted tridiagonal
 //!   conservative CTMC generator with non-negative off-diagonals and zero row sums, coupled with
 //!   conservative barycentric jump splitting $J_\gamma$ on default.
 //! - **Forward Fokker–Planck**: 2-stage $L$-stable Lawson–Swayne DIRK ($\theta = 1 - \sqrt{2}/2$),
 //!   solving $(I - h G_X^\top + h\operatorname{diag}(\lambda_n))p_n^{(s)} = \mathrm{rhs}_n +
 //!   h J_\gamma^\top(\lambda_{n-1}\odot p_{n-1}^{(s)})$ sequentially for $n = 0\dots N$ via
-//!   strictly column-diagonally dominant M-matrix Thomas sweeps, guaranteeing positivity and exact
-//!   unit mass $\sum_{n,j} p_{n,j}(t) \equiv 1$.
+//!   column-diagonally dominant M-matrix Thomas sweeps on a positivity-capped time grid.
+//!   The high-accuracy mode uses a nonnegative Poisson series for the
+//!   exponential of the same sparse generator. Each stage or Poisson term
+//!   costs $O(N M_x)$ time and space. Both preserve unit mass to roundoff.
 //! - **Discrete-Adjoint Backward Kolmogorov**: exact discrete transpose
 //!   $(I - h G_X + h\operatorname{diag}(\lambda_n))\tilde{V}_n^{(s)} = \mathrm{rhs}_n +
 //!   h\operatorname{diag}(\lambda_n)(J_\gamma \tilde{V}_{n+1}^{(s)} + \tilde{\Phi}_n)$ for
@@ -51,10 +53,9 @@ pub use tranches_and_mc::{
     price_markov_index_cds, simulate_markov_loss_mc,
 };
 
+use crate::dated_affine_survival::weighted_exp;
 use ql_ad::{Real, TapeScope};
 use std::f64::consts::FRAC_1_SQRT_2;
-use std::fmt::Debug;
-use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use thiserror::Error;
 
 // ============================================================================
@@ -65,7 +66,7 @@ use thiserror::Error;
 pub const MAX_MARKOV_POOL_SIZE: usize = 250;
 /// Maximum spatial grid nodes $M_x$ for the diffusive spread factor $X_t$.
 pub const MAX_MARKOV_X_GRID: usize = 129;
-/// Maximum total time steps permitted in a single PDE sweep.
+/// Maximum time grid steps per sweep or internal substeps per transition.
 pub const MAX_MARKOV_TIME_STEPS: usize = 4_096;
 /// Maximum maturity slices in a piecewise-constant local intensity surface.
 pub const MAX_MARKOV_MATURITY_SLICES: usize = 64;
@@ -78,16 +79,6 @@ pub const LAWSON_SWAYNE_THETA: f64 = 1.0 - FRAC_1_SQRT_2;
 
 const LS_ALPHA: f64 = (1.0 - LAWSON_SWAYNE_THETA) / LAWSON_SWAYNE_THETA;
 const LS_BETA: f64 = 1.0 - LS_ALPHA;
-const RICH4_SUBSTEPS: [usize; 4] = [1, 2, 3, 4];
-const RICH4_W0: f64 = -1.0 / 60.0;
-const RICH4_W1: f64 = 0.8;
-const RICH4_W2: f64 = -4.05;
-const RICH4_WEIGHTS: [f64; 4] = [
-    RICH4_W0,
-    RICH4_W1,
-    RICH4_W2,
-    1.0 - (RICH4_W0 + RICH4_W1 + RICH4_W2),
-];
 const MAX_EXP_LINK_ARG: f64 = 60.0;
 
 /// Typed domain, grid-cap, arbitrage, convergence, and numerical errors for the
@@ -113,277 +104,11 @@ pub enum MarkovLossSmileError {
 type MResult<T> = Result<T, MarkovLossSmileError>;
 
 // ============================================================================
-// 2. Internal Scalar Trait & Forward Tangent Jet (for Nested/Overdetermined IFT)
+// 2. Scalar aliases for nested calibration
 // ============================================================================
 
-trait MarkovScalar:
-    Copy
-    + Clone
-    + Debug
-    + Add<Self, Output = Self>
-    + Sub<Self, Output = Self>
-    + Mul<Self, Output = Self>
-    + Div<Self, Output = Self>
-    + Add<f64, Output = Self>
-    + Sub<f64, Output = Self>
-    + Mul<f64, Output = Self>
-    + Div<f64, Output = Self>
-    + Neg<Output = Self>
-    + AddAssign
-    + SubAssign
-    + MulAssign
-    + DivAssign
-{
-    fn from_f64(v: f64) -> Self;
-    #[inline]
-    fn zero() -> Self {
-        Self::from_f64(0.0)
-    }
-    #[inline]
-    fn one() -> Self {
-        Self::from_f64(1.0)
-    }
-    fn val(self) -> f64;
-    fn all_lanes_finite(&self) -> bool;
-    fn has_nonzero_derivative_lanes(&self) -> bool;
-    fn needs_second_order() -> bool;
-    fn needs_third_order() -> bool;
-    fn exp(self) -> Self;
-    fn exp_m1(self) -> Self;
-    fn sqrt(self) -> Self;
-    fn abs(self) -> Self;
-    fn max_val(self, other: Self) -> Self;
-}
-
-impl<T: Real> MarkovScalar for T {
-    #[inline]
-    fn from_f64(v: f64) -> Self {
-        <T as Real>::from_f64(v)
-    }
-    #[inline]
-    fn val(self) -> f64 {
-        <T as Real>::val(self)
-    }
-    #[inline]
-    fn all_lanes_finite(&self) -> bool {
-        <T as Real>::all_lanes_finite(self)
-    }
-    #[inline]
-    fn has_nonzero_derivative_lanes(&self) -> bool {
-        <T as Real>::has_nonzero_derivative_lanes(self)
-    }
-    #[inline]
-    fn needs_second_order() -> bool {
-        <T as Real>::needs_second_order()
-    }
-    #[inline]
-    fn needs_third_order() -> bool {
-        false
-    }
-    #[inline]
-    fn exp(self) -> Self {
-        <T as Real>::exp(self)
-    }
-    #[inline]
-    fn exp_m1(self) -> Self {
-        <T as Real>::exp_m1(self)
-    }
-    #[inline]
-    fn sqrt(self) -> Self {
-        <T as Real>::sqrt(self)
-    }
-    #[inline]
-    fn abs(self) -> Self {
-        <T as Real>::abs(self)
-    }
-    #[inline]
-    fn max_val(self, other: Self) -> Self {
-        <T as Real>::max_val(self, other)
-    }
-}
-
-/// First-order forward tangent jet over `T: Real` for exact `J_phi^T r` optimality evaluation.
-#[derive(Clone, Copy, Debug)]
-struct Jet1<T: Real> {
-    v: T,
-    dv: T,
-}
-
-impl<T: Real> Jet1<T> {
-    #[inline]
-    fn constant(v: T) -> Self {
-        Self { v, dv: T::zero() }
-    }
-    #[inline]
-    fn variable(v: T) -> Self {
-        Self { v, dv: T::one() }
-    }
-}
-
-impl<T: Real> Neg for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn neg(self) -> Self {
-        Self {
-            v: -self.v,
-            dv: -self.dv,
-        }
-    }
-}
-
-macro_rules! impl_jet1_ops {
-    ($tr:ident, $fn:ident, $tr_a:ident, $fn_a:ident, |$a:ident, $b:ident| $body:expr, |$af:ident, $bf:ident| $body_f:expr) => {
-        impl<T: Real> $tr for Jet1<T> {
-            type Output = Self;
-            #[inline]
-            fn $fn(self, rhs: Self) -> Self {
-                let ($a, $b) = (self, rhs);
-                $body
-            }
-        }
-        impl<T: Real> $tr<f64> for Jet1<T> {
-            type Output = Self;
-            #[inline]
-            fn $fn(self, rhs: f64) -> Self {
-                let ($af, $bf) = (self, rhs);
-                $body_f
-            }
-        }
-        impl<T: Real> $tr_a for Jet1<T> {
-            #[inline]
-            fn $fn_a(&mut self, rhs: Self) {
-                *self = (*self).$fn(rhs);
-            }
-        }
-    };
-}
-
-impl_jet1_ops!(
-    Add,
-    add,
-    AddAssign,
-    add_assign,
-    |a, b| Self {
-        v: a.v + b.v,
-        dv: a.dv + b.dv
-    },
-    |a, r| Self {
-        v: a.v + r,
-        dv: a.dv
-    }
-);
-impl_jet1_ops!(
-    Sub,
-    sub,
-    SubAssign,
-    sub_assign,
-    |a, b| Self {
-        v: a.v - b.v,
-        dv: a.dv - b.dv
-    },
-    |a, r| Self {
-        v: a.v - r,
-        dv: a.dv
-    }
-);
-impl_jet1_ops!(
-    Mul,
-    mul,
-    MulAssign,
-    mul_assign,
-    |a, b| Self {
-        v: a.v * b.v,
-        dv: a.dv * b.v + a.v * b.dv
-    },
-    |a, r| Self {
-        v: a.v * r,
-        dv: a.dv * r
-    }
-);
-impl_jet1_ops!(
-    Div,
-    div,
-    DivAssign,
-    div_assign,
-    |a, b| {
-        let q = a.v / b.v;
-        Self {
-            v: q,
-            dv: (a.dv - q * b.dv) / b.v,
-        }
-    },
-    |a, r| Self {
-        v: a.v / r,
-        dv: a.dv / r
-    }
-);
-
-impl<T: Real> MarkovScalar for Jet1<T> {
-    #[inline]
-    fn from_f64(v: f64) -> Self {
-        Self {
-            v: T::from_f64(v),
-            dv: T::zero(),
-        }
-    }
-    #[inline]
-    fn val(self) -> f64 {
-        self.v.val()
-    }
-    #[inline]
-    fn all_lanes_finite(&self) -> bool {
-        self.v.all_lanes_finite() && self.dv.all_lanes_finite()
-    }
-    #[inline]
-    fn has_nonzero_derivative_lanes(&self) -> bool {
-        self.v.has_nonzero_derivative_lanes()
-            || self.dv.val() != 0.0
-            || self.dv.has_nonzero_derivative_lanes()
-    }
-    #[inline]
-    fn needs_second_order() -> bool {
-        true
-    }
-    #[inline]
-    fn needs_third_order() -> bool {
-        T::needs_second_order()
-    }
-    #[inline]
-    fn exp(self) -> Self {
-        let e = self.v.exp();
-        Self {
-            v: e,
-            dv: e * self.dv,
-        }
-    }
-    #[inline]
-    fn exp_m1(self) -> Self {
-        Self {
-            v: self.v.exp_m1(),
-            dv: self.v.exp() * self.dv,
-        }
-    }
-    #[inline]
-    fn sqrt(self) -> Self {
-        let s = self.v.sqrt();
-        Self {
-            v: s,
-            dv: self.dv / (s * 2.0),
-        }
-    }
-    #[inline]
-    fn abs(self) -> Self {
-        if self.v.val() >= 0.0 { self } else { -self }
-    }
-    #[inline]
-    fn max_val(self, other: Self) -> Self {
-        if self.v.val() >= other.v.val() {
-            self
-        } else {
-            other
-        }
-    }
-}
+use ql_ad::Real as MarkovScalar;
+type Jet1<T> = ql_ad::Jet1<T, true>;
 
 // ============================================================================
 // 3. Public Model, Discount Curve & Solver Configurations + Private Ops Traits
@@ -866,7 +591,7 @@ impl<S: MarkovScalar> ModelOps<S> for MarkovLossSmileModel<S> {
 
     fn slice_index_for_step(&self, t_right: f64) -> usize {
         for (idx, sl) in self.slices.iter().enumerate() {
-            if t_right <= sl.maturity + 1e-12 {
+            if t_right <= sl.maturity {
                 return idx;
             }
         }
@@ -883,13 +608,14 @@ impl<S: MarkovScalar> ModelOps<S> for MarkovLossSmileModel<S> {
     }
 }
 
-/// Time-stepping integrator built on the $L$-stable 2-stage Lawson–Swayne DIRK solver.
+/// Time integration for the conservative forward and backward sweeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkovTimeIntegrator {
-    /// 2-stage $L$-stable Lawson–Swayne DIRK ($\theta = 1 - \sqrt{2}/2$, $O(\Delta t^2)$).
+    /// Second-order Lawson–Swayne DIRK. Internally subdivides a transition
+    /// outside its positivity range, without moving any payment or exercise date.
     LawsonSwayneDirk2,
-    /// 4-level Richardson extrapolation ($m \in \{1, 2, 3, 4\}$) of Lawson–Swayne DIRK ($O(\Delta t^5)$),
-    /// retaining exact discrete unit mass and exact discrete transpose.
+    /// High-accuracy mode. The historical variant name is retained for compatibility.
+    /// Uses uniformization because signed Richardson weights can give negative probabilities.
     LawsonSwayneDirk2Richardson4,
 }
 
@@ -905,14 +631,17 @@ pub enum MarkovProtectionTiming {
 /// Spatial and temporal discretization configuration for the 2D Markov PDE solvers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarkovLossSolverConfig {
+    /// One node follows the deterministic OU path $X_0 e^{-\kappa_X t}$
+    /// and requires zero volatility and zero jump size.
     pub x_grid_points: usize,
     pub truncation_std_devs: f64,
     pub x_bounds: Option<(f64, f64)>,
     pub time_steps_per_year: usize,
     pub integrator: MarkovTimeIntegrator,
     pub protection_timing: MarkovProtectionTiming,
-    /// Optional CFL positivity cap on $\Delta t \cdot q_{\max}$ (Lawson–Swayne positivity bound
-    /// is $1 + \sqrt{2} \approx 2.414$; default `Some(2.2)` auto-substeps only when breached).
+    /// Optional cap on $\Delta t \cdot q_{\max}$ for the payment grid. By default
+    /// refine above 2.2. With `None` only the transition may be subdivided to
+    /// respect the Lawson–Swayne positivity bound $1+\sqrt{2}$.
     pub positivity_cfl_cap: Option<f64>,
     pub extra_time_knots: Vec<f64>,
 }
@@ -933,7 +662,7 @@ impl Default for MarkovLossSolverConfig {
 }
 
 impl MarkovLossSolverConfig {
-    /// High-accuracy 1D pure-birth configuration ($M_x = 1$, 5th-order Richardson Lawson–Swayne DIRK).
+    /// High-accuracy 1D pure-birth configuration ($M_x = 1$, uniformized CTMC).
     pub fn pure_birth_1d(time_steps_per_year: usize) -> Self {
         Self {
             x_grid_points: 1,
@@ -1003,6 +732,7 @@ struct SpatialDiscretization<S: MarkovScalar> {
     d_rate: Vec<S>,
     jump_rows: Vec<(usize, S, usize, S)>,
     init_weights: (usize, S, usize, S),
+    moving_node: Option<SpreadFactorParams<S>>,
 }
 
 #[inline]
@@ -1022,15 +752,11 @@ fn bernoulli_smooth<S: MarkovScalar>(z: S) -> S {
 }
 
 fn ou_horizon_std<S: MarkovScalar>(kappa: S, sigma: S, horizon: f64) -> S {
-    let t = horizon.max(1.0);
-    let u = kappa * (2.0 * t);
-    let ratio = if u.val().abs() < 1e-4 {
-        let u2 = u * u;
-        S::one() - u * 0.5 + u2 / 6.0 - (u2 * u) / 24.0 + (u2 * u2) / 120.0
-    } else {
-        -((-u).exp_m1()) / u
-    };
-    sigma * (ratio * t).sqrt()
+    if kappa.val() * horizon > 350. {
+        return sigma * (S::from_f64(0.5) / kappa).sqrt();
+    }
+    let ratio = ql_math::ou_moments::decay_ratio(kappa * (2. * horizon));
+    sigma * (ratio * horizon).sqrt()
 }
 
 fn build_spatial_discretization<S: MarkovScalar>(
@@ -1042,7 +768,9 @@ fn build_spatial_discretization<S: MarkovScalar>(
     let m = cfg.x_grid_points;
     if m == 1 {
         let x0 = sf.initial_factor;
+        let active = |x: S| x.val() != 0. || x.has_nonzero_derivative_lanes();
         return Ok(SpatialDiscretization {
+            moving_node: (active(x0) && active(sf.mean_reversion)).then_some(*sf),
             x_grid: vec![x0],
             psi: vec![sf.link.eval_inner(x0)?],
             u_rate: vec![S::zero()],
@@ -1070,6 +798,16 @@ fn build_spatial_discretization<S: MarkovScalar>(
             (u + d * d * d / 3.0) * HALF_FLOOR_EPS
         } else {
             half_raw
+        };
+        // Include the deterministic OU displacement without introducing a
+        // kink into the smooth truncation radius or losing volatility risk.
+        let displacement = sf.initial_factor * (-sf.mean_reversion * ref_horizon).exp_m1();
+        let half = if displacement.val() == 0. && !displacement.has_nonzero_derivative_lanes() {
+            half
+        } else {
+            let unit = half.val().max(displacement.val().abs());
+            let (a, b) = (half / unit, displacement / unit);
+            (a * a + b * b).sqrt() * unit
         };
         (sf.initial_factor - half, sf.initial_factor + half, true)
     };
@@ -1099,10 +837,16 @@ fn build_spatial_discretization<S: MarkovScalar>(
     let diff = if zero_vol {
         S::zero()
     } else {
-        (sf.volatility * sf.volatility) / (dx * dx * 2.0)
+        let sigma_cells = sf.volatility / dx;
+        sigma_cells * 0.5 * sigma_cells
     };
     for j in 0..m {
-        let drift_dx = (-sf.mean_reversion * x_grid[j]) / dx;
+        let drift_dx =
+            if sf.mean_reversion.val() == 0. && !sf.mean_reversion.has_nonzero_derivative_lanes() {
+                S::zero()
+            } else {
+                -sf.mean_reversion * (x_grid[j] / dx)
+            };
         if diff.val() > 0.0 {
             let z = drift_dx / diff;
             if j + 1 < m {
@@ -1194,10 +938,55 @@ fn build_spatial_discretization<S: MarkovScalar>(
         d_rate,
         jump_rows,
         init_weights,
+        moving_node: None,
     })
 }
 
 impl<S: MarkovScalar> SpatialDiscretization<S> {
+    fn nodes_at(&self, t: f64) -> MResult<Vec<S>> {
+        if let Some(sf) = self.moving_node {
+            let x = weighted_exp(-sf.mean_reversion * t, sf.initial_factor);
+            if !x.all_lanes_finite() {
+                return Err(MarkovLossSmileError::NonFiniteResult(
+                    "deterministic OU node".into(),
+                ));
+            }
+            Ok(vec![x])
+        } else {
+            Ok(self.x_grid.clone())
+        }
+    }
+
+    // With one deterministic node the count generator is a fixed matrix
+    // times ψ(X0 exp(-κt)) on each slice. Its integrated clock is common to
+    // both sweeps and the Gillespie simulation. Integrate the positive link
+    // in panels of OU decay time to resolve a fast initial transient.
+    fn first_link(&self, left: f64, right: f64) -> MResult<S> {
+        let Some(sf) = self.moving_node else {
+            return Ok(self.psi[0]);
+        };
+        let k = sf.mean_reversion;
+        let dt = right - left;
+        let x_left = weighted_exp(-k * left, sf.initial_factor);
+        let rule = ql_math::quadrature::gauss_legendre(16);
+        let mut start = 0.;
+        let mut average = S::zero();
+        for end in [0.25, 0.5, 1., 2., 4., 8., 16., 32., 64.] {
+            let stop = (end / k.val().abs() / dt).min(1.);
+            let half = (stop - start) * 0.5;
+            for (&z, &w) in rule.nodes().iter().zip(rule.weights()) {
+                let elapsed = dt * (start + (1. + z) * half);
+                average += sf.link.eval_inner(x_left * (-k * elapsed).exp())? * (w * half);
+            }
+            start = stop;
+            if start == 1. {
+                break;
+            }
+        }
+        // |log ψ| <= 60 exp(-64) on the remaining interval.
+        Ok(average + (1. - start))
+    }
+
     fn init_state_vector(&self, pool_size: usize) -> Vec<S> {
         let mut p = vec![S::zero(); (pool_size + 1) * self.x_grid.len()];
         let (j0, w0, j1, w1) = self.init_weights;
@@ -1224,7 +1013,7 @@ fn build_time_grid(
             "invalid PDE time interval".into(),
         ));
     }
-    if (t_end - t_start).abs() <= 1e-15 {
+    if t_end == t_start {
         return Ok(vec![t_start]);
     }
     let mut knots = vec![t_start, t_end];
@@ -1232,29 +1021,19 @@ fn build_time_grid(
         required_knots
             .iter()
             .copied()
-            .filter(|&t| t.is_finite() && t > t_start + 1e-13 && t < t_end - 1e-13),
+            .filter(|&t| t.is_finite() && t > t_start && t < t_end),
     );
     knots.sort_by(f64::total_cmp);
-    let mut merged: Vec<f64> = Vec::with_capacity(knots.len());
-    for t in knots {
-        if merged.last().is_none_or(|&prev| (t - prev).abs() > 1e-12) {
-            merged.push(t);
-        }
-    }
-    if merged.len() == 1 {
-        merged.push(t_end);
-    } else if let Some(last) = merged.last_mut() {
-        *last = t_end;
-    }
+    knots.dedup();
     let q_max_at = |t_r: f64| -> f64 {
         q_max_by_slice
             .iter()
-            .find(|&&(mat, _)| t_r <= mat + 1e-12)
+            .find(|&&(mat, _)| t_r <= mat)
             .or_else(|| q_max_by_slice.last())
             .map_or(0.0, |x| x.1)
     };
     let mut grid = vec![t_start];
-    for w in merged.windows(2) {
+    for w in knots.windows(2) {
         let (a, b) = (w[0], w[1]);
         let len = b - a;
         let mut n_sub = ((len * steps_per_year as f64).ceil() as usize).max(1);
@@ -1264,13 +1043,16 @@ fn build_time_grid(
                 n_sub = n_sub.max(((len * qm) / (cap * 0.90)).ceil() as usize);
             }
         }
-        if grid.len() - 1 + n_sub > MAX_MARKOV_TIME_STEPS {
+        if n_sub > MAX_MARKOV_TIME_STEPS - (grid.len() - 1) {
             return Err(MarkovLossSmileError::GridCapExceeded(format!(
                 "time step count exceeds MAX_MARKOV_TIME_STEPS ({MAX_MARKOV_TIME_STEPS})"
             )));
         }
         for s in 1..n_sub {
-            grid.push(a + len * (s as f64 / n_sub as f64));
+            let t = a + len * (s as f64 / n_sub as f64);
+            if t > *grid.last().unwrap() && t < b {
+                grid.push(t);
+            }
         }
         grid.push(b);
     }
@@ -1284,7 +1066,12 @@ fn compute_q_max_by_slice<S: MarkovScalar>(
     let max_spatial = (0..spatial.x_grid.len())
         .map(|j| spatial.d_rate[j].val() + spatial.u_rate[j].val())
         .fold(0.0_f64, f64::max);
-    let max_psi = spatial.psi.iter().map(|x| x.val()).fold(0.0_f64, f64::max);
+    let limit = if spatial.moving_node.is_some() {
+        1.
+    } else {
+        0.
+    };
+    let max_psi = spatial.psi.iter().map(|x| x.val()).fold(limit, f64::max);
     model
         .slices
         .iter()
@@ -1326,6 +1113,7 @@ fn build_model_time_grid<S: MarkovScalar>(
 
 #[derive(Clone, Debug)]
 struct RowTridiagFactors<S: MarkovScalar> {
+    psi0: S,
     m: usize,
     sub: Vec<S>,
     inv_piv: Vec<S>,
@@ -1335,6 +1123,7 @@ struct RowTridiagFactors<S: MarkovScalar> {
 impl<S: MarkovScalar> RowTridiagFactors<S> {
     fn factor(
         spatial: &SpatialDiscretization<S>,
+        psi0: S,
         slice_rates: &[S],
         pool_size: usize,
         n_max: usize,
@@ -1368,8 +1157,7 @@ impl<S: MarkovScalar> RowTridiagFactors<S> {
                 .get(n)
                 .copied()
                 .map_or(S::zero(), |a| a * (pool_size - n) as f64);
-            let d0 =
-                S::one() + (spatial.d_rate[0] + spatial.u_rate[0] + rate_n * spatial.psi[0]) * h;
+            let d0 = S::one() + (spatial.d_rate[0] + spatial.u_rate[0] + rate_n * psi0) * h;
             if !d0.all_lanes_finite() || d0.val() <= 0.0 {
                 return Err(MarkovLossSmileError::NonFiniteResult(
                     "non-positive Thomas pivot".into(),
@@ -1397,6 +1185,7 @@ impl<S: MarkovScalar> RowTridiagFactors<S> {
             }
         }
         Ok(Self {
+            psi0,
             m,
             sub,
             inv_piv,
@@ -1426,8 +1215,6 @@ impl<S: MarkovScalar> RowTridiagFactors<S> {
 struct SweepScratch<S: MarkovScalar> {
     stage1: Vec<S>,
     rhs2: Vec<S>,
-    sub_buf: Vec<S>,
-    acc_buf: Vec<S>,
 }
 
 impl<S: MarkovScalar> SweepScratch<S> {
@@ -1435,8 +1222,6 @@ impl<S: MarkovScalar> SweepScratch<S> {
         Self {
             stage1: vec![S::zero(); len],
             rhs2: vec![S::zero(); len],
-            sub_buf: vec![S::zero(); len],
-            acc_buf: vec![S::zero(); len],
         }
     }
 }
@@ -1461,7 +1246,7 @@ fn forward_fp_stage<S: MarkovScalar>(
             let ps = (n - 1) * m;
             let rate_prev = slice_rates[n - 1] * ((pool_size - (n - 1)) as f64 * h);
             if m == 1 {
-                out[rs] += rate_prev * spatial.psi[0] * out[ps];
+                out[rs] += rate_prev * factors.psi0 * out[ps];
             } else {
                 for j in 0..m {
                     let flux = rate_prev * spatial.psi[j] * out[ps + j];
@@ -1497,7 +1282,7 @@ fn backward_kolm_stage<S: MarkovScalar>(
             let rate_n = slice_rates[n] * ((pool_size - n) as f64 * h);
             let phi_n = phi_by_n.map_or(S::zero(), |p| p[n]);
             if m == 1 {
-                out[rs] += rate_n * spatial.psi[0] * (out[ns] + phi_n);
+                out[rs] += rate_n * factors.psi0 * (out[ns] + phi_n);
             } else {
                 for j in 0..m {
                     let (k0, w0, k1, w1) = spatial.jump_rows[j];
@@ -1510,104 +1295,358 @@ fn backward_kolm_stage<S: MarkovScalar>(
     }
 }
 
+fn sparse_transition<const BACKWARD: bool, S: MarkovScalar>(
+    spatial: &SpatialDiscretization<S>,
+    n_min: usize,
+    n_max: usize,
+    term: &[S],
+    next: &mut [S],
+    phi: Option<(&[S], f64)>,
+    weights: impl Fn(usize, usize, usize) -> (S, S, S, S),
+) {
+    let m = spatial.x_grid.len();
+    let (lo, hi) = (n_min * m, (n_max + 1) * m);
+    next[lo..hi].fill(S::zero());
+    for n in n_min..=n_max {
+        let row = n * m;
+        for (j, &(k0, w0, k1, w1)) in spatial.jump_rows.iter().enumerate() {
+            let i = row + j;
+            // Use the identical edge list for Q and its transpose.
+            let mut edge = |dest: usize, mass: S| {
+                if BACKWARD {
+                    next[i] += term[dest] * mass;
+                } else {
+                    next[dest] += term[i] * mass;
+                }
+            };
+            let (stay, down, up, b) = weights(n, j, i);
+            edge(i, stay);
+            if j > 0 {
+                edge(i - 1, down);
+            }
+            if j + 1 < m {
+                edge(i + 1, up);
+            }
+            if n < n_max {
+                if m == 1 {
+                    edge(i + 1, b);
+                } else {
+                    edge(row + m + k0, b * w0);
+                    edge(row + m + k1, b * w1);
+                }
+                if BACKWARD && let Some((cash, pk)) = phi {
+                    next[i] += b * (cash[n] * pk);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn forward_dirk2_elementary<S: MarkovScalar>(
+fn dirk2_elementary<const BACKWARD: bool, S: MarkovScalar>(
     factors: &RowTridiagFactors<S>,
     spatial: &SpatialDiscretization<S>,
-    slice_rates: &[S],
+    rates: &[S],
     pool_size: usize,
     n_min: usize,
     n_max: usize,
     dt: f64,
-    p: &mut [S],
-    stage1: &mut [S],
-    rhs2: &mut [S],
+    phi: Option<&[S]>,
+    state: &mut [S],
+    scratch: &mut SweepScratch<S>,
 ) {
     let m = spatial.x_grid.len();
     let h = LAWSON_SWAYNE_THETA * dt;
     let (lo, hi) = (n_min * m, (n_max + 1) * m);
-    forward_fp_stage(
-        factors,
-        spatial,
-        slice_rates,
-        pool_size,
-        n_min,
-        n_max,
-        h,
-        p,
-        stage1,
-    );
-    for i in lo..hi {
-        rhs2[i] = stage1[i] * LS_ALPHA + p[i] * LS_BETA;
+    let implicit = |rhs: &[S], out: &mut [S]| {
+        if BACKWARD {
+            backward_kolm_stage(
+                factors, spatial, rates, pool_size, n_min, n_max, h, phi, rhs, out,
+            );
+        } else {
+            forward_fp_stage(
+                factors, spatial, rates, pool_size, n_min, n_max, h, rhs, out,
+            );
+        }
+    };
+    let (stage1, rhs2) = (&mut scratch.stage1, &mut scratch.rhs2);
+    implicit(state, stage1);
+    // A subnormal first solve can round low enough to flip the sign
+    // of the second RHS. In that case use its equivalent nonnegative
+    // form (I - LS_BETA h Q) stage1, including default rewards.
+    let cancellation = (lo..hi).any(|i| {
+        let first = stage1[i].val();
+        first.is_subnormal() && first > 0. && first * LS_ALPHA + state[i].val() * LS_BETA < 0.
+    });
+    if cancellation {
+        let scale = -LS_BETA * h;
+        sparse_transition::<BACKWARD, S>(
+            spatial,
+            n_min,
+            n_max,
+            stage1,
+            rhs2,
+            phi.map(|cash| (cash, 1.)),
+            |n, j, _| {
+                let down = spatial.d_rate[j] * scale;
+                let up = spatial.u_rate[j] * scale;
+                let link = if j == 0 { factors.psi0 } else { spatial.psi[j] };
+                let birth = rates
+                    .get(n)
+                    .map_or(S::zero(), |&r| r * scale * (pool_size - n) as f64 * link);
+                (S::one() - (down + up + birth), down, up, birth)
+            },
+        );
+    } else {
+        for i in lo..hi {
+            rhs2[i] = stage1[i] * LS_ALPHA + state[i] * LS_BETA;
+        }
     }
-    forward_fp_stage(
-        factors,
-        spatial,
-        slice_rates,
-        pool_size,
-        n_min,
-        n_max,
-        h,
-        rhs2,
-        p,
-    );
+    implicit(rhs2, state);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn backward_dirk2_elementary<S: MarkovScalar>(
-    factors: &RowTridiagFactors<S>,
-    spatial: &SpatialDiscretization<S>,
-    slice_rates: &[S],
-    pool_size: usize,
-    n_min: usize,
-    n_max: usize,
-    dt: f64,
-    phi_by_n: Option<&[S]>,
-    v: &mut [S],
-    stage1: &mut [S],
-    rhs2: &mut [S],
-) {
-    let m = spatial.x_grid.len();
-    let h = LAWSON_SWAYNE_THETA * dt;
-    let (lo, hi) = (n_min * m, (n_max + 1) * m);
-    backward_kolm_stage(
-        factors,
-        spatial,
-        slice_rates,
-        pool_size,
-        n_min,
-        n_max,
-        h,
-        phi_by_n,
-        v,
-        stage1,
-    );
-    for i in lo..hi {
-        rhs2[i] = stage1[i] * LS_ALPHA + v[i] * LS_BETA;
+fn positive_substeps(max_exit: f64, limit: f64) -> MResult<usize> {
+    if !max_exit.is_finite() {
+        return Err(MarkovLossSmileError::NonFiniteResult(
+            "non-finite CTMC step".into(),
+        ));
     }
-    backward_kolm_stage(
-        factors,
-        spatial,
-        slice_rates,
-        pool_size,
-        n_min,
-        n_max,
-        h,
-        phi_by_n,
-        rhs2,
-        v,
-    );
+    let parts = ((max_exit / limit).ceil() as usize).max(1);
+    if parts > MAX_MARKOV_TIME_STEPS {
+        return Err(MarkovLossSmileError::GridCapExceeded(
+            "positive transition substep cap exceeded".into(),
+        ));
+    }
+    Ok(parts)
 }
 
-/// Pre-factored forward or backward macro-step operator (supports pure DIRK2 and delta-accumulated
-/// zero-mass-bias 4-level Richardson extrapolation).
+// Use exp(hQ) = exp(-mu) sum_k (mu I + hQ)^k/k!. The sparse factors
+// are nonnegative. Keeping mu passive and avoiding division by it preserves
+// the response to a zero live rate, including mixed second derivatives.
+struct UniformizedStep<S: MarkovScalar> {
+    parts: usize,
+    mu: f64,
+    order: usize,
+    down: Vec<S>,
+    up: Vec<S>,
+    stay: Vec<S>,
+    birth: Vec<S>,
+}
+
+impl<S: MarkovScalar> UniformizedStep<S> {
+    fn build(
+        spatial: &SpatialDiscretization<S>,
+        psi0: S,
+        rates: &[S],
+        pool_size: usize,
+        n_max: usize,
+        dt: f64,
+        max_poisson_mean: f64,
+    ) -> MResult<Self> {
+        let m = spatial.x_grid.len();
+        let mut down: Vec<_> = spatial.d_rate.iter().map(|&x| x * dt).collect();
+        let mut up: Vec<_> = spatial.u_rate.iter().map(|&x| x * dt).collect();
+        let mut birth = Vec::with_capacity((n_max + 1) * m);
+        let mut stay = Vec::with_capacity((n_max + 1) * m);
+        let mut max_exit = 0_f64;
+        // The last row is absorbing in the default-count coordinate.
+        let rows = rates.iter().copied().chain([S::zero()]);
+        for (n, rate) in rows.take(n_max + 1).enumerate() {
+            let rate = rate * dt * (pool_size - n) as f64;
+            for j in 0..m {
+                let b = rate * if j == 0 { psi0 } else { spatial.psi[j] };
+                let exit = down[j] + up[j] + b;
+                if !exit.all_lanes_finite() || exit.val() < 0. {
+                    return Err(MarkovLossSmileError::NonFiniteResult(
+                        "invalid integrated CTMC exit rate".into(),
+                    ));
+                }
+                max_exit = max_exit.max(exit.val());
+                birth.push(b);
+                stay.push(exit);
+            }
+        }
+        // Keep the leading Poisson weight representable and the series short.
+        let parts = positive_substeps(max_exit, max_poisson_mean)?;
+        let fraction = 1. / parts as f64;
+        let mu = max_exit * fraction;
+        for x in down.iter_mut().chain(&mut up).chain(&mut birth) {
+            *x = *x * fraction;
+        }
+        for x in &mut stay {
+            *x = (S::from_f64(max_exit) - *x) * fraction;
+        }
+
+        // Bound the omitted Poisson mass by a geometric series from k+1.
+        // Each derivative or additive default reward shifts the tail by one.
+        let mut p = (-mu).exp();
+        for k in 0..512 {
+            let next = k as f64 + 1.;
+            if next > mu && p * mu <= 1e-21 * (next - mu) {
+                let order = (k + 1 + S::derivative_order()).max(8);
+                return Ok(Self {
+                    parts,
+                    mu,
+                    order,
+                    down,
+                    up,
+                    stay,
+                    birth,
+                });
+            }
+            p *= mu / next;
+        }
+        Err(MarkovLossSmileError::ConvergenceFailure(
+            "uniformization tail bound".into(),
+        ))
+    }
+
+    fn apply<const BACKWARD: bool>(
+        &self,
+        spatial: &SpatialDiscretization<S>,
+        n_min: usize,
+        n_max: usize,
+        phi: Option<&[S]>,
+        state: &mut [S],
+        scratch: &mut SweepScratch<S>,
+    ) {
+        let m = spatial.x_grid.len();
+        let (lo, hi) = (n_min * m, (n_max + 1) * m);
+        let (term, next) = (&mut scratch.stage1, &mut scratch.rhs2);
+        for _ in 0..self.parts {
+            let mut pk = (-self.mu).exp();
+            for i in lo..hi {
+                state[i] = state[i] * pk;
+                term[i] = state[i];
+            }
+            for k in 1..=self.order {
+                sparse_transition::<BACKWARD, S>(
+                    spatial,
+                    n_min,
+                    n_max,
+                    term,
+                    next,
+                    phi.map(|cash| (cash, pk)),
+                    |_, j, i| (self.stay[i], self.down[j], self.up[j], self.birth[i]),
+                );
+                // Scale before the next sparse product to bound intermediate values.
+                let inv = 1. / (k + 1) as f64;
+                for i in lo..hi {
+                    state[i] += next[i];
+                    term[i] = next[i] * inv;
+                }
+                pk *= self.mu * inv;
+            }
+        }
+    }
+}
+
+/// Terminal PMF and average PMF over equal coupon dates. Each rate
+/// includes the horizon but excludes the number of surviving names.
+pub(crate) struct BirthWeights<S> {
+    pub terminal: Vec<S>,
+    pub premium: Vec<S>,
+}
+
+pub(crate) fn birth_weights<S: MarkovScalar>(
+    rates: &[S],
+    periods: usize,
+    starts: std::ops::RangeInclusive<usize>,
+) -> MResult<Vec<BirthWeights<S>>> {
+    let n = rates.len();
+    let spatial = build_spatial_discretization(
+        &SpreadFactorParams::deterministic(),
+        n,
+        1.,
+        &MarkovLossSolverConfig::pure_birth_1d(1),
+    )?;
+    // The generator is constant across all coupon dates. Combine the
+    // Poisson weights for the cash dates within each integration step.
+    let step = UniformizedStep::build(&spatial, S::one(), rates, n, n, 1., 128.)?;
+    let parts = step.parts;
+    let mut result: Vec<_> = starts
+        .clone()
+        .map(|start| {
+            let mut terminal = vec![S::zero(); n + 1];
+            let premium = terminal.clone();
+            terminal[start] = S::one();
+            BirthWeights { terminal, premium }
+        })
+        .collect();
+    // Given a path with j actual defaults, the remaining virtual jumps
+    // have conditional Poisson mean ≤ μ. Include j ≤ N additional orders
+    // to control relative error even on very senior tranches.
+    let order = step.order
+        + if step.mu == 0. {
+            0
+        } else {
+            n - *starts.start()
+        };
+    let mut coupon = vec![0.; order + 1];
+    let mut term = vec![S::zero(); n + 1];
+    let mut next = term.clone();
+    let leading = (-step.mu).exp();
+    for part in 0..parts {
+        coupon.fill(0.);
+        for date in (part * periods / parts + 1)..=((part + 1) * periods / parts) {
+            let u = (date * parts - part * periods) as f64 / periods as f64;
+            let mut weight = (-step.mu * u).exp() / periods as f64;
+            for x in &mut coupon {
+                *x += weight;
+                weight *= u;
+            }
+        }
+        for (start, p) in starts.clone().zip(&mut result) {
+            term.copy_from_slice(&p.terminal);
+            for k in start..=n {
+                p.terminal[k] = term[k] * leading;
+                p.premium[k] += term[k] * coupon[0];
+            }
+            for (j, &weight) in coupon.iter().enumerate().skip(1) {
+                let hi = if part == 0 { (start + j).min(n) } else { n };
+                sparse_transition::<false, S>(
+                    &spatial,
+                    start,
+                    hi,
+                    &term,
+                    &mut next,
+                    None,
+                    |_, _, k| (step.stay[k], S::zero(), S::zero(), step.birth[k]),
+                );
+                let inv = 1. / j as f64;
+                for k in start..=hi {
+                    term[k] = next[k] * inv;
+                    p.terminal[k] += term[k] * leading;
+                    p.premium[k] += term[k] * weight;
+                }
+            }
+        }
+    }
+    if !result
+        .iter()
+        .flat_map(|p| p.terminal.iter().chain(&p.premium))
+        .all(S::all_lanes_finite)
+    {
+        return Err(MarkovLossSmileError::NonFiniteResult(
+            "birth chain weights".into(),
+        ));
+    }
+    Ok(result)
+}
+
+enum Transition<S: MarkovScalar> {
+    Dirk(usize, RowTridiagFactors<S>),
+    Uniformized(UniformizedStep<S>),
+}
+
+/// Pre-factored forward or backward macro-step operator.
 struct StepOperator<S: MarkovScalar> {
     t_l: f64,
     t_r: f64,
     slice_idx: usize,
     step_df: S,
     pay_ratio: S,
-    factors: Vec<(usize, f64, RowTridiagFactors<S>)>,
+    transition: Transition<S>,
 }
 
 impl<S: MarkovScalar> StepOperator<S> {
@@ -1626,41 +1665,64 @@ impl<S: MarkovScalar> StepOperator<S> {
         pay_ratio: S,
     ) -> MResult<Self> {
         let dt = t_r - t_l;
-        let mut factors = Vec::new();
-        match integrator {
-            MarkovTimeIntegrator::LawsonSwayneDirk2 => {
-                let f = RowTridiagFactors::factor(
+        let psi0 = spatial.first_link(t_l, t_r)?;
+        let transition = if integrator == MarkovTimeIntegrator::LawsonSwayneDirk2 {
+            // On frozen and uncapped grids enforce the stability function's
+            // positivity bound without introducing additional cash dates.
+            let worst = slice_rates
+                .iter()
+                .take(n_max + 1)
+                .enumerate()
+                .map(|(n, &rate)| rate.val() * dt * (pool_size - n) as f64)
+                .fold(0_f64, f64::max);
+            let max_exit = (0..spatial.psi.len())
+                .map(|j| {
+                    let link = if j == 0 {
+                        psi0.val()
+                    } else {
+                        spatial.psi[j].val()
+                    };
+                    let drift = (spatial.d_rate[j].val() + spatial.u_rate[j].val()) * dt;
+                    drift + worst * link
+                })
+                .fold(0_f64, f64::max);
+            let parts = positive_substeps(max_exit, LS_ALPHA * (1. - 16. * f64::EPSILON))?;
+            let h = LAWSON_SWAYNE_THETA * (dt / parts as f64);
+            if h == 0. && max_exit > 0. {
+                return Err(MarkovLossSmileError::NonFiniteResult(
+                    "unrepresentable DIRK step".into(),
+                ));
+            }
+            Transition::Dirk(
+                parts,
+                RowTridiagFactors::factor(
                     spatial,
+                    psi0,
                     slice_rates,
                     pool_size,
                     n_max,
-                    LAWSON_SWAYNE_THETA * dt,
+                    h,
                     backward_transpose,
-                )?;
-                factors.push((1, 1.0, f));
-            }
-            MarkovTimeIntegrator::LawsonSwayneDirk2Richardson4 => {
-                for (&sub_n, &w) in RICH4_SUBSTEPS.iter().zip(RICH4_WEIGHTS.iter()) {
-                    let h = LAWSON_SWAYNE_THETA * (dt / sub_n as f64);
-                    let f = RowTridiagFactors::factor(
-                        spatial,
-                        slice_rates,
-                        pool_size,
-                        n_max,
-                        h,
-                        backward_transpose,
-                    )?;
-                    factors.push((sub_n, w, f));
-                }
-            }
-        }
+                )?,
+            )
+        } else {
+            Transition::Uniformized(UniformizedStep::build(
+                spatial,
+                psi0,
+                slice_rates,
+                pool_size,
+                n_max,
+                dt,
+                16.,
+            )?)
+        };
         Ok(Self {
             t_l,
             t_r,
             slice_idx,
             step_df,
             pay_ratio,
-            factors,
+            transition,
         })
     }
 
@@ -1702,51 +1764,26 @@ impl<S: MarkovScalar> StepOperator<S> {
         p: &mut [S],
         scratch: &mut SweepScratch<S>,
     ) {
-        let m = spatial.x_grid.len();
-        let dt = self.t_r - self.t_l;
-        let (lo, hi) = (n_min * m, (n_max + 1) * m);
-        if self.factors.len() == 1 {
-            forward_dirk2_elementary(
-                &self.factors[0].2,
-                spatial,
-                slice_rates,
-                pool_size,
-                n_min,
-                n_max,
-                dt,
-                p,
-                &mut scratch.stage1,
-                &mut scratch.rhs2,
-            );
-            return;
-        }
-        // Delta accumulation p_new = p + sum_r w_r * (q_r - p) eliminates sum(w_r) rounding drift.
-        for x in &mut scratch.acc_buf[lo..hi] {
-            *x = S::zero();
-        }
-        for (sub_n, weight, fac) in &self.factors {
-            let sub_dt = dt / *sub_n as f64;
-            scratch.sub_buf[lo..hi].copy_from_slice(&p[lo..hi]);
-            for _ in 0..*sub_n {
-                forward_dirk2_elementary(
-                    fac,
-                    spatial,
-                    slice_rates,
-                    pool_size,
-                    n_min,
-                    n_max,
-                    sub_dt,
-                    &mut scratch.sub_buf,
-                    &mut scratch.stage1,
-                    &mut scratch.rhs2,
-                );
+        match &self.transition {
+            Transition::Dirk(parts, factors) => {
+                for _ in 0..*parts {
+                    dirk2_elementary::<false, S>(
+                        factors,
+                        spatial,
+                        slice_rates,
+                        pool_size,
+                        n_min,
+                        n_max,
+                        (self.t_r - self.t_l) / *parts as f64,
+                        None,
+                        p,
+                        scratch,
+                    );
+                }
             }
-            for i in lo..hi {
-                scratch.acc_buf[i] += (scratch.sub_buf[i] - p[i]) * *weight;
+            Transition::Uniformized(op) => {
+                op.apply::<false>(spatial, n_min, n_max, None, p, scratch)
             }
-        }
-        for i in lo..hi {
-            p[i] += scratch.acc_buf[i];
         }
     }
 
@@ -1763,48 +1800,25 @@ impl<S: MarkovScalar> StepOperator<S> {
         let dt = self.t_r - self.t_l;
         let (lo, hi) = (n_min * m, (model.pool_size + 1) * m);
         let rates = &model.slices[self.slice_idx].rates_by_default_count;
-        if self.factors.len() == 1 {
-            backward_dirk2_elementary(
-                &self.factors[0].2,
-                spatial,
-                rates,
-                model.pool_size,
-                n_min,
-                model.pool_size,
-                dt,
-                phi_scaled,
-                v,
-                &mut scratch.stage1,
-                &mut scratch.rhs2,
-            );
-        } else {
-            for x in &mut scratch.acc_buf[lo..hi] {
-                *x = S::zero();
-            }
-            for (sub_n, weight, fac) in &self.factors {
-                let sub_dt = dt / *sub_n as f64;
-                scratch.sub_buf[lo..hi].copy_from_slice(&v[lo..hi]);
-                for _ in 0..*sub_n {
-                    backward_dirk2_elementary(
-                        fac,
+        match &self.transition {
+            Transition::Dirk(parts, factors) => {
+                for _ in 0..*parts {
+                    dirk2_elementary::<true, S>(
+                        factors,
                         spatial,
                         rates,
                         model.pool_size,
                         n_min,
                         model.pool_size,
-                        sub_dt,
+                        dt / *parts as f64,
                         phi_scaled,
-                        &mut scratch.sub_buf,
-                        &mut scratch.stage1,
-                        &mut scratch.rhs2,
+                        v,
+                        scratch,
                     );
                 }
-                for i in lo..hi {
-                    scratch.acc_buf[i] += (scratch.sub_buf[i] - v[i]) * *weight;
-                }
             }
-            for i in lo..hi {
-                v[i] += scratch.acc_buf[i];
+            Transition::Uniformized(op) => {
+                op.apply::<true>(spatial, n_min, model.pool_size, phi_scaled, v, scratch)
             }
         }
         for x in &mut v[lo..hi] {
@@ -1820,7 +1834,7 @@ fn forward_macro_step<S: MarkovScalar>(
     pool_size: usize,
     n_min: usize,
     n_max: usize,
-    dt: f64,
+    (t_l, t_r): (f64, f64),
     integrator: MarkovTimeIntegrator,
     p: &mut [S],
     scratch: &mut SweepScratch<S>,
@@ -1831,8 +1845,8 @@ fn forward_macro_step<S: MarkovScalar>(
         0,
         pool_size,
         n_max,
-        0.0,
-        dt,
+        t_l,
+        t_r,
         integrator,
         false,
         S::one(),
@@ -1859,7 +1873,7 @@ fn forward_slice_sweep<S: MarkovScalar>(
         let dt = w[1] - w[0];
         let reuse = cached
             .as_ref()
-            .is_some_and(|(cdt, _)| (dt - *cdt).abs() <= 1e-13 * dt.abs().max(1.0));
+            .is_some_and(|(cdt, _)| spatial.moving_node.is_none() && dt == *cdt);
         if !reuse {
             let op = StepOperator::build(
                 spatial,
@@ -1867,8 +1881,8 @@ fn forward_slice_sweep<S: MarkovScalar>(
                 0,
                 pool_size,
                 n_max,
-                0.0,
-                dt,
+                w[0],
+                w[1],
                 integrator,
                 false,
                 S::one(),
@@ -1940,12 +1954,12 @@ impl<T: Real> MarkovDistributionSnapshot<T> {
 
 fn snapshot_from_joint<S: MarkovScalar>(
     time: f64,
-    x_grid: &[S],
+    spatial: &SpatialDiscretization<S>,
     joint: &[S],
     cum_losses: &[S],
     pool_size: usize,
 ) -> MResult<MarkovDistributionSnapshot<S>> {
-    let m = x_grid.len();
+    let m = spatial.x_grid.len();
     let mut pmf = vec![S::zero(); pool_size + 1];
     let (mut total_mass, mut exp_n, mut exp_l, mut min_p) =
         (S::zero(), S::zero(), S::zero(), f64::INFINITY);
@@ -1957,6 +1971,11 @@ fn snapshot_from_joint<S: MarkovScalar>(
                     "non-finite joint probability in FP sweep".into(),
                 ));
             }
+            if p_nj.val() < 0. {
+                return Err(MarkovLossSmileError::ArbitrageViolation(
+                    "negative joint probability".into(),
+                ));
+            }
             min_p = min_p.min(p_nj.val());
             row_sum += p_nj;
         }
@@ -1965,9 +1984,14 @@ fn snapshot_from_joint<S: MarkovScalar>(
         exp_n += row_sum * n as f64;
         exp_l += row_sum * cum_losses[n];
     }
+    if !total_mass.all_lanes_finite() || !exp_n.all_lanes_finite() || !exp_l.all_lanes_finite() {
+        return Err(MarkovLossSmileError::NonFiniteResult(
+            "non-finite probability aggregate".into(),
+        ));
+    }
     Ok(MarkovDistributionSnapshot {
         time,
-        x_grid: x_grid.to_vec(),
+        x_grid: spatial.nodes_at(time)?,
         joint_probabilities: joint.to_vec(),
         default_count_pmf: pmf,
         cumulative_losses: cum_losses.to_vec(),
@@ -2017,7 +2041,7 @@ fn solve_distributions_inner<S: MarkovScalar>(
         let (_, orig_idx, qt) = order[q_ptr];
         results[orig_idx] = Some(snapshot_from_joint(
             qt,
-            &spatial.x_grid,
+            &spatial,
             &p,
             &cum_losses,
             model.pool_size,
@@ -2035,7 +2059,7 @@ fn solve_distributions_inner<S: MarkovScalar>(
             model.pool_size,
             0,
             model.pool_size,
-            w[1] - w[0],
+            (w[0], w[1]),
             cfg.integrator,
             &mut p,
             &mut scratch,
@@ -2045,7 +2069,7 @@ fn solve_distributions_inner<S: MarkovScalar>(
             let (_, orig_idx, qt) = order[q_ptr];
             results[orig_idx] = Some(snapshot_from_joint(
                 qt,
-                &spatial.x_grid,
+                &spatial,
                 &p,
                 &cum_losses,
                 model.pool_size,
@@ -2131,7 +2155,7 @@ pub fn evaluate_markov_backward_terminal<T: Real>(
                 model.pool_size,
                 0,
                 model.pool_size,
-                w[1] - w[0],
+                (w[0], w[1]),
                 cfg.integrator,
                 &mut p,
                 &mut scratch,
@@ -2196,13 +2220,33 @@ fn resolve_coupon_periods(
     Ok(periods)
 }
 
+fn resolve_period_grid_indices(
+    grid: &[f64],
+    periods: &[(f64, f64, f64)],
+    err_msg: &str,
+) -> MResult<Vec<usize>> {
+    periods
+        .iter()
+        .map(|&(_, end, _)| find_nearest_grid_knot(grid, end, err_msg))
+        .collect()
+}
+
 fn find_nearest_grid_knot(grid: &[f64], target: f64, err_msg: &str) -> MResult<usize> {
-    grid.iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| (*a - target).abs().total_cmp(&(*b - target).abs()))
-        .filter(|&(_, &t)| (t - target).abs() <= 1e-12)
-        .map(|(i, _)| i)
-        .ok_or_else(|| MarkovLossSmileError::ConvergenceFailure(err_msg.into()))
+    let i = grid.partition_point(|&v| v < target);
+    // Keep the earlier knot at an exact tie.
+    let nearest = if i > 0 && (i == grid.len() || target - grid[i - 1] <= grid[i] - target) {
+        i - 1
+    } else {
+        i
+    };
+    if grid
+        .get(nearest)
+        .is_some_and(|&t| (t - target).abs() <= 1e-12)
+    {
+        Ok(nearest)
+    } else {
+        Err(MarkovLossSmileError::ConvergenceFailure(err_msg.into()))
+    }
 }
 
 #[inline]
@@ -2214,8 +2258,13 @@ fn step_payment_time(t_l: f64, t_r: f64, timing: MarkovProtectionTiming) -> f64 
 }
 
 #[inline]
-fn tranche_layer_loss<S: MarkovScalar>(loss: S, a: S, d: S) -> S {
-    (loss - a).max_val(S::zero()) - (loss - d).max_val(S::zero())
+pub(crate) fn tranche_layer_loss<S: MarkovScalar>(loss: S, a: S, d: S) -> S {
+    // At detachment the second positive part is active.
+    if loss.val() >= d.val() {
+        d - a
+    } else {
+        (loss - a).max_val(S::zero())
+    }
 }
 
 #[inline]
@@ -2226,20 +2275,22 @@ fn dot_slice<S: MarkovScalar>(a: &[S], b: &[S]) -> S {
 }
 
 #[inline]
-fn expect_state_vec<S: MarkovScalar>(
+fn expect_state_vec<S: MarkovScalar, const N: usize>(
     p: &[S],
-    g: &[S],
+    g: [&[S]; N],
     n_min: usize,
     pool_size: usize,
     m: usize,
-) -> S {
-    let mut sum = S::zero();
+) -> [S; N] {
+    let mut sum = [S::zero(); N];
     for n in n_min..=pool_size {
         let row_p = p[n * m..(n + 1) * m]
             .iter()
             .copied()
             .fold(S::zero(), |a, b| a + b);
-        sum += row_p * g[n];
+        for i in 0..N {
+            sum[i] += row_p * g[i][n];
+        }
     }
     sum
 }

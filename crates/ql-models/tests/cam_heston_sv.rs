@@ -726,6 +726,305 @@ fn hybrid_cos_vs_mc_parity_fx_and_eq_all_modes() {
 // 3. N_0-Deflated Martingale Diagnostics & CIR Variance Positivity
 // =============================================================================
 
+fn one_step_qe<T: Real>(sigma: T) -> CrossAssetHestonPropagator<T> {
+    let ir = IrLgm1fParametrization::from_lgm_constant(T::from_f64(0.03), T::zero()).unwrap();
+    let v = T::from_f64(0.16);
+    let fx = FxHestonComponent::try_new(T::one(), v, T::one(), v, sigma).unwrap();
+    let mut corr = CrossAssetHestonModel::<T>::identity_correlation(4);
+    CrossAssetHestonModel::set_corr(&mut corr, 2, 3, -T::one());
+    let model =
+        CrossAssetHestonModel::try_ir_fx_heston(vec![ir.clone(), ir], vec![fx], corr).unwrap();
+    let disc = flat_curve(T::zero());
+    CrossAssetHestonPropagator::try_new(&model, &[&disc, &disc], &[0., 1.]).unwrap()
+}
+
+#[test]
+fn qe_correlated_log_return_recovers_integrated_variance_at_zero_vol_of_vol() {
+    // The rank-one case puts the entire spot diffusion on the CIR shock.
+    // With v0 = theta = 0.16 the one-year increment is -0.08 +/- 0.4 z.
+    for sigma in [0., 1e-10] {
+        let prop = one_step_qe(sigma);
+        let step = prop.step(0);
+        assert_eq!(step.active_rank, 1);
+        let log_spot = |z| step.advance_vec(prop.initial_state(), &[z])[2];
+        let drift = log_spot(0.);
+        let loading = (log_spot(1.) - log_spot(-1.)).abs() * 0.5;
+        assert!((drift + 0.08).abs() < 1e-9, "{drift}");
+        assert!((loading - 0.4).abs() < 1e-9, "{loading}");
+    }
+}
+
+#[test]
+fn qe_exponential_branch_matches_gaussian_tail_value_and_risk() {
+    // At ψ = 16 the tail is linear in log(mass / Φ(-z)). Integrating
+    // the Gaussian tail at 90 digits gives the following local derivatives.
+    let c = Dual2::<1>::from_value;
+    let (variance, _) = ql_models::smooth_heston_qe_step(
+        c(0.04),
+        c(0.8),
+        c(0.04),
+        Dual2::variable(30., 0),
+        c(0.),
+        c(0.04),
+        c(1.),
+    );
+    assert!((variance.val - 153.741_347_554_896_7).abs() < 1e-12);
+    assert!((variance.d1[0] - 10.21129149000687).abs() < 1e-13);
+    assert!((variance.d2[0][0] - 0.339624159025965).abs() < 1e-13);
+}
+
+#[test]
+fn blended_qe_preserves_the_conditional_forward_and_variance_mean() {
+    // At rho = -1 there is one independent Gaussian. Integrate both sides
+    // of the smoothed exponential atom, without MC sampling error.
+    let rule = ql_math::quadrature::gauss_legendre(64);
+    for psi in [1.1, 1.3, 1.5, 1.6, 1.8, 2.] {
+        let sigma = (2. * psi * 0.16 / (1. - (-2_f64).exp())).sqrt();
+        let prop = one_step_qe(sigma);
+        let step = prop.step(0);
+        assert_eq!(step.active_rank, 1);
+        let x = ql_math::inv_norm_cdf_f64(2. / (1. + psi));
+        let edges = [-10., -x - 0.05, -x, -x + 0.05, x - 0.05, x, x + 0.05, 10.];
+        let mut forward = 0.;
+        let mut variance = 0.;
+        for pair in edges.windows(2) {
+            let half = (pair[1] - pair[0]) * 0.5;
+            for (&u, &w) in rule.nodes().iter().zip(rule.weights()) {
+                let z = pair[0] + (1. + u) * half;
+                let state = step.advance_vec(prop.initial_state(), &[z]);
+                forward += half * w * z.norm_pdf() * state[2].exp();
+                variance += half * w * z.norm_pdf() * state[3];
+            }
+        }
+        assert!((forward - 1.).abs() < 5e-11, "psi={psi} forward={forward}");
+        assert!(
+            (variance - 0.16).abs() < 5e-11,
+            "psi={psi} variance={variance}"
+        );
+    }
+
+    let value = |sigma| {
+        let prop = one_step_qe(sigma);
+        prop.step(0).advance_vec(prop.initial_state(), &[0.35])[2]
+    };
+    let sigma = 0.745;
+    let h = 2e-5;
+    let prop = one_step_qe(Dual2::<1>::variable(sigma, 0));
+    let y = prop
+        .step(0)
+        .advance_vec(prop.initial_state(), &[Dual2::from_value(0.35)])[2];
+    let (a, b, c) = (value(sigma - h), value(sigma), value(sigma + h));
+    assert!((y.d1[0] - (c - a) / (2. * h)).abs() < 2e-7);
+    assert!((y.d2[0][0] - (a - 2. * b + c) / (h * h)).abs() < 2e-5);
+}
+
+#[test]
+fn variance_measure_change_keeps_the_zero_carry_equity_forward() {
+    // FX and equity spot shocks are uncorrelated. The FX/variance
+    // correlation changes the variance law but adds no equity carry.
+    let ir = IrLgm1fParametrization::from_lgm_constant(0.03, 0.).unwrap();
+    let disc = flat_curve(0.);
+    let rule = ql_math::quadrature::gauss_legendre(64);
+    for (n, fx) in [
+        (
+            5,
+            CamFxComponent::Bs(FxBsComponent::constant(1., 0.2).unwrap()),
+        ),
+        (
+            6,
+            CamFxComponent::Heston(FxHestonComponent::try_new(1., 0.04, 1., 0.04, 0.4).unwrap()),
+        ),
+    ] {
+        let eq = EqHestonComponent::try_new(1, 1., 0., 0.04, 1., 0.04, 0.9).unwrap();
+        let mut corr = CrossAssetHestonModel::<f64>::identity_correlation(n);
+        for i in [3, n - 1] {
+            if i != n - 2 {
+                CrossAssetHestonModel::set_corr(&mut corr, 2, i, 0.6);
+                CrossAssetHestonModel::set_corr(&mut corr, n - 2, i, -0.6);
+            }
+        }
+        if n == 6 {
+            CrossAssetHestonModel::set_corr(&mut corr, 3, 5, 1.);
+        }
+        let model = CrossAssetHestonModel::try_new(
+            vec![ir.clone(), ir.clone()],
+            vec![fx],
+            vec![CamEqComponent::Heston(eq)],
+            corr,
+        )
+        .unwrap();
+        let prop = CrossAssetHestonPropagator::try_new(&model, &[&disc, &disc], &[0., 1.]).unwrap();
+        let step = prop.step(0);
+        // Project on the common variance shock and integrate the remaining
+        // independent normal log return analytically.
+        let start = (step.gauss_dim - 1) * step.gauss_dim;
+        let row = &step.gauss_diffusion_sqrt[start..start + step.active_rank];
+        let mut z = vec![0.; row.len()];
+        let mut state = vec![0.; n];
+        let mut mean = 0.;
+        for panel in 0..200 {
+            for (&u, &w) in rule.nodes().iter().zip(rule.weights()) {
+                let t = -10. + (2. * panel as f64 + 1. + u) * 0.05;
+                for (zi, &r) in z.iter_mut().zip(row) {
+                    *zi = t * r;
+                }
+                step.advance(prop.initial_state(), &z, &mut state);
+                let iv = 0.5 * (0.04 + state[n - 1]);
+                mean += 0.05 * w * t.norm_pdf() * (state[n - 2] + 0.5 * (1. - 0.36) * iv).exp();
+            }
+        }
+        assert!((mean - 1.).abs() < 1e-7, "n={n} mean={mean}");
+    }
+}
+
+#[test]
+fn deterministic_variance_spots_and_foreign_bonds_are_deflated_martingales() {
+    let dom = IrLgm1fParametrization::from_lgm_constant(0.03, 0.02).unwrap();
+    let foreign = IrLgm1fParametrization::from_lgm_constant(0.02, 0.03).unwrap();
+    let disc = flat_curve(0.);
+    for (fx_sv, eq_sv) in [(false, true), (true, false), (true, true), (false, false)] {
+        let fx = if fx_sv {
+            CamFxComponent::Heston(FxHestonComponent::try_new(1., 0.01, 3., 0.25, 0.).unwrap())
+        } else {
+            CamFxComponent::Bs(FxBsComponent::constant(1., 0.2).unwrap())
+        };
+        let equity = |c| {
+            if eq_sv {
+                CamEqComponent::Heston(
+                    EqHestonComponent::try_new(c, 1., 0., 0.01, 3., 0.25, 0.).unwrap(),
+                )
+            } else {
+                CamEqComponent::Bs(EqBsComponent::constant(c, 1., 0., 0.2).unwrap())
+            }
+        };
+        let e = 3 + usize::from(fx_sv);
+        let mut corr =
+            CrossAssetHestonModel::<f64>::identity_correlation(e + 2 + 2 * usize::from(eq_sv));
+        for (i, j, rho) in [
+            (0, 2, 0.4),
+            (1, 2, -0.35),
+            (0, e, 0.4),
+            (0, e + 1, -0.25),
+            (2, e + 1, 0.3),
+        ] {
+            CrossAssetHestonModel::set_corr(&mut corr, i, j, rho);
+        }
+        let model = CrossAssetHestonModel::try_new(
+            vec![dom.clone(), foreign.clone()],
+            vec![fx],
+            vec![equity(0), equity(1)],
+            corr,
+        )
+        .unwrap();
+        let prop = CrossAssetHestonPropagator::try_new(&model, &[&disc, &disc], &[0., 1.]).unwrap();
+        let step = prop.step(0);
+        // With deterministic variances, each deflated log price is affine
+        // in independent normals. Its expectation follows from the loadings.
+        let log_values = |z: &[f64]| {
+            let st = step.advance_vec(prop.initial_state(), z);
+            let n = dom.numeraire(&disc, 1., st[0]).ln();
+            let bond = foreign.discount_bond(&disc, 1., 5., st[1]).ln();
+            [
+                st[2] - n,
+                st[2] + bond - n,
+                st[e] - n,
+                st[2] + st[e + 1] - n,
+            ]
+        };
+        let mut z = vec![0.; step.active_rank];
+        let constants = log_values(&z);
+        let mut means = constants;
+        for j in 0..z.len() {
+            z[j] = 1.;
+            let up = log_values(&z);
+            z[j] = 0.;
+            for i in 0..4 {
+                means[i] += 0.5 * (up[i] - constants[i]).powi(2);
+            }
+        }
+        assert!(
+            means.iter().all(|l| l.abs() < 2e-13),
+            "FX SV={fx_sv} EQ SV={eq_sv} {means:?}"
+        );
+    }
+}
+
+#[test]
+fn qe_scale_and_deterministic_cir_limits() {
+    let run = |v, k, theta, sigma, scale, ir, draws: &[f64]| {
+        let domestic = IrLgm1fParametrization::from_lgm_constant(0.03, ir).unwrap();
+        let foreign = IrLgm1fParametrization::from_lgm_constant(0.03, 0.).unwrap();
+        let fx = FxHestonComponent::try_with_vol_scale(1., v, k, theta, sigma, vec![], vec![scale])
+            .unwrap();
+        let mut corr = CrossAssetHestonModel::identity_correlation(4);
+        CrossAssetHestonModel::set_corr(&mut corr, 2, 3, -0.6);
+        CrossAssetHestonModel::set_corr(&mut corr, 0, 3, 0.2);
+        let model =
+            CrossAssetHestonModel::try_ir_fx_heston(vec![domestic, foreign], vec![fx], corr)
+                .unwrap();
+        let disc = flat_curve(0.);
+        let prop = CrossAssetHestonPropagator::try_new(&model, &[&disc, &disc], &[0., 1.]).unwrap();
+        prop.step(0).advance_vec(prop.initial_state(), draws)
+    };
+    for sigma in [0., 0.3, 0.9] {
+        let draw = [0.7, -0.3, 0.2, -0.1, 0., 0.];
+        for ir in [0., 0.01] {
+            let unit = run(0.04, 1., 0.04, sigma, 1., ir, &draw);
+            for c in [1e-24, 1e-12, 1e12, 1e24] {
+                let v = 0.04 * c * c;
+                let st = run(v, 1., v, sigma * c, 1. / c, ir, &draw);
+                assert!(
+                    (st[2] - unit[2]).abs() < 1e-12,
+                    "scale={c} {st:?} vs {unit:?}"
+                );
+                assert!((st[3] / (c * c) - unit[3]).abs() < 1e-12);
+            }
+        }
+    }
+    let zero = run(0., 1., 0., 0.3, 1., 0.01, &[0.; 6]);
+    assert_eq!(zero[3], 0.);
+    // At vanishing kappa with kappa*theta=0.04, variance rises linearly
+    // from zero to 0.04 and integrates to 0.02.
+    let st = run(0., 1e-16, 4e14, 0., 1., 0., &[0.; 6]);
+    assert!((st[2] + 0.01).abs() < 1e-14);
+    assert!((st[3] - 0.04).abs() < 1e-14);
+}
+
+#[test]
+fn checked_heston_step_rejects_malformed_factors_and_preserves_output_on_failure() {
+    let prop = one_step_qe(0.7);
+    let mut step = prop.step(0).clone();
+    let mut output = [42.; 4];
+    let state = prop.initial_state();
+    for edit in 0..5 {
+        let mut malformed = step.clone();
+        match edit {
+            0 => malformed.active_rank = 0,
+            1 => malformed.active_rank += 1,
+            2 => malformed.gauss_covariance[0] = f64::NAN,
+            3 => *malformed.gauss_diffusion_sqrt.last_mut().unwrap() = f64::NAN,
+            _ => malformed.gauss_diffusion_sqrt.fill(0.),
+        }
+        assert!(malformed.try_advance(state, &[0.; 6], &mut output).is_err());
+        assert_eq!(output, [42.; 4]);
+    }
+    assert!(step.try_advance(state, &[f64::MAX], &mut output).is_err());
+    assert_eq!(output, [42.; 4]);
+    step.dt = 2.;
+    assert!(matches!(
+        step.try_advance(state, &[0.], &mut output),
+        Err(CrossAssetError::InvalidTimeWindow(_))
+    ));
+    assert_eq!(output, [42.; 4]);
+    step.dt = 1.;
+    step.gauss_diffusion_sqrt.clear();
+    assert!(matches!(
+        step.try_advance(state, &[0.], &mut output),
+        Err(CrossAssetError::ParameterLengthMismatch(_))
+    ));
+    assert_eq!(output, [42.; 4]);
+}
+
 #[test]
 fn n0_deflated_martingale_diagnostics_and_positivity() {
     let dom_curve = flat_curve(0.042_f64);
@@ -3297,5 +3596,440 @@ fn alpha_zero_dual_ir_vol_tangents_multi_sv_sigma_zero_parity_and_boundary_guard
                 .is_err()
         );
         assert_eq!(TapeScope::with_active(|t| t.len()), snap3);
+    }
+}
+
+#[test]
+fn heston_redundant_scale_knots_preserve_one_step_log_spot_and_scale_risk() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let ir = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.)).unwrap();
+    let curve = flat_curve(c(0.));
+    // With deterministic variance and zero correlation the conditional
+    // log return is w z − w²/2, where w = η sqrt(v0 T).
+    for (eta, v0) in [(1e-200, 0.04_f64), (1e160, 1e-300), (0.5, 0.04)] {
+        let scale = D::variable(1., 0) * eta;
+        let width = scale * v0.sqrt();
+        let expected = width * (c(1.) - width * 0.5);
+        for (knots, vols) in [(vec![], vec![scale]), (vec![0.5], vec![scale, scale])] {
+            let fx = FxHestonComponent::try_with_vol_scale(
+                c(1.),
+                c(v0),
+                c(1.),
+                c(v0),
+                c(0.),
+                knots,
+                vols,
+            )
+            .unwrap();
+            let model = CrossAssetHestonModel::try_ir_fx_heston(
+                vec![ir.clone(), ir.clone()],
+                vec![fx],
+                CrossAssetHestonModel::identity_correlation(4),
+            )
+            .unwrap();
+            let propagator =
+                CrossAssetHestonPropagator::try_new(&model, &[&curve, &curve], &[0., 1.]).unwrap();
+            let state = propagator
+                .propagate_terminal(&vec![c(1.); propagator.gauss_dim()])
+                .unwrap();
+            let got = state[model.fx_spot_state_idx(0)];
+            let error = (got - expected) / expected.val;
+            assert!(
+                error.val.abs() < 1e-12
+                    && error.d1[0].abs() < 1e-12
+                    && error.d2[0][0].abs() < 1e-12,
+                "{eta:e} {v0:e} {got:?} {expected:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_heston_fit_reproduces_its_own_surface_through_third_order() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let ir = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.)).unwrap();
+    let v0 = J::variable(Dual2::variable(0.024, 0));
+    // Move the discount factor, strike and variance together.
+    let rate = v0 - c(0.024);
+    let flat = flat_curve(rate);
+    let fx = FxHestonComponent::try_new(c(1.2), v0, c(1.9), c(0.03), c(0.36)).unwrap();
+    let cfg = CamHestonCalibrationConfig {
+        calibrate_kappa: false,
+        cos_config: CertifiedCosConfig {
+            eps_trunc: 1e-9,
+            eps_series: 1e-9,
+            moment_order: 6,
+            smoothness_order_s: 8,
+            max_terms: 512,
+        },
+        ..Default::default()
+    };
+    let rho = c(-0.48);
+    let z = c(0.);
+    let eng = AnalyticCcLgmFxHestonEngine::try_new(&ir, &ir, &fx, z, z, z, rho, z, z)
+        .unwrap()
+        .with_cos_config(cfg.cos_config);
+    let mut quotes = vec![];
+    for expiry in [0.5, 2.] {
+        for m in [0.65, 0.88, 0.96, 1.04, 1.13, 1.5] {
+            let k = c(1.2 * m) * rate.exp();
+            let call = m >= 1.;
+            let px = eng.price(&flat, &flat, expiry, k, call).unwrap();
+            quotes.push(CamHestonSmileQuote::price(expiry, k, call, px));
+        }
+    }
+    // A genuine put premium smaller than one ulp of the call's intrinsic.
+    let wing = eng.price(&flat, &flat, 0.5, c(0.012), false).unwrap();
+    quotes.push(CamHestonSmileQuote::price(0.5, c(0.012), false, wing));
+    let out = calibrate_cam_fx_heston_smile(
+        &ir, &ir, &flat, &flat, &fx, z, z, z, rho, z, z, &quotes, &cfg,
+    )
+    .unwrap();
+    let fitted = out.model_prices.last().unwrap().val();
+    assert!(
+        wing.val() > 0. && (fitted / wing.val() - 1.).abs() < 1e-9,
+        "{fitted} {wing}"
+    );
+    for (got, expected) in [
+        (out.fx.v0(), v0),
+        (out.fx.theta(), fx.theta()),
+        (out.fx.sigma_v(), fx.sigma_v()),
+        (out.rho_fx_var, rho),
+    ] {
+        assert!((got.val() - expected.val()).abs() < 1e-12);
+        assert!((got.dv.val - expected.dv.val).abs() < 1e-10);
+        assert!(
+            got.dv.d1[0].abs() < 1e-8 && got.dv.d2[0][0].abs() < 1e-6,
+            "{got:?}"
+        );
+    }
+}
+
+fn native_equity_model<T: Real>(
+    spot: T,
+    variance: T,
+    sigma: T,
+    rho: T,
+) -> CrossAssetHestonModel<T> {
+    let ir = IrLgm1fParametrization::from_lgm_constant(T::zero(), T::zero()).unwrap();
+    let eq = EqHestonComponent::try_new(0, spot, T::zero(), variance, T::one(), variance, sigma)
+        .unwrap();
+    let mut corr = CrossAssetHestonModel::identity_correlation(3);
+    CrossAssetHestonModel::set_corr(&mut corr, 1, 2, rho);
+    CrossAssetHestonModel::try_ir_fx_eq_heston(vec![ir], vec![], vec![eq], corr).unwrap()
+}
+
+#[test]
+fn heston_wings_match_independent_premiums_and_invert_the_otm_leg() {
+    let curve = flat_curve(0.);
+    let m = native_equity_model(100., 0.04, 0.3, -0.65);
+    let engine = AnalyticCrossAssetLgmEqHestonEngine::try_native(&m, 0).unwrap();
+    let smile = CamImpliedEqHestonSmile::try_native(&m, 0, 0., m.initial_state()).unwrap();
+    let mode = CrossAssetLgmEqPayoffMode::Native;
+    // 55-digit Fourier inversion of the constant Heston law, with a different
+    // damping parameter and independently scaled integration panels.
+    for (expiry, k, premium) in [
+        (1., 10., 2.011608265521566e-7),
+        (1., 1., 9.175546201857765e-16),
+        (1., 500., 8.440871143742556e-14),
+        (1., 1000., 8.147902181452147e-21),
+        (1., 1e10, 9.894995061297572e-195),
+        (0.1, 200., 1.114235935827583e-32),
+        (0.01, 150., 3.710343426132395e-129),
+    ] {
+        let call = k > 100.;
+        let otm = engine.valuation(&[&curve], expiry, k, call, mode).unwrap();
+        assert!(
+            (otm.price / premium - 1.).abs() < 1e-9,
+            "{expiry} {k} {otm:?}"
+        );
+        let itm = engine.valuation(&[&curve], expiry, k, !call, mode).unwrap();
+        let vol = smile.implied_vol(&[&curve], expiry, k, mode).unwrap();
+        assert_eq!(otm.implied_vol, vol);
+        assert_eq!(itm.implied_vol, vol);
+        assert_eq!(itm.price, otm.price + (100. - k).abs());
+        let price = ql_vol::black76_price(100., k, vol, expiry, 1., call);
+        assert!(
+            (price / premium - 1.).abs() < 1e-8,
+            "{expiry} {k} {price} {vol}"
+        );
+    }
+}
+
+#[test]
+fn heston_wings_preserve_greeks_and_restore_tape_on_unidentified_vol() {
+    type D = Dual2<1>;
+    let c = D::from_f64;
+    let m = native_equity_model(D::variable(100., 0), c(0.04), c(0.3), c(-0.65));
+    let engine = AnalyticCrossAssetLgmEqHestonEngine::try_native(&m, 0).unwrap();
+    let curve = flat_curve(c(0.));
+    // The independent inversion weights are iz/F and iz(iz−1)/F².
+    for (k, delta, gamma) in [
+        (10., -1.4341565936062183e-8, 1.160813848838716e-9),
+        (500., 2.0264404043339327e-14, 4.653548927120584e-15),
+    ] {
+        let p = engine
+            .price(
+                &[&curve],
+                1.,
+                c(k),
+                k > 100.,
+                CrossAssetLgmEqPayoffMode::Native,
+            )
+            .unwrap();
+        assert!(
+            (p.d1[0] / delta - 1.).abs() < 1e-9 && (p.d2[0][0] / gamma - 1.).abs() < 1e-9,
+            "{p:?}"
+        );
+    }
+    let _guard = TapeScope::guard();
+    let spot = TapeScope::with_active(|t| t.input(100.));
+    let c = TapeVar::from_f64;
+    let m = native_equity_model(spot, c(0.04), c(0.3), c(-0.65));
+    let engine = AnalyticCrossAssetLgmEqHestonEngine::try_native(&m, 0).unwrap();
+    let curve = flat_curve(c(0.));
+    let mode = CrossAssetLgmEqPayoffMode::Native;
+    let p = engine.price(&[&curve], 1., c(10.), false, mode).unwrap();
+    let snap = TapeScope::with_active(|t| t.len());
+    let v = engine.valuation(&[&curve], 0.01, c(1e10), true, mode);
+    assert!(
+        matches!(v, Err(CrossAssetError::CalibrationFailed { .. })),
+        "{v:?}"
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+    let delta = TapeScope::gradient_from(p).gradient(spot);
+    assert!((delta / -1.4341565936062183e-8 - 1.).abs() < 1e-9);
+}
+
+#[test]
+fn heston_wings_keep_parity_convexity_and_checked_cos_requests() {
+    let curve = flat_curve(0.);
+    let m = native_equity_model(100., 0.04, 0.3, -0.65);
+    let engine = AnalyticCrossAssetLgmEqHestonEngine::try_native(&m, 0).unwrap();
+    let mode = CrossAssetLgmEqPayoffMode::Native;
+    // Include both joins between the ordinary grid and the damped wing.
+    let strikes = [
+        -4., -2., -0.5001, -0.5, -0.4999, -0.1, 0., 0.1, 0.4999, 0.5, 0.5001, 1., 2.,
+    ]
+    .map(|x: f64| 100. * x.exp());
+    let calls = engine
+        .price_strip(&[&curve], 1., &strikes, true, mode)
+        .unwrap();
+    let puts = engine
+        .price_strip(&[&curve], 1., &strikes, false, mode)
+        .unwrap();
+    for (i, &k) in strikes.iter().enumerate() {
+        assert!((calls[i] - puts[i] - (100. - k)).abs() < 2e-13);
+        assert!(calls[i] >= 0. && puts[i] >= 0.);
+    }
+    for (prices, lower) in [(&calls, -1.), (&puts, 0.)] {
+        let mut previous = lower;
+        for (pair, ks) in prices.windows(2).zip(strikes.windows(2)) {
+            let slope = (pair[1] - pair[0]) / (ks[1] - ks[0]);
+            assert!(
+                slope >= previous - 1e-10 && slope <= lower + 1. + 1e-10,
+                "{ks:?} {previous} {slope}"
+            );
+            previous = slope;
+        }
+    }
+    for max_terms in [1, 2] {
+        let engine = AnalyticCrossAssetLgmEqHestonEngine::try_native(&m, 0)
+            .unwrap()
+            .with_cos_config(CertifiedCosConfig {
+                max_terms,
+                ..Default::default()
+            });
+        assert!(
+            engine
+                .price_strip_certified_cos(&[&curve], 1., &[10.], false, mode)
+                .is_err()
+        );
+        assert_eq!(
+            engine.price(&[&curve], 1., 10., false, mode).is_ok(),
+            max_terms == 2
+        );
+    }
+}
+
+#[test]
+fn heston_wings_preserve_rapid_and_slow_variance_limits() {
+    let curve = flat_curve(0.);
+    let mode = CrossAssetLgmEqPayoffMode::Native;
+    // Independent 52-digit Lewis contour through -i/2.
+    for (v, sigma, rho, expiry, k, expected) in [
+        (0.04, 1.5, 0.99, 20., 2., 0.310197944737504),
+        (0.04, 1.5, 1., 20., 2., 0.31319334500319324),
+        (0.04, 1.5, -1., 1., 1., 0.03615180727694785),
+        (1., 0.3, -0.65, 5., 250., 0.015306764426956162),
+        (0., 0.3, -0.65, 1., 1., 0.),
+        (
+            0.04,
+            0.3,
+            -0.65,
+            1e-16,
+            1.,
+            0.2e-8 / (2. * std::f64::consts::PI).sqrt(),
+        ),
+    ] {
+        let m = native_equity_model(1., v, sigma, rho);
+        let engine = AnalyticCrossAssetLgmEqHestonEngine::try_native(&m, 0).unwrap();
+        let p = engine.price(&[&curve], expiry, k, true, mode).unwrap();
+        assert!(
+            (p - expected).abs() <= 2e-10 * expected,
+            "{v} {sigma} {rho} {expiry} {k} {p}"
+        );
+    }
+    // With v0=0 and deterministic variance, V(T)/T ~ kappa*theta*T/2.
+    let ir = IrLgm1fParametrization::from_lgm_constant(0., 0.).unwrap();
+    let fx = FxHestonComponent::try_new(1., 0., 1., 0.04, 0.).unwrap();
+    let eq = EqHestonComponent::try_new(0, 1., 0., 0., 1., 0.04, 0.).unwrap();
+    let m = CrossAssetHestonModel::try_ir_fx_eq_heston(
+        vec![ir.clone(), ir],
+        vec![CamFxComponent::Heston(fx)],
+        vec![eq],
+        CrossAssetHestonModel::identity_correlation(6),
+    )
+    .unwrap();
+    let fx = CamImpliedFxHestonSmile::try_from_state(&m, 0, 0., &m.initial_state()).unwrap();
+    let eq = CamImpliedEqHestonSmile::try_native(&m, 0, 0., m.initial_state()).unwrap();
+    for vol in [
+        fx.implied_vol(&curve, &curve, 1e-16, 1.).unwrap(),
+        eq.implied_vol(&[&curve, &curve], 1e-16, 1., mode).unwrap(),
+    ] {
+        assert!((vol / 2e-18_f64.sqrt() - 1.).abs() < 1e-13, "{vol:e}");
+    }
+}
+
+#[test]
+fn heston_wings_and_central_smile_share_frequencies_in_both_orders() {
+    let _guard = TapeScope::guard();
+    let variance = TapeScope::with_active(|t| t.input(0.04));
+    let c = TapeVar::from_f64;
+    let m = native_equity_model(c(1.), variance, c(0.3), c(-0.65));
+    let curve = flat_curve(c(0.));
+    let mode = CrossAssetLgmEqPayoffMode::Native;
+    // Force Lewis, then allow the certified grid. Either way a call and a
+    // put share the expensive transform. Only the payoff is strike-specific.
+    for max_terms in [2, 4096] {
+        let config = CertifiedCosConfig {
+            eps_trunc: 1e-6,
+            eps_series: 1e-6,
+            max_terms,
+            ..Default::default()
+        };
+        let smile = CamImpliedEqHestonSmile::try_native(&m, 0, 0., m.initial_state())
+            .unwrap()
+            .with_cos_config(config);
+        let eval = |ks: &[TapeVar]| {
+            let before = TapeScope::with_active(|t| t.len());
+            let vols = smile.implied_vol_strip(&[&curve], 1., ks, mode).unwrap();
+            let nodes = TapeScope::with_active(|t| t.len()) - before;
+            let values: Vec<_> = vols
+                .into_iter()
+                .map(|vol| (vol.val(), TapeScope::gradient_from(vol).gradient(variance)))
+                .collect();
+            (values, nodes)
+        };
+        let (put, np) = eval(&[c(0.8)]);
+        let (call, nc) = eval(&[c(1.2)]);
+        let (mixed, nm) = eval(&[c(0.8), c(1.2)]);
+        assert!(4 * nm < 3 * (np + nc), "mixed {nm} separate {np} + {nc}");
+        for ((iv, dv), single) in mixed.iter().zip([put, call]) {
+            assert!((iv - single[0].0).abs() < 2e-7 && (dv - single[0].1).abs() < 1e-5);
+        }
+        let (mut reversed, _) = eval(&[c(1.2), c(0.8)]);
+        reversed.reverse();
+        assert_eq!(mixed, reversed);
+    }
+}
+
+#[test]
+fn heston_wings_resolve_the_cir_atom_and_density_near_support() {
+    type D = Dual2<1>;
+    let c = D::from_f64;
+    let z = c(0.);
+    let flat = flat_curve(z);
+    let ir = IrLgm1fParametrization::from_lgm_constant(z, z).unwrap();
+    // At rho=1 and sigma=2*kappa, log(S_T/F)=(V_T-v0-kappa*theta*T)/sigma.
+    // The reference put and delta use the CIR Poisson-gamma mixture under
+    // the two numeraires. Gamma uses its density at the exercise boundary.
+    for (theta, k, pv, delta, gamma) in [
+        (0., 95., 0., 0., 0.),
+        (0.04, 100. * (-0.14_f64).exp(), 0., 0., 0.),
+        (
+            0.,
+            97.,
+            0.9177843637668949,
+            -0.9573943951176202,
+            3.727615680977294e-5,
+        ),
+        (
+            0.04,
+            86.93591047570412,
+            4.915485749422708e-5,
+            -0.5112105230397635,
+            204.4843130346857,
+        ),
+    ] {
+        let fx = FxHestonComponent::try_new(D::variable(100., 0), c(0.04), c(0.5), c(theta), c(1.))
+            .unwrap();
+        let e = AnalyticCcLgmFxHestonEngine::try_new(&ir, &ir, &fx, z, z, z, c(1.), z, z).unwrap();
+        let p = e.price(&flat, &flat, 5., c(k), false).unwrap();
+        assert!(
+            (p.val - pv).abs() < 2e-11
+                && (p.d1[0] - delta).abs() < 2e-9
+                && (p.d2[0][0] - gamma).abs() < 2e-9 * (1. + gamma),
+            "{k} {p:?}"
+        );
+    }
+
+    // At sigma=0.5 the lower support is exp(-0.28) in forward units.
+    // A finite negative moment bounds this just-inside premium below exp(-10000).
+    let fx =
+        FxHestonComponent::try_new(D::variable(100., 0), c(0.04), c(0.5), c(0.04), c(0.5)).unwrap();
+    let e = AnalyticCcLgmFxHestonEngine::try_new(&ir, &ir, &fx, z, z, z, c(1.), z, z).unwrap();
+    let k = 100. * (-0.28_f64).exp() * (1. + 1e-6);
+    let p = e.price(&flat, &flat, 5., c(k), false).unwrap();
+    assert_eq!((p.val, p.d1[0], p.d2[0][0]), (0., 0., 0.));
+}
+
+#[test]
+fn heston_characteristic_function_rescales_deterministic_variance_on_the_requested_clock() {
+    type D = Dual2<1>;
+    let c = D::from_f64;
+    let z = c(0.);
+    let ir = IrLgm1fParametrization::from_lgm_constant(z, z).unwrap();
+    for (first, last) in [(1., 1.), (1.5, 0.75)] {
+        let fx = FxHestonComponent::try_with_vol_scale(
+            c(1.),
+            c(0.09),
+            c(1.),
+            c(0.01),
+            z,
+            vec![0.5],
+            vec![c(first), c(last)],
+        )
+        .unwrap();
+        let e = AnalyticCcLgmFxHestonEngine::try_new(&ir, &ir, &fx, z, z, z, z, z, z).unwrap();
+        let cf = e.hybrid_char_func(0., 1., fx.v0()).unwrap();
+        let area = |t: D| t * 0.01 - (-t).exp_m1() * 0.08;
+        for expiry in [D::variable(1., 0), D::variable(2., 0)] {
+            let expected =
+                area(expiry * 0.5) * (first * first - last * last) + area(expiry) * (last * last);
+            for got in [
+                cf.gaussian_total_variance(expiry).unwrap(),
+                cf.log_return_cumulants_8(expiry)[1],
+                cf.ln_char_func_unit_forward(Complex::one(), expiry).re * (-2.),
+            ] {
+                let err = got - expected;
+                assert!(
+                    err.val.abs() < 1e-13 && err.d1[0].abs() < 1e-13 && err.d2[0][0].abs() < 1e-13,
+                    "{got:?} {expected:?}"
+                );
+            }
+        }
     }
 }

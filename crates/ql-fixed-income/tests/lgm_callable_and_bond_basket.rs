@@ -131,6 +131,33 @@ fn independent_analytical_risky_bond(
 }
 
 #[test]
+fn short_first_coupon_uses_the_regular_period_for_price_accrual_and_risk() {
+    type D = Dual<1>;
+    let a = d(2025, 5, 18);
+    let s = d(2025, 6, 1);
+    let bond = LgmCallableBondSpec::from_fixed_schedule(
+        a,
+        d(2026, 7, 15),
+        D::from_value(100.),
+        D::variable(0.05, 0),
+        Frequency::Semiannual,
+        Arc::new(BitsetCalendar::null_calendar()),
+        BusinessDayConvention::Unadjusted,
+        DayCounter::ActActIsma,
+        vec![],
+    )
+    .unwrap();
+    // 58-day stub in the 181-day regular period from Jan 15 to Jul 15.
+    for (cash, days) in [
+        (bond.coupons[0].amount, 58.),
+        (bond.accrued_interest_at(s).unwrap(), 14.),
+    ] {
+        assert_close(cash.val, 2.5 * days / 181., 1e-14, "ICMA payment");
+        assert_close(cash.d[0], 50. * days / 181., 1e-13, "ICMA coupon risk");
+    }
+}
+
+#[test]
 fn fixed_schedule_rejects_nonrecurring_frequencies() {
     for frequency in [Frequency::Once, Frequency::NoFrequency] {
         assert!(matches!(
@@ -2346,5 +2373,465 @@ fn callable_bond_rejects_unrepresentable_grid_dimensions() {
         },
     ] {
         assert!(NumericLgmCallableBondEngine::from_hull_white(0.03, 0.01, cfg).is_err());
+    }
+}
+
+#[test]
+fn calendar_dates_control_exercise_cash_and_basket_exposure() {
+    let engine =
+        NumericLgmCallableBondEngine::from_hull_white(0.03, 0., Default::default()).unwrap();
+    for (as_of, maturity, dc) in [
+        (d(2025, 1, 30), d(2025, 1, 31), DayCounter::Thirty360Euro),
+        (d(2024, 2, 28), d(2024, 2, 29), DayCounter::Act365NoLeap),
+        (
+            d(2025, 1, 4),
+            d(2025, 1, 6),
+            DayCounter::Business252(Arc::new(BitsetCalendar::weekend_only())),
+        ),
+    ] {
+        let start = maturity.add_months(-6, false);
+        let coupon = LgmCallableBondCoupon {
+            accrual_start: start,
+            accrual_end: maturity,
+            payment_date: maturity,
+            amount: 5.,
+            notional: 100.,
+        };
+        let mut bond = LgmCallableBondSpec::new(
+            vec![coupon],
+            maturity,
+            100.,
+            100.,
+            DayCounter::Act365Fixed,
+            vec![],
+        )
+        .unwrap();
+        let curve = FlatForwardCurve::new(as_of, 0.);
+        let price = |b: &_| {
+            engine
+                .price(b, as_of, &curve, &dc, 0., None, 0.4)
+                .unwrap()
+                .dirty_npv
+        };
+        assert_eq!(price(&bond), 105.);
+        // Exercise before the coupon replaces all remaining cash. On payment
+        // day the coupon remains due, even when both dates share a model time.
+        for (date, expected) in [(as_of, 70.), (maturity, 75.)] {
+            bond.call_put_events = vec![LgmCallableBondCallPutEvent::bermudan_call(
+                date,
+                LgmCallPutPriceQuote::Dirty(70.),
+            )];
+            assert_eq!(price(&bond), expected);
+        }
+        let basket = DatedBondBasket::new(vec![BondBasketConstituent {
+            issuer_id: "I".into(),
+            bond_id: "B".into(),
+            weight: 1.,
+            fx_rate_to_base: 1.,
+            bond,
+            static_spread: 0.,
+            credit_curve: None,
+            recovery_rate: 0.4,
+        }])
+        .unwrap();
+        let live = basket.value(as_of, &curve, &dc).unwrap();
+        assert_eq!(
+            (live.dirty_npv, live.total_weighted_notional, live.total_jtd),
+            (105., 100., 65.)
+        );
+        let expired = basket
+            .value(maturity, &curve, &DayCounter::Act360IncludeLast)
+            .unwrap();
+        assert_eq!(
+            (
+                expired.dirty_npv,
+                expired.total_weighted_notional,
+                expired.total_jtd
+            ),
+            (0., 0., 0.)
+        );
+    }
+}
+
+#[test]
+fn paid_coupon_and_expired_call_do_not_affect_clean_value() {
+    let pay = d(2025, 1, 31);
+    let end = d(2025, 2, 2);
+    let coupon = LgmCallableBondCoupon {
+        accrual_start: d(2024, 8, 2),
+        accrual_end: end,
+        payment_date: pay,
+        amount: 5.,
+        notional: 100.,
+    };
+    let mut bond = LgmCallableBondSpec::new(
+        vec![coupon],
+        d(2025, 7, 31),
+        100.,
+        100.,
+        DayCounter::Act360,
+        vec![],
+    )
+    .unwrap();
+    let engine =
+        NumericLgmCallableBondEngine::from_hull_white(0.03, 0., Default::default()).unwrap();
+    let price = |date, b: &_| {
+        engine
+            .price(
+                b,
+                date,
+                &FlatForwardCurve::new(date, 0.),
+                &DayCounter::Act360IncludeLast,
+                0.,
+                None,
+                0.,
+            )
+            .unwrap()
+    };
+    assert!(bond.accrued_interest_at(pay.add_days(-1)).unwrap() > 0.);
+    bond.call_put_events
+        .push(LgmCallableBondCallPutEvent::bermudan_call(
+            pay,
+            LgmCallPutPriceQuote::Clean(70.),
+        ));
+    assert_eq!(price(pay.add_days(-1), &bond).dirty_npv, 75.);
+    assert_eq!(price(pay, &bond).dirty_npv, 70.);
+    // Yesterday's exercise maps to zero on the inclusive clock.
+    let after = price(pay.add_days(1), &bond);
+    assert_eq!((after.dirty_npv, after.clean_npv), (100., 100.));
+}
+
+#[test]
+fn survival_uses_its_own_clock_and_curve_origin() {
+    let as_of = d(2025, 1, 1);
+    let end = d(2026, 1, 1);
+    let origin = as_of.add_days(-30);
+    let dc = DayCounter::Act360IncludeLast;
+    let curve = FlatForwardCurve::new(origin, 0.06);
+    let bond =
+        LgmCallableBondSpec::new(vec![], end, 100., 100., DayCounter::Act365Fixed, vec![]).unwrap();
+    let credit = flat_credit(origin, 0.1);
+    let expected = 100. * (-0.06_f64 * 365. / 360. - 0.1).exp();
+    for credit_mode in [
+        LgmCallableBondCreditMode::StepSurvivalRecovery,
+        LgmCallableBondCreditMode::EffectiveBondDiscount,
+    ] {
+        let config = NumericLgmCallableBondConfig {
+            credit_mode,
+            ..Default::default()
+        };
+        let engine = NumericLgmCallableBondEngine::from_hull_white(0.03, 0., config).unwrap();
+        let p = engine
+            .price(&bond, as_of, &curve, &dc, 0., Some(&credit), 0.)
+            .unwrap();
+        assert_close(
+            p.dirty_npv,
+            expected,
+            1e-12,
+            "independent discount and survival",
+        );
+    }
+}
+
+#[test]
+fn lgm_spreads_and_basket_weights_are_independent_of_cash_units() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let as_of = d(2025, 1, 2);
+    let maturity = d(2026, 1, 2);
+    let dc = DayCounter::Act365Fixed;
+    let engine =
+        NumericLgmCallableBondEngine::from_hull_white(c(0.03), c(0.), Default::default()).unwrap();
+    let curve = FlatForwardCurve::new(as_of, c(0.02));
+    for unit in [1e-200, 1., 1e200] {
+        let bond = LgmCallableBondSpec::new(vec![], maturity, c(unit), c(unit), dc.clone(), vec![])
+            .unwrap();
+        let quote = J::variable(0.94, 0);
+        let spread = solve_implied_bond_spread(
+            &engine,
+            &bond,
+            as_of,
+            &curve,
+            &dc,
+            None,
+            c(0.),
+            LgmCallPutPriceQuote::Dirty(quote * unit),
+            (-0.2, 0.5),
+        )
+        .unwrap();
+        assert_close(spread.val, -0.94_f64.ln() - 0.02, 1e-13, "one-year OAS");
+        assert_close(spread.d1[0], -1. / 0.94, 1e-12, "one-year OAS derivative");
+        assert_close(
+            spread.d2[0][0],
+            1. / 0.94_f64.powi(2),
+            1e-11,
+            "one-year OAS curvature",
+        );
+        let basket = DatedBondBasket::new(vec![BondBasketConstituent {
+            issuer_id: "A".into(),
+            bond_id: "A1".into(),
+            weight: c(-1.),
+            fx_rate_to_base: c(1.),
+            bond,
+            static_spread: spread,
+            credit_curve: None,
+            recovery_rate: c(0.),
+        }])
+        .unwrap();
+        let v = basket.value(as_of, &curve, &dc).unwrap();
+        assert_close(
+            v.basket_spread.val,
+            spread.val,
+            1e-14,
+            "single-name basket spread",
+        );
+        assert_close(
+            v.basket_spread.d1[0],
+            spread.d1[0],
+            1e-12,
+            "basket quote derivative",
+        );
+    }
+}
+
+#[test]
+fn lgm_maturity_call_replaces_large_principal_without_losing_small_cash() {
+    let as_of = d(2025, 1, 2);
+    let maturity = d(2026, 1, 2);
+    let dc = DayCounter::Act365Fixed;
+    let engine =
+        NumericLgmCallableBondEngine::from_hull_white(0.03, 0., Default::default()).unwrap();
+    let curve = FlatForwardCurve::new(as_of, 0.);
+    let bond = LgmCallableBondSpec::new(
+        vec![LgmCallableBondCoupon {
+            accrual_start: as_of,
+            accrual_end: maturity,
+            payment_date: maturity,
+            amount: 2.,
+            notional: 1e30,
+        }],
+        maturity,
+        1e30,
+        1e30,
+        dc.clone(),
+        vec![LgmCallableBondCallPutEvent::bermudan_call(
+            maturity,
+            LgmCallPutPriceQuote::Clean(3.),
+        )],
+    )
+    .unwrap();
+    let price = engine
+        .price(&bond, as_of, &curve, &dc, 0., None, 0.)
+        .unwrap();
+    assert_eq!(price.dirty_npv, 5.);
+    let spread = solve_implied_bond_spread(
+        &engine,
+        &bond,
+        as_of,
+        &curve,
+        &dc,
+        None,
+        0.,
+        LgmCallPutPriceQuote::Dirty(4.),
+        (-0.5, 0.5),
+    )
+    .unwrap();
+    assert_close(spread, 1.25_f64.ln(), 1e-13, "terminal call spread");
+}
+
+#[test]
+fn lgm_mutated_public_terms_and_crossed_small_strikes_are_rejected() {
+    let as_of = d(2025, 1, 2);
+    let maturity = d(2026, 1, 2);
+    let dc = DayCounter::Act365Fixed;
+    let engine =
+        NumericLgmCallableBondEngine::from_hull_white(0.03, 0., Default::default()).unwrap();
+    let curve = FlatForwardCurve::new(as_of, 0.);
+    let mut bond = make_bond(as_of, maturity, 1e-20, 0.04, vec![]);
+    let mut basket = DatedBondBasket::new(vec![BondBasketConstituent {
+        issuer_id: "A".into(),
+        bond_id: "A1".into(),
+        weight: 1.,
+        fx_rate_to_base: 1.,
+        bond: bond.clone(),
+        static_spread: 0.01,
+        credit_curve: None,
+        recovery_rate: 0.,
+    }])
+    .unwrap();
+    assert_close(
+        basket.value(as_of, &curve, &dc).unwrap().basket_spread,
+        0.01,
+        1e-14,
+        "small DV01",
+    );
+    basket.constituents[0].fx_rate_to_base = 0.;
+    assert!(basket.value(as_of, &curve, &dc).is_err());
+    basket.constituents.clear();
+    assert!(basket.value_with_curves(as_of, &[], &dc).is_err());
+    bond.coupons[0].amount = -1.;
+    assert!(bond.accrued_interest_at(d(2025, 3, 5)).is_err());
+    assert!(
+        engine
+            .price(&bond, as_of, &curve, &dc, 0., None, 0.)
+            .is_err()
+    );
+    bond.coupons[0].amount = 0.;
+    for date in [as_of, maturity] {
+        bond.call_put_events = vec![
+            LgmCallableBondCallPutEvent::bermudan_call(date, LgmCallPutPriceQuote::Clean(0.8e-20)),
+            LgmCallableBondCallPutEvent::bermudan_put(date, LgmCallPutPriceQuote::Clean(0.9e-20)),
+        ];
+        assert!(
+            engine
+                .price(&bond, as_of, &curve, &dc, 0., None, 0.)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn recovery_exposure_changes_at_the_accrual_boundary_with_no_cash_payment() {
+    let a = d(2025, 1, 1);
+    let next = a.add_days(180);
+    let end = a.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let bond = LgmCallableBondSpec::new(
+        vec![LgmCallableBondCoupon {
+            accrual_start: next,
+            accrual_end: end,
+            payment_date: end,
+            amount: 0.,
+            notional: 40.,
+        }],
+        end,
+        40.,
+        100.,
+        dc.clone(),
+        vec![],
+    )
+    .unwrap();
+    let cc = flat_credit(a, 0.2);
+    let rf = FlatForwardCurve::new(a, 0.);
+    let q = (-0.2_f64 * 180. / 365.).exp();
+    let survival = (-0.2_f64).exp();
+    let expected = 40. * survival + 0.5 * (100. * (1. - q) + 40. * (q - survival));
+    for steps in [1, 12] {
+        let engine = NumericLgmCallableBondEngine::from_hull_white(
+            0.,
+            0.,
+            NumericLgmCallableBondConfig {
+                credit_steps_per_year: steps,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pv = engine
+            .price(&bond, a, &rf, &dc, 0., Some(&cc), 0.5)
+            .unwrap();
+        assert_close(pv.dirty_npv, expected, 1e-12, "recovery exposure");
+    }
+}
+
+#[test]
+fn exact_survival_power_retains_small_representable_credit_losses() {
+    let a = d(2025, 1, 1);
+    let end = a.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let hazard = 2.0_f64.powi(-50);
+    let face = 2.0_f64.powi(54);
+    let cc = flat_credit(a, hazard);
+    let rf = FlatForwardCurve::new(a, 0.);
+    let expected = face * (-hazard * 0.5).exp();
+    let bond = LgmCallableBondSpec::new(vec![], end, face, face, dc.clone(), vec![]).unwrap();
+    let engine = NumericLgmCallableBondEngine::from_hull_white(
+        0.,
+        0.,
+        NumericLgmCallableBondConfig {
+            credit_mode: LgmCallableBondCreditMode::EffectiveBondDiscount,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pv = engine
+        .price(&bond, a, &rf, &dc, 0., Some(&cc), 0.5)
+        .unwrap();
+    assert_eq!(face - pv.dirty_npv, face - expected);
+}
+
+#[test]
+fn lgm_state_width_and_delta_survive_variance_underflow_and_overflow() {
+    type J = Dual2<1>;
+    for sigma in [1e-180, 1e170] {
+        let m =
+            LgmCallableBondModel::hull_white_constant(J::zero(), J::variable(sigma, 0)).unwrap();
+        let width = m.sqrt_zeta(2.);
+        assert_close(width.val / sigma, 2_f64.sqrt(), 1e-14, "state width");
+        assert_close(width.d1[0], 2_f64.sqrt(), 1e-14, "width delta");
+        assert_eq!(width.d2[0][0], 0.);
+    }
+    let k = 710_f64;
+    let rising = LgmCallableBondModel::hull_white_constant(k, 1.).unwrap();
+    let falling = LgmCallableBondModel::hull_white_constant(-k, 1.).unwrap();
+    let h = (k - k.ln()).exp();
+    let width = (k - 0.5 * (2. * k).ln()).exp();
+    assert_close(falling.h(1.) / h, 1., 1e-13, "integrated H'");
+    assert_close(rising.sqrt_zeta(1.) / width, 1., 1e-13, "peak volatility");
+
+    // At t = 3, zeta = 2 sigma^2 + 0.01. The first two segments
+    // contribute to the width's curvature even at sigma = 0.
+    let sigma = J::variable(0., 0);
+    let model = LgmCallableBondModel::hull_white_piecewise(
+        vec![1., 2.],
+        vec![J::zero(); 3],
+        vec![sigma, sigma, J::from_value(0.1)],
+    )
+    .unwrap();
+    assert_close(model.sqrt_zeta(3.).d2[0][0], 20., 1e-14, "width gamma");
+}
+
+#[test]
+fn lgm_rollback_converges_to_exchange_value_when_variance_rounds_to_zero() {
+    let a = Date::EPOCH;
+    let dc = DayCounter::Act365Fixed;
+    let call = LgmCallableBondCallPutEvent::bermudan_call(
+        a.add_days(365),
+        LgmCallPutPriceQuote::Dirty(100.),
+    );
+    let bond =
+        LgmCallableBondSpec::new(vec![], a.add_days(730), 100., 100., dc.clone(), vec![call])
+            .unwrap();
+    let (sigma, k) = (1e-180, 410_f64);
+    let m = LgmCallableBondModel::hull_white_piecewise(vec![1.], vec![0., -k], vec![sigma, 0.])
+        .unwrap();
+    let f = FlatForwardCurve::new(a, 0.);
+    // The issuer exchanges two equal-PV zeros. At exercise the log
+    // price ratio has width (H(2) - H(1)) sqrt(zeta(1)).
+    let width = sigma * k.exp_m1() / k;
+    let expected = -100. * ql_math::erf(width / 8_f64.sqrt());
+    for rollback_method in [
+        LgmCallableBondRollbackMethod::GaussHermiteConvolution,
+        LgmCallableBondRollbackMethod::CrankNicolson,
+    ] {
+        let mut previous = 0.03;
+        for (nx, hermite_order, credit_steps_per_year) in [(8, 16, 12), (16, 48, 24), (32, 96, 36)]
+        {
+            let config = NumericLgmCallableBondConfig {
+                nx,
+                hermite_order,
+                rollback_method,
+                credit_steps_per_year,
+                ..Default::default()
+            };
+            let engine = NumericLgmCallableBondEngine::new(m.clone(), config).unwrap();
+            let price = engine.price(&bond, a, &f, &dc, 0., None, 0.).unwrap();
+            let error = (price.embedded_option_value / expected - 1.).abs();
+            assert!(
+                error < previous,
+                "{rollback_method:?} nx={nx}, relative error {error}"
+            );
+            previous = error;
+        }
+        assert!(previous < 0.005);
     }
 }

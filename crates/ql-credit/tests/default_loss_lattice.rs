@@ -198,3 +198,77 @@ fn support_is_not_silently_truncated_or_wrapped() {
     assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before_q);
     let _ = guard.stop();
 }
+
+#[test]
+fn singleton_weights_are_constant_after_normalization_at_every_scale() {
+    type J = Dual2<1>;
+    let w = J::variable(1e-310, 0);
+    for (weight, severity) in [(w, J::one()), (J::one(), w)] {
+        let d = Lattice::new(
+            0.5,
+            &[Regime {
+                weight,
+                names: vec![Name {
+                    default_probability: J::from_value(0.25),
+                    severity: vec![(1, severity)],
+                }],
+            }],
+            4,
+        )
+        .unwrap();
+        let v = d.expected_layer_loss(J::zero(), J::one()).unwrap();
+        assert_eq!((v.val, v.d1, v.d2), (0.125, [0.], [[0.]]));
+    }
+}
+
+#[test]
+fn combine_risk_before_rounding_the_last_loss_or_probability_unit() {
+    let tiny = f64::from_bits(1);
+    let at = |pd| {
+        Lattice::new(
+            0.25,
+            &[Regime {
+                weight: 1.,
+                names: vec![Name {
+                    default_probability: pd,
+                    severity: vec![(1, 0.5), (2, 0.5)],
+                }],
+            }],
+            6,
+        )
+        .unwrap()
+    };
+    // Both positive severities exhaust the layer, so its entire width is due.
+    let hit = at(1.);
+    assert_eq!(hit.expected_layer_loss(0., tiny).unwrap(), tiny);
+    assert_eq!(hit.layer_loss_given_count(1, 0., tiny).unwrap(), Some(tiny));
+    // Each default state has probability half the smallest subnormal.
+    // The total default probability and conditional mean remain identifiable.
+    let rare = at(tiny);
+    assert_eq!(rare.count_row(1).unwrap(), [0.; 3]);
+    assert_eq!(rare.count_probabilities()[1], tiny);
+    assert_eq!(rare.layer_loss_given_count(1, 0., 1.).unwrap(), Some(0.375));
+}
+
+#[test]
+fn rare_probability_scaling_keeps_a_large_representable_tangent() {
+    type J = Dual2<1>;
+    let mut pd = J::from_value(1e-310);
+    pd.d1[0] = 1e300;
+    let d = Lattice::new(
+        0.25,
+        &[Regime {
+            weight: J::one(),
+            names: vec![Name {
+                default_probability: pd,
+                severity: vec![(1, J::one())],
+            }],
+        }],
+        4,
+    )
+    .unwrap();
+    let loss = d.expected_layer_loss(J::zero(), J::one()).unwrap();
+    assert_eq!(loss.val, pd.val * 0.25);
+    assert_eq!(loss.d1, [2.5e299]);
+    assert_eq!(loss.d2, [[0.]]);
+}

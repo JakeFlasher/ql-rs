@@ -29,12 +29,12 @@ pub(super) struct Workspace<T: Real> {
 }
 
 impl<T: Real> Workspace<T> {
-    pub(super) fn new(n: usize, max_axis: usize) -> Self {
+    pub(super) fn new(n: usize) -> Self {
         Self {
             p: vec![T::zero(); n],
             d: vec![T::zero(); n],
             correction: vec![T::zero(); n],
-            scratch: LineScratch::new(max_axis),
+            scratch: LineScratch::default(),
         }
     }
 

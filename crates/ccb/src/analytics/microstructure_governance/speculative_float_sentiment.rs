@@ -1,5 +1,5 @@
-use crate::analytics::common::all_finite;
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use crate::analytics::CbAnalyticsContext;
+use crate::analytics::common::{all_finite, validated_bridge};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -9,6 +9,7 @@ pub struct CbMicroCapSpeculativeBubbleCrashSpec {
     pub fundamental_bachelier_or_bs_fair_cb_price_100: f64,
     pub call_redemption_dirty_price_100: f64,
     pub remaining_outstanding_par_million_cny: f64,
+    /// Face value traded in millions, in the same units as remaining par.
     pub daily_turnover_volume_million_cny: f64,
     pub days_to_forced_call_last_trading_day: usize,
     pub expected_stock_impact_drawdown_on_unwind_ratio: f64,
@@ -23,8 +24,7 @@ impl CbMicroCapSpeculativeBubbleCrashSpec {
         days_to_forced_call_last_trading_day: usize,
         expected_stock_impact_drawdown_on_unwind_ratio: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let fundamental_bachelier_or_bs_fair_cb_price_100 = (bridge.engine_bond_floor_per_100
             + bridge.engine_equity_option_value_per_100)
             .max(bridge.parity_per_100);
@@ -80,9 +80,7 @@ pub fn evaluate_cb_micro_cap_speculative_bubble_and_forced_call_crash(
             "fundamental fair CB price must be finite and positive".into(),
         ));
     }
-    if !spec.call_redemption_dirty_price_100.is_finite()
-        || !(100.0..=110.0).contains(&spec.call_redemption_dirty_price_100)
-    {
+    if !(100.0..=110.0).contains(&spec.call_redemption_dirty_price_100) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "call redemption dirty price must be finite and in [100, 110]".into(),
         ));
@@ -107,11 +105,7 @@ pub fn evaluate_cb_micro_cap_speculative_bubble_and_forced_call_crash(
             "days to forced call must be in [1, 60]".into(),
         ));
     }
-    if !spec
-        .expected_stock_impact_drawdown_on_unwind_ratio
-        .is_finite()
-        || !(0.0..=0.50).contains(&spec.expected_stock_impact_drawdown_on_unwind_ratio)
-    {
+    if !(0.0..=0.50).contains(&spec.expected_stock_impact_drawdown_on_unwind_ratio) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "expected stock drawdown ratio must be finite and in [0, 0.50]".into(),
         ));
@@ -156,7 +150,7 @@ pub fn evaluate_cb_micro_cap_speculative_bubble_and_forced_call_crash(
         turnover_frenzy_intensity,
         tail_crash_hazard_score,
     };
-    if [
+    if !all_finite(&[
         report.daily_turnover_multiple,
         report.speculative_bubble_over_fair_value_100,
         report.speculative_bubble_share_of_market_price,
@@ -168,10 +162,7 @@ pub fn evaluate_cb_micro_cap_speculative_bubble_and_forced_call_crash(
         report.float_scarcity_squeeze_intensity,
         report.turnover_frenzy_intensity,
         report.tail_crash_hazard_score,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "micro-cap forced-call crash result is non-finite".into(),
         ));
@@ -211,31 +202,23 @@ pub struct CbSpeculativeFloatTurnoverRiskReport {
     pub expected_post_risk_cb_price_100: f64,
 }
 
+/// Remove only the specified portion of positive overpricing. A discount
+/// to the fair-value anchor does not generate a gain in this stress.
 pub fn evaluate_cb_speculative_float_turnover_and_regulatory_halt_risk(
     spec: &CbSpeculativeFloatTurnoverRiskSpec,
 ) -> Result<CbSpeculativeFloatTurnoverRiskReport, crate::errors::CcbError> {
     if !spec.remaining_outstanding_par_million_yuan.is_finite()
         || spec.remaining_outstanding_par_million_yuan <= 10.0
         || spec.remaining_outstanding_par_million_yuan > 5000.0
-        || !spec.locked_or_long_term_held_fraction.is_finite()
         || !(0.0..=0.90).contains(&spec.locked_or_long_term_held_fraction)
         || !spec.daily_trading_volume_par_million_yuan.is_finite()
         || spec.daily_trading_volume_par_million_yuan < 0.0
-        || !spec.cb_market_price_100.is_finite()
         || !(100.0..=600.0).contains(&spec.cb_market_price_100)
-        || !spec.conversion_parity_100.is_finite()
         || !(20.0..=400.0).contains(&spec.conversion_parity_100)
-        || !spec.pure_bond_floor_100.is_finite()
         || !(60.0..=130.0).contains(&spec.pure_bond_floor_100)
-        || !spec.theoretical_embedded_call_value_100.is_finite()
         || !(0.0..=200.0).contains(&spec.theoretical_embedded_call_value_100)
-        || !spec.cumulative_3d_price_deviation_ratio.is_finite()
         || !(-0.60..=2.0).contains(&spec.cumulative_3d_price_deviation_ratio)
-        || !spec
-            .regulatory_halt_base_probability_at_threshold
-            .is_finite()
         || !(0.0..=1.0).contains(&spec.regulatory_halt_base_probability_at_threshold)
-        || !spec.post_halt_bubble_collapse_retention_ratio.is_finite()
         || !(0.0..=1.0).contains(&spec.post_halt_bubble_collapse_retention_ratio)
     {
         return Err(crate::errors::CcbError::InvalidMarketData(
@@ -269,10 +252,11 @@ pub fn evaluate_cb_speculative_float_turnover_and_regulatory_halt_risk(
         .regulatory_halt_base_probability_at_threshold
         * (regulatory_surveillance_intensity_score / 3.0))
         .clamp(0.0, 1.0);
-    let post_halt_collapsed_cb_price_100 = fundamental_fair_cb_value_100
-        + speculative_float_bubble_100 * spec.post_halt_bubble_collapse_retention_ratio;
-    let expected_regulatory_drawdown_loss_100 = implied_regulatory_halt_or_monitoring_probability
-        * (spec.cb_market_price_100 - post_halt_collapsed_cb_price_100);
+    let collapse =
+        speculative_float_bubble_100 * (1. - spec.post_halt_bubble_collapse_retention_ratio);
+    let post_halt_collapsed_cb_price_100 = spec.cb_market_price_100 - collapse;
+    let expected_regulatory_drawdown_loss_100 =
+        implied_regulatory_halt_or_monitoring_probability * collapse;
     let expected_post_risk_cb_price_100 =
         spec.cb_market_price_100 - expected_regulatory_drawdown_loss_100;
 
@@ -292,7 +276,7 @@ pub fn evaluate_cb_speculative_float_turnover_and_regulatory_halt_risk(
         expected_regulatory_drawdown_loss_100,
         expected_post_risk_cb_price_100,
     };
-    if [
+    if !all_finite(&[
         report.effective_free_float_par_million_yuan,
         report.effective_free_float_market_value_million_yuan,
         report.nominal_daily_turnover_multiple,
@@ -306,10 +290,7 @@ pub fn evaluate_cb_speculative_float_turnover_and_regulatory_halt_risk(
         report.post_halt_collapsed_cb_price_100,
         report.expected_regulatory_drawdown_loss_100,
         report.expected_post_risk_cb_price_100,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "speculative-float turnover result is non-finite".into(),
         ));
@@ -344,16 +325,7 @@ pub struct CbHolderStructureChipOverhangReport {
 pub fn evaluate_cb_holder_concentration_insider_overhang_and_redemption_stampede(
     spec: &CbHolderStructureChipOverhangSpec,
 ) -> Result<CbHolderStructureChipOverhangReport, crate::errors::CcbError> {
-    let finite_domain = spec.total_outstanding_par_million_yuan.is_finite()
-        && spec.major_shareholder_unsold_par_fraction.is_finite()
-        && spec.institutional_bond_fund_par_fraction.is_finite()
-        && spec.average_daily_turnover_par_million_yuan.is_finite()
-        && spec.insider_planned_sell_fraction_over_20_days.is_finite()
-        && spec
-            .stress_bond_fund_redemption_liquidation_fraction
-            .is_finite()
-        && spec.price_impact_bps_per_ten_pct_adv_sold.is_finite()
-        && spec.total_outstanding_par_million_yuan > 10.0
+    let finite_domain = spec.total_outstanding_par_million_yuan > 10.0
         && spec.total_outstanding_par_million_yuan <= 50_000.0
         && (0.0..=0.85).contains(&spec.major_shareholder_unsold_par_fraction)
         && (0.0..=0.85).contains(&spec.institutional_bond_fund_par_fraction)
@@ -454,17 +426,7 @@ pub struct CbSmallCapSpeculativeBubbleRiskReport {
 pub fn evaluate_cb_small_cap_speculative_bubble_and_clampdown_crash_risk(
     spec: &CbSmallCapSpeculativeBubbleRiskSpec,
 ) -> Result<CbSmallCapSpeculativeBubbleRiskReport, crate::errors::CcbError> {
-    let valid = [
-        spec.market_cb_price_yuan,
-        spec.conversion_parity_100,
-        spec.pure_bond_floor_yuan,
-        spec.model_fair_option_time_value_yuan,
-        spec.remaining_outstanding_par_million_yuan,
-        spec.daily_trading_turnover_million_yuan,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (100.0..=600.0).contains(&spec.market_cb_price_yuan)
+    let valid = (100.0..=600.0).contains(&spec.market_cb_price_yuan)
         && (40.0..=300.0).contains(&spec.conversion_parity_100)
         && (60.0..=120.0).contains(&spec.pure_bond_floor_yuan)
         && (1.0..=60.0).contains(&spec.model_fair_option_time_value_yuan)
@@ -554,8 +516,7 @@ impl CbRetailSuitabilitySegmentationSpec {
         market_retail_leverage_sentiment_index: f64,
         pareto_wealth_tail_exponent: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             required_asset_threshold_ten_thousand_yuan,
             required_experience_months,
@@ -589,15 +550,7 @@ pub struct CbRetailSuitabilitySegmentationReport {
 }
 
 fn cb_retail_suitability_inputs_valid(spec: &CbRetailSuitabilitySegmentationSpec) -> bool {
-    let finite_fields = [
-        spec.required_asset_threshold_ten_thousand_yuan,
-        spec.remaining_free_float_par_million_yuan,
-        spec.baseline_institutional_fair_price_per_100,
-        spec.market_retail_leverage_sentiment_index,
-        spec.pareto_wealth_tail_exponent,
-    ];
-    all_finite(&finite_fields)
-        && (10.0..=500.0).contains(&spec.required_asset_threshold_ten_thousand_yuan)
+    (10.0..=500.0).contains(&spec.required_asset_threshold_ten_thousand_yuan)
         && (0..=120).contains(&spec.required_experience_months)
         && spec.remaining_free_float_par_million_yuan > 0.0
         && spec.remaining_free_float_par_million_yuan <= 50_000.0
@@ -698,8 +651,7 @@ impl CbEveningAnnouncementHeadlineSentimentShockSpec {
         execution_slippage_per_imbalance_unit_bps: f64,
         round_trip_t0_commission_and_spread_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             pre_announcement_close_dirty_price_per_100: bridge.effective_dirty_price_per_100,
             fundamental_clause_repricing_return,
@@ -786,17 +738,17 @@ pub fn evaluate_cb_evening_announcement_headline_sentiment_shock(
         daily_bounded_return - realized_call_auction_open_return;
     let expected_intraday_sentiment_fade_return = -spec.intraday_sentiment_mean_reversion_fraction
         * spec.overnight_retail_sentiment_impulse_return;
-    let close_return_from_prev = (realized_call_auction_open_return
-        + unexecuted_auction_truncation_backlog_return
+    // Keep the post-open move even when it cannot change the rounded
+    // closing quote. All three return components use prior close as base.
+    let change = (unexecuted_auction_truncation_backlog_return
         + expected_intraday_sentiment_fade_return)
         .clamp(
-            -spec.daily_price_limit_return_cap,
-            spec.daily_price_limit_return_cap,
+            -spec.daily_price_limit_return_cap - realized_call_auction_open_return,
+            spec.daily_price_limit_return_cap - realized_call_auction_open_return,
         );
-    let expected_closing_dirty_price_per_100 =
-        spec.pre_announcement_close_dirty_price_per_100 * (1.0 + close_return_from_prev);
-    let expected_open_to_close_intraday_return =
-        expected_closing_dirty_price_per_100 / realized_call_auction_open_price_per_100 - 1.0;
+    let expected_closing_dirty_price_per_100 = spec.pre_announcement_close_dirty_price_per_100
+        * (1. + (realized_call_auction_open_return + change));
+    let expected_open_to_close_intraday_return = change / (1. + realized_call_auction_open_return);
     let total_execution_and_imbalance_slippage_bps = spec.round_trip_t0_commission_and_spread_bps
         + spec.auction_order_imbalance_to_depth_ratio
             * spec.execution_slippage_per_imbalance_unit_bps;
@@ -827,7 +779,7 @@ pub fn evaluate_cb_evening_announcement_headline_sentiment_shock(
         net_intraday_t0_post_open_strategy_edge_bps,
         recommended_post_open_t0_direction,
     };
-    if [
+    if !all_finite(&[
         report.unconstrained_desired_open_return,
         report.realized_call_auction_open_return,
         report.realized_call_auction_open_price_per_100,
@@ -837,10 +789,7 @@ pub fn evaluate_cb_evening_announcement_headline_sentiment_shock(
         report.expected_closing_dirty_price_per_100,
         report.total_execution_and_imbalance_slippage_bps,
         report.net_intraday_t0_post_open_strategy_edge_bps,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "CB evening announcement headline sentiment shock result is non-finite".into(),
         ));
@@ -880,8 +829,7 @@ impl CbHighPriceSpeculativeFloatControlAndTurnaroundVelocitySpec {
         seat_coordinated_exit_dump_fraction: f64,
         retail_bid_depth_absorption_fraction_of_float: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             total_outstanding_par_million_yuan: ctx.contract.state.outstanding_principal,
             locked_insider_and_pledged_par_fraction,
@@ -923,7 +871,7 @@ pub struct CbHighPriceSpeculativeFloatControlAndTurnaroundVelocityReport {
 fn cb_high_price_speculative_float_control_inputs_valid(
     spec: &CbHighPriceSpeculativeFloatControlAndTurnaroundVelocitySpec,
 ) -> bool {
-    [
+    all_finite(&[
         spec.total_outstanding_par_million_yuan,
         spec.locked_insider_and_pledged_par_fraction,
         spec.current_speculative_cb_price_per_100,
@@ -933,10 +881,7 @@ fn cb_high_price_speculative_float_control_inputs_valid(
         spec.intraday_round_trip_volatility_annual,
         spec.seat_coordinated_exit_dump_fraction,
         spec.retail_bid_depth_absorption_fraction_of_float,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (10.0..=5_000.0).contains(&spec.total_outstanding_par_million_yuan)
+    ]) && (10.0..=5_000.0).contains(&spec.total_outstanding_par_million_yuan)
         && (0.0..=0.90).contains(&spec.locked_insider_and_pledged_par_fraction)
         && (100.0..=600.0).contains(&spec.current_speculative_cb_price_per_100)
         && (70.0..=400.0).contains(&spec.fundamental_fair_cb_value_per_100)
@@ -992,14 +937,12 @@ pub fn evaluate_cb_high_price_speculative_float_control_and_turnaround_velocity(
     let seat_dump_to_bid_depth_imbalance_multiple =
         seat_dump_par_fraction_of_float / spec.retail_bid_depth_absorption_fraction_of_float;
     let bubble_collapse_fraction = (exchange_regulatory_intervention_hazard_prob
-        * (1.0 - (-0.65 * seat_dump_to_bid_depth_imbalance_multiple).exp()))
+        * -(-0.65 * seat_dump_to_bid_depth_imbalance_multiple).exp_m1())
     .clamp(0.0, 0.98);
-    let post_monitoring_crash_price_per_100 = (spec.current_speculative_cb_price_per_100
-        - bubble_collapse_fraction * speculative_bubble_overvaluation_per_100)
+    let loss = bubble_collapse_fraction * speculative_bubble_overvaluation_per_100;
+    let post_monitoring_crash_price_per_100 = (spec.current_speculative_cb_price_per_100 - loss)
         .max(spec.fundamental_fair_cb_value_per_100);
-    let expected_speculative_bubble_drawdown_pct = (spec.current_speculative_cb_price_per_100
-        - post_monitoring_crash_price_per_100)
-        / spec.current_speculative_cb_price_per_100;
+    let expected_speculative_bubble_drawdown_pct = loss / spec.current_speculative_cb_price_per_100;
     let is_extreme_speculative_monster_cb_regime = effective_free_float_par_million_yuan <= 250.0
         && speculative_bubble_premium_over_fair_pct >= 0.35
         && spec.daily_t0_turnover_multiple_of_free_float >= 5.0;
@@ -1016,7 +959,7 @@ pub fn evaluate_cb_high_price_speculative_float_control_and_turnaround_velocity(
         expected_speculative_bubble_drawdown_pct,
         is_extreme_speculative_monster_cb_regime,
     };
-    if [
+    if !all_finite(&[
         report.effective_free_float_par_million_yuan,
         report.effective_free_float_market_value_million_yuan,
         report.speculative_bubble_overvaluation_per_100,
@@ -1027,10 +970,7 @@ pub fn evaluate_cb_high_price_speculative_float_control_and_turnaround_velocity(
         report.seat_dump_to_bid_depth_imbalance_multiple,
         report.post_monitoring_crash_price_per_100,
         report.expected_speculative_bubble_drawdown_pct,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "CB high-price speculative float control result is non-finite".into(),
         ));

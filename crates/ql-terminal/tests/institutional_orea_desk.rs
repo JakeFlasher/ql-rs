@@ -29,7 +29,7 @@ fn prelude_and_tab_151_exports_and_tab_count() {
 }
 
 #[test]
-fn all_five_scenarios_evaluate_and_satisfy_financial_invariants() {
+fn all_scenarios_evaluate_and_satisfy_financial_invariants() {
     let mut desk = InstitutionalOreaDesk::new()
         .with_amc_config(
             CamAmcCubeConfig::default()
@@ -44,6 +44,7 @@ fn all_five_scenarios_evaluate_and_satisfy_financial_invariants() {
         ScenarioKind::EquityCrashMinus15Pct,
         ScenarioKind::CreditWideningPlus100Bp,
         ScenarioKind::StagflationPlus150Bp,
+        ScenarioKind::CurveInversion,
     ];
 
     let mut snaps = Vec::with_capacity(scenarios.len());
@@ -65,6 +66,32 @@ fn all_five_scenarios_evaluate_and_satisfy_financial_invariants() {
         assert!(snap.im_schedule_report().call.schedule_im > 0.0);
         assert!(snap.im_schedule_report().post.schedule_im > 0.0);
         assert!(snap.im_schedule_report().ngr >= 0.0 && snap.im_schedule_report().ngr <= 1.0);
+        let frame = snap.render_frame().unwrap();
+        assert!(frame.lines().all(|row| row.len() == 96));
+        for (side, simm, schedule) in [
+            (
+                "Call",
+                snap.simm_report().call.total_im,
+                snap.im_schedule_report().call.schedule_im,
+            ),
+            (
+                "Post",
+                snap.simm_report().post.total_im,
+                snap.im_schedule_report().post.schedule_im,
+            ),
+        ] {
+            let row = frame
+                .lines()
+                .find(|line| line.contains(&format!("{side} SIMM:")))
+                .unwrap();
+            let diff = simm - schedule;
+            let order = if diff < 0. {
+                "SIMM<SCHED"
+            } else {
+                "SCHED<=SIMM"
+            };
+            assert!(row.contains(&format!("{diff:+.2} ({order})")), "{row}");
+        }
 
         // 2. CSA Collateral + Pykhtin-Rosen Euler XVA Trade Conservation
         assert_eq!(
@@ -176,6 +203,73 @@ fn all_five_scenarios_evaluate_and_satisfy_financial_invariants() {
             && stagflation.var_es_backtest().basel.capital_multiplier
                 > normal.var_es_backtest().basel.capital_multiplier
     );
+}
+
+#[test]
+fn stressed_pnl_uses_the_base_market_for_changes_outside_the_quote_vector() {
+    use ql_ad::{Real, ScaledJetCoeff};
+    use ql_portfolio::MultiCurvePortfolioDag;
+
+    let mut desk = InstitutionalOreaDesk::new()
+        .with_amc_config(CamAmcCubeConfig::default().with_paths(16, 8))
+        .with_cg_config(CgXvaConfig::default().with_paths(16));
+    let base = desk.base_market().clone();
+    let normal = desk.evaluate().unwrap();
+    let mut reversion = base.clone();
+    reversion.ir_lgm_reversions[0] = 0.28;
+    let daily = desk.evaluate_market(&reversion).unwrap();
+    assert_ne!(
+        daily.pnl_explain().portfolio.base_npv,
+        normal.dag_total_npv()
+    );
+
+    desk.set_scenario(ScenarioKind::RatesPlus50Bp);
+    let unchanged = desk.evaluate_market(&base).unwrap();
+    assert_eq!(unchanged.pnl_explain(), normal.pnl_explain());
+
+    let mut accrual = base.clone();
+    for instrument in &mut accrual.curve_groups[0].instruments {
+        if let ql_portfolio::MultiCurveInstrument::DiscountedIrs {
+            fixed_day_counter, ..
+        } = instrument
+        {
+            *fixed_day_counter = ql_time::DayCounter::Act360;
+        }
+    }
+    for market in [reversion, accrual] {
+        let stressed = desk.evaluate_market(&market).unwrap();
+        let pnl = &stressed.pnl_explain().portfolio;
+        assert_eq!(pnl.base_npv, normal.dag_total_npv());
+        assert_eq!(pnl.target_clean_npv, stressed.dag_total_npv());
+        assert!(
+            stressed
+                .pnl_explain()
+                .factor_shifts
+                .iter()
+                .all(|&x| x == 0.)
+        );
+        // Reprice each trade cold. Taking the difference of the displayed
+        // book totals rounds away some of the change before netting.
+        let mut marks = Vec::new();
+        for trade in desk.trades() {
+            for (sign, snapshot) in [(1., &market), (-1., &base)] {
+                let price = MultiCurvePortfolioDag::new()
+                    .evaluate_portfolio(std::slice::from_ref(trade), snapshot)
+                    .unwrap()
+                    .total_npv;
+                marks.push((ScaledJetCoeff::from_f64(sign), [price]));
+            }
+        }
+        let change = f64::sum_products(&marks);
+        assert_ne!(change, 0.0);
+        assert_eq!(pnl.full_reval_clean_pnl, change);
+        assert_eq!(pnl.unexplained_pnl, change);
+    }
+
+    let mut aged = base;
+    aged.ref_date = aged.ref_date.add_days(1);
+    let error = desk.evaluate_market(&aged).unwrap_err();
+    assert!(error.message().contains("target_snapshot.ref_date"));
 }
 
 #[test]

@@ -1,6 +1,7 @@
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff};
 use ql_instruments::OptionType;
-use ql_vol::black76_price;
+use ql_math::scaled_math::{log_ratio, scaled_ln, scaled_ln_1p};
+use ql_vol::black76_price_with_difference;
 
 /// Valuation-time forward and cumulative log-return variance at a specific year fraction.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,13 +41,36 @@ impl<T: Real> GeometricAsianFixing<T> {
     }
 }
 
-// ln(x / base) without overflowing the ratio or losing nearby forwards.
-fn log_relative<T: Real>(x: T, base: T) -> T {
-    if (x.val() - base.val()).abs() <= 0.5 * base.val() {
-        ((x - base) / base).ln_1p()
+// Opposite first-order returns can cancel down to the curvature of log.
+pub(crate) fn fixing_log_ratio(value: f64, anchor: f64) -> ScaledJetCoeff {
+    let base = ScaledJetCoeff::from_f64(anchor);
+    let v = ScaledJetCoeff::from_f64(value);
+    if (value - anchor).abs() < 0.125 * anchor {
+        scaled_ln_1p((v - base) / base)
     } else {
-        x.ln() - base.ln()
+        scaled_ln(v / base)
     }
+}
+
+fn refined_log_average<T: Real>(
+    past: &[T],
+    fixings: &[GeometricAsianFixing<T>],
+    terminal: T,
+) -> f64 {
+    let w = ScaledJetCoeff::from_f64;
+    let relative = |x: T| fixing_log_ratio(x.val(), terminal.val());
+    let n = (past.len() + fixings.len()) as f64;
+    let mut total = past
+        .iter()
+        .fold(ScaledJetCoeff::ZERO, |s, &p| s + relative(p));
+    let mut prev = ScaledJetCoeff::ZERO;
+    for (i, p) in fixings.iter().enumerate() {
+        let variance = w(p.total_variance.val());
+        let overlap = (past.len() + i) as f64 * (fixings.len() - i) as f64;
+        total = total + relative(p.forward) - (variance - prev) * (0.5 * overlap) / n;
+        prev = variance;
+    }
+    (total / n).to_f64()
 }
 
 /// Exact discrete geometric average-strike call, (S_T - G)^+, or put, (G - S_T)^+,
@@ -73,12 +97,21 @@ pub fn try_price_discrete_geometric_average_strike<T: Real>(
         terminal.validate()?;
         let n = past_prices.len() as f64 + fixings.len() as f64;
         let mut log_relative_average = T::zero();
+        let mut peak = 0f64;
         for &price in past_prices {
             if !price.all_lanes_finite() || price.val() <= 0.0 {
                 return Err(GeometricAsianError::InvalidInput("past price"));
             }
-            log_relative_average += log_relative(price, terminal.forward) / n;
+            let term = log_ratio(price, terminal.forward) / n;
+            peak = peak.max(term.val().abs());
+            log_relative_average += term;
         }
+        // Preserve the square root if weighting would underflow the variance.
+        let scale = if terminal.total_variance.val() < f64::MIN_POSITIVE * n * n {
+            2f64.powi(512)
+        } else {
+            1.
+        };
         let mut ratio_variance = T::zero();
         let mut prev: Option<GeometricAsianFixing<T>> = None;
         for (i, point) in fixings.iter().chain(std::iter::once(&terminal)).enumerate() {
@@ -97,54 +130,37 @@ pub fn try_price_discrete_geometric_average_strike<T: Real>(
             // Brownian shock in ln G; its complement loads the shock in ln(S_T/G).
             let unfixed = (fixings.len() - i) as f64 / n;
             let fixed = (past_prices.len() as f64 + i as f64) / n;
-            ratio_variance += dv * (fixed * fixed);
+            ratio_variance += dv * (fixed * fixed * scale);
             if i < fixings.len() {
-                log_relative_average += log_relative(point.forward, terminal.forward) / n
-                    - dv * (0.5 * unfixed * fixed);
+                let term = log_ratio(point.forward, terminal.forward) / n;
+                peak = peak.max(term.val().abs());
+                log_relative_average += term - dv * (0.5 * unfixed * fixed);
             }
             prev = Some(*point);
         }
         if !log_relative_average.all_lanes_finite() || !ratio_variance.all_lanes_finite() {
             return Err(GeometricAsianError::NonFiniteResult);
         }
-        let call = option_type.is_call();
-        // Work in units of the terminal forward for nearby averages, avoiding
-        // round-trip log/exp of the absolute market level at the deterministic kink.
         let f = terminal.forward;
-        let price = if log_relative_average.val().abs() < 0.5 && ratio_variance.val() == 0.0 {
-            let gap = f * log_relative_average.exp_m1();
-            discount * (if call { -gap } else { gap }).max_val(T::zero())
-        } else if ratio_variance.val() > 0.0
-            && ratio_variance.val() < 1e-10
-            && log_relative_average.val().abs() <= 8.0 * ratio_variance.val().sqrt()
-        {
-            // At very small ATM spreads two nearly identical Black CDFs round to
-            // the same float. Integrate the normal density over [d2,d1] instead.
-            // The omitted relative term here is O((1+|mid|^4)*spread^4/1920).
-            let spread = ratio_variance.sqrt();
-            let mid = -log_relative_average / spread;
-            let d2 = mid - spread * 0.5;
-            let width = spread
-                * mid.norm_pdf()
-                * (T::one() + (mid * mid - T::one()) * ratio_variance / 24.0);
-            let cdf = if call {
-                -d2.norm_cdf()
-            } else {
-                (-d2).norm_cdf()
-            };
-            discount * (f * (width + log_relative_average.exp_m1() * cdf))
+        if log_relative_average.val().abs() < 1e-8 * peak {
+            let value = refined_log_average(past_prices, fixings, f);
+            log_relative_average = (log_relative_average - log_relative_average.val()) + value;
+        }
+        let (avg, gap) = if log_relative_average.val().abs() < 0.5 {
+            (
+                f * log_relative_average.exp(),
+                -f * log_relative_average.exp_m1(),
+            )
         } else {
-            let avg = if log_relative_average.val().abs() < 0.5 {
-                f * log_relative_average.exp()
-            } else {
-                (f.ln() + log_relative_average).exp()
-            };
-            let spread = if ratio_variance.val() == 0.0 {
-                T::zero()
-            } else {
-                ratio_variance.sqrt()
-            };
-            black76_price(f, avg, spread, T::one(), discount, call)
+            let avg = (f.ln() + log_relative_average).exp();
+            (avg, f - avg)
+        };
+        let call = option_type.is_call();
+        let price = if ratio_variance.val() == 0. {
+            discount * (if call { gap } else { -gap }).max_val(T::zero())
+        } else {
+            let spread = ratio_variance.sqrt() / scale.sqrt();
+            black76_price_with_difference(f, avg, gap, spread, T::one(), discount, call)
         };
         if price.all_lanes_finite() {
             Ok(price)

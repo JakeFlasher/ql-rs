@@ -12,16 +12,21 @@ Selected source interfaces and design comparisons at the linked revisions.
 | [implied-vol `c0ecb7c4`](https://github.com/nakashima-hikaru/implied-vol/tree/c0ecb7c45d144ccebf5b411fef6568030cebd04a) | Implied-volatility inversion | Pinned Cargo path dependency; verify solver behavior at supported boundaries. |
 | [volsurf `d085ab7a`](https://github.com/volsurf-rs/volsurf/tree/d085ab7ab58f90bbf2c8923e36ee1924b2ee0bee) | Volatility surfaces and interpolation | Pinned Cargo path dependency; surface conventions and arbitrage diagnostics. |
 
-## Integration lessons
+## Where the dependencies enter
 
-A collection of pricing functions is different from a contract-resolution and
-market-data system. Dates, schedules, fixings and collateral conventions must
-flow into the numerical kernel explicitly through public types and error behavior.
+Of the projects listed above, `implied-vol` and `volsurf` are Cargo path
+dependencies. The [restore manifest](../scripts/local_dependencies.toml)
+specifies the revisions for new clones. Existing local directories can
+contain a different revision. Check their Git state when reproducing a result.
 
-AD architecture also has several independent choices: forward/reverse mode,
-scalar genericity, tape storage, lifetime boundaries, and treatment of solvers.
-A fast microbenchmark in one component does not settle all of them. The ql-rs
-implementation is described in the [architecture guide](05_BLUEPRINT_MODERN_RUST_QUANTLIB.md).
+- [Implied volatility](../crates/ql-vol/src/implied.rs) uses Black and normal
+  inversion routines. ql-rs handles the undiscounted time value and lifts
+  derivatives through the inverse price equation. Compare the
+  [Black](../crates/ql-vol/tests/black_tails.rs) and
+  [normal](../crates/ql-vol/tests/bachelier_tails.rs) tail tests.
+- [Surface APIs](../crates/ql-vol/src/surface.rs) expose smile and surface
+  types from `volsurf`. The [stripper tests](../crates/ql-vol/tests/option_surface_stripper.rs)
+  check implied volatilities recovered from market price slices.
 
-Only `implied-vol` and `volsurf` are build dependencies; their revisions are in
-[local_dependencies.toml](../scripts/local_dependencies.toml).
+The [architecture guide](05_BLUEPRINT_MODERN_RUST_QUANTLIB.md) follows the
+separate decisions about dates, generic scalars, tapes and calibration risk.

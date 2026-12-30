@@ -6,10 +6,12 @@
 //! both fixed-base and period-over-period reset (`I(t_k)/I(t_{k-1})`) indexation, ex-coupon dates,
 //! and cap/floor strikes on either the scaled coupon rate or the CPI index ratio.
 
+use crate::dated_zciis::{CpiGrowth, CpiProjection};
 use crate::{
     CpiInterpolation, CpiObservation, CpiRatioVolModel, DatedCpiError, ForwardCpiCapFloorError,
     ForwardCpiCorrelation, ForwardCpiLifecycleRegime, MonthlyCpiHistory, MonthlyCpiIndex,
-    MonthlyZeroError, compute_term_forward_std_dev, cpi_vol_observation_date, observation_is_fixed,
+    MonthlyZeroError, compute_term_forward_std_dev, cpi_ratio_regime, cpi_term_vols,
+    cpi_vol_observation_date,
 };
 use ql_ad::{Real, TapeScope};
 use ql_curves::{
@@ -28,8 +30,8 @@ pub enum CpiCouponBase<T> {
     FixedBase(T),
     /// Contractual base date resolved with the coupon's `lag_months` and `interpolation`.
     ContractBaseDate(Date),
-    /// Already-lagged base fixing date resolved with `0` lag and the coupon's `interpolation`,
-    /// matching QuantLib `CPILeg::withBaseDate`.
+    /// Already-lagged base fixing date. Linear interpolation uses this date's
+    /// own month length. Use `ContractBaseDate` for unlagged weights.
     FixingBaseDate(Date),
     /// Period-over-period reset $I(t_k) / I(t_{k-1})$ from `accrual_start` to `accrual_end`.
     PeriodReset,
@@ -108,6 +110,7 @@ pub struct DatedCpiCouponTerms<T> {
 
 #[derive(Clone, Debug)]
 pub struct DatedCpiCoupon<T> {
+    index: MonthlyCpiIndex,
     payment_date: Date,
     accrual_start: Date,
     accrual_end: Date,
@@ -139,6 +142,22 @@ pub struct DatedCpiCouponValue<T> {
     pub npv: T,
 }
 
+fn check_observation_order(
+    start: Option<CpiObservation>,
+    end: CpiObservation,
+) -> Result<(), DatedCpiCouponError> {
+    // Equal fixing months can have different linear observation weights.
+    let key = |obs: CpiObservation| (obs.first_month(), obs.second_month().map_or(0., |(_, w)| w));
+    if start.is_some_and(|s| key(s) > key(end)) {
+        return Err(DatedCpiCouponError::InvalidTerms);
+    }
+    Ok(())
+}
+
+fn coupon_cash<T: Real>(notional: T, df: T, tau: f64, rate: T) -> T {
+    T::sum_products(&[(ql_ad::ScaledJetCoeff::from_f64(tau), [notional, df, rate])])
+}
+
 fn resolve_base_obs<T: Real>(
     base: CpiCouponBase<T>,
     accrual_start: Date,
@@ -166,6 +185,47 @@ fn resolve_base_obs<T: Real>(
             let obs = CpiObservation::resolve(accrual_start, lag_months, interpolation)?;
             let vd = cpi_vol_observation_date(accrual_start, lag_months, interpolation)?;
             Ok((Some(obs), Some(vd)))
+        }
+    }
+}
+
+fn resolve_levels<T: Real>(
+    base: CpiCouponBase<T>,
+    start: Option<CpiObservation>,
+    end: CpiObservation,
+    index: &MonthlyCpiIndex,
+    as_of: Date,
+    history: &MonthlyCpiHistory,
+    mut forecast_cpi: impl FnMut(Date) -> Result<T, DatedCpiCouponError>,
+) -> Result<(CpiProjection<T>, CpiProjection<T>), DatedCpiCouponError> {
+    let mut observe = |obs| {
+        CpiProjection::observe(obs, index, as_of, history, |m| {
+            forecast_cpi(m).map(CpiProjection::exact)
+        })
+    };
+    let base = match (base, start) {
+        (CpiCouponBase::FixedBase(b), _) => CpiProjection::exact(b),
+        (_, Some(obs)) => observe(obs)?,
+        _ => unreachable!(),
+    };
+    let end = if start == Some(end) {
+        base
+    } else {
+        observe(end)?
+    };
+    Ok((base, end))
+}
+
+impl<T: Real> CpiGrowth<T> {
+    fn coupon_rate(self, alpha: T, spread: T) -> T {
+        // A coupon paying net growth can lose its entire cashflow when
+        // rounded to a gross ratio before the spread cancels the real rate.
+        if self.net.val().abs() <= 0.5
+            && (alpha.val() + spread.val()).abs() <= 0.5 * alpha.val().abs()
+        {
+            alpha.mul_add(self.net, alpha + spread)
+        } else {
+            alpha.mul_add(self.gross, spread)
         }
     }
 }
@@ -215,14 +275,9 @@ impl<T: Real> DatedCpiCoupon<T> {
                 terms.lag_months,
                 terms.interpolation,
             )?;
-            if let Some(s_obs) = start_obs
-                && (s_obs.latest_month() > avail
-                    || s_obs.first_month() > end_obs.first_month()
-                    || s_obs.latest_month() > end_obs.latest_month())
-            {
-                return Err(DatedCpiCouponError::InvalidTerms);
-            }
+            check_observation_order(start_obs, end_obs)?;
             Ok(Self {
+                index: index.clone(),
                 payment_date: terms.payment_date,
                 accrual_start: terms.accrual_start,
                 accrual_end: terms.accrual_end,
@@ -244,6 +299,31 @@ impl<T: Real> DatedCpiCoupon<T> {
                 spread: terms.spread,
             })
         })
+    }
+
+    fn check_index(&self, index: &MonthlyCpiIndex) -> Result<(), DatedCpiCouponError> {
+        if self.index != *index {
+            return Err(DatedCpiError::WrongHistory.into());
+        }
+        Ok(())
+    }
+
+    fn valuation_regime(
+        &self,
+        index: &MonthlyCpiIndex,
+        as_of: Date,
+        history: &MonthlyCpiHistory,
+        entitled: bool,
+    ) -> Result<ForwardCpiLifecycleRegime, DatedCpiCouponError> {
+        self.check_index(index)?;
+        Ok(cpi_ratio_regime(
+            self.start_obs,
+            self.end_obs,
+            index,
+            as_of,
+            history,
+            entitled,
+        )?)
     }
 
     pub fn payment_date(&self) -> Date {
@@ -308,8 +388,7 @@ impl<T: Real> DatedCpiCoupon<T> {
     }
 
     pub fn entitled_at(&self, dates: SwapValuationDates) -> bool {
-        dates.entitled(self.payment_date)
-            && self.ex_coupon_date.is_none_or(|ex| dates.settlement < ex)
+        dates.entitled_coupon(self.payment_date, self.ex_coupon_date)
     }
 
     pub fn regime(
@@ -318,55 +397,32 @@ impl<T: Real> DatedCpiCoupon<T> {
         as_of: Date,
         history: &MonthlyCpiHistory,
     ) -> Result<ForwardCpiLifecycleRegime, DatedCpiCouponError> {
-        TapeScope::rollback_on_err(|| {
-            let s_fixed = match self.start_obs {
-                None => true,
-                Some(obs) => observation_is_fixed(obs, index, as_of, history)?,
-            };
-            let e_fixed = observation_is_fixed(self.end_obs, index, as_of, history)?;
-            Ok(if s_fixed && e_fixed {
-                ForwardCpiLifecycleRegime::Historical
-            } else if s_fixed {
-                ForwardCpiLifecycleRegime::SpotBase
-            } else {
-                ForwardCpiLifecycleRegime::ForwardStarting
-            })
-        })
+        self.valuation_regime(index, as_of, history, true)
     }
 
-    pub(crate) fn resolve_levels(
+    fn growth_at(
         &self,
+        date: Date,
         index: &MonthlyCpiIndex,
         as_of: Date,
         history: &MonthlyCpiHistory,
-        regime: ForwardCpiLifecycleRegime,
-        mut forecast_cpi: impl FnMut(Date) -> Result<T, DatedCpiCouponError>,
-    ) -> Result<(T, T), DatedCpiCouponError> {
-        let base_cpi = match (self.base, self.start_obs) {
-            (CpiCouponBase::FixedBase(b), _) => b,
-            (_, Some(obs)) => match regime {
-                ForwardCpiLifecycleRegime::Historical | ForwardCpiLifecycleRegime::SpotBase => obs
-                    .level(index, as_of, history, |_| {
-                        Err(DatedCpiCouponError::InvalidTerms)
-                    })?,
-                ForwardCpiLifecycleRegime::ForwardStarting => {
-                    obs.level(index, as_of, history, &mut forecast_cpi)?
-                }
-            },
-            _ => unreachable!(),
-        };
-        let end_cpi = match regime {
-            ForwardCpiLifecycleRegime::Historical => {
-                self.end_obs.level(index, as_of, history, |_| {
-                    Err(DatedCpiCouponError::InvalidTerms)
-                })?
-            }
-            ForwardCpiLifecycleRegime::SpotBase | ForwardCpiLifecycleRegime::ForwardStarting => {
-                self.end_obs
-                    .level(index, as_of, history, &mut forecast_cpi)?
-            }
-        };
-        Ok((base_cpi, end_cpi))
+        forecast_cpi: impl FnMut(Date) -> Result<T, DatedCpiCouponError>,
+    ) -> Result<CpiGrowth<T>, DatedCpiCouponError> {
+        self.check_index(index)?;
+        let obs = CpiObservation::resolve(date, self.lag_months, self.interpolation)?;
+        let (i0, i1) = resolve_levels(
+            self.base,
+            self.start_obs,
+            obs,
+            index,
+            as_of,
+            history,
+            forecast_cpi,
+        )?;
+        let growth = i0.growth_to(i1);
+        (growth.gross.all_lanes_finite() && growth.gross.val() > 0.)
+            .then_some(growth)
+            .ok_or(DatedCpiCouponError::InvalidValue)
     }
 
     pub fn index_ratio_at(
@@ -375,20 +431,12 @@ impl<T: Real> DatedCpiCoupon<T> {
         index: &MonthlyCpiIndex,
         as_of: Date,
         history: &MonthlyCpiHistory,
-        mut forecast_cpi: impl FnMut(Date) -> Result<T, DatedCpiCouponError>,
+        forecast_cpi: impl FnMut(Date) -> Result<T, DatedCpiCouponError>,
     ) -> Result<T, DatedCpiCouponError> {
         TapeScope::rollback_on_err(|| {
-            let i0 = match (self.base, self.start_obs) {
-                (CpiCouponBase::FixedBase(b), _) => b,
-                (_, Some(obs)) => obs.level(index, as_of, history, &mut forecast_cpi)?,
-                _ => unreachable!(),
-            };
-            let obs_d = CpiObservation::resolve(date, self.lag_months, self.interpolation)?;
-            let i1 = obs_d.level(index, as_of, history, &mut forecast_cpi)?;
-            let ratio = i1 / i0;
-            (ratio.all_lanes_finite() && ratio.val() > 0.)
-                .then_some(ratio)
-                .ok_or(DatedCpiCouponError::InvalidValue)
+            Ok(self
+                .growth_at(date, index, as_of, history, forecast_cpi)?
+                .gross)
         })
     }
 
@@ -417,9 +465,9 @@ impl<T: Real> DatedCpiCoupon<T> {
             else {
                 return Ok(T::zero());
             };
-            let ratio = self.index_ratio_at(settlement, index, as_of, history, forecast_cpi)?;
-            let rate = (self.gearing * self.real_rate).mul_add(ratio, self.spread);
-            let amt = self.notional * rate * signed_tau;
+            let growth = self.growth_at(settlement, index, as_of, history, forecast_cpi)?;
+            let rate = growth.coupon_rate(self.scaled_real_rate(), self.spread);
+            let amt = coupon_cash(self.notional, T::one(), signed_tau, rate);
             amt.all_lanes_finite()
                 .then_some(amt)
                 .ok_or(DatedCpiCouponError::InvalidValue)
@@ -441,8 +489,9 @@ impl<T: Real> DatedCpiCoupon<T> {
             if !dates.valid(as_of, discount.reference_date()) {
                 return Err(DatedCpiCouponError::InvalidDates);
             }
-            let regime = self.regime(index, as_of, history)?;
-            if !self.entitled_at(dates) {
+            let entitled = self.entitled_at(dates);
+            let regime = self.valuation_regime(index, as_of, history, entitled)?;
+            if !entitled {
                 return Ok(DatedCpiCouponValue {
                     base_cpi: None,
                     end_cpi: None,
@@ -454,14 +503,23 @@ impl<T: Real> DatedCpiCoupon<T> {
             }
             let df = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?
                 .at(self.payment_date)?;
-            let (base_cpi, end_cpi) =
-                self.resolve_levels(index, as_of, history, regime, forecast_cpi)?;
-            let ratio = end_cpi / base_cpi;
-            let rate = (self.gearing * self.real_rate).mul_add(ratio, self.spread);
-            let npv = self.notional * (df * self.accrual_fraction) * rate;
-            if ![base_cpi, end_cpi, ratio, rate, npv]
-                .iter()
-                .all(|x| x.all_lanes_finite())
+            let (start, end) = resolve_levels(
+                self.base,
+                self.start_obs,
+                self.end_obs,
+                index,
+                as_of,
+                history,
+                forecast_cpi,
+            )?;
+            let growth = start.growth_to(end);
+            let (base_cpi, end_cpi, ratio) = (start.level, end.level, growth.gross);
+            let rate = growth.coupon_rate(self.scaled_real_rate(), self.spread);
+            let npv = coupon_cash(self.notional, df, self.accrual_fraction, rate);
+            if ratio.val() <= 0.
+                || ![base_cpi, end_cpi, ratio, rate, npv]
+                    .iter()
+                    .all(|x| x.all_lanes_finite())
             {
                 return Err(DatedCpiCouponError::InvalidValue);
             }
@@ -490,6 +548,28 @@ pub trait CpiCouponPricer<T: Real> {
         vol_start_date: Option<Date>,
         vol_end_date: Date,
     ) -> Result<(T, T, T), DatedCpiCouponError>;
+
+    /// As in `price_ratio_option`, with both gross and net growth from
+    /// the fixing pair. The net rate can retain a spread below one ulp.
+    #[doc(hidden)]
+    fn price_ratio_option_with_growth(
+        &self,
+        regime: ForwardCpiLifecycleRegime,
+        growth: (T, T),
+        ratio_strike: T,
+        is_call: bool,
+        vol_start_date: Option<Date>,
+        vol_end_date: Date,
+    ) -> Result<(T, T, T), DatedCpiCouponError> {
+        self.price_ratio_option(
+            regime,
+            growth.0,
+            ratio_strike,
+            is_call,
+            vol_start_date,
+            vol_end_date,
+        )
+    }
 }
 
 /// Black / displaced-Black CPI coupon pricer matching QuantLib `CPICouponPricer` with
@@ -597,6 +677,25 @@ impl<T: Real, P: CpiCouponPricer<T> + ?Sized> CpiCouponPricer<T> for &P {
             vol_end_date,
         )
     }
+
+    fn price_ratio_option_with_growth(
+        &self,
+        regime: ForwardCpiLifecycleRegime,
+        growth: (T, T),
+        ratio_strike: T,
+        is_call: bool,
+        vol_start_date: Option<Date>,
+        vol_end_date: Date,
+    ) -> Result<(T, T, T), DatedCpiCouponError> {
+        (**self).price_ratio_option_with_growth(
+            regime,
+            growth,
+            ratio_strike,
+            is_call,
+            vol_start_date,
+            vol_end_date,
+        )
+    }
 }
 
 /// Bachelier (normal) CPI coupon pricer on $I(t_k)/I_{\text{base}}$.
@@ -683,42 +782,35 @@ fn price_ratio_option_with_model<T: Real>(
     model: CpiRatioVolModel<T>,
     vol: &impl Fn(Date, T) -> Result<T, OptionletError>,
 ) -> Result<(T, T, T), DatedCpiCouponError> {
-    if regime == ForwardCpiLifecycleRegime::Historical {
-        let diff = raw_forward_ratio - ratio_strike;
-        let opt = (if is_call { diff } else { -diff }).max_val(T::zero());
-        return Ok((raw_forward_ratio, opt, T::zero()));
-    }
-    let t_end = vol_clock
-        .year_fraction(vol_base_date, vol_end_date, None, None)
-        .max(0.);
-    let t_start = match (regime, vol_start_date) {
-        (ForwardCpiLifecycleRegime::ForwardStarting, Some(vs)) => vol_clock
-            .year_fraction(vol_base_date, vs, None, None)
-            .max(0.),
-        _ => 0.,
-    };
-    let s_start = if t_start > 0. {
-        vol(vol_start_date.unwrap(), ratio_strike)?
-    } else {
-        T::zero()
-    };
-    let s_end = if t_end > 0. {
-        vol(vol_end_date, ratio_strike)?
-    } else {
-        T::zero()
-    };
-    let (std_dev, var, jensen) =
-        compute_term_forward_std_dev(s_start, t_start, s_end, t_end, correlation, model)?;
-    let fwd = match (jensen, model) {
-        (Some(jf), CpiRatioVolModel::Black) => raw_forward_ratio * jf,
-        (Some(jf), CpiRatioVolModel::ShiftedBlack { shift }) => {
-            (raw_forward_ratio + shift) * jf - shift
+    TapeScope::rollback_on_err(|| {
+        if !raw_forward_ratio.all_lanes_finite() || !ratio_strike.all_lanes_finite() {
+            return Err(DatedCpiCouponError::InvalidTerms);
         }
-        _ => raw_forward_ratio,
-    };
-    let diff = fwd - ratio_strike;
-    let opt = model.unit_price_with_std_dev(fwd, ratio_strike, diff, std_dev, is_call)?;
-    Ok((fwd, opt, var))
+        if regime == ForwardCpiLifecycleRegime::Historical {
+            let diff = raw_forward_ratio - ratio_strike;
+            let opt = (if is_call { diff } else { -diff }).max_val(T::zero());
+            return Ok((raw_forward_ratio, opt, T::zero()));
+        }
+        let (s_start, t_start, s_end, t_end) = cpi_term_vols(
+            regime,
+            vol_start_date,
+            vol_end_date,
+            vol_base_date,
+            vol_clock,
+            |d| vol(d, ratio_strike),
+        )?;
+        let (std_dev, var, jensen) =
+            compute_term_forward_std_dev(s_start, t_start, s_end, t_end, correlation, model)?;
+        let (fwd, opt) = model.price_ratio(
+            raw_forward_ratio,
+            ratio_strike,
+            raw_forward_ratio - ratio_strike,
+            std_dev,
+            jensen,
+            is_call,
+        )?;
+        Ok((fwd, opt, var))
+    })
 }
 
 /// Dated periodic CPI coupon with optional cap and/or floor on either the scaled coupon rate
@@ -885,8 +977,9 @@ impl<T: Real> CappedFlooredCpiCoupon<T> {
                 return Err(DatedCpiCouponError::InvalidDates);
             }
             let u = &self.underlying;
-            let regime = u.regime(index, as_of, history)?;
-            if !u.entitled_at(dates) {
+            let entitled = u.entitled_at(dates);
+            let regime = u.valuation_regime(index, as_of, history, entitled)?;
+            if !entitled {
                 return Ok(CappedFlooredCpiCouponValue {
                     index_ratio: None,
                     vanilla_rate: None,
@@ -900,148 +993,177 @@ impl<T: Real> CappedFlooredCpiCoupon<T> {
             }
             let df = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?
                 .at(u.payment_date)?;
-            let scale = u.notional * (df * u.accrual_fraction);
-            let raw_ratio = if !self.is_capped() && !self.is_floored() {
-                if let Some(r) = uncapped_ratio_override {
-                    if !r.all_lanes_finite() || r.val() <= 0. {
-                        return Err(DatedCpiCouponError::InvalidValue);
-                    }
-                    r
-                } else {
-                    let (base_cpi, end_cpi) =
-                        u.resolve_levels(index, as_of, history, regime, forecast_cpi)?;
-                    end_cpi / base_cpi
+            let cash = |rate| coupon_cash(u.notional, df, u.accrual_fraction, rate);
+            let vanilla = !self.is_capped() && !self.is_floored();
+            let growth = if let Some(r) = uncapped_ratio_override.filter(|_| vanilla) {
+                CpiGrowth {
+                    gross: r,
+                    net: r - T::one(),
                 }
             } else {
-                let (base_cpi, end_cpi) =
-                    u.resolve_levels(index, as_of, history, regime, forecast_cpi)?;
-                end_cpi / base_cpi
+                let (start, end) = resolve_levels(
+                    u.base,
+                    u.start_obs,
+                    u.end_obs,
+                    index,
+                    as_of,
+                    history,
+                    forecast_cpi,
+                )?;
+                start.growth_to(end)
             };
+            let raw_ratio = growth.gross;
+            if !raw_ratio.all_lanes_finite() || raw_ratio.val() <= 0. {
+                return Err(DatedCpiCouponError::InvalidValue);
+            }
             let alpha = u.scaled_real_rate();
             let spread = u.spread;
-            let zero_alpha = alpha.val() == 0. && !alpha.has_nonzero_derivative_lanes();
+            let same_fixing = u.start_obs == Some(u.end_obs);
+            let fixed_rate = alpha.val() == 0.
+                && (!alpha.has_nonzero_derivative_lanes()
+                    || self.strike_mode == CpiCouponStrikeMode::CouponRate);
 
-            let (fwd_ratio, caplet_rate, floorlet_rate) = if !self.is_capped() && !self.is_floored()
-            {
-                (raw_ratio, T::zero(), T::zero())
-            } else if zero_alpha {
-                match self.strike_mode {
-                    CpiCouponStrikeMode::IndexRatio => (raw_ratio, T::zero(), T::zero()),
-                    CpiCouponStrikeMode::CouponRate => {
-                        let c_opt = self
-                            .cap
-                            .map_or_else(T::zero, |c| (spread - c).max_val(T::zero()));
-                        let f_opt = self
-                            .floor
-                            .map_or_else(T::zero, |f| (f - spread).max_val(T::zero()));
-                        (raw_ratio, c_opt, f_opt)
-                    }
+            let observed = same_fixing || regime == ForwardCpiLifecycleRegime::Historical;
+            let rate = |ratio| {
+                if vanilla || observed {
+                    growth.coupon_rate(alpha, spread)
+                } else {
+                    alpha.mul_add(ratio, spread)
                 }
-            } else if u.start_obs.is_some() && u.start_obs == Some(u.end_obs) {
-                // Identical start and end observations fix R == 1 deterministically.
-                let van = alpha + spread;
-                let (c_opt, f_opt) = match self.strike_mode {
-                    CpiCouponStrikeMode::CouponRate => (
-                        self.cap
-                            .map_or_else(T::zero, |c| (van - c).max_val(T::zero())),
-                        self.floor
-                            .map_or_else(T::zero, |f| (f - van).max_val(T::zero())),
-                    ),
-                    CpiCouponStrikeMode::IndexRatio => (
-                        self.cap
-                            .map_or_else(T::zero, |kc| alpha * (T::one() - kc).max_val(T::zero())),
-                        self.floor
-                            .map_or_else(T::zero, |kf| alpha * (kf - T::one()).max_val(T::zero())),
-                    ),
-                };
-                (T::one(), c_opt, f_opt)
-            } else {
-                match self.strike_mode {
-                    CpiCouponStrikeMode::CouponRate => {
-                        let mut adj_ratio = raw_ratio;
-                        let c_rate = match self.cap {
-                            None => T::zero(),
-                            Some(c) => {
-                                let k_eff = (c - spread) / alpha;
-                                if !k_eff.all_lanes_finite() {
-                                    return Err(DatedCpiCouponError::InvalidTerms);
-                                }
-                                let is_call = alpha.val() > 0.;
-                                let (adj, unit, _) = pricer.price_ratio_option(
-                                    regime,
-                                    raw_ratio,
-                                    k_eff,
-                                    is_call,
-                                    u.vol_start_date,
-                                    u.vol_end_date,
-                                )?;
-                                adj_ratio = adj;
-                                alpha.abs() * unit
-                            }
-                        };
-                        let f_rate = match self.floor {
-                            None => T::zero(),
-                            Some(f) => {
-                                let k_eff = (f - spread) / alpha;
-                                if !k_eff.all_lanes_finite() {
-                                    return Err(DatedCpiCouponError::InvalidTerms);
-                                }
-                                let is_call = alpha.val() < 0.;
-                                let (adj, unit, _) = pricer.price_ratio_option(
-                                    regime,
-                                    raw_ratio,
-                                    k_eff,
-                                    is_call,
-                                    u.vol_start_date,
-                                    u.vol_end_date,
-                                )?;
-                                adj_ratio = adj;
-                                alpha.abs() * unit
-                            }
-                        };
-                        (adj_ratio, c_rate, f_rate)
+            };
+            let mut clamped = None;
+            let (fwd_ratio, caplet_rate, floorlet_rate) = if vanilla {
+                (raw_ratio, T::zero(), T::zero())
+            } else if fixed_rate || observed {
+                // A known coupon can be clamped directly, even when the gearing is zero.
+                let ratio = if same_fixing {
+                    T::one()
+                } else if fixed_rate && alpha.has_nonzero_derivative_lanes() {
+                    if self
+                        .cap
+                        .into_iter()
+                        .chain(self.floor)
+                        .any(|k| k.val() == spread.val())
+                    {
+                        return Err(DatedCpiCouponError::InvalidTerms);
                     }
-                    CpiCouponStrikeMode::IndexRatio => {
-                        let mut adj_ratio = raw_ratio;
-                        let c_rate = match self.cap {
-                            None => T::zero(),
-                            Some(kc) => {
-                                let (adj, unit, _) = pricer.price_ratio_option(
+                    match regime {
+                        ForwardCpiLifecycleRegime::Historical => raw_ratio,
+                        // The smooth slope uses the payment-adjusted first moment.
+                        ForwardCpiLifecycleRegime::SpotBase => {
+                            pricer
+                                .price_ratio_option(
                                     regime,
                                     raw_ratio,
-                                    kc,
+                                    raw_ratio,
                                     true,
                                     u.vol_start_date,
                                     u.vol_end_date,
-                                )?;
-                                adj_ratio = adj;
-                                alpha * unit
-                            }
-                        };
-                        let f_rate = match self.floor {
-                            None => T::zero(),
-                            Some(kf) => {
-                                let (adj, unit, _) = pricer.price_ratio_option(
-                                    regime,
-                                    raw_ratio,
-                                    kf,
-                                    false,
-                                    u.vol_start_date,
-                                    u.vol_end_date,
-                                )?;
-                                adj_ratio = adj;
-                                alpha * unit
-                            }
-                        };
-                        (adj_ratio, c_rate, f_rate)
+                                )?
+                                .0
+                        }
+                        // A strike-dependent forward convexity correction has no defined strike here.
+                        ForwardCpiLifecycleRegime::ForwardStarting => {
+                            return Err(DatedCpiCouponError::InvalidTerms);
+                        }
                     }
+                } else {
+                    raw_ratio
+                };
+                let vanilla_rate = rate(ratio);
+                let mut intrinsic = |k: T, cap: bool| {
+                    let (diff, factor) = match self.strike_mode {
+                        CpiCouponStrikeMode::CouponRate => (vanilla_rate - k, T::one()),
+                        CpiCouponStrikeMode::IndexRatio => {
+                            (growth.strike_gap(k, k - T::one()), alpha)
+                        }
+                    };
+                    let itm = if cap { diff } else { -diff };
+                    // Direct settlement keeps a tiny strike when subtracting the
+                    // option amount from the vanilla coupon would round to zero.
+                    if itm.val() > 0. {
+                        clamped = Some(match self.strike_mode {
+                            CpiCouponStrikeMode::CouponRate => k,
+                            CpiCouponStrikeMode::IndexRatio => alpha.mul_add(k, spread),
+                        });
+                    }
+                    factor * itm.max_val(T::zero())
+                };
+                let caplet = self.cap.map_or_else(T::zero, |k| intrinsic(k, true));
+                let floorlet = self.floor.map_or_else(T::zero, |k| intrinsic(k, false));
+                (ratio, caplet, floorlet)
+            } else {
+                let mut adjusted_ratio = raw_ratio;
+                let mut anchor = None;
+                let mut option = |strike: Option<T>, cap: bool| {
+                    let Some(k) = strike else {
+                        return Ok(T::zero());
+                    };
+                    let (ratio_strike, is_call, factor) = match self.strike_mode {
+                        CpiCouponStrikeMode::IndexRatio => (k, cap, alpha),
+                        CpiCouponStrikeMode::CouponRate => {
+                            let effective = (k - spread) / alpha;
+                            if !effective.all_lanes_finite() {
+                                return Err(DatedCpiCouponError::InvalidTerms);
+                            }
+                            (effective, cap == (alpha.val() > 0.), alpha.abs())
+                        }
+                    };
+                    // Price the out-of-the-money side once. Put-call parity
+                    // then expresses a binding cap as strike minus put, and
+                    // a binding floor as strike plus call.
+                    let opposite = if is_call {
+                        raw_ratio.val() > ratio_strike.val()
+                    } else {
+                        raw_ratio.val() < ratio_strike.val()
+                    };
+                    let (adj, unit, _) = pricer.price_ratio_option_with_growth(
+                        regime,
+                        (raw_ratio, growth.net),
+                        ratio_strike,
+                        is_call ^ opposite,
+                        u.vol_start_date,
+                        u.vol_end_date,
+                    )?;
+                    adjusted_ratio = adj;
+                    let option_rate = factor * unit;
+                    if opposite {
+                        let cash_strike = match self.strike_mode {
+                            CpiCouponStrikeMode::CouponRate => k,
+                            CpiCouponStrikeMode::IndexRatio => alpha.mul_add(k, spread),
+                        };
+                        anchor = Some((cash_strike, adj, option_rate, cap));
+                        let gap = if adj.same_value_and_risk(&raw_ratio) {
+                            growth.strike_gap(ratio_strike, ratio_strike - 1.)
+                        } else {
+                            adj - ratio_strike
+                        };
+                        let signed_gap = if is_call { gap } else { -gap };
+                        Ok(factor.mul_add(signed_gap, option_rate))
+                    } else {
+                        Ok(option_rate)
+                    }
+                };
+                let caplet = option(self.cap, true)?;
+                let floorlet = option(self.floor, false)?;
+                if let Some((strike, forward, opposite, cap)) = anchor {
+                    // A smile can give different convexity adjustments at the
+                    // two strikes. Preserve the final quoted forward.
+                    let residual = if cap {
+                        floorlet - opposite
+                    } else {
+                        opposite - caplet
+                    };
+                    clamped = Some(alpha.mul_add(adjusted_ratio - forward, strike + residual));
                 }
+                (adjusted_ratio, caplet, floorlet)
             };
 
-            let vanilla_rate = alpha.mul_add(fwd_ratio, spread);
-            let effective_rate = vanilla_rate + floorlet_rate - caplet_rate;
-            let vanilla_npv = scale * vanilla_rate;
-            let npv = scale * effective_rate;
+            let vanilla_rate = rate(fwd_ratio);
+            let effective_rate =
+                clamped.unwrap_or_else(|| vanilla_rate + floorlet_rate - caplet_rate);
+            let vanilla_npv = cash(vanilla_rate);
+            let npv = cash(effective_rate);
             if ![
                 fwd_ratio,
                 vanilla_rate,
@@ -1146,15 +1268,15 @@ impl<T: Real> StrippedCappedFlooredCpiCoupon<T> {
             let u = self.underlying.underlying();
             let df = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?
                 .at(u.payment_date)?;
-            let scale = u.notional * (df * u.accrual_fraction);
+            let cash = |rate| coupon_cash(u.notional, df, u.accrual_fraction, rate);
             let stripped_rate = if self.is_collar() {
                 f_rate - c_rate
             } else {
                 f_rate + c_rate
             };
-            let caplet_npv = scale * c_rate;
-            let floorlet_npv = scale * f_rate;
-            let npv = scale * stripped_rate;
+            let caplet_npv = cash(c_rate);
+            let floorlet_npv = cash(f_rate);
+            let npv = cash(stripped_rate);
             if ![stripped_rate, caplet_npv, floorlet_npv, npv]
                 .iter()
                 .all(|x| x.all_lanes_finite())
@@ -1253,6 +1375,9 @@ impl<T: Real> DatedCpiLeg<T> {
         if coupons.is_empty() {
             return Err(DatedCpiCouponError::InvalidTerms);
         }
+        for coupon in &coupons {
+            coupon.underlying.check_index(&index)?;
+        }
         Ok(Self {
             index,
             coupons,
@@ -1346,12 +1471,7 @@ impl<T: Real> DatedCpiLeg<T> {
                         t.observation_lag_months,
                         t.interpolation,
                     )?;
-                    if let Some(s_obs) = start_obs
-                        && (s_obs.latest_month() > avail
-                            || s_obs.latest_month() > end_obs.latest_month())
-                    {
-                        return Err(DatedCpiCouponError::InvalidTerms);
-                    }
+                    check_observation_order(start_obs, end_obs)?;
                     let notional = broadcast_param(&t.notionals, n, None)?;
                     if !notional.all_lanes_finite() || notional.val() <= 0. {
                         return Err(DatedCpiCouponError::InvalidTerms);
@@ -1531,23 +1651,23 @@ impl<T: Real> DatedCpiLeg<T> {
                             ratio
                         }
                     } else {
-                        let i0 = match (p.base, p.start_obs) {
-                            (CpiCouponBase::FixedBase(b), _) => b,
-                            (_, Some(obs)) => {
-                                obs.level(&self.index, as_of, history, &mut forecast_cpi)?
-                            }
-                            _ => unreachable!(),
-                        };
-                        let i1 = p
-                            .end_obs
-                            .level(&self.index, as_of, history, &mut forecast_cpi)?;
+                        let (start, end) = resolve_levels(
+                            p.base,
+                            p.start_obs,
+                            p.end_obs,
+                            &self.index,
+                            as_of,
+                            history,
+                            &mut forecast_cpi,
+                        )?;
+                        let growth = start.growth_to(end);
                         if p.growth_only {
-                            (i1 - i0) / i0
+                            growth.net
                         } else {
-                            i1 / i0
+                            growth.gross
                         }
                     };
-                    p.notional * df * factor
+                    coupon_cash(p.notional, df, 1., factor)
                 }
                 _ => T::zero(),
             };

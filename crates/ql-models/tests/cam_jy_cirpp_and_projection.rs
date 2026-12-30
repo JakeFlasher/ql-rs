@@ -1892,3 +1892,486 @@ fn red_team_jy_coupled_yoy_ift_hessian_and_negative_bc_calibration() {
     let bv = jy_z.yoy_option_black_vol(1.0, 4.0).unwrap();
     assert!((bv.d[0] - (3.0_f64 / 4.0).sqrt()).abs() < 1e-13);
 }
+
+#[test]
+fn cirpp_qe_step_preserves_the_conditional_survival_bond_and_state_mean() {
+    // Split at the softplus transition, and integrate independently over z.
+    let rule = gauss_legendre(32);
+    let tau = 0.25;
+    for (sigma, start, hazard) in [
+        (0.12, 0.5, 0.03),
+        (0.36, 0.5, 0.03),
+        (0.45, 0.5, 0.03),
+        (0.45, 0., 0.001),
+    ] {
+        let model =
+            CrCirppComponent::try_new(0.4, 0.02, sigma, 0.02, vec![1.], vec![(-hazard).exp()])
+                .unwrap();
+        let survival = model
+            .survival_probability(start, start + tau, 0.02)
+            .unwrap();
+        let psi = sigma * sigma * (1. - (-0.8_f64 * tau).exp()) / (0.8 * 0.02);
+        let mut cuts: Vec<f64> = (-10..=10).map(f64::from).collect();
+        if psi > 1.2 {
+            let z_star = ql_math::inv_norm_cdf_f64(1. - 2. / (1. + psi));
+            cuts.extend([-0.04, -0.003, 0., 0.003, 0.04].map(|dz| z_star + dz));
+            cuts.sort_by(f64::total_cmp);
+        }
+        let (mut y_mean, mut survival_mean) = (0., 0.);
+        for ab in cuts.windows(2) {
+            let half = (ab[1] - ab[0]) * 0.5;
+            for (&u, &w) in rule.nodes().iter().zip(rule.weights()) {
+                let z = ab[0] + (u + 1.) * half;
+                let weight = half * w * (-z * z * 0.5).exp() / std::f64::consts::TAU.sqrt();
+                let (y, intensity) = model.step(start, start + tau, 0.02, z).unwrap();
+                assert!(
+                    y >= 0. && intensity >= 0.,
+                    "sigma={sigma}, z={z}, intensity={intensity}"
+                );
+                y_mean += y * weight;
+                survival_mean += (-intensity).exp() * weight;
+            }
+        }
+        assert!((y_mean - 0.02).abs() < 1e-13, "sigma={sigma}, y={y_mean}");
+        assert!(
+            (survival_mean - survival).abs() < 1e-13,
+            "sigma={sigma}, {survival_mean} vs {survival}"
+        );
+    }
+}
+
+#[test]
+fn cirpp_deterministic_step_reprices_the_curve_even_on_short_windows() {
+    let model = CrCirppComponent::try_new(4., 0.01, 0., 0.25, vec![2.], vec![0.94]).unwrap();
+    let (state, integral) = model.step(0., 2., model.y0(), 0.).unwrap();
+    assert!((state - (0.01 + 0.24 * (-8_f64).exp())).abs() < 1e-15);
+    assert!(((-integral).exp() - 0.94).abs() < 1e-15);
+    let start = 1_f64;
+    let end = start.next_up();
+    let h = model.instantaneous_shift(start).unwrap();
+    let interval = model.integrated_shift(start, end).unwrap();
+    assert!((interval / (end - start) - h).abs() < 1e-14);
+}
+
+#[test]
+fn cirpp_step_checks_output_and_rolls_back_an_overflowing_draw() {
+    let _guard = TapeScope::guard_with_capacity(128);
+    let c = TapeVar::from_f64;
+    let model =
+        CrCirppComponent::try_new(c(0.4), c(0.02), c(0.2), c(0.02), vec![1.], vec![c(0.97)])
+            .unwrap();
+    let z = TapeScope::with_active(|t| t.input(1e200));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        model.step(0., 1., model.y0(), z),
+        Err(CrossAssetError::NonFiniteInput(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn cirpp_short_expiry_and_small_noise_keep_atm_cds_time_value() {
+    // At par a one-payment CDS has absolute state derivative
+    // D_mid * (LGD - s * accrual / 2) * Q(expiry) * B(expiry, payment).
+    let dc = FlatForwardCurve::new(Date(0), 0.035);
+    let (k, theta, y0) = (0.45_f64, 0.024, 0.02);
+    for (t, sigma) in [(1., 1e-8), (1e-14, 0.14), (1e-16, 0.14)] {
+        let model =
+            CrCirppComponent::try_new(k, theta, sigma, y0, vec![2.], vec![(-0.04_f64).exp()])
+                .unwrap();
+        let mut cds = CdsContract {
+            start_time: t,
+            payment_times: &[t + 1.],
+            accruals: &[1.],
+            spread: 0.01,
+            recovery_rate: 0.4,
+            notional: 1.,
+        };
+        cds.spread = model.cds_fair_spread(&dc, &cds, 0., y0).unwrap();
+        let g = (k * k + 2. * sigma * sigma).sqrt();
+        let b = 2. / (2. * g / g.exp_m1() + k + g);
+        let reach = -(-k * t).exp_m1();
+        let variance = reach / k * (y0 * (-k * t).exp() + 0.5 * theta * reach);
+        let derivative = (0.6 - cds.spread * 0.5) * (-0.035 * (t + 0.5) - 0.02 * t).exp() * b;
+        let expected = derivative * sigma * (variance / std::f64::consts::TAU).sqrt();
+        for payer in [true, false] {
+            let got = model.cds_option_price(&dc, &cds, payer, true).unwrap();
+            assert!(
+                (got / expected - 1.).abs() < 5e-6,
+                "T={t} sigma={sigma}: {got} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn jy_perfect_correlations_require_consistent_drivers_in_every_order() {
+    let ir = IrLgm1fParametrization::from_lgm_constant(0.03, 0.01).unwrap();
+    let model = |[a, b, c]: [f64; 3]| {
+        InfJyComponent::constant_cpi_vol(ir.clone(), ir.clone(), 100., 0.02, a, b, c)
+    };
+    let permutations = |[a, b, c]: [f64; 3]| {
+        [
+            [a, b, c],
+            [a, c, b],
+            [b, a, c],
+            [b, c, a],
+            [c, a, b],
+            [c, b, a],
+        ]
+    };
+    for corr in [[0.5, 0.5, 1.], [0.5, -0.5, -1.], [-0.5; 3], [1.; 3]] {
+        for p in permutations(corr) {
+            assert!(model(p).is_ok(), "{p:?}");
+        }
+    }
+    for corr in [[0.5, 0.5000001, 1.], [0.5, -0.5000001, -1.]] {
+        for p in permutations(corr) {
+            assert!(
+                matches!(model(p), Err(CrossAssetError::NonPsdCorrelation)),
+                "{p:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cirpp_survival_validation_is_independent_of_probability_scale() {
+    let curve = |times, survival| CrCirppComponent::try_new(0.5, 0.03, 0.1, 0.02, times, survival);
+    assert!(curve(vec![1., 2.], vec![1e-16, 1e-15]).is_err());
+    assert!(curve(vec![1.], vec![1_f64.next_up()]).is_err());
+    assert!(curve(vec![0., 1.], vec![1_f64.next_down(), 0.95]).is_err());
+    let flat = curve(vec![0., 1., 2.], vec![1., 1e-16, 1e-16]).unwrap();
+    assert_eq!(flat.market_hazard_rate(1.5).unwrap(), 0.);
+}
+
+#[test]
+fn cam_larger_matrices_reject_inconsistent_perfect_pairs() {
+    let ir = IrLgm1fParametrization::from_lgm_constant(0.03, 0.01).unwrap();
+    let fx = FxBsComponent::constant(1.1, 0.12).unwrap();
+    let model = |r: f64, other: f64| {
+        let mut corr = CrossAssetModel::identity_correlation(5);
+        for (i, j, c) in [(0, 4, r), (0, 2, 0.5), (4, 2, other)] {
+            corr[i][j] = c;
+            corr[j][i] = c;
+        }
+        CrossAssetModel::try_ir_fx(vec![ir.clone(); 3], vec![fx.clone(); 2], corr)
+    };
+    for r in [-1., 1.] {
+        assert!(model(r, r * 0.5).is_ok());
+        assert!(matches!(
+            model(r, r * 0.5000001),
+            Err(CrossAssetError::NonPsdCorrelation)
+        ));
+        assert!(model(r * 1_f64.next_up(), r * 0.5).is_err());
+    }
+}
+
+#[test]
+fn jy_keeps_discount_and_strike_growth_before_subtraction() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let rate = D::variable(1e-18, 0);
+    let z = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.)).unwrap();
+    let jy = InfJyComponent::constant_cpi_vol(z.clone(), z, c(100.), c(0.), c(0.), c(0.), c(0.))
+        .unwrap();
+    let nominal = FlatForwardCurve::new(Date(0), rate);
+    let real = FlatForwardCurve::new(Date(0), c(0.));
+    let check = |x: D, v: f64, d: f64, dd: f64| {
+        assert!(
+            (x.val - v).abs() < 2e-31
+                && (x.d1[0] - d).abs() < 1e-13
+                && (x.d2[0][0] - dd).abs() < 1e-13,
+            "{x:?}"
+        );
+    };
+    check(
+        jy.zciis_fair_rate(&nominal, &real, 0., 2., [c(0.); 3])
+            .unwrap(),
+        1e-18,
+        1.,
+        1.,
+    );
+    for price in [
+        jy.zciis_npv(&nominal, &real, 0., 2., c(0.), c(1.), true, [c(0.); 3])
+            .unwrap(),
+        jy.zciis_option_price(&nominal, &real, 2., c(0.), c(1.), true)
+            .unwrap(),
+    ] {
+        check(price, 2e-18, 2., -4.);
+    }
+    for price in [
+        jy.yoy_swaplet_npv(
+            &nominal,
+            &real,
+            0.,
+            1.,
+            2.,
+            1.,
+            c(0.),
+            c(1.),
+            true,
+            [c(0.); 2],
+        )
+        .unwrap(),
+        jy.yoy_option_price(&nominal, &real, 1., 2., 1., c(0.), c(1.), true)
+            .unwrap(),
+    ] {
+        check(price, 1e-18, 1., -3.);
+    }
+    check(
+        jy.zciis_option_price(&real, &real, 2., rate, c(1.), false)
+            .unwrap(),
+        2e-18,
+        2.,
+        2.,
+    );
+    check(
+        jy.yoy_option_price(&real, &real, 1., 2., 1., rate, c(1.), false)
+            .unwrap(),
+        1e-18,
+        1.,
+        0.,
+    );
+}
+
+#[test]
+fn jy_yoy_prefixing_rate_exposure_survives_nearly_identical_rates() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let h = |s| IrLgm1fParametrization::from_lgm_constant(c(0.), s).unwrap();
+    let tiny = D::variable(0.010_000_000_001, 0);
+    let jy =
+        InfJyComponent::constant_cpi_vol(h(c(0.01)), h(tiny), c(100.), c(0.), c(1.), c(0.), c(0.))
+            .unwrap();
+    // Before S, the rate spread contributes a constant (T-S) times
+    // the volatility difference. After S the loading declines to zero.
+    let actual = jy.yoy_option_variance(1., 2.).unwrap();
+    let d = tiny - c(0.01);
+    let expected = d * d * (4. / 3.);
+    for (x, y) in [
+        (actual.val, expected.val),
+        (actual.d1[0], expected.d1[0]),
+        (actual.d2[0][0], expected.d2[0][0]),
+    ] {
+        assert!((x / y - 1.).abs() < 1e-5, "{x} vs {y}");
+    }
+}
+
+#[test]
+fn cirpp_short_cds_uses_forward_hazard_and_includes_front_end_protection() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let rate = D::variable(0.02, 0);
+    let cr = CrCirppComponent::try_new(
+        c(1.),
+        c(0.02),
+        c(0.),
+        c(0.02),
+        vec![1.],
+        vec![(-rate).exp()],
+    )
+    .unwrap();
+    let f = FlatForwardCurve::new(Date(0), c(0.));
+    for (s, t) in [
+        (0., 1e-16),
+        (1., 1f64.next_up()),
+        (3., 3f64.next_up()),
+        (10., 10f64.next_up()),
+    ] {
+        let term = CdsContract {
+            start_time: s,
+            payment_times: &[t],
+            accruals: &[t - s],
+            notional: c(1e16),
+            recovery_rate: c(0.4),
+            spread: c(0.),
+        };
+        let out = cr.cds_valuation(&f, &term, 0., c(0.02), true).unwrap();
+        let pv = (-rate * s).exp() * (-rate * (t - s)).exp_m1() * (-0.6e16);
+        for (x, y) in [
+            (out.npv.val, pv.val),
+            (out.npv.d1[0], pv.d1[0]),
+            (out.npv.d2[0][0], pv.d2[0][0]),
+        ] {
+            assert!((x - y).abs() < 1e-13 * (1. + y.abs()), "{s} {x} vs {y}");
+        }
+        assert!((out.fair_spread.val - 0.012).abs() < 1e-14);
+    }
+    let term = CdsContract {
+        start_time: 1e-16,
+        payment_times: &[1.],
+        accruals: &[1.],
+        notional: c(1e16),
+        recovery_rate: c(0.4),
+        spread: c(0.1),
+    };
+    let fep = cr.cds_option_price(&f, &term, true, false).unwrap();
+    assert!((fep.val - 0.012).abs() < 1e-15);
+}
+
+#[test]
+fn jy_and_credit_checked_outputs_restore_tape_on_range_failure() {
+    let _guard = TapeScope::guard_with_hessian();
+    let c = TapeVar::from_f64;
+    let z = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.)).unwrap();
+    let jy = InfJyComponent::constant_cpi_vol(z.clone(), z, c(100.), c(0.), c(0.), c(0.), c(0.))
+        .unwrap();
+    let f = FlatForwardCurve::new(Date(0), c(0.));
+    let cr =
+        CrCirppComponent::try_new(c(1.), c(0.02), c(0.), c(0.02), vec![1.], vec![c(0.99)]).unwrap();
+    let value = TapeScope::with_active(|t| t.input(1e200));
+    let count = || TapeScope::with_active(|t| t.len());
+    let before = count();
+    assert!(
+        jy.forward_cpi(&f, &f, 0., 1., [c(0.), c(0.), value])
+            .is_err()
+    );
+    assert_eq!(count(), before);
+    assert!(
+        jy.zciis_npv(&f, &f, 0., 1., value, value, true, [c(0.); 3])
+            .is_err()
+    );
+    assert_eq!(count(), before);
+    assert!(
+        jy.yoy_swaplet_npv(&f, &f, 0., 1., 2., 1., value, value, true, [c(0.); 2])
+            .is_err()
+    );
+    assert_eq!(count(), before);
+    let term = CdsContract {
+        start_time: 0.,
+        payment_times: &[1.],
+        accruals: &[1.],
+        notional: value,
+        recovery_rate: c(0.4),
+        spread: value,
+    };
+    assert!(cr.cds_valuation(&f, &term, 0., c(0.02), true).is_err());
+    assert_eq!(count(), before);
+}
+
+#[test]
+fn projected_curves_preserve_the_selected_carry_and_check_state_indices() {
+    let z = IrLgm1fParametrization::from_lgm_constant(0., 0.).unwrap();
+    let model = CrossAssetModel::try_ir_fx(
+        vec![z; 3],
+        vec![FxBsComponent::constant(1., 0.).unwrap(); 2],
+        CrossAssetModel::identity_correlation(5),
+    )
+    .unwrap();
+    let mut projected = ProjectedCrossAssetModel::try_new(
+        &model,
+        &CrossAssetProjectionSpec {
+            currencies: vec![2],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let [a, b, c] = [1e-18, 0.02, -1e-18].map(|r| FlatForwardCurve::new(Date(0), r));
+    let curves = [&a, &b, &c];
+    let full = CrossAssetStepPropagator::new(&model, &curves, &[0., 1.]).unwrap();
+    let sub = projected.step_propagator(&curves, &[0., 1.]).unwrap();
+    let (mean, cov) = full.terminal_mean_and_covariance();
+    let selected = projected.project_mean_and_covariance(&mean, &cov).unwrap();
+    assert_eq!(selected.0[2], 2e-18);
+    assert_eq!(sub.terminal_mean_and_covariance(), selected);
+    projected.state_embedding_map[0] = usize::MAX;
+    assert!(projected.project_state(&mean).is_err());
+    assert!(projected.project_mean_and_covariance(&mean, &cov).is_err());
+    projected.currency_indices[0] = usize::MAX;
+    assert!(projected.step_propagator(&curves, &[0., 1.]).is_err());
+}
+
+#[test]
+fn jy_quote_round_trip_preserves_tiny_carry_and_coupled_volatility_risk() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let flat = FlatForwardCurve::new(Date(0), c(0.));
+    for unit in [1e-18, 1e-14, 0.02] {
+        let sigma = D::variable(0., 0).exp() * unit;
+        let rate = D::variable(0., 1).exp() * (0.5 * unit);
+        let nominal = FlatForwardCurve::new(Date(0), rate);
+        let strike = c(0.125 * unit);
+        let check = |m: InfJyComponent<D>| {
+            let v = m.sigma_cpi(0.) / unit;
+            // Relative CPI volatility and carry were seeded independently.
+            for x in [
+                v.val - 1.,
+                v.d1[0] - 1.,
+                v.d1[1],
+                v.d2[0][0] - 1.,
+                v.d2[0][1],
+                v.d2[1][1],
+            ] {
+                assert!(x.abs() < 5e-12, "scale {unit} residual {x} on {v:?}");
+            }
+        };
+        for a in [0., 0.01] {
+            // Identical rate loadings cancel in the variance. In the second
+            // case, the pre-fixing real rate gives a 0.005 σ convexity shift.
+            let ir = IrLgm1fParametrization::from_lgm_constant(c(0.), c(a)).unwrap();
+            let jy = InfJyComponent::constant_cpi_vol(
+                ir.clone(),
+                ir,
+                c(100.),
+                sigma,
+                c(1.),
+                c(0.5),
+                c(0.5),
+            )
+            .unwrap();
+            for cap in [true, false] {
+                let px = jy
+                    .zciis_option_price(&nominal, &flat, 2., strike, c(1.), cap)
+                    .unwrap();
+                check(
+                    jy.calibrate_cpi_vols_from_zciis(
+                        &nominal,
+                        &flat,
+                        &[JyZciisOptionQuote {
+                            maturity: 2.,
+                            strike_rate: Some(strike),
+                            is_cap: cap,
+                            quote: JyInflationOptionQuoteKind::Price(px),
+                        }],
+                    )
+                    .unwrap(),
+                );
+                let px = jy
+                    .yoy_option_price(&nominal, &flat, 1., 2., 1., strike, c(1.), cap)
+                    .unwrap();
+                let nv = jy
+                    .yoy_option_bachelier_vol(&nominal, &flat, 1., 2., strike, cap)
+                    .unwrap();
+                for quote in [
+                    JyInflationOptionQuoteKind::Price(px),
+                    JyInflationOptionQuoteKind::NormalVol(nv),
+                ] {
+                    check(
+                        jy.calibrate_cpi_vols_from_yoy(
+                            &nominal,
+                            &flat,
+                            &[JyYoyOptionQuote {
+                                start: 1.,
+                                end: 2.,
+                                strike_rate: Some(strike),
+                                is_cap: cap,
+                                quote,
+                            }],
+                        )
+                        .unwrap(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cirpp_survival_keeps_its_forward_after_unshifted_bond_underflow() {
+    let model =
+        CrCirppComponent::try_new(0.4, 10., 0.1, 10., vec![101.], vec![(-3.03f64).exp()]).unwrap();
+    let q = model.survival_probability(100., 101., 10.).unwrap();
+    // Direct 90-digit evaluation of the ratio of the two unshifted CIR bonds.
+    assert!((q - 0.732_045_919_250_440_9).abs() < 3e-15);
+}

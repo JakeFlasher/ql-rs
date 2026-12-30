@@ -1,5 +1,6 @@
-//! Scaled double-double log and exponential functions for sensitive cash and probability differences.
-use ql_ad::ScaledJetCoeff;
+//! Scaled arithmetic for sensitive cash and probability differences.
+use ql_ad::{Jet2Term, Real, ScaledJetCoeff};
+pub use ql_ad::{frexp_bits as frexp, scalbn_bits as scalbn};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Dd(pub(crate) f64, pub(crate) f64);
 
@@ -72,15 +73,8 @@ pub(crate) fn dd_div_f64(a: Dd, b: f64) -> Dd {
     dd_div(a, Dd(b, 0.0))
 }
 
-fn dd_ldexp(mut x: Dd, mut k: i32) -> Dd {
-    // Bounded factors also handle subnormal inputs and final underflow.
-    while k != 0 {
-        let step = k.clamp(-512, 512);
-        let scale = 2.0_f64.powi(step);
-        x = Dd(x.0 * scale, x.1 * scale);
-        k -= step;
-    }
-    dd_two_sum(x.0, x.1)
+fn dd_ldexp(x: Dd, k: i32) -> Dd {
+    dd_two_sum(scalbn(x.0, k), scalbn(x.1, k))
 }
 
 pub(crate) fn dd_exp_reduced(x: Dd) -> (Dd, i32) {
@@ -138,6 +132,47 @@ pub(crate) fn dd_ln_pos(x: Dd) -> Dd {
     )
 }
 
+/// Square root with an unbounded intermediate exponent and one Newton correction.
+/// Like `f64::sqrt`, the result is NaN for negative values.
+#[inline]
+pub fn scaled_sqrt(x: ScaledJetCoeff) -> ScaledJetCoeff {
+    if x.is_zero() || !x.hi.is_finite() || x.hi < 0. {
+        return ScaledJetCoeff::from_f64(x.hi.sqrt());
+    }
+    let e = x.exp2.div_euclid(2);
+    let z = ScaledJetCoeff {
+        exp2: x.exp2.rem_euclid(2),
+        ..x
+    };
+    let r = ScaledJetCoeff::from_f64(z.to_f64().sqrt());
+    ((r + z / r) * 0.5).scale_exp2(e)
+}
+
+/// Euclidean norm retaining representable derivatives even when the sum of
+/// squares overflows or underflows. The origin follows `Real::sqrt`.
+pub fn hypot<T: Real>(x: T, y: T) -> T {
+    let scale = x.val().abs().max(y.val().abs());
+    if scale == 0. || (1e-50..=1e50).contains(&scale) || !scale.is_finite() {
+        return (x * x + y * y).sqrt();
+    }
+    if T::has_nested_derivatives() {
+        let (a, b) = (x / scale, y / scale);
+        return (a * a + b * b).sqrt() * scale;
+    }
+    let [a, b] = [x, y].map(|z| ScaledJetCoeff::from_f64(z.val()));
+    let q = scaled_sqrt(a * a + b * b);
+    let (u, v) = (a / q, b / q);
+    let cross = -(u * v) / q;
+    T::lift_jet2(
+        &[x, y],
+        q.to_f64(),
+        &Jet2Term {
+            grad: [u, v],
+            hess: [[v * v / q, cross], [cross, u * u / q]],
+        },
+    )
+}
+
 /// Natural log of a positive normalized scaled coefficient.
 pub fn scaled_ln(x: ScaledJetCoeff) -> ScaledJetCoeff {
     if !x.hi.is_finite() || x.hi <= 0. {
@@ -169,6 +204,63 @@ pub fn scaled_exp(x: ScaledJetCoeff) -> ScaledJetCoeff {
     let low = (x - ScaledJetCoeff::from_f64(v)).to_f64();
     let (em1, k) = dd_exp_reduced(Dd(v, low));
     dd_add_f64(em1, 1.).scaled().scale_exp2(i64::from(k))
+}
+
+/// Upper Gaussian probability and density at a nonnegative argument. Retain
+/// the low limb for signed cashflow sums and the exponent for remote tails.
+#[doc(hidden)]
+pub fn scaled_normal_tail(x: ScaledJetCoeff) -> (ScaledJetCoeff, ScaledJetCoeff) {
+    let v = x.to_f64();
+    if x.hi < 0. || v.is_nan() {
+        return (
+            ScaledJetCoeff::from_f64(f64::NAN),
+            ScaledJetCoeff::from_f64(f64::NAN),
+        );
+    }
+    let density =
+        scaled_exp(-x * x * 0.5) * Dd(0.398_942_280_401_432_7, -2.492_327_202_277_73e-17).scaled();
+    if density.is_zero() || x.is_zero() {
+        return (
+            if x.is_zero() {
+                ScaledJetCoeff::from_f64(0.5)
+            } else {
+                density
+            },
+            density,
+        );
+    }
+    let arg = Dd(v, (x - ScaledJetCoeff::from_f64(v)).to_f64());
+    let tail = if v < 4. {
+        // (Phi(x) - 1/2) / phi(x) = x + x^3 / 3 + x^5 / (3*5) + ...
+        let square = dd_mul(arg, arg);
+        let (mut t, mut s) = (arg, arg);
+        for i in 1..=80 {
+            t = dd_div_f64(dd_mul(t, square), (2 * i + 1) as f64);
+            s = dd_add(s, t);
+            if t.0 <= s.0 * 1e-33 {
+                break;
+            }
+        }
+        ScaledJetCoeff::from_f64(0.5) - density * s.scaled()
+    } else {
+        // Laplace's continued fraction. The adjacent convergents bracket
+        // the Mills ratio, most slowly near the central series boundary.
+        let depth = if v >= 24. {
+            16
+        } else if v >= 10. {
+            32
+        } else if v >= 6. {
+            64
+        } else {
+            112
+        };
+        let mut r = Dd(0., 0.);
+        for i in (1..=depth).rev() {
+            r = dd_div(Dd(i as f64, 0.), dd_add(arg, r));
+        }
+        density / dd_add(arg, r).scaled()
+    };
+    (tail, density)
 }
 
 pub(crate) fn dd_ln_f64(x: f64) -> Dd {
@@ -204,4 +296,182 @@ pub fn scaled_exp_m1(x: ScaledJetCoeff) -> ScaledJetCoeff {
         return dd_expm1(Dd(h, (x - ScaledJetCoeff::from_f64(h)).to_f64())).scaled();
     }
     scaled_exp(x) - ScaledJetCoeff::from_f64(1.)
+}
+
+/// Local weight for Φ(z + h) − Φ(z) = φ(z) h w(z, h) at h = 0.
+/// The displacement carries derivatives only. Multiplication by h supplies
+/// the final order, so the series for w needs one fewer term.
+#[doc(hidden)]
+pub fn normal_shift_weight<T: Real>(z: f64, h: T) -> T {
+    // Integrate exp(−z u − u²/2) term by term from 0 to h.
+    let mut previous = T::zero();
+    let mut term = T::one();
+    let mut weight = term;
+    for n in 1..T::derivative_order() {
+        let next = -h * (term * z + h * previous) / n as f64;
+        weight += next / (n + 1) as f64;
+        previous = term;
+        term = next;
+    }
+    weight
+}
+
+/// Cox–Ross–Rubinstein up probability for one log-carry increment and
+/// a positive log jump `h`. Callers handle zero jumps and grid admissibility.
+pub fn crr_probability<T: Real>(carry_dt: T, h: T) -> T {
+    if h.val() < 0.125 && carry_dt.val().abs() < h.val() * 0.5 {
+        // Separate p(0,h) from the carry increment. Differentiating the
+        // quotient of two tiny jumps would cancel slopes of order 1/h.
+        // Keep the same monotone primal across the formula switch.
+        let primal = (carry_dt.val() + h.val()).exp_m1() / (2. * h.val()).exp_m1();
+        let p = (carry_dt.exp_m1() / h.sinh() - (h * 0.5).tanh()) * 0.5;
+        return (p - p.val()) + primal;
+    }
+    let up = carry_dt + h;
+    if h.val() > 350. {
+        // Divide both exponential differences by exp(2h) before it overflows.
+        (carry_dt - h).exp() * (-up).exp_m1() / (-h * 2.).exp_m1()
+    } else {
+        up.exp_m1() / (h * 2.).exp_m1()
+    }
+}
+
+/// Natural log of a positive ratio. Keep the spread near equality and
+/// divide before taking logs when the levels have a large common scale.
+#[inline]
+pub fn log_ratio<T: Real>(numerator: T, denominator: T) -> T {
+    let (a, b) = (numerator.val(), denominator.val());
+    let near = (a - b).abs() <= 0.5 * b;
+    if !T::has_nested_derivatives()
+        && (a.min(b) < 1e-50 || a.max(b) > 1e50)
+        && a > 0.
+        && b > 0.
+        && a.is_finite()
+        && b.is_finite()
+    {
+        let value = if near {
+            ((a - b) / b).ln_1p()
+        } else if (a / b).is_normal() {
+            (a / b).ln()
+        } else {
+            a.ln() - b.ln()
+        };
+        if !numerator.has_nonzero_derivative_lanes() && !denominator.has_nonzero_derivative_lanes()
+        {
+            return T::from_f64(value);
+        }
+        let one = ScaledJetCoeff::from_f64(1.);
+        let (u, v) = (one / a, one / b);
+        return T::lift_jet2(
+            &[numerator, denominator],
+            value,
+            &Jet2Term {
+                grad: [u, -v],
+                hess: [
+                    [-u * u, ScaledJetCoeff::ZERO],
+                    [ScaledJetCoeff::ZERO, v * v],
+                ],
+            },
+        );
+    }
+    if near {
+        ((numerator - denominator) / denominator).ln_1p()
+    } else if (a / b).is_normal() && a > 0. && b > 0. {
+        (numerator / denominator).ln()
+    } else {
+        numerator.ln() - denominator.ln()
+    }
+}
+
+#[inline]
+fn small_forward_gap<T: Real>(spot: T, strike: T, growth: T) -> Option<T> {
+    (growth.val().abs() < 1e-8 && (spot.val() - strike.val()).abs() <= strike.val() * 1e-4)
+        .then(|| spot.mul_add(growth.exp_m1(), spot - strike))
+}
+
+/// Forward minus strike for a supplied `forward = spot * exp(growth)`.
+/// Keep tiny carry even when the rounded forward equals the strike.
+#[inline]
+pub fn forward_gap<T: Real>(spot: T, strike: T, growth: T, forward: T) -> T {
+    small_forward_gap(spot, strike, growth).unwrap_or_else(|| forward - strike)
+}
+
+/// Log forward moneyness, with continuously compounded log growth.
+#[inline]
+pub fn forward_log_ratio<T: Real>(spot: T, strike: T, growth: T) -> T {
+    match small_forward_gap(spot, strike, growth) {
+        Some(gap) => (gap / strike).ln_1p(),
+        None => log_ratio(spot, strike) + growth,
+    }
+}
+
+/// Compute `x * (numerator / denominator)`, retaining an independent scale
+/// for the value and each derivative when the ratio itself overflows or
+/// underflows. A zero denominator retains IEEE division behavior.
+pub fn mul_ratio<T: Real>(x: T, numerator: T, denominator: T) -> T {
+    let values = [x, numerator, denominator];
+    if values
+        .iter()
+        .all(|v| (1e-60..=1e60).contains(&v.val().abs()))
+        || denominator.val() == 0.
+        || values.iter().any(|v| !v.val().is_finite())
+    {
+        return x * (numerator / denominator);
+    }
+    scaled_mul_ratio(x, numerator, denominator, ScaledJetCoeff::from_f64(1.))
+}
+
+/// As [`mul_ratio`], with a fixed multiplier kept in scaled units through
+/// the requested derivative order. Callers validate the inputs and result.
+#[doc(hidden)]
+pub fn scaled_mul_ratio<T: Real>(x: T, numerator: T, denominator: T, scale: ScaledJetCoeff) -> T {
+    let values = [x, numerator, denominator];
+    let [x, n, d] = values.map(|x| ScaledJetCoeff::from_f64(x.val()));
+    let inv = ScaledJetCoeff::from_f64(1.) / d;
+    let m = scale / d;
+    let scaled_n = n * scale;
+    let f = x * scaled_n / d;
+    if T::derivative_order() > 2 && !d.is_zero() && f.to_f64().is_finite() {
+        return T::from_f64(f.to_f64()) + ratio_variation(values, scale);
+    }
+    let [a, b, c] = [scaled_n / d, x * scale / d, -f / d];
+    let z = ScaledJetCoeff::ZERO;
+    let jet = Jet2Term {
+        grad: [a, b, c],
+        hess: [
+            [z, m, -a * inv],
+            [m, z, -b * inv],
+            [-a * inv, -b * inv, -c * inv * 2.],
+        ],
+    };
+    T::lift_jet2(&values, f.to_f64(), &jet)
+}
+
+// With x = a + u, numerator b + v and denominator d + h, the nonlinear
+// remainder is (d u − a h)(d v − b h) / (d²(d + h)). Keep common
+// coefficients so proportional changes cancel before any rounding.
+fn ratio_variation<T: Real>(args: [T; 3], scale: ScaledJetCoeff) -> T {
+    let [a, b, d] = args.map(|x| T::from_f64(x.val()));
+    let [u, v, h] = args.map(|x| x - x.val());
+    let linear = scale / d.val() / d.val();
+    let mut terms = vec![
+        (linear, vec![u, b, d]),
+        (linear, vec![a, v, d]),
+        (-linear, vec![a, b, h]),
+    ];
+    // h has zero constant part. Its geometric series terminates exactly.
+    let mut w = linear / d.val();
+    for n in 2..=T::derivative_order() {
+        for (c, mut factors) in [
+            (w, vec![d, u, d, v]),
+            (-w, vec![d, u, b, h]),
+            (-w, vec![a, h, d, v]),
+            (w, vec![a, h, b, h]),
+        ] {
+            factors.resize(n + 2, h);
+            terms.push((c, factors));
+        }
+        w = -w / d.val();
+    }
+    T::sum_product_terms(&terms)
 }

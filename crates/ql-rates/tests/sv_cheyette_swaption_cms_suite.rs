@@ -26,6 +26,150 @@ use ql_time::{
 use ql_vol::bachelier_price;
 use std::sync::Arc;
 
+#[test]
+fn projected_normal_smile_keeps_the_cir_correction_under_rate_unit_changes() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let curve = ql_curves::FlatForwardCurve::new(Date::EPOCH, c(0.));
+    // At kappa = 0 this single coupon has unit loading. The skew -1
+    // cancels bond convexity, leaving an independent CIR normal mixture.
+    // Its ATM price is phi(0) E[sqrt(integral V dt)] by the CIR Laplace transform.
+    let atm = 0.3929236604110479;
+    for scale in [1., 1e-10, 1e-16, 1e-25] {
+        let sigma = D::variable(1., 0) * scale;
+        let m = SvCheyetteModel::new_constant(c(0.), sigma, c(-1.), c(1.5), c(1.), c(0.), 1.);
+        let (p, v) = price_sv_cheyette_european_swaption_strip(
+            &m,
+            &curve,
+            c(1. / scale),
+            1.,
+            &[1., 2.],
+            &[c(0.), c(0.5 * scale), c(2.5 * scale)],
+            true,
+        )
+        .unwrap();
+        assert_eq!(p.effective_skew_alpha.val, 0.);
+        for (price, expected) in v
+            .iter()
+            .zip([atm, 0.1938932406683552, 0.003358134028632517])
+        {
+            assert!((price.val - expected).abs() < 3e-12);
+        }
+        assert!((v[0].d1[0] - atm).abs() < 2e-11);
+        assert!(v[0].d2[0][0].abs() < 2e-10);
+    }
+}
+
+#[test]
+fn projected_strike_inside_displaced_support_keeps_price_and_curvature() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let curve = ql_curves::FlatForwardCurve::new(Date::EPOCH, c(0.));
+    // At either skew sign, this is a put on X=1+alpha*S with strike 2^-48.
+    // Conditional on I=integral V dt, log X is N(-2I,4I). References use
+    // Black at I=1 and a 55-digit inversion of the CIR Laplace transform.
+    for (eps, pv, dk, dkk) in [
+        (
+            0.,
+            8.343583811302283e-71,
+            2.084878113554278e-55,
+            4.606401644464304e-40,
+        ),
+        (
+            2.,
+            5.364804821952216e-22,
+            2.250111118069155e-7,
+            30_996_530.544_008_73,
+        ),
+    ] {
+        for alpha in [1., -1.] {
+            let model = SvCheyetteModel::new_constant(
+                c(0.),
+                c(2.),
+                c(alpha - 1.),
+                c(1.),
+                c(eps),
+                c(0.),
+                1.,
+            );
+            let strike = D::variable((2_f64.powi(-48) - 1.) * alpha, 0);
+            let (projection, p) = price_sv_cheyette_european_swaption_strip(
+                &model,
+                &curve,
+                c(1.),
+                1.,
+                &[1., 2.],
+                &[strike, c(-alpha)],
+                alpha < 0.,
+            )
+            .unwrap();
+            assert_eq!(projection.effective_skew_alpha.val, alpha);
+            for (value, target) in [
+                (p[0].val, pv),
+                (p[0].d1[0], alpha * dk),
+                (p[0].d2[0][0], dkk),
+            ] {
+                assert!(
+                    (value / target - 1.).abs() < 1e-9,
+                    "{value:e} vs {target:e}"
+                );
+            }
+            assert_eq!(p[1].into_parts(), D::zero().into_parts());
+        }
+    }
+}
+
+#[test]
+fn projected_rate_units_preserve_the_displaced_strike_through_zero_vol_of_vol() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let curve = ql_curves::FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let scale = 1e-12;
+    let strike = D::variable((2_f64.powi(-48) - 1.) * scale, 0);
+    let price = |epsilon| {
+        let model = SvCheyetteModel::new_constant(
+            c(0.),
+            c(2. * scale),
+            c(1. / scale - 1.),
+            c(1.),
+            c(epsilon),
+            c(0.),
+            1.,
+        );
+        price_sv_cheyette_european_swaption_strip(
+            &model,
+            &curve,
+            c(1. / scale),
+            1.,
+            &[1., 2.],
+            &[strike],
+            false,
+        )
+        .unwrap()
+        .1[0]
+    };
+    let gaussian = price(0.);
+    let sv = price(1e-12);
+    for (a, b) in [
+        (sv.val, gaussian.val),
+        (sv.d1[0], gaussian.d1[0]),
+        (sv.d2[0][0], gaussian.d2[0][0]),
+    ] {
+        assert!((a / b - 1.).abs() < 1e-10, "{a:e} vs {b:e}");
+    }
+}
+
+#[test]
+fn projection_keeps_short_intervals_and_rejects_unrepresentable_subdivision_counts() {
+    let curve = ql_curves::FlatForwardCurve::new(Date::EPOCH, 0.);
+    let model = SvCheyetteModel::new_constant(0., 0.01, -1., 1.5, 0., 0., 1.);
+    let t = 1e-16;
+    let p = project_sv_cheyette_swaption(&model, &curve, t, &[t, t + 1.]).unwrap();
+    assert!((p.effective_normal_vol - 0.01).abs() < 1e-15);
+    let t = 1e22;
+    assert!(project_sv_cheyette_swaption(&model, &curve, t, &[t, t + 1e8]).is_err());
+}
+
 #[derive(Copy, Clone, Debug)]
 struct LinearZeroCurve<T: Real = f64> {
     ref_date: Date,
@@ -2561,82 +2705,32 @@ fn sv_cheyette_overdetermined_nonzero_residual_ift_all_inputs_dual_dual2_tapevar
     ];
     let hr = 2e-6;
     let hk = 2e-4;
-    let g_p0 = run_f64(
-        r0_base + hr,
-        kappa_base,
-        theta_v_base,
-        notional0,
-        k0_0,
-        mp0_0,
-        mp2_0,
-    );
-    let g_m0 = run_f64(
-        r0_base - hr,
-        kappa_base,
-        theta_v_base,
-        notional0,
-        k0_0,
-        mp0_0,
-        mp2_0,
-    );
-    let g_0p = run_f64(
-        r0_base,
-        kappa_base + hk,
-        theta_v_base,
-        notional0,
-        k0_0,
-        mp0_0,
-        mp2_0,
-    );
-    let g_0m = run_f64(
-        r0_base,
-        kappa_base - hk,
-        theta_v_base,
-        notional0,
-        k0_0,
-        mp0_0,
-        mp2_0,
-    );
-    let g_pp = run_f64(
-        r0_base + hr,
-        kappa_base + hk,
-        theta_v_base,
-        notional0,
-        k0_0,
-        mp0_0,
-        mp2_0,
-    );
-    let g_pm = run_f64(
-        r0_base + hr,
-        kappa_base - hk,
-        theta_v_base,
-        notional0,
-        k0_0,
-        mp0_0,
-        mp2_0,
-    );
-    let g_mp = run_f64(
-        r0_base - hr,
-        kappa_base + hk,
-        theta_v_base,
-        notional0,
-        k0_0,
-        mp0_0,
-        mp2_0,
-    );
-    let g_mm = run_f64(
-        r0_base - hr,
-        kappa_base - hk,
-        theta_v_base,
-        notional0,
-        k0_0,
-        mp0_0,
-        mp2_0,
-    );
+    let bumped = |dr, dk| {
+        run_f64(
+            r0_base + dr,
+            kappa_base + dk,
+            theta_v_base,
+            notional0,
+            k0_0,
+            mp0_0,
+            mp2_0,
+        )
+    };
+    let (g_p0, g_m0) = (bumped(hr, 0.), bumped(-hr, 0.));
+    let (g_0p, g_0m) = (bumped(0., hk), bumped(0., -hk));
+    // Both quadratic truncation terms scale by four when both bumps
+    // double. Cancel them without shrinking the already small price gaps.
+    let mixed = |r: f64, k: f64| -> [f64; 4] {
+        let (pp, pm) = (bumped(r, k), bumped(r, -k));
+        let (mp, mm) = (bumped(-r, k), bumped(-r, -k));
+        std::array::from_fn(|i| ((pp[i] - pm[i]) - (mp[i] - mm[i])) / (4. * r * k))
+    };
+    let fine = mixed(hr, hk);
+    let coarse = mixed(2. * hr, 2. * hk);
     for p in 0..4 {
         let fd_rr = (g_p0[p] - 2.0 * f00[p] + g_m0[p]) / (hr * hr);
         let fd_kk = (g_0p[p] - 2.0 * f00[p] + g_0m[p]) / (hk * hk);
-        let fd_rk = (g_pp[p] - g_pm[p] - g_mp[p] + g_mm[p]) / (4.0 * hr * hk);
+        let fd_rk = (4. * fine[p] - coarse[p]) / 3.;
         for (label, ad, fd) in [
             ("d2/dr0^2", p_rk[p].d2[0][0], fd_rr),
             ("d2/dkap^2", p_rk[p].d2[1][1], fd_kk),
@@ -3501,6 +3595,37 @@ fn qe_lsmc_handles_sparse_training_folds_and_small_positive_discounts() {
 }
 
 #[test]
+fn one_factor_adi_rejects_unrepresentable_grids_and_colliding_exercises() {
+    let curve = LinearZeroCurve::flat(0.03);
+    let model = SvCheyetteModel::new_constant(0.03, 0.01, 0.0, 1.2, 0.5, -0.3, 10.0);
+    let cms = SvCheyetteCmsSpec::single_rate(1.0, 1.0, 1.0, 1.0, vec![1.0, 2.0], 0.03, true);
+    for cfg in [
+        SvCheyetteAdiConfig {
+            min_time_steps: usize::MAX,
+            ..Default::default()
+        },
+        SvCheyetteAdiConfig {
+            n_x: usize::MAX,
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            price_sv_cheyette_cms_and_spread(&model, &curve, &cms, &cfg),
+            Err(RatesError::InvalidInput(_))
+        ));
+    }
+    let swap = SvCheyetteBermudanSpec {
+        notional: 1.0,
+        exercise_times: vec![1., 1. + 1e-14],
+        swap_times: vec![1., 2.],
+        strike: 0.03,
+        is_payer: true,
+    };
+    assert!(price_sv_cheyette_bermudan_adi(&model, &curve, &swap, &Default::default()).is_err());
+    assert!(price_sv_cheyette_qe_mc(&model, &curve, &swap, &Default::default()).is_err());
+}
+
+#[test]
 fn qe_mc_rejects_invalid_branch_grid_and_tail_discounts() {
     let curve = LinearZeroCurve::flat(0.03);
     let model = SvCheyetteModel::new_constant(0.03, 0.01, 0.0, 1.2, 0.5, -0.3, 10.0);
@@ -3732,4 +3857,423 @@ fn sv_cheyette_qe_mc_v0_not_one_small_eps_v_and_adi_large_v0() {
         adi_cms_v9.cms_expected_rate_1,
         mc_cms_v9.cms_expected_rate_1
     );
+}
+
+#[test]
+fn successful_calibration_keeps_only_the_final_ift_graph() {
+    let times = vec![1.0, 2.0, 3.0];
+    let price = price_sv_cheyette_european_swaption(
+        &SvCheyetteModel::new_constant(0.03, 0.01, 0.0, 1.0, 0.0, 0.0, 1.0),
+        &LinearZeroCurve::flat(0.03),
+        &SvCheyetteEuropeanSwaptionSpec {
+            notional: 1.0,
+            expiry: 1.0,
+            swap_times: times.clone(),
+            strike: 0.03,
+            is_payer: true,
+        },
+    )
+    .unwrap()
+    .price;
+
+    let calibrate = |initial| {
+        let _guard = TapeScope::guard();
+        let rate = TapeScope::with_active(|t| t.input(0.03));
+        let v = TapeVar::from_f64;
+        let mut cfg = SvCheyetteCalibrationConfig::new(v(0.03), v(1.0), vec![1.0]);
+        cfg.initial_sigmas = vec![initial];
+        cfg.initial_skews = vec![0.0];
+        cfg.initial_epsilon_v = 0.0;
+        cfg.initial_rho_xv = 0.0;
+        cfg.calibrate_skews = false;
+        cfg.calibrate_epsilon_v = false;
+        cfg.calibrate_rho_xv = false;
+        let quote = SvCheyetteSmileQuote {
+            notional: v(1.0),
+            expiry: 1.0,
+            swap_times: times.clone(),
+            strike: v(0.03),
+            market_price: v(price),
+            weight: 1.0,
+            is_payer: true,
+        };
+        let fit =
+            calibrate_sv_cheyette_swaption_smile(&LinearZeroCurve::flat(rate), &[quote], &cfg)
+                .unwrap();
+        let sigma = fit.model.pillars[0].sigma;
+        assert!((sigma.val() - 0.01).abs() < 1e-10);
+        let len = TapeScope::with_active(|t| t.len());
+        let delta = TapeScope::gradient_from(sigma).gradient(rate);
+        assert!(delta.is_finite() && delta.abs() > 0.1);
+        (len, delta)
+    };
+    let (near_len, near_delta) = calibrate(0.01);
+    let (far_len, far_delta) = calibrate(0.03);
+    assert!((near_delta - far_delta).abs() < 1e-9);
+    assert_eq!(
+        near_len, far_len,
+        "primal LM trials leaked into caller tape"
+    );
+}
+
+#[test]
+fn cheyette_quote_builders_check_curve_and_cash_before_returning() {
+    use ql_rates::Qg2fSvCalibrationQuote;
+    let _guard = TapeScope::guard();
+    let v = TapeVar::from_f64;
+    let build = |r: TapeVar, notional: f64, strike: f64| {
+        let c = LinearZeroCurve::flat(r);
+        let one = SvCheyetteSmileQuote::from_bachelier_vol(
+            &c,
+            v(notional),
+            1.,
+            vec![1., 2., 3.],
+            v(strike),
+            v(0.01),
+            1.,
+            true,
+        );
+        let two = Qg2fSvCalibrationQuote::swaption_from_bachelier_vol(
+            &c,
+            &c,
+            v(notional),
+            1.,
+            vec![1., 2., 3.],
+            v(strike),
+            v(0.01),
+            1.,
+            true,
+        );
+        (one, two)
+    };
+    for (r, notional, strike) in [(1e3, 1., 0.03), (-1e3, 1., 0.03), (0.03, f64::MAX, -2.)] {
+        let rate = TapeScope::with_active(|t| t.input(r));
+        let before = TapeScope::with_active(|t| t.len());
+        let (one, two) = build(rate, notional, strike);
+        assert!(one.is_err() && two.is_err(), "{one:?}, {two:?}");
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    }
+    // The annuity exceeds one, but the per-notional option value is well below one.
+    let rate = v(0.03);
+    let (one, two) = build(rate, f64::MAX, 0.03);
+    let reference = build(rate, 1., 0.03).0.unwrap().market_price.val();
+    for price in [one.unwrap().market_price, two.unwrap().market_price] {
+        assert!(
+            (price.val() / f64::MAX - reference).abs() < 1e-15,
+            "{price:?}"
+        );
+    }
+}
+
+#[test]
+fn cheyette_quote_weight_scale_preserves_fit_and_diagnostics_in_input_units() {
+    let curve = LinearZeroCurve::flat(0.03);
+    let times = vec![1., 2., 3.];
+    let price = |sigma| {
+        price_sv_cheyette_european_swaption(
+            &SvCheyetteModel::new_constant(0.03, sigma, 0.0, 1.0, 0.0, 0.0, 1.),
+            &curve,
+            &SvCheyetteEuropeanSwaptionSpec {
+                notional: 1.,
+                expiry: 1.,
+                swap_times: times.clone(),
+                strike: 0.03,
+                is_payer: true,
+            },
+        )
+        .unwrap()
+        .price
+    };
+    let p = price(0.01);
+    let h = 1e-6;
+    let vega = (price(0.01 + h) - price(0.01 - h)) / (2. * h);
+    let mut cfg = SvCheyetteCalibrationConfig::new(0.03, 1., vec![1.]);
+    cfg.initial_sigmas = vec![0.01];
+    cfg.initial_skews = vec![0.];
+    cfg.initial_epsilon_v = 0.;
+    cfg.initial_rho_xv = 0.;
+    cfg.calibrate_skews = false;
+    cfg.calibrate_epsilon_v = false;
+    cfg.calibrate_rho_xv = false;
+    let quote = |weight, market_price| SvCheyetteSmileQuote {
+        notional: 1.,
+        expiry: 1.,
+        swap_times: times.clone(),
+        strike: 0.03,
+        is_payer: true,
+        market_price,
+        weight,
+    };
+    for w in [1., 1e-20, 1e80] {
+        let exact = calibrate_sv_cheyette_swaption_smile(&curve, &[quote(w, p)], &cfg).unwrap();
+        assert!((exact.model.pillars[0].sigma - 0.01).abs() < 1e-13);
+        assert!((exact.sensitivity.jvp(&[1.])[0] * vega - 1.).abs() < 1e-8);
+        // For duplicate instruments a 1:2 weight ratio gives a 1:4 least-squares mean.
+        let d = 1e-4;
+        let qs = [quote(w, p - 4. * d), quote(2. * w, p + d)];
+        let fit = calibrate_sv_cheyette_swaption_smile(&curve, &qs, &cfg).unwrap();
+        assert!((fit.model.pillars[0].sigma - 0.01).abs() < 1e-13);
+        assert!((fit.sensitivity.jvp(&[0., 1.])[0] * vega - 0.8).abs() < 1e-8);
+        assert!((fit.residuals[0] / w - 4. * d).abs() < 1e-13);
+        assert!((fit.residuals[1] / w + 2. * d).abs() < 1e-13);
+        assert!((fit.rmse / w - 10_f64.sqrt() * d).abs() < 1e-13);
+        assert!((fit.max_abs_error / w - 4. * d).abs() < 1e-13);
+    }
+    assert!(
+        calibrate_sv_cheyette_swaption_smile(&curve, &[quote(1., -p), quote(1., 3. * p)], &cfg)
+            .is_err()
+    );
+}
+
+#[test]
+fn cheyette_quote_risk_preserves_a_finite_cash_direction() {
+    type D = Dual<1>;
+    let c = D::from_value;
+    let curve = ql_curves::FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let mut cfg = SvCheyetteCalibrationConfig::new(c(0.), c(1.5), vec![1.]);
+    cfg.initial_sigmas = vec![0.012];
+    cfg.initial_skews = vec![-1.];
+    cfg.initial_epsilon_v = 0.;
+    cfg.initial_rho_xv = 0.;
+    cfg.calibrate_skews = false;
+    cfg.calibrate_epsilon_v = false;
+    cfg.calibrate_rho_xv = false;
+    // This one-year ATM swaption has price sigma * notional / sqrt(2 pi).
+    for notional in [1., 1e-304, 1e-306] {
+        let cash_vega = notional / std::f64::consts::TAU.sqrt();
+        let quote = SvCheyetteSmileQuote {
+            notional: c(notional),
+            expiry: 1.,
+            swap_times: vec![1., 2.],
+            strike: c(0.),
+            market_price: D::variable(0.01, 0) * cash_vega,
+            weight: 1.,
+            is_payer: true,
+        };
+        let fit = calibrate_sv_cheyette_swaption_smile(&curve, &[quote], &cfg).unwrap();
+        let sigma = fit.model.pillars[0].sigma;
+        assert!((sigma.val - 0.01).abs() < 1e-13);
+        for risk in [
+            sigma.d[0],
+            fit.sensitivity.jvp(&[cash_vega])[0],
+            fit.sensitivity.vjp(&[cash_vega])[0],
+        ] {
+            assert!((risk - 1.).abs() < 1e-12, "{risk} for {notional:e}");
+        }
+    }
+}
+
+#[test]
+fn cheyette_quote_stationarity_cannot_certify_a_strict_maximum() {
+    // At sigma=1% these two residuals have cancelling vega-weighted gradients.
+    let curve = LinearZeroCurve::flat(0.03);
+    let quotes = [
+        SvCheyetteSmileQuote {
+            notional: 1.,
+            expiry: 1.,
+            swap_times: vec![1., 2., 3.],
+            strike: 0.03_f64.exp_m1(),
+            market_price: 0.0029184758530583065,
+            weight: 1.,
+            is_payer: true,
+        },
+        SvCheyetteSmileQuote {
+            notional: 1.,
+            expiry: 2.,
+            swap_times: vec![2., 3., 4., 5.],
+            strike: 0.05752769825921926,
+            market_price: 0.015692620052472295,
+            weight: 1.,
+            is_payer: true,
+        },
+    ];
+    let cost = |sigma| {
+        let model = SvCheyetteModel::new_constant(0.03, sigma, 0., 1., 0., 0., 2.);
+        quotes
+            .iter()
+            .map(|q| {
+                let price = price_sv_cheyette_european_swaption_strip(
+                    &model,
+                    &curve,
+                    q.notional,
+                    q.expiry,
+                    &q.swap_times,
+                    &[q.strike],
+                    true,
+                )
+                .unwrap()
+                .1[0];
+                (price - q.market_price).powi(2)
+            })
+            .sum::<f64>()
+    };
+    assert!(cost(0.0099) < cost(0.01) && cost(0.0101) < cost(0.01));
+    let mut cfg = SvCheyetteCalibrationConfig::new(0.03, 1., vec![2.]);
+    cfg.initial_sigmas = vec![0.01];
+    cfg.initial_skews = vec![0.];
+    cfg.initial_epsilon_v = 0.;
+    cfg.initial_rho_xv = 0.;
+    cfg.calibrate_skews = false;
+    cfg.calibrate_epsilon_v = false;
+    cfg.calibrate_rho_xv = false;
+    assert!(calibrate_sv_cheyette_swaption_smile(&curve, &quotes, &cfg).is_err());
+    cfg.initial_sigmas[0] = 0.0101;
+    let valid = calibrate_sv_cheyette_swaption_smile(&curve, &quotes, &cfg).unwrap();
+    assert!(cost(valid.model.pillars[0].sigma) < cost(0.01));
+}
+
+#[test]
+fn cheyette_quote_risk_nets_opposing_live_directions_before_rounding() {
+    fn fit<T: Real>(seed: [f64; 3], x: T) -> (T, f64) {
+        let c = T::from_f64;
+        let curve = ql_curves::FlatForwardCurve::new(Date::EPOCH, c(0.));
+        let mut cfg = SvCheyetteCalibrationConfig::new(c(0.), c(1.5), vec![1.]);
+        cfg.initial_sigmas = vec![0.012];
+        cfg.initial_skews = vec![-1.];
+        cfg.initial_epsilon_v = 0.;
+        cfg.initial_rho_xv = 0.;
+        cfg.calibrate_skews = false;
+        cfg.calibrate_epsilon_v = false;
+        cfg.calibrate_rho_xv = false;
+        let quotes = seed.map(|d| SvCheyetteSmileQuote {
+            notional: c(1.),
+            expiry: 1.,
+            swap_times: vec![1., 2.],
+            strike: c(0.),
+            is_payer: true,
+            weight: 1.,
+            market_price: c(0.01 / std::f64::consts::TAU.sqrt()) + (x + x * x * 0.5) * d,
+        });
+        let result = calibrate_sv_cheyette_swaption_smile(&curve, &quotes, &cfg).unwrap();
+        (
+            result.model.pillars[0].sigma,
+            result.sensitivity.jvp(&seed)[0],
+        )
+    }
+    // ATM price is sigma/sqrt(2π), so the fitted sigma depends on the
+    // arithmetic mean of three identical-instrument prices.
+    for seed in [[1., 1e-20, -1.], [1e16, 1., -1e16]] {
+        let expected = seed[1] * std::f64::consts::TAU.sqrt() / 3.;
+        let (first, jvp) = fit(seed, Dual::<1>::variable(0., 0));
+        let (second, _) = fit(seed, Dual2::<1>::variable(0., 0));
+        let tape = TapeScope::guard_with_hessian();
+        let x = TapeScope::with_active(|t| t.input(0.));
+        let (sigma, _) = fit(seed, x);
+        let (price, grad, hess) = tape.stop().unwrap().value_grad_and_hessian(&sigma, &[x]);
+        assert!((price - 0.01).abs() < 1e-13);
+        for actual in [
+            jvp,
+            first.d[0],
+            second.d1[0],
+            second.d2[0][0],
+            grad[0],
+            hess[0][0],
+        ] {
+            assert!(
+                (actual / expected - 1.).abs() < 1e-12,
+                "{seed:?} {actual:e} vs {expected:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cheyette_quote_risk_nets_repeated_strikes_in_a_noisy_smile_hessian() {
+    fn fit<T: Real>(x: T, offset: f64, prices: &[f64]) -> [T; 2] {
+        let c = T::from_f64;
+        let curve = ql_curves::FlatForwardCurve::new(Date::EPOCH, c(0.025));
+        let mut cfg = SvCheyetteCalibrationConfig::new(c(0.03), c(1.5), vec![1.]);
+        cfg.initial_sigmas = vec![0.011];
+        cfg.initial_skews = vec![6.];
+        cfg.initial_epsilon_v = 0.25;
+        cfg.initial_rho_xv = -0.3;
+        cfg.calibrate_epsilon_v = false;
+        cfg.calibrate_rho_xv = false;
+        let d = [offset, 0.001, 0.001, 0.001, 0.001, -offset];
+        let q = STRIKES
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| SvCheyetteSmileQuote {
+                notional: c(1.),
+                expiry: 1.,
+                swap_times: DATES.to_vec(),
+                strike: c(k),
+                is_payer: true,
+                weight: 1.,
+                market_price: c(prices[i]) + (x + x * x * 0.5) * d[i],
+            })
+            .collect::<Vec<_>>();
+        let result = calibrate_sv_cheyette_swaption_smile(&curve, &q, &cfg).unwrap();
+        let p = &result.model.pillars[0];
+        [p.sigma, p.skew_b]
+    }
+    const DATES: [f64; 4] = [1., 2., 3., 4.];
+    const STRIKES: [f64; 6] = [0.015, 0.020, 0.025, 0.030, 0.035, 0.015];
+    let model = SvCheyetteModel::new_constant(0.03, 0.011, 6., 1.5, 0.25, -0.3, 1.);
+    let curve = ql_curves::FlatForwardCurve::new(Date::EPOCH, 0.025);
+    let (_, mut q) =
+        price_sv_cheyette_european_swaption_strip(&model, &curve, 1., 1., &DATES, &STRIKES, true)
+            .unwrap();
+    // Two quotes for one instrument enter the objective through their mean.
+    // Equal and opposite price shifts leave all fitted sensitivities unchanged.
+    q[0] += 5e-5;
+    q[5] -= 5e-5;
+    let expected = fit(Dual2::<1>::variable(0., 0), 0., &q);
+    let tape = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|a| a.input(0.));
+    let actual = fit(x, 1e14, &q);
+    let tape = tape.stop().unwrap();
+    for (p, reference) in actual.iter().zip(expected) {
+        let (price, grad, hess) = tape.value_grad_and_hessian(p, &[x]);
+        for (a, e) in [
+            (price, reference.val),
+            (grad[0], reference.d1[0]),
+            (hess[0][0], reference.d2[0][0]),
+        ] {
+            assert!((a / e - 1.).abs() < 1e-9, "{a:e} vs {e:e}");
+        }
+    }
+}
+
+#[test]
+fn cheyette_quote_risk_preserves_mixed_terms_across_five_pillars() {
+    // At zero rates and zero mean reversion with normal swap dynamics,
+    // the annual ATM premiums satisfy 2π q_t² = sum_{j<=t} sigma_j².
+    let tape = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|a| a.input(0.));
+    let c = TapeVar::from_f64;
+    let curve = ql_curves::FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let mut cfg = SvCheyetteCalibrationConfig::new(c(0.), c(1.5), vec![1., 2., 3., 4., 5.]);
+    cfg.initial_skews = vec![-1.; 5];
+    cfg.initial_epsilon_v = 0.;
+    cfg.calibrate_skews = false;
+    cfg.calibrate_epsilon_v = false;
+    cfg.calibrate_rho_xv = false;
+    let tau = std::f64::consts::TAU;
+    let premium = |t: f64| 0.01 * (t / tau).sqrt();
+    let shift = |t: f64| 0.001 * t;
+    let quotes = cfg
+        .pillar_times
+        .iter()
+        .map(|&t| SvCheyetteSmileQuote {
+            notional: c(1.),
+            expiry: t,
+            swap_times: vec![t, t + 1.],
+            strike: c(0.),
+            is_payer: true,
+            weight: 1.,
+            market_price: c(premium(t)) + x * shift(t),
+        })
+        .collect::<Vec<_>>();
+    let result = calibrate_sv_cheyette_swaption_smile(&curve, &quotes, &cfg).unwrap();
+    let tape = tape.stop().unwrap();
+    for p in &result.model.pillars {
+        let t = p.time;
+        let first = tau * (premium(t) * shift(t) - premium(t - 1.) * shift(t - 1.)) / 0.01;
+        let second = (tau * (shift(t).powi(2) - shift(t - 1.).powi(2)) - first * first) / 0.01;
+        let (sigma, g, h) = tape.value_grad_and_hessian(&p.sigma, &[x]);
+        assert!((sigma - 0.01).abs() < 1e-13);
+        assert!((g[0] - first).abs() < 1e-12);
+        assert!((h[0][0] - second).abs() < 1e-12);
+    }
 }

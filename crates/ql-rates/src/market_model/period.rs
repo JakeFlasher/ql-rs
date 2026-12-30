@@ -1,8 +1,11 @@
 use super::{
-    ForwardDynamics, ForwardStep, MarketModelError, TenorCurve, accrual_factor, finite,
+    ForwardDynamics, ForwardStep, MarketModelError, TenorCurve, accrual_factor,
+    evolution::FactorSum,
+    finite,
     mapping::{check_root, convert, scale, shifts},
 };
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff};
+use ql_math::scaled_math::scaled_mul_ratio;
 
 type Result<T> = std::result::Result<T, MarketModelError>;
 
@@ -96,31 +99,50 @@ impl TenorRestriction {
                     )?,
                     None => T::one(),
                 };
-                let row = &mut out[c * factors..(c + 1) * factors];
+                let mut row = vec![FactorSum::<T>::default(); factors];
                 compound(
                     fine,
                     p[0],
                     p[1],
                     delta,
                     |i, x, gross, net, prefix, centered| {
-                        let scaled = convert(scale(fine.forwards()[i], fd.map(|s| s[i]))?, unit);
-                        let dt = convert(T::from_f64(fine.accruals()[i]), T::from_f64(delta));
+                        let input = scale(fine.forwards()[i], fd.map(|s| s[i]))?;
+                        let scaled = convert(input, unit);
+                        let tau = fine.accruals()[i];
+                        let dt = convert(T::from_f64(tau), T::from_f64(delta));
                         // Product rule: the old direction earns the new gross; the
                         // new direction earns the gross accumulated before this fixing.
                         for (d, &v) in row
                             .iter_mut()
                             .zip(&fine_root[i * factors..(i + 1) * factors])
                         {
-                            let v = dt(scaled(v));
-                            *d = finite(if centered {
-                                (*d + v) + (x.mul_add(*d, net * v))
+                            let v = if (1e-60..=1e60).contains(&(input.val() / unit.val()))
+                                && (1e-60..=1e60).contains(&(tau / delta))
+                            {
+                                dt(scaled(v))
                             } else {
-                                d.mul_add(gross, prefix * v)
-                            })?;
+                                scaled_mul_ratio(
+                                    v,
+                                    input,
+                                    unit,
+                                    ScaledJetCoeff::from_f64(tau) / delta,
+                                )
+                            };
+                            let old = d.value();
+                            if centered {
+                                d.add(v);
+                                d.add(x.mul_add(old, net * v));
+                            } else {
+                                *d = FactorSum::default();
+                                d.add(old.mul_add(gross, prefix * v));
+                            }
                         }
                         Ok(())
                     },
                 )?;
+                for (d, v) in out[c * factors..(c + 1) * factors].iter_mut().zip(row) {
+                    *d = finite(v.value())?;
+                }
             }
             Ok(out)
         })
@@ -182,6 +204,7 @@ fn compound<T: Real>(
     mut observe: impl FnMut(usize, T, T, T, T, bool) -> Result<()>,
 ) -> Result<T> {
     let mut coarse = T::zero();
+    let mut peak = 0.0_f64;
     let mut prefix = T::one();
     for i in start..end {
         let f = fine.forwards()[i];
@@ -203,7 +226,12 @@ fn compound<T: Real>(
         } else {
             coarse.mul_add(g, h)
         })?;
+        peak = peak.max(coarse.val().abs());
         prefix *= g;
+    }
+    if super::curve::cancelled(coarse, peak) {
+        let net = fine.compound(start, end).net;
+        return finite((coarse - coarse.val()) + (net / delta).to_f64());
     }
     Ok(coarse)
 }

@@ -590,3 +590,68 @@ fn dated_cpi_swap_price_tape_rollback_on_err_zero_leak() {
         tape.clear();
     }
 }
+
+#[test]
+fn interpolated_capital_nets_before_rounding_with_partial_and_known_cpi() {
+    type J = Dual2<1>;
+    let m = Market::new(false, false);
+    let feb = day("2025-02-01");
+    let mar = day("2025-03-01");
+    let end = day("2025-05-31");
+    let down = 100_f64.next_down();
+    let expected = 1e18 * (down - 100.) / (31. * 100.);
+    for (as_of, known) in [(day("2025-03-10"), false), (day("2025-05-28"), true)] {
+        let prints = if known {
+            vec![(feb, down), (mar, 100.)]
+        } else {
+            vec![(feb, down), (mar, 900.)]
+        };
+        let hist = MonthlyCpiHistory::try_new(&m.cpi, prints).unwrap();
+        let zero = J::from_value(0.);
+        let curve = FlatForwardCurve::new(as_of, zero);
+        let rates = IndexMarket {
+            as_of,
+            history: &m.fixes,
+            policy: FixingPolicy::default(),
+            forward: &curve,
+            curve_clock: &DayCounter::Act365Fixed,
+        };
+        for principal in [CpiBondPrincipal::Full, CpiBondPrincipal::GrowthOnly] {
+            let swap = DatedCpiSwap::from_legs(
+                m.terms(CpiSwapSide::PayFloating, principal, 1e18, 1e18),
+                vec![],
+                vec![],
+                CpiSwapPrincipalDates {
+                    cpi_observation: end,
+                    cpi_payment: end,
+                    ibor_payment: end,
+                },
+            )
+            .unwrap();
+            let mut reads = vec![];
+            let v = swap
+                .price(
+                    CpiSwapBase::Level(J::from_value(100.)),
+                    zero,
+                    zero,
+                    &rates,
+                    &hist,
+                    |month| {
+                        reads.push(month);
+                        Ok::<_, DatedCpiSwapError>(J::variable(100., 0))
+                    },
+                    &curve,
+                    &DayCounter::Act365Fixed,
+                    SwapValuationDates::at(as_of),
+                )
+                .unwrap();
+            close(v.npv.val, expected, 1e-13);
+            close(
+                v.npv.d1[0] / 1e16,
+                if known { 0. } else { 30. / 31. },
+                1e-14,
+            );
+            assert_eq!(reads, if known { vec![] } else { vec![mar] });
+        }
+    }
+}

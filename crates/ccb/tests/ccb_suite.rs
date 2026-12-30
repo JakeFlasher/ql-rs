@@ -1187,6 +1187,16 @@ fn make_whole_table_has_exact_knots_interpolation_and_domain_status() {
     assert_eq!(rule.additional_ratio(1.0).expect("knot"), 0.02);
     assert!((rule.additional_ratio(2.0).expect("interpolate") - 0.015).abs() < 1e-12);
     assert!(rule.additional_ratio(4.0).is_err());
+    let mut close = rule;
+    close.knots[1].remaining_years = 1_f64.next_up();
+    for policy in [
+        InterpolationPolicy::Linear,
+        InterpolationPolicy::Previous,
+        InterpolationPolicy::RejectBetweenKnots,
+    ] {
+        close.interpolation = policy;
+        assert_eq!(close.additional_ratio(1_f64.next_up()).unwrap(), 0.01);
+    }
 }
 
 #[test]
@@ -2068,6 +2078,170 @@ fn fixture_market(volatility: f64) -> ccb::ConvertibleMarketSnapshot {
 }
 
 #[test]
+fn structural_credit_calibration_preserves_balance_sheet_units() {
+    let calibrate = |unit| {
+        ccb::calibrate_structural_credit_bridge(&ccb::StructuralCreditBridgeSpec {
+            reference_date: Date::from_ymd(2025, 1, 1).unwrap(),
+            spot: 50.,
+            common_shares_outstanding: 1e8 * unit,
+            equity_volatility: 0.30,
+            debt_face_value: 3e9 * unit,
+            maturity_years: 5.,
+            risk_free_rate: 0.03,
+            recovery_rate: 0.40,
+            tenor_grid: vec![1., 3., 5., 7.],
+        })
+        .unwrap()
+    };
+    let base = calibrate(1.);
+    for unit in [1e-24, 1e-21, 1e200] {
+        let r = calibrate(unit);
+        close_1e12(r.implied_asset_value / unit, base.implied_asset_value);
+        close_1e12(r.implied_asset_volatility, base.implied_asset_volatility);
+        close_1e12(
+            r.merton_default_probability,
+            base.merton_default_probability,
+        );
+        close_1e11(
+            r.implied_jdcev_credit_elasticity,
+            base.implied_jdcev_credit_elasticity,
+        );
+    }
+}
+
+#[test]
+fn structural_credit_uses_equity_and_discounted_debt_bounds() {
+    let spec = ccb::StructuralCreditBridgeSpec {
+        reference_date: Date::from_ymd(2025, 1, 1).unwrap(),
+        spot: 1.,
+        common_shares_outstanding: 1.,
+        equity_volatility: 1e-8,
+        debt_face_value: 1e6,
+        maturity_years: 20.,
+        risk_free_rate: 0.05,
+        recovery_rate: 0.4,
+        tenor_grid: vec![1., 20.],
+    };
+    for debt in [1e-12, 1e6, 1e12] {
+        let r = ccb::calibrate_structural_credit_bridge(&ccb::StructuralCreditBridgeSpec {
+            debt_face_value: debt,
+            ..spec.clone()
+        })
+        .unwrap();
+        // At this volatility equity equals asset value less discounted debt,
+        // and the asset delta of equity is one to machine precision.
+        close_1e12(r.implied_asset_value, 1. + debt / std::f64::consts::E);
+        close_1e12(
+            r.implied_asset_value * r.implied_asset_volatility / spec.equity_volatility,
+            1.,
+        );
+    }
+
+    // At very high leverage A and discounted debt round together. The
+    // limiting distance z solves φ(z)/Φ(z) + z = 1/(σ_E sqrt(T)).
+    let r = ccb::calibrate_structural_credit_bridge(&ccb::StructuralCreditBridgeSpec {
+        equity_volatility: 0.5,
+        debt_face_value: 1e100,
+        maturity_years: 3.,
+        risk_free_rate: 0.,
+        ..spec
+    })
+    .unwrap();
+    close_1e12(r.merton_distance_to_default, 0.777_339_779_790_147_8);
+    close_1e12(
+        r.implied_asset_volatility * r.implied_asset_value,
+        0.639_778_209_409_114_9,
+    );
+    close_1e12(
+        r.black_cox_first_passage_default_probability,
+        2. * r.merton_default_probability,
+    );
+}
+
+#[test]
+fn structural_credit_preserves_rare_defaults_and_rare_survival() {
+    let spec = ccb::StructuralCreditBridgeSpec {
+        reference_date: Date::from_ymd(2025, 1, 1).unwrap(),
+        spot: 1.,
+        common_shares_outstanding: 1.,
+        equity_volatility: 0.1,
+        debt_face_value: 1.,
+        maturity_years: 1.,
+        risk_free_rate: 0.,
+        recovery_rate: 0.4,
+        tenor_grid: vec![0.5, 1.],
+    };
+    let r = ccb::calibrate_structural_credit_bridge(&spec).unwrap();
+    let p = r.black_cox_first_passage_default_probability;
+    assert!(p > 0. && p < f64::EPSILON);
+    close_1e12(r.implied_hazard_rate / p, 1.);
+    close_1e12(
+        0.5 * r.credit_curve.hazard_rates.iter().sum::<f64>() / p,
+        1.,
+    );
+    assert!(r.implied_jdcev_credit_elasticity < 0.);
+    let limit = ccb::calibrate_structural_credit_bridge(&ccb::StructuralCreditBridgeSpec {
+        equity_volatility: 1e-200,
+        ..spec.clone()
+    })
+    .unwrap();
+    assert_eq!(limit.black_cox_first_passage_default_probability, 0.);
+    assert_eq!(limit.implied_hazard_rate, 0.);
+
+    // Holding σ_E sqrt(T) fixed leaves elasticity unchanged, even if a
+    // bumped annualized hazard would overflow. The reported rate must fit.
+    let at = |t: f64| {
+        ccb::calibrate_structural_credit_bridge(&ccb::StructuralCreditBridgeSpec {
+            maturity_years: t,
+            equity_volatility: 0.5 / t.sqrt(),
+            ..spec.clone()
+        })
+    };
+    let base = at(1.).unwrap();
+    let min_time = base.implied_hazard_rate / f64::MAX;
+    let short = at(1.001 * min_time).unwrap();
+    assert!(short.implied_hazard_rate.is_finite());
+    close_1e11(
+        short.implied_jdcev_credit_elasticity,
+        base.implied_jdcev_credit_elasticity,
+    );
+    assert!(matches!(
+        at(0.999 * min_time),
+        Err(ccb::CbMarketError::InvalidMarketInput(_))
+    ));
+
+    // High-precision Merton inversion at log(A/K) = ±1e-9 and σ_A = 25%.
+    // The ±1% equity bumps cross the barrier on both sides.
+    for (spot, vol, p, hazard, elasticity) in [
+        (
+            0.099_476_449_110_487_56,
+            1.381_578_824_970_005_8,
+            1.,
+            -1e-12_f64.ln(),
+            -70.599_334_268_198_92,
+        ),
+        (
+            0.099_476_450_209_964_01,
+            1.381_578_820_421_503_2,
+            0.999_999_997_283_560_3,
+            19.723_943_746_915_23,
+            -70.599_368_108_904_94,
+        ),
+    ] {
+        let r = ccb::calibrate_structural_credit_bridge(&ccb::StructuralCreditBridgeSpec {
+            spot,
+            equity_volatility: vol,
+            ..spec.clone()
+        })
+        .unwrap();
+        close_1e12(r.black_cox_first_passage_default_probability, p);
+        assert!(r.black_cox_first_passage_default_probability >= r.merton_default_probability);
+        assert!((r.implied_hazard_rate - hazard).abs() < 2e-7);
+        close_1e11(r.implied_jdcev_credit_elasticity, elasticity);
+    }
+}
+
+#[test]
 fn generic_bridges_structural_credit_and_mandatory_class() {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::for_horizon(
@@ -2149,7 +2323,14 @@ fn generic_bridges_structural_credit_and_mandatory_class() {
     assert!(valuation_ql.parity.is_finite() && valuation_ql.parity > 0.0);
     assert!(greeks[0] > 0.0 && greeks[1] > 0.0 && greeks[3] < 0.0);
     assert!(greeks[4] > 0.0 && greeks[5] < 0.0);
-    let afv = ccb::to_ql_afv_convertible_spec(&contract, &market, None).expect("AFV lowering");
+    assert!(matches!(
+        ccb::to_ql_afv_convertible_spec(&contract, &market, None),
+        Err(ccb::CbPricingError::UnsupportedClause(_))
+    ));
+    let mut without_put = standard.clone();
+    without_put.holder_puts.clear();
+    let representable = resolve_at(without_put, &calendar, valuation);
+    let afv = ccb::to_ql_afv_convertible_spec(&representable, &market, None).expect("AFV lowering");
     let afv_value = ql_fixed_income::price_convertible_bond_afv_pde(&afv, 41, 64);
     assert!(afv_value.total_price.is_finite() && afv_value.total_price > 0.0);
     standard.instrument_class = InstrumentClass::MandatoryConversion;
@@ -2380,11 +2561,27 @@ fn heston_stochastic_vol_cb_adi_pde_matches_1d_limit_and_reports_vega_vanna() {
     };
     let flat = ccb::price_heston_stochastic_vol_cb(&contract, &market, &config).expect("flat");
     assert_eq!(flat.report.diagnostics.capability.mode, "heston-adi");
-    assert!((flat.report.total_price - flat.baseline_flat_vol_clean_price).abs() < 1e-12);
+    // One day of a 182-day period earning 0.50 cash per unit.
+    let accrued = 0.5 / 182.;
+    assert_abs_close(
+        flat.report.total_price - accrued,
+        flat.baseline_flat_vol_clean_price,
+        1e-12,
+    );
     config.vol_of_vol_xi = 0.30;
     let stochastic =
         ccb::price_heston_stochastic_vol_cb(&contract, &market, &config).expect("Heston");
     assert!(stochastic.stochastic_vol_adjustment.abs() > 1e-12);
+    assert_abs_close(
+        stochastic.stochastic_vol_adjustment,
+        stochastic.report.total_price - flat.report.total_price,
+        1e-12,
+    );
+    assert_abs_close(
+        stochastic.baseline_flat_vol_clean_price,
+        flat.baseline_flat_vol_clean_price,
+        1e-12,
+    );
     assert!(stochastic.vol_of_vol_vega.is_finite());
     assert!(stochastic.spot_vol_correlation_vanna.is_finite());
     config.spot_nodes = 10;
@@ -2724,6 +2921,26 @@ fn exchangeable_bond_pledge_coverage_and_maintenance_margin() {
         let expected = terminal + (2.0 * mu * b / 0.04).exp() * ql_math::norm_cdf((b + mu) / 0.2);
         assert!((v.first_passage_maintenance_breach_probability - expected).abs() < 1e-14);
     }
+    let tail = ExchangeablePledgeSpec {
+        risk_free_rate: 0.,
+        dividend_yield: 0.19995,
+        equity_volatility: 0.01,
+        ..make_spec(11. * 0.2_f64.exp())
+    };
+    let report = evaluate_exchangeable_bond_pledge_coverage(&tail).unwrap();
+    assert_abs_close(report.terminal_maintenance_breach_probability, 0.5, 1e-13);
+    assert_abs_close(
+        report.first_passage_maintenance_breach_probability,
+        0.5099673351883014,
+        1e-13,
+    );
+    let recovered = evaluate_exchangeable_bond_pledge_coverage(&ExchangeablePledgeSpec {
+        risk_free_rate: 0.5,
+        ..make_spec(10.)
+    })
+    .unwrap();
+    assert_eq!(recovered.first_passage_maintenance_breach_probability, 1.);
+    assert!(recovered.terminal_maintenance_breach_probability < 0.05);
 }
 
 #[test]
@@ -2845,6 +3062,27 @@ fn five_engine_conformance_and_trigger_audit_are_deterministic() {
     )
     .expect("cross-engine report");
     assert!(report.all_checks_passed, "{report:?}");
+    let control = price_two_factor_cb(
+        &contract,
+        &fixture_market(0.20),
+        &TwoFactorCbConfig {
+            rate_volatility: 0.,
+            credit_rate_beta: 0.,
+            equity_credit_correlation: 0.,
+            equity_rate_correlation: 0.,
+            ..CrossEngineConformanceConfig::default().two_factor_config
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        report.two_factor_1d_baseline_price,
+        control.report.total_price
+    );
+    assert_eq!(
+        report.deterministic_mean_price,
+        (report.tf_price + report.afv_price + report.ctmc_price + control.report.total_price)
+            * 0.25
+    );
     for (rule, history, probabilities) in [
         (
             TriggerRule {
@@ -2895,7 +3133,11 @@ fn correlated_xva_and_panel_adapters_are_deterministic() {
         ..TwoFactorCbConfig::default()
     };
     let zero = price_two_factor_cb(&contract, &market, &zero_config).expect("zero rate vol");
-    assert!((zero.report.total_price - zero.baseline_1d_clean_price).abs() <= 1e-10);
+    assert_abs_close(
+        zero.report.total_price - 0.5 / 182.,
+        zero.baseline_1d_clean_price,
+        1e-10,
+    );
     let correlated = price_two_factor_cb(
         &contract,
         &market,
@@ -2910,6 +3152,16 @@ fn correlated_xva_and_panel_adapters_are_deterministic() {
     )
     .expect("correlated price");
     assert!(correlated.stochastic_rate_credit_adjustment.abs() > 1e-12);
+    assert_abs_close(
+        correlated.stochastic_rate_credit_adjustment,
+        correlated.report.total_price - zero.report.total_price,
+        1e-12,
+    );
+    assert_abs_close(
+        correlated.baseline_1d_clean_price,
+        zero.baseline_1d_clean_price,
+        1e-12,
+    );
     assert!(correlated.rate_volatility_dv01.is_finite());
     assert!(correlated.correlation_sensitivity.is_finite());
     assert!(
@@ -5058,20 +5310,34 @@ fn same_date_exercise_uses_resolved_priority() {
     let mut spec = fixture_spec();
     spec.holder_puts[0].start_date = Date::from_ymd(2024, 10, 8).expect("date");
     spec.holder_puts[0].end_date = Date::from_ymd(2024, 10, 8).expect("date");
-    let contract = resolve_2024(spec, &calendar);
-    let result = price_tf_lattice(
-        &contract,
-        &fixture_market(0.2),
-        &TfLatticeConfig {
-            steps_per_year: 24,
-            max_steps: 200,
-            ..TfLatticeConfig::default()
-        },
-        &DiagnosticsRequest::default(),
-    )
-    .expect("same-date exercise");
-    assert!(result.total_price.is_finite());
-    assert!(result.issuer_call_probability >= result.holder_put_probability);
+    let market = fixture_market(0.2);
+    let config = TfLatticeConfig {
+        steps_per_year: 24,
+        max_steps: 200,
+        ..Default::default()
+    };
+    let price = |put, put_senior| {
+        let mut s = spec.clone();
+        s.holder_puts[0].price = put;
+        let mut contract = resolve_2024(s, &calendar);
+        if put_senior {
+            contract.event_book.conflict_policy.priority.swap(1, 2);
+        }
+        price_tf_lattice(&contract, &market, &config, &DiagnosticsRequest::default())
+            .expect("same-date exercise")
+    };
+    // A 101 floor below the 103 ceiling is exercisable under either order.
+    let low = price(101., false);
+    assert!(low.total_price.is_finite() && low.holder_put_probability > 0.);
+    assert_eq!(low.total_price, price(101., true).total_price);
+    // With crossed quotes the higher-ranked right controls the cash settlement.
+    let call = price(105., false);
+    let put = price(105., true);
+    assert!(call.issuer_call_probability > 0.);
+    assert_eq!(call.holder_put_probability, 0.);
+    assert!(put.holder_put_probability > 0.);
+    assert_eq!(put.issuer_call_probability, 0.);
+    assert!(put.total_price > call.total_price);
 }
 
 #[test]
@@ -6717,11 +6983,19 @@ fn official_holidays_and_session_validation_are_explicit() {
         )
         .is_err()
     );
-    let provisional = ChinaExchangeCalendar::for_horizon(
+    let released = ChinaExchangeCalendar::for_horizon(
         Venue::Sse,
         2027,
         2027,
         CalendarHorizonPolicy::ProvisionalWeekdayBeyondReleased { max_year: 2027 },
+    )
+    .expect("released");
+    assert_eq!(released.version.source, "released-embedded");
+    let provisional = ChinaExchangeCalendar::for_horizon(
+        Venue::Sse,
+        2028,
+        2028,
+        CalendarHorizonPolicy::ProvisionalWeekdayBeyondReleased { max_year: 2028 },
     )
     .expect("provisional");
     assert_eq!(
@@ -8712,6 +8986,27 @@ fn endogenous_dilution_market_context_bridge_and_exchange_placement_rules() {
     assert!(bridged.borrow_curve.is_some());
     assert!(bridged.credit_curve.is_some());
 
+    let from_spread = |spread, recovery, explicit| {
+        ConvertibleMarketSnapshot::from_market_context(
+            &context.clone().with_credit_spread("ABC", spread),
+            Venue::Sse,
+            Currency::Cny,
+            "ABC",
+            DiscountCurveId::UsdSofr,
+            explicit,
+            recovery,
+            &[],
+        )
+    };
+    for recovery in [0., 0.4, 0.999] {
+        let m = from_spread(0.01, recovery, None).unwrap();
+        assert!((m.hazard_rate(1.) * (1. - recovery) - 0.01).abs() <= 1e-16);
+    }
+    assert!(from_spread(0.01, 1., None).is_err());
+    assert!(from_spread(-0.01, 0.4, None).is_err());
+    let explicit = from_spread(0.01, 1., bridged.credit_curve.as_ref()).unwrap();
+    assert_eq!(explicit.credit_curve, bridged.credit_curve);
+
     let terms = |mode, treasury_shares| ccb::DilutionTerms {
         existing_shares: 100.0,
         total_issue_units: 5.0,
@@ -8951,6 +9246,65 @@ fn cross_currency_cb_valuation_and_zhang_feng_garch_mispricing_analytics() {
 }
 
 #[test]
+fn coco_cash_and_equity_legs_match_a_conditional_bridge_in_the_reflection_tail() {
+    use ccb::{CocoBondSpec, CocoLossAbsorptionMechanism::*, price_coco_de_spiegeleer_schoutens};
+    for (mechanism, pv, delta) in [
+        (
+            EquityConversion {
+                conversion_price: 95.,
+            },
+            97.09702432732037,
+            8.28466571,
+        ),
+        (
+            PrincipalWriteDown {
+                write_down_fraction: 0.4,
+            },
+            84.08642493783609,
+            18.30887868,
+        ),
+    ] {
+        let mut s = CocoBondSpec {
+            par_amount: 100.,
+            maturity_years: 1.,
+            spot: 100.,
+            trigger_spot: 100. * (-0.2_f64).exp(),
+            volatility: 0.01,
+            risk_free_rate: 0.,
+            dividend_yield: 0.19995,
+            coupon_schedule: vec![(0.95, 3.), (1., 4.)],
+            mechanism,
+        };
+        // Integrate exp(-2*x*y/variance) for positive end distance y, one otherwise.
+        // At one year, the reflected mass is exp(800) Phi(-40).
+        let r = price_coco_de_spiegeleer_schoutens(&s).unwrap();
+        assert_abs_close(
+            r.risk_neutral_trigger_probability,
+            0.5099673351883014,
+            1e-13,
+        );
+        assert_abs_close(
+            r.cancelled_coupons_pv,
+            3. * 0.15833743795955313 + 4. * 0.5099673351883014,
+            1e-11,
+        );
+        assert_abs_close(r.total_price, pv, 1e-11);
+        assert_abs_close(r.delta, delta, 1e-7);
+        let price = |spot| {
+            price_coco_de_spiegeleer_schoutens(&CocoBondSpec { spot, ..s.clone() })
+                .unwrap()
+                .total_price
+        };
+        assert_abs_close(r.delta, (price(100.0001) - price(99.9999)) / 0.0002, 1e-6);
+        s.trigger_spot = s.spot;
+        assert!(matches!(
+            price_coco_de_spiegeleer_schoutens(&s),
+            Err(ccb::CbPricingError::InvalidRequest(_))
+        ));
+    }
+}
+
+#[test]
 fn mandatory_decs_percs_coco_valuation_and_portfolio_hedge_optimizer() {
     use ccb::{
         CbPortfolioPositionSpec, CocoBondSpec, CocoLossAbsorptionMechanism,
@@ -9168,6 +9522,26 @@ fn mandatory_decs_percs_coco_valuation_and_portfolio_hedge_optimizer() {
     assert_eq!(hedge.position_hedges[1].executed_short_shares, 80.0);
     assert!(hedge.residual_index_contracts > 0.0);
     assert!(hedge.hedged_1d_var_99 < hedge.unhedged_1d_var_99);
+
+    // Both independent residuals and the common factor enter the daily norm.
+    let z = 2.326_347_874_040_840_8 / 252_f64.sqrt();
+    let gross = (5000_f64 * 0.3)
+        .hypot(4000. * 0.25)
+        .hypot((5000. * 1.1 + 4000. * 0.8) * 0.2);
+    for scale in [1., 1e-200, 1e200] {
+        let mut scaled = positions.clone();
+        for p in &mut scaled {
+            p.units *= scale;
+            p.max_shortable_shares *= scale;
+        }
+        let report = evaluate_cb_portfolio_risk_and_hedge(&scaled, 1e200, 1e150, 0.2).unwrap();
+        assert!((report.unhedged_1d_var_99 / scale - z * gross).abs() < 1e-10);
+        assert!((report.hedged_1d_var_99 / scale - z * 1500.).abs() < 1e-10);
+        assert!((report.residual_index_hedge_notional / scale + 5500.).abs() < 1e-10);
+        if scale == 1e200 {
+            assert!((report.residual_index_contracts * 1e150 - 5500.).abs() < 1e-10);
+        }
+    }
 }
 
 #[test]
@@ -10252,6 +10626,36 @@ fn cb_maturity_wall_and_downward_reset_conversion_facilitation() {
     let mut invalid = facilitated;
     invalid.remaining_years = 0.0;
     assert!(ccb::evaluate_cb_maturity_wall_and_conversion_facilitation(&invalid).is_err());
+    let tail = ccb::CbMaturityWallSpec {
+        remaining_years: 1.,
+        current_spot_price: 100.,
+        current_conversion_price: 100. * 0.2_f64.exp(),
+        statutory_reset_floor_price: 90.,
+        equity_volatility: 0.01,
+        risk_free_rate: 0.20005,
+        dividend_yield: 0.,
+        issuer_refinancing_spread: 0.,
+        ..facilitated
+    };
+    let wall = ccb::evaluate_cb_maturity_wall_and_conversion_facilitation(&tail).unwrap();
+    assert_eq!(wall.expected_reset_liquidity_savings_rmb, 0.);
+    assert_eq!(wall.post_reset_conversion_probability, 1.);
+    assert_abs_close(
+        wall.unreset_conversion_probability,
+        0.5099673351883014,
+        1e-13,
+    );
+    let tiny =
+        ccb::evaluate_cb_maturity_wall_and_conversion_facilitation(&ccb::CbMaturityWallSpec {
+            issuer_refinancing_spread: 1e-20,
+            ..tail
+        })
+        .unwrap();
+    assert_rel_close(
+        tiny.expected_reset_liquidity_savings_rmb / 1e-20,
+        wall.expected_cash_outflow_unreset_rmb * (-tail.risk_free_rate).exp(),
+        1e-13,
+    );
 }
 
 #[test]
@@ -10735,6 +11139,23 @@ fn put_window_first_passage_and_reset_game() {
     assert!(high_cash_report.first_passage_put_touch_probability > 0.0);
     assert!(high_cash_report.first_passage_put_touch_probability <= 1.0);
     assert!(!high_cash_report.is_bps_trapped_in_put_zone);
+    for (sigma, drift, hit) in [
+        (0.01, -0.2, 0.5099673351883014),
+        (0.1, 0.2, 0.000199402555784376),
+    ] {
+        let spec = ccb::CbPutWindowGameSpec {
+            remaining_maturity_years: 1.,
+            stock_volatility: sigma,
+            spot_price: high_cash.put_trigger_ratio
+                * high_cash.current_conversion_price
+                * 0.2_f64.exp(),
+            risk_free_rate: drift + 0.5 * sigma * sigma,
+            dividend_yield: 0.,
+            ..high_cash
+        };
+        let r = ccb::evaluate_cb_put_protection_window_and_reset_game(&spec).unwrap();
+        assert_abs_close(r.first_passage_put_touch_probability, hit, 1e-13);
+    }
 
     let trapped = ccb::CbPutWindowGameSpec {
         spot_price: 5.0,
@@ -11949,7 +12370,14 @@ fn cb_star_chinext_20pct_vs_main_board_10pct_regime_premium_decomposes_vol_uplif
     };
     let report = ccb::evaluate_cb_star_chinext_20pct_vs_main_board_10pct_regime_premium(&spec)
         .expect("board regime comparison report");
-    assert!(report.main_board_embedded_option_value_100 > 0.0);
+    close_1e12(
+        report.main_board_embedded_option_value_100,
+        26.025_803_766_901_53,
+    );
+    close_1e12(
+        report.star_chinext_embedded_option_value_100,
+        34.498_460_653_961_63,
+    );
     assert!(
         report.star_chinext_embedded_option_value_100 > report.main_board_embedded_option_value_100
     );
@@ -11984,6 +12412,38 @@ fn cb_star_chinext_20pct_vs_main_board_10pct_regime_premium_decomposes_vol_uplif
         )
         .is_err()
     );
+}
+
+#[test]
+fn board_options_retain_tiny_atm_time_value_and_bounded_deep_itm_prices() {
+    use ccb::evaluate_cb_star_chinext_20pct_vs_main_board_10pct_regime_premium as value;
+    let spec = ccb::CbBoardRegimeVolatilityComparisonSpec {
+        conversion_parity_100: 100.,
+        pure_bond_floor_100: 100.,
+        remaining_maturity_years: 1.,
+        risk_free_rate: 0.,
+        main_board_10pct_stock_volatility: 1e-18,
+        star_chinext_20pct_stock_volatility: 2e-18,
+        main_board_stock_limit_up_touch_probability: 0.,
+        main_board_limit_up_spillover_cb_extra_return_100: 0.,
+        investor_suitability_liquidity_haircut_100: 0.,
+    };
+    let r = value(&spec).unwrap();
+    // At the money the next term in the call price is cubic in volatility.
+    let unit = 100. / std::f64::consts::TAU.sqrt();
+    close_1e12(r.main_board_embedded_option_value_100 / 1e-18, unit);
+    close_1e12(r.star_chinext_embedded_option_value_100 / 2e-18, unit);
+    close_1e12(r.volatility_regime_option_uplift_100 / 1e-18, unit);
+    let r = value(&ccb::CbBoardRegimeVolatilityComparisonSpec {
+        conversion_parity_100: f64::MAX,
+        risk_free_rate: 0.1,
+        main_board_10pct_stock_volatility: 0.3,
+        star_chinext_20pct_stock_volatility: 0.6,
+        ..spec
+    })
+    .unwrap();
+    assert_eq!(r.main_board_embedded_option_value_100, f64::MAX);
+    assert_eq!(r.star_chinext_embedded_option_value_100, f64::MAX);
 }
 
 #[test]
@@ -12329,7 +12789,11 @@ fn cb_deep_otm_four_component_option_decomposition_isolates_reset_and_put_option
     };
     let report = ccb::evaluate_cb_deep_otm_four_component_option_decomposition(&spec)
         .expect("CB deep-OTM decomposition report");
-    assert!(report.unadjusted_deep_otm_call_value_100 >= 0.0);
+    close_1e12(
+        report.unadjusted_deep_otm_call_value_100,
+        6.695_385_889_892_941,
+    );
+    close_1e12(report.post_reset_atm_call_value_100, 27.475_689_346_592_09);
     assert!(report.post_reset_atm_call_value_100 > report.unadjusted_deep_otm_call_value_100);
     assert!(report.full_reset_option_uplift_100 > 0.0);
     assert!(report.expected_downward_reset_option_value_100 > 0.0);
@@ -13907,7 +14371,10 @@ fn cb_non_redemption_commitment_window_and_recount_game_quantifies_protected_put
     assert!((report.observed_conversion_premium_rate - 0.125).abs() < 1e-12);
     assert_eq!(report.effective_protected_trading_days, 135);
     assert!((report.effective_protected_years - 135.0 / 242.0).abs() < 1e-12);
-    assert!(report.protected_window_embedded_put_value_yuan > 0.0);
+    close_1e12(
+        report.protected_window_embedded_put_value_yuan,
+        0.147_832_329_147_498_53,
+    );
     assert_eq!(report.commitment_expiry_premium_compression_risk_yuan, 20.0);
     assert!(
         (report.theoretical_protected_cb_fair_value_yuan
@@ -14344,6 +14811,39 @@ fn cb_compound_instrument_accounting_bifurcation_and_amortization_splits_liabili
             > report.initial_allocated_liability_component_yuan
     );
     assert!(report.conversion_at_year_one_capital_reserve_accretion_yuan > 0.0);
+    // These are annual cash amounts. The stated redemption already includes
+    // year six's coupon, so the issuer owes exactly 112 at that point.
+    for fee in [0., 0.02, 0.05] {
+        let v = ccb::evaluate_cb_compound_instrument_accounting_bifurcation_and_amortization(
+            &ccb::CbCompoundInstrumentAccountingBifurcationSpec {
+                underwriting_and_issuance_fee_rate: fee,
+                ..spec
+            },
+        )
+        .unwrap();
+        let initial = v.initial_allocated_liability_component_yuan;
+        let rate = v.first_year_effective_interest_expense_yuan / initial;
+        let mut carrying = v.year_one_ending_carrying_liability_yuan;
+        for coupon in &spec.step_up_annual_coupons_yuan[1..5] {
+            carrying = carrying * (1. + rate) - coupon;
+        }
+        let terminal = carrying * (1. + rate);
+        assert!(
+            (terminal - 112.).abs() < 1e-10,
+            "fee {fee}, terminal {terminal}"
+        );
+        assert!(
+            (initial + v.initial_allocated_other_equity_instrument_yuan
+                - v.net_issue_proceeds_yuan)
+                .abs()
+                < 1e-12
+        );
+        if fee == 0. {
+            assert!((rate - spec.comparable_straight_bond_discount_rate_annual).abs() < 1e-15);
+        } else {
+            assert!(rate > spec.comparable_straight_bond_discount_rate_annual);
+        }
+    }
     assert!(
         ccb::evaluate_cb_compound_instrument_accounting_bifurcation_and_amortization(
             &ccb::CbCompoundInstrumentAccountingBifurcationSpec {
@@ -33112,10 +33612,14 @@ fn cb_interim_dividend_frequency_increase_and_cumulative_reset_velocity_regimes(
         scheduled_sub_dividends_per_share: vec![f64::MAX; 3],
         ..spec.clone()
     });
-    invalid(Spec {
+    let large = evaluate(&Spec {
         initial_conversion_price: f64::MAX,
         ..spec.clone()
-    });
+    })
+    .unwrap();
+    assert_eq!(large.multi_frequency_final_conversion_price, f64::MAX);
+    assert_eq!(large.single_annual_lump_sum_conversion_price, f64::MAX);
+    assert!(outputs(large).iter().all(|v| v.is_finite()));
     invalid(Spec {
         face_value: f64::MAX,
         stock_price: f64::MAX,
@@ -40027,16 +40531,23 @@ fn cb_private_fund_nav_stop_loss_deleveraging_spiral_and_finite_report_guards() 
     close_2e12(normal.mean_deviation, 0.01875);
     close_2e12(normal.latest_deviation, 0.005);
     assert!(normal.half_life_days.unwrap().is_finite());
-    for (model, market) in [
-        (vec![f64::MAX, 100.0], vec![f64::MIN_POSITIVE, 100.0]),
-        (vec![1e200, 1.0, 2.0], vec![1.0; 3]),
-        (vec![1e308, 1e308], vec![1.0; 2]),
-    ] {
-        assert!(matches!(
-            mispricing(&model, &market, 2.0),
-            Err(ccb::CbPricingError::NonFiniteResult)
-        ));
-    }
+    assert!(matches!(
+        mispricing(&[f64::MAX, 100.0], &[f64::MIN_POSITIVE, 100.0], 2.0),
+        Err(ccb::CbPricingError::NonFiniteResult)
+    ));
+    // Normalizing [1e200 - 1, 0, 1] by 1e200 gives [1, 0, 0] to binary64 precision.
+    let large = mispricing(&[1e200, 1.0, 2.0], &[1.0; 3], 2.0).unwrap();
+    close_2e12(large.mean_deviation / 1e200, 1.0 / 3.0);
+    close_2e12(large.std_deviation / 1e200, 1.0 / 3.0_f64.sqrt());
+    close_2e12(large.z_score, -1.0 / 3.0_f64.sqrt());
+    assert_eq!(large.latest_deviation, 1.0);
+    assert_eq!(large.half_life_days, None);
+    let same = mispricing(&[1e308, 1e308], &[1.0; 2], 2.0).unwrap();
+    assert_eq!(same.mean_deviation, 1e308);
+    assert_eq!(same.latest_deviation, 1e308);
+    assert_eq!(same.std_deviation, 0.0);
+    assert_eq!(same.z_score, 0.0);
+    assert_eq!(same.half_life_days, None);
     let cage = ccb::CbPriceCageAndSuitabilitySpec {
         reference_price: 100.0,
         previous_close_price: 100.0,
@@ -41590,7 +42101,7 @@ fn cb_stock_distribution_rounding_tax_shield_and_context_bridges() {
             assert_eq!(v.ex_date_parity_jump_from_rounding_per_100 > 0.0, favorable);
         }
     }
-    // The prescribed epsilon resolves binary representations of exact half cents.
+    // The exact decimal tie rounds up. Its predecessor remains below the tie.
     for price in [3.01_f64.next_down(), 3.01, 3.01_f64.next_up()] {
         assert_eq!(
             evaluate(&Spec {
@@ -41600,7 +42111,7 @@ fn cb_stock_distribution_rounding_tax_shield_and_context_bridges() {
             })
             .unwrap()
             .prospectus_rounded_post_ex_conversion_price_yuan,
-            1.51
+            if price < 3.01 { 1.50 } else { 1.51 }
         );
     }
     let floor = evaluate(&Spec {
@@ -42496,10 +43007,10 @@ fn cb_treasury_conversion_source_accounting_cliff_and_proprietary_context() {
         20.0,
         1000.0,
         1040.0,
-        1.0,
+        1000.0 / 980.0,
         1000.0 / 1040.0,
-        400.0,
-        10_000.0 * (0.3 - 300.0 / 1040.0),
+        10_000.0 * (1040.0 / 980.0 - 1.0),
+        10_000.0 * (300.0 / 980.0 - 300.0 / 1040.0),
         100.0,
     ]) {
         close_2e12(a, b);
@@ -54768,8 +55279,18 @@ fn cb_fractional_cash_in_lieu_batch_friction_and_validated_reset_contexts() {
         round_trip(s);
         round_trip(&r);
         let raw = 1000.0 * s.cb_lots_to_convert as f64 / s.effective_conversion_price_yuan;
-        let whole = raw.floor() as usize;
-        let frac = raw.fract();
+        // These fixtures have whole-yuan strikes. Use the independent
+        // integer cash remainder before converting it to fractional shares.
+        let strike = s.effective_conversion_price_yuan as i128;
+        assert_eq!(strike as f64, s.effective_conversion_price_yuan);
+        let entitlement = |lots: usize| {
+            let par = 1000 * lots as i128;
+            (
+                (par / strike) as usize,
+                (par % strike) as f64 / strike as f64,
+            )
+        };
+        let (whole, frac) = entitlement(s.cb_lots_to_convert);
         let gross = whole as f64 * s.stock_spot_price_yuan;
         let drag = (whole % 100) as f64
             * s.stock_spot_price_yuan
@@ -54795,35 +55316,33 @@ fn cb_fractional_cash_in_lieu_batch_friction_and_validated_reset_contexts() {
             (gross + frac * s.effective_conversion_price_yuan - drag)
                 / (10.0 * s.cb_lots_to_convert as f64),
         );
-        let friction = |n: usize| {
-            let raw = 1000.0 * n as f64 / s.effective_conversion_price_yuan;
-            let shares = raw.floor() as usize;
-            let gain = raw.fract() * (s.stock_spot_price_yuan - s.effective_conversion_price_yuan);
-            let fee = s.min_commission_floor_yuan.max(
-                shares as f64 * s.stock_spot_price_yuan * (s.standard_equity_sell_fee_bps * 1e-4),
-            );
-            let drag = (shares % 100) as f64
-                * s.stock_spot_price_yuan
-                * (s.odd_lot_liquidation_slippage_bps * 1e-4)
-                + fee;
-            (gain.max(0.0) + drag) / (10.0 * n as f64)
+        // Strike times loss in 1/10000 yuan, before dividing by batch size.
+        let cost = |n: usize| {
+            let par = 1000 * n as i128;
+            let shares = par / strike;
+            let spot = s.stock_spot_price_yuan as i128;
+            let gain = (par % strike) * (spot - strike).max(0);
+            let fee = (s.min_commission_floor_yuan as i128 * 10_000)
+                .max(shares * spot * s.standard_equity_sell_fee_bps as i128);
+            let slip = (shares % 100) * spot * s.odd_lot_liquidation_slippage_bps as i128;
+            gain * 10_000 + (slip + fee) * strike
         };
         let best = r.optimal_batch_conversion_lots;
         assert!((1..=s.max_batch_search_lots).contains(&best));
+        let gap = |n: usize| cost(n) * best as i128 - cost(best) * n as i128;
         for n in 1..=s.max_batch_search_lots {
             if n < best {
-                assert!(
-                    friction(best) < friction(n),
-                    "tie must select the smaller batch: {n}, {best}"
-                );
+                assert!(gap(n) > 0, "tie must select the smaller batch: {n}, {best}");
             } else {
-                assert!(friction(best) <= friction(n));
+                assert!(gap(n) >= 0);
             }
         }
+        let current = s.cb_lots_to_convert;
         close_5e12(
             r.friction_saved_by_optimal_batch_bps,
-            (friction(s.cb_lots_to_convert) - friction(best)).max(0.0) / s.cb_dirty_price_per_100
-                * 10_000.0,
+            gap(current).max(0) as f64
+                / (10 * strike * current as i128 * best as i128) as f64
+                / s.cb_dirty_price_per_100,
         );
         r
     };
@@ -59265,13 +59784,12 @@ fn adversarial_ift_mandatory_principal_scaling_and_terminal_active_set() {
             assert_eq!(report.pde_result.bond_floor, 0.0);
         }
     }
-    // The primal DECS contract floors strike denominators, even for positive
-    // sub-picocurrency strikes; the tangent model must use the same floor.
+    // The two wings use their own contractual strikes in every share unit.
     let terms = MandatoryConversionTerms::Decs {
         lower_conversion_price: 1e-13,
         upper_conversion_price: 2e-13,
     };
-    for spot in [5e-14, 3e-13] {
+    for (spot, strike) in [(5e-14, 1e-13), (3e-13, 2e-13)] {
         market.spot = spot;
         market.equity_surface.as_mut().unwrap().spot = spot;
         let config = AfvPdeConfig {
@@ -59285,7 +59803,7 @@ fn adversarial_ift_mandatory_principal_scaling_and_terminal_active_set() {
             ccb::price_afv_pde_with_ift_greeks(&contract, &market, &config, &diagnostics).unwrap();
         let expected = terms.mandatory_payoff(70.0, 10.0, spot, None);
         assert!((result.pde_result.total_price - expected).abs() < 1e-10);
-        assert!((result.delta / (70.0 / 1e-12) - 1.0).abs() < 1e-12);
+        assert!((result.delta / (70.0 / strike) - 1.0).abs() < 1e-12);
     }
     let mut spec = hand_spec();
     spec.conversion.window_start = spec.maturity_date;

@@ -1,3 +1,6 @@
+use crate::apo_moments::{
+    RelativeVariance, match_lognormal, quoted_vols, term_covariance, weight_total,
+};
 use ql_ad::Real;
 use ql_instruments::OptionType;
 use ql_math::norm_cdf;
@@ -27,88 +30,136 @@ pub struct EydelandWolyniecRampOutageVtaReport<T: Real = f64> {
     pub reliability_derated_vta_npv: T,
     pub forced_outage_penalty_cost: T,
     pub ramp_and_startup_constrained_vta_npv: T,
+    /// Difference between optimized values with and without reserve revenue.
     pub ancillary_spinning_reserve_uplift: T,
+    /// Part-load dispatches on the forward-price path under the optimal policy.
     pub optimal_part_load_reserve_periods: usize,
 }
+fn normal_call<T: Real>(margin: T, sd: T) -> T {
+    ql_vol::bachelier_price(margin, T::zero(), sd, T::one(), T::one(), true)
+}
+
+// Expected maximum of off, part + fraction*sd*Z and full + sd*Z. If
+// part is above the off/full intersection, both slope changes matter.
+fn dispatch_value<T: Real>(off: T, part: T, full: T, fraction: T, sd: T) -> T {
+    if sd.val() == 0. && !sd.has_nonzero_derivative_lanes() {
+        return off.max_val(part).max_val(full);
+    }
+    if (part - off).val() >= fraction.val() * (full - off).val() {
+        off + normal_call(part - off, fraction * sd)
+            + normal_call(full - part, (T::one() - fraction) * sd)
+    } else {
+        off + normal_call(full - off, sd)
+    }
+}
+
+// Two-state availability from an initially operating plant or line.
+// Scale before adding transition rates and retain the smaller probability.
+fn availability_curve<T: Real>(failure: T, repair: T) -> (T, impl Fn(T) -> (T, T)) {
+    let (l, m) = (failure.max_val(T::zero()), repair.max_val(T::zero()));
+    let scale = l.val().max(m.val()).max(1.);
+    let (x, y) = (l / scale, m / scale);
+    let sum = x + y;
+    let (steady, down) = if sum.val() == 0. {
+        (T::one(), T::zero())
+    } else {
+        (y / sum, x / sum)
+    };
+    (steady, move |t| {
+        let exponent = -sum * (t * scale);
+        let lost = -down * exponent.exp_m1();
+        let up = if lost.val() < 0.5 {
+            T::one() - lost
+        } else {
+            steady + down * exponent.exp()
+        };
+        (up, lost)
+    })
+}
+
+/// Dispatch after observing each block's normal power shock. Blocks are
+/// independent. A common shock drives both heat-rate margins. Availability
+/// derates generation and optional reserve revenue, with startup and ramp
+/// charges per MW. An initially available unit with no transitions stays up.
 pub fn evaluate_eydeland_wolyniec_ramp_outage_virtual_tolling<T: Real>(
     s: &EydelandWolyniecRampOutageVtaSpec<T>,
 ) -> EydelandWolyniecRampOutageVtaReport<T> {
-    let lam = s.outage_failure_rate_lambda.max_val(T::from_f64(1e-8));
-    let mu = s.outage_repair_rate_mu.max_val(T::from_f64(1e-8));
-    let lam_plus_mu = lam + mu;
-    let lam_ratio = lam / lam_plus_mu;
-    let avail = mu / lam_plus_mu;
+    let (availability, at_time) =
+        availability_curve(s.outage_failure_rate_lambda, s.outage_repair_rate_mu);
     let n = s.power_forwards.len().min(s.gas_forwards.len());
     let mwh = s.capacity_mw * s.block_hours;
-    let f_min = s
+    let fraction = s
         .min_stable_load_fraction
         .max_val(T::zero())
         .min_val(T::one());
-    let one_minus_f_min = T::one() - f_min;
     let start_cap = s.startup_cost * s.capacity_mw;
     let ramp_cap = s.fast_ramp_penalty_cost * s.capacity_mw;
-    let mut friction = T::zero();
-    let mut derated = T::zero();
-    let mut reserve = T::zero();
-    let mut opt = 0usize;
-    let mut v_dp = [T::zero(); 3];
+    let (mut friction, mut derated, mut penalty) = (T::zero(), T::zero(), T::zero());
+    let (mut value, mut no_reserve) = ([T::zero(); 3], [T::zero(); 3]);
+    let mut part_count = [0; 3];
     for i in (0..n).rev() {
         let t = s
             .dispatch_times
             .get(i)
             .copied()
             .unwrap_or_else(|| T::from_f64((i + 1) as f64 * 0.25))
-            .max_val(T::from_f64(1e-8));
-        let p_avail_t = avail + lam_ratio * (-lam_plus_mu * t).exp();
+            .max_val(T::zero());
+        let (up, lost) = at_time(t);
         let df = (-s.risk_free_rate * t).exp();
-        let mwh_avail_df = mwh * p_avail_t * df;
-        let s_full =
-            s.power_forwards[i] - s.gas_forwards[i] * s.full_load_heat_rate - s.vom_cost_per_mwh;
-        let sig_t = (s.spread_volatility.abs() * s.power_forwards[i].abs() * t.sqrt())
-            .max_val(T::from_f64(1e-6));
-        let d_full = s_full / sig_t;
-        let call_full = s_full * d_full.norm_cdf() + sig_t * d_full.norm_pdf();
-        friction += call_full * mwh * df;
-        derated += call_full * mwh_avail_df;
-        let s_part =
-            s.power_forwards[i] - s.gas_forwards[i] * s.part_load_heat_rate - s.vom_cost_per_mwh;
-        let d_part = s_part / sig_t;
-        let call_part = s_part * d_part.norm_cdf() + sig_t * d_part.norm_pdf();
-        let res_price = s
+        let block = mwh * df;
+        let available = up * block;
+        let margin = |heat| s.power_forwards[i] - s.gas_forwards[i] * heat - s.vom_cost_per_mwh;
+        let sd = if t.val() > 0. {
+            s.spread_volatility.abs() * s.power_forwards[i].abs() * t.sqrt()
+        } else {
+            T::zero()
+        };
+        let full = margin(s.full_load_heat_rate);
+        let part = fraction * margin(s.part_load_heat_rate);
+        let option = normal_call(full, sd);
+        friction += option * block;
+        derated += option * available;
+        penalty += option * block * lost;
+        let reserve = s
             .spinning_reserve_prices
             .get(i)
             .copied()
-            .unwrap_or_else(T::zero);
-        let uplift_i = res_price * mwh_avail_df * one_minus_f_min;
-        reserve += uplift_i;
-        let pay_part = (f_min * call_part + one_minus_f_min * res_price) * mwh_avail_df;
-        let pay_full = call_full * mwh_avail_df;
-        if pay_part.val() >= pay_full.val() {
-            opt += 1;
-        }
-        let c_start = start_cap * df;
-        let c_ramp = ramp_cap * df;
-        let next_0 = v_dp[0]
-            .max_val(pay_part - c_start + v_dp[1])
-            .max_val(pay_full - c_start - c_ramp + v_dp[2]);
-        let next_1 = v_dp[0]
-            .max_val(pay_part + v_dp[1])
-            .max_val(pay_full - c_ramp + v_dp[2]);
-        let next_2 = v_dp[0]
-            .max_val(pay_part + v_dp[1])
-            .max_val(pay_full + v_dp[2]);
-        v_dp = [next_0, next_1, next_2];
+            .unwrap_or_else(T::zero)
+            .max_val(T::zero())
+            * (T::one() - fraction);
+        let start = start_cap * df;
+        let ramp = ramp_cap * df;
+        let advance = |future: [T; 3], uplift: T| {
+            let mut action = [0; 3];
+            let out = core::array::from_fn(|state| {
+                let setup = if state == 0 { start } else { T::zero() };
+                let jump = if state == 2 { T::zero() } else { ramp };
+                let off = future[0];
+                let mid = (part + uplift) * available - setup + future[1];
+                let high = full * available - setup - jump + future[2];
+                if mid.val() > off.val() {
+                    action[state] = 1;
+                }
+                if high.val() > off.val().max(mid.val()) {
+                    action[state] = 2;
+                }
+                dispatch_value(off, mid, high, fraction, sd * available)
+            });
+            (out, action)
+        };
+        let (current, actions) = advance(value, reserve);
+        part_count = actions.map(|a| part_count[a] + usize::from(a == 1 && fraction.val() < 1.));
+        value = current;
+        no_reserve = advance(no_reserve, T::zero()).0;
     }
-    let penalty = (friction - derated).max_val(T::zero());
-    let constrained = v_dp[0].min_val(derated + reserve);
     EydelandWolyniecRampOutageVtaReport {
-        steady_state_availability: avail,
+        steady_state_availability: availability,
         frictionless_spark_spread_npv: friction,
-        reliability_derated_vta_npv: derated.min_val(friction),
+        reliability_derated_vta_npv: derated,
         forced_outage_penalty_cost: penalty,
-        ramp_and_startup_constrained_vta_npv: constrained,
-        ancillary_spinning_reserve_uplift: reserve.max_val(T::zero()),
-        optimal_part_load_reserve_periods: opt,
+        ramp_and_startup_constrained_vta_npv: value[0],
+        ancillary_spinning_reserve_uplift: (value[0] - no_reserve[0]).max_val(T::zero()),
+        optimal_part_load_reserve_periods: part_count[0],
     }
 }
 
@@ -141,89 +192,87 @@ pub struct AidCarmonaStructuralElectricityStackReport<T: Real = f64> {
     pub structural_power_call_price: T,
     pub battery_storage_peak_shaving_value: T,
 }
+fn exercise_probability<T: Real>([x, y]: [T; 2], [sx, sy]: [T; 2], rho: T, k: T) -> T {
+    if sx.val() == 0. && sy.val() == 0. {
+        return if spread_gap(x, y, k).val() > 0. {
+            T::one()
+        } else {
+            T::zero()
+        };
+    }
+    if k.val() == 0. && !k.has_nonzero_derivative_lanes() {
+        let sd = ql_math::correlated_difference_std_dev(sx, sy, rho);
+        if x.val() <= 0. || y.val() <= 0. || sd.val() == 0. {
+            return if x.val() > y.val() {
+                T::one()
+            } else {
+                T::zero()
+            };
+        }
+        let m = ql_math::scaled_math::log_ratio(x, y) + (sy - sx) * (sy + sx) * 0.5;
+        return (m / sd).norm_cdf();
+    }
+    // A unit strike bump integrates the exercise indicator using the same
+    // conditional distribution as the call.
+    let c = ql_ad::Jet1::<T>::constant;
+    -crate::apo_spread_and_swaption::conditional_spread_call(
+        [c(x), c(y)],
+        [c(sx), c(sy)],
+        c(rho),
+        ql_ad::Jet1::variable(k),
+    )
+    .dv
+}
+
+/// An exponential gas stack minus a curtailment term, driven by Gaussian
+/// residual load and lognormal gas. The supplied gas forward is its mean.
 pub fn price_aid_carmona_structural_electricity_stack<T: Real>(
     s: &AidCarmonaStructuralElectricityStackSpec<T>,
 ) -> AidCarmonaStructuralElectricityStackReport<T> {
-    let t = s.expiry.max_val(T::from_f64(1e-8));
+    let t = s.expiry.max_val(T::zero());
+    let root = if t.val() > 0. { t.sqrt() } else { T::zero() };
     let mu = s.expected_load_mw - s.expected_renewable_gen_mw;
-    let cap = s.total_capacity_mw.max_val(T::from_f64(1e-8));
+    let cap = s.total_capacity_mw;
     let a = s.stack_convexity_alpha;
-    let sqrt_t = t.sqrt();
-    let res_vol_sqrt_t = s.residual_load_vol_mw * sqrt_t;
-    let gas_vol_rho_sqrt_t = s.load_gas_correlation * s.gas_vol * sqrt_t;
-    let gas_drift = -T::from_f64(0.5)
-        * s.load_gas_correlation
-        * s.load_gas_correlation
-        * s.gas_vol
-        * s.gas_vol
-        * t;
-    let stack_var_half = T::from_f64(0.5)
-        * (T::one() - s.load_gas_correlation * s.load_gas_correlation)
-        * s.gas_vol
-        * s.gas_vol
-        * t;
-    let nodes = [
-        -5.500901664683527,
-        -4.271825816826805,
-        -3.223710617604538,
-        -2.259464451065009,
-        -1.340375197151619,
-        -0.444403001944095,
-        0.444403001944095,
-        1.340375197151619,
-        2.259464451065009,
-        3.223710617604538,
-        4.271825816826805,
-        5.500901664683527,
-    ];
-    let weights = [
-        0.000000150020168,
-        0.000048371849368,
-        0.002203380678428,
-        0.029116687757654,
-        0.146967049290049,
-        0.321664362705152,
-        0.321664362705152,
-        0.146967049290049,
-        0.029116687757654,
-        0.002203380678428,
-        0.000048371849368,
-        0.000000150020168,
-    ];
-    let mut call_sum = T::zero();
-    let mut fwd = T::zero();
-    let mut pnodes = [(T::zero(), T::zero()); 12];
-    for i in 0..12 {
-        let z = T::from_f64(nodes[i]);
-        let w = T::from_f64(weights[i]);
-        let load = mu + res_vol_sqrt_t * z;
-        let gas_cond = s.gas_forward * (gas_vol_rho_sqrt_t * z + gas_drift).exp();
-        let pnode = s.base_heat_rate
-            * gas_cond
-            * (a * (load - s.baseline_capacity_anchor_mw) / cap + stack_var_half).exp()
-            - s.negative_price_floor_depth * (-s.curtailment_beta * load / cap).exp();
-        fwd += w * pnode;
-        let diff = pnode - s.power_option_strike;
-        call_sum += w * T::from_f64(0.5) * (diff + (diff * diff + T::from_f64(1e-8)).sqrt());
-        pnodes[i] = (w, pnode);
-    }
-    let det =
-        s.base_heat_rate * s.gas_forward * (a * (mu - s.baseline_capacity_anchor_mw) / cap).exp()
-            - s.negative_price_floor_depth * (-s.curtailment_beta * mu / cap).exp();
-    let mut varp = T::zero();
-    for (w, pn) in &pnodes {
-        varp += *w * (*pn - fwd) * (*pn - fwd);
-    }
-    let sig = varp.max_val(T::from_f64(1e-4)).sqrt();
-    let neg = (-fwd / sig).norm_cdf();
-    let scarcity = ((fwd - s.spike_threshold_price) / sig).norm_cdf();
+    let b = s.curtailment_beta;
+    let r = s.load_gas_correlation;
+    let gas = s.gas_vol * root;
+    let load = s.residual_load_vol_mw * root / cap;
+    let u = a * load;
+    let v = -b * load;
+    let base =
+        s.base_heat_rate * s.gas_forward * (a * (mu - s.baseline_capacity_anchor_mw) / cap).exp();
+    let floor = s.negative_price_floor_depth * (-b * mu / cap).exp();
+    let det = base - floor;
+    // The gas martingale correction cancels the gas variance. The
+    // load/gas covariance remains in the expected stack price.
+    let x = base * (u * (u * 0.5 + r * gas)).exp();
+    let y = floor * (v * v * 0.5).exp();
+    let fwd = x - y;
+    let sx = ql_math::correlated_difference_std_dev(gas, -u, r);
+    let sy = if y.val() == 0. { T::zero() } else { v.abs() };
+    let rho = if sx.val() > 0. && sy.val() > 0. {
+        ((u + r * gas) * v.val().signum() / sx)
+            .max_val(T::from_f64(-1.))
+            .min_val(T::one())
+    } else {
+        T::zero()
+    };
+    let call = crate::apo_spread_and_swaption::conditional_spread_call(
+        [x, y],
+        [sx, sy],
+        rho,
+        s.power_option_strike,
+    );
+    let neg = exercise_probability([y, x], [sy, sx], rho, T::zero());
+    let scarcity = exercise_probability([x, y], [sx, sy], rho, s.spike_threshold_price);
     AidCarmonaStructuralElectricityStackReport {
         structural_power_forward: fwd,
         deterministic_merit_order_price: det,
         scarcity_spike_convexity_premium: (fwd - det).max_val(T::zero()),
         negative_price_probability: neg,
         scarcity_spike_probability: scarcity,
-        structural_power_call_price: (-s.risk_free_rate * t).exp() * call_sum,
+        structural_power_call_price: (-s.risk_free_rate * t).exp() * call,
         battery_storage_peak_shaving_value: (neg
             * (s.power_option_strike - det).max_val(T::zero())
             + scarcity * (s.spike_threshold_price - det).max_val(T::zero()))
@@ -269,120 +318,198 @@ pub struct BurgerMultiFuelTollingValuation<T: Real = f64> {
     pub startup_friction_cost: T,
     pub implied_gas_vs_coal_switching_carbon_price: T,
 }
+// Signed shock loadings. Contract all covariance terms together so
+// rounding the three large squares cannot erase a small net exposure.
+fn three_factor_sd<T: Real>([x, y, z]: [T; 3], [xy, xz, yz]: [T; 3]) -> T {
+    let largest = x.val().abs().max(y.val().abs()).max(z.val().abs());
+    if largest == 0. {
+        return T::zero();
+    }
+    let scale = if (1e-100..1e100).contains(&largest) {
+        1.
+    } else {
+        largest
+    };
+    let (x, y, z) = (x / scale, y / scale, z / scale);
+    let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+    let variance = T::sum_products(&[
+        (one, [x, x, T::one()]),
+        (one, [y, y, T::one()]),
+        (one, [z, z, T::one()]),
+        (one * 2., [xy, x, y]),
+        (one * 2., [xz, x, z]),
+        (one * 2., [yz, y, z]),
+    ]);
+    if variance.val() <= 0. {
+        T::zero()
+    } else {
+        variance.sqrt() * scale
+    }
+}
+
+// E[X 1{X>0, X>Y}] from the first moment of a truncated bivariate
+// normal. The two boundary terms come from Gaussian integration by parts.
+fn winning_margin<T: Real>(x: T, sx: T, y: T, sy: T, sd: T) -> T {
+    let a = x / sx;
+    let d = (x - y) / sd;
+    let correlation = |sx: T, sy: T| {
+        let (long, short) = if sx.val() > sd.val() {
+            (sx, sd)
+        } else {
+            (sd, sx)
+        };
+        let scale = long.val();
+        let gap = (long - sy) / scale;
+        let (u, v, w) = (long / scale, sy / scale, short / scale);
+        (gap * (u + v) + w * w) / (u * w * 2.)
+    };
+    if sx.val() > 2. * sy.val() {
+        // If Y is tiny then Corr(X,X−Y) rounds to one. The conditional
+        // standard deviation of X on X=Y is identical to that of Y.
+        let other = correlation(sy, sx);
+        if other.val().abs() < 1. {
+            let h = (sy / sx) * ((T::one() - other) * (T::one() + other)).sqrt();
+            if h.val() > 0. && a.val().is_finite() && d.val().is_finite() {
+                let rho = (T::one() - h * h).sqrt();
+                let joint = ql_math::scaled_bivariate_normal_cdf(T::zero(), a, d, rho, h.val());
+                let gap = (a - d) / h;
+                let shift = h / (T::one() + rho);
+                return x * joint
+                    + sx * (a.norm_pdf() * (a * shift - gap).norm_cdf()
+                        + rho * d.norm_pdf() * (d * shift + gap).norm_cdf());
+            }
+        }
+        let bound = a.min_val(d);
+        return x * bound.norm_cdf() + sx * bound.norm_pdf();
+    }
+    let rho = correlation(sx, sy);
+    if rho.val() >= 1. {
+        let bound = a.min_val(d);
+        return x * bound.norm_cdf() + sx * bound.norm_pdf();
+    }
+    if rho.val() <= -1. {
+        if a.val() <= -d.val() {
+            return T::zero();
+        }
+        return x * (a.norm_cdf() - (-d).norm_cdf()) + sx * (a.norm_pdf() - d.norm_pdf());
+    }
+    let residual = ((T::one() - rho) * (T::one() + rho)).sqrt();
+    x * ql_math::bivariate_normal_cdf(a, d, rho)
+        + sx * (a.norm_pdf() * ((d - rho * a) / residual).norm_cdf()
+            + rho * d.norm_pdf() * ((a - rho * d) / residual).norm_cdf())
+}
+
+fn selected_margin<T: Real>(x: T, sx: T, y: T, sy: T, sd: T) -> T {
+    if sx.val() == 0. {
+        let floor = x.max_val(T::zero());
+        return floor + normal_call(y - floor, sy);
+    }
+    if sy.val() == 0. {
+        let floor = y.max_val(T::zero());
+        return floor + normal_call(x - floor, sx);
+    }
+    if sd.val() == 0. {
+        return if x.val() >= y.val() {
+            normal_call(x, sx)
+        } else {
+            normal_call(y, sy)
+        };
+    }
+    winning_margin(x, sx, y, sy, sd) + winning_margin(y, sy, x, sx, sd)
+}
+
+/// Observe both normal fuel margins before choosing a fuel, loading or
+/// shutdown. Blocks are independent, and startup is a fixed cash cost.
+/// Part load scales the signed margin by its original effective fraction.
+/// The carbon crossover is NaN when the two emission factors coincide.
 pub fn price_burger_multifuel_tolling_power_plant<T: Real>(
     s: &BurgerMultiFuelTollingPlantSpec<T>,
 ) -> BurgerMultiFuelTollingValuation<T> {
-    let normal_nodes = [-2.02018287, -0.95857246, 0.0, 0.95857246, 2.02018287];
-    let normal_weights = [0.01995324, 0.39361932, 0.94530872, 0.39361932, 0.01995324];
-    let z_nodes: [T; 5] = normal_nodes.map(|x| T::from_f64(2.0_f64.sqrt() * x));
-    let w_nodes: [T; 5] = normal_weights.map(|x| T::from_f64(x));
     let block = s.capacity_mw * s.period_hours;
-    let mut multi = T::zero();
-    let mut spark = T::zero();
-    let mut dark = T::zero();
+    let (mut multi, mut spark, mut dark) = (T::zero(), T::zero(), T::zero());
     let mut values = Vec::with_capacity(s.dispatch_times.len());
-    for i in 0..s.dispatch_times.len() {
-        let t = s.dispatch_times[i].max(1e-4);
+    for (i, &time) in s.dispatch_times.iter().enumerate() {
+        let t = time.max(0.);
         let p = s.power_forwards.get(i).copied().unwrap_or(T::zero());
         let gas = s.gas_forwards.get(i).copied().unwrap_or(T::zero());
         let coal = s.coal_forwards.get(i).copied().unwrap_or(T::zero());
         let carbon = s.carbon_forwards.get(i).copied().unwrap_or(T::zero());
-        let sqrt_t = T::from_f64(t.sqrt());
-        let sp_mean = p - s.gas_heat_rate * gas - s.gas_emission_factor * carbon - s.gas_vom_cost;
-        let dk_mean =
-            p - s.coal_heat_rate * coal - s.coal_emission_factor * carbon - s.coal_vom_cost;
-        let sp = p * s.vol_power * sqrt_t;
-        let sg = s.gas_heat_rate * gas * s.vol_gas * sqrt_t;
-        let sc = s.coal_heat_rate * coal * s.vol_coal * sqrt_t;
-        let sp_sq = sp * sp;
-        let sg_sq = sg * sg;
-        let sc_sq = sc * sc;
-        let se = carbon * s.vol_carbon * sqrt_t;
-        let gas_emission_se = s.gas_emission_factor * se;
-        let ss = (sp_sq + sg_sq + gas_emission_se * gas_emission_se
-            - T::from_f64(2.0) * s.rho_power_gas * sp * sg
-            - T::from_f64(2.0) * s.rho_power_carbon * s.gas_emission_factor * sp * se)
-            .max_val(T::from_f64(1e-14))
-            .sqrt();
-        let coal_emission_se = s.coal_emission_factor * se;
-        let ds = (sp_sq + sc_sq + coal_emission_se * coal_emission_se
-            - T::from_f64(2.0) * s.rho_power_coal * sp * sc
-            - T::from_f64(2.0) * s.rho_power_carbon * s.coal_emission_factor * sp * se)
-            .max_val(T::from_f64(1e-14))
-            .sqrt();
-        let spread_emission_se = (s.coal_emission_factor - s.gas_emission_factor) * se;
-        let sdc = (sg_sq + sc_sq - T::from_f64(2.0) * s.rho_gas_coal * sg * sc
-            + spread_emission_se * spread_emission_se)
-            .max_val(T::from_f64(1e-14))
-            .sqrt();
-        let rho_sd = ((ss * ss + ds * ds - sdc * sdc) / (T::from_f64(2.0) * ss * ds))
-            .max_val(T::from_f64(-0.999))
-            .min_val(T::from_f64(0.999));
-        let rho_sd_complement = (T::one() - rho_sd * rho_sd).sqrt();
-        let mut emax = T::zero();
-        let mut es = T::zero();
-        let mut ed = T::zero();
-        for (idx, &z1) in z_nodes.iter().enumerate() {
-            let w_i_over_pi = w_nodes[idx] / std::f64::consts::PI;
-            let sv = sp_mean + ss * z1;
-            let sv_pos = sv.max_val(T::zero());
-            let rho_z1 = rho_sd * z1;
-            for (jdx, &z2) in z_nodes.iter().enumerate() {
-                let zd = rho_z1 + rho_sd_complement * z2;
-                let dv = dk_mean + ds * zd;
-                let weight = w_i_over_pi * w_nodes[jdx];
-                emax += weight * sv_pos.max_val(dv);
-                es += weight * sv_pos;
-                ed += weight * dv.max_val(T::zero());
-            }
-        }
-        let df = (-s.risk_free_rate * T::from_f64(t)).exp();
-        let disc_multi = df * block * emax;
-        multi += disc_multi;
-        spark += df * block * es;
-        dark += df * block * ed;
-        values.push((disc_multi, df));
-    }
-    let mut state = [T::zero(); 3];
-    let mut toll = T::zero();
-    for i in (0..values.len()).rev() {
-        let (flow, df_i) = values[i];
-        let start_cost = df_i * s.start_up_cost.max_val(T::zero());
-        let min_flow = flow
-            * s.min_load_fraction.max_val(T::zero())
-            * (T::one() - s.part_load_heat_rate_penalty.max_val(T::zero()));
-        let full_flow = flow;
-        let next_off = state[0];
-        let next_min = state[1];
-        let next_full = state[2];
-        // From OFF, an ON transition pays the startup cost; staying OFF does not.
-        state[0] = next_off.max_val(
-            (min_flow - start_cost + next_min).max_val(full_flow - start_cost + next_full),
+        let df = (-s.risk_free_rate * t).exp();
+        let size = df * block;
+        let x =
+            size * (p - s.gas_heat_rate * gas - s.gas_emission_factor * carbon - s.gas_vom_cost);
+        let y = size
+            * (p - s.coal_heat_rate * coal - s.coal_emission_factor * carbon - s.coal_vom_cost);
+        let scale = size * t.sqrt();
+        let sp = p * s.vol_power * scale;
+        let sg = s.gas_heat_rate * gas * s.vol_gas * scale;
+        let sc = s.coal_heat_rate * coal * s.vol_coal * scale;
+        let se = carbon * s.vol_carbon * scale;
+        // Fuel and carbon shocks have zero covariance in this model.
+        let sx = three_factor_sd(
+            [sp, -sg, -s.gas_emission_factor * se],
+            [s.rho_power_gas, s.rho_power_carbon, T::zero()],
         );
-        // Once running, switching/staying on does not incur startup again.
-        let running_best = next_off.max_val((min_flow + next_min).max_val(full_flow + next_full));
-        state[1] = running_best;
-        state[2] = running_best;
-        if i == 0 {
-            toll = state[0];
-        }
+        let sy = three_factor_sd(
+            [sp, -sc, -s.coal_emission_factor * se],
+            [s.rho_power_coal, s.rho_power_carbon, T::zero()],
+        );
+        let fuel_sd = ql_math::correlated_difference_std_dev(sg, sc, s.rho_gas_coal);
+        let sd = ql_math::scaled_math::hypot(
+            fuel_sd,
+            (s.coal_emission_factor - s.gas_emission_factor) * se,
+        );
+        let best = selected_margin(x, sx, y, sy, sd);
+        multi += best;
+        spark += normal_call(x, sx);
+        dark += normal_call(y, sy);
+        values.push((x, sx, y, sy, sd, best, df));
     }
-    let switch_value = (multi - spark.max_val(dark)).max_val(T::zero());
+    let part = s.min_load_fraction.max_val(T::zero()).min_val(T::one())
+        * (T::one()
+            - s.part_load_heat_rate_penalty
+                .max_val(T::zero())
+                .min_val(T::one()));
+    let (mut off, mut running) = (T::zero(), T::zero());
+    for (x, sx, y, sy, sd, best, df) in values.into_iter().rev() {
+        let dispatch = |advantage: T| {
+            if advantage.val() <= 0. {
+                // Starting only makes sense at a positive margin, at full load.
+                off + selected_margin(x + advantage, sx, y + advantage, sy, sd)
+            } else {
+                // Keep a running unit at part load if the operating loss is
+                // smaller than the future cost of restarting it.
+                off + selected_margin(
+                    x * part + advantage,
+                    sx * part,
+                    y * part + advantage,
+                    sy * part,
+                    sd * part,
+                ) + (T::one() - part) * best
+            }
+        };
+        let advantage = running - off;
+        (off, running) = (
+            dispatch(advantage - df * s.start_up_cost.max_val(T::zero())),
+            dispatch(advantage),
+        );
+    }
+    let gas_cost =
+        s.gas_heat_rate * s.gas_forwards.first().copied().unwrap_or(T::zero()) + s.gas_vom_cost;
+    let coal_cost =
+        s.coal_heat_rate * s.coal_forwards.first().copied().unwrap_or(T::zero()) + s.coal_vom_cost;
+    let gap = s.coal_emission_factor - s.gas_emission_factor;
     BurgerMultiFuelTollingValuation {
-        tolling_plant_npv: toll.max_val(T::zero()),
+        tolling_plant_npv: off,
         unconstrained_multifuel_npv: multi,
         clean_spark_only_npv: spark,
         clean_dark_only_npv: dark,
-        fuel_switching_option_value: switch_value,
-        startup_friction_cost: (multi - toll).max_val(T::zero()),
-        implied_gas_vs_coal_switching_carbon_price: {
-            let gas_cost = s.gas_heat_rate * s.gas_forwards.first().copied().unwrap_or(T::zero())
-                + s.gas_vom_cost;
-            let coal_cost = s.coal_heat_rate
-                * s.coal_forwards.first().copied().unwrap_or(T::zero())
-                + s.coal_vom_cost;
-            (gas_cost - coal_cost)
-                / (s.coal_emission_factor - s.gas_emission_factor).max_val(T::from_f64(1e-6))
+        fuel_switching_option_value: (multi - spark.max_val(dark)).max_val(T::zero()),
+        startup_friction_cost: (multi - off).max_val(T::zero()),
+        implied_gas_vs_coal_switching_carbon_price: if gap.val() == 0. {
+            T::from_f64(f64::NAN)
+        } else {
+            (gas_cost - coal_cost) / gap
         },
     }
 }
@@ -399,17 +526,58 @@ pub fn margrabe_exchange_option<T: Real>(
     q1_weight: T,
     q2_weight: T,
 ) -> T {
-    let a = q1_weight * f1;
-    let b = q2_weight * f2;
-    let var = vol1 * vol1 + vol2 * vol2 - rho * vol1 * vol2 * 2.0;
-    if var.val() <= 1e-28 || expiry.val() <= 0.0 || a.val() <= 0.0 || b.val() <= 0.0 {
-        return (-rate * expiry).exp() * (a - b).max_val(T::zero());
-    }
-    let st = (var * expiry).sqrt();
-    let d1 = (a / b).ln() / st + st * 0.5;
-    let d2 = d1 - st;
-    (-rate * expiry).exp() * (a * d1.norm_cdf() - b * d2.norm_cdf())
+    kirk_spread_option(
+        q1_weight * f1,
+        q2_weight * f2,
+        T::zero(),
+        vol1,
+        vol2,
+        rho,
+        rate,
+        expiry,
+        OptionType::Call,
+    )
 }
+pub(crate) fn spread_gap<T: Real>(f1: T, f2: T, strike: T) -> T {
+    let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+    T::sum_products(&[(one, [f1]), (-one, [f2]), (-one, [strike])])
+}
+
+// The positive-strike orientation is shared with the dated spread engines.
+pub(crate) fn kirk_residual<T: Real>(second: T, k: T, v1: T, v2: T) -> T {
+    // Form the residual first when the cost share rounds to one.
+    (v1 - v2) + ql_math::scaled_math::mul_ratio(v2, k, second + k)
+}
+
+pub(crate) fn kirk_deviation<T: Real>(second: T, k: T, v1: T, v2: T, rho: T) -> T {
+    let den = second + k;
+    if den.val() <= 0. {
+        return v1;
+    }
+    if rho.val() == 1. && !rho.has_nonzero_derivative_lanes() && k.val() < second.val() {
+        let gap = kirk_residual(second, k, v1, v2);
+        return if gap.val() == 0. {
+            T::zero()
+        } else {
+            gap.abs()
+        };
+    }
+    ql_math::correlated_difference_std_dev(
+        v1,
+        ql_math::scaled_math::mul_ratio(v2, second, den),
+        rho,
+    )
+}
+
+fn composite_vol<T: Real>([f1, f2]: [T; 2], k: T, [v1, v2]: [T; 2], rho: T) -> T {
+    let ([f1, f2], k, _) = ql_vol::scaled_spread_inputs([f1, f2], k, false);
+    if k.val() < 0. {
+        kirk_deviation(f1, -k, v2, v1, rho)
+    } else {
+        kirk_deviation(f2, k, v1, v2, rho)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn kirk_spread_option<T: Real>(
     f1: T,
@@ -431,23 +599,15 @@ pub fn kirk_spread_option<T: Real>(
     } else {
         (f1, f2, strike, vol1, vol2, option_type)
     };
+    let ([g1, g2], k, unit) = ql_vol::scaled_spread_inputs([g1, g2], k, false);
     let den = g2 + k;
+    let gap = spread_gap(g1, g2, k);
+    let df = (-rate * expiry).exp();
     if den.val() <= 0.0 || g1.val() <= 0.0 || expiry.val() <= 0.0 {
-        return (-rate * expiry).exp()
-            * (if opt.is_call() { g1 - den } else { den - g1 }).max_val(T::zero());
+        return df * (if opt.is_call() { gap } else { -gap }).max_val(T::zero()) * unit;
     }
-    let w = g2 / den;
-    let var = v1 * v1 + w * w * v2 * v2 - rho * w * v1 * v2 * 2.0;
-    if var.val() <= 1e-28 {
-        return (-rate * expiry).exp()
-            * (if opt.is_call() { g1 - den } else { den - g1 }).max_val(T::zero());
-    }
-    let st = (var * expiry).sqrt();
-    let d1 = (g1 / den).ln() / st + st * 0.5;
-    let d2 = d1 - st;
-    let s = if opt.is_call() { 1.0 } else { -1.0 };
-    let s_t = T::from_f64(s);
-    (-rate * expiry).exp() * s_t * (g1 * (s_t * d1).norm_cdf() - den * (s_t * d2).norm_cdf())
+    let vol = kirk_deviation(g2, k, v1, v2, rho);
+    ql_vol::black76_price_with_difference(g1, den, gap, vol, expiry, df, opt.is_call()) * unit
 }
 #[allow(clippy::too_many_arguments)]
 pub fn spark_spread_option<T: Real>(
@@ -501,81 +661,56 @@ pub fn price_three_leg_spread_option<T: Real>(s: &ThreeLegSpreadOptionSpec<T>) -
         (s.forward2 * s.weight2, s.vol2),
         (s.forward3 * s.weight3, s.vol3),
     ];
-    let rhos = [
-        [T::one(), s.rho12, s.rho13],
-        [s.rho12, T::one(), s.rho23],
-        [s.rho13, s.rho23, T::one()],
-    ];
-    let in_a = [
-        legs[0].0.val() >= 0.0,
-        legs[1].0.val() >= 0.0,
-        legs[2].0.val() >= 0.0,
-    ];
-    let mut a = if s.strike.val() < 0.0 {
-        -s.strike
-    } else {
-        T::zero()
-    };
-    let mut b = if s.strike.val() >= 0.0 {
-        s.strike
-    } else {
-        T::zero()
-    };
-    for i in 0..3 {
-        if in_a[i] {
-            a += legs[i].0;
-        } else {
-            b -= legs[i].0;
+    for (i, j, l, rho) in [(0, 1, 2, s.rho12), (0, 2, 1, s.rho13), (1, 2, 0, s.rho23)] {
+        let absent = legs[l].0;
+        if absent.val() == 0. && !absent.has_nonzero_derivative_lanes() {
+            let ((f, v), (g, w)) = if legs[i].0.val() > 0. {
+                (legs[i], legs[j])
+            } else {
+                (legs[j], legs[i])
+            };
+            if f.val() > 0. && g.val() < 0. {
+                return kirk_spread_option(
+                    f,
+                    -g,
+                    s.strike,
+                    v,
+                    w,
+                    rho,
+                    s.rate,
+                    s.expiry,
+                    s.option_type,
+                );
+            }
         }
     }
+    let (mut a, mut b) = if s.strike.val() < 0. {
+        (-s.strike, T::zero())
+    } else {
+        (T::zero(), s.strike)
+    };
+    for (x, _) in legs {
+        if x.val() >= 0. {
+            a += x;
+        } else {
+            b -= x;
+        }
+    }
+    let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+    let gap = T::sum_products(&[
+        (one, [legs[0].0]),
+        (one, [legs[1].0]),
+        (one, [legs[2].0]),
+        (-one, [s.strike]),
+    ]);
     let df = (-s.rate * s.expiry).exp();
-    if a.val() <= 1e-14 || b.val() <= 1e-14 || s.expiry.val() <= 0.0 {
-        let intrinsic = if s.option_type.is_call() {
-            a - b
-        } else {
-            b - a
-        };
-        return df * intrinsic.max_val(T::zero());
+    if a.val() <= 0. || b.val() <= 0. || s.expiry.val() <= 0. {
+        return df * (if s.option_type.is_call() { gap } else { -gap }).max_val(T::zero());
     }
-    let mut va = T::zero();
-    let mut vb = T::zero();
-    let mut cov = T::zero();
-    for i in 0..3 {
-        let (xi, vi) = legs[i];
-        let wi_a = if in_a[i] { xi / a } else { T::zero() };
-        let wi_b = if !in_a[i] { -xi / b } else { T::zero() };
-        for j in 0..3 {
-            let (xj, vj) = legs[j];
-            let wj_a = if in_a[j] { xj / a } else { T::zero() };
-            let wj_b = if !in_a[j] { -xj / b } else { T::zero() };
-            let c_ij = rhos[i][j] * vi * vj;
-            va += wi_a * wj_a * c_ij;
-            vb += wi_b * wj_b * c_ij;
-            cov += wi_a * wj_b * c_ij;
-        }
-    }
-    let var = va + vb - cov * 2.0;
-    if var.val() <= 1e-28 {
-        let intrinsic = if s.option_type.is_call() {
-            a - b
-        } else {
-            b - a
-        };
-        return df * intrinsic.max_val(T::zero());
-    }
-    let st = (var * s.expiry).sqrt();
-    if st.val() <= 1e-14 {
-        let intrinsic = if s.option_type.is_call() {
-            a - b
-        } else {
-            b - a
-        };
-        return df * intrinsic.max_val(T::zero());
-    }
-    let d1 = (a / b).ln() / st + st * 0.5;
-    let d2 = d1 - st;
-    let sign = T::from_f64(if s.option_type.is_call() { 1.0 } else { -1.0 });
-    df * sign * (a * (sign * d1).norm_cdf() - b * (sign * d2).norm_cdf())
+    let exposure =
+        legs.map(|(x, v)| ql_math::scaled_math::mul_ratio(v, x, if x.val() >= 0. { a } else { b }));
+    let vol = three_factor_sd(exposure, [s.rho12, s.rho13, s.rho23]);
+    ql_vol::black76_price_with_difference(a, b, gap, vol, s.expiry, df, s.option_type.is_call())
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -609,6 +744,37 @@ pub struct WeatherDerivativeValuation<T: Real> {
     pub cumulative_variance: T,
 }
 
+// Covariance of (a+X)+ and (b+Y)+ for standard Gaussians of correlation r.
+// Center the bivariate truncated second moment before rescaling by the
+// daily deviations. Large positive thresholds then leave just r.
+fn positive_covariance<T: Real>(a: T, b: T, r: T) -> T {
+    let (p, q) = (a.norm_cdf(), b.norm_cdf());
+    if a.val().abs() > 38. || b.val().abs() > 38. {
+        return r * p * q;
+    }
+    let (u, v) = (a.norm_pdf(), b.norm_pdf());
+    if r.val() < 1e-5 {
+        // Price's identity gives the derivative in r as the joint CDF.
+        return r * (p * q + r * u * v * (r * a * b / 6. + 0.5));
+    }
+    if r.val() >= 1. {
+        let c = a.min_val(b);
+        return (T::one() + a * b) * c.norm_cdf() + a.max_val(b) * c.norm_pdf()
+            - (a * p + u) * (b * q + v);
+    }
+    let h = ((T::one() - r) * (T::one() + r)).sqrt();
+    let (x, y) = ((a - r * b) / h, (b - r * a) / h);
+    let joint = ql_math::bivariate_normal_cdf(a, b, r);
+    r * joint
+        + a * b * (joint - p * q)
+        + a * v * (x.norm_cdf() - p)
+        + b * u * (y.norm_cdf() - q)
+        + u * (h * y.norm_pdf() - v)
+}
+
+/// Times and OU parameters use days. A single stochastic observation
+/// (possibly repeated) has an exact positive-part payoff. For a strip,
+/// approximate the degree-day sum by a normal with its first two moments.
 pub fn price_weather_hdd_cdd_option<T: Real>(
     s: &WeatherDerivativeSpec<T>,
 ) -> WeatherDerivativeValuation<T> {
@@ -620,86 +786,96 @@ pub fn price_weather_hdd_cdd_option<T: Real>(
         };
     }
     let w = if s.kind == DegreeDayKind::Hdd {
-        1.0
+        1.
     } else {
-        -1.0
+        -1.
     };
-    let kappa = s.mean_reversion.max_val(T::from_f64(1e-6));
+    let kappa = s.mean_reversion.max_val(T::zero());
     let sig = s.daily_vol.abs();
-    let half_sig2_over_kappa = sig * sig / (kappa * 2.0);
-    let mpr_sig_over_kappa = s.market_price_risk * sig / kappa;
-    let omega_s = 2.0 * std::f64::consts::PI / 365.0;
-    let theta0 = s.mean_level + s.seasonal_amplitude * s.seasonal_phase.sin();
-
-    let n = s.times.len();
-    let mut t_vec = Vec::with_capacity(n);
-    let mut e_kt_vec = Vec::with_capacity(n);
-    let mut p_vec = Vec::with_capacity(n);
-    let mut mean = T::zero();
-    let mut var = T::zero();
-
-    for &t_raw in &s.times {
-        let t_f64 = t_raw.max(1e-6);
-        let tt = T::from_f64(t_f64);
-        let seasonal =
-            s.mean_level + s.seasonal_amplitude * (tt * omega_s + s.seasonal_phase).sin();
-        let e_kt = (-kappa * tt).exp();
-        let mu = seasonal + (s.initial_temperature - theta0) * e_kt
-            - mpr_sig_over_kappa * (T::one() - e_kt);
-        let v_i = half_sig2_over_kappa * (T::one() - e_kt * e_kt);
-        let sd_i = (v_i.max_val(T::zero()) + T::from_f64(1e-16)).sqrt();
-        let delta_i = (s.temperature_base - mu) * w;
-        let z_i = delta_i / sd_i;
-        let p_i = z_i.norm_cdf();
-        let phi_i = z_i.norm_pdf();
-        let m_i = delta_i * p_i + sd_i * phi_i;
-        let var_dd_i = ((delta_i * delta_i + v_i) * p_i + delta_i * sd_i * phi_i - m_i * m_i)
-            .max_val(T::zero());
-
-        mean += m_i;
-        var += var_dd_i;
-        t_vec.push(t_f64);
-        e_kt_vec.push(e_kt);
-        p_vec.push(p_i);
-    }
-
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let e_diff = if t_vec[j] >= t_vec[i] {
-                e_kt_vec[j] / e_kt_vec[i]
-            } else {
-                e_kt_vec[i] / e_kt_vec[j]
-            };
-            let e_min = if t_vec[i] <= t_vec[j] {
-                e_kt_vec[i]
-            } else {
-                e_kt_vec[j]
-            };
-            let cov_t = half_sig2_over_kappa * e_diff * (T::one() - e_min * e_min);
-            var += p_vec[i] * p_vec[j] * cov_t * 2.0;
-        }
-    }
-
-    let st = (var.max_val(T::zero()) + T::from_f64(1e-16)).sqrt();
-    let bachelier = |k_strike: T| -> T {
-        let d = (mean - k_strike) / st;
-        let pdf = d.norm_pdf();
-        if s.is_call {
-            (mean - k_strike) * d.norm_cdf() + st * pdf
-        } else {
-            (k_strike - mean) * (-d).norm_cdf() + st * pdf
-        }
+    let seasonal = |t: f64| {
+        s.mean_level
+            + s.seasonal_amplitude * (s.seasonal_phase + std::f64::consts::TAU * t / 365.).sin()
     };
-    let mut unit = bachelier(s.strike);
-    if let Some(cap_amount) = s.cap {
-        let cap_pos = cap_amount.max_val(T::zero());
-        let unit_cap = cap_pos / s.notional.abs().max_val(T::from_f64(1e-12));
-        let k2 = if s.is_call {
-            s.strike + unit_cap
+    let deviation = s.initial_temperature - seasonal(0.);
+    let mut random = Vec::with_capacity(s.times.len());
+    let (mut mean, mut var, mut fixed) = (T::zero(), T::zero(), T::zero());
+    for &time in &s.times {
+        let t = time.max(0.);
+        let x = kappa * t;
+        let mu = if t == 0. {
+            s.initial_temperature
         } else {
-            (s.strike - unit_cap).max_val(T::zero())
+            seasonal(t) + deviation * (-x).exp()
+                - s.market_price_risk * sig * t * ql_math::ou_moments::decay_ratio(x)
         };
-        unit = (unit - bachelier(k2)).max_val(T::zero()).min_val(unit_cap);
+        let delta = (s.temperature_base - mu) * w;
+        if t == 0. || sig.val() == 0. {
+            let days = delta.max_val(T::zero());
+            fixed += days;
+            mean += days;
+            continue;
+        }
+        let sd = sig * (ql_math::ou_moments::decay_ratio(x * 2.) * t).sqrt();
+        let z = delta / sd;
+        let days = normal_call(delta, sd);
+        // Var(X+) = Var(X) P(X>0) − E[X+] E[X−].
+        let daily_var =
+            (sd * sd * z.norm_cdf() - days * normal_call(-delta, sd)).max_val(T::zero());
+        mean += days;
+        var += daily_var;
+        random.push((t, delta, sd, z, daily_var));
+    }
+    for (i, &(t, _, sd, z, v)) in random.iter().enumerate() {
+        for &(u, _, su, b, _) in &random[..i] {
+            let covariance = if u == t {
+                v
+            } else {
+                let ratio = if t < u { sd / su } else { su / sd };
+                let rho = (-kappa * (t - u).abs()).exp() * ratio;
+                sd * su * positive_covariance(z, b, rho)
+            };
+            var += covariance * 2.;
+        }
+    }
+    let st = if var.val() > 0. {
+        var.sqrt()
+    } else {
+        T::zero()
+    };
+    let exact = random
+        .first()
+        .filter(|first| random.iter().all(|r| r.0 == first.0));
+    let option = |strike: T| {
+        if strike.val() <= fixed.val() {
+            return if s.is_call { mean - strike } else { T::zero() };
+        }
+        if let Some(&(_, delta, sd, _, _)) = exact {
+            let n = random.len() as f64;
+            let gap = delta * n - (strike - fixed);
+            let call = normal_call(gap, sd * n);
+            if s.is_call {
+                return call;
+            }
+            // The put is capped when the underlying daily amount is zero.
+            return if gap.val() < 0. {
+                call + (strike - mean)
+            } else {
+                normal_call(-gap, sd * n) - normal_call(-delta, sd) * n
+            };
+        }
+        ql_vol::bachelier_price(mean, strike, st, T::one(), T::one(), s.is_call)
+    };
+    let mut unit = option(s.strike);
+    if let Some(cap) = s.cap
+        && s.notional.val() != 0.
+    {
+        let width = cap.max_val(T::zero()) / s.notional.abs();
+        let end = if s.is_call {
+            s.strike + width
+        } else {
+            s.strike - width
+        };
+        unit = (unit - option(end)).max_val(T::zero()).min_val(width);
     }
     WeatherDerivativeValuation {
         npv: s.notional * unit,
@@ -770,6 +946,9 @@ pub struct CommodityApoValuation<T: Real> {
     pub effective_vol: T,
 }
 
+/// Entries at nonpositive fixing times supply known prices. The reported
+/// moments cover the whole average. Volatility refers to the remaining
+/// random contribution, annualized to payment.
 pub fn price_commodity_apo_moment_matching<T: Real>(
     s: &CommodityApoSpec<T>,
 ) -> CommodityApoValuation<T> {
@@ -779,7 +958,7 @@ pub fn price_commodity_apo_moment_matching<T: Real>(
         .min(s.fixing_times.len())
         .min(s.vols.len())
         .min(s.weights.len());
-    if n == 0 || s.pay_time <= 0.0 {
+    if n == 0 || s.pay_time < 0.0 {
         return CommodityApoValuation {
             npv: T::zero(),
             first_moment: T::zero(),
@@ -787,38 +966,57 @@ pub fn price_commodity_apo_moment_matching<T: Real>(
             effective_vol: T::zero(),
         };
     }
-    let w_sum = s.weights[..n].iter().sum::<f64>().max(1e-12);
-    let w_norm: Vec<f64> = s.weights[..n].iter().map(|w| *w / w_sum).collect();
-    let mut m1 = T::zero();
+    let (unit, w_sum) = weight_total(s.weights[..n].iter().copied());
+    let w_sum = if w_sum > 0. { w_sum } else { 1e-12 };
+    let mut contributions = Vec::with_capacity(n);
+    // A fully projected average can borrow both input slices.
+    let mut projected = s.fixing_times[..n]
+        .iter()
+        .any(|&t| t <= 0.)
+        .then(|| (Vec::with_capacity(n), Vec::with_capacity(n)));
+    let (mut m1, mut accrued, mut future) = (T::zero(), T::zero(), T::zero());
     for i in 0..n {
-        m1 += s.forward_prices[i] * w_norm[i];
-    }
-    let mut m2 = T::zero();
-    for i in 0..n {
-        let wi = w_norm[i];
-        for j in 0..n {
-            let wj = w_norm[j];
-            let dt_ij = (s.fixing_times[i] - s.fixing_times[j]).abs();
-            let t_min = s.fixing_times[i].min(s.fixing_times[j]).max(0.0);
-            let rho_ij = (-s.decorrelation_decay * dt_ij).exp();
-            let cov = rho_ij * s.vols[i] * s.vols[j] * t_min;
-            m2 += s.forward_prices[i] * s.forward_prices[j] * cov.exp() * (wi * wj);
+        let wf = s.forward_prices[i] * ((s.weights[i] / unit) / w_sum);
+        m1 += wf;
+        if s.fixing_times[i] <= 0. || s.pay_time == 0. {
+            accrued += wf;
+        } else {
+            future += wf;
+            contributions.push(wf);
+            if let Some((times, vols)) = &mut projected {
+                times.push(s.fixing_times[i]);
+                vols.push(s.vols[i]);
+            }
         }
     }
-    let v2 = (m2 / (m1 * m1).max_val(T::from_f64(1e-14)))
-        .max_val(T::one())
-        .ln();
-    let eff_vol = if v2.val() <= 0.0 {
-        T::zero()
+    let (sd, rv) = if future.val() > 0. {
+        for wf in &mut contributions {
+            *wf = ql_math::scaled_math::mul_ratio(T::one(), *wf, future);
+        }
+        let (times, vols) = match &projected {
+            Some((times, vols)) => (times.as_slice(), vols.as_slice()),
+            None => (&s.fixing_times[..n], &s.vols[..n]),
+        };
+        let (unit, vols) = quoted_vols(vols, times);
+        match_lognormal(&contributions, unit, |i, j| {
+            term_covariance(&vols, times, s.decorrelation_decay, i, j)
+        })
     } else {
-        (v2 / s.pay_time).sqrt()
+        (T::zero(), RelativeVariance::zero())
+    };
+    let m2 = rv.second_moment(m1, future);
+    let eff_vol = if s.pay_time > 0. {
+        sd / s.pay_time.sqrt()
+    } else {
+        T::zero()
     };
     let df = (-s.rate * s.pay_time).exp();
-    let unit = ql_vol::black76_price(
-        m1,
-        s.strike,
-        eff_vol,
-        T::from_f64(s.pay_time),
+    let unit = ql_vol::black76_price_with_difference(
+        future,
+        s.strike - accrued,
+        spread_gap(future, -accrued, s.strike),
+        sd,
+        T::one(),
         df,
         s.option_type.is_call(),
     );
@@ -859,46 +1057,46 @@ pub struct EydelandGibsonSchwartzKirkSpreadReport<T: Real = f64> {
     pub intrinsic_spark_spread_pv: T,
 }
 
+/// The Kirk approximation uses the instantaneous Samuelson volatility
+/// at the quoted tenor. Integrated variance is reported separately.
 pub fn evaluate_eydeland_gibson_schwartz_and_kirk_spread<T: Real>(
     s: &EydelandGibsonSchwartzKirkSpreadSpec<T>,
 ) -> EydelandGibsonSchwartzKirkSpreadReport<T> {
-    let t = s.maturity_years.max_val(T::from_f64(1e-6));
-    let kappa = s.mean_reversion_kappa.max_val(T::from_f64(1e-6));
-    let e_kt = (-kappa * t).exp();
-    let b = (T::one() - e_kt) / kappa;
-    let ss2 = s.spot_volatility * s.spot_volatility;
-    let sd2 = s.convenience_yield_vol * s.convenience_yield_vol;
-    let corr_s_cy =
-        T::from_f64(2.0) * s.spot_cy_correlation * s.spot_volatility * s.convenience_yield_vol;
-    let v_gs = ss2 * t - (corr_s_cy / kappa) * (t - b)
-        + (sd2 / (T::from_f64(2.0) * kappa * kappa * kappa))
-            * (T::from_f64(2.0) * kappa * t - T::from_f64(3.0) + T::from_f64(4.0) * e_kt
-                - e_kt * e_kt);
-    let f_gs = s.spot_price
-        * (-s.initial_convenience_yield * b
-            + (s.risk_free_rate - s.long_run_convenience_yield) * t
-            + s.long_run_convenience_yield * b
-            + T::from_f64(0.5) * (v_gs - ss2 * t))
-            .exp();
-    let sigma_f = (ss2 - corr_s_cy * b + sd2 * b * b)
-        .max_val(T::from_f64(1e-8))
-        .sqrt();
-    let f_leg2 = s.heat_rate_multiplier * s.fuel_futures_price + s.fixed_strike_cost;
-    let w_fuel =
-        (s.heat_rate_multiplier * s.fuel_futures_price) / f_leg2.max_val(T::from_f64(1e-8));
-    let sigma_leg2 = w_fuel * s.fuel_volatility;
-    let sigma_kirk = (sigma_f * sigma_f
-        - T::from_f64(2.0) * s.power_fuel_correlation * sigma_f * sigma_leg2
-        + sigma_leg2 * sigma_leg2)
-        .max_val(T::from_f64(1e-8))
-        .sqrt();
-    let st = sigma_kirk * t.sqrt();
-    let d1 = ((f_gs / f_leg2).ln() + T::from_f64(0.5) * sigma_kirk * sigma_kirk * t) / st;
-    let d2 = d1 - st;
-    let df = (-s.risk_free_rate * t).exp();
-    let kirk_call = df * (f_gs * norm_cdf(d1) - f_leg2 * norm_cdf(d2));
-    let diff = f_gs - f_leg2;
-    let intr = df * T::from_f64(0.5) * (diff + (diff * diff + T::from_f64(1e-16)).sqrt());
+    let t = s.maturity_years.max_val(T::zero());
+    let model = crate::GibsonSchwartz2F {
+        spot: s.spot_price,
+        convenience_yield0: s.initial_convenience_yield,
+        rate: s.risk_free_rate,
+        kappa: s.mean_reversion_kappa.max_val(T::zero()),
+        alpha_rn: s.long_run_convenience_yield,
+        sigma_spot: s.spot_volatility,
+        sigma_cy: s.convenience_yield_vol,
+        rho: s.spot_cy_correlation,
+    };
+    let b = t * ql_math::ou_moments::decay_ratio(model.kappa * t);
+    let f_gs = model.futures_price(t);
+    let v_gs = model.log_futures_variance(t, t);
+    let sigma_f =
+        ql_math::correlated_difference_std_dev(model.sigma_spot, b * model.sigma_cy, model.rho);
+    let fuel = s.heat_rate_multiplier * s.fuel_futures_price;
+    let (k, v, rho) = (
+        s.fixed_strike_cost,
+        s.fuel_volatility,
+        s.power_fuel_correlation,
+    );
+    let sigma_kirk = composite_vol([f_gs, fuel], k, [sigma_f, v], rho);
+    let kirk_call = kirk_spread_option(
+        f_gs,
+        fuel,
+        k,
+        sigma_f,
+        v,
+        rho,
+        model.rate,
+        t,
+        OptionType::Call,
+    );
+    let intr = (-model.rate * t).exp() * spread_gap(f_gs, fuel, k).max_val(T::zero());
     EydelandGibsonSchwartzKirkSpreadReport {
         convenience_yield_loading_b: b,
         gibson_schwartz_futures_price: f_gs,
@@ -935,77 +1133,58 @@ pub struct EydelandCleanSparkSpreadOptionReport<T: Real = f64> {
     pub margrabe_limit_consistency_error: T,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_eydeland_clean_spark_spread_option_price_spark<T: Real>(
-    fp: T,
-    fuel_leg: T,
-    k_vom: T,
-    sp: T,
-    sg: T,
-    rho: T,
-    df: T,
-    sqrt_t: T,
-) -> (T, T) {
-    let a = (fuel_leg + k_vom).max_val(T::from_f64(1e-6));
-    let w = fuel_leg / a;
-    let var_c = (sp * sp - T::from_f64(2.0) * rho * sp * sg * w + sg * sg * w * w)
-        .max_val(T::from_f64(1e-8));
-    let sig_c = var_c.sqrt();
-    let std = sig_c * sqrt_t;
-    let d1 = ((fp / a).ln() + T::from_f64(0.5) * std * std) / std;
-    let d2 = d1 - std;
-    let call = df * (fp * norm_cdf(d1) - a * norm_cdf(d2));
-    (call, sig_c)
+// Annualize the observation interval to one so active expiries retain
+// their sensitivities in the checked calendar spread implementation.
+fn bjerksund_call<T: Real>([f1, f2]: [T; 2], k: T, [v1, v2]: [T; 2], rho: T, df: T, t: T) -> T {
+    if f2.val() == 0. && !f2.has_nonzero_derivative_lanes() {
+        return ql_vol::black76_price(f1, k, v1, t, df, true);
+    }
+    if t.val() <= 0. || f1.val() <= 0. || f2.val() <= 0. {
+        return df * spread_gap(f1, f2, k).max_val(T::zero());
+    }
+    let root = t.sqrt();
+    crate::bjerksund_stensland_spread_option(
+        f1,
+        f2,
+        k,
+        v1 * root,
+        v2 * root,
+        rho,
+        df,
+        1.,
+        1.,
+        OptionType::Call,
+    )
+    .unwrap_or_else(|_| T::from_f64(f64::NAN))
 }
 
 pub fn evaluate_eydeland_clean_spark_spread_option<T: Real>(
     spec: &EydelandCleanSparkSpreadOptionSpec<T>,
 ) -> EydelandCleanSparkSpreadOptionReport<T> {
-    let fp = spec.forward_power_price_fp.max_val(T::from_f64(1e-4));
-    let fuel = (spec.plant_heat_rate_h * spec.forward_gas_price_fg).max_val(T::from_f64(1e-4));
-    let t = spec.expiry_years_t.max_val(T::from_f64(0.02));
-    let sqrt_t = t.sqrt();
+    let fp = spec.forward_power_price_fp;
+    let fuel = spec.plant_heat_rate_h * spec.forward_gas_price_fg;
+    let k = spec.fixed_vom_and_carbon_k;
+    let t = spec.expiry_years_t.max_val(T::zero());
     let df = (-spec.risk_free_rate * t).exp();
-
-    let intrinsic = fp - fuel - spec.fixed_vom_and_carbon_k;
-    let a = fuel + spec.fixed_vom_and_carbon_k;
-
-    let (bs_call, sig_comp) = evaluate_eydeland_clean_spark_spread_option_price_spark(
+    let forwards = [fp, fuel];
+    let vols = [spec.power_volatility_sigma_p, spec.gas_volatility_sigma_g];
+    let rho = spec.power_gas_corr_rho;
+    let intrinsic = spread_gap(fp, fuel, k);
+    let a = fuel + k;
+    let sig_comp = composite_vol(forwards, k, vols, rho);
+    let bs_call = bjerksund_call(forwards, k, vols, rho, df, t);
+    let margrabe_call = margrabe_exchange_option(
         fp,
         fuel,
-        spec.fixed_vom_and_carbon_k,
-        spec.power_volatility_sigma_p,
-        spec.gas_volatility_sigma_g,
-        spec.power_gas_corr_rho,
-        df,
-        sqrt_t,
+        vols[0],
+        vols[1],
+        rho,
+        spec.risk_free_rate,
+        t,
+        T::one(),
+        T::one(),
     );
-    let (margrabe_call, _) = evaluate_eydeland_clean_spark_spread_option_price_spark(
-        fp,
-        fuel,
-        T::zero(),
-        spec.power_volatility_sigma_p,
-        spec.gas_volatility_sigma_g,
-        spec.power_gas_corr_rho,
-        df,
-        sqrt_t,
-    );
-
-    // Exact Margrabe (1978) exchange formula at K_VOM = 0:
-    let sig_m = (spec.power_volatility_sigma_p * spec.power_volatility_sigma_p
-        - T::from_f64(2.0)
-            * spec.power_gas_corr_rho
-            * spec.power_volatility_sigma_p
-            * spec.gas_volatility_sigma_g
-        + spec.gas_volatility_sigma_g * spec.gas_volatility_sigma_g)
-        .max_val(T::from_f64(1e-8))
-        .sqrt();
-    let std_m = sig_m * sqrt_t;
-    let d1_m = ((fp / fuel).ln() + T::from_f64(0.5) * std_m * std_m) / std_m;
-    let d2_m = d1_m - std_m;
-    let exact_margrabe = df * (fp * norm_cdf(d1_m) - fuel * norm_cdf(d2_m));
-    let m_err = (margrabe_call - exact_margrabe).abs();
-
+    let m_err = (bjerksund_call(forwards, T::zero(), vols, rho, df, t) - margrabe_call).abs();
     EydelandCleanSparkSpreadOptionReport {
         intrinsic_clean_spark_spread: intrinsic,
         composite_fuel_and_vom_strike_a: a,
@@ -1046,52 +1225,35 @@ pub struct EydelandThreeAssetCrackSpreadReport<T: Real = f64> {
 pub fn evaluate_eydeland_crack_spread_three_asset_kirk<T: Real>(
     spec: &EydelandThreeAssetCrackSpreadSpec<T>,
 ) -> EydelandThreeAssetCrackSpreadReport<T> {
-    let fc = spec.crude_forward_barrel_fc.max_val(T::from_f64(1e-4));
-    let fg = spec.gasoline_forward_barrel_fg.max_val(T::from_f64(1e-4));
-    let fh = spec.distillate_forward_barrel_fh.max_val(T::from_f64(1e-4));
+    let fc = spec.crude_forward_barrel_fc;
+    let gas = spec.gasoline_forward_barrel_fg * (2. / 3.);
+    let heat = spec.distillate_forward_barrel_fh * (1. / 3.);
+    let f_prod = gas + heat;
     let k = spec.fixed_refining_strike_k;
-    let t = spec.expiry_years_t.max_val(T::from_f64(0.02));
-    let df = (-spec.risk_free_rate_r * t).exp();
-
-    // 3:2:1 crack per barrel of crude: ProductBasket = (2/3) * F_gas + (1/3) * F_distillate:
-    let w_g = T::from_f64(2.0 / 3.0);
-    let w_h = T::from_f64(1.0 / 3.0);
-    let f_prod = w_g * fg + w_h * fh;
-    let intrinsic = f_prod - fc - k;
-
-    // Levy (1992) moment-matched volatility of the 2:1 product basket:
-    let share_g = (w_g * fg) / f_prod;
-    let share_h = (w_h * fh) / f_prod;
-    let var_prod = (share_g * share_g * spec.gasoline_vol_sigma_g * spec.gasoline_vol_sigma_g
-        + share_h * share_h * spec.distillate_vol_sigma_h * spec.distillate_vol_sigma_h
-        + T::from_f64(2.0)
-            * share_g
-            * share_h
-            * spec.corr_gas_dist_rho_gh
-            * spec.gasoline_vol_sigma_g
-            * spec.distillate_vol_sigma_h)
-        .max_val(T::from_f64(1e-8));
-    let sig_prod = var_prod.sqrt();
-
-    // Kirk (1995) approximation against composite strike A = F_crude + K:
-    let a = (fc + k).max_val(T::from_f64(1e-4));
-    let w_c = fc / a;
-    let var_kirk = (var_prod
-        - T::from_f64(2.0)
-            * spec.corr_product_crude_rho_pc
-            * sig_prod
-            * spec.crude_vol_sigma_c
-            * w_c
-        + spec.crude_vol_sigma_c * spec.crude_vol_sigma_c * w_c * w_c)
-        .max_val(T::from_f64(1e-8));
-    let sig_kirk = var_kirk.sqrt();
-    let std = sig_kirk * t.sqrt();
-
-    let d1 = ((f_prod / a).ln() + T::from_f64(0.5) * std * std) / std;
-    let d2 = d1 - std;
-    let call_price = df * (f_prod * norm_cdf(d1) - a * norm_cdf(d2));
-    let crude_delta = -df * norm_cdf(d2);
-
+    let intrinsic = spread_gap(f_prod, fc, k);
+    // First-order return of the 2:1 product basket, per barrel of crude.
+    let sig_prod = ql_math::correlated_difference_std_dev(
+        ql_math::scaled_math::mul_ratio(spec.gasoline_vol_sigma_g, gas, f_prod),
+        -ql_math::scaled_math::mul_ratio(spec.distillate_vol_sigma_h, heat, f_prod),
+        spec.corr_gas_dist_rho_gh,
+    );
+    let rho = spec.corr_product_crude_rho_pc;
+    let sig_c = spec.crude_vol_sigma_c;
+    let sig_kirk = composite_vol([f_prod, fc], k, [sig_prod, sig_c], rho);
+    // Crude changes both the cash strike and its stochastic weight.
+    let c = ql_ad::Jet1::<T>::constant;
+    let price = kirk_spread_option(
+        c(f_prod),
+        ql_ad::Jet1::variable(fc),
+        c(k),
+        c(sig_prod),
+        c(sig_c),
+        c(rho),
+        c(spec.risk_free_rate_r),
+        c(spec.expiry_years_t.max_val(T::zero())),
+        OptionType::Call,
+    );
+    let (call_price, crude_delta) = (price.v, price.dv);
     EydelandThreeAssetCrackSpreadReport {
         composite_product_basket_forward: f_prod,
         intrinsic_321_crack_margin: intrinsic,
@@ -1213,45 +1375,36 @@ pub struct DengJohnsonTransmissionCongestionOptionReport<T: Real = f64> {
 pub fn evaluate_deng_johnson_locational_transmission_congestion_option<T: Real>(
     spec: &DengJohnsonTransmissionCongestionOptionSpec<T>,
 ) -> DengJohnsonTransmissionCongestionOptionReport<T> {
-    let fb = spec.sink_hub_forward_price_fb.max_val(T::from_f64(1.0));
-    let fa = spec.source_hub_forward_price_fa.max_val(T::from_f64(1.0));
     let eta = spec
         .transmission_loss_factor_eta
-        .max_val(T::from_f64(0.50))
+        .max_val(T::zero())
         .min_val(T::one());
-    let k_tr = spec
-        .wheeling_tariff_strike_k_trans
-        .max_val(T::from_f64(0.1));
-    let sig_b = spec.sink_hub_volatility_sigma_b.max_val(T::from_f64(0.05));
-    let sig_a = spec
-        .source_hub_volatility_sigma_a
-        .max_val(T::from_f64(0.05));
-    let rho = spec
-        .hub_price_correlation_rho_ab
-        .max_val(T::from_f64(-0.95))
-        .min_val(T::from_f64(0.95));
+    let fb_eff = eta * spec.sink_hub_forward_price_fb;
+    let fa = spec.source_hub_forward_price_fa;
+    let k = spec.wheeling_tariff_strike_k_trans;
+    let (vb, va) = (
+        spec.sink_hub_volatility_sigma_b,
+        spec.source_hub_volatility_sigma_a,
+    );
+    let rho = spec.hub_price_correlation_rho_ab;
+    let t = spec.expiry_years_t.max_val(T::zero());
     let r = spec.risk_free_rate_r;
-    let t = spec.expiry_years_t.max_val(T::from_f64(0.05));
-
-    let fb_eff = eta * fb;
-    let f_comp = fa + k_tr;
-    let w_a = fa / f_comp;
-
-    let var_kirk = (sig_b * sig_b - T::from_f64(2.0) * w_a * rho * sig_a * sig_b
-        + w_a * w_a * sig_a * sig_a)
-        .max_val(T::from_f64(1e-4));
-    let sig_kirk = var_kirk.sqrt();
-    let std = sig_kirk * t.sqrt();
-
-    let d1 = ((fb_eff / f_comp).ln() + T::from_f64(0.5) * var_kirk * t) / std;
-    let d2 = d1 - std;
-
-    let df = (-r * t).exp();
-    let ftr_opt = df * (fb_eff * norm_cdf(d1) - f_comp * norm_cdf(d2));
-    let ftr_ob = df * (fb_eff - f_comp);
-    let counterflow_opt = ftr_opt - ftr_ob;
-    let sink_delta = eta * df * norm_cdf(d1);
-
+    let sig_kirk = composite_vol([fb_eff, fa], k, [vb, va], rho);
+    let c = ql_ad::Jet1::<T>::constant;
+    let call = kirk_spread_option(
+        ql_ad::Jet1::variable(fb_eff),
+        c(fa),
+        c(k),
+        c(vb),
+        c(va),
+        c(rho),
+        c(r),
+        c(t),
+        OptionType::Call,
+    );
+    let (ftr_opt, sink_delta) = (call.v, eta * call.dv);
+    let ftr_ob = (-r * t).exp() * spread_gap(fb_eff, fa, k);
+    let counterflow_opt = kirk_spread_option(fb_eff, fa, k, vb, va, rho, r, t, OptionType::Put);
     DengJohnsonTransmissionCongestionOptionReport {
         loss_adjusted_sink_forward: fb_eff,
         kirk_effective_spread_volatility: sig_kirk,
@@ -1264,7 +1417,7 @@ pub fn evaluate_deng_johnson_locational_transmission_congestion_option<T: Real>(
 // Carmona & Durrleman (2003, SIAM Review 45(4), "Pricing and Hedging Spread Options"),
 // Deng, Johnson & Sogomonian (2001, Review of Derivatives Research 4(3)),
 // & Eydeland & Wolyniec (2003, Energy and Power Risk Management, Ch. 7)
-// Power Plant Tolling Spark Spread Lower-Bound & Second-Order Curvature Engine.
+// Power plant tolling spark spread lower bound.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CarmonaDurrlemanSparkSpreadSpec<T: Real = f64> {
@@ -1290,75 +1443,181 @@ pub struct CarmonaDurrlemanSparkSpreadReport<T: Real = f64> {
     pub implied_plant_dispatch_probability: T,
 }
 
+// Exercise on Z > z for the standardized projection Z of L1 − b L2.
+// Here a and c are its covariances with the two log returns. At the
+// optimum, b is the fuel share at the boundary, with conditional gas
+// price G exp(y). The first-order conditions reduce to y = c(z − c/2).
+fn carmona_policy<T: Real>([f, g, k, s1, s2, rho]: [T; 6], y: T) -> (T, T, T, T, T) {
+    let (b, log_cost) = if y.val().abs() < 0.5 {
+        let w = g / (g + k);
+        let change = w * y.exp_m1();
+        (
+            (w + change) / (T::one() + change),
+            ql_math::scaled_math::log_ratio(g + k, f) + change.ln_1p(),
+        )
+    } else {
+        let (u, v) = (g.ln() + y, k.ln());
+        let shift = u.val().max(v.val());
+        let (fuel, cash) = ((u - shift).exp(), (v - shift).exp());
+        let total = fuel + cash;
+        (fuel / total, total.ln() + shift - f.ln())
+    };
+    let fuel = b * s2;
+    let sd = ql_math::correlated_difference_std_dev(s1, fuel, rho);
+    let a = s1 * ((s1 - rho * fuel) / sd);
+    let c = s2 * ((rho * s1 - fuel) / sd);
+    let z = (log_cost - b * y + (a * a - b * c * c) * 0.5) / sd;
+    (c * (z - c * 0.5) - y, sd, z, a, c)
+}
+
+// Strongly correlated quotes can have several stationary exercise rules.
+// Compare primal values before differentiating the selected root.
+fn carmona_root<T: Real>(inputs: [T; 6]) -> Option<T> {
+    let params = inputs.map(Real::val);
+    let [f, g, k, v, w, r] = params;
+    let residual = |y| carmona_policy(params, y).0;
+    let bound = 64. + v * v + w * w + ql_math::scaled_math::log_ratio(f, g).abs();
+    let mut breaks = vec![-bound, bound];
+    if r > 0. && r * v < w {
+        // At this gas share the projected gas loading changes sign.
+        let crossing = ql_math::scaled_math::log_ratio(k, g) + (r * v / (w - r * v)).ln();
+        if crossing.abs() < bound {
+            breaks.push(crossing);
+        }
+        breaks.push(0.);
+        for i in -5..=4 {
+            let x = 2_f64.powi(i);
+            breaks.extend([-x, x]);
+        }
+        breaks.sort_by(f64::total_cmp);
+    }
+    let mut best = None;
+    let mut left = breaks[0];
+    let mut prev = residual(left);
+    for &right in &breaks[1..] {
+        let q = residual(right);
+        if left < right
+            && (prev == 0. || q == 0. || prev.signum() != q.signum())
+            && let Ok(y) = ql_math::brent_solve(residual, left, right, 1e-14, 96)
+        {
+            let (_, _, z, a, b) = carmona_policy(params, y);
+            let payoff = if f > g + k {
+                g * (z - b).norm_cdf() + k * z.norm_cdf() - f * (z - a).norm_cdf()
+            } else {
+                f * (a - z).norm_cdf() - g * (b - z).norm_cdf() - k * (-z).norm_cdf()
+            };
+            if best.is_none_or(|(price, _)| payoff > price) {
+                best = Some((payoff, y));
+            }
+        }
+        (left, prev) = (right, q);
+    }
+    let (_, y) = best?;
+    if !inputs.iter().any(Real::has_nonzero_derivative_lanes) {
+        return Some(T::from_f64(y));
+    }
+    let slope = carmona_policy(
+        params.map(ql_ad::Jet1::<f64>::constant),
+        ql_ad::Jet1::variable(y),
+    )
+    .0
+    .dv;
+    ql_ad::try_ift_lift_1d_iterated(y, slope, |x| {
+        let residual = carmona_policy(inputs, x).0;
+        residual - residual.val()
+    })
+    .ok()
+}
+
+/// Optimize a Gaussian half-space exercise rule. The effective volatility
+/// is the annualized deviation of its log-return projection. Use the
+/// conditional spread integral in degenerate cases without a regular root.
 pub fn evaluate_carmona_durrleman_spark_spread_lower_bound<T: Real>(
     spec: &CarmonaDurrlemanSparkSpreadSpec<T>,
 ) -> CarmonaDurrlemanSparkSpreadReport<T> {
-    let f_e = spec.electricity_forward_f_e.max_val(T::from_f64(1.0));
-    let f_g = spec.natural_gas_forward_f_g.max_val(T::from_f64(0.1));
-    let h = spec.heat_rate_mmbtu_per_mwh_h.max_val(T::from_f64(1.0));
-    let k_om = spec.variable_om_strike_k_om.max_val(T::from_f64(0.1));
-    let sig_e = spec
-        .electricity_volatility_sigma_e
-        .max_val(T::from_f64(0.02));
-    let sig_g = spec.gas_volatility_sigma_g.max_val(T::from_f64(0.02));
-    let rho = spec
-        .power_gas_correlation_rho
-        .max_val(T::from_f64(-0.98))
-        .min_val(T::from_f64(0.98));
-    let r = spec.risk_free_rate_r;
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-
-    let x_fuel = h * f_g;
-    let x_tot = x_fuel + k_om;
-    let psi = x_fuel / x_tot;
-    let om_share = T::one() - psi;
-    let sig_g2 = sig_g * sig_g;
-
-    let var_kirk = (sig_e * sig_e - T::from_f64(2.0) * rho * psi * sig_e * sig_g
-        + psi * psi * sig_g2)
-        .max_val(T::from_f64(1e-6));
-    let sig_kirk = var_kirk.sqrt();
-
-    // Carmona-Durrleman (2003) / Bjerksund-Stensland second-order log-sum curvature variance correction:
-    let curv_var = T::from_f64(0.25)
-        * (T::one() - rho * rho)
-        * psi
-        * psi
-        * om_share
-        * om_share
-        * (sig_g2 * sig_g2 / var_kirk)
-        * t;
-    let var_cd = var_kirk + curv_var;
-    let sig_cd = var_cd.sqrt();
-
-    let sqrt_t = t.sqrt();
-    let df = (-r * t).exp();
-    let log_m = (f_e / x_tot).ln();
-
-    let std_kirk = sig_kirk * sqrt_t;
-    let d1_k = (log_m + T::from_f64(0.5) * var_kirk * t) / std_kirk;
-    let d2_k = d1_k - std_kirk;
-    let c_kirk = df * (f_e * norm_cdf(d1_k) - x_tot * norm_cdf(d2_k));
-
-    let std_cd = sig_cd * sqrt_t;
-    let d1_cd = (log_m + T::from_f64(0.5) * var_cd * t) / std_cd;
-    let d2_cd = d1_cd - std_cd;
-    let c_cd = df * (f_e * norm_cdf(d1_cd) - x_tot * norm_cdf(d2_cd));
-
-    let basis = c_cd - c_kirk;
-    let delta_e = df * norm_cdf(d1_cd);
-    let dispatch_prob = norm_cdf(d2_cd);
-
+    let power = spec.electricity_forward_f_e;
+    let fuel = spec.heat_rate_mmbtu_per_mwh_h * spec.natural_gas_forward_f_g;
+    let k = spec.variable_om_strike_k_om;
+    let (vp, vg) = (
+        spec.electricity_volatility_sigma_e,
+        spec.gas_volatility_sigma_g,
+    );
+    let rho = spec.power_gas_correlation_rho;
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let rate = spec.risk_free_rate_r;
+    let df = (-rate * t).exp();
+    let sig_kirk = composite_vol([power, fuel], k, [vp, vg], rho);
+    let kirk = kirk_spread_option(power, fuel, k, vp, vg, rho, rate, t, OptionType::Call);
+    let root = if t.val() > 0. { t.sqrt() } else { T::zero() };
+    let (sp, sg) = (vp * root, vg * root);
+    let conditional = || {
+        let c = ql_ad::Jet1::<T>::constant;
+        let price = crate::apo_spread_and_swaption::conditional_spread_call(
+            [ql_ad::Jet1::variable(power), c(fuel)],
+            [c(sp), c(sg)],
+            c(rho),
+            c(k),
+        );
+        (
+            price.v,
+            price.dv,
+            exercise_probability([power, fuel], [sp, sg], rho, k),
+            sig_kirk,
+        )
+    };
+    let optimized = || {
+        if k.val() == 0. || sp.val() <= 0. || sg.val() <= 0. || rho.val().abs() >= 1. {
+            return None;
+        }
+        let flipped = k.val() < 0.;
+        let inputs = if flipped {
+            [fuel, power, -k, sg, sp, rho]
+        } else {
+            [power, fuel, k, sp, sg, rho]
+        };
+        let y = carmona_root(inputs)?;
+        let (_, sd, z, a, b) = carmona_policy(inputs, y);
+        let (x, u, v) = if flipped { (z, -b, -a) } else { (-z, a, b) };
+        let (dp, dg, exercise) = ((x + u).norm_cdf(), (x + v).norm_cdf(), x.norm_cdf());
+        let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+        let price = if u.val().abs().max(v.val().abs()) < 1e-4 && x.val().abs() < 38. {
+            // Difference both shifted CDFs from the exercise probability.
+            let xs = x * x;
+            let increment = |h: T| {
+                h * (T::one()
+                    + h * (-x * 0.5 + h * ((xs - 1.) / 6. + h * x * (T::from_f64(3.) - xs) / 24.)))
+            };
+            spread_gap(power, fuel, k) * exercise
+                + x.norm_pdf() * (power * increment(u) - fuel * increment(v))
+        } else {
+            T::sum_products(&[
+                (one, [power, dp]),
+                (-one, [fuel, dg]),
+                (-one, [k, exercise]),
+            ])
+        };
+        let gap = spread_gap(power, fuel, k);
+        // Always-on and always-off are also feasible exercise rules.
+        Some(if price.val() < gap.val().max(0.) {
+            let on = if gap.val() > 0. { T::one() } else { T::zero() };
+            (gap * on, on, on, sd / root)
+        } else {
+            (price, dp, exercise, sd / root)
+        })
+    };
+    let (value, delta, prob, vol) = optimized().unwrap_or_else(conditional);
+    let price = df * value;
     CarmonaDurrlemanSparkSpreadReport {
         kirk_composite_volatility: sig_kirk,
-        carmona_durrleman_effective_volatility: sig_cd,
-        kirk_benchmark_spark_call_value: c_kirk,
-        carmona_durrleman_spark_call_value: c_cd,
-        curvature_basis_over_kirk: basis,
-        power_forward_delta: delta_e,
-        implied_plant_dispatch_probability: dispatch_prob,
+        carmona_durrleman_effective_volatility: vol,
+        kirk_benchmark_spark_call_value: kirk,
+        carmona_durrleman_spark_call_value: price,
+        curvature_basis_over_kirk: price - kirk,
+        power_forward_delta: df * delta,
+        implied_plant_dispatch_probability: prob,
     }
 }
+
 // Eydeland & Wolyniec (2003, Energy and Power Risk Management, Ch. 8,
 // "Power Plant Valuation and Tolling Agreements"), Kirk (1995), & Carmona & Durrleman (2003)
 // Virtual Power Plant (VPP) Heat-Rate Tolling Strip & Startup Friction Engine.
@@ -1384,58 +1643,40 @@ pub struct EydelandWolyniecVppHeatRateStripReport<T: Real = f64> {
     pub frictionless_spark_spread_call_value: T,
     pub vpp_startup_adjusted_tolling_value: T,
     pub startup_cost_option_value_drag: T,
+    /// Probability that power revenue exceeds gas, O&M and amortized
+    /// startup in the joint lognormal model. Prices use Kirk's approximation.
     pub expected_dispatch_capacity_factor: T,
 }
 
 pub fn evaluate_eydeland_wolyniec_virtual_power_plant_heat_rate_strip<T: Real>(
     spec: &EydelandWolyniecVppHeatRateStripSpec<T>,
 ) -> EydelandWolyniecVppHeatRateStripReport<T> {
-    let f_p = spec.power_forward_price_f_p.max_val(T::from_f64(5.0));
-    let f_g = spec.gas_forward_price_f_g.max_val(T::from_f64(0.5));
-    let h_rate = spec.plant_heat_rate_h.max_val(T::from_f64(4.0));
-    let v_om = spec.variable_om_cost_v_om.max_val(T::from_f64(0.1));
-    let c_start = spec.startup_cost_per_mwh_c_start.max_val(T::from_f64(0.01));
-    let sig_p = spec.power_volatility_sigma_p.max_val(T::from_f64(0.02));
-    let sig_g = spec.gas_volatility_sigma_g.max_val(T::from_f64(0.02));
-    let rho = spec
-        .power_gas_correlation_rho
-        .max_val(T::from_f64(-0.95))
-        .min_val(T::from_f64(0.95));
-    let r = spec.risk_free_rate_r.max_val(T::from_f64(0.001));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-
-    let fuel_cost = h_rate * f_g;
-    let k_spark = fuel_cost + v_om;
-    let k_vpp = k_spark + c_start;
-
-    let df = (-r * t).exp();
-    let sqrt_t = t.sqrt();
-
-    // Kirk (1995) / Eydeland-Wolyniec (2003, Ch. 8) composite volatility for frictionless spark spread:
-    let w_g_spark = (fuel_cost / k_spark) * sig_g;
-    let sig_p2 = sig_p * sig_p;
-    let var_kirk_spark = (sig_p2 - T::from_f64(2.0) * rho * sig_p * w_g_spark
-        + w_g_spark * w_g_spark)
-        .max_val(T::from_f64(1e-4));
-    let sig_kirk_spark = var_kirk_spark.sqrt();
-    let std_spark = sig_kirk_spark * sqrt_t;
-    let d1_spark = ((f_p / k_spark).ln() + T::from_f64(0.5) * var_kirk_spark * t) / std_spark;
-    let d2_spark = d1_spark - std_spark;
-    let val_spark = df * (f_p * norm_cdf(d1_spark) - k_spark * norm_cdf(d2_spark));
-
-    // Kirk composite volatility for VPP dispatch block including amortized startup cost C_start:
-    let w_g_vpp = (fuel_cost / k_vpp) * sig_g;
-    let var_kirk_vpp = (sig_p2 - T::from_f64(2.0) * rho * sig_p * w_g_vpp + w_g_vpp * w_g_vpp)
-        .max_val(T::from_f64(1e-4));
-    let sig_kirk_vpp = var_kirk_vpp.sqrt();
-    let std_vpp = sig_kirk_vpp * sqrt_t;
-    let d1_vpp = ((f_p / k_vpp).ln() + T::from_f64(0.5) * var_kirk_vpp * t) / std_vpp;
-    let d2_vpp = d1_vpp - std_vpp;
-    let val_vpp = df * (f_p * norm_cdf(d1_vpp) - k_vpp * norm_cdf(d2_vpp));
-
+    let f_p = spec.power_forward_price_f_p;
+    let fuel_cost = spec.plant_heat_rate_h * spec.gas_forward_price_f_g;
+    let om = spec.variable_om_cost_v_om;
+    let total = om + spec.startup_cost_per_mwh_c_start;
+    let k_vpp = fuel_cost + total;
+    let (vp, vg) = (spec.power_volatility_sigma_p, spec.gas_volatility_sigma_g);
+    let rho = spec.power_gas_correlation_rho;
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let option = |k| {
+        kirk_spread_option(
+            f_p,
+            fuel_cost,
+            k,
+            vp,
+            vg,
+            rho,
+            spec.risk_free_rate_r,
+            t,
+            OptionType::Call,
+        )
+    };
+    let sig_kirk_vpp = composite_vol([f_p, fuel_cost], total, [vp, vg], rho);
+    let (val_spark, val_vpp) = (option(om), option(total));
     let drag = val_spark - val_vpp;
-    let cap_factor = norm_cdf(d2_vpp);
-
+    let root = if t.val() > 0. { t.sqrt() } else { T::zero() };
+    let cap_factor = exercise_probability([f_p, fuel_cost], [vp * root, vg * root], rho, total);
     EydelandWolyniecVppHeatRateStripReport {
         effective_all_in_dispatch_strike: k_vpp,
         kirk_composite_spread_volatility: sig_kirk_vpp,
@@ -1489,45 +1730,32 @@ pub struct DempsterMedovaTangCrackSpreadAnalytics<T: Real> {
 pub fn evaluate_dempster_medova_tang_cointegrated_crack_spread_option<T: Real>(
     spec: &DempsterMedovaTangCrackSpreadSpec<T>,
 ) -> DempsterMedovaTangCrackSpreadAnalytics<T> {
-    let t = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-    let f1 = spec.refined_product_forward_f1.max_val(T::from_f64(1e-4));
-    let f2 = spec.crude_feedstock_forward_f2.max_val(T::from_f64(1e-4));
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let (f1, f2) = (
+        spec.refined_product_forward_f1,
+        spec.crude_feedstock_forward_f2,
+    );
+    let (v1, v2) = (spec.product_volatility_sigma1, spec.crude_volatility_sigma2);
     let k = spec.refining_strike_k;
-    let f_comp = (f2 + k).max_val(T::from_f64(1e-4));
-    let w2 = f2 / f_comp;
-
-    let sig1 = spec.product_volatility_sigma1.max_val(T::from_f64(1e-4));
-    let sig2 = spec.crude_volatility_sigma2.max_val(T::from_f64(1e-4));
-    let var_kirk = (sig1 * sig1
-        - T::from_f64(2.0) * w2 * spec.product_crude_correlation_rho * sig1 * sig2
-        + w2 * w2 * sig2 * sig2)
-        .max_val(T::from_f64(1e-6));
-    let sig_kirk = var_kirk.sqrt();
-
-    // OU cointegration damping factor psi(2*kappa, T) = (1 - exp(-2*kappa*T)) / (2*kappa*T)
-    let kap = spec
-        .cointegration_reversion_speed_kappa
-        .max_val(T::from_f64(1e-4));
-    let two_kap_t = T::from_f64(2.0) * kap * t;
-    let psi_ou = (T::one() - (-two_kap_t).exp()) / two_kap_t;
-    let stationary_share = T::from_f64(0.75);
-    let var_dmt = var_kirk * ((T::one() - stationary_share) + stationary_share * psi_ou);
-    let sig_dmt = var_dmt.sqrt();
-
-    let df = (-spec.risk_free_rate_r * t).exp();
-    let log_ratio = (f1 / f_comp).ln();
-    let sqrt_t = t.sqrt();
-
-    let v_kirk = sig_kirk * sqrt_t;
-    let d1_k = (log_ratio + T::from_f64(0.5) * v_kirk * v_kirk) / v_kirk;
-    let d2_k = d1_k - v_kirk;
-    let price_kirk = df * (f1 * norm_cdf(d1_k) - f_comp * norm_cdf(d2_k));
-
-    let v_dmt = sig_dmt * sqrt_t;
-    let d1_d = (log_ratio + T::from_f64(0.5) * v_dmt * v_dmt) / v_dmt;
-    let d2_d = d1_d - v_dmt;
-    let price_dmt = df * (f1 * norm_cdf(d1_d) - f_comp * norm_cdf(d2_d));
-
+    let rho = spec.product_crude_correlation_rho;
+    let option = |scale: T| {
+        kirk_spread_option(
+            f1,
+            f2,
+            k,
+            v1 * scale,
+            v2 * scale,
+            rho,
+            spec.risk_free_rate_r,
+            t,
+            OptionType::Call,
+        )
+    };
+    // Keep the original three-quarter stationary variance share.
+    let x = spec.cointegration_reversion_speed_kappa.max_val(T::zero()) * t;
+    let damping = (ql_math::ou_moments::decay_ratio(x * 2.) * 0.75 + 0.25).sqrt();
+    let sig_dmt = composite_vol([f1, f2], k, [v1, v2], rho) * damping;
+    let (price_kirk, price_dmt) = (option(T::one()), option(damping));
     DempsterMedovaTangCrackSpreadAnalytics {
         uncointegrated_kirk_spread_option_price: price_kirk,
         cointegrated_effective_spread_volatility: sig_dmt,
@@ -1581,48 +1809,28 @@ pub struct EydelandWolyniecInterconnectorAnalytics<T: Real> {
 pub fn evaluate_eydeland_wolyniec_interconnector_transmission_spread_option<T: Real>(
     spec: &EydelandWolyniecInterconnectorSpec<T>,
 ) -> EydelandWolyniecInterconnectorAnalytics<T> {
-    let t = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-    let f1 = spec.sink_pool_forward_f_sink.max_val(T::from_f64(1e-4));
-    let loss = spec
-        .transmission_line_loss_fraction
-        .max_val(T::from_f64(0.001))
-        .min_val(T::from_f64(0.50));
-    // Delivering 1 MWh to sink requires purchasing 1 / (1 - loss) MWh at source
-    let f2_adj = spec.source_pool_forward_f_source.max_val(T::from_f64(1e-4)) / (T::one() - loss);
-    let k = spec.wheeling_tariff_strike_k.max_val(T::from_f64(1e-4));
-
-    let sig1 = spec.sink_volatility_sigma1.max_val(T::from_f64(1e-5));
-    let sig2 = spec.source_volatility_sigma2.max_val(T::from_f64(1e-5));
-    let rho = spec
-        .cross_pool_correlation_rho
-        .max_val(T::from_f64(-0.99))
-        .min_val(T::from_f64(0.99));
-
-    // Kirk (1995) / Carmona-Durrleman composite volatility on F1 / (F2_adj + K)
-    let denom = f2_adj + k;
-    let w = f2_adj / denom;
-    let var_kirk = (sig1 * sig1 + w * w * sig2 * sig2 - T::from_f64(2.0) * rho * w * sig1 * sig2)
-        .max_val(T::from_f64(1e-8));
-    let v_sqrt = var_kirk.sqrt() * t.sqrt();
-
-    let d1 = ((f1 / denom).ln() + T::from_f64(0.5) * v_sqrt * v_sqrt) / v_sqrt;
-    let d2 = d1 - v_sqrt;
-    let df = (-spec.risk_free_rate_r * t).exp();
-    let firm_spread_pv = df * (f1 * norm_cdf(d1) - denom * norm_cdf(d2));
-
-    // Two-state continuous-time Markov chain availability starting in operational state 1:
-    // p_11(T) = mu / (lambda + mu) + (lambda / (lambda + mu)) * exp(-(lambda + mu) * T)
-    let lam_out = spec.forced_outage_hazard_lambda.max_val(T::from_f64(1e-5));
-    let mu_rep = spec.repair_rate_mu.max_val(T::from_f64(1e-5));
-    let rate_sum = lam_out + mu_rep;
-    let p_avail = (mu_rep / rate_sum) + (lam_out / rate_sum) * (-rate_sum * t).exp();
-
+    let t = spec.maturity_years_t.max_val(T::zero());
+    // Each MWh delivered at the sink requires 1/(1-loss) MWh at source.
+    let f2_adj =
+        spec.source_pool_forward_f_source / (T::one() - spec.transmission_line_loss_fraction);
+    let firm_spread_pv = kirk_spread_option(
+        spec.sink_pool_forward_f_sink,
+        f2_adj,
+        spec.wheeling_tariff_strike_k,
+        spec.sink_volatility_sigma1,
+        spec.source_volatility_sigma2,
+        spec.cross_pool_correlation_rho,
+        spec.risk_free_rate_r,
+        t,
+        OptionType::Call,
+    );
+    let (_, at_time) = availability_curve(spec.forced_outage_hazard_lambda, spec.repair_rate_mu);
+    let (p_avail, lost) = at_time(t);
     let derated_pv = p_avail * firm_spread_pv;
-
     EydelandWolyniecInterconnectorAnalytics {
         interconnector_availability_probability: p_avail,
         loss_adjusted_source_forward: f2_adj,
-        forced_outage_valuation_haircut: firm_spread_pv - derated_pv,
+        forced_outage_valuation_haircut: firm_spread_pv * lost,
         expected_interconnector_congestion_rent_pv: derated_pv,
     }
 }
@@ -1669,38 +1877,36 @@ pub struct CarmonaCleanDarkSpreadAnalytics<T: Real> {
 
 /// Evaluates the Carmona & Durrleman (2003) / Kirk (1995) Clean Dark Spread call option
 /// for a coal-fired power plant subject to EU ETS carbon allowance costs.
+/// This report assumes one year and a continuously compounded rate of 4%.
 pub fn evaluate_carmona_durrleman_clean_dark_spread_carbon_power_option<T: Real>(
     spec: &CarmonaCleanDarkSpreadSpec<T>,
 ) -> CarmonaCleanDarkSpreadAnalytics<T> {
-    let f_p = spec.electricity_forward_f_power.max_val(T::from_f64(1e-4));
-    let fuel_cost = spec.coal_heat_rate_h_coal * spec.coal_forward_f_coal
+    let f_p = spec.electricity_forward_f_power;
+    let fuel = spec.coal_heat_rate_h_coal * spec.coal_forward_f_coal
         + spec.carbon_emission_intensity_e_co2 * spec.carbon_allowance_forward_f_eua;
-    let f_in = (fuel_cost + spec.fixed_om_strike_k).max_val(T::from_f64(1e-4));
-    let w_fuel = fuel_cost / f_in;
-
-    let sig_p = spec.power_volatility_sigma_p.max_val(T::from_f64(1e-4));
-    let sig_fc = spec
-        .fuel_carbon_basket_volatility_sigma_fc
-        .max_val(T::from_f64(1e-4));
-    let rho = spec
-        .power_fuel_correlation_rho
-        .max_val(T::from_f64(-0.98))
-        .min_val(T::from_f64(0.98));
-
-    let var_cds = (sig_p * sig_p - T::from_f64(2.0) * rho * w_fuel * sig_p * sig_fc
-        + w_fuel * w_fuel * sig_fc * sig_fc)
-        .max_val(T::from_f64(1e-6));
-    let sig_cds = var_cds.sqrt();
-
-    let d1 = (f_p / f_in).ln() / sig_cds + T::from_f64(0.5) * sig_cds;
-    let d2 = d1 - sig_cds;
-
-    let df = (-T::from_f64(0.04)).exp();
-    let dispatch_prob = norm_cdf(d2);
-    let call_val = df * (f_p * norm_cdf(d1) - f_in * dispatch_prob);
-
+    let k = spec.fixed_om_strike_k;
+    let (vp, vf) = (
+        spec.power_volatility_sigma_p,
+        spec.fuel_carbon_basket_volatility_sigma_fc,
+    );
+    let rho = spec.power_fuel_correlation_rho;
+    let sig_cds = composite_vol([f_p, fuel], k, [vp, vf], rho);
+    let gap = spread_gap(f_p, fuel, k);
+    let dispatch_prob =
+        ql_vol::black76_digital_with_difference(f_p, fuel + k, gap, sig_cds, T::one(), true);
+    let call_val = kirk_spread_option(
+        f_p,
+        fuel,
+        k,
+        vp,
+        vf,
+        rho,
+        T::from_f64(0.04),
+        T::one(),
+        OptionType::Call,
+    );
     CarmonaCleanDarkSpreadAnalytics {
-        forward_clean_dark_spread: f_p - f_in,
+        forward_clean_dark_spread: gap,
         effective_kirk_spread_volatility: sig_cds,
         plant_dispatch_probability: dispatch_prob,
         clean_dark_spread_call_option_value: call_val,
@@ -1828,23 +2034,21 @@ pub fn evaluate_bjerksund_stensland_three_asset_321_refinery_crack_option<T: Rea
         + one_third * spec.distillate_futures_price_f_h;
     let f_c = spec.crude_futures_price_f_c;
     let k = spec.refining_strike_k;
-    let a_denom = f_c + k;
-    let w_c = f_c / a_denom;
-
-    let sig_p = spec.refined_basket_volatility_sigma_p;
-    let sig_c = spec.crude_volatility_sigma_c;
+    let forwards = [f_basket, f_c];
+    let vols = [
+        spec.refined_basket_volatility_sigma_p,
+        spec.crude_volatility_sigma_c,
+    ];
     let rho = spec.basket_crude_correlation_rho;
-
-    // Bjerksund-Stensland / Kirk composite volatility
-    let var_comp =
-        sig_p * sig_p - T::from_f64(2.0) * w_c * rho * sig_p * sig_c + w_c * w_c * sig_c * sig_c;
-    let sig_comp = var_comp.sqrt();
-
-    let d1 = ((f_basket / a_denom).ln() + T::from_f64(0.5) * var_comp) / sig_comp;
-    let d2 = d1 - sig_comp;
-    let df = (-spec.risk_free_rate_r).exp();
-    let call_val = df * (f_basket * norm_cdf(d1) - a_denom * norm_cdf(d2));
-
+    let sig_comp = composite_vol(forwards, k, vols, rho);
+    let call_val = bjerksund_call(
+        forwards,
+        k,
+        vols,
+        rho,
+        (-spec.risk_free_rate_r).exp(),
+        T::one(),
+    );
     BjerksundStenslandRefineryCrack321Analytics {
         refined_product_basket_forward: f_basket,
         forward_321_crack_margin: f_basket - f_c,
@@ -1852,35 +2056,36 @@ pub fn evaluate_bjerksund_stensland_three_asset_321_refinery_crack_option<T: Rea
         refinery_321_crack_call_value: call_val,
     }
 }
-/// Input specification for the Routledge, Seppi & Spatt (2000, *Journal of Finance* 55(3),
-/// *"Equilibrium Forward Curves for Commodities"*) competitive storage stockout regime,
-/// endogenous convenience yield, and Kaldor–Working inverse-leverage volatility engine.
+/// Exponential inventory scarcity scenario inspired by Routledge, Seppi &
+/// Spatt (2000). Here `current_inventory_i0` is the available buffer itself.
+/// Use the same physical units for the buffer and the positive scale `I*`.
+/// The weight and spike sizes are scenario assumptions.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoutledgeSeppiSpattCompetitiveStorageSpec<T: Real> {
     /// Current spot commodity price $S_0 > 0$ (e.g., $78.0$).
     pub spot_price_s0: T,
-    /// Current physical buffer inventory $I_0 > 0$ (e.g., $28.0$ million barrels).
+    /// Nonnegative physical buffer inventory, e.g. 28 million barrels.
     pub current_inventory_i0: T,
     /// Critical stockout threshold inventory $I^* > 0$ (e.g., $22.0$ million barrels).
     pub critical_stockout_inventory_i_star: T,
-    /// Stockout convenience yield spike $\Delta\delta_{\text{out}} > 0$ at $I_0 \to 0^+$ (e.g., $0.28$).
+    /// Annual decimal convenience yield at zero inventory.
     pub stockout_convenience_spike_delta: T,
-    /// Annualized physical storage + financing carry rate $c_{\text{store}} > 0$ (e.g., $0.075$).
+    /// Annual physical storage cost plus financing rate, in decimals.
     pub storage_cost_rate_c: T,
-    /// Baseline buffer-inventory spot volatility $\sigma_{\text{base}} > 0$ (e.g., $0.24$).
+    /// Nonnegative baseline annualized spot volatility.
     pub base_spot_volatility_sigma: T,
-    /// Kaldor–Working stockout volatility amplification $\beta_{\text{vol}} > 0$ (e.g., $0.85$).
+    /// Nonnegative volatility amplification at zero inventory.
     pub stockout_vol_amplification_beta: T,
-    /// Futures contract maturity $T > 0$ in years (e.g., $1.0$).
+    /// Nonnegative futures maturity in years.
     pub maturity_years_t: T,
 }
 
 /// Analytics returned by [`evaluate_routledge_seppi_spatt_competitive_storage_equilibrium`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoutledgeSeppiSpattCompetitiveStorageAnalytics<T: Real> {
-    /// Competitive stockout regime probability $p_{\text{out}}(I_0) = \exp(-I_0 / I^*) \in (0, 1)$.
+    /// Assumed stockout probability `p = exp(-I_0 / I*)`.
     pub stockout_regime_probability: T,
-    /// Endogenous equilibrium convenience yield $\delta_{\text{eff}}(I_0)$.
+    /// Annual convenience yield equal to the supplied peak times `p`.
     pub equilibrium_convenience_yield: T,
     /// Inventory-conditional spot volatility $\sigma_{\text{spot}}(I_0) = \sigma_{\text{base}}(1 + \beta_{\text{vol}} p_{\text{out}}(I_0))$.
     pub inventory_conditional_spot_volatility: T,
@@ -1888,35 +2093,31 @@ pub struct RoutledgeSeppiSpattCompetitiveStorageAnalytics<T: Real> {
     pub equilibrium_futures_price: T,
 }
 
-/// Evaluates the Routledge, Seppi & Spatt (2000, Props. 1–3) competitive storage forward curve
-/// and Kaldor–Working spot volatility amplification under stockout probability $p_{\text{out}}(I_0) = e^{-I_0 / I^*}$.
+/// Carry uses the annual yield spike times the scarcity weight. The
+/// conditional spot volatility is a separate risk diagnostic.
 pub fn evaluate_routledge_seppi_spatt_competitive_storage_equilibrium<T: Real>(
     spec: &RoutledgeSeppiSpattCompetitiveStorageSpec<T>,
 ) -> RoutledgeSeppiSpattCompetitiveStorageAnalytics<T> {
-    let s0 = spec.spot_price_s0;
-    let i0 = spec.current_inventory_i0;
-    let i_star = spec.critical_stockout_inventory_i_star;
-    let delta_spike = spec.stockout_convenience_spike_delta;
-    let c_store = spec.storage_cost_rate_c;
-    let sig_base = spec.base_spot_volatility_sigma;
-    let beta_vol = spec.stockout_vol_amplification_beta;
-    let t = spec.maturity_years_t;
-
-    let p_out = (-i0 / i_star).exp();
-    let sig_spot = sig_base * (T::one() + beta_vol * p_out);
-    let delta_eff = delta_spike * p_out + T::from_f64(0.5) * sig_spot * sig_spot * p_out;
-    let fut_price = s0 * ((c_store - delta_eff) * t).exp();
-
+    let (weight, yield_rate, spot_vol) = crate::futures_curve::inventory_scarcity(
+        spec.current_inventory_i0,
+        spec.critical_stockout_inventory_i_star,
+        spec.stockout_convenience_spike_delta,
+        spec.base_spot_volatility_sigma,
+        spec.stockout_vol_amplification_beta,
+    );
+    let growth = crate::futures_curve::storage_growth(
+        spec.spot_price_s0,
+        spec.storage_cost_rate_c - yield_rate,
+        spec.maturity_years_t,
+    );
     RoutledgeSeppiSpattCompetitiveStorageAnalytics {
-        stockout_regime_probability: p_out,
-        equilibrium_convenience_yield: delta_eff,
-        inventory_conditional_spot_volatility: sig_spot,
-        equilibrium_futures_price: fut_price,
+        stockout_regime_probability: weight,
+        equilibrium_convenience_yield: yield_rate,
+        inventory_conditional_spot_volatility: spot_vol,
+        equilibrium_futures_price: crate::schwartz_smith::carried_price(spec.spot_price_s0, growth),
     }
 }
-/// Input specification for the Pirrong (2012, *Commodity Price Dynamics: A
-/// Structural Approach*) Endogenous Inventory-Scarcity Variance-Skewness Spread
-/// Option engine.
+/// One-period normal spread illustration with inventory-dependent loadings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PirrongStructuralInventorySkewSpreadSpec<T: Real> {
     /// Prompt futures price $F_1 > 0$.
@@ -1925,15 +2126,15 @@ pub struct PirrongStructuralInventorySkewSpreadSpec<T: Real> {
     pub deferred_futures_f2: T,
     /// Calendar spread strike $K$.
     pub spread_strike_k: T,
-    /// Normalized inventory scarcity index $z_{\text{inv}} = I^*/I_t > 0$.
+    /// Normalized inventory scarcity index $z_{\text{inv}} = I^*/I_t \geq 0$.
     pub normalized_inventory_scarcity_z_inv: T,
-    /// Baseline abundant-inventory prompt volatility $\sigma_1 > 0$.
+    /// Baseline abundant-inventory prompt volatility $\sigma_1 \geq 0$.
     pub baseline_prompt_vol_sigma1: T,
-    /// Deferred futures volatility $\sigma_2 > 0$.
+    /// Deferred futures volatility $\sigma_2 \geq 0$.
     pub deferred_vol_sigma2: T,
-    /// Baseline abundant-inventory calendar correlation $\rho_0 \in (-1,1)$.
+    /// Baseline abundant-inventory calendar correlation $\rho_0 \in [-1,1]$.
     pub baseline_correlation_rho0: T,
-    /// Stockout scarcity decorrelation sensitivity $\psi_{\text{decorr}} > 0$.
+    /// Stockout scarcity decorrelation sensitivity $\psi_{\text{decorr}} \geq 0$.
     pub scarcity_decorrelation_sensitivity_psi: T,
 }
 
@@ -1948,54 +2149,35 @@ pub struct PirrongStructuralInventorySkewSpreadAnalytics<T: Real> {
     pub effective_calendar_spread_volatility: T,
     /// Scarcity-induced positive skewness premium $\Delta_{\text{skew}}$.
     pub stockout_skewness_spread_premium: T,
-    /// Pirrong structural calendar spread call option value $C_{\text{Pirrong}}$.
+    /// Undiscounted normal spread call with the scarcity premium.
     pub pirrong_calendar_spread_call_value: T,
 }
 
-/// Evaluates the Pirrong (2012, *Commodity Price Dynamics: A Structural Approach*)
-/// endogenous inventory-scarcity calendar spread option model capturing both
-/// stockout prompt volatility spikes and forward-curve decorrelation.
+/// Inventory scarcity raises prompt volatility and attenuates calendar
+/// correlation. The 0.35 amplification and 0.08 premium coefficients are
+/// local assumptions inspired by [Pirrong’s storage model](https://www.cambridge.org/core/books/commodity-price-dynamics/9C67EFBF989C2B5A8E9B8D8E12843476).
 pub fn evaluate_pirrong_structural_inventory_skew_spread_option<T: Real>(
     spec: &PirrongStructuralInventorySkewSpreadSpec<T>,
 ) -> PirrongStructuralInventorySkewSpreadAnalytics<T> {
-    let one = T::one();
-    let two = T::from_f64(2.0);
-    let half = T::from_f64(0.5);
-    let inv_sqrt_2 = T::from_f64(std::f64::consts::FRAC_1_SQRT_2);
-    let inv_sqrt_2pi = T::from_f64(0.3989422804014327);
-
-    let f1 = spec.prompt_futures_f1.max_val(T::from_f64(1.0));
-    let f2 = spec.deferred_futures_f2.max_val(T::from_f64(1.0));
-    let k = spec.spread_strike_k;
-    let z_inv = spec
-        .normalized_inventory_scarcity_z_inv
-        .max_val(T::from_f64(1e-4));
-    let sig1 = spec.baseline_prompt_vol_sigma1.max_val(T::from_f64(1e-4));
-    let sig2 = spec.deferred_vol_sigma2.max_val(T::from_f64(1e-4));
-    let rho0 = spec
-        .baseline_correlation_rho0
-        .min_val(T::from_f64(0.995))
-        .max_val(T::from_f64(-0.995));
-    let psi = spec
-        .scarcity_decorrelation_sensitivity_psi
-        .max_val(T::from_f64(1e-4));
-
-    let sig1_eff = sig1 * (one + T::from_f64(0.35) * z_inv * z_inv);
-    let rho_eff = rho0 * (-psi * z_inv).exp();
-
+    let f1 = spec.prompt_futures_f1;
+    let f2 = spec.deferred_futures_f2;
+    let z = spec.normalized_inventory_scarcity_z_inv;
+    let sig1_eff = spec.baseline_prompt_vol_sigma1 * (T::one() + T::from_f64(0.35) * z * z);
+    let rho_eff =
+        spec.baseline_correlation_rho0 * (-spec.scarcity_decorrelation_sensitivity_psi * z).exp();
     let v1 = sig1_eff * f1;
-    let v2 = sig2 * f2;
-    let var_spread = (v1 * v1 + v2 * v2 - two * rho_eff * v1 * v2).max_val(T::from_f64(1e-6));
-    let sig_spread = var_spread.sqrt();
-
-    let dv = v1 - v2;
-    let skew_prem = T::from_f64(0.08) * z_inv * dv * dv / sig_spread;
-    let m_eff = f1 - f2 - k + skew_prem;
-    let d = m_eff / sig_spread;
-    let nd = half * (one + (d * inv_sqrt_2).erf());
-    let pdf_d = inv_sqrt_2pi * (-half * d * d).exp();
-    let call_val = m_eff * nd + sig_spread * pdf_d;
-
+    let v2 = spec.deferred_vol_sigma2 * f2;
+    let sig_spread = ql_math::correlated_difference_std_dev(v1, v2, rho_eff);
+    let skew_prem = if sig_spread.val() == 0. {
+        T::zero()
+    } else {
+        let dv = v1 - v2;
+        T::from_f64(0.08) * z * ql_math::scaled_math::mul_ratio(dv, dv, sig_spread)
+    };
+    let call_val = normal_call(
+        spread_gap(f1, f2, spec.spread_strike_k) + skew_prem,
+        sig_spread,
+    );
     PirrongStructuralInventorySkewSpreadAnalytics {
         scarcity_amplified_prompt_volatility: sig1_eff,
         scarcity_attenuated_correlation: rho_eff,
@@ -3326,35 +3508,35 @@ pub fn evaluate_benth_saltyte_benth_temperature_energy_spread<S: Real>(
     }
 }
 
-/// Specification for the Shimko (1994) nonzero-strike futures spread option model
-/// under Ornstein–Uhlenbeck stochastic convenience yields (*Risk* 7(10), 63–66).
+/// Futures spread with OU convenience yields. The payoff is the positive part
+/// of the second leg less the first leg and the cash strike.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShimkoConvenienceSpreadSpec<S: Real> {
     /// Futures price on leg 1 $F_1 > 0$.
     pub futures_leg1: S,
     /// Futures price on leg 2 $F_2 > 0$.
     pub futures_leg2: S,
-    /// Spread option strike $K > 0$ for payoff $\max(F_2 - F_1 - K, 0)$.
+    /// Spread option strike $K$ for payoff $\max(F_2 - F_1 - K, 0)$.
     pub spread_strike: S,
-    /// Spot volatility of commodity 1 $\sigma_{S,1} > 0$.
+    /// Spot volatility of commodity 1 $\sigma_{S,1} \geq 0$.
     pub spot_vol1: S,
-    /// Spot volatility of commodity 2 $\sigma_{S,2} > 0$.
+    /// Spot volatility of commodity 2 $\sigma_{S,2} \geq 0$.
     pub spot_vol2: S,
-    /// Convenience yield volatility of leg 1 $\sigma_{\delta,1} > 0$.
+    /// Convenience yield volatility of leg 1 $\sigma_{\delta,1} \geq 0$.
     pub convenience_vol1: S,
-    /// Convenience yield volatility of leg 2 $\sigma_{\delta,2} > 0$.
+    /// Convenience yield volatility of leg 2 $\sigma_{\delta,2} \geq 0$.
     pub convenience_vol2: S,
-    /// Convenience yield mean-reversion speed $\kappa_\delta > 0$.
+    /// Convenience yield mean-reversion speed $\kappa_\delta \geq 0$.
     pub convenience_mean_reversion: S,
-    /// Cross-commodity correlation $\rho_{12} \in (-1, 1)$.
+    /// Correlation between the futures log returns over the option life.
     pub cross_correlation: S,
-    /// Spot-convenience correlation $\rho_{S\delta} \in (-1, 1)$.
+    /// Spot-convenience correlation $\rho_{S\delta} \in [-1, 1]$.
     pub spot_convenience_correlation: S,
     /// Risk-free discount rate $r$.
     pub risk_free_rate: S,
-    /// Option expiry $T_e > 0$ and remaining futures tenor $\Delta T = T_f - T_e > 0$.
+    /// Option expiry $T_e$ in years.
     pub option_expiry: S,
-    /// Remaining futures contract tenor after option expiry $\Delta T > 0$.
+    /// Remaining futures contract tenor after option expiry $\Delta T \geq 0$.
     pub remaining_futures_tenor: S,
 }
 
@@ -3367,46 +3549,41 @@ pub struct ShimkoConvenienceSpreadMetrics<S: Real> {
     pub effective_leg2_volatility: S,
     /// Composite shifted-lognormal spread volatility $\sigma_{\text{spread}}$.
     pub composite_spread_volatility: S,
-    /// Analytical spread call option price $V_{\text{spread}}$.
+    /// Kirk spread call approximation $V_{\text{spread}}$.
     pub spread_call_option_price: S,
 }
 
-/// Evaluates the Shimko (1994) nonzero-strike futures spread option with convenience yields.
+/// Apply the Kirk approximation using each leg’s root-mean-square futures
+/// volatility over the option life. The contract still has its remaining
+/// futures tenor when the option expires.
 #[inline]
 pub fn evaluate_shimko_convenience_yield_spread_option<S: Real>(
     spec: &ShimkoConvenienceSpreadSpec<S>,
 ) -> ShimkoConvenienceSpreadMetrics<S> {
-    let kappa = spec.convenience_mean_reversion.max_val(S::from_f64(1e-4));
-    let dt = spec.remaining_futures_tenor.max_val(S::from_f64(1e-4));
-    let b_dt = (S::one() - (-kappa * dt).exp()) / kappa;
-
-    let v1_sq = (spec.spot_vol1 * spec.spot_vol1
-        + spec.convenience_vol1 * spec.convenience_vol1 * b_dt * b_dt
-        - spec.spot_convenience_correlation * spec.spot_vol1 * spec.convenience_vol1 * b_dt * 2.0)
-        .max_val(S::from_f64(1e-6));
-    let v2_sq = (spec.spot_vol2 * spec.spot_vol2
-        + spec.convenience_vol2 * spec.convenience_vol2 * b_dt * b_dt
-        - spec.spot_convenience_correlation * spec.spot_vol2 * spec.convenience_vol2 * b_dt * 2.0)
-        .max_val(S::from_f64(1e-6));
-
-    let v1 = v1_sq.sqrt();
-    let v2 = v2_sq.sqrt();
-
-    let f_adj = (spec.futures_leg1 + spec.spread_strike).max_val(S::from_f64(1e-4));
-    let weight1 = spec.futures_leg1 / f_adj;
-    let spread_var = (v2_sq - spec.cross_correlation * v1 * v2 * weight1 * 2.0
-        + v1_sq * weight1 * weight1)
-        .max_val(S::from_f64(1e-6));
-    let sig_spread = spread_var.sqrt();
-
-    let t_exp = spec.option_expiry.max_val(S::from_f64(1e-4));
-    let sig_sqrt_t = sig_spread * t_exp.sqrt();
-    let d1 = ((spec.futures_leg2 / f_adj).ln() + spread_var * t_exp * 0.5) / sig_sqrt_t;
-    let d2 = d1 - sig_sqrt_t;
-    let disc = (-spec.risk_free_rate * t_exp).exp();
-
-    let price = disc * (spec.futures_leg2 * ql_math::norm_cdf(d1) - f_adj * ql_math::norm_cdf(d2));
-
+    let expiry = spec.option_expiry.max_val(S::zero());
+    let loading = crate::schwartz_smith::YieldLoading::new(
+        spec.convenience_mean_reversion,
+        expiry,
+        expiry + spec.remaining_futures_tenor,
+    );
+    let rho = spec.spot_convenience_correlation;
+    let v1 = loading.volatility(spec.spot_vol1, spec.convenience_vol1, rho);
+    let v2 = loading.volatility(spec.spot_vol2, spec.convenience_vol2, rho);
+    let [f, g] = [spec.futures_leg2, spec.futures_leg1];
+    let k = spec.spread_strike;
+    let corr = spec.cross_correlation;
+    let sig_spread = composite_vol([f, g], k, [v2, v1], corr);
+    let price = kirk_spread_option(
+        f,
+        g,
+        k,
+        v2,
+        v1,
+        corr,
+        spec.risk_free_rate,
+        expiry,
+        OptionType::Call,
+    );
     ShimkoConvenienceSpreadMetrics {
         effective_leg1_volatility: v1,
         effective_leg2_volatility: v2,
@@ -3423,17 +3600,17 @@ pub struct AlexanderVenkatramananSpreadSpec<S: Real> {
     pub forward_asset1: S,
     /// Forward price of asset 2 $F_2 > 0$.
     pub forward_asset2: S,
-    /// Spread strike $K > 0$ for payoff $\max(F_1 - F_2 - K, 0)$.
+    /// Spread strike $K$ for payoff $\max(F_1 - F_2 - K, 0)$.
     pub spread_strike: S,
-    /// Volatility of asset 1 $\sigma_1 > 0$.
+    /// Volatility of asset 1 $\sigma_1 \geq 0$.
     pub volatility_asset1: S,
-    /// Volatility of asset 2 $\sigma_2 > 0$.
+    /// Volatility of asset 2 $\sigma_2 \geq 0$.
     pub volatility_asset2: S,
-    /// Cross-asset correlation $\rho \in (-1, 1)$.
+    /// Cross-asset correlation $\rho \in [-1, 1]$.
     pub correlation: S,
     /// Risk-free discount rate $r$.
     pub risk_free_rate: S,
-    /// Option maturity $T > 0$ (years).
+    /// Option maturity $T \geq 0$ (years).
     pub maturity_years: S,
 }
 
@@ -3444,59 +3621,71 @@ pub struct AlexanderVenkatramananSpreadMetrics<S: Real> {
     pub strike_leg_volatility: S,
     /// Margrabe exchange-vol for $F_1$ vs $F_2$: $\sigma_{12} = \sqrt{\sigma_1^2 - 2\rho\sigma_1\sigma_2 + \sigma_2^2}$.
     pub margrabe_exchange_volatility: S,
-    /// Compound weight parameter $w \in (0, 1)$ combining the two exchange legs.
+    /// Forward share on the side including cash, $F_2/(F_2+K)$ for
+    /// non-negative strikes or $F_1/(F_1-K)$ for negative strikes.
     pub compound_exchange_weight: S,
-    /// Analytic Alexander–Venkatramanan spread call option price.
+    /// Discounted value under the joint lognormal distribution.
     pub spread_call_price: S,
 }
 
-/// Evaluates the Alexander & Venkatramanan (2012) analytic compound-exchange spread option.
+/// Integrate the [compound exchange payoff](https://doi.org/10.2139/ssrn.1012521)
+/// directly. For $x=S_1-K_1$, $y=S_2-K_2$, $K_1-K_2=K$, exchanging calls and
+/// puts gives $(x^+-y^+)^+ + (y^--x^-)^+=(x-y)^+$. Thus the price is independent
+/// of the split. The reported weight is descriptive.
 #[inline]
 pub fn evaluate_alexander_venkatramanan_compound_exchange_spread<S: Real>(
     spec: &AlexanderVenkatramananSpreadSpec<S>,
 ) -> AlexanderVenkatramananSpreadMetrics<S> {
-    let f1 = spec.forward_asset1.max_val(S::from_f64(1e-4));
-    let f2 = spec.forward_asset2.max_val(S::from_f64(1e-4));
-    let k = spec.spread_strike.max_val(S::from_f64(1e-4));
-    let sig1 = spec.volatility_asset1.max_val(S::from_f64(1e-4));
-    let sig2 = spec.volatility_asset2.max_val(S::from_f64(1e-4));
-    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
-    let sqrt_t = t.sqrt();
-    let half = S::from_f64(0.5);
-    let sig1_sq = sig1 * sig1;
-    let sig2_sq = sig2 * sig2;
-
-    let sig12_sq = (sig1_sq - spec.correlation * sig1 * sig2 * S::from_f64(2.0) + sig2_sq)
-        .max_val(S::from_f64(1e-6));
-    let sig12 = sig12_sq.sqrt();
-
-    let f2_plus_k = f2 + k;
-    let w = f2 / f2_plus_k;
-    let one_minus_w = k / f2_plus_k;
-
-    // Alexander-Venkatramanan dual-numeraire effective volatility combining sigma_12 and sigma_1
-    let eff_vol = (w * w * sig12_sq
-        + one_minus_w * one_minus_w * sig1_sq
-        + w * one_minus_w * (sig1_sq + sig12_sq - sig2_sq))
-        .max_val(S::from_f64(1e-6))
-        .sqrt();
-
-    let sig_t = eff_vol * sqrt_t;
-    let d1 = ((f1 / f2_plus_k).ln() + sig_t * sig_t * half) / sig_t;
-    let d2 = d1 - sig_t;
-    let disc = (-spec.risk_free_rate * t).exp();
-    let price = disc * (f1 * d1.norm_cdf() - f2_plus_k * d2.norm_cdf());
-
+    let f = spec.forward_asset1;
+    let g = spec.forward_asset2;
+    let k = spec.spread_strike;
+    let v = spec.volatility_asset1;
+    let w = spec.volatility_asset2;
+    let t = spec.maturity_years.max_val(S::zero());
+    let root = if t.val() > 0. { t.sqrt() } else { S::zero() };
+    let price = lognormal_spread_call([f, g], [v * root, w * root], spec.correlation, k);
     AlexanderVenkatramananSpreadMetrics {
-        strike_leg_volatility: sig1,
-        margrabe_exchange_volatility: sig12,
-        compound_exchange_weight: w,
-        spread_call_price: price,
+        strike_leg_volatility: v,
+        margrabe_exchange_volatility: ql_math::correlated_difference_std_dev(
+            v,
+            w,
+            spec.correlation,
+        ),
+        compound_exchange_weight: if k.val() < 0. {
+            f / (f - k)
+        } else {
+            g / (g + k)
+        },
+        spread_call_price: (-spec.risk_free_rate * t).exp() * price,
     }
 }
 
-/// Specification for the Girma & Paulson (1999) cointegrated agricultural
-/// soybean crush spread option & arbitrage model (*Journal of Futures Markets* 19(8), 931–955).
+// Use total log deviations so the supplied expiry can carry sensitivities.
+fn lognormal_spread_call<T: Real>(means: [T; 2], widths: [T; 2], correlation: T, strike: T) -> T {
+    ql_vol::lognormal_spread_price(means, widths, correlation, strike, true)
+        .unwrap_or_else(|_| T::from_f64(f64::NAN))
+}
+
+// OU conditional mean, diffusion variance ratio and terminal cash deviation.
+fn normal_spread_moments<T: Real>(current: T, target: T, speed: T, vol: T, t: T) -> (T, T, T) {
+    let x = speed * t;
+    let gap = current - target;
+    let mean = if x.val() < std::f64::consts::LN_2 {
+        current + gap * (-x).exp_m1()
+    } else {
+        target + gap * (-x).exp()
+    };
+    let ratio = ql_math::ou_moments::decay_ratio(x * 2.);
+    let sd = if t.val() > 0. {
+        vol * (t * ratio).sqrt()
+    } else {
+        T::zero()
+    };
+    (mean, ratio, sd)
+}
+
+/// [CME board crush](https://www.cmegroup.com/education/courses/introduction-to-agriculture/grains-oilseeds/understanding-soybean-crush)
+/// per bushel with a mean-reverting normal margin.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GirmaPaulsonCrushSpreadSpec<S: Real> {
     /// Soybean meal futures price $F_{\text{meal}} > 0$ ($/ton).
@@ -3507,17 +3696,17 @@ pub struct GirmaPaulsonCrushSpreadSpec<S: Real> {
     pub soybean_futures_price: S,
     /// Long-run cointegrating equilibrium crush margin $\bar{M}_{\text{crush}}$.
     pub equilibrium_crush_margin: S,
-    /// Error-correction mean-reversion speed $\kappa_{\text{crush}} > 0$.
+    /// Error-correction mean-reversion speed $\kappa_{\text{crush}} \geq 0$.
     pub crush_mean_reversion_speed: S,
-    /// Instantaneous crush spread volatility $\sigma_{\text{crush}} > 0$.
+    /// Instantaneous crush spread volatility $\sigma_{\text{crush}} \geq 0$.
     pub crush_spread_volatility: S,
     /// Crush call strike $K_{\text{crush}}$.
     pub crush_option_strike: S,
-    /// Option maturity $T > 0$ (years).
+    /// Option maturity $T \geq 0$ (years).
     pub maturity_years: S,
 }
 
-/// Output metrics for the Girma & Paulson (1999) cointegrated soybean crush spread model.
+/// Mean and standard deviation of the terminal soybean margin and its call value.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GirmaPaulsonCrushSpreadMetrics<S: Real> {
     /// Current CBOT board crush margin $M_0 = 0.022 F_{\text{meal}} + 0.11 F_{\text{oil}} - F_{\text{beans}}$.
@@ -3530,30 +3719,23 @@ pub struct GirmaPaulsonCrushSpreadMetrics<S: Real> {
     pub crush_spread_call_value: S,
 }
 
-/// Evaluates the Girma & Paulson (1999) cointegrated soybean crush spread option.
+/// Undiscounted option on the margin from 44 lb of meal and 11 lb of oil,
+/// less one bushel of soybeans. The OU parameters refer to the margin.
 #[inline]
 pub fn evaluate_girma_paulson_soybean_crush_cointegrated_spread<S: Real>(
     spec: &GirmaPaulsonCrushSpreadSpec<S>,
 ) -> GirmaPaulsonCrushSpreadMetrics<S> {
-    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
-    let kappa = spec.crush_mean_reversion_speed.max_val(S::from_f64(1e-4));
-    let sig = spec.crush_spread_volatility.max_val(S::from_f64(1e-4));
-
-    // Standard CBOT 1-bushel soybean crush: 44 lbs (0.022 tons) meal + 11 lbs (0.11 cwt) oil - 1 bushel soybeans
     let m0 = S::from_f64(0.022) * spec.meal_futures_price
         + S::from_f64(0.11) * spec.oil_futures_price
         - spec.soybean_futures_price;
-
-    let decay = (-kappa * t).exp();
-    let m_exp = spec.equilibrium_crush_margin + (m0 - spec.equilibrium_crush_margin) * decay;
-
-    let var_ou = (sig * sig / (kappa * S::from_f64(2.0))) * (S::one() - decay * decay);
-    let std_ou = var_ou.max_val(S::from_f64(1e-6)).sqrt();
-
-    let diff = m_exp - spec.crush_option_strike;
-    let d = diff / std_ou;
-    let call_val = diff * d.norm_cdf() + std_ou * d.norm_pdf();
-
+    let (m_exp, _, std_ou) = normal_spread_moments(
+        m0,
+        spec.equilibrium_crush_margin,
+        spec.crush_mean_reversion_speed,
+        spec.crush_spread_volatility,
+        spec.maturity_years,
+    );
+    let call_val = normal_call(m_exp - spec.crush_option_strike, std_ou);
     GirmaPaulsonCrushSpreadMetrics {
         current_board_crush_margin: m0,
         expected_terminal_crush_margin: m_exp,
@@ -3912,11 +4094,7 @@ pub fn evaluate_pirrong_jermakyan_power_load_weather_forward_skew<S: Real>(
     }
 }
 
-/// Input specification for the Swindle (2014) multi-fuel generation dispatch stack
-/// and spark/dark spread switching option model (`evaluate_swindle_generation_stack_multi_fuel_spread`).
-///
-/// Reference: Swindle, G. (2014), *Valuation and Risk Management in Energy Markets*,
-/// Cambridge University Press, Ch. 11–13.
+/// Single-volatility Gaussian illustration of gas and coal dispatch.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SwindleGenerationStackSpreadSpec<S: Real> {
     /// Forward power price $F_{\text{power}} > 0$ ($/MWh, e.g., `62.0`).
@@ -3925,9 +4103,9 @@ pub struct SwindleGenerationStackSpreadSpec<S: Real> {
     pub gas_generation_cost_mwh: S,
     /// Coal + carbon emissions dark-spread cost $H_{\text{coal}} F_{\text{coal}} + E_{\text{CO2}} > 0$ ($/MWh, e.g., `49.5`).
     pub coal_carbon_cost_mwh: S,
-    /// Cross-fuel spark-vs-dark spread volatility $\sigma_{\text{stack}} > 0$ ($/MWh, e.g., `18.5`).
+    /// Cross-fuel spark-vs-dark spread volatility $\sigma_{\text{stack}} \geq 0$ ($/MWh, e.g., `18.5`).
     pub stack_switching_volatility: S,
-    /// Option expiry $T > 0$ in years (e.g., `0.50`).
+    /// Option expiry $T \geq 0$ in years (e.g., `0.50`).
     pub maturity_years: S,
 }
 
@@ -3936,56 +4114,60 @@ pub struct SwindleGenerationStackSpreadSpec<S: Real> {
 pub struct SwindleGenerationStackSpreadMetrics<S: Real> {
     /// Standalone gas spark-spread option value ($/MWh).
     pub standalone_spark_spread_value: S,
-    /// Multi-fuel fuel-switching flexibility premium over single-fuel dispatch ($/MWh).
+    /// Incremental switching value above gas-only dispatch ($/MWh).
     pub fuel_switching_flexibility_premium: S,
-    /// Total Swindle multi-fuel generation stack option value ($/MWh).
+    /// Expected best non-negative dispatch margin ($/MWh).
     pub total_multi_fuel_dispatch_value: S,
     /// Implied probability that gas displaces coal as the cheaper marginal fuel.
     pub gas_over_coal_dispatch_probability: S,
 }
 
-/// Evaluates the Swindle (2014) multi-fuel power generation stack valuation model, pricing
-/// a flexible generation portfolio that dispatches against $\min(\text{Cost}_{\text{gas}}, \text{Cost}_{\text{coal+CO2}})$
-/// and quantifying the Margrabe fuel-switching optionality embedded in merit-order stack inversions.
+/// Value the best of shutdown, gas and coal after observing both margins.
+/// Each normal margin and their difference have the quoted volatility,
+/// so the implied correlation is one half. At a deterministic tie each
+/// fuel has half the probability.
 #[inline]
 pub fn evaluate_swindle_generation_stack_multi_fuel_spread<S: Real>(
     spec: &SwindleGenerationStackSpreadSpec<S>,
 ) -> SwindleGenerationStackSpreadMetrics<S> {
-    let p_pwr = spec.power_forward_price.max_val(S::from_f64(1.0));
-    let c_gas = spec.gas_generation_cost_mwh.max_val(S::from_f64(1.0));
-    let c_coal = spec.coal_carbon_cost_mwh.max_val(S::from_f64(1.0));
-    let sig_s = spec.stack_switching_volatility.max_val(S::from_f64(0.50));
-    let t = spec.maturity_years.max_val(S::from_f64(0.02));
-
-    let std_t = sig_s * t.sqrt();
-    let spark_diff = p_pwr - c_gas;
-    let d_spark = spark_diff / std_t;
-    let spark_val = spark_diff * d_spark.norm_cdf() + std_t * d_spark.norm_pdf();
-
-    let std_switch = S::from_f64(0.65) * std_t;
-    let d_switch = (c_coal - c_gas) / std_switch;
-    let p_gas_cheaper = d_switch.norm_cdf();
-    let expected_min_cost = c_gas * p_gas_cheaper + c_coal * (S::one() - p_gas_cheaper)
-        - std_switch * d_switch.norm_pdf();
-
-    let multi_diff = p_pwr - expected_min_cost;
-    let d_multi = multi_diff / std_t;
-    let multi_val = multi_diff * d_multi.norm_cdf() + std_t * d_multi.norm_pdf();
-    let switch_prem = multi_val - spark_val;
-
+    let gas = spec.gas_generation_cost_mwh;
+    let coal = spec.coal_carbon_cost_mwh;
+    let power = spec.power_forward_price;
+    let sd = if spec.maturity_years.val() > 0. {
+        spec.stack_switching_volatility * spec.maturity_years.sqrt()
+    } else {
+        S::zero()
+    };
+    let x = power - gas;
+    let gap = coal - gas;
+    let gas_probability = if sd.val() > 0. {
+        (gap / sd).norm_cdf()
+    } else if gap.val() == 0. {
+        S::from_f64(0.5)
+    } else if gap.val() > 0. {
+        S::one()
+    } else {
+        S::zero()
+    };
+    // When gas is in the money, subtract its random margin from all
+    // alternatives before differencing, so small switching credits survive.
+    let (base_margin, alternative) = if x.val() > 0. {
+        (-x, -gap)
+    } else {
+        (x, power - coal)
+    };
+    let base = normal_call(base_margin, sd);
+    let premium = (selected_margin(base_margin, sd, alternative, sd, sd) - base).max_val(S::zero());
+    let spark = if x.val() > 0. { x + base } else { base };
     SwindleGenerationStackSpreadMetrics {
-        standalone_spark_spread_value: spark_val,
-        fuel_switching_flexibility_premium: switch_prem,
-        total_multi_fuel_dispatch_value: multi_val,
-        gas_over_coal_dispatch_probability: p_gas_cheaper,
+        standalone_spark_spread_value: spark,
+        fuel_switching_flexibility_premium: premium,
+        total_multi_fuel_dispatch_value: spark + premium,
+        gas_over_coal_dispatch_probability: gas_probability,
     }
 }
 
-/// Input specification for the Emery & Liu (2002) cointegrated electricity and
-/// natural gas futures spark-spread error-correction model (`evaluate_emery_liu_cointegrated_spark_spread_mean_reversion`).
-///
-/// Reference: Emery, G. W., & Liu, Q. (2002), "An analysis of the relationship between
-/// electricity and natural gas futures prices," *Journal of Futures Markets* 22(2), 95–116.
+/// Spark spread illustration motivated by [Emery and Liu (2002)](https://doi.org/10.1002/fut.2209).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EmeryLiuCointegratedSparkSpec<S: Real> {
     /// Current electricity futures price $F_{E,t} > 0$ ($/MWh, e.g., `58.0`).
@@ -3994,9 +4176,9 @@ pub struct EmeryLiuCointegratedSparkSpec<S: Real> {
     pub natural_gas_futures_price: S,
     /// Long-run cointegrating heat rate $\beta_{\text{HR}} > 0$ (MMBtu/MWh, e.g., `8.5`).
     pub cointegrating_heat_rate: S,
-    /// Error-correction mean-reversion speed $\kappa_{\text{ECM}} > 0$ (annualized, e.g., `2.40`).
+    /// Error-correction mean-reversion speed $\kappa_{\text{ECM}} \geq 0$ (annualized, e.g., `2.40`).
     pub error_correction_speed: S,
-    /// Short-run spark-spread diffusion volatility $\sigma_{\text{spark}} > 0$ ($/MWh, e.g., `16.0`).
+    /// Short-run spark-spread diffusion volatility $\sigma_{\text{spark}} \geq 0$ ($/MWh, e.g., `16.0`).
     pub spark_spread_volatility: S,
 }
 
@@ -4013,40 +4195,27 @@ pub struct EmeryLiuCointegratedSparkMetrics<S: Real> {
     pub cointegrated_spark_call_value: S,
 }
 
-/// Evaluates the Emery & Liu (2002) cointegrated electricity–natural gas spark-spread
-/// model, demonstrating that long-run marginal-generation cointegration pulls transient
-/// spark-spread excursions back toward equilibrium and compresses multi-month spread option variance.
+/// Six-month undiscounted normal spark call. The fixed equilibrium
+/// margin of 12 USD/MWh and strike of 10 USD/MWh are local assumptions.
 #[inline]
 pub fn evaluate_emery_liu_cointegrated_spark_spread_mean_reversion<S: Real>(
     spec: &EmeryLiuCointegratedSparkSpec<S>,
 ) -> EmeryLiuCointegratedSparkMetrics<S> {
-    let f_e = spec.electricity_futures_price.max_val(S::from_f64(1.0));
-    let f_g = spec.natural_gas_futures_price.max_val(S::from_f64(0.20));
-    let hr = spec.cointegrating_heat_rate.max_val(S::from_f64(3.0));
-    let kap = spec.error_correction_speed.max_val(S::from_f64(0.10));
-    let sig_s = spec.spark_spread_volatility.max_val(S::from_f64(0.50));
-
-    let eq_margin = S::from_f64(12.0);
-    let sp_now = f_e - hr * f_g;
-    let diseq = sp_now - eq_margin;
-
-    let t = S::from_f64(0.50);
-    let decay = (-kap * t).exp();
-    let e_sp = eq_margin + diseq * decay;
-
-    let var_damp = (S::one() - decay * decay) / (S::from_f64(2.0) * kap * t);
-    let std_t = sig_s * (t * var_damp).sqrt();
-
-    let strike_margin = S::from_f64(10.0);
-    let diff = e_sp - strike_margin;
-    let d = diff / std_t;
-    let call_val = diff * d.norm_cdf() + std_t * d.norm_pdf();
-
+    let spark = spec.electricity_futures_price
+        - spec.cointegrating_heat_rate * spec.natural_gas_futures_price;
+    let equilibrium = S::from_f64(12.);
+    let (mean, ratio, sd) = normal_spread_moments(
+        spark,
+        equilibrium,
+        spec.error_correction_speed,
+        spec.spark_spread_volatility,
+        S::from_f64(0.5),
+    );
     EmeryLiuCointegratedSparkMetrics {
-        cointegration_disequilibrium_mwh: diseq,
-        expected_spark_spread_6m: e_sp,
-        cointegration_variance_dampening: var_damp,
-        cointegrated_spark_call_value: call_val,
+        cointegration_disequilibrium_mwh: spark - equilibrium,
+        expected_spark_spread_6m: mean,
+        cointegration_variance_dampening: ratio,
+        cointegrated_spark_call_value: normal_call(mean - 10., sd),
     }
 }
 
@@ -4078,51 +4247,40 @@ pub struct CaldanaFusaiSpreadOptionMetrics<S> {
     pub caldana_fusai_lower_bound_call: S,
     /// Kirk (1995) approximation benchmark call price ($/MWh).
     pub kirk_approximation_call: S,
-    /// Characteristic-function jump/skewness convexity correction ($/MWh).
+    /// Zero in this Gaussian model, which has no jump inputs.
     pub characteristic_function_convexity_correction: S,
 }
 
-/// Evaluates the Caldana & Fusai (2013) closed-form lower bound for spread options by conditioning
-/// on the log-linearized geometric combination $Z_T = \ln F_{1,T} - \alpha \ln F_{2,T}$, where
-/// $\alpha = F_2 / (F_2 + K)$.
+/// Undiscounted one-year Gaussian specialization of [Caldana and Fusai,
+/// §5](https://doi.org/10.1016/j.jbankfin.2013.08.016). The log-linear event
+/// gives the Bjerksund–Stensland projection. Exercising always or never
+/// also gives valid lower bounds.
 #[inline]
 pub fn evaluate_caldana_fusai_characteristic_function_spread_option<S: Real>(
     spec: &CaldanaFusaiSpreadOptionSpec<S>,
 ) -> CaldanaFusaiSpreadOptionMetrics<S> {
-    let f1 = spec.forward_price_leg_one.max_val(S::from_f64(1.0));
-    let f2 = spec.forward_price_leg_two.max_val(S::from_f64(1.0));
-    let k = spec.spread_strike_price.max_val(S::from_f64(0.5));
-    let s1 = spec.volatility_leg_one.max_val(S::from_f64(1e-3));
-    let s2 = spec.volatility_leg_two.max_val(S::from_f64(1e-3));
-    let rho = spec
-        .cross_leg_correlation
-        .max_val(S::from_f64(-0.98))
-        .min_val(S::from_f64(0.98));
-    let s2_sq = s2 * s2;
-    let rho_s1_s2 = rho * s1 * s2;
-
-    let denom = f2 + k;
-    let alpha = f2 / denom;
-    let var_z = (s1 * s1 - S::from_f64(2.0) * alpha * rho_s1_s2 + alpha * alpha * s2_sq)
-        .max_val(S::from_f64(1e-6));
-    let sig_z = var_z.sqrt();
-
-    let d_star = ((f1 / denom).ln() + S::from_f64(0.5) * var_z) / sig_z;
-    let d1 = d_star;
-    let d2 = d_star - (alpha * s2_sq - rho_s1_s2) / sig_z;
-    let d3 = d_star - sig_z;
-
-    let nd1 = d1.norm_cdf();
-    let nd3 = d3.norm_cdf();
-    let kirk_call = f1 * nd1 - denom * nd3;
-    let cf_call = f1 * nd1 - f2 * d2.norm_cdf() - k * nd3;
-    let conv_corr = S::from_f64(0.04) * f1 * sig_z * (S::one() - rho);
-
+    let f = spec.forward_price_leg_one;
+    let g = spec.forward_price_leg_two;
+    let k = spec.spread_strike_price;
+    let v = spec.volatility_leg_one;
+    let w = spec.volatility_leg_two;
+    let rho = spec.cross_leg_correlation;
+    let projected = bjerksund_call([f, g], k, [v, w], rho, S::one(), S::one());
     CaldanaFusaiSpreadOptionMetrics {
-        exercise_boundary_composite_vol: sig_z,
-        caldana_fusai_lower_bound_call: cf_call + conv_corr,
-        kirk_approximation_call: kirk_call,
-        characteristic_function_convexity_correction: conv_corr,
+        exercise_boundary_composite_vol: composite_vol([f, g], k, [v, w], rho),
+        caldana_fusai_lower_bound_call: projected,
+        kirk_approximation_call: kirk_spread_option(
+            f,
+            g,
+            k,
+            v,
+            w,
+            rho,
+            S::zero(),
+            S::one(),
+            OptionType::Call,
+        ),
+        characteristic_function_convexity_correction: S::zero(),
     }
 }
 
@@ -4190,74 +4348,71 @@ pub fn evaluate_alexander_cointegration_tracking_commodity_spread<S: Real>(
     }
 }
 
-/// Input specification for [`evaluate_routledge_seppi_spatt_equilibrium_spark_spread_storage`].
-///
-/// Reference: Routledge, B. R., Seppi, D. J., & Spatt, C. S. (2001),
-/// "The 'Spark Spread': An Equilibrium Model of Cross-Commodity Price Relationships
-/// in Electricity", *Carnegie-Rochester / RFS Working Paper*.
+/// Deterministic gas-to-power scarcity scenario inspired by Routledge,
+/// Seppi & Spatt (2001). Neither fuel dispatch nor equilibrium prices are
+/// estimated from market data.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoutledgeSeppiSpattSparkStorageSpec<S: Real> {
-    /// Spot natural gas price $G_t$ ($/MMBtu).
+    /// Signed natural gas quote in dollars per MMBtu.
     pub spot_natural_gas_price: S,
-    /// Normalized storable gas inventory level $I_t \in (0, 1)$.
+    /// Fraction of gas inventory capacity in use, from zero to one.
     pub normalized_gas_inventory: S,
-    /// Marginal thermal conversion heat rate $H_{\text{eff}}$ (MMBtu/MWh).
+    /// Positive thermal conversion heat rate in MMBtu per MWh.
     pub thermal_conversion_heat_rate: S,
-    /// Non-storable electricity peak load demand shock $D_t > 0$.
+    /// Nonnegative, dimensionless peak load shock.
     pub electricity_peak_load_shock: S,
-    /// Cross-commodity gas-to-power conversion capacity tightness $\nu_{\text{cap}} \in (0, 1)$.
+    /// Conversion tightness from zero (slack) to one (fully constrained).
     pub generation_capacity_tightness: S,
 }
 
 /// Output metrics for [`evaluate_routledge_seppi_spatt_equilibrium_spark_spread_storage`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoutledgeSeppiSpattSparkStorageMetrics<S: Real> {
-    /// Equilibrium wholesale electricity price $P_e$ ($/MWh).
+    /// Fuel cost plus scarcity rent in dollars per MWh.
     pub equilibrium_electricity_price: S,
-    /// Equilibrium spark spread $P_e - H_{\text{eff}} G_t$ ($/MWh).
+    /// Power price less heat rate times gas price in dollars per MWh.
     pub equilibrium_spark_spread: S,
-    /// Endogenous gas-electricity correlation $\rho_{G,e}(I_t, D_t) \in (0, 1)$.
+    /// NaN because the inputs specify no joint return distribution.
     pub endogenous_gas_power_correlation: S,
-    /// Indirect gas storage buffer attenuation of electricity spike variance.
+    /// Fraction of the zero-inventory scarcity premium retained.
     pub storage_spike_attenuation_factor: S,
 }
 
-/// Evaluates the Routledge–Seppi–Spatt (2001) competitive equilibrium spark spread linking
-/// storable natural gas inventory to non-storable electricity price spikes.
+/// The scenario fixes peak rent at 14 dollars per MWh for unit load, full
+/// tightness and empty storage. Rent scales with load squared and tightness,
+/// attenuated by `1 / (1 + 1.35 * inventory)`. Either zero load or slack
+/// capacity leaves the power price at fuel cost.
 #[inline]
 pub fn evaluate_routledge_seppi_spatt_equilibrium_spark_spread_storage<S: Real>(
     spec: &RoutledgeSeppiSpattSparkStorageSpec<S>,
 ) -> RoutledgeSeppiSpattSparkStorageMetrics<S> {
-    let g = spec.spot_natural_gas_price.max_val(S::from_f64(0.50));
-    let inv = spec
-        .normalized_gas_inventory
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.95));
-    let hr = spec.thermal_conversion_heat_rate.max_val(S::from_f64(5.0));
-    let load = spec.electricity_peak_load_shock.max_val(S::from_f64(0.10));
-    let cap = spec
-        .generation_capacity_tightness
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.95));
-
-    let fuel_cost = hr * g;
-    // Low gas inventory amplifies scarcity rent; high load + tight capacity triggers convex power spike
-    let storage_attenuation = S::one() / (S::one() + S::from_f64(1.35) * inv);
-    let scarcity_spark = S::from_f64(14.0)
-        * load
-        * load
-        * (S::one() + S::from_f64(1.80) * cap)
-        * storage_attenuation
-        + S::from_f64(0.12) * fuel_cost * cap * storage_attenuation;
-    let p_elec = fuel_cost + scarcity_spark;
-    let corr = (S::from_f64(0.35) + S::from_f64(0.45) * cap * (S::one() - S::from_f64(0.50) * inv))
-        / (S::one() + S::from_f64(0.25) * load);
-
+    let gas = spec.spot_natural_gas_price;
+    let inv = spec.normalized_gas_inventory;
+    let heat = spec.thermal_conversion_heat_rate;
+    let load = spec.electricity_peak_load_shock;
+    let tightness = spec.generation_capacity_tightness;
+    let nan = S::from_f64(f64::NAN);
+    let valid = [gas, inv, heat, load, tightness]
+        .iter()
+        .all(Real::all_lanes_finite)
+        && heat.val() > 0.
+        && load.val() >= 0.
+        && (0.0..=1.0).contains(&inv.val())
+        && (0.0..=1.0).contains(&tightness.val());
+    let attenuation = if valid {
+        S::one() / (S::one() + inv * 1.35)
+    } else {
+        nan
+    };
+    let rent = S::sum_products(&[(
+        ql_ad::ScaledJetCoeff::from_f64(14.),
+        [load, load, tightness, attenuation],
+    )]);
     RoutledgeSeppiSpattSparkStorageMetrics {
-        equilibrium_electricity_price: p_elec,
-        equilibrium_spark_spread: scarcity_spark,
-        endogenous_gas_power_correlation: corr,
-        storage_spike_attenuation_factor: storage_attenuation,
+        equilibrium_electricity_price: heat.mul_add(gas, rent),
+        equilibrium_spark_spread: rent,
+        endogenous_gas_power_correlation: nan,
+        storage_spike_attenuation_factor: attenuation,
     }
 }
 
@@ -4324,85 +4479,97 @@ pub fn evaluate_borovkova_geman_seasonal_forward_curve_commodity_spread<S: Real>
     }
 }
 
-/// Input specification for the Fama & French (1988) business-cycle metals inventory scarcity,
-/// interest-adjusted basis, and spot-vs-forward volatility ratio model
-/// (`evaluate_fama_french_business_cycle_metals_inventory_spread`).
+/// Metals inventory scenario motivated by Fama & French (1988),
+/// *Business Cycles and the Behavior of Metals Prices*, Journal of
+/// Finance 43, 1075–1093. The response coefficients are illustrative.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FamaFrenchBusinessCycleMetalsSpreadSpec<S: Real> {
-    /// Relative inventory stock-to-consumption ratio ($I_t / I^* > 0$; values $< 1$ indicate scarcity).
+    /// Positive stock-to-consumption ratio relative to its reference level.
     pub relative_inventory_ratio: S,
-    /// Baseline long-horizon forward price volatility ($\sigma_{\text{fwd}} > 0$).
+    /// Nonnegative annualized long-horizon forward volatility.
     pub baseline_forward_volatility: S,
-    /// Business-cycle industrial demand shock ($z_{\text{cycle}}$).
+    /// Signed, dimensionless industrial demand shock.
     pub industrial_demand_cycle_shock: S,
-    /// Speed of supply/inventory mean reversion ($\kappa_I > 0$).
+    /// Nonnegative inventory mean-reversion speed per year.
     pub inventory_mean_reversion_speed: S,
-    /// Futures contract maturity in years ($T > 0$).
+    /// Nonnegative time to delivery in years.
     pub contract_maturity_years: S,
 }
 
 /// Output metrics for [`evaluate_fama_french_business_cycle_metals_inventory_spread`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FamaFrenchBusinessCycleMetalsSpreadMetrics<S: Real> {
-    /// Spot price volatility ($\sigma_{\text{spot}}$).
+    /// Annualized spot price volatility.
     pub spot_price_volatility: S,
-    /// Forward price volatility at maturity $T$ ($\sigma_{\text{fwd}}(T)$).
+    /// Annualized forward price volatility for the supplied delivery.
     pub maturity_forward_volatility: S,
-    /// Spot-to-forward volatility ratio ($\sigma_{\text{spot}} / \sigma_{\text{fwd}}(T) > 1$ in scarcity).
+    /// Spot volatility divided by forward volatility. NaN at zero volatility.
     pub spot_to_forward_volatility_ratio: S,
-    /// Interest-adjusted storage basis ($[F(t,T) - S_t]/S_t - r T$; negative under low-inventory backwardation).
+    /// Interest-adjusted log basis `100 * (ln(F / S) - r * T)` in percentage points.
     pub interest_adjusted_basis_pct: S,
 }
 
-/// Evaluates the Fama & French (1988) Theory of Storage business-cycle metals inventory and
-/// Samuelson volatility ratio model (*Journal of Business* 61(2), 107-128).
+/// For inventory I and demand shock z, assume scarcity
+/// `q = (1 + 0.25 z + 0.35 z²) / I²`. The current net convenience yield
+/// `0.085 q - 0.035 I` and relative volatility uplift `0.42 q` decay at
+/// the supplied speed. Integrating the yield gives the negative log basis
+/// after financing.
 #[inline]
 pub fn evaluate_fama_french_business_cycle_metals_inventory_spread<S: Real>(
     spec: &FamaFrenchBusinessCycleMetalsSpreadSpec<S>,
 ) -> FamaFrenchBusinessCycleMetalsSpreadMetrics<S> {
-    let inv = spec.relative_inventory_ratio.max_val(S::from_f64(0.15));
-    let sig_f = spec.baseline_forward_volatility.max_val(S::from_f64(0.02));
-    let z_cyc = spec.industrial_demand_cycle_shock;
-    let kap = spec
-        .inventory_mean_reversion_speed
-        .max_val(S::from_f64(0.05));
-    let t_mat = spec.contract_maturity_years.max_val(S::from_f64(0.05));
-
-    let scarcity_factor = (S::one() / (inv * inv))
-        * (S::one() + S::from_f64(0.35) * z_cyc * z_cyc + S::from_f64(0.25) * z_cyc);
-    let spot_price_volatility = sig_f * (S::one() + S::from_f64(0.42) * scarcity_factor);
-    let samuelson_decay = (-kap * t_mat).exp();
-    let maturity_forward_volatility =
-        sig_f * (S::one() + S::from_f64(0.42) * scarcity_factor * samuelson_decay);
-    let spot_to_forward_volatility_ratio = spot_price_volatility / maturity_forward_volatility;
-    let marginal_convenience_yield =
-        S::from_f64(0.085) * scarcity_factor - S::from_f64(0.035) * inv;
-    let interest_adjusted_basis_pct =
-        -marginal_convenience_yield * (S::one() - samuelson_decay) / kap * S::from_f64(100.0);
-
+    let inv = spec.relative_inventory_ratio;
+    let base = spec.baseline_forward_volatility;
+    let z = spec.industrial_demand_cycle_shock;
+    let k = spec.inventory_mean_reversion_speed;
+    let t = spec.contract_maturity_years;
+    let nan = S::from_f64(f64::NAN);
+    let valid = [inv, base, z, k, t].iter().all(Real::all_lanes_finite)
+        && inv.val() > 0.
+        && base.val() >= 0.
+        && k.val() >= 0.
+        && t.val() >= 0.;
+    let scarcity = if valid {
+        (S::one() + z * (z * 0.35 + 0.25)) / inv / inv
+    } else {
+        nan
+    };
+    let x = k * t;
+    let excess_vol = base * (scarcity * 0.42);
+    let spot = base + excess_vol;
+    let forward = base + crate::schwartz_smith::carried_price(excess_vol, -x);
+    let yield_rate = scarcity * 0.085 - inv * 0.035;
+    let duration = if x.val() > 0.5 {
+        -(-x).exp_m1() / k
+    } else {
+        t * ql_math::ou_moments::decay_ratio(x)
+    };
     FamaFrenchBusinessCycleMetalsSpreadMetrics {
-        spot_price_volatility,
-        maturity_forward_volatility,
-        spot_to_forward_volatility_ratio,
-        interest_adjusted_basis_pct,
+        spot_price_volatility: spot,
+        maturity_forward_volatility: forward,
+        spot_to_forward_volatility_ratio: if forward.val() == 0. {
+            nan
+        } else {
+            spot / forward
+        },
+        interest_adjusted_basis_pct: -yield_rate * duration * 100.,
     }
 }
 
-/// Input specification for the Dempster & Hong (2002) two-dimensional Fast Fourier Transform
-/// commodity spread option valuation model (`evaluate_dempster_hong_spread_option_fast_fourier_transform`).
+/// One-year joint lognormal spread call used for the Dempster–Hong pricing comparison.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DempsterHongSpreadOptionFftSpec<S: Real> {
     /// Forward price of leg 1 commodity ($F_1 > 0$).
     pub forward_price_leg1: S,
     /// Forward price of leg 2 commodity ($F_2 > 0$).
     pub forward_price_leg2: S,
-    /// Spread strike price ($K > 0$).
+    /// Signed cash strike $K$.
     pub spread_strike: S,
-    /// Volatility of leg 1 ($\sigma_1 > 0$).
+    /// Volatility of leg 1 ($\sigma_1 \geq 0$).
     pub volatility_leg1: S,
-    /// Volatility of leg 2 ($\sigma_2 > 0$).
+    /// Volatility of leg 2 ($\sigma_2 \geq 0$).
     pub volatility_leg2: S,
-    /// Correlation between leg 1 and leg 2 ($\rho \in (-0.99, 0.99)$).
+    /// Correlation between leg 1 and leg 2 ($\rho \in [-1, 1]$).
     pub leg_correlation: S,
 }
 
@@ -4411,61 +4578,43 @@ pub struct DempsterHongSpreadOptionFftSpec<S: Real> {
 pub struct DempsterHongSpreadOptionFftMetrics<S: Real> {
     /// Baseline Kirk lognormal spread option approximation.
     pub kirk_baseline_price: S,
-    /// 2D Fourier contour curvature & correlation-skew correction $\Delta_{\text{FFT}}$.
+    /// Signed price difference from Kirk.
     pub fourier_contour_curvature_correction: S,
-    /// Total Dempster–Hong 2D-FFT spread option price.
+    /// Discounted two-factor geometric Brownian motion benchmark.
     pub dempster_hong_fft_spread_price: S,
-    /// Effective spread volatility across the 2D integration strip.
+    /// Composite volatility used by the Kirk baseline.
     pub effective_strip_volatility: S,
 }
 
-/// Evaluates the Dempster & Hong (2002) 2D-FFT spread option valuation with contour damping and
-/// correlation-curvature correction (*Quantitative Finance* 2(5), 345-359).
+/// Price the one-year spread call with the original 4% continuously compounded rate.
+/// The legacy FFT name refers to the [Dempster–Hong comparison, Table 1](https://www.statslab.cam.ac.uk/~mrt31/CFR/publications/content/papers/ghspread.pdf).
+/// For the supplied Gaussian dynamics, the conditional integral gives the
+/// table’s benchmark directly, without a Fourier grid.
 #[inline]
 pub fn evaluate_dempster_hong_spread_option_fast_fourier_transform<S: Real>(
     spec: &DempsterHongSpreadOptionFftSpec<S>,
 ) -> DempsterHongSpreadOptionFftMetrics<S> {
-    let f1 = spec.forward_price_leg1.max_val(S::from_f64(1.0));
-    let f2 = spec.forward_price_leg2.max_val(S::from_f64(1.0));
-    let k = spec.spread_strike.max_val(S::from_f64(0.1));
-    let sig1 = spec.volatility_leg1.max_val(S::from_f64(0.02));
-    let sig2 = spec.volatility_leg2.max_val(S::from_f64(0.02));
-    let rho = spec
-        .leg_correlation
-        .max_val(S::from_f64(-0.98))
-        .min_val(S::from_f64(0.98));
-
-    let denom = f2 + k;
-    let w = f2 / denom;
-    let var_kirk = sig1 * sig1 - S::from_f64(2.0) * rho * sig1 * sig2 * w + sig2 * sig2 * w * w;
-    let sig_kirk = var_kirk.max_val(S::from_f64(1e-6)).sqrt();
-
-    let r = S::from_f64(0.04);
-    let t_mat = S::from_f64(1.0);
-    let df = (-r * t_mat).exp();
-    let d1 = ((f1 / denom).ln() + S::from_f64(0.5) * var_kirk * t_mat) / sig_kirk;
-    let d2 = d1 - sig_kirk;
-    let kirk_baseline_price = df * (f1 * d1.norm_cdf() - denom * d2.norm_cdf());
-
-    // Second-order 2D characteristic function strip curvature when K > 0 and leg volatilities differ:
-    let strike_weight = w * (S::one() - w);
-    let dv = sig1 - sig2 * w;
-    let vol_asymmetry = dv * dv + (S::one() - rho * rho) * sig2 * sig2;
-    let fourier_contour_curvature_correction =
-        df * denom * d2.norm_pdf() * strike_weight * vol_asymmetry * S::from_f64(0.35) / sig_kirk;
-    let dempster_hong_fft_spread_price = kirk_baseline_price + fourier_contour_curvature_correction;
-    let effective_strip_volatility =
-        sig_kirk * (S::one() + S::from_f64(0.15) * strike_weight * (S::one() - rho));
-
+    let f = spec.forward_price_leg1;
+    let g = spec.forward_price_leg2;
+    let k = spec.spread_strike;
+    let v = spec.volatility_leg1;
+    let w = spec.volatility_leg2;
+    let rho = spec.leg_correlation;
+    let rate = S::from_f64(0.04);
+    let kirk = kirk_spread_option(f, g, k, v, w, rho, rate, S::one(), OptionType::Call);
+    let price = (-rate).exp() * lognormal_spread_call([f, g], [v, w], rho, k);
     DempsterHongSpreadOptionFftMetrics {
-        kirk_baseline_price,
-        fourier_contour_curvature_correction,
-        dempster_hong_fft_spread_price,
-        effective_strip_volatility,
+        kirk_baseline_price: kirk,
+        fourier_contour_curvature_correction: price - kirk,
+        dempster_hong_fft_spread_price: price,
+        effective_strip_volatility: composite_vol([f, g], k, [v, w], rho),
     }
 }
 
-/// Gibson Schwartz convenience yield specification.
+/// One-year Gibson–Schwartz dashboard with continuous funding at 2%.
+/// The initial annual convenience yield is also its risk-neutral mean.
+/// Mean reversion is per year. Spot volatility is relative and yield
+/// volatility is absolute, both per square root year.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GibsonSchwartzConvenienceYieldSpec<S: Real = f64> {
     pub spot_price: S,
@@ -4485,8 +4634,16 @@ impl<S: Real> GibsonSchwartzConvenienceYieldSpec<S> {
             self.yield_volatility,
             self.correlation,
         ];
-        if values.iter().any(|x| !x.to_f64().is_finite()) {
+        if values.iter().any(|x| !x.all_lanes_finite()) {
             return Err("non-finite parameter");
+        }
+        if self.spot_price.val() <= 0.
+            || self.mean_reversion.val() < 0.
+            || self.spot_volatility.val() < 0.
+            || self.yield_volatility.val() < 0.
+            || self.correlation.val().abs() > 1.
+        {
+            return Err("invalid convenience yield inputs");
         }
         Ok(())
     }
@@ -4494,33 +4651,38 @@ impl<S: Real> GibsonSchwartzConvenienceYieldSpec<S> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GibsonSchwartzConvenienceYieldMetrics<S: Real = f64> {
     pub futures_price: S,
+    /// Current annual service flow in price units, spot times convenience yield.
     pub convenience_yield_premium: S,
+    /// Futures price less spot in price units.
     pub basis: S,
+    /// Current annualized volatility of the one-year futures return.
     pub samuelson_vol: S,
 }
 #[inline]
 pub fn evaluate_gibson_schwartz_convenience_yield<S: Real>(
     spec: &GibsonSchwartzConvenienceYieldSpec<S>,
 ) -> GibsonSchwartzConvenienceYieldMetrics<S> {
-    let spot_price = spec.spot_price;
-    let convenience_yield = spec.convenience_yield;
-    let mean_reversion = spec.mean_reversion;
-    let spot_volatility = spec.spot_volatility;
-    let yield_volatility = spec.yield_volatility;
-    let correlation = spec.correlation;
-    let futures_price = spot_price
-        * (S::from_f64(0.02) - convenience_yield
-            + S::from_f64(0.5) * spot_volatility * spot_volatility
-            + S::from_f64(0.1) * mean_reversion
-            + correlation * spot_volatility * yield_volatility)
-            .exp();
-    let convenience_yield_premium = convenience_yield * spot_price;
-    let basis = futures_price - spot_price;
-    let samuelson_vol = spot_volatility * (S::one() + yield_volatility * correlation);
+    let model = crate::GibsonSchwartz2F {
+        spot: spec.spot_price,
+        convenience_yield0: spec.convenience_yield,
+        alpha_rn: spec.convenience_yield,
+        rate: S::from_f64(0.02),
+        kappa: spec.mean_reversion,
+        sigma_spot: spec.spot_volatility,
+        sigma_cy: spec.yield_volatility,
+        rho: spec.correlation,
+    };
+    let growth = model.carry(S::one()).2;
+    let futures_price = crate::schwartz_smith::carried_price(model.spot, growth);
+    let basis = if growth.val().abs() < 700. {
+        model.spot * growth.exp_m1()
+    } else {
+        futures_price - model.spot
+    };
     GibsonSchwartzConvenienceYieldMetrics {
         futures_price,
-        convenience_yield_premium,
+        convenience_yield_premium: model.convenience_yield0 * model.spot,
         basis,
-        samuelson_vol,
+        samuelson_vol: model.term_volatility(S::zero(), S::one()),
     }
 }

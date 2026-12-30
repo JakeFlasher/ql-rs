@@ -2,10 +2,12 @@
 //! forward start. This is quadratic variation, not a law for sampled returns.
 use crate::{
     Complex, HestonReturnProjector, PiecewiseTimeDependentHestonModel, PtdHestonPiece,
+    cos::passive_zero,
+    heston_return_moments::{cir_level, integrated_variance_terms},
     ptd_heston_and_asian::{ptd_riccati_forcing_step, ptd_riccati_step},
 };
-use ql_ad::{Real, ScaledJetCoeff as Wide, sum_products};
-use ql_math::{ou_moments::decay_ratio, quadrature::gauss_legendre};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope, sum_products};
+use ql_math::{ou_moments::decay_ratio, quadrature::gauss_legendre, scaled_math::scaled_sqrt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum VarianceWindowTransformError {
@@ -32,6 +34,8 @@ pub struct CirVarianceWindow<T: Real = f64> {
     mean: T,
     variance: T,
     sd: f64,
+    nonlinear_scale: f64,
+    deterministic: bool,
     birth: bool,
     zero_diffusion_risk: bool,
     flat_lower_tail: bool,
@@ -41,34 +45,43 @@ fn checked<T: Real>(z: Complex<T>) -> Result<Complex<T>> {
         .then_some(z)
         .ok_or(VarianceWindowTransformError::Numerical)
 }
-fn level<T: Real>(m: T, p: PtdHestonPiece<T>, u: f64) -> T {
-    let x = p.kappa * u;
-    m * (-x).exp() + p.theta * (-(-x).exp_m1())
-}
-fn points(h: f64, k: f64, mut point: impl FnMut(f64, f64)) {
-    // Resolve the mean-reversion layers at either time boundary without
-    // inserting a number of intervals proportional to k*h.
-    let mut a = vec![0., h];
-    if k * h > 6. {
-        for z in [2., 6., 14., 30., 60.] {
-            let d = z / k;
-            if d < h {
-                a.extend([d, h - d]);
-            }
-        }
-    }
-    a.sort_by(f64::total_cmp);
-    a.dedup();
+fn points(h: f64, k: f64, mut point: impl FnMut(f64, f64, f64)) {
+    // Parameterize the two mean-reversion layers from their own boundaries.
+    // Subtracting elapsed time from h loses the right-hand layer for κh≫1.
     let rule = gauss_legendre(16);
-    for t in a.windows(2) {
-        let dh = (t[1] - t[0]) * 0.5;
+    let half = 0.5 * h;
+    if k * h <= 6. {
         for (&x, &w) in rule.nodes().iter().zip(rule.weights()) {
-            point(t[0] + (1. + x) * dh, w * dh);
+            point(half * (1. + x), half * (1. - x), half * w);
         }
+        return;
+    }
+    let mut left = 0.;
+    for z in [2., 6., 14., 30., 60., f64::INFINITY] {
+        let right = (z / k).min(half);
+        let dh = (right - left) * 0.5;
+        for (&x, &w) in rule.nodes().iter().zip(rule.weights()) {
+            let d = left + (1. + x) * dh;
+            point(d, h - d, w * dh);
+            point(h - d, d, w * dh);
+        }
+        if right >= half {
+            break;
+        }
+        left = right;
     }
 }
 impl<T: Real> CirVarianceWindow<T> {
     pub fn new(
+        model: &PiecewiseTimeDependentHestonModel<T>,
+        state: T,
+        as_of: f64,
+        start: f64,
+        end: f64,
+    ) -> Result<Self> {
+        TapeScope::rollback_on_err(|| Self::build(model, state, as_of, start, end))
+    }
+    fn build(
         model: &PiecewiseTimeDependentHestonModel<T>,
         state: T,
         as_of: f64,
@@ -105,13 +118,27 @@ impl<T: Real> CirVarianceWindow<T> {
         for t in knots.windows(2) {
             let p = model.piece_at(t[0]);
             let h = t[1] - t[0];
+            // Before the first accessible positive state there is no
+            // Riccati pole, even if a later slab has positive immigration.
+            if segments.is_empty()
+                && passive_zero(m)
+                && (passive_zero(p.kappa) || passive_zero(p.theta))
+            {
+                continue;
+            }
+            // Roll a deterministic prefix forward in state units. The
+            // backward loading alone may underflow before meeting V₀.
+            if segments.is_empty() && t[0] < start && passive_zero(p.sigma_v) {
+                m = cir_level(m, p, h);
+                continue;
+            }
             segments.push(Segment {
                 p,
                 h,
                 on: t[0] >= start,
                 m,
             });
-            m = level(m, p, h);
+            m = cir_level(m, p, h);
         }
         let mut deterministic_start = true;
         let mut flat_lower_tail = false;
@@ -130,55 +157,48 @@ impl<T: Real> CirVarianceWindow<T> {
         }
         let mut g = T::zero();
         let mut gram = vec![];
-        let mut sd = 0_f64;
+        let mut nonlinear_scale = 0_f64;
         let mut birth = false;
         let mut zero_diffusion_risk = false;
         for s in segments.iter().rev() {
-            points(s.h, s.p.kappa.val(), |u, weight| {
-                let rem = s.h - u;
-                let x = s.p.kappa * rem;
-                let b = g * (-x).exp()
-                    + if s.on {
-                        decay_ratio(x) * rem
-                    } else {
-                        T::zero()
-                    };
-                let mt = level(s.m, s.p, u);
-                let xi = s.p.sigma_v;
-                if mt.val() == 0.
-                    && mt.has_nonzero_derivative_lanes()
+            let p = s.p;
+            let xi = p.sigma_v;
+            let x = p.kappa * s.h;
+            let clock = decay_ratio(x) * s.h;
+            let accrued = if s.on { clock } else { T::zero() };
+            if !passive_zero(xi) && (s.on || !passive_zero(g)) {
+                let positive = s.m.val() > 0. || (p.kappa.val() > 0. && p.theta.val() > 0.);
+                birth |= !positive
                     && xi.val() > 0.
-                    && b.val() > 0.
-                {
-                    birth = true;
-                }
-                zero_diffusion_risk |= xi.val() == 0.
-                    && xi.has_nonzero_derivative_lanes()
-                    && mt.val() > 0.
-                    && b.val() > 0.;
-                let component =
-                    Wide::from_f64(xi.val()) * b.val() * mt.val().sqrt() * weight.sqrt();
-                sd = sd.hypot(component.to_f64());
-                gram.push((Wide::from_f64(weight), [mt, b, b, xi, xi]));
-            });
-            let x = s.p.kappa * s.h;
-            g = g * (-x).exp()
-                + if s.on {
-                    decay_ratio(x) * s.h
-                } else {
-                    T::zero()
-                };
+                    && (!passive_zero(s.m) || (!passive_zero(p.kappa) && !passive_zero(p.theta)));
+                zero_diffusion_risk |= positive && xi.val() == 0.;
+                integrated_variance_terms(&mut gram, p, s.m, s.h, g, s.on);
+                let scale = xi.val() * clock.val().sqrt() * (g.val() + accrued.val()).sqrt();
+                nonlinear_scale = nonlinear_scale.max(scale);
+            }
+            g = g * (-x).exp() + accrued;
         }
         let variance = sum_products(&gram);
+        let sd = if variance.val() >= f64::MIN_POSITIVE {
+            variance.val().sqrt()
+        } else {
+            // Recover a representable width even when its square underflows.
+            scaled_sqrt(gram.iter().fold(Wide::ZERO, |sum, (w, xs)| {
+                sum + xs.iter().fold(*w, |a, x| a * x.val())
+            }))
+            .to_f64()
+        };
         if !sd.is_finite() || !variance.all_lanes_finite() {
             return Err(E::Numerical);
         }
         Ok(Self {
-            initial: state,
+            initial: segments.first().map_or(state, |s| s.m),
             segments,
             mean,
             variance,
             sd,
+            nonlinear_scale,
+            deterministic: gram.is_empty(),
             birth,
             zero_diffusion_risk,
             flat_lower_tail,
@@ -209,11 +229,22 @@ impl<T: Real> CirVarianceWindow<T> {
     }
     fn step(s: Segment<T>, h: f64, u: Complex<T>, d: Complex<T>) -> (Complex<T>, Complex<T>) {
         if s.on {
+            // Changing the unit of time keeps the Riccati discriminant
+            // finite when the correlation clock is extremely short.
+            let mut p = s.p;
+            let rate = p.kappa.val();
+            let scale = if rate > 1e150 {
+                p.kappa /= T::from_f64(rate);
+                p.sigma_v /= T::from_f64(rate.sqrt());
+                rate
+            } else {
+                1.
+            };
             ptd_riccati_forcing_step(
-                &s.p,
-                T::from_f64(h),
-                u * T::from_f64(2.),
-                Complex::from_real(s.p.kappa),
+                &p,
+                T::from_f64(h * scale),
+                u * T::from_f64(2. / scale),
+                Complex::from_real(p.kappa),
                 d,
             )
         } else {
@@ -225,13 +256,17 @@ impl<T: Real> CirVarianceWindow<T> {
             return Err(VarianceWindowTransformError::InvalidInput);
         }
         let l = -u.re.val();
-        if l <= 0. {
+        if self.deterministic || l <= 0. {
             return Ok(());
         }
         // A pole skipped by a trigonometric Riccati formula is not a finite
         // moment. Check the first real blow-up time separately on every slab.
+        // Scale the real forcing by the same law as the centered solve.
+        let scale = if l > 1e60 { l } else { 1. };
+        let l = l / scale;
         let mut d = 0.;
-        for &s in self.segments.iter().rev() {
+        for mut s in self.segments.iter().rev().copied() {
+            s.p.sigma_v *= T::from_f64(scale.sqrt());
             let k = s.p.kappa.val();
             let xi = s.p.sigma_v.val();
             let q = if s.on { l } else { 0. };
@@ -268,7 +303,19 @@ impl<T: Real> CirVarianceWindow<T> {
     /// log E[exp(−u I)] in the finite-moment half-plane. Before the observation start the
     /// incoming exponent is propagated, but no variance is accumulated.
     pub fn log_laplace(&self, u: Complex<T>) -> Result<Complex<T>> {
-        self.validate_transform(u)?;
+        TapeScope::rollback_on_err(|| {
+            TapeScope::probe(|| self.validate_transform(u))?;
+            if self.deterministic {
+                return checked(-u * self.mean);
+            }
+            let freq = u.re.val().hypot(u.im.val());
+            if freq > 1e60 && self.small_nonlinearity(freq) {
+                return checked(self.centered_integral(u, freq)? - u * self.mean);
+            }
+            self.raw_transform(u)
+        })
+    }
+    fn raw_transform(&self, u: Complex<T>) -> Result<Complex<T>> {
         let (mut d, mut c) = (Complex::zero(), Complex::zero());
         for &s in self.segments.iter().rev() {
             let (dz, dc) = Self::step(s, s.h, u, d);
@@ -281,29 +328,25 @@ impl<T: Real> CirVarianceWindow<T> {
     /// subtraction loses the characteristic phase. Integrating the centered
     /// Riccati identity `½∫E[V] (σD)² dt` removes the linear term analytically.
     pub fn centered_log_laplace(&self, u: Complex<T>) -> Result<Complex<T>> {
-        self.validate_transform(u)?;
-        let freq = u.re.val().hypot(u.im.val());
+        TapeScope::rollback_on_err(|| {
+            TapeScope::probe(|| self.validate_transform(u))?;
+            if self.deterministic {
+                return Ok(Complex::zero());
+            }
+            let freq = u.re.val().hypot(u.im.val());
+            if self.small_nonlinearity(freq) {
+                self.centered_integral(u, freq)
+            } else {
+                checked(self.raw_transform(u)? + u * self.mean)
+            }
+        })
+    }
+    fn small_nonlinearity(&self, freq: f64) -> bool {
         let root_freq = freq.sqrt();
-        let max_nonlin = self
-            .segments
-            .iter()
-            .map(|s| {
-                let sig_h = s.p.sigma_v.val() * s.h;
-                if sig_h == 0. {
-                    0.
-                } else {
-                    (sig_h * root_freq).powi(2)
-                }
-            })
-            .fold(0.0_f64, f64::max);
-        let var_phase = if self.sd == 0. {
-            0.
-        } else {
-            (root_freq * self.sd).powi(2)
-        };
-        if var_phase > 1e-3 * (freq * self.mean.val()).min(1.0) || max_nonlin > 0.05 {
-            return checked(self.log_laplace(u)? + u * self.mean);
-        }
+        (root_freq * self.sd).powi(2) <= 1e-3 * (freq * self.mean.val()).min(1.0)
+            && (root_freq * self.nonlinear_scale).powi(2) <= 0.05
+    }
+    fn centered_integral(&self, u: Complex<T>, freq: f64) -> Result<Complex<T>> {
         // A tiny diffusion can give a perfectly representable normalized
         // characteristic function at |u| so large that D² would overflow.
         // Solve for l*D, with scaled forcing l*u and diffusion sigma/sqrt(l).
@@ -314,10 +357,12 @@ impl<T: Real> CirVarianceWindow<T> {
         for &s in self.segments.iter().rev() {
             let mut scaled = s;
             scaled.p.sigma_v = s.p.sigma_v / l.sqrt();
-            points(s.h, s.p.kappa.val(), |t, wt| {
-                let b = Self::step(scaled, s.h - t, su, d).0 * (s.p.sigma_v / l);
-                out = out + b * b * (level(s.m, s.p, t) * (0.5 * wt));
-            });
+            if !passive_zero(s.p.sigma_v) {
+                points(s.h, s.p.kappa.val(), |t, remaining, wt| {
+                    let b = Self::step(scaled, remaining, su, d).0 * (s.p.sigma_v / l);
+                    out = out + b * b * (cir_level(s.m, s.p, t) * (0.5 * wt));
+                });
+            }
             d = checked(Self::step(scaled, s.h, su, d).0)?;
         }
         checked(out)

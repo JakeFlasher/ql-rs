@@ -1,4 +1,4 @@
-use ql_time::{Date, DayCounter};
+use ql_time::{Date, DayCounter, Frequency, TimeError};
 
 fn d(ymd: i32) -> Date {
     Date::from_ymd(ymd / 10000, (ymd / 100 % 100) as u8, (ymd % 100) as u8).unwrap()
@@ -70,8 +70,86 @@ fn distant_quasi_coupon_grid_is_bounded_in_both_directions() {
 }
 
 #[test]
+fn icma_long_coupons_use_the_days_in_each_determination_period() {
+    let dc = DayCounter::ActActIcma {
+        frequency: Frequency::Semiannual,
+    };
+    let (start, end) = (d(20250101), d(20250701));
+    let fraction = |a, b| dc.year_fraction(d(a), d(b), Some(start), Some(end));
+    // ICMA Primary Market Handbook A5 1.3. The surrounding halves have
+    // 184 days each, but the explicit reference half has 181.
+    for (a, b, expected) in [
+        (20241201, 20250701, 31. / 368. + 0.5),
+        (20250101, 20250901, 0.5 + 62. / 368.),
+        (20241201, 20250901, 0.5 + 93. / 368.),
+        (20241201, 20241210, 9. / 368.),
+        (20250801, 20250901, 31. / 368.),
+        (20240701, 20260701, 2.),
+    ] {
+        assert!((fraction(a, b) - expected).abs() < 1e-15, "{a}..{b}");
+        assert_eq!(fraction(b, a), -fraction(a, b));
+    }
+    assert!(
+        dc.try_year_fraction(start, end, Some(end), Some(start))
+            .is_err()
+    );
+    // February clips the civil roll day. Either adjacent reference
+    // coupon identifies the same January 31 to April 30 monthly grid.
+    let monthly = DayCounter::ActActIcma {
+        frequency: Frequency::Monthly,
+    };
+    for (rs, re) in [(20250131, 20250228), (20250228, 20250331)] {
+        assert_eq!(
+            monthly.year_fraction(d(20250131), d(20250430), Some(d(rs)), Some(d(re))),
+            0.25
+        );
+    }
+    // ISDA, The Actual/Actual Day Count Fraction (1999), pp. 6–7.
+    // The notional payment after February 29 is May 31, 92 days later.
+    let quarterly = DayCounter::ActActIcma {
+        frequency: Frequency::Quarterly,
+    };
+    let accrued =
+        |rs, re| quarterly.year_fraction(d(19991130), d(20000430), Some(d(rs)), Some(d(re)));
+    assert_eq!(accrued(19991130, 20000229), 0.25 + 61. / 368.);
+    assert_eq!(accrued(20000229, 20000531), 0.25 + 61. / 368.);
+    // A clipped February alone does not establish a month-end convention.
+    assert_eq!(
+        monthly.year_fraction(
+            d(20250130),
+            d(20250330),
+            Some(d(20250130)),
+            Some(d(20250228))
+        ),
+        2. / 12.,
+    );
+}
+
+#[test]
+fn icma_inferred_period_must_fit_the_date_range() {
+    let start = Date::MAX.add_days(-1);
+    for (frequency, days) in [
+        (Frequency::Weekly, 7),
+        (Frequency::Monthly, 30),
+        (Frequency::Annual, 365),
+    ] {
+        let dc = DayCounter::ActActIcma { frequency };
+        assert!(matches!(
+            dc.try_year_fraction(start, Date::MAX, None, None),
+            Err(TimeError::InvalidDayCount(_))
+        ));
+        // An explicitly supplied reference period can still end on the last day.
+        let reference = Date::MAX.add_days(-days);
+        let expected = 1. / f64::from(days * frequency.periods_per_year());
+        assert_eq!(
+            dc.try_year_fraction(start, Date::MAX, Some(reference), Some(Date::MAX)),
+            Ok(expected)
+        );
+    }
+}
+
+#[test]
 fn act_act_icma_splits_multi_coupon_intervals_without_reference_dates() {
-    use ql_time::Frequency;
     let yf_semi = DayCounter::ActActIcma {
         frequency: Frequency::Semiannual,
     }

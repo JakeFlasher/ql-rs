@@ -1,15 +1,14 @@
 //! Calibrate the discount curve of one currency under the other currency's collateral.
 use crate::{DatedXccyError, DatedXccyMarket, DatedXccySwap, FxFixings, XccyLeg};
-use ql_ad::{Dual, Dual2, Real};
+use ql_ad::Real;
 use ql_curves::{
-    DiscountCurve, FixingPolicy, FrozenDiscount, IndexFixings, SingleCurveHelper,
-    SingleCurveJet2Evaluator, SwapValuationDates, TodayFixing, YieldTermStructure,
+    FixingPolicy, FrozenDiscount, IndexFixings, SwapValuationDates, TodayFixing, YieldTermStructure,
 };
 use ql_instruments::IndexMarket;
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DayCounter, Period, ScheduleBuilder, TimeError,
 };
-use std::{any::Any, sync::Arc};
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Clone)]
@@ -243,85 +242,8 @@ impl DatedXccyBasisHelper {
         })
     }
 }
-impl SingleCurveHelper for DatedXccyBasisHelper {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn pillar_time(&self, reference_date: Date) -> f64 {
-        self.market.trial_clock.year_fraction(
-            reference_date,
-            self.latest_relevant_date(),
-            None,
-            None,
-        )
-    }
-    fn quote_value(&self) -> f64 {
-        self.quote
-    }
-    fn residual_curve(&self, c: &DiscountCurve<f64>) -> f64 {
-        self.residual(c).unwrap_or(f64::NAN)
-    }
-    fn residual_curve_dual(&self, c: &DiscountCurve<Dual<1>>) -> Dual<1> {
-        self.residual(c)
-            .unwrap_or_else(|_| Dual::from_value(f64::NAN))
-    }
-    fn residual_curve_jet2(
-        &self,
-        c: &DiscountCurve<Dual2<2>>,
-        quote: Dual2<2>,
-    ) -> Option<Dual2<2>> {
-        let out = match self.implied_quote(c) {
-            Ok(imp) => {
-                let diff = imp - quote;
-                if diff.all_lanes_finite() {
-                    diff
-                } else {
-                    Dual2::from_value(f64::NAN)
-                }
-            }
-            Err(_) => Dual2::from_value(f64::NAN),
-        };
-        Some(out)
-    }
-    fn boxed_jet2_evaluator(&self) -> Option<SingleCurveJet2Evaluator> {
-        let this = self.clone();
-        Some(Arc::new(move |curve, quote| {
-            <Self as SingleCurveHelper>::residual_curve_jet2(&this, curve, quote)
-                .unwrap_or_else(|| Dual2::from_value(f64::NAN))
-        }))
-    }
-    fn residual_yts(&self, c: &dyn YieldTermStructure<f64>) -> Option<f64> {
-        Some(self.residual(&c).unwrap_or(f64::NAN))
-    }
-    fn residual_yts_dual(&self, c: &dyn YieldTermStructure<Dual<1>>) -> Option<Dual<1>> {
-        Some(
-            self.residual(&c)
-                .unwrap_or_else(|_| Dual::from_value(f64::NAN)),
-        )
-    }
-    fn residual_yts_jet2(
-        &self,
-        c: &dyn YieldTermStructure<Dual2<2>>,
-        quote: Dual2<2>,
-    ) -> Option<Dual2<2>> {
-        let out = match self.implied_quote(&c) {
-            Ok(imp) => {
-                let diff = imp - quote;
-                if diff.all_lanes_finite() {
-                    diff
-                } else {
-                    Dual2::from_value(f64::NAN)
-                }
-            }
-            Err(_) => Dual2::from_value(f64::NAN),
-        };
-        Some(out)
-    }
-    fn boxed_yts_jet2_evaluator(&self) -> Option<ql_curves::SingleCurveYtsJet2Evaluator> {
-        let this = self.clone();
-        Some(Arc::new(move |curve, quote| {
-            <Self as SingleCurveHelper>::residual_yts_jet2(&this, curve, quote)
-                .unwrap_or_else(|| Dual2::from_value(f64::NAN))
-        }))
-    }
-}
+ql_curves::impl_single_curve_helper!(DatedXccyBasisHelper, |h| (
+    &h.market.trial_clock,
+    h.latest_relevant_date(),
+    h.quote
+));

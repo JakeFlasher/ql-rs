@@ -4,8 +4,9 @@ version.workspace = true
 edition.workspace = true
 repository.workspace = true
 description = "Incremental portfolio risk DAG"
-keywords=["finance","portfolio"]
-categories=["finance"]
+keywords = ["finance", "portfolio"]
+categories = ["finance"]
+
 [dependencies]
 rayon.workspace = true
 ql-ad.workspace = true
@@ -13,15 +14,20 @@ ql-math.workspace = true
 ql-time.workspace = true
 ql-curves.workspace = true
 ql-credit.workspace = true
-ql-xva = { path = "../ql-xva" }
+ql-vol.workspace = true
+ql-xva.workspace = true
 ql-models.workspace = true
 ql-scripting.workspace = true
 ql-instruments.workspace = true
 ql-rates.workspace = true
-ql-fixed-income.workspace = true
 ccb.workspace = true
 thiserror.workspace = true
 nalgebra.workspace = true
+num-rational.workspace = true
+
+[dev-dependencies]
+ql-fixed-income.workspace = true
 
 [lib]
+bench = false
 doctest = false

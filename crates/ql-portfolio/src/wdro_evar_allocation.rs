@@ -1,5 +1,7 @@
 //! Weighted loss EVaR with a type-infinity Wasserstein ball on asset returns.
-use ql_ad::Real;
+use crate::allocation::column_norm;
+use ql_ad::{Real, ScaledJetCoeff as Wide};
+use ql_math::sample_moments::{OrderedRiskSum, OrderedSum};
 use std::fmt;
 #[derive(Clone, Debug, PartialEq)]
 pub enum WdroEvarError {
@@ -46,11 +48,76 @@ pub struct WdroEvarReport<T: Real = f64> {
 use WdroEvarError::{InvalidInput, SolverFailed};
 
 pub(crate) fn sum<T: Real>(v: &[T]) -> T {
-    v.iter().copied().fold(T::zero(), |a, b| a + b)
+    let mut total = OrderedRiskSum::default();
+    for &x in v {
+        total.add(x);
+    }
+    total.value()
 }
 
 pub(crate) fn dot<T: Real>(a: &[T], b: &[T]) -> T {
-    a.iter().zip(b).fold(T::zero(), |s, (&x, &y)| s + x * y)
+    let (mut total, mut gross) = (0., 0.);
+    for (&x, &y) in a.iter().zip(b) {
+        if x.has_nonzero_derivative_lanes() || y.has_nonzero_derivative_lanes() {
+            return crate::risk_measures::dot(a, b);
+        }
+        let p = x.val() * y.val();
+        total += p;
+        gross += p.abs();
+    }
+    if total.is_normal() && total.abs() >= gross * (a.len() as f64 * f64::EPSILON / 2e-13) {
+        T::from_f64(total)
+    } else {
+        crate::risk_measures::dot(a, b)
+    }
+}
+
+// Absolute radius times the length of the signed holdings. Compute
+// directions in the same units to avoid overflowing the raw square or
+// dividing a tiny radius by a huge notional before applying the weights.
+fn shift_and_gradient<T: Real>(w: &[T], radius: T, gamma: T) -> (T, Vec<T>) {
+    let unit = w.iter().map(|x| x.val().abs()).fold(0., f64::max);
+    if unit == 0. {
+        return (T::zero(), vec![T::zero(); w.len()]);
+    }
+    let mut direction: Vec<_> = w.iter().map(|&x| x / unit).collect();
+    let length = dot(&direction, &direction).sqrt();
+    for x in &mut direction {
+        *x = (*x / length) * radius * (T::one() + gamma);
+    }
+    (radius * unit * length, direction)
+}
+
+pub(crate) fn weighted_returns<T: Real>(rows: &[&[T]], p: &[T]) -> Vec<T> {
+    let mut column = Vec::with_capacity(rows.len());
+    (0..rows[0].len())
+        .map(|i| {
+            column.clear();
+            column.extend(rows.iter().map(|r| r[i]));
+            dot(p, &column)
+        })
+        .collect()
+}
+
+// Accumulate the nominal and tilted returns separately. Adding γq to
+// each p first can discard the entire risk contribution in a hedged book.
+fn objective_gradient<T: Real>(
+    s: &WdroEvarSpec<T>,
+    rows: &[&[T]],
+    p: &[T],
+    w: &[T],
+    q: Option<&[T]>,
+) -> (T, Vec<T>) {
+    let (shift, mut g) = shift_and_gradient(w, s.radius, s.risk_aversion);
+    for (v, mean) in g.iter_mut().zip(weighted_returns(rows, p)) {
+        *v -= mean;
+    }
+    if let Some(q) = q {
+        for (v, tilted) in g.iter_mut().zip(weighted_returns(rows, q)) {
+            *v -= s.risk_aversion * tilted;
+        }
+    }
+    (shift, g)
 }
 
 pub(crate) fn weighted_scenarios<'a, T: Real>(
@@ -87,8 +154,9 @@ pub(crate) fn weighted_scenarios<'a, T: Real>(
 // q log(q/p) - q + p, expanded in y = log(q/p) when q is close to p.
 // Summing nonnegative terms retains tiny KL budgets on rare-event grids.
 fn entropy_term<T: Real>(p: T, q: T, y: T) -> T {
-    if y.val().abs() < 0.01 {
-        let series = (2..=8)
+    if y.val().abs() < 0.125 {
+        // Leave at least twelve terms after differentiating the series.
+        let series = (2..=12 + T::derivative_order().max(2))
             .rev()
             .fold(T::zero(), |s, k| (T::one() - y * s) / k as f64);
         q * y * y * series
@@ -97,8 +165,8 @@ fn entropy_term<T: Real>(p: T, q: T, y: T) -> T {
     }
 }
 
-// KL(q || p) = theta * E_q[x] - log Z, with x scaled into [-1,0].
-// Solve using primals only. Lift the root once for all probability and loss jets.
+// KL(q || p) = theta * E_q[x] - log Z, centered at the maximum loss.
+// Solve for the primal first, then lift the root for all probability and loss jets.
 pub(crate) fn empirical_tilt<T: Real>(
     loss: &[T],
     p: &[T],
@@ -107,10 +175,12 @@ pub(crate) fn empirical_tilt<T: Real>(
     if loss.iter().any(|x| !x.all_lanes_finite()) {
         return Err(SolverFailed);
     }
-    let high = loss
+    // Keep the centering loss active so a common shift cancels before tilting.
+    let &maximum = loss
         .iter()
-        .map(|x| x.val())
-        .fold(f64::NEG_INFINITY, f64::max);
+        .max_by(|a, b| a.val().total_cmp(&b.val()))
+        .ok_or(SolverFailed)?;
+    let high = maximum.val();
     let mass = loss
         .iter()
         .zip(p)
@@ -140,10 +210,6 @@ pub(crate) fn empirical_tilt<T: Real>(
                 .collect(),
         ));
     }
-    let x: Vec<_> = loss
-        .iter()
-        .map(|&l| (l - T::from_f64(high)) / range)
-        .collect();
     let target = -log_tail;
     // Tiny budgets need an accurate log ratio for the dominant atom.
     // Center at that atom while the positive exponential remains bounded.
@@ -153,14 +219,13 @@ pub(crate) fn empirical_tilt<T: Real>(
         .max_by(|(_, a), (_, b)| a.val().total_cmp(&b.val()))
         .unwrap()
         .0;
-    let center = x[mode].val();
-    let near_mean = |t: f64| target.val() < 1e-8 && -t * center < 700.;
-    let mut masses = vec![0.; x.len()];
-    let mut residual = |t: f64| {
+    let near_mean = |x: &[T], t: f64| target.val() < 1e-8 && -t * x[mode].val() < 700.;
+    let mut masses = vec![0.; loss.len()];
+    let mut residual = |x: &[T], t: f64| {
         let mut total = 0.;
-        let shifted = near_mean(t);
-        let reference = if shifted { center } else { 0. };
-        for ((a, &v), &p) in masses.iter_mut().zip(&x).zip(p) {
+        let shifted = near_mean(x, t);
+        let reference = if shifted { x[mode].val() } else { 0. };
+        for ((a, &v), &p) in masses.iter_mut().zip(x).zip(p) {
             let y = t * (v.val() - reference);
             if shifted {
                 let d = y.exp_m1();
@@ -178,20 +243,16 @@ pub(crate) fn empirical_tilt<T: Real>(
         };
         masses
             .iter()
-            .zip(&x)
+            .zip(x)
             .zip(p)
             .map(|((&a, &v), &p)| entropy_term(p.val(), a / z, t * (v.val() - reference) - log_z))
             .sum::<f64>()
             - target.val()
     };
-    let (mut lo, mut hi) = (0., 1.);
-    while residual(hi) < 0. {
-        lo = hi;
-        hi *= 2.;
-        if !hi.is_finite() {
-            return Err(SolverFailed);
-        }
-    }
+    let (x, unit, mut lo, mut hi) =
+        crate::risk_measures::bracket_tilt(loss, maximum, range, &mut residual)
+            .ok_or(SolverFailed)?;
+    let mut residual = |t| residual(&x, t);
     while hi > f64::MIN_POSITIVE && lo == 0. && residual(0.5 * hi) > 0. {
         hi *= 0.5;
     }
@@ -226,28 +287,37 @@ pub(crate) fn empirical_tilt<T: Real>(
         variance += term;
         third += term.val() * d.val();
     }
-    let theta = ql_ad::try_ift_lift_1d(
-        hi,
-        |t| {
-            let reference = T::from_f64(if near_mean(hi) { center } else { 0. });
-            let log_z = if near_mean(hi) {
-                x.iter()
-                    .zip(p)
-                    .fold(T::zero(), |s, (&v, &p)| {
-                        s + p * (t * (v - reference)).exp_m1()
-                    })
-                    .ln_1p()
-            } else {
-                z.ln()
-            };
-            let r = a.iter().zip(&x).zip(p).fold(-target, |s, ((&a, &v), &p)| {
-                s + entropy_term(p, a / z, t * (v - reference) - log_z)
-            });
-            r - T::from_f64(r.val())
-        },
-        variance * hi,
-        variance.val() + hi * third,
-    )
+    let kl_residual = |t: T, a: &[T], z: T| {
+        let reference = T::from_f64(if near_mean(&x, hi) { x[mode].val() } else { 0. });
+        let log_z = if near_mean(&x, hi) {
+            x.iter()
+                .zip(p)
+                .fold(T::zero(), |s, (&v, &p)| {
+                    s + p * (t * (v - reference)).exp_m1()
+                })
+                .ln_1p()
+        } else {
+            z.ln()
+        };
+        let r = a.iter().zip(&x).zip(p).fold(-target, |s, ((&a, &v), &p)| {
+            s + entropy_term(p, a / z, t * (v - reference) - log_z)
+        });
+        r - T::from_f64(r.val())
+    };
+    let theta = if T::derivative_order() > 2 {
+        // The entire tilted distribution changes as the trial temperature moves.
+        ql_ad::try_ift_lift_1d_iterated(hi, variance.val() * hi, |t| {
+            let a = factors(t);
+            kl_residual(t, &a, sum(&a))
+        })
+    } else {
+        ql_ad::try_ift_lift_1d(
+            hi,
+            |t| kl_residual(t, &a, z),
+            variance * hi,
+            variance.val() + hi * third,
+        )
+    }
     .map_err(|_| SolverFailed)?;
     if theta.val() <= 0. {
         return Err(SolverFailed);
@@ -255,9 +325,18 @@ pub(crate) fn empirical_tilt<T: Real>(
     let q = factors(theta);
     let z = sum(&q);
     Ok((
-        T::from_f64(range) / theta,
+        T::from_f64(unit) / theta,
         q.into_iter().map(|a| a / z).collect(),
     ))
+}
+
+fn loss_moments<T: Real>(loss: &[T], p: &[T]) -> (T, T) {
+    let mean = dot(p, loss);
+    let variance = loss
+        .iter()
+        .zip(p)
+        .fold(T::zero(), |a, (&l, &p)| a + p * (l - mean) * (l - mean));
+    (mean, variance)
 }
 
 fn evaluate<T: Real>(
@@ -268,31 +347,9 @@ fn evaluate<T: Real>(
 ) -> Result<WdroEvarReport<T>, WdroEvarError> {
     let loss: Vec<_> = rows.iter().map(|r| -dot(r, &w)).collect();
     let (_, q) = empirical_tilt(&loss, p, (-s.alpha).ln_1p())?;
-    let mean = dot(p, &loss);
-    let variance = loss
-        .iter()
-        .zip(p)
-        .fold(T::zero(), |a, (&l, &p)| a + p * (l - mean) * (l - mean));
+    let (mean, variance) = loss_moments(&loss, p);
     // The shift -radius * w / ||w|| simultaneously maximizes every loss.
-    let norm2 = dot(&w, &w);
-    let norm = if norm2.val() > 0. {
-        norm2.sqrt()
-    } else {
-        T::zero()
-    };
-    let shift = s.radius * norm;
-    let factor = if norm.val() > 0. {
-        (T::one() + s.risk_aversion) * s.radius / norm
-    } else {
-        T::zero()
-    };
-    let mut gradient: Vec<_> = w.iter().map(|&x| factor * x).collect();
-    for ((r, &p), &q) in rows.iter().zip(p).zip(&q) {
-        let m = p + s.risk_aversion * q;
-        for (g, &x) in gradient.iter_mut().zip(*r) {
-            *g -= m * x;
-        }
-    }
+    let (shift, gradient) = objective_gradient(s, rows, p, &w, Some(&q));
     let evar = dot(&q, &loss) + shift;
     let robust_mean = -mean - shift;
     if [evar, robust_mean, variance]
@@ -319,20 +376,68 @@ struct Bounds<T> {
     budget: T,
 }
 
+fn budget_residual<T: Real>(w: &[T], budget: f64) -> f64 {
+    let mut total = OrderedSum::default();
+    for x in w {
+        total.add(x.val());
+    }
+    total.add(-budget);
+    total.value()
+}
+
 impl<T: Real> Bounds<T> {
+    fn fixed(&self, i: usize) -> bool {
+        self.lo[i].val() == self.hi[i].val()
+    }
+
+    // Opposite fixed legs can dwarf the budget left for live holdings.
+    fn remaining_budget(&self) -> T {
+        let mut cash = OrderedRiskSum::default();
+        cash.add(self.budget);
+        for (i, &x) in self.lo.iter().enumerate() {
+            if self.fixed(i) {
+                cash.add(-x);
+            }
+        }
+        cash.value()
+    }
+
+    // The full objective is homogeneous. On the slice where some
+    // positions are fixed, its supporting planes have an intercept.
+    // Infer it at the current book before rounding g_i times a large leg.
+    fn support_intercept(&self, g: &mut [T], w: &[T], value: T) -> T {
+        let mut fixed = false;
+        for (i, v) in g.iter_mut().enumerate() {
+            if self.fixed(i) && self.lo[i].val() != 0. {
+                *v = T::zero();
+                fixed = true;
+            }
+        }
+        if fixed { value - dot(g, w) } else { T::zero() }
+    }
+
     // The linear minimizer fills assets in order of increasing marginal cost.
     fn vertex(&self, cost: &[T]) -> Vec<T> {
-        let mut order: Vec<_> = (0..cost.len()).collect();
+        let mut order: Vec<_> = (0..cost.len()).filter(|&i| !self.fixed(i)).collect();
         order.sort_by(|&i, &j| cost[i].val().total_cmp(&cost[j].val()));
+        // Locate the marginal asset without adding its lower bound back to
+        // the budget. A loose short limit can erase the entire residual.
+        let mut suffix = vec![0.; order.len() + 1];
+        for j in (1..order.len()).rev() {
+            suffix[j] = self.lo[order[j]].val() + suffix[j + 1];
+        }
         let mut w = self.lo.clone();
-        let mut left = self.budget - sum(&w);
-        for i in order {
-            let take = left.min_val(self.hi[i] - self.lo[i]);
-            w[i] += take;
-            left -= take;
-            if left.val() <= 0. {
+        let mut left = self.remaining_budget().val();
+        for (j, i) in order.into_iter().enumerate() {
+            if left - suffix[j + 1] <= self.hi[i].val() {
+                w[i] = T::zero();
+                w[i] = (self.budget - sum(&w))
+                    .max_val(self.lo[i])
+                    .min_val(self.hi[i]);
                 break;
             }
+            w[i] = self.hi[i];
+            left -= w[i].val();
         }
         w
     }
@@ -380,71 +485,93 @@ impl<T: Real> Bounds<T> {
     fn project(&self, w: &mut [T]) {
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
+        let budget = self.remaining_budget();
         for (i, x) in w.iter().enumerate() {
+            if self.fixed(i) {
+                continue;
+            }
             lo = lo.min(x.val() - self.hi[i].val());
             hi = hi.max(x.val() - self.lo[i].val());
         }
-        for _ in 0..64 {
-            let t = 0.5 * lo + 0.5 * hi;
+        if lo > hi {
+            w.copy_from_slice(&self.lo);
+            return;
+        }
+        // A loose limit can be hundreds of binary exponents away from the
+        // projected point. Stop at a feasible sum or adjacent floats.
+        while lo < hi {
+            let t = lo.midpoint(hi);
             if t == lo || t == hi {
                 break;
             }
             let total = w
                 .iter()
                 .enumerate()
+                .filter(|(i, _)| !self.fixed(*i))
                 .map(|(i, x)| (x.val() - t).clamp(self.lo[i].val(), self.hi[i].val()))
                 .sum::<f64>();
-            if total > self.budget.val() {
+            if total > budget.val() {
                 lo = t
             } else {
-                hi = t
+                hi = t;
+                if total == budget.val() {
+                    break;
+                }
             }
         }
         let mut free = 0;
-        let mut excess = -self.budget;
+        let mut excess = OrderedRiskSum::default();
+        excess.add(-budget);
         for (i, &x) in w.iter().enumerate() {
-            excess += if x.val() - hi <= self.lo[i].val() {
+            if self.fixed(i) {
+                continue;
+            }
+            excess.add(if x.val() - hi <= self.lo[i].val() {
                 self.lo[i]
             } else if x.val() - hi >= self.hi[i].val() {
                 self.hi[i]
             } else {
                 free += 1;
                 x
-            };
+            });
         }
         let t = if free == 0 {
             T::from_f64(hi)
         } else {
-            excess / free as f64
+            excess.value() / free as f64
         };
         for (i, x) in w.iter_mut().enumerate() {
-            *x = (*x - t).max_val(self.lo[i]).min_val(self.hi[i]);
+            *x = if self.fixed(i) {
+                self.lo[i]
+            } else {
+                (*x - t).max_val(self.lo[i]).min_val(self.hi[i])
+            };
         }
     }
 }
 
-// Positive homogeneity makes each subgradient a global linear lower bound.
 // Mix consecutive supporting planes where their two minimizing vertices
 // have equal cost. Re-minimize over the full box to certify the bound.
-fn dual_bound<T: Real>(b: &Bounds<T>, old: &[T], g: &[T]) -> T {
+fn dual_bound<T: Real>(b: &Bounds<T>, old: &[T], old_offset: T, g: &[T], offset: T) -> T {
     let v = b.vertex(g);
-    let bound = dot(g, &v);
+    let bound = offset + dot(g, &v);
     if old.is_empty() {
         return bound;
     }
-    let old_cost = dot(old, &v);
+    let old_cost = old_offset + dot(old, &v);
     if old_cost.val() <= bound.val() {
         return bound;
     }
     let u = b.vertex(old);
-    let a = old_cost - dot(old, &u);
-    let c = dot(g, &u) - bound;
+    let a = old_cost - (old_offset + dot(old, &u));
+    let c = offset + dot(g, &u) - bound;
     if a.val() <= 0. || c.val() <= 0. {
         return bound;
     }
     let t = a / (a + c);
     let mix: Vec<_> = old.iter().zip(g).map(|(&o, &g)| o + (g - o) * t).collect();
-    dot(&mix, &b.vertex(&mix)).max_val(bound)
+    let offset = old_offset + (offset - old_offset) * t;
+    (offset + dot(&mix, &b.vertex(&mix))).max_val(bound)
 }
 
 /// Minimize risk_aversion * worst-case EVaR - worst-case mean using projected
@@ -515,35 +642,7 @@ impl LuFactor {
         Some(Self { lu, perm })
     }
 
-    fn solve_f64(&self, rhs: &[f64]) -> Option<Vec<f64>> {
-        let n = self.lu.len();
-        if rhs.len() != n {
-            return None;
-        }
-        let mut y = vec![0.0; n];
-        for i in 0..n {
-            let mut acc = rhs[self.perm[i]];
-            for j in 0..i {
-                acc -= self.lu[i][j] * y[j];
-            }
-            y[i] = acc;
-        }
-        let mut x = vec![0.0; n];
-        for i in (0..n).rev() {
-            let mut acc = y[i];
-            for j in (i + 1)..n {
-                acc -= self.lu[i][j] * x[j];
-            }
-            let xi = acc / self.lu[i][i];
-            if !xi.is_finite() {
-                return None;
-            }
-            x[i] = xi;
-        }
-        Some(x)
-    }
-
-    fn solve_real<T: Real>(&self, rhs: &[T]) -> Option<Vec<T>> {
+    fn solve<T: Real>(&self, rhs: &[T]) -> Option<Vec<T>> {
         let n = self.lu.len();
         if rhs.len() != n {
             return None;
@@ -645,6 +744,7 @@ fn assemble_weights<T: Real>(
 fn smooth_hessian_f64(
     rows: &[&[f64]],
     w: &[f64],
+    state: &[BoxState],
     radius: f64,
     risk_aversion: f64,
     beta: f64,
@@ -652,14 +752,13 @@ fn smooth_hessian_f64(
 ) -> Vec<Vec<f64>> {
     let n = w.len();
     let mut h = vec![vec![0.0; n]; n];
-    let norm2 = dot(w, w);
-    if radius > 0.0 && norm2 > 0.0 {
-        let norm = norm2.sqrt();
+    let norm = column_norm(w);
+    if radius > 0. && norm > 0. {
         let coeff = (1.0 + risk_aversion) * radius / norm;
         for i in 0..n {
             h[i][i] += coeff;
             for j in 0..n {
-                h[i][j] -= coeff * (w[i] * w[j]) / norm2;
+                h[i][j] -= coeff * (w[i] / norm) * (w[j] / norm);
             }
         }
     }
@@ -670,14 +769,19 @@ fn smooth_hessian_f64(
                 *m += qs * x;
             }
         }
+        // Zero positions outside the free face enter neither Σw nor its
+        // free Hessian block. Squaring a disabled return can overflow.
+        let included: Vec<_> = (0..n)
+            .filter(|&i| w[i] != 0. || state[i] == BoxState::Free)
+            .collect();
         let mut sigma = vec![vec![0.0; n]; n];
         for (r, &qs) in rows.iter().zip(q) {
             if qs == 0.0 {
                 continue;
             }
-            for i in 0..n {
+            for (a, &i) in included.iter().enumerate() {
                 let di = r[i] - r_bar[i];
-                for j in i..n {
+                for &j in &included[a..] {
                     let dj = r[j] - r_bar[j];
                     let v = qs * di * dj;
                     sigma[i][j] += v;
@@ -715,114 +819,55 @@ fn eval_smooth_grad<T: Real>(
     is_smooth_tilt: bool,
     unique_s0: usize,
 ) -> Result<Vec<T>, WdroEvarError> {
-    let norm2 = dot(w, w);
-    let factor = if s.radius.val() > 0.0 && norm2.val() > 0.0 {
-        (T::one() + s.risk_aversion) * s.radius / norm2.sqrt()
-    } else {
-        T::zero()
-    };
-    let mut grad: Vec<T> = w.iter().map(|&x| factor * x).collect();
-    if is_smooth_tilt {
+    let q = if is_smooth_tilt {
         let loss: Vec<T> = rows.iter().map(|r| -dot(r, w)).collect();
         let (beta, q) = empirical_tilt(&loss, p, (-s.alpha).ln_1p())?;
         if beta.val() <= 0.0 {
             return Err(SolverFailed);
         }
-        for ((r, &ps), &qs) in rows.iter().zip(p).zip(&q) {
-            let m = ps + s.risk_aversion * qs;
-            for (g, &x) in grad.iter_mut().zip(*r) {
-                *g -= m * x;
-            }
-        }
+        q
     } else {
-        for (idx, (r, &ps)) in rows.iter().zip(p).enumerate() {
-            let m = if idx == unique_s0 {
-                ps + s.risk_aversion
+        let mut q = vec![T::zero(); rows.len()];
+        q[unique_s0] = T::one();
+        q
+    };
+    Ok(objective_gradient(s, rows, p, w, Some(&q)).1)
+}
+
+fn classify_active_box(w: &[f64], b: &Bounds<f64>, g: &[f64]) -> (Vec<BoxState>, Vec<usize>) {
+    // A projected step can land one rounding error inside a strict bound.
+    // Infer it only from an outward gradient gap to the free face.
+    let tol = |x: f64| 4. * f64::EPSILON * x.abs().max(b.budget.abs());
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    let mut count = 0;
+    for (i, &x) in w.iter().enumerate() {
+        if x - b.lo[i] > tol(x) && b.hi[i] - x > tol(x) {
+            count += 1;
+            min = min.min(g[i]);
+            max = max.max(g[i]);
+        }
+    }
+    let strict = |x: f64, y: f64| count >= 2 && x - y > 64. * f64::EPSILON * x.abs().max(y.abs());
+    let mut free = Vec::new();
+    let state = w
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| {
+            if x <= b.lo[i] {
+                BoxState::Lower
+            } else if x >= b.hi[i] {
+                BoxState::Upper
+            } else if x - b.lo[i] <= tol(x) && strict(g[i], max) {
+                BoxState::Lower
+            } else if b.hi[i] - x <= tol(x) && strict(min, g[i]) {
+                BoxState::Upper
             } else {
-                ps
-            };
-            for (g, &x) in grad.iter_mut().zip(*r) {
-                *g -= m * x;
+                free.push(i);
+                BoxState::Free
             }
-        }
-    }
-    Ok(grad)
-}
-
-fn eval_base_grad<T: Real>(s: &WdroEvarSpec<T>, rows: &[&[T]], p: &[T], w: &[T]) -> Vec<T> {
-    let norm2 = dot(w, w);
-    let factor = if s.radius.val() > 0.0 && norm2.val() > 0.0 {
-        (T::one() + s.risk_aversion) * s.radius / norm2.sqrt()
-    } else {
-        T::zero()
-    };
-    let mut grad: Vec<T> = w.iter().map(|&x| factor * x).collect();
-    for (r, &ps) in rows.iter().zip(p) {
-        for (g, &x) in grad.iter_mut().zip(*r) {
-            *g -= ps * x;
-        }
-    }
-    grad
-}
-
-fn classify_active_box(w: &[f64], g: &[f64], b: &Bounds<f64>) -> (Vec<BoxState>, Vec<usize>) {
-    let n = w.len();
-    let scale_w = 1.0
-        + b.budget.abs()
-        + b.lo
-            .iter()
-            .zip(&b.hi)
-            .map(|(l, h)| l.abs() + h.abs())
-            .sum::<f64>()
-            / n as f64;
-    let fixed_tol = 1e-13 * scale_w;
-    let bound_tol = 1e-7 * scale_w;
-    let mut state = vec![BoxState::Free; n];
-    for i in 0..n {
-        if b.hi[i] - b.lo[i] <= fixed_tol || w[i] <= b.lo[i] + bound_tol {
-            state[i] = BoxState::Lower;
-        } else if w[i] >= b.hi[i] - bound_tol {
-            state[i] = BoxState::Upper;
-        }
-    }
-    let free_indices = |st: &[BoxState]| -> Vec<usize> {
-        st.iter()
-            .enumerate()
-            .filter_map(|(i, &s)| (s == BoxState::Free).then_some(i))
-            .collect()
-    };
-    let mut free = free_indices(&state);
-    if free.is_empty() {
-        let mut lo_g = f64::INFINITY;
-        let mut hi_g = f64::NEG_INFINITY;
-        for i in 0..n {
-            if b.hi[i] - b.lo[i] <= fixed_tol {
-                continue;
-            }
-            match state[i] {
-                BoxState::Lower => lo_g = lo_g.min(g[i]),
-                BoxState::Upper => hi_g = hi_g.max(g[i]),
-                BoxState::Free => {}
-            }
-        }
-        let nu_est = if lo_g.is_finite() && hi_g.is_finite() {
-            -0.5 * (lo_g + hi_g)
-        } else if lo_g.is_finite() {
-            -lo_g
-        } else if hi_g.is_finite() {
-            -hi_g
-        } else {
-            0.0
-        };
-        if let Some((best_i, _)) = (0..n)
-            .filter(|&i| b.hi[i] - b.lo[i] > fixed_tol)
-            .map(|i| (i, (g[i] + nu_est).abs()))
-            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
-        {
-            state[best_i] = BoxState::Free;
-            free = free_indices(&state);
-        }
-    }
+        })
+        .collect();
     (state, free)
 }
 
@@ -836,45 +881,45 @@ struct LiftContext<'a, T: Real> {
     p_f64: &'a [f64],
     b_f64: &'a Bounds<f64>,
     active_derivs: bool,
+    state: &'a [BoxState],
+    free: &'a [usize],
 }
 
-fn verify_box_kkt(
-    state: &[BoxState],
-    w: &[f64],
-    grad: &[f64],
-    nu: f64,
-    g_scale: f64,
-    scale_w: f64,
-    b_f64: &Bounds<f64>,
-) -> bool {
-    for (i, &st) in state.iter().enumerate() {
-        let fixed =
-            b_f64.hi[i] - b_f64.lo[i] <= 1e-13 * (scale_w + b_f64.lo[i].abs() + b_f64.hi[i].abs());
-        match st {
-            BoxState::Free => {
-                if w[i] < b_f64.lo[i] - 1e-10 * scale_w || w[i] > b_f64.hi[i] + 1e-10 * scale_w {
-                    return false;
-                }
-            }
-            BoxState::Lower if !fixed => {
-                if grad[i] + nu < -1e-9 * g_scale {
-                    return false;
-                }
-            }
-            BoxState::Upper if !fixed => {
-                if grad[i] + nu > 1e-9 * g_scale {
-                    return false;
-                }
-            }
-            BoxState::Lower | BoxState::Upper => {}
-        }
+impl<T: Real> LiftContext<'_, T> {
+    fn free_peak(&self, g: &[f64]) -> f64 {
+        self.free.iter().map(|&i| g[i].abs()).fold(0., f64::max)
     }
-    true
+
+    fn start(&self, w: &[f64]) -> Vec<f64> {
+        self.state
+            .iter()
+            .enumerate()
+            .map(|(i, st)| match st {
+                BoxState::Lower => self.b_f64.lo[i],
+                BoxState::Upper => self.b_f64.hi[i],
+                BoxState::Free => w[i],
+            })
+            .collect()
+    }
+
+    fn verify_box_kkt(&self, w: &[f64], grad: &[f64], nu: f64, unit: f64) -> bool {
+        let scale_w = 1. + self.s_f64.budget.abs();
+        let tolerance = 1e-9 * unit + 1e-9 * self.free_peak(grad);
+        self.state.iter().enumerate().all(|(i, st)| {
+            let lo = self.b_f64.lo[i];
+            let hi = self.b_f64.hi[i];
+            let fixed = hi - lo <= 1e-13 * (scale_w + lo.abs() + hi.abs());
+            match st {
+                BoxState::Free => w[i] >= lo - 1e-10 * scale_w && w[i] <= hi + 1e-10 * scale_w,
+                BoxState::Lower => fixed || grad[i] + nu >= -tolerance,
+                BoxState::Upper => fixed || grad[i] + nu <= tolerance,
+            }
+        })
+    }
 }
 
 fn try_polish_and_lift_smooth<T: Real>(
     ctx: &LiftContext<'_, T>,
-    state_init: &[BoxState],
     w_init: &[f64],
     obj_init: f64,
     is_smooth_tilt: bool,
@@ -882,26 +927,13 @@ fn try_polish_and_lift_smooth<T: Real>(
 ) -> Option<WdroEvarReport<T>> {
     let (s, rows, p, b) = (ctx.s, ctx.rows, ctx.p, ctx.b);
     let (s_f64, rows_f64, p_f64, b_f64) = (ctx.s_f64, ctx.rows_f64, ctx.p_f64, ctx.b_f64);
-    let active_derivs = ctx.active_derivs;
-    let state = state_init.to_vec();
-    let free: Vec<usize> = state
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &st)| (st == BoxState::Free).then_some(i))
-        .collect();
+    let (state, free) = (ctx.state, ctx.free);
     let k = free.len();
     if k < 2 {
         return None;
     }
     let scale_w = 1.0 + s_f64.budget.abs();
-    let mut w = w_init.to_vec();
-    for (i, &st) in state.iter().enumerate() {
-        match st {
-            BoxState::Lower => w[i] = b_f64.lo[i],
-            BoxState::Upper => w[i] = b_f64.hi[i],
-            BoxState::Free => {}
-        }
-    }
+    let mut w = ctx.start(w_init);
     struct SmoothEval {
         beta: f64,
         q: Vec<f64>,
@@ -913,47 +945,38 @@ fn try_polish_and_lift_smooth<T: Real>(
             return None;
         }
         let loss: Vec<f64> = rows_f64.iter().map(|r| -dot(r, w_cur)).collect();
-        let (beta, q) = if is_smooth_tilt {
-            let (b_val, q_val) = empirical_tilt(&loss, p_f64, (-s_f64.alpha).ln_1p()).ok()?;
-            if b_val <= 0.0 {
-                return None;
-            }
-            (b_val, q_val)
-        } else {
-            let high = loss.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let loss_scale = 1.0 + loss.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
-            if loss[unique_s0] < high - 1e-12 * loss_scale {
-                return None;
-            }
-            if rows_f64.len() > 1
-                && loss
-                    .iter()
-                    .enumerate()
-                    .any(|(idx, &l)| idx != unique_s0 && high - l <= 1e-10 * loss_scale)
-            {
-                return None;
-            }
-            let mut q_val = vec![0.0; rows_f64.len()];
-            q_val[unique_s0] = 1.0;
-            (0.0, q_val)
-        };
-        let norm2 = dot(w_cur, w_cur);
-        let norm = if norm2 > 0.0 { norm2.sqrt() } else { 0.0 };
-        let factor = if s_f64.radius > 0.0 && norm > 0.0 {
-            (1.0 + s_f64.risk_aversion) * s_f64.radius / norm
-        } else {
-            0.0
-        };
-        let mut grad: Vec<f64> = w_cur.iter().map(|&x| factor * x).collect();
-        for ((r, &ps), &qs) in rows_f64.iter().zip(p_f64).zip(&q) {
-            let m = ps + s_f64.risk_aversion * qs;
-            for (gi, &x) in grad.iter_mut().zip(*r) {
-                *gi -= m * x;
-            }
-        }
+        let (beta, q) =
+            if s_f64.risk_aversion == 0. && !s.risk_aversion.has_nonzero_derivative_lanes() {
+                // Expected return is smooth even where the worst loss is tied.
+                (0., vec![0.; rows_f64.len()])
+            } else if is_smooth_tilt {
+                let (b_val, q_val) = empirical_tilt(&loss, p_f64, (-s_f64.alpha).ln_1p()).ok()?;
+                if b_val <= 0.0 {
+                    return None;
+                }
+                (b_val, q_val)
+            } else {
+                let high = loss.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let loss_scale = 1.0 + loss.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+                if loss[unique_s0] < high - 1e-12 * loss_scale {
+                    return None;
+                }
+                if rows_f64.len() > 1
+                    && loss
+                        .iter()
+                        .enumerate()
+                        .any(|(idx, &l)| idx != unique_s0 && high - l <= 1e-10 * loss_scale)
+                {
+                    return None;
+                }
+                let mut q_val = vec![0.0; rows_f64.len()];
+                q_val[unique_s0] = 1.0;
+                (0.0, q_val)
+            };
+        let (shift, grad) = objective_gradient(s_f64, rows_f64, p_f64, w_cur, Some(&q));
         let obj = s_f64.risk_aversion * dot(&q, &loss)
             + dot(p_f64, &loss)
-            + (1.0 + s_f64.risk_aversion) * s_f64.radius * norm;
+            + (1.0 + s_f64.risk_aversion) * shift;
         Some(SmoothEval { beta, q, grad, obj })
     };
 
@@ -963,37 +986,54 @@ fn try_polish_and_lift_smooth<T: Real>(
         mut grad,
         mut obj,
     } = eval_state(&w)?;
+    // Bound assets may dominate the original objective scale. Match the
+    // free stationarity equations to the budget row before factorization.
+    let unit = unit_for(
+        ctx.free_peak(&grad)
+            .max((1. + s_f64.risk_aversion) * s_f64.radius),
+    );
     let mut nu = -free.iter().map(|&i| grad[i]).sum::<f64>() / k as f64;
     let residual_inf = |w_cur: &[f64], g_cur: &[f64], nu_cur: f64| -> f64 {
         let mut r = (sum(w_cur) - s_f64.budget).abs();
-        for &fi in &free {
-            r = r.max((g_cur[fi] + nu_cur).abs());
+        for &fi in free {
+            r = r.max((g_cur[fi] + nu_cur).abs() / unit);
         }
         r
     };
 
-    let mut cur_res = residual_inf(&w, &grad, nu);
-    for _ in 0..24 {
-        let g_scale = 1.0 + grad.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
-        if cur_res <= 1e-13 * g_scale {
-            break;
-        }
-        let h_full = smooth_hessian_f64(rows_f64, &w, s_f64.radius, s_f64.risk_aversion, beta, &q);
+    let factor_kkt = |w: &[f64], beta: f64, q: &[f64]| {
+        let h_full = smooth_hessian_f64(
+            rows_f64,
+            w,
+            state,
+            s_f64.radius,
+            s_f64.risk_aversion,
+            beta,
+            q,
+        );
         let mut k_mat = vec![vec![0.0; k + 1]; k + 1];
         for a in 0..k {
             for c in 0..k {
-                k_mat[a][c] = h_full[free[a]][free[c]];
+                k_mat[a][c] = h_full[free[a]][free[c]] / unit;
             }
             k_mat[a][k] = 1.0;
             k_mat[k][a] = 1.0;
         }
-        let lu = LuFactor::factor(&k_mat)?;
+        LuFactor::factor(&k_mat)
+    };
+    let mut cur_res = residual_inf(&w, &grad, nu);
+    for _ in 0..24 {
+        let g_scale = 1. + ctx.free_peak(&grad) / unit;
+        if cur_res <= 1e-13 * g_scale {
+            break;
+        }
+        let lu = factor_kkt(&w, beta, &q)?;
         let mut rhs = vec![0.0; k + 1];
         for a in 0..k {
-            rhs[a] = -(grad[free[a]] + nu);
+            rhs[a] = -(grad[free[a]] + nu) / unit;
         }
         rhs[k] = -(sum(&w) - s_f64.budget);
-        let delta = lu.solve_f64(&rhs)?;
+        let delta = lu.solve(&rhs)?;
 
         let mut step = 1.0_f64;
         let mut accepted = false;
@@ -1009,7 +1049,7 @@ fn try_polish_and_lift_smooth<T: Real>(
                 }
                 w_try[fi] = val;
             }
-            let nu_try = nu + step * delta[k];
+            let nu_try = nu + step * delta[k] * unit;
             if in_box && let Some(ev_try) = eval_state(&w_try) {
                 let r_try = residual_inf(&w_try, &ev_try.grad, nu_try);
                 if r_try < cur_res || (r_try <= 1e-13 * g_scale && ev_try.obj <= obj + 1e-12) {
@@ -1031,49 +1071,39 @@ fn try_polish_and_lift_smooth<T: Real>(
         }
     }
 
-    let g_scale = 1.0 + grad.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+    let g_scale = 1. + ctx.free_peak(&grad) / unit;
     if cur_res > 1e-10 * g_scale || obj > obj_init + 1e-11 * (1.0 + obj_init.abs()) {
         return None;
     }
-    if !verify_box_kkt(&state, &w, &grad, nu, g_scale, scale_w, b_f64) {
+    if !ctx.verify_box_kkt(&w, &grad, nu, unit) {
         return None;
     }
-    let h_pol = smooth_hessian_f64(rows_f64, &w, s_f64.radius, s_f64.risk_aversion, beta, &q);
-    let mut k0_mat = vec![vec![0.0; k + 1]; k + 1];
-    for a in 0..k {
-        for c in 0..k {
-            k0_mat[a][c] = h_pol[free[a]][free[c]];
-        }
-        k0_mat[a][k] = 1.0;
-        k0_mat[k][a] = 1.0;
-    }
-    let k0_lu = LuFactor::factor(&k0_mat)?;
+    let k0_lu = factor_kkt(&w, beta, &q)?;
 
-    if !active_derivs {
+    if !ctx.active_derivs {
         let w_t: Vec<T> = w.into_iter().map(T::from_f64).collect();
         return evaluate(s, rows, p, w_t).ok();
     }
 
-    let n_lift = if T::needs_second_order() { 2 } else { 1 };
     let mut w_f: Vec<T> = free.iter().map(|&i| T::from_f64(w[i])).collect();
     let mut nu_t = T::from_f64(nu);
-    for _ in 0..n_lift {
-        let w_cur = assemble_weights(&state, &free, &w_f, b);
+    for _ in 0..T::derivative_order() {
+        let w_cur = assemble_weights(state, free, &w_f, b);
         let g_cur = eval_smooth_grad(s, rows, p, &w_cur, is_smooth_tilt, unique_s0).ok()?;
         let mut rhs = Vec::with_capacity(k + 1);
-        for &fi in &free {
+        for &fi in free {
             let r_i = g_cur[fi] + nu_t;
-            rhs.push(-(r_i - T::from_f64(r_i.val())));
+            rhs.push(-(r_i - T::from_f64(r_i.val())) / unit);
         }
         let r_b = sum(&w_cur) - s.budget;
         rhs.push(-(r_b - T::from_f64(r_b.val())));
-        let delta = k0_lu.solve_real(&rhs)?;
+        let delta = k0_lu.solve(&rhs)?;
         for a in 0..k {
             w_f[a] += delta[a];
         }
-        nu_t += delta[k];
+        nu_t += delta[k] * unit;
     }
-    let w_lifted = assemble_weights(&state, &free, &w_f, b);
+    let w_lifted = assemble_weights(state, free, &w_f, b);
     if w_lifted.iter().any(|x| !x.all_lanes_finite()) {
         return None;
     }
@@ -1082,24 +1112,17 @@ fn try_polish_and_lift_smooth<T: Real>(
 
 fn try_polish_and_lift_epigraph<T: Real>(
     ctx: &LiftContext<'_, T>,
-    state_init: &[BoxState],
     w_init: &[f64],
     obj_init: f64,
     active_scen_init: &[usize],
 ) -> Option<WdroEvarReport<T>> {
     let (s, rows, p, b) = (ctx.s, ctx.rows, ctx.p, ctx.b);
     let (s_f64, rows_f64, p_f64, b_f64) = (ctx.s_f64, ctx.rows_f64, ctx.p_f64, ctx.b_f64);
-    let active_derivs = ctx.active_derivs;
     let gamma = s_f64.risk_aversion;
     if gamma <= 0.0 {
         return None;
     }
-    let state = state_init.to_vec();
-    let free: Vec<usize> = state
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &st)| (st == BoxState::Free).then_some(i))
-        .collect();
+    let (state, free) = (ctx.state, ctx.free);
     let k = free.len();
     if k < 2 {
         return None;
@@ -1111,26 +1134,12 @@ fn try_polish_and_lift_epigraph<T: Real>(
     loop {
         let m_a = active_scen.len();
         if m_a == 1 {
-            return try_polish_and_lift_smooth(
-                ctx,
-                state_init,
-                w_init,
-                obj_init,
-                false,
-                active_scen[0],
-            );
+            return try_polish_and_lift_smooth(ctx, w_init, obj_init, false, active_scen[0]);
         }
         if m_a == 0 || m_a > k {
             return None;
         }
-        let mut w = w_init.to_vec();
-        for (i, &st) in state.iter().enumerate() {
-            match st {
-                BoxState::Lower => w[i] = b_f64.lo[i],
-                BoxState::Upper => w[i] = b_f64.hi[i],
-                BoxState::Free => {}
-            }
-        }
+        let mut w = ctx.start(w_init);
         let mut t = active_scen
             .iter()
             .map(|&idx| -dot(rows_f64[idx], &w))
@@ -1141,7 +1150,7 @@ fn try_polish_and_lift_epigraph<T: Real>(
             .iter()
             .map(|&idx| gamma * p_f64[idx] / p_sum)
             .collect();
-        let g_base0 = eval_base_grad(s_f64, rows_f64, p_f64, &w);
+        let g_base0 = objective_gradient(s_f64, rows_f64, p_f64, &w, None).1;
         let mut nu = -free
             .iter()
             .map(|&fi| {
@@ -1156,7 +1165,7 @@ fn try_polish_and_lift_epigraph<T: Real>(
 
         let dim = k + 2 + m_a;
         let eval_epi_res = |w_cur: &[f64], t_cur: f64, nu_cur: f64, lam_cur: &[f64]| -> Vec<f64> {
-            let g_b = eval_base_grad(s_f64, rows_f64, p_f64, w_cur);
+            let g_b = objective_gradient(s_f64, rows_f64, p_f64, w_cur, None).1;
             let mut r = vec![0.0; dim];
             for (a, &fi) in free.iter().enumerate() {
                 let mut v = g_b[fi] + nu_cur;
@@ -1173,7 +1182,7 @@ fn try_polish_and_lift_epigraph<T: Real>(
             r
         };
         let build_epi_mat = |w_cur: &[f64]| -> Vec<Vec<f64>> {
-            let h_rad = smooth_hessian_f64(rows_f64, w_cur, s_f64.radius, gamma, 0.0, &[]);
+            let h_rad = smooth_hessian_f64(rows_f64, w_cur, state, s_f64.radius, gamma, 0.0, &[]);
             let mut mat = vec![vec![0.0; dim]; dim];
             for a in 0..k {
                 for c in 0..k {
@@ -1208,7 +1217,7 @@ fn try_polish_and_lift_epigraph<T: Real>(
             let k_mat = build_epi_mat(&w);
             let lu = LuFactor::factor(&k_mat)?;
             let rhs: Vec<f64> = r_cur.iter().map(|&v| -v).collect();
-            let delta = lu.solve_f64(&rhs)?;
+            let delta = lu.solve(&rhs)?;
 
             let mut step = 1.0_f64;
             let mut accepted = false;
@@ -1277,20 +1286,19 @@ fn try_polish_and_lift_epigraph<T: Real>(
                 return None;
             }
         }
-        let norm_pol = dot(&w, &w).sqrt();
+        let norm_pol = column_norm(&w);
         let obj_pol = gamma * t + dot(p_f64, &losses_pol) + (1.0 + gamma) * s_f64.radius * norm_pol;
         if obj_pol > obj_init + 1e-11 * (1.0 + obj_init.abs()) {
             return None;
         }
-        let mut grad_pol = eval_base_grad(s_f64, rows_f64, p_f64, &w);
+        let mut grad_pol = objective_gradient(s_f64, rows_f64, p_f64, &w, None).1;
         for (b_i, &sc) in active_scen.iter().enumerate() {
             let l_b = lam[b_i];
             for (g, &x) in grad_pol.iter_mut().zip(rows_f64[sc]) {
                 *g -= l_b * x;
             }
         }
-        let g_scale = 1.0 + grad_pol.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
-        if !verify_box_kkt(&state, &w, &grad_pol, nu, g_scale, scale_w, b_f64) {
+        if !ctx.verify_box_kkt(&w, &grad_pol, nu, 1.) {
             return None;
         }
         let k0_mat = build_epi_mat(&w);
@@ -1301,13 +1309,12 @@ fn try_polish_and_lift_epigraph<T: Real>(
         let mut nu_t = T::from_f64(nu);
         let mut lam_t: Vec<T> = lam.iter().copied().map(T::from_f64).collect();
 
-        if active_derivs {
-            let n_lift = if T::needs_second_order() { 2 } else { 1 };
-            for _ in 0..n_lift {
-                let w_cur = assemble_weights(&state, &free, &w_f, b);
-                let g_b = eval_base_grad(s, rows, p, &w_cur);
+        if ctx.active_derivs {
+            for _ in 0..T::derivative_order() {
+                let w_cur = assemble_weights(state, free, &w_f, b);
+                let g_b = objective_gradient(s, rows, p, &w_cur, None).1;
                 let mut rhs = Vec::with_capacity(dim);
-                for &fi in &free {
+                for &fi in free {
                     let mut v = g_b[fi] + nu_t;
                     for (b_i, &sc) in active_scen.iter().enumerate() {
                         v -= lam_t[b_i] * rows[sc][fi];
@@ -1322,7 +1329,7 @@ fn try_polish_and_lift_epigraph<T: Real>(
                     let r_sc = -dot(rows[sc], &w_cur) - t_t;
                     rhs.push(-(r_sc - T::from_f64(r_sc.val())));
                 }
-                let delta = k0_lu.solve_real(&rhs)?;
+                let delta = k0_lu.solve(&rhs)?;
                 for a in 0..k {
                     w_f[a] += delta[a];
                 }
@@ -1334,31 +1341,16 @@ fn try_polish_and_lift_epigraph<T: Real>(
             }
         }
 
-        let w_lifted = assemble_weights(&state, &free, &w_f, b);
-        let loss: Vec<T> = rows.iter().map(|r| -dot(r, &w_lifted)).collect();
-        let mean = dot(p, &loss);
-        let variance = loss
-            .iter()
-            .zip(p)
-            .fold(T::zero(), |a, (&l, &ps)| a + ps * (l - mean) * (l - mean));
-        let norm2 = dot(&w_lifted, &w_lifted);
-        let norm = if norm2.val() > 0.0 {
-            norm2.sqrt()
+        let w_lifted = assemble_weights(state, free, &w_f, b);
+        let (mean, variance) = if active_scen.len() == rows.len() {
+            // The epigraph equations set every loss to the same value.
+            // Squaring roundoff in recomputed marks can create spurious risk.
+            (t_t, T::zero())
         } else {
-            T::zero()
+            let loss: Vec<T> = rows.iter().map(|r| -dot(r, &w_lifted)).collect();
+            loss_moments(&loss, p)
         };
-        let shift = s.radius * norm;
-        let factor = if norm.val() > 0.0 {
-            (T::one() + s.risk_aversion) * s.radius / norm
-        } else {
-            T::zero()
-        };
-        let mut gradient: Vec<T> = w_lifted.iter().map(|&x| factor * x).collect();
-        for (r, &ps) in rows.iter().zip(p) {
-            for (g, &x) in gradient.iter_mut().zip(*r) {
-                *g -= ps * x;
-            }
-        }
+        let (shift, mut gradient) = objective_gradient(s, rows, p, &w_lifted, None);
         for (b_i, &sc) in active_scen.iter().enumerate() {
             let l_b = lam_t[b_i];
             for (g, &x) in gradient.iter_mut().zip(rows[sc]) {
@@ -1399,6 +1391,7 @@ fn solve_polyak<T: Real>(
     b.project(&mut w);
     let mut best = None;
     let mut previous: Vec<T> = Vec::new();
+    let (mut previous_offset, mut average_offset) = (T::zero(), T::zero());
     let mut averaged = vec![T::zero(); n];
     let width =
         b.hi.iter()
@@ -1413,17 +1406,20 @@ fn solve_polyak<T: Real>(
         }
         let report = evaluate(s, rows, p, w.clone())?;
         let value = s.risk_aversion * report.evar - report.robust_mean;
-        let g = &report.gradient;
-        let mut bound = dual_bound(b, &previous, g);
+        let mut g = report.gradient.clone();
+        let offset = b.support_intercept(&mut g, &report.weights, value);
+        let mut bound = dual_bound(b, &previous, previous_offset, &g, offset);
         // More than two active loss planes can meet at an optimum.
-        for (x, &y) in averaged.iter_mut().zip(g) {
+        average_offset += (offset - average_offset) * (2. / (k as f64 + 1.));
+        for (x, &y) in averaged.iter_mut().zip(&g) {
             *x += (y - *x) * (2. / (k as f64 + 1.));
         }
         if k > 2 {
-            bound = bound.max_val(dot(&averaged, &b.vertex(&averaged)));
+            bound = bound.max_val(average_offset + dot(&averaged, &b.vertex(&averaged)));
         }
         lower = if k == 1 { bound } else { lower.max_val(bound) };
-        previous.clone_from(g);
+        previous = g;
+        previous_offset = offset;
         if best.is_none() || value.val() < upper.val() {
             upper = value;
             best = Some(report);
@@ -1460,6 +1456,14 @@ fn solve_polyak<T: Real>(
     Err(SolverFailed)
 }
 
+fn unit_for(peak: f64) -> f64 {
+    if peak == 0. || (1e-3..=1e3).contains(&peak) {
+        1.
+    } else {
+        f64::from_bits((peak.to_bits() >> 52).max(1) << 52)
+    }
+}
+
 fn solve<T: Real>(s: &WdroEvarSpec<T>) -> Result<WdroEvarReport<T>, WdroEvarError> {
     let n = s.scenarios.first().map_or(0, Vec::len);
     let (rows, p) = weighted_scenarios(&s.scenarios, &s.probabilities, n)?;
@@ -1485,22 +1489,175 @@ fn solve<T: Real>(s: &WdroEvarSpec<T>) -> Result<WdroEvarReport<T>, WdroEvarErro
             Ok(v.to_vec())
         }
     };
-    let b = Bounds {
+    let mut b = Bounds {
         lo: bounds(&s.lower_bounds, -1.)?,
         hi: bounds(&s.upper_bounds, 1.)?,
         budget: s.budget,
     };
-    let (low, high) = (sum(&b.lo).val(), sum(&b.hi).val());
-    let tol = 1e-13 * (1. + s.budget.val().abs());
+    let (low, high) = (
+        budget_residual(&b.lo, s.budget.val()),
+        budget_residual(&b.hi, s.budget.val()),
+    );
+    let budget_unit = unit_for(s.budget.val().abs());
+    let tol = 1e-13 * budget_unit + 1e-13 * s.budget.val().abs();
     if !low.is_finite()
         || !high.is_finite()
         || b.lo.iter().zip(&b.hi).any(|(l, h)| l.val() > h.val())
-        || low > s.budget.val() + tol
-        || high < s.budget.val() - tol
+        || low > tol
+        || high < -tol
     {
         return Err(InvalidInput("infeasible bounds or budget"));
     }
 
+    // A disabled asset can have an arbitrarily large reported marginal
+    // cost. Its return cannot affect the feasible objective or KKT units.
+    let live: Vec<_> = (0..n)
+        .filter(|&i| {
+            b.lo[i].val() != 0.
+                || b.hi[i].val() != 0.
+                || b.lo[i].has_nonzero_derivative_lanes()
+                || b.hi[i].has_nonzero_derivative_lanes()
+        })
+        .collect();
+    let mut quotes = rows.iter().flat_map(|r| live.iter().map(|&i| r[i]));
+    let Some(mut low) = quotes.next() else {
+        return solve_in_units(s, rows, p, b);
+    };
+    let mut high = low;
+    for x in quotes {
+        low = low.min_val(x);
+        high = high.max_val(x);
+    }
+    // Remove a common cash return when it dominates the feasible spread.
+    let spread = high.val() - low.val();
+    let cash = if low.val() > spread {
+        low
+    } else if high.val() < -spread {
+        high
+    } else {
+        T::zero()
+    };
+    let gross = (high.val() - cash.val())
+        .abs()
+        .max((low.val() - cash.val()).abs());
+    // The projected objective can be orders of magnitude smaller than
+    // individual scenarios when the nominal returns offset and γ is small.
+    // Keep room for the unweighted squared losses in the variance report.
+    let mut peak = gross.max(s.radius.val());
+    if s.risk_aversion.val() < 1. && rows.len() > 1 {
+        let masses: Vec<_> = p.iter().map(|x| x.val()).collect();
+        let mut column = Vec::with_capacity(rows.len());
+        peak = s
+            .radius
+            .val()
+            .max(gross * s.risk_aversion.val().max(f64::MIN_POSITIVE.sqrt()));
+        for &i in &live {
+            column.clear();
+            column.extend(rows.iter().map(|r| r[i].val() - cash.val()));
+            peak = peak.max(dot(&masses, &column).abs());
+        }
+    }
+    let unit = unit_for(peak);
+    if cash.val() == 0. && unit == 1. && budget_unit == 1. {
+        return solve_in_units(s, rows, p, b);
+    }
+    // A zero cash return may still carry an active common shift. Remove
+    // those lanes too before dividing by a very small return unit.
+    let cash = if cash.val() == 0. {
+        low - low.val()
+    } else {
+        cash
+    };
+    let mut scaled = s.clone();
+    scaled.radius = s.radius / unit;
+    // The objective is homogeneous in positions. Work in budget units
+    // to keep a large or tiny notional out of the constrained Hessian.
+    if budget_unit != 1. {
+        scaled.budget = s.budget / budget_unit;
+        b.budget = scaled.budget;
+        let same_sign = b.lo.iter().all(|x| x.val() >= 0.) || b.hi.iter().all(|x| x.val() <= 0.);
+        for x in b.lo.iter_mut().chain(&mut b.hi) {
+            // In a one-sided book every holding is bounded by the budget.
+            // A limit beyond scaled binary64 range is necessarily inactive.
+            *x = if same_sign && budget_unit < 1. && x.val().abs() > f64::MAX * budget_unit {
+                T::from_f64(f64::MAX.copysign(x.val()))
+            } else {
+                *x / budget_unit
+            };
+            if !x.all_lanes_finite() {
+                return Err(SolverFailed);
+            }
+        }
+    }
+    for (row, prob) in scaled.scenarios.iter_mut().zip(&s.probabilities) {
+        if prob.val() > 0. {
+            // Keep disabled marginal costs in their own units throughout.
+            for &i in &live {
+                row[i] = (row[i] - cash) / unit;
+            }
+        }
+    }
+    let scaled_rows = scaled
+        .scenarios
+        .iter()
+        .zip(&s.probabilities)
+        .filter_map(|(r, p)| (p.val() > 0.).then_some(r.as_slice()))
+        .collect();
+    let mut r = solve_in_units(&scaled, scaled_rows, p, b)?;
+    if budget_unit != 1. {
+        for x in &mut r.weights {
+            *x = *x * budget_unit;
+        }
+    }
+    let money = Wide::from_f64(unit) * budget_unit;
+    // Net a common return before applying large cash multipliers.
+    // For smaller multipliers, scaling first avoids an overflowing offset.
+    let offsets = |scale: Wide, amount: T| {
+        if scale.exp2 > 1 {
+            (
+                T::sum_products(&[(Wide::from_f64(1.) / scale, [cash, amount])]),
+                T::zero(),
+            )
+        } else {
+            (T::zero(), cash * amount)
+        }
+    };
+    let (before, after) = offsets(money, s.budget);
+    r.evar = T::sum_products(&[(money, [r.evar - before])]) - after;
+    r.robust_mean = T::sum_products(&[(money, [r.robust_mean + before])]) + after;
+    r.robust_variance = T::sum_products(&[(money * money, [r.robust_variance])]);
+    r.duality_gap = T::sum_products(&[(money, [r.duality_gap])]);
+    let (before, after) = offsets(Wide::from_f64(unit), T::one() + s.risk_aversion);
+    for i in live {
+        r.gradient[i] = (r.gradient[i] - before) * unit - after;
+    }
+    if [r.evar, r.robust_mean, r.robust_variance, r.duality_gap]
+        .iter()
+        .chain(&r.gradient)
+        .chain(&r.weights)
+        .any(|x| !x.all_lanes_finite())
+    {
+        return Err(SolverFailed);
+    }
+    Ok(r)
+}
+
+fn solve_in_units<T: Real>(
+    s: &WdroEvarSpec<T>,
+    rows: Vec<&[T]>,
+    p: Vec<T>,
+    b: Bounds<T>,
+) -> Result<WdroEvarReport<T>, WdroEvarError> {
+    let n = b.lo.len();
+    // A forced endpoint is the only feasible book. Its primal and
+    // dual objectives coincide without constructing a projected step.
+    for endpoint in [&b.lo, &b.hi] {
+        if budget_residual(endpoint, s.budget.val()) == 0. {
+            let mut r = evaluate(s, &rows, &p, endpoint.clone())?;
+            r.iterations = 1;
+            return Ok(r);
+        }
+    }
     let active_derivs = has_active_derivatives(s);
     let s_f64 = to_f64_spec(s);
     let (rows_f64, p_f64) = weighted_scenarios(&s_f64.scenarios, &s_f64.probabilities, n)?;
@@ -1521,38 +1678,22 @@ fn solve<T: Real>(s: &WdroEvarSpec<T>) -> Result<WdroEvarReport<T>, WdroEvarErro
     let iters = report_f64.iterations;
     let gap_f64 = report_f64.duality_gap;
     let obj_init = s_f64.risk_aversion * report_f64.evar - report_f64.robust_mean;
-    let (state, free) = classify_active_box(&report_f64.weights, &report_f64.gradient, &b_f64);
+    let (state, free) = classify_active_box(&report_f64.weights, &b_f64, &report_f64.gradient);
 
-    if converged && free.is_empty() {
-        let w_lifted: Vec<T> = (0..n)
-            .map(|i| match state[i] {
+    if converged && free.len() <= 1 {
+        let mut w_lifted: Vec<T> = state
+            .iter()
+            .enumerate()
+            .map(|(i, st)| match st {
                 BoxState::Lower => b.lo[i],
                 BoxState::Upper => b.hi[i],
-                BoxState::Free => T::from_f64(report_f64.weights[i]),
+                BoxState::Free => T::zero(),
             })
             .collect();
-        let mut r = evaluate(s, &rows, &p, w_lifted)?;
-        r.iterations = iters;
-        r.duality_gap = T::from_f64(gap_f64);
-        return Ok(r);
-    }
-
-    if converged && free.len() == 1 {
-        let f = free[0];
-        let mut w_lifted = vec![T::zero(); n];
-        let mut fixed_sum = T::zero();
-        for (i, &st) in state.iter().enumerate() {
-            if i != f {
-                let wi = match st {
-                    BoxState::Lower => b.lo[i],
-                    BoxState::Upper => b.hi[i],
-                    BoxState::Free => T::from_f64(report_f64.weights[i]),
-                };
-                w_lifted[i] = wi;
-                fixed_sum += wi;
-            }
+        if let Some(&f) = free.first() {
+            let residual = s.budget - sum(&w_lifted);
+            w_lifted[f] = residual + (report_f64.weights[f] - residual.val());
         }
-        w_lifted[f] = s.budget - fixed_sum;
         let mut r = evaluate(s, &rows, &p, w_lifted)?;
         r.iterations = iters;
         r.duality_gap = T::from_f64(gap_f64);
@@ -1575,9 +1716,14 @@ fn solve<T: Real>(s: &WdroEvarSpec<T>) -> Result<WdroEvarReport<T>, WdroEvarErro
         p_f64: &p_f64,
         b_f64: &b_f64,
         active_derivs,
+        free: &free,
+        state: &state,
     };
 
     let try_nonsmooth = || {
+        if free.len() < 2 {
+            return None;
+        }
         let high_loss = loss_f64.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let loss_scale = 1.0 + loss_f64.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
         let scen_tol = (1e-4 * loss_scale).max(16.0 * gap_f64);
@@ -1589,37 +1735,53 @@ fn solve<T: Real>(s: &WdroEvarSpec<T>) -> Result<WdroEvarReport<T>, WdroEvarErro
         active_pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         active_pairs.truncate(free.len());
         let active_scen: Vec<usize> = active_pairs.into_iter().map(|(idx, _)| idx).collect();
-        if active_scen.len() == 1 {
-            try_polish_and_lift_smooth(
+        if active_scen.len() == 1
+            || (s_f64.risk_aversion == 0. && !s.risk_aversion.has_nonzero_derivative_lanes())
+        {
+            try_polish_and_lift_smooth(&ctx, &report_f64.weights, obj_init, false, active_scen[0])
+        } else {
+            try_polish_and_lift_epigraph(&ctx, &report_f64.weights, obj_init, &active_scen)
+        }
+    };
+
+    let certify = |candidate: Option<WdroEvarReport<T>>| {
+        let mut r = candidate.ok_or(())?;
+        if r.weights
+            .iter()
+            .enumerate()
+            .any(|(i, w)| w.val() < b_f64.lo[i] || w.val() > b_f64.hi[i])
+            || budget_residual(&r.weights, b_f64.budget).abs() > 1e-11 * (1. + b_f64.budget.abs())
+        {
+            return Err(());
+        }
+        let mut g_pol: Vec<f64> = r.gradient.iter().map(|x| x.val()).collect();
+        let obj_pol = s_f64.risk_aversion * r.evar.val() - r.robust_mean.val();
+        let w: Vec<_> = r.weights.iter().map(|x| x.val()).collect();
+        let intercept = b_f64.support_intercept(&mut g_pol, &w, obj_pol);
+        let bound_pol = (intercept + dot(&g_pol, &b_f64.vertex(&g_pol))).max(obj_init - gap_f64);
+        let gap = obj_pol - bound_pol;
+        if !gap.is_finite() || gap.abs() > 1e-11 * (1. + obj_pol.abs()) {
+            return Err(());
+        }
+        r.iterations = iters;
+        r.duality_gap = T::from_f64(gap.max(0.));
+        Ok(r)
+    };
+    if beta_f64 > 0.0
+        && let Ok(r) = ql_ad::TapeScope::rollback_on_err(|| {
+            certify(try_polish_and_lift_smooth(
                 &ctx,
-                &state,
                 &report_f64.weights,
                 obj_init,
-                false,
-                active_scen[0],
-            )
-        } else {
-            try_polish_and_lift_epigraph(&ctx, &state, &report_f64.weights, obj_init, &active_scen)
-        }
-    };
-
-    let lifted_opt = if beta_f64 > 0.0 {
-        try_polish_and_lift_smooth(&ctx, &state, &report_f64.weights, obj_init, true, 0)
-            .or_else(try_nonsmooth)
-    } else {
-        try_nonsmooth()
-    };
-
-    if let Some(mut r) = lifted_opt {
-        let g_pol: Vec<f64> = r.gradient.iter().map(|x| x.val()).collect();
-        let obj_pol = s_f64.risk_aversion * r.evar.val() - r.robust_mean.val();
-        let bound_pol = dot(&g_pol, &b_f64.vertex(&g_pol)).max(obj_init - gap_f64);
-        let gap_pol = (obj_pol - bound_pol).max(0.0);
-        if converged || gap_pol <= 1e-11 * (1.0 + obj_pol.abs()) {
-            r.iterations = iters;
-            r.duality_gap = T::from_f64(gap_pol.min(gap_f64));
-            return Ok(r);
-        }
+                true,
+                0,
+            ))
+        })
+    {
+        return Ok(r);
+    }
+    if let Ok(r) = ql_ad::TapeScope::rollback_on_err(|| certify(try_nonsmooth())) {
+        return Ok(r);
     }
 
     if !converged {

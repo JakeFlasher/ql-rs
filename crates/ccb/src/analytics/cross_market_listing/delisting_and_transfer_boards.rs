@@ -1,7 +1,8 @@
 //! Delisting early warning, Nine Measures and par-delisting exits, maturity T-3 settlement, and BSE/NEEQ transfer-board custodial analytics.
 
+use super::super::CbAnalyticsContext;
 use super::super::common::all_finite;
-use super::super::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use super::listing_bridge;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -32,7 +33,7 @@ impl CbDelistingCreditDistressWarningSpec {
         bankruptcy_legal_and_time_discount_ratio: f64,
         estimated_delisting_or_default_probability: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let current_stock_price_yuan = ctx.market.spot.clamp(0.06, 10.0);
         let current_conversion_price_yuan = ctx
             .contract
@@ -112,9 +113,9 @@ pub fn evaluate_cb_delisting_and_credit_distress_early_warning(
     let required_daily_rebound_rate_to_reclaim_one_yuan = if spec.current_stock_price_yuan >= 1.0 {
         0.0
     } else {
-        (1.0 / spec.current_stock_price_yuan)
-            .powf(1.0 / remaining_trading_days_before_par_delisting_lock as f64)
-            - 1.0
+        (-spec.current_stock_price_yuan.ln()
+            / remaining_trading_days_before_par_delisting_lock as f64)
+            .exp_m1()
     };
     let effective_reset_floor = spec.audited_bps_floor_yuan.max(1.0);
     let maximum_parity_achievable_at_bps_floor_100 =
@@ -130,15 +131,18 @@ pub fn evaluate_cb_delisting_and_credit_distress_early_warning(
         - spec.estimated_delisting_or_default_probability)
         * spec.maturity_redemption_price_per_100
         + spec.estimated_delisting_or_default_probability * estimated_default_recovery_per_100;
-    let denom =
-        (spec.maturity_redemption_price_per_100 - estimated_default_recovery_per_100).max(1.0);
+    // Equal recovery and redemption do not identify a probability.
+    // Keep the historical one-yuan denominator only for that degenerate case.
+    let gap = spec.maturity_redemption_price_per_100 - estimated_default_recovery_per_100;
+    let denom = if gap == 0. { 1.0 } else { gap };
     let market_implied_default_probability =
         ((spec.maturity_redemption_price_per_100 - spec.cb_market_price_per_100) / denom)
             .clamp(0.0, 1.0);
-    let distressed_annualized_ytm_rate = (spec.maturity_redemption_price_per_100
-        / spec.cb_market_price_per_100)
-        .powf(1.0 / spec.remaining_maturity_years)
-        - 1.0;
+    let distressed_annualized_ytm_rate = (ql_math::scaled_math::log_ratio(
+        spec.maturity_redemption_price_per_100,
+        spec.cb_market_price_per_100,
+    ) / spec.remaining_maturity_years)
+        .exp_m1();
     let distress_alert_severity_code =
         if spec.current_stock_price_yuan < 1.0 && spec.consecutive_days_below_one_yuan >= 10 {
             3
@@ -200,7 +204,7 @@ impl CbNineMeasuresDelistingAndNeeqTransferSpec {
         court_enforcement_years: f64,
         distressed_discount_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let spec = Self {
             is_trading_class_par_or_mcap_delisting,
             pre_delisting_cb_price_yuan: bridge.effective_dirty_price_per_100.clamp(15.0, 150.0),
@@ -319,8 +323,7 @@ impl CbStockParDelistingCountdownAndConversionExitSpec {
         t1_converted_stock_exit_slippage_rate: f64,
         neeq_distressed_debt_present_value_per_100: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let stock_annualized_volatility = ctx
             .market
             .equity_surface
@@ -488,8 +491,7 @@ impl CbPostCallNoticeUnconvertedResidualSqueezeAndDelistingSpec {
         retail_zombie_unconverted_floor_ratio: f64,
         speculative_intraday_turnover_multiple: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let candidate = Self {
             pre_call_notice_outstanding_par_yuan: (ctx.contract.state.outstanding_principal
                 * 1_000_000.0)
@@ -669,7 +671,7 @@ impl CbCrossListingBseAndNneeqTransferBoardConvertibleValuationSpec {
         bse_daily_turnover_million_yuan: f64,
         main_board_peer_daily_turnover_million_yuan: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let pure_bond_floor_per_100 = bridge.engine_bond_floor_per_100.clamp(60.0, 130.0);
         let pre_transfer_stock_price_yuan = ctx.market.spot.clamp(1.0, 500.0);
         let conversion_price_yuan = ctx
@@ -769,19 +771,11 @@ pub fn evaluate_cb_cross_listing_bse_and_nneeq_transfer_board_convertible_valuat
     let post_transfer_expected_parity_per_100 = conversion_ratio * post_transfer_stock_price_yuan;
     let t = spec.remaining_maturity_years;
     let sigma = spec.bse_stock_annual_volatility;
-    let width = sigma * t.sqrt();
-    let d1 = |parity: f64| {
-        ((parity / spec.pure_bond_floor_per_100).ln()
-            + (spec.risk_free_rate + 0.5 * sigma * sigma) * t)
-            / width
-    };
-    let call = |parity: f64| {
-        (parity * ql_math::norm_cdf(d1(parity))
-            - spec.pure_bond_floor_per_100
-                * (-spec.risk_free_rate * t).exp()
-                * ql_math::norm_cdf(d1(parity) - width))
-        .max(0.0)
-    };
+    let strike = spec.pure_bond_floor_per_100;
+    let rate = spec.risk_free_rate;
+    let call =
+        |parity| ql_vol::black_scholes_price(parity, strike, sigma, t, rate, 0., true).max(0.);
+    let delta = |parity| ql_vol::black_scholes_delta(parity, strike, sigma, t, rate, 0., true);
     let standalone_bse_unhaircut_option_value_per_100 =
         call(pre_transfer_conversion_parity_per_100);
     let bse_illiquidity_discount_per_100 =
@@ -804,9 +798,9 @@ pub fn evaluate_cb_cross_listing_bse_and_nneeq_transfer_board_convertible_valuat
     let bse_vs_main_board_turnover_ratio =
         spec.bse_daily_turnover_million_yuan / spec.main_board_peer_daily_turnover_million_yuan;
     let delta_bse = (1.0 - spec.bse_illiquidity_option_haircut_ratio)
-        * ql_math::norm_cdf(d1(pre_transfer_conversion_parity_per_100));
+        * delta(pre_transfer_conversion_parity_per_100);
     let delta_post = (1.0 - spec.post_transfer_illiquidity_haircut_ratio)
-        * ql_math::norm_cdf(d1(post_transfer_expected_parity_per_100));
+        * delta(post_transfer_expected_parity_per_100);
     let effective_probability_weighted_equity_delta =
         (1.0 - spec.transfer_board_approval_probability) * delta_bse
             + spec.transfer_board_approval_probability * delta_post;
@@ -878,7 +872,7 @@ impl CbMaturityPrincipalAndFinalCouponTMinus3DelistingSettlementSpec {
         annual_money_market_funding_rate: f64,
         is_taxed_on_full_redemption_premium_above_par: bool,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let last_trading_day_clean_quote_per_100 =
             bridge.effective_clean_price_per_100.clamp(95.0, 150.0);
         let last_trading_day_accrued_interest_per_100 =
@@ -975,26 +969,32 @@ pub fn evaluate_cb_maturity_principal_and_final_coupon_t_minus_3_delisting_settl
     let conversion_parity_on_last_trading_day_per_100 =
         (100.0 / spec.conversion_price_yuan) * spec.stock_price_on_last_trading_day_yuan;
     let tau = spec.conversion_only_window_trading_days as f64 / 242.0;
-    let r = spec.annual_money_market_funding_rate;
-    let sigma = spec.stock_annual_volatility;
-    let sigma_sqrt_tau = sigma * tau.sqrt();
-    let parity = conversion_parity_on_last_trading_day_per_100;
-    let strike = spec.gross_maturity_redemption_price_per_100;
-    let d1 = ((parity / strike).ln() + (r + 0.5 * sigma * sigma) * tau) / sigma_sqrt_tau;
-    let d2 = d1 - sigma_sqrt_tau;
-    let embedded_3day_conversion_window_call_option_per_100 = (parity * ql_math::norm_cdf(d1)
-        - strike * (-r * tau).exp() * ql_math::norm_cdf(d2))
-    .max(0.0);
+    let embedded_3day_conversion_window_call_option_per_100 = ql_vol::black_scholes_price(
+        conversion_parity_on_last_trading_day_per_100,
+        spec.gross_maturity_redemption_price_per_100,
+        spec.stock_annual_volatility,
+        tau,
+        spec.annual_money_market_funding_rate,
+        0.,
+        true,
+    )
+    .max(0.);
     let institutional_total_hold_to_maturity_value_per_100 =
         institutional_gross_maturity_cash_payout_per_100 - institutional_funding_lag_cost_per_100
             + embedded_3day_conversion_window_call_option_per_100;
-    let institutional_arbitrage_spread_over_last_dirty_quote_per_100 =
-        institutional_total_hold_to_maturity_value_per_100 - last_trading_day_dirty_quote_per_100;
-    let retail_hold_value_per_100 = retail_net_maturity_cash_payout_per_100
-        - institutional_funding_lag_cost_per_100
-        + embedded_3day_conversion_window_call_option_per_100;
+    let hold_advantage = |tax: f64| {
+        super::signed_sum([
+            institutional_gross_maturity_cash_payout_per_100,
+            -tax,
+            -spec.last_trading_day_clean_quote_per_100,
+            -spec.last_trading_day_accrued_interest_per_100,
+            -institutional_funding_lag_cost_per_100,
+            embedded_3day_conversion_window_call_option_per_100,
+        ])
+    };
+    let institutional_arbitrage_spread_over_last_dirty_quote_per_100 = hold_advantage(0.);
     let retail_sell_on_last_trading_day_advantage_per_100 =
-        last_trading_day_dirty_quote_per_100 - retail_hold_value_per_100;
+        -hold_advantage(retail_withholding_tax_per_100);
     let should_retail_exit_before_t_minus_3_trading_stop =
         retail_sell_on_last_trading_day_advantage_per_100 > 0.0;
     let report = CbMaturityPrincipalAndFinalCouponTMinus3DelistingSettlementReport {
@@ -1061,8 +1061,7 @@ impl CbFaceValueAndFinancialDelistingTriggerAndCrossAssetRecoverySpec {
         expected_neeq_delisting_board_recovery_per_100: f64,
         neeq_transfer_illiquidity_discount_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let conversion_price = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date);
@@ -1236,8 +1235,7 @@ impl CbPostDelistingNeeqCustodialConfirmationAndCallAuctionTierSpec {
         session_scarcity_haircut_addon_per_missing_day: f64,
         estimated_default_claim_recovery_per_100: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let spec = Self {
             last_exchange_cb_dirty_price_per_100: bridge
                 .effective_dirty_price_per_100

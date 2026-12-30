@@ -1,7 +1,11 @@
 //! Black-Litterman, entropy pooling, ambiguity aversion, and Bayesian asset-pricing priors.
 
-use super::markowitz_and_risk_budgeting::{AllocationError, invm, solve_linear_generic};
+use super::markowitz_and_risk_budgeting::{
+    AllocationError, dot, input, nonnegative_input, positive_input, reduce_augmented,
+    solve_exposures, solve_linear_generic, validate_covariance,
+};
 use ql_ad::{Real, TapeScope};
+use ql_math::scaled_math::{hypot, mul_ratio};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlackLittermanSpec<T: Real> {
@@ -48,146 +52,222 @@ pub fn implied_equilibrium_returns<T: Real>(
     weights: &[T],
     risk_aversion: T,
 ) -> Vec<T> {
-    (0..cov.len())
-        .map(|i| {
-            risk_aversion
-                * cov[i]
-                    .iter()
-                    .zip(weights)
-                    .map(|(a, b)| *a * *b)
-                    .fold(T::zero(), |a, b| a + b)
-        })
+    cov.iter()
+        .map(|row| risk_aversion * dot(row, weights))
         .collect()
 }
 
+#[derive(Clone, Copy)]
+enum ViewNoise<'a, T> {
+    Covariance(&'a [Vec<T>]),
+    Confidence(&'a [T]),
+    Meucci(&'a [T]),
+}
+
+struct ViewUpdate<T: Real> {
+    posterior: BlackLittermanPosterior<T>,
+    prior: Vec<T>,
+    active: Vec<T>,
+    omega_diagonal: Vec<T>,
+    weight_sensitivity: Vec<T>,
+}
+
+fn update_views<T: Real>(
+    cov: &[Vec<T>],
+    market: &[T],
+    delta: T,
+    tau: T,
+    views: &[Vec<T>],
+    q: &[T],
+    noise: ViewNoise<'_, T>,
+) -> Result<ViewUpdate<T>, AllocationError> {
+    let n = market.len();
+    let k = q.len();
+    if cov.len() != n
+        || views.len() != k
+        || views.iter().any(|r| r.len() != n)
+        || market
+            .iter()
+            .chain(views.iter().flatten())
+            .chain(q)
+            .any(|x| !x.all_lanes_finite())
+        || !delta.all_lanes_finite()
+        || delta.val() <= 0.
+        || !tau.all_lanes_finite()
+        || tau.val() < 0.
+        || (tau.val() == 0. && !matches!(noise, ViewNoise::Covariance(_)))
+    {
+        return Err(AllocationError::InvalidDimensions);
+    }
+    validate_covariance(cov, k == 0)?;
+    match noise {
+        ViewNoise::Covariance(omega) => {
+            if omega.len() != k {
+                return Err(AllocationError::InvalidDimensions);
+            }
+            if k > 0 {
+                validate_covariance(omega, true)?;
+            }
+        }
+        ViewNoise::Confidence(c) | ViewNoise::Meucci(c) => {
+            if c.len() != k || c.iter().any(|x| !x.all_lanes_finite()) {
+                return Err(AllocationError::InvalidDimensions);
+            }
+        }
+    }
+    let prior = implied_equilibrium_returns(cov, market, delta);
+    // Apply the same frozen change of units to P, q and both axes of Ω.
+    let units: Vec<_> = views
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let minimum = match noise {
+                ViewNoise::Covariance(omega) => omega[i][i].val().sqrt(),
+                _ => 0.,
+            };
+            let u = row.iter().map(|x| x.val().abs()).fold(minimum, f64::max);
+            if u > 0. { u } else { 1. }
+        })
+        .collect();
+    let p: Vec<Vec<_>> = views
+        .iter()
+        .zip(&units)
+        .map(|(row, &u)| row.iter().map(|&x| x / u).collect())
+        .collect();
+    let ps: Vec<Vec<_>> = p
+        .iter()
+        .map(|view| cov.iter().map(|row| dot(view, row)).collect())
+        .collect();
+    let diagnostics = matches!(noise, ViewNoise::Meucci(_));
+    let mut omega_diagonal = Vec::new();
+    let mut rows = vec![vec![T::zero(); k + 1 + n + if diagnostics { n } else { 0 }]; k];
+    let mut scale = vec![0.; k];
+    for i in 0..k {
+        // Multiply through by confidence before forming the Idzorek diagonal.
+        // This keeps both endpoints exact and avoids division by a tiny c.
+        let row = &mut rows[i];
+        let factor = match noise {
+            ViewNoise::Covariance(_) => tau,
+            ViewNoise::Confidence(c) | ViewNoise::Meucci(c) => {
+                c[i].max_val(T::zero()).min_val(T::one())
+            }
+        };
+        for j in 0..k {
+            let variance = dot(&ps[i], &p[j]);
+            row[j] = match noise {
+                ViewNoise::Covariance(omega) => tau * variance + omega[i][j] / units[i] / units[j],
+                _ if i == j => {
+                    if diagnostics {
+                        omega_diagonal.push(
+                            (T::one() - factor) / factor * tau * variance * units[i] * units[i],
+                        );
+                    }
+                    if variance.val() == 0. && factor.val() == 0. {
+                        T::one()
+                    } else {
+                        variance
+                    }
+                }
+                _ => factor * variance,
+            };
+        }
+        scale[i] = row[i].val().sqrt();
+        if !scale[i].is_finite() || scale[i] == 0. {
+            return Err(AllocationError::SingularCovariance);
+        }
+        row[k] = factor * (q[i] / units[i] - dot(&p[i], &prior));
+        for j in 0..n {
+            row[k + 1 + j] = factor * ps[i][j];
+            if diagnostics {
+                row[k + 1 + n + j] = factor * p[i][j];
+            }
+        }
+    }
+    // Equilibrate the view system and solve once for the surprise, PΣ,
+    // and (only for the sensitivity report) P.
+    for (row, &s) in rows.iter_mut().zip(&scale) {
+        for x in row.iter_mut() {
+            *x = *x / s;
+        }
+        for (x, &t) in row.iter_mut().zip(&scale) {
+            *x = *x / t;
+        }
+    }
+    reduce_augmented(&mut rows, 1e-14)?;
+    let mut weight_sensitivity = Vec::new();
+    for (i, row) in rows.iter_mut().enumerate() {
+        for x in &mut row[k..] {
+            *x = *x / scale[i];
+        }
+        if diagnostics {
+            let d = &row[k + 1 + n..];
+            weight_sensitivity.push(dot(d, d).sqrt() / delta / units[i]);
+        }
+    }
+    // δ Σ w = π + Σ Pᵀ v gives w directly, without solving another n×n system.
+    let mut mu = prior.clone();
+    let mut weights = market.to_vec();
+    let mut active = vec![T::zero(); n];
+    let mut post_cov = vec![vec![T::zero(); n]; n];
+    for a in 0..n {
+        for i in 0..k {
+            mu[a] += ps[i][a] * rows[i][k];
+            active[a] += p[i][a] * rows[i][k];
+        }
+        active[a] /= delta;
+        weights[a] += active[a];
+        for b in a..n {
+            let reduction = (0..k).fold(T::zero(), |x, i| x + ps[i][a] * rows[i][k + 1 + b]);
+            post_cov[a][b] = cov[a][b] + tau * (cov[a][b] - reduction);
+            post_cov[b][a] = post_cov[a][b];
+        }
+    }
+    if k > 0 && matches!(noise, ViewNoise::Covariance(_)) {
+        let z = weights.iter().copied().fold(T::zero(), |x, y| x + y);
+        if !z.all_lanes_finite() || z.val().abs() <= 1e-14 {
+            return Err(AllocationError::SingularCovariance);
+        }
+        for x in &mut weights {
+            *x /= z;
+        }
+    }
+    if mu
+        .iter()
+        .chain(post_cov.iter().flatten())
+        .chain(&weights)
+        .any(|x| !x.all_lanes_finite())
+    {
+        return Err(AllocationError::SingularCovariance);
+    }
+    Ok(ViewUpdate {
+        posterior: BlackLittermanPosterior {
+            expected_returns: mu,
+            covariance: post_cov,
+            weights,
+        },
+        prior,
+        active,
+        omega_diagonal,
+        weight_sensitivity,
+    })
+}
+
+/// Predictive covariance includes uncertainty in the prior mean. With views,
+/// the risky holdings are normalized to a fully invested portfolio.
 pub fn try_black_litterman_posterior<T: Real>(
     s: &BlackLittermanSpec<T>,
 ) -> Result<BlackLittermanPosterior<T>, AllocationError> {
     TapeScope::rollback_on_err(|| {
-        let n = s.covariance.len();
-        let k = s.view_returns.len();
-        if n == 0
-            || s.market_weights.len() != n
-            || s.covariance.iter().any(|r| r.len() != n)
-            || s.view_matrix.len() != k
-            || s.view_matrix.iter().any(|r| r.len() != n)
-            || s.omega.len() != k
-            || s.omega.iter().any(|r| r.len() != k)
-            || !s.risk_aversion.all_lanes_finite()
-            || s.risk_aversion.val() <= 0.0
-            || !s.tau.all_lanes_finite()
-            || s.tau.val() < 0.0
-            || s.market_weights.iter().any(|x| !x.all_lanes_finite())
-            || s.covariance
-                .iter()
-                .flat_map(|r| r.iter())
-                .any(|x| !x.all_lanes_finite())
-            || s.view_matrix
-                .iter()
-                .flat_map(|r| r.iter())
-                .chain(s.view_returns.iter())
-                .chain(s.omega.iter().flat_map(|r| r.iter()))
-                .any(|x| !x.all_lanes_finite())
-        {
-            return Err(AllocationError::InvalidDimensions);
-        }
-        let pi = implied_equilibrium_returns(&s.covariance, &s.market_weights, s.risk_aversion);
-        if k == 0 {
-            if pi.iter().any(|x| !x.all_lanes_finite()) {
-                return Err(AllocationError::SingularCovariance);
-            }
-            return Ok(BlackLittermanPosterior {
-                expected_returns: pi.clone(),
-                covariance: s.covariance.clone(),
-                weights: s.market_weights.clone(),
-            });
-        }
-        let tau_cov = s
-            .covariance
-            .iter()
-            .map(|row| row.iter().map(|x| *x * s.tau).collect::<Vec<_>>())
-            .collect::<Vec<_>>();
-        let mut tau_cov_pt = vec![vec![T::zero(); k]; n];
-        for i in 0..n {
-            for a in 0..k {
-                tau_cov_pt[i][a] = (0..n)
-                    .map(|b| tau_cov[i][b] * s.view_matrix[a][b])
-                    .fold(T::zero(), |x, y| x + y);
-            }
-        }
-        let mut middle = vec![vec![T::zero(); k]; k];
-        for i in 0..k {
-            for j in 0..k {
-                middle[i][j] = s.omega[i][j]
-                    + (0..n)
-                        .map(|a| s.view_matrix[i][a] * tau_cov_pt[a][j])
-                        .fold(T::zero(), |x, y| x + y);
-            }
-        }
-        let mut rhs_y = vec![vec![T::zero(); n]; k];
-        for i in 0..k {
-            for j in 0..n {
-                rhs_y[i][j] = (0..n)
-                    .map(|a| s.view_matrix[i][a] * tau_cov[a][j])
-                    .fold(T::zero(), |x, y| x + y);
-            }
-        }
-        let mut ymat = vec![vec![T::zero(); n]; k];
-        for j in 0..n {
-            let rhs = (0..k).map(|i| rhs_y[i][j]).collect::<Vec<_>>();
-            let sol = solve_linear_generic(&middle, &rhs)?;
-            for i in 0..k {
-                ymat[i][j] = sol[i];
-            }
-        }
-        let rhs_v = (0..k)
-            .map(|i| {
-                s.view_returns[i]
-                    - (0..n)
-                        .map(|j| s.view_matrix[i][j] * pi[j])
-                        .fold(T::zero(), |x, y| x + y)
-            })
-            .collect::<Vec<_>>();
-        let v = solve_linear_generic(&middle, &rhs_v)?;
-        let mu = (0..n)
-            .map(|i| {
-                pi[i]
-                    + (0..k)
-                        .map(|a| tau_cov_pt[i][a] * v[a])
-                        .fold(T::zero(), |x, y| x + y)
-            })
-            .collect::<Vec<_>>();
-        let mut post_cov = vec![vec![T::zero(); n]; n];
-        for i in 0..n {
-            for j in 0..n {
-                post_cov[i][j] = s.covariance[i][j] + tau_cov[i][j]
-                    - (0..k)
-                        .map(|a| tau_cov_pt[i][a] * ymat[a][j])
-                        .fold(T::zero(), |x, y| x + y);
-            }
-        }
-        let weighted = s
-            .covariance
-            .iter()
-            .map(|row| row.iter().map(|x| *x * s.risk_aversion).collect::<Vec<_>>())
-            .collect::<Vec<_>>();
-        let raw = solve_linear_generic(&weighted, &mu)?;
-        let z = raw.iter().fold(T::zero(), |a, x| a + *x);
-        if !z.all_lanes_finite() || z.val().abs() <= 1e-14 {
-            return Err(AllocationError::SingularCovariance);
-        }
-        let w = raw.iter().map(|x| *x / z).collect::<Vec<_>>();
-        if mu.iter().any(|x| !x.all_lanes_finite())
-            || post_cov.iter().flatten().any(|x| !x.all_lanes_finite())
-            || w.iter().any(|x| !x.all_lanes_finite())
-        {
-            return Err(AllocationError::SingularCovariance);
-        }
-        Ok(BlackLittermanPosterior {
-            expected_returns: mu,
-            covariance: post_cov,
-            weights: w,
-        })
+        Ok(update_views(
+            &s.covariance,
+            &s.market_weights,
+            s.risk_aversion,
+            s.tau,
+            &s.view_matrix,
+            &s.view_returns,
+            ViewNoise::Covariance(&s.omega),
+        )?
+        .posterior)
     })
 }
 
@@ -206,123 +286,21 @@ pub struct IdzorekBlackLittermanSpec<T: Real = f64> {
     pub view_confidences: Vec<T>,
 }
 
+/// The Idzorek allocation leaves the balancing cash holding implicit.
 pub fn try_idzorek_black_litterman_posterior<T: Real>(
     s: &IdzorekBlackLittermanSpec<T>,
 ) -> Result<BlackLittermanPosterior<T>, AllocationError> {
     TapeScope::rollback_on_err(|| {
-        let n = s.covariance.len();
-        let k = s.view_returns.len();
-        if n == 0
-            || s.market_weights.len() != n
-            || s.market_weights.iter().any(|x| !x.all_lanes_finite())
-            || s.covariance
-                .iter()
-                .any(|r| r.len() != n || r.iter().any(|x| !x.all_lanes_finite()))
-            || s.view_matrix.len() != k
-            || s.view_matrix
-                .iter()
-                .any(|r| r.len() != n || r.iter().any(|x| !x.all_lanes_finite()))
-            || s.view_returns.iter().any(|x| !x.all_lanes_finite())
-            || s.view_confidences.len() != k
-            || s.view_confidences.iter().any(|x| !x.all_lanes_finite())
-            || !s.risk_aversion.all_lanes_finite()
-            || s.risk_aversion.val() <= 0.0
-            || !s.tau.all_lanes_finite()
-            || s.tau.val() <= 0.0
-        {
-            return Err(AllocationError::InvalidDimensions);
-        }
-        let pi = implied_equilibrium_returns(&s.covariance, &s.market_weights, s.risk_aversion);
-        if k == 0 {
-            if pi.iter().any(|x| !x.all_lanes_finite()) {
-                return Err(AllocationError::SingularCovariance);
-            }
-            return Ok(BlackLittermanPosterior {
-                expected_returns: pi,
-                covariance: s.covariance.clone(),
-                weights: s.market_weights.clone(),
-            });
-        }
-
-        let mut p_sigma = vec![vec![T::zero(); n]; k];
-        for i in 0..k {
-            for j in 0..n {
-                for a in 0..n {
-                    p_sigma[i][j] += s.view_matrix[i][a] * s.covariance[a][j];
-                }
-            }
-        }
-        let mut p_sigma_pt = vec![vec![T::zero(); k]; k];
-        for i in 0..k {
-            for j in i..k {
-                for a in 0..n {
-                    p_sigma_pt[i][j] += p_sigma[i][a] * s.view_matrix[j][a];
-                }
-                p_sigma_pt[j][i] = p_sigma_pt[i][j];
-            }
-        }
-
-        let mut m_c = vec![vec![T::zero(); k]; k];
-        let mut rhs_v = vec![T::zero(); k];
-        let c_clamped: Vec<T> = (0..k)
-            .map(|i| s.view_confidences[i].max_val(T::zero()).min_val(T::one()))
-            .collect();
-        for i in 0..k {
-            let c_i = c_clamped[i];
-            let one_minus_c = T::one() - c_i;
-            for j in 0..k {
-                m_c[i][j] = c_i * p_sigma_pt[i][j];
-            }
-            m_c[i][i] += one_minus_c * p_sigma_pt[i][i].max_val(T::from_f64(1e-14));
-            let mut p_pi = T::zero();
-            for a in 0..n {
-                p_pi += s.view_matrix[i][a] * pi[a];
-            }
-            rhs_v[i] = c_i * (s.view_returns[i] - p_pi);
-        }
-
-        let v = solve_linear_generic(&m_c, &rhs_v)?;
-        let mut mu = pi;
-        for a in 0..n {
-            for i in 0..k {
-                mu[a] += p_sigma[i][a] * v[i];
-            }
-        }
-
-        let mut y_mat = vec![vec![T::zero(); n]; k];
-        for j in 0..n {
-            let col_rhs: Vec<T> = (0..k).map(|i| c_clamped[i] * p_sigma[i][j]).collect();
-            let sol = solve_linear_generic(&m_c, &col_rhs)?;
-            for i in 0..k {
-                y_mat[i][j] = sol[i];
-            }
-        }
-
-        let mut post_cov = vec![vec![T::zero(); n]; n];
-        for a in 0..n {
-            for b in a..n {
-                let mut red = T::zero();
-                for i in 0..k {
-                    red += p_sigma[i][a] * y_mat[i][b];
-                }
-                post_cov[a][b] = s.covariance[a][b] * (T::one() + s.tau) - s.tau * red;
-                post_cov[b][a] = post_cov[a][b];
-            }
-        }
-
-        let raw_w = solve_linear_generic(&s.covariance, &mu)?;
-        let weights: Vec<T> = raw_w.into_iter().map(|w| w / s.risk_aversion).collect();
-        if mu.iter().any(|x| !x.all_lanes_finite())
-            || post_cov.iter().flatten().any(|x| !x.all_lanes_finite())
-            || weights.iter().any(|x| !x.all_lanes_finite())
-        {
-            return Err(AllocationError::SingularCovariance);
-        }
-        Ok(BlackLittermanPosterior {
-            expected_returns: mu,
-            covariance: post_cov,
-            weights,
-        })
+        Ok(update_views(
+            &s.covariance,
+            &s.market_weights,
+            s.risk_aversion,
+            s.tau,
+            &s.view_matrix,
+            &s.view_returns,
+            ViewNoise::Confidence(&s.view_confidences),
+        )?
+        .posterior)
     })
 }
 
@@ -353,7 +331,11 @@ pub struct MeucciIdzorekBlackLittermanReport<T: Real = f64> {
     pub active_weight_tilts: Vec<T>,
     pub mahalanobis_plausibility_squared: T,
     pub view_weight_sensitivities_l2: Vec<T>,
+    /// Ratio of information ratios after and before clipping shorts and
+    /// restoring the market budget. Undefined at zero tracking risk (`NaN`).
     pub grinold_kahn_transfer_coefficient: T,
+    /// Fraction of a posterior displacement extending beyond one unit
+    /// of Mahalanobis distance in the prior mean ellipsoid.
     pub meucci_ellipsoidal_shrinkage_factor: T,
 }
 
@@ -362,170 +344,101 @@ pub fn solve_meucci_idzorek_black_litterman_and_plausibility<T: Real>(
 ) -> MeucciIdzorekBlackLittermanReport<T> {
     let n = s.market_weights.len();
     let k = s.view_returns_q.len();
-    if n == 0
-        || s.covariance.len() < n
-        || s.covariance.iter().any(|row| row.len() < n)
-        || s.view_matrix_p.len() < k
-        || s.view_matrix_p.iter().any(|row| row.len() < n)
-    {
-        return MeucciIdzorekBlackLittermanReport {
-            implied_equilibrium_returns: Vec::new(),
-            calibrated_omega_diagonal: Vec::new(),
-            posterior_expected_returns: Vec::new(),
-            posterior_return_covariance: Vec::new(),
-            optimal_posterior_weights: Vec::new(),
-            active_weight_tilts: Vec::new(),
-            mahalanobis_plausibility_squared: T::zero(),
-            view_weight_sensitivities_l2: Vec::new(),
-            grinold_kahn_transfer_coefficient: T::zero(),
-            meucci_ellipsoidal_shrinkage_factor: T::zero(),
+    // The legacy report defaults omitted confidences to 50% and caps the
+    // endpoints so that its displayed Ω diagonal stays finite.
+    let fit = TapeScope::rollback_on_err(|| {
+        let c: Vec<_> = (0..k)
+            .map(|a| {
+                s.view_confidences
+                    .get(a)
+                    .copied()
+                    .unwrap_or(T::from_f64(0.5))
+                    .max_val(T::from_f64(1e-6))
+                    .min_val(T::from_f64(1.0 - 1e-6))
+            })
+            .collect();
+        update_views(
+            &s.covariance,
+            &s.market_weights,
+            s.risk_aversion_lambda,
+            s.tau,
+            &s.view_matrix_p,
+            &s.view_returns_q,
+            ViewNoise::Meucci(&c),
+        )
+    });
+    let ViewUpdate {
+        posterior:
+            BlackLittermanPosterior {
+                expected_returns: mu,
+                covariance: post,
+                weights: w,
+            },
+        prior: pi,
+        active,
+        omega_diagonal: om,
+        weight_sensitivity: sens,
+    } = match fit {
+        Ok(fit) => fit,
+        Err(error) => {
+            // Preserve the empty shape sentinel and use NaNs for singular solves.
+            let (n, k, invalid) = if error == AllocationError::InvalidDimensions {
+                (0, 0, T::zero())
+            } else {
+                (n, k, T::from_f64(f64::NAN))
+            };
+            return MeucciIdzorekBlackLittermanReport {
+                implied_equilibrium_returns: vec![invalid; n],
+                calibrated_omega_diagonal: vec![invalid; k],
+                posterior_expected_returns: vec![invalid; n],
+                posterior_return_covariance: vec![vec![invalid; n]; n],
+                optimal_posterior_weights: vec![invalid; n],
+                active_weight_tilts: vec![invalid; n],
+                mahalanobis_plausibility_squared: invalid,
+                view_weight_sensitivities_l2: vec![invalid; k],
+                grinold_kahn_transfer_coefficient: invalid,
+                meucci_ellipsoidal_shrinkage_factor: invalid,
+            };
+        }
+    };
+    // Work in active weights throughout. A weak view may be smaller
+    // than one ulp of the market weight or equilibrium return.
+    let mut projected = active.clone();
+    for (i, x) in projected.iter_mut().enumerate() {
+        if w[i].val() < 0. {
+            *x = -s.market_weights[i];
+        }
+    }
+    let budget = s.market_weights.iter().fold(T::zero(), |a, &b| a + b);
+    let change = projected.iter().fold(T::zero(), |a, &b| a + b);
+    for (x, &m) in projected.iter_mut().zip(&s.market_weights) {
+        // The positive common denominator cancels from the transfer coefficient.
+        *x = *x * budget - m * change;
+    }
+    // μ−π = δΣ active. Compute both tracking errors and their covariance.
+    let mut variance = T::zero();
+    let mut projected_variance = T::zero();
+    let mut covariance = T::zero();
+    for (i, row) in s.covariance.iter().enumerate() {
+        let marginal = dot(row, &active);
+        variance += active[i] * marginal;
+        covariance += projected[i] * marginal;
+        projected_variance += projected[i] * dot(row, &projected);
+    }
+    let tc =
+        if variance.val() > 0. && projected_variance.val() > 0. && budget.val() + change.val() > 0.
+        {
+            covariance / variance.sqrt() / projected_variance.sqrt()
+        } else {
+            T::from_f64(f64::NAN)
         };
-    }
-    let mut pi = vec![T::zero(); n];
-    for i in 0..n {
-        for j in 0..n {
-            pi[i] += s.risk_aversion_lambda * s.covariance[i][j] * s.market_weights[j];
-        }
-    }
-    let mut ts = vec![vec![T::zero(); n]; n];
-    for i in 0..n {
-        for j in 0..n {
-            ts[i][j] = s.tau * s.covariance[i][j];
-        }
-    }
-    let mut p_ts_sum = vec![T::zero(); k * n];
-    for a in 0..k {
-        for j in 0..n {
-            let mut sum = T::zero();
-            for b in 0..n {
-                sum += s.view_matrix_p[a][b] * ts[b][j];
-            }
-            p_ts_sum[a * n + j] = sum;
-        }
-    }
-    let mut om = vec![T::zero(); k];
-    for a in 0..k {
-        let mut v = T::zero();
-        for i in 0..n {
-            v += p_ts_sum[a * n + i] * s.view_matrix_p[a][i];
-        }
-        let c = s
-            .view_confidences
-            .get(a)
-            .copied()
-            .unwrap_or(T::from_f64(0.5))
-            .max_val(T::from_f64(1e-6))
-            .min_val(T::from_f64(1.0 - 1e-6));
-        om[a] = (T::one() - c) / c * v;
-    }
-    let mut mtx = vec![vec![T::zero(); k]; k];
-    for a in 0..k {
-        for b in 0..k {
-            for i in 0..n {
-                mtx[a][b] += p_ts_sum[a * n + i] * s.view_matrix_p[b][i];
-            }
-            if a == b {
-                mtx[a][b] += om[a];
-            }
-        }
-    }
-    let mi = invm(&mtx);
-    let mut kap = vec![vec![T::zero(); k]; n];
-    for i in 0..n {
-        for b in 0..k {
-            for a in 0..k {
-                kap[i][b] += p_ts_sum[a * n + i] * mi[a][b];
-            }
-        }
-    }
-    let mut mu = pi.clone();
-    let mut q_innov = vec![T::zero(); k];
-    for b in 0..k {
-        let mut q = s.view_returns_q[b];
-        for j in 0..n {
-            q -= s.view_matrix_p[b][j] * pi[j];
-        }
-        q_innov[b] = q;
-    }
-    for i in 0..n {
-        for b in 0..k {
-            mu[i] += kap[i][b] * q_innov[b];
-        }
-    }
-    let mut post = s.covariance.clone();
-    for i in 0..n {
-        for j in 0..n {
-            post[i][j] *= T::one() + s.tau;
-            for a in 0..k {
-                post[i][j] -= kap[i][a] * p_ts_sum[a * n + j];
-            }
-        }
-    }
-    let invs = invm(&s.covariance);
-    let mut w = vec![T::zero(); n];
-    for i in 0..n {
-        for j in 0..n {
-            w[i] += invs[i][j] * mu[j] / s.risk_aversion_lambda.max_val(T::from_f64(1e-12));
-        }
-    }
-    let active = w
-        .iter()
-        .zip(s.market_weights.iter())
-        .map(|(a, b)| *a - *b)
-        .collect::<Vec<_>>();
-    let mut alpha = vec![T::zero(); n];
-    for i in 0..n {
-        alpha[i] = mu[i] - pi[i];
-    }
-    let tau_floor = s.tau.max_val(T::from_f64(1e-12));
-    let inv_lambda = T::one() / s.risk_aversion_lambda.max_val(T::from_f64(1e-12));
-    let mut maha = T::zero();
-    for i in 0..n {
-        for j in 0..n {
-            maha += alpha[i] / tau_floor * invs[i][j] * alpha[j];
-        }
-    }
-    let sens = (0..k)
-        .map(|a| {
-            let mut z = T::zero();
-            for row in invs.iter().take(n) {
-                let mut dw = T::zero();
-                for (inv_value, kap_row) in row.iter().zip(kap.iter().take(n)) {
-                    dw += *inv_value * kap_row[a];
-                }
-                let scaled_dw = dw * inv_lambda;
-                z += scaled_dw * scaled_dw;
-            }
-            z.sqrt()
-        })
-        .collect();
-    let mut proj = w.clone();
-    for x in &mut proj {
-        *x = x.max_val(T::zero());
-    }
-    let sumw: T = proj.iter().copied().fold(T::zero(), |a, b| a + b);
-    let summ: T = s
-        .market_weights
-        .iter()
-        .copied()
-        .fold(T::zero(), |a, b| a + b);
-    for x in &mut proj {
-        *x *= summ / sumw.max_val(T::from_f64(1e-12));
-    }
-    let proj_diff: Vec<T> = (0..n).map(|i| proj[i] - s.market_weights[i]).collect();
-    let mut num = T::zero();
-    let mut den1 = T::zero();
-    for i in 0..n {
-        num += proj_diff[i] * alpha[i];
-        for j in 0..n {
-            den1 += proj_diff[i] * s.covariance[i][j] * proj_diff[j];
-        }
-    }
-    let den2 = maha * tau_floor;
-    let tc = (num / (den1.max_val(T::from_f64(1e-16)) * den2.max_val(T::from_f64(1e-16))).sqrt())
-        .max_val(T::from_f64(-1.0))
-        .min_val(T::one());
-    let shrink = (T::one() - s.tau.sqrt() / (den2 + T::from_f64(1e-6)).sqrt()).max_val(T::zero());
+    let delta = s.risk_aversion_lambda;
+    let maha = mul_ratio(delta, delta * variance, s.tau);
+    let shrink = if maha.val() > 1. {
+        T::one() - T::one() / maha.sqrt()
+    } else {
+        T::zero()
+    };
     MeucciIdzorekBlackLittermanReport {
         implied_equilibrium_returns: pi,
         calibrated_omega_diagonal: om,
@@ -549,7 +462,7 @@ pub fn solve_meucci_idzorek_black_litterman_and_plausibility<T: Real>(
 pub struct HeLittermanBlackLittermanTiltSpec<T: Real> {
     /// Market risk-aversion coefficient $\delta > 0$.
     pub risk_aversion_delta: T,
-    /// Market-capitalization benchmark weight of asset 1 $w_{\text{mkt}, 1} \in (0, 1)$.
+    /// Market-capitalization benchmark weight of asset 1, between zero and one inclusive.
     pub market_cap_weight_asset1_w1: T,
     /// Annualized return volatility of asset 1 $\sigma_1 > 0$.
     pub asset1_volatility_sigma1: T,
@@ -557,11 +470,11 @@ pub struct HeLittermanBlackLittermanTiltSpec<T: Real> {
     pub asset2_volatility_sigma2: T,
     /// Return correlation between asset 1 and asset 2 $\rho \in (-1, 1)$.
     pub asset_correlation_rho: T,
-    /// Prior covariance uncertainty scalar $\tau > 0$.
+    /// Nonnegative prior covariance uncertainty scalar. Zero fixes the prior.
     pub prior_uncertainty_scalar_tau: T,
     /// Investor relative-view expected outperformance $q = \mathbb{E}[R_1 - R_2]$.
     pub relative_view_outperformance_q: T,
-    /// View error volatility $\sigma_\omega > 0$ ($\Omega = \sigma_\omega^2$).
+    /// Nonnegative view error volatility. Zero selects an exact view when the prior is uncertain.
     pub view_error_volatility_sigma_omega: T,
 }
 
@@ -584,40 +497,33 @@ pub struct HeLittermanBlackLittermanTiltAnalytics<T: Real> {
 pub fn evaluate_litterman_he_institutional_equilibrium_posterior_black_litterman_tilt<T: Real>(
     spec: &HeLittermanBlackLittermanTiltSpec<T>,
 ) -> HeLittermanBlackLittermanTiltAnalytics<T> {
-    let delta = spec.risk_aversion_delta.max_val(T::from_f64(0.1));
-    let w1 = spec
-        .market_cap_weight_asset1_w1
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.99));
+    let delta = positive_input(spec.risk_aversion_delta);
+    let w1 = spec.market_cap_weight_asset1_w1;
+    let w1 = input(w1, (0.0..=1.0).contains(&w1.val()));
     let w2 = T::one() - w1;
 
-    let sig1 = spec.asset1_volatility_sigma1.max_val(T::from_f64(1e-4));
-    let sig2 = spec.asset2_volatility_sigma2.max_val(T::from_f64(1e-4));
-    let rho = spec
-        .asset_correlation_rho
-        .max_val(T::from_f64(-0.98))
-        .min_val(T::from_f64(0.98));
+    let sig1 = positive_input(spec.asset1_volatility_sigma1);
+    let sig2 = positive_input(spec.asset2_volatility_sigma2);
+    let rho = spec.asset_correlation_rho;
+    let rho = input(rho, rho.val().abs() < 1.);
+    let tau = nonnegative_input(spec.prior_uncertainty_scalar_tau);
+    let noise = nonnegative_input(spec.view_error_volatility_sigma_omega);
+    let pi1 = delta * sig1 * (sig1 * w1 + rho * sig2 * w2);
 
-    let c11 = sig1 * sig1;
-    let c22 = sig2 * sig2;
-    let c12 = rho * sig1 * sig2;
-
-    // Reverse-optimized CAPM equilibrium returns pi = delta * Sigma * w_mkt
-    let pi1 = delta * (c11 * w1 + c12 * w2);
-    let pi2 = delta * (c12 * w1 + c22 * w2);
-
-    // Relative view P = [1, -1]: (Sigma * P)_1 = c11 - c12, P * Sigma * P^T = c11 + c22 - 2*c12
-    let tau = spec.prior_uncertainty_scalar_tau.max_val(T::from_f64(1e-5));
-    let omega = spec.view_error_volatility_sigma_omega * spec.view_error_volatility_sigma_omega;
-    let p_sig_p = (c11 + c22 - T::from_f64(2.0) * c12).max_val(T::from_f64(1e-6));
-    let total_view_var = tau * p_sig_p + omega.max_val(T::from_f64(1e-6));
-
-    let view_surprise = spec.relative_view_outperformance_q - (pi1 - pi2);
-    let mu_bl_1 = pi1 + (tau * (c11 - c12) / total_view_var) * view_surprise;
-
-    // He & Litterman (1999, Eq. 12) exact posterior optimal weight w_BL* = (1 / delta) * Sigma_BL^{-1} * mu_BL
-    let view_tilt = (tau / (delta * total_view_var)) * view_surprise;
-    let w_bl_1 = (w1 + view_tilt) / (T::one() + tau);
+    // Compute PΣ directly. Subtracting two nearly equal equilibrium
+    // returns can lose the whole relative view.
+    let coeff = ql_ad::ScaledJetCoeff::from_f64(1.);
+    let exposure = |x, y| T::sum_products(&[(coeff, [x, x, T::one()]), (-coeff, [rho, x, y])]);
+    let d1 = exposure(sig1, sig2);
+    let d2 = exposure(sig2, sig1);
+    let diff = sig1 - sig2;
+    let p_sig_p = diff * diff + sig1 * sig2 * (T::one() - rho) * 2.;
+    let total_view_var = tau * p_sig_p + noise * noise;
+    let view_surprise = spec.relative_view_outperformance_q - delta * (d1 * w1 - d2 * w2);
+    let update = mul_ratio(tau, view_surprise, total_view_var);
+    let mu_bl_1 = pi1 + d1 * update;
+    let view_tilt = update / delta;
+    let w_bl_1 = w1 + view_tilt;
 
     HeLittermanBlackLittermanTiltAnalytics {
         equilibrium_prior_return_asset1: pi1,
@@ -646,6 +552,9 @@ pub struct EntropyPoolingResult<T: Real> {
     pub effective_num_scenarios: T,
 }
 
+/// Minimum relative-entropy posterior under equality views. Allocation
+/// solves γΣw = μ with the reported posterior moments. A singular system
+/// returns [`AllocationError::SingularCovariance`].
 pub fn try_entropy_pooling_posterior<T: Real>(
     s: &EntropyPoolingSpec<T>,
 ) -> Result<EntropyPoolingResult<T>, AllocationError> {
@@ -677,21 +586,34 @@ pub fn try_entropy_pooling_posterior<T: Real>(
             return Err(AllocationError::InvalidDimensions);
         }
         let p0_f64: Vec<f64> = s.prior_probs.iter().map(|x| x.val() / p0_sum_f64).collect();
-        let v_f64: Vec<Vec<f64>> = s
-            .view_matrix
+        // A view row can change units or origin without changing the
+        // posterior. Center it on the target and use a dimensionless dual.
+        let mut views = Vec::with_capacity(k);
+        for (row, &target) in s.view_matrix.iter().zip(&s.view_targets) {
+            let mut residual: Vec<_> = row.iter().map(|&x| x - target).collect();
+            let scale = residual.iter().map(|x| x.val().abs()).fold(0., f64::max);
+            if residual.iter().all(|x| x.val() > 0.) || residual.iter().all(|x| x.val() < 0.) {
+                return Err(AllocationError::InfeasibleBounds);
+            }
+            if !scale.is_finite() || scale == 0. {
+                return Err(AllocationError::SingularCovariance);
+            }
+            for x in &mut residual {
+                *x = *x / scale;
+            }
+            views.push(residual);
+        }
+        let v_f64: Vec<Vec<_>> = views
             .iter()
             .map(|row| row.iter().map(|x| x.val()).collect())
             .collect();
-        let targets_f64: Vec<f64> = s.view_targets.iter().map(|x| x.val()).collect();
 
-        // 1. Primal f64 damped Newton + backtracking line search on the convex dual objective
-        //    Phi(lambda) = ln(sum_i p0_i * exp((lambda^T V)_i)) - lambda^T v_bar.
+        // Damped Newton on log Σ pᵢ exp(λ′vᵢ) with zero target.
         let mut lam_f64 = vec![0.0_f64; k];
         if k > 0 {
             let mut logits = vec![0.0_f64; n];
             let mut p_f64 = vec![0.0_f64; n];
             let mut mu = vec![0.0_f64; k];
-            let mut g = vec![0.0_f64; k];
             let mut h_raw = vec![vec![0.0_f64; k]; k];
             let mut h_reg = vec![vec![0.0_f64; k]; k];
             let mut rhs = vec![0.0_f64; k];
@@ -700,9 +622,8 @@ pub fn try_entropy_pooling_posterior<T: Real>(
             let eval_dual_state = |lam_vec: &[f64],
                                    logits_buf: &mut [f64],
                                    p_buf: &mut [f64],
-                                   mu_buf: &mut [f64],
-                                   g_buf: &mut [f64]|
-             -> Option<f64> {
+                                   mu_buf: &mut [f64]|
+             -> Option<(f64, f64)> {
                 logits_buf.fill(0.0);
                 for i in 0..n {
                     let mut s_val = 0.0_f64;
@@ -727,53 +648,31 @@ pub fn try_entropy_pooling_posterior<T: Real>(
                 for x in p_buf.iter_mut() {
                     *x /= z;
                 }
+                let mut residual = 0_f64;
                 for j in 0..k {
                     let mut m_j = 0.0_f64;
+                    let mut size = 0.;
                     for i in 0..n {
-                        m_j += p_buf[i] * v_f64[j][i];
+                        let term = p_buf[i] * v_f64[j][i];
+                        m_j += term;
+                        size += term.abs();
                     }
                     mu_buf[j] = m_j;
-                    g_buf[j] = m_j - targets_f64[j];
-                }
-                let dot: f64 = lam_vec.iter().zip(&targets_f64).map(|(l, t)| l * t).sum();
-                let phi = mx + z.ln() - dot;
-                phi.is_finite().then_some(phi)
-            };
-
-            let eval_dual_obj = |lam_vec: &[f64]| -> Option<f64> {
-                let mut mx = f64::NEG_INFINITY;
-                let mut tmp = vec![0.0_f64; n];
-                for i in 0..n {
-                    let mut s_val = 0.0_f64;
-                    for j in 0..k {
-                        s_val += lam_vec[j] * v_f64[j][i];
-                    }
-                    if !s_val.is_finite() {
-                        return None;
-                    }
-                    tmp[i] = s_val;
-                    if s_val > mx {
-                        mx = s_val;
+                    if size > 0. {
+                        residual = residual.max(m_j.abs() / size);
                     }
                 }
-                let mut z = 0.0_f64;
-                for i in 0..n {
-                    z += p0_f64[i] * (tmp[i] - mx).exp();
-                }
-                if !z.is_finite() || z <= 0.0 {
-                    return None;
-                }
-                let dot: f64 = lam_vec.iter().zip(&targets_f64).map(|(l, t)| l * t).sum();
-                let phi = mx + z.ln() - dot;
-                phi.is_finite().then_some(phi)
+                let phi = mx + z.ln();
+                phi.is_finite().then_some((phi, residual))
             };
 
             for _ in 0..128 {
-                let Some(phi) = eval_dual_state(&lam_f64, &mut logits, &mut p_f64, &mut mu, &mut g)
+                let Some((phi, residual)) =
+                    eval_dual_state(&lam_f64, &mut logits, &mut p_f64, &mut mu)
                 else {
                     return Err(AllocationError::InfeasibleBounds);
                 };
-                if (0..k).all(|j| g[j].abs() <= 1e-12 * (1.0 + targets_f64[j].abs())) {
+                if residual <= 1e-12 {
                     break;
                 }
                 for row in &mut h_raw {
@@ -791,7 +690,7 @@ pub fn try_entropy_pooling_posterior<T: Real>(
                     }
                     trace_h += h_raw[a][a];
                 }
-                for (slot, &value) in rhs.iter_mut().zip(&g) {
+                for (slot, &value) in rhs.iter_mut().zip(&mu) {
                     *slot = -value;
                 }
                 let reg_scale = (trace_h / k as f64).max(1e-12);
@@ -802,7 +701,7 @@ pub fn try_entropy_pooling_posterior<T: Real>(
                         h_reg[a][a] += mult * reg_scale;
                     }
                     if let Ok(cand) = solve_linear_generic(&h_reg, &rhs) {
-                        let g_dot_d: f64 = g.iter().zip(&cand).map(|(gi, di)| gi * di).sum();
+                        let g_dot_d: f64 = mu.iter().zip(&cand).map(|(gi, di)| gi * di).sum();
                         if g_dot_d.is_finite() && g_dot_d < 0.0 {
                             chosen_step = Some((cand, g_dot_d));
                             break;
@@ -818,8 +717,13 @@ pub fn try_entropy_pooling_posterior<T: Real>(
                     for j in 0..k {
                         trial_lam[j] = lam_f64[j] + alpha * step[j];
                     }
-                    if let Some(trial_phi) = eval_dual_obj(&trial_lam)
-                        && trial_phi <= phi + 1e-4 * alpha * g_dot_d
+                    // Near the minimum the predicted descent can be smaller
+                    // than one ulp. Still require the view error to fall.
+                    let rounding = 16. * f64::EPSILON * (1. + phi.abs());
+                    if let Some((trial_phi, trial_error)) =
+                        eval_dual_state(&trial_lam, &mut logits, &mut p_f64, &mut mu)
+                        && (trial_phi <= phi + 1e-4 * alpha * g_dot_d
+                            || (trial_phi <= phi + rounding && trial_error < 0.5 * residual))
                     {
                         lam_f64.copy_from_slice(&trial_lam);
                         accepted = true;
@@ -833,13 +737,11 @@ pub fn try_entropy_pooling_posterior<T: Real>(
             }
 
             // Certify primal view feasibility / convergence before AD lift.
-            let Some(_) = eval_dual_state(&lam_f64, &mut logits, &mut p_f64, &mut mu, &mut g)
+            let Some((_, residual)) = eval_dual_state(&lam_f64, &mut logits, &mut p_f64, &mut mu)
             else {
                 return Err(AllocationError::InfeasibleBounds);
             };
-            if (0..k)
-                .any(|j| !g[j].is_finite() || g[j].abs() > 1e-10 * (1.0 + targets_f64[j].abs()))
-            {
+            if residual > 1e-10 {
                 return Err(AllocationError::InfeasibleBounds);
             }
         }
@@ -851,7 +753,6 @@ pub fn try_entropy_pooling_posterior<T: Real>(
         let mut lam: Vec<T> = lam_f64.into_iter().map(T::from_f64).collect();
         let mut p = vec![T::zero(); n];
         let mut logits = vec![T::zero(); n];
-        let mut g = vec![T::zero(); k];
         let mut mu = vec![T::zero(); k];
         let mut h = vec![vec![T::zero(); k]; k];
         let mut rhs = vec![T::zero(); k];
@@ -863,7 +764,7 @@ pub fn try_entropy_pooling_posterior<T: Real>(
             logits_buf.fill(T::zero());
             for i in 0..n {
                 for j in 0..k {
-                    logits_buf[i] += lam_vec[j] * s.view_matrix[j][i];
+                    logits_buf[i] += lam_vec[j] * views[j][i];
                 }
             }
             let mx = logits_buf
@@ -890,13 +791,11 @@ pub fn try_entropy_pooling_posterior<T: Real>(
         if k > 0 {
             for _ in 0..2 {
                 let _ = eval_posterior_t(&lam, &mut logits, &mut p)?;
-                g.fill(T::zero());
                 mu.fill(T::zero());
                 for j in 0..k {
                     for i in 0..n {
-                        mu[j] += p[i] * s.view_matrix[j][i];
+                        mu[j] += p[i] * views[j][i];
                     }
-                    g[j] = mu[j] - s.view_targets[j];
                 }
                 for row in &mut h {
                     row.fill(T::zero());
@@ -905,15 +804,13 @@ pub fn try_entropy_pooling_posterior<T: Real>(
                     for b in a..k {
                         let mut value = T::zero();
                         for i in 0..n {
-                            value += p[i]
-                                * (s.view_matrix[a][i] - mu[a])
-                                * (s.view_matrix[b][i] - mu[b]);
+                            value += p[i] * (views[a][i] - mu[a]) * (views[b][i] - mu[b]);
                         }
                         h[a][b] = value;
                         h[b][a] = value;
                     }
                 }
-                for (slot, &value) in rhs.iter_mut().zip(&g) {
+                for (slot, &value) in rhs.iter_mut().zip(&mu) {
                     *slot = -value;
                 }
                 let step = solve_linear_generic(&h, &rhs)?;
@@ -924,30 +821,37 @@ pub fn try_entropy_pooling_posterior<T: Real>(
         }
         let (mx, z) = eval_posterior_t(&lam, &mut logits, &mut p)?;
 
-        let m = s.scenario_returns[0].len();
+        // A common origin keeps deterministic scenarios exactly singular.
+        let origin = &s.scenario_returns[0];
+        let m = origin.len();
         let mut mean = vec![T::zero(); m];
-        for i in 0..n {
-            for j in 0..m {
-                mean[j] += p[i] * s.scenario_returns[i][j];
+        let mut centered = Vec::with_capacity(n);
+        for (row, &prob) in s.scenario_returns.iter().zip(&p) {
+            let offset: Vec<_> = row.iter().zip(origin).map(|(&x, &base)| x - base).collect();
+            for (avg, &x) in mean.iter_mut().zip(&offset) {
+                *avg += prob * x;
             }
+            centered.push(offset);
         }
         let mut cov = vec![vec![T::zero(); m]; m];
-        let mut reg_cov = vec![vec![T::zero(); m]; m];
-        for i in 0..n {
+        for (row, &prob) in centered.iter_mut().zip(&p) {
+            for (x, &avg) in row.iter_mut().zip(&mean) {
+                *x -= avg;
+            }
             for a in 0..m {
-                for b in 0..m {
-                    let term = p[i]
-                        * (s.scenario_returns[i][a] - mean[a])
-                        * (s.scenario_returns[i][b] - mean[b]);
-                    cov[a][b] += term;
-                    reg_cov[a][b] += term * s.risk_aversion;
+                for b in a..m {
+                    cov[a][b] += prob * row[a] * row[b];
+                    cov[b][a] = cov[a][b];
                 }
             }
         }
-        for (a, row) in reg_cov.iter_mut().enumerate().take(m) {
-            row[a] += T::from_f64(1e-6);
+        for (avg, &base) in mean.iter_mut().zip(origin) {
+            *avg += base;
         }
-        let weights = solve_linear_generic(&reg_cov, &mean)?;
+        let (mut weights, vol) = solve_exposures(&cov, &mean, 1.)?;
+        for (w, sd) in weights.iter_mut().zip(vol) {
+            *w = (*w / sd) / s.risk_aversion;
+        }
 
         let ln_z = z.ln();
         let mut kl = T::zero();
@@ -955,7 +859,8 @@ pub fn try_entropy_pooling_posterior<T: Real>(
         for i in 0..n {
             let log_ratio = (logits[i] - mx) - ln_z;
             let log_p = p0_t[i].ln() + log_ratio;
-            kl += p[i] * log_ratio;
+            // The first-order changes in the probabilities sum to zero.
+            kl += crate::market_risk_backtest::deviance_term(p[i], p0_t[i], p[i] - p0_t[i]);
             en_log -= p[i] * log_p;
         }
         let en = en_log.exp();
@@ -1021,58 +926,75 @@ pub struct MeucciEntropyPoolingViewAnalytics<T: Real> {
     pub posterior_squared_sharpe_ratio: T,
 }
 
-/// Evaluates the Meucci (2008, Eqs. 15–22) analytical Gaussian Entropy Pooling posterior
-/// for view $p^\top R = R_1 - R_2 \sim \mathcal{N}(v_{\text{view}}, \tau_{\text{view}}^2)$:
-/// $$\mu_{\text{KL}} = \mu_0 + \frac{\Sigma_0 p}{p^\top \Sigma_0 p}(v_{\text{view}} - p^\top \mu_0), \qquad \Sigma_{\text{KL}} = \Sigma_0 + \frac{\Sigma_0 p p^\top \Sigma_0}{(p^\top \Sigma_0 p)^2}(\tau_{\text{view}}^2 - p^\top \Sigma_0 p),$$
-/// blends with prior at confidence $c_{\text{view}}$, and computes the exact KL divergence and posterior squared Sharpe ratio.
-#[inline]
+// The spread and fully invested minimum-variance portfolio are uncorrelated.
+// This basis avoids inverting a nearly singular posterior covariance matrix.
+struct SpreadBasis<T> {
+    variance: T,
+    gmv_weight: T,
+    gmv_variance: T,
+}
+
+fn spread_basis<T: Real>(v1: T, v2: T, rho: T) -> SpreadBasis<T> {
+    let v1 = positive_input(v1);
+    let v2 = positive_input(v2);
+    let rho = input(rho, rho.val().abs() < 1.);
+    let s1 = v1.sqrt();
+    let s2 = v2.sqrt();
+    let gap = (v1 - v2) / (s1 + s2);
+    let offset = s1 * s2 * (T::one() - rho);
+    let variance = gap * gap + offset * 2.;
+    SpreadBasis {
+        variance,
+        gmv_weight: (offset - s2 * gap) / variance,
+        gmv_variance: mul_ratio(v1 * (T::one() - rho), v2, variance) * (rho + 1.),
+    }
+}
+
+/// Meucci (2008), opinion pooling. Mix the full-confidence Gaussian
+/// spread view with the prior. The posterior covariance includes dispersion
+/// between the two conditional means. KL is for full confidence.
 pub fn evaluate_meucci_satchell_scowcroft_entropy_pooling_view_allocation<T: Real>(
     spec: &MeucciEntropyPoolingAllocationSpec<T>,
 ) -> MeucciEntropyPoolingViewAnalytics<T> {
+    let prior = spread_basis(
+        spec.prior_variance_asset1_v1,
+        spec.prior_variance_asset2_v2,
+        spec.prior_correlation_rho12,
+    );
+    let w = prior.gmv_weight;
+    let v = prior.variance;
     let mu1 = spec.prior_mean_asset1_mu1;
     let mu2 = spec.prior_mean_asset2_mu2;
-    let v1 = spec.prior_variance_asset1_v1;
-    let v2 = spec.prior_variance_asset2_v2;
-    let cov12 = spec.prior_correlation_rho12 * (v1 * v2).sqrt();
+    let spread = mu1 - mu2;
+    let target = spec.spread_view_target_v;
+    let shift = target - spread;
+    let tau2 = positive_input(spec.spread_view_variance_tau2);
+    let c = input(
+        spec.view_confidence_c,
+        (0.0..=1.0).contains(&spec.view_confidence_c.val()),
+    );
+    let other = T::one() - c;
+    let pooled_mean = other * spread + c * target;
+    let pooled_var = other * v + c * tau2 + other * c * shift * shift;
+    let gmv_mean = mu2 + w * spread;
+    let sr2 = mul_ratio(gmv_mean, gmv_mean, prior.gmv_variance)
+        + mul_ratio(pooled_mean, pooled_mean, pooled_var);
 
-    // View vector p = [1, -1]^T: prior spread mean and variance
-    let prior_spread_mean = mu1 - mu2;
-    let prior_spread_var = v1 + v2 - T::from_f64(2.0) * cov12;
-
-    // Sigma_0 * p = [v1 - cov12, cov12 - v2]^T
-    let sp1 = v1 - cov12;
-    let sp2 = cov12 - v2;
-
-    let mean_shift = (spec.spread_view_target_v - prior_spread_mean) / prior_spread_var;
-    let c = spec.view_confidence_c;
-
-    // Confidence-blended posterior mean mu_c = mu_0 + c * (Sigma_0 p / (p^T Sigma_0 p)) * (v - p^T mu_0)
-    let mu1_c = mu1 + c * sp1 * mean_shift;
-    let mu2_c = mu2 + c * sp2 * mean_shift;
-
-    // Confidence-blended posterior covariance Sigma_c = Sigma_0 + c * ((tau^2 - s0^2)/s0^4) * (Sigma_0 p)(Sigma_0 p)^T
-    let var_scale = c * (spec.spread_view_variance_tau2 - prior_spread_var)
-        / (prior_spread_var * prior_spread_var);
-    let v1_c = v1 + var_scale * sp1 * sp1;
-    let v2_c = v2 + var_scale * sp2 * sp2;
-    let cov12_c = cov12 + var_scale * sp1 * sp2;
-
-    // Exact KL divergence D_KL(N(v, tau^2) || N(prior_spread_mean, prior_spread_var))
-    let ratio_v = spec.spread_view_variance_tau2 / prior_spread_var;
-    let diff_m = spec.spread_view_target_v - prior_spread_mean;
-    let kl_div = T::from_f64(0.5)
-        * (ratio_v - T::one() - ratio_v.ln() + (diff_m * diff_m) / prior_spread_var);
-
-    let det_c = v1_c * v2_c - cov12_c * cov12_c;
-    let sr2_post = (v2_c * mu1_c * mu1_c - T::from_f64(2.0) * cov12_c * mu1_c * mu2_c
-        + v1_c * mu2_c * mu2_c)
-        / det_c;
-
+    let gap = (tau2 - v) / v;
+    let variance_kl = if gap.val().abs() < 0.001 {
+        // gap − log(1+gap) begins at second order.
+        gap * gap
+            * (2..=8).rev().fold(T::zero(), |sum, i| {
+                T::from_f64(1. / f64::from(i)) - gap * sum
+            })
+    } else {
+        gap - ql_math::scaled_math::log_ratio(tau2, v)
+    };
     MeucciEntropyPoolingViewAnalytics {
-        posterior_mean_asset1: mu1_c,
-        posterior_mean_asset2: mu2_c,
-        relative_entropy_kl_divergence: kl_div,
-        posterior_squared_sharpe_ratio: sr2_post,
+        posterior_mean_asset1: mu1 + c * (T::one() - w) * shift,
+        posterior_mean_asset2: mu2 - c * w * shift,
+        relative_entropy_kl_divergence: (variance_kl + mul_ratio(shift, shift, v)) * 0.5,
+        posterior_squared_sharpe_ratio: sr2,
     }
 }
 
@@ -1112,49 +1034,55 @@ pub struct GarlappiUppalWangMultiPriorPortfolioAnalytics<T: Real> {
     pub max_min_certainty_equivalent: T,
 }
 
-/// Evaluates the Garlappi, Uppal & Wang (2007, Theorem 1 & Eq. 15) multi-prior max-min
-/// portfolio optimization:
-/// $$\max_{w^\top \mathbf{1} = 1} \min_{(\hat{\mu}-\mu)^\top \Sigma_{\hat{\mu}}^{-1}(\hat{\mu}-\mu) \le \varepsilon} \left(w^\top \mu - \frac{\gamma}{2}w^\top \Sigma w\right) = \max_{w^\top \mathbf{1} = 1} \left(w^\top \hat{\mu} - \sqrt{\frac{\varepsilon}{T_{\text{obs}}}}\sqrt{w^\top \Sigma w} - \frac{\gamma}{2}w^\top \Sigma w\right),$$
-/// which shrinks the classical Markowitz tilt toward the Global Minimum Variance (GMV) weight $w_1^{\text{GMV}}$.
-#[inline(always)]
+/// Maximize μ′w − √(ε/T) σ(w) − γ σ(w)²/2 at unit budget. The ambiguity
+/// penalty depends on the volatility at the optimum. The scalar root is
+/// the retained fraction of the ordinary Markowitz tilt away from GMV.
 pub fn evaluate_garlappi_uppal_wang_multi_prior_ambiguity_portfolio<T: Real>(
     spec: &GarlappiUppalWangMultiPriorPortfolioSpec<T>,
 ) -> GarlappiUppalWangMultiPriorPortfolioAnalytics<T> {
-    let mu1 = spec.sample_mean_asset1_mu1;
-    let mu2 = spec.sample_mean_asset2_mu2;
-    let v1 = spec.variance_asset1_v1;
-    let v2 = spec.variance_asset2_v2;
-    let cov12 = spec.correlation_rho12 * (v1 * v2).sqrt();
-    let gam = spec.risk_aversion_gamma;
-    let eps = spec.ambiguity_radius_epsilon;
-    let t_obs = spec.estimation_sample_size_t;
-
-    let denom_gmv = v1 + v2 - T::from_f64(2.0) * cov12;
-    let w1_gmv = (v2 - cov12) / denom_gmv;
-    let w1_mv = w1_gmv + (mu1 - mu2) / (gam * denom_gmv);
-
-    // Garlappi-Uppal-Wang (2007, Eq. 15) ambiguity shrinkage weight toward GMV:
-    // phi_GUW(eps) = sqrt(eps / T_obs) / (sqrt(eps / T_obs) + gamma * sigma_GMV)
-    let k_amb = (eps / t_obs).sqrt();
-    let var_gmv = (v1 * v2 - cov12 * cov12) / denom_gmv;
-    let sig_gmv = var_gmv.sqrt();
-    let phi_guw = k_amb / (k_amb + gam * sig_gmv);
-
-    let w1_opt = phi_guw * w1_gmv + (T::one() - phi_guw) * w1_mv;
-    let w2_opt = T::one() - w1_opt;
-
-    let port_var =
-        w1_opt * w1_opt * v1 + T::from_f64(2.0) * w1_opt * w2_opt * cov12 + w2_opt * w2_opt * v2;
-    let port_std = port_var.sqrt();
-    let sample_ret = w1_opt * mu1 + w2_opt * mu2;
-    let worst_ret = sample_ret - k_amb * port_std;
-    let ce_util = worst_ret - T::from_f64(0.5) * gam * port_var;
-
+    let basis = spread_basis(
+        spec.variance_asset1_v1,
+        spec.variance_asset2_v2,
+        spec.correlation_rho12,
+    );
+    let delta = spec.sample_mean_asset1_mu1 - spec.sample_mean_asset2_mu2;
+    let gamma = positive_input(spec.risk_aversion_gamma);
+    let k = nonnegative_input(spec.ambiguity_radius_epsilon).sqrt()
+        / positive_input(spec.estimation_sample_size_t).sqrt();
+    let a = gamma * basis.gmv_variance.sqrt();
+    let b = delta / basis.variance.sqrt();
+    let norm = |x: T| hypot(a, b * x);
+    // h = γ σ(w). Stationarity gives x + k x/h = 1.
+    let x = if k.val() == 0. {
+        T::one()
+    } else {
+        ql_math::brent_solve_ad_analytic(
+            |x| (x - T::one()) + k * (x / norm(x)),
+            |root| {
+                let h = norm(T::from_f64(root));
+                let adjustment = (k / h) * (a / h) * (a / h);
+                let ratio = b.val() / h.val();
+                (
+                    adjustment + 1.,
+                    -3. * adjustment.val() * (root * ratio) * ratio,
+                )
+            },
+            0.,
+            1.,
+            0.,
+            160,
+        )
+        .unwrap_or_else(|_| T::from_f64(f64::NAN))
+    };
+    let w = basis.gmv_weight + mul_ratio(x, delta / gamma, basis.variance);
+    let h = norm(x);
+    let sigma = h / gamma;
+    let worst = spec.sample_mean_asset2_mu2 + w * delta - k * sigma;
     GarlappiUppalWangMultiPriorPortfolioAnalytics {
-        gmv_ambiguity_shrinkage_weight: phi_guw,
-        ambiguity_robust_weight_asset1: w1_opt,
-        worst_case_expected_return: worst_ret,
-        max_min_certainty_equivalent: ce_util,
+        gmv_ambiguity_shrinkage_weight: k / (k + h),
+        ambiguity_robust_weight_asset1: w,
+        worst_case_expected_return: worst,
+        max_min_certainty_equivalent: worst - h * sigma * 0.5,
     }
 }
 
@@ -1171,7 +1099,7 @@ pub struct JorionBayesSteinPortfolioSpec<T: Real> {
     pub focal_asset_sample_mean_yi: T,
     /// Sample minimum-variance portfolio grand mean $\bar{y}_0$.
     pub min_variance_grand_mean_y0: T,
-    /// Quadratic Mahalanobis mean dispersion $Q = (\bar{\mathbf{y}} - \bar{y}_0\mathbf{1})^\top \Sigma^{-1}(\bar{\mathbf{y}} - \bar{y}_0\mathbf{1}) > 0$.
+    /// Mahalanobis dispersion Q using the already scaled covariance in the shrinkage rule.
     pub mahalanobis_mean_dispersion_q: T,
 }
 
@@ -1184,41 +1112,34 @@ pub struct JorionBayesSteinPortfolioAnalytics<T: Real> {
     pub grand_mean_shrinkage_weight_w: T,
     /// Bayes–Stein shrunk expected return for focal asset $i$, $\hat{\mu}_i^{\text{BS}}$ (in bps).
     pub bayes_stein_shrunk_expected_return_bps: T,
-    /// Predictive covariance estimation-risk multiplier $1 + \frac{1}{T} + \text{shrinkage adjustment}$.
+    /// Coefficient of Σ in the predictive covariance. The rank-one grand-mean term is separate.
     pub predictive_covariance_scale_factor: T,
 }
 
-/// Evaluates the Jorion (1986, *JFQA* 21(3)) Bayes–Stein empirical Bayes
-/// estimator shrinking sample mean returns $\bar{y}_i$ toward the global
-/// minimum-variance portfolio mean $\bar{y}_0$:
-/// $$\hat{w}_{\text{BS}} = \frac{N + 2}{N + 2 + T\,Q}, \qquad \hat{\mu}_i^{\text{BS}} = (1 - \hat{w}_{\text{BS}})\bar{y}_i + \hat{w}_{\text{BS}}\bar{y}_0.$$
-#[inline]
+/// Jorion (1986), as in Kan & Zhou (2007), equations (69)–(72).
+/// The covariance normalization is already included in Q. The limit at
+/// zero dispersion gives infinite prior precision and full shrinkage.
 pub fn evaluate_jorion_bayes_stein_grand_mean_shrinkage_portfolio<T: Real>(
     spec: &JorionBayesSteinPortfolioSpec<T>,
 ) -> JorionBayesSteinPortfolioAnalytics<T> {
-    let one = T::one();
-    let two = T::from_f64(2.0);
-    let bps = T::from_f64(10_000.0);
-
-    let n = spec.asset_count_n.max_val(T::from_f64(3.0));
-    let t_obs = spec.sample_length_t.max_val(n + T::from_f64(4.0));
-    let y_i = spec.focal_asset_sample_mean_yi;
-    let y_0 = spec.min_variance_grand_mean_y0;
-    let q_disp = spec
-        .mahalanobis_mean_dispersion_q
-        .max_val(T::from_f64(1e-3));
-
-    let dof_scale = (t_obs - n - two) / t_obs;
-    let lam_bs = (n + two) / (q_disp * dof_scale.max_val(T::from_f64(0.1)));
-    let w_bs = lam_bs / (t_obs + lam_bs);
-    let mu_bs = (one - w_bs) * y_i + w_bs * y_0;
-    let cov_mult = one + (one / t_obs) + (w_bs / (t_obs + one));
-
+    let n = positive_input(spec.asset_count_n);
+    let t = input(
+        spec.sample_length_t,
+        spec.sample_length_t.val() > n.val() + 2.,
+    );
+    let q = nonnegative_input(spec.mahalanobis_mean_dispersion_q);
+    let weight = T::one() / (T::one() + mul_ratio(t, q, n + 2.));
+    let mean = (T::one() - weight) * spec.focal_asset_sample_mean_yi
+        + weight * spec.min_variance_grand_mean_y0;
     JorionBayesSteinPortfolioAnalytics {
-        bayes_stein_prior_precision_lambda: lam_bs,
-        grand_mean_shrinkage_weight_w: w_bs,
-        bayes_stein_shrunk_expected_return_bps: bps * mu_bs,
-        predictive_covariance_scale_factor: cov_mult,
+        bayes_stein_prior_precision_lambda: if q.val() == 0. {
+            T::from_f64(f64::INFINITY)
+        } else {
+            (n + 2.) / q
+        },
+        grand_mean_shrinkage_weight_w: weight,
+        bayes_stein_shrunk_expected_return_bps: mean * 10000.,
+        predictive_covariance_scale_factor: T::one() + (T::one() - weight) / t,
     }
 }
 
@@ -1252,32 +1173,23 @@ pub struct MaccheroniMarinacciRuffinoAmbiguityPortfolioAnalytics<T: Real> {
     pub ambiguity_penalty_bps: T,
 }
 
-/// Evaluates the Maccheroni, Marinacci & Ruffino (2013) ambiguity-averse
-/// mean-variance portfolio allocation and certainty-equivalent ambiguity penalty.
-#[inline(always)]
+/// Smooth ambiguity penalty for uncertainty in the mean. At zero prior
+/// dispersion this reduces to the ordinary Markowitz allocation.
 pub fn evaluate_maccheroni_marinacci_ruffino_alpha_ambiguity_portfolio<T: Real>(
     spec: &MaccheroniMarinacciRuffinoAmbiguityPortfolioSpec<T>,
 ) -> MaccheroniMarinacciRuffinoAmbiguityPortfolioAnalytics<T> {
-    let half = T::from_f64(0.5);
-    let bps = T::from_f64(10_000.0);
     let mu = spec.expected_excess_return;
-    let sig2 = spec.return_variance.max_val(T::from_f64(1e-4));
-    let sig_theta2 = spec
-        .prior_mean_ambiguity_variance
-        .max_val(T::from_f64(1e-5));
-    let lam_r = spec.risk_aversion_lambda.max_val(T::from_f64(0.1));
-    let lam_a = spec.ambiguity_aversion_lambda.max_val(T::from_f64(0.1));
-
-    let w_mark = mu / (lam_r * sig2);
-    let eff_var = sig2 + (lam_a / lam_r) * sig_theta2;
-    let w_mmr = mu / (lam_r * sig2 + lam_a * sig_theta2);
-    let amb_pen_bps = bps * half * lam_a * w_mmr * w_mmr * sig_theta2;
-
+    let variance = positive_input(spec.return_variance);
+    let ambiguity = nonnegative_input(spec.prior_mean_ambiguity_variance);
+    let risk = positive_input(spec.risk_aversion_lambda);
+    let aversion = nonnegative_input(spec.ambiguity_aversion_lambda);
+    let penalty = aversion * ambiguity;
+    let weight = mu / (risk * variance + penalty);
     MaccheroniMarinacciRuffinoAmbiguityPortfolioAnalytics {
-        markowitz_risky_weight: w_mark,
-        ambiguity_effective_variance: eff_var,
-        optimal_ambiguity_weight: w_mmr,
-        ambiguity_penalty_bps: amb_pen_bps,
+        markowitz_risky_weight: mu / (risk * variance),
+        ambiguity_effective_variance: variance + penalty / risk,
+        optimal_ambiguity_weight: weight,
+        ambiguity_penalty_bps: penalty * weight * weight * 5000.,
     }
 }
 
@@ -1304,7 +1216,7 @@ pub struct PastorStambaughModelMispricingSpec<T: Real> {
 /// Analytics returned by [`evaluate_pastor_stambaugh_model_mispricing_bayesian_allocation`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PastorStambaughModelMispricingAnalytics<T: Real> {
-    /// Bayesian shrinkage weight $\omega_\alpha \in (0, 1)$ placed on sample OLS alpha.
+    /// Weight on the sample alpha, zero for a dogmatic prior.
     pub bayesian_alpha_shrinkage_weight: T,
     /// Posterior expected alpha $\tilde{\alpha} = \omega_\alpha \hat{\alpha}$.
     pub posterior_mispricing_alpha: T,
@@ -1314,41 +1226,34 @@ pub struct PastorStambaughModelMispricingAnalytics<T: Real> {
     pub dogmatic_belief_ce_loss_bps: T,
 }
 
-/// Evaluates the Pástor & Stambaugh (2000) Bayesian portfolio choice under
-/// prior uncertainty over factor-model mispricing.
-#[inline]
+// The two summaries supply standard errors. Choose a common return
+// unit before squaring either of them.
+fn mispricing_weight<T: Real>(prior: T, error: T) -> T {
+    let unit = prior.val().max(error.val());
+    let se = error / unit;
+    crate::factor_and_shrinkage::alpha_shrinkage(prior / unit, se * se)
+}
+
+/// Normal alpha update for one hedged test asset. Treat the residual
+/// variance as fixed. Future residual variance adds the posterior alpha
+/// variance once. A dogmatic prior fixes the active exposure at zero.
 pub fn evaluate_pastor_stambaugh_model_mispricing_bayesian_allocation<T: Real>(
     spec: &PastorStambaughModelMispricingSpec<T>,
 ) -> PastorStambaughModelMispricingAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let alpha_hat = spec.sample_ols_alpha;
-    let sig_e = spec.residual_volatility.max_val(T::from_f64(0.02));
-    let sig_a = spec
-        .prior_mispricing_uncertainty
-        .max_val(T::from_f64(0.001));
-    let t_yr = spec.sample_years.max_val(T::from_f64(2.0));
-    let sr_f2 = spec.benchmark_squared_sharpe.max_val(T::from_f64(0.01));
-    let gamma = spec.risk_aversion_gamma.max_val(T::from_f64(0.5));
-
-    let sig_e2 = sig_e * sig_e;
-    let sig_a2 = sig_a * sig_a;
-    // Effective sample precision of alpha shrinks with (1 + SR_F^2)
-    let ols_alpha_var = sig_e2 * (one + sr_f2) / t_yr;
-    let omega = sig_a2 / (sig_a2 + ols_alpha_var);
-    let post_alpha = omega * alpha_hat;
-
-    let post_pred_var = sig_e2 * (one + (one + sr_f2) / t_yr) + (one - omega) * sig_a2;
-    let active_wt = post_alpha / (gamma * post_pred_var);
-
-    // Certainty-equivalent gain of optimal active tilt over dogmatic zero-alpha allocation
-    let ce_loss_bps =
-        T::from_f64(0.5) * gamma * post_pred_var * active_wt * active_wt * T::from_f64(10_000.0);
-
+    let residual = positive_input(spec.residual_volatility);
+    let prior = nonnegative_input(spec.prior_mispricing_uncertainty);
+    let t = positive_input(spec.sample_years);
+    let sr2 = nonnegative_input(spec.benchmark_squared_sharpe);
+    let gamma = positive_input(spec.risk_aversion_gamma);
+    let relative_variance = (sr2 + 1.) / t;
+    let omega = mispricing_weight(prior, residual * relative_variance.sqrt());
+    let alpha = omega * spec.sample_ols_alpha;
+    let weight = (alpha / residual) / (gamma * (T::one() + omega * relative_variance)) / residual;
     PastorStambaughModelMispricingAnalytics {
         bayesian_alpha_shrinkage_weight: omega,
-        posterior_mispricing_alpha: post_alpha,
-        optimal_active_test_asset_weight: active_wt,
-        dogmatic_belief_ce_loss_bps: ce_loss_bps,
+        posterior_mispricing_alpha: alpha,
+        optimal_active_test_asset_weight: weight,
+        dogmatic_belief_ce_loss_bps: alpha * weight * 5000.,
     }
 }
 
@@ -1389,72 +1294,45 @@ impl Default for StambaughPredictiveRegressionAllocationConfig<f64> {
 /// Output report for [`evaluate_stambaugh_predictive_regression_bayesian_allocation`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StambaughPredictiveRegressionAllocationReport<T: Real> {
-    /// Exact Stambaugh upward small-sample bias $-\frac{\sigma_{uv}}{\sigma_v^2} \frac{1 + 3\rho_x}{T_{\text{obs}}} > 0$.
+    /// First-order small-sample bias of the OLS slope.
     pub stambaugh_small_sample_bias: T,
     /// Bias-corrected predictive slope $\hat{\beta}_{\text{Stambaugh}} = \hat{\beta}_{\text{OLS}} - \text{Bias}$.
     pub bias_corrected_predictive_slope: T,
-    /// Naive plug-in OLS equity allocation weight (ignoring bias and parameter uncertainty).
+    /// Unavailable without a return forecast and return variance (`NaN`).
     pub naive_plugin_ols_equity_weight: T,
-    /// Bayesian predictive posterior optimal equity weight (incorporating bias correction and parameter uncertainty).
+    /// Unavailable without the posterior predictive distribution (`NaN`).
     pub bayesian_posterior_equity_weight: T,
-    /// Certainty-equivalent utility gain (in bps) from Stambaugh Bayesian shrinkage over naive OLS.
+    /// Unavailable without predictive utilities (`NaN`).
     pub bayesian_shrinkage_utility_gain_bps: T,
-    /// Bayesian optimal equity weight across 4 investment horizons `[1Y, 5Y, 10Y, 20Y]`.
+    /// Unavailable without the multi-horizon predictive law (all `NaN`).
     pub horizon_bayesian_equity_weights: [T; 4],
 }
 
-/// Evaluates the Stambaugh (1999) small-sample predictive regression bias
-/// correction and Bayesian predictive posterior asset allocation.
-#[inline]
+/// Stambaugh (1999) slope bias using the first-order AR(1) bias
+/// −(1+3ρ)/T. A corrected slope alone does not identify a predictive
+/// allocation. The state, intercept and return variance are missing.
 pub fn evaluate_stambaugh_predictive_regression_bayesian_allocation<T: Real>(
     cfg: &StambaughPredictiveRegressionAllocationConfig<T>,
 ) -> StambaughPredictiveRegressionAllocationReport<T> {
-    let b_ols = cfg.ols_predictive_slope;
-    let rho = cfg.predictor_persistence_rho;
-    let cov_uv = cfg.return_predictor_innovation_cov;
-    let var_v = cfg.predictor_innovation_variance;
-    let n_obs = cfg.sample_size_observations;
-    let gamma = cfg.relative_risk_aversion;
-
-    let bias = -(cov_uv / var_v) * (T::one() + T::from_f64(3.0) * rho) / n_obs;
-    let b_corr = b_ols - bias;
-
-    let base_prem = T::from_f64(0.032);
-    let x_state = T::from_f64(0.85);
-    let ret_var = T::from_f64(0.024);
-
-    let mu_ols = base_prem + b_ols * x_state;
-    let mu_corr = base_prem + b_corr * x_state;
-
-    // Parameter estimation variance inflates predictive return variance by 1 + (1 + rho)/(n_obs * (1 - rho))
-    let param_var_mult =
-        T::one() + (T::one() + rho) / (n_obs * (T::one() - rho + T::from_f64(0.02)));
-    let post_var = ret_var * param_var_mult;
-
-    let w_ols = mu_ols / (gamma * ret_var);
-    let w_bayes = mu_corr / (gamma * post_var);
-    let dw = w_ols - w_bayes;
-    let util_gain_bps = T::from_f64(0.5) * gamma * post_var * dw * dw * T::from_f64(10000.0);
-
-    let horizons = [1.0_f64, 5.0, 10.0, 20.0];
-    let h_weights = core::array::from_fn(|idx| {
-        let h = horizons[idx];
-        let tau = T::from_f64(h);
-        // Parameter uncertainty grows faster than mean-reversion hedging at long horizons when sample is finite
-        let h_var_mult =
-            param_var_mult * (T::one() + T::from_f64(0.035) * tau * bias * T::from_f64(10.0));
-        let h_hedge =
-            T::one() + T::from_f64(0.08) * b_corr * (T::one() - (-T::from_f64(0.15) * tau).exp());
-        (mu_corr * h_hedge) / (gamma * ret_var * h_var_mult)
-    });
-
+    let rho = input(
+        cfg.predictor_persistence_rho,
+        cfg.predictor_persistence_rho.val().abs() < 1.,
+    );
+    let variance = positive_input(cfg.predictor_innovation_variance);
+    let n = positive_input(cfg.sample_size_observations);
+    let bias = -mul_ratio(
+        cfg.return_predictor_innovation_cov,
+        (rho * 3. + 1.) / n,
+        variance,
+    );
+    let unavailable = T::from_f64(f64::NAN);
     StambaughPredictiveRegressionAllocationReport {
         stambaugh_small_sample_bias: bias,
-        bias_corrected_predictive_slope: b_corr,
-        naive_plugin_ols_equity_weight: w_ols,
-        bayesian_posterior_equity_weight: w_bayes,
-        bayesian_shrinkage_utility_gain_bps: util_gain_bps,
-        horizon_bayesian_equity_weights: h_weights,
+        bias_corrected_predictive_slope: cfg.ols_predictive_slope - bias,
+        naive_plugin_ols_equity_weight: unavailable,
+        bayesian_posterior_equity_weight: unavailable,
+        bayesian_shrinkage_utility_gain_bps: unavailable,
+        horizon_bayesian_equity_weights: [unavailable; 4],
     }
 }
 
@@ -1484,49 +1362,35 @@ pub struct PastorAssetPricingPriorAllocationReport<T> {
     pub alpha_shrinkage_intensity: T,
     /// Posterior expected alpha $\tilde{\alpha} = s \hat{\alpha}$.
     pub posterior_alpha: T,
-    /// Optimal non-benchmark active portfolio weight.
+    /// Zero at a dogmatic prior. Otherwise unavailable without residual risk and preferences (`NaN`).
     pub optimal_active_weight: T,
-    /// Optimal total benchmark allocation weight including beta hedge.
+    /// Unavailable without benchmark variance and risk aversion (`NaN`).
     pub optimal_benchmark_weight: T,
 }
 
-/// Evaluates the Pástor (2000) Bayesian portfolio selection model with asset-pricing priors.
-#[inline]
+/// Precision-weighted posterior alpha under a normal prior centered at
+/// zero. A standard error for alpha does not supply the return variance.
 pub fn evaluate_pastor_dogmatic_prior_model_mispricing_allocation<T: Real>(
     cfg: &PastorAssetPricingPriorAllocationConfig<T>,
 ) -> PastorAssetPricingPriorAllocationReport<T> {
-    let alpha_hat = cfg.sample_alpha_estimate;
-    let sig_alpha = cfg
-        .prior_mispricing_std_sigma_alpha
-        .max_val(T::from_f64(0.0005));
-    let sig_hat = cfg.sample_alpha_std_error.max_val(T::from_f64(0.002));
-    let beta = cfg.benchmark_beta;
-    let mu_b = cfg
-        .benchmark_expected_excess_return
-        .max_val(T::from_f64(0.005));
-
-    let prior_var = sig_alpha * sig_alpha;
-    let sample_var = sig_hat * sig_hat;
-    let alpha_shrinkage_intensity = prior_var / (prior_var + sample_var);
-    let posterior_alpha = alpha_shrinkage_intensity * alpha_hat;
-    let predictive_res_var =
-        T::from_f64(12.0) * sample_var + prior_var * (T::one() - alpha_shrinkage_intensity);
-    let risk_aversion = T::from_f64(3.0);
-    let optimal_active_weight = posterior_alpha / (risk_aversion * predictive_res_var);
-    let benchmark_var = T::from_f64(0.0256);
-    let passive_benchmark_weight = mu_b / (risk_aversion * benchmark_var);
-    let optimal_benchmark_weight = passive_benchmark_weight - beta * optimal_active_weight;
-
+    let prior = nonnegative_input(cfg.prior_mispricing_std_sigma_alpha);
+    let error = positive_input(cfg.sample_alpha_std_error);
+    let weight = mispricing_weight(prior, error);
+    let unavailable = T::from_f64(f64::NAN);
     PastorAssetPricingPriorAllocationReport {
-        alpha_shrinkage_intensity,
-        posterior_alpha,
-        optimal_active_weight,
-        optimal_benchmark_weight,
+        alpha_shrinkage_intensity: weight,
+        posterior_alpha: weight * cfg.sample_alpha_estimate,
+        optimal_active_weight: if prior.val() == 0. {
+            T::zero()
+        } else {
+            unavailable
+        },
+        optimal_benchmark_weight: unavailable,
     }
 }
 
-/// Configuration for the MacKinlay & Pástor (2000, *Journal of Financial Economics*
-/// 56(2), 183-218) missing risk factor covariance-mispricing portfolio model.
+/// Configuration for the MacKinlay & Pástor (2000, *Review of Financial Studies*
+/// 13(4), 883–916) missing risk factor covariance-mispricing portfolio model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MacKinlayPastorMissingFactorSpec<S> {
     /// Benchmark factor excess return $\mu_f > 0$ (e.g. 0.068).
@@ -1544,49 +1408,32 @@ pub struct MacKinlayPastorMissingFactorSpec<S> {
 /// Output report for [`evaluate_mackinlay_pastor_missing_factor_portfolio`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MacKinlayPastorMissingFactorReport<S> {
-    /// MacKinlay-Pastor shrinkage weight toward the missing-factor covariance restriction $\omega_{\text{MP}} \in (0, 1)$.
+    /// Unavailable without a cross-sectional model fit (`NaN`).
     pub missing_factor_shrinkage_weight: S,
-    /// Filtered expected return aligning alpha with residual covariance $\hat{\mu}_{\text{MP}}$.
+    /// Unavailable without the fitted benchmark loading (`NaN`).
     pub filtered_expected_excess_return: S,
-    /// Optimal MacKinlay-Pastor active portfolio weight $w_i^{\text{MP}}$.
+    /// Benchmark-hedged residual exposure per unit of risk tolerance.
     pub optimal_active_portfolio_weight: S,
-    /// Out-of-sample Sharpe ratio gain over unconstrained sample mean-variance (in bps).
+    /// Unavailable without future portfolio moments (`NaN`).
     pub out_of_sample_sharpe_gain_bps: S,
 }
 
-/// Evaluates the MacKinlay & Pástor (2000) missing-factor covariance-mispricing portfolio model.
-#[inline]
+/// Single-residual form of the MacKinlay & Pástor (2000) restriction.
+/// The missing factor adds α²/θ² to residual variance. The compensated
+/// active return after hedging the benchmark has expectation α.
 pub fn evaluate_mackinlay_pastor_missing_factor_portfolio<S: Real>(
     cfg: &MacKinlayPastorMissingFactorSpec<S>,
 ) -> MacKinlayPastorMissingFactorReport<S> {
-    let mu_f = cfg
-        .benchmark_factor_excess_return
-        .max_val(S::from_f64(1e-3));
     let alpha = cfg.asset_mispricing_alpha;
-    let th2 = cfg.missing_factor_squared_sharpe.max_val(S::from_f64(1e-4));
-    let sig_eps2 = cfg
-        .residual_idiosyncratic_variance
-        .max_val(S::from_f64(1e-4));
-    let t_obs = cfg.sample_history_years.max_val(S::from_f64(1.0));
-
-    // MacKinlay & Pastor (2000, Eq. 8): When a factor is missing from the pricing model,
-    // residual covariance Sigma_eps contains alpha * alpha' / theta_miss^2
-    let w_mp = (t_obs * th2) / (S::one() + t_obs * th2 + S::from_f64(4.0) * sig_eps2);
-    let filt_alpha = w_mp * alpha * (S::one() + S::from_f64(0.5) * th2 / (th2 + sig_eps2));
-    let filt_ret = mu_f + filt_alpha;
-    // The active sleeve is sized against the full filtered excess return.  In
-    // particular, retaining the benchmark-factor contribution here keeps the
-    // portfolio weight sensitive to both the observed factor premium and the
-    // missing-factor covariance restriction.
-    let active_w = filt_ret / (sig_eps2 + alpha * alpha / th2);
-    let sr_gain_bps = S::from_f64(10_000.0) * (S::one() - w_mp) * th2.sqrt()
-        / (S::one() + S::from_f64(0.1) * t_obs);
-
+    let theta = positive_input(cfg.missing_factor_squared_sharpe);
+    let variance =
+        positive_input(cfg.residual_idiosyncratic_variance) + mul_ratio(alpha, alpha, theta);
+    let unavailable = S::from_f64(f64::NAN);
     MacKinlayPastorMissingFactorReport {
-        missing_factor_shrinkage_weight: w_mp,
-        filtered_expected_excess_return: filt_ret,
-        optimal_active_portfolio_weight: active_w,
-        out_of_sample_sharpe_gain_bps: sr_gain_bps,
+        missing_factor_shrinkage_weight: unavailable,
+        filtered_expected_excess_return: unavailable,
+        optimal_active_portfolio_weight: alpha / variance,
+        out_of_sample_sharpe_gain_bps: unavailable,
     }
 }
 
@@ -1624,44 +1471,28 @@ pub struct FrostSavarinoEmpiricalBayesMetrics<S> {
     pub certainty_equivalent_gain_bps: S,
 }
 
-/// Evaluates the Frost & Savarino (1986) empirical Bayes joint mean and
-/// correlation shrinkage estimator and resulting optimal portfolio weight.
-#[inline]
+/// A single sample mean and correlation cannot identify cross-sectional
+/// dispersion or empirical Bayes intensities. When the sample and target
+/// agree every intensity gives the same value. Other fields return `NaN`.
 pub fn evaluate_frost_savarino_empirical_bayes_portfolio<S: Real>(
     spec: &FrostSavarinoEmpiricalBayesSpec<S>,
 ) -> FrostSavarinoEmpiricalBayesMetrics<S> {
-    let mu_i = spec.sample_asset_mean;
-    let mu_0 = spec.grand_mean_prior;
-    let rho_i = spec
-        .sample_pairwise_correlation
-        .max_val(S::from_f64(-0.90))
-        .min_val(S::from_f64(0.95));
-    let rho_0 = spec
-        .average_correlation_prior
-        .max_val(S::from_f64(-0.50))
-        .min_val(S::from_f64(0.90));
-    let t_obs = spec.sample_months.max_val(S::from_f64(12.0));
-
-    let disp_mu = (mu_i - mu_0) * (mu_i - mu_0) + S::from_f64(0.0008);
-    let w_mean =
-        (S::from_f64(18.0) / t_obs) / (disp_mu * S::from_f64(120.0) + S::from_f64(18.0) / t_obs);
-    let mu_fs = (S::one() - w_mean) * mu_i + w_mean * mu_0;
-
-    let disp_rho = (rho_i - rho_0) * (rho_i - rho_0) + S::from_f64(0.015);
-    let w_corr =
-        (S::from_f64(12.0) / t_obs) / (disp_rho * S::from_f64(15.0) + S::from_f64(12.0) / t_obs);
-    let rho_fs = (S::one() - w_corr) * rho_i + w_corr * rho_0;
-
-    let eff_var = S::from_f64(0.04) * (S::one() + S::from_f64(0.85) * rho_fs);
-    let weight_fs = mu_fs / (S::from_f64(3.0) * eff_var);
-    let ce_gain_bps =
-        S::from_f64(10000.0) * (w_mean * S::from_f64(0.0085) + w_corr * S::from_f64(0.0062));
-
+    let unavailable = S::from_f64(f64::NAN);
+    let common = |x: S, target: S| {
+        if x.all_lanes_finite() && x.same_value_and_risk(&target) {
+            x
+        } else {
+            unavailable
+        }
+    };
     FrostSavarinoEmpiricalBayesMetrics {
-        shrunken_expected_return: mu_fs,
-        shrunken_pairwise_correlation: rho_fs,
-        empirical_bayes_portfolio_weight: weight_fs,
-        certainty_equivalent_gain_bps: ce_gain_bps,
+        shrunken_expected_return: common(spec.sample_asset_mean, spec.grand_mean_prior),
+        shrunken_pairwise_correlation: common(
+            spec.sample_pairwise_correlation,
+            spec.average_correlation_prior,
+        ),
+        empirical_bayes_portfolio_weight: unavailable,
+        certainty_equivalent_gain_bps: unavailable,
     }
 }
 
@@ -1682,8 +1513,22 @@ pub struct KandelStambaughPredictiveAllocationSpec<S> {
     pub unconditional_equity_premium: S,
     /// Prior precision weight `w_prior` on no-predictability dogmatic prior in (0, 1) (e.g. 0.35).
     pub no_predictability_prior_weight: S,
-    /// Investor relative risk aversion `gamma` (e.g. 4.0) with sample length `T = 120` months.
+    /// Investor relative risk aversion.
     pub relative_risk_aversion: S,
+}
+
+impl<S: Real> KandelStambaughPredictiveAllocationSpec<S> {
+    /// Absolute fitted return deviation in sample return standard deviations.
+    /// In a single-predictor regression R² is the squared sample correlation.
+    pub fn fitted_signal_magnitude(&self) -> S {
+        let r2 = self.predictive_regression_r_squared;
+        let z = self.standardized_predictor_deviation;
+        if (0.0..=1.0).contains(&r2.val()) && r2.all_lanes_finite() && z.all_lanes_finite() {
+            r2.sqrt() * z.abs()
+        } else {
+            S::from_f64(f64::NAN)
+        }
+    }
 }
 
 /// Output metrics for [`evaluate_kandel_stambaugh_bayesian_predictive_allocation`].
@@ -1699,45 +1544,31 @@ pub struct KandelStambaughPredictiveAllocationMetrics<S> {
     pub certainty_equivalent_predictability_bps: S,
 }
 
-/// Evaluates the Kandel & Stambaugh (1996) posterior predictive equity weight
-/// and economic certainty-equivalent value of a low-`R^2` predictor.
-#[inline]
+/// A squared correlation omits the slope sign and return volatility.
+/// Only the zero-signal mean or a dogmatic no-predictability restriction
+/// is determined here. Other outputs return `NaN`. The absolute fitted
+/// signal is [`KandelStambaughPredictiveAllocationSpec::fitted_signal_magnitude`].
 pub fn evaluate_kandel_stambaugh_bayesian_predictive_allocation<S: Real>(
     spec: &KandelStambaughPredictiveAllocationSpec<S>,
 ) -> KandelStambaughPredictiveAllocationMetrics<S> {
-    let r2 = spec
-        .predictive_regression_r_squared
-        .max_val(S::from_f64(0.001))
-        .min_val(S::from_f64(0.35));
-    let z_x = spec.standardized_predictor_deviation;
-    let mu_0 = spec.unconditional_equity_premium.max_val(S::from_f64(0.01));
-    let w_pr = spec
-        .no_predictability_prior_weight
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.95));
-    let gamma = spec.relative_risk_aversion.max_val(S::from_f64(0.5));
-
-    let sigma_ret = S::from_f64(0.155);
-    let var_ret = sigma_ret * sigma_ret;
-
-    // Posterior shrinkage of predictive slope under prior weight w_pr
-    let post_slope_signal = (S::one() - w_pr) * r2.sqrt() * sigma_ret * z_x;
-    let post_mean = mu_0 + post_slope_signal;
-
-    // Predictive variance includes residual variance (1 - R^2)*sigma^2 plus parameter uncertainty
-    let pred_var = var_ret
-        * (S::one() - (S::one() - w_pr) * r2)
-        * (S::one() + S::from_f64(0.018) * (S::one() + z_x * z_x));
-    let w_ks = post_mean / (gamma * pred_var);
-    let w_uncond = mu_0 / (gamma * var_ret * S::from_f64(1.008));
-    let shift = w_ks - w_uncond;
-    let ce_bps = S::from_f64(10000.0) * S::from_f64(0.5) * gamma * pred_var * shift * shift;
-
+    let unavailable = S::from_f64(f64::NAN);
+    let dogmatic = spec.no_predictability_prior_weight.val() == 1.;
+    let fixed = if dogmatic { S::zero() } else { unavailable };
+    let r2 = spec.predictive_regression_r_squared;
+    let z = spec.standardized_predictor_deviation;
+    let no_signal = (0.0..=1.0).contains(&r2.val())
+        && r2.all_lanes_finite()
+        && z.all_lanes_finite()
+        && (r2.val() == 0. || z.val() == 0.);
     KandelStambaughPredictiveAllocationMetrics {
-        posterior_conditional_expected_return: post_mean,
-        optimal_bayesian_equity_weight: w_ks,
-        predictor_induced_allocation_shift: shift,
-        certainty_equivalent_predictability_bps: ce_bps,
+        posterior_conditional_expected_return: if dogmatic || no_signal {
+            spec.unconditional_equity_premium
+        } else {
+            unavailable
+        },
+        optimal_bayesian_equity_weight: unavailable,
+        predictor_induced_allocation_shift: fixed,
+        certainty_equivalent_predictability_bps: fixed,
     }
 }
 
@@ -1751,11 +1582,11 @@ pub struct BarberisParameterUncertaintyAllocationSpec<S: Real> {
     pub point_estimate_excess_return: S,
     /// Point-estimate single-period return variance $\hat{\sigma}_e^2 > 0$.
     pub point_estimate_return_variance: S,
-    /// Dividend-yield predictability mean-reversion strength $\kappa_{\text{pred}} > 0$.
+    /// Predictor mean reversion. Zero selects the conditionally iid return model.
     pub predictability_mean_reversion_strength: S,
     /// Posterior parameter estimation variance $\sigma_{\theta}^2 > 0$ (inversely proportional to sample length).
     pub posterior_parameter_uncertainty_variance: S,
-    /// Investment horizon $T$ (years) and relative risk aversion $\gamma > 1$ product $\gamma_{\text{RA}}$.
+    /// Investor relative risk aversion.
     pub relative_risk_aversion: S,
     /// Investment horizon $T$ (years).
     pub investment_horizon_years: S,
@@ -1768,45 +1599,35 @@ pub struct BarberisParameterUncertaintyAllocationMetrics<S: Real> {
     pub plug_in_predictable_equity_weight: S,
     /// Bayesian predictive long-run equity weight (incorporating parameter uncertainty).
     pub bayesian_uncertainty_adjusted_weight: S,
-    /// Parameter-uncertainty allocation haircut (`plug_in - bayesian > 0`).
+    /// Plug-in weight minus the weight including parameter uncertainty.
     pub parameter_uncertainty_haircut: S,
     /// Effective per-period Bayesian predictive variance.
     pub effective_predictive_variance_per_year: S,
 }
 
-/// Evaluates Barberis' (2000) long-run portfolio allocation under return predictability and
-/// Bayesian parameter uncertainty, quantifying how compound estimation error offsets mean reversion.
-#[inline]
+/// Mean-variance illustration of Barberis (2000), section II. For iid
+/// annual returns conditional on a common unknown mean, T-year variance
+/// equals Tσ² + T² Var(μ). With predictability, the mean reversion speed
+/// alone omits the joint innovations, so that case returns `NaN`.
 pub fn evaluate_barberis_parameter_uncertainty_predictable_long_run_allocation<S: Real>(
     spec: &BarberisParameterUncertaintyAllocationSpec<S>,
 ) -> BarberisParameterUncertaintyAllocationMetrics<S> {
-    let mu = spec.point_estimate_excess_return.max_val(S::from_f64(0.01));
-    let var_e = spec
-        .point_estimate_return_variance
-        .max_val(S::from_f64(0.005));
-    let kap = spec
-        .predictability_mean_reversion_strength
-        .max_val(S::from_f64(0.01));
-    let var_th = spec
-        .posterior_parameter_uncertainty_variance
-        .max_val(S::from_f64(1e-4));
-    let gam = spec.relative_risk_aversion.max_val(S::from_f64(1.10));
-    let t = spec.investment_horizon_years.max_val(S::from_f64(1.0));
-
-    // Under known parameters, mean reversion reduces annualized variance over long horizons T
-    let mean_rev_dampening = S::one() / (S::one() + S::from_f64(0.18) * kap * t);
-    let plug_in_var = var_e * mean_rev_dampening;
-    let plug_in_w = mu / (gam * plug_in_var);
-
-    // Parameter uncertainty compounds positively with horizon T * var_th, partially offsetting mean reversion
-    let bayes_var = plug_in_var + t * var_th * (S::one() + S::from_f64(0.30) * kap);
-    let bayes_w = mu / (gam * bayes_var);
-    let haircut = plug_in_w - bayes_w;
-
+    let mu = spec.point_estimate_excess_return;
+    let variance = input(
+        spec.point_estimate_return_variance,
+        spec.predictability_mean_reversion_strength.val() == 0.
+            && spec.point_estimate_return_variance.val() > 0.,
+    );
+    let mean_var = nonnegative_input(spec.posterior_parameter_uncertainty_variance);
+    let gamma = positive_input(spec.relative_risk_aversion);
+    let years = positive_input(spec.investment_horizon_years);
+    let added = years * mean_var;
+    let predicted = variance + added;
+    let plug_in = mu / (gamma * variance);
     BarberisParameterUncertaintyAllocationMetrics {
-        plug_in_predictable_equity_weight: plug_in_w,
-        bayesian_uncertainty_adjusted_weight: bayes_w,
-        parameter_uncertainty_haircut: haircut,
-        effective_predictive_variance_per_year: bayes_var,
+        plug_in_predictable_equity_weight: plug_in,
+        bayesian_uncertainty_adjusted_weight: mu / (gamma * predicted),
+        parameter_uncertainty_haircut: plug_in * (added / predicted),
+        effective_predictive_variance_per_year: predicted,
     }
 }

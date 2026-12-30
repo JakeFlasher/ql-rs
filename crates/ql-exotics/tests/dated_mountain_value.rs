@@ -102,6 +102,50 @@ fn seasoned_and_paid_cash_demand_only_their_own_marks_and_numeraire() {
 }
 
 #[test]
+fn an_extra_market_row_preserves_the_smaller_log_contrast_at_a_lock() {
+    let t = t();
+    let mid = t.add_days(10);
+    let e = t.add_days(20);
+    let b = [asset("A"), asset("B")];
+    let d = D::new(t, DC::Act360, vec![(e, 1.)]).unwrap();
+    let vol = V::new(t, DC::Act360, vec![(e, 0.)]).unwrap();
+    let assets = [0, 1].map(|i| EquityPathAsset {
+        index: &b[i].index,
+        quote_unit: "USD",
+        spot: [100., 20.][i],
+        carry: &d,
+        variance: &vol,
+    });
+    let cov = [(e, vec![vec![1., 0.], vec![0., 1.]])];
+    let market = DatedLognormalPath::new(
+        t,
+        &[mid, e],
+        &d,
+        &assets,
+        EquityCovariance::CommonClock(&cov),
+        CorrelationRootKind::Cholesky,
+    )
+    .unwrap();
+    let book = DatedMountain::new(
+        b.to_vec(),
+        t,
+        vec![e],
+        e,
+        MountainPayoff::HimalayaPrice {
+            strike: 0.,
+            units: 1.,
+        },
+    )
+    .unwrap();
+    let st = book.resolve(t, false, MountainToday::Path, &[]).unwrap();
+    let projection = st.projection(&market).unwrap();
+    for (extra, level) in [(0., 20.), (1e-20, 100.), (-1e-20, 20.)] {
+        let v = projection.cash(&[0.2, 0.2, extra, 0.]).unwrap();
+        assert!((v / level - 0.2_f64.exp()).abs() < 1e-14);
+    }
+}
+
+#[test]
 fn seasoned_mark_to_spot_and_surplus_market_rows_do_not_reset_the_contract() {
     let t = t();
     let f = t.add_days(10);

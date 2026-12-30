@@ -2,15 +2,21 @@
 //! Output-Floor (`RBC20.11`), and `LEV30` Leverage Ratio Exposure Measure.
 
 use super::*;
+use crate::saccr::{
+    ir_bucket_quadratic, scaled_hypot, scaled_ir_norm, scaled_one_factor, split_ba_residual,
+    supervisory_duration, wide_weights,
+};
+use ql_math::sample_moments::OrderedSum;
 
 // ===========================================================================
 // 1. Dynamic Pathwise CRE52 SA-CCR & LEV30 Leverage Exposure Measure
 // ===========================================================================
 
-#[inline]
-pub(crate) fn saccr_sd(start: f64, end: f64) -> f64 {
-    let dur = (end - start).max(0.0);
-    (-0.05 * start).exp() * dur * phi1_decay_v16(0.05 * dur)
+fn bermudan_maturity(settlement: BermudanSettlement, end: f64, last_exercise: f64) -> f64 {
+    match settlement {
+        BermudanSettlement::Physical => end,
+        BermudanSettlement::CashSettled => last_exercise,
+    }
 }
 
 #[inline]
@@ -29,7 +35,7 @@ fn canonical_fx_pair(dom: &str, fgn: &str) -> (String, bool) {
 #[derive(Clone, Debug)]
 pub(crate) enum DynSaccrClassMeta {
     Ir {
-        ccy_idx: usize,
+        set_idx: usize,
         start_time: f64,
         end_time: f64,
     },
@@ -39,6 +45,7 @@ pub(crate) enum DynSaccrClassMeta {
     },
     Credit {
         entity_idx: usize,
+        start_time: f64,
     },
 }
 
@@ -55,7 +62,7 @@ pub(crate) enum DynSaccrOptionMeta {
     BermudanSwaption {
         opt_idx: usize,
         berm_idx: usize,
-        first_exercise_time: f64,
+        last_exercise_time: f64,
         strike: f64,
         shift: f64,
         is_payer: bool,
@@ -65,9 +72,8 @@ pub(crate) enum DynSaccrOptionMeta {
 /// Pathwise Bermudan exercise state passed to [`eval_pathwise_cre52_saccr`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DynBermSaccrState {
-    /// Unexercised option: supervisory delta uses `next_ex_time`, while CRE52.34 IR duration
-    /// uses `swap_start` (underlying swap start time).
-    ActiveOption { next_ex_time: f64, swap_start: f64 },
+    /// The earliest remaining exercise determines S under CRE52.42.
+    ActiveOption { next_ex_time: f64 },
     /// Physically exercised into a vanilla swap starting at `swap_start`.
     PhysicalSwap { swap_start: f64 },
     /// Cash-settled or expired past final exercise date.
@@ -88,7 +94,7 @@ pub(crate) struct DynSaccrTradeMeta<T: Real = f64> {
 #[derive(Clone, Debug)]
 pub(crate) struct DynSaccrLayout<T: Real = f64> {
     pub(crate) trades: Vec<DynSaccrTradeMeta<T>>,
-    pub(crate) n_ccy: usize,
+    n_ir_sets: usize,
     pub(crate) fx_pairs: Vec<String>,
     pub(crate) credit_entities: Vec<(String, f64, f64)>,
     pub(crate) n_opt_obs: usize,
@@ -136,9 +142,9 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
                     maturity: end,
                     base_notional: T::from_f64(s.notional.abs()),
                     fx_ccy_idx: s.ccy_idx,
-                    is_long_primary: s.is_payer,
+                    is_long_primary: s.is_payer != (s.notional < 0.),
                     class: DynSaccrClassMeta::Ir {
-                        ccy_idx: s.ccy_idx,
+                        set_idx: s.ccy_idx,
                         start_time: s.start_time,
                         end_time: end,
                     },
@@ -217,31 +223,26 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
             }
             CgXvaTradeSpec::BermudanSwaption(b) => {
                 let end = b.payment_times.last().copied().unwrap_or(0.0);
-                let first_ex = b.exercise_times.first().copied().unwrap_or(0.0);
-                let start = b
-                    .swap_start_times
-                    .as_ref()
-                    .and_then(|v| v.first().copied())
-                    .unwrap_or(first_ex);
+                let last_ex = *b.exercise_times.last().expect("validated schedule");
                 let opt_idx = n_opt_obs;
                 n_opt_obs += 1;
                 let berm_idx = berm_counter;
                 berm_counter += 1;
                 meta.push(DynSaccrTradeMeta {
                     trade_idx: ti,
-                    maturity: end,
+                    maturity: bermudan_maturity(b.settlement, end, last_ex),
                     base_notional: T::from_f64(b.notional.abs()),
                     fx_ccy_idx: b.ccy_idx,
                     is_long_primary: b.is_payer,
                     class: DynSaccrClassMeta::Ir {
-                        ccy_idx: b.ccy_idx,
-                        start_time: start,
+                        set_idx: b.ccy_idx,
+                        start_time: b.exercise_times[0],
                         end_time: end,
                     },
                     option: DynSaccrOptionMeta::BermudanSwaption {
                         opt_idx,
                         berm_idx,
-                        first_exercise_time: first_ex,
+                        last_exercise_time: last_ex,
                         strike: b.fixed_rate,
                         shift: options.capital.saccr_ir_option_shift,
                         is_payer: b.is_payer,
@@ -260,7 +261,7 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
                     fx_ccy_idx: inf_ccy,
                     is_long_primary: z.receive_inflation,
                     class: DynSaccrClassMeta::Ir {
-                        ccy_idx: inf_ccy,
+                        set_idx: n_ccy + inf_ccy,
                         start_time: 0.0,
                         end_time: z.maturity,
                     },
@@ -280,7 +281,10 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
                     base_notional: T::from_f64(c.notional.abs()),
                     fx_ccy_idx: c.ccy_idx,
                     is_long_primary: c.buy_protection,
-                    class: DynSaccrClassMeta::Credit { entity_idx: ent },
+                    class: DynSaccrClassMeta::Credit {
+                        entity_idx: ent,
+                        start_time: c.start_time,
+                    },
                     option: DynSaccrOptionMeta::None,
                 });
             }
@@ -295,7 +299,7 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
                 fx_ccy_idx: 0,
                 is_long_primary: tr.receive_inflation,
                 class: DynSaccrClassMeta::Ir {
-                    ccy_idx: 0,
+                    set_idx: n_ccy,
                     start_time: 0.0,
                     end_time: tr.maturity,
                 },
@@ -303,13 +307,37 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
             });
         }
     }
+    // CRE52.57 keeps nominal and inflation derivatives in separate sets per currency.
+    let n_ir_sets = meta
+        .iter()
+        .filter_map(|tm| match tm.class {
+            DynSaccrClassMeta::Ir { set_idx, .. } => Some(set_idx + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
     DynSaccrLayout {
         trades: meta,
-        n_ccy,
+        n_ir_sets,
         fx_pairs,
         credit_entities,
         n_opt_obs,
     }
+}
+
+fn validate_option_prices<T: Real>(forward: T, strike: f64, shift: f64) -> DynResult<()> {
+    let (f, k) = (forward.val() + shift, strike + shift);
+    if !forward.all_lanes_finite() || !f.is_finite() || !k.is_finite() {
+        return Err(DynamicCapitalKvaError::NonFinite(
+            "SA-CCR option prices".into(),
+        ));
+    }
+    if f <= 0. || k <= 0. {
+        return Err(DynamicCapitalKvaError::InvalidInput(
+            "SA-CCR option forward and strike must be positive after the common shift".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[inline]
@@ -321,33 +349,22 @@ pub(crate) fn black76_saccr_delta<T: Real>(
     shift: f64,
     is_call: bool,
     is_bought: bool,
-) -> (T, T) {
-    let phi = if is_call { 1.0 } else { -1.0 };
-    let omega = if is_bought { 1.0 } else { -1.0 };
-    let st = sup_vol * expiry.max(0.0).sqrt();
-    let shifted = fwd + T::from_f64(shift);
-    let clamped = shifted.val() <= 1e-10;
-    let f = shifted.max_val(T::from_f64(1e-10));
-    let k = (strike + shift).max(1e-10);
-    if st <= 1e-15 {
-        let p = if (f.val() > k) == is_call { 1.0 } else { 0.0 };
-        return (T::from_f64(omega * phi * p), T::zero());
-    }
-    let ratio = f.val() / k;
-    let log_ratio = if (0.5..=2.0).contains(&ratio) {
-        ((f - T::from_f64(k)) / T::from_f64(k)).ln_1p()
-    } else {
-        f.ln() - T::from_f64(k.ln())
-    };
-    let d = (log_ratio + T::from_f64(0.5 * st * st)) / T::from_f64(st);
-    let sd = T::from_f64(phi) * d;
-    let delta = T::from_f64(omega * phi) * sd.norm_cdf();
-    let ddelta_dfwd = if clamped {
-        T::zero()
-    } else {
-        T::from_f64(omega / st) * sd.norm_pdf() / f
-    };
-    (delta, ddelta_dfwd)
+) -> DynResult<(T, T)> {
+    validate_option_prices(fwd, strike, shift)?;
+    let st = sup_vol * expiry.max(0.).sqrt();
+    let (delta, signed) = crate::saccr::supervisory_option_delta(
+        fwd,
+        T::from_f64(strike),
+        shift,
+        T::from_f64(st),
+        is_call,
+        is_bought,
+    );
+    let slope = signed.map_or_else(T::zero, |d| {
+        let omega = if is_bought { 1. } else { -1. };
+        d.norm_pdf() * (omega / st) / (fwd + shift)
+    });
+    Ok((delta, slope))
 }
 
 #[derive(Clone, Debug)]
@@ -359,12 +376,66 @@ pub(crate) struct PathwiseSaCcrEval<T: Real> {
     pub(crate) d_em_d_exp: T,
     pub(crate) d_em_d_addon: T,
     pub(crate) d_rc_d_floor: T,
+    pub(crate) capped: bool,
+    pub(crate) addon: AddonRisk<T>,
+    pub(crate) lev30_addon: Option<Box<AddonRisk<T>>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AddonRisk<T: Real> {
     /// Exact per-trade Euler add-on contribution satisfying $\sum_i a_i = \mathrm{AddOn}^{\mathrm{agg}}$.
     pub(crate) trade_addon_euler: Vec<T>,
     /// Per-trade `d(AddOn_agg) / d(opt_fwd)` for option trades.
     pub(crate) d_addon_d_opt_fwd: Vec<(usize, T)>,
     /// Per-foreign-currency `d(AddOn_agg) / d(x_fx)` (log FX spot state!).
     pub(crate) d_addon_d_fx_state: Vec<T>,
+}
+
+impl<T: Real> AddonRisk<T> {
+    pub(crate) fn cache(&self) -> AddonRisk<f64> {
+        AddonRisk {
+            trade_addon_euler: Vec::new(),
+            d_addon_d_fx_state: self.d_addon_d_fx_state.iter().map(|x| x.val()).collect(),
+            d_addon_d_opt_fwd: self
+                .d_addon_d_opt_fwd
+                .iter()
+                .map(|&(i, x)| (i, x.val()))
+                .collect(),
+        }
+    }
+}
+
+impl<T: Real> PathwiseSaCcrEval<T> {
+    // LEV30.16 keeps the actual margin treatment and fixes the multiplier at one.
+    fn retain_lev30(&mut self, actual: Self) {
+        self.em_lr = actual.em_lr;
+        self.d_em_d_exp = actual.d_em_d_exp;
+        self.d_em_d_addon = actual.d_em_d_addon;
+        self.lev30_addon = Some(Box::new(actual.addon));
+    }
+}
+
+/// VM component of an actual call, with the contractual independent amount
+/// excluded. A threshold crossed by the independent amount alone creates no VM.
+pub(crate) fn cash_vm_target<T: Real>(v: T, csa: &CgXvaCsaSpec<T>) -> T {
+    let secured = v.val() + csa.independent_amount.val();
+    if secured > csa.threshold_call.val() && v.val() > csa.threshold_call.val() {
+        v - csa.threshold_call
+    } else if secured < -csa.threshold_post.val() && v.val() < -csa.threshold_post.val() {
+        v + csa.threshold_post
+    } else {
+        T::zero()
+    }
+}
+
+pub(crate) fn opening_vm<T: Real>(v: T, csa: Option<&CgXvaCsaSpec<T>>, simple: Option<T>) -> T {
+    if let Some(csa) = csa {
+        cash_vm_target(v, csa)
+    } else if let Some(h) = simple {
+        v - clamp_threshold(v, h)
+    } else {
+        T::zero()
+    }
 }
 
 /// Evaluates exact or $C^2$-smoothed Basel CRE52 `SA-CCR` and `LEV30` Leverage Exposure Measure
@@ -379,13 +450,64 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
     mpor_years: f64,
     t_m: f64,
     v_net: T,
-    exp_net: T,
+    cash_vm: T,
     fx_spots: &[T],
     opt_fwds: &[T],
-    berm_exercised: &[Option<DynBermSaccrState>],
+    berm_exercised: &[DynBermSaccrState],
     need_euler: bool,
-) -> PathwiseSaCcrEval<T> {
-    let is_margined = csa.is_some() || simple_csa_threshold.is_some();
+) -> DynResult<PathwiseSaCcrEval<T>> {
+    let margined = csa.is_some() || simple_csa_threshold.is_some();
+    let evaluate = |cap: bool| {
+        eval_saccr_on_basis(
+            layout,
+            spec,
+            csa,
+            simple_csa_threshold,
+            mpor_years,
+            t_m,
+            v_net,
+            cash_vm,
+            fx_spots,
+            opt_fwds,
+            berm_exercised,
+            need_euler,
+            cap,
+        )
+    };
+    if !margined {
+        return evaluate(false);
+    }
+    let retain = match spec.leverage_exposure_mode {
+        DynamicLeverageExposureMode::Lev30SaCcr { .. } => {
+            Some(PathwiseSaCcrEval::retain_lev30 as fn(&mut PathwiseSaCcrEval<T>, _))
+        }
+        DynamicLeverageExposureMode::DirectRcPlusPfe => None,
+    };
+    crate::saccr::capped_exposure(evaluate, |r| r.report.ead.val(), retain).map(|(r, _)| r)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_saccr_on_basis<T: Real>(
+    layout: &DynSaccrLayout<T>,
+    spec: &DynamicCapitalKvaSpec<T>,
+    csa: Option<&CgXvaCsaSpec<T>>,
+    simple_csa_threshold: Option<T>,
+    mpor_years: f64,
+    t_m: f64,
+    v_net: T,
+    cash_vm: T,
+    fx_spots: &[T],
+    opt_fwds: &[T],
+    berm_exercised: &[DynBermSaccrState],
+    need_euler: bool,
+    capped: bool,
+) -> DynResult<PathwiseSaCcrEval<T>> {
+    let is_margined = !capped && (csa.is_some() || simple_csa_threshold.is_some());
+    let exp_net = if capped {
+        v_net - spec.saccr_nica
+    } else {
+        crate::large_exposures::cash_sum([v_net, -cash_vm, -spec.saccr_nica].into_iter())
+    };
     let mode = spec.smooth_mode;
     let mpor_eff = mpor_years.max(10.0 / 250.0);
 
@@ -396,7 +518,7 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
         } else {
             (simple_csa_threshold.unwrap_or_else(T::zero), T::zero())
         };
-        let fl = th + mta - spec.saccr_nica;
+        let fl = crate::sa_ccr_capital::margin_floor_v15(th, mta, spec.saccr_nica);
         let (m1, dm1_e, dm1_f) = smax_signed_mode(exp_net, fl, mode);
         let (rc_v, drc_m1, _) = spos_mode(m1, mode);
         (rc_v, drc_m1 * dm1_e, drc_m1 * dm1_f)
@@ -407,14 +529,30 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
 
     // 2. Trade-level signed effective notionals into IR, FX, and Credit hedging sets.
     let n_tr = layout.trades.len();
-    let mut ir_b = vec![[T::zero(); 3]; layout.n_ccy];
-    let mut fx_b = vec![T::zero(); layout.fx_pairs.len()];
-    let mut cr_b = vec![T::zero(); layout.credit_entities.len()];
+    let mut ir_b = vec![[OrderedSum::default(); 3]; layout.n_ir_sets];
+    let mut fx_b = vec![OrderedSum::default(); layout.fx_pairs.len()];
+    let mut cr_b = vec![OrderedSum::default(); layout.credit_entities.len()];
     // Store per-trade `(eff_notional, d_eff_d_opt_fwd, bucket_info)` for exact Euler & AAD.
     let mut tr_eff = vec![T::zero(); n_tr];
     let mut tr_dopt = vec![(usize::MAX, T::zero()); n_tr];
     let mut tr_bucket: Vec<(u8, usize, usize)> = vec![(0, 0, 0); n_tr];
 
+    let margined_mf = if is_margined {
+        1.5 * mpor_eff.sqrt()
+    } else {
+        1.
+    };
+    let unit = crate::saccr::addon_unit(
+        layout.trades.iter().map(|tm| {
+            let fx = if tm.fx_ccy_idx == 0 {
+                1.
+            } else {
+                fx_spots[tm.fx_ccy_idx - 1].val()
+            };
+            tm.base_notional.val() * fx
+        }),
+        margined_mf,
+    );
     for (k, tm) in layout.trades.iter().enumerate() {
         let rem_mat = tm.maturity - t_m;
         if rem_mat <= time_tol(tm.maturity) {
@@ -426,7 +564,7 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
             fx_spots[tm.fx_ccy_idx - 1]
         };
         let mf = if is_margined {
-            1.5 * mpor_eff.sqrt()
+            margined_mf
         } else {
             rem_mat.clamp(10.0 / 250.0, 1.0).sqrt()
         };
@@ -461,29 +599,26 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
                     0.0,
                     is_call,
                     is_bought,
-                );
+                )?;
                 (d, dd, opt_idx, None)
             }
             DynSaccrOptionMeta::BermudanSwaption {
                 opt_idx,
                 berm_idx,
-                first_exercise_time,
+                last_exercise_time,
                 strike,
                 shift,
                 is_payer,
-            } => match berm_exercised.get(berm_idx).copied().flatten() {
-                Some(DynBermSaccrState::PhysicalSwap { swap_start }) => (
+            } => match berm_exercised[berm_idx] {
+                DynBermSaccrState::PhysicalSwap { swap_start } => (
                     if is_payer { T::one() } else { -T::one() },
                     T::zero(),
                     usize::MAX,
                     Some((swap_start - t_m).max(0.0)),
                 ),
-                Some(DynBermSaccrState::Dead) => continue,
-                Some(DynBermSaccrState::ActiveOption {
-                    next_ex_time,
-                    swap_start,
-                }) => {
-                    let rem_ex = (next_ex_time - t_m).max(0.0);
+                DynBermSaccrState::Dead => continue,
+                DynBermSaccrState::ActiveOption { next_ex_time } => {
+                    let rem_ex = (last_exercise_time - t_m).max(0.0);
                     let (d, dd) = black76_saccr_delta(
                         opt_fwds[opt_idx],
                         strike,
@@ -492,29 +627,16 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
                         shift,
                         is_payer,
                         true,
-                    );
-                    (d, dd, opt_idx, Some((swap_start - t_m).max(0.0)))
-                }
-                None => {
-                    let rem_ex = (first_exercise_time - t_m).max(0.0);
-                    let (d, dd) = black76_saccr_delta(
-                        opt_fwds[opt_idx],
-                        strike,
-                        rem_ex,
-                        0.50,
-                        shift,
-                        is_payer,
-                        true,
-                    );
-                    (d, dd, opt_idx, None)
+                    )?;
+                    (d, dd, opt_idx, Some((next_ex_time - t_m).max(0.0)))
                 }
             },
         };
 
-        let base_scaled = tm.base_notional * T::from_f64(mf) * fx_s;
+        let base_scaled = tm.base_notional * T::from_f64(mf / unit) * fx_s;
         match tm.class {
             DynSaccrClassMeta::Ir {
-                ccy_idx,
+                set_idx,
                 start_time,
                 end_time,
             } => {
@@ -527,27 +649,30 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
                 } else {
                     2
                 };
-                let sd = saccr_sd(s_rem, e_rem);
+                let sd = supervisory_duration(s_rem, e_rem);
                 let eff = delta * base_scaled * T::from_f64(sd);
-                ir_b[ccy_idx][bucket] += eff;
+                ir_b[set_idx][bucket].add(eff);
                 tr_eff[k] = eff;
                 tr_dopt[k] = (opt_slot, ddelta_dfwd * base_scaled * T::from_f64(sd));
-                tr_bucket[k] = (1, ccy_idx, bucket);
+                tr_bucket[k] = (1, set_idx, bucket);
             }
             DynSaccrClassMeta::Fx {
                 pair_idx, inverted, ..
             } => {
                 let sgn = if inverted { -1.0 } else { 1.0 };
                 let eff = delta * base_scaled * T::from_f64(sgn);
-                fx_b[pair_idx] += eff;
+                fx_b[pair_idx].add(eff);
                 tr_eff[k] = eff;
                 tr_dopt[k] = (opt_slot, ddelta_dfwd * base_scaled * T::from_f64(sgn));
                 tr_bucket[k] = (2, pair_idx, 0);
             }
-            DynSaccrClassMeta::Credit { entity_idx, .. } => {
-                let sd = saccr_sd(0.0, rem_mat);
+            DynSaccrClassMeta::Credit {
+                entity_idx,
+                start_time,
+            } => {
+                let sd = supervisory_duration((start_time - t_m).max(0.), rem_mat);
                 let eff = delta * base_scaled * T::from_f64(sd);
-                cr_b[entity_idx] += eff;
+                cr_b[entity_idx].add(eff);
                 tr_eff[k] = eff;
                 tr_dopt[k] = (opt_slot, ddelta_dfwd * base_scaled * T::from_f64(sd));
                 tr_bucket[k] = (3, entity_idx, 0);
@@ -556,17 +681,30 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
     }
 
     // 3. Asset-class aggregation and exact derivatives wrt bucket effective notionals.
+    let addon_mode = match mode {
+        SmoothClampMode::SmoothC2 { eps } => SmoothClampMode::SmoothC2 { eps: eps / unit },
+        _ => mode,
+    };
     let mut add_ir = T::zero();
-    let mut d_ir_b = vec![[T::zero(); 3]; layout.n_ccy];
-    for c in 0..layout.n_ccy {
-        let b = ir_b[c];
-        let q = b[0] * b[0]
-            + b[1] * b[1]
-            + b[2] * b[2]
-            + T::from_f64(1.4) * b[0] * b[1]
-            + T::from_f64(1.4) * b[1] * b[2]
-            + T::from_f64(0.6) * b[0] * b[2];
-        let (sq, dsq_dq) = ssqrt_nonneg_mode(q, mode);
+    let mut d_ir_b = vec![[T::zero(); 3]; layout.n_ir_sets];
+    for c in 0..layout.n_ir_sets {
+        let b = ir_b[c].map(|sum| sum.value());
+        let (sq, dsq_dq, b) = if wide_weights(b.iter().map(|x| x.val())) {
+            let smooth = match addon_mode {
+                SmoothClampMode::SmoothC2 { eps } => eps * 1e-3,
+                _ => 0.,
+            };
+            let norm = scaled_ir_norm(&b, smooth);
+            // Contract with normalized bucket amounts so 1/norm need not be representable.
+            (
+                norm - T::from_f64(smooth),
+                T::from_f64(0.5),
+                b.map(|x| x / norm),
+            )
+        } else {
+            let (s, d) = ssqrt_nonneg_mode(ir_bucket_quadratic(&b), addon_mode);
+            (s, d, b)
+        };
         add_ir += sq * T::from_f64(0.005);
         if dsq_dq.val() != 0.0 || dsq_dq.has_nonzero_derivative_lanes() {
             let sc = T::from_f64(0.005) * dsq_dq;
@@ -581,54 +719,74 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
 
     let mut add_fx = T::zero();
     let mut d_fx_b = vec![T::zero(); layout.fx_pairs.len()];
-    for (j, &x) in fx_b.iter().enumerate() {
-        let (ax, dax) = sabs_mode(x, mode);
+    for (j, sum) in fx_b.iter().enumerate() {
+        let x = sum.value();
+        let (ax, dax) = sabs_mode(x, addon_mode);
         add_fx += ax * T::from_f64(0.04);
         d_fx_b[j] = dax * T::from_f64(0.04);
     }
 
-    let mut cr_sys = T::zero();
-    let mut cr_idio = T::zero();
-    for (e, &(_, sf, rho)) in layout.credit_entities.iter().enumerate() {
-        let a = cr_b[e] * T::from_f64(sf);
-        cr_sys += a * T::from_f64(rho);
-        cr_idio += a * a * T::from_f64(1.0 - rho * rho);
-    }
-    let cr_q = cr_sys * cr_sys + cr_idio;
-    let (add_cr, dcr_dq) = ssqrt_nonneg_mode(cr_q, mode);
+    let credit = cr_b
+        .iter()
+        .map(OrderedSum::value)
+        .zip(&layout.credit_entities);
+    let wide = wide_weights(credit.clone().map(|(x, (_, sf, _))| x.val() * sf));
+    let (add_cr, cr_sys, dcr_dq) = if wide {
+        let smooth = match addon_mode {
+            SmoothClampMode::SmoothC2 { eps } => eps * 1e-3,
+            _ => 0.,
+        };
+        let (norm, common) = scaled_one_factor(
+            credit.clone().map(|(x, &(_, sf, rho))| (x * sf, rho)),
+            smooth,
+        );
+        (norm - T::from_f64(smooth), common, T::from_f64(0.5) / norm)
+    } else {
+        let mut common = T::zero();
+        let mut idio = T::zero();
+        for (x, &(_, sf, rho)) in credit.clone() {
+            let a = x * T::from_f64(sf);
+            common += a * T::from_f64(rho);
+            idio += a * a * T::from_f64(1. - rho * rho);
+        }
+        let (s, d) = ssqrt_nonneg_mode(common * common + idio, addon_mode);
+        (s, common, d)
+    };
     let mut d_cr_b = vec![T::zero(); layout.credit_entities.len()];
     if dcr_dq.val() != 0.0 || dcr_dq.has_nonzero_derivative_lanes() {
-        for (e, &(_, sf, rho)) in layout.credit_entities.iter().enumerate() {
-            let a = cr_b[e] * T::from_f64(sf);
+        for (e, (x, &(_, sf, rho))) in credit.enumerate() {
+            let a = x * T::from_f64(sf);
             let dq_da = T::from_f64(2.0 * rho) * cr_sys + T::from_f64(2.0 * (1.0 - rho * rho)) * a;
             d_cr_b[e] = dcr_dq * dq_da * T::from_f64(sf);
         }
     }
 
+    let [add_ir, add_fx, add_cr] =
+        [add_ir, add_fx, add_cr].map(|x| if unit == 1. { x } else { x * unit });
     let agg = add_ir + add_fx + add_cr;
 
     // 4. CRE52.23 exponential PFE multiplier.
-    let (multiplier, d_pfe_d_exp, d_pfe_d_agg) = if agg.val() <= 1e-18 {
+    let (multiplier, d_pfe_d_exp, d_pfe_d_agg) = if agg.val() <= 0. {
         let m_v = if exp_net.val() < 0.0 {
             T::from_f64(0.05)
         } else {
             T::one()
         };
-        let d_agg = if agg.val() > 0.0 { m_v } else { T::zero() };
-        (m_v, T::zero(), d_agg)
+        (m_v, T::zero(), T::zero())
+    } else if exp_net.val() > (20. * 1.9) * agg.val() {
+        (T::one(), T::zero(), T::one())
     } else {
-        let arg = exp_net / (agg * T::from_f64(1.9));
-        if arg.val() > 20.0 {
-            (T::one(), T::zero(), T::one())
+        let em = crate::saccr::collateral_decay(exp_net, agg);
+        let raw_m = T::from_f64(0.05) + T::from_f64(0.95) * em;
+        let (m_clamped, dm_draw) = smin_unit_mode(raw_m, mode);
+        let dm_darg = dm_draw * T::from_f64(0.95) * em;
+        let dpe = dm_darg * T::from_f64(1.0 / 1.9);
+        let dpa = if em.val() == 0. && !em.has_nonzero_derivative_lanes() {
+            m_clamped
         } else {
-            let em = arg.exp();
-            let raw_m = T::from_f64(0.05) + T::from_f64(0.95) * em;
-            let (m_clamped, dm_draw) = smin_unit_mode(raw_m, mode);
-            let dm_darg = dm_draw * T::from_f64(0.95) * em;
-            let dpe = dm_darg * T::from_f64(1.0 / 1.9);
-            let dpa = m_clamped - dpe * (exp_net / agg);
-            (m_clamped, dpe, dpa)
-        }
+            m_clamped - dpe * (exp_net / agg)
+        };
+        (m_clamped, dpe, dpa)
     };
     let pfe = multiplier * agg;
     let alpha = T::from_f64(spec.saccr_alpha);
@@ -640,7 +798,11 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
             alpha: lr_a,
             recognize_cash_vm,
         } => {
-            let lr_base = if recognize_cash_vm { exp_net } else { v_net };
+            let lr_base = if recognize_cash_vm {
+                v_net - cash_vm
+            } else {
+                v_net
+            };
             let (rc_lr, drc_lr, _) = spos_mode(lr_base, mode);
             let a_t = T::from_f64(lr_a);
             (a_t * (rc_lr + agg), a_t * drc_lr, a_t)
@@ -657,7 +819,7 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
         Vec::new()
     };
     let mut d_addon_d_opt_fwd = Vec::new();
-    let mut d_addon_d_fx_state = vec![T::zero(); layout.n_ccy.saturating_sub(1)];
+    let mut d_addon_d_fx_state = vec![T::zero(); fx_spots.len()];
 
     for (k, tm) in layout.trades.iter().enumerate() {
         let (cls, g1, g2) = tr_bucket[k];
@@ -669,6 +831,11 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
             2 => d_fx_b[g1],
             3 => d_cr_b[g1],
             _ => T::zero(),
+        };
+        let d_agg_d_eff = if unit == 1. {
+            d_agg_d_eff
+        } else {
+            d_agg_d_eff * unit
         };
         if need_euler {
             trade_addon_euler[k] = d_agg_d_eff * tr_eff[k];
@@ -683,7 +850,7 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
         }
     }
 
-    PathwiseSaCcrEval {
+    Ok(PathwiseSaCcrEval {
         report: SaCcrReport {
             rc,
             add_on_ir: add_ir,
@@ -702,20 +869,54 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
         d_em_d_exp,
         d_em_d_addon,
         d_rc_d_floor,
-        trade_addon_euler,
-        d_addon_d_opt_fwd,
-        d_addon_d_fx_state,
-    }
+        capped,
+        addon: AddonRisk {
+            trade_addon_euler,
+            d_addon_d_opt_fwd,
+            d_addon_d_fx_state,
+        },
+        lev30_addon: None,
+    })
 }
 
-/// Builds a matching [`SaCcrNettingSet<T>`] at $t = 0$ for direct cross-checking against
-/// [`crate::saccr::try_compute_sa_ccr_ead`].
+/// Builds the opening SA-CCR set for directly priced trades. A Bermudan
+/// requires a separate valuation and returns [`DynamicCapitalKvaError::InvalidInput`]
+/// here. Use [`build_t0_sa_ccr_netting_set_with_bermudan_marks`] for such portfolios.
 pub fn build_t0_sa_ccr_netting_set<T: Real>(
     market: &CgXvaMarketInputs<T>,
     extensions: &CgXvaMarketExtensions<T>,
     options: &DynamicCapitalKvaOptions<T>,
     trades: &[CgXvaTradeSpec],
     mpor_years: f64,
+) -> DynResult<SaCcrNettingSet<T>> {
+    build_t0_sa_ccr_netting_set_with_bermudan_marks(
+        market,
+        extensions,
+        options,
+        trades,
+        mpor_years,
+        &[],
+    )
+}
+
+/// Builds the opening SA-CCR set with externally valued Bermudans.
+/// Supply one `(trade_index, mark)` per Bermudan, in portfolio order. Each
+/// index is zero-based in `trades`, and each mark is signed from the bank's
+/// perspective in the valuation currency at the market reference date.
+/// [`DynamicCapitalTradeAllocation::t0_mtm`] supplies these values for a
+/// dynamic valuation with Euler allocation. Zero requires an explicit mark.
+///
+/// The complete marked book sets opening VM. Collateral includes signed
+/// NICA as specified in [`DynamicCapitalKvaOptions::csa`]. For a forward
+/// CDS the standalone trade type assumes zero start, so reporting notional
+/// includes the duration ratio SD(S,E)/SD(0,E).
+pub fn build_t0_sa_ccr_netting_set_with_bermudan_marks<T: Real>(
+    market: &CgXvaMarketInputs<T>,
+    extensions: &CgXvaMarketExtensions<T>,
+    options: &DynamicCapitalKvaOptions<T>,
+    trades: &[CgXvaTradeSpec],
+    mpor_years: f64,
+    bermudan_marks: &[(usize, T)],
 ) -> DynResult<SaCcrNettingSet<T>> {
     TapeScope::rollback_on_err(|| {
         validate_cg_inputs_ext(
@@ -726,6 +927,23 @@ pub fn build_t0_sa_ccr_netting_set<T: Real>(
             &[0.0],
         )?;
         options.validate(market, extensions, trades.len())?;
+        let indices = trades.iter().enumerate().filter_map(|(i, trade)| {
+            matches!(trade, CgXvaTradeSpec::BermudanSwaption(_)).then_some(i)
+        });
+        if indices.ne(bermudan_marks.iter().map(|&(i, _)| i)) {
+            return Err(DynamicCapitalKvaError::InvalidInput(
+                "supply exactly one opening mark for each Bermudan in portfolio index order".into(),
+            ));
+        }
+        if let Some((i, _)) = bermudan_marks
+            .iter()
+            .find(|(_, mark)| !mark.all_lanes_finite())
+        {
+            return Err(DynamicCapitalKvaError::NonFinite(format!(
+                "Bermudan mark at trade index {i}"
+            )));
+        }
+        let mut marks = bermudan_marks.iter();
         let (curves, inf_curves, cam) = build_curves_and_cam_ext(market, extensions)?;
         let precomp = TradeEvalPrecomp::build(&cam, &inf_curves, extensions, trades, &[0.0])?;
         let x0 = cam.initial_state();
@@ -736,19 +954,21 @@ pub fn build_t0_sa_ccr_netting_set<T: Real>(
         let mut sc_trades = Vec::with_capacity(
             trades.len() + options.inf_jy.as_ref().map_or(0, |j| j.trades.len()),
         );
-        let mut v_t0 = T::zero();
         for (ti, tr) in trades.iter().enumerate() {
-            let mtm = eval_trade_at_ext(
-                &cam,
-                &curves,
-                tr,
-                &precomp.entries[ti],
-                0,
-                0.0,
-                &x0,
-                |k, _| Some(x0[k]),
-            );
-            v_t0 += mtm;
+            let mtm = if matches!(tr, CgXvaTradeSpec::BermudanSwaption(_)) {
+                marks.next().expect("validated Bermudan indices").1
+            } else {
+                eval_trade_at_ext(
+                    &cam,
+                    &curves,
+                    tr,
+                    &precomp.entries[ti],
+                    0,
+                    0.0,
+                    &x0,
+                    |k, _| Some(x0[k]),
+                )
+            };
             let fx = |c: usize| if c == 0 { T::one() } else { fx_spots[c - 1] };
             match tr {
                 CgXvaTradeSpec::VanillaSwap(s) => {
@@ -762,7 +982,7 @@ pub fn build_t0_sa_ccr_netting_set<T: Real>(
                             start_time: s.start_time,
                             end_time: end,
                         },
-                        is_long_primary: s.is_payer,
+                        is_long_primary: s.is_payer != (s.notional < 0.),
                         option_spec: None,
                     });
                 }
@@ -806,6 +1026,7 @@ pub fn build_t0_sa_ccr_netting_set<T: Real>(
                     let p0 = curves[0].discount_factor(o.expiry);
                     let pf = curves[o.foreign_ccy_idx].discount_factor(o.expiry);
                     let fwd = fx(o.foreign_ccy_idx) * pf / p0;
+                    validate_option_prices(fwd, o.strike, 0.)?;
                     sc_trades.push(SaCcrTrade {
                         mtm,
                         notional: T::from_f64(o.foreign_notional.abs()) * fx(o.foreign_ccy_idx),
@@ -825,38 +1046,35 @@ pub fn build_t0_sa_ccr_netting_set<T: Real>(
                 }
                 CgXvaTradeSpec::BermudanSwaption(b) => {
                     let end = b.payment_times.last().copied().unwrap_or(0.0);
-                    let start = b
-                        .swap_start_times
-                        .as_ref()
-                        .and_then(|v| v.first().copied())
-                        .unwrap_or_else(|| b.exercise_times[0]);
-                    let p_start = curves[b.ccy_idx].discount_factor(start);
-                    let p_end = curves[b.ccy_idx].discount_factor(end);
-                    let mut ann = T::zero();
-                    for (&tp, &tau) in b.payment_times.iter().zip(&b.accruals) {
-                        if tp > start + time_tol(tp) {
-                            ann += curves[b.ccy_idx].discount_factor(tp) * T::from_f64(tau);
-                        }
-                    }
-                    let par_rate = if ann.val() > 1e-12 {
-                        (p_start - p_end) / ann
-                    } else {
-                        T::from_f64(b.fixed_rate)
-                    };
+                    let last_ex = *b.exercise_times.last().expect("validated schedule");
+                    let par_rate = swaption_forward(
+                        &ScalarGradCtx {
+                            cam: &cam,
+                            curves: &curves,
+                        },
+                        b,
+                        0.,
+                        &x0,
+                    );
+                    validate_option_prices(
+                        par_rate,
+                        b.fixed_rate,
+                        options.capital.saccr_ir_option_shift,
+                    )?;
                     sc_trades.push(SaCcrTrade {
                         mtm,
                         notional: T::from_f64(b.notional.abs()) * fx(b.ccy_idx),
-                        maturity: end,
+                        maturity: bermudan_maturity(b.settlement, end, last_ex),
                         asset_class: SaCcrAssetClass::InterestRate {
                             ccy: market.zero_curves[b.ccy_idx].ccy.clone(),
-                            start_time: start,
+                            start_time: b.exercise_times[0],
                             end_time: end,
                         },
                         is_long_primary: b.is_payer,
                         option_spec: Some(SaCcrOptionSpec {
                             underlying_price: par_rate,
                             strike: T::from_f64(b.fixed_rate),
-                            expiry: b.exercise_times[0],
+                            expiry: last_ex,
                             supervisory_vol: 0.50,
                             shift: options.capital.saccr_ir_option_shift,
                             is_call: b.is_payer,
@@ -874,7 +1092,7 @@ pub fn build_t0_sa_ccr_netting_set<T: Real>(
                         notional: T::from_f64(z.notional.abs()) * fx(inf_ccy),
                         maturity: z.maturity,
                         asset_class: SaCcrAssetClass::InterestRate {
-                            ccy: market.zero_curves[inf_ccy].ccy.clone(),
+                            ccy: format!("INF_{}", market.zero_curves[inf_ccy].ccy),
                             start_time: 0.0,
                             end_time: z.maturity,
                         },
@@ -886,7 +1104,10 @@ pub fn build_t0_sa_ccr_netting_set<T: Real>(
                     let end = c.payment_times.last().copied().unwrap_or(0.0);
                     sc_trades.push(SaCcrTrade {
                         mtm,
-                        notional: T::from_f64(c.notional.abs()) * fx(c.ccy_idx),
+                        notional: T::from_f64(c.notional.abs())
+                            * fx(c.ccy_idx)
+                            * (supervisory_duration(c.start_time, end)
+                                / supervisory_duration(0., end)),
                         maturity: end,
                         asset_class: SaCcrAssetClass::Credit {
                             entity: format!("CR_{}", c.cr_idx),
@@ -912,13 +1133,12 @@ pub fn build_t0_sa_ccr_netting_set<T: Real>(
                     tr.receive_inflation,
                     [T::zero(); 3],
                 )?;
-                v_t0 += mtm;
                 sc_trades.push(SaCcrTrade {
                     mtm,
                     notional: tr.notional.abs(),
                     maturity: tr.maturity,
                     asset_class: SaCcrAssetClass::InterestRate {
-                        ccy: dom_ccy.clone(),
+                        ccy: format!("INF_{dom_ccy}"),
                         start_time: 0.0,
                         end_time: tr.maturity,
                     },
@@ -927,16 +1147,20 @@ pub fn build_t0_sa_ccr_netting_set<T: Real>(
                 });
             }
         }
+        let v_t0 = crate::saccr::signed_sum(sc_trades.iter().map(|tr| tr.mtm));
+        if !v_t0.all_lanes_finite() {
+            return Err(DynamicCapitalKvaError::NonFinite("opening net mark".into()));
+        }
         let is_margined = options.csa.is_some() || market.csa_threshold.is_some();
-        let (collateral, threshold, mta) = if let Some(csa) = &options.csa {
-            let c0 = eval_csa_target(v_t0, csa);
-            (c0, csa.threshold_call, csa.mta_call)
-        } else if let Some(h) = market.csa_threshold {
-            let c0 = v_t0 - clamp_threshold(v_t0, h);
-            (c0, h, T::zero())
-        } else {
-            (T::zero(), T::zero(), T::zero())
-        };
+        let collateral = opening_vm(v_t0, options.csa.as_ref(), market.csa_threshold)
+            + options.capital.saccr_nica;
+        if !collateral.all_lanes_finite() {
+            return Err(DynamicCapitalKvaError::NonFinite("CRE52 collateral".into()));
+        }
+        let (threshold, mta) = options.csa.as_ref().map_or_else(
+            || (market.csa_threshold.unwrap_or_else(T::zero), T::zero()),
+            |c| (c.threshold_call, c.mta_call),
+        );
         Ok(SaCcrNettingSet {
             trades: sc_trades,
             collateral,
@@ -1141,10 +1365,64 @@ pub(crate) fn build_sa_cva_layout<T: Real, M: Real>(
     })
 }
 
-/// Evaluates MAR50 `SA-CVA` capital and exact partial derivatives wrt `cva_sensis` and
-/// aggregate `hedge_sensis` (`len == n_factors`). When `mode == SmoothClampMode::Exact`,
-/// matches [`try_evaluate_sa_cva_v16`] to `< 1e-14`.
+/// Evaluates MAR50 SA-CVA capital and its partials with respect to the CVA
+/// and aggregate hedge sensitivities. The dynamic report only needs capital,
+/// so the squared hedge diagnostic can be computed in scaled units.
 pub(crate) fn eval_mar50_sa_cva_with_grad<T: Real>(
+    prepared: &PreparedSaCvaV16,
+    cva_sensis: &[T],
+    agg_hedge_sensis: &[T],
+    mode: SmoothClampMode,
+    need_grad: bool,
+) -> DynResult<(T, Vec<T>, Vec<T>)> {
+    let mut peak = match mode {
+        SmoothClampMode::SmoothC2 { eps } => eps,
+        _ => 0.,
+    };
+    for x in cva_sensis.iter().chain(agg_hedge_sensis) {
+        if !x.all_lanes_finite() {
+            return Err(DynamicCapitalKvaError::NonFinite(
+                "SA-CVA sensitivities".into(),
+            ));
+        }
+        peak = peak.max(x.val().abs());
+    }
+    if !wide_weights(std::iter::once(peak)) {
+        return eval_sa_cva_in_units(prepared, cva_sensis, agg_hedge_sensis, mode, need_grad);
+    }
+    // The Hessian of a requested partial differentiates 1/K twice.
+    // Use unit-sized amounts to avoid losing that term. For a peak 2^e
+    // and target 2^t, the normalized price curvature scales as 2^(t−2e).
+    // Keep it in range up to the usual square and reciprocal guard.
+    let exponent = peak.log2().floor() as i32;
+    let target = if need_grad && T::needs_second_order() {
+        (2 * exponent + f64::MIN_EXP).clamp(0, 256)
+    } else {
+        256 * exponent.signum()
+    };
+    let scale = 2f64.powi((exponent - target).max(f64::MIN_EXP - 1));
+    let in_units = |xs: &[T]| xs.iter().map(|&x| x / scale).collect::<Vec<_>>();
+    let mode = match mode {
+        SmoothClampMode::SmoothC2 { eps } => SmoothClampMode::SmoothC2 { eps: eps / scale },
+        other => other,
+    };
+    let (capital, dc, dh) = eval_sa_cva_in_units(
+        prepared,
+        &in_units(cva_sensis),
+        &in_units(agg_hedge_sensis),
+        mode,
+        need_grad,
+    )?;
+    let capital = capital * scale;
+    if !capital.all_lanes_finite() || dc.iter().chain(&dh).any(|x| !x.all_lanes_finite()) {
+        return Err(DynamicCapitalKvaError::NonFinite(
+            "SA-CVA capital or partials".into(),
+        ));
+    }
+    Ok((capital, dc, dh))
+}
+
+fn eval_sa_cva_in_units<T: Real>(
     prepared: &PreparedSaCvaV16,
     cva_sensis: &[T],
     agg_hedge_sensis: &[T],
@@ -1174,20 +1452,17 @@ pub(crate) fn eval_mar50_sa_cva_with_grad<T: Real>(
         return Ok((totals.total, Vec::new(), Vec::new()));
     }
 
-    let mut ws_cva = vec![T::zero(); n];
     let mut ws_h = vec![T::zero(); n];
     let mut ws_net = vec![T::zero(); n];
     for k in 0..n {
-        let rw = T::from_f64(rws[k]);
-        ws_cva[k] = cva_sensis[k] * rw;
-        ws_h[k] = agg_hedge_sensis[k] * rw;
-        ws_net[k] = ws_cva[k] - ws_h[k];
+        ws_h[k] = agg_hedge_sensis[k] * rws[k];
+        ws_net[k] =
+            crate::sa_cva::weighted_net([cva_sensis[k], -agg_hedge_sensis[k]].into_iter(), rws[k]);
     }
 
     let n_b = prepared.buckets().len();
     let mut b_cap = vec![T::zero(); n_b];
     let mut b_dk_dq = vec![T::zero(); n_b];
-    let mut b_sum = vec![T::zero(); n_b];
     let mut b_csum = vec![T::zero(); n_b];
     let mut b_dcs_ds = vec![T::zero(); n_b];
     let mut b_dcs_dk = vec![T::zero(); n_b];
@@ -1228,7 +1503,6 @@ pub(crate) fn eval_mar50_sa_cva_with_grad<T: Real>(
         };
         b_cap[bi] = kb;
         b_dk_dq[bi] = dkb_dq;
-        b_sum[bi] = sum;
         b_csum[bi] = cs;
         b_dcs_ds[bi] = dcs_s;
         b_dcs_dk[bi] = dcs_k;
@@ -1339,16 +1613,28 @@ pub(crate) fn accumulate_total_cva_factor_grad<T: Real>(
 /// Computes remaining effective maturity $M_{\mathrm{eff}}(t_m)$ floored at `1.0` year for
 /// BA-CVA and IRB-CCR.
 pub(crate) fn effective_portfolio_maturity<T: Real>(layout: &DynSaccrLayout<T>, t_m: f64) -> f64 {
-    let (mut num, mut den) = (0.0, 0.0);
-    for tm in &layout.trades {
+    use ql_ad::ScaledJetCoeff as Wide;
+    let active = layout.trades.iter().filter_map(|tm| {
         let rem = tm.maturity - t_m;
-        if rem > time_tol(tm.maturity) {
-            let n = tm.base_notional.val();
-            num += n * rem;
-            den += n;
+        let n = tm.base_notional.val();
+        (rem > time_tol(tm.maturity) && n > 0.).then_some((n, rem))
+    });
+    let (mut num, mut den) = (0., 0.);
+    for (n, rem) in active.clone() {
+        let term = n * rem;
+        num += term;
+        den += n;
+        if !term.is_normal() || !num.is_finite() || !den.is_normal() {
+            let (mut a, mut b) = (Wide::ZERO, Wide::ZERO);
+            for (n, t) in active {
+                let w = Wide::from_f64(n);
+                a = a + w * t;
+                b = b + w;
+            }
+            return (a / b).to_f64().max(1.);
         }
     }
-    if den > 0.0 { (num / den).max(1.0) } else { 1.0 }
+    if den > 0. { (num / den).max(1.) } else { 1. }
 }
 
 /// Evaluates single-counterparty MAR50 `BA-CVA` capital alongside exact EAD derivative.
@@ -1364,6 +1650,8 @@ pub(crate) fn eval_pathwise_ba_cva<T: Real>(
     let scva = scva_per_ead * ead;
     let k_reduced = scva;
 
+    let mut wide = T::zero();
+    let wide_scva = wide_weights(std::iter::once(scva.val()));
     let mut snh = T::zero();
     let mut hma = T::zero();
     let mut ratio_h_total = T::zero();
@@ -1376,7 +1664,11 @@ pub(crate) fn eval_pathwise_ba_cva<T: Real>(
             } => {
                 let r_hc = ba_cva_hedge_correlation.clamp(0.0, 1.0);
                 ratio_h_total += *ratio * T::from_f64(r_hc);
-                ratio_hma_coeff += *ratio * *ratio * T::from_f64(1.0 - r_hc * r_hc);
+                let variance = 1. - r_hc * r_hc;
+                ratio_hma_coeff += *ratio * *ratio * T::from_f64(variance);
+                if wide_scva && variance != 0. {
+                    wide = scaled_hypot(wide, scva * *ratio * variance.sqrt());
+                }
             }
             DynamicCvaHedgeSpec::SingleNameCdsFixed {
                 notional,
@@ -1391,23 +1683,46 @@ pub(crate) fn eval_pathwise_ba_cva<T: Real>(
                     let h_term = *reference_rw * *notional * T::from_f64(rem * df_h);
                     let r_hc = ba_cva_hedge_correlation.clamp(0.0, 1.0);
                     snh += h_term * T::from_f64(r_hc);
-                    hma += h_term * h_term * T::from_f64(1.0 - r_hc * r_hc);
+                    let variance = 1. - r_hc * r_hc;
+                    let h = split_ba_residual(h_term, variance, &mut wide);
+                    hma += h * h * T::from_f64(variance);
                 }
             }
             _ => {}
         }
     }
     let snh_tot = snh + scva * ratio_h_total;
-    let hma_tot = hma + scva * scva * ratio_hma_coeff;
+    let hma_tot = if wide_scva {
+        hma
+    } else {
+        hma + scva * scva * ratio_hma_coeff
+    };
     let net_c = scva - snh_tot;
-    let q_hedged = net_c * net_c + hma_tot;
-    let (k_hedged, dkh_dq) = ssqrt_nonneg_mode(q_hedged, mode);
+    let net = split_ba_residual(net_c, 1., &mut wide);
+    let q = net * net + hma_tot;
+    let dnet_dscva = T::one() - ratio_h_total;
+    let (k_hedged, dkh_dscva) = if wide.val() == 0. {
+        let (k, dk_dq) = ssqrt_nonneg_mode(q, mode);
+        let dq = T::from_f64(2.) * (net_c * dnet_dscva + scva * ratio_hma_coeff);
+        (k, dk_dq * dq)
+    } else {
+        let smooth = match mode {
+            SmoothClampMode::SmoothC2 { eps } => eps * 1e-3,
+            _ => 0.,
+        };
+        let ordinary = if q.val() == 0. { T::zero() } else { q.sqrt() };
+        let mut norm = scaled_hypot(wide, ordinary);
+        if smooth != 0. {
+            norm = scaled_hypot(norm, T::from_f64(smooth));
+        }
+        (
+            norm - smooth,
+            (net_c / norm) * dnet_dscva + (scva * ratio_hma_coeff) / norm,
+        )
+    };
     let k_full = k_reduced * T::from_f64(0.25) + k_hedged * T::from_f64(0.75);
     let k_ba = k_full * T::from_f64(0.65);
-
-    let dnet_dscva = T::one() - ratio_h_total;
-    let dq_dscva = T::from_f64(2.0) * (net_c * dnet_dscva + scva * ratio_hma_coeff);
-    let dk_dscva = T::from_f64(0.65) * (T::from_f64(0.25) + T::from_f64(0.75) * dkh_dq * dq_dscva);
+    let dk_dscva = T::from_f64(0.65) * (T::from_f64(0.25) + T::from_f64(0.75) * dkh_dscva);
     let dk_dead = dk_dscva * scva_per_ead;
     let dk_drw = dk_dscva * ead * T::from_f64(m_eff * df_c / 1.4);
     (k_ba, dk_dead, dk_drw)
@@ -1474,15 +1789,88 @@ pub fn build_t0_ba_cva_spec<T: Real>(
     }
 }
 
-/// Basel CRE31/32 Vasicek ASRF IRB risk weight (`12.5 * K_IRB(pd, lgd, m_eff)`).
-#[inline]
-pub(crate) fn irb_vasicek_risk_weight<T: Real>(pd: T, lgd: T, m_eff: f64) -> T {
-    crate::saccr::cre31_vasicek_k_irb(pd, lgd, m_eff) * T::from_f64(12.5)
+/// Resolved once per exposure date for the path calculation, Euler
+/// decomposition and adjoint. Keep the IMM scale on EAD before weighting it.
+#[derive(Clone, Copy)]
+pub(crate) struct ModelWeights<T> {
+    pub(crate) ccr: T,
+    pub(crate) imm_scale: T,
+    pub(crate) cva: T,
+}
+
+impl<T: Real> ModelWeights<T> {
+    pub(crate) fn amounts(
+        &self,
+        spec: &DynamicCapitalKvaSpec<T>,
+        ead: T,
+        cva_capital: T,
+    ) -> (T, T) {
+        let cva_rwa = match spec.cva_capital_method {
+            DynamicCvaCapitalMethod::StaticRiskWeightOnEad => spec.cva_static_risk_weight * ead,
+            _ => cva_capital * 12.5,
+        };
+        let sa = spec.ccr_sa_risk_weight * ead + cva_rwa;
+        let model = match spec.internal_model_rwa {
+            DynamicInternalModelRwaSpec::StandardizedOnly => sa,
+            _ => self.ccr * (self.imm_scale * ead) + self.cva * cva_rwa,
+        };
+        (sa, model)
+    }
+}
+
+fn model_weights<T: Real>(
+    spec: &DynamicCapitalKvaSpec<T>,
+    maturities: &[f64],
+) -> DynResult<Vec<ModelWeights<T>>> {
+    use DynamicInternalModelRwaSpec::*;
+    let (ccr, cva) = match spec.internal_model_rwa {
+        StandardizedOnly => (spec.ccr_sa_risk_weight, T::one()),
+        ExplicitRiskWeight {
+            ccr_rw_model,
+            cva_rwa_scale,
+        } => (ccr_rw_model, cva_rwa_scale),
+        IrbVasicek {
+            pd,
+            lgd,
+            ead_imm_scale,
+            include_cva_rwa,
+        } => {
+            let rw = crate::saccr::cre31_risk_weight(pd, lgd);
+            let cva = if include_cva_rwa { T::one() } else { T::zero() };
+            return maturities
+                .iter()
+                .map(|&m| {
+                    let ccr = rw(m).ok_or_else(|| {
+                        DynamicCapitalKvaError::InvalidConfig(
+                            "IRB PD and effective maturity outside the CRE31.5 domain".into(),
+                        )
+                    })?;
+                    if !ccr.all_lanes_finite() {
+                        return Err(DynamicCapitalKvaError::NonFinite("IRB risk weight".into()));
+                    }
+                    Ok(ModelWeights {
+                        ccr,
+                        imm_scale: ead_imm_scale,
+                        cva,
+                    })
+                })
+                .collect();
+        }
+    };
+    Ok(vec![
+        ModelWeights {
+            ccr,
+            imm_scale: T::one(),
+            cva
+        };
+        maturities.len()
+    ])
 }
 
 /// Precomputed deterministic state-to-factor IR tenor weights & LGM1F rate Jacobians, plus
 /// MAR50 counterparty credit-spread hat-basis cumulative integrals $\Omega_{m, k, b}$.
-pub(crate) struct FactorMappingSchedule {
+pub(crate) struct FactorMappingSchedule<T> {
+    pub(crate) weights: Vec<ModelWeights<T>>,
     /// `[eval_step][ccy][tenor_slot]` summing to `1.0` per currency (index `0` = `t=0`, `m+1` = `times[m]`).
     pub(crate) ir_tenor_weights: Vec<Vec<Vec<f64>>>,
     /// `[eval_step][ccy]`: LGM1F Jacobian $J_{z_c \leftarrow r_c}(t)$.
@@ -1540,7 +1928,8 @@ pub(crate) fn build_factor_mapping_schedule<T: Real, M: Real>(
     sa_cva: &DynSaCvaLayout,
     trades: &[CgXvaTradeSpec],
     times: &[f64],
-) -> FactorMappingSchedule {
+    spec: &DynamicCapitalKvaSpec<T>,
+) -> DynResult<FactorMappingSchedule<T>> {
     let nt = times.len();
     let n_eval = nt + 1; // 0 = t0, m+1 = times[m]
     let n_ccy = cam.num_currencies();
@@ -1561,120 +1950,127 @@ pub(crate) fn build_factor_mapping_schedule<T: Real, M: Real>(
         let mut jac_e = Vec::with_capacity(n_ccy);
         for c in 0..n_ccy {
             let n_ten = sa_cva.ir_factor_indices[c].len();
-            let mut w = vec![0.0; n_ten];
-            let (mut tau_num, mut tau_den) = (0.0, 0.0);
-            let mut add_cf = |tau: f64, weight: f64| {
-                if tau <= 0.0 || weight <= 0.0 {
+            use ql_ad::ScaledJetCoeff as Wide;
+            let mut w = vec![0.; n_ten];
+            let (mut num, mut den) = (0., 0.);
+            let mut wide: Option<(Wide, Wide, Vec<Wide>)> = None;
+            let mut add_cf = |t: f64, n: f64, acc: f64| {
+                if t <= t_now + time_tol(t) || n <= 0. {
                     return;
                 }
-                tau_num += weight * tau;
-                tau_den += weight;
-                if n_ten == 1 || tau <= ir_knots[0] {
-                    w[0] += weight;
+                let tau = t - t_now;
+                let (lo, frac) = if n_ten == 1 || tau <= ir_knots[0] {
+                    (0, 0.)
                 } else if tau >= ir_knots[4] {
-                    w[4] += weight;
+                    (4, 0.)
                 } else {
-                    let mut s = 0;
-                    while s + 1 < 5 && tau > ir_knots[s + 1] {
-                        s += 1;
+                    let i = ir_knots.partition_point(|&x| x < tau) - 1;
+                    (i, (tau - ir_knots[i]) / (ir_knots[i + 1] - ir_knots[i]))
+                };
+                let amount = n * acc;
+                let weight = amount * tau;
+                let moment = weight * tau;
+                // Keep the ordinary path order. If a duration-weighted
+                // amount leaves range, promote the partial totals once.
+                if wide.is_none()
+                    && (!amount.is_normal()
+                        || !weight.is_normal()
+                        || !moment.is_normal()
+                        || !(den + weight).is_finite()
+                        || !(num + moment).is_finite())
+                {
+                    wide = Some((
+                        Wide::from_f64(num),
+                        Wide::from_f64(den),
+                        w.iter().copied().map(Wide::from_f64).collect(),
+                    ));
+                }
+                if let Some((a, b, buckets)) = &mut wide {
+                    let v = Wide::from_f64(n) * acc * tau;
+                    *a = *a + v * tau;
+                    *b = *b + v;
+                    buckets[lo] = buckets[lo] + v * (1. - frac);
+                    if frac > 0. {
+                        buckets[lo + 1] = buckets[lo + 1] + v * frac;
                     }
-                    let frac = (tau - ir_knots[s]) / (ir_knots[s + 1] - ir_knots[s]);
-                    w[s] += weight * (1.0 - frac);
-                    w[s + 1] += weight * frac;
+                } else {
+                    num += moment;
+                    den += weight;
+                    w[lo] += weight * (1. - frac);
+                    if frac > 0. {
+                        w[lo + 1] += weight * frac;
+                    }
                 }
             };
             for tr in trades {
-                match tr {
+                let (amount, dates, accruals): (f64, &[f64], Option<&[f64]>) = match tr {
                     CgXvaTradeSpec::VanillaSwap(s) if s.ccy_idx == c => {
-                        for (&tp, &acc) in s.payment_times.iter().zip(&s.accruals) {
-                            if tp > t_now + time_tol(tp) {
-                                add_cf(tp - t_now, s.notional.abs() * acc * (tp - t_now));
-                            }
-                        }
+                        (s.notional, &s.payment_times, Some(&s.accruals))
                     }
                     CgXvaTradeSpec::BermudanSwaption(b) if b.ccy_idx == c => {
-                        for (&tp, &acc) in b.payment_times.iter().zip(&b.accruals) {
-                            if tp > t_now + time_tol(tp) {
-                                add_cf(tp - t_now, b.notional.abs() * acc * (tp - t_now));
-                            }
-                        }
+                        (b.notional, &b.payment_times, Some(&b.accruals))
                     }
-                    CgXvaTradeSpec::FxForward(f) if c == 0 || f.foreign_ccy_idx == c => {
-                        if f.maturity > t_now + time_tol(f.maturity) {
-                            let n = if c == 0 {
-                                f.domestic_notional.abs()
-                            } else {
-                                f.foreign_notional.abs()
-                            };
-                            add_cf(f.maturity - t_now, n * (f.maturity - t_now));
-                        }
-                    }
-                    CgXvaTradeSpec::FxOption(o) if c == 0 || o.foreign_ccy_idx == c => {
-                        if o.expiry > t_now + time_tol(o.expiry) {
-                            add_cf(
-                                o.expiry - t_now,
-                                o.foreign_notional.abs() * (o.expiry - t_now),
-                            );
-                        }
-                    }
-                    CgXvaTradeSpec::ConstNotionalXccy(x) if c == 0 || x.foreign_ccy_idx == c => {
-                        let n = if c == 0 {
-                            x.domestic_notional.abs()
+                    CgXvaTradeSpec::FxForward(f) if c == 0 || f.foreign_ccy_idx == c => (
+                        if c == 0 {
+                            f.domestic_notional
                         } else {
-                            x.foreign_notional.abs()
-                        };
-                        for (&tp, &acc) in x.payment_times.iter().zip(&x.accruals) {
-                            if tp > t_now + time_tol(tp) {
-                                add_cf(tp - t_now, n * acc * (tp - t_now));
-                            }
-                        }
+                            f.foreign_notional
+                        },
+                        std::slice::from_ref(&f.maturity),
+                        None,
+                    ),
+                    CgXvaTradeSpec::FxOption(o) if c == 0 || o.foreign_ccy_idx == c => {
+                        (o.foreign_notional, std::slice::from_ref(&o.expiry), None)
                     }
+                    CgXvaTradeSpec::ConstNotionalXccy(x) if c == 0 || x.foreign_ccy_idx == c => (
+                        if c == 0 {
+                            x.domestic_notional
+                        } else {
+                            x.foreign_notional
+                        },
+                        &x.payment_times,
+                        Some(&x.accruals),
+                    ),
                     CgXvaTradeSpec::MtmResetXccy(x) if c == 0 || x.foreign_ccy_idx == c => {
-                        for (&tp, &acc) in x.payment_times.iter().zip(&x.accruals) {
-                            if tp > t_now + time_tol(tp) {
-                                add_cf(tp - t_now, x.foreign_notional.abs() * acc * (tp - t_now));
-                            }
-                        }
+                        (x.foreign_notional, &x.payment_times, Some(&x.accruals))
                     }
                     CgXvaTradeSpec::Zciis(z)
                         if cam.inf.get(z.inf_idx).map_or(0, |ic| ic.currency_idx()) == c =>
                     {
-                        if z.maturity > t_now + time_tol(z.maturity) {
-                            add_cf(z.maturity - t_now, z.notional.abs() * (z.maturity - t_now));
-                        }
+                        (z.notional, std::slice::from_ref(&z.maturity), None)
                     }
                     CgXvaTradeSpec::Cds(cds) if cds.ccy_idx == c => {
-                        for (&tp, &acc) in cds.payment_times.iter().zip(&cds.accruals) {
-                            if tp > t_now + time_tol(tp) {
-                                add_cf(tp - t_now, cds.notional.abs() * acc * (tp - t_now));
-                            }
-                        }
+                        (cds.notional, &cds.payment_times, Some(&cds.accruals))
                     }
-                    _ => {}
+                    _ => continue,
+                };
+                for (j, &t) in dates.iter().enumerate() {
+                    add_cf(t, amount.abs(), accruals.map_or(1., |a| a[j]));
                 }
             }
             if c == 0 {
                 for tm in layout.trades.iter().skip(trades.len()) {
-                    if tm.maturity > t_now + time_tol(tm.maturity) {
-                        let rem = tm.maturity - t_now;
-                        add_cf(rem, tm.base_notional.val() * rem);
-                    }
+                    add_cf(tm.maturity, tm.base_notional.val(), 1.);
                 }
             }
-            let w_sum: f64 = w.iter().sum();
-            if w_sum > 0.0 {
+            let tau_eff = if let Some((a, b, buckets)) = wide {
+                for (wi, v) in w.iter_mut().zip(buckets) {
+                    *wi = (v / b).to_f64();
+                }
+                (a / b).to_f64().max(1e-4)
+            } else if den > 0. {
+                let total: f64 = w.iter().sum();
                 for wi in &mut w {
-                    *wi /= w_sum;
+                    *wi /= total;
                 }
+                (num / den).max(1e-4)
             } else {
-                w[0] = 1.0;
-            }
-            let tau_eff = if tau_den > 0.0 {
-                (tau_num / tau_den).max(1e-4)
-            } else {
-                1.0
+                w[0] = 1.;
+                1.
             };
-            let dh = (cam.ir[c].h(t_now + tau_eff) - cam.ir[c].h(t_now)).val();
+            let dh = cam.ir[c].h_increment(t_now, t_now + tau_eff).val();
+            // A numerically singular loading cannot identify a parallel
+            // shift from the fitted state slope. Preserve the unit fallback.
             let jac = if dh.abs() > 1e-12 { tau_eff / dh } else { 1.0 };
             tw_e.push(w);
             jac_e.push(jac);
@@ -1700,12 +2096,13 @@ pub(crate) fn build_factor_mapping_schedule<T: Real, M: Real>(
         cr_omega.push(om_e);
     }
 
-    FactorMappingSchedule {
+    Ok(FactorMappingSchedule {
+        weights: model_weights(spec, &m_eff)?,
         ir_tenor_weights,
         ir_state_to_rate_jac,
         cr_omega,
         m_eff,
-    }
+    })
 }
 
 /// Maps pathwise Differential-Surrogate state gradients `g_state` and projected credit-spread
@@ -1714,7 +2111,7 @@ pub(crate) fn build_factor_mapping_schedule<T: Real, M: Real>(
 pub(crate) fn map_to_mar50_sensitivities<T: Real, M: Real>(
     cam: &CrossAssetModel<M>,
     sa_cva: &DynSaCvaLayout,
-    fmap: &FactorMappingSchedule,
+    fmap: &FactorMappingSchedule<T>,
     spec: &DynamicCapitalKvaSpec<T>,
     eval_step: usize,
     t_now: f64,
@@ -1835,35 +2232,9 @@ pub(crate) fn eval_output_floor_and_leverage<T: Real>(
     ead: T,
     k_cva_cap: T,
     em_lr: T,
-    m_eff: f64,
+    weights: ModelWeights<T>,
 ) -> CapitalFloorEval<T> {
-    let rwa_cva = match spec.cva_capital_method {
-        DynamicCvaCapitalMethod::SaCva | DynamicCvaCapitalMethod::BaCva => {
-            k_cva_cap * T::from_f64(12.5)
-        }
-        DynamicCvaCapitalMethod::StaticRiskWeightOnEad => spec.cva_static_risk_weight * ead,
-    };
-    let rwa_ccr_sa = spec.ccr_sa_risk_weight * ead;
-    let rwa_sa = rwa_ccr_sa + rwa_cva;
-
-    let rwa_model = match spec.internal_model_rwa {
-        DynamicInternalModelRwaSpec::StandardizedOnly => rwa_sa,
-        DynamicInternalModelRwaSpec::ExplicitRiskWeight {
-            ccr_rw_model,
-            cva_rwa_scale,
-        } => ccr_rw_model * ead + cva_rwa_scale * rwa_cva,
-        DynamicInternalModelRwaSpec::IrbVasicek {
-            pd,
-            lgd,
-            ead_imm_scale,
-            include_cva_rwa,
-        } => {
-            let rw_irb = irb_vasicek_risk_weight(pd, lgd, m_eff);
-            let cva_part = if include_cva_rwa { rwa_cva } else { T::zero() };
-            rw_irb * (ead_imm_scale * ead) + cva_part
-        }
-    };
-
+    let (rwa_sa, rwa_model) = weights.amounts(spec, ead, k_cva_cap);
     let floored_sa = spec.output_floor_ratio * rwa_sa;
     let (rwa_eff, dr_dm, dr_dfsa) = smax_signed_mode(rwa_model, floored_sa, spec.smooth_mode);
     let floor_binding = floored_sa.val() > rwa_model.val();

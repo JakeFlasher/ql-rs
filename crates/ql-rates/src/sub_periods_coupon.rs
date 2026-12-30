@@ -5,7 +5,7 @@
 //! adjustments, and AD-exact valuation across `f64`, `Dual`, `Dual2`, and `TapeVar`.
 
 use crate::{DatedGsrError, DatedGsrModel};
-use ql_ad::{Real, TapeScope, try_ift_lift_1d};
+use ql_ad::{Dual, Real, ScaledJetCoeff as Wide, TapeScope, try_ift_lift_1d_fallible};
 use ql_curves::{
     CashflowDiscount, DatedCashflowError, FixedCouponPeriod, RateIndex, RateIndexError,
     SwapPayment, SwapValuationDates, YieldTermStructure, forecast_log_growth,
@@ -14,8 +14,10 @@ use ql_instruments::{
     IborCouponForecast, IndexMarket, OvernightAveraging, OvernightConvention, OvernightCoupon,
     OvernightCouponError, SwapType,
 };
-use ql_math::brent_solve;
+use ql_math::ou_moments::decay_moment2;
 use ql_math::quadrature::gauss_legendre;
+use ql_math::sample_moments::OrderedSum;
+use ql_math::solve_monotone_spread_brent;
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, DayCounter, Period, Schedule,
     ScheduleBuilder, TimeError,
@@ -85,6 +87,16 @@ pub enum SubPeriodsStubRule {
 
 /// Optional 1F Hull-White / GSR payment-delay timing adjustment for unfixed in-advance
 /// sub-periods paid at coupon payment date $T_{\text{pay}} > t_{j,\text{end}}$.
+///
+/// For compounded IBOR and ordinary compounded overnight returns the
+/// joint Gaussian adjustment is exact for unshifted gross products and for
+/// two stochastic factors. With three or more shifted factors (e.g. spread
+/// inside compounding) it is second order in the log covariances. In a
+/// four-reset, 1.5x-geared example with a 25 bp spread, the annualized error
+/// versus exact enumeration was below 0.000001 bp at 2% volatility and
+/// 0.001 bp at 8%. Longer, more highly geared coupons can have larger errors.
+/// Arithmetic overnight observations, lookbacks, lockouts and payments before
+/// forecast maturity retain the individual timing adjustments only.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SubPeriodsTiming<T: Real = f64> {
     HullWhite {
@@ -260,11 +272,30 @@ impl Default for DatedSubPeriodsCouponConfig {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DatedSubPeriodsCouponValue<T: Real = f64> {
     pub sub_period_rates: Vec<T>,
+    /// Marginal rates under the payment measure, before joint compounding.
     pub adjusted_sub_period_rates: Vec<T>,
     pub effective_index_rate: T,
     pub rate: T,
     pub amount: T,
 }
+
+// A log gross return's loading on the previous state and covariance
+// with its own end state. Carry propagates all earlier covariances.
+struct TimingLink<T> {
+    loading: T,
+    carry: T,
+    covariance: T,
+    accrual_ratio: f64,
+}
+
+struct SubRates<T> {
+    effective: T,
+    adjusted: Vec<T>,
+    links: Vec<TimingLink<T>>,
+}
+
+type PricedCoupon<'a, T> = (&'a DatedSubPeriodsCoupon<T>, T, SubRates<T>);
+type DiscountedCash<T> = Vec<(Wide, [T; 3])>;
 
 /// Dated floating coupon whose accrual period `[accrual_start, accrual_end]` is divided into
 /// $m \ge 1$ IBOR or overnight RFR sub-periods.
@@ -667,7 +698,8 @@ impl<T: Real> DatedSubPeriodsCoupon<T> {
         &self,
         market: &IndexMarket<'_, F>,
         timing: Option<&SubPeriodsTiming<T>>,
-    ) -> Result<(Vec<T>, Vec<T>), SubPeriodsError> {
+        report_rates: bool,
+    ) -> Result<(Vec<T>, SubRates<T>), SubPeriodsError> {
         if self.index.as_ref() != market.history.index() {
             return Err(RateIndexError::WrongHistory.into());
         }
@@ -676,11 +708,45 @@ impl<T: Real> DatedSubPeriodsCoupon<T> {
             None => None,
         };
 
-        let mut raw_rates = Vec::with_capacity(self.sub_periods.len());
+        // A cash-only query with passive zero gearing may still compound
+        // the spread. A diagnostic query always reports the actual rates.
+        if !report_rates && self.gearing.val() == 0. && !self.gearing.has_nonzero_derivative_lanes()
+        {
+            return Ok((
+                Vec::new(),
+                SubRates {
+                    effective: T::zero(),
+                    adjusted: vec![T::zero(); self.sub_periods.len()],
+                    links: Vec::new(),
+                },
+            ));
+        }
+        let mut raw_rates = report_rates.then(|| Vec::with_capacity(self.sub_periods.len()));
         let mut adj_rates = Vec::with_capacity(self.sub_periods.len());
-
+        let joint = gsr_opt.is_some()
+            && self.rate_mode == SubPeriodsRateMode::Compounded
+            && self.sub_periods.len() > 1
+            && self.sub_periods.iter().all(|sp| match &sp.kernel {
+                SubPeriodKernel::Ibor { forecast_end, .. } => self.payment >= *forecast_end,
+                SubPeriodKernel::Overnight { coupon } => {
+                    let conv = coupon.convention();
+                    self.payment >= sp.end_date
+                        && conv.averaging == OvernightAveraging::Compounded
+                        && conv.lockout_days == 0
+                        && self.index.fixing_days() == 0
+                        && conv.lookback_days.unwrap_or(0) == 0
+                }
+            });
+        let mut links = Vec::new();
+        let mut previous = 0.;
         for sp in &self.sub_periods {
-            match &sp.kernel {
+            let mut link = TimingLink {
+                loading: T::zero(),
+                carry: T::one(),
+                covariance: T::zero(),
+                accrual_ratio: 0.,
+            };
+            let (raw, adjusted) = match &sp.kernel {
                 SubPeriodKernel::Ibor {
                     fixing_date,
                     value_date,
@@ -695,8 +761,7 @@ impl<T: Real> DatedSubPeriodsCoupon<T> {
                         market.history,
                     )? {
                         let r = T::from_f64(hist);
-                        raw_rates.push(r);
-                        adj_rates.push(r);
+                        (r, r)
                     } else {
                         let r = forecast_log_growth(
                             *value_date,
@@ -711,15 +776,29 @@ impl<T: Real> DatedSubPeriodsCoupon<T> {
                         }
                         let r_adj = if let Some(gsr) = &gsr_opt
                             && *fixing_date > market.as_of
-                            && self.payment > *forecast_end
+                            && (joint || self.payment > *forecast_end)
                         {
                             let t_fix = gsr.time_from_reference(*fixing_date)?;
                             let t_s = gsr.time_from_reference(*value_date)?;
                             let t_e = gsr.time_from_reference(*forecast_end)?;
                             let t_pay = gsr.time_from_reference(self.payment)?;
-                            let dg_rate = gsr.g_factor(t_fix, t_e) - gsr.g_factor(t_fix, t_s);
-                            let dg_delay = gsr.g_factor(t_fix, t_pay) - gsr.g_factor(t_fix, t_e);
+                            // Integrate each loading over its own interval. Long
+                            // reversion tails can round both cumulative Gs equal.
+                            let dg_rate =
+                                gsr.mean_reversion_decay(t_fix, t_s) * gsr.g_factor(t_s, t_e);
+                            let dg_delay =
+                                gsr.mean_reversion_decay(t_fix, t_e) * gsr.g_factor(t_e, t_pay);
                             let y_fix = gsr.state_variance(t_fix);
+                            if joint {
+                                let carry = gsr.mean_reversion_decay(previous, t_fix);
+                                link = TimingLink {
+                                    loading: dg_rate * carry,
+                                    carry,
+                                    covariance: dg_rate * y_fix,
+                                    accrual_ratio: sp.accrual_fraction / forecast_tau,
+                                };
+                                previous = t_fix;
+                            }
                             let c_j = dg_rate * dg_delay * y_fix;
                             let adjusted = r + (r + 1.0 / *forecast_tau) * (-c_j).exp_m1();
                             if !adjusted.all_lanes_finite() {
@@ -729,14 +808,15 @@ impl<T: Real> DatedSubPeriodsCoupon<T> {
                         } else {
                             r
                         };
-                        raw_rates.push(r);
-                        adj_rates.push(r_adj);
+                        (r, r_adj)
                     }
                 }
                 SubPeriodKernel::Overnight { coupon } => {
-                    let val = coupon.value(market, 1.0, T::one(), T::zero())?;
+                    let (val, known) =
+                        coupon.value_with_status(market, 1.0, T::one(), T::zero())?;
                     let r = val.effective_index_rate;
                     let r_adj = if let Some(gsr) = &gsr_opt
+                        && !known
                         && sp.end_date > market.as_of
                         && self.payment >= sp.end_date
                     {
@@ -746,18 +826,20 @@ impl<T: Real> DatedSubPeriodsCoupon<T> {
                         let t_pay = gsr.time_from_reference(self.payment)?;
                         let adjusted = match coupon.convention().averaging {
                             OvernightAveraging::Compounded => {
-                                if self.payment > sp.end_date {
-                                    // Payment-delay convexity for compounded RFR paid at T_pay > t_e:
-                                    // E^{T_pay}[B(t_e)/B(t_s)] = (P(0, t_s)/P(0, t_e)) * exp(-c_ov),
-                                    // where c_ov = G(t_e, T_pay) * E_0^{t_s}[x_{t_e}].
-                                    let dg_delay = gsr.g_factor(t_e, t_pay);
-                                    let cov_xe = gsr.expectation_rn(t_s, T::zero(), t_e);
-                                    let c_ov = dg_delay * cov_xe;
-                                    let tau_comp = coupon.compounding_fraction()?;
-                                    r + (r + 1.0 / tau_comp) * (-c_ov).exp_m1()
-                                } else {
-                                    r
+                                let covariance = gsr.expectation_rn(t_s, T::zero(), t_e);
+                                let tau_comp = coupon.compounding_fraction()?;
+                                if joint {
+                                    link = TimingLink {
+                                        loading: gsr.mean_reversion_decay(previous, t_s)
+                                            * gsr.g_factor(t_s, t_e),
+                                        carry: gsr.mean_reversion_decay(previous, t_e),
+                                        covariance,
+                                        accrual_ratio: sp.accrual_fraction / tau_comp,
+                                    };
+                                    previous = t_e;
                                 }
+                                let delay = gsr.g_factor(t_e, t_pay) * covariance;
+                                r + (r + 1.0 / tau_comp) * (-delay).exp_m1()
                             }
                             OvernightAveraging::Arithmetic => {
                                 // Exact in-arrears + payment-delay short-rate shift under Q^{T_pay}:
@@ -774,71 +856,154 @@ impl<T: Real> DatedSubPeriodsCoupon<T> {
                     } else {
                         r
                     };
-                    raw_rates.push(r);
-                    adj_rates.push(r_adj);
+                    (r, r_adj)
                 }
+            };
+            if let Some(raw_rates) = &mut raw_rates {
+                raw_rates.push(raw);
+            }
+            adj_rates.push(adjusted);
+            if joint {
+                links.push(link);
             }
         }
-
-        Ok((raw_rates, adj_rates))
-    }
-
-    fn eval_from_sub_rates(
-        &self,
-        adj_rates: &[T],
-        gearing: T,
-        spread: T,
-    ) -> Result<(T, T, T), SubPeriodsError> {
-        let effective_index_rate = match self.rate_mode {
+        let effective = match self.rate_mode {
             SubPeriodsRateMode::Averaged => {
-                let mut weighted_sum = T::zero();
-                for (sp, &rj) in self.sub_periods.iter().zip(adj_rates) {
-                    weighted_sum += rj * sp.accrual_fraction;
+                let mut sum = OrderedSum::default();
+                for (sp, &r) in self.sub_periods.iter().zip(&adj_rates) {
+                    sum.add(r * sp.accrual_fraction);
                 }
-                weighted_sum / self.sum_sub_accruals
+                sum.value() / self.sum_sub_accruals
             }
             SubPeriodsRateMode::Compounded => {
-                let mut log_prod = T::zero();
-                for (sp, &rj) in self.sub_periods.iter().zip(adj_rates) {
-                    let x = rj * sp.accrual_fraction;
-                    if !x.all_lanes_finite() || x.val() <= -1.0 {
-                        return Err(SubPeriodsError::InvalidValue);
-                    }
-                    log_prod += x.ln_1p();
-                }
-                log_prod.exp_m1() / self.accrual
+                self.compounded_return(&adj_rates, &links, T::one(), T::zero(), |x| x)?
+                    / self.accrual
             }
         };
-
-        let rate = match (self.rate_mode, self.spread_mode) {
-            (SubPeriodsRateMode::Averaged, _)
-            | (SubPeriodsRateMode::Compounded, SubPeriodsSpreadMode::ExcludeSpread) => {
-                // Direct `gearing * effective_index_rate + spread` preserves both `dg` and `ds`
-                // even when `gearing.val() == 0.0`.
-                gearing * effective_index_rate + spread
-            }
-            (SubPeriodsRateMode::Compounded, SubPeriodsSpreadMode::IncludeSpread) => {
-                let mut log_prod = T::zero();
-                for (sp, &rj) in self.sub_periods.iter().zip(adj_rates) {
-                    let step_rate = gearing * rj + spread;
-                    let x = step_rate * sp.accrual_fraction;
-                    if !x.all_lanes_finite() || x.val() <= -1.0 {
-                        return Err(SubPeriodsError::InvalidValue);
-                    }
-                    log_prod += x.ln_1p();
-                }
-                log_prod.exp_m1() / self.accrual
-            }
-        };
-
-        let amount = rate * (self.accrual * self.notional);
-        if ![effective_index_rate, rate, amount]
-            .iter()
-            .all(Real::all_lanes_finite)
-        {
+        if !effective.all_lanes_finite() {
             return Err(SubPeriodsError::InvalidValue);
         }
-        Ok((effective_index_rate, rate, amount))
+        Ok((
+            raw_rates.unwrap_or_default(),
+            SubRates {
+                effective,
+                adjusted: adj_rates,
+                links,
+            },
+        ))
+    }
+
+    fn compounds_spread(&self) -> bool {
+        self.rate_mode == SubPeriodsRateMode::Compounded
+            && self.spread_mode == SubPeriodsSpreadMode::IncludeSpread
+    }
+
+    fn compounded_return<U: Real>(
+        &self,
+        adjusted: &[T],
+        links: &[TimingLink<T>],
+        gearing: U,
+        spread: U,
+        lift: impl Fn(T) -> U + Copy,
+    ) -> Result<U, SubPeriodsError> {
+        let mut log_product = None;
+        let mut linear = OrderedSum::<U>::default();
+        let mut cross = U::zero();
+        let (mut full_x, mut full_z) = (U::zero(), U::zero());
+        let (mut weight, mut x, mut z) = (U::one(), U::zero(), U::zero());
+        let (mut xx, mut xz, mut zz) = (U::zero(), U::zero(), U::zero());
+        for (i, sp) in self.sub_periods.iter().enumerate() {
+            let rate = lift(adjusted[i]);
+            let delta = gearing.mul_add(rate, spread) * sp.accrual_fraction;
+            if !delta.all_lanes_finite() || delta.val() <= -1.0 {
+                return Err(SubPeriodsError::InvalidValue);
+            }
+            // Around zero, ln(1+x)+ln(1−x) can round to zero even
+            // though the paired product has a material −x² term.
+            if let Some(log) = &mut log_product {
+                *log += delta.ln_1p();
+            } else {
+                let prior = linear.value() + cross;
+                if delta.val().abs() < 0.125 && prior.val().abs() < 0.5 {
+                    cross = prior.mul_add(delta, cross);
+                    linear.add(delta);
+                } else {
+                    log_product = Some(prior.ln_1p() + delta.ln_1p());
+                }
+            }
+            let Some(link) = links.get(i) else {
+                continue;
+            };
+            let (d, l, c) = (lift(link.carry), lift(link.loading), lift(link.covariance));
+            let p = U::one() + delta;
+            let b = gearing * (rate * sp.accrual_fraction + link.accrual_ratio);
+
+            // Expand each shifted factor as (p - b) + b*R with E[R] = 1.
+            // Selecting R extends a subset's log-covariance sum Z by l*X,
+            // then carries its state covariance X to d*X+c (else d*X).
+            // Propagate the weighted moments of X and Z in linear time.
+            full_z += l * full_x;
+            full_x = d * full_x + c;
+            zz = p * zz + b * l * (xz * 2. + l * xx);
+            xz = p * d * xz + b * (c * z + l * (d * xx + c * x));
+            xx = p * d * d * xx + b * c * (d * x * 2. + c * weight);
+            z = p * z + b * l * x;
+            x = p * d * x + b * c * weight;
+            weight *= p;
+        }
+        let net = log_product.map_or_else(|| linear.value() + cross, Real::exp_m1);
+        if links.is_empty() {
+            return Ok(net);
+        }
+        // Approximate exp(Z) through second order, matching it exactly at
+        // both endpoints Z=0 and Z=full_z. The latter is the unshifted
+        // product, where every stochastic gross return enters the payoff.
+        Ok(net + z + zz * decay_moment2(-full_z))
+    }
+
+    fn eval_from_sub_rates<U: Real>(
+        &self,
+        rates: &SubRates<T>,
+        spread: U,
+        lift: impl Fn(T) -> U + Copy,
+    ) -> Result<(U, U), SubPeriodsError> {
+        let gearing = lift(self.gearing);
+        let rate = if self.compounds_spread() {
+            self.compounded_return(&rates.adjusted, &rates.links, gearing, spread, lift)?
+                / self.accrual
+        } else {
+            gearing.mul_add(lift(rates.effective), spread)
+        };
+        let amount = U::sum_products(&[(Wide::from_f64(self.notional) * self.accrual, [rate])]);
+        if !rate.all_lanes_finite() || !amount.all_lanes_finite() {
+            return Err(SubPeriodsError::InvalidValue);
+        }
+        Ok((rate, amount))
+    }
+
+    fn add_discounted<U: Real>(
+        &self,
+        rates: &SubRates<T>,
+        spread: U,
+        lift: impl Fn(T) -> U + Copy,
+        df: U,
+        terms: &mut DiscountedCash<U>,
+    ) -> Result<(), SubPeriodsError> {
+        let (rate, _) = self.eval_from_sub_rates(rates, spread, lift)?;
+        let n = Wide::from_f64(self.notional);
+        // A single reset is linear even with spread inside the factor.
+        // Keep the index separate when a fixed payment offsets the spread.
+        let (fraction, index) = if !self.compounds_spread() {
+            (self.accrual, rates.effective)
+        } else if let [sp] = self.sub_periods.as_slice() {
+            (sp.accrual_fraction, rates.adjusted[0])
+        } else {
+            terms.push((n * self.accrual, [U::one(), rate, df]));
+            return Ok(());
+        };
+        terms.push((n * fraction, [lift(self.gearing), lift(index), df]));
+        terms.push((n * fraction, [U::one(), spread, df]));
+        Ok(())
     }
 
     pub fn value<F: YieldTermStructure<T> + ?Sized>(
@@ -854,13 +1019,12 @@ impl<T: Real> DatedSubPeriodsCoupon<T> {
         timing: Option<&SubPeriodsTiming<T>>,
     ) -> Result<DatedSubPeriodsCouponValue<T>, SubPeriodsError> {
         TapeScope::rollback_on_err(|| {
-            let (raw_rates, adj_rates) = self.observe_sub_rates(market, timing)?;
-            let (effective_index_rate, rate, amount) =
-                self.eval_from_sub_rates(&adj_rates, self.gearing, self.spread)?;
+            let (raw_rates, adj_rates) = self.observe_sub_rates(market, timing, true)?;
+            let (rate, amount) = self.eval_from_sub_rates(&adj_rates, self.spread, |x| x)?;
             Ok(DatedSubPeriodsCouponValue {
                 sub_period_rates: raw_rates,
-                adjusted_sub_period_rates: adj_rates,
-                effective_index_rate,
+                adjusted_sub_period_rates: adj_rates.adjusted,
+                effective_index_rate: adj_rates.effective,
                 rate,
                 amount,
             })
@@ -970,15 +1134,20 @@ impl<T: Real> DatedSubPeriodsLeg<T> {
                 return Err(SubPeriodsError::InvalidDates);
             }
             let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
-            let mut total = T::zero();
+            let mut terms = Vec::new();
             for c in &self.coupons {
-                if dates.entitled(c.payment_date())
-                    && c.ex_coupon_date().is_none_or(|ex| ex > dates.settlement)
-                {
-                    let val = c.value_with_timing(market, timing)?;
-                    total += val.amount * disc.at(c.payment_date())?;
+                if dates.entitled_coupon(c.payment_date(), c.ex_coupon_date()) {
+                    let (_, adj_rates) = c.observe_sub_rates(market, timing, false)?;
+                    c.add_discounted(
+                        &adj_rates,
+                        c.spread(),
+                        |x| x,
+                        disc.at(c.payment_date())?,
+                        &mut terms,
+                    )?;
                 }
             }
+            let total = T::sum_products(&terms);
             total
                 .all_lanes_finite()
                 .then_some(total)
@@ -1041,6 +1210,9 @@ impl<T: Real> DatedSubPeriodsSwap<T> {
             for f in &fixed_leg {
                 if !f.notional.is_finite()
                     || f.notional < 0.0
+                    || f.period.accrual_start >= f.period.accrual_end
+                    || f.period.reference_start >= f.period.reference_end
+                    || f.period.payment_date <= f.period.accrual_start
                     || !f.period.fraction.is_finite()
                     || f.period.fraction <= 0.0
                     || !f.fixed_rate.all_lanes_finite()
@@ -1126,31 +1298,31 @@ impl<T: Real> DatedSubPeriodsSwap<T> {
             let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
 
             let mut fixed_annuity = T::zero();
-            let mut fixed_cash = T::zero();
+            let mut terms = Vec::new();
             for f in &self.fixed_leg {
                 if dates.entitled(f.period.payment_date) {
                     let df = disc.at(f.period.payment_date)?;
                     let pv01 = df * (f.period.fraction * f.notional);
                     fixed_annuity += pv01;
-                    fixed_cash += f.fixed_rate * pv01;
+                    terms.push((
+                        Wide::from_f64(-f.notional) * f.period.fraction,
+                        [T::one(), f.fixed_rate, df],
+                    ));
                 }
             }
 
+            let fixed_count = terms.len();
+            let fixed_cash = -T::sum_products(&terms);
             let mut floating_annuity = T::zero();
-            let mut float_cash = T::zero();
-            let mut active_coupons: Vec<(&DatedSubPeriodsCoupon<T>, T, Vec<T>)> = Vec::new();
+            let mut active_coupons = Vec::new();
 
             for c in self.floating_leg.coupons() {
-                if dates.entitled(c.payment_date())
-                    && c.ex_coupon_date().is_none_or(|ex| ex > dates.settlement)
-                {
+                if dates.entitled_coupon(c.payment_date(), c.ex_coupon_date()) {
                     let df = disc.at(c.payment_date())?;
                     let pv01 = df * (c.accrual_fraction() * c.notional());
                     floating_annuity += pv01;
-                    let (_, adj_rates) = c.observe_sub_rates(market, timing)?;
-                    let (_, _, amount) =
-                        c.eval_from_sub_rates(&adj_rates, c.gearing(), c.spread())?;
-                    float_cash += amount * df;
+                    let (_, adj_rates) = c.observe_sub_rates(market, timing, false)?;
+                    c.add_discounted(&adj_rates, c.spread(), |x| x, df, &mut terms)?;
                     active_coupons.push((c, df, adj_rates));
                 }
             }
@@ -1160,7 +1332,8 @@ impl<T: Real> DatedSubPeriodsSwap<T> {
             } else {
                 -1.0
             };
-            let npv = (float_cash - fixed_cash) * sign;
+            let float_cash = T::sum_products(&terms[fixed_count..]);
+            let npv = T::sum_products(&terms) * sign;
             let fair_fixed_rate = (fixed_annuity.val() > 0.0).then(|| float_cash / fixed_annuity);
             let fair_spread = if active_coupons.is_empty() || floating_annuity.val() <= 0.0 {
                 None
@@ -1232,172 +1405,73 @@ impl<T: Real> DatedSubPeriodsSwap<T> {
         })
     }
 
+    fn floating_cash<U: Real>(
+        active: &[PricedCoupon<'_, T>],
+        spread: U,
+        lift: impl Fn(T) -> U + Copy,
+    ) -> Result<U, SubPeriodsError> {
+        let mut terms = Vec::new();
+        for (c, df, rates) in active {
+            c.add_discounted(rates, spread, lift, lift(*df), &mut terms)?;
+        }
+        Ok(U::sum_products(&terms))
+    }
+
     /// Solve for the uniform replacement spread $s^*$ across all entitled floating coupons
     /// that prices the swap to zero NPV.
     fn solve_fair_spread(
         &self,
-        active: &[(&DatedSubPeriodsCoupon<T>, T, Vec<T>)],
+        active: &[PricedCoupon<'_, T>],
         fixed_cash: T,
         floating_annuity: T,
     ) -> Result<T, SubPeriodsError> {
-        let all_affine = active.iter().all(|(c, _, _)| {
-            !(c.rate_mode() == SubPeriodsRateMode::Compounded
-                && c.spread_mode() == SubPeriodsSpreadMode::IncludeSpread)
-        });
-        if all_affine {
-            let mut zero_spread_cash = T::zero();
-            for (c, df, adj_rates) in active {
-                let (_, _, amt0) = c.eval_from_sub_rates(adj_rates, c.gearing(), T::zero())?;
-                zero_spread_cash += amt0 * *df;
-            }
+        if active.iter().all(|(c, _, _)| !c.compounds_spread()) {
+            let zero_spread_cash = Self::floating_cash(active, T::zero(), |x| x)?;
             return Ok((fixed_cash - zero_spread_cash) / floating_annuity);
         }
 
         // At least one coupon uses `Compounded` + `IncludeSpread`: solve h(s) = float_cash(s) - fixed_cash = 0.
         let target0 = fixed_cash.val();
-        let mut s_min = f64::NEG_INFINITY;
-        for (c, _, adj_rates) in active {
-            if c.rate_mode() == SubPeriodsRateMode::Compounded
-                && c.spread_mode() == SubPeriodsSpreadMode::IncludeSpread
-            {
-                let g0 = c.gearing().val();
-                for (sp, rj) in c.sub_periods().iter().zip(adj_rates) {
-                    let bound = -1.0 / sp.accrual_fraction - g0 * rj.val();
-                    s_min = s_min.max(bound);
-                }
-            }
-        }
-
-        let scalar_cash = |s: f64| -> Result<f64, SubPeriodsError> {
-            let mut sum = 0.0;
-            for (c, df, adj_rates) in active {
-                let g0 = c.gearing().val();
-                let cpn_amt = match (c.rate_mode(), c.spread_mode()) {
-                    (SubPeriodsRateMode::Averaged, _) => {
-                        let mut w = 0.0;
-                        for (sp, rj) in c.sub_periods().iter().zip(adj_rates) {
-                            w += rj.val() * sp.accrual_fraction;
-                        }
-                        let eff = w / c.sum_sub_accruals;
-                        (g0 * eff + s) * c.accrual * c.notional
-                    }
-                    (SubPeriodsRateMode::Compounded, SubPeriodsSpreadMode::ExcludeSpread) => {
-                        let mut lp = 0.0;
-                        for (sp, rj) in c.sub_periods().iter().zip(adj_rates) {
-                            let x = rj.val() * sp.accrual_fraction;
-                            if !x.is_finite() || x <= -1.0 {
-                                return Err(SubPeriodsError::InvalidValue);
-                            }
-                            lp += x.ln_1p();
-                        }
-                        let eff = lp.exp_m1() / c.accrual;
-                        (g0 * eff + s) * c.accrual * c.notional
-                    }
-                    (SubPeriodsRateMode::Compounded, SubPeriodsSpreadMode::IncludeSpread) => {
-                        let mut lp = 0.0;
-                        for (sp, rj) in c.sub_periods().iter().zip(adj_rates) {
-                            let x = (g0 * rj.val() + s) * sp.accrual_fraction;
-                            if !x.is_finite() || x <= -1.0 {
-                                return Err(SubPeriodsError::InvalidValue);
-                            }
-                            lp += x.ln_1p();
-                        }
-                        // (exp_m1(lp) / accrual) * accrual * notional == exp_m1(lp) * notional
-                        lp.exp_m1() * c.notional
-                    }
-                };
-                sum += cpn_amt * df.val();
-            }
-            let diff = sum - target0;
-            diff.is_finite()
-                .then_some(diff)
-                .ok_or(SubPeriodsError::InvalidValue)
+        let scalar_cash = |s: f64| {
+            let value = Self::floating_cash(active, s, |x| x.val()).ok()? - target0;
+            value.is_finite().then_some(value)
         };
-
-        let mut lo = if s_min.is_finite() {
-            (0.5 * s_min).max(s_min + 1e-6).min(0.0)
+        let (anchor, initial) = if let Some(value) = scalar_cash(0.) {
+            (0., value)
         } else {
-            -0.5
+            // If zero is outside the domain, the largest booked inside
+            // spread is admissible for every positive daily factor.
+            let anchor = active
+                .iter()
+                .filter(|(c, _, _)| c.compounds_spread())
+                .map(|(c, _, _)| c.spread().val())
+                .fold(f64::NEG_INFINITY, f64::max);
+            (
+                anchor,
+                scalar_cash(anchor).ok_or(SubPeriodsError::NoParSpread)?,
+            )
         };
-        if lo <= s_min {
-            lo = s_min + 1e-6 * (1.0 + s_min.abs());
-        }
-        let mut hi = 0.5_f64.max(lo + 0.5);
-        for _ in 0..60 {
-            match scalar_cash(lo) {
-                Ok(v) if v <= 0.0 => break,
-                _ => {
-                    lo = if s_min.is_finite() {
-                        0.5 * (lo + s_min)
-                    } else {
-                        2.0 * lo - 1.0
-                    };
-                }
-            }
-        }
-        for _ in 0..60 {
-            if scalar_cash(hi).is_ok_and(|v| v >= 0.0) {
-                break;
-            }
-            hi = 2.0 * hi + 1.0;
-        }
-        let f_lo = scalar_cash(lo).map_err(|_| SubPeriodsError::NoParSpread)?;
-        let f_hi = scalar_cash(hi).map_err(|_| SubPeriodsError::NoParSpread)?;
-        if f_lo > 0.0 || f_hi < 0.0 {
-            return Err(SubPeriodsError::NoParSpread);
-        }
+        let shift = solve_monotone_spread_brent(
+            initial,
+            -initial.signum(),
+            200,
+            SubPeriodsError::NoParSpread,
+            |x| Ok(scalar_cash(anchor + x)),
+        )?;
+        let root = anchor + shift;
 
-        let root = if f_lo == 0.0 {
-            lo
-        } else if f_hi == 0.0 {
-            hi
-        } else {
-            brent_solve(|s| scalar_cash(s).unwrap_or(f64::NAN), lo, hi, 1e-14, 200)
-                .map_err(|_| SubPeriodsError::NoParSpread)?
-        };
-
-        // Evaluate `T` residual, `T` first derivative, and `f64` second derivative at `root` for IFT lift.
-        let s_t = T::from_f64(root);
-        let mut val_t = T::zero();
-        let mut d1_t = T::zero();
-        let mut d2_0 = 0.0;
-        for (c, df, adj_rates) in active {
-            match (c.rate_mode(), c.spread_mode()) {
-                (SubPeriodsRateMode::Averaged, _)
-                | (SubPeriodsRateMode::Compounded, SubPeriodsSpreadMode::ExcludeSpread) => {
-                    let (_, _, amt) = c.eval_from_sub_rates(adj_rates, c.gearing(), s_t)?;
-                    val_t += amt * *df;
-                    d1_t += *df * (c.accrual * c.notional);
-                }
-                (SubPeriodsRateMode::Compounded, SubPeriodsSpreadMode::IncludeSpread) => {
-                    let mut lp = T::zero();
-                    let mut s1 = T::zero();
-                    let mut s2 = 0.0;
-                    for (sp, &rj) in c.sub_periods().iter().zip(adj_rates) {
-                        let x = (c.gearing() * rj + s_t) * sp.accrual_fraction;
-                        if !x.all_lanes_finite() || x.val() <= -1.0 {
-                            return Err(SubPeriodsError::NoParSpread);
-                        }
-                        lp += x.ln_1p();
-                        let u = T::from_f64(sp.accrual_fraction) / (T::one() + x);
-                        s1 += u;
-                        s2 += u.val() * u.val();
-                    }
-                    let scale = *df * c.notional;
-                    let comp = lp.exp();
-                    val_t += lp.exp_m1() * scale;
-                    d1_t += comp * s1 * scale;
-                    d2_0 += comp.val() * (s1.val() * s1.val() - s2) * scale.val();
-                }
-            }
-        }
-
-        let slope = d1_t.val().abs();
-        if slope == 0.0 {
-            return Err(SubPeriodsError::NoParSpread);
-        }
-        let inv = 1.0 / slope;
-        try_ift_lift_1d(root, |_| (val_t - fixed_cash) * inv, d1_t * inv, d2_0 * inv)
-            .map_err(|_| SubPeriodsError::NoParSpread)
+        let slope = Self::floating_cash(active, Dual::<1>::variable(root, 0), |x| {
+            Dual::from_value(x.val())
+        })?
+        .d[0];
+        let quote = try_ift_lift_1d_fallible(
+            root,
+            slope,
+            |s| Ok(Self::floating_cash(active, s, |x| x)? - fixed_cash),
+            |_| SubPeriodsError::NoParSpread,
+        )?;
+        (quote.all_lanes_finite() && scalar_cash(quote.val()).is_some())
+            .then_some(quote)
+            .ok_or(SubPeriodsError::NoParSpread)
     }
 }

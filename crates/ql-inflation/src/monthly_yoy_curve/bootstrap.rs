@@ -242,18 +242,18 @@ impl MonthlyYoyCalibration {
             return Err(Error::InvalidLadder);
         }
         let pillars: Vec<_> = helpers.iter().map(|h| h.pillar).collect();
-        let anchor = if let Some(s) = &seasonality {
-            let f0 = s.yoy_growth_ratio(terms.base_month, terms.base_month)?;
-            if f0 == 1.0 {
-                terms.base_rate
-            } else {
-                (1.0 + terms.base_rate) / f0 - 1.0
-            }
+        // Par quotes are affine in the raw YoY knots. Solve for levels
+        // directly, without subtracting then restoring the fixed base rate.
+        // A single short pillar can extrapolate past -100% from a
+        // positive base if seeded at zero. Use a flat curve in that case.
+        let anchor = if n == 1
+            && terms.extrapolation == super::MonthlyYoyExtrapolation::Linear
+            && helpers[0].latest > pillars[0]
+        {
+            terms.raw_base_rate(seasonality.as_ref())?
         } else {
-            terms.base_rate
+            0.
         };
-        // The par quotes are affine in the raw YoY knots even under multiplicative
-        // YoY seasonality `(1 + r) * f(m) - 1`.
         let mut rhs = DVector::zeros(n);
         let mut jac = DMatrix::zeros(n, n);
         for col in 0..n {
@@ -273,15 +273,12 @@ impl MonthlyYoyCalibration {
                 let q = h.implied_quote(&c, m)?;
                 jac[(i, col)] = q.d[0];
                 if col == 0 {
-                    rhs[i] = h.quote - q.val;
+                    rhs[i] = h.quote - (-anchor).mul_add(q.d[0], q.val);
                 }
             }
         }
         let lu = crate::quote_lu(jac).ok_or(Error::InvalidLadder)?;
-        let rates = lu
-            .solve(&rhs)
-            .ok_or(Error::InvalidLadder)?
-            .add_scalar(anchor);
+        let rates = lu.solve(&rhs).ok_or(Error::InvalidLadder)?;
         let inv = lu.try_inverse().ok_or(Error::InvalidLadder)?;
         let curve =
             MonthlyYoyCurve::new_with_seasonality(terms, &pillars, rates.as_slice(), seasonality)?;
@@ -341,17 +338,14 @@ pub fn bootstrap_monthly_yoy_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
             dates,
             forecast_cpi: forecast_cpi.map(|_| &scalar_cpi as &dyn Fn(Date) -> Result<f64, Error>),
         };
-        let mut cal = None;
-        let _ = TapeScope::rollback_on_err(|| -> Result<(), ()> {
-            cal = Some(MonthlyYoyCalibration::fit_with_seasonality(
+        let cal = TapeScope::probe(|| {
+            MonthlyYoyCalibration::fit_with_seasonality(
                 terms,
                 &scalar_market,
                 &scalar_helpers,
                 seasonality,
-            ));
-            Err(())
-        });
-        let cal = cal.expect("primal YoY fit executed")?;
+            )
+        })?;
         let pillars = &cal.curve.dates()[1..];
         crate::lift_multivariate_ift_knots(
             &cal.curve.rates()[1..],

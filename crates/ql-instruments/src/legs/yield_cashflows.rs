@@ -47,36 +47,48 @@ impl<T: Real> YieldCashflow<T> {
         }
         Ok(())
     }
+}
 
-    pub(crate) fn is_ex_coupon(&self, settlement: Date) -> bool {
+/// Yield timing for an ordered, validated cashflow leg.
+impl<T> YieldCashflow<T> {
+    /// Whether settlement is on or after the coupon's ex-date. Payment-date
+    /// entitlement is checked separately.
+    pub fn is_ex_coupon(&self, settlement: Date) -> bool {
         self.coupon
             .and_then(|c| c.ex_coupon_date)
             .is_some_and(|d| d <= settlement)
     }
-}
 
-fn step_time<T>(flow: &YieldCashflow<T>, dc: &DayCounter, last: Date, origin: Date) -> f64 {
-    if let Some(c) = flow.coupon {
-        let fraction =
-            |from, to| dc.year_fraction(from, to, Some(c.reference_start), Some(c.reference_end));
-        if last != c.accrual_start {
-            // For non-additive counters the remaining coupon time is the
-            // whole coupon period less the portion elapsed, not yearFraction(last,pay).
-            return fraction(c.accrual_start, flow.payment_date) - fraction(c.accrual_start, last);
+    /// Discount time since the preceding remaining payment, or the NPV
+    /// date `origin` for the first step. Tied payments share a discount factor.
+    pub fn step_time(&self, dc: &DayCounter, last: Date, origin: Date) -> f64 {
+        if last == self.payment_date {
+            return 0.;
         }
-        return fraction(last, flow.payment_date);
+        if let Some(c) = self.coupon {
+            let fraction = |from, to| {
+                dc.year_fraction(from, to, Some(c.reference_start), Some(c.reference_end))
+            };
+            if last != c.accrual_start {
+                // For non-additive counters the remaining coupon time is the
+                // whole coupon period less the portion elapsed, not yearFraction(last,pay).
+                return fraction(c.accrual_start, self.payment_date)
+                    - fraction(c.accrual_start, last);
+            }
+            return fraction(last, self.payment_date);
+        }
+        let reference = if last == origin {
+            self.payment_date.add_months(-12, false)
+        } else {
+            last
+        };
+        dc.year_fraction(
+            last,
+            self.payment_date,
+            Some(reference),
+            Some(self.payment_date),
+        )
     }
-    let reference = if last == origin {
-        flow.payment_date.add_months(-12, false)
-    } else {
-        last
-    };
-    dc.year_fraction(
-        last,
-        flow.payment_date,
-        Some(reference),
-        Some(flow.payment_date),
-    )
 }
 
 /// Tied payments have no discount step. An ex-coupon payment has no amount,
@@ -129,7 +141,7 @@ pub(crate) fn for_each_yield_step<T: Real>(
             } else {
                 yield_rate
             };
-            Some((rate, step_time(flow, dc, last, npv_date)))
+            Some((rate, flow.step_time(dc, last, npv_date)))
         };
         visit(
             step,

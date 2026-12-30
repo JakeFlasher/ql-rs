@@ -2,20 +2,22 @@ use ql_ad::{IftSystemSensitivity, Real, TapeScope, TapeVar};
 use ql_curves::{DiscountedIrsMultiHelper, IrsSwapInstrument, MultiCurveSystem};
 use ql_time::{Date, DayCounter, Frequency};
 use ql_xva::{
-    BermudanSettlement, CamAmcBasisKind, CamAmcBermudanSwaption, CamBermudanSwaption,
-    CamConstNotionalXccyFixedFloat, CamFxForward, CamPathGenerator, CamVanillaSwap, CgXvaConfig,
-    CgXvaEngine, CgXvaGradientBundle, CgXvaHazardCurveSpec, CgXvaMarketInputs, CgXvaParPullback,
-    CgXvaTradeSpec, CgXvaZeroCurveSpec, XccyLegKind, try_compute_cg_xva_aad_greeks,
-    try_compute_cg_xva_checkpointed_aad_greeks,
-    try_compute_cg_xva_checkpointed_aad_greeks_with_ift, try_evaluate_cg_xva,
-    try_evaluate_cg_xva_with_frozen_policy, try_fit_frozen_bermudan_policy,
+    BermudanSettlement, CamAmcBasisKind, CamAmcBermudanSwaption, CamAmcCubeError,
+    CamBermudanSwaption, CamConstNotionalXccyFixedFloat, CamFxForward, CamPathGenerator,
+    CamVanillaSwap, CgXvaConfig, CgXvaEngine, CgXvaGradientBundle, CgXvaHazardCurveSpec,
+    CgXvaMarketInputs, CgXvaParPullback, CgXvaTradeSpec, CgXvaZeroCurveSpec, MvaDimMode,
+    XccyLegKind, try_compute_cg_xva_aad_greeks, try_compute_cg_xva_checkpointed_aad_greeks,
+    try_compute_cg_xva_checkpointed_aad_greeks_with_ift,
+    try_compute_cg_xva_enhanced_simd_aad_greeks, try_compute_cg_xva_simd_aad_greeks,
+    try_evaluate_cg_xva, try_evaluate_cg_xva_with_frozen_policy, try_fit_frozen_bermudan_policy,
+    try_pullback_cg_xva_gradients_to_par_quotes,
 };
 
 fn assert_close(actual: f64, expected: f64, rel_tol: f64, abs_tol: f64, label: &str) {
     let diff = (actual - expected).abs();
     let bound = abs_tol.max(rel_tol * expected.abs().max(actual.abs()));
     assert!(
-        diff <= bound,
+        diff.is_finite() && diff <= bound,
         "{label}: actual={actual:.15e}, expected={expected:.15e}, diff={diff:.3e}, bound={bound:.3e}"
     );
 }
@@ -1053,6 +1055,356 @@ fn test4_zero_to_par_dv01_invariance_via_ift_system_sensitivity_vjp() {
     );
 }
 
+#[test]
+fn frozen_bermudan_replay_requires_the_original_contract_grid_and_stream() {
+    let m = usd_eur_market(None);
+    let cfg = CgXvaConfig::default().with_paths(16).with_seed(42);
+    let dates = [0.5];
+    let berm = CamBermudanSwaption::new(
+        0,
+        1e6,
+        0.035,
+        vec![1., 2.],
+        vec![2., 3., 4.],
+        vec![1.; 3],
+        true,
+        BermudanSettlement::Physical,
+    );
+    // A zero-value leg still inserts resets before exercise in the simulation grid.
+    let extra = CamVanillaSwap {
+        ccy_idx: 0,
+        notional: 0.,
+        fixed_rate: 0.035,
+        start_time: 0.,
+        payment_times: vec![0.125, 0.25, 0.375, 0.5],
+        accruals: vec![0.125; 4],
+        is_payer: true,
+    };
+    let trades = [
+        CgXvaTradeSpec::BermudanSwaption(berm.clone()),
+        CgXvaTradeSpec::VanillaSwap(extra.clone()),
+    ];
+    let policy = try_fit_frozen_bermudan_policy(&cfg, &m, &trades, &dates).unwrap();
+    let replay = |c: &CgXvaConfig, book: &[CgXvaTradeSpec]| {
+        try_evaluate_cg_xva_with_frozen_policy(c, &m, book, &dates, &policy)
+    };
+    let initial = replay(&cfg, &trades).unwrap();
+    assert!(initial.t0_mtm > 0.);
+    assert_eq!(
+        initial,
+        try_evaluate_cg_xva(&cfg, &m, &trades, &dates).unwrap()
+    );
+
+    let reject = |c: &CgXvaConfig, book: &[CgXvaTradeSpec]| {
+        assert!(matches!(
+            replay(c, book),
+            Err(CamAmcCubeError::InvalidConfiguration(_))
+        ));
+    };
+    reject(&cfg, &trades[..1]);
+    let mut changed = trades.clone();
+    let mut shifted = extra.clone();
+    shifted.payment_times[0] = 0.12;
+    changed[1] = CgXvaTradeSpec::VanillaSwap(shifted);
+    reject(&cfg, &changed);
+    for amended in [
+        CamBermudanSwaption {
+            notional: 0.,
+            ..berm.clone()
+        },
+        CamBermudanSwaption {
+            is_payer: false,
+            ..berm.clone()
+        },
+        CamBermudanSwaption {
+            fixed_rate: 0.03,
+            ..berm.clone()
+        },
+        CamBermudanSwaption {
+            accruals: vec![0.99, 1., 1.],
+            ..berm.clone()
+        },
+    ] {
+        changed = trades.clone();
+        changed[0] = CgXvaTradeSpec::BermudanSwaption(amended);
+        reject(&cfg, &changed);
+    }
+    reject(&cfg.clone().with_seed(43), &trades);
+    reject(
+        &cfg.clone().with_path_generator(CamPathGenerator::SobolQmc),
+        &trades,
+    );
+    let mut bumped = m.clone();
+    bumped.zero_curves[0].zero_rates[1] += 1e-4;
+    let repriced =
+        try_evaluate_cg_xva_with_frozen_policy(&cfg, &bumped, &trades, &dates, &policy).unwrap();
+    assert_ne!(initial.t0_mtm, repriced.t0_mtm);
+}
+
+#[test]
+fn conditional_dim_discards_failed_ridge_trials_on_the_aad_tape() {
+    // Collinear factors make the first pivot test fail at the minimum ridge.
+    let mut m = usd_eur_market(None);
+    for curve in &mut m.zero_curves {
+        curve.zero_rates.fill(0.04);
+    }
+    m.ir_vols.fill(0.011);
+    m.ir_reversions.fill(0.05);
+    m.fx_spots[0] = 1.;
+    m.fx_vols[0] = 0.;
+    m.correlation = vec![vec![1., 1., 0.], vec![1., 1., 0.], vec![0., 0., 1.]];
+    let trades = [CgXvaTradeSpec::VanillaSwap(CamVanillaSwap {
+        ccy_idx: 0,
+        notional: 1e6,
+        fixed_rate: 0.035,
+        start_time: 0.,
+        payment_times: vec![1., 2., 3.],
+        accruals: vec![1.; 3],
+        is_payer: true,
+    })];
+    let price = |ridge_lambda| {
+        let cfg = CgXvaConfig::default()
+            .with_paths(32)
+            .with_seed(0)
+            .with_dim_mode(ql_xva::MvaDimMode::ConditionalRegression {
+                regression_degree: 7,
+                basis_kind: CamAmcBasisKind::Monomial,
+                ridge_lambda,
+            });
+        try_compute_cg_xva_aad_greeks(&cfg, &m, &trades, &[0.5]).unwrap()
+    };
+    let retry = price(1e-12);
+    let direct = price(1e-10);
+    assert_eq!(retry.valuation, direct.valuation);
+    assert_eq!(retry.total_xva_gradients, direct.total_xva_gradients);
+    assert_eq!(retry.tape_ops, direct.tape_ops);
+}
+
+#[test]
+fn finite_discount_pillar_pullbacks_survive_extreme_rates() {
+    let mut m = usd_eur_market(None);
+    let cfg = CgXvaConfig::default().with_paths(4);
+    let mut g =
+        try_compute_cg_xva_checkpointed_aad_greeks(&cfg, &m, &analytical_multiccy_trades(), &[0.])
+            .unwrap()
+            .t0_mtm_gradients;
+    let mut eye = [0.; 64];
+    for i in 0..8 {
+        eye[i * 9] = 1.;
+    }
+    let ift = IftSystemSensitivity::from_matrices(&eye, 8, 8, &eye, 8);
+    let pb = CgXvaParPullback::discount_factors(&ift);
+    // dD/dz = -t D. The two identity Jacobians in the IFT add a minus sign.
+    m.zero_curves[0].zero_rates[..3].copy_from_slice(&[1440., -720., 500.]);
+    g.d_zero_rates[0][..3].copy_from_slice(&[0.5 * (-720_f64).exp(), 700_f64.exp(), 0.]);
+    let q = try_pullback_cg_xva_gradients_to_par_quotes(&g, &m, pb).unwrap();
+    assert_close(q[0], 1., 1e-10, 0., "subnormal discount");
+    assert_close(q[1], (-20_f64).exp(), 1e-14, 0., "subnormal reciprocal");
+    assert_eq!(q[2], 0.);
+    g.d_zero_rates[0][2] = 1.;
+    assert!(matches!(
+        try_pullback_cg_xva_gradients_to_par_quotes(&g, &m, pb),
+        Err(CamAmcCubeError::NonFiniteValue(_))
+    ));
+}
+
+#[test]
+fn small_default_masses_preserve_cva_dva_and_vegas() {
+    let mut market = usd_eur_market(None);
+    market.cpty_hazard.hazard_rates = vec![1e-20, 3e-20, 4e-20];
+    market.own_hazard.hazard_rates.fill(2e-20);
+    let cfg = CgXvaConfig::default().with_paths(17).with_seed(42);
+    let ts = [0.5, 1.5, 2.];
+    let trades = analytical_multiccy_trades();
+    let value = |m: &CgXvaMarketInputs| try_evaluate_cg_xva(&cfg, m, &trades, &ts).unwrap();
+    let cva =
+        |epe: &[f64]| market.lgd_counterparty * (0.5 * epe[0] + 2. * epe[1] + 1.5 * epe[2]) * 1e-20;
+    let v = value(&market);
+    let expected_cva = cva(&v.discounted_epe);
+    let expected_dva = market.lgd_own
+        * (v.discounted_ene[0] + 2. * v.discounted_ene[1] + v.discounted_ene[2])
+        * 1e-20;
+    let bump = |h| {
+        let mut m = market.clone();
+        m.ir_vols[0] += h;
+        cva(&value(&m).discounted_epe)
+    };
+    let vega = (bump(1e-6) - bump(-1e-6)) / 2e-6;
+    assert!(expected_cva > 0. && expected_dva > 0. && vega != 0.);
+    let mono = try_compute_cg_xva_aad_greeks(&cfg, &market, &trades, &ts).unwrap();
+    let ck = try_compute_cg_xva_checkpointed_aad_greeks(&cfg, &market, &trades, &ts).unwrap();
+    let simd = try_compute_cg_xva_simd_aad_greeks(&cfg, &market, &trades, &ts).unwrap();
+    let enhanced = try_compute_cg_xva_enhanced_simd_aad_greeks(
+        &cfg,
+        &market,
+        &Default::default(),
+        &Default::default(),
+        &trades,
+        &ts,
+        None,
+    )
+    .unwrap();
+    for (c, d, g) in [
+        (mono.valuation.cva, mono.valuation.dva, mono.cva_gradients),
+        (ck.valuation.cva, ck.valuation.dva, ck.cva_gradients),
+        (simd.valuation.cva, simd.valuation.dva, simd.cva_gradients),
+        (
+            enhanced.valuation.cva,
+            enhanced.valuation.dva,
+            enhanced.cva_gradients.ext.base,
+        ),
+    ] {
+        assert_close(c, expected_cva, 1e-13, 0., "CVA");
+        assert_close(d, expected_dva, 1e-13, 0., "DVA");
+        assert_close(g.d_ir_vols[0], vega, 1e-7, 0., "CVA IR vega");
+    }
+}
+
+#[test]
+fn dim_and_multicurrency_risks_scale_with_notional() {
+    let m = usd_eur_market(None);
+    let ts = [0.25, 0.5, 1., 1.5, 2.];
+    for mode in [
+        MvaDimMode::UnconditionalGaussian,
+        MvaDimMode::conditional_regression(),
+    ] {
+        let cfg = CgXvaConfig::default()
+            .with_paths(33)
+            .with_seed(42)
+            .with_dim_mode(mode);
+        let trades = |n| {
+            [CgXvaTradeSpec::FxForward(CamFxForward::from_strike(
+                1, n, 1.11, 2., true,
+            ))]
+        };
+        let base = try_compute_cg_xva_aad_greeks(&cfg, &m, &trades(1.), &ts).unwrap();
+        assert!(base.valuation.mva > 0.);
+        for n in [1e-180, 1e160] {
+            let tr = trades(n);
+            let mono = try_compute_cg_xva_aad_greeks(&cfg, &m, &tr, &ts).unwrap();
+            let ck = try_compute_cg_xva_checkpointed_aad_greeks(&cfg, &m, &tr, &ts).unwrap();
+            let simd = try_compute_cg_xva_simd_aad_greeks(&cfg, &m, &tr, &ts).unwrap();
+            let enhanced = try_compute_cg_xva_enhanced_simd_aad_greeks(
+                &cfg,
+                &m,
+                &Default::default(),
+                &Default::default(),
+                &tr,
+                &ts,
+                None,
+            )
+            .unwrap();
+            for (mva, g) in [
+                (mono.valuation.mva, mono.total_xva_gradients),
+                (ck.valuation.mva, ck.total_xva_gradients),
+                (simd.valuation.mva, simd.total_xva_gradients),
+                (
+                    enhanced.valuation.mva,
+                    enhanced.total_xva_gradients.ext.base,
+                ),
+            ] {
+                let expected = &base.total_xva_gradients;
+                assert_close(mva / n, base.valuation.mva, 1e-11, 0., "MVA");
+                assert_close(
+                    g.d_ir_vols[0] / n,
+                    expected.d_ir_vols[0],
+                    1e-10,
+                    0.,
+                    "USD vega",
+                );
+                assert_close(
+                    g.d_ir_vols[1] / n,
+                    expected.d_ir_vols[1],
+                    1e-10,
+                    0.,
+                    "EUR vega",
+                );
+                assert_close(
+                    g.d_fx_vols[0] / n,
+                    expected.d_fx_vols[0],
+                    1e-10,
+                    0.,
+                    "FX vega",
+                );
+                assert_close(
+                    g.d_fx_spots[0] / n,
+                    expected.d_fx_spots[0],
+                    1e-10,
+                    0.,
+                    "FX delta",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn discounted_exposure_averages_do_not_overflow_and_invalid_marks_are_rejected() {
+    let mut m = usd_eur_market(None);
+    let cfg = CgXvaConfig::default().with_paths(16);
+    let run = |m: &CgXvaMarketInputs, is_payer, notional, fixed_rate, t, offset| {
+        let make = |is_payer| {
+            CgXvaTradeSpec::VanillaSwap(CamVanillaSwap {
+                ccy_idx: 0,
+                notional,
+                fixed_rate,
+                start_time: 0.,
+                payment_times: vec![1.],
+                accruals: vec![1.],
+                is_payer,
+            })
+        };
+        let mut trades = vec![make(is_payer)];
+        if offset {
+            trades.push(make(!is_payer));
+        }
+        [
+            try_evaluate_cg_xva(&cfg, m, &trades, &[t]),
+            try_compute_cg_xva_aad_greeks(&cfg, m, &trades, &[t]).map(|r| r.valuation),
+            try_compute_cg_xva_checkpointed_aad_greeks(&cfg, m, &trades, &[t]).map(|r| r.valuation),
+            try_compute_cg_xva_simd_aad_greeks(&cfg, m, &trades, &[t]).map(|r| r.valuation),
+        ]
+    };
+    m.zero_curves[0].zero_rates.fill(1.);
+    let amount = 1e308 * (1. - (-1_f64).exp());
+    for payer in [true, false] {
+        for v in run(&m, payer, 1e308, 0., 0., false) {
+            let v = v.unwrap();
+            let sign = if payer { 1. } else { -1. };
+            assert_close(v.t0_mtm, sign * amount, 1e-14, 0., "t=0 swap");
+            assert_close(
+                v.discounted_epe[0],
+                if payer { amount } else { 0. },
+                1e-14,
+                0.,
+                "EPE",
+            );
+            assert_close(
+                v.discounted_ene[0],
+                if payer { 0. } else { amount },
+                1e-14,
+                0.,
+                "ENE",
+            );
+        }
+    }
+    // The discounted t=0 mark fits but the undiscounted settlement does
+    // not, even for an offset pair. A NaN variance must not turn into zero IM.
+    for offset in [false, true] {
+        for v in run(&m, true, 1e308, 4., 1., offset) {
+            assert!(matches!(v, Err(CamAmcCubeError::NonFiniteValue(_))));
+        }
+    }
+    m.zero_curves[0].zero_rates.fill(-1000.);
+    let _guard = TapeScope::guard();
+    let _anchor = TapeScope::with_active(|t| t.input(1.));
+    let before = TapeScope::with_active(|t| (t.ops.len(), t.mark()));
+    for v in run(&m, true, 1e6, 0., 0., false) {
+        assert!(matches!(v, Err(CamAmcCubeError::NonFiniteValue(_))));
+    }
+    assert_eq!(before, TapeScope::with_active(|t| (t.ops.len(), t.mark())));
+}
+
 // ---------------------------------------------------------------------------
 // Acceptance Test 5: TapeScope::rollback_on_err Zero-Leak Check
 // ---------------------------------------------------------------------------
@@ -1418,5 +1770,139 @@ fn test6_checkpointed_mva_mean_pullback_near_zero_and_flat_vol_parity() {
             1e-12,
             &format!("{tag} TotalXVA"),
         );
+    }
+}
+
+#[test]
+fn opposing_swaps_leave_the_single_trade_price_and_aad_in_every_order() {
+    let market = usd_eur_market(None);
+    let times = [0., 0.5, 1., 1.5, 2., 2.5, 3., 4.];
+    let cfg = CgXvaConfig::default().with_paths(17).with_seed(42);
+    let swap = |n, payer| {
+        CgXvaTradeSpec::VanillaSwap(CamVanillaSwap {
+            ccy_idx: 0,
+            notional: n,
+            fixed_rate: 0.035,
+            start_time: 0.,
+            payment_times: vec![1., 2., 3., 4.],
+            accruals: vec![1.; 4],
+            is_payer: payer,
+        })
+    };
+    let direct =
+        try_compute_cg_xva_checkpointed_aad_greeks(&cfg, &market, &[swap(1., true)], &times)
+            .unwrap();
+    assert!(direct.valuation.cva > 0. && direct.valuation.mva > 0.);
+    for legs in [
+        [swap(1e17, true), swap(1., true), swap(1e17, false)],
+        [swap(1e17, true), swap(1e17, false), swap(1., true)],
+        [swap(1., true), swap(1e17, true), swap(-1e17, true)],
+    ] {
+        let mono = try_compute_cg_xva_aad_greeks(&cfg, &market, &legs, &times).unwrap();
+        let chk = try_compute_cg_xva_checkpointed_aad_greeks(&cfg, &market, &legs, &times).unwrap();
+        let simd = try_compute_cg_xva_simd_aad_greeks(&cfg, &market, &legs, &times).unwrap();
+        for (price, cvag, totalg) in [
+            (
+                &mono.valuation,
+                &mono.cva_gradients,
+                &mono.total_xva_gradients,
+            ),
+            (&chk.valuation, &chk.cva_gradients, &chk.total_xva_gradients),
+            (
+                &simd.valuation,
+                &simd.cva_gradients,
+                &simd.total_xva_gradients,
+            ),
+        ] {
+            assert_eq!(price, &direct.valuation);
+            assert_gradient_bundles_close(
+                cvag,
+                &direct.cva_gradients,
+                1e-11,
+                1e-14,
+                "residual CVA risk",
+            );
+            assert_gradient_bundles_close(
+                totalg,
+                &direct.total_xva_gradients,
+                1e-11,
+                1e-14,
+                "residual total risk",
+            );
+        }
+    }
+
+    let mut mismatch = [swap(1., true), swap(1., false)];
+    if let CgXvaTradeSpec::VanillaSwap(v) = &mut mismatch[1] {
+        v.ccy_idx = 1;
+    }
+    // A common direction-free lookup key is insufficient for cancellation.
+    assert!(
+        try_evaluate_cg_xva(&cfg, &market, &mismatch, &times)
+            .unwrap()
+            .t0_mtm
+            .abs()
+            > 1e-3
+    );
+}
+
+#[test]
+fn single_coupon_retains_signed_reset_and_cash_below_discount_precision() {
+    use ql_xva::{CgXvaBaseNettingCache, CgXvaEnhancedOptions, CgXvaMarketExtensions};
+    let mut m = usd_eur_market(None);
+    m.ir_vols.fill(0.);
+    m.fx_vols.fill(0.);
+    let cfg = CgXvaConfig::default().with_paths(9);
+    let times = [0., 0.25, 1.];
+    for r in [1e-20_f64, -1e-20, 1e-8, -1e-7] {
+        m.zero_curves[0].zero_rates.fill(r);
+        let x = 1e20;
+        let tr = [CgXvaTradeSpec::VanillaSwap(CamVanillaSwap {
+            ccy_idx: 0,
+            notional: x,
+            fixed_rate: 0.,
+            start_time: 0.,
+            payment_times: vec![1.],
+            accruals: vec![1.],
+            is_payer: true,
+        })];
+        let expected = -x * (-r).exp_m1();
+        let mono = try_compute_cg_xva_aad_greeks(&cfg, &m, &tr, &times).unwrap();
+        let chk = try_compute_cg_xva_checkpointed_aad_greeks(&cfg, &m, &tr, &times).unwrap();
+        let simd = try_compute_cg_xva_simd_aad_greeks(&cfg, &m, &tr, &times).unwrap();
+        for v in [&mono.valuation, &chk.valuation, &simd.valuation] {
+            assert_close(v.t0_mtm, expected, 1e-13, 0., "initial mark");
+            for i in [0, 1] {
+                assert_close(
+                    v.discounted_epe[i] - v.discounted_ene[i],
+                    expected,
+                    1e-13,
+                    0.,
+                    "live mark",
+                );
+            }
+            assert_eq!(v.discounted_epe[2] + v.discounted_ene[2], 0.);
+        }
+        for g in [&chk.t0_mtm_gradients, &simd.t0_mtm_gradients] {
+            assert_close(
+                g.d_zero_rates[0][1],
+                x * (-r).exp(),
+                1e-13,
+                0.,
+                "discounted coupon delta",
+            );
+        }
+        let cache = CgXvaBaseNettingCache::try_build(
+            &cfg,
+            &m,
+            &CgXvaMarketExtensions::default(),
+            &CgXvaEnhancedOptions::default(),
+            &tr,
+            &times,
+        )
+        .unwrap();
+        for &amount in &cache.cf_base()[2 * cfg.n_paths..] {
+            assert_close(amount, x * r.exp_m1(), 1e-13, 0., "realized coupon");
+        }
     }
 }

@@ -1,7 +1,7 @@
 use nalgebra::{DMatrix, DVector};
 use ql_ad::{Real, TapeGuard, TapeScope, TapeVar};
 use ql_curves::YieldTermStructure;
-use ql_math::{brent_solve, ou_moments::decay_ratio};
+use ql_math::{ou_moments::decay_ratio, try_brent_solve};
 use ql_time::Date;
 use thiserror::Error;
 
@@ -45,317 +45,171 @@ pub struct JarrowLandoTurnbullRatingMigrationReport<T: Real = f64> {
     pub default_only_cva: T,
     pub rating_migration_adjusted_crcva: T,
 }
-pub(crate) fn matmul_fixed<T: Real, const N: usize>(
-    a: &[[T; N]; N],
-    b: &[[T; N]; N],
-) -> [[T; N]; N] {
-    std::array::from_fn(|i| {
-        std::array::from_fn(|j| (0..N).fold(T::zero(), |sum, k| sum + a[i][k] * b[k][j]))
-    })
-}
-fn solve_linear_flat<T: Real>(a: &mut [T], b: &mut [T], m: usize) -> bool {
+fn mat_mul_flat<T: Real>(a: &[T], b: &[T], out: &mut [T], m: usize) {
+    out.fill(T::zero());
     for i in 0..m {
-        let mut p = i;
-        let mut max_abs = a[i * m + i].val().abs();
-        for r in (i + 1)..m {
-            let cand = a[r * m + i].val().abs();
-            if cand > max_abs {
-                max_abs = cand;
-                p = r;
+        for k in 0..m {
+            let aik = a[i * m + k];
+            for j in 0..m {
+                out[i * m + j] += aik * b[k * m + j];
             }
         }
-        if !max_abs.is_finite() || max_abs == 0.0 || !(1.0 / max_abs).is_finite() {
-            return false;
+    }
+}
+
+// A constant zero leaves ratings disconnected even when the other input
+// is active. Two active zeros can still carry a mixed derivative.
+fn migration_intensity<T: Real>(rate: T, premium: T) -> T {
+    if rate.same_value_and_risk(&T::zero()) || premium.same_value_and_risk(&T::zero()) {
+        T::zero()
+    } else {
+        rate * premium
+    }
+}
+
+// Premium multipliers scale each row's off-diagonal intensities. Rebuild
+// the diagonal from those quotes, with default in the last state.
+fn migration_generator<T: Real>(
+    rows: &[impl AsRef<[T]>],
+    premia: &[T],
+    out: &mut [T],
+) -> Result<(), &'static str> {
+    let n = rows.len() - 1;
+    for (i, (row, dst)) in rows.iter().zip(out.chunks_exact_mut(n + 1)).enumerate() {
+        let row = row.as_ref();
+        if row.iter().any(|x| !x.all_lanes_finite())
+            || row[i].val() > 0.
+            || row.iter().enumerate().any(|(j, x)| i != j && x.val() < 0.)
+        {
+            return Err("invalid migration generator");
         }
-        if p != i {
-            for c in 0..m {
-                a.swap(i * m + c, p * m + c);
-                b.swap(i * m + c, p * m + c);
+        let scale = row.iter().map(|x| x.val().abs()).fold(0., f64::max);
+        if (i == n && (scale > 0. || row.iter().any(Real::has_nonzero_derivative_lanes)))
+            || (scale > 0.
+                && row.iter().map(|x| x.val() / scale).sum::<f64>().abs() > 64. * f64::EPSILON)
+        {
+            return Err("migration generator must be conservative with absorbing default");
+        }
+        if i < n {
+            let pi = premia[i];
+            if !pi.all_lanes_finite() || pi.val() < 0. {
+                return Err("invalid migration risk premium");
             }
-        }
-        let d = a[i * m + i];
-        if !d.val().is_finite() || d.val() == 0.0 {
-            return false;
-        }
-        for c in i..m {
-            a[i * m + c] /= d;
-        }
-        for c in 0..m {
-            b[i * m + c] /= d;
-        }
-        for r in 0..m {
-            if r != i {
-                let f = a[r * m + i];
-                for c in i..m {
-                    let piv = a[i * m + c];
-                    a[r * m + c] -= f * piv;
+            let mut total = T::zero();
+            for j in 0..=n {
+                if i != j {
+                    dst[j] = migration_intensity(row[j], pi);
+                    total += dst[j];
                 }
-                for c in 0..m {
-                    let piv = b[i * m + c];
-                    b[r * m + c] -= f * piv;
-                }
             }
-        }
-    }
-    true
-}
-
-/// Norm-adaptive scaling-and-squaring `[6/6]` Padé matrix exponential `exp(Q * t)`
-/// into flat row-major `out` (`m * m`), using scratch `work` of length `>= 6 * m * m`.
-///
-/// Chooses `s >= 4` so `||Q * t / 2^s||_infinity <= 1/2`, preserving machine-precision
-/// accuracy and row-sum stochasticity across arbitrary horizons without panicking on
-/// degenerate or non-finite pivots.
-fn pade66_expm_into<T: Real>(q: &[T], m: usize, t: T, out: &mut [T], work: &mut [T]) -> bool {
-    let len = m * m;
-    debug_assert_eq!(q.len(), len);
-    debug_assert_eq!(out.len(), len);
-    debug_assert!(work.len() >= 6 * len);
-
-    let max_q = q.iter().map(|x| x.val().abs()).fold(0.0_f64, |acc, v| {
-        if acc.is_nan() || v.is_nan() {
-            f64::NAN
-        } else {
-            acc.max(v)
-        }
-    });
-    if !max_q.is_finite() || !t.val().is_finite() {
-        out.fill(T::from_f64(f64::NAN));
-        return false;
-    }
-    let norm_scaled = if max_q == 0.0 {
-        0.0
-    } else {
-        (0..m)
-            .map(|i| {
-                q[i * m..(i + 1) * m]
-                    .iter()
-                    .map(|x| x.val().abs() / max_q)
-                    .sum::<f64>()
-            })
-            .fold(0.0_f64, f64::max)
-    };
-    // Keep the established four squarings in the ordinary domain; the [6/6]
-    // Padé approximation is evaluated only within ||A||_infinity <= 1/2.
-    let squarings = if max_q == 0.0 || t.val() == 0.0 {
-        4
-    } else {
-        (max_q.log2() + norm_scaled.log2() + t.val().abs().log2() + 1.0)
-            .ceil()
-            .max(4.0) as i32
-    };
-
-    let (a, rest) = work.split_at_mut(len);
-    let (a2, rest) = rest.split_at_mut(len);
-    let (a4, rest) = rest.split_at_mut(len);
-    let (a6, rest) = rest.split_at_mut(len);
-    let (vm, vp) = rest.split_at_mut(len);
-    let vp = &mut vp[..len];
-
-    if squarings <= 1022 && t.val().abs() / 2.0_f64.powi(squarings) >= f64::MIN_POSITIVE {
-        let scale = t / T::from_f64(2.0_f64.powi(squarings));
-        for k in 0..len {
-            a[k] = q[k] * scale;
-        }
-    } else {
-        let q_shift = squarings.min(max_q.log2().max(0.0) as i32);
-        let down = |mut x: T, mut shift: i32| {
-            while shift > 0 {
-                let part = shift.min(1022);
-                x = x / 2.0_f64.powi(part);
-                shift -= part;
+            if !total.all_lanes_finite() {
+                return Err("unrepresentable risk-neutral generator");
             }
-            x
-        };
-        let time = down(t, squarings - q_shift);
-        for k in 0..len {
-            a[k] = down(q[k], q_shift) * time;
+            dst[i] = -total;
         }
     }
-
-    mat_mul_flat(a, a, a2, m);
-    mat_mul_flat(a2, a2, a4, m);
-    mat_mul_flat(a4, a2, a6, m);
-
-    let c0 = T::one();
-    let c1 = T::from_f64(0.5);
-    let c2 = T::from_f64(5.0 / 44.0);
-    let c3 = T::from_f64(1.0 / 66.0);
-    let c4 = T::from_f64(1.0 / 792.0);
-    let c5 = T::from_f64(1.0 / 15840.0);
-    let c6 = T::from_f64(1.0 / 665280.0);
-
-    for i in 0..m {
-        for j in 0..m {
-            let idx = i * m + j;
-            let id = if i == j { T::one() } else { T::zero() };
-            vp[idx] = c1 * id + c3 * a2[idx] + c5 * a4[idx];
-        }
-    }
-    mat_mul_flat(a, vp, out, m);
-
-    for i in 0..m {
-        for j in 0..m {
-            let idx = i * m + j;
-            let id = if i == j { T::one() } else { T::zero() };
-            let v = c0 * id + c2 * a2[idx] + c4 * a4[idx] + c6 * a6[idx];
-            let u = out[idx];
-            vm[idx] = v - u;
-            vp[idx] = v + u;
-        }
-    }
-
-    if !solve_linear_flat(vm, vp, m) {
-        out.fill(T::from_f64(f64::NAN));
-        return false;
-    }
-
-    out.copy_from_slice(vp);
-    for _ in 0..squarings {
-        mat_mul_flat(out, out, a, m);
-        out.copy_from_slice(a);
-    }
-    true
+    Ok(())
 }
 
-fn pade66_expm_4x4<T: Real>(q: &[[T; 4]; 4], t: T) -> [[T; 4]; 4] {
-    let mut q_flat = [T::zero(); 16];
-    for i in 0..4 {
-        q_flat[i * 4..(i + 1) * 4].copy_from_slice(&q[i]);
-    }
-    let mut out = [T::zero(); 16];
-    let mut work = [T::zero(); 6 * 16];
-    pade66_expm_into(&q_flat, 4, t, &mut out, &mut work);
-    std::array::from_fn(|i| std::array::from_fn(|j| out[i * 4 + j]))
-}
-/// Validate a finite conservative physical generator before valuation.
+/// One coupon at maturity. The step-up pays in live rating 2. Default CVA
+/// uses terminal EPE. The separate migration stress also charges terminal
+/// live downgrades the full LGD, assuming an equal loss on a downgrade.
 pub fn try_evaluate_jlt_rating_migration_and_crcva<T: Real>(
     s: &JarrowLandoTurnbullRatingMigrationSpec<T>,
 ) -> Result<JarrowLandoTurnbullRatingMigrationReport<T>, &'static str> {
     TapeScope::rollback_on_err(|| {
         if s.initial_rating_index >= 3
-            || s.maturity.val() < 0.0
-            || !s.maturity.all_lanes_finite()
-            || !s.risk_free_rate.all_lanes_finite()
-            || !s.recovery_rate.all_lanes_finite()
+            || s.maturity.val() < 0.
             || !(0.0..=1.0).contains(&s.recovery_rate.val())
-            || !s.base_coupon_rate.all_lanes_finite()
-            || !s.hy_downgrade_stepup_spread.all_lanes_finite()
-            || !s.counterparty_epe_notional.all_lanes_finite()
-            || s.risk_premium_multipliers
-                .iter()
-                .any(|x| !x.all_lanes_finite() || x.val() < 0.0)
+            || s.hy_downgrade_stepup_spread.val() < 0.
+            || s.counterparty_epe_notional.val() < 0.
+            || [
+                s.maturity,
+                s.risk_free_rate,
+                s.recovery_rate,
+                s.base_coupon_rate,
+                s.hy_downgrade_stepup_spread,
+                s.counterparty_epe_notional,
+            ]
+            .iter()
+            .any(|x| !x.all_lanes_finite())
         {
             return Err("invalid migration inputs");
         }
-        for (i, row) in s.physical_generator_4x4.iter().enumerate() {
-            if row.iter().any(|x| !x.all_lanes_finite())
-                || row.iter().enumerate().any(|(j, x)| i != j && x.val() < 0.0)
-            {
-                return Err("invalid migration generator");
-            }
-            let scale = row.iter().map(|x| x.val().abs()).fold(1.0, f64::max);
-            if row.iter().map(|x| x.val() / scale).sum::<f64>().abs() > 64.0 * f64::EPSILON
-                || (i == 3 && row.iter().any(|x| x.val() != 0.0))
-            {
-                return Err("migration generator must be conservative with absorbing default");
-            }
-            if i < 3
-                && (row
-                    .iter()
-                    .any(|x| !(x.val() * s.risk_premium_multipliers[i].val()).is_finite())
-                    || !row
-                        .iter()
-                        .enumerate()
-                        .filter(|(j, _)| *j != i)
-                        .map(|(_, x)| x.val() * s.risk_premium_multipliers[i].val())
-                        .sum::<f64>()
-                        .is_finite())
-            {
-                return Err("unrepresentable risk-neutral generator");
-            }
-        }
-        let out = evaluate_jlt_rating_migration_and_crcva(s);
-        if out
-            .transition_matrix_at_maturity
+        let mut q = [[T::zero(); 4]; 4];
+        migration_generator(
+            &s.physical_generator_4x4,
+            &s.risk_premium_multipliers,
+            q.as_flattened_mut(),
+        )?;
+        let law = structural_and_migration::Migration::new(q.as_flattened(), 4, s.maturity)?;
+        let p = law.matrix::<4>();
+        let err = structural_and_migration::row_sum_error(&p);
+        let def = std::array::from_fn(|i| p[i][3]);
+        let spr = std::array::from_fn(|i| law.spread(i, s.recovery_rate) * 1e4);
+        let i = s.initial_rating_index;
+        let ratings = law.live_row(i);
+        let downgrades = ratings[i + 1..]
             .iter()
+            .copied()
+            .fold(T::zero(), |sum, x| sum + x);
+        let down = law.log_scale[i].exp() * downgrades;
+        let discount = -s.risk_free_rate * s.maturity;
+        let live = discount + law.log_scale[i];
+        use structural_and_migration::discounted_fraction;
+        let van = discounted_fraction(
+            live,
+            T::one() + s.base_coupon_rate * s.maturity,
+            law.live_mass(ratings),
+        ) + discounted_fraction(discount, s.recovery_rate, def[i]);
+        let option =
+            discounted_fraction(live, ratings[2], s.hy_downgrade_stepup_spread * s.maturity);
+        let step = van + option;
+        let epe_lgd = s.counterparty_epe_notional * (T::one() - s.recovery_rate);
+        let cva = discounted_fraction(discount, epe_lgd, def[i]);
+        let mig = cva + discounted_fraction(live, epe_lgd, downgrades);
+        if p.iter()
             .flatten()
-            .chain(&out.cumulative_default_probabilities_by_rating)
-            .chain(&out.credit_spreads_bps_by_rating)
-            .chain(&[
-                out.max_row_sum_stochastic_error,
-                out.downgrade_probability_at_maturity,
-                out.vanilla_risky_bond_price,
-                out.stepup_rating_sensitive_bond_price,
-                out.stepup_clause_option_value,
-                out.default_only_cva,
-                out.rating_migration_adjusted_crcva,
-            ])
+            .chain(&spr)
+            .chain(&[err, down, van, step, option, cva, mig])
             .any(|x| !x.all_lanes_finite())
         {
-            Err("non-finite migration valuation")
-        } else {
-            Ok(out)
+            return Err("non-finite migration valuation");
         }
+        Ok(JarrowLandoTurnbullRatingMigrationReport {
+            transition_matrix_at_maturity: p,
+            max_row_sum_stochastic_error: err,
+            cumulative_default_probabilities_by_rating: def,
+            credit_spreads_bps_by_rating: spr,
+            downgrade_probability_at_maturity: down,
+            vanilla_risky_bond_price: van,
+            stepup_rating_sensitive_bond_price: step,
+            stepup_clause_option_value: option,
+            default_only_cva: cva,
+            rating_migration_adjusted_crcva: mig,
+        })
     })
 }
 
+/// Compatibility wrapper. Invalid inputs return a non-finite report.
 pub fn evaluate_jlt_rating_migration_and_crcva<T: Real>(
     s: &JarrowLandoTurnbullRatingMigrationSpec<T>,
 ) -> JarrowLandoTurnbullRatingMigrationReport<T> {
-    let mut q = [[T::zero(); 4]; 4];
-    for i in 0..3 {
-        let mut sm = T::zero();
-        for j in 0..4 {
-            if j != i {
-                q[i][j] = s.physical_generator_4x4[i][j] * s.risk_premium_multipliers[i.min(2)];
-                sm += q[i][j];
-            }
+    try_evaluate_jlt_rating_migration_and_crcva(s).unwrap_or_else(|_| {
+        let nan = T::from_f64(f64::NAN);
+        JarrowLandoTurnbullRatingMigrationReport {
+            transition_matrix_at_maturity: [[nan; 4]; 4],
+            max_row_sum_stochastic_error: nan,
+            cumulative_default_probabilities_by_rating: [nan; 3],
+            credit_spreads_bps_by_rating: [nan; 3],
+            downgrade_probability_at_maturity: nan,
+            vanilla_risky_bond_price: nan,
+            stepup_rating_sensitive_bond_price: nan,
+            stepup_clause_option_value: nan,
+            default_only_cva: nan,
+            rating_migration_adjusted_crcva: nan,
         }
-        q[i][i] = -sm;
-    }
-    let p = pade66_expm_4x4(&q, s.maturity);
-    let mut err = T::zero();
-    for row in &p {
-        let rs = row
-            .iter()
-            .copied()
-            .fold(T::zero(), |sum, value| sum + value);
-        err = err.max_val((rs - T::one()).abs());
-    }
-    let mut def = [T::zero(); 3];
-    let mut spr = [T::zero(); 3];
-    let lgd = T::one() - s.recovery_rate;
-    for i in 0..3 {
-        def[i] = p[i][3].max_val(T::zero());
-        spr[i] = -T::from_f64(1e4) / s.maturity.max_val(T::from_f64(1e-12))
-            * (T::one() - lgd * def[i]).max_val(T::from_f64(1e-12)).ln();
-    }
-    let i0 = s.initial_rating_index.min(2);
-    let mut down = T::zero();
-    for value in p[i0].iter().take(3).skip(i0 + 1) {
-        down += *value;
-    }
-    let disc = (-s.risk_free_rate * s.maturity).exp();
-    let van = disc
-        * ((T::one() - def[i0]) * (T::one() + s.base_coupon_rate * s.maturity)
-            + s.recovery_rate * def[i0]);
-    let step = van + disc * p[i0][2] * s.hy_downgrade_stepup_spread * s.maturity;
-    let epe_lgd = s.counterparty_epe_notional * lgd;
-    let cva = epe_lgd * def[i0] * disc;
-    let mig = cva + epe_lgd * down * disc;
-    JarrowLandoTurnbullRatingMigrationReport {
-        transition_matrix_at_maturity: p,
-        max_row_sum_stochastic_error: err,
-        cumulative_default_probabilities_by_rating: def,
-        credit_spreads_bps_by_rating: spr,
-        downgrade_probability_at_maturity: down,
-        vanilla_risky_bond_price: van,
-        stepup_rating_sensitive_bond_price: step,
-        stepup_clause_option_value: (step - van).max_val(T::zero()),
-        default_only_cva: cva,
-        rating_migration_adjusted_crcva: mig,
-    }
+    })
 }
 
 #[derive(Debug, Error, Clone, PartialEq)]
@@ -446,13 +300,18 @@ impl<T: Real> SurvivalProbabilityCurve<T> {
         if hi == lo {
             return T::zero();
         }
-        let n = self.pillar_times.len().min(self.hazard_rates.len());
         let mut increment = T::zero();
+        self.visit_hazard_increments(lo, hi, |x| increment += x);
+        increment
+    }
+
+    fn visit_hazard_increments(&self, lo: f64, hi: f64, mut visit: impl FnMut(T)) {
+        let n = self.pillar_times.len().min(self.hazard_rates.len());
         let mut left = lo;
         for (i, &right) in self.pillar_times[..n].iter().enumerate() {
             if right > left {
                 let end = right.min(hi);
-                increment += self.hazard_rates[i] * (end - left);
+                visit(self.hazard_rates[i] * (end - left));
                 left = end;
                 if left == hi {
                     break;
@@ -460,9 +319,8 @@ impl<T: Real> SurvivalProbabilityCurve<T> {
             }
         }
         if left < hi && n > 0 {
-            increment += self.hazard_rates[n - 1] * (hi - left);
+            visit(self.hazard_rates[n - 1] * (hi - left));
         }
-        increment
     }
     pub fn to_ad<S: Real>(&self, nodes: &[S]) -> SurvivalProbabilityCurve<S> {
         SurvivalProbabilityCurve::new(
@@ -510,12 +368,13 @@ impl CreditDefaultSwap {
         Ok(())
     }
 
-    fn coupons(&self) -> impl Iterator<Item = (f64, f64, f64)> {
+    fn coupons(&self, periods: Option<&[(f64, f64)]>) -> impl Iterator<Item = (f64, f64, f64)> {
         self.payment_times
             .iter()
             .enumerate()
-            .scan(0.0, |previous, (i, &end)| {
-                let start = std::mem::replace(previous, end);
+            .scan(0.0, move |previous, (i, &payment)| {
+                let (start, end) = periods.map_or((*previous, payment), |p| p[i]);
+                *previous = end;
                 let alpha = self
                     .accrual_fractions
                     .get(i)
@@ -558,34 +417,68 @@ fn interval_terms_from_values<T: Real>(
     b: f64,
     coupon_start: f64,
 ) -> (T, T) {
-    let [p0, p1, q0, q1, hh] = values;
-    // A finite subnormal discount need not have a representable reciprocal.
-    let fh = if (p0.val() - p1.val()).abs() <= 0.5 * p1.val() {
-        ((p0 - p1) / p1).ln_1p()
-    } else {
-        p0.ln() - p1.ln()
-    };
+    let [mass, _, accrual, _] = default_interval(values, (a, b, coupon_start), None);
+    (mass, accrual)
+}
+
+// Discounted default mass and accrued time, each followed by its optional
+// derivative with respect to the common index hazard multiplier.
+fn default_interval<T: Real>(
+    levels: [T; 5],
+    times: (f64, f64, f64),
+    slopes: Option<[T; 3]>,
+) -> [T; 4] {
+    default_interval_cash(levels, times, levels[4], slopes)
+}
+
+// Scale the exposure separately from the integrated hazard in exp(−hΔ).
+// The index multiplier derivative uses the original, unscaled exposure.
+fn default_interval_cash<T: Real>(
+    [p0, p1, q0, q1, hh]: [T; 5],
+    (a, b, coupon_start): (f64, f64, f64),
+    exposure: T,
+    slopes: Option<[T; 3]>,
+) -> [T; 4] {
+    use ql_math::ou_moments::{DECAY_RATIO_COEFFS, decay_moment2, lift_maclaurin};
+    let fh = ql_math::scaled_math::log_ratio(p0, p1);
     let x = fh + hh;
-    let du = b - a;
-    let tau0 = a - coupon_start;
-    if x.val().abs() < 1e-4 {
-        let hh_p0_q0 = hh * p0 * q0;
-        let x2 = x * x;
-        let x3 = x2 * x;
-        let poly3 = T::one() - x * 0.5 + x2 / 6.0 - x3 / 24.0;
-        let h = hh_p0_q0 * (poly3 + x.powf(4.0) / 120.0);
-        let aod = hh_p0_q0
-            * (T::from_f64(tau0) * poly3
-                + T::from_f64(du) * (T::from_f64(0.5) - x / 3.0 + x2 / 8.0 - x3 / 30.0));
-        (h, aod)
+    let (tau, dt) = (a - coupon_start, b - a);
+    let (mass, first, dm, df) = if x.val().abs() <= 0.5 {
+        // M_n = integral_0^1 u^n exp(-x u) du. The endpoint formula below
+        // loses curvature as the discount and hazard rates offset.
+        let m0 = decay_ratio(x);
+        let m1 = m0 - decay_moment2(x);
+        let base = exposure * (p0 * q0);
+        let (dm, df) = slopes.map_or((T::zero(), T::zero()), |[dq0, _, dh]| {
+            const M2: [f64; 25] = {
+                let mut c = DECAY_RATIO_COEFFS;
+                let mut i = 0;
+                while i < c.len() {
+                    c[i] *= (i + 1) as f64 / (i + 3) as f64;
+                    i += 1;
+                }
+                c
+            };
+            let db = p0 * (dh * q0 + hh * dq0);
+            let m2 = lift_maclaurin(x, &M2);
+            (db * m0 - base * m1 * dh, db * m1 - base * m2 * dh)
+        });
+        (base * m0, base * m1, dm, df)
     } else {
-        let hh_over_x = hh / x;
-        let p1_q1 = p1 * q1;
-        let dpq = p0 * q0 - p1_q1;
-        let h = hh_over_x * dpq;
-        let aod = hh_over_x * (T::from_f64(du) * (dpq / x - p1_q1) + T::from_f64(tau0) * dpq);
-        (h, aod)
-    }
+        let q = p1 * q1;
+        let delta = p0 * q0 - q;
+        let r = exposure / x;
+        let m = delta / x;
+        let (dm, df) = slopes.map_or((T::zero(), T::zero()), |[dq0, dq1, dh]| {
+            let dr = (dh / x) * (fh / x);
+            let dq = p1 * dq1;
+            let dd = p0 * dq0 - dq;
+            let d_first = (dd - m * dh) / x - dq;
+            (dr * delta + r * dd, dr * (m - q) + r * d_first)
+        });
+        (r * delta, r * (m - q), dm, df)
+    };
+    [mass, dm, mass * tau + first * dt, dm * tau + df * dt]
 }
 
 /// Cumulative CDS legs before applying notional, recovery and running spread.
@@ -608,18 +501,23 @@ impl<T: Real> CdsUnits<T> {
     fn add_coupon(
         &mut self,
         (start, end, alpha): (f64, f64, f64),
+        step_in: f64,
+        payment: f64,
         knots: &[f64],
         credit: &SurvivalProbabilityCurve<T>,
         point: impl Fn(f64) -> (T, T),
     ) -> Result<(), CreditError> {
+        let mut left = start.max(step_in);
+        if left >= end {
+            return Ok(());
+        }
         let scale = T::from_f64(alpha / (end - start));
         if !scale.all_lanes_finite() {
             return Err(CreditError::InvalidInput);
         }
-        let mut left = start;
-        let (mut p0, mut q0) = point(start);
-        // Split on both curves' interior knots and retain the exact payment time.
-        let first = knots.partition_point(|&t| t <= start);
+        let (mut p0, mut q0) = point(left);
+        // Clip the default interval without resetting the coupon's accrual origin.
+        let first = knots.partition_point(|&t| t <= left);
         let interior = knots[first..].iter().copied().take_while(|&t| t < end);
         for right in interior.chain(std::iter::once(end)) {
             let (p1, q1) = point(right);
@@ -636,7 +534,11 @@ impl<T: Real> CdsUnits<T> {
             self.accrual += scale * ao;
             (left, p0, q0) = (right, p1, q1);
         }
-        self.premium += T::from_f64(alpha) * (p0 * q0);
+        let df = if payment == end { p0 } else { point(payment).0 };
+        if !df.all_lanes_finite() || df.val() <= 0.0 {
+            return Err(CreditError::InvalidInput);
+        }
+        self.premium += T::from_f64(alpha) * (df * q0);
         Ok(())
     }
 
@@ -692,15 +594,71 @@ impl IsdaCdsEngine {
         discount: &impl YieldTermStructure<T>,
         credit: &SurvivalProbabilityCurve<T>,
     ) -> Result<CdsValuation<T>, CreditError> {
+        Self::price_periods(cds, discount, credit, 0.0, None)
+    }
+
+    /// Prices a CDS with explicit protection start and accrual dates.
+    ///
+    /// Times are year fractions from the curves' common reference date.
+    /// Supply one contiguous `(start, end)` period per payment, with payment
+    /// on or after the accrual end. Protection starts at `step_in`. Coupons
+    /// ending by that time are excluded. Accrual on default runs linearly
+    /// from the contractual start, including any pre-step-in accrual.
+    /// Survival is measured at accrual end and discounting at payment.
+    /// Any upfront cash or accrued rebate is valued separately.
+    pub fn try_price_with_accruals<T: Real>(
+        cds: &CreditDefaultSwap,
+        discount: &impl YieldTermStructure<T>,
+        credit: &SurvivalProbabilityCurve<T>,
+        step_in: f64,
+        periods: &[(f64, f64)],
+    ) -> Result<CdsValuation<T>, CreditError> {
+        if discount.reference_date() != credit.reference_date
+            || !step_in.is_finite()
+            || step_in < 0.0
+            || periods.len() != cds.payment_times.len()
+            || periods.last().is_none_or(|&(_, end)| step_in >= end)
+            || periods.windows(2).any(|w| w[0].1 != w[1].0)
+        {
+            return Err(CreditError::InvalidInput);
+        }
+        Self::price_periods(cds, discount, credit, step_in, Some(periods))
+    }
+
+    fn price_periods<T: Real>(
+        cds: &CreditDefaultSwap,
+        discount: &impl YieldTermStructure<T>,
+        credit: &SurvivalProbabilityCurve<T>,
+        step_in: f64,
+        periods: Option<&[(f64, f64)]>,
+    ) -> Result<CdsValuation<T>, CreditError> {
         TapeScope::rollback_on_err(|| {
             cds.validate()?;
             credit.validate_nodes()?;
             let knots = exact_curve_knots(discount.integration_knots(), &credit.pillar_times);
             let mut units = CdsUnits::zero();
-            for coupon in cds.coupons() {
-                units.add_coupon(coupon, &knots, credit, |t| {
-                    (discount.discount_factor(t), credit.survival_probability(t))
-                })?;
+            let point = |t| (discount.discount_factor(t), credit.survival_probability(t));
+            for (i, coupon @ (start, end, _)) in cds.coupons(periods).enumerate() {
+                let payment = cds.payment_times[i];
+                if !start.is_finite()
+                    || !end.is_finite()
+                    || start < 0.0
+                    || start >= end
+                    || end > payment
+                {
+                    return Err(CreditError::InvalidInput);
+                }
+                if i == 0 && step_in < start {
+                    units.add_coupon(
+                        (step_in, start, 0.0),
+                        step_in,
+                        start,
+                        &knots,
+                        credit,
+                        point,
+                    )?;
+                }
+                units.add_coupon(coupon, step_in, payment, &knots, credit, point)?;
             }
             units.valuation(cds)
         })
@@ -740,20 +698,29 @@ pub struct CdsQuote {
     pub par_spread: f64,
 }
 
-fn benchmark_cds(quote: CdsQuote, recovery_rate: f64) -> Result<CreditDefaultSwap, CreditError> {
-    let n = (quote.maturity_years * 4.0).ceil() as usize;
+/// Quarterly CDS payment times in years, including a final short period at
+/// the exact maturity. Generated schedules use [ql_time::MAX_SCHEDULE_PERIODS].
+pub fn quarterly_cds_payment_times(maturity_years: f64) -> Result<Vec<f64>, CreditError> {
+    let n = (maturity_years * 4.0).ceil() as usize;
+    if !(1..=ql_time::MAX_SCHEDULE_PERIODS).contains(&n) {
+        return Err(CreditError::InvalidInput);
+    }
     let mut payment_times = Vec::new();
     payment_times
         .try_reserve_exact(n)
         .map_err(|_| CreditError::InvalidInput)?;
     payment_times.extend((1..n).map(|i| i as f64 * 0.25));
-    payment_times.push(quote.maturity_years);
+    payment_times.push(maturity_years);
+    Ok(payment_times)
+}
+
+fn benchmark_cds(quote: CdsQuote, recovery_rate: f64) -> Result<CreditDefaultSwap, CreditError> {
     Ok(CreditDefaultSwap {
         side: ProtectionSide::Buyer,
         notional: 1.0,
         running_spread: quote.par_spread,
         recovery_rate,
-        payment_times,
+        payment_times: quarterly_cds_payment_times(quote.maturity_years)?,
         accrual_fractions: Vec::new(),
     })
 }
@@ -768,7 +735,8 @@ impl SurvivalProbabilityCurve<f64> {
         recovery_rate: f64,
         quotes: &[CdsQuote],
     ) -> Result<Self, CreditError> {
-        if !recovery_rate.is_finite()
+        if discount.reference_date != reference_date
+            || !recovery_rate.is_finite()
             || !(0.0..1.0).contains(&recovery_rate)
             || quotes.is_empty()
             || quotes.iter().any(|q| {
@@ -783,39 +751,41 @@ impl SurvivalProbabilityCurve<f64> {
         {
             return Err(CreditError::InvalidInput);
         }
-        let times: Vec<f64> = quotes.iter().map(|q| q.maturity_years).collect();
-        let mut trial_curve = SurvivalProbabilityCurve::try_new(
-            reference_date,
-            times.clone(),
-            vec![0.01; times.len()],
-        )?;
-        let mut hazards = vec![0.01; times.len()];
-        for k in 0..times.len() {
-            let quote = quotes[k];
+        let discount =
+            ql_curves::DiscountCurve::try_new(reference_date, discount.times, discount.discounts)
+                .map_err(|_| CreditError::InvalidInput)?;
+        let times = quotes.iter().map(|q| q.maturity_years).collect();
+        let mut curve = Self::try_new(reference_date, times, vec![0.; quotes.len()])?;
+        for (k, &quote) in quotes.iter().enumerate() {
             let cds = benchmark_cds(quote, recovery_rate)?;
             let mut f = |lambda: f64| {
-                trial_curve.hazard_rates[k] = lambda.max(1e-12);
-                IsdaCdsEngine::price(&cds, &discount, &trial_curve).npv
+                curve.hazard_rates[k] = lambda;
+                IsdaCdsEngine::try_price(&cds, &discount, &curve).map(|v| v.npv)
             };
-            let root = brent_solve(&mut f, 1e-10, 5.0, 1e-15, 300)
-                .map_err(|e| CreditError::Solver(e.to_string()))?;
+            let mut hi = 5.0;
+            while f(hi)? < 0. {
+                hi *= 2.;
+                if !hi.is_finite() {
+                    return Err(CreditError::Solver("CDS hazard not bracketed".into()));
+                }
+            }
+            let root = try_brent_solve(&mut f, 0., hi, 0., 300, |e| {
+                CreditError::Solver(e.to_string())
+            })?;
             let mut best = root;
-            let mut best_abs = f(root).abs();
-            for bits in [root.to_bits().saturating_sub(1), root.to_bits() + 1] {
-                let candidate = f64::from_bits(bits);
-                if candidate > 1e-10 && candidate < 5.0 {
-                    let abs = f(candidate).abs();
+            let mut best_abs = f(root)?.abs();
+            for candidate in [root.next_down(), root.next_up()] {
+                if candidate >= 0. && candidate <= hi {
+                    let abs = f(candidate)?.abs();
                     if abs < best_abs {
                         best = candidate;
                         best_abs = abs;
                     }
                 }
             }
-            hazards[k] = best;
-            drop(f);
-            trial_curve.hazard_rates[k] = best;
+            curve.hazard_rates[k] = best;
         }
-        Self::try_new(reference_date, times, hazards)
+        Ok(curve)
     }
 }
 
@@ -866,7 +836,7 @@ impl CalibratedCreditCurve {
         for j in 0..m {
             hcurve.hazard_rates[j].d[0] = 1.0;
             for i in j..m {
-                let v = IsdaCdsEngine::price(&cds_quotes[i], &dcurve, &hcurve);
+                let v = IsdaCdsEngine::try_price(&cds_quotes[i], &dcurve, &hcurve)?;
                 jl[(i, j)] = v.npv.d[0];
                 if i == j {
                     js[(i, i)] = -v.risky_annuity.val();
@@ -877,6 +847,7 @@ impl CalibratedCreditCurve {
         let sens = jl
             .lu()
             .solve(&(-js))
+            .filter(|s| s.iter().all(|v| v.is_finite()))
             .ok_or_else(|| CreditError::Solver("singular credit IFT Jacobian".into()))?;
         Ok(Self {
             curve,
@@ -902,7 +873,10 @@ impl CalibratedCreditCurve {
     where
         F: FnOnce(&SurvivalProbabilityCurve<TapeVar<f64>>) -> TapeVar<f64>,
     {
-        if self.sensitivity.nrows() != self.curve.hazard_rates.len() {
+        if self.curve.validate_nodes().is_err()
+            || self.sensitivity.nrows() != self.curve.hazard_rates.len()
+            || self.sensitivity.iter().any(|v| !v.is_finite())
+        {
             return (f64::NAN, vec![f64::NAN; self.sensitivity.ncols()]);
         }
         let guard = TapeScope::guard_with_capacity(16_384);
@@ -981,14 +955,17 @@ impl CalibratedCreditCurve {
             let mut total = TapeVar::zero();
             for cds in portfolio {
                 let mut units = CdsUnits::zero();
-                for (i, coupon @ (_, end, alpha)) in cds.coupons().enumerate() {
+                for (i, coupon @ (_, end, alpha)) in cds.coupons(None).enumerate() {
                     if let Some(&(t, a, cached)) = prefix.get(i)
                         && (t, a) == (end, alpha)
                     {
                         units = cached;
                     } else {
                         prefix.truncate(i);
-                        if units.add_coupon(coupon, &knots, curve, point).is_err() {
+                        if units
+                            .add_coupon(coupon, 0.0, end, &knots, curve, point)
+                            .is_err()
+                        {
                             return TapeVar::from_f64(f64::NAN);
                         }
                         prefix.push((end, alpha, units));
@@ -1118,113 +1095,164 @@ pub struct JltMigrationValuation<T: Real> {
     pub implied_credit_spread: T,
 }
 
-fn mat_mul_flat<T: Real>(a: &[T], b: &[T], out: &mut [T], m: usize) {
-    out.fill(T::zero());
-    for i in 0..m {
-        for k in 0..m {
-            let aik = a[i * m + k];
-            for j in 0..m {
-                out[i * m + j] += aik * b[k * m + j];
-            }
-        }
+impl<T: Real> JltRatingMigrationSpec<T> {
+    fn valid_shape(&self) -> bool {
+        let m = self.generator_matrix.len();
+        m >= 2
+            && self.generator_matrix.iter().all(|r| r.len() == m)
+            && self.risk_premium_multipliers.len() >= m
+            && self.downgrade_step_up_spreads.len() >= m
+            && self.initial_rating_index < m - 1
     }
 }
 
+/// JLT zero spread in decimal units at the specified horizon. Under
+/// fractional recovery of Treasury the zero pays R on default at maturity.
+///
+/// The separate unit-face bond pays annual rates over actual year fractions,
+/// with recovery at the first scheduled date following default. The last
+/// date redeems principal and may differ from the probability horizon.
+/// A zero-coupon bond without dates redeems at that horizon.
+pub fn try_evaluate_jlt_rating_migration_credit<T: Real>(
+    spec: &JltRatingMigrationSpec<T>,
+) -> Result<JltMigrationValuation<T>, CreditError> {
+    let m = spec.generator_matrix.len();
+    let t = spec.horizon_years;
+    if !spec.valid_shape()
+        || !t.is_finite()
+        || t < 0.
+        || !spec.base_coupon_rate.all_lanes_finite()
+        || !spec.risk_free_rate.all_lanes_finite()
+        || !spec.recovery_rate.all_lanes_finite()
+        || !(0.0..=1.0).contains(&spec.recovery_rate.val())
+        || spec
+            .risk_premium_multipliers
+            .iter()
+            .chain(&spec.downgrade_step_up_spreads)
+            .any(|x| !x.all_lanes_finite() || x.val() < 0.)
+        || spec.payment_times.iter().any(|x| !x.is_finite() || *x < 0.)
+        || spec.payment_times.windows(2).any(|x| x[1] <= x[0])
+        || (spec.payment_times.is_empty()
+            && t > 0.
+            && (spec.base_coupon_rate.val() != 0.
+                || spec.downgrade_step_up_spreads[..m - 1]
+                    .iter()
+                    .any(|x| x.val() != 0.)))
+    {
+        return Err(CreditError::InvalidInput);
+    }
+    TapeScope::rollback_on_err(|| {
+        use structural_and_migration::{Migration, discounted_fraction};
+        let mut q = vec![T::zero(); m * m];
+        migration_generator(
+            &spec.generator_matrix,
+            &spec.risk_premium_multipliers,
+            &mut q,
+        )
+        .map_err(|_| CreditError::InvalidInput)?;
+        let law =
+            |dt| Migration::new(&q, m, T::from_f64(dt)).map_err(|e| CreditError::Solver(e.into()));
+        let mut period = law(t)?;
+        let i = spec.initial_rating_index;
+        let n = m - 1;
+        let row: Vec<_> = period.row(i).collect();
+        let survival = period.log_scale[i].exp() * period.live_mass(period.live_row(i));
+        let default = row[n];
+        let down = row[i + 1..n]
+            .iter()
+            .copied()
+            .fold(T::zero(), |sum, x| sum + x);
+        let spread = period.spread(i, spec.recovery_rate);
+
+        // Propagate from the previous payment. This keeps incremental
+        // recovery after cumulative default has rounded to one.
+        let dates = if spec.payment_times.is_empty() {
+            std::slice::from_ref(&t)
+        } else {
+            &spec.payment_times[..]
+        };
+        let mut live = vec![T::zero(); n];
+        let mut next = live.clone();
+        let mut weights = live.clone();
+        let mut log_scale = T::zero();
+        let mut base = T::zero();
+        let mut uplift = T::zero();
+        let mut previous = 0.;
+        for (k, &date) in dates.iter().enumerate() {
+            let dt = date - previous;
+            if period.time.val() != dt {
+                period = law(dt)?;
+            }
+            let (increment, delta) = if k == 0 {
+                live.copy_from_slice(period.live_row(i));
+                (period.default_probability(i), period.log_scale[i])
+            } else {
+                let (d, delta) = period.advance(i, &live, &mut next, &mut weights);
+                std::mem::swap(&mut live, &mut next);
+                (period.default_mass(d, delta), delta)
+            };
+            let discount = -spec.risk_free_rate * date;
+            base += discounted_fraction(log_scale + discount, spec.recovery_rate, increment);
+            log_scale += delta;
+            let rate = live
+                .iter()
+                .zip(&spec.downgrade_step_up_spreads)
+                .fold(T::zero(), |sum, (&p, &x)| sum + p * x);
+            let principal = if k + 1 == dates.len() {
+                T::one()
+            } else {
+                T::zero()
+            };
+            base += discounted_fraction(
+                log_scale + discount,
+                principal + spec.base_coupon_rate * dt,
+                period.live_mass(&live),
+            );
+            uplift += discounted_fraction(log_scale + discount, rate, T::from_f64(dt));
+            previous = date;
+        }
+        let price = base + uplift;
+        if row
+            .iter()
+            .chain(&[survival, down, spread, price, uplift])
+            .any(|x| !x.all_lanes_finite())
+        {
+            return Err(CreditError::Solver("non-finite migration valuation".into()));
+        }
+        Ok(JltMigrationValuation {
+            transition_probabilities: row,
+            survival_probability: survival,
+            default_probability: default,
+            downgrade_probability: down,
+            step_up_bond_price: price,
+            step_up_coupon_pv_uplift: uplift,
+            implied_credit_spread: spread,
+        })
+    })
+}
+
+/// Compatibility wrapper. Bad dimensions retain the empty-row unit sentinel.
+/// Other failures return a non-finite report.
 pub fn evaluate_jlt_rating_migration_credit<T: Real>(
     spec: &JltRatingMigrationSpec<T>,
 ) -> JltMigrationValuation<T> {
-    let m = spec.generator_matrix.len();
-    if m < 2
-        || spec.generator_matrix.iter().any(|r| r.len() != m)
-        || spec.risk_premium_multipliers.len() < m
-        || spec.downgrade_step_up_spreads.len() < m
-        || spec.initial_rating_index >= m - 1
-    {
-        return JltMigrationValuation {
-            transition_probabilities: Vec::new(),
-            survival_probability: T::one(),
-            default_probability: T::zero(),
-            downgrade_probability: T::zero(),
-            step_up_bond_price: T::one(),
-            step_up_coupon_pv_uplift: T::zero(),
-            implied_credit_spread: T::zero(),
+    try_evaluate_jlt_rating_migration_credit(spec).unwrap_or_else(|_| {
+        let (row, zero, one) = if spec.valid_shape() {
+            let nan = T::from_f64(f64::NAN);
+            (vec![nan; spec.generator_matrix.len()], nan, nan)
+        } else {
+            (Vec::new(), T::zero(), T::one())
         };
-    }
-    let matrix_len = m * m;
-    let mut q_tilde = vec![T::zero(); matrix_len];
-    for i in 0..(m - 1) {
-        let pi_i = spec.risk_premium_multipliers[i].max_val(T::zero());
-        let mut row_sum = T::zero();
-        for j in 0..m {
-            if i != j {
-                let q_ij = spec.generator_matrix[i][j].max_val(T::zero()) * pi_i;
-                q_tilde[i * m + j] = q_ij;
-                row_sum += q_ij;
-            }
+        JltMigrationValuation {
+            transition_probabilities: row,
+            survival_probability: one,
+            default_probability: zero,
+            downgrade_probability: zero,
+            step_up_bond_price: one,
+            step_up_coupon_pv_uplift: zero,
+            implied_credit_spread: zero,
         }
-        q_tilde[i * m + i] = -row_sum;
-    }
-
-    let i0 = spec.initial_rating_index;
-    let mut matrix_out = vec![T::zero(); matrix_len];
-    let mut work = vec![T::zero(); 6 * matrix_len];
-    pade66_expm_into(
-        &q_tilde,
-        m,
-        T::from_f64(spec.horizon_years.max(1e-6)),
-        &mut matrix_out,
-        &mut work,
-    );
-    let row_h: Vec<T> = matrix_out[i0 * m..(i0 + 1) * m].to_vec();
-    let p_def_h = row_h[m - 1]
-        .max_val(T::zero())
-        .min_val(T::from_f64(0.999999));
-    let p_surv_h = (T::one() - p_def_h).max_val(T::from_f64(1e-8));
-    let mut p_down = T::zero();
-    for p in row_h.iter().take(m - 1).skip(i0 + 1) {
-        p_down += *p;
-    }
-
-    let mut base_pv = T::zero();
-    let mut step_uplift = T::zero();
-    let mut prev_t = 0.0;
-    let mut prev_def = T::zero();
-    for (idx, &t) in spec.payment_times.iter().enumerate() {
-        let dt = (t - prev_t).max(1e-6);
-        pade66_expm_into(
-            &q_tilde,
-            m,
-            T::from_f64(t.max(0.0)),
-            &mut matrix_out,
-            &mut work,
-        );
-        let row_start = i0 * m;
-        let def_t = matrix_out[row_start + m - 1];
-        let surv_t = T::one() - def_t;
-        let df = (-spec.risk_free_rate * t).exp();
-        base_pv += spec.base_coupon_rate * dt * surv_t * df;
-        for j in 0..(m - 1) {
-            step_uplift += matrix_out[row_start + j] * spec.downgrade_step_up_spreads[j] * dt * df;
-        }
-        base_pv += spec.recovery_rate * (def_t - prev_def).max_val(T::zero()) * df;
-        if idx + 1 == spec.payment_times.len() {
-            base_pv += surv_t * df;
-        }
-        prev_t = t;
-        prev_def = def_t;
-    }
-    let imp_spread =
-        -p_surv_h.ln() / spec.horizon_years.max(1e-6) * (T::one() - spec.recovery_rate);
-
-    JltMigrationValuation {
-        transition_probabilities: row_h,
-        survival_probability: p_surv_h,
-        default_probability: p_def_h,
-        downgrade_probability: p_down,
-        step_up_bond_price: base_pv + step_uplift,
-        step_up_coupon_pv_uplift: step_uplift,
-        implied_credit_spread: imp_spread,
-    }
+    })
 }
 
 #[derive(Clone, Debug, Copy, PartialEq)]
@@ -1566,90 +1594,127 @@ pub struct LandoIsraelGeneratorLogarithmReport<T: Real = f64> {
     pub hy_to_default_fractional_pd: T,
     pub migration_adjusted_ig_spread_bps: T,
 }
-fn lando_exp3<T: Real>(a: &[[T; 3]; 3], tau: T) -> [[T; 3]; 3] {
-    let mut out =
-        std::array::from_fn(|i| std::array::from_fn(|j| if i == j { T::one() } else { T::zero() }));
-    let mut term = out;
-    let at = std::array::from_fn(|i| std::array::from_fn(|j| a[i][j] * tau));
-    let mut fact = 1.0;
-    for n in 1..=12 {
-        term = matmul_fixed(&term, &at);
-        fact *= n as f64;
-        for i in 0..3 {
-            for j in 0..3 {
-                out[i][j] += term[i][j] / fact;
-            }
-        }
-    }
-    out
-}
+/// Annual IG/HY/default transitions, truncated matrix logarithm and
+/// Israel–Rosenthal–Wei diagonal adjustment. The third state is absorbing.
+/// A zero order retains the legacy first-order convention.
+/// Panics on invalid transition data or an unrepresentable result.
 pub fn compute_lando_israel_generator_logarithm_and_migration<T: Real>(
     s: &LandoIsraelGeneratorLogarithmSpec<T>,
 ) -> LandoIsraelGeneratorLogarithmReport<T> {
-    let x: [[T; 3]; 3] = std::array::from_fn(|i| {
-        std::array::from_fn(|j| {
-            s.transition_matrix_3x3[i][j] - if i == j { T::one() } else { T::zero() }
-        })
-    });
-    let mut raw = [[T::zero(); 3]; 3];
-    let mut power = x;
-    let order = s.series_order_k.max(1);
-    for k in 1..=order {
-        let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
-        for i in 0..3 {
+    try_compute_lando_israel_generator_logarithm_and_migration(s)
+        .expect("valid credit migration inputs")
+}
+
+/// Checked migration with fractional recovery of Treasury. The equivalent
+/// maturity cash is one on survival and R on default, so the common risk-free
+/// discount cancels from the zero-coupon spread, including its short-time limit.
+pub fn try_compute_lando_israel_generator_logarithm_and_migration<T: Real>(
+    s: &LandoIsraelGeneratorLogarithmSpec<T>,
+) -> Result<LandoIsraelGeneratorLogarithmReport<T>, CreditError> {
+    TapeScope::rollback_on_err(|| {
+        if !s.fractional_horizon_years.all_lanes_finite()
+            || s.fractional_horizon_years.val() < 0.0
+            || !s.recovery_rate.all_lanes_finite()
+            || !(0.0..=1.0).contains(&s.recovery_rate.val())
+            || !s.risk_free_rate.all_lanes_finite()
+            || s.transition_matrix_3x3.iter().any(|row| {
+                row.iter()
+                    .any(|x| !x.all_lanes_finite() || !(0.0..=1.0).contains(&x.val()))
+                    || (row.iter().map(|x| x.val()).sum::<f64>() - 1.0).abs() > 64.0 * f64::EPSILON
+            })
+            || s.transition_matrix_3x3[2].map(|x| x.val()) != [0.0, 0.0, 1.0]
+            || s.transition_matrix_3x3[2]
+                .iter()
+                .any(Real::has_nonzero_derivative_lanes)
+        {
+            return Err(CreditError::InvalidInput);
+        }
+        let x: [[T; 3]; 3] = std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                s.transition_matrix_3x3[i][j] - if i == j { T::one() } else { T::zero() }
+            })
+        });
+        let mut raw = [[T::zero(); 3]; 3];
+        let mut power = x;
+        let order = s.series_order_k.max(1);
+        for k in 1..=order {
+            let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
+            for i in 0..3 {
+                for j in 0..3 {
+                    raw[i][j] += power[i][j] * (sign / k as f64);
+                }
+            }
+            if power.iter().flatten().any(|x| !x.all_lanes_finite()) {
+                return Err(CreditError::Solver("nonfinite migration logarithm".into()));
+            }
+            if k < order {
+                if power
+                    .iter()
+                    .flatten()
+                    .all(|x| x.val() == 0.0 && !x.has_nonzero_derivative_lanes())
+                {
+                    break;
+                }
+                let mut next = [[T::zero(); 3]; 3];
+                mat_mul_flat(
+                    power.as_flattened(),
+                    x.as_flattened(),
+                    next.as_flattened_mut(),
+                    3,
+                );
+                power = next;
+            }
+        }
+        let mut reg = [[T::zero(); 3]; 3];
+        let mut repaired = T::zero();
+        for i in 0..2 {
+            let mut row = T::zero();
             for j in 0..3 {
-                raw[i][j] += power[i][j] * (sign / k as f64);
+                if i != j {
+                    if raw[i][j].val() < 0.0 {
+                        repaired -= raw[i][j];
+                    } else {
+                        reg[i][j] = raw[i][j];
+                        row += raw[i][j];
+                    }
+                }
             }
+            reg[i][i] = -row;
         }
-        if k < order {
-            power = matmul_fixed(&power, &x);
+        let mut err = T::zero();
+        for row in &reg {
+            let sum = row
+                .iter()
+                .copied()
+                .fold(T::zero(), |acc, value| acc + value);
+            err = err.max_val(sum.abs());
         }
-    }
-    let mut reg = [[T::zero(); 3]; 3];
-    let mut repaired = T::zero();
-    let smooth_max = |a: T, b: T, eps: f64| {
-        (a + b + ((a - b) * (a - b) + T::from_f64(eps * eps)).sqrt()) / T::from_f64(2.0)
-    };
-    for i in 0..3 {
-        let mut row = T::zero();
-        for j in 0..3 {
-            if i != j {
-                let v = smooth_max(raw[i][j], T::zero(), 1e-6);
-                repaired += smooth_max(T::zero() - raw[i][j], T::zero(), 1e-6);
-                reg[i][j] = v;
-                row += v;
-            }
-        }
-        reg[i][i] = -row;
-    }
-    let mut err = T::zero();
-    for row in &reg {
-        let sum = row
+        let tau = s.fractional_horizon_years;
+        let law = structural_and_migration::Migration::new(reg.as_flattened(), 3, tau)
+            .map_err(|e| CreditError::Solver(e.into()))?;
+        let frac = law.matrix::<3>();
+        let spread = law.spread(0, s.recovery_rate) * 1e4;
+        if raw
             .iter()
-            .copied()
-            .fold(T::zero(), |acc, value| acc + value);
-        err = err.max_val(sum.abs());
-    }
-    let frac = lando_exp3(&reg, s.fractional_horizon_years);
-    let igpd = frac[0][2].max_val(T::zero());
-    let hypd = frac[1][2].max_val(T::zero());
-    let tau = s.fractional_horizon_years.max_val(T::from_f64(1e-6));
-    let cum_pd = frac[0][2]
-        .min_val(T::from_f64(0.999999))
-        .max_val(T::from_f64(1e-12));
-    let lgd = T::one() - s.recovery_rate;
-    let risky_annuity_adj = T::one() + s.risk_free_rate * tau * T::from_f64(0.5);
-    let spread = -(T::one() - lgd * cum_pd).ln() / tau * risky_annuity_adj * T::from_f64(10000.0);
-    LandoIsraelGeneratorLogarithmReport {
-        raw_generator_matrix: raw,
-        regularized_generator_matrix: reg,
-        generator_row_sum_max_error: err,
-        off_diagonal_negativity_repaired: repaired,
-        fractional_transition_matrix: frac,
-        ig_to_default_fractional_pd: igpd,
-        hy_to_default_fractional_pd: hypd,
-        migration_adjusted_ig_spread_bps: spread,
-    }
+            .flatten()
+            .chain(reg.iter().flatten())
+            .chain(frac.iter().flatten())
+            .chain([&err, &repaired, &spread])
+            .any(|x| !x.all_lanes_finite())
+        {
+            return Err(CreditError::Solver("nonfinite migration result".into()));
+        }
+        Ok(LandoIsraelGeneratorLogarithmReport {
+            raw_generator_matrix: raw,
+            regularized_generator_matrix: reg,
+            generator_row_sum_max_error: err,
+            off_diagonal_negativity_repaired: repaired,
+            fractional_transition_matrix: frac,
+            ig_to_default_fractional_pd: frac[0][2],
+            hy_to_default_fractional_pd: frac[1][2],
+            migration_adjusted_ig_spread_bps: spread,
+        })
+    })
 }
 
 pub mod structural_and_migration;

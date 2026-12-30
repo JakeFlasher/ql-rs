@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::cb_ascot_xva::curve_quote::{
-    ConvertibleCurveCouponV14, ConvertibleCurveQuotePullbackV14,
+    ConvertibleCurveCouponV14, ConvertibleCurveQuoteErrorV14 as QuoteError,
+    ConvertibleCurveQuotePullbackV14,
 };
 use ql_ad::{Dual2, Real};
 use ql_time::Date;
@@ -11,7 +12,6 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 type UpfrontNodeKeyV16 = (String, String, usize, usize);
-type FilteredNodesEval<T> = (T, Vec<(usize, T)>, bool);
 
 #[derive(Clone, Debug)]
 struct GenericPrimitiveNodeV14<T> {
@@ -80,6 +80,9 @@ pub enum ConvertibleUpfrontHedgeKindV14 {
         expiry: Date,
         is_call: bool,
     },
+    /// Provide the exercise value through [`price_upfront_hedge_unit_tapes_with_recalls_v14`]
+    /// or supply full claim tapes to [`prepare_convertible_curve_quote_upfront_grid_v14`].
+    /// The recall dates are in strictly increasing order.
     AscotRecall {
         claim_id: String,
         recall_dates: Vec<Date>,
@@ -88,9 +91,11 @@ pub enum ConvertibleUpfrontHedgeKindV14 {
     StandardCouponCds {
         credit_curve: usize,
         running_coupon: f64,
+        /// Effective start of protection. Accrual runs from the coupon start.
         step_in: Date,
         coupons: Vec<ConvertibleCurveCouponV14>,
         buyer: bool,
+        /// Cash per unit notional paid to the buyer at settlement.
         accrued_rebate: f64,
     },
     Irs {
@@ -144,6 +149,15 @@ pub struct ConvertibleCurveQuoteUnitTapeV14<const Q: usize> {
     pub nodes: Vec<ConvertibleCurveQuoteUnitNodeV14<Q>>,
 }
 
+fn validate_recall(claim_id: &str, dates: &[Date]) -> Result<(), QuoteError> {
+    if claim_id.trim().is_empty() || dates.is_empty() || dates.windows(2).any(|p| p[0] >= p[1]) {
+        return Err(QuoteError::InvalidInput(
+            "invalid ASCOT recall claim or schedule".into(),
+        ));
+    }
+    Ok(())
+}
+
 type UpfrontPriceChannelsV14<const Q: usize> = (
     Dual2<Q>,
     Vec<ql_xva::BucketedVegaInputV14<Dual2<Q>>>,
@@ -154,19 +168,33 @@ type UpfrontPriceChannelsV14<const Q: usize> = (
 /// quote curves.  Callers that have several scenarios/paths can clone the
 /// returned node and set its `(scenario, path, time_index)` coordinates; all
 /// scalar lanes remain native `Dual2<Q>` values from the supplied curves.
+/// An ASCOT recall requires the claim's continuation and exercise model.
+/// The curve-only helper returns an input error for that instrument.
 /// At exact zero volatility/ATM, the volatility lane is the selected right
 /// derivative; it is not a smooth joint spot/volatility Hessian.
 pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
     market: &ConvertibleCurveQuotePullbackV14<Q>,
     hedges: &[ConvertibleUpfrontHedgeAxisV14],
-) -> Result<
-    Vec<ConvertibleCurveQuoteUnitTapeV14<Q>>,
-    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14,
-> {
-    use ql_math::distributions::{norm_cdf, norm_pdf};
-    use ql_xva::BucketedVolQuoteUnitV14;
+) -> Result<Vec<ConvertibleCurveQuoteUnitTapeV14<Q>>, QuoteError> {
+    price_upfront_hedge_unit_tapes_with_recalls_v14(market, hedges, |_, _, _| {
+        Err(QuoteError::InvalidInput(
+            "ASCOT recall requires a claim-specific unit tape".into(),
+        ))
+    })
+}
 
-    type QuoteError = crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14;
+/// As [`price_upfront_hedge_unit_tapes_v14`], with an external pricer for deterministic
+/// ASCOT marks. The callback receives the claim, exercise schedule and alternative.
+/// Return the unit present value with quote sensitivities. For pathwise cash flows
+/// or bucketed vega and curvature, pass full tapes directly to
+/// [`prepare_convertible_curve_quote_upfront_grid_v14`].
+pub fn price_upfront_hedge_unit_tapes_with_recalls_v14<const Q: usize>(
+    market: &ConvertibleCurveQuotePullbackV14<Q>,
+    hedges: &[ConvertibleUpfrontHedgeAxisV14],
+    mut recall_mark: impl FnMut(&str, &[Date], usize) -> Result<Dual2<Q>, QuoteError>,
+) -> Result<Vec<ConvertibleCurveQuoteUnitTapeV14<Q>>, QuoteError> {
+    use super::curve_quote::{coupon_alpha, scheduled_swap_legs};
+    use ql_xva::BucketedVolQuoteUnitV14;
 
     fn invalid(message: impl Into<String>) -> QuoteError {
         QuoteError::InvalidInput(message.into())
@@ -242,11 +270,7 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
 
     fn discount_curve_for_currency<const Q: usize>(
         market: &ConvertibleCurveQuotePullbackV14<Q>,
-        currency: ccb::Currency,
     ) -> Result<usize, QuoteError> {
-        if market.spec.currency != currency {
-            return Err(invalid("hedge currency does not match quote currency"));
-        }
         let mut matches = market
             .spec
             .curves
@@ -266,27 +290,6 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
         super::curve_quote::locate_curve_index(&market.spec, block)
     }
 
-    fn alpha<const Q: usize>(
-        market: &ConvertibleCurveQuotePullbackV14<Q>,
-        coupon: &ConvertibleCurveCouponV14,
-    ) -> f64 {
-        if coupon.accrual_fraction > 0.0 {
-            coupon.accrual_fraction
-        } else {
-            ql_time::DayCounter::Act365Fixed.year_fraction(
-                market.spec.as_of,
-                coupon.accrual_end,
-                None,
-                None,
-            ) - ql_time::DayCounter::Act365Fixed.year_fraction(
-                market.spec.as_of,
-                coupon.accrual_start,
-                None,
-                None,
-            )
-        }
-    }
-
     fn european_option<T: Real>(
         forward: T,
         strike: f64,
@@ -299,100 +302,40 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
         if !tau.is_finite() || tau <= 0.0 || !strike.is_finite() || strike < 0.0 {
             return Err(invalid("option expiry/strike must be finite and valid"));
         }
-        if !forward.all_lanes_finite() || !sigma.all_lanes_finite() || sigma.val() < 0.0 {
-            return Err(invalid(
-                "option forward/volatility must be finite and non-negative",
-            ));
+        if !forward.all_lanes_finite()
+            || !sigma.all_lanes_finite()
+            || sigma.val() < 0.0
+            || !scale.all_lanes_finite()
+            || scale.val() <= 0.0
+        {
+            return Err(invalid("invalid option forward, volatility or annuity"));
         }
-        let sqrt_tau = T::from_f64(tau.sqrt());
-        let std_dev = sigma * sqrt_tau;
-        let signed_m = if is_call {
-            forward - T::from_f64(strike)
-        } else {
-            T::from_f64(strike) - forward
-        };
-        let intrinsic = signed_m.max_val(T::zero());
-        match unit {
+        let strike = T::from_f64(strike);
+        let expiry = T::from_f64(tau);
+        let (mut value, _, _, vega, ..) = match unit {
             BucketedVolQuoteUnitV14::DecimalNormal => {
-                if std_dev.val() == 0.0 {
-                    let right_vega = if signed_m.val() == 0.0 {
-                        scale * sqrt_tau * T::from_f64(0.398_942_280_401_432_7)
-                    } else {
-                        T::zero()
-                    };
-                    Ok((scale * intrinsic + sigma * right_vega, right_vega))
-                } else {
-                    let d = signed_m / std_dev;
-                    Ok((
-                        scale * (signed_m * norm_cdf(d) + std_dev * norm_pdf(d)),
-                        scale * sqrt_tau * norm_pdf(d),
-                    ))
-                }
+                ql_vol::bachelier_greeks(forward, strike, sigma, expiry, scale, is_call)
             }
-            BucketedVolQuoteUnitV14::DecimalLognormal => {
-                if forward.val() <= 0.0 {
-                    return Err(invalid("lognormal forward must be positive"));
-                }
-                if strike == 0.0 || std_dev.val() == 0.0 {
-                    let right_vega =
-                        if strike > 0.0 && signed_m.val() == 0.0 && std_dev.val() == 0.0 {
-                            scale
-                                * forward.max_val(T::zero())
-                                * sqrt_tau
-                                * T::from_f64(0.398_942_280_401_432_7)
-                        } else {
-                            T::zero()
-                        };
-                    return Ok((scale * intrinsic + sigma * right_vega, right_vega));
-                }
-                if forward.val() <= 0.0 {
-                    return Err(invalid("lognormal forward must be positive"));
-                }
-                let d1 = ((forward / T::from_f64(strike)).ln()
-                    + T::from_f64(0.5) * std_dev * std_dev)
-                    / std_dev;
-                let d2 = d1 - std_dev;
-                let omega = if is_call { 1.0 } else { -1.0 };
-                let o = T::from_f64(omega);
-                Ok((
-                    scale
-                        * o
-                        * (forward * norm_cdf(o * d1) - T::from_f64(strike) * norm_cdf(o * d2)),
-                    scale * forward * sqrt_tau * norm_pdf(d1),
-                ))
+            BucketedVolQuoteUnitV14::DecimalLognormal if forward.val() > 0.0 => {
+                ql_vol::black76_greeks(forward, strike, sigma, expiry, scale, is_call)
             }
-        }
-    }
-
-    let swap_fixed_and_float_legs = |discount_curve: usize,
-                                     projection_curve: usize,
-                                     fixed: &[ConvertibleCurveCouponV14],
-                                     floating: &[ConvertibleCurveCouponV14]|
-     -> Result<(Dual2<Q>, Dual2<Q>), QuoteError> {
-        let d = market
-            .curves
-            .discount_and_projection
-            .get(discount_curve)
-            .ok_or(QuoteError::InvalidTriangularOrder)?;
-        let p = market
-            .curves
-            .discount_and_projection
-            .get(projection_curve)
-            .ok_or(QuoteError::InvalidTriangularOrder)?;
-        let yf = |date| {
-            ql_time::DayCounter::Act365Fixed.year_fraction(market.spec.as_of, date, None, None)
+            _ => return Err(invalid("lognormal forward must be positive")),
         };
-        let fixed_leg = fixed.iter().fold(Dual2::from_value(0.0), |sum, c| {
-            sum + Dual2::from_value(alpha(market, c)) * d.discount_factor(yf(c.payment_date))
-        });
-        let float_leg = floating.iter().fold(Dual2::from_value(0.0), |sum, c| {
-            let start = p.discount_factor(yf(c.accrual_start));
-            let end = p.discount_factor(yf(c.accrual_end));
-            let df = d.discount_factor(yf(c.payment_date));
-            sum + (start / end - Dual2::from_value(1.0)) * df
-        });
-        Ok((fixed_leg, float_leg))
-    };
+        // At zero vol the shared fixed-ATM limit supplies right vega.
+        // This contract also selects the exercised intrinsic on a spot tie.
+        if sigma.val() == 0.0 && forward.val() == strike.val() {
+            value += scale
+                * if is_call {
+                    forward - strike
+                } else {
+                    strike - forward
+                };
+        }
+        if !value.all_lanes_finite() || !vega.all_lanes_finite() {
+            return Err(invalid("non-finite option value or cash vega"));
+        }
+        Ok((value, vega))
+    }
 
     let price_option_with_vega_curvature_repricing =
         |vol_factor_id: &str,
@@ -440,8 +383,11 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
             Ok(base)
         };
 
-    let value_for =
+    let mut value_for =
         |axis: &ConvertibleUpfrontHedgeAxisV14| -> Result<UpfrontPriceChannelsV14<Q>, QuoteError> {
+            if market.spec.currency != axis.currency {
+                return Err(invalid("hedge currency does not match quote currency"));
+            }
             let h = &axis.instrument;
             let mut vega_channels = Vec::new();
             let mut curvature_repricing = Vec::new();
@@ -467,8 +413,7 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
                     if tau <= 0.0 || !tau.is_finite() || !strike.is_finite() || *strike < 0.0 {
                         return Err(invalid("equity option expiry/strike must be valid"));
                     }
-                    let discount_curve =
-                        discount_curve_for_currency(market, axis.currency.clone())?;
+                    let discount_curve = discount_curve_for_currency(market)?;
                     let df = discount_at(market, discount_curve, *expiry)?;
                     let forward = spot / df;
                     price_option_with_vega_curvature_repricing(
@@ -484,80 +429,32 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
                         &mut curvature_repricing,
                     )?
                 }
-                ConvertibleUpfrontHedgeKindV14::AscotRecall { recall_dates, .. } => {
-                    let discount_curve =
-                        discount_curve_for_currency(market, axis.currency.clone())?;
-                    recall_dates
-                        .iter()
-                        .try_fold(Dual2::from_value(0.0), |sum, date| {
-                            Ok(sum + discount_at(market, discount_curve, *date)?)
-                        })?
+                ConvertibleUpfrontHedgeKindV14::AscotRecall {
+                    claim_id,
+                    recall_dates,
+                    alternative,
+                } => {
+                    validate_recall(claim_id, recall_dates)?;
+                    recall_mark(claim_id, recall_dates, *alternative)?
                 }
                 ConvertibleUpfrontHedgeKindV14::StandardCouponCds {
                     credit_curve,
                     running_coupon,
-                    step_in: _,
+                    step_in,
                     coupons,
                     buyer,
                     accrued_rebate,
                 } => {
-                    let credit_block =
-                        super::curve_quote::credit_block_index(&market.spec, *credit_curve)?;
-                    let (recovery, discount_block) = match &market.spec.curves[credit_block].role {
-                        super::curve_quote::ConvertibleCurveRoleV14::Credit {
-                            recovery,
-                            discount_curve,
-                            ..
-                        } => (*recovery, *discount_curve),
-                        _ => return Err(QuoteError::InvalidTriangularOrder),
-                    };
-                    let discount_index =
-                        super::curve_quote::locate_curve_index(&market.spec, discount_block)?;
-                    let discount = market
-                        .curves
-                        .discount_and_projection
-                        .get(discount_index)
-                        .ok_or(QuoteError::InvalidTriangularOrder)?;
-                    let credit = market
-                        .curves
-                        .credit
-                        .get(*credit_curve)
-                        .ok_or(QuoteError::InvalidTriangularOrder)?;
-                    let cds = ql_credit::CreditDefaultSwap {
-                        side: if *buyer {
-                            ql_credit::ProtectionSide::Buyer
-                        } else {
-                            ql_credit::ProtectionSide::Seller
-                        },
-                        notional: 1.0,
-                        running_spread: *running_coupon,
-                        recovery_rate: recovery,
-                        payment_times: coupons
-                            .iter()
-                            .map(|c| {
-                                ql_time::DayCounter::Act365Fixed.year_fraction(
-                                    market.spec.as_of,
-                                    c.payment_date,
-                                    None,
-                                    None,
-                                )
-                            })
-                            .collect(),
-                        accrual_fractions: coupons.iter().map(|c| alpha(market, c)).collect(),
-                    };
-                    let value = ql_credit::IsdaCdsEngine::try_price(&cds, discount, credit)
-                        .map_err(|e| invalid(e.to_string()))?;
-                    let rebate_sign = if *buyer { 1.0 } else { -1.0 };
-                    value.npv
-                        + Dual2::from_value(rebate_sign * *accrued_rebate)
-                            * discount.discount_factor(
-                                ql_time::DayCounter::Act365Fixed.year_fraction(
-                                    market.spec.as_of,
-                                    axis.settlement_date,
-                                    None,
-                                    None,
-                                ),
-                            )
+                    let pv = super::curve_quote::scheduled_cds(
+                        &market.spec,
+                        &market.curves,
+                        *credit_curve,
+                        (*step_in, axis.settlement_date),
+                        coupons,
+                        Dual2::from_value(*running_coupon),
+                        *accrued_rebate,
+                    )?;
+                    if *buyer { pv } else { -pv }
                 }
                 ConvertibleUpfrontHedgeKindV14::Irs {
                     discount_curve,
@@ -566,7 +463,9 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
                     fixed,
                     floating,
                 } => {
-                    let (fixed_leg, float_leg) = swap_fixed_and_float_legs(
+                    let (fixed_leg, float_leg) = scheduled_swap_legs(
+                        market.spec.as_of,
+                        &market.curves,
                         *discount_curve,
                         *projection_curve,
                         fixed,
@@ -585,22 +484,14 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
                     payer,
                     settlement,
                 } => {
-                    let (physical_annuity, float_leg) = swap_fixed_and_float_legs(
+                    let (physical_annuity, float_leg) = scheduled_swap_legs(
+                        market.spec.as_of,
+                        &market.curves,
                         *discount_curve,
                         *projection_curve,
                         fixed,
                         floating,
                     )?;
-                    if fixed.is_empty()
-                        || floating.is_empty()
-                        || !strike.is_finite()
-                        || *strike < 0.0
-                    {
-                        return Err(invalid("swaption schedule/strike must be valid"));
-                    }
-                    if physical_annuity.val <= 0.0 {
-                        return Err(invalid("swaption annuity must be positive"));
-                    }
                     let d = &market.curves.discount_and_projection[*discount_curve];
                     let forward = float_leg / physical_annuity;
                     let annuity = match settlement {
@@ -616,7 +507,7 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
                                 ));
                             let mut cash_annuity = Dual2::from_value(0.0);
                             for c in fixed {
-                                let a = alpha(market, c);
+                                let a = coupon_alpha(market.spec.as_of, c);
                                 let denominator = Dual2::from_value(1.0) + forward * a;
                                 if denominator.val <= 0.0 {
                                     return Err(invalid("cash par-yield annuity denominator"));
@@ -651,6 +542,9 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
                     )?
                 }
             };
+            if !value.all_lanes_finite() {
+                return Err(invalid("non-finite upfront hedge value"));
+            }
             Ok((value, vega_channels, curvature_repricing))
         };
 
@@ -678,6 +572,7 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
 pub struct ConvertibleCurveQuoteLegalSetV14<'a> {
     pub config: ConvertibleNettingSetXvaConfig<'a>,
     pub margin_capital: ConvertibleMarginCapitalConfig<'a>,
+    /// Identifies claims. Inventory is measured by signed lots and face per lot.
     pub original_bindings: Vec<ConvertibleNettingTradeBinding>,
     pub face_per_lot: Vec<f64>,
     pub original_signed_lots: Vec<i64>,
@@ -699,6 +594,7 @@ pub struct ConvertibleCurveQuoteUpfrontRequestV14<'a, const Q: usize> {
 pub struct PreparedConvertibleCurveQuoteUpfrontGridV14<'a, const Q: usize> {
     request: &'a ConvertibleCurveQuoteUpfrontRequestV14<'a, Q>,
     tapes: Vec<ConvertibleCurveQuoteUnitTapeV14<Q>>,
+    hedge_tapes: Vec<usize>,
     radices: Vec<usize>,
     suffix_cardinalities: Vec<usize>,
     axis_lower_bounds: Vec<Vec<f64>>,
@@ -751,8 +647,8 @@ pub struct ConvertibleCurveQuoteUpfrontReportV14 {
     pub winner: Option<ConvertibleCurveQuoteUpfrontWinnerV14>,
 }
 
-#[derive(Clone, Debug)]
-struct PolicyEval<const Q: usize> {
+#[derive(Clone, Debug, Default)]
+struct PolicyEval {
     objective: f64,
     feasible: bool,
     remaining: Vec<Vec<Vec<i64>>>,
@@ -765,18 +661,21 @@ struct PolicyEval<const Q: usize> {
     desk_channels: Vec<[ConvertibleQuoteJet; 10]>,
 }
 
+impl PolicyEval {
+    fn infeasible() -> Self {
+        Self {
+            objective: f64::INFINITY,
+            ..Self::default()
+        }
+    }
+}
+
 fn zero_channels<const Q: usize>() -> [ConvertibleQuoteJet; 10] {
     std::array::from_fn(|_| ConvertibleQuoteJet {
         value: 0.0,
         gradient: vec![0.0; Q],
         hessian: vec![vec![0.0; Q]; Q],
     })
-}
-
-fn finite_dual<const Q: usize>(x: &Dual2<Q>) -> bool {
-    x.val.is_finite()
-        && x.d1.iter().all(|v| v.is_finite())
-        && x.d2.iter().flatten().all(|v| v.is_finite())
 }
 
 fn add_channel<const Q: usize>(dst: &mut ConvertibleQuoteJet, src: Dual2<Q>, scale: f64) {
@@ -791,36 +690,16 @@ fn add_channel<const Q: usize>(dst: &mut ConvertibleQuoteJet, src: Dual2<Q>, sca
     }
 }
 
-fn checked_i64_abs(x: i64) -> Option<u64> {
-    x.checked_abs().map(|v| v as u64)
-}
-
 fn currency_key(currency: &ccb::Currency) -> String {
     format!("{currency:?}")
 }
 
-fn outward_down(value: f64, magnitude: f64) -> f64 {
-    if value.is_nan() {
-        f64::NEG_INFINITY
-    } else if value.is_finite() {
-        (value - 8.0 * f64::EPSILON * (1.0 + magnitude.abs())).next_down()
-    } else {
-        value
-    }
-}
-
 fn add_down(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        f64::NEG_INFINITY
-    } else if a.is_finite() && b.is_finite() {
-        (a + b - 2.0 * f64::EPSILON * (a.abs() + b.abs())).next_down()
+    let sum = a + b;
+    if sum.is_finite() {
+        sum.next_down()
     } else {
-        let value = a + b;
-        if value.is_nan() {
-            f64::NEG_INFINITY
-        } else {
-            value
-        }
+        f64::NEG_INFINITY
     }
 }
 
@@ -833,15 +712,26 @@ fn execution_magnitude(execution: ConvertibleHedgeExecutionCost, face: f64) -> f
 
 impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
     fn validate(&self) -> Result<usize, ConvertibleCurveQuoteSearchErrorV14> {
+        let invalid = |message: &str| {
+            ConvertibleCurveQuoteSearchErrorV14::Input(
+                super::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(message.into()),
+            )
+        };
+        if self.market.spec.quote_units.len() != Q
+            || self
+                .market
+                .spec
+                .quote_units
+                .iter()
+                .any(|u| !u.is_finite() || *u <= 0.)
+        {
+            return Err(invalid("invalid upfront quote units"));
+        }
         if self.legal_sets.is_empty()
             || self.decision_nodes.is_empty()
             || self.scenario_weights.is_empty()
         {
-            return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                    "empty upfront quote request".into(),
-                ),
-            ));
+            return Err(invalid("empty upfront quote request"));
         }
         let mut scenario_ids = std::collections::BTreeSet::new();
         let mut weight_total = 0.0;
@@ -851,34 +741,24 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                 || !weight.is_finite()
                 || *weight < 0.0
             {
-                return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                        "invalid scenario weights".into(),
-                    ),
-                ));
+                return Err(invalid("invalid scenario weights"));
             }
             weight_total += *weight;
         }
         if !weight_total.is_finite() || weight_total <= 0.0 {
-            return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                    "scenario weights must have positive mass".into(),
-                ),
-            ));
+            return Err(invalid("scenario weights must have positive mass"));
         }
         let mut node_scenario_sets = Vec::with_capacity(self.decision_nodes.len());
+        let mut node_ids = std::collections::BTreeSet::new();
         for n in self.decision_nodes {
             let mut local = std::collections::BTreeSet::new();
             if n.id.trim().is_empty()
+                || !node_ids.insert(&n.id)
                 || n.scenario_ids.is_empty()
                 || n.scenario_ids.iter().any(|id| !scenario_ids.contains(id))
                 || n.scenario_ids.iter().any(|id| !local.insert(id))
             {
-                return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                        "invalid decision tree".into(),
-                    ),
-                ));
+                return Err(invalid("invalid decision tree"));
             }
             node_scenario_sets.push(local);
         }
@@ -888,20 +768,12 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                 .iter()
                 .any(|id| !node_scenario_sets[0].contains(id))
         {
-            return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                    "invalid decision tree".into(),
-                ),
-            ));
+            return Err(invalid("invalid decision tree"));
         }
         for i in 1..self.decision_nodes.len() {
             let n = &self.decision_nodes[i];
             let Some(parent) = n.parent else {
-                return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                        "invalid decision tree".into(),
-                    ),
-                ));
+                return Err(invalid("invalid decision tree"));
             };
             if parent >= i
                 || n.decision_date < self.decision_nodes[parent].decision_date
@@ -909,11 +781,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                     .iter()
                     .any(|id| !node_scenario_sets[parent].contains(id))
             {
-                return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                        "invalid decision tree".into(),
-                    ),
-                ));
+                return Err(invalid("invalid decision tree"));
             }
         }
         for i in 0..self.decision_nodes.len() {
@@ -925,58 +793,67 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                         .next()
                         .is_some()
                 {
-                    return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                        crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                            "invalid decision tree".into(),
-                        ),
-                    ));
+                    return Err(invalid("invalid decision tree"));
                 }
             }
         }
         let stage_count = self.decision_nodes.len();
+        let mut sets = std::collections::BTreeSet::new();
+        let mut inventory = BTreeMap::new();
         for set in self.legal_sets {
+            let set_id = set.config.csa.netting_set_id;
+            if set_id.trim().is_empty() || !sets.insert(set_id) {
+                return Err(invalid("invalid or duplicate legal set"));
+            }
+            for ((binding, &face), &lots) in set
+                .original_bindings
+                .iter()
+                .zip(&set.face_per_lot)
+                .zip(&set.original_signed_lots)
+            {
+                if binding.trade_id.trim().is_empty()
+                    || !(face * lots as f64).is_finite()
+                    || inventory
+                        .insert((set_id, binding.trade_id.as_str()), (face, binding))
+                        .is_some()
+                {
+                    return Err(invalid("invalid or duplicate inventory binding"));
+                }
+            }
             if set.original_bindings.len() != set.face_per_lot.len()
                 || set.original_bindings.len() != set.original_signed_lots.len()
                 || set.face_per_lot.iter().any(|x| !x.is_finite() || *x <= 0.0)
-                || set
-                    .original_signed_lots
-                    .iter()
-                    .any(|x| checked_i64_abs(*x).is_none())
+                || set.original_signed_lots.contains(&i64::MIN)
             {
-                return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                        "invalid signed lot inventory".into(),
-                    ),
-                ));
+                return Err(invalid("invalid signed lot inventory"));
             }
         }
         for c in self.compression {
             if c.node >= stage_count
                 || !c.leg.execution.validate()
-                || !c.leg.face_per_lot.is_finite()
-                || c.leg.face_per_lot <= 0.0
+                || !c.leg.cash_price_per_face.is_finite()
+                || inventory
+                    .get(&(c.leg.netting_set_id.as_str(), c.leg.trade_id.as_str()))
+                    .is_none_or(|(face, _)| *face != c.leg.face_per_lot)
                 || c.leg.max_removed_lots > i64::MAX as u64
+                || c.leg.max_removed_lots >= usize::MAX as u64
             {
-                return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                        "invalid staged compression".into(),
-                    ),
-                ));
+                return Err(invalid("invalid staged compression"));
             }
         }
         for n in self.novations {
+            let src = inventory.get(&(n.source_set.as_str(), n.source_trade.as_str()));
+            let dst = inventory.get(&(n.destination_set.as_str(), n.destination_trade.as_str()));
             if n.node >= stage_count
+                || n.source_set == n.destination_set
+                || src.zip(dst).is_none_or(|((a, source), (b, destination))| {
+                    *a != n.face_per_lot || *b != n.face_per_lot || !source.same_claim(destination)
+                })
                 || n.lot_choices.is_empty()
                 || n.lot_choices.windows(2).any(|w| w[1] < w[0])
-                || !n.face_per_lot.is_finite()
-                || n.face_per_lot <= 0.0
                 || !n.execution.validate()
             {
-                return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                        "invalid staged novation".into(),
-                    ),
-                ));
+                return Err(invalid("invalid staged novation"));
             }
         }
         let mut hedge_ids = std::collections::BTreeSet::new();
@@ -989,22 +866,22 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                 || !h.premium_cash_per_long_unit.is_finite()
                 || !h.execution.validate()
             {
-                return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                        "invalid upfront hedge axis".into(),
-                    ),
-                ));
+                return Err(invalid("invalid upfront hedge axis"));
+            }
+            if let ConvertibleUpfrontHedgeKindV14::AscotRecall {
+                claim_id,
+                recall_dates,
+                ..
+            } = &h.instrument
+            {
+                validate_recall(claim_id, recall_dates)?;
             }
             if !self
                 .legal_sets
                 .iter()
                 .any(|s| s.config.csa.netting_set_id == h.netting_set_id)
             {
-                return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                        "unknown upfront hedge netting set".into(),
-                    ),
-                ));
+                return Err(invalid("unknown upfront hedge netting set"));
             }
         }
         let mut limit_ids = std::collections::BTreeSet::new();
@@ -1016,11 +893,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                 || (l.lower.is_none() && l.upper.is_none())
                 || l.lower.zip(l.upper).is_some_and(|(a, b)| a > b)
             {
-                return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                        "invalid stress limit".into(),
-                    ),
-                ));
+                return Err(invalid("invalid stress limit"));
             }
             if l.netting_set_id.as_ref().is_some_and(|set_id| {
                 !self
@@ -1028,11 +901,26 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                     .iter()
                     .any(|s| s.config.csa.netting_set_id == set_id)
             }) {
-                return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                        "unknown stress limit set".into(),
-                    ),
-                ));
+                return Err(invalid("unknown stress limit set"));
+            }
+            if let ConvertibleStressLimitMetric::PostedIm { time } = l.metric
+                && (!nonnegative(time)
+                    || self
+                        .legal_sets
+                        .iter()
+                        .filter(|s| {
+                            l.netting_set_id
+                                .as_ref()
+                                .is_none_or(|id| id == s.config.csa.netting_set_id)
+                        })
+                        .any(|s| {
+                            s.config
+                                .horizon_times
+                                .get(..s.config.exposure_horizon_count)
+                                .is_none_or(|times| !times.contains(&time))
+                        }))
+            {
+                return Err(invalid("IM limit requires explicit native observation"));
             }
             if let ConvertibleStressLimitMetric::SpotGammaTotalXva { equity_id } = &l.metric {
                 let mut spot_slot = None;
@@ -1048,11 +936,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                     }
                 }
                 if matches != 1 || spot_slot.is_none_or(|index| index >= Q) {
-                    return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                        crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                            "unknown gamma-limit equity".into(),
-                        ),
-                    ));
+                    return Err(invalid("unknown gamma-limit equity"));
                 }
             }
         }
@@ -1071,47 +955,45 @@ pub fn prepare_convertible_curve_quote_upfront_grid_v14<'a, const Q: usize>(
 ) -> Result<PreparedConvertibleCurveQuoteUpfrontGridV14<'a, Q>, ConvertibleCurveQuoteSearchErrorV14>
 {
     let stages = request.validate()?;
-    let tapes = price_units(request).map_err(ConvertibleCurveQuoteSearchErrorV14::Input)?;
-    if tapes.iter().any(|t| {
-        t.instrument_id.trim().is_empty()
-            || t.nodes.iter().any(|n| {
-                n.scenario >= request.scenario_weights.len()
-                    || !finite_dual(&n.mark)
-                    || !finite_dual(&n.paid_cash)
-                    || n.delta_channels.iter().any(|x| !finite_dual(x))
-                    || n.vega_channels.iter().any(|x| {
-                        !finite_dual(&x.volatility) || !finite_dual(&x.cash_vega_per_unit_vol)
-                    })
-                    || n.curvature_repricing.iter().any(|x| {
-                        !finite_dual(&x.base_value)
-                            || !finite_dual(&x.up_value)
-                            || !finite_dual(&x.down_value)
-                    })
-            })
-    }) {
-        return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-            crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                "non-finite unit tape".into(),
-            ),
-        ));
-    }
+    use super::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput;
+    let tapes = price_units(request)?;
+    let known = |id: &str| request.bucketed_margin.factors().iter().any(|f| f.id == id);
     let mut ids = BTreeMap::new();
     for (i, t) in tapes.iter().enumerate() {
-        if ids.insert(t.instrument_id.clone(), i).is_some() {
-            return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                    "duplicate unit tape".into(),
-                ),
-            ));
+        if t.instrument_id.trim().is_empty() || ids.insert(t.instrument_id.as_str(), i).is_some() {
+            return Err(InvalidInput("empty or duplicate unit tape id".into()).into());
+        }
+        for n in &t.nodes {
+            if n.scenario >= request.scenario_weights.len()
+                || !n.mark.all_lanes_finite()
+                || !n.paid_cash.all_lanes_finite()
+                || n.delta_channels.iter().any(|x| !x.all_lanes_finite())
+                || n.vega_channels.iter().any(|x| {
+                    !known(&x.factor_id)
+                        || x.volatility.val < 0.0
+                        || !x.volatility.all_lanes_finite()
+                        || !x.cash_vega_per_unit_vol.all_lanes_finite()
+                })
+                || n.curvature_repricing.iter().any(|x| {
+                    !known(&x.factor_id)
+                        || !x.base_value.all_lanes_finite()
+                        || !x.up_value.all_lanes_finite()
+                        || !x.down_value.all_lanes_finite()
+                })
+            {
+                return Err(InvalidInput("invalid unit tape channel or factor".into()).into());
+            }
         }
     }
-    if request.hedges.iter().any(|h| !ids.contains_key(&h.id)) {
-        return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-            crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                "missing unit tape for upfront instrument".into(),
-            ),
-        ));
-    }
+    let hedge_tapes: Vec<_> = request
+        .hedges
+        .iter()
+        .map(|h| {
+            ids.get(h.id.as_str())
+                .copied()
+                .ok_or_else(|| InvalidInput("missing unit tape for upfront instrument".into()))
+        })
+        .collect::<Result<_, _>>()?;
     let mut radices = Vec::new();
     radices.extend(
         request
@@ -1124,19 +1006,15 @@ pub fn prepare_convertible_curve_quote_upfront_grid_v14<'a, const Q: usize>(
     let mut suffix = vec![1usize; radices.len() + 1];
     for i in (0..radices.len()).rev() {
         suffix[i] = suffix[i + 1].checked_mul(radices[i]).ok_or_else(|| {
-            ConvertibleCurveQuoteSearchErrorV14::Input(
-                crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                    "policy grid cardinality overflow".into(),
-                ),
-            )
+            ConvertibleCurveQuoteSearchErrorV14::Input(QuoteError::InvalidInput(
+                "policy grid cardinality overflow".into(),
+            ))
         })?;
     }
     let total = suffix[0];
     if total == 0 {
         return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-            crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
-                "empty policy grid".into(),
-            ),
+            QuoteError::InvalidInput("empty policy grid".into()),
         ));
     }
     let total_weight: f64 = request
@@ -1165,23 +1043,50 @@ pub fn prepare_convertible_curve_quote_upfront_grid_v14<'a, const Q: usize>(
                 / total_weight
         })
         .collect::<Vec<_>>();
-    let mut subtree_nodes = vec![Vec::new(); stages];
-    for (u, subtree) in subtree_nodes.iter_mut().enumerate() {
-        for v in u..stages {
-            let mut ancestor = v == u;
-            let mut current = v;
-            while !ancestor {
-                let Some(parent) = request.decision_nodes[current].parent else {
-                    break;
-                };
-                if parent == u {
-                    ancestor = true;
+    // A pooled vega channel has one volatility per market state. Reject
+    // conflicting raw inputs before the first matching factor is selected.
+    let mut vols = BTreeMap::new();
+    for (h, &t) in request.hedges.iter().zip(&hedge_tapes) {
+        let ccy = currency_key(&h.currency);
+        if matches!(
+            h.instrument,
+            ConvertibleUpfrontHedgeKindV14::AscotRecall { .. }
+        ) && !tapes[t]
+            .nodes
+            .iter()
+            .any(|n| node_scenario_mask[h.node][n.scenario])
+        {
+            return Err(InvalidInput("no ASCOT recall mark at the decision node".into()).into());
+        }
+        for n in &tapes[t].nodes {
+            if !node_scenario_mask[h.node][n.scenario] {
+                continue;
+            }
+            for v in &n.vega_channels {
+                let key = (
+                    &h.netting_set_id,
+                    ccy.clone(),
+                    n.scenario,
+                    n.path,
+                    n.time_index,
+                    &v.factor_id,
+                );
+                if let Some(prior) = vols.insert(key, &v.volatility)
+                    && (prior.val != v.volatility.val
+                        || prior.d1 != v.volatility.d1
+                        || prior.d2 != v.volatility.d2)
+                {
+                    return Err(InvalidInput("conflicting pooled volatility inputs".into()).into());
                 }
-                current = parent;
             }
-            if ancestor {
-                subtree.push(v);
-            }
+        }
+    }
+    let mut subtree_nodes = vec![Vec::new(); stages];
+    for leaf in 0..stages {
+        let mut current = Some(leaf);
+        while let Some(node) = current {
+            subtree_nodes[node].push(leaf);
+            current = request.decision_nodes[node].parent;
         }
     }
     let leaf_node_for_scenario = (0..request.scenario_weights.len())
@@ -1192,8 +1097,22 @@ pub fn prepare_convertible_curve_quote_upfront_grid_v14<'a, const Q: usize>(
                 .expect("validated root scenario coverage")
         })
         .collect::<Vec<_>>();
-    let axis_lower_bounds =
-        axis_lower_bounds(request, &tapes, &radices, &node_scenario_mask, &node_prob);
+    // Only the canonical prefix is reachable. A large permitted lot count
+    // must not allocate one entry per choice outside the pricing budget.
+    let budget = request.max_evaluations.min(total);
+    let reachable: Vec<_> = radices
+        .iter()
+        .zip(&suffix[1..])
+        .map(|(&radix, &width)| radix.min(budget.div_ceil(width)))
+        .collect();
+    let axis_lower_bounds = axis_lower_bounds(
+        request,
+        &tapes,
+        &hedge_tapes,
+        &reachable,
+        &node_scenario_mask,
+        &node_prob,
+    )?;
     let mut suffix_lower_bounds = vec![0.0; radices.len() + 1];
     for i in (0..radices.len()).rev() {
         suffix_lower_bounds[i] = add_down(
@@ -1220,6 +1139,7 @@ pub fn prepare_convertible_curve_quote_upfront_grid_v14<'a, const Q: usize>(
     Ok(PreparedConvertibleCurveQuoteUpfrontGridV14 {
         request,
         tapes,
+        hedge_tapes,
         radices,
         suffix_cardinalities: suffix,
         axis_lower_bounds,
@@ -1229,49 +1149,61 @@ pub fn prepare_convertible_curve_quote_upfront_grid_v14<'a, const Q: usize>(
         node_prob,
         leaf_node_for_scenario,
         total,
-        budget: request.max_evaluations.min(total),
+        budget,
         stages,
     })
-}
-
-fn decode(mut rank: usize, radices: &[usize], indices: &mut [usize]) {
-    for (i, r) in radices.iter().enumerate().rev() {
-        indices[i] = rank % *r;
-        rank /= *r;
-    }
 }
 
 fn weighted_tape_primitive<const Q: usize>(
     request: &ConvertibleCurveQuoteUpfrontRequestV14<'_, Q>,
     scenario_mask: &[bool],
     tape: &ConvertibleCurveQuoteUnitTapeV14<Q>,
-) -> f64 {
+) -> (f64, f64) {
     let total_weight: f64 = request.scenario_weights.iter().map(|(_, w)| *w).sum();
-    tape.nodes
-        .iter()
-        .filter(|node| scenario_mask.get(node.scenario).copied().unwrap_or(false))
-        .map(|node| {
-            let weight = request
-                .scenario_weights
-                .get(node.scenario)
-                .map(|(_, w)| *w)
-                .unwrap_or(0.0)
-                / total_weight;
-            weight * (node.mark.val + node.paid_cash.val)
-        })
-        .sum()
+    let mut value = 0.0;
+    let mut magnitude = 0.0;
+    for node in tape.nodes.iter().filter(|n| scenario_mask[n.scenario]) {
+        let weight = request.scenario_weights[node.scenario].1 / total_weight;
+        value += weight * (node.mark.val + node.paid_cash.val);
+        magnitude += weight * (node.mark.val.abs() + node.paid_cash.val.abs());
+    }
+    (value, magnitude)
 }
 
 fn axis_lower_bounds<const Q: usize>(
     request: &ConvertibleCurveQuoteUpfrontRequestV14<'_, Q>,
     tapes: &[ConvertibleCurveQuoteUnitTapeV14<Q>],
+    hedge_tapes: &[usize],
     radices: &[usize],
     node_scenario_mask: &[Vec<bool>],
     node_prob: &[f64],
-) -> Vec<Vec<f64>> {
+) -> Result<Vec<Vec<f64>>, ConvertibleCurveQuoteSearchErrorV14> {
+    // Leaf evaluation regroups marks by legal set, currency, path and time,
+    // while axis bounds sum by tape. Bound both accumulation orders using
+    // gross terms before cancellation. Count the additions in both sums,
+    // grouping, quantity/weight products, and staged cash and fee rollups.
+    let terms = 1.0
+        + radices.len() as f64
+        + node_prob.len() as f64
+        + tapes.iter().map(|t| t.nodes.len() as f64).sum::<f64>();
+    let eps = 32.0 * terms * f64::EPSILON;
+    let outward_down = |value: f64, magnitude: f64| {
+        if eps < 0.5 && value.is_finite() && magnitude.is_finite() {
+            (value - eps / (1.0 - eps) * (1.0 + magnitude)).next_down()
+        } else {
+            f64::NEG_INFINITY
+        }
+    };
     let mut rows = Vec::with_capacity(radices.len());
     for (axis, radix) in radices.iter().copied().enumerate() {
-        let mut row = Vec::with_capacity(radix);
+        let mut row = Vec::new();
+        row.try_reserve_exact(radix).map_err(|_| {
+            ConvertibleCurveQuoteSearchErrorV14::Input(
+                super::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                    "policy bound table too large".into(),
+                ),
+            )
+        })?;
         if axis < request.compression.len() {
             let leg = &request.compression[axis].leg;
             let probability = node_prob[request.compression[axis].node];
@@ -1320,19 +1252,18 @@ fn axis_lower_bounds<const Q: usize>(
                 }
             }
         } else {
-            let h = &request.hedges[axis - request.compression.len() - request.novations.len()];
-            let primitive = tapes
-                .iter()
-                .find(|t| t.instrument_id == h.id)
-                .map(|t| weighted_tape_primitive(request, &node_scenario_mask[h.node], t))
-                .unwrap_or(0.0);
+            let index = axis - request.compression.len() - request.novations.len();
+            let h = &request.hedges[index];
+            let tape = &tapes[hedge_tapes[index]];
+            let (primitive, gross) =
+                weighted_tape_primitive(request, &node_scenario_mask[h.node], tape);
             let probability = node_prob[h.node];
             for choice in 0..radix {
                 let q = h.quantity_choices[choice] as f64;
                 let execution = h.execution.at(q);
                 let value =
                     q * primitive + probability * (execution - q * h.premium_cash_per_long_unit);
-                let magnitude = (q * primitive).abs()
+                let magnitude = q.abs() * gross
                     + probability.abs()
                         * (execution_magnitude(h.execution, q)
                             + (q * h.premium_cash_per_long_unit).abs());
@@ -1341,16 +1272,22 @@ fn axis_lower_bounds<const Q: usize>(
         }
         rows.push(row);
     }
-    rows
+    Ok(rows)
 }
 
 impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
-    fn axis_count(&self) -> usize {
-        self.radices.len()
+    /// Normalized helper Jacobian for a calibrated market matching the grid's
+    /// quote registry, scalar curves, gradients and Hessians. This check is
+    /// independent of the chosen policy and does not reprice any unit tapes.
+    pub fn bound_quote_jacobian(
+        &self,
+        market: &ConvertibleCurveQuotePullbackV14<Q>,
+    ) -> Result<Vec<Vec<f64>>, QuoteError> {
+        market.bound_quote_jacobian(self.request.market)
     }
 
-    fn tape(&self, id: &str) -> Option<&ConvertibleCurveQuoteUnitTapeV14<Q>> {
-        self.tapes.iter().find(|t| t.instrument_id == id)
+    fn axis_count(&self) -> usize {
+        self.radices.len()
     }
 
     fn base_original(&self) -> Vec<Vec<i64>> {
@@ -1393,9 +1330,7 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
             let q = T::from_f64(
                 self.request.hedges[i].quantity_choices[indices[hedge_offset + i]] as f64,
             );
-            let Some(tape) = self.tape(&h.id) else {
-                continue;
-            };
+            let tape = &self.tapes[self.hedge_tapes[i]];
             for node in tape
                 .nodes
                 .iter()
@@ -1562,28 +1497,33 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
         Ok((margin.total, abs_kink || margin.non_differentiable))
     }
 
-    fn evaluate_filtered_nodes<T: UpfrontNodeScalar<Q>>(
+    /// Compression and novation both remove a signed lot from every
+    /// descendant. Verify the entire subtree before changing its inventory.
+    fn remove_lots(
         &self,
-        indices: &[usize],
-        scenario_index: usize,
-        netting_set_id: Option<&str>,
-        remaining: &[Vec<Vec<i64>>],
-        spot_slot: Option<usize>,
-    ) -> Result<FilteredNodesEval<T>, AscotXvaError> {
-        let nodes = self.filtered_nodes::<T>(indices, scenario_index, netting_set_id, remaining);
-        let mut total = T::zero();
-        let mut margins = Vec::with_capacity(nodes.len());
-        let mut kink = false;
-        for ((_, _, _, time_index), node) in nodes {
-            let (margin_total, node_kink) = self.evaluate_node_margin(&node, spot_slot)?;
-            total += node.mark + node.paid_cash + margin_total;
-            margins.push((time_index, margin_total));
-            kink |= node_kink;
+        remaining: &mut [Vec<Vec<i64>>],
+        stage: usize,
+        (set, trade): (usize, usize),
+        choice: u64,
+    ) -> Option<i64> {
+        let sign = remaining[stage][set][trade].signum();
+        let subtree = &self.subtree_nodes[stage];
+        if choice > 0
+            && subtree.iter().any(|&v| {
+                let balance = remaining[v][set][trade];
+                balance.signum() != sign || balance.unsigned_abs() < choice
+            })
+        {
+            return None;
         }
-        Ok((total, margins, kink))
+        let lots = choice as i64 * sign;
+        for &v in subtree {
+            remaining[v][set][trade] -= lots;
+        }
+        Some(lots)
     }
 
-    fn evaluate(&self, indices: &[usize]) -> Result<PolicyEval<Q>, AscotXvaError> {
+    fn evaluate(&self, indices: &[usize]) -> Result<PolicyEval, AscotXvaError> {
         if indices.len() != self.axis_count()
             || indices
                 .iter()
@@ -1594,56 +1534,19 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
                 "upfront policy index out of range",
             ));
         }
-        let sets = self.request.legal_sets.len();
-        let mut remaining = vec![vec![vec![0_i64; 0]; sets]; self.stages];
-        remaining[0] = self.base_original();
-        for stage in 1..self.stages {
-            remaining[stage] = remaining[stage - 1].clone();
-        }
+        let mut remaining = vec![self.base_original(); self.stages];
         let mut stage_cash = vec![0.0; self.stages];
         let mut stage_fees = vec![0.0; self.stages];
         let mut compressed = 0.0;
         let mut novated = 0.0;
-        let mut channels = vec![zero_channels::<Q>(); self.tapes.len()];
-        let mut desk_channels = vec![zero_channels::<Q>(); self.tapes.len()];
-
         for (axis, c) in self.request.compression.iter().enumerate() {
             let choice = indices[axis] as u64;
             let (s, t) = self
                 .locate_trade(&c.leg.netting_set_id, &c.leg.trade_id)
                 .ok_or(AscotXvaError::InvalidInput("compression trade not bound"))?;
-            let sign = remaining[c.node][s][t].signum();
-            let available = checked_i64_abs(remaining[c.node][s][t]).unwrap_or(0);
-            if choice > available
-                || (choice > 0
-                    && (sign == 0
-                        || self.subtree_nodes[c.node].iter().any(|&v| {
-                            remaining[v][s][t].signum() != sign
-                                || checked_i64_abs(remaining[v][s][t]).unwrap_or(0) < choice
-                        })))
-            {
-                return Ok(PolicyEval {
-                    objective: f64::INFINITY,
-                    feasible: false,
-                    remaining,
-                    stage_cash,
-                    stage_fees,
-                    compressed,
-                    novated,
-                    limits: Vec::new(),
-                    channels,
-                    desk_channels,
-                });
-            }
-            let lots = choice as i64 * sign;
-            for &v in &self.subtree_nodes[c.node] {
-                remaining[v][s][t] =
-                    remaining[v][s][t]
-                        .checked_sub(lots)
-                        .ok_or(AscotXvaError::InvalidInput(
-                            "compression inventory overflow",
-                        ))?;
-            }
+            let Some(lots) = self.remove_lots(&mut remaining, c.node, (s, t), choice) else {
+                return Ok(PolicyEval::infeasible());
+            };
             let face = lots as f64 * c.leg.face_per_lot;
             stage_cash[c.node] += face * c.leg.cash_price_per_face;
             stage_fees[c.node] += c.leg.execution.at(-face);
@@ -1661,35 +1564,10 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
                 .ok_or(AscotXvaError::InvalidInput(
                     "novation destination not bound",
                 ))?;
-            let sign = remaining[n.node][ss][st].signum();
-            if checked_i64_abs(remaining[n.node][ss][st]).unwrap_or(0) < choice as u64
-                || (choice > 0
-                    && (sign == 0
-                        || self.subtree_nodes[n.node].iter().any(|&v| {
-                            remaining[v][ss][st].signum() != sign
-                                || checked_i64_abs(remaining[v][ss][st]).unwrap_or(0)
-                                    < choice as u64
-                        })))
-            {
-                return Ok(PolicyEval {
-                    objective: f64::INFINITY,
-                    feasible: false,
-                    remaining,
-                    stage_cash,
-                    stage_fees,
-                    compressed,
-                    novated,
-                    limits: Vec::new(),
-                    channels,
-                    desk_channels,
-                });
-            }
-            let lots = choice * sign;
-            for &v in &self.subtree_nodes[n.node] {
-                remaining[v][ss][st] = remaining[v][ss][st]
-                    .checked_sub(lots)
-                    .ok_or(AscotXvaError::InvalidInput("novation inventory overflow"))?;
-            }
+            let Some(lots) = self.remove_lots(&mut remaining, n.node, (ss, st), choice as u64)
+            else {
+                return Ok(PolicyEval::infeasible());
+            };
             // The destination lot is effective at the decision node and is
             // inherited by every descendant, including the node itself.
             for &v in &self.subtree_nodes[n.node] {
@@ -1701,72 +1579,60 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
             stage_fees[n.node] += n.execution.at(face);
             novated += face.abs();
         }
+        let mut channels = vec![zero_channels::<Q>(); self.tapes.len()];
+        let mut desk_channels = vec![zero_channels::<Q>(); self.tapes.len()];
         let total_weight: f64 = self.request.scenario_weights.iter().map(|(_, w)| *w).sum();
         let hedge_offset = self.request.compression.len() + self.request.novations.len();
         for (i, h) in self.request.hedges.iter().enumerate() {
             let q = h.quantity_choices[indices[hedge_offset + i]] as f64;
             stage_cash[h.node] += q * h.premium_cash_per_long_unit;
             stage_fees[h.node] += h.execution.at(q);
-            if let Some(tape) = self.tape(&h.id) {
-                let ti = self
-                    .tapes
-                    .iter()
-                    .position(|t| t.instrument_id == h.id)
-                    .expect("validated unit tape");
-                for node in &tape.nodes {
-                    if !self.node_scenario_mask[h.node][node.scenario] {
-                        continue;
-                    }
-                    let scenario_prob =
-                        self.request.scenario_weights[node.scenario].1 / total_weight;
-                    for (j, x) in node.delta_channels.iter().enumerate() {
-                        if j < 10 {
-                            add_channel(&mut channels[ti][j], *x, q * scenario_prob);
-                        }
-                    }
+            let ti = self.hedge_tapes[i];
+            let tape = &self.tapes[ti];
+            for node in &tape.nodes {
+                if !self.node_scenario_mask[h.node][node.scenario] {
+                    continue;
                 }
-                for j in 0..10 {
-                    desk_channels[ti][j].value = channels[ti][j].value;
-                    for a in 0..Q {
-                        desk_channels[ti][j].gradient[a] =
-                            channels[ti][j].gradient[a] * self.request.market.spec.quote_units[a];
-                        for b in 0..Q {
-                            desk_channels[ti][j].hessian[a][b] = channels[ti][j].hessian[a][b]
-                                * self.request.market.spec.quote_units[a]
-                                * self.request.market.spec.quote_units[b];
-                        }
+                let scenario_prob = self.request.scenario_weights[node.scenario].1 / total_weight;
+                for (channel, x) in channels[ti].iter_mut().zip(&node.delta_channels) {
+                    add_channel(channel, *x, q * scenario_prob);
+                }
+            }
+            for j in 0..10 {
+                desk_channels[ti][j].value = channels[ti][j].value;
+                for a in 0..Q {
+                    desk_channels[ti][j].gradient[a] =
+                        channels[ti][j].gradient[a] * self.request.market.spec.quote_units[a];
+                    for b in 0..Q {
+                        desk_channels[ti][j].hessian[a][b] =
+                            super::quote_novation::quote_unit_product(
+                                channels[ti][j].hessian[a][b],
+                                self.request.market.spec.quote_units[a],
+                                self.request.market.spec.quote_units[b],
+                            );
                     }
                 }
             }
         }
-
-        let mut scenario_costs = self
-            .request
-            .scenario_weights
-            .iter()
-            .map(|(id, _)| (id.clone(), 0.0))
-            .collect::<Vec<_>>();
-        let mut scenario_margin_by_time = Vec::new();
+        let mut observations = Vec::new();
         let mut weighted_primitive = 0.0;
         let mut margin_cost = 0.0;
-        for (scenario, (scenario_id, scenario_weight)) in
-            self.request.scenario_weights.iter().enumerate()
-        {
-            let scenario_index = self
-                .request
-                .scenario_weights
-                .iter()
-                .position(|(id, _)| id == scenario_id)
-                .unwrap();
-            for ((_, _, _, time_index), node) in
+        for (scenario, (_, weight)) in self.request.scenario_weights.iter().enumerate() {
+            for ((set, _, _, index), node) in
                 self.filtered_nodes::<f64>(indices, scenario, None, &remaining)
             {
-                let (margin_total, _) = self.evaluate_node_margin(&node, None)?;
+                let (margin, _) = self.evaluate_node_margin(&node, None)?;
                 let primitive = node.mark + node.paid_cash;
-                scenario_costs[scenario_index].1 += primitive + margin_total;
-                scenario_margin_by_time.push((scenario_id.clone(), time_index, margin_total));
-                weighted_primitive += scenario_weight / total_weight * primitive;
-                margin_cost += scenario_weight / total_weight * margin_total;
+                let date = self
+                    .request
+                    .legal_sets
+                    .iter()
+                    .find(|s| s.config.csa.netting_set_id == set)
+                    .and_then(|s| s.config.horizon_times.get(index))
+                    .copied();
+                observations.push((scenario, set, date, primitive + margin, margin));
+                weighted_primitive += weight / total_weight * primitive;
+                margin_cost += weight / total_weight * margin;
             }
         }
         let staged_objective = self
@@ -1784,24 +1650,6 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
         }
         let mut limits = Vec::with_capacity(self.request.limits.len());
         let mut feasible = true;
-        let native_horizon_time = |time_index: usize, set_id: Option<&str>| {
-            self.request
-                .legal_sets
-                .first()
-                .and_then(|_| {
-                    set_id
-                        .and_then(|id| {
-                            self.request
-                                .legal_sets
-                                .iter()
-                                .find(|set| set.config.csa.netting_set_id == id)
-                        })
-                        .or_else(|| self.request.legal_sets.first())
-                })
-                .and_then(|set| set.config.horizon_times.get(time_index))
-                .copied()
-                .unwrap_or(time_index as f64)
-        };
         for limit in self.request.limits {
             let scenario_index = self
                 .request
@@ -1809,50 +1657,17 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
                 .iter()
                 .position(|(id, _)| id == &limit.scenario_id)
                 .ok_or(AscotXvaError::InvalidInput("unknown stress limit scenario"))?;
+            let selected = observations.iter().filter(|(sc, id, ..)| {
+                *sc == scenario_index && limit.netting_set_id.as_ref().is_none_or(|set| set == id)
+            });
             let value = match &limit.metric {
                 ConvertibleStressLimitMetric::TotalXvaCost => {
-                    if let Some(set_id) = limit.netting_set_id.as_deref() {
-                        self.evaluate_filtered_nodes::<f64>(
-                            indices,
-                            scenario_index,
-                            Some(set_id),
-                            &remaining,
-                            None,
-                        )?
-                        .0
-                    } else {
-                        scenario_costs[scenario_index].1
-                    }
+                    selected.fold(0.0, |sum, row| sum + row.3)
                 }
-                ConvertibleStressLimitMetric::PostedIm { time } => {
-                    if let Some(set_id) = limit.netting_set_id.as_deref() {
-                        self.evaluate_filtered_nodes::<f64>(
-                            indices,
-                            scenario_index,
-                            Some(set_id),
-                            &remaining,
-                            None,
-                        )?
-                        .1
-                        .into_iter()
-                        .filter(|(ti, _)| {
-                            (native_horizon_time(*ti, limit.netting_set_id.as_deref()) - *time)
-                                .abs()
-                                <= 1e-12
-                        })
-                        .map(|(_, v)| v)
-                        .sum()
-                    } else {
-                        scenario_margin_by_time
-                            .iter()
-                            .filter(|(id, ti, _)| {
-                                id == &limit.scenario_id
-                                    && (native_horizon_time(*ti, None) - *time).abs() <= 1e-12
-                            })
-                            .map(|(_, _, v)| *v)
-                            .sum()
-                    }
-                }
+                ConvertibleStressLimitMetric::PostedIm { time } => selected
+                    .filter(|row| row.2 == Some(*time))
+                    .map(|row| row.4)
+                    .sum(),
                 ConvertibleStressLimitMetric::GrossFace => self
                     .request
                     .legal_sets
@@ -1868,9 +1683,7 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
                         remaining[self.leaf_node_for_scenario[scenario_index]][s]
                             .iter()
                             .enumerate()
-                            .map(|(i, lots)| {
-                                lots.abs() as f64 * set.face_per_lot.get(i).copied().unwrap_or(0.0)
-                            })
+                            .map(|(i, lots)| lots.unsigned_abs() as f64 * set.face_per_lot[i])
                             .sum::<f64>()
                     })
                     .sum(),
@@ -1891,29 +1704,26 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
                             .then_some(index)
                         })
                         .ok_or(AscotXvaError::InvalidInput("unknown gamma-limit equity"))?;
-                    let (total_xva_jet, _, kink) = self.evaluate_filtered_nodes::<Dual2<Q>>(
-                        indices,
-                        scenario_index,
-                        limit.netting_set_id.as_deref(),
-                        &remaining,
-                        Some(spot_slot),
-                    )?;
-                    let value = total_xva_jet.d2[spot_slot][spot_slot];
-                    if kink
-                        || !value.is_finite()
-                        || limit.lower.is_some_and(|lower| value < lower)
-                        || limit.upper.is_some_and(|upper| value > upper)
+                    let mut total_xva_jet = Dual2::<Q>::zero();
+                    for node in self
+                        .filtered_nodes::<Dual2<Q>>(
+                            indices,
+                            scenario_index,
+                            limit.netting_set_id.as_deref(),
+                            &remaining,
+                        )
+                        .into_values()
                     {
-                        feasible = false;
+                        let (margin, kink) = self.evaluate_node_margin(&node, Some(spot_slot))?;
+                        feasible &= !kink;
+                        total_xva_jet += node.mark + node.paid_cash + margin;
                     }
-                    value
+                    total_xva_jet.d2[spot_slot][spot_slot]
                 }
             };
-            if !matches!(
-                &limit.metric,
-                ConvertibleStressLimitMetric::SpotGammaTotalXva { .. }
-            ) && (limit.lower.is_some_and(|lower| value < lower)
-                || limit.upper.is_some_and(|upper| value > upper))
+            if !value.is_finite()
+                || limit.lower.is_some_and(|lower| value < lower)
+                || limit.upper.is_some_and(|upper| value > upper)
             {
                 feasible = false;
             }
@@ -1935,7 +1745,7 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
 
     fn report_from_best(
         &self,
-        best: Option<(usize, Vec<usize>, PolicyEval<Q>)>,
+        best: Option<(usize, Vec<usize>, PolicyEval)>,
         priced: usize,
         pruned: usize,
         uncertified: usize,
@@ -1971,16 +1781,10 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
     }
 }
 
-fn better<const Q: usize>(
-    a: &PolicyEval<Q>,
-    rank: usize,
-    b: &(usize, Vec<usize>, PolicyEval<Q>),
-) -> bool {
-    a.objective < b.2.objective
-        || (a.objective == b.2.objective
-            && (a.compressed > b.2.compressed
-                || (a.compressed == b.2.compressed
-                    && (a.novated < b.2.novated || (a.novated == b.2.novated && rank < b.0)))))
+fn better(a: &PolicyEval, rank: usize, b: &(usize, Vec<usize>, PolicyEval)) -> bool {
+    use super::quote_novation::quote_order_key;
+    quote_order_key(a.objective, a.compressed, a.novated, rank)
+        < quote_order_key(b.2.objective, b.2.compressed, b.2.novated, b.0)
 }
 
 fn upfront_subtree_count(rank: usize, suffix: usize, budget: usize) -> usize {
@@ -1990,9 +1794,10 @@ fn upfront_subtree_count(rank: usize, suffix: usize, budget: usize) -> usize {
 struct UpfrontBnbVisitor<'g, const Q: usize> {
     grid: &'g PreparedConvertibleCurveQuoteUpfrontGridV14<'g, Q>,
     indices: &'g mut [usize],
-    best: &'g mut Option<(usize, Vec<usize>, PolicyEval<Q>)>,
+    best: &'g mut Option<(usize, Vec<usize>, PolicyEval)>,
     priced: &'g mut usize,
     pruned: &'g mut usize,
+    uncertified: usize,
 }
 
 impl<'g, const Q: usize> UpfrontBnbVisitor<'g, Q> {
@@ -2008,7 +1813,9 @@ impl<'g, const Q: usize> UpfrontBnbVisitor<'g, Q> {
             return Ok(());
         }
         let lower = add_down(partial_lower, self.grid.suffix_lower_bounds[depth]);
-        if let Some(current) = self.best.as_ref()
+        if !lower.is_finite() {
+            self.uncertified += 1;
+        } else if let Some(current) = self.best.as_ref()
             && lower > current.2.objective
         {
             *self.pruned += eligible;
@@ -2029,11 +1836,12 @@ impl<'g, const Q: usize> UpfrontBnbVisitor<'g, Q> {
             }
             return Ok(());
         }
-        for choice in 0..self.grid.radices[depth] {
+        let width = self.grid.suffix_cardinalities[depth + 1];
+        for choice in 0..eligible.div_ceil(width) {
             self.indices[depth] = choice;
             self.visit(
                 depth + 1,
-                rank + choice * self.grid.suffix_cardinalities[depth + 1],
+                rank + choice * width,
                 add_down(partial_lower, self.grid.axis_lower_bounds[depth][choice]),
             )?;
         }
@@ -2045,10 +1853,10 @@ pub fn solve_convertible_curve_quote_upfront_hedge_and_novation_exhaustive<const
     grid: &PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q>,
 ) -> Result<ConvertibleCurveQuoteUpfrontReportV14, ConvertibleCurveQuoteSearchErrorV14> {
     let mut indices = vec![0; grid.axis_count()];
-    let mut best: Option<(usize, Vec<usize>, PolicyEval<Q>)> = None;
+    let mut best: Option<(usize, Vec<usize>, PolicyEval)> = None;
     let mut priced = 0;
     for rank in 0..grid.budget {
-        decode(rank, &grid.radices, &mut indices);
+        super::quote_novation::decode_quote_rank(rank, &grid.radices, &mut indices);
         let eval =
             grid.evaluate(&indices)
                 .map_err(|cause| ConvertibleCurveQuoteSearchErrorV14::Leaf {
@@ -2068,39 +1876,21 @@ pub fn solve_convertible_curve_quote_upfront_hedge_and_novation_exhaustive<const
 pub fn solve_convertible_curve_quote_upfront_hedge_and_novation_bnb<const Q: usize>(
     grid: &PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q>,
 ) -> Result<ConvertibleCurveQuoteUpfrontReportV14, ConvertibleCurveQuoteSearchErrorV14> {
-    let axes = grid.axis_count();
-    let mut indices = vec![0; axes];
-    let mut best: Option<(usize, Vec<usize>, PolicyEval<Q>)> = None;
-    let mut priced = 0usize;
-    let mut pruned = 0usize;
-
-    if grid.budget == 0 {
-        return Ok(grid.report_from_best(None, 0, 0, 0));
-    }
-    if axes == 0 {
-        let value =
-            grid.evaluate(&[])
-                .map_err(|cause| ConvertibleCurveQuoteSearchErrorV14::Leaf {
-                    rank: 0,
-                    scenario: 0,
-                    set: 0,
-                    cause,
-                })?;
-        if value.feasible {
-            best = Some((0, Vec::new(), value));
-        }
-        priced = 1;
-    } else {
-        let mut visitor = UpfrontBnbVisitor {
-            grid,
-            indices: &mut indices,
-            best: &mut best,
-            priced: &mut priced,
-            pruned: &mut pruned,
-        };
-        visitor.visit(0, 0, 0.0)?;
-    }
-    Ok(grid.report_from_best(best, priced, pruned, 0))
+    let mut indices = vec![0; grid.axis_count()];
+    let mut best = None;
+    let mut priced = 0;
+    let mut pruned = 0;
+    let mut visitor = UpfrontBnbVisitor {
+        grid,
+        indices: &mut indices,
+        best: &mut best,
+        priced: &mut priced,
+        pruned: &mut pruned,
+        uncertified: 0,
+    };
+    visitor.visit(0, 0, 0.0)?;
+    let uncertified = visitor.uncertified;
+    Ok(grid.report_from_best(best, priced, pruned, uncertified))
 }
 
 pub fn verify_convertible_curve_quote_upfront_enclosures_v14<const Q: usize>(
@@ -2130,20 +1920,23 @@ pub fn verify_convertible_curve_quote_upfront_enclosures_v14<const Q: usize>(
             if value.feasible {
                 min_leaf = value.objective;
             }
-            return Ok(min_leaf);
-        }
-        for choice in 0..grid.radices[depth] {
-            indices[depth] = choice;
-            let child_rank = rank + choice * grid.suffix_cardinalities[depth + 1];
-            let child_min = verify_node(
-                grid,
-                depth + 1,
-                child_rank,
-                add_down(partial_lower, grid.axis_lower_bounds[depth][choice]),
-                indices,
-                checked,
-            )?;
-            min_leaf = min_leaf.min(child_min);
+        } else {
+            let width = grid.suffix_cardinalities[depth + 1];
+            let eligible =
+                upfront_subtree_count(rank, grid.suffix_cardinalities[depth], grid.budget);
+            for choice in 0..eligible.div_ceil(width) {
+                indices[depth] = choice;
+                let child_rank = rank + choice * grid.suffix_cardinalities[depth + 1];
+                let child_min = verify_node(
+                    grid,
+                    depth + 1,
+                    child_rank,
+                    add_down(partial_lower, grid.axis_lower_bounds[depth][choice]),
+                    indices,
+                    checked,
+                )?;
+                min_leaf = min_leaf.min(child_min);
+            }
         }
         let certified = add_down(partial_lower, grid.suffix_lower_bounds[depth]);
         if certified > min_leaf {
@@ -2202,6 +1995,8 @@ impl ConvertibleCurveQuoteUpfrontReportV14 {
             });
         }
         if self.priced_leaves > self.canonical_points
+            || (self.pruned_points > 0 && self.winner.is_none())
+            || (self.priced_leaves == 0 && self.winner.is_some())
             || self.pruned_points > self.canonical_points
             || self.priced_leaves.checked_add(self.pruned_points) != Some(self.canonical_points)
             || (matches!(self.status, HedgeSearchStatus::GlobalGridOptimum)
@@ -2219,7 +2014,9 @@ impl ConvertibleCurveQuoteUpfrontReportV14 {
             });
         }
         if let Some(w) = &self.winner {
-            if w.rank >= grid.budget || w.decision_indices.len() != grid.axis_count() {
+            let mut canonical = vec![0; grid.axis_count()];
+            super::quote_novation::decode_quote_rank(w.rank, &grid.radices, &mut canonical);
+            if w.rank >= grid.budget || w.decision_indices != canonical {
                 return Err(ConvertibleCurveQuoteSearchErrorV14::Leaf {
                     rank: w.rank,
                     scenario: 0,
@@ -2238,7 +2035,8 @@ impl ConvertibleCurveQuoteUpfrontReportV14 {
             let same_bits = |a: &[f64], b: &[f64]| {
                 a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
             };
-            if expected.objective.to_bits() != w.objective.to_bits()
+            if !expected.feasible
+                || expected.objective.to_bits() != w.objective.to_bits()
                 || expected.compressed.to_bits() != w.compressed_gross.to_bits()
                 || expected.novated.to_bits() != w.novated_gross.to_bits()
                 || expected.remaining != w.stage_remaining_signed_lots
@@ -2291,7 +2089,10 @@ impl ConvertibleCurveQuoteUpfrontReportV14 {
                 _ => false,
             }
         }
-        eq_winner(&self.winner, &other.winner)
+        self.status == other.status
+            && self.total_points == other.total_points
+            && self.canonical_points == other.canonical_points
+            && eq_winner(&self.winner, &other.winner)
     }
 }
 

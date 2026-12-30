@@ -4,9 +4,9 @@
 //! + zero-mean control variates, and generic `<T: Real>` Hurst parameter $H \in (0, 0.5)$.
 
 use crate::Complex;
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Real, ScaledJetCoeff, TapeScope, sum_products};
 use ql_math::PhiloxRng;
-use ql_vol::{VolError, black76_undiscounted, implied_black_vol};
+use ql_vol::{VolError, black76_with_difference, implied_black_with_difference};
 use std::f64::consts::TAU;
 use thiserror::Error;
 
@@ -131,7 +131,7 @@ impl<T: Real> ForwardVarianceCurve<T> {
                 ),
             )?;
             let mut prev_t = 0.0;
-            let mut prev_total = T::zero();
+            let mut prev_rate = T::zero();
             let mut levels = Vec::with_capacity(maturities.len());
             for (&t, &v_swap) in maturities.iter().zip(variance_swap_rates.iter()) {
                 req(
@@ -144,8 +144,14 @@ impl<T: Real> ForwardVarianceCurve<T> {
                     v_swap.all_lanes_finite() && v_swap.val() > 0.0,
                     RbergomiTurboError::InvalidCurve("variance swap rates must be finite and > 0"),
                 )?;
-                let total = v_swap * t;
-                let xi_k = (total - prev_total) / (t - prev_t);
+                // Difference the rates before scaling. Rounding the two total
+                // variances first can erase an entire short bucket.
+                let weight = ScaledJetCoeff::from_f64(prev_t) / (t - prev_t);
+                let xi_k = sum_products(&[
+                    (ScaledJetCoeff::from_f64(1.), [v_swap]),
+                    (weight, [v_swap]),
+                    (-weight, [prev_rate]),
+                ]);
                 req(
                     xi_k.all_lanes_finite() && xi_k.val() > 0.0,
                     RbergomiTurboError::InvalidCurve(
@@ -154,7 +160,7 @@ impl<T: Real> ForwardVarianceCurve<T> {
                 )?;
                 levels.push(xi_k);
                 prev_t = t;
-                prev_total = total;
+                prev_rate = v_swap;
             }
             Ok(Self {
                 knot_times: maturities.to_vec(),
@@ -240,20 +246,21 @@ impl<T: Real> ForwardVarianceCurve<T> {
         TapeScope::rollback_on_err(|| {
             self.validate()?;
             check_non_negative(expiry, "expiry must be finite and >= 0")?;
-            if self.knot_times.is_empty() {
-                return Ok(self.forward_variances[0] * expiry);
-            }
             let mut acc = T::zero();
             let mut prev = 0.0;
-            for (&knot, &xi) in self.knot_times.iter().zip(self.forward_variances.iter()) {
-                if expiry.val() < knot {
-                    return Ok(acc + xi * (expiry - prev));
-                }
-                acc += xi * (knot - prev);
+            let mut bucket = 0;
+            while bucket + 1 < self.forward_variances.len()
+                && self.knot_times[bucket] <= expiry.val()
+            {
+                let knot = self.knot_times[bucket];
+                acc += self.forward_variances[bucket] * (knot - prev);
                 prev = knot;
+                bucket += 1;
             }
-            let last_xi = *self.forward_variances.last().unwrap();
-            Ok(acc + last_xi * (expiry - prev))
+            check_finite(
+                acc + self.forward_variances[bucket] * (expiry - prev),
+                "non-finite integrated forward variance",
+            )
         })
     }
 
@@ -276,35 +283,27 @@ impl<T: Real> ForwardVarianceCurve<T> {
             let dt = expiry / n_f;
             let mut averages = Vec::with_capacity(n_steps);
             let mut bucket = 0usize;
-            let n_knots = self.knot_times.len();
-
             for i in 0..n_steps {
-                let t_lo = expiry * (i as f64 / n_f);
-                let t_hi = expiry * ((i + 1) as f64 / n_f);
-                while bucket < n_knots && self.knot_times[bucket] <= t_lo.val() {
+                let mut start = expiry * (i as f64 / n_f);
+                let end = expiry * ((i + 1) as f64 / n_f);
+                // Inside a single bucket the average is its exact level.
+                // Keep the crossing at the right endpoint for expiry risk.
+                if bucket + 1 == self.forward_variances.len() || self.knot_times[bucket] > end.val()
+                {
+                    averages.push(self.forward_variances[bucket]);
+                    continue;
+                }
+                let mut average = T::zero();
+                while bucket + 1 < self.forward_variances.len()
+                    && self.knot_times[bucket] <= end.val()
+                {
+                    let knot = T::from_f64(self.knot_times[bucket]);
+                    average += self.forward_variances[bucket] * ((knot - start) / dt);
+                    start = knot;
                     bucket += 1;
                 }
-                let mut cur = t_lo;
-                let mut seg_int = T::zero();
-                let mut b = bucket;
-                loop {
-                    if b >= n_knots {
-                        let xi = self.forward_variances[n_knots - 1];
-                        seg_int += xi * (t_hi - cur);
-                        break;
-                    }
-                    let knot = self.knot_times[b];
-                    let xi = self.forward_variances[b];
-                    if t_hi.val() < knot {
-                        seg_int += xi * (t_hi - cur);
-                        break;
-                    }
-                    let next_t = T::from_f64(knot);
-                    seg_int += xi * (next_t - cur);
-                    cur = next_t;
-                    b += 1;
-                }
-                averages.push(seg_int / dt);
+                average += self.forward_variances[bucket] * ((end - start) / dt);
+                averages.push(check_positive(average, "invalid average forward variance")?);
             }
             Ok(averages)
         })
@@ -591,63 +590,49 @@ impl Radix2FftPlan {
     }
 }
 
-/// Precomputed Bennedsen–Lunde–Pakkanen ($\kappa = 1$) hybrid kernel and exact discrete variances.
-struct HybridVolterraKernel<T: Real> {
-    /// Exact near-field Cholesky correlation $c_H = \sqrt{2H} / (H + 1/2)$.
-    c_h: T,
-    /// Exact orthogonal factor $s_H = \sqrt{1 - c_H^2} = (1/2 - H) / (1/2 + H)$ ($C^\infty$ on $(0, 0.5)$).
-    s_h: T,
-    /// Unit-step Volterra scale $(\Delta t)^H$.
-    dt_h: T,
-    /// Exact discrete variances $\operatorname{Var}(\hat{W}_{t_i}^H)$ for $i = 0, \dots, n-1$.
-    discrete_var: Vec<T>,
-    /// Forward DFT of the far-field kernel weights `w[0..n]` zero-padded to `fft.len`.
+/// Unit-step hybrid scheme shared by the direct and FFT rough Bergomi engines.
+pub(crate) struct BlpKernel<T> {
+    pub c_h: T,
+    pub s_h: T,
+    pub weights: Vec<T>,
+}
+
+impl<T: Real> BlpKernel<T> {
+    pub fn new(hurst: T, n_steps: usize) -> Self {
+        let exponent = hurst + 0.5;
+        let c_h = (hurst * 2.).sqrt() / exponent;
+        let s_h = (T::from_f64(0.5) - hurst) / exponent;
+        // BLP Proposition 2.8: project sqrt(2H) x^(H-1/2) onto constants
+        // on [k-1, k]. Use expm1 to resolve the difference at large lags.
+        let mut weights = vec![T::zero(); n_steps];
+        for (k, weight) in weights.iter_mut().enumerate().skip(2) {
+            let k = k as f64;
+            *weight = -c_h * (exponent * k.ln()).exp() * (exponent * (-1. / k).ln_1p()).exp_m1();
+        }
+        Self { c_h, s_h, weights }
+    }
+
+    /// Compensate the discrete Gaussian driver, so E[V_i] = xi_i on every grid.
+    pub fn unit_variances(&self) -> Vec<T> {
+        let mut var = Vec::with_capacity(self.weights.len());
+        var.push(T::zero());
+        let mut cum = self.c_h * self.c_h + self.s_h * self.s_h;
+        var.push(cum);
+        for &w in self.weights.iter().skip(2) {
+            cum += w * w;
+            var.push(cum);
+        }
+        var
+    }
+}
+
+struct FarFieldFft<T: Real> {
     kernel_fft: Vec<Complex<T>>,
     fft: Radix2FftPlan,
 }
 
-/// Optimal Bennedsen–Lunde–Pakkanen ($\kappa = 1$) far-field kernel weights $w_k$ and squared weights $w_k^2$.
-///
-/// With optimal Riemann evaluation point $b_k^* = \left(\frac{k^{2H} - (k-1)^{2H}}{2H}\right)^{1/(2H-1)}$,
-/// the unit-step weight multiplying $Z_j^{(1)}$ at lag $k = i - j \ge 2$ is
-/// $w_k = \sqrt{2H}\,(b_k^*)^{H - 1/2} = \sqrt{k^{2H} - (k-1)^{2H}}$.
-/// Evaluated via $-k^{2H}\operatorname{expm1}\!\left(2H \operatorname{ln1p}(-1/k)\right)$ for full precision.
-fn build_blp_far_field_weights<T: Real>(hurst: T, n_steps: usize) -> (Vec<T>, Vec<T>) {
-    let two_h = hurst * 2.0;
-    let mut weights = vec![T::zero(); n_steps];
-    let mut weights_sq = vec![T::zero(); n_steps];
-    for k in 2..n_steps {
-        let kf = k as f64;
-        let k_pow_2h = (two_h * kf.ln()).exp();
-        let neg_step = two_h * (-1.0 / kf).ln_1p();
-        let w_sq = -k_pow_2h * neg_step.exp_m1();
-        weights_sq[k] = w_sq;
-        weights[k] = w_sq.sqrt();
-    }
-    (weights, weights_sq)
-}
-
-impl<T: Real> HybridVolterraKernel<T> {
-    fn new(hurst: T, dt: T, n_steps: usize, fft_len: usize) -> Self {
-        let two_h = hurst * 2.0;
-        let denom = hurst + 0.5;
-        let c_h = two_h.sqrt() / denom;
-        let s_h = (T::from_f64(0.5) - hurst) / denom;
-        let dt_h = dt.pow(hurst);
-        let dt_2h = dt_h * dt_h;
-
-        let (weights, weights_sq) = build_blp_far_field_weights(hurst, n_steps);
-
-        // Exact discrete variance Var(\hat{W}_{t_i}^H) = dt^{2H} * (c_H^2 + s_H^2 + sum_{k=2}^i w_k^2).
-        let mut discrete_var = Vec::with_capacity(n_steps);
-        discrete_var.push(T::zero());
-        let mut cum_unit_var = c_h * c_h + s_h * s_h;
-        discrete_var.push(dt_2h * cum_unit_var);
-        for &w_sq in weights_sq.iter().skip(2) {
-            cum_unit_var += w_sq;
-            discrete_var.push(dt_2h * cum_unit_var);
-        }
-
+impl<T: Real> FarFieldFft<T> {
+    fn new(weights: &[T], fft_len: usize) -> Self {
         let fft = Radix2FftPlan::new(fft_len);
         let mut kernel_fft = vec![Complex::zero(); fft_len];
         for (slot, &w) in kernel_fft.iter_mut().zip(weights.iter()) {
@@ -655,14 +640,7 @@ impl<T: Real> HybridVolterraKernel<T> {
         }
         fft.transform_generic(&mut kernel_fft, false);
 
-        Self {
-            c_h,
-            s_h,
-            dt_h,
-            discrete_var,
-            kernel_fft,
-            fft,
-        }
+        Self { kernel_fft, fft }
     }
 
     /// Convolve two independent real shock vectors `(z1_a, z1_b)` with the real far-field kernel
@@ -725,27 +703,15 @@ pub fn try_volterra_far_field_fft_convolve<T: Real>(
 
         let n = shocks.len();
         let fft_len = volterra_fft_len::<T>(n)?;
-        let (weights, _) = build_blp_far_field_weights(hurst, n);
-        let fft = Radix2FftPlan::new(fft_len);
-
-        let mut kw = vec![Complex::zero(); fft_len];
-        for (slot, &w) in kw.iter_mut().zip(weights.iter()) {
-            slot.re = w;
-        }
-        fft.transform_generic(&mut kw, false);
-
-        let mut z_hat = vec![(0.0, 0.0); fft_len];
-        for (slot, &z) in z_hat.iter_mut().zip(shocks.iter()) {
-            slot.0 = z;
-        }
-        fft.forward_f64(&mut z_hat);
-
-        let mut prod = Vec::with_capacity(fft_len);
-        for (&w, &(zr, zi)) in kw.iter().zip(z_hat.iter()) {
-            prod.push(Complex::new(w.re * zr - w.im * zi, w.re * zi + w.im * zr));
-        }
-        fft.transform_generic(&mut prod, true);
-        Ok(prod.into_iter().take(n).map(|c| c.re).collect())
+        let kernel = BlpKernel::new(hurst, n);
+        let fft = FarFieldFft::new(&kernel.weights, fft_len);
+        let mut work = vec![(0., 0.); fft_len];
+        let mut prod = vec![Complex::zero(); fft_len];
+        fft.convolve_pair_into(shocks, None, &mut work, &mut prod);
+        prod.into_iter()
+            .take(n)
+            .map(|c| check_finite(c.re, "non-finite FFT convolution"))
+            .collect()
     })
 }
 
@@ -760,14 +726,14 @@ pub fn try_volterra_far_field_direct_convolve<T: Real>(
 
         let n = shocks.len();
         check_buffer_len::<T>(n)?;
-        let (weights, _) = build_blp_far_field_weights(hurst, n);
+        let weights = BlpKernel::new(hurst, n).weights;
         let mut out = vec![T::zero(); n];
         for i in 2..n {
             let mut acc = T::zero();
             for (j, &zj) in shocks.iter().enumerate().take(i - 1) {
                 acc += weights[i - j] * zj;
             }
-            out[i] = acc;
+            out[i] = check_finite(acc, "non-finite direct convolution")?;
         }
         Ok(out)
     })
@@ -782,25 +748,52 @@ const NUM_CV: usize = 5;
 /// Undiscounted Black–76 option price given total variance $w = \sigma^2 T \ge 0$,
 /// guarding `sqrt(0)` so boundary $|\rho| = 1$ or stopped paths never produce NaN AD lanes.
 #[inline]
-fn black76_total_var<T: Real>(forward: T, strike: T, total_var: T, expiry: T, is_call: bool) -> T {
-    let vol = if total_var.val() <= 0.0 {
+fn black76_total_var<T: Real>(forward: T, strike: T, gap: T, total_var: T, is_call: bool) -> T {
+    let std_dev = if total_var.val() <= 0.0 {
         T::zero()
     } else {
-        (total_var / expiry).sqrt()
+        total_var.sqrt()
     };
-    black76_undiscounted(forward, strike, vol, expiry, is_call)
+    black76_with_difference(forward, strike, gap, std_dev, T::one(), is_call)
+}
+
+// A conditional forward and its change relative to the market forward.
+// Keeping both retains small shocks near the money and deeply negative paths.
+#[derive(Clone, Copy)]
+struct PathForward<T: Real> {
+    level: T,
+    change: T,
+}
+impl<T: Real> PathForward<T> {
+    fn new(base: T, log_return: T) -> Self {
+        let level = base * log_return.exp();
+        let change = if log_return.val().abs() < 0.5 {
+            base * log_return.exp_m1()
+        } else {
+            level - base
+        };
+        Self { level, change }
+    }
+    fn value(self, strike: T, gap: T, total_var: T, is_call: bool) -> T {
+        let spread = if self.change.val().abs() < self.level.val() {
+            gap + self.change
+        } else {
+            self.level - strike
+        };
+        black76_total_var(self.level, strike, spread, total_var, is_call)
+    }
 }
 
 #[inline]
 fn black76_antithetic_pair<T: Real>(
-    plus: (T, T),
-    minus: (T, T),
+    plus: (PathForward<T>, T),
+    minus: (PathForward<T>, T),
     strike: T,
-    expiry: T,
+    gap: T,
     is_call: bool,
 ) -> T {
-    let p = black76_total_var(plus.0, strike, plus.1, expiry, is_call);
-    let m = black76_total_var(minus.0, strike, minus.1, expiry, is_call);
+    let p = plus.0.value(strike, gap, plus.1, is_call);
+    let m = minus.0.value(strike, gap, minus.1, is_call);
     (p + m) * 0.5
 }
 
@@ -983,13 +976,13 @@ fn sample_mean_variance(values: &[f64]) -> f64 {
 
 /// Path-level summary quantities independent of strike, shared across the entire strike strip.
 struct PathSummary<T: Real> {
-    s_par: T,
+    s_par: PathForward<T>,
     orth_var: T,
     i_t: T,
-    s_bs_tilde: T,
-    s_stopped_lo: T,
+    s_bs_tilde: PathForward<T>,
+    s_stopped_lo: PathForward<T>,
     rem_var_lo: T,
-    s_stopped_hi: T,
+    s_stopped_hi: PathForward<T>,
     rem_var_hi: T,
 }
 
@@ -1071,13 +1064,13 @@ fn simulate_one_path<T: Real>(
     log_s_bs -= ctx.half_rho_sq * ctx.v_eff;
 
     PathSummary {
-        s_par: ctx.forward * log_s_par.exp(),
+        s_par: PathForward::new(ctx.forward, log_s_par),
         orth_var: ctx.rho_complement * i_t,
         i_t,
-        s_bs_tilde: ctx.forward * log_s_bs.exp(),
-        s_stopped_lo: ctx.forward * log_s_lo.exp(),
+        s_bs_tilde: PathForward::new(ctx.forward, log_s_bs),
+        s_stopped_lo: PathForward::new(ctx.forward, log_s_lo),
         rem_var_lo: w_lo,
-        s_stopped_hi: ctx.forward * log_s_hi.exp(),
+        s_stopped_hi: PathForward::new(ctx.forward, log_s_hi),
         rem_var_hi: w_hi,
     }
 }
@@ -1116,7 +1109,8 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
         params.validate()?;
         let effective_paths = config.validated_effective_paths()?;
 
-        let forward = spot * ((rate - div_yield) * expiry).exp();
+        let growth = (rate - div_yield) * expiry;
+        let forward = spot * growth.exp();
         let discount = (-rate * expiry).exp();
         let v_bar = params.xi0_curve.integrated_variance(expiry)?;
         req(
@@ -1157,6 +1151,19 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
             });
         }
 
+        // A passive currency unit keeps the regression and its standard errors
+        // independent of the quote scale, including in FrozenAlpha mode.
+        let quoted_forward = check_positive(forward, "invalid forward")?;
+        let unit = quoted_forward.val();
+        let forward = quoted_forward / unit;
+        let strikes: Vec<_> = strikes
+            .iter()
+            .map(|&k| {
+                let gap = ql_math::scaled_math::forward_gap(spot, k, growth, quoted_forward);
+                (k / unit, gap / unit)
+            })
+            .collect();
+
         let n = config.n_steps;
         let n_pairs = effective_paths / 2;
         let fft_len = volterra_fft_len::<T>(n)?;
@@ -1175,7 +1182,14 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
             T::one() - rho_sq
         };
 
-        let kernel = HybridVolterraKernel::new(params.hurst, dt, n, fft_len);
+        let kernel = BlpKernel::new(params.hurst, n);
+        let fft = FarFieldFft::new(&kernel.weights, fft_len);
+        let dt_h = dt.pow(params.hurst);
+        let dt_2h = dt_h * dt_h;
+        let mut discrete_var = kernel.unit_variances();
+        for v in &mut discrete_var {
+            *v *= dt_2h;
+        }
 
         // L^2-optimal deterministic predictor \mu_i = E[\sqrt{V_i}] = \sqrt{\bar{\xi}_i} exp(-eta^2 Var(\hat{W}_{t_i}^H) / 8),
         // giving exact total variance \bar{V}_{eff} = \sum_i \mu_i^2 dt (\equiv \bar{V} at eta = 0).
@@ -1191,7 +1205,7 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
             let mu_i = if i == 0 {
                 bar_xi[0].sqrt()
             } else {
-                bar_xi[i].sqrt() * (-eighth_eta_sq * kernel.discrete_var[i]).exp()
+                bar_xi[i].sqrt() * (-eighth_eta_sq * discrete_var[i]).exp()
             };
             mu_sqrt_v.push(mu_i);
             v_eff += mu_i * mu_i * dt;
@@ -1206,15 +1220,15 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
         // Analytical expectations of the Black-Scholes control variates for every strike.
         let bs_ref_veff: Vec<T> = strikes
             .iter()
-            .map(|&k| black76_total_var(forward, k, v_eff, expiry, is_call))
+            .map(|&(k, gap)| black76_total_var(forward, k, gap, v_eff, is_call))
             .collect();
         let bs_ref_vcap_lo: Vec<T> = strikes
             .iter()
-            .map(|&k| black76_total_var(forward, k, v_cap_lo, expiry, is_call))
+            .map(|&(k, gap)| black76_total_var(forward, k, gap, v_cap_lo, is_call))
             .collect();
         let bs_ref_vcap_hi: Vec<T> = strikes
             .iter()
-            .map(|&k| black76_total_var(forward, k, v_cap_hi, expiry, is_call))
+            .map(|&(k, gap)| black76_total_var(forward, k, gap, v_cap_hi, is_call))
             .collect();
         let bs_orth_var = rho_complement * v_eff;
 
@@ -1222,10 +1236,10 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
         let path_ctx = PathContext {
             bar_xi: &bar_xi,
             mu_sqrt_v: &mu_sqrt_v,
-            discrete_var: &kernel.discrete_var,
+            discrete_var: &discrete_var,
             dt,
             sqrt_dt,
-            dt_h: kernel.dt_h,
+            dt_h,
             forward,
             v_eff,
             v_cap_lo,
@@ -1273,7 +1287,7 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
             }
             batch_idx += 1;
 
-            kernel.convolve_pair_into(
+            fft.convolve_pair_into(
                 &z1_a,
                 if has_b { Some(&z1_b) } else { None },
                 &mut f64_fft_buf,
@@ -1298,40 +1312,40 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
                 let p_minus = simulate_one_path(&path_ctx, -1.0, z1_ref, uv_ref);
 
                 let pair_it = (p_plus.i_t + p_minus.i_t) * 0.5;
-                let pair_spar = (p_plus.s_par + p_minus.s_par) * 0.5;
+                let pair_spar = (p_plus.s_par.level + p_minus.s_par.level) * 0.5;
                 it_pairs.push(pair_it);
                 spar_pairs.push(pair_spar);
 
-                let cv_spot = pair_spar - forward;
+                let cv_spot = (p_plus.s_par.change + p_minus.s_par.change) * 0.5;
                 let cv_var = pair_it - v_bar;
 
-                for (si, &k) in strikes.iter().enumerate() {
+                for (si, &(k, gap)) in strikes.iter().enumerate() {
                     let pair_x = black76_antithetic_pair(
                         (p_plus.s_par, p_plus.orth_var),
                         (p_minus.s_par, p_minus.orth_var),
                         k,
-                        expiry,
+                        gap,
                         is_call,
                     );
                     let cv_bs = black76_antithetic_pair(
                         (p_plus.s_bs_tilde, bs_orth_var),
                         (p_minus.s_bs_tilde, bs_orth_var),
                         k,
-                        expiry,
+                        gap,
                         is_call,
                     ) - bs_ref_veff[si];
                     let cv_stopped_lo = black76_antithetic_pair(
                         (p_plus.s_stopped_lo, p_plus.rem_var_lo),
                         (p_minus.s_stopped_lo, p_minus.rem_var_lo),
                         k,
-                        expiry,
+                        gap,
                         is_call,
                     ) - bs_ref_vcap_lo[si];
                     let cv_stopped_hi = black76_antithetic_pair(
                         (p_plus.s_stopped_hi, p_plus.rem_var_hi),
                         (p_minus.s_stopped_hi, p_minus.rem_var_hi),
                         k,
-                        expiry,
+                        gap,
                         is_call,
                     ) - bs_ref_vcap_hi[si];
 
@@ -1358,11 +1372,11 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
         let sample_mean_integrated_variance =
             it_pairs.iter().copied().fold(T::zero(), |a, b| a + b) / n_pairs_f;
         let sample_mean_parallel_spot =
-            spar_pairs.iter().copied().fold(T::zero(), |a, b| a + b) / n_pairs_f;
+            spar_pairs.iter().copied().fold(T::zero(), |a, b| a + b) / n_pairs_f * unit;
         let it_vals: Vec<f64> = it_pairs.iter().map(|x| x.val()).collect();
         let spar_vals: Vec<f64> = spar_pairs.iter().map(|x| x.val()).collect();
         let integrated_variance_se = sample_mean_variance(&it_vals).sqrt();
-        let parallel_spot_se = sample_mean_variance(&spar_vals).sqrt();
+        let parallel_spot_se = sample_mean_variance(&spar_vals).sqrt() * unit;
 
         // Cross-fitted control-variate aggregation & implied volatility inversion per strike.
         let mut prices = Vec::with_capacity(n_strikes);
@@ -1374,8 +1388,8 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
 
         let disc_val = discount.val();
         let half_a = n_pairs / 2;
-        let price_scale_sq = (forward * forward * v_bar).max_val(T::from_f64(1e-24));
-        let var_scale_sq = (v_bar * v_bar).max_val(T::from_f64(1e-24));
+        let price_scale_sq = forward * forward * v_bar;
+        let var_scale_sq = v_bar * v_bar;
         let cv_scales_sq = [
             price_scale_sq,
             price_scale_sq,
@@ -1384,7 +1398,7 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
             var_scale_sq,
         ];
 
-        for (si, &k) in strikes.iter().enumerate() {
+        for (si, &(k, gap)) in strikes.iter().enumerate() {
             let xs = &x_pairs[si];
             let ys = &y_pairs[si];
 
@@ -1449,20 +1463,20 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
                 (sum_z / n_pairs_f, sample_mean_variance(&z_vals))
             };
 
-            let price = discount * turbo_undisc;
-            let naive_price = discount * naive_undisc;
-            let se = disc_val * turbo_var_undisc.max(0.0).sqrt();
-            let naive_se = disc_val * naive_var_undisc.max(0.0).sqrt();
-            let vrr = if naive_var_undisc <= 1e-26 {
+            let price = discount * turbo_undisc * unit;
+            let naive_price = discount * naive_undisc * unit;
+            let se = disc_val * turbo_var_undisc.max(0.0).sqrt() * unit;
+            let naive_se = disc_val * naive_var_undisc.max(0.0).sqrt() * unit;
+            let vrr = if naive_var_undisc == 0. {
                 1.0
-            } else if turbo_var_undisc <= 1e-28 {
+            } else if turbo_var_undisc == 0. {
                 f64::INFINITY
             } else {
                 naive_var_undisc / turbo_var_undisc
             };
 
             let iv = if config.compute_implied_vols {
-                implied_black_vol(forward, k, expiry, turbo_undisc, is_call).ok()
+                implied_black_with_difference(forward, k, gap, expiry, turbo_undisc, is_call).ok()
             } else {
                 None
             };
@@ -1501,7 +1515,7 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
             standard_errors,
             naive_standard_errors,
             variance_reduction_ratios,
-            forward,
+            forward: quoted_forward,
             discount,
             target_integrated_variance: v_bar,
             sample_mean_integrated_variance,

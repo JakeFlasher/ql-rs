@@ -459,15 +459,34 @@ pub fn benchmark_ccb_multipillar_curve_quote_ift_and_upfront_hedge_bnb_ordered(
         bucketed_margin: &legal.bucketed,
         max_evaluations: 6_561,
     };
-    let tapes = price_upfront_hedge_unit_tapes_v14(&pullback, &hedges)
+    // The fixture pays 1.75 on exercise at year one, versus 1 at year two.
+    // The exercised mark retains the discount pillar's quote risk.
+    let tapes =
+        price_upfront_hedge_unit_tapes_with_recalls_v14(&pullback, &hedges, |id, dates, alt| {
+            let exercise = &pullback.spec.curves[0].pillar_dates[..2];
+            assert_eq!((id, dates, alt), ("ascot", exercise, 0));
+            Ok(pullback.pillar_jets[0] * 1.75)
+        })
         .unwrap()
         .into_iter()
         .map(|mut tape| {
             let base = tape.nodes[0].clone();
             let mut stress = base.clone();
             stress.scenario = 1;
-            stress.mark *= Dual2::from_value(1.05);
-            stress.paid_cash *= Dual2::from_value(1.05);
+            let scale = Dual2::from_value(1.05);
+            stress.mark *= scale;
+            stress.paid_cash *= scale;
+            for delta in &mut stress.delta_channels {
+                *delta *= scale;
+            }
+            for vega in &mut stress.vega_channels {
+                vega.cash_vega_per_unit_vol *= scale;
+            }
+            for c in &mut stress.curvature_repricing {
+                c.base_value *= scale;
+                c.up_value *= scale;
+                c.down_value *= scale;
+            }
             tape.nodes = vec![base, stress];
             tape
         })

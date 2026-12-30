@@ -214,3 +214,96 @@ fn deep_in_the_money_asset_digital_is_not_a_difference_of_large_strike_cashflows
         }
     }
 }
+
+fn legacy<T: Real>(expiry: T) -> ql_rates::CmsSpreadSpec<T> {
+    ql_rates::CmsSpreadSpec {
+        fixing_time: expiry,
+        payment_time: expiry,
+        discount_df: T::one(),
+        accrual_factor: T::one(),
+        gearing1: T::one(),
+        gearing2: T::one(),
+        spread: T::zero(),
+        swap_rate1: T::from_f64(0.04),
+        swap_rate2: T::from_f64(0.04),
+        vol1: T::from_f64(0.2),
+        vol2: T::from_f64(0.2),
+        rho: T::one(),
+        shift1: T::zero(),
+        shift2: T::zero(),
+        mean_reversion: T::zero(),
+        annuity1: T::one(),
+        annuity2: T::one(),
+        swap_tenor1: 10.,
+        swap_tenor2: 10.,
+    }
+}
+
+#[test]
+fn legacy_exchange_and_single_rate_match_closed_forms_at_every_scale() {
+    use ql_rates::LognormalCmsSpreadPricer as P;
+    use ql_vol::black76_undiscounted as black;
+    let mut s = legacy(1.);
+    assert_eq!(P::caplet_pv(&s, 0.), 0.);
+    assert_eq!(P::floorlet_pv(&s, 0.), 0.);
+    s.gearing1 = 0.;
+    let m = -P::coupon_rate_and_pv(&s).0;
+    s.rho = 0.25;
+    near(P::caplet_pv(&s, -m), black(m, m, s.vol2, 1., false), 2e-17);
+    s.gearing1 = 1.;
+    for rho in [0., 0.95, 1. - f64::EPSILON] {
+        s.rho = rho;
+        let sd = s.vol1 * (2. * (1. - rho)).sqrt();
+        near(P::caplet_pv(&s, 0.) / black(m, m, sd, 1., true), 1., 1e-14);
+        near(
+            P::bachelier_spread_option_pv(&s, 0., true) / (m * sd * 0_f64.norm_pdf()),
+            1.,
+            1e-14,
+        );
+    }
+    s.gearing2 = 0.;
+    for (f, v) in [(0.04, 0.2), (1e-200, 0.2), (0.04, 1e-200)] {
+        s.swap_rate1 = f;
+        s.vol1 = v;
+        let k = P::coupon_rate_and_pv(&s).0;
+        near(P::caplet_pv(&s, k) / black(k, k, v, 1., true), 1., 1e-14);
+        near(
+            P::bachelier_spread_option_pv(&s, k, true) / (k * v * 0_f64.norm_pdf()),
+            1.,
+            1e-14,
+        );
+        if v == 0.2 {
+            near(
+                P::floorlet_pv(&s, k * 0.1) / black(k, k * 0.1, v, 1., false),
+                1.,
+                1e-13,
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_exchange_keeps_expiry_curvature_and_rewinds_failed_collars() {
+    use ql_ad::{Dual2, TapeScope, TapeVar};
+    use ql_rates::LognormalCmsSpreadPricer as P;
+    let expiry = Dual2::<1>::variable(1., 0);
+    let mut s = legacy(expiry);
+    s.rho = Dual2::from_value(0.5);
+    let p = P::caplet_pv(&s, Dual2::zero());
+    let rate = 0.04_f64;
+    let factor = 1. / rate - 10. / (10. * rate).exp_m1();
+    let m = rate + expiry * (rate * 0.2).powi(2) * factor;
+    // Margrabe at equal adjusted forwards and total relative width 20% sqrt(t).
+    let exact = m * ((expiry.sqrt() * 0.1).norm_cdf() * 2. - 1.);
+    near(p.val, exact.val, 2e-17);
+    near(p.d1[0], exact.d1[0], 2e-17);
+    near(p.d2[0][0], exact.d2[0][0], 2e-17);
+
+    let _guard = TapeScope::guard();
+    let mut s = legacy(TapeScope::with_active(|t| t.input(1.)));
+    s.rho = TapeVar::from_f64(0.5);
+    let before = TapeScope::with_active(|t| t.len());
+    let v = P::collar_pv(&s, TapeVar::zero(), TapeVar::from_f64(f64::NAN));
+    assert!(v.val().is_nan());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}

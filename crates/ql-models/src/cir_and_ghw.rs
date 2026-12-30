@@ -1,4 +1,4 @@
-use crate::cev_gjr_clv::nc_chi2_cdf;
+use crate::cev_gjr_clv::nc_chi2_cdf_or_sf;
 use crate::short_rate::decay_integral_ratio;
 use ql_ad::Real;
 use ql_curves::YieldTermStructure;
@@ -14,150 +14,223 @@ fn option_payoff<T: Real>(spot: T, strike: T, is_call: bool) -> T {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cir_zcb_call_put_core<T: Real>(
-    base: &CirShortRateParams<T>,
-    p_t: T,
-    p_s: T,
-    expiry: f64,
-    maturity: f64,
-    strike: T,
-    is_call: bool,
-    eff_strike_fn: impl FnOnce() -> T,
-) -> T {
-    if expiry < 1e-14 {
-        return option_payoff(p_s, strike, is_call);
+// At exercise the unit cash flow is exp(log_a - b * state). Its initial
+// discount is a zero bond for rates or a survival probability for credit.
+#[derive(Clone, Copy)]
+pub(crate) struct CirOptionFlow<T> {
+    pub amount: T,
+    pub discount: T,
+    pub log_a: T,
+    pub b: T,
+    // Preserve P(0,T)-P(0,t) when the levels round together.
+    pub change: Option<T>,
+}
+
+enum CirExerciseLaw<T> {
+    Deterministic,
+    SmallNoise(T),
+    ChiSquare { df: T, rate: T, numerator: T },
+}
+
+impl<T: Real> CirExerciseLaw<T> {
+    fn new(base: &CirShortRateParams<T>, expiry: f64) -> Self {
+        let zero = crate::cos::passive_zero;
+        if expiry == 0.
+            || zero(base.sigma)
+            || (zero(base.r0) && (zero(base.kappa) || zero(base.theta)))
+        {
+            return Self::Deterministic;
+        }
+        let sig2 = base.sigma * base.sigma;
+        let kt = base.kappa * expiry;
+        let duration = decay_integral_ratio(kt) * expiry;
+        let level = base.r0 * (-kt).exp() - base.theta * (-kt).exp_m1() * 0.5;
+        // The two noncentral chi-square probabilities coincide to roundoff
+        // at small noise. Use the variance of the linearized CIR state.
+        if level.val() > 0. && sig2.val() * duration.val() < f64::EPSILON.sqrt() * level.val() {
+            let sigma = if base.sigma.val() < 0. {
+                -base.sigma
+            } else {
+                base.sigma
+            };
+            return Self::SmallNoise(sigma * (duration * level).sqrt());
+        }
+        let h = (base.kappa * base.kappa + sig2 * 2.).sqrt();
+        let ht = h * expiry;
+        let rho_exp_ht = h * 2. / (sig2 * -(-ht).exp_m1());
+        let rho = rho_exp_ht * (-ht).exp();
+        Self::ChiSquare {
+            df: base.feller_ratio() * 2.,
+            rate: rho + (base.kappa + h) / sig2,
+            numerator: rho * rho_exp_ht * base.r0 * 2.,
+        }
     }
-    if base.sigma.val().abs() < 1e-12 || (maturity - expiry) < 1e-14 {
-        return option_payoff(p_s, strike * p_t, is_call);
-    }
 
-    let (a_cir, b) = base.zcb_affine_coeffs(expiry, maturity);
-    let eff_strike = eff_strike_fn();
-    if eff_strike.val() >= a_cir.val() {
-        return if is_call {
-            T::zero()
-        } else {
-            (strike * p_t - p_s).max_val(T::zero())
-        };
-    }
-
-    let sig2 = base.sigma * base.sigma;
-    let h = (base.kappa * base.kappa + sig2 * 2.0).sqrt();
-    let e_mht = (-h * T::from_f64(expiry)).exp();
-    let one_m_e = T::one() - e_mht;
-    // rho = 2*h / (sigma^2 * (e^{h*t} - 1)) = 2*h * e^{-h*t} / (sigma^2 * (1 - e^{-h*t}))
-    // rho_exp_ht = rho * e^{h*t} = 2*h / (sigma^2 * (1 - e^{-h*t}))
-    let rho_exp_ht = h * 2.0 / (sig2 * one_m_e);
-    let rho = rho_exp_ht * e_mht;
-    let psi = (base.kappa + h) / sig2;
-
-    let df = base.kappa * base.theta * 4.0 / sig2;
-    let ncps = rho * rho_exp_ht * base.r0 * 2.0 / (rho + psi + b);
-    let ncpt = rho * rho_exp_ht * base.r0 * 2.0 / (rho + psi);
-
-    let z = (a_cir / eff_strike).ln() / b;
-    let call = p_s * nc_chi2_cdf(df, ncps, z * (rho + psi + b) * 2.0)
-        - strike * p_t * nc_chi2_cdf(df, ncpt, z * (rho + psi) * 2.0);
-    if is_call {
-        call.max_val(T::zero())
-    } else {
-        (call - p_s + strike * p_t).max_val(T::zero())
+    fn price(
+        &self,
+        flow: CirOptionFlow<T>,
+        p_t: T,
+        strike: T,
+        is_call: bool,
+        boundary: Option<T>,
+    ) -> T {
+        let CirOptionFlow {
+            discount: p_s,
+            log_a,
+            b,
+            change,
+            ..
+        } = flow;
+        if let Some(delta) = change
+            && !matches!(self, Self::ChiSquare { .. })
+        {
+            let width = if let Self::SmallNoise(sd) = self {
+                *sd * b
+            } else {
+                T::zero()
+            };
+            let gap = delta + (T::one() - strike) * p_t;
+            return ql_vol::black76_with_difference(
+                p_s,
+                p_t * strike,
+                gap,
+                width,
+                T::one(),
+                is_call,
+            );
+        }
+        if matches!(self, Self::Deterministic) || b.val() == 0. {
+            return option_payoff(p_s, strike * p_t, is_call);
+        }
+        if strike.val().ln() >= log_a.val() {
+            return if is_call {
+                T::zero()
+            } else {
+                (strike * p_t - p_s).max_val(T::zero())
+            };
+        }
+        match *self {
+            Self::Deterministic => unreachable!(),
+            Self::SmallNoise(sd) => {
+                p_t * ql_vol::black76_undiscounted(p_s / p_t, strike, sd * b, T::one(), is_call)
+            }
+            Self::ChiSquare {
+                df,
+                rate,
+                numerator,
+            } => {
+                let state = boundary.unwrap_or_else(|| (log_a - strike.ln()) / b);
+                let prob = |d: T| nc_chi2_cdf_or_sf(df, numerator / d, state * d * 2., !is_call);
+                let value = p_s * prob(rate + b) - strike * p_t * prob(rate);
+                (if is_call { value } else { -value }).max_val(T::zero())
+            }
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn jamshidian_cir_bond_option<T: Real>(
-    active: &[(f64, T, T, T)],
+pub(crate) fn jamshidian_cir_bond_option<T: Real>(
+    base: &CirShortRateParams<T>,
+    active: &[CirOptionFlow<T>],
     p_exp: T,
-    pv_flows: T,
     expiry: f64,
-    sigma: T,
     strike: T,
     is_call: bool,
-    price_zcb_opt: impl Fn(f64, T) -> T,
 ) -> Result<T, MathError> {
-    if active.is_empty() {
-        return Ok(T::zero());
+    let checked = |x: T| {
+        x.all_lanes_finite()
+            .then_some(x)
+            .ok_or(MathError::NonFiniteEvaluation)
+    };
+    checked(p_exp)?;
+    let law = CirExerciseLaw::new(base, expiry);
+    if matches!(law, CirExerciseLaw::Deterministic) {
+        let mut net = ql_vol::gaussian_exposure::CashSum::new(-strike * p_exp);
+        for f in active {
+            if let Some(delta) = f.change {
+                net.add(f.amount * p_exp);
+                net.add(f.amount * delta);
+            } else {
+                net.add(f.amount * f.discount);
+            }
+        }
+        return Ok(option_payoff(checked(net.value())?, T::zero(), is_call));
     }
-    if !p_exp.all_lanes_finite() || !pv_flows.all_lanes_finite() {
-        return Err(MathError::NonFiniteEvaluation);
+    if let &[flow] = active
+        && flow.amount.val() > 0.
+    {
+        let k = checked(strike / flow.amount)?;
+        if k.val() <= 0. {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        return checked(flow.amount * law.price(flow, p_exp, k, is_call, None));
     }
-    if expiry < 1e-14 || sigma.val().abs() < 1e-12 {
-        let out = option_payoff(pv_flows, strike * p_exp, is_call);
-        return out
-            .all_lanes_finite()
-            .then_some(out)
-            .ok_or(MathError::NonFiniteEvaluation);
-    }
-
-    let max_bond_price: T = active
-        .iter()
-        .map(|&(_, ci, ai, _)| ci * ai)
-        .fold(T::zero(), |acc, x| acc + x);
-    if !max_bond_price.all_lanes_finite() {
-        return Err(MathError::NonFiniteEvaluation);
-    }
-
-    if strike.val() >= max_bond_price.val() {
-        let out = if is_call {
+    // Scale all terms at a trial state by the same positive factor.
+    // The shift is held fixed for the implicit derivatives at the root.
+    let shift = |r: f64| {
+        active
+            .iter()
+            .map(|f| f.log_a.val() - f.b.val() * r)
+            .fold(0., f64::max)
+    };
+    let residual = |r: T| {
+        let offset = shift(r.val());
+        active.iter().fold(T::zero(), |sum, f| {
+            sum + f.amount * (f.log_a - f.b * r - offset).exp()
+        }) - strike * (-offset).exp()
+    };
+    let probe = |r: f64| ql_ad::TapeScope::probe(|| residual(T::from_f64(r)).val());
+    if probe(0.) <= 0. {
+        let pv_flows = checked(
+            active
+                .iter()
+                .fold(T::zero(), |sum, f| sum + f.amount * f.discount),
+        )?;
+        return checked(if is_call {
             T::zero()
         } else {
             (strike * p_exp - pv_flows).max_val(T::zero())
-        };
-        return out
-            .all_lanes_finite()
-            .then_some(out)
-            .ok_or(MathError::NonFiniteEvaluation);
+        });
     }
-
-    let f = |r: T| -> T {
-        let mut sum = T::zero();
-        for &(_, ci, ai, bi) in active {
-            sum += ci * ai * (-bi * r).exp();
-        }
-        sum - strike
-    };
 
     let mut hi = 0.25_f64;
     loop {
-        let f_hi = f(T::from_f64(hi)).val();
+        let f_hi = probe(hi);
         if !f_hi.is_finite() {
             return Err(MathError::NonFiniteEvaluation);
         }
-        if f_hi <= 0.0 || hi >= 1e6 {
+        if f_hi <= 0. || hi >= 1e8 {
             break;
         }
-        hi *= 2.0;
+        hi *= 2.;
     }
-
     let derivatives = |r: f64| -> (T, f64) {
         let mut fx = T::zero();
-        let mut fxx = 0.0;
-        for &(_, ci, ai, bi) in active {
-            let term = ci * ai * (-bi * T::from_f64(r)).exp();
-            fx -= term * bi;
-            fxx += term.val() * bi.val() * bi.val();
+        let mut fxx = 0.;
+        let offset = shift(r);
+        for f in active {
+            let term = f.amount * (f.log_a - f.b * r - offset).exp();
+            fx -= term * f.b;
+            fxx += term.val() * f.b.val() * f.b.val();
         }
         (fx, fxx)
     };
-
-    let r_star = brent_solve_ad_analytic(f, derivatives, 0.0, hi, 1e-13, 200)?;
-    if !r_star.all_lanes_finite() {
-        return Err(MathError::NonFiniteEvaluation);
-    }
+    let state = checked(brent_solve_ad_analytic(
+        residual,
+        derivatives,
+        0.,
+        hi,
+        1e-13,
+        200,
+    )?)?;
     let mut total = T::zero();
-    for &(ti, ci, ai, bi) in active {
-        let ki = ai * (-bi * r_star).exp();
-        if !ki.all_lanes_finite() || ki.val() <= 0.0 {
+    for &flow in active {
+        let k = checked((flow.log_a - flow.b * state).exp())?;
+        if k.val() <= 0. {
             return Err(MathError::NonFiniteEvaluation);
         }
-        total += ci * price_zcb_opt(ti, ki);
+        total += flow.amount * law.price(flow, p_exp, k, is_call, Some(state));
     }
-    if !total.all_lanes_finite() {
-        return Err(MathError::NonFiniteEvaluation);
-    }
-    Ok(total)
+    checked(total)
 }
 
 // =============================================================================
@@ -198,15 +271,11 @@ impl<T: Real> CirShortRateParams<T> {
     }
 
     pub fn feller_ratio(&self) -> T {
-        if self.sigma.val().abs() < 1e-14 {
-            T::from_f64(f64::INFINITY)
-        } else {
-            self.kappa * self.theta * 2.0 / (self.sigma * self.sigma)
-        }
+        crate::heston::cir_feller_ratio(self.kappa, self.theta, self.sigma)
     }
 
     pub fn satisfies_feller(&self) -> bool {
-        self.feller_ratio().val() >= 1.0
+        crate::heston::cir_feller_ratio(self.kappa.val(), self.theta.val(), self.sigma.val()) >= 1.
     }
 
     fn bond_terms(&self, tau: f64) -> CirBondTerms<T> {
@@ -266,6 +335,49 @@ impl<T: Real> CirShortRateParams<T> {
         }
     }
 
+    // Compose the two Riccati intervals instead of taking a ratio of
+    // potentially underflowed prices. B times this state is the forward
+    // log-bond adjustment shared by interest rates and survival bonds.
+    pub(crate) fn forward_state(&self, b: T, start_b: T, start_prime: T) -> T {
+        let z = (self.sigma * b) * (self.sigma * start_b) * 0.5;
+        self.r0 * start_prime / (T::one() + z) + (self.kappa * start_b) * self.theta * log_ratio(z)
+    }
+
+    fn option_flow(
+        &self,
+        curve: Option<&dyn YieldTermStructure<T>>,
+        expiry: f64,
+        maturity: f64,
+        p_t: T,
+        discount: T,
+        amount: T,
+    ) -> CirOptionFlow<T> {
+        let end = self.bond_terms(maturity - expiry);
+        let b = end.b;
+        let close = (discount.val() - p_t.val()).abs() <= f64::EPSILON.sqrt() * p_t.val();
+        let log_a = -end.k_integral * self.theta;
+        let (log_a, change) = if curve.is_some() || close {
+            let start = self.bond_terms(expiry);
+            let loading = b * self.forward_state(b, start.b, start.b_prime);
+            let (growth, log_a) = if let Some(curve) = curve {
+                let growth = ql_curves::log_discount_ratio(curve, expiry, p_t, maturity, discount);
+                (growth, loading - growth)
+            } else {
+                (loading - log_a, log_a)
+            };
+            (log_a, close.then(|| p_t * (-growth).exp_m1()))
+        } else {
+            (log_a, None)
+        };
+        CirOptionFlow {
+            amount,
+            discount,
+            log_a,
+            b,
+            change,
+        }
+    }
+
     /// Affine bond loading in `P(t,T;r)=A(t,T) exp(−B(t,T)r)`.
     pub fn b_factor(&self, t: f64, big_t: f64) -> T {
         self.bond_terms(big_t - t).b
@@ -300,7 +412,8 @@ impl<T: Real> CirShortRateParams<T> {
         );
         let p_t = self.discount_factor(expiry);
         let p_s = self.discount_factor(maturity);
-        cir_zcb_call_put_core(self, p_t, p_s, expiry, maturity, strike, is_call, || strike)
+        let flow = self.option_flow(None, expiry, maturity, p_t, p_s, T::one());
+        CirExerciseLaw::new(self, expiry).price(flow, p_t, strike, is_call, None)
     }
 
     /// Analytical CIR caplet (`is_caplet = true`) or floorlet (`is_caplet = false`)
@@ -319,12 +432,40 @@ impl<T: Real> CirShortRateParams<T> {
             scale.val() > 0.0,
             "1 + accrual * strike_rate must be positive"
         );
+        if (scale.val() - 1.).abs() <= f64::EPSILON.sqrt()
+            && fixing_time >= 0.
+            && payment_time >= fixing_time
+        {
+            let law = CirExerciseLaw::new(self, fixing_time);
+            if !matches!(law, CirExerciseLaw::ChiSquare { .. }) {
+                let pt = self.discount_factor(fixing_time);
+                let ps = self.discount_factor(payment_time);
+                let f = self.option_flow(None, fixing_time, payment_time, pt, ps, T::one());
+                if let Some(delta) = f.change {
+                    let width = if let CirExerciseLaw::SmallNoise(sd) = law {
+                        sd * f.b
+                    } else {
+                        T::zero()
+                    };
+                    let gap = delta + (strike_rate * accrual) * ps;
+                    return notional
+                        * ql_vol::black76_with_difference(
+                            ps * scale,
+                            pt,
+                            gap,
+                            width,
+                            T::one(),
+                            !is_caplet,
+                        );
+                }
+            }
+        }
         let bond_strike = T::one() / scale;
         notional * scale * self.zcb_call_put(fixing_time, payment_time, bond_strike, !is_caplet)
     }
 
     /// Jamshidian (1989) exact decomposition for an option on a coupon-bearing bond
-    /// with future cashflows `(cashflow_times[i], cashflow_amounts[i])` after `expiry`.
+    /// with nonnegative cashflows strictly after `expiry`.
     pub fn coupon_bond_option(
         &self,
         expiry: f64,
@@ -344,6 +485,7 @@ impl<T: Real> CirShortRateParams<T> {
     }
 
     /// Jamshidian (1989) payer/receiver European swaption under CIR.
+    /// Dates must increase strictly after exercise. Missing accruals default to one year.
     pub fn swaption_jamshidian(
         &self,
         expiry: f64,
@@ -352,22 +494,33 @@ impl<T: Real> CirShortRateParams<T> {
         fixed_rate: T,
         payer: bool,
     ) -> Result<T, MathError> {
-        if payment_times.is_empty() {
-            return Ok(T::zero());
-        }
-        let cashflows: Vec<T> = payment_times
-            .iter()
-            .enumerate()
-            .map(|(i, _)| {
-                let tau = accruals.get(i).copied().unwrap_or(1.0);
-                if i + 1 == payment_times.len() {
-                    fixed_rate * tau + T::one()
-                } else {
-                    fixed_rate * tau
-                }
-            })
-            .collect();
-        price_cir_bond_option(self, expiry, payment_times, &cashflows, T::one(), !payer)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if payment_times.is_empty() {
+                return Ok(T::zero());
+            }
+            crate::hull_white::validate_swaption_schedule(expiry, payment_times, accruals)?;
+            let mut cashflows: Vec<T> = payment_times
+                .iter()
+                .enumerate()
+                .map(|(i, _)| fixed_rate * accruals.get(i).copied().unwrap_or(1.))
+                .collect();
+            let last = payment_times.len() - 1;
+            if cashflows[last].val() >= 0.
+                && cashflows[last].val() <= f64::EPSILON.sqrt()
+                && matches!(
+                    CirExerciseLaw::new(self, expiry),
+                    CirExerciseLaw::Deterministic
+                )
+            {
+                // Add principal separately from a sub-ulp coupon.
+                let mut times = payment_times.to_vec();
+                times.push(times[last]);
+                cashflows.push(T::one());
+                return price_cir_bond_option(self, expiry, &times, &cashflows, T::one(), !payer);
+            }
+            cashflows[last] += T::one();
+            price_cir_bond_option(self, expiry, payment_times, &cashflows, T::one(), !payer)
+        })
     }
 }
 
@@ -376,6 +529,26 @@ impl<T: Real> CirShortRateParams<T> {
 /// component non-central `\chi^2` zero-coupon bond options.
 pub fn price_cir_bond_option<T: Real>(
     params: &CirShortRateParams<T>,
+    expiry: f64,
+    cashflow_times: &[f64],
+    cashflow_amounts: &[T],
+    strike: T,
+    is_call: bool,
+) -> Result<T, MathError> {
+    cir_coupon_option(
+        params,
+        None,
+        expiry,
+        cashflow_times,
+        cashflow_amounts,
+        strike,
+        is_call,
+    )
+}
+
+fn cir_coupon_option<T: Real>(
+    params: &CirShortRateParams<T>,
+    curve: Option<&dyn YieldTermStructure<T>>,
     expiry: f64,
     cashflow_times: &[f64],
     cashflow_amounts: &[T],
@@ -398,32 +571,31 @@ pub fn price_cir_bond_option<T: Real>(
         if expiry < 0.0 || strike.val() <= 0.0 {
             return Err(MathError::NotBracketed);
         }
+        let discount = |t| {
+            let p = curve.map_or_else(|| params.discount_factor(t), |c| c.discount_factor(t));
+            if !p.all_lanes_finite() || (curve.is_some() && p.val() <= 0.) {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            Ok(p)
+        };
+        let p_exp = discount(expiry)?;
         let mut active = Vec::with_capacity(cashflow_times.len());
-        for (&ti, &ci) in cashflow_times.iter().zip(cashflow_amounts.iter()) {
-            if ti > expiry && ci.val() > 0.0 {
-                let (ai, bi) = params.zcb_affine_coeffs(expiry, ti);
-                if !ai.all_lanes_finite() || !bi.all_lanes_finite() {
+        for (&ti, &amount) in cashflow_times.iter().zip(cashflow_amounts.iter()) {
+            if ti > expiry && amount.val() < 0. {
+                return Err(MathError::NotBracketed);
+            }
+            if ti > expiry && !crate::cos::passive_zero(amount) {
+                let flow = params.option_flow(curve, expiry, ti, p_exp, discount(ti)?, amount);
+                if !flow.log_a.all_lanes_finite()
+                    || !flow.b.all_lanes_finite()
+                    || flow.change.is_some_and(|delta| !delta.all_lanes_finite())
+                {
                     return Err(MathError::NonFiniteEvaluation);
                 }
-                active.push((ti, ci, ai, bi));
+                active.push(flow);
             }
         }
-        let p_exp = params.discount_factor(expiry);
-        let pv_flows: T = active
-            .iter()
-            .map(|&(ti, ci, _, _)| ci * params.discount_factor(ti))
-            .fold(T::zero(), |acc, x| acc + x);
-
-        jamshidian_cir_bond_option(
-            &active,
-            p_exp,
-            pv_flows,
-            expiry,
-            params.sigma,
-            strike,
-            is_call,
-            |ti, ki| params.zcb_call_put(expiry, ti, ki, is_call),
-        )
+        jamshidian_cir_bond_option(params, &active, p_exp, expiry, strike, is_call)
     })
 }
 
@@ -497,30 +669,48 @@ impl<T: Real> ExtendedCirModel<T> {
         if big_t <= t {
             return (T::one(), T::zero());
         }
+        let (log_a, b) = self.log_price_and_b(curve, t, big_t, T::zero());
+        (log_a.exp(), b)
+    }
+
+    fn log_price_and_b(
+        &self,
+        curve: &impl YieldTermStructure<T>,
+        t: f64,
+        big_t: f64,
+        r: T,
+    ) -> (T, T) {
         let base = self.base_cir();
-        let pt_mkt = curve.discount_factor(t);
-        let ps_mkt = curve.discount_factor(big_t);
-        let at_t = base.bond_terms(t);
-        let (a, b) = base.zcb_affine_coeffs(t, big_t);
-        let pt_cir = at_t.price(self.theta, self.x0);
-        let ps_cir = base.discount_factor(big_t);
-        let phi = self.shift_from_terms(curve.instantaneous_forward(t), at_t);
-        (
-            a * (b * phi).exp() * (ps_mkt * pt_cir) / (pt_mkt * ps_cir),
-            b,
-        )
+        let start = base.bond_terms(t);
+        let b = base.b_factor(t, big_t);
+        let growth = ql_curves::log_discount_ratio(
+            curve,
+            t,
+            curve.discount_factor(t),
+            big_t,
+            curve.discount_factor(big_t),
+        );
+        let adjustment = base.forward_state(b, start.b, start.b_prime)
+            - ((self.kappa * start.b) * self.theta + self.x0 * start.b_prime);
+        let forward = curve.instantaneous_forward(t);
+        (b * ((forward - r) + adjustment) - growth, b)
     }
 
     /// Zero-coupon bond price `P(t, T; r_t) = A^{ECIR}(t, T) e^{-B(t, T) r_t}`.
     pub fn zcb_price(&self, curve: &impl YieldTermStructure<T>, t: f64, big_t: f64, r_t: T) -> T {
-        let (a, b) = self.zcb_affine_coeffs(curve, t, big_t);
-        a * (-b * r_t).exp()
+        if big_t <= t {
+            return T::one();
+        }
+        self.log_price_and_b(curve, t, big_t, r_t).0.exp()
     }
 
     /// Model-implied initial discount factor `P(0, T)` (reproduces `curve.discount_factor(T)`).
     pub fn discount_factor(&self, curve: &impl YieldTermStructure<T>, big_t: f64) -> T {
-        let r0 = curve.instantaneous_forward(0.0);
-        self.zcb_price(curve, 0.0, big_t, r0)
+        if big_t <= 0. {
+            T::one()
+        } else {
+            curve.discount_factor(big_t)
+        }
     }
 
     /// Analytical zero-coupon bond Call/Put under `ExtendedCirModel` matching
@@ -540,14 +730,11 @@ impl<T: Real> ExtendedCirModel<T> {
         let p_t = curve.discount_factor(expiry);
         let p_s = curve.discount_factor(maturity);
         let base = self.base_cir();
-        cir_zcb_call_put_core(&base, p_t, p_s, expiry, maturity, strike, is_call, || {
-            let discount_shift =
-                (p_t * base.discount_factor(maturity)) / (p_s * base.discount_factor(expiry));
-            strike * discount_shift
-        })
+        let flow = base.option_flow(Some(curve), expiry, maturity, p_t, p_s, T::one());
+        CirExerciseLaw::new(&base, expiry).price(flow, p_t, strike, is_call, None)
     }
 
-    /// Jamshidian (1989) coupon-bond option decomposition under `ExtendedCirModel` (`CIR++`).
+    /// Jamshidian (1989) decomposition for nonnegative cashflows strictly after expiry.
     pub fn coupon_bond_option(
         &self,
         curve: &impl YieldTermStructure<T>,
@@ -557,68 +744,15 @@ impl<T: Real> ExtendedCirModel<T> {
         strike: T,
         is_call: bool,
     ) -> Result<T, MathError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            if cashflow_times.len() != cashflow_amounts.len() {
-                return Err(MathError::NotBracketed);
-            }
-            if !expiry.is_finite()
-                || ![self.x0, self.kappa, self.theta, self.sigma, strike]
-                    .iter()
-                    .all(Real::all_lanes_finite)
-                || cashflow_times.iter().any(|t| !t.is_finite())
-                || cashflow_amounts.iter().any(|c| !c.all_lanes_finite())
-            {
-                return Err(MathError::NonFiniteEvaluation);
-            }
-            if expiry < 0.0 || strike.val() <= 0.0 {
-                return Err(MathError::NotBracketed);
-            }
-            let base = self.base_cir();
-            let p_t = curve.discount_factor(expiry);
-            let p_t_cir = base.discount_factor(expiry);
-            if !p_t.all_lanes_finite()
-                || p_t.val() <= 0.0
-                || !p_t_cir.all_lanes_finite()
-                || p_t_cir.val() <= 0.0
-            {
-                return Err(MathError::NonFiniteEvaluation);
-            }
-
-            // P^{ECIR}(t_E, t_i; phi(t_E) + x) = a_tilde_i * exp(-B(t_E, t_i) * x) for x >= 0
-            let mut active = Vec::with_capacity(cashflow_times.len());
-            let mut pv_flows = T::zero();
-            for (&ti, &ci) in cashflow_times.iter().zip(cashflow_amounts.iter()) {
-                if ti > expiry && ci.val() > 0.0 {
-                    let p_i = curve.discount_factor(ti);
-                    let p_i_cir = base.discount_factor(ti);
-                    if !p_i.all_lanes_finite()
-                        || p_i.val() <= 0.0
-                        || !p_i_cir.all_lanes_finite()
-                        || p_i_cir.val() <= 0.0
-                    {
-                        return Err(MathError::NonFiniteEvaluation);
-                    }
-                    let (a_i, b_i) = base.zcb_affine_coeffs(expiry, ti);
-                    let a_tilde = a_i * (p_i * p_t_cir) / (p_t * p_i_cir);
-                    if !a_tilde.all_lanes_finite() || !b_i.all_lanes_finite() {
-                        return Err(MathError::NonFiniteEvaluation);
-                    }
-                    active.push((ti, ci, a_tilde, b_i));
-                    pv_flows += ci * p_i;
-                }
-            }
-
-            jamshidian_cir_bond_option(
-                &active,
-                p_t,
-                pv_flows,
-                expiry,
-                self.sigma,
-                strike,
-                is_call,
-                |ti, ki| self.zcb_call_put(curve, expiry, ti, ki, is_call),
-            )
-        })
+        cir_coupon_option(
+            &self.base_cir(),
+            Some(curve),
+            expiry,
+            cashflow_times,
+            cashflow_amounts,
+            strike,
+            is_call,
+        )
     }
 }
 
@@ -673,32 +807,11 @@ impl<T: Real> LinearFlatSchedule<T> {
         let w = (t - self.times[i]) / (self.times[i + 1] - self.times[i]);
         self.values[i] * (1.0 - w) + self.values[i + 1] * w
     }
-
-    /// Exact definite integral `\int_{t_0}^{t_1} s(u) du` of the piecewise-linear flat schedule.
-    fn integrate(&self, t0: f64, t1: f64) -> T {
-        if t1 <= t0 {
-            return T::zero();
-        }
-        let mut knots = Vec::with_capacity(self.times.len() + 2);
-        knots.push(t0);
-        for &tk in &self.times {
-            if tk > t0 && tk < t1 {
-                knots.push(tk);
-            }
-        }
-        knots.push(t1);
-        let mut sum = T::zero();
-        for w in knots.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            sum += (self.eval(a) + self.eval(b)) * (0.5 * (b - a));
-        }
-        sum
-    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct GhwBranch<T: Real = f64> {
-    /// Central target index `k` in step `i + 1` (relative to `j_min[i + 1]`, target offsets are `k_rel - 1, k_rel, k_rel + 1`).
+    /// Central state index on the successor level. Subtract `j_min[i + 1]` for the array offset.
     pub k_center: i32,
     pub p_down: T,
     pub p_mid: T,
@@ -749,6 +862,11 @@ impl<T: Real> GhwTrinomialTree<T> {
 
     /// Roll back a slice of values at `step + 1` to `step` with single-step discounting.
     pub fn rollback_step(&self, step: usize, next_values: &[T]) -> Vec<T> {
+        self.rollback(step, next_values, false)
+    }
+
+    // Roll back V−1 directly for bond options near par.
+    fn rollback(&self, step: usize, next_values: &[T], relative: bool) -> Vec<T> {
         let n_curr = self.level_size(step);
         assert_eq!(next_values.len(), self.level_size(step + 1));
         let dt = self.time_grid[step + 1] - self.time_grid[step];
@@ -760,8 +878,13 @@ impl<T: Real> GhwTrinomialTree<T> {
             let cont = br.p_down * next_values[c_idx - 1]
                 + br.p_mid * next_values[c_idx]
                 + br.p_up * next_values[c_idx + 1];
-            let df = (-self.short_rate(step, node_idx) * dt).exp();
-            curr.push(df * cont);
+            let log_df = -self.short_rate(step, node_idx) * dt;
+            let value = log_df.exp() * cont;
+            curr.push(if relative {
+                value + log_df.exp_m1()
+            } else {
+                value
+            });
         }
         curr
     }
@@ -813,6 +936,14 @@ impl<T: Real> GhwTrinomialTree<T> {
         strike: T,
         is_call: bool,
     ) -> T {
+        if (strike.val() - 1.).abs() <= f64::EPSILON.sqrt() {
+            assert!(expiry_step <= maturity_step && maturity_step <= self.num_steps());
+            let mut relative = vec![T::zero(); self.level_size(maturity_step)];
+            for step in (expiry_step..maturity_step).rev() {
+                relative = self.rollback(step, &relative, true);
+            }
+            return self.rollback_bond_option(expiry_step, relative, strike - T::one(), is_call);
+        }
         let bond_slice = self.discount_bond_slice(expiry_step, maturity_step);
         self.rollback_bond_option(expiry_step, bond_slice, strike, is_call)
     }
@@ -833,7 +964,8 @@ impl<T: Real> GhwTrinomialTree<T> {
             .max()
             .unwrap_or(expiry_step);
         if max_step <= expiry_step {
-            return T::zero();
+            return self.state_price_discount(expiry_step)
+                * option_payoff(T::zero(), strike, is_call);
         }
         let add_at = |step: usize, vals: &mut [T]| {
             for &(s, amt) in cashflows {
@@ -927,51 +1059,75 @@ impl<T: Real> GeneralizedHullWhite<T> {
         self.vol.eval(t)
     }
 
-    fn subintervals(&self, t0: f64, t1: f64) -> Vec<(f64, f64)> {
-        let mut pts = Vec::with_capacity(self.speed.times.len() + self.vol.times.len() + 2);
-        pts.push(t0);
-        for &tk in self.speed.times.iter().chain(self.vol.times.iter()) {
-            if tk > t0 && tk < t1 {
-                pts.push(tk);
-            }
-        }
-        pts.push(t1);
-        pts.sort_by(|a, b| a.total_cmp(b));
-        pts.dedup_by(|a, b| (*a - *b).abs() < 1e-14);
-        pts.windows(2).map(|w| (w[0], w[1])).collect()
-    }
-
-    fn integrate_subintervals(&self, t: f64, big_t: f64, integrand: impl Fn(f64) -> T) -> T {
-        if big_t <= t {
+    // On each slab evaluate the decay from its near endpoint. B accumulates
+    // backwards from maturity, while V accumulates forwards from the start.
+    fn exposure(&self, t: f64, end: f64, power: f64, scale: Option<f64>) -> T {
+        if end <= t {
             return T::zero();
         }
-        let rule = gauss_legendre(24);
-        let mut sum = T::zero();
-        for (left, right) in self.subintervals(t, big_t) {
-            let mid = 0.5 * (left + right);
-            let half = 0.5 * (right - left);
-            for (&node, &weight) in rule.nodes().iter().zip(rule.weights().iter()) {
-                let u = mid + half * node;
-                sum += integrand(u) * (half * weight);
+        if self.speed.values.len() == 1 && (scale.is_none() || self.vol.values.len() == 1) {
+            let dt = end - t;
+            let x = self.speed.values[0] * dt;
+            let integral = decay_integral_ratio(x * power) * dt;
+            let Some(scale) = scale else {
+                return integral;
+            };
+            let sd = (self.vol.values[0] / scale) * integral.sqrt();
+            return sd * sd;
+        }
+        let mut knots = vec![t, end];
+        for &u in self.speed.times.iter().chain(&self.vol.times) {
+            if u > t && u < end {
+                knots.push(u);
             }
+        }
+        knots.sort_by(f64::total_cmp);
+        knots.dedup();
+        if power == 1. {
+            knots.reverse();
+        }
+        let rule = gauss_legendre(48);
+        let mut sum = T::zero();
+        for pair in knots.windows(2) {
+            let (near, far) = (pair[1], pair[0]);
+            let dt = (far - near).abs();
+            let (a, b) = (self.speed_at(near), self.speed_at(far));
+            let (v, w) = if let Some(scale) = scale {
+                (self.vol_at(near) / scale, self.vol_at(far) / scale)
+            } else {
+                (T::one(), T::one())
+            };
+            // Solve dt * power * u * (a + (b-a)*u/2) = 48 for the
+            // integration limit before a fast transient is missed.
+            let (x, y) = (a.val(), b.val());
+            let cutoff = (48. / power) / dt;
+            let width = if x >= 0. && y >= 0. && x.midpoint(y) > cutoff {
+                let max = x.max(y);
+                let (x, y, c) = (x / max, y / max, cutoff / max);
+                2. * c / (x + (x * x + 2. * c * (y - x)).max(0.).sqrt())
+            } else {
+                1.
+            };
+            let mut local = T::zero();
+            for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+                let u = width * ((1. + node) * 0.5);
+                let speed = a * (1. - 0.5 * u) + b * (0.5 * u);
+                let sigma = v * (1. - u) + w * u;
+                local += sigma * sigma * (-speed * (dt * u) * power).exp() * (0.5 * weight);
+            }
+            sum = local * (dt * width) + sum * (-(a * 0.5 + b * 0.5) * dt * power).exp();
         }
         sum
     }
 
-    /// Gurrieri–Nakabayashi–Wong (2009) analytical `B(t, T) = \int_t^T \exp(-\int_t^u a(s) ds) du`
-    /// (`QuantLib::GeneralizedHullWhite::B`, exact for `Arithmetic` Hull–White).
+    /// Gurrieri–Nakabayashi–Wong (2009) analytical `B(t,T) = \int_t^T \exp(-\int_t^u a(s) ds) du`.
     pub fn analytic_hw_b(&self, t: f64, big_t: f64) -> T {
-        self.integrate_subintervals(t, big_t, |u| (-self.speed.integrate(t, u)).exp())
+        self.exposure(t, big_t, 1., None)
     }
 
-    /// Gurrieri–Nakabayashi–Wong (2009) analytical short-rate variance
-    /// `V(t, T) = \int_t^T \sigma(u)^2 \exp(-2 \int_u^T a(s) ds) du` (`QuantLib::GeneralizedHullWhite::V`).
+    /// Analytical short-rate variance `V(t,T) = \int_t^T \sigma(u)^2 \exp(-2 \int_u^T a(s) ds) du`.
     pub fn analytic_hw_v(&self, t: f64, big_t: f64) -> T {
-        self.integrate_subintervals(t, big_t, |u| {
-            let sig = self.vol.eval(u);
-            let int_a = self.speed.integrate(u, big_t);
-            sig * sig * (-int_a * 2.0).exp()
-        })
+        self.exposure(t, big_t, 2., Some(1.))
     }
 
     /// Analytical zero-coupon bond Call/Put for `Arithmetic` Generalized Hull–White
@@ -991,21 +1147,38 @@ impl<T: Real> GeneralizedHullWhite<T> {
         );
         let pe = curve.discount_factor(expiry);
         let pm = curve.discount_factor(maturity);
-        if expiry <= 0.0 || maturity <= expiry {
-            return option_payoff(pm, strike * pe, is_call);
-        }
-        let b_tt = self.analytic_hw_b(expiry, maturity);
-        let v_r = self.analytic_hw_v(0.0, expiry);
-        let sigma_p = b_tt * v_r.max_val(T::zero()).sqrt();
-        if sigma_p.val() <= 1e-15 {
-            return option_payoff(pm, strike * pe, is_call);
-        }
-        let h = ((pm / (pe * strike)).ln() + sigma_p * sigma_p * 0.5) / sigma_p;
-        if is_call {
-            pm * h.norm_cdf() - strike * pe * (h - sigma_p).norm_cdf()
+        let gap = if (pm.val() - pe.val()).abs() <= f64::EPSILON.sqrt() * pe.val() {
+            pe * (ql_curves::discount_growth(curve, maturity, pm, expiry, pe) + (T::one() - strike))
         } else {
-            strike * pe * (-h + sigma_p).norm_cdf() - pm * (-h).norm_cdf()
-        }
+            (-strike).mul_add(pe, pm)
+        };
+        let sigma_p = if expiry <= 0. || maturity <= expiry {
+            T::zero()
+        } else {
+            let scale = self
+                .vol
+                .values
+                .iter()
+                .map(|x| x.val().abs())
+                .fold(0., f64::max);
+            let sd = if self.vol.values.len() == 1 {
+                // Factor out the volatility before squaring it. This keeps
+                // the one-sided ATM derivative at zero and very small widths.
+                let sigma = self.vol.values[0];
+                let width = self.exposure(0., expiry, 2., None).sqrt();
+                if sigma.val() < 0. {
+                    -sigma * width
+                } else {
+                    sigma * width
+                }
+            } else if scale > 0. {
+                self.exposure(0., expiry, 2., Some(scale)).sqrt() * scale
+            } else {
+                T::zero()
+            };
+            self.analytic_hw_b(expiry, maturity) * sd
+        };
+        ql_vol::black76_with_difference(pm, pe * strike, gap, sigma_p, T::one(), is_call)
     }
 
     /// Build a calibrated trinomial short-rate tree on a uniform grid `[0, horizon]`
@@ -1016,7 +1189,12 @@ impl<T: Real> GeneralizedHullWhite<T> {
         horizon: f64,
         n_steps: usize,
     ) -> Result<GhwTrinomialTree<T>, MathError> {
-        assert!(horizon > 0.0 && n_steps >= 1);
+        if !horizon.is_finite() {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        if horizon <= 0. || n_steps == 0 || n_steps > i32::MAX as usize / 2 {
+            return Err(MathError::NotBracketed);
+        }
         let dt = horizon / (n_steps as f64);
         let mut grid: Vec<f64> = (0..=n_steps).map(|i| (i as f64) * dt).collect();
         grid[n_steps] = horizon;
@@ -1031,34 +1209,39 @@ impl<T: Real> GeneralizedHullWhite<T> {
         curve: &impl YieldTermStructure<T>,
         time_grid: &[f64],
     ) -> Result<GhwTrinomialTree<T>, MathError> {
-        assert!(
-            time_grid.len() >= 2 && time_grid[0].abs() < 1e-14,
-            "GhwTrinomialTree requires time_grid starting at 0.0 with at least 2 points"
-        );
-        for w in time_grid.windows(2) {
-            assert!(
-                w[1] > w[0],
-                "GhwTrinomialTree time_grid must be strictly increasing"
-            );
-        }
+        ql_ad::TapeScope::rollback_on_err(|| self.calibrate(curve, time_grid))
+    }
 
+    fn calibrate(
+        &self,
+        curve: &impl YieldTermStructure<T>,
+        time_grid: &[f64],
+    ) -> Result<GhwTrinomialTree<T>, MathError> {
+        if self
+            .speed
+            .times
+            .iter()
+            .chain(&self.vol.times)
+            .chain(time_grid)
+            .any(|x| !x.is_finite())
+            || self
+                .speed
+                .values
+                .iter()
+                .chain(&self.vol.values)
+                .any(|x| !x.all_lanes_finite())
+        {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        if time_grid.len() < 2
+            || time_grid.len() - 1 > i32::MAX as usize / 2
+            || time_grid[0] != 0.
+            || time_grid.windows(2).any(|t| t[1] <= t[0])
+            || self.vol.values.iter().any(|v| v.val() < 0.)
+        {
+            return Err(MathError::NotBracketed);
+        }
         let n_steps = time_grid.len() - 1;
-        let mut dt_max = 0.0_f64;
-        let mut v2_cache = Vec::with_capacity(n_steps);
-        let mut dx_floor_var = T::zero();
-
-        for i in 0..n_steps {
-            let t = time_grid[i];
-            let dt = time_grid[i + 1] - t;
-            dt_max = dt_max.max(dt);
-            let a_i = self.speed.eval(t);
-            let sig_i = self.vol.eval(t);
-            let v2 = sig_i * sig_i * T::from_f64(dt) * decay_integral_ratio(a_i * (2.0 * dt));
-            dx_floor_var = dx_floor_var.max_val(v2);
-            v2_cache.push(v2);
-        }
-        let dx_floor = (dx_floor_var * 3.0).sqrt();
-
         let mut dx = Vec::with_capacity(n_steps + 1);
         dx.push(T::zero());
         let mut j_min = Vec::with_capacity(n_steps + 1);
@@ -1066,21 +1249,39 @@ impl<T: Real> GeneralizedHullWhite<T> {
         j_min.push(0);
         j_max.push(0);
 
+        // Constant volatility scales every grid identically. It cancels
+        // from the branch weights, including in the zero-noise limit.
+        let common = (self.vol.values.len() == 1).then_some(self.vol.values[0]);
+        let mut last_spacing = T::zero();
         let mut branchings: Vec<Vec<GhwBranch<T>>> = Vec::with_capacity(n_steps);
         for i in 0..n_steps {
             let t = time_grid[i];
             let dt = time_grid[i + 1] - t;
-            let v2 = v2_cache[i].max_val(T::from_f64(1e-30));
-            let v = v2.sqrt();
-            let dx_nat = v * 3.0_f64.sqrt();
-            let use_floor = dt < 0.01 * dt_max && dx_nat.val() < dx_floor.val();
-            let dx_next = if use_floor { dx_floor } else { dx_nat };
-            dx.push(dx_next);
-
-            let a_i = self.speed.eval(t);
-            let decay_exp = (-a_i * dt).exp();
-            let dx2 = dx_next * dx_next;
-
+            // Match QuantLib's left-endpoint OU step. A shorter or
+            // deterministic step may need the decayed previous grid to
+            // represent its conditional mean with nonnegative weights.
+            let adt = self.speed_at(t) * dt;
+            let vol = if common.is_some() {
+                T::one()
+            } else {
+                self.vol_at(t)
+            };
+            let sd = vol * (decay_integral_ratio(adt * 2.) * dt).sqrt();
+            let natural = sd * 3f64.sqrt();
+            let aligned = last_spacing * (-adt).exp();
+            if !natural.all_lanes_finite() || !aligned.all_lanes_finite() {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            let (spacing, ratio, var) = if aligned.val() > natural.val() {
+                let r = sd / aligned;
+                (aligned, T::one(), r * r)
+            } else if natural.val() > 0. {
+                (natural, aligned / natural, T::from_f64(1. / 3.))
+            } else {
+                (T::zero(), T::zero(), T::zero())
+            };
+            last_spacing = spacing;
+            dx.push(common.map_or(spacing, |sigma| sigma * spacing));
             let lo_j = j_min[i];
             let hi_j = j_max[i];
             let mut step_branches = Vec::with_capacity((hi_j - lo_j + 1) as usize);
@@ -1088,27 +1289,16 @@ impl<T: Real> GeneralizedHullWhite<T> {
             let mut next_max = i32::MIN;
 
             for j in lo_j..=hi_j {
-                let x = dx[i] * (j as f64);
-                let m = x * decay_exp;
-                let k_center = (m.val() / dx_next.val() + 0.5).floor() as i32;
-                let e = m - dx_next * (k_center as f64);
-                let e2 = e * e;
-
-                let (p_down, p_mid, p_up) = if use_floor {
-                    (
-                        (v2 + e2 - e * dx_next) / (dx2 * 2.0),
-                        T::one() - (v2 + e2) / dx2,
-                        (v2 + e2 + e * dx_next) / (dx2 * 2.0),
-                    )
-                } else {
-                    let e_sqrt3 = e * 3.0_f64.sqrt();
-                    (
-                        (T::one() + e2 / v2 - e_sqrt3 / v) / 6.0,
-                        (T::from_f64(2.0) - e2 / v2) / 3.0,
-                        (T::one() + e2 / v2 + e_sqrt3 / v) / 6.0,
-                    )
-                };
-
+                let mean = ratio * (j as f64);
+                let k_center = (mean.val() + 0.5).floor() as i32;
+                let e = mean - (k_center as f64);
+                let second = var + e * e;
+                let p_down = (second - e) * 0.5;
+                let p_mid = T::one() - second;
+                let p_up = (second + e) * 0.5;
+                if ![p_down, p_mid, p_up].iter().all(Real::all_lanes_finite) {
+                    return Err(MathError::NonFiniteEvaluation);
+                }
                 next_min = next_min.min(k_center - 1);
                 next_max = next_max.max(k_center + 1);
                 step_branches.push(GhwBranch {
@@ -1129,75 +1319,84 @@ impl<T: Real> GeneralizedHullWhite<T> {
         state_prices.push(vec![T::one()]);
         let mut shift_g = Vec::with_capacity(n_steps + 1);
 
+        // Store Q/P(0,t) during induction, so the next step stays well
+        // conditioned even for very small and very large market discounts.
+        let mut q_curr = vec![T::one()];
+        let mut prev_df = T::one();
         for i in 0..n_steps {
-            let dt = time_grid[i + 1] - time_grid[i];
-            let target_df = curve.discount_factor(time_grid[i + 1]);
-            let q_curr = &state_prices[i];
+            let (start, end) = (time_grid[i], time_grid[i + 1]);
+            let dt = end - start;
+            let target_df = curve.discount_factor(end);
+            if !target_df.all_lanes_finite() || target_df.val() <= 0. {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            let growth = ql_curves::log_discount_ratio(curve, start, prev_df, end, target_df);
+            prev_df = target_df;
             let lo_j = j_min[i];
             let n_curr = q_curr.len();
-
+            let total = q_curr.iter().fold(T::zero(), |a, &q| a + q);
+            if !total.all_lanes_finite() || total.val() <= 0. || !growth.all_lanes_finite() {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            let x = |idx: usize| dx[i] * ((lo_j + idx as i32) as f64);
             let g_i = match self.mapping {
                 GhwShortRateMapping::Arithmetic => {
-                    // Closed-form exact solution for f(r) = r:
-                    // \sum_j Q_{i,j} e^{-(g_i + x_{i,j}) dt} = target_df
-                    let mut weighted = T::zero();
-                    for (idx, &q_val) in q_curr.iter().enumerate() {
-                        let j = lo_j + (idx as i32);
-                        let x = dx[i] * (j as f64);
-                        weighted += q_val * (-x * dt).exp();
-                    }
-                    -(target_df / weighted).ln() / dt
+                    let residual = q_curr
+                        .iter()
+                        .enumerate()
+                        .fold(T::zero(), |sum, (j, &q)| sum + q * (-x(j) * dt).exp_m1());
+                    (growth + (residual / total).ln_1p()) / dt
                 }
                 GhwShortRateMapping::LogRate => {
-                    // Black–Karasinski f(r) = ln(r): strictly monotone root of
-                    // \psi(g) = \sum_j Q_{i,j} \exp(-e^{g + x_{i,j}} dt) - target_df = 0
-                    let sum_q = q_curr
-                        .iter()
-                        .copied()
-                        .fold(T::zero(), |acc, q| acc + q)
-                        .val();
-                    let fwd_approx = (-(target_df.val() / sum_q.max(1e-15)).ln() / dt).max(1e-8);
-                    let center = fwd_approx.ln();
-
-                    let psi = |g: T| -> T {
-                        let mut s = T::zero();
-                        for (idx, &q_val) in q_curr.iter().enumerate() {
-                            let j = lo_j + (idx as i32);
-                            let x = dx[i] * (j as f64);
-                            let r_node = (g + x).exp();
-                            s += q_val * (-r_node * dt).exp();
-                        }
-                        s - target_df
-                    };
-
-                    let mut lo = center - 6.0;
-                    let mut hi = center + 6.0;
-                    while psi(T::from_f64(lo)).val() <= 0.0 && lo > -60.0 {
-                        lo -= 6.0;
+                    if growth.val() <= 0. {
+                        return Err(MathError::NotBracketed);
                     }
-                    while psi(T::from_f64(hi)).val() >= 0.0 && hi < 60.0 {
-                        hi += 6.0;
+                    if n_curr == 1 {
+                        growth.ln() - dt.ln()
+                    } else {
+                        // All node discounts straddle the market discount
+                        // when g spans log(forward) plus or minus max |x|.
+                        let center = growth.val().ln() - dt.ln();
+                        let radius = x(0).val().abs().max(x(n_curr - 1).val().abs()) + 1.;
+                        let offset = (growth.val() - 500.).max(0.);
+                        let psi = |g: T| {
+                            let mut s = T::zero();
+                            for (j, &q) in q_curr.iter().enumerate() {
+                                let arg = growth - (g + x(j)).exp() * dt;
+                                let diff = if offset == 0. {
+                                    arg.exp_m1()
+                                } else {
+                                    (arg - offset).exp() - (-offset).exp()
+                                };
+                                s += q / total * diff;
+                            }
+                            s
+                        };
+                        let derivatives = |g: f64| {
+                            let mut d1 = T::zero();
+                            let mut d2 = 0.;
+                            for (j, &q) in q_curr.iter().enumerate() {
+                                let rdt = (x(j) + g).exp() * dt;
+                                let w = q / total * (growth - rdt - offset).exp() * rdt;
+                                d1 -= w;
+                                d2 += w.val() * (rdt.val() - 1.);
+                            }
+                            (d1, d2)
+                        };
+                        brent_solve_ad_analytic(
+                            psi,
+                            derivatives,
+                            center - radius,
+                            center + radius,
+                            1e-14,
+                            200,
+                        )?
                     }
-
-                    let derivatives = |g: f64| -> (T, f64) {
-                        let g_t = T::from_f64(g);
-                        let mut d1 = T::zero();
-                        let mut d2 = 0.0;
-                        for (idx, &q_val) in q_curr.iter().enumerate() {
-                            let j = lo_j + (idx as i32);
-                            let x = dx[i] * (j as f64);
-                            let r_node = (g_t + x).exp();
-                            let disc = (-r_node * dt).exp();
-                            let w = q_val * disc * r_node * dt;
-                            d1 -= w;
-                            d2 += w.val() * (r_node.val() * dt - 1.0);
-                        }
-                        (d1, d2)
-                    };
-
-                    brent_solve_ad_analytic(psi, derivatives, lo, hi, 1e-14, 200)?
                 }
             };
+            if !g_i.all_lanes_finite() {
+                return Err(MathError::NonFiniteEvaluation);
+            }
 
             shift_g.push(g_i);
 
@@ -1212,14 +1411,45 @@ impl<T: Real> GeneralizedHullWhite<T> {
                     GhwShortRateMapping::Arithmetic => y,
                     GhwShortRateMapping::LogRate => y.exp(),
                 };
-                let q_disc = q_curr[idx] * (-r_node * dt).exp();
+                if !r_node.all_lanes_finite()
+                    || (self.mapping == GhwShortRateMapping::LogRate && r_node.val() <= 0.)
+                {
+                    return Err(MathError::NonFiniteEvaluation);
+                }
+                let q_disc = q_curr[idx] * (growth - r_node * dt).exp();
                 let br = &branchings[i][idx];
                 let c_idx = (br.k_center - j_min_next) as usize;
                 q_next[c_idx - 1] += q_disc * br.p_down;
                 q_next[c_idx] += q_disc * br.p_mid;
                 q_next[c_idx + 1] += q_disc * br.p_up;
             }
-            state_prices.push(q_next);
+            let norm = q_next.iter().fold(T::zero(), |sum, &q| sum + q);
+            if !norm.all_lanes_finite() || norm.val() <= 0. || q_next.iter().any(|q| q.val() < 0.) {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            let mut prices = Vec::with_capacity(n_next);
+            let mut cumulative = T::zero();
+            let mut previous = T::zero();
+            for w in &mut q_next {
+                *w /= norm;
+                let price = if target_df.val().is_subnormal() {
+                    // Individual prices may round to zero even though their
+                    // total is representable. Round cumulative masses instead.
+                    cumulative += *w;
+                    let level = cumulative * target_df;
+                    let diff = level - previous;
+                    previous = level;
+                    diff
+                } else {
+                    *w * target_df
+                };
+                if !price.all_lanes_finite() {
+                    return Err(MathError::NonFiniteEvaluation);
+                }
+                prices.push(price);
+            }
+            state_prices.push(prices);
+            q_curr = q_next;
         }
         // Extend shift_g at terminal horizon for completeness
         shift_g.push(*shift_g.last().unwrap_or(&T::zero()));

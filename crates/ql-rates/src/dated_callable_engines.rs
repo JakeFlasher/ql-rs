@@ -5,23 +5,19 @@
 //! - [`BlackCallableFixedRateBondEngine`]: forward clean/dirty cash price, YTM/duration yield-vol
 //!   conversion, and Black76 valuation (`QuantLib::BlackCallableFixedRateBondEngine`).
 
-use crate::callable_cells::{Branches, Envelope};
-use crate::conditional_callable::FinalExercise;
 use crate::dated_callable_bond::{
     BondCallPut, BondNoticeState, CallableBondRollback, CallableBondValue, DatedCallableBond,
-    DatedCallableBondError, cancelled, contract_cash,
+    DatedCallableBondError, GaussianModel, cancelled, contract_cash, points, resolve_open_or_known,
 };
-use crate::dated_hw_swaption::expectation;
 use crate::g2::decay_ratio;
 use crate::{DatedGsrError, DatedGsrModel, HwSwaptionGrid};
 use ql_ad::Real;
 use ql_curves::{
     CashflowDiscount, Compounding, DatedCashflowError, InterestRate, InterestRateError,
-    YieldTermStructure,
+    YieldTermStructure, curve_time,
 };
 use ql_instruments::{
-    DatedBondPrice, DatedFixedBondError, YieldCashflow, YieldCashflowError,
-    try_cashflows_npv_at_yield,
+    DatedBondPrice, DatedFixedBond, DatedFixedBondError, YieldCashflow, YieldCashflowError,
 };
 use ql_math::{MathError, brent_solve_ad_analytic};
 use ql_time::{Date, DayCounter, Frequency};
@@ -66,37 +62,18 @@ fn finite<T: Real>(x: T) -> Result<T, CallableEngineError> {
         .ok_or(CallableEngineError::Numerical)
 }
 
-type ResolvedRights<'a, T> = (Vec<&'a BondCallPut<T>>, Option<&'a BondCallPut<T>>);
-
-fn resolve_open_or_known<T: Real>(
-    rights: &[BondCallPut<T>],
-    as_of: Date,
-    settlement: Date,
-) -> Result<ResolvedRights<'_, T>, CallableEngineError> {
-    let mut open = Vec::new();
-    let mut known = None;
-    for r in rights {
-        match r.state {
-            BondNoticeState::Waived if r.notice <= as_of => {}
-            BondNoticeState::Open if known.is_some() => {}
-            BondNoticeState::Open if r.notice >= as_of => {
-                if r.redemption <= settlement {
-                    return Err(CallableEngineError::NotDeliverable);
-                }
-                open.push(r);
-            }
-            BondNoticeState::Called | BondNoticeState::Put
-                if r.notice <= as_of && known.is_none() =>
-            {
-                if r.redemption <= settlement {
-                    return Err(CallableEngineError::NotDeliverable);
-                }
-                known = Some(r);
-            }
-            _ => return Err(CallableEngineError::UnresolvedNotice(r.notice)),
-        }
+fn engine_error(error: DatedCallableBondError) -> CallableEngineError {
+    use DatedCallableBondError as E;
+    match error {
+        E::InvalidTerms => CallableEngineError::InvalidTerms,
+        E::InvalidClock => CallableEngineError::InvalidClock,
+        E::NotDeliverable => CallableEngineError::NotDeliverable,
+        E::UnresolvedNotice(d) => CallableEngineError::UnresolvedNotice(d),
+        E::Numerical => CallableEngineError::Numerical,
+        E::Bond(e) => e.into(),
+        E::Discount(e) => e.into(),
+        E::ExerciseKink => error.into(),
     }
-    Ok((open, known))
 }
 
 // =============================================================================
@@ -137,217 +114,21 @@ impl DatedGsrCallableBondEngine {
         spread: T,
     ) -> Result<CallableBondValue<T>, CallableEngineError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            let as_of = model.reference_date();
-            let model_clock = model.model_clock();
-            let grid = self.grid;
-            if !spread.all_lanes_finite()
-                || settlement < as_of
-                || as_of < curve.reference_date()
-                || grid.points < 3
-                || !grid.std_devs.is_finite()
-                || grid.std_devs <= 0.0
+            if !crate::GsrSwaptionGrid::from_hw_grid(self.grid).valid_for::<T>()
                 || model.has_zero_vol_with_nonzero_derivatives()
             {
                 return Err(CallableEngineError::InvalidTerms);
             }
-
-            let bond = callable.bond();
-            let face = bond.outstanding_face(settlement)?;
-            let ai = bond.accrued_per_100(settlement)?;
-            let discount = CashflowDiscount::new(curve, curve_clock, as_of)?;
-            let time = |d: Date| -> Result<f64, CallableEngineError> {
-                let t = model_clock.year_fraction(as_of, d, None, None);
-                if !t.is_finite() || t < 0.0 || (d > as_of && t == 0.0) {
-                    Err(CallableEngineError::InvalidClock)
-                } else {
-                    Ok(t)
-                }
-            };
-            let settle_t = time(settlement)?;
-            let at = |d: Date| -> Result<T, CallableEngineError> {
-                let x = finite(discount.at(d)? * (-spread * (time(d)? - settle_t)).exp())?;
-                (x.val() > 0.0)
-                    .then_some(x)
-                    .ok_or(CallableEngineError::Numerical)
-            };
-            let settle_df = discount.at(settlement)?;
-            let mut cash = Vec::new();
-            let mut straight = T::zero();
-            for f in bond.cashflows().iter().filter(|f| {
-                f.payment_date > settlement
-                    && !f
-                        .coupon
-                        .is_some_and(|c| c.ex_coupon_date.is_some_and(|e| settlement >= e))
-            }) {
-                let pv = at(f.payment_date)? * f.amount;
-                cash.push((f, time(f.payment_date)?, pv));
-                straight += pv;
-            }
-            finite(straight)?;
-
-            let report = |pv: T| -> Result<CallableBondValue<T>, CallableEngineError> {
-                let dirty = finite(pv / settle_df * (100.0 / face))?;
-                Ok(CallableBondValue {
-                    currency_npv: finite(pv)?,
-                    straight_npv: straight,
-                    dirty_per_100: dirty,
-                    clean_per_100: finite(dirty - ai)?,
-                    accrued_per_100: ai,
-                })
-            };
-
-            let (open, known) = resolve_open_or_known(callable.rights(), as_of, settlement)?;
-            if let Some(r) = known {
-                let k = if r.state == BondNoticeState::Called {
-                    r.call
-                } else {
-                    r.put
-                }
-                .ok_or(CallableEngineError::InvalidTerms)?;
-                let (r_face, accrued) = bond.redemption_basis(r.redemption)?;
-                let retained = cash
-                    .iter()
-                    .filter(|(f, _, _)| !cancelled(f, r))
-                    .fold(T::zero(), |sum, x| sum + x.2);
-                return report(retained + at(r.redemption)? * contract_cash(k, r_face, accrued));
-            }
-            if open.is_empty() {
-                return report(straight);
-            }
-
-            let terminal = time(callable.maturity())?;
-            let gsr = model.with_forward_measure_time(terminal)?;
-            let t_meas = gsr.forward_measure_time();
-            let step = 2.0 * grid.std_devs / (grid.points - 1) as f64;
-            if !step.is_finite() || step <= 0.0 {
-                return Err(CallableEngineError::InvalidTerms);
-            }
-
-            let mut last_conditional = None;
-            let mut later = None;
-            let mut next: Vec<T> = Vec::new();
-            let mut envelope = Envelope::default();
-
-            for r in open.into_iter().rev() {
-                let t = time(r.notice)?;
-                let redemption = time(r.redemption)?;
-                if redemption < t
-                    || (r.redemption > r.notice && redemption <= t)
-                    || later.is_some_and(|l| l <= t)
-                {
-                    return Err(CallableEngineError::InvalidClock);
-                }
-                let (r_face, accrued) = bond.redemption_basis(r.redemption)?;
-                let c = r.call.map(|k| contract_cash(k, r_face, accrued));
-                let p = r.put.map(|k| contract_cash(k, r_face, accrued));
-                let y_t = gsr.state_variance(t);
-                let dev = if t == 0.0 || y_t.val() <= 0.0 {
-                    T::zero()
-                } else {
-                    y_t.sqrt()
-                };
-                let b_star = gsr.g_factor(t, t_meas);
-                let load_fn = |u: f64| (b_star - gsr.g_factor(t, u)) * dev;
-                let mut terms: Vec<_> = cash
-                    .iter()
-                    .filter(|(f, _, _)| cancelled(f, r))
-                    .map(|&(_, u, pv)| (pv, load_fn(u)))
-                    .collect();
-                let sale_load = load_fn(redemption);
-                let sale = at(r.redemption)?;
-
-                if later.is_none() && self.rollback != CallableBondRollback::Grid && dev.val() > 0.0
-                {
-                    last_conditional =
-                        FinalExercise::prepare(&terms, (sale, sale_load), c, p, grid.std_devs)?;
-                    if last_conditional.is_some() {
-                        later = Some(t);
-                        continue;
-                    }
-                }
-                for (pv, l) in &mut terms {
-                    *pv *= (-*l * *l * 0.5).exp();
-                }
-                let sale_adj = sale * (-sale_load * sale_load * 0.5).exp();
-                let trans = later.and_then(|l| gsr.standardized_transition(t, l));
-                let n = if t == 0.0 || gsr.is_deterministic() || dev.val() <= 0.0 {
-                    1
-                } else {
-                    grid.points
-                };
-                let mut values = Vec::with_capacity(n);
-                let split = self.rollback == CallableBondRollback::SplitExerciseCells && n > 1;
-                let mut cells = Envelope::default();
-                let mut previous = None;
-                for j in 0..n {
-                    let z = if n == 1 {
-                        0.0
-                    } else {
-                        step.mul_add(j as f64, -grid.std_devs)
-                    };
-                    let v = if let Some(f) = &last_conditional {
-                        let (rho, sd) = trans.ok_or(CallableEngineError::InvalidClock)?;
-                        if sd.val() <= 0.0 {
-                            // Zero variance between notice and final notice
-                            f.expectation(rho * z, T::from_f64(1e-12))?
-                        } else {
-                            f.expectation(rho * z, sd)?
-                        }
-                    } else if next.len() == 1 {
-                        next[0]
-                    } else if let Some((rho, sd)) = trans {
-                        if sd.val() <= 0.0 {
-                            // Interpolate deterministically at rho * z
-                            let idx_f = (((rho.val() * z) + grid.std_devs) / step)
-                                .clamp(0.0, (next.len() - 1) as f64);
-                            let idx0 = (idx_f.floor() as usize).min(next.len() - 2);
-                            let w = T::from_f64(idx_f - idx0 as f64);
-                            next[idx0] * (T::one() - w) + next[idx0 + 1] * w
-                        } else {
-                            finite(if envelope.is_empty() {
-                                expectation(&next, grid, step, rho * z, sd)
-                            } else {
-                                envelope.expectation(rho * z, sd)
-                            })?
-                        }
-                    } else {
-                        T::zero()
-                    };
-                    let replaced = finite(
-                        terms
-                            .iter()
-                            .fold(T::zero(), |u, &(q, l)| u + q * (l * z).exp()),
-                    )?;
-                    let d = finite(sale_adj * (sale_load * z).exp())?;
-                    let branches = Branches {
-                        cont: v,
-                        put: p.map(|k| finite(k.mul_add(d, -replaced))).transpose()?,
-                        call: c.map(|k| finite(k.mul_add(d, -replaced))).transpose()?,
-                    };
-                    if split {
-                        if let Some((a, l)) = previous {
-                            cells.extend(a, z, l, branches)?;
-                        }
-                        previous = Some((z, branches));
-                    }
-                    values.push(branches.value());
-                }
-                last_conditional = None;
-                envelope = cells;
-                next = values;
-                later = Some(t);
-            }
-
-            let adj = if let Some(f) = last_conditional {
-                f.expectation(T::zero(), T::one())?
-            } else if next.len() == 1 {
-                next[0]
-            } else if !envelope.is_empty() {
-                envelope.expectation(T::zero(), T::one())
-            } else {
-                expectation(&next, grid, step, T::zero(), T::one())
-            };
-            report(straight + adj)
+            callable
+                .gaussian_value(
+                    GaussianModel::Gsr(model),
+                    settlement,
+                    curve,
+                    curve_clock,
+                    spread,
+                    (self.grid, self.rollback),
+                )
+                .map_err(engine_error)
         })
     }
 }
@@ -464,9 +245,8 @@ impl<T: Real> FittedShortRateTree<T> {
     fn build<D: YieldTermStructure<T> + ?Sized>(
         dynamics: CallableTreeShortRateDynamics<T>,
         curve: &D,
-        curve_clock: &DayCounter,
-        as_of: Date,
         times: Vec<f64>,
+        curve_times: &[f64],
     ) -> Result<Self, CallableEngineError> {
         if times.len() < 2 || times[0].abs() > 1e-14 {
             return Err(CallableEngineError::InvalidTerms);
@@ -557,14 +337,16 @@ impl<T: Real> FittedShortRateTree<T> {
         }
 
         // Forward Arrow-Debreu induction calibrating shift_theta[i] to P_mkt(as_of, t_{i+1})
-        let t_ref_offset = curve_clock.year_fraction(curve.reference_date(), as_of, None, None);
-        let df_as_of = curve.discount_factor(t_ref_offset);
+        let df_as_of = curve.discount_factor(curve_times[0]);
         let mut q_curr = vec![T::one()];
         let mut shift_theta = Vec::with_capacity(n_steps);
 
         for i in 0..n_steps {
             let dt = times[i + 1] - times[i];
-            let target_df = curve.discount_factor(t_ref_offset + times[i + 1]) / df_as_of;
+            let target_df = finite(curve.discount_factor(curve_times[i + 1]) / df_as_of)?;
+            if target_df.val() <= 0. {
+                return Err(CallableEngineError::Numerical);
+            }
             let lo_j = j_min[i];
             let n_curr = q_curr.len();
 
@@ -683,39 +465,121 @@ impl<T: Real> FittedShortRateTree<T> {
         }
         curr
     }
+
+    // Discount all cash retained on exercise jointly, conditional on the
+    // notice node. Ordinary same-day exercise needs no extra tree levels.
+    fn delayed_cash(
+        &self,
+        step: usize,
+        spread: T,
+        mut payments: Vec<(f64, T)>,
+    ) -> Result<Vec<T>, CallableEngineError> {
+        payments.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let Some(&(last, _)) = payments.first() else {
+            return Ok(Vec::new());
+        };
+        let end = self
+            .times
+            .partition_point(|&t| t < last && !close_time(t, last));
+        if end >= self.times.len() || end <= step {
+            return Err(CallableEngineError::InvalidClock);
+        }
+        let mut branch = vec![T::zero(); self.level_size(end)];
+        let mut cash = payments.into_iter().peekable();
+        for i in (step + 1..=end).rev() {
+            while let Some((_, amount)) = cash.next_if(|&(t, _)| close_time(t, self.times[i])) {
+                for value in &mut branch {
+                    *value += amount;
+                }
+            }
+            branch = self.rollback_step(i - 1, &branch, spread);
+        }
+        if cash.next().is_some() {
+            return Err(CallableEngineError::InvalidClock);
+        }
+        Ok(branch)
+    }
 }
 
-/// Build QuantLib's mandatory-plus-regular `TimeGrid(mandatory_times, steps)`.
-pub(crate) fn build_quantlib_time_grid(
-    mandatory: &[f64],
-    steps: usize,
-) -> Result<Vec<f64>, CallableEngineError> {
-    let mut m: Vec<f64> = mandatory.iter().copied().filter(|&t| t >= 0.0).collect();
-    if m.is_empty() || steps == 0 {
-        return Err(CallableEngineError::InvalidTerms);
+// A non-additive day count can give different intervals from today's
+// date and from the curve origin. Interpolate between adjacent days so
+// the conversion of a regular time does not depend on other exercise dates.
+fn regular_curve_time(
+    clock: &DayCounter,
+    reference: Date,
+    today: Date,
+    last: Date,
+    t: f64,
+) -> Result<f64, CallableEngineError> {
+    if reference == today {
+        return Ok(t);
     }
-    m.sort_by(|a, b| a.total_cmp(b));
-    m.dedup_by(|a, b| (*a - *b).abs() <= 42.0 * f64::EPSILON * (1.0 + a.abs().max(b.abs())));
-    let last = *m.last().unwrap();
-    if last <= 0.0 {
-        return Err(CallableEngineError::InvalidTerms);
+    if clock.is_linear_in_days() {
+        return Ok(curve_time(clock, reference, today) + t);
     }
-    let dt_max = last / (steps as f64);
-    let mut times = Vec::with_capacity(steps + m.len() + 2);
-    times.push(0.0);
-    let mut period_begin = 0.0;
-    for &period_end in &m {
-        if period_end > period_begin + 1e-14 {
-            let n_sub = (((period_end - period_begin) / dt_max).round() as usize).max(1);
-            let dt = (period_end - period_begin) / (n_sub as f64);
-            for k in 1..n_sub {
-                times.push(period_begin + (k as f64) * dt);
-            }
-            times.push(period_end);
-            period_begin = period_end;
+    let (mut lo, mut hi) = (today, last);
+    while lo.add_days(1) < hi {
+        let mid = Date::from_days(lo.days().midpoint(hi.days()));
+        if curve_time(clock, today, mid) < t {
+            lo = mid;
+        } else {
+            hi = mid;
         }
     }
-    Ok(times)
+    let t0 = curve_time(clock, today, lo);
+    let u = (t - t0) / (curve_time(clock, today, hi) - t0);
+    if !(0.0..=1.0).contains(&u) {
+        return Err(CallableEngineError::InvalidClock);
+    }
+    let start = curve_time(clock, reference, lo);
+    Ok(start + u * (curve_time(clock, reference, hi) - start))
+}
+
+/// QuantLib's mandatory-plus-regular time grid and its curve lookup coordinates.
+fn build_quantlib_time_grid(
+    mut mandatory: Vec<(Date, f64)>,
+    steps: usize,
+    clock: &DayCounter,
+    reference: Date,
+    today: Date,
+) -> Result<(Vec<f64>, Vec<f64>), CallableEngineError> {
+    mandatory.sort_unstable_by_key(|&(d, _)| d);
+    mandatory.dedup_by_key(|pair| pair.0);
+    let &(last, end) = mandatory.last().ok_or(CallableEngineError::InvalidTerms)?;
+    if steps == 0 || end <= 0. {
+        return Err(CallableEngineError::InvalidTerms);
+    }
+    let dt_max = end / steps as f64;
+    let (mut times, mut curve_times) = (Vec::new(), Vec::new());
+    for grid in [&mut times, &mut curve_times] {
+        grid.try_reserve_exact(steps.saturating_add(mandatory.len() + 1))
+            .map_err(|_| CallableEngineError::InvalidTerms)?;
+    }
+    times.push(0.);
+    curve_times.push(curve_time(clock, reference, today));
+    let mut begin = 0.;
+    for (date, end) in mandatory {
+        if date == today {
+            continue;
+        }
+        if end <= begin || close_time(end, begin) {
+            return Err(CallableEngineError::InvalidClock);
+        }
+        let count = (((end - begin) / dt_max).round() as usize).max(1);
+        let dt = (end - begin) / count as f64;
+        for k in 1..count {
+            let t = begin + k as f64 * dt;
+            times.push(t);
+            curve_times.push(regular_curve_time(clock, reference, today, last, t)?);
+        }
+        times.push(end);
+        curve_times.push(curve_time(clock, reference, date));
+        begin = end;
+    }
+    if curve_times.iter().any(|t| !t.is_finite() || *t < 0.) {
+        return Err(CallableEngineError::InvalidClock);
+    }
+    Ok((times, curve_times))
 }
 
 #[inline]
@@ -798,7 +662,7 @@ impl<T: Real> TreeCallableFixedRateBondEngine<T> {
             let discount = CashflowDiscount::new(curve, curve_clock, as_of)?;
             let settle_df = discount.at(settlement)?;
             let time = |d: Date| -> Result<f64, CallableEngineError> {
-                let t = curve_clock.year_fraction(as_of, d, None, None);
+                let t = curve_time(curve_clock, as_of, d);
                 if !t.is_finite() || t < 0.0 || (d > as_of && t == 0.0) {
                     Err(CallableEngineError::InvalidClock)
                 } else {
@@ -820,12 +684,7 @@ impl<T: Real> TreeCallableFixedRateBondEngine<T> {
             let mut coupons: Vec<EntitledFlow<'_, T>> = Vec::new();
             let mut redemptions: Vec<EntitledFlow<'_, T>> = Vec::new();
             let mut straight = T::zero();
-            for f in bond.cashflows().iter().filter(|f| {
-                f.payment_date > settlement
-                    && !f
-                        .coupon
-                        .is_some_and(|c| c.ex_coupon_date.is_some_and(|e| settlement >= e))
-            }) {
+            for f in bond.entitled_cashflows(settlement)? {
                 let t_pay = time(f.payment_date)?;
                 let pv =
                     discount.at(f.payment_date)? * (-spread * (t_pay - settle_t)).exp() * f.amount;
@@ -845,7 +704,7 @@ impl<T: Real> TreeCallableFixedRateBondEngine<T> {
             finite(straight)?;
 
             let report = |pv: T| -> Result<CallableBondValue<T>, CallableEngineError> {
-                let dirty = finite(pv / settle_df * (100.0 / face))?;
+                let dirty = finite(points(pv / settle_df, face))?;
                 Ok(CallableBondValue {
                     currency_npv: finite(pv)?,
                     straight_npv: straight,
@@ -855,7 +714,8 @@ impl<T: Real> TreeCallableFixedRateBondEngine<T> {
                 })
             };
 
-            let (open, known) = resolve_open_or_known(callable.rights(), as_of, settlement)?;
+            let (open, known) = resolve_open_or_known(callable.rights(), as_of, settlement)
+                .map_err(engine_error)?;
             if let Some(r) = known {
                 let k = if r.state == BondNoticeState::Called {
                     r.call
@@ -865,13 +725,10 @@ impl<T: Real> TreeCallableFixedRateBondEngine<T> {
                 .ok_or(CallableEngineError::InvalidTerms)?;
                 let (r_face, accrued) = bond.redemption_basis(r.redemption)?;
                 let mut retained = T::zero();
-                for f in bond.cashflows().iter().filter(|f| {
-                    f.payment_date > settlement
-                        && !f
-                            .coupon
-                            .is_some_and(|c| c.ex_coupon_date.is_some_and(|e| settlement >= e))
-                        && !cancelled(f, r)
-                }) {
+                for f in bond
+                    .entitled_cashflows(settlement)?
+                    .filter(|f| !cancelled(f, r))
+                {
                     retained += discount.at(f.payment_date)?
                         * (-spread * (time(f.payment_date)? - settle_t)).exp()
                         * f.amount;
@@ -892,8 +749,7 @@ impl<T: Real> TreeCallableFixedRateBondEngine<T> {
                 right: &'a BondCallPut<U>,
                 eval_date: Date,
                 time: f64,
-                call_cash: Option<U>,
-                put_cash: Option<U>,
+                redemption_time: f64,
             }
             let mut coupon_is_pre = vec![false; coupons.len()];
             let mut events = Vec::with_capacity(open.len());
@@ -912,141 +768,137 @@ impl<T: Real> TreeCallableFixedRateBondEngine<T> {
                         }
                     }
                 }
+                // Put a cancellable same-step coupon in continuation. Adding
+                // it after exercise would require subtracting it from strike
+                // cash first, which can erase a small redemption.
+                for (pre, c) in coupon_is_pre.iter_mut().zip(&coupons) {
+                    if close_time(c.time, ex_time) && cancelled(c.flow, r) {
+                        *pre = true;
+                    }
+                }
                 events.push(CallEvent {
                     right: r,
                     eval_date,
                     time: ex_time,
-                    call_cash: None,
-                    put_cash: None,
+                    redemption_time: time(r.redemption)?,
                 });
             }
 
-            for ev in &mut events {
-                let r = ev.right;
-                let df_eval = df_incl_spread(ev.eval_date)?;
-                let (r_face, accrued) = bond.redemption_basis(r.redemption)?;
-                let red_scale = if r.redemption == ev.eval_date {
-                    T::one()
-                } else {
-                    df_incl_spread(r.redemption)? / df_eval
-                };
-                // Partition entitled cashflows by whether they are already in `vals` when
-                // callability runs (`redemptions -> pre coupons -> callability -> post coupons`):
-                // - in `vals` and `!cancelled`: add PV at `eval_date` so exercise retains it;
-                // - not yet in `vals` (`post` coupon or earlier step) and `cancelled`: subtract PV
-                //   at `eval_date` (`min(x, K - c) + c = min(x + c, K)`).
-                let mut flow_adj = T::zero();
-                for (j, c) in coupons.iter().enumerate() {
-                    let in_vals = if close_time(c.time, ev.time) {
-                        coupon_is_pre[j]
-                    } else {
-                        c.time > ev.time
-                    };
-                    let is_canc = cancelled(c.flow, r);
-                    if in_vals && !is_canc {
-                        let scale = if c.date == ev.eval_date {
-                            T::one()
-                        } else {
-                            df_incl_spread(c.date)? / df_eval
-                        };
-                        flow_adj += c.amount * scale;
-                    } else if !in_vals && is_canc {
-                        let scale = if c.date == ev.eval_date {
-                            T::one()
-                        } else {
-                            df_incl_spread(c.date)? / df_eval
-                        };
-                        flow_adj -= c.amount * scale;
-                    }
-                }
-                for red in &redemptions {
-                    let in_vals = close_time(red.time, ev.time) || red.time > ev.time;
-                    let is_canc = cancelled(red.flow, r);
-                    if in_vals && !is_canc {
-                        let scale = if red.date == ev.eval_date {
-                            T::one()
-                        } else {
-                            df_incl_spread(red.date)? / df_eval
-                        };
-                        flow_adj += red.amount * scale;
-                    } else if !in_vals && is_canc {
-                        let scale = if red.date == ev.eval_date {
-                            T::one()
-                        } else {
-                            df_incl_spread(red.date)? / df_eval
-                        };
-                        flow_adj -= red.amount * scale;
-                    }
-                }
-                ev.call_cash = r
-                    .call
-                    .map(|k| finite(contract_cash(k, r_face, accrued) * red_scale + flow_adj))
-                    .transpose()?;
-                ev.put_cash = r
-                    .put
-                    .map(|k| finite(contract_cash(k, r_face, accrued) * red_scale + flow_adj))
-                    .transpose()?;
-            }
-
-            let mut mandatory =
-                Vec::with_capacity(redemptions.len() + coupons.len() + events.len());
-            for red in &redemptions {
-                mandatory.push(red.time);
-            }
-            for c in &coupons {
-                mandatory.push(c.time);
-            }
+            let mut mandatory: Vec<_> = redemptions
+                .iter()
+                .chain(&coupons)
+                .map(|c| (c.date, c.time))
+                .collect();
             for ev in &events {
-                mandatory.push(ev.time);
+                mandatory.push((ev.eval_date, ev.time));
+                if ev.right.redemption > ev.eval_date {
+                    mandatory.push((ev.right.redemption, ev.redemption_time));
+                }
             }
-            let grid_times = build_quantlib_time_grid(&mandatory, self.time_steps)?;
-            let tree =
-                FittedShortRateTree::build(self.dynamics, curve, curve_clock, as_of, grid_times)?;
-
+            let (times, curve_times) = build_quantlib_time_grid(
+                mandatory,
+                self.time_steps,
+                curve_clock,
+                curve.reference_date(),
+                as_of,
+            )?;
+            let tree = FittedShortRateTree::build(self.dynamics, curve, times, &curve_times)?;
             let last_step = tree.times.len() - 1;
-            let apply_step_events = |step: usize, vals: &mut [T]| {
-                let t_step = tree.times[step];
-                for red in &redemptions {
-                    if close_time(red.time, t_step) {
-                        for v in vals.iter_mut() {
-                            *v += red.amount;
-                        }
-                    }
-                }
-                for (j, c) in coupons.iter().enumerate() {
-                    if coupon_is_pre[j] && close_time(c.time, t_step) {
-                        for v in vals.iter_mut() {
-                            *v += c.amount;
-                        }
-                    }
-                }
-                for ev in events.iter().rev() {
-                    if close_time(ev.time, t_step) {
-                        for v in vals.iter_mut() {
-                            if let Some(pc) = ev.put_cash {
-                                *v = v.max_val(pc);
+            let apply_exercise = |step: usize,
+                                  ev: &CallEvent<'_, T>,
+                                  vals: &mut [T]|
+             -> Result<(), CallableEngineError> {
+                let r = ev.right;
+                let (face, accrued) = bond.redemption_basis(r.redemption)?;
+                for (price, is_put) in [(r.put, true), (r.call, false)] {
+                    let Some(price) = price else { continue };
+                    let mut immediate = T::zero();
+                    let mut delayed = Vec::new();
+                    let mut add =
+                        |date: Date, t: f64, amount: T| -> Result<(), CallableEngineError> {
+                            if t > ev.time && !close_time(t, ev.time) {
+                                delayed.push((t, amount));
+                            } else if date < ev.eval_date {
+                                // QuantLib's within-week snap moves an earlier cash
+                                // amount forward to the adjusted decision date.
+                                immediate += amount
+                                    * (df_incl_spread(date)? / df_incl_spread(ev.eval_date)?);
+                            } else {
+                                immediate += amount;
                             }
-                            if let Some(cc) = ev.call_cash {
-                                *v = v.min_val(cc);
-                            }
+                            Ok(())
+                        };
+                    add(
+                        r.redemption,
+                        ev.redemption_time,
+                        contract_cash(price, face, accrued),
+                    )?;
+                    // Exercise replaces everything already in the continuation.
+                    // Restore retained cash and offset any cancelled post coupon.
+                    for (c, pre) in coupons
+                        .iter()
+                        .zip(coupon_is_pre.iter().copied())
+                        .chain(redemptions.iter().map(|c| (c, true)))
+                    {
+                        let in_vals = if close_time(c.time, ev.time) {
+                            pre
+                        } else {
+                            c.time > ev.time
+                        };
+                        if in_vals != cancelled(c.flow, r) {
+                            add(c.date, c.time, if in_vals { c.amount } else { -c.amount })?;
                         }
                     }
-                }
-                for (j, c) in coupons.iter().enumerate() {
-                    if !coupon_is_pre[j] && close_time(c.time, t_step) {
-                        for v in vals.iter_mut() {
-                            *v += c.amount;
-                        }
+                    let branch = tree.delayed_cash(step, spread, delayed)?;
+                    for (j, v) in vals.iter_mut().enumerate() {
+                        let k = finite(if branch.is_empty() {
+                            immediate
+                        } else {
+                            immediate + branch[j]
+                        })?;
+                        *v = if is_put { v.max_val(k) } else { v.min_val(k) };
                     }
                 }
+                Ok(())
             };
+            let apply_step_events =
+                |step: usize, vals: &mut [T]| -> Result<(), CallableEngineError> {
+                    let t_step = tree.times[step];
+                    for red in &redemptions {
+                        if close_time(red.time, t_step) {
+                            for v in vals.iter_mut() {
+                                *v += red.amount;
+                            }
+                        }
+                    }
+                    for (j, c) in coupons.iter().enumerate() {
+                        if coupon_is_pre[j] && close_time(c.time, t_step) {
+                            for v in vals.iter_mut() {
+                                *v += c.amount;
+                            }
+                        }
+                    }
+                    for ev in events.iter().rev() {
+                        if close_time(ev.time, t_step) {
+                            apply_exercise(step, ev, vals)?;
+                        }
+                    }
+                    for (j, c) in coupons.iter().enumerate() {
+                        if !coupon_is_pre[j] && close_time(c.time, t_step) {
+                            for v in vals.iter_mut() {
+                                *v += c.amount;
+                            }
+                        }
+                    }
+                    Ok(())
+                };
 
             let mut vals = vec![T::zero(); tree.level_size(last_step)];
-            apply_step_events(last_step, &mut vals);
+            apply_step_events(last_step, &mut vals)?;
 
             for step in (0..last_step).rev() {
                 vals = tree.rollback_step(step, &vals, spread);
-                apply_step_events(step, &mut vals);
+                apply_step_events(step, &mut vals)?;
             }
 
             // Note: In QuantLib TreeCallableFixedRateBondEngine, spread discounts from t = 0 (`as_of`);
@@ -1105,6 +957,69 @@ impl BlackCallableFixedRateBondEngine {
         }
     }
 
+    fn forward_yield_duration<T: Real>(
+        &self,
+        bond: &DatedFixedBond,
+        redemption: Date,
+        ex_price: T,
+        full_price: T,
+    ) -> Result<(T, T), CallableEngineError> {
+        // A coupon detaching on the redemption date remains in the option
+        // basket. Ordinary settlement on its ex-date would exclude it.
+        let detaches = |c: &ql_instruments::DatedFixedCoupon| {
+            c.ex_coupon_date == Some(redemption) && c.payment_date > redemption
+        };
+        let adjusted;
+        let bond = if bond.fixed_coupons().iter().any(detaches) {
+            let mut coupons = bond.fixed_coupons().to_vec();
+            for c in coupons.iter_mut().filter(|c| detaches(c)) {
+                c.ex_coupon_date = None;
+            }
+            adjusted = DatedFixedBond::try_new(
+                bond.issue_date(),
+                coupons,
+                bond.principal_payments().to_vec(),
+            )?;
+            &adjusted
+        } else {
+            bond
+        };
+
+        // Yield is quoted against the outstanding face after same-day
+        // principal. The price volatility uses the duration of all cash,
+        // including that principal with zero time to payment.
+        let comp = Compounding::Compounded(self.frequency);
+        let y = bond.yield_from_price(
+            redemption,
+            DatedBondPrice::Dirty(points(ex_price, bond.outstanding_face(redemption)?)),
+            self.yield_day_counter.clone(),
+            comp,
+        )?;
+        let rate = InterestRate::try_new(y, self.yield_day_counter.clone(), comp)?;
+        let mut last = redemption;
+        let mut time = 0.;
+        let mut df = T::one();
+        let mut duration = T::zero();
+        for f in bond
+            .cashflows()
+            .iter()
+            .filter(|f| f.payment_date > redemption)
+        {
+            let dt = f.step_time(&self.yield_day_counter, last, redemption);
+            if dt != 0. {
+                df *= rate.discount_factor(T::from_f64(dt))?;
+                time += dt;
+            }
+            last = f.payment_date;
+            if !f.is_ex_coupon(redemption) {
+                duration +=
+                    ql_math::scaled_math::mul_ratio(df * time, T::from_f64(f.amount), full_price);
+            }
+        }
+        let m = self.frequency.periods_per_year() as f64;
+        Ok((y, finite(duration / (T::one() + y / m))?))
+    }
+
     /// Price a single-exercise callable or puttable fixed-rate bond with constant forward yield volatility.
     pub fn price_constant_vol<T: Real, D: YieldTermStructure<T> + ?Sized>(
         &self,
@@ -1138,7 +1053,8 @@ impl BlackCallableFixedRateBondEngine {
             if settlement < ref_date {
                 return Err(CallableEngineError::InvalidClock);
             }
-            let (open, known) = resolve_open_or_known(callable.rights(), ref_date, settlement)?;
+            let (open, known) = resolve_open_or_known(callable.rights(), ref_date, settlement)
+                .map_err(engine_error)?;
             if known.is_some() || open.len() != 1 {
                 return Err(CallableEngineError::NotSingleExercise);
             }
@@ -1165,38 +1081,24 @@ impl BlackCallableFixedRateBondEngine {
             let mut npv_ref = T::zero();
             let mut income_ref = T::zero();
             let mut same_day_cancelled_cash = 0.0;
-            let mut rem_flows: Vec<YieldCashflow<T>> = Vec::new();
-            for f in bond.cashflows() {
-                if f.payment_date > settlement
-                    && !f
-                        .coupon
-                        .is_some_and(|c| c.ex_coupon_date.is_some_and(|e| settlement >= e))
-                {
-                    let pv = disc_ref.at(f.payment_date)? * f.amount;
-                    npv_ref += pv;
-                    if !cancelled(f, right) {
-                        income_ref += pv;
-                    } else {
-                        if f.payment_date == redemption_date {
-                            same_day_cancelled_cash += f.amount;
-                        }
-                        rem_flows.push(YieldCashflow {
-                            payment_date: f.payment_date,
-                            coupon: f.coupon.map(|mut c| {
-                                c.ex_coupon_date = None;
-                                c
-                            }),
-                            amount: T::from_f64(f.amount),
-                        });
-                    }
+            let mut after_ref = T::zero();
+            for f in bond.entitled_cashflows(settlement)? {
+                let pv = disc_ref.at(f.payment_date)? * f.amount;
+                npv_ref += pv;
+                if !cancelled(f, right) {
+                    income_ref += pv;
+                } else if f.payment_date == redemption_date {
+                    same_day_cancelled_cash += f.amount;
+                } else {
+                    after_ref += pv;
                 }
             }
             let value_settle = npv_ref / df_settle;
             let spot_income = income_ref / df_settle;
 
             // Forward cash price of cancelled bond flows at `redemption_date`:
-            let fwd_cash_price = (npv_ref - income_ref) / df_red;
-            let fwd_ex_cash_price = fwd_cash_price - same_day_cancelled_cash;
+            let fwd_ex_cash_price = after_ref / df_red;
+            let fwd_cash_price = fwd_ex_cash_price + same_day_cancelled_cash;
             if !fwd_cash_price.all_lanes_finite()
                 || fwd_cash_price.val() <= 0.0
                 || !fwd_ex_cash_price.all_lanes_finite()
@@ -1211,43 +1113,15 @@ impl BlackCallableFixedRateBondEngine {
                 return Err(CallableEngineError::InvalidTerms);
             }
 
-            // Forward YTM & Modified Duration of cancelled cashflows anchored at `redemption_date`:
-            let comp = Compounding::Compounded(self.frequency);
-            let fwd_ex_dirty_per_100 = fwd_ex_cash_price * (100.0 / red_face);
-            let fwd_ytm = bond.yield_from_price(
+            let (fwd_ytm, fwd_dur) = self.forward_yield_duration(
+                bond,
                 redemption_date,
-                DatedBondPrice::Dirty(fwd_ex_dirty_per_100),
-                self.yield_day_counter.clone(),
-                comp,
+                fwd_ex_cash_price,
+                fwd_cash_price,
             )?;
-
-            let eps_y = 1e-6;
-            let y_up =
-                InterestRate::try_new(fwd_ytm + eps_y, self.yield_day_counter.clone(), comp)?;
-            let y_dn =
-                InterestRate::try_new(fwd_ytm - eps_y, self.yield_day_counter.clone(), comp)?;
-            let pv_up = try_cashflows_npv_at_yield(
-                &rem_flows,
-                &y_up,
-                redemption_date,
-                redemption_date,
-                true,
-            )?;
-            let pv_dn = try_cashflows_npv_at_yield(
-                &rem_flows,
-                &y_dn,
-                redemption_date,
-                redemption_date,
-                true,
-            )?;
-            let fwd_dur = (pv_dn - pv_up) / (fwd_cash_price * (2.0 * eps_y));
-
-            let exercise_time =
-                self.vol_clock
-                    .year_fraction(self.vol_reference, exercise_date, None, None);
+            let exercise_time = curve_time(&self.vol_clock, self.vol_reference, exercise_date);
             let maturity_time =
-                self.vol_clock
-                    .year_fraction(self.vol_reference, callable.maturity(), None, None);
+                curve_time(&self.vol_clock, self.vol_reference, callable.maturity());
             if !exercise_time.is_finite()
                 || exercise_time < 0.0
                 || !maturity_time.is_finite()
@@ -1266,36 +1140,45 @@ impl BlackCallableFixedRateBondEngine {
             }
             let fwd_price_vol = yield_vol * fwd_dur * fwd_ytm;
 
-            let embedded_opt = if exercise_time == 0.0 || fwd_price_vol.val() <= 0.0 {
-                if is_call {
-                    (fwd_cash_price - cash_strike).max_val(T::zero())
+            // A binding call replaces the underlying with strike cash
+            // minus a put. Keep that small amount directly.
+            let binding = is_call && fwd_cash_price.val() > cash_strike.val();
+            let call = is_call && !binding;
+            let option = if exercise_time == 0.0 || fwd_price_vol.val() <= 0.0 {
+                (if call {
+                    fwd_cash_price - cash_strike
                 } else {
-                    (cash_strike - fwd_cash_price).max_val(T::zero())
-                }
+                    cash_strike - fwd_cash_price
+                })
+                .max_val(T::zero())
             } else {
                 black76_undiscounted(
                     fwd_cash_price,
                     cash_strike,
                     fwd_price_vol,
                     T::from_f64(exercise_time),
-                    is_call,
+                    call,
                 )
             };
 
             let disc_to_settle = df_red / df_settle;
-            let (currency_npv, settle_val) = if is_call {
+            let (currency_npv, settle_val, embedded_opt) = if binding {
+                let covered = cash_strike - option;
                 (
-                    npv_ref - embedded_opt * df_red,
-                    value_settle - embedded_opt * disc_to_settle,
+                    covered.mul_add(df_red, income_ref),
+                    covered.mul_add(disc_to_settle, spot_income),
+                    (fwd_cash_price - cash_strike) + option,
                 )
             } else {
+                let signed = if is_call { -option } else { option };
                 (
-                    npv_ref + embedded_opt * df_red,
-                    value_settle + embedded_opt * disc_to_settle,
+                    npv_ref + signed * df_red,
+                    value_settle + signed * disc_to_settle,
+                    option,
                 )
             };
 
-            let dirty_per_100 = finite(settle_val * (100.0 / face))?;
+            let dirty_per_100 = finite(points(settle_val, face))?;
             let clean_per_100 = finite(dirty_per_100 - ai)?;
             let val = CallableBondValue {
                 currency_npv: finite(currency_npv)?,

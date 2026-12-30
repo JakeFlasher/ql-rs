@@ -61,6 +61,44 @@ fn close(x: f64, y: f64, eps: f64) {
 }
 
 #[test]
+fn later_delivery_error_discards_earlier_delivery_risk() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard();
+    let contract = DatedTreasuryFuture::new(
+        d(0),
+        100_000.,
+        vec![
+            note(1, 100., 0.04, 1., &[30]),
+            note(2, 100., 0.04, 1., &[60]),
+        ],
+    )
+    .unwrap();
+    let quote = TapeScope::with_active(|t| t.input(101.));
+    let curve = flat(TapeVar::from_f64(0.03));
+    let late = FlatForwardCurve::new(d(1), TapeVar::from_f64(0.03));
+    let spot = TreasurySpot::Quote(Dirty(TapeVar::from_f64(100.)));
+    let markets = [
+        market(1, spot, &curve, &curve),
+        market(2, spot, &late, &curve),
+    ];
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        contract
+            .evaluate(
+                &markets,
+                quote,
+                &curve,
+                &DC,
+                d(0),
+                DC,
+                Compounding::Continuous
+            )
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
 fn three_distinct_quality_criteria_and_their_break_even_cash() {
     let futures = DatedTreasuryFuture::new(
         d(0),
@@ -464,4 +502,150 @@ fn sub_ulp_retained_income_is_cash_and_negative_coupon_has_separate_repo_diagnos
     let r = run(-0.02, Dirty(100.));
     assert!(r.rows[0].implied_repo.is_none());
     assert!(r.rows[0].implied_repo_with_income.unwrap().is_finite());
+}
+
+#[test]
+fn issuer_purchase_and_retained_coupon_cancel_in_basis_and_repo() {
+    // At zero yields, buying at the issuer curve and collecting the coupon
+    // leaves exactly 100 of delivered principal, including tiny coupons.
+    let z = flat(0.);
+    for rate in [1e-20, 0.05] {
+        let mut issue = note(1, 100., rate, 1., &[105]);
+        issue.bond = DatedFixedBond::try_new(
+            d(-79),
+            vec![issue.bond.fixed_coupons()[0].clone()],
+            issue.bond.principal_payments().to_vec(),
+        )
+        .unwrap();
+        let contract = DatedTreasuryFuture::new(d(0), 100000., vec![issue]).unwrap();
+        let result = contract
+            .evaluate(
+                &[market(1, TreasurySpot::Curve(&z, &DC), &z, &z)],
+                100.,
+                &z,
+                &DC,
+                d(0),
+                DC,
+                Compounding::Continuous,
+            )
+            .unwrap();
+        let row = &result.rows[0];
+        assert!(row.retained_income_100 > 0.);
+        assert_eq!(row.seller_delivery_cash, 0.);
+        assert_eq!(row.net_basis_100, 0.);
+        assert_eq!(row.implied_repo, Some(0.));
+        assert_eq!(row.implied_repo_with_income, Some(0.));
+    }
+}
+
+#[test]
+fn matching_accruals_do_not_erase_a_small_coupon_or_reverse_the_ctd() {
+    use ql_instruments::{
+        BondFuturesCtdBasketSpec, DeliverableBondBasketCandidateSpec,
+        evaluate_bond_futures_ctd_and_basis as analyze,
+    };
+    let mut spec = BondFuturesCtdBasketSpec {
+        futures_quoted_price_100: 100.,
+        futures_notional_coupon_rate: 0.06,
+        delivery_horizon_years: 0.25,
+        financing_repo_rate: 0.,
+        candidates: vec![DeliverableBondBasketCandidateSpec {
+            bond_id: 1,
+            clean_spot_price_100: 99.,
+            accrued_interest_spot_100: 1.,
+            accrued_interest_at_delivery_100: 1.,
+            interim_coupon_before_delivery_100: 0.,
+            interim_coupon_time_years: 0.125,
+            remaining_maturity_at_delivery_years: 5.,
+            annual_coupon_rate: 0.06,
+            coupon_frequency_per_year: 2,
+            spot_modified_duration: 4.5,
+        }],
+    };
+    let cf = analyze(&spec).unwrap().ctd_conversion_factor;
+    let clean = 100. * cf;
+    spec.candidates[0].clean_spot_price_100 = clean;
+    let coupon = 1e-20;
+    spec.candidates.push(DeliverableBondBasketCandidateSpec {
+        bond_id: 2,
+        interim_coupon_before_delivery_100: coupon,
+        ..spec.candidates[0]
+    });
+    let r = analyze(&spec).unwrap();
+    assert_eq!(r.ctd_bond_id, 2);
+    assert_eq!(r.ctd_net_basis_100, -coupon);
+    close(
+        r.ctd_implied_repo_rate,
+        coupon / ((clean + 1.) * 0.25),
+        1e-35,
+    );
+    spec.financing_repo_rate = 0.03;
+    let financed = analyze(&spec).unwrap();
+    assert_eq!(financed.ctd_implied_repo_rate, r.ctd_implied_repo_rate);
+    close(
+        financed.ctd_net_basis_100,
+        (clean + 1.) * 0.03 * 0.25,
+        1e-14,
+    );
+}
+
+#[test]
+fn repo_savings_and_breakeven_are_independent_of_cash_units() {
+    use ql_instruments::{BondRepoCarrySpec, evaluate_bond_repo_carry_and_specialness};
+    let rate = 0.03_f64;
+    let special = rate.next_up() - rate;
+    for face in [100., 1e150, 1e308] {
+        let v = evaluate_bond_repo_carry_and_specialness(&BondRepoCarrySpec {
+            face_value: face,
+            initial_clean_price: 0.99 * face,
+            initial_accrued_interest: 0.01 * face,
+            terminal_accrued_interest: 0.01 * face,
+            interim_coupon_paid: 0.02 * face,
+            repo_term_days: 90,
+            repo_haircut_fraction: 0.1,
+            specific_repo_rate_act360: rate,
+            general_collateral_repo_rate_act360: rate.next_up(),
+            expected_terminal_clean_price: 0.99 * face,
+            modified_duration: 5.,
+        })
+        .unwrap();
+        close(
+            v.specialness_financing_saving / face,
+            0.9 * special * 0.25,
+            1e-32,
+        );
+        close(
+            v.breakeven_yield_widening_bps,
+            1e4 * (0.02 - 0.9 * rate * 0.25) / 5.,
+            1e-13,
+        );
+    }
+}
+
+#[test]
+fn income_curve_must_cover_spot_before_any_cash_is_marked() {
+    use ql_instruments::{DatedBondForwardError, ProjectedBondForwardError};
+    let future =
+        DatedTreasuryFuture::new(d(0), 100., vec![note(1, 100., 0.05, 1., &[30])]).unwrap();
+    let curve = flat(0.);
+    let late = FlatForwardCurve::new(d(1), 0.);
+    for spot in [
+        TreasurySpot::Quote(Clean(100.)),
+        TreasurySpot::Curve(&curve, &DC),
+    ] {
+        assert_eq!(
+            future.evaluate(
+                &[market(1, spot, &curve, &late)],
+                100.,
+                &curve,
+                &DC,
+                d(0),
+                DC,
+                Compounding::Simple
+            ),
+            Err(TreasuryFutureError::Forward(
+                ProjectedBondForwardError::Forward(DatedBondForwardError::InvalidDates)
+            ))
+        );
+    }
 }

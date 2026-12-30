@@ -17,9 +17,491 @@ use ql_exotics::{
 };
 use ql_vol::black_scholes_price;
 
+mod parisian_observations {
+    use ql_ad::{Dual2, Real, TapeScope};
+    use ql_exotics::{
+        BarrierType, ExcursionClockKind, OptionType, ParisianBarrierOptionSpec,
+        price_parisian_option_lattice, price_parisian_option_mc_ad,
+    };
+
+    fn base<T: Real>(spot: T) -> ParisianBarrierOptionSpec<T> {
+        let c = T::from_f64;
+        ParisianBarrierOptionSpec {
+            option_type: OptionType::Put,
+            barrier_type: BarrierType::DownAndOut,
+            clock_kind: ExcursionClockKind::ParisianConsecutive,
+            spot,
+            strike: c(100.),
+            barrier: c(91.),
+            rebate: c(3.),
+            window_duration: c(3. / 16.),
+            rate: c(0.04),
+            div_yield: c(0.015),
+            vol: c(0.22),
+            expiry: c(1.),
+        }
+    }
+
+    #[test]
+    fn both_children_use_their_own_price_and_clocks_absorb() {
+        // Direct expectation over all 65,536 equipaced CRR paths,
+        // observing the post-jump spot at each of the 16 dates.
+        for (kind, out, up) in [
+            (
+                ExcursionClockKind::ParisianConsecutive,
+                1.829_538_639_629_82,
+                0.497_029_146_846_05,
+            ),
+            (
+                ExcursionClockKind::ParasianCumulative,
+                1.764_964_216_284_98,
+                0.566_698_041_994_13,
+            ),
+        ] {
+            let mut s = base(100.);
+            s.clock_kind = kind;
+            assert!((price_parisian_option_lattice(&s, 16) - out).abs() < 3e-12);
+            s.barrier_type = BarrierType::UpAndIn;
+            s.barrier = 109.;
+            assert!((price_parisian_option_lattice(&s, 16) - up).abs() < 3e-12);
+        }
+    }
+
+    #[test]
+    fn an_initial_breach_settles_at_expiry_and_an_unreachable_clock_stays_idle() {
+        let mut s = base(100.);
+        s.option_type = OptionType::Call;
+        s.barrier = 120.;
+        s.barrier_type = BarrierType::DownAndIn;
+        s.window_duration = 0.;
+        let vanilla = price_parisian_option_lattice(&s, 16);
+        assert!((vanilla - 9.660_136_525_485_65).abs() < 3e-12);
+        s.window_duration = 1_f64.next_up();
+        assert_eq!(price_parisian_option_lattice(&s, 16), 0.);
+        assert_eq!(price_parisian_option_mc_ad(&s, 64, 16, 0.01, 123), 0.);
+        s.barrier_type = BarrierType::DownAndOut;
+        assert_eq!(price_parisian_option_lattice(&s, 16), vanilla);
+        s.window_duration = 0.;
+        assert!((price_parisian_option_lattice(&s, 16) - 3. * (-0.04_f64).exp()).abs() < 2e-14);
+        s.vol = 0.;
+        s.barrier_type = BarrierType::DownAndIn;
+        let deterministic = 100. * (-0.04_f64).exp() * 0.025_f64.exp_m1();
+        assert!((price_parisian_option_lattice(&s, 16) - deterministic).abs() < 2e-14);
+    }
+
+    #[test]
+    fn no_breach_never_starts_a_clock_and_a_full_window_can_finish() {
+        let mut s = base(100.);
+        s.strike = 110.;
+        s.vol = 0.;
+        s.div_yield = s.rate;
+        s.barrier_type = BarrierType::DownAndIn;
+        for eps in [0., 0.01] {
+            s.barrier = 91.;
+            s.window_duration = 0.01;
+            assert_eq!(price_parisian_option_mc_ad(&s, 16, 16, eps, 9), 0.);
+            s.barrier = 110.;
+            s.window_duration = 1.;
+            let mc = price_parisian_option_mc_ad(&s, 16, 16, eps, 9);
+            assert!((mc - 10. * (-0.04_f64).exp()).abs() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn lattice_preserves_the_forward_and_tiny_positive_volatility_risk() {
+        fn far<T: Real>(vol: T, rate: f64) -> T {
+            let mut s = base(T::from_f64(100.));
+            s.vol = vol;
+            s.rate = T::from_f64(rate);
+            s.div_yield = T::zero();
+            s.option_type = OptionType::Call;
+            s.window_duration = T::from_f64(2.);
+            price_parisian_option_lattice(&s, 16)
+        }
+        let x = 0.1_f64;
+        assert!((far(1e-7, x) - 100. * (-(-x).exp_m1())).abs() < 1e-11);
+        // E[(2 B−16)+] for a symmetric B~Binomial(16, 1/2).
+        let slope = 100. / 4. * 8. * 12870. / 65536.;
+        let v = 1e-20;
+        let d = far(Dual2::<1>::variable(v, 0), 0.);
+        assert!((d.val / v - slope).abs() < 1e-12);
+        assert!((d.d1[0] - slope).abs() < 1e-12);
+        let _guard = TapeScope::guard_with_capacity(8192);
+        let w = TapeScope::with_active(|t| t.input(v));
+        assert!((TapeScope::gradient_from(far(w, 0.)).gradient(w) - slope).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn chooser_reduces_at_small_volatility_and_preserves_independent_strike_risk() {
+    use ql_ad::{Dual2, TapeScope};
+    use ql_exotics::{ComplexChooserSpec, price_complex_chooser, price_simple_chooser};
+    for tc in [0.5_f64, 1.] {
+        for vol in [1e-12, 1e-18, 1e-100] {
+            let choice = ComplexChooserSpec {
+                spot: 100.,
+                strike_call: 100.,
+                strike_put: 100.,
+                rate: 0.,
+                div_yield: 0.,
+                call_expiry: 1.,
+                put_expiry: 1.,
+                choosing_time: tc,
+                vol,
+            };
+            let expected = 100. * vol * (1. + tc.sqrt()) / std::f64::consts::TAU.sqrt();
+            for value in [
+                price_complex_chooser(&choice),
+                price_simple_chooser(100., 100., 0., 0., vol, 1., tc),
+            ] {
+                assert!(
+                    (value / expected - 1.).abs() < 1e-12,
+                    "{value} vs {expected}"
+                );
+            }
+        }
+    }
+    fn chooser<T: Real>(k: T) -> T {
+        let c = T::from_f64;
+        price_complex_chooser(&ComplexChooserSpec {
+            spot: c(100.),
+            strike_call: k,
+            strike_put: c(100.),
+            choosing_time: c(0.5),
+            call_expiry: c(1.),
+            put_expiry: c(1.),
+            rate: c(0.),
+            div_yield: c(0.),
+            vol: c(0.2),
+        })
+    }
+    let k = 100.;
+    let h = 0.005;
+    let p = chooser(Dual2::<1>::variable(k, 0));
+    let (a, b) = (chooser(k + h), chooser(k - h));
+    assert!((p.d1[0] - (a - b) / (2. * h)).abs() < 2e-8);
+    assert!((p.d2[0][0] - (a + b - 2. * p.val) / (h * h)).abs() < 2e-8);
+    let _guard = TapeScope::guard_with_capacity(131072);
+    let input = TapeScope::with_active(|t| t.input(k));
+    assert!((TapeScope::gradient_from(chooser(input)).gradient(input) - p.d1[0]).abs() < 1e-11);
+}
+
+#[test]
+fn chooser_and_quanto_keep_a_small_carry_before_discounting() {
+    use ql_exotics::{price_quanto_option, price_simple_chooser};
+    for g in [1e-20_f64, -1e-20] {
+        let spot = 100.;
+        let q = price_quanto_option(spot, spot, 0., 1., 0.05, g, 0.1, 0.2, g > 0.);
+        let expected = spot * g.exp_m1().abs() * (-0.05_f64).exp();
+        assert!((q / expected - 1.).abs() < 1e-14);
+        let chosen = price_simple_chooser(spot, spot, g, 0., 0., 1., 0.);
+        assert!((chosen / (spot * (-g).exp_m1().abs()) - 1.).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn coincident_compound_and_tight_cliquet_recover_the_digital_limit() {
+    use ql_exotics::{
+        AnalyticCliquetEngine, CliquetOptionSpec, CompoundOptionSpec, price_compound_option,
+    };
+    for h in [1e-16, 1e-20, 1e-100] {
+        let local = CliquetOptionSpec {
+            spot: 100.,
+            rate: 0.,
+            div: 0.,
+            vol: 0.2,
+            reset_times: vec![0., 1.],
+            local_floor: 0.,
+            local_cap: h,
+            notional: 1. / h,
+            global_floor: 0.,
+            global_cap: 1.,
+        };
+        for daughter in [OptionType::Call, OptionType::Put] {
+            let p = if daughter.is_call() {
+                0.1_f64
+            } else {
+                -0.1_f64
+            }
+            .norm_cdf();
+            let value = price_compound_option(&CompoundOptionSpec {
+                mother_type: OptionType::Put,
+                daughter_type: daughter,
+                spot: 1.,
+                strike_mother: h,
+                strike_daughter: 1.,
+                rate: 0.,
+                div_yield: 0.,
+                vol: 0.2,
+                expiry_mother: 1.,
+                expiry_daughter: 1.,
+            });
+            // The put-on-call pays its fee in the lower tail. The local
+            // capped call pays its cap in the upper tail.
+            assert!((value / h - p).abs() < 2e-14);
+            assert!(
+                (AnalyticCliquetEngine::price(&local, daughter.is_call()) - (1. - p)).abs() < 2e-14
+            );
+        }
+    }
+}
+
+#[test]
+fn compound_and_global_floor_retain_the_positive_normal_limit() {
+    use ql_exotics::{
+        CompoundOptionSpec, WilmottCarrCliquetSpec,
+        evaluate_wilmott_carr_globally_floored_locally_capped_cliquet, price_compound_option,
+    };
+    // For X = exp(s Z - s²/2), (X−1)/s converges to Z. A fee of s
+    // moves the mother-call threshold by one full standard deviation.
+    let m = 0_f64.norm_pdf();
+    let shifted = 1_f64.norm_pdf() - (-1_f64).norm_cdf();
+    let sd_sum = (4. * (0.5 - m * m)).sqrt();
+    let global = 4. * m + ql_vol::bachelier_price(4. * m, 2., sd_sum, 1., 1., false);
+    for s in [1e-12, 1e-16, 1e-20, 1e-100, 1e-180] {
+        for daughter_type in [OptionType::Call, OptionType::Put] {
+            for (mother_type, reference) in [
+                (OptionType::Call, shifted),
+                (OptionType::Put, 1. - m + shifted),
+            ] {
+                let v = price_compound_option(&CompoundOptionSpec {
+                    mother_type,
+                    daughter_type,
+                    spot: 1.,
+                    strike_mother: s,
+                    strike_daughter: 1.,
+                    rate: 0.,
+                    div_yield: 0.,
+                    vol: s,
+                    expiry_mother: 1.,
+                    expiry_daughter: 1.,
+                });
+                assert!((v / s - reference).abs() < 2e-12, "{s:e}: {v:e}");
+            }
+        }
+        let v = evaluate_wilmott_carr_globally_floored_locally_capped_cliquet(
+            &WilmottCarrCliquetSpec {
+                notional_n: 1. / s,
+                local_return_floor_f_loc: 0.,
+                local_return_cap_c_loc: 0.1,
+                global_cumulative_floor_f_glob: 2. * s,
+                risk_free_rate_r: 0.,
+                dividend_yield_q: 0.,
+                forward_atm_volatility_sigma: s,
+                forward_skew_slope_eta: 0.,
+                maturity_years_t: 4.,
+            },
+        );
+        assert!(
+            (v.total_cliquet_present_value - global).abs() < 2e-12,
+            "{s:e}: {v:?}"
+        );
+    }
+}
+
+#[test]
+fn tight_global_cliquet_preserves_variance_and_the_skew_tangent() {
+    use ql_ad::Dual;
+    use ql_exotics::{
+        WilmottCarrCliquetSpec, evaluate_wilmott_carr_globally_floored_locally_capped_cliquet,
+    };
+    let c = Dual::<1>::from_f64;
+    let p = (-0.1_f64).norm_cdf();
+    let reference =
+        4. * p + ql_vol::bachelier_price(4. * p, 2., (4. * p * (1. - p)).sqrt(), 1., 1., false);
+    for h in [1e-14, 1e-20, 1e-100] {
+        let q = evaluate_wilmott_carr_globally_floored_locally_capped_cliquet(
+            &WilmottCarrCliquetSpec {
+                notional_n: c(1. / h),
+                local_return_floor_f_loc: c(0.),
+                local_return_cap_c_loc: c(h),
+                global_cumulative_floor_f_glob: c(2. * h),
+                risk_free_rate_r: c(0.),
+                dividend_yield_q: c(0.),
+                forward_atm_volatility_sigma: c(0.2),
+                forward_skew_slope_eta: Dual::variable(0., 0),
+                maturity_years_t: c(4.),
+            },
+        );
+        assert!((q.total_cliquet_present_value.val - reference).abs() < 1e-12);
+        assert!((q.forward_skew_valuation_wedge.d[0] + 4. * 0.1_f64.norm_pdf()).abs() < 1e-12);
+    }
+}
+
 // ============================================================================
 // 1. Andersen--Lake QD+ and QD-FP American Engines
 // ============================================================================
+
+#[test]
+fn qd_prices_and_boundaries_preserve_cash_and_time_units() {
+    for (option_type, r, q) in [
+        (OptionType::Put, 0.06, 0.02),
+        (OptionType::Call, 0.02, 0.06),
+        (OptionType::Put, -0.01, -0.05),
+        (OptionType::Call, -0.05, -0.01),
+    ] {
+        let run = |unit: f64, time: f64| {
+            let spec = QdAmericanSpec {
+                option_type,
+                spot: 95. * unit,
+                strike: 100. * unit,
+                rate: r / time,
+                div_yield: q / time,
+                vol: 0.2 / time.sqrt(),
+                expiry: time,
+            };
+            [
+                price_qd_plus_american(&spec, QdPlusConfig::default()).unwrap(),
+                price_qd_fp_american(&spec, QdFpScheme::Fast, QdFpEquation::Auto).unwrap(),
+            ]
+        };
+        let reference = run(1., 1.);
+        for (u, t) in [(1e-14, 1.), (1e-180, 1.), (1e180, 1.), (1., 1e-40)] {
+            let compare = |x: f64, y: f64| {
+                assert!(
+                    (x / u - y).abs() < 5e-9,
+                    "{option_type:?} r={r} unit={u:e} T={t:e}: {x:e} vs {y:e}"
+                );
+            };
+            for (p, control) in run(u, t).iter().zip(&reference) {
+                compare(p.price, control.price);
+                compare(p.european_price, control.european_price);
+                compare(p.early_exercise_premium, control.early_exercise_premium);
+                let b = &p.boundary;
+                let c = &control.boundary;
+                compare(b.terminal_boundary, c.terminal_boundary);
+                assert_eq!(b.tau_nodes.len(), c.tau_nodes.len());
+                for ((&tau, &n), &expected) in b
+                    .tau_nodes
+                    .iter()
+                    .zip(&b.boundary_nodes)
+                    .zip(&c.boundary_nodes)
+                {
+                    compare(n, expected);
+                    compare(b.boundary_at_tau(tau), expected);
+                }
+                compare(b.boundary_at_tau(t * 0.5), c.boundary_at_tau(0.5));
+                if r < 0. {
+                    let (l, h) = b.boundary_pair_at_tau(t * 0.5).unwrap();
+                    let expected = c.boundary_pair_at_tau(0.5).unwrap();
+                    compare(l, expected.0);
+                    compare(h, expected.1);
+                    let (l, h) = b.double_boundary_node_pairs().unwrap();
+                    let (cl, ch) = c.double_boundary_node_pairs().unwrap();
+                    for (n, expected) in l.into_iter().chain(h).zip(cl.into_iter().chain(ch)) {
+                        compare(n, expected);
+                    }
+                }
+            }
+            if option_type == OptionType::Put {
+                let (_, x) = qd_plus_put_exercise_boundary_at_tau(
+                    95. * u,
+                    100. * u,
+                    r / t,
+                    q / t,
+                    0.2 / t.sqrt(),
+                    t,
+                    t,
+                    QdPlusConfig::default(),
+                )
+                .unwrap();
+                compare(x, reference[0].boundary.boundary_at_tau(1.));
+            }
+        }
+    }
+}
+
+#[test]
+fn qd_nested_volatility_risk_follows_the_moving_boundary() {
+    use ql_ad::{Dual, Dual2, Jet1};
+    fn price<T: Real>(vol: T, r: f64, q: f64, t: f64, fp: bool) -> T {
+        let c = T::from_f64;
+        let spec = QdAmericanSpec {
+            option_type: OptionType::Put,
+            spot: c(100.),
+            strike: c(100.),
+            rate: c(r),
+            div_yield: c(q),
+            vol,
+            expiry: c(t),
+        };
+        if fp {
+            price_qd_fp_american(&spec, QdFpScheme::Fast, QdFpEquation::Auto)
+        } else {
+            price_qd_plus_american(
+                &spec,
+                QdPlusConfig {
+                    eps: 1e-10,
+                    ..Default::default()
+                },
+            )
+        }
+        .unwrap()
+        .price
+    }
+
+    // Cover a single boundary, a coupled open band and a free critical horizon.
+    for (r, q, t, fp) in [
+        (0.03, 0., 1., false),
+        (-0.02, -0.05, 1., true),
+        (-0.02, -0.05, 5., false),
+    ] {
+        let sigma = 0.25;
+        let gamma = |bump| price(Dual2::<1>::variable(sigma + bump, 0), r, q, t, fp).d2[0][0];
+        let mixed = price(
+            Jet1::<Dual<1>>::variable(Dual::variable(sigma, 0)),
+            r,
+            q,
+            t,
+            fp,
+        );
+        let third = price(
+            Jet1::<Dual2<1>>::variable(Dual2::variable(sigma, 0)),
+            r,
+            q,
+            t,
+            fp,
+        );
+        assert_close(mixed.dv.d[0], gamma(0.), 1e-9, "QD volatility curvature");
+        let h = 1e-4;
+        let fd = (8. * (gamma(h) - gamma(-h)) - (gamma(2. * h) - gamma(-2. * h))) / (12. * h);
+        assert_close(third.dv.d2[0][0], fd, 1e-6, "QD third derivative");
+    }
+}
+
+#[test]
+fn qd_cash_scaling_preserves_the_active_tangent() {
+    use ql_ad::{Dual2, TapeScope};
+    fn call<T: Real>(u: T) -> (T, T) {
+        let c = T::from_f64;
+        let p = price_qd_fp_american(
+            &QdAmericanSpec {
+                option_type: OptionType::Call,
+                spot: u * 95.,
+                strike: u * 100.,
+                rate: c(-0.05),
+                div_yield: c(-0.01),
+                vol: c(0.2),
+                expiry: c(1.),
+            },
+            QdFpScheme::Fast,
+            QdFpEquation::Auto,
+        )
+        .unwrap();
+        (p.price, p.boundary.upper_boundary_at_tau(c(0.5)).unwrap())
+    }
+    for u in [1e-90, 1e90] {
+        let (p, b) = call(Dual2::<1>::variable(u, 0));
+        let _guard = TapeScope::guard_with_capacity(131072);
+        let x = TapeScope::with_active(|t| t.input(u));
+        let (v, level) = call(x);
+        for (jet, tv) in [(p, v), (b, level)] {
+            assert!((jet.val / u - jet.d1[0]).abs() < 1e-8);
+            assert!((jet.d2[0][0] * u).abs() < 1e-8);
+            assert!((TapeScope::gradient_from(tv).gradient(x) - jet.d1[0]).abs() < 1e-8);
+        }
+    }
+}
 
 #[test]
 fn qd_plus_boundary_values_and_solver_convergence() {
@@ -88,6 +570,100 @@ fn qd_plus_boundary_values_and_solver_convergence() {
             );
         }
     }
+}
+
+#[test]
+fn qd_plus_solvers_resolve_the_short_expiry_boundary_and_check_the_budget() {
+    use QdSolverType::*;
+    for solver_type in [Brent, Newton, Ridder, Halley, SuperHalley] {
+        let cfg = QdPlusConfig {
+            solver_type,
+            eps: 1e-12,
+            ..Default::default()
+        };
+        // 75-digit bisection of the QuantLib QD+ residual, including
+        // the theta / discount term. At short expiry K - S and P coincide
+        // to double precision, but their small difference still matters.
+        for (r, q, vol, tau, reference) in [
+            (0.0001, 0.02, 0.05, 1e-10, 0.499_999_842_865_51),
+            (0.02, 0.04, 0.4, 0.15, 45.407_158_120_774_47),
+        ] {
+            let (_, x) =
+                qd_plus_put_exercise_boundary_at_tau(100., 100., r, q, vol, tau, tau, cfg).unwrap();
+            assert_close(x, reference, 1e-12, &format!("{solver_type:?} at {tau}"));
+        }
+        let solve = |max_iter| {
+            let config = QdPlusConfig {
+                max_iter: Some(max_iter),
+                ..cfg
+            };
+            qd_plus_put_exercise_boundary_at_tau(100., 120., 0.1, 0.03, 0.25, 5., 4.9, config)
+        };
+        if matches!(solver_type, Brent | Newton | Ridder) {
+            assert!(matches!(
+                solve(1),
+                Err(ql_exotics::QdAmericanError::NumericalFailure(_))
+            ));
+        }
+        assert_close(
+            solve(usize::MAX).unwrap().1,
+            87.769_609_499_653_87,
+            1e-12,
+            "QD+ budget",
+        );
+    }
+}
+
+#[test]
+fn qd_oversize_grids_are_checked_before_allocation_or_recording() {
+    use ql_ad::{TapeScope, TapeVar};
+    use ql_exotics::QdAmericanError::InvalidInput;
+    let _guard = TapeScope::guard_with_hessian();
+    let c = TapeVar::from_f64;
+    let spec = QdAmericanSpec {
+        option_type: OptionType::Put,
+        spot: TapeScope::with_active(|tx| tx.input(100.)),
+        strike: c(120.),
+        rate: c(0.1),
+        div_yield: c(0.03),
+        vol: c(0.25),
+        expiry: c(5.),
+    };
+    let mark = || TapeScope::with_active(|tx| (tx.len(), tx.mark()));
+    let before = mark();
+    let cfg = QdPlusConfig {
+        interpolation_points: usize::MAX,
+        ..Default::default()
+    };
+    assert!(matches!(
+        price_qd_plus_american(&spec, cfg),
+        Err(InvalidInput(_))
+    ));
+    for scheme in [
+        QdFpScheme::Legendre {
+            l: usize::MAX,
+            m: 1,
+            n: 7,
+            p: 6,
+        },
+        QdFpScheme::TanhSinh {
+            m: 1,
+            n: usize::MAX,
+            eps: 1e-5,
+        },
+        QdFpScheme::Legendre {
+            l: 7,
+            m: usize::MAX,
+            n: 7,
+            p: 27,
+        },
+    ] {
+        assert!(matches!(
+            price_qd_fp_american(&spec, scheme, QdFpEquation::Auto),
+            Err(InvalidInput(_))
+        ));
+    }
+    assert_eq!(mark(), before);
 }
 
 #[test]
@@ -661,6 +1237,130 @@ fn qd_american_dual_and_dual2_ad_vs_central_fd() {
 // ============================================================================
 // 2. Analytical Digital American Engine
 // ============================================================================
+
+#[test]
+fn digital_forward_just_short_of_the_wall_keeps_the_log_gap() {
+    use DigitalAmericanVariant::*;
+    use ql_ad::{Dual2, TapeScope};
+    fn price<T: Real>(q: T, vol: f64, variant: DigitalAmericanVariant) -> T {
+        let c = T::from_f64;
+        price_analytic_digital_american(&DigitalAmericanSpec {
+            option_type: OptionType::Call,
+            payoff: DigitalPayoffKind::CashOrNothing(c(1.)),
+            variant,
+            spot: c(1.),
+            strike: c(2.),
+            rate: c(0.),
+            div_yield: q,
+            vol: c(vol),
+            expiry: c(1.),
+        })
+        .unwrap()
+    }
+    // LN_2 is below ln(2) by 2.319e−17. Reflection formula evaluated at
+    // 95 digits, with the supplied floating point inputs represented exactly.
+    let q = -std::f64::consts::LN_2;
+    for (vol, p) in [
+        (1e-12, 0.499_990_748_341_846_4),
+        (1e-16, 0.408_306_024_211_235_7),
+        (1e-17, 0.010_196_249_066_719_393),
+        (1e-18, 2.841_093_703_877_741_6e-119),
+        (1e-310, 0.),
+    ] {
+        let hit = price(q, vol, KnockInAtHit);
+        let ki = price(q, vol, KnockInAtExpiry);
+        assert!((hit - p).abs() <= p * 2e-12, "{vol:e}: {hit:e}");
+        assert!((ki - p).abs() <= p * 2e-12);
+        assert_close(
+            ki + price(q, vol, KnockOutAtExpiry),
+            1.,
+            1e-14,
+            "cash parity",
+        );
+    }
+    let s = 1e-17;
+    let z = -2.319_046_813_846_299_6;
+    let _guard = TapeScope::guard_with_capacity(8192);
+    let x = TapeScope::with_active(|t| t.input(q));
+    for variant in [KnockInAtHit, KnockInAtExpiry] {
+        let d = price(Dual2::<1>::variable(q, 0), s, variant);
+        assert_close(
+            d.d1[0] * s,
+            -z.norm_pdf(),
+            1e-14,
+            "direct slope in volatility units",
+        );
+        assert_close(
+            d.d2[0][0] * s * s,
+            -z * z.norm_pdf(),
+            1e-13,
+            "direct curvature",
+        );
+        let delta = TapeScope::gradient_from(price(x, s, variant)).gradient(x);
+        assert_close(delta * s, d.d1[0] * s, 1e-14, "reverse slope");
+    }
+}
+
+#[test]
+fn digital_extreme_tail_keeps_the_payment_scale() {
+    use DigitalAmericanVariant::*;
+    let contract = DigitalAmericanSpec {
+        option_type: OptionType::Call,
+        payoff: DigitalPayoffKind::CashOrNothing(1e300),
+        variant: KnockInAtHit,
+        spot: 1e300,
+        strike: 1e300 * (3.895_f64).exp(),
+        rate: 0.,
+        div_yield: 0.,
+        vol: 0.1,
+        expiry: 1.,
+    };
+    // A unit cash hit at 39 standard deviations rounds to zero.
+    for variant in [KnockInAtHit, KnockInAtExpiry] {
+        for (payoff, target) in [
+            (
+                DigitalPayoffKind::CashOrNothing(1e300),
+                1.071_998_135_074_505_6e-32,
+            ),
+            (DigitalPayoffKind::AssetOrNothing, 5.269_519_753_242_004e-31),
+        ] {
+            let v = price_analytic_digital_american(&DigitalAmericanSpec {
+                variant,
+                payoff,
+                ..contract
+            })
+            .unwrap();
+            assert!((v / target - 1.).abs() < 1e-11, "{v:e}");
+        }
+    }
+    let ko = price_analytic_digital_american(&DigitalAmericanSpec {
+        variant: KnockOutAtExpiry,
+        spot: 1.,
+        strike: 0.01_f64.exp(),
+        vol: 0.01,
+        rate: 0.05,
+        div_yield: 0.05 - 0.4,
+        ..contract
+    })
+    .unwrap();
+    assert!(
+        (ko / 3.015_783_195_798_717e-34 - 1.).abs() < 1e-11,
+        "{ko:e}"
+    );
+    let adjacent = price_analytic_digital_american(&DigitalAmericanSpec {
+        variant: KnockOutAtExpiry,
+        spot: 1.,
+        strike: 1_f64.next_up(),
+        div_yield: -3.905,
+        ..contract
+    })
+    .unwrap();
+    // The 120-digit no-touch formula also resolves the width of one spot ulp.
+    assert!(
+        (adjacent / 6.087_555_750_190_378e-49 - 1.).abs() < 1e-11,
+        "{adjacent:e}"
+    );
+}
 
 #[test]
 fn digital_american_quantlib_test_suite_and_parity() {
@@ -2706,4 +3406,320 @@ fn analytic_barriers_ext_tape_rollback_dual2_large_log_power_and_qd_x_max_guards
     )
     .unwrap();
     assert!((x_ok.val - 40.0).abs() < 1e-13 && (x_ok.d[0] - 0.4).abs() < 1e-14);
+}
+
+#[test]
+fn qd_rejects_an_overflowing_prepaid_strike_at_zero_spot() {
+    let spec = QdAmericanSpec {
+        option_type: OptionType::Put,
+        spot: 0.,
+        strike: 100.,
+        rate: -8.,
+        div_yield: 0.,
+        vol: 0.2,
+        expiry: 100.,
+    };
+    for result in [
+        price_qd_plus_american(&spec, QdPlusConfig::default()),
+        price_qd_fp_american(&spec, QdFpScheme::Accurate, QdFpEquation::Auto),
+    ] {
+        assert!(matches!(
+            result,
+            Err(ql_exotics::QdAmericanError::NumericalFailure(_))
+        ));
+    }
+}
+
+#[test]
+fn qd_boundaries_and_prepaid_risk_at_zero_spot_and_strike() {
+    use ql_ad::Dual;
+    let c = Dual::<1>::from_value;
+    let zero = Dual::variable(0., 0);
+    for plus in [true, false] {
+        for (r, q) in [(0.05, 0.02), (-0.02, 0.03), (-0.01, -0.03)] {
+            let price = |tp, s, k, r, q| {
+                let spec = QdAmericanSpec {
+                    option_type: tp,
+                    spot: s,
+                    strike: k,
+                    rate: c(r),
+                    div_yield: c(q),
+                    vol: c(0.2),
+                    expiry: c(1.),
+                };
+                if plus {
+                    price_qd_plus_american(&spec, QdPlusConfig::default())
+                } else {
+                    price_qd_fp_american(&spec, QdFpScheme::Accurate, QdFpEquation::Auto)
+                }
+                .unwrap()
+            };
+            let put = price(OptionType::Put, zero, c(100.), r, q);
+            let dual = price(OptionType::Call, c(100.), zero, q, r);
+            let expected = if r > 0. { -1. } else { -(-q).exp() };
+            for v in [&put, &dual] {
+                assert_close(v.price.d[0], expected, 1e-14, "right derivative");
+                assert_close(v.european_price.d[0], -(-q).exp(), 1e-14, "prepaid delta");
+                assert_close(
+                    v.early_exercise_premium.d[0],
+                    expected + (-q).exp(),
+                    1e-14,
+                    "premium",
+                );
+            }
+            for (tp, r, q) in [(OptionType::Put, r, q), (OptionType::Call, q, r)] {
+                let boundary = price(tp, zero, c(100.), r, q).boundary;
+                let other = price(tp, c(100.), c(100.), r, q).boundary;
+                assert_eq!(boundary.is_double_boundary(), other.is_double_boundary());
+                for tau in [0., 0.5, 1.] {
+                    let got = boundary.boundary_at_tau(c(tau));
+                    let target = other.boundary_at_tau(c(tau));
+                    assert_eq!(got.val, target.val);
+                    assert_eq!(got.d[0], 0.);
+                    let [lhs, rhs] = [&boundary, &other].map(|b| {
+                        b.boundary_pair_at_tau(c(tau))
+                            .map(|(x, y)| (x.into_parts(), y.into_parts()))
+                    });
+                    assert_eq!(lhs, rhs);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn digital_expiry_payment_risk_at_zero_time_and_small_positive_deviation() {
+    use DigitalAmericanVariant::*;
+    use ql_ad::Dual;
+    let c = Dual::<2>::from_value;
+    for tp in [OptionType::Call, OptionType::Put] {
+        let h = if tp.is_call() { 100.000001 } else { 99.999999 };
+        for asset in [false, true] {
+            for (vol, t) in [(0.2, 0.), (1e-8, 1.), (2e-8, 1.)] {
+                let price = |variant| {
+                    price_analytic_digital_american(&DigitalAmericanSpec {
+                        option_type: tp,
+                        payoff: if asset {
+                            DigitalPayoffKind::AssetOrNothing
+                        } else {
+                            DigitalPayoffKind::CashOrNothing(c(100.))
+                        },
+                        variant,
+                        spot: Dual::variable(100., 0),
+                        strike: c(h),
+                        rate: c(0.05),
+                        div_yield: c(0.05),
+                        vol: c(vol),
+                        expiry: Dual::variable(t, 1),
+                    })
+                    .unwrap()
+                };
+                let ki = price(KnockInAtExpiry);
+                let ko = price(KnockOutAtExpiry);
+                let hit = price(KnockInAtHit);
+                let df = (-0.05 * t).exp();
+                assert_close(ki.val + ko.val, 100. * df, 1e-12, "expiry unit");
+                assert_close(
+                    ki.d[0] + ko.d[0],
+                    if asset { df } else { 0. },
+                    1e-7,
+                    "expiry delta",
+                );
+                assert_close(ki.d[1] + ko.d[1], -5. * df, 1e-12, "expiry time risk");
+                if t == 0. {
+                    assert_eq!((ki.val, hit.val), (0., 0.));
+                } else {
+                    // Reflection at zero carry under the cash and share measures.
+                    let sign = if tp.is_call() { 1. } else { -1. };
+                    let ell = ((h - 100.) / 100.).ln_1p();
+                    let a = sign * ell / vol;
+                    let mu = if asset { 0.5 } else { -0.5 };
+                    let prob = (-a + sign * mu * vol).norm_cdf()
+                        + (2. * mu * ell).exp() * (-a - sign * mu * vol).norm_cdf();
+                    assert_close(ki.val, 100. * df * prob, 1e-12, "positive diffusion");
+                    let pv = if asset { h } else { 100. };
+                    let kp = if asset { prob * (-ell).exp() } else { prob };
+                    assert!(hit.val > pv * kp * df && hit.val < pv * kp);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn digital_expiry_touch_conventions_and_adjacent_no_touch() {
+    use DigitalAmericanVariant::*;
+    use ql_ad::Dual;
+    let c = Dual::<2>::from_value;
+    for tp in [OptionType::Call, OptionType::Put] {
+        let wall = if tp.is_call() {
+            100_f64.next_up()
+        } else {
+            100_f64.next_down()
+        };
+        // Cash log drift is zero. Survival equals erf(distance / (sigma sqrt(2T))).
+        let price = |k, variant, payoff, vol| {
+            price_analytic_digital_american(&DigitalAmericanSpec {
+                option_type: tp,
+                payoff,
+                variant,
+                spot: Dual::variable(100., 0),
+                strike: c(k),
+                rate: c(0.04125),
+                div_yield: c(0.01),
+                vol: c(vol),
+                expiry: Dual::variable(1., 1),
+            })
+            .unwrap()
+        };
+        let gap = ((wall - 100.) / 100.).ln_1p().abs();
+        let exact = (-0.04125_f64).exp() * ql_math::erf(gap / (0.25 * 2_f64.sqrt()));
+        let no_touch = price(
+            wall,
+            KnockOutAtExpiry,
+            DigitalPayoffKind::CashOrNothing(c(1.)),
+            0.25,
+        );
+        assert_close(no_touch.val, exact, 5e-14 * exact, "adjacent survival");
+        for vol in [0., 0.25] {
+            for asset in [false, true] {
+                let payoff = if asset {
+                    DigitalPayoffKind::AssetOrNothing
+                } else {
+                    DigitalPayoffKind::CashOrNothing(c(100.))
+                };
+                let rate: f64 = if asset { 0.01 } else { 0.04125 };
+                let hit = price(100., KnockInAtHit, payoff, vol);
+                let deferred = price(100., KnockInAtExpiry, payoff, vol);
+                let ko = price(100., KnockOutAtExpiry, payoff, vol);
+                assert_eq!((hit.val, hit.d), (100., [f64::from(asset), 0.]));
+                assert_eq!((ko.val, ko.d), (0., [0., 0.]));
+                let df = (-rate).exp();
+                assert_close(deferred.val, 100. * df, 1e-14, "deferred touch");
+                assert_close(deferred.d[0], f64::from(asset) * df, 1e-14, "touch delta");
+                assert_close(deferred.d[1], -rate * 100. * df, 1e-14, "touch time");
+            }
+        }
+    }
+}
+mod analytic_barrier_limits {
+    use ql_exotics::*;
+
+    #[test]
+    fn changing_the_stock_price_unit_preserves_band_and_partial_prices() {
+        let cases = |scale: f64, option_type, barrier_type| {
+            let soft = price_analytic_soft_barrier(&SoftBarrierSpec {
+                option_type,
+                barrier_type,
+                spot: 85. * scale,
+                strike: 83. * scale,
+                barrier_lo: 80. * scale,
+                barrier_hi: 92. * scale,
+                rate: 0.04,
+                div_yield: 0.,
+                vol: 0.2,
+                expiry: 1.,
+            })
+            .unwrap();
+            let partial = |range| {
+                price_partial_time_barrier(&PartialTimeBarrierSpec {
+                    option_type,
+                    barrier_type,
+                    barrier_range: range,
+                    spot: 85. * scale,
+                    strike: 83. * scale,
+                    barrier: 80. * scale,
+                    cover_event_time: 0.5,
+                    expiry: 1.,
+                    rate: 0.04,
+                    div_yield: 0.,
+                    vol: 0.2,
+                })
+                .unwrap()
+            };
+            [
+                soft,
+                partial(PartialBarrierRange::Start),
+                partial(PartialBarrierRange::EndB1),
+                partial(PartialBarrierRange::EndB2),
+            ]
+            .map(|y| y / scale)
+        };
+        for ot in [OptionType::Call, OptionType::Put] {
+            for bt in [BarrierType::DownOut, BarrierType::UpIn] {
+                let base = cases(1., ot, bt);
+                for scale in [1e-200, 1e200] {
+                    for (a, b) in cases(scale, ot, bt).into_iter().zip(base) {
+                        assert!((a - b).abs() < 2e-11);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_start_window_can_still_trigger_an_atm_wall() {
+        let x = price_partial_time_barrier(&PartialTimeBarrierSpec {
+            option_type: OptionType::Call,
+            barrier_type: BarrierType::DownOut,
+            barrier_range: PartialBarrierRange::Start,
+            spot: 1.,
+            strike: 1.,
+            barrier: 0.999_999_999_9,
+            cover_event_time: 1e-18,
+            expiry: 1.,
+            rate: 0.,
+            div_yield: 0.,
+            vol: 0.2,
+        })
+        .unwrap();
+        // Integrate the remaining Black call against the killed transition at T1.
+        assert!((x - 0.030_502_145_361_750_412).abs() < 2e-15);
+    }
+    #[test]
+    fn a_narrow_band_can_span_multiple_standard_deviations() {
+        // Independent 65-digit integration over hard-barrier strike levels.
+        for (lo, width, vol, expected) in [
+            (0.99995, 4e-5, 1e-5, 3.985_817_497_658_16e-6),
+            (0.999_999_9, 3e-7, 1e-7, 9.179_482_151_625_115e-9),
+            (0.999_999_95, 8e-8, 1e-8, 2.337_139_252_367_062e-9),
+        ] {
+            let x = price_analytic_soft_barrier(&SoftBarrierSpec {
+                option_type: OptionType::Call,
+                barrier_type: BarrierType::DownOut,
+                spot: 1.,
+                strike: 1.,
+                barrier_lo: lo,
+                barrier_hi: lo + width,
+                rate: 0.,
+                div_yield: 0.,
+                vol,
+                expiry: 1.,
+            })
+            .unwrap();
+            assert!((x - expected).abs() < 1e-14, "{x} {expected}");
+        }
+    }
+    #[test]
+    fn identical_or_independent_assets_have_the_small_volatility_limit() {
+        for correlation in [0., 1.] {
+            let x = price_two_asset_barrier(&TwoAssetBarrierSpec {
+                option_type: OptionType::Call,
+                barrier_type: BarrierType::DownOut,
+                spot1: 1.,
+                spot2: 1.,
+                strike: 1.,
+                barrier: 0.85,
+                rate: 0.,
+                div_yield1: 0.,
+                div_yield2: 0.,
+                vol1: 1e-20,
+                vol2: 1e-20,
+                correlation,
+                expiry: 1.,
+            })
+            .unwrap();
+            assert!((x / 1e-20 - 1. / std::f64::consts::TAU.sqrt()).abs() < 1e-14);
+        }
+    }
 }

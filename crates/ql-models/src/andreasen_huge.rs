@@ -256,8 +256,6 @@ impl TriBandOp {
 #[derive(Clone, Debug)]
 struct AhMesherAndOps {
     grid_points: Vec<f64>,
-    dx_op: TriBandOp,
-    dxx_op: TriBandOp,
     d2cdk2_op: TriBandOp,
 }
 
@@ -276,65 +274,23 @@ impl AhMesherAndOps {
             let li = i as f64 * dx;
             *gp = density * (c1 * (1.0 - li) + c2 * li).sinh();
         }
-        let mut dplus = vec![0.0; n];
-        let mut dminus = vec![0.0; n];
-        for i in 0..(n - 1) {
-            let h = grid_points[i + 1] - grid_points[i];
-            dplus[i] = h;
-            dminus[i + 1] = h;
-        }
-
-        let mut dx_lower = vec![0.0; n];
-        let mut dx_diag = vec![0.0; n];
-        let mut dx_upper = vec![0.0; n];
-        let mut dxx_lower = vec![0.0; n];
-        let mut dxx_diag = vec![0.0; n];
-        let mut dxx_upper = vec![0.0; n];
-
-        // Boundary i = 0: upwind first derivative, zero second derivative
-        dx_diag[0] = -1.0 / dplus[0];
-        dx_upper[0] = 1.0 / dplus[0];
-
-        // Interior nodes
-        for i in 1..(n - 1) {
-            let hm = dminus[i];
-            let hp = dplus[i];
-            let zetam1 = hm * (hm + hp);
-            let zeta0 = hm * hp;
-            let zetap1 = hp * (hm + hp);
-            dx_lower[i] = -hp / zetam1;
-            dx_diag[i] = (hp - hm) / zeta0;
-            dx_upper[i] = hm / zetap1;
-            dxx_lower[i] = 2.0 / zetam1;
-            dxx_diag[i] = -2.0 / zeta0;
-            dxx_upper[i] = 2.0 / zetap1;
-        }
-
-        // Boundary i = n - 1: downwind first derivative, zero second derivative
-        dx_lower[n - 1] = -1.0 / dminus[n - 1];
-        dx_diag[n - 1] = 1.0 / dminus[n - 1];
-
+        // Interior rows use K²∂²/∂K² = ∂²/∂x² − ∂/∂x, x = ln(K/F).
+        // Zero boundary rows leave the endpoint payoffs fixed at intrinsic.
         let mut d2_lower = vec![0.0; n];
         let mut d2_diag = vec![0.0; n];
         let mut d2_upper = vec![0.0; n];
-        for i in 0..n {
-            d2_lower[i] = dxx_lower[i] - dx_lower[i];
-            d2_diag[i] = dxx_diag[i] - dx_diag[i];
-            d2_upper[i] = dxx_upper[i] - dx_upper[i];
+        for i in 1..n - 1 {
+            let hm = grid_points[i] - grid_points[i - 1];
+            let hp = grid_points[i + 1] - grid_points[i];
+            let left = hm * (hm + hp);
+            let center = hm * hp;
+            let right = hp * (hm + hp);
+            d2_lower[i] = 2.0 / left + hp / left;
+            d2_diag[i] = -2.0 / center - (hp - hm) / center;
+            d2_upper[i] = 2.0 / right - hm / right;
         }
-
         Self {
             grid_points,
-            dx_op: TriBandOp {
-                lower: dx_lower,
-                diag: dx_diag,
-                upper: dx_upper,
-            },
-            dxx_op: TriBandOp {
-                lower: dxx_lower,
-                diag: dxx_diag,
-                upper: dxx_upper,
-            },
             d2cdk2_op: TriBandOp {
                 lower: d2_lower,
                 diag: d2_diag,
@@ -348,11 +304,10 @@ impl AhMesherAndOps {
         let mut lower = vec![0.0; n];
         let mut diag = vec![0.0; n];
         let mut upper = vec![0.0; n];
-        for i in 0..n {
-            let zi = z[i];
-            lower[i] = zi * (self.dx_op.lower[i] - self.dxx_op.lower[i]);
-            diag[i] = zi * (self.dx_op.diag[i] - self.dxx_op.diag[i]);
-            upper[i] = zi * (self.dx_op.upper[i] - self.dxx_op.upper[i]);
+        for i in 1..n - 1 {
+            lower[i] = -z[i] * self.d2cdk2_op.lower[i];
+            diag[i] = -z[i] * self.d2cdk2_op.diag[i];
+            upper[i] = -z[i] * self.d2cdk2_op.upper[i];
         }
         TriBandOp { lower, diag, upper }
     }
@@ -504,12 +459,17 @@ impl QuantLibCubicSpline {
     }
 
     #[inline]
-    fn eval_ad<T: Real>(&self, xv: T) -> T {
+    fn option_price_ad<T: Real>(&self, xv: T, is_call: bool) -> T {
         let j = self.locate(xv.val());
         let d = xv - T::from_f64(self.x[j]);
-        T::from_f64(self.y[j])
+        let premium = T::from_f64(self.y[j])
             + d * (T::from_f64(self.a[j])
-                + d * (T::from_f64(self.b[j]) + d * T::from_f64(self.c[j])))
+                + d * (T::from_f64(self.b[j]) + d * T::from_f64(self.c[j])));
+        match (self.x[j] < 1., is_call) {
+            (true, true) => premium + (T::one() - xv),
+            (false, false) => premium + (xv - T::one()),
+            _ => premium,
+        }
     }
 }
 
@@ -815,6 +775,12 @@ struct CalibratedSlice {
 }
 
 impl CalibratedSlice {
+    fn prices(&self, mesher: &AhMesherAndOps, dt: f64) -> (Vec<f64>, Vec<f64>) {
+        let (calls, op) = self.solve_for_with_op(mesher, dt, &self.call_npvs_prior);
+        let puts = op.solve_splitting(&self.put_npvs_prior, dt);
+        (calls, puts)
+    }
+
     fn solve_for_with_op(
         &self,
         mesher: &AhMesherAndOps,
@@ -833,10 +799,84 @@ impl CalibratedSlice {
     }
 }
 
-#[derive(Clone, Debug)]
-struct CachedPriceSlice {
-    fwd: f64,
-    spline: QuantLibCubicSpline,
+/// Interpolate in K/F so that put–call parity is affine. Use the directly
+/// solved OTM premium on each side to avoid subtracting two large ITM values.
+fn price_spline(
+    grid: &[f64],
+    calls: &[f64],
+    puts: &[f64],
+) -> Result<QuantLibCubicSpline, ModelsError> {
+    let n = grid.len();
+    let mut x = Vec::with_capacity(n);
+    let mut y = Vec::with_capacity(n);
+    let mut secants: Vec<f64> = Vec::with_capacity(n - 1);
+    for (i, &log_strike) in grid.iter().enumerate() {
+        let strike = log_strike.exp();
+        let premium = if strike < 1. { puts[i] } else { calls[i] };
+        if !premium.is_finite() || !strike.is_finite() || x.last().is_some_and(|&a| strike <= a) {
+            return Err(ModelsError::CalibrationFailed(
+                "Invalid Andreasen-Huge price grid",
+            ));
+        }
+        let premium = premium.max(0.);
+        // Each segment stores puts for a left strike below one, calls
+        // otherwise. Only change the affine parity term at the crossing.
+        // Compare both hull slopes in the same coordinates.
+
+        while let Some(&prev) = x.last() {
+            let level = if prev < 1. && strike >= 1. {
+                premium + (strike - 1.)
+            } else {
+                premium
+            };
+            let slope = (level - y[y.len() - 1]) / (strike - prev);
+            if secants.last().is_none_or(|&before| {
+                let shift = f64::from(x[x.len() - 2] < 1. && prev >= 1.);
+                before - shift <= slope
+            }) {
+                secants.push(slope);
+                break;
+            }
+            x.pop();
+            y.pop();
+            secants.pop();
+        }
+        x.push(strike);
+        y.push(premium);
+    }
+
+    // Weighted harmonic means of the OTM secants give a shared nodal slope.
+    let derivative = |i: usize| {
+        let h = x[i] - x[i - 1];
+        let w = x[i + 1] - x[i];
+        let shift = f64::from(x[i - 1] < 1. && x[i] >= 1.);
+        let u = secants[i - 1] - shift;
+        let v = secants[i];
+        let d = if u == 0. || v == 0. {
+            0.
+        } else {
+            (h + w) * u * v / (h * u + w * v)
+        };
+        d.clamp(u, v)
+    };
+    let mut a = secants.clone();
+    let mut b = vec![0.; a.len()];
+    let mut c = vec![0.; a.len()];
+    // Keep a secant when the four-point stencil touches an absorbing endpoint.
+    // Convexity at both ends of a cubic requires 2L >= R and 2R >= L,
+    // where L and R are the distances of the endpoint slopes from the secant.
+    for i in 2..secants.len().saturating_sub(2) {
+        let h = x[i + 1] - x[i];
+        let left = secants[i] - derivative(i);
+        let shift = f64::from(x[i] < 1. && x[i + 1] >= 1.);
+        let right = (derivative(i + 1) + shift) - secants[i];
+        let l = left.min(2. * right);
+        let r = right.min(2. * left);
+        a[i] -= l;
+        b[i] = (2. * l - r) / h;
+        c[i] = (r - l) / (h * h);
+    }
+    Ok(QuantLibCubicSpline { x, y, a, b, c })
 }
 
 #[derive(Clone, Debug)]
@@ -863,7 +903,7 @@ pub struct AndreasenHugeCalibration {
     avg_error: f64,
     mesher: AhMesherAndOps,
     slices: Vec<CalibratedSlice>,
-    price_cache: RwLock<HashMap<u64, CachedPriceSlice>>,
+    price_cache: RwLock<HashMap<u64, Arc<QuantLibCubicSpline>>>,
     local_vol_cache: RwLock<HashMap<u64, CachedLocalVolSlice>>,
 }
 
@@ -913,6 +953,11 @@ impl AndreasenHugeCalibration {
                 "Andreasen-Huge calibration requires non-empty quotes and n_grid_points >= 4",
             ));
         }
+        if std::alloc::Layout::array::<f64>(config.n_grid_points).is_err() {
+            return Err(ModelsError::InvalidInput(
+                "Andreasen-Huge grid exceeds addressable storage",
+            ));
+        }
         if !spot.is_finite() || spot <= 0.0 {
             return Err(ModelsError::InvalidInput(
                 "Andreasen-Huge calibration requires finite positive spot",
@@ -927,6 +972,7 @@ impl AndreasenHugeCalibration {
             quote: AndreasenHugeQuoteValue,
         }
 
+        let same_strike = |s: f64, k: f64| (s - k).abs() <= 42.0 * f64::EPSILON * s;
         let mut resolved = Vec::with_capacity(quotes.len());
         let mut unique_strikes: Vec<f64> = Vec::new();
         let mut unique_expiries: Vec<(f64, Option<Date>)> = Vec::new();
@@ -966,10 +1012,7 @@ impl AndreasenHugeCalibration {
                 }
             }
 
-            if !unique_strikes
-                .iter()
-                .any(|&s| (s - q.strike).abs() <= 42.0 * f64::EPSILON * s.max(1.0))
-            {
+            if !unique_strikes.iter().any(|&s| same_strike(s, q.strike)) {
                 unique_strikes.push(q.strike);
             }
             if !unique_expiries
@@ -991,6 +1034,18 @@ impl AndreasenHugeCalibration {
 
         let n_exp = unique_expiries.len();
         let n_str = unique_strikes.len();
+        let mut markets = Vec::with_capacity(n_exp);
+        for &(t, _) in &unique_expiries {
+            let df = r_curve.discount_factor(t);
+            let prepaid = spot * q_curve.discount_factor(t);
+            let fwd = prepaid / df;
+            if ![df, prepaid, fwd].iter().all(|v| v.is_finite() && *v > 0.) {
+                return Err(ModelsError::InvalidInput(
+                    "Andreasen-Huge requires positive finite discount factors and forwards",
+                ));
+            }
+            markets.push((df, fwd));
+        }
         let mut cal_matrix: Vec<Vec<Option<usize>>> = vec![vec![None; n_str]; n_exp];
         for (idx, rq) in resolved.iter().enumerate() {
             let l = unique_expiries
@@ -1001,8 +1056,24 @@ impl AndreasenHugeCalibration {
                 .ok_or(ModelsError::InvalidInput("expiry lookup failed"))?;
             let k = unique_strikes
                 .iter()
-                .position(|&s| (s - rq.strike).abs() <= 42.0 * f64::EPSILON * s.max(1.0))
+                .position(|&s| same_strike(s, rq.strike))
                 .ok_or(ModelsError::InvalidInput("strike lookup failed"))?;
+            if let AndreasenHugeQuoteValue::OptionPrice { price, is_call } = rq.quote {
+                let (df, fwd) = markets[l];
+                let (asset, cost) = if is_call {
+                    (fwd, rq.strike)
+                } else {
+                    (rq.strike, fwd)
+                };
+                let upper = df * asset;
+                let lower = df * (asset - cost).max(0.);
+                let rounding = 8. * f64::EPSILON * upper;
+                if !upper.is_finite() || price < lower - rounding || price > upper + rounding {
+                    return Err(ModelsError::InvalidInput(
+                        "Andreasen-Huge price quote violates discounted option bounds",
+                    ));
+                }
+            }
             cal_matrix[l][k] = Some(idx);
             if unique_expiries[l].1.is_none() && rq.expiry_date.is_some() {
                 unique_expiries[l].1 = rq.expiry_date;
@@ -1033,12 +1104,6 @@ impl AndreasenHugeCalibration {
             (max_strike / spot).ln(),
             config.n_grid_points,
         );
-        let grid_in_fwd: Vec<f64> = mesher
-            .grid_points
-            .iter()
-            .map(|&gp| spot * gp.exp())
-            .collect();
-
         let mut npv_puts = vec![0.0; config.n_grid_points];
         let mut npv_calls = vec![0.0; config.n_grid_points];
         for i in 0..config.n_grid_points {
@@ -1066,14 +1131,7 @@ impl AndreasenHugeCalibration {
                 return Ok(None);
             }
             let t = expiry_times[i_exp];
-            let df = r_curve.discount_factor(t);
-            let qf = q_curve.discount_factor(t);
-            if !df.is_finite() || df <= 0.0 || !qf.is_finite() || qf <= 0.0 {
-                return Err(ModelsError::InvalidInput(
-                    "Andreasen-Huge curves returned non-positive discount factor",
-                ));
-            }
-            let fwd = spot * qf / df;
+            let (df, fwd) = markets[i_exp];
 
             let mut ln_strikes = Vec::new();
             let mut mkt_npvs = Vec::new();
@@ -1096,10 +1154,22 @@ impl AndreasenHugeCalibration {
                             } else {
                                 (price - df * (fwd - strike)).max(0.0)
                             };
-                            let undisc = target_npv / df;
-                            let iv = ql_vol::implied_black_vol(fwd, strike, t, undisc, is_call)
-                                .unwrap_or(0.25)
-                                .clamp(1e-4, 5.0);
+                            let gap = if q_call { fwd - strike } else { strike - fwd };
+                            let premium = (price - df * gap.max(0.)) / (df * fwd);
+                            let k = strike / fwd;
+                            let iv = if premium <= 0. {
+                                1e-4
+                            } else if premium >= k.min(1.) {
+                                5.
+                            } else {
+                                ql_vol::implied_black_vol(1., k, t, premium, k >= 1.)
+                                    .map_err(|_| {
+                                        ModelsError::CalibrationFailed(
+                                            "Black price quote inversion failed",
+                                        )
+                                    })?
+                                    .clamp(1e-4, 5.)
+                            };
                             let (_, vega) = black76_npv_and_vega(fwd, strike, iv, t, df, is_call);
                             (target_npv, vega)
                         }
@@ -1126,7 +1196,7 @@ impl AndreasenHugeCalibration {
             }))
         };
 
-        for i_exp in 0..n_exp {
+        for (i_exp, &dt) in dts.iter().enumerate() {
             let put_cost = build_slice_cost(i_exp, false, &npv_puts)?;
             let call_cost = build_slice_cost(i_exp, true, &npv_calls)?;
 
@@ -1158,14 +1228,9 @@ impl AndreasenHugeCalibration {
                 AndreasenHugeCalibrationType::CallPut => {
                     let pv = put_cost.as_ref().unwrap().vega_errors(&mesher, &sig);
                     let cv = call_cost.as_ref().unwrap().vega_errors(&mesher, &sig);
-                    let t = expiry_times[i_exp];
-                    let fwd = spot * q_curve.discount_factor(t) / r_curve.discount_factor(t);
                     (0..m)
                         .map(|j| {
-                            // Matches QuantLib lines 417-419 (`fwd > gridInFwd_[j]` vs strike)
-                            let strike_j = fwd * ref_cost.ln_market_strikes[j].exp();
-                            let _ = &grid_in_fwd;
-                            if fwd > strike_j {
+                            if ref_cost.ln_market_strikes[j] < 0. {
                                 pv[j].abs()
                             } else {
                                 cv[j].abs()
@@ -1196,20 +1261,15 @@ impl AndreasenHugeCalibration {
                 total_calibrated_quotes += 1;
             }
 
-            slices.push(CalibratedSlice {
-                put_npvs_prior: npv_puts.clone(),
-                call_npvs_prior: npv_calls.clone(),
-                sigmas: sig.clone(),
+            let slice = CalibratedSlice {
+                put_npvs_prior: npv_puts,
+                call_npvs_prior: npv_calls,
+                sigmas: sig,
                 ln_market_strikes: ref_cost.ln_market_strikes.clone(),
                 interp_type: config.interpolation_type,
-            });
-
-            if let Some(pc) = &put_cost {
-                npv_puts = pc.solve_for(&mesher, dts[i_exp], &sig, &npv_puts);
-            }
-            if let Some(cc) = &call_cost {
-                npv_calls = cc.solve_for(&mesher, dts[i_exp], &sig, &npv_calls);
-            }
+            };
+            (npv_calls, npv_puts) = slice.prices(&mesher, dt);
+            slices.push(slice);
         }
 
         avg_error /= total_calibrated_quotes.max(1) as f64;
@@ -1322,45 +1382,25 @@ impl AndreasenHugeCalibration {
             .min(self.expiry_times.len() - 1)
     }
 
-    fn compute_price_slice_for_type(&self, t: f64, is_call: bool) -> Vec<f64> {
+    fn ensure_price_slice(&self, t: f64) -> Result<Arc<QuantLibCubicSpline>, ModelsError> {
+        let key = t.to_bits();
+        if let Ok(guard) = self.price_cache.read()
+            && let Some(cached) = guard.get(&key)
+        {
+            return Ok(Arc::clone(cached));
+        }
         let iu = self.exercise_time_idx(t);
         let dt = if iu == 0 {
             t
         } else {
             t - self.expiry_times[iu - 1]
         };
-        let prior = if is_call {
-            &self.slices[iu].call_npvs_prior
-        } else {
-            &self.slices[iu].put_npvs_prior
-        };
-        self.slices[iu].solve_for_with_op(&self.mesher, dt, prior).0
-    }
-
-    fn ensure_price_slice(&self, t: f64) -> CachedPriceSlice {
-        let key = t.to_bits();
-        if let Ok(guard) = self.price_cache.read()
-            && let Some(cached) = guard.get(&key)
-        {
-            return cached.clone();
-        }
-        let use_call = !matches!(
-            self.config.calibration_type,
-            AndreasenHugeCalibrationType::Put
-        );
-        let prices = self.compute_price_slice_for_type(t, use_call);
-        let n = self.mesher.grid_points.len();
-        let spline = QuantLibCubicSpline::build(
-            &self.mesher.grid_points[1..(n - 1)],
-            &prices[1..(n - 1)],
-            false,
-        );
-        let fwd = self.forward(t);
-        let cached = CachedPriceSlice { fwd, spline };
+        let (calls, puts) = self.slices[iu].prices(&self.mesher, dt);
+        let cached = Arc::new(price_spline(&self.mesher.grid_points, &calls, &puts)?);
         if let Ok(mut guard) = self.price_cache.write() {
             guard.insert(key, cached.clone());
         }
-        cached
+        Ok(cached)
     }
 
     fn compute_local_vol_slice_for_type(&self, t: f64, is_call: bool) -> Vec<f64> {
@@ -1437,9 +1477,9 @@ impl AndreasenHugeCalibration {
         cached
     }
 
-    /// Arbitrage-free discounted European option price at arbitrary `(t, strike)`
-    /// via continuous inter-expiry 1-step forward Dupire PDE interpolation,
-    /// matching `QuantLib::AndreasenHugeVolatilityInterpl::optionPrice`.
+    /// Discounted European option price using the forward Dupire interpolant.
+    /// Interpolate the convex call curve in normalized strike, using intrinsic
+    /// value beyond the absorbing endpoints and parity for puts.
     pub fn option_price(&self, t: f64, strike: f64, is_call: bool) -> Result<f64, ModelsError> {
         self.try_option_price_ad(t, strike, is_call)
     }
@@ -1459,35 +1499,27 @@ impl AndreasenHugeCalibration {
             }
             let df = self.discount_factor(t);
             let fwd = self.forward(t);
-            if t == 0.0 {
-                let intrinsic = if is_call {
-                    (T::from_f64(fwd) - strike).max_val(T::zero())
-                } else {
-                    (strike - T::from_f64(fwd)).max_val(T::zero())
-                };
-                return Ok(intrinsic * T::from_f64(df));
+            if !df.is_finite() || df <= 0. || !fwd.is_finite() || fwd <= 0. {
+                return Err(ModelsError::InvalidInput(
+                    "Invalid Andreasen-Huge discount factor or forward",
+                ));
             }
-            let cached = self.ensure_price_slice(t);
-            let n = self.mesher.grid_points.len();
-            let k_lo = T::from_f64(self.mesher.grid_points[1]);
-            let k_hi = T::from_f64(self.mesher.grid_points[n - 2]);
-            let k = (strike / T::from_f64(cached.fwd))
-                .ln()
-                .max_val(k_lo)
-                .min_val(k_hi);
-            let mut norm_price = cached.spline.eval_ad(k);
-
-            let cal_is_put = matches!(
-                self.config.calibration_type,
-                AndreasenHugeCalibrationType::Put
-            );
-            if !is_call && !cal_is_put {
-                norm_price = norm_price + strike / T::from_f64(cached.fwd) - T::one();
-            } else if is_call && cal_is_put {
-                norm_price = T::one() - strike / T::from_f64(cached.fwd) + norm_price;
+            let m = strike.val() / fwd;
+            let grid = &self.mesher.grid_points;
+            let result = if t == 0. || m <= grid[0].exp() || m >= grid[grid.len() - 1].exp() {
+                let gap = T::from_f64(fwd) - strike;
+                (if is_call { gap } else { -gap }).max_val(T::zero()) * df
+            } else {
+                let m = strike / fwd;
+                let price = self.ensure_price_slice(t)?.option_price_ad(m, is_call);
+                price.max_val(T::zero()) * (df * fwd)
+            };
+            if !result.all_lanes_finite() {
+                return Err(ModelsError::CalibrationFailed(
+                    "Invalid Andreasen-Huge option price",
+                ));
             }
-
-            Ok(norm_price * T::from_f64(df * cached.fwd))
+            Ok(result)
         })
     }
 
@@ -1506,14 +1538,20 @@ impl AndreasenHugeCalibration {
                 ));
             }
             let cached = self.ensure_local_vol_slice(t);
+            if !cached.fwd.is_finite() || cached.fwd <= 0. {
+                return Err(ModelsError::InvalidInput("Invalid Andreasen-Huge forward"));
+            }
             let n = self.mesher.grid_points.len();
             let k_lo = T::from_f64(self.mesher.grid_points[1]);
             let k_hi = T::from_f64(self.mesher.grid_points[n - 2]);
-            let k = (strike / T::from_f64(cached.fwd))
-                .ln()
-                .max_val(k_lo)
-                .min_val(k_hi);
-            Ok(cached.interp.eval_ad(k))
+            let k = (strike / cached.fwd).ln().max_val(k_lo).min_val(k_hi);
+            let lv = cached.interp.eval_ad(k);
+            if !lv.all_lanes_finite() || lv.val() < 0. {
+                return Err(ModelsError::CalibrationFailed(
+                    "Invalid Andreasen-Huge local volatility",
+                ));
+            }
+            Ok(lv)
         })
     }
 
@@ -1544,7 +1582,13 @@ impl AndreasenHugeCalibration {
                 return Ok(T::zero());
             }
             let vol = self.try_implied_vol_ad(t, strike, eps)?;
-            Ok(vol * vol * T::from_f64(t))
+            let variance = vol * vol * t;
+            if !variance.all_lanes_finite() {
+                return Err(ModelsError::CalibrationFailed(
+                    "Non-finite Andreasen-Huge variance",
+                ));
+            }
+            Ok(variance)
         })
     }
 
@@ -1564,35 +1608,12 @@ impl AndreasenHugeCalibration {
             let df = self.discount_factor(t);
             let is_call = fwd <= strike.val();
             let npv = self.try_option_price_ad(t, strike, is_call)?;
-            let undisc = (npv / T::from_f64(df)).max_val(T::zero());
-            let intrinsic = if is_call {
-                (fwd - strike.val()).max(0.0)
-            } else {
-                (strike.val() - fwd).max(0.0)
-            };
-            if undisc.val() <= intrinsic + 1e-15 * fwd {
-                let lv = self.try_local_vol_ad(t, strike)?;
-                return Ok(lv);
+            let premium = npv / (df * fwd);
+            if premium.val() == 0. {
+                return Ok(T::zero());
             }
-            let iv0 = ql_vol::implied_black_vol(fwd, strike.val(), t, undisc.val(), is_call)
-                .map_err(|_| {
-                    ModelsError::CalibrationFailed("Black implied vol inversion failed")
-                })?;
-            let f_t = T::from_f64(fwd);
-            let t_t = T::from_f64(t);
-            let (_, _, _, vega_t, _, _, _, volga_t) =
-                ql_vol::black76_greeks(f_t, strike, T::from_f64(iv0), t_t, T::one(), is_call);
-            if vega_t.val() > 1e-14 {
-                let iv = ql_ad::ift_lift_1d(
-                    iv0,
-                    |v| ql_vol::black76_undiscounted(f_t, strike, v, t_t, is_call) - undisc,
-                    vega_t,
-                    volga_t.val(),
-                );
-                Ok(iv)
-            } else {
-                Ok(T::from_f64(iv0))
-            }
+            ql_vol::implied_black_vol(T::one(), strike / fwd, T::from_f64(t), premium, is_call)
+                .map_err(|_| ModelsError::CalibrationFailed("Black implied vol inversion failed"))
         })
     }
 

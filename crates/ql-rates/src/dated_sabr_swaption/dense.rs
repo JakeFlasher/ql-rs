@@ -1,10 +1,11 @@
 //! Generate a union ATM/smile grid, keeping the original sparse quotations intact.
 use super::{
     DatedSabrSection, DatedSabrSwaptionCube, SabrCubeError, SabrCubeFit, SabrCubeGuess,
-    SabrFitQuality, fit,
+    SabrFitQuality, fit, shift,
 };
 use crate::swaption_grid::{SwaptionGrid, tenor_length};
 use crate::{DatedSwapIndexMarket, DatedSwaptionSmile, DatedSwaptionSmileCube};
+use ql_math::scaled_math::mul_ratio;
 use ql_time::Period;
 use ql_vol::OptionletModel;
 
@@ -20,13 +21,6 @@ struct Corner<'a> {
     raw: DatedSwaptionSmile<'a>,
     atm: f64,
     fitted: Option<(DatedSabrSection, SabrFitQuality)>,
-}
-
-fn shift(model: OptionletModel) -> f64 {
-    match model {
-        OptionletModel::Normal => 0.,
-        OptionletModel::ShiftedLognormal { shift } => shift,
-    }
 }
 
 impl DatedSabrSwaptionCube {
@@ -134,34 +128,49 @@ impl DatedSabrSwaptionCube {
             }
             let f = market.market_forward(date, grid.tenors[j], short, long)?;
             let target = atm.quote_at_time(t, l, f, true)?;
-            let disp = shift(target.model);
-            if f + disp <= 0. {
+            let displaced = f + shift(target.model);
+            if !displaced.is_finite() || displaced <= 0. {
                 return Err(SabrCubeError::InvalidInput);
             }
             let cell = sparse.cell(t, l, true);
             let mut vols = Vec::with_capacity(offsets.len());
             for &offset in offsets {
-                let k = (f + offset).max(cfg.cutoff_shifted_strike - disp);
+                let k = displaced + offset;
+                if k < cfg.cutoff_shifted_strike {
+                    // This mark is excluded by the fit. Do not query another
+                    // smile at a strike which cannot affect the solution.
+                    vols.push(target.volatility);
+                    continue;
+                }
                 let mut spread = 0.;
                 for (a, b, w) in cell.corners() {
                     if w == 0. {
                         continue;
                     }
                     let s = &corners[a][b];
-                    let local = s.raw.atm_forward;
-                    let sh = shift(s.raw.model);
-                    let k_at_corner = match target.model {
-                        OptionletModel::Normal => local + (k - f),
-                        OptionletModel::ShiftedLognormal { .. } => {
-                            (local + sh) * ((k + disp) / (f + disp)) - sh
-                        }
+                    let local = s.raw.atm_forward + shift(s.raw.model);
+                    // Equal displaced ratios imply equal relative offsets.
+                    // Map the offset separately so small wings survive a large shift.
+                    let map = |x| match target.model {
+                        OptionletModel::Normal => x,
+                        OptionletModel::ShiftedLognormal { .. } => mul_ratio(x, local, displaced),
                     };
-                    let vol = if let Some((smile, _)) = s.fitted {
-                        smile.quote(k_at_corner.max(1e-5 - sh))?.volatility
+                    let delta = map(offset);
+                    let wing = if let Some((smile, _)) = s.fitted {
+                        let strike = match target.model {
+                            OptionletModel::Normal => local + delta,
+                            OptionletModel::ShiftedLognormal { .. } => map(k),
+                        };
+                        let (strike, gap) = if strike < 1e-5 {
+                            (1e-5, local - 1e-5)
+                        } else {
+                            (strike, -delta)
+                        };
+                        smile.displaced_quote(strike, gap)?.volatility - s.atm
                     } else {
-                        s.raw.quote(k_at_corner)?.volatility
+                        market.node_spread(a, b, delta)
                     };
-                    spread = w.mul_add(vol - s.atm, spread);
+                    spread = w.mul_add(wing, spread);
                 }
                 let vol = target.volatility + spread;
                 if !vol.is_finite() || vol <= 0. {

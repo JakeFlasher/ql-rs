@@ -210,6 +210,14 @@ fn jacobi_nodes_remain_symmetric_just_above_the_parameter_limit() {
 
 #[test]
 fn impossible_integration_grids_fail_before_sampling() {
+    for rule in [
+        gauss_hermite(usize::MAX, 0.),
+        ql_math::probabilist_gauss_hermite(usize::MAX),
+        gauss_laguerre(usize::MAX, 0.),
+        gauss_jacobi(usize::MAX, 0., 0.),
+    ] {
+        assert_eq!(rule, Err(MathError::MaxIterations));
+    }
     for (steps, end) in [(usize::MAX, 1.0), (3, f64::from_bits(2))] {
         assert_eq!(
             fractional_adams(0.5, |_, _| unreachable!(), 0.0, end, steps),
@@ -229,6 +237,28 @@ fn impossible_integration_grids_fail_before_sampling() {
             Err(MathError::MaxIterations)
         );
     }
+}
+
+#[test]
+fn jacobi_matrix_first_row_recovers_the_first_three_moments() {
+    use ql_math::golub_welsch_tridiagonal as solve;
+    // The top-left entry of J^k equals the weighted sum of its eigenvalues^k.
+    let (nodes, row) = solve(vec![2., 4., 1.], vec![1., 0.25]).unwrap();
+    assert!(nodes.windows(2).all(|p| p[0] < p[1]));
+    for (power, moment) in [1., 2., 5., 16.].into_iter().enumerate() {
+        let value = nodes
+            .iter()
+            .zip(&row)
+            .map(|(x, z)| z * z * x.powi(power as i32))
+            .sum();
+        assert_close(value, moment, 3e-14, "spectral moment");
+    }
+    assert_eq!(solve(vec![1.], vec![0.]), Err(MathError::NotBracketed));
+    assert_eq!(solve(vec![1., 2.], vec![]), Err(MathError::NotBracketed));
+    assert_eq!(
+        solve(vec![f64::NAN], vec![]),
+        Err(MathError::NonFiniteEvaluation)
+    );
 }
 
 #[test]
@@ -451,6 +481,44 @@ fn rk45_requires_time_progress_and_scales_error_by_the_actual_step() {
 }
 
 #[test]
+fn fractional_weights_preserve_earlier_linear_segments_at_small_orders() {
+    let c = Dual2::<1>::from_value;
+    let x = Dual2::variable(1., 0);
+    for order in [1e-20, 1e-90, 1e-250] {
+        let peak = x * x / order;
+        // The ramp on [0,1] contributes integral (1-t)/(2-t) dt in
+        // the scaled limit. The middle hat adds another unit segment.
+        let a = 1. - 2_f64.ln();
+        let b = 2. * 2_f64.ln();
+        for (samples, expected) in [([peak, c(0.), c(0.)], a), ([c(0.), peak, c(0.)], b)] {
+            let trajectory =
+                fractional_adams(order, |t, _| samples[t as usize], c(0.), 2., 2).unwrap();
+            let integral = riemann_liouville_integral(&samples, order, 1.).unwrap();
+            for value in [integral, trajectory[2]] {
+                assert_close(value.val, expected, 2e-14, "ramp");
+                assert_close(value.d1[0], 2. * expected, 4e-14, "ramp delta");
+                assert_close(value.d2[0][0], 2. * expected, 4e-14, "ramp gamma");
+            }
+        }
+    }
+}
+
+#[test]
+fn fractional_integrals_keep_finite_results_when_powers_and_gamma_overflow() {
+    // I^m 1(t) = t^m / m!, including when each factor overflows separately.
+    let x = Dual2::<1>::variable(1., 0);
+    for (m, steps) in [(170, 1), (250, 4), (500, 32)] {
+        let expected = (1..=m).fold(1., |p, j| p * (100. / j as f64));
+        let value =
+            riemann_liouville_integral(&vec![x * x; steps + 1], m as f64, 100. / steps as f64)
+                .unwrap();
+        assert_close(value.val / expected, 1., 1e-12, "large order");
+        assert_close(value.d1[0] / expected, 2., 2e-12, "large order delta");
+        assert_close(value.d2[0][0] / expected, 2., 2e-12, "large order gamma");
+    }
+}
+
+#[test]
 fn adaptive_runge_kutta_and_fractional_adams_match_analytical_and_quantlib() {
     let cfg = AdaptiveRungeKuttaConfig {
         eps: 1e-12,
@@ -528,6 +596,160 @@ fn adaptive_runge_kutta_and_fractional_adams_match_analytical_and_quantlib() {
 }
 
 #[test]
+fn tanh_sinh_keeps_the_only_sample_on_adjacent_endpoints() {
+    let tick = f64::from_bits(1);
+    for (a, b, scale) in [
+        (0., tick, 1e100),
+        (tick, 0., f64::MAX),
+        (1., 1_f64.next_up(), 1. / f64::EPSILON),
+        (1e308, 1e308_f64.next_down(), 1e-292),
+    ] {
+        let value = Dual2::<1>::variable(1., 0) * scale;
+        let mut calls = 0;
+        let actual = tanh_sinh_integrate(
+            |x| {
+                calls += 1;
+                assert_eq!(x, a.midpoint(b));
+                value
+            },
+            a,
+            b,
+            1e-12,
+            9,
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(actual.into_parts(), (value * (b - a)).into_parts());
+    }
+    let never = |_| -> f64 { panic!("no callback on empty or invalid input") };
+    assert_eq!(tanh_sinh_integrate(never, 0., 0., 1e-12, 1), Ok(0.));
+    assert_eq!(
+        tanh_sinh_integrate(never, 0., tick, 0., 1),
+        Err(MathError::NotBracketed)
+    );
+    assert_eq!(
+        tanh_sinh_integrate(never, 0., tick, 1e-12, 0),
+        Err(MathError::MaxIterations)
+    );
+    assert_eq!(
+        tanh_sinh_integrate(|_| f64::NAN, 0., tick, 1e-12, 1),
+        Err(MathError::NonFiniteEvaluation)
+    );
+
+    // With an interior point, h times the half-width can round to
+    // zero long before the normalized estimates have converged.
+    let narrow = tanh_sinh_integrate(|_| 1e100, 0., 2. * tick, 1e-12, 9);
+    assert!(narrow == Err(MathError::MaxIterations) || narrow == Ok(2. * tick * 1e100));
+}
+
+#[test]
+fn double_exponential_normalizes_large_samples_without_repeating_the_callback() {
+    let c = Dual2::<1>::from_value;
+    for kind in 0..3 {
+        let run = |factor: f64| {
+            let mut visits = Vec::new();
+            let x = Dual2::variable(1., 0);
+            let mut f = |u: f64| {
+                visits.push(u);
+                let shape = match kind {
+                    0 => u.sqrt(),
+                    1 => (2. * u - 1.).powi(2),
+                    _ => (-u).exp(),
+                };
+                x * c(shape * factor)
+            };
+            let value = if kind == 2 {
+                exp_sinh_integrate(&mut f, 0., 1e-12, 9)
+            } else {
+                tanh_sinh_integrate(&mut f, 0., 1., 1e-12, 9)
+            };
+            (value.unwrap() / factor, visits)
+        };
+        let (_, baseline) = run(1.);
+        let (large, visits) = run(2_f64.powi(1023));
+        assert_eq!(baseline, visits);
+        let expected = [2. / 3., 1. / 3., 1.][kind];
+        assert_close(large.val, expected, 1e-12, "large sample");
+        assert_close(large.d1[0], expected, 1e-12, "large sample tangent");
+    }
+}
+
+#[test]
+fn double_exponential_controls_the_error_when_absolute_mass_overflows() {
+    let expected = (1. - 240_f64.cos()) / 30.;
+    let scale = 1e308;
+    let y = tanh_sinh_integrate(|x| scale * (30. * x).sin(), 0., 8., 1e-12, 9).unwrap();
+    assert_close(y / scale, expected, 2e-12, "oscillatory large samples");
+}
+
+#[test]
+fn weighted_integrals_apply_the_interval_before_rounding_cash_and_risk() {
+    let rule = gauss_jacobi(16, 0., 0.).unwrap();
+    for (cash, width) in [
+        (1e308, 0.5),
+        (1e-320, 1e308),
+        (f64::from_bits(1), 1e308),
+        (1e100, f64::from_bits(1)),
+    ] {
+        let expected = cash * width;
+        let fixed = rule.integrate_interval(|_| cash, 0., width);
+        assert_close(fixed / expected, 1., 1e-13, "fixed mesh");
+        let adaptive = tanh_sinh_integrate(|_| cash, 0., width, 1e-12, 9).unwrap();
+        assert_close(adaptive / expected, 1., 1e-12, "adaptive mesh");
+        if width * 0.5 > 0. {
+            let history = riemann_liouville_integral(&[cash; 3], 1., width * 0.5).unwrap();
+            assert_close(history / expected, 1., 1e-13, "fractional integral");
+        }
+    }
+    let x = Dual2::<1>::variable(0., 0);
+    let y = (x + x * x * 0.5) * 1e308 + 1.;
+    for width in [1., 0.25, 1e-290] {
+        for value in [
+            rule.integrate_interval(|_| y, 0., width),
+            tanh_sinh_integrate(|_| y, 0., width, 1e-12, 9).unwrap(),
+            riemann_liouville_integral(&[y; 3], 1., width / 2.).unwrap(),
+        ] {
+            assert_close(value.val / width, 1., 1e-12, "value");
+            for d in [value.d1[0], value.d2[0][0]] {
+                assert_close(d / (width * 1e308), 1., 1e-12, "scaled sensitivity");
+            }
+        }
+    }
+    let integral = exp_sinh_integrate(|u| y * (-u).exp(), 0., 1e-12, 9).unwrap();
+    for d in [integral.d1[0], integral.d2[0][0]] {
+        assert_close(d / 1e308, 1., 1e-12, "half-line sensitivity");
+    }
+}
+
+#[test]
+fn adaptive_cash_and_sensitivity_units_are_independent() {
+    let seed = Dual2::<1>::variable(0., 0);
+    for level in [0., 1e-300, 1., 1e250] {
+        let p = (seed + 0.5 * seed * seed) * 1e308 + level;
+        for value in [
+            tanh_sinh_integrate(|_| p, 0., 1., 1e-12, 9).unwrap(),
+            exp_sinh_integrate(|x| p * (-x).exp(), 0., 1e-12, 9).unwrap(),
+        ] {
+            assert!((value.val - level).abs() <= 1e-11 * level, "{value:?}");
+            for d in [value.d1[0], value.d2[0][0]] {
+                assert_close(d / 1e308, 1., 1e-11, "normalized integral");
+            }
+        }
+    }
+}
+
+#[test]
+fn fixed_legendre_mesh_resolves_oscillatory_risk_at_zero_primal() {
+    let rule = gauss_jacobi(64, 0., 0.).unwrap();
+    let p = Dual2::<1>::variable(0., 0);
+    let value = rule.integrate_interval(|x| (p + p * p) * (100. * x).sin(), 0., 1.);
+    let first = (1. - 100_f64.cos()) / 100.;
+    assert_eq!(value.val, 0.);
+    assert_close(value.d1[0], first, 1e-14, "oscillatory delta");
+    assert_close(value.d2[0][0], 2. * first, 2e-14, "oscillatory gamma");
+}
+
+#[test]
 fn double_exponential_scale_invariance_and_gauss_lobatto_min_budget() {
     // tanh_sinh_integrate preserves linearity at 1e-25 scale with endpoint singularity.
     let scale = 1e-25_f64;
@@ -589,4 +811,193 @@ fn double_exponential_scale_invariance_and_gauss_lobatto_min_budget() {
     .expect("root panel should converge within max_evals = 15");
     assert_close(gl, 1.0 / 3.0, 1e-14, "gauss-lobatto max_evals=15");
     assert!(eval_count <= 15, "used {eval_count} > 15 evaluations");
+}
+#[test]
+fn rejected_kronrod_panels_and_lobatto_error_samples_leave_no_trial_recording() {
+    use ql_ad::TapeScope;
+    let guard = TapeScope::guard_with_hessian();
+    let p = TapeScope::with_active(|tx| {
+        let p = tx.input(2.);
+        tx.set_mark();
+        p
+    });
+    let mut calls = 0;
+    let report = ql_math::gauss_kronrod_integrate_report(
+        |x| {
+            calls += 1;
+            if calls == 16 {
+                // Both children replace the original 15-point panel.
+                assert_eq!(TapeScope::with_active(|tx| (tx.len(), tx.mark())), (1, 1));
+            }
+            let y = p * p;
+            if calls == 1 {
+                TapeScope::set_mark();
+            }
+            y * if x < 0.5 { 2. } else { 3. }
+        },
+        0.,
+        1.,
+        1e-12,
+        45,
+    )
+    .unwrap();
+    assert_eq!((calls, report.evaluations), (45, 45));
+    let mut samples = 0;
+    let lobatto = gauss_lobatto_integrate(
+        |_| {
+            samples += 1;
+            let y = p * p;
+            if samples == 8 {
+                TapeScope::set_mark();
+            }
+            y
+        },
+        0.,
+        1.,
+        1e-12,
+        15,
+    )
+    .unwrap();
+    assert_eq!(samples, 13);
+    let mut tape = guard.stop().unwrap();
+    assert_eq!(tape.mark(), 1);
+    for (out, expected) in [(report.value, 10.), (lobatto, 4.)] {
+        let (price, g, h) = tape.value_grad_and_hessian(&out, &[p]);
+        assert_close(price, expected, 1e-13, "price");
+        assert_close(g[0], expected, 1e-13, "gradient");
+        assert_close(h[0][0], expected * 0.5, 1e-13, "Hessian");
+    }
+    tape.clear();
+}
+
+#[test]
+fn cash_karp_retries_keep_only_the_accepted_path_on_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let guard = TapeScope::guard_with_hessian();
+    let p = TapeScope::with_active(|tx| {
+        let p = tx.input(1.);
+        tx.set_mark();
+        p
+    });
+    let mut calls = 0;
+    let mut trial_start = 0;
+    let mut retried = false;
+    let out = adaptive_runge_kutta_1d(
+        |x, y| {
+            calls += 1;
+            if calls == 2 {
+                trial_start = TapeScope::with_active(|tx| tx.len());
+                TapeScope::set_mark();
+            } else if calls == 7 {
+                assert!(x < 0.2);
+                assert_eq!(
+                    TapeScope::with_active(|tx| (tx.len(), tx.mark())),
+                    (trial_start, 1)
+                );
+                retried = true;
+            }
+            p * y
+        },
+        TapeVar::one(),
+        0.,
+        1.,
+        &AdaptiveRungeKuttaConfig {
+            h1: 1.,
+            eps: 1e-10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(retried);
+    let mut tape = guard.stop().unwrap();
+    let (price, g, h) = tape.value_grad_and_hessian(&out, &[p]);
+    for value in [price, g[0], h[0][0]] {
+        assert_close(value, std::f64::consts::E, 2e-8, "exp(p)");
+    }
+    tape.clear();
+}
+
+#[test]
+fn finite_panel_integrals_survive_large_and_subnormal_cash_units() {
+    let tiny = f64::from_bits(1);
+    for (height, seed, width) in [
+        (1e308, 1e308, 0.5),
+        (tiny, tiny, 1e308),
+        (1e300, 1e300, 1e-300),
+        (0., 1e300, 0.5),
+        (tiny, 1e300, 0.5),
+        (1., 1e308, 0.5),
+        (1., tiny, 1e308),
+    ] {
+        let c = Dual2::<1> {
+            val: height,
+            d1: [seed],
+            d2: [[seed]],
+        };
+        let tol = (height * width * 1e-12).max(1e-30);
+        for result in [
+            gauss_kronrod_integrate(|_| c, 0., width, tol, 100),
+            gauss_lobatto_integrate(|_| c, 0., width, tol, 100),
+        ] {
+            let x = result.unwrap();
+            for (lane, scale) in [(x.val, height), (x.d1[0], seed), (x.d2[0][0], seed)] {
+                let expected = scale * width;
+                if expected == 0. {
+                    assert_eq!(lane, 0.);
+                } else {
+                    assert_close(lane / expected, 1., 2e-14, "constant panel");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn jacobi_blocks_keep_separate_scales_and_resolve_small_roots() {
+    use ql_math::golub_welsch_tridiagonal as solve;
+    // Each connected pair has eigenvalues a ± b and equal weights.
+    let tiny = f64::from_bits(1);
+    let (nodes, row) = solve(vec![1e308, 1e308, 0., 0.], vec![2e307, 0., tiny]).unwrap();
+    assert_eq!(&nodes[..2], &[-tiny, tiny]);
+    assert_eq!(&row[..2], &[0., 0.]);
+    for (i, ratio) in [(2, 0.8), (3, 1.2)] {
+        assert_close(nodes[i] / 1e308, ratio, 5e-16, "eigenvalue");
+        assert_close(row[i].powi(2), 0.5, 5e-16, "first row");
+    }
+    let (_, row) = solve(vec![0., 0.], vec![tiny]).unwrap();
+    assert_close(row[0].powi(2) + row[1].powi(2), 1., 5e-16, "mass");
+    let (nodes, _) = solve(vec![1., 1.], vec![1.]).unwrap();
+    assert_eq!(nodes, [0., 2.]);
+    let (nodes, _) = solve(vec![1., 1.], vec![1f64.next_down()]).unwrap();
+    assert_eq!(nodes[0], f64::EPSILON / 2.);
+    // The small root is det(J) / lambda_max, even when b is tiny.
+    let (nodes, row) = solve(vec![0., 1.], vec![1e-17]).unwrap();
+    assert_close(nodes[0] / -1e-34, 1., 4e-16, "determinant");
+    assert_eq!(row[1].abs(), 1e-17);
+    let (nodes, _) = solve(vec![0., 2., 3.], vec![1e-17, 1e-17]).unwrap();
+    assert_close(nodes[0] / -5e-35, 1., 5e-16, "retained coupling");
+    assert_eq!(
+        solve(vec![f64::MAX; 2], vec![f64::MAX]),
+        Err(MathError::NonFiniteEvaluation)
+    );
+}
+
+#[test]
+fn jacobi_ql_preserves_a_three_node_rule_at_extreme_scales() {
+    use ql_math::golub_welsch_tridiagonal as solve;
+    for b in [1e-310, 2e-200, 1., 1e308] {
+        let (nodes, row) = solve(vec![0.; 3], vec![b, b]).unwrap();
+        for (i, x) in [-std::f64::consts::SQRT_2, 0., std::f64::consts::SQRT_2]
+            .into_iter()
+            .enumerate()
+        {
+            assert_close(nodes[i] / b, x, 4e-14, "scaled eigenvalue");
+            assert_close(
+                row[i].powi(2),
+                if i == 1 { 0.5 } else { 0.25 },
+                2e-15,
+                "weight",
+            );
+        }
+    }
 }

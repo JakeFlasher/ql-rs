@@ -4,6 +4,105 @@ use ql_ad::*;
 use ql_vol::*;
 
 #[test]
+fn implied_volatility_keeps_put_call_parity_in_the_price_jet() {
+    // Independent 90-digit inversion of the OTM premium and reciprocal vega.
+    // The full ITM premium is exactly three binary64 steps above intrinsic.
+    let c = Dual2::<1>::from_value;
+    for (black, k, expected, slope) in [
+        (true, 99., 0.0013444596497705477, 34_333_454_953.317_65),
+        (false, 90., 1.3326759295344907, 4_223_533_775_479.194),
+    ] {
+        let intrinsic = 100.0_f64 - k;
+        let premium = 3. * (intrinsic.next_up() - intrinsic);
+        for (f, k, call) in [(100., k, true), (k, 100., false)] {
+            let invert = |price, side| {
+                let p = Dual2::variable(price, 0);
+                if black {
+                    implied_black_vol(c(f), c(k), c(1.), p, side)
+                } else {
+                    implied_normal_vol(c(f), c(k), c(1.), p, side)
+                }
+                .unwrap()
+            };
+            let itm = invert(intrinsic + premium, call);
+            let otm = invert(premium, !call);
+            assert!((itm.val / expected - 1.).abs() < 1e-10, "{itm:?}");
+            assert!((itm.d1[0] / slope - 1.).abs() < 1e-9, "{itm:?}");
+            assert!((itm.d2[0][0] / otm.d2[0][0] - 1.).abs() < 1e-9);
+            assert!((itm.val / otm.val - 1.).abs() < 1e-10);
+        }
+    }
+}
+
+#[test]
+fn bergomi_forward_variance_starts_at_spot_and_integrates_to_term_variance() {
+    let c = Dual2::<2>::from_value;
+    for kappa in [0., 1e-12, 1.2] {
+        for t in [0., 1., 3.] {
+            let spec = BergomiForwardVarianceSpec {
+                spot_variance: c(0.04),
+                long_run_variance: c(0.01),
+                mean_reversion: Dual2::variable(kappa, 1),
+                vol_of_vol: c(0.5),
+                correlation: c(-0.7),
+                expiry: Dual2::variable(t, 0),
+            };
+            let result = evaluate_bergomi_forward_variance(&spec);
+            let f = 0.01 + 0.03 * (-kappa * t).exp();
+            let integral = if kappa == 0. {
+                0.04 * t
+            } else {
+                0.01 * t - 0.03 * (-kappa * t).exp_m1() / kappa
+            };
+            assert_close(result.forward_variance.val, f, 1e-14, "forward variance");
+            assert_close(
+                result.forward_volatility.val,
+                f.sqrt(),
+                1e-14,
+                "forward volatility",
+            );
+            assert_close(result.term_variance.val, integral, 1e-14, "term variance");
+            assert_close(
+                result.skew_loading.val,
+                -0.35 / (1. + kappa * t),
+                1e-14,
+                "separate skew loading",
+            );
+            assert_close(result.term_variance.d1[0], f, 1e-14, "term slope");
+            assert_close(
+                result.term_variance.d2[0][1],
+                result.forward_variance.d1[1],
+                1e-13,
+                "mixed slope",
+            );
+            if kappa == 0. {
+                assert_close(
+                    result.term_variance.d1[1],
+                    -0.015 * t * t,
+                    1e-13,
+                    "zero reversion",
+                );
+            }
+        }
+    }
+    let mut zero = BergomiForwardVarianceSpec {
+        spot_variance: 0.,
+        long_run_variance: 0.,
+        mean_reversion: 0.,
+        vol_of_vol: 0.,
+        correlation: 0.,
+        expiry: 1.,
+    };
+    assert_eq!(
+        evaluate_bergomi_forward_variance(&zero).forward_volatility,
+        0.
+    );
+    assert!(zero.validate().is_ok());
+    zero.correlation = 1.1;
+    assert!(zero.validate().is_err());
+}
+
+#[test]
 fn implied_vol_first_and_second_derivatives_match_fd() {
     let f0 = 100.0;
     let k0 = 100.0;
@@ -45,6 +144,51 @@ fn svi_and_sabr_sensitivities_match_fd() {
 }
 
 #[test]
+fn lognormal_sabr_keeps_displaced_gaps_and_consistent_units() {
+    let shifted = AdSabrSmile::new(1e16, 1., 1e-16, 1., -0.35, 0.4);
+    for (gap, expected) in [(1., 1.0996086072728993), (-1., 0.9655173118924518)] {
+        assert_close(
+            shifted.vol_with_difference(1e16, gap) * 1e16,
+            expected,
+            2e-15,
+            "pre-shift difference",
+        );
+    }
+    // At beta=1/2, scaling spot and strike by x and alpha by sqrt(x)
+    // leaves the volatility and proportional alpha response unchanged.
+    for f in [1., 1e-220, 1e240] {
+        let alpha = 0.2 * f64::sqrt(f);
+        let sm = AdSabrSmile::new(f, 1., alpha, 0.5, -0.55, 0.45);
+        let v = sm.vol(f);
+        let [da, _, dr, dn] = sabr_quote_sensitivities(&sm, f);
+        assert_close(v, 0.20068942708333334, 3e-15, "ATM volatility");
+        assert_close(da * alpha, 0.19961859375, 3e-15, "ATM scale");
+        assert_close(dr, 0.00781875, 3e-15, "ATM rho");
+        assert_close(dn, 0.00544375, 3e-15, "ATM nu");
+    }
+}
+
+#[test]
+fn sabr_near_unit_correlation_prices_and_calibrates_the_same_smile() {
+    // Independent 128-digit asinh representation of the HKLW formula.
+    let c = Dual2::<1>::from_value;
+    let rho = Dual2::variable(1_f64.next_down(), 0);
+    let sm = AdSabrSmile::new(c(1.), c(1.), c(0.2), c(1.), rho, c(0.4));
+    let k = c(0.6065306600158987);
+    let v = sm.vol(k);
+    let dr = sabr_quote_sensitivities(&sm, k)[2];
+    for (a, e) in [
+        (v.val, 0.010868060223404008),
+        (v.d1[0], -2.4489651018264185e12),
+        (dr.val, -2.4489651018264185e12),
+        (v.d2[0][0], -2.0166695416200447e28),
+        (dr.d1[0], -2.0166695416200447e28),
+    ] {
+        assert!((a / e - 1.).abs() < 5e-8, "{a} vs {e}");
+    }
+}
+
+#[test]
 fn calibrated_smile_quote_vegas_and_svi_density_are_finite() {
     let quotes = (0..5)
         .map(|i| SmileStrikeQuote {
@@ -59,6 +203,168 @@ fn calibrated_smile_quote_vegas_and_svi_density_are_finite() {
     let svi = AdSviSmile::new(0.024, 1.0, 0.02, 0.1, -0.2, 0.0, 0.2);
     assert!(svi_risk_neutral_density(&svi, 0.024).is_finite());
     assert!(svi.is_butterfly_arbitrage_free(&[-1.0, 0.0, 1.0]));
+}
+
+#[test]
+fn raw_svi_requires_a_nonnegative_minimum_variance() {
+    let make = |a| AdSviSmile::try_new(100., 1., a, 0.2, -0.6, 0., 0.1);
+    // The global minimum is a + 0.016, away from the ATM strike.
+    assert!(matches!(make(-0.018), Err(VolError::InvalidInput)));
+    assert!(make(-0.015).is_ok());
+}
+
+#[test]
+fn svi_butterfly_check_requires_a_vanishing_call_at_the_right_wing() {
+    // At right slope two, d+ tends to zero and the call tends to half the forward.
+    let right = AdSviSmile::new(1., 1., 3., 1.5, 1. / 3., 0., 0.2);
+    let grid = [-600., -1., 0., 1., 600.];
+    assert!(
+        grid.iter()
+            .all(|&k: &f64| svi_durrleman_g(&right, k.exp()) > 0.)
+    );
+    assert!(!right.is_butterfly_arbitrage_free(&grid));
+}
+
+#[test]
+fn svi_butterfly_check_uses_the_log_grid_without_recording_trial_nodes() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    let _guard = TapeScope::guard();
+    let c = TapeVar::from_f64;
+    let a = TapeScope::with_active(|t| t.input(0.02));
+    let smile = AdSviSmile::new(c(1.), c(1.), a, c(0.1), c(-0.2), c(0.), c(0.2));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(smile.is_butterfly_arbitrage_free(&[-1., 0., 1.]));
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+    assert!(smile.is_butterfly_arbitrage_free(&[-900., 900.]));
+}
+
+#[test]
+fn tiny_flat_svi_density_matches_black() {
+    let flat = AdSviSmile::new(100., 1., 1e-18, 0., 0., 0., 0.1);
+    let density = svi_risk_neutral_density(&flat, 100.);
+    let expected = 1. / (100. * 1e-9 * std::f64::consts::TAU.sqrt());
+    assert!(
+        (density / expected - 1.).abs() < 1e-14,
+        "{density} vs {expected}"
+    );
+}
+
+#[test]
+fn smile_calibration_needs_distinct_positive_weight_strikes() {
+    let sabr = AdSabrSmile::new(100., 1., 0.2, 1., -0.2, 0.4);
+    let svi = AdSviSmile::new(100., 1., 0.02, 0.12, -0.35, 0.05, 0.25);
+    for duplicate in [false, true] {
+        let quotes = |vol: &dyn Fn(f64) -> f64| {
+            (0..5)
+                .map(|i| {
+                    let strike = if duplicate {
+                        100.
+                    } else {
+                        80. + i as f64 * 10.
+                    };
+                    SmileStrikeQuote {
+                        strike,
+                        market_vol: vol(strike),
+                        weight: if duplicate || i < 2 { 1. } else { 0. },
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            CalibratedSabrSmile::calibrate(
+                100.,
+                1.,
+                1.,
+                (sabr.alpha, sabr.rho, sabr.nu),
+                &quotes(&|k| sabr.vol(k)),
+            )
+            .is_err()
+        );
+        assert!(
+            CalibratedSviSmile::calibrate(
+                100.,
+                1.,
+                (svi.a, svi.b, svi.rho, svi.m, svi.sigma),
+                &quotes(&|k| svi.vol(k)),
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn sabr_common_weight_scale_leaves_the_fit_and_quote_risk_unchanged() {
+    let planted = AdSabrSmile::new(100., 1., 0.2, 1., -0.2, 0.4);
+    let fit = |weight| {
+        let quotes = [80., 90., 100., 110., 120.].map(|strike| SmileStrikeQuote {
+            strike,
+            market_vol: planted.vol(strike),
+            weight,
+        });
+        CalibratedSabrSmile::calibrate(100., 1., 1., (0.25, 0., 0.5), &quotes).unwrap()
+    };
+    let base = fit(1.);
+    let tiny = fit(1e-40);
+    assert!((base.smile.vol(98.) - planted.vol(98.)).abs() < 1e-12);
+    assert_eq!(base.smile, tiny.smile);
+    assert_eq!(base.vol_and_quote_vega(98.), tiny.vol_and_quote_vega(98.));
+    assert_eq!(tiny.quotes[0].weight, 1e-40);
+}
+
+#[test]
+fn svi_small_weights_still_reprice_an_arbitrage_free_smile() {
+    let planted = AdSviSmile::new(100., 1., 0.02, 0.12, -0.35, 0.05, 0.25);
+    let quotes = [70., 85., 100., 118., 140.].map(|strike| SmileStrikeQuote {
+        strike,
+        market_vol: planted.vol(strike),
+        weight: 1e-40,
+    });
+    let initial = (0.025, 0.1, -0.25, 0.02, 0.2);
+    let fit = CalibratedSviSmile::calibrate(100., 1., initial, &quotes).unwrap();
+    // The optimizer uses |sigma|, so the reflected seed must fit the same smile.
+    let mut mirrored = initial;
+    mirrored.4 = -mirrored.4;
+    let reflected = CalibratedSviSmile::calibrate(100., 1., mirrored, &quotes).unwrap();
+    for (i, q) in quotes.iter().enumerate() {
+        let (vol, vega) = fit.vol_and_quote_vega(q.strike);
+        assert_close(vol, q.market_vol, 1e-12, "SVI pillar");
+        assert_close(vega[i], 1., 1e-10, "SVI pillar vega");
+        let (vol, vega) = reflected.vol_and_quote_vega(q.strike);
+        assert_close(vol, q.market_vol, 1e-12, "reflected SVI pillar");
+        assert_close(vega[i], 1., 1e-10, "reflected SVI pillar vega");
+    }
+    // The disabled strike underflows when divided by the forward.
+    let mut masked = quotes.to_vec();
+    masked.insert(
+        1,
+        SmileStrikeQuote {
+            strike: f64::from_bits(1),
+            market_vol: 0.2,
+            weight: 0.,
+        },
+    );
+    let fit = CalibratedSviSmile::calibrate(100., 1., initial, &masked).unwrap();
+    let (price, vegas) = fit.vol_and_quote_vega(92.);
+    assert_close(price, planted.vol(92.), 1e-12, "SVI off pillar");
+    assert_eq!(vegas.len(), masked.len());
+    assert_eq!(vegas[1], 0.);
+}
+
+#[test]
+fn smile_calibrations_reject_unresolved_risk_on_numerical_bounds() {
+    let sabr = AdSabrSmile::new(100., 1., 0.2, 1., -0.2, 1e-8);
+    let quotes = [80., 90., 100., 110., 120.].map(|strike| SmileStrikeQuote {
+        strike,
+        market_vol: sabr.vol(strike),
+        weight: 1.,
+    });
+    assert!(CalibratedSabrSmile::calibrate(100., 1., 1., (0.2, -0.2, 1e-8), &quotes).is_err());
+    let svi = AdSviSmile::new(100., 1., 0.04, 1e-8, -0.2, 0., 0.1);
+    let quotes = quotes.map(|q| SmileStrikeQuote {
+        market_vol: svi.vol(q.strike),
+        ..q
+    });
+    assert!(CalibratedSviSmile::calibrate(100., 1., (0.04, 1e-8, -0.2, 0., 0.1), &quotes).is_err());
 }
 
 #[test]
@@ -110,6 +416,77 @@ fn realized_estimators_are_zero_for_constant_bars() {
 }
 
 #[test]
+fn realized_log_returns_and_annualization_retain_their_units() {
+    let tiny = f64::from_bits(1);
+    // Independent 120-digit values of sqrt(days) log(high/low).
+    for (low, high, days, width) in [
+        (tiny, f64::MAX, 252., 23085.07103702199),
+        (1., 10., f64::MAX, 3.0872618669213175e154),
+        (1., 1.02, tiny, 4.401646308537552e-164),
+        (1.75, 1.75_f64.next_up(), 1., 1.2688263138573217e-16),
+    ] {
+        let closes = [low, high, low];
+        let bars = [OhlcBar {
+            open: low,
+            high,
+            low,
+            close: low,
+        }; 3];
+        let check = |x: f64, expected| assert_close(x / width, expected, 2e-15, "annualized");
+        let sample = realized_vol_close_to_close(&closes, days).unwrap();
+        check(sample, 2_f64.sqrt());
+        assert_eq!(
+            rolling_vol_close_to_close(&closes, 2, days).unwrap(),
+            [sample]
+        );
+        for x in realized_vol_ewma_series(&closes, days, 0.94).unwrap() {
+            check(x, 1.);
+        }
+        check(
+            realized_vol_parkinson(&bars, days).unwrap(),
+            0.5 / std::f64::consts::LN_2.sqrt(),
+        );
+        check(
+            realized_vol_garman_klass(&bars, days).unwrap(),
+            1. / 2_f64.sqrt(),
+        );
+        check(
+            realized_vol_yang_zhang(&bars, days).unwrap(),
+            (1_f64 - 0.34 / 3.34).sqrt(),
+        );
+    }
+
+    // A one-tick range above the close contributes to Rogers–Satchell
+    // even when H/O and C/O have the same rounded logarithm.
+    let bars = [OhlcBar {
+        open: 1.,
+        low: 1.,
+        high: 1e200_f64.next_up(),
+        close: 1e200,
+    }; 4];
+    let yz = realized_vol_yang_zhang(&bars, 1.).unwrap();
+    assert_close(yz / 2.634773216902114e-7, 1., 1e-14, "range");
+}
+
+#[test]
+fn realized_constant_return_and_ewma_decay_limits() {
+    let prices: Vec<_> = (0..100).map(|i| 2_f64.powi(i)).collect();
+    assert_eq!(realized_vol_close_to_close(&prices, 252.).unwrap(), 0.);
+    assert!(
+        rolling_vol_close_to_close(&prices, 63, 252.)
+            .unwrap()
+            .iter()
+            .all(|v| *v == 0.)
+    );
+    let ewma = realized_vol_ewma_series(&[1., 2., 2., 2., 2., 2.], 1e300, 1e-140).unwrap();
+    let mut expected = std::f64::consts::LN_2 * 1e150;
+    for value in ewma {
+        assert_close(value / expected, 1., 1e-14, "flat closes");
+        expected *= 1e-70;
+    }
+}
+
+#[test]
 fn realized_yang_zhang_captures_overnight_gap() {
     let bars = vec![
         OhlcBar {
@@ -152,10 +529,12 @@ fn realized_rejects_bad_envelopes_and_aligns_rolling_windows() {
     let rolling = rolling_vol_close_to_close(&prices, 2, 252.0).unwrap();
     assert_eq!(rolling.len(), 3);
     assert!((rolling[0] - realized_vol_close_to_close(&prices[..3], 252.0).unwrap()).abs() < 1e-14);
-    assert!(matches!(
-        realized_vol_ewma_series(&prices, 252.0, 1.0),
-        Err(RealizedVolError::InvalidDecayLambda)
-    ));
+    for decay in [0., 1.] {
+        assert!(matches!(
+            realized_vol_ewma_series(&prices, 252.0, decay),
+            Err(RealizedVolError::InvalidDecayLambda)
+        ));
+    }
 }
 
 #[test]
@@ -237,6 +616,29 @@ fn realized_overnight_and_rolling_boundaries() {
 }
 
 #[test]
+fn rolling_ohlc_estimators_match_their_windows_and_previous_closes() {
+    let bars = [100., 110., 104., 106., 99.].map(|open| OhlcBar {
+        open,
+        high: open + 3.,
+        low: open - 2.,
+        close: open + 1.,
+    });
+    let p = rolling_vol_parkinson(&bars, 3, 252.).unwrap();
+    let gk = rolling_vol_garman_klass(&bars, 3, 252.).unwrap();
+    let yz = rolling_vol_yang_zhang(&bars, 3, 252.).unwrap();
+    for (i, window) in bars.windows(3).enumerate() {
+        assert_eq!(p[i], realized_vol_parkinson(window, 252.).unwrap());
+        assert_eq!(gk[i], realized_vol_garman_klass(window, 252.).unwrap());
+        let expected = if i == 0 {
+            realized_vol_yang_zhang(window, 252.)
+        } else {
+            realized_vol_yang_zhang_with_previous_close(window, bars[i - 1].close, 252.)
+        };
+        assert_eq!(yz[i], expected.unwrap());
+    }
+}
+
+#[test]
 fn close_return_validation_order_and_rolling_windows() {
     use RealizedVolError::*;
     use ql_vol::*;
@@ -290,29 +692,17 @@ fn close_return_validation_order_and_rolling_windows() {
         realized_vol_close_to_close(&[f64::NAN; 2], 252.0),
         Err(InsufficientObservations)
     );
-    for p in [
-        [f64::MIN_POSITIVE, f64::MAX, 1.0],
-        [f64::MAX, f64::from_bits(1), 1.0],
+    // Two returns give s = |r₂ − r₁| / √2. These high-precision
+    // references remain finite when a price ratio or annual variance overflows.
+    for (p, days, expected) in [
+        ([f64::MIN_POSITIVE, f64::MAX, 1.], 1., 1504.69625022422),
+        ([f64::MAX, f64::from_bits(1), 1.], 1., 1554.6894155411158),
+        ([1., 100., 1.], f64::MAX, 8.732095205594817e154),
     ] {
-        assert_eq!(
-            realized_vol_close_to_close(&p, 1.0),
-            Err(NonPositiveOrNonFinitePrice)
-        );
-        assert_eq!(
-            rolling_vol_close_to_close(&p, 2, 1.0),
-            Err(NonPositiveOrNonFinitePrice)
-        );
+        let value = realized_vol_close_to_close(&p, days).unwrap();
+        assert_close(value / expected, 1., 2e-15, "finite log returns");
+        assert_eq!(rolling_vol_close_to_close(&p, 2, days).unwrap(), [value]);
     }
-    // The scalar boundary rejects final overflow; the rolling API returns it.
-    let p = [1.0, 100.0, 1.0];
-    assert_eq!(
-        realized_vol_close_to_close(&p, f64::MAX),
-        Err(NonPositiveOrNonFinitePrice)
-    );
-    assert_eq!(
-        rolling_vol_close_to_close(&p, 2, f64::MAX).unwrap(),
-        vec![f64::INFINITY]
-    );
     struct Observed<'a> {
         value: f64,
         calls: &'a std::cell::RefCell<Vec<f64>>,
@@ -874,6 +1264,71 @@ fn normal_sabr_exact_cev_chord_and_normal_boundary() {
 }
 
 #[test]
+fn normal_sabr_wide_and_disparate_levels_preserve_the_cev_integral() {
+    // At beta=1 the chord is the reciprocal logarithmic mean. At beta=1/2
+    // it is the reciprocal arithmetic mean of the square roots.
+    for (f, k) in [
+        (1e-120_f64, 1.),
+        (1., 1e-120),
+        (1e-200, 1e200),
+        (1e200, 1e-200),
+    ] {
+        for (beta, mean) in [
+            (1., (f - k) / (f.ln() - k.ln())),
+            (0.5, (f.sqrt() + k.sqrt()) * 0.5),
+        ] {
+            let v = try_normal_sabr_vol(f, k, 0., 0.2, beta, -0.3, 0.).unwrap();
+            assert!((v / mean - 0.2).abs() < 5e-14);
+        }
+    }
+
+    // Change the unit of F and K and, consistently, the CEV scale.
+    let c = Dual2::<2>::from_value;
+    for x in [1e-220_f64, 1., 1e240] {
+        let v = try_normal_sabr_vol(
+            Dual2::variable(x, 0),
+            c(x),
+            c(1.),
+            Dual2::variable(0.2 * x.sqrt(), 1),
+            c(0.5),
+            c(-0.55),
+            c(0.45),
+        )
+        .unwrap();
+        for (a, e) in [
+            (v.val / x, 0.20035609375),
+            (v.d1[0], 0.17449373144531252),
+            (v.d2[0][0] * x, 0.15982361719970702),
+            (v.d2[0][1] * x.sqrt(), 0.2478666015625),
+            (v.d2[1][1], -0.099375),
+        ] {
+            assert!((a - e).abs() < 5e-12, "{x:e}: {a} vs {e}");
+        }
+    }
+}
+
+#[test]
+fn normal_sabr_low_alpha_retains_atm_mixed_risk() {
+    // At beta=1 the second derivative in F and alpha has a regular
+    // limit, although separate derivatives of the z/chi factor diverge.
+    let c = Dual2::<3>::from_value;
+    for a in [1e-18, 1e-105, 1e-170] {
+        let v = normal_sabr_vol(
+            Dual2::variable(1., 0),
+            Dual2::variable(1., 1),
+            c(1.),
+            Dual2::variable(a, 2),
+            c(1.),
+            c(-0.35),
+            c(0.4),
+        );
+        assert_close(v.d2[0][2], 0.5029916666666666, 2e-14, "F/alpha");
+        assert_close(v.d2[1][2], 0.5078916666666666, 2e-14, "K/alpha");
+        assert_close(v.d2[0][0] * a, 0.04400712111111112, 2e-14, "F/F");
+    }
+}
+
+#[test]
 fn normal_sabr_atm_zero_nu_mixed_hessian_is_smooth() {
     use ql_vol::sabr::normal_sabr_vol;
     // 140-digit CEV-integral oracle at F=K=.04, alpha=.01, nu=0.
@@ -991,6 +1446,52 @@ fn free_boundary_sabr_density_uses_exact_strike_jet() {
         scalar.risk_neutral_density
     );
     assert!((dual.risk_neutral_density.d[0] - fd).abs() < 2e-6 * (1.0 + fd.abs()));
+}
+
+#[test]
+fn free_boundary_sabr_keeps_out_of_the_money_puts_and_deltas() {
+    let c = Dual2::<1>::from_value;
+    let p = FreeBoundarySabrParams {
+        forward: c(100.),
+        expiry: c(1.),
+        alpha: c(5.),
+        beta: c(0.),
+        rho: c(0.),
+        nu: c(0.),
+    };
+    // At beta=nu=0 both tails reduce to the same Bachelier premium.
+    for (strike, is_call) in [(50., false), (150., true)] {
+        let r = evaluate_free_boundary_sabr(&p, Dual2::variable(strike, 0), c(1.));
+        let otm = if is_call { r.call_price } else { r.put_price };
+        assert!((otm.val / 3.737_280_127_294_664e-24 - 1.).abs() < 5e-14);
+        assert!((otm.d1[0].abs() / 7.619_853_024_160_527e-24 - 1.).abs() < 5e-14);
+        assert!((otm.d2[0][0] / r.risk_neutral_density.val - 1.).abs() < 5e-14);
+    }
+}
+
+#[test]
+fn bartlett_sabr_scales_normal_put_call_tails_before_rounding() {
+    use ql_vol::normal_sabr::*;
+    let g = try_evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks(
+        &HaganBartlettNormalSabrGreeksSpec {
+            forward_rate_f: 0.,
+            strike_rate_k: 39.,
+            sabr_alpha: 1.,
+            sabr_beta: 0.,
+            sabr_rho: 0.,
+            sabr_nu: 0.,
+            option_expiry_t: 1.,
+            ois_discount_factor_df: 1e100,
+        },
+    )
+    .unwrap();
+    for (actual, expected) in [
+        (g.bachelier_call_option_price, 1.370_795_690_407_386e-234),
+        (g.bachelier_flat_smile_delta, 5.353_119_112_150_945_5e-233),
+        (g.bachelier_normal_vega, 2.089_087_249_429_276e-231),
+    ] {
+        assert!((actual / expected - 1.).abs() < 5e-13);
+    }
 }
 
 #[test]
@@ -1375,6 +1876,71 @@ fn heston_log_return_cumulants_forward_reverse_mixed_jets() {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn calibrated_smiles_recover_nested_model_risk_at_and_between_quotes() {
+    type J = Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let x = J::variable(Dual2::variable(0., 0));
+    // Opposite errors at one strike produce a nonzero least-squares
+    // residual without changing the model that minimizes the loss.
+    for least_squares in [false, true] {
+        let inputs = |strikes: &[f64], model: &dyn Fn(J) -> J| {
+            let mut rows: Vec<_> = strikes.iter().map(|&k| (k, model(c(k)))).collect();
+            if least_squares {
+                let (k, v) = rows[1];
+                rows[1].1 -= c(0.001);
+                rows.push((k, v + 0.001));
+            }
+            rows.into_iter()
+                .map(|(strike, v)| {
+                    (
+                        SmileStrikeQuote {
+                            strike,
+                            market_vol: v.val(),
+                            weight: 1.,
+                        },
+                        v,
+                    )
+                })
+                .unzip::<_, _, Vec<_>, Vec<_>>()
+        };
+
+        let sabr = AdSabrSmile::new(c(100.), c(1.), c(0.85), c(0.7), c(-0.25), c(0.45) + x);
+        let (quotes, q_sabr) = inputs(&[85., 100., 118.], &|k| sabr.vol(k));
+        let fit_sabr =
+            CalibratedSabrSmile::calibrate(100., 1., 0.7, (0.85, -0.25, 0.45), &quotes).unwrap();
+
+        let svi = AdSviSmile::new(
+            c(100.),
+            c(1.),
+            c(0.02) + x,
+            c(0.12),
+            c(-0.35),
+            c(0.05),
+            c(0.25),
+        );
+        let (quotes, q_svi) = inputs(&[70., 85., 100., 118., 140.], &|k| svi.vol(k));
+        let fit_svi =
+            CalibratedSviSmile::calibrate(100., 1., (0.02, 0.12, -0.35, 0.05, 0.25), &quotes)
+                .unwrap();
+        for rmse in [fit_sabr.rmse, fit_svi.rmse] {
+            assert_eq!(rmse > 1e-5, least_squares);
+        }
+        for k in [c(92.), c(85.) + x * 3.] {
+            for (fit, target) in [
+                (fit_sabr.implied_vol_ad(k, &q_sabr), sabr.vol(k)),
+                (fit_svi.implied_vol_ad(k, &q_svi), svi.vol(k)),
+            ] {
+                let (actual, expected) = (fit.dv.d2[0][0], target.dv.d2[0][0]);
+                assert!(
+                    (actual - expected).abs() < 1e-8 * (1. + expected.abs()),
+                    "{fit:?} vs {target:?}"
+                );
             }
         }
     }
@@ -1855,6 +2421,112 @@ fn gamma_real_reflection_handles_half_integers_and_negative_poles() {
     }
 }
 
+fn bg_smile<T: Real>(hurst: T, lambda: T) -> BourgeyGatheralBergomiGuyonSmileSpec<T> {
+    BourgeyGatheralBergomiGuyonSmileSpec {
+        forward_price: T::from_f64(100.),
+        strike_price: T::from_f64(108.),
+        maturity: T::one(),
+        initial_instantaneous_vol: T::from_f64(0.2),
+        vol_of_vol_eta: T::from_f64(0.5),
+        spot_vol_corr_rho: T::from_f64(-0.7),
+        hurst_exponent: hurst,
+        mean_reversion_lambda: lambda,
+    }
+}
+
+#[test]
+fn bergomi_tempered_kernel_gives_consistent_smile_and_ssr() {
+    let mut spec = bg_smile(0.1, 1.);
+    let r = evaluate_bourgey_gatheral_bergomi_guyon_expansion(&spec);
+    // Direct 54-digit integration of the fractional kernel and its primitive.
+    // Expand sqrt(total variance / T) through order two in eta.
+    for (got, expected) in [
+        (r.spot_variance_functional_c_x_xi, -0.001590761376881183),
+        (
+            r.variance_autocorr_functional_c_xi_xi,
+            0.0001438577431142496,
+        ),
+        (r.cross_derivative_functional_c_mu, 0.00006379018196215018),
+        (r.atm_implied_vol_second_order, 0.1947597309468323),
+        (r.atm_skew_st, -0.09840115486780313),
+        (r.atm_curvature_kt, 0.015187661903369336),
+        (r.strike_implied_vol, 0.18723165389400512),
+        (r.first_order_ssr, 1.4129544234779328),
+        (r.second_order_ssr, 1.4048217132131698),
+    ] {
+        assert_close(got / expected, 1., 2e-13, "tempered fractional kernel");
+    }
+    spec.maturity = 0.45;
+    for (x, implied, ssr) in [
+        (0., 0.1814623440318791, 1.5909540793738206),
+        (2.4, 0.1890003310491245, 1.2560169302618756),
+    ] {
+        spec.mean_reversion_lambda = x / spec.maturity;
+        let r = evaluate_bourgey_gatheral_bergomi_guyon_expansion(&spec);
+        assert_close(r.strike_implied_vol, implied, 2e-14, "finite expiry");
+        assert_close(r.second_order_ssr, ssr, 2e-14, "second-order SSR");
+        assert_close(
+            r.total_variance_w,
+            spec.maturity * r.atm_implied_vol_second_order.powi(2),
+            1e-16,
+            "ATM variance",
+        );
+    }
+}
+
+#[test]
+fn bergomi_unusable_atm_quote_keeps_the_variance_identity() {
+    let mut s = bg_smile(0.1, 1.);
+    s.maturity = 0.45;
+    s.strike_price = s.forward_price;
+    s.spot_vol_corr_rho = 0.;
+    s.vol_of_vol_eta = 100.;
+    let r = evaluate_bourgey_gatheral_bergomi_guyon_expansion(&s);
+    assert_eq!(r.atm_implied_vol_second_order, 1e-6);
+    assert_eq!(r.strike_implied_vol, r.atm_implied_vol_second_order);
+    assert_eq!(
+        r.total_variance_w,
+        s.maturity * r.strike_implied_vol.powi(2)
+    );
+    s.vol_of_vol_eta = f64::NAN;
+    let r = evaluate_bourgey_gatheral_bergomi_guyon_expansion(&s);
+    assert!(r.strike_implied_vol.is_nan() && r.total_variance_w.is_nan());
+}
+
+#[test]
+fn bergomi_ssr_and_its_risk_have_regular_zero_tempering_and_leverage_limits() {
+    type J = Jet1<Dual2<2>>;
+    // Differentiate (a+1) 1F1(a,a+1,-x) / 1F1(a,a+2,-x), a=H+1/2.
+    for (x, dx3, dhdx2) in [
+        (0., -0.03463220597257129, 0.06111026821085993),
+        (1e-14, -0.03463220597257129, 0.06111026821085993),
+        (2.4, -0.01683671554691599, 0.05216966764457755),
+    ] {
+        let h = J::constant(Dual2::variable(0.1, 1));
+        let lambda = J::variable(Dual2::variable(x, 0));
+        let r = evaluate_bourgey_gatheral_bergomi_guyon_expansion(&bg_smile(h, lambda));
+        assert_close(r.first_order_ssr.dv.d2[0][0], dx3, 5e-13, "lambda cubed");
+        assert_close(
+            r.first_order_ssr.dv.d2[1][0],
+            dhdx2,
+            5e-13,
+            "mixed H and lambda",
+        );
+    }
+    for h in [0.005, 0.1, 0.5] {
+        let mut spec = bg_smile(h, 0.);
+        spec.spot_vol_corr_rho = 0.;
+        let r = evaluate_bourgey_gatheral_bergomi_guyon_expansion(&spec);
+        assert!(r.atm_implied_vol_second_order < 0.2);
+        assert_eq!(r.atm_skew_st, 0.);
+        assert_close(r.second_order_ssr, h + 1.5, 1e-14, "zero leverage");
+        spec.vol_of_vol_eta = 0.;
+        spec.initial_instantaneous_vol = 1e-9;
+        let r = evaluate_bourgey_gatheral_bergomi_guyon_expansion(&spec);
+        assert_eq!(r.strike_implied_vol, spec.initial_instantaneous_vol);
+    }
+}
+
 #[test]
 fn try_heston_log_return_cumulants_rolls_back_tape_on_overflow() {
     use ql_ad::{TapeScope, TapeVar};
@@ -1877,4 +2549,105 @@ fn try_heston_log_return_cumulants_rolls_back_tape_on_overflow() {
     );
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
+}
+
+#[test]
+fn raw_svi_scales_curvature_before_squaring_widths() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    for width in [1e-160, 1e-200, 1e160, 1e200] {
+        let terms = raw_svi_terms(0., 0.02, 0.2, 0., 0., width);
+        let curvature = 0.2 / width;
+        assert!((terms.wpp / curvature - 1.).abs() < 5e-15, "{terms:?}");
+        let smile = AdSviSmile::new(c(1.), c(1.), c(0.02), c(0.2), c(0.), c(0.), c(width));
+        let w = smile.total_variance(D::variable(1., 0));
+        assert_eq!(w.val, 0.02 + 0.2 * width);
+        assert_eq!(w.d1, [0.]);
+        assert!(
+            (w.d2[0][0] / curvature - 1.).abs() < 5e-15,
+            "{width:e} {w:?}"
+        );
+        let ds = svi_quote_sensitivities(&smile, c(1.));
+        assert_eq!(ds.map(|d| d.val), [1., width, 0., 0., 0.2]);
+    }
+    let rho = 1_f64.next_down();
+    assert!(matches!(
+        AdSviSmile::try_new(1., 1., -1e301, 1e308, rho, 0., 4.),
+        Err(VolError::InvalidInput)
+    ));
+}
+
+#[test]
+fn raw_svi_keeps_cancelling_wings_and_values_near_the_minimum() {
+    let eps = 1. - 1_f64.next_down();
+    let sigma = 1e-8;
+    for sign in [-1., 1.] {
+        let v = raw_svi_terms(sign, 0., 0.25, sign * (eps - 1.), 0., sigma);
+        let q = sigma.hypot(1.);
+        let gap = sigma * sigma / (q + 1.);
+        for (x, y) in [
+            (v.w, 0.25 * (eps + gap)),
+            (v.wp, sign * 0.25 * (eps - gap / q)),
+        ] {
+            assert!((x / y - 1.).abs() < 2e-15, "{x:e} {y:e}");
+        }
+    }
+    // Here a+b*sigma=0 exactly. At k=0 the minimum is attained.
+    let x = raw_svi_terms(1e-12, -0.03125, 0.25, 0., 0., 0.125);
+    assert!((x.w / 1e-24 - 1.).abs() < 1e-15, "{x:?}");
+}
+
+#[test]
+fn raw_svi_uses_log_moneyness_for_adjacent_and_widely_separated_quotes() {
+    let f = 1e100_f64;
+    let k = f.next_up();
+    let delta = ((k - f) / f).ln_1p();
+    let s = AdSviSmile::new(f, 1., 0., 0.1, 0.5, 0., delta);
+    let expected = 0.1 * (0.5 + 2_f64.sqrt()) * delta;
+    assert!((s.total_variance(k) / expected - 1.).abs() < 2e-15);
+    let f = 1e200_f64;
+    let k = 1e-200_f64;
+    let s = AdSviSmile::new(f, 1., 0.01, 0.2, 0.25, 0., 0.25);
+    let d = k.ln() - f.ln();
+    let expected = 0.01 + 0.2 * (0.25 * d + d.hypot(0.25));
+    assert!((s.total_variance(k) / expected - 1.).abs() < 2e-15);
+    assert!(svi_durrleman_g(&s, k).is_finite());
+}
+
+#[test]
+fn raw_svi_density_applies_strike_units_before_rounding_the_tail() {
+    // At k=7.98, annual vol 20%, d- is -40. The log-density per
+    // strike is still well inside the representable range.
+    let f = 1e-300;
+    let k = f * 7.98_f64.exp();
+    let flat = AdSviSmile::new(f, 1., 0.04, 0., 0., 0., 0.1);
+    let pdf = svi_risk_neutral_density(&flat, k);
+    let p = (-400_f64).exp();
+    let expected = p / k * p / (0.2 * std::f64::consts::TAU.sqrt());
+    assert!((pdf / expected - 1.).abs() < 3e-13, "{pdf} vs {expected}");
+}
+
+#[test]
+fn raw_svi_derivative_and_curvature_match_the_reported_slope_and_width() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let k = D::variable(-0.01, 0);
+    let slice = raw_svi_terms(k, c(0.01), c(0.2), c(0.), c(0.), c(1e-30));
+    assert_eq!(slice.w.d1[0], slice.wp.val);
+    assert_eq!(slice.w.d2[0][0], slice.wpp.val);
+    assert_eq!(slice.wp.d1[0], slice.wpp.val);
+    assert_eq!(slice.wp.d2[0][0], slice.wpp.d1[0]);
+    assert!((slice.wpp.val / 2e-55 - 1.).abs() < 1e-14);
+    // At a very wide, nearly flat slice, g' retains both terms
+    // of (k w')' even though w' rounds to zero before scaling.
+    let width = 1e164;
+    let k = D::variable(0., 0) * width + 1.;
+    let slice = raw_svi_terms(k, c(0.01), c(1e-200), c(0.), c(0.), c(width));
+    assert_eq!(slice.wp.val, 0.);
+    assert!((slice.g.d1[0] / -2e-198 - 1.).abs() < 1e-14);
+    // Differentiate the normalized wing at fixed width and level.
+    let k = D::variable(0., 0) * 1e40 + 1e40;
+    let wing = raw_svi_terms(k, c(0.01), c(0.2), c(-0.9), c(0.), c(1e-30));
+    assert!((wing.g.d1[0] / -2.45e-41 - 1.).abs() < 1e-14);
+    assert!((wing.g.d2[0][0] / 4.9e-41 - 1.).abs() < 1e-14);
 }

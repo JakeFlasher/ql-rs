@@ -8,115 +8,17 @@
 //!   calendar-spread arbitrage diagnostics following Carr & Madan (2005) and ORE.
 
 use crate::bachelier::{bachelier_price, lift_bachelier_otm_vol};
-use crate::black::{black76_undiscounted, lift_black_otm_vol};
+use crate::black::{black76_with_difference, implied_black_with_difference};
 use ql_ad::{Real, TapeScope};
-use ql_math::solve_tridiagonal;
+use ql_math::ou_moments::{decay_ratio, log_ratio as ln1prel};
 use thiserror::Error;
 
 const LAWSON_SWAYNE_THETA: f64 = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
 const LAWSON_SWAYNE_C2: f64 = std::f64::consts::SQRT_2 + 1.0;
 const LAWSON_SWAYNE_C1: f64 = -std::f64::consts::SQRT_2;
 const LOG_DOMAIN_CAP: f64 = 25.0;
-const EXP_DRIFT_CLAMP: f64 = 50.0;
 const CARR_MADAN_TOL: f64 = 1e-10;
 
-// ============================================================================
-// Smooth AD-Safe Elementary Helper Functions
-// ============================================================================
-
-/// Computes $(e^x - 1) / x$ smoothly across $x = 0$.
-#[inline]
-fn exprel<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.05 {
-        let mut p = T::one();
-        for k in (2..=17).rev() {
-            p = T::one() + x * p / k as f64;
-        }
-        p
-    } else {
-        x.exp_m1() / x
-    }
-}
-
-/// Computes $\ln(1 + x) / x$ smoothly across $x = 0$ (requires $1 + x > 0$).
-#[inline]
-fn ln1prel<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.05 {
-        let mut p = T::from_f64(-1.0 / 16.0);
-        for k in (1..16).rev() {
-            let c = if k % 2 == 0 { -1.0 } else { 1.0 } / k as f64;
-            p = x * p + c;
-        }
-        p
-    } else {
-        x.ln_1p() / x
-    }
-}
-
-/// Computes $\sinh(x) / x$ smoothly across $x = 0$.
-#[inline]
-fn sinh_over_x<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.05 {
-        let x2 = x * x;
-        let mut p = T::one();
-        for k in (1..=8).rev() {
-            p = T::one() + x2 * p / ((2 * k) as f64 * (2 * k + 1) as f64);
-        }
-        p
-    } else {
-        x.sinh() / x
-    }
-}
-
-/// Computes $(\cosh(x) - 1) / x = 2 \sinh^2(x/2) / x$ smoothly across $x = 0$.
-#[inline]
-fn coshm1_over_x<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.05 {
-        let x2 = x * x;
-        let mut p = T::one();
-        for k in (1..=8).rev() {
-            p = T::one() + x2 * p / ((2 * k + 1) as f64 * (2 * k + 2) as f64);
-        }
-        x * p * 0.5
-    } else {
-        let s = (x * 0.5).sinh();
-        (s * s * 2.0) / x
-    }
-}
-
-/// Computes $\frac{1}{\zeta}\ln\!\left(\frac{\sqrt{1 + 2\rho\zeta + \zeta^2} + \zeta + \rho}{1 + \rho}\right)$
-/// smoothly across $\zeta = 0$ via $\sum_{n=0}^{16} \frac{P_n(-\rho)}{n + 1}\zeta^n$.
-#[inline]
-fn sabr_z_over_zeta<T: Real>(zeta: T, rho: T) -> T {
-    if zeta.val().abs() <= 0.05 {
-        let nr = -rho;
-        let mut coeffs = [T::one(); 17];
-        let (mut prev, mut curr) = (T::one(), nr);
-        coeffs[1] = nr * 0.5;
-        for (n, slot) in coeffs.iter_mut().enumerate().skip(2) {
-            let next = (nr * curr * (2 * n - 1) as f64 - prev * (n - 1) as f64) / n as f64;
-            *slot = next / (n + 1) as f64;
-            (prev, curr) = (curr, next);
-        }
-        let mut p = coeffs[16];
-        for &c in coeffs[..16].iter().rev() {
-            p = p * zeta + c;
-        }
-        p
-    } else {
-        let num = zeta * (zeta + rho * 2.0);
-        let d = (T::one() + num).sqrt();
-        let dm1 = num / (d + 1.0);
-        let nu_z = if (zeta + rho).val() >= 0.0 {
-            ((dm1 + zeta) / (T::one() + rho)).ln_1p()
-        } else {
-            -((dm1 - zeta) / (T::one() - rho)).ln_1p()
-        };
-        nu_z / zeta
-    }
-}
-
-// ============================================================================
 // Part 1: Kienitz–Lawson–Swayne Shifted-SABR PDE Density
 // ============================================================================
 
@@ -158,7 +60,9 @@ impl<T: Real> KlsSabrParams<T> {
                 "all KLS SABR parameters and derivative lanes must be finite",
             ));
         }
-        if self.forward.val() + self.shift.val() <= 0.0 {
+        if !(self.forward.val() + self.shift.val()).is_finite()
+            || self.forward.val() + self.shift.val() <= 0.0
+        {
             return Err(KlsSabrError::InvalidInput(
                 "shifted forward (forward + shift) must be strictly positive",
             ));
@@ -205,6 +109,8 @@ impl KlsSabrGridConfig {
     pub fn validate(&self) -> Result<(), KlsSabrError> {
         if self.z_steps < 5
             || self.t_steps == 0
+            || self.z_steps.checked_mul(self.t_steps).is_none()
+            || std::alloc::Layout::array::<f64>(self.z_steps).is_err()
             || !self.n_std_dev.is_finite()
             || self.n_std_dev <= 0.0
         {
@@ -229,13 +135,7 @@ fn y_of_f_raw<T: Real>(params: &KlsSabrParams<T>, f: T) -> T {
         }
         return -f0_s.pow(omb) / omb;
     }
-    let r = (f - params.forward) / f0_s;
-    let u = if r.val().abs() <= 0.5 {
-        r.ln_1p()
-    } else {
-        (f_s / f0_s).ln()
-    };
-    f0_s.pow(omb) * u * exprel(omb * u)
+    (f - params.forward) * crate::sabr::inverse_cev_chord(f_s, f0_s, params.beta)
 }
 
 #[inline]
@@ -246,7 +146,12 @@ fn f_of_y_raw<T: Real>(params: &KlsSabrParams<T>, y: T) -> T {
     if a.val() <= -1.0 {
         return -params.shift;
     }
-    f0_s * (v * ln1prel(a)).exp() - params.shift
+    let u = v * ln1prel(a);
+    if u.val().abs() < 0.5 {
+        params.forward + f0_s * u.exp_m1()
+    } else {
+        f0_s * u.exp() - params.shift
+    }
 }
 
 #[inline]
@@ -255,13 +160,20 @@ fn z_of_y_raw<T: Real>(params: &KlsSabrParams<T>, y: T) -> T {
         return y;
     }
     let y_over_alpha = y / params.alpha;
-    y_over_alpha * sabr_z_over_zeta(params.nu * y_over_alpha, params.rho)
+    y_over_alpha / crate::sabr::normal_sabr_z_over_chi(params.nu * y_over_alpha, -params.rho)
 }
 
 #[inline]
 fn y_of_z_raw<T: Real>(params: &KlsSabrParams<T>, z: T) -> T {
     let w = params.nu * z;
-    params.alpha * z * (sinh_over_x(w) + params.rho * coshm1_over_x(w))
+    // Factor out (1-exp(-|w|))/|w| so sinh and cosh never cancel
+    // when the correlation approaches the opposite endpoint.
+    let (u, rho) = if w.val() < 0. {
+        (-w, -params.rho)
+    } else {
+        (w, params.rho)
+    };
+    params.alpha * z * decay_ratio(u) * (T::one() + (T::one() + rho) * u.exp_m1() * 0.5)
 }
 
 #[inline]
@@ -270,14 +182,142 @@ fn gamma_of_f_raw<T: Real>(params: &KlsSabrParams<T>, f: T, f0_s: T, f0_s_pow_bm
     let u = if r.val().abs() <= 0.5 {
         r.ln_1p()
     } else {
-        ((f + params.shift) / f0_s).ln()
+        ql_math::scaled_math::log_ratio(f + params.shift, f0_s)
     };
     let u_over_r = if r.val().abs() <= 0.05 {
         ln1prel(r)
     } else {
         u / r
     };
-    params.beta * f0_s_pow_bm1 * u_over_r * exprel(params.beta * u)
+    params.beta * f0_s_pow_bm1 * u_over_r * decay_ratio(-params.beta * u)
+}
+
+// The two grids use the same Hagan diffusion. Each node represents a
+// probability mass with two outgoing rates and a common drift exponent.
+pub(super) struct SabrNode<T> {
+    left: T,
+    right: T,
+    drift: T,
+}
+
+impl<T: Real> KlsSabrParams<T> {
+    pub(super) fn node(
+        &self,
+        f: T,
+        y: Option<T>,
+        width: T,
+        dl: T,
+        dr: T,
+    ) -> Result<SabrNode<T>, &'static str> {
+        let shifted = self.forward + self.shift;
+        let y = y.unwrap_or_else(|| y_of_f_raw(self, f));
+        let g = gamma_of_f_raw(self, f, shifted, shifted.pow(self.beta - T::one()));
+        // Form rates in mesh units before squaring. This keeps a change
+        // of numeraire scale out of the variance and mesh-width products.
+        let power = (f + self.shift).pow(self.beta);
+        let a = self.alpha * power;
+        let z = (self.rho * self.alpha + self.nu * y) * power;
+        let common = (a / width) * (T::one() - self.rho) * (T::one() + self.rho);
+        let independent = z / width;
+        let rate = |h: T| (common * (a / h) + independent * (z / h)) * 0.5;
+        let (left, right) = (rate(dl), rate(dr));
+        let drift = self.rho * self.nu * self.alpha * g * self.expiry;
+        if ![left, right, drift].iter().all(Real::all_lanes_finite)
+            || left.val() <= 0.
+            || right.val() <= 0.
+        {
+            return Err("invalid SABR diffusion or mesh spacing");
+        }
+        Ok(SabrNode { left, right, drift })
+    }
+}
+
+// Solve for cell masses on either grid. At the two ends the outgoing flux
+// is absorbed at the boundary, with the same weights as the interior solve.
+pub(super) fn advance_sabr<T: Real>(
+    nodes: &[SabrNode<T>],
+    initial: usize,
+    expiry: T,
+    steps: usize,
+    drift_cap: f64,
+) -> Result<(Vec<T>, T, T), &'static str> {
+    let n = nodes.len();
+    let mut q = vec![T::zero(); n];
+    q[initial] = T::one();
+    let mut stage = vec![T::zero(); n];
+    let mut next = vec![T::zero(); n];
+    let mut weights = vec![(T::zero(), T::zero()); n];
+    let mut solve = |dt: T, fraction: f64, rhs: &[T], out: &mut [T]| {
+        // Thomas elimination of a conservative generator. Carry both
+        // r/pivot and 1-r/pivot directly to avoid subtracting stiff rates.
+        let (mut eliminated, mut remaining) = (T::zero(), T::one());
+        let mut right = T::zero();
+        for (i, node) in nodes.iter().enumerate() {
+            let exponent = (node.drift * fraction)
+                .max_val(T::from_f64(-drift_cap))
+                .min_val(T::from_f64(drift_cap));
+            let h = dt * exponent.exp();
+            let left = node.left * h;
+            right = node.right * h;
+            let residual = T::one() + left * remaining;
+            let inv = T::one() / (residual + right);
+            out[i] = if i == 0 {
+                rhs[i]
+            } else {
+                rhs[i] + eliminated * out[i - 1]
+            };
+            weights[i] = (left, inv);
+            eliminated = right * inv;
+            remaining = residual * inv;
+        }
+        out[n - 1] *= weights[n - 1].1;
+        for i in (0..n - 1).rev() {
+            out[i] = (out[i] + weights[i + 1].0 * out[i + 1]) * weights[i].1;
+        }
+        (weights[0].0 * out[0], right * out[n - 1])
+    };
+
+    let unit = 1. / (steps as f64 + 1.);
+    let dt = expiry * unit;
+    if !dt.all_lanes_finite() || dt.val() <= 0. {
+        return Err("SABR time step is unrepresentable");
+    }
+    let (mut pl, mut pr) = (T::zero(), T::zero());
+    for i in 1..=4 {
+        let (l, r) = solve(dt * 0.25, unit * (i as f64 * 0.25), &q, &mut next);
+        pl += l;
+        pr += r;
+        std::mem::swap(&mut q, &mut next);
+    }
+    let h = dt * LAWSON_SWAYNE_THETA;
+    for i in 1..=steps {
+        let t = i as f64;
+        // A stiff step may violate positivity under extrapolation. Redo
+        // that step with backward Euler instead of clipping the final law.
+        let trial = TapeScope::rollback_on_err(|| {
+            let (l1, r1) = solve(h, (t + LAWSON_SWAYNE_THETA) * unit, &q, &mut stage);
+            let (l2, r2) = solve(h, (t + 2. * LAWSON_SWAYNE_THETA) * unit, &stage, &mut next);
+            for (p, &p1) in next.iter_mut().zip(&stage) {
+                *p = *p * LAWSON_SWAYNE_C2 + p1 * LAWSON_SWAYNE_C1;
+                if p.val() < 0. {
+                    return Err(());
+                }
+            }
+            Ok((l1 + l2 * LAWSON_SWAYNE_C2, r1 + r2 * LAWSON_SWAYNE_C2))
+        });
+        let (l, r) = trial.unwrap_or_else(|()| solve(dt, (t + 1.) * unit, &q, &mut next));
+        pl += l;
+        pr += r;
+        std::mem::swap(&mut q, &mut next);
+    }
+    if !q
+        .iter()
+        .chain([&pl, &pr])
+        .all(|x| x.all_lanes_finite() && x.val() >= 0.)
+    {
+        return Err("invalid SABR probability");
+    }
+    Ok((q, pl, pr))
 }
 
 /// Kienitz–Lawson–Swayne 1D effective-forward PDE density for shifted SABR.
@@ -300,6 +340,7 @@ pub struct KlsSabrPdeDensity<T: Real = f64> {
     p_left: T,
     p_right: T,
     cdf_edges: Vec<T>,
+    survival_edges: Vec<T>,
     total_prob: T,
     num_forward: T,
 }
@@ -325,26 +366,27 @@ impl<T: Real> KlsSabrPdeDensity<T> {
         params.validate()?;
         config.validate()?;
 
+        if std::alloc::Layout::array::<SabrNode<T>>(config.z_steps).is_err() {
+            return Err(KlsSabrError::InvalidInput("SABR grid size overflow"));
+        }
         let m = config.z_steps - 2;
         let f0_s = params.forward + params.shift;
         let z_sym = params.expiry.sqrt() * config.n_std_dev;
 
         // 1. Construct z-domain respecting F_min >= -s and guarding exponential overflow/underflow.
+        let at_log_bound = |log: f64| {
+            let omb = T::one() - params.beta;
+            let y = f0_s.pow(omb) * log * decay_ratio(-omb * log);
+            z_of_y_raw(&params, y)
+        };
         let z_floor = if params.beta.val() <= 0.95 {
             z_of_y_raw(&params, y_of_f_raw(&params, -params.shift))
         } else {
-            z_of_y_raw(
-                &params,
-                y_of_f_raw(&params, f0_s * (-LOG_DOMAIN_CAP).exp() - params.shift),
-            )
+            at_log_bound(-LOG_DOMAIN_CAP)
         };
         let lower_clamped = z_floor.val() > -z_sym.val();
         let z_min = if lower_clamped { z_floor } else { -z_sym };
-
-        let z_cap = z_of_y_raw(
-            &params,
-            y_of_f_raw(&params, f0_s * LOG_DOMAIN_CAP.exp() - params.shift),
-        );
+        let z_cap = at_log_bound(LOG_DOMAIN_CAP);
         let z_max_init = if z_cap.val() < z_sym.val() {
             z_cap
         } else {
@@ -420,156 +462,75 @@ impl<T: Real> KlsSabrPdeDensity<T> {
             ));
         }
 
-        // Ghost spacings delta[0] = 2(F_0 - F_min), delta[k] = F_k - F_{k-1}, delta[m] = 2(F_max - F_{m-1}).
-        let mut delta = Vec::with_capacity(m + 1);
         let mut cell_edges = Vec::with_capacity(m + 1);
-        delta.push((f_int[0] - f_min) * 2.0);
         cell_edges.push(f_min);
-        for k in 1..m {
-            delta.push(f_int[k] - f_int[k - 1]);
-            cell_edges.push((f_int[k - 1] + f_int[k]) * 0.5);
-        }
-        delta.push((f_max - f_int[m - 1]) * 2.0);
+        cell_edges.extend(f_int.windows(2).map(|p| p[0] + (p[1] - p[0]) * 0.5));
         cell_edges.push(f_max);
 
-        // 3. Spatial diffusion factors C_k^2 / h_k and exponential drift rates rho * nu * alpha * Gamma_k.
-        let alpha2 = params.alpha * params.alpha;
-        let two_rho_alpha_nu = params.rho * params.alpha * params.nu * 2.0;
-        let nu2 = params.nu * params.nu;
-        let f0_s_pow_bm1 = f0_s.pow(params.beta - T::one());
-
-        let mut base_a = Vec::with_capacity(m);
-        let mut drift_rate = Vec::with_capacity(m);
+        let mut nodes = Vec::with_capacity(m);
         for k in 0..m {
-            let yk = y_int[k];
-            let width = (delta[k] + delta[k + 1]) * 0.5;
-            let vol_sq = alpha2 + two_rho_alpha_nu * yk + nu2 * yk * yk;
-            let a_k = (vol_sq * (f_int[k] + params.shift).pow(params.beta * 2.0)) / width;
-            if !a_k.all_lanes_finite() || a_k.val() <= 0.0 {
-                return Err(KlsSabrError::InvalidInput(
-                    "non-positive or non-finite diffusion",
-                ));
+            let f = f_int[k];
+            if !(cell_edges[k].val() < f.val() && f.val() < cell_edges[k + 1].val()) {
+                return Err(KlsSabrError::InvalidInput("SABR cell collapsed"));
             }
-            base_a.push(a_k);
-            let gk = gamma_of_f_raw(&params, f_int[k], f0_s, f0_s_pow_bm1);
-            let total_arg = (params.rho * params.nu * params.alpha * gk * params.expiry)
-                .max_val(T::from_f64(-EXP_DRIFT_CLAMP))
-                .min_val(T::from_f64(EXP_DRIFT_CLAMP));
-            drift_rate.push(total_arg / params.expiry);
+            let width = cell_edges[k + 1] - cell_edges[k];
+            let dl = f - if k == 0 { f_min } else { f_int[k - 1] };
+            let dr = if k + 1 == m { f_max } else { f_int[k + 1] } - f;
+            let mut node = params
+                .node(f, Some(y_int[k]), width, dl, dr)
+                .map_err(KlsSabrError::InvalidInput)?;
+            // KLS limits the full-horizon exponent before stepping.
+            node.drift = node
+                .drift
+                .max_val(T::from_f64(-50.))
+                .min_val(T::from_f64(50.));
+            nodes.push(node);
         }
+        let (q, p_left, p_right) = advance_sabr(&nodes, k0, params.expiry, config.t_steps, 50.)
+            .map_err(KlsSabrError::InvalidInput)?;
 
-        // 4. Time stepping: 4 Rannacher Euler substeps + t_steps two-stage L-stable Lawson–Swayne steps.
-        let dt_main = params.expiry / (config.t_steps as f64 + 1.0);
-        let dt_ran = dt_main * 0.25;
-        let dt_ls1 = dt_main * LAWSON_SWAYNE_THETA;
-        let dt_ls2 = dt_main * (1.0 - 2.0 * LAWSON_SWAYNE_THETA);
-
-        let em_ran: Vec<T> = drift_rate.iter().map(|&r| (r * dt_ran).exp()).collect();
-        let em_ls1: Vec<T> = drift_rate.iter().map(|&r| (r * dt_ls1).exp()).collect();
-        let em_ls2: Vec<T> = drift_rate.iter().map(|&r| (r * dt_ls2).exp()).collect();
-
-        let mut em = vec![T::one(); m];
-        let mut q = vec![T::zero(); m];
-        q[k0] = T::one();
-        let (mut p_left, mut p_right) = (T::zero(), T::zero());
-
-        let mut lower = vec![T::zero(); m - 1];
-        let mut diag = vec![T::one(); m];
-        let mut upper = vec![T::zero(); m - 1];
-        let mut q1 = vec![T::zero(); m];
-        let mut q2 = vec![T::zero(); m];
-        let mut scratch = vec![T::zero(); m];
-
-        let mut solve_stage = |step_dt: T, em_cur: &[T], q_in: &[T], q_out: &mut [T]| -> (T, T) {
-            for k in 0..m {
-                let ak = base_a[k] * em_cur[k];
-                let inv_dl = if k == 0 {
-                    T::one() / delta[0]
-                } else {
-                    T::from_f64(0.5) / delta[k]
-                };
-                let inv_dr = if k == m - 1 {
-                    T::one() / delta[m]
-                } else {
-                    T::from_f64(0.5) / delta[k + 1]
-                };
-                diag[k] = T::one() + step_dt * ak * (inv_dl + inv_dr);
-                if k > 0 {
-                    lower[k - 1] =
-                        -step_dt * (base_a[k - 1] * em_cur[k - 1]) * (T::from_f64(0.5) / delta[k]);
-                }
-                if k + 1 < m {
-                    upper[k] = -step_dt
-                        * (base_a[k + 1] * em_cur[k + 1])
-                        * (T::from_f64(0.5) / delta[k + 1]);
-                }
-            }
-            solve_tridiagonal(&lower, &diag, &upper, q_in, q_out, &mut scratch);
-            (
-                (base_a[0] * em_cur[0] / delta[0]) * q_out[0],
-                (base_a[m - 1] * em_cur[m - 1] / delta[m]) * q_out[m - 1],
-            )
-        };
-
-        for _ in 0..4 {
-            for k in 0..m {
-                em[k] *= em_ran[k];
-            }
-            let (fl, fr) = solve_stage(dt_ran, &em, &q, &mut q1);
-            p_left += dt_ran * fl;
-            p_right += dt_ran * fr;
-            q.copy_from_slice(&q1);
-        }
-
-        for _ in 0..config.t_steps {
-            for k in 0..m {
-                em[k] *= em_ls1[k];
-            }
-            let (fl1, fr1) = solve_stage(dt_ls1, &em, &q, &mut q1);
-            for k in 0..m {
-                em[k] *= em_ls1[k];
-            }
-            let (fl2, fr2) = solve_stage(dt_ls1, &em, &q1, &mut q2);
-            for k in 0..m {
-                q[k] = q2[k] * LAWSON_SWAYNE_C2 + q1[k] * LAWSON_SWAYNE_C1;
-                em[k] *= em_ls2[k];
-            }
-            // Cancellation-free Lawson–Swayne boundary flux accumulation.
-            p_left += dt_ls1 * (fl1 + fl2 * LAWSON_SWAYNE_C2);
-            p_right += dt_ls1 * (fr1 + fr2 * LAWSON_SWAYNE_C2);
-        }
-
-        for qk in &mut q {
-            if qk.val() < 0.0 {
-                *qk = if !qk.has_nonzero_derivative_lanes() || qk.val() < -1e-14 {
-                    T::zero()
-                } else {
-                    qk.max_val(T::zero())
-                };
-            }
-        }
-        p_left = p_left.max_val(T::zero()).min_val(T::one());
-        p_right = p_right.max_val(T::zero()).min_val(T::one());
-
-        // 5. Cumulative probabilities and exact discrete moments.
-        let mut cdf_edges = Vec::with_capacity(m + 1);
+        // Accumulate inwards up to the largest mass, including the two
+        // atoms. Rounding in total mass cannot then erase a small tail.
+        let split = std::iter::once(&p_left)
+            .chain(&q)
+            .chain([&p_right])
+            .enumerate()
+            .max_by(|a, b| a.1.val().total_cmp(&b.1.val()))
+            .unwrap()
+            .0;
+        let mut cdf_edges = Vec::with_capacity(split);
         let mut cum = p_left;
-        cdf_edges.push(cum);
         let mut num_forward = f_min * p_left + f_max * p_right;
         for k in 0..m {
+            if k < split {
+                cdf_edges.push(cum);
+            }
             cum += q[k];
-            cdf_edges.push(cum);
             num_forward += f_int[k] * q[k];
         }
         let total_prob = cum + p_right;
+        let mut survival_edges = Vec::with_capacity(m + 1 - split);
+        if split > m {
+            cdf_edges.push(cum);
+        } else {
+            let mut tail = p_right;
+            survival_edges.push(tail);
+            for &mass in q[split..].iter().rev() {
+                tail += mass;
+                survival_edges.push(tail);
+            }
+        }
         if !p_left.all_lanes_finite()
             || !p_right.all_lanes_finite()
             || !total_prob.all_lanes_finite()
+            || !survival_edges.iter().all(Real::all_lanes_finite)
             || !num_forward.all_lanes_finite()
-            || q.iter().any(|x| !x.all_lanes_finite())
+            || (total_prob.val() - 1.).abs() > 1e-10
+            || (num_forward.val() - params.forward.val()).abs()
+                > 1e-10 * f0_s.val().max(params.shift.val().abs())
         {
             return Err(KlsSabrError::InvalidInput(
-                "PDE density produced non-finite probability or forward lanes",
+                "SABR density failed probability or forward conservation",
             ));
         }
 
@@ -587,6 +548,7 @@ impl<T: Real> KlsSabrPdeDensity<T> {
             p_left,
             p_right,
             cdf_edges,
+            survival_edges,
             total_prob,
             num_forward,
         })
@@ -687,18 +649,17 @@ impl<T: Real> KlsSabrPdeDensity<T> {
                 (
                     q_left / left_len,
                     q_left * (rem_l / left_len) + q_right,
-                    q_left * (rem_l * rem_l) / (left_len * 2.0)
-                        + q_right * ((fk + b) * 0.5 - strike),
-                    q_left * (span_l * span_l) / (left_len * 2.0),
+                    q_left * (rem_l / left_len) * rem_l * 0.5 + q_right * (rem_l + right_len * 0.5),
+                    q_left * (span_l / left_len) * span_l * 0.5,
                 )
             } else {
                 let (rem_r, span_r) = (b - strike, strike - fk);
                 (
                     q_right / right_len,
                     q_right * (rem_r / right_len),
-                    q_right * (rem_r * rem_r) / (right_len * 2.0),
-                    q_left * (strike - (a + fk) * 0.5)
-                        + q_right * (span_r * span_r) / (right_len * 2.0),
+                    q_right * (rem_r / right_len) * rem_r * 0.5,
+                    q_left * (span_r + left_len * 0.5)
+                        + q_right * (span_r / right_len) * span_r * 0.5,
                 )
             }
         }
@@ -718,11 +679,12 @@ impl<T: Real> KlsSabrPdeDensity<T> {
     }
 
     /// Discounted European call price $D \cdot \mathbb{E}[(F_T - K)_+]$.
+    /// At either endpoint the right strike derivative equals minus the strict digital call.
     pub fn call_price(&self, strike: T, discount: T) -> T {
         if strike.val().is_nan() || discount.val().is_nan() {
             return T::from_f64(f64::NAN);
         }
-        let undisc = if strike.val() <= self.f_min.val() {
+        let undisc = if strike.val() < self.f_min.val() {
             self.num_forward - strike * self.total_prob
         } else if strike.val() >= self.f_max.val() {
             T::zero()
@@ -741,11 +703,12 @@ impl<T: Real> KlsSabrPdeDensity<T> {
     }
 
     /// Discounted European put price $D \cdot \mathbb{E}[(K - F_T)_+]$.
+    /// At either endpoint the right strike derivative includes any probability mass there.
     pub fn put_price(&self, strike: T, discount: T) -> T {
         if strike.val().is_nan() || discount.val().is_nan() {
             return T::from_f64(f64::NAN);
         }
-        let undisc = if strike.val() <= self.f_min.val() {
+        let undisc = if strike.val() < self.f_min.val() {
             T::zero()
         } else if strike.val() >= self.f_max.val() {
             strike * self.total_prob - self.num_forward
@@ -768,7 +731,9 @@ impl<T: Real> KlsSabrPdeDensity<T> {
         let undisc = if strike.val() < self.f_min.val() {
             self.total_prob
         } else if strike.val() == self.f_min.val() {
-            self.total_prob - self.p_left
+            self.prob_masses
+                .iter()
+                .fold(self.p_right, |sum, &x| sum + x)
         } else if strike.val() >= self.f_max.val() {
             T::zero()
         } else {
@@ -801,7 +766,7 @@ impl<T: Real> KlsSabrPdeDensity<T> {
             }
             let (fwd, is_call, otm) = self.otm_undiscounted(strike);
             let k_shifted = strike + self.params.shift;
-            if k_shifted.val() <= 0.0 {
+            if !k_shifted.all_lanes_finite() || k_shifted.val() <= 0.0 {
                 return Err(KlsSabrError::InvalidInput(
                     "shifted strike (strike + shift) must be strictly positive",
                 ));
@@ -809,13 +774,13 @@ impl<T: Real> KlsSabrPdeDensity<T> {
             if otm.val() <= 0.0 {
                 return Ok(T::zero());
             }
-            lift_black_otm_vol(
+            implied_black_with_difference(
                 fwd + self.params.shift,
                 k_shifted,
+                fwd - strike,
                 self.params.expiry,
                 otm,
                 is_call,
-                0,
             )
             .map_err(|_| KlsSabrError::ImpliedVolFailed)
         })
@@ -842,28 +807,50 @@ impl<T: Real> KlsSabrPdeDensity<T> {
             return T::from_f64(f64::NAN);
         }
         let m = self.grid_strikes.len();
-        if prob.val() <= self.cdf_edges[0].val() {
+        if prob.val() <= self.p_left.val() {
             return self.f_min;
         }
-        if prob.val() >= self.cdf_edges[m].val() {
+        if 1. - prob.val() <= self.p_right.val() {
             return self.f_max;
         }
-        let idx = self
-            .cdf_edges
-            .partition_point(|c| c.val() < prob.val())
-            .clamp(1, m);
-        let k = idx - 1;
-        let w = ((prob - self.cdf_edges[k]) / self.prob_masses[k])
-            .max_val(T::zero())
-            .min_val(T::one());
+        let lo = self.cdf_edges.last().copied().unwrap_or(T::zero());
+        let hi = self.survival_edges.last().copied().unwrap_or(T::zero());
+        let surv = T::one() - prob;
+        let right = surv.val() <= hi.val();
+        let (k, w) = if prob.val() > lo.val() && !right {
+            // Use one interpolation throughout the joining cell. Switching
+            // at p=1/2 inside a cell could create a non-monotone quantile.
+            if self.cdf_edges.is_empty() {
+                return self.f_min;
+            }
+            if self.survival_edges.is_empty() {
+                return self.f_max;
+            }
+            (self.cdf_edges.len() - 1, (prob - lo) / (T::one() - lo - hi))
+        } else {
+            let (target, edges) = if right {
+                (surv, &self.survival_edges)
+            } else {
+                (prob, &self.cdf_edges)
+            };
+            let idx = edges.partition_point(|c| c.val() < target.val()) - 1;
+            let k = if right { m - 1 - idx } else { idx };
+            (k, (target - edges[idx]) / self.prob_masses[k])
+        };
+        let w = w.max_val(T::zero()).min_val(T::one());
         let (a, b, fk) = (
             self.cell_edges[k],
             self.cell_edges[k + 1],
             self.grid_strikes[k],
         );
-        let h = b - a;
-        let mu = (fk - a) / h;
-        if mu.val() >= 1.0 / 3.0 && mu.val() <= 2.0 / 3.0 {
+        let mu = (fk - a) / (b - a);
+        let linear = (1. / 3. ..=2. / 3.).contains(&mu.val());
+        let (a, b, mu) = if right {
+            (b, a, T::one() - mu)
+        } else {
+            (a, b, mu)
+        };
+        if linear {
             let alpha = mu * 6.0 - 3.0;
             let p0 = T::one() - alpha;
             let denom = p0 + (p0 * p0 + alpha * w * 4.0).max_val(T::zero()).sqrt();
@@ -872,7 +859,7 @@ impl<T: Real> KlsSabrPdeDensity<T> {
             } else {
                 w.sqrt()
             };
-            a + h * u
+            a + (b - a) * u
         } else {
             let w_left = T::one() - mu;
             if w.val() <= w_left.val() {
@@ -893,6 +880,14 @@ impl<T: Real> KlsSabrPdeDensity<T> {
 pub enum CarrMadanError {
     #[error("invalid Carr-Madan inputs: {0}")]
     InvalidInput(&'static str),
+}
+
+fn finite_carr<T: Real>(value: T) -> Result<T, CarrMadanError> {
+    if value.all_lanes_finite() {
+        Ok(value)
+    } else {
+        Err(CarrMadanError::InvalidInput("non-finite Carr-Madan result"))
+    }
 }
 
 /// Volatility quoting convention for Carr–Madan arbitrage checking.
@@ -953,7 +948,7 @@ impl<T: Real> CarrMadanMarginalProbability<T> {
                 ));
             }
             if let CarrMadanVolQuoteKind::ShiftedLognormal { shift } = vol_kind
-                && (!shift.is_finite() || forward.val() + shift <= 0.0)
+                && (!(forward.val() + shift).is_finite() || forward.val() + shift <= 0.0)
             {
                 return Err(CarrMadanError::InvalidInput(
                     "shift must be finite with forward + shift > 0",
@@ -977,7 +972,7 @@ impl<T: Real> CarrMadanMarginalProbability<T> {
                     ));
                 }
                 if let CarrMadanVolQuoteKind::ShiftedLognormal { shift } = vol_kind
-                    && strikes[i].val() + shift < -CARR_MADAN_TOL
+                    && (!(strikes[i].val() + shift).is_finite() || strikes[i].val() + shift < 0.)
                 {
                     return Err(CarrMadanError::InvalidInput(
                         "all shifted strikes (K + shift) must be non-negative",
@@ -992,12 +987,14 @@ impl<T: Real> CarrMadanMarginalProbability<T> {
             let mut butterfly_arbitrage = vec![false; m];
             let mut arbitrage_free = true;
 
-            // 1. Static intrinsic bounds: C_i >= max(F - K_i, 0).
+            // 1. Cash bounds are independent of spread tolerances.
             let fwd_v = forward.val();
-            let scale = 1.0 + (fwd_v + vol_kind.shift()).abs();
+            let scale = (fwd_v + vol_kind.shift()).abs();
             for i in 0..m {
-                if call_prices[i].val()
-                    < (fwd_v - strikes[i].val()).max(0.0) - CARR_MADAN_TOL * scale
+                let intrinsic = (fwd_v - strikes[i].val()).max(0.0);
+                if call_prices[i].val() < intrinsic * (1. - CARR_MADAN_TOL)
+                    || (vol_kind != CarrMadanVolQuoteKind::Normal
+                        && call_prices[i].val() - scale > CARR_MADAN_TOL * scale)
                 {
                     call_spread_arbitrage[i] = true;
                     arbitrage_free = false;
@@ -1007,8 +1004,12 @@ impl<T: Real> CarrMadanMarginalProbability<T> {
             // 2. Shifted-lognormal anchor at (-shift, F + shift).
             if let CarrMadanVolQuoteKind::ShiftedLognormal { shift } = vol_kind {
                 let k0_s = strikes[0].val() + shift;
-                if k0_s > 1e-10 * (fwd_v + shift) {
-                    let d_left = (call_prices[0].val() - (fwd_v + shift)) / k0_s;
+                if k0_s > 0. {
+                    let d_left = if k0_s < 0.5 * scale {
+                        (call_prices[0].val() - (fwd_v - strikes[0].val())) / k0_s - 1.
+                    } else {
+                        (call_prices[0].val() - scale) / k0_s
+                    };
                     if !(-1.0 - CARR_MADAN_TOL..=CARR_MADAN_TOL).contains(&d_left) {
                         call_spread_arbitrage[0] = true;
                         arbitrage_free = false;
@@ -1026,7 +1027,18 @@ impl<T: Real> CarrMadanMarginalProbability<T> {
 
             // 3. Call-spread monotonicity (-1 <= d_j <= 0) and butterfly convexity (d_j >= d_{j-1}).
             for (idx, d) in slopes.iter().enumerate() {
-                if !(-1.0 - CARR_MADAN_TOL..=CARR_MADAN_TOL).contains(&d.val()) {
+                // A zero-cost vertical spread forces zero mass above its
+                // lower strike, so a flat positive tail is inconsistent.
+                let flat_call = call_prices[idx].val() > 0.
+                    && call_prices[idx].val() == call_prices[idx + 1].val();
+                let flat_put = vol_kind == CarrMadanVolQuoteKind::Normal
+                    && d.val() == -1.
+                    && call_prices[idx].val()
+                        > (fwd_v - strikes[idx].val()).max(0.) * (1. + CARR_MADAN_TOL);
+                if !(-1.0 - CARR_MADAN_TOL..=CARR_MADAN_TOL).contains(&d.val())
+                    || flat_call
+                    || flat_put
+                {
                     call_spread_arbitrage[idx] = true;
                     call_spread_arbitrage[idx + 1] = true;
                     arbitrage_free = false;
@@ -1048,6 +1060,11 @@ impl<T: Real> CarrMadanMarginalProbability<T> {
                 density.push(slopes[j] - slopes[j - 1]);
             }
             density.push(-slopes[m - 2]);
+            if !density.iter().chain(&slopes).all(Real::all_lanes_finite) {
+                return Err(CarrMadanError::InvalidInput(
+                    "non-finite spread or butterfly",
+                ));
+            }
 
             Ok(Self {
                 strikes,
@@ -1093,7 +1110,7 @@ impl<T: Real> CarrMadanMarginalProbability<T> {
             }
             let call_prices = match vol_kind {
                 CarrMadanVolQuoteKind::ShiftedLognormal { shift } => {
-                    if !shift.is_finite() || forward.val() + shift <= 0.0 {
+                    if !(forward.val() + shift).is_finite() || forward.val() + shift <= 0.0 {
                         return Err(CarrMadanError::InvalidInput(
                             "shift must be finite with forward + shift > 0",
                         ));
@@ -1103,16 +1120,19 @@ impl<T: Real> CarrMadanMarginalProbability<T> {
                         .iter()
                         .zip(implied_vols)
                         .map(|(&k, &v)| {
-                            if !k.all_lanes_finite() || k.val() + shift < -CARR_MADAN_TOL {
+                            if !k.all_lanes_finite()
+                                || !(k.val() + shift).is_finite()
+                                || k.val() + shift < 0.
+                            {
                                 return Err(CarrMadanError::InvalidInput(
                                     "all shifted strikes must be non-negative",
                                 ));
                             }
-                            let k_s = (k + shift).max_val(T::zero());
+                            let k_s = k + shift;
                             Ok(if k_s.val() == 0.0 {
                                 f_s
                             } else {
-                                black76_undiscounted(f_s, k_s, v, expiry, true)
+                                black76_with_difference(f_s, k_s, forward - k, v, expiry, true)
                             })
                         })
                         .collect::<Result<Vec<_>, _>>()?
@@ -1170,7 +1190,7 @@ impl<T: Real> CarrMadanMarginalProbability<T> {
                 return Err(CarrMadanError::InvalidInput("strike must be finite"));
             }
             if let CarrMadanVolQuoteKind::ShiftedLognormal { shift } = self.vol_kind
-                && strike.val() + shift < -CARR_MADAN_TOL
+                && (!(strike.val() + shift).is_finite() || strike.val() + shift < 0.)
             {
                 return Err(CarrMadanError::InvalidInput(
                     "shifted strike (K + shift) must be non-negative",
@@ -1183,15 +1203,20 @@ impl<T: Real> CarrMadanMarginalProbability<T> {
                     CarrMadanVolQuoteKind::ShiftedLognormal { shift } => {
                         let f_s = self.forward + shift;
                         let k0_s = self.strikes[0] + shift;
-                        let k_s = (strike + shift).max_val(T::zero());
-                        if k0_s.val() > 1e-10 * f_s.val() {
-                            f_s + (self.call_prices[0] - f_s) * (k_s / k0_s)
+                        let k_s = strike + shift;
+                        if k0_s.val() < 0.5 * f_s.val() {
+                            let time_value = self.call_prices[0] - (self.forward - self.strikes[0]);
+                            self.forward - strike + time_value * (k_s / k0_s)
                         } else {
-                            f_s
+                            let weight = (self.strikes[0] - strike) / k0_s;
+                            self.call_prices[0] + (f_s - self.call_prices[0]) * weight
                         }
                     }
                     CarrMadanVolQuoteKind::Normal => {
-                        self.call_prices[0] + (self.strikes[0] - strike)
+                        // Extend the first segment until the put reaches zero.
+                        let line =
+                            self.call_prices[0] + self.slopes[0] * (strike - self.strikes[0]);
+                        line.max_val(self.forward - strike)
                     }
                 }
             } else if kv > self.strikes[m - 1].val() {
@@ -1204,9 +1229,16 @@ impl<T: Real> CarrMadanMarginalProbability<T> {
                     .partition_point(|x| x.val() <= kv)
                     .saturating_sub(1)
                     .min(m - 2);
-                self.call_prices[idx] + self.slopes[idx] * (strike - self.strikes[idx])
+                // Anchor at the nearer knot so a small right premium
+                // survives even when the previous call is much larger.
+                let anchor = if kv - self.strikes[idx].val() <= self.strikes[idx + 1].val() - kv {
+                    idx
+                } else {
+                    idx + 1
+                };
+                self.call_prices[anchor] + self.slopes[idx] * (strike - self.strikes[anchor])
             };
-            Ok(price)
+            finite_carr(price)
         })
     }
 
@@ -1236,10 +1268,10 @@ impl<T: Real> CarrMadanMarginalProbability<T> {
             };
             let kv = strike.val();
             if m == 3 || kv <= self.strikes[1].val() {
-                return Ok(knot_ckk(1));
+                return finite_carr(knot_ckk(1));
             }
             if kv >= self.strikes[m - 2].val() {
-                return Ok(knot_ckk(m - 2));
+                return finite_carr(knot_ckk(m - 2));
             }
             let idx = self.strikes[1..=(m - 2)]
                 .partition_point(|x| x.val() <= kv)
@@ -1249,7 +1281,7 @@ impl<T: Real> CarrMadanMarginalProbability<T> {
             let c0 = knot_ckk(idx);
             let c1 = knot_ckk(idx + 1);
             let w = (strike - self.strikes[idx]) / (self.strikes[idx + 1] - self.strikes[idx]);
-            Ok(c0 + w * (c1 - c0))
+            finite_carr(c0 + w * (c1 - c0))
         })
     }
 
@@ -1276,8 +1308,40 @@ fn arbitrage_code_char(call_spread: bool, butterfly: bool, calendar: bool) -> ch
 #[inline]
 fn moneyness_to_strike<T: Real>(moneyness: T, forward: T, vol_kind: CarrMadanVolQuoteKind) -> T {
     match vol_kind {
-        CarrMadanVolQuoteKind::ShiftedLognormal { shift } => moneyness * (forward + shift) - shift,
+        CarrMadanVolQuoteKind::ShiftedLognormal { shift } => {
+            if (moneyness.val() - 1.).abs() <= 0.5 {
+                (moneyness - 1.).mul_add(forward + shift, forward)
+            } else {
+                moneyness * (forward + shift) - shift
+            }
+        }
         CarrMadanVolQuoteKind::Normal => forward + moneyness,
+    }
+}
+
+// Transport the cash strike on its forward-moneyness ray. Keep the
+// unshifted spread: a large displacement can round K+s and F+s together.
+fn strike_on_ray<T: Real>(strike: T, fwd: T, target: T, kind: CarrMadanVolQuoteKind) -> T {
+    let move_f = target - fwd;
+    let gap = strike - fwd;
+    match kind {
+        CarrMadanVolQuoteKind::Normal => {
+            if move_f.val().abs() < gap.val().abs() {
+                strike + move_f
+            } else {
+                target + gap
+            }
+        }
+        CarrMadanVolQuoteKind::ShiftedLognormal { shift } => {
+            let den = fwd + shift;
+            if move_f.val().abs() <= 0.25 * den.val() && move_f.val().abs() <= gap.val().abs() {
+                move_f.mul_add((strike + shift) / den, strike)
+            } else if gap.val().abs() <= 0.5 * den.val() {
+                (gap / den).mul_add(target + shift, target)
+            } else {
+                (strike + shift) / den * (target + shift) - shift
+            }
+        }
     }
 }
 
@@ -1293,6 +1357,11 @@ fn invert_carr_madan_vol<T: Real>(
     } else {
         (false, call - (forward - strike))
     };
+    if !otm.all_lanes_finite() || otm.val() < -8. * f64::EPSILON * call.val().abs() {
+        return Err(CarrMadanError::InvalidInput(
+            "call outside implied volatility bounds",
+        ));
+    }
     match vol_kind {
         CarrMadanVolQuoteKind::ShiftedLognormal { shift } => {
             let f_s = forward + shift;
@@ -1305,7 +1374,7 @@ fn invert_carr_madan_vol<T: Real>(
             if otm.val() <= 0.0 {
                 return Ok(T::zero());
             }
-            lift_black_otm_vol(f_s, k_s, expiry, otm, is_call, 0)
+            implied_black_with_difference(f_s, k_s, forward - strike, expiry, otm, is_call)
                 .map_err(|_| CarrMadanError::InvalidInput("implied volatility inversion failed"))
         }
         CarrMadanVolQuoteKind::Normal => {
@@ -1318,25 +1387,24 @@ fn invert_carr_madan_vol<T: Real>(
     }
 }
 
-#[inline]
-fn linear_interp_call<T: Real>(strikes: &[T], calls: &[T], k_target: T) -> Option<T> {
-    let n = strikes.len();
-    let kt = k_target.val();
-    if kt < strikes[0].val() - 1e-12 || kt > strikes[n - 1].val() + 1e-12 {
+// Calendar flags are primal diagnostics. Return the contributing knot
+// indices with the interpolated quote, without recording trial prices.
+fn linear_interp_call<T: Real>(
+    slice: &CarrMadanMarginalProbability<T>,
+    k: f64,
+) -> Option<(f64, usize, usize)> {
+    let strikes = &slice.strikes;
+    let j = strikes.partition_point(|x| x.val() < k);
+    if j < strikes.len() && k == strikes[j].val() {
+        return Some((slice.call_prices[j].val(), j, j));
+    }
+    if j == 0 || j == strikes.len() {
         return None;
     }
-    if kt <= strikes[0].val() {
-        return Some(calls[0]);
-    }
-    if kt >= strikes[n - 1].val() {
-        return Some(calls[n - 1]);
-    }
-    let idx = strikes
-        .partition_point(|x| x.val() <= kt)
-        .saturating_sub(1)
-        .min(n - 2);
-    let w = (k_target - strikes[idx]) / (strikes[idx + 1] - strikes[idx]);
-    Some(calls[idx] + w * (calls[idx + 1] - calls[idx]))
+    let i = j - 1;
+    let w = (k - strikes[i].val()) / (strikes[j].val() - strikes[i].val());
+    let c = slice.call_prices[i].val() * (1. - w) + slice.call_prices[j].val() * w;
+    Some((c, i, j))
 }
 
 /// Multi-maturity Carr–Madan (2005) static-arbitrage surface checker and generic `<T: Real>`
@@ -1538,59 +1606,56 @@ impl<T: Real> CarrMadanSurface<T> {
             .map(|s| vec![false; s.strikes().len()])
             .collect();
         let mut has_calendar_arbitrage = false;
-        let mut surface_arbitrage_free = slices
-            .iter()
-            .all(CarrMadanMarginalProbability::arbitrage_free);
-
-        for k in 0..slices.len().saturating_sub(1) {
-            let (s1, s2) = (&slices[k], &slices[k + 1]);
-            let (f1, f2) = (forwards[k].val(), forwards[k + 1].val());
-            let same_ray_grid = moneyness_aligned || (f1 - f2).abs() <= 1e-14 * (1.0 + f1.abs());
-            let (denom1, denom2, tol) = match vol_kind {
-                CarrMadanVolQuoteKind::ShiftedLognormal { shift } => {
-                    (f1 + shift, f2 + shift, CARR_MADAN_TOL)
-                }
-                CarrMadanVolQuoteKind::Normal => {
-                    (1.0, 1.0, CARR_MADAN_TOL * (1.0 + f1.abs().max(f2.abs())))
-                }
+        for k in 0..slices.len() - 1 {
+            let aligned = moneyness_aligned || forwards[k].val() == forwards[k + 1].val();
+            let scale = |row: usize| match vol_kind {
+                CarrMadanVolQuoteKind::ShiftedLognormal { shift } => forwards[row].val() + shift,
+                CarrMadanVolQuoteKind::Normal => 1.,
             };
-            for i in 0..s1.strikes().len() {
-                let m_i = match vol_kind {
-                    CarrMadanVolQuoteKind::ShiftedLognormal { shift } => {
-                        (s1.strikes()[i].val() + shift) / denom1
-                    }
-                    CarrMadanVolQuoteKind::Normal => s1.strikes()[i].val() - f1,
-                };
-                let k2_v = moneyness_to_strike(m_i, f2, vol_kind);
-                let c1_norm = s1.call_prices()[i].val() / denom1;
-                let c2_norm_opt = if same_ray_grid {
-                    Some(s2.call_prices()[i].val() / denom2)
-                } else {
-                    linear_interp_call(s2.strikes(), s2.call_prices(), T::from_f64(k2_v))
-                        .map(|c2| c2.val() / denom2)
-                };
-                if let Some(c2_norm) = c2_norm_opt
-                    && c2_norm < c1_norm - tol
-                {
-                    calendar_arbitrage_flags[k][i] = true;
-                    if same_ray_grid {
-                        calendar_arbitrage_flags[k + 1][i] = true;
+            // The difference between two linear interpolants can reach its
+            // minimum at a knot of either slice in their common ray range.
+            for (a, b) in [(k, k + 1), (k + 1, k)] {
+                if aligned && a > b {
+                    break;
+                }
+                let sa = &slices[a];
+                let sb = &slices[b];
+                for (i, &price) in sa.call_prices.iter().enumerate() {
+                    let (other, left, right) = if aligned {
+                        (sb.call_prices[i].val(), i, i)
                     } else {
-                        let j2 = s2
-                            .strikes()
-                            .partition_point(|x| x.val() <= k2_v)
-                            .saturating_sub(1)
-                            .min(s2.strikes().len() - 1);
-                        calendar_arbitrage_flags[k + 1][j2] = true;
-                        if j2 + 1 < s2.strikes().len() && k2_v > s2.strikes()[j2].val() + 1e-12 {
-                            calendar_arbitrage_flags[k + 1][j2 + 1] = true;
-                        }
+                        let strike = strike_on_ray(
+                            sa.strikes[i].val(),
+                            forwards[a].val(),
+                            forwards[b].val(),
+                            vol_kind,
+                        );
+                        let Some(pair) = linear_interp_call(sb, strike) else {
+                            continue;
+                        };
+                        pair
+                    };
+                    let ca = finite_carr(price.val() / scale(a))?;
+                    let cb = finite_carr(other / scale(b))?;
+                    let (early, late) = if a < b { (ca, cb) } else { (cb, ca) };
+                    let tol = CARR_MADAN_TOL
+                        * match vol_kind {
+                            CarrMadanVolQuoteKind::Normal => early.abs().max(late.abs()),
+                            CarrMadanVolQuoteKind::ShiftedLognormal { .. } => 1.,
+                        };
+                    if late < early - tol {
+                        calendar_arbitrage_flags[a][i] = true;
+                        calendar_arbitrage_flags[b][left] = true;
+                        calendar_arbitrage_flags[b][right] = true;
+                        has_calendar_arbitrage = true;
                     }
-                    has_calendar_arbitrage = true;
-                    surface_arbitrage_free = false;
                 }
             }
         }
+        let surface_arbitrage_free = !has_calendar_arbitrage
+            && slices
+                .iter()
+                .all(CarrMadanMarginalProbability::arbitrage_free);
 
         Ok(Self {
             expiries,
@@ -1659,15 +1724,16 @@ impl<T: Real> CarrMadanSurface<T> {
                 .saturating_sub(1)
                 .min(n - 2);
             let w = (expiry - self.expiries[k]) / (self.expiries[k + 1] - self.expiries[k]);
-            Ok(self.forwards[k] + w * (self.forwards[k + 1] - self.forwards[k]))
+            finite_carr(self.forwards[k] + w * (self.forwards[k + 1] - self.forwards[k]))
         })
     }
 
     fn slice_norm_call(
         slice: &CarrMadanMarginalProbability<T>,
-        moneyness: T,
+        forward: T,
+        strike: T,
     ) -> Result<T, CarrMadanError> {
-        let k = moneyness_to_strike(moneyness, slice.forward, slice.vol_kind);
+        let k = strike_on_ray(strike, forward, slice.forward, slice.vol_kind);
         let call = slice.call_price(k)?;
         match slice.vol_kind {
             CarrMadanVolQuoteKind::ShiftedLognormal { shift } => Ok(call / (slice.forward + shift)),
@@ -1677,9 +1743,10 @@ impl<T: Real> CarrMadanSurface<T> {
 
     fn slice_norm_convexity(
         slice: &CarrMadanMarginalProbability<T>,
-        moneyness: T,
+        forward: T,
+        strike: T,
     ) -> Result<T, CarrMadanError> {
-        let k = moneyness_to_strike(moneyness, slice.forward, slice.vol_kind);
+        let k = strike_on_ray(strike, forward, slice.forward, slice.vol_kind);
         let ckk = slice.strike_convexity(k)?;
         match slice.vol_kind {
             CarrMadanVolQuoteKind::ShiftedLognormal { shift } => Ok((slice.forward + shift) * ckk),
@@ -1690,7 +1757,9 @@ impl<T: Real> CarrMadanSurface<T> {
     fn moneyness_and_denom(&self, fwd: T, strike: T) -> Result<(T, T), CarrMadanError> {
         match self.vol_kind {
             CarrMadanVolQuoteKind::ShiftedLognormal { shift } => {
-                if strike.val() + shift < -CARR_MADAN_TOL || fwd.val() + shift <= 0.0 {
+                if (!(strike.val() + shift).is_finite() || strike.val() + shift < 0.)
+                    || fwd.val() + shift <= 0.0
+                {
                     return Err(CarrMadanError::InvalidInput(
                         "shifted forward > 0 and shifted strike >= 0 required",
                     ));
@@ -1699,15 +1768,6 @@ impl<T: Real> CarrMadanSurface<T> {
                 Ok(((strike + shift) / denom, denom))
             }
             CarrMadanVolQuoteKind::Normal => Ok((strike - fwd, T::one())),
-        }
-    }
-
-    fn intrinsic_norm(&self, moneyness: T) -> T {
-        match self.vol_kind {
-            CarrMadanVolQuoteKind::ShiftedLognormal { .. } => {
-                (T::one() - moneyness).max_val(T::zero())
-            }
-            CarrMadanVolQuoteKind::Normal => (-moneyness).max_val(T::zero()),
         }
     }
 
@@ -1721,28 +1781,28 @@ impl<T: Real> CarrMadanSurface<T> {
                 return Err(CarrMadanError::InvalidInput("strike must be finite"));
             }
             let fwd = self.forward(expiry)?;
-            let (m, denom) = self.moneyness_and_denom(fwd, strike)?;
+            let (_, denom) = self.moneyness_and_denom(fwd, strike)?;
             let n = self.expiries.len();
             let tv = expiry.val();
             let c_norm = if tv <= self.expiries[0].val() {
-                let c0 = Self::slice_norm_call(&self.slices[0], m)?;
-                let intr = self.intrinsic_norm(m);
+                let c0 = Self::slice_norm_call(&self.slices[0], fwd, strike)?;
+                let intr = (fwd - strike).max_val(T::zero()) / denom;
                 let w = expiry / self.expiries[0];
                 intr + w * (c0 - intr)
             } else if tv >= self.expiries[n - 1].val() {
-                Self::slice_norm_call(&self.slices[n - 1], m)?
+                Self::slice_norm_call(&self.slices[n - 1], fwd, strike)?
             } else {
                 let k = self
                     .expiries
                     .partition_point(|t| t.val() <= tv)
                     .saturating_sub(1)
                     .min(n - 2);
-                let c0 = Self::slice_norm_call(&self.slices[k], m)?;
-                let c1 = Self::slice_norm_call(&self.slices[k + 1], m)?;
+                let c0 = Self::slice_norm_call(&self.slices[k], fwd, strike)?;
+                let c1 = Self::slice_norm_call(&self.slices[k + 1], fwd, strike)?;
                 let w = (expiry - self.expiries[k]) / (self.expiries[k + 1] - self.expiries[k]);
                 c0 + w * (c1 - c0)
             };
-            Ok(denom * c_norm)
+            finite_carr(denom * c_norm)
         })
     }
 
@@ -1772,7 +1832,7 @@ impl<T: Real> CarrMadanSurface<T> {
                     "local_vol expiry exceeds surface maximum expiry",
                 ));
             }
-            let (m, _) = self.moneyness_and_denom(fwd, strike)?;
+            let (m, denom) = self.moneyness_and_denom(fwd, strike)?;
             if matches!(
                 self.vol_kind,
                 CarrMadanVolQuoteKind::ShiftedLognormal { .. }
@@ -1789,18 +1849,21 @@ impl<T: Real> CarrMadanSurface<T> {
                 // This avoids O(T^{-1/2}) short-end divergence and recovers exact
                 // flat-vol Dupire local volatility for T < T_0 and single-slice surfaces.
                 let t0 = self.expiries[0];
-                let fwd0 = self.forwards[0];
-                let k0 = moneyness_to_strike(m, fwd0, self.vol_kind);
-                let sigma0 = self.slices[0].implied_vol(k0)?;
+                let sigma0 = self.slices[0].implied_vol(strike)?;
                 let sqrt_t0 = t0.sqrt();
                 let st0 = sigma0 * sqrt_t0;
-                let dmm0 = Self::slice_norm_convexity(&self.slices[0], m)?;
+                let dmm0 = Self::slice_norm_convexity(&self.slices[0], fwd, strike)?;
                 if st0.val() <= 0.0 {
                     (T::zero(), dmm0)
                 } else {
                     let dt_c = match self.vol_kind {
                         CarrMadanVolQuoteKind::ShiftedLognormal { .. } => {
-                            let d2 = (-m.ln()) / st0 - st0 * 0.5;
+                            let log_m = if (m.val() - 1.).abs() < 0.5 {
+                                ((strike - fwd) / denom).ln_1p()
+                            } else {
+                                m.ln()
+                            };
+                            let d2 = -log_m / st0 - st0 * 0.5;
                             let phi = ql_math::norm_pdf(d2);
                             (sigma0 * m * phi) / (sqrt_t0 * 2.0)
                         }
@@ -1818,14 +1881,17 @@ impl<T: Real> CarrMadanSurface<T> {
                     .partition_point(|t| t.val() <= tv)
                     .saturating_sub(1)
                     .min(n - 2);
-                let c0 = Self::slice_norm_call(&self.slices[k], m)?;
-                let c1 = Self::slice_norm_call(&self.slices[k + 1], m)?;
+                let c0 = Self::slice_norm_call(&self.slices[k], fwd, strike)?;
+                let c1 = Self::slice_norm_call(&self.slices[k + 1], fwd, strike)?;
                 let dt_c = (c1 - c0) / (self.expiries[k + 1] - self.expiries[k]);
-                let dmm0 = Self::slice_norm_convexity(&self.slices[k], m)?;
-                let dmm1 = Self::slice_norm_convexity(&self.slices[k + 1], m)?;
+                let dmm0 = Self::slice_norm_convexity(&self.slices[k], fwd, strike)?;
+                let dmm1 = Self::slice_norm_convexity(&self.slices[k + 1], fwd, strike)?;
                 let w = (expiry - self.expiries[k]) / (self.expiries[k + 1] - self.expiries[k]);
                 (dt_c, dmm0 + w * (dmm1 - dmm0))
             };
+            if !dt_c.all_lanes_finite() || !dmm_c.all_lanes_finite() {
+                return Err(CarrMadanError::InvalidInput("non-finite Dupire inputs"));
+            }
             if dt_c.val() < 0.0 {
                 return Err(CarrMadanError::InvalidInput(
                     "negative calendar derivative in local_vol",
@@ -1839,11 +1905,11 @@ impl<T: Real> CarrMadanSurface<T> {
             if dt_c.val() == 0.0 && !dt_c.has_nonzero_derivative_lanes() {
                 return Ok(T::zero());
             }
-            let loc_var = match self.vol_kind {
-                CarrMadanVolQuoteKind::ShiftedLognormal { .. } => (dt_c * 2.0) / (m * m * dmm_c),
-                CarrMadanVolQuoteKind::Normal => (dt_c * 2.0) / dmm_c,
+            let root = dt_c.sqrt() * std::f64::consts::SQRT_2 / dmm_c.sqrt();
+            let loc_vol = match self.vol_kind {
+                CarrMadanVolQuoteKind::ShiftedLognormal { .. } => root / m,
+                CarrMadanVolQuoteKind::Normal => root,
             };
-            let loc_vol = loc_var.sqrt();
             if !loc_vol.all_lanes_finite() {
                 return Err(CarrMadanError::InvalidInput(
                     "non-finite local volatility encountered",

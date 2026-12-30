@@ -248,6 +248,17 @@ fn selected(c: &W16K3bConfigV16) -> W16K3bStateV16 {
     n.events.push(ListedReorgPublicEventV16::PublishDisclosure {
         disclosure_id: "d".into(),
     });
+    for i in &c.investors {
+        n.stages.push(ListedReorgStageV16 {
+            actor: i.actor.clone(),
+            actions: vec![(
+                "submit".into(),
+                ListedReorgActionV16::SubmitOffer {
+                    offer_id: i.offer_id.clone(),
+                },
+            )],
+        });
+    }
     n.stages.push(ListedReorgStageV16 {
         actor: a("admin"),
         actions: vec![(
@@ -255,17 +266,18 @@ fn selected(c: &W16K3bConfigV16) -> W16K3bStateV16 {
             ListedReorgActionV16::SelectPlan { plan: pid() },
         )],
     });
-    advance_listed_prereorg_v16(
-        c,
-        &s,
-        &n,
-        &[ListedReorgChoiceV16 {
-            stage: 0,
-            action_id: "select".into(),
-        }],
-    )
-    .unwrap()
-    .state
+    let choices = n
+        .stages
+        .iter()
+        .enumerate()
+        .map(|(stage, m)| ListedReorgChoiceV16 {
+            stage,
+            action_id: m.actions[0].0.clone(),
+        })
+        .collect::<Vec<_>>();
+    advance_listed_prereorg_v16(c, &s, &n, &choices)
+        .unwrap()
+        .state
 }
 fn acceptance() -> ListedReorgNodeV16 {
     let mut n = node(1);
@@ -470,12 +482,9 @@ fn dual_clearance_is_active_case_specific_and_one_shot() {
         .insert("unmet".into());
     assert!(advance_listed_prereorg_v16(&wrong, &s, &n, &[]).is_err());
 }
-#[test]
-fn mint_changes_capital_and_title_never_cash_and_cannot_repeat() {
-    let mut c = fixture();
-    empty_plan(&mut c);
-    let s = selected(&c);
-    let s = advance_listed_prereorg_v16(&c, &s, &acceptance(), &[])
+fn approved_without_vote(c: &W16K3bConfigV16) -> W16K3bStateV16 {
+    let s = selected(c);
+    let s = advance_listed_prereorg_v16(c, &s, &acceptance(), &[])
         .unwrap()
         .state;
     let mut n = node(2);
@@ -485,7 +494,13 @@ fn mint_changes_capital_and_title_never_cash_and_cannot_repeat() {
         cramdown: false,
         authority: "court".into(),
     });
-    let s = advance_listed_prereorg_v16(&c, &s, &n, &[]).unwrap().state;
+    advance_listed_prereorg_v16(c, &s, &n, &[]).unwrap().state
+}
+#[test]
+fn mint_changes_capital_and_title_never_cash_and_cannot_repeat() {
+    let mut c = fixture();
+    empty_plan(&mut c);
+    let s = approved_without_vote(&c);
     let minted = step(
         &c,
         &s,
@@ -574,6 +589,9 @@ fn control_and_contract_lockups_use_separate_start_events() {
     );
     t.commercial_role = ListedReorgInvestorRoleV16::Financial;
     t.control.no_controller_after = true;
+    t.control.controls_after = true;
+    assert!(listed_reorg_lockup_v16(&t, &calendar).is_err());
+    t.control.controls_after = false;
     t.control.largest_shareholder = true;
     t.control.post_holding_fraction = r(1, 20);
     assert_eq!(
@@ -597,6 +615,44 @@ fn control_and_contract_lockups_use_separate_start_events() {
         0
     );
 }
+fn investor(
+    calendar: &ChinaExchangeCalendar,
+    window: ListedReorgReferenceWindowV16,
+    count: usize,
+) -> ListedReorgInvestorV16 {
+    let agreement = at(0);
+    let mut date = agreement.date.add_days(-1);
+    let mut rows = vec![];
+    while rows.len() < count {
+        if calendar.is_business_day(date).unwrap() {
+            rows.push(ListedReorgTradingRowV16 {
+                date,
+                turnover_fen: q(2000),
+                shares: 10,
+            });
+        }
+        date = date.add_days(-1);
+    }
+    rows.reverse();
+    ListedReorgInvestorV16 {
+        offer_id: "i".into(),
+        actor: a("investor"),
+        role: ListedReorgInvestorRoleV16::Financial,
+        account: ac("i"),
+        agreement_at: agreement,
+        selected_window: window,
+        reference_rows: rows,
+        shares: 10,
+        subscription_fen: q(1000),
+        price_fen_per_share: q(100),
+        deposit_fen: q(0),
+        escrow_account: ac("escrow"),
+        funding_due: at(4),
+        control: control(),
+        contractual_lock_months: 0,
+        source: "agreement".into(),
+    }
+}
 #[test]
 fn selected_session_reference_is_exact_and_date_bound() {
     let calendar = ChinaExchangeCalendar::sse_2012_2026().unwrap();
@@ -605,38 +661,7 @@ fn selected_session_reference_is_exact_and_date_bound() {
         (ListedReorgReferenceWindowV16::Sessions60, 60),
         (ListedReorgReferenceWindowV16::Sessions120, 120),
     ] {
-        let agreement = at(0);
-        let mut date = agreement.date.add_days(-1);
-        let mut rows = vec![];
-        while rows.len() < count {
-            if calendar.is_business_day(date).unwrap() {
-                rows.push(ListedReorgTradingRowV16 {
-                    date,
-                    turnover_fen: q(2000),
-                    shares: 10,
-                });
-            }
-            date = date.add_days(-1);
-        }
-        rows.reverse();
-        let mut i = ListedReorgInvestorV16 {
-            offer_id: "i".into(),
-            actor: a("investor"),
-            role: ListedReorgInvestorRoleV16::Financial,
-            account: ac("i"),
-            agreement_at: agreement,
-            selected_window: window,
-            reference_rows: rows,
-            shares: 10,
-            subscription_fen: q(1000),
-            price_fen_per_share: q(100),
-            deposit_fen: q(0),
-            escrow_account: ac("escrow"),
-            funding_due: at(4),
-            control: control(),
-            contractual_lock_months: 0,
-            source: "agreement".into(),
-        };
+        let mut i = investor(&calendar, window, count);
         assert_eq!(
             listed_reorg_subscription_reference_v16(&i, &calendar).unwrap(),
             q(200)
@@ -649,6 +674,212 @@ fn selected_session_reference_is_exact_and_date_bound() {
         i.reference_rows[0].date = i.reference_rows[1].date;
         assert!(listed_reorg_subscription_reference_v16(&i, &calendar).is_err());
     }
+}
+fn investor_case() -> W16K3bConfigV16 {
+    let mut c = fixture();
+    empty_plan(&mut c);
+    c.calendar = ChinaExchangeCalendar::sse_2012_2026().unwrap();
+    c.opening.accounts.extend([
+        ListedReorgAccountV16 {
+            id: ac("i"),
+            owner: a("investor"),
+            domain: ListedReorgDomainV16::Actor(a("investor")),
+            opening_whole_fen: 1000,
+        },
+        ListedReorgAccountV16 {
+            id: ac("escrow"),
+            owner: a("investor"),
+            domain: ListedReorgDomainV16::InvestorEscrow("i".into()),
+            opening_whole_fen: 0,
+        },
+    ]);
+    c.investors.push(investor(
+        &c.calendar,
+        ListedReorgReferenceWindowV16::Sessions20,
+        20,
+    ));
+    let p = &mut c.plans[0];
+    p.investors.push("i".into());
+    p.capitalization.investor_shares = 10;
+    p.capitalization.gratuitous_shares -= 10;
+    p.ex_rights.actual_issuer_subscription_fen = q(1000);
+    c
+}
+fn minted_subscription(c: &W16K3bConfigV16) -> W16K3bStateV16 {
+    let s = approved_without_vote(c);
+    let funded = step(
+        c,
+        &s,
+        3,
+        "investor",
+        ListedReorgActionV16::Fund {
+            offer_id: "i".into(),
+        },
+    )
+    .unwrap();
+    step(
+        c,
+        &funded,
+        4,
+        "admin",
+        ListedReorgActionV16::Capitalize {
+            capitalization_id: "cap".into(),
+        },
+    )
+    .unwrap()
+}
+fn subscribe_shares(c: &mut W16K3bConfigV16, acquired_at: InstitutionalInstant, shares: i64) {
+    let lock = ListedReorgLockupV16 {
+        owner: a("investor"),
+        security: sec(),
+        original_shares: false,
+        is_reorg_investor: true,
+        approval_at: at(2),
+        acquired_at,
+        control: control(),
+        commercial_role: ListedReorgInvestorRoleV16::Financial,
+        contractual_months: 0,
+        inclusive_last_day: true,
+    };
+    c.obligations.push(ListedReorgObligationV16 {
+        id: "register".into(),
+        plan: pid(),
+        root: None,
+        payer: ac("estate"),
+        beneficiary: ac("i"),
+        cash_fen: q(0),
+        property: vec![ListedReorgPropertyV16 {
+            security: sec(),
+            interval: EbPropertyIntervalV10 {
+                lot_id: "capitalization:3:cap".into(),
+                start: 0,
+                end: shares,
+            },
+            account: ac("i"),
+            domain: ListedReorgDomainV16::Actor(a("investor")),
+            registered_at: at(5),
+            transferable_from: listed_reorg_lockup_v16(&lock, &c.calendar)
+                .unwrap()
+                .first_transfer_date,
+            lockup: Some(lock),
+        }],
+        satisfaction_credit_fen: q(0),
+        retired_bond_units: 0,
+        due_at: at(5),
+        cure_through: at(5).date,
+        predecessors: BTreeSet::new(),
+    });
+}
+#[test]
+fn completion_requires_delivery_of_subscribed_shares_from_the_minted_lot() {
+    for shares in [10, 0, 9] {
+        let mut c = investor_case();
+        if shares > 0 {
+            subscribe_shares(&mut c, at(4), shares);
+        }
+        let mut s = minted_subscription(&c);
+        if shares > 0 {
+            s = step(
+                &c,
+                &s,
+                5,
+                "admin",
+                ListedReorgActionV16::Perform {
+                    obligation_id: "register".into(),
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            step(&c, &s, 6, "admin", ListedReorgActionV16::Complete).is_ok(),
+            shares == 10
+        );
+    }
+}
+#[test]
+fn subscription_lock_starts_between_actual_mint_and_registration() {
+    for acquired in [
+        at(4),
+        at(5),
+        at(3),
+        at(6),
+        InstitutionalInstant {
+            date: Date::from_ymd(2022, 1, 4).unwrap(),
+            ..at(0)
+        },
+    ] {
+        let mut c = investor_case();
+        subscribe_shares(&mut c, acquired.clone(), 10);
+        let s = minted_subscription(&c);
+        let result = step(
+            &c,
+            &s,
+            5,
+            "admin",
+            ListedReorgActionV16::Perform {
+                obligation_id: "register".into(),
+            },
+        );
+        assert_eq!(
+            result.is_ok(),
+            (at(4)..=at(5)).contains(&acquired),
+            "{acquired:?}"
+        );
+    }
+}
+#[test]
+fn prereorg_escrow_returns_once_at_open_settlement_and_preserves_paid_subscriptions() {
+    let mut c = investor_case();
+    c.investors[0].deposit_fen = q(100);
+    let s = selected(&c);
+    let deposited = step(
+        &c,
+        &s,
+        1,
+        "investor",
+        ListedReorgActionV16::Deposit {
+            offer_id: "i".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(deposited.snapshot().funded_fen["i"], q(100));
+    let mut end = node(3);
+    end.events
+        .push(ListedReorgPublicEventV16::EndPreReorganization {
+            at: at(3),
+            authority: "termination".into(),
+        });
+    end.cash_open = false;
+    assert!(advance_listed_prereorg_v16(&c, &deposited, &end, &[]).is_err());
+    let paid = step(
+        &c,
+        &deposited,
+        2,
+        "investor",
+        ListedReorgActionV16::Fund {
+            offer_id: "i".into(),
+        },
+    )
+    .unwrap();
+    let settled = advance_listed_prereorg_v16(&c, &paid, &end, &[])
+        .unwrap()
+        .state;
+    assert_eq!(settled.snapshot().funded_fen["i"], q(1000));
+    assert_eq!(settled.snapshot().cash_fen[&ac("estate")], 1100);
+    end.cash_open = true;
+    let refunded = advance_listed_prereorg_v16(&c, &deposited, &end, &[])
+        .unwrap()
+        .state;
+    assert_eq!(refunded.snapshot().cash_fen, s.snapshot().cash_fen);
+    assert!(!refunded.snapshot().funded_fen.contains_key("i"));
+    let mut replay = node(4);
+    replay
+        .events
+        .push(ListedReorgPublicEventV16::EndPreReorganization {
+            at: at(4),
+            authority: "termination".into(),
+        });
+    assert!(advance_listed_prereorg_v16(&c, &refunded, &replay, &[]).is_err());
 }
 fn root(id: &str, creditor: &str, amount: u128) -> ListedReorgRootV16 {
     ListedReorgRootV16 {

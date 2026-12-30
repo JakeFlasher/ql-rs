@@ -28,7 +28,7 @@ fn prelude_and_tab_152_exports_and_tab_count() {
 }
 
 #[test]
-fn all_five_scenarios_evaluate_and_satisfy_financial_invariants() {
+fn all_scenarios_evaluate_and_satisfy_financial_invariants() {
     let mut desk = CrossAssetDimTarfDesk::new();
     let scenarios = [
         ScenarioKind::Normal,
@@ -36,6 +36,7 @@ fn all_five_scenarios_evaluate_and_satisfy_financial_invariants() {
         ScenarioKind::EquityCrashMinus15Pct,
         ScenarioKind::CreditWideningPlus100Bp,
         ScenarioKind::StagflationPlus150Bp,
+        ScenarioKind::CurveInversion,
     ];
 
     let mut snaps = Vec::with_capacity(scenarios.len());
@@ -290,6 +291,7 @@ fn desk_workstation_tab_152_live_metric_reacts_smoothly_and_invalid_inputs_retur
         ScenarioKind::EquityCrashMinus15Pct,
         ScenarioKind::CreditWideningPlus100Bp,
         ScenarioKind::StagflationPlus150Bp,
+        ScenarioKind::CurveInversion,
     ];
     let mut values = Vec::with_capacity(scenarios.len());
     for scenario in scenarios {
@@ -336,4 +338,181 @@ fn desk_workstation_tab_152_live_metric_reacts_smoothly_and_invalid_inputs_retur
     let mut bad_corr = base;
     bad_corr.correlations[0] = 1.25;
     assert!(desk.evaluate_market(&bad_corr).is_err());
+}
+
+#[test]
+fn dim_uncached_frame_rejects_bad_layout_before_pricing() {
+    let mut desk = CrossAssetDimTarfDesk::new();
+    desk.base_market_mut().eq_spots.push(50.0);
+    desk.base_market_mut().eq_vols.push(0.1);
+    assert_eq!(
+        desk.render_frame().unwrap_err(),
+        desk.evaluate().unwrap_err()
+    );
+}
+
+#[test]
+fn dim_kls_skew_uses_twenty_five_basis_points_each_side() {
+    use ql_terminal::prelude::{KlsSabrGridConfig, KlsSabrParams, KlsSabrPdeDensity};
+    let snap = CrossAssetDimTarfDesk::new().evaluate().unwrap();
+    let k = snap.kls_sabr_surface();
+    let f = k.forward_1y;
+    let pde = KlsSabrPdeDensity::try_new(
+        KlsSabrParams {
+            forward: f,
+            expiry: 1.,
+            alpha: 0.24 * (f + 0.02).sqrt(),
+            beta: 0.5,
+            rho: -0.25,
+            nu: 0.45,
+            shift: 0.02,
+        },
+        KlsSabrGridConfig {
+            z_steps: 56,
+            t_steps: 18,
+            n_std_dev: 5.,
+        },
+    )
+    .unwrap();
+    let skew = pde.implied_shifted_black_vol(f - 25e-4).unwrap()
+        - pde.implied_shifted_black_vol(f + 25e-4).unwrap();
+    assert!((skew - k.skew_25bp_1y).abs() < 1e-13);
+}
+
+#[test]
+fn projected_cam_uses_the_supplied_correlation_and_rejects_indefinite_input() {
+    let mut desk = CrossAssetDimTarfDesk::new();
+    let mut m = desk.scenario_market();
+    let mut trace = |rho| {
+        m.correlations = vec![0.0, rho, 0.0];
+        desk.evaluate_market(&m)
+            .unwrap()
+            .jy_cirpp_cam()
+            .projected_step_cov_trace
+    };
+    // Linear Gaussian loadings make this variance affine in the Brownian correlation.
+    let center = trace(0.0);
+    let slope = trace(0.5) - trace(-0.5);
+    assert!(slope.abs() > 1e-9);
+    for rho in [0.75, -0.75] {
+        assert!((trace(rho) - center - rho * slope).abs() < 1e-14);
+    }
+    m.correlations = vec![0.0, 0.99, 0.0];
+    assert!(desk.evaluate_market(&m).is_err());
+}
+
+#[test]
+fn live_usd_tenors_follow_each_books_cashflows_and_preserve_the_fixed_layout() {
+    use ql_terminal::{
+        CamImpliedSimmMtmDesk, cam_implied_simm_mtm_desk_live_metric as cam,
+        cross_asset_jy_cirpp_kls_dim_tarf_desk_live_metric as dim,
+    };
+    let market = DeskWorkstation::new().base_market;
+    let base = (dim(&market, 0.), cam(&market, 0.));
+    assert!(base.0 > 0. && base.1 > 0.);
+    for i in 0..6 {
+        let mut bumped = market.clone();
+        if i < 3 {
+            bumped.ois_quotes[i] += 0.003;
+        } else {
+            bumped.fwd_quotes[i - 3] += 0.003;
+        }
+        let (dv, cv) = (dim(&bumped, 0.), cam(&bumped, 0.));
+        assert!(dv > 0. && cv > 0.);
+        assert!((cv - base.1).abs() > 1e-8, "CAM pillar {i}");
+        if i == 5 {
+            // The DIM book's sole 3M-forward swap ends after 18 months.
+            assert!((dv - base.0).abs() < 1e-9);
+        } else {
+            assert!((dv - base.0).abs() > 1e-8, "DIM pillar {i}");
+        }
+    }
+    for m in [
+        CrossAssetDimTarfDesk::new().scenario_market(),
+        CamImpliedSimmMtmDesk::new().scenario_market(),
+    ] {
+        assert_eq!(m.curve_groups[0].quotes, [0.0445, 0.043, 0.047, 0.0455]);
+        assert_eq!(m.curve_groups[1].quotes, [0.0285, 0.0275]);
+    }
+}
+
+#[test]
+fn stressed_tab_marks_match_uncached_repricing_after_combined_edits() {
+    use ql_terminal::{
+        cam_implied_simm_mtm_desk_live_metric as cam,
+        cross_asset_jy_cirpp_kls_dim_tarf_desk_live_metric as dim,
+    };
+    let mut ws = DeskWorkstation::new();
+    ws.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+    let initial = ws.step_tick();
+    ws.base_market.ois_quotes[2] += 0.001;
+    ws.base_market.fwd_quotes[2] += 0.002;
+    ws.base_market.eq_spot += 3.;
+    ws.base_market.inflation_quotes[0].1 -= 0.001;
+    for _ in 0..2 {
+        let frame = ws.step_tick();
+        for (tab, fresh) in [
+            (
+                TabId::CrossAssetJyCirppKlsDimTarfDesk,
+                dim(frame.market(), 0.01),
+            ),
+            (
+                TabId::CamImpliedDynamicSimmMtmXccyLgmCallableDesk,
+                cam(frame.market(), 0.01),
+            ),
+        ] {
+            assert!(fresh > 0.);
+            assert_ne!(initial.tab_live_metric(tab), Some(fresh));
+            assert_eq!(frame.tab_live_metric(tab), Some(fresh));
+        }
+    }
+}
+
+#[test]
+fn unavailable_cds_option_does_not_publish_a_zero_mark() {
+    let mut ws = DeskWorkstation::new();
+    ws.base_market.ois_quotes[..2].fill(0.09);
+    ws.base_market.fwd_quotes[..2].fill(0.0925);
+    let frame = ws.step_tick();
+    let tab = TabId::CrossAssetJyCirppKlsDimTarfDesk;
+    assert_eq!(frame.tab_live_metric(tab), None);
+    assert!(
+        ws.render_dashboard(&frame, false)
+            .contains(&format!("{}: n/a", tab.label()))
+    );
+
+    // In the two-pillar fixture invert the first segment far enough for
+    // negative Jamshidian weights. The checked path still reports the cause.
+    let mut desk = CrossAssetDimTarfDesk::new();
+    let base = desk.evaluate().unwrap();
+    let mut m = desk.scenario_market();
+    m.curve_groups[0].quotes[..2].copy_from_slice(&[0.10, 0.02]);
+    let err = desk.evaluate_market(&m).unwrap_err();
+    assert!(err.message().contains("Jamshidian weights"));
+    assert_eq!(desk.snapshot(), Some(&base));
+    assert_eq!(desk.evaluate().unwrap(), base);
+}
+
+#[test]
+fn cirpp_option_quote_excludes_front_end_protection_and_uses_risky_annuity() {
+    use ql_terminal::prelude::{MultiCurvePortfolioDag, YieldTermStructure, black76_undiscounted};
+    let mut desk = CrossAssetDimTarfDesk::new();
+    let mut dag = MultiCurvePortfolioDag::new();
+    dag.evaluate_portfolio(desk.trades(), &desk.scenario_market())
+        .unwrap();
+    let df = dag.cached_curve_group(0).unwrap().system.curves[0].discount_factor(1.);
+    let snap = desk.evaluate().unwrap();
+    let c = snap.jy_cirpp_cam();
+    let annuity = 1e6 * c.cirpp_cds.risky_pv01;
+    let ko = annuity
+        * black76_undiscounted(
+            c.cirpp_cds.fair_spread,
+            0.0125,
+            c.cirpp_cds_implied_vol,
+            1.,
+            true,
+        );
+    let fep = 1e6 * 0.60 * df * (1. - (-0.02_f64 * 1.03).exp());
+    assert!((ko - c.cirpp_cds_option_payer_ko).abs() < 1e-8);
+    assert!((ko + fep - c.cirpp_cds_option_payer_fep).abs() < 1e-8);
 }

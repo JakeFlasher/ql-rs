@@ -37,8 +37,6 @@ pub use projection_riccati::*;
 pub use simd_aad::*;
 pub use simd_qe_mc::*;
 
-pub(super) type Jet1<T> = crate::jet::Jet1<T, false>;
-
 /// Typed error contract for all `2F-SV-Cheyette` valuation, calibration, ADI, and MC APIs.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum Qg2fSvError {
@@ -65,23 +63,10 @@ pub enum Qg2fSvError {
     CalibrationFailed(String),
 }
 
-// ---------------------------------------------------------------------------
-// Internal complex & smooth special-function helpers over generic `T: Real`
-// ---------------------------------------------------------------------------
-
-pub(crate) use crate::sv_cheyette_swaption_cms::{
-    Cplx, JetCurve, PrimalCurveRef, displaced_black_option, real_decay_moment2, real_decay_ratio,
-    real_log1p_over_x,
+use crate::sv_cheyette::projection::lyapunov_increment;
+use crate::sv_cheyette::{
+    Jet1, JetCurve, PrimalCurveRef, cheyette_g as qg_g, displaced_black_option,
 };
-
-/// Evaluates `G(t, T) = (1 - exp(-kappa * tau)) / kappa` smoothly at `kappa * tau -> 0`.
-#[inline]
-pub(crate) fn qg_g<T: Real>(kappa: T, tau: f64) -> T {
-    if tau <= 0.0 {
-        return T::zero();
-    }
-    real_decay_ratio(kappa * tau) * tau
-}
 
 /// 7-point probabilists' Gauss-Hermite nodes and weights for standard normal `Z ~ N(0, 1)`.
 pub(super) const GH7_Z: [f64; 7] = [
@@ -242,7 +227,19 @@ impl<T: Real> DualCurveSwapLegs<T> {
             annuity_weights[j + 1] = tau;
             // Deterministic multiplicative tenor basis ratio:
             //   beta_{j+1} = (P^f(0, T_j) / P^f(0, T_{j+1})) / (P^d(0, T_j) / P^d(0, T_{j+1})).
-            let beta = (p0_f[j] * p0_d[j + 1]) / (p0_f[j + 1] * p0_d[j]);
+            let beta = if (p0_f[j].val() * p0_d[j + 1].val()).is_normal()
+                && (p0_f[j + 1].val() * p0_d[j].val()).is_normal()
+            {
+                (p0_f[j] * p0_d[j + 1]) / (p0_f[j + 1] * p0_d[j])
+            } else {
+                use ql_math::scaled_math::log_ratio;
+                (log_ratio(p0_f[j], p0_f[j + 1]) - log_ratio(p0_d[j], p0_d[j + 1])).exp()
+            };
+            if !beta.all_lanes_finite() || beta.val() <= 0. {
+                return Err(Qg2fSvError::NumericalFailure(
+                    "invalid swap basis ratio".into(),
+                ));
+            }
             float_coeffs[j] += beta;
             float_coeffs[j + 1] -= T::one();
         }
@@ -327,10 +324,7 @@ impl<T: Real> Qg2fSvModel<T> {
     /// Determinant of the $3 \times 3$ correlation matrix `(W^(1), W^(2), W^V)`.
     #[inline]
     pub fn correlation_determinant(&self) -> T {
-        T::one() + self.rho_12 * self.rho_1v * self.rho_2v * 2.0
-            - self.rho_12 * self.rho_12
-            - self.rho_1v * self.rho_1v
-            - self.rho_2v * self.rho_2v
+        ql_math::correlation3_determinant(self.rho_12, self.rho_1v, self.rho_2v)
     }
 
     /// Validates parameter finiteness, `0 < kappa_1 < kappa_2`, `theta_v > 0`, `epsilon_v >= 0`,
@@ -377,18 +371,12 @@ impl<T: Real> Qg2fSvModel<T> {
             let r12 = self.rho_12.val();
             let r1v = self.rho_1v.val();
             let r2v = self.rho_2v.val();
-            let det = 1.0 + 2.0 * r12 * r1v * r2v - r12 * r12 - r1v * r1v - r2v * r2v;
-            if r12.abs() > 1.0
-                || r1v.abs() > 1.0
-                || r2v.abs() > 1.0
-                || !det.is_finite()
-                || det < -1e-12
-            {
+            if !ql_math::is_psd_correlation3(r12, r1v, r2v) {
                 return Err(Qg2fSvError::NonPsdCorrelation {
                     rho_12: r12,
                     rho_1v: r1v,
                     rho_2v: r2v,
-                    determinant: det,
+                    determinant: ql_math::correlation3_determinant(r12, r1v, r2v),
                 });
             }
             if self.pillars.is_empty()
@@ -438,13 +426,9 @@ impl<T: Real> Qg2fSvModel<T> {
         if t <= 0.0 {
             return [T::zero(), T::zero(), T::zero()];
         }
-        let dv0 = self.v0 - T::one();
         let l11 = self.kappa_1 * 2.0;
         let l12 = self.kappa_1 + self.kappa_2;
         let l22 = self.kappa_2 * 2.0;
-        let d11 = l11 - self.theta_v;
-        let d12 = l12 - self.theta_v;
-        let d22 = l22 - self.theta_v;
 
         let mut y11 = T::zero();
         let mut y12 = T::zero();
@@ -456,17 +440,14 @@ impl<T: Real> Qg2fSvModel<T> {
             if dt <= 0.0 {
                 return;
             }
-            let exp_th = (-self.theta_v * tb).exp();
+            let increment = |lambda| lyapunov_increment(lambda, self.theta_v, self.v0, ta, dt);
             let c11 = s1 * s1;
             let c12 = self.rho_12 * s1 * s2;
             let c22 = s2 * s2;
 
-            y11 = y11 * (-l11 * dt).exp()
-                + c11 * (qg_g(l11, dt) + dv0 * exp_th * (real_decay_ratio(d11 * dt) * dt));
-            y12 = y12 * (-l12 * dt).exp()
-                + c12 * (qg_g(l12, dt) + dv0 * exp_th * (real_decay_ratio(d12 * dt) * dt));
-            y22 = y22 * (-l22 * dt).exp()
-                + c22 * (qg_g(l22, dt) + dv0 * exp_th * (real_decay_ratio(d22 * dt) * dt));
+            y11 = y11 * (-l11 * dt).exp() + c11 * increment(l11);
+            y12 = y12 * (-l12 * dt).exp() + c12 * increment(l12);
+            y22 = y22 * (-l22 * dt).exp() + c22 * increment(l22);
         };
 
         for p in &self.pillars {
@@ -501,6 +482,7 @@ impl<T: Real> Qg2fSvModel<T> {
             if !t.is_finite()
                 || !maturity.is_finite()
                 || t < 0.0
+                || maturity < 0.
                 || maturity < t - 1e-12
                 || !x.iter().all(Real::all_lanes_finite)
                 || !y.iter().all(Real::all_lanes_finite)
@@ -509,7 +491,7 @@ impl<T: Real> Qg2fSvModel<T> {
                     "invalid time or state arguments in zero_coupon_bond",
                 ));
             }
-            if (maturity - t).abs() <= 1e-14 {
+            if maturity <= t {
                 return Ok(T::one());
             }
             let p_t = checked_df(discount_curve, t, "zero_coupon_bond t")?;
@@ -517,7 +499,8 @@ impl<T: Real> Qg2fSvModel<T> {
             let [g1, g2] = self.g_factors(t, maturity);
             let lin = g1 * x[0] + g2 * x[1];
             let quad = g1 * g1 * y[0] + g1 * g2 * y[1] * 2.0 + g2 * g2 * y[2];
-            Ok((p_u / p_t) * (-lin - quad * 0.5).exp())
+            crate::sv_cheyette::affine_bond(p_t, p_u, -lin - quad * 0.5)
+                .ok_or_else(|| Qg2fSvError::NumericalFailure("unrepresentable 2F-SV bond".into()))
         })
     }
 
@@ -536,16 +519,16 @@ impl<T: Real> Qg2fSvModel<T> {
         y: [T; 3],
     ) -> Result<T, Qg2fSvError> {
         TapeScope::rollback_on_err(|| {
-            let p_d = self.zero_coupon_bond(discount_curve, t, maturity, x, y)?;
-            if (maturity - t).abs() <= 1e-14 {
-                return Ok(T::one());
+            // The OIS curve cancels algebraically under deterministic basis.
+            let bond = self.zero_coupon_bond(forward_curve, t, maturity, x, y)?;
+            if maturity > t {
+                TapeScope::probe(|| {
+                    checked_df(discount_curve, t, "forward_zcb OIS t")?;
+                    checked_df(discount_curve, maturity, "forward_zcb OIS maturity")?;
+                    Ok::<_, Qg2fSvError>(())
+                })?;
             }
-            let pd_t = checked_df(discount_curve, t, "forward_zcb OIS t")?;
-            let pd_u = checked_df(discount_curve, maturity, "forward_zcb OIS maturity")?;
-            let pf_t = checked_df(forward_curve, t, "forward_zcb fwd t")?;
-            let pf_u = checked_df(forward_curve, maturity, "forward_zcb fwd maturity")?;
-            let basis_ratio = (pf_u * pd_t) / (pf_t * pd_u);
-            Ok(p_d * basis_ratio)
+            Ok(bond)
         })
     }
 
@@ -579,18 +562,25 @@ impl<T: Real> Qg2fSvModel<T> {
                 let [g1, g2] = self.g_factors(t, tk);
                 let lin = g1 * x[0] + g2 * x[1];
                 let quad = g1 * g1 * y[0] + g1 * g2 * y[1] * 2.0 + g2 * g2 * y[2];
-                let pk = (legs.p0_d[k] / p_t) * (-lin - quad * 0.5).exp();
+                let pk = crate::sv_cheyette::affine_bond(p_t, legs.p0_d[k], -lin - quad * 0.5)
+                    .ok_or_else(|| {
+                        Qg2fSvError::NumericalFailure("unrepresentable swap bond".into())
+                    })?;
                 float_pv += legs.float_coeffs[k] * pk;
                 if legs.annuity_weights[k] > 0.0 {
                     annuity += pk * legs.annuity_weights[k];
                 }
             }
-            if !annuity.all_lanes_finite() || annuity.val() <= 1e-15 {
+            if !annuity.all_lanes_finite() || annuity.val() <= 0. {
                 return Err(Qg2fSvError::NumericalFailure(
                     "non-positive swap annuity".into(),
                 ));
             }
-            Ok((float_pv / annuity, annuity))
+            let rate = float_pv / annuity;
+            if !rate.all_lanes_finite() {
+                return Err(Qg2fSvError::NumericalFailure("non-finite swap rate".into()));
+            }
+            Ok((rate, annuity))
         })
     }
 
@@ -634,7 +624,7 @@ impl<T: Real> Qg2fSvModel<T> {
             }
             g_nodes.push(self.g_factors(t, tk));
         }
-        if !a0.all_lanes_finite() || a0.val() <= 1e-15 {
+        if !a0.all_lanes_finite() || a0.val() <= 0. {
             return Err(Qg2fSvError::NumericalFailure(
                 "non-positive initial swap annuity".into(),
             ));
@@ -670,6 +660,17 @@ impl<T: Real> Qg2fSvModel<T> {
         h[1][0] = h[0][1];
         h[1][1] += q[1] * g_bar[1] * 2.0;
 
+        if !s0.all_lanes_finite()
+            || !q
+                .iter()
+                .chain(&g_bar)
+                .chain(h.iter().flatten())
+                .all(Real::all_lanes_finite)
+        {
+            return Err(Qg2fSvError::NumericalFailure(
+                "non-finite swap derivatives".into(),
+            ));
+        }
         Ok(Qg2fSvSwapDerivatives {
             forward_swap_rate: s0,
             annuity: a0,

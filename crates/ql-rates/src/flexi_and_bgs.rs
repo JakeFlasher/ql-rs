@@ -3,16 +3,17 @@
 //! (`DatedBalanceGuaranteedSwap`, `BgsPrepaymentModel`, `LgmBgsEngine`) under 1-factor Gaussian
 //! short-rate dynamics ([`DatedGsrModel`]).
 
-use crate::dated_nonstandard_swaption::grid::{UniformLagrangeSpline, rollback_expectation_at};
-use crate::{DatedGsrError, DatedGsrModel, GsrGridIntegration, GsrSwaptionGrid};
-use ql_ad::{Real, TapeScope, try_ift_lift_1d};
+use crate::dated_nonstandard_swaption::grid::{RollbackGrid, representable_axis};
+use crate::{DatedGsrError, DatedGsrModel, GsrSwaptionGrid};
+use ql_ad::{Real, TapeScope};
 use ql_curves::{
     CashflowDiscount, DatedCashflowError, RateIndex, RateIndexError, SwapPayment,
     SwapValuationDates, YieldTermStructure, forecast_log_growth,
 };
 use ql_instruments::{IborCoupon, IborCouponConvention, IborCouponError, IndexMarket, SwapType};
-use ql_math::{brent_solve, probabilist_gauss_hermite, solve_tridiagonal};
+use ql_math::{probabilist_gauss_hermite, solve_tridiagonal};
 use ql_time::{Date, DayCounter, Schedule, TimeError};
+use ql_vol::gaussian_exposure::{GaussianTerm, gaussian_exposure_pair};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -64,12 +65,24 @@ pub struct FlexiSwapPeriod<T: Real = f64> {
     pub spread: T,
     pub min_notional: T,
     pub max_notional: T,
+    /// Flexi-swap exercise right. The BGS pool follows its own prepayment model.
     pub can_prepay: bool,
 }
 
 impl<T: Real> FlexiSwapPeriod<T> {
     pub fn decision_date(&self) -> Date {
         self.floating_coupons[0].fixing_date()
+    }
+
+    fn has_cash(&self, dates: SwapValuationDates) -> bool {
+        if inactive(self.max_notional) && inactive(self.min_notional) {
+            return false;
+        }
+        dates.entitled(self.fixed_payment_date)
+            || self
+                .floating_coupons
+                .iter()
+                .any(|c| dates.entitled_coupon(c.payment_date(), c.ex_coupon_date()))
     }
 }
 
@@ -100,12 +113,53 @@ pub struct DatedFlexiSwap<T: Real = f64> {
     periods: Vec<FlexiSwapPeriod<T>>,
 }
 
+fn validate_periods<T: Real>(
+    index: &RateIndex,
+    periods: &[FlexiSwapPeriod<T>],
+    monotone: bool,
+) -> Result<(), FlexiBgsError> {
+    if index.is_overnight() || periods.is_empty() {
+        return Err(FlexiBgsError::InvalidTerms);
+    }
+    for (i, p) in periods.iter().enumerate() {
+        if p.accrual_start >= p.accrual_end
+            || p.fixed_payment_date < p.accrual_start
+            || !p.fixed_accrual_fraction.is_finite()
+            || p.fixed_accrual_fraction <= 0.0
+            || p.floating_coupons.is_empty()
+            || p.floating_coupons.iter().any(|c| c.index() != index)
+            || ![
+                p.fixed_rate,
+                p.gearing,
+                p.spread,
+                p.min_notional,
+                p.max_notional,
+            ]
+            .iter()
+            .all(Real::all_lanes_finite)
+            || p.min_notional.val() < 0.0
+            || p.min_notional.val() > p.max_notional.val()
+        {
+            return Err(FlexiBgsError::InvalidTerms);
+        }
+        if i > 0
+            && (p.accrual_start < periods[i - 1].accrual_end
+                || p.decision_date() <= periods[i - 1].decision_date()
+                || monotone
+                    && (p.max_notional.val() > periods[i - 1].max_notional.val()
+                        || p.min_notional.val() > periods[i - 1].min_notional.val()))
+        {
+            return Err(FlexiBgsError::InvalidTerms);
+        }
+    }
+    Ok(())
+}
+
 fn build_periods_from_schedules<T: Real>(
     fixed_schedule: &Schedule,
     floating_schedule: &Schedule,
     index: Arc<RateIndex>,
     terms: FlexiSwapScheduleTerms<'_, T>,
-    require_monotone_notionals: bool,
 ) -> Result<Vec<FlexiSwapPeriod<T>>, FlexiBgsError> {
     let fd = fixed_schedule.dates();
     let ld = floating_schedule.dates();
@@ -137,26 +191,9 @@ fn build_periods_from_schedules<T: Real>(
             return Err(FlexiBgsError::InvalidTerms);
         }
         let fix_tau = terms.fixed_clock.year_fraction(s, e, Some(s), Some(e));
-        if !fix_tau.is_finite() || fix_tau <= 0.0 {
-            return Err(FlexiBgsError::InvalidTerms);
-        }
         let fix_pay = terms.fixed_payment.pay(e)?;
         let n_min = terms.min_notionals[i];
         let n_max = terms.max_notionals[i];
-        if !n_min.all_lanes_finite()
-            || !n_max.all_lanes_finite()
-            || n_min.val() < 0.0
-            || n_min.val() > n_max.val() + 1e-14
-        {
-            return Err(FlexiBgsError::InvalidTerms);
-        }
-        if require_monotone_notionals
-            && i > 0
-            && (n_max.val() > terms.max_notionals[i - 1].val() + 1e-14
-                || n_min.val() > terms.min_notionals[i - 1].val() + 1e-14)
-        {
-            return Err(FlexiBgsError::InvalidTerms);
-        }
         let k_rate = if terms.fixed_rates.len() == 1 {
             terms.fixed_rates[0]
         } else {
@@ -172,10 +209,6 @@ fn build_periods_from_schedules<T: Real>(
         } else {
             terms.spreads[i]
         };
-        if ![k_rate, g, sp].iter().all(Real::all_lanes_finite) {
-            return Err(FlexiBgsError::InvalidTerms);
-        }
-
         let mut flt_coupons = Vec::with_capacity(ratio);
         for r in 0..ratio {
             let fs = ld[i * ratio + r];
@@ -217,41 +250,7 @@ impl<T: Real> DatedFlexiSwap<T> {
         periods: Vec<FlexiSwapPeriod<T>>,
     ) -> Result<Self, FlexiBgsError> {
         TapeScope::rollback_on_err(|| {
-            if index.is_overnight() || periods.is_empty() {
-                return Err(FlexiBgsError::InvalidTerms);
-            }
-            for (i, p) in periods.iter().enumerate() {
-                if p.accrual_start >= p.accrual_end
-                    || p.fixed_payment_date < p.accrual_start
-                    || !p.fixed_accrual_fraction.is_finite()
-                    || p.fixed_accrual_fraction <= 0.0
-                    || p.floating_coupons.is_empty()
-                    || p.floating_coupons
-                        .iter()
-                        .any(|c| c.index() != index.as_ref())
-                    || ![
-                        p.fixed_rate,
-                        p.gearing,
-                        p.spread,
-                        p.min_notional,
-                        p.max_notional,
-                    ]
-                    .iter()
-                    .all(Real::all_lanes_finite)
-                    || p.min_notional.val() < 0.0
-                    || p.min_notional.val() > p.max_notional.val() + 1e-14
-                {
-                    return Err(FlexiBgsError::InvalidTerms);
-                }
-                if i > 0
-                    && (p.accrual_start < periods[i - 1].accrual_end
-                        || p.decision_date() <= periods[i - 1].decision_date()
-                        || p.max_notional.val() > periods[i - 1].max_notional.val() + 1e-14
-                        || p.min_notional.val() > periods[i - 1].min_notional.val() + 1e-14)
-                {
-                    return Err(FlexiBgsError::InvalidTerms);
-                }
-            }
+            validate_periods(&index, &periods, true)?;
             Ok(Self {
                 side,
                 option_position,
@@ -275,7 +274,6 @@ impl<T: Real> DatedFlexiSwap<T> {
                 floating_schedule,
                 Arc::clone(&index),
                 terms,
-                true,
             )?;
             Self::new(terms.side, terms.option_position, index, periods)
         })
@@ -406,6 +404,10 @@ impl<T: Real> DatedFlexiSwap<T> {
     }
 }
 
+fn inactive<T: Real>(x: T) -> bool {
+    x.val() == 0. && !x.has_nonzero_derivative_lanes()
+}
+
 fn unit_ibor_amount<T: Real, F: YieldTermStructure<T> + ?Sized>(
     coupon: &IborCoupon,
     gearing: T,
@@ -414,6 +416,9 @@ fn unit_ibor_amount<T: Real, F: YieldTermStructure<T> + ?Sized>(
 ) -> Result<T, FlexiBgsError> {
     if coupon.index() != market.history.index() {
         return Err(RateIndexError::WrongHistory.into());
+    }
+    if inactive(gearing) {
+        return Ok(spread * coupon.accrual_fraction());
     }
     let r = if let Some(hist) = coupon.index().historical_fixing(
         coupon.fixing_date(),
@@ -455,13 +460,14 @@ fn deterministic_periods_npv<
         if !nom.all_lanes_finite() {
             return Err(FlexiBgsError::InvalidTerms);
         }
+        if inactive(nom) {
+            continue;
+        }
         if dates.entitled(p.fixed_payment_date) {
             fxd += nom * p.fixed_rate * p.fixed_accrual_fraction * disc.at(p.fixed_payment_date)?;
         }
         for c in &p.floating_coupons {
-            if dates.entitled(c.payment_date())
-                && c.ex_coupon_date().is_none_or(|ex| ex > dates.settlement)
-            {
+            if dates.entitled_coupon(c.payment_date(), c.ex_coupon_date()) {
                 let unit_amt = unit_ibor_amount(c, p.gearing, p.spread, market)?;
                 flt += nom * unit_amt * disc.at(c.payment_date())?;
             }
@@ -478,8 +484,34 @@ fn deterministic_periods_npv<
         .ok_or(FlexiBgsError::InvalidValue)
 }
 
+// The payment-measure covariance accumulates only up to the fixing.
+// The analytic slice conditions at zero, the grid at its decision time.
+fn payment_growth<T: Real, F: YieldTermStructure<T> + ?Sized>(
+    coupon: &IborCoupon,
+    model: &DatedGsrModel<T>,
+    market: &IndexMarket<'_, F>,
+    observation: f64,
+    payment: f64,
+) -> Result<(T, f64, f64, f64), FlexiBgsError> {
+    let (s, e) = (coupon.fixing_value_date(), coupon.fixing_end_date());
+    let tau = coupon.index().day_counter().year_fraction(s, e, None, None);
+    let mut growth = forecast_log_growth(s, e, market.forward, market.curve_clock)?;
+    let start = model.time_from_reference(s)?;
+    let end = model.time_from_reference(e)?;
+    if coupon.payment_date() != e && !model.is_deterministic() {
+        let fix = model.time_from_reference(coupon.fixing_date())?;
+        if fix > observation {
+            let sd = model.deviation(observation, fix);
+            let width = model.mean_reversion_decay(fix, start) * model.g_factor(start, end) * sd;
+            growth += width * ((model.g_factor(fix, end) - model.g_factor(fix, payment)) * sd);
+        }
+    }
+    Ok((growth, tau, start, end))
+}
+
 /// Conditional unit-notional period-$i$ swaplet value at `obs_date` and standardized state `z`
 /// (in currency units at `obs_date`, NOT divided by numeraire).
+#[allow(clippy::too_many_arguments)]
 fn period_unit_npv_at<
     T: Real,
     F: YieldTermStructure<T> + ?Sized,
@@ -492,30 +524,39 @@ fn period_unit_npv_at<
     model: &DatedGsrModel<T>,
     market: &IndexMarket<'_, F>,
     disc_d: &CashflowDiscount<'_, T, D>,
+    dates: SwapValuationDates,
 ) -> Result<T, FlexiBgsError> {
+    if !period.has_cash(dates) {
+        return Ok(T::zero());
+    }
     let t_obs = model.time_from_reference(obs_date)?;
     let p0_obs = disc_d.at(obs_date)?;
-    let y_obs = model.state_variance(t_obs);
-
-    let t_fix_pay = model.time_from_reference(period.fixed_payment_date)?;
-    let zb_fix = model.zerobond_standardized(
-        p0_obs,
-        disc_d.at(period.fixed_payment_date)?,
-        t_obs,
-        t_fix_pay,
-        z,
-    );
-    let fxd = period.fixed_rate * period.fixed_accrual_fraction * zb_fix;
+    let fxd = if dates.entitled(period.fixed_payment_date) {
+        let t_fix_pay = model.time_from_reference(period.fixed_payment_date)?;
+        let zb_fix = model.zerobond_standardized(
+            p0_obs,
+            disc_d.at(period.fixed_payment_date)?,
+            t_obs,
+            t_fix_pay,
+            z,
+        );
+        period.fixed_rate * period.fixed_accrual_fraction * zb_fix
+    } else {
+        T::zero()
+    };
 
     let mut flt = T::zero();
     for c in &period.floating_coupons {
         let pay = c.payment_date();
+        if !dates.entitled_coupon(pay, c.ex_coupon_date()) {
+            continue;
+        }
         let t_pay = model.time_from_reference(pay)?;
         let zb_pay = model.zerobond_standardized(p0_obs, disc_d.at(pay)?, t_obs, t_pay, z);
         let acc = c.accrual_fraction();
         let mut amt = period.spread * acc;
 
-        if period.gearing.val() != 0.0 || period.gearing.has_nonzero_derivative_lanes() {
+        if !inactive(period.gearing) {
             let fix = c.fixing_date();
             if let Some(hist) =
                 c.index()
@@ -526,40 +567,9 @@ fn period_unit_npv_at<
                 if fix < obs_date && (!model.is_deterministic() || fix < market.as_of) {
                     return Err(FlexiBgsError::UnresolvedFixing(fix, obs_date));
                 }
-                let s = c.fixing_value_date();
-                let e = c.fixing_end_date();
-                let tau_idx = c.index().day_counter().year_fraction(s, e, None, None);
-                if !tau_idx.is_finite() || tau_idx <= 0.0 {
-                    return Err(FlexiBgsError::InvalidTerms);
-                }
-                let mut log_g = forecast_log_growth(s, e, market.forward, market.curve_clock)?;
-                if pay != e && !model.is_deterministic() {
-                    let t_fix = model.time_from_reference(fix)?;
-                    if t_fix > t_obs {
-                        let ts = model.time_from_reference(s)?;
-                        let te = model.time_from_reference(e)?;
-                        let gf_e = model.g_factor(t_fix, te);
-                        let v_step = model.conditional_variance(t_obs, t_fix);
-                        log_g += v_step
-                            * (model.g_factor(t_fix, ts) - gf_e)
-                            * (model.g_factor(t_fix, t_pay) - gf_e);
-                    }
-                }
-                let scale = period.gearing * (acc / tau_idx);
-                if t_obs <= 0.0 || y_obs.val() <= 0.0 {
-                    amt += scale * log_g.exp_m1();
-                } else {
-                    let ts = model.time_from_reference(s)?;
-                    let te = model.time_from_reference(e)?;
-                    let gs = model.g_factor(t_obs, ts);
-                    let ge = model.g_factor(t_obs, te);
-                    let g_star = model.g_factor(t_obs, model.forward_measure_time());
-                    let dg = ge - gs;
-                    let exp_arg = log_g
-                        + dg * y_obs.sqrt() * z
-                        + (-dg * g_star + (ge * ge - gs * gs) * 0.5) * y_obs;
-                    amt += scale * exp_arg.exp_m1();
-                }
+                let (log_g, tau, start, end) = payment_growth(c, model, market, t_obs, t_pay)?;
+                let (drift, width) = model.deposit_adjustment(t_obs, start, end);
+                amt += period.gearing * (acc / tau) * (log_g + drift + width * z).exp_m1();
             }
         }
         flt += amt * zb_pay;
@@ -608,7 +618,7 @@ fn eval_flexi_period_choice<T: Real>(
     pos: FlexiOptionPosition,
     v_rolled_at: impl Fn(usize) -> T,
 ) -> T {
-    let cap_idx = if levels[l].val() < p.max_notional.val() - 1e-13 {
+    let cap_idx = if levels[l].val() < p.max_notional.val() {
         l
     } else {
         max_i
@@ -621,7 +631,7 @@ fn eval_flexi_period_choice<T: Real>(
 
     let marginal_slope_at = |ref_idx: usize| -> f64 {
         let target_v = levels[ref_idx].val();
-        if next_max_v.is_none_or(|nm| target_v >= nm - 1e-13) {
+        if next_max_v.is_none_or(|nm| target_v >= nm) {
             return u_i.val();
         }
         // Prefer nearest knot strictly above `target_v` (right-hand continuation slope along
@@ -630,9 +640,9 @@ fn eval_flexi_period_choice<T: Real>(
         let mut below: Option<(usize, f64)> = None;
         for (j, lv) in levels.iter().enumerate() {
             let d = lv.val() - target_v;
-            if d > 1e-13 && above.is_none_or(|(_, bd)| d < bd) {
+            if d > 0. && above.is_none_or(|(_, bd)| d < bd) {
                 above = Some((j, d));
-            } else if d < -1e-13 && below.is_none_or(|(_, bd)| -d < bd) {
+            } else if d < 0. && below.is_none_or(|(_, bd)| -d < bd) {
                 below = Some((j, -d));
             }
         }
@@ -652,7 +662,7 @@ fn eval_flexi_period_choice<T: Real>(
             None => (m, cand),
             Some((bm, bv)) => {
                 let diff = cand.val() - bv.val();
-                if diff.abs() <= 1e-13 && (levels[m].val() - levels[bm].val()).abs() <= 1e-13 {
+                if diff.abs() <= 1e-13 && levels[m].val() == levels[bm].val() {
                     let m_is_smaller = if m == min_i && bm != min_i {
                         true
                     } else if bm == min_i && m != min_i {
@@ -682,7 +692,7 @@ fn eval_flexi_period_choice<T: Real>(
     };
 
     consider(cap_idx);
-    if min_v <= cap_v + 1e-13 && min_i != cap_idx {
+    if min_v <= cap_v && min_i != cap_idx {
         consider(min_i);
     }
     for (m, lv) in levels.iter().enumerate() {
@@ -690,9 +700,7 @@ fn eval_flexi_period_choice<T: Real>(
             continue;
         }
         let mv = lv.val();
-        if mv > min_v + 1e-13
-            && (mv < cap_v - 1e-13 || ((mv - cap_v).abs() <= 1e-13 && level_origin[m] > i))
-        {
+        if mv > min_v && (mv < cap_v || (mv == cap_v && level_origin[m] > i)) {
             consider(m);
         }
     }
@@ -744,7 +752,7 @@ impl LgmFlexiSwapConvolutionEngine {
         dates: SwapValuationDates,
     ) -> Result<FlexiSwapValuation<T>, FlexiBgsError> {
         TapeScope::rollback_on_err(|| {
-            if !self.grid.valid() || model.has_zero_vol_with_nonzero_derivatives() {
+            if !self.grid.valid_for::<T>() || model.has_zero_vol_with_nonzero_derivatives() {
                 return Err(FlexiBgsError::InvalidGrid);
             }
             let origin = model.reference_date();
@@ -759,7 +767,7 @@ impl LgmFlexiSwapConvolutionEngine {
                 swap.upper_bound_vanilla_npv(market, discount, discount_clock, dates)?;
             let periods = swap.periods();
             let first_alive = periods.partition_point(|p| p.decision_date() <= origin);
-            if first_alive >= periods.len() {
+            if !periods[first_alive..].iter().any(|p| p.has_cash(dates)) {
                 return Ok(FlexiSwapValuation {
                     npv: upper_swap_npv,
                     upper_swap_npv,
@@ -784,8 +792,7 @@ impl LgmFlexiSwapConvolutionEngine {
             for (k, period_idx, is_max, rel_i) in raw_knots {
                 let idx = if !k.has_nonzero_derivative_lanes() {
                     if let Some(existing) = levels.iter().position(|prev| {
-                        !prev.has_nonzero_derivative_lanes()
-                            && (k.val() - prev.val()).abs() <= 1e-13
+                        !prev.has_nonzero_derivative_lanes() && k.val() == prev.val()
                     }) {
                         existing
                     } else {
@@ -823,12 +830,6 @@ impl LgmFlexiSwapConvolutionEngine {
             let gsr = rebind_gsr_for_periods(model, &periods[first_alive..])?;
             let disc_origin = CashflowDiscount::new(discount, discount_clock, origin)?;
             let npv_scale = T::one() / disc_origin.at(dates.npv_date)?;
-            let raw_p0_star = discount.discount_factor(gsr.forward_measure_time());
-            let p0_t_star = if raw_p0_star.all_lanes_finite() && raw_p0_star.val() > 0.0 {
-                raw_p0_star
-            } else {
-                T::one()
-            };
 
             if gsr.is_deterministic() {
                 let mut v_next = vec![T::zero(); n_levels];
@@ -837,8 +838,7 @@ impl LgmFlexiSwapConvolutionEngine {
                     let rel_i = i - first_alive;
                     let p = &periods[i];
                     let dec = p.decision_date();
-                    let t_dec = gsr.time_from_reference(dec)?;
-                    let num = gsr.numeraire(disc_origin.at(dec)?, p0_t_star, t_dec, T::zero());
+                    let df = disc_origin.at(dec)?;
                     let u_i = period_unit_npv_at(
                         swap.side(),
                         p,
@@ -847,7 +847,8 @@ impl LgmFlexiSwapConvolutionEngine {
                         &gsr,
                         market,
                         &disc_origin,
-                    )? / num;
+                        dates,
+                    )? * df;
                     u_upper_det += p.max_notional * u_i;
 
                     let next_max_v = periods.get(i + 1).map(|pn| pn.max_notional.val());
@@ -870,7 +871,7 @@ impl LgmFlexiSwapConvolutionEngine {
                     v_next = v_curr;
                 }
                 let init_idx = max_idx[0];
-                let opt_val = (v_next[init_idx] - u_upper_det) * p0_t_star * npv_scale;
+                let opt_val = (v_next[init_idx] - u_upper_det) * npv_scale;
                 let npv = upper_swap_npv + opt_val;
                 return npv
                     .all_lanes_finite()
@@ -885,17 +886,8 @@ impl LgmFlexiSwapConvolutionEngine {
             let is_call = (swap.side() == SwapType::Payer)
                 ^ (swap.option_position() == FlexiOptionPosition::Long);
             let n_pts = self.grid.total_points();
-            let step = 2.0 * self.grid.std_devs / (n_pts - 1) as f64;
-            let z_nodes = self.grid.z_nodes();
-            let need_spline = !matches!(self.grid.integration, GsrGridIntegration::PiecewiseLinear);
-            let gh_storage = match self.grid.integration {
-                GsrGridIntegration::GaussHermite { order } => {
-                    Some(probabilist_gauss_hermite(order).map_err(|_| FlexiBgsError::InvalidGrid)?)
-                }
-                _ => None,
-            };
-            let gh_ref = gh_storage.as_ref().map(|r| (r.nodes(), r.weights()));
-
+            let rollback =
+                RollbackGrid::new(self.grid, is_call).map_err(|_| FlexiBgsError::InvalidGrid)?;
             let mut v_next = vec![vec![T::zero(); n_pts]; n_levels];
             let mut u_upper_next = vec![T::zero(); n_pts];
             let mut next_time: Option<f64> = None;
@@ -905,69 +897,33 @@ impl LgmFlexiSwapConvolutionEngine {
                 let p = &periods[i];
                 let dec = p.decision_date();
                 let t_dec = gsr.time_from_reference(dec)?;
-                let p0_dec = disc_origin.at(dec)?;
+                let deflator = gsr.rollback_discount(disc_origin.at(dec)?, t_dec)?;
 
-                let v_splines: Vec<UniformLagrangeSpline<T>> = if next_time.is_some() && need_spline
-                {
-                    v_next
-                        .iter()
-                        .map(|slice| UniformLagrangeSpline::fit(-self.grid.std_devs, step, slice))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let u_spline = if next_time.is_some() && need_spline {
-                    Some(UniformLagrangeSpline::fit(
-                        -self.grid.std_devs,
-                        step,
-                        &u_upper_next,
-                    ))
-                } else {
-                    None
-                };
-                let trans = next_time.and_then(|t1| gsr.standardized_transition(t_dec, t1));
-
-                let mut v_rolled = vec![vec![T::zero(); n_pts]; n_levels];
-                let mut u_rolled = vec![T::zero(); n_pts];
-                if let Some((rho, sd)) = trans {
-                    for (k, &zk) in z_nodes.iter().enumerate() {
-                        u_rolled[k] = rollback_expectation_at(
-                            &u_upper_next,
-                            u_spline.as_ref(),
-                            gh_ref,
-                            self.grid,
-                            &z_nodes,
-                            rho,
-                            sd,
-                            zk,
-                            is_call,
-                        );
-                        for l in 0..n_levels {
-                            v_rolled[l][k] = rollback_expectation_at(
-                                &v_next[l],
-                                v_splines.get(l),
-                                gh_ref,
-                                self.grid,
-                                &z_nodes,
-                                rho,
-                                sd,
-                                zk,
-                                is_call,
-                            );
-                        }
-                    }
-                }
-
+                let trans = next_time
+                    .map(|t1| gsr.rollback_transition(t_dec, t1))
+                    .transpose()?;
+                let u_rolled = rollback.project(&u_upper_next, trans, None);
+                let v_rolled: Vec<_> = v_next
+                    .iter()
+                    .map(|row| rollback.project(row, trans, None))
+                    .collect();
                 let mut v_curr = vec![vec![T::zero(); n_pts]; n_levels];
                 let mut u_upper_curr = vec![T::zero(); n_pts];
                 let next_max_v = periods.get(i + 1).map(|pn| pn.max_notional.val());
 
-                for (k, &zk) in z_nodes.iter().enumerate() {
+                for (k, &zk) in rollback.nodes.iter().enumerate() {
                     let zt = T::from_f64(zk);
-                    let num = gsr.numeraire(p0_dec, p0_t_star, t_dec, zt);
-                    let u_i =
-                        period_unit_npv_at(swap.side(), p, dec, zt, &gsr, market, &disc_origin)?
-                            / num;
+                    let df = deflator.at(zt)?;
+                    let u_i = period_unit_npv_at(
+                        swap.side(),
+                        p,
+                        dec,
+                        zt,
+                        &gsr,
+                        market,
+                        &disc_origin,
+                        dates,
+                    )? * df;
                     u_upper_curr[k] = u_rolled[k] + p.max_notional * u_i;
 
                     for (l, vc_row) in v_curr.iter_mut().enumerate() {
@@ -995,45 +951,9 @@ impl LgmFlexiSwapConvolutionEngine {
             // Roll back from t_first_alive to t = 0 (z = 0).
             let init_idx = max_idx[0];
             let t_first = next_time.unwrap();
-            let (v0, u0) = if t_first <= 0.0 {
-                let mid = n_pts / 2;
-                (v_next[init_idx][mid], u_upper_next[mid])
-            } else {
-                let (rho0, sd0) = gsr
-                    .standardized_transition(0.0, t_first)
-                    .ok_or(FlexiBgsError::InvalidClock)?;
-                let v_sp = need_spline.then(|| {
-                    UniformLagrangeSpline::fit(-self.grid.std_devs, step, &v_next[init_idx])
-                });
-                let u_sp = need_spline
-                    .then(|| UniformLagrangeSpline::fit(-self.grid.std_devs, step, &u_upper_next));
-                (
-                    rollback_expectation_at(
-                        &v_next[init_idx],
-                        v_sp.as_ref(),
-                        gh_ref,
-                        self.grid,
-                        &z_nodes,
-                        rho0,
-                        sd0,
-                        0.0,
-                        is_call,
-                    ),
-                    rollback_expectation_at(
-                        &u_upper_next,
-                        u_sp.as_ref(),
-                        gh_ref,
-                        self.grid,
-                        &z_nodes,
-                        rho0,
-                        sd0,
-                        0.0,
-                        is_call,
-                    ),
-                )
-            };
-
-            let opt_val = (v0 - u0) * p0_t_star * npv_scale;
+            let v0 = rollback.initial(&v_next[init_idx], &gsr, t_first)?;
+            let u0 = rollback.initial(&u_upper_next, &gsr, t_first)?;
+            let opt_val = (v0 - u0) * npv_scale;
             let npv = upper_swap_npv + opt_val;
             if ![npv, upper_swap_npv, opt_val]
                 .iter()
@@ -1056,7 +976,7 @@ impl LgmFlexiSwapConvolutionEngine {
 // =============================================================================
 
 /// Decomposed horizontal notional slice in [`FlexiSwapSwaptionReplicationEngine`]
-/// (Jamshidian 2005, *"Replication of Flexi-Swaps"*).
+/// (Evers and Jamshidian 2005, *"Replication of Flexi-Swaps"*).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlexiSwapReplicationSlice<T: Real = f64> {
     pub start_period: usize,
@@ -1076,17 +996,17 @@ pub struct FlexiSwapReplicationResult<T: Real = f64> {
     pub slices: Vec<FlexiSwapReplicationSlice<T>>,
 }
 
-/// Jamshidian (2005) / ORE horizontal tranche decomposition engine for [`DatedFlexiSwap`].
+/// Evers and Jamshidian (2005) / ORE horizontal tranche decomposition for [`DatedFlexiSwap`].
 ///
 /// Decomposes optional notional reductions $[N_i^{\min}, N_i^{\max}]$ into independent horizontal
-/// tranches, pricing 1-exercise tranches via exact analytical Jamshidian 1F Gaussian bond/swaplet
-/// decomposition (or grid rollback) and multi-exercise tranches via Bermudan `DatedGsrModel`
+/// tranches, pricing single-exercise tranches by Gaussian integration over the
+/// exercise regions or grid rollback, and multi-exercise tranches via Bermudan `DatedGsrModel`
 /// state-grid swaptions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FlexiSwapSwaptionReplicationEngine {
     pub grid: GsrSwaptionGrid,
-    /// When `true` (default), single-exercise slices are priced in exact analytical closed form
-    /// under `DatedGsrModel` via single-crossing root + `try_ift_lift_1d` + `norm_cdf`.
+    /// Integrate single-exercise slices analytically under `DatedGsrModel`,
+    /// including disjoint exercise regions for signed cashflows (default).
     pub analytic_european_slices: bool,
 }
 
@@ -1122,7 +1042,7 @@ impl FlexiSwapSwaptionReplicationEngine {
         dates: SwapValuationDates,
     ) -> Result<FlexiSwapReplicationResult<T>, FlexiBgsError> {
         TapeScope::rollback_on_err(|| {
-            if !self.grid.valid() || model.has_zero_vol_with_nonzero_derivatives() {
+            if !self.grid.valid_for::<T>() || model.has_zero_vol_with_nonzero_derivatives() {
                 return Err(FlexiBgsError::InvalidGrid);
             }
             let origin = model.reference_date();
@@ -1137,7 +1057,7 @@ impl FlexiSwapSwaptionReplicationEngine {
                 swap.upper_bound_vanilla_npv(market, discount, discount_clock, dates)?;
             let periods = swap.periods();
             let first_alive = periods.partition_point(|p| p.decision_date() <= origin);
-            if first_alive >= periods.len() {
+            if !periods[first_alive..].iter().any(|p| p.has_cash(dates)) {
                 return Ok(FlexiSwapReplicationResult {
                     npv: upper_swap_npv,
                     upper_swap_npv,
@@ -1178,7 +1098,7 @@ impl FlexiSwapSwaptionReplicationEngine {
                     }
                 };
                 let curr_lower = eff_lower[i];
-                if (curr_upper.val() - curr_lower.val()) > 1e-13
+                if curr_upper.val() > curr_lower.val()
                     || (curr_upper - curr_lower).has_nonzero_derivative_lanes()
                 {
                     for j in i..n {
@@ -1187,20 +1107,20 @@ impl FlexiSwapSwaptionReplicationEngine {
                         } else {
                             T::zero()
                         };
-                        let step_down = next_upper.val() < curr_upper.val() - 1e-14
-                            || ((curr_upper.val() - next_upper.val()).abs() <= 1e-14
-                                && curr_upper.val() > curr_lower.val() + 1e-14
+                        let step_down = next_upper.val() < curr_upper.val()
+                            || (curr_upper.val() == next_upper.val()
+                                && curr_upper.val() > curr_lower.val()
                                 && (curr_upper.has_nonzero_derivative_lanes()
                                     || next_upper.has_nonzero_derivative_lanes())
                                 && (curr_upper - next_upper).has_nonzero_derivative_lanes());
                         if step_down
-                            && ((curr_upper.val() - curr_lower.val()) > 1e-14
+                            && (curr_upper.val() > curr_lower.val()
                                 || (curr_upper - curr_lower).has_nonzero_derivative_lanes())
                         {
                             let d1 = curr_upper - next_upper;
                             let d2 = curr_upper - curr_lower;
                             let vol = if d1.val() <= d2.val() { d1 } else { d2 };
-                            if vol.val() > 1e-14 || vol.has_nonzero_derivative_lanes() {
+                            if vol.val() > 0. || vol.has_nonzero_derivative_lanes() {
                                 let ex_periods: Vec<usize> =
                                     (i..=j).filter(|&p_idx| periods[p_idx].can_prepay).collect();
                                 if !ex_periods.is_empty() {
@@ -1220,12 +1140,6 @@ impl FlexiSwapSwaptionReplicationEngine {
             let gsr = rebind_gsr_for_periods(model, &periods[first_alive..])?;
             let disc_origin = CashflowDiscount::new(discount, discount_clock, origin)?;
             let npv_scale = T::one() / disc_origin.at(dates.npv_date)?;
-            let raw_p0_star = discount.discount_factor(gsr.forward_measure_time());
-            let p0_t_star = if raw_p0_star.all_lanes_finite() && raw_p0_star.val() > 0.0 {
-                raw_p0_star
-            } else {
-                T::one()
-            };
             // Long holder cancels when underlying < 0 (opposite swaption); Short party faces
             // counterparty cancellation when underlying > 0 (same-side swaption, subtracted).
             let (cancel_side, pos_sign) = match (swap.side(), swap.option_position()) {
@@ -1288,6 +1202,7 @@ impl FlexiSwapSwaptionReplicationEngine {
                             &gsr,
                             market,
                             &disc_origin,
+                            dates,
                             npv_scale,
                         )?
                     } else {
@@ -1299,7 +1214,7 @@ impl FlexiSwapSwaptionReplicationEngine {
                             &gsr,
                             market,
                             &disc_origin,
-                            p0_t_star,
+                            dates,
                             npv_scale,
                             self.grid,
                         )?
@@ -1333,7 +1248,7 @@ impl FlexiSwapSwaptionReplicationEngine {
                         &gsr,
                         market,
                         &disc_origin,
-                        p0_t_star,
+                        dates,
                         npv_scale,
                         self.grid,
                     )?;
@@ -1343,7 +1258,7 @@ impl FlexiSwapSwaptionReplicationEngine {
                     let comp_nom = comp
                         .iter()
                         .fold(T::zero(), |acc, &idx| acc + raw_slices[idx].2);
-                    let avg_unit = if comp_nom.val() > 1e-15 {
+                    let avg_unit = if comp_nom.val() > 0. {
                         comp_val / comp_nom
                     } else {
                         T::zero()
@@ -1381,8 +1296,8 @@ impl FlexiSwapSwaptionReplicationEngine {
     }
 }
 
-/// Exact analytical 1-factor Gaussian Jamshidian / exponential-sum pricing for a single-exercise
-/// European slice swaption (supporting both single-curve and multi-curve projection/discounting).
+/// Signed discounted cashflows in the exercise-date forward measure.
+#[allow(clippy::too_many_arguments)]
 fn price_analytic_european_slice_swaption<
     T: Real,
     F: YieldTermStructure<T> + ?Sized,
@@ -1394,13 +1309,14 @@ fn price_analytic_european_slice_swaption<
     model: &DatedGsrModel<T>,
     market: &IndexMarket<'_, F>,
     disc_d: &CashflowDiscount<'_, T, D>,
+    dates: SwapValuationDates,
     npv_scale: T,
 ) -> Result<T, FlexiBgsError> {
     let t_exp = model.time_from_reference(expiry)?;
     let p0_exp = disc_d.at(expiry)?;
-    let y_exp = model.state_variance(t_exp);
+    let sd = model.deviation(0., t_exp);
 
-    if t_exp <= 0.0 || y_exp.val() <= 0.0 || model.is_deterministic() {
+    if sd.val() == 0. {
         let u0 =
             slice_periods
                 .iter()
@@ -1414,157 +1330,84 @@ fn price_analytic_european_slice_swaption<
                             model,
                             market,
                             disc_d,
+                            dates,
                         )?)
                 })?;
         return Ok((u0 * p0_exp).max_val(T::zero()) * npv_scale);
     }
 
-    // Build exact exponential terms under the `expiry`-forward measure Q^{expiry}:
-    // At expiry, let x_{t_exp} = sqrt(y_exp) * w, w ~ N(0, 1) under Q^{expiry}.
-    // For any date T >= expiry, P_d(expiry, T; w) = (P_d(0,T)/P_d(0,expiry)) * exp(-g_T*sqrt(y)*w - 0.5*g_T^2*y).
-    // Thus E_0[Payoff^+ / B(expiry)] = P_d(0, expiry) * E^{Q^{expiry}}[U(w)^+] where
-    // P_d(0, expiry) * U(w) = sum_k c_k * exp(beta_k * w - 0.5 * beta_k^2)!
-    // Notice E[c_k * exp(beta_k * w - 0.5 * beta_k^2) * 1_{w > w*}] = c_k * Phi(beta_k - w*),
-    // and for 1_{w < w*} it is c_k * Phi(w* - beta_k)!
-    let sqrt_y = y_exp.sqrt();
-    let flt_sign = if cancel_side == SwapType::Payer {
-        1.0
+    let sign = if cancel_side == SwapType::Payer {
+        1.
     } else {
-        -1.0
+        -1.
     };
-    let fxd_sign = -flt_sign;
-
-    // Each term `(c_k, beta_k)` contributes `c_k * exp(beta_k * w - 0.5 * beta_k^2)` to `P_d(0, expiry) * U(w)`.
-    let mut terms: Vec<(T, T)> = Vec::new();
+    let mut terms = Vec::new();
     for p in slice_periods {
-        let t_fix_pay = model.time_from_reference(p.fixed_payment_date)?;
-        let g_fix = model.g_factor(t_exp, t_fix_pay);
-        let c_fix = p.fixed_rate
-            * (p.fixed_accrual_fraction * fxd_sign)
-            * disc_d.at(p.fixed_payment_date)?;
-        terms.push((c_fix, -g_fix * sqrt_y));
-
+        if dates.entitled(p.fixed_payment_date) {
+            let pay = model.time_from_reference(p.fixed_payment_date)?;
+            terms.push(GaussianTerm {
+                pv: p.fixed_rate
+                    * (-sign * p.fixed_accrual_fraction)
+                    * disc_d.at(p.fixed_payment_date)?,
+                vol: model.g_factor(t_exp, pay) * sd,
+            });
+        }
         for c in &p.floating_coupons {
             let pay = c.payment_date();
+            if !dates.entitled_coupon(pay, c.ex_coupon_date()) {
+                continue;
+            }
             let t_pay = model.time_from_reference(pay)?;
-            let g_pay = model.g_factor(t_exp, t_pay);
-            let p0_pay = disc_d.at(pay)?;
-            let acc = c.accrual_fraction();
-
-            if p.spread.val() != 0.0 || p.spread.has_nonzero_derivative_lanes() {
-                terms.push((p.spread * (acc * flt_sign) * p0_pay, -g_pay * sqrt_y));
+            let vol = model.g_factor(t_exp, t_pay) * sd;
+            let unit = disc_d.at(pay)? * (sign * c.accrual_fraction());
+            if !inactive(p.spread) {
+                terms.push(GaussianTerm {
+                    pv: unit * p.spread,
+                    vol,
+                });
             }
-            if p.gearing.val() != 0.0 || p.gearing.has_nonzero_derivative_lanes() {
-                let fix = c.fixing_date();
-                if let Some(hist) =
-                    c.index()
-                        .historical_fixing(fix, market.as_of, market.policy, market.history)?
-                {
-                    terms.push((
-                        (p.gearing * hist) * (acc * flt_sign) * p0_pay,
-                        -g_pay * sqrt_y,
-                    ));
-                } else {
-                    if fix < expiry {
-                        return Err(FlexiBgsError::UnresolvedFixing(fix, expiry));
-                    }
-                    let s = c.fixing_value_date();
-                    let e = c.fixing_end_date();
-                    let tau_idx = c.index().day_counter().year_fraction(s, e, None, None);
-                    let mut log_g = forecast_log_growth(s, e, market.forward, market.curve_clock)?;
-                    if pay != e {
-                        let t_fix = model.time_from_reference(fix)?;
-                        if t_fix > t_exp {
-                            let ts = model.time_from_reference(s)?;
-                            let te = model.time_from_reference(e)?;
-                            let gf_e = model.g_factor(t_fix, te);
-                            let v_step = model.conditional_variance(t_exp, t_fix);
-                            log_g += v_step
-                                * (model.g_factor(t_fix, ts) - gf_e)
-                                * (model.g_factor(t_fix, t_pay) - gf_e);
-                        }
-                    }
-                    let ts = model.time_from_reference(s)?;
-                    let te = model.time_from_reference(e)?;
-                    let gs = model.g_factor(t_exp, ts);
-                    let ge = model.g_factor(t_exp, te);
-                    let dg = ge - gs;
-                    let mult = p.gearing * ((acc / tau_idx) * flt_sign) * p0_pay;
-                    // P_f(t_exp, s; w)/P_f(t_exp, e; w) * P_d(t_exp, pay; w)
-                    // has w-coefficient (dg - g_pay)*sqrt_y and deterministic mean:
-                    // exp(log_g + 0.5*(ge^2 - gs^2)*y - g_pay*0.5*?):
-                    // Check carefully:
-                    // At x = sqrt_y * w:
-                    // P_f(s)/P_f(e) = exp(log_g + (ge - gs)*sqrt_y*w + 0.5*(ge^2 - gs^2)*y_exp)
-                    // P_d(pay) = (p0_pay / p0_exp) * exp(-g_pay*sqrt_y*w - 0.5*g_pay^2*y_exp)
-                    // Multiply by p0_exp:
-                    // p0_pay * exp(log_g + (dg - g_pay)*sqrt_y*w + 0.5*(ge^2 - gs^2 - g_pay^2)*y_exp)
-                    // Write beta_1 = (dg - g_pay)*sqrt_y:
-                    // 0.5*(ge^2 - gs^2 - g_pay^2)*y_exp = -0.5*beta_1^2 + (dg*ge - ?):
-                    // Wait: 0.5*(ge^2 - gs^2 - g_pay^2) + 0.5*(ge - gs - g_pay)^2
-                    //     = 0.5*(ge^2 - gs^2 - g_pay^2 + ge^2 + gs^2 + g_pay^2 - 2*ge*gs - 2*(ge-gs)*g_pay)
-                    //     = ge*(ge - gs) - (ge - gs)*g_pay = dg * (ge - g_pay)!
-                    // When pay == e (standard), ge == g_pay so dg * (ge - g_pay) == 0!
-                    let beta_1 = (dg - g_pay) * sqrt_y;
-                    let conv_shift = dg * (ge - g_pay) * y_exp;
-                    let c_1 = mult * (log_g + conv_shift).exp();
-                    terms.push((c_1, beta_1));
-                    terms.push((-mult, -g_pay * sqrt_y));
+            if inactive(p.gearing) {
+                continue;
+            }
+            let fix = c.fixing_date();
+            if let Some(hist) =
+                c.index()
+                    .historical_fixing(fix, market.as_of, market.policy, market.history)?
+            {
+                terms.push(GaussianTerm {
+                    pv: unit * p.gearing * hist,
+                    vol,
+                });
+            } else {
+                if fix < expiry {
+                    return Err(FlexiBgsError::UnresolvedFixing(fix, expiry));
                 }
+                let (growth, tau, start, end) = payment_growth(c, model, market, 0., t_pay)?;
+                let mult = unit * p.gearing / tau;
+                // The deposit ratio offsets part of the payment-bond loading.
+                let width =
+                    model.mean_reversion_decay(t_exp, start) * model.g_factor(start, end) * sd;
+                let deposit_vol = vol - width;
+                // Keep near-par growth apart from the two principal legs.
+                let gross = if growth.val().abs() < 0.5 {
+                    terms.push(GaussianTerm {
+                        pv: mult * growth.exp_m1(),
+                        vol: deposit_vol,
+                    });
+                    mult
+                } else {
+                    mult * growth.exp()
+                };
+                terms.push(GaussianTerm {
+                    pv: gross,
+                    vol: deposit_vol,
+                });
+                terms.push(GaussianTerm { pv: -mult, vol });
             }
         }
     }
-
-    let eval_f64 = |w: f64| -> f64 {
-        let mut acc = 0.0;
-        for (c, b) in &terms {
-            let bv = b.val();
-            acc += c.val() * (bv * w - 0.5 * bv * bv).exp();
-        }
-        acc
-    };
-
-    // Payer swaption increases with w; Receiver swaption decreases with w.
-    let f_lo = eval_f64(-16.0);
-    let f_hi = eval_f64(16.0);
-    if f_lo <= 0.0 && f_hi <= 0.0 {
-        return Ok(T::zero());
-    }
-    if f_lo >= 0.0 && f_hi >= 0.0 {
-        let sum_all = terms.iter().fold(T::zero(), |a, (c, _)| a + *c);
-        return Ok(sum_all * npv_scale);
-    }
-
-    let w_star_0 =
-        brent_solve(eval_f64, -16.0, 16.0, 1e-14, 200).map_err(|_| FlexiBgsError::InvalidValue)?;
-    let w_t0 = T::from_f64(w_star_0);
-    let mut r_val = T::zero();
-    let mut r_dw = T::zero();
-    let mut r_dww = 0.0;
-    for &(c, b) in &terms {
-        let term = c * (b * w_t0 - b * b * 0.5).exp();
-        r_val += term;
-        r_dw += term * b;
-        r_dww += term.val() * b.val() * b.val();
-    }
-    let w_star = if r_dw.val().abs() > 1e-15 {
-        let inv = 1.0 / r_dw.val().abs();
-        try_ift_lift_1d(w_star_0, |_| r_val * inv, r_dw * inv, r_dww * inv).unwrap_or(w_t0)
-    } else {
-        w_t0
-    };
-
-    let exerc_upper = cancel_side == SwapType::Payer;
-    let mut pv0 = T::zero();
-    for &(c, b) in &terms {
-        let prob = if exerc_upper {
-            (b - w_star).norm_cdf()
-        } else {
-            (w_star - b).norm_cdf()
-        };
-        pv0 += c * prob;
-    }
-    Ok(pv0 * npv_scale)
+    let (positive, _) = gaussian_exposure_pair(&terms).map_err(|_| FlexiBgsError::InvalidValue)?;
+    Ok(positive * npv_scale)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1580,7 +1423,7 @@ fn price_bermudan_slice_swaption<
     model: &DatedGsrModel<T>,
     market: &IndexMarket<'_, F>,
     disc_d: &CashflowDiscount<'_, T, D>,
-    p0_t_star: T,
+    dates: SwapValuationDates,
     npv_scale: T,
     grid: GsrSwaptionGrid,
 ) -> Result<T, FlexiBgsError> {
@@ -1588,30 +1431,27 @@ fn price_bermudan_slice_swaption<
         let mut best = T::zero();
         for &ex_idx in ex_periods {
             let dec = slice_periods[ex_idx - slice_start_idx].decision_date();
-            let t_dec = model.time_from_reference(dec)?;
             let mut u_sum = T::zero();
             for p in &slice_periods[(ex_idx - slice_start_idx)..] {
-                u_sum += period_unit_npv_at(cancel_side, p, dec, T::zero(), model, market, disc_d)?;
+                u_sum += period_unit_npv_at(
+                    cancel_side,
+                    p,
+                    dec,
+                    T::zero(),
+                    model,
+                    market,
+                    disc_d,
+                    dates,
+                )?;
             }
-            let num = model.numeraire(disc_d.at(dec)?, p0_t_star, t_dec, T::zero());
-            best = best.max_val((u_sum / num).max_val(T::zero()));
+            best = best.max_val((u_sum * disc_d.at(dec)?).max_val(T::zero()));
         }
-        return Ok(best * p0_t_star * npv_scale);
+        return Ok(best * npv_scale);
     }
 
     let is_call = cancel_side == SwapType::Payer;
     let n_pts = grid.total_points();
-    let step = 2.0 * grid.std_devs / (n_pts - 1) as f64;
-    let z_nodes = grid.z_nodes();
-    let need_spline = !matches!(grid.integration, GsrGridIntegration::PiecewiseLinear);
-    let gh_storage = match grid.integration {
-        GsrGridIntegration::GaussHermite { order } => {
-            Some(probabilist_gauss_hermite(order).map_err(|_| FlexiBgsError::InvalidGrid)?)
-        }
-        _ => None,
-    };
-    let gh_ref = gh_storage.as_ref().map(|r| (r.nodes(), r.weights()));
-
+    let rollback = RollbackGrid::new(grid, is_call).map_err(|_| FlexiBgsError::InvalidGrid)?;
     let mut v_next = vec![T::zero(); n_pts];
     let mut u_next = vec![T::zero(); n_pts];
     let mut next_time: Option<f64> = None;
@@ -1621,53 +1461,23 @@ fn price_bermudan_slice_swaption<
         let p = &slice_periods[rel_i];
         let dec = p.decision_date();
         let t_dec = model.time_from_reference(dec)?;
-        let p0_dec = disc_d.at(dec)?;
+        let deflator = model.rollback_discount(disc_d.at(dec)?, t_dec)?;
         let is_ex = ex_periods.binary_search(&(slice_start_idx + rel_i)).is_ok();
 
-        let v_sp = (next_time.is_some() && need_spline)
-            .then(|| UniformLagrangeSpline::fit(-grid.std_devs, step, &v_next));
-        let u_sp = (next_time.is_some() && need_spline)
-            .then(|| UniformLagrangeSpline::fit(-grid.std_devs, step, &u_next));
-        let trans = next_time.and_then(|t1| model.standardized_transition(t_dec, t1));
-
-        let mut v_curr = vec![T::zero(); n_pts];
-        let mut u_curr = vec![T::zero(); n_pts];
-
-        for (k, &zk) in z_nodes.iter().enumerate() {
-            let (vr, ur) = if let Some((rho, sd)) = trans {
-                (
-                    rollback_expectation_at(
-                        &v_next,
-                        v_sp.as_ref(),
-                        gh_ref,
-                        grid,
-                        &z_nodes,
-                        rho,
-                        sd,
-                        zk,
-                        is_call,
-                    ),
-                    rollback_expectation_at(
-                        &u_next,
-                        u_sp.as_ref(),
-                        gh_ref,
-                        grid,
-                        &z_nodes,
-                        rho,
-                        sd,
-                        zk,
-                        is_call,
-                    ),
-                )
-            } else {
-                (T::zero(), T::zero())
-            };
+        let trans = next_time
+            .map(|t1| model.rollback_transition(t_dec, t1))
+            .transpose()?;
+        let mut v_curr = rollback.project(&v_next, trans, None);
+        let mut u_curr = rollback.project(&u_next, trans, None);
+        for (k, &zk) in rollback.nodes.iter().enumerate() {
             let zt = T::from_f64(zk);
-            let num = model.numeraire(p0_dec, p0_t_star, t_dec, zt);
-            let u_i = period_unit_npv_at(cancel_side, p, dec, zt, model, market, disc_d)? / num;
-            let u_tot = ur + u_i;
-            u_curr[k] = u_tot;
-            v_curr[k] = if is_ex { vr.max_val(u_tot) } else { vr };
+            let df = deflator.at(zt)?;
+            let u_i =
+                period_unit_npv_at(cancel_side, p, dec, zt, model, market, disc_d, dates)? * df;
+            u_curr[k] += u_i;
+            if is_ex {
+                v_curr[k] = v_curr[k].max_val(u_curr[k]);
+            }
         }
         v_next = v_curr;
         u_next = u_curr;
@@ -1675,26 +1485,8 @@ fn price_bermudan_slice_swaption<
     }
 
     let t_first = next_time.unwrap();
-    let v0 = if t_first <= 0.0 {
-        v_next[n_pts / 2]
-    } else {
-        let (rho0, sd0) = model
-            .standardized_transition(0.0, t_first)
-            .ok_or(FlexiBgsError::InvalidClock)?;
-        let v_sp = need_spline.then(|| UniformLagrangeSpline::fit(-grid.std_devs, step, &v_next));
-        rollback_expectation_at(
-            &v_next,
-            v_sp.as_ref(),
-            gh_ref,
-            grid,
-            &z_nodes,
-            rho0,
-            sd0,
-            0.0,
-            is_call,
-        )
-    };
-    Ok(v0 * p0_t_star * npv_scale)
+    let v0 = rollback.initial(&v_next, model, t_first)?;
+    Ok(v0 * npv_scale)
 }
 
 fn exercises_intersect(a: &[usize], b: &[usize]) -> bool {
@@ -1724,7 +1516,7 @@ fn price_coupled_slice_group<
     model: &DatedGsrModel<T>,
     market: &IndexMarket<'_, F>,
     disc_d: &CashflowDiscount<'_, T, D>,
-    p0_t_star: T,
+    dates: SwapValuationDates,
     npv_scale: T,
     grid: GsrSwaptionGrid,
 ) -> Result<T, FlexiBgsError> {
@@ -1743,10 +1535,9 @@ fn price_coupled_slice_group<
         for i in (p_start..p_end).rev() {
             let p = &periods[i];
             let dec = p.decision_date();
-            let t_dec = model.time_from_reference(dec)?;
-            let num = model.numeraire(disc_d.at(dec)?, p0_t_star, t_dec, T::zero());
             let u_i =
-                period_unit_npv_at(cancel_side, p, dec, T::zero(), model, market, disc_d)? / num;
+                period_unit_npv_at(cancel_side, p, dec, T::zero(), model, market, disc_d, dates)?
+                    * disc_d.at(dec)?;
             let (alive_start, alive_end) = active_bounds(i);
 
             let mut v_curr = vec![T::zero(); r + 1];
@@ -1777,24 +1568,12 @@ fn price_coupled_slice_group<
             }
             v_next = v_curr;
         }
-        return Ok(v_next[r] * p0_t_star * npv_scale);
+        return Ok(v_next[r] * npv_scale);
     }
 
     let is_call = cancel_side == SwapType::Payer;
     let n_pts = grid.total_points();
-    let step = 2.0 * grid.std_devs / (n_pts - 1) as f64;
-    let z_nodes = grid.z_nodes();
-    let need_spline = !matches!(grid.integration, GsrGridIntegration::PiecewiseLinear);
-    let gh_storage = match grid.integration {
-        GsrGridIntegration::GaussHermite { order } => {
-            Some(probabilist_gauss_hermite(order).map_err(|_| FlexiBgsError::InvalidGrid)?)
-        }
-        _ => None,
-    };
-    let gh_ref = gh_storage
-        .as_ref()
-        .map(|rule| (rule.nodes(), rule.weights()));
-
+    let rollback = RollbackGrid::new(grid, is_call).map_err(|_| FlexiBgsError::InvalidGrid)?;
     let mut v_next = vec![vec![T::zero(); n_pts]; r + 1];
     let mut next_time: Option<f64> = None;
 
@@ -1802,32 +1581,16 @@ fn price_coupled_slice_group<
         let p = &periods[i];
         let dec = p.decision_date();
         let t_dec = model.time_from_reference(dec)?;
-        let p0_dec = disc_d.at(dec)?;
+        let deflator = model.rollback_discount(disc_d.at(dec)?, t_dec)?;
         let (alive_start, alive_end) = active_bounds(i);
 
-        let trans = next_time.and_then(|t1| model.standardized_transition(t_dec, t1));
-        let mut v_rolled = vec![vec![T::zero(); n_pts]; r + 1];
-        if let Some((rho, sd)) = trans {
-            let roll_lo = alive_start.min(alive_end);
-            for q in roll_lo..=alive_end {
-                let sp = need_spline
-                    .then(|| UniformLagrangeSpline::fit(-grid.std_devs, step, &v_next[q]));
-                for (k, &zk) in z_nodes.iter().enumerate() {
-                    v_rolled[q][k] = rollback_expectation_at(
-                        &v_next[q],
-                        sp.as_ref(),
-                        gh_ref,
-                        grid,
-                        &z_nodes,
-                        rho,
-                        sd,
-                        zk,
-                        is_call,
-                    );
-                }
-            }
+        let trans = next_time
+            .map(|t1| model.rollback_transition(t_dec, t1))
+            .transpose()?;
+        let mut v_rolled = vec![Vec::new(); r + 1];
+        for q in alive_start.min(alive_end)..=alive_end {
+            v_rolled[q] = rollback.project(&v_next[q], trans, None);
         }
-
         let mut v_curr = vec![vec![T::zero(); n_pts]; r + 1];
         if alive_start >= alive_end {
             for q in alive_start..=r {
@@ -1838,10 +1601,11 @@ fn price_coupled_slice_group<
             for q in (alive_start..alive_end).rev() {
                 cancelled_nom[q] = cancelled_nom[q + 1] + bottom_to_top[q].2;
             }
-            for (k, &zk) in z_nodes.iter().enumerate() {
+            for (k, &zk) in rollback.nodes.iter().enumerate() {
                 let zt = T::from_f64(zk);
-                let num = model.numeraire(p0_dec, p0_t_star, t_dec, zt);
-                let u_i = period_unit_npv_at(cancel_side, p, dec, zt, model, market, disc_d)? / num;
+                let df = deflator.at(zt)?;
+                let u_i =
+                    period_unit_npv_at(cancel_side, p, dec, zt, model, market, disc_d, dates)? * df;
                 for q in alive_start..=alive_end {
                     if !p.can_prepay {
                         v_curr[q][k] = cancelled_nom[q] * u_i + v_rolled[q][k];
@@ -1864,27 +1628,8 @@ fn price_coupled_slice_group<
     }
 
     let t_first = next_time.unwrap();
-    let v0 = if t_first <= 0.0 {
-        v_next[r][n_pts / 2]
-    } else {
-        let (rho0, sd0) = model
-            .standardized_transition(0.0, t_first)
-            .ok_or(FlexiBgsError::InvalidClock)?;
-        let v_sp =
-            need_spline.then(|| UniformLagrangeSpline::fit(-grid.std_devs, step, &v_next[r]));
-        rollback_expectation_at(
-            &v_next[r],
-            v_sp.as_ref(),
-            gh_ref,
-            grid,
-            &z_nodes,
-            rho0,
-            sd0,
-            0.0,
-            is_call,
-        )
-    };
-    Ok(v0 * p0_t_star * npv_scale)
+    let v0 = rollback.initial(&v_next[r], model, t_first)?;
+    Ok(v0 * npv_scale)
 }
 
 // =============================================================================
@@ -1920,6 +1665,24 @@ impl<T: Real> BgsPrepaymentModel<T> {
         incentive_slope: T,
         mortgage_spread: T,
     ) -> Result<Self, FlexiBgsError> {
+        let result = Self {
+            pool_coupon,
+            base_cpr,
+            max_cpr,
+            incentive_slope,
+            mortgage_spread,
+        };
+        result.validate()?;
+        Ok(result)
+    }
+    fn validate(&self) -> Result<(), FlexiBgsError> {
+        let Self {
+            pool_coupon,
+            base_cpr,
+            max_cpr,
+            incentive_slope,
+            mortgage_spread,
+        } = *self;
         if ![
             pool_coupon,
             base_cpr,
@@ -1930,19 +1693,13 @@ impl<T: Real> BgsPrepaymentModel<T> {
         .iter()
         .all(Real::all_lanes_finite)
             || base_cpr.val() < 0.0
-            || max_cpr.val() < base_cpr.val() - 1e-14
+            || max_cpr.val() < base_cpr.val()
             || max_cpr.val() >= 1.0
             || incentive_slope.val() < 0.0
         {
             return Err(FlexiBgsError::InvalidTerms);
         }
-        Ok(Self {
-            pool_coupon,
-            base_cpr,
-            max_cpr,
-            incentive_slope,
-            mortgage_spread,
-        })
+        Ok(())
     }
 
     /// Annualized $\text{CPR}(r_{\text{mtg}} - c_{\text{pool}}) \in [\text{base\_cpr}, \text{max\_cpr}]$,
@@ -1969,7 +1726,7 @@ impl<T: Real> BgsPrepaymentModel<T> {
     /// Single-period mortality $\text{SMM}(\Delta r; \tau) = 1 - (1 - \text{CPR}(\Delta r))^\tau$.
     #[inline]
     pub fn smm(&self, rate_diff: T, period_tau: f64) -> T {
-        T::one() - self.survival_factor(rate_diff, period_tau)
+        -((-self.cpr(rate_diff)).ln_1p() * period_tau).exp_m1()
     }
 }
 
@@ -2018,11 +1775,18 @@ impl Default for LgmBgsEngine {
 
 impl LgmBgsEngine {
     pub fn valid(&self) -> bool {
+        self.valid_for::<f64>()
+    }
+
+    fn valid_for<T: Real>(&self) -> bool {
         self.state_points >= 5
-            && self.std_devs.is_finite()
-            && self.std_devs > 0.0
+            && representable_axis::<T>(self.state_points, self.std_devs)
             && (4..=128).contains(&self.gh_order)
             && self.balance_points >= 5
+            && self
+                .balance_points
+                .checked_mul(self.state_points)
+                .is_some_and(|n| std::alloc::Layout::array::<T>(n).is_ok())
             && self.band_smoothing.is_finite()
             && self.band_smoothing >= 0.0
     }
@@ -2095,8 +1859,7 @@ impl<T: Real> SmoothNaturalCubicSpline<T> {
 
 #[inline]
 fn smooth_band_clamp<T: Real>(b: T, lo: T, hi: T, b0_ref: T, eps_rel: f64) -> T {
-    let diff_bounds = hi - lo;
-    if diff_bounds.val().abs() <= 1e-14 && !diff_bounds.has_nonzero_derivative_lanes() {
+    if hi.same_value_and_risk(&lo) {
         return hi;
     }
     let need_lo = lo.val() > 0.0 || lo.has_nonzero_derivative_lanes();
@@ -2104,22 +1867,25 @@ fn smooth_band_clamp<T: Real>(b: T, lo: T, hi: T, b0_ref: T, eps_rel: f64) -> T 
     if !need_lo && !need_hi {
         return b;
     }
-    if eps_rel <= 0.0 {
+    let eps = (hi - lo) * eps_rel;
+    if eps.val() == 0. {
         return b.max_val(lo).min_val(hi);
     }
-    let eps = diff_bounds * eps_rel + 1e-12;
-    let eps2 = eps * eps;
+    // Rationalize (hypot(d, eps) - |d|) / 2. A small tranche can be
+    // far below its pool balance even when both endpoints are positive.
+    let correction = |d: T| {
+        let h = ql_math::scaled_math::hypot(d, eps);
+        (eps * 0.5) * ((eps / h) / (T::one() + d.abs() / h))
+    };
     let v = if need_lo {
-        let d = b - lo;
-        (b + lo + (d * d + eps2).sqrt()) * 0.5
+        b.max_val(lo) + correction(b - lo)
     } else {
         b
     };
     if need_hi {
-        let d = v - hi;
-        (v + hi - (d * d + eps2).sqrt()) * 0.5
+        (v.min_val(hi) - correction(hi - v)).max_val(lo)
     } else {
-        v
+        v.min_val(hi)
     }
 }
 
@@ -2140,8 +1906,6 @@ fn coterminal_refinancing_rate<
 ) -> Result<T, FlexiBgsError> {
     let t_obs = model.time_from_reference(obs_date)?;
     let p0_obs = disc_d.at(obs_date)?;
-    let y_obs = model.state_variance(t_obs);
-
     let mut annuity = T::zero();
     let mut flt_pv = T::zero();
 
@@ -2173,24 +1937,14 @@ fn coterminal_refinancing_rate<
             {
                 T::from_f64(hist)
             } else {
-                let s = c.fixing_value_date();
-                let e = c.fixing_end_date();
-                let tau_idx = c.index().day_counter().year_fraction(s, e, None, None);
-                let log_g = forecast_log_growth(s, e, market.forward, market.curve_clock)?;
-                if t_obs <= 0.0 || y_obs.val() <= 0.0 {
-                    log_g.exp_m1() / tau_idx
-                } else {
-                    let ts = model.time_from_reference(s)?;
-                    let te = model.time_from_reference(e)?;
-                    let gs = model.g_factor(t_obs, ts);
-                    let ge = model.g_factor(t_obs, te);
-                    let g_star = model.g_factor(t_obs, model.forward_measure_time());
-                    let dg = ge - gs;
-                    let exp_arg = log_g
-                        + dg * y_obs.sqrt() * z
-                        + (-dg * g_star + (ge * ge - gs * gs) * 0.5) * y_obs;
-                    exp_arg.exp_m1() / tau_idx
-                }
+                model.projected_ibor_rate(
+                    c.index(),
+                    market,
+                    c.fixing_value_date(),
+                    c.fixing_end_date(),
+                    obs_date,
+                    z,
+                )?
             };
             flt_pv += rate * acc * zb_pay;
         }
@@ -2212,9 +1966,9 @@ impl<T: Real> DatedBalanceGuaranteedSwap<T> {
         periods: Vec<FlexiSwapPeriod<T>>,
     ) -> Result<Self, FlexiBgsError> {
         TapeScope::rollback_on_err(|| {
-            if index.is_overnight()
-                || periods.is_empty()
-                || sched_amort.len() != periods.len()
+            validate_periods(&index, &periods, false)?;
+            prepayment.validate()?;
+            if sched_amort.len() != periods.len()
                 || !initial_balance.all_lanes_finite()
                 || initial_balance.val() <= 0.0
                 || sched_amort
@@ -2222,33 +1976,6 @@ impl<T: Real> DatedBalanceGuaranteedSwap<T> {
                     .any(|a| !a.all_lanes_finite() || a.val() < 0.0 || a.val() >= 1.0)
             {
                 return Err(FlexiBgsError::InvalidTerms);
-            }
-            for (i, p) in periods.iter().enumerate() {
-                if p.accrual_start >= p.accrual_end
-                    || p.floating_coupons.is_empty()
-                    || p.floating_coupons
-                        .iter()
-                        .any(|c| c.index() != index.as_ref())
-                    || ![
-                        p.fixed_rate,
-                        p.gearing,
-                        p.spread,
-                        p.min_notional,
-                        p.max_notional,
-                    ]
-                    .iter()
-                    .all(Real::all_lanes_finite)
-                    || p.min_notional.val() < 0.0
-                    || p.min_notional.val() > p.max_notional.val() + 1e-14
-                {
-                    return Err(FlexiBgsError::InvalidTerms);
-                }
-                if i > 0
-                    && (p.accrual_start < periods[i - 1].accrual_end
-                        || p.decision_date() <= periods[i - 1].decision_date())
-                {
-                    return Err(FlexiBgsError::InvalidTerms);
-                }
             }
             Ok(Self {
                 side,
@@ -2276,7 +2003,6 @@ impl<T: Real> DatedBalanceGuaranteedSwap<T> {
                 floating_schedule,
                 Arc::clone(&index),
                 terms,
-                false,
             )?;
             Self::new(
                 terms.side,
@@ -2347,8 +2073,9 @@ impl<T: Real> DatedBalanceGuaranteedSwap<T> {
         &self.periods
     }
 
-    /// Price the BGS under [`DatedGsrModel`] via smooth 2D `(state, pool_balance)` dynamic
-    /// expectation with an exact upper-notional control variate.
+    /// Known balances use the amortizing swap cashflows directly. Stochastic
+    /// balances use a two-dimensional state and balance grid with the
+    /// upper-notional swap as a control variate.
     pub fn price<F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
         &self,
         engine: &LgmBgsEngine,
@@ -2359,7 +2086,7 @@ impl<T: Real> DatedBalanceGuaranteedSwap<T> {
         dates: SwapValuationDates,
     ) -> Result<BgsValuation<T>, FlexiBgsError> {
         TapeScope::rollback_on_err(|| {
-            if !engine.valid() || model.has_zero_vol_with_nonzero_derivatives() {
+            if !engine.valid_for::<T>() || model.has_zero_vol_with_nonzero_derivatives() {
                 return Err(FlexiBgsError::InvalidGrid);
             }
             let origin = model.reference_date();
@@ -2370,7 +2097,7 @@ impl<T: Real> DatedBalanceGuaranteedSwap<T> {
                 return Err(FlexiBgsError::InvalidClock);
             }
 
-            let max_n: Vec<T> = self.periods.iter().map(|p| p.max_notional).collect();
+            let mut max_n: Vec<T> = self.periods.iter().map(|p| p.max_notional).collect();
             let upper_swap_npv = deterministic_periods_npv(
                 self.side,
                 &self.periods,
@@ -2382,10 +2109,10 @@ impl<T: Real> DatedBalanceGuaranteedSwap<T> {
             )?;
 
             // Fast exact path when every contractual band is locked (`N_i^{min} == N_i^{max}`).
-            let all_locked = self.periods.iter().all(|p| {
-                let d = p.max_notional - p.min_notional;
-                d.val().abs() <= 1e-14 && !d.has_nonzero_derivative_lanes()
-            });
+            let all_locked = self
+                .periods
+                .iter()
+                .all(|p| p.max_notional.same_value_and_risk(&p.min_notional));
             if all_locked {
                 return Ok(BgsValuation {
                     npv: upper_swap_npv,
@@ -2394,19 +2121,7 @@ impl<T: Real> DatedBalanceGuaranteedSwap<T> {
                 });
             }
 
-            let disc_origin = CashflowDiscount::new(discount, discount_clock, origin)?;
-            let npv_scale = T::one() / disc_origin.at(dates.npv_date)?;
-
-            let n = self.periods.len();
-            // Advance deterministic initial balance across any already-seasoned periods (`decision_date <= origin`).
-            // For strictly past periods (`decision_date < origin`), `initial_balance` represents the
-            // current pool balance as of `origin`; when `decision_date == origin` and further
-            // periods remain, evolve deterministically across today's decision boundary.
-            let first_stoch = self
-                .periods
-                .partition_point(|p| p.decision_date() <= origin);
             let mut b_curr_det = self.initial_balance;
-            let mut det_diff_pv = T::zero();
             let init_notional = smooth_band_clamp(
                 self.initial_balance,
                 self.periods[0].min_notional,
@@ -2414,78 +2129,82 @@ impl<T: Real> DatedBalanceGuaranteedSwap<T> {
                 self.initial_balance,
                 engine.band_smoothing,
             );
+            let finish = |npv: T| {
+                if !npv.all_lanes_finite() || !init_notional.all_lanes_finite() {
+                    return Err(FlexiBgsError::InvalidValue);
+                }
+                Ok(BgsValuation {
+                    npv,
+                    upper_swap_npv,
+                    expected_initial_notional: init_notional,
+                })
+            };
+            let Some(last) = self.periods.iter().rposition(|p| p.has_cash(dates)) else {
+                return finish(T::zero());
+            };
+            let n = last + 1;
+            let flat_cpr = inactive(self.prepayment.incentive_slope)
+                || self
+                    .prepayment
+                    .max_cpr
+                    .same_value_and_risk(&self.prepayment.base_cpr);
+            let first_stoch = if flat_cpr || model.is_deterministic() {
+                n
+            } else {
+                self.periods[..n].partition_point(|p| p.decision_date() <= origin)
+            };
+            let disc_origin = CashflowDiscount::new(discount, discount_clock, origin)?;
 
-            for i in 0..first_stoch {
-                let p = &self.periods[i];
-                let nom_i = smooth_band_clamp(
+            // The input is the current balance. Advance it from today's
+            // decision; no earlier prepayment is applied a second time.
+            for (i, p) in self.periods[..first_stoch].iter().enumerate() {
+                max_n[i] = smooth_band_clamp(
                     b_curr_det,
                     p.min_notional,
                     p.max_notional,
                     self.initial_balance,
                     engine.band_smoothing,
                 );
-                let diff_nom = nom_i - p.max_notional;
-                // Deterministic entitled cashflows for period `i`:
-                let mut u_pv0 = T::zero();
-                if dates.entitled(p.fixed_payment_date) {
-                    let sgn = if self.side == SwapType::Payer {
-                        -1.0
+                if p.decision_date() >= origin && i + 1 < n {
+                    let incentive = if flat_cpr {
+                        T::zero()
                     } else {
-                        1.0
+                        coterminal_refinancing_rate(
+                            &self.periods[i..],
+                            p.decision_date(),
+                            T::zero(),
+                            self.prepayment.mortgage_spread,
+                            model,
+                            market,
+                            &disc_origin,
+                        )? - self.prepayment.pool_coupon
                     };
-                    u_pv0 += p.fixed_rate
-                        * (p.fixed_accrual_fraction * sgn)
-                        * disc_origin.at(p.fixed_payment_date)?;
-                }
-                for c in &p.floating_coupons {
-                    if dates.entitled(c.payment_date())
-                        && c.ex_coupon_date().is_none_or(|ex| ex > dates.settlement)
-                    {
-                        let sgn = if self.side == SwapType::Payer {
-                            1.0
-                        } else {
-                            -1.0
-                        };
-                        let u_amt = unit_ibor_amount(c, p.gearing, p.spread, market)?;
-                        u_pv0 += u_amt * sgn * disc_origin.at(c.payment_date())?;
-                    }
-                }
-                det_diff_pv += diff_nom * u_pv0 * npv_scale;
-
-                if p.decision_date() == origin && i + 1 < n {
-                    let r_mtg = coterminal_refinancing_rate(
-                        &self.periods[i..],
-                        origin,
-                        T::zero(),
-                        self.prepayment.mortgage_spread,
-                        model,
-                        market,
-                        &disc_origin,
-                    )?;
-                    let surv = self.prepayment.survival_factor(
-                        r_mtg - self.prepayment.pool_coupon,
-                        p.fixed_accrual_fraction,
-                    );
+                    let surv = self
+                        .prepayment
+                        .survival_factor(incentive, p.fixed_accrual_fraction);
                     b_curr_det = b_curr_det * (T::one() - self.sched_amort[i]) * surv;
                 }
             }
 
-            if first_stoch >= n {
-                let npv = upper_swap_npv + det_diff_pv;
-                return Ok(BgsValuation {
-                    npv,
-                    upper_swap_npv,
-                    expected_initial_notional: init_notional,
-                });
+            let base_npv = if first_stoch == 0 {
+                upper_swap_npv
+            } else {
+                deterministic_periods_npv(
+                    self.side,
+                    &self.periods,
+                    &max_n,
+                    market,
+                    discount,
+                    discount_clock,
+                    dates,
+                )?
+            };
+            if first_stoch == n {
+                return finish(base_npv);
             }
 
+            let npv_scale = T::one() / disc_origin.at(dates.npv_date)?;
             let gsr = rebind_gsr_for_periods(model, &self.periods[first_stoch..])?;
-            let raw_p0_star = discount.discount_factor(gsr.forward_measure_time());
-            let p0_t_star = if raw_p0_star.all_lanes_finite() && raw_p0_star.val() > 0.0 {
-                raw_p0_star
-            } else {
-                T::one()
-            };
 
             let gh = probabilist_gauss_hermite(engine.gh_order)
                 .map_err(|_| FlexiBgsError::InvalidGrid)?;
@@ -2502,7 +2221,7 @@ impl<T: Real> DatedBalanceGuaranteedSwap<T> {
             let u_step = 1.0 / (n_b - 1) as f64;
             let u_nodes: Vec<f64> = (0..n_b).map(|m| m as f64 * u_step).collect();
 
-            // `w_next[m][k]` stores `E_{t_{i+1}}[(BGS - UpperSwap) / N(t_{i+1})]` at `(z_k, b = b_curr_det * u_m)`.
+            // Each state and balance slice carries the deflated difference from the upper swap.
             let mut w_next = vec![vec![T::zero(); n_z]; n_b];
             let mut next_time: Option<f64> = None;
 
@@ -2510,14 +2229,12 @@ impl<T: Real> DatedBalanceGuaranteedSwap<T> {
                 let p = &self.periods[i];
                 let dec = p.decision_date();
                 let t_dec = gsr.time_from_reference(dec)?;
-                let p0_dec = disc_origin.at(dec)?;
+                let deflator = gsr.rollback_discount(disc_origin.at(dec)?, t_dec)?;
 
                 // Step 1: Roll back each `b_m` slice over `z` from `next_time` to `t_dec` via smooth cubic spline + GH.
                 let mut w_rolled = vec![vec![T::zero(); n_z]; n_b];
                 if let Some(t1) = next_time {
-                    let (rho, sd) = gsr
-                        .standardized_transition(t_dec, t1)
-                        .ok_or(FlexiBgsError::InvalidClock)?;
+                    let (rho, sd) = gsr.rollback_transition(t_dec, t1)?;
                     for m in 0..n_b {
                         let z_spline = SmoothNaturalCubicSpline::fit_uniform(
                             -engine.std_devs,
@@ -2550,25 +2267,37 @@ impl<T: Real> DatedBalanceGuaranteedSwap<T> {
 
                 for (k, &zk) in z_nodes.iter().enumerate() {
                     let zt = T::from_f64(zk);
-                    let num = gsr.numeraire(p0_dec, p0_t_star, t_dec, zt);
-                    let u_i =
-                        period_unit_npv_at(self.side, p, dec, zt, &gsr, market, &disc_origin)?
-                            / num;
-
-                    let r_mtg = coterminal_refinancing_rate(
-                        &self.periods[i..],
+                    let df = deflator.at(zt)?;
+                    let u_i = period_unit_npv_at(
+                        self.side,
+                        p,
                         dec,
                         zt,
-                        self.prepayment.mortgage_spread,
                         &gsr,
                         market,
                         &disc_origin,
-                    )?;
-                    let factor_i = (T::one() - self.sched_amort[i])
-                        * self.prepayment.survival_factor(
-                            r_mtg - self.prepayment.pool_coupon,
-                            p.fixed_accrual_fraction,
-                        );
+                        dates,
+                    )? * df;
+
+                    // The last entitled period has no continuation balance.
+                    let factor_i = if next_time.is_some() {
+                        let r_mtg = coterminal_refinancing_rate(
+                            &self.periods[i..],
+                            dec,
+                            zt,
+                            self.prepayment.mortgage_spread,
+                            &gsr,
+                            market,
+                            &disc_origin,
+                        )?;
+                        (T::one() - self.sched_amort[i])
+                            * self.prepayment.survival_factor(
+                                r_mtg - self.prepayment.pool_coupon,
+                                p.fixed_accrual_fraction,
+                            )
+                    } else {
+                        T::one()
+                    };
 
                     let b_spline_opt = next_time.is_some().then(|| {
                         let col: Vec<T> = (0..n_b).map(|m| w_rolled[m][k]).collect();
@@ -2617,9 +2346,7 @@ impl<T: Real> DatedBalanceGuaranteedSwap<T> {
                     SmoothNaturalCubicSpline::fit_uniform(-engine.std_devs, z_step, &w_next[0]);
                 z_sp.eval(T::zero())
             } else {
-                let (rho0, sd0) = gsr
-                    .standardized_transition(0.0, t_first)
-                    .ok_or(FlexiBgsError::InvalidClock)?;
+                let (rho0, sd0) = gsr.rollback_transition(0.0, t_first)?;
                 let z_sp =
                     SmoothNaturalCubicSpline::fit_uniform(-engine.std_devs, z_step, &w_next[0]);
                 let mean0 = rho0 * 0.0;
@@ -2634,20 +2361,8 @@ impl<T: Real> DatedBalanceGuaranteedSwap<T> {
                 }
             };
 
-            let stoch_diff_pv = w0 * p0_t_star * npv_scale;
-            let npv = upper_swap_npv + det_diff_pv + stoch_diff_pv;
-            if ![npv, upper_swap_npv, init_notional]
-                .iter()
-                .all(Real::all_lanes_finite)
-            {
-                return Err(FlexiBgsError::InvalidValue);
-            }
-
-            Ok(BgsValuation {
-                npv,
-                upper_swap_npv,
-                expected_initial_notional: init_notional,
-            })
+            let stoch_diff_pv = w0 * npv_scale;
+            finish(base_npv + stoch_diff_pv)
         })
     }
 }

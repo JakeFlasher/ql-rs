@@ -119,6 +119,7 @@ pub enum EbRollingPanelRiskStatus {
     BackwardResidualFailed,
 }
 
+#[derive(PartialEq)]
 pub struct EbRollingPanelQuoteRisk {
     pub method: EbRollingPanelRiskMethod,
     pub status: EbRollingPanelRiskStatus,
@@ -189,47 +190,46 @@ fn invalid(message: impl Into<String>) -> CcbError {
     CcbError::InvalidInput(message.into())
 }
 
-type PanelTrial = (
-    ResolvedConvertibleBond,
-    ConvertibleMarketSnapshot,
-    EbTwoNameJumpModel,
-    EbTwoNameDeliveryPolicy,
-    f64,
-    f64,
-    f64,
-    f64,
-    f64,
-    f64,
-);
+struct PanelTrial<'a> {
+    contract: ResolvedConvertibleBond,
+    market: ConvertibleMarketSnapshot,
+    model: EbTwoNameJumpModel,
+    delivery: EbTwoNameDeliveryPolicy,
+    collateral: EbRollingCollateralTerms<'a>,
+    spreads: DeliverySpreads,
+}
+
+type PrimitiveLoading = (usize, EbRollingPledgeRiskParameter, f64);
+
 type PanelRowEvaluation = (f64, f64, Vec<f64>, Vec<f64>, DeliveryDerivativeStatus);
+
+// A physical column can move several primitives whose price or cash effects cancel.
+pub(super) fn column_tangents(columns: Vec<Vec<(f64, f64)>>) -> (Vec<f64>, Vec<f64>) {
+    columns
+        .into_iter()
+        .map(|terms| match terms.as_slice() {
+            [] => (0.0, 0.0),
+            [term] => *term,
+            terms => (
+                ordered_sum(terms.iter().map(|t| t.0)),
+                ordered_sum(terms.iter().map(|t| t.1)),
+            ),
+        })
+        .unzip()
+}
 
 fn canonical_loadings(
     loadings: &[EbRollingPanelLoading],
-) -> Result<Vec<EbRollingPanelLoading>, CcbError> {
-    let mut groups: Vec<(usize, EbRollingPledgeRiskParameter, Vec<f64>)> = Vec::new();
-    for l in loadings {
-        for (p, d) in panel_directions(l.parameter) {
-            if let Some(g) = groups.iter_mut().find(|g| g.0 == l.column && g.1 == p) {
-                g.2.push(l.coefficient * d);
-            } else {
-                groups.push((l.column, p, vec![l.coefficient * d]));
-            }
-        }
-    }
-    groups.sort_by_key(|g| (format!("{:?}", g.1), g.0));
-    groups
-        .into_iter()
-        .map(|(column, p, values)| {
-            Ok(EbRollingPanelLoading {
-                column,
-                parameter: EbRollingPanelParameter::Primitive(p),
-                coefficient: bond_halt_queue_panel::stable_sum(values)
-                    .map_err(|e| invalid(e.to_string()))?,
-            })
-        })
-        .collect::<Result<Vec<_>, CcbError>>()
-        .map(|v| v.into_iter().filter(|l| l.coefficient != 0.0).collect())
+    n: usize,
+) -> Result<Vec<PrimitiveLoading>, CcbError> {
+    let terms = loadings.iter().flat_map(|l| {
+        panel_directions(l.parameter)
+            .into_iter()
+            .map(move |(p, d)| (l.column, p, l.coefficient * d))
+    });
+    bond_halt_queue_panel::grouped_loadings(terms, n).map_err(|e| invalid(e.to_string()))
 }
+
 fn panel_directions(
     parameter: EbRollingPanelParameter,
 ) -> Vec<(EbRollingPledgeRiskParameter, f64)> {
@@ -266,16 +266,6 @@ fn panel_directions(
             ),
         ],
     }
-}
-
-fn anchor_directions(parameter: EbRollingPanelParameter) -> Vec<(EbTwoNameRiskParameter, f64)> {
-    panel_directions(parameter)
-        .into_iter()
-        .filter_map(|(p, coefficient)| match p {
-            EbRollingPledgeRiskParameter::Market(p) => Some((p, coefficient)),
-            _ => None,
-        })
-        .collect()
 }
 
 fn rolling_config(
@@ -390,10 +380,10 @@ fn transform_coordinates(
     Ok((x, dx))
 }
 
-fn shift_market(
+pub(super) fn shift_market(
     market: &mut ConvertibleMarketSnapshot,
     model: &mut EbTwoNameJumpModel,
-    delivery: &mut EbTwoNameDeliveryPolicy,
+    delivery: Option<&mut EbTwoNameDeliveryPolicy>,
     parameter: EbTwoNameRiskParameter,
     shift: f64,
 ) -> Result<(), CcbError> {
@@ -464,7 +454,10 @@ fn shift_market(
             } => *recovery += shift,
             _ => return Err(invalid("live cash recovery is not available")),
         },
-        P::PendingCashRecovery => match &mut delivery.issuer_default {
+        P::PendingCashRecovery => match &mut delivery
+            .ok_or_else(|| invalid("pending recovery requires delivery terms"))?
+            .issuer_default
+        {
             crate::pide::EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { recovery } => {
                 *recovery += shift
             }
@@ -507,58 +500,43 @@ fn shift_market(
     Ok(())
 }
 
-fn apply_coordinates(
-    row: &EbRollingPanelRow<'_>,
+fn apply_coordinates<'a>(
+    row: &EbRollingPanelRow<'a>,
     coordinates: &[f64],
-) -> Result<PanelTrial, CcbError> {
+    loadings: &[PrimitiveLoading],
+) -> Result<PanelTrial<'a>, CcbError> {
+    use EbRollingPledgeRiskParameter as P;
     let mut contract = row.contract.clone();
     let mut market = row.market.clone();
     let mut model = row.model.clone();
     let mut delivery = *row.delivery;
-    let mut haircut = row.collateral.liquidation_haircut;
-    let mut segregated = row.collateral.pending_segregated_fraction;
-    let mut unsecured = row.collateral.pending_unsecured_recovery;
-    let mut fixed = row.collateral.pending_fixed_cash_recovery;
-    let mut maintenance = row.collateral.maintenance_rule.threshold;
-    let mut restore = row.collateral.restore_coverage;
-    let mut sums: Vec<(EbRollingPanelParameter, Vec<f64>)> = Vec::new();
-    for loading in row.loadings {
-        let x = *coordinates
-            .get(loading.column)
-            .ok_or_else(|| invalid("rolling panel loading column"))?;
-        if let Some(group) = sums.iter_mut().find(|g| g.0 == loading.parameter) {
-            group.1.push(loading.coefficient * x);
-        } else {
-            sums.push((loading.parameter, vec![loading.coefficient * x]));
-        }
-    }
-    sums.sort_by_key(|g| format!("{:?}", g.0));
-    for (parameter, values) in sums {
+    let mut collateral = EbRollingCollateralTerms { ..*row.collateral };
+    let mut spreads = row.spreads;
+    for group in loadings.chunk_by(|a, b| a.1 == b.1) {
         let shift =
-            bond_halt_queue_panel::stable_sum(values).map_err(|e| invalid(e.to_string()))?;
-        match parameter {
-            EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::Pledge(p)) => {
-                match p {
-                    EbPledgeRiskParameter::LiquidationHaircut => haircut += shift,
-                    EbPledgeRiskParameter::PendingSegregatedFraction => segregated += shift,
-                    EbPledgeRiskParameter::PendingUnsecuredRecovery => unsecured += shift,
-                    EbPledgeRiskParameter::PendingFixedCashRecovery => fixed += shift,
-                    EbPledgeRiskParameter::LiveCoverage => {
-                        return Err(invalid("live coverage is not an actual-share coordinate"));
-                    }
+            bond_halt_queue_panel::stable_sum(group.iter().map(|&(j, _, a)| a * coordinates[j]))
+                .map_err(|_| CcbError::NonFiniteResult)?;
+        match group[0].1 {
+            P::Pledge(p) => match p {
+                EbPledgeRiskParameter::LiquidationHaircut => {
+                    collateral.liquidation_haircut += shift
                 }
-            }
-            EbRollingPanelParameter::Primitive(
-                EbRollingPledgeRiskParameter::MaintenanceThreshold,
-            ) => {
-                maintenance += shift;
-            }
-            EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::RestoreCoverage) => {
-                restore += shift;
-            }
-            EbRollingPanelParameter::Primitive(
-                EbRollingPledgeRiskParameter::OwnerThresholdMultiplier(i),
-            ) => {
+                EbPledgeRiskParameter::PendingSegregatedFraction => {
+                    collateral.pending_segregated_fraction += shift
+                }
+                EbPledgeRiskParameter::PendingUnsecuredRecovery => {
+                    collateral.pending_unsecured_recovery += shift
+                }
+                EbPledgeRiskParameter::PendingFixedCashRecovery => {
+                    collateral.pending_fixed_cash_recovery += shift
+                }
+                EbPledgeRiskParameter::LiveCoverage => {
+                    return Err(invalid("live coverage is not an actual-share coordinate"));
+                }
+            },
+            P::MaintenanceThreshold => collateral.maintenance_rule.threshold += shift,
+            P::RestoreCoverage => collateral.restore_coverage += shift,
+            P::OwnerThresholdMultiplier(i) => {
                 let owner = crate::resolve::clause_owner_for_trigger_slot(&contract, i)?;
                 let current = match owner {
                     crate::resolve::ClauseOwner::Call(index) => contract
@@ -590,52 +568,21 @@ fn apply_coordinates(
                     current + shift,
                 )?;
             }
-            EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::Market(p)) => {
-                shift_market(&mut market, &mut model, &mut delivery, p, shift)?;
+            P::Market(EbTwoNameRiskParameter::LiquidityOas) => spreads.liquidity_oas += shift,
+            P::Market(EbTwoNameRiskParameter::PendingBorrow) => {
+                spreads.pending_borrow_shift += shift
             }
-            EbRollingPanelParameter::IssuerMarginalHazardPillar(k) => {
-                if let Some(v) = model.intensities.issuer_only.get_mut(k) {
-                    *v += shift;
-                } else {
-                    return Err(invalid("issuer marginal hazard pillar out of range"));
-                }
-            }
-            EbRollingPanelParameter::UnderlyingMarginalHazardPillar(k) => {
-                if let Some(v) = model.intensities.underlying_only.get_mut(k) {
-                    *v += shift;
-                } else {
-                    return Err(invalid("underlying marginal hazard pillar out of range"));
-                }
-            }
-            EbRollingPanelParameter::CommonHazardAtFixedMarginalsPillar(k) => {
-                let (i, u, c) = (
-                    model.intensities.issuer_only.get_mut(k),
-                    model.intensities.underlying_only.get_mut(k),
-                    model.intensities.common.get_mut(k),
-                );
-                match (i, u, c) {
-                    (Some(i), Some(u), Some(c)) => {
-                        *i -= shift;
-                        *u -= shift;
-                        *c += shift;
-                    }
-                    _ => return Err(invalid("common marginal hazard pillar out of range")),
-                }
-            }
+            P::Market(p) => shift_market(&mut market, &mut model, Some(&mut delivery), p, shift)?,
         }
     }
-    Ok((
+    Ok(PanelTrial {
         contract,
         market,
         model,
         delivery,
-        haircut,
-        segregated,
-        unsecured,
-        fixed,
-        maintenance,
-        restore,
-    ))
+        collateral,
+        spreads,
+    })
 }
 
 fn evaluate_row(
@@ -643,64 +590,20 @@ fn evaluate_row(
     coordinates: &[f64],
     ncoords: usize,
 ) -> Result<PanelRowEvaluation, CcbError> {
-    let loadings = canonical_loadings(row.loadings)?;
-    let row = &EbRollingPanelRow {
-        loadings: &loadings,
-        ..*row
-    };
-    let (
+    let loadings = canonical_loadings(row.loadings, ncoords)?;
+    let PanelTrial {
         contract,
         market,
         model,
         delivery,
-        haircut,
-        segregated,
-        unsecured,
-        fixed,
-        maintenance_threshold,
-        restore_coverage,
-    ) = apply_coordinates(row, coordinates)?;
-    let mut maintenance = row.collateral.maintenance_rule;
-    // `apply_coordinates` stores the remaining scalar perturbations in the
-    // local terms below; preserve the immutable share/history slices.
-    let terms = EbRollingCollateralTerms {
-        share_levels: row.collateral.share_levels,
-        initial_level: row.collateral.initial_level,
-        observation_dates: row.collateral.observation_dates,
-        maintenance_rule: {
-            maintenance.threshold = maintenance_threshold;
-            maintenance
-        },
-        initial_maintenance_history: row.collateral.initial_maintenance_history,
-        restore_coverage,
-        liquidation_haircut: haircut,
-        pending_segregated_fraction: segregated,
-        pending_unsecured_recovery: unsecured,
-        pending_fixed_cash_recovery: fixed,
-    };
-    let mut spreads = row.spreads;
-    for loading in row.loadings {
-        if let EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::Market(p)) =
-            loading.parameter
-        {
-            let shift = loading.coefficient * coordinates[loading.column];
-            match p {
-                EbTwoNameRiskParameter::LiquidityOas => spreads.liquidity_oas += shift,
-                EbTwoNameRiskParameter::PendingBorrow => spreads.pending_borrow_shift += shift,
-                _ => {}
-            }
-        }
-    }
-    let mut risk = Vec::<EbRollingPledgeRiskParameter>::new();
-    for loading in row.loadings {
-        for (p, _) in panel_directions(loading.parameter) {
-            if !risk.contains(&p) {
-                risk.push(p);
-            }
-        }
-    }
-    let mut prices = vec![0.0; ncoords];
-    let mut cash_jac = vec![0.0; ncoords];
+        collateral,
+        spreads,
+    } = apply_coordinates(row, coordinates, &loadings)?;
+    let risk: Vec<_> = loadings
+        .chunk_by(|a, b| a.1 == b.1)
+        .map(|g| g[0].1)
+        .collect();
+    let mut columns = vec![Vec::new(); ncoords];
     let (value, cash, status) = match row.instrument {
         EbRollingPanelInstrument::Bond(claim) => {
             let report = price_eb_rolling_window_pledge_delivery_with_tangents(
@@ -709,24 +612,23 @@ fn evaluate_row(
                 &model,
                 claim,
                 &delivery,
-                &terms,
+                &collateral,
                 row.future_sessions,
                 row.clauses,
                 spreads,
                 row.numerics,
                 &EbRollingPledgeTangentRequest { parameters: &risk },
             )?;
-            for loading in row.loadings {
-                for (p, direction) in panel_directions(loading.parameter) {
-                    if let Some(s) = report.sensitivities.iter().find(|s| s.parameter == p) {
-                        if let Some(v) = s.price {
-                            prices[loading.column] += loading.coefficient * direction * v;
-                        }
-                        if let Some(v) = s.cash_component {
-                            cash_jac[loading.column] += loading.coefficient * direction * v;
-                        }
-                    }
-                }
+            for &(column, parameter, coefficient) in &loadings {
+                let s = report
+                    .sensitivities
+                    .iter()
+                    .find(|s| s.parameter == parameter)
+                    .ok_or_else(|| invalid("missing rolling panel tangent"))?;
+                columns[column].push((
+                    coefficient * s.price.unwrap_or_default(),
+                    coefficient * s.cash_component.unwrap_or_default(),
+                ));
             }
             let status = report.sensitivities.iter().fold(
                 DeliveryDerivativeStatus::SmoothBranch,
@@ -735,14 +637,13 @@ fn evaluate_row(
             (report.dirty_value, report.cash_component, status)
         }
         EbRollingPanelInstrument::Anchor(anchor) => {
-            let mut arisk = Vec::new();
-            for loading in row.loadings {
-                for (p, _) in anchor_directions(loading.parameter) {
-                    if !arisk.contains(&p) {
-                        arisk.push(p);
-                    }
-                }
-            }
+            let arisk = risk
+                .iter()
+                .map(|p| match p {
+                    EbRollingPledgeRiskParameter::Market(p) => Ok(*p),
+                    _ => Err(invalid("unsupported anchor loading")),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let report = price_eb_two_name_anchor_with_work(
                 &market,
                 &model,
@@ -750,17 +651,16 @@ fn evaluate_row(
                 &rolling_config(row.numerics, &market, anchor),
                 &EbTwoNameTangentRequest { parameters: &arisk },
             )?;
-            for loading in row.loadings {
-                for (p, direction) in anchor_directions(loading.parameter) {
-                    if let Some(s) = report.sensitivities.iter().find(|s| s.parameter == p) {
-                        if let Some(v) = s.price {
-                            prices[loading.column] += loading.coefficient * direction * v;
-                        }
-                        if let Some(v) = s.cash_component {
-                            cash_jac[loading.column] += loading.coefficient * direction * v;
-                        }
-                    }
-                }
+            for &(column, parameter, coefficient) in &loadings {
+                let s = report
+                    .sensitivities
+                    .iter()
+                    .find(|s| EbRollingPledgeRiskParameter::Market(s.parameter) == parameter)
+                    .ok_or_else(|| invalid("missing rolling anchor tangent"))?;
+                columns[column].push((
+                    coefficient * s.price.unwrap_or_default(),
+                    coefficient * s.cash_component.unwrap_or_default(),
+                ));
             }
             let status = report.sensitivities.iter().fold(
                 DeliveryDerivativeStatus::SmoothBranch,
@@ -769,6 +669,7 @@ fn evaluate_row(
             (report.dirty_value, report.cash_component, status)
         }
     };
+    let (prices, cash_jac) = column_tangents(columns);
     Ok((value, cash, prices, cash_jac, status))
 }
 
@@ -782,10 +683,10 @@ fn oas_value_and_slope(
     let EbRollingPanelInstrument::Bond(claim) = row.instrument else {
         return Err(invalid("rolling OAS is only defined for bond rows"));
     };
-    let primal = |shift: f64| -> Result<f64, CcbError> {
+    let price = |shift: f64, parameters: &[EbRollingPledgeRiskParameter]| {
         let mut spreads = reference.spreads;
         spreads.liquidity_oas += shift;
-        let report = price_eb_rolling_window_pledge_delivery_with_tangents(
+        price_eb_rolling_window_pledge_delivery_with_tangents(
             row.contract,
             reference.market,
             reference.model,
@@ -796,89 +697,86 @@ fn oas_value_and_slope(
             reference.clauses,
             spreads,
             row.numerics,
-            &EbRollingPledgeTangentRequest { parameters: &[] },
-        )?;
-        Ok(report.dirty_value - dirty)
+            &EbRollingPledgeTangentRequest { parameters },
+        )
     };
     let (lo, hi) = reference.bracket;
     if !lo.is_finite() || !hi.is_finite() || lo >= hi {
         return Err(invalid("invalid rolling OAS bracket"));
     }
-    let flo = primal(lo)?;
-    let fhi = primal(hi)?;
-    if !flo.is_finite() || !fhi.is_finite() {
-        return Err(invalid("rolling OAS quote outside reference bracket"));
-    }
-    if flo != 0.0 && fhi != 0.0 && flo.signum() == fhi.signum() {
-        return Err(invalid("rolling OAS quote outside reference bracket"));
-    }
-    let mut error = None;
-    let oas = if flo == 0.0 {
-        lo
-    } else if fhi == 0.0 {
-        hi
-    } else {
-        let root = brent_solve(
-            |z| match primal(z) {
-                Ok(v) => v,
-                Err(e) => {
-                    error = Some(e);
-                    f64::NAN
-                }
-            },
-            lo,
-            hi,
-            1e-12,
-            128,
-        );
-        if let Some(e) = error {
-            return Err(e);
-        }
-        root.map_err(|_| invalid("rolling OAS inversion"))?
-    };
-    let mut spreads = reference.spreads;
-    spreads.liquidity_oas += oas;
-    let report = price_eb_rolling_window_pledge_delivery_with_tangents(
-        row.contract,
-        reference.market,
-        reference.model,
-        claim,
-        reference.delivery,
-        reference.collateral,
-        reference.future_sessions,
-        reference.clauses,
-        spreads,
-        row.numerics,
-        &EbRollingPledgeTangentRequest {
-            parameters: &[EbRollingPledgeRiskParameter::Market(
-                EbTwoNameRiskParameter::LiquidityOas,
-            )],
+    let oas = ql_math::try_brent_solve(
+        |z| Ok(price(z, &[])?.dirty_value - dirty),
+        lo,
+        hi,
+        1e-12,
+        128,
+        |e| match e {
+            ql_math::MathError::NotBracketed => {
+                invalid("rolling OAS quote outside reference bracket")
+            }
+            _ => invalid("rolling OAS inversion"),
         },
     )?;
-    let slope = report
+    let report = price(
+        oas,
+        &[EbRollingPledgeRiskParameter::Market(
+            EbTwoNameRiskParameter::LiquidityOas,
+        )],
+    )?;
+    let sensitivity = report
         .sensitivities
         .first()
-        .and_then(|s| s.price)
         .ok_or_else(|| invalid("rolling OAS reference tangent unavailable"))?;
-    if !slope.is_finite() || slope.abs() < 1e-14 {
-        return Err(invalid("singular rolling OAS reference"));
-    }
-    Ok((oas, slope, report.sensitivities[0].status))
+    let slope = sensitivity
+        .price
+        .filter(|v| v.is_finite() && v.abs() >= 1e-14)
+        .ok_or_else(|| invalid("singular rolling OAS reference"))?;
+    Ok((oas, slope, sensitivity.status))
 }
 
-fn quote_value(row: &EbRollingPanelRow<'_>, dirty: f64) -> Result<f64, CcbError> {
-    match row.quote {
-        DeliveryFitQuote::CashPerPosition { .. } => Ok(dirty),
-        DeliveryFitQuote::Bond { quote, .. } => match quote.convention {
-            QuoteConvention::DirtyPrice | QuoteConvention::CleanPrice => {
-                Ok(model_quote_value(row.contract, dirty, quote.convention))
-            }
-            QuoteConvention::Oas => oas_value_and_slope(row, dirty).map(|(oas, _, _)| oas),
-            QuoteConvention::Yield => {
-                Err(invalid("yield quotes are unsupported for rolling panel"))
-            }
-        },
+// Every marked intensity is affine. Its minimum over a box is the
+// sum of the base and each combined coefficient's lower contribution.
+pub(super) fn validate_hazard_box(
+    model: &EbTwoNameJumpModel,
+    bounds: &[(f64, f64)],
+    loadings: impl IntoIterator<Item = (usize, EbTwoNameRiskParameter, f64)>,
+) -> Result<(), CcbError> {
+    use EbTwoNameRiskParameter as P;
+    let c = &model.intensities;
+    let n = c.end_times.len();
+    if n == 0
+        || c.issuer_only.len() != n
+        || c.underlying_only.len() != n
+        || c.common.len() != n
+        || c.end_times.iter().any(|t| !t.is_finite() || *t <= 0.0)
+        || c.end_times.windows(2).any(|w| w[0] >= w[1])
+        || c.issuer_only
+            .iter()
+            .chain(&c.underlying_only)
+            .chain(&c.common)
+            .any(|h| !h.is_finite() || *h < 0.0)
+    {
+        return Err(invalid("invalid marked intensity curve"));
     }
+    let terms = bond_halt_queue_panel::grouped_loadings(loadings, bounds.len())
+        .map_err(|e| invalid(e.to_string()))?;
+    for group in terms.chunk_by(|a, b| a.1 == b.1) {
+        let base = match group[0].1 {
+            P::IssuerIntensityPillar(i) => c.issuer_only.get(i),
+            P::UnderlyingIntensityPillar(i) => c.underlying_only.get(i),
+            P::CommonIntensityPillar(i) => c.common.get(i),
+            _ => continue,
+        }
+        .ok_or_else(|| invalid("anchor hazard pillar out of range"))?;
+        let minimum = ordered_sum(std::iter::once(*base).chain(group.iter().map(|&(j, _, a)| {
+            let (lo, hi) = bounds[j];
+            (a * lo).min(a * hi)
+        })));
+        if !minimum.is_finite() || minimum < 0.0 {
+            return Err(invalid("fixed-marginal hazard box is infeasible"));
+        }
+    }
+    Ok(())
 }
 
 pub fn prepare_eb_rolling_panel<'a>(
@@ -935,11 +833,7 @@ pub fn prepare_eb_rolling_panel<'a>(
         })
         .collect::<Result<_, CcbError>>()?;
     for (row_index, row) in rows.iter().enumerate() {
-        let loadings = canonical_loadings(row.loadings)?;
-        let row = &EbRollingPanelRow {
-            loadings: &loadings,
-            ..*row
-        };
+        let loadings = canonical_loadings(row.loadings, physical_bounds.len())?;
         if matches!(row.instrument, EbRollingPanelInstrument::Anchor(_))
             && matches!(row.quote, DeliveryFitQuote::Bond { .. })
         {
@@ -952,74 +846,25 @@ pub fn prepare_eb_rolling_panel<'a>(
         {
             return Err(invalid("rolling panel row ids must be unique and nonempty"));
         }
-        for loading in row.loadings {
-            if loading.column >= config.solver.bounds.len() || !loading.coefficient.is_finite() {
-                return Err(invalid("rolling panel loading outside solver coordinates"));
-            }
-            if loading.coefficient == 0.0 {
-                continue;
-            }
+        for &(_, parameter, _) in &loadings {
             if matches!(row.instrument, EbRollingPanelInstrument::Anchor(_))
-                && anchor_directions(loading.parameter).is_empty()
+                && !matches!(parameter, EbRollingPledgeRiskParameter::Market(_))
             {
                 return Err(invalid("unsupported anchor loading"));
             }
             if matches!(
-                loading.parameter,
-                EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::Market(
-                    EbTwoNameRiskParameter::Carry
-                ))
+                parameter,
+                EbRollingPledgeRiskParameter::Market(EbTwoNameRiskParameter::Carry)
             ) && row.market.borrow_curve.is_none()
             {
                 return Err(invalid("carry loading requires a borrow curve"));
             }
         }
-        // Every marked intensity is affine in the panel coordinates.  The
-        // extrema of an affine function over a coordinate box occur at a
-        // corner, so checking these three minima is an exact feasibility test
-        // for the fixed-marginal (i -= s, u -= s, c += s) direction.
-        let pillars = row
-            .model
-            .intensities
-            .issuer_only
-            .len()
-            .min(row.model.intensities.underlying_only.len())
-            .min(row.model.intensities.common.len());
-        for pillar in 0..pillars {
-            for (primitive, base) in [
-                (
-                    EbTwoNameRiskParameter::IssuerIntensityPillar(pillar),
-                    row.model.intensities.issuer_only[pillar],
-                ),
-                (
-                    EbTwoNameRiskParameter::UnderlyingIntensityPillar(pillar),
-                    row.model.intensities.underlying_only[pillar],
-                ),
-                (
-                    EbTwoNameRiskParameter::CommonIntensityPillar(pillar),
-                    row.model.intensities.common[pillar],
-                ),
-            ] {
-                let mut terms = vec![base];
-                for (j, (lo, hi)) in physical_bounds.iter().enumerate() {
-                    let coefficient = bond_halt_queue_panel::stable_sum(
-                        row.loadings.iter().filter(|l| l.column == j).flat_map(|l| {
-                            anchor_directions(l.parameter)
-                                .into_iter()
-                                .filter(move |(p, _)| *p == primitive)
-                                .map(move |(_, d)| l.coefficient * d)
-                        }),
-                    )
-                    .map_err(|e| invalid(e.to_string()))?;
-                    terms.push((coefficient * lo).min(coefficient * hi));
-                }
-                if bond_halt_queue_panel::stable_sum(terms).map_err(|e| invalid(e.to_string()))?
-                    < 0.0
-                {
-                    return Err(invalid("joint marked hazard box is infeasible"));
-                }
-            }
-        }
+        let market_loadings = loadings.iter().filter_map(|&(j, p, a)| match p {
+            EbRollingPledgeRiskParameter::Market(p) => Some((j, p, a)),
+            _ => None,
+        });
+        validate_hazard_box(row.model, &physical_bounds, market_loadings)?;
     }
     Ok(PreparedEbRollingPanel { rows, config })
 }
@@ -1067,39 +912,30 @@ fn evaluate_eb_rolling_panel_inner(
     for row in prepared.rows {
         let (dirty, cash, derivatives, cash_derivatives, mut status) =
             evaluate_row(row, physical_coordinates, n)?;
-        let oas = if matches!(row.quote, DeliveryFitQuote::Bond {quote,..} if quote.convention==QuoteConvention::Oas)
-        {
-            Some(oas_value_and_slope(row, dirty)?)
-        } else {
-            None
-        };
-        let native = if let Some((value, _, reference_status)) = oas {
-            status = merge_delivery_status(status, reference_status);
-            value
-        } else {
-            quote_value(row, dirty)?
-        };
         let mut quote_derivatives = derivatives;
-        match row.quote {
+        let native = match row.quote {
+            DeliveryFitQuote::CashPerPosition { .. } => dirty,
             DeliveryFitQuote::Bond { quote, .. } => match quote.convention {
                 QuoteConvention::DirtyPrice | QuoteConvention::CleanPrice => {
                     let factor = 100.0 / row.contract.spec.spec.face_per_unit;
                     for derivative in &mut quote_derivatives {
                         *derivative *= factor;
                     }
+                    model_quote_value(row.contract, dirty, quote.convention)
                 }
                 QuoteConvention::Oas => {
-                    let (_, slope, _) = oas.ok_or_else(|| invalid("missing OAS finalizer"))?;
+                    let (value, slope, reference_status) = oas_value_and_slope(row, dirty)?;
+                    status = merge_delivery_status(status, reference_status);
                     for derivative in &mut quote_derivatives {
                         *derivative /= slope;
                     }
+                    value
                 }
                 QuoteConvention::Yield => {
                     return Err(invalid("yield quotes are unsupported for rolling panel"));
                 }
             },
-            DeliveryFitQuote::CashPerPosition { .. } => {}
-        }
+        };
         if [native, dirty, cash]
             .iter()
             .chain(quote_derivatives.iter())
@@ -1123,11 +959,12 @@ pub(crate) fn panel_evaluation_objective(
     z: &[f64],
     work: &mut [usize; 2],
 ) -> Result<f64, CcbError> {
-    Ok(panel_evaluation(prepared, z, work)?.objective)
+    Ok(panel_evaluation(prepared, &prepared.config.solver.shared(), z, work)?.objective)
 }
 
 fn panel_evaluation(
     prepared: &PreparedEbRollingPanel<'_>,
+    cfg: &CbDeliveryCalibrationConfig,
     z: &[f64],
     work: &mut [usize; 2],
 ) -> Result<DeliveryEvaluation, CcbError> {
@@ -1143,59 +980,58 @@ fn panel_evaluation(
             *derivative *= dx_dz[j];
         }
     }
-    let mut out = DeliveryEvaluation {
-        quotes: e.native_quotes.clone(),
-        residuals: Vec::with_capacity(e.native_quotes.len()),
-        cash: e.cash_components.clone(),
-        jac: e.quote_jacobian.clone(),
-        cash_jac: e.cash_jacobian.clone(),
-        data: Vec::new(),
-        robust: Vec::new(),
-        status: e.branch_status.clone(),
-        objective: 0.0,
-    };
-    let cfg = &prepared.config.solver;
-    for (i, row) in prepared.rows.iter().enumerate() {
-        let (target, weight, scale) = row.quote.data();
-        let residual = (e.native_quotes[i] - target) / scale;
-        out.residuals.push(residual);
-        let robust = cfg.huber_delta.map_or(1.0, |delta| {
-            if residual.abs() > delta {
-                delta / residual.abs()
-            } else {
-                1.0
-            }
-        });
-        out.robust.push(robust);
-        out.data.push(
-            e.quote_jacobian[i]
-                .iter()
-                .zip(&cfg.scales)
-                .map(|(v, d)| weight.sqrt() * v * d / scale)
-                .collect(),
-        );
-        out.objective += weight * huber_loss(residual, cfg.huber_delta.unwrap_or(f64::INFINITY));
+    Ok(DeliveryEvaluation {
+        quotes: e.native_quotes,
+        cash: e.cash_components,
+        jac: e.quote_jacobian,
+        cash_jac: e.cash_jacobian,
+        status: e.branch_status,
+        ..Default::default()
     }
-    out.objective = ordered_sum(
-        prepared
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(i, row)| {
-                let (target, weight, scale) = row.quote.data();
-                let residual = (out.quotes[i] - target) / scale;
-                weight * huber_loss(residual, cfg.huber_delta.unwrap_or(f64::INFINITY))
-            })
-            .chain((0..x.len()).map(|j| {
-                prior_loss(
-                    x[j],
-                    cfg.prior_center[j],
-                    cfg.prior_precision[j],
-                    cfg.scales[j],
-                )
-            })),
-    );
-    Ok(out)
+    .finish(prepared.rows.iter().map(|r| r.quote), cfg, &x))
+}
+
+// These two reports describe the native physical Jacobian. Solver chart
+// derivatives and coordinate scales affect the fit and quote risk separately.
+pub(super) fn physical_spectrum(
+    jacobian: &[Vec<f64>],
+    bounds: &[(f64, f64)],
+    quotes: impl Iterator<Item = (f64, f64, f64)>,
+    tolerance: f64,
+) -> Result<(Vec<f64>, usize, f64), CcbError> {
+    let free: Vec<_> = bounds
+        .iter()
+        .enumerate()
+        .filter_map(|(j, (lo, hi))| (lo < hi).then_some(j))
+        .collect();
+    if free.is_empty() {
+        return Ok((Vec::new(), 0, 1.0));
+    }
+    let weighted: Vec<Vec<_>> = jacobian
+        .iter()
+        .zip(quotes)
+        .map(|(row, (_, weight, scale))| {
+            free.iter()
+                .map(|&j| bond_halt_queue_panel::panel_jacobian(weight.sqrt(), row[j], 1.0, scale))
+                .collect()
+        })
+        .collect();
+    let svd = DataSvd::checked(&weighted)?;
+    let rank = svd.rank(tolerance);
+    let condition = svd.condition(tolerance);
+    Ok((svd.singular, rank, condition))
+}
+
+fn spectrum(
+    prepared: &PreparedEbRollingPanel<'_>,
+    jacobian: &[Vec<f64>],
+) -> Result<(Vec<f64>, usize, f64), CcbError> {
+    physical_spectrum(
+        jacobian,
+        &prepared.config.solver.bounds,
+        prepared.rows.iter().map(|r| r.quote.data()),
+        prepared.config.solver.rank_tolerance,
+    )
 }
 
 pub fn calibrate_eb_rolling_pledge_panel_joint(
@@ -1210,7 +1046,7 @@ pub fn calibrate_eb_rolling_pledge_panel_joint(
         &cfg,
         |x, refine, work| {
             let before = cumulative_work;
-            let result = if refine {
+            if refine {
                 if prepared
                     .rows
                     .iter()
@@ -1236,10 +1072,8 @@ pub fn calibrate_eb_rolling_pledge_panel_joint(
                         "equity anchor refinement requires refined numerics".into(),
                     ));
                 }
-                panel_evaluation(prepared, x, &mut cumulative_work)
-            } else {
-                panel_evaluation(prepared, x, &mut cumulative_work)
-            };
+            }
+            let result = panel_evaluation(prepared, &cfg, x, &mut cumulative_work);
             // The shared solver reports validation separately, but it spends the
             // same panel budget as the fit and its rejected trials.
             for j in 0..2 {
@@ -1268,39 +1102,13 @@ pub fn calibrate_eb_rolling_pledge_panel_joint(
             *derivative /= dz[j];
         }
     }
-    let free_columns: Vec<usize> = prepared
-        .config
-        .solver
-        .bounds
-        .iter()
-        .enumerate()
-        .filter_map(|(j, (lower, upper))| (lower < upper).then_some(j))
-        .collect();
-    let data: Vec<Vec<f64>> = fit
-        .quote_jacobian
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let (_, weight, scale) = prepared.rows[i].quote.data();
-            let factor = weight.max(0.0).sqrt() / scale;
-            free_columns.iter().map(|&j| factor * row[j]).collect()
-        })
-        .collect();
-    let svd = DataSvd::new(&data);
-    fit.data_singular_values = svd.singular_values().to_vec();
-    fit.effective_rank = svd.rank(prepared.config.solver.rank_tolerance);
-    let free = free_columns.len();
-    fit.identifiable = fit.effective_rank == free;
-    fit.condition_number = if free == 0 {
-        1.0
-    } else if fit.effective_rank == free {
-        let values = svd.singular_values();
-        values.first().copied().unwrap_or(f64::INFINITY)
-            / values.last().copied().unwrap_or(f64::INFINITY)
-    } else {
-        f64::INFINITY
-    };
-    let risk = checked_eb_rolling_panel_quote_risk(prepared, &fit)?;
+    (
+        fit.data_singular_values,
+        fit.effective_rank,
+        fit.condition_number,
+    ) = spectrum(prepared, &fit.quote_jacobian)?;
+    fit.identifiable = fit.effective_rank == fit.data_singular_values.len();
+    let risk = quote_risk(prepared, &fit, default_risk_config(prepared))?;
     Ok(EbRollingPanelFitReport {
         fit,
         quote_risk: risk,
@@ -1311,14 +1119,14 @@ pub fn checked_eb_rolling_panel_quote_risk(
     prepared: &PreparedEbRollingPanel<'_>,
     fit: &CbDeliveryCalibrationReport,
 ) -> Result<EbRollingPanelQuoteRisk, CcbError> {
-    checked_eb_rolling_panel_quote_risk_with_config(
-        prepared,
-        fit,
-        CheckedEbRollingPanelRiskConfig {
-            inverse_backward_tolerance: prepared.config.inverse_backward_tolerance,
-            ..Default::default()
-        },
-    )
+    checked_eb_rolling_panel_quote_risk_with_config(prepared, fit, default_risk_config(prepared))
+}
+
+fn default_risk_config(prepared: &PreparedEbRollingPanel<'_>) -> CheckedEbRollingPanelRiskConfig {
+    CheckedEbRollingPanelRiskConfig {
+        inverse_backward_tolerance: prepared.config.inverse_backward_tolerance,
+        ..Default::default()
+    }
 }
 
 pub fn checked_eb_rolling_panel_quote_risk_with_config(
@@ -1326,9 +1134,21 @@ pub fn checked_eb_rolling_panel_quote_risk_with_config(
     fit: &CbDeliveryCalibrationReport,
     config: CheckedEbRollingPanelRiskConfig,
 ) -> Result<EbRollingPanelQuoteRisk, CcbError> {
+    validate_fit(prepared, fit, true)?;
+    quote_risk(prepared, fit, config)
+}
+
+fn validate_fit(
+    prepared: &PreparedEbRollingPanel<'_>,
+    fit: &CbDeliveryCalibrationReport,
+    allow_standalone: bool,
+) -> Result<(), CcbError> {
     let n = prepared.config.solver.bounds.len();
     let m = prepared.rows.len();
     if fit.fitted_shifts.len() != n
+        || fit.active_bounds.len() != n
+        || fit.quote_jacobian.len() != m
+        || fit.quote_jacobian.iter().any(|r| r.len() != n)
         || fit.model_quotes.len() != m
         || fit.standardized_residuals.len() != m
         || fit.branch_status.len() != m
@@ -1339,15 +1159,113 @@ pub fn checked_eb_rolling_panel_quote_risk_with_config(
             .cash_jacobian
             .iter()
             .flatten()
+            .chain(fit.quote_jacobian.iter().flatten())
+            .chain(&fit.data_singular_values)
             .chain(&fit.fitted_shifts)
             .chain(&fit.model_quotes)
             .chain(&fit.standardized_residuals)
             .chain(&fit.cash_components)
             .any(|v| !v.is_finite())
         || !fit.weighted_objective.is_finite()
+        || !fit.projected_gradient_inf_norm.is_finite()
+        || fit.projected_gradient_inf_norm < 0.0
+        || fit.converged != (fit.termination == JumpCalibrationTermination::ProjectedGradient)
+        || prepared.rows.iter().enumerate().any(|(i, row)| {
+            let (target, _, scale) = row.quote.data();
+            joint_and_svd::standardized_difference(fit.model_quotes[i], target, scale)
+                != fit.standardized_residuals[i]
+        })
     {
         return Err(invalid("malformed rolling panel fit"));
     }
+    // A standalone local matrix can declare rank without a measured spectrum.
+    // The solver always reports its singular values for a positive data rank.
+    let standalone = allow_standalone
+        && fit.effective_rank > 0
+        && fit.data_singular_values.is_empty()
+        && fit.primal_rollbacks == 0
+        && fit.transport_steps == 0
+        && fit.validation_rollbacks == 0
+        && fit.iterations == 0;
+    if !standalone {
+        let cfg = &prepared.config.solver;
+        let (values, rank, condition) = spectrum(prepared, &fit.quote_jacobian)?;
+        let mut losses = Vec::new();
+        for (row, &r) in prepared.rows.iter().zip(&fit.standardized_residuals) {
+            let weight = row.quote.data().1;
+            if weight > 0.0 {
+                losses.push(joint_and_svd::weighted_huber_loss(
+                    r,
+                    cfg.huber_delta.unwrap_or(f64::INFINITY),
+                    weight,
+                    1.0,
+                ));
+            }
+        }
+        for (j, &x) in fit.fitted_shifts.iter().enumerate() {
+            let chart = prepared
+                .config
+                .transforms
+                .get(j)
+                .copied()
+                .unwrap_or(EbRollingPanelTransform::Identity);
+            let (lo, hi) = cfg.bounds[j];
+            let (lower, upper) = (
+                transformed_coordinate(chart, lo)?.0,
+                transformed_coordinate(chart, hi)?.0,
+            );
+            if x < lower
+                || x > upper
+                || fit.active_bounds[j] != (lo < hi && (x == lower || x == upper))
+            {
+                return Err(invalid("rolling fit bound mask"));
+            }
+            if cfg.prior_precision[j] > 0.0 {
+                losses.push(prior_loss(
+                    x,
+                    cfg.prior_center[j],
+                    cfg.prior_precision[j],
+                    cfg.scales[j],
+                ));
+            }
+        }
+        if fit.data_singular_values != values
+            || fit.effective_rank != rank
+            || fit.condition_number != condition
+            || fit.identifiable != (rank == values.len())
+            || fit.prior_used != cfg.prior_precision.iter().any(|&v| v > 0.0)
+            || fit.weighted_objective != ordered_sum(losses.into_iter())
+            || fit.converged != (fit.projected_gradient_inf_norm <= cfg.gradient_tolerance)
+            || fit.iterations > cfg.max_iterations
+        {
+            return Err(invalid("rolling fit diagnostics disagree with panel"));
+        }
+        let e = evaluate_eb_rolling_panel(prepared, &fit.fitted_shifts)?;
+        // The shared solver multiplies by dx/dz, then divides the final Jacobians back.
+        let changed = |a: &[Vec<f64>], b: &[Vec<f64>]| {
+            a.iter()
+                .flatten()
+                .zip(b.iter().flatten())
+                .any(|(x, y)| (x - y).abs() > 4.0 * f64::EPSILON * x.abs().max(y.abs()))
+        };
+        if e.native_quotes != fit.model_quotes
+            || e.cash_components != fit.cash_components
+            || e.branch_status != fit.branch_status
+            || changed(&e.quote_jacobian, &fit.quote_jacobian)
+            || changed(&e.cash_jacobian, &fit.cash_jacobian)
+        {
+            return Err(invalid("rolling fit disagrees with panel evaluation"));
+        }
+    }
+    Ok(())
+}
+
+fn quote_risk(
+    prepared: &PreparedEbRollingPanel<'_>,
+    fit: &CbDeliveryCalibrationReport,
+    config: CheckedEbRollingPanelRiskConfig,
+) -> Result<EbRollingPanelQuoteRisk, CcbError> {
+    let n = prepared.config.solver.bounds.len();
     let coordinates = (0..n)
         .map(|j| {
             let transform = prepared
@@ -1380,11 +1298,12 @@ pub fn checked_eb_rolling_panel_quote_risk_with_config(
             BondHaltQueueRiskMethod::FrozenHuberGaussNewton { ridge }
         }
     };
-    let risk = bond_halt_queue_panel::legacy_risk(
+    let (risk, effective_rank) = bond_halt_queue_panel::legacy_risk(
         bond_halt_queue_panel::LegacyRiskInput {
             coordinates,
             quotes: prepared.rows.iter().map(|r| r.quote.data()).collect(),
             values: &fit.model_quotes,
+            residuals: &fit.standardized_residuals,
             jacobian: &fit.quote_jacobian,
             active: &fit.active_bounds,
             unavailable: fit
@@ -1412,14 +1331,7 @@ pub fn checked_eb_rolling_panel_quote_risk_with_config(
         method: prepared.config.quote_risk_method,
         status,
         by_quote: risk.by_quote,
-        effective_rank: if matches!(
-            risk.availability,
-            BondHaltQueueRiskAvailability::RankDeficient
-        ) {
-            0
-        } else {
-            risk.singular_values.len()
-        },
+        effective_rank,
         singular_values: risk.singular_values,
         relative_backward_residual: risk.scaled_backward_residual.unwrap_or(0.0),
     })
@@ -1440,29 +1352,31 @@ pub(super) fn legacy_risk_status(
     }
 }
 
-fn two_diff(a: f64, b: f64) -> EbRollingPanelTwofold {
-    match bond_halt_queue_panel::checked_two_diff(a, b) {
-        Ok(v) => EbRollingPanelTwofold { hi: v.hi, lo: v.lo },
-        Err(_) => EbRollingPanelTwofold {
-            hi: f64::NAN,
-            lo: f64::NAN,
-        },
+pub(super) fn basis_wedges(
+    values: &[f64; 7],
+) -> Result<([EbRollingPanelTwofold; 6], EbRollingPanelTwofold, f64), CcbError> {
+    let diff = |a, b| {
+        let d =
+            bond_halt_queue_panel::checked_two_diff(a, b).map_err(|_| CcbError::NonFiniteResult)?;
+        Ok::<_, CcbError>(EbRollingPanelTwofold { hi: d.hi, lo: d.lo })
+    };
+    let mut wedges = [EbRollingPanelTwofold::default(); 6];
+    for (w, pair) in wedges.iter_mut().zip(values.windows(2)) {
+        *w = diff(pair[1], pair[0])?;
     }
-}
-
-fn sum_twofolds(wedges: &[EbRollingPanelTwofold; 6]) -> EbRollingPanelTwofold {
-    match bond_halt_queue_panel::expansion_sum(wedges.iter().flat_map(|v| [v.hi, v.lo])) {
-        Ok(v) => EbRollingPanelTwofold { hi: v.hi, lo: v.lo },
-        Err(_) => EbRollingPanelTwofold {
-            hi: f64::NAN,
-            lo: f64::NAN,
-        },
+    let excess = diff(values[6], values[0])?;
+    let residual = bond_halt_queue_panel::expansion_sum(
+        wedges
+            .iter()
+            .flat_map(|w| [w.hi, w.lo])
+            .chain([-excess.hi, -excess.lo]),
+    )
+    .map_err(|_| CcbError::NonFiniteResult)?;
+    let residual = residual.hi + residual.lo;
+    if !residual.is_finite() || residual.abs() >= 1e-13 {
+        return Err(invalid("panel basis telescoping precision"));
     }
-}
-
-fn twofold_residual(total: EbRollingPanelTwofold, excess: EbRollingPanelTwofold) -> f64 {
-    bond_halt_queue_panel::expansion_sum([total.hi, total.lo, -excess.hi, -excess.lo])
-        .map_or(f64::NAN, |v| v.hi + v.lo)
+    Ok((wedges, excess, residual))
 }
 
 fn strip_to_straight_contract(contract: &ResolvedConvertibleBond) -> ResolvedConvertibleBond {
@@ -1536,28 +1450,22 @@ fn stage_terms<'a>(
         // by the common leg.  Moving that hazard into both single-name legs
         // keeps each marginal survival curve unchanged instead of silently
         // reducing issuer and underlying default probabilities.
-        for k in 0..model.intensities.common.len() {
-            let common = model.intensities.common[k];
-            model.intensities.issuer_only[k] += common;
-            model.intensities.underlying_only[k] += common;
-            model.intensities.common[k] = 0.0;
+        let c = &mut model.intensities;
+        for ((issuer, underlying), common) in c
+            .issuer_only
+            .iter_mut()
+            .zip(&mut c.underlying_only)
+            .zip(&mut c.common)
+        {
+            *issuer += *common;
+            *underlying += *common;
+            *common = 0.0;
         }
         model.issuer_only_stock_loss = 0.0;
     }
     let mut delivery = *row.delivery;
     let mut spreads = row.spreads;
-    let mut collateral = EbRollingCollateralTerms {
-        share_levels: row.collateral.share_levels,
-        initial_level: row.collateral.initial_level,
-        observation_dates: row.collateral.observation_dates,
-        maintenance_rule: row.collateral.maintenance_rule,
-        initial_maintenance_history: row.collateral.initial_maintenance_history,
-        restore_coverage: row.collateral.restore_coverage,
-        liquidation_haircut: row.collateral.liquidation_haircut,
-        pending_segregated_fraction: row.collateral.pending_segregated_fraction,
-        pending_unsecured_recovery: row.collateral.pending_unsecured_recovery,
-        pending_fixed_cash_recovery: row.collateral.pending_fixed_cash_recovery,
-    };
+    let mut collateral = EbRollingCollateralTerms { ..*row.collateral };
     if stage < 3 {
         collateral.restore_coverage = row
             .collateral
@@ -1580,39 +1488,80 @@ fn stage_terms<'a>(
     (contract, model, delivery, collateral, spreads)
 }
 
-fn debt_reference_value(
-    row: &EbRollingPanelRow<'_>,
-    z: f64,
-    bracket: (f64, f64),
-) -> Result<f64, CcbError> {
-    let mut strip = Vec::new();
-    for event in &row.contract.event_book.events {
-        if event.date > row.contract.valuation_date
-            && matches!(
+// Exclude valuation-day cash only from a live bond. A frozen election
+// no longer owns bond coupons. All stages compare to the same future strip.
+pub(super) struct DebtReference {
+    pub opening: f64,
+    pub future: Vec<(f64, f64)>,
+}
+
+pub(super) fn debt_reference(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+) -> Result<DebtReference, CcbError> {
+    let mut future = Vec::new();
+    let mut opening = Vec::new();
+    let discounts = market.discount_view(crate::market::CurveExtrapolation::FlatForward);
+    for event in &contract.event_book.events {
+        if event.date < contract.valuation_date
+            || !matches!(
                 event.kind,
                 crate::events::EventKind::Coupon | crate::events::EventKind::Redemption
             )
         {
-            let time = (event.date - row.contract.valuation_date) as f64 / 365.0;
-            strip.push((time, event.cash_amount));
+            continue;
+        }
+        if !event.cash_amount.is_finite() || event.cash_amount < 0.0 {
+            return Err(invalid("invalid debt OAS cashflow"));
+        }
+        if event.date == contract.valuation_date {
+            opening.push(event.cash_amount);
+        } else if event.cash_amount > 0.0 {
+            let t = (event.date - contract.valuation_date) as f64 / 365.0;
+            future.push((t, event.cash_amount * discounts.discount_factor(t)?));
         }
     }
-    if strip.is_empty()
-        || strip
-            .iter()
-            .any(|(_, cash)| !cash.is_finite() || *cash < 0.0)
-        || !strip.iter().any(|(time, cash)| *time > 0.0 && *cash > 0.0)
-    {
+    if future.is_empty() {
         return Err(invalid("debt OAS reference has no positive cashflow strip"));
     }
-    let value = strip
-        .iter()
-        .map(|(time, cash)| cash * row.market.discount_factor(*time) * (-z * time).exp())
-        .sum::<f64>();
-    if !value.is_finite() || bracket.0 >= bracket.1 {
-        return Err(invalid("invalid debt OAS bracket"));
-    }
-    Ok(value)
+    Ok(DebtReference {
+        opening: ordered_sum(opening.into_iter()),
+        future,
+    })
+}
+
+pub(super) fn debt_reference_oas<const N: usize>(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    stages: &[f64; N],
+    live: bool,
+    bracket: (f64, f64),
+) -> Result<[f64; N], CcbError> {
+    let strip = debt_reference(contract, market)?;
+    let opening = if live { strip.opening } else { 0.0 };
+    let targets = stages.map(|v| v - opening);
+    let value = |z: f64| {
+        let pv = strip
+            .future
+            .iter()
+            .map(|(t, c)| c * (-z * t).exp())
+            .sum::<f64>();
+        pv.is_finite()
+            .then_some(pv)
+            .ok_or(CcbError::NonFiniteResult)
+    };
+    bond_halt_queue_panel::spread_roots(
+        &targets,
+        bracket,
+        1e-13,
+        value,
+        || invalid("stage has no positive future cash value"),
+        |e| match e {
+            ql_math::MathError::NotBracketed => invalid("stage outside debt OAS bracket"),
+            _ => invalid("debt-equivalent OAS inversion failed"),
+        },
+    )
+    .map_err(|(_, e)| e)
 }
 
 pub fn attribute_eb_rolling_pledge_panel_basis(
@@ -1624,6 +1573,10 @@ pub fn attribute_eb_rolling_pledge_panel_basis(
     if !lo.is_finite() || !hi.is_finite() || lo >= hi {
         return Err(invalid("invalid debt OAS bracket"));
     }
+    validate_fit(prepared, &fit.fit, false)?;
+    if fit.quote_risk != quote_risk(prepared, &fit.fit, default_risk_config(prepared))? {
+        return Err(invalid("stale rolling basis quote risk"));
+    }
     let names = [
         EbRollingPanelBasisWedge::ImmediateExchangeOptionality,
         EbRollingPanelBasisWedge::RollingCallPutReset,
@@ -1634,70 +1587,19 @@ pub fn attribute_eb_rolling_pledge_panel_basis(
     ];
     let mut attribution = Vec::new();
     for (row_index, row) in prepared.rows.iter().enumerate() {
-        let EbRollingPanelInstrument::Bond(_) = row.instrument else {
+        let EbRollingPanelInstrument::Bond(claim) = row.instrument else {
             continue;
         };
-        let (
-            calibrated_contract,
-            calibrated_market,
-            calibrated_model,
-            calibrated_delivery,
-            haircut,
-            segregated,
-            unsecured,
-            fixed,
-            maintenance_threshold,
-            restore_coverage,
-        ) = apply_coordinates(row, &fit.fit.fitted_shifts)?;
-        let mut calibrated_maintenance = row.collateral.maintenance_rule;
-        calibrated_maintenance.threshold = maintenance_threshold;
-        let calibrated_collateral = EbRollingCollateralTerms {
-            share_levels: row.collateral.share_levels,
-            initial_level: row.collateral.initial_level,
-            observation_dates: row.collateral.observation_dates,
-            maintenance_rule: calibrated_maintenance,
-            initial_maintenance_history: row.collateral.initial_maintenance_history,
-            restore_coverage,
-            liquidation_haircut: haircut,
-            pending_segregated_fraction: segregated,
-            pending_unsecured_recovery: unsecured,
-            pending_fixed_cash_recovery: fixed,
-        };
-        let mut calibrated_spreads = row.spreads;
-        for loading in row.loadings {
-            if let EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::Market(p)) =
-                loading.parameter
-            {
-                let shift = loading.coefficient * fit.fit.fitted_shifts[loading.column];
-                match p {
-                    EbTwoNameRiskParameter::LiquidityOas => {
-                        calibrated_spreads.liquidity_oas += shift
-                    }
-                    EbTwoNameRiskParameter::PendingBorrow => {
-                        calibrated_spreads.pending_borrow_shift += shift
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let loadings = canonical_loadings(row.loadings, fit.fit.fitted_shifts.len())?;
+        let trial = apply_coordinates(row, &fit.fit.fitted_shifts, &loadings)?;
         let calibrated_row = EbRollingPanelRow {
-            row_id: row.row_id,
-            contract: &calibrated_contract,
-            market: &calibrated_market,
-            model: &calibrated_model,
-            delivery: &calibrated_delivery,
-            collateral: &calibrated_collateral,
-            clauses: row.clauses,
-            future_sessions: row.future_sessions,
-            spreads: calibrated_spreads,
-            numerics: row.numerics,
-            instrument: row.instrument,
-            quote: row.quote,
-            loadings: row.loadings,
-            oas_reference: row.oas_reference,
-        };
-        let EbRollingPanelInstrument::Bond(claim) = calibrated_row.instrument else {
-            unreachable!();
+            contract: &trial.contract,
+            market: &trial.market,
+            model: &trial.model,
+            delivery: &trial.delivery,
+            collateral: &trial.collateral,
+            spreads: trial.spreads,
+            ..*row
         };
         let mut stage_values = [0.0; 7];
         for (stage, stage_value) in stage_values.iter_mut().enumerate() {
@@ -1723,61 +1625,15 @@ pub fn attribute_eb_rolling_pledge_panel_basis(
             )?;
             *stage_value = report.dirty_value;
         }
-        let mut dirty_wedges = [EbRollingPanelTwofold::default(); 6];
-        for k in 0..6 {
-            dirty_wedges[k] = two_diff(stage_values[k + 1], stage_values[k]);
-        }
-        let floor = debt_reference_value(&calibrated_row, hi, debt_oas_bracket)?;
-        let floor_lo = debt_reference_value(&calibrated_row, lo, debt_oas_bracket)?;
-        if !floor.is_finite() || !floor_lo.is_finite() {
-            return Err(invalid("debt OAS reference is nonfinite"));
-        }
-        let mut debt_equivalent_oas = [0.0; 7];
-        for (k, stage) in stage_values.iter().enumerate() {
-            let f_lo = debt_reference_value(&calibrated_row, lo, debt_oas_bracket)? - *stage;
-            let f_hi = debt_reference_value(&calibrated_row, hi, debt_oas_bracket)? - *stage;
-            if !f_lo.is_finite()
-                || !f_hi.is_finite()
-                || (f_lo != 0.0 && f_hi != 0.0 && f_lo.signum() == f_hi.signum())
-            {
-                return Err(invalid("stage outside debt OAS bracket"));
-            }
-            debt_equivalent_oas[k] = if f_lo == 0.0 {
-                lo
-            } else if f_hi == 0.0 {
-                hi
-            } else {
-                brent_solve(
-                    |z| {
-                        debt_reference_value(&calibrated_row, z, debt_oas_bracket)
-                            .unwrap_or(f64::NAN)
-                            - *stage
-                    },
-                    lo,
-                    hi,
-                    1e-13,
-                    128,
-                )
-                .map_err(|_| invalid("debt-equivalent OAS inversion failed"))?
-            };
-        }
-        let mut oas_wedges = [EbRollingPanelTwofold::default(); 6];
-        for k in 0..6 {
-            oas_wedges[k] = two_diff(debt_equivalent_oas[k + 1], debt_equivalent_oas[k]);
-        }
-        let dirty_total = sum_twofolds(&dirty_wedges);
-        let oas_total = sum_twofolds(&oas_wedges);
-        let dirty_excess = two_diff(stage_values[6], stage_values[0]);
-        let oas_excess = two_diff(debt_equivalent_oas[6], debt_equivalent_oas[0]);
-        let price_identity_residual = twofold_residual(dirty_total, dirty_excess);
-        let spread_identity_residual = twofold_residual(oas_total, oas_excess);
-        if !price_identity_residual.is_finite()
-            || !spread_identity_residual.is_finite()
-            || price_identity_residual.abs() >= 1e-13
-            || spread_identity_residual.abs() >= 1e-13
-        {
-            return Err(invalid("rolling panel basis telescoping precision"));
-        }
+        let debt_equivalent_oas = debt_reference_oas(
+            &trial.contract,
+            &trial.market,
+            &stage_values,
+            matches!(claim, EbRollingPledgeClaim::LiveConvertible),
+            debt_oas_bracket,
+        )?;
+        let (dirty_wedges, dirty_excess, price_identity_residual) = basis_wedges(&stage_values)?;
+        let (oas_wedges, _, spread_identity_residual) = basis_wedges(&debt_equivalent_oas)?;
         attribution.push(EbRollingPanelAttribution {
             row_index,
             dirty_stage_values: stage_values,

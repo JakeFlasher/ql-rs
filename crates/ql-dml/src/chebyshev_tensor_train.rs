@@ -9,6 +9,7 @@
 
 use nalgebra::DMatrix;
 use ql_ad::{Real, TapeScope};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -83,13 +84,20 @@ fn dct_type1_matrix(n: usize) -> Vec<f64> {
     mat
 }
 
-fn chebyshev_lobatto_axis_nodes(a: f64, b: f64, n: usize) -> Vec<f64> {
-    if n <= 1 {
-        return vec![0.5 * a + 0.5 * b];
+// A rounded midpoint can coincide with a bound. Subtract the half gap
+// from a local coordinate unless crossing zero could overflow x - a.
+pub(crate) fn chebyshev_axis_offset<U: std::ops::Sub<f64, Output = U>>(x: U, a: f64, b: f64) -> U {
+    if a.is_sign_negative() == b.is_sign_negative() {
+        (x - a) - b.midpoint(-a)
+    } else {
+        x - a.midpoint(b)
     }
+}
+
+fn chebyshev_lobatto_axis_nodes(a: f64, b: f64, n: usize) -> Result<Vec<f64>, ChebyshevTtError> {
     let d = n - 1;
-    let mid = 0.5 * a + 0.5 * b;
-    let half = 0.5 * b - 0.5 * a;
+    let mid = a.midpoint(b);
+    let half = b.midpoint(-a);
     let pi = std::f64::consts::PI;
     let mut nodes = Vec::with_capacity(n);
     for j in 0..n {
@@ -99,53 +107,77 @@ fn chebyshev_lobatto_axis_nodes(a: f64, b: f64, n: usize) -> Vec<f64> {
             a
         } else {
             let z = (pi * j as f64 / d as f64).cos();
-            (mid + half * z).clamp(a, b)
+            if half < f64::EPSILON.sqrt() * mid.abs() {
+                a + (b - a) * (0.5 * (1. + z))
+            } else {
+                (mid + half * z).clamp(a, b)
+            }
         };
+        if nodes.last().is_some_and(|&prev| x >= prev) {
+            return Err(ChebyshevTtError::InvalidDomain);
+        }
         nodes.push(x);
     }
-    nodes
+    Ok(nodes)
 }
 
-/// Evaluates Chebyshev polynomials $T_0(u), \dots, T_{n-1}(u)$.
-fn eval_chebyshev_basis<T: Real>(u: T, n: usize) -> Vec<T> {
-    let mut t = vec![T::zero(); n];
-    if n == 0 {
-        return t;
+// Use a coefficient-weighted Clenshaw recurrence when squaring the axis
+// scale would overflow or underflow, including in second-order AD lanes.
+fn clenshaw_scaled<T: Real, U: Real, const GREEKS: bool>(
+    coefficients: &[T],
+    u: U,
+    scale: f64,
+    multiply: impl Fn(T, U) -> U,
+) -> [U; 3] {
+    // At an endpoint, intermediate Clenshaw sums can grow quadratically
+    // in the series length even when the final value is representable.
+    let bound = (coefficients.len().next_power_of_two() as f64).powi(2);
+    let unit = if coefficients
+        .iter()
+        .any(|c| c.val().abs() > f64::MAX / bound)
+    {
+        bound
+    } else {
+        1.
+    };
+    let inverse = U::from_f64(1. / unit);
+    let mut next = [U::zero(); 3];
+    let mut after = next;
+    for (j, &c) in coefficients.iter().enumerate().rev() {
+        let factor = if j == 0 { 1. } else { 2. };
+        let mut current = [U::zero(); 3];
+        current[0] = multiply(c, inverse) + u * next[0] * factor - after[0];
+        if GREEKS {
+            current[1] = (u * next[1] + next[0] * scale) * factor - after[1];
+            current[2] = (u * next[2] + next[1] * scale * 2.) * factor - after[2];
+        }
+        after = next;
+        next = current;
     }
-    t[0] = T::from_f64(1.0);
-    if n == 1 {
-        return t;
-    }
-    t[1] = u;
-    let two_u = u * 2.0;
-    for j in 2..n {
-        t[j] = two_u * t[j - 1] - t[j - 2];
-    }
-    t
+    next.map(|v| v * unit)
 }
 
-/// Evaluates Chebyshev polynomials $T_j(u)$, first derivatives $T'_j(u)$, and second
-/// derivatives $T''_j(u)$ for $j = 0, \dots, n - 1$ via exact three-term recurrences.
-fn eval_chebyshev_basis_with_derivs<T: Real>(u: T, n: usize) -> (Vec<T>, Vec<T>, Vec<T>) {
+/// Chebyshev basis with optional first and second derivatives in the unit coordinate.
+fn chebyshev_basis<T: Real, const GREEKS: bool>(u: T, n: usize) -> [Vec<T>; 3] {
     let mut t = vec![T::zero(); n];
-    let mut dt = vec![T::zero(); n];
-    let mut d2t = vec![T::zero(); n];
-    if n == 0 {
-        return (t, dt, d2t);
+    let mut dt = vec![T::zero(); if GREEKS { n } else { 0 }];
+    let mut d2t = dt.clone();
+    t[0] = T::one();
+    if n > 1 {
+        t[1] = u;
+        if GREEKS {
+            dt[1] = T::one();
+        }
+        let two_u = u * 2.0;
+        for j in 2..n {
+            t[j] = two_u * t[j - 1] - t[j - 2];
+            if GREEKS {
+                dt[j] = t[j - 1] * 2.0 + two_u * dt[j - 1] - dt[j - 2];
+                d2t[j] = dt[j - 1] * 4.0 + two_u * d2t[j - 1] - d2t[j - 2];
+            }
+        }
     }
-    t[0] = T::from_f64(1.0);
-    if n == 1 {
-        return (t, dt, d2t);
-    }
-    t[1] = u;
-    dt[1] = T::from_f64(1.0);
-    let two_u = u * 2.0;
-    for j in 2..n {
-        t[j] = two_u * t[j - 1] - t[j - 2];
-        dt[j] = t[j - 1] * 2.0 + two_u * dt[j - 1] - dt[j - 2];
-        d2t[j] = dt[j - 1] * 4.0 + two_u * d2t[j - 1] - d2t[j - 2];
-    }
-    (t, dt, d2t)
+    [t, dt, d2t]
 }
 
 fn col_tail_norm_sq(a: &DMatrix<f64>, row_start: usize, col: usize) -> f64 {
@@ -233,13 +265,26 @@ fn accumulate_thin_q(m: usize, q_cols: usize, vs: &[Vec<f64>], betas: &[f64]) ->
     q_mat
 }
 
+// Householder uses squared column norms and Jacobi uses their products.
+// Factor in relative units when those quantities leave the normal range.
+fn factorization_input(mat: &DMatrix<f64>) -> (Cow<'_, DMatrix<f64>>, f64) {
+    let peak = mat.amax();
+    let bound = peak * (mat.len() as f64).sqrt();
+    if peak > 0. && (!peak.powi(4).is_normal() || !bound.powi(4).is_finite()) {
+        (Cow::Owned(mat.map(|v| v / peak)), peak)
+    } else {
+        (Cow::Borrowed(mat), 1.)
+    }
+}
+
 /// Thin Householder QR decomposition of an $m \times n$ matrix `mat` ($m \ge n \ge 1$)
 /// returning `(Q, R)` where $Q \in \mathbb{R}^{m \times n}$ has orthonormal columns,
 /// $R \in \mathbb{R}^{n \times n}$ is upper triangular, and $Q R = \text{mat}$.
 fn thin_householder_qr(mat: &DMatrix<f64>) -> (DMatrix<f64>, DMatrix<f64>) {
     let m = mat.nrows();
     let q_cols = m.min(mat.ncols());
-    let mut a = mat.clone();
+    let (a, unit) = factorization_input(mat);
+    let mut a = a.into_owned();
     let mut vs: Vec<Vec<f64>> = Vec::with_capacity(q_cols);
     let mut betas: Vec<f64> = Vec::with_capacity(q_cols);
 
@@ -255,7 +300,10 @@ fn thin_householder_qr(mat: &DMatrix<f64>) -> (DMatrix<f64>, DMatrix<f64>) {
         betas.push(beta);
     }
 
-    let r_mat = extract_upper_triangular(&a, q_cols);
+    let mut r_mat = extract_upper_triangular(&a, q_cols);
+    if unit != 1. {
+        r_mat *= unit;
+    }
     let q_mat = accumulate_thin_q(m, q_cols, &vs, &betas);
     (q_mat, r_mat)
 }
@@ -475,20 +523,11 @@ fn truncated_svd(
     if p == 0 || max_rank == 0 {
         return Err(ChebyshevTtError::RankDeficient);
     }
-    let frob_sq: f64 = mat.iter().map(|&v| v * v).sum();
-    if !frob_sq.is_finite() {
+    if mat.iter().any(|x| !x.is_finite()) {
         return Err(ChebyshevTtError::InvalidDomain);
     }
-    if frob_sq == 0.0 {
-        return Ok((
-            DMatrix::zeros(nrows, 0),
-            Vec::new(),
-            DMatrix::zeros(ncols, 0),
-            0,
-        ));
-    }
-
-    let (u_full, svals, v_full) = exact_thin_svd(mat);
+    let (scaled, unit) = factorization_input(mat);
+    let (u_full, svals, v_full) = exact_thin_svd(&scaled);
     let q = svals.len();
     if q == 0 {
         return Ok((
@@ -500,13 +539,8 @@ fn truncated_svd(
     }
 
     let sigma0 = svals[0];
-    if !sigma0.is_finite() || sigma0 <= 0.0 {
-        return Ok((
-            DMatrix::zeros(nrows, 0),
-            Vec::new(),
-            DMatrix::zeros(ncols, 0),
-            0,
-        ));
+    if !sigma0.is_finite() || sigma0 <= 0.0 || !(sigma0 * unit).is_finite() {
+        return Err(ChebyshevTtError::InvalidDomain);
     }
 
     let total_sq: f64 = svals.iter().map(|&s| s * s).sum();
@@ -527,7 +561,7 @@ fn truncated_svd(
 
     let u_r = u_full.columns(0, r).into_owned();
     let v_r = v_full.columns(0, r).into_owned();
-    let sigma_r = svals[0..r].to_vec();
+    let sigma_r = svals[..r].iter().map(|s| s * unit).collect();
 
     Ok((u_r, sigma_r, v_r, r))
 }
@@ -1642,24 +1676,54 @@ fn evaluate_and_maybe_enrich(
     (false, injected)
 }
 
+// If rounding shifted a Lobatto node in the unit coordinate, the closed-form
+// DCT weights no longer interpolate the sampled points. Solve for every rank
+// block at once on the grid that was actually sampled.
+fn rounded_grid_coefficients(
+    nodes: &[f64],
+    samples: &[f64],
+) -> Result<Option<DMatrix<f64>>, ChebyshevTtError> {
+    let n = nodes.len();
+    let (a, b) = (nodes[n - 1], nodes[0]);
+    let coordinate = |x| chebyshev_axis_offset(x, a, b) / b.midpoint(-a);
+    let displaced = nodes.iter().enumerate().any(|(j, &x)| {
+        let expected = (std::f64::consts::PI * j as f64 / (n - 1) as f64).cos();
+        (coordinate(x) - expected).abs() > 64. * f64::EPSILON
+    });
+    if !displaced {
+        return Ok(None);
+    }
+    let mut basis = DMatrix::zeros(n, n);
+    for (row, &x) in nodes.iter().enumerate() {
+        let [t, _, _] = chebyshev_basis::<_, false>(coordinate(x), n);
+        for (j, value) in t.into_iter().enumerate() {
+            basis[(row, j)] = value;
+        }
+    }
+    let mut coefficients = DMatrix::from_column_slice(n, samples.len() / n, samples);
+    if !basis.lu().solve_mut(&mut coefficients) {
+        return Err(ChebyshevTtError::RankDeficient);
+    }
+    Ok(Some(coefficients))
+}
+
 /// Transforms nodal Chebyshev-Lobatto TT cores into Chebyshev polynomial coefficient cores
 /// via mode-2 DCT-I, zero-padding mode-2 up to `target_n = max_degree + 1` when non-uniform
 /// per-axis degrees are used.
 fn transform_cores_nodal_to_chebyshev<T: Real>(
     nodal_cores: &[Vec<f64>],
     ranks: &[usize],
-    dims: &[usize],
+    axis_nodes: &[Vec<f64>],
     target_n: usize,
 ) -> Result<Vec<Vec<T>>, ChebyshevTtError> {
-    let d = dims.len();
+    let d = axis_nodes.len();
     let mut dct_cache: HashMap<usize, Vec<f64>> = HashMap::new();
     let mut cheb_cores = Vec::with_capacity(d);
 
     for k in 0..d {
         let r_left = ranks[k];
         let r_right = ranks[k + 1];
-        let nk = dims[k];
-        let dct = dct_cache.entry(nk).or_insert_with(|| dct_type1_matrix(nk));
+        let nk = axis_nodes[k].len();
         let nodal = &nodal_cores[k];
         let blocks = r_left
             .checked_mul(r_right)
@@ -1670,20 +1734,28 @@ fn transform_cores_nodal_to_chebyshev<T: Real>(
         std::alloc::Layout::array::<T>(len).map_err(|_| ChebyshevTtError::DimensionMismatch)?;
         let mut coeffs = vec![T::zero(); len];
 
-        for ab in 0..blocks {
-            let src_off = ab * nk;
-            let dst_off = ab * target_n;
-            for c_idx in 0..nk {
-                let row = c_idx * nk;
-                let mut sum = 0.0_f64;
-                for j in 0..nk {
-                    sum += dct[row + j] * nodal[src_off + j];
+        if let Some(adjusted) = rounded_grid_coefficients(&axis_nodes[k], nodal)? {
+            for (dst, src) in coeffs
+                .chunks_exact_mut(target_n)
+                .zip(adjusted.column_iter())
+            {
+                for (out, &value) in dst.iter_mut().zip(src.iter()) {
+                    *out = T::from_f64(value);
                 }
-                if !sum.is_finite() {
-                    return Err(ChebyshevTtError::InvalidDomain);
-                }
-                coeffs[dst_off + c_idx] = T::from_f64(sum);
             }
+        } else {
+            let dct = dct_cache.entry(nk).or_insert_with(|| dct_type1_matrix(nk));
+            for (dst, src) in coeffs
+                .chunks_exact_mut(target_n)
+                .zip(nodal.chunks_exact(nk))
+            {
+                for (out, row) in dst.iter_mut().zip(dct.chunks_exact(nk)) {
+                    *out = T::from_f64(tt_dot(row, src));
+                }
+            }
+        }
+        if coeffs.iter().any(|c| !c.all_lanes_finite()) {
+            return Err(ChebyshevTtError::InvalidDomain);
         }
         cheb_cores.push(coeffs);
     }
@@ -1702,9 +1774,7 @@ fn validate_domain_bounds(lower: &[f64], upper: &[f64]) -> Result<(), ChebyshevT
         if !a.is_finite() || !b.is_finite() || a >= b {
             return Err(ChebyshevTtError::InvalidDomain);
         }
-        let mid = 0.5 * a + 0.5 * b;
-        let half = 0.5 * b - 0.5 * a;
-        if !mid.is_finite() || !half.is_finite() || half <= 0.0 || !(1.0 / half).is_finite() {
+        if !(1.0 / b.midpoint(-a)).is_finite() {
             return Err(ChebyshevTtError::InvalidDomain);
         }
     }
@@ -1746,6 +1816,7 @@ fn tt_dot<T: Real>(a: &[T], b: &[T]) -> T {
 impl<T: Real> ChebyshevTensorTrain<T> {
     /// Constructs a multi-rank Chebyshev-Lobatto TT-Cross approximation on a uniform grid
     /// of `cfg.degree.max(1) + 1` Chebyshev-Lobatto points per axis.
+    /// Bounds must allow distinct floating-point nodes at the requested degree.
     pub fn from_function<F>(
         lower: &[f64],
         upper: &[f64],
@@ -1798,7 +1869,7 @@ impl<T: Real> ChebyshevTensorTrain<T> {
         let dims: Vec<_> = degrees.iter().map(|&deg| deg.max(1) + 1).collect();
         let axis_nodes: Vec<Vec<f64>> = (0..d)
             .map(|k| chebyshev_lobatto_axis_nodes(lower[k], upper[k], dims[k]))
-            .collect();
+            .collect::<Result<_, _>>()?;
 
         TapeScope::rollback_on_err(|| {
             let (nodal_cores, ranks) = if d == 1 {
@@ -1824,7 +1895,7 @@ impl<T: Real> ChebyshevTensorTrain<T> {
             };
 
             let cores =
-                transform_cores_nodal_to_chebyshev::<T>(&nodal_cores, &ranks, &dims, width)?;
+                transform_cores_nodal_to_chebyshev::<T>(&nodal_cores, &ranks, &axis_nodes, width)?;
 
             Ok(Self {
                 lower: lower.to_vec(),
@@ -1836,21 +1907,49 @@ impl<T: Real> ChebyshevTensorTrain<T> {
         })
     }
 
-    fn axis_z(&self, axis: usize, x_axis: T) -> T {
-        let a = self.lower[axis];
-        let b = self.upper[axis];
-        let mid = 0.5 * a + 0.5 * b;
-        let half = 0.5 * b - 0.5 * a;
-        let xv = x_axis.val();
-        if xv < a {
-            return T::from_f64(-1.0);
-        } else if xv > b {
-            return T::from_f64(1.0);
+    // Build the basis once per axis and reuse it across the core's rank blocks.
+    fn axis_contraction<U: Real, const GREEKS: bool>(
+        &self,
+        k: usize,
+        x: U,
+        n: usize,
+        multiply: impl Fn(T, U) -> U + Copy,
+    ) -> impl Fn(&[T]) -> [U; 3] {
+        let (a, b) = (self.lower[k], self.upper[k]);
+        let (u, scale) = if x.val() < a {
+            (U::from_f64(-1.), 0.)
+        } else if x.val() > b {
+            (U::one(), 0.)
+        } else {
+            let half = b.midpoint(-a);
+            (chebyshev_axis_offset(x, a, b) / half, 1. / half)
+        };
+        let scale2 = scale * scale;
+        let basis = (scale == 0. || scale2.is_normal()).then(|| chebyshev_basis::<U, GREEKS>(u, n));
+        move |coefficients| {
+            let Some([t, dt, d2t]) = &basis else {
+                return clenshaw_scaled::<T, U, GREEKS>(coefficients, u, scale, multiply);
+            };
+            let mut out = [U::zero(); 3];
+            for (j, &c) in coefficients.iter().enumerate() {
+                out[0] += multiply(c, t[j]);
+                if GREEKS && scale != 0. {
+                    out[1] += multiply(c, dt[j]);
+                    out[2] += multiply(c, d2t[j]);
+                }
+            }
+            if GREEKS {
+                out[1] = out[1] * scale;
+                out[2] = out[2] * scale2;
+            }
+            out
         }
-        (x_axis - T::from_f64(mid)) / half
     }
 
-    fn validate_structure_and_inputs(&self, x: &[T]) -> Result<usize, ChebyshevTtError> {
+    pub(crate) fn validate_structure_and_inputs<U: Real>(
+        &self,
+        x: &[U],
+    ) -> Result<usize, ChebyshevTtError> {
         let d = self.lower.len();
         if d == 0
             || x.len() != d
@@ -1893,39 +1992,35 @@ impl<T: Real> ChebyshevTensorTrain<T> {
     }
 
     /// Evaluates the Chebyshev tensor train at `x` via $O(\sum_k r_k r_{k+1} n)$ contractions.
+    /// Values clamp outside the domain. At an endpoint the derivative is taken from inside.
     pub fn evaluate(&self, x: &[T]) -> Result<T, ChebyshevTtError> {
+        self.evaluate_with(x, |c, t| c * t)
+    }
+
+    fn evaluate_with<U: Real>(
+        &self,
+        x: &[U],
+        multiply: impl Fn(T, U) -> U + Copy,
+    ) -> Result<U, ChebyshevTtError> {
         TapeScope::rollback_on_err(|| {
             let n = self.validate_structure_and_inputs(x)?;
-            let d = x.len();
-
-            let mut v = vec![T::from_f64(1.0)];
-            for (k, &xk) in x.iter().enumerate().take(d) {
-                let r_left = self.ranks[k];
+            let mut v = vec![U::one()];
+            for (k, &xk) in x.iter().enumerate() {
+                let contract = self.axis_contraction::<U, false>(k, xk, n, multiply);
                 let r_right = self.ranks[k + 1];
-                let u = self.axis_z(k, xk);
-                let basis = eval_chebyshev_basis(u, n);
-                let core = &self.cores[k];
-
-                let mut v_next = vec![T::zero(); r_right];
-                for (alpha, &va) in v.iter().enumerate().take(r_left) {
-                    let row_base = alpha * r_right;
-                    for (beta, out) in v_next.iter_mut().enumerate().take(r_right) {
-                        let off = (row_base + beta) * n;
-                        let mut m_ab = T::zero();
-                        for (j, &tj) in basis.iter().enumerate() {
-                            m_ab += core[off + j] * tj;
-                        }
-                        *out += va * m_ab;
+                let mut next = vec![U::zero(); r_right];
+                for (alpha, &va) in v.iter().enumerate() {
+                    for (beta, out) in next.iter_mut().enumerate() {
+                        let off = (alpha * r_right + beta) * n;
+                        *out += va * contract(&self.cores[k][off..off + n])[0];
                     }
                 }
-                v = v_next;
+                v = next;
             }
-
-            let value = v[0];
-            if !value.all_lanes_finite() {
+            if !v[0].all_lanes_finite() {
                 return Err(ChebyshevTtError::InvalidDomain);
             }
-            Ok(value)
+            Ok(v[0])
         })
     }
 
@@ -1933,78 +2028,64 @@ impl<T: Real> ChebyshevTensorTrain<T> {
     /// Gamma (`cross_gamma[i][i]`), and exact analytical off-diagonal cross-Gammas
     /// (`cross_gamma[i][j] = cross_gamma[j][i]`) via prefix/suffix TT contractions.
     pub fn eval_value_delta_gamma(&self, x: &[T]) -> Result<TtGreekReport<T>, ChebyshevTtError> {
+        self.greeks_with(x, |c, t| c * t)
+    }
+
+    fn greeks_with<U: Real>(
+        &self,
+        x: &[U],
+        multiply: impl Fn(T, U) -> U + Copy,
+    ) -> Result<TtGreekReport<U>, ChebyshevTtError> {
         TapeScope::rollback_on_err(|| {
             let n = self.validate_structure_and_inputs(x)?;
             let d = x.len();
+            let mut m0 = Vec::with_capacity(d);
+            let mut m1 = Vec::with_capacity(d);
+            let mut m2 = Vec::with_capacity(d);
 
-            // Step 1: Contract each core along mode-2 with T_j(u_k), s_k T'_j(u_k), s_k^2 T''_j(u_k).
-            let mut m0: Vec<Vec<T>> = Vec::with_capacity(d);
-            let mut m1: Vec<Vec<T>> = Vec::with_capacity(d);
-            let mut m2: Vec<Vec<T>> = Vec::with_capacity(d);
-
-            for (k, &xk) in x.iter().enumerate().take(d) {
-                let r_left = self.ranks[k];
-                let r_right = self.ranks[k + 1];
-                let u = self.axis_z(k, xk);
-                let (t_vals, dt_vals, d2t_vals) = eval_chebyshev_basis_with_derivs(u, n);
-                let in_bounds = xk.val() >= self.lower[k] && xk.val() <= self.upper[k];
-                let half = 0.5 * self.upper[k] - 0.5 * self.lower[k];
-                let dz_dx = 1.0 / half;
-                let s1 = if in_bounds { dz_dx } else { 0.0 };
-                let s2 = if in_bounds { dz_dx * dz_dx } else { 0.0 };
-
-                let core = &self.cores[k];
-                let total_ab = r_left * r_right;
-                let mut mk0 = vec![T::zero(); total_ab];
-                let mut mk1 = vec![T::zero(); total_ab];
-                let mut mk2 = vec![T::zero(); total_ab];
-
-                for ab in 0..total_ab {
-                    let off = ab * n;
-                    let mut c0 = T::zero();
-                    let mut c1 = T::zero();
-                    let mut c2 = T::zero();
-                    for j in 0..n {
-                        let g = core[off + j];
-                        c0 += g * t_vals[j];
-                        c1 += g * dt_vals[j];
-                        c2 += g * d2t_vals[j];
-                    }
-                    mk0[ab] = c0;
-                    mk1[ab] = c1 * s1;
-                    mk2[ab] = c2 * s2;
+            for (k, &xk) in x.iter().enumerate() {
+                let contract = self.axis_contraction::<U, true>(k, xk, n, multiply);
+                let blocks = self.cores[k].chunks_exact(n);
+                let mut mk0 = Vec::with_capacity(blocks.len());
+                let mut mk1 = Vec::with_capacity(blocks.len());
+                let mut mk2 = Vec::with_capacity(blocks.len());
+                for block in blocks {
+                    let [v, first, second] = contract(block);
+                    mk0.push(v);
+                    mk1.push(first);
+                    mk2.push(second);
                 }
                 m0.push(mk0);
                 m1.push(mk1);
                 m2.push(mk2);
             }
 
-            // Step 2: Prefix row vectors L[k] (len ranks[k]) and suffix column vectors R[k] (len ranks[k]).
-            let mut left_env: Vec<Vec<T>> = Vec::with_capacity(d + 1);
-            left_env.push(vec![T::from_f64(1.0)]);
+            // Prefix row vectors L[k] (len ranks[k]) and suffix column vectors R[k] (len ranks[k]).
+            let mut left_env: Vec<Vec<U>> = Vec::with_capacity(d + 1);
+            left_env.push(vec![U::from_f64(1.0)]);
             for k in 0..d {
                 let next = tt_contract_left(&left_env[k], &m0[k], self.ranks[k], self.ranks[k + 1]);
                 left_env.push(next);
             }
             let value = left_env[d][0];
 
-            let mut right_env: Vec<Vec<T>> = vec![Vec::new(); d + 1];
-            right_env[d] = vec![T::from_f64(1.0)];
+            let mut right_env: Vec<Vec<U>> = vec![Vec::new(); d + 1];
+            right_env[d] = vec![U::from_f64(1.0)];
             for k in (0..d).rev() {
                 right_env[k] =
                     tt_contract_right(&m0[k], &right_env[k + 1], self.ranks[k], self.ranks[k + 1]);
             }
 
             // Precompute right-derivative vectors q[j] = M'_j * R[j + 1] (len ranks[j]).
-            let right_d1: Vec<Vec<T>> = (0..d)
+            let right_d1: Vec<Vec<U>> = (0..d)
                 .map(|j| {
                     tt_contract_right(&m1[j], &right_env[j + 1], self.ranks[j], self.ranks[j + 1])
                 })
                 .collect();
 
-            // Step 3: Exact analytical Delta and diagonal Gamma.
-            let mut delta = vec![T::zero(); d];
-            let mut gamma = vec![vec![T::zero(); d]; d];
+            // Delta and diagonal gamma.
+            let mut delta = vec![U::zero(); d];
+            let mut gamma = vec![vec![U::zero(); d]; d];
 
             for i in 0..d {
                 delta[i] = tt_dot(&left_env[i], &right_d1[i]);
@@ -2013,7 +2094,7 @@ impl<T: Real> ChebyshevTensorTrain<T> {
                 gamma[i][i] = tt_dot(&left_env[i], &q2);
             }
 
-            // Step 4: Exact analytical off-diagonal cross-Gammas for all 0 <= i < j < d.
+            // Off-diagonal cross-gammas.
             for i in 0..d.saturating_sub(1) {
                 let mut w =
                     tt_contract_left(&left_env[i], &m1[i], self.ranks[i], self.ranks[i + 1]);
@@ -2062,102 +2143,11 @@ impl ChebyshevTensorTrain<f64> {
         }
     }
 
-    fn axis_z_generic<U: Real>(&self, axis: usize, x_axis: U) -> U {
-        let a = self.lower[axis];
-        let b = self.upper[axis];
-        let mid = 0.5 * a + 0.5 * b;
-        let half = 0.5 * b - 0.5 * a;
-        let xv = x_axis.val();
-        if xv < a {
-            return U::from_f64(-1.0);
-        } else if xv > b {
-            return U::from_f64(1.0);
-        }
-        (x_axis - U::from_f64(mid)) / half
-    }
-
-    fn validate_structure_and_inputs_generic<U: Real>(
-        &self,
-        x: &[U],
-    ) -> Result<usize, ChebyshevTtError> {
-        let d = self.lower.len();
-        if d == 0
-            || x.len() != d
-            || self.upper.len() != d
-            || self.cores.len() != d
-            || self.ranks.len() != d + 1
-            || self.ranks[0] != 1
-            || self.ranks[d] != 1
-        {
-            return Err(ChebyshevTtError::DimensionMismatch);
-        }
-        if self.ranks.contains(&0) {
-            return Err(ChebyshevTtError::RankDeficient);
-        }
-        let n = self
-            .degree
-            .checked_add(1)
-            .ok_or(ChebyshevTtError::DimensionMismatch)?;
-        for k in 0..d {
-            let expected = self.ranks[k]
-                .checked_mul(n)
-                .and_then(|v| v.checked_mul(self.ranks[k + 1]))
-                .ok_or(ChebyshevTtError::DimensionMismatch)?;
-            if self.cores[k].len() != expected {
-                return Err(ChebyshevTtError::DimensionMismatch);
-            }
-        }
-        validate_domain_bounds(&self.lower, &self.upper)?;
-        if x.iter().any(|v| !v.all_lanes_finite()) {
-            return Err(ChebyshevTtError::InvalidDomain);
-        }
-        if self
-            .cores
-            .iter()
-            .any(|core| core.iter().any(|c| !c.is_finite()))
-        {
-            return Err(ChebyshevTtError::InvalidDomain);
-        }
-        Ok(n)
-    }
-
     /// Evaluates an `f64`-trained tensor train directly at a generic `<U: Real>` point
     /// by contracting `f64` cores directly against `<U>` Chebyshev basis vectors without
     /// cloning cores into `Vec<Vec<U>>`.
     pub fn evaluate_generic<U: Real>(&self, x: &[U]) -> Result<U, ChebyshevTtError> {
-        TapeScope::rollback_on_err(|| {
-            let n = self.validate_structure_and_inputs_generic(x)?;
-            let d = x.len();
-
-            let mut v = vec![U::from_f64(1.0)];
-            for (k, &xk) in x.iter().enumerate().take(d) {
-                let r_left = self.ranks[k];
-                let r_right = self.ranks[k + 1];
-                let u = self.axis_z_generic(k, xk);
-                let basis = eval_chebyshev_basis(u, n);
-                let core = &self.cores[k];
-
-                let mut v_next = vec![U::zero(); r_right];
-                for (alpha, &va) in v.iter().enumerate().take(r_left) {
-                    let row_base = alpha * r_right;
-                    for (beta, out) in v_next.iter_mut().enumerate().take(r_right) {
-                        let off = (row_base + beta) * n;
-                        let mut m_ab = U::zero();
-                        for (j, &tj) in basis.iter().enumerate() {
-                            m_ab += tj * core[off + j];
-                        }
-                        *out += va * m_ab;
-                    }
-                }
-                v = v_next;
-            }
-
-            let value = v[0];
-            if !value.all_lanes_finite() {
-                return Err(ChebyshevTtError::InvalidDomain);
-            }
-            Ok(value)
-        })
+        self.evaluate_with(x, |c, t| t * c)
     }
 
     /// Evaluates value, delta, and full cross-Gamma matrix of an `f64`-trained tensor train
@@ -2166,109 +2156,6 @@ impl ChebyshevTensorTrain<f64> {
         &self,
         x: &[U],
     ) -> Result<TtGreekReport<U>, ChebyshevTtError> {
-        TapeScope::rollback_on_err(|| {
-            let n = self.validate_structure_and_inputs_generic(x)?;
-            let d = x.len();
-
-            let mut m0: Vec<Vec<U>> = Vec::with_capacity(d);
-            let mut m1: Vec<Vec<U>> = Vec::with_capacity(d);
-            let mut m2: Vec<Vec<U>> = Vec::with_capacity(d);
-
-            for (k, &xk) in x.iter().enumerate().take(d) {
-                let r_left = self.ranks[k];
-                let r_right = self.ranks[k + 1];
-                let u = self.axis_z_generic(k, xk);
-                let (t_vals, dt_vals, d2t_vals) = eval_chebyshev_basis_with_derivs(u, n);
-                let in_bounds = xk.val() >= self.lower[k] && xk.val() <= self.upper[k];
-                let half = 0.5 * self.upper[k] - 0.5 * self.lower[k];
-                let dz_dx = 1.0 / half;
-                let s1 = if in_bounds { dz_dx } else { 0.0 };
-                let s2 = if in_bounds { dz_dx * dz_dx } else { 0.0 };
-
-                let core = &self.cores[k];
-                let total_ab = r_left * r_right;
-                let mut mk0 = vec![U::zero(); total_ab];
-                let mut mk1 = vec![U::zero(); total_ab];
-                let mut mk2 = vec![U::zero(); total_ab];
-
-                for ab in 0..total_ab {
-                    let off = ab * n;
-                    let mut c0 = U::zero();
-                    let mut c1 = U::zero();
-                    let mut c2 = U::zero();
-                    for j in 0..n {
-                        let g = core[off + j];
-                        c0 += t_vals[j] * g;
-                        c1 += dt_vals[j] * g;
-                        c2 += d2t_vals[j] * g;
-                    }
-                    mk0[ab] = c0;
-                    mk1[ab] = c1 * s1;
-                    mk2[ab] = c2 * s2;
-                }
-                m0.push(mk0);
-                m1.push(mk1);
-                m2.push(mk2);
-            }
-
-            let mut left_env: Vec<Vec<U>> = Vec::with_capacity(d + 1);
-            left_env.push(vec![U::from_f64(1.0)]);
-            for k in 0..d {
-                let next = tt_contract_left(&left_env[k], &m0[k], self.ranks[k], self.ranks[k + 1]);
-                left_env.push(next);
-            }
-            let value = left_env[d][0];
-
-            let mut right_env: Vec<Vec<U>> = vec![Vec::new(); d + 1];
-            right_env[d] = vec![U::from_f64(1.0)];
-            for k in (0..d).rev() {
-                right_env[k] =
-                    tt_contract_right(&m0[k], &right_env[k + 1], self.ranks[k], self.ranks[k + 1]);
-            }
-
-            let right_d1: Vec<Vec<U>> = (0..d)
-                .map(|j| {
-                    tt_contract_right(&m1[j], &right_env[j + 1], self.ranks[j], self.ranks[j + 1])
-                })
-                .collect();
-
-            let mut delta = vec![U::zero(); d];
-            let mut gamma = vec![vec![U::zero(); d]; d];
-
-            for i in 0..d {
-                delta[i] = tt_dot(&left_env[i], &right_d1[i]);
-                let q2 =
-                    tt_contract_right(&m2[i], &right_env[i + 1], self.ranks[i], self.ranks[i + 1]);
-                gamma[i][i] = tt_dot(&left_env[i], &q2);
-            }
-
-            for i in 0..d.saturating_sub(1) {
-                let mut w =
-                    tt_contract_left(&left_env[i], &m1[i], self.ranks[i], self.ranks[i + 1]);
-
-                for j in (i + 1)..d {
-                    let g_ij = tt_dot(&w, &right_d1[j]);
-                    gamma[i][j] = g_ij;
-                    gamma[j][i] = g_ij;
-
-                    if j + 1 < d {
-                        w = tt_contract_left(&w, &m0[j], self.ranks[j], self.ranks[j + 1]);
-                    }
-                }
-            }
-
-            if !value.all_lanes_finite()
-                || delta.iter().any(|v| !v.all_lanes_finite())
-                || gamma.iter().flatten().any(|v| !v.all_lanes_finite())
-            {
-                return Err(ChebyshevTtError::InvalidDomain);
-            }
-
-            Ok(TtGreekReport {
-                value,
-                delta,
-                cross_gamma: gamma,
-            })
-        })
+        self.greeks_with(x, |c, t| t * c)
     }
 }

@@ -562,7 +562,7 @@ fn calibrate_dated_yoy_impl<T: Real, D: YieldTermStructure<T> + ?Sized>(
         let mut before: &[DatedYoyOptionlet<T>] = &[];
         let mut previous = vec![(T::zero(), T::zero()); n];
         let mut total_a = T::zero();
-        let mut floating = T::zero();
+        let mut rates = crate::dated_yoy_capfloor::YoyRateSum::new();
         for (j, m) in market.iter().enumerate() {
             let index = m.trade.index();
             let rows = m.trade.optionlets();
@@ -574,7 +574,7 @@ fn calibrate_dated_yoy_impl<T: Real, D: YieldTermStructure<T> + ?Sized>(
                 total_a += weight;
                 if let Some(v) = rate {
                     known.push(row);
-                    floating = v.mul_add(weight, floating);
+                    rates.add(weight, v);
                 } else {
                     let month = row.observation.first_month();
                     if fit.fixings.last().is_some_and(|p| p.month >= month)
@@ -758,7 +758,7 @@ fn calibrate_dated_yoy_impl<T: Real, D: YieldTermStructure<T> + ?Sized>(
                         vols,
                     });
                 }
-                floating = f.mul_add(a, floating);
+                rates.add(a, f);
             } else if m.selected_forward.is_some() {
                 return Err(E::InvalidInput);
             }
@@ -789,14 +789,14 @@ fn calibrate_dated_yoy_impl<T: Real, D: YieldTermStructure<T> + ?Sized>(
                 repriced_pvs.push(v);
                 residuals.push(e);
             }
-            if !floating.all_lanes_finite() {
+            if rates.par.is_some_and(|x| !x.all_lanes_finite()) {
                 return Err(E::Numerical);
             }
             fit.rows.push(DatedYoyRowFit {
                 cash_annuity: total_a,
                 new_live_annuity: a,
                 shape_roundoff_pv,
-                par_yoy_rate: (total_a.val() > 0.).then(|| floating / total_a),
+                par_yoy_rate: rates.par,
                 repriced_pvs,
                 residuals,
             });

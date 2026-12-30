@@ -325,3 +325,130 @@ fn elliptical_orthants_and_clayton_tail_reprice_with_both_aggregation_laws() {
         }
     }
 }
+
+#[test]
+fn failed_history_pool_and_surface_paths_restore_the_callers_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    use ql_credit::{DatedEtlSurface, EtlPillar, TrancheHistory, TrancheLossEvent};
+    let _guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(0.5));
+    let c = TapeVar::from_f64;
+    let len = || TapeScope::with_active(|t| t.len());
+    let event = |order, loss| TrancheLossEvent {
+        event: origin(),
+        order,
+        settlement: origin(),
+        loss,
+    };
+    let before = len();
+    assert_eq!(
+        TrancheHistory::new(origin(), c(1.), vec![event(0, x), event(1, c(0.6))]).unwrap_err(),
+        E::InconsistentLoss,
+    );
+    assert_eq!(len(), before);
+    let history = TrancheHistory::new(origin(), c(1.), vec![event(0, x)]).unwrap();
+    let before = len();
+    assert_eq!(
+        history.event_allocation(0, c(0.5), c(0.6)),
+        Err(E::UndefinedRisk)
+    );
+    assert_eq!(
+        history.residual_strikes(origin(), c(0.5), c(0.6)),
+        Err(E::UndefinedRisk)
+    );
+    assert_eq!(len(), before);
+
+    let curve = Curve::try_new(origin(), vec![1.], vec![x]).unwrap();
+    let names = [alive(x, c(0.), &curve, &Clock::Act365Fixed); 2];
+    let before = len();
+    assert_eq!(
+        Pool::new(origin(), &names, Model::Independent { max_states: 0 }).unwrap_err(),
+        E::Shape
+    );
+    assert_eq!(len(), before);
+    let pool = Pool::new(origin(), &names, Model::Independent { max_states: 2 }).unwrap();
+    let before = len();
+    assert_eq!(
+        pool.expected_layer_loss(day(365), c(0.1), c(0.9)),
+        Err(E::Shape)
+    );
+    assert_eq!(len(), before);
+
+    let row = |b| EtlPillar {
+        date: day(365),
+        detachments: vec![0.5],
+        base_losses: vec![c(b)],
+        index_loss: x,
+    };
+    assert_eq!(
+        DatedEtlSurface::new(origin(), 1., vec![row(0.05)], &[]).unwrap_err(),
+        E::InconsistentLoss
+    );
+    assert_eq!(len(), before);
+    let surface = DatedEtlSurface::new(origin(), 1., vec![row(0.35)], &[]).unwrap();
+    let before = len();
+    assert_eq!(
+        surface.expected_layer_loss(day(365), x, c(0.6)),
+        Err(E::UndefinedRisk)
+    );
+    assert_eq!(len(), before);
+    let v = surface
+        .expected_layer_loss(day(365), c(0.5), c(1.))
+        .unwrap();
+    near(TapeScope::gradient_from(v).gradient(x), 1., 1e-14);
+}
+#[test]
+fn full_and_senior_balance_keep_a_sub_ulp_recovery_and_its_risk() {
+    type J = Dual2<1>;
+    let z = J::from_value;
+    let c = Curve::try_new(origin(), vec![1.], vec![z(1000.)]).unwrap();
+    let r = J::variable(1e-18, 0);
+    let p = Pool::new(
+        origin(),
+        &[alive(z(1e20), r, &c, &Clock::Act365Fixed)],
+        exact(),
+    )
+    .unwrap();
+    for a in [0., 1f64.next_down()] {
+        let (loss, bal) = p
+            .expected_layer_loss_and_balance(day(365), z(a), z(1.))
+            .unwrap();
+        assert_eq!(loss.val, (1. - a) - r.val);
+        assert_eq!(bal.val, r.val);
+        assert_eq!(bal.d1, [1.]);
+        assert_eq!(loss.d1, [-1.]);
+    }
+}
+
+#[test]
+fn full_book_needs_only_marginals_when_normalized_weights_round_up() {
+    let c = Curve::try_new(origin(), vec![1.], vec![40.]).unwrap();
+    for r in [0., 1e-18] {
+        let names = [4., 11.].map(|n| alive(n, r, &c, &Clock::Act365Fixed));
+        let pool = Pool::new(origin(), &names, Model::Independent { max_states: 1 }).unwrap();
+        let (loss, bal) = pool
+            .expected_layer_loss_and_balance(day(365), 0., 1.)
+            .unwrap();
+        assert_eq!(loss, 1.);
+        near(bal, r + (-40.0_f64).exp(), 2e-33);
+    }
+}
+
+#[test]
+fn recorded_tiny_recovery_keeps_the_senior_balance_and_event_allocation() {
+    let a = 1f64.next_down();
+    let r = 1e-18;
+    let n = Name {
+        original_face: 1e20,
+        recovery: r,
+        status: Status::Defaulted {
+            event: day(0),
+            order: 0,
+            settlement: day(10),
+        },
+    };
+    let p = Pool::new(origin(), &[n], exact()).unwrap();
+    let h = p.history();
+    assert_eq!(h.residual_strikes(origin(), a, 1.).unwrap(), (0., r));
+    assert_eq!(h.event_allocation(0, a, 1.).unwrap(), (1. - a) - r);
+}

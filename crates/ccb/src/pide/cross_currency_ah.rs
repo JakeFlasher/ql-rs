@@ -1,4 +1,5 @@
 use super::*;
+use ql_ad::ScaledJetCoeff as Wide;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CrossCurrencyConversionMode {
@@ -139,16 +140,19 @@ fn validate_cross(c: &CrossCurrencyCcbConfig, date: Date) -> Result<(), CbPricin
     }
     Ok(())
 }
+// All three A/H APIs quote the foreign leg in HKD and FX in CNY per HKD.
+pub(super) fn require_ah_currency(c: &ResolvedConvertibleBond) -> Result<(), CbPricingError> {
+    if c.spec.spec.currency != crate::contract::Currency::Cny {
+        return Err(invalid("A/H valuation requires CNY domestic cashflows"));
+    }
+    Ok(())
+}
+
 fn validate_ah(c: &AhDualListedCcbConfig, date: Date) -> Result<(), CbPricingError> {
     validate_curve(&c.hkd_discount_curve, date)?;
-    if c.h_carry_curve.times.is_empty()
-        || c.h_carry_curve.times.len() != c.h_carry_curve.values.len()
-        || c.h_carry_curve.times.iter().any(|t| !nonnegative(*t))
-        || c.h_carry_curve.values.iter().any(|r| !r.is_finite())
-        || c.h_carry_curve.times.windows(2).any(|w| w[0] >= w[1])
-    {
-        return Err(invalid("invalid H carry curve"));
-    }
+    c.h_carry_curve
+        .validate_nodes()
+        .map_err(|_| invalid("invalid H carry curve"))?;
     if !positive(c.h_spot)
         || !positive(c.fx_spot_cny_per_hkd)
         || !positive(c.h_conversion_ratio_multiplier)
@@ -169,12 +173,19 @@ fn validate_ah(c: &AhDualListedCcbConfig, date: Date) -> Result<(), CbPricingErr
     {
         return Err(invalid("invalid A/H market or executable hedge bounds"));
     }
+    validate_ah_correlations(&c.correlations, 1e-12)?;
+    Ok(())
+}
+
+pub(super) fn validate_ah_correlations(
+    r: &[[f64; 3]; 3],
+    symmetry_tolerance: f64,
+) -> Result<f64, CbPricingError> {
     for i in 0..3 {
         for j in 0..3 {
-            if !c.correlations[i][j].is_finite()
-                || !(-1.0..=1.0).contains(&c.correlations[i][j])
-                || (c.correlations[i][j] - c.correlations[j][i]).abs() > 1e-12
-                || (i == j && c.correlations[i][j] != 1.0)
+            if !(-1.0..=1.0).contains(&r[i][j])
+                || (r[i][j] - r[j][i]).abs() > symmetry_tolerance
+                || (i == j && r[i][j] != 1.0)
             {
                 return Err(invalid(
                     "A/H/FX correlations must be symmetric with unit diagonal",
@@ -182,15 +193,11 @@ fn validate_ah(c: &AhDualListedCcbConfig, date: Date) -> Result<(), CbPricingErr
             }
         }
     }
-    let (a, b, d) = (
-        c.correlations[0][1],
-        c.correlations[0][2],
-        c.correlations[1][2],
-    );
-    if 1.0 + 2.0 * a * b * d - a * a - b * b - d * d < -1e-12 {
+    let (a, b, c) = (r[0][1], r[0][2], r[1][2]);
+    if !ql_math::is_psd_correlation3(a, b, c) {
         return Err(invalid("A/H/FX correlation matrix is not PSD"));
     }
-    Ok(())
+    Ok(ql_math::correlation3_determinant(a, b, c))
 }
 
 // Symmetric three-point increments with exact normalized stock variance.
@@ -216,6 +223,48 @@ pub(super) fn marginal(sigma: f64, dt: f64, h: f64) -> Result<[f64; 3], CbPricin
     }
     Ok([p, 1.0 - 2.0 * p, p])
 }
+// Couple the same three-point marginals independently and at the selected
+// correlation extreme. Center the product before subtracting expectations.
+pub(super) fn coupled_row<T: Real>(
+    marginals: [[T; 3]; 2],
+    moves: [[f64; 3]; 2],
+    negative: bool,
+    on_tie: impl Fn(T, T),
+    weight: impl FnOnce(T) -> Result<T, CbPricingError>,
+) -> Result<[[T; 3]; 3], CbPricingError> {
+    let [mut left, mut right] = marginals;
+    let base =
+        std::array::from_fn::<_, 3, _>(|i| std::array::from_fn::<_, 3, _>(|j| left[i] * right[j]));
+    let mut extreme = [[T::zero(); 3]; 3];
+    let (mut i, mut jj) = (0, 0);
+    while i < 3 && jj < 3 {
+        let j = if negative { 2 - jj } else { jj };
+        if (left[i].val() - right[j].val()).abs() < 1e-14 {
+            on_tie(left[i], right[j]);
+        }
+        let mass = left[i].min_val(right[j]);
+        extreme[i][j] += mass;
+        left[i] -= mass;
+        right[j] -= mass;
+        if left[i].val() <= 1e-15 {
+            i += 1;
+        }
+        if right[j].val() <= 1e-15 {
+            jj += 1;
+        }
+    }
+    let mut span = T::zero();
+    for i in 0..3 {
+        for j in 0..3 {
+            span += (extreme[i][j] - base[i][j]) * (moves[0][i] * moves[1][j]);
+        }
+    }
+    let w = weight(span)?;
+    Ok(std::array::from_fn(|i| {
+        std::array::from_fn(|j| base[i][j] * (T::one() - w) + extreme[i][j] * w)
+    }))
+}
+
 fn joint_row(
     p: [f64; 3],
     q: [f64; 3],
@@ -223,47 +272,30 @@ fn joint_row(
     g: f64,
     covariance_dt: f64,
 ) -> Result<[[f64; 3]; 3], CbPricingError> {
-    let x = [(-h).exp(), 1.0, h.exp()];
-    let y = [(-g).exp(), 1.0, g.exp()];
-    let base = std::array::from_fn::<_, 3, _>(|i| std::array::from_fn::<_, 3, _>(|j| p[i] * q[j]));
     if h == 0.0 || g == 0.0 || covariance_dt == 0.0 {
-        return Ok(base);
+        return Ok(std::array::from_fn(|i| {
+            std::array::from_fn(|j| p[i] * q[j])
+        }));
     }
-    let mean = |row: &[[f64; 3]; 3]| {
-        (0..3)
-            .flat_map(|i| (0..3).map(move |j| row[i][j] * x[i] * y[j]))
-            .sum::<f64>()
-    };
-    let target = mean(&base) * covariance_dt.exp();
-    let mut extreme = [[0.0; 3]; 3];
-    let mut left = p;
-    let mut right = q;
-    let mut i = 0;
-    let mut jj = 0;
-    while i < 3 && jj < 3 {
-        let j = if covariance_dt >= 0.0 { jj } else { 2 - jj };
-        let mass = left[i].min(right[j]);
-        extreme[i][j] += mass;
-        left[i] -= mass;
-        right[j] -= mass;
-        if left[i] <= 1e-15 {
-            i += 1;
-        }
-        if right[j] <= 1e-15 {
-            jj += 1;
-        }
-    }
-    let span = mean(&extreme) - mean(&base);
-    let weight = (target - mean(&base)) / span;
-    if !weight.is_finite() || !(-1e-10..=1.0 + 1e-10).contains(&weight) {
-        return Err(CbPricingError::Solver(
-            "requested covariance is infeasible on the joint destinations; refine the grid".into(),
-        ));
-    }
-    let weight = weight.clamp(0.0, 1.0); // roundoff only, after feasibility check
-    Ok(std::array::from_fn(|i| {
-        std::array::from_fn(|j| (1.0 - weight) * base[i][j] + weight * extreme[i][j])
-    }))
+    let moves = [h, g].map(|x| [(-x).exp_m1(), 0.0, x.exp_m1()]);
+    let mean = |p: [f64; 3], x: [f64; 3]| 1.0 + p[0] * x[0] + p[2] * x[2];
+    let excess = mean(p, moves[0]) * mean(q, moves[1]) * covariance_dt.exp_m1();
+    coupled_row(
+        [p, q],
+        moves,
+        covariance_dt < 0.0,
+        |_, _| {},
+        |span| {
+            let weight = excess / span;
+            if !weight.is_finite() || !(-1e-10..=1.0 + 1e-10).contains(&weight) {
+                return Err(CbPricingError::Solver(
+                    "requested covariance is infeasible on the joint destinations; refine the grid"
+                        .into(),
+                ));
+            }
+            Ok(weight.clamp(0.0, 1.0))
+        },
+    )
 }
 
 pub(crate) struct TriggerLayer {
@@ -373,6 +405,7 @@ impl LegalLayers {
     }
     pub(crate) fn observe(
         &self,
+        contract: &ResolvedConvertibleBond,
         state: usize,
         date: Date,
         spot: f64,
@@ -389,7 +422,7 @@ impl LegalLayers {
                 0
             } else if date >= t.start && date <= t.end && t.protection.is_none_or(|p| date > p) {
                 t.transition(
-                    old,
+                    t.history_start(contract, date, old),
                     t.space.rule.qualifies(spot.max(f64::MIN_POSITIVE), strike),
                 )
             } else {
@@ -412,6 +445,18 @@ impl LegalLayers {
                 .iter()
                 .find(|t| crate::resolve::clause_owner(contract, event).ok() == Some(t.owner))
                 .is_some_and(|t| t.active((state / t.stride) % t.space.state_count))
+    }
+}
+
+// The FX fixing and the physical conversion ratio can have offsetting
+// scales. Keep the product until division even outside binary64 range.
+pub(super) fn conversion_cash(ratio: f64, spot: f64, fx: f64, fixing: f64) -> f64 {
+    let foreign = ratio * spot;
+    let domestic = foreign * fx;
+    if foreign.is_normal() && domestic.is_normal() {
+        domestic / fixing
+    } else {
+        (Wide::from_f64(ratio) * spot * fx / fixing).to_f64()
     }
 }
 
@@ -441,16 +486,23 @@ impl PairContract<'_> {
             Self::Cross(c) => match c.conversion_mode {
                 CrossCurrencyConversionMode::FixedConversionFxPhysicalDelivery {
                     conversion_fx,
-                } => ratio * s * x / conversion_fx,
+                } => conversion_cash(ratio, s, x, conversion_fx),
                 CrossCurrencyConversionMode::CashQuantoFixedFx {
                     conversion_fx,
                     settlement_fx,
-                } => ratio * s * settlement_fx / conversion_fx,
-                CrossCurrencyConversionMode::FloatingFxResetStrike { .. } => ratio * s * x / fixing,
+                } => conversion_cash(ratio, s, settlement_fx, conversion_fx),
+                CrossCurrencyConversionMode::FloatingFxResetStrike { .. } => {
+                    conversion_cash(ratio, s, x, fixing)
+                }
             },
             Self::Ah(c) => {
                 if c.rights == AhConversionRights::DualConversionRights {
-                    (ratio * s).max(ratio * c.h_conversion_ratio_multiplier * x)
+                    (ratio * s).max(conversion_cash(
+                        ratio,
+                        c.h_conversion_ratio_multiplier,
+                        x,
+                        1.,
+                    ))
                 } else {
                     ratio * s
                 }
@@ -465,15 +517,18 @@ impl PairContract<'_> {
                 c.equity_fx_correlation,
             ),
             Self::Ah(c) => {
-                let var = c.h_volatility * c.h_volatility
-                    + c.fx_volatility * c.fx_volatility
-                    + 2.0 * c.correlations[1][2] * c.h_volatility * c.fx_volatility;
-                let sigma = var.max(0.0).sqrt();
-                let rho = if sigma > 0.0 {
-                    (c.correlations[0][1] * c.h_volatility + c.correlations[0][2] * c.fx_volatility)
-                        / sigma
+                // Domestic H×FX has the sum of the signed Brownian loadings.
+                let sigma = ql_math::correlated_difference_std_dev(
+                    c.h_volatility,
+                    -c.fx_volatility,
+                    c.correlations[1][2],
+                );
+                let rho = if sigma > 0. {
+                    let projection = Wide::from_f64(c.h_volatility) * c.correlations[0][1]
+                        + Wide::from_f64(c.fx_volatility) * c.correlations[0][2];
+                    (projection / sigma).to_f64().clamp(-1., 1.)
                 } else {
-                    0.0
+                    0.
                 };
                 (c.h_spot * c.fx_spot_cny_per_hkd, sigma, rho)
             }
@@ -670,11 +725,11 @@ fn pair_grid(
                 ((r - q + hazard) * dt - dx - exy.ln(), dx)
             }
             PairContract::Ah(cfg) => {
-                let mut proxy = m.clone();
-                proxy.borrow_curve = Some(cfg.h_carry_curve.clone());
                 let origin =
                     (m.valuation_date - cfg.hkd_discount_curve.reference_date) as f64 / 365.0;
-                let qh = proxy.average_borrow_rate(t + origin, u + origin);
+                let qh = cfg
+                    .h_carry_curve
+                    .average_borrow_rate(t + origin, u + origin);
                 if !qh.is_finite() {
                     return Err(invalid("H carry extrapolation is outside domain"));
                 }
@@ -688,26 +743,9 @@ fn pair_grid(
             let date = crate::afv::numerical_date(c, t);
             if (date - c.valuation_date) as f64 / 365.0 == t {
                 let old = grid.primary[i][0];
-                let mut ex = old;
-                for event in c.events_on(date) {
-                    if let Some(action) = crate::afv::continuation_action(&event.kind) {
-                        ex = corporate_action_spot(ex, action);
-                    }
-                }
-                let dividends: f64 = if m.dividends.iter().any(|d| d.date == date) {
-                    m.dividends
-                        .iter()
-                        .filter(|d| d.date == date)
-                        .map(|d| d.amount)
-                        .sum()
-                } else {
-                    c.events_on(date)
-                        .iter()
-                        .filter(|e| matches!(e.kind, EventKind::Dividend))
-                        .map(|e| e.cash_amount)
-                        .sum()
-                };
-                ex = (ex - dividends).max(0.0);
+                let ex = crate::resolve::passive_actions_on(c, m, date)
+                    .iter()
+                    .fold(old, corporate_action_spot);
                 if old > 0.0 {
                     center_s += (ex / old).ln();
                 }
@@ -747,7 +785,7 @@ fn pair_grid(
 
 pub(crate) fn root_reset_anchor(contract: &ResolvedConvertibleBond) -> ResolvedConvertibleBond {
     let mut anchored = contract.clone();
-    for event in contract.events_on(contract.valuation_date) {
+    for event in contract.live_events_on(contract.valuation_date) {
         if let EventKind::Reset {
             price,
             trigger: None,
@@ -763,12 +801,29 @@ pub(crate) fn root_reset_anchor(contract: &ResolvedConvertibleBond) -> ResolvedC
     anchored
 }
 
+pub(super) fn domestic_quotes(
+    valuation: &mut ConvertibleBondReport,
+    contract: &ResolvedConvertibleBond,
+    conversion: f64,
+) -> Result<(), CbPricingError> {
+    valuation.parity = crate::risk::cash_to_per_100(contract, conversion);
+    valuation.premium =
+        crate::risk::cash_to_per_100(contract, valuation.model_price) - valuation.parity;
+    if !valuation.parity.is_finite() || !valuation.premium.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    Ok(())
+}
+
 fn domestic_parity(
     valuation: &mut ConvertibleBondReport,
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
     pair: &PairContract<'_>,
-) {
+) -> Result<(), CbPricingError> {
+    if contract.closed_lifecycle() {
+        return domestic_quotes(valuation, contract, 0.);
+    }
     let (root, _, _) = pair.secondary();
     let (initial, dates) = pair.fixings();
     let fixing = if dates.contains(&contract.valuation_date) {
@@ -777,11 +832,11 @@ fn domestic_parity(
         initial
     };
     let anchored = root_reset_anchor(contract);
-    valuation.parity = pair.payoff(anchored.state.conversion_ratio, market.spot, root, fixing)
-        * 100.0
-        / contract.spec.spec.face_per_unit;
-    valuation.premium =
-        valuation.model_price * 100.0 / contract.spec.spec.face_per_unit - valuation.parity;
+    domestic_quotes(
+        valuation,
+        contract,
+        pair.payoff(anchored.state.conversion_ratio, market.spot, root, fixing),
+    )
 }
 
 #[allow(clippy::needless_range_loop)]
@@ -800,8 +855,6 @@ fn pair_price(
         || spec.default_terms.equity_loss != 1.0
         || spec.default_terms.accrued_coupon
         || !spec.default_terms.policy.deterministic_supported()
-        || spec.conversion_settlement.settlement_lag_days != 0
-        || spec.conversion.settlement_lag_days != 0
         || spec.issuer_calls.iter().any(|c| c.notice_days > 0)
         || spec.holder_puts.iter().any(|p| p.notice_days > 0)
         || spec.resets.iter().any(|r| r.trigger.is_some())
@@ -819,6 +872,18 @@ fn pair_price(
     {
         return Err(CbPricingError::UnsupportedClause(
             "spot-dependent EB dividend strike requires an additional strike layer".into(),
+        ));
+    }
+    if contract.closed_lifecycle() {
+        pair.limits().validate()?;
+        if market.equity_surface.is_none() {
+            return Err(invalid("equity volatility required"));
+        }
+        return Ok((
+            0.,
+            0.,
+            0.,
+            crate::diagnostics::ModelDiagnostics::settled(contract),
         ));
     }
     let legal = LegalLayers::new(contract, pair.limits().states)?;
@@ -899,60 +964,56 @@ fn pair_price(
         }
         let date = crate::afv::numerical_date(contract, t);
         let exact = (date - contract.valuation_date) as f64 / 365.0 == t;
-        let events = if exact { contract.events_on(date) } else { &[] };
+        let events = if exact {
+            contract.live_events_on(date)
+        } else {
+            &[]
+        };
         let observation = exact && step > 0 && contract.calendar.is_business_day(date)?;
         let terms_date = crate::afv::conversion_eligibility_date(contract, t);
-        let before = conversion_terms_at(contract, Some(terms_date), !exact);
         let after = conversion_terms_at(contract, Some(terms_date), true);
-        let available =
-            contract.conversion_is_available(crate::afv::conversion_eligibility_date(contract, t));
-        let dividend = if step > 0 {
-            let market_dividend: f64 = market
-                .dividends
-                .iter()
-                .filter(|d| exact && d.date == date)
-                .map(|d| d.amount)
-                .sum();
-            if market.dividends.iter().any(|d| exact && d.date == date) {
-                market_dividend
-            } else {
-                events
-                    .iter()
-                    .filter(|e| matches!(e.kind, EventKind::Dividend))
-                    .map(|e| e.cash_amount)
-                    .sum()
-            }
+        let available = contract.conversion_is_available(terms_date)
+            && contract.calendar.is_business_day(terms_date)?;
+        let actions = if step > 0 && exact {
+            crate::resolve::passive_actions_on(contract, market, date)
         } else {
-            0.0
+            Vec::new()
         };
+        // A market dividend without a contractual event uses the cum-dividend spot.
+        let pre_dividend = events.is_empty() && !actions.is_empty();
+        let accrued = contract.conversion_accrual(terms_date);
+        let common = crate::resolve::common_due_cash(contract, events);
+        let redemption = crate::resolve::final_redemption_cash(contract, events);
+        let deterministic_default = events
+            .iter()
+            .find(|e| matches!(e.kind, EventKind::Default))
+            .map(|e| default_settlement(contract, date, e.cash_amount));
+        let mandatory = events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::MandatoryConversion));
+        let rollback = contract.rollback_events(events);
         let mut current = vec![0.0; raw.len()];
         let mut current_b = vec![0.0; raw.len()];
         for fixing in 0..grid.fixings.len() {
             for state in 0..legal.count {
                 for (i, &s) in ss.iter().enumerate() {
+                    let ex_spot = actions.iter().fold(s, corporate_action_spot);
+                    let election_spot = if pre_dividend { s } else { ex_spot };
+                    let next_state = if observation {
+                        legal.observe(contract, state, date, ex_spot, after.0, false)
+                    } else {
+                        state
+                    };
                     for (j, &x) in xx.iter().enumerate() {
                         let index = (fixing * legal.count + state) * cells + i * xx.len() + j;
-                        let mut ex_spot = s;
-                        if step > 0 {
-                            for e in events {
-                                if let Some(a) = crate::afv::continuation_action(&e.kind) {
-                                    ex_spot = corporate_action_spot(ex_spot, a);
-                                }
-                            }
-                            ex_spot = (ex_spot - dividend).max(0.0);
-                        }
-                        let next_state = if observation {
-                            legal.observe(state, date, ex_spot, after.0, false)
-                        } else {
-                            state
-                        };
                         let next_fixing =
                             grid.fixing_offsets[step].map_or(fixing, |offset| offset + j);
                         let layer = next_fixing * legal.count + next_state;
                         let zero = raw_b[layer * cells + j];
                         let value_at = |array: &[f64], cash_zero: f64| {
-                            if ss.len() == 1 {
-                                array[layer * cells + j]
+                            // Deterministic rows already carry the spot jump in pair_grid.
+                            if ss.len() == 1 + usize::from(a_zero_values) {
+                                array[layer * cells + i * xx.len() + j]
                             } else if ex_spot < ss[0] {
                                 cash_zero + ex_spot / ss[0] * (array[layer * cells + j] - cash_zero)
                             } else {
@@ -971,11 +1032,11 @@ fn pair_price(
                             } else {
                                 zero
                             },
-                        );
-                        let mut bond = value_at(&raw_b, zero);
+                        ) + redemption;
+                        let mut bond = value_at(&raw_b, zero) + redemption;
                         let conversion =
-                            pair.payoff(after.1, ex_spot, x, grid.fixings[next_fixing]);
-                        let pre_conversion = pair.payoff(before.1, s, x, grid.fixings[fixing]);
+                            pair.payoff(after.1, election_spot, x, grid.fixings[next_fixing])
+                                + accrued;
                         let active = |e: &ResolvedEvent| match &e.kind {
                             EventKind::IssuerCall { trigger, .. }
                             | EventKind::HolderPut { trigger, .. } => {
@@ -983,40 +1044,11 @@ fn pair_price(
                             }
                             _ => true,
                         };
-                        let winner =
-                            contract
-                                .event_book
-                                .conflict_policy
-                                .priority
-                                .iter()
-                                .find(|p| {
-                                    events.iter().any(|e| {
-                                        exercise_priority(&e.kind).as_ref() == Some(p) && active(e)
-                                    })
-                                });
-                        let deterministic_default =
-                            events.iter().find(|e| matches!(e.kind, EventKind::Default));
-                        let mandatory = events
-                            .iter()
-                            .any(|e| matches!(e.kind, EventKind::MandatoryConversion));
-                        for e in events {
-                            if e.kind.is_exercise()
-                                && (exercise_priority(&e.kind).as_ref() != winner || !active(e))
-                            {
+                        for e in rollback.clone() {
+                            if !active(e) {
                                 continue;
                             }
                             match &e.kind {
-                                EventKind::Coupon | EventKind::Redemption => {
-                                    value += e.cash_amount;
-                                    bond += e.cash_amount;
-                                }
-                                EventKind::CorporateAction(a)
-                                    if crate::afv::continuation_action(&e.kind).is_some() =>
-                                {
-                                    let _ = a;
-                                    value += e.cash_amount;
-                                    bond += e.cash_amount;
-                                }
                                 EventKind::IssuerCall { price, .. } => {
                                     let ceiling = if available {
                                         price.max(conversion)
@@ -1026,7 +1058,7 @@ fn pair_price(
                                     if ceiling < value {
                                         value = ceiling;
                                         bond = if available && conversion > *price {
-                                            0.0
+                                            accrued
                                         } else {
                                             *price
                                         };
@@ -1045,15 +1077,16 @@ fn pair_price(
                                 _ => {}
                             }
                         }
-                        if let Some(e) = deterministic_default {
-                            value = default_settlement(contract, date, e.cash_amount);
-                            bond = value;
-                        } else if available && !mandatory {
-                            let exercise = conversion.max(pre_conversion);
-                            if exercise > value {
-                                value = exercise;
-                                bond = 0.0;
+                        if let Some(cash) = deterministic_default {
+                            value = cash;
+                            bond = cash;
+                        } else {
+                            if available && !mandatory && conversion > value {
+                                value = conversion;
+                                bond = accrued;
                             }
+                            value += common;
+                            bond += common;
                         }
                         current[index] = value;
                         current_b[index] = bond;
@@ -1070,18 +1103,37 @@ fn pair_price(
     let root_index = legal.initial * grid.primary[0].len() + usize::from(a_zero_values);
     let value = future[root_index];
     let floor = future_b[root_index];
-    let mut diagnostics =
-        crate::diagnostics::ModelDiagnostics::baseline(contract.state.event_version.clone());
+    let mut diagnostics = crate::diagnostics::ModelDiagnostics::for_contract(contract);
     diagnostics.capability.status = CapabilityStatus::Approximation;
     diagnostics.capability.mode = "resolved two-factor moment-matched lattice".into();
     diagnostics.capability.details=vec!["nonnegative joint rows conserve domestic FX and stock-product moments; bounded exact rolling masks and FX-fixing layers; deterministic reset strikes".into()];
     diagnostics.convergence.grid_sizes =
         vec![grid.primary[n].len() * grid.secondary[n].len() * layers];
     diagnostics.convergence.time_steps = vec![n];
-    diagnostics.action_trace.event_count = contract.event_book.events.len();
     Ok((value, floor, value - floor, diagnostics))
 }
 
+fn spot_delta(
+    spot: f64,
+    bump: f64,
+    mut price: impl FnMut(f64) -> Result<f64, CbPricingError>,
+) -> Result<f64, CbPricingError> {
+    let hi = spot * (1. + bump);
+    let lo = spot * (1. - bump);
+    if !hi.is_finite() || !(0. < lo && lo < spot && spot < hi) {
+        return Err(invalid(
+            "hybrid bump requires two distinct positive finite spot moves",
+        ));
+    }
+    let delta = (price(hi)? - price(lo)?) / (hi - lo);
+    if !delta.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    Ok(delta)
+}
+
+/// Immediate delivery with FX quoted as domestic currency per foreign unit.
+/// The market and contract share the same domestic currency.
 pub fn price_cross_currency_ccb(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -1103,21 +1155,20 @@ pub fn price_cross_currency_ccb(
         contract,
         market,
         &PairContract::Cross(config),
-    );
+    )?;
     let clause_attribution = clause_attribution_with(contract, market, &|c, m, _| {
         price(c, m, &config.diagnostics).map(|r| r.0)
     })?;
     let bump = config.risk.spot_bump;
-    if !positive(bump) || bump >= 1.0 {
-        return Err(invalid("FX bump must be in (0,1)"));
-    }
-    let mut up = config.clone();
-    let mut down = config.clone();
-    up.fx_spot_dom_per_for *= 1.0 + bump;
-    down.fx_spot_dom_per_for *= 1.0 - bump;
-    let fx_delta = (pair_price(contract, market, &PairContract::Cross(&up))?.0
-        - pair_price(contract, market, &PairContract::Cross(&down))?.0)
-        / (up.fx_spot_dom_per_for - down.fx_spot_dom_per_for);
+    let fx_delta = if contract.closed_lifecycle() {
+        0.
+    } else {
+        let mut trial = config.clone();
+        spot_delta(config.fx_spot_dom_per_for, bump, |fx| {
+            trial.fx_spot_dom_per_for = fx;
+            pair_price(contract, market, &PairContract::Cross(&trial)).map(|r| r.0)
+        })?
+    };
     Ok(HybridCcbReport {
         valuation,
         clause_attribution,
@@ -1127,12 +1178,15 @@ pub fn price_cross_currency_ccb(
     })
 }
 
+/// Domestic CNY value with an HKD share leg translated at CNY per HKD.
+/// A settled contract and a riskless H/FX proxy have no hedge recommendation.
 pub fn price_ah_dual_listed_cb(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
     config: &AhDualListedCcbConfig,
 ) -> Result<HybridCcbReport, CbPricingError> {
     validate_ah(config, contract.valuation_date)?;
+    require_ah_currency(contract)?;
     let price =
         |c: &ResolvedConvertibleBond, m: &ConvertibleMarketSnapshot, _: &DiagnosticsRequest| {
             pair_price(c, m, &PairContract::Ah(config))
@@ -1143,28 +1197,30 @@ pub fn price_ah_dual_listed_cb(
         ..Default::default()
     };
     let mut valuation = price_with_callback(contract, market, &request, &price)?;
-    domestic_parity(&mut valuation, contract, market, &PairContract::Ah(config));
+    domestic_parity(&mut valuation, contract, market, &PairContract::Ah(config))?;
     let clause_attribution = clause_attribution_with(contract, market, &|c, m, _| {
         price(c, m, &config.diagnostics).map(|r| r.0)
     })?;
     let bump = config.risk.spot_bump;
-    if !positive(bump) || bump >= 1.0 {
-        return Err(invalid("secondary spot bump must be in (0,1)"));
+    if contract.closed_lifecycle() {
+        return Ok(HybridCcbReport {
+            valuation,
+            clause_attribution,
+            fx_delta: 0.,
+            secondary_equity_delta: Some(0.),
+            proxy_hedge: None,
+        });
     }
-    let mut up = config.clone();
-    let mut down = config.clone();
-    up.fx_spot_cny_per_hkd *= 1.0 + bump;
-    down.fx_spot_cny_per_hkd *= 1.0 - bump;
-    let fx_delta = (pair_price(contract, market, &PairContract::Ah(&up))?.0
-        - pair_price(contract, market, &PairContract::Ah(&down))?.0)
-        / (up.fx_spot_cny_per_hkd - down.fx_spot_cny_per_hkd);
-    up = config.clone();
-    down = config.clone();
-    up.h_spot *= 1.0 + bump;
-    down.h_spot *= 1.0 - bump;
-    let h_delta = (pair_price(contract, market, &PairContract::Ah(&up))?.0
-        - pair_price(contract, market, &PairContract::Ah(&down))?.0)
-        / (up.h_spot - down.h_spot);
+    let mut trial = config.clone();
+    let fx_delta = spot_delta(config.fx_spot_cny_per_hkd, bump, |fx| {
+        trial.fx_spot_cny_per_hkd = fx;
+        pair_price(contract, market, &PairContract::Ah(&trial)).map(|r| r.0)
+    })?;
+    trial.fx_spot_cny_per_hkd = config.fx_spot_cny_per_hkd;
+    let h_delta = spot_delta(config.h_spot, bump, |spot| {
+        trial.h_spot = spot;
+        pair_price(contract, market, &PairContract::Ah(&trial)).map(|r| r.0)
+    })?;
     let sigma = market
         .equity_surface
         .as_ref()
@@ -1175,38 +1231,39 @@ pub fn price_ah_dual_listed_cb(
     let delta = if config.risk.include_greeks {
         valuation.greeks.delta
     } else {
-        let mut u = market.clone();
-        let mut d = market.clone();
-        u.spot *= 1.0 + bump;
-        d.spot *= 1.0 - bump;
-        if let Some(s) = &mut u.equity_surface {
-            s.spot = u.spot;
-        }
-        if let Some(s) = &mut d.equity_surface {
-            s.spot = d.spot;
-        }
-        (price(contract, &u, &config.diagnostics)?.0 - price(contract, &d, &config.diagnostics)?.0)
-            / (u.spot - d.spot)
+        let mut shifted = market.clone();
+        spot_delta(market.spot, bump, |spot| {
+            shifted.spot = spot;
+            if let Some(s) = &mut shifted.equity_surface {
+                s.spot = spot;
+            }
+            price(contract, &shifted, &config.diagnostics).map(|r| r.0)
+        })?
     };
     let executable_a = config.a_hedge_shares.min(config.a_sellable_shares);
-    let residual_a = (delta - executable_a) * market.spot * sigma;
-    let direct_h = h_delta / config.fx_spot_cny_per_hkd;
     let proxy_hedge = if sigma_y > 0.0 {
-        let unconstrained = direct_h + residual_a * rho / (y * sigma_y);
+        let residual_a =
+            (Wide::from_f64(delta) - Wide::from_f64(executable_a)) * market.spot * sigma;
+        let direct_h = Wide::from_f64(h_delta) / config.fx_spot_cny_per_hkd;
+        let loading = Wide::from_f64(y) * sigma_y;
+        let unconstrained = (direct_h + residual_a * rho / loading).to_f64();
         let constrained = unconstrained.clamp(
             config.h_min_shares,
             config.h_max_shares.min(config.h_locate_capacity_shares),
         );
-        let residual_h = (direct_h - constrained) * y * sigma_y;
+        // Orthogonal variance plus any unfilled part of the projected hedge.
+        let unfilled = residual_a * rho + (direct_h - Wide::from_f64(constrained)) * loading;
+        let variance =
+            (residual_a * residual_a * (1. - rho) * (1. + rho) + unfilled * unfilled).to_f64();
+        if !unconstrained.is_finite() || !variance.is_finite() {
+            return Err(CbPricingError::NonFiniteResult);
+        }
         Some(AhProxyHedgeDiagnostics {
             unconstrained_h_shares: unconstrained,
             constrained_h_shares: constrained,
             executable_a_shares: executable_a,
             blocked_a_shares: (config.a_hedge_shares - executable_a).abs(),
-            residual_variance: (residual_a * residual_a
-                + residual_h * residual_h
-                + 2.0 * rho * residual_a * residual_h)
-                .max(0.0),
+            residual_variance: variance,
         })
     } else {
         None

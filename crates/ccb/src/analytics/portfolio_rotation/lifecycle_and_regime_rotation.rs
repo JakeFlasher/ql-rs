@@ -1,9 +1,9 @@
 //! Lifecycle quadrant rotation, double-low and three-low rebalancing, valuation thermometers, macro ERP regime timing, three-line duplex tranches, and sector momentum rotation analytics.
 
+use super::portfolio_bridge;
+use crate::analytics::CbAnalyticsContext;
 use crate::analytics::common::all_finite;
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 /// Lifecycle quadrant used by the deterministic convertible-bond rotation
 /// allocator.
@@ -127,25 +127,21 @@ pub fn evaluate_cb_lifecycle_quadrant_rotation(
             "rotation configuration violates domain constraints".into(),
         ));
     }
-    let mut seen_codes = BTreeSet::new();
-    let mut current_weight_sum = 0.0;
+    if !super::distinct_bonds(candidates.iter().map(|x| x.bond_code.as_str())) {
+        return Err(crate::errors::CcbError::InvalidRequest(
+            "bond codes must be non-empty and unique".into(),
+        ));
+    }
+    let mut current_weight_sum = 0.;
     for candidate in candidates {
-        if candidate.bond_code.is_empty() || !seen_codes.insert(candidate.bond_code.clone()) {
-            return Err(crate::errors::CcbError::InvalidRequest(
-                "bond codes must be non-empty and unique".into(),
-            ));
-        }
-        if ![
+        if !all_finite(&[
             candidate.bond_clean_price,
             candidate.conversion_parity,
             candidate.ytm_annualized,
             candidate.equity_delta,
             candidate.remaining_par_cny,
             candidate.current_portfolio_weight,
-        ]
-        .iter()
-        .all(|value| value.is_finite())
-        {
+        ]) {
             return Err(crate::errors::CcbError::InvalidRequest(
                 "candidate values must be finite".into(),
             ));
@@ -258,31 +254,21 @@ pub fn evaluate_cb_lifecycle_quadrant_rotation(
             })
     });
     let selected_count = config.max_selected_bonds.min(eligible.len());
-    let min_selected_score = eligible[..selected_count]
-        .iter()
-        .map(|candidate| candidate.composite_rotation_score)
-        .fold(f64::INFINITY, f64::min);
-    if !min_selected_score.is_finite() {
-        return Err(crate::errors::CcbError::InvalidRequest(
-            "selected rotation scores must be finite".into(),
-        ));
-    }
+    let min_score = eligible[selected_count - 1].composite_rotation_score;
+    // Keep the entire shifted score and the additive unit on the same
+    // binary scale if the range or normalization sum could overflow.
+    let scale =
+        if eligible[0].composite_rotation_score - min_score >= f64::MAX / selected_count as f64 {
+            0.5 / selected_count.next_power_of_two() as f64
+        } else {
+            1.
+        };
     let mut target_weights = vec![0.0; candidates.len()];
     let mut unnormalized_sum = 0.0;
-    for candidate in eligible.iter().take(selected_count) {
-        let unnormalized = (candidate.composite_rotation_score - min_selected_score) + 1.0;
-        if !unnormalized.is_finite() || unnormalized <= 0.0 {
-            return Err(crate::errors::CcbError::InvalidRequest(
-                "selected rotation weights must be positive and finite".into(),
-            ));
-        }
-        unnormalized_sum += unnormalized;
-        target_weights[candidate.index] = unnormalized;
-    }
-    if !unnormalized_sum.is_finite() || unnormalized_sum <= 0.0 {
-        return Err(crate::errors::CcbError::InvalidRequest(
-            "rotation weight normalization failed".into(),
-        ));
+    for candidate in &eligible[..selected_count] {
+        let shifted = candidate.composite_rotation_score * scale - min_score * scale + scale;
+        unnormalized_sum += shifted;
+        target_weights[candidate.index] = shifted;
     }
     for weight in &mut target_weights {
         *weight /= unnormalized_sum;
@@ -302,16 +288,13 @@ pub fn evaluate_cb_lifecycle_quadrant_rotation(
     let reinvested_or_unallocated_turnover_gap = (1.0 - current_weight_sum).max(0.0);
     let one_way_turnover = 0.5 * (absolute_weight_change + reinvested_or_unallocated_turnover_gap);
     let rebalancing_cost_drag_bps = one_way_turnover * 2.0 * config.one_way_transaction_cost_bps;
-    if [
+    if !all_finite(&[
         weighted_double_low_index,
         weighted_ytm_annualized,
         weighted_equity_delta,
         one_way_turnover,
         rebalancing_cost_drag_bps,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidRequest(
             "rotation report is non-finite".into(),
         ));
@@ -344,16 +327,13 @@ pub fn evaluate_cb_lifecycle_quadrant_rotation(
     // Excluded call-risk candidates retain their intentional negative-infinity
     // ranking sentinel; every economic output and eligible score must be finite.
     if allocations.iter().any(|allocation| {
-        [
+        !all_finite(&[
             allocation.conversion_premium_rate,
             allocation.double_low_index,
             allocation.target_weight,
-        ]
-        .iter()
-        .any(|value| !value.is_finite())
-            || (!allocation.composite_rotation_score.is_finite()
-                && !(allocation.quadrant == CbLifecycleQuadrant::SpeculativeOverheatedOrCallRisk
-                    && allocation.composite_rotation_score == f64::NEG_INFINITY))
+        ]) || (!allocation.composite_rotation_score.is_finite()
+            && !(allocation.quadrant == CbLifecycleQuadrant::SpeculativeOverheatedOrCallRisk
+                && allocation.composite_rotation_score == f64::NEG_INFINITY))
     }) {
         return Err(crate::errors::CcbError::InvalidRequest(
             "rotation allocation report is non-finite".into(),
@@ -416,6 +396,10 @@ pub fn evaluate_cb_market_valuation_thermometer_and_timing(
             "CB market valuation barometer inputs are outside their domains".into(),
         ));
     }
+    let n = spec.cross_section.len() as f64;
+    let mut rows = Vec::with_capacity(spec.cross_section.len());
+    let mut peaks = [0_f64; 4];
+    let mut defensive_count = 0usize;
     for point in &spec.cross_section {
         if !point.parity_100.is_finite()
             || !point.clean_price_100.is_finite()
@@ -429,15 +413,6 @@ pub fn evaluate_cb_market_valuation_thermometer_and_timing(
                 "CB cross-section parity, prices and floors are outside their domains".into(),
             ));
         }
-    }
-
-    let n = spec.cross_section.len() as f64;
-    let mut x_values = Vec::with_capacity(spec.cross_section.len());
-    let mut y_values = Vec::with_capacity(spec.cross_section.len());
-    let mut mean_clean_price_100_sum = 0.0;
-    let mut mean_double_low_metric_sum = 0.0;
-    let mut defensive_count = 0usize;
-    for point in &spec.cross_section {
         let premium_rate = (point.clean_price_100 - point.parity_100) / point.parity_100;
         let x = (100.0 / point.parity_100) - 1.0;
         let double_low = point.clean_price_100 + 100.0 * premium_rate;
@@ -449,31 +424,42 @@ pub fn evaluate_cb_market_valuation_thermometer_and_timing(
                 "CB cross-section transforms must remain finite".into(),
             ));
         }
-        x_values.push(x);
-        y_values.push(premium_rate);
-        mean_clean_price_100_sum += point.clean_price_100;
-        mean_double_low_metric_sum += double_low;
-        if is_defensive {
-            defensive_count += 1;
+        let row = [x, premium_rate, point.clean_price_100, double_low];
+        for (peak, v) in peaks.iter_mut().zip(row) {
+            *peak = peak.max(v.abs());
+        }
+        rows.push(row);
+        defensive_count += usize::from(is_defensive);
+    }
+    // A large reciprocal parity can overflow a regression cross-product
+    // while both the slope and the premium at par remain representable.
+    let limit = (f64::MAX / (4. * n)).sqrt();
+    let units = peaks.map(|p| if p > limit { p } else { 1. });
+    let mut sums = [0.; 4];
+    for row in &mut rows {
+        for j in 0..4 {
+            row[j] /= units[j];
+            sums[j] += row[j];
         }
     }
-    let mean_x = x_values.iter().sum::<f64>() / n;
-    let mean_y = y_values.iter().sum::<f64>() / n;
+    let [mean_x, mean_y, mean_clean, mean_low] = sums.map(|s| s / n);
     let mut s_xx = 0.0;
     let mut s_xy = 0.0;
-    for (x, y) in x_values.iter().zip(y_values.iter()) {
+    for [x, y, ..] in &rows {
         s_xx += (*x - mean_x) * (*x - mean_x);
         s_xy += (*x - mean_x) * (*y - mean_y);
     }
-    if !s_xx.is_finite() || s_xx <= 1e-12 {
+    if rows.iter().all(|r| r[0] == rows[0][0]) || s_xx <= (1e-12 / units[0]) / units[0] {
         return Err(crate::errors::CcbError::InvalidRequest(
             "cross-sectional parity dispersion must be positive".into(),
         ));
     }
-    let cross_sectional_parity_slope_beta = s_xy / s_xx;
-    let par_100_standardized_premium_rate = mean_y - cross_sectional_parity_slope_beta * mean_x;
-    let mean_clean_price_100 = mean_clean_price_100_sum / n;
-    let mean_double_low_metric = mean_double_low_metric_sum / n;
+    let beta = s_xy / s_xx;
+    let cross_sectional_parity_slope_beta =
+        ql_math::scaled_math::mul_ratio(beta, units[1], units[0]);
+    let par_100_standardized_premium_rate = (mean_y - beta * mean_x) * units[1];
+    let mean_clean_price_100 = mean_clean * units[2];
+    let mean_double_low_metric = mean_low * units[3];
     let defensive_near_bond_floor_fraction = defensive_count as f64 / n;
     let cb_vs_cgb10y_yield_spread_bps = 10_000.0 * (spec.median_cb_ytm - spec.cgb_10y_yield);
     let par_100_premium_historical_percentile = ((par_100_standardized_premium_rate
@@ -498,7 +484,7 @@ pub fn evaluate_cb_market_valuation_thermometer_and_timing(
         composite_valuation_temperature_score,
         recommended_allocation_overweight_signal,
     };
-    if [
+    if !all_finite(&[
         report.par_100_standardized_premium_rate,
         report.cross_sectional_parity_slope_beta,
         report.mean_clean_price_100,
@@ -508,10 +494,7 @@ pub fn evaluate_cb_market_valuation_thermometer_and_timing(
         report.par_100_premium_historical_percentile,
         report.composite_valuation_temperature_score,
         report.recommended_allocation_overweight_signal,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidRequest(
             "CB market valuation barometer result is non-finite".into(),
         ));
@@ -611,20 +594,12 @@ pub fn evaluate_cb_double_low_momentum_positive_carry_rotation(
         ));
     }
 
-    for (index, candidate) in spec.candidates.iter().enumerate() {
-        if candidate.bond_id.trim().is_empty() {
-            return Err(crate::errors::CcbError::InvalidMarketData(
-                "bond_id values must be non-empty after trimming".into(),
-            ));
-        }
-        if spec.candidates[..index]
-            .iter()
-            .any(|previous| previous.bond_id == candidate.bond_id)
-        {
-            return Err(crate::errors::CcbError::InvalidMarketData(
-                "bond_id values must be unique".into(),
-            ));
-        }
+    if !super::distinct_bonds(spec.candidates.iter().map(|x| x.bond_id.as_str())) {
+        return Err(crate::errors::CcbError::InvalidMarketData(
+            "bond identifiers must be non-empty and unique".into(),
+        ));
+    }
+    for candidate in &spec.candidates {
         if !candidate.clean_price_100.is_finite()
             || !(40.0..=300.0).contains(&candidate.clean_price_100)
             || !candidate.conversion_premium_ratio.is_finite()
@@ -773,16 +748,13 @@ pub fn evaluate_cb_double_low_momentum_positive_carry_rotation(
             },
         )
         .collect::<Vec<_>>();
-    if ![
+    if !all_finite(&[
         selected_basket_equal_weight,
         selected_basket_avg_double_low_score,
         selected_basket_avg_ytm,
         selected_basket_avg_momentum_return,
         one_way_turnover_ratio,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "double-low momentum rotation result is non-finite".into(),
         ));
@@ -962,12 +934,16 @@ pub fn evaluate_cb_sector_momentum_rotation_and_pass_through_efficiency(
     };
     let net_expected_sector_cb_return =
         expected_parity_driven_return - expected_premium_compression_drag;
-    let effective_equity_pass_through_efficiency =
-        if spec.sector_equity_momentum_20d_return.abs() > 1e-6 {
-            (net_expected_sector_cb_return / spec.sector_equity_momentum_20d_return).clamp(0.0, 1.5)
-        } else {
-            spec.sector_cb_average_effective_delta
-        };
+    // Cancel momentum analytically so arbitrarily small gains incur the
+    // same proportional compression. The flat and downside cases use delta.
+    let effective_equity_pass_through_efficiency = if spec.sector_equity_momentum_20d_return > 0. {
+        (spec.sector_cb_average_effective_delta
+            - spec.historical_premium_compression_per_ten_pct_stock_gain / 0.10
+                * (spec.sector_cb_average_price_yuan / 130.0))
+            .clamp(0., 1.5)
+    } else {
+        spec.sector_cb_average_effective_delta
+    };
     let max_downside_to_floor_fraction = ((spec.sector_cb_average_price_yuan
         - spec.sector_cb_average_bond_floor_yuan)
         / spec.sector_cb_average_price_yuan)
@@ -1024,8 +1000,7 @@ pub struct CbThreeQuadrantStyleAllocationSpec {
 
 impl CbThreeQuadrantStyleAllocationSpec {
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let market_cb_price_yuan = bridge.effective_dirty_price_per_100.clamp(70.0, 300.0);
         let spec = Self {
             market_cb_price_yuan,
@@ -1036,7 +1011,7 @@ impl CbThreeQuadrantStyleAllocationSpec {
             expected_cb_return_on_10pct_stock_rally: 0.052,
             expected_cb_drawdown_on_10pct_stock_drop: 0.031,
         };
-        let _ = evaluate_cb_three_quadrant_style_classification_and_convexity_efficiency(&spec)?;
+        evaluate_cb_three_quadrant_style_classification_and_convexity_efficiency(&spec)?;
         Ok(spec)
     }
 }
@@ -1133,8 +1108,7 @@ impl CbCrossAssetBottomFishingAllocationSpec {
     /// Use the one-year curve zero rate and next-year scheduled cash yield.
     /// The market's combined borrow carry is not a separate dividend yield.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let risk_free_rate = ctx
             .market
             .discount_view(crate::market::CurveExtrapolation::FlatForward)
@@ -1172,7 +1146,7 @@ impl CbCrossAssetBottomFishingAllocationSpec {
                 .engine_equity_option_value_per_100
                 .clamp(1.0, 35.0),
         };
-        let _ = evaluate_cb_cross_asset_bottom_fishing_and_opportunity_cost(&spec)?;
+        evaluate_cb_cross_asset_bottom_fishing_and_opportunity_cost(&spec)?;
         Ok(spec)
     }
 }
@@ -1267,8 +1241,7 @@ impl CbMacroErpAndValuationRegimeSpec {
     /// Index valuation, historical moments/percentiles and allocation are
     /// illustrative defaults, not observations inferred from a single bond.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let ten_year_yield = ctx
             .market
             .discount_view(crate::market::CurveExtrapolation::FlatForward)
@@ -1283,7 +1256,7 @@ impl CbMacroErpAndValuationRegimeSpec {
             credit_spread_historical_percentile: 0.50,
             baseline_cb_allocation_weight: 0.20,
         };
-        let _ = evaluate_cb_macro_erp_and_valuation_regime_rotation(&spec)?;
+        evaluate_cb_macro_erp_and_valuation_regime_rotation(&spec)?;
         Ok(spec)
     }
 }
@@ -1401,7 +1374,7 @@ impl CbThreeLineDuplexPositionMachineSpec {
         forced_call_trigger_line_price_yuan: f64,
         issuer_cash_to_short_debt_ratio: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let spec = Self {
             current_cb_dirty_price_yuan: bridge.effective_dirty_price_per_100,
             conditional_put_line_price_yuan,
@@ -1413,7 +1386,7 @@ impl CbThreeLineDuplexPositionMachineSpec {
             issuer_cash_to_short_debt_ratio,
             remaining_years_to_maturity: bridge.remaining_maturity_years.clamp(0.25, 6.0),
         };
-        let _ = evaluate_cb_three_line_duplex_state_machine_and_tranche_allocation(&spec)?;
+        evaluate_cb_three_line_duplex_state_machine_and_tranche_allocation(&spec)?;
         Ok(spec)
     }
 }
@@ -1543,8 +1516,7 @@ impl CbDoubleLowThreeLowRotationalRebalanceSpec {
         annual_portfolio_turnover_multiple: f64,
         round_trip_rebalance_cost_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let underlying_stock_annual_volatility = ctx
             .market
             .equity_surface
@@ -1569,12 +1541,7 @@ impl CbDoubleLowThreeLowRotationalRebalanceSpec {
             annual_portfolio_turnover_multiple,
             round_trip_rebalance_cost_bps,
         };
-        if !cb_double_low_three_low_inputs_valid(&spec) {
-            return Err(crate::errors::CcbError::InvalidMarketData(
-                "CB double-low/three-low rotational rebalance input is invalid".into(),
-            ));
-        }
-        let _ = evaluate_cb_double_low_three_low_rotational_rebalance(&spec)?;
+        evaluate_cb_double_low_three_low_rotational_rebalance(&spec)?;
         Ok(spec)
     }
 }
@@ -1595,7 +1562,7 @@ pub struct CbDoubleLowThreeLowRotationalRebalanceReport {
 }
 
 fn cb_double_low_three_low_inputs_valid(spec: &CbDoubleLowThreeLowRotationalRebalanceSpec) -> bool {
-    [
+    all_finite(&[
         spec.cb_dirty_price_per_100,
         spec.parity_per_100,
         spec.pure_bond_floor_per_100,
@@ -1612,10 +1579,7 @@ fn cb_double_low_three_low_inputs_valid(spec: &CbDoubleLowThreeLowRotationalReba
         spec.expected_reset_price_jump_per_100,
         spec.annual_portfolio_turnover_multiple,
         spec.round_trip_rebalance_cost_bps,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (50.0..=300.0).contains(&spec.cb_dirty_price_per_100)
+    ]) && (50.0..=300.0).contains(&spec.cb_dirty_price_per_100)
         && (20.0..=300.0).contains(&spec.parity_per_100)
         && (50.0..=150.0).contains(&spec.pure_bond_floor_per_100)
         && (0.10..=6.0).contains(&spec.remaining_maturity_years)
@@ -1690,7 +1654,7 @@ pub fn evaluate_cb_double_low_three_low_rotational_rebalance(
         net_expected_rotational_annual_return,
         rotational_rebalance_action,
     };
-    if [
+    if !all_finite(&[
         report.conversion_premium_rate,
         report.classic_double_low_score,
         report.composite_three_low_score,
@@ -1699,10 +1663,7 @@ pub fn evaluate_cb_double_low_three_low_rotational_rebalance(
         report.downward_reset_jump_annual_yield,
         report.rebalance_turnover_drag_annual_rate,
         report.net_expected_rotational_annual_return,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "CB double-low/three-low rotational rebalance result is non-finite".into(),
         ));

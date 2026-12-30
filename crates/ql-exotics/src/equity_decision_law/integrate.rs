@@ -6,6 +6,14 @@ struct Domain<T> {
     b: Option<T>,
 }
 impl<T: Real> Domain<T> {
+    fn section(seg: regions::Section<T>, s: T) -> Result<Self, E> {
+        let bound = |x: T| finite(x / s + s * 0.5);
+        Ok(Self {
+            a: seg.lo.map(bound).transpose()?,
+            b: seg.hi.map(bound).transpose()?,
+        })
+    }
+
     fn mass(self) -> T {
         match (self.a, self.b) {
             (None, None) => T::one(),
@@ -59,6 +67,86 @@ impl<T: Real> Domain<T> {
         }
     }
 }
+impl<T: Real> DecisionVanilla<T> {
+    /// Increment over the first European on each region where extension wins.
+    /// The caller handles deterministic observations and zero residual variance.
+    pub(crate) fn holder_increment(
+        self,
+        extended: Self,
+        fee: T,
+        s: T,
+        intervals: &mut Vec<(f64, f64)>,
+    ) -> Result<T, E> {
+        let q = EquityDecisionLaw::HolderExtendible {
+            initial: self,
+            extended,
+            fee,
+        }
+        .choices(s)?;
+        let mut premium = T::zero();
+        let spot = |x: T| self.forward.val() * x.val().exp();
+        for seg in q.sections()? {
+            if seg.pick != Pick::Second {
+                continue;
+            }
+            intervals.push((seg.lo.map_or(0., spot), seg.hi.map_or(f64::INFINITY, spot)));
+            let d = Domain::section(seg, s)?;
+            premium += q.b.interval(d, s)? - q.a.interval(d, s)?;
+        }
+        finite(premium)
+    }
+
+    /// Value of ±(continuation − fee) on one side of a first-shock cutoff.
+    /// The caller selects the side where this payoff is nonnegative.
+    pub(crate) fn restricted_payoff(
+        self,
+        s: T,
+        cutoff: T,
+        below: bool,
+        fee: T,
+        is_call: bool,
+    ) -> Result<T, E> {
+        let sign = if is_call { 1. } else { -1. };
+        let d = Domain {
+            a: (!below).then_some(cutoff),
+            b: below.then_some(cutoff),
+        };
+        let branch = Branch::from(self, sign, -fee * sign);
+        if self.stddev.val() == 0. || self.strike.val() == 0. {
+            return branch.interval(d, s);
+        }
+        TapeScope::rollback_on_err(|| {
+            // Joint exercise under the cash and share measures. Keep the
+            // independent shock even when the correlation rounds to ±1.
+            let total = s.val().hypot(self.stddev.val());
+            let sd = crate::volatility_jet(&[s, self.stddev], &[1., 1.], 1., total);
+            let direction = if below { 1. } else { -1. };
+            let rho = s / sd * (-direction * self.phi());
+            let d2 = log_ratio(self.forward, self.strike) / sd - sd * 0.5;
+            let joint = |x: T, z: T, y: T| {
+                ql_math::scaled_bivariate_normal_cdf(
+                    self.discount.ln() + x.ln(),
+                    z * direction,
+                    y * self.phi(),
+                    rho,
+                    self.stddev.val() / total,
+                )
+            };
+            let asset = joint(self.forward, cutoff - s, d2 + sd);
+            let cash = joint(self.strike, cutoff, d2);
+            let premium = fee * d.mass();
+            let price = ((asset - cash) * self.phi() - premium) * sign;
+            // A small spread of the three legs is better evaluated directly
+            // from the conditional Black payoff in the selected region.
+            let scale = asset.val().max(cash.val()).max(premium.val());
+            (price.all_lanes_finite() && price.val() > 1e-5 * scale)
+                .then_some(price)
+                .ok_or(E::Numerical)
+        })
+        .or_else(|_| branch.interval(d, s))
+    }
+}
+
 impl<T: Real> Branch<T> {
     pub(super) fn whole(mut self, s: T) -> T {
         if let Some(v) = &mut self.v {
@@ -89,7 +177,7 @@ impl<T: Real> Branch<T> {
         let n = (-z * z * 0.5 + offset).exp() * unit;
         let x = s * (z - s * 0.5);
         let (a, b, tv) = self.parts(x, m, n);
-        (scaled_diff(a, -b, x, m, n) + tv) * (-offset).exp()
+        (scaled_diff(a, -b, x, m, n) + self.cash * n + tv) * (-offset).exp()
     }
     fn gl(self, d: Domain<T>, s: T, num: usize) -> Result<T, E> {
         let rule = gauss_legendre(num);
@@ -289,13 +377,9 @@ impl<T: Real> Choices<T> {
             lapse_probability: T::zero(),
             indifference_at_atom: false,
         };
-        let bound = |x: T| finite(x / s + s * 0.5);
         for seg in sections {
             out.indifference_at_atom |= seg.tie;
-            let d = Domain {
-                a: seg.lo.map(bound).transpose()?,
-                b: seg.hi.map(bound).transpose()?,
-            };
+            let d = Domain::section(seg, s)?;
             let mass = finite(d.mass())?;
             match seg.pick {
                 Pick::First => out.first_probability += mass,

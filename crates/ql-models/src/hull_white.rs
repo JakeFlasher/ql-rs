@@ -89,6 +89,9 @@ impl<T: Real> HullWhite1F<T> {
         let sigma_p = self.sigma * b * var_r.sqrt();
         zcb_option_from_factors(pe, pm, strike, sigma_p, is_call)
     }
+    /// Payer or receiver with strictly increasing payments after expiry.
+    /// Missing accruals default to one year. Negative strikes and finite negative
+    /// mean reversion are supported.
     pub fn swaption_jamshidian(
         &self,
         curve: &impl YieldTermStructure<T>,
@@ -102,177 +105,188 @@ impl<T: Real> HullWhite1F<T> {
             if payment_times.is_empty() {
                 return Ok(T::zero());
             }
-            if !self.a.all_lanes_finite()
-                || !self.sigma.all_lanes_finite()
-                || !fixed.all_lanes_finite()
-                || !expiry.is_finite()
+            validate_swaption_schedule(expiry, payment_times, accrual)?;
+            if ![self.a, self.sigma, fixed]
+                .iter()
+                .all(Real::all_lanes_finite)
             {
                 return Err(MathError::NonFiniteEvaluation);
             }
-            let pe = curve.discount_factor(expiry);
-            if !pe.all_lanes_finite() {
-                return Err(MathError::NonFiniteEvaluation);
+            if self.sigma.val() < 0. {
+                return Err(MathError::NotBracketed);
             }
-            let mut cashflows = Vec::with_capacity(payment_times.len());
-            let mut all_nonneg_cf = true;
-            let mut all_valid_cf =
-                self.a.val() >= 0.0 && self.sigma.val() >= 0.0 && expiry >= 0.0 && pe.val() > 0.0;
-            for (i, &tm) in payment_times.iter().enumerate() {
-                if !tm.is_finite() {
-                    return Err(MathError::NonFiniteEvaluation);
+            let sd = self.sigma * self.short_rate_variance(expiry).sqrt();
+            price_fixed_swaption(
+                curve,
+                expiry,
+                payment_times,
+                accrual,
+                fixed,
+                payer,
+                |start, end| sd * (-self.a * (start - expiry)).exp() * self.b_factor(start, end),
+            )
+            .map_err(|e| match e {
+                HwBondOptionError::UndefinedRisk => MathError::Singular,
+                HwBondOptionError::InvalidTerms | HwBondOptionError::Numerical => {
+                    MathError::NonFiniteEvaluation
                 }
-                let tau = accrual.get(i).copied().unwrap_or(1.0);
-                if !tau.is_finite() {
-                    return Err(MathError::NonFiniteEvaluation);
-                }
-                let ci = if i + 1 == payment_times.len() {
-                    fixed * tau + T::one()
-                } else {
-                    fixed * tau
-                };
-                let pm = curve.discount_factor(tm);
-                if !ci.all_lanes_finite() || !pm.all_lanes_finite() {
-                    return Err(MathError::NonFiniteEvaluation);
-                }
-                if ci.val() < 0.0 {
-                    all_nonneg_cf = false;
-                }
-                if tm < expiry || pm.val() <= 0.0 {
-                    all_valid_cf = false;
-                }
-                cashflows.push(HwBondCashflow {
-                    payment_time: tm,
-                    discount: pm,
-                    amount: ci,
-                });
-            }
-            if all_valid_cf && all_nonneg_cf {
-                return self
-                    .forward_coupon_bond_option(expiry, expiry, pe, &cashflows, T::one(), !payer)
-                    .map_err(|e| match e {
-                        HwBondOptionError::UndefinedRisk => MathError::Singular,
-                        HwBondOptionError::InvalidTerms | HwBondOptionError::Numerical => {
-                            MathError::NonFiniteEvaluation
-                        }
-                    });
-            }
-            if expiry <= 0.0 || self.sigma.val() <= 0.0 {
-                let bond_pv = cashflows
-                    .iter()
-                    .fold(T::zero(), |acc, cf| acc + cf.amount * cf.discount);
-                let diff = if payer { pe - bond_pv } else { bond_pv - pe };
-                return Ok(diff.max_val(T::zero()));
-            }
-            let f_exp = curve.instantaneous_forward(expiry);
-            let var_r = self.short_rate_variance(expiry);
-            let sqrt_var_r = var_r.sqrt();
-            let affine: Vec<(T, T, T, T)> = cashflows
-                .iter()
-                .map(|cf| {
-                    let b = self.b_factor(expiry, cf.payment_time);
-                    let a = (cf.discount / pe)
-                        * (f_exp * b - T::from_f64(0.5) * self.sigma * self.sigma * b * b * var_r)
-                            .exp();
-                    (cf.amount, a, b, cf.discount)
-                })
-                .collect();
-            let f = |r: T| {
-                let mut sum = T::zero();
-                for &(ci, a, b, _) in &affine {
-                    sum += ci * a * (-b * r).exp();
-                }
-                sum - T::one()
-            };
-            let derivatives = |r: f64| {
-                let mut fx = T::zero();
-                let mut fxx = 0.0;
-                for &(ci, a, b, _) in &affine {
-                    let discounted = ci * a * (-b * T::from_f64(r)).exp();
-                    fx -= discounted * b;
-                    fxx += discounted.val() * b.val() * b.val();
-                }
-                (fx, fxx)
-            };
-            let f_val = |r: f64| -> f64 {
-                affine
-                    .iter()
-                    .map(|&(ci, a, b, _)| ci.val() * a.val() * (-b.val() * r).exp())
-                    .sum::<f64>()
-                    - 1.0
-            };
-            let r0 = if f_exp.val().is_finite() {
-                f_exp.val()
-            } else {
-                0.0
-            };
-            let sigma_r = (self.sigma.val().abs() * sqrt_var_r.val().abs()).max(1e-3);
-            let max_span = (56.0 * sigma_r).max(10.0);
-            let y0 = f_val(r0);
-            if !y0.is_finite() {
-                return Err(MathError::NonFiniteEvaluation);
-            }
-            let rstar = if y0 == 0.0 {
-                ql_math::brent_solve_ad_analytic(f, derivatives, r0, r0, 1e-12, 200)?
-            } else {
-                let mut step = sigma_r.max(0.05);
-                let mut bracket = None;
-                let mut lo_prev = r0;
-                let mut hi_prev = r0;
-                let mut y_lo_prev = y0;
-                let mut y_hi_prev = y0;
-                while step <= max_span {
-                    let hi = r0 + step;
-                    let y_hi = f_val(hi);
-                    if y_hi.is_finite() && y_hi * y_hi_prev <= 0.0 {
-                        bracket = Some((hi_prev, hi));
-                        break;
-                    }
-                    let lo = r0 - step;
-                    let y_lo = f_val(lo);
-                    if y_lo.is_finite() && y_lo * y_lo_prev <= 0.0 {
-                        bracket = Some((lo, lo_prev));
-                        break;
-                    }
-                    if y_hi.is_finite() {
-                        hi_prev = hi;
-                        y_hi_prev = y_hi;
-                    }
-                    if y_lo.is_finite() {
-                        lo_prev = lo;
-                        y_lo_prev = y_lo;
-                    }
-                    step *= 2.0;
-                }
-                let Some((lo, hi)) = bracket else {
-                    let bond_pv = cashflows
-                        .iter()
-                        .fold(T::zero(), |acc, cf| acc + cf.amount * cf.discount);
-                    if y0 > 0.0 && y_hi_prev > 0.0 && y_lo_prev > 0.0 {
-                        return Ok(if payer {
-                            T::zero()
-                        } else {
-                            (bond_pv - pe).max_val(T::zero())
-                        });
-                    }
-                    if y0 < 0.0 && y_hi_prev < 0.0 && y_lo_prev < 0.0 {
-                        return Ok(if payer {
-                            (pe - bond_pv).max_val(T::zero())
-                        } else {
-                            T::zero()
-                        });
-                    }
-                    return Err(MathError::NotBracketed);
-                };
-                ql_math::brent_solve_ad_analytic(f, derivatives, lo, hi, 1e-12, 200)?
-            };
-            let mut total = T::zero();
-            for &(ci, a, b, pm) in &affine {
-                let ki = a * (-b * rstar).exp();
-                let sigma_p = self.sigma * b * sqrt_var_r;
-                let option = zcb_option_from_factors(pe, pm, ki, sigma_p, !payer);
-                total += ci * option;
-            }
-            Ok(total)
+            })
         })
     }
+}
+
+// Keep the discounted schedule in the original curve's time coordinates.
+// Calibration trials only change the scale of the Gaussian loadings.
+pub(crate) struct FixedSwaptionLeg<T: Real> {
+    start: f64,
+    start_discount: T,
+    end: f64,
+    payments: Vec<(f64, T, f64)>,
+    pub floating: T,
+}
+
+pub(crate) struct FixedSwaptionBasket<T: Real> {
+    pub terms: Vec<forward_bond_option::GaussianTerm<T>>,
+    pub strike: T,
+    pub diff: T,
+    pub is_call: bool,
+}
+
+impl<T: Real> FixedSwaptionLeg<T> {
+    pub fn sample(
+        curve: &impl YieldTermStructure<T>,
+        start: f64,
+        payments: &[f64],
+        accruals: &[f64],
+    ) -> Result<Self, HwBondOptionError> {
+        validate_swaption_schedule(start, payments, accruals)
+            .map_err(|_| HwBondOptionError::InvalidTerms)?;
+        let discount = |t| {
+            let p = curve.discount_factor(t);
+            (p.all_lanes_finite() && p.val() > 0.)
+                .then_some(p)
+                .ok_or(HwBondOptionError::InvalidTerms)
+        };
+        let ds = discount(start)?;
+        let mut flows = Vec::with_capacity(payments.len());
+        for (i, &time) in payments.iter().enumerate() {
+            flows.push((
+                time,
+                discount(time)?,
+                accruals.get(i).copied().unwrap_or(1.),
+            ));
+        }
+        let &(end, df, _) = flows.last().ok_or(HwBondOptionError::InvalidTerms)?;
+        let floating = if (ds.val() - df.val()).abs() <= f64::EPSILON.sqrt() * df.val() {
+            ql_curves::discount_growth(curve, start, ds, end, df) * df
+        } else {
+            ds - df
+        };
+        Ok(Self {
+            start,
+            start_discount: ds,
+            end,
+            payments: flows,
+            floating,
+        })
+    }
+
+    pub fn annuity(&self) -> T {
+        self.payments
+            .iter()
+            .fold(T::zero(), |a, &(_, df, tau)| a + df * tau)
+    }
+
+    pub fn basket(
+        &self,
+        fixed: T,
+        payer: bool,
+        relative_vol: impl Fn(f64, f64) -> T,
+    ) -> Result<FixedSwaptionBasket<T>, HwBondOptionError> {
+        use ql_vol::gaussian_exposure::{CashSum, GaussianTerm};
+        let reverse = fixed.val() < 0.;
+        let numeraire = if reverse { self.end } else { self.start };
+        let mut strike = self.start_discount;
+        let mut net = CashSum::new(T::zero());
+        let mut terms = Vec::with_capacity(self.payments.len() + 1);
+        for &(time, df, accrual) in &self.payments {
+            let coupon = fixed * accrual;
+            if !coupon.all_lanes_finite() {
+                return Err(HwBondOptionError::InvalidTerms);
+            }
+            // The final coupon can be much smaller than a tick of principal.
+            // Accumulate it separately before applying the floating-leg PV.
+            let fee = coupon * df;
+            net.add(fee);
+            let (time, pv) = if time == self.end {
+                net.add(-self.floating);
+                let redemption = coupon.mul_add(df, df);
+                if reverse {
+                    strike = redemption;
+                    (self.start, self.start_discount)
+                } else {
+                    (self.end, redemption)
+                }
+            } else {
+                (time, if reverse { -fee } else { fee })
+            };
+            if pv.val() != 0. || pv.has_nonzero_derivative_lanes() {
+                let vol = relative_vol(time.min(numeraire), time.max(numeraire));
+                if !pv.all_lanes_finite() || !vol.all_lanes_finite() {
+                    return Err(HwBondOptionError::Numerical);
+                }
+                terms.push(GaussianTerm { pv, vol });
+            }
+        }
+        let diff = if reverse { -net.value() } else { net.value() };
+        Ok(FixedSwaptionBasket {
+            terms,
+            strike,
+            diff,
+            is_call: payer == reverse,
+        })
+    }
+}
+
+/// Choose the start or terminal bond as numeraire so every other cash
+/// flow has nonnegative weight. Reflect the shock when using the terminal bond.
+/// Supply the total standard deviation of each bond ratio in chronological
+/// order. Missing trailing accruals are one year, as in HullWhite1F.
+#[doc(hidden)]
+pub fn price_fixed_swaption<T: Real>(
+    curve: &impl YieldTermStructure<T>,
+    start: f64,
+    payments: &[f64],
+    accruals: &[f64],
+    fixed: T,
+    payer: bool,
+    relative_vol: impl Fn(f64, f64) -> T,
+) -> Result<T, HwBondOptionError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !fixed.all_lanes_finite() {
+            return Err(HwBondOptionError::InvalidTerms);
+        }
+        let leg = FixedSwaptionLeg::sample(curve, start, payments, accruals)?;
+        let b = leg.basket(fixed, payer, relative_vol)?;
+        ql_vol::gaussian_exposure::positive_basket_option(b.terms, b.strike, b.diff, b.is_call)
+    })
+}
+
+pub(crate) fn validate_swaption_schedule(
+    expiry: f64,
+    payment_times: &[f64],
+    accruals: &[f64],
+) -> Result<(), MathError> {
+    if !expiry.is_finite() || payment_times.iter().chain(accruals).any(|x| !x.is_finite()) {
+        return Err(MathError::NonFiniteEvaluation);
+    }
+    if expiry < 0.
+        || payment_times.first().is_none_or(|&t| t <= expiry)
+        || payment_times.windows(2).any(|w| w[0] >= w[1])
+        || accruals.iter().any(|&a| a <= 0.)
+        || accruals.len() > payment_times.len()
+    {
+        return Err(MathError::NotBracketed);
+    }
+    Ok(())
 }

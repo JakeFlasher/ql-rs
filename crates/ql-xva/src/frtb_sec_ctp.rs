@@ -1,11 +1,15 @@
 //! Basel III `CRE40–CRE44` Banking-Book Securitization Tranche Risk Weights (`SEC-IRBA`,
-//! `SEC-ERBA`, `SEC-SA`), `MAR21.58–70` Securitization Sensitivities-Based Method (`SbM`:
+//! `SEC-ERBA`, `SEC-SA`), `MAR21.58–71` Securitization Sensitivities-Based Method (`SbM`:
 //! `CsrSecCtp` & `CsrSecNonCtp`), and `MAR22.27–45` Securitization Non-CTP & Correlation
 //! Trading Portfolio (`CTP`) Default Risk Charge (`DRC`) with certified outward-rounded
 //! IEEE-754 interval enclosures.
 
-use crate::frtb_sbm_qccp::exact_quotient;
+use crate::frtb::{
+    NEGATIVE_CAPPED_SBM, SbmFlags, SbmInputs, SbmReduction, fixed_sbm_root, select_curvature,
+};
+use crate::frtb_drc::{JtdTotals, hedge_benefit_ratio};
 use ql_ad::{Real, TapeScope};
+use ql_math::sample_moments::OrderedSum;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -45,44 +49,6 @@ impl fmt::Display for FrtbSecCtpError {
 
 impl std::error::Error for FrtbSecCtpError {}
 
-/// Evaluates `phi_1(z) = (exp(z) - 1) / z` smoothly across `z = 0`, preserving exact
-/// `Dual` and `Dual2` first and second derivatives without `0 / 0` cancellation.
-#[inline]
-fn phi1_exp<T: Real>(z: T) -> T {
-    let zv = z.val().abs();
-    if zv < 1e-5 {
-        let z2 = z * z;
-        let z3 = z2 * z;
-        let z4 = z2 * z2;
-        T::one() + z * 0.5 + z2 * (1.0 / 6.0) + z3 * (1.0 / 24.0) + z4 * (1.0 / 120.0)
-    } else if zv < 0.15 {
-        const INV_FACT: [f64; 15] = [
-            1.0 / 2.0,
-            1.0 / 6.0,
-            1.0 / 24.0,
-            1.0 / 120.0,
-            1.0 / 720.0,
-            1.0 / 5_040.0,
-            1.0 / 40_320.0,
-            1.0 / 362_880.0,
-            1.0 / 3_628_800.0,
-            1.0 / 39_916_800.0,
-            1.0 / 479_001_600.0,
-            1.0 / 6_227_020_800.0,
-            1.0 / 87_178_291_200.0,
-            1.0 / 1_307_674_368_000.0,
-            1.0 / 20_922_789_888_000.0,
-        ];
-        let mut acc = T::from_f64(INV_FACT[14]);
-        for &c in INV_FACT[..14].iter().rev() {
-            acc = acc * z + c;
-        }
-        acc * z + T::one()
-    } else {
-        (z.exp() - T::one()) / z
-    }
-}
-
 // ============================================================================
 // 1. Basel CRE40-CRE44 Banking-Book Securitization Tranche Formulas
 // ============================================================================
@@ -92,11 +58,11 @@ fn phi1_exp<T: Real>(z: T) -> T {
 pub enum SecIrbaPoolSegment {
     /// Wholesale underlying pool (`N >= 25` granular vs `N < 25` non-granular coefficients).
     Wholesale,
-    /// Retail underlying pool (`B = 0`, `D = 0` granular schedule).
+    /// Retail underlying pool (LGD and maturity enter independently of granularity).
     Retail,
 }
 
-/// External credit rating scale for `SEC-ERBA` (`CRE42.4–5` and `CRE42.12–13`).
+/// External credit rating scale for `SEC-ERBA` (`CRE42.2–5` and `CRE42.12–13`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SecErbaRating {
     Aaa,
@@ -126,7 +92,7 @@ pub enum SecErbaRating {
 }
 
 impl SecErbaRating {
-    /// Returns `Some(rw_1250)` if `self` is a short-term rating (`CRE42.4` / `CRE42.12`),
+    /// Returns `Some(rw_1250)` if `self` is a short-term rating (`CRE42.2` / `CRE42.12`),
     /// where `0.15` denotes `15%` and `12.5` denotes `1250%`.
     #[inline]
     pub const fn short_term_rw(self, is_stc: bool) -> Option<f64> {
@@ -144,7 +110,7 @@ impl SecErbaRating {
     }
 
     /// Returns `(senior_1y, senior_5y, thin_nonsenior_1y, thin_nonsenior_5y)` in `[0.10, 12.5]`
-    /// for long-term ratings (`CRE42.5` non-STC Table 2 and `CRE42.13` STC Table 4).
+    /// for long-term ratings (`CRE42.4` non-STC Table 2 and `CRE42.13` STC Table 4).
     #[inline]
     pub const fn long_term_schedule(self, is_stc: bool) -> Option<(f64, f64, f64, f64)> {
         if !is_stc {
@@ -219,7 +185,9 @@ pub enum SecTrancheCapitalApproach<T: Real = f64> {
         is_senior: bool,
         is_stc: bool,
     },
-    /// Standardized Approach (`SEC-SA`, `CRE41`, including resecuritizations per `CRE40.48`).
+    /// Standardized Approach under CRE41. For a resecuritization, supply
+    /// `delinquent_ratio_w = 0`. For a mixed pool, supply the nominal-weighted
+    /// aggregate of the separate pool K_A values as `k_sa` (CRE41.16–17).
     SecSa {
         k_sa: T,
         delinquent_ratio_w: T,
@@ -230,13 +198,13 @@ pub enum SecTrancheCapitalApproach<T: Real = f64> {
 }
 
 /// Output of [`compute_sec_tranche_risk_weight`] exposing both the banking-book RWA
-/// multiplier (`[0.10, 12.5]`, i.e., `10%..=1250%`) and the `MAR22.33` / `MAR22.43`
+/// multiplier (`[0.10, 12.5]`, i.e., `10%..=1250%`) and the `MAR22.34` / `MAR22.42`
 /// fractional DRC default risk weight `min(RW / 12.5, 1.0)` in `[0.008, 1.0]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SecTrancheRiskWeightReport<T: Real = f64> {
     /// Tranche thickness `T_th = D - A` in `(0, 1]`.
     pub thickness: T,
-    /// Tranche maturity `M_T` clamped to `[1.0, 5.0]` years (`CRE40.15`).
+    /// Tranche maturity `M_T` clamped to `[1.0, 5.0]` years (`CRE40.22–23`).
     pub clamped_maturity_years: T,
     /// Effective supervisory parameter `p` (`Some` for `SecIrba` and `SecSa`, `None` for `SecErba`).
     pub supervisory_p: Option<T>,
@@ -244,14 +212,22 @@ pub struct SecTrancheRiskWeightReport<T: Real = f64> {
     pub k_tranche: Option<T>,
     /// Banking-book RWA risk-weight multiplier in `[0.10, 12.5]` (`0.15` = `15%`, `12.5` = `1250%`).
     pub risk_weight_pct_1250: T,
-    /// `MAR22.33` / `MAR22.43` fractional DRC weight `min(risk_weight_pct_1250 / 12.5, 1.0)`.
+    /// `MAR22.34` / `MAR22.42` fractional DRC weight `min(risk_weight_pct_1250 / 12.5, 1.0)`.
     pub drc_fractional_weight: T,
 }
 
-/// Computes the exact Basel `K_SSFA(K_pool, p, A, D)` tranche capital charge per unit
-/// tranche thickness (`CRE41.7` / `CRE44.14`), blending the dollar-for-dollar `[A, K_pool]`
-/// slice when `A < K_pool < D` and guarding the `|z| < 1e-5` removable singularity via
-/// the exact Taylor series so `Dual` and `Dual2` derivatives remain smooth.
+fn validate_tranche_bounds(a: f64, d: f64) -> Result<(), FrtbSecCtpError> {
+    if !(0.0 <= a && a < d && d <= 1.0) {
+        return Err(FrtbSecCtpError::InvalidTrancheBounds(format!(
+            "expected 0 <= A < D <= 1, got A={a}, D={d}"
+        )));
+    }
+    Ok(())
+}
+
+/// CRE41.11–13 and CRE44.23–24 tranche charge per unit thickness.
+/// The portion below pool capital is charged dollar for dollar and
+/// the portion above it integrates the exponential supervisory formula.
 pub fn compute_sec_tranche_k_ssfa<T: Real>(
     k_pool: T,
     supervisory_p: T,
@@ -270,11 +246,7 @@ pub fn compute_sec_tranche_k_ssfa<T: Real>(
         }
         let a_val = attachment.val();
         let d_val = detachment.val();
-        if a_val < 0.0 || d_val > 1.0 || a_val >= d_val {
-            return Err(FrtbSecCtpError::InvalidTrancheBounds(format!(
-                "expected 0 <= A < D <= 1, got A={a_val}, D={d_val}"
-            )));
-        }
+        validate_tranche_bounds(a_val, d_val)?;
         if k_pool.val() <= 0.0 {
             return Err(FrtbSecCtpError::InvalidSupervisoryParameter(format!(
                 "pool capital K must be positive, got {}",
@@ -292,25 +264,67 @@ pub fn compute_sec_tranche_k_ssfa<T: Real>(
             return Ok(T::one());
         }
 
-        let a_exp = -T::one() / (supervisory_p * k_pool);
-        if !a_exp.all_lanes_finite() {
+        let thickness = detachment - attachment;
+        let above = a_val >= k_pool.val();
+        let lower = if above { attachment } else { k_pool };
+        let span = detachment - lower;
+        let scale = supervisory_p * k_pool;
+        if scale.val() == 0. || !scale.all_lanes_finite() {
             return Err(FrtbSecCtpError::NonFiniteInput(
-                "non-finite K_SSFA exponential scale".into(),
+                "non-representable K_SSFA exponential scale".into(),
             ));
         }
-        let out = if a_val >= k_pool.val() {
-            let l = attachment - k_pool;
-            let span = detachment - attachment;
-            let z = a_exp * span;
-            (a_exp * l).exp() * phi1_exp(z)
+        let inv = (1e-90..=1e90)
+            .contains(&scale.val())
+            .then(|| T::one() / scale);
+        let ratio = |amount: T| {
+            if let Some(inv) = inv {
+                inv * amount
+            } else if scale.val().is_normal() {
+                amount / scale
+            } else {
+                (amount / k_pool) / supervisory_p
+            }
+        };
+        let below = if above {
+            T::zero()
         } else {
-            let u = detachment - k_pool;
-            let z = a_exp * u;
-            let k_upper = phi1_exp(z);
-            let thickness = detachment - attachment;
-            let below = exact_quotient(k_pool - attachment, thickness);
-            let above = exact_quotient(u, thickness);
-            below + above * k_upper
+            (k_pool - attachment) / thickness
+        };
+        // Beyond 8192 decay lengths even two binary64 derivatives vanish.
+        let z = span.val() / scale.val();
+        let upper = if z <= 0.5 {
+            let avg = ql_math::ou_moments::decay_ratio(ratio(span));
+            if above { avg } else { avg * (span / thickness) }
+        } else {
+            // Integrate before division. A wide tranche is linear in p·K
+            // up to an exponential tail, including its second derivative.
+            let weight = ql_math::scaled_math::mul_ratio(supervisory_p, k_pool, thickness);
+            if z >= 8192. {
+                weight
+            } else {
+                let t = ratio(span);
+                let mass = T::one() - (-t).exp();
+                let integrated = weight * mass;
+                if inv.is_some() {
+                    // Preserve historical scalar reduction at ordinary scales
+                    // while differentiating the better-conditioned integral.
+                    let original = (span.val() / thickness.val()) * (mass.val() / t.val());
+                    integrated + (original - integrated.val())
+                } else {
+                    integrated
+                }
+            }
+        };
+        let out = if above {
+            let first = attachment - k_pool;
+            if first.val() > 0. && first.val() / scale.val() >= 8192. {
+                T::zero()
+            } else {
+                (-ratio(first)).exp() * upper
+            }
+        } else {
+            below + upper
         };
 
         if !out.all_lanes_finite() {
@@ -322,7 +336,8 @@ pub fn compute_sec_tranche_k_ssfa<T: Real>(
     })
 }
 
-/// Computes the statutory `SEC-IRBA` supervisory parameter `p` (`CRE44.16–17`, `CRE44.28`).
+/// Computes the SEC-IRBA supervisory parameter under CRE44.17 and .28.
+/// Supply the effective loan count N ≥ 1 and already clamped tranche maturity in 1–5 years.
 pub fn compute_sec_tranche_supervisory_p_irba<T: Real>(
     pool_segment: SecIrbaPoolSegment,
     k_irb: T,
@@ -353,11 +368,10 @@ pub fn compute_sec_tranche_supervisory_p_irba<T: Real>(
             pool_lgd.val()
         )));
     }
-    if effective_pool_n.val() <= 0.0 {
-        return Err(FrtbSecCtpError::InvalidSupervisoryParameter(format!(
-            "effective_pool_n must be positive, got {}",
-            effective_pool_n.val()
-        )));
+    if effective_pool_n.val() < 1.0 || !(1.0..=5.0).contains(&clamped_maturity_years.val()) {
+        return Err(FrtbSecCtpError::InvalidSupervisoryParameter(
+            "expected effective_pool_n >= 1 and clamped_maturity_years in [1,5]".into(),
+        ));
     }
 
     let is_granular = effective_pool_n.val() >= 25.0;
@@ -366,23 +380,30 @@ pub fn compute_sec_tranche_supervisory_p_irba<T: Real>(
         (SecIrbaPoolSegment::Wholesale, true, false) => (0.11, 2.61, -2.91, 0.68, 0.07),
         (SecIrbaPoolSegment::Wholesale, false, true) => (0.16, 2.87, -1.03, 0.21, 0.07),
         (SecIrbaPoolSegment::Wholesale, false, false) => (0.22, 2.35, -2.46, 0.48, 0.07),
-        (SecIrbaPoolSegment::Retail, true, _) => (0.0, 0.0, -7.48, 0.0, 0.24),
-        (SecIrbaPoolSegment::Retail, false, _) => (0.0, 0.0, -5.78, 0.0, 0.28),
+        (SecIrbaPoolSegment::Retail, true, _) => (0.0, 0.0, -7.48, 0.71, 0.24),
+        (SecIrbaPoolSegment::Retail, false, _) => (0.0, 0.0, -5.78, 0.55, 0.27),
     };
 
-    let inv_n = if b_c == 0.0 {
-        T::zero()
-    } else {
-        exact_quotient(T::from_f64(b_c), effective_pool_n)
-    };
-    let linear =
-        T::from_f64(a_c) + inv_n + k_irb * c_c + pool_lgd * d_c + clamped_maturity_years * e_c;
-    let stc_scale = if is_stc { 0.5 } else { 1.0 };
-    Ok((linear * stc_scale).max_val(T::from_f64(0.3)))
+    TapeScope::rollback_on_err(|| {
+        let inv_n = if b_c == 0.0 {
+            T::zero()
+        } else {
+            T::from_f64(b_c) / effective_pool_n
+        };
+        let linear =
+            T::from_f64(a_c) + inv_n + k_irb * c_c + pool_lgd * d_c + clamped_maturity_years * e_c;
+        if !linear.all_lanes_finite() {
+            return Err(FrtbSecCtpError::NonFiniteInput(
+                "SEC-IRBA supervisory p".into(),
+            ));
+        }
+        let stc_scale = if is_stc { 0.5 } else { 1.0 };
+        Ok((linear * stc_scale).max_val(T::from_f64(0.3)))
+    })
 }
 
 /// Evaluates the statutory Basel III `CRE40–CRE44` banking-book risk weight (`[0.10, 12.5]`)
-/// and `MAR22.33` / `MAR22.43` DRC fractional risk weight (`[0.008, 1.0]`) for a tranche `[A, D]`.
+/// and `MAR22.34` / `MAR22.42` DRC fractional risk weight (`[0.008, 1.0]`) for a tranche `[A, D]`.
 pub fn compute_sec_tranche_risk_weight<T: Real>(
     attachment: T,
     detachment: T,
@@ -408,13 +429,7 @@ fn compute_sec_tranche_risk_weight_inner<T: Real>(
             "tranche bounds and maturity must be finite".into(),
         ));
     }
-    if attachment.val() < 0.0 || detachment.val() > 1.0 || attachment.val() >= detachment.val() {
-        return Err(FrtbSecCtpError::InvalidTrancheBounds(format!(
-            "expected 0 <= A < D <= 1, got A={}, D={}",
-            attachment.val(),
-            detachment.val()
-        )));
-    }
+    validate_tranche_bounds(attachment.val(), detachment.val())?;
     if maturity_years.val() <= 0.0 {
         return Err(FrtbSecCtpError::InvalidSupervisoryParameter(format!(
             "maturity_years must be positive, got {}",
@@ -425,7 +440,7 @@ fn compute_sec_tranche_risk_weight_inner<T: Real>(
     let thickness = detachment - attachment;
     let clamped_maturity_years = maturity_years.max_val(T::one()).min_val(T::from_f64(5.0));
 
-    match approach {
+    let (rw_1250, supervisory_p, k_tranche) = match approach {
         SecTrancheCapitalApproach::SecIrba {
             pool_segment,
             k_irb,
@@ -448,15 +463,7 @@ fn compute_sec_tranche_risk_weight_inner<T: Real>(
             let rw_1250 = (k_tranche * 12.5)
                 .max_val(T::from_f64(rw_floor))
                 .min_val(T::from_f64(12.5));
-            let drc_w = (rw_1250 / 12.5).min_val(T::one());
-            Ok(SecTrancheRiskWeightReport {
-                thickness,
-                clamped_maturity_years,
-                supervisory_p: Some(p),
-                k_tranche: Some(k_tranche),
-                risk_weight_pct_1250: rw_1250,
-                drc_fractional_weight: drc_w,
-            })
+            (rw_1250, Some(p), Some(k_tranche))
         }
         SecTrancheCapitalApproach::SecErba {
             rating,
@@ -487,15 +494,7 @@ fn compute_sec_tranche_risk_weight_inner<T: Real>(
                         .min_val(T::from_f64(12.5))
                 }
             };
-            let drc_w = (rw_1250 / 12.5).min_val(T::one());
-            Ok(SecTrancheRiskWeightReport {
-                thickness,
-                clamped_maturity_years,
-                supervisory_p: None,
-                k_tranche: None,
-                risk_weight_pct_1250: rw_1250,
-                drc_fractional_weight: drc_w,
-            })
+            (rw_1250, None, None)
         }
         SecTrancheCapitalApproach::SecSa {
             k_sa,
@@ -526,7 +525,16 @@ fn compute_sec_tranche_risk_weight_inner<T: Real>(
                     "resecuritization positions are ineligible for STC treatment (CRE40.65)".into(),
                 ));
             }
-            let k_a = (T::one() - *delinquent_ratio_w) * *k_sa + *delinquent_ratio_w * 0.5;
+            let k_a = if *is_resecuritization {
+                if delinquent_ratio_w.val() != 0. {
+                    return Err(FrtbSecCtpError::InvalidSupervisoryParameter(
+                        "CRE41.16–17 require W=0 for resecuritizations and pre-aggregated K_A for mixed pools".into(),
+                    ));
+                }
+                *k_sa
+            } else {
+                (T::one() - *delinquent_ratio_w) * *k_sa + *delinquent_ratio_w * 0.5
+            };
             let p_val = if *is_resecuritization {
                 1.5
             } else if *is_stc {
@@ -546,194 +554,255 @@ fn compute_sec_tranche_risk_weight_inner<T: Real>(
             let rw_1250 = (k_tranche * 12.5)
                 .max_val(T::from_f64(rw_floor))
                 .min_val(T::from_f64(12.5));
-            let drc_w = (rw_1250 / 12.5).min_val(T::one());
-            Ok(SecTrancheRiskWeightReport {
-                thickness,
-                clamped_maturity_years,
-                supervisory_p: Some(p),
-                k_tranche: Some(k_tranche),
-                risk_weight_pct_1250: rw_1250,
-                drc_fractional_weight: drc_w,
-            })
+            (rw_1250, Some(p), Some(k_tranche))
         }
+    };
+    if !thickness.all_lanes_finite() || !rw_1250.all_lanes_finite() {
+        return Err(FrtbSecCtpError::NonFiniteInput(
+            "tranche risk weight or thickness".into(),
+        ));
     }
+    Ok(SecTrancheRiskWeightReport {
+        thickness,
+        clamped_maturity_years,
+        supervisory_p,
+        k_tranche,
+        risk_weight_pct_1250: rw_1250,
+        drc_fractional_weight: (rw_1250 / 12.5).min_val(T::one()),
+    })
 }
 
 // ============================================================================
-// Shared Capital-Structure Breakpoint DAG Offsetting Helpers (MAR22.30-31, 40-41)
+// Shared Capital-Structure Breakpoint DAG Offsetting Helpers (MAR22.30 and .39)
 // ============================================================================
 
-const SLICE_ENDPOINT_TOL: f64 = 1e-12;
-
-fn build_pool_nodes(endpoints: &[f64]) -> Vec<f64> {
-    let mut sorted = endpoints.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let mut nodes: Vec<f64> = Vec::with_capacity(sorted.len());
-    for x in sorted {
-        if nodes
-            .last()
-            .is_none_or(|&prev| (x - prev).abs() > SLICE_ENDPOINT_TOL)
-        {
-            nodes.push(x);
-        }
-    }
-    nodes
+// Edges are the distinct [A,D] tranches. Keep the first occurrence of
+// each edge for aggregation and order paths by increasing endpoint.
+struct SliceGraph {
+    out: Vec<Vec<(usize, usize)>>,
+    edge_for_position: Vec<usize>,
+    edge_count: usize,
+    full_pool: bool,
 }
 
-fn find_node_idx(nodes: &[f64], x: f64) -> usize {
-    nodes
-        .iter()
-        .position(|&v| (v - x).abs() <= SLICE_ENDPOINT_TOL)
-        .expect("endpoint registered in nodes")
+struct SlicePath {
+    edges: Vec<usize>,
+    has_alternative: bool,
 }
 
-/// Enumerates all directed simple paths from `start` to `target` in lexicographic node order
-/// over the structural slice graph (`u < v`).
-fn enumerate_simple_paths(
-    num_nodes: usize,
-    edges: &[(usize, usize)],
-    start: usize,
-    target: usize,
-) -> Vec<Vec<usize>> {
-    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); num_nodes];
-    for (edge_idx, &(u, v)) in edges.iter().enumerate() {
-        adj[u].push((v, edge_idx));
-    }
-    for list in &mut adj {
-        list.sort_by_key(|&(v, e)| (v, e));
-    }
-    let mut out = Vec::new();
-    let mut cur = Vec::new();
-    fn dfs(
-        u: usize,
-        target: usize,
-        adj: &[Vec<(usize, usize)>],
-        cur: &mut Vec<usize>,
-        out: &mut Vec<Vec<usize>>,
-    ) {
-        if u == target {
-            if !cur.is_empty() {
-                out.push(cur.clone());
-            }
-            return;
+impl SliceGraph {
+    fn new(pairs: impl IntoIterator<Item = (f64, f64)>) -> Self {
+        let pairs: Vec<_> = pairs.into_iter().collect();
+        let mut nodes: Vec<_> = pairs.iter().flat_map(|&(a, d)| [a, d]).collect();
+        nodes.sort_by(f64::total_cmp);
+        // Perfect replication requires exact contiguous endpoints. A
+        // tolerance would also collapse valid thin tranches into loops.
+        nodes.dedup_by(|a, b| *a == *b);
+        let mut out = vec![Vec::new(); nodes.len()];
+        let mut ids = BTreeMap::new();
+        let mut edge_for_position = Vec::with_capacity(pairs.len());
+        for (a, d) in pairs {
+            let u = nodes.partition_point(|&x| x < a);
+            let v = nodes.partition_point(|&x| x < d);
+            let next = ids.len();
+            let edge = *ids.entry((u, v)).or_insert_with(|| {
+                out[u].push((v, next));
+                next
+            });
+            edge_for_position.push(edge);
         }
-        for &(v, edge_idx) in &adj[u] {
-            if v <= target {
-                cur.push(edge_idx);
-                dfs(v, target, adj, cur, out);
-                cur.pop();
-            }
+        for edges in &mut out {
+            edges.sort_unstable();
         }
-    }
-    dfs(start, target, &adj, &mut cur, &mut out);
-    out
-}
-
-/// Performs `MAR22.30–31` identical-tranche offsetting and contiguous capital-structure
-/// synthesis on `T: Real` capacities `(long_cap, short_cap)` indexed by unique slices `(u, v)`.
-fn offset_tranche_slices_real<T: Real>(
-    num_nodes: usize,
-    slice_edges: &[(usize, usize)],
-    long_cap: &mut [T],
-    short_cap: &mut [T],
-) {
-    // 1. Identical tranche offsetting (`MAR22.30`): `|P| = 1, |Q| = 1`.
-    for e in 0..slice_edges.len() {
-        let lv = long_cap[e].val();
-        let sv = short_cap[e].val();
-        if lv > 0.0 && sv > 0.0 {
-            if lv > sv {
-                let s = short_cap[e];
-                long_cap[e] -= s;
-                short_cap[e] = T::zero();
-            } else if sv > lv {
-                let l = long_cap[e];
-                short_cap[e] -= l;
-                long_cap[e] = T::zero();
-            } else {
-                long_cap[e] = T::zero();
-                short_cap[e] = T::zero();
-            }
+        Self {
+            out,
+            edge_for_position,
+            edge_count: ids.len(),
+            full_pool: nodes.first() == Some(&0.) && nodes.last() == Some(&1.),
         }
     }
 
-    // 2. Contiguous tranche synthesis (`MAR22.31`): spans `(u, v)` in increasing hop span.
-    for span in 1..num_nodes {
-        for u in 0..(num_nodes - span) {
-            let v = u + span;
-            let paths = enumerate_simple_paths(num_nodes, slice_edges, u, v);
-            if paths.len() < 2 {
-                continue;
-            }
-            for p_long in &paths {
-                for p_short in &paths {
-                    if p_long.len() == 1 && p_short.len() == 1 {
-                        continue;
+    // Reverse reachability finds the first positive path without generating
+    // the (possibly exponential) collection of structural paths.
+    fn first_path(
+        &self,
+        start: usize,
+        end: usize,
+        live: impl Fn(usize) -> bool,
+    ) -> Option<SlicePath> {
+        if !self.out[start].iter().any(|&(v, e)| v <= end && live(e)) {
+            return None;
+        }
+        let mut next = vec![None; end - start + 1];
+        let mut multiple = vec![false; next.len()];
+        for u in (start..end).rev() {
+            for &(v, edge) in &self.out[u] {
+                if v > end {
+                    break;
+                }
+                if (v == end || next[v - start].is_some()) && live(edge) {
+                    if next[u - start].is_some() {
+                        multiple[u - start] = true;
+                        break;
                     }
-                    let Some(&first_l) = p_long.first() else {
-                        continue;
-                    };
-                    let Some(&first_s) = p_short.first() else {
-                        continue;
-                    };
-                    let mut cap_l = long_cap[first_l];
-                    for &ei in &p_long[1..] {
-                        cap_l = cap_l.min_val(long_cap[ei]);
-                    }
-                    let mut cap_s = short_cap[first_s];
-                    for &ej in &p_short[1..] {
-                        cap_s = cap_s.min_val(short_cap[ej]);
-                    }
-                    let flow = cap_l.min_val(cap_s);
-                    if flow.val() > 0.0 {
-                        for &ei in p_long {
-                            long_cap[ei] = (long_cap[ei] - flow).max_val(T::zero());
-                        }
-                        for &ej in p_short {
-                            short_cap[ej] = (short_cap[ej] - flow).max_val(T::zero());
-                        }
-                    }
+                    next[u - start] = Some((v, edge));
+                    multiple[u - start] = multiple[v - start];
                 }
             }
         }
+        let mut edges = Vec::new();
+        let mut u = start;
+        while u != end {
+            let (v, edge) = next[u - start]?;
+            edges.push(edge);
+            u = v;
+        }
+        Some(SlicePath {
+            edges,
+            has_alternative: multiple[0],
+        })
+    }
+
+    fn opposing_paths<C: Copy>(
+        &self,
+        u: usize,
+        v: usize,
+        long: &[C],
+        short: &[C],
+        live: impl Fn(C) -> bool,
+    ) -> Option<(SlicePath, SlicePath)> {
+        if !self.out[u].iter().any(|&(t, e)| t <= v && live(short[e])) {
+            return None;
+        }
+        let l = self.first_path(u, v, |e| live(long[e]))?;
+        let s = self.first_path(u, v, |e| live(short[e]))?;
+        Some((l, s))
     }
 }
 
-fn build_slice_graph(
-    pairs: impl IntoIterator<Item = (f64, f64)>,
-) -> (Vec<f64>, Vec<(usize, usize)>, Vec<usize>) {
-    let pairs: Vec<(f64, f64)> = pairs.into_iter().collect();
-    let mut endpoints = Vec::with_capacity(pairs.len() * 2);
-    for &(a, d) in &pairs {
-        endpoints.push(a);
-        endpoints.push(d);
+impl SlicePath {
+    fn capacity<T: Real>(&self, caps: &[T]) -> T {
+        self.edges[1..]
+            .iter()
+            .fold(caps[self.edges[0]], |a, &e| a.min_val(caps[e]))
     }
-    let nodes = build_pool_nodes(&endpoints);
-    let mut slice_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    let mut slice_edges: Vec<(usize, usize)> = Vec::new();
-    let mut pos_slice_idx = Vec::with_capacity(pairs.len());
-    for (a, d) in pairs {
-        let u = find_node_idx(&nodes, a);
-        let v = find_node_idx(&nodes, d);
-        let e = *slice_map.entry((u, v)).or_insert_with(|| {
-            let id = slice_edges.len();
-            slice_edges.push((u, v));
-            id
-        });
-        pos_slice_idx.push(e);
+
+    fn consume<T: Real>(&self, caps: &mut [T], flow: T) {
+        for &e in &self.edges {
+            caps[e] = (caps[e] - flow).max_val(T::zero());
+        }
     }
-    (nodes, slice_edges, pos_slice_idx)
+}
+
+// MAR22.30 and .39 net identical positions before synthesising slices.
+// Keep the original gross sums for pro rata allocation. Near a full
+// hedge, include both low parts before deciding which side remains.
+fn net_faces<T: Real>(
+    [long, short]: [OrderedSum<T>; 2],
+) -> Result<([T; 2], [T; 2]), FrtbSecCtpError> {
+    let (l, le) = long.split_value();
+    let (s, se) = short.split_value();
+    if ![l, s, le, se].iter().all(Real::all_lanes_finite) {
+        return Err(FrtbSecCtpError::NonFiniteInput(
+            "pool notional total".into(),
+        ));
+    }
+    let mut net = l - s;
+    if net.val().abs() <= f64::EPSILON.sqrt() * l.val().max(s.val()) {
+        net += le - se;
+    }
+    let remaining = if net.val() > 0. {
+        [net, T::zero()]
+    } else if net.val() < 0. {
+        [T::zero(), -net]
+    } else {
+        [T::zero(); 2]
+    };
+    Ok(([l, s], remaining))
+}
+
+struct SliceNotionals<T> {
+    initial: Vec<[T; 2]>,
+    long: Vec<T>,
+    short: Vec<T>,
+}
+
+impl<T: Real> SliceNotionals<T> {
+    fn new(
+        graph: &SliceGraph,
+        positions: &[usize],
+        amount: impl Fn(usize) -> (bool, T),
+    ) -> Result<Self, FrtbSecCtpError> {
+        let mut totals = vec![[OrderedSum::default(); 2]; graph.edge_count];
+        for (&idx, &edge) in positions.iter().zip(&graph.edge_for_position) {
+            let (long, face) = amount(idx);
+            totals[edge][usize::from(!long)].add(face);
+        }
+        let mut initial = Vec::with_capacity(graph.edge_count);
+        let mut long = Vec::with_capacity(graph.edge_count);
+        let mut short = Vec::with_capacity(graph.edge_count);
+        for pair in totals {
+            let (gross, [l, s]) = net_faces(pair)?;
+            initial.push(gross);
+            long.push(l);
+            short.push(s);
+        }
+        offset_tranche_slices_real(graph, &mut long, &mut short);
+        Ok(Self {
+            initial,
+            long,
+            short,
+        })
+    }
+
+    fn allocate(&self, edge: usize, long: bool, gross: T) -> T {
+        let rem = if long {
+            self.long[edge]
+        } else {
+            self.short[edge]
+        };
+        scale_proportional_jtd(gross, rem, self.initial[edge][usize::from(!long)])
+    }
+}
+
+fn offset_tranche_slices_real<T: Real>(graph: &SliceGraph, long: &mut [T], short: &mut [T]) {
+    if !long.iter().any(|x| x.val() > 0.) || !short.iter().any(|x| x.val() > 0.) {
+        return;
+    }
+
+    // Each positive flow exhausts an edge. No consumed path can become
+    // available again, so this retains the lexicographic greedy order.
+    for span in 2..graph.out.len() {
+        for u in 0..graph.out.len() - span {
+            while let Some((l, s)) =
+                graph.opposing_paths(u, u + span, long, short, |x| x.val() > 0.)
+            {
+                let flow = l.capacity(long).min_val(s.capacity(short));
+                l.consume(long, flow);
+                s.consume(short, flow);
+            }
+        }
+    }
 }
 
 #[inline]
 fn scale_proportional_jtd<T: Real>(gross: T, rem: T, init: T) -> T {
     if rem.val() <= 0.0 || init.val() <= 0.0 {
         T::zero()
-    } else if rem.val() == init.val() {
+    } else if rem.val() == init.val()
+        && !rem.has_nonzero_derivative_lanes()
+        && !init.has_nonzero_derivative_lanes()
+    {
         gross
     } else {
-        gross * exact_quotient(rem, init)
+        ql_math::scaled_math::mul_ratio(gross, rem, init)
     }
+}
+
+fn complete_constituents<K>(names: &BTreeMap<K, (f64, Vec<usize>)>) -> bool {
+    // Permit summation roundoff without granting replication for missing weight.
+    let total: f64 = names.values().map(|(weight, _)| weight).sum();
+    (total - 1.).abs() <= names.len() as f64 * f64::EPSILON
 }
 
 fn min_sn_replication_real<T: Real>(
@@ -771,7 +840,7 @@ fn offset_sn_rep_vs_index_real<'a, T: Real>(
 }
 
 fn offset_full_partition_real<'a, T: Real>(
-    full_paths: &[Vec<usize>],
+    graph: &SliceGraph,
     tr_rem: &mut [T],
     idx_rem: &mut T,
     sn_rep: &mut T,
@@ -779,30 +848,25 @@ fn offset_full_partition_real<'a, T: Real>(
     sn_by_name: &BTreeMap<&'a str, (f64, Vec<usize>)>,
     has_complete_sn: bool,
 ) {
-    for p in full_paths {
-        let opp_cap = *idx_rem + *sn_rep;
-        if opp_cap.val() <= 0.0 {
+    while idx_rem.val() > 0. || sn_rep.val() > 0. {
+        let Some(path) = graph.first_path(0, graph.out.len() - 1, |e| tr_rem[e].val() > 0.) else {
             break;
-        }
-        let mut path_cap = tr_rem[p[0]];
-        for &ei in &p[1..] {
-            path_cap = path_cap.min_val(tr_rem[ei]);
-        }
-        let flow = path_cap.min_val(opp_cap);
-        if flow.val() > 0.0 {
-            for &ei in p {
-                tr_rem[ei] = (tr_rem[ei] - flow).max_val(T::zero());
+        };
+        let opp_cap = *idx_rem + *sn_rep;
+        let flow = path.capacity(tr_rem).min_val(opp_cap);
+        path.consume(tr_rem, flow);
+        let use_idx = flow.min_val(*idx_rem);
+        *idx_rem = (*idx_rem - use_idx).max_val(T::zero());
+        let use_sn = (flow - use_idx).max_val(T::zero());
+        if use_sn.val() > 0.0 && has_complete_sn {
+            *sn_rep = (*sn_rep - use_sn).max_val(T::zero());
+            for (&cid, (w, _)) in sn_by_name {
+                let cur = sn_rem[cid];
+                sn_rem.insert(cid, (cur - use_sn * *w).max_val(T::zero()));
             }
-            let use_idx = flow.min_val(*idx_rem);
-            *idx_rem = (*idx_rem - use_idx).max_val(T::zero());
-            let use_sn = (flow - use_idx).max_val(T::zero());
-            if use_sn.val() > 0.0 && has_complete_sn {
-                *sn_rep = (*sn_rep - use_sn).max_val(T::zero());
-                for (&cid, (w, _)) in sn_by_name {
-                    let cur = sn_rem[cid];
-                    sn_rem.insert(cid, (cur - use_sn * *w).max_val(T::zero()));
-                }
-            }
+        }
+        if flow.val() == opp_cap.val() {
+            break;
         }
     }
 }
@@ -811,7 +875,36 @@ fn offset_full_partition_real<'a, T: Real>(
 // 2. MAR22.27-35 Securitization Non-CTP Default Risk Charge
 // ============================================================================
 
-/// Statutory `MAR22.32` asset classes for regional Securitization Non-CTP DRC buckets `2..=45`.
+/// MAR22.31 sectors for non-CTP securitisation DRC. IDs are local to
+/// this library. Use one classification consistently across the book.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum SecNonCtpSector {
+    Rmbs,
+    Cmbs,
+    AutoLoansLeases,
+    CreditCards,
+    StudentLoans,
+    SmeLoans,
+    OtherRetail,
+    Clo,
+    CdoSquared,
+    Abcp,
+    OtherWholesale,
+}
+
+impl SecNonCtpSector {
+    /// Corporates excluding SMEs form one global bucket.
+    pub const CORPORATES_GLOBAL_ID: u8 = 1;
+
+    /// Regional buckets use the sector and the region of the underlying.
+    pub const fn bucket_id(self, region: SecNonCtpRegion) -> u8 {
+        2 + self as u8 * 4 + region as u8
+    }
+}
+
+/// Legacy regional classifications. New MAR22.31 books use [`SecNonCtpSector`].
+/// The legacy list omits CLO and CDO-squared and must not be mixed with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SecNonCtpAssetClass {
     Rmbs,
@@ -827,26 +920,7 @@ pub enum SecNonCtpAssetClass {
     OtherSecuritization,
 }
 
-impl SecNonCtpAssetClass {
-    #[inline]
-    const fn index(self) -> u8 {
-        match self {
-            Self::Rmbs => 0,
-            Self::Cmbs => 1,
-            Self::AutoLoansLeases => 2,
-            Self::CreditCards => 3,
-            Self::StudentLoans => 4,
-            Self::SmeLoans => 5,
-            Self::ConsumerLoans => 6,
-            Self::TradeReceivables => 7,
-            Self::WholeBusinessOrInfrastructure => 8,
-            Self::Abcp => 9,
-            Self::OtherSecuritization => 10,
-        }
-    }
-}
-
-/// Statutory `MAR22.32` geographic regions for Securitization Non-CTP DRC buckets `2..=45`.
+/// MAR22.31 geographic regions for non-CTP securitisation DRC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SecNonCtpRegion {
     Asia,
@@ -855,22 +929,10 @@ pub enum SecNonCtpRegion {
     OtherRegions,
 }
 
-impl SecNonCtpRegion {
-    #[inline]
-    const fn index(self) -> u8 {
-        match self {
-            Self::Asia => 0,
-            Self::Europe => 1,
-            Self::NorthAmerica => 2,
-            Self::OtherRegions => 3,
-        }
-    }
-}
-
-/// Typed `MAR22.32` 45-bucket descriptor (`Bucket 1` global corporates + `11 x 4` regional ABS/MBS).
+/// Legacy 45-bucket descriptor. See [`SecNonCtpSector`] for the MAR22.31 mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SecNonCtpBucketKind {
-    /// Bucket `1`: Corporate CLO/securitizations (excluding SME) across all regions.
+    /// Bucket `1` groups corporate securitisations (excluding SMEs) across regions.
     CorporatesGlobal,
     /// Buckets `2..=45`: `11` asset classes crossed with `4` geographic regions.
     Regional {
@@ -879,7 +941,7 @@ pub enum SecNonCtpBucketKind {
     },
 }
 
-/// Maps a [`SecNonCtpBucketKind`] to its statutory `1..=45` bucket ID (`MAR22.32`).
+/// Maps a legacy [`SecNonCtpBucketKind`] to its `1..=45` bucket ID.
 #[inline]
 pub const fn sec_non_ctp_bucket_id(kind: SecNonCtpBucketKind) -> u8 {
     match kind {
@@ -887,7 +949,7 @@ pub const fn sec_non_ctp_bucket_id(kind: SecNonCtpBucketKind) -> u8 {
         SecNonCtpBucketKind::Regional {
             asset_class,
             region,
-        } => 2 + asset_class.index() * 4 + region.index(),
+        } => 2 + asset_class as u8 * 4 + region as u8,
     }
 }
 
@@ -896,7 +958,7 @@ pub const fn sec_non_ctp_bucket_id(kind: SecNonCtpBucketKind) -> u8 {
 pub struct FrtbSecNonCtpPosition<T: Real = f64> {
     pub position_id: String,
     pub pool_id: String,
-    /// Statutory `MAR22.32` bucket ID in `1..=45` (see [`sec_non_ctp_bucket_id`]).
+    /// Bucket ID in `1..=45` (see [`SecNonCtpSector`]).
     pub bucket_id: u8,
     /// `true` for long credit exposure (protection seller / note holder), `false` for short.
     pub is_long: bool,
@@ -906,11 +968,11 @@ pub struct FrtbSecNonCtpPosition<T: Real = f64> {
     pub detachment: T,
     /// Underlying reference pool notional (`>= 0`) covered by this tranche position.
     pub pool_notional: T,
-    /// Market value (`>= 0`) defining gross `JTD` magnitude per `MAR22.29`.
+    /// Market value (`>= 0`) defining gross `JTD` magnitude per `MAR22.27`.
     pub market_value: T,
     /// Remaining contractual maturity in years (`> 0`); `w_mat = clamp(M, 0.25, 1.0)`.
     pub maturity_years: f64,
-    /// Banking-book `CRE40–CRE44` approach determining tranche DRC risk weight (`MAR22.33`).
+    /// Banking-book `CRE40–CRE44` approach determining tranche DRC risk weight (`MAR22.34`).
     pub approach: SecTrancheCapitalApproach<T>,
 }
 
@@ -934,7 +996,7 @@ pub struct FrtbSecNonCtpPositionReport<T: Real = f64> {
     pub net_maturity_scaled_jtd: T,
 }
 
-/// Bucket-level `MAR22.34` report for Securitization Non-CTP `DRC`.
+/// Bucket-level `MAR22.33` report for Securitization Non-CTP `DRC`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrtbSecNonCtpBucketReport<T: Real = f64> {
     pub bucket_id: u8,
@@ -957,7 +1019,7 @@ pub struct FrtbSecNonCtpDrcReport<T: Real = f64> {
 
 /// Computes the checked Basel III `MAR22.27–35` Securitization Non-CTP Default Risk Charge,
 /// including exact identical-tranche offsetting (`MAR22.30`) and contiguous capital-structure
-/// tranche synthesis (`MAR22.31`) across the 45-bucket structure (`MAR22.32`).
+/// tranche synthesis across the 45-bucket structure (`MAR22.31–32`).
 pub fn try_compute_frtb_sec_non_ctp_drc<T: Real>(
     spec: &FrtbSecNonCtpDrcSpec<T>,
 ) -> Result<FrtbSecNonCtpDrcReport<T>, FrtbSecCtpError> {
@@ -1026,7 +1088,7 @@ fn try_compute_frtb_sec_non_ctp_drc_inner<T: Real>(
             )));
         }
 
-        // MAR22.29: DRC tranche RW uses M_T = 1.0Y to avoid double-counting spread migration.
+        // MAR22.34: DRC tranche RW uses M_T = 1.0Y to avoid double-counting spread migration.
         let rw = compute_sec_tranche_risk_weight(
             pos.attachment,
             pos.detachment,
@@ -1040,7 +1102,7 @@ fn try_compute_frtb_sec_non_ctp_drc_inner<T: Real>(
         gross_scaled_jtds.push(pos.market_value * w_mat);
     }
 
-    // Group position indices by `pool_id` for MAR22.30-31 offsetting and contiguous synthesis.
+    // Group position indices by `pool_id` for MAR22.30 offsetting and contiguous synthesis.
     let mut by_pool: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (idx, pos) in spec.positions.iter().enumerate() {
         by_pool.entry(pos.pool_id.as_str()).or_default().push(idx);
@@ -1049,42 +1111,24 @@ fn try_compute_frtb_sec_non_ctp_drc_inner<T: Real>(
     let mut net_scaled_mag = gross_scaled_jtds.clone();
 
     for indices in by_pool.values() {
-        let (nodes, slice_edges, pos_slice_idx) = build_slice_graph(indices.iter().map(|&idx| {
+        let graph = SliceGraph::new(indices.iter().map(|&idx| {
             (
                 spec.positions[idx].attachment.val(),
                 spec.positions[idx].detachment.val(),
             )
         }));
 
-        let num_slices = slice_edges.len();
-        let mut init_long = vec![T::zero(); num_slices];
-        let mut init_short = vec![T::zero(); num_slices];
-        for (local_i, &idx) in indices.iter().enumerate() {
-            let e = pos_slice_idx[local_i];
-            if spec.positions[idx].is_long {
-                init_long[e] += eff_notionals[idx];
-            } else {
-                init_short[e] += eff_notionals[idx];
-            }
-        }
-
-        let mut rem_long = init_long.clone();
-        let mut rem_short = init_short.clone();
-        offset_tranche_slices_real(nodes.len(), &slice_edges, &mut rem_long, &mut rem_short);
-
-        for (local_i, &idx) in indices.iter().enumerate() {
-            let e = pos_slice_idx[local_i];
-            let (rem, init) = if spec.positions[idx].is_long {
-                (rem_long[e], init_long[e])
-            } else {
-                (rem_short[e], init_short[e])
-            };
-            net_scaled_mag[idx] = scale_proportional_jtd(gross_scaled_jtds[idx], rem, init);
+        let slices = SliceNotionals::new(&graph, indices, |i| {
+            (spec.positions[i].is_long, eff_notionals[i])
+        })?;
+        for (&i, &edge) in indices.iter().zip(&graph.edge_for_position) {
+            net_scaled_mag[i] =
+                slices.allocate(edge, spec.positions[i].is_long, gross_scaled_jtds[i]);
         }
     }
 
     let mut pos_reports = Vec::with_capacity(spec.positions.len());
-    let mut bucket_map: BTreeMap<u8, (T, T, T, T)> = BTreeMap::new();
+    let mut bucket_map: BTreeMap<_, JtdTotals<T>> = BTreeMap::new();
 
     for (idx, pos) in spec.positions.iter().enumerate() {
         let gross_signed = if pos.is_long {
@@ -1103,16 +1147,10 @@ fn try_compute_frtb_sec_non_ctp_drc_inner<T: Real>(
             T::zero()
         };
         let rw_drc = rw_reports[idx].drc_fractional_weight;
-        let entry = bucket_map
+        bucket_map
             .entry(pos.bucket_id)
-            .or_insert_with(|| (T::zero(), T::zero(), T::zero(), T::zero()));
-        if pos.is_long {
-            entry.0 += net_mag;
-            entry.2 += rw_drc * net_mag;
-        } else {
-            entry.1 += net_mag;
-            entry.3 += rw_drc * net_mag;
-        }
+            .or_default()
+            .add(pos.is_long, net_mag, rw_drc);
 
         pos_reports.push(FrtbSecNonCtpPositionReport {
             position_id: pos.position_id.clone(),
@@ -1129,15 +1167,24 @@ fn try_compute_frtb_sec_non_ctp_drc_inner<T: Real>(
 
     let mut bucket_reports = Vec::with_capacity(bucket_map.len());
     let mut total_drc = T::zero();
-    for (bucket_id, (sum_l, sum_s, wl, ws)) in bucket_map {
-        let denom = sum_l + sum_s;
-        let hbr = if denom.val() <= 0.0 {
-            T::zero()
-        } else {
-            exact_quotient(sum_l, denom)
-        };
-        let drc_b = (wl - hbr * ws).max_val(T::zero());
-        if !drc_b.all_lanes_finite() {
+    for (bucket_id, totals) in bucket_map {
+        let [sum_l, sum_s] = totals.amounts();
+        let [wl, ws] = totals.weighted;
+        let hbr = hedge_benefit_ratio(sum_l, sum_s);
+        let amount = totals.net(
+            hbr,
+            None,
+            pos_reports
+                .iter()
+                .zip(&net_scaled_mag)
+                .filter(|(p, _)| p.bucket_id == bucket_id)
+                .map(|(p, &n)| (p.is_long, n, p.drc_fractional_weight)),
+        );
+        let drc_b = amount.max_val(T::zero());
+        if ![sum_l, sum_s, wl, ws, hbr, amount]
+            .iter()
+            .all(Real::all_lanes_finite)
+        {
             return Err(FrtbSecCtpError::NonFiniteInput(format!(
                 "non-finite bucket DRC in bucket {bucket_id}"
             )));
@@ -1176,7 +1223,7 @@ fn try_compute_frtb_sec_non_ctp_drc_inner<T: Real>(
 /// Instrument exposure payload inside a Correlation Trading Portfolio (`MAR22.36–43`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum FrtbCtpInstrumentKind<T: Real = f64> {
-    /// Bespoke or index tranche `[A, D]` (`MAR22.38`: gross `JTD` equals market value).
+    /// Bespoke or index tranche `[A, D]` (MAR22.36 gross JTD equals market value).
     Tranche {
         is_long: bool,
         attachment: T,
@@ -1185,7 +1232,9 @@ pub enum FrtbCtpInstrumentKind<T: Real = f64> {
         market_value: T,
         approach: SecTrancheCapitalApproach<T>,
     },
-    /// Untranched credit index exposure (`MAR22.38`: `raw_jtd = max(LGD * N + mtm_pnl, 0)`).
+    /// Legacy index input. The caller must ensure `max(lgd * index_notional + mtm_pnl, 0)`
+    /// represents the absolute market value. Use [`Self::try_index_at_market_value`]
+    /// to supply a resolved mark directly.
     UntranchedIndex {
         is_long: bool,
         index_notional: T,
@@ -1193,7 +1242,8 @@ pub enum FrtbCtpInstrumentKind<T: Real = f64> {
         lgd: f64,
         default_risk_weight: f64,
     },
-    /// Single-name CDS or bond constituent of an index/pool (`MAR22.41` decomposition weight).
+    /// Legacy constituent input with the same market-value decomposition
+    /// as [`Self::UntranchedIndex`]. See [`Self::try_constituent_at_market_value`].
     SingleNameConstituent {
         is_long: bool,
         constituent_id: String,
@@ -1205,13 +1255,105 @@ pub enum FrtbCtpInstrumentKind<T: Real = f64> {
     },
 }
 
+fn validate_credit_hedge<T: Real>(
+    notional: T,
+    mtm_pnl: T,
+    lgd: f64,
+    risk_weight: f64,
+    constituent: Option<(&str, f64)>,
+) -> Result<(), FrtbSecCtpError> {
+    if !notional.all_lanes_finite()
+        || !mtm_pnl.all_lanes_finite()
+        || !lgd.is_finite()
+        || !risk_weight.is_finite()
+        || constituent.is_some_and(|(_, w)| !w.is_finite())
+    {
+        return Err(FrtbSecCtpError::NonFiniteInput("CTP credit hedge".into()));
+    }
+    if notional.val() < 0.
+        || (notional.val() == 0. && mtm_pnl.val() > 0.)
+        || !(0.0..=1.0).contains(&lgd)
+        || !(0.0..=1.0).contains(&risk_weight)
+        || constituent.is_some_and(|(id, w)| id.trim().is_empty() || w <= 0. || w > 1.)
+    {
+        return Err(FrtbSecCtpError::InvalidSupervisoryParameter(
+            "invalid CTP hedge amount, risk weight or constituent".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl<T: Real> FrtbCtpInstrumentKind<T> {
+    fn validate_mark(
+        notional: T,
+        market_value: T,
+        default_risk_weight: f64,
+        constituent: Option<(&str, f64)>,
+    ) -> Result<(), FrtbSecCtpError> {
+        validate_credit_hedge(notional, market_value, 0., default_risk_weight, constituent)?;
+        if market_value.val() < 0. {
+            return Err(FrtbSecCtpError::InvalidSupervisoryParameter(
+                "CTP market value must be an absolute amount".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// MAR22.37 untranched index hedge with resolved absolute market
+    /// value. Direction is separate. The face amount sizes replication.
+    pub fn try_index_at_market_value(
+        is_long: bool,
+        index_notional: T,
+        market_value: T,
+        default_risk_weight: f64,
+    ) -> Result<Self, FrtbSecCtpError> {
+        Self::validate_mark(index_notional, market_value, default_risk_weight, None)?;
+        Ok(Self::UntranchedIndex {
+            is_long,
+            index_notional,
+            mtm_pnl: market_value,
+            lgd: 0.,
+            default_risk_weight,
+        })
+    }
+
+    /// MAR22.37 single-name hedge with resolved absolute market value
+    /// and the name's share in the replicating index.
+    pub fn try_constituent_at_market_value(
+        is_long: bool,
+        constituent_id: impl Into<String>,
+        notional: T,
+        market_value: T,
+        default_risk_weight: f64,
+        index_decomposition_weight: f64,
+    ) -> Result<Self, FrtbSecCtpError> {
+        let constituent_id = constituent_id.into();
+        Self::validate_mark(
+            notional,
+            market_value,
+            default_risk_weight,
+            Some((&constituent_id, index_decomposition_weight)),
+        )?;
+        Ok(Self::SingleNameConstituent {
+            is_long,
+            constituent_id,
+            notional,
+            mtm_pnl: market_value,
+            lgd: 0.,
+            default_risk_weight,
+            index_decomposition_weight,
+        })
+    }
+}
+
 /// Individual Correlation Trading Portfolio (`CTP`) position (`MAR22.36–45`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrtbCtpPosition<T: Real = f64> {
     pub position_id: String,
-    /// CTP index bucket identifier (`>= 1`; bespoke pools with `<= 80%` overlap take standalone IDs).
+    /// Index bucket identifier (`>= 1`) under MAR22.40–41.
     pub bucket_id: u32,
-    /// Underlying index family or bespoke pool identifier for `[0, 1]` replication matching.
+    /// Identifier of the exact index family and series, or the bespoke
+    /// pool. Exposures from different series cannot offset under MAR22.39.
     pub pool_id: String,
     /// Remaining contractual maturity in years (`> 0`); `w_mat = clamp(M, 0.25, 1.0)`.
     pub maturity_years: f64,
@@ -1266,7 +1408,7 @@ pub struct FrtbCtpDrcReport<T: Real = f64> {
 
 /// Computes the checked Basel III `MAR22.36–45` Correlation Trading Portfolio (`CTP`) Default
 /// Risk Charge, including identical/contiguous tranche synthesis, exhaustive `[0, 1]`
-/// capital-structure index replication offsetting (`MAR22.40–41`), single portfolio-wide
+/// capital-structure index replication offsetting (`MAR22.39`), single portfolio-wide
 /// `HBR_CTP`, and the statutory `0.5` negative-bucket floor (`MAR22.44–45`).
 pub fn try_compute_frtb_ctp_drc<T: Real>(
     spec: &FrtbCtpDrcSpec<T>,
@@ -1347,87 +1489,41 @@ fn try_compute_frtb_ctp_drc_inner<T: Real>(
             }
             FrtbCtpInstrumentKind::UntranchedIndex {
                 is_long,
-                index_notional,
+                index_notional: notional,
                 mtm_pnl,
                 lgd,
                 default_risk_weight,
-            } => {
-                if !index_notional.all_lanes_finite()
-                    || !mtm_pnl.all_lanes_finite()
-                    || !lgd.is_finite()
-                    || !default_risk_weight.is_finite()
-                {
-                    return Err(FrtbSecCtpError::NonFiniteInput(format!(
-                        "non-finite untranched index input on '{}'",
-                        pos.position_id
-                    )));
-                }
-                if index_notional.val() < 0.0
-                    || !(0.0..=1.0).contains(lgd)
-                    || !(0.0..=1.0).contains(default_risk_weight)
-                {
-                    return Err(FrtbSecCtpError::InvalidSupervisoryParameter(format!(
-                        "invalid untranched index parameters on '{}'",
-                        pos.position_id
-                    )));
-                }
-                if index_notional.val() == 0.0 && mtm_pnl.val() > 0.0 {
-                    return Err(FrtbSecCtpError::InvalidSupervisoryParameter(format!(
-                        "zero index_notional with positive mtm_pnl on '{}'",
-                        pos.position_id
-                    )));
-                }
-                let raw_jtd = (*index_notional * *lgd + *mtm_pnl).max_val(T::zero());
-                is_long_vec.push(*is_long);
-                w_mats.push(w_mat);
-                drc_weights.push(T::from_f64(*default_risk_weight));
-                eff_notionals.push(*index_notional * w_mat);
-                gross_scaled_jtds.push(raw_jtd * w_mat);
             }
-            FrtbCtpInstrumentKind::SingleNameConstituent {
+            | FrtbCtpInstrumentKind::SingleNameConstituent {
                 is_long,
-                constituent_id,
                 notional,
                 mtm_pnl,
                 lgd,
                 default_risk_weight,
-                index_decomposition_weight,
+                ..
             } => {
-                if constituent_id.trim().is_empty() {
-                    return Err(FrtbSecCtpError::InvalidSupervisoryParameter(format!(
-                        "empty constituent_id on '{}'",
-                        pos.position_id
-                    )));
-                }
-                if !notional.all_lanes_finite()
-                    || !mtm_pnl.all_lanes_finite()
-                    || !lgd.is_finite()
-                    || !default_risk_weight.is_finite()
-                    || !index_decomposition_weight.is_finite()
-                {
-                    return Err(FrtbSecCtpError::NonFiniteInput(format!(
-                        "non-finite constituent input on '{}'",
-                        pos.position_id
-                    )));
-                }
-                if notional.val() < 0.0
-                    || !(0.0..=1.0).contains(lgd)
-                    || !(0.0..=1.0).contains(default_risk_weight)
-                    || *index_decomposition_weight <= 0.0
-                    || *index_decomposition_weight > 1.0
-                {
-                    return Err(FrtbSecCtpError::InvalidSupervisoryParameter(format!(
-                        "invalid constituent parameters on '{}'",
-                        pos.position_id
-                    )));
-                }
-                if notional.val() == 0.0 && mtm_pnl.val() > 0.0 {
-                    return Err(FrtbSecCtpError::InvalidSupervisoryParameter(format!(
-                        "zero constituent notional with positive mtm_pnl on '{}'",
-                        pos.position_id
-                    )));
-                }
+                let constituent = match &pos.instrument {
+                    FrtbCtpInstrumentKind::SingleNameConstituent {
+                        constituent_id,
+                        index_decomposition_weight,
+                        ..
+                    } => Some((constituent_id.as_str(), *index_decomposition_weight)),
+                    _ => None,
+                };
+                validate_credit_hedge(
+                    *notional,
+                    *mtm_pnl,
+                    *lgd,
+                    *default_risk_weight,
+                    constituent,
+                )?;
                 let raw_jtd = (*notional * *lgd + *mtm_pnl).max_val(T::zero());
+                if !raw_jtd.all_lanes_finite() {
+                    return Err(FrtbSecCtpError::NonFiniteInput(format!(
+                        "non-finite gross JTD on '{}'",
+                        pos.position_id
+                    )));
+                }
                 is_long_vec.push(*is_long);
                 w_mats.push(w_mat);
                 drc_weights.push(T::from_f64(*default_risk_weight));
@@ -1480,45 +1576,32 @@ fn try_compute_frtb_ctp_drc_inner<T: Real>(
         let mut sn_init_short: BTreeMap<&str, T> = BTreeMap::new();
         let mut sn_rem_long: BTreeMap<&str, T> = BTreeMap::new();
         let mut sn_rem_short: BTreeMap<&str, T> = BTreeMap::new();
-        for (&cid, (_, c_indices)) in &sn_by_name {
-            let mut l = T::zero();
-            let mut s = T::zero();
-            for &idx in c_indices {
-                if is_long_vec[idx] {
-                    l += eff_notionals[idx];
-                } else {
-                    s += eff_notionals[idx];
-                }
+        let direct = |positions: &[usize]| {
+            let mut sides = [OrderedSum::default(); 2];
+            for &i in positions {
+                sides[usize::from(!is_long_vec[i])].add(eff_notionals[i]);
             }
+            net_faces(sides)
+        };
+        for (&cid, (_, c_indices)) in &sn_by_name {
+            let ([l, s], [rem_l, rem_s]) = direct(c_indices)?;
             sn_init_long.insert(cid, l);
             sn_init_short.insert(cid, s);
-            let off = l.min_val(s);
-            sn_rem_long.insert(cid, (l - off).max_val(T::zero()));
-            sn_rem_short.insert(cid, (s - off).max_val(T::zero()));
+            sn_rem_long.insert(cid, rem_l);
+            sn_rem_short.insert(cid, rem_s);
         }
 
-        // 2. Untranched index direct offsetting (`MAR22.40`).
-        let mut idx_init_long = T::zero();
-        let mut idx_init_short = T::zero();
-        for &idx in &index_pos {
-            if is_long_vec[idx] {
-                idx_init_long += eff_notionals[idx];
-            } else {
-                idx_init_short += eff_notionals[idx];
-            }
-        }
-        let idx_off = idx_init_long.min_val(idx_init_short);
-        let mut idx_rem_long = (idx_init_long - idx_off).max_val(T::zero());
-        let mut idx_rem_short = (idx_init_short - idx_off).max_val(T::zero());
+        // 2. Untranched index direct offsetting (MAR22.39).
+        let ([idx_init_long, idx_init_short], [mut idx_rem_long, mut idx_rem_short]) =
+            direct(&index_pos)?;
 
         // Check if single-name constituents form a complete 100% decomposition (`sum w_c == 1`).
-        let sn_weight_sum: f64 = sn_by_name.values().map(|(w, _)| *w).sum();
-        let has_complete_sn = !sn_by_name.is_empty() && (sn_weight_sum - 1.0).abs() <= 1e-7;
+        let has_complete_sn = complete_constituents(&sn_by_name);
 
         let mut sn_rep_long = min_sn_replication_real(has_complete_sn, &sn_by_name, &sn_rem_long);
         let mut sn_rep_short = min_sn_replication_real(has_complete_sn, &sn_by_name, &sn_rem_short);
 
-        // Offset complete single-name index replication against opposing untranched index (`MAR22.41`).
+        // Offset complete single-name index replication against opposing untranched index (`MAR22.39`).
         offset_sn_rep_vs_index_real(
             &mut sn_rep_long,
             &mut idx_rem_short,
@@ -1532,52 +1615,29 @@ fn try_compute_frtb_ctp_drc_inner<T: Real>(
             &sn_by_name,
         );
 
-        // 3. Tranche identical & contiguous synthesis (`MAR22.40`) + `[0, 1]` index replication (`MAR22.41`).
+        // 3. Tranche identical & contiguous synthesis (`MAR22.39`) + `[0, 1]` index replication (`MAR22.39`).
         if !tranche_pos.is_empty() {
-            let (nodes, slice_edges, pos_slice_idx) =
-                build_slice_graph(tranche_pos.iter().map(|&idx| {
-                    match &spec.positions[idx].instrument {
+            let graph =
+                SliceGraph::new(tranche_pos.iter().map(
+                    |&idx| match &spec.positions[idx].instrument {
                         FrtbCtpInstrumentKind::Tranche {
                             attachment,
                             detachment,
                             ..
                         } => (attachment.val(), detachment.val()),
                         _ => unreachable!(),
-                    }
-                }));
+                    },
+                ));
 
-            let num_slices = slice_edges.len();
-            let mut tr_init_long = vec![T::zero(); num_slices];
-            let mut tr_init_short = vec![T::zero(); num_slices];
-            for (local_i, &idx) in tranche_pos.iter().enumerate() {
-                let e = pos_slice_idx[local_i];
-                if is_long_vec[idx] {
-                    tr_init_long[e] += eff_notionals[idx];
-                } else {
-                    tr_init_short[e] += eff_notionals[idx];
-                }
-            }
+            let mut slices =
+                SliceNotionals::new(&graph, &tranche_pos, |i| (is_long_vec[i], eff_notionals[i]))?;
 
-            let mut tr_rem_long = tr_init_long.clone();
-            let mut tr_rem_short = tr_init_short.clone();
-            offset_tranche_slices_real(
-                nodes.len(),
-                &slice_edges,
-                &mut tr_rem_long,
-                &mut tr_rem_short,
-            );
-
-            // Exhaustive `[0, 1]` capital-structure index replication (`MAR22.41`).
-            let covers_zero_to_one = nodes.len() >= 2
-                && nodes[0].abs() <= SLICE_ENDPOINT_TOL
-                && (nodes[nodes.len() - 1] - 1.0).abs() <= SLICE_ENDPOINT_TOL;
-            if covers_zero_to_one {
-                let full_paths =
-                    enumerate_simple_paths(nodes.len(), &slice_edges, 0, nodes.len() - 1);
+            // Exhaustive `[0, 1]` capital-structure index replication (`MAR22.39`).
+            if graph.full_pool {
                 // Long `[0, 1]` tranche partition vs opposing short untranched index + short complete SN.
                 offset_full_partition_real(
-                    &full_paths,
-                    &mut tr_rem_long,
+                    &graph,
+                    &mut slices.long,
                     &mut idx_rem_short,
                     &mut sn_rep_short,
                     &mut sn_rem_short,
@@ -1586,8 +1646,8 @@ fn try_compute_frtb_ctp_drc_inner<T: Real>(
                 );
                 // Short `[0, 1]` tranche partition vs opposing long untranched index + long complete SN.
                 offset_full_partition_real(
-                    &full_paths,
-                    &mut tr_rem_short,
+                    &graph,
+                    &mut slices.short,
                     &mut idx_rem_long,
                     &mut sn_rep_long,
                     &mut sn_rem_long,
@@ -1596,15 +1656,8 @@ fn try_compute_frtb_ctp_drc_inner<T: Real>(
                 );
             }
 
-            // Scale tranche JTDs proportionally to remaining unhedged slice notional.
-            for (local_i, &idx) in tranche_pos.iter().enumerate() {
-                let e = pos_slice_idx[local_i];
-                let (rem, init) = if is_long_vec[idx] {
-                    (tr_rem_long[e], tr_init_long[e])
-                } else {
-                    (tr_rem_short[e], tr_init_short[e])
-                };
-                net_scaled_mag[idx] = scale_proportional_jtd(gross_scaled_jtds[idx], rem, init);
+            for (&i, &edge) in tranche_pos.iter().zip(&graph.edge_for_position) {
+                net_scaled_mag[i] = slices.allocate(edge, is_long_vec[i], gross_scaled_jtds[i]);
             }
         }
 
@@ -1633,9 +1686,8 @@ fn try_compute_frtb_ctp_drc_inner<T: Real>(
 
     // Aggregate across buckets and portfolio-wide `HBR_CTP` (`MAR22.44-45`).
     let mut pos_reports = Vec::with_capacity(n_pos);
-    let mut bucket_acc: BTreeMap<u32, (T, T, T, T)> = BTreeMap::new();
-    let mut total_long_jtd = T::zero();
-    let mut total_abs_short_jtd = T::zero();
+    let mut bucket_acc: BTreeMap<_, JtdTotals<T>> = BTreeMap::new();
+    let mut portfolio = [OrderedSum::default(); 2];
 
     for (idx, pos) in spec.positions.iter().enumerate() {
         let is_long = is_long_vec[idx];
@@ -1655,18 +1707,11 @@ fn try_compute_frtb_ctp_drc_inner<T: Real>(
             T::zero()
         };
         let rw = drc_weights[idx];
-        let entry = bucket_acc
+        bucket_acc
             .entry(pos.bucket_id)
-            .or_insert_with(|| (T::zero(), T::zero(), T::zero(), T::zero()));
-        if is_long {
-            total_long_jtd += net_mag;
-            entry.0 += net_mag;
-            entry.2 += rw * net_mag;
-        } else {
-            total_abs_short_jtd += net_mag;
-            entry.1 += net_mag;
-            entry.3 += rw * net_mag;
-        }
+            .or_default()
+            .add(is_long, net_mag, rw);
+        portfolio[usize::from(!is_long)].add(net_mag);
         pos_reports.push(FrtbCtpPositionReport {
             position_id: pos.position_id.clone(),
             bucket_id: pos.bucket_id,
@@ -1679,23 +1724,41 @@ fn try_compute_frtb_ctp_drc_inner<T: Real>(
         });
     }
 
-    let denom_ctp = total_long_jtd + total_abs_short_jtd;
-    let portfolio_hbr = if denom_ctp.val() <= 0.0 {
-        T::zero()
-    } else {
-        exact_quotient(total_long_jtd, denom_ctp)
-    };
+    let [total_long_jtd, total_abs_short_jtd] = portfolio.map(|s| s.value());
+    let portfolio_hbr = hedge_benefit_ratio(total_long_jtd, total_abs_short_jtd);
+    if !total_long_jtd.all_lanes_finite()
+        || !total_abs_short_jtd.all_lanes_finite()
+        || !portfolio_hbr.all_lanes_finite()
+    {
+        return Err(FrtbSecCtpError::NonFiniteInput(
+            "non-finite CTP portfolio JTD or HBR".into(),
+        ));
+    }
 
     let mut bucket_reports = Vec::with_capacity(bucket_acc.len());
     let mut sum_drc_b = T::zero();
-    for (bucket_id, (sum_l, sum_s, wl, ws)) in bucket_acc {
-        let n_b = wl - portfolio_hbr * ws;
-        let drc_b = if n_b.val() >= 0.0 { n_b } else { n_b * 0.5 };
-        if !n_b.all_lanes_finite() || !drc_b.all_lanes_finite() {
-            return Err(FrtbSecCtpError::NonFiniteInput(format!(
-                "non-finite CTP bucket DRC in bucket {bucket_id}"
-            )));
+    let portfolio_totals = (bucket_acc.len() > 1).then_some(&portfolio);
+    for (bucket_id, totals) in bucket_acc {
+        let [sum_l, sum_s] = totals.amounts();
+        let [wl, ws] = totals.weighted;
+        let n_b = totals.net(
+            portfolio_hbr,
+            portfolio_totals,
+            pos_reports
+                .iter()
+                .zip(&net_scaled_mag)
+                .filter(|(p, _)| p.bucket_id == bucket_id)
+                .map(|(p, &n)| (p.is_long, n, p.drc_fractional_weight)),
+        );
+        if ![sum_l, sum_s, wl, ws, n_b]
+            .iter()
+            .all(Real::all_lanes_finite)
+        {
+            return Err(FrtbSecCtpError::NonFiniteInput(
+                "securitisation bucket totals".into(),
+            ));
         }
+        let drc_b = if n_b.val() >= 0.0 { n_b } else { n_b * 0.5 };
         sum_drc_b += drc_b;
         bucket_reports.push(FrtbCtpBucketReport {
             bucket_id,
@@ -1728,15 +1791,15 @@ fn try_compute_frtb_ctp_drc_inner<T: Real>(
 }
 
 // ============================================================================
-// 4. MAR21.58-70 Securitization SbM (CsrSecCtp & CsrSecNonCtp)
+// 4. MAR21.58-71 Securitization SbM (CsrSecCtp & CsrSecNonCtp)
 // ============================================================================
 
-/// Securitization credit spread risk classes under `MAR21.58–70`.
+/// Securitization credit spread risk classes under `MAR21.58–71`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FrtbSecSbmRiskClass {
     /// `MAR21.58–61`: Correlation Trading Portfolio (`Buckets 1..=15` sector IG/HY + `Bucket 16` Other).
     CsrSecCtp,
-    /// `MAR21.62–70`: Securitizations Non-CTP (`Buckets 1..=24` with `gamma_bc = 0` + `Bucket 25` Other).
+    /// `MAR21.62–71`: Securitizations Non-CTP (`Buckets 1..=24` with `gamma_bc = 0` + `Bucket 25` Other).
     CsrSecNonCtp,
 }
 
@@ -1750,41 +1813,43 @@ impl FrtbSecSbmRiskClass {
         }
     }
 
-    /// Bucket ID representing the `Other` sector (`16` for `CsrSecCtp`, `25` for `CsrSecNonCtp`),
-    /// which aggregates via simple absolute sum without inter-bucket diversification.
+    /// The `Other` sector aggregates absolute weighted sensitivities within the bucket.
+    /// CTP bucket 16 has zero cross-correlations. Non-CTP bucket 25 is added separately.
     #[inline]
     pub const fn other_bucket_id(self) -> u8 {
         self.max_bucket_id()
     }
 }
 
-/// Factor-level metadata for building statutory `MAR21.58` / `MAR21.66` intra-bucket correlations.
+/// Credit spread factors under MAR21.60 and .68. Tranche endpoints are
+/// fractions of one common pool notional. Use `[0, 1]` for an untranched index.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrtbSecSbmFactorMeta {
     pub tranche_attachment: f64,
     pub tranche_detachment: f64,
+    /// CTP reference name or index, or the underlying pool identifier for non-CTP.
     pub name_id: String,
     pub tenor_years: f64,
+    /// Curve basis, for example bond or CDS.
     pub curve_id: String,
 }
 
-/// Statutory `MAR21.58` intra-bucket correlation for `CsrSecCtp`:
-/// `rho_kl = rho_tranche * rho_name * rho_tenor * rho_basis`.
+/// MAR21.60 uses the name, tenor and basis of the CTP sensitivity.
+/// The first argument is retained for compatibility. Tranche overlap applies only to non-CTP.
 #[inline]
 pub fn csr_sec_ctp_intra_correlation(
-    same_tranche: bool,
+    _same_tranche: bool,
     same_name: bool,
     same_tenor: bool,
     same_curve: bool,
 ) -> f64 {
-    let r_tranche = if same_tranche { 1.0 } else { 0.40 };
     let r_name = if same_name { 1.0 } else { 0.35 };
     let r_tenor = if same_tenor { 1.0 } else { 0.65 };
     let r_basis = if same_curve { 1.0 } else { 0.99 };
-    r_tranche * r_name * r_tenor * r_basis
+    r_name * r_tenor * r_basis
 }
 
-/// Statutory `MAR21.66` intra-bucket correlation for `CsrSecNonCtp`:
+/// Statutory `MAR21.68` intra-bucket correlation for `CsrSecNonCtp`:
 /// `rho_kl = rho_tranche * rho_tenor * rho_basis`.
 #[inline]
 pub fn csr_sec_non_ctp_intra_correlation(
@@ -1798,8 +1863,51 @@ pub fn csr_sec_non_ctp_intra_correlation(
     r_tranche * r_tenor * r_basis
 }
 
-/// Constructs a symmetric positive-semidefinite intra-bucket correlation matrix from
-/// [`FrtbSecSbmFactorMeta`] slices per `MAR21.58` (`CsrSecCtp`) or `MAR21.66` (`CsrSecNonCtp`).
+fn tranche_overlap_exceeds_80_percent(a: &FrtbSecSbmFactorMeta, b: &FrtbSecSbmFactorMeta) -> bool {
+    let lo = a.tranche_attachment.max(b.tranche_attachment);
+    let hi = a.tranche_detachment.min(b.tranche_detachment);
+    let width = (a.tranche_detachment - a.tranche_attachment)
+        .max(b.tranche_detachment - b.tranche_attachment);
+    let gap = 5. * (hi - lo) - 4. * width;
+    // Endpoints lie in [0,1]. Near a possible rounding contact repeat
+    // the strict comparison in decimal units, retaining off-grid quotes.
+    if gap.abs() > 16. * f64::EPSILON {
+        return gap > 0.;
+    }
+    use crate::capital_buffers::rate_units;
+    let common = (rate_units(hi) - rate_units(lo)) * 5.;
+    [a, b].into_iter().all(|f| {
+        let width = rate_units(f.tranche_detachment) - rate_units(f.tranche_attachment);
+        (common - width * 4.).hi > 0.
+    })
+}
+
+fn sec_factor_correlation(
+    risk_class: FrtbSecSbmRiskClass,
+    a: &FrtbSecSbmFactorMeta,
+    b: &FrtbSecSbmFactorMeta,
+    curvature: bool,
+) -> f64 {
+    let same_name = a.name_id == b.name_id;
+    // Parallel curvature shocks ignore tenor and bond-CDS basis (MAR21.100).
+    let same_tenor = curvature || a.tenor_years == b.tenor_years;
+    let same_curve = curvature || a.curve_id == b.curve_id;
+    match risk_class {
+        FrtbSecSbmRiskClass::CsrSecCtp => {
+            csr_sec_ctp_intra_correlation(false, same_name, same_tenor, same_curve)
+        }
+        FrtbSecSbmRiskClass::CsrSecNonCtp => csr_sec_non_ctp_intra_correlation(
+            same_name && tranche_overlap_exceeds_80_percent(a, b),
+            same_tenor,
+            same_curve,
+        ),
+    }
+}
+
+/// Build delta correlations for prevalidated factors. Two non-CTP tranches
+/// match when their common notional exceeds 80% of each tranche in the same pool.
+/// This relation need not be transitive, so the resulting matrix can be indefinite.
+/// Use [`try_compute_frtb_sec_sbm_with_factors`] to price directly from metadata.
 pub fn build_csr_sec_intra_corr_matrix(
     risk_class: FrtbSecSbmRiskClass,
     factors: &[FrtbSecSbmFactorMeta],
@@ -1809,21 +1917,7 @@ pub fn build_csr_sec_intra_corr_matrix(
     for i in 0..n {
         mat[i][i] = 1.0;
         for j in (i + 1)..n {
-            let same_tranche = (factors[i].tranche_attachment - factors[j].tranche_attachment)
-                .abs()
-                <= 1e-4
-                && (factors[i].tranche_detachment - factors[j].tranche_detachment).abs() <= 1e-4;
-            let same_tenor = (factors[i].tenor_years - factors[j].tenor_years).abs() <= 1e-6;
-            let same_curve = factors[i].curve_id == factors[j].curve_id;
-            let rho = match risk_class {
-                FrtbSecSbmRiskClass::CsrSecCtp => {
-                    let same_name = factors[i].name_id == factors[j].name_id;
-                    csr_sec_ctp_intra_correlation(same_tranche, same_name, same_tenor, same_curve)
-                }
-                FrtbSecSbmRiskClass::CsrSecNonCtp => {
-                    csr_sec_non_ctp_intra_correlation(same_tranche, same_tenor, same_curve)
-                }
-            };
+            let rho = sec_factor_correlation(risk_class, &factors[i], &factors[j], false);
             mat[i][j] = rho;
             mat[j][i] = rho;
         }
@@ -1840,8 +1934,8 @@ pub const fn csr_sec_ctp_default_risk_weight(bucket_id: u8) -> Result<f64, &'sta
         6 => Ok(0.03),
         7 => Ok(0.02),
         8 => Ok(0.06),
-        9 | 10 => Ok(0.13),
-        11 | 16 => Ok(0.16),
+        9 | 10 | 16 => Ok(0.13),
+        11 => Ok(0.16),
         12 => Ok(0.10),
         13..=15 => Ok(0.12),
         _ => Err("CsrSecCtp bucket_id must lie in 1..=16"),
@@ -1860,8 +1954,8 @@ pub const fn csr_sec_non_ctp_default_risk_weight(bucket_id: u8) -> Result<f64, &
     }
 }
 
-/// Statutory `MAR21.60` / `MAR21.57` baseline inter-bucket correlation `gamma_bc` for
-/// `CsrSecCtp` buckets `1..=15` (`0.0` whenever `b == 16 || c == 16`).
+/// MAR21.61 and .57 baseline CTP correlation. Bucket 16 has zero
+/// correlation with every other bucket.
 pub const fn csr_sec_ctp_default_inter_bucket_corr(b: u8, c: u8) -> f64 {
     if b == c {
         return 1.0;
@@ -1882,7 +1976,7 @@ pub const fn csr_sec_ctp_default_inter_bucket_corr(b: u8, c: u8) -> f64 {
     } else {
         (c - 9) as usize
     };
-    // MAR21.57 Table 3 sector correlations across sectors 1..=8 (`0..=7` zero-based).
+    // MAR21.57 Table 5 sector correlations across sectors 1..=8 (`0..=7` zero-based).
     const SECTOR_CORR: [[f64; 8]; 8] = [
         [1.00, 0.75, 0.10, 0.20, 0.25, 0.20, 0.15, 0.10],
         [0.75, 1.00, 0.05, 0.15, 0.20, 0.15, 0.10, 0.10],
@@ -1896,7 +1990,7 @@ pub const fn csr_sec_ctp_default_inter_bucket_corr(b: u8, c: u8) -> f64 {
     rating_factor * SECTOR_CORR[sec_b][sec_c]
 }
 
-/// Sensitivity bucket input for `MAR21.58–70` Securitization `SbM`.
+/// Sensitivity bucket input for `MAR21.58–71` Securitization `SbM`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrtbSecSbmBucket<T: Real = f64> {
     pub bucket_id: u8,
@@ -1907,22 +2001,24 @@ pub struct FrtbSecSbmBucket<T: Real = f64> {
     pub curvature_up_pnl: Vec<T>,
     pub curvature_down_pnl: Vec<T>,
     pub curvature_shock_weights: Vec<f64>,
-    /// Intra-bucket baseline correlation matrix (`n x n` PSD for non-`Other` buckets;
-    /// may be empty for the `Other` bucket or zero-factor buckets).
+    /// Baseline PSD delta matrix, also used for curvature unless the caller
+    /// provides [`try_compute_frtb_sec_sbm_with_curvature_correlations`]
+    /// with distinct unsquared baselines. May be empty for the `Other` bucket.
+    /// Leave empty when using [`try_compute_frtb_sec_sbm_with_factors`].
     pub intra_bucket_corr: Vec<Vec<f64>>,
     /// Optional separate Vega intra-bucket correlation matrix (`m x m` PSD); if `None`,
     /// reuses `intra_bucket_corr` when `m == n` or `[[1.0]]` when `m == 1`.
     pub vega_intra_bucket_corr: Option<Vec<Vec<f64>>>,
 }
 
-/// Portfolio specification for `MAR21.58–70` Securitization `SbM` (`CsrSecCtp` or `CsrSecNonCtp`).
+/// Portfolio specification for `MAR21.58–71` Securitization `SbM` (`CsrSecCtp` or `CsrSecNonCtp`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrtbSecSbmSpec<T: Real = f64> {
     pub risk_class: FrtbSecSbmRiskClass,
     pub buckets: Vec<FrtbSecSbmBucket<T>>,
     /// Optional custom inter-bucket correlations `(bucket_b, bucket_c, gamma_bc)` for `CsrSecCtp`
     /// buckets `1..=15`. When `None`, statutory [`csr_sec_ctp_default_inter_bucket_corr`] is used
-    /// for `CsrSecCtp` and `0.0` is enforced for `CsrSecNonCtp` (`MAR21.69`).
+    /// for `CsrSecCtp` and `0.0` is enforced for `CsrSecNonCtp` (`MAR21.70`).
     pub custom_inter_bucket_corr: Option<Vec<(u8, u8, f64)>>,
 }
 
@@ -1935,7 +2031,7 @@ pub struct FrtbSecSbmScenarioBreakdown<T: Real = f64> {
     pub total: T,
 }
 
-/// Output report for `MAR21.58–70` Securitization `SbM`.
+/// Output report for `MAR21.58–71` Securitization `SbM`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrtbSecSbmReport<T: Real = f64> {
     pub risk_class: FrtbSecSbmRiskClass,
@@ -1964,14 +2060,39 @@ fn validate_psd_corr(
     })
 }
 
+#[derive(Clone, Copy)]
+enum SecCorrelations<'a> {
+    Matrices {
+        curvature: Option<&'a [Vec<Vec<f64>>]>,
+    },
+    Factors(&'a [Vec<FrtbSecSbmFactorMeta>]),
+}
+
 fn validate_sec_sbm_spec<T: Real>(
     spec: &FrtbSecSbmSpec<T>,
+    correlations: SecCorrelations<'_>,
 ) -> Result<Vec<Vec<f64>>, FrtbSecCtpError> {
     let max_b = spec.risk_class.max_bucket_id();
     let other_b = spec.risk_class.other_bucket_id();
     let mut seen_buckets = BTreeSet::new();
 
-    for b in &spec.buckets {
+    let nb = spec.buckets.len();
+    match correlations {
+        SecCorrelations::Factors(factors) if factors.len() != nb => {
+            return Err(FrtbSecCtpError::DimensionMismatch(
+                "expected one factor list per bucket".into(),
+            ));
+        }
+        SecCorrelations::Matrices {
+            curvature: Some(matrices),
+        } if matrices.len() != nb => {
+            return Err(FrtbSecCtpError::DimensionMismatch(
+                "expected one curvature matrix per bucket".into(),
+            ));
+        }
+        _ => {}
+    }
+    for (index, b) in spec.buckets.iter().enumerate() {
         if b.bucket_id == 0 || b.bucket_id > max_b {
             return Err(FrtbSecCtpError::InvalidBucketId(format!(
                 "{:?} bucket_id must lie in 1..={max_b}, got {}",
@@ -2038,53 +2159,74 @@ fn validate_sec_sbm_spec<T: Real>(
             }
         }
 
-        if b.bucket_id == other_b {
-            if !b.intra_bucket_corr.is_empty() {
-                validate_psd_corr(
-                    &b.intra_bucket_corr,
-                    n,
-                    &format!("bucket {} intra_bucket_corr", b.bucket_id),
-                )?;
+        let other = b.bucket_id == other_b;
+        match correlations {
+            SecCorrelations::Matrices { curvature } => {
+                if !other || !b.intra_bucket_corr.is_empty() {
+                    validate_psd_corr(
+                        &b.intra_bucket_corr,
+                        n,
+                        &format!("bucket {} intra_bucket_corr", b.bucket_id),
+                    )?;
+                }
+                if let Some(matrices) = curvature
+                    && ((!other && has_curv) || !matrices[index].is_empty())
+                {
+                    validate_psd_corr(
+                        &matrices[index],
+                        n,
+                        &format!("bucket {} curvature correlation", b.bucket_id),
+                    )?;
+                }
             }
-            if let Some(ref vc) = b.vega_intra_bucket_corr
-                && !vc.is_empty()
-            {
+            SecCorrelations::Factors(factors) => {
+                if !b.intra_bucket_corr.is_empty() {
+                    return Err(FrtbSecCtpError::InvalidCorrelationMatrix(
+                        "cannot supply both delta correlations and factor metadata".into(),
+                    ));
+                }
+                if factors[index].len() != if other { 0 } else { n } {
+                    return Err(FrtbSecCtpError::DimensionMismatch(format!(
+                        "unexpected number of delta factors in bucket {}",
+                        b.bucket_id
+                    )));
+                }
+                for f in &factors[index] {
+                    if !f.tranche_attachment.is_finite()
+                        || !f.tranche_detachment.is_finite()
+                        || !f.tenor_years.is_finite()
+                    {
+                        return Err(FrtbSecCtpError::NonFiniteInput("non-finite factor".into()));
+                    }
+                    validate_tranche_bounds(f.tranche_attachment, f.tranche_detachment)?;
+                    if f.name_id.trim().is_empty()
+                        || f.curve_id.trim().is_empty()
+                        || !matches!(f.tenor_years, 0.5 | 1.0 | 3.0 | 5.0 | 10.0)
+                    {
+                        return Err(FrtbSecCtpError::InvalidSupervisoryParameter(
+                            "expected non-empty factor identifiers and a MAR21.9–10 tenor".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(vc) = &b.vega_intra_bucket_corr {
+            if !other || !vc.is_empty() {
                 validate_psd_corr(
                     vc,
                     m,
                     &format!("bucket {} vega_intra_bucket_corr", b.bucket_id),
                 )?;
             }
-        } else {
-            if n > 0 {
-                validate_psd_corr(
-                    &b.intra_bucket_corr,
-                    n,
-                    &format!("bucket {} intra_bucket_corr", b.bucket_id),
-                )?;
-            }
-            if let Some(ref vc) = b.vega_intra_bucket_corr {
-                validate_psd_corr(
-                    vc,
-                    m,
-                    &format!("bucket {} vega_intra_bucket_corr", b.bucket_id),
-                )?;
-            } else if m > 1 && m != n {
-                return Err(FrtbSecCtpError::DimensionMismatch(format!(
-                    "bucket {} vega_intra_bucket_corr required when vega len ({m}) != delta len ({n})",
-                    b.bucket_id
-                )));
-            }
+        } else if !other && m > 1 && m != b.intra_bucket_corr.len() {
+            return Err(FrtbSecCtpError::DimensionMismatch(format!(
+                "bucket {} requires a {m}x{m} vega_intra_bucket_corr",
+                b.bucket_id
+            )));
         }
     }
 
-    // Build & validate inter-bucket correlation table over active non-Other buckets.
-    let active_non_other: Vec<u8> = spec
-        .buckets
-        .iter()
-        .filter_map(|b| (b.bucket_id != other_b).then_some(b.bucket_id))
-        .collect();
-    let nb = active_non_other.len();
+    // Keep input order. CTP bucket 16 participates with zero cross-correlations.
     let mut inter_mat = vec![vec![0.0; nb]; nb];
     for (u, row) in inter_mat.iter_mut().enumerate() {
         row[u] = 1.0;
@@ -2095,7 +2237,7 @@ fn validate_sec_sbm_spec<T: Real>(
             for &(l, r, g) in entries {
                 if !g.is_finite() || g.abs() > 1e-12 {
                     return Err(FrtbSecCtpError::InvalidCorrelationMatrix(
-                        "MAR21.69 requires gamma_bc = 0 across all CsrSecNonCtp buckets".into(),
+                        "MAR21.70 requires gamma_bc = 0 across all CsrSecNonCtp buckets".into(),
                     ));
                 }
                 if l == 0 || l > max_b || r == 0 || r > max_b {
@@ -2110,8 +2252,8 @@ fn validate_sec_sbm_spec<T: Real>(
             for u in 0..nb {
                 for v in (u + 1)..nb {
                     let g = csr_sec_ctp_default_inter_bucket_corr(
-                        active_non_other[u],
-                        active_non_other[v],
+                        spec.buckets[u].bucket_id,
+                        spec.buckets[v].bucket_id,
                     );
                     inter_mat[u][v] = g;
                     inter_mat[v][u] = g;
@@ -2152,8 +2294,8 @@ fn validate_sec_sbm_spec<T: Real>(
             }
             for u in 0..nb {
                 for v in (u + 1)..nb {
-                    let bu = active_non_other[u];
-                    let bv = active_non_other[v];
+                    let bu = spec.buckets[u].bucket_id;
+                    let bv = spec.buckets[v].bucket_id;
                     let key = (bu.min(bv), bu.max(bv));
                     let g = pair_map.get(&key).copied().unwrap_or(0.0);
                     inter_mat[u][v] = g;
@@ -2169,222 +2311,206 @@ fn validate_sec_sbm_spec<T: Real>(
     Ok(inter_mat)
 }
 
-#[inline]
-fn safe_sqrt_nonneg<T: Real>(q: T) -> T {
-    if q.val() <= 0.0 { T::zero() } else { q.sqrt() }
-}
-
 fn eval_within_bucket_linear<T: Real>(
     sens: &[T],
     weights: &[f64],
-    corr: &[Vec<f64>],
+    corr: impl Fn(usize, usize) -> f64,
     scale: f64,
+    other: bool,
 ) -> (T, T) {
-    let n = sens.len();
-    if n == 0 {
+    if sens.is_empty() {
         return (T::zero(), T::zero());
     }
-    let ws: Vec<T> = sens.iter().zip(weights).map(|(&s, &rw)| s * rw).collect();
-    let s_b = ws.iter().copied().fold(T::zero(), |a, x| a + x);
-    let mut q = T::zero();
-    for i in 0..n {
-        q += ws[i] * ws[i];
-        for j in (i + 1)..n {
-            let rho = crate::frtb::corr_scen(corr[i][j], scale);
-            q += ws[i] * ws[j] * (2.0 * rho);
-        }
+    let weighted = sens.iter().zip(weights).map(|(&s, &rw)| s * rw);
+    if other {
+        return (weighted.fold(T::zero(), |a, x| a + x.abs()), T::zero());
     }
-    (safe_sqrt_nonneg(q), s_b)
+    let ws: Vec<T> = weighted.collect();
+    let s_b = crate::sa_cva::net_sensitivities(ws.iter().copied());
+    let k = fixed_sbm_root(
+        SbmInputs::Weighted(&ws),
+        SbmReduction::Upper,
+        scale,
+        corr,
+        &mut SbmFlags::default(),
+    );
+    (k, s_b)
+}
+
+fn eval_within_bucket_curvature<T: Real>(
+    b: &FrtbSecSbmBucket<T>,
+    corr: impl Fn(usize, usize) -> f64,
+    scale: f64,
+    other: bool,
+) -> (T, T) {
+    if b.curvature_up_pnl.is_empty() {
+        return (T::zero(), T::zero());
+    }
+    let n = b.delta_sensitivities.len();
+    let mut up = Vec::with_capacity(n);
+    let mut down = Vec::with_capacity(n);
+    for i in 0..n {
+        let change = b.delta_sensitivities[i] * b.curvature_shock_weights[i];
+        up.push(-b.curvature_up_pnl[i] + change);
+        down.push(-b.curvature_down_pnl[i] - change);
+    }
+    let charge = |cvr: &[T]| {
+        if other {
+            cvr.iter().fold(T::zero(), |a, &x| a + x.max_val(T::zero()))
+        } else {
+            fixed_sbm_root(
+                SbmInputs::Curvature(cvr),
+                SbmReduction::Upper,
+                scale,
+                &corr,
+                &mut SbmFlags::default(),
+            )
+        }
+    };
+    let (k, sum) = select_curvature((charge(&up), &up), (charge(&down), &down));
+    (k, if other { T::zero() } else { sum })
 }
 
 fn eval_sec_sbm_scenario<T: Real>(
     spec: &FrtbSecSbmSpec<T>,
     inter_mat: &[Vec<f64>],
+    correlations: SecCorrelations<'_>,
     scale: f64,
-) -> FrtbSecSbmScenarioBreakdown<T> {
-    let other_b = spec.risk_class.other_bucket_id();
+) -> Result<FrtbSecSbmScenarioBreakdown<T>, FrtbSecCtpError> {
+    let mut delta_rows = Vec::new();
+    let mut vega_rows = Vec::new();
+    let mut curv_rows = Vec::new();
+    let mut residual = (T::zero(), T::zero(), T::zero());
 
-    let mut delta_rows: Vec<(T, T)> = Vec::new();
-    let mut vega_rows: Vec<(T, T)> = Vec::new();
-    let mut curv_rows: Vec<(T, T)> = Vec::new();
-
-    let mut delta_other = T::zero();
-    let mut vega_other = T::zero();
-    let mut curv_other = T::zero();
-
-    for b in &spec.buckets {
-        if b.bucket_id == other_b {
-            for (s, &rw) in b.delta_sensitivities.iter().zip(&b.delta_risk_weights) {
-                delta_other += (*s * rw).abs();
+    for (index, b) in spec.buckets.iter().enumerate() {
+        let other = b.bucket_id == spec.risk_class.other_bucket_id();
+        let baseline = |i: usize, j: usize, is_curvature| match correlations {
+            SecCorrelations::Factors(factors) => {
+                let fs = &factors[index];
+                sec_factor_correlation(spec.risk_class, &fs[i], &fs[j], is_curvature)
             }
-            for (s, &rw) in b.vega_sensitivities.iter().zip(&b.vega_risk_weights) {
-                vega_other += (*s * rw).abs();
-            }
-            if !b.curvature_up_pnl.is_empty() {
-                let mut sum_up = T::zero();
-                let mut sum_dn = T::zero();
-                for i in 0..b.delta_sensitivities.len() {
-                    let rw = b.curvature_shock_weights[i];
-                    let u = -b.curvature_up_pnl[i] + b.delta_sensitivities[i] * rw;
-                    let d = -b.curvature_down_pnl[i] - b.delta_sensitivities[i] * rw;
-                    sum_up += u.max_val(T::zero());
-                    sum_dn += d.max_val(T::zero());
-                }
-                curv_other += sum_up.max_val(sum_dn);
-            }
-            continue;
-        }
-
-        // Delta and Vega within-bucket aggregation.
-        let n = b.delta_sensitivities.len();
-        delta_rows.push(eval_within_bucket_linear(
+            SecCorrelations::Matrices {
+                curvature: Some(matrices),
+            } if is_curvature => matrices[index][i][j],
+            SecCorrelations::Matrices { .. } => b.intra_bucket_corr[i][j],
+        };
+        let delta = eval_within_bucket_linear(
             &b.delta_sensitivities,
             &b.delta_risk_weights,
-            &b.intra_bucket_corr,
+            |i, j| baseline(i, j, false),
             scale,
-        ));
+            other,
+        );
         let vega_corr = b
             .vega_intra_bucket_corr
             .as_deref()
             .unwrap_or(&b.intra_bucket_corr);
-        vega_rows.push(eval_within_bucket_linear(
+        let vega = eval_within_bucket_linear(
             &b.vega_sensitivities,
             &b.vega_risk_weights,
-            vega_corr,
+            |i, j| vega_corr[i][j],
             scale,
-        ));
-
-        // Curvature within-bucket aggregation (`MAR21.98-99`).
-        if b.curvature_up_pnl.is_empty() || n == 0 {
-            curv_rows.push((T::zero(), T::zero()));
+            other,
+        );
+        let curvature = eval_within_bucket_curvature(b, |i, j| baseline(i, j, true), scale, other);
+        if other && spec.risk_class == FrtbSecSbmRiskClass::CsrSecNonCtp {
+            residual = (delta.0, vega.0, curvature.0);
         } else {
-            let mut cvr_up = Vec::with_capacity(n);
-            let mut cvr_dn = Vec::with_capacity(n);
-            for i in 0..n {
-                let rw = b.curvature_shock_weights[i];
-                cvr_up.push(-b.curvature_up_pnl[i] + b.delta_sensitivities[i] * rw);
-                cvr_dn.push(-b.curvature_down_pnl[i] - b.delta_sensitivities[i] * rw);
-            }
-            let eval_dir = |xs: &[T]| -> (T, T) {
-                let s_sum = xs.iter().copied().fold(T::zero(), |a, x| a + x);
-                let mut q = T::zero();
-                for i in 0..n {
-                    let pos = xs[i].max_val(T::zero());
-                    q += pos * pos;
-                    for j in (i + 1)..n {
-                        if !(xs[i].val() < 0.0 && xs[j].val() < 0.0) {
-                            let rho = crate::frtb::corr_scen(b.intra_bucket_corr[i][j], scale);
-                            q += xs[i] * xs[j] * (2.0 * rho * rho);
-                        }
-                    }
-                }
-                (safe_sqrt_nonneg(q), s_sum)
-            };
-            let (k_up, s_up) = eval_dir(&cvr_up);
-            let (k_dn, s_dn) = eval_dir(&cvr_dn);
-            let chosen = if k_up.val() > k_dn.val()
-                || (k_up.val() == k_dn.val() && s_up.val() >= s_dn.val())
-            {
-                (k_up, s_up)
-            } else {
-                (k_dn, s_dn)
-            };
-            curv_rows.push(chosen);
+            // MAR21.57 and .61 include K16² before the sign test in MAR21.4(5).
+            delta_rows.push(delta);
+            vega_rows.push(vega);
+            curv_rows.push(curvature);
         }
     }
 
-    let agg_linear = |rows: &[(T, T)]| -> T {
-        if rows.is_empty() {
-            return T::zero();
-        }
-        let nb = rows.len();
-        if spec.risk_class == FrtbSecSbmRiskClass::CsrSecNonCtp {
-            let mut q = T::zero();
-            for &(k_b, _) in rows {
-                q += k_b * k_b;
-            }
-            return safe_sqrt_nonneg(q);
-        }
-        let eval_inter = |cap_s: bool| -> T {
-            let mut q = T::zero();
-            for u in 0..nb {
-                let (k_u, s_u0) = rows[u];
-                q += k_u * k_u;
-                let s_u = if cap_s {
-                    s_u0.max_val(-k_u).min_val(k_u)
-                } else {
-                    s_u0
-                };
-                for v in (u + 1)..nb {
-                    let (k_v, s_v0) = rows[v];
-                    let s_v = if cap_s {
-                        s_v0.max_val(-k_v).min_val(k_v)
-                    } else {
-                        s_v0
-                    };
-                    let gamma = crate::frtb::corr_scen(inter_mat[u][v], scale);
-                    q += s_u * s_v * (2.0 * gamma);
-                }
-            }
-            q
-        };
-        let mut q = eval_inter(false);
-        if q.val() < 0.0 {
-            q = eval_inter(true);
-        }
-        safe_sqrt_nonneg(q)
+    let order = match spec.risk_class {
+        FrtbSecSbmRiskClass::CsrSecCtp => SbmReduction::Upper,
+        FrtbSecSbmRiskClass::CsrSecNonCtp => SbmReduction::Diagonal,
     };
-
-    let agg_curv = |rows: &[(T, T)]| -> T {
-        if rows.is_empty() {
-            return T::zero();
-        }
-        let nb = rows.len();
-        let mut q = T::zero();
-        for u in 0..nb {
-            let (k_u, s_u) = rows[u];
-            q += k_u * k_u;
-            if spec.risk_class == FrtbSecSbmRiskClass::CsrSecCtp {
-                for v in (u + 1)..nb {
-                    let (_, s_v) = rows[v];
-                    if !(s_u.val() < 0.0 && s_v.val() < 0.0) {
-                        let gamma = crate::frtb::corr_scen(inter_mat[u][v], scale);
-                        q += s_u * s_v * (2.0 * gamma * gamma);
-                    }
-                }
-            }
-        }
-        safe_sqrt_nonneg(q)
+    let mut flags = SbmFlags::default();
+    let mut aggregate = |rows: &[(T, T)], curvature| {
+        fixed_sbm_root(
+            SbmInputs::Buckets(rows, curvature),
+            order,
+            scale,
+            |i, j| inter_mat[i][j],
+            &mut flags,
+        )
     };
-
-    let delta = agg_linear(&delta_rows) + delta_other;
-    let vega = agg_linear(&vega_rows) + vega_other;
-    let curvature = agg_curv(&curv_rows) + curv_other;
+    let delta = aggregate(&delta_rows, false) + residual.0;
+    let vega = aggregate(&vega_rows, false) + residual.1;
+    let curvature = aggregate(&curv_rows, true) + residual.2;
+    if flags.negative_after_cap {
+        return Err(FrtbSecCtpError::InvalidCorrelationMatrix(
+            NEGATIVE_CAPPED_SBM.into(),
+        ));
+    }
     let total = delta + vega + curvature;
 
-    FrtbSecSbmScenarioBreakdown {
+    Ok(FrtbSecSbmScenarioBreakdown {
         delta,
         vega,
         curvature,
         total,
-    }
+    })
 }
 
-/// Evaluates the checked Basel III `MAR21.58–70` Securitization `SbM` charge (`CsrSecCtp`
+/// Evaluates the checked Basel III `MAR21.58–71` Securitization `SbM` charge (`CsrSecCtp`
 /// or `CsrSecNonCtp`) across `Low`, `Medium`, and `High` correlation scenarios.
 pub fn try_compute_frtb_sec_sbm<T: Real>(
     spec: &FrtbSecSbmSpec<T>,
 ) -> Result<FrtbSecSbmReport<T>, FrtbSecCtpError> {
-    TapeScope::rollback_on_err(|| try_compute_frtb_sec_sbm_inner(spec))
+    TapeScope::rollback_on_err(|| {
+        try_compute_frtb_sec_sbm_inner(spec, SecCorrelations::Matrices { curvature: None })
+    })
+}
+
+/// Derive MAR21 delta and curvature correlations from factors in bucket
+/// and delta order. Provide an empty list for the Other bucket and leave
+/// all `intra_bucket_corr` matrices empty. Use mapped 0.5, 1, 3, 5 or 10
+/// year tenors. Supply risk weights, parallel curvature P&L and any
+/// multi-factor vega matrix separately.
+///
+/// The MAR21.68 overlap rule can give indefinite matrices. MAR21.4(4)
+/// floors the quadratic form at zero. User-supplied matrices in
+/// [`try_compute_frtb_sec_sbm`] still require positive semidefiniteness.
+pub fn try_compute_frtb_sec_sbm_with_factors<T: Real>(
+    spec: &FrtbSecSbmSpec<T>,
+    factors: &[Vec<FrtbSecSbmFactorMeta>],
+) -> Result<FrtbSecSbmReport<T>, FrtbSecCtpError> {
+    TapeScope::rollback_on_err(|| {
+        try_compute_frtb_sec_sbm_inner(spec, SecCorrelations::Factors(factors))
+    })
+}
+
+/// Compute delta, vega and curvature together using separate curvature
+/// baselines. Supply one unsquared matrix per bucket in the same order as
+/// `spec.buckets`. A bucket without curvature or an `Other` bucket may use
+/// an empty matrix. For CTP parallel shocks MAR21.100 uses name correlations
+/// without the tenor and basis adjustments used by delta. The engine
+/// squares these entries before applying the three correlation scenarios.
+pub fn try_compute_frtb_sec_sbm_with_curvature_correlations<T: Real>(
+    spec: &FrtbSecSbmSpec<T>,
+    curvature_correlations: &[Vec<Vec<f64>>],
+) -> Result<FrtbSecSbmReport<T>, FrtbSecCtpError> {
+    TapeScope::rollback_on_err(|| {
+        try_compute_frtb_sec_sbm_inner(
+            spec,
+            SecCorrelations::Matrices {
+                curvature: Some(curvature_correlations),
+            },
+        )
+    })
 }
 
 fn try_compute_frtb_sec_sbm_inner<T: Real>(
     spec: &FrtbSecSbmSpec<T>,
+    correlations: SecCorrelations<'_>,
 ) -> Result<FrtbSecSbmReport<T>, FrtbSecCtpError> {
-    let inter_mat = validate_sec_sbm_spec(spec)?;
-    let low = eval_sec_sbm_scenario(spec, &inter_mat, 0.75);
-    let medium = eval_sec_sbm_scenario(spec, &inter_mat, 1.0);
-    let high = eval_sec_sbm_scenario(spec, &inter_mat, 1.25);
+    let inter_mat = validate_sec_sbm_spec(spec, correlations)?;
+    let low = eval_sec_sbm_scenario(spec, &inter_mat, correlations, 0.75)?;
+    let medium = eval_sec_sbm_scenario(spec, &inter_mat, correlations, 1.0)?;
+    let high = eval_sec_sbm_scenario(spec, &inter_mat, correlations, 1.25)?;
 
     for sc in [&low, &medium, &high] {
         if !sc.delta.all_lanes_finite()
@@ -2406,6 +2532,9 @@ fn try_compute_frtb_sec_sbm_inner<T: Real>(
         high.total
     };
     let rwa = charge * 12.5;
+    if !rwa.all_lanes_finite() {
+        return Err(FrtbSecCtpError::NonFiniteInput("non-finite SbM RWA".into()));
+    }
 
     Ok(FrtbSecSbmReport {
         risk_class: spec.risk_class,
@@ -2925,6 +3054,9 @@ impl Iv {
 
     #[inline]
     fn sub_nonneg(self, delta: Self) -> Result<Self, FrtbSecCtpError> {
+        if self.hi <= delta.lo {
+            return Ok(Self::zero());
+        }
         Ok(self.sub(delta)?.max_zero())
     }
 
@@ -2941,6 +3073,23 @@ impl Iv {
         let hi = self.hi.sqrt().next_up();
         Self::new(lo, hi)
     }
+}
+
+// Each unordered pair contributes twice. Enclose both the baseline
+// square and the scenario stress before multiplying by the signed product.
+fn iv_curvature_pair(rho: f64, scale: f64) -> Result<Iv, FrtbSecCtpError> {
+    let base = Iv::point(rho)?.square()?;
+    let two = Iv::point(2.0)?;
+    let stressed = if scale < 1.0 {
+        base.mul(two)?
+            .sub(Iv::point(1.0)?)?
+            .max_iv(base.mul(Iv::point(0.75)?)?)
+    } else if scale > 1.0 {
+        base.mul(Iv::point(1.25)?)?.min_iv(Iv::point(1.0)?)
+    } else {
+        base
+    };
+    stressed.mul(two)
 }
 
 /// Exact outward-rounded enclosure of `psi(a, b) * a * b` where `psi(a, b) = 0` iff `a < 0 && b < 0`.
@@ -3056,51 +3205,95 @@ fn enclose_affine_quadratic_form(
     Ok(q_iv)
 }
 
-fn offset_tranche_slices_iv(
-    num_nodes: usize,
-    slice_edges: &[(usize, usize)],
-    long_cap: &mut [Iv],
-    short_cap: &mut [Iv],
-) -> Result<(), FrtbSecCtpError> {
-    // 1. Exact monotone interval subtraction for identical tranches (`max(L - S, 0)`).
-    for e in 0..slice_edges.len() {
-        let l = long_cap[e];
-        let s = short_cap[e];
-        long_cap[e] = l.sub(s)?.max_zero();
-        short_cap[e] = s.sub(l)?.max_zero();
+impl SliceGraph {
+    // A real flow exhausts at least one edge. Account for rounding in the
+    // remaining subtractions on the omitted edge and each affected balance.
+    fn reserve(&self, balance: &mut Iv, limit: f64) {
+        let n = 2. * self.edge_count as f64 + 2.;
+        let error = ((limit.max(balance.hi) * f64::EPSILON) * (2. * n)).next_up();
+        balance.lo = ((balance.lo - limit).next_down() - error)
+            .next_down()
+            .max(0.);
     }
 
-    // 2. Contiguous synthesis along fixed deterministic simple-path order.
-    for span in 1..num_nodes {
-        for u in 0..(num_nodes - span) {
-            let v = u + span;
-            let paths = enumerate_simple_paths(num_nodes, slice_edges, u, v);
-            if paths.len() < 2 {
-                continue;
+    fn reserve_span(&self, u: usize, v: usize, caps: &mut [Iv], limit: f64) -> bool {
+        let mut active = false;
+        for start in u..v {
+            for &(end, edge) in &self.out[start] {
+                if end > v {
+                    break;
+                }
+                self.reserve(&mut caps[edge], limit);
+                active |= caps[edge].lo > 0.;
             }
-            for p_long in &paths {
-                for p_short in &paths {
-                    if p_long.len() == 1 && p_short.len() == 1 {
-                        continue;
+        }
+        active
+    }
+}
+
+impl SlicePath {
+    fn capacity_iv(&self, caps: &[Iv]) -> Iv {
+        self.edges[1..]
+            .iter()
+            .fold(caps[self.edges[0]], |a, &e| a.min_iv(caps[e]))
+    }
+
+    fn consume_iv(&self, caps: &mut [Iv], flow: Iv) -> Result<(usize, f64), FrtbSecCtpError> {
+        let mut least = (self.edges[0], f64::INFINITY);
+        for &e in &self.edges {
+            caps[e] = caps[e].sub_nonneg(flow)?;
+            if caps[e].hi < least.1 {
+                least = (e, caps[e].hi);
+            }
+        }
+        Ok(least)
+    }
+}
+
+fn offset_tranche_slices_iv(
+    graph: &SliceGraph,
+    long: &mut [Iv],
+    short: &mut [Iv],
+) -> Result<(), FrtbSecCtpError> {
+    for (l, s) in long.iter_mut().zip(short.iter_mut()) {
+        (*l, *s) = (l.sub_nonneg(*s)?, s.sub_nonneg(*l)?);
+    }
+    if !long.iter().any(|x| x.hi > 0.) || !short.iter().any(|x| x.hi > 0.) {
+        return Ok(());
+    }
+    let mut omitted = Vec::new();
+    for span in 2..graph.out.len() {
+        for u in 0..graph.out.len() - span {
+            let v = u + span;
+            while let Some((l, s)) = graph.opposing_paths(u, v, long, short, |x| x.hi > 0.) {
+                let flow = l.capacity_iv(long).min_iv(s.capacity_iv(short));
+                let l_min = l.consume_iv(long, flow)?;
+                let s_min = s.consume_iv(short, flow)?;
+                if !l.has_alternative && !s.has_alternative {
+                    break;
+                }
+                if l_min.1 > 0. && s_min.1 > 0. {
+                    // The exhausted edge depends on the lot. Exclude one
+                    // edge on this span and reserve its entire remaining
+                    // capacity for all later paths through it.
+                    let is_long = l_min.1 <= s_min.1;
+                    let (edge, limit) = if is_long { l_min } else { s_min };
+                    omitted.push((is_long, edge, limit));
+                    if is_long {
+                        long[edge] = Iv::zero();
+                    } else {
+                        short[edge] = Iv::zero();
                     }
-                    let mut cap_l = long_cap[p_long[0]];
-                    for &ei in &p_long[1..] {
-                        cap_l = cap_l.min_iv(long_cap[ei]);
-                    }
-                    let mut cap_s = short_cap[p_short[0]];
-                    for &ej in &p_short[1..] {
-                        cap_s = cap_s.min_iv(short_cap[ej]);
-                    }
-                    let flow = cap_l.min_iv(cap_s);
-                    if flow.hi > 0.0 {
-                        for &ei in p_long {
-                            long_cap[ei] = long_cap[ei].sub_nonneg(flow)?;
-                        }
-                        for &ej in p_short {
-                            short_cap[ej] = short_cap[ej].sub_nonneg(flow)?;
-                        }
+                    let active_l = graph.reserve_span(u, v, long, limit);
+                    let active_s = graph.reserve_span(u, v, short, limit);
+                    if !active_l && !active_s {
+                        break;
                     }
                 }
+            }
+            for (is_long, edge, hi) in omitted.drain(..) {
+                let caps = if is_long { &mut *long } else { &mut *short };
+                caps[edge] = Iv { lo: 0., hi };
             }
         }
     }
@@ -3146,7 +3339,7 @@ fn offset_sn_rep_vs_index_iv(
 }
 
 fn offset_full_partition_iv(
-    full_paths: &[Vec<usize>],
+    graph: &SliceGraph,
     tr_rem: &mut [Iv],
     idx_rem: &mut Iv,
     sn_rep: &mut Iv,
@@ -3154,42 +3347,52 @@ fn offset_full_partition_iv(
     sn_by_name: &BTreeMap<String, (f64, Vec<usize>)>,
     has_complete_sn: bool,
 ) -> Result<(), FrtbSecCtpError> {
-    for p in full_paths {
-        let opp = idx_rem.add(*sn_rep)?;
-        if opp.hi <= 0.0 {
+    let end = graph.out.len() - 1;
+    let mut omitted = Vec::new();
+    while idx_rem.hi > 0. || sn_rep.hi > 0. {
+        let Some(path) = graph.first_path(0, end, |e| tr_rem[e].hi > 0.) else {
+            break;
+        };
+        let flow = path.capacity_iv(tr_rem).min_iv(idx_rem.add(*sn_rep)?);
+        let (edge, remaining) = path.consume_iv(tr_rem, flow)?;
+        let use_idx = flow.min_iv(*idx_rem);
+        *idx_rem = idx_rem.sub_nonneg(use_idx)?;
+        let use_sn = flow.sub_nonneg(use_idx)?;
+        if use_sn.hi > 0.0 && has_complete_sn {
+            *sn_rep = sn_rep.sub_nonneg(use_sn)?;
+            for (c, (w, _)) in sn_by_name {
+                let next = sn_rem[c].sub_nonneg(use_sn.scale_scalar(*w)?)?;
+                sn_rem.insert(c.clone(), next);
+            }
+        }
+        if !path.has_alternative {
             break;
         }
-        let mut pcap = tr_rem[p[0]];
-        for &ei in &p[1..] {
-            pcap = pcap.min_iv(tr_rem[ei]);
-        }
-        let flow = pcap.min_iv(opp);
-        if flow.hi > 0.0 {
-            for &ei in p {
-                tr_rem[ei] = tr_rem[ei].sub_nonneg(flow)?;
-            }
-            let use_idx = flow.min_iv(*idx_rem);
-            *idx_rem = idx_rem.sub_nonneg(use_idx)?;
-            let use_sn = flow.sub_nonneg(use_idx)?;
-            if use_sn.hi > 0.0 && has_complete_sn {
-                *sn_rep = sn_rep.sub_nonneg(use_sn)?;
-                for (c, (w, _)) in sn_by_name {
-                    let next = sn_rem[c].sub_nonneg(use_sn.scale_scalar(*w)?)?;
-                    sn_rem.insert(c.clone(), next);
+        if remaining > 0. {
+            let limit = remaining.min(idx_rem.add(*sn_rep)?.hi);
+            graph.reserve(idx_rem, limit);
+            graph.reserve(sn_rep, limit);
+            if has_complete_sn {
+                for x in sn_rem.values_mut() {
+                    graph.reserve(x, limit);
                 }
             }
+            graph.reserve_span(0, end, tr_rem, limit);
+            if remaining > limit {
+                break;
+            }
+            omitted.push((edge, remaining));
+            tr_rem[edge] = Iv::zero();
         }
+    }
+    for (edge, hi) in omitted {
+        tr_rem[edge] = Iv { lo: 0., hi };
     }
     Ok(())
 }
 
-fn scale_share_iv(
-    entry_n: Iv,
-    unit_j: Iv,
-    rem_tot: Iv,
-    init_tot: Iv,
-) -> Result<Iv, FrtbSecCtpError> {
-    if rem_tot.hi <= 0.0 || entry_n.hi <= 0.0 || unit_j.hi <= 0.0 {
+fn scale_share_iv(gross: Iv, rem_tot: Iv, init_tot: Iv) -> Result<Iv, FrtbSecCtpError> {
+    if rem_tot.hi <= 0. || gross.hi <= 0. {
         return Ok(Iv::zero());
     }
     let frac_lo = if rem_tot.lo <= 0.0 || init_tot.hi <= 0.0 {
@@ -3202,7 +3405,7 @@ fn scale_share_iv(
     } else {
         div_up(rem_tot.hi, init_tot.lo)?.clamp(0.0, 1.0)
     };
-    entry_n.mul(Iv::new(frac_lo, frac_hi)?)?.mul(unit_j)
+    gross.mul(Iv::new(frac_lo, frac_hi)?)
 }
 
 /// Outward-rounded `((drc_lo, drc_hi), (sbm_lo, sbm_hi))` interval pair returned by
@@ -3239,12 +3442,12 @@ pub fn enclose_ctp_drc_and_sbm_interval(
             )));
         }
         lot_ivs.push(Iv::new(lo, hi)?);
-        mid_lots.push(0.5 * (lo + hi));
+        mid_lots.push(lo.midpoint(hi));
     }
 
     // Validate full structural consistency by running one primal check at the box midpoint.
     let _ = evaluate_ctp_drc_and_sbm_at_lots(base_drc, base_sbm, hedge_specs, &mid_lots)?;
-    let inter_mat = validate_sec_sbm_spec(base_sbm)?;
+    let inter_mat = validate_sec_sbm_spec(base_sbm, SecCorrelations::Matrices { curvature: None })?;
 
     // ------------------------------------------------------------------------
     // Part A: Outward-Rounded CTP DRC Interval Enclosure
@@ -3261,8 +3464,7 @@ pub fn enclose_ctp_drc_and_sbm_interval(
         is_long: bool,
         rw: Iv,
         eff_notional: Iv,
-        unit_jtd_per_notional: Iv,
-        direct_jtd_if_zero_notional: Iv,
+        gross_jtd: Iv,
         kind: IvCtpKind,
     }
 
@@ -3271,9 +3473,7 @@ pub fn enclose_ctp_drc_and_sbm_interval(
                             scale_iv: Iv,
                             flip_sign: bool|
      -> Result<(), FrtbSecCtpError> {
-        if scale_iv.lo == 0.0 && scale_iv.hi == 0.0 {
-            return Ok(());
-        }
+        // Zero lots retain the same pool breakpoints as the primal.
         let w_mat = pos.maturity_years.clamp(0.25, 1.0);
         let w_iv = Iv::point(w_mat)?;
         match &pos.instrument {
@@ -3292,22 +3492,13 @@ pub fn enclose_ctp_drc_and_sbm_interval(
                     rw_rep.drc_fractional_weight.next_up().min(1.0),
                 )?;
                 let eff_n = scale_iv.mul(Iv::point(*pool_notional)?)?.mul(w_iv)?;
-                let unit_j = if *pool_notional > 0.0 {
-                    Iv::new(
-                        div_dn(*market_value, *pool_notional)?.max(0.0),
-                        div_up(*market_value, *pool_notional)?,
-                    )?
-                } else {
-                    Iv::zero()
-                };
                 entries.push(IvCtpEntry {
                     bucket_id: pos.bucket_id,
                     pool_id: pos.pool_id.clone(),
                     is_long: if flip_sign { !*is_long } else { *is_long },
                     rw: rw_iv,
                     eff_notional: eff_n,
-                    unit_jtd_per_notional: unit_j,
-                    direct_jtd_if_zero_notional: Iv::zero(),
+                    gross_jtd: scale_iv.mul(Iv::point(*market_value)?)?.mul(w_iv)?,
                     kind: IvCtpKind::Tranche {
                         a: *attachment,
                         d: *detachment,
@@ -3316,69 +3507,45 @@ pub fn enclose_ctp_drc_and_sbm_interval(
             }
             FrtbCtpInstrumentKind::UntranchedIndex {
                 is_long,
-                index_notional,
+                index_notional: notional,
                 mtm_pnl,
                 lgd,
                 default_risk_weight,
-            } => {
-                let raw_unit = Iv::point(*index_notional)?
-                    .scale_scalar(*lgd)?
-                    .add(Iv::point(*mtm_pnl)?)?
-                    .max_zero();
-                let eff_n = scale_iv.mul(Iv::point(*index_notional)?)?.mul(w_iv)?;
-                let unit_j = if *index_notional > 0.0 {
-                    Iv::new(
-                        div_dn(raw_unit.lo, *index_notional)?.max(0.0),
-                        div_up(raw_unit.hi, *index_notional)?,
-                    )?
-                } else {
-                    Iv::zero()
-                };
-                entries.push(IvCtpEntry {
-                    bucket_id: pos.bucket_id,
-                    pool_id: pos.pool_id.clone(),
-                    is_long: if flip_sign { !*is_long } else { *is_long },
-                    rw: Iv::point(*default_risk_weight)?,
-                    eff_notional: eff_n,
-                    unit_jtd_per_notional: unit_j,
-                    direct_jtd_if_zero_notional: Iv::zero(),
-                    kind: IvCtpKind::UntranchedIndex,
-                });
             }
-            FrtbCtpInstrumentKind::SingleNameConstituent {
+            | FrtbCtpInstrumentKind::SingleNameConstituent {
                 is_long,
-                constituent_id,
                 notional,
                 mtm_pnl,
                 lgd,
                 default_risk_weight,
-                index_decomposition_weight,
+                ..
             } => {
-                let raw_unit = Iv::point(*notional)?
-                    .scale_scalar(*lgd)?
-                    .add(Iv::point(*mtm_pnl)?)?
-                    .max_zero();
-                let eff_n = scale_iv.mul(Iv::point(*notional)?)?.mul(w_iv)?;
-                let unit_j = if *notional > 0.0 {
-                    Iv::new(
-                        div_dn(raw_unit.lo, *notional)?.max(0.0),
-                        div_up(raw_unit.hi, *notional)?,
-                    )?
+                // Match lot pricing. Rounding scale·N and scale·PnL separately
+                // can change the sign when LGD·N nearly cancels PnL.
+                let face = scale_iv.mul(Iv::point(*notional)?)?;
+                let pnl = scale_iv.mul(Iv::point(*mtm_pnl)?)?;
+                let gross_jtd = face.scale_scalar(*lgd)?.add(pnl)?.max_zero().mul(w_iv)?;
+                let kind = if let FrtbCtpInstrumentKind::SingleNameConstituent {
+                    constituent_id,
+                    index_decomposition_weight,
+                    ..
+                } = &pos.instrument
+                {
+                    IvCtpKind::Constituent {
+                        id: constituent_id.clone(),
+                        weight: *index_decomposition_weight,
+                    }
                 } else {
-                    Iv::zero()
+                    IvCtpKind::UntranchedIndex
                 };
                 entries.push(IvCtpEntry {
                     bucket_id: pos.bucket_id,
                     pool_id: pos.pool_id.clone(),
                     is_long: if flip_sign { !*is_long } else { *is_long },
                     rw: Iv::point(*default_risk_weight)?,
-                    eff_notional: eff_n,
-                    unit_jtd_per_notional: unit_j,
-                    direct_jtd_if_zero_notional: Iv::zero(),
-                    kind: IvCtpKind::Constituent {
-                        id: constituent_id.clone(),
-                        weight: *index_decomposition_weight,
-                    },
+                    eff_notional: face.mul(w_iv)?,
+                    gross_jtd,
+                    kind,
                 });
             }
         }
@@ -3469,8 +3636,7 @@ pub fn enclose_ctp_drc_and_sbm_interval(
         let mut idx_rem_l = idx_init_l.sub(idx_init_s)?.max_zero();
         let mut idx_rem_s = idx_init_s.sub(idx_init_l)?.max_zero();
 
-        let sn_w_sum: f64 = sn_by_name.values().map(|(w, _)| *w).sum();
-        let has_complete_sn = !sn_by_name.is_empty() && (sn_w_sum - 1.0).abs() <= 1e-7;
+        let has_complete_sn = complete_constituents(&sn_by_name);
         let mut sn_rep_l = min_sn_replication_iv(has_complete_sn, &sn_by_name, &sn_rem_l)?;
         let mut sn_rep_s = min_sn_replication_iv(has_complete_sn, &sn_by_name, &sn_rem_s)?;
 
@@ -3478,17 +3644,16 @@ pub fn enclose_ctp_drc_and_sbm_interval(
         offset_sn_rep_vs_index_iv(&mut sn_rep_s, &mut idx_rem_l, &mut sn_rem_s, &sn_by_name)?;
 
         if !tr_indices.is_empty() {
-            let (nodes, slice_edges, pos_slice) =
-                build_slice_graph(tr_indices.iter().map(|&idx| match entries[idx].kind {
-                    IvCtpKind::Tranche { a, d } => (a, d),
-                    _ => unreachable!(),
-                }));
+            let graph = SliceGraph::new(tr_indices.iter().map(|&idx| match entries[idx].kind {
+                IvCtpKind::Tranche { a, d } => (a, d),
+                _ => unreachable!(),
+            }));
 
-            let num_slices = slice_edges.len();
+            let num_slices = graph.edge_count;
             let mut tr_init_l = vec![Iv::zero(); num_slices];
             let mut tr_init_s = vec![Iv::zero(); num_slices];
             for (loc, &idx) in tr_indices.iter().enumerate() {
-                let e = pos_slice[loc];
+                let e = graph.edge_for_position[loc];
                 if entries[idx].is_long {
                     tr_init_l[e] = tr_init_l[e].add(entries[idx].eff_notional)?;
                 } else {
@@ -3498,16 +3663,11 @@ pub fn enclose_ctp_drc_and_sbm_interval(
 
             let mut tr_rem_l = tr_init_l.clone();
             let mut tr_rem_s = tr_init_s.clone();
-            offset_tranche_slices_iv(nodes.len(), &slice_edges, &mut tr_rem_l, &mut tr_rem_s)?;
+            offset_tranche_slices_iv(&graph, &mut tr_rem_l, &mut tr_rem_s)?;
 
-            let covers_01 = nodes.len() >= 2
-                && nodes[0].abs() <= SLICE_ENDPOINT_TOL
-                && (nodes[nodes.len() - 1] - 1.0).abs() <= SLICE_ENDPOINT_TOL;
-            if covers_01 {
-                let full_paths =
-                    enumerate_simple_paths(nodes.len(), &slice_edges, 0, nodes.len() - 1);
+            if graph.full_pool {
                 offset_full_partition_iv(
-                    &full_paths,
+                    &graph,
                     &mut tr_rem_l,
                     &mut idx_rem_s,
                     &mut sn_rep_s,
@@ -3516,7 +3676,7 @@ pub fn enclose_ctp_drc_and_sbm_interval(
                     has_complete_sn,
                 )?;
                 offset_full_partition_iv(
-                    &full_paths,
+                    &graph,
                     &mut tr_rem_s,
                     &mut idx_rem_l,
                     &mut sn_rep_l,
@@ -3528,18 +3688,13 @@ pub fn enclose_ctp_drc_and_sbm_interval(
 
             // Enclose remaining JTD on each tranche entry.
             for (loc, &idx) in tr_indices.iter().enumerate() {
-                let e = pos_slice[loc];
+                let e = graph.edge_for_position[loc];
                 let (rem, init) = if entries[idx].is_long {
                     (tr_rem_l[e], tr_init_l[e])
                 } else {
                     (tr_rem_s[e], tr_init_s[e])
                 };
-                rem_jtd_ivs[idx] = scale_share_iv(
-                    entries[idx].eff_notional,
-                    entries[idx].unit_jtd_per_notional,
-                    rem,
-                    init,
-                )?;
+                rem_jtd_ivs[idx] = scale_share_iv(entries[idx].gross_jtd, rem, init)?;
             }
         }
 
@@ -3549,12 +3704,7 @@ pub fn enclose_ctp_drc_and_sbm_interval(
             } else {
                 (idx_rem_s, idx_init_s)
             };
-            rem_jtd_ivs[idx] = scale_share_iv(
-                entries[idx].eff_notional,
-                entries[idx].unit_jtd_per_notional,
-                rem,
-                init,
-            )?;
+            rem_jtd_ivs[idx] = scale_share_iv(entries[idx].gross_jtd, rem, init)?;
         }
 
         for (cid, (_, c_idxs)) in &sn_by_name {
@@ -3564,13 +3714,7 @@ pub fn enclose_ctp_drc_and_sbm_interval(
                 } else {
                     (sn_rem_s[cid], sn_init_s[cid])
                 };
-                rem_jtd_ivs[idx] = scale_share_iv(
-                    entries[idx].eff_notional,
-                    entries[idx].unit_jtd_per_notional,
-                    rem,
-                    init,
-                )?
-                .add(entries[idx].direct_jtd_if_zero_notional)?;
+                rem_jtd_ivs[idx] = scale_share_iv(entries[idx].gross_jtd, rem, init)?;
             }
         }
     }
@@ -3609,7 +3753,12 @@ pub fn enclose_ctp_drc_and_sbm_interval(
         let hi = if tot_s.lo == 0.0 {
             1.0
         } else {
-            div_up(tot_l.hi, add_dn(tot_l.hi, tot_s.lo)?.max(f64::MIN_POSITIVE))?.clamp(0.0, 1.0)
+            let denom = add_dn(tot_l.hi, tot_s.lo)?;
+            if denom <= 0.0 {
+                1.0
+            } else {
+                div_up(tot_l.hi, denom)?.clamp(0.0, 1.0)
+            }
         };
         Iv::new(lo, hi)?
     };
@@ -3638,6 +3787,109 @@ pub fn enclose_ctp_drc_and_sbm_interval(
     let h_len = hedge_specs.len();
     let other_b = base_sbm.risk_class.other_bucket_id();
 
+    // These amounts are common to all three correlation scenarios.
+    // Keep delta/vega affine in the lots. Curvature first revalues P&L
+    // and delta separately, in pricing order, before applying the shock.
+    struct SbmBox {
+        d_base_ws: Vec<Iv>,
+        d_inc_ws: Vec<Vec<Iv>>,
+        v_base_ws: Vec<Iv>,
+        v_inc_ws: Vec<Vec<Iv>>,
+        u_box: Vec<Iv>,
+        d_box: Vec<Iv>,
+    }
+    let mut boxes = Vec::with_capacity(base_sbm.buckets.len());
+    let mut peak = 0_f64;
+    let weighted = |xs: &[f64], w: &[f64]| {
+        xs.iter()
+            .zip(w)
+            .map(|(&x, &rw)| Iv::point(x)?.scale_scalar(rw))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    for b in &base_sbm.buckets {
+        let d_base_ws = weighted(&b.delta_sensitivities, &b.delta_risk_weights)?;
+        let v_base_ws = weighted(&b.vega_sensitivities, &b.vega_risk_weights)?;
+        let mut d_inc_ws = vec![vec![Iv::zero(); d_base_ws.len()]; h_len];
+        let mut v_inc_ws = vec![vec![Iv::zero(); v_base_ws.len()]; h_len];
+        let points = |xs: &[f64]| {
+            xs.iter()
+                .copied()
+                .map(Iv::point)
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let mut u_box = points(&b.curvature_up_pnl)?;
+        let mut d_box = points(&b.curvature_down_pnl)?;
+        let mut delta = points(&b.delta_sensitivities[..u_box.len()])?;
+        for (h, hedge) in hedge_specs.iter().enumerate() {
+            for ds in hedge
+                .unit_sbm_deltas
+                .iter()
+                .filter(|ds| ds.bucket_id == b.bucket_id)
+            {
+                for (i, &inc) in ds.delta_per_lot.iter().enumerate() {
+                    let dx = Iv::point(inc)?.scale_scalar(b.delta_risk_weights[i])?;
+                    d_inc_ws[h][i] = d_inc_ws[h][i].add(dx)?;
+                }
+                for (i, &inc) in ds.vega_per_lot.iter().enumerate() {
+                    let dx = Iv::point(inc)?.scale_scalar(b.vega_risk_weights[i])?;
+                    v_inc_ws[h][i] = v_inc_ws[h][i].add(dx)?;
+                }
+                for (range, increments) in [
+                    (&mut delta, &ds.delta_per_lot),
+                    (&mut u_box, &ds.curvature_up_pnl_per_lot),
+                    (&mut d_box, &ds.curvature_down_pnl_per_lot),
+                ] {
+                    for (v, &dx) in range.iter_mut().zip(increments) {
+                        *v = v.add(lot_ivs[h].scale_scalar(dx)?)?;
+                    }
+                }
+            }
+            for x in d_inc_ws[h].iter().chain(&v_inc_ws[h]) {
+                peak = peak.max(x.abs().hi * lot_ivs[h].abs().hi);
+            }
+        }
+        for i in 0..u_box.len() {
+            let shock = delta[i].scale_scalar(b.curvature_shock_weights[i])?;
+            u_box[i] = shock.sub(u_box[i])?;
+            d_box[i] = Iv::zero().sub(d_box[i])?.sub(shock)?;
+        }
+        for x in d_base_ws
+            .iter()
+            .chain(&v_base_ws)
+            .chain(&u_box)
+            .chain(&d_box)
+        {
+            peak = peak.max(x.abs().hi);
+        }
+        boxes.push(SbmBox {
+            d_base_ws,
+            d_inc_ws,
+            v_base_ws,
+            v_inc_ws,
+            u_box,
+            d_box,
+        });
+    }
+
+    // Squares may be outside binary64 while the capital itself still fits.
+    let mut unit = 1.;
+    if peak > 0. && !(1e-90..=1e90).contains(&peak) {
+        unit = crate::frtb_sbm_qccp::power_two_scale(peak.min(f64::MAX)).max(f64::MIN_POSITIVE);
+        for b in &mut boxes {
+            for x in b
+                .d_base_ws
+                .iter_mut()
+                .chain(&mut b.v_base_ws)
+                .chain(&mut b.u_box)
+                .chain(&mut b.d_box)
+                .chain(b.d_inc_ws.iter_mut().flatten())
+                .chain(b.v_inc_ws.iter_mut().flatten())
+            {
+                *x = x.scale_scalar(1. / unit)?;
+            }
+        }
+    }
+
     let enclose_sbm_scenario = |scale: f64| -> Result<Iv, FrtbSecCtpError> {
         let mut delta_k_ivs: Vec<Iv> = Vec::new();
         let mut delta_s_base: Vec<Iv> = Vec::new();
@@ -3648,10 +3900,6 @@ pub fn enclose_ctp_drc_and_sbm_interval(
         let mut vega_s_inc: Vec<Vec<Iv>> = vec![Vec::new(); h_len];
 
         let mut curv_rows_iv: Vec<(Iv, Iv)> = Vec::new();
-
-        let mut delta_other_iv = Iv::zero();
-        let mut vega_other_iv = Iv::zero();
-        let mut curv_other_iv = Iv::zero();
 
         let enclose_within_linear = |base_ws: &[Iv],
                                      inc_ws: &[Vec<Iv>],
@@ -3694,76 +3942,23 @@ pub fn enclose_ctp_drc_and_sbm_interval(
             Ok(())
         };
 
-        for b in &base_sbm.buckets {
-            // Collect per-lot increments targeting bucket `b.bucket_id`.
-            let n = b.delta_sensitivities.len();
-            let m = b.vega_sensitivities.len();
-            let has_curv = !b.curvature_up_pnl.is_empty() && n > 0;
-
-            let mut d_base_ws = Vec::with_capacity(n);
-            for i in 0..n {
-                d_base_ws.push(
-                    Iv::point(b.delta_sensitivities[i])?.scale_scalar(b.delta_risk_weights[i])?,
-                );
-            }
-            let mut d_inc_ws = vec![vec![Iv::zero(); n]; h_len];
-
-            let mut v_base_ws = Vec::with_capacity(m);
-            for i in 0..m {
-                v_base_ws.push(
-                    Iv::point(b.vega_sensitivities[i])?.scale_scalar(b.vega_risk_weights[i])?,
-                );
-            }
-            let mut v_inc_ws = vec![vec![Iv::zero(); m]; h_len];
-
-            let mut cu_base = Vec::with_capacity(if has_curv { n } else { 0 });
-            let mut cd_base = Vec::with_capacity(if has_curv { n } else { 0 });
-            if has_curv {
-                for i in 0..n {
-                    let rw = b.curvature_shock_weights[i];
-                    let u = Iv::point(-b.curvature_up_pnl[i])?
-                        .add(Iv::point(b.delta_sensitivities[i])?.scale_scalar(rw)?)?;
-                    let d = Iv::point(-b.curvature_down_pnl[i])?
-                        .sub(Iv::point(b.delta_sensitivities[i])?.scale_scalar(rw)?)?;
-                    cu_base.push(u);
-                    cd_base.push(d);
-                }
-            }
-            let mut cu_inc = vec![vec![Iv::zero(); if has_curv { n } else { 0 }]; h_len];
-            let mut cd_inc = vec![vec![Iv::zero(); if has_curv { n } else { 0 }]; h_len];
-
-            for (h_idx, h) in hedge_specs.iter().enumerate() {
-                for ds in h
-                    .unit_sbm_deltas
-                    .iter()
-                    .filter(|ds| ds.bucket_id == b.bucket_id)
-                {
-                    for (i, &inc) in ds.delta_per_lot.iter().enumerate() {
-                        let w_inc = Iv::point(inc)?.scale_scalar(b.delta_risk_weights[i])?;
-                        d_inc_ws[h_idx][i] = d_inc_ws[h_idx][i].add(w_inc)?;
-                        if has_curv {
-                            let rw = b.curvature_shock_weights[i];
-                            let s_shk = Iv::point(inc)?.scale_scalar(rw)?;
-                            cu_inc[h_idx][i] = cu_inc[h_idx][i].add(s_shk)?;
-                            cd_inc[h_idx][i] = cd_inc[h_idx][i].sub(s_shk)?;
-                        }
-                    }
-                    for (i, &inc) in ds.vega_per_lot.iter().enumerate() {
-                        let w_inc = Iv::point(inc)?.scale_scalar(b.vega_risk_weights[i])?;
-                        v_inc_ws[h_idx][i] = v_inc_ws[h_idx][i].add(w_inc)?;
-                    }
-                    if has_curv {
-                        for (i, &inc) in ds.curvature_up_pnl_per_lot.iter().enumerate() {
-                            cu_inc[h_idx][i] = cu_inc[h_idx][i].sub(Iv::point(inc)?)?;
-                        }
-                        for (i, &inc) in ds.curvature_down_pnl_per_lot.iter().enumerate() {
-                            cd_inc[h_idx][i] = cd_inc[h_idx][i].sub(Iv::point(inc)?)?;
-                        }
-                    }
-                }
-            }
+        for (b, values) in base_sbm.buckets.iter().zip(&boxes) {
+            let SbmBox {
+                d_base_ws,
+                d_inc_ws,
+                v_base_ws,
+                v_inc_ws,
+                u_box,
+                d_box,
+            } = values;
+            let n = d_base_ws.len();
+            let m = v_base_ws.len();
+            let has_curv = !u_box.is_empty();
 
             if b.bucket_id == other_b {
+                let mut delta_other_iv = Iv::zero();
+                let mut vega_other_iv = Iv::zero();
+                let mut curv_other_iv = Iv::zero();
                 for i in 0..n {
                     let mut wi = d_base_ws[i];
                     for h in 0..h_len {
@@ -3781,25 +3976,28 @@ pub fn enclose_ctp_drc_and_sbm_interval(
                 if has_curv {
                     let mut up_sum = Iv::zero();
                     let mut dn_sum = Iv::zero();
-                    for i in 0..n {
-                        let mut ui = cu_base[i];
-                        let mut di = cd_base[i];
-                        for h in 0..h_len {
-                            ui = ui.add(cu_inc[h][i].mul(lot_ivs[h])?)?;
-                            di = di.add(cd_inc[h][i].mul(lot_ivs[h])?)?;
-                        }
-                        up_sum = up_sum.add(ui.max_zero())?;
-                        dn_sum = dn_sum.add(di.max_zero())?;
+                    for (up, down) in u_box.iter().zip(d_box) {
+                        up_sum = up_sum.add(up.max_zero())?;
+                        dn_sum = dn_sum.add(down.max_zero())?;
                     }
-                    curv_other_iv = curv_other_iv.add(up_sum.max_iv(dn_sum))?;
+                    curv_other_iv = up_sum.max_iv(dn_sum);
+                }
+                // Include K16² in each inter-bucket quadratic with no cross terms.
+                delta_k_ivs.push(delta_other_iv);
+                vega_k_ivs.push(vega_other_iv);
+                curv_rows_iv.push((curv_other_iv, Iv::zero()));
+                delta_s_base.push(Iv::zero());
+                vega_s_base.push(Iv::zero());
+                for row in delta_s_inc.iter_mut().chain(&mut vega_s_inc) {
+                    row.push(Iv::zero());
                 }
                 continue;
             }
 
             // Non-Other Delta and Vega within-bucket.
             enclose_within_linear(
-                &d_base_ws,
-                &d_inc_ws,
+                d_base_ws,
+                d_inc_ws,
                 &b.intra_bucket_corr,
                 &mut delta_k_ivs,
                 &mut delta_s_base,
@@ -3810,8 +4008,8 @@ pub fn enclose_ctp_drc_and_sbm_interval(
                 .as_deref()
                 .unwrap_or(&b.intra_bucket_corr);
             enclose_within_linear(
-                &v_base_ws,
-                &v_inc_ws,
+                v_base_ws,
+                v_inc_ws,
                 vega_corr,
                 &mut vega_k_ivs,
                 &mut vega_s_base,
@@ -3822,18 +4020,6 @@ pub fn enclose_ctp_drc_and_sbm_interval(
             if !has_curv {
                 curv_rows_iv.push((Iv::zero(), Iv::zero()));
             } else {
-                let mut u_box = Vec::with_capacity(n);
-                let mut d_box = Vec::with_capacity(n);
-                for i in 0..n {
-                    let mut ui = cu_base[i];
-                    let mut di = cd_base[i];
-                    for h in 0..h_len {
-                        ui = ui.add(cu_inc[h][i].mul(lot_ivs[h])?)?;
-                        di = di.add(cd_inc[h][i].mul(lot_ivs[h])?)?;
-                    }
-                    u_box.push(ui);
-                    d_box.push(di);
-                }
                 let eval_curv_dir = |xs: &[Iv]| -> Result<(Iv, Iv), FrtbSecCtpError> {
                     let mut s_iv = Iv::zero();
                     let mut q_iv = Iv::zero();
@@ -3841,17 +4027,14 @@ pub fn enclose_ctp_drc_and_sbm_interval(
                         s_iv = s_iv.add(xs[i])?;
                         q_iv = q_iv.add(xs[i].max_zero().square()?)?;
                         for j in (i + 1)..n {
-                            let rho = crate::frtb::corr_scen(b.intra_bucket_corr[i][j], scale);
-                            let two_rho2 = mul_up(2.0, mul_up(rho, rho)?)?;
-                            let two_rho2_lo = mul_dn(2.0, mul_dn(rho, rho)?.max(0.0))?.max(0.0);
-                            let c_iv = Iv::new(two_rho2_lo, two_rho2)?;
+                            let c_iv = iv_curvature_pair(b.intra_bucket_corr[i][j], scale)?;
                             q_iv = q_iv.add(c_iv.mul(iv_psi_product(xs[i], xs[j])?)?)?;
                         }
                     }
                     Ok((q_iv.sqrt_nonneg()?, s_iv))
                 };
-                let (ku, su) = eval_curv_dir(&u_box)?;
-                let (kd, sd) = eval_curv_dir(&d_box)?;
+                let (ku, su) = eval_curv_dir(u_box)?;
+                let (kd, sd) = eval_curv_dir(d_box)?;
                 let k_b = ku.max_iv(kd);
                 let s_b = if ku.lo > kd.hi {
                     su
@@ -3924,29 +4107,23 @@ pub fn enclose_ctp_drc_and_sbm_interval(
         for u in 0..nb_c {
             q_curv = q_curv.add(curv_rows_iv[u].0.square()?)?;
             for v in (u + 1)..nb_c {
-                let g = crate::frtb::corr_scen(inter_mat[u][v], scale);
-                let two_g2 = Iv::new(
-                    mul_dn(2.0, mul_dn(g, g)?.max(0.0))?.max(0.0),
-                    mul_up(2.0, mul_up(g, g)?)?,
-                )?;
+                let coeff = iv_curvature_pair(inter_mat[u][v], scale)?;
                 q_curv = q_curv
-                    .add(two_g2.mul(iv_psi_product(curv_rows_iv[u].1, curv_rows_iv[v].1)?)?)?;
+                    .add(coeff.mul(iv_psi_product(curv_rows_iv[u].1, curv_rows_iv[v].1)?)?)?;
             }
         }
         let curv_inter = q_curv.sqrt_nonneg()?;
 
-        delta_inter
-            .add(delta_other_iv)?
-            .add(vega_inter)?
-            .add(vega_other_iv)?
-            .add(curv_inter)?
-            .add(curv_other_iv)
+        delta_inter.add(vega_inter)?.add(curv_inter)
     };
 
     let low_iv = enclose_sbm_scenario(0.75)?;
     let med_iv = enclose_sbm_scenario(1.0)?;
     let high_iv = enclose_sbm_scenario(1.25)?;
-    let sbm_total_iv = low_iv.max_iv(med_iv).max_iv(high_iv).max_zero();
+    let mut sbm_total_iv = low_iv.max_iv(med_iv).max_iv(high_iv).max_zero();
+    if unit != 1. {
+        sbm_total_iv = sbm_total_iv.scale_scalar(unit)?.max_zero();
+    }
 
     Ok((
         (drc_total_iv.lo, drc_total_iv.hi),

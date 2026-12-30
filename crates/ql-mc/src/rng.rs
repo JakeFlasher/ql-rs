@@ -1,5 +1,5 @@
 pub use ql_math::PhiloxRng;
-use ql_math::inv_norm_cdf;
+use ql_math::{inv_norm_cdf, scaled_math::mul_ratio};
 use sobol::params::JoeKuoD6;
 use std::sync::OnceLock;
 
@@ -367,24 +367,32 @@ where
     let n = points_per_scramble.max(1);
     let mut sobol = BurleyOwenSobol::new(dimension, hash_combine_u32(base_seed, 0));
     let mut point = vec![0.0; dimension];
-    sample_estimate((0..m).map(|s| {
+    let mut scrambles = crate::MonteCarloMoments::in_path_order();
+    let mut valid = true;
+    for s in 0..m {
         if s != 0 {
             sobol.seed = hash_combine_u32(base_seed, s);
             for (d, x) in sobol.dim_seeds.iter_mut().enumerate() {
                 *x = hash_combine_u32(sobol.seed, d as u32 + 1);
             }
         }
-        let (mean, _) = sample_estimate((0..n).map(|i| {
+        let mut net = crate::MonteCarloMoments::in_path_order();
+        for i in 0..n {
             sobol.normal_point_at(i, &mut point);
-            integrand(&point)
-        }));
-        mean
-    }))
+            valid &= net.push(integrand(&point)).is_ok();
+        }
+        valid &= scrambles.push_replicate_mean(&net).is_ok();
+    }
+    match scrambles.estimate() {
+        Ok(estimate) if valid => estimate,
+        _ => (f64::NAN, f64::NAN),
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrownianBridge {
     pub times: Vec<f64>,
     terminal_time: f64,
+    narrow_intervals: bool,
     steps: Vec<BridgeNode>,
 }
 
@@ -406,6 +414,7 @@ impl BrownianBridge {
             return Self {
                 times,
                 terminal_time: 0.,
+                narrow_intervals: false,
                 steps: Vec::new(),
             };
         }
@@ -421,15 +430,16 @@ impl BrownianBridge {
             return Err(BridgeError::InvalidGrid);
         }
         let n = times.len();
-        let mut steps = Vec::with_capacity(n - 1);
-        let mut q = std::collections::VecDeque::new();
-        if n > 1 {
-            q.push_back((None, n - 1));
-        }
-        while let Some((left, right)) = q.pop_front() {
+        let mut steps = Vec::new();
+        steps
+            .try_reserve_exact(n - 1)
+            .map_err(|_| BridgeError::InvalidDimension)?;
+        // The steps themselves form the breadth-first queue. Only nonempty
+        // ranges need an entry, and each step consumes one bridge variate.
+        let append = |steps: &mut Vec<BridgeNode>, left: Option<usize>, right: usize| {
             let start = left.map_or(0, |x| x + 1);
             if start >= right {
-                continue;
+                return;
             }
             let mid = start + (right - start - 1) / 2;
             let tl = left.map_or(0., |i| times[i]);
@@ -453,22 +463,33 @@ impl BrownianBridge {
                 wr: a / span,
                 sigma,
             });
-            q.push_back((left, mid));
-            q.push_back((Some(mid), right));
+        };
+        append(&mut steps, None, n - 1);
+        for i in 0..n - 1 {
+            let (left, mid, right) = (steps[i].left, steps[i].mid, steps[i].right);
+            append(&mut steps, left, mid);
+            append(&mut steps, Some(mid), right);
         }
+        // Avoid losing more than a third of the significand when
+        // differencing nearby levels or splitting highly unequal children.
+        let narrow = f64::EPSILON.cbrt();
+        let narrow_intervals = times.windows(2).any(|w| w[1] - w[0] <= narrow * w[1])
+            || steps.iter().any(|s| s.wl.min(s.wr) <= narrow);
         Ok(Self {
             terminal_time: times[n - 1],
+            narrow_intervals,
             times,
             steps,
         })
     }
 
-    // Place physical increments in the provided path workspace. Midpoint times
-    // also bind the precomputed weights against mutation of the legacy public grid.
+    // Normalize only when interval square roots are supplied. Midpoint times
+    // bind the weights against mutation of the legacy public grid.
     pub(crate) fn increments(
         &self,
         normal: impl Fn(usize) -> f64,
         w: &mut [f64],
+        sqrt_dt: Option<&[f64]>,
     ) -> Result<(), crate::BridgeError> {
         use crate::BridgeError;
         let n = self.times.len();
@@ -482,41 +503,103 @@ impl BrownianBridge {
         if n != self.steps.len() + 1 || self.times.last() != Some(&self.terminal_time) {
             return Err(BridgeError::InvalidGrid);
         }
-        w[n - 1] = self.terminal_time.sqrt() * normal(0);
+        let mut levels_finite = false;
+        if !self.narrow_intervals {
+            w[n - 1] = self.terminal_time.sqrt() * normal(0);
+            for (k, s) in self.steps.iter().enumerate() {
+                if self.times[s.mid] != s.time {
+                    return Err(BridgeError::InvalidGrid);
+                }
+                let left = s.left.map_or(0., |i| w[i]);
+                let mean = s.wl * left + s.wr * w[s.right];
+                w[s.mid] = mean + s.sigma * normal(k + 1);
+            }
+            let mut tiny = w[0].abs() < f64::MIN_POSITIVE;
+            for i in (1..n).rev() {
+                w[i] -= w[i - 1];
+                tiny |= w[i].abs() < f64::MIN_POSITIVE;
+            }
+            if let Some(roots) = sqrt_dt {
+                for (v, dt) in w.iter_mut().zip(roots) {
+                    *v /= dt;
+                }
+            }
+            levels_finite = w.iter().all(|v| v.is_finite());
+            if levels_finite && !tiny {
+                return Ok(());
+            }
+        }
+        // Avoid rounding the two parts of a subnormal increment separately.
+        // A structural zero on an ordinary grid needs no second transform.
+        let mut scale = 1.;
+        let normalized = sqrt_dt.is_some();
+        if (0..n).any(|k| {
+            let z = normal(k).abs();
+            z > 0. && z < f64::MIN_POSITIVE / f64::from_bits(1).sqrt()
+        }) {
+            let terminal = if normalized {
+                1.
+            } else {
+                self.terminal_time.sqrt()
+            };
+            let cap = f64::MAX * f64::EPSILON / n as f64;
+            if (0..n).all(|k| normal(k).abs() * terminal < cap) {
+                scale = f64::EPSILON.recip();
+            }
+        } else if levels_finite {
+            return Ok(());
+        }
+        self.split_increments(&normal, w, normalized, scale)?;
+        if w.iter().any(|v| !v.is_finite()) {
+            // A parent increment is a sum of at most n finite terminal
+            // increments. Give that sum enough exponent range before splitting.
+            scale = (n.next_power_of_two() as f64).recip();
+            self.split_increments(&normal, w, normalized, scale)?;
+        }
+        if scale != 1. {
+            for v in w.iter_mut() {
+                *v /= scale;
+            }
+        }
+        if w.iter().any(|v| !v.is_finite()) {
+            return Err(BridgeError::NonFinite);
+        }
+        Ok(())
+    }
+
+    // Split each increment directly. In normalized units, the parent and
+    // bridge shocks rotate with weights sqrt(dt_child / dt_parent).
+    fn split_increments(
+        &self,
+        normal: impl Fn(usize) -> f64,
+        w: &mut [f64],
+        normalized: bool,
+        scale: f64,
+    ) -> Result<(), crate::BridgeError> {
+        let terminal = if normalized {
+            1.
+        } else {
+            self.terminal_time.sqrt()
+        };
+        w[self.times.len() - 1] = (scale * terminal) * normal(0);
         for (k, s) in self.steps.iter().enumerate() {
             if self.times[s.mid] != s.time {
-                return Err(BridgeError::InvalidGrid);
+                return Err(crate::BridgeError::InvalidGrid);
             }
-            let left = s.left.map_or(0., |i| w[i]);
-            let right = w[s.right];
-            let mean = if s.wl.is_normal() && s.wr.is_normal() {
-                s.wl * left + s.wr * right
+            let tl = s.left.map_or(0., |i| self.times[i]);
+            let tr = self.times[s.right];
+            let (a, b, span) = (s.time - tl, tr - s.time, tr - tl);
+            let (u, z) = (w[s.right], normal(k + 1));
+            if normalized {
+                let (a, b, span) = (a.sqrt(), b.sqrt(), span.sqrt());
+                let z = z * scale;
+                w[s.mid] = mul_ratio(u, a, span) + mul_ratio(z, b, span);
+                w[s.right] = mul_ratio(u, b, span) - mul_ratio(z, a, span);
             } else {
-                // A conditional weight may itself underflow while its product
-                // with the terminal state is representable.
-                let tl = s.left.map_or(0., |i| self.times[i]);
-                let tr = self.times[s.right];
-                let span = tr - tl;
-                let weighted = |x: f64, width: f64, weight: f64| {
-                    if weight.is_normal() || x == 0. {
-                        return weight * x;
-                    }
-                    let ratio = x / span;
-                    if ratio.is_normal() {
-                        ratio * width
-                    } else {
-                        (x * width) / span
-                    }
-                };
-                weighted(left, tr - s.time, s.wl) + weighted(right, s.time - tl, s.wr)
-            };
-            w[s.mid] = mean + s.sigma * normal(k + 1);
-        }
-        for i in (1..n).rev() {
-            w[i] -= w[i - 1];
-        }
-        if w[..n].iter().any(|v| !v.is_finite()) {
-            return Err(BridgeError::NonFinite);
+                let noise = (s.sigma * scale) * z;
+                w[s.mid] = mul_ratio(u, a, span) + noise;
+                w[s.right] = mul_ratio(u, b, span) - noise;
+            }
         }
         Ok(())
     }
@@ -533,7 +616,7 @@ impl BrownianBridge {
         if normals.len() < n || out.len() < n || scratch.len() < n {
             return Err(crate::BridgeError::BufferLength);
         }
-        self.increments(|k| normals[k], scratch)?;
+        self.increments(|k| normals[k], &mut scratch[..n], None)?;
         out[..n].copy_from_slice(&scratch[..n]);
         Ok(())
     }

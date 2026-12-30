@@ -1,9 +1,10 @@
 //! Dated tranche amounts use fractions of the original pool, not fractions of
 //! the surviving collateral or of the outstanding tranche.
 use crate::BespokeCopulaError;
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::DatedCashflowError;
 use ql_time::Date;
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 #[derive(Clone, Debug, PartialEq, Error)]
@@ -38,6 +39,21 @@ pub trait TrancheLossLaw<T: Real> {
         attachment: T,
         detachment: T,
     ) -> Result<T, TrancheError>;
+
+    /// Loss and outstanding balance, both in original pool units. A law
+    /// with a directly observable survival tail can supply it here even
+    /// when the reported loss has rounded to the full layer width.
+    fn expected_layer_loss_and_balance(
+        &self,
+        date: Date,
+        attachment: T,
+        detachment: T,
+    ) -> Result<(T, T), TrancheError> {
+        TapeScope::rollback_on_err(|| {
+            let loss = self.expected_layer_loss(date, attachment, detachment)?;
+            Ok((loss, finite((detachment - attachment) - loss)?))
+        })
+    }
 }
 
 /// Realized write-down in original pool units, with the fixing of the final
@@ -57,6 +73,8 @@ pub struct TrancheHistory<T: Real = f64> {
     // Prefix before event i. Retaining the low part matters when querying a
     // residual strike near cumulative losses, not just for reporting the sum.
     prefixes: Vec<LossSum<T>>,
+    // Pool-derived events can retain a recovery smaller than an ulp of LGD.
+    adjustments: BTreeMap<(Date, u32), f64>,
 }
 fn checked_strikes<T: Real>(a: T, d: T) -> Result<(), TrancheError> {
     if a.all_lanes_finite()
@@ -98,6 +116,14 @@ impl<T: Real> LossSum<T> {
             lo: T::zero(),
         }
     }
+    fn add_mark(self, mark: Self) -> Self {
+        let s = self.add(mark.hi);
+        if mark.lo.val() == 0. && !mark.lo.has_nonzero_derivative_lanes() {
+            s
+        } else {
+            s.add(mark.lo)
+        }
+    }
     fn add(self, v: T) -> Self {
         let h = self.hi + v;
         let correction = if self.hi.val().abs() >= v.val().abs() {
@@ -121,19 +147,21 @@ impl<T: Real> LossSum<T> {
         ))
     }
     fn layer(self, a: T, d: T) -> Result<T, TrancheError> {
+        self.layer_and_balance(a, d).map(|p| p.0)
+    }
+    fn layer_and_balance(self, a: T, d: T) -> Result<(T, T), TrancheError> {
+        let width = d - a;
         if a.val() == d.val() {
-            return plus(d - a);
+            return Ok((plus(width)?, T::zero()));
         }
         let excess = (self.hi - a) + self.lo;
         let room = (d - self.hi) - self.lo;
         if excess.val() <= 0. {
-            plus(excess)
-        } else if room.val() == 0. && room.has_nonzero_derivative_lanes() {
-            Err(TrancheError::UndefinedRisk)
+            Ok((plus(excess)?, width))
         } else if room.val() <= 0. {
-            finite(d - a)
+            Ok((finite(width)?, plus(room)?))
         } else {
-            finite(excess)
+            Ok((finite(excess)?, finite(room)?))
         }
     }
 }
@@ -142,40 +170,54 @@ impl<T: Real> TrancheHistory<T> {
     pub fn new(
         as_of: Date,
         pool_notional: T,
-        mut events: Vec<TrancheLossEvent<T>>,
+        events: Vec<TrancheLossEvent<T>>,
     ) -> Result<Self, TrancheError> {
-        if !pool_notional.all_lanes_finite() || pool_notional.val() <= 0. {
-            return Err(TrancheError::Domain);
-        }
-        events.sort_by_key(|e| (e.event, e.order));
-        if events
-            .windows(2)
-            .any(|p| (p[0].event, p[0].order) == (p[1].event, p[1].order))
-        {
-            return Err(TrancheError::Date);
-        }
-        let mut prefixes = Vec::with_capacity(events.len() + 1);
-        let mut sum = LossSum::zero();
-        prefixes.push(sum);
-        for e in &events {
-            if e.event > as_of || e.settlement < e.event {
-                return Err(TrancheError::Date);
-            }
-            if !e.loss.all_lanes_finite() || !(0. ..=1.).contains(&e.loss.val()) {
+        Self::with_adjustments(as_of, pool_notional, events, BTreeMap::new())
+    }
+    fn with_adjustments(
+        as_of: Date,
+        pool_notional: T,
+        mut events: Vec<TrancheLossEvent<T>>,
+        adjustments: BTreeMap<(Date, u32), f64>,
+    ) -> Result<Self, TrancheError> {
+        TapeScope::rollback_on_err(|| {
+            if !pool_notional.all_lanes_finite() || pool_notional.val() <= 0. {
                 return Err(TrancheError::Domain);
             }
-            sum = sum.add(e.loss);
-            let s = sum.value();
-            if !s.all_lanes_finite() || s.val() > 1. {
-                return Err(TrancheError::InconsistentLoss);
+            events.sort_by_key(|e| (e.event, e.order));
+            if events
+                .windows(2)
+                .any(|p| (p[0].event, p[0].order) == (p[1].event, p[1].order))
+            {
+                return Err(TrancheError::Date);
             }
+            let mut prefixes = Vec::with_capacity(events.len() + 1);
+            let mut sum = LossSum::zero();
             prefixes.push(sum);
-        }
-        Ok(Self {
-            as_of,
-            pool_notional,
-            events,
-            prefixes,
+            for e in &events {
+                if e.event > as_of || e.settlement < e.event {
+                    return Err(TrancheError::Date);
+                }
+                if !e.loss.all_lanes_finite() || !(0. ..=1.).contains(&e.loss.val()) {
+                    return Err(TrancheError::Domain);
+                }
+                sum = sum.add(e.loss);
+                if let Some(&v) = adjustments.get(&(e.event, e.order)) {
+                    sum = sum.add(T::from_f64(v));
+                }
+                let s = sum.value();
+                if !s.all_lanes_finite() || s.val() > 1. {
+                    return Err(TrancheError::InconsistentLoss);
+                }
+                prefixes.push(sum);
+            }
+            Ok(Self {
+                as_of,
+                pool_notional,
+                events,
+                prefixes,
+                adjustments,
+            })
         })
     }
     pub fn as_of(&self) -> Date {
@@ -201,19 +243,21 @@ impl<T: Real> TrancheHistory<T> {
     }
     /// Residual strikes to apply to subsequent losses, still in original units.
     pub fn residual_strikes(&self, date: Date, a: T, d: T) -> Result<(T, T), TrancheError> {
-        self.residual_at(self.through(date)?, a, d)
+        TapeScope::rollback_on_err(|| self.residual_at(self.through(date)?, a, d))
     }
     /// Amount of one realized event allocated to the tranche. The increment
     /// is capped against *pre-event* strikes, never obtained by differencing
     /// two already-rounded cumulative tranche losses.
     pub fn event_allocation(&self, i: usize, a: T, d: T) -> Result<T, TrancheError> {
-        let e = self.events.get(i).ok_or(TrancheError::Shape)?;
-        let (lo, hi) = self.residual_at(i, a, d)?;
-        LossSum {
-            hi: e.loss,
-            lo: T::zero(),
-        }
-        .layer(lo, hi)
+        TapeScope::rollback_on_err(|| {
+            let e = self.events.get(i).ok_or(TrancheError::Shape)?;
+            let (lo, hi) = self.residual_at(i, a, d)?;
+            LossSum {
+                hi: e.loss,
+                lo: T::from_f64(*self.adjustments.get(&(e.event, e.order)).unwrap_or(&0.)),
+            }
+            .layer(lo, hi)
+        })
     }
 }
 

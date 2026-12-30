@@ -1,10 +1,13 @@
 //! Constant-correlation Vasicek LHP layers in original pool units.
 use crate::{
     TrancheError as E,
-    cdo::vasicek_lhp_closed_form_base_tranche_loss as equity,
-    lhp_risk::{cut_probit, factor_cut, lhp_quantile_span, log_add, log_panel, log_sf, probit},
+    cdo::vasicek_lhp_closed_form_base_tranche_loss_with_lgd as equity_lgd,
+    lhp_risk::{
+        conditional_log_mean, cut_probit, factor_cut, lhp_quantile_span, log_add, log_excess,
+        log_panel, log_sf, probit,
+    },
 };
-use ql_ad::{Jet2Term, Real, ScaledJetCoeff as Coeff};
+use ql_ad::{Jet2Term, Real, ScaledJetCoeff as Coeff, TapeScope};
 use ql_math::quadrature::gauss_legendre;
 
 type Result<T> = std::result::Result<T, E>;
@@ -39,7 +42,7 @@ pub fn try_gaussian_lhp_expected_tranche_loss<T: Real>(
     attachment: T,
     detachment: T,
 ) -> Result<T> {
-    layer(pd, recovery, rho, attachment, detachment, false, 1.)
+    TapeScope::rollback_on_err(|| layer(pd, recovery, rho, attachment, detachment, false, 1.))
 }
 /// The corresponding fraction of layer face. Positive widths are normalized
 /// directly, including when the raw pool loss would underflow. An empty,
@@ -51,7 +54,7 @@ pub fn try_gaussian_lhp_expected_tranche_loss_fraction<T: Real>(
     attachment: T,
     detachment: T,
 ) -> Result<T> {
-    layer(pd, recovery, rho, attachment, detachment, true, 1.)
+    TapeScope::rollback_on_err(|| layer(pd, recovery, rho, attachment, detachment, true, 1.))
 }
 
 // Keep the monetary scale in the integration and its analytic jet. A
@@ -62,28 +65,56 @@ pub(crate) fn currency<T: Real>(p: T, r: T, rho: T, a: T, d: T, face: T) -> Resu
     }
     let exp = (((face.val().abs().to_bits() >> 52) as i32) - 1023).max(0);
     let scale = f64::from_bits(((exp + 1023) as u64) << 52);
-    let v = layer(p, r, rho, a, d, false, scale)?;
-    // Contract with the original face; a tiny active face lane divided by
-    // the scale could vanish before a product or mixed derivative revives it.
-    Ok(T::lift_jet2_fn(
-        &[v, face],
-        v.val() * (face.val() / scale),
-        |i| Coeff::from_f64(if i == 0 { face.val() } else { v.val() }).scale_exp2(-i64::from(exp)),
-        |i, k| {
-            if i == k {
-                Coeff::ZERO
-            } else {
-                Coeff::from_f64(1.).scale_exp2(-i64::from(exp))
-            }
-        },
-    ))
+    TapeScope::rollback_on_err(|| {
+        let v = layer(p, r, rho, a, d, false, scale)?;
+        // Contract with the original face; a tiny active face lane divided by
+        // the scale could vanish before a product or mixed derivative revives it.
+        let cash = T::lift_jet2_fn(
+            &[v, face],
+            v.val() * (face.val() / scale),
+            |i| {
+                Coeff::from_f64(if i == 0 { face.val() } else { v.val() })
+                    .scale_exp2(-i64::from(exp))
+            },
+            |i, k| {
+                if i == k {
+                    Coeff::ZERO
+                } else {
+                    Coeff::from_f64(1.).scale_exp2(-i64::from(exp))
+                }
+            },
+        );
+        cash.all_lanes_finite().then_some(cash).ok_or(E::Numerical)
+    })
 }
 
 fn layer<T: Real>(p: T, r: T, rho: T, a: T, d: T, fraction: bool, scale: f64) -> Result<T> {
     if !valid(p, r, rho, a, d) {
         return Err(E::Domain);
     }
-    let g = T::one() - r;
+    if a.shares_recorded_node(&d) {
+        return Ok(T::zero());
+    }
+    layer_with_lgd(p, T::one() - r, rho, a, d, fraction, scale)
+}
+
+// An input LGD need not survive a round trip through recovery.
+pub(crate) fn fraction_with_lgd<T: Real>(p: T, g: T, rho: T, a: T, d: T) -> Result<T> {
+    if !valid(p, g, rho, a, d) {
+        return Err(E::Domain);
+    }
+    TapeScope::rollback_on_err(|| layer_with_lgd(p, g, rho, a, d, true, 1.))
+}
+
+fn layer_with_lgd<T: Real>(
+    p: T,
+    g: T,
+    rho: T,
+    a: T,
+    d: T,
+    fraction: bool,
+    scale: f64,
+) -> Result<T> {
     let w = d - a;
     let den = if fraction { w } else { T::from_f64(1. / scale) };
     let checked = |x: T| x.all_lanes_finite().then_some(x).ok_or(E::Numerical);
@@ -131,6 +162,32 @@ fn layer<T: Real>(p: T, r: T, rho: T, a: T, d: T, fraction: bool, scale: f64) ->
         return checked(capped((g - a) * scale)? * p);
     }
     if rho.val() == 0. {
+        // A subnormal pool-unit numerator can round onto either clip.
+        // Normalize the interior value and its derivatives before rounding.
+        if fraction && (w.val() < f64::MIN_POSITIVE || p.val() * g.val() < f64::MIN_POSITIVE) {
+            let wide = Coeff::from_f64;
+            let n = wide(g.val()) * p.val() - wide(a.val());
+            let excess = n - wide(w.val());
+            if n.hi < 0. || excess.hi > 0. {
+                return Ok(if n.hi < 0. { T::zero() } else { T::one() });
+            }
+            if n.hi > 0. && excess.hi < 0. {
+                let inv = wide(1.) / w.val();
+                let q = n * inv;
+                let grad = [inv * p.val(), inv * g.val(), -inv, -inv * q];
+                return checked(T::lift_jet2_fn(
+                    &[g, p, a, w],
+                    q.to_f64(),
+                    |i| grad[i],
+                    |i, j| match (i.min(j), i.max(j)) {
+                        (0, 1) => inv,
+                        (3, 3) => -grad[3] * inv * 2.,
+                        (i, 3) => -grad[i] * inv,
+                        _ => Coeff::ZERO,
+                    },
+                ));
+            }
+        }
         let z = g * (p * scale) - a * scale;
         let value = g.val().mul_add(p.val() * scale, -a.val() * scale);
         return capped((z - z.val()) + value);
@@ -159,7 +216,7 @@ fn layer<T: Real>(p: T, r: T, rho: T, a: T, d: T, fraction: bool, scale: f64) ->
         && (rho.val() > 1e-5 || g.val().mul_add(p.val(), -b.val()).abs() > 1e-4 * g.val())
         && (scale == 1. || p.val().min(b.val() / g.val()) > 1e-80)
     {
-        return checked(equity(p, r, b, rho) * scale);
+        return checked(equity_lgd(p, g, b, rho) * scale);
     }
     let law = Law::new(p.val(), g.val(), rho.val(), a.val(), b.val());
     let la = law.log_average(scale.ln())?;
@@ -171,18 +228,19 @@ fn layer<T: Real>(p: T, r: T, rho: T, a: T, d: T, fraction: bool, scale: f64) ->
     } else {
         lv.exp()
     };
-    if ![p, r, rho, a, d]
+    if ![p, g, rho, a, d]
         .iter()
         .any(Real::has_nonzero_derivative_lanes)
     {
         return checked(T::from_f64(value));
     }
     let j = law.jet();
-    if d.val() < g.val()
-        && (fraction || r.has_nonzero_derivative_lanes())
+    let moving_width = (fraction || g.has_nonzero_derivative_lanes())
         && (a.has_nonzero_derivative_lanes()
             || d.has_nonzero_derivative_lanes()
-            || r.has_nonzero_derivative_lanes())
+            || g.has_nonzero_derivative_lanes());
+    if d.val() < g.val()
+        && (T::derivative_order() > 2 || moving_width)
         && w.val() <= 0.8 * a.val().min(g.val() - d.val())
         && (law.z[1] - law.z[0]).abs() * (1. + law.z[0].abs().max(law.z[1].abs())) <= 6.
         && lhp_quantile_span(law.g, law.lo, law.hi) * (1. + law.b[0].abs().max(law.b[1].abs()))
@@ -192,12 +250,7 @@ fn layer<T: Real>(p: T, r: T, rho: T, a: T, d: T, fraction: bool, scale: f64) ->
     }
     // On a nearly exhausted layer the missing loss, not one minus the
     // rounded occupancy, carries the strike/recovery Greeks.
-    let short = law.z[1] < -2.
-        && (fraction || r.has_nonzero_derivative_lanes())
-        && (a.has_nonzero_derivative_lanes()
-            || d.has_nonzero_derivative_lanes()
-            || r.has_nonzero_derivative_lanes());
-    let sign = if short { -1. } else { 1. };
+    let short = law.z[1] < -2. && (T::derivative_order() > 2 || moving_width);
     let (lv, v0) = if short {
         let l = law.log_factor_mean(scale.ln(), true)? + width.ln() - den.val().ln();
         (l, -l.exp())
@@ -217,29 +270,97 @@ fn layer<T: Real>(p: T, r: T, rho: T, a: T, d: T, fraction: bool, scale: f64) ->
         g,
         den,
     ];
-    let (lg, lw) = (g.val().ln(), den.val().ln());
-    checked(
-        base + T::lift_jet2_fn(
-            &xs,
-            v0,
-            |i| match i {
-                4 => coeff(sign, lv - lg),
-                5 => coeff(-sign, lv - lw),
-                _ => j.grad_short(i, lg - lw, short),
-            },
-            |i, k| {
-                let (i, k) = (i.min(k), i.max(k));
-                match (i, k) {
-                    (4, 4) => Coeff::ZERO,
-                    (4, 5) => coeff(-sign, lv - lg - lw),
-                    (5, 5) => coeff(2. * sign, lv - 2. * lw),
-                    (_, 4) => j.grad_short(i, -lw, short),
-                    (_, 5) => -j.grad_short(i, lg - 2. * lw, short),
-                    _ => j.hess(i, k, lg - lw),
-                }
-            },
-        ),
+    checked(base + lift_layer(xs, &j, short, lv, v0))
+}
+
+// Bivariate normal probability on the strip lo < Y < hi in PD units.
+// Reflect the PD threshold for a shortfall or the strike for a senior tail.
+pub(crate) fn nested_layer<T: Real>(xs: [T; 6], short: bool, value: f64) -> T {
+    let [p, rho, lo, hi, g, den] = xs;
+    let log_scale = g.ln() - den.ln();
+    let senior = !short && (hi.val() == 1. || lo.val() > p.val());
+    let a = ql_math::inv_norm_cdf(p);
+    let s = (T::one() - rho).sqrt();
+    let cap = |k: T| {
+        if k.val() == 0. && !senior || k.val() == 1. && senior {
+            return T::zero();
+        }
+        let b = ql_math::inv_norm_cdf(k);
+        ql_math::scaled_bivariate_normal_cdf(
+            log_scale,
+            if short { -a } else { a },
+            if senior { -b } else { b },
+            if short || senior { -s } else { s },
+            rho.val().sqrt(),
+        )
+    };
+    let strip = if short || senior {
+        cap(lo) - cap(hi)
+    } else {
+        cap(hi) - cap(lo)
+    };
+    T::from_f64(value) + (strip - strip.val())
+}
+
+fn lift_layer<T: Real>(xs: [T; 6], j: &Jet, short: bool, lv: f64, v0: f64) -> T {
+    if T::derivative_order() > 2 {
+        return nested_layer(xs, short, v0);
+    }
+    let sign = if short { -1. } else { 1. };
+    let (lg, lw) = (xs[4].val().ln(), xs[5].val().ln());
+    T::lift_jet2_fn(
+        &xs,
+        v0,
+        |i| match i {
+            4 => coeff(sign, lv - lg),
+            5 => coeff(-sign, lv - lw),
+            _ => j.grad_short(i, lg - lw, short),
+        },
+        |i, k| {
+            let (i, k) = (i.min(k), i.max(k));
+            match (i, k) {
+                (4, 4) => Coeff::ZERO,
+                (4, 5) => coeff(-sign, lv - lg - lw),
+                (5, 5) => coeff(2. * sign, lv - 2. * lw),
+                (_, 4) => j.grad_short(i, -lw, short),
+                (_, 5) => -j.grad_short(i, lg - 2. * lw, short),
+                _ => j.hess(i, k, lg - lw),
+            }
+        },
     )
+}
+
+// Remaining fraction of [0,d]. A nearly exhausted equity tranche still
+// identifies a correlation through this amount when its loss rounds to one.
+pub(crate) fn equity_shortfall_fraction<T: Real>(p: T, g: T, rho: T, d: T) -> Result<T> {
+    TapeScope::rollback_on_err(|| {
+        if !valid(p, g, rho, T::zero(), d) || !(d.val() > 0. && d.val() < g.val()) {
+            return Err(E::Domain);
+        }
+        if p.val() == 0. || p.val() == 1. || rho.val() == 0. || rho.val() == 1. {
+            return Ok(T::one() - fraction_with_lgd(p, g, rho, T::zero(), d)?);
+        }
+        let law = Law::new(p.val(), g.val(), rho.val(), 0., d.val());
+        let lv = law.log_factor_mean(0., true)?;
+        let value = if [p, g, rho, d]
+            .iter()
+            .any(Real::has_nonzero_derivative_lanes)
+        {
+            -lift_layer(
+                [p, rho, T::zero(), d / g, g, d],
+                &law.jet(),
+                true,
+                lv,
+                -lv.exp(),
+            )
+        } else {
+            T::from_f64(lv.exp())
+        };
+        value
+            .all_lanes_finite()
+            .then_some(value)
+            .ok_or(E::Numerical)
+    })
 }
 
 struct Law {
@@ -280,11 +401,11 @@ impl Law {
         // Use the ordinary pair of analytic base caps only if their difference
         // is well conditioned. The senior fallback never subtracts two base PVs.
         if self.p > 1e-120 && w > 1e-7 * self.g && (self.lo == 0. || self.r > 1e-8) {
-            let h = equity(self.p, 1. - self.g, self.hi, self.r);
+            let h = equity_lgd(self.p, self.g, self.hi, self.r);
             let l = if self.lo == 0. {
                 0.
             } else {
-                equity(self.p, 1. - self.g, self.lo, self.r)
+                equity_lgd(self.p, self.g, self.lo, self.r)
             };
             if h - l > 0.05 * h && h - l <= w && (h - l).is_normal() {
                 return Ok(((h - l) / w).ln());
@@ -326,6 +447,14 @@ impl Law {
         } else {
             (self.z[0], self.z[1], self.a)
         };
+        if self.s < 1e-3 {
+            let b = if short {
+                [-self.b[1], -self.b[0]]
+            } else {
+                self.b
+            };
+            return conditional_log_mean(b, a, self.v, self.s, f64::NEG_INFINITY, 0.);
+        }
         let mut logsum = log_sf(zd);
         let limit = (2. * (756. + out_scale)).sqrt();
         let l = za.max(-limit);
@@ -382,7 +511,12 @@ impl Law {
         } else {
             self.g.mul_add(u.norm_cdf(), -lo)
         };
-        (q / width).clamp(0., 1.).ln()
+        // Preserve the ramp before division. Rounding a subnormal
+        // numerator first would introduce jumps inside a smooth panel.
+        if q < f64::MIN_POSITIVE {
+            return (log_excess(u, self.g, lo, upper) - width.ln()).min(0.);
+        }
+        (q / width).min(1.).ln()
     }
     // Work in strip-center/half-width coordinates when moving strikes would
     // subtract nearly equal tails. Write Q=∫₀¹ [F(m+hx)+F(m−hx)]/2 dx,
@@ -403,6 +537,32 @@ impl Law {
         let h = width / (g * 2.);
         let scale = if fraction { 0. } else { w.ln() + out_scale };
         let (la, value) = prices;
+        if T::derivative_order() > 2 {
+            // Integrate the tail probability directly across the narrow layer.
+            // Keep the compensated factor cut when the strikes are adjacent.
+            let alpha = ql_math::inv_norm_cdf(p);
+            let v = rho.sqrt();
+            let s = (T::one() - rho).sqrt();
+            let rule = gauss_legendre(16);
+            let mut mean = T::zero();
+            for (&x, &weight) in rule.nodes().iter().zip(rule.weights()) {
+                let b = if m.val() < 0.5 {
+                    ql_math::inv_norm_cdf(m + h * x)
+                } else {
+                    -ql_math::inv_norm_cdf((g - d) / g + h * (1. - x))
+                };
+                let z = factor_cut(self.p, self.a, self.g, self.r, self.lo, 0.5 * (1. + x) * w);
+                let gap = s * b - alpha;
+                let cut = ((gap - gap.val()) + z * self.v) / v;
+                mean += (-cut).norm_cdf() * (0.5 * weight);
+            }
+            let active = if fraction {
+                mean
+            } else {
+                mean * width * out_scale.exp()
+            };
+            return T::from_f64(value) + (active - active.val());
+        }
         let inp = [p, rho, m, h, if fraction { T::one() } else { width }];
         let lg = self.g.ln() - w.ln();
         let mut terms = Vec::with_capacity(17);

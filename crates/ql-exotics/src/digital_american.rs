@@ -6,8 +6,11 @@
 //! (`KnockInAtHit`) and deferred-to-expiry (`KnockInAtExpiry`, `KnockOutAtExpiry`)
 //! settlement conventions, generic over `T: Real` (`f64`, `Dual`, `Dual2`, `TapeVar`).
 
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
 use ql_instruments::OptionType;
+use ql_math::scaled_math::{log_ratio, scaled_ln, scaled_ln_1p};
+use ql_vol::lookback::reflection::discounted_probability as reflection;
+pub(crate) use ql_vol::lookback::reflection::{exp_power_times_norm_cdf, log_norm_cdf_real};
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -50,42 +53,31 @@ pub struct DigitalAmericanSpec<T: Real = f64> {
     pub expiry: T,
 }
 
-/// Evaluates $\ln \Phi(z)$ smoothly in `T: Real` without underflow for $z \ll 0$.
-#[inline]
-pub(crate) fn log_norm_cdf_real<T: Real>(z: T) -> T {
-    if z.val() > -25.0 {
-        z.norm_cdf().ln()
-    } else {
-        // Asymptotic Mills-ratio expansion:
-        // Phi(z) = phi(z) / (-z) * (1 - u + 3 u^2 - 15 u^3 + 105 u^4 - 945 u^5
-        //                           + 10395 u^6 - 135135 u^7 + 2027025 u^8), u = 1 / z^2.
-        let u = T::one() / (z * z);
-        let poly = T::one()
-            - u * (T::from_f64(3.0)
-                - u * (T::from_f64(15.0)
-                    - u * (T::from_f64(105.0)
-                        - u * (T::from_f64(945.0)
-                            - u * (T::from_f64(10_395.0)
-                                - u * (T::from_f64(135_135.0) - u * 2_027_025.0))))));
-        let series_m1 = -u * poly;
-        -z * z * 0.5 - (-z).ln() - 0.5 * std::f64::consts::TAU.ln() + series_m1.ln_1p()
-    }
-}
-
-/// Evaluates $\exp(\text{log\_power}) \cdot \Phi(z)$ in `T: Real` without intermediate
-/// overflow/underflow `inf * 0 = NaN` at small volatility or large carry.
-#[inline]
-pub(crate) fn exp_power_times_norm_cdf<T: Real>(log_power: T, z: T) -> T {
-    if log_power.val().abs() < 200.0 && z.val() > -25.0 {
-        log_power.exp() * z.norm_cdf()
-    } else {
-        let total_log = log_power + log_norm_cdf_real(z);
-        if total_log.val() < -745.0 {
-            T::zero()
+pub(crate) fn touch_probability<T: Real>(
+    spot: T,
+    strike: T,
+    vol: T,
+    expiry: T,
+    carry: T,
+    option_type: OptionType,
+    hit: bool,
+) -> T {
+    price_analytic_digital_american(&DigitalAmericanSpec {
+        option_type,
+        spot,
+        strike,
+        vol,
+        expiry,
+        rate: T::zero(),
+        div_yield: -carry,
+        payoff: DigitalPayoffKind::CashOrNothing(T::one()),
+        variant: if hit {
+            DigitalAmericanVariant::KnockInAtExpiry
         } else {
-            total_log.exp()
-        }
-    }
+            DigitalAmericanVariant::KnockOutAtExpiry
+        },
+    })
+    .unwrap_or_else(|_| T::from_f64(f64::NAN))
 }
 
 /// Evaluates $\exp(\text{log\_power}) \cdot (\Phi(a) - \Phi(b))$ in `T: Real` without
@@ -97,6 +89,60 @@ pub(crate) fn exp_power_times_norm_cdf_diff<T: Real>(log_power: T, a: T, b: T) -
     } else {
         exp_power_times_norm_cdf(log_power, a) - exp_power_times_norm_cdf(log_power, b)
     }
+}
+
+// The forward can be within a few ulps of the wall, many standard
+// deviations away at very low volatility. Keep the low part of both log
+// moneyness and carry before dividing by the deviation.
+pub(crate) fn barrier_log_gap<T: Real>(
+    spot: T,
+    strike: T,
+    rate: T,
+    dividend: T,
+    expiry: T,
+    wall: T,
+) -> T {
+    let gap = (rate - dividend) * expiry - wall;
+    if gap.val().abs() >= 0.5 * wall.val().abs() {
+        return gap;
+    }
+    let w = ScaledJetCoeff::from_f64;
+    let (h, s) = (w(strike.val()), w(spot.val()));
+    let ell = if (strike.val() - spot.val()).abs() <= 0.5 * spot.val() {
+        scaled_ln_1p((h - s) / s)
+    } else {
+        scaled_ln(h / s)
+    };
+    let growth = (w(rate.val()) - w(dividend.val())) * expiry.val();
+    (gap - gap.val()) + (growth - ell).to_f64()
+}
+
+// Delay taking the exponential in the tails. A unit payoff can round
+// to zero while a larger payment still has a representable value.
+fn payment_scale<T: Real>(payment: T, tail: bool) -> (T, T) {
+    if tail && payment.val() != 0. {
+        (T::from_f64(payment.val().signum()), payment.abs().ln())
+    } else {
+        (payment, T::zero())
+    }
+}
+
+// A discounted payment can remain representable after the unit discount
+// factor has rounded to zero or infinity. Keep the cash and its seeds live.
+pub(crate) fn discounted_cash<T: Real>(amount: T, exponent: T) -> T {
+    let v = exponent.val();
+    if v.abs() <= 700. {
+        return amount * exponent.exp();
+    }
+    let scale = ql_math::scaled_math::scaled_exp(ScaledJetCoeff::from_f64(v));
+    if scale.is_zero() {
+        return T::zero();
+    }
+    if scale.hi.is_infinite() && amount.val() == 0. {
+        let w = |live| if live { scale } else { ScaledJetCoeff::ZERO };
+        return T::lift_jet2_fn(&[amount, exponent], 0., |i| w(i == 0), |i, j| w(i != j));
+    }
+    T::sum_products(&[(scale, [amount, (exponent - v).exp()])])
 }
 
 /// Prices an American digital (cash-or-nothing or asset-or-nothing) option using
@@ -154,262 +200,47 @@ pub fn price_analytic_digital_american<T: Real>(
             spec.spot.val() <= spec.strike.val()
         };
 
+        let at_expiry = || match spec.payoff {
+            DigitalPayoffKind::CashOrNothing(cash) => {
+                discounted_cash(cash, -spec.rate * spec.expiry)
+            }
+            DigitalPayoffKind::AssetOrNothing => {
+                discounted_cash(spec.spot, -spec.div_yield * spec.expiry)
+            }
+        };
+        let at_hit = || match spec.payoff {
+            DigitalPayoffKind::CashOrNothing(cash) => cash,
+            DigitalPayoffKind::AssetOrNothing if already_triggered => spec.spot,
+            DigitalPayoffKind::AssetOrNothing => spec.strike,
+        };
+        use DigitalAmericanVariant::*;
+        let log_wall = || log_ratio(spec.strike, spec.spot);
         let out = if already_triggered {
             match spec.variant {
-                DigitalAmericanVariant::KnockInAtHit => match spec.payoff {
-                    DigitalPayoffKind::CashOrNothing(cash) => cash,
-                    DigitalPayoffKind::AssetOrNothing => spec.spot,
-                },
-                DigitalAmericanVariant::KnockInAtExpiry => match spec.payoff {
-                    DigitalPayoffKind::CashOrNothing(cash) => {
-                        cash * (-spec.rate * spec.expiry).exp()
-                    }
-                    DigitalPayoffKind::AssetOrNothing => {
-                        spec.spot * (-spec.div_yield * spec.expiry).exp()
-                    }
-                },
-                DigitalAmericanVariant::KnockOutAtExpiry => T::zero(),
+                KnockInAtHit => at_hit(),
+                KnockInAtExpiry => at_expiry(),
+                KnockOutAtExpiry => T::zero(),
+            }
+        } else if spec.vol.val() == 0. || spec.expiry.val() == 0. {
+            // Deterministic and monotone. An untouched initial spot with a
+            // subsequent hit necessarily has nonzero carry.
+            let carry = spec.rate - spec.div_yield;
+            let forward = spec.spot * (carry * spec.expiry).exp();
+            let hits = if is_call {
+                forward.val() >= spec.strike.val()
+            } else {
+                forward.val() <= spec.strike.val()
+            };
+            match spec.variant {
+                KnockInAtHit if hits => {
+                    discounted_cash(at_hit(), -spec.rate * (log_wall() / carry))
+                }
+                KnockInAtExpiry if hits => at_expiry(),
+                KnockOutAtExpiry if !hits => at_expiry(),
+                _ => T::zero(),
             }
         } else {
-            let variance = spec.vol * spec.vol * spec.expiry;
-            if variance.val() < f64::EPSILON {
-                // Deterministic limit: S(t) = S_0 * exp((r - q) * t) on [0, T].
-                if spec.expiry.val() == 0.0 {
-                    match spec.variant {
-                        DigitalAmericanVariant::KnockInAtHit
-                        | DigitalAmericanVariant::KnockInAtExpiry => T::zero(),
-                        DigitalAmericanVariant::KnockOutAtExpiry => match spec.payoff {
-                            DigitalPayoffKind::CashOrNothing(cash) => cash,
-                            DigitalPayoffKind::AssetOrNothing => spec.spot,
-                        },
-                    }
-                } else {
-                    let b = spec.rate - spec.div_yield;
-                    let forward = spec.spot * (b * spec.expiry).exp();
-                    let hits = if is_call {
-                        forward.val() >= spec.strike.val()
-                    } else {
-                        forward.val() <= spec.strike.val()
-                    };
-                    match spec.variant {
-                        DigitalAmericanVariant::KnockInAtHit => {
-                            if !hits {
-                                T::zero()
-                            } else {
-                                let hit_time = if b.val().abs() > f64::EPSILON {
-                                    (spec.strike / spec.spot).ln() / b
-                                } else {
-                                    T::zero()
-                                };
-                                let hit_payoff = match spec.payoff {
-                                    DigitalPayoffKind::CashOrNothing(cash) => cash,
-                                    DigitalPayoffKind::AssetOrNothing => spec.strike,
-                                };
-                                hit_payoff * (-spec.rate * hit_time).exp()
-                            }
-                        }
-                        DigitalAmericanVariant::KnockInAtExpiry => {
-                            if !hits {
-                                T::zero()
-                            } else {
-                                match spec.payoff {
-                                    DigitalPayoffKind::CashOrNothing(cash) => {
-                                        cash * (-spec.rate * spec.expiry).exp()
-                                    }
-                                    DigitalPayoffKind::AssetOrNothing => {
-                                        spec.spot * (-spec.div_yield * spec.expiry).exp()
-                                    }
-                                }
-                            }
-                        }
-                        DigitalAmericanVariant::KnockOutAtExpiry => {
-                            if hits {
-                                T::zero()
-                            } else {
-                                match spec.payoff {
-                                    DigitalPayoffKind::CashOrNothing(cash) => {
-                                        cash * (-spec.rate * spec.expiry).exp()
-                                    }
-                                    DigitalPayoffKind::AssetOrNothing => {
-                                        spec.spot * (-spec.div_yield * spec.expiry).exp()
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                let std = variance.sqrt();
-                let log_h_s = (spec.strike / spec.spot).ln();
-
-                match spec.variant {
-                    DigitalAmericanVariant::KnockInAtHit => {
-                        let b_t = (spec.rate - spec.div_yield) * spec.expiry;
-                        let r_t = spec.rate * spec.expiry;
-                        let mu = b_t / variance - 0.5;
-                        let two_r_over_var = (r_t * 2.0) / variance;
-                        let rad = mu * mu + two_r_over_var;
-                        let sign = if is_call { -1.0 } else { 1.0 };
-                        let k_pay = match spec.payoff {
-                            DigitalPayoffKind::CashOrNothing(cash) => cash,
-                            DigitalPayoffKind::AssetOrNothing => spec.strike,
-                        };
-                        let hit_df = if rad.val().abs() * (log_h_s.val().powi(2) + variance.val())
-                            < 1e-3
-                        {
-                            // Smooth even entire series in rad = lambda^2 around rad = 0,
-                            // removing the spurious rad.sqrt() Dual2 singularity as rad -> 0+.
-                            let s0 = (log_h_s / std) * sign;
-                            let s1 = std * sign;
-                            let mu_ell = mu * log_h_s;
-                            if mu_ell.val().abs() < 200.0 && s0.val() > -25.0 {
-                                let mut even = s0.norm_cdf();
-                                let mut source = s1 * s0.norm_pdf();
-                                let mut sum = even;
-                                for m in 0..8 {
-                                    let odd = (log_h_s * even + source) / (2 * m + 1) as f64;
-                                    even = log_h_s * odd * rad / (2 * m + 2) as f64;
-                                    source = -(source * variance * rad) / (2 * m + 2) as f64;
-                                    sum += even;
-                                }
-                                mu_ell.exp() * sum * 2.0
-                            } else {
-                                let log_phi = -s0 * s0 * 0.5 - 0.5 * std::f64::consts::TAU.ln();
-                                let log_pref = mu_ell + log_phi;
-                                if log_pref.val() < -745.0 {
-                                    T::zero()
-                                } else {
-                                    let mut even = (log_norm_cdf_real(s0) - log_phi).exp();
-                                    let mut source = s1;
-                                    let mut sum = even;
-                                    for m in 0..8 {
-                                        let odd = (log_h_s * even + source) / (2 * m + 1) as f64;
-                                        even = log_h_s * odd * rad / (2 * m + 2) as f64;
-                                        source = -(source * variance * rad) / (2 * m + 2) as f64;
-                                        sum += even;
-                                    }
-                                    log_pref.exp() * sum * 2.0
-                                }
-                            }
-                        } else if rad.val() < 0.0 {
-                            // Finite-horizon discounted inverse-Gaussian first-passage density
-                            // on (0, T] under y = a / sqrt(u) = a + t, t in [0, L].
-                            const GL12_X: [f64; 6] = [
-                                0.125_233_408_511_468_9,
-                                0.367_831_498_998_180_2,
-                                0.587_317_954_286_617_4,
-                                0.769_902_674_194_304_7,
-                                0.904_117_256_370_474_9,
-                                0.981_560_634_246_719_2,
-                            ];
-                            const GL12_W: [f64; 6] = [
-                                0.249_147_045_813_402_8,
-                                0.233_492_536_538_354_8,
-                                0.203_167_426_723_065_9,
-                                0.160_078_328_543_346_2,
-                                0.106_939_325_995_318_4,
-                                0.047_175_336_386_511_8,
-                            ];
-                            let a = -(log_h_s * sign) / std;
-                            let kap = -(variance * rad) * 0.5;
-                            let a_val = a.val().max(0.0);
-                            let kap_val = kap.val().max(0.0);
-                            let tail_len = (a_val * a_val + 90.0).sqrt() - a_val;
-                            let h0 = (a_val / (1.0 + 2.0 * kap_val))
-                                .min(1.0 / (1.0 + a_val))
-                                .max(1e-12 * tail_len)
-                                .min(tail_len / 16.0);
-                            let panels = 16usize;
-                            let ratio = (tail_len / h0).powf(1.0 / (panels - 1) as f64);
-                            let mu_ell = mu * log_h_s;
-                            let mut acc = T::zero();
-                            let mut left = 0.0;
-                            for p_idx in 0..panels {
-                                let right = if p_idx + 1 == panels {
-                                    tail_len
-                                } else if p_idx == 0 {
-                                    h0
-                                } else {
-                                    h0 * ratio.powi(p_idx as i32)
-                                };
-                                let mid = 0.5 * (left + right);
-                                let half = 0.5 * (right - left);
-                                for k in 0..6 {
-                                    for sg in [-1.0, 1.0] {
-                                        let t = mid + sg * half * GL12_X[k];
-                                        let y = a + T::from_f64(t);
-                                        let s = a / y;
-                                        let arg = mu_ell - y * y * 0.5 + kap * (s * s);
-                                        if arg.val() > -740.0 {
-                                            acc += arg.exp() * (half * GL12_W[k]);
-                                        }
-                                    }
-                                }
-                                left = right;
-                            }
-                            acc * (2.0 / std::f64::consts::TAU.sqrt())
-                        } else {
-                            let lambda = rad.sqrt();
-                            // Rationalize mu +- lambda to avoid catastrophic cancellation at low volatility.
-                            let (mu_plus_lambda, mu_minus_lambda) = if mu.val() >= 0.0 {
-                                let mpl = mu + lambda;
-                                let mml = if mpl.val().abs() > 1e-15 {
-                                    -two_r_over_var / mpl
-                                } else {
-                                    mu - lambda
-                                };
-                                (mpl, mml)
-                            } else {
-                                let mml = mu - lambda;
-                                let mpl = if mml.val().abs() > 1e-15 {
-                                    -two_r_over_var / mml
-                                } else {
-                                    mu + lambda
-                                };
-                                (mpl, mml)
-                            };
-
-                            let d1 = log_h_s / std + lambda * std;
-                            let d2 = log_h_s / std - lambda * std;
-
-                            let term1 =
-                                exp_power_times_norm_cdf(mu_plus_lambda * log_h_s, d1 * sign);
-                            let term2 =
-                                exp_power_times_norm_cdf(mu_minus_lambda * log_h_s, d2 * sign);
-                            term1 + term2
-                        };
-                        k_pay * hit_df
-                    }
-                    DigitalAmericanVariant::KnockInAtExpiry
-                    | DigitalAmericanVariant::KnockOutAtExpiry => {
-                        let knock_in = spec.variant == DigitalAmericanVariant::KnockInAtExpiry;
-                        let dr = (-spec.rate * spec.expiry).exp();
-                        let dq = (-spec.div_yield * spec.expiry).exp();
-                        let mu_base = (spec.rate - spec.div_yield) * spec.expiry / variance - 0.5;
-                        let (disc_payoff, mu) = match spec.payoff {
-                            DigitalPayoffKind::CashOrNothing(cash) => (cash * dr, mu_base),
-                            DigitalPayoffKind::AssetOrNothing => (spec.spot * dq, mu_base + 1.0),
-                        };
-                        let (eta, phi) = match (is_call, knock_in) {
-                            (true, true) => (-1.0, 1.0),
-                            (true, false) => (-1.0, -1.0),
-                            (false, true) => (1.0, -1.0),
-                            (false, false) => (1.0, 1.0),
-                        };
-                        let log_s_h = -log_h_s;
-                        let d1 = (log_s_h / std + mu * std) * phi;
-                        let d2 = (log_h_s / std + mu * std) * eta;
-                        let term1 = d1.norm_cdf();
-                        let term2 = exp_power_times_norm_cdf(mu * 2.0 * log_h_s, d2);
-                        let prob = if knock_in {
-                            term1 + term2
-                        } else {
-                            (term1 - term2).max_val(T::zero())
-                        };
-                        disc_payoff * prob
-                    }
-                }
-            }
+            live_touch(spec, spec.vol * spec.expiry.sqrt())
         };
         if !out.all_lanes_finite() {
             return Err(DigitalAmericanError::InvalidInput(
@@ -418,4 +249,296 @@ pub fn price_analytic_digital_american<T: Real>(
         }
         Ok(out)
     })
+}
+
+// Live, unbreached boundary with positive diffusion. The dated binary
+// engines also use this kernel for signed cash and at-hit asset payouts.
+pub(crate) fn live_touch<T: Real>(spec: &DigitalAmericanSpec<T>, sd: T) -> T {
+    live_touch_shifted(spec, sd, 0.)
+}
+
+// Keep a monitoring shift separate from the contractual level. The shifted
+// wall can round back to the original level even with a material shift in σ units.
+pub(crate) fn live_touch_shifted<T: Real>(
+    spec: &DigitalAmericanSpec<T>,
+    sd: T,
+    shift_per_sd: f64,
+) -> T {
+    use DigitalAmericanVariant::*;
+    // Standardized log distance and drift toward the wall. Under
+    // the share measure the log drift increases by one variance.
+    let sign = if spec.option_type.is_call() { 1. } else { -1. };
+
+    let wall = log_ratio(spec.strike, spec.spot);
+    if !(sd.val() * sd.val()).is_finite()
+        && (spec.rate.val().abs() / spec.vol.val() + spec.div_yield.val().abs() / spec.vol.val())
+            / spec.vol.val()
+            <= 0.0625
+    {
+        return saturated_touch(spec, wall, shift_per_sd);
+    }
+    let log_shift = if shift_per_sd == 0. {
+        T::zero()
+    } else {
+        sd * shift_per_sd
+    };
+    let distance = wall * sign + log_shift;
+    let carry = (spec.rate - spec.div_yield) * spec.expiry;
+    let gap = barrier_log_gap(
+        spec.spot,
+        spec.strike,
+        spec.rate,
+        spec.div_yield,
+        spec.expiry,
+        wall,
+    ) * sign
+        - log_shift;
+    let shift = if spec.variant != KnockInAtHit
+        && matches!(spec.payoff, DigitalPayoffKind::AssetOrNothing)
+    {
+        sign * 0.5
+    } else {
+        -sign * 0.5
+    };
+    let drift = (carry * sign) + sd * sd * shift;
+    let direct = gap + sd * sd * shift;
+    let rt = spec.rate * spec.expiry;
+    match spec.variant {
+        KnockInAtHit => {
+            let (cash, power) = payment_scale(
+                match spec.payoff {
+                    DigitalPayoffKind::CashOrNothing(cash) => cash,
+                    DigitalPayoffKind::AssetOrNothing => spec.strike * (log_shift * sign).exp(),
+                },
+                direct.val() < -25. * sd.val() || rt.val().abs() > 200.,
+            );
+            cash * hit_from_logs(distance, drift, sd, rt, direct, power)
+        }
+        KnockInAtExpiry | KnockOutAtExpiry => {
+            let knock_in = spec.variant == KnockInAtExpiry;
+            let (amount, discount) = match spec.payoff {
+                DigitalPayoffKind::CashOrNothing(cash) => (cash, -rt),
+                DigitalPayoffKind::AssetOrNothing => (spec.spot, -spec.div_yield * spec.expiry),
+            };
+            let tail = hit_tail(-discount.val()) * sd.val();
+            if direct.val() > tail {
+                if knock_in {
+                    discounted_cash(amount, discount)
+                } else {
+                    T::zero()
+                }
+            } else if direct.val() < -tail && distance.val() > tail {
+                if knock_in {
+                    T::zero()
+                } else {
+                    discounted_cash(amount, discount)
+                }
+            } else {
+                let (cash, power) = payment_scale(
+                    amount,
+                    (if knock_in {
+                        -direct.val()
+                    } else {
+                        direct.val()
+                    }) > 25. * sd.val()
+                        || discount.val().abs() > 200.,
+                );
+                // A zero strike or rebate can have a nonzero tangent.
+                // There is no log-payment scale to absorb a large discount.
+                let separate = amount.val() == 0. && discount.val().abs() > 700.;
+                let price = reflection(
+                    distance / sd,
+                    carry * sign / sd + sd * shift,
+                    gap / sd + sd * shift,
+                    knock_in,
+                    if separate {
+                        T::zero()
+                    } else {
+                        power + discount
+                    },
+                );
+                if separate {
+                    discounted_cash(cash * price, discount)
+                } else {
+                    cash * price
+                }
+            }
+        }
+    }
+}
+
+// With overflowing total variance and |r| + |q| <= σ²/16, every
+// Gaussian endpoint is saturated even after discounting. Only the image
+// powers and the first-passage Laplace root survive. Work per unit variance.
+fn saturated_touch<T: Real>(spec: &DigitalAmericanSpec<T>, wall: T, shift_per_sd: f64) -> T {
+    use DigitalAmericanVariant::*;
+    let (r, q, v, t) = (spec.rate, spec.div_yield, spec.vol, spec.expiry);
+    let up = spec.option_type.is_call();
+    let (payment, stock) = match spec.payoff {
+        DigitalPayoffKind::CashOrNothing(cash) => (cash, false),
+        DigitalPayoffKind::AssetOrNothing => (spec.spot, true),
+    };
+    let mu = (r / v - q / v) / v - 0.5;
+    let drift = if stock { mu + 1. } else { mu };
+    if spec.variant == KnockInAtHit {
+        let root = (mu * mu + r / v / v * 2.).sqrt();
+        let log = if stock == up {
+            // Rationalize the small root before multiplying by the BGK shift.
+            let (rate, sign) = if stock { (-q, 1.) } else { (r, -1.) };
+            rate / v * 2. / (root + drift * sign) * (wall / v + t.sqrt() * (shift_per_sd * sign))
+        } else if shift_per_sd > 0. {
+            return T::zero();
+        } else {
+            (drift + if up { -root } else { root }) * wall
+        };
+        return discounted_cash(payment, log);
+    }
+    let hit = spec.variant == KnockInAtExpiry;
+    let probability = if stock == up || shift_per_sd > 0. {
+        if hit == (stock == up) {
+            T::one()
+        } else {
+            T::zero()
+        }
+    } else {
+        let log = drift * wall * 2.;
+        if hit { log.exp() } else { -log.exp_m1() }
+    };
+    discounted_cash(payment * probability, -(if stock { q } else { r }) * t)
+}
+
+// Reflection principle. For a nonnegative image argument pull out the
+// density at the *direct* argument before evaluating the Gaussian tail.
+pub(crate) fn expiry_probability<T: Real>(a: T, drift: T, knock_in: bool) -> T {
+    reflection(a, drift, drift - a, knock_in, T::zero())
+}
+
+pub(crate) fn hit_tail(rt: f64) -> f64 {
+    56. + (-rt).max(0.).sqrt() * std::f64::consts::SQRT_2
+}
+
+// Keep the physical log units when first passage is essentially certain.
+// Normalizing both distance and drift by a tiny volatility before dividing
+// them can lose the entire first or second derivative.
+fn hit_from_logs<T: Real>(distance: T, drift: T, width: T, rt: T, gap: T, log_payment: T) -> T {
+    let tail = hit_tail(rt.val()) * width.val();
+    if gap.val() < -tail && distance.val() > tail {
+        return T::zero();
+    }
+    if gap.val() > tail {
+        let u = width / drift;
+        let rad = T::one() + rt * u * u * 2.;
+        if rad.val() > 0. && drift.val() * rad.val().sqrt() - distance.val() > tail {
+            let mean = drift * ((T::one() + rad.sqrt()) * 0.5);
+            return (log_payment - rt * (distance / mean)).exp();
+        }
+    }
+    first_passage(
+        distance / width,
+        drift / width,
+        rt,
+        gap / width,
+        log_payment,
+    )
+}
+
+// Laplace transform of first passage on the unit interval. Here a > 0 and
+// drift are in standard deviations, so the discriminant has no 1/variance².
+pub(crate) fn discounted_hit<T: Real>(a: T, drift: T, rt: T) -> T {
+    if a.val() - drift.val().max(0.) > hit_tail(rt.val()) {
+        return T::zero();
+    }
+    first_passage(a, drift, rt, drift - a, T::zero())
+}
+
+fn first_passage<T: Real>(a: T, drift: T, rt: T, direct: T, log_payment: T) -> T {
+    let rad = drift * drift + rt * 2.;
+    if rad.val().abs() * (a.val().powi(2) + 1.) < 1e-3 {
+        // Even expansion in sqrt(rad) keeps the first two derivatives at zero.
+        let mut even = ql_math::normal_mills_ratio_ad(a);
+        let mut source = -T::one();
+        let mut sum = even;
+        for m in 0..8 {
+            let odd = (a * even + source) / (2 * m + 1) as f64;
+            even = a * odd * rad / (2 * m + 2) as f64;
+            source = -(source * rad) / (2 * m + 2) as f64;
+            sum += even;
+        }
+        (log_payment + (drift - a * 0.5) * a).exp() * sum * (2. / std::f64::consts::TAU.sqrt())
+    } else if rad.val() < 0. {
+        // Finite-horizon discounted inverse-Gaussian first-passage density
+        // on (0, T] under y = a / sqrt(u) = a + t, t in [0, L].
+        const GL12_X: [f64; 6] = [
+            0.125_233_408_511_468_9,
+            0.367_831_498_998_180_2,
+            0.587_317_954_286_617_4,
+            0.769_902_674_194_304_7,
+            0.904_117_256_370_474_9,
+            0.981_560_634_246_719_2,
+        ];
+        const GL12_W: [f64; 6] = [
+            0.249_147_045_813_402_8,
+            0.233_492_536_538_354_8,
+            0.203_167_426_723_065_9,
+            0.160_078_328_543_346_2,
+            0.106_939_325_995_318_4,
+            0.047_175_336_386_511_8,
+        ];
+        let kap = -rad * 0.5;
+        let a_val = a.val().max(0.0);
+        let kap_val = kap.val().max(0.0);
+        let tail_len = (a_val * a_val + 90.0).sqrt() - a_val;
+        let h0 = (a_val / (1.0 + 2.0 * kap_val))
+            .min(1.0 / (1.0 + a_val))
+            .max(1e-12 * tail_len)
+            .min(tail_len / 16.0);
+        // Keep the ratio of successive panels below two. A near-zero
+        // wall distance needs extra panels near the density peak.
+        let panels = 16_usize.max(1 + (tail_len / h0).log2().ceil() as usize);
+        let ratio = (tail_len / h0).powf(1.0 / (panels - 1) as f64);
+        let mu_ell = log_payment + drift * a;
+        let mut acc = T::zero();
+        let mut left = 0.0;
+        for p_idx in 0..panels {
+            let right = if p_idx + 1 == panels {
+                tail_len
+            } else if p_idx == 0 {
+                h0
+            } else {
+                h0 * ratio.powi(p_idx as i32)
+            };
+            let mid = 0.5 * (left + right);
+            let half = 0.5 * (right - left);
+            for k in 0..6 {
+                for sg in [-1.0, 1.0] {
+                    let t = mid + sg * half * GL12_X[k];
+                    let y = a + T::from_f64(t);
+                    let s = a / y;
+                    let arg = mu_ell - y * y * 0.5 + kap * (s * s);
+                    acc += arg.exp() * (half * GL12_W[k]);
+                }
+            }
+            left = right;
+        }
+        acc * (2.0 / std::f64::consts::TAU.sqrt())
+    } else {
+        let lambda = if drift.val().abs() > f64::MAX.sqrt() {
+            let d = drift.abs();
+            d * (T::one() + rt / d / d * 2.).sqrt()
+        } else {
+            rad.sqrt()
+        };
+        // lambda - a = (drift - a) + 2 rt / (lambda + drift).
+        let shift = if drift.val() >= 0. {
+            rt / (drift * 0.5 + lambda * 0.5)
+        } else {
+            lambda - drift
+        };
+        let z = if drift.val() >= 0. {
+            direct + shift
+        } else {
+            lambda - a
+        };
+        reflection(a, lambda, z, true, log_payment - shift * a)
+    }
 }

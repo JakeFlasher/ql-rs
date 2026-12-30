@@ -25,6 +25,9 @@ pub enum DayCounter {
     /// Actual/365L (ISDA 2006 §4.16(i) / ICMA `(d1, d2]`): divisor is `366` iff `d1 < Feb 29 <= d2`.
     Act365Leap,
     ActActIsda,
+    /// Actual/Actual ICMA with explicit frequency. Long coupons split at
+    /// nominal period boundaries. Two explicit civil month-end references
+    /// imply month-end rolls. Use a schedule for holiday-adjusted rolls.
     ActActIcma {
         frequency: Frequency,
     },
@@ -163,25 +166,7 @@ impl DayCounter {
             Self::ActActIsma => isma::year_fraction(a, b, ref_start, ref_end),
             Self::ActActIsda => act365_isda(a, b),
             Self::ActActIcma { frequency } => {
-                let rs = ref_start.unwrap_or(a);
-                let re = ref_end.unwrap_or_else(|| match frequency {
-                    Frequency::Weekly => rs.add_days(7),
-                    Frequency::Daily => rs.add_days(1),
-                    _ => rs.add_months(12 / frequency.periods_per_year(), false),
-                });
-                if ref_start.is_none()
-                    && ref_end.is_none()
-                    && b > re
-                    && !matches!(frequency, Frequency::Weekly | Frequency::Daily)
-                {
-                    let months = i64::from(12 / frequency.periods_per_year());
-                    isma::forward(a, b, months, 0.0).unwrap_or(f64::NAN)
-                } else {
-                    let numerator = (i64::from(b.days()) - i64::from(a.days())) as f64;
-                    let denom = (i64::from(re.days()) - i64::from(rs.days())) as f64
-                        * frequency.periods_per_year() as f64;
-                    numerator / if denom == 0.0 { 365.0 } else { denom }
-                }
+                isma::icma(a, b, ref_start, ref_end, *frequency).unwrap_or(f64::NAN)
             }
             Self::Thirty360Us => Thirty360Convention::Us.legacy_fraction(a, b),
             Self::Thirty360Euro => Thirty360Convention::European.legacy_fraction(a, b),
@@ -337,19 +322,28 @@ pub fn year_fraction_to_date(
         ));
     }
     let bounded = matches!(day_counter, DayCounter::ActActIsmaSchedule(_));
-    let search_by_day =
-        bounded || fixed.is_some() || matches!(day_counter, DayCounter::Business252(_));
     let fraction = |d| day_counter.year_fraction(reference_date, d, None, None);
+    if matches!(day_counter, DayCounter::Act365Leap) && t.abs() > 1. {
+        // At the first leap day a long interval can switch from 365 to
+        // 366 faster than the numerator grows. Check both local inverses.
+        let candidate = |basis: f64| {
+            let days = (t * basis).round();
+            let date = checked_add_days_f64(reference_date, days).ok()?;
+            let actual = fraction(date);
+            (days / basis == actual).then_some((date, (actual - t).abs()))
+        };
+        if let (Some((a, x)), Some((b, y))) = (candidate(365.), candidate(366.))
+            && !ql_close_enough(x, y)
+        {
+            return Ok(if x < y { a } else { b });
+        }
+    }
     let mut guess_date = reference_date;
     let mut guess_time = 0.0;
     for _ in 0..2 {
         let days = (t - guess_time) * 365.25;
-        let candidate = if search_by_day {
-            // The estimate can overshoot a reachable date near either serial limit.
-            Date::from_days((f64::from(guess_date.days()) + days.round()) as i32)
-        } else {
-            checked_add_days_f64(guess_date, days)?
-        };
+        // A trial estimate can overshoot an attainable date near a serial bound.
+        let candidate = Date::from_days((f64::from(guess_date.days()) + days.round()) as i32);
         let time = fraction(candidate);
         if !time.is_finite() {
             // An estimate can cross a schedule boundary even for a valid target.
@@ -381,48 +375,21 @@ pub fn year_fraction_to_date(
     let dir_f = f64::from(dir);
     let comp_t = t + dir_f * 500.0 * f64::EPSILON;
 
-    let next_date = if search_by_day {
-        // A monotone clock permits a rank search, including over long closures.
-        // The schedule clock is strictly increasing up to its first undefined day.
-        // Use the actual target there so the last valid date can close the bracket.
-        let threshold = if bounded { t } else { comp_t };
-        match guess_date.first_matching_day(dir, |d| {
-            let time = fraction(d);
-            !time.is_finite() || dir_f * (time - threshold) >= 0.0
-        }) {
-            Ok(next) => next,
-            Err(error) => {
-                let edge = Date::from_days(if dir > 0 { i32::MAX } else { i32::MIN });
-                return if ql_close_enough(fraction(edge), t) {
-                    Ok(edge)
-                } else {
-                    Err(error)
-                };
-            }
-        }
-    } else {
-        for months in [12, 1] {
-            loop {
-                let next = guess_date.shift_months(months * i64::from(dir), false)?;
-                let time = fraction(next);
-                if !time.is_finite() {
-                    return Err(TimeError::InvalidDayCount(
-                        "day counter returned non-finite year fraction during inversion",
-                    ));
-                }
-                if dir_f * (time - comp_t) >= 0.0 {
-                    break;
-                }
-                guess_date = next;
-            }
-        }
-        loop {
-            let next = checked_add_days_i32(guess_date, dir)?;
-            let time = fraction(next);
-            if !time.is_finite() || dir_f * (time - comp_t) >= 0.0 {
-                break next;
-            }
-            guess_date = next;
+    // Search in serial days so a trial month or year never runs past
+    // a reachable boundary. The last valid schedule day can close the bracket.
+    let threshold = if bounded { t } else { comp_t };
+    let next_date = match guess_date.first_matching_day(dir, |d| {
+        let time = fraction(d);
+        !time.is_finite() || dir_f * (time - threshold) >= 0.0
+    }) {
+        Ok(next) => next,
+        Err(error) => {
+            let edge = Date::from_days(if dir > 0 { i32::MAX } else { i32::MIN });
+            return if ql_close_enough(fraction(edge), t) {
+                Ok(edge)
+            } else {
+                Err(error)
+            };
         }
     };
 

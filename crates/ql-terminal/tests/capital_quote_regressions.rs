@@ -64,7 +64,7 @@ fn report() -> CapitalMarginReportV15 {
         uncertified_nodes: 0,
         winning_rank: Some(0),
         winner_rank: Some(0),
-        winning_decision: None,
+        winning_decision: Some(Default::default()),
         objective_total: Some(required_capital),
         scalar_leaf_capital: Some(required_capital),
         interval_proof: CapitalCertifiedIntervalV15::point(required_capital),
@@ -122,6 +122,7 @@ fn zero_ccr_kva_is_conserved_over_all_capital_sources() {
         .fill(CapitalCertifiedIntervalV15::point(0.0));
     r.required_capital = (r.cva_rwa + r.market_rwa) * r.capital_ratio_requirement;
     r.scalar_leaf_capital = Some(r.required_capital);
+    r.winning_decision.as_mut().unwrap().objective_total = 10.;
     r.objective_total = Some(r.required_capital + 10.0);
     r.interval_proof = CapitalCertifiedIntervalV15::point(r.objective_total.unwrap());
     let out = build(&r).unwrap();
@@ -133,6 +134,8 @@ fn zero_ccr_kva_is_conserved_over_all_capital_sources() {
     r.capital_ratio_requirement = 0.0;
     r.required_capital = 0.0;
     r.scalar_leaf_capital = Some(0.0);
+    r.objective_total = Some(10.);
+    r.interval_proof = CapitalCertifiedIntervalV15::point(10.);
     r.kva_charge = 0.0;
     assert!(build(&r).is_ok());
 }
@@ -189,6 +192,19 @@ fn invalid_capital_quotes_cannot_replace_the_installed_snapshot() {
     rejects(|q| q.cap_status.0 = false);
     rejects(|q| q.cap_status.1 = false);
     rejects(|q| q.cap_status.2 = false);
+    rejects(|q| {
+        q.interval_proof = CapitalCertifiedIntervalV15::point(q.required_capital.next_down())
+    });
+    rejects(|q| {
+        let set = &mut q.netting_sets[0];
+        set.multiplier = q.profile.pfe_floor() * 0.5;
+        set.addon_aggregate = set.pfe / set.multiplier;
+    });
+    rejects(|q| {
+        let set = &mut q.netting_sets[1];
+        set.multiplier = 1.0_f64.next_up();
+        set.addon_aggregate = set.pfe / set.multiplier;
+    });
     rejects(|q| q.market_binding.eq_spot = f64::NAN);
     rejects(|q| {
         q.capital_ratio_requirement = 0.0;

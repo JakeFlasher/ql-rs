@@ -12,10 +12,10 @@
 //!   half-steps after exercise/payoff discontinuities for
 //!   $\partial_t U + \frac{1}{2} \alpha(t)^2 \partial_{zz} U = 0$ on a standardized $z$-grid.
 
-use crate::quadrature::gauss_legendre;
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
 use ql_curves::YieldTermStructure;
 use ql_math::quadrature_ode::probabilist_gauss_hermite;
+use ql_math::sample_moments::OrderedRiskSum;
 use ql_math::solve_tridiagonal;
 use ql_models::IrLgm1fParametrization;
 use ql_time::{
@@ -71,6 +71,7 @@ pub enum MultiLegCashflow<T: Real = f64> {
         spread: T,
         cap: Option<T>,
         floor: Option<T>,
+        /// Required before as_of and optional on that date.
         historical_fixing: Option<T>,
     },
     /// Compounded overnight (OIS/RFR) coupon with optional cap/floor and seasoned accrued factor.
@@ -84,7 +85,7 @@ pub enum MultiLegCashflow<T: Real = f64> {
         spread: T,
         cap: Option<T>,
         floor: Option<T>,
-        /// Already-accrued compounding factor $\prod_{j < i}(1 + \delta_j r_j)$ for seasoned coupons.
+        /// Required after accrual starts. Already-accrued compounding factor $\prod_{j < i}(1 + \delta_j r_j)$ for seasoned coupons.
         accrued_compound_factor: Option<T>,
         /// Start date of the remaining unfixed overnight projection (defaults to `accrual_start`).
         remaining_start: Option<Date>,
@@ -268,49 +269,69 @@ impl<T: Real> DatedMultiLegOption<T> {
         notice_period: Option<MultiLegNoticePeriod>,
         mid_coupon_exercise: bool,
     ) -> Result<Self, MultiLegLgmError> {
-        TapeScope::rollback_on_err(|| {
-            req_terms(!legs.is_empty(), "DatedMultiLegOption requires >= 1 leg")?;
-            if let Some(ref np) = notice_period {
-                req_terms(np.days >= 0, "notice_period days must be >= 0")?;
+        let value = Self {
+            legs,
+            exercise,
+            notice_period,
+            mid_coupon_exercise,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    fn validate(&self) -> Result<(), MultiLegLgmError> {
+        req_terms(
+            !self.legs.is_empty(),
+            "DatedMultiLegOption requires >= 1 leg",
+        )?;
+        if let Some(np) = &self.notice_period {
+            req_terms(np.days >= 0, "notice_period days must be >= 0")?;
+        }
+        for leg in &self.legs {
+            for cf in &leg.cashflows {
+                cf.validate()?;
             }
-            for leg in &legs {
-                for cf in &leg.cashflows {
-                    cf.validate()?;
-                }
+        }
+        match &self.exercise {
+            MultiLegExercise::None => {}
+            MultiLegExercise::European {
+                exercise_date,
+                rebate,
+            } => {
+                req_dates(
+                    rebate.is_none_or(|r| r.payment_date >= *exercise_date),
+                    "rebate payment precedes exercise",
+                )?;
+                req_terms(
+                    rebate.is_none_or(|r| r.amount.all_lanes_finite()),
+                    "non-finite rebate",
+                )?;
             }
-            match &exercise {
-                MultiLegExercise::None => {}
-                MultiLegExercise::European { rebate, .. } => {
+            MultiLegExercise::Bermudan {
+                exercise_dates,
+                rebates,
+            } => {
+                req_terms(!exercise_dates.is_empty(), "empty Bermudan dates")?;
+                req_dates(
+                    exercise_dates.windows(2).all(|w| w[1] > w[0]),
+                    "non-increasing dates",
+                )?;
+                if let Some(rbs) = rebates {
                     req_terms(
-                        rebate.is_none_or(|r| r.amount.all_lanes_finite()),
-                        "non-finite rebate",
+                        rbs.len() == exercise_dates.len()
+                            && rbs.iter().all(|r| r.amount.all_lanes_finite()),
+                        "invalid Bermudan rebates",
                     )?;
-                }
-                MultiLegExercise::Bermudan {
-                    exercise_dates,
-                    rebates,
-                } => {
-                    req_terms(!exercise_dates.is_empty(), "empty Bermudan dates")?;
                     req_dates(
-                        exercise_dates.windows(2).all(|w| w[1] > w[0]),
-                        "non-increasing dates",
+                        rbs.iter()
+                            .zip(exercise_dates)
+                            .all(|(r, d)| r.payment_date >= *d),
+                        "rebate payment precedes exercise",
                     )?;
-                    if let Some(rbs) = rebates {
-                        req_terms(
-                            rbs.len() == exercise_dates.len()
-                                && rbs.iter().all(|r| r.amount.all_lanes_finite()),
-                            "invalid Bermudan rebates",
-                        )?;
-                    }
                 }
             }
-            Ok(Self {
-                legs,
-                exercise,
-                notice_period,
-                mid_coupon_exercise,
-            })
-        })
+        }
+        Ok(())
     }
 
     /// Convenience constructor for a vanilla European or Bermudan payer/receiver swaption.
@@ -443,6 +464,77 @@ fn req_dates(ok: bool, msg: &'static str) -> Result<(), MultiLegLgmError> {
     }
 }
 
+fn grid_buffer<T>(n: usize) -> Result<Vec<T>, MultiLegLgmError> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(n)
+        .map_err(|_| MultiLegLgmError::InvalidTerms("unrepresentable LGM grid"))?;
+    Ok(buffer)
+}
+
+fn finite_grid<T: Real>(v: &[T]) -> Result<(), MultiLegLgmError> {
+    if v.iter().all(Real::all_lanes_finite) {
+        Ok(())
+    } else {
+        Err(MultiLegLgmError::Numerical("non-finite LGM rollback grid"))
+    }
+}
+
+// Measure an interval in terminal standard deviations. A single volatility
+// level cancels, including its right-hand limit at zero. For multiple pieces
+// integrate only the requested interval, before squaring or normalizing.
+pub(super) fn relative_width<T: Real>(
+    lgm: &IrLgm1fParametrization<T>,
+    lo: f64,
+    hi: f64,
+    end: f64,
+    sd: T,
+) -> Result<T, MultiLegLgmError> {
+    let width = if lo == 0. && hi == end {
+        T::one()
+    } else if lgm.knot_times().first().is_none_or(|&k| k >= end) {
+        let k = lgm.alpha_rate(0.);
+        let (shift, rate) = if k.val() >= 0. {
+            (end - hi, k)
+        } else {
+            (lo, -k)
+        };
+        let unit = |t: f64| ql_math::ou_moments::decay_ratio(rate * (2. * t)) * t;
+        (-rate * shift).exp() * (unit(hi - lo) / unit(end)).sqrt()
+    } else {
+        lgm.sqrt_zeta_increment(lo, hi) / sd
+    };
+    if width.all_lanes_finite() && width.val() >= 0. {
+        Ok(width)
+    } else {
+        Err(MultiLegLgmError::Numerical(
+            "invalid LGM interval standard deviation",
+        ))
+    }
+}
+
+fn rollback_scale<T: Real>(
+    lgm: &IrLgm1fParametrization<T>,
+    v: &[T],
+    t0: f64,
+    t1: f64,
+    end: f64,
+) -> Result<T, MultiLegLgmError> {
+    req_dates(
+        t0.is_finite() && t1.is_finite() && end.is_finite() && t0 >= 0. && t0 <= t1 && t1 <= end,
+        "rollback requires 0 <= t0 <= t1 <= terminal time",
+    )?;
+    finite_grid(v)?;
+    let sd = lgm.sqrt_zeta(end);
+    if !sd.all_lanes_finite() || sd.val() < 0. {
+        Err(MultiLegLgmError::Numerical(
+            "invalid terminal LGM standard deviation",
+        ))
+    } else {
+        Ok(sd)
+    }
+}
+
 fn forward_schedule(
     start: Date,
     end: Date,
@@ -459,7 +551,7 @@ fn forward_schedule(
 
 #[inline]
 fn time_from_date(origin: Date, d: Date, clock: &DayCounter) -> Result<f64, MultiLegLgmError> {
-    let t = clock.year_fraction(origin, d, None, None);
+    let t = ql_curves::curve_time(clock, origin, d);
     if !t.is_finite() {
         return Err(MultiLegLgmError::InvalidDates("non-finite year fraction"));
     }
@@ -470,78 +562,200 @@ fn time_from_date(origin: Date, d: Date, clock: &DayCounter) -> Result<f64, Mult
 fn smooth_or_exact_max<T: Real>(a: T, b: T, smooth_eps: Option<f64>) -> T {
     match smooth_eps {
         Some(eps) if eps > 0.0 => {
-            let diff = a - b;
-            let eps_t = T::from_f64(eps);
-            (a + b + (diff * diff + eps_t * eps_t).sqrt()) * 0.5
+            // Rationalize the positive tail of the smoothed maximum.
+            // Normalize before squaring to retain small exercise scales.
+            let (x, y) = (a.val(), b.val());
+            if !x.is_finite() || !y.is_finite() {
+                return T::from_f64(f64::NAN);
+            }
+            let d = (x - y).abs();
+            let scale = if d.is_finite() { d.max(eps) } else { f64::MAX };
+            let gap = if d.is_finite() {
+                d / scale
+            } else {
+                (x / scale - y / scale).abs()
+            };
+            let r = gap.hypot(eps / scale);
+            let e = Wide::from_f64(eps) / scale;
+            let value = x.max(y) + (e * eps * 0.5 / (r + gap)).to_f64();
+            let small = e * e * 0.5 / r / (r + gap);
+            let curvature = e * e * 0.5 / (r * r * r) / scale;
+            T::lift_jet2_fn(
+                &[a, b],
+                value,
+                |i| {
+                    if (i == 0) == (x >= y) {
+                        Wide::from_f64(1.) - small
+                    } else {
+                        small
+                    }
+                },
+                |i, j| if i == j { curvature } else { -curvature },
+            )
         }
         _ => a.max_val(b),
     }
 }
 
-/// Piecewise 16-point Gauss–Legendre integral over `[t_s, t_e]` split at LGM1F knots.
-fn lgm1f_integrate_over_knots<T: Real>(
-    lgm: &IrLgm1fParametrization<T>,
-    t_s: f64,
-    t_e: f64,
-    mut integrand: impl FnMut(f64) -> T,
+/// Covariance of two LGM bond loadings over the unfixed interval.
+/// A squared state width can overflow even with finite loaded risk.
+pub(super) fn lgm_coupon_covariance<T: Real>(
+    model: &IrLgm1fParametrization<T>,
+    from: f64,
+    to: f64,
+    a: T,
+    b: T,
 ) -> T {
-    if t_e <= t_s {
+    if to <= from
+        || [a, b]
+            .iter()
+            .any(|x| x.val() == 0. && !x.has_nonzero_derivative_lanes())
+    {
         return T::zero();
     }
-    let mut knots = Vec::with_capacity(lgm.knot_times().len() + 2);
-    knots.push(t_s);
-    for &k in lgm.knot_times() {
-        if k > t_s && k < t_e {
-            knots.push(k);
-        }
+    let z = model.zeta_increment(from, to);
+    if z.all_lanes_finite() {
+        (a * z) * b
+    } else {
+        let width = model.sqrt_zeta_increment(from, to);
+        (a * width) * (b * width)
     }
-    knots.push(t_e);
-    let gl = gauss_legendre(16);
-    let mut total = T::zero();
-    for seg in knots.windows(2) {
-        let (a, b) = (seg[0], seg[1]);
-        if b <= a {
+}
+
+/// Payment-lag covariance. If a late loading itself underflows, apply
+/// the state width before combining the two halves of its decay.
+pub(super) fn lgm_payment_delay<T: Real>(
+    model: &IrLgm1fParametrization<T>,
+    from: f64,
+    to: f64,
+    dh: T,
+    payment: f64,
+    end: f64,
+) -> T {
+    if to <= from || payment == end {
+        return T::zero();
+    }
+    let lag = model.h_increment(payment, end);
+    if lag.val().abs() >= 1e-280 {
+        return lgm_coupon_covariance(model, from, to, dh, lag);
+    }
+    let width = model.sqrt_zeta_increment(from, to);
+    let mut at = payment.min(end);
+    let until = payment.max(end);
+    let knots = model.knot_times();
+    let first = knots.partition_point(|&k| k <= at);
+    let mut start = knots[..first].last().copied().unwrap_or(0.);
+    let mut loaded = T::zero();
+    for b in knots[first..]
+        .iter()
+        .copied()
+        .take_while(|&k| k < until)
+        .chain([until])
+    {
+        let k = model.kappa(at);
+        let half = (-k * ((at - start) * 0.5)).exp();
+        let dt = b - at;
+        loaded += T::sum_products(&[(
+            Wide::from_f64(dt),
+            [
+                width,
+                model.h_prime(start),
+                half,
+                half,
+                ql_math::ou_moments::decay_ratio(k * dt),
+            ],
+        )]);
+        start = b;
+        at = b;
+    }
+    (dh * width) * if payment < end { loaded } else { -loaded }
+}
+
+/// Integrate (H(end)−H(u)) alpha(u)^2 and optionally the root integral
+/// of its squared bond loading against alpha(u)^2. The first is also the
+/// futures mean shift and determines the payment-lag covariance.
+pub(crate) fn lgm_coupon_moments<T: Real>(
+    lgm: &IrLgm1fParametrization<T>,
+    start: f64,
+    end: f64,
+    need_std: bool,
+) -> (T, T) {
+    use ql_math::ou_moments::{decay_ratio, exponential_b, integrated_decay_square};
+    let (mut shift, mut sd) = (T::zero(), T::zero());
+    let mut active_zeros = Vec::new();
+    if end <= start {
+        return (shift, sd);
+    }
+    let mut a = start;
+    for b in lgm
+        .knot_times()
+        .iter()
+        .copied()
+        .filter(|&t| t > start && t < end)
+        .chain([end])
+    {
+        let dt = b - a;
+        let alpha = lgm.alpha(a);
+        let k = lgm.kappa(a);
+        let r = lgm.alpha_rate(a);
+        let h = lgm.h_prime(a);
+        let tail = lgm.h_increment(b, end);
+        a = b;
+        if alpha.val() == 0. && !alpha.has_nonzero_derivative_lanes() {
             continue;
         }
-        let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
-        let mut acc = T::zero();
-        for (&x, &w) in gl.nodes().iter().zip(gl.weights().iter()) {
-            acc += integrand(mid + half * x) * w;
+        let (mean, variance) = if r.val() == 0. && k.val() * dt > 1. {
+            // Native LGM with fast reversion. Integrate from the left to
+            // avoid the compensating, potentially overflowing exp(k*dt).
+            let q = h / k;
+            let p = tail - q * (-k * dt).exp();
+            let u = decay_ratio(k * dt) * dt;
+            let v = if need_std {
+                p * p * dt + p * q * u * 2. + q * q * decay_ratio(k * (2. * dt)) * dt
+            } else {
+                T::zero()
+            };
+            (p * dt + q * u, v)
+        } else {
+            // With v=b-u and B_k(v)=int exp(-k s)ds, the normalized
+            // loading is p exp(-r v)+q B_{2r-k}(v), since r is 0 or k.
+            let beta = r * 2. - k;
+            let growth = (r * dt).exp();
+            let p = tail * growth;
+            let q = h * ((r - k) * dt).exp();
+            let u = decay_ratio(r * (2. * dt)) * dt;
+            let w = exponential_b(r, beta, dt);
+            let v = if need_std {
+                p * p * u + p * q * w * 2. + q * q * integrated_decay_square(beta * dt) * dt.powi(3)
+            } else {
+                T::zero()
+            };
+            (growth * (p * u + q * w), v)
+        };
+        shift += alpha * mean * alpha;
+        if need_std {
+            let term = alpha * variance.sqrt();
+            if term.val() == 0. && sd.val() == 0. {
+                if term.has_nonzero_derivative_lanes() {
+                    active_zeros.push(term);
+                }
+            } else {
+                sd = ql_math::correlated_difference_std_dev(sd, term, T::zero());
+            }
         }
-        total += acc * half;
     }
-    total
-}
-
-/// Exact integrated LGM1F variance $\int_{t_s}^{t_e} (H(t_e) - H(u))^2 \alpha(u)^2\,du$.
-fn lgm1f_ois_integrated_variance<T: Real>(
-    lgm: &IrLgm1fParametrization<T>,
-    t_s: f64,
-    t_e: f64,
-) -> T {
-    let h_e = lgm.h(t_e);
-    lgm1f_integrate_over_knots(lgm, t_s, t_e, |u| {
-        let x = (h_e - lgm.h(u)) * lgm.alpha(u);
-        x * x
-    })
-}
-
-/// Exact integrated payment-delay covariance $\int_{t_s}^{t_e} (H(t_e) - H(u))(H(t_e) - H(t_p))\alpha(u)^2\,du$.
-fn lgm1f_ois_delay_covariance<T: Real>(
-    lgm: &IrLgm1fParametrization<T>,
-    t_s: f64,
-    t_e: f64,
-    t_p: f64,
-) -> T {
-    if (t_p - t_e).abs() <= 1e-14 {
-        return T::zero();
+    // A single zero volatility admits a right vega. When other pieces
+    // are live a zero segment can still contribute second-order risk.
+    if sd.val() == 0. {
+        if let [v] = active_zeros.as_slice() {
+            sd = *v;
+        }
+    } else {
+        for v in active_zeros {
+            sd = ql_math::correlated_difference_std_dev(sd, v, T::zero());
+        }
     }
-    let h_e = lgm.h(t_e);
-    let dh_ep = h_e - lgm.h(t_p);
-    lgm1f_integrate_over_knots(lgm, t_s, t_e, |u| {
-        let a_u = lgm.alpha(u);
-        (h_e - lgm.h(u)) * dh_ep * a_u * a_u
-    })
+    (shift, sd)
 }
 
 #[inline]
@@ -553,29 +767,6 @@ fn clamp_opt_rate<T: Real>(mut rate: T, cap: Option<T>, floor: Option<T>) -> T {
         rate = rate.max_val(f);
     }
     rate
-}
-
-/// Undiscounted Black-76 call/put on lognormal forward $F > 0$, strike $K$, total log-std $\sigma_T \ge 0$.
-#[inline]
-fn black76_unit<T: Real>(forward: T, strike: T, total_std: T, is_call: bool) -> T {
-    if strike.val() <= 0.0 {
-        return if is_call { forward - strike } else { T::zero() };
-    }
-    if total_std.val() <= 1e-14 {
-        let intrinsic = if is_call {
-            forward - strike
-        } else {
-            strike - forward
-        };
-        return intrinsic.max_val(T::zero());
-    }
-    let d1 = ((forward / strike).ln() + T::from_f64(0.5) * total_std * total_std) / total_std;
-    let d2 = d1 - total_std;
-    if is_call {
-        forward * d1.norm_cdf() - strike * d2.norm_cdf()
-    } else {
-        strike * (-d2).norm_cdf() - forward * (-d1).norm_cdf()
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -603,8 +794,7 @@ enum ResolvedCfKind<T: Real> {
         t_start: f64,
         t_end: f64,
         t_pay: f64,
-        p0_f_start: T,
-        p0_f_end: T,
+        log_growth: T,
         p0_d_pay: T,
     },
     Ois {
@@ -614,33 +804,24 @@ enum ResolvedCfKind<T: Real> {
         spread: T,
         cap: Option<T>,
         floor: Option<T>,
-        accrued_factor: T,
         t_rem_start: f64,
         t_end: f64,
         t_pay: f64,
-        p0_f_start: T,
-        p0_f_end: T,
+        log_growth: T,
         p0_d_pay: T,
     },
 }
 
 #[derive(Clone, Debug)]
 struct ResolvedCashflow<T: Real> {
-    belongs_max_time: f64,
+    last_settlement: Date,
     max_estimation_time: Option<f64>,
     exact_estimation_time: Option<f64>,
-    coupon_start_time: Option<f64>,
-    coupon_end_time: Option<f64>,
-    notice_lag_years: f64,
+    accrual: Option<(Date, Date)>,
     kind: ResolvedCfKind<T>,
 }
 
 impl<T: Real> ResolvedCashflow<T> {
-    #[inline]
-    fn is_part_of_underlying(&self, t: f64) -> bool {
-        t <= self.belongs_max_time + 1e-11
-    }
-
     #[inline]
     fn can_be_estimated(&self, t: f64) -> bool {
         match (self.max_estimation_time, self.exact_estimation_time) {
@@ -659,14 +840,20 @@ impl<T: Real> ResolvedCashflow<T> {
         }
     }
 
-    #[inline]
-    fn coupon_ratio(&self, t: f64) -> f64 {
-        match (self.coupon_start_time, self.coupon_end_time) {
-            (Some(ts), Some(te)) if te > ts => {
-                ((te - t - self.notice_lag_years) / (te - ts)).clamp(0.0, 1.0)
-            }
-            _ => 1.0,
+    fn coupon_ratio(&self, settlement: Date, clock: &DayCounter) -> Result<f64, MultiLegLgmError> {
+        let Some((start, end)) = self.accrual else {
+            return Ok(1.);
+        };
+        if settlement <= start {
+            return Ok(1.);
         }
+        if settlement >= end {
+            return Ok(0.);
+        }
+        let total = time_from_date(start, end, clock)?;
+        let elapsed = time_from_date(start, settlement, clock)?;
+        req_dates(total > 0., "zero length mid-coupon period")?;
+        Ok(((total - elapsed) / total).clamp(0., 1.))
     }
 
     /// Evaluate numeraire-deflated PV $V(t, z_k) / N(t, z_k)$ across the spatial grid `z_grid`.
@@ -703,31 +890,23 @@ impl<T: Real> ResolvedCashflow<T> {
                 t_start,
                 t_end,
                 t_pay,
-                p0_f_start,
-                p0_f_end,
+                log_growth,
                 p0_d_pay,
             } => {
-                let (h_s, h_e, h_p) = (lgm.h(*t_start), lgm.h(*t_end), lgm.h(*t_pay));
-                let dh_es = h_e - h_s;
-                let has_opt = cap.is_some() || floor.is_some();
-                let delay = if has_opt {
-                    T::one()
-                } else {
-                    (dh_es * (h_e - h_p) * (lgm.zeta((*t_fixing).max(t)) - zeta_t)).exp()
-                };
-                let fwd_ratio0 = (*p0_f_start / *p0_f_end) * delay;
-                let h2_diff_half = half * (h_e * h_e - h_s * h_s) * zeta_t;
+                let dh_es = lgm.h_increment(*t_start, *t_end);
+                let mut base =
+                    *log_growth + half * dh_es * (lgm.h(*t_end) + lgm.h(*t_start)) * zeta_t;
+                if cap.is_none() && floor.is_none() {
+                    base += lgm_payment_delay(lgm, t, *t_fixing, dh_es, *t_pay, *t_end);
+                }
                 let inv_idx = 1.0 / *index_accrual;
 
                 z_grid
                     .iter()
                     .map(|&z| {
-                        let ratio = fwd_ratio0 * (dh_es * z + h2_diff_half).exp();
-                        let rate = clamp_opt_rate(
-                            *gearing * ((ratio - T::one()) * inv_idx) + *spread,
-                            *cap,
-                            *floor,
-                        );
+                        let interest = (base + dh_es * z).exp_m1();
+                        let rate =
+                            clamp_opt_rate(*gearing * (interest * inv_idx) + *spread, *cap, *floor);
                         *signed_notional_accrual * rate * reduced_bond(*p0_d_pay, *t_pay, z)
                     })
                     .collect()
@@ -739,56 +918,73 @@ impl<T: Real> ResolvedCashflow<T> {
                 spread,
                 cap,
                 floor,
-                accrued_factor,
                 t_rem_start,
                 t_end,
                 t_pay,
-                p0_f_start,
-                p0_f_end,
+                log_growth,
                 p0_d_pay,
             } => {
-                let (h_s, h_e, h_p) = (lgm.h(*t_rem_start), lgm.h(*t_end), lgm.h(*t_pay));
-                let dh_es = h_e - h_s;
+                let dh_es = lgm.h_increment(*t_rem_start, *t_end);
                 let has_opt = cap.is_some() || floor.is_some();
                 let t_lo = (*t_rem_start).max(t);
-                let zeta_s = lgm.zeta(t_lo);
-                let delay = (dh_es * (h_e - h_p) * (zeta_s - zeta_t)
-                    + lgm1f_ois_delay_covariance(lgm, t_lo, *t_end, *t_pay))
-                .exp();
-                let fwd_ratio0 = *accrued_factor * (*p0_f_start / *p0_f_end) * delay;
-                let h2_diff_half = half * (h_e * h_e - h_s * h_s) * zeta_t;
-                let tau = *accrual_fraction;
-                let std_ois = if has_opt {
-                    let v = lgm1f_ois_integrated_variance(lgm, t_lo, *t_end);
-                    if v.val() > 0.0 { v.sqrt() } else { T::zero() }
+                let (shift, std_ois) = if has_opt || t_pay != t_end {
+                    lgm_coupon_moments(lgm, t_lo, *t_end, has_opt)
                 } else {
-                    T::zero()
+                    (T::zero(), T::zero())
                 };
+                let payment = lgm.h_increment(*t_pay, *t_end);
+                let delay =
+                    lgm_payment_delay(lgm, t, t_lo, dh_es, *t_pay, *t_end) + payment * shift;
+                let base = *log_growth
+                    + delay
+                    + half * dh_es * (lgm.h(*t_end) + lgm.h(*t_rem_start)) * zeta_t;
+                let tau = *accrual_fraction;
 
                 z_grid
                     .iter()
                     .map(|&z| {
-                        let f_y = fwd_ratio0 * (dh_es * z + h2_diff_half).exp();
-                        let amt = if !has_opt {
-                            *signed_notional * (*gearing * (f_y - T::one()) + *spread * tau)
+                        let log = base + dh_es * z;
+                        let interest = log.exp_m1();
+                        let raw = gearing.mul_add(interest, *spread * tau);
+                        let on_bound = gearing.val() == 0.
+                            && [cap, floor]
+                                .into_iter()
+                                .flatten()
+                                .any(|k| k.val() == spread.val());
+                        let mut amount = if on_bound {
+                            clamp_opt_rate(*spread, *cap, *floor) * tau
                         } else {
-                            let mut eff_rate = *gearing * ((f_y - T::one()) / tau) + *spread;
-                            if gearing.val().abs() > 0.0 {
-                                let scale = gearing.abs() / tau;
-                                let pos_g = gearing.val() > 0.0;
-                                if let Some(c) = cap {
-                                    let k_y = T::one() + (*c - *spread) * tau / *gearing;
-                                    eff_rate -= scale * black76_unit(f_y, k_y, std_ois, pos_g);
-                                }
-                                if let Some(f) = floor {
-                                    let k_y = T::one() + (*f - *spread) * tau / *gearing;
-                                    eff_rate += scale * black76_unit(f_y, k_y, std_ois, !pos_g);
-                                }
-                            } else {
-                                eff_rate = clamp_opt_rate(eff_rate, *cap, *floor);
-                            }
-                            (*signed_notional * tau) * eff_rate
+                            clamp_opt_rate(raw, cap.map(|c| c * tau), floor.map(|f| f * tau))
                         };
+                        if has_opt && gearing.val() != 0. {
+                            // Start at the clipped mean and add only OTM time
+                            // values. A binding cap can be much smaller than the index.
+                            let gross = log.exp();
+                            let time_value = |strike: T, cap: bool| {
+                                // At equality keep the raw coupon tangent, then
+                                // subtract the actual cap or add the actual floor.
+                                let call = raw.val() < strike.val() * tau
+                                    || (cap && raw.val() == strike.val() * tau);
+                                let delta = (strike - *spread) * tau / *gearing;
+                                let gap = interest - delta;
+                                gearing.abs()
+                                    * ql_vol::black76_with_difference(
+                                        gross,
+                                        T::one() + delta,
+                                        gap,
+                                        std_ois,
+                                        T::one(),
+                                        call == (gearing.val() > 0.),
+                                    )
+                            };
+                            if let Some(c) = cap {
+                                amount -= time_value(*c, true);
+                            }
+                            if let Some(f) = floor {
+                                amount += time_value(*f, false);
+                            }
+                        }
+                        let amt = *signed_notional * amount;
                         amt * reduced_bond(*p0_d_pay, *t_pay, z)
                     })
                     .collect()
@@ -830,6 +1026,7 @@ fn run_multileg_backward_induction<
     clock: &DayCounter,
     backend: &B,
 ) -> Result<MultiLegOptionValuation<T>, MultiLegLgmError> {
+    option.validate()?;
     let d_ref = discount_curve.reference_date();
     let f_ref = forward_curve.reference_date();
     if as_of < d_ref || as_of < f_ref {
@@ -846,7 +1043,7 @@ fn run_multileg_backward_induction<
         MultiLegLgmError::InvalidDates,
         MultiLegLgmError::Numerical,
     )?;
-    let df_f_asof = crate::checked_discount_factor(
+    crate::checked_discount_factor(
         forward_curve,
         t_asof_f,
         "forward df at as_of",
@@ -864,44 +1061,49 @@ fn run_multileg_backward_induction<
             MultiLegLgmError::Numerical,
         )? / df_d_asof)
     };
-    let df_f = |d: Date| -> Result<T, MultiLegLgmError> {
-        let t = time_from_date(f_ref, d, clock)?;
-        Ok(crate::checked_discount_factor(
-            forward_curve,
-            t,
-            "forward curve df",
-            MultiLegLgmError::InvalidDates,
-            MultiLegLgmError::Numerical,
-        )? / df_f_asof)
+    let forecast = |start: Date, end: Date| {
+        ql_curves::forecast_log_growth(start, end, forward_curve, clock)
+            .map_err(|_| MultiLegLgmError::Numerical("invalid forward projection"))
     };
-
-    let notice = option.notice_period.as_ref();
-    let shift_back_notice = |d: Date| -> Result<Date, MultiLegLgmError> {
-        match notice {
-            Some(np) if np.days > 0 => {
-                Ok(np
-                    .calendar
-                    .try_advance(d, Period::Days(-np.days), np.convention, false)?)
-            }
-            _ => Ok(d),
-        }
-    };
-    let notice_lag_years = notice.map_or(0.0, |np| (np.days as f64) / 365.25);
-
     let t_rel = |d: Date| time_from_date(as_of, d, clock);
-    let belongs_time = |s: Date, e: Date| -> Result<f64, MultiLegLgmError> {
-        t_rel(shift_back_notice(if option.mid_coupon_exercise {
-            e
-        } else {
-            s
-        })?)
-    };
+    let last_settlement = |s: Date, e: Date| if option.mid_coupon_exercise { e } else { s };
 
     // 1. Build active cashflows (payment_date > as_of).
     let mut cashflows: Vec<ResolvedCashflow<T>> = Vec::new();
+    // A linear spread is a separate fixed cashflow with the coupon's
+    // settlement rule. Net the index against the other legs only on the grid.
+    let mut append = |start, end, max_estimation_time, exact_estimation_time, kind| {
+        cashflows.push(ResolvedCashflow {
+            last_settlement: last_settlement(start, end),
+            max_estimation_time,
+            exact_estimation_time,
+            accrual: (option.mid_coupon_exercise && start < end).then_some((start, end)),
+            kind,
+        });
+    };
     for leg in &option.legs {
         let sign = if leg.is_payer { -T::one() } else { T::one() };
         for cf in &leg.cashflows {
+            let mut separate_spread =
+                |start, end, t_pay, p0_pay, notional, accrual, spread: T, bounded| {
+                    if bounded || (spread.val() == 0. && !spread.has_nonzero_derivative_lanes()) {
+                        return spread;
+                    }
+                    let signed_amount =
+                        T::sum_products(&[(Wide::from_f64(accrual), [sign, notional, spread])]);
+                    append(
+                        start,
+                        end,
+                        Some(t_pay),
+                        None,
+                        ResolvedCfKind::Deterministic {
+                            signed_amount,
+                            p0_pay,
+                            t_pay,
+                        },
+                    );
+                    T::zero()
+                };
             match cf {
                 MultiLegCashflow::FixedCoupon {
                     accrual_start,
@@ -912,21 +1114,20 @@ fn run_multileg_backward_induction<
                     accrual_fraction,
                 } if *payment_date > as_of => {
                     let t_pay = t_rel(*payment_date)?.max(0.0);
-                    cashflows.push(ResolvedCashflow {
-                        belongs_max_time: belongs_time(*accrual_start, *accrual_end)?,
-                        max_estimation_time: Some(t_pay),
-                        exact_estimation_time: None,
-                        coupon_start_time: option
-                            .mid_coupon_exercise
-                            .then_some(t_rel(*accrual_start)?),
-                        coupon_end_time: option.mid_coupon_exercise.then_some(t_rel(*accrual_end)?),
-                        notice_lag_years,
-                        kind: ResolvedCfKind::Deterministic {
-                            signed_amount: sign * *notional * *rate * *accrual_fraction,
+                    append(
+                        *accrual_start,
+                        *accrual_end,
+                        Some(t_pay),
+                        None,
+                        ResolvedCfKind::Deterministic {
+                            signed_amount: T::sum_products(&[(
+                                Wide::from_f64(*accrual_fraction),
+                                [sign, *notional, *rate],
+                            )]),
                             p0_pay: df_d(*payment_date)?,
                             t_pay,
                         },
-                    });
+                    );
                 }
                 MultiLegCashflow::IborCoupon {
                     accrual_start,
@@ -945,22 +1146,37 @@ fn run_multileg_backward_induction<
                     historical_fixing,
                 } if *payment_date > as_of => {
                     let t_pay = t_rel(*payment_date)?.max(0.0);
-                    let t_fix = t_rel(*fixing_date)?;
+                    let observed = crate::observed_fixing(
+                        *fixing_date,
+                        as_of,
+                        *historical_fixing,
+                        MultiLegLgmError::InvalidDates("missing historical IBOR fixing"),
+                    )?;
+                    let t_fix = t_rel((*fixing_date).max(as_of))?;
                     let p0_d_pay = df_d(*payment_date)?;
-                    let fixed_ibor = if let Some(h) = historical_fixing {
-                        Some(*h)
+                    let spread = separate_spread(
+                        *accrual_start,
+                        *accrual_end,
+                        t_pay,
+                        p0_d_pay,
+                        *notional,
+                        *accrual_fraction,
+                        *spread,
+                        cap.is_some() || floor.is_some(),
+                    );
+
+                    let fixed_ibor = if observed.is_some() {
+                        observed
                     } else if t_fix <= 0.0 {
-                        let p0_fs = if *fixing_start <= as_of {
-                            T::one()
-                        } else {
-                            df_f(*fixing_start)?
-                        };
-                        Some((p0_fs / df_f(*fixing_end)? - T::one()) / *index_accrual_fraction)
+                        Some(
+                            forecast((*fixing_start).max(as_of), *fixing_end)?.exp_m1()
+                                / *index_accrual_fraction,
+                        )
                     } else {
                         None
                     };
                     let (max_est, exact_est, kind) = if let Some(ibor) = fixed_ibor {
-                        let rate = clamp_opt_rate(*gearing * ibor + *spread, *cap, *floor);
+                        let rate = clamp_opt_rate(*gearing * ibor + spread, *cap, *floor);
                         (
                             Some(t_pay),
                             None,
@@ -979,30 +1195,19 @@ fn run_multileg_backward_induction<
                                 signed_notional_accrual: sign * *notional * *accrual_fraction,
                                 index_accrual: *index_accrual_fraction,
                                 gearing: *gearing,
-                                spread: *spread,
+                                spread,
                                 cap: *cap,
                                 floor: *floor,
                                 t_fixing: t_fix,
                                 t_start: t_rel(*fixing_start)?.max(0.0),
                                 t_end: t_rel(*fixing_end)?.max(0.0),
                                 t_pay,
-                                p0_f_start: df_f(*fixing_start)?,
-                                p0_f_end: df_f(*fixing_end)?,
+                                log_growth: forecast(*fixing_start, *fixing_end)?,
                                 p0_d_pay,
                             },
                         )
                     };
-                    cashflows.push(ResolvedCashflow {
-                        belongs_max_time: belongs_time(*accrual_start, *accrual_end)?,
-                        max_estimation_time: max_est,
-                        exact_estimation_time: exact_est,
-                        coupon_start_time: option
-                            .mid_coupon_exercise
-                            .then_some(t_rel(*accrual_start)?),
-                        coupon_end_time: option.mid_coupon_exercise.then_some(t_rel(*accrual_end)?),
-                        notice_lag_years,
-                        kind,
-                    });
+                    append(*accrual_start, *accrual_end, max_est, exact_est, kind);
                 }
                 MultiLegCashflow::OisCoupon {
                     accrual_start,
@@ -1019,11 +1224,32 @@ fn run_multileg_backward_induction<
                 } if *payment_date > as_of => {
                     let t_pay = t_rel(*payment_date)?.max(0.0);
                     let p0_d_pay = df_d(*payment_date)?;
-                    let accrued = accrued_compound_factor.unwrap_or_else(T::one);
-                    let rem_start = remaining_start.unwrap_or(*accrual_start).max(as_of);
+                    let spread = separate_spread(
+                        *accrual_start,
+                        *accrual_end,
+                        t_pay,
+                        p0_d_pay,
+                        *notional,
+                        *accrual_fraction,
+                        *spread,
+                        cap.is_some() || floor.is_some(),
+                    );
+
+                    let known = crate::observed_fixing(
+                        *accrual_start,
+                        as_of,
+                        *accrued_compound_factor,
+                        MultiLegLgmError::InvalidDates("missing accrued OIS compound factor"),
+                    )?;
+                    let accrued = known.unwrap_or_else(T::one);
+                    let rem_start = if known.is_some() {
+                        remaining_start.unwrap_or(*accrual_start).max(as_of)
+                    } else {
+                        *accrual_start
+                    };
                     let (max_est, exact_est, kind) = if rem_start >= *accrual_end {
                         let rate = clamp_opt_rate(
-                            *gearing * ((accrued - T::one()) / *accrual_fraction) + *spread,
+                            *gearing * ((accrued - T::one()) / *accrual_fraction) + spread,
                             *cap,
                             *floor,
                         );
@@ -1046,129 +1272,117 @@ fn run_multileg_backward_induction<
                                 signed_notional: sign * *notional,
                                 accrual_fraction: *accrual_fraction,
                                 gearing: *gearing,
-                                spread: *spread,
+                                spread,
                                 cap: *cap,
                                 floor: *floor,
-                                accrued_factor: accrued,
                                 t_rem_start: t_rem,
                                 t_end: t_rel(*accrual_end)?.max(0.0),
                                 t_pay,
-                                p0_f_start: df_f(rem_start)?,
-                                p0_f_end: df_f(*accrual_end)?,
+                                log_growth: accrued.ln() + forecast(rem_start, *accrual_end)?,
                                 p0_d_pay,
                             },
                         )
                     };
-                    cashflows.push(ResolvedCashflow {
-                        belongs_max_time: belongs_time(*accrual_start, *accrual_end)?,
-                        max_estimation_time: max_est,
-                        exact_estimation_time: exact_est,
-                        coupon_start_time: option
-                            .mid_coupon_exercise
-                            .then_some(t_rel(*accrual_start)?),
-                        coupon_end_time: option.mid_coupon_exercise.then_some(t_rel(*accrual_end)?),
-                        notice_lag_years,
-                        kind,
-                    });
+                    append(*accrual_start, *accrual_end, max_est, exact_est, kind);
                 }
                 MultiLegCashflow::SimpleCashFlow {
                     payment_date,
                     amount,
                 } if *payment_date > as_of => {
                     let t_pay = t_rel(*payment_date)?.max(0.0);
-                    cashflows.push(ResolvedCashflow {
-                        belongs_max_time: t_rel(shift_back_notice(*payment_date)?)?,
-                        max_estimation_time: Some(t_pay),
-                        exact_estimation_time: None,
-                        coupon_start_time: None,
-                        coupon_end_time: None,
-                        notice_lag_years: 0.0,
-                        kind: ResolvedCfKind::Deterministic {
+                    append(
+                        *payment_date,
+                        *payment_date,
+                        Some(t_pay),
+                        None,
+                        ResolvedCfKind::Deterministic {
                             signed_amount: sign * *amount,
                             p0_pay: df_d(*payment_date)?,
                             t_pay,
                         },
-                    });
+                    );
                 }
                 _ => {}
             }
         }
     }
 
-    // 2. Collect exercise times and optional rebates.
+    // Actual settlement controls entitlement and broken coupon fractions.
+    // Business/252 and other clocks can map distinct rights to one model time.
     struct ExerciseEntry<U: Real> {
         time: f64,
+        settlement: Date,
         rebate: Option<(U, f64, U)>,
     }
-    let resolve_rebate =
-        |r: Option<&MultiLegRebate<T>>| -> Result<Option<(T, f64, T)>, MultiLegLgmError> {
-            match r {
-                Some(rb) if rb.payment_date > as_of => Ok(Some((
-                    rb.amount,
-                    time_from_date(as_of, rb.payment_date, clock)?.max(0.0),
-                    df_d(rb.payment_date)?,
-                ))),
-                Some(rb) => Ok(Some((rb.amount, 0.0, T::one()))),
-                None => Ok(None),
+    let mut exercises = Vec::new();
+    let mut record =
+        |date: Date, rebate: Option<MultiLegRebate<T>>| -> Result<(), MultiLegLgmError> {
+            if date < as_of {
+                return Ok(());
             }
+            let settlement = match &option.notice_period {
+                Some(np) if np.days > 0 => {
+                    np.calendar
+                        .try_advance(date, Period::Days(np.days), np.convention, false)?
+                }
+                _ => date,
+            };
+            let rebate = match rebate {
+                Some(r) if r.payment_date > as_of => Some((
+                    r.amount,
+                    t_rel(r.payment_date)?.max(0.),
+                    df_d(r.payment_date)?,
+                )),
+                Some(r) => Some((r.amount, 0., T::one())),
+                None => None,
+            };
+            exercises.push(ExerciseEntry {
+                time: t_rel(date)?.max(0.),
+                settlement,
+                rebate,
+            });
+            Ok(())
         };
-    let mut exercises: Vec<ExerciseEntry<T>> = Vec::new();
     let has_exercise_spec = !matches!(option.exercise, MultiLegExercise::None);
     match &option.exercise {
         MultiLegExercise::None => {}
         MultiLegExercise::European {
             exercise_date,
             rebate,
-        } if *exercise_date >= as_of => {
-            exercises.push(ExerciseEntry {
-                time: time_from_date(as_of, *exercise_date, clock)?.max(0.0),
-                rebate: resolve_rebate(rebate.as_ref())?,
-            });
-        }
-        MultiLegExercise::European { .. } => {}
+        } => record(*exercise_date, *rebate)?,
         MultiLegExercise::Bermudan {
             exercise_dates,
             rebates,
         } => {
-            for (idx, &ex_date) in exercise_dates.iter().enumerate() {
-                if ex_date >= as_of {
-                    exercises.push(ExerciseEntry {
-                        time: time_from_date(as_of, ex_date, clock)?.max(0.0),
-                        rebate: resolve_rebate(rebates.as_ref().and_then(|v| v.get(idx)))?,
-                    });
-                }
+            for (i, &date) in exercise_dates.iter().enumerate() {
+                record(date, rebates.as_ref().map(|r| r[i]))?;
             }
         }
     }
 
-    // 3. Build sorted unique backward time grid containing 0.0, exercise times, and exact cf times.
-    let mut raw_times: Vec<f64> = vec![0.0];
-    for ex in &exercises {
-        raw_times.push(ex.time);
-    }
-    for cf in &cashflows {
-        if let Some(t_exact) = cf.exact_estimation_time
-            && t_exact > 0.0
-        {
-            raw_times.push(t_exact);
-        }
-    }
-    raw_times.sort_by(|a, b| a.total_cmp(b));
-    let mut time_grid: Vec<f64> = Vec::with_capacity(raw_times.len());
-    for t in raw_times {
-        if time_grid
-            .last()
-            .is_none_or(|&prev| (t - prev).abs() > 1e-11)
-        {
-            time_grid.push(t);
-        }
-    }
-    let t_max = *time_grid.last().unwrap_or(&0.0);
+    // Visit later rights first at tied times. No rollback between them.
+    let mut time_grid = vec![(0., None)];
+    time_grid.extend(
+        cashflows
+            .iter()
+            .filter_map(|c| c.exact_estimation_time)
+            .filter(|&t| t > 0.)
+            .map(|t| (t, None)),
+    );
+    time_grid.extend(exercises.iter().enumerate().map(|(i, e)| (e.time, Some(i))));
+    time_grid.sort_by(|(a, i), (b, j)| a.total_cmp(b).then(i.cmp(j)));
+    time_grid.dedup();
+    let t_max = time_grid.last().map_or(0., |p| p.0);
 
     // 4. Backward induction across time_grid.
     let n_grid = backend.grid_size();
     let smooth_eps = backend.smooth_exercise_eps();
-    let mut underlying_npv = vec![T::zero(); n_grid];
+    req_terms(
+        smooth_eps.is_none_or(|e| e.is_finite() && e >= 0.),
+        "invalid smoothing width",
+    )?;
+    let mut underlying_npv = grid_buffer(n_grid)?;
+    underlying_npv.resize(n_grid, T::zero());
     let mut option_npv = vec![T::zero(); n_grid];
     let mut cache: Vec<Option<Vec<T>>> = vec![None; cashflows.len()];
     let mut cache_discontinuity: Vec<bool> = vec![false; cashflows.len()];
@@ -1180,35 +1394,43 @@ fn run_multileg_backward_induction<
     let mut option_discontinuity = false;
 
     for step_idx in (0..time_grid.len()).rev() {
-        let t_from = time_grid[step_idx];
+        let (t_from, event) = time_grid[step_idx];
         let t_to = if step_idx > 0 {
-            time_grid[step_idx - 1]
+            time_grid[step_idx - 1].0
         } else {
             t_from
         };
 
         let z_grid = backend.state_grid(lgm, t_from, t_max);
-        let mut provisional = vec![T::zero(); n_grid];
-        let mut provisional_non_cached = vec![T::zero(); n_grid];
-
-        let add_scaled = |dst: &mut [T], src: &[T], scale: f64| {
-            for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                *d += s * scale;
+        let sums = || {
+            (0..n_grid)
+                .map(|_| OrderedRiskSum::default())
+                .collect::<Vec<_>>()
+        };
+        let mut total = sums();
+        let mut provisional = sums();
+        let mut provisional_non_cached = sums();
+        let add_scaled = |dst: &mut [OrderedRiskSum<T>], src: &[T], scale: f64| {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                d.add(s * scale);
             }
         };
+        add_scaled(&mut total, &underlying_npv, 1.);
         for i in 0..cashflows.len() {
             if status[i] == CashflowStatus::Done {
                 continue;
             }
-            if cashflows[i].is_part_of_underlying(t_from) {
-                let ratio = cashflows[i].coupon_ratio(t_from);
+            if let Some(idx) = event
+                && exercises[idx].settlement <= cashflows[i].last_settlement
+            {
+                let ratio = cashflows[i].coupon_ratio(exercises[idx].settlement, clock)?;
                 let is_broken = (ratio - 1.0).abs() > 1e-11;
                 if status[i] == CashflowStatus::Cached {
                     if let Some(ref cached) = cache[i] {
                         if is_broken {
                             add_scaled(&mut provisional, cached, ratio);
                         } else {
-                            add_scaled(&mut underlying_npv, cached, 1.0);
+                            add_scaled(&mut total, cached, 1.0);
                             cache[i] = None;
                             cache_discontinuity[i] = false;
                             status[i] = CashflowStatus::Done;
@@ -1222,7 +1444,7 @@ fn run_multileg_backward_induction<
                         cache_discontinuity[i] = cashflows[i].exact_estimation_time.is_some();
                         status[i] = CashflowStatus::Cached;
                     } else {
-                        add_scaled(&mut underlying_npv, &vals, 1.0);
+                        add_scaled(&mut total, &vals, 1.0);
                         status[i] = CashflowStatus::Done;
                     }
                 } else {
@@ -1236,12 +1458,21 @@ fn run_multileg_backward_induction<
             }
         }
 
-        // Process exercise opportunity if t_from matches an exercise date.
-        if let Some((ex_idx, ex)) = exercises
-            .iter()
-            .enumerate()
-            .find(|(_, e)| (e.time - t_from).abs() <= 1e-11)
-        {
+        if step_idx == 0 {
+            for i in 0..cashflows.len() {
+                if status[i] == CashflowStatus::Open {
+                    let vals = cashflows[i].deflated_pv(lgm, 0.0, &z_grid);
+                    add_scaled(&mut total, &vals, 1.0);
+                    status[i] = CashflowStatus::Done;
+                }
+            }
+        }
+
+        for (u, s) in underlying_npv.iter_mut().zip(&total) {
+            *u = s.value();
+        }
+        if let Some(ex_idx) = event {
+            let ex = &exercises[ex_idx];
             let zeta_t = lgm.zeta(t_from);
             let half = T::from_f64(0.5);
             let rebate_grid: Vec<T> = match ex.rebate {
@@ -1256,8 +1487,10 @@ fn run_multileg_backward_induction<
                 None => vec![T::zero(); n_grid],
             };
             for k in 0..n_grid {
-                let ex_val =
-                    underlying_npv[k] + provisional[k] + provisional_non_cached[k] + rebate_grid[k];
+                total[k].add(provisional[k].value());
+                total[k].add(provisional_non_cached[k].value());
+                total[k].add(rebate_grid[k]);
+                let ex_val = total[k].value();
                 option_npv[k] = smooth_or_exact_max(option_npv[k], ex_val, smooth_eps);
                 european_npvs[ex_idx][k] = smooth_or_exact_max(T::zero(), ex_val, smooth_eps);
             }
@@ -1294,22 +1527,15 @@ fn run_multileg_backward_induction<
                     cache_discontinuity[i] = false;
                 }
             }
-        } else if step_idx == 0 {
-            add_scaled(&mut underlying_npv, &provisional_non_cached, 1.0);
-            for i in 0..cashflows.len() {
-                if status[i] == CashflowStatus::Open {
-                    let vals = cashflows[i].deflated_pv(lgm, 0.0, &z_grid);
-                    add_scaled(&mut underlying_npv, &vals, 1.0);
-                    status[i] = CashflowStatus::Done;
-                }
-            }
         }
     }
 
-    let mut und_at_zero = backend.value_at_zero(&underlying_npv);
+    let mut und = OrderedRiskSum::default();
+    und.add(backend.value_at_zero(&underlying_npv));
     for c in cache.into_iter().flatten() {
-        und_at_zero += backend.value_at_zero(&c);
+        und.add(backend.value_at_zero(&c));
     }
+    let und_at_zero = und.value();
     let opt_at_zero = if has_exercise_spec {
         backend.value_at_zero(&option_npv)
     } else {
@@ -1429,17 +1655,23 @@ impl LgmConvolutionSolver {
         )?;
         let mx = (sx * (nx as f64) + 0.5).floor() as usize;
         let my = (sy * (ny as f64) + 0.5).floor() as usize;
-        req_terms(mx > 0 && my > 0, "mx and my must be >= 1")?;
+        let size = |m: usize| {
+            m.checked_mul(2)
+                .and_then(|n| n.checked_add(1))
+                .filter(|&n| n >= 3 && std::alloc::Layout::array::<f64>(n).is_ok())
+                .ok_or(MultiLegLgmError::InvalidTerms("invalid LGM grid size"))
+        };
+        size(mx)?;
+        let n_y = size(my)?;
 
         let (y_nodes, y_weights) = match quadrature {
             LgmConvolutionQuadrature::HaganLinear => {
                 let h = 1.0 / (ny as f64);
-                let n_y = 2 * my + 1;
-                let mut y = vec![0.0; n_y];
-                let mut w = vec![0.0; n_y];
+                let mut y = grid_buffer(n_y)?;
+                let mut w = grid_buffer(n_y)?;
                 for i in 0..n_y {
                     let yi = h * ((i as isize - my as isize) as f64);
-                    y[i] = yi;
+                    y.push(yi);
                     let wi = if i == 0 || i == 2 * my {
                         let y0 = -h * (my as f64);
                         (1.0 + y0 / h) * Self::norm_cdf(y0 + h) - (y0 / h) * Self::norm_cdf(y0)
@@ -1452,17 +1684,16 @@ impl LgmConvolutionSolver {
                                 + Self::norm_pdf(yi - h))
                                 / h
                     };
-                    if wi < -1e-10 {
+                    if !wi.is_finite() || wi < -1e-10 {
                         return Err(MultiLegLgmError::Numerical(
                             "negative Hagan convolution quadrature weight",
                         ));
                     }
-                    w[i] = wi.max(0.0);
+                    w.push(wi.max(0.0));
                 }
                 (y, w)
             }
             LgmConvolutionQuadrature::GaussHermite => {
-                let n_y = 2 * my + 1;
                 let rule = probabilist_gauss_hermite(n_y)?;
                 (rule.nodes().to_vec(), rule.weights().to_vec())
             }
@@ -1530,17 +1761,20 @@ impl LgmConvolutionSolver {
 
     #[inline]
     fn interp_at_index<T: Real>(values: &[T], spline_m: Option<&[T]>, kp: T, last_idx: usize) -> T {
-        let kp_val = kp.val();
-        if kp_val <= 0.0 {
+        let mx = last_idx / 2;
+        let edge = mx as f64;
+        if kp.val() <= -edge {
             return values[0];
         }
-        let max_f = last_idx as f64;
-        if kp_val >= max_f {
+        if kp.val() >= edge {
             return values[last_idx];
         }
-        let kk = (kp_val.floor() as usize).min(last_idx - 1);
-        let b = kp - T::from_f64(kk as f64);
-        let a = T::one() - b;
+        // Form weights before adding the integer grid offset. A late shock
+        // can be smaller than one ulp of the central array index.
+        let left = kp.val().floor();
+        let kk = (left as isize + mx as isize) as usize;
+        let b = kp - left;
+        let a = T::from_f64(left + 1.) - kp;
         match spline_m {
             None => a * values[kk] + b * values[kk + 1],
             Some(m) => {
@@ -1563,28 +1797,19 @@ impl LgmConvolutionSolver {
         TapeScope::rollback_on_err(|| {
             let n = self.grid_size();
             req_terms(values.len() == n, "rollback values length mismatch")?;
-            req_dates(
-                t0.is_finite() && t1.is_finite() && t0 >= 0.0 && t0 <= t1 + 1e-12,
-                "rollback requires 0 <= t0 <= t1",
-            )?;
-            if (t1 - t0).abs() <= 1e-14 {
+            req_terms(self.nx > 0, "invalid LGM state grid")?;
+            let sigma1 = rollback_scale(lgm, values, t0, t1, t1)?;
+            if t0 == t1 {
                 return Ok(values.to_vec());
             }
-            let zeta1 = lgm.zeta(t1);
-            let zeta0 = lgm.zeta(t0);
-            let dzeta = zeta1 - zeta0;
-            if zeta1.val() <= 0.0 || dzeta.val() <= 0.0 {
-                return if t0 <= 1e-14 {
+            if sigma1.val() == 0. && !sigma1.has_nonzero_derivative_lanes() {
+                return if t0 == 0. {
                     Ok(vec![values[self.mx]; n])
                 } else {
                     Ok(values.to_vec())
                 };
             }
-
-            let sigma1 = lgm.sqrt_zeta(t1);
-            let dx1 = sigma1 / (self.nx as f64);
             let last_idx = n - 1;
-            let mx_f = self.mx as f64;
             let spline_m = match self.interpolation {
                 LgmConvolutionInterpolation::Linear => None,
                 LgmConvolutionInterpolation::NaturalCubic => {
@@ -1592,24 +1817,26 @@ impl LgmConvolutionSolver {
                 }
             };
 
-            if t0 <= 1e-14 {
-                // Rollback to t0 = 0: z_0 = 0, so z_1 ~ N(0, zeta(t1)), kp = nx * y_i + mx.
+            if t0 == 0. {
+                // z_0=0, so the quadrature already samples terminal standard units.
                 let nx_f = self.nx as f64;
                 let mut acc = T::zero();
                 for (&yi, &wi) in self.y_nodes.iter().zip(self.y_weights.iter()) {
-                    let kp = T::from_f64(nx_f * yi + mx_f);
+                    let kp = T::from_f64(nx_f * yi);
                     let v_i = Self::interp_at_index(values, spline_m.as_deref(), kp, last_idx);
                     acc += v_i * wi;
                 }
+                finite_grid(&[acc])?;
                 Ok(vec![acc; n])
             } else {
-                let std_step = dzeta.sqrt();
-                let dx0 = lgm.sqrt_zeta(t0) / (self.nx as f64);
-                let step_ratio = std_step / dx1;
-                let grid_ratio = dx0 / dx1;
+                let step_ratio = relative_width(lgm, t0, t1, t1, sigma1)? * self.nx as f64;
+                let grid_ratio = relative_width(lgm, 0., t0, t1, sigma1)?;
+                if step_ratio.val() == 0. && !step_ratio.has_nonzero_derivative_lanes() {
+                    return Ok(values.to_vec());
+                }
                 let mut out = vec![T::zero(); n];
                 for (k, out_k) in out.iter_mut().enumerate() {
-                    let base = grid_ratio * ((k as isize - self.mx as isize) as f64) + mx_f;
+                    let base = grid_ratio * ((k as isize - self.mx as isize) as f64);
                     let mut acc = T::zero();
                     for (&yi, &wi) in self.y_nodes.iter().zip(self.y_weights.iter()) {
                         let kp = base + step_ratio * yi;
@@ -1618,6 +1845,7 @@ impl LgmConvolutionSolver {
                     }
                     *out_k = acc;
                 }
+                finite_grid(&out)?;
                 Ok(out)
             }
         })
@@ -1742,15 +1970,14 @@ impl LgmFdSolver {
         )?;
 
         let n = state_grid_points;
-        let mut z_hat: Vec<f64> = (0..n)
-            .map(|i| {
-                let u = -1.0 + 2.0 * (i as f64) / ((n - 1) as f64);
-                match sinh_concentration {
-                    Some(c) => c * (u * (sx / c).asinh()).sinh(),
-                    None => sx * u,
-                }
-            })
-            .collect();
+        let mut z_hat = grid_buffer(n)?;
+        z_hat.extend((0..n).map(|i| {
+            let u = -1.0 + 2.0 * (i as f64) / ((n - 1) as f64);
+            match sinh_concentration {
+                Some(c) => c * (u * (sx / c).asinh()).sinh(),
+                None => sx * u,
+            }
+        }));
         if n % 2 == 1 {
             z_hat[n / 2] = 0.0;
         }
@@ -1761,6 +1988,12 @@ impl LgmFdSolver {
             d2_lower[i] = 2.0 / (hm * (hm + hp));
             d2_diag[i] = -2.0 / (hm * hp);
             d2_upper[i] = 2.0 / (hp * (hm + hp));
+            req_terms(
+                [d2_lower[i], -d2_diag[i], d2_upper[i]]
+                    .iter()
+                    .all(|&d| d.is_finite() && d > 0.),
+                "unrepresentable LGM difference stencil",
+            )?;
         }
 
         Ok(Self {
@@ -1786,7 +2019,7 @@ impl LgmFdSolver {
     /// Physical state grid $z_i = \sqrt{\zeta(T_{\max})}\,\tilde{z}_i$.
     pub fn state_grid<T: Real>(&self, lgm: &IrLgm1fParametrization<T>, t_max: f64) -> Vec<T> {
         if t_max <= 0.0 {
-            return vec![T::zero(); self.state_grid_points];
+            return vec![T::zero(); self.z_hat.len()];
         }
         let sigma_max = lgm.sqrt_zeta(t_max);
         self.z_hat.iter().map(|&zh| sigma_max * zh).collect()
@@ -1848,21 +2081,23 @@ impl LgmFdSolver {
                 values.len() == n,
                 "LgmFdSolver::rollback values length mismatch",
             )?;
-            req_dates(
-                t0.is_finite() && t1.is_finite() && t0 >= 0.0 && t0 <= t1 + 1e-12,
-                "LgmFdSolver::rollback requires 0 <= t0 <= t1",
+            req_terms(
+                n == self.z_hat.len() && self.time_steps_per_year > 0,
+                "invalid LGM difference grid",
             )?;
-            if (t1 - t0).abs() <= 1e-14 || t_max <= 0.0 {
-                return Ok(values.to_vec());
-            }
-            let zeta_max = lgm.zeta(t_max);
-            if zeta_max.val() <= 0.0 {
+            let sd_max = rollback_scale(lgm, values, t0, t1, t_max)?;
+            if t1 == t0 || (sd_max.val() == 0. && !sd_max.has_nonzero_derivative_lanes()) {
                 return Ok(values.to_vec());
             }
 
             let dt_total = t1 - t0;
-            let n_steps = ((dt_total * (self.time_steps_per_year as f64)).ceil() as usize).max(1);
-            let dt = dt_total / (n_steps as f64);
+            let n_steps = ((dt_total * self.time_steps_per_year as f64).ceil() as usize).max(1);
+            let dt = dt_total / n_steps as f64;
+            req_terms(t1 - dt < t1, "unrepresentable LGM time step")?;
+            let variance = |lo, hi| -> Result<T, MultiLegLgmError> {
+                let sd = relative_width(lgm, lo, hi, t_max, sd_max)?;
+                Ok(sd * sd)
+            };
             let n_rannacher = if after_discontinuity {
                 self.rannacher_steps.min(n_steps)
             } else {
@@ -1879,20 +2114,21 @@ impl LgmFdSolver {
                     t1 - ((step + 1) as f64) * dt
                 };
                 if step < n_rannacher {
-                    let t_mid = 0.5 * (t_hi + t_lo);
+                    let t_mid = t_hi.midpoint(t_lo);
                     for (a, b) in [(t_hi, t_mid), (t_mid, t_lo)] {
-                        let dz = (lgm.zeta(a) - lgm.zeta(b)) / zeta_max;
-                        if dz.val() > 0.0 {
+                        let dz = variance(b, a)?;
+                        if dz.val() > 0.0 || dz.has_nonzero_derivative_lanes() {
                             self.theta_step(&mut u, dz, 1.0, &mut work);
                         }
                     }
                 } else {
-                    let dz = (lgm.zeta(t_hi) - lgm.zeta(t_lo)) / zeta_max;
-                    if dz.val() > 0.0 {
+                    let dz = variance(t_lo, t_hi)?;
+                    if dz.val() > 0.0 || dz.has_nonzero_derivative_lanes() {
                         self.theta_step(&mut u, dz, 0.5, &mut work);
                     }
                 }
             }
+            finite_grid(&u)?;
             Ok(u)
         })
     }
@@ -1904,7 +2140,7 @@ impl LgmFdSolver {
             return T::zero();
         }
         let n = self.state_grid_points;
-        if values.len() != n {
+        if values.len() != n || n != self.z_hat.len() {
             return values[values.len() / 2];
         }
         if n % 2 == 1 {
@@ -1942,6 +2178,10 @@ impl LgmFdSolver {
         clock: &DayCounter,
     ) -> Result<MultiLegOptionValuation<T>, MultiLegLgmError> {
         TapeScope::rollback_on_err(|| {
+            req_terms(
+                self.state_grid_points == self.z_hat.len() && self.time_steps_per_year > 0,
+                "invalid LGM difference grid",
+            )?;
             run_multileg_backward_induction(
                 option,
                 as_of,

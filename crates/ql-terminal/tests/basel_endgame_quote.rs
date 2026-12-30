@@ -1,4 +1,91 @@
-use ql_terminal::{BaselEndgamePillar1Spec, BaselEndgameSpec, DeskWorkstation};
+use ql_portfolio::solve_basel_endgame_pillar1_bnb;
+use ql_terminal::{
+    BaselEndgamePillar1Spec, BaselEndgameQuoteSnapshot, BaselEndgameSpec, DeskWorkstation,
+};
+
+#[test]
+fn incomplete_endgame_reports_never_borrow_metrics_from_a_different_winner() {
+    let mut spec = BaselEndgamePillar1Spec {
+        candidates: vec![BaselEndgameSpec {
+            rwa_model: 100.,
+            total_exposure: 200.,
+            hqla_level1: 15.,
+            outflows: 10.,
+            asf: 25.,
+            rsf: 20.,
+            ..Default::default()
+        }],
+        capital_cap: 100.,
+        reversed: false,
+    };
+    let r = solve_basel_endgame_pillar1_bnb::<4>(&spec).unwrap();
+    let partial = BaselEndgameQuoteSnapshot::from_report(&r);
+    assert_eq!(partial.candidate_index, Some(0));
+    assert_eq!(partial.channels[0], ("rwa_floor", 0.));
+    assert_eq!(partial.channels[4], ("hqla", 15.));
+    assert_eq!(partial.channels[5], ("lcr", 1.5));
+    assert_eq!(partial.channels[6], ("nsfr", 1.25));
+    assert_eq!(partial.channels[9], ("capital_requirement", 16.));
+
+    spec.candidates[0].rwa_model = 500.;
+    assert_eq!(
+        BaselEndgameQuoteSnapshot::from_report_and_spec(&r, &spec),
+        partial
+    );
+    spec.candidates.clear();
+    assert_eq!(
+        BaselEndgameQuoteSnapshot::from_report_and_spec(&r, &spec),
+        partial
+    );
+}
+
+#[test]
+fn an_infeasible_cap_does_not_install_a_zero_quote() {
+    let spec = BaselEndgamePillar1Spec {
+        candidates: vec![BaselEndgameSpec {
+            rwa_model: 100.,
+            ..Default::default()
+        }],
+        capital_cap: 8.0_f64.next_down(),
+        reversed: false,
+    };
+    let ws = DeskWorkstation::new()
+        .with_basel_endgame_context::<4>(&spec)
+        .unwrap();
+    assert!(ws.snapshot().is_none());
+}
+
+#[test]
+fn endgame_snapshot_uses_the_same_eligible_net_set_as_the_search() {
+    for (vm, tem) in [(10., 128.), (-5., 149.)] {
+        let spec = BaselEndgamePillar1Spec {
+            candidates: vec![BaselEndgameSpec {
+                rwa_model: 100.,
+                tier1_capital: 5.,
+                total_exposure: 100.,
+                derivative_asset: 30.,
+                derivative_liability: 5.,
+                collateral_vm: vm,
+                pfe: 5.,
+                ccp_client_cleared: true,
+                leverage_min: 0.1,
+                ..Default::default()
+            }],
+            capital_cap: 100.,
+            reversed: false,
+        };
+        let ws = DeskWorkstation::new()
+            .with_basel_endgame_context::<4>(&spec)
+            .unwrap();
+        let snap = ws.snapshot().unwrap();
+        let c = &snap.channels;
+        assert_eq!(c[13], ("tem", tem));
+        assert_eq!(c[2], ("leverage_ratio", 5. / tem));
+        assert!((c[3].1 - (tem * 0.1 - 5.)).abs() < 1e-14);
+        assert!((c[10].1 - 0.0016 * (tem - 100.)).abs() < 1e-14);
+        assert_eq!(c[0], ("rwa_floor", 100.));
+    }
+}
 
 #[test]
 fn workstation_can_install_endgame_snapshot() {

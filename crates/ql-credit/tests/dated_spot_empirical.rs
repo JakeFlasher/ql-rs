@@ -426,3 +426,28 @@ fn the_low_product_of_an_observed_face_and_lgd_reduces_the_remaining_strikes() {
         [known, remaining]
     );
 }
+
+#[test]
+fn thin_senior_atom_keeps_the_recovery_when_lgd_rounds_to_one() {
+    use ql_credit::{DatedSpotLossPool, TrancheLossLaw};
+    let c = Curve::try_new(day(0), vec![1.], vec![1000.]).unwrap();
+    let a = 1f64.next_down();
+    let m = id(0.5);
+    let r = m.sample(&[], 0., -9.).unwrap().recovery();
+    let pool = DatedSpotLossPool::from_paths(day(0), &[live(&c, 1., 0.5)], &[m], &[vec![0., -9.]])
+        .unwrap();
+    let panel = pool.rank_panel(day(365)).unwrap();
+    let law = panel
+        .loss_distribution(
+            day(365),
+            a,
+            1.,
+            ql_credit::SpotLossBasis::Additional,
+            ql_credit::SpotLayerTie::IssuerOrder,
+        )
+        .unwrap();
+    let expected = (1. - a) - r;
+    assert_eq!(law.loss_atoms()[0].loss, expected);
+    assert_eq!(law.contributions_at_loss(expected).unwrap(), [expected]);
+    assert_eq!(pool.expected_layer_loss(day(365), a, 1.).unwrap(), expected);
+}

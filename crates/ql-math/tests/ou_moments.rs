@@ -1,7 +1,8 @@
-use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+use ql_ad::{Dual, Dual2, Jet1, Real, TapeScope, TapeVar};
 use ql_math::ou_moments::{
-    annuity, decay_moment2, decay_ratio, exponential_b, integrated_b_product,
-    integrated_decay_square, log_ratio, trinomial_step,
+    annuity, b_difference_parts, decay_moment2, decay_ratio, exponential_b,
+    exponential_difference_square, integrated_b_product, integrated_decay_square, log_ratio,
+    projected_std_dev, trinomial_step,
 };
 
 #[test]
@@ -54,6 +55,119 @@ fn close(actual: f64, expected: f64) {
         actual.is_finite() && (actual - expected).abs() <= 5e-13 * expected.abs().max(1e-300),
         "{actual:e} != {expected:e}"
     );
+}
+
+#[test]
+fn exponential_difference_square_is_even_and_smooth_at_equal_reversion() {
+    let m = Dual2::<2>::variable(0., 0);
+    let d = Dual2::variable(0., 1);
+    // At zero, integrate u² * (1 - mu + m²u²/2 + d²u²/12).
+    let q = exponential_difference_square(m, d);
+    close(q.val, 1. / 3.);
+    close(q.d1[0], -0.25);
+    close(q.d2[0][0], 0.2);
+    close(q.d2[1][1], 1. / 30.);
+    assert_eq!((q.d1[1], q.d2[0][1]), (0., 0.));
+    for (m, d, integral) in [
+        (0.25, 0.25, 0.2775191223355536),
+        (1., 0.125, 0.16071720500982112),
+        (80., 0.25, 3.906288147345189e-6),
+    ] {
+        close(exponential_difference_square(m, d), integral);
+        assert_eq!(
+            exponential_difference_square(m, -d),
+            exponential_difference_square(m, d)
+        );
+    }
+}
+
+#[test]
+fn projected_risk_does_not_require_a_representable_variance_or_its_tangent() {
+    let scale = 1e154;
+    for level in [0., 1.] {
+        let p = Dual2::<2>::variable(1., 0);
+        let v = Dual2::variable(level, 1);
+        let scaled = projected_std_dev(p * scale, v * (scale * scale)) / scale;
+        close_jet(scaled, (p * p + v).sqrt(), 2e-15, 2e-15);
+    }
+}
+
+#[test]
+fn dominant_loading_keeps_its_curvature_under_a_nearly_singular_projection() {
+    let x = Dual2::<1>::variable(1e-14, 0);
+    for sign in [-1., 1.] {
+        let p = (x - x * x * 0.03125) * sign;
+        let vol = projected_std_dev(p, Dual2::zero());
+        close(vol.d1[0], 1. - 0.0625 * x.val);
+        close(vol.d2[0][0], -0.0625);
+    }
+    for level in [1e-200, 1e200] {
+        let p = Dual2::<1>::variable(level, 0);
+        assert_eq!(
+            projected_std_dev(p, Dual2::zero()).into_parts(),
+            p.into_parts()
+        );
+        let v = projected_std_dev(
+            Dual2::from_value(level),
+            Dual2::<1>::variable(0., 0) * level,
+        );
+        close(v.val, level);
+        close(v.d1[0], 0.5);
+        close(v.d2[0][0], -0.25 / level);
+    }
+}
+
+#[test]
+fn near_equal_bond_loadings_retain_the_divided_difference_at_zero_reversion() {
+    let a = Dual2::<2>::variable(0., 0);
+    let b = Dual2::variable(0., 1);
+    let t = 3.0_f64;
+    for moving_delay in [false, true] {
+        let (mean, p, r) = b_difference_parts(a, b, Dual2::one(), Dual2::one(), t, |u| {
+            if moving_delay { (1. + u, 2.) } else { (0., u) }
+        });
+        // dA/da at zero is -tenor * (delay + tenor/2).
+        let (first, square) = if moving_delay {
+            (4. * t + t * t, 16. * t + 8. * t * t + 4. * t.powi(3) / 3.)
+        } else {
+            (t.powi(3) / 6., t.powi(5) / 20.)
+        };
+        assert_eq!(mean.val, 0.);
+        close(mean.d1[0], -first);
+        close(mean.d1[1], first);
+        let variance = p * p + r;
+        assert_eq!(variance.val, 0.);
+        assert_eq!(variance.d1, [0.; 2]);
+        close(variance.d2[0][0], 2. * square);
+        close(variance.d2[1][1], 2. * square);
+        close(variance.d2[0][1], -2. * square);
+    }
+}
+
+#[test]
+fn bond_loading_difference_matches_separate_short_and_long_integrals() {
+    let (a, b) = (0.5, 0.6);
+    for t in [1e-5, 1., 200.] {
+        let (m, p, r) = b_difference_parts(a, b, 2., 1., t, |u| (0., u));
+        close(
+            m,
+            (2. * decay_moment2(a * t) - decay_moment2(b * t)) * t * t,
+        );
+        close(
+            p * p + r,
+            4. * integrated_b_product(a, a, t) + integrated_b_product(b, b, t)
+                - 4. * integrated_b_product(a, b, t),
+        );
+        let (m, p, r) = b_difference_parts(a, b, 2., 1., t, |u| (u + 0.5, 2.));
+        let x = 4. * decay_ratio(a * 2.) * (-a * 0.5).exp();
+        let y = 2. * decay_ratio(b * 2.) * (-b * 0.5).exp();
+        close(m, t * (x * decay_ratio(a * t) - y * decay_ratio(b * t)));
+        close(
+            p * p + r,
+            t * (x * x * decay_ratio(2. * a * t) + y * y * decay_ratio(2. * b * t)
+                - 2. * x * y * decay_ratio((a + b) * t)),
+        );
+    }
 }
 
 fn close_jet(actual: Dual2<2>, expected: Dual2<2>, relative: f64, absolute: f64) {
@@ -546,6 +660,66 @@ fn integrated_decay_square_c2_joins_and_accuracy() {
 }
 
 #[test]
+fn nested_exponential_moments_and_loading_products_integrate_each_power() {
+    let a = Jet1::<Jet1<Dual2<2>>>::variable(Jet1::variable(Dual2::variable(0., 0)));
+    let b = Jet1::<Jet1<Dual2<2>>>::constant(Jet1::constant(Dual2::variable(0., 1)));
+    for (n, v) in ql_math::ou_moments::exponential_moments(a)
+        .iter()
+        .enumerate()
+    {
+        // Differentiating exp(−xu) adds one factor −u at every order.
+        close(v.v.dv.d2[0][0], -1. / (n + 4) as f64);
+        close(v.dv.dv.d2[0][0], 1. / (n + 5) as f64);
+    }
+    // At zero, the jth derivative of B(x,u) is (−1)^j u^(j+1)/(j+1).
+    let first = exponential_b(a, b, 1.);
+    close(first.v.dv.d2[0][1], -1. / 10.);
+    close(first.dv.dv.d2[0][1], 1. / 12.);
+    close(first.dv.dv.d2[1][1], 1. / 18.);
+    let second = integrated_b_product(a, b, 1.);
+    close(second.v.dv.d2[0][1], -1. / 36.);
+    close(second.dv.dv.d2[0][1], 1. / 56.);
+    close(second.dv.dv.d2[1][1], 1. / 63.);
+}
+
+#[test]
+fn nested_cir_and_projection_preserve_fourth_order_risk_across_units() {
+    use ql_math::ou_moments::variance_of_cir_average;
+    let c = Jet1::<Jet1<Dual2<1>>>::from_f64;
+    let x = Jet1::variable(Jet1::variable(Dual2::variable(0., 0)));
+    let sd = projected_std_dev(c(1e154), (x + 1.) * 1e308) / 1e154;
+    close(sd.dv.dv.d2[0][0], -15. / (16. * 2_f64.powf(3.5)));
+    // Initial CIR weight at zero is (1−exp(−2x)−2x exp(−x))/x³.
+    let slow = variance_of_cir_average(c(1e-200), x, c(0.), c(1e100), c(1.));
+    close(slow.dv.dv.d2[0][0], 114. / 210.);
+    // With equal levels, σ² v / k² tends to (1+x)^(−2) under this scaling.
+    let fast = variance_of_cir_average(c(1e200), (x + 1.) * 1e200, c(1e200), c(1e100), c(1.));
+    close(fast.dv.dv.d2[0][0], 120.);
+}
+
+#[test]
+fn series_tangents_keep_mixed_and_third_derivatives_at_the_origin() {
+    let x = ql_ad::Jet1::<Dual2<1>>::variable(Dual2::variable(0., 0));
+    for (jet, second, third) in [
+        (decay_ratio(x), 1. / 3., -0.25),
+        (decay_moment2(x), 1. / 12., -0.05),
+        (integrated_decay_square(x), 7. / 30., -0.25),
+        (log_ratio(x), 2. / 3., -1.5),
+    ] {
+        close(jet.dv.d1[0], second);
+        close(jet.dv.d2[0][0], third);
+    }
+
+    let guard = TapeScope::guard();
+    let t = TapeScope::with_active(|t| t.input(0.));
+    let first = decay_ratio(ql_ad::Jet1::<TapeVar>::variable(t)).dv;
+    close(
+        guard.stop().unwrap().gradient_from(first).gradient(t),
+        1. / 3.,
+    );
+}
+
+#[test]
 fn log_ratio_and_annuity_jets_and_c2_joins() {
     type D = Dual2<2>;
     for x0 in [-0.5, -0.25, -1e-12, 0.0, 1e-12, 0.25, 0.5] {
@@ -622,4 +796,109 @@ fn log_ratio_and_annuity_jets_and_c2_joins() {
     assert!((below.val - above.val).abs() < 1e-13);
     assert!((below.d1[0] - above.d1[0]).abs() < 1e-12);
     assert!((below.d2[0][0] - above.d2[0][0]).abs() < 1e-11);
+}
+
+#[test]
+fn cir_long_horizons_do_not_lose_small_but_representable_integrals() {
+    use ql_math::ou_moments::cir_riccati_integrals;
+    for x in [1e80_f64, 1e100, 1e120, 1e160, f64::MAX] {
+        let inv = x.recip();
+        let g = inv * inv;
+        let h = g * inv;
+        let expected = [g, g, h, h, h, h];
+        for (actual, reference) in cir_riccati_integrals(x).into_iter().zip(expected) {
+            assert!((actual - reference).abs() <= 2e-15 * reference + f64::from_bits(1));
+        }
+    }
+}
+
+#[test]
+fn cir_average_variance_rescales_volatility_and_time_before_rounding() {
+    use ql_math::ou_moments::variance_of_cir_average;
+    let c = Dual2::<2>::from_value;
+    let k = Dual2::variable(1., 0);
+    let vol = Dual2::variable(1., 1);
+    let compute = |v, speed, target, sigma, t| {
+        variance_of_cir_average(c(v), k * speed, c(target), vol * sigma, c(t))
+    };
+    // At k=0 the variance is sigma^2 * T * v0 / 3.
+    for (v, s, h) in [(1e200, 1e-200, 1e200), (1e-200, 1e200, 1e-200)] {
+        let a = compute(v, 0., 0., s, h);
+        close(a.val, 1. / 3.);
+        close(a.d1[1], 2. / 3.);
+        close(a.d2[1][1], 2. / 3.);
+    }
+    // Long-run leading term theta * (sigma/k)^2 / T. The dimensionless
+    // reversion k*T need not fit in binary64.
+    for (speed, t) in [(1e150, 1.), (1e200, 1e200)] {
+        let a = compute(0., speed, t, speed, t);
+        close(a.val, 1.);
+        close(a.d1[0], -2.);
+        close(a.d1[1], 2.);
+        close(a.d2[0][0], 6.);
+        close(a.d2[0][1], -4.);
+    }
+    // The drift weight starts at k*T/12 even when k*T itself underflows.
+    let a = compute(0., 1e-200, 1e200, 1e200, 1e-200);
+    close(a.val, 1. / 12.);
+    close(a.d1[0], 1. / 12.);
+    close(a.d2[0][1], 1. / 6.);
+
+    // An absolute k shock differentiates a reciprocal that would have
+    // rounded to zero before being multiplied by the large variance level.
+    let k0 = Dual2::variable(1e160, 0);
+    let a = variance_of_cir_average(c(0.), k0, c(1e200), c(1e160), c(1.));
+    close(a.d1[0] / 1e40, -2.);
+    close(a.d2[0][0] / 1e-120, 6.);
+    let t = Dual2::variable(1e180, 1);
+    let a = variance_of_cir_average(c(0.), c(1e-180), c(1.), c(1e-90), t);
+    // At k*T=1 the target contribution is x*h(x), evaluated with
+    // Phi = x - 5/2 + 2(1+x)exp(-x) + exp(-2x)/2.
+    let e = (-1_f64).exp();
+    close(a.val, -1.5 + 4. * e + 0.5 * e * e);
+    close(a.d1[1] * 1e180, 4. - 10. * e - 2. * e * e);
+}
+
+#[test]
+fn cir_average_has_the_initial_level_limit_and_integrated_noise_variance() {
+    use ql_math::ou_moments::{mean_reverting_average, variance_of_cir_average};
+    let (initial, theta, sigma, t) = (0.09, 0.04, 0.4, 1.25);
+    let gl = ql_math::quadrature::gauss_legendre(32);
+    for x in [0., 1e-14, 0.3, 1. - 1e-9, 1., 1. + 1e-9, 2.4, 15.] {
+        let k = x / t;
+        let mut mean = 0.;
+        let mut var = 0.;
+        for (&node, &weight) in gl.nodes().iter().zip(gl.weights()) {
+            let u = t * (1. + node) * 0.5;
+            let v = theta + (initial - theta) * (-k * u).exp();
+            let b = if k == 0. {
+                t - u
+            } else {
+                -(-k * (t - u)).exp_m1() / k
+            };
+            mean += v * weight * 0.5;
+            var += v * b * b * weight * 0.5;
+        }
+        close(mean_reverting_average(initial, theta, x), mean);
+        close(
+            variance_of_cir_average(initial, k, theta, sigma, t),
+            var * sigma * sigma / t,
+        );
+    }
+    let c = Dual2::<2>::from_value;
+    let k = Dual2::variable(0., 0);
+    let v = Dual2::variable(initial, 1);
+    let avg = mean_reverting_average(v, c(theta), k * t);
+    let var = variance_of_cir_average(v, k, c(theta), c(sigma), c(t));
+    close(avg.d1[0], (theta - initial) * t / 2.);
+    close(avg.d2[0][0], (initial - theta) * t * t / 3.);
+    close(avg.d2[0][1], -t / 2.);
+    let scale = sigma * sigma * t;
+    close(var.val, scale * initial / 3.);
+    close(var.d1[0], scale * t * (theta / 12. - initial / 3.));
+    close(
+        var.d2[0][0],
+        scale * t * t * (11. * initial / 30. - 2. * theta / 15.),
+    );
+    close(var.d2[0][1], -scale * t / 3.);
 }

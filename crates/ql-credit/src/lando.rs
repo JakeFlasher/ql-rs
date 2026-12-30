@@ -1,10 +1,11 @@
 //! Independent square-root credit and liquidity intensities with face-value
 //! recovery at default. A positive liquidity intensity discounts cash; it is
 //! not another default event.
+use crate::{credit_curves::quotient_change, dated_affine_survival::nested_exp_cash};
 use ql_ad::{Real, ScaledJetCoeff as Wide};
 use ql_math::{
     CirRiccatiError, cir_riccati, gauss_kronrod_integrate_report_with_relative_tol,
-    ou_moments::decay_ratio,
+    ou_moments::exponential_moment_values,
 };
 use thiserror::Error;
 
@@ -202,7 +203,18 @@ fn factor<T: Real, const N: usize>(rates: [Part<T>; N], t: T) -> Result<T> {
     let Some(log) = log_factor(rates, t)? else {
         return Ok(T::zero());
     };
-    let e = Wide::from_log_product(1., log.val());
+    exp_amount(log, Wide::from_log_product(1., log.val()))
+}
+fn exp_amount<T: Real>(log: T, e: Wide) -> Result<T> {
+    if T::derivative_order() > 2 {
+        return finite(nested_exp_cash(
+            T::one(),
+            e,
+            log - log.val(),
+            Wide::ZERO,
+            T::zero(),
+        ));
+    }
     finite(T::lift_jet2_fn(&[log], e.to_f64(), |_| e, |_, _| e))
 }
 fn exp_units<T: Real>(log: T) -> Result<(Wide, T)> {
@@ -212,9 +224,107 @@ fn exp_units<T: Real>(log: T) -> Result<(Wide, T)> {
     }
     let per = of(1.).scale_exp2(e.exp2);
     let z = e.scale_exp2(-e.exp2);
-    Ok((
-        per,
-        finite(T::lift_jet2_fn(&[log], z.to_f64(), |_| z, |_, _| z))?,
+    Ok((per, exp_amount(log, z)?))
+}
+
+fn recovered_loss<T: Real>(log: Option<T>, recovery: T) -> Result<T> {
+    let Some(log) = log else {
+        return Ok(recovery);
+    };
+    let e = Wide::from_log_product(1., log.val());
+    let loss = of(-log.val().exp_m1());
+    if T::derivative_order() > 2 {
+        return finite(nested_exp_cash(
+            recovery,
+            loss,
+            T::zero(),
+            -e,
+            log - log.val(),
+        ));
+    }
+    let slope = -e * recovery.val();
+    finite(T::lift_jet2_fn(
+        &[log, recovery],
+        (loss * recovery.val()).to_f64(),
+        |i| if i == 0 { slope } else { loss },
+        |i, j| match (i, j) {
+            (0, 0) => slope,
+            (1, 1) => Wide::ZERO,
+            _ => -e,
+        },
+    ))
+}
+
+// Flat credit λ and funding f. The leg is R λ A for A=∫exp(−(λ+f)t)dt.
+// Differentiate the integral before evaluating it. The ratio (1−Q)/(λ+f)
+// would lose the tiny terminal density in its time and credit derivatives.
+fn flat_recovery<T: Real>(s: &LandoCoxAffineDefaultSpec<T>, x: T, z: T, total: Wide) -> Result<T> {
+    let psi = s.base_default_hazard;
+    let r = s.risk_free_rate;
+    let lambda = of(psi.val()) + of(x.val());
+    let funding = of(r.val()) + of(z.val());
+    let t = of(s.maturity.val());
+    let u = (total * t).to_f64();
+    let q = Wide::from_log_product(1., -u);
+    let rr = s.recovery_rate;
+    if T::derivative_order() > 2 {
+        let dc = (psi - psi.val()) + (x - x.val());
+        let df = (r - r.val()) + (z - z.val());
+        let du = T::sum_products(&[
+            (of(1.), [dc + df, s.maturity]),
+            (total, [s.maturity - s.maturity.val(), T::one()]),
+        ]);
+        if u.abs() <= 1. {
+            let a = ql_math::ou_moments::decay_ratio(du + u);
+            return finite(T::sum_products(
+                &[psi, x].map(|h| (of(1.), [h, s.maturity, rr, a])),
+            ));
+        }
+        // R λ/(λ+f) (1 − exp(−u)). Form the share change from f dλ − λ df
+        // so the terminal density survives even at zero funding.
+        let share = lambda / total;
+        let first = T::sum_products(&[(funding / total / total, [dc]), (-share / total, [df])]);
+        let delta = quotient_change(first, dc + df, total);
+        let weight = T::sum_products(&[(share, [rr, T::one()]), (of(1.), [rr, delta])]);
+        return finite(nested_exp_cash(weight, of(1.) - q, T::zero(), -q, -du));
+    }
+    let tq = t * q;
+    // Moments of order 0, 1, 2. Integrate by parts away from zero.
+    let (a, b, c) = if u.abs() <= 1. {
+        let m3 = exponential_moment_values(u)[3];
+        let c = t * t * t * (q + total * t * m3) / 3.;
+        let b = (t * tq + total * c) * 0.5;
+        (tq + total * b, b, c)
+    } else {
+        let a = (of(1.) - q) / total;
+        let b = (a - tq) / total;
+        (a, b, (b * 2. - t * tq) / total)
+    };
+    let value = lambda * a;
+    let grad = [tq + funding * b, -lambda * b, lambda * q];
+    let cross = ((lambda - funding) * c - t * tq) * 0.5;
+    let hess = [
+        [-t * tq - funding * c, cross, q * (of(1.) - lambda * t)],
+        [cross, lambda * c, -lambda * tq],
+        [q * (of(1.) - lambda * t), -lambda * tq, -lambda * total * q],
+    ];
+    // Both credit components and both funding components share sensitivities.
+    let axis = [0, 0, 1, 1, 2, 3];
+    finite(T::lift_jet2_fn(
+        &[psi, x, r, z, s.maturity, rr],
+        (value * rr.val()).to_f64(),
+        |i| {
+            if axis[i] == 3 {
+                value
+            } else {
+                grad[axis[i]] * rr.val()
+            }
+        },
+        |i, j| match (axis[i], axis[j]) {
+            (3, 3) => Wide::ZERO,
+            (3, k) | (k, 3) => grad[k],
+            (a, b) => hess[a][b] * rr.val(),
+        },
     ))
 }
 
@@ -223,6 +333,7 @@ fn recovery<T: Real>(
     d: Factor<T>,
     l: Factor<T>,
     credit: [Part<T>; 3],
+    liquidity: [Part<T>; 2],
 ) -> Result<T> {
     if passive_zero(s.recovery_rate) {
         return Ok(T::zero());
@@ -230,46 +341,37 @@ fn recovery<T: Real>(
     let t = s.maturity;
     let r = s.risk_free_rate;
     let psi = s.base_default_hazard;
-    if passive_zero(r) && l.flat().is_some_and(passive_zero) {
-        return match log_factor(credit, t)? {
-            Some(log) => {
-                let e = Wide::from_log_product(1., log.val());
-                let loss = of(-log.val().exp_m1());
-                let m = -e * s.recovery_rate.val();
-                finite(T::lift_jet2_fn(
-                    &[log, s.recovery_rate],
-                    (loss * s.recovery_rate.val()).to_f64(),
-                    |i| if i == 0 { m } else { loss },
-                    |i, j| match (i, j) {
-                        (0, 0) => m,
-                        (1, 1) => Wide::ZERO,
-                        _ => -e,
-                    },
-                ))
-            }
-            None => Ok(s.recovery_rate),
-        };
+    let flat_liquidity = l.flat();
+    if passive_zero(r) && flat_liquidity.is_some_and(passive_zero) {
+        return recovered_loss(log_factor(credit, t)?, s.recovery_rate);
     }
-    if let (Some(x), Some(z)) = (d.flat(), l.flat()) {
-        let rates = [scalar(r), scalar(psi), scalar(x), scalar(z)];
-        let a = sum_w(&rates);
-        if (a * t.val() - of(10000.)).hi > 0. {
-            // The missed exponential is beyond all recoverable f64 scales.
-            let unit = of(1.).scale_exp2(-a.exp2);
-            let scaled_a = amount(rates, T::one(), unit)?;
-            let inv = T::one() / scaled_a;
-            return finite(ql_ad::sum_products(&[
-                (unit, [x, s.recovery_rate, inv]),
-                (unit, [psi, s.recovery_rate, inv]),
-            ]));
-        }
-        let u = amount(rates, t, of(1.))?;
-        let e = finite(decay_ratio(u))?;
-        return finite(ql_ad::sum_products(&[
-            (of(1.), [x, s.recovery_rate, t, e]),
-            (of(1.), [psi, s.recovery_rate, t, e]),
-        ]));
+    let flat_credit = d.flat();
+    let rates = [
+        scalar(r),
+        credit[0],
+        credit[1],
+        credit[2],
+        liquidity[0],
+        liquidity[1],
+    ];
+    let a = sum_w(&rates);
+    if let (Some(x), Some(z)) = (flat_credit, flat_liquidity) {
+        return flat_recovery(s, x, z, a);
     }
+    let horizon = a * t.val();
+    // With Q discounted survival, ∫hQ = 1−Q(T)−∫(r+f_liq)Q. This protects
+    // small credit derivatives after one decay time when credit dominates.
+    // A CIR forward is bounded by max(x,θ) since B′ + κB ≤ 1.
+    let credit_floor = of(psi.val()) + of(flat_credit.map_or(0., Real::val));
+    let funding_cap =
+        of(r.val()) + of(flat_liquidity.map_or(l.x.val().max(l.theta.val()), Real::val));
+    let complement = (horizon - of(1.)).hi > 0. && (credit_floor - funding_cap).hi >= 0.;
+    // At zero funding, drift and diffusion the credit-only value is exact.
+    // Integrate Q−S to keep the funding risk, including live zero CIR inputs.
+    let correction = !complement
+        && r.val() == -l.x.val()
+        && (l.k.val() == 0. || l.theta.val() == l.x.val())
+        && (l.sigma.val() == 0. || l.x.val() == 0.);
     // A single maturity-wide rule may entirely miss the front-loaded loss.
     // Split on the fastest credit/liquidity timescale, at either end for
     // negative rates; each subproblem estimates error on its own cash scale.
@@ -324,8 +426,17 @@ fn recovery<T: Real>(
             let Some(log) = log_factor(rates, v)? else {
                 return Ok(T::zero());
             };
-            let (unit, e) = exp_units(log)?;
-            let cash = [scalar(psi), d.forward[0], d.forward[1]]
+            let (unit, mut e) = exp_units(log)?;
+            if correction {
+                let funding = amount([rates[0], rates[4], rates[5]], v, of(1.))?;
+                e *= -funding.exp_m1();
+            }
+            let source = if complement {
+                [scalar(r), l.forward[0], l.forward[1]]
+            } else {
+                [scalar(psi), d.forward[0], d.forward[1]]
+            };
+            let cash = source
                 .map(|(w, [a, b, c, k])| (w * unit * width, [a, b, c, k, t, s.recovery_rate, e]));
             finite(ql_ad::sum_products(&cash))
         };
@@ -357,7 +468,14 @@ fn recovery<T: Real>(
         };
         value = next;
     }
-    finite(value + rem)
+    let leg = value + rem;
+    if complement {
+        finite(recovered_loss(log_factor(rates, t)?, s.recovery_rate)? - leg)
+    } else if correction {
+        finite(recovered_loss(log_factor(credit, t)?, s.recovery_rate)? + leg)
+    } else {
+        finite(leg)
+    }
 }
 
 /// Prices per unit face. Yield spreads refer to promised zero-coupon cash,
@@ -367,6 +485,10 @@ fn recovery<T: Real>(
 pub fn try_evaluate_lando_cox_affine_default_and_liquidity_decomposition<T: Real>(
     s: &LandoCoxAffineDefaultSpec<T>,
 ) -> Result<LandoCoxAffineDefaultReport<T>> {
+    ql_ad::TapeScope::rollback_on_err(|| evaluate(s))
+}
+
+fn evaluate<T: Real>(s: &LandoCoxAffineDefaultSpec<T>) -> Result<LandoCoxAffineDefaultReport<T>> {
     if !s.risk_free_rate.all_lanes_finite()
         || !(0. ..=1.).contains(&s.recovery_rate.val())
         || !s.recovery_rate.all_lanes_finite()
@@ -410,7 +532,7 @@ pub fn try_evaluate_lando_cox_affine_default_and_liquidity_decomposition<T: Real
     let credit = [psi, c1, c2];
     let liq = [l1, l2];
     let all = [psi, c1, c2, l1, l2];
-    let rec = recovery(s, d, l, credit)?;
+    let rec = recovery(s, d, l, credit, liq)?;
     let mut share = None;
     if s.base_default_hazard.val() == 0.
         && d.x.val() == 0.
@@ -430,12 +552,18 @@ pub fn try_evaluate_lando_cox_affine_default_and_liquidity_decomposition<T: Real
             let inv = of(1.) / t.val();
             let unit = of(1.).scale_exp2(inv.exp2);
             let m = inv.scale_exp2(-inv.exp2);
-            let iv = finite(T::lift_jet2_fn(
-                &[t],
-                m.to_f64(),
-                |_| -m / t.val(),
-                |_, _| m * 2. / t.val() / t.val(),
-            ))?;
+            let iv = finite(if T::derivative_order() > 2 {
+                let dt = t - t.val();
+                let first = T::sum_products(&[(-m / t.val(), [dt])]);
+                quotient_change(first, dt, of(t.val())) + m.to_f64()
+            } else {
+                T::lift_jet2_fn(
+                    &[t],
+                    m.to_f64(),
+                    |_| -m / t.val(),
+                    |_, _| m * 2. / t.val() / t.val(),
+                )
+            })?;
             let divide = |(w, mut factors): Part<T>| {
                 factors[3] = iv;
                 (w * unit, factors)

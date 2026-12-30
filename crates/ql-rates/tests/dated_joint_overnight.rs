@@ -275,3 +275,224 @@ fn structural_bounds_need_no_unused_fixing_or_volatility() {
         assert!((a - b).abs() < 1e-8, "{a} vs {b}");
     }
 }
+
+#[test]
+fn cdi_clips_effective_annual_quotes_before_business_day_compounding() {
+    let index = Arc::new(RateIndex::cdi());
+    let c = coupon(&index, 2, true);
+    let history = IndexFixings::try_new(&index, vec![(d(11), 0.025)]).unwrap();
+    let curve = FlatForwardCurve::new(d(31), 0.);
+    let m = IndexMarket {
+        as_of: d(17),
+        history: &history,
+        forward: &curve,
+        curve_clock: &Dc::Act365Fixed,
+        policy: Default::default(),
+    };
+    let plain = c
+        .local_bounded_value(
+            &m,
+            1e8,
+            -1.25,
+            0.015,
+            OvernightLocalBounds::Collar {
+                floor: 0.021,
+                cap: 0.049,
+            },
+            OvernightLocalProjection::KnownOnly,
+        )
+        .unwrap();
+    let trade = DatedJointOvernightCoupon::new(c, 1e8, -1.25, 0.015).unwrap();
+    let known = trade
+        .cash(&m, model(0.65), |_| panic!("published"))
+        .unwrap();
+    let fixed = trade
+        .cash(
+            &m,
+            LocalRfrJointModel {
+                floor: 0.04,
+                cap: 0.04,
+                ..model(0.65)
+            },
+            |_| panic!("constant"),
+        )
+        .unwrap();
+    assert!(known.all_known && fixed.all_known);
+    close(known.amount, plain.bounded_amount, 2e-9);
+    close(fixed.amount, plain.bounded_amount, 2e-9);
+}
+
+#[test]
+fn stochastic_cdi_uses_one_draw_per_anchor_and_the_full_fractional_power() {
+    let index = Arc::new(RateIndex::cdi());
+    let h = IndexFixings::empty(&index);
+    let curve = FlatForwardCurve::new(d(31), 0.);
+    let m = IndexMarket {
+        as_of: d(10),
+        history: &h,
+        forward: &curve,
+        curve_clock: &Dc::Act365Fixed,
+        policy: Default::default(),
+    };
+    // Direct one- and two-dimensional Gaussian integrations split at
+    // both clipping thresholds. Cutoff one reuses the second draw.
+    for (marginal, sd, expected) in [
+        (
+            OptionletModel::Normal,
+            [0.031, 0.025],
+            [-73463.42148788782, -65560.68407417154],
+        ),
+        (
+            OptionletModel::ShiftedLognormal { shift: 0.003 },
+            [0.5, 0.35],
+            [-76560.23960932476, -68533.7979907338],
+        ),
+    ] {
+        for cut in [1, 2] {
+            let c = DatedJointOvernightCoupon::new(coupon(&index, cut, true), 1e8, -1.25, 0.015)
+                .unwrap();
+            let mut calls = 0;
+            let v = c
+                .cash(
+                    &m,
+                    LocalRfrJointModel {
+                        marginal,
+                        ..model(0.65)
+                    },
+                    |_| {
+                        let value = ([0.032, 0.054][calls], sd[calls]);
+                        calls += 1;
+                        Some(value)
+                    },
+                )
+                .unwrap();
+            assert_eq!(calls, 3 - cut);
+            assert!(!v.all_known);
+            close(v.amount, expected[cut - 1], 1e-8);
+        }
+    }
+}
+
+#[test]
+fn a_daily_spread_needs_positive_applied_factors_only() {
+    let index = Arc::new(RateIndex::sofr());
+    let c = DatedJointOvernightCoupon::new(coupon(&index, 0, true), 1e6, 1., -400.).unwrap();
+    let curve = FlatForwardCurve::new(d(31), 0.);
+    let h = IndexFixings::empty(&index);
+    let m = IndexMarket {
+        as_of: d(10),
+        history: &h,
+        forward: &curve,
+        curve_clock: &Dc::Act365Fixed,
+        policy: Default::default(),
+    };
+    let v = c
+        .cash(
+            &m,
+            LocalRfrJointModel {
+                floor: -0.01,
+                cap: 0.01,
+                ..model(0.65)
+            },
+            |_| Some((400., 0.)),
+        )
+        .unwrap();
+    assert_eq!(v.amount, 0.);
+    assert!(!v.all_known);
+}
+
+#[test]
+fn external_spread_leaves_the_second_order_term_of_two_deterministic_resets() {
+    let index = Arc::new(
+        RateIndex::overnight(
+            "ON",
+            Arc::new(ql_time::BitsetCalendar::null_calendar()),
+            0,
+            0,
+            Dc::Act365Fixed,
+        )
+        .unwrap(),
+    );
+    let c = OvernightCoupon::resolve(
+        index.clone(),
+        d(11),
+        d(13),
+        d(14),
+        Dc::Act365Fixed,
+        OvernightConvention::default(),
+    )
+    .unwrap();
+    let z = FlatForwardCurve::new(d(10), 0.);
+    for r in [-1e-16, 1e-16] {
+        let h = IndexFixings::try_new(&index, vec![(d(11), r), (d(12), r)]).unwrap();
+        let trade = DatedJointOvernightCoupon::new(c.clone(), 1e40, 1., -r).unwrap();
+        for as_of in [d(10), d(13)] {
+            let m = IndexMarket {
+                as_of,
+                policy: Default::default(),
+                history: &h,
+                forward: &z,
+                curve_clock: &Dc::Act365Fixed,
+            };
+            for (floor, cap) in [(r, r), (-0.2, 0.2)] {
+                let v = trade
+                    .cash(
+                        &m,
+                        LocalRfrJointModel {
+                            floor,
+                            cap,
+                            ..model(0.5)
+                        },
+                        |_| Some((r, 0.)),
+                    )
+                    .unwrap();
+                assert_eq!(v.all_known, as_of == d(13) || floor == cap);
+                close(v.amount, 1e40 * (r / 365.).powi(2), 1e-9);
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_near_deterministic_shifted_fixing_preserves_the_variance_term() {
+    let idx = Arc::new(RateIndex::sofr());
+    let c = OvernightCoupon::resolve(
+        idx.clone(),
+        d(11),
+        d(15),
+        d(15),
+        Dc::Act360,
+        OvernightConvention {
+            lockout_days: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let market = IndexMarket {
+        as_of: d(10),
+        history: &IndexFixings::empty(&idx),
+        policy: Default::default(),
+        forward: &(),
+        curve_clock: &Dc::Act365Fixed,
+    };
+    let m = LocalRfrJointModel {
+        floor: -0.05,
+        cap: 0.05,
+        marginal: OptionletModel::ShiftedLognormal { shift: 0.05 },
+        correlation: 0.5,
+    };
+    let trade = DatedJointOvernightCoupon::new(c, 1e24, 1., 0.).unwrap();
+    let mut visits = 0;
+    let cash = trade
+        .cash(&market, m, |obs| {
+            visits += 1;
+            assert_eq!(obs.fixing_date, d(11));
+            Some((0., 1e-8))
+        })
+        .unwrap();
+    assert_eq!(visits, 1);
+    // E[(1+w1 X)(1+w2 X)-1] = w1*w2*Var(X). The upper cap is
+    // over 69 million standard deviations away in log coordinates.
+    let expected = 1e24 * 3. / (360. * 360.) * 0.05 * 0.05 * 1e-16f64.exp_m1();
+    close(cash.amount, expected, 1e-13);
+}

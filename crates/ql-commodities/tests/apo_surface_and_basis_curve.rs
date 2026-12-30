@@ -1283,3 +1283,430 @@ fn apo_volatility_is_invariant_to_forward_units() {
         "active zero beta",
     );
 }
+
+#[test]
+fn apo_surface_keeps_small_deviations_at_the_grid_and_between_dates() {
+    let v = Dual::<1>::variable(1e-200, 0);
+    let c = Dual::from_value;
+    let surface = CommodityApoSurface::build(
+        &[
+            CommodityApoPeriod::single(1.),
+            CommodityApoPeriod::from_observations(
+                2.,
+                vec![CommodityApoObservation::spot(2., 1e308); 2],
+            ),
+        ],
+        &[0.9, 1., 1.1],
+        |_| Ok(c(100.)),
+        |_| Ok(c(1.)),
+        |_, _| Ok(v),
+        CommodityApoSurfaceConfig::default()
+            .with_strike_extrapolation(CommodityApoStrikeExtrapolation::Linear),
+    )
+    .unwrap();
+    for t in [1., 1.5, 2.] {
+        for m in [0.9, 1., 1.1] {
+            let x = surface.implied_vol_by_moneyness(t, c(m)).unwrap();
+            assert_close(x.val / v.val, 1., 1e-14, "tiny vol");
+            assert_close(x.d[0], 1., 1e-14, "unit vega");
+        }
+    }
+}
+
+#[test]
+fn uniform_average_basis_rejects_unrepresentable_schedules() {
+    for (start, end, n) in [
+        (0., 1., usize::MAX),
+        (1., 1., usize::MAX),
+        (1., 1. + f64::EPSILON, 2),
+        (0., f64::from_bits(3), 4),
+    ] {
+        assert!(matches!(
+            CommodityAverageBasisPillar::uniform(start, end, n, 1.),
+            Err(CommoditySurfaceBasisError::InvalidInput(_))
+        ));
+    }
+    let spot = CommodityAverageBasisPillar::uniform(1., 1., 3, 1.).unwrap();
+    assert_eq!(spot.observation_times, [1.; 3]);
+}
+
+#[test]
+fn basis_repricing_is_invariant_to_price_and_observation_weight_units() {
+    let c = Dual::<1>::from_value;
+    for base in [1., 1e-100, 1e-200] {
+        let q = Dual::<1> {
+            val: base * 0.25,
+            d: [base],
+        };
+        let p = CommodityAverageBasisPillar::uniform(0., 1., 2, q).unwrap();
+        for w in [1., 1e308] {
+            let swap = p.clone().with_weights(vec![c(w); 2]);
+            let curve = CommodityAverageBasisPriceCurve::bootstrap(
+                CommodityBaseForwardCurve::flat(c(base)).unwrap(),
+                std::slice::from_ref(&swap),
+                CommodityAverageBasisCurveConfig::default()
+                    .with_convention(CommodityBasisConvention::Multiplicative),
+            )
+            .unwrap();
+            let reprice = curve
+                .average_basis_spread(&swap.observation_times, swap.weights.as_deref())
+                .unwrap();
+            assert_close(reprice.val / q.val, 1., 1e-14, "small basis");
+            assert_close(reprice.d[0] / base, 1., 1e-14, "small basis delta");
+        }
+    }
+    let pillars = [
+        CommodityAverageBasisPillar::uniform(0., 0.5, 1, 0.).unwrap(),
+        CommodityAverageBasisPillar::from_observations(0.5, 1., vec![0.5, 1.], 2e-20)
+            .with_weights(vec![1., 1e-20]),
+    ];
+    let curve = CommodityAverageBasisPriceCurve::bootstrap(
+        CommodityBaseForwardCurve::flat(10.).unwrap(),
+        &pillars,
+        CommodityAverageBasisCurveConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(curve.pillar_bases(), [0., 2.]);
+}
+
+#[test]
+fn signed_basis_interpolation_and_repricing_survive_an_unrepresentable_price_range() {
+    type D = Dual<2>;
+    let c = D::from_value;
+    let a = D::variable(-1e308, 0);
+    let b = D::variable(1e308, 1);
+    let linear = CommodityBaseForwardCurve::linear(vec![0., 1.], vec![a, b]).unwrap();
+    let stepped = CommodityBasisPriceCurve::from_add_basis(
+        CommodityBaseForwardCurve::flat(c(0.)).unwrap(),
+        &[
+            CommodityBasisPillar::new(0., a),
+            CommodityBasisPillar::new(1., b),
+        ],
+        true,
+        false,
+    )
+    .unwrap();
+    for (time, expected) in [(0.25, -5e307), (0.5, 0.), (0.75, 5e307)] {
+        for value in [linear.price(time), stepped.price(time)] {
+            let value = value.unwrap();
+            assert_eq!(value.val, expected);
+            assert_eq!(value.d, [1. - time, time]);
+        }
+    }
+}
+
+#[test]
+fn multiplicative_basis_reprices_a_spread_that_rounds_out_of_the_ratio() {
+    type D = Dual<2>;
+    let quote = D::variable(0.5, 0);
+    let base = D::variable(1e20, 1);
+    let c = CommodityAverageBasisPriceCurve::bootstrap(
+        CommodityBaseForwardCurve::flat(base).unwrap(),
+        &[
+            CommodityAverageBasisPillar::from_observations(0., 1., vec![1.], quote),
+            CommodityAverageBasisPillar::from_observations(0., 2., vec![1., 1.5, 2.], quote * 3.),
+        ],
+        CommodityAverageBasisCurveConfig::default()
+            .with_convention(CommodityBasisConvention::Multiplicative),
+    )
+    .unwrap();
+    for (j, observations) in [&[1.][..], &[1., 1.5, 2.][..]].into_iter().enumerate() {
+        let value = c.average_basis_spread(observations, None).unwrap();
+        let scale = 1. + 2. * j as f64;
+        assert_close(value.val, scale * 0.5, 2e-15, "par basis");
+        assert_close(value.d[0], scale, 2e-15, "quote delta");
+        assert_close(value.d[1], 0., 1e-35, "base delta");
+    }
+}
+
+#[test]
+fn multiplicative_basis_snapshots_keep_the_cash_offset_and_the_factor_shape() {
+    let curve = |base, q| {
+        CommodityAverageBasisPriceCurve::bootstrap(
+            CommodityBaseForwardCurve::flat(base).unwrap(),
+            &[CommodityAverageBasisPillar::from_observations(
+                0.,
+                1.,
+                vec![1.],
+                q,
+            )],
+            CommodityAverageBasisCurveConfig::default()
+                .with_convention(CommodityBasisConvention::Multiplicative),
+        )
+        .unwrap()
+    };
+    let a = curve(1e20, 0.5);
+    let b = curve(1e20, 1.);
+    assert_eq!(a.pillar_bases(), [1.]);
+    assert_eq!(a.pillar_bases(), b.pillar_bases());
+    assert_ne!(a, b);
+    let p = 1.5;
+    let q = 1.25 * f64::EPSILON;
+    let c = curve(p, q);
+    assert_eq!(c.price(1.).unwrap(), p + q);
+    assert_eq!(c.to_basis_curve().unwrap().price(1.).unwrap(), p + q);
+    assert_eq!(c.clone(), c);
+    let almost_worthless = curve(1.5, -1.5_f64.next_down());
+    assert_eq!(almost_worthless.price(1.).unwrap(), f64::EPSILON);
+}
+
+#[test]
+fn interpolated_multiplicative_offsets_survive_between_exact_factor_pillars() {
+    let curve = CommodityAverageBasisPriceCurve::bootstrap(
+        CommodityBaseForwardCurve::flat(1.5).unwrap(),
+        &[
+            CommodityAverageBasisPillar::from_observations(0., 1., vec![1.], 0.),
+            CommodityAverageBasisPillar::from_observations(1., 2., vec![2.], 1.5 * f64::EPSILON),
+        ],
+        CommodityAverageBasisCurveConfig::default()
+            .with_convention(CommodityBasisConvention::Multiplicative),
+    )
+    .unwrap();
+    assert_eq!(curve.pillar_bases(), [1., 1. + f64::EPSILON]);
+    assert_eq!(
+        curve.average_basis_spread(&[1.5], None).unwrap(),
+        0.75 * f64::EPSILON
+    );
+    assert_eq!(curve.price(1.5).unwrap(), 1.5_f64.next_up());
+    assert_eq!(
+        curve.to_basis_curve().unwrap().price(1.5).unwrap(),
+        curve.price(1.5).unwrap()
+    );
+}
+
+#[test]
+fn total_variance_uses_the_fixing_clock_and_keeps_finite_width() {
+    use ql_ad::Dual2;
+    type D = Dual2<1>;
+    let c = D::from_value;
+    for (t, v) in [
+        (1e-320_f64, 2e159_f64),
+        (1., 30.),
+        (1e300, 1e-200),
+        (1e300, 3e-149),
+    ] {
+        let w = D::variable(v * t.sqrt(), 0);
+        let period = CommodityApoPeriod::uniform(t, vec![t, t]);
+        let surface = CommodityApoSurface::build(
+            &[period],
+            &[1.],
+            |_| Ok(c(1.)),
+            |_| Ok(c(1.)),
+            |_, _| Ok(w / t.sqrt()),
+            CommodityApoSurfaceConfig::default(),
+        )
+        .unwrap();
+        let annual = surface.implied_vol(t, c(1.)).unwrap();
+        let variance = surface.total_variance(t, c(1.)).unwrap();
+        let price = surface.price_apo_option(t, c(1.), true).unwrap();
+        assert_close(annual.val / v, 1., 4e-14, "annualized");
+        assert_close(annual.d1[0] * t.sqrt(), 1., 4e-14, "dVol/dWidth");
+        assert_close(variance.val / (w.val * w.val), 1., 5e-14, "total variance");
+        assert_close(variance.d2[0][0], 2., 5e-12, "width curvature");
+        assert_close(
+            price.val / black76_price(1., 1., w.val, 1., 1., true),
+            1.,
+            4e-14,
+            "call",
+        );
+    }
+}
+
+#[test]
+fn huge_variance_is_matched_in_log_space_before_discounting() {
+    // At 30 and 29 annualized vol, same clock and equal weights,
+    // E[A²]/E[A]² = (exp(900)+2 exp(870)+exp(841))/4.
+    let period = CommodityApoPeriod::from_observations(
+        1.,
+        vec![
+            CommodityApoObservation::future(1., 1., 1.),
+            CommodityApoObservation::future(1., 2., 1.),
+        ],
+    );
+    let quotes = std::cell::Cell::new(0);
+    let s = CommodityApoSurface::build(
+        &[period],
+        &[1.],
+        |_| Ok(1.),
+        |_| Ok(0.9),
+        |_, _| {
+            let n = quotes.get();
+            quotes.set(n + 1);
+            Ok(30. - n as f64)
+        },
+        CommodityApoSurfaceConfig::default(),
+    )
+    .unwrap();
+    let expected = 900. + ((1. + 2. * (-30_f64).exp() + (-59_f64).exp()) * 0.25).ln();
+    assert_eq!(quotes.get(), 2);
+    assert_close(
+        s.total_variance(1., 1.).unwrap(),
+        expected,
+        4e-13,
+        "log moment",
+    );
+}
+
+#[test]
+fn negative_quotes_use_the_weighted_shifted_mean_in_the_smile_and_payoff() {
+    // At -1 plus one or two ulps, even a rounded average loses the cash difference.
+    let x = -1_f64 + f64::EPSILON;
+    let y = x + f64::EPSILON;
+    let period = CommodityApoPeriod::from_observations(
+        1.,
+        vec![
+            CommodityApoObservation::future(1., 1., 3.),
+            CommodityApoObservation::future(1., 2., 1.),
+        ],
+    );
+    let s = CommodityApoSurface::build(
+        &[period],
+        &[1.],
+        |t| Ok(if t == 1. { x } else { y }),
+        |_| Ok(1.),
+        |_, _| Ok(0.25),
+        CommodityApoSurfaceConfig::default().with_displacement(1.),
+    )
+    .unwrap();
+    let call = s.price_apo_option(1., x, true).unwrap() / f64::EPSILON;
+    let put = s.price_apo_option(1., x, false).unwrap() / f64::EPSILON;
+    assert_close(s.implied_vol(1., x).unwrap(), 0.25, 2e-15, "same shock");
+    assert_close(call - put, 0.25, 2e-15, "parity");
+    assert_close(
+        call,
+        black76_price(1.25, 1., 0.25, 1., 1., true),
+        2e-15,
+        "shifted price",
+    );
+}
+
+#[test]
+fn small_weight_retains_a_large_variance_contribution() {
+    let v = 20_f64;
+    let period = CommodityApoPeriod::from_observations(
+        1.,
+        vec![
+            CommodityApoObservation::spot(1., 1e-200),
+            CommodityApoObservation::spot(0.5, 1.),
+        ],
+    );
+    let expected = (1e-200 * (v * v * 0.5).exp()).powi(2);
+    for level in [1., 1e-200, 1e200] {
+        let s = CommodityApoSurface::build(
+            std::slice::from_ref(&period),
+            &[1.],
+            |_| Ok(level),
+            |_| Ok(1.),
+            |t, _| Ok(if t == 1. { v } else { 0. }),
+            CommodityApoSurfaceConfig::default(),
+        )
+        .unwrap();
+        assert_close(
+            s.total_variance(1., level).unwrap() / expected,
+            1.,
+            2e-14,
+            "small contribution",
+        );
+    }
+}
+
+#[test]
+fn shifted_node_strike_keeps_the_quoted_forward_at_extreme_displacements() {
+    let x = -1e300_f64;
+    let d = 1e300_f64.next_up();
+    for (f, shift, m, expected) in [(x, d, 1e10, (x + d).mul_add(1e10, -d)), (1., 1e200, 1., 1.)] {
+        let s = CommodityApoSurface::build(
+            &[CommodityApoPeriod::single(1.)],
+            &[m],
+            |_| Ok(f),
+            |_| Ok(1.),
+            |_, _| Ok(0.25),
+            CommodityApoSurfaceConfig::default().with_displacement(shift),
+        )
+        .unwrap();
+        assert_eq!(s.slices()[0].strikes[0], expected);
+    }
+}
+
+#[test]
+fn interpolation_and_flat_variance_keep_the_total_width_across_extreme_clocks() {
+    let early = 1e-320_f64;
+    let late = 1e300_f64;
+    let w = Dual::<1>::variable(0.2, 0);
+    for periods in [
+        vec![CommodityApoPeriod::single(early)],
+        vec![
+            CommodityApoPeriod::single(early),
+            CommodityApoPeriod::single(late),
+        ],
+    ] {
+        let s = CommodityApoSurface::build(
+            &periods,
+            &[1.],
+            |_| Ok(Dual::from_value(1.)),
+            |_| Ok(Dual::from_value(1.)),
+            |t, _| Ok(w / t.sqrt()),
+            CommodityApoSurfaceConfig::default()
+                .with_time_extrapolation(CommodityApoTimeExtrapolation::FlatVariance),
+        )
+        .unwrap();
+        for t in [1e-200, 1., late / 2., late] {
+            let var = s.total_variance(t, Dual::from_value(1.)).unwrap();
+            assert_close(var.val, 0.04, 3e-15, "constant variance");
+            assert_close(var.d[0], 0.4, 3e-15, "constant width vega");
+            assert_eq!(s.discount_factor(t).unwrap().val, 1.);
+        }
+    }
+}
+
+#[test]
+fn overlapping_signed_basis_coupons_keep_a_small_intermediate_quote() {
+    type D = Dual<1>;
+    let c = D::from_value;
+    let q = D::variable(0.5, 0);
+    for convention in [
+        CommodityBasisConvention::Additive,
+        CommodityBasisConvention::Subtractive,
+        CommodityBasisConvention::Multiplicative,
+    ] {
+        let pillars = [
+            CommodityAverageBasisPillar::from_observations(0., 1., vec![1.], c(1e20)),
+            CommodityAverageBasisPillar::from_observations(1., 2., vec![2.], q),
+            CommodityAverageBasisPillar::from_observations(2., 3., vec![3.], c(-1e20)),
+            CommodityAverageBasisPillar::from_observations(0., 4., vec![1., 2., 3., 4.], c(0.)),
+        ];
+        let base = if convention == CommodityBasisConvention::Multiplicative {
+            1e21
+        } else {
+            0.
+        };
+        let curve = CommodityAverageBasisPriceCurve::bootstrap(
+            CommodityBaseForwardCurve::flat(c(base)).unwrap(),
+            &pillars,
+            CommodityAverageBasisCurveConfig::default()
+                .with_convention(convention)
+                .with_enforce_positive_price(false),
+        )
+        .unwrap();
+        for (window, expected) in [
+            (&[4.][..], -q),
+            (&[1., 2., 3., 4.][..], c(0.)),
+            (&[1., 2., 3., 2.][..], q * 0.5),
+        ] {
+            let value = curve.average_basis_spread(window, None).unwrap();
+            assert_close(value.val, expected.val, 3e-16, "signed basis");
+            assert_close(value.d[0], expected.d[0], 5e-16, "quote delta");
+        }
+        if convention != CommodityBasisConvention::Multiplicative {
+            let sign = if convention == CommodityBasisConvention::Additive {
+                1.
+            } else {
+                -1.
+            };
+            assert_eq!(
+                curve.average_local_price(&[1., 2., 3., 2.], None).unwrap(),
+                q * (0.5 * sign)
+            );
+        }
+    }
+}

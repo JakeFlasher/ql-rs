@@ -2,12 +2,11 @@
 use super::arena_core::DIRECTORY_LOCKS;
 use super::arena_core::{
     ActiveFastState, AdjointResult, ArenaTape, CONST_IDX, JET2_TAG_BITS, OPTIONAL_STATE_PUBLISHED,
-    OpKey, OpRecord, SECOND_ORDER_DEMAND, TapeVar, flush_active_fast, optional_state_published,
-    prefix_last_key,
+    OpKey, OpRecord, SECOND_ORDER_DEMAND, SweepScalar, TapeVar, depends_on_jet, flush_active_fast,
+    optional_state_published, prefix_last_key, reverse_block,
 };
 use super::checkpoint::{
-    CheckpointValue, LIMB_BLOCK_CAP, LimbSlab, QuarantineRing, TwoTierSlab, checkpoints,
-    impl_indexed_slot,
+    CheckpointValue, LimbSlab, QuarantineRing, TwoTierSlab, checkpoints, impl_indexed_slot,
 };
 use super::real_ops_and_revolve::{div_jet2, div_partials_normal, ln_jet2, ln_partials_normal};
 use crate::scalar::{
@@ -33,10 +32,12 @@ impl ArenaTape<f64> {
         }
         let address = self.ops.as_ptr() as usize;
         let mut metadata = metadata();
-        if !had_alloc {
+        let slot = if had_alloc {
+            metadata.lookup(self.tape_id, &self.ops, true, self.is_active_scope())
+        } else {
             metadata.recycle_address(self.tape_id, address);
-        }
-        let slot = metadata.lookup(self.tape_id, &self.ops, true, self.is_active_scope());
+            Some(metadata.create_empty_owner(self.tape_id, address, self.is_active_scope()))
+        };
         if slot.is_some_and(|id| metadata.slots.get(id).hessian_enabled) {
             return;
         }
@@ -133,18 +134,19 @@ impl ArenaTape<f64> {
 
     // One small node per active product. The connecting additions have unit
     // weights; reverse accumulation remains wide across the complete sum.
-    pub(super) fn record_product_sum<const M: usize>(
+    pub(super) fn record_product_sum(
         &mut self,
-        terms: &[(ScaledJetCoeff, [TapeVar<f64>; M])],
+        terms: &[(ScaledJetCoeff, impl AsRef<[TapeVar<f64>]>)],
         value: f64,
     ) -> TapeVar<f64> {
         // Check the whole sum before recording can reuse a discarded slot.
-        for x in terms.iter().flat_map(|(_, xs)| xs) {
+        for x in terms.iter().flat_map(|(_, xs)| xs.as_ref()) {
             self.check_parent(x);
         }
         let mut out = self.constant(value);
         for (c, xs) in terms
             .iter()
+            .map(|(c, xs)| (c, xs.as_ref()))
             .filter(|(_, xs)| xs.iter().any(|x| x.idx != CONST_IDX))
         {
             let first = out.idx == CONST_IDX;
@@ -155,7 +157,7 @@ impl ArenaTape<f64> {
                     let width = jet.inputs.len();
                     for (i, &p) in pos.iter().enumerate() {
                         let Some(p) = p else { continue };
-                        jet.grad[p].add_value(&crate::products::partial(*c, xs, i, M));
+                        jet.grad[p].add_value(&crate::products::partial(*c, xs, i, xs.len()));
                         if !second {
                             continue;
                         }
@@ -371,12 +373,53 @@ impl ArenaTape<f64> {
         self.record_binary_with_hessian(a, b, a.val * b.val, b.val, a.val, [0.0, 1.0, 0.0])
     }
     pub fn div(&mut self, a: TapeVar<f64>, b: TapeVar<f64>) -> TapeVar<f64> {
+        self.record_division(a, b, self.hessian_enabled())
+    }
+
+    // For a/b with a = k*b + c (or the reverse), adjacent local
+    // partials can cancel down to the spread c. Keep them on one scale.
+    fn division_cancels(&self, a: TapeVar, b: TapeVar, second: bool) -> bool {
+        if a.idx == CONST_IDX || b.idx == CONST_IDX {
+            return false;
+        }
+        let (parent, child) = if a.idx < b.idx { (a, b) } else { (b, a) };
+        let Some(op) = self.ops.get(child.idx as usize) else {
+            return false;
+        };
+        let weight = match (op.lhs == parent.idx, op.rhs == parent.idx) {
+            (true, false) => op.w_lhs,
+            (false, true) => op.w_rhs,
+            (true, true) => op.w_lhs + op.w_rhs,
+            _ => return false,
+        };
+        let contribution = parent.val * weight;
+        let tolerance = f64::EPSILON.sqrt() * child.val.abs();
+        // The mixed terms also cancel at k*x = y in x/(k*x+y), and
+        // at par in relative changes of the form (x*y-x)/x.
+        (child.val - contribution).abs() <= tolerance
+            || (second
+                && if b.idx == child.idx {
+                    (child.val - 2. * contribution).abs() <= tolerance
+                } else {
+                    child.val.abs() <= f64::EPSILON.sqrt() * contribution.abs()
+                })
+    }
+
+    pub(super) fn record_division(
+        &mut self,
+        a: TapeVar<f64>,
+        b: TapeVar<f64>,
+        second: bool,
+    ) -> TapeVar<f64> {
         if (a.idx != CONST_IDX || b.idx != CONST_IDX)
             && a.val.is_finite()
             && b.val.is_finite()
             && b.val != 0.0
         {
-            if !div_partials_normal(a, b, self.hessian_enabled()) {
+            if a.shares_recorded_node(&b) {
+                return self.record_unary(a, 1., 0.);
+            }
+            if !div_partials_normal(a, b, second) || self.division_cancels(a, b, second) {
                 return self.div_wide(a, b);
             }
             if a.val == 0.0 {
@@ -394,27 +437,38 @@ impl ArenaTape<f64> {
                 }
             }
         }
-        self.record_binary_with_hessian(
-            a,
-            b,
-            a.val / b.val,
-            1.0 / b.val,
-            -a.val / (b.val * b.val),
-            [
-                0.0,
-                -1.0 / (b.val * b.val),
-                2.0 * a.val / (b.val * b.val * b.val),
-            ],
-        )
+        let q = a.val / b.val;
+        let b2 = b.val * b.val;
+        let h_ab = -1.0 / b2;
+        let (wb, h_bb) = if q.is_normal() {
+            (-q / b.val, -2.0 * q * h_ab)
+        } else {
+            (-a.val / b2, 2.0 * a.val / (b2 * b.val))
+        };
+        self.record_binary_with_hessian(a, b, q, 1.0 / b.val, wb, [0.0, h_ab, h_bb])
     }
     #[cold]
     #[inline(never)]
     fn div_wide(&mut self, a: TapeVar<f64>, b: TapeVar<f64>) -> TapeVar<f64> {
-        self.record_jet2_terms(&[a, b], a.val / b.val, &[div_jet2(a.val, b.val)])
+        self.record_jet2_terms(&[a, b], a.val / b.val, &div_jet2(a.val, b.val))
     }
     pub fn exp(&mut self, a: TapeVar<f64>) -> TapeVar<f64> {
         let v = a.val.exp();
-        self.record_unary_with_hessian(a, v, v, v)
+        self.record_exp(a, v, v)
+    }
+    pub(super) fn record_exp(&mut self, a: TapeVar, value: f64, slope: f64) -> TapeVar {
+        if a.idx != CONST_IDX && !slope.is_normal() && a.val.abs() <= 4096. {
+            let w = crate::dual::exp_coefficient(a.val);
+            return self.record_jet2_terms(
+                &[a],
+                value,
+                &[Jet2Term {
+                    grad: [w],
+                    hess: [[w]],
+                }],
+            );
+        }
+        self.record_unary_with_hessian(a, value, slope, slope)
     }
     pub fn ln(&mut self, a: TapeVar<f64>) -> TapeVar<f64> {
         if a.idx != CONST_IDX
@@ -439,7 +493,10 @@ impl ArenaTape<f64> {
         if !self.contains_var(&output) {
             return None;
         }
-        let tagged = self.ops.iter().any(|op| op.jet_uid().is_some());
+        let tagged = output.idx != CONST_IDX
+            && depends_on_jet(&self.ops[..=output.idx as usize], 0, |i| {
+                i == output.idx as usize
+            });
         let nodes = if tagged || optional_state_published() {
             let mut metadata = metadata();
             let address = self.ops.as_ptr() as usize;
@@ -452,8 +509,8 @@ impl ArenaTape<f64> {
             if tagged {
                 metadata.jet_nodes(self.tape_id, &self.ops, self.ops.capacity() > 0)
             } else {
-                // Public truncation may have removed the last jet. Retire its
-                // storage, without materializing a node view for a plain sweep.
+                // Keep metadata synchronized after movement or truncation
+                // without materializing a node view for a plain sweep.
                 metadata.lookup(
                     self.tape_id,
                     &self.ops,
@@ -465,43 +522,36 @@ impl ArenaTape<f64> {
         } else {
             None
         };
-        if let Some(nodes) = nodes {
-            let adjoints = self
-                .wide_gradient(output, &nodes.nodes)
-                .iter()
-                .map(WideVal::to_f64)
-                .collect();
-            return Some(AdjointResult {
-                adjoints,
-                output: output.idx,
-                tape_id: self.tape_id,
-            });
-        }
+        let adjoints = if let Some(nodes) = nodes {
+            let mut seeds = vec![0.; self.len()];
+            if output.idx != CONST_IDX {
+                seeds[output.idx as usize] = 1.;
+            }
+            rounded_gradient(&self.ops, &nodes.nodes, &seeds)
+        } else if let Some(a) = self.plain_gradient_adjoints::<f64>(output) {
+            a
+        } else {
+            self.plain_gradient_adjoints::<ScaledJetCoeff>(output)
+                .expect("scaled adjoints cannot lose range")
+                .into_iter()
+                .map(ScaledJetCoeff::to_f64)
+                .collect()
+        };
         Some(AdjointResult {
-            adjoints: self.plain_gradient_adjoints(output),
+            adjoints,
             output: output.idx,
             tape_id: self.tape_id,
         })
     }
 
-    fn plain_gradient_adjoints(&self, output: TapeVar<f64>) -> Vec<f64> {
-        let mut a = vec![0.0; self.ops.len()];
-        if output.idx != CONST_IDX && (output.idx as usize) < a.len() {
-            a[output.idx as usize] = 1.0;
+    fn plain_gradient_adjoints<S: SweepScalar>(&self, output: TapeVar<f64>) -> Option<Vec<S>> {
+        let mut a = vec![S::default(); self.ops.len()];
+        if output.idx != CONST_IDX {
+            a[output.idx as usize] = S::seed(1.);
         }
-        for (i, op) in self.ops.iter().enumerate().rev() {
-            let g = a[i];
-            if g == 0.0 {
-                continue;
-            }
-            if op.lhs != CONST_IDX && op.w_lhs != 0.0 {
-                a[op.lhs as usize] += g * op.w_lhs;
-            }
-            if op.rhs != CONST_IDX && op.w_rhs != 0.0 {
-                a[op.rhs as usize] += g * op.w_rhs;
-            }
-        }
-        a
+        reverse_block(&self.ops, &mut a, self.ops.len(), 0, S::accumulate)
+            .is_none()
+            .then_some(a)
     }
 
     pub fn gradient_from(&self, output: TapeVar<f64>) -> AdjointResult {
@@ -556,276 +606,110 @@ impl ArenaTape<f64> {
             let nodes = metadata.node_view(id);
             (hessian_ops, nodes)
         };
-        if let Some(nodes) = nodes {
+        if let Some(nodes) = nodes
+            && out.idx != CONST_IDX
+            && depends_on_jet(&self.ops[..=out.idx as usize], 0, |i| i == out.idx as usize)
+        {
             return self.wide_value_grad_and_hessian(out, vars, &hessian_ops, &nodes.nodes);
         }
+        self.plain_value_grad_and_hessian::<f64>(out, vars, &hessian_ops)
+            .or_else(|| {
+                self.plain_value_grad_and_hessian::<ScaledJetCoeff>(out, vars, &hessian_ops)
+            })
+            .expect("scaled adjoints cannot lose range")
+    }
 
+    fn plain_value_grad_and_hessian<S: SweepScalar>(
+        &self,
+        out: &TapeVar<f64>,
+        vars: &[TapeVar<f64>],
+        hessian_ops: &[[f64; 3]],
+    ) -> Option<(f64, Vec<f64>, Vec<Vec<f64>>)> {
         let len = self.ops.len();
-        let bar = self.plain_gradient_adjoints(*out);
-        // Inactive tangent/adjoint paths must not pick up singular local partials.
-        let weighted = |weight: f64, tangent: f64| {
-            if weight == 0.0 || tangent == 0.0 {
-                0.0
-            } else {
-                weight * tangent
-            }
-        };
+        let bar = self.plain_gradient_adjoints::<S>(*out)?;
         let gradient = vars
             .iter()
             .map(|var| {
                 if var.idx == CONST_IDX {
                     0.0
                 } else {
-                    bar[var.idx as usize]
+                    bar[var.idx as usize].rounded()
                 }
             })
             .collect::<Vec<_>>();
         let mut hessian = vec![vec![0.0; vars.len()]; vars.len()];
-        let mut dot = vec![0.0; len];
-        let mut dbar = vec![0.0; len];
+        let mut dot = vec![S::default(); len];
+        let mut dbar = vec![S::default(); len];
         for (col, var) in vars.iter().enumerate() {
             if var.idx == CONST_IDX {
                 continue;
             }
-            dot.fill(0.0);
-            dot[var.idx as usize] = 1.0;
+            dot.fill(S::default());
+            dot[var.idx as usize] = S::seed(1.);
             for (k, op) in self.ops.iter().enumerate() {
                 if op.lhs == CONST_IDX && op.rhs == CONST_IDX {
                     continue;
                 }
                 let dl = if op.lhs == CONST_IDX {
-                    0.0
+                    S::default()
                 } else {
                     dot[op.lhs as usize]
                 };
                 let dr = if op.rhs == CONST_IDX {
-                    0.0
+                    S::default()
                 } else {
                     dot[op.rhs as usize]
                 };
-                dot[k] += weighted(op.w_lhs, dl) + weighted(op.w_rhs, dr);
+                dot[k] = dot[k].plus(
+                    dl.weighted(S::seed(op.w_lhs))?
+                        .plus(dr.weighted(S::seed(op.w_rhs))?)?,
+                )?;
             }
-            dbar.fill(0.0);
+            dbar.fill(S::default());
             for (k, op) in self.ops.iter().enumerate().rev() {
                 let b = bar[k];
                 let db = dbar[k];
-                if b == 0.0 && db == 0.0 {
+                if b == S::default() && db == S::default() {
                     continue;
                 }
                 let local = hessian_ops[k];
                 let dl = if op.lhs == CONST_IDX {
-                    0.0
+                    S::default()
                 } else {
                     dot[op.lhs as usize]
                 };
                 let dr = if op.rhs == CONST_IDX {
-                    0.0
+                    S::default()
                 } else {
                     dot[op.rhs as usize]
                 };
+                let update = |sum: S, weight, h_l, h_r| {
+                    let h_dot = dl
+                        .weighted(S::seed(h_l))?
+                        .plus(dr.weighted(S::seed(h_r))?)?;
+                    sum.plus(db.weighted(S::seed(weight))?.plus(b.weighted(h_dot)?)?)
+                };
                 if op.lhs != CONST_IDX {
-                    dbar[op.lhs as usize] += weighted(db, op.w_lhs)
-                        + weighted(b, weighted(local[0], dl) + weighted(local[1], dr));
+                    let lhs = &mut dbar[op.lhs as usize];
+                    *lhs = update(*lhs, op.w_lhs, local[0], local[1])?;
                 }
                 if op.rhs != CONST_IDX {
-                    dbar[op.rhs as usize] += weighted(db, op.w_rhs)
-                        + weighted(b, weighted(local[1], dl) + weighted(local[2], dr));
+                    let rhs = &mut dbar[op.rhs as usize];
+                    *rhs = update(*rhs, op.w_rhs, local[1], local[2])?;
                 }
             }
             for (row, row_var) in vars.iter().enumerate() {
                 if row_var.idx != CONST_IDX {
-                    hessian[row][col] = dbar[row_var.idx as usize];
+                    hessian[row][col] = dbar[row_var.idx as usize].rounded();
                 }
             }
         }
-        (out.val, gradient, hessian)
-    }
-
-    fn wide_gradient(&self, out: TapeVar<f64>, nodes: &HashMap<u64, TapeJet2Node>) -> Vec<WideVal> {
-        let mut bar = vec![WideVal::default(); self.ops.len()];
-        if out.idx != CONST_IDX {
-            bar[out.idx as usize] = WideVal::from_f64(1.0);
-        }
-        wide_propagate(&self.ops, &mut bar, self.ops.len(), 0, nodes);
-        bar
-    }
-
-    fn wide_value_grad_and_hessian(
-        &self,
-        out: &TapeVar<f64>,
-        vars: &[TapeVar<f64>],
-        hessian_ops: &[[f64; 3]],
-        nodes: &HashMap<u64, TapeJet2Node>,
-    ) -> (f64, Vec<f64>, Vec<Vec<f64>>) {
-        let len = self.ops.len();
-        let bar = self.wide_gradient(*out, nodes);
-        let gradient = vars
-            .iter()
-            .map(|var| {
-                if var.idx == CONST_IDX {
-                    0.0
-                } else {
-                    bar[var.idx as usize].to_f64()
-                }
-            })
-            .collect();
-        let mut hessian = vec![vec![0.0; vars.len()]; vars.len()];
-        let keep = vars
-            .iter()
-            .filter(|x| x.idx != CONST_IDX)
-            .map(|x| x.idx as usize + 1)
-            .max()
-            .unwrap_or(0);
-        let mut dot = Vec::with_capacity(len);
-        let mut dbar = Vec::with_capacity(len);
-        for (col, var) in vars.iter().enumerate() {
-            if var.idx == CONST_IDX {
-                continue;
-            }
-            dot.resize_with(len, WideVal::default);
-            dot[var.idx as usize] = WideVal::from_f64(1.0);
-            for (k, op) in self.ops.iter().enumerate() {
-                if let Some(node) = op.jet_uid().and_then(|uid| nodes.get(&uid)) {
-                    for (&idx, grad) in node.inputs.iter().zip(&node.grad) {
-                        let contribution = grad.mul(&dot[idx as usize]);
-                        dot[k].add_assign(&contribution);
-                    }
-                } else {
-                    for (idx, weight) in [(op.lhs, op.w_lhs), (op.rhs, op.w_rhs)] {
-                        if idx != CONST_IDX && weight != 0.0 {
-                            let contribution = dot[idx as usize].mul_f64(weight);
-                            dot[k].add_assign(&contribution);
-                        }
-                    }
-                }
-            }
-            dbar.clear();
-            dbar.resize_with(len, WideVal::default);
-            for (k, op) in self.ops.iter().enumerate().rev() {
-                // Both sweeps use only earlier parents. Release spilled limbs
-                // as we pass them, keeping the requested adjoints for readout.
-                dot.truncate(k);
-                dbar.truncate((k + 1).max(keep));
-                if bar[k].is_zero() && dbar[k].is_zero() {
-                    continue;
-                }
-                if let Some(node) = op.jet_uid().and_then(|uid| nodes.get(&uid)) {
-                    let width = node.inputs.len();
-                    let finite_bar = bar[k].raw_parts().1 == 0.0;
-                    for (a, &idx) in node.inputs.iter().enumerate() {
-                        let contribution = node.grad[a].mul(&dbar[k]);
-                        dbar[idx as usize].add_assign(&contribution);
-                        if finite_bar && !bar[k].is_zero() {
-                            let mut h_dot = WideVal::default();
-                            for (b, &idx_b) in node.inputs.iter().enumerate() {
-                                // Zero tangents must not touch even IEEE-special coefficients.
-                                if !dot[idx_b as usize].is_zero() {
-                                    h_dot.add_assign(
-                                        &node.hess[a * width + b].mul(&dot[idx_b as usize]),
-                                    );
-                                }
-                            }
-                            let contribution = bar[k].mul_wide(&h_dot);
-                            dbar[idx as usize].add_assign(&contribution);
-                        }
-                    }
-                    if !finite_bar {
-                        // Only exceptional adjoints need the original (term, a) rows.
-                        let metadata = metadata();
-                        let mut entries = metadata
-                            .rows
-                            .chain(node.rows_head)
-                            .flat_map(|id| metadata.rows.get(id).iter())
-                            .take(node.rows_len);
-                        while let Some(row) = entries.next() {
-                            let mut h_dot = WideVal::default();
-                            let mut row_entries = entries.by_ref().take(row.row_len as usize);
-                            while let Some(entry) = row_entries.next() {
-                                let tangent = &dot[node.inputs[entry.index as usize] as usize];
-                                if entry.row_len > 1 {
-                                    // Symmetric rational halves or expansion limbs belong to
-                                    // ONE coefficient, even if the tangent is infinite.
-                                    let mut c = WideVal::default();
-                                    c.add_rational_coeff(entry.coeff);
-                                    for _ in 1..entry.row_len {
-                                        c.add_rational_coeff(
-                                            row_entries
-                                                .next()
-                                                .expect("missing Jet2 coefficient part")
-                                                .coeff,
-                                        );
-                                    }
-                                    if !tangent.is_zero() {
-                                        h_dot.add_assign(&tangent.mul_wide(&c));
-                                    }
-                                } else if !tangent.is_zero() {
-                                    h_dot.add_assign(&tangent.mul_rational_coeff(entry.coeff));
-                                }
-                            }
-                            dbar[node.inputs[row.index as usize] as usize]
-                                .add_assign(&bar[k].mul_wide(&h_dot));
-                        }
-                    }
-                } else {
-                    let [h_ll, h_lr, h_rr] = hessian_ops[k];
-                    for (idx, weight, h_l, h_r) in [
-                        (op.lhs, op.w_lhs, h_ll, h_lr),
-                        (op.rhs, op.w_rhs, h_lr, h_rr),
-                    ] {
-                        if idx == CONST_IDX {
-                            continue;
-                        }
-                        let mut contribution = dbar[k].mul_f64(weight);
-                        if !bar[k].is_zero() {
-                            let mut h_dot = WideVal::default();
-                            for (input, h) in [(op.lhs, h_l), (op.rhs, h_r)] {
-                                if input != CONST_IDX && h != 0.0 {
-                                    h_dot.add_assign(&dot[input as usize].mul_f64(h));
-                                }
-                            }
-                            contribution.add_assign(&bar[k].mul_wide(&h_dot));
-                        }
-                        dbar[idx as usize].add_assign(&contribution);
-                    }
-                }
-            }
-            for (row, var) in vars.iter().enumerate() {
-                if var.idx != CONST_IDX {
-                    hessian[row][col] = dbar[var.idx as usize].to_f64();
-                }
-            }
-        }
-        (out.val, gradient, hessian)
+        Some((out.val, gradient, hessian))
     }
 }
 
-pub(super) fn wide_propagate(
-    ops: &[OpRecord<f64>],
-    bar: &mut [WideVal],
-    end: usize,
-    start: usize,
-    nodes: &HashMap<u64, TapeJet2Node>,
-) {
-    for k in (start..end).rev() {
-        if bar[k].is_zero() {
-            continue;
-        }
-        let op = &ops[k];
-        if let Some(node) = op.jet_uid().and_then(|uid| nodes.get(&uid)) {
-            for (&idx, grad) in node.inputs.iter().zip(&node.grad) {
-                let contribution = grad.mul(&bar[k]);
-                bar[idx as usize].add_assign(&contribution);
-            }
-        } else {
-            for (idx, weight) in [(op.lhs, op.w_lhs), (op.rhs, op.w_rhs)] {
-                if idx != CONST_IDX && weight != 0.0 {
-                    let contribution = bar[k].mul_f64(weight);
-                    bar[idx as usize].add_assign(&contribution);
-                }
-            }
-        }
-    }
-}
+mod sweep;
+pub(super) use sweep::{rounded_gradient, wide_propagate};
 
 #[derive(Default)]
 pub(super) struct JetCoeff {
@@ -1035,6 +919,9 @@ type HessChunk = [(OpKey, [f64; 3]); HESS_CHUNK_CAP];
 const EMPTY_HESS_CHUNK: HessChunk = [((0, 0, 0, 0), [0.0; 3]); HESS_CHUNK_CAP];
 
 pub(super) struct StaticMetadata {
+    // Tape IDs increase monotonically. An older empty tape might have been
+    // cloned before either branch had an allocation to register.
+    pub(super) last_empty_clone: u32,
     pub(super) slots: TwoTierSlab<BranchSlot, MAX_BRANCH_SLOTS>,
     index: QuarantineRing<QUARANTINE_CAP>,
     hess: TwoTierSlab<HessChunk, MAX_HESS_CHUNKS>,
@@ -1047,14 +934,15 @@ pub(super) struct StaticMetadata {
 
 impl StaticMetadata {
     pub(super) const NEW: Self = Self {
-        slots: TwoTierSlab::new(BranchSlot::EMPTY),
+        last_empty_clone: 0,
+        slots: TwoTierSlab::new(),
         index: QuarantineRing::NEW,
-        hess: TwoTierSlab::new(EMPTY_HESS_CHUNK),
-        jets: TwoTierSlab::new(JetNodeSlot::EMPTY),
-        coeffs: TwoTierSlab::new([StoredCoeff::ZERO; COEFF_BLOCK_CAP]),
-        indices: TwoTierSlab::new([0; INDEX_BLOCK_CAP]),
-        rows: TwoTierSlab::new([JetHessianEntry::ZERO; ROW_BLOCK_CAP]),
-        limbs: TwoTierSlab::new([(0.0, 0); LIMB_BLOCK_CAP]),
+        hess: TwoTierSlab::new(),
+        jets: TwoTierSlab::new(),
+        coeffs: TwoTierSlab::new(),
+        indices: TwoTierSlab::new(),
+        rows: TwoTierSlab::new(),
+        limbs: TwoTierSlab::new(),
     };
 
     pub(super) fn find(&self, address: usize) -> Option<u32> {
@@ -1069,6 +957,16 @@ impl StaticMetadata {
     ) {
         let address = ops.as_ptr() as usize;
         let occupant = self.find(address);
+        if ops.is_empty()
+            && previous == 0
+            && tape_id <= self.last_empty_clone
+            && occupant.is_none_or(|id| self.slots.get(id).tape_id != tape_id)
+        {
+            // The active branch reserved its first allocation inside with_active.
+            self.recycle_address(tape_id, address);
+            self.create_empty_owner(tape_id, address, true);
+            return;
+        }
         if let Some(source) = self.index.previous_owner(&self.slots, tape_id, previous)
             && self.slots.get(source).active_scope
             && occupant.is_none_or(|id| self.slots.get(id).tape_id != tape_id)
@@ -1179,6 +1077,17 @@ impl StaticMetadata {
         id
     }
 
+    pub(super) fn create_empty_owner(
+        &mut self,
+        tape_id: u32,
+        address: usize,
+        active_scope: bool,
+    ) -> u32 {
+        let id = self.create(tape_id, address, active_scope);
+        self.slots.get_mut(id).checkpoint_absent = true;
+        id
+    }
+
     pub(super) fn set_ops(&mut self, id: u32, ops: &[OpRecord<f64>]) {
         let slot = self.slots.get_mut(id);
         slot.ops_len = ops.len() as u32;
@@ -1281,6 +1190,12 @@ impl StaticMetadata {
             && self.compatible(id, ops)
     }
 
+    // Hessians can be enabled only on an input-only prefix.
+    pub(super) fn undo_hessian_enable(&mut self, id: u32) {
+        self.truncate_hessians(id, 0);
+        self.slots.get_mut(id).hessian_enabled = false;
+    }
+
     fn truncate_hessians(&mut self, id: u32, len: usize) {
         let slot = *self.slots.get(id);
         if len >= slot.hess_len {
@@ -1336,7 +1251,10 @@ impl StaticMetadata {
             let pending = checkpoints
                 .find(slot.address)
                 .is_some_and(|id| checkpoints.slots.get(id).tape_id == slot.tape_id);
-            if !pending && !self.id_chain(slot.tape_id).any(|other| other != id) {
+            if !pending
+                && slot.tape_id > self.last_empty_clone
+                && !self.id_chain(slot.tape_id).any(|other| other != id)
+            {
                 self.release(id);
                 return None;
             }
@@ -1345,6 +1263,15 @@ impl StaticMetadata {
         // Retain prefix ownership so clearing one clone cannot release another.
         self.set_ops(id, ops);
         Some(id)
+    }
+
+    // A new empty branch can reserve its public Vec before the first
+    // append. Prefer empty owners over a sibling with additional nodes.
+    pub(super) fn needs_empty_owner(&self, tape_id: u32) -> bool {
+        tape_id <= self.last_empty_clone
+            || self
+                .id_chain(tape_id)
+                .any(|id| self.slots.get(id).ops_len == 0)
     }
 
     pub(super) fn lookup(
@@ -1372,8 +1299,12 @@ impl StaticMetadata {
         // Public Vec reserve/replacement can hide the allocation transition.
         // Keep the source: it might belong to a still-live, independent clone.
         let mut source = None;
+        let empty = ops.is_empty() && self.needs_empty_owner(tape_id);
         for id in self.id_chain(tape_id) {
             let slot = self.slots.get(id);
+            if empty && slot.ops_len != 0 {
+                continue;
+            }
             if self.compatible(id, ops) {
                 if let Some(other) = source {
                     assert!(

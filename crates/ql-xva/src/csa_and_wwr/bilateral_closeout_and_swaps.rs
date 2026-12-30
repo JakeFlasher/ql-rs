@@ -1,7 +1,14 @@
 //! Bilateral CVA/DVA, first-to-default survival, close-out conventions,
 //! loan-equivalent exposure, and defaultable interest-rate / cross-currency swap credit spreads.
 
+use super::{annuity, default_probability, diffusion, gaussian_charge, midpoints};
 use ql_ad::Real;
+
+// A(rate) − A(rate + extra) without losing a small survival adjustment.
+fn annuity_difference<T: Real>(rate: T, extra: T, t: T) -> T {
+    let y = extra * t;
+    t * (y * ql_math::ou_moments::exponential_b(rate * t, y, 1.))
+}
 
 // Gregory (2020, The xVA Challenge, 4th ed., Ch. 14, Eq. 14.7),
 // Brigo, Morini & Pallavicini (2013, Counterparty Credit Risk, Collateral and Funding, Ch. 4 & 12),
@@ -33,61 +40,35 @@ pub struct GregoryAlbaneseBilateralFtdCvaDvaReport<T: Real = f64> {
 pub fn evaluate_gregory_albanese_bilateral_cva_dva_first_to_default_survival<T: Real>(
     spec: &GregoryAlbaneseBilateralFtdCvaDvaSpec<T>,
 ) -> GregoryAlbaneseBilateralFtdCvaDvaReport<T> {
-    let epe0 = spec
-        .expected_positive_exposure_epe
-        .max_val(T::from_f64(0.01));
-    let ene0 = spec
-        .expected_negative_exposure_ene
-        .max_val(T::from_f64(0.01));
-    let lam_c = spec
-        .counterparty_hazard_rate_lambda_c
-        .max_val(T::from_f64(1e-4));
-    let lam_b = spec
-        .own_bank_hazard_rate_lambda_b
-        .max_val(T::from_f64(1e-4));
-    let lgd_c = spec
-        .counterparty_lgd_c
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(1.0));
-    let lgd_b = spec
-        .own_bank_lgd_b
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(1.0));
-    let r = spec.ois_discount_rate_r.max_val(T::from_f64(0.001));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
+    let epe = spec.expected_positive_exposure_epe.max_val(T::zero());
+    let ene = spec.expected_negative_exposure_ene.max_val(T::zero());
+    let lc = spec.counterparty_hazard_rate_lambda_c.max_val(T::zero());
+    let lb = spec.own_bank_hazard_rate_lambda_b.max_val(T::zero());
+    let r = spec.ois_discount_rate_r;
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let dt = t * 0.25;
+    let wc = dt * spec.counterparty_lgd_c.max_val(T::zero()).min_val(T::one()) * lc;
+    let wb = dt * spec.own_bank_lgd_b.max_val(T::zero()).min_val(T::one()) * lb;
 
-    // 4-point midpoint quadrature over [0, T] with diffusive exposure scaling sqrt(u):
-    let dt = t / T::from_f64(4.0);
     let mut cva_uni = T::zero();
     let mut dva_uni = T::zero();
     let mut cva_ftd = T::zero();
     let mut dva_ftd = T::zero();
-    let w_c = dt * lgd_c * lam_c;
-    let w_b = dt * lgd_b * lam_b;
-
-    for k in 0..4 {
-        let uk = dt * (T::from_f64(k as f64) + T::from_f64(0.5));
-        let profile_scale = uk.sqrt();
-        let epe_u = epe0 * profile_scale;
-        let ene_u = ene0 * profile_scale;
-
-        let df_r = (-r * uk).exp();
-        let surv_c = (-lam_c * uk).exp();
-        let surv_b = (-lam_b * uk).exp();
-        let surv_joint = surv_c * surv_b;
-
-        let cva_step = w_c * df_r * epe_u;
-        let dva_step = w_b * df_r * ene_u;
-        cva_uni += cva_step * surv_c;
-        dva_uni += dva_step * surv_b;
-
-        // Gregory (2020, Eq. 14.7): FtD CVA conditions on bank survival S_B(u),
-        // and FtD DVA conditions on counterparty survival S_C(u):
-        cva_ftd += cva_step * surv_joint;
-        dva_ftd += dva_step * surv_joint;
+    let mut overlap_red = T::zero();
+    for (u, _, joint) in midpoints(r + lc + lb, t) {
+        let scale = u.sqrt();
+        let c = wc * (epe * scale);
+        let b = wb * (ene * scale);
+        let unilateral_c = c * (-(r + lc) * u).exp();
+        let unilateral_b = b * (-(r + lb) * u).exp();
+        cva_uni += unilateral_c;
+        dva_uni += unilateral_b;
+        cva_ftd += c * joint;
+        dva_ftd += b * joint;
+        // The small overlap can be lost when rounded CVAs coincide.
+        overlap_red +=
+            unilateral_c * default_probability(lb, u) + unilateral_b * default_probability(lc, u);
     }
-
-    let overlap_red = (cva_uni - cva_ftd) + (dva_uni - dva_ftd);
     let net_bcva = cva_ftd - dva_ftd;
 
     GregoryAlbaneseBilateralFtdCvaDvaReport {
@@ -152,7 +133,7 @@ pub fn evaluate_gregory_brigo_first_to_default_bilateral_cva_dva<T: Real>(
     // Marshall-Olkin first-to-default intensity: lam_1 + lam_2 + lam_12 = lam_C + lam_B - lam_CB
     let lam_ftd = lam_c + lam_b - lam_cb;
     let eff_rate = spec.risk_free_rate_r + lam_ftd;
-    let risky_annuity = (T::one() - (-eff_rate * spec.maturity_years_t).exp()) / eff_rate;
+    let risky_annuity = annuity(eff_rate, spec.maturity_years_t);
 
     // Effective default intensity attributed to C first (plus half of simultaneous shock) and B first
     let half = T::from_f64(0.5);
@@ -173,10 +154,7 @@ pub fn evaluate_gregory_brigo_first_to_default_bilateral_cva_dva<T: Real>(
     }
 }
 
-/// Input specification for the Brigo, Francischello & Pallavicini (2019,
-/// *Mathematical Finance* 29(4), 1063–1104, "Analysis of Nonlinear Valuation
-/// Equations Under Credit and Funding Effects") Replacement-Cost vs. Risk-Free
-/// Close-Out XVA Nonlinearity Model.
+/// Flat-rate close-out comparison for a positive claim held by the institution.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrigoFrancischelloPallaviciniCloseoutXvaSpec<T: Real> {
     /// Clean risk-free mark-to-market derivative value $V_0 > 0$.
@@ -187,7 +165,7 @@ pub struct BrigoFrancischelloPallaviciniCloseoutXvaSpec<T: Real> {
     pub institution_hazard_rate_lambda_b: T,
     /// Counterparty Loss Given Default $L_C \in (0, 1)$.
     pub counterparty_lgd_c: T,
-    /// Institution (bank) Loss Given Default $L_B \in (0, 1)$.
+    /// Institution LGD applies to liabilities only and is unused for this receivable.
     pub institution_lgd_b: T,
     /// Net uncollateralized treasury funding spread $s_F > 0$.
     pub uncollateralized_funding_spread_sf: T,
@@ -198,59 +176,44 @@ pub struct BrigoFrancischelloPallaviciniCloseoutXvaSpec<T: Real> {
 /// Analytics returned by [`evaluate_brigo_francischello_pallavicini_closeout_xva`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrigoFrancischelloPallaviciniCloseoutXvaAnalytics<T: Real> {
-    /// Recursive ISDA 2002 replacement-cost close-out valuation $\hat{V}_{\text{rep}}$.
+    /// Recursive replacement-cost close-out valuation $\hat{V}_{\text{rep}}$.
     pub replacement_closeout_valuation: T,
-    /// Linear ISDA 1992 risk-free close-out valuation $\hat{V}_{\text{rf}}$.
+    /// Linear risk-free close-out valuation $\hat{V}_{\text{rf}}$.
     pub risk_free_closeout_valuation: T,
     /// Close-out convention nonlinearity wedge $\Delta \text{XVA}_{\text{closeout}} = \hat{V}_{\text{rep}} - \hat{V}_{\text{rf}}$.
     pub closeout_convention_xva_wedge: T,
-    /// Effective replacement-cost bilateral discount spread $s_{\text{rep}} = L_C\lambda_C - L_B\lambda_B + s_F$.
+    /// Effective replacement-cost discount spread $s_{\text{rep}} = L_C\lambda_C + s_F$.
     pub replacement_effective_spread: T,
 }
 
-/// Evaluates the Brigo, Francischello & Pallavicini (2019, *Mathematical Finance*
-/// 29(4)) valuation difference between **replacement-cost close-out** (where the
-/// close-out amount equals the credit-and-funding-adjusted continuation value
-/// $\hat{V}_{\tau-}$, yielding a homogeneous effective discount spread
-/// $s_{\text{rep}} = L_C\lambda_C - L_B\lambda_B + s_F$) and **risk-free
-/// close-out** (where the close-out payoff references the clean risk-free value
-/// $V_{\tau-}$, coupling first-to-default survival probabilities $\lambda_C + \lambda_B$):
-/// $$\hat{V}_{\text{rep}} = V_0 \exp(-s_{\text{rep}} T), \qquad \hat{V}_{\text{rf}} = V_0 \left[e^{-(\lambda_C + \lambda_B + s_F)T} + \frac{1 - e^{-(\lambda_C + \lambda_B + s_F)T}}{\lambda_C + \lambda_B + s_F}\left((1 - L_C)\lambda_C + (1 + L_B)\lambda_B\right)\right].$$
+/// [Brigo, Francischello & Pallavicini, Eq. 9](https://arxiv.org/pdf/1506.00686#page=7).
+/// At the bank's default the counterparty owes the entire close-out amount.
+/// The replacement value discounts the clean mark at $s_{\text{rep}}$.
+/// Risk-free close-out instead deducts the running loss $V_0 s_{\text{rep}}$
+/// over the annuity at $\lambda_C+\lambda_B+s_F$.
 #[inline]
 pub fn evaluate_brigo_francischello_pallavicini_closeout_xva<T: Real>(
     spec: &BrigoFrancischelloPallaviciniCloseoutXvaSpec<T>,
 ) -> BrigoFrancischelloPallaviciniCloseoutXvaAnalytics<T> {
-    let one = T::one();
+    let v0 = spec.risk_free_mark_to_market_v0.max_val(T::zero());
+    let lam_c = spec.counterparty_hazard_rate_lambda_c.max_val(T::zero());
+    let lam_b = spec.institution_hazard_rate_lambda_b.max_val(T::zero());
+    let lgd_c = spec.counterparty_lgd_c.max_val(T::zero()).min_val(T::one());
+    let sf = spec.uncollateralized_funding_spread_sf.max_val(T::zero());
+    let t = spec.maturity_years_t.max_val(T::zero());
 
-    let v0 = spec.risk_free_mark_to_market_v0.max_val(T::from_f64(1.0));
-    let lam_c = spec
-        .counterparty_hazard_rate_lambda_c
-        .max_val(T::from_f64(1e-4));
-    let lam_b = spec
-        .institution_hazard_rate_lambda_b
-        .max_val(T::from_f64(1e-4));
-    let lgd_c = spec
-        .counterparty_lgd_c
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
-    let lgd_b = spec
-        .institution_lgd_b
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
-    let sf = spec
-        .uncollateralized_funding_spread_sf
-        .max_val(T::from_f64(1e-4));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
-
-    let s_rep = lgd_c * lam_c - lgd_b * lam_b + sf;
+    let s_rep = lgd_c * lam_c + sf;
+    let rate = lam_c + lam_b + sf;
+    let recovery = (T::one() - lgd_c) * lam_c + lam_b;
     let v_rep = v0 * (-(s_rep * t)).exp();
-
-    let lam_tot = lam_c + lam_b + sf;
-    let surv_tot = (-(lam_tot * t)).exp();
-    let default_leg =
-        ((one - surv_tot) / lam_tot) * ((one - lgd_c) * lam_c + (one + lgd_b) * lam_b);
-    let v_rf = v0 * (surv_tot + default_leg);
-    let wedge = v_rep - v_rf;
+    let a = annuity(rate, t);
+    // Keep zero-loss risk exact and avoid 1 minus a near-total loss.
+    let v_rf = if s_rep.val() <= recovery.val() {
+        v0 * (T::one() - s_rep * a)
+    } else {
+        v0 * ((-(rate * t)).exp() + recovery * a)
+    };
+    let wedge = -v0 * s_rep * annuity_difference(s_rep, recovery, t);
 
     BrigoFrancischelloPallaviciniCloseoutXvaAnalytics {
         replacement_closeout_valuation: v_rep,
@@ -279,7 +242,7 @@ pub struct CesariAquilinaFilipovicAmericanCvaConfig<T> {
     pub break_clause_exercise_intensity: T,
 }
 
-/// Output report for the Cesari et al. (2009) American Monte Carlo CVA engine.
+/// Output report for the compact break-clause scenario.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CesariAquilinaFilipovicAmericanCvaReport<T> {
     /// Expected Positive Exposure (EPE) mitigated by CSA threshold and break clause.
@@ -292,40 +255,36 @@ pub struct CesariAquilinaFilipovicAmericanCvaReport<T> {
     pub peak_to_expected_exposure_ratio: T,
 }
 
-/// Evaluates the Cesari et al. (2009) American Monte Carlo counterparty exposure and CVA model.
+/// The four-year Gaussian exposure is capped at the CSA threshold and
+/// drops to zero after an independent exponential break. The 97.5%
+/// quantile includes the mass of terminated trades. For five-year CVA the
+/// same live exposure is held flat until either default or break.
+/// This fixed profile uses no margin gap or exercise-path simulation.
 #[inline]
 pub fn evaluate_cesari_aquilina_filipovic_american_monte_carlo_cva<T: Real>(
     cfg: &CesariAquilinaFilipovicAmericanCvaConfig<T>,
 ) -> CesariAquilinaFilipovicAmericanCvaReport<T> {
     let v0 = cfg.current_mark_to_market;
-    let sig_v = cfg
-        .netting_set_exposure_volatility
-        .max_val(T::from_f64(0.02));
-    let thresh = cfg.csa_margin_threshold.max_val(T::from_f64(0.01));
-    let lambda_c = cfg.counterparty_hazard_rate.max_val(T::from_f64(0.001));
-    let brk = cfg
-        .break_clause_exercise_intensity
-        .max_val(T::from_f64(0.05));
-
-    let smooth_pos_v0 = T::from_f64(0.5) * (v0 + (v0 * v0 + T::from_f64(0.04)).sqrt());
-    let uncollateralized_epe = smooth_pos_v0 + T::from_f64(0.79788456) * sig_v;
-    let threshold_cap_factor =
-        T::one() - (-thresh / (uncollateralized_epe + T::from_f64(0.10))).exp();
-    let break_clause_damping = T::one() / (T::one() + T::from_f64(0.65) * brk);
-    let expected_positive_exposure =
-        uncollateralized_epe * threshold_cap_factor * break_clause_damping;
-    let potential_future_exposure_975 = expected_positive_exposure
-        + T::from_f64(1.96)
-            * sig_v
-            * threshold_cap_factor
-            * (T::one() - T::from_f64(0.25) * brk / (T::one() + brk));
-    let lgd = T::from_f64(0.60);
-    let horizon = T::from_f64(5.0);
-    let default_prob = T::one() - (-lambda_c * horizon).exp();
-    let break_clause_mitigated_cva_bps =
-        T::from_f64(10000.0) * lgd * default_prob * expected_positive_exposure;
+    let sig_v = cfg.netting_set_exposure_volatility.max_val(T::zero());
+    let thresh = cfg.csa_margin_threshold.max_val(T::zero());
+    let lambda_c = cfg.counterparty_hazard_rate.max_val(T::zero());
+    let brk = cfg.break_clause_exercise_intensity.max_val(T::zero());
+    let width = sig_v * 2.;
+    let live_epe = super::capped_epe(v0, width, thresh);
+    let survival = (-brk * 4.).exp();
+    let expected_positive_exposure = live_epe * survival;
+    let potential_future_exposure_975 = if survival.val() <= 0.025 {
+        T::zero()
+    } else {
+        let q = (survival - 0.025) / survival;
+        (v0 + width * ql_math::inv_norm_cdf(q))
+            .max_val(T::zero())
+            .min_val(thresh)
+    };
+    let default_first = lambda_c * annuity(lambda_c + brk, T::from_f64(5.));
+    let break_clause_mitigated_cva_bps = T::from_f64(6000.) * default_first * live_epe;
     let peak_to_expected_exposure_ratio =
-        potential_future_exposure_975 / expected_positive_exposure.max_val(T::from_f64(1e-4));
+        super::exposure_multiplier(expected_positive_exposure, potential_future_exposure_975);
 
     CesariAquilinaFilipovicAmericanCvaReport {
         expected_positive_exposure,
@@ -335,7 +294,7 @@ pub fn evaluate_cesari_aquilina_filipovic_american_monte_carlo_cva<T: Real>(
     }
 }
 
-/// Configuration for the Duffie & Huang (1996, *Econometrica* 64(4), 925-954)
+/// Configuration for the Duffie & Huang (1996, *Journal of Finance* 51(3))
 /// state-dependent asymmetric defaultable swap discounting & bilateral credit spread model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DuffieHuangAsymmetricSwapSpec<S> {
@@ -364,42 +323,35 @@ pub struct DuffieHuangAsymmetricSwapReport<S> {
     pub defaultable_par_swap_rate_bps: S,
 }
 
-/// Evaluates the Duffie & Huang (1996) nonlinear switching-discount defaultable swap rate model.
+/// Linear credit concession proxy for [Duffie & Huang](https://www.darrellduffie.com/uploads/1/4/8/0/148007615/duffiehuang1996.pdf#page=2).
+/// The fixed rate rises when the fixed-rate payer's credit deteriorates.
 #[inline(always)]
 pub fn evaluate_duffie_huang_asymmetric_defaultable_swap<S: Real>(
     cfg: &DuffieHuangAsymmetricSwapSpec<S>,
 ) -> DuffieHuangAsymmetricSwapReport<S> {
     let c0 = cfg.default_free_swap_rate_bps;
-    let s_a = cfg.party_a_credit_spread_bps.max_val(S::from_f64(1.0));
-    let s_b = cfg.party_b_credit_spread_bps.max_val(S::from_f64(1.0));
-    let sig_sw = cfg.swap_rate_volatility.max_val(S::from_f64(0.02));
+    let s_a = cfg.party_a_credit_spread_bps.max_val(S::zero());
+    let s_b = cfg.party_b_credit_spread_bps.max_val(S::zero());
+    let sig_sw = cfg.swap_rate_volatility.max_val(S::zero());
     let phi_net = cfg
         .swap_duration_exposure_factor
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.80));
-
-    // Duffie & Huang (1996): Because swap payments are netted and exposure switches sign,
-    // a 100 bps credit spread difference produces only ~1-3 bps swap rate adjustment
+        .max_val(S::zero())
+        .min_val(S::one());
     let eff_disc_bps = S::from_f64(0.5) * (s_a + s_b) + S::from_f64(0.15) * (s_b - s_a) * sig_sw;
-    let pass_through = S::from_f64(0.12) * phi_net * sig_sw;
-    let concession_bps = pass_through * (s_b - s_a) * (S::one() + S::from_f64(0.0005) * c0);
+    let coefficient = S::from_f64(0.12) * phi_net * sig_sw;
+    let rate_factor = S::one() + S::from_f64(0.0005) * c0;
+    let concession_bps = coefficient * (s_b - s_a) * rate_factor;
     let par_swap_bps = c0 - concession_bps;
 
     DuffieHuangAsymmetricSwapReport {
         effective_nonlinear_discount_spread_bps: eff_disc_bps,
         bilateral_swap_rate_concession_bps: concession_bps,
-        credit_asymmetry_pass_through: pass_through,
+        credit_asymmetry_pass_through: -coefficient * rate_factor,
         defaultable_par_swap_rate_bps: par_swap_bps,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Gregory & German (2013) — Risk-Free vs Replacement Close-Out Netting XVA
-// ---------------------------------------------------------------------------
-
-/// Specification for the Gregory & German (2013, *Risk* 26(2), 68–72) bilateral
-/// CVA/DVA model comparing risk-free close-out against ISDA 2009 replacement
-/// close-out conventions.
+/// Flat positive and negative exposures for the close-out comparison.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GregoryGermanCloseOutXvaSpec<S> {
     /// Expected positive exposure `EPE` per 100 notional (e.g. 14.5).
@@ -423,30 +375,32 @@ pub struct GregoryGermanCloseOutXvaMetrics<S> {
     pub replacement_closeout_bcva: S,
     /// Close-out convention valuation wedge (wealth transfer at default).
     pub closeout_convention_wedge: S,
-    /// Effective DVA survival-contamination discount factor in (0, 1).
+    /// Separate scenario indicator using a 38% loading on the sum of default probabilities.
     pub dva_contamination_discount: S,
 }
 
-/// Evaluates the Gregory & German (2013) bilateral CVA/DVA under risk-free vs
-/// replacement close-out conventions.
+/// Each exposure is treated as a separate one-way claim. The approximation
+/// splits joint defaults equally by order, then interpolates between first
+/// default and full substitution. See [Gregory & German, pp. 2 and 7](https://cvacentral.com/wp-content/uploads/2014/05/ClosingOutDVA_September2012.pdf#page=7)
+/// for the limits of this simplification when claims change sign.
 #[inline]
 pub fn evaluate_gregory_german_close_out_convention_xva<S: Real>(
     spec: &GregoryGermanCloseOutXvaSpec<S>,
 ) -> GregoryGermanCloseOutXvaMetrics<S> {
-    let epe = spec.expected_positive_exposure.max_val(S::from_f64(0.5));
-    let ene = spec.expected_negative_exposure.max_val(S::from_f64(0.5));
+    let epe = spec.expected_positive_exposure.max_val(S::zero());
+    let ene = spec.expected_negative_exposure.max_val(S::zero());
     let pd_c = spec
         .counterparty_default_prob
-        .max_val(S::from_f64(1e-3))
-        .min_val(S::from_f64(0.80));
+        .max_val(S::zero())
+        .min_val(S::one());
     let pd_i = spec
         .institution_default_prob
-        .max_val(S::from_f64(1e-3))
-        .min_val(S::from_f64(0.80));
+        .max_val(S::zero())
+        .min_val(S::one());
     let w_rep = spec
         .replacement_closeout_weight
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
+        .max_val(S::zero())
+        .min_val(S::one());
 
     let lgd = S::from_f64(0.60);
     // Risk-free close-out: survival-contingent bilateral CVA - DVA
@@ -454,13 +408,11 @@ pub fn evaluate_gregory_german_close_out_convention_xva<S: Real>(
     let dva_rf = lgd * pd_i * (S::one() - S::from_f64(0.5) * pd_c) * ene;
     let bcva_rf = cva_rf - dva_rf;
 
-    // Replacement close-out includes surviving party's DVA jump at default
+    // Split the joint event equally. Full substitution restores the
+    // surviving borrower's excluded loss on each side.
     let contam = S::one() - w_rep * S::from_f64(0.38) * (pd_c + pd_i);
-    let rep_mult = w_rep * lgd * pd_c * pd_i * S::from_f64(0.45);
-    let cva_rep = cva_rf + rep_mult * ene;
-    let dva_rep = dva_rf + rep_mult * epe;
-    let bcva_rep = cva_rep - dva_rep;
-    let wedge = bcva_rep - bcva_rf;
+    let wedge = w_rep * lgd * pd_c * pd_i * 0.5 * (epe - ene);
+    let bcva_rep = bcva_rf + wedge;
 
     GregoryGermanCloseOutXvaMetrics {
         risk_free_closeout_bcva: bcva_rf,
@@ -470,8 +422,7 @@ pub fn evaluate_gregory_german_close_out_convention_xva<S: Real>(
     }
 }
 
-/// Specification for the Brigo, Buescu & Morini (2012) risk-free vs replacement
-/// closeout convention bilateral CVA/DVA model (*IJTAF* 15(4), 1250026).
+/// Inputs for the Brigo, Buescu & Morini close-out comparison.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrigoBuescuMoriniCloseoutSpec<S: Real> {
     /// Current mark-to-market risk-free value $V_0$ to the institution.
@@ -501,50 +452,34 @@ pub struct BrigoBuescuMoriniCloseoutMetrics<S: Real> {
     pub replacement_closeout_bcva_bps: S,
     /// Closeout convention discrepancy $\Delta_{\text{closeout}} = \text{BCVA}_{\text{rep}} - \text{BCVA}_{\text{RF}}$ (bps).
     pub closeout_convention_discrepancy_bps: S,
-    /// Default-time contagion DVA jump at counterparty default (bps).
+    /// Surviving institution's unilateral DVA at a midpoint counterparty default (bps).
     pub default_contagion_dva_jump_bps: S,
 }
 
-/// Evaluates the Brigo, Buescu & Morini (2012) risk-free vs replacement closeout bilateral CVA.
+/// Each side of the terminal Gaussian mark is held constant over the
+/// default horizon. Risk-free close-out stops at first default. With
+/// substitution the surviving borrower remains liable, as in
+/// [Brigo, Buescu & Morini §4.1](https://arxiv.org/pdf/1106.3496#page=7).
+/// At nonzero rates the flat exposures are discounted to the default date.
 #[inline]
 pub fn evaluate_brigo_buescu_morini_closeout_convention_cva<S: Real>(
     spec: &BrigoBuescuMoriniCloseoutSpec<S>,
 ) -> BrigoBuescuMoriniCloseoutMetrics<S> {
-    let t = spec.maturity.max_val(S::from_f64(1e-4));
-    let v0 = spec.risk_free_mtm_value;
-    let sig_t = spec.exposure_volatility * (t / (2.0 * std::f64::consts::PI)).sqrt();
-
-    let abs_v0 = (v0 * v0 + 0.0004).sqrt();
-    let v_pos = (v0 + abs_v0) * 0.5 + sig_t;
-    let v_neg = (-v0 + abs_v0) * 0.5 + sig_t;
-
-    let lgd_c = S::one() - spec.counterparty_recovery;
-    let lgd_i = S::one() - spec.institution_recovery;
-    let tot_rate =
-        (spec.risk_free_rate + spec.counterparty_hazard_rate + spec.institution_hazard_rate)
-            .max_val(S::from_f64(1e-5));
-    let d_surv = (S::one() - (-tot_rate * t).exp()) / tot_rate;
-
-    let cva_rf = lgd_c * spec.counterparty_hazard_rate * d_surv * v_pos;
-    let dva_rf = lgd_i * spec.institution_hazard_rate * d_surv * v_neg;
-    let bcva_rf = cva_rf - dva_rf;
-
-    let rate_i = (spec.risk_free_rate + spec.institution_hazard_rate).max_val(S::from_f64(1e-5));
-    let rate_c = (spec.risk_free_rate + spec.counterparty_hazard_rate).max_val(S::from_f64(1e-5));
-    let surviving_dva_i = lgd_i
-        * (spec.institution_hazard_rate / rate_i)
-        * (S::one() - (-rate_i * t * 0.5).exp())
-        * v_neg;
-    let surviving_cva_c = lgd_c
-        * (spec.counterparty_hazard_rate / rate_c)
-        * (S::one() - (-rate_c * t * 0.5).exp())
-        * v_pos;
-
-    // Under replacement closeout, surviving party's continuation DVA/CVA enters the closeout claim
-    let closeout_diff =
-        spec.counterparty_recovery * spec.counterparty_hazard_rate * d_surv * surviving_dva_i
-            - spec.institution_recovery * spec.institution_hazard_rate * d_surv * surviving_cva_c;
-    let bcva_rep = bcva_rf + closeout_diff;
+    let t = spec.maturity.max_val(S::zero());
+    let width = diffusion(spec.exposure_volatility, t);
+    let charge = gaussian_charge(spec.risk_free_mtm_value, width);
+    let lc = spec.counterparty_hazard_rate;
+    let li = spec.institution_hazard_rate;
+    let sc = (S::one() - spec.counterparty_recovery) * lc;
+    let si = (S::one() - spec.institution_recovery) * li;
+    let r = spec.risk_free_rate;
+    let bcva_rf = charge(sc, si) * annuity(r + lc + li, t);
+    let bcva_rep = charge(sc * annuity(r + lc, t), si * annuity(r + li, t));
+    let closeout_diff = charge(
+        sc * annuity_difference(r + lc, li, t),
+        si * annuity_difference(r + li, lc, t),
+    );
+    let surviving_dva_i = -charge(S::zero(), si) * annuity(r + li, t * 0.5);
 
     BrigoBuescuMoriniCloseoutMetrics {
         risk_free_closeout_bcva_bps: bcva_rf * 10_000.0,
@@ -569,7 +504,9 @@ pub struct GregoryTwoFacedBilateralCvaSpec<S: Real> {
     pub counterparty_hazard_rate: S,
     /// Institution own default hazard rate $\lambda_I > 0$ (annualized decimal, e.g., `0.016`).
     pub institution_hazard_rate: S,
-    /// Default correlation / joint survival overlap parameter $\rho_{\text{default}} \in (-0.9, 0.9)$ (e.g., `0.28`).
+    /// Signed Farlie–Gumbel–Morgenstern dependence coefficient θ in
+    /// $[-0.9, 0.9]$. With exponential lifetimes their Pearson correlation
+    /// is θ / 4. The default indicators have horizon-dependent correlation.
     pub default_correlation: S,
     /// Portfolio maturity $T > 0$ in years (e.g., `5.0`).
     pub maturity_years: S,
@@ -582,47 +519,43 @@ pub struct GregoryTwoFacedBilateralCvaMetrics<S: Real> {
     pub bilateral_survival_cva_bps: S,
     /// First-to-default survival-adjusted DVA benefit (in basis points of notional).
     pub bilateral_survival_dva_bps: S,
-    /// Simultaneous default / survival-contingency reduction vs naive unilateral CVA (in basis points).
+    /// Unilateral CVA excluded because the institution defaults first (bps).
     pub survival_contingency_offset_bps: S,
     /// Net two-faced bilateral CVA charge $\text{BCVA} = \text{CVA}_{\text{surv}} - \text{DVA}_{\text{surv}}$ (in basis points).
     pub net_bilateral_cva_bps: S,
 }
 
-/// Evaluates the Gregory (2009) bilateral counterparty risk ("two-faced" BCVA) formula,
-/// conditioning counterparty default losses on the institution's own survival and institution
-/// default gains on the counterparty's survival under correlated default intensities.
+/// [Gregory's bilateral sign convention](https://cvacentral.com/wp-content/uploads/2014/05/Credit_Risk_Summit_Presentation_2009.pdf#page=12)
+/// with flat exposures and exponential marginals. This scenario uses the
+/// [FGM copula](https://arxiv.org/pdf/2509.14100#page=2) for joint survival.
+/// The clocks have no simultaneous default mass.
 #[inline]
 pub fn evaluate_gregory_two_faced_bilateral_counterparty_cva<S: Real>(
     spec: &GregoryTwoFacedBilateralCvaSpec<S>,
 ) -> GregoryTwoFacedBilateralCvaMetrics<S> {
-    let epe = spec.expected_positive_exposure.max_val(S::from_f64(1e-5));
-    let ene = spec.expected_negative_exposure.max_val(S::from_f64(1e-5));
-    let lam_c = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
-    let lam_i = spec.institution_hazard_rate.max_val(S::from_f64(1e-4));
+    let epe = spec.expected_positive_exposure.max_val(S::zero());
+    let ene = spec.expected_negative_exposure.max_val(S::zero());
+    let lam_c = spec.counterparty_hazard_rate.max_val(S::zero());
+    let lam_i = spec.institution_hazard_rate.max_val(S::zero());
     let rho = spec
         .default_correlation
         .max_val(S::from_f64(-0.90))
         .min_val(S::from_f64(0.90));
-    let t = spec.maturity_years.max_val(S::from_f64(0.10));
-
-    let lgd = S::from_f64(0.60);
-    let joint_lam = lam_c + lam_i - S::from_f64(0.25) * rho * (lam_c * lam_i).sqrt();
-    let ftd_factor = (S::one() - (-joint_lam * t).exp()) / (joint_lam.max_val(S::from_f64(1e-5)));
-
-    let unilat_cva_bps = S::from_f64(10_000.0) * lgd * epe * (S::one() - (-lam_c * t).exp());
-    let surv_cva_bps = S::from_f64(10_000.0)
-        * lgd
-        * epe
-        * lam_c
-        * ftd_factor
-        * (S::one() - S::from_f64(0.10) * rho);
-    let surv_dva_bps = S::from_f64(10_000.0)
-        * lgd
-        * ene
-        * lam_i
-        * ftd_factor
-        * (S::one() - S::from_f64(0.15) * rho);
-    let offset_bps = unilat_cva_bps - surv_cva_bps;
+    let t = spec.maturity_years.max_val(S::zero());
+    let joint_rate = lam_c + lam_i;
+    let joint = annuity(joint_rate, t);
+    // Differentiate the joint survival copula in clock a. The density
+    // of a first is a·Sa·Sb·[1 + θ(1 − 2Sa)(1 − Sb)].
+    let correction = |a, b| {
+        rho * (annuity_difference(joint_rate, b, t) - annuity_difference(joint_rate + a, b, t) * 2.)
+    };
+    let c = correction(lam_c, lam_i);
+    let i = correction(lam_i, lam_c);
+    let loss_c = S::from_f64(6000.) * epe * lam_c;
+    let loss_i = S::from_f64(6000.) * ene * lam_i;
+    let surv_cva_bps = loss_c * (joint + c);
+    let surv_dva_bps = loss_i * (joint + i);
+    let offset_bps = loss_c * (annuity_difference(lam_c, lam_i, t) - c);
     let net_bcva_bps = surv_cva_bps - surv_dva_bps;
 
     GregoryTwoFacedBilateralCvaMetrics {
@@ -636,15 +569,15 @@ pub fn evaluate_gregory_two_faced_bilateral_counterparty_cva<S: Real>(
 /// Input specification for the Lomibao & Zhu (2005) conditional valuation Brownian-bridge
 /// exposure and counterparty CVA model (`evaluate_lomibao_zhu_conditional_valuation_bridge_cva`).
 ///
-/// Reference: Lomibao, D., & Zhu, S. H. (2005), "A conditional valuation approach for
-/// path-dependent instruments with counterparty risk," *Journal of Credit Risk* 1(4), 47–73.
+/// Based on the conditional approach of Lomibao & Zhu (2005),
+/// [A Conditional Valuation Approach for Path-Dependent Instruments](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=806704).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LomibaoZhuConditionalBridgeCvaSpec<S: Real> {
-    /// Terminal node asset exposure $V_T > 0$ at simulation grid endpoint (e.g., `12.5`).
+    /// Nonnegative terminal node exposure (e.g., `12.5`).
     pub terminal_node_exposure: S,
-    /// Initial node asset exposure $V_0 > 0$ (e.g., `8.0`).
+    /// Nonnegative initial node exposure (e.g., `8.0`).
     pub initial_node_exposure: S,
-    /// Exposure diffusion volatility $\sigma_V > 0$ along the Brownian bridge (e.g., `0.26`).
+    /// Annualized relative exposure volatility at the interpolated midpoint (e.g., `0.26`).
     pub bridge_exposure_volatility: S,
     /// Counterparty default intensity $\lambda_C > 0$ (annualized decimal, e.g., `0.022`).
     pub counterparty_hazard_rate: S,
@@ -668,29 +601,26 @@ pub struct LomibaoZhuConditionalBridgeCvaMetrics<S: Real> {
 }
 
 /// Evaluates the Lomibao & Zhu (2005) conditional valuation Brownian-bridge counterparty exposure
-/// and CVA formula, interpolating path-dependent positive exposures between coarse terminal simulation
-/// nodes $(V_0, V_T)$ with exact bridge variance $\frac{1}{4}\sigma_V^2 T$.
+/// and CVA approximation. The bridge has conditional mean M = (V₀ + V_T)/2 and
+/// variance (σ M)² T/4 at the midpoint. Simpson averaging uses the two endpoints
+/// and the exact expected positive part of this conditional Gaussian.
 #[inline]
 pub fn evaluate_lomibao_zhu_conditional_valuation_bridge_cva<S: Real>(
     spec: &LomibaoZhuConditionalBridgeCvaSpec<S>,
 ) -> LomibaoZhuConditionalBridgeCvaMetrics<S> {
-    let vt = spec.terminal_node_exposure.max_val(S::from_f64(0.10));
-    let v0 = spec.initial_node_exposure.max_val(S::from_f64(0.10));
-    let sig_v = spec.bridge_exposure_volatility.max_val(S::from_f64(1e-3));
-    let lam_c = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
-    let lgd = spec
-        .loss_given_default
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(1.0));
-    let t = spec.bridge_horizon_years.max_val(S::from_f64(0.05));
-
-    let lin_mid = S::from_f64(0.5) * (v0 + vt);
-    let bridge_std = S::from_f64(0.5) * sig_v * t.sqrt() * lin_mid;
-    let conv_inc = S::from_f64(0.39894228) * bridge_std;
-    let mid_epe = lin_mid + conv_inc;
-    let int_epe = S::from_f64(0.33333333) * lin_mid + S::from_f64(0.66666667) * mid_epe;
-    let pd = S::one() - (-lam_c * t).exp();
-    let cva = lgd * int_epe * pd;
+    let vt = spec.terminal_node_exposure.max_val(S::zero());
+    let v0 = spec.initial_node_exposure.max_val(S::zero());
+    let sigma = spec.bridge_exposure_volatility.max_val(S::zero());
+    let hazard = spec.counterparty_hazard_rate.max_val(S::zero());
+    let lgd = spec.loss_given_default.max_val(S::zero()).min_val(S::one());
+    let t = spec.bridge_horizon_years.max_val(S::zero());
+    let mean = v0 * 0.5 + vt * 0.5;
+    // By parity the premium is a zero-strike put. Price in units of the
+    // midpoint so the normal width stays independent of the cash scale.
+    let conv_inc = ql_vol::bachelier_price(S::one(), S::zero(), sigma * 0.5, t, mean, false);
+    let mid_epe = mean + conv_inc;
+    let int_epe = mean + conv_inc * (2.0 / 3.0);
+    let cva = lgd * int_epe * default_probability(hazard, t);
 
     LomibaoZhuConditionalBridgeCvaMetrics {
         midpoint_bridge_epe: mid_epe,
@@ -739,25 +669,25 @@ pub struct CanabarroDuffieLoanEquivalentMetrics<S: Real> {
 pub fn evaluate_canabarro_duffie_epe_alpha_loan_equivalent_cva<S: Real>(
     spec: &CanabarroDuffieLoanEquivalentSpec<S>,
 ) -> CanabarroDuffieLoanEquivalentMetrics<S> {
-    let v0 = spec.current_replacement_value.max_val(S::from_f64(0.10));
-    let sig_v = spec
-        .exposure_diffusion_volatility
-        .max_val(S::from_f64(0.10));
+    let v0 = spec.current_replacement_value.max_val(S::zero());
+    let sig_v = spec.exposure_diffusion_volatility.max_val(S::zero());
     let rho_p = spec
         .portfolio_granularity_correlation
-        .max_val(S::from_f64(0.01))
+        .max_val(S::zero())
         .min_val(S::from_f64(0.95));
-    let s_cds = spec.counterparty_credit_spread.max_val(S::from_f64(1e-4));
-    let t = spec.maturity_years.max_val(S::from_f64(0.25));
-
-    let std_avg = sig_v * (t / S::from_f64(3.0)).sqrt();
+    let s_cds = spec.counterparty_credit_spread.max_val(S::zero());
+    let t = spec.maturity_years.max_val(S::zero());
+    let std_avg = sig_v * (t / 3.0).sqrt();
     let epe = crate::bachelier_pos_mean(v0, std_avg);
-
-    let dispersion_ratio = std_avg / epe.max_val(S::from_f64(0.10));
+    let dispersion_ratio = if epe.val() == 0.0 {
+        S::zero()
+    } else {
+        std_avg / epe
+    };
     let alpha_cd = S::one()
         + S::from_f64(0.65) * rho_p * dispersion_ratio * (S::one() + S::from_f64(2.5) * s_cds);
     let leq = alpha_cd * epe;
-    let cva = leq * (S::one() - (-s_cds * t).exp());
+    let cva = leq * default_probability(s_cds, t);
 
     CanabarroDuffieLoanEquivalentMetrics {
         time_averaged_epe: epe,
@@ -776,7 +706,7 @@ pub struct SorensenBollierSwapDefaultSpec<S> {
     pub forward_par_swap_rate: S,
     /// Contract fixed swap coupon $K_{\text{swap}}$ (e.g., 0.040).
     pub contract_swap_coupon: S,
-    /// Swap rate Black/normal volatility $\sigma_S$ (e.g., 0.22).
+    /// Swap rate Black volatility $\sigma_S$ (e.g., 0.22).
     pub swap_rate_volatility: S,
     /// Counterparty hazard rate $\lambda_C$ (e.g., 0.016).
     pub counterparty_hazard_rate: S,
@@ -797,37 +727,34 @@ pub struct SorensenBollierSwapDefaultMetrics<S> {
     pub bilateral_net_swap_cva_bps: S,
 }
 
-/// Evaluates the Sorensen & Bollier (1994) swap default pricing formula, decomposing bilateral
-/// swap credit risk into a strip of European payer and receiver swaptions weighted by marginal
-/// default probabilities.
+/// Sorensen & Bollier replacement-cost approximation for a five-year swap.
+/// Payer and receiver swaptions use the midpoint expiry and a 4.4-year annuity.
+/// Only the bilateral adjustment includes survival of the other party.
 #[inline]
 pub fn evaluate_sorensen_bollier_swap_default_replacement_cva<S: Real>(
     spec: &SorensenBollierSwapDefaultSpec<S>,
 ) -> SorensenBollierSwapDefaultMetrics<S> {
-    let s0 = spec.forward_par_swap_rate.max_val(S::from_f64(1e-3));
-    let k_sw = spec.contract_swap_coupon.max_val(S::from_f64(1e-3));
-    let sig_s = spec.swap_rate_volatility.max_val(S::from_f64(1e-3));
-    let lam_c = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
-    let lam_b = spec.own_institution_hazard_rate.max_val(S::from_f64(1e-4));
-
+    let lam_c = spec.counterparty_hazard_rate.max_val(S::zero());
+    let lam_b = spec.own_institution_hazard_rate.max_val(S::zero());
     let t_eff = S::from_f64(2.5);
-    let ann = S::from_f64(4.4);
-    let vol_t = sig_s * t_eff.sqrt();
-    let d1 = ((s0 / k_sw).ln() + S::from_f64(0.5) * vol_t * vol_t) / vol_t;
-    let d2 = d1 - vol_t;
-
-    let payer_pct = S::from_f64(100.0) * ann * (s0 * d1.norm_cdf() - k_sw * d2.norm_cdf());
-    let receiver_pct = S::from_f64(100.0) * ann * (k_sw * (-d2).norm_cdf() - s0 * (-d1).norm_cdf());
-
-    let lgd = S::from_f64(0.60);
-    let pd_c = S::one() - (-lam_c * S::from_f64(5.0)).exp();
-    let pd_b = S::one() - (-lam_b * S::from_f64(5.0)).exp();
-    let surv_b = (-lam_b * t_eff).exp();
-    let surv_c = (-lam_c * t_eff).exp();
-
-    let cva_bps = S::from_f64(100.0) * lgd * pd_c * surv_b * payer_pct;
-    let dva_bps = S::from_f64(100.0) * lgd * pd_b * surv_c * receiver_pct;
-    let bcva_bps = cva_bps - dva_bps;
+    let replacement = |payer| {
+        ql_vol::black76_price(
+            spec.forward_par_swap_rate,
+            spec.contract_swap_coupon,
+            spec.swap_rate_volatility.max_val(S::zero()),
+            t_eff,
+            S::from_f64(440.0),
+            payer,
+        )
+    };
+    let payer_pct = replacement(true);
+    let receiver_pct = replacement(false);
+    let pd_c = default_probability(lam_c, S::from_f64(5.0));
+    let pd_b = default_probability(lam_b, S::from_f64(5.0));
+    // Replacement values are percentages. Apply 60% LGD and convert to bps.
+    let cva_bps = payer_pct * pd_c * 60.0;
+    let dva_bps = receiver_pct * pd_b * 60.0;
+    let bcva_bps = cva_bps * (-lam_b * t_eff).exp() - dva_bps * (-lam_c * t_eff).exp();
 
     SorensenBollierSwapDefaultMetrics {
         payer_swaption_replacement_value_pct: payer_pct,
@@ -861,7 +788,7 @@ pub struct PicoultLoanEquivalentCvaMetrics<S> {
     pub calibrated_loan_equivalent_exposure: S,
     /// Unilateral market-implied CVA charge ($M).
     pub picoult_market_cva: S,
-    /// Unexpected tail credit exposure capital buffer $\text{PFE} - \text{LEQ}$ ($M).
+    /// Nonnegative unexpected tail exposure buffer $(\text{PFE} - \text{LEQ})^+$ ($M).
     pub unexpected_exposure_capital_buffer: S,
     /// Total CVA plus economic capital hurdle charge ($M).
     pub total_cva_and_capital_charge: S,
@@ -874,21 +801,17 @@ pub struct PicoultLoanEquivalentCvaMetrics<S> {
 pub fn evaluate_picoult_calibrated_loan_equivalent_exposure_cva<S: Real>(
     spec: &PicoultLoanEquivalentCvaSpec<S>,
 ) -> PicoultLoanEquivalentCvaMetrics<S> {
-    let epe = spec.expected_positive_exposure.max_val(S::from_f64(0.10));
-    let pfe = spec
-        .peak_potential_future_exposure
-        .max_val(epe + S::from_f64(1.0));
-    let alpha = spec
-        .loan_equivalent_alpha_multiplier
-        .max_val(S::from_f64(1.0));
-    let s_bps = spec.counterparty_cds_spread_bps.max_val(S::from_f64(1.0));
-    let dur = spec.effective_risky_duration.max_val(S::from_f64(0.25));
+    let epe = spec.expected_positive_exposure.max_val(S::zero());
+    let pfe = spec.peak_potential_future_exposure.max_val(epe);
+    let alpha = spec.loan_equivalent_alpha_multiplier.max_val(S::one());
+    let s_bps = spec.counterparty_cds_spread_bps.max_val(S::zero());
+    let dur = spec.effective_risky_duration.max_val(S::zero());
 
     let leq = alpha * epe;
     let spread_dec = s_bps / S::from_f64(10_000.0);
     let cva = epe * spread_dec * dur;
 
-    let unexp_buf = (pfe - leq).max_val(S::from_f64(0.50));
+    let unexp_buf = (pfe - leq).max_val(S::zero());
     let cap_hurdle = S::from_f64(0.10);
     let cap_charge = S::from_f64(0.08)
         * cap_hurdle
@@ -942,24 +865,25 @@ pub struct CooperMelloRiskySwapWealthTransferMetrics<S: Real> {
 pub fn evaluate_cooper_mello_risky_swap_wealth_transfer_default_spread<S: Real>(
     spec: &CooperMelloRiskySwapWealthTransferSpec<S>,
 ) -> CooperMelloRiskySwapWealthTransferMetrics<S> {
-    let r0 = spec.risk_free_swap_rate.max_val(S::from_f64(0.005));
-    let s_bond = spec.risky_bond_credit_spread_bps.max_val(S::from_f64(5.0));
-    let sig_r = spec.swap_rate_volatility.max_val(S::from_f64(0.01));
+    let r0 = spec.risk_free_swap_rate.max_val(S::zero());
+    let s_bond = spec.risky_bond_credit_spread_bps.max_val(S::zero());
+    let sig_r = spec.swap_rate_volatility.max_val(S::zero());
     let rho = spec
         .firm_rate_correlation
-        .max_val(S::from_f64(-0.95))
-        .min_val(S::from_f64(0.95));
+        .max_val(-S::one())
+        .min_val(S::one());
     let pari = spec
         .bondholder_pari_passu_dilution_share
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.95));
+        .max_val(S::zero())
+        .min_val(S::one());
 
     // Netting of periodic coupon exchanges without principal means swap spread << bond spread
     let net_exchange_fraction = S::from_f64(0.39894228) * sig_r
         / (S::one() + S::from_f64(4.0) * r0)
         * (S::one() - S::from_f64(0.35) * rho);
-    let swap_spread_bps = s_bond * net_exchange_fraction * (S::one() - S::from_f64(0.25) * pari);
-    let ratio = swap_spread_bps / s_bond;
+    let dilution = S::one() - S::from_f64(0.25) * pari;
+    let swap_spread_bps = s_bond * net_exchange_fraction * dilution;
+    let ratio = net_exchange_fraction * dilution;
     let wealth_transfer_bps =
         s_bond * net_exchange_fraction * pari * (S::from_f64(0.60) - S::from_f64(0.20) * rho);
     let risky_rate = r0 + swap_spread_bps * S::from_f64(1e-4);
@@ -1009,15 +933,11 @@ pub struct HugeLandoRatingBasedSwapMetrics<S: Real> {
 pub fn evaluate_huge_lando_rating_based_two_sided_swap_credit<S: Real>(
     spec: &HugeLandoRatingBasedSwapSpec<S>,
 ) -> HugeLandoRatingBasedSwapMetrics<S> {
-    let lam_a = spec.payer_default_intensity_bps.max_val(S::from_f64(1.0));
-    let lam_b = spec
-        .receiver_default_intensity_bps
-        .max_val(S::from_f64(1.0));
-    let lam_dn = spec
-        .rating_downgrade_trigger_intensity
-        .max_val(S::from_f64(0.05));
-    let sig_s = spec.swap_rate_volatility_bps.max_val(S::from_f64(5.0));
-    let t = spec.swap_maturity_years.max_val(S::from_f64(0.50));
+    let lam_a = spec.payer_default_intensity_bps.max_val(S::zero());
+    let lam_b = spec.receiver_default_intensity_bps.max_val(S::zero());
+    let lam_dn = spec.rating_downgrade_trigger_intensity.max_val(S::zero());
+    let sig_s = spec.swap_rate_volatility_bps.max_val(S::zero());
+    let t = spec.swap_maturity_years.max_val(S::zero());
 
     // Asymmetric credit quality drives bilateral swap rate shift proportional to (lam_A - lam_B) and rate vol
     let credit_asym = lam_a - lam_b;
@@ -1025,13 +945,13 @@ pub fn evaluate_huge_lando_rating_based_two_sided_swap_credit<S: Real>(
     let unmitigated_bps = credit_asym * exposure_factor;
 
     // Rating-based termination clause truncates exposure upon downgrade before default
-    let trigger_protection = S::one() - (-S::from_f64(0.75) * lam_dn * t.sqrt()).exp();
+    let trigger_protection = default_probability(lam_dn * 0.75, t.sqrt());
     let reduction_bps = unmitigated_bps * S::from_f64(0.68) * trigger_protection;
     let rating_adj_bps = unmitigated_bps - reduction_bps;
 
     let eff_hazard =
         S::from_f64(0.04) + (lam_a + lam_b) * S::from_f64(1e-4) + S::from_f64(0.02) * lam_dn;
-    let dur = (S::one() - (-eff_hazard * t).exp()) / eff_hazard;
+    let dur = annuity(eff_hazard, t);
 
     HugeLandoRatingBasedSwapMetrics {
         unmitigated_bilateral_swap_spread_bps: unmitigated_bps,
@@ -1077,21 +997,19 @@ pub struct LitzenbergerSwapDefaultInsensitivityMetrics<S: Real> {
 pub fn evaluate_litzenberger_swap_default_insensitivity_asymmetric_reset_cva<S: Real>(
     spec: &LitzenbergerSwapDefaultInsensitivitySpec<S>,
 ) -> LitzenbergerSwapDefaultInsensitivityMetrics<S> {
-    let s_bond = spec
-        .corporate_bond_credit_spread_bps
-        .max_val(S::from_f64(1.0));
-    let sig_s = spec.swap_rate_volatility.max_val(S::from_f64(0.01));
-    let r0 = spec.initial_swap_rate.max_val(S::from_f64(0.005));
-    let f_reset = spec.reset_frequency_per_year.max_val(S::from_f64(0.5));
-    let t_mat = spec.swap_maturity_years.max_val(S::from_f64(0.25));
-
+    let s_bond = spec.corporate_bond_credit_spread_bps.max_val(S::zero());
+    let sig_s = spec.swap_rate_volatility.max_val(S::zero());
+    let r0 = spec.initial_swap_rate.max_val(S::zero());
+    let f_reset = spec.reset_frequency_per_year.max_val(S::zero());
+    let t_mat = spec.swap_maturity_years.max_val(S::zero());
     let pdf0 = S::zero().norm_pdf();
     // Netting of principal and two-way coupon exchange leaves only rate-diffusion replacement cost:
     let net_replacement_exposure_fraction = pdf0 * r0 * sig_s * (t_mat / (S::one() + t_mat)).sqrt();
     let par_swap_credit_adjustment_bps = s_bond * net_replacement_exposure_fraction;
     let reset_attenuation = S::one() / (S::one() + S::from_f64(0.85) * f_reset).sqrt();
     let reset_attenuated_swap_credit_bps = par_swap_credit_adjustment_bps * reset_attenuation;
-    let swap_to_bond_credit_sensitivity_ratio = reset_attenuated_swap_credit_bps / s_bond;
+    let swap_to_bond_credit_sensitivity_ratio =
+        net_replacement_exposure_fraction * reset_attenuation;
 
     LitzenbergerSwapDefaultInsensitivityMetrics {
         net_replacement_exposure_fraction,
@@ -1130,29 +1048,24 @@ pub struct DuffieLiuFloatingFixedSpreadMetrics<S: Real> {
     pub rate_hazard_covariance_bps: S,
 }
 
-/// Evaluates the Duffie & Liu (2001) floating-versus-fixed credit spread wedge under correlated
-/// interest rates and default intensities (*Financial Review* 36(2), 1-36).
+/// Local covariance approximation for the correlation effect in
+/// [Duffie & Liu, Fig. 4](https://web.stanford.edu/~duffie/ddjl.pdf#page=17).
+/// The proxy assumes a zero floating–fixed wedge at zero correlation.
 #[inline]
 pub fn evaluate_duffie_liu_floating_fixed_credit_spread_swap_wedge<S: Real>(
     spec: &DuffieLiuFloatingFixedSpreadSpec<S>,
 ) -> DuffieLiuFloatingFixedSpreadMetrics<S> {
-    let s_fix = spec.fixed_rate_credit_spread_bps.max_val(S::from_f64(1.0));
+    let s_fix = spec.fixed_rate_credit_spread_bps.max_val(S::zero());
     let rho = spec
         .rate_hazard_correlation
-        .max_val(S::from_f64(-0.99))
-        .min_val(S::from_f64(0.99));
-    let sig_r = spec.short_rate_volatility.max_val(S::from_f64(0.001));
-    let sig_lam = spec.hazard_rate_volatility.max_val(S::from_f64(0.001));
-    let t_mat = spec.maturity_years.max_val(S::from_f64(0.25));
-
-    // Duffie & Liu (2001, Proposition 3): when rho_{r,lambda} < 0 (defaults rise in recessions when
-    // rates fall), fixed-rate bond coupons are worth more at default than floating coupons, so
-    // s_float < s_fixed (floating_minus_fixed_spread_wedge_bps has the sign of rho_{r,lambda}).
-    let rate_hazard_covariance_bps = S::from_f64(10_000.0) * sig_r * sig_lam * t_mat;
-    let floating_minus_fixed_spread_wedge_bps = S::from_f64(0.45)
-        * rho
-        * rate_hazard_covariance_bps
-        * (S::one() + S::from_f64(0.002) * s_fix);
+        .max_val(-S::one())
+        .min_val(S::one());
+    let sig_r = spec.short_rate_volatility.max_val(S::zero());
+    let sig_lam = spec.hazard_rate_volatility.max_val(S::zero());
+    let t_mat = spec.maturity_years.max_val(S::zero());
+    let vol_product_bps = S::from_f64(10_000.0) * sig_r * sig_lam * t_mat;
+    let floating_minus_fixed_spread_wedge_bps =
+        S::from_f64(0.45) * rho * vol_product_bps * (S::one() + S::from_f64(0.002) * s_fix);
     let floating_rate_credit_spread_bps = s_fix + floating_minus_fixed_spread_wedge_bps;
     let defaultable_swap_spread_adjustment_bps = S::from_f64(0.5)
         * floating_minus_fixed_spread_wedge_bps
@@ -1162,13 +1075,11 @@ pub fn evaluate_duffie_liu_floating_fixed_credit_spread_swap_wedge<S: Real>(
         floating_minus_fixed_spread_wedge_bps,
         floating_rate_credit_spread_bps,
         defaultable_swap_spread_adjustment_bps,
-        rate_hazard_covariance_bps,
+        rate_hazard_covariance_bps: rho * vol_product_bps,
     }
 }
 
-/// Input specification for the Jarrow & Turnbull (1997) integrated credit and market risk model for
-/// interest-rate vs cross-currency defaultable swaps
-/// (`evaluate_jarrow_turnbull_defaultable_swap_cross_currency_credit`).
+/// Credit and market inputs for the single-currency and cross-currency swap comparison.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JarrowTurnbullDefaultableCrossCurrencySwapSpec<S: Real> {
     /// Counterparty default hazard intensity ($\lambda_C > 0$).
@@ -1190,32 +1101,34 @@ pub struct JarrowTurnbullDefaultableCrossCurrencySwapMetrics<S: Real> {
     pub single_currency_irs_cva_bps: S,
     /// Vulnerable cross-currency swap (`XCCS`) CVA spread in bps (including notional principal exchange).
     pub cross_currency_swap_cva_bps: S,
-    /// Ratio of XCCS CVA to single-currency IRS CVA ($> 1$ due to terminal notional exchange).
+    /// XCCS / IRS CVA. Two zero charges give one. Positive XCCS CVA
+    /// against a zero IRS charge gives positive infinity.
     pub xccs_to_irs_cva_multiplier: S,
     /// Wrong-way FX-credit correlation surcharge in bps.
     pub wrong_way_fx_credit_surcharge_bps: S,
 }
 
-/// Evaluates the Jarrow & Turnbull (1997) integrated market-and-credit risk valuation of
-/// single-currency vs cross-currency swaps (*Journal of Banking & Finance* 21(11-12), 1609-1629).
+/// First-order spread scenario with 60% LGD. The interest-rate exposure
+/// scales with tenor times rate dispersion. The cross-currency swap adds
+/// FX notional exposure and a linear FX-credit dependence adjustment.
 #[inline]
 pub fn evaluate_jarrow_turnbull_defaultable_swap_cross_currency_credit<S: Real>(
     spec: &JarrowTurnbullDefaultableCrossCurrencySwapSpec<S>,
 ) -> JarrowTurnbullDefaultableCrossCurrencySwapMetrics<S> {
-    let lam = spec.counterparty_hazard_rate.max_val(S::from_f64(0.001));
-    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(0.002));
-    let sig_fx = spec.fx_exchange_rate_volatility.max_val(S::from_f64(0.01));
+    let lam = spec.counterparty_hazard_rate.max_val(S::zero());
+    let sig_r = spec.interest_rate_volatility.max_val(S::zero());
+    let sig_fx = spec.fx_exchange_rate_volatility.max_val(S::zero());
     let rho_wwr = spec
         .fx_hazard_wrong_way_correlation
-        .max_val(S::from_f64(-0.95))
-        .min_val(S::from_f64(0.95));
-    let t_mat = spec.maturity_years.max_val(S::from_f64(0.5));
+        .max_val(-S::one())
+        .min_val(S::one());
+    let t_mat = spec.maturity_years.max_val(S::zero());
 
     let lgd = S::from_f64(0.60);
     let pdf0 = S::zero().norm_pdf();
     let cva_scale = S::from_f64(10_000.0) * lgd * lam;
-    let sqrt_t = t_mat.sqrt();
-    let fx_notional_ee_fraction = pdf0 * sig_fx * (S::from_f64(0.66) * t_mat).sqrt();
+    let sqrt_t = diffusion(S::one(), t_mat);
+    let fx_notional_ee_fraction = diffusion(pdf0 * sig_fx, S::from_f64(0.66) * t_mat);
     let fx_base_cva = cva_scale * fx_notional_ee_fraction;
     let irs_ee_fraction = S::from_f64(0.45) * pdf0 * sig_r * t_mat * sqrt_t;
     let single_currency_irs_cva_bps = cva_scale * irs_ee_fraction;
@@ -1223,7 +1136,8 @@ pub fn evaluate_jarrow_turnbull_defaultable_swap_cross_currency_credit<S: Real>(
         cva_scale * fx_notional_ee_fraction * S::from_f64(0.45) * rho_wwr * sig_fx * sqrt_t;
     let cross_currency_swap_cva_bps =
         single_currency_irs_cva_bps + fx_base_cva + wrong_way_fx_credit_surcharge_bps;
-    let xccs_to_irs_cva_multiplier = cross_currency_swap_cva_bps / single_currency_irs_cva_bps;
+    let xccs_to_irs_cva_multiplier =
+        super::exposure_multiplier(single_currency_irs_cva_bps, cross_currency_swap_cva_bps);
 
     JarrowTurnbullDefaultableCrossCurrencySwapMetrics {
         single_currency_irs_cva_bps,
@@ -1269,20 +1183,14 @@ pub struct TitmanAsymmetricInfoSwapChoiceMetrics<S: Real> {
 pub fn evaluate_titman_asymmetric_information_defaultable_swap_choice<S: Real>(
     spec: &TitmanAsymmetricInfoSwapChoiceSpec<S>,
 ) -> TitmanAsymmetricInfoSwapChoiceMetrics<S> {
-    let s_pool = spec
-        .pooling_long_term_credit_spread_bps
-        .max_val(S::from_f64(5.0));
-    let s_good = spec
-        .good_borrower_short_spread_bps
-        .max_val(S::from_f64(1.0));
-    let c_dist = spec
-        .floating_rate_distress_cost_bps
-        .max_val(S::from_f64(1.0));
-    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(0.001));
+    let s_pool = spec.pooling_long_term_credit_spread_bps.max_val(S::zero());
+    let s_good = spec.good_borrower_short_spread_bps.max_val(S::zero());
+    let c_dist = spec.floating_rate_distress_cost_bps.max_val(S::zero());
+    let sig_r = spec.interest_rate_volatility.max_val(S::zero());
     let p_swap = spec
         .swap_default_probability
-        .max_val(S::from_f64(0.001))
-        .min_val(S::from_f64(0.50));
+        .max_val(S::zero())
+        .min_val(S::one());
 
     let unhedged_short_debt_total_cost_bps =
         s_good + c_dist * (S::one() + S::from_f64(25.0) * sig_r);

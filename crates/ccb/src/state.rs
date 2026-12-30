@@ -140,37 +140,42 @@ pub struct TriggerStateSpace {
     pub state_count: usize,
 }
 
-fn deserialize_trigger_ring<'de, D: serde::Deserializer<'de>>(
+const MAX_TRIGGER_WINDOW: usize = 1_000_000;
+const MAX_TRIGGER_STATES: usize = 1_048_576;
+
+fn deserialize_trigger_buffer<
+    'de,
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+    const LIMIT: usize,
+>(
     deserializer: D,
-) -> Result<Vec<bool>, D::Error> {
-    struct Ring;
-    impl<'de> serde::de::Visitor<'de> for Ring {
-        type Value = Vec<bool>;
+) -> Result<Vec<T>, D::Error> {
+    struct Buffer<T, const LIMIT: usize>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>, const LIMIT: usize> serde::de::Visitor<'de> for Buffer<T, LIMIT> {
+        type Value = Vec<T>;
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a bounded trigger ring")
+            formatter.write_str("a bounded trigger buffer")
         }
         fn visit_seq<A: serde::de::SeqAccess<'de>>(
             self,
             mut sequence: A,
         ) -> Result<Self::Value, A::Error> {
-            if sequence.size_hint().is_some_and(|size| size > 1_000_000) {
-                return Err(serde::de::Error::custom(
-                    "trigger ring exceeds observation limit",
-                ));
+            let size = sequence.size_hint().unwrap_or(0);
+            if size > LIMIT {
+                return Err(serde::de::Error::custom("trigger buffer exceeds limit"));
             }
-            let mut values = Vec::with_capacity(sequence.size_hint().unwrap_or(0));
+            let mut values = Vec::with_capacity(size);
             while let Some(value) = sequence.next_element()? {
-                if values.len() == 1_000_000 {
-                    return Err(serde::de::Error::custom(
-                        "trigger ring exceeds observation limit",
-                    ));
+                if values.len() == LIMIT {
+                    return Err(serde::de::Error::custom("trigger buffer exceeds limit"));
                 }
                 values.push(value);
             }
             Ok(values)
         }
     }
-    deserializer.deserialize_seq(Ring)
+    deserializer.deserialize_seq(Buffer::<T, LIMIT>(std::marker::PhantomData))
 }
 
 impl<'de> Deserialize<'de> for FutureTriggerPathState {
@@ -178,7 +183,7 @@ impl<'de> Deserialize<'de> for FutureTriggerPathState {
         #[derive(Deserialize)]
         struct Raw {
             rule: TriggerRule,
-            #[serde(deserialize_with = "deserialize_trigger_ring")]
+            #[serde(deserialize_with = "deserialize_trigger_buffer::<_, _, MAX_TRIGGER_WINDOW>")]
             observations: Vec<bool>,
             cursor: usize,
             qualifying_days: usize,
@@ -205,7 +210,7 @@ impl<'de> Deserialize<'de> for TriggerStateSpace {
             state_count: usize,
         }
         let raw = Raw::deserialize(deserializer)?;
-        let state = Self::new(raw.rule, 1_048_576).map_err(serde::de::Error::custom)?;
+        let state = Self::new(raw.rule, MAX_TRIGGER_STATES).map_err(serde::de::Error::custom)?;
         if state.state_count != raw.state_count {
             return Err(serde::de::Error::custom("inconsistent trigger state count"));
         }
@@ -227,6 +232,7 @@ impl<'de> Deserialize<'de> for TriggerStateDistribution {
         #[derive(Deserialize)]
         struct Raw {
             space: TriggerStateSpace,
+            #[serde(deserialize_with = "deserialize_trigger_buffer::<_, _, MAX_TRIGGER_STATES>")]
             masses: Vec<f64>,
             #[serde(default, rename = "scratch")]
             _scratch: Option<serde::de::IgnoredAny>,
@@ -252,10 +258,12 @@ impl<'de> Deserialize<'de> for TriggerStateDistribution {
 
 impl TriggerStateDistribution {
     pub fn new(space: TriggerStateSpace) -> Self {
-        let valid =
-            TriggerStateSpace::new(space.rule, 1_048_576).is_ok_and(|checked| checked == space);
-        let mut masses = vec![0.0; if valid { space.state_count } else { 0 }];
-        if let Some(initial) = masses.first_mut() {
+        Self::from_state(space, 0)
+    }
+
+    pub(crate) fn from_state(space: TriggerStateSpace, state: usize) -> Self {
+        let mut masses = vec![0.0; if space.valid() { space.state_count } else { 0 }];
+        if let Some(initial) = masses.get_mut(state) {
             *initial = 1.0;
         }
         let scratch = vec![0.0; masses.len()];
@@ -272,22 +280,17 @@ impl TriggerStateDistribution {
     /// Skip before shifting in qualifying bits. An empty/incompatible mask deliberately
     /// falls back to state zero so callers never invent prior observations.
     pub fn from_counter(space: TriggerStateSpace, counter: Option<&TriggerCounterState>) -> Self {
-        let mut distribution = Self::new(space);
-        let state = space.seed_state(counter);
-        if let Some(initial) = distribution.masses.first_mut() {
-            *initial = 0.0;
-        }
-        if let Some(mass) = distribution.masses.get_mut(state) {
-            *mass = 1.0;
-        }
-        distribution
+        Self::from_state(space, space.seed_state(counter))
+    }
+
+    fn valid(&self) -> bool {
+        self.space.valid()
+            && self.masses.len() == self.space.state_count
+            && self.scratch.len() == self.space.state_count
     }
 
     pub fn advance(&mut self, qualifying_probability: f64) {
-        if self.space.state_count == 0
-            || self.masses.len() != self.space.state_count
-            || self.scratch.len() != self.space.state_count
-        {
+        if !self.valid() {
             return;
         }
         let probability = if qualifying_probability.is_finite() {
@@ -309,7 +312,7 @@ impl TriggerStateDistribution {
     }
 
     pub fn active_probability(&self) -> f64 {
-        if self.space.state_count == 0 || self.masses.len() != self.space.state_count {
+        if !self.valid() {
             return 0.0;
         }
         self.masses
@@ -321,7 +324,7 @@ impl TriggerStateDistribution {
     }
 
     pub fn total_probability(&self) -> f64 {
-        if self.space.state_count == 0 || self.masses.len() != self.space.state_count {
+        if !self.valid() {
             return 0.0;
         }
         self.masses.iter().sum()
@@ -329,6 +332,12 @@ impl TriggerStateDistribution {
 }
 
 impl TriggerStateSpace {
+    pub(crate) const MAX_WINDOW_DAYS: usize = MAX_TRIGGER_STATES.ilog2() as usize;
+
+    fn valid(&self) -> bool {
+        Self::new(self.rule, MAX_TRIGGER_STATES).is_ok_and(|checked| checked == *self)
+    }
+
     pub(crate) fn seed_state(&self, counter: Option<&TriggerCounterState>) -> usize {
         counter.map_or(0, |counter| {
             counter
@@ -338,14 +347,7 @@ impl TriggerStateSpace {
     }
 
     pub fn new(rule: TriggerRule, max_states: usize) -> Result<Self, CbDataError> {
-        if !rule.threshold.is_finite()
-            || rule.threshold <= 0.0
-            || rule.window_days == 0
-            || rule.required_days == 0
-            || rule.required_days > rule.window_days
-            || rule.window_days >= usize::BITS as usize
-            || max_states == 0
-        {
+        if !rule.valid() || rule.window_days >= usize::BITS as usize {
             return Err(CbDataError::InvalidTriggerRule);
         }
         // A state is represented by one bit per observation.  Silently
@@ -357,7 +359,7 @@ impl TriggerStateSpace {
         // Keep callers from accidentally requesting an allocation that is
         // technically representable by usize but unsafe for a numerical
         // kernel.  The lattice/PDE defaults are far below this bound.
-        if state_count > max_states.min(1_048_576) {
+        if state_count > max_states.min(MAX_TRIGGER_STATES) {
             return Err(CbDataError::InvalidTriggerRule);
         }
         Ok(Self { rule, state_count })
@@ -398,17 +400,27 @@ impl TriggerStateSpace {
 }
 
 impl FutureTriggerPathState {
+    pub(crate) fn validate_rule(rule: TriggerRule) -> Result<(), CbDataError> {
+        if !rule.valid() || rule.window_days > MAX_TRIGGER_WINDOW {
+            return Err(CbDataError::InvalidTriggerRule);
+        }
+        Ok(())
+    }
+
+    // Only the rule is public. Recount the private ring on deserialization,
+    // then check its shape against the rule in constant time on each close.
+    fn validate_shape(&self) -> Result<(), CbDataError> {
+        Self::validate_rule(self.rule)?;
+        if self.observations.len() != self.rule.window_days {
+            return Err(CbDataError::InvalidTriggerRule);
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), CbDataError> {
+        self.validate_shape()?;
         let n = self.rule.window_days;
-        if !self.rule.threshold.is_finite()
-            || self.rule.threshold <= 0.0
-            || n == 0
-            || n > 1_000_000
-            || self.rule.required_days == 0
-            || self.rule.required_days > n
-            || self.observations.len() != n
-            || self.cursor >= n
-            || self.cursor != self.observations_seen % n
+        if self.cursor != self.observations_seen % n
             || self.qualifying_days != self.observations.iter().filter(|x| **x).count()
             || self.qualifying_days > self.observations_seen.min(n)
             || (self.observations_seen < n
@@ -422,15 +434,7 @@ impl FutureTriggerPathState {
     }
 
     pub fn new(rule: TriggerRule) -> Result<Self, CbDataError> {
-        if !rule.threshold.is_finite()
-            || rule.threshold <= 0.0
-            || rule.window_days == 0
-            || rule.window_days > 1_000_000
-            || rule.required_days == 0
-            || rule.required_days > rule.window_days
-        {
-            return Err(CbDataError::InvalidTriggerRule);
-        }
+        Self::validate_rule(rule)?;
         Ok(Self {
             observations: vec![false; rule.window_days],
             cursor: 0,
@@ -448,7 +452,7 @@ impl FutureTriggerPathState {
     /// simulation continuous at the valuation boundary instead of silently
     /// restarting every trigger at zero.
     pub fn seed_from_counter(&mut self, counter: &TriggerCounterState) {
-        if self.rule != counter.rule {
+        if self.rule != counter.rule || self.validate_shape().is_err() {
             return;
         }
         self.reset();
@@ -469,7 +473,7 @@ impl FutureTriggerPathState {
         conversion_price: f64,
         status: ObservationStatus,
     ) -> Result<bool, CbDataError> {
-        self.validate()?;
+        self.validate_shape()?;
         let observation = TriggerObservation::classify(close, conversion_price, status, self.rule)
             .ok_or(CbDataError::InvalidObservation { date })?;
         if observation == TriggerObservation::Missing
@@ -489,7 +493,7 @@ impl FutureTriggerPathState {
         conversion_price: f64,
         status: ObservationStatus,
     ) -> bool {
-        if self.validate().is_err() {
+        if self.validate_shape().is_err() {
             return self.active();
         }
         if let Some(observation) =
@@ -517,7 +521,10 @@ impl FutureTriggerPathState {
             self.qualifying_days += 1;
         }
         self.cursor = (self.cursor + 1) % self.observations.len();
-        self.observations_seen = self.observations_seen.saturating_add(1);
+        self.observations_seen = self
+            .observations_seen
+            .checked_add(1)
+            .unwrap_or(self.observations.len() + self.cursor);
     }
 
     pub fn active(&self) -> bool {
@@ -662,7 +669,10 @@ impl ConvertibleState {
 
 impl TriggerCounterState {
     /// Decode oldest to newest; legacy Skip masks may still contain code zero.
-    fn observations(&self, rule: TriggerRule) -> impl Iterator<Item = bool> + '_ {
+    pub(crate) fn observations(
+        &self,
+        rule: TriggerRule,
+    ) -> impl DoubleEndedIterator<Item = bool> + '_ {
         let mask = if self.rule == rule && self.window_qualifying_mask.len() <= rule.window_days {
             &self.window_qualifying_mask[..]
         } else {
@@ -730,10 +740,6 @@ pub(crate) fn replay_historical_with_options(
     valuation_date: Date,
     record_audit: bool,
 ) -> Result<(ConvertibleState, Vec<TriggerAuditEntry>), CbDataError> {
-    input
-        .observed_at
-        .validate()
-        .map_err(|_| CbDataError::InvalidTimestamp)?;
     let observed_cutoff = input
         .observed_at
         .to_utc_nanos()
@@ -780,10 +786,6 @@ pub(crate) fn replay_historical_with_options(
         if close.date < spec.spec.issue_date {
             return Err(CbDataError::InvalidObservation { date: close.date });
         }
-        close
-            .observed_at
-            .validate()
-            .map_err(|_| CbDataError::InvalidTimestamp)?;
         let close_observed_at = close
             .observed_at
             .to_utc_nanos()
@@ -795,9 +797,6 @@ pub(crate) fn replay_historical_with_options(
             return Err(CbDataError::InvalidObservation { date: close.date });
         }
         if let Some(published_at) = &close.published_at {
-            published_at
-                .validate()
-                .map_err(|_| CbDataError::InvalidTimestamp)?;
             let published_nanos = published_at
                 .to_utc_nanos()
                 .map_err(|_| CbDataError::InvalidTimestamp)?;
@@ -805,7 +804,9 @@ pub(crate) fn replay_historical_with_options(
                 return Err(CbDataError::LookAhead);
             }
         }
-        if close.date > valuation_date {
+        if close.date > valuation_date
+            || close.effective_at.is_some_and(|date| date > valuation_date)
+        {
             return Err(CbDataError::LookAhead);
         }
         if previous_date.is_some_and(|previous| close.date == previous) {
@@ -914,24 +915,11 @@ pub(crate) fn replay_historical_with_options(
         .iter()
         .filter(|call| call.trigger.is_some())
         .map(|call| {
-            let waived = call
-                .call_waivers
-                .iter()
-                .any(|w| valuation_date >= w.start_date && valuation_date <= w.end_date);
-            let latest_end = call
-                .call_waivers
-                .iter()
-                .map(|w| w.end_date)
-                .filter(|d| *d < valuation_date)
-                .max();
-            let start = call
-                .hard_protection_until
-                .map_or(call.start_date, |d| call.start_date.max(d.add_days(1)));
             build_counter(
                 call.trigger.unwrap(),
-                if waived { &[] } else { &observations },
-                latest_end.map(|d| d.add_days(1)),
-                Some((start, call.end_date)),
+                &observations,
+                None,
+                Some((call.observation_start(valuation_date), call.end_date)),
                 valuation_date,
                 record_audit,
             )
@@ -1095,6 +1083,17 @@ pub(crate) fn apply_corporate_action_terms(
     apply_corporate_action_terms_with_spot(spec, conversion_price, conversion_ratio, action, None);
 }
 
+fn reprice_ratio(face: f64, old_price: f64, old_ratio: f64, new_price: f64) -> f64 {
+    let multiplier = old_ratio / (face / old_price);
+    let ratio = multiplier * (face / new_price);
+    if ratio.is_normal() || old_ratio == 0.0 {
+        ratio
+    } else {
+        // The face cancels even if a nominal conversion ratio overflows.
+        (ql_ad::ScaledJetCoeff::from_f64(old_ratio) * old_price / new_price).to_f64()
+    }
+}
+
 pub(crate) fn apply_dividend_terms(
     spec: &ValidatedContractSpec,
     conversion_price: &mut f64,
@@ -1105,8 +1104,7 @@ pub(crate) fn apply_dividend_terms(
     if !amount.is_finite() {
         return;
     }
-    let face = spec.spec.face_per_unit;
-    let ratio_multiplier = *conversion_ratio / (face / *conversion_price);
+    let old_price = *conversion_price;
     let adjusted = if matches!(
         spec.spec.instrument_class,
         crate::contract::InstrumentClass::Exchangeable
@@ -1116,7 +1114,13 @@ pub(crate) fn apply_dividend_terms(
         let spot = cum_dividend_spot
             .filter(|spot| spot.is_finite() && *spot > 0.0)
             .unwrap_or(*conversion_price);
-        *conversion_price * (spot - amount).max(0.0) / spot
+        let ex_spot = (spot - amount).max(0.0);
+        let product = old_price * ex_spot;
+        if product.is_normal() || ex_spot == 0.0 {
+            product / spot
+        } else {
+            (ql_ad::ScaledJetCoeff::from_f64(old_price) * ex_spot / spot).to_f64()
+        }
     } else {
         *conversion_price - amount
     };
@@ -1126,7 +1130,12 @@ pub(crate) fn apply_dividend_terms(
         spec.spec.conversion_settlement.price_decimals,
     )
     .max(floor);
-    *conversion_ratio = ratio_multiplier * (face / *conversion_price);
+    *conversion_ratio = reprice_ratio(
+        spec.spec.face_per_unit,
+        old_price,
+        *conversion_ratio,
+        *conversion_price,
+    );
 }
 
 pub(crate) fn apply_corporate_action_terms_with_spot(
@@ -1137,75 +1146,51 @@ pub(crate) fn apply_corporate_action_terms_with_spot(
     cum_dividend_spot: Option<f64>,
 ) {
     let decimals = spec.spec.conversion_settlement.price_decimals;
-    let face = spec.spec.face_per_unit;
-    let ratio_multiplier = *conversion_ratio / (face / *conversion_price);
-    match action {
-        CorporateAction::PartialRedemption { .. } => {}
-        CorporateAction::BonusOrSplit { factor, .. } if factor.is_finite() && *factor > 0.0 => {
-            *conversion_price = round_half_up_decimals(*conversion_price / *factor, decimals)
-                .max(f64::MIN_POSITIVE);
-            *conversion_ratio = ratio_multiplier * (face / *conversion_price);
+    let old_price = *conversion_price;
+    *conversion_price = match action {
+        CorporateAction::Dividend {
+            amount_per_share, ..
+        } => {
+            return apply_dividend_terms(
+                spec,
+                conversion_price,
+                conversion_ratio,
+                *amount_per_share,
+                cum_dividend_spot,
+            );
         }
-        CorporateAction::CapitalReduction { factor, .. } if factor.is_finite() && *factor > 0.0 => {
-            *conversion_price = round_half_up_decimals(*conversion_price / *factor, decimals)
-                .max(f64::MIN_POSITIVE);
-            *conversion_ratio = ratio_multiplier * (face / *conversion_price);
+        CorporateAction::BonusOrSplit { factor, .. }
+        | CorporateAction::CapitalReduction { factor, .. }
+            if factor.is_finite() && *factor > 0.0 =>
+        {
+            round_half_up_decimals(old_price / *factor, decimals).max(f64::MIN_POSITIVE)
         }
         CorporateAction::DownwardReset { new_price, .. }
             if new_price.is_finite() && *new_price > 0.0 =>
         {
-            *conversion_price = project_reset_price(
+            project_reset_price(
                 *new_price,
                 statutory_floor_for(spec),
                 None,
-                *conversion_price,
+                old_price,
                 decimals,
             )
-            .unwrap_or(*conversion_price);
-            *conversion_ratio = ratio_multiplier * (face / *conversion_price);
+            .unwrap_or(old_price)
         }
         CorporateAction::RightsIssue {
-            subscription_price,
-            rights_ratio,
+            subscription_price: price,
+            rights_ratio: issued,
             ..
-        } if subscription_price.is_finite() && rights_ratio.is_finite() && *rights_ratio >= 0.0 => {
-            let denominator = 1.0 + *rights_ratio;
-            if denominator > 0.0 {
-                *conversion_price = round_half_up_decimals(
-                    (*conversion_price + *rights_ratio * *subscription_price) / denominator,
-                    decimals,
-                )
-                .max(f64::MIN_POSITIVE);
-                *conversion_ratio = ratio_multiplier * (face / *conversion_price);
-            }
         }
-        CorporateAction::AdditionalIssue {
-            issue_price,
-            additional_ratio,
+        | CorporateAction::AdditionalIssue {
+            issue_price: price,
+            additional_ratio: issued,
             ..
-        } if issue_price.is_finite()
-            && additional_ratio.is_finite()
-            && *additional_ratio >= 0.0 =>
-        {
-            let denominator = 1.0 + *additional_ratio;
-            if denominator > 0.0 {
-                *conversion_price = round_half_up_decimals(
-                    (*conversion_price + *additional_ratio * *issue_price) / denominator,
-                    decimals,
-                )
-                .max(f64::MIN_POSITIVE);
-                *conversion_ratio = ratio_multiplier * (face / *conversion_price);
-            }
-        }
-        CorporateAction::Dividend {
-            amount_per_share, ..
-        } => apply_dividend_terms(
-            spec,
-            conversion_price,
-            conversion_ratio,
-            *amount_per_share,
-            cum_dividend_spot,
-        ),
+        } if price.is_finite() && issued.is_finite() && *issued >= 0.0 => round_half_up_decimals(
+            crate::resolve::corporate_action_spot(old_price, action),
+            decimals,
+        )
+        .max(f64::MIN_POSITIVE),
         CorporateAction::EquityDistribution {
             cash_dividend_per_share,
             bonus_share_rate,
@@ -1219,21 +1204,21 @@ pub(crate) fn apply_corporate_action_terms_with_spot(
             && *bonus_share_rate >= 0.0
             && *new_share_rate >= 0.0 =>
         {
-            let denominator = 1.0 + *bonus_share_rate + *new_share_rate;
-            if denominator > 0.0 {
-                *conversion_price = round_half_up_decimals(
-                    (*conversion_price + *new_share_price * *new_share_rate
-                        - *cash_dividend_per_share)
-                        / denominator,
-                    decimals,
-                )
-                .max(anti_dilution_floor(spec))
-                .max(f64::MIN_POSITIVE);
-                *conversion_ratio = ratio_multiplier * (face / *conversion_price);
-            }
+            round_half_up_decimals(
+                crate::resolve::corporate_action_spot(old_price, action),
+                decimals,
+            )
+            .max(anti_dilution_floor(spec))
+            .max(f64::MIN_POSITIVE)
         }
-        _ => {}
-    }
+        _ => return,
+    };
+    *conversion_ratio = reprice_ratio(
+        spec.spec.face_per_unit,
+        old_price,
+        *conversion_ratio,
+        *conversion_price,
+    );
 }
 
 fn build_counter(
@@ -1320,47 +1305,7 @@ fn build_counter(
 }
 
 pub fn round_half_up_decimals(value: f64, decimals: u8) -> f64 {
-    if !value.is_finite() || value == 0.0 {
-        return value;
-    }
-    // Work on the shortest round-trip decimal, not an epsilon-shifted binary product.
-    let text = value.abs().to_string();
-    let (mantissa, exponent) = text.split_once('e').map_or((text.as_str(), 0), |(m, e)| {
-        (m, e.parse::<i32>().expect("float decimal exponent"))
-    });
-    let places = mantissa.split_once('.').map_or(0, |(_, f)| f.len() as i32);
-    let mut digits = mantissa.replace('.', "").into_bytes();
-    let keep = digits.len() as i32 - places + exponent + i32::from(decimals);
-    if keep >= digits.len() as i32 {
-        return value;
-    }
-    let up = keep >= 0 && digits[keep as usize] >= b'5';
-    digits.truncate(keep.max(0) as usize);
-    if up {
-        let mut carry = true;
-        for digit in digits.iter_mut().rev() {
-            if *digit < b'9' {
-                *digit += 1;
-                carry = false;
-                break;
-            }
-            *digit = b'0';
-        }
-        if carry {
-            digits.insert(0, b'1');
-        }
-    }
-    if digits.is_empty() {
-        return 0.0f64.copysign(value);
-    }
-    let rounded = format!(
-        "{}e-{}",
-        String::from_utf8(digits).expect("decimal digits"),
-        decimals
-    )
-    .parse::<f64>()
-    .expect("rounded decimal float");
-    rounded.copysign(value)
+    ql_instruments::round_half_up_decimals(value, u32::from(decimals))
 }
 
 pub fn round_adjusted_conversion_price(value: f64, decimals: u8) -> f64 {
@@ -1443,45 +1388,70 @@ pub(crate) fn whole_share_entitlement(
 ) -> Option<(u64, f64)> {
     let (un, ud) = decimal_ratio(units)?;
     let (pn, pd) = decimal_ratio(principal)?;
-    let (kn, kd) = decimal_ratio(strike)?;
-    let numerator = un.checked_mul(pn)?.checked_mul(kd)?;
-    let denominator = ud.checked_mul(pd)?.checked_mul(kn)?;
-    if denominator == 0 {
+    fractional_entitlement(&[un, pn], &[ud, pd], strike, None)
+}
+
+fn product(factors: &[u128]) -> Option<u128> {
+    factors.iter().copied().try_fold(1u128, u128::checked_mul)
+}
+
+// Several decimal factors can exceed 128 bits even on a small position.
+// Keep the products unreduced until the single division or remainder.
+fn wide_product(ns: &[u128], ds: &[u128]) -> Option<num_rational::BigRational> {
+    if ds.contains(&0) {
         return None;
     }
-    let shares = u64::try_from(numerator / denominator).ok()?;
-    let money_scale = ud.checked_mul(pd)?.checked_mul(kd)?;
-    let residual = (numerator % denominator) as f64 / money_scale as f64;
-    Some((shares, residual))
+    Some(num_rational::BigRational::new_raw(
+        ns.iter().fold(1.into(), |p, &n| p * n),
+        ds.iter().fold(1.into(), |p, &d| p * d),
+    ))
+}
+
+/// Convert a monetary product to whole shares and residual principal.
+/// For an amount N/D and strike K/L, cash is (NL mod DK) / DL.
+pub(crate) fn fractional_entitlement(
+    ns: &[u128],
+    ds: &[u128],
+    strike: f64,
+    extra_shares: Option<(f64, f64)>,
+) -> Option<(u64, f64)> {
+    use num_rational::{BigRational, Ratio};
+    use num_traits::{ToPrimitive, Zero};
+    let (kn, kd) = decimal_ratio(strike)?;
+    if kn == 0 || ds.contains(&0) {
+        return None;
+    }
+    if extra_shares.is_none()
+        && let Some(n) = product(ns).and_then(|n| n.checked_mul(kd))
+        && let Some(d) = product(ds)
+        && let (Some(den), Some(scale)) = (d.checked_mul(kn), d.checked_mul(kd))
+    {
+        let cash = Ratio::new_raw(n % den, scale).to_f64()?;
+        return Some((u64::try_from(n / den).ok()?, cash));
+    }
+    let mut amount = wide_product(ns, ds)?;
+    if let Some((units, ratio)) = extra_shares {
+        // Add the strike value of all extra shares before rounding the position.
+        let (un, ud) = decimal_ratio(units)?;
+        let (rn, rd) = decimal_ratio(ratio)?;
+        amount += wide_product(&[un, rn, kn], &[ud, rd, kd])?;
+    }
+    let (n, d) = amount.into_raw();
+    let (n, den) = (n * kd, &d * kn);
+    let shares = (&n / &den).to_u64()?;
+    let cash = BigRational::new_raw(n % den, d * kd);
+    let residual = cash.to_f64()?;
+    // Zero cash certifies a whole-share entitlement to the slice pricer.
+    (residual != 0. || cash.is_zero()).then_some((shares, residual))
 }
 
 /// Multiply canonical decimal factors before one downward cash-settlement rounding.
-/// Cancellation keeps large exact quantities usable without lossy float products.
 pub(crate) fn rational_product_floor(numerators: &[u128], denominators: &[u128]) -> Option<u128> {
-    fn gcd(mut a: u128, mut b: u128) -> u128 {
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        a
+    use num_traits::ToPrimitive;
+    if let (Some(n), Some(d)) = (product(numerators), product(denominators)) {
+        return n.checked_div(d);
     }
-    if denominators.contains(&0) {
-        return None;
-    }
-    if numerators.contains(&0) {
-        return Some(0);
-    }
-    let mut ns = numerators.to_vec();
-    let mut ds = denominators.to_vec();
-    for n in &mut ns {
-        for d in &mut ds {
-            let g = gcd(*n, *d);
-            *n /= g;
-            *d /= g;
-        }
-    }
-    let n = ns.into_iter().try_fold(1u128, |a, n| a.checked_mul(n))?;
-    let d = ds.into_iter().try_fold(1u128, |a, d| a.checked_mul(d))?;
-    Some(n / d)
+    wide_product(numerators, denominators)?.to_u128()
 }
 
 pub(crate) fn cash_proceeds_fen(quantity: u64, price: f64, haircut: f64) -> Option<u128> {
@@ -1495,20 +1465,21 @@ pub(crate) fn cash_proceeds_fen(quantity: u64, price: f64, haircut: f64) -> Opti
 
 /// Compare gross sources and uses without overflowing their cancelling totals.
 pub(crate) fn exact_balance_residual(positive: &[u128], negative: &[u128]) -> Option<i128> {
-    let mut pos = positive.to_vec();
-    let mut neg = negative.to_vec();
-    for p in &mut pos {
-        for n in &mut neg {
-            let common = (*p).min(*n);
-            *p -= common;
-            *n -= common;
+    let mut sources = positive.iter().copied();
+    let mut available = 0;
+    for (i, &payment) in negative.iter().enumerate() {
+        let mut amount = payment;
+        while amount > available {
+            amount -= available;
+            let Some(source) = sources.next() else {
+                return negative[i + 1..].iter().copied().try_fold(
+                    0i128.checked_sub_unsigned(amount)?,
+                    i128::checked_sub_unsigned,
+                );
+            };
+            available = source;
         }
+        available -= amount;
     }
-    let p = pos.into_iter().try_fold(0u128, |a, n| a.checked_add(n))?;
-    let n = neg.into_iter().try_fold(0u128, |a, n| a.checked_add(n))?;
-    if p >= n {
-        i128::try_from(p - n).ok()
-    } else {
-        i128::try_from(n - p).ok()?.checked_neg()
-    }
+    sources.try_fold(i128::try_from(available).ok()?, i128::checked_add_unsigned)
 }

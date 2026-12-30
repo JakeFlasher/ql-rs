@@ -687,13 +687,13 @@ pub fn prepare_convertible_credit_stress_universe<'a>(
 
 pub(super) type StressDual = ql_ad::Dual2<4>;
 // Four first lanes and the selected spot second lane; no unused mixed Hessians.
-pub(super) type StressTape = Vec<Vec<LedgerNode<MarginDual<5>>>>;
+pub(super) type PositionTape<T> = Vec<Vec<LedgerNode<T>>>;
+pub(super) type StressTape = PositionTape<MarginDual<5>>;
 pub(super) struct StressSetCache {
     pub(super) config: OwnedMarginConfig,
     pub(super) risk: NettingXvaRiskConfig,
     pub(super) laws: Vec<MarginPathLaw>,
     pub(super) slots: Vec<Option<usize>>,
-    pub(super) tape: StressTape,
     pub(super) units: Vec<std::sync::Arc<StressTape>>,
     pub(super) baseline: std::sync::Arc<LedgerRun<StressDual>>,
     pub(super) report: std::sync::Arc<ConvertibleNettingSetMarginRiskReport>,
@@ -947,7 +947,6 @@ pub fn prepare_convertible_credit_stress_cache<'u, 'a>(
                 risk,
                 laws: data.laws,
                 slots: data.slots,
-                tape,
                 units,
                 baseline: std::sync::Arc::new(baseline),
                 report: data.report,
@@ -1031,11 +1030,6 @@ pub(super) fn stress_status(
         RiskChannelStatus::Smooth
     }
 }
-pub(super) fn mean_rows(rows: &[[f64; 10]]) -> ConvertibleMarginRiskValues {
-    ConvertibleMarginRiskValues::from_array(std::array::from_fn(|i| {
-        rows.iter().map(|p| p[i] / rows.len() as f64).sum()
-    }))
-}
 pub(super) fn sum_values(
     values: impl IntoIterator<Item = ConvertibleMarginRiskValues>,
 ) -> ConvertibleMarginRiskValues {
@@ -1047,14 +1041,99 @@ pub(super) fn sum_values(
     }
     ConvertibleMarginRiskValues::from_array(out)
 }
-pub(super) fn stress_usage(
+// Keep each split until subtracting the original source. Even a rounded
+// sum equal to the face can leave a balance or exceed capacity.
+#[derive(Clone, Default)]
+pub(super) struct FaceOrders {
+    pub(super) total: f64,
+    splits: Vec<f64>,
+}
+impl FaceOrders {
+    pub(super) fn add(&mut self, face: f64) {
+        if face == 0. {
+            return;
+        }
+        if self.total != 0. || !self.splits.is_empty() {
+            if self.splits.is_empty() {
+                self.splits.push(self.total);
+            }
+            self.splits.push(face);
+        }
+        self.total += face;
+    }
+    pub(super) fn remaining(&self, original: f64, receipts: &[f64]) -> f64 {
+        if self.splits.is_empty() && receipts.is_empty() {
+            return original - self.total;
+        }
+        let removed = if self.splits.is_empty() {
+            std::slice::from_ref(&self.total)
+        } else {
+            &self.splits
+        };
+        face_sum(
+            std::iter::once(original)
+                .chain(removed.iter().map(|f| -f))
+                .chain(receipts.iter().copied()),
+        )
+    }
+    fn fits(&self, original: f64) -> bool {
+        // Retain first-error ordering without resumming a long prefix
+        // that is well within capacity. All orders have the same sign.
+        let margin = original.abs() - self.total.abs();
+        if self.splits.is_empty()
+            || margin.abs() > original.abs() * (self.splits.len() as f64 * f64::EPSILON)
+        {
+            margin >= 0.
+        } else {
+            self.remaining(original, &[]) * original.signum() >= 0.
+        }
+    }
+}
+
+pub(super) fn empty_orders(original: &[Vec<f64>]) -> Vec<Vec<FaceOrders>> {
+    original
+        .iter()
+        .map(|r| vec![FaceOrders::default(); r.len()])
+        .collect()
+}
+
+pub(super) fn retained_positions(
+    orders: &[Vec<FaceOrders>],
+    original: &[Vec<f64>],
+) -> (Vec<Vec<f64>>, bool) {
+    let mut feasible = true;
+    let remaining = orders
+        .iter()
+        .zip(original)
+        .map(|(row, base)| {
+            row.iter()
+                .zip(base)
+                .map(|(orders, &face)| {
+                    let left = orders.remaining(face, &[]);
+                    feasible &= left * face.signum() >= 0.;
+                    left
+                })
+                .collect()
+        })
+        .collect();
+    (remaining, feasible)
+}
+
+pub(super) fn stress_remaining(
     bases: &[std::sync::Arc<ConvertibleNettingSetMarginRiskReport>],
     unwinds: &[ConvertibleUnwindInstruction],
 ) -> Result<Vec<Vec<f64>>, AscotXvaError> {
-    let mut usage: Vec<Vec<f64>> = bases
+    let original = bases
         .iter()
-        .map(|b| vec![0.0; b.xva_risk.trade_bindings.len()])
-        .collect();
+        .map(|b| {
+            b.xva_risk
+                .trade_bindings
+                .iter()
+                .map(|t| t.signed_face_notional)
+                .collect()
+        })
+        .collect::<Vec<_>>();
+    let mut orders = empty_orders(&original);
     for u in unwinds {
         let j = bases
             .iter()
@@ -1066,7 +1145,7 @@ pub(super) fn stress_usage(
             .iter()
             .position(|t| t.trade_id == u.trade_id)
             .ok_or(netting_input("unknown unwind source"))?;
-        let original = bases[j].xva_risk.trade_bindings[i].signed_face_notional;
+        let original = original[j][i];
         if !u.signed_face_removed.is_finite()
             || !u.settlement_cash.is_finite()
             || (u.signed_face_removed != 0.0 && u.signed_face_removed.signum() != original.signum())
@@ -1074,44 +1153,73 @@ pub(super) fn stress_usage(
         {
             return Err(netting_input("invalid signed unwind cash/face"));
         }
-        usage[j][i] += u.signed_face_removed;
-        if !usage[j][i].is_finite() || usage[j][i].abs() > original.abs() {
+        let source = &mut orders[j][i];
+        source.add(u.signed_face_removed);
+        if !source.fits(original) {
             return Err(netting_input("original source capacity exceeded"));
         }
     }
-    Ok(usage)
+    Ok(retained_positions(&orders, &original).0)
 }
+
+pub(super) fn positions_unchanged(
+    owner: &PreparedConvertibleNettingSetXva<'_>,
+    remaining: &[f64],
+) -> bool {
+    owner
+        .trades
+        .iter()
+        .zip(remaining)
+        .all(|(t, &q)| t.signed_face_notional == q)
+}
+
+// Rebuild changed rows in the original trade order. Subtracting from an
+// aggregated tape can lose the remaining cash and keep a closed trade's kink.
+pub(super) fn position_tape<T: SensitivityImScalar>(
+    owner: &PreparedConvertibleNettingSetXva<'_>,
+    factors: usize,
+    units: &[std::sync::Arc<PositionTape<T>>],
+    remaining: impl Iterator<Item = f64>,
+) -> PositionTape<T> {
+    let mut tape =
+        vec![vec![LedgerNode::zero(factors); owner.mark_indices.len()]; owner.paths.len()];
+    for ((trade, unit), face) in owner.trades.iter().zip(units).zip(remaining) {
+        let w = T::from_f64(face / trade.prepared.contract().spec.spec.face_per_unit);
+        for (p, u) in tape.iter_mut().zip(unit.iter()) {
+            for (a, u) in p.iter_mut().zip(u) {
+                a.add_scaled(u, w);
+            }
+        }
+    }
+    tape
+}
+
 type StressMemo =
     std::collections::BTreeMap<(usize, usize, Vec<u64>), std::sync::Arc<LedgerRun<StressDual>>>;
 fn stress_run(
     cache: &PreparedConvertibleCreditStressCache<'_, '_>,
     s: usize,
     j: usize,
-    usage: &[f64],
+    remaining: &[f64],
     mut memo: Option<&mut StressMemo>,
     work: &mut ConvertibleMarginWork,
 ) -> Result<std::sync::Arc<LedgerRun<StressDual>>, AscotXvaError> {
     let node = &cache.sets[s][j];
     let owner = &cache.universe.scenes[s].universe.sets[j];
-    let np = node.tape.len();
-    let key = (s, j, usage.iter().map(|f| f.to_bits()).collect());
+    let np = node.baseline.paths.len();
+    let key = (s, j, remaining.iter().map(|f| f.to_bits()).collect());
     let cached = memo.as_ref().and_then(|m| m.get(&key)).cloned();
     let run = if let Some(hit) = cached {
         hit
-    } else if usage.iter().all(|f| *f == 0.0) {
+    } else if positions_unchanged(owner, remaining) {
         node.baseline.clone()
     } else {
-        let mut tape = node.tape.clone();
-        for (i, &face) in usage.iter().enumerate().filter(|(_, f)| **f != 0.0) {
-            let w = MarginDual::<5>::from_value(
-                -face / owner.trades[i].prepared.contract().spec.spec.face_per_unit,
-            );
-            for (p, u) in tape.iter_mut().zip(node.units[i].iter()) {
-                for (a, u) in p.iter_mut().zip(u) {
-                    a.add_scaled(u, w);
-                }
-            }
-        }
+        let tape = position_tape(
+            owner,
+            node.config.mapping.len(),
+            &node.units,
+            remaining.iter().copied(),
+        );
         work.ledger_sweeps += 2;
         let run = std::sync::Arc::new(run_stress(
             owner,
@@ -1136,14 +1244,75 @@ pub fn evaluate_convertible_credit_stress_attribution(
 ) -> Result<ConvertibleCreditStressReport, AscotXvaError> {
     evaluate_stress(cache, unwinds, None)
 }
+type StressPath = [[f64; 10]; 2];
+type StressStatistics = ([ConvertibleMarginRiskValues; 3], Option<[f64; 10]>);
+
+// Baseline, proposed and pathwise difference use the same path order.
+// The standard error comes from paired differences.
+fn stress_statistics(n: usize, mut path: impl FnMut(usize) -> StressPath) -> StressStatistics {
+    let mut means = [[-0.; 10]; 2];
+    let (change, se) = row_statistics(n, |p| {
+        let row = path(p);
+        for (mean, values) in means.iter_mut().zip(row) {
+            for (dst, x) in mean.iter_mut().zip(values) {
+                *dst += x / n as f64;
+            }
+        }
+        std::array::from_fn(|k| row[1][k] - row[0][k])
+    });
+    let [base, proposed] = means.map(ConvertibleMarginRiskValues::from_array);
+    ([base, proposed, change], se)
+}
+
+fn stress_gammas(node: &StressSetCache, run: &LedgerRun<StressDual>) -> StressStatistics {
+    stress_statistics(run.paths.len(), |p| {
+        [&*node.baseline, run]
+            .map(|r| r.paths[p].map(|x| (x.d2[0][0] - x.d1[0]) / node.spot / node.spot))
+    })
+}
+
+// For three switches, each predecessor set of size j receives j!(2−j)!/3!.
+fn shapley_edges(bit: usize) -> impl Iterator<Item = (usize, usize, f64)> {
+    let toggle = 1 << bit;
+    (0..8usize).filter(move |m| m & toggle == 0).map(move |m| {
+        let w = if m.count_ones() == 1 {
+            1. / 6.
+        } else {
+            1. / 3.
+        };
+        (m, m | toggle, w)
+    })
+}
+
+fn shapley_statistics(bit: usize, paths: &[Vec<StressPath>]) -> StressStatistics {
+    stress_statistics(paths[0].len(), |p| {
+        let mut row = [[0.; 10]; 2];
+        for (a, b, w) in shapley_edges(bit) {
+            for (side, dst) in row.iter_mut().enumerate() {
+                for (k, v) in dst.iter_mut().enumerate() {
+                    *v += w * (paths[b][p][side][k] - paths[a][p][side][k]);
+                }
+            }
+        }
+        row
+    })
+}
+
+fn expected_shapley(
+    bit: usize,
+    value: impl Fn(usize) -> ConvertibleMarginRiskValues,
+) -> ConvertibleMarginRiskValues {
+    sum_values(shapley_edges(bit).map(|(a, b, w)| value(b).difference(value(a)).scaled(w)))
+}
+
 fn evaluate_stress(
     cache: &PreparedConvertibleCreditStressCache<'_, '_>,
     unwinds: &[ConvertibleUnwindInstruction],
     mut memo: Option<&mut StressMemo>,
 ) -> Result<ConvertibleCreditStressReport, AscotXvaError> {
     let bases: Vec<_> = cache.sets[0].iter().map(|s| s.report.clone()).collect();
-    let usage = stress_usage(&bases, unwinds)?;
-    let np = cache.sets[0][0].tape.len();
+    let remaining = stress_remaining(&bases, unwinds)?;
+    let np = cache.sets[0][0].baseline.paths.len();
     let mut scenarios = Vec::new();
     let mut path_cells = Vec::new();
     let mut work = ConvertibleMarginWork::default();
@@ -1161,31 +1330,19 @@ fn evaluate_stress(
         for (j, node) in cache.sets[s].iter().enumerate() {
             let owner = &scene.universe.sets[j];
             let id = owner.config.csa.netting_set_id.to_owned();
-            let run = stress_run(cache, s, j, &usage[j], memo.as_deref_mut(), &mut work)?;
+            let run = stress_run(cache, s, j, &remaining[j], memo.as_deref_mut(), &mut work)?;
             for ((out, a), b) in paths.iter_mut().zip(&node.baseline.paths).zip(&run.paths) {
                 for k in 0..10 {
                     out[0][k] += a[k].val;
                     out[1][k] += b[k].val;
                 }
             }
-            let gamma_rows = |run: &LedgerRun<StressDual>| {
-                run.paths
-                    .iter()
-                    .map(|p| p.map(|x| (x.d2[0][0] - x.d1[0]) / node.spot / node.spot))
-                    .collect::<Vec<_>>()
-            };
-            let a = gamma_rows(&node.baseline);
-            let b = gamma_rows(&run);
-            let delta: Vec<_> = a
-                .iter()
-                .zip(&b)
-                .map(|(a, b)| std::array::from_fn(|i| b[i] - a[i]))
-                .collect();
+            let ([_, proposed_gamma, delta_gamma], gamma_error) = stress_gammas(node, &run);
             let status = stress_status(owner, &node.config, run.kink || node.baseline.kink);
             gammas.push((
                 id.clone(),
                 ConvertibleRiskChannel {
-                    derivative: node.supported[0].then(|| mean_rows(&delta)),
+                    derivative: node.supported[0].then_some(delta_gamma),
                     status: if node.supported[0] {
                         status
                     } else {
@@ -1196,7 +1353,7 @@ fn evaluate_stress(
             proposed_gammas.push((
                 id.clone(),
                 ConvertibleRiskChannel {
-                    derivative: node.supported[0].then(|| mean_rows(&b)),
+                    derivative: node.supported[0].then_some(proposed_gamma),
                     status: if node.supported[0] {
                         stress_status(owner, &node.config, run.kink)
                     } else {
@@ -1206,11 +1363,7 @@ fn evaluate_stress(
             ));
             gamma_se.push((
                 id.clone(),
-                if node.supported[0] {
-                    paired_margin_se(&delta)
-                } else {
-                    None
-                },
+                if node.supported[0] { gamma_error } else { None },
             ));
             risks.push((
                 id.clone(),
@@ -1240,23 +1393,19 @@ fn evaluate_stress(
             baseline_profiles.push(credit_profile(owner, scene, &node.baseline));
             proposed_profiles.push(credit_profile(owner, scene, &run));
         }
-        let base_rows: Vec<_> = paths.iter().map(|p| p[0]).collect();
-        let prop_rows: Vec<_> = paths.iter().map(|p| p[1]).collect();
-        let diff: Vec<_> = paths
-            .iter()
-            .map(|p| std::array::from_fn(|i| p[1][i] - p[0][i]))
-            .collect();
+        let ([baseline, proposed, incremental], incremental_standard_error) =
+            stress_statistics(np, |p| paths[p]);
         scenarios.push(ConvertibleCreditScenarioReport {
             scenario_id: scene.id.clone(),
             toggle_mask: scene.mask,
             grade_sources: scene.sources.clone(),
             step_downs: scene.step_downs.clone(),
-            baseline: mean_rows(&base_rows),
-            proposed: mean_rows(&prop_rows),
-            incremental: mean_rows(&diff),
+            baseline,
+            proposed,
+            incremental,
             baseline_profiles,
             proposed_profiles,
-            incremental_standard_error: paired_margin_se(&diff),
+            incremental_standard_error,
             incremental_spot_gammas: gammas,
             gamma_standard_errors: gamma_se,
             selected_equities: equities,
@@ -1276,38 +1425,14 @@ fn evaluate_stress(
     .into_iter()
     .enumerate()
     {
-        let mut rows = vec![[[0.0; 10]; 2]; np];
-        for mask in 0..8usize {
-            if mask & (1 << bit) != 0 {
-                continue;
-            }
-            let w = if mask.count_ones() == 1 {
-                1.0 / 6.0
-            } else {
-                1.0 / 3.0
-            };
-            for (p, row) in rows.iter_mut().enumerate() {
-                for side in 0..2 {
-                    for k in 0..10 {
-                        row[side][k] += w
-                            * (path_cells[mask | (1 << bit)][p][side][k]
-                                - path_cells[mask][p][side][k]);
-                    }
-                }
-            }
-        }
-        let base = mean_rows(&rows.iter().map(|p| p[0]).collect::<Vec<_>>());
-        let proposed = mean_rows(&rows.iter().map(|p| p[1]).collect::<Vec<_>>());
-        let delta: Vec<_> = rows
-            .iter()
-            .map(|p| std::array::from_fn(|i| p[1][i] - p[0][i]))
-            .collect();
+        let ([baseline, proposed, incremental], incremental_standard_error) =
+            shapley_statistics(bit, &path_cells);
         attributions.push(ConvertibleStressAttribution {
             switch,
-            baseline: base,
+            baseline,
             proposed,
-            incremental: mean_rows(&delta),
-            incremental_standard_error: paired_margin_se(&delta),
+            incremental,
+            incremental_standard_error,
         });
     }
     let report = ConvertibleCreditStressReport {
@@ -1439,7 +1564,7 @@ impl ConvertibleCreditStressReport {
                 return Err(netting_input("duplicate baseline legal set"));
             }
         }
-        stress_usage(&self.bases, &self.unwinds)?;
+        stress_remaining(&self.bases, &self.unwinds)?;
         let mut scenario_ids = std::collections::BTreeSet::new();
         for (mask, s) in self.scenarios.iter().enumerate() {
             let n = self.bases.len();
@@ -1550,15 +1675,7 @@ impl ConvertibleCreditStressReport {
                 let value = |s: &ConvertibleCreditScenarioReport| {
                     [s.baseline, s.proposed, s.incremental][side]
                 };
-                let expected = sum_values((0..8usize).filter(|m| m & (1 << bit) == 0).map(|m| {
-                    value(&self.scenarios[m | (1 << bit)])
-                        .difference(value(&self.scenarios[m]))
-                        .scaled(if m.count_ones() == 1 {
-                            1.0 / 6.0
-                        } else {
-                            1.0 / 3.0
-                        })
-                }));
+                let expected = expected_shapley(bit, |m| value(&self.scenarios[m]));
                 if !same_values(expected, [a.baseline, a.proposed, a.incremental][side]) {
                     return Err(netting_input("Shapley attribution mismatch"));
                 }
@@ -1603,7 +1720,7 @@ fn compression_limits(
     report: &ConvertibleCreditStressReport,
     limits: &[ConvertibleStressLimit],
 ) -> Result<Vec<ConvertiblePreDealLimitResult>, AscotXvaError> {
-    let usage = stress_usage(&report.bases, &report.unwinds)?;
+    let remaining = stress_remaining(&report.bases, &report.unwinds)?;
     let scenes: Vec<_> = report
         .scenarios
         .iter()
@@ -1619,11 +1736,11 @@ fn compression_limits(
                 .collect(),
         })
         .collect();
-    compression_limits_view(&report.bases, &usage, &scenes, limits)
+    compression_limits_view(&report.bases, &remaining, &scenes, limits)
 }
 fn compression_limits_view(
     bases: &[std::sync::Arc<ConvertibleNettingSetMarginRiskReport>],
-    usage: &[Vec<f64>],
+    remaining: &[Vec<f64>],
     scenes: &[CompressionSceneView<'_>],
     limits: &[ConvertibleStressLimit],
 ) -> Result<Vec<ConvertiblePreDealLimitResult>, AscotXvaError> {
@@ -1670,15 +1787,7 @@ fn compression_limits_view(
                 }
                 ConvertibleStressLimitMetric::GrossFace => Some(
                     sets.iter()
-                        .map(|&j| {
-                            bases[j]
-                                .xva_risk
-                                .trade_bindings
-                                .iter()
-                                .enumerate()
-                                .map(|(i, t)| (t.signed_face_notional - usage[j][i]).abs())
-                                .sum::<f64>()
-                        })
+                        .map(|&j| remaining[j].iter().map(|q| q.abs()).sum::<f64>())
                         .sum(),
                 ),
                 ConvertibleStressLimitMetric::SpotGammaTotalXva { equity_id } => {
@@ -1804,34 +1913,25 @@ pub(super) fn compression_inputs(
     }
     Ok(total)
 }
-// Exact zero test in common face units, before any unit-face division.
+// A sum of binary64 face amounts is an integer multiple of the smallest
+// subnormal. Thus the exact expansion's final rounding cannot hide its sign.
+fn face_sum(values: impl Iterator<Item = f64>) -> f64 {
+    let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+    let terms = values.map(|v| (one, [v])).collect::<Vec<_>>();
+    ql_ad::sum_products(&terms)
+}
+
 pub(super) fn preserves_claim(
     group: &ConvertibleCompressionGroup,
     unwinds: &[ConvertibleUnwindInstruction],
 ) -> bool {
-    if !group.preserve_net_claim {
-        return true;
-    }
-    let mut bins = [0i128; 34];
-    for &i in &group.leg_indices {
-        let x = unwinds[i].signed_face_removed;
-        if !x.is_finite() {
-            return false;
-        }
-        let bits = x.to_bits();
-        let e = ((bits >> 52) & 2047) as usize;
-        let mantissa = (bits & ((1u64 << 52) - 1)) | if e == 0 { 0 } else { 1u64 << 52 };
-        let shift = e.saturating_sub(1);
-        let value = i128::from(mantissa) << (shift % 64);
-        bins[shift / 64] += if x.is_sign_negative() { -value } else { value };
-    }
-    for i in 0..33 {
-        bins[i + 1] += bins[i] >> 64;
-        if bins[i] & ((1i128 << 64) - 1) != 0 {
-            return false;
-        }
-    }
-    bins[33] == 0
+    !group.preserve_net_claim
+        || face_sum(
+            group
+                .leg_indices
+                .iter()
+                .map(|&i| unwinds[i].signed_face_removed),
+        ) == 0.
 }
 
 fn compression_objective(
@@ -2018,7 +2118,7 @@ fn solve_compression(
         if [cash, fees, gross].iter().any(|v| !v.is_finite()) {
             return Err(netting_input("compression quantity/cash overflow"));
         }
-        let Ok(usage) = stress_usage(&bases, &unwinds) else {
+        let Ok(remaining) = stress_remaining(&bases, &unwinds) else {
             continue;
         };
         if request.groups.iter().any(|g| !preserves_claim(g, &unwinds)) {
@@ -2028,7 +2128,7 @@ fn solve_compression(
             let (limits, incremental) = scores.as_mut().unwrap().evaluate(
                 cache,
                 &bases,
-                &usage,
+                &remaining,
                 request.limits,
                 &mut memo,
                 &mut out.work,
@@ -2089,10 +2189,7 @@ fn solve_compression(
                         .iter()
                         .position(|t| t.trade_id == l.trade_id)
                         .unwrap();
-                    bases[j].xva_risk.trade_bindings[i]
-                        .signed_face_notional
-                        .abs()
-                        - usage[j][i].abs()
+                    remaining[j][i].abs()
                 })
                 .collect();
             out.selected_removed_lots = Some(lots);
@@ -2136,8 +2233,7 @@ fn solve_compression(
 }
 impl ConvertibleCompressionReport {
     pub fn validate(&self) -> Result<(), AscotXvaError> {
-        if self.evaluated_points > self.total_points
-            || self.evaluated_points > self.max_evaluations
+        if self.evaluated_points != self.total_points.min(self.max_evaluations)
             || self.feasible_points > self.evaluated_points
             || self.total_points == 0
             || self.evaluated_points == 0
@@ -2198,7 +2294,7 @@ impl ConvertibleCompressionReport {
         {
             return Err(netting_input("invalid selected compression dimensions"));
         }
-        let usage = stress_usage(&r.bases, &r.unwinds)?;
+        let remaining = stress_remaining(&r.bases, &r.unwinds)?;
         let locate_leg = |l: &ConvertibleCompressionLeg| -> Result<(usize, usize), AscotXvaError> {
             let j = r
                 .bases
@@ -2213,6 +2309,7 @@ impl ConvertibleCompressionReport {
                 .ok_or(netting_input("selected source mismatch"))?;
             Ok((j, k))
         };
+        let mut rank = 0usize;
         let mut cash = 0.0;
         let mut fees = 0.0;
         for (i, (l, u)) in self.legs.iter().zip(&self.selected_unwinds).enumerate() {
@@ -2226,15 +2323,19 @@ impl ConvertibleCompressionReport {
                     u.settlement_cash,
                     &[u.signed_face_removed * l.cash_price_per_face],
                 )
-                || !netting_identity(
-                    self.capacity_slack_by_leg[i],
-                    &[original.abs() - usage[j][k].abs()],
-                )
+                || !netting_identity(self.capacity_slack_by_leg[i], &[remaining[j][k].abs()])
             {
                 return Err(netting_input("selected lot/cash/capacity mismatch"));
             }
+            // The product of these cardinalities was checked above.
+            rank = rank * (l.max_removed_lots as usize + 1) + lots[i] as usize;
             cash += u.settlement_cash;
             fees += l.execution.at(-u.signed_face_removed);
+        }
+        if rank >= self.evaluated_points {
+            return Err(netting_input(
+                "selected lots outside evaluated compression prefix",
+            ));
         }
         for group in self.groups.iter().filter(|g| g.preserve_net_claim) {
             let binding = |i: usize| {
@@ -2320,14 +2421,7 @@ fn compression_set_score(
     let node = &cache.sets[s][j];
     let owner = &cache.universe.scenes[s].universe.sets[j];
     let np = run.paths.len();
-    let gamma_row =
-        |p: &[StressDual; 10]| p.map(|x| (x.d2[0][0] - x.d1[0]) / node.spot / node.spot);
-    let (gamma, _) = row_statistics(np, |p| gamma_row(&run.paths[p]));
-    let (incremental, se) = row_statistics(np, |p| {
-        let a = gamma_row(&node.baseline.paths[p]);
-        let b = gamma_row(&run.paths[p]);
-        std::array::from_fn(|k| b[k] - a[k])
-    });
+    let ([_, gamma, incremental], se) = stress_gammas(node, &run);
     let value = run.mean();
     let error = (|| {
         if run.profiles.iter().flatten().any(|x| !nonnegative(*x))
@@ -2373,7 +2467,7 @@ fn compression_set_score(
 pub(super) struct CompressionScores {
     pub(super) sets:
         std::collections::BTreeMap<(usize, usize, Vec<u64>), std::sync::Arc<CompressionSetScore>>,
-    pub(super) paths: Vec<Vec<[[f64; 10]; 2]>>,
+    pub(super) paths: Vec<Vec<StressPath>>,
     pub(super) baseline_error: Option<AscotXvaError>,
     pub(super) profile_errors: Vec<Vec<Option<AscotXvaError>>>,
 }
@@ -2419,7 +2513,7 @@ impl CompressionScores {
             .collect();
         Self {
             sets: Default::default(),
-            paths: vec![vec![[[0.0; 10]; 2]; cache.sets[0][0].tape.len()]; 8],
+            paths: vec![vec![[[0.0; 10]; 2]; cache.sets[0][0].baseline.paths.len()]; 8],
             baseline_error,
             profile_errors,
         }
@@ -2428,7 +2522,7 @@ impl CompressionScores {
         &mut self,
         cache: &PreparedConvertibleCreditStressCache<'_, '_>,
         bases: &[std::sync::Arc<ConvertibleNettingSetMarginRiskReport>],
-        usage: &[Vec<f64>],
+        remaining: &[Vec<f64>],
         limits: &[ConvertibleStressLimit],
         memo: &mut StressMemo,
         work: &mut ConvertibleMarginWork,
@@ -2447,11 +2541,11 @@ impl CompressionScores {
             path.fill([[0.0; 10]; 2]);
             let mut sets = Vec::new();
             for (j, node) in cache.sets[s].iter().enumerate() {
-                let key = (s, j, usage[j].iter().map(|x| x.to_bits()).collect());
+                let key = (s, j, remaining[j].iter().map(|x| x.to_bits()).collect());
                 let score = if let Some(hit) = self.sets.get(&key) {
                     hit.clone()
                 } else {
-                    let run = stress_run(cache, s, j, &usage[j], Some(memo), work)?;
+                    let run = stress_run(cache, s, j, &remaining[j], Some(memo), work)?;
                     let score = std::sync::Arc::new(compression_set_score(cache, s, j, run));
                     if (self.sets.len() + 1).saturating_mul(np).saturating_mul(210) < 32_000_000 {
                         self.sets.insert(key, score.clone());
@@ -2470,15 +2564,11 @@ impl CompressionScores {
                 }
                 sets.push(score);
             }
-            values[s][0] = row_statistics(np, |p| path[p][0]).0;
-            values[s][1] = row_statistics(np, |p| path[p][1]).0;
-            let (incremental, se) = row_statistics(np, |p| {
-                std::array::from_fn(|k| path[p][1][k] - path[p][0][k])
-            });
-            values[s][2] = incremental;
+            let (stats, se) = stress_statistics(np, |p| path[p]);
+            values[s] = stats;
             // Cache metadata is immutable and was constructed with checked bindings.
             if values[s].iter().any(|v| !v.valid())
-                || !same_values(values[s][1].difference(values[s][0]), incremental)
+                || !same_values(values[s][1].difference(values[s][0]), values[s][2])
                 || !valid_se(se)
                 || !same_values(sum_values(sets.iter().map(|s| s.value)), values[s][1])
             {
@@ -2511,61 +2601,13 @@ impl CompressionScores {
         }
         let mut attributions = [[ConvertibleMarginRiskValues::default(); 3]; 3];
         for (bit, result) in attributions.iter_mut().enumerate() {
-            let row = |p: usize| {
-                let mut r = [[0.0; 10]; 2];
-                for mask in 0..8usize {
-                    if mask & (1 << bit) != 0 {
-                        continue;
-                    }
-                    let w = if mask.count_ones() == 1 {
-                        1.0 / 6.0
-                    } else {
-                        1.0 / 3.0
-                    };
-                    for (side, r) in r.iter_mut().enumerate() {
-                        for (k, r) in r.iter_mut().enumerate() {
-                            *r += w
-                                * (self.paths[mask | (1 << bit)][p][side][k]
-                                    - self.paths[mask][p][side][k]);
-                        }
-                    }
-                }
-                r
-            };
-            // One pass per path, no candidate Shapley report or profile allocation.
-            let mut means = [[-0.0; 10]; 3];
-            let mut moments = [PairMoments::default(); 10];
-            let mut previous = [0.0; 10];
-            for p in 0..np {
-                let r = row(p);
-                let d: [_; 10] = std::array::from_fn(|k| r[1][k] - r[0][k]);
-                for (i, r) in [r[0], r[1], d].iter().enumerate() {
-                    for k in 0..10 {
-                        means[i][k] += r[k] / np as f64;
-                    }
-                }
-                if p % 2 == 1 {
-                    for k in 0..10 {
-                        moments[k].push(0.5 * previous[k] + 0.5 * d[k]);
-                    }
-                }
-                previous = d;
-            }
-            *result = means.map(ConvertibleMarginRiskValues::from_array);
-            let se = (np >= 4 && np % 2 == 0).then(|| moments.map(|m| m.mean_se().1));
+            let (stats, se) = shapley_statistics(bit, &self.paths);
+            *result = stats;
             if result.iter().any(|v| !v.valid()) || !valid_se(se) {
                 return Err(netting_input("invalid Shapley channels"));
             }
             for side in 0..3 {
-                let expected = sum_values((0..8usize).filter(|m| m & (1 << bit) == 0).map(|m| {
-                    values[m | (1 << bit)][side]
-                        .difference(values[m][side])
-                        .scaled(if m.count_ones() == 1 {
-                            1.0 / 6.0
-                        } else {
-                            1.0 / 3.0
-                        })
-                }));
+                let expected = expected_shapley(bit, |m| values[m][side]);
                 if !same_values(expected, result[side]) {
                     return Err(netting_input("Shapley attribution mismatch"));
                 }
@@ -2597,7 +2639,7 @@ impl CompressionScores {
             })
             .collect();
         Ok((
-            compression_limits_view(bases, usage, &views, limits)?,
+            compression_limits_view(bases, remaining, &views, limits)?,
             values.map(|v| v[2]),
         ))
     }

@@ -249,6 +249,58 @@ pub struct ConvertibleNettingTradeBinding {
     pub model: ccb::HwHazardCbModel,
     pub payoff: ConvertibleExposurePayoff,
 }
+impl ConvertibleNettingSetTradeSpec<'_> {
+    /// Net and gross signed-face book totals, before scaling any unit claims.
+    pub fn face_totals(trades: &[Self]) -> Result<(f64, f64), AscotXvaError> {
+        let (net, gross) = crate::convertible::face_totals(trades.iter().map(|t| t.signed_face_notional));
+        if !net.is_finite() || !gross.is_finite() {
+            return Err(netting_input("net/gross face notional overflow"));
+        }
+        Ok((net, gross))
+    }
+
+    pub(super) fn binding(&self, signed_face_notional: f64) -> ConvertibleNettingTradeBinding {
+        ConvertibleNettingTradeBinding {
+            trade_id: self.trade_id.into(),
+            issuer_id: self.issuer_id.into(),
+            equity_id: self.equity_id.into(),
+            signed_face_notional,
+            contract: self.prepared.contract().clone(),
+            market: self.prepared.market().clone(),
+            model: *self.prepared.model(),
+            payoff: self.payoff.clone(),
+        }
+    }
+}
+
+impl From<&ConvertibleNettingSetTradeSpec<'_>> for ConvertibleNettingTradeBinding {
+    fn from(t: &ConvertibleNettingSetTradeSpec<'_>) -> Self {
+        t.binding(t.signed_face_notional)
+    }
+}
+
+impl ConvertibleNettingTradeBinding {
+    pub(super) fn matches_trade(&self, t: &ConvertibleNettingSetTradeSpec<'_>) -> bool {
+        self.trade_id == t.trade_id
+            && self.issuer_id == t.issuer_id
+            && self.equity_id == t.equity_id
+            && self.signed_face_notional.to_bits() == t.signed_face_notional.to_bits()
+            && &self.contract == t.prepared.contract()
+            && &self.market == t.prepared.market()
+            && &self.model == t.prepared.model()
+            && self.payoff == t.payoff
+    }
+
+    pub(super) fn same_claim(&self, other: &Self) -> bool {
+        self.issuer_id == other.issuer_id
+            && self.equity_id == other.equity_id
+            && self.contract == other.contract
+            && self.market == other.market
+            && self.model == other.model
+            && self.payoff == other.payoff
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConvertibleNettingSetXvaRiskReport {
     pub base: ConvertibleNettingSetXvaReport,
@@ -454,20 +506,14 @@ impl ConvertibleNettingSetXvaRiskReport {
         {
             return Err(netting_input("inconsistent optional allocation channels"));
         }
-        if let Some(residual) = self.euler_residual {
-            for (j, value) in residual.components().into_iter().enumerate() {
-                let mut terms: Vec<_> = self
-                    .allocations
-                    .iter()
-                    .map(|a| a.euler.unwrap().components()[j])
-                    .collect();
-                terms.push(-self.base.components().components()[j]);
-                if !netting_identity(value, &terms) {
-                    return Err(netting_input(
-                        "Euler residual differs from contributions minus base",
-                    ));
-                }
-            }
+        if let Some(residual) = self.euler_residual
+            && !residual.components().into_iter()
+                .zip(euler_residual(&self.allocations, self.base.components()).components())
+                .all(|(a,b)| netting_near(a,b))
+        {
+            return Err(netting_input(
+                "Euler residual differs from contributions minus base",
+            ));
         }
         if !notionals_match(
             self.trade_bindings.iter().map(|t| t.signed_face_notional),
@@ -607,12 +653,15 @@ pub(super) fn valid_euler_scaling<const N: usize>(
 }
 
 pub(super) fn notionals_match(
-    faces: impl Iterator<Item = f64>,
+    faces: impl Iterator<Item = f64> + Clone,
     expected_net: f64,
     expected_gross: f64,
 ) -> bool {
-    let (net, gross) = faces.fold((0.0, 0.0), |(n, g), x| (n + x, g + x.abs()));
-    netting_near(net, expected_net) && netting_near(gross, expected_gross)
+    let (net, gross) = crate::convertible::face_totals(faces);
+    let matches = |a: f64, b: f64| {
+        a.is_finite() && b.is_finite() && (a-b).abs() <= 16. * f64::EPSILON * a.abs().max(b.abs())
+    };
+    matches(net, expected_net) && matches(gross, expected_gross)
 }
 
 pub(super) fn resolve_rolled_contract(
@@ -781,19 +830,7 @@ pub fn prepare_convertible_netting_set_xva<'a>(
             "invalid netting horizons, MPOR extension or path counts",
         ));
     }
-    if !trades
-        .iter()
-        .map(|t| t.signed_face_notional)
-        .sum::<f64>()
-        .is_finite()
-        || !trades
-            .iter()
-            .map(|t| t.signed_face_notional.abs())
-            .sum::<f64>()
-            .is_finite()
-    {
-        return Err(netting_input("net/gross face notional overflow"));
-    }
+    ConvertibleNettingSetTradeSpec::face_totals(trades)?;
     let last = config.horizon_times[n - 1];
     let base = first.prepared;
     let mut trade_ids = BTreeSet::new();
@@ -1542,9 +1579,143 @@ pub struct PreparedConvertibleXvaLedger<'p, 'a> {
     pub(super) counts: NettingQueries,
 }
 #[derive(Clone, Copy, Default)]
-pub(super) struct NetCash {
-    pub(super) value: f64,
-    pub(super) paid_pv: f64,
+struct NetCash {
+    value: f64,
+    paid_pv: f64,
+}
+
+// Each slot is one cash amount or risk lane in traversal order. Retain
+// only nonzero rounding errors so a later offset can reveal a smaller lot.
+#[derive(Clone, Default)]
+pub(super) struct CashRemainders(Vec<(usize, f64)>);
+
+pub(super) struct CashSweep<'a> {
+    previous: &'a [(usize, f64)],
+    next: CashRemainders,
+    slot: usize,
+    units: f64,
+    low: f64,
+    tiny: Option<ql_ad::ScaledJetCoeff>,
+    keep: bool,
+}
+
+impl CashRemainders {
+    pub(super) fn sweep(&self, face: f64, par: f64, keep: bool) -> CashSweep<'_> {
+        let units = face / par;
+        CashSweep {
+            previous: &self.0,
+            next: Self::default(),
+            slot: 0,
+            units,
+            low: (-units).mul_add(par, face) / par,
+            tiny: (face != 0. && !units.is_normal()).then(|| ql_ad::ScaledJetCoeff::from_f64(face) / par),
+            keep,
+        }
+    }
+}
+
+impl CashSweep<'_> {
+    pub(super) fn active(&self) -> bool {
+        self.units != 0. || self.tiny.is_some()
+    }
+
+    // Grow a nonoverlapping expansion using FastTwoSum (larger operand first).
+    fn insert(&mut self, start: usize, mut x: f64) {
+        if x == 0. {
+            return;
+        }
+        let terms = &mut self.next.0;
+        let mut end = start;
+        for i in start..terms.len() {
+            let mut y = terms[i].1;
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let hi = x + y;
+            let lo = y - (hi - x);
+            if lo != 0. {
+                terms[end] = (self.slot, lo);
+                end += 1;
+            }
+            x = hi;
+        }
+        terms.truncate(end);
+        if x != 0. {
+            terms.push((self.slot, x));
+        }
+    }
+
+    pub(super) fn add(&mut self, total: &mut f64, unit: f64) {
+        self.slot += 1;
+        let start = self.next.0.len();
+        let old = *total;
+        let amount = self.tiny.map_or_else(|| unit * self.units, |w| (w * unit).to_f64());
+        *total += amount;
+        let cancel = old != 0. && total.abs() <= 1e-8 * old.abs();
+        while let Some(&(slot, x)) = self.previous.first() && slot == self.slot {
+            if self.keep || cancel {
+                self.next.0.push((slot, x));
+            }
+            self.previous = &self.previous[1..];
+        }
+        if !(self.keep || cancel) || amount == 0. || !total.is_finite() {
+            return;
+        }
+        let rounded = *total - old;
+        self.insert(start, (old - (*total - rounded)) + (amount - rounded));
+        if self.tiny.is_none() {
+            self.insert(start, unit.mul_add(self.units, -amount));
+            if self.low != 0. {
+                let extra = unit * self.low;
+                self.insert(start, extra);
+                self.insert(start, unit.mul_add(self.low, -extra));
+            }
+        }
+        // Keep ordinary caller-order rounding until the leading digits cancel.
+        if cancel && self.next.0.len() > start {
+            self.insert(start, *total);
+            *total = crate::convertible::exact_cash_sum(self.next.0[start..].iter().map(|x| x.1));
+            if self.keep {
+                self.insert(start, -*total);
+            } else {
+                self.next.0.truncate(start);
+            }
+        }
+    }
+
+    pub(super) fn finish(self) -> CashRemainders {
+        debug_assert!(self.previous.is_empty());
+        self.next
+    }
+}
+
+pub(super) fn euler_residual(
+    allocations: &[ConvertibleTradeXvaAllocation],
+    base: NettingXvaComponents,
+) -> NettingXvaComponents {
+    let mut total = [0.; 6];
+    let mut remainders = CashRemainders::default();
+    for row in allocations {
+        let mut sweep = remainders.sweep(row.signed_face_notional, 1., true);
+        for (sum, marginal) in total.iter_mut().zip(row.marginal_per_face.components()) {
+            sweep.add(sum, marginal);
+        }
+        remainders = sweep.finish();
+    }
+    NettingXvaComponents::from_components(total).combine(base, |a,b| a - b)
+}
+
+struct NetCashPath {
+    marks: Vec<NetCash>,
+    remainders: CashRemainders,
+}
+impl CashSweep<'_> {
+    fn add_marks(&mut self, marks: &mut [NetCash], units: &[NettingUnitNode]) {
+        for (mark, u) in marks.iter_mut().zip(units) {
+            self.add(&mut mark.value, u.value);
+            self.add(&mut mark.paid_pv, u.paid_pv);
+        }
+    }
 }
 #[derive(Clone)]
 pub(super) enum LedgerDirection {
@@ -1605,35 +1776,26 @@ impl PreparedConvertibleXvaLedger<'_, '_> {
             .map(|t| t.signed_face_notional)
             .collect()
     }
-    pub(super) fn net_cash(&self, notionals: &[f64]) -> Result<Vec<Vec<NetCash>>, AscotXvaError> {
+    fn net_cash(&self, notionals: &[f64], removals: bool) -> Result<Vec<NetCashPath>, AscotXvaError> {
         if notionals.len() != self.prepared.trades.len() || notionals.iter().any(|x| !x.is_finite())
         {
             return Err(netting_input("invalid ledger signed-face vector"));
         }
-        let weights: Vec<_> = notionals
-            .iter()
-            .zip(&self.prepared.trades)
-            .map(|(n, t)| n / t.prepared.contract().spec.spec.face_per_unit)
-            .collect();
         self.units
             .iter()
             .map(|path| {
-                (0..path[0].len())
-                    .map(|k| {
-                        let node = NetCash {
-                            value: path.iter().zip(&weights).map(|(t, w)| w * t[k].value).sum(),
-                            paid_pv: path
-                                .iter()
-                                .zip(&weights)
-                                .map(|(t, w)| w * t[k].paid_pv)
-                                .sum(),
-                        };
-                        if !node.value.is_finite() || !node.paid_pv.is_finite() {
-                            return Err(AscotXvaError::Numerical("netted unit claim overflow"));
-                        }
-                        Ok(node)
-                    })
-                    .collect()
+                let mut marks = vec![NetCash::default(); path[0].len()];
+                let mut remainders = CashRemainders::default();
+                for (i, units) in path.iter().enumerate() {
+                    let par = self.prepared.trades[i].prepared.contract().spec.spec.face_per_unit;
+                    let mut sweep = remainders.sweep(notionals[i], par, removals || i + 1 < path.len());
+                    sweep.add_marks(&mut marks, units);
+                    remainders = sweep.finish();
+                }
+                if marks.iter().any(|m| !m.value.is_finite() || !m.paid_pv.is_finite()) {
+                    return Err(AscotXvaError::Numerical("netted unit claim overflow"));
+                }
+                Ok(NetCashPath { marks, remainders })
             })
             .collect()
     }
@@ -1644,7 +1806,7 @@ impl PreparedConvertibleXvaLedger<'_, '_> {
         notionals: &[f64],
     ) -> Result<NettingXvaComponents, AscotXvaError> {
         Ok(self
-            .ledger(&self.net_cash(notionals)?, notionals, None, &[], false)?
+            .ledger(&self.net_cash(notionals, false)?, notionals, None, &[], false)?
             .components)
     }
 
@@ -1708,7 +1870,7 @@ impl PreparedConvertibleXvaLedger<'_, '_> {
             ));
         }
         let notionals = self.notionals();
-        let cash = self.net_cash(&notionals)?;
+        let cash = self.net_cash(&notionals, risk.include_removals)?;
         let result = self.ledger(&cash, &notionals, None, &directions, true)?;
         let c = &p.config.csa;
         let homogeneous = [
@@ -1733,7 +1895,6 @@ impl PreparedConvertibleXvaLedger<'_, '_> {
         };
         let mut allocations = Vec::new();
         let mut contributions = Vec::new();
-        let mut sum_euler = NettingXvaComponents::default();
         for (i, t) in p.trades.iter().enumerate() {
             let derivative = if include_allocations {
                 result.derivatives[i]
@@ -1753,9 +1914,6 @@ impl PreparedConvertibleXvaLedger<'_, '_> {
             } else {
                 None
             };
-            if let Some(x) = euler {
-                sum_euler = sum_euler.combine(x, |a, b| a + b);
-            }
             if include_allocations {
                 allocations.push(ConvertibleTradeXvaAllocation {
                     trade_id: t.trade_id.into(),
@@ -1812,17 +1970,18 @@ impl PreparedConvertibleXvaLedger<'_, '_> {
         }
         let clean_value = cash
             .iter()
-            .map(|path| (path[0].value + path[0].paid_pv) / cash.len() as f64)
+            .map(|path| (path.marks[0].value + path.marks[0].paid_pv) / cash.len() as f64)
             .sum();
         let x = result.components;
+        let (net_face_notional, gross_face_notional) = ConvertibleNettingSetTradeSpec::face_totals(&p.trades)?;
         let base = ConvertibleNettingSetXvaReport {
             as_of: p.trades[0].prepared.contract().valuation_date,
             currency: c.currency.clone(),
             netting_set_id: c.netting_set_id.into(),
             counterparty_id: c.counterparty_id.into(),
             own_entity_id: c.own_entity_id.into(),
-            net_face_notional: notionals.iter().sum(),
-            gross_face_notional: notionals.iter().map(|x| x.abs()).sum(),
+            net_face_notional,
+            gross_face_notional,
             horizon_times: p.config.horizon_times[..p.config.exposure_horizon_count].to_vec(),
             expected_exposure: result.epe,
             expected_negative_exposure: result.ene,
@@ -1854,9 +2013,9 @@ impl PreparedConvertibleXvaLedger<'_, '_> {
             scope: risk.scope,
             exercise_semantics: NettingXvaExerciseSemantics::FrozenActions,
             sensitivities,
-            allocations,
             euler_residual: (homogeneous && include_allocations)
-                .then(|| sum_euler.combine(x, |a, b| a - b)),
+                .then(|| euler_residual(&allocations, x)),
+            allocations,
             work: NettingXvaRiskWork {
                 ledger_sweeps: 1 + if risk.include_removals {
                     p.trades.len()
@@ -1867,29 +2026,16 @@ impl PreparedConvertibleXvaLedger<'_, '_> {
                 out_of_domain_queries: self.counts.outside,
                 ..Default::default()
             },
-            trade_bindings: p
-                .trades
-                .iter()
-                .map(|t| ConvertibleNettingTradeBinding {
-                    trade_id: t.trade_id.into(),
-                    issuer_id: t.issuer_id.into(),
-                    equity_id: t.equity_id.into(),
-                    signed_face_notional: t.signed_face_notional,
-                    contract: t.prepared.contract().clone(),
-                    market: t.prepared.market().clone(),
-                    model: *t.prepared.model(),
-                    payoff: t.payoff.clone(),
-                })
-                .collect(),
+            trade_bindings: p.trades.iter().map(Into::into).collect(),
         };
         report.validate()?;
         Ok(report)
     }
 
     // One primal VM history; every tangent follows precisely the same chosen branches.
-    pub(super) fn ledger(
+    fn ledger(
         &self,
-        cash: &[Vec<NetCash>],
+        cash: &[NetCashPath],
         notionals: &[f64],
         removed: Option<usize>,
         directions: &[LedgerDirection],
@@ -1913,15 +2059,16 @@ impl PreparedConvertibleXvaLedger<'_, '_> {
         let mut derivative_paths = vec![Vec::with_capacity(self.units.len()); directions.len()];
         for (path_index, trades) in self.units.iter().enumerate() {
             let outer = &p.paths[path_index];
-            let at = |i: usize| {
-                let mut node = cash[path_index][i];
-                if let Some(t) = removed {
-                    let weight =
-                        notionals[t] / p.trades[t].prepared.contract().spec.spec.face_per_unit;
-                    node.value -= weight * trades[t][i].value;
-                    node.paid_pv -= weight * trades[t][i].paid_pv;
-                }
-                node
+            let path_cash = &cash[path_index];
+            let mut adjusted;
+            let marks = if let Some(t) = removed {
+                let par = p.trades[t].prepared.contract().spec.spec.face_per_unit;
+                let mut sweep = path_cash.remainders.sweep(-notionals[t], par, false);
+                adjusted = path_cash.marks.clone();
+                sweep.add_marks(&mut adjusted, &trades[t]);
+                &adjusted
+            } else {
+                &path_cash.marks
             };
             let mut collateral = c.opening_vm_received;
             let mut dcollateral = vec![0.0; directions.len()];
@@ -1935,7 +2082,7 @@ impl PreparedConvertibleXvaLedger<'_, '_> {
                 let i = p.report_indices[k];
                 let sim = p.mark_indices[i];
                 let df = outer[sim].discount;
-                let value = at(i).value;
+                let value = marks[i].value;
                 collateral *= previous_discount / df;
                 for d in &mut dcollateral {
                     *d *= previous_discount / df;
@@ -2018,7 +2165,7 @@ impl PreparedConvertibleXvaLedger<'_, '_> {
                 let j = p.report_indices[k + c.margin_period_of_risk_steps];
                 let close_df = outer[p.mark_indices[j]].discount;
                 // Discounted closeout conserves coupons/default/redemption paid inside MPoR.
-                let close = close_df * at(j).value + (at(j).paid_pv - at(i).paid_pv);
+                let close = close_df * marks[j].value + (marks[j].paid_pv - marks[i].paid_pv);
                 let bplus = close - collateral * df - close_df * c.initial_margin_received;
                 let bminus = -close + collateral * df - close_df * c.initial_margin_posted;
                 let eplus = bplus.max(0.0);

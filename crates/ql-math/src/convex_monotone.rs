@@ -1,688 +1,438 @@
-//! Hagan & West (2006) convex-monotone 1D interpolator matching
-//! `QuantLib::ConvexMonotoneInterpolation` (`ql/math/interpolations/convexmonotoneinterpolation.hpp`).
+//! Hagan & West (2006) convex-monotone interpolation with QuantLib's
+//! quadratic blend, positivity adjustment and optional final flat period.
 
 use crate::interpolation::{InterpolationError, Interpolator1D, validate_nodes_min};
-use ql_ad::{Real, TapeScope};
+use crate::interpolation_ext::{Primitive, primitive_nodes};
+use crate::sample_moments::magnitude_unit;
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
 
-#[derive(Debug, Clone, PartialEq)]
-enum LeafSectionHelper<T: Real> {
-    EverywhereConstant {
-        value: T,
-        prev_primitive: T,
-        x_prev: f64,
-    },
-    ConstantGrad {
-        f_prev: T,
-        prev_primitive: T,
-        x_prev: f64,
-        f_grad: T,
-    },
-    ConvexMonotone2 {
-        x_prev: f64,
-        x_scaling: f64,
-        g_prev: T,
-        g_next: T,
-        f_average: T,
-        eta2: T,
-        prev_primitive: T,
-    },
-    ConvexMonotone3 {
-        x_prev: f64,
-        x_scaling: f64,
-        g_prev: T,
-        g_next: T,
-        f_average: T,
-        eta3: T,
-        prev_primitive: T,
-    },
-    ConvexMonotone4 {
-        x_prev: f64,
-        x_scaling: f64,
-        g_prev: T,
-        g_next: T,
-        f_average: T,
-        eta4: T,
-        prev_primitive: T,
-        a: T,
-        split: Option<Cm4Split<T>>,
-    },
+#[derive(Debug, Clone, Copy)]
+enum Measure {
+    Value,
+    Integral,
+    Slope,
+    Curvature,
+}
+
+// In normalized coordinates each non-quadratic section has up to two
+// parabolic edges tangent to the same level. The interval between them
+// can have zero length. Keep both widths instead of subtracting from one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Profile<T: Real> {
     Quadratic {
-        x_prev: f64,
-        x_scaling: f64,
-        a: T,
-        b: T,
-        c: T,
-        prev_primitive: T,
+        change: T,
+        bend: T,
     },
-    QuadraticMin {
-        x1: f64,
-        x4: f64,
-        a: T,
-        b: T,
-        c: T,
-        primitive1: T,
-        x_scaling: T,
-        split: Option<QuadMinSplit<T>>,
+    Edges {
+        widths: [T; 2],
+        heights: [T; 2],
+        level: T,
+        gap: T,
+        extend_zero: bool,
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct Cm4Split<T: Real> {
-    x_ratio: T,
-    x_adjust: T,
-    x2: T,
-    x3: T,
-    f_average: T,
-    g_prev: T,
-    g_next: T,
-    a: T,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct QuadMinSplit<T: Real> {
-    x_ratio: T,
-    x2: T,
-    x3: T,
-    primitive2: T,
-}
-
-impl<T: Real> LeafSectionHelper<T> {
-    #[allow(clippy::too_many_arguments)]
-    fn new_cm4(
-        x_prev: f64,
-        x_next: f64,
-        g_prev: T,
-        g_next: T,
-        f_average: T,
-        eta4: T,
-        prev_primitive: T,
-        force_positive: bool,
+impl<T: Real> Profile<T> {
+    fn positive_edges(
+        ends: [T; 2],
+        widths: [T; 2],
+        average: T,
+        mass: T,
+        extend_zero: bool,
     ) -> Self {
-        let x_scaling = x_next - x_prev;
-        let a = -(eta4 * g_prev + (T::one() - eta4) * g_next) * 0.5;
-        let split = if force_positive && (a + f_average).val() <= 0.0 {
-            let f_prev = g_prev + f_average;
-            let f_next = g_next + f_average;
-            let reqd_shift = (eta4 * f_prev + (T::one() - eta4) * f_next) / 3.0 - f_average;
-            let shifted_avg = f_average + reqd_shift;
-            if shifted_avg.val().abs() > 1e-15 * f_average.val().abs().max(f64::MIN_POSITIVE) {
-                let reqd_period = reqd_shift * x_scaling / shifted_avg;
-                let x_adjust = T::from_f64(x_scaling) - reqd_period;
-                let x_ratio = x_adjust / x_scaling;
-                if x_ratio.val() > 0.0 {
-                    let g_next_adj = f_next - shifted_avg;
-                    let g_prev_adj = f_prev - shifted_avg;
-                    let a_adj = -(eta4 * g_prev_adj + (T::one() - eta4) * g_next_adj) * 0.5;
-                    let x2 = T::from_f64(x_prev) + x_adjust * eta4;
-                    let x3 = T::from_f64(x_prev + x_scaling) - x_adjust * (T::one() - eta4);
-                    Some(Cm4Split {
-                        x_ratio,
-                        x_adjust,
-                        x2,
-                        x3,
-                        f_average: shifted_avg,
-                        g_prev: g_prev_adj,
-                        g_next: g_next_adj,
-                        a: a_adj,
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        Self::ConvexMonotone4 {
-            x_prev,
-            x_scaling,
-            g_prev,
-            g_next,
-            f_average,
-            eta4,
-            prev_primitive,
-            a,
-            split,
+        // Scale the widths so the two positive edges have the quoted area.
+        let ratio = average / mass;
+        Self::Edges {
+            widths: widths.map(|w| w * ratio),
+            heights: ends,
+            level: T::zero(),
+            gap: T::one() - ratio,
+            extend_zero,
         }
     }
 
-    fn new_quadratic(
-        x_prev: f64,
-        x_next: f64,
-        f_prev: T,
-        f_next: T,
-        f_average: T,
-        prev_primitive: T,
-    ) -> Self {
-        let a = f_prev * 3.0 + f_next * 3.0 - f_average * 6.0;
-        let b = -(f_prev * 4.0 + f_next * 2.0 - f_average * 6.0);
-        let c = f_prev;
+    fn quadratic([l, r]: [T; 2], [a, b]: [T; 2], average: T, positive: bool) -> Self {
+        if positive && (l.val() + r.val()) > 3. * average.val() {
+            // At the first interior zero the two parabolas meet in
+            // the ratio sqrt(l):sqrt(r). A smaller mean needs a flat floor.
+            let root = |x: T| if x.val() > 0. { x.sqrt() } else { T::zero() };
+            let (a, b) = (root(l), root(r));
+            let mass = (l + r - a * b) / 3.;
+            if average.val() < mass.val() {
+                return Self::positive_edges(
+                    [l, r],
+                    [a / (a + b), b / (a + b)],
+                    average,
+                    mass,
+                    a.val() == 0.,
+                );
+            }
+            // Near first contact evaluate from the minimum. Its height
+            // (l*r−s²)/bend is nonnegative, including at a double root.
+            let s = l + r - average * 3.;
+            let bend = l + r + s * 2.;
+            let level = (average - mass) * 3. * (a * b + s) / bend;
+            return Self::Edges {
+                widths: [(l + s) / bend, (r + s) / bend],
+                heights: [l - level, r - level],
+                level,
+                gap: T::zero(),
+                extend_zero: false,
+            };
+        }
         Self::Quadratic {
-            x_prev,
-            x_scaling: x_next - x_prev,
-            a,
-            b,
-            c,
-            prev_primitive,
+            bend: (a + b) * 3.,
+            change: b - a,
         }
     }
 
-    fn new_quadratic_min(
-        x1: f64,
-        x4: f64,
-        f_prev: T,
-        f_next: T,
-        f_average: T,
-        primitive1: T,
-    ) -> Self {
-        let mut a = f_prev * 3.0 + f_next * 3.0 - f_average * 6.0;
-        let mut b = -(f_prev * 4.0 + f_next * 2.0 - f_average * 6.0);
-        let c = f_prev;
-        let d = b * b - a * c * 4.0;
-        let span = x4 - x1;
-        let mut x_scaling = T::from_f64(span);
-        let mut split = None;
-        if d.val() > 0.0 {
-            // Exact cancellation-free identity:
-            // b_av^2 - 4*a_av*c_av == 576 * f_prev * f_next,
-            // av_root == (f_prev + f_next - sqrt(f_prev * f_next)) / 3.
-            let prod = f_prev * f_next;
-            if prod.val() >= 0.0 {
-                let sqrt_prod = if prod.val() <= 0.0 {
-                    T::zero()
-                } else {
-                    prod.sqrt()
+    fn convex(f: [T; 2], [a, b]: [T; 2], average: T, bounds: [f64; 2], positive: bool) -> Self {
+        let [l, r] = f;
+
+        let [lower, upper] = bounds;
+        let bounded = [T::from_f64(lower), T::from_f64(upper)];
+        let widths = if a.val() != 0.
+            && b.val() != 0.
+            && a.val().is_sign_negative() != b.val().is_sign_negative()
+        {
+            // Equations 49–52. Compress the nonconstant edge until the
+            // monotonicity bound applies, then switch to the two-edge case.
+            let i = usize::from(a.val().abs() < b.val().abs());
+            let (small, big) = if i == 0 { (b, a) } else { (a, b) };
+            let width = small * 3. / (small - big);
+            if width.val() > lower {
+                let mut widths = [T::zero(); 2];
+                widths[i] = width;
+                return Self::Edges {
+                    widths,
+                    level: f[1 - i],
+                    heights: if i == 0 {
+                        [a - b, T::zero()]
+                    } else {
+                        [T::zero(), b - a]
+                    },
+                    gap: T::one() - width,
+                    extend_zero: false,
                 };
-                let av_root = (f_prev + f_next - sqrt_prod) / 3.0;
-                if av_root.val().abs() > 1e-15 * f_average.val().abs().max(f64::MIN_POSITIVE) {
-                    let x_ratio = f_average / av_root;
-                    if x_ratio.val() > 0.0 {
-                        x_scaling *= x_ratio;
-                        a = f_prev * 3.0 + f_next * 3.0 - av_root * 6.0;
-                        b = -(f_prev * 4.0 + f_next * 2.0 - av_root * 6.0);
-                        let x_root = -b / (a * 2.0);
-                        let x2 = T::from_f64(x1) + x_ratio * span * x_root;
-                        let x3 = T::from_f64(x4) - x_ratio * span * (T::one() - x_root);
-                        let primitive2 = primitive1
-                            + x_scaling
-                                * ((a / 3.0 * x_root * x_root + b * 0.5 * x_root + c) * x_root);
-                        split = Some(QuadMinSplit {
-                            x_ratio,
-                            x2,
-                            x3,
-                            primitive2,
-                        });
-                    }
-                }
+            }
+            [bounded[i], bounded[1 - i]]
+        } else {
+            // Equations 53–56. The shorter width can be less than one ulp
+            // at the far endpoint, even for an ordinary length interval.
+            let sum = a + b;
+            let ratio = [b / sum, a / sum];
+            if ratio[0].val() < lower {
+                bounded
+            } else if ratio[1].val() < lower {
+                [bounded[1], bounded[0]]
+            } else {
+                ratio
+            }
+        };
+        let [u, v] = widths;
+        let offset = -(a * u + b * v) * 0.5;
+        let level = average + offset;
+        if positive && level.val() <= 0. {
+            let mass = (u * l + v * r) / 3.;
+            if mass.val() > 0. {
+                return Self::positive_edges(f, widths, average, mass, false);
             }
         }
-        Self::QuadraticMin {
-            x1,
-            x4,
-            a,
-            b,
-            c,
-            primitive1,
-            x_scaling,
-            split,
+        Self::Edges {
+            widths,
+            heights: [a - offset, b - offset],
+            level,
+            gap: T::zero(),
+            extend_zero: false,
         }
     }
 
+    fn finite(&self) -> bool {
+        match *self {
+            Self::Quadratic { bend, change } => {
+                bend.all_lanes_finite() && change.all_lanes_finite()
+            }
+            Self::Edges {
+                widths,
+                heights,
+                level,
+                gap,
+                ..
+            } => {
+                widths.iter().chain(&heights).all(Real::all_lanes_finite)
+                    && level.all_lanes_finite()
+                    && gap.all_lanes_finite()
+            }
+        }
+    }
+
+    // Work from the nearer endpoint. The section value, primitive from
+    // that endpoint and slope all use the same local parabolic coordinate.
     #[inline]
-    fn eval(&self, x: T) -> T {
-        match self {
-            Self::EverywhereConstant { value, .. } => *value,
-            Self::ConstantGrad {
-                f_prev,
-                x_prev,
-                f_grad,
-                ..
-            } => *f_prev + (x - T::from_f64(*x_prev)) * *f_grad,
-            Self::ConvexMonotone2 {
-                x_prev,
-                x_scaling,
-                g_prev,
-                g_next,
-                f_average,
-                eta2,
-                ..
-            } => {
-                let x_val = (x - T::from_f64(*x_prev)) / *x_scaling;
-                if x_val.val() <= eta2.val() {
-                    *f_average + *g_prev
-                } else {
-                    let one_m_eta = T::one() - *eta2;
-                    let du = x_val - *eta2;
-                    *f_average + *g_prev + (*g_next - *g_prev) / (one_m_eta * one_m_eta) * du * du
+    fn sample(&self, x: T, side: usize, ends: [T; 2], measure: Measure) -> T {
+        let (start, end) = (ends[side], ends[1 - side]);
+        match *self {
+            Self::Quadratic { bend, change } => {
+                let linear = if side == 0 { change } else { -change } - bend;
+                match measure {
+                    Measure::Value => start + x * (linear + bend * x),
+                    Measure::Integral => x * (start + x * (linear * 0.5 + bend * x / 3.)),
+                    Measure::Slope => linear + bend * x * 2.,
+                    Measure::Curvature => bend * 2.,
                 }
             }
-            Self::ConvexMonotone3 {
-                x_prev,
-                x_scaling,
-                g_prev,
-                g_next,
-                f_average,
-                eta3,
-                ..
+            Self::Edges {
+                widths,
+                heights,
+                level,
+                gap,
+                extend_zero,
             } => {
-                let x_val = (x - T::from_f64(*x_prev)) / *x_scaling;
-                if x_val.val() <= eta3.val() {
-                    let du = *eta3 - x_val;
-                    *f_average + *g_next + (*g_prev - *g_next) / (*eta3 * *eta3) * du * du
-                } else {
-                    *f_average + *g_next
+                let (near_height, far_height) = (heights[side], heights[1 - side]);
+                let (w, other) = (widths[side], widths[1 - side]);
+                // A clipped quadratic with a zero initial mark continues
+                // the original parabola to the left of the grid.
+                if extend_zero && side == 0 && x.val() <= 0. {
+                    let u = x / other;
+                    return match measure {
+                        Measure::Value => end * u * u,
+                        Measure::Integral => end * u * u * x / 3.,
+                        Measure::Slope => end * u * 2. / other,
+                        Measure::Curvature => end * 2. / other / other,
+                    };
                 }
-            }
-            Self::ConvexMonotone4 {
-                x_prev,
-                x_scaling,
-                g_prev,
-                g_next,
-                f_average,
-                eta4,
-                a,
-                split,
-                ..
-            } => {
-                let x_val = (x - T::from_f64(*x_prev)) / *x_scaling;
-                if let Some(sp) = split {
-                    if eta4.val() > 0.0 && (eta4.val() >= 1.0 || x.val() <= sp.x2.val()) {
-                        let u = x_val / sp.x_ratio;
-                        let du = *eta4 - u;
-                        sp.f_average + sp.a + (sp.g_prev - sp.a) * du * du / (*eta4 * *eta4)
-                    } else if x.val() < sp.x3.val() {
-                        T::zero()
-                    } else {
-                        let u = T::one() - (T::one() - x_val) / sp.x_ratio;
-                        let du = u - *eta4;
-                        let one_m_eta = T::one() - *eta4;
-                        sp.f_average + sp.a + (sp.g_next - sp.a) * du * du / (one_m_eta * one_m_eta)
-                    }
-                } else if eta4.val() > 0.0 && (eta4.val() >= 1.0 || x_val.val() <= eta4.val()) {
-                    let du = *eta4 - x_val;
-                    *f_average + *a + (*g_prev - *a) * du * du / (*eta4 * *eta4)
-                } else {
-                    let du = x_val - *eta4;
-                    let one_m_eta = T::one() - *eta4;
-                    *f_average + *a + (*g_next - *a) * du * du / (one_m_eta * one_m_eta)
+                let from_start = w.val() > 0.
+                    && (x.val() < w.val()
+                        || x.val() == w.val() && (side == 0 || gap.val() > 0. && other.val() > 0.));
+                if from_start {
+                    let u = x / w;
+                    let rem = T::one() - u;
+                    return match measure {
+                        Measure::Value if u.val() < 0.5 => {
+                            start - near_height * u * (T::from_f64(2.) - u)
+                        }
+                        Measure::Value => level + near_height * rem * rem,
+                        Measure::Integral => x * (start - near_height * u * (T::one() - u / 3.)),
+                        Measure::Slope => -near_height * rem * 2. / w,
+                        Measure::Curvature => near_height * 2. / w / w,
+                    };
                 }
-            }
-            Self::Quadratic {
-                x_prev,
-                x_scaling,
-                a,
-                b,
-                c,
-                ..
-            } => {
-                let x_val = (x - T::from_f64(*x_prev)) / *x_scaling;
-                *a * x_val * x_val + *b * x_val + *c
-            }
-            Self::QuadraticMin {
-                x1,
-                x4,
-                a,
-                b,
-                c,
-                split,
-                ..
-            } => {
-                let x_val_raw = (x - T::from_f64(*x1)) / (*x4 - *x1);
-                let x_val = if let Some(sp) = split {
-                    if x.val() <= sp.x2.val() {
-                        x_val_raw / sp.x_ratio
-                    } else if x.val() < sp.x3.val() {
-                        return T::zero();
-                    } else {
-                        T::one() - (T::one() - x_val_raw) / sp.x_ratio
-                    }
-                } else {
-                    x_val_raw
-                };
-                *c + *b * x_val + *a * x_val * x_val
-            }
-        }
-    }
-
-    #[inline]
-    fn primitive(&self, x: T) -> T {
-        match self {
-            Self::EverywhereConstant {
-                value,
-                prev_primitive,
-                x_prev,
-            } => *prev_primitive + (x - T::from_f64(*x_prev)) * *value,
-            Self::ConstantGrad {
-                f_prev,
-                prev_primitive,
-                x_prev,
-                f_grad,
-            } => {
-                let dx = x - T::from_f64(*x_prev);
-                *prev_primitive + dx * (*f_prev + dx * *f_grad * 0.5)
-            }
-            Self::ConvexMonotone2 {
-                x_prev,
-                x_scaling,
-                g_prev,
-                g_next,
-                f_average,
-                eta2,
-                prev_primitive,
-            } => {
-                let x_val = (x - T::from_f64(*x_prev)) / *x_scaling;
-                if x_val.val() <= eta2.val() {
-                    *prev_primitive + (*f_average * x_val + *g_prev * x_val) * *x_scaling
-                } else {
-                    let one_m_eta = T::one() - *eta2;
-                    let e2 = *eta2 * *eta2;
-                    let e3 = e2 * *eta2;
-                    let x2 = x_val * x_val;
-                    let x3 = x2 * x_val;
-                    let cubic = (x3 - e3) / 3.0 - *eta2 * x2 + e2 * x_val;
-                    *prev_primitive
-                        + (*f_average * x_val
-                            + *g_prev * x_val
-                            + (*g_next - *g_prev) / (one_m_eta * one_m_eta) * cubic)
-                            * *x_scaling
+                let boundary = w + gap;
+                let from_end = other.val() > 0.
+                    && (x.val() > boundary.val()
+                        || x.val() == boundary.val()
+                            && (side == 1 || gap.val() > 0. && w.val() > 0.));
+                let base = || level * x + near_height * w / 3.;
+                if !from_end {
+                    return match measure {
+                        Measure::Value => level,
+                        Measure::Integral => base(),
+                        Measure::Slope | Measure::Curvature => T::zero(),
+                    };
                 }
-            }
-            Self::ConvexMonotone3 {
-                x_prev,
-                x_scaling,
-                g_prev,
-                g_next,
-                f_average,
-                eta3,
-                prev_primitive,
-            } => {
-                let x_val = (x - T::from_f64(*x_prev)) / *x_scaling;
-                let e2 = *eta3 * *eta3;
-                if x_val.val() <= eta3.val() {
-                    let x2 = x_val * x_val;
-                    let x3 = x2 * x_val;
-                    let cubic = x3 / 3.0 - *eta3 * x2 + e2 * x_val;
-                    *prev_primitive
-                        + (*f_average * x_val + *g_next * x_val + (*g_prev - *g_next) / e2 * cubic)
-                            * *x_scaling
-                } else {
-                    let e3 = e2 * *eta3;
-                    *prev_primitive
-                        + (*f_average * x_val
-                            + *g_next * x_val
-                            + (*g_prev - *g_next) / e2 * (e3 / 3.0))
-                            * *x_scaling
+                let u = (x - boundary) / other;
+                match measure {
+                    Measure::Value => level + far_height * u * u,
+                    Measure::Integral => base() + far_height * other * u * u * u / 3.,
+                    Measure::Slope => far_height * u * 2. / other,
+                    Measure::Curvature => far_height * 2. / other / other,
                 }
-            }
-            Self::ConvexMonotone4 {
-                x_prev,
-                x_scaling,
-                g_prev,
-                g_next,
-                f_average,
-                eta4,
-                prev_primitive,
-                a,
-                split,
-            } => {
-                let x_val = (x - T::from_f64(*x_prev)) / *x_scaling;
-                let e2 = *eta4 * *eta4;
-                if let Some(sp) = split {
-                    if eta4.val() > 0.0 && (eta4.val() >= 1.0 || x.val() <= sp.x2.val()) {
-                        let u = x_val / sp.x_ratio;
-                        *prev_primitive
-                            + sp.x_adjust
-                                * ((sp.f_average
-                                    + sp.a
-                                    + (sp.g_prev - sp.a) / e2 * (e2 - *eta4 * u + u * u / 3.0))
-                                    * u)
-                    } else if x.val() <= sp.x3.val() {
-                        *prev_primitive
-                            + sp.x_adjust
-                                * (sp.f_average * *eta4
-                                    + sp.a * *eta4
-                                    + (sp.g_prev - sp.a) * (*eta4 / 3.0))
-                    } else {
-                        let u = T::one() - (T::one() - x_val) / sp.x_ratio;
-                        let u2 = u * u;
-                        let u3 = u2 * u;
-                        let e3 = e2 * *eta4;
-                        let one_m_eta = T::one() - *eta4;
-                        *prev_primitive
-                            + sp.x_adjust
-                                * (sp.f_average * u
-                                    + sp.a * u
-                                    + (sp.g_prev - sp.a) * (*eta4 / 3.0)
-                                    + (sp.g_next - sp.a) / (one_m_eta * one_m_eta)
-                                        * (u3 / 3.0 - *eta4 * u2 + e2 * u - e3 / 3.0))
-                    }
-                } else if eta4.val() > 0.0 && (eta4.val() >= 1.0 || x_val.val() <= eta4.val()) {
-                    *prev_primitive
-                        + ((*f_average
-                            + *a
-                            + (*g_prev - *a) / e2 * (e2 - *eta4 * x_val + x_val * x_val / 3.0))
-                            * x_val)
-                            * *x_scaling
-                } else {
-                    let x2 = x_val * x_val;
-                    let x3 = x2 * x_val;
-                    let e3 = e2 * *eta4;
-                    let one_m_eta = T::one() - *eta4;
-                    *prev_primitive
-                        + (*f_average * x_val
-                            + *a * x_val
-                            + (*g_prev - *a) * (*eta4 / 3.0)
-                            + (*g_next - *a) / (one_m_eta * one_m_eta)
-                                * (x3 / 3.0 - *eta4 * x2 + e2 * x_val - e3 / 3.0))
-                            * *x_scaling
-                }
-            }
-            Self::Quadratic {
-                x_prev,
-                x_scaling,
-                a,
-                b,
-                c,
-                prev_primitive,
-            } => {
-                let x_val = (x - T::from_f64(*x_prev)) / *x_scaling;
-                *prev_primitive
-                    + ((*a / 3.0 * x_val * x_val + *b * 0.5 * x_val + *c) * x_val) * *x_scaling
-            }
-            Self::QuadraticMin {
-                x1,
-                x4,
-                a,
-                b,
-                c,
-                primitive1,
-                x_scaling,
-                split,
-            } => {
-                let x_val_raw = (x - T::from_f64(*x1)) / (*x4 - *x1);
-                let x_val = if let Some(sp) = split {
-                    if x.val() < sp.x2.val() {
-                        x_val_raw / sp.x_ratio
-                    } else if x.val() < sp.x3.val() {
-                        return sp.primitive2;
-                    } else {
-                        T::one() - (T::one() - x_val_raw) / sp.x_ratio
-                    }
-                } else {
-                    x_val_raw
-                };
-                *primitive1
-                    + *x_scaling * ((*a / 3.0 * x_val * x_val + *b * 0.5 * x_val + *c) * x_val)
-            }
-        }
-    }
-
-    #[inline]
-    fn derivative(&self, x: T) -> T {
-        match self {
-            Self::EverywhereConstant { .. } => T::zero(),
-            Self::ConstantGrad { f_grad, .. } => *f_grad,
-            Self::ConvexMonotone2 {
-                x_prev,
-                x_scaling,
-                g_prev,
-                g_next,
-                eta2,
-                ..
-            } => {
-                let x_val = (x - T::from_f64(*x_prev)) / *x_scaling;
-                if x_val.val() <= eta2.val() {
-                    T::zero()
-                } else {
-                    let one_m_eta = T::one() - *eta2;
-                    let du = x_val - *eta2;
-                    ((*g_next - *g_prev) / (one_m_eta * one_m_eta) * (du * 2.0)) / *x_scaling
-                }
-            }
-            Self::ConvexMonotone3 {
-                x_prev,
-                x_scaling,
-                g_prev,
-                g_next,
-                eta3,
-                ..
-            } => {
-                let x_val = (x - T::from_f64(*x_prev)) / *x_scaling;
-                if x_val.val() <= eta3.val() {
-                    let du = *eta3 - x_val;
-                    -(((*g_prev - *g_next) / (*eta3 * *eta3) * (du * 2.0)) / *x_scaling)
-                } else {
-                    T::zero()
-                }
-            }
-            Self::ConvexMonotone4 {
-                x_prev,
-                x_scaling,
-                g_prev,
-                g_next,
-                eta4,
-                a,
-                split,
-                ..
-            } => {
-                let x_val = (x - T::from_f64(*x_prev)) / *x_scaling;
-                if let Some(sp) = split {
-                    if eta4.val() > 0.0 && (eta4.val() >= 1.0 || x.val() <= sp.x2.val()) {
-                        let u = x_val / sp.x_ratio;
-                        let du = *eta4 - u;
-                        -(((sp.g_prev - sp.a) * (du * 2.0) / (*eta4 * *eta4)) / sp.x_adjust)
-                    } else if x.val() < sp.x3.val() {
-                        T::zero()
-                    } else {
-                        let u = T::one() - (T::one() - x_val) / sp.x_ratio;
-                        let du = u - *eta4;
-                        let one_m_eta = T::one() - *eta4;
-                        ((sp.g_next - sp.a) * (du * 2.0) / (one_m_eta * one_m_eta)) / sp.x_adjust
-                    }
-                } else if eta4.val() > 0.0 && (eta4.val() >= 1.0 || x_val.val() <= eta4.val()) {
-                    let du = *eta4 - x_val;
-                    -(((*g_prev - *a) * (du * 2.0) / (*eta4 * *eta4)) / *x_scaling)
-                } else {
-                    let du = x_val - *eta4;
-                    let one_m_eta = T::one() - *eta4;
-                    ((*g_next - *a) * (du * 2.0) / (one_m_eta * one_m_eta)) / *x_scaling
-                }
-            }
-            Self::Quadratic {
-                x_prev,
-                x_scaling,
-                a,
-                b,
-                ..
-            } => {
-                let x_val = (x - T::from_f64(*x_prev)) / *x_scaling;
-                (*a * (x_val * 2.0) + *b) / *x_scaling
-            }
-            Self::QuadraticMin {
-                x1,
-                x4,
-                a,
-                b,
-                x_scaling,
-                split,
-                ..
-            } => {
-                let x_val_raw = (x - T::from_f64(*x1)) / (*x4 - *x1);
-                let x_val = if let Some(sp) = split {
-                    if x.val() <= sp.x2.val() {
-                        x_val_raw / sp.x_ratio
-                    } else if x.val() < sp.x3.val() {
-                        return T::zero();
-                    } else {
-                        T::one() - (T::one() - x_val_raw) / sp.x_ratio
-                    }
-                } else {
-                    x_val_raw
-                };
-                (*a * (x_val * 2.0) + *b) / *x_scaling
             }
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum SectionHelper<T: Real> {
-    Single(LeafSectionHelper<T>),
-    Combo {
-        quad: LeafSectionHelper<T>,
-        conv_mono: LeafSectionHelper<T>,
-        quadraticity: f64,
-    },
+struct Section<T: Real> {
+    ends: [T; 2],
+    unit: f64,
+    flat: bool,
+    primary: Profile<T>,
+    secondary: Option<(Profile<T>, f64)>,
 }
 
-impl<T: Real> SectionHelper<T> {
+impl<T: Real> Section<T> {
     #[inline]
-    fn eval(&self, x: T) -> T {
-        match self {
-            Self::Single(h) => h.eval(x),
-            Self::Combo {
-                quad,
-                conv_mono,
-                quadraticity,
-            } => quad.eval(x) * *quadraticity + conv_mono.eval(x) * (1.0 - *quadraticity),
+    fn new(
+        mut ends: [T; 2],
+        adjust: impl FnOnce([T; 2], f64) -> [T; 2],
+        average: T,
+        quadraticity: f64,
+        monotonicity: f64,
+        positive: bool,
+        flat: bool,
+    ) -> Result<Self, InterpolationError> {
+        let flat = flat || (positive && average.val() == 0.);
+        if flat {
+            ends = [average; 2];
+        }
+        let size = ends[0]
+            .val()
+            .abs()
+            .max(ends[1].val().abs())
+            .max(average.val().abs());
+        let unit = if size > 0. && !(1e-120..=1e120).contains(&size) {
+            magnitude_unit(size)
+        } else {
+            1.
+        };
+        let avg = if unit == 1. {
+            average
+        } else {
+            ends = ends.map(|y| y / unit);
+            average / unit
+        };
+        let g = if flat {
+            [T::zero(); 2]
+        } else {
+            adjust(ends.map(|x| x - avg), unit)
+        };
+        let [a, b] = g.map(T::val);
+        let flat_tol = 1e-14 * avg.val().abs().max(f64::MIN_POSITIVE);
+        let quadratic = || Profile::quadratic(ends, g, avg, positive);
+        let pure = quadraticity == 1.
+            || a.abs().max(b.abs()) <= flat_tol
+            || a > 0. && -0.5 * a >= b && b >= -2. * a
+            || a < 0. && -0.5 * a <= b && b <= -2. * a;
+        let (primary, secondary) = if pure {
+            (quadratic(), None)
+        } else {
+            let bounds = [(1. - monotonicity) * 0.5, (1. + monotonicity) * 0.5];
+            let profile = Profile::convex(ends, g, avg, bounds, positive);
+            (
+                profile,
+                (quadraticity > 0.).then(|| (quadratic(), quadraticity)),
+            )
+        };
+        if !primary.finite() || secondary.is_some_and(|(p, _)| !p.finite()) {
+            return Err(InterpolationError::NonFiniteNode);
+        }
+        Ok(Self {
+            ends,
+            unit,
+            flat,
+            primary,
+            secondary,
+        })
+    }
+
+    #[cold]
+    fn scaled(&self, z: T, start: f64, end: f64, side: usize, measure: Measure) -> T {
+        // Differentiate in physical units. A unit query can produce
+        // an unrepresentable slope or curvature in normalized time.
+        let w = ScaledJetCoeff::from_f64;
+        let span = w(end) - w(start);
+        let x = T::from_f64(((w(z.val()) - w(start)) / span).to_f64());
+        let eval = |m| self.sample(x, side, m);
+        let scale = match measure {
+            Measure::Integral => w(self.unit) * span,
+            Measure::Value => w(self.unit),
+            Measure::Slope => w(self.unit) / span,
+            Measure::Curvature => w(self.unit) / span / span,
+        };
+        let value = eval(measure);
+        if z.has_nonzero_derivative_lanes() {
+            let (d1, d2) = match measure {
+                Measure::Integral => (eval(Measure::Value), eval(Measure::Slope)),
+                Measure::Value => (eval(Measure::Slope), eval(Measure::Curvature)),
+                Measure::Slope => (eval(Measure::Curvature), T::zero()),
+                Measure::Curvature => (T::zero(), T::zero()),
+            };
+            let delta = z - z.val();
+            T::sum_products(&[
+                (scale, [value, T::one(), T::one()]),
+                (scale / span, [delta, d1, T::one()]),
+                (scale / span / span * 0.5, [delta, delta, d2]),
+            ])
+        } else {
+            T::sum_products(&[(scale, [value])])
         }
     }
 
     #[inline]
-    fn primitive(&self, x: T) -> T {
-        match self {
-            Self::Single(h) => h.primitive(x),
-            Self::Combo {
-                quad,
-                conv_mono,
-                quadraticity,
-            } => quad.primitive(x) * *quadraticity + conv_mono.primitive(x) * (1.0 - *quadraticity),
+    fn sample(&self, u: T, side: usize, measure: Measure) -> T {
+        let main = self.primary.sample(u, side, self.ends, measure);
+        if let Some((q, weight)) = &self.secondary {
+            main + (q.sample(u, side, self.ends, measure) - main) * *weight
+        } else {
+            main
         }
     }
+}
 
-    #[inline]
-    fn derivative(&self, x: T) -> T {
-        match self {
-            Self::Single(h) => h.derivative(x),
-            Self::Combo {
-                quad,
-                conv_mono,
-                quadraticity,
-            } => {
-                quad.derivative(x) * *quadraticity + conv_mono.derivative(x) * (1.0 - *quadraticity)
+#[inline]
+fn junction<T: Real>([a, b, c]: [f64; 3], left: T, right: T) -> T {
+    let (h0, h1) = (b - a, c - b);
+    let span = h0 + h1;
+    if span.is_normal() {
+        let (x, y) = (h1 / span, h0 / span);
+        if x.is_normal() && y.is_normal() {
+            return left * x + right * y;
+        }
+    }
+    let w = ScaledJetCoeff::from_f64;
+    let h = w(c) - w(a);
+    T::sum_products(&[((w(c) - w(b)) / h, [left]), ((w(b) - w(a)) / h, [right])])
+}
+
+// A short interval can have adjacent forwards rounding almost to its
+// quoted average. Evaluate g = (neighbour − average) times the adjacent
+// width weight directly, before any division by the short interval.
+#[inline]
+fn section_deviations<T: Real>(
+    x: &[f64],
+    y: &[T],
+    i: usize,
+    mut g: [T; 2],
+    unit: f64,
+    positive: bool,
+) -> [T; 2] {
+    let h = x[i] - x[i - 1];
+    let w = ScaledJetCoeff::from_f64;
+    let length = || w(x[i]) - w(x[i - 1]);
+    for (side, j) in [i - 1, i + 1].into_iter().enumerate() {
+        if j == 0 || j == x.len() {
+            continue;
+        }
+        let (a, b) = (x[i + side - 2], x[i + side]);
+        if h < 1e-5 * (b - a) {
+            let weight = length() / (w(b) - w(a)) / unit;
+            g[side] = T::sum_products(&[(weight, [y[j]]), (-weight, [y[i]])]);
+            if (i == 1 || i + 1 == x.len())
+                && (!positive || g[side].val() * 0.5 <= y[i].val() / unit)
+            {
+                g[1 - side] = g[side] * -0.5;
             }
         }
     }
+    g
 }
 
-/// Hagan & West (2006) convex-monotone 1D interpolator matching
-/// `QuantLib::ConvexMonotoneInterpolation`.
+#[inline]
+fn natural_end<T: Real>(average: T, neighbour: T, positive: bool) -> T {
+    let f = if average.val().abs() > f64::MAX * 0.5 {
+        let w = ScaledJetCoeff::from_f64;
+        T::sum_products(&[(w(1.5), [average]), (w(-0.5), [neighbour])])
+    } else {
+        average * 1.5 - neighbour * 0.5
+    };
+    if positive && f.val() < 0. {
+        T::zero()
+    } else {
+        f
+    }
+}
+
+/// Hagan & West (2006) convex-monotone 1D interpolator with QuantLib's
+/// blending and endpoint conventions.
 ///
 /// For input grid `x_0 < x_1 < ... < x_{n-1}` and discrete section averages `y_1, ..., y_{n-1}`
 /// (`y_0` is validated for finiteness and ignored per QuantLib's `dataSizeAdjustment = 1`
 /// convention), constructs section-wise monotone/quadratic forward curves whose integral over
 /// `[x_{i-1}, x_i]` recovers `(x_i - x_{i-1}) * y_i` identically.
+/// With `force_positive`, a quadratic is clipped only if its minimum
+/// inside the interval would be negative. Roots outside the interval
+/// leave the section unchanged.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConvexMonotoneInterpolator<T: Real = f64> {
     pub x: Vec<f64>,
@@ -691,8 +441,9 @@ pub struct ConvexMonotoneInterpolator<T: Real = f64> {
     pub monotonicity: f64,
     pub force_positive: bool,
     pub constant_last_period: bool,
-    sections: Vec<SectionHelper<T>>,
-    extrapolation: LeafSectionHelper<T>,
+    sections: Vec<Section<T>>,
+    primitive: Vec<Primitive<T>>,
+    extrapolation: T,
 }
 
 impl<T: Real> ConvexMonotoneInterpolator<T> {
@@ -756,247 +507,32 @@ impl<T: Real> ConvexMonotoneInterpolator<T> {
             }
 
             let n = xs.len();
-            if n == 2 {
-                let single = LeafSectionHelper::EverywhereConstant {
-                    value: ys[1],
-                    prev_primitive: T::zero(),
-                    x_prev: xs[0],
-                };
-                return Ok(Self {
-                    x: xs,
-                    y: ys,
+            let primitive = primitive_nodes(&xs, &ys[1..])?;
+            let mut f = vec![ys[1]; n];
+            if n > 2 {
+                for i in 1..n - 1 {
+                    f[i] = junction([xs[i - 1], xs[i], xs[i + 1]], ys[i], ys[i + 1]);
+                }
+                f[0] = natural_end(ys[1], f[1], force_positive);
+                f[n - 1] = natural_end(ys[n - 1], f[n - 2], force_positive);
+                if f.iter().any(|x| !x.all_lanes_finite()) {
+                    return Err(InterpolationError::NonFiniteNode);
+                }
+            }
+            let mut sections = Vec::with_capacity(n - 1);
+            for i in 1..n {
+                sections.push(Section::new(
+                    [f[i - 1], f[i]],
+                    |g, unit| section_deviations(&xs, &ys, i, g, unit, force_positive),
+                    ys[i],
                     quadraticity,
                     monotonicity,
                     force_positive,
-                    constant_last_period,
-                    sections: vec![SectionHelper::Single(single.clone())],
-                    extrapolation: single,
-                });
+                    constant_last_period && i == n - 1,
+                )?);
             }
-
-            let mut f = vec![T::zero(); n];
-            for i in 1..(n - 1) {
-                let dx_prev = xs[i] - xs[i - 1];
-                let dx = xs[i + 1] - xs[i];
-                let sum_dx = dx + dx_prev;
-                f[i] = ys[i] * (dx / sum_dx) + ys[i + 1] * (dx_prev / sum_dx);
-            }
-            f[0] = ys[1] * 1.5 - f[1] * 0.5;
-            f[n - 1] = ys[n - 1] * 1.5 - f[n - 2] * 0.5;
-
-            if force_positive {
-                if f[0].val() < 0.0 {
-                    f[0] = T::zero();
-                }
-                if f[n - 1].val() < 0.0 {
-                    f[n - 1] = T::zero();
-                }
-            }
-
-            let mut primitive = T::zero();
-            let end_point = if constant_last_period { n - 1 } else { n };
-            let mut sections = Vec::with_capacity(n - 1);
-
-            for i in 1..end_point {
-                let g_prev = f[i - 1] - ys[i];
-                let g_next = f[i] - ys[i];
-                let gp = g_prev.val();
-                let gn = g_next.val();
-                let flat_tol = 1.0e-14 * ys[i].val().abs().max(f64::MIN_POSITIVE);
-
-                let section = if force_positive && ys[i].val() == 0.0 {
-                    SectionHelper::Single(LeafSectionHelper::EverywhereConstant {
-                        value: ys[i],
-                        prev_primitive: primitive,
-                        x_prev: xs[i - 1],
-                    })
-                } else if gp.abs() <= flat_tol && gn.abs() <= flat_tol {
-                    if g_prev.has_nonzero_derivative_lanes()
-                        || g_next.has_nonzero_derivative_lanes()
-                    {
-                        SectionHelper::Single(LeafSectionHelper::new_quadratic(
-                            xs[i - 1],
-                            xs[i],
-                            f[i - 1],
-                            f[i],
-                            ys[i],
-                            primitive,
-                        ))
-                    } else {
-                        let dx = xs[i] - xs[i - 1];
-                        SectionHelper::Single(LeafSectionHelper::ConstantGrad {
-                            f_prev: f[i - 1],
-                            prev_primitive: primitive,
-                            x_prev: xs[i - 1],
-                            f_grad: (f[i] - f[i - 1]) / dx,
-                        })
-                    }
-                } else {
-                    let mut q_eff = quadraticity;
-                    let mut quad_helper = None;
-                    let mut cm_helper = None;
-
-                    if quadraticity > 0.0 {
-                        if gp >= -2.0 * gn && gp > -0.5 * gn && force_positive {
-                            quad_helper = Some(LeafSectionHelper::new_quadratic_min(
-                                xs[i - 1],
-                                xs[i],
-                                f[i - 1],
-                                f[i],
-                                ys[i],
-                                primitive,
-                            ));
-                        } else {
-                            quad_helper = Some(LeafSectionHelper::new_quadratic(
-                                xs[i - 1],
-                                xs[i],
-                                f[i - 1],
-                                f[i],
-                                ys[i],
-                                primitive,
-                            ));
-                        }
-                    }
-
-                    if quadraticity < 1.0 {
-                        if (gp > 0.0 && -0.5 * gp >= gn && gn >= -2.0 * gp)
-                            || (gp < 0.0 && -0.5 * gp <= gn && gn <= -2.0 * gp)
-                        {
-                            q_eff = 1.0;
-                            if quadraticity == 0.0 {
-                                quad_helper = Some(if force_positive {
-                                    LeafSectionHelper::new_quadratic_min(
-                                        xs[i - 1],
-                                        xs[i],
-                                        f[i - 1],
-                                        f[i],
-                                        ys[i],
-                                        primitive,
-                                    )
-                                } else {
-                                    LeafSectionHelper::new_quadratic(
-                                        xs[i - 1],
-                                        xs[i],
-                                        f[i - 1],
-                                        f[i],
-                                        ys[i],
-                                        primitive,
-                                    )
-                                });
-                            }
-                        } else if (gp < 0.0 && gn > -2.0 * gp) || (gp > 0.0 && gn < -2.0 * gp) {
-                            let eta = (g_next + g_prev * 2.0) / (g_next - g_prev);
-                            let b2 = (1.0 + monotonicity) * 0.5;
-                            cm_helper = Some(if eta.val() < b2 {
-                                LeafSectionHelper::ConvexMonotone2 {
-                                    x_prev: xs[i - 1],
-                                    x_scaling: xs[i] - xs[i - 1],
-                                    g_prev,
-                                    g_next,
-                                    f_average: ys[i],
-                                    eta2: eta,
-                                    prev_primitive: primitive,
-                                }
-                            } else {
-                                LeafSectionHelper::new_cm4(
-                                    xs[i - 1],
-                                    xs[i],
-                                    g_prev,
-                                    g_next,
-                                    ys[i],
-                                    T::from_f64(b2),
-                                    primitive,
-                                    force_positive,
-                                )
-                            });
-                        } else if (gp > 0.0 && gn < 0.0 && gn > -0.5 * gp)
-                            || (gp < 0.0 && gn > 0.0 && gn < -0.5 * gp)
-                        {
-                            let eta = g_next / (g_next - g_prev) * 3.0;
-                            let b3 = (1.0 - monotonicity) * 0.5;
-                            cm_helper = Some(if eta.val() > b3 {
-                                LeafSectionHelper::ConvexMonotone3 {
-                                    x_prev: xs[i - 1],
-                                    x_scaling: xs[i] - xs[i - 1],
-                                    g_prev,
-                                    g_next,
-                                    f_average: ys[i],
-                                    eta3: eta,
-                                    prev_primitive: primitive,
-                                }
-                            } else {
-                                LeafSectionHelper::new_cm4(
-                                    xs[i - 1],
-                                    xs[i],
-                                    g_prev,
-                                    g_next,
-                                    ys[i],
-                                    T::from_f64(b3),
-                                    primitive,
-                                    force_positive,
-                                )
-                            });
-                        } else {
-                            let mut eta = g_next / (g_prev + g_next);
-                            let b2 = (1.0 + monotonicity) * 0.5;
-                            let b3 = (1.0 - monotonicity) * 0.5;
-                            if eta.val() > b2 {
-                                eta = T::from_f64(b2);
-                            }
-                            if eta.val() < b3 {
-                                eta = T::from_f64(b3);
-                            }
-                            cm_helper = Some(LeafSectionHelper::new_cm4(
-                                xs[i - 1],
-                                xs[i],
-                                g_prev,
-                                g_next,
-                                ys[i],
-                                eta,
-                                primitive,
-                                force_positive,
-                            ));
-                        }
-                    }
-
-                    if q_eff == 1.0 {
-                        SectionHelper::Single(quad_helper.expect("quadratic helper"))
-                    } else if q_eff == 0.0 {
-                        SectionHelper::Single(cm_helper.expect("convex-monotone helper"))
-                    } else {
-                        SectionHelper::Combo {
-                            quad: quad_helper.expect("quadratic helper"),
-                            conv_mono: cm_helper.expect("convex-monotone helper"),
-                            quadraticity: q_eff,
-                        }
-                    }
-                };
-
-                sections.push(section);
-                primitive += ys[i] * (xs[i] - xs[i - 1]);
-            }
-
-            let extrapolation = if constant_last_period {
-                let last_const = LeafSectionHelper::EverywhereConstant {
-                    value: ys[n - 1],
-                    prev_primitive: primitive,
-                    x_prev: xs[n - 2],
-                };
-                sections.push(SectionHelper::Single(last_const.clone()));
-                last_const
-            } else {
-                let x_last = xs[n - 1];
-                let val_last = sections
-                    .last()
-                    .expect("non-empty sections")
-                    .eval(T::from_f64(x_last));
-                LeafSectionHelper::EverywhereConstant {
-                    value: val_last,
-                    prev_primitive: primitive,
-                    x_prev: x_last,
-                }
-            };
-
+            let last = &sections[n - 2];
+            let extrapolation = if last.flat { ys[n - 1] } else { f[n - 1] };
             Ok(Self {
                 x: xs,
                 y: ys,
@@ -1005,51 +541,81 @@ impl<T: Real> ConvexMonotoneInterpolator<T> {
                 force_positive,
                 constant_last_period,
                 sections,
+                primitive,
                 extrapolation,
             })
         })
     }
 
-    /// Locate the section index matching `std::map::upper_bound(zv)` on keys `x[1..n]`.
     #[inline]
-    fn locate_section(&self, zv: f64) -> Option<usize> {
-        let n = self.x.len();
-        if zv >= self.x[n - 1] {
-            None
+    fn sample(&self, z: T, measure: Measure) -> T {
+        if !z.all_lanes_finite() || self.x.len() != self.primitive.len() {
+            return T::from_f64(f64::NAN);
+        }
+        let last = self.x.len() - 1;
+        if z.val() >= self.x[last] || last == 1 {
+            let i = if last == 1 && z.val() < self.x[last] {
+                0
+            } else {
+                last
+            };
+            return match measure {
+                Measure::Value => self.extrapolation,
+                Measure::Slope | Measure::Curvature => T::zero(),
+                Measure::Integral => self.primitive[i].extend(z, self.x[i], self.extrapolation),
+            };
+        }
+        // QuantLib searches the right endpoints with upper_bound.
+        let i = self.x[1..].partition_point(|&x| x <= z.val());
+        let (a, b) = (self.x[i], self.x[i + 1]);
+        let section = &self.sections[i];
+        if section.flat {
+            let rate = section.ends[0] * section.unit;
+            return match measure {
+                Measure::Value => rate,
+                Measure::Integral => self.primitive[i].extend(z, a, rate),
+                Measure::Slope | Measure::Curvature => T::zero(),
+            };
+        }
+        let side = usize::from(z.val() > a.midpoint(b));
+        let (start, end) = if side == 0 { (a, b) } else { (b, a) };
+        let width = end - start;
+        let unit = section.unit;
+        let result = if (1e-100..=1e100).contains(&width.abs())
+            && (unit == 1. || ((width * unit).is_normal() && (unit / width).is_normal()))
+            && (z.val() - start).is_finite()
+        {
+            let x = (z - start) / width;
+            let value = section.sample(x, side, measure);
+            match measure {
+                Measure::Value => value * unit,
+                Measure::Integral => value * (width * unit),
+                Measure::Slope => value * (unit / width),
+                Measure::Curvature => value * (unit / width / width),
+            }
         } else {
-            let idx = self.x[1..].partition_point(|&xk| xk <= zv);
-            Some(idx.min(self.sections.len() - 1))
+            section.scaled(z, start, end, side, measure)
+        };
+        if matches!(measure, Measure::Integral) {
+            self.primitive[i + side].plus(result)
+        } else {
+            result
         }
     }
 
+    #[inline]
     pub fn eval(&self, z: T) -> T {
-        if !z.all_lanes_finite() {
-            return T::from_f64(f64::NAN);
-        }
-        match self.locate_section(z.val()) {
-            Some(idx) => self.sections[idx].eval(z),
-            None => self.extrapolation.eval(z),
-        }
+        self.sample(z, Measure::Value)
     }
 
+    #[inline]
     pub fn primitive(&self, z: T) -> T {
-        if !z.all_lanes_finite() {
-            return T::from_f64(f64::NAN);
-        }
-        match self.locate_section(z.val()) {
-            Some(idx) => self.sections[idx].primitive(z),
-            None => self.extrapolation.primitive(z),
-        }
+        self.sample(z, Measure::Integral)
     }
 
+    #[inline]
     pub fn derivative(&self, z: T) -> T {
-        if !z.all_lanes_finite() {
-            return T::from_f64(f64::NAN);
-        }
-        match self.locate_section(z.val()) {
-            Some(idx) => self.sections[idx].derivative(z),
-            None => self.extrapolation.derivative(z),
-        }
+        self.sample(z, Measure::Slope)
     }
 }
 

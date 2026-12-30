@@ -24,7 +24,7 @@ fn forward_option_and_front_end_protection_match_single_name_cpp() {
         &cal,
         fol,
         start,
-        start,
+        start.add_days(1),
         cal.try_advance(start, Period::Days(3), fol, false).unwrap(),
         true,
         false,
@@ -43,8 +43,20 @@ fn forward_option_and_front_end_protection_match_single_name_cpp() {
     };
     let price = |opt| price_dated_cds_option(&cds, &opt, &discount, &credit);
     let ko = price(opt).unwrap();
-    assert!((ko.npv - 6945.356403153412).abs() < 1e-7);
+    // QuantLib 1.44.1 with the ISDA exercise + one calendar day step-in.
+    assert!((ko.npv - 6907.8958672557665).abs() < 1e-7);
+    assert!((ko.risky_annuity / 1.8793731816632349 - 1.).abs() < 2e-14);
     assert_eq!(ko.front_end_protection_npv, 0.);
+    let otm = price(DatedCdsOption {
+        notional: 1e308,
+        strike: 2.0,
+        volatility: 0.0,
+        ..opt
+    })
+    .unwrap();
+    assert_eq!(otm.npv, 0.0);
+    assert_eq!(otm.forward_spread, ko.forward_spread);
+    assert_eq!(otm.risky_annuity, ko.risky_annuity);
     let expired = price(DatedCdsOption {
         exercise: eval,
         ..opt
@@ -52,13 +64,27 @@ fn forward_option_and_front_end_protection_match_single_name_cpp() {
     .unwrap();
     assert_eq!(expired.npv, 0.);
     assert!(expired.forward_spread.is_none());
+    let mut invalid_credit = credit.clone();
+    invalid_credit.hazard_rates[0] = -0.02;
+    assert!(matches!(
+        price_dated_cds_option(
+            &cds,
+            &DatedCdsOption {
+                exercise: eval,
+                ..opt
+            },
+            &discount,
+            &invalid_credit
+        ),
+        Err(CreditError::InvalidInput)
+    ));
     let earlier = price(DatedCdsOption {
         exercise: start.add_days(-1),
         ..opt
     })
     .unwrap();
     assert!(ko.npv >= earlier.npv && ko.forward_spread == earlier.forward_spread);
-    // When exercise exceeds cds.start, forward protection begins strictly after exercise
+    // When exercise reaches cds.start, forward protection begins strictly after exercise
     // rather than counting pre-expiry protection inside the underlying CDS.
     let later = price(DatedCdsOption {
         exercise: start.add_days(1),
@@ -71,9 +97,9 @@ fn forward_option_and_front_end_protection_match_single_name_cpp() {
         ..opt
     })
     .unwrap();
-    assert!((nonko.npv - 14346.76672039713).abs() < 1e-7);
+    assert!((nonko.npv - 14309.306184499477).abs() < 1e-7);
     assert!((nonko.front_end_protection_npv - (nonko.npv - ko.npv)).abs() < 1e-11);
-    assert!((nonko.forward_spread.unwrap() - 0.01361404130364239).abs() < 2e-14);
+    assert!((nonko.forward_spread.unwrap() - 0.013592849943576787).abs() < 2e-14);
     assert!(
         price(DatedCdsOption {
             side: ProtectionSide::Seller,
@@ -134,7 +160,7 @@ fn dated_cds_option_zero_vol_rebate_parity_and_no_pre_expiry_double_counting() {
         &cal,
         fol,
         exercise,
-        exercise,
+        exercise.add_days(1),
         cal.try_advance(exercise, Period::Days(3), fol, false)
             .unwrap(),
         true,
@@ -289,6 +315,48 @@ fn ore_fixed_coupon_cds_swaption_parity_limits_and_ad() {
         false,
     )
     .unwrap();
+    // Feeding the exact forward from a flat credit curve back as the strike
+    // must recover the original hazard, including all of its derivatives.
+    {
+        type J = ql_ad::Jet1<ql_ad::Dual2<1>>;
+        let c = J::from_f64;
+        let h = J::variable(ql_ad::Dual2::variable(0.01, 0));
+        let z = IsdaDiscount::Flat(FlatForwardCurve::new(eval, c(0.03)));
+        let credit = SurvivalProbabilityCurve::try_new(eval, vec![6.], vec![h]).unwrap();
+        let k = price_dated_isda_cds(
+            &cds,
+            ProtectionSide::Buyer,
+            1.,
+            c(0.),
+            c(0.),
+            c(0.4),
+            &z,
+            &credit,
+        )
+        .unwrap()
+        .fair_spread
+        .unwrap();
+        let opt = DatedFixedCouponCdsOption {
+            exercise: start,
+            side: ProtectionSide::Buyer,
+            notional: 1.,
+            fixed_coupon: c(0.01),
+            strike_spread: k,
+            volatility: c(0.3),
+            recovery: c(0.4),
+            knocks_out: true,
+        };
+        let report = try_price_dated_fixed_coupon_cds_option(&cds, &opt, &z, &credit).unwrap();
+        for err in [
+            report.strike_implied_hazard - h,
+            report.adjusted_strike_spread - k,
+        ] {
+            assert!(err.v.val.abs() < 1e-14);
+            assert!(err.dv.val.abs() < 1e-12);
+            assert!(err.dv.d1[0].abs() < 1e-11);
+            assert!(err.dv.d2[0][0].abs() < 1e-10, "{err:?}");
+        }
+    }
     let discount = IsdaDiscount::Flat(FlatForwardCurve::new(eval, 0.03));
     let credit = SurvivalProbabilityCurve::new(eval, vec![2.0, 6.0], vec![0.025, 0.035]);
     let notional = 10_000_000.0;
@@ -543,8 +611,207 @@ fn ore_fixed_coupon_cds_swaption_parity_limits_and_ad() {
     );
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     let _ = guard.stop();
+}
 
-    // 3. GordyAsrfGranularitySpec::validate rejects non-finite AD derivative lanes.
+#[test]
+fn asrf_capital_separates_expected_loss_and_finite_pool_recovery_risk() {
+    use ql_ad::Dual2;
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let spec = GordyAsrfGranularitySpec {
+        default_probability: c(0.025),
+        loss_given_default: c(0.6),
+        asset_correlation: c(0.18),
+        confidence_level: c(0.999),
+        granularity_adjustment: c(0.025),
+        recovery_volatility: D::variable(0.12, 0),
+    };
+    // Differentiate the conditional variance expression in Gordy & Marrone (4)
+    // at the 99.9th percentile, including severity risk only in default.
+    let r = evaluate_gordy_asrf_granularity(&spec);
+    assert_eq!(r.expected_loss.val, 0.015);
+    assert!((r.unexpected_capital.val - 0.1270902596375942).abs() < 1e-15);
+    assert!((r.economic_capital.val - 0.15664386702381256).abs() < 1e-15);
+    assert!((r.economic_capital.d1[0] - 0.023056167422438233).abs() < 1e-15);
+    assert!((r.economic_capital.d2[0][0] - 0.1921347285203186).abs() < 1e-15);
+    assert!((r.tail_loss.val - r.economic_capital.val - r.expected_loss.val).abs() < 5e-17);
+
+    let deterministic = evaluate_gordy_asrf_granularity(&GordyAsrfGranularitySpec {
+        recovery_volatility: D::variable(0., 0),
+        ..spec
+    });
+    let irb = evaluate_vasicek_gordy_asrf_irb_capital_granularity_adjustment(
+        &VasicekGordyAsrfIrbGranularitySpec {
+            unconditional_pd: spec.default_probability,
+            downturn_lgd: spec.loss_given_default,
+            asset_correlation_rho: spec.asset_correlation,
+            confidence_level_alpha: spec.confidence_level,
+            effective_maturity_years_m: c(1.),
+            herfindahl_concentration_index_h: spec.granularity_adjustment,
+        },
+    );
+    assert_eq!(
+        deterministic.economic_capital.val,
+        irb.total_granularity_adjusted_capital.val
+    );
+    assert_eq!(deterministic.economic_capital.d1, [0.]);
+    assert_eq!(deterministic.economic_capital.d2, r.economic_capital.d2);
+    let granular = evaluate_gordy_asrf_granularity(&GordyAsrfGranularitySpec {
+        granularity_adjustment: c(0.),
+        ..spec
+    });
+    assert_eq!(
+        granular.economic_capital.into_parts(),
+        r.unexpected_capital.into_parts()
+    );
+}
+
+#[test]
+fn asrf_expansion_rejects_impossible_losses_and_restores_the_tape() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+    let spec = GordyAsrfGranularitySpec {
+        default_probability: 0.5,
+        loss_given_default: 0.65,
+        asset_correlation: 0.994,
+        confidence_level: 0.999,
+        granularity_adjustment: 0.015,
+        recovery_volatility: 1e-215,
+    };
+    // Φ(x)/φ(x) overflows here, but the weighted correction is finite.
+    let r = try_evaluate_gordy_asrf_granularity(&spec).unwrap();
+    assert!((r.economic_capital - 0.32503248363410014).abs() < 5e-16);
+    let active = GordyAsrfGranularitySpec {
+        default_probability: Dual::from_value(0.01),
+        loss_given_default: Dual::from_value(0.6),
+        asset_correlation: Dual::from_value(1f64.next_down()),
+        confidence_level: Dual::from_value(0.999),
+        granularity_adjustment: Dual::<1>::variable(0., 0),
+        recovery_volatility: Dual::from_value(0.12),
+    };
+    assert!(matches!(
+        try_evaluate_gordy_asrf_granularity(&active),
+        Err(TrancheError::Numerical)
+    ));
+
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(0.5));
+    let c = TapeVar::from_f64;
+    let concentrated = GordyAsrfGranularitySpec {
+        default_probability: x,
+        loss_given_default: c(0.45),
+        asset_correlation: c(0.95),
+        confidence_level: c(0.999),
+        granularity_adjustment: c(0.05),
+        recovery_volatility: c(0.1),
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        try_evaluate_gordy_asrf_granularity(&concentrated),
+        Err(TrancheError::InconsistentLoss)
+    ));
+    assert!(
+        evaluate_gordy_asrf_granularity(&concentrated)
+            .tail_loss
+            .val
+            .is_nan()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
+}
+
+#[test]
+fn asrf_capital_has_no_losses_without_default_or_severity() {
+    let base = GordyAsrfGranularitySpec {
+        default_probability: 0.025,
+        loss_given_default: 0.6,
+        asset_correlation: 0.18,
+        confidence_level: 0.999,
+        granularity_adjustment: 0.025,
+        recovery_volatility: 0.12,
+    };
+    for spec in [
+        GordyAsrfGranularitySpec {
+            default_probability: 0.,
+            ..base
+        },
+        GordyAsrfGranularitySpec {
+            loss_given_default: 0.,
+            recovery_volatility: 0.,
+            ..base
+        },
+    ] {
+        assert_eq!(spec.validate(), Ok(()));
+        let r = evaluate_gordy_asrf_granularity(&spec);
+        assert_eq!(
+            [
+                r.expected_loss,
+                r.unexpected_capital,
+                r.economic_capital,
+                r.tail_loss
+            ],
+            [0.; 4]
+        );
+    }
+    let certain = evaluate_gordy_asrf_granularity(&GordyAsrfGranularitySpec {
+        default_probability: 1.,
+        recovery_volatility: 0.,
+        ..base
+    });
+    assert_eq!([certain.economic_capital, certain.tail_loss], [0., 0.6]);
+    let independent = evaluate_gordy_asrf_granularity(&GordyAsrfGranularitySpec {
+        asset_correlation: 0.,
+        granularity_adjustment: 0.,
+        ..base
+    });
+    assert_eq!(
+        [independent.economic_capital, independent.tail_loss],
+        [0., 0.015]
+    );
+    for bad in [
+        GordyAsrfGranularitySpec {
+            granularity_adjustment: -0.02,
+            ..base
+        },
+        GordyAsrfGranularitySpec {
+            granularity_adjustment: 1.01,
+            ..base
+        },
+        GordyAsrfGranularitySpec {
+            confidence_level: 0.,
+            ..base
+        },
+        GordyAsrfGranularitySpec {
+            confidence_level: 1.,
+            ..base
+        },
+        GordyAsrfGranularitySpec {
+            asset_correlation: -0.1,
+            ..base
+        },
+        GordyAsrfGranularitySpec {
+            asset_correlation: 0.,
+            ..base
+        },
+        GordyAsrfGranularitySpec {
+            asset_correlation: 1.,
+            ..base
+        },
+        GordyAsrfGranularitySpec {
+            default_probability: 1.,
+            ..base
+        },
+        GordyAsrfGranularitySpec {
+            recovery_volatility: 0.5,
+            ..base
+        },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn capital_sensitivity_validates_domains_and_ad_seeds() {
+    use ql_ad::Dual;
     let bad_gordy = GordyAsrfGranularitySpec {
         default_probability: Dual::<1> {
             val: 0.02,
@@ -557,4 +824,165 @@ fn ore_fixed_coupon_cds_swaption_parity_limits_and_ad() {
         recovery_volatility: Dual::from_value(0.10),
     };
     assert!(bad_gordy.validate().is_err());
+    let c = Dual::from_value;
+    let good = GordyAsrfGranularitySpec {
+        default_probability: c(0.02),
+        ..bad_gordy
+    };
+    assert!(good.validate().is_ok());
+    for bad in [
+        GordyAsrfGranularitySpec {
+            default_probability: c(-0.02),
+            ..good
+        },
+        GordyAsrfGranularitySpec {
+            loss_given_default: c(1.1),
+            ..good
+        },
+        GordyAsrfGranularitySpec {
+            asset_correlation: c(1.01),
+            ..good
+        },
+        GordyAsrfGranularitySpec {
+            confidence_level: c(1.1),
+            ..good
+        },
+        GordyAsrfGranularitySpec {
+            recovery_volatility: c(-0.1),
+            ..good
+        },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn fixed_coupon_at_par_preserves_zero_and_tiny_strikes_before_rounding_the_upfront() {
+    let eval = Date::from_ymd(2026, 8, 17).unwrap();
+    let exercise = eval.add_days(184);
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let cds = DatedCdsBenchmark::standard(
+        exercise,
+        Period::Years(5),
+        cal,
+        DatedCdsQuote::ParSpread(0.),
+    )
+    .unwrap()
+    .cds;
+    let discount = IsdaDiscount::Flat(FlatForwardCurve::new(eval, 0.03));
+    let credit = SurvivalProbabilityCurve::new(eval, vec![6.], vec![0.]);
+    let price = |strike_spread, credit: &SurvivalProbabilityCurve| {
+        try_price_dated_fixed_coupon_cds_option(
+            &cds,
+            &DatedFixedCouponCdsOption {
+                exercise,
+                side: ProtectionSide::Seller,
+                notional: 1e9,
+                fixed_coupon: 0.01,
+                strike_spread,
+                volatility: 0.35,
+                recovery: 0.4,
+                knocks_out: true,
+            },
+            &discount,
+            credit,
+        )
+        .unwrap()
+    };
+    for strike in [0., 1e-100] {
+        let h = price(strike, &credit).strike_implied_hazard;
+        let matched = SurvivalProbabilityCurve::new(eval, vec![6.], vec![h]);
+        let v = price(strike, &matched);
+        assert_eq!(v.adjusted_strike_spread, strike);
+        if strike == 0. {
+            assert_eq!(v.npv, 0.);
+        }
+    }
+}
+
+#[test]
+fn exercise_cuts_off_front_end_protection_even_on_contractual_start() {
+    let date = Date::from_ymd(2025, 1, 3).unwrap();
+    let exercise = date.add_days(30);
+    let maturity = date.add_days(365);
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let fol = BusinessDayConvention::Following;
+    let schedule = ScheduleBuilder::new(date, maturity, Period::Years(1), cal.clone())
+        .convention(fol)
+        .termination_convention(BusinessDayConvention::Unadjusted)
+        .rule(DateGenerationRule::Forward)
+        .try_build()
+        .unwrap();
+    let discount = IsdaDiscount::Flat(FlatForwardCurve::new(date, 0.));
+    let curve = SurvivalProbabilityCurve::new(date, vec![2.], vec![0.1]);
+    let instrument = |step| {
+        DatedCds::try_new(
+            &schedule,
+            &cal,
+            fol,
+            date,
+            step,
+            exercise.add_days(3),
+            true,
+            false,
+        )
+        .unwrap()
+    };
+    let target = -600000. * (-0.1_f64).exp_m1();
+    let running = DatedCdsOption {
+        exercise,
+        side: ProtectionSide::Buyer,
+        notional: 1e6,
+        strike: 0.,
+        volatility: 0.2,
+        recovery: 0.4,
+        knocks_out: false,
+    };
+    let fixed = DatedFixedCouponCdsOption {
+        exercise,
+        side: ProtectionSide::Buyer,
+        notional: 1e6,
+        fixed_coupon: 0.,
+        strike_spread: 0.,
+        volatility: 0.2,
+        recovery: 0.4,
+        knocks_out: false,
+    };
+    for lag in [-1, 0, 1] {
+        let cds = instrument(exercise.add_days(lag));
+        let a = price_dated_cds_option(&cds, &running, &discount, &curve).unwrap();
+        let b = try_price_dated_fixed_coupon_cds_option(&cds, &fixed, &discount, &curve).unwrap();
+        assert!((a.npv - target).abs() < 1e-9, "{lag}: {a:?}");
+        assert_eq!(a.npv, b.npv);
+    }
+    // The final payment is adjusted from Saturday to Monday, but no
+    // credit protection remains to buy after the Saturday close.
+    let cds = instrument(exercise);
+    assert_eq!(cds.first_payment_date(), maturity.add_days(2));
+    for e in [maturity, maturity.add_days(1)] {
+        assert!(matches!(
+            price_dated_cds_option(
+                &cds,
+                &DatedCdsOption {
+                    exercise: e,
+                    ..running
+                },
+                &discount,
+                &curve
+            ),
+            Err(CreditError::InvalidInput)
+        ));
+        assert!(matches!(
+            try_price_dated_fixed_coupon_cds_option(
+                &cds,
+                &DatedFixedCouponCdsOption {
+                    exercise: e,
+                    ..fixed
+                },
+                &discount,
+                &curve
+            ),
+            Err(CreditError::InvalidInput)
+        ));
+    }
 }

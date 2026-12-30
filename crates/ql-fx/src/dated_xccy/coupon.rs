@@ -148,7 +148,8 @@ impl Coupon {
                     )
                     .into());
                 }
-                spread * c.signed_accrual_fraction(date)?.unwrap_or(0.0)
+                c.signed_accrual_fraction(date)?
+                    .map_or_else(T::zero, |fraction| spread * fraction)
             }
             Self::Ibor(c) => c.accrued_amount(date, m, 1.0, T::from_f64(gearing), spread)?,
             Self::Overnight(c) => c.accrued_amount(date, m, 1.0, T::from_f64(gearing), spread)?,
@@ -198,9 +199,19 @@ impl<T: Real> LegValue<'_, T> {
         fx: T,
     ) -> Result<Option<T>, DatedXccyError> {
         if self.inner.is_empty() {
-            return Ok(
-                (self.annuity.val() != 0.).then(|| -(self.base * fx + other) / (self.annuity * fx))
-            );
+            return Ok((self.annuity.val() != 0.).then(|| {
+                // Invert in native units if conversion loses the spread or annuity.
+                let base = self.base.val() * fx.val();
+                if (!(self.annuity.val() * fx.val()).is_normal()
+                    || (self.base.val() != 0. && !base.is_normal()))
+                    && (other.val() / fx.val()).is_finite()
+                {
+                    let native = ql_math::scaled_math::mul_ratio(other, T::one(), fx);
+                    -(self.base + native) / self.annuity
+                } else {
+                    -(self.base * fx + other) / (self.annuity * fx)
+                }
+            }));
         }
         let offset = self.base + other / fx;
         // Every daily gross product is positive: a leg cannot compensate an
@@ -240,14 +251,13 @@ impl<T: Real> LegValue<'_, T> {
             }
             let step = r.val / slope;
             if step.abs() <= 8. * f64::EPSILON * (1. + x.abs()) {
-                // At the solution the fixed-slope Newton map has zero derivative in x.
-                // Two jet iterations recover first and second implicit market derivatives,
-                // without differentiating through scalar root-search branches.
-                let mut s = T::from_f64(x);
-                for _ in 0..2 {
-                    s -= (self.inner_value(m, s, |w| w)? + offset) / slope;
-                }
-                return Ok(Some(s));
+                return ql_ad::try_ift_lift_1d_fallible(
+                    x,
+                    slope,
+                    |s| Ok(self.inner_value(m, s, |w| w)? + offset),
+                    |_| DatedXccyError::FairSpread,
+                )
+                .map(Some);
             }
             let mut next = None;
             let mut delta = step;

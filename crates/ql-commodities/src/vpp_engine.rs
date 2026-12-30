@@ -9,15 +9,17 @@
 //!   or Longstaff–Schwartz regression Monte Carlo.
 
 use nalgebra::{DMatrix, DVector};
-use ql_curves::YieldTermStructure;
+
+use ql_math::sample_moments::AntitheticMean;
 
 use crate::CommodityError;
 use crate::fd_ext_ou_jump::{
-    FdSchemeConfig, FdmSpatialOp, Stencil1D, Tridiag1D, apply_fiber_1d, apply_fiber_1d_integro,
-    build_exp_jump_1d_mesher, build_ou_1d_mesher, build_spike_integro_matrix, eval_shape_schedule,
-    interpolate_3d_cubic, match_exercise_time, rollback_slices, solve_fiber_tridiag,
+    Discount, FdSchemeConfig, PowerGrid, check_fd_grid, check_spot_moment, eval_shape_schedule,
+    match_exercise_time, rollback_slices, validate_shape,
 };
-use crate::power_spike_processes::{ExtendedOuParams, KlugeExtOuParams};
+use crate::power_spike_processes::{KlugeExtOuParams, check_power_workspace, finite};
+
+const HOUR: f64 = 1.0 / (365.0 * 24.0);
 
 /// Thermal Virtual Power Plant (`VanillaVPPOption`) contract and physical operating constraints.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +43,8 @@ pub struct VppSpec {
     /// Thermal efficiency multiplier (`> 0`, default `1.0`; effective heat rate = `heat_rate / efficiency`).
     pub efficiency: f64,
     /// Optional maximum output change (MW/hour) between consecutive running hours.
+    /// A binding limit requires startup at minimum output and shutdown from minimum output.
+    /// For an initially running plant the unspecified initial output is optimized.
     pub max_ramp_rate: Option<f64>,
     /// Optional cap on total number of startups over the contract horizon (`QuantLib::nStarts`).
     pub max_starts: Option<usize>,
@@ -119,7 +123,10 @@ impl VppSpec {
                 "VppSpec numeric fields must be finite".into(),
             ));
         }
-        if self.heat_rate <= 0.0 || self.efficiency <= 0.0 {
+        if self.heat_rate <= 0.0
+            || self.efficiency <= 0.0
+            || !self.effective_heat_rate().is_finite()
+        {
             return Err(CommodityError::InvalidInput(
                 "VppSpec heat_rate and efficiency must be strictly positive".into(),
             ));
@@ -177,6 +184,16 @@ enum VppAction {
     },
 }
 
+impl VppAction {
+    fn next(self) -> usize {
+        match self {
+            Self::StayOff { next_state }
+            | Self::ShutDown { next_state }
+            | Self::Run { next_state, .. } => next_state,
+        }
+    }
+}
+
 /// Prebuilt discrete operational state machine for [`VppSpec`], generalizing
 /// `QuantLib::FdmVPPStartLimitStepCondition` to optional ramp limits and initial states.
 #[derive(Clone, Debug)]
@@ -196,30 +213,36 @@ struct VppStateMachine {
 }
 
 impl VppStateMachine {
-    fn build(spec: &VppSpec) -> Self {
+    fn build(spec: &VppSpec, hours: usize) -> Result<Self, CommodityError> {
         let eff_heat_rate = spec.effective_heat_rate();
-        let ramp_constrained = spec
-            .max_ramp_rate
-            .is_some_and(|r| r < (spec.p_max - spec.p_min) - 1e-12);
-
-        let power_levels: Vec<f64> = if let Some(ramp) = spec.max_ramp_rate
-            && ramp_constrained
-        {
-            let span = spec.p_max - spec.p_min;
-            let steps = ((span / ramp).ceil() as usize).clamp(1, 32);
-            (0..=steps)
-                .map(|k| spec.p_min + span * (k as f64) / (steps as f64))
-                .collect()
-        } else {
-            vec![spec.p_min, spec.p_max]
-        };
-
+        let span = spec.p_max - spec.p_min;
+        let ramp = spec.max_ramp_rate.filter(|&r| r < span);
+        // Vertex outputs of the linear dispatch problem are reached from
+        // either endpoint in at most one full ramp per operating hour.
+        let mut power_levels = vec![spec.p_min, spec.p_max];
+        if let Some(r) = ramp {
+            let count = hours.min((span / r).floor() as usize);
+            check_power_workspace(count.saturating_mul(size_of::<[f64; 2]>()))?;
+            for k in 1..=count {
+                let step = k as f64 * r;
+                if step < span {
+                    power_levels.push(spec.p_min + step);
+                    power_levels.push(spec.p_max - step);
+                }
+            }
+            power_levels.sort_unstable_by(f64::total_cmp);
+            power_levels.dedup();
+        }
         let n_levels = power_levels.len();
         let t_up = spec.t_min_up;
         let t_down = spec.t_min_down;
-        let n_base = n_levels * t_up + t_down;
-        let starts_blocks = spec.max_starts.map_or(1, |ms| ms + 1);
-        let n_states = n_base * starts_blocks;
+        let n_base = n_levels.saturating_mul(t_up).saturating_add(t_down);
+        let starts_blocks = spec.max_starts.map_or(1, |ms| ms.saturating_add(1));
+        let n_states = n_base.saturating_mul(starts_blocks);
+        // At most six neighboring outputs (two shifted ramp grids), plus shutdown.
+        let size =
+            size_of::<Vec<VppAction>>() + size_of::<(bool, usize)>() + size_of::<[VppAction; 8]>();
+        check_power_workspace(n_states.saturating_mul(size))?;
 
         let mut transitions = vec![Vec::new(); n_states];
         let mut state_labels = vec![(false, 1usize); n_states];
@@ -231,22 +254,25 @@ impl VppStateMachine {
                 for u in 0..t_up {
                     let s_idx = block_off + l * t_up + u;
                     state_labels[s_idx] = (true, u + 1);
-                    let mut acts = Vec::with_capacity(n_levels + 1);
-                    // Shutdown allowed once u + 1 >= t_up (i.e. u == t_up - 1), and if ramp_constrained from l == 0
-                    if u == t_up - 1 && (!ramp_constrained || l == 0) {
+                    let mut acts = Vec::new();
+                    if u == t_up - 1 && (ramp.is_none() || l == 0) {
                         let next_off_0 = block_off + n_levels * t_up;
                         acts.push(VppAction::ShutDown {
                             next_state: next_off_0,
                         });
                     }
                     let u_next = (u + 1).min(t_up - 1);
-                    for l_next in 0..n_levels {
-                        if let Some(ramp) = spec.max_ramp_rate
-                            && ramp_constrained
-                            && (power_levels[l_next] - power_levels[l]).abs() > ramp + 1e-9
-                        {
-                            continue;
-                        }
+                    let levels = if let Some(r) = ramp {
+                        let p = power_levels[l];
+                        // Roundoff in a difference of two independently constructed levels.
+                        let tol = (p.max(r) * f64::EPSILON * 4.).min(0.25 * r);
+                        let lo = power_levels.partition_point(|&other| p - other > r + tol);
+                        let hi = power_levels.partition_point(|&other| other - p <= r + tol);
+                        lo..hi
+                    } else {
+                        0..n_levels
+                    };
+                    for l_next in levels {
                         acts.push(VppAction::Run {
                             level_idx: l_next,
                             is_startup: false,
@@ -270,10 +296,7 @@ impl VppStateMachine {
                 if can_start {
                     let next_block = if spec.max_starts.is_some() { b - 1 } else { 0 };
                     let next_block_off = next_block * n_base;
-                    for l_next in 0..n_levels {
-                        if ramp_constrained && l_next > 0 {
-                            continue;
-                        }
+                    for l_next in 0..if ramp.is_some() { 1 } else { n_levels } {
                         acts.push(VppAction::Run {
                             level_idx: l_next,
                             is_startup: true,
@@ -285,7 +308,7 @@ impl VppStateMachine {
             }
         }
 
-        Self {
+        Ok(Self {
             eff_heat_rate,
             carbon_price: spec.carbon_price,
             start_up_fuel: spec.start_up_fuel,
@@ -298,7 +321,7 @@ impl VppStateMachine {
             n_states,
             transitions,
             state_labels,
-        }
+        })
     }
 
     #[inline]
@@ -327,6 +350,7 @@ impl VppStateMachine {
         &self,
         power_price: f64,
         gas_price: f64,
+        df: f64,
         cont: &[f64],
         out: &mut [f64],
         best_actions: Option<&mut [VppAction]>,
@@ -336,12 +360,12 @@ impl VppStateMachine {
             let mut best_val = f64::NEG_INFINITY;
             let mut best_act = self.transitions[s][0];
             for &act in &self.transitions[s] {
-                let next_s = match act {
-                    VppAction::StayOff { next_state }
-                    | VppAction::ShutDown { next_state }
-                    | VppAction::Run { next_state, .. } => next_state,
-                };
-                let cand = self.action_cashflow(act, power_price, gas_price) + cont[next_s];
+                let next_s = act.next();
+                let cand = df * self.action_cashflow(act, power_price, gas_price) + cont[next_s];
+                if !cand.is_finite() {
+                    best_val = f64::NAN;
+                    break;
+                }
                 if cand > best_val {
                     best_val = cand;
                     best_act = act;
@@ -381,7 +405,6 @@ impl VppStateMachine {
             }
             Some((true, hrs)) => {
                 let u = hrs.clamp(1, self.t_min_up) - 1;
-                // Choose level 0 (`p_min`) when ramp-constrained, or max across levels (identical when unconstrained).
                 let idx = top_block_off + u;
                 let mut best_idx = idx;
                 let mut best_val = state_values[idx];
@@ -421,15 +444,12 @@ pub struct VppIntrinsicResult {
     pub running_hours: usize,
 }
 
-/// Exact backward dynamic programming VPP intrinsic valuation (`QuantLib::DynProgVPPIntrinsicValueEngine`)
-/// across hourly forward curves `(power_fwd[t], gas_fwd[t])`, with continuous `discount_rate`
-/// (`dt = 1 / 8760` per hour; set `discount_rate = 0.0` for undiscounted QuantLib intrinsic value).
-pub fn price_vpp_intrinsic_dp(
+fn build_machine(
     spec: &VppSpec,
     power_fwd: &[f64],
     gas_fwd: &[f64],
     discount_rate: f64,
-) -> Result<VppIntrinsicResult, CommodityError> {
+) -> Result<VppStateMachine, CommodityError> {
     spec.validate()?;
     if power_fwd.is_empty()
         || power_fwd.len() != gas_fwd.len()
@@ -442,32 +462,64 @@ pub fn price_vpp_intrinsic_dp(
         ));
     }
 
-    let n_hours = power_fwd.len();
-    let machine = VppStateMachine::build(spec);
-    let n_states = machine.n_states;
-    let dt_hour = 1.0 / (365.0 * 24.0);
-    let step_df = (-discount_rate * dt_hour).exp();
+    VppStateMachine::build(spec, power_fwd.len())
+}
 
-    let mut cont = vec![0.0; n_states];
-    let mut cur = vec![0.0; n_states];
-    let default_act = VppAction::StayOff { next_state: 0 };
-    let mut policy = vec![vec![default_act; n_states]; n_hours];
-
-    for t in (0..n_hours).rev() {
+fn intrinsic_values(
+    machine: &VppStateMachine,
+    power_fwd: &[f64],
+    gas_fwd: &[f64],
+    discount_rate: f64,
+    times: Option<&[f64]>,
+    mut policy: Option<&mut [Vec<VppAction>]>,
+) -> Result<Vec<f64>, CommodityError> {
+    let mut cont = vec![0.0; machine.n_states];
+    let mut cur = vec![0.0; machine.n_states];
+    for t in (0..power_fwd.len()).rev() {
         machine.bellman_step(
             power_fwd[t],
             gas_fwd[t],
+            1.,
             &cont,
             &mut cur,
-            Some(&mut policy[t]),
+            policy.as_mut().map(|p| p[t].as_mut_slice()),
         );
-        if discount_rate != 0.0 {
-            for v in &mut cur {
-                *v *= step_df;
-            }
+        let dt = times.map_or(HOUR, |ts| if t == 0 { ts[0] } else { ts[t] - ts[t - 1] });
+        let step_df = (-discount_rate * dt).exp();
+        for v in &mut cur {
+            *v = finite(*v * step_df)?;
         }
         std::mem::swap(&mut cont, &mut cur);
     }
+    Ok(cont)
+}
+
+/// Exact backward dynamic programming VPP intrinsic valuation (`QuantLib::DynProgVPPIntrinsicValueEngine`)
+/// across hourly forward curves `(power_fwd[t], gas_fwd[t])`, with continuous `discount_rate`
+/// (`dt = 1 / 8760` per hour; set `discount_rate = 0.0` for undiscounted QuantLib intrinsic value).
+pub fn price_vpp_intrinsic_dp(
+    spec: &VppSpec,
+    power_fwd: &[f64],
+    gas_fwd: &[f64],
+    discount_rate: f64,
+) -> Result<VppIntrinsicResult, CommodityError> {
+    let n_hours = power_fwd.len();
+    let machine = build_machine(spec, power_fwd, gas_fwd, discount_rate)?;
+    let policy_row = machine
+        .n_states
+        .saturating_mul(size_of::<VppAction>())
+        .saturating_add(size_of::<Vec<VppAction>>());
+    check_power_workspace(n_hours.saturating_mul(policy_row))?;
+    let default_act = VppAction::StayOff { next_state: 0 };
+    let mut policy = vec![vec![default_act; machine.n_states]; n_hours];
+    let cont = intrinsic_values(
+        &machine,
+        power_fwd,
+        gas_fwd,
+        discount_rate,
+        None,
+        Some(&mut policy),
+    )?;
 
     let (max_state_value, _) = machine.extract_initial_value(&cont, None);
     let (value, start_idx) = machine.extract_initial_value(&cont, spec.initial_state);
@@ -485,25 +537,21 @@ pub fn price_vpp_intrinsic_dp(
         let cf = machine.action_cashflow(act, power_fwd[t], gas_fwd[t]);
         hourly_cashflows.push(cf);
         expected_cashflow += cf;
-        match act {
-            VppAction::StayOff { next_state } | VppAction::ShutDown { next_state } => {
-                dispatch_mw.push(0.0);
-                s = next_state;
-            }
-            VppAction::Run {
-                level_idx,
-                is_startup,
-                next_state,
-            } => {
-                dispatch_mw.push(machine.power_levels[level_idx]);
-                running_hours += 1;
-                if is_startup {
-                    n_starts_used += 1;
-                }
-                s = next_state;
-            }
+        if let VppAction::Run {
+            level_idx,
+            is_startup,
+            ..
+        } = act
+        {
+            dispatch_mw.push(machine.power_levels[level_idx]);
+            running_hours += 1;
+            n_starts_used += usize::from(is_startup);
+        } else {
+            dispatch_mw.push(0.);
         }
+        s = act.next();
     }
+    finite(expected_cashflow)?;
 
     Ok(VppIntrinsicResult {
         value,
@@ -530,7 +578,10 @@ pub enum VppStochasticMethod {
         g_grid: usize,
         scheme: FdSchemeConfig,
     },
-    /// Longstaff–Schwartz regression Monte Carlo across `(X_t, Y_t, U_t)` operational states.
+    /// Uses at least 32 calibration paths and 64 pricing paths.
+    /// Longstaff–Schwartz regression on power, gas, the conditional next
+    /// power forward and spark-spread powers. Only calibration paths set
+    /// the basis scales.
     RegressionMc {
         n_calibration_paths: usize,
         n_pricing_paths: usize,
@@ -572,195 +623,52 @@ pub struct VppStochasticResult {
     pub total_value: f64,
     /// Deterministic intrinsic value on the same forward curves and [`VppSpec`].
     pub intrinsic_value: f64,
-    /// Extrinsic optionality value `total_value - intrinsic_value` (`>= 0`).
+    /// `total_value - intrinsic_value`. This may be negative if custom
+    /// shapes imply different forwards from those used for intrinsic value.
     pub extrinsic_value: f64,
     /// Value at `(X_0, Y_0, U_0)` for every discrete operational state at `t = 0`.
     pub state_values_at_t0: Vec<f64>,
 }
 
-/// 3D spatial PIDE + cross-derivative operator on `(X, Y, G)` (`QuantLib::FdmKlugeExtOUOp`).
-pub(crate) struct KlugeExtOu3dOp<'a> {
-    nx: usize,
-    ny: usize,
-    ng: usize,
-    x_loc: Vec<f64>,
-    g_loc: Vec<f64>,
-    x_stencil: Stencil1D,
-    g_stencil: Stencil1D,
-    ou_x: ExtendedOuParams,
-    ou_g: ExtendedOuParams,
-    discount_rate: f64,
-    yield_curve: Option<&'a dyn YieldTermStructure<f64>>,
-    corr_coeff: f64,
-    op_x: Tridiag1D,
-    op_y: Tridiag1D,
-    op_g: Tridiag1D,
-    integro_y: Vec<f64>,
-    has_jumps: bool,
+// Scale each column on calibration paths only. The linear spark spread
+// already lies in the span of power and fuel.
+#[derive(Clone, Copy, Default)]
+struct RegressionScale {
+    center: [f64; 4],
+    radius: [f64; 4],
 }
 
-impl<'a> KlugeExtOu3dOp<'a> {
-    pub(crate) fn new(
-        x_loc: Vec<f64>,
-        y_loc: &[f64],
-        g_loc: Vec<f64>,
-        model: &KlugeExtOuParams,
-        discount_rate: f64,
-    ) -> Self {
-        Self::with_curve(x_loc, y_loc, g_loc, model, discount_rate, None)
-    }
-
-    pub(crate) fn with_curve(
-        x_loc: Vec<f64>,
-        y_loc: &[f64],
-        g_loc: Vec<f64>,
-        model: &KlugeExtOuParams,
-        discount_rate: f64,
-        yield_curve: Option<&'a dyn YieldTermStructure<f64>>,
-    ) -> Self {
-        let nx = x_loc.len();
-        let ny = y_loc.len();
-        let ng = g_loc.len();
-        let x_stencil = Stencil1D::from_locations(&x_loc);
-        let y_stencil = Stencil1D::from_locations(y_loc);
-        let g_stencil = Stencil1D::from_locations(&g_loc);
-        let ou_x = model.power.ou_params();
-        let ou_g = model.gas;
-
-        // Note: discount_rate `-r * V` sits exclusively on direction 0 (`op_x`), matching `FdmKlugeExtOUOp`.
-        let op_x = Tridiag1D::from_ou(&x_loc, &x_stencil, &ou_x, 0.0, discount_rate);
-        let op_y = Tridiag1D::from_spike_decay(y_loc, &y_stencil, model.power.beta);
-        let op_g = Tridiag1D::from_ou(&g_loc, &g_stencil, &ou_g, 0.0, 0.0);
-        let integro_y =
-            build_spike_integro_matrix(y_loc, model.power.jump_intensity, model.power.eta, 16);
-        let corr_coeff = model.rho * model.power.sigma * model.gas.sigma;
-
-        Self {
-            nx,
-            ny,
-            ng,
-            x_loc,
-            g_loc,
-            x_stencil,
-            g_stencil,
-            ou_x,
-            ou_g,
-            discount_rate,
-            yield_curve,
-            corr_coeff,
-            op_x,
-            op_y,
-            op_g,
-            integro_y,
-            has_jumps: model.power.jump_intensity > 0.0,
-        }
-    }
-
-    /// Applies `corr_coeff * (D_x^(1) \otimes D_g^(1)) u` and adds into `out`.
-    fn add_mixed_correlation(&self, u: &[f64], out: &mut [f64]) {
-        if self.corr_coeff == 0.0 {
-            return;
-        }
-        let nx = self.nx;
-        let ny = self.ny;
-        let ng = self.ng;
-        let slab = nx * ny;
-        let mut du_dx = vec![0.0; nx * ng];
-
-        for iy in 0..ny {
-            // 1. First derivative along X for each ig
-            for ig in 0..ng {
-                let base = iy * nx + ig * slab;
-                let row_u = &u[base..base + nx];
-                let dst = &mut du_dx[ig * nx..(ig + 1) * nx];
-                dst[0] = self.x_stencil.dx_diag[0] * row_u[0] + self.x_stencil.dx_up[0] * row_u[1];
-                for ix in 1..nx - 1 {
-                    dst[ix] = self.x_stencil.dx_low[ix] * row_u[ix - 1]
-                        + self.x_stencil.dx_diag[ix] * row_u[ix]
-                        + self.x_stencil.dx_up[ix] * row_u[ix + 1];
-                }
-                dst[nx - 1] = self.x_stencil.dx_low[nx - 1] * row_u[nx - 2]
-                    + self.x_stencil.dx_diag[nx - 1] * row_u[nx - 1];
-            }
-            // 2. First derivative along G scaled by corr_coeff
-            let c = self.corr_coeff;
-            for ix in 0..nx {
-                out[iy * nx + ix] += c
-                    * (self.g_stencil.dx_diag[0] * du_dx[ix]
-                        + self.g_stencil.dx_up[0] * du_dx[nx + ix]);
-                for ig in 1..ng - 1 {
-                    let dg = self.g_stencil.dx_low[ig] * du_dx[(ig - 1) * nx + ix]
-                        + self.g_stencil.dx_diag[ig] * du_dx[ig * nx + ix]
-                        + self.g_stencil.dx_up[ig] * du_dx[(ig + 1) * nx + ix];
-                    out[ig * slab + iy * nx + ix] += c * dg;
-                }
-                let last = ng - 1;
-                let dg_last = self.g_stencil.dx_low[last] * du_dx[(last - 1) * nx + ix]
-                    + self.g_stencil.dx_diag[last] * du_dx[last * nx + ix];
-                out[last * slab + iy * nx + ix] += c * dg_last;
+impl RegressionScale {
+    fn fit(rows: impl Iterator<Item = [f64; 4]>) -> Result<Self, CommodityError> {
+        let mut lo = [f64::INFINITY; 4];
+        let mut hi = [f64::NEG_INFINITY; 4];
+        for row in rows {
+            for i in 0..4 {
+                let x = finite(row[i])?;
+                lo[i] = lo[i].min(x);
+                hi[i] = hi[i].max(x);
             }
         }
-    }
-}
-
-impl FdmSpatialOp for KlugeExtOu3dOp<'_> {
-    fn num_directions(&self) -> usize {
-        3
+        let center = std::array::from_fn(|i| lo[i].midpoint(hi[i]));
+        let radius = std::array::from_fn(|i| (hi[i] - center[i]).max(center[i] - lo[i]));
+        Ok(Self { center, radius })
     }
 
-    fn set_time(&mut self, t1: f64, t2: f64) {
-        let t_mid = 0.5 * (t1 + t2);
-        let r = if let Some(crv) = self.yield_curve {
-            let lo = t1.min(t2).max(0.0);
-            let hi = t1.max(t2).max(lo);
-            if hi - lo > 1e-12 {
-                let df_lo = if lo == 0.0 {
-                    1.0
-                } else {
-                    crv.discount_factor(lo)
-                };
-                let df_hi = crv.discount_factor(hi);
-                (df_lo / df_hi).ln() / (hi - lo)
-            } else {
-                crv.instantaneous_forward(t_mid)
+    fn fill(self, row: [f64; 4], out: &mut [f64]) -> Result<(), CommodityError> {
+        let mut scaled = [0.; 4];
+        for i in 0..4 {
+            if self.radius[i] > 0. {
+                scaled[i] = finite((row[i] - self.center[i]) / self.radius[i])?;
             }
-        } else {
-            self.discount_rate
-        };
-        self.op_x = Tridiag1D::from_ou(&self.x_loc, &self.x_stencil, &self.ou_x, t_mid, r);
-        self.op_g = Tridiag1D::from_ou(&self.g_loc, &self.g_stencil, &self.ou_g, t_mid, 0.0);
-    }
-
-    fn apply(&self, u: &[f64], out: &mut [f64]) {
-        apply_fiber_1d(&self.op_x, 1, u, out, false);
-        apply_fiber_1d_integro(
-            &self.op_y,
-            self.has_jumps.then_some(self.integro_y.as_slice()),
-            self.nx,
-            u,
-            out,
-            true,
-        );
-        apply_fiber_1d(&self.op_g, self.nx * self.ny, u, out, true);
-        self.add_mixed_correlation(u, out);
-    }
-
-    fn apply_direction(&self, dir: usize, u: &[f64], out: &mut [f64]) {
-        match dir {
-            0 => apply_fiber_1d(&self.op_x, 1, u, out, false),
-            1 => apply_fiber_1d(&self.op_y, self.nx, u, out, false),
-            2 => apply_fiber_1d(&self.op_g, self.nx * self.ny, u, out, false),
-            _ => out.fill(0.0),
         }
-    }
-
-    fn solve_splitting(&self, dir: usize, rhs: &[f64], a: f64, out: &mut [f64]) {
-        match dir {
-            0 => solve_fiber_tridiag(&self.op_x, a, 1, rhs, out),
-            1 => solve_fiber_tridiag(&self.op_y, a, self.nx, rhs, out),
-            2 => solve_fiber_tridiag(&self.op_g, a, self.nx * self.ny, rhs, out),
-            _ => out.copy_from_slice(rhs),
+        let [power, gas, future, spark] = scaled;
+        out[..4].copy_from_slice(&[1., power, gas, future]);
+        let mut term = spark;
+        for elem in &mut out[4..] {
+            term = finite(term * spark)?;
+            *elem = term;
         }
+        Ok(())
     }
 }
 
@@ -774,41 +682,38 @@ fn price_vpp_kluge_lsmc(
     discount_rate: f64,
     n_cal: usize,
     n_val: usize,
-    poly_order: usize,
+    n_basis: usize,
     seed: u64,
 ) -> Result<Vec<f64>, CommodityError> {
     let n_hours = ex_times.len();
     let n_states = machine.n_states;
-    let cal_paths = model.simulate_paths(ex_times, p_shapes, g_shapes, n_cal.max(32), seed)?;
+    let cal_paths = model.simulate_paths(ex_times, p_shapes, g_shapes, n_cal, seed)?;
     let n_c = cal_paths.spot_paths.len();
 
-    let eval_basis = |p_spot: f64, g_spot: f64, spark: f64, order: usize, out: &mut [f64]| {
-        out[0] = 1.0;
-        let mut idx = 1usize;
-        if idx < out.len() {
-            out[idx] = spark;
-            idx += 1;
-        }
-        if idx < out.len() {
-            out[idx] = p_spot;
-            idx += 1;
-        }
-        if idx < out.len() {
-            out[idx] = g_spot;
-            idx += 1;
-        }
-        let mut sp_pow = spark;
-        for _ in 2..=order {
-            if idx >= out.len() {
-                break;
-            }
-            sp_pow *= spark;
-            out[idx] = sp_pow;
-            idx += 1;
-        }
+    // Current power alone does not distinguish a decaying spike from
+    // persistent OU moves. The conditional next power price separates
+    // them. Date-only multipliers vanish under calibration scaling.
+    let ou = model.power.ou_params();
+    let projection: Vec<_> = ex_times
+        .windows(2)
+        .map(|w| {
+            let dt = w[1] - w[0];
+            let x = ou.expectation(0., ou.u0, w[0]);
+            let y = model.power.y0 * (-model.power.beta * w[0]).exp();
+            [
+                x,
+                y,
+                (-model.power.alpha * dt).exp(),
+                (-model.power.beta * dt).exp(),
+            ]
+        })
+        .collect();
+    let row = |t: usize, [p, g]: [f64; 2], [x, y, _]: [f64; 3]| {
+        let [mx, my, a, b] = projection[t];
+        let future = ((x - mx) * a + (y - my) * b).exp();
+        [p, g, future, p - machine.eff_heat_rate * g]
     };
-    let n_basis = 4 + poly_order.saturating_sub(1);
-
+    let mut scales = vec![RegressionScale::default(); n_hours];
     // Backward LSMC calibration pass
     let mut path_values = vec![vec![0.0; n_states]; n_c];
     let mut coeffs = vec![vec![vec![0.0; n_basis]; n_states]; n_hours];
@@ -822,11 +727,11 @@ fn price_vpp_kluge_lsmc(
             1.0
         };
         if t + 1 < n_hours {
+            let basis = |j: usize| row(t, cal_paths.spot_paths[j][t], cal_paths.factor_paths[j][t]);
+            scales[t] = RegressionScale::fit((0..n_c).map(basis))?;
             let mut design = DMatrix::<f64>::zeros(n_c, n_basis);
             for j in 0..n_c {
-                let [p_s, g_s] = cal_paths.spot_paths[j][t];
-                let spark = p_s - machine.eff_heat_rate * g_s;
-                eval_basis(p_s, g_s, spark, poly_order, &mut basis_row);
+                scales[t].fill(basis(j), &mut basis_row)?;
                 for b in 0..n_basis {
                     design[(j, b)] = basis_row[b];
                 }
@@ -834,40 +739,42 @@ fn price_vpp_kluge_lsmc(
             let svd = design.clone().svd(true, true);
             for k in 0..n_states {
                 let rhs = DVector::from_fn(n_c, |j, _| path_values[j][k] * df_next);
-                if let Ok(beta) = svd.solve(&rhs, 1e-10) {
-                    for b in 0..n_basis {
-                        coeffs[t][k][b] = beta[b];
-                    }
-                    let fitted = &design * beta;
-                    for j in 0..n_c {
-                        path_values[j][k] = fitted[j];
-                    }
+                let beta = svd
+                    .solve(&rhs, 1e-10)
+                    .map_err(|why| CommodityError::InvalidInput(why.into()))?;
+                coeffs[t][k].copy_from_slice(beta.as_slice());
+                let fitted = &design * beta;
+                for j in 0..n_c {
+                    path_values[j][k] = finite(fitted[j])?;
                 }
             }
         }
         for j in 0..n_c {
             let [p_s, g_s] = cal_paths.spot_paths[j][t];
-            machine.bellman_step(p_s, g_s, &path_values[j], &mut next_state_buf, None);
+            machine.bellman_step(p_s, g_s, 1., &path_values[j], &mut next_state_buf, None);
             path_values[j].copy_from_slice(&next_state_buf);
         }
     }
 
+    drop(cal_paths);
+    drop(path_values);
     // Out-of-sample valuation pass using learned continuation policies
     let val_paths = model.simulate_paths(
         ex_times,
         p_shapes,
         g_shapes,
-        n_val.max(64),
+        n_val,
         seed.wrapping_add(0x7F4A_7C15_9E37_79B9),
     )?;
-    let n_v = val_paths.spot_paths.len();
     let df0 = (-discount_rate * ex_times[0].max(0.0)).exp();
-    let mut sum_states = vec![0.0; n_states];
+    let mut sum_states = (0..n_states)
+        .map(|_| AntitheticMean::new(false))
+        .collect::<Vec<_>>();
     let mut cont_hat = vec![0.0; n_states];
     let mut actions = vec![VppAction::StayOff { next_state: 0 }; n_states];
     let mut dummy_out = vec![0.0; n_states];
 
-    for spot_path in val_paths.spot_paths.iter().take(n_v) {
+    for (spot_path, factors) in val_paths.spot_paths.iter().zip(&val_paths.factor_paths) {
         let mut realized = vec![0.0; n_states];
         let mut next_realized = vec![0.0; n_states];
         for t in (0..n_hours).rev() {
@@ -880,9 +787,8 @@ fn price_vpp_kluge_lsmc(
                 *v *= df_step;
             }
             let [p_s, g_s] = spot_path[t];
-            let spark = p_s - machine.eff_heat_rate * g_s;
             if t + 1 < n_hours {
-                eval_basis(p_s, g_s, spark, poly_order, &mut basis_row);
+                scales[t].fill(row(t, [p_s, g_s], factors[t]), &mut basis_row)?;
                 for k in 0..n_states {
                     cont_hat[k] = coeffs[t][k]
                         .iter()
@@ -893,36 +799,36 @@ fn price_vpp_kluge_lsmc(
             } else {
                 cont_hat.fill(0.0);
             }
-            machine.bellman_step(p_s, g_s, &cont_hat, &mut dummy_out, Some(&mut actions));
+            machine.bellman_step(p_s, g_s, 1., &cont_hat, &mut dummy_out, Some(&mut actions));
             for s in 0..n_states {
+                finite(dummy_out[s])?;
                 let act = actions[s];
-                let next_s = match act {
-                    VppAction::StayOff { next_state }
-                    | VppAction::ShutDown { next_state }
-                    | VppAction::Run { next_state, .. } => next_state,
-                };
+                let next_s = act.next();
                 next_realized[s] = machine.action_cashflow(act, p_s, g_s) + realized[next_s];
             }
             std::mem::swap(&mut realized, &mut next_realized);
         }
         for s in 0..n_states {
-            sum_states[s] += realized[s] * df0;
+            sum_states[s].push(realized[s] * df0);
         }
     }
 
-    let inv_n = 1.0 / (n_v as f64);
-    for v in &mut sum_states {
-        *v *= inv_n;
-    }
-    Ok(sum_states)
+    sum_states
+        .into_iter()
+        .map(|mean| {
+            mean.finish_with_reciprocal()
+                .map_err(|_| CommodityError::InvalidInput("VPP requires pricing paths".into()))
+        })
+        .collect()
 }
 
 /// Stochastic Virtual Power Plant valuation on the coupled Kluge electricity + gas model
 /// (`QuantLib::FdSimpleKlugeExtOUVPPEngine` / LSMC backward induction).
 ///
-/// Captures both electricity spike optionality and correlated spark-spread optionality;
-/// satisfies `total_value >= intrinsic_value` and converges smoothly to [`price_vpp_intrinsic_dp`]
-/// as `(sigma_x, jump_intensity, sigma_u) -> (0, 0, 0)`.
+/// Intrinsic and stochastic values discount cash at the same exercise times.
+/// For calibrated shapes the deterministic dispatch is a feasible policy, so
+/// intrinsic value bounds each state from below. Custom shapes override the
+/// supplied forwards in the stochastic model only, removing that guarantee.
 pub fn price_vpp_kluge_stochastic(
     spec: &VppSpec,
     model: &KlugeExtOuParams,
@@ -931,12 +837,11 @@ pub fn price_vpp_kluge_stochastic(
     discount_rate: f64,
     config: &VppKlugeGridConfig,
 ) -> Result<VppStochasticResult, CommodityError> {
-    spec.validate()?;
     model.validate()?;
-    let intrinsic = price_vpp_intrinsic_dp(spec, power_fwd, gas_fwd, discount_rate)?;
-
+    let machine = build_machine(spec, power_fwd, gas_fwd, discount_rate)?;
+    let n_states = machine.n_states;
     let n_hours = power_fwd.len();
-    let dt_hour = 1.0 / (365.0 * 24.0);
+    check_power_workspace(n_hours.saturating_mul(size_of::<[f64; 3]>()))?;
     let ex_times: Vec<f64> = if let Some(custom_t) = &config.custom_exercise_times {
         if custom_t.len() != n_hours
             || custom_t.iter().any(|t| !t.is_finite() || *t < 0.0)
@@ -949,41 +854,69 @@ pub fn price_vpp_kluge_stochastic(
         }
         custom_t.clone()
     } else {
-        (0..n_hours).map(|i| ((i + 1) as f64) * dt_hour).collect()
+        (0..n_hours).map(|i| ((i + 1) as f64) * HOUR).collect()
     };
 
-    let (p_shape_sched, g_shape_sched, p_shapes_vec, g_shapes_vec) =
-        if let Some((ps, gs)) = &config.custom_shapes {
-            if ps.is_empty()
-                || gs.is_empty()
-                || ps.iter().any(|(t, v)| !t.is_finite() || !v.is_finite())
-                || gs.iter().any(|(t, v)| !t.is_finite() || !v.is_finite())
-            {
-                return Err(CommodityError::InvalidInput(
-                    "custom_shapes must be non-empty and finite".into(),
-                ));
-            }
-            let pv: Vec<f64> = ex_times
+    let (p_shapes_vec, g_shapes_vec) = if let Some((ps, gs)) = &config.custom_shapes {
+        if ps.is_empty() || gs.is_empty() {
+            return Err(CommodityError::InvalidInput(
+                "custom_shapes must be non-empty".into(),
+            ));
+        }
+        let schedule = |shape: &[(f64, f64)]| -> Result<Vec<f64>, CommodityError> {
+            validate_shape(Some(shape), "custom_shapes")?;
+            Ok(ex_times
                 .iter()
-                .map(|&t| eval_shape_schedule(Some(ps), t))
-                .collect();
-            let gv: Vec<f64> = ex_times
-                .iter()
-                .map(|&t| eval_shape_schedule(Some(gs), t))
-                .collect();
-            (ps.clone(), gs.clone(), pv, gv)
-        } else {
-            let (pv, gv) = model.calibrate_shapes(&ex_times, power_fwd, gas_fwd)?;
-            let ps: Vec<(f64, f64)> = ex_times.iter().copied().zip(pv.iter().copied()).collect();
-            let gs: Vec<(f64, f64)> = ex_times.iter().copied().zip(gv.iter().copied()).collect();
-            (ps, gs, pv, gv)
+                .map(|&t| eval_shape_schedule(Some(shape), t))
+                .collect())
         };
-
-    let machine = VppStateMachine::build(spec);
-    let n_states = machine.n_states;
-
-    let is_deterministic =
-        model.power.sigma == 0.0 && model.power.jump_intensity == 0.0 && model.gas.sigma == 0.0;
+        (schedule(ps)?, schedule(gs)?)
+    } else {
+        model.calibrate_shapes(&ex_times, power_fwd, gas_fwd)?
+    };
+    let intrinsic = intrinsic_values(
+        &machine,
+        power_fwd,
+        gas_fwd,
+        discount_rate,
+        config.custom_exercise_times.as_deref(),
+        None,
+    )?;
+    let (intrinsic_value, _) = machine.extract_initial_value(&intrinsic, spec.initial_state);
+    let maturity = ex_times[n_hours - 1];
+    check_spot_moment(&model.power, maturity)?;
+    let is_deterministic = maturity == 0.
+        || (model.power.sigma == 0.0
+            && model.power.jump_intensity == 0.0
+            && model.gas.sigma == 0.0);
+    let deterministic_result = || -> Result<_, CommodityError> {
+        let state_values_at_t0 = if config.custom_shapes.is_some() {
+            let mut prices = Vec::with_capacity(n_hours);
+            let mut gas = Vec::with_capacity(n_hours);
+            for (i, &t) in ex_times.iter().enumerate() {
+                prices.push(model.power.forward_price(t, p_shapes_vec[i])?);
+                gas.push(model.gas.forward_price(t, g_shapes_vec[i])?);
+            }
+            intrinsic_values(
+                &machine,
+                &prices,
+                &gas,
+                discount_rate,
+                Some(&ex_times),
+                None,
+            )?
+        } else {
+            intrinsic.clone()
+        };
+        let (total_value, _) =
+            machine.extract_initial_value(&state_values_at_t0, spec.initial_state);
+        Ok(VppStochasticResult {
+            total_value,
+            intrinsic_value,
+            extrinsic_value: finite(total_value - intrinsic_value)?,
+            state_values_at_t0,
+        })
+    };
 
     let raw_state_values = match config.method {
         VppStochasticMethod::FdKlugePide {
@@ -999,43 +932,25 @@ pub fn price_vpp_kluge_stochastic(
                         .into(),
                 ));
             }
-            let maturity = *ex_times.last().unwrap_or(&0.0);
-            let ou_x = model.power.ou_params();
-            let x_loc = build_ou_1d_mesher(x_grid, &ou_x, maturity);
-            let y_loc = build_exp_jump_1d_mesher(
-                y_grid,
-                model.power.beta,
-                model.power.jump_intensity,
-                model.power.eta,
-                model.power.y0,
-                1e-3,
-            );
-            let g_loc = build_ou_1d_mesher(g_grid, &model.gas, maturity);
-            let nx = x_loc.len();
-            let ny = y_loc.len();
-            let ng = g_loc.len();
-            let slab = nx * ny;
-            let n_pts = slab * ng;
-
-            let mut slices = vec![vec![0.0; n_pts]; n_states];
-            let mut op =
-                KlugeExtOu3dOp::new(x_loc.clone(), &y_loc, g_loc.clone(), model, discount_rate);
-
-            // In QuantLib `FdSimpleKlugeExtOUVPPEngine`, `tGrid = 1` steps directly between all
-            // stopping times; `t_substeps_per_hour > 1` refines each inter-hour step.
-            let total_steps = if t_substeps_per_hour <= 1 {
+            // QuantLib rolls directly between stops with a single time step.
+            let total_steps = if t_substeps_per_hour == 1 {
                 1
             } else {
-                n_hours * t_substeps_per_hour
+                n_hours.saturating_mul(t_substeps_per_hour)
             };
-
-            let mut exp_xy = vec![0.0; slab];
-            for iy in 0..ny {
-                for ix in 0..nx {
-                    exp_xy[ix + nx * iy] = (x_loc[ix] + y_loc[iy]).exp();
-                }
+            check_fd_grid(total_steps, x_grid, y_grid, g_grid, n_states, scheme)?;
+            if is_deterministic {
+                return deterministic_result();
             }
-            let exp_g: Vec<f64> = g_loc.iter().map(|&u| u.exp()).collect();
+            let (mesh, mut op) = PowerGrid::coupled(
+                model,
+                [x_grid, y_grid, g_grid],
+                maturity,
+                Discount::flat(discount_rate),
+            );
+            let mut slices = vec![vec![0.0; mesh.len()]; n_states];
+            let mut cont = vec![0.0; n_states];
+            let mut next = vec![0.0; n_states];
 
             rollback_slices(
                 &mut op,
@@ -1046,93 +961,80 @@ pub fn price_vpp_kluge_stochastic(
                 &ex_times,
                 scheme,
                 |sl, t, is_stop| {
-                    if match_exercise_time(&ex_times, t, is_stop).is_none() {
-                        return;
-                    }
-                    let fp_scale = eval_shape_schedule(Some(&p_shape_sched), t).exp();
-                    let fg_scale = eval_shape_schedule(Some(&g_shape_sched), t).exp();
-
-                    let mut cont_s = vec![0.0; n_states];
-                    let mut next_s = vec![0.0; n_states];
-                    for (ig, &eg) in exp_g.iter().enumerate() {
-                        let gas_spot = fg_scale * eg;
-                        let g_off = ig * slab;
-                        for (xy, &exy) in exp_xy.iter().enumerate() {
-                            let power_spot = fp_scale * exy;
-                            let pt = g_off + xy;
-                            for s in 0..n_states {
-                                cont_s[s] = sl[s][pt];
-                            }
-                            machine.bellman_step(power_spot, gas_spot, &cont_s, &mut next_s, None);
-                            for s in 0..n_states {
-                                sl[s][pt] = next_s[s];
-                            }
+                    let Some(idx) = match_exercise_time(&ex_times, t, is_stop) else {
+                        return Ok(());
+                    };
+                    let df = mesh.df(t)?;
+                    mesh.spots(t, p_shapes_vec[idx], g_shapes_vec[idx], |pt, p, g| {
+                        for s in 0..n_states {
+                            cont[s] = sl[s][pt];
                         }
-                    }
+                        machine.bellman_step(p, g, df, &cont, &mut next, None);
+                        for s in 0..n_states {
+                            sl[s][pt] = next[s];
+                        }
+                    });
+                    Ok(())
                 },
-            );
-
-            let [x0, y0, u0] = model.initial_values();
-            let mut vals = Vec::with_capacity(n_states);
-            for slice in &slices {
-                vals.push(interpolate_3d_cubic(
-                    &x_loc, &y_loc, &g_loc, slice, x0, y0, u0,
-                ));
-            }
-            vals
+            )?;
+            slices
+                .iter()
+                .map(|v| mesh.value(v))
+                .collect::<Result<Vec<_>, _>>()?
         }
         VppStochasticMethod::RegressionMc {
             n_calibration_paths,
             n_pricing_paths,
             polynomial_order,
             seed,
-        } => price_vpp_kluge_lsmc(
-            &machine,
-            model,
-            &ex_times,
-            &p_shapes_vec,
-            &g_shapes_vec,
-            discount_rate,
-            n_calibration_paths,
-            n_pricing_paths,
-            polynomial_order,
-            seed,
-        )?,
+        } => {
+            let basis_size = 4usize.saturating_add(polynomial_order.saturating_sub(1));
+            let rows = n_calibration_paths.max(32);
+            // Coefficients, calibration state values, design, SVD workspace and paths.
+            let coeffs = n_hours
+                .saturating_mul(n_states)
+                .saturating_mul(basis_size.saturating_add(3));
+            let matrix = rows.saturating_mul(basis_size.saturating_mul(6).saturating_add(n_states));
+            let paths = rows
+                .max(n_pricing_paths.max(64))
+                .saturating_mul(n_hours.saturating_mul(5).saturating_add(6));
+            check_power_workspace(
+                coeffs
+                    .saturating_add(matrix)
+                    .saturating_add(paths)
+                    .saturating_add(n_hours.saturating_mul(12))
+                    .saturating_mul(size_of::<f64>()),
+            )?;
+            if is_deterministic {
+                return deterministic_result();
+            }
+            price_vpp_kluge_lsmc(
+                &machine,
+                model,
+                &ex_times,
+                &p_shapes_vec,
+                &g_shapes_vec,
+                discount_rate,
+                rows,
+                n_pricing_paths.max(64),
+                basis_size,
+                seed,
+            )?
+        }
     };
-
-    // When custom_shapes / custom_exercise_times are NOT overriding the forward curve, the
-    // deterministic intrinsic schedule is always a feasible open-loop policy under forward-matched
-    // martingale prices, so stochastic value >= intrinsic value (with exact equality at zero vol/jumps).
-    let enforce_martingale_bound =
-        config.custom_shapes.is_none() && config.custom_exercise_times.is_none();
-
-    let state_values_at_t0: Vec<f64> = if is_deterministic && enforce_martingale_bound {
-        intrinsic.state_values_at_t0.clone()
-    } else if enforce_martingale_bound {
-        raw_state_values
-            .into_iter()
-            .zip(&intrinsic.state_values_at_t0)
-            .map(|(sv, &iv)| sv.max(iv))
-            .collect()
-    } else {
-        raw_state_values
-    };
-
-    let (raw_total, _) = machine.extract_initial_value(&state_values_at_t0, spec.initial_state);
-    let total_value = if enforce_martingale_bound {
-        raw_total.max(intrinsic.value)
-    } else {
-        raw_total
-    };
-    let extrinsic_value = if enforce_martingale_bound {
-        (total_value - intrinsic.value).max(0.0)
-    } else {
-        total_value - intrinsic.value
-    };
+    let mut state_values_at_t0 = raw_state_values;
+    for (v, &iv) in state_values_at_t0.iter_mut().zip(&intrinsic) {
+        finite(*v)?;
+        if config.custom_shapes.is_none() {
+            *v = v.max(iv);
+        }
+    }
+    let (total_value, _) = machine.extract_initial_value(&state_values_at_t0, spec.initial_state);
+    let extrinsic_value = finite(total_value - intrinsic_value)?;
 
     Ok(VppStochasticResult {
         total_value,
-        intrinsic_value: intrinsic.value,
+        intrinsic_value,
         extrinsic_value,
         state_values_at_t0,
     })

@@ -9,6 +9,18 @@ pub enum GaussLegendreRule {
 }
 
 impl GaussLegendreRule {
+    fn cached<const N: usize>((x, w): &'static ([f64; N], [f64; N])) -> Self {
+        Self::Cached(x, w)
+    }
+
+    /// Nodes and weights mapped to [0, 1], in the original order.
+    pub fn unit_interval(&self) -> impl Iterator<Item = (f64, f64)> {
+        self.nodes()
+            .iter()
+            .zip(self.weights())
+            .map(|(&x, &w)| ((x + 1.) * 0.5, w * 0.5))
+    }
+
     pub fn nodes(&self) -> &[f64] {
         match self {
             Self::Cached(x, _) => x,
@@ -68,6 +80,8 @@ fn cached_rule<const N: usize>() -> ([f64; N], [f64; N]) {
     (xa, wa)
 }
 
+static GAUSS_LEGENDRE_2: LazyLock<([f64; 2], [f64; 2])> = LazyLock::new(cached_rule::<2>);
+static GAUSS_LEGENDRE_8: LazyLock<([f64; 8], [f64; 8])> = LazyLock::new(cached_rule::<8>);
 static GAUSS_LEGENDRE_16: LazyLock<([f64; 16], [f64; 16])> = LazyLock::new(cached_rule::<16>);
 static GAUSS_LEGENDRE_24: LazyLock<([f64; 24], [f64; 24])> = LazyLock::new(cached_rule::<24>);
 static GAUSS_LEGENDRE_32: LazyLock<([f64; 32], [f64; 32])> = LazyLock::new(cached_rule::<32>);
@@ -76,21 +90,41 @@ static GAUSS_LEGENDRE_32: LazyLock<([f64; 32], [f64; 32])> = LazyLock::new(cache
 /// [-1,1] (up to floating-point error). A zero order yields an empty rule.
 pub fn gauss_legendre(n: usize) -> GaussLegendreRule {
     match n {
-        16 => {
-            let (x, w) = &*GAUSS_LEGENDRE_16;
-            GaussLegendreRule::Cached(&x[..], &w[..])
-        }
-        24 => {
-            let (x, w) = &*GAUSS_LEGENDRE_24;
-            GaussLegendreRule::Cached(&x[..], &w[..])
-        }
-        32 => {
-            let (x, w) = &*GAUSS_LEGENDRE_32;
-            GaussLegendreRule::Cached(&x[..], &w[..])
-        }
+        2 => GaussLegendreRule::cached(&GAUSS_LEGENDRE_2),
+        8 => GaussLegendreRule::cached(&GAUSS_LEGENDRE_8),
+        16 => GaussLegendreRule::cached(&GAUSS_LEGENDRE_16),
+        24 => GaussLegendreRule::cached(&GAUSS_LEGENDRE_24),
+        32 => GaussLegendreRule::cached(&GAUSS_LEGENDRE_32),
         _ => {
             let (x, w) = compute_gauss_legendre(n);
             GaussLegendreRule::Owned(x, w)
         }
     }
+}
+
+/// Integral of `1 - exp(x)` on `[a,0]`, without the COS normalization.
+/// Pass `a.exp_m1()` as the second argument.
+#[inline]
+pub fn cos_put_vk_zero_unscaled<T: ql_ad::Real>(a: T, exp_m1: T) -> T {
+    if a.val() >= 0.0 {
+        return T::zero();
+    }
+    if a.val() > -0.5 {
+        a * a * crate::ou_moments::decay_moment2(-a)
+    } else {
+        exp_m1 - a
+    }
+}
+
+/// Integral of `(1 - exp(x)) cos(om (x-a))` on `[a,0]` for a negative lower
+/// limit and nonzero frequency. Pass `a.exp_m1()` and the cosine and sine of
+/// `-om * a`. This form avoids subtracting two nearly equal payoff integrals.
+#[inline]
+pub fn cos_put_vk_phasor_unscaled<T: ql_ad::Real>(exp_m1: T, om: T, cos_ang: T, sin_ang: T) -> T {
+    let one_minus_cos = if cos_ang.val() > 0.0 {
+        (sin_ang * sin_ang) / (T::one() + cos_ang)
+    } else {
+        T::one() - cos_ang
+    };
+    (exp_m1 + one_minus_cos + sin_ang / om) / (T::one() + om * om)
 }

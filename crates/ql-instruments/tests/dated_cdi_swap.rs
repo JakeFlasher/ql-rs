@@ -179,7 +179,7 @@ fn signed_par_cash_is_not_the_difference_of_displayed_legs() {
             .unwrap();
         // 410-digit independent product: this is less than one displayed-leg ULP.
         close(z.net_cash.val, sign * -0.03222714167801771, 3e-15);
-        assert_eq!(z.npv, z.net_cash);
+        assert_eq!(z.npv.into_parts(), z.net_cash.into_parts());
         assert_eq!(z.fair_fixed_rate.unwrap().val, 0.0437073516216127);
         let daily = (r.ln_1p() / 252.).exp_m1();
         close(
@@ -334,4 +334,34 @@ fn one_business_year_uniform_or_nearly_uniform_inside_spread_jets() {
             close(x, y, y.abs().max(1.) * 3e-13);
         }
     }
+}
+
+#[test]
+fn a_positive_daily_factor_can_have_no_representable_annual_par_quote() {
+    let index = RateIndex::cdi();
+    let end = day(&index, 1);
+    let history = IndexFixings::try_new(&index, vec![(start(), -0.99)]).unwrap();
+    let curve = FlatForwardCurve::new(start(), 0.);
+    let market = OvernightMarket {
+        as_of: end,
+        history: &history,
+        forward: &curve,
+        curve_clock: index.day_counter(),
+        policy: Default::default(),
+    };
+    let swap = DatedCdiSwap::new(SwapType::Payer, 1., start(), end, day(&index, 2)).unwrap();
+    let v = swap
+        .price(
+            &market,
+            &curve,
+            index.day_counter(),
+            SwapValuationDates::at(end),
+            0.,
+            10.,
+        )
+        .unwrap();
+    let daily = 10. * ((-0.99_f64).ln_1p() / 252.).exp_m1();
+    close(v.npv, daily, 5e-16);
+    assert_eq!((daily.ln_1p() * 252.).exp_m1(), -1.);
+    assert_eq!(v.fair_fixed_rate, None);
 }

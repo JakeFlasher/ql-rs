@@ -3,7 +3,7 @@
 
 use super::EquityBootstrapError;
 use crate::bond::InstrumentError;
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff as Wide};
 use serde::{Deserialize, Serialize};
 
 /// Single strike quote in an out-of-the-money option strip for variance swap replication.
@@ -110,15 +110,22 @@ pub fn replicate_variance_and_volatility_swap_strikes<T: Real>(
             } else if index > star_idx {
                 strip[index].call_price
             } else {
-                T::from_f64(0.5) * (strip[index].put_price + strip[index].call_price)
+                strip[index].put_price * 0.5 + strip[index].call_price * 0.5
             };
-            strip_sum += (d_k / (strip[index].strike * strip[index].strike)) * q_i;
+            let k = strip[index].strike;
+            strip_sum += (d_k / k) * (q_i / k);
         }
         let expiry_t = T::from_f64(expiry);
         let two_over_t = T::from_f64(2.0 / expiry);
-        let one = T::from_f64(1.0);
-        let ratio = forward_price / cutoff_strike;
-        let forward_boundary_adjustment = -(two_over_t * (ratio - one - ratio.ln()));
+        // exp(x) - 1 - x at x = ln(F/K), retaining the quadratic ATM jet.
+        let rel = (forward_price - cutoff_strike) / cutoff_strike;
+        let correction = if rel.val().abs() < 0.5 {
+            let x = rel.ln_1p();
+            x * x * ql_math::ou_moments::decay_moment2(-x)
+        } else {
+            rel - (forward_price.ln() - cutoff_strike.ln())
+        };
+        let forward_boundary_adjustment = -(two_over_t * correction);
         let option_strip_variance_contribution =
             two_over_t * (risk_free_rate * expiry_t).exp() * strip_sum;
         let fair_variance_strike = forward_boundary_adjustment + option_strip_variance_contribution;
@@ -126,8 +133,8 @@ pub fn replicate_variance_and_volatility_swap_strikes<T: Real>(
             return Err(EquityBootstrapError::NonFiniteResult);
         }
         let fair_variance_swap_vol = fair_variance_strike.sqrt();
-        let volatility_swap_convexity_adjustment = variance_of_variance
-            / (T::from_f64(8.0) * fair_variance_strike * fair_variance_swap_vol);
+        let volatility_swap_convexity_adjustment =
+            variance_of_variance / fair_variance_strike / fair_variance_swap_vol * 0.125;
         let fair_volatility_swap_strike =
             fair_variance_swap_vol - volatility_swap_convexity_adjustment;
         let report = ReplicatedVarianceSwapReport {
@@ -265,32 +272,46 @@ pub fn evaluate_option_greek_pnl_attribution_and_discrete_hedge_error(
     let delta_vol = spec.terminal_implied_volatility - spec.initial_implied_volatility;
     let delta_r = spec.terminal_short_rate - spec.initial_short_rate;
     let delta_t = spec.elapsed_time_years;
-    let delta_pnl = spec.delta * delta_s;
-    let gamma_pnl = 0.5 * spec.gamma * delta_s * delta_s;
-    let theta_pnl = spec.theta_per_year * delta_t;
-    let vega_pnl = spec.vega_per_unit_vol * delta_vol;
-    let rho_pnl = spec.rho_per_unit_rate * delta_r;
-    let vanna_cross_pnl = spec.vanna_d_delta_d_vol * delta_s * delta_vol;
-    let volga_convexity_pnl = 0.5 * spec.volga_d_vega_d_vol * delta_vol * delta_vol;
-    let realized_vs_implied_gamma_theta_carry_pnl = gamma_pnl + theta_pnl;
-    let total_explained_taylor_pnl = delta_pnl
-        + gamma_pnl
-        + theta_pnl
-        + vega_pnl
-        + rho_pnl
-        + vanna_cross_pnl
-        + volga_convexity_pnl;
-    let unexplained_higher_order_residual_pnl =
-        spec.actual_option_value_change - total_explained_taylor_pnl;
-    let delta_hedged_net_option_pnl = spec.actual_option_value_change - delta_pnl;
-    let boyle_emanuel_discrete_hedge_tracking_error_std =
-        (0.5 / (spec.rehedge_intervals_per_elapsed_period as f64)).sqrt()
-            * spec.gamma.abs()
-            * spec.initial_spot_price
-            * spec.initial_spot_price
-            * spec.initial_implied_volatility
-            * spec.initial_implied_volatility
-            * delta_t;
+    // Sum the unrounded Taylor legs before subtracting the realized P&L.
+    // The hedge residual can be much smaller than the reported total.
+    let w = Wide::from_f64;
+    let terms = [
+        (w(spec.delta), [delta_s, 1.]),
+        (w(spec.gamma) * 0.5, [delta_s, delta_s]),
+        (w(spec.theta_per_year), [delta_t, 1.]),
+        (w(spec.vega_per_unit_vol), [delta_vol, 1.]),
+        (w(spec.rho_per_unit_rate), [delta_r, 1.]),
+        (w(spec.vanna_d_delta_d_vol), [delta_s, delta_vol]),
+        (w(spec.volga_d_vega_d_vol) * 0.5, [delta_vol, delta_vol]),
+        (w(-spec.actual_option_value_change), [1., 1.]),
+    ];
+    let [
+        delta_pnl,
+        gamma_pnl,
+        theta_pnl,
+        vega_pnl,
+        rho_pnl,
+        vanna_cross_pnl,
+        volga_convexity_pnl,
+        _,
+    ] = terms.map(|(weight, [x, y])| (weight * x * y).to_f64());
+    let realized_vs_implied_gamma_theta_carry_pnl = f64::sum_products(&terms[1..3]);
+    let total_explained_taylor_pnl = f64::sum_products(&terms[..7]);
+    let unexplained_higher_order_residual_pnl = -f64::sum_products(&terms);
+    let delta_hedged_net_option_pnl =
+        (-spec.delta).mul_add(delta_s, spec.actual_option_value_change);
+    let scale = (0.5 / spec.rehedge_intervals_per_elapsed_period as f64).sqrt();
+    let boyle_emanuel_discrete_hedge_tracking_error_std = f64::sum_products(&[(
+        w(scale),
+        [
+            spec.gamma.abs(),
+            spec.initial_spot_price,
+            spec.initial_spot_price,
+            spec.initial_implied_volatility,
+            spec.initial_implied_volatility,
+            delta_t,
+        ],
+    )]);
 
     crate::checked_instrument_report!(
         OptionGreekPnlAttributionReport {
@@ -374,41 +395,32 @@ pub fn evaluate_carr_madan_static_option_replication_and_power_option(
     let discount_factor = (-r * t).exp();
     let exact_power_claim_pv = discount_factor * (0.5 * p * (p - 1.0) * sigma * sigma * t).exp();
     let static_bond_and_forward_leg_pv = discount_factor;
-    let log_moneyness_half_width = 6.0 * sigma_sqrt_t;
-    let strikes = (0..m)
-        .map(|j| {
-            let y = -log_moneyness_half_width
-                + 2.0 * log_moneyness_half_width * (j as f64) / ((m - 1) as f64);
-            kappa * y.exp()
-        })
-        .collect::<Vec<_>>();
-
+    // Price (S_T/F)^p. Work in K/F so no term depends on the cash unit.
+    // The lognormal density under the p-th moment tilt is shifted by p v².
+    let low = -6. * sigma_sqrt_t - 0.5 * sigma_sqrt_t.powi(2);
+    let high = 6. * sigma_sqrt_t + (p - 0.5) * sigma_sqrt_t.powi(2);
+    let log_step = (high - low) / (m - 1) as f64;
     let mut otm_put_strip_pv = 0.0;
     let mut otm_call_strip_pv = 0.0;
     let mut breeden_litzenberger_integrated_density_mass = 0.0;
-    for (j, &strike) in strikes.iter().enumerate() {
-        let delta_k = if j == 0 {
-            0.5 * (strikes[1] - strikes[0])
-        } else if j + 1 == m {
-            0.5 * (strikes[m - 1] - strikes[m - 2])
+    for j in 0..m {
+        let y = low + log_step * j as f64;
+        let weight = if j == 0 || j + 1 == m {
+            0.5 * log_step
         } else {
-            0.5 * (strikes[j + 1] - strikes[j - 1])
+            log_step
         };
-        let y = (strike / kappa).ln();
-        let d1 = (-y + 0.5 * sigma * sigma * t) / sigma_sqrt_t;
-        let d2 = d1 - sigma_sqrt_t;
-        let f_second_derivative = p * (p - 1.0) / (kappa * kappa) * (strike / kappa).powf(p - 2.0);
-        if strike < kappa {
-            let put_price = strike * discount_factor * ql_math::distributions::norm_cdf(-d2)
-                - s * (-q * t).exp() * ql_math::distributions::norm_cdf(-d1);
-            otm_put_strip_pv += delta_k * f_second_derivative * put_price;
+        let curvature = p * (p - 1.) * ((p - 1.) * y).exp();
+        let option = ql_vol::black76_price(1., y.exp(), sigma, t, discount_factor, y >= 0.);
+        let contribution = weight * curvature * option;
+        if y < 0. {
+            otm_put_strip_pv += contribution;
         } else {
-            let call_price = s * (-q * t).exp() * ql_math::distributions::norm_cdf(d1)
-                - strike * discount_factor * ql_math::distributions::norm_cdf(d2);
-            otm_call_strip_pv += delta_k * f_second_derivative * call_price;
+            otm_call_strip_pv += contribution;
         }
-        let density = ql_math::distributions::norm_pdf(d2) / (strike * sigma_sqrt_t);
-        breeden_litzenberger_integrated_density_mass += delta_k * density;
+        let d2 = -y / sigma_sqrt_t - 0.5 * sigma_sqrt_t;
+        breeden_litzenberger_integrated_density_mass +=
+            weight * ql_math::distributions::norm_pdf(d2) / sigma_sqrt_t;
     }
 
     let carr_madan_replicated_power_claim_pv =
@@ -461,7 +473,14 @@ pub struct DupireLocalVolatilityPointReport {
     pub dupire_local_volatility: f64,
     pub strike_space_dupire_local_volatility: f64,
     pub log_moneyness_vs_strike_dupire_residual: f64,
+    /// Necessary local density, calendar and asymptotic wing checks.
     pub is_butterfly_and_calendar_arbitrage_free: bool,
+}
+
+// Raw SVI has linear wings. A right slope of exactly two fails the
+// vanishing-call condition in Gatheral–Jacquier, Lemma 2.2.
+fn svi_wings_valid(right: f64, left: f64) -> bool {
+    right < 2. && left <= 2.
 }
 
 pub fn evaluate_dupire_local_volatility_from_svi_and_no_arbitrage(
@@ -507,32 +526,25 @@ pub fn evaluate_dupire_local_volatility_from_svi_and_no_arbitrage(
             "Dupire/SVI forward price is non-finite".into(),
         ));
     }
-    let log_moneyness_k = (spec.strike / forward_price).ln();
-    let shifted = log_moneyness_k - spec.svi_m;
-    let rad = (shifted * shifted + spec.svi_sigma * spec.svi_sigma).sqrt();
-    if !log_moneyness_k.is_finite() || !shifted.is_finite() || !rad.is_finite() || rad <= 0.0 {
-        return Err(InstrumentError::InvalidRequest(
-            "Dupire/SVI moneyness transform is non-finite".into(),
-        ));
-    }
-    let total_implied_variance_w = spec.svi_a + spec.svi_b * (spec.svi_rho * shifted + rad);
+    let log_moneyness_k = ql_math::scaled_math::log_ratio(spec.strike, forward_price);
+    let slice = ql_vol::raw_svi_terms(
+        log_moneyness_k,
+        spec.svi_a,
+        spec.svi_b,
+        spec.svi_rho,
+        spec.svi_m,
+        spec.svi_sigma,
+    );
+    let total_implied_variance_w = slice.w;
     if !total_implied_variance_w.is_finite() || total_implied_variance_w <= 1e-10 {
         return Err(InstrumentError::InvalidRequest(
             "SVI total implied variance must exceed 1e-10".into(),
         ));
     }
-    let sqrt_w = total_implied_variance_w.sqrt();
     let implied_black_volatility = (total_implied_variance_w / spec.expiry_time_years).sqrt();
-    let dw_dk_first_derivative = spec.svi_b * (spec.svi_rho + shifted / rad);
-    let d2w_dk2_second_derivative =
-        spec.svi_b * spec.svi_sigma * spec.svi_sigma / (rad * rad * rad);
-    let term1 = 1.0 - (log_moneyness_k * dw_dk_first_derivative) / (2.0 * total_implied_variance_w);
-    let term2 = 0.25
-        * dw_dk_first_derivative
-        * dw_dk_first_derivative
-        * (1.0 / total_implied_variance_w + 0.25);
-    let gatheral_durrleman_butterfly_factor_g =
-        term1 * term1 - term2 + 0.5 * d2w_dk2_second_derivative;
+    let dw_dk_first_derivative = slice.wp;
+    let d2w_dk2_second_derivative = slice.wpp;
+    let gatheral_durrleman_butterfly_factor_g = slice.g;
     if !implied_black_volatility.is_finite()
         || !dw_dk_first_derivative.is_finite()
         || !d2w_dk2_second_derivative.is_finite()
@@ -547,39 +559,31 @@ pub fn evaluate_dupire_local_volatility_from_svi_and_no_arbitrage(
         spec.total_variance_time_derivative_dw_dt / gatheral_durrleman_butterfly_factor_g;
     let dupire_local_volatility = dupire_local_variance.sqrt();
 
-    let d1 = -log_moneyness_k / sqrt_w + 0.5 * sqrt_w;
-    let d2 = d1 - sqrt_w;
-    if !d1.is_finite() || !d2.is_finite() {
-        return Err(InstrumentError::InvalidRequest(
-            "Dupire Black-Scholes d1/d2 are non-finite".into(),
-        ));
-    }
-    let phi_d1 = ql_math::distributions::norm_pdf(d1);
-    let discount_factor = (-spec.risk_free_rate * spec.expiry_time_years).exp();
-    let num = discount_factor * forward_price * phi_d1 * spec.total_variance_time_derivative_dw_dt
-        / (2.0 * sqrt_w);
-    let strike_second_derivative = discount_factor * forward_price * phi_d1
-        / (spec.strike * spec.strike * sqrt_w)
-        * gatheral_durrleman_butterfly_factor_g;
-    let den = 0.5 * spec.strike * spec.strike * strike_second_derivative;
-    if !dupire_local_variance.is_finite()
-        || dupire_local_variance <= 0.0
-        || !dupire_local_volatility.is_finite()
-        || !num.is_finite()
-        || !den.is_finite()
-        || num <= 0.0
-        || den <= 0.0
+    // In strike coordinates, K² C_KK and twice the carry-adjusted
+    // calendar derivative share DF F phi(d1)/sqrt(w). Cancel this factor
+    // before either the cash unit or a tail density underflows.
+    let x = log_moneyness_k * slice.wp / slice.w;
+    let density =
+        1. - x + 0.25 * (x * x - slice.wp.powi(2) * (1. / slice.w + 0.25)) + 0.5 * slice.wpp;
+    if !(dupire_local_variance.is_finite()
+        && dupire_local_variance > 0.
+        && density > 0.
+        && density.is_finite())
     {
         return Err(InstrumentError::InvalidRequest(
-            "Dupire strike-space numerator or denominator is non-finite".into(),
+            "invalid Dupire variance or density".into(),
         ));
     }
-    let strike_space_dupire_local_volatility = (num / den).sqrt();
+    let strike_space_dupire_local_volatility =
+        (spec.total_variance_time_derivative_dw_dt / density).sqrt();
     let log_moneyness_vs_strike_dupire_residual =
         (dupire_local_volatility - strike_space_dupire_local_volatility).abs();
     let is_butterfly_and_calendar_arbitrage_free = gatheral_durrleman_butterfly_factor_g > 0.0
         && spec.total_variance_time_derivative_dw_dt > 0.0
-        && spec.svi_b * (1.0 + spec.svi_rho.abs()) <= 4.0;
+        && svi_wings_valid(
+            spec.svi_b * (1. + spec.svi_rho),
+            spec.svi_b * (1. - spec.svi_rho),
+        );
     crate::checked_instrument_report!(
         DupireLocalVolatilityPointReport {
             forward_price,
@@ -623,6 +627,7 @@ pub struct CorradoSuGramCharlierOptionReport {
     pub gram_charlier_call_price: f64,
     pub gram_charlier_put_price: f64,
     pub skewness_and_kurtosis_price_adjustment: f64,
+    /// Linearized estimate with a floor of 1e-8 on vega per unit spot.
     pub approximate_implied_volatility: f64,
     pub put_call_parity_residual: f64,
 }
@@ -657,30 +662,37 @@ pub fn evaluate_corrado_su_gram_charlier_skew_kurtosis_option(
     let v = spec.base_volatility * sqrt_t;
     let df_q = (-spec.dividend_yield * spec.expiry_years).exp();
     let df_r = (-spec.risk_free_rate * spec.expiry_years).exp();
-    let d1 = ((spec.spot_price / spec.strike_price).ln()
-        + (spec.risk_free_rate - spec.dividend_yield + 0.5 * spec.base_volatility.powi(2))
-            * spec.expiry_years)
-        / v;
-    let d2 = d1 - v;
-    let phi_d1 = (-0.5 * d1.powi(2)).exp() / (2.0 * std::f64::consts::PI).sqrt();
-    let n_d1 = ql_math::norm_cdf(d1);
-    let n_d2 = ql_math::norm_cdf(d2);
-    let bsm_call_price = (spec.spot_price * df_q * n_d1 - spec.strike_price * df_r * n_d2).max(0.0);
-    let forward_intrinsic = spec.spot_price * df_q - spec.strike_price * df_r;
-    let bsm_put_price = (bsm_call_price - forward_intrinsic).max(0.0);
-    let bsm_vega = spec.spot_price * df_q * sqrt_t * phi_d1;
-    let skewness_basis_q3 =
-        (spec.spot_price * df_q * v / 6.0) * ((2.0 * v - d1) * phi_d1 + v.powi(2) * n_d1);
-    let kurtosis_basis_q4 = (spec.spot_price * df_q * v / 24.0)
-        * ((d1.powi(2) - 1.0 - 3.0 * v * (d1 - v)) * phi_d1 + v.powi(3) * n_d1);
+    let spot = spec.spot_price;
+    let (bsm_call_price, bsm_put_price) = super::bs_call_put(
+        spot,
+        spec.strike_price,
+        spec.expiry_years,
+        spec.risk_free_rate,
+        spec.dividend_yield,
+        spec.base_volatility,
+    );
+    let forward_intrinsic = spot * df_q - spec.strike_price * df_r;
+    let growth = (spec.risk_free_rate - spec.dividend_yield) * spec.expiry_years;
+    let d1 = ql_math::scaled_math::forward_log_ratio(spot, spec.strike_price, growth) / v + 0.5 * v;
+    let density = Wide::from_log_product(ql_math::norm_pdf(0.), -0.5 * d1 * d1);
+    let cdf = Wide::from_log_product(1., ql_math::normal_log_cdf(d1));
+    let unit_vega = density * df_q * sqrt_t;
+    let bsm_vega = (unit_vega * spot).to_f64();
+    let scale = Wide::from_f64(spot) * df_q * v;
+    let skewness_basis_q3 = (scale * (density * (2. * v - d1) + cdf * v.powi(2)) / 6.).to_f64();
+    let d = Wide::from_f64(d1);
+    let polynomial = d * d - Wide::from_f64(1. + 3. * v * (d1 - v));
+    let kurtosis_basis_q4 = (scale * (density * polynomial + cdf * v.powi(3)) / 24.).to_f64();
     let raw_adjustment = spec.return_skewness_gamma1 * skewness_basis_q3
         + spec.return_excess_kurtosis_gamma2 * kurtosis_basis_q4;
-    let intrinsic_call = forward_intrinsic.max(0.0);
-    let gram_charlier_call_price = (bsm_call_price + raw_adjustment).max(intrinsic_call);
-    let gram_charlier_put_price = (gram_charlier_call_price - forward_intrinsic).max(0.0);
-    let skewness_and_kurtosis_price_adjustment = gram_charlier_call_price - bsm_call_price;
+    // The same correction applies to both premiums by parity. Cap the
+    // loss at the cheaper option without subtracting intrinsic from a call.
+    let skewness_and_kurtosis_price_adjustment =
+        raw_adjustment.max(-bsm_call_price.min(bsm_put_price));
+    let gram_charlier_call_price = bsm_call_price + skewness_and_kurtosis_price_adjustment;
+    let gram_charlier_put_price = bsm_put_price + skewness_and_kurtosis_price_adjustment;
     let approximate_implied_volatility = (spec.base_volatility
-        + skewness_and_kurtosis_price_adjustment / bsm_vega.max(1e-8))
+        + (skewness_and_kurtosis_price_adjustment / spot) / unit_vega.to_f64().max(1e-8))
     .max(1e-4);
     let put_call_parity_residual =
         ((gram_charlier_call_price - gram_charlier_put_price) - forward_intrinsic).abs();
@@ -758,68 +770,40 @@ pub fn evaluate_hagan_sabr_implied_volatility_and_bartlett_minimum_variance_delt
         ));
     }
 
-    let hagan_vol = |f: f64, k: f64, a: f64| -> f64 {
-        let one_minus_b = 1.0 - spec.beta;
-        let fk_mid = (f * k).powf(0.5 * one_minus_b);
-        let log_fk = (f / k).ln();
-        let denom_expansion = fk_mid
-            * (1.0
-                + (one_minus_b.powi(2) / 24.0) * log_fk.powi(2)
-                + (one_minus_b.powi(4) / 1920.0) * log_fk.powi(4));
-        let z_over_xz = if log_fk.abs() < 1e-7 {
-            1.0
-        } else {
-            let z = (spec.nu / a) * fk_mid * log_fk;
-            let xz = ((((1.0 - 2.0 * spec.rho * z + z.powi(2)).max(1e-12)).sqrt() + z - spec.rho)
-                / (1.0 - spec.rho))
-                .ln();
-            z / xz
-        };
-        let term1 = (one_minus_b.powi(2) / 24.0) * (a.powi(2) / (f * k).powf(one_minus_b));
-        let term2 = 0.25 * (spec.rho * spec.beta * spec.nu * a) / fk_mid;
-        let term3 = ((2.0 - 3.0 * spec.rho.powi(2)) / 24.0) * spec.nu.powi(2);
-        (a / denom_expansion) * z_over_xz * (1.0 + (term1 + term2 + term3) * spec.expiry_years)
-    };
-
-    let sabr_implied_volatility = hagan_vol(spec.forward_price, spec.strike_price, spec.alpha);
-    let sabr_atm_implied_volatility = hagan_vol(spec.forward_price, spec.forward_price, spec.alpha);
-    let one_minus_b = 1.0 - spec.beta;
-    let analytical_atm_log_moneyness_skew = 0.5
-        * (spec.rho * spec.nu / spec.forward_price.powf(one_minus_b)
-            - one_minus_b * spec.alpha / spec.forward_price.powf(2.0 * one_minus_b));
-    let eps_f = 1e-4 * spec.forward_price;
-    let eps_a = 1e-4 * spec.alpha;
-    let d_sigma_d_forward = (hagan_vol(spec.forward_price + eps_f, spec.strike_price, spec.alpha)
-        - hagan_vol(spec.forward_price - eps_f, spec.strike_price, spec.alpha))
-        / (2.0 * eps_f);
-    let d_sigma_d_alpha = (hagan_vol(spec.forward_price, spec.strike_price, spec.alpha + eps_a)
-        - hagan_vol(spec.forward_price, spec.strike_price, spec.alpha - eps_a))
-        / (2.0 * eps_a);
-    let df = (-spec.risk_free_rate * spec.expiry_years).exp();
-    let sqrt_t = spec.expiry_years.sqrt();
-    let v = sabr_implied_volatility * sqrt_t;
-    let d1 = ((spec.forward_price / spec.strike_price).ln() + 0.5 * v.powi(2)) / v;
-    let d2 = d1 - v;
-    let phi_d1 = (-0.5 * d1.powi(2)).exp() / (2.0 * std::f64::consts::PI).sqrt();
-    let black_option_price = if spec.is_call {
-        df * (spec.forward_price * ql_math::norm_cdf(d1)
-            - spec.strike_price * ql_math::norm_cdf(d2))
-        .max(0.0)
-    } else {
-        df * (spec.strike_price * ql_math::norm_cdf(-d2)
-            - spec.forward_price * ql_math::norm_cdf(-d1))
-        .max(0.0)
-    };
-    let black_forward_delta = if spec.is_call {
-        df * ql_math::norm_cdf(d1)
-    } else {
-        -df * ql_math::norm_cdf(-d1)
-    };
-    let black_vega = df * spec.forward_price * sqrt_t * phi_d1;
-    let bartlett_backbone_and_vanna_delta_adjustment = black_vega
-        * (d_sigma_d_forward
-            + (spec.rho * spec.nu / (spec.alpha * spec.forward_price.powf(one_minus_b)))
-                * d_sigma_d_alpha);
+    use ql_ad::Dual;
+    let c = Dual::<3>::from_value;
+    let smile = ql_vol::AdSabrSmile::try_new(
+        Dual::variable(spec.forward_price, 0),
+        c(spec.expiry_years),
+        Dual::variable(spec.alpha, 1),
+        c(spec.beta),
+        c(spec.rho),
+        c(spec.nu),
+    )
+    .map_err(|_| InstrumentError::InvalidRequest("invalid SABR smile".into()))?;
+    let quoted = smile.vol(c(spec.strike_price));
+    let atm = smile.vol(Dual::variable(spec.forward_price, 2));
+    let sabr_implied_volatility = quoted.val;
+    let sabr_atm_implied_volatility = atm.val;
+    if !(sabr_implied_volatility > 0. && sabr_atm_implied_volatility > 0.) {
+        return Err(InstrumentError::Valuation(
+            "nonpositive SABR volatility".into(),
+        ));
+    }
+    let analytical_atm_log_moneyness_skew = spec.forward_price * atm.d[2];
+    let [d_sigma_d_forward, d_sigma_d_alpha, _] = quoted.d;
+    let (black_option_price, black_forward_delta, _, black_vega, ..) = ql_vol::black76_greeks(
+        spec.forward_price,
+        spec.strike_price,
+        sabr_implied_volatility,
+        spec.expiry_years,
+        (-spec.risk_free_rate * spec.expiry_years).exp(),
+        spec.is_call,
+    );
+    // d<F,alpha>/d<F,F> = rho nu / F^beta in the SABR dynamics.
+    let alpha_loading = spec.rho * spec.nu / spec.forward_price.powf(spec.beta);
+    let bartlett_backbone_and_vanna_delta_adjustment =
+        black_vega * (d_sigma_d_forward + alpha_loading * d_sigma_d_alpha);
     let bartlett_minimum_variance_forward_delta =
         black_forward_delta + bartlett_backbone_and_vanna_delta_adjustment;
     crate::checked_instrument_report!(
@@ -864,6 +848,8 @@ pub struct GatheralJacquierSsviSurfaceReport {
     pub near_atm_implied_vol_skew: f64,
     pub near_butterfly_condition_lhs_1: f64,
     pub near_butterfly_condition_lhs_2: f64,
+    /// Sufficient Gatheral–Jacquier conditions across the interval of ATM
+    /// variances, assuming nondecreasing ATM variance between expiries.
     pub is_butterfly_and_calendar_arbitrage_free: bool,
 }
 
@@ -935,13 +921,15 @@ pub fn evaluate_gatheral_jacquier_ssvi_surface_and_arbitrage_bounds(
         * (1.0 + spec.correlation_rho.abs());
     let far_butterfly_condition_lhs_1 =
         spec.far_atm_total_variance_theta * far_phi_curvature * (1.0 + spec.correlation_rho.abs());
-    let far_butterfly_condition_lhs_2 = spec.far_atm_total_variance_theta
-        * far_phi_curvature.powi(2)
-        * (1.0 + spec.correlation_rho.abs());
-    let is_butterfly_and_calendar_arbitrage_free = near_butterfly_condition_lhs_1 < 4.0
-        && near_butterfly_condition_lhs_2 <= 4.0
-        && far_butterfly_condition_lhs_1 < 4.0
-        && far_butterfly_condition_lhs_2 <= 4.0
+    // θφ is increasing. θφ² is proportional to θ^(1−2γ)/(1+θ)^(2−2γ),
+    // with an interior maximum at 1−2γ when the interval contains it.
+    let peak = (1. - 2. * spec.power_law_gamma).clamp(
+        spec.near_atm_total_variance_theta,
+        spec.far_atm_total_variance_theta,
+    );
+    let peak_curvature = peak * phi_fn(peak).powi(2) * (1. + spec.correlation_rho.abs());
+    let is_butterfly_and_calendar_arbitrage_free = far_butterfly_condition_lhs_1 < 4.0
+        && peak_curvature <= 4.
         && far_total_implied_variance >= near_total_implied_variance;
     crate::checked_instrument_report!(
         GatheralJacquierSsviSurfaceReport {
@@ -1026,46 +1014,23 @@ pub fn evaluate_gatheral_jacquier_svi_slice_and_jw(
         ));
     }
 
-    let d = spec.evaluation_log_moneyness_k - spec.raw_m;
-    let r = d.hypot(spec.raw_sigma);
-    let rho_d_plus_r = if spec.raw_rho * d < 0.0 {
-        if d.abs().max(spec.raw_sigma) <= 1e154 {
-            (one_minus_rho2 * d * d + spec.raw_sigma * spec.raw_sigma) / (r - spec.raw_rho * d)
-        } else {
-            let scale = d.abs().max(spec.raw_sigma);
-            let d_scaled = d / scale;
-            let sigma_scaled = spec.raw_sigma / scale;
-            scale * (one_minus_rho2 * d_scaled * d_scaled + sigma_scaled * sigma_scaled)
-                / (d_scaled.hypot(sigma_scaled) - spec.raw_rho * d_scaled)
-        }
-    } else {
-        spec.raw_rho * d + r
+    let slice = |k| {
+        ql_vol::raw_svi_terms(
+            k,
+            spec.raw_a,
+            spec.raw_b,
+            spec.raw_rho,
+            spec.raw_m,
+            spec.raw_sigma,
+        )
     };
-    let total_variance_w_k = spec.raw_a + spec.raw_b * rho_d_plus_r;
-    let first_derivative_w_prime_k = spec.raw_b * (spec.raw_rho + d / r);
-    let second_derivative_w_double_prime_k = if r <= 1e102 {
-        spec.raw_b * spec.raw_sigma * spec.raw_sigma / r.powi(3)
-    } else {
-        let sigma_over_r = spec.raw_sigma / r;
-        spec.raw_b * sigma_over_r * sigma_over_r / r
-    };
-
-    let r_0 = spec.raw_m.hypot(spec.raw_sigma);
-    let neg_rho_m_plus_r0 = if -spec.raw_rho * spec.raw_m < 0.0 {
-        if spec.raw_m.abs().max(spec.raw_sigma) <= 1e154 {
-            (one_minus_rho2 * spec.raw_m * spec.raw_m + spec.raw_sigma * spec.raw_sigma)
-                / (r_0 + spec.raw_rho * spec.raw_m)
-        } else {
-            let scale = spec.raw_m.abs().max(spec.raw_sigma);
-            let m_scaled = spec.raw_m / scale;
-            let sigma_scaled = spec.raw_sigma / scale;
-            scale * (one_minus_rho2 * m_scaled * m_scaled + sigma_scaled * sigma_scaled)
-                / (m_scaled.hypot(sigma_scaled) + spec.raw_rho * m_scaled)
-        }
-    } else {
-        -spec.raw_rho * spec.raw_m + r_0
-    };
-    let w_0 = spec.raw_a + spec.raw_b * neg_rho_m_plus_r0;
+    let point = slice(spec.evaluation_log_moneyness_k);
+    let total_variance_w_k = point.w;
+    let first_derivative_w_prime_k = point.wp;
+    let second_derivative_w_double_prime_k = point.wpp;
+    let durrleman_butterfly_function_g_k = point.g;
+    let atm = slice(0.);
+    let w_0 = atm.w;
     if !w_0.is_finite() || w_0 <= 0.0 {
         return Err(InstrumentError::InvalidRequest(
             "raw SVI ATM total variance must be positive".into(),
@@ -1073,20 +1038,13 @@ pub fn evaluate_gatheral_jacquier_svi_slice_and_jw(
     }
 
     let implied_volatility_k = (total_variance_w_k / spec.maturity_years_t).sqrt();
-    let durrleman_butterfly_function_g_k = (1.0
-        - spec.evaluation_log_moneyness_k * first_derivative_w_prime_k
-            / (2.0 * total_variance_w_k))
-        .powi(2)
-        - first_derivative_w_prime_k.powi(2) / 4.0 * (1.0 / total_variance_w_k + 0.25)
-        + 0.5 * second_derivative_w_double_prime_k;
     let roger_lee_right_wing_slope = spec.raw_b * (1.0 + spec.raw_rho);
     let roger_lee_left_wing_slope = spec.raw_b * (1.0 - spec.raw_rho);
     let is_slice_butterfly_and_lee_valid_at_k = durrleman_butterfly_function_g_k >= -1e-12
-        && roger_lee_right_wing_slope <= 2.0 + 1e-12
-        && roger_lee_left_wing_slope <= 2.0 + 1e-12;
+        && svi_wings_valid(roger_lee_right_wing_slope, roger_lee_left_wing_slope);
     let sqrt_w_0 = w_0.sqrt();
     let jw_atm_variance_v_t = w_0 / spec.maturity_years_t;
-    let jw_atm_skew_psi_t = (spec.raw_b / (2.0 * sqrt_w_0)) * (-spec.raw_m / r_0 + spec.raw_rho);
+    let jw_atm_skew_psi_t = atm.wp / (2. * sqrt_w_0);
     let jw_put_wing_slope_p_t = (spec.raw_b / sqrt_w_0) * (1.0 - spec.raw_rho);
     let jw_call_wing_slope_c_t = (spec.raw_b / sqrt_w_0) * (1.0 + spec.raw_rho);
     let jw_minimum_variance_v_tilde_t = minimum_total_variance_w_min / spec.maturity_years_t;
@@ -1113,7 +1071,7 @@ pub fn evaluate_gatheral_jacquier_svi_slice_and_jw(
     )
 }
 
-/// Inputs for a Demeterfi--Derman--Kamal--Zou model-free variance strip.
+/// Inputs for the Demeterfi–Derman smile expansion, with decimal volatilities.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DemeterfiDermanVarianceSwapSpec {
     pub forward_price_f0: f64,
@@ -1125,11 +1083,11 @@ pub struct DemeterfiDermanVarianceSwapSpec {
     pub realized_variance_to_date: f64,
     pub elapsed_time_fraction: f64,
     pub contract_strike_vol: f64,
+    /// Currency per volatility point (one percentage point).
     pub vega_notional: f64,
 }
 
-/// Fair variance, seasoned mark-to-market, and volatility-swap convexity
-/// outputs from the model-free variance replication decomposition.
+/// Fair variance and seasoned mark-to-market under the local smile expansion.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DemeterfiDermanVarianceSwapReport {
     pub base_atm_variance: f64,
@@ -1140,10 +1098,12 @@ pub struct DemeterfiDermanVarianceSwapReport {
     pub blended_full_period_expected_variance: f64,
     pub variance_notional: f64,
     pub variance_swap_mark_to_market_pv: f64,
+    /// Positive excess of the remaining variance strike's square root
+    /// over ATM volatility, in decimal units. A proxy for convexity.
     pub volatility_swap_convexity_adjustment_vol_pts: f64,
 }
 
-/// Evaluate a static log-contract variance strip and seasoned variance-swap PV.
+/// Estimate fair variance from the ATM smile and value the seasoned swap.
 pub fn evaluate_demeterfi_derman_variance_swap_replication(
     spec: &DemeterfiDermanVarianceSwapSpec,
 ) -> Result<DemeterfiDermanVarianceSwapReport, InstrumentError> {
@@ -1194,12 +1154,30 @@ pub fn evaluate_demeterfi_derman_variance_swap_replication(
         alpha * spec.realized_variance_to_date + (1.0 - alpha) * remaining_fair_variance_strike;
     let variance_notional = spec.vega_notional / (2.0 * spec.contract_strike_vol);
     let df = (-spec.risk_free_rate_r * (1.0 - alpha) * t).exp();
-    let variance_swap_mark_to_market_pv = df
-        * variance_notional
-        * 100.0
-        * (blended_full_period_expected_variance - spec.contract_strike_vol.powi(2));
+    let k = spec.contract_strike_vol;
+    let uplift = skew_variance_contribution + curvature_variance_contribution;
+    let remaining_gap = if base_atm_variance + uplift < 1e-6 {
+        1e-6 - k * k
+    } else {
+        (sigma0 - k) * (sigma0 + k) + uplift
+    };
+    let variance_swap_mark_to_market_pv = f64::sum_products(&[
+        (
+            Wide::from_f64(100.),
+            [
+                df,
+                variance_notional,
+                alpha,
+                spec.realized_variance_to_date - k * k,
+            ],
+        ),
+        (
+            Wide::from_f64(100.),
+            [df, variance_notional, 1. - alpha, remaining_gap],
+        ),
+    ]);
     let volatility_swap_convexity_adjustment_vol_pts =
-        (remaining_fair_volatility_strike - sigma0).max(0.0);
+        uplift.max(0.) / (remaining_fair_volatility_strike + sigma0);
     crate::checked_instrument_report!(
         DemeterfiDermanVarianceSwapReport {
             base_atm_variance,

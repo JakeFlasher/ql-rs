@@ -2,15 +2,17 @@
 //! deliverable-basket bond future options (`DatedBondFutureOption`) with clean/dirty strike
 //! conversion, yield-volatility to price-volatility duration mapping, and `Dual`/`Dual2`/`TapeVar` AD.
 
-use ql_ad::{Real, TapeScope, try_ift_lift_1d};
-use ql_curves::{Compounding, YieldTermStructure};
-use ql_instruments::{DatedFixedBond, FixedRateBondSpec};
-use ql_math::brent_solve;
+use ql_ad::{Real, TapeScope};
+use ql_curves::{Compounding, InterestRate, YieldTermStructure, curve_time};
+use ql_instruments::{
+    DatedFixedBond, FixedBondPayments, FixedRateBondSpec, YieldCashflow, YieldCouponDates,
+};
+use ql_math::{scaled_math::mul_ratio, solve_monotone_spread_brent};
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, DayCounter, Frequency, Period,
     ScheduleBuilder, TimeError,
 };
-use ql_vol::{bachelier_price, black76_with_difference};
+use ql_vol::{bachelier_price, black76_price_with_difference};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use thiserror::Error;
@@ -119,8 +121,8 @@ impl From<FixedRateBondSpec> for DatedFixedBondSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DatedBondTerms {
     coupons: Vec<DatedBondCouponRow>,
-    // Keep contractual accrual and detachment rules only when they affect ownership.
-    ex_coupon_source: Option<Arc<DatedFixedBond>>,
+    // Contractual accrual can be nonlinear even without an ex-coupon period.
+    fixed_source: Option<Arc<DatedFixedBond>>,
     redemption_date: Date,
     redemption_per_100: f64,
     coupon_dc: DayCounter,
@@ -175,7 +177,7 @@ impl DatedBondTerms {
         }
         Ok(Self {
             coupons,
-            ex_coupon_source: None,
+            fixed_source: None,
             redemption_date,
             redemption_per_100,
             coupon_dc,
@@ -232,30 +234,29 @@ impl DatedBondTerms {
         .termination_convention(spec.bdc)
         .rule(DateGenerationRule::Backward)
         .try_build()?;
-        let dates = sched.dates();
-        if dates.len() < 2 {
-            return Err(DatedBondOptionError::InvalidDates);
-        }
-        let mut coupons = Vec::with_capacity(dates.len() - 1);
-        for w in dates.windows(2) {
-            let tau = spec
-                .day_counter
-                .year_fraction(w[0], w[1], Some(w[0]), Some(w[1]));
-            if !tau.is_finite() || tau <= 0.0 {
-                return Err(DatedBondOptionError::InvalidDates);
-            }
-            coupons.push(DatedBondCouponRow {
-                accrual_start: w[0],
-                accrual_end: w[1],
-                payment_date: w[1],
-                coupon_per_100: 100.0 * spec.coupon_rate * tau,
-            });
-        }
-        let redemption_date = *dates.last().ok_or(DatedBondOptionError::InvalidDates)?;
-        Self::try_new(
-            coupons,
-            redemption_date,
-            spec.redemption_per_100,
+        let rate = InterestRate::try_new(
+            spec.coupon_rate,
+            spec.day_counter.clone(),
+            Compounding::Simple,
+        )
+        .map_err(|_| DatedBondOptionError::InvalidInput)?;
+        let bond = DatedFixedBond::from_schedule(
+            &sched,
+            Period::from(spec.frequency),
+            rate,
+            100.,
+            FixedBondPayments {
+                calendar: &spec.calendar,
+                convention: spec.bdc,
+                payment_lag_days: 0,
+                ex_coupon_days: None,
+                redemption_per_100: spec.redemption_per_100,
+            },
+        )
+        .map_err(|_| DatedBondOptionError::InvalidDates)?;
+        Self::try_from_dated_fixed_bond(
+            &bond,
+            bond.issue_date(),
             spec.day_counter.clone(),
             Compounding::Compounded(spec.frequency),
         )
@@ -293,21 +294,18 @@ impl DatedBondTerms {
                 accrual_start: c.accrual_start,
                 accrual_end: c.accrual_end,
                 payment_date: c.payment_date,
-                coupon_per_100: (flow.amount / face) * 100.0,
+                coupon_per_100: mul_ratio(flow.amount, 100., face),
             })
             .collect();
         let mut terms = Self::try_new(
             coupons,
             redemption.payment_date,
-            (redemption.amount / face) * 100.0,
+            mul_ratio(redemption.amount, 100., face),
             coupon_dc,
             yield_compounding,
         )?;
-        if active
-            .iter()
-            .any(|c| c.ex_coupon_date.is_some_and(|ex| ex < c.payment_date))
-        {
-            terms.ex_coupon_source = Some(Arc::new(bond.clone()));
+        if !active.is_empty() {
+            terms.fixed_source = Some(Arc::new(bond.clone()));
         }
         Ok(terms)
     }
@@ -317,33 +315,49 @@ impl DatedBondTerms {
     }
 
     pub(super) fn has_ex_coupons(&self) -> bool {
-        self.ex_coupon_source.is_some()
+        self.coupon_claims()
+            .any(|(detach, f)| detach < f.payment_date)
     }
 
-    pub(super) fn coupon_claims(&self) -> impl Iterator<Item = (Date, &DatedBondCouponRow)> {
-        let source = self.ex_coupon_source.as_ref().map_or(&[][..], |bond| {
+    fn coupon_claims(&self) -> impl Iterator<Item = (Date, YieldCashflow)> {
+        let source = self.fixed_source.as_ref().map_or(&[][..], |bond| {
             let rows = bond.fixed_coupons();
             &rows[rows.len() - self.coupons.len()..]
         });
         self.coupons.iter().enumerate().map(move |(i, c)| {
-            let detach = source
-                .get(i)
-                .and_then(|row| row.ex_coupon_date)
-                .unwrap_or(c.payment_date);
-            (detach, c)
+            let fixed = source.get(i);
+            let ex = fixed.and_then(|row| row.ex_coupon_date);
+            let f = YieldCashflow {
+                payment_date: c.payment_date,
+                amount: c.coupon_per_100,
+                coupon: Some(YieldCouponDates {
+                    accrual_start: c.accrual_start,
+                    reference_start: fixed.map_or(c.accrual_start, |row| row.reference_start),
+                    reference_end: fixed.map_or(c.accrual_end, |row| row.reference_end),
+                    ex_coupon_date: ex,
+                }),
+            };
+            (ex.unwrap_or(c.payment_date), f)
         })
     }
 
     /// (Entitlement cutoff, payment date, cash per 100) in payment order.
+    pub(super) fn coupons_in_window(
+        &self,
+        start: Date,
+        end: Date,
+    ) -> impl Iterator<Item = (Date, Date, f64)> {
+        self.coupon_claims()
+            .filter(move |(detach, f)| start < *detach && *detach <= end && f.amount > 0.0)
+            .map(|(detach, f)| (detach, f.payment_date, f.amount))
+    }
+
     pub(super) fn cashflows_in_window(
         &self,
         start: Date,
         end: Date,
     ) -> impl Iterator<Item = (Date, Date, f64)> {
-        let coupons = self
-            .coupon_claims()
-            .filter(move |(detach, c)| start < *detach && *detach <= end && c.coupon_per_100 > 0.0)
-            .map(|(detach, c)| (detach, c.payment_date, c.coupon_per_100));
+        let coupons = self.coupons_in_window(start, end);
         let date = self.redemption_date;
         coupons.chain((start < date && date <= end).then_some((
             date,
@@ -373,7 +387,14 @@ impl DatedBondTerms {
         if settlement_date >= self.redemption_date {
             return Err(DatedBondOptionError::InvalidDates);
         }
-        if let Some(bond) = &self.ex_coupon_source {
+        if let Some(bond) = &self.fixed_source {
+            if self
+                .coupons
+                .iter()
+                .all(|c| settlement_date <= c.accrual_start)
+            {
+                return Ok(0.);
+            }
             return bond
                 .accrued_per_100(settlement_date)
                 .map_err(|_| DatedBondOptionError::InvalidInput);
@@ -414,15 +435,29 @@ impl DatedBondTerms {
         if settlement_date >= self.redemption_date {
             return Err(DatedBondOptionError::InvalidDates);
         }
+        let principal = YieldCashflow {
+            payment_date: self.redemption_date,
+            amount: self.redemption_per_100,
+            coupon: None,
+        };
         let mut out = Vec::with_capacity(self.coupons.len() + 1);
-        for (_, pay, amount) in self.cashflows_in_window(settlement_date, self.redemption_date) {
-            let tau = self
-                .coupon_dc
-                .year_fraction(settlement_date, pay, None, None);
-            if !tau.is_finite() || tau <= 0.0 {
+        let mut last = settlement_date;
+        let mut tau = 0.;
+        // A detached coupon still closes its yield interval. Even a zero
+        // interval can contain entitled cash on a later calendar date.
+        for (_, f) in self
+            .coupon_claims()
+            .chain(std::iter::once((self.redemption_date, principal)))
+            .filter(|(_, f)| f.payment_date > settlement_date)
+        {
+            tau += f.step_time(&self.coupon_dc, last, settlement_date);
+            if !tau.is_finite() || tau < 0. {
                 return Err(DatedBondOptionError::InvalidDates);
             }
-            out.push((pay, tau, amount));
+            if f.amount > 0. && !f.is_ex_coupon(settlement_date) {
+                out.push((f.payment_date, tau, f.amount));
+            }
+            last = f.payment_date;
         }
         Ok(out)
     }
@@ -438,7 +473,7 @@ impl DatedBondTerms {
         if settlement_date < as_of {
             return Err(DatedBondOptionError::InvalidDates);
         }
-        let t_settle = curve_dc.year_fraction(as_of, settlement_date, None, None);
+        let t_settle = curve_time(curve_dc, as_of, settlement_date);
         if !t_settle.is_finite() || t_settle < 0.0 || !repo_spread.all_lanes_finite() {
             return Err(DatedBondOptionError::InvalidDates);
         }
@@ -450,15 +485,31 @@ impl DatedBondTerms {
         if !df_settle.all_lanes_finite() || df_settle.val() <= 0.0 {
             return Err(DatedBondOptionError::InvalidInput);
         }
+        let flows = self.entitled_flows_from_settlement(settlement_date)?;
+        let dirty_fwd =
+            Self::forward_dirty_price(&flows, curve, curve_dc, t_settle, df_settle, repo_spread)?;
+        let (y_fwd, mac_dur, mod_dur) =
+            self.solve_forward_yield_and_durations(&flows, dirty_fwd)?;
+        Ok((df_settle, dirty_fwd, y_fwd, mac_dur, mod_dur))
+    }
+
+    fn forward_dirty_price<T: Real, C: YieldTermStructure<T> + ?Sized>(
+        flows: &[(Date, f64, f64)],
+        curve: &C,
+        curve_dc: &DayCounter,
+        t_settle: f64,
+        df_settle: T,
+        repo_spread: T,
+    ) -> Result<T, DatedBondOptionError> {
+        let as_of = curve.reference_date();
         let df_repo = df_settle * (-repo_spread * t_settle).exp();
         if !df_repo.all_lanes_finite() || df_repo.val() <= 0.0 {
             return Err(DatedBondOptionError::InvalidInput);
         }
 
-        let flows = self.entitled_flows_from_settlement(settlement_date)?;
-        let mut pv_0 = T::zero();
-        for &(pay_date, _, cf) in &flows {
-            let t_pay = curve_dc.year_fraction(as_of, pay_date, None, None);
+        let mut dirty_fwd = T::zero();
+        for &(pay_date, _, cf) in flows {
+            let t_pay = curve_time(curve_dc, as_of, pay_date);
             if !t_pay.is_finite() || t_pay < t_settle {
                 return Err(DatedBondOptionError::InvalidDates);
             }
@@ -466,16 +517,13 @@ impl DatedBondTerms {
             if !df_pay.all_lanes_finite() || df_pay.val() <= 0.0 {
                 return Err(DatedBondOptionError::InvalidInput);
             }
-            pv_0 += df_pay * cf;
+            dirty_fwd += mul_ratio(T::from_f64(cf), df_pay, df_repo);
         }
-        let dirty_fwd = pv_0 / df_repo;
         if !dirty_fwd.all_lanes_finite() || dirty_fwd.val() <= 0.0 {
             return Err(DatedBondOptionError::InvalidInput);
         }
 
-        let (y_fwd, mac_dur, mod_dur) =
-            self.solve_forward_yield_and_durations(&flows, dirty_fwd)?;
-        Ok((df_settle, dirty_fwd, y_fwd, mac_dur, mod_dur))
+        Ok(dirty_fwd)
     }
 
     fn solve_forward_yield_and_durations<T: Real>(
@@ -483,189 +531,148 @@ impl DatedBondTerms {
         flows: &[(Date, f64, f64)],
         target_dirty: T,
     ) -> Result<(T, T, T), DatedBondOptionError> {
-        let target_0 = target_dirty.val();
-        if !target_0.is_finite() || target_0 <= 0.0 {
-            return Err(DatedBondOptionError::YieldSolveFailed);
+        use DatedBondOptionError::YieldSolveFailed;
+        let target = target_dirty.val();
+        if !target.is_finite() || target <= 0. || !flows.iter().any(|f| f.1 > 0.) {
+            return Err(YieldSolveFailed);
         }
-
-        let eval_jet = |y: f64| -> Option<(f64, f64, f64)> {
-            let mut p = 0.0;
-            let mut d1 = 0.0;
-            let mut d2 = 0.0;
-            match self.yield_compounding {
-                Compounding::Continuous => {
-                    for &(_, tau, cf) in flows {
-                        let disc = (-y * tau).exp();
-                        if !disc.is_finite() {
-                            return None;
-                        }
-                        let w = cf * disc;
-                        p += w;
-                        d1 -= tau * w;
-                        d2 += tau * tau * w;
-                    }
-                }
-                Compounding::Compounded(freq) => {
-                    let m = freq.periods_per_year() as f64;
-                    let base = 1.0 + y / m;
-                    if !base.is_finite() || base <= 0.0 {
-                        return None;
-                    }
-                    let inv_b = 1.0 / base;
-                    for &(_, tau, cf) in flows {
-                        let disc = base.powf(-m * tau);
-                        if !disc.is_finite() {
-                            return None;
-                        }
-                        let w = cf * disc;
-                        p += w;
-                        d1 -= tau * w * inv_b;
-                        d2 += tau * (tau + 1.0 / m) * w * inv_b * inv_b;
-                    }
-                }
-                _ => return None,
-            }
-            (p.is_finite() && d1.is_finite() && d2.is_finite() && d1 < 0.0).then_some((p, d1, d2))
+        // Both yield conventions have the same continuous-equivalent
+        // discount. Its price derivatives are the first two time moments.
+        let price = |z: f64| {
+            flows
+                .iter()
+                .fold(0., |p, &(_, t, cash)| p + cash * (-z * t).exp())
         };
-
-        let (p_zero, _, _) = eval_jet(0.0).ok_or(DatedBondOptionError::YieldSolveFailed)?;
-        let diff_zero = p_zero - target_0;
-        let mut y_star = if diff_zero == 0.0 {
-            0.0
-        } else {
-            let domain_lo = match self.yield_compounding {
-                Compounding::Compounded(freq) => -(freq.periods_per_year() as f64),
-                _ => f64::NEG_INFINITY,
-            };
-            let (mut lo, mut hi) = if diff_zero > 0.0 {
-                // P(0) > target => root is positive (since P is strictly decreasing).
-                let mut lo = 0.0;
-                let mut hi = 0.05;
-                let mut bracketed = false;
-                for _ in 0..128 {
-                    let Some((p_hi, _, _)) = eval_jet(hi) else {
-                        return Err(DatedBondOptionError::YieldSolveFailed);
-                    };
-                    if p_hi <= target_0 {
-                        bracketed = true;
-                        break;
-                    }
-                    lo = hi;
-                    hi *= 2.0;
-                }
-                if !bracketed {
-                    return Err(DatedBondOptionError::YieldSolveFailed);
-                }
-                (lo, hi)
-            } else {
-                // P(0) < target => root is negative, above domain_lo.
-                let mut hi = 0.0;
-                let mut lo = if domain_lo.is_finite() {
-                    0.5 * domain_lo
-                } else {
-                    -0.05
-                };
-                let mut bracketed = false;
-                for _ in 0..128 {
-                    if let Some((p_lo, _, _)) = eval_jet(lo) {
-                        if p_lo >= target_0 {
-                            bracketed = true;
-                            break;
-                        }
-                        hi = lo;
-                        lo = if domain_lo.is_finite() {
-                            0.5 * (lo + domain_lo)
-                        } else {
-                            2.0 * lo
-                        };
-                    } else if domain_lo.is_finite() {
-                        lo = 0.5 * (lo + hi);
-                    } else {
-                        return Err(DatedBondOptionError::YieldSolveFailed);
-                    }
-                }
-                if !bracketed {
-                    return Err(DatedBondOptionError::YieldSolveFailed);
-                }
-                (lo, hi)
-            };
-
-            let mut root = brent_solve(
-                |y| eval_jet(y).map_or(f64::NAN, |(p, _, _)| p - target_0),
-                lo,
-                hi,
-                1e-15,
-                200,
-            )
-            .map_err(|_| DatedBondOptionError::YieldSolveFailed)?;
-
-            for _ in 0..6 {
-                let Some((p, d1, _)) = eval_jet(root) else {
-                    break;
-                };
-                let err = p - target_0;
-                if err == 0.0 {
-                    break;
-                }
-                if err > 0.0 {
-                    lo = lo.max(root);
-                } else {
-                    hi = hi.min(root);
-                }
-                let cand = root - err / d1;
-                if cand > lo && cand < hi && cand != root {
-                    root = cand;
-                } else {
-                    break;
-                }
-            }
-            root
-        };
-
-        let (p0, d1, d2) = eval_jet(y_star).ok_or(DatedBondOptionError::YieldSolveFailed)?;
-        if (p0 - target_0).abs() > 1e-10 * target_0.max(1.0) {
-            return Err(DatedBondOptionError::YieldSolveFailed);
+        let at_zero = price(0.) - target;
+        let root =
+            solve_monotone_spread_brent(at_zero, at_zero.signum(), 160, YieldSolveFailed, |z| {
+                Ok(Some(price(z) - target))
+            })?;
+        let (mut d1, mut d2) = (0., 0.);
+        for &(_, t, cash) in flows {
+            let w = cash * (-root * t).exp() / target;
+            d1 -= t * w;
+            d2 += t * t * w;
         }
-        let _ = &mut y_star;
-
-        let y_fwd = try_ift_lift_1d(
-            y_star,
-            |_| T::from_f64(p0) - target_dirty,
+        if d1 >= 0. || (price(root) - target).abs() > 1e-10 * target {
+            return Err(YieldSolveFailed);
+        }
+        let z = ql_instruments::try_lift_cashflow_rate(
+            root,
+            || T::one() - target_dirty / target,
             T::from_f64(d1),
             d2,
-        )
-        .map_err(|_| DatedBondOptionError::YieldSolveFailed)?;
-
-        let mut weighted_pv = T::zero();
-        let mod_dur = match self.yield_compounding {
-            Compounding::Continuous => {
-                for &(_, tau, cf) in flows {
-                    weighted_pv += (-y_fwd * tau).exp() * (tau * cf);
-                }
-                weighted_pv / target_dirty
-            }
+            |z| {
+                let price = flows
+                    .iter()
+                    .fold(T::zero(), |p, &(_, t, cash)| p + (-z * t).exp() * cash);
+                Ok((price - target_dirty) / target)
+            },
+            |_| YieldSolveFailed,
+        )?;
+        let mac = flows.iter().fold(T::zero(), |sum, &(_, t, cash)| {
+            sum + ((-z * t).exp() * cash / target_dirty) * t
+        });
+        let (y, modified) = match self.yield_compounding {
+            Compounding::Continuous => (z, mac),
             Compounding::Compounded(freq) => {
-                let m = freq.periods_per_year() as f64;
-                let base = T::one() + y_fwd / m;
-                if !base.all_lanes_finite() || base.val() <= 0.0 {
-                    return Err(DatedBondOptionError::YieldSolveFailed);
+                let m = f64::from(freq.periods_per_year());
+                let y = (z / m).exp_m1() * m;
+                let factor = T::one() + y / m;
+                if factor.val() <= 0.
+                    || (price(m * (y.val() / m).ln_1p()) - target).abs() > 1e-10 * target
+                {
+                    return Err(YieldSolveFailed);
                 }
-                for &(_, tau, cf) in flows {
-                    weighted_pv += base.powf(-m * tau) * (tau * cf);
-                }
-                let mac = weighted_pv / target_dirty;
-                let mod_d = mac / base;
-                if !mac.all_lanes_finite() || !mod_d.all_lanes_finite() {
-                    return Err(DatedBondOptionError::YieldSolveFailed);
-                }
-                return Ok((y_fwd, mac, mod_d));
+                (y, mac / factor)
             }
             _ => return Err(DatedBondOptionError::InvalidInput),
         };
-        if !mod_dur.all_lanes_finite() {
-            return Err(DatedBondOptionError::YieldSolveFailed);
+        if ![y, mac, modified].iter().all(Real::all_lanes_finite) {
+            return Err(YieldSolveFailed);
         }
-        Ok((y_fwd, mod_dur, mod_dur))
+        Ok((y, mac, modified))
+    }
+}
+
+fn option_amounts<T: Real>(discount: T, notional: T, price: impl Fn(T) -> T) -> (T, T) {
+    let points = price(discount);
+    let hundred = T::from_f64(100.);
+    // The per-100 price can vanish before a large lot restores a
+    // representable premium. Let the scaled option kernel carry the lot.
+    let npv = if notional.val() <= 100. || points.val().abs() >= f64::MIN_POSITIVE {
+        mul_ratio(points, notional, hundred)
+    } else if (discount.val() * (notional.val() / 100.)).is_finite() {
+        price(mul_ratio(discount, notional, hundred))
+    } else {
+        // Keep a finite discount even if discount times lot size overflows.
+        let lots = (0.5 * f64::MAX / discount.val()).max(1.);
+        mul_ratio(price(discount * lots), notional, hundred * lots)
+    };
+    (points, npv)
+}
+
+impl<T: Real> BondOptionVolQuote<T> {
+    // Yield volatility is scaled by the dirty bond duration and, for
+    // futures, the selected deliverable's conversion factor.
+    #[allow(clippy::too_many_arguments)]
+    fn price(
+        self,
+        forward: T,
+        strike: T,
+        gap: T,
+        expiry: f64,
+        discount: T,
+        notional: T,
+        call: bool,
+        yield_and_sensitivity: impl FnOnce() -> Result<(T, T), DatedBondOptionError>,
+    ) -> Result<(T, T, T), DatedBondOptionError> {
+        use DatedBondOptionError::{InvalidStrikeOrShift, InvalidVolatility};
+        let vol = match self {
+            Self::ForwardPriceBlack { vol, .. } | Self::ForwardPriceNormal { vol } => vol,
+            Self::ForwardYieldBlack { yield_vol } | Self::ForwardYieldNormal { yield_vol } => {
+                yield_vol
+            }
+        };
+        if !vol.all_lanes_finite() || vol.val() < 0. {
+            return Err(InvalidVolatility);
+        }
+        let t = T::from_f64(expiry);
+        let normal = |sigma| {
+            let (points, npv) = option_amounts(discount, notional, |d| {
+                bachelier_price(gap, T::zero(), sigma, t, d, call)
+            });
+            (points, npv, sigma)
+        };
+        let black = |f: T, k: T, sigma| {
+            if f.val() <= 0. || k.val() <= 0. {
+                return Err(InvalidStrikeOrShift);
+            }
+            let (points, npv) = option_amounts(discount, notional, |d| {
+                black76_price_with_difference(f, k, gap, sigma, t, d, call)
+            });
+            Ok((points, npv, sigma))
+        };
+        match self {
+            Self::ForwardPriceBlack { shift, .. } => {
+                if !shift.all_lanes_finite() {
+                    return Err(InvalidStrikeOrShift);
+                }
+                black(forward + shift, strike + shift, vol)
+            }
+            Self::ForwardPriceNormal { .. } => Ok(normal(vol)),
+            Self::ForwardYieldBlack { .. } => {
+                if forward.val() <= 0. || strike.val() <= 0. {
+                    return Err(InvalidStrikeOrShift);
+                }
+                let (y, sensitivity) = yield_and_sensitivity()?;
+                if y.val() <= 0. {
+                    return Err(InvalidStrikeOrShift);
+                }
+                black(forward, strike, sensitivity / forward * y * vol)
+            }
+            Self::ForwardYieldNormal { .. } => Ok(normal(yield_and_sensitivity()?.1 * vol)),
+        }
     }
 }
 
@@ -838,7 +845,7 @@ impl<T: Real> DatedBondOption<T> {
             if self.expiry_date < as_of || self.settlement_date < self.expiry_date {
                 return Err(DatedBondOptionError::InvalidDates);
             }
-            let t_exp = curve_dc.year_fraction(as_of, self.expiry_date, None, None);
+            let t_exp = curve_time(curve_dc, as_of, self.expiry_date);
             if !t_exp.is_finite() || t_exp < 0.0 {
                 return Err(DatedBondOptionError::InvalidDates);
             }
@@ -866,87 +873,26 @@ impl<T: Real> DatedBondOption<T> {
                     (self.strike - settlement_accrued_per_100, self.strike)
                 }
             };
-            let forward_minus_strike = forward_clean_price - clean_strike;
-            let t_exp_val = T::from_f64(t_exp);
-
-            let (price_per_100, effective_price_vol) = match vol_quote {
-                BondOptionVolQuote::ForwardPriceBlack { vol, shift } => {
-                    if !vol.all_lanes_finite() || vol.val() < 0.0 {
-                        return Err(DatedBondOptionError::InvalidVolatility);
-                    }
-                    if !shift.all_lanes_finite() {
-                        return Err(DatedBondOptionError::InvalidStrikeOrShift);
-                    }
-                    let f_disp = forward_dirty_price + shift;
-                    let k_disp = dirty_strike + shift;
-                    if f_disp.val() <= 0.0 || k_disp.val() <= 0.0 {
-                        return Err(DatedBondOptionError::InvalidStrikeOrShift);
-                    }
-                    let undisc = black76_with_difference(
-                        f_disp,
-                        k_disp,
-                        forward_minus_strike,
-                        vol,
-                        t_exp_val,
-                        self.is_call,
-                    );
-                    (settlement_discount_factor * undisc, vol)
-                }
-                BondOptionVolQuote::ForwardPriceNormal { vol } => {
-                    if !vol.all_lanes_finite() || vol.val() < 0.0 {
-                        return Err(DatedBondOptionError::InvalidVolatility);
-                    }
-                    let p = bachelier_price(
-                        forward_dirty_price,
-                        dirty_strike,
-                        vol,
-                        t_exp_val,
-                        settlement_discount_factor,
-                        self.is_call,
-                    );
-                    (p, vol)
-                }
-                BondOptionVolQuote::ForwardYieldBlack { yield_vol } => {
-                    if !yield_vol.all_lanes_finite() || yield_vol.val() < 0.0 {
-                        return Err(DatedBondOptionError::InvalidVolatility);
-                    }
-                    if forward_yield.val() <= 0.0 || dirty_strike.val() <= 0.0 {
-                        return Err(DatedBondOptionError::InvalidStrikeOrShift);
-                    }
-                    // Absolute price diffusion is D_mod * B_dirty * y_fwd * sigma_y;
-                    // relative lognormal dirty-price vol is sigma_P_abs / B_dirty = D_mod * y_fwd * sigma_y.
-                    let normal_price_vol =
-                        forward_modified_duration * forward_dirty_price * forward_yield * yield_vol;
-                    let black_price_vol = normal_price_vol / forward_dirty_price;
-                    let undisc = black76_with_difference(
-                        forward_dirty_price,
-                        dirty_strike,
-                        forward_minus_strike,
-                        black_price_vol,
-                        t_exp_val,
-                        self.is_call,
-                    );
-                    (settlement_discount_factor * undisc, black_price_vol)
-                }
-                BondOptionVolQuote::ForwardYieldNormal { yield_vol } => {
-                    if !yield_vol.all_lanes_finite() || yield_vol.val() < 0.0 {
-                        return Err(DatedBondOptionError::InvalidVolatility);
-                    }
-                    let normal_price_vol =
-                        forward_modified_duration * forward_dirty_price * yield_vol;
-                    let p = bachelier_price(
-                        forward_dirty_price,
-                        dirty_strike,
-                        normal_price_vol,
-                        t_exp_val,
-                        settlement_discount_factor,
-                        self.is_call,
-                    );
-                    (p, normal_price_vol)
-                }
+            let gap = match self.strike_type {
+                BondOptionStrikeType::CleanPrice => forward_clean_price - self.strike,
+                BondOptionStrikeType::DirtyPrice => forward_dirty_price - self.strike,
             };
+            let (price_per_100, npv, effective_price_vol) = vol_quote.price(
+                forward_dirty_price,
+                dirty_strike,
+                gap,
+                t_exp,
+                settlement_discount_factor,
+                self.notional,
+                self.is_call,
+                || {
+                    Ok((
+                        forward_yield,
+                        forward_modified_duration * forward_dirty_price,
+                    ))
+                },
+            )?;
 
-            let npv = price_per_100 * (self.notional * 0.01);
             if ![
                 npv,
                 price_per_100,
@@ -1185,9 +1131,9 @@ impl<T: Real> DatedBondFutureOption<T> {
             {
                 return Err(DatedBondOptionError::InvalidDates);
             }
-            let t_exp = curve_dc.year_fraction(as_of, self.expiry_date, None, None);
-            let t_opt_pay = curve_dc.year_fraction(as_of, self.option_settlement_date, None, None);
-            let t_deliv = curve_dc.year_fraction(as_of, self.delivery_date, None, None);
+            let t_exp = curve_time(curve_dc, as_of, self.expiry_date);
+            let t_opt_pay = curve_time(curve_dc, as_of, self.option_settlement_date);
+            let t_deliv = curve_time(curve_dc, as_of, self.delivery_date);
             if !t_exp.is_finite()
                 || t_exp < 0.0
                 || !t_opt_pay.is_finite()
@@ -1222,31 +1168,18 @@ impl<T: Real> DatedBondFutureOption<T> {
 
             for (d, &s_repo) in self.deliverables.iter().zip(repo_spreads) {
                 let ai = d.bond.accrued_per_100(self.delivery_date)?;
-                let df_repo = df_deliv * (-s_repo * t_deliv).exp();
-                if !df_repo.all_lanes_finite() || df_repo.val() <= 0.0 {
-                    return Err(DatedBondOptionError::InvalidInput);
-                }
                 let flows = d.bond.entitled_flows_from_settlement(self.delivery_date)?;
-                let mut pv_0 = T::zero();
-                for &(pay_date, _, cf) in &flows {
-                    let t_pay = curve_dc.year_fraction(as_of, pay_date, None, None);
-                    if !t_pay.is_finite() || t_pay < t_deliv {
-                        return Err(DatedBondOptionError::InvalidDates);
-                    }
-                    let df_pay = discount_curve.discount_factor(t_pay);
-                    if !df_pay.all_lanes_finite() || df_pay.val() <= 0.0 {
-                        return Err(DatedBondOptionError::InvalidInput);
-                    }
-                    pv_0 += df_pay * cf;
-                }
-                let dirty_fwd = pv_0 / df_repo;
+                let dirty_fwd = DatedBondTerms::forward_dirty_price(
+                    &flows,
+                    discount_curve,
+                    curve_dc,
+                    t_deliv,
+                    df_deliv,
+                    s_repo,
+                )?;
                 let clean_fwd = dirty_fwd - ai;
                 let adj_quote = clean_fwd / d.conversion_factor;
-                if !dirty_fwd.all_lanes_finite()
-                    || dirty_fwd.val() <= 0.0
-                    || !clean_fwd.all_lanes_finite()
-                    || !adj_quote.all_lanes_finite()
-                {
+                if !clean_fwd.all_lanes_finite() || !adj_quote.all_lanes_finite() {
                     return Err(DatedBondOptionError::InvalidInput);
                 }
                 accrued_vec.push(ai);
@@ -1276,99 +1209,25 @@ impl<T: Real> DatedBondFutureOption<T> {
             let ctd_forward_clean_price = clean_fwds[ctd_index];
             let ctd_delivery_accrued_per_100 = accrued_vec[ctd_index];
             let futures_forward_price = deliverable_futures_quotes[ctd_index];
-            let f_minus_k = futures_forward_price - self.futures_strike;
-            let t_exp_val = T::from_f64(t_exp);
-
-            let (price_per_100, effective_futures_vol) = match vol_quote {
-                BondOptionVolQuote::ForwardPriceBlack { vol, shift } => {
-                    if !vol.all_lanes_finite() || vol.val() < 0.0 {
-                        return Err(DatedBondOptionError::InvalidVolatility);
-                    }
-                    if !shift.all_lanes_finite() {
-                        return Err(DatedBondOptionError::InvalidStrikeOrShift);
-                    }
-                    let f_disp = futures_forward_price + shift;
-                    let k_disp = self.futures_strike + shift;
-                    if f_disp.val() <= 0.0 || k_disp.val() <= 0.0 {
-                        return Err(DatedBondOptionError::InvalidStrikeOrShift);
-                    }
-                    let undisc = black76_with_difference(
-                        f_disp,
-                        k_disp,
-                        f_minus_k,
-                        vol,
-                        t_exp_val,
-                        self.is_call,
-                    );
-                    (option_discount_factor * undisc, vol)
-                }
-                BondOptionVolQuote::ForwardPriceNormal { vol } => {
-                    if !vol.all_lanes_finite() || vol.val() < 0.0 {
-                        return Err(DatedBondOptionError::InvalidVolatility);
-                    }
-                    let p = bachelier_price(
-                        futures_forward_price,
-                        self.futures_strike,
-                        vol,
-                        t_exp_val,
-                        option_discount_factor,
-                        self.is_call,
-                    );
-                    (p, vol)
-                }
-                BondOptionVolQuote::ForwardYieldBlack { yield_vol } => {
-                    if !yield_vol.all_lanes_finite() || yield_vol.val() < 0.0 {
-                        return Err(DatedBondOptionError::InvalidVolatility);
-                    }
-                    if futures_forward_price.val() <= 0.0 || self.futures_strike.val() <= 0.0 {
-                        return Err(DatedBondOptionError::InvalidStrikeOrShift);
-                    }
+            let (price_per_100, npv, effective_futures_vol) = vol_quote.price(
+                futures_forward_price,
+                self.futures_strike,
+                futures_forward_price - self.futures_strike,
+                t_exp,
+                option_discount_factor,
+                self.contract_notional,
+                self.is_call,
+                || {
                     let flows = ctd
                         .bond
                         .entitled_flows_from_settlement(self.delivery_date)?;
-                    let (y_fwd, _, mod_dur) = ctd
+                    let (y, _, duration) = ctd
                         .bond
                         .solve_forward_yield_and_durations(&flows, ctd_forward_dirty_price)?;
-                    if y_fwd.val() <= 0.0 {
-                        return Err(DatedBondOptionError::InvalidStrikeOrShift);
-                    }
-                    let normal_fut_vol =
-                        (mod_dur * ctd_forward_dirty_price * y_fwd * yield_vol) / ctd_cf;
-                    let black_fut_vol = normal_fut_vol / futures_forward_price;
-                    let undisc = black76_with_difference(
-                        futures_forward_price,
-                        self.futures_strike,
-                        f_minus_k,
-                        black_fut_vol,
-                        t_exp_val,
-                        self.is_call,
-                    );
-                    (option_discount_factor * undisc, black_fut_vol)
-                }
-                BondOptionVolQuote::ForwardYieldNormal { yield_vol } => {
-                    if !yield_vol.all_lanes_finite() || yield_vol.val() < 0.0 {
-                        return Err(DatedBondOptionError::InvalidVolatility);
-                    }
-                    let flows = ctd
-                        .bond
-                        .entitled_flows_from_settlement(self.delivery_date)?;
-                    let (_, _, mod_dur) = ctd
-                        .bond
-                        .solve_forward_yield_and_durations(&flows, ctd_forward_dirty_price)?;
-                    let normal_fut_vol = (mod_dur * ctd_forward_dirty_price * yield_vol) / ctd_cf;
-                    let p = bachelier_price(
-                        futures_forward_price,
-                        self.futures_strike,
-                        normal_fut_vol,
-                        t_exp_val,
-                        option_discount_factor,
-                        self.is_call,
-                    );
-                    (p, normal_fut_vol)
-                }
-            };
+                    Ok((y, duration * ctd_forward_dirty_price / ctd_cf))
+                },
+            )?;
 
-            let npv = price_per_100 * (self.contract_notional * 0.01);
             if ![
                 npv,
                 price_per_100,

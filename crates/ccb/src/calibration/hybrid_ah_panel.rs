@@ -1,13 +1,11 @@
-use super::core_lm::{CbCalibrationObjective, QuoteConvention, validate_joint_quote};
+use super::core_lm::{QuoteConvention, contractual_quote};
 use super::delivery_panel::{
-    CbDeliveryCalibrationConfig, CbDeliveryCalibrationReport, CbDeliveryPanelRow,
-    DeliveryDerivativeStatus, DeliveryEvaluation, DeliveryFitQuote, DeliveryPanelClaim,
-    bounded_delivery_fit, delivery_fit_error, delivery_native_quote, validate_delivery_fit_config,
+    CbDeliveryCalibrationConfig, CbDeliveryCalibrationReport, DeliveryDerivativeStatus,
+    DeliveryEvaluation, DeliveryFitQuote, bounded_delivery_fit, delivery_fit_error,
+    delivery_oas_root, loading_range, scaled_quote_inverse, validate_delivery_fit_config,
     zero_jump,
 };
-use super::joint_and_svd::{
-    DataSvd, huber_loss, jump_fit_market, merge_delivery_status, ordered_sum, prior_loss,
-};
+use super::joint_and_svd::{jump_fit_market, merge_delivery_status, ordered_sum};
 use crate::errors::CbPricingError;
 use crate::market::ConvertibleMarketSnapshot;
 use crate::pide::{
@@ -196,16 +194,13 @@ fn hybrid_shifts(
     row: &CbHybridDeliveryPanelRow<'_>,
     x: &[f64],
 ) -> Vec<(HybridDeliveryFitParameter, f64)> {
-    let mut sums: Vec<(HybridDeliveryFitParameter, f64)> = vec![];
-    for l in row.loadings {
-        let v = l.coefficient * x[l.column];
-        if let Some((_, s)) = sums.iter_mut().find(|(p, _)| *p == l.parameter) {
-            *s += v;
-        } else {
-            sums.push((l.parameter, v));
-        }
-    }
-    sums
+    row.loadings
+        .chunk_by(|a, b| a.parameter == b.parameter)
+        .map(|g| {
+            let v = ordered_sum(g.iter().map(|l| l.coefficient * x[l.column]));
+            (g[0].parameter, v)
+        })
+        .collect()
 }
 fn hybrid_trial_price(
     row: &CbHybridDeliveryPanelRow<'_>,
@@ -459,85 +454,40 @@ fn hybrid_native_quote(
         return Ok((price, 1.0));
     };
     if quote.convention != QuoteConvention::Oas {
-        let policy = ConversionDeliveryPolicy {
-            ..match row.model {
-                HybridDeliveryPanelModel::CrossCurrency { delivery, .. } => *delivery,
-                HybridDeliveryPanelModel::Ah { config } => *config.a_delivery,
-                HybridDeliveryPanelModel::RawAh { config } => *config.a_delivery,
-            }
-        };
-        let r = CbDeliveryPanelRow {
-            contract: row.contract,
-            market: row.market,
-            jumps: None,
-            delivery: &policy,
-            clauses: row.clauses,
-            claim: DeliveryPanelClaim::LiveConvertible,
-            quote: row.quote,
-            spreads: DeliverySpreads::default(),
-            loadings: &[],
-            oas_reference: None,
-        };
-        return delivery_native_quote(&r, &CbDeliveryCalibrationConfig::default(), price, work);
+        return contractual_quote(row.contract, price, quote.convention);
     }
     let reference = row
         .oas_reference
         .ok_or_else(|| delivery_fit_error("OAS quote requires immutable hybrid reference"))?;
-    let (mut lo, mut hi) = reference.bracket;
-    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
-        return Err(delivery_fit_error("invalid hybrid OAS bracket"));
-    }
     let reference_row = CbHybridDeliveryPanelRow {
         market: reference.market,
         model: reference.model,
         ..*row
     };
-    let mut value_at = |z| -> Result<f64, CbPricingError> {
+    let mut price_at = |z, parameters: &[HybridDeliveryRiskParameter]| {
         let r = hybrid_trial_price(
             &reference_row,
             &[(HybridDeliveryFitParameter::LiquidityOas, z)],
-            &[],
+            parameters,
             false,
         )?;
         work[0] += r.primal_rollbacks;
         work[1] += r.transport_steps;
-        Ok(r.valuation.model_price - price)
+        Ok::<_, CbPricingError>(r)
     };
-    let mut left = value_at(lo)?;
-    if left * value_at(hi)? > 0.0 {
-        return Err(delivery_fit_error("hybrid OAS target outside bracket"));
+    let root = delivery_oas_root(reference.bracket, |z| {
+        Ok(price_at(z, &[])?.valuation.model_price - price)
+    })?;
+    let jet = price_at(root, &[HybridDeliveryRiskParameter::LiquidityOas])?;
+    let slope = jet.price_tangents[0];
+    if !slope.is_finite() || slope >= -1e-12 {
+        return Err(delivery_fit_error(
+            "singular/nonmonotone hybrid OAS reference",
+        ));
     }
-    for _ in 0..90 {
-        let mid = (lo + hi) * 0.5;
-        let f = value_at(mid)?;
-        if f.abs() < 1e-12 || hi - lo < 1e-14 {
-            let r = hybrid_trial_price(
-                &reference_row,
-                &[(HybridDeliveryFitParameter::LiquidityOas, mid)],
-                &[HybridDeliveryRiskParameter::LiquidityOas],
-                false,
-            )?;
-            work[0] += r.primal_rollbacks;
-            work[1] += r.transport_steps;
-            let slope = r.price_tangents[0];
-            if !slope.is_finite() || slope >= -1e-12 {
-                return Err(delivery_fit_error(
-                    "singular/nonmonotone hybrid OAS reference",
-                ));
-            }
-            return Ok((mid, 1.0 / slope));
-        }
-        if f.signum() == left.signum() {
-            lo = mid;
-            left = f;
-        } else {
-            hi = mid;
-        }
-    }
-    Err(CbPricingError::Solver(
-        "hybrid OAS iterations exhausted".into(),
-    ))
+    Ok((root, 1.0 / slope))
 }
+
 fn hybrid_evaluate(
     rows: &[CbHybridDeliveryPanelRow<'_>],
     cfg: &CbDeliveryCalibrationConfig,
@@ -546,18 +496,7 @@ fn hybrid_evaluate(
     work: &mut [usize; 2],
 ) -> Result<DeliveryEvaluation, CbPricingError> {
     let n = x.len();
-    let mut e = DeliveryEvaluation {
-        quotes: vec![],
-        residuals: vec![],
-        cash: vec![],
-        jac: vec![],
-        cash_jac: vec![],
-        data: vec![],
-        robust: vec![],
-        status: vec![],
-        objective: 0.0,
-    };
-    let mut losses = vec![];
+    let mut e = DeliveryEvaluation::default();
     for row in rows {
         let shifts = hybrid_shifts(row, x);
         let parameters: Vec<_> = shifts.iter().map(|(p, _)| p.direction().0).collect();
@@ -565,56 +504,36 @@ fn hybrid_evaluate(
         work[0] += r.primal_rollbacks;
         work[1] += r.transport_steps;
         let (quote, slope) = hybrid_native_quote(row, r.valuation.model_price, work)?;
-        let (target, weight, scale) = row.quote.data();
-        let residual = (quote - target) / scale;
-        let mut jac = vec![0.0; n];
-        let mut cash = jac.clone();
-        for l in row.loadings {
-            let (p, sign) = l.parameter.direction();
-            let k = parameters.iter().position(|q| *q == p).unwrap();
-            jac[l.column] += slope * r.price_tangents[k] * sign * l.coefficient;
-            cash[l.column] += r.cash_component_tangents[k] * sign * l.coefficient;
+        let mut jac = Vec::with_capacity(n);
+        let mut cash = Vec::with_capacity(n);
+        for j in 0..n {
+            let terms = |tangents: &[f64]| {
+                ordered_sum(
+                    row.loadings
+                        .chunk_by(|a, b| a.parameter == b.parameter)
+                        .zip(tangents)
+                        .filter_map(|(g, &v)| {
+                            g.iter()
+                                .find(|l| l.column == j)
+                                .map(|l| l.coefficient * l.parameter.direction().1 * v)
+                        }),
+                )
+            };
+            jac.push(slope * terms(&r.price_tangents));
+            cash.push(terms(&r.cash_component_tangents));
         }
-        let delta = cfg.huber_delta.unwrap_or(f64::INFINITY);
-        let robust = if residual.abs() > delta {
-            delta / residual.abs()
-        } else {
-            1.0
-        };
-        losses.push(weight * huber_loss(residual, delta));
-        e.data.push(
-            jac.iter()
-                .zip(&cfg.scales)
-                .map(|(j, a)| weight.sqrt() * j * a / scale)
-                .collect(),
-        );
         e.quotes.push(quote);
-        e.residuals.push(residual);
         e.cash.push(r.valuation.bond_floor);
         e.jac.push(jac);
         e.cash_jac.push(cash);
-        e.robust.push(robust);
         e.status.push(r.derivative_status.iter().copied().fold(
             DeliveryDerivativeStatus::SmoothBranch,
             merge_delivery_status,
         ));
     }
-    losses.extend((0..n).map(|j| {
-        prior_loss(
-            x[j],
-            cfg.prior_center[j],
-            cfg.prior_precision[j],
-            cfg.scales[j],
-        )
-    }));
-    e.objective = ordered_sum(losses.into_iter());
-    if !e.objective.is_finite() || e.data.iter().flatten().any(|x| !x.is_finite()) {
-        return Err(CbPricingError::NonFiniteResult);
-    }
-    Ok(e)
+    Ok(e.finish(rows.iter().map(|r| r.quote), cfg, x))
 }
 
-#[allow(clippy::needless_range_loop)]
 pub fn calibrate_cb_cross_currency_ah_delivery_panel_joint(
     rows: &[CbHybridDeliveryPanelRow<'_>],
     config: &CbHybridDeliveryCalibrationConfig,
@@ -629,42 +548,43 @@ pub fn calibrate_cb_cross_currency_ah_delivery_panel_joint(
     {
         return Err(CbPricingError::ResourceLimit("hybrid panel storage".into()));
     }
-    if !quotes.iter().any(|q| q.data().1 > 0.0) {
-        return Err(delivery_fit_error("empty hybrid data information"));
-    }
-    let mut admission_work = [0usize; 2];
-    for row in rows {
-        let (target, weight, scale) = row.quote.data();
-        if !target.is_finite()
-            || !weight.is_finite()
-            || weight < 0.0
-            || !scale.is_finite()
-            || scale <= 0.0
-            || row
-                .loadings
-                .iter()
-                .any(|l| l.column >= cfg.initial_shifts.len() || !l.coefficient.is_finite())
-        {
-            return Err(delivery_fit_error("invalid hybrid row/quote/loading"));
-        }
-        if let DeliveryFitQuote::Bond { quote, .. } = row.quote {
-            validate_joint_quote(&quote, &CbCalibrationObjective::default())?;
-        }
-        // Aggregate duplicate loadings before taking each physical parameter's box extrema.
-        let base = hybrid_shifts(row, &vec![0.0; cfg.initial_shifts.len()]);
-        let mut low = base.clone();
-        let mut high = base;
-        for (low_entry, high_entry) in low.iter_mut().zip(high.iter_mut()) {
-            for j in 0..cfg.initial_shifts.len() {
-                let a: f64 = row
-                    .loadings
+    let grouped = rows
+        .iter()
+        .map(|r| {
+            super::bond_halt_queue_panel::grouped_loadings(
+                r.loadings
                     .iter()
-                    .filter(|l| l.parameter == low_entry.0 && l.column == j)
-                    .map(|l| l.coefficient)
-                    .sum();
-                low_entry.1 += (a * cfg.bounds[j].0).min(a * cfg.bounds[j].1);
-                high_entry.1 += (a * cfg.bounds[j].0).max(a * cfg.bounds[j].1);
-            }
+                    .map(|l| (l.column, l.parameter, l.coefficient)),
+                cfg.bounds.len(),
+            )
+            .map(|v| {
+                v.into_iter()
+                    .map(
+                        |(column, parameter, coefficient)| HybridDeliveryParameterLoading {
+                            column,
+                            parameter,
+                            coefficient,
+                        },
+                    )
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|e| delivery_fit_error(&e.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = rows
+        .iter()
+        .zip(&grouped)
+        .map(|(r, l)| CbHybridDeliveryPanelRow { loadings: l, ..*r })
+        .collect::<Vec<_>>();
+    let mut admission_work = [0usize; 2];
+    for row in &rows {
+        let mut low = Vec::new();
+        let mut high = Vec::new();
+        for group in row.loadings.chunk_by(|a, b| a.parameter == b.parameter) {
+            let [lo, hi] =
+                loading_range(&cfg.bounds, group.iter().map(|l| (l.column, l.coefficient)))?;
+            low.push((group[0].parameter, lo));
+            high.push((group[0].parameter, hi));
         }
         for shifts in [&low, &high] {
             let priced = hybrid_trial_price(row, shifts, &[], false)?;
@@ -686,7 +606,7 @@ pub fn calibrate_cb_cross_currency_ah_delivery_panel_joint(
         }
     }
     let mut fit = bounded_delivery_fit(&quotes, &cfg, |x, refine, work| {
-        hybrid_evaluate(rows, &cfg, x, refine, work)
+        hybrid_evaluate(&rows, &cfg, x, refine, work)
     })?;
     fit.primal_rollbacks += admission_work[0];
     fit.transport_steps += admission_work[1];
@@ -725,7 +645,8 @@ pub fn solve_cb_delivery_fx_basis_h_borrow_and_oas(
     };
     for j in 0..3 {
         if let Some(x) = config.fixed[j] {
-            if !x.is_finite() || x < config.bounds[j].0 || x > config.bounds[j].1 {
+            let (lo, hi) = config.bounds[j];
+            if !x.is_finite() || !lo.is_finite() || !hi.is_finite() || x < lo || x > hi {
                 return Err(delivery_fit_error("fixed hybrid spread outside bounds"));
             }
             cfg.bounds[j] = (x, x);
@@ -742,6 +663,7 @@ pub fn solve_cb_delivery_fx_basis_h_borrow_and_oas(
             .iter()
             .all(|r| r.abs() <= config.quote_tolerance);
     let inverse = if exact
+        && fit.identifiable
         && rows.len() == free.len()
         && !free.is_empty()
         && free.iter().all(|&j| !fit.active_bounds[j])
@@ -750,26 +672,9 @@ pub fn solve_cb_delivery_fx_basis_h_borrow_and_oas(
             .iter()
             .all(|s| *s == DeliveryDerivativeStatus::SmoothBranch)
     {
-        let matrix: Vec<Vec<_>> = fit
-            .quote_jacobian
-            .iter()
-            .map(|r| free.iter().map(|&j| r[j]).collect())
-            .collect();
-        let svd = DataSvd::new(&matrix);
-        (svd.rank(config.rank_tolerance) == free.len()).then(|| {
-            (0..rows.len())
-                .map(|i| {
-                    let mut rhs = vec![0.0; rows.len()];
-                    rhs[i] = 1.0;
-                    let x = svd.solve(&rhs, config.rank_tolerance);
-                    let mut v = [0.0; 3];
-                    for (k, &j) in free.iter().enumerate() {
-                        v[j] = x[k];
-                    }
-                    v
-                })
-                .collect()
-        })
+        let quotes: Vec<_> = rows.iter().map(|r| r.quote).collect();
+        scaled_quote_inverse(&fit, &quotes, &cfg.scales, &free, config.rank_tolerance)
+            .map(|cols| cols.into_iter().map(|v| [v[0], v[1], v[2]]).collect())
     } else {
         None
     };

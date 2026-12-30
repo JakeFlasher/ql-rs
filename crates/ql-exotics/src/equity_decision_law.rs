@@ -2,7 +2,8 @@
 //! Each branch has its own forward, residual total standard deviation and cash DF.
 mod integrate;
 mod regions;
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
+pub(crate) use ql_math::scaled_math::log_ratio;
 use ql_vol::black::black76_with_difference;
 
 #[derive(Debug, Copy, Clone)]
@@ -59,13 +60,6 @@ pub enum EquityDecisionError {
 use EquityDecisionError as E;
 fn finite<T: Real>(x: T) -> Result<T, E> {
     x.all_lanes_finite().then_some(x).ok_or(E::Numerical)
-}
-fn log_ratio<T: Real>(a: T, b: T) -> T {
-    if (a.val() - b.val()).abs() < 0.5 * b.val() {
-        ((a - b) / b).ln_1p()
-    } else {
-        a.ln() - b.ln()
-    }
 }
 #[derive(Copy, Clone, Debug)]
 struct Branch<T: Real> {
@@ -137,10 +131,11 @@ impl<T: Real> Branch<T> {
             cash: self.cash.val(),
         }
     }
-    // Discounted intrinsic affine coefficients in the common multiplier + remaining time value.
+    // Intrinsic affine coefficients and time value. Keep the decision fee
+    // separate until the two strikes have cancelled.
     fn parts(self, x: T, m: T, n: T) -> (T, T, T) {
         let Some(v) = self.v else {
-            return (T::zero(), self.cash, T::zero());
+            return (T::zero(), T::zero(), T::zero());
         };
         let f = v.forward * m;
         let k = v.strike * n;
@@ -152,12 +147,9 @@ impl<T: Real> Branch<T> {
         };
         let phi = v.phi() * self.sign;
         let (a, b) = if itm {
-            (
-                v.forward * v.discount * phi,
-                self.cash - v.discount * v.strike * phi,
-            )
+            (v.forward * v.discount * phi, -v.discount * v.strike * phi)
         } else {
-            (T::zero(), self.cash)
+            (T::zero(), T::zero())
         };
         let tv = if v.stddev.val() > 0. && v.strike.val() > 0. {
             black76_with_difference(
@@ -175,23 +167,22 @@ impl<T: Real> Branch<T> {
         (a, b, tv)
     }
     fn limits(self, upper: bool) -> (f64, f64) {
-        let c = self.cash.val();
-        let Some(v) = self.v else { return (0., c) };
+        let Some(v) = self.v else { return (0., 0.) };
         if upper || v.strike.val() == 0. {
             if v.is_call {
                 (
                     self.sign * v.discount.val() * v.forward.val(),
-                    c - self.sign * v.discount.val() * v.strike.val(),
+                    -self.sign * v.discount.val() * v.strike.val(),
                 )
             } else {
-                (0., c)
+                (0., 0.)
             }
         } else if v.is_call {
-            (0., c)
+            (0., 0.)
         } else {
             (
                 -self.sign * v.discount.val() * v.forward.val(),
-                c + self.sign * v.discount.val() * v.strike.val(),
+                self.sign * v.discount.val() * v.strike.val(),
             )
         }
     }
@@ -245,7 +236,50 @@ fn gap<T: Real>(a: Branch<T>, b: Branch<T>, x: T) -> T {
     };
     let (aa, ab, at) = a.parts(x, m, n);
     let (ba, bb, bt) = b.parts(x, m, n);
-    scaled_diff(aa - ba, bb - ab, x, m, n) + (at - bt)
+    scaled_diff(aa - ba, bb - ab, x, m, n) + (a.cash - b.cash) * n + (at - bt)
+}
+
+// When both legs of a chooser are far OTM their marks and their slopes
+// may all round to zero. Factor out the common normal density in Black:
+// log V = log(DF A) - y²/2 + log(M(y) - M(y+s)) + const, where A is
+// the forward for a call and strike for a put. M is the upper Mills ratio.
+// Return the log mark and its first two log-multiplier derivatives.
+fn chooser_tail<T: Real>(a: Branch<T>, b: Branch<T>, x: T) -> Option<(T, T, f64)> {
+    let (a, b) = (a.v?, b.v?);
+    if !a.is_call || b.is_call {
+        return None;
+    }
+    let log_mark = |v: DecisionVanilla<T>| {
+        let s = v.stddev;
+        if s.val() == 0. || v.strike.val() == 0. {
+            return None;
+        }
+        let y = -(log_ratio(v.forward, v.strike) + x) * v.phi() / s - s * 0.5;
+        if y.val() < 20. {
+            return None;
+        }
+        let m = ql_math::normal_mills_ratio_ad(y);
+        let n = ql_math::normal_mills_ratio_ad(y + s);
+        let raw = m - n;
+        let d = ql_math::scaled_normal_mills_drop(y.val(), s.val()).to_f64();
+        let drop = raw - T::from_f64(raw.val()) + T::from_f64(d);
+        let base = if v.is_call {
+            v.forward.ln() + x
+        } else {
+            v.strike.ln()
+        };
+        let mark = v.discount.ln() + base - y * y * 0.5 + drop.ln();
+        let dx = if v.is_call { m } else { -n } / drop;
+        let dxx = dx.val() + 1. / (s.val() * d) - dx.val().powi(2);
+        Some((mark, dx, dxx))
+    };
+    let (av, ad, add) = log_mark(a)?;
+    let (bv, bd, bdd) = log_mark(b)?;
+    Some((av - bv, ad - bd, add - bdd))
+}
+
+fn comparison(a: Branch<f64>, b: Branch<f64>, x: f64) -> Result<f64, E> {
+    finite(chooser_tail(a, b, x).map_or_else(|| gap(a, b, x), |v| v.0))
 }
 impl<T: Real> EquityDecisionLaw<T> {
     /// Fees/compound strikes are nonnegative decision-date values. Compound first
@@ -253,7 +287,10 @@ impl<T: Real> EquityDecisionLaw<T> {
     /// strictly owed, else lapse at zero. Writer extends at equality. At s=0
     /// return the stated tie branch (not a differentiable exercise probability).
     pub fn expectation(self, first_stddev: T) -> Result<EquityDecisionExpectation<T>, E> {
-        let s = first_stddev;
+        TapeScope::rollback_on_err(|| self.expectation_inner(first_stddev))
+    }
+
+    fn choices(self, s: T) -> Result<Choices<T>, E> {
         if !s.all_lanes_finite() || s.val() < 0. {
             return Err(E::Terms);
         }
@@ -311,7 +348,6 @@ impl<T: Real> EquityDecisionLaw<T> {
             }
             _ => return Err(E::Terms),
         };
-        let q = Choices { a, b, mode };
         if [a, b]
             .iter()
             .filter_map(|br| br.v)
@@ -322,14 +358,19 @@ impl<T: Real> EquityDecisionLaw<T> {
             // fixed model boundary here, not a volatility Greek.
             return Err(E::Boundary);
         }
+        Ok(Choices { a, b, mode })
+    }
+
+    fn expectation_inner(self, s: T) -> Result<EquityDecisionExpectation<T>, E> {
+        let q = self.choices(s)?;
         if s.val() == 0. {
             let (pick, tie) = q.pick(0.)?;
             let chosen = q.branch(pick);
             let chosen_kink = chosen.v.is_some_and(|v| {
                 v.stddev.val() == 0.
                     && v.strike.val() > 0.
-                    && (v.forward - v.strike).val() == 0.
-                    && ((v.forward - v.strike).has_nonzero_derivative_lanes()
+                    && v.forward.val() == v.strike.val()
+                    && (!v.forward.same_value_and_risk(&v.strike)
                         || s.has_nonzero_derivative_lanes())
             });
             if chosen_kink || (tie && s.has_nonzero_derivative_lanes()) {
@@ -358,7 +399,7 @@ impl<T: Real> Choices<T> {
     fn pick(self, x: f64) -> Result<(Pick, bool), E> {
         let a = self.a.raw();
         let b = self.b.raw();
-        let ab = finite(gap(a, b, x))?;
+        let ab = comparison(a, b, x)?;
         let a0 = finite(gap(a, Branch::zero(), x))?;
         // In a strict Black tail the conditional option is positive even if its rounded mark is zero.
         let positive = |p: Branch<f64>| {
@@ -391,7 +432,7 @@ impl<T: Real> Choices<T> {
                 let (aa, ac, _) = a.parts(x, m, n);
                 let (ba, bc, _) = b.parts(x, m, n);
                 let pure_time_value = ab == 0.
-                    && scaled_diff(aa - ba, bc - ac, x, m, n) == 0.
+                    && scaled_diff(aa - ba, bc - ac, x, m, n) + (a.cash - b.cash) * n == 0.
                     && b.v.is_some_and(|v| v.stddev > 0. && v.strike > 0.);
                 let intrinsic_kink =
                     a.v.is_some_and(|v| v.strike > 0. && log_ratio(v.forward, v.strike) + x == 0.);

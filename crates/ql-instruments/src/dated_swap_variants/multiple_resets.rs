@@ -3,14 +3,17 @@
 //! `ql/instruments/zerocouponswap.cpp`).
 
 use super::DatedSwapVariantError;
+use crate::dated_swap_helper::{discounted_accrual, net_coupon_cash};
+use crate::{DailySpreadAccrual, overnight_coupon::scaled_cash};
 use crate::{
     IndexMarket, OvernightConvention, OvernightCoupon, SwapPayment, SwapType, SwapValuationDates,
 };
-use ql_ad::{Real, try_ift_lift_1d};
+use ql_ad::{Real, ScaledJetCoeff as Wide};
 use ql_curves::{
-    CashflowDiscount, Compounding, FixedCouponPeriod, FixingPolicy, FrozenDiscount, IndexFixings,
-    InterestRate, RateIndex, RateIndexError, YieldTermStructure,
+    CashflowDiscount, Compounding, FixedCouponPeriod, FixingPolicy, IndexFixings, InterestRate,
+    RateIndex, RateIndexError, YieldTermStructure,
 };
+use ql_math::sample_moments::OrderedSum;
 use ql_time::{
     BusinessDayConvention, Date, DateGenerationRule, DayCounter, Frequency, Period, Schedule,
     ScheduleBuilder, TimeError,
@@ -52,6 +55,11 @@ pub struct MultipleResetsCoupon {
     accrual: f64,
     resets: Vec<SubPeriodReset>,
     latest_maturity: Date,
+}
+
+enum ResetAccrual<T: Real> {
+    Average { base: T, weight: f64 },
+    Compound(DailySpreadAccrual<T>),
 }
 
 impl MultipleResetsCoupon {
@@ -115,6 +123,9 @@ impl MultipleResetsCoupon {
                     false,
                 )?
             };
+            if fixing_date > payment {
+                return Err(DatedSwapVariantError::InvalidTerms);
+            }
             let obs = index.resolve(fixing_date)?;
             let dt = index.day_counter().year_fraction(w[0], w[1], None, None);
             if !dt.is_finite() || dt <= 0.0 {
@@ -179,70 +190,84 @@ impl MultipleResetsCoupon {
         self.latest_maturity
     }
 
-    fn base_fixings<T: Real, C: YieldTermStructure<T> + ?Sized>(
+    fn evaluate<T: Real, C: YieldTermStructure<T> + ?Sized>(
         &self,
         market: &IndexMarket<'_, C>,
-    ) -> Result<Vec<T>, DatedSwapVariantError> {
+        method: SubPeriodMethod,
+        notional: f64,
+        gearing: T,
+        rate_spread: T,
+        coupon_spread: T,
+    ) -> Result<(MultipleResetsCouponValue<T>, ResetAccrual<T>), DatedSwapVariantError> {
         if self.index.as_ref() != market.history.index() {
             return Err(RateIndexError::WrongHistory.into());
         }
-        let mut out = Vec::with_capacity(self.resets.len());
-        for r in &self.resets {
-            let f = self.index.fixing(
+        let fixing = |r: &SubPeriodReset| {
+            self.index.fixing(
                 r.fixing_date,
                 market.as_of,
                 market.policy,
                 market.history,
                 market.forward,
                 market.curve_clock,
-            )?;
-            out.push(f);
-        }
-        Ok(out)
-    }
-
-    fn eval_from_fixings<T: Real>(
-        &self,
-        fixings: &[T],
-        method: SubPeriodMethod,
-        notional: f64,
-        gearing: T,
-        rate_spread: T,
-        coupon_spread: T,
-    ) -> Result<MultipleResetsCouponValue<T>, DatedSwapVariantError> {
-        let sub_period_rate = match method {
+            )
+        };
+        let (gain, equation) = match method {
             SubPeriodMethod::Averaging => {
-                let mut sum = T::zero();
-                for (r, &f) in self.resets.iter().zip(fixings) {
-                    sum += (f + rate_spread) * r.dt;
+                let mut value = OrderedSum::default();
+                let mut base = OrderedSum::default();
+                let mut weight = 0.;
+                for r in &self.resets {
+                    let f = fixing(r)?;
+                    value.add((f + rate_spread) * r.dt);
+                    base.add(f * r.dt);
+                    weight += r.dt;
                 }
-                sum / self.accrual
+                (
+                    value.value(),
+                    ResetAccrual::Average {
+                        base: base.value(),
+                        weight,
+                    },
+                )
             }
             SubPeriodMethod::Compounding => {
-                let mut log_sum = T::zero();
-                for (r, &f) in self.resets.iter().zip(fixings) {
-                    let g = (f + rate_spread) * r.dt;
-                    if !g.all_lanes_finite() || g.val() <= -1.0 {
-                        return Err(DatedSwapVariantError::InvalidValue);
-                    }
-                    log_sum += g.ln_1p();
+                let periods = self
+                    .resets
+                    .iter()
+                    .map(|r| Ok((fixing(r)?, r.dt)))
+                    .collect::<Result<Vec<_>, RateIndexError>>()?;
+                let active = rate_spread.has_nonzero_derivative_lanes()
+                    || periods
+                        .iter()
+                        .any(|(f, _)| f.has_nonzero_derivative_lanes());
+                let accrual = DailySpreadAccrual::from_simple_resets(periods);
+                let value = if active {
+                    accrual.cash_jet(rate_spread).map(|v| v.0)
+                } else {
+                    accrual.value_at(rate_spread.val()).map(T::from_f64)
                 }
-                log_sum.exp_m1() / self.accrual
+                .map_err(|_| DatedSwapVariantError::InvalidValue)?;
+                (value, ResetAccrual::Compound(accrual))
             }
         };
+        let sub_period_rate = gain / self.accrual;
         let rate = gearing.mul_add(sub_period_rate, coupon_spread);
-        let amount = rate * self.accrual * notional;
+        let amount = scaled_cash(rate, self.accrual, notional);
         if ![sub_period_rate, rate, amount]
             .iter()
             .all(|v| v.all_lanes_finite())
         {
             return Err(DatedSwapVariantError::InvalidValue);
         }
-        Ok(MultipleResetsCouponValue {
-            sub_period_rate,
-            rate,
-            amount,
-        })
+        Ok((
+            MultipleResetsCouponValue {
+                sub_period_rate,
+                rate,
+                amount,
+            },
+            equation,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -264,15 +289,15 @@ impl MultipleResetsCoupon {
             {
                 return Err(DatedSwapVariantError::InvalidTerms);
             }
-            let fixings = self.base_fixings(market)?;
-            self.eval_from_fixings(
-                &fixings,
+            self.evaluate(
+                market,
                 method,
                 notional,
                 gearing,
                 rate_spread,
                 coupon_spread,
             )
+            .map(|v| v.0)
         })
     }
 
@@ -288,7 +313,7 @@ impl MultipleResetsCoupon {
         coupon_spread: T,
     ) -> Result<T, DatedSwapVariantError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            let Some(fraction) = crate::dated_swap_helper::ex_coupon_accrual_fraction(
+            let Some(fraction) = ql_curves::ex_coupon_accrual_fraction(
                 date,
                 self.start,
                 self.end,
@@ -297,22 +322,24 @@ impl MultipleResetsCoupon {
                 &self.coupon_dc,
                 self.reference,
             )
-            .map_err(|()| DatedSwapVariantError::InvalidTerms)?
+            .map_err(|_| DatedSwapVariantError::InvalidTerms)?
             else {
                 return Ok(T::zero());
             };
-            let val = self.value(
-                market,
-                method,
+            if !rate_spread.all_lanes_finite() {
+                return Err(DatedSwapVariantError::InvalidTerms);
+            }
+            super::accrued_cash(
+                fraction,
                 notional,
                 gearing,
-                rate_spread,
                 coupon_spread,
-            )?;
-            let out = val.rate * fraction * notional;
-            out.all_lanes_finite()
-                .then_some(out)
-                .ok_or(DatedSwapVariantError::InvalidValue)
+                self.index.as_ref() == market.history.index(),
+                || {
+                    self.evaluate(market, method, 0., gearing, rate_spread, coupon_spread)
+                        .map(|v| v.0.rate)
+                },
+            )
         })
     }
 }
@@ -522,19 +549,18 @@ impl DatedMultipleResetsSwap {
         let mut floating_annuity = T::zero();
         let mut float_cash = T::zero();
         let mut float_without_coupon_spread = T::zero();
-        let mut active_coupons: Vec<(&MultipleResetsCoupon, T, Vec<T>)> = Vec::new();
+        let mut periods = Vec::new();
+        let mut average_base = OrderedSum::default();
+        let mut average_weight = T::zero();
 
         for c in &self.floating {
-            if dates.entitled(c.payment_date())
-                && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
-            {
+            if dates.entitled_coupon(c.payment_date(), c.ex_coupon_date()) {
                 let df = disc.at(c.payment_date())?;
-                let pv01 = df * c.accrual_fraction() * self.notional;
+                let pv01 = discounted_accrual(df, c.accrual_fraction(), self.notional);
                 floating_annuity += pv01;
                 if gearing.val() != 0.0 || gearing.has_nonzero_derivative_lanes() {
-                    let fixings = c.base_fixings(market)?;
-                    let val = c.eval_from_fixings(
-                        &fixings,
+                    let (val, accrual) = c.evaluate(
+                        market,
                         self.method,
                         self.notional,
                         gearing,
@@ -543,7 +569,13 @@ impl DatedMultipleResetsSwap {
                     )?;
                     float_cash += val.amount * df;
                     float_without_coupon_spread += (gearing * val.sub_period_rate) * pv01;
-                    active_coupons.push((c, df, fixings));
+                    match accrual {
+                        ResetAccrual::Average { base, weight } => {
+                            average_base.add(df * base);
+                            average_weight += df * weight;
+                        }
+                        ResetAccrual::Compound(c) => periods.push((df, c)),
+                    }
                 } else {
                     float_cash += coupon_spread * pv01;
                 }
@@ -555,22 +587,31 @@ impl DatedMultipleResetsSwap {
         } else {
             -1.0
         };
-        let npv = (float_cash - fixed_cash) * sign;
+        let npv = net_coupon_cash(
+            (float_without_coupon_spread, coupon_spread, floating_annuity),
+            (T::zero(), fixed_rate, fixed_annuity),
+        ) * sign;
         let fair_fixed_rate = (fixed_annuity.val() > 0.0).then(|| float_cash / fixed_annuity);
         let fair_coupon_spread = (floating_annuity.val() > 0.0)
             .then(|| (fixed_cash - float_without_coupon_spread) / floating_annuity);
 
-        let fair_spread = if active_coupons.is_empty() || gearing.val() == 0.0 {
-            None
-        } else {
-            Some(self.solve_fair_rate_spread(
-                &active_coupons,
-                fixed_cash,
-                floating_annuity,
-                gearing,
-                coupon_spread,
-            )?)
-        };
+        let fair_spread =
+            if gearing.val() == 0. || (periods.is_empty() && average_weight.val() == 0.) {
+                None
+            } else {
+                // Express the signed target in unit-notional, unit-gearing cash.
+                let scale = Wide::from_f64(1.) / self.notional;
+                let target = T::sum_products(&[
+                    (scale, [fixed_rate, fixed_annuity]),
+                    (-scale, [coupon_spread, floating_annuity]),
+                ]) / gearing;
+                Some(match self.method {
+                    SubPeriodMethod::Averaging => (target - average_base.value()) / average_weight,
+                    SubPeriodMethod::Compounding => crate::implied_daily_spread(&periods, target)
+                        .map_err(|_| DatedSwapVariantError::InvalidValue)?
+                        .ok_or(DatedSwapVariantError::NoParSpread)?,
+                })
+            };
 
         if ![npv, fixed_cash, float_cash, fixed_annuity, floating_annuity]
             .iter()
@@ -592,105 +633,6 @@ impl DatedMultipleResetsSwap {
             fair_spread,
             fair_coupon_spread,
         })
-    }
-
-    fn solve_fair_rate_spread<T: Real>(
-        &self,
-        active: &[(&MultipleResetsCoupon, T, Vec<T>)],
-        fixed_cash: T,
-        floating_annuity: T,
-        gearing: T,
-        coupon_spread: T,
-    ) -> Result<T, DatedSwapVariantError> {
-        let target = fixed_cash - coupon_spread * floating_annuity;
-        match self.method {
-            SubPeriodMethod::Averaging => {
-                let mut base = T::zero();
-                let mut weight = T::zero();
-                for (c, df, fixings) in active {
-                    let mut sum_f = T::zero();
-                    let mut sum_dt = 0.0;
-                    for (r, &f) in c.resets().iter().zip(fixings) {
-                        sum_f += f * r.dt;
-                        sum_dt += r.dt;
-                    }
-                    let scale = (*df) * (gearing * self.notional);
-                    base += sum_f * scale;
-                    weight += scale * sum_dt;
-                }
-                if weight.val() == 0.0 {
-                    return Err(DatedSwapVariantError::NoParSpread);
-                }
-                Ok((target - base) / weight)
-            }
-            SubPeriodMethod::Compounding => {
-                // Scalar root for g(s) = float_geared(s) - target = 0 on the positive-factor domain.
-                let target_0 = target.val();
-                let g0 = gearing.val();
-                let scalar_eval = |s: f64| -> Result<f64, DatedSwapVariantError> {
-                    let mut total = 0.0;
-                    for (c, df, fixings) in active {
-                        let mut log_c = 0.0;
-                        for (r, f) in c.resets().iter().zip(fixings) {
-                            let x = (f.val() + s) * r.dt;
-                            if !x.is_finite() || x <= -1.0 {
-                                return Err(DatedSwapVariantError::InvalidValue);
-                            }
-                            log_c += x.ln_1p();
-                        }
-                        total += df.val() * g0 * self.notional * log_c.exp_m1();
-                    }
-                    let diff = total - target_0;
-                    diff.is_finite()
-                        .then_some(diff)
-                        .ok_or(DatedSwapVariantError::InvalidValue)
-                };
-                let at_zero = scalar_eval(0.0)?;
-                // float_geared(s) increases with s when g0 > 0, decreases when g0 < 0.
-                let root = crate::dated_swap_helper::solve_monotone_spread_brent(
-                    at_zero,
-                    -at_zero.signum() * g0.signum(),
-                    160,
-                    DatedSwapVariantError::NoParSpread,
-                    |s| Ok(scalar_eval(s).ok()),
-                )?;
-
-                let s_t = T::from_f64(root);
-                let mut val_t = T::zero();
-                let mut d1_t = T::zero();
-                let mut d2_0 = 0.0;
-                for (c, df, fixings) in active {
-                    let mut log_c = T::zero();
-                    let mut s1 = T::zero();
-                    let mut s2 = 0.0;
-                    for (r, &f) in c.resets().iter().zip(fixings) {
-                        let x = (f + s_t) * r.dt;
-                        if !x.all_lanes_finite() || x.val() <= -1.0 {
-                            return Err(DatedSwapVariantError::NoParSpread);
-                        }
-                        log_c += x.ln_1p();
-                        let u = T::from_f64(r.dt) / (T::one() + x);
-                        s1 += u;
-                        s2 += u.val() * u.val();
-                    }
-                    let scale = (*df) * (gearing * self.notional);
-                    let comp = log_c.exp();
-                    val_t += log_c.exp_m1() * scale;
-                    d1_t += comp * s1 * scale;
-                    d2_0 += comp.val() * (s1.val() * s1.val() - s2) * scale.val();
-                }
-                let slope = d1_t.val().abs();
-                if slope == 0.0
-                    || (val_t.val() - target_0).abs()
-                        > 1e-10 * target_0.abs().max(self.notional).max(1.0)
-                {
-                    return Err(DatedSwapVariantError::NoParSpread);
-                }
-                let inv = 1.0 / slope;
-                try_ift_lift_1d(root, |_| (val_t - target) * inv, d1_t * inv, d2_0 * inv)
-                    .map_err(|_| DatedSwapVariantError::NoParSpread)
-            }
-        }
     }
 }
 
@@ -874,23 +816,6 @@ impl DatedMultipleResetsSwapRateHelper {
         )
     }
 
-    pub fn with_discount_curve(
-        mut self,
-        curve: Arc<dyn YieldTermStructure<f64>>,
-        clock: DayCounter,
-    ) -> Result<Self, DatedSwapVariantError> {
-        if !self
-            .swap
-            .fixed
-            .iter()
-            .any(|p| p.payment_date > curve.reference_date())
-        {
-            return Err(DatedSwapVariantError::InvalidTerms);
-        }
-        self.discount = Some((curve, clock));
-        Ok(self)
-    }
-
     pub fn with_coupon_spread(mut self, coupon_spread: f64) -> Result<Self, DatedSwapVariantError> {
         if !coupon_spread.is_finite() {
             return Err(DatedSwapVariantError::InvalidValue);
@@ -899,88 +824,13 @@ impl DatedMultipleResetsSwapRateHelper {
         Ok(self)
     }
 
-    pub fn with_quote(mut self, quote: f64) -> Result<Self, DatedSwapVariantError> {
-        if !quote.is_finite() {
-            return Err(DatedSwapVariantError::InvalidValue);
-        }
-        self.quote = quote;
-        Ok(self)
-    }
-
-    pub fn swap(&self) -> &DatedMultipleResetsSwap {
-        &self.swap
-    }
-
-    pub fn as_of(&self) -> Date {
-        self.as_of
-    }
-
-    pub fn quote(&self) -> f64 {
-        self.quote
-    }
-
-    pub fn latest_relevant_date(&self) -> Date {
-        self.swap.latest_relevant_date()
-    }
-
-    pub fn implied_quote<T: Real>(
-        &self,
-        trial: &impl YieldTermStructure<T>,
-    ) -> Result<T, DatedSwapVariantError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            let market = IndexMarket {
-                as_of: self.as_of,
-                history: &self.history,
-                policy: self.policy,
-                forward: trial,
-                curve_clock: &self.projection_clock,
-            };
-            let external;
-            let (discount, dc): (&dyn YieldTermStructure<T>, &DayCounter) = match &self.discount {
-                Some((curve, clock)) => {
-                    external = FrozenDiscount(curve.as_ref());
-                    (&external, clock)
-                }
-                None => (trial, &self.projection_clock),
-            };
-            let settlement = self.as_of.max(discount.reference_date());
-            let npv_date = self
-                .swap
-                .fixed
-                .iter()
-                .map(|p| p.payment_date)
-                .find(|&pay| pay > settlement)
-                .ok_or(DatedSwapVariantError::InvalidTerms)?;
-            self.swap
-                .price_full(
-                    &market,
-                    discount,
-                    dc,
-                    SwapValuationDates {
-                        npv_date,
-                        ..SwapValuationDates::at(settlement)
-                    },
-                    T::zero(),
-                    T::one(),
-                    T::from_f64(self.rate_spread),
-                    T::from_f64(self.coupon_spread),
-                )?
-                .fair_fixed_rate
-                .ok_or(DatedSwapVariantError::InvalidTerms)
-        })
-    }
-
-    pub fn residual<T: Real>(
-        &self,
-        curve: &impl YieldTermStructure<T>,
-    ) -> Result<T, DatedSwapVariantError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            let x = self.implied_quote(curve)? - self.quote;
-            x.all_lanes_finite()
-                .then_some(x)
-                .ok_or(DatedSwapVariantError::InvalidValue)
-        })
-    }
+    crate::dated_swap_helper::fixed_quote_methods!(
+        DatedMultipleResetsSwap,
+        DatedSwapVariantError,
+        price_full,
+        |h, T| T::from_f64(h.rate_spread),
+        T::from_f64(h.coupon_spread),
+    );
 }
 
 crate::dated_swap_helper::impl_single_curve_helper!(
@@ -1140,14 +990,21 @@ impl DatedZeroCouponSwap {
             let amt = match fixed {
                 ZeroCouponFixedLeg::FixedPayment(p) => *p,
                 ZeroCouponFixedLeg::CompoundedRate { rate, day_counter } => {
-                    let ir = InterestRate::try_new(
+                    let tau =
+                        day_counter.year_fraction(self.start_date, self.maturity_date, None, None);
+                    if !tau.is_finite() {
+                        return Err(ql_curves::InterestRateError::NonFinite.into());
+                    }
+                    if tau < 0. {
+                        return Err(ql_curves::InterestRateError::InvalidPeriod.into());
+                    }
+                    crate::dated_ois::fixed_cash(
                         *rate,
-                        day_counter.clone(),
+                        tau,
+                        self.base_nominal,
+                        day_counter,
                         Compounding::Compounded(Frequency::Annual),
-                    )?;
-                    let cf =
-                        ir.compound_factor_between(self.start_date, self.maturity_date, None)?;
-                    (cf - 1.0) * self.base_nominal
+                    )?
                 }
             };
             amt.all_lanes_finite()
@@ -1217,21 +1074,30 @@ impl DatedZeroCouponSwap {
             });
             let fair_fixed_rate = match rate_dc {
                 Some(dc) => {
-                    let compound = floating_payment / self.base_nominal + 1.0;
-                    if compound.val() > 0.0 {
+                    let gain = floating_payment / self.base_nominal;
+                    let annual = Compounding::Compounded(Frequency::Annual);
+                    if gain.val() <= -1. {
+                        None
+                    } else if gain.val().abs() < 0.5 {
+                        let tau = dc.year_fraction(self.start_date, self.maturity_date, None, None);
+                        if tau == 0. && gain.val() != 0. {
+                            return Err(ql_curves::InterestRateError::InvalidPeriod.into());
+                        }
+                        let rate = if tau > 0. { gain / tau } else { T::zero() };
+                        let simple = InterestRate::try_new(rate, dc.clone(), Compounding::Simple)?;
+                        Some(simple.equivalent_rate(annual, T::from_f64(tau))?.rate())
+                    } else {
                         Some(
                             InterestRate::implied_rate_between(
-                                compound,
+                                gain + 1.,
                                 dc.clone(),
-                                Compounding::Compounded(Frequency::Annual),
+                                annual,
                                 self.start_date,
                                 self.maturity_date,
                                 None,
                             )?
                             .rate(),
                         )
-                    } else {
-                        None
                     }
                 }
                 None => None,

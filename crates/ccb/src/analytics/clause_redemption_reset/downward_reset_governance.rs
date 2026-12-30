@@ -1,8 +1,38 @@
 //! Multi-stage downward-reset games, shareholder dilution and EGM/SOE veto governance, non-reset commitment freezes, reset propensity, board proposal leakage, dual-anchor ratchets, and board-level resets.
 
-use crate::analytics::common::all_finite;
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use crate::analytics::CbAnalyticsContext;
+use crate::analytics::common::{all_finite, cash_products, validated_bridge};
+use ql_math::scaled_math::{log_ratio, mul_ratio};
 use serde::{Deserialize, Serialize};
+
+const RESET_SUPERMAJORITY: f64 = 2. / 3.;
+
+// Abstentions are part of eligible attendance. A recused block contributes
+// to neither side, so its exclusion must leave minority support unchanged.
+fn reset_vote(insider: f64, support: f64, minority: f64, approval: f64) -> (f64, bool) {
+    if insider == 0. || support == approval {
+        return (approval, approval >= RESET_SUPERMAJORITY);
+    }
+    let w = ql_ad::ScaledJetCoeff::from_f64;
+    let share =
+        ((w(insider) * support + w(minority) * approval) / (w(insider) + w(minority))).to_f64();
+    let passes = if (share - RESET_SUPERMAJORITY).abs() <= 2. * f64::EPSILON {
+        // Compare 3 * yes with 2 * eligible attendance before the division.
+        cash_products([
+            [3., insider, support],
+            [3., minority, approval],
+            [-2., insider, 1.],
+            [-2., minority, 1.],
+        ]) >= 0.
+    } else {
+        share > RESET_SUPERMAJORITY
+    };
+    (share, passes)
+}
+
+fn minority_attendance(stake: f64, turnout: f64) -> f64 {
+    cash_products([[turnout, 1.], [-turnout, stake]])
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CbDownwardResetEventStageSpec {
@@ -18,6 +48,7 @@ pub struct CbDownwardResetEventStageSpec {
     pub rejected_reset_post_vote_cb_price_100: f64,
     pub controlling_shareholder_equity_stake: f64,
     pub controlling_shareholder_holds_cb_on_record_date: bool,
+    /// Eligible minority attendance, including abstentions and excluding recused holders.
     pub minority_shareholder_turnout_rate: f64,
     pub minority_approval_rate_given_turnout: f64,
     pub conditional_floor_reset_prob_given_approval: f64,
@@ -29,8 +60,7 @@ impl CbDownwardResetEventStageSpec {
     /// one-yuan book-value floor, voting assumptions and parity-based outcome
     /// prices are scenario assumptions, not inferred contractual event terms.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let floor_parity = 100.0 * ctx.market.spot / ctx.market.spot.max(1.0);
         let uplift = (floor_parity - bridge.parity_per_100).max(1.0);
         let spec = Self {
@@ -66,6 +96,7 @@ pub struct CbDownwardResetEventStageReport {
     pub floor_reset_parity_100: f64,
     pub parity_uplift_if_floor_reset_100: f64,
     pub eligible_yes_vote_share_at_meeting: f64,
+    /// Inclusive vote decision before rounding the displayed percentage.
     pub passes_two_thirds_supermajority: bool,
     pub effective_shareholder_approval_probability: f64,
     pub expected_post_vote_cb_price_100: f64,
@@ -126,35 +157,43 @@ pub fn evaluate_cb_downward_reset_three_stage_game(
         .max(spec.prev_1d_avg_price)
         .max(spec.audited_bps_floor)
         .max(1.0);
-    let pre_reset_parity_100 = 100.0 * spec.spot_price / spec.current_conversion_price;
-    let floor_reset_parity_100 = 100.0 * spec.spot_price / statutory_reset_floor_conversion_price;
-    let parity_uplift_if_floor_reset_100 = (floor_reset_parity_100 - pre_reset_parity_100).max(0.0);
-    let minority_present =
-        (1.0 - spec.controlling_shareholder_equity_stake) * spec.minority_shareholder_turnout_rate;
-    let minority_yes = minority_present * spec.minority_approval_rate_given_turnout;
-    let eligible_yes_vote_share_at_meeting = if spec.controlling_shareholder_holds_cb_on_record_date
-    {
-        spec.minority_approval_rate_given_turnout
-    } else {
-        (spec.controlling_shareholder_equity_stake + minority_yes)
-            / (spec.controlling_shareholder_equity_stake + minority_present)
-    };
-    let passes_two_thirds_supermajority = eligible_yes_vote_share_at_meeting >= (2.0 / 3.0 - 1e-12);
-    let vote_margin = eligible_yes_vote_share_at_meeting - (2.0 / 3.0);
+    let pre_reset_parity_100 = mul_ratio(100., spec.spot_price, spec.current_conversion_price);
+    let floor_reset_parity_100 = mul_ratio(
+        100.,
+        spec.spot_price,
+        statutory_reset_floor_conversion_price,
+    );
+    let parity_uplift_if_floor_reset_100 = mul_ratio(
+        floor_reset_parity_100,
+        (spec.current_conversion_price - statutory_reset_floor_conversion_price).max(0.),
+        spec.current_conversion_price,
+    );
+    let minority_present = minority_attendance(
+        spec.controlling_shareholder_equity_stake,
+        spec.minority_shareholder_turnout_rate,
+    );
+    let (eligible_yes_vote_share_at_meeting, passes_two_thirds_supermajority) = reset_vote(
+        if spec.controlling_shareholder_holds_cb_on_record_date {
+            0.
+        } else {
+            spec.controlling_shareholder_equity_stake
+        },
+        1.,
+        minority_present,
+        spec.minority_approval_rate_given_turnout,
+    );
+    let vote_margin = eligible_yes_vote_share_at_meeting - RESET_SUPERMAJORITY;
     let effective_shareholder_approval_probability = 1.0 / (1.0 + (-18.0 * vote_margin).exp());
-    let approved_expected_price_100 = spec.conditional_floor_reset_prob_given_approval
-        * spec.post_floor_reset_theoretical_cb_price_100
-        + (1.0 - spec.conditional_floor_reset_prob_given_approval)
-            * spec.symbolic_partial_reset_cb_price_100;
-    let expected_post_vote_cb_price_100 = effective_shareholder_approval_probability
-        * approved_expected_price_100
-        + (1.0 - effective_shareholder_approval_probability)
-            * spec.rejected_reset_post_vote_cb_price_100;
-    let expected_event_return_bps = 10_000.0
-        * (expected_post_vote_cb_price_100 - spec.pre_proposal_cb_price_100)
-        / spec.pre_proposal_cb_price_100;
-    let recusal_veto_downside_shock_100 =
-        spec.pre_proposal_cb_price_100 - spec.rejected_reset_post_vote_cb_price_100;
+    let price = spec.pre_proposal_cb_price_100;
+    let reset = spec.conditional_floor_reset_prob_given_approval;
+    let approval = effective_shareholder_approval_probability;
+    let recusal_veto_downside_shock_100 = price - spec.rejected_reset_post_vote_cb_price_100;
+    let approved_gain = reset * (spec.post_floor_reset_theoretical_cb_price_100 - price)
+        + (1. - reset) * (spec.symbolic_partial_reset_cb_price_100 - price);
+    let expected_gain =
+        approval * approved_gain - (1. - approval) * recusal_veto_downside_shock_100;
+    let expected_post_vote_cb_price_100 = price + expected_gain;
+    let expected_event_return_bps = mul_ratio(10_000., expected_gain, price);
     let report = CbDownwardResetEventStageReport {
         statutory_reset_floor_conversion_price,
         pre_reset_parity_100,
@@ -215,8 +254,7 @@ impl CbResetShareholderWealthTransferSpec {
         controlling_shareholder_equity_stake_ratio: f64,
         controlling_shareholder_cb_holding_ratio: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let spec = Self {
             stock_spot_price: ctx.market.spot,
             pre_conversion_total_shares_million,
@@ -328,37 +366,37 @@ pub fn evaluate_cb_reset_shareholder_dilution_and_wealth_transfer(
         spec.cb_outstanding_principal_million_cny / spec.current_conversion_price;
     let shares_from_conversion_after_reset_million =
         spec.cb_outstanding_principal_million_cny / spec.proposed_reset_conversion_price;
-    let incremental_new_conversion_shares_million =
-        shares_from_conversion_after_reset_million - shares_from_conversion_before_reset_million;
-    let fully_diluted_old_shareholder_ownership_before_reset = spec
-        .pre_conversion_total_shares_million
-        / (spec.pre_conversion_total_shares_million + shares_from_conversion_before_reset_million);
-    let fully_diluted_old_shareholder_ownership_after_reset = spec
-        .pre_conversion_total_shares_million
-        / (spec.pre_conversion_total_shares_million + shares_from_conversion_after_reset_million);
-    let additional_ownership_dilution_ratio = fully_diluted_old_shareholder_ownership_before_reset
-        - fully_diluted_old_shareholder_ownership_after_reset;
-    let cb_holder_aggregate_wealth_gain_million_cny = spec.cb_outstanding_principal_million_cny
-        * (spec.post_reset_cb_theoretical_price_100 - spec.pre_reset_cb_theoretical_price_100)
-        / 100.0;
-    let implied_post_reset_ex_dilution_stock_price = (spec.pre_conversion_total_shares_million
-        * spec.stock_spot_price
-        - cb_holder_aggregate_wealth_gain_million_cny)
-        .max(0.0)
-        / spec.pre_conversion_total_shares_million;
+    let existing = spec.pre_conversion_total_shares_million;
+    let (incremental_new_conversion_shares_million, additional_ownership_dilution_ratio) =
+        super::reset_increments(
+            existing,
+            shares_from_conversion_before_reset_million,
+            shares_from_conversion_after_reset_million,
+            spec.current_conversion_price,
+            spec.proposed_reset_conversion_price,
+        );
+    let w = ql_ad::ScaledJetCoeff::from_f64;
+    let ownership = |shares| (w(existing) / (w(existing) + w(shares))).to_f64();
+    let fully_diluted_old_shareholder_ownership_before_reset =
+        ownership(shares_from_conversion_before_reset_million);
+    let fully_diluted_old_shareholder_ownership_after_reset =
+        ownership(shares_from_conversion_after_reset_million);
+    let cb_holder_aggregate_wealth_gain_million_cny = mul_ratio(
+        spec.cb_outstanding_principal_million_cny,
+        spec.post_reset_cb_theoretical_price_100 - spec.pre_reset_cb_theoretical_price_100,
+        100.,
+    );
+    let implied_post_reset_ex_dilution_stock_price =
+        (spec.stock_spot_price - cb_holder_aggregate_wealth_gain_million_cny / existing).max(0.);
     let controlling_shareholder_net_wealth_change_million_cny = (spec
         .controlling_shareholder_cb_holding_ratio
         - spec.controlling_shareholder_equity_stake_ratio)
         * cb_holder_aggregate_wealth_gain_million_cny;
-    let reset_room_utilization_ratio =
-        if (spec.current_conversion_price - spec.legal_floor_conversion_price) > 1e-12 {
-            ((spec.current_conversion_price - spec.proposed_reset_conversion_price)
-                / (spec.current_conversion_price - spec.legal_floor_conversion_price))
-                .clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-
+    let reset_room_utilization_ratio = super::reset_depth(
+        spec.current_conversion_price,
+        spec.proposed_reset_conversion_price,
+        spec.legal_floor_conversion_price,
+    );
     let report = CbResetShareholderWealthTransferReport {
         shares_from_conversion_before_reset_million,
         shares_from_conversion_after_reset_million,
@@ -419,8 +457,7 @@ impl CbNonResetCommitmentWindowSpec {
         board_post_expiry_reset_propensity_probability: f64,
         discount_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             cb_market_dirty_price_100: bridge.effective_dirty_price_per_100,
             pure_bond_floor_100: bridge.engine_bond_floor_per_100.clamp(0.01, 130.0),
@@ -533,19 +570,14 @@ pub fn evaluate_cb_non_reset_commitment_freeze_and_expiry_rebound(
         * (-(spec.discount_rate + 0.35) * total_years_until_earliest_reset_board_proposal).exp();
     let commitment_freeze_valuation_penalty_100 =
         (spec.unrestricted_reset_option_value_100 - frozen_reset_option_present_value_100).max(0.0);
-    let model_cb_fair_value_under_commitment_100 = spec.pure_bond_floor_100
-        + spec.vanilla_conversion_option_value_100
-        + frozen_reset_option_present_value_100;
-    let model_cb_fair_value_if_reset_proposed_at_expiry_100 = spec.pure_bond_floor_100
-        + spec.vanilla_conversion_option_value_100
-        + spec.unrestricted_reset_option_value_100;
-    let expiry_unlock_expected_rebound_100 = (model_cb_fair_value_if_reset_proposed_at_expiry_100
+    let ex_reset = spec.pure_bond_floor_100 + spec.vanilla_conversion_option_value_100;
+    let model_cb_fair_value_under_commitment_100 = ex_reset + frozen_reset_option_present_value_100;
+    let model_cb_fair_value_if_reset_proposed_at_expiry_100 =
+        ex_reset + spec.unrestricted_reset_option_value_100;
+    let downside_cushion_to_ex_reset_fair_value_100 = spec.cb_market_dirty_price_100 - ex_reset;
+    let expiry_unlock_expected_rebound_100 = spec.unrestricted_reset_option_value_100
         * spec.board_post_expiry_reset_propensity_probability
-        + (spec.pure_bond_floor_100 + spec.vanilla_conversion_option_value_100)
-            * (1.0 - spec.board_post_expiry_reset_propensity_probability))
-        - spec.cb_market_dirty_price_100;
-    let downside_cushion_to_ex_reset_fair_value_100 = spec.cb_market_dirty_price_100
-        - (spec.pure_bond_floor_100 + spec.vanilla_conversion_option_value_100);
+        - downside_cushion_to_ex_reset_fair_value_100;
 
     let report = CbNonResetCommitmentWindowReport {
         remaining_commitment_years,
@@ -601,8 +633,7 @@ impl CbStateOwnedFinancialResetVetoSpec {
         forced_call_trigger_ratio: f64,
         is_state_owned_or_financial_issuer: bool,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let current_conversion_price = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date);
@@ -695,7 +726,7 @@ pub fn evaluate_cb_state_owned_financial_reset_veto_and_passive_conversion(
         spec.audited_bps
     };
     let is_active_reset_vetoed_by_institutional_floor =
-        spec.current_conversion_price <= effective_institutional_reset_floor_price + 1e-12;
+        spec.current_conversion_price <= effective_institutional_reset_floor_price;
     let max_permissible_active_reset_price = spec
         .current_conversion_price
         .min(effective_institutional_reset_floor_price);
@@ -708,16 +739,15 @@ pub fn evaluate_cb_state_owned_financial_reset_veto_and_passive_conversion(
         spec.current_conversion_price * spec.forced_call_trigger_ratio;
     let projected_terminal_forced_call_trigger_stock_price =
         projected_terminal_passive_conversion_price * spec.forced_call_trigger_ratio;
+    let required_return = |target| {
+        (log_ratio(target, spec.stock_spot_price) / spec.remaining_maturity_years)
+            .exp_m1()
+            .max(0.)
+    };
     let required_stock_cagr_without_passive_dividend_reset =
-        ((current_forced_call_trigger_stock_price / spec.stock_spot_price)
-            .powf(1.0 / spec.remaining_maturity_years)
-            - 1.0)
-            .max(0.0);
+        required_return(current_forced_call_trigger_stock_price);
     let required_stock_cagr_with_passive_dividend_reset =
-        ((projected_terminal_forced_call_trigger_stock_price / spec.stock_spot_price)
-            .powf(1.0 / spec.remaining_maturity_years)
-            - 1.0)
-            .max(0.0);
+        required_return(projected_terminal_forced_call_trigger_stock_price);
     let passive_dividend_cagr_relief = (required_stock_cagr_without_passive_dividend_reset
         - required_stock_cagr_with_passive_dividend_reset)
         .max(0.0);
@@ -768,6 +798,7 @@ pub struct CbDownwardResetEgmVotingGameSpec {
     pub controlling_shareholder_equity_fraction: f64,
     pub does_controlling_shareholder_still_hold_cb: bool,
     pub controlling_shareholder_support_probability_if_eligible: f64,
+    /// Eligible minority attendance, including abstentions and excluding recused holders.
     pub minority_attending_equity_turnout_fraction: f64,
     pub minority_pro_reset_vote_fraction: f64,
 }
@@ -777,6 +808,7 @@ pub struct CbDownwardResetEgmVotingGameReport {
     pub eligible_insider_voting_weight: f64,
     pub eligible_minority_attending_voting_weight: f64,
     pub expected_pro_reset_vote_share_of_attending: f64,
+    /// Inclusive vote decision before rounding the displayed percentage.
     pub passes_two_thirds_supermajority_in_expectation: bool,
     pub estimated_egm_approval_probability: f64,
     pub approved_floor_reset_parity_100: f64,
@@ -827,19 +859,20 @@ pub fn evaluate_cb_downward_reset_egm_voting_and_veto_arbitrage(
     } else {
         spec.controlling_shareholder_equity_fraction
     };
-    let eligible_minority_attending_voting_weight = (1.0
-        - spec.controlling_shareholder_equity_fraction)
-        * spec.minority_attending_equity_turnout_fraction;
-    let total_attending_eligible_weight =
-        eligible_insider_voting_weight + eligible_minority_attending_voting_weight;
-    let expected_pro_votes = eligible_insider_voting_weight
-        * spec.controlling_shareholder_support_probability_if_eligible
-        + eligible_minority_attending_voting_weight * spec.minority_pro_reset_vote_fraction;
-    let expected_pro_reset_vote_share_of_attending =
-        expected_pro_votes / total_attending_eligible_weight;
-    let passes_two_thirds_supermajority_in_expectation =
-        expected_pro_reset_vote_share_of_attending >= (2.0 / 3.0);
-    let vote_margin = expected_pro_reset_vote_share_of_attending - (2.0 / 3.0);
+    let eligible_minority_attending_voting_weight = minority_attendance(
+        spec.controlling_shareholder_equity_fraction,
+        spec.minority_attending_equity_turnout_fraction,
+    );
+    let (
+        expected_pro_reset_vote_share_of_attending,
+        passes_two_thirds_supermajority_in_expectation,
+    ) = reset_vote(
+        eligible_insider_voting_weight,
+        spec.controlling_shareholder_support_probability_if_eligible,
+        eligible_minority_attending_voting_weight,
+        spec.minority_pro_reset_vote_fraction,
+    );
+    let vote_margin = expected_pro_reset_vote_share_of_attending - RESET_SUPERMAJORITY;
     let estimated_egm_approval_probability =
         (1.0 / (1.0 + (-12.0 * vote_margin).exp())).clamp(0.01, 0.99);
     let approved_floor_reset_parity_100 =
@@ -1025,8 +1058,7 @@ pub struct CbDownwardResetPropensityPredictionSpec {
 impl CbDownwardResetPropensityPredictionSpec {
     /// Build a validated reset scenario; holding and funding inputs are assumptions.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let market_cb_price_yuan = bridge.effective_dirty_price_per_100.clamp(75.0, 120.0);
         let raw_conv = ctx
             .contract
@@ -1293,8 +1325,7 @@ impl CbPreResetBoardProposalLeakageAndCarEventSpec {
         benchmark_daily_cb_index_return: f64,
         round_trip_execution_cost_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             untouched_baseline_cb_price_per_100: bridge.effective_dirty_price_per_100,
             full_floor_reset_theoretical_cb_price_per_100,
@@ -1481,8 +1512,7 @@ impl CbSpecialBoardLevelResetWithoutAgmAndFloorClauseSpec {
         board_direct_authorization_active: bool,
         post_reset_option_elasticity_per_parity_point: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             initial_conversion_price_yuan: ctx.contract.spec.spec.conversion.initial_price,
             pre_reset_conversion_price_yuan: ctx

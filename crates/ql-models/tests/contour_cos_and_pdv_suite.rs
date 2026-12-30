@@ -371,7 +371,7 @@ fn contour_prices_strikes_on_both_sides_of_an_absorbing_cir_atom() {
         assert!((p.d[0] - delta).abs() < 1e-10, "{p:?}");
         assert!((p.d[1] - rho).abs() < 1e-9, "{p:?}");
     }
-    assert_eq!(prices[0], prices[3]);
+    assert_eq!(prices[0].into_parts(), prices[3].into_parts());
 }
 
 #[test]
@@ -1112,6 +1112,98 @@ fn double_heston_aes_counts_each_requested_path_once() {
 }
 
 #[test]
+fn double_heston_aes_integrates_the_deterministic_factor_on_each_step() {
+    let factor = HestonParams {
+        v0: 0.25_f64,
+        theta: 0.01,
+        kappa: 4.,
+        sigma_v: 0.,
+        rho: 1.,
+    };
+    let model = DoubleHestonParams {
+        factor1: factor,
+        factor2: HestonParams {
+            v0: 0.,
+            theta: 0.,
+            ..factor
+        },
+    };
+    // Both signs of one Philox innovation under the exact time-dependent Black law.
+    let iv = 0.01 * 2. + (0.25 - 0.01) * (1. - (-8_f64).exp()) / 4.;
+    let z = ql_math::PhiloxRng::new(42).normal4(0, 0)[0];
+    let spots = [z, -z].map(|u| 100. * (iv.sqrt() * u - 0.5 * iv).exp());
+    let result = simulate_double_heston_aes(&model, 100., &[100.], 0., 0., 2., true, 1, 2, 42);
+    assert!((result.terminal_spot_mean - 0.5 * (spots[0] + spots[1])).abs() < 1e-12);
+    let call = spots.map(|s| (s - 100.).max(0.));
+    assert!((result.prices[0] - 0.5 * (call[0] + call[1])).abs() < 1e-12);
+}
+
+#[test]
+fn double_heston_aes_centered_correction_is_stable_at_small_vol_of_vol() {
+    let zero = HestonParams {
+        v0: 0.,
+        kappa: 0.,
+        theta: 0.,
+        sigma_v: 0.,
+        rho: 0.,
+    };
+    for (kappa, sigma_v) in [(1.5, 1e-10), (0., 1.1e-12)] {
+        let model = DoubleHestonParams {
+            factor1: HestonParams {
+                v0: 0.04,
+                theta: 0.04,
+                kappa,
+                sigma_v,
+                rho: -0.6,
+            },
+            factor2: zero,
+        };
+        let result =
+            try_simulate_double_heston_aes(&model, 100., &[100.], 0., 0., 1., true, 4, 12_000, 42)
+                .unwrap();
+        let black = ql_vol::black76_undiscounted(100., 100., 0.2, 1., true);
+        assert!(
+            (result.terminal_spot_mean - 100.).abs() < 0.65,
+            "{result:?}"
+        );
+        assert!(
+            (result.prices[0] - black).abs() < 4. * result.std_errors[0],
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn double_heston_aes_requires_a_finite_conditional_spot_moment() {
+    let factor = HestonParams {
+        v0: 0.04,
+        theta: 0.,
+        kappa: 2.,
+        sigma_v: 1.3,
+        rho: 1.,
+    };
+    let price = |sigma_v| {
+        let model = DoubleHestonParams {
+            factor1: HestonParams { sigma_v, ..factor },
+            factor2: HestonParams {
+                v0: 0.,
+                sigma_v: 0.,
+                ..factor
+            },
+        };
+        try_simulate_double_heston_aes(&model, 100., &[100.], 0., 0., 3., true, 1, 2, 42)
+    };
+    // The chosen pair samples the atom at zero of the zero-degree chi-square.
+    let initial = 0.04 * (-6_f64).exp();
+    let c = 1.3_f64.powi(2) * (1. - (-6_f64).exp()) / 8.;
+    let a = 4. / 1.3 - 0.75;
+    assert!(ql_math::PhiloxRng::new(42).uniform4(0, 0)[0] < (-initial / (2. * c)).exp());
+    let expected = 100. * (-a * initial / (1. - 2. * a * c)).exp();
+    assert!((price(1.3).unwrap().terminal_spot_mean - expected).abs() < 1e-12);
+    assert!(matches!(price(2.), Err(ModelsError::InvalidInput(_))));
+}
+
+#[test]
 fn double_heston_aes_mc_matches_optimal_contour_strip_within_standard_error() {
     // Factor 1 violates Feller (df = 4*1.5*0.03 / 0.8^2 = 0.28125 <= 1 -> Poisson-Gamma branch);
     // Factor 2 satisfies df > 1 (df = 4*3.0*0.04 / 0.35^2 = 3.918 > 1 -> Normal-Gamma branch).
@@ -1592,16 +1684,21 @@ fn pdv_4f_martingale_jensen_concavity_ode_closure_and_hessian_continuity_across_
         )
         .vix_prices[0]
     };
+    // The skew coefficient has much higher curvature than initial trend.
+    // Use a wider trend bump in the mixed stencil to limit roundoff, and
+    // check the same entry by differencing adjacent skew sensitivities.
+    let mixed = (right.vix_prices[0].d1[1] - left.vix_prices[0].d1[1]) / 2e-6;
+    assert!((mixed - zero.vix_prices[0].d2[0][1]).abs() < 1e-8);
     let (g_fd, h_fd) = central_fd_4th_order_2d(
         eval_f64,
-        0.0,
+        0.,
         params.beta12,
         1e-5,
         1e-5,
         5e-4,
         5e-4,
-        1.5e-4,
-        3.5e-5,
+        1.5e-3,
+        2e-5,
     );
     assert!(
         (zero.vix_prices[0].d1[0] - g_fd[0]).abs() < 1e-9,
@@ -1629,8 +1726,7 @@ fn pdv_4f_martingale_jensen_concavity_ode_closure_and_hessian_continuity_across_
     );
 }
 
-#[test]
-fn pdv_4f_joint_spx_vix_calibration_and_ift_sensitivity_match_bumped_fd() {
+fn pdv_calibration_inputs() -> (FourFactorPdvParams, FourFactorPdvState) {
     let true_params = FourFactorPdvParams {
         beta0: 0.045,
         beta1: -0.09,
@@ -1649,6 +1745,12 @@ fn pdv_4f_joint_spx_vix_calibration_and_ift_sensitivity_match_bumped_fd() {
         r20: 0.038,
         r21: 0.042,
     };
+    (true_params, st0)
+}
+
+#[test]
+fn pdv_4f_joint_spx_vix_calibration_and_ift_sensitivity_match_bumped_fd() {
+    let (true_params, st0) = pdv_calibration_inputs();
     let spot = 100.0;
     let rate = 0.03;
     let div = 0.01;
@@ -1795,6 +1897,18 @@ fn pdv_4f_joint_spx_vix_calibration_and_ift_sensitivity_match_bumped_fd() {
     assert!((cal.params.beta2 - true_params.beta2).abs() < 1e-7);
     assert!((cal.params.beta12 - true_params.beta12).abs() < 1e-7);
 
+    // Fixed coordinates are physical inputs, including when a fit is reused as a warm start.
+    assert_eq!(
+        FourFactorPdvParams {
+            beta0: cal.params.beta0,
+            beta1: cal.params.beta1,
+            beta2: cal.params.beta2,
+            beta12: cal.params.beta12,
+            ..guess
+        },
+        cal.params
+    );
+
     // Verify `IftSystemSensitivity::jvp` against bumped re-calibration central FD!
     let mut dq = vec![0.0; base_quotes.len()];
     dq[1] = 1.0; // SPX ATM call quote
@@ -1830,6 +1944,99 @@ fn pdv_4f_joint_spx_vix_calibration_and_ift_sensitivity_match_bumped_fd() {
             fd_tangent[k]
         );
     }
+}
+
+#[test]
+fn pdv_calibration_keeps_fixed_zero_coefficients_and_propagates_checked_errors() {
+    let (mut params, state) = pdv_calibration_inputs();
+    params.beta2 = 0.;
+    params.beta12 = 0.;
+    let pricing = PdvPricingConfig {
+        n_steps: 4,
+        n_paths: 32,
+        vix_steps: 2,
+        ..PdvPricingConfig::default()
+    };
+    let price = price_pdv_spx_vix_joint(
+        &params,
+        &state,
+        100.,
+        0.03,
+        0.01,
+        0.25,
+        &[(100., true)],
+        &[],
+        &pricing,
+    )
+    .spx_prices[0];
+    let quote = PdvJointMarketQuote {
+        kind: PdvJointQuoteKind::SpxOption {
+            strike: 100.,
+            is_call: true,
+        },
+        expiry: 0.25,
+        market_price: price,
+        weight: 1.,
+    };
+    let mut config = PdvCalibrationConfig {
+        pricing,
+        active_params: [false; 10],
+        tol: 1e-12,
+        max_iter: 40,
+    };
+    config.active_params[0] = true;
+    let fit = |state, quote, config: &PdvCalibrationConfig| {
+        calibrate_pdv_spx_vix_ift(100., 0.03, 0.01, params, state, &[quote], config)
+    };
+    let invalid = FourFactorPdvState {
+        r10: f64::NAN,
+        ..state
+    };
+    assert!(matches!(
+        fit(invalid, quote, &config),
+        Err(ModelsError::InvalidInput(_))
+    ));
+    for (payoff_eps, l2_ridge) in [
+        (-0.01, 0.),
+        (0., -0.01),
+        (f64::INFINITY, 0.),
+        (0., f64::NAN),
+    ] {
+        let invalid = PdvCalibrationConfig {
+            pricing: PdvPricingConfig {
+                payoff_eps,
+                l2_ridge,
+                ..pricing
+            },
+            ..config
+        };
+        assert!(matches!(
+            fit(state, quote, &invalid),
+            Err(ModelsError::InvalidInput(_))
+        ));
+    }
+    assert!(matches!(
+        fit(
+            state,
+            PdvJointMarketQuote {
+                market_price: -1.,
+                ..quote
+            },
+            &config
+        ),
+        Err(ModelsError::InvalidInput(_))
+    ));
+    let calibrated = fit(state, quote, &config).unwrap();
+    assert_eq!(calibrated.params.beta2, 0.);
+    assert_eq!(calibrated.params.beta12, 0.);
+    assert!((calibrated.params.beta0 - params.beta0).abs() < 1e-11);
+    // With beta2 fixed at zero there is no exposure to activity decay.
+    config.active_params[0] = false;
+    config.active_params[7] = true;
+    assert!(matches!(
+        fit(state, quote, &config),
+        Err(ModelsError::SolverFailed(ql_math::MathError::Singular))
+    ));
 }
 
 #[test]
@@ -2000,6 +2207,7 @@ fn pdv_beta12_zero_ad_sensitivities_nonfinite_lanes_and_tape_rollback() {
             .unwrap()
     };
     let h = 1e-5;
+    let r0 = eval_f64(0.0);
     let rp = eval_f64(h);
     let rm = eval_f64(-h);
     let fd_vix_fut = (rp.vix_future - rm.vix_future) / (2.0 * h);
@@ -2036,6 +2244,8 @@ fn pdv_beta12_zero_ad_sensitivities_nonfinite_lanes_and_tape_rollback() {
         &cfg,
     )
     .unwrap();
+    assert!((r_dual.vix_future.val - r0.vix_future).abs() < 1e-14);
+    assert!((r_dual.vix_prices[0].val - r0.vix_prices[0]).abs() < 1e-14);
     assert!(
         (r_dual.vix_future.d[0] - fd_vix_fut).abs() < 1e-7,
         "Dual d(vix_future)/d(beta12)={} vs fd={}",
@@ -2081,6 +2291,33 @@ fn pdv_beta12_zero_ad_sensitivities_nonfinite_lanes_and_tape_rollback() {
     )
     .unwrap();
     assert!((r_d2.vix_future.d1[0] - fd_vix_fut).abs() < 1e-7);
+    let fd_gamma = (rp.vix_future + rm.vix_future - 2.0 * r0.vix_future) / (h * h);
+    assert!((r_d2.vix_future.d2[0][0] - fd_gamma).abs() < 2e-5);
+
+    // The projected correction vanishes identically in the constant-volatility limit.
+    for level in [0.005, 0.05, 0.20, 1.20] {
+        let constant = FourFactorPdvParams {
+            beta0: Dual2::from_value(level),
+            beta1: Dual2::zero(),
+            beta2: Dual2::zero(),
+            ..p_d2
+        };
+        let r = try_price_pdv_spx_vix_joint(
+            &constant,
+            &st_d2,
+            Dual2::from_value(100.0),
+            Dual2::zero(),
+            Dual2::zero(),
+            Dual2::from_value(0.25),
+            &[],
+            &[],
+            &PdvPricingConfig { n_paths: 16, ..cfg },
+        )
+        .unwrap();
+        let v2 =
+            ql_models::pdv_vix_var_analytical_ode_beta12_zero(&constant, &st_d2, cfg.vix_window);
+        assert!((r.vix_future.val - v2.val.sqrt()).abs() < 1e-14);
+    }
 
     // TapeVar at beta12 = 0.0
     let guard = TapeScope::guard();
@@ -2118,6 +2355,7 @@ fn pdv_beta12_zero_ad_sensitivities_nonfinite_lanes_and_tape_rollback() {
     let tape = guard.stop().unwrap();
     let g_fut = tape.gradient_from(r_tv.vix_future).gradient(b12_tv);
     let g_opt = tape.gradient_from(r_tv.vix_prices[0]).gradient(b12_tv);
+    assert!((r_tv.vix_future.val() - r0.vix_future).abs() < 1e-14);
     assert!((g_fut - fd_vix_fut).abs() < 1e-7);
     assert!((g_opt - fd_vix_opt).abs() < 1e-7);
 
@@ -2550,4 +2788,448 @@ fn cos_phasor_heston_adjoint_and_bergomi_strip_hoisting_ad_parity() {
     );
     assert_eq!(iv_wing.val, 1e-8);
     assert_eq!(iv_wing.d[0], 0.0);
+}
+
+#[test]
+fn pdv_stiff_memory_matches_the_single_rate_ode_and_its_sensitivity() {
+    type D = Dual<1>;
+    let c = D::from_value;
+    let state = FourFactorPdvState {
+        r10: c(0.),
+        r11: c(0.),
+        r20: c(0.04),
+        r21: c(0.04),
+    };
+    let params = |lambda| FourFactorPdvParams {
+        beta0: c(0.15),
+        beta1: c(-0.05),
+        beta2: c(0.),
+        beta12: c(0.),
+        lambda10: D::variable(lambda, 0),
+        lambda11: D::variable(lambda, 0),
+        theta1: c(0.25),
+        lambda20: c(20.),
+        lambda21: c(1.5),
+        theta2: c(0.3),
+    };
+    let value =
+        |lambda, window| pdv_vix_var_analytical_ode_beta12_zero(&params(lambda), &state, window);
+
+    // With equal return rates and zero initial trends, the second moment q obeys
+    // q' = lambda^2 beta0^2 - lambda (2 - lambda beta1^2) q.
+    for (lambda, days) in [
+        (100., 3.65e-5),
+        (60., 90.),
+        (80., 90.),
+        (100., 60.),
+        (100., 365.),
+        (200., 30.),
+    ] {
+        let window = days / 365.;
+        let got = value(lambda, window);
+        let b = 0.05_f64.powi(2);
+        let d = 2. - b * lambda;
+        let z = lambda * d * window;
+        let factor = 1. + (-z).exp_m1() / z;
+        let slope = (1. - (1. + z) * (-z).exp()) / (z * z) * (2. - 2. * b * lambda) * window;
+        let expected = 0.15_f64.powi(2) * (1. + b * lambda / d * factor);
+        let expected_d = 0.15_f64.powi(2) * b * (2. * factor / (d * d) + lambda / d * slope);
+        assert!(
+            (got.val - expected).abs() < 1e-11,
+            "{lambda}, {days}: {got:?} expected {expected}"
+        );
+        assert!((got.d[0] - expected_d).abs() < 1e-11);
+    }
+    // Exercise both ends of each refinement interval and its interior.
+    let window = 0.15;
+    for radius in [12_f64, 14., 16., 24., 28., 32.] {
+        let lambda = (((radius / window).powi(2) - 400. - 2.25) / 8.).sqrt();
+        let h = 1e-4;
+        let fd = (value(lambda + h, window).val - value(lambda - h, window).val) / (2. * h);
+        assert!((value(lambda, window).d[0] - fd).abs() < 1e-10);
+    }
+
+    let cfg = PdvPricingConfig {
+        n_paths: 4,
+        vix_window: 1e9,
+        ..PdvPricingConfig::default()
+    };
+    assert!(value(100., cfg.vix_window).val.is_nan());
+    assert!(matches!(
+        try_price_pdv_spx_vix_joint(
+            &params(100.),
+            &state,
+            c(100.),
+            c(0.),
+            c(0.),
+            c(0.25),
+            &[],
+            &[],
+            &cfg
+        ),
+        Err(ModelsError::SolverFailed(ql_math::MathError::MaxIterations))
+    ));
+}
+
+#[test]
+fn pdv_skew_mollifier_keeps_the_small_negative_tail_and_its_gradient() {
+    use ql_ad::Dual;
+    let x = -1e8_f64;
+    let delta = 0.01;
+    let got = ql_models::pdv_vix_skew_mollifier(Dual::<1>::variable(x, 0), delta);
+    let radius = x.hypot(delta);
+    let value = (0.5 * delta * delta / (radius - x)).powi(2);
+    assert!((got.val / value - 1.).abs() < 1e-14, "{got:?} vs {value}");
+    assert!((got.d[0] * radius / (2. * value) - 1.).abs() < 1e-14);
+}
+
+#[test]
+fn pdv_martingale_control_preserves_cash_units_and_checks_buffer_sizes() {
+    let p = FourFactorPdvParams {
+        beta0: 0.04,
+        beta1: -0.11,
+        beta2: 0.55,
+        beta12: 0.18,
+        lambda10: 48.,
+        lambda11: 9.,
+        theta1: 0.35,
+        lambda20: 32.,
+        lambda21: 4.5,
+        theta2: 0.45,
+    };
+    let initial = FourFactorPdvState {
+        r10: 0.,
+        r11: 0.,
+        r20: 0.04,
+        r21: 0.04,
+    };
+    let cfg = PdvPricingConfig {
+        n_steps: 4,
+        n_paths: 33,
+        payoff_eps: 0.,
+        ..Default::default()
+    };
+    let run = |s, cfg: &PdvPricingConfig| {
+        try_price_pdv_spx_vix_joint(
+            &p,
+            &initial,
+            s,
+            0.02,
+            0.,
+            1.,
+            &[(s, true), (s, false)],
+            &[],
+            cfg,
+        )
+    };
+    let base = run(1., &cfg).unwrap();
+    for s in [1e-180, 100., 1e180, 1e307] {
+        let r = run(s, &cfg).unwrap();
+        assert!((r.spx_raw_spot_mean / s - base.spx_raw_spot_mean).abs() < 2e-14);
+        assert!((r.spx_controlled_spot_mean / s - base.spx_forward).abs() < 2e-14);
+        for (&cash, &p) in r.spx_prices.iter().zip(&base.spx_prices) {
+            assert!((cash / s - p).abs() < 2e-14);
+        }
+        assert!((r.vix_future - base.vix_future).abs() < 2e-14);
+    }
+    let spot = 1e-170;
+    let mixed = try_price_pdv_spx_vix_joint(
+        &p,
+        &initial,
+        spot,
+        0.02,
+        0.,
+        1.,
+        &[(spot, true), (1e307, true)],
+        &[],
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(mixed.spx_prices[0], run(spot, &cfg).unwrap().spx_prices[0]);
+    assert!(
+        run(
+            1.,
+            &PdvPricingConfig {
+                n_paths: usize::MAX,
+                ..cfg
+            }
+        )
+        .is_err()
+    );
+}
+
+fn mfou_pair<T: Real>(hi: T, hj: T, ai: T, eta: T) -> MultivariateRoughOuParams<T> {
+    let c = T::from_f64;
+    MultivariateRoughOuParams {
+        hurst: vec![hi, hj],
+        mean_reversion: vec![ai, c(1.7)],
+        vol_of_vol: vec![c(0.3), c(0.5)],
+        long_run_mean: vec![T::zero(); 2],
+        rho: vec![vec![T::one(), c(-0.4)], vec![c(-0.4), T::one()]],
+        eta: vec![vec![T::zero(), eta], vec![-eta, T::zero()]],
+    }
+}
+
+#[test]
+fn mfou_log_covariance_matches_authors_r_and_conditional_derivatives() {
+    type D = Dual2<3>;
+    let p = mfou_pair(
+        D::variable(0.4, 2),
+        D::from_value(0.6),
+        D::variable(0.9, 0),
+        D::variable(0.22, 1),
+    );
+    let out = mfou_cross_covariance_and_spillover(&p, &[0., 0.7, 3.5, 30.]);
+    // ranieridugo/mfou R/cov_mfou.R, cov_ijk_mfou and finite differences
+    // of the mean reversion and skew with H_i + H_j fixed at one.
+    for (m, (value, da, daa, deta)) in [
+        (
+            -0.019_040_840_518_892_33,
+            0.000_272_118_148_29,
+            0.007_625_436_175,
+            0.018_345_829_809_230_67,
+        ),
+        (
+            -0.018_554_996_535_586_21,
+            0.010_723_647_492_29,
+            -0.002_925_179_037,
+            -0.028_474_620_510_682_35,
+        ),
+        (
+            -0.004_906_446_190_597_401,
+            0.008_757_813_048_24,
+            -0.022_949_535_689,
+            -0.017_807_049_796_382_57,
+        ),
+        (
+            -0.000_366_562_643_951_793_5,
+            0.000_424_034_237_15,
+            -0.000_982_880_493,
+            -0.001_666_193_835_947_362,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let g = out.gamma(m, 0, 1);
+        assert!((g.val - value).abs() < 3e-15, "{g:?}");
+        assert!((g.d1[0] - da).abs() < 3e-13 && (g.d1[1] - deta).abs() < 3e-14);
+        assert!((g.d2[0][0] - daa).abs() < 2e-10);
+        assert_eq!(g.d1[2], 0.);
+        assert_eq!(g.d2[2], [0.; 3]);
+    }
+}
+
+#[test]
+fn mfou_large_lags_keep_power_tails_and_brownian_limit() {
+    for (h1, h2, value, da, daa) in [
+        (
+            0.3,
+            0.4,
+            2.334_306_854_515_862e-7,
+            -2.597_432_294_430_531e-7,
+            5.780_444_358_181_175e-7,
+        ),
+        (
+            0.55,
+            0.73,
+            -2.188_639_870_900_945e-5,
+            2.433_772_292_719_046e-5,
+            -5.412_725_002_692_724e-5,
+        ),
+        (
+            0.4,
+            0.6,
+            -1.078_997_263_007_237e-5,
+            1.200_221_617_544_895e-5,
+            -2.670_134_156_747_491e-5,
+        ),
+    ] {
+        // Independent high-precision confluent hypergeometric integrals.
+        let c = Dual2::<1>::from_value;
+        let p = mfou_pair(c(h1), c(h2), Dual2::variable(0.9, 0), c(0.22));
+        let g = mfou_cross_covariance_and_spillover(&p, &[1000.]).gamma(0, 0, 1);
+        for (z, want) in [(g.val, value), (g.d1[0], da), (g.d2[0][0], daa)] {
+            assert!((z / want - 1.).abs() < 1e-12, "{z} vs {want}");
+        }
+    }
+    let ou = mfou_cross_covariance_and_spillover(&mfou_pair(0.5, 0.5, 0.9, 0.), &[1000.]);
+    assert_eq!(ou.gamma(0, 0, 1), 0.);
+}
+
+#[test]
+fn mfou_increment_spillovers_use_converged_weights_and_common_cutoff() {
+    // Direct second-difference sum through m=50, then binomial expansion
+    // and high-precision Hurwitz zeta sums for the remaining powers.
+    let c = Dual2::<1>::from_value;
+    let p = mfou_pair(c(0.7), Dual2::variable(0.79, 0), c(0.9), c(0.22));
+    let out = mfou_cross_covariance_and_spillover(&p, &[]);
+    let row = &out.directional_spillover[0];
+    let w = (row[1] / row[0] * (1. + 0.464_314_919_091_897_9) - 0.16) / 0.18_f64.powi(2);
+    assert!((w.val - 6.774_119_630_632_99).abs() < 5e-13, "{w:?}");
+    assert!((w.d1[0] - 702.927_894_287_071_7).abs() < 1e-9);
+    assert!((w.d2[0][0] - 140_625.133_301_717_17).abs() < 1e-7);
+    assert_eq!(
+        out.directional_spillover[1]
+            .iter()
+            .map(|z| z.val)
+            .collect::<Vec<_>>(),
+        [0., 1.]
+    );
+    // Equal H=3/4 gives two logarithmically divergent sums with the same coefficient.
+    let p = mfou_pair(0.75, 0.75, 0.9, -0.1);
+    let r = mfou_cross_covariance_and_spillover(&p, &[]);
+    assert_eq!(r.directional_spillover[0], vec![0.8, 0.2]);
+    // A zero lead loading removes that column from the divergent part.
+    let z = mfou_pair(0.70, 0.85, 0.9, 0.4);
+    let out = mfou_cross_covariance_and_spillover(&z, &[]);
+    assert!(
+        (out.directional_spillover[0][1] - 0.16 / (1.16 + 0.464_314_919_091_897_9)).abs() < 2e-14
+    );
+    let mixed = MultivariateRoughOuParams {
+        hurst: vec![0.79, 0.88, 0.88],
+        mean_reversion: vec![1.; 3],
+        vol_of_vol: vec![0.3; 3],
+        long_run_mean: vec![0.; 3],
+        rho: vec![vec![1., 0.3, 0.4], vec![0.3, 1., 0.2], vec![0.4, 0.2, 1.]],
+        eta: vec![vec![0., 0.1, 0.1], vec![-0.1, 0., 0.], vec![-0.1, 0., 0.]],
+    };
+    let out = mfou_cross_covariance_and_spillover(&mixed, &[]);
+    for (z, want) in out.directional_spillover[0]
+        .iter()
+        .zip([0., 16. / 41., 25. / 41.])
+    {
+        assert!((z - want).abs() < 2e-15);
+    }
+}
+
+#[test]
+fn mfou_failed_nonfinite_covariance_restores_tape() {
+    let _guard = TapeScope::guard_with_hessian();
+    let mut p = mfou_pair(0.3, 0.4, 0.9, 0.22);
+    p.vol_of_vol[0] = 1e200;
+    assert!(try_mfou_cross_covariance_and_spillover(&p, &[0.]).is_err());
+    let c = ql_ad::TapeVar::from_f64;
+    let mut p = mfou_pair(c(0.3), c(0.4), c(0.9), c(0.22));
+    p.vol_of_vol[0] = TapeScope::with_active(|t| t.input(1e200));
+    let n = TapeScope::with_active(|t| t.len());
+    assert!(try_mfou_cross_covariance_and_spillover(&p, &[0.]).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), n);
+}
+
+#[test]
+fn pdv_normalized_history_retains_small_rate_values_and_risk() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let rate = D::variable(1e-24, 0);
+    let params = FourFactorPdvParams {
+        beta0: c(0.1),
+        beta1: c(-0.2),
+        beta2: c(0.3),
+        beta12: c(0.),
+        lambda10: rate,
+        lambda11: rate,
+        theta1: c(0.2),
+        lambda20: rate,
+        lambda21: rate,
+        theta2: c(0.3),
+    };
+    let st = init_pdv_state_from_returns(&params, &[c(0.1), c(-0.05), c(0.2)], c(0.5));
+    // Three equally spaced observations at zero decay. Centered ages
+    // (1,0,-1) give d/dlambda=(r3-r1)/3 and d2=dt*(r1-2r2+r3)/9.
+    for (x, v, d, dd) in [
+        (st.r10, 1. / 6., 1. / 30., 1. / 45.),
+        (st.r11, 1. / 6., 1. / 30., 1. / 45.),
+        (st.r20, 0.035, 0.01, 0.0025),
+        (st.r21, 0.035, 0.01, 0.0025),
+    ] {
+        assert!(
+            (x.val - v).abs() < 2e-15
+                && (x.d1[0] - d).abs() < 2e-15
+                && (x.d2[0][0] - dd).abs() < 2e-15,
+            "{x:?}"
+        );
+    }
+    let st = init_pdv_state_from_returns(&params, &[c(1e-200)], c(1e-190));
+    assert!((st.r20.val / 1e-210 - 1.).abs() < 1e-14);
+}
+
+#[test]
+fn pdv_one_step_brownian_scale_and_coincident_memory_rates() {
+    let (mut p, mut st) = pdv_calibration_inputs();
+    p.beta12 = 0.;
+    let config = PdvPricingConfig {
+        n_steps: 1,
+        n_paths: 4,
+        payoff_eps: 0.,
+        ..PdvPricingConfig::default()
+    };
+    let t = 1e-36;
+    let rng = ql_math::PhiloxRng::new(config.seed);
+    let z = (rng.normal4(0, 0)[0].abs() + rng.normal4(1, 0)[0].abs()) * 0.25;
+    let report = try_price_pdv_spx_vix_joint(
+        &p,
+        &st,
+        1.,
+        0.,
+        0.,
+        t,
+        &[(1., true), (1., false)],
+        &[],
+        &config,
+    )
+    .unwrap();
+    for x in report.spx_prices {
+        assert!(
+            (x / (report.instantaneous_vol_t0 * t.sqrt() * z) - 1.).abs() < 1e-13,
+            "{x}"
+        );
+    }
+
+    p.lambda11 = p.lambda10;
+    st.r11 = st.r10;
+    let cfg = PdvPricingConfig {
+        n_steps: 6,
+        n_paths: 16,
+        ..config
+    };
+    let price = |theta1| {
+        try_price_pdv_spx_vix_joint(
+            &FourFactorPdvParams { theta1, ..p },
+            &st,
+            1.,
+            0.,
+            0.,
+            0.25,
+            &[(1., true)],
+            &[],
+            &cfg,
+        )
+        .unwrap()
+    };
+    let a = price(0.);
+    let b = price(1.);
+    assert!(
+        (a.spx_prices[0] - b.spx_prices[0]).abs() < 2e-15,
+        "{a:?} {b:?}"
+    );
+    assert!((a.vix_future - b.vix_future).abs() < 2e-14);
+}
+
+#[test]
+fn mfou_scales_before_squaring_exposures() {
+    let mut tiny = mfou_pair(0.7, 0.85, 0.9, 0.);
+    tiny.rho[0][1] = 1e-200;
+    tiny.rho[1][0] = 1e-200;
+    let out = try_mfou_cross_covariance_and_spillover(&tiny, &[]).unwrap();
+    assert_eq!(out.directional_spillover[0], vec![0., 1.]);
+    for (a, v, h) in [(1e308_f64, 1_f64, 0.4_f64), (1e200, 1e155, 0.3)] {
+        let mut p = mfou_pair(h, h, a, 0.);
+        p.mean_reversion.fill(a);
+        p.vol_of_vol.fill(v);
+        let out = try_mfou_cross_covariance_and_spillover(&p, &[]).unwrap();
+        let sigma = v / a.powf(h);
+        let expected = 0.5 * libm::tgamma(2. * h + 1.) * sigma * sigma;
+        assert!((out.stationary_covariance[0][0] / expected - 1.).abs() < 1e-13);
+    }
 }

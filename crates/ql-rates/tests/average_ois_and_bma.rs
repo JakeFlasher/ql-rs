@@ -493,6 +493,20 @@ fn average_ois_exact_ad_dual_dual2_and_tapevar_with_convexity() {
 // =============================================================================
 
 #[test]
+fn bma_weekly_resets_reject_unrepresentable_thursday_boundaries() {
+    let cal = BitsetCalendar::weekends_only();
+    for (start, end) in [
+        (Date::MAX.add_days(-1), Date::MAX),
+        (Date::from_days(i32::MIN), Date::from_days(i32::MIN + 1)),
+    ] {
+        assert!(matches!(
+            bma_weekly_resets(start, end, &cal),
+            Err(AverageOisBmaError::Calendar(ql_time::TimeError::OutOfRange))
+        ));
+    }
+}
+
+#[test]
 fn bma_weekly_resets_thursday_boundaries_holiday_adjustment_and_exact_day_sum() {
     // Include a Wednesday holiday (2025-07-02) to verify Preceding adjustment to Tuesday 2025-07-01.
     let mut cal = BitsetCalendar::weekends_only();
@@ -1050,4 +1064,176 @@ fn red_team_weekend_ois_value_dates_and_bma_payment_lag_ratio() {
         (ratio - 0.028 / 0.040).abs() < 5e-3,
         "implied_bma_ratio={ratio} should stay near 0.70 during payment lag"
     );
+}
+
+fn one_period_swaps<T: Real>(
+    start: Date,
+    end: Date,
+    pay: Date,
+    n: T,
+    common: T,
+) -> (DatedAverageOis<T>, DatedFixedBmaSwap<T>) {
+    let dc = DayCounter::Act365Fixed;
+    let tau = dc.year_fraction(start, end, None, None);
+    let ois = DatedAverageOis::new(
+        SwapType::Payer,
+        vec![AverageOisFixedCoupon {
+            accrual_start: start,
+            accrual_end: end,
+            payment_date: pay,
+            notional: n,
+            fixed_rate: common,
+            accrual_fraction: tau,
+        }],
+        vec![AverageOisOvernightCoupon {
+            accrual_start: start,
+            accrual_end: end,
+            payment_date: pay,
+            notional: n,
+            gearing: T::one(),
+            spread: common,
+            accrual_fraction: tau,
+            rate_cutoff: 0,
+        }],
+        dc.clone(),
+    )
+    .unwrap();
+    let bma = DatedFixedBmaSwap::new(
+        SwapType::Payer,
+        vec![FixedBmaFixedCoupon {
+            accrual_start: start,
+            accrual_end: end,
+            payment_date: pay,
+            notional: n,
+            fixed_rate: common,
+            accrual_fraction: tau,
+        }],
+        vec![FixedBmaFloatingCoupon {
+            accrual_start: start,
+            accrual_end: end,
+            payment_date: pay,
+            notional: n,
+            gearing: T::one(),
+            spread: common,
+            accrual_fraction: tau,
+        }],
+        dc,
+    )
+    .unwrap();
+    (ois, bma)
+}
+
+#[test]
+fn signed_daily_and_weekly_growth_survive_equal_fixed_and_spread_payments() {
+    type J = Dual2<1>;
+    let a = Date::EPOCH;
+    let cal = BitsetCalendar::null_calendar();
+    let dc = DayCounter::Act365Fixed;
+    let z = FlatForwardCurve::new(a, J::zero());
+    let n = J::from_value(1e18);
+    let (ois, bma) = one_period_swaps(a.add_days(7), a.add_days(14), a.add_days(14), n, J::one());
+    let (_, bare) = one_period_swaps(a.add_days(7), a.add_days(14), a.add_days(14), n, J::zero());
+    for r in [-1e-18, 1e-18] {
+        let f = FlatForwardCurve::new(a, J::variable(r, 0));
+        let on = ois
+            .evaluate_discounting(a, &cal, &f, &z, &dc, |_| None)
+            .unwrap();
+        let weekly = bma.evaluate(a, &cal, &f, &z, &dc, |_| None).unwrap();
+        for (x, days) in [(on.npv, 1.), (weekly.npv, 7.)] {
+            let annuity = n.val * 7. / 365.;
+            assert!((x.val / (annuity * r) - 1.).abs() < 1e-14);
+            assert!((x.d1[0] / annuity - 1.).abs() < 1e-14);
+            assert!((x.d2[0][0] / annuity - days / 365.).abs() < 1e-14);
+        }
+        let taxable = FlatForwardCurve::new(a, J::from_value(r / 0.7));
+        let ratio = bare
+            .evaluate_with_taxable_curve(a, &cal, &f, &z, &taxable, &dc, |_| None)
+            .unwrap()
+            .implied_bma_ratio
+            .unwrap();
+        assert!((ratio.val - 0.7).abs() < 1e-14);
+        assert!((ratio.d1[0] * r - 0.7).abs() < 1e-14);
+        assert_eq!(weekly.implied_bma_ratio, None);
+    }
+}
+
+#[test]
+fn average_ois_anchors_the_clock_and_integrates_late_hull_white_loadings() {
+    type J = Dual2<1>;
+    let a = Date::EPOCH;
+    let cal = BitsetCalendar::null_calendar();
+    let z = FlatForwardCurve::new(a, J::zero());
+    let r = J::variable(0.03, 0);
+    let f = FlatForwardCurve::new(a, r);
+    let (today, _) = one_period_swaps(a, a.add_days(1), a.add_days(1), J::one(), J::zero());
+    let cash = today
+        .evaluate_discounting(a, &cal, &f, &z, &DayCounter::Act360IncludeLast, |_| None)
+        .unwrap();
+    assert!((cash.npv.val - (r.val * 2. / 360.).exp_m1()).abs() < 2e-15);
+    let (ois, _) = one_period_swaps(
+        a.add_days(365),
+        a.add_days(366),
+        a.add_days(731),
+        J::one(),
+        J::zero(),
+    );
+    let sigma = J::variable(0.01, 0);
+    for k in [0.01, 40., 150., 200., 400.] {
+        let model = AverageOisConvexityModel::HullWhite1F {
+            mean_reversion: J::from_value(k),
+            volatility: sigma,
+        };
+        let mark = ois
+            .evaluate(
+                a,
+                &cal,
+                &z,
+                &z,
+                &DayCounter::Act365Fixed,
+                Some(&model),
+                |_| None,
+            )
+            .unwrap();
+        // Cancel the exponential factors in H and zeta analytically.
+        let b = |k: f64, t: f64| -(-k * t).exp_m1() / k;
+        let c = b(k, 1. / 365.) * (-k / 365.).exp() * b(k, 1.) * b(2. * k, 1.);
+        let expected = (-sigma * sigma * c).exp_m1();
+        assert!((mark.npv.val / expected.val - 1.).abs() < 1e-11);
+        assert!((mark.npv.d1[0] / expected.d1[0] - 1.).abs() < 1e-11);
+        assert!((mark.npv.d2[0][0] / expected.d2[0][0] - 1.).abs() < 1e-11);
+    }
+}
+
+#[test]
+fn opposite_published_resets_keep_the_middle_payment_and_swaps_revalidate_terms() {
+    let a = Date::EPOCH;
+    let cal = BitsetCalendar::null_calendar();
+    let dc = DayCounter::Act365Fixed;
+    let (mut on, _) = one_period_swaps(a.add_days(7), a.add_days(10), a.add_days(31), 1., 0.);
+    let (_, mut bma) = one_period_swaps(a.add_days(7), a.add_days(28), a.add_days(31), 1., 0.);
+    let as_of = a.add_days(30);
+    let z = FlatForwardCurve::new(as_of, 0.);
+    let rates = [1e30, 1., -1e30];
+    let daily = on
+        .evaluate_discounting(as_of, &cal, &z, &z, &dc, |date| {
+            Some(rates[(date.days() - 7) as usize])
+        })
+        .unwrap();
+    let weekly = bma
+        .evaluate(as_of, &cal, &z, &z, &dc, |date| {
+            Some(rates[((date.days() - 6) / 7) as usize])
+        })
+        .unwrap();
+    assert_eq!(daily.coupon_valuations[0].coupon_rate, 1. / 3.);
+    assert_eq!(weekly.coupon_valuations[0].coupon_rate, 1. / 3.);
+    on.fixed_coupons[0].notional = -1.;
+    bma.bma_coupons.clear();
+    assert!(matches!(
+        on.evaluate_discounting(as_of, &cal, &z, &z, &dc, |_| None),
+        Err(AverageOisBmaError::InvalidTerms(_))
+    ));
+    assert!(matches!(
+        bma.evaluate(as_of, &cal, &z, &z, &dc, |_| None),
+        Err(AverageOisBmaError::InvalidTerms(_))
+    ));
 }

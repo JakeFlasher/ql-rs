@@ -1,5 +1,5 @@
 use ql_ad::Real;
-use ql_math::{inv_norm_cdf, norm_cdf};
+use ql_math::{inv_norm_cdf, sample_moments::OrderedRiskSum};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum GreenSaCcrLifetimeKvaMvaError {
@@ -24,6 +24,9 @@ impl std::fmt::Display for GreenSaCcrLifetimeKvaMvaError {
 
 impl std::error::Error for GreenSaCcrLifetimeKvaMvaError {}
 
+/// Single unmargined rate swap with a Gaussian bridge for future marks.
+/// The threshold offsets the projected mark. PFE uses that mean net mark.
+/// Apply any applicable regulatory PD and LGD floors before calling.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GreenSaCcrLifetimeKvaMvaSpec<T: Real = f64> {
     pub time_grid: Vec<f64>,
@@ -137,32 +140,39 @@ fn try_compute_green_saccr_lifetime_kva_mva_inner<T: Real>(
     }
     Ok(report)
 }
-/// Basel CRE31/32 Vasicek ASRF IRB correlation and maturity-adjustment parameters `(q_cdf - pd, b, denom_b)`.
-pub(crate) fn cre31_vasicek_params<T: Real>(pd: T) -> (T, T, T) {
-    let pd_c = pd
-        .max_val(T::from_f64(1e-10))
-        .min_val(T::from_f64(1.0 - 1e-10));
-    let zpd = inv_norm_cdf(pd_c);
-    let w_rho = (T::one() - (-pd_c * 50.0).exp()) / T::from_f64(1.0 - (-50.0f64).exp());
-    let rho = T::from_f64(0.12) * w_rho + T::from_f64(0.24) * (T::one() - w_rho);
-    let b_root = T::from_f64(0.11852) - pd_c.ln() * 0.05478;
-    let b = b_root * b_root;
-    let q_cdf_minus_pd = ((zpd + rho.sqrt() * T::from_f64(3.090232306))
-        / ((T::one() - rho).max_val(T::from_f64(1e-8)).sqrt()))
-    .norm_cdf()
-        - pd_c;
-    let denom_b = (T::one() - b * 1.5).max_val(T::from_f64(1e-8));
-    (q_cdf_minus_pd, b, denom_b)
+
+/// CRE31.5 corporate/sovereign/bank risk weight (12.5 K) as a function
+/// of effective maturity. PD and LGD are already resolved by the caller.
+pub(crate) fn cre31_risk_weight<T: Real>(pd: T, lgd: T) -> impl Fn(f64) -> Option<T> {
+    let w = (-pd * 50.).exp_m1() / (-50_f64).exp_m1();
+    let rho = T::from_f64(0.24) - w * 0.12;
+    // The quantile of exactly 99.9%, rounded once to binary64.
+    let z = (inv_norm_cdf(pd) + rho.sqrt() * 3.090_232_306_167_813_6) / (T::one() - rho).sqrt();
+    let excess = if pd.val() > 0.5 {
+        (T::one() - pd) - (-z).norm_cdf()
+    } else {
+        z.norm_cdf() - pd
+    };
+    let one_year = lgd * excess * 12.5;
+    let root = T::from_f64(0.11852) - pd.ln() * 0.05478;
+    let b = root * root;
+    let denom = T::one() - b * 1.5;
+    move |maturity| {
+        let years = maturity.clamp(1., 5.) - 1.;
+        if excess.val() < 0. || (years > 0. && denom.val() <= 0.) {
+            return None;
+        }
+        // At M=1 the numerator and denominator cancel identically.
+        Some(if years == 0. {
+            one_year
+        } else {
+            one_year * (T::one() + b * years / denom)
+        })
+    }
 }
 
-/// Basel CRE31/32 Vasicek ASRF IRB capital requirement `K_IRB(pd, lgd, m_eff)`.
-#[inline]
-pub(crate) fn cre31_vasicek_k_irb<T: Real>(pd: T, lgd: T, m_eff: f64) -> T {
-    let (q_cdf_minus_pd, b, denom_b) = cre31_vasicek_params(pd);
-    let mm = T::from_f64(m_eff.clamp(1.0, 5.0));
-    lgd * q_cdf_minus_pd * (T::one() + (mm - 2.5) * b) / denom_b * 1.06
-}
-
+/// Expected exposure and left-endpoint capital integrals. Use the checked
+/// sibling for PD, maturity adjustment and output validation.
 pub fn compute_green_saccr_lifetime_kva_mva<T: Real>(
     s: &GreenSaCcrLifetimeKvaMvaSpec<T>,
 ) -> GreenSaCcrLifetimeKvaMvaReport<T> {
@@ -174,19 +184,18 @@ pub fn compute_green_saccr_lifetime_kva_mva<T: Real>(
     let mut kva = T::zero();
     let mut off = T::zero();
     let mut mva = T::zero();
-    let inv_mat = 1.0 / s.trade_maturity.max(1e-8);
     let kv_factor = s.capital_ratio_requirement * s.cva_risk_weight * (0.65 * 12.5 / 1.4);
-    // Keep the legacy non-fallible adapter total at the inverse-normal
-    // boundary.  The checked sibling rejects these values; this clamp merely
-    // prevents a trusted legacy call from panicking.
-    let pd = s
-        .counterparty_pd
-        .max_val(T::from_f64(1e-10))
-        .min_val(T::from_f64(1.0 - 1e-10));
-    let lgd = s.counterparty_lgd.max_val(T::from_f64(1e-8));
-    let lambda = -(T::one() - pd.min_val(T::from_f64(0.999))).ln();
-    let (q_cdf_minus_pd, b, denom_b) = cre31_vasicek_params(pd);
-    let w_pd = lgd * q_cdf_minus_pd;
+    // Keep the unchecked adapter total at the endpoints without clipping valid PDs.
+    let pd = s.counterparty_pd;
+    let pd = if pd.val() <= 0. {
+        T::from_f64(f64::MIN_POSITIVE)
+    } else if pd.val() >= 1. {
+        T::from_f64(1_f64.next_down())
+    } else {
+        pd
+    };
+    let lambda = -(-pd).ln_1p();
+    let risk_weight = cre31_risk_weight(pd, s.counterparty_lgd);
     for (idx, &t) in s.time_grid.iter().enumerate() {
         if t >= s.trade_maturity {
             ead.push(T::zero());
@@ -195,23 +204,17 @@ pub fn compute_green_saccr_lifetime_kva_mva<T: Real>(
             kt.push(T::zero());
             continue;
         }
-        let tau = (s.trade_maturity - t).max(1e-4);
-        let sd = T::from_f64((1.0 - (-0.05 * tau).exp()) / 0.05);
-        let addon = s.trade_notional * sd * 0.005;
-        let sig =
-            s.mtm_volatility * T::from_f64((t * tau * inv_mat).max(0.0).sqrt()) + T::from_f64(1e-6);
-        let mu = s.initial_mtm * T::from_f64(tau * inv_mat);
-        let rc = crate::bachelier_pos_mean(mu - s.collateral_threshold, sig);
-        let mult = (T::from_f64(0.05)
-            + T::from_f64(0.95)
-                * ((mu - s.collateral_threshold).min_val(T::zero())
-                    / (addon.abs().max_val(T::from_f64(1e-8)) * 1.9))
-                    .exp())
-        .min_val(T::one());
-        let e = (rc + mult * addon) * 1.4;
-        let mm = T::from_f64(tau.clamp(1.0, 5.0));
-        let w = w_pd * (T::one() + (mm - 2.5) * b) / denom_b * 1.06;
-        let kc = s.capital_ratio_requirement * w * e * 12.5;
+        let tau = s.trade_maturity - t;
+        let remaining = tau / s.trade_maturity;
+        let sd = supervisory_duration(0., tau);
+        let mf = tau.clamp(10. / 250., 1.).sqrt();
+        let addon = s.trade_notional * (0.005 * sd * mf);
+        let sig = s.mtm_volatility * (t * remaining).sqrt();
+        let net = s.initial_mtm * remaining - s.collateral_threshold;
+        let rc = crate::bachelier_pos_mean(net, sig);
+        let e = (rc + pfe_multiplier(net, addon) * addon) * 1.4;
+        let rw = risk_weight(tau).unwrap_or_else(|| T::from_f64(f64::NAN));
+        let kc = s.capital_ratio_requirement * rw * e;
         let kv = kv_factor * sd * e;
         let total = kc + kv;
         ead.push(e);
@@ -245,6 +248,7 @@ pub fn compute_green_saccr_lifetime_kva_mva<T: Real>(
 #[derive(Clone, Debug, PartialEq)]
 pub enum SaCcrAssetClass {
     InterestRate {
+        /// Currency hedging set, or `INF_<ccy>` for same-currency inflation derivatives.
         ccy: String,
         start_time: f64,
         end_time: f64,
@@ -289,10 +293,12 @@ pub struct SaCcrTrade<T: Real> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaCcrNettingSet<T: Real> {
     pub trades: Vec<SaCcrTrade<T>>,
+    /// Net collateral held, including VM on a margined set.
     pub collateral: T,
     pub is_margined: bool,
     pub threshold: T,
     pub mta: T,
+    /// Signed independent cash collateral used without VM in the CRE52.2 cap.
     pub nica: T,
     pub mpor_years: f64,
 }
@@ -416,6 +422,12 @@ fn validate_sa_ccr_trade<T: Real>(trade: &SaCcrTrade<T>) -> Result<(), SaCcrEadE
 pub fn try_compute_sa_ccr_ead<T: Real>(
     ns: &SaCcrNettingSet<T>,
 ) -> Result<SaCcrReport<T>, SaCcrEadError> {
+    checked_sa_ccr_ead(ns).map(|(report, _)| *report)
+}
+
+fn checked_sa_ccr_ead<T: Real>(
+    ns: &SaCcrNettingSet<T>,
+) -> Result<(Box<SaCcrReport<T>>, bool), SaCcrEadError> {
     ql_ad::TapeScope::rollback_on_err(|| {
         for value in [ns.collateral, ns.threshold, ns.mta, ns.nica] {
             if !value.all_lanes_finite() {
@@ -435,6 +447,7 @@ pub fn try_compute_sa_ccr_ead<T: Real>(
         }
         let mut credit_meta: Vec<(&str, bool, f64)> = Vec::new();
         let mut equity_meta: Vec<(&str, bool)> = Vec::new();
+        let mut commodity_meta = Vec::new();
         for trade in &ns.trades {
             validate_sa_ccr_trade(trade)?;
             match &trade.asset_class {
@@ -469,73 +482,191 @@ pub fn try_compute_sa_ccr_ead<T: Real>(
                         equity_meta.push((entity.as_str(), *is_index));
                     }
                 }
+                SaCcrAssetClass::Commodity {
+                    hedging_set,
+                    sub_class,
+                    supervisory_factor,
+                } => {
+                    let key = (hedging_set, sub_class);
+                    let factor = bucket(&mut commodity_meta, key, || *supervisory_factor);
+                    if *factor != *supervisory_factor {
+                        return Err(SaCcrEadError::InvalidParameter(format!(
+                            "inconsistent commodity factor for '{hedging_set}/{sub_class}'"
+                        )));
+                    }
+                }
                 _ => {}
             }
         }
-        let report = compute_sa_ccr_ead(ns);
+        let v = net_mtm(ns);
+        if !v.all_lanes_finite() {
+            return Err(SaCcrEadError::NonFiniteInput("net MTM".into()));
+        }
+        let (report, kink) = netting_set_exposure(ns, v);
         if ![
-            report.rc,
-            report.add_on_ir,
-            report.add_on_fx,
-            report.add_on_credit,
-            report.add_on_equity,
-            report.add_on_commodity,
-            report.add_on_aggregate,
-            report.multiplier,
-            report.pfe,
-            report.ead,
+            &report.rc,
+            &report.add_on_ir,
+            &report.add_on_fx,
+            &report.add_on_credit,
+            &report.add_on_equity,
+            &report.add_on_commodity,
+            &report.add_on_aggregate,
+            &report.multiplier,
+            &report.pfe,
+            &report.ead,
         ]
         .iter()
         .all(|x| x.all_lanes_finite())
         {
             return Err(SaCcrEadError::NonFiniteInput("SA-CCR output".into()));
         }
-        Ok(report)
+        Ok((report, kink))
     })
 }
 
-fn sd(start: f64, end: f64) -> f64 {
+// CRE52.34 floors the discounted duration separately from the maturity factor.
+pub(crate) fn supervisory_duration<T: Real>(start: T, end: T) -> T {
     let duration = end - start;
-    (-0.05 * start).exp() * duration * crate::sa_cva::phi1_decay_v16(0.05 * duration)
+    ((-start * 0.05).exp() * duration * crate::sa_cva::phi1_decay_v16(duration * 0.05))
+        .max_val(T::from_f64(10. / 250.))
+}
+
+/// CRE52.23 exponential for a positive add-on. Callers handle the upper
+/// clamp because they use different derivatives at its boundary.
+#[inline]
+pub(crate) fn collateral_decay<T: Real>(net: T, addon: T) -> T {
+    // At this ratio even second derivatives with maximal finite seeds
+    // underflow. Avoid forming an infinite ratio on the tape.
+    if net.val() < -8192. * addon.val() {
+        return T::zero();
+    }
+    if (f64::MIN_POSITIVE..f64::MAX / 1.9).contains(&addon.val()) {
+        (net / (addon * 1.9)).exp()
+    } else {
+        ((net / addon) / 1.9).exp()
+    }
+}
+
+/// CRE52.23 with the overcollateralised derivative at equality.
+fn pfe_multiplier<T: Real>(net: T, addon: T) -> T {
+    if addon.val() <= 0. {
+        return if net.val() < 0. {
+            T::from_f64(0.05)
+        } else {
+            T::one()
+        };
+    }
+    if net.val() > 0. {
+        return T::one();
+    }
+    (T::from_f64(0.05) + collateral_decay(net, addon) * 0.95).min_val(T::one())
+}
+
+/// PFE and its derivatives with respect to net MTM and the add-on for
+/// the static add-on paths. The cap binds at equality.
+#[inline]
+pub(crate) fn static_pfe<T: Real>(net: T, addon: T) -> (T, T, T) {
+    if addon.val() <= 0. {
+        return (T::zero(), T::zero(), T::zero());
+    }
+    if net.val() >= 0. {
+        return (addon, T::zero(), T::one());
+    }
+    let em = collateral_decay(net, addon);
+    let multiplier = T::from_f64(0.05) + T::from_f64(0.95) * em;
+    let d_net = T::from_f64(0.5) * em;
+    let d_addon = if em.val() == 0. && !em.has_nonzero_derivative_lanes() {
+        multiplier
+    } else {
+        multiplier - (net / addon) * d_net
+    };
+    (multiplier * addon, d_net, d_addon)
+}
+
+/// CRE52.2 compares complete netting sets. Keep the margined branch on ties
+/// and leave only the selected calculation on a reverse tape.
+pub(crate) fn capped_exposure<R, E>(
+    evaluate: impl Fn(bool) -> Result<R, E>,
+    ead: impl Fn(&R) -> f64,
+    retain_actual: Option<fn(&mut R, R)>,
+) -> Result<(R, bool), E> {
+    if ql_ad::TapeScope::try_with_active(|_| ()).is_some() {
+        let (m, u) = ql_ad::TapeScope::probe(|| {
+            Ok::<_, E>((ead(&evaluate(false)?), ead(&evaluate(true)?)))
+        })?;
+        let mut row = evaluate(u < m)?;
+        if u < m
+            && let Some(retain) = retain_actual
+        {
+            retain(&mut row, evaluate(false)?);
+        }
+        return Ok((row, u == m));
+    }
+    let margined = evaluate(false)?;
+    let mut cap = evaluate(true)?;
+    let (m, u) = (ead(&margined), ead(&cap));
+    if u < m {
+        if let Some(retain) = retain_actual {
+            retain(&mut cap, margined);
+        }
+        Ok((cap, false))
+    } else {
+        Ok((margined, u == m))
+    }
+}
+
+pub(crate) fn shifted_log_ratio<T: Real>(forward: T, strike: T, shift: f64) -> T {
+    let f = forward + shift;
+    let k = strike + shift;
+    if (0.5..=2.).contains(&(f.val() / k.val())) {
+        ((forward - strike) / k).ln_1p()
+    } else {
+        f.ln() - k.ln()
+    }
+}
+
+/// CRE52.40 signed delta and, on the smooth branch, signed d1 for the
+/// pathwise pullback. Keep the unshifted price difference near the money.
+pub(crate) fn supervisory_option_delta<T: Real>(
+    forward: T,
+    strike: T,
+    shift: f64,
+    width: T,
+    call: bool,
+    bought: bool,
+) -> (T, Option<T>) {
+    if width.val() == 0. {
+        let (delta, _) =
+            crate::sa_ccr_capital::zero_vol_option_delta_v15(forward, strike.val(), call, bought);
+        return (delta, None);
+    }
+    let phi = if call { 1. } else { -1. };
+    let sign = if bought { phi } else { -phi };
+    let log_ratio = shifted_log_ratio(forward, strike, shift);
+    let d1 = if (1e-150..=1e150).contains(&width.val()) {
+        (log_ratio + width * 0.5 * width) / width
+    } else {
+        log_ratio / width + width * 0.5
+    };
+    let signed = d1 * phi;
+    (signed.norm_cdf() * sign, Some(signed))
 }
 
 fn signed_delta<T: Real>(trade: &SaCcrTrade<T>) -> T {
     if let Some(o) = trade.option_spec {
-        let phi = if o.is_call { 1.0 } else { -1.0 };
-        let omega = if o.is_bought { 1.0 } else { -1.0 };
-        let t = o.expiry;
-        let st = o.supervisory_vol * t.sqrt();
-        let f = o.underlying_price + o.shift;
-        let k = o.strike + o.shift;
-        if st == 0.0 {
-            let p = if f.val() == k.val() {
-                0.5
-            } else if (f.val() > k.val()) == o.is_call {
-                1.0
-            } else {
-                0.0
-            };
-            return T::from_f64(omega * phi * p);
-        }
-        let ratio = f.val() / k.val();
-        let log_ratio = if (0.5..=2.0).contains(&ratio) {
-            ((f - k) / k).ln_1p()
-        } else {
-            f.ln() - k.ln()
-        };
-        let d = (log_ratio + 0.5 * st * st) / st;
-        T::from_f64(omega * phi) * (T::from_f64(phi) * d).norm_cdf()
+        supervisory_option_delta(
+            o.underlying_price,
+            o.strike,
+            o.shift,
+            T::from_f64(o.supervisory_vol * o.expiry.sqrt()),
+            o.is_call,
+            o.is_bought,
+        )
+        .0
     } else if trade.is_long_primary {
         T::one()
     } else {
         -T::one()
-    }
-}
-fn mf<T: Real>(trade: &SaCcrTrade<T>, ns: &SaCcrNettingSet<T>) -> T {
-    if ns.is_margined {
-        T::from_f64(1.5 * ns.mpor_years.max(10.0 / 250.0).sqrt())
-    } else {
-        T::from_f64(trade.maturity.clamp(10.0 / 250.0, 1.0).sqrt())
     }
 }
 #[inline]
@@ -576,69 +707,229 @@ fn canonicalize_fx_pair(pair: &str) -> (String, bool) {
     }
 }
 
-fn one_factor<T: Real>(items: impl IntoIterator<Item = (T, f64, f64)>) -> T {
-    let mut common = T::zero();
-    let mut idio = T::zero();
-    for (x, sf, rho) in items {
-        let a = x * sf;
-        common += a * rho;
-        idio += a * a * (1.0 - rho * rho);
-    }
-    let q = common * common + idio;
-    safe_nonnegative_sqrt(q)
+// Keep the usual reduction order when squaring and differentiating the
+// weights is safe. Outside this range use the scaled quadratic norm.
+pub(crate) fn wide_weights(weights: impl Iterator<Item = f64>) -> bool {
+    let peak = weights.map(f64::abs).fold(0., f64::max);
+    peak > 0. && !crate::sa_ccr_capital::DIRECT_SQUARE_RANGE_V15.contains(&peak)
 }
 
-pub fn compute_sa_ccr_ead<T: Real>(ns: &SaCcrNettingSet<T>) -> SaCcrReport<T> {
-    let v = ns.trades.iter().fold(T::zero(), |a, x| a + x.mtm);
-    let collateral = ns.collateral;
-    let rc = if ns.is_margined {
-        (v - collateral)
-            .max_val(ns.threshold + ns.mta - ns.nica)
-            .max_val(T::zero())
+pub(crate) fn ir_bucket_quadratic<T: Real>(b: &[T; 3]) -> T {
+    b[0] * b[0]
+        + b[1] * b[1]
+        + b[2] * b[2]
+        + T::from_f64(1.4) * b[0] * b[1]
+        + T::from_f64(1.4) * b[1] * b[2]
+        + T::from_f64(0.6) * b[0] * b[2]
+}
+
+/// CRE52.57 correlation matrix, plus an optional orthogonal smoothing term.
+pub(crate) fn scaled_ir_norm<T: Real>(b: &[T; 3], smooth: f64) -> T {
+    crate::sa_cva::quadratic_norm_v16(
+        3 + usize::from(smooth != 0.),
+        |i| if i == 3 { T::from_f64(smooth) } else { b[i] },
+        |i, j| {
+            T::from_f64(if i == j {
+                1.
+            } else if i == 3 || j == 3 {
+                0.
+            } else if i.abs_diff(j) == 1 {
+                0.7
+            } else {
+                0.3
+            })
+        },
+    )
+    .unwrap_or_else(|_| T::from_f64(f64::NAN))
+}
+
+pub(crate) fn scaled_hypot<T: Real>(a: T, b: T) -> T {
+    crate::sa_cva::quadratic_norm_v16(
+        2,
+        |i| if i == 0 { a } else { b },
+        |i, j| if i == j { T::one() } else { T::zero() },
+    )
+    .unwrap_or_else(|_| T::from_f64(f64::NAN))
+}
+
+/// Rank-one correlation plus independent residuals. Pairwise norms keep the
+/// fallback linear in the number of entities and expose the common factor for Euler risk.
+pub(crate) fn scaled_one_factor<T: Real>(
+    items: impl Iterator<Item = (T, f64)> + Clone,
+    smooth: f64,
+) -> (T, T) {
+    let common = items.clone().fold(T::zero(), |s, (x, rho)| s + x * rho);
+    let mut norm = if smooth == 0. {
+        common
     } else {
-        (v - collateral).max_val(T::zero())
+        scaled_hypot(common, T::from_f64(smooth))
     };
-    // These groups are deliberately kept in insertion-order vectors.  The
-    // SACCR book is typically small, and a linear walk avoids hashing,
-    // randomized iteration, and per-entry hash-table overhead on this hot
-    // aggregation path.
-    let mut ir: Vec<(&str, [T; 3])> = Vec::new();
-    let mut fx: Vec<(String, T)> = Vec::new();
-    let mut cr: Vec<(&str, (T, f64, f64))> = Vec::new();
-    let mut eq: Vec<(&str, (T, f64, f64))> = Vec::new();
-    let mut com: Vec<(&str, &str, T)> = Vec::new();
+    for (x, rho) in items {
+        norm = scaled_hypot(norm, x * (1. - rho * rho).sqrt());
+    }
+    (norm, common)
+}
+
+fn one_factor<T: Real>(items: impl Iterator<Item = (T, f64, f64)> + Clone) -> T {
+    if wide_weights(items.clone().map(|(x, sf, _)| x.val() * sf)) {
+        return scaled_one_factor(items.map(|(x, sf, rho)| (x * sf, rho)), 0.).0;
+    }
+    safe_nonnegative_sqrt(one_factor_quadratic(
+        items.map(|(x, sf, rho)| (x * sf, rho)),
+    ))
+}
+
+pub(crate) fn one_factor_quadratic<T: Real>(terms: impl Iterator<Item = (T, f64)>) -> T {
+    let (common, idio) = factor_sums(terms.map(|(x, rho)| (x * rho, x * x * (1. - rho * rho))));
+    common * common + idio
+}
+
+// Preserve each profile's order of applying the correlation weights.
+pub(crate) fn factor_sums<T: Real>(terms: impl Iterator<Item = (T, T)>) -> (T, T) {
+    let mut sum = OrderedRiskSum::default();
+    let mut squares = OrderedRiskSum::default();
+    for (x, sq) in terms {
+        sum.add(x);
+        squares.add(sq);
+    }
+    (sum.uncompensated_value(), squares.uncompensated_value())
+}
+
+/// Reports all components of the binding CRE52.2 calculation. The hypothetical
+/// unmargined set retains cash NICA and excludes variation margin.
+pub fn compute_sa_ccr_ead<T: Real>(ns: &SaCcrNettingSet<T>) -> SaCcrReport<T> {
+    *netting_set_exposure(ns, net_mtm(ns)).0
+}
+
+pub(crate) fn signed_sum<T: Real>(terms: impl Iterator<Item = T>) -> T {
+    let mut total = OrderedRiskSum::default();
+    for x in terms {
+        total.add(x);
+    }
+    total.value()
+}
+
+// Subtract collateral inside the same reduction as the marks. A standalone
+// rounded MTM may have lost the remaining exposure or its sensitivity.
+pub(crate) fn net_of_collateral<T: Real>(
+    mtm: T,
+    collateral: T,
+    marks: impl Iterator<Item = T>,
+) -> T {
+    if collateral.same_value_and_risk(&T::zero()) {
+        return mtm;
+    }
+    let net = signed_sum(marks.chain([-collateral]));
+    if collateral.val() == 0. {
+        net + (mtm.val() - net.val())
+    } else {
+        net
+    }
+}
+
+fn net_mtm<T: Real>(ns: &SaCcrNettingSet<T>) -> T {
+    signed_sum(ns.trades.iter().map(|x| x.mtm))
+}
+
+// A duration can approach 20. Reserve room for all effective notionals
+// before netting and applying the supervisory factor. Change units only
+// when a prefix could overflow and then by an exact power of two.
+pub(crate) fn addon_unit(
+    mut notionals: impl ExactSizeIterator<Item = f64>,
+    margined_mf: f64,
+) -> f64 {
+    let bound = 32. * notionals.len().max(1) as f64 * margined_mf.max(1.);
+    let limit = f64::MAX / bound;
+    if notionals.any(|x| x.abs() > limit) {
+        bound.log2().ceil().exp2()
+    } else {
+        1.
+    }
+}
+
+// A single Dual2<24> report is over 50 KiB. Keep the two competing reports
+// off the caller's stack during collateral-grid replay.
+fn netting_set_exposure<T: Real>(ns: &SaCcrNettingSet<T>, v: T) -> (Box<SaCcrReport<T>>, bool) {
+    if !ns.is_margined {
+        return exposure_on_basis(ns, v, false);
+    }
+    let Ok(((report, kink), tie)) = capped_exposure(
+        |cap| Ok::<_, std::convert::Infallible>(exposure_on_basis(ns, v, cap)),
+        |(r, _)| r.ead.val(),
+        None,
+    );
+    (report, kink || tie)
+}
+
+// Keep hedging sets in first-seen order and avoid a hash table on small books.
+fn bucket<K: PartialEq, V>(sets: &mut Vec<(K, V)>, key: K, new: impl FnOnce() -> V) -> &mut V {
+    let i = sets.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
+        sets.push((key, new()));
+        sets.len() - 1
+    });
+    &mut sets[i].1
+}
+
+fn exposure_on_basis<T: Real>(
+    ns: &SaCcrNettingSet<T>,
+    v: T,
+    cap: bool,
+) -> (Box<SaCcrReport<T>>, bool) {
+    let margined = ns.is_margined && !cap;
+    let collateral = if cap { ns.nica } else { ns.collateral };
+    let net_vm = net_of_collateral(v, collateral, ns.trades.iter().map(|t| t.mtm));
+    // A tie below the RC floor is inactive. A zero net mark also
+    // touches the PFE multiplier cap even if RC is strictly positive.
+    let mut kink = net_vm.val() == 0.;
+    let rc = if margined {
+        let floor = crate::sa_ccr_capital::margin_floor_v15(ns.threshold, ns.mta, ns.nica);
+        let base = net_vm.max_val(floor);
+        kink |= base.val() == 0. || (base.val() > 0. && net_vm.val() == floor.val());
+        base.max_val(T::zero())
+    } else {
+        net_vm.max_val(T::zero())
+    };
+    let mut ir = Vec::new();
+    let mut fx = Vec::new();
+    let mut cr = Vec::new();
+    let mut eq = Vec::new();
+    let mut com = Vec::new();
+    let margined_mf = if margined {
+        1.5 * ns.mpor_years.max(10. / 250.).sqrt()
+    } else {
+        1.
+    };
+    let unit = addon_unit(ns.trades.iter().map(|tr| tr.notional.val()), margined_mf);
     for tr in &ns.trades {
-        let d = signed_delta(tr) * tr.notional * mf(tr, ns);
+        let mf = if margined {
+            margined_mf
+        } else {
+            tr.maturity.clamp(10. / 250., 1.).sqrt()
+        };
+        let d = signed_delta(tr) * tr.notional * T::from_f64(mf / unit);
         match &tr.asset_class {
             SaCcrAssetClass::InterestRate {
                 ccy,
                 start_time,
                 end_time,
             } => {
-                let bucket = if *end_time < 1.0 {
+                let tenor = if *end_time < 1.0 {
                     0
                 } else if *end_time <= 5.0 {
                     1
                 } else {
                     2
                 };
-                let amount = d * sd(*start_time, *end_time);
-                if let Some((_, values)) = ir.iter_mut().find(|(key, _)| key == ccy) {
-                    values[bucket] += amount;
-                } else {
-                    let mut values = [T::zero(); 3];
-                    values[bucket] = amount;
-                    ir.push((ccy, values));
-                }
+                let amount = d * supervisory_duration(*start_time, *end_time);
+                bucket(&mut ir, ccy, <[OrderedRiskSum<T>; 3]>::default)[tenor].add(amount);
             }
             SaCcrAssetClass::Fx { pair } => {
                 let (canonical_pair, inverted) = canonicalize_fx_pair(pair);
-                let signed_d = if inverted { -d } else { d };
-                if let Some((_, value)) = fx.iter_mut().find(|(key, _)| *key == canonical_pair) {
-                    *value += signed_d;
+                bucket(&mut fx, canonical_pair, OrderedRiskSum::default).add(if inverted {
+                    -d
                 } else {
-                    fx.push((canonical_pair, signed_d));
-                }
+                    d
+                });
             }
             SaCcrAssetClass::Credit {
                 entity,
@@ -646,88 +937,76 @@ pub fn compute_sa_ccr_ead<T: Real>(ns: &SaCcrNettingSet<T>) -> SaCcrReport<T> {
                 supervisory_factor,
             } => {
                 let rho = if *is_index { 0.8 } else { 0.5 };
-                let amount = d * sd(0.0, tr.maturity);
-                if let Some((_, (value, _, _))) = cr.iter_mut().find(|(key, _)| key == entity) {
-                    *value += amount;
-                } else {
-                    cr.push((entity, (amount, *supervisory_factor, rho)));
-                }
+                let amount = d * supervisory_duration(0.0, tr.maturity);
+                bucket(&mut cr, entity, || {
+                    (OrderedRiskSum::default(), *supervisory_factor, rho)
+                })
+                .0
+                .add(amount);
             }
             SaCcrAssetClass::Equity { entity, is_index } => {
                 let (sf, rho) = if *is_index { (0.20, 0.8) } else { (0.32, 0.5) };
-                if let Some((_, (value, _, _))) = eq.iter_mut().find(|(key, _)| key == entity) {
-                    *value += d;
-                } else {
-                    eq.push((entity, (d, sf, rho)));
-                }
+                bucket(&mut eq, entity, || (OrderedRiskSum::default(), sf, rho))
+                    .0
+                    .add(d);
             }
             SaCcrAssetClass::Commodity {
                 hedging_set,
                 sub_class,
                 supervisory_factor,
             } => {
-                let amount = d * *supervisory_factor;
-                if let Some((_, _, value)) = com
-                    .iter_mut()
-                    .find(|(hedge, subclass, _)| hedge == hedging_set && subclass == sub_class)
-                {
-                    *value += amount;
-                } else {
-                    com.push((hedging_set, sub_class, amount));
-                }
+                bucket(&mut com, (hedging_set, sub_class), || {
+                    (OrderedRiskSum::default(), *supervisory_factor)
+                })
+                .0
+                .add(d);
             }
         }
     }
-    let mut add_ir = T::zero();
-    for (_, b) in &ir {
-        let q = b[0] * b[0]
-            + b[1] * b[1]
-            + b[2] * b[2]
-            + T::from_f64(1.4) * b[0] * b[1]
-            + T::from_f64(1.4) * b[1] * b[2]
-            + T::from_f64(0.6) * b[0] * b[2];
-        if q.val() > 0.0 || (q.val() == 0.0 && q.has_nonzero_derivative_lanes()) {
-            add_ir += q.sqrt() * 0.005;
+    let mut add_ir = OrderedRiskSum::default();
+    for (_, sums) in ir {
+        let b = sums.map(|sum| sum.value());
+        let norm = if wide_weights(b.iter().map(|x| x.val())) {
+            scaled_ir_norm(&b, 0.)
+        } else {
+            safe_nonnegative_sqrt(ir_bucket_quadratic(&b))
+        };
+        add_ir.add(norm * 0.005);
+    }
+    let mut add_fx = OrderedRiskSum::default();
+    for (_, x) in fx {
+        add_fx.add(x.value().abs() * 0.04);
+    }
+    let add_cr = one_factor(cr.iter().map(|(_, (x, s, r))| (x.value(), *s, *r)));
+    let add_eq = one_factor(eq.iter().map(|(_, (x, s, r))| (x.value(), *s, *r)));
+    let mut by_set = Vec::new();
+    for ((hedge, _), (x, factor)) in com {
+        bucket(&mut by_set, hedge, Vec::new).push(x.weighted_value(factor));
+    }
+    let mut add_com = OrderedRiskSum::default();
+    for (_, items) in by_set {
+        if wide_weights(items.iter().map(|x| x.val())) {
+            add_com.add(scaled_one_factor(items.into_iter().map(|x| (x, 0.4)), 0.).0);
+        } else {
+            let (sum, sum_sq) = factor_sums(items.into_iter().map(|x| (x, x * x * 0.84)));
+            add_com.add(safe_nonnegative_sqrt(sum * 0.4 * sum * 0.4 + sum_sq));
         }
     }
-    let add_fx = fx.iter().fold(T::zero(), |a, (_, x)| a + x.abs() * 0.04);
-    let add_cr = one_factor(cr.iter().map(|(_, (x, s, r))| (*x, *s, *r)));
-    let add_eq = one_factor(eq.iter().map(|(_, (x, s, r))| (*x, *s, *r)));
-    let mut by_set: Vec<(&str, T, T)> = Vec::new();
-    for (hedging_set, _, x) in com {
-        if let Some((_, sum, sum_sq)) = by_set.iter_mut().find(|(key, _, _)| key == &hedging_set) {
-            *sum += x;
-            *sum_sq += x * x * 0.84;
-        } else {
-            by_set.push((hedging_set, x, x * x * 0.84));
-        }
-    }
-    let add_com = by_set
-        .iter()
-        .map(|(_, sum, sum_sq)| {
-            let q = *sum * 0.4 * *sum * 0.4 + *sum_sq;
-            safe_nonnegative_sqrt(q)
-        })
-        .fold(T::zero(), |a, x| a + x);
-    let agg = add_ir + add_fx + add_cr + add_eq + add_com;
-    let net_vm = v - collateral;
-    let multiplier = if agg.val() <= 0.0 {
-        if net_vm.val() < 0.0 {
-            T::from_f64(0.05)
-        } else {
-            T::one()
-        }
-    } else {
-        let arg = net_vm / (agg * 1.9);
-        if arg.val() > 50.0 {
-            T::one()
-        } else {
-            (T::from_f64(0.05) + T::from_f64(0.95) * arg.exp()).min_val(T::one())
-        }
-    };
+    // Each charge is nonnegative. Their gradients can offset across sets.
+    let charges = [
+        add_ir.uncompensated_value(),
+        add_fx.uncompensated_value(),
+        add_cr,
+        add_eq,
+        add_com.uncompensated_value(),
+    ]
+    .map(|x| if unit == 1. { x } else { x * unit });
+    let agg = crate::sa_cva::net_sensitivities(charges.iter().copied());
+    let [add_ir, add_fx, add_cr, add_eq, add_com] = charges;
+    let multiplier = pfe_multiplier(net_vm, agg);
     let pfe = multiplier * agg;
     let ead = T::from_f64(1.4) * (rc + pfe);
-    SaCcrReport {
+    let report = SaCcrReport {
         rc,
         add_on_ir: add_ir,
         add_on_fx: add_fx,
@@ -738,7 +1017,8 @@ pub fn compute_sa_ccr_ead<T: Real>(ns: &SaCcrNettingSet<T>) -> SaCcrReport<T> {
         multiplier,
         pfe,
         ead,
-    }
+    };
+    (Box::new(report), kink)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -781,84 +1061,43 @@ pub struct BaCvaReport<T: Real> {
     pub kva_charge: T,
 }
 
-fn ba_cva_supervisory_df<T: Real>(maturity: T) -> T {
-    crate::sa_cva::phi1_decay_v16(maturity * 0.05)
+// Discounting can make an otherwise overflowing undiscounted product finite.
+// Preserve the original factor order in the ordinary range.
+fn ba_discounted_product<T: Real>([a, b, c]: [T; 3], maturity: T, scale: f64) -> T {
+    let df = crate::sa_cva::phi1_decay_v16(maturity * 0.05);
+    let ab = a.val() * b.val();
+    if !(ab * c.val()).is_finite()
+        || (ab.abs() < f64::MIN_POSITIVE && a.val() != 0. && b.val() != 0.)
+    {
+        return T::sum_products(&[(ql_ad::ScaledJetCoeff::from_f64(scale), [a, b, c, df])]);
+    }
+    let amount = a * b * c * df;
+    if scale == 1. { amount } else { amount * scale }
+}
+
+// MAR50.15. Put EAD into the same notional units as a matching hedge
+// before applying identical discounting. Defer scaling for subnormal EAD.
+fn standalone_ba<T: Real>(rw: T, m: T, ead: T) -> T {
+    if ead.val().abs() < 1.4 * f64::MIN_POSITIVE {
+        ba_discounted_product([rw, m, ead], m, 1. / 1.4)
+    } else {
+        ba_discounted_product([rw, m, ead / 1.4], m, 1.)
+    }
+}
+
+fn net_ba<T: Real>(scva: T) -> OrderedRiskSum<T> {
+    let mut net = OrderedRiskSum::default();
+    net.add(scva);
+    net
 }
 
 pub fn compute_ba_cva_capital<T: Real>(spec: &BaCvaPortfolioSpec<T>) -> BaCvaReport<T> {
-    if spec.counterparties.is_empty() {
-        return BaCvaReport {
-            scva_by_counterparty: Vec::new(),
-            k_reduced: T::zero(),
-            k_hedged: T::zero(),
-            k_full: T::zero(),
-            capital_charge: T::zero(),
-            kva_charge: T::zero(),
-        };
-    }
-    let rho = 0.50;
-    let one_minus_rho2 = 1.0 - rho * rho;
-    let inv_alpha = 1.0 / 1.4;
-    let mut scvas = Vec::with_capacity(spec.counterparties.len());
-    let mut sum_scva = T::zero();
-    let mut sum_scva2 = T::zero();
-    let mut sum_net = T::zero();
-    let mut sum_net2 = T::zero();
-    let mut sum_hma = T::zero();
-    let mut avg_m = T::zero();
-
-    for cpty in &spec.counterparties {
-        let df_c = ba_cva_supervisory_df(cpty.effective_maturity);
-        let scva = cpty.risk_weight * cpty.effective_maturity * cpty.ead * df_c * inv_alpha;
-        scvas.push(scva);
-        sum_scva += scva;
-        sum_scva2 += scva * scva;
-        avg_m += cpty.effective_maturity;
-
-        let mut snh = T::zero();
-        let mut hma = T::zero();
-        for h in &cpty.single_name_hedges {
-            let df_h = ba_cva_supervisory_df(h.maturity);
-            let h_term = cpty.risk_weight * h.maturity * h.notional * df_h;
-            let r_hc = h.hedge_correlation.clamp(0.0, 1.0);
-            snh += h_term * r_hc;
-            hma += h_term * h_term * (1.0 - r_hc * r_hc);
-        }
-        let net_c = scva - snh;
-        sum_net += net_c;
-        sum_net2 += net_c * net_c;
-        sum_hma += hma;
-    }
-    avg_m /= T::from_f64(spec.counterparties.len() as f64);
-
-    let mut ih = T::zero();
-    for ind in &spec.index_hedges {
-        let df_i = ba_cva_supervisory_df(ind.maturity);
-        ih += ind.risk_weight * ind.maturity * ind.notional * df_i;
-    }
-
-    let sys_red = sum_scva * rho;
-    let reduced2 = sys_red * sys_red + sum_scva2 * one_minus_rho2;
-    let k_reduced = safe_nonnegative_sqrt(reduced2);
-
-    let sys_hedged = sum_net * rho - ih;
-    let hedged2 = sys_hedged * sys_hedged + sum_net2 * one_minus_rho2 + sum_hma;
-    let k_hedged = safe_nonnegative_sqrt(hedged2);
-
-    let k_full = k_reduced * 0.25 + k_hedged * 0.75;
-    let capital_charge = k_full * 0.65;
-    let spread_cost = (spec.hurdle_rate - spec.risk_free_rate).max_val(T::zero());
-    let kva_df = ba_cva_supervisory_df(avg_m);
-    let kva_charge = capital_charge * spread_cost * avg_m * kva_df;
-
-    BaCvaReport {
-        scva_by_counterparty: scvas,
-        k_reduced,
-        k_hedged,
-        k_full,
-        capital_charge,
-        kva_charge,
-    }
+    ba_cva_report(
+        &spec.counterparties,
+        &spec.index_hedges,
+        spec.hurdle_rate,
+        spec.risk_free_rate,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -871,6 +1110,7 @@ pub struct GreenFrtbCvaHedgeCapitalSpec<T: Real = f64> {
     pub hedge_reference_correlations_rhc: Vec<T>,
     pub index_hedge_notional: T,
     pub index_hedge_maturity: T,
+    /// Index risk weight including the MAR50.24 diversification adjustment.
     pub index_risk_weight: T,
     pub sa_cva_spread_deltas: Vec<T>,
     pub sa_cva_vega_sensitivities: Vec<T>,
@@ -887,104 +1127,32 @@ pub struct GreenFrtbCvaHedgeCapitalReport<T: Real = f64> {
     pub sa_cva_delta_capital: T,
     pub sa_cva_vega_capital: T,
     pub sa_cva_total_capital_charge: T,
+    /// Perpetual hurdle cost on 0.65 × K_reduced, at a positive discount rate.
     pub unhedged_lifetime_kva: T,
+    /// Same convention on the full MAR50.20 charge, including the 25% floor.
     pub hedged_lifetime_kva: T,
+    /// Signed KVA saving less the one-period funding proxy on misalignment and index hedges.
     pub net_kva_savings_after_hedge_mva: T,
 }
+/// Legacy adapter. Single-name hedge i is eligible against counterparty i and
+/// uses its risk weight. For other links or proxy weights, use the checked
+/// [mapped version](try_evaluate_green_frtb_cva_hedge_relief_and_kva).
+/// SA fields are Euclidean sensitivity proxies.
 #[inline]
-/// Legacy educational Euclidean SA proxy, not MAR50 sensitivities-based SA-CVA.
 pub fn evaluate_green_frtb_cva_hedge_relief_and_kva<T: Real>(
     s: &GreenFrtbCvaHedgeCapitalSpec<T>,
 ) -> GreenFrtbCvaHedgeCapitalReport<T> {
-    let n = s
-        .counterparty_sacr_eads
-        .len()
-        .min(s.counterparty_effective_maturities.len())
-        .min(s.counterparty_risk_weights.len());
-    let rho = T::from_f64(0.5);
-    let mut sum_scva = T::zero();
-    let mut sum_scva_sq = T::zero();
-    for i in 0..n {
-        let m = s.counterparty_effective_maturities[i].max_val(T::from_f64(1e-8));
-        let df_m = (T::one() - (-T::from_f64(0.05) * m).exp()) / (T::from_f64(0.05) * m);
-        let scva = s.counterparty_risk_weights[i] * m * s.counterparty_sacr_eads[i] * df_m;
-        sum_scva += scva;
-        sum_scva_sq += scva * scva;
-    }
-    let kr = (rho * rho * sum_scva * sum_scva + (T::one() - rho * rho) * sum_scva_sq).sqrt();
-    let mut sum_snh = T::zero();
-    let mut sum_snh_sq = T::zero();
-    let mut hma = T::zero();
-    for i in 0..s.single_name_hedge_notionals.len() {
-        let rhc = s
-            .hedge_reference_correlations_rhc
-            .get(i)
-            .copied()
-            .unwrap_or_else(T::zero)
-            .abs()
-            .min_val(T::one());
-        let mh = s
-            .single_name_hedge_maturities
-            .get(i)
-            .copied()
-            .unwrap_or_else(T::one)
-            .max_val(T::from_f64(1e-8));
-        let rw = s
-            .counterparty_risk_weights
-            .get(i)
-            .copied()
-            .unwrap_or_else(|| T::from_f64(0.02));
-        let df_h = (T::one() - (-T::from_f64(0.05) * mh).exp()) / (T::from_f64(0.05) * mh);
-        let snh = rw * mh * s.single_name_hedge_notionals[i].abs() * df_h;
-        sum_snh += rhc * snh;
-        sum_snh_sq += rhc * rhc * snh * snh;
-        hma += (T::one() - rhc * rhc) * snh * snh;
-    }
-    let mi = s.index_hedge_maturity.max_val(T::from_f64(1e-8));
-    let df_i = (T::one() - (-T::from_f64(0.05) * mi).exp()) / (T::from_f64(0.05) * mi);
-    let ih = s.index_risk_weight.abs() * mi * s.index_hedge_notional.abs() * df_i;
-    let sys_diff = rho * (sum_scva - sum_snh) - ih;
-    let idio_sq = (T::one() - rho * rho) * (sum_scva_sq - sum_snh_sq).max_val(T::zero());
-    let kh = (sys_diff * sys_diff + idio_sq + hma).sqrt();
-    let mis = hma.sqrt();
-    let beta = T::from_f64(0.25);
-    let total = T::from_f64(0.65) * (beta * kr + (T::one() - beta) * kh);
-    let mut sd = T::zero();
-    for x in &s.sa_cva_spread_deltas {
-        sd += *x * *x;
-    }
-    let mut sv = T::zero();
-    for x in &s.sa_cva_vega_sensitivities {
-        sv += *x * *x;
-    }
-    let sd = sd.sqrt();
-    let sv = sv.sqrt();
-    let sa = sd + sv;
-    let kva_mult =
-        s.hurdle_rate_gamma_k.max_val(T::zero()) / s.discount_rate.max_val(T::from_f64(1e-8));
-    let un = kr * kva_mult;
-    let hed = kh * kva_mult;
-    let mva = (mis + ih) * s.hedge_margin_funding_spread.max_val(T::zero());
-    GreenFrtbCvaHedgeCapitalReport {
-        ba_cva_k_reduced_unhedged: kr,
-        ba_cva_k_hedged: kh,
-        ba_cva_misalignment_basis_charge: mis,
-        ba_cva_total_capital_charge: total,
-        sa_cva_delta_capital: sd,
-        sa_cva_vega_capital: sv,
-        sa_cva_total_capital_charge: sa,
-        unhedged_lifetime_kva: un,
-        hedged_lifetime_kva: hed,
-        net_kva_savings_after_hedge_mva: (un - hed - mva).max_val(T::zero()),
-    }
+    green_cva_report(s, None).report
 }
-// Gregory (2020) & Basel III/IV `SA-CCR` Replacement Cost (`RC`),
-// Exponential PFE Multiplier & Supervisory Delta-Adjusted `EAD` Engine.
 
+/// Bought, physically settled payer swaption in an unmargined set.
+/// Exercise coincides with swap start. Maturity is the final swap settlement.
+/// Supply positive forward and strike after any common currency shift.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GregorySaCcrRegulatoryEadSpec<T: Real = f64> {
     pub trade_notional_d: T,
     pub current_mtm_value_v: T,
+    /// Net collateral held, positive for receipts and negative for postings.
     pub posted_collateral_c: T,
     pub swap_start_years_s: T,
     pub swap_end_years_e: T,
@@ -1009,39 +1177,42 @@ pub struct GregorySaCcrRegulatoryEadReport<T: Real = f64> {
 pub fn evaluate_gregory_sa_ccr_regulatory_ead<T: Real>(
     spec: &GregorySaCcrRegulatoryEadSpec<T>,
 ) -> GregorySaCcrRegulatoryEadReport<T> {
-    let s = spec.swap_start_years_s.max_val(T::from_f64(0.05));
-    let e = spec.swap_end_years_e.max_val(s + T::from_f64(0.25));
-
-    // BCBS 279 supervisory duration SD = (exp(-0.05 * S) - exp(-0.05 * E)) / 0.05
-    let r05 = T::from_f64(0.05);
-    let sd = ((-r05 * s).exp() - (-r05 * e).exp()) / r05;
-
-    // Supervisory Black-76 option delta for payer swaption:
-    let std = spec.supervisory_option_vol.max_val(T::from_f64(1e-4)) * s.sqrt();
-    let d1 = ((spec.forward_rate_p.max_val(T::from_f64(1e-4))
-        / spec.option_strike_k.max_val(T::from_f64(1e-4)))
-    .ln()
-        + T::from_f64(0.5) * std * std)
-        / std;
-    let delta_sup = norm_cdf(d1);
-
-    let addon = spec.trade_notional_d * sd * delta_sup * spec.supervisory_factor_sf;
-
-    // Smooth Replacement Cost RC = max(V - C, 0):
-    let net_vm = spec.current_mtm_value_v - spec.posted_collateral_c;
-    let rc = T::from_f64(0.5) * (net_vm + (net_vm * net_vm + T::from_f64(1e-8)).sqrt());
-
-    // BCBS 279 exponential PFE multiplier with 5% floor:
-    // mult = min(1, 0.05 + 0.95 * exp((V - C) / (2 * 0.95 * AddOn)))
-    let floor = T::from_f64(0.05);
-    let one_m_floor = T::from_f64(0.95);
-    let exp_arg = (net_vm / (T::from_f64(2.0) * one_m_floor * addon.max_val(T::from_f64(1e-8))))
-        .min_val(T::zero());
-    let mult = floor + one_m_floor * exp_arg.exp();
+    let s = spec.swap_start_years_s.max_val(T::zero());
+    let e = spec.swap_end_years_e.max_val(s);
+    let sd = supervisory_duration(s, e);
+    let mf = e.max_val(T::from_f64(10. / 250.)).min_val(T::one()).sqrt();
+    let width = if s.val() == 0. {
+        T::zero()
+    } else {
+        spec.supervisory_option_vol * s.sqrt()
+    };
+    let (delta_sup, _) = supervisory_option_delta(
+        spec.forward_rate_p,
+        spec.option_strike_k,
+        0.,
+        width,
+        true,
+        true,
+    );
+    let addon = if spec.trade_notional_d.val().abs() > f64::MAX / 20. {
+        T::sum_products(&[(
+            ql_ad::ScaledJetCoeff::from_f64(1.),
+            [
+                delta_sup,
+                spec.trade_notional_d,
+                mf,
+                sd,
+                spec.supervisory_factor_sf,
+            ],
+        )])
+    } else {
+        delta_sup * spec.trade_notional_d * mf * sd * spec.supervisory_factor_sf
+    };
+    let net = spec.current_mtm_value_v - spec.posted_collateral_c;
+    let rc = net.max_val(T::zero());
+    let mult = pfe_multiplier(net, addon);
     let pfe = mult * addon;
-
-    // SA-CCR Regulatory EAD = alpha * (RC + PFE), alpha = 1.4:
-    let ead = T::from_f64(1.4) * (rc + pfe);
+    let ead = (rc + pfe) * 1.4;
 
     GregorySaCcrRegulatoryEadReport {
         supervisory_duration_sd: sd,
@@ -1053,9 +1224,10 @@ pub fn evaluate_gregory_sa_ccr_regulatory_ead<T: Real>(
         sa_ccr_exposure_at_default_ead: ead,
     }
 }
-// Gregory (2020) & Green (2015) Capital Valuation Adjustment (`KVA`) under SA-CCR
-// & Hurdle-Rate Regulatory Capital Profile Engine.
 
+/// Deterministic regulatory capital profile with exponential EAD amortisation.
+/// Supply nonnegative EAD, weights, capital and hurdle rates, decay and horizon.
+/// The risk-free discount rate is signed. Inputs are decimal rates and years.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GregorySaccrKvaRegulatoryCapitalSpec<T: Real = f64> {
     pub initial_sa_ccr_ead0: T,
@@ -1076,35 +1248,45 @@ pub struct GregorySaccrKvaRegulatoryCapitalReport<T: Real = f64> {
     pub cva_risk_capital_charge_k_cva: T,
     pub effective_capital_annuity_factor: T,
     pub lifetime_capital_valuation_adjustment_kva: T,
+    /// Annual charge in basis points on the same amortising EAD stream.
+    /// Defined as zero when initial EAD or the horizon is zero.
     pub kva_running_spread_equivalent_bps: T,
 }
 
+/// Positive cost of capital with no funding offset or additional default haircut.
+/// The fee annuity is EAD(0) times the integral of exp(−(r + μ)t).
 #[inline]
 pub fn evaluate_gregory_saccr_kva_regulatory_capital<T: Real>(
     spec: &GregorySaccrKvaRegulatoryCapitalSpec<T>,
 ) -> GregorySaccrKvaRegulatoryCapitalReport<T> {
-    let ead0 = spec.initial_sa_ccr_ead0.max_val(T::from_f64(1e-4));
-    let rw = spec.counterparty_risk_weight_rw.max_val(T::from_f64(0.01));
-    let cap_ratio = spec.pillar_1_capital_ratio_k.max_val(T::from_f64(0.08));
-    let cva_mult = spec.cva_capital_add_on_multiplier.max_val(T::zero());
-    let hk = spec.shareholder_hurdle_rate_hk.max_val(T::from_f64(0.01));
-    let r = spec.risk_free_discount_rate_r.max_val(T::zero());
-    let mu = spec
-        .exposure_amortization_decay_mu
-        .max_val(T::from_f64(1e-3));
-    let t = spec.portfolio_maturity_years_t.max_val(T::from_f64(0.25));
+    // Preserve the unchecked adapter's fallbacks for invalid negative inputs.
+    let nonnegative = |x: T, fallback| {
+        if x.val() < 0. {
+            T::from_f64(fallback)
+        } else {
+            x
+        }
+    };
+    let ead0 = nonnegative(spec.initial_sa_ccr_ead0, 1e-4);
+    let rw = nonnegative(spec.counterparty_risk_weight_rw, 0.01);
+    let cap_ratio = nonnegative(spec.pillar_1_capital_ratio_k, 0.08);
+    let cva_mult = nonnegative(spec.cva_capital_add_on_multiplier, 0.);
+    let hk = nonnegative(spec.shareholder_hurdle_rate_hk, 0.01);
+    let mu = nonnegative(spec.exposure_amortization_decay_mu, 1e-3);
+    let t = nonnegative(spec.portfolio_maturity_years_t, 0.25);
 
-    // Basel RWA = 12.5 * K_CCR = EAD * RW * (1 + CVA_multiplier):
     let rwa0 = ead0 * rw * (T::one() + cva_mult);
     let k_ccr = ead0 * rw * cap_ratio;
     let k_cva = k_ccr * cva_mult;
     let k0 = k_ccr + k_cva;
-
-    // Integrated discounted capital profile over [0, T] under decay rate (r + mu):
-    let tot_decay = r + mu;
-    let eff_annuity = (T::one() - (-tot_decay * t).exp()) / tot_decay;
-    let kva = hk * k0 * eff_annuity;
-    let kva_bps = (kva / (ead0 * eff_annuity)) * T::from_f64(1e4);
+    let eff_annuity = crate::sa_cva::scaled_annuity(spec.risk_free_discount_rate_r, mu, t);
+    let kva = T::sum_products(&[(ql_ad::ScaledJetCoeff::from_f64(1.), [hk, k0, eff_annuity])]);
+    let kva_bps = if ead0.val() == 0. || t.val() == 0. {
+        T::zero()
+    } else {
+        // Cancel the exposure annuity before evaluation, even at very small EAD.
+        hk * rw * cap_ratio * (T::one() + cva_mult) * 1e4
+    };
 
     GregorySaccrKvaRegulatoryCapitalReport {
         initial_risk_weighted_assets_rwa0: rwa0,
@@ -1130,66 +1312,13 @@ pub struct BaCvaDiagnosticsV16<T: Real> {
 pub fn try_compute_ba_cva_capital<T: Real>(
     spec: &BaCvaPortfolioSpec<T>,
 ) -> Result<BaCvaDiagnosticsV16<T>, SaCcrEadError> {
-    ql_ad::TapeScope::rollback_on_err(|| try_compute_ba_cva_capital_inner(spec))
-}
-
-fn try_compute_ba_cva_capital_inner<T: Real>(
-    spec: &BaCvaPortfolioSpec<T>,
-) -> Result<BaCvaDiagnosticsV16<T>, SaCcrEadError> {
-    let check = |x: T, nonnegative: bool| {
-        if !x.all_lanes_finite() {
-            Err(SaCcrEadError::NonFiniteInput("BA-CVA".into()))
-        } else if nonnegative && x.val() < 0.0 {
-            Err(SaCcrEadError::InvalidParameter(
-                "negative BA-CVA input".into(),
-            ))
-        } else {
-            Ok(())
-        }
-    };
-    check(spec.hurdle_rate, true)?;
-    check(spec.risk_free_rate, false)?;
-    for c in &spec.counterparties {
-        for x in [c.risk_weight, c.effective_maturity, c.ead] {
-            check(x, true)?;
-        }
-        for h in &c.single_name_hedges {
-            check(h.notional, true)?;
-            check(h.maturity, true)?;
-            if !h.hedge_correlation.is_finite() || !(0.0..=1.0).contains(&h.hedge_correlation) {
-                return Err(SaCcrEadError::InvalidParameter("hedge correlation".into()));
-            }
-        }
-    }
-    for h in &spec.index_hedges {
-        for x in [h.risk_weight, h.maturity, h.notional] {
-            check(x, true)?;
-        }
-    }
-    if spec.counterparties.is_empty() && !spec.index_hedges.is_empty() {
-        return Err(SaCcrEadError::InvalidParameter(
-            "BA hedges without counterparties".into(),
-        ));
-    }
-    let report = compute_ba_cva_capital(spec);
-    for x in [
-        report.k_reduced,
-        report.k_hedged,
-        report.k_full,
-        report.capital_charge,
-        report.kva_charge,
-    ] {
-        check(x, true)?;
-    }
-    for &x in &report.scva_by_counterparty {
-        check(x, true)?;
-    }
-    let non_differentiable = (!spec.counterparties.is_empty()
-        && (report.k_reduced.val() == 0.0 || report.k_hedged.val() == 0.0))
-        || spec.hurdle_rate.val() == spec.risk_free_rate.val();
-    Ok(BaCvaDiagnosticsV16 {
-        report,
-        non_differentiable,
+    ql_ad::TapeScope::rollback_on_err(|| {
+        checked_ba_cva_report(
+            &spec.counterparties,
+            &spec.index_hedges,
+            spec.hurdle_rate,
+            spec.risk_free_rate,
+        )
     })
 }
 
@@ -1269,7 +1398,77 @@ impl<T: Real> From<&BaCvaPortfolioSpec<T>> for BaCvaPortfolioSpecWithHedgeRw<T> 
 pub fn compute_ba_cva_capital_with_hedge_rw<T: Real>(
     spec: &BaCvaPortfolioSpecWithHedgeRw<T>,
 ) -> BaCvaReport<T> {
-    if spec.counterparties.is_empty() {
+    ba_cva_report(
+        &spec.counterparties,
+        &spec.index_hedges,
+        spec.hurdle_rate,
+        spec.risk_free_rate,
+    )
+}
+
+// Adapt both public inputs without copying portfolios in grid replay.
+trait BaName<T: Real> {
+    fn exposure(&self) -> [T; 3];
+    fn hedges(&self) -> impl Iterator<Item = BaCvaSingleNameHedgeWithRw<T>>;
+}
+
+impl<T: Real> BaName<T> for BaCvaCounterpartySpec<T> {
+    fn exposure(&self) -> [T; 3] {
+        [self.risk_weight, self.effective_maturity, self.ead]
+    }
+    fn hedges(&self) -> impl Iterator<Item = BaCvaSingleNameHedgeWithRw<T>> {
+        self.single_name_hedges
+            .iter()
+            .map(|&h| BaCvaSingleNameHedgeWithRw::from_legacy(h, self.risk_weight))
+    }
+}
+
+impl<T: Real> BaName<T> for BaCvaCounterpartySpecWithHedgeRw<T> {
+    fn exposure(&self) -> [T; 3] {
+        [self.risk_weight, self.effective_maturity, self.ead]
+    }
+    fn hedges(&self) -> impl Iterator<Item = BaCvaSingleNameHedgeWithRw<T>> {
+        self.single_name_hedges.iter().copied()
+    }
+}
+
+/// MAR50.14 reduced norm for already grouped counterparty SCVAs.
+#[doc(hidden)]
+pub fn ba_cva_reduced_v16<T: Real>(terms: impl Iterator<Item = T> + Clone) -> T {
+    reduced_ba_norm(terms, safe_nonnegative_sqrt)
+}
+
+pub(crate) fn reduced_ba_norm<T: Real>(
+    terms: impl Iterator<Item = T> + Clone,
+    root: impl FnOnce(T) -> T,
+) -> T {
+    if wide_weights(terms.clone().map(|x| x.val())) {
+        return scaled_one_factor(terms.map(|x| (x, 0.5)), 0.).0;
+    }
+    let (sum, squares) = factor_sums(terms.map(|x| (x, x * x)));
+    let common = sum * 0.5;
+    root(common * common + squares * 0.75)
+}
+
+/// Remove an extreme component from the ordinary sum of squares and
+/// accumulate its weighted magnitude in an orthogonal norm.
+pub(crate) fn split_ba_residual<T: Real>(x: T, variance: f64, wide: &mut T) -> T {
+    if !wide_weights(std::iter::once(x.val())) {
+        return x;
+    }
+    if variance != 0. {
+        *wide = scaled_hypot(*wide, x * variance.sqrt());
+    }
+    T::zero()
+}
+
+fn ba_cva_report<T: Real>(
+    names: &[impl BaName<T>],
+    indices: &[BaCvaIndexHedge<T>],
+    hurdle: T,
+    risk_free: T,
+) -> BaCvaReport<T> {
+    if names.is_empty() {
         return BaCvaReport {
             scva_by_counterparty: Vec::new(),
             k_reduced: T::zero(),
@@ -1279,64 +1478,65 @@ pub fn compute_ba_cva_capital_with_hedge_rw<T: Real>(
             kva_charge: T::zero(),
         };
     }
-    let rho = 0.50;
-    let one_minus_rho2 = 1.0 - rho * rho;
-    let inv_alpha = 1.0 / 1.4;
-    let mut scvas = Vec::with_capacity(spec.counterparties.len());
-    let mut sum_scva = T::zero();
-    let mut sum_scva2 = T::zero();
-    let mut sum_net = T::zero();
-    let mut sum_net2 = T::zero();
-    let mut sum_hma = T::zero();
-    let mut avg_m = T::zero();
-
-    for cpty in &spec.counterparties {
-        let df_c = ba_cva_supervisory_df(cpty.effective_maturity);
-        let scva = cpty.risk_weight * cpty.effective_maturity * cpty.ead * df_c * inv_alpha;
-        scvas.push(scva);
-        sum_scva += scva;
-        sum_scva2 += scva * scva;
-        avg_m += cpty.effective_maturity;
-
-        let mut snh = T::zero();
-        let mut hma = T::zero();
-        for h in &cpty.single_name_hedges {
-            if !h.eligible {
-                continue;
+    let mut scvas = Vec::with_capacity(names.len());
+    let mut avg_m = crate::metrics::ExposureSum::new();
+    for c in names {
+        let [rw, m, ead] = c.exposure();
+        scvas.push(standalone_ba(rw, m, ead));
+        avg_m.push(m);
+    }
+    let avg_m = avg_m.mean();
+    let k_reduced = ba_cva_reduced_v16(scvas.iter().copied());
+    let k_hedged = if indices.is_empty() && names.iter().all(|c| !c.hedges().any(|h| h.eligible)) {
+        k_reduced
+    } else {
+        let mut common = OrderedRiskSum::default();
+        let mut sum_net2 = OrderedRiskSum::default();
+        let mut sum_hma = OrderedRiskSum::default();
+        let mut wide = T::zero();
+        for (c, &scva) in names.iter().zip(&scvas) {
+            let mut net = net_ba(scva);
+            let mut hma = OrderedRiskSum::default();
+            for h in c.hedges().filter(|h| h.eligible) {
+                let exposure = ba_discounted_product(
+                    [h.reference_risk_weight, h.maturity, h.notional],
+                    h.maturity,
+                    1.,
+                );
+                let rho = h.hedge_correlation.clamp(0., 1.);
+                net.add(-exposure * rho);
+                let variance = 1. - rho * rho;
+                let ordinary = split_ba_residual(exposure, variance, &mut wide);
+                hma.add(ordinary * ordinary * variance);
             }
-            let df_h = ba_cva_supervisory_df(h.maturity);
-            let h_term = h.reference_risk_weight * h.maturity * h.notional * df_h;
-            let r_hc = h.hedge_correlation.clamp(0.0, 1.0);
-            snh += h_term * r_hc;
-            hma += h_term * h_term * (1.0 - r_hc * r_hc);
+            let residual = net.value();
+            common.add(residual * 0.5);
+            let ordinary = split_ba_residual(residual, 0.75, &mut wide);
+            sum_net2.add(ordinary * ordinary);
+            sum_hma.add(hma.uncompensated_value());
         }
-        let net_c = scva - snh;
-        sum_net += net_c;
-        sum_net2 += net_c * net_c;
-        sum_hma += hma;
-    }
-    avg_m /= T::from_f64(spec.counterparties.len() as f64);
-
-    let mut ih = T::zero();
-    for ind in &spec.index_hedges {
-        let df_i = ba_cva_supervisory_df(ind.maturity);
-        ih += ind.risk_weight * ind.maturity * ind.notional * df_i;
-    }
-
-    let sys_red = sum_scva * rho;
-    let reduced2 = sys_red * sys_red + sum_scva2 * one_minus_rho2;
-    let k_reduced = safe_nonnegative_sqrt(reduced2);
-
-    let sys_hedged = sum_net * rho - ih;
-    let hedged2 = sys_hedged * sys_hedged + sum_net2 * one_minus_rho2 + sum_hma;
-    let k_hedged = safe_nonnegative_sqrt(hedged2);
+        for h in indices {
+            common.add(-ba_discounted_product(
+                [h.risk_weight, h.maturity, h.notional],
+                h.maturity,
+                1.,
+            ));
+        }
+        let sys = split_ba_residual(common.value(), 1., &mut wide);
+        let norm = safe_nonnegative_sqrt(
+            sys * sys + sum_net2.uncompensated_value() * 0.75 + sum_hma.uncompensated_value(),
+        );
+        if wide.val() == 0. {
+            norm
+        } else {
+            scaled_hypot(norm, wide)
+        }
+    };
 
     let k_full = k_reduced * 0.25 + k_hedged * 0.75;
     let capital_charge = k_full * 0.65;
-    let spread_cost = (spec.hurdle_rate - spec.risk_free_rate).max_val(T::zero());
-    let kva_df = ba_cva_supervisory_df(avg_m);
-    let kva_charge = capital_charge * spread_cost * avg_m * kva_df;
-
+    let spread_cost = (hurdle - risk_free).max_val(T::zero());
+    let kva_charge = ba_discounted_product([capital_charge, spread_cost, avg_m], avg_m, 1.);
     BaCvaReport {
         scva_by_counterparty: scvas,
         k_reduced,
@@ -1353,11 +1553,21 @@ pub fn compute_ba_cva_capital_with_hedge_rw<T: Real>(
 pub fn try_compute_ba_cva_capital_with_hedge_rw<T: Real>(
     spec: &BaCvaPortfolioSpecWithHedgeRw<T>,
 ) -> Result<BaCvaDiagnosticsV16<T>, SaCcrEadError> {
-    ql_ad::TapeScope::rollback_on_err(|| try_compute_ba_cva_capital_with_hedge_rw_inner(spec))
+    ql_ad::TapeScope::rollback_on_err(|| {
+        checked_ba_cva_report(
+            &spec.counterparties,
+            &spec.index_hedges,
+            spec.hurdle_rate,
+            spec.risk_free_rate,
+        )
+    })
 }
 
-fn try_compute_ba_cva_capital_with_hedge_rw_inner<T: Real>(
-    spec: &BaCvaPortfolioSpecWithHedgeRw<T>,
+fn checked_ba_cva_report<T: Real>(
+    names: &[impl BaName<T>],
+    indices: &[BaCvaIndexHedge<T>],
+    hurdle: T,
+    risk_free: T,
 ) -> Result<BaCvaDiagnosticsV16<T>, SaCcrEadError> {
     let check = |x: T, nonnegative: bool| {
         if !x.all_lanes_finite() {
@@ -1370,13 +1580,13 @@ fn try_compute_ba_cva_capital_with_hedge_rw_inner<T: Real>(
             Ok(())
         }
     };
-    check(spec.hurdle_rate, true)?;
-    check(spec.risk_free_rate, false)?;
-    for c in &spec.counterparties {
-        for x in [c.risk_weight, c.effective_maturity, c.ead] {
+    check(hurdle, true)?;
+    check(risk_free, false)?;
+    for c in names {
+        for x in c.exposure() {
             check(x, true)?;
         }
-        for h in &c.single_name_hedges {
+        for h in c.hedges() {
             check(h.notional, true)?;
             check(h.maturity, true)?;
             check(h.reference_risk_weight, true)?;
@@ -1385,17 +1595,17 @@ fn try_compute_ba_cva_capital_with_hedge_rw_inner<T: Real>(
             }
         }
     }
-    for h in &spec.index_hedges {
+    for h in indices {
         for x in [h.risk_weight, h.maturity, h.notional] {
             check(x, true)?;
         }
     }
-    if spec.counterparties.is_empty() && !spec.index_hedges.is_empty() {
+    if names.is_empty() && !indices.is_empty() {
         return Err(SaCcrEadError::InvalidParameter(
             "BA hedges without counterparties".into(),
         ));
     }
-    let report = compute_ba_cva_capital_with_hedge_rw(spec);
+    let report = ba_cva_report(names, indices, hurdle, risk_free);
     for x in [
         report.k_reduced,
         report.k_hedged,
@@ -1408,9 +1618,9 @@ fn try_compute_ba_cva_capital_with_hedge_rw_inner<T: Real>(
     for &x in &report.scva_by_counterparty {
         check(x, true)?;
     }
-    let non_differentiable = (!spec.counterparties.is_empty()
+    let non_differentiable = (!names.is_empty()
         && (report.k_reduced.val() == 0.0 || report.k_hedged.val() == 0.0))
-        || spec.hurdle_rate.val() == spec.risk_free_rate.val();
+        || hurdle.val() == risk_free.val();
     Ok(BaCvaDiagnosticsV16 {
         report,
         non_differentiable,
@@ -1499,80 +1709,23 @@ fn try_evaluate_green_frtb_cva_hedge_relief_and_kva_inner<T: Real>(
             "perpetual KVA discount rate".into(),
         ));
     }
-    let mut sc = Vec::with_capacity(n);
-    for i in 0..n {
-        let m = s.counterparty_effective_maturities[i];
-        sc.push(
-            s.counterparty_risk_weights[i]
-                * m
-                * (s.counterparty_sacr_eads[i] / 1.4)
-                * ba_cva_supervisory_df(m),
-        );
-    }
-    let mut net = sc.clone();
-    let mut basis = Vec::new();
-    for (i, mapping) in mapping.iter().enumerate() {
-        check(mapping.reference_risk_weight, true)?;
-        let rho = s.hedge_reference_correlations_rhc[i];
-        if mapping.counterparty_index >= n || rho.val() > 1.0 {
+    for (i, map) in mapping.iter().enumerate() {
+        check(map.reference_risk_weight, true)?;
+        if map.counterparty_index >= n || s.hedge_reference_correlations_rhc[i].val() > 1. {
             return Err(SaCcrEadError::InvalidParameter(
                 "hedge mapping/correlation".into(),
             ));
         }
-        if !mapping.eligible {
-            continue;
-        }
-        let m = s.single_name_hedge_maturities[i];
-        let amount = mapping.reference_risk_weight
-            * m
-            * s.single_name_hedge_notionals[i]
-            * ba_cva_supervisory_df(m);
-        net[mapping.counterparty_index] -= rho * amount;
-        // Preserve endpoint jets by treating sqrt(1-rho^2) only on its interior.
-        let residual = T::one() - rho * rho;
-        basis.push(if residual.val() == 0.0 {
-            T::zero()
-        } else {
-            amount * residual.sqrt()
-        });
     }
-    let norm = |x: &[T]| {
-        crate::sa_cva::norm_v16(x, |i, j| T::from_f64(if i == j { 1.0 } else { 0.0 }))
-            .map_err(|e| SaCcrEadError::NonFiniteInput(e.to_string()))
-    };
-    let reduced: Vec<_> = std::iter::once(sc.iter().copied().fold(T::zero(), |a, x| a + x) * 0.5)
-        .chain(sc.iter().map(|&x| x * 0.75_f64.sqrt()))
-        .collect();
-    let ih = s.index_risk_weight
-        * s.index_hedge_maturity
-        * s.index_hedge_notional
-        * ba_cva_supervisory_df(s.index_hedge_maturity);
-    let hedged: Vec<_> =
-        std::iter::once(net.iter().copied().fold(T::zero(), |a, x| a + x) * 0.5 - ih)
-            .chain(net.iter().map(|&x| x * 0.75_f64.sqrt()))
-            .chain(basis.iter().copied())
-            .collect();
-    let (kr, kr_kink) = norm(&reduced)?;
-    let (kh, kh_kink) = norm(&hedged)?;
-    let (mis, mis_kink) = norm(&basis)?;
-    let (sd, sd_kink) = norm(&s.sa_cva_spread_deltas)?;
-    let (sv, sv_kink) = norm(&s.sa_cva_vega_sensitivities)?;
-    let kva = s.hurdle_rate_gamma_k / s.discount_rate;
-    let report = GreenFrtbCvaHedgeCapitalReport {
-        ba_cva_k_reduced_unhedged: kr,
-        ba_cva_k_hedged: kh,
-        ba_cva_misalignment_basis_charge: mis,
-        ba_cva_total_capital_charge: (kr * 0.25 + kh * 0.75) * 0.65,
-        sa_cva_delta_capital: sd,
-        sa_cva_vega_capital: sv,
-        sa_cva_total_capital_charge: sd + sv,
-        unhedged_lifetime_kva: kr * kva,
-        hedged_lifetime_kva: kh * kva,
-        net_kva_savings_after_hedge_mva: (kr - kh) * kva
-            - (mis + ih) * s.hedge_margin_funding_spread,
-    };
+    let diagnostics = green_cva_report(s, Some(mapping));
+    let report = &diagnostics.report;
     for x in [
+        report.ba_cva_k_reduced_unhedged,
+        report.ba_cva_k_hedged,
+        report.ba_cva_misalignment_basis_charge,
         report.ba_cva_total_capital_charge,
+        report.sa_cva_delta_capital,
+        report.sa_cva_vega_capital,
         report.sa_cva_total_capital_charge,
         report.unhedged_lifetime_kva,
         report.hedged_lifetime_kva,
@@ -1580,33 +1733,153 @@ fn try_evaluate_green_frtb_cva_hedge_relief_and_kva_inner<T: Real>(
     ] {
         check(x, false)?;
     }
-    Ok(GreenCvaDiagnosticsV16 {
+    Ok(diagnostics)
+}
+
+fn green_cva_report<T: Real>(
+    s: &GreenFrtbCvaHedgeCapitalSpec<T>,
+    mapping: Option<&[GreenCvaHedgeMappingV16<T>]>,
+) -> GreenCvaDiagnosticsV16<T> {
+    use ql_math::scaled_math::mul_ratio;
+    let maturity = |m: T| if m.val() < 0. { T::from_f64(1e-8) } else { m };
+    let sc: Vec<_> = s
+        .counterparty_sacr_eads
+        .iter()
+        .zip(&s.counterparty_effective_maturities)
+        .zip(&s.counterparty_risk_weights)
+        .map(|((&ead, &m), &rw)| {
+            let m = maturity(m);
+            standalone_ba(rw, m, ead)
+        })
+        .collect();
+    let mut net: Vec<_> = sc.iter().copied().map(net_ba).collect();
+    let mut basis = Vec::new();
+    for (i, &notional) in s.single_name_hedge_notionals.iter().enumerate() {
+        let (c, rw, rho, m, n) = if let Some(mapping) = mapping {
+            let h = mapping[i];
+            if !h.eligible {
+                continue;
+            }
+            (
+                h.counterparty_index,
+                h.reference_risk_weight,
+                s.hedge_reference_correlations_rhc[i],
+                s.single_name_hedge_maturities[i],
+                notional,
+            )
+        } else {
+            // Keep the unchecked defaults. Surplus hedges carry risk against
+            // zero exposure, rather than offsetting an unrelated name.
+            if i >= net.len() {
+                net.push(OrderedRiskSum::default());
+            }
+            let rw = s
+                .counterparty_risk_weights
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| T::from_f64(0.02));
+            let rho = s
+                .hedge_reference_correlations_rhc
+                .get(i)
+                .copied()
+                .unwrap_or_else(T::zero)
+                .abs()
+                .min_val(T::one());
+            let m = s
+                .single_name_hedge_maturities
+                .get(i)
+                .copied()
+                .unwrap_or_else(T::one);
+            (i, rw, rho, maturity(m), notional.abs())
+        };
+        let amount = ba_discounted_product([rw, m, n], m, 1.);
+        net[c].add(-rho * amount);
+        let residual = T::one() - rho * rho;
+        basis.push(if residual.val() == 0. {
+            T::zero()
+        } else {
+            amount * residual.sqrt()
+        });
+    }
+
+    let mi = maturity(s.index_hedge_maturity);
+    let ih = ba_discounted_product(
+        [s.index_risk_weight.abs(), mi, s.index_hedge_notional.abs()],
+        mi,
+        1.,
+    );
+    let norm = |x: &[T]| {
+        crate::sa_cva::norm_v16(x, |i, j| T::from_f64(if i == j { 1. } else { 0. }))
+            .unwrap_or_else(|_| (T::from_f64(f64::NAN), false))
+    };
+    // MAR50.21 nets each single-name hedge before combining the systematic
+    // and idiosyncratic components. The index offsets only the common factor.
+    let ba = |names: &[T], index: T, basis: &[T]| {
+        let common = signed_sum(
+            names
+                .iter()
+                .map(|&x| x * 0.5)
+                .chain(std::iter::once(-index)),
+        );
+        let terms: Vec<_> = std::iter::once(common)
+            .chain(names.iter().map(|&x| x * 0.75_f64.sqrt()))
+            .chain(basis.iter().copied())
+            .collect();
+        norm(&terms)
+    };
+    let (kr, kr_kink) = ba(&sc, T::zero(), &[]);
+    let residuals: Vec<_> = net.iter().map(OrderedRiskSum::value).collect();
+    let (kh, kh_kink) = ba(&residuals, ih, &basis);
+    let (mis, mis_kink) = norm(&basis);
+    let (sd, sd_kink) = norm(&s.sa_cva_spread_deltas);
+    let (sv, sv_kink) = norm(&s.sa_cva_vega_sensitivities);
+    let discount = if s.discount_rate.val() <= 0. {
+        T::from_f64(1e-8)
+    } else {
+        s.discount_rate
+    };
+    let kva = |capital| mul_ratio(capital, s.hurdle_rate_gamma_k.max_val(T::zero()), discount);
+    let full = (kr * 0.25 + kh * 0.75) * 0.65;
+    let mva = (mis + ih) * s.hedge_margin_funding_spread.max_val(T::zero());
+    let report = GreenFrtbCvaHedgeCapitalReport {
+        ba_cva_k_reduced_unhedged: kr,
+        ba_cva_k_hedged: kh,
+        ba_cva_misalignment_basis_charge: mis,
+        ba_cva_total_capital_charge: full,
+        sa_cva_delta_capital: sd,
+        sa_cva_vega_capital: sv,
+        sa_cva_total_capital_charge: sd + sv,
+        unhedged_lifetime_kva: kva(kr * 0.65),
+        hedged_lifetime_kva: kva(full),
+        net_kva_savings_after_hedge_mva: kva((kr - kh) * (0.65 * 0.75)) - mva,
+    };
+    GreenCvaDiagnosticsV16 {
         report,
         non_differentiable: kr_kink || kh_kink || mis_kink || sd_kink || sv_kink,
-    })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SaCcrEadDiagnosticsV16<T: Real> {
     pub report: SaCcrReport<T>,
+    /// Flags RC and multiplier contacts on the selected basis, an EAD cap
+    /// tie, a degenerate option at strike or a zero aggregate on a live book.
     pub non_differentiable: bool,
 }
 
 pub fn try_compute_sa_ccr_ead_v16<T: Real>(
     ns: &SaCcrNettingSet<T>,
 ) -> Result<SaCcrEadDiagnosticsV16<T>, SaCcrEadError> {
-    ql_ad::TapeScope::rollback_on_err(|| {
-        let report = try_compute_sa_ccr_ead(ns)?;
-        let non_differentiable = ns.trades.iter().any(|t| {
+    let (report, kink) = checked_sa_ccr_ead(ns)?;
+    let non_differentiable =
+        kink || ns.trades.iter().any(|t| {
             t.option_spec.is_some_and(|o| {
                 (o.expiry == 0.0 || o.supervisory_vol == 0.0)
                     && o.underlying_price.val() == o.strike.val()
             })
-        }) || (!ns.trades.is_empty()
-            && report.add_on_aggregate.val() == 0.0);
-        Ok(SaCcrEadDiagnosticsV16 {
-            report,
-            non_differentiable,
-        })
+        }) || (!ns.trades.is_empty() && report.add_on_aggregate.val() == 0.0);
+    Ok(SaCcrEadDiagnosticsV16 {
+        report: *report,
+        non_differentiable,
     })
 }

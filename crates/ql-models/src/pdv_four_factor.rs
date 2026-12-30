@@ -5,7 +5,7 @@
 
 use crate::ModelsError;
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real};
+use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real, smooth_positive_part};
 use ql_math::{PhiloxRng, levenberg_marquardt};
 
 // ============================================================================
@@ -50,15 +50,14 @@ pub struct FourFactorPdvState<T: Real = f64> {
 /// smoothing `(x_+)^2` across `x = 0` without second-derivative kinks.
 #[inline]
 pub fn pdv_vix_skew_mollifier<T: Real>(x: T, delta: f64) -> T {
-    let d2 = T::from_f64(delta * delta);
-    x * (x + (x * x + d2).sqrt()) * 0.5 + d2 * 0.25
+    let tail = smooth_positive_part(x, delta.abs()).0;
+    tail * tail
 }
 
 #[inline]
 fn smooth_floor<T: Real>(x: T, floor: f64, eps: f64) -> T {
     let f = T::from_f64(floor);
-    let diff = x - f;
-    f + (diff + (diff * diff + T::from_f64(eps * eps)).sqrt()) * 0.5
+    f + smooth_positive_part(x - f, eps).0
 }
 
 #[inline]
@@ -116,11 +115,8 @@ pub fn init_pdv_state_from_returns<T: Real>(
     let e20 = (-params.lambda20 * dt).exp();
     let e21 = (-params.lambda21 * dt).exp();
 
-    let w10 = T::one() - e10;
-    let w11 = T::one() - e11;
-    let w20 = T::one() - e20;
-    let w21 = T::one() - e21;
-
+    // The common (1-exp(-lambda dt)) factor cancels between the
+    // weighted history and its normalizer, even in the slow-decay limit.
     let mut r10 = T::zero();
     let mut r11 = T::zero();
     let mut r20 = T::zero();
@@ -132,38 +128,79 @@ pub fn init_pdv_state_from_returns<T: Real>(
 
     for &ret in returns {
         let rate_1 = ret / dt;
-        let rate_2 = (ret * ret) / dt;
-        r10 = e10 * r10 + w10 * rate_1;
-        r11 = e11 * r11 + w11 * rate_1;
-        r20 = e20 * r20 + w20 * rate_2;
-        r21 = e21 * r21 + w21 * rate_2;
+        let rate_2 = rate_1 * ret;
+        r10 = e10 * r10 + rate_1;
+        r11 = e11 * r11 + rate_1;
+        r20 = e20 * r20 + rate_2;
+        r21 = e21 * r21 + rate_2;
 
-        norm10 = e10 * norm10 + w10;
-        norm11 = e11 * norm11 + w11;
-        norm20 = e20 * norm20 + w20;
-        norm21 = e21 * norm21 + w21;
+        norm10 = e10 * norm10 + T::one();
+        norm11 = e11 * norm11 + T::one();
+        norm20 = e20 * norm20 + T::one();
+        norm21 = e21 * norm21 + T::one();
     }
 
     FourFactorPdvState {
-        r10: r10 / norm10.max_val(T::from_f64(1e-12)),
-        r11: r11 / norm11.max_val(T::from_f64(1e-12)),
-        r20: r20 / norm20.max_val(T::from_f64(1e-12)),
-        r21: r21 / norm21.max_val(T::from_f64(1e-12)),
+        r10: r10 / norm10,
+        r11: r11 / norm11,
+        r20: r20 / norm20,
+        r21: r21 / norm21,
     }
 }
 
-/// Analytical ODE closure for conditional `VIX_T^2 = (1 / \tau_{vix}) E_T[\int_T^{T+\tau_{vix}} \sigma_t^2 dt]`
-/// when `\beta_{1,2} = 0`. Exact linear ODE when `\beta_0 * \beta_2 = \beta_1 * \beta_2 = 0`, and
-/// high-accuracy 8-step RK4 moment closure across all `(\beta_0, \beta_1, \beta_2)`.
+// The return second moments decay at up to twice the return-memory rates.
+// Bound each RK4 decay step by 2 using a smooth upper bound on the fastest rate.
+fn vix_ode_grid<T: Real>(
+    params: &FourFactorPdvParams<T>,
+    tau: f64,
+) -> Result<(usize, T), ql_math::MathError> {
+    const MAX_STEPS: usize = 1024;
+    let square = |x: T| x * x;
+    let radius2 = square(params.lambda10 * tau * 2.)
+        + square(params.lambda11 * tau * 2.)
+        + square(params.lambda20 * tau)
+        + square(params.lambda21 * tau);
+    if !radius2.val().is_finite() || radius2.val() > (2. * MAX_STEPS as f64).powi(2) {
+        return Err(ql_math::MathError::MaxIterations);
+    }
+    let mut steps = 8;
+    while steps < MAX_STEPS && radius2.val() >= (2. * steps as f64).powi(2) {
+        steps *= 2;
+    }
+    // Blend adjacent grids with zero first and second derivatives at both ends.
+    let step2 = radius2 / (steps * steps) as f64;
+    let blend = if steps == MAX_STEPS || step2.val() <= 2.25 {
+        T::zero()
+    } else {
+        let t = (step2 - 2.25) / (4. - 2.25);
+        t * t * t * (t * (t * 6. - 15.) + 10.)
+    };
+    Ok((steps, blend))
+}
+
+/// Conditional `VIX_T^2` at zero skew, by RK4 integration of a moment closure.
+/// The ODE is linear when `\beta_0 * \beta_2 = \beta_1 * \beta_2 = 0`.
+/// It uses the uncapped volatility formula. Strong feedback can produce
+/// much larger moments than the capped path simulation.
+/// Returns NaN if the decay bound requires a grid finer than 1024 steps.
 pub fn pdv_vix_var_analytical_ode_beta12_zero<T: Real>(
     params: &FourFactorPdvParams<T>,
     state: &FourFactorPdvState<T>,
     vix_window: f64,
 ) -> T {
-    let tau = vix_window.max(1e-6);
-    let n_rk = 8usize;
-    let h = T::from_f64(tau / n_rk as f64);
+    let tau = if vix_window > 0. { vix_window } else { 1e-6 };
+    let Ok(grid) = ql_ad::TapeScope::rollback_on_err(|| vix_ode_grid(params, tau)) else {
+        return T::from_f64(f64::NAN);
+    };
+    vix_ode_average(params, state, tau, grid)
+}
 
+fn vix_ode_average<T: Real>(
+    params: &FourFactorPdvParams<T>,
+    state: &FourFactorPdvState<T>,
+    tau: f64,
+    (steps, blend): (usize, T),
+) -> T {
     let omt1 = T::one() - params.theta1;
     let omt2 = T::one() - params.theta2;
     let w00 = omt1 * omt1;
@@ -206,7 +243,7 @@ pub fn pdv_vix_var_analytical_ode_beta12_zero<T: Real>(
         ]
     };
 
-    let mut y = [
+    let initial = [
         state.r10,
         state.r11,
         state.r20,
@@ -217,15 +254,25 @@ pub fn pdv_vix_var_analytical_ode_beta12_zero<T: Real>(
         T::zero(),
     ];
 
-    for _ in 0..n_rk {
-        let k1 = rhs(y);
-        let k2 = rhs(std::array::from_fn(|i| y[i] + k1[i] * h * 0.5));
-        let k3 = rhs(std::array::from_fn(|i| y[i] + k2[i] * h * 0.5));
-        let k4 = rhs(std::array::from_fn(|i| y[i] + k3[i] * h));
-        y = std::array::from_fn(|i| y[i] + (k1[i] + k2[i] * 2.0 + k3[i] * 2.0 + k4[i]) * h / 6.0);
+    let integrate = |n: usize| {
+        let h = T::from_f64(tau / n as f64);
+        let mut y = initial;
+        for _ in 0..n {
+            let k1 = rhs(y);
+            let k2 = rhs(std::array::from_fn(|i| y[i] + k1[i] * h * 0.5));
+            let k3 = rhs(std::array::from_fn(|i| y[i] + k2[i] * h * 0.5));
+            let k4 = rhs(std::array::from_fn(|i| y[i] + k3[i] * h));
+            y = std::array::from_fn(|i| {
+                y[i] + (k1[i] + k2[i] * 2.0 + k3[i] * 2.0 + k4[i]) * h / 6.0
+            });
+        }
+        y[7] / tau
+    };
+    let mut v = integrate(steps);
+    if blend.val() > 0. {
+        v += blend * (integrate(steps * 2) - v);
     }
-
-    smooth_floor(y[7] / tau, 1e-8, 1e-8)
+    smooth_floor(v, 1e-8, 1e-8)
 }
 
 /// Simulation and L2 projection configuration for [`price_pdv_spx_vix_joint`].
@@ -243,7 +290,7 @@ pub struct PdvPricingConfig {
     pub mollifier_delta: f64,
     /// Smooth payoff mollifier `\varepsilon >= 0` for `C^\infty` AD Hessians (default: `1e-4`).
     pub payoff_eps: f64,
-    /// Ridge regularization parameter for polynomial L2 Markovian projection (default: `1e-7`).
+    /// Nonnegative ridge regularization for polynomial L2 projection (default: `1e-4`).
     pub l2_ridge: f64,
     /// Apply multiplicative empirical martingale control on terminal `S_T` (default: `true`).
     pub martingale_control: bool,
@@ -305,6 +352,59 @@ struct IntegratingFactorStep<T: Real> {
     l22: T,
 }
 
+// Cholesky coefficients of (exp(-x s), exp(-y s)) after projection
+// onto the constant loading, for s uniform on [0,1].
+fn centered_decay_loadings<T: Real>(x: T, y: T) -> (T, T, T) {
+    use ql_math::ou_moments::{
+        b_difference_moments, decay_moment2, decay_ratio, exponential_b, integrated_decay_square,
+    };
+    let gap = y - x;
+    let low = x.val().min(y.val());
+    if low > 40. {
+        // Endpoint exponentials are below machine precision. The
+        // determinant factors exactly by the squared rate difference.
+        let ux = T::one() - T::from_f64(2.) / x;
+        let l11 = (ux / x * 0.5).sqrt();
+        let l21 = (T::one() / (x + y) - T::one() / x / y) / l11;
+        let l22 = gap.abs() / (x + y) * ((ux - T::from_f64(2.) / y) / ux / y * 0.5).sqrt();
+        return (l11, l21, l22);
+    }
+    if x.val().max(y.val()) <= 0.5 || gap.val().abs() <= 0.1 * (1. + low) {
+        // B_x=(1-exp(-xs))/x and D=(B_x-B_y)/(y-x) remain independent
+        // as the rates meet, even when both rates approach zero.
+        let [m, n, a, c, d] = b_difference_moments(x, y, 1., |s| (0., s));
+        let root = (a - m * m).sqrt();
+        let proj = (c - m * n) / root;
+        let rem = (d - n * n - proj * proj).max_val(T::zero()).sqrt();
+        return (x * root, y * (root - gap * proj), y * gap.abs() * rem);
+    }
+    let variance = |k: T| {
+        if k.val() < 0.5 {
+            let z = decay_moment2(k);
+            (k, integrated_decay_square(k) - z * z)
+        } else {
+            let z = decay_ratio(k);
+            (T::one(), decay_ratio(k * 2.) - z * z)
+        }
+    };
+    let (a, v1) = variance(x);
+    let (b, v2) = variance(y);
+    let c = if x.val() < 0.5 {
+        decay_moment2(x) * decay_ratio(y) - exponential_b(y, x, 1.)
+    } else if y.val() < 0.5 {
+        decay_moment2(y) * decay_ratio(x) - exponential_b(x, y, 1.)
+    } else {
+        decay_ratio(x + y) - decay_ratio(x) * decay_ratio(y)
+    };
+    let l11 = v1.sqrt();
+    let l21 = c / l11;
+    (
+        a * l11,
+        b * l21,
+        b * (v2 - l21 * l21).max_val(T::zero()).sqrt(),
+    )
+}
+
 impl<T: Real> IntegratingFactorStep<T> {
     fn new(p: &FourFactorPdvParams<T>, dt: T) -> Self {
         let e10 = (-p.lambda10 * dt).exp();
@@ -312,45 +412,25 @@ impl<T: Real> IntegratingFactorStep<T> {
         let e20 = (-p.lambda20 * dt).exp();
         let e21 = (-p.lambda21 * dt).exp();
 
-        let v00 = dt;
-        let c10 = T::one() - e10;
-        let c20 = T::one() - e11;
-        let v11 = p.lambda10
-            * p.lambda10
-            * dt
-            * crate::short_rate::decay_integral_ratio(p.lambda10 * dt * 2.0);
-        let v22 = p.lambda11
-            * p.lambda11
-            * dt
-            * crate::short_rate::decay_integral_ratio(p.lambda11 * dt * 2.0);
-        let c21 = p.lambda10
-            * p.lambda11
-            * dt
-            * crate::short_rate::decay_integral_ratio((p.lambda10 + p.lambda11) * dt);
-
-        let tiny = T::from_f64(1e-24);
-        let l00 = (v00 + tiny).sqrt();
-        let l10 = c10 / l00;
-        let d1 = smooth_floor(v11 - l10 * l10, 0.0, 1e-16) + tiny;
-        let l11 = d1.sqrt();
-        let l20 = c20 / l00;
-        let l21 = (c21 - l20 * l10) / l11;
-        let d2 = smooth_floor(v22 - l20 * l20 - l21 * l21, 0.0, 1e-16) + tiny;
-        let l22 = d2.sqrt();
-
+        let l00 = dt.sqrt();
+        let (x, y) = (p.lambda10 * dt, p.lambda11 * dt);
+        let (a, b) = (p.lambda10 * l00, p.lambda11 * l00);
+        let (u, v, w) = centered_decay_loadings(x, y);
+        let l10 = a * ql_math::ou_moments::decay_ratio(x);
+        let l20 = b * ql_math::ou_moments::decay_ratio(y);
         Self {
             e10,
             e11,
             e20,
             e21,
-            om_e20: T::one() - e20,
-            om_e21: T::one() - e21,
+            om_e20: -(-p.lambda20 * dt).exp_m1(),
+            om_e21: -(-p.lambda21 * dt).exp_m1(),
             l00,
             l10,
-            l11,
+            l11: a * u,
             l20,
-            l21,
-            l22,
+            l21: b * v,
+            l22: b * w,
         }
     }
 
@@ -429,18 +509,24 @@ fn solve_spd_cholesky<T: Real>(
 }
 
 #[inline]
-fn smooth_option_payoff<T: Real>(underlying: T, strike: T, is_call: bool, eps: f64) -> T {
-    let diff = if is_call {
-        underlying - strike
-    } else {
-        strike - underlying
-    };
+fn smooth_option_payoff<T: Real>(gap: T, is_call: bool, eps: f64) -> T {
+    let diff = if is_call { gap } else { -gap };
     if eps <= 0.0 {
         diff.max_val(T::zero())
     } else {
-        let e2 = T::from_f64(eps * eps);
-        (diff + (diff * diff + e2).sqrt()) * 0.5
+        smooth_positive_part(diff, eps).0
     }
+}
+
+// Polynomial projections can undershoot zero. Below the ODE's variance floor,
+// use a positive continuation matching value, slope and curvature at the join.
+fn positive_projection<T: Real>(variance: T) -> T {
+    let floor = T::from_f64(1e-8);
+    if variance >= floor {
+        return variance;
+    }
+    let gap = (floor - variance) / floor;
+    floor / (T::one() + gap * (T::one() + gap))
 }
 
 /// Checked joint SPX and VIX valuation in the 10-parameter `4FPDV` model (`arXiv:2406.02319`).
@@ -496,12 +582,18 @@ pub fn try_price_pdv_spx_vix_joint<T: Real>(
             || config.vix_window <= 0.0
             || !config.mollifier_delta.is_finite()
             || config.mollifier_delta <= 0.0
+            || !config.payoff_eps.is_finite()
+            || config.payoff_eps < 0.
+            || !config.l2_ridge.is_finite()
+            || config.l2_ridge < 0.
         {
             return Err(ModelsError::InvalidInput(
-                "valid 4FPDV parameters, positive spot/expiry/lambdas/mollifier_delta, and n_paths >= 4 required",
+                "valid 4FPDV parameters, positive spot/expiry/lambdas/mollifier_delta, finite nonnegative payoff_eps/l2_ridge and n_paths >= 4 required",
             ));
         }
 
+        let tau = config.vix_window;
+        let grid = vix_ode_grid(params, tau)?;
         let n_paths = config.n_paths;
         let dt_main = expiry / config.n_steps as f64;
         let dt_vix = T::from_f64(config.vix_window / config.vix_steps as f64);
@@ -512,22 +604,27 @@ pub fn try_price_pdv_spx_vix_joint<T: Real>(
         let step_vix = IntegratingFactorStep::new(&params_zero_b12, dt_vix);
 
         let rng = PhiloxRng::new(config.seed);
-        let carry_dt = (rate - div) * dt_main;
-        let log_s0 = spot.ln();
-
-        let mut term_spots = Vec::with_capacity(n_paths);
+        let b12_all_zero = crate::cos::passive_zero(params.beta12);
+        let continuation = if b12_all_zero { 0 } else { config.vix_steps };
+        if config
+            .n_steps
+            .checked_add(continuation)
+            .is_none_or(|steps| u32::try_from(steps - 1).is_err())
+            || std::alloc::Layout::array::<[T; L2_BASIS_DIM]>(n_paths).is_err()
+        {
+            return Err(ModelsError::InvalidInput(
+                "4FPDV simulation exceeds the Philox counter or addressable storage",
+            ));
+        }
+        let mut returns = Vec::with_capacity(n_paths);
         let mut states_t = Vec::with_capacity(n_paths);
         let mut vix2_ode_vec = Vec::with_capacity(n_paths);
         let mut delta_vix2_realized = Vec::with_capacity(n_paths);
-        let mut raw_spot_sum = T::zero();
-
-        let b12_all_zero =
-            params.beta12.val() == 0.0 && !params.beta12.has_nonzero_derivative_lanes();
 
         for p_idx in 0..n_paths {
             let anti = if p_idx % 2 == 1 { -1.0 } else { 1.0 };
             let pair_id = (p_idx / 2) as u64;
-            let mut log_s = log_s0;
+            let mut log_s = T::zero();
             let mut st = *initial_state;
 
             for step_idx in 0..config.n_steps {
@@ -535,15 +632,12 @@ pub fn try_price_pdv_spx_vix_joint<T: Real>(
                 let z = [draws[0] * anti, draws[1] * anti, draws[2] * anti];
                 let sig = st.instantaneous_vol(params, config.mollifier_delta);
                 let (st_next, dw) = step_main.advance_state(st, sig, z);
-                log_s += carry_dt - sig * sig * (dt_main * 0.5) + sig * dw;
+                log_s += sig * dw - sig * sig * (dt_main * 0.5);
                 st = st_next;
             }
 
-            let s_t = log_s.exp();
-            raw_spot_sum += s_t;
-            term_spots.push(s_t);
-            let v_ode =
-                pdv_vix_var_analytical_ode_beta12_zero(&params_zero_b12, &st, config.vix_window);
+            returns.push(log_s);
+            let v_ode = vix_ode_average(&params_zero_b12, &st, tau, grid);
             vix2_ode_vec.push(v_ode);
 
             if b12_all_zero {
@@ -604,33 +698,44 @@ pub fn try_price_pdv_spx_vix_joint<T: Real>(
                     for i in 0..L2_BASIS_DIM {
                         delta_hat += coeffs[i] * basis_rows[m][i];
                     }
-                    smooth_floor(vix2_ode_vec[m] + delta_hat, 1e-4, 5e-3)
+                    positive_projection(vix2_ode_vec[m] + delta_hat)
                 })
                 .collect()
         };
 
-        let spx_forward = spot * ((rate - div) * expiry).exp();
-        let spx_raw_spot_mean = raw_spot_sum / n_paths as f64;
-        let spot_scale = if config.martingale_control {
-            spx_forward / spx_raw_spot_mean.max_val(T::from_f64(1e-12))
-        } else {
-            T::one()
-        };
+        let growth = (rate - div) * expiry;
+        let spx_forward = spot * growth.exp();
         let df_r = (-rate * expiry).exp();
-
+        let (raw, near) = crate::rough::center_returns(&mut returns, config.martingale_control);
+        let spx_raw_spot_mean = spx_forward * raw;
+        // A large strike must not change another strike's cash unit.
+        // Hoist the deterministic offsets out of the path loop.
+        let payoffs: Vec<_> = spx_options
+            .iter()
+            .map(|&(strike, call)| {
+                let unit =
+                    crate::rough::payoff_unit(spx_forward.val().max(strike.val().abs()), n_paths);
+                let offset = if near {
+                    ql_math::scaled_math::forward_gap(spot, strike, growth, spx_forward)
+                } else {
+                    -strike
+                };
+                (unit, spx_forward / unit, offset / unit, call)
+            })
+            .collect();
         let mut spx_prices = vec![T::zero(); spx_options.len()];
-        let mut controlled_spot_sum = T::zero();
-        for &s_raw in &term_spots {
-            let s_t = s_raw * spot_scale;
-            controlled_spot_sum += s_t;
-            for (j, &(strike, is_call)) in spx_options.iter().enumerate() {
-                spx_prices[j] += smooth_option_payoff(s_t, strike, is_call, config.payoff_eps);
+        let mut controlled = T::zero();
+        for &x in &returns {
+            controlled += x;
+            for (p, &(unit, f, b, call)) in spx_prices.iter_mut().zip(&payoffs) {
+                *p += smooth_option_payoff(b + f * x, call, config.payoff_eps / unit);
             }
         }
-        for p in &mut spx_prices {
-            *p = *p * df_r / n_paths as f64;
+        let mean = controlled / n_paths as f64;
+        let spx_controlled_spot_mean = spx_forward * (if near { mean + T::one() } else { mean });
+        for (p, (unit, ..)) in spx_prices.iter_mut().zip(payoffs) {
+            *p = *p / n_paths as f64 * df_r * unit;
         }
-
         let mut vix_fut_sum = T::zero();
         let mut vix_var_sum = T::zero();
         let mut vix_prices = vec![T::zero(); vix_options.len()];
@@ -639,7 +744,7 @@ pub fn try_price_pdv_spx_vix_joint<T: Real>(
             vix_fut_sum += vix_t;
             vix_var_sum += v2;
             for (j, &(strike, is_call)) in vix_options.iter().enumerate() {
-                vix_prices[j] += smooth_option_payoff(vix_t, strike, is_call, config.payoff_eps);
+                vix_prices[j] += smooth_option_payoff(vix_t - strike, is_call, config.payoff_eps);
             }
         }
         for p in &mut vix_prices {
@@ -648,7 +753,6 @@ pub fn try_price_pdv_spx_vix_joint<T: Real>(
 
         let vix_future = vix_fut_sum / n_paths as f64;
         let vix_variance_swap_strike = (vix_var_sum / n_paths as f64).sqrt();
-        let spx_controlled_spot_mean = controlled_spot_sum / n_paths as f64;
         let instantaneous_vol_t0 = initial_state.instantaneous_vol(params, config.mollifier_delta);
         if ![
             spx_forward,
@@ -771,24 +875,34 @@ fn params_to_array<T: Real>(p: &FourFactorPdvParams<T>) -> [T; 10] {
 
 fn array_to_params<T: Real>(a: [T; 10]) -> FourFactorPdvParams<T> {
     FourFactorPdvParams {
-        beta0: smooth_floor(a[0], 1e-4, 1e-5),
+        beta0: a[0],
         beta1: a[1],
-        beta2: smooth_floor(a[2], 0.0, 1e-5),
-        beta12: smooth_floor(a[3], 0.0, 1e-5),
-        lambda10: smooth_floor(a[4], 0.1, 1e-4),
-        lambda11: smooth_floor(a[5], 0.05, 1e-4),
-        theta1: smooth_unit_interval(a[6]),
-        lambda20: smooth_floor(a[7], 0.1, 1e-4),
-        lambda21: smooth_floor(a[8], 0.05, 1e-4),
-        theta2: smooth_unit_interval(a[9]),
+        beta2: a[2],
+        beta12: a[3],
+        lambda10: a[4],
+        lambda11: a[5],
+        theta1: a[6],
+        lambda20: a[7],
+        lambda21: a[8],
+        theta2: a[9],
     }
 }
 
-#[inline]
-fn smooth_unit_interval<T: Real>(x: T) -> T {
-    let lo = smooth_floor(x, 1e-3, 1e-4);
-    let one = T::from_f64(0.999);
-    one - smooth_floor(one - lo, 0.0, 1e-4)
+// Only optimizer coordinates need the smooth bounds. Applying them to
+// fixed inputs changes the model on every warm-started calibration.
+fn fit_coordinate<T: Real>(index: usize, x: T) -> T {
+    match index {
+        0 => smooth_floor(x, 1e-4, 1e-5),
+        2 | 3 => smooth_floor(x, 0., 1e-5),
+        4 | 7 => smooth_floor(x, 0.1, 1e-4),
+        5 | 8 => smooth_floor(x, 0.05, 1e-4),
+        6 | 9 => {
+            let lo = smooth_floor(x, 1e-3, 1e-4);
+            let upper = T::from_f64(0.999);
+            upper - smooth_floor(upper - lo, 0.0, 1e-4)
+        }
+        _ => x,
+    }
 }
 
 fn evaluate_pdv_quote_vector<T: Real>(
@@ -799,7 +913,7 @@ fn evaluate_pdv_quote_vector<T: Real>(
     div: f64,
     quotes: &[PdvJointMarketQuote],
     pricing: &PdvPricingConfig,
-) -> Vec<T> {
+) -> Result<Vec<T>, ModelsError> {
     let st = FourFactorPdvState {
         r10: T::from_f64(initial_state_0.r10),
         r11: T::from_f64(initial_state_0.r11),
@@ -847,7 +961,7 @@ fn evaluate_pdv_quote_vector<T: Real>(
             }
         }
 
-        let report = price_pdv_spx_vix_joint(
+        let report = try_price_pdv_spx_vix_joint(
             params,
             &st,
             spot_t,
@@ -857,7 +971,7 @@ fn evaluate_pdv_quote_vector<T: Real>(
             &spx_opts,
             &vix_opts,
             pricing,
-        );
+        )?;
         for (local_i, &q_idx) in spx_map.iter().enumerate() {
             out[q_idx] = report.spx_prices[local_i];
         }
@@ -868,12 +982,13 @@ fn evaluate_pdv_quote_vector<T: Real>(
             out[q_idx] = report.vix_prices[local_i];
         }
     }
-    out
+    Ok(out)
 }
 
 /// Calibrates the 10-parameter `4FPDV` model jointly to SPX options, VIX futures, and VIX options
 /// via `levenberg_marquardt` and computes exact second-order Implicit Function Theorem sensitivities
-/// [`IftSystemSensitivity`] (`d\theta^* / dq`).
+/// [`IftSystemSensitivity`] (`d\theta^* / dq`). Inactive parameters retain their exact input
+/// values. A singular or indefinite optimum cannot support the requested quote sensitivities.
 #[allow(clippy::too_many_arguments)]
 pub fn calibrate_pdv_spx_vix_ift(
     spot: f64,
@@ -904,24 +1019,28 @@ pub fn calibrate_pdv_spx_vix_ift(
             !q.expiry.is_finite()
                 || q.expiry <= 0.0
                 || !q.market_price.is_finite()
+                || q.market_price < 0.
                 || !q.weight.is_finite()
                 || q.weight <= 0.0
         })
     {
         return Err(ModelsError::InvalidInput(
-            "finite positive spot, expiries, weights, and market quotes required",
+            "finite positive spot, expiries, weights and nonnegative market prices required",
         ));
     }
 
     let x0 = DVector::from_iterator(n_active, active_indices.iter().map(|&idx| base_arr[idx]));
 
+    // The shared LM callback cannot return a typed error. Retain the
+    // pricing failure when the solver stops at a non-finite residual.
+    let pricing_error = std::cell::Cell::new(None);
     let lm_fn = |x: &DVector<f64>| -> (DVector<f64>, DMatrix<f64>) {
         let mut full = base_arr.map(Dual::<10>::from_value);
         for (slot, &param_idx) in active_indices.iter().enumerate() {
-            full[param_idx] = Dual::<10>::variable(x[slot], slot);
+            full[param_idx] = fit_coordinate(param_idx, Dual::<10>::variable(x[slot], slot));
         }
         let model = array_to_params(full);
-        let preds = evaluate_pdv_quote_vector(
+        let preds = match evaluate_pdv_quote_vector(
             &model,
             &initial_state,
             spot,
@@ -929,7 +1048,16 @@ pub fn calibrate_pdv_spx_vix_ift(
             div,
             quotes,
             &config.pricing,
-        );
+        ) {
+            Ok(values) => values,
+            Err(error) => {
+                pricing_error.set(Some(error));
+                return (
+                    DVector::from_element(quotes.len(), f64::NAN),
+                    DMatrix::zeros(quotes.len(), n_active),
+                );
+            }
+        };
         let mut r = DVector::zeros(quotes.len());
         let mut j = DMatrix::zeros(quotes.len(), n_active);
         for (i, q) in quotes.iter().enumerate() {
@@ -941,33 +1069,22 @@ pub fn calibrate_pdv_spx_vix_ift(
         (r, j)
     };
 
-    let sol = levenberg_marquardt(x0, lm_fn, config.tol, config.max_iter)?;
+    let sol = levenberg_marquardt(x0, lm_fn, config.tol, config.max_iter)
+        .map_err(|e| pricing_error.take().unwrap_or_else(|| e.into()))?;
 
     let mut sol_arr = base_arr;
     for (slot, &param_idx) in active_indices.iter().enumerate() {
-        sol_arr[param_idx] = sol[slot];
+        sol_arr[param_idx] = fit_coordinate(param_idx, sol[slot]);
     }
     let calibrated_params = array_to_params(sol_arr);
-    let cal_arr = params_to_array(&calibrated_params);
 
     // Seed Dual2<10> directly on the interior `calibrated_params` coordinates so H_opt
     // and J_q = d(\nabla_\theta L) / dq differentiate with respect to `params` directly.
-    let mut direct_d2 = cal_arr.map(Dual2::<10>::from_value);
+    let mut direct_d2 = sol_arr.map(Dual2::<10>::from_value);
     for (slot, &param_idx) in active_indices.iter().enumerate() {
-        direct_d2[param_idx] = Dual2::<10>::variable(cal_arr[param_idx], slot);
+        direct_d2[param_idx] = Dual2::<10>::variable(sol_arr[param_idx], slot);
     }
-    let model_d2 = FourFactorPdvParams {
-        beta0: direct_d2[0],
-        beta1: direct_d2[1],
-        beta2: direct_d2[2],
-        beta12: direct_d2[3],
-        lambda10: direct_d2[4],
-        lambda11: direct_d2[5],
-        theta1: direct_d2[6],
-        lambda20: direct_d2[7],
-        lambda21: direct_d2[8],
-        theta2: direct_d2[9],
-    };
+    let model_d2 = array_to_params(direct_d2);
     let preds_d2 = evaluate_pdv_quote_vector(
         &model_d2,
         &initial_state,
@@ -976,7 +1093,7 @@ pub fn calibrate_pdv_spx_vix_ift(
         div,
         quotes,
         &config.pricing,
-    );
+    )?;
 
     let mut unweighted_sq_err = 0.0_f64;
     let mut h_opt = DMatrix::<f64>::zeros(n_active, n_active);
@@ -999,13 +1116,11 @@ pub fn calibrate_pdv_spx_vix_ift(
         }
     }
 
-    if h_opt.determinant().abs() < 1e-18 {
-        for a in 0..n_active {
-            h_opt[(a, a)] += 1e-10;
-        }
+    let rmse = (unweighted_sq_err / quotes.len() as f64).sqrt();
+    if !rmse.is_finite() || j_q.iter().any(|x| !x.is_finite()) {
+        return Err(ql_math::MathError::NonFiniteEvaluation.into());
     }
-
-    let rmse = (unweighted_sq_err / quotes.len().max(1) as f64).sqrt();
+    crate::calibration::check_fit_hessian(&h_opt)?;
     let sensitivity = IftSystemSensitivity::new(h_opt, j_q);
 
     Ok(CalibratedFourFactorPdvModel {
@@ -1062,153 +1177,46 @@ impl<T: Real> MfOuAnalytics<T> {
     }
 }
 
-/// Lanczos `C^\infty` Gamma function `\Gamma(z)` for `z > 0` in generic `T: Real`.
-fn gamma_positive<T: Real>(z: T) -> T {
-    const COEFFS: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    if z.val() < 0.5 {
-        let pi = T::from_f64(std::f64::consts::PI);
-        return pi / ((pi * z).sin() * gamma_positive(T::one() - z));
-    }
-    let zm1 = z - T::one();
-    let mut x = T::from_f64(COEFFS[0]);
-    for (idx, &c) in COEFFS.iter().enumerate().skip(1) {
-        x += T::from_f64(c) / (zm1 + T::from_f64(idx as f64));
-    }
-    let t = zm1 + T::from_f64(7.5);
-    T::from_f64((2.0 * std::f64::consts::PI).sqrt())
-        * t.pow(zm1 + T::from_f64(0.5))
-        * (-t).exp()
-        * x
-}
-
-/// Evaluates `\int_0^\tau e^{-\alpha (\tau - w)} w^\beta dw = e^{-\alpha\tau} \tau^{\beta+1} \sum_{m>=0} (\alpha\tau)^m / (m! (\beta + m + 1))`
-/// for `\tau > 0, \alpha > 0, \beta > 0` using strictly positive terms (for `\alpha\tau <= 8`) or
-/// desingularized 16-point Gauss-Legendre quadrature (for `\alpha\tau > 8`).
-fn mfou_backward_power_integral<T: Real>(alpha: T, tau: f64, beta: T) -> T {
-    if tau <= 0.0 {
-        return T::zero();
-    }
-    let tau_t = T::from_f64(tau);
-    let x = alpha * tau;
-    if x.val() <= 8.0 {
-        let mut sum = T::one() / (beta + T::one());
-        let mut x_pow_over_fact = T::one();
-        for m in 1..=48 {
-            x_pow_over_fact = x_pow_over_fact * x / (m as f64);
-            sum += x_pow_over_fact / (beta + T::from_f64((m + 1) as f64));
-        }
-        return (-x).exp() * tau_t.pow(beta + T::one()) * sum;
-    }
-
-    // Desingularized substitution w = tau * (1 - s^2) near w = tau and w = tau * u^{1/(beta+1)} near w = 0:
-    // split at tau / 2 or substitute w = tau * s^2 on [0, 1], dw = 2 * tau * s ds:
-    // w^beta dw = 2 * tau^{beta+1} * s^{2*beta + 1} ds (smooth and bounded since 2*beta + 1 > 1).
-    const GL16_X: [f64; 16] = [
-        -0.989_400_934_991_649_9,
-        -0.944_575_023_073_232_6,
-        -0.865_631_202_387_831_8,
-        -0.755_404_408_355_003,
-        -0.617_876_244_402_643_8,
-        -0.458_016_777_657_227_37,
-        -0.281_603_550_779_258_9,
-        -0.095_012_509_837_637_44,
-        0.095_012_509_837_637_44,
-        0.281_603_550_779_258_9,
-        0.458_016_777_657_227_37,
-        0.617_876_244_402_643_8,
-        0.755_404_408_355_003,
-        0.865_631_202_387_831_8,
-        0.944_575_023_073_232_6,
-        0.989_400_934_991_649_9,
-    ];
-    const GL16_W: [f64; 16] = [
-        0.027_152_459_411_754_095,
-        0.062_253_523_938_647_894,
-        0.095_158_511_682_492_78,
-        0.124_628_971_255_533_87,
-        0.149_595_988_816_576_73,
-        0.169_156_519_395_002_54,
-        0.182_603_415_044_923_58,
-        0.189_450_610_455_068_5,
-        0.189_450_610_455_068_5,
-        0.182_603_415_044_923_58,
-        0.169_156_519_395_002_54,
-        0.149_595_988_816_576_73,
-        0.124_628_971_255_533_87,
-        0.095_158_511_682_492_78,
-        0.062_253_523_938_647_894,
-        0.027_152_459_411_754_095,
-    ];
-    let two_beta_p1 = beta * 2.0 + T::one();
-    let mut quad = T::zero();
-    for (&gx, &gw) in GL16_X.iter().zip(GL16_W.iter()) {
-        let s = 0.5 * (gx + 1.0);
-        let s_t = T::from_f64(s);
-        let w_frac = s * s;
-        quad += (-x * (1.0 - w_frac)).exp() * s_t.pow(two_beta_p1) * gw;
-    }
-    tau_t.pow(beta + T::one()) * quad
-}
-
-/// Evaluates `\int_0^\infty e^{-\alpha u} (\tau + u)^\beta du` for `\tau >= 0, \alpha > 0, \beta > 0`.
-fn mfou_forward_power_integral<T: Real>(alpha: T, tau: f64, beta: T, gamma_b_p1: T) -> T {
-    if tau <= 0.0 {
-        return gamma_b_p1 / alpha.pow(beta + T::one());
-    }
-    let x = alpha * tau;
-    if x.val() <= 1.5 {
-        // e^{\alpha\tau} [ \Gamma(\beta+1)/\alpha^{\beta+1} - \int_0^\tau e^{-\alpha w} w^\beta dw ],
-        // with Kummer's positive series \int_0^\tau e^{-\alpha w} w^\beta dw = e^{-\alpha\tau} \tau^{\beta+1} \Gamma(\beta+1) \sum_{m>=0} (\alpha\tau)^m / \Gamma(\beta+m+2).
-        let tau_t = T::from_f64(tau);
-        let mut poch = beta + T::one(); // \Gamma(\beta+2) / \Gamma(\beta+1)
-        let mut term = T::one() / poch;
+// x exp(-x) sum_{m>=0} x^m / [m! (m+beta)(m+1)].
+// Removing the constant from the integrand before integrating keeps
+// the algebraic covariance tail at large lags, including beta near 1.
+fn mfou_exponential_series<T: Real>(x: T, beta: T) -> T {
+    if x.val() > 56. {
+        let mut term = T::one() / x;
         let mut sum = term;
-        for m in 1..=40 {
-            poch += T::one();
-            term = term * x / poch;
+        for m in 1..=34 {
+            term *= (T::from_f64((m + 1) as f64) - beta) / x;
             sum += term;
-            if m > 12 && term.val().abs() < 1e-17 {
-                break;
-            }
         }
-        return x.exp() * gamma_b_p1 / alpha.pow(beta + T::one())
-            - tau_t.pow(beta + T::one()) * sum;
+        return sum;
     }
-
-    // For \alpha\tau > 1.5, substitute s = \alpha * u on (0, \infty) via ExpSinh without e^{+\alpha\tau} cancellation.
-    let inv_alpha = T::one() / alpha;
-    let tau_t = T::from_f64(tau);
-    let n_q = 81usize;
-    let t_min = -3.8_f64;
-    let t_max = 2.8_f64;
-    let h = (t_max - t_min) / (n_q - 1) as f64;
-    let mut acc = T::zero();
-    for q in 0..n_q {
-        let t = t_min + h * q as f64;
-        let arg = std::f64::consts::FRAC_PI_2 * t.sinh();
-        let s = arg.exp();
-        if s > 680.0 {
-            continue;
+    let mut term = T::one();
+    let mut sum = term / beta;
+    for m in 1..=160 {
+        term *= x / m as f64;
+        let z = term / (beta + T::from_f64(m as f64)) / (m + 1) as f64;
+        sum += z;
+        if m > 8 && z.val().abs() < 1e-19 * sum.val().abs() {
+            break;
         }
-        let ds_dt = std::f64::consts::FRAC_PI_2 * t.cosh() * s;
-        let weight = h * ds_dt * (-s).exp();
-        acc += (tau_t + inv_alpha * s).pow(beta) * weight;
     }
-    acc * inv_alpha
+    x * (-x).exp() * sum
 }
 
-/// Evaluates `\gamma_{i,j}(\tau) = Cov(Y_{i, t+\tau}, Y_{j, t})` for `\tau >= 0`.
-/// Negative lags use exact stationarity `\gamma_{i,j}(\tau) = \gamma_{j,i}(-\tau)`.
+// Scaled upper incomplete gamma exp(y) y^(-p) Gamma(p,y) for y>=1.5.
+// The continued fraction also gives the scaled E1 when p=0.
+fn mfou_forward_tail<T: Real>(y: T, p: T) -> T {
+    let b = y + T::one() - p;
+    let mut r = T::zero();
+    let depth = if y.val() >= 8. { 24 } else { 80 };
+    for m in (1..=depth).rev() {
+        let i = T::from_f64(m as f64);
+        r = (i - p) * i / (b + i * 2. - r);
+    }
+    T::one() / (b - r)
+}
+
+/// Dugo, Giorgio and Pigato, eq. (3), integrated by parts for nonnegative lags.
 fn mfou_pair_covariance_nonneg<T: Real>(
     params: &MultivariateRoughOuParams<T>,
     i: usize,
@@ -1216,60 +1224,132 @@ fn mfou_pair_covariance_nonneg<T: Real>(
     tau: f64,
 ) -> T {
     let beta = params.hurst[i] + params.hurst[j];
-    let gamma_b1 = gamma_positive(beta + T::one());
     let ai = params.mean_reversion[i];
     let aj = params.mean_reversion[j];
-    let sum_a = ai + aj;
-    let rho_ij = params.rho[i][j];
-    let eta_ij = params.eta[i][j];
-    let w_pos = (rho_ij + eta_ij) * 0.5;
-    let w_neg = (rho_ij - eta_ij) * 0.5;
+    let rho = params.rho[i][j];
+    let eta = params.eta[i][j];
+    let half = if ai.val() + aj.val() == f64::INFINITY {
+        0.5
+    } else {
+        1.
+    };
+    let scale = ql_math::scaled_math::mul_ratio(
+        params.vol_of_vol[i],
+        params.vol_of_vol[j],
+        ai * half + aj * half,
+    ) * half;
+    let x = ai * tau;
+    let y = aj * tau;
+    let decay = (-x).exp();
 
-    if tau == 0.0 {
-        let i_pos = gamma_b1 / aj.pow(beta + T::one());
-        let i_neg = gamma_b1 / ai.pow(beta + T::one());
-        return params.vol_of_vol[i]
-            * params.vol_of_vol[j]
-            * ((aj * aj / sum_a) * w_pos * i_pos + (ai * ai / sum_a) * w_neg * i_neg);
+    // At H_i+H_j=1 the asymmetric driver has a logarithmic covariance.
+    // The skew's coefficient is exp(-x) Ei(x) + exp(y) E1(y).
+    if beta.val() == 1. && (eta.val() != 0. || eta.has_nonzero_derivative_lanes()) {
+        let log_ratio = ql_math::scaled_math::log_ratio(ai, aj);
+        let kernel = if tau == 0. {
+            log_ratio
+        } else {
+            use std::f64::consts::EULER_GAMMA;
+            let back = mfou_exponential_series(x, T::one());
+            if y.val() < 1.5 {
+                let diff = (-(x + y)).exp_m1() * y.exp();
+                decay * log_ratio + diff * (aj.ln() + T::from_f64(tau.ln() + EULER_GAMMA)) + back
+                    - mfou_exponential_series(-y, T::one())
+            } else {
+                decay * (ai.ln() + T::from_f64(tau.ln() + EULER_GAMMA))
+                    + back
+                    + mfou_forward_tail(y, T::zero())
+            }
+        };
+        return scale * (rho * decay - eta * kernel * 0.5);
+    }
+    if beta.val() == 1. && !beta.has_nonzero_derivative_lanes() {
+        return scale * rho * decay;
     }
 
-    let int_forward = mfou_forward_power_integral(aj, tau, beta, gamma_b1);
-    let int_back_pos = mfou_backward_power_integral(ai, tau, beta);
-    let int_back_neg = (-ai * tau).exp() * gamma_b1 / ai.pow(beta + T::one());
-    let v_tau = w_pos * T::from_f64(tau).pow(beta);
-
-    params.vol_of_vol[i]
-        * params.vol_of_vol[j]
-        * ((aj * aj / sum_a) * w_pos * int_forward
-            + (ai * ai / sum_a) * (w_pos * int_back_pos + w_neg * int_back_neg)
-            - v_tau)
+    let p = beta - T::one();
+    let gamma = crate::cev_gjr_clv::ln_gamma_real(beta + T::one()).exp();
+    let past = gamma * ai.pow(-p) * decay;
+    let future = if tau == 0. {
+        gamma * aj.pow(-p)
+    } else {
+        let t = beta * T::from_f64(tau).pow(p);
+        let back = mfou_exponential_series(x, beta);
+        if y.val() < 1.5 {
+            let diff = (-(x + y)).exp_m1() * y.exp();
+            gamma * aj.pow(-p) * y.exp()
+                + t * (diff + p * (back - mfou_exponential_series(-y, beta)))
+        } else {
+            t * (decay + p * (back + mfou_forward_tail(y, p)))
+        }
+    };
+    scale * ((rho + eta) * future + (rho - eta) * past) * 0.5
 }
 
-/// Closed-form Wold/increment second-difference series `C(\beta) = (1/4) \sum_{m>=1} [(m+1)^\beta - 2 m^\beta + (m-1)^\beta]^2`
-/// for `\beta = H_i + H_j` in `(0, 1.4)` via 16 exact terms plus Euler-Maclaurin remainder.
-/// At `\beta = 1` (`H_i = H_j = 0.5`), `C(1) == 0` identically.
+// Euler-Maclaurin sum of m^(-s) for m >= 17 and s > 1.
+fn mfou_power_tail<T: Real>(s: T) -> T {
+    let mut sum = T::from_f64(17.) / (s - T::one()) + T::from_f64(0.5);
+    let mut term = s / 17.;
+    for (j, c) in [
+        1. / 12.,
+        -1. / 720.,
+        1. / 30_240.,
+        -1. / 1_209_600.,
+        1. / 47_900_160.,
+        -691. / 1_307_674_368_000.,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sum += term * c;
+        let z = s + T::from_f64((2 * j + 1) as f64);
+        term *= z * (z + T::one()) / (17. * 17.);
+    }
+    sum * T::from_f64(17.).pow(-s)
+}
+
+// C(beta) = sum_{m>=1} [(m+1)^beta - 2 m^beta + (m-1)^beta]^2 / 4.
+// Expand the centered second difference in even inverse powers beyond m=16.
 fn mfou_high_freq_lag_weight<T: Real>(beta: T) -> T {
     let mut sum = T::zero();
+    let mut left = T::zero();
+    // Subtract m from each power so beta=1 is exact without losing curvature.
+    let mut mid = T::zero();
     for m in 1..=16 {
-        let mp1 = T::from_f64((m + 1) as f64).pow(beta);
-        let m0 = T::from_f64(m as f64).pow(beta);
-        let mm1 = if m == 1 {
-            T::zero()
-        } else {
-            T::from_f64((m - 1) as f64).pow(beta)
-        };
-        let d2 = mp1 - m0 * 2.0 + mm1;
-        sum += d2 * d2;
+        let n = (m + 1) as f64;
+        let right = ((beta - T::one()) * n.ln()).exp_m1() * n;
+        let d = right - mid * 2. + left;
+        sum += d * d;
+        left = mid;
+        mid = right;
     }
-    let bm1 = beta - T::one();
-    let tail_exp = T::from_f64(3.0) - beta * 2.0;
-    let tail = beta * beta * bm1 * bm1 * T::from_f64(16.5).pow(-tail_exp)
-        / tail_exp.max_val(T::from_f64(0.1));
-    (sum + tail) * 0.25
+    let mut a = [T::one(); 7];
+    let mut tail = T::zero();
+    for j in 0..a.len() {
+        let k = 2 * j;
+        if j != 0 {
+            let u = beta - T::from_f64(k as f64);
+            a[j] = a[j - 1] * u * (u - T::one()) / ((k + 1) * (k + 2)) as f64;
+        }
+        let mut coeff = T::zero();
+        for l in 0..=j {
+            coeff += a[l] * a[j - l];
+        }
+        tail += coeff * mfou_power_tail(T::from_f64((4 + k) as f64) - beta * 2.);
+    }
+    let lead = beta * (beta - T::one());
+    (sum + lead * lead * tail) * 0.25
 }
 
-/// Checked multivariate rough OU (`mfOU`, `arXiv:2412.14353`) cross-covariance and
-/// closed-form high-frequency Diebold-Yilmaz directional spillover computation.
+/// Checked multivariate fractional OU stationary cross-covariance and
+/// directional spillovers. At H_i+H_j=1, nonzero or active skew uses the
+/// logarithmic law with derivatives conditional on this Hurst sum.
+///
+/// The spillover convention uses the fractional *increments* above, with row
+/// weights proportional to rho² + (rho+eta)² C(H_i+H_j). For H_i+H_j >= 1.5,
+/// take a common lag cutoff to infinity after normalizing each row. Only the
+/// largest divergent exponent with nonzero loading survives (logarithmic
+/// growth at equality). Derivatives hold that set of columns fixed.
 pub fn try_mfou_cross_covariance_and_spillover<T: Real>(
     params: &MultivariateRoughOuParams<T>,
     lags: &[f64],
@@ -1365,24 +1445,34 @@ pub fn try_mfou_cross_covariance_and_spillover<T: Real>(
             cross_covariances.push(mat);
         }
 
-        // Closed-form high-frequency Diebold-Yilmaz generalized forecast error variance shares:
-        // \psi_{i,j} = (\rho_{i,j}^2 + (\rho_{i,j} + \eta_{i,j})^2 * C(H_i + H_j)) / (1 + C(2 H_i)),
-        // row-normalized to \widetilde{\psi}_{i,j} = \psi_{i,j} / \sum_k \psi_{i,k}.
+        // The common own-variance denominator cancels in row normalization.
         let mut directional_spillover = vec![vec![T::zero(); d]; d];
-        for i in 0..d {
-            let own_denom = T::one() + mfou_high_freq_lag_weight(params.hurst[i] * 2.0);
-            let mut row_raw = vec![T::zero(); d];
-            let mut row_sum = T::zero();
-            for j in 0..d {
-                let rho_ij = params.rho[i][j];
-                let lead_ij = rho_ij + params.eta[i][j];
-                let c_ij = mfou_high_freq_lag_weight(params.hurst[i] + params.hurst[j]);
-                let psi_ij = (rho_ij * rho_ij + lead_ij * lead_ij * c_ij) / own_denom;
-                row_raw[j] = psi_ij;
-                row_sum += psi_ij;
+        for (i, row) in directional_spillover.iter_mut().enumerate() {
+            let lead = |j: usize| params.rho[i][j] + params.eta[i][j];
+            let h = |j: usize| params.hurst[i] + params.hurst[j];
+            // The common cutoff leaves only the largest nonzero power.
+            // Normalize those loadings before squaring, even if they are tiny.
+            let dominant = (0..d)
+                .map(|j| (h(j).val(), lead(j).val().abs()))
+                .filter(|&(b, z)| b >= 1.5 && z != 0.)
+                .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            let mut sum = T::zero();
+            for (j, w) in row.iter_mut().enumerate() {
+                let rho = params.rho[i][j];
+                let z = lead(j);
+                *w = match dominant {
+                    Some((b, scale)) if b == h(j).val() && z.val() != 0. => {
+                        let unit = z / scale;
+                        unit * unit
+                    }
+                    Some(_) => T::zero(),
+                    None if h(j).val() >= 1.5 => rho * rho,
+                    None => rho * rho + z * z * mfou_high_freq_lag_weight(h(j)),
+                };
+                sum += *w;
             }
-            for j in 0..d {
-                directional_spillover[i][j] = row_raw[j] / row_sum;
+            for w in row {
+                *w /= sum;
             }
         }
 
@@ -1398,6 +1488,18 @@ pub fn try_mfou_cross_covariance_and_spillover<T: Real>(
             }
         }
         let total_spillover_index = off_diag_sum / (d as f64);
+
+        if stationary_covariance
+            .iter()
+            .chain(cross_covariances.iter().flatten())
+            .chain(&directional_spillover)
+            .chain(&net_pairwise_spillover)
+            .flatten()
+            .any(|v| !v.all_lanes_finite())
+            || !total_spillover_index.all_lanes_finite()
+        {
+            return Err(ql_math::MathError::NonFiniteEvaluation.into());
+        }
 
         Ok(MfOuAnalytics {
             lags: lags.to_vec(),

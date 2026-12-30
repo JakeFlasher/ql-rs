@@ -531,9 +531,13 @@ fn dual_and_dual2_ift_quote_and_base_curve_sensitivities_match_finite_difference
         FittedBondDiscountCurve::fit(today, dc.clone(), &dual_helpers, NelsonSiegelBondFit::new())
             .unwrap();
     let downstream_dual = model_clean_price(&target_bond, settle, &fitted_dual, &dc);
+    let jacobian = fitted_dual.ift_parameter_jacobian().unwrap();
 
     let eps = 1e-5;
     for k in 0..5 {
+        for (i, parameter) in fitted_dual.parameters().iter().enumerate() {
+            near(jacobian[(i, k)], parameter.d[k], 2e-8);
+        }
         let mut q_plus = market_quotes;
         let mut q_minus = market_quotes;
         q_plus[k] += eps;
@@ -636,4 +640,580 @@ fn dual_and_dual2_ift_quote_and_base_curve_sensitivities_match_finite_difference
     near(out_d2.d2[0][0], fd_qq, 2e-5);
     near(out_d2.d2[0][1], fd_qr, 2e-5);
     near(out_d2.d2[1][1], fd_rr, 5e-3);
+}
+
+#[test]
+fn nested_zero_yield_fit_preserves_quote_derivatives_through_fourth_order() {
+    type J = ql_ad::Jet1<ql_ad::Jet1<Dual2<1>>>;
+    let a = Date::from_ymd(2025, 1, 1).unwrap();
+    let cal = null_calendar(a, a.add_days(365));
+    let dc = DayCounter::Act365Fixed;
+    let bond = make_bullet_bond(&cal, a, 1, 0., dc.clone());
+    let p = J::variable(ql_ad::Jet1::variable(Dual2::variable(0.97, 0)));
+    let helper = BondFitHelper::new(&bond, a, DatedBondPrice::Dirty(p * 100.))
+        .with_weight(1.)
+        .unwrap();
+    let fit =
+        FittedBondDiscountCurve::fit(a, dc, &[helper], SimplePolynomialBondFit::zero_yield(0))
+            .unwrap();
+    let expected = -p.ln();
+    let y = fit.parameters()[0];
+    near(y.dv.val(), expected.dv.val(), 1e-12);
+    near(y.dv.dv.val, expected.dv.dv.val, 1e-12);
+    near(y.dv.dv.d1[0], expected.dv.dv.d1[0], 1e-12);
+    near(y.dv.dv.d2[0][0], expected.dv.dv.d2[0][0], 1e-11);
+    near(fit.discount_factor(1.).dv.dv.d2[0][0], 0., 1e-11);
+}
+
+#[test]
+fn same_day_settlement_in_a_fitted_curve_has_unit_discount() {
+    type D = Dual2<1>;
+    let today = Date::from_ymd(2025, 1, 15).unwrap();
+    let maturity = today.add_months(12, false);
+    let calendar = null_calendar(today, maturity);
+    let dc = DayCounter::Act360IncludeLast;
+    let bond = make_bullet_bond(&calendar, today, 1, 0., dc.clone());
+    let t = 366. / 360.;
+    let method = SimplePolynomialBondFit::new(1, true);
+    for slope in [-0.04, 0.02] {
+        let q = 100. * (1. + slope * t);
+        let helper = BondFitHelper::new(&bond, today, DatedBondPrice::Dirty(D::variable(q, 0)));
+        let direct = FittedBondDiscountCurve::from_parameters(
+            today,
+            dc.clone(),
+            maturity,
+            method,
+            vec![slope],
+        )
+        .unwrap();
+        near(direct.implied_quote(&helper).unwrap(), q, 2e-14);
+
+        let calibrated =
+            FittedBondDiscountCurve::fit(today, dc.clone(), &[helper], method).unwrap();
+        let p = calibrated.parameters()[0];
+        near(p.val, slope, 2e-12);
+        near(p.d1[0], 0.01 / t, 2e-12);
+        near(p.d2[0][0], 0., 2e-12);
+    }
+}
+
+#[test]
+fn fitted_jacobian_includes_duration_weights_and_their_normalization() {
+    type D = Dual2<2>;
+    let today = Date::from_ymd(2025, 1, 15).unwrap();
+    let cal = null_calendar(today, today.add_months(24, false));
+    let dc = DayCounter::Act365Fixed;
+    let method = SimplePolynomialBondFit::new(1, true);
+    let q = [D::variable(97., 0), D::variable(85., 1)];
+    let [first, second] = [1, 2].map(|n| make_bullet_bond(&cal, today, n, 0., dc.clone()));
+    let helpers = [
+        BondFitHelper::new(&first, today, DatedBondPrice::Dirty(q[0])),
+        BondFitHelper::new(&second, today, DatedBondPrice::Dirty(q[1])),
+    ];
+
+    for (fixed_first, penalty) in [(false, 0.), (false, 2_000.), (true, 0.)] {
+        let mut h = helpers.clone();
+        let mut w = [
+            D::from_value(100.) / q[0],
+            (D::from_value(100.) / q[1]).sqrt() / 2.,
+        ];
+        if fixed_first {
+            h[0] = h[0].clone().with_weight(0.6).unwrap();
+            w[0] = D::from_value(0.6);
+        } else {
+            let norm = (w[0] * w[0] + w[1] * w[1]).sqrt();
+            w = w.map(|x| x / norm);
+        }
+        let opt = BondFitOptions {
+            initial_guess: Some(vec![-0.05]),
+            l2_penalty: Some(vec![penalty]),
+            ..BondFitOptions::default()
+        };
+        let curve =
+            FittedBondDiscountCurve::fit_with_options(today, dc.clone(), &h, method, &opt).unwrap();
+        // D(t)=1+b*t, so the exact weighted optimum is a scalar quotient.
+        let mut numerator = D::from_value(-0.05 * penalty);
+        let mut denominator = D::from_value(penalty);
+        for i in 0..2 {
+            let j = 100. * (i + 1) as f64;
+            numerator += w[i] * w[i] * (q[i] - 100.) * j;
+            denominator += w[i] * w[i] * j * j;
+        }
+        let expected = numerator / denominator;
+        let b = curve.parameters()[0];
+        let jac = curve.ift_parameter_jacobian().unwrap();
+        near(b.val, expected.val, 2e-12);
+        for i in 0..2 {
+            near(b.d1[i], expected.d1[i], 2e-12);
+            near(jac[(0, i)], expected.d1[i], 2e-12);
+            for j in 0..2 {
+                near(b.d2[i][j], expected.d2[i][j], 2e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn fitted_exactly_pinned_coefficient_has_no_quote_exposure() {
+    let today = Date::from_ymd(2025, 1, 15).unwrap();
+    let cal = null_calendar(today, today.add_months(12, false));
+    let dc = DayCounter::Act365Fixed;
+    let bond = make_bullet_bond(&cal, today, 1, 0., dc.clone());
+    let quote = Dual::<1>::variable(100., 0);
+    let helper = BondFitHelper::new(&bond, today, DatedBondPrice::Dirty(quote));
+    let options = BondFitOptions {
+        lower_bounds: Some(vec![0.]),
+        upper_bounds: Some(vec![0.]),
+        ..BondFitOptions::default()
+    };
+    let curve = FittedBondDiscountCurve::fit_with_options(
+        today,
+        dc,
+        &[helper],
+        SimplePolynomialBondFit::new(1, true),
+        &options,
+    )
+    .unwrap();
+    assert_eq!(curve.parameters()[0].d, [0.]);
+    assert_eq!(curve.ift_parameter_jacobian().unwrap()[(0, 0)], 0.);
+}
+
+#[test]
+fn fitted_methods_reject_unrepresentable_dimensions() {
+    assert!(SimplePolynomialBondFit::try_new(usize::MAX, false).is_err());
+    assert!(ExponentialSplinesBondFit::try_new(false, usize::MAX, None).is_err());
+}
+
+#[test]
+fn fitted_underdetermined_model_does_not_publish_a_spurious_price_jacobian() {
+    use ql_ad::TapeScope;
+    let today = Date::from_ymd(2025, 1, 15).unwrap();
+    let cal = null_calendar(today, today.add_months(12, false));
+    let dc = DayCounter::Act365Fixed;
+    let bond = make_bullet_bond(&cal, today, 1, 0., dc.clone());
+    let method = SimplePolynomialBondFit::new(2, true);
+    let helper = BondFitHelper::new(&bond, today, DatedBondPrice::Dirty(97.));
+    let fit =
+        || FittedBondDiscountCurve::fit(today, dc.clone(), std::slice::from_ref(&helper), method);
+    let direct = fit().unwrap();
+    assert!(direct.ift_parameter_jacobian().is_none());
+
+    let _guard = TapeScope::guard_with_hessian();
+    let q = TapeScope::with_active(|t| t.input(97.));
+    let before = TapeScope::with_active(|t| t.len());
+    assert_eq!(fit().unwrap().parameters(), direct.parameters());
+    let live = BondFitHelper::new(&bond, today, DatedBondPrice::Dirty(q));
+    assert!(matches!(
+        FittedBondDiscountCurve::fit(today, dc, &[live], method),
+        Err(FittedBondCurveError::SingularJacobian)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn fitted_discount_checks_and_base_validation_preserve_the_callers_tape() {
+    use ql_ad::TapeScope;
+    let today = Date::from_ymd(2025, 1, 15).unwrap();
+    let maturity = today.add_months(12, false);
+    let _guard = TapeScope::guard_with_hessian();
+    let r = TapeScope::with_active(|t| t.input(0.03));
+    let slope = TapeScope::with_active(|t| t.input(-1.1));
+    let before = TapeScope::with_active(|t| t.len());
+    let curve = FittedBondDiscountCurve::from_spread_parameters(
+        today,
+        DayCounter::Act365Fixed,
+        maturity,
+        SpreadedBondFit::new(
+            SimplePolynomialBondFit::new(1, true),
+            FlatForwardCurve::new(today.add_days(-1), r),
+        ),
+        vec![slope],
+    )
+    .unwrap();
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(curve.try_discount_checked(1.).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn duration_weighted_fit_keeps_price_sensitivities_in_quote_units() {
+    use ql_instruments::DatedPrincipal;
+    let a = Date::EPOCH;
+    for face in [1e-310, 100., 1e308] {
+        let bond = DatedFixedBond::try_new(
+            a,
+            vec![],
+            vec![DatedPrincipal {
+                payment_date: a.add_days(730),
+                face_repaid: face,
+                amount: face,
+            }],
+        )
+        .unwrap();
+        let q = Dual2::<1>::variable(95., 0);
+        let h = BondFitHelper::new(&bond, a, DatedBondPrice::Dirty(q));
+        let c = FittedBondDiscountCurve::fit(
+            a,
+            DayCounter::Act365Fixed,
+            &[h],
+            SimplePolynomialBondFit::new(1, true),
+        )
+        .unwrap();
+        // D(2) = 1 + 2b, independently of face.
+        let b = c.parameters()[0];
+        near(b.val, -0.025, 1e-14);
+        near(b.d1[0], 0.005, 1e-14);
+        near(b.d2[0][0], 0., 1e-14);
+    }
+}
+
+#[test]
+fn convergence_and_risk_describe_the_final_polished_fit() {
+    use ql_ad::{TapeScope, TapeVar};
+    let a = Date::from_ymd(2025, 1, 1).unwrap();
+    let cal = null_calendar(a, a.add_days(3700));
+    let dc = DayCounter::Act365Fixed;
+    let bond = make_bullet_bond(&cal, a, 1, 0., dc.clone());
+    let h = BondFitHelper::new(&bond, a, DatedBondPrice::Dirty(80.));
+    let options = BondFitOptions {
+        initial_guess: Some(vec![0.]),
+        max_iterations: 1,
+        ..Default::default()
+    };
+    let c = FittedBondDiscountCurve::fit_with_options(
+        a,
+        dc.clone(),
+        &[h],
+        SimplePolynomialBondFit::zero_yield(0),
+        &options,
+    )
+    .unwrap();
+    near(c.rmse(), 0., 1e-12);
+    assert!(c.converged());
+    near(
+        c.ift_parameter_jacobian().unwrap()[(0, 0)],
+        -1. / 80.,
+        1e-14,
+    );
+
+    let hs = [(1, 95.), (2, 89.), (3, 80.), (4, 75.), (5, 70.), (10, 60.)].map(|(n, q)| {
+        let bond = DatedFixedBond::try_new(
+            a,
+            vec![],
+            vec![ql_instruments::DatedPrincipal {
+                payment_date: a.add_days(n * 365),
+                face_repaid: 100.,
+                amount: 100.,
+            }],
+        )
+        .unwrap();
+        BondFitHelper::new(&bond, a, DatedBondPrice::Dirty(q))
+    });
+    let options = BondFitOptions {
+        initial_guess: Some(vec![0.1, 0., 0.1, 3.]),
+        ..options
+    };
+    let c = FittedBondDiscountCurve::fit_with_options(
+        a,
+        dc.clone(),
+        &hs,
+        NelsonSiegelBondFit::new(),
+        &options,
+    )
+    .unwrap();
+    // Independently check the stationarity condition for the constant zero-rate shift.
+    let mut slope = 0.;
+    for (h, w) in hs.iter().zip(c.weights()) {
+        let p = c.implied_quote(h).unwrap();
+        let t = f64::from(h.latest_payment_date() - a) / 365.;
+        slope -= w * w * t * p * (p - h.quote_value());
+    }
+    assert!(slope.abs() > 1e-5);
+    assert!(!c.converged());
+    assert!(c.ift_parameter_jacobian().is_none());
+    let _g = TapeScope::guard();
+    let active = hs.map(|h| {
+        let q = TapeScope::with_active(|tx| tx.input(h.quote_value()));
+        BondFitHelper::<TapeVar>::new(h.bond(), a, DatedBondPrice::Dirty(q))
+    });
+    let before = TapeScope::with_active(|tx| tx.len());
+    assert!(matches!(
+        FittedBondDiscountCurve::fit_with_options(
+            a,
+            dc,
+            &active,
+            NelsonSiegelBondFit::new(),
+            &options
+        ),
+        Err(FittedBondCurveError::OptimizationFailed(_))
+    ));
+    assert_eq!(TapeScope::with_active(|tx| tx.len()), before);
+}
+
+#[test]
+fn fitted_and_standalone_svensson_preserve_the_supplied_positive_time_scales() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let today = Date::EPOCH;
+    for tau in [1.5, 1e-14] {
+        let decay = J::variable(1., 0) * tau;
+        let standalone = NelsonSiegelSvensson {
+            reference_date: today,
+            beta0: c(0.03),
+            beta1: c(-0.02),
+            beta2: c(0.01),
+            beta3: c(0.),
+            tau1: decay,
+            tau2: c(2.),
+        };
+        let curve = FittedBondDiscountCurve::from_parameters(
+            today,
+            DayCounter::Act365Fixed,
+            today.add_days(3650),
+            SvenssonBondFit::new(),
+            vec![c(0.03), c(-0.02), c(0.01), c(0.), decay, c(2.)],
+        )
+        .unwrap();
+        for (z, f) in [
+            (
+                standalone.zero_rate(c(tau)),
+                standalone.forward_rate(c(tau)),
+            ),
+            (curve.zero_rate(tau), curve.instantaneous_forward(tau)),
+        ] {
+            // At t = tau, the weighted sum of the two spot loadings reduces to 2%.
+            near(z.val, 0.02, 1e-16);
+            near(f.val, 0.03 - 0.01 / std::f64::consts::E, 1e-16);
+            near(z.d1[0], z.val - f.val, 1e-16);
+            near(f.d1[0], -0.02 / std::f64::consts::E, 1e-16);
+        }
+    }
+}
+
+#[test]
+fn large_face_svensson_duration_and_dollar_risk_use_different_units() {
+    let curve = NelsonSiegelSvensson {
+        reference_date: Date::EPOCH,
+        beta0: 0.03,
+        beta1: -0.02,
+        beta2: 0.01,
+        beta3: 0.,
+        tau1: 1.,
+        tau2: 2.,
+    };
+    for amount in [-1e308, 1e308] {
+        let risk = analyze_tuckman_key_rate_durations_and_pca_hedge(&TuckmanKeyRateDurationSpec {
+            nss_curve: curve,
+            cashflow_times: vec![5.],
+            cashflow_amounts: vec![amount],
+            key_rate_tenors: vec![1., 5., 10.],
+            pca_decay_lambda: 0.5,
+            benchmark_hedge_tenors: [1., 5., 10.],
+        });
+        near(risk.dirty_price / amount, curve.discount_factor(5.), 1e-14);
+        near(risk.effective_duration, 5., 1e-14);
+        near(risk.effective_convexity, 25., 1e-13);
+        near(risk.key_rate_durations[1], 5., 1e-14);
+        near(risk.key_rate_convexities[1], 25., 1e-13);
+        near(
+            risk.key_rate_dv01s[1] / amount,
+            0.0005 * curve.discount_factor(5.),
+            1e-16,
+        );
+    }
+}
+
+#[test]
+fn per_100_terms_and_fit_helper_preserve_a_tiny_redemption() {
+    let a = Date::EPOCH;
+    let maturity = a.add_days(365);
+    let cash = f64::from_bits(1);
+    let bond = DatedFixedBond::try_new(
+        a,
+        vec![],
+        vec![ql_instruments::DatedPrincipal {
+            payment_date: maturity,
+            face_repaid: 100.,
+            amount: cash,
+        }],
+    )
+    .unwrap();
+    let helper = BondFitHelper::new(&bond, a, DatedBondPrice::Dirty(100.));
+    let dc = DayCounter::Act365Fixed;
+    let flat = FittedBondDiscountCurve::from_parameters(
+        a,
+        dc.clone(),
+        maturity,
+        SimplePolynomialBondFit::new(1, true),
+        vec![0.],
+    )
+    .unwrap();
+    let terms =
+        DatedBondTerms::try_from_dated_fixed_bond(&bond, a, dc, Compounding::Continuous).unwrap();
+    assert_eq!(flat.implied_quote(&helper).unwrap(), cash);
+    assert_eq!(terms.redemption_per_100(), cash);
+}
+
+#[test]
+fn weighted_fit_and_quote_risk_ignore_common_residual_units() {
+    type J = Dual2<1>;
+    let today = Date::from_ymd(2025, 1, 1).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let cal = null_calendar(today, today.add_days(730));
+    let helpers = [(1, J::variable(97., 0)), (2, J::from_value(86.))].map(|(year, quote)| {
+        let b = make_bullet_bond(&cal, today, year, 0., dc.clone());
+        BondFitHelper::new(&b, today, DatedBondPrice::Dirty(quote))
+    });
+    let prior = -0.05;
+    let method = SimplePolynomialBondFit::new(1, true);
+    for optimizer in [
+        FittedBondOptimizer::LbfgsB,
+        FittedBondOptimizer::LevenbergMarquardt,
+    ] {
+        for (scale, lambda) in [
+            (1e-180, 0.),
+            (1e-60, 0.),
+            (1., 0.),
+            (1e-60, 2000.),
+            (1., 2000.),
+            (1e120, 2000.),
+        ] {
+            let options = BondFitOptions {
+                initial_guess: Some(vec![prior]),
+                weights: Some(vec![scale; 2]),
+                l2_penalty: Some(vec![lambda * scale * scale]),
+                optimizer,
+                ..Default::default()
+            };
+            let fit = FittedBondDiscountCurve::fit_with_options(
+                today,
+                dc.clone(),
+                &helpers,
+                method,
+                &options,
+            )
+            .unwrap();
+            // The one-parameter discount D(t) = 1 + b t has linear normal equations.
+            let expected = (-3100. + lambda * prior) / (50_000. + lambda);
+            let slope = 100. / (50_000. + lambda);
+            let errors = (3. + 100. * expected).powi(2) + (14. + 200. * expected).powi(2);
+            let cost = (errors + lambda * (expected - prior).powi(2)) * scale * scale;
+            assert!(fit.converged());
+            assert_eq!(fit.weights(), &[scale; 2]);
+            near(fit.minimum_cost_value(), cost, cost * 1e-12);
+            near(fit.rmse(), (errors / 2.).sqrt(), 1e-13);
+            let p = fit.parameters()[0];
+            near(p.val, expected, 1e-13);
+            near(p.d1[0], slope, 1e-14);
+            near(p.d2[0][0], 0., 1e-14);
+            let jac = fit.ift_parameter_jacobian().unwrap();
+            near(jac[(0, 0)], slope, 1e-14);
+            near(jac[(0, 1)], 2. * slope, 1e-14);
+        }
+    }
+}
+
+#[test]
+fn bound_quote_risk_follows_the_direction_of_the_gradient() {
+    type D = Dual<1>;
+    let today = Date::from_ymd(2025, 1, 1).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let cal = null_calendar(today, today.add_days(365));
+    let b = make_bullet_bond(&cal, today, 1, 0., dc.clone());
+    let method = SimplePolynomialBondFit::new(1, true);
+    let options = BondFitOptions {
+        initial_guess: Some(vec![0.]),
+        lower_bounds: Some(vec![-0.1]),
+        upper_bounds: Some(vec![0.]),
+        ..Default::default()
+    };
+    for (q, w, slope) in [
+        (105., 1e-6, 0.),
+        (100. + 1e-12, 1., 0.),
+        (100. - 1e-9, 1., 0.01),
+    ] {
+        let helper = BondFitHelper::new(&b, today, DatedBondPrice::Dirty(D::variable(q, 0)))
+            .with_weight(w)
+            .unwrap();
+        let fit = FittedBondDiscountCurve::fit_with_options(
+            today,
+            dc.clone(),
+            &[helper],
+            method,
+            &options,
+        )
+        .unwrap();
+        near(fit.parameters()[0].val, ((q - 100.) / 100.).min(0.), 1e-13);
+        near(fit.parameters()[0].d[0], slope, 1e-14);
+        near(fit.ift_parameter_jacobian().unwrap()[(0, 0)], slope, 1e-14);
+    }
+}
+
+#[test]
+fn optimizer_bounds_preserve_the_decay_domain_of_direct_parameters() {
+    let a = Date::from_ymd(2025, 1, 1).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let maturity = a.add_days(365);
+    let b = make_bullet_bond(&null_calendar(a, maturity), a, 1, 0., dc.clone());
+    let h = BondFitHelper::new(&b, a, DatedBondPrice::Dirty(97.));
+    for (family, x, invalid) in [
+        (
+            BondFitFamily::from(NelsonSiegelBondFit::new()),
+            vec![0.03, 0., 0., -1.],
+            Some(3),
+        ),
+        (
+            SvenssonBondFit::new().into(),
+            vec![0.03, 0., 0., 0., 1., 0.],
+            Some(5),
+        ),
+        (
+            ExponentialSplinesBondFit::new(true, 1, None).into(),
+            vec![0.],
+            Some(0),
+        ),
+        (
+            NelsonSiegelBondFit::new().into(),
+            vec![0.03, 0., 0., f64::from_bits(1)],
+            None,
+        ),
+        (
+            SvenssonBondFit::quantlib_kappa().into(),
+            vec![0.03, 0., 0., 0., 0., 0.],
+            None,
+        ),
+    ] {
+        let direct = FittedBondDiscountCurve::from_parameters(
+            a,
+            dc.clone(),
+            maturity,
+            family.clone(),
+            x.clone(),
+        );
+        let opt = BondFitOptions {
+            initial_guess: Some(x.clone()),
+            lower_bounds: Some(x.clone()),
+            upper_bounds: Some(x.clone()),
+            ..Default::default()
+        };
+        let fit = FittedBondDiscountCurve::fit_with_options(
+            a,
+            dc.clone(),
+            std::slice::from_ref(&h),
+            family,
+            &opt,
+        );
+        if let Some(index) = invalid {
+            assert!(matches!(
+                direct,
+                Err(FittedBondCurveError::InvalidMethod(_))
+            ));
+            assert_eq!(
+                fit.unwrap_err(),
+                FittedBondCurveError::InvalidBounds { index }
+            );
+        } else {
+            assert_eq!(fit.unwrap().parameters(), direct.unwrap().parameters());
+        }
+    }
 }

@@ -77,7 +77,7 @@ impl CmsBidAskSpread {
     }
 
     pub fn mid(self) -> f64 {
-        0.5 * (self.bid + self.ask)
+        self.bid.midpoint(self.ask)
     }
 }
 
@@ -87,7 +87,8 @@ pub struct CmsCapFloorQuote {
     pub length_index: usize,
     pub swap_index_col: usize,
     pub strikes: DatedCapFloorStrike<f64>,
-    /// Market NPV per `cms_leg_convention.notional` of the naked CMS cap/floor/collar leg.
+    /// Market NPV on the CMS leg notional. A naked collar is long the cap
+    /// and short the floor, so its price may be negative.
     pub market_price: f64,
     pub weight: f64,
 }
@@ -167,7 +168,7 @@ impl CmsMarketPricer {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct ResolvedCmsCouponSpec {
     start: Date,
     end: Date,
@@ -189,7 +190,6 @@ pub struct DatedCmsMarket {
     cap_floor_quotes: Vec<CmsCapFloorQuote>,
     spot_float_legs: Vec<Vec<IborCoupon>>,
     spot_cms_specs: Vec<Vec<Vec<ResolvedCmsCouponSpec>>>,
-    fwd_cms_specs: Vec<Vec<Vec<ResolvedCmsCouponSpec>>>,
     nested_fwd_legs: Vec<Vec<bool>>,
 }
 
@@ -217,28 +217,52 @@ pub struct CmsMarketSheet {
     pub cap_floor_errors: Vec<f64>,
 }
 
+fn valid_matrix(rows: &[Vec<f64>], lengths: usize, tenors: usize) -> bool {
+    lengths != 0
+        && tenors != 0
+        && rows.len() == lengths
+        && rows
+            .iter()
+            .all(|r| r.len() == tenors && r.iter().all(|x| x.is_finite()))
+}
+
+fn check_weights(
+    weights: &[Vec<f64>],
+    lengths: usize,
+    tenors: usize,
+) -> Result<(), CmsMarketError> {
+    (valid_matrix(weights, lengths, tenors) && weights.iter().flatten().all(|&x| x >= 0.))
+        .then_some(())
+        .ok_or(CmsMarketError::InvalidMarket)
+}
+
+fn implied_spot<T: Real>(npv: T, bps: T, mid: f64) -> T {
+    -(npv + bps * mid / 1e-4)
+}
+
 impl CmsMarketSheet {
-    fn check_weights(&self, weights: &[Vec<f64>]) -> Result<(), CmsMarketError> {
-        if weights.len() != self.n_lengths
-            || weights
-                .iter()
-                .any(|r| r.len() != self.n_tenors || r.iter().any(|&w| !w.is_finite() || w < 0.))
-        {
+    fn check_rows(&self, err: &[Vec<f64>], weights: &[Vec<f64>]) -> Result<(), CmsMarketError> {
+        if !valid_matrix(err, self.n_lengths, self.n_tenors) {
             return Err(CmsMarketError::InvalidMarket);
         }
-        Ok(())
+        check_weights(weights, self.n_lengths, self.n_tenors)
     }
 
     fn weighted_rms(&self, err: &[Vec<f64>], weights: &[Vec<f64>]) -> Result<f64, CmsMarketError> {
-        self.check_weights(weights)?;
-        let mut sum = 0.;
-        for i in 0..self.n_lengths {
-            for j in 0..self.n_tenors {
-                let e = err[i][j];
-                sum = (weights[i][j] * e).mul_add(e, sum);
-            }
-        }
-        Ok((sum / (self.n_lengths * self.n_tenors) as f64).sqrt())
+        self.check_rows(err, weights)?;
+        let rows = || weights.iter().flatten().zip(err.iter().flatten());
+        let sum = rows().fold(0., |sum, (&w, &e)| (w * e).mul_add(e, sum));
+        let n = (self.n_lengths * self.n_tenors) as f64;
+        let rms = if (sum / n).is_normal() {
+            (sum / n).sqrt()
+        } else {
+            // Scale before squaring when the unscaled sum leaves normal range.
+            let scale = n.sqrt();
+            rows().fold(0.0_f64, |norm, (&w, &e)| norm.hypot((w.sqrt() / scale) * e))
+        };
+        rms.is_finite()
+            .then_some(rms)
+            .ok_or(CmsMarketError::InvalidMarket)
     }
 
     fn weighted_vec(
@@ -246,14 +270,18 @@ impl CmsMarketSheet {
         err: &[Vec<f64>],
         weights: &[Vec<f64>],
     ) -> Result<Vec<f64>, CmsMarketError> {
-        self.check_weights(weights)?;
-        let mut out = Vec::with_capacity(self.n_lengths * self.n_tenors);
-        for i in 0..self.n_lengths {
-            for j in 0..self.n_tenors {
-                out.push(weights[i][j].sqrt() * err[i][j]);
-            }
-        }
-        Ok(out)
+        self.check_rows(err, weights)?;
+        weights
+            .iter()
+            .flatten()
+            .zip(err.iter().flatten())
+            .map(|(&w, &e)| {
+                let v = w.sqrt() * e;
+                v.is_finite()
+                    .then_some(v)
+                    .ok_or(CmsMarketError::InvalidMarket)
+            })
+            .collect()
     }
 
     pub fn weighted_spread_error(&self, weights: &[Vec<f64>]) -> Result<f64, CmsMarketError> {
@@ -350,6 +378,9 @@ impl DatedCmsMarket {
         {
             return Err(CmsMarketError::InvalidMarket);
         }
+        for quote in spread_quotes.iter().flatten() {
+            CmsBidAskSpread::new(quote.bid, quote.ask)?;
+        }
         let cms_months = period_months(convention.cms_tenor)?;
         let cms_tenor = Period::Months(cms_months);
         let lag = i32::try_from(convention.payment_lag_days)
@@ -366,17 +397,11 @@ impl DatedCmsMarket {
         let swap_tenors: Vec<Period> = swap_indices.iter().map(|ix| ix.tenor()).collect();
 
         for (q_idx, q) in cap_floor_quotes.iter().enumerate() {
-            let valid_strike = match q.strikes {
-                DatedCapFloorStrike::Cap(k) | DatedCapFloorStrike::Floor(k) => k.is_finite(),
-                DatedCapFloorStrike::Collar { cap, floor } => {
-                    cap.is_finite() && floor.is_finite() && floor <= cap
-                }
-            };
             if q.length_index >= n_len
                 || q.swap_index_col >= n_idx
-                || !valid_strike
+                || !CmsPayoff::Naked(q.strikes).valid()
                 || !q.market_price.is_finite()
-                || q.market_price < 0.
+                || (q.market_price < 0. && !matches!(q.strikes, DatedCapFloorStrike::Collar { .. }))
                 || !q.weight.is_finite()
                 || q.weight < 0.
             {
@@ -389,9 +414,12 @@ impl DatedCmsMarket {
         let adj_ref = float_cal.try_adjust(as_of, BusinessDayConvention::Following)?;
         let spot_date = ibor_index.value_date(adj_ref)?;
 
+        let ends = length_months
+            .into_iter()
+            .map(|m| spot_date.try_add_period(Period::Months(m), false))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut spot_float_legs = Vec::with_capacity(n_len);
-        for &m in &length_months {
-            let end_date = spot_date.add_months(m, false);
+        for &end_date in &ends {
             let sched =
                 ScheduleBuilder::new(spot_date, end_date, ibor_index.tenor(), float_cal.clone())
                     .convention(float_bdc)
@@ -440,39 +468,26 @@ impl DatedCmsMarket {
             Ok::<_, CmsMarketError>(specs)
         };
 
-        let mut spot_cms_specs = vec![Vec::with_capacity(n_idx); n_len];
-        let mut fwd_cms_specs = vec![Vec::with_capacity(n_idx); n_len];
+        let mut spot_cms_specs: Vec<Vec<Vec<ResolvedCmsCouponSpec>>> =
+            (0..n_len).map(|_| Vec::with_capacity(n_idx)).collect();
         let mut nested_fwd_legs = vec![vec![false; n_idx]; n_len];
 
         for (j, swap_ix) in swap_indices.iter().enumerate() {
             let cms_cal = Arc::new(swap_ix.fixing_calendar().clone());
-            let mut concat: Vec<ResolvedCmsCouponSpec> = Vec::new();
-            let mut all_nested = true;
-            for (i, &m) in length_months.iter().enumerate() {
-                let fwd_start = if i == 0 {
-                    spot_date
-                } else {
-                    spot_date.add_months(length_months[i - 1], false)
-                };
-                let end_d = spot_date.add_months(m, false);
+            let mut nested = true;
+            for (i, &end_d) in ends.iter().enumerate() {
                 let spot_s = build_cms_specs(spot_date, end_d, cms_cal.clone())?;
-                let fwd_s = build_cms_specs(fwd_start, end_d, cms_cal.clone())?;
-                concat.extend(fwd_s.iter().cloned());
-                let matches = concat.len() == spot_s.len()
-                    && concat.iter().zip(&spot_s).all(|(a, b)| {
-                        a.start == b.start
-                            && a.end == b.end
-                            && a.payment == b.payment
-                            && a.reference_period == b.reference_period
-                    });
-                all_nested = all_nested && matches;
-                nested_fwd_legs[i][j] = all_nested;
+                if i > 0 && nested {
+                    let prior = &spot_cms_specs[i - 1][j];
+                    let fwd = build_cms_specs(ends[i - 1], end_d, cms_cal.clone())?;
+                    nested = spot_s.strip_prefix(prior.as_slice()) == Some(fwd.as_slice());
+                }
+                nested_fwd_legs[i][j] = nested;
                 // Validate coupon construction upfront.
                 for spec in &spot_s {
                     let _ = Self::make_coupon::<f64>(swap_ix, &convention, spec, CmsPayoff::Plain)?;
                 }
                 spot_cms_specs[i].push(spot_s);
-                fwd_cms_specs[i].push(fwd_s);
             }
         }
 
@@ -488,7 +503,6 @@ impl DatedCmsMarket {
             cap_floor_quotes,
             spot_float_legs,
             spot_cms_specs,
-            fwd_cms_specs,
             nested_fwd_legs,
         })
     }
@@ -621,7 +635,10 @@ impl DatedCmsMarket {
             };
             total += val.npv;
         }
-        Ok(total)
+        total
+            .all_lanes_finite()
+            .then_some(total)
+            .ok_or(CmsMarketError::InvalidMarket)
     }
 
     /// Evaluate generic `T: Real` model spreads, spot/forward CMS leg PVs, and CMS cap/floor PVs.
@@ -652,13 +669,19 @@ impl DatedCmsMarket {
         }
         let dref = discount.reference_date();
         let disc = CashflowDiscount::new(discount, discount_clock, dref)?;
-        let dates = SwapValuationDates::at(self.as_of.max(dref));
+        let dates = SwapValuationDates {
+            settlement: self.as_of.max(dref),
+            ..SwapValuationDates::at(dref)
+        };
 
         let mut float_stats = Vec::with_capacity(n_len);
         for leg in &self.spot_float_legs {
             let mut npv = T::zero();
             let mut bps = T::zero();
             for c in leg {
+                if !dates.entitled(c.payment_date()) {
+                    continue;
+                }
                 let df = disc.at(c.payment_date())?;
                 let rate = c.value(ibor_market, 1., T::one(), T::zero())?.rate;
                 let accrual_notional = c.accrual_fraction() * self.convention.notional;
@@ -678,49 +701,42 @@ impl DatedCmsMarket {
         for j in 0..n_idx {
             let mut prev_spot = T::zero();
             for i in 0..n_len {
-                if self.nested_fwd_legs[i][j] {
-                    let fwd_unsigned = Self::price_cms_leg(
-                        &self.swap_indices[j],
-                        &swap_markets[j],
-                        discount,
-                        discount_clock,
-                        dates,
-                        &self.convention,
-                        &self.fwd_cms_specs[i][j],
-                        CmsPayoff::Plain,
-                        pricer,
-                        mean_reversion,
-                        j,
-                        &mut lookup,
-                    )?;
-                    let fwd_signed = -fwd_unsigned;
-                    let spot_signed = prev_spot + fwd_signed;
-                    prev_spot = spot_signed;
-                    mdl_fwd[i][j] = fwd_signed;
-                    mdl_spot[i][j] = spot_signed;
+                // A nested spot leg already contains the preceding leg verbatim.
+                // Its suffix is the forward leg. Stubs require a spot repricing.
+                let nested = self.nested_fwd_legs[i][j];
+                let begin = if nested && i > 0 {
+                    self.spot_cms_specs[i - 1][j].len()
                 } else {
-                    let spot_unsigned = Self::price_cms_leg(
-                        &self.swap_indices[j],
-                        &swap_markets[j],
-                        discount,
-                        discount_clock,
-                        dates,
-                        &self.convention,
-                        &self.spot_cms_specs[i][j],
-                        CmsPayoff::Plain,
-                        pricer,
-                        mean_reversion,
-                        j,
-                        &mut lookup,
-                    )?;
-                    let spot_signed = -spot_unsigned;
-                    mdl_fwd[i][j] = spot_signed - prev_spot;
-                    prev_spot = spot_signed;
-                    mdl_spot[i][j] = spot_signed;
-                }
+                    0
+                };
+                let signed = -Self::price_cms_leg(
+                    &self.swap_indices[j],
+                    &swap_markets[j],
+                    discount,
+                    discount_clock,
+                    dates,
+                    &self.convention,
+                    &self.spot_cms_specs[i][j][begin..],
+                    CmsPayoff::Plain,
+                    pricer,
+                    mean_reversion,
+                    j,
+                    &mut lookup,
+                )?;
+                let (spot, forward) = if nested {
+                    (prev_spot + signed, signed)
+                } else {
+                    (signed, signed - prev_spot)
+                };
                 let (flt_npv, flt_bps) = float_stats[i];
-                let swap_npv = flt_npv + mdl_spot[i][j];
-                mdl_spread[i][j] = -(swap_npv / flt_bps) * 1e-4;
+                let spread = -((flt_npv + spot) / flt_bps) * 1e-4;
+                if ![spot, forward, spread].iter().all(Real::all_lanes_finite) {
+                    return Err(CmsMarketError::InvalidMarket);
+                }
+                mdl_spot[i][j] = spot;
+                mdl_fwd[i][j] = forward;
+                mdl_spread[i][j] = spread;
+                prev_spot = spot;
             }
         }
 
@@ -754,7 +770,9 @@ impl DatedCmsMarket {
         Ok((float_stats, mdl_spread, mdl_spot, mdl_fwd, cap_floor_pvs))
     }
 
-    /// Evaluate the full CMS market quote sheet (`f64`).
+    /// Evaluate the full CMS market quote sheet. Both legs report NPVs at
+    /// the discount reference date. Settlement excludes payments on or before
+    /// the later of that date and the market valuation date.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate<Fi: YieldTermStructure<f64> + ?Sized, D: YieldTermStructure<f64> + ?Sized>(
         &self,
@@ -801,7 +819,7 @@ impl DatedCmsMarket {
                 mkt_spreads[i][j] = mid;
                 err_spreads[i][j] = mdl_spreads[i][j] - mid;
 
-                let mkt_spot = -(spot_float_leg_npv[i] + spot_float_leg_bps[i] * mid / 1e-4);
+                let mkt_spot = implied_spot(spot_float_leg_npv[i], spot_float_leg_bps[i], mid);
                 let mkt_fwd = mkt_spot - mkt_prev;
                 mkt_prev = mkt_spot;
 
@@ -810,6 +828,16 @@ impl DatedCmsMarket {
 
                 mkt_fwd_cms_leg_npv[i][j] = mkt_fwd;
                 err_fwd_cms_leg_npv[i][j] = mdl_fwd_cms_leg_npv[i][j] - mkt_fwd;
+                if ![
+                    err_spreads[i][j],
+                    err_spot_cms_leg_npv[i][j],
+                    err_fwd_cms_leg_npv[i][j],
+                ]
+                .iter()
+                .all(|x| x.is_finite())
+                {
+                    return Err(CmsMarketError::InvalidMarket);
+                }
             }
         }
 
@@ -823,6 +851,10 @@ impl DatedCmsMarket {
             .zip(&cap_floor_mkt_prices)
             .map(|(m, mkt)| m - mkt)
             .collect();
+
+        if !cap_floor_errors.iter().all(|v| v.is_finite()) {
+            return Err(CmsMarketError::InvalidMarket);
+        }
 
         Ok(CmsMarketSheet {
             n_lengths,

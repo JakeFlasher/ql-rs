@@ -392,13 +392,19 @@ pub(crate) fn adequacy(
         .times(&q(shares.into()))?
         .times(&c.maintenance.haircut)?;
     if c.maintenance.include_cash {
-        value = value.plus(&q(s.cash[&c.roles.trust_account]))?;
+        let cash = *s
+            .cash
+            .get(&c.roles.trust_account)
+            .ok_or_else(|| invalid("missing EB trust account"))?;
+        value = value.plus(&q(cash))?;
     }
     let required = c.maintenance.target.times(&debt(s)?)?;
     let need = c.tranches.iter().try_fold(0u64, |sum, t| {
         // One resolved aggregate election per tranche. Reservations remain in this total.
         let units = v11_sum(
-            s.debts[&t.tranche_id]
+            s.debts
+                .get(&t.tranche_id)
+                .ok_or_else(|| invalid("missing EB tranche"))?
                 .holdings
                 .values()
                 .map(|u| u128::from(*u)),
@@ -406,7 +412,9 @@ pub(crate) fn adequacy(
         let count = u64::try_from(
             div(
                 &t.principal_per_unit_fen.times(&q(units))?,
-                &s.strikes[&t.tranche_id],
+                s.strikes
+                    .get(&t.tranche_id)
+                    .ok_or_else(|| invalid("missing EB strike"))?,
             )?
             .floor()?,
         )
@@ -511,7 +519,9 @@ fn opening_books(c: &EbTrustConfigV13) -> Result<OpeningBooks, CbPricingError> {
             || t.principal_per_unit_fen.checked()?.numerator == 0
             || t.put_from > t.put_through
             || t.put_per_unit_fen == 0
-            || t.holdings.keys().any(|a| !c.opening_cash.contains_key(a))
+            || t.holdings
+                .keys()
+                .any(|a| a == &c.roles.trust_account || !c.opening_cash.contains_key(a))
         {
             return Err(invalid("invalid EB exchange/holder terms"));
         }
@@ -565,7 +575,8 @@ fn opening_books(c: &EbTrustConfigV13) -> Result<OpeningBooks, CbPricingError> {
         return Err(invalid("segregated trust cash must have its own account"));
     }
     for f in &c.facilities {
-        if !c.opening_cash.contains_key(&f.borrower)
+        if f.lender == c.roles.trust_account
+            || !c.opening_cash.contains_key(&f.borrower)
             || !c.opening_cash.contains_key(&f.lender)
             || f.repayment_fen < f.advance_fen
             || f.repayment_at < f.funding_at
@@ -574,13 +585,155 @@ fn opening_books(c: &EbTrustConfigV13) -> Result<OpeningBooks, CbPricingError> {
         }
     }
     for t in &c.trades {
-        if !c.opening_cash.contains_key(&t.buyer) || t.total_fen == 0 {
+        if t.buyer == c.roles.trust_account
+            || !c.opening_cash.contains_key(&t.buyer)
+            || t.total_fen == 0
+            || eb10_count(&t.property)? == 0
+        {
             return Err(invalid("unknown funded EB buyer"));
         }
         eb10_disjoint(&t.property)?;
     }
     Ok((debts, strikes))
 }
+fn election_window(
+    t: &EbTrustTrancheV13,
+    kind: EbTrustElectionKindV13,
+) -> std::ops::RangeInclusive<Date> {
+    if kind == EbTrustElectionKindV13::Put {
+        t.put_from..=t.put_through
+    } else {
+        t.exchange_from..=t.exchange_through
+    }
+}
+
+// CSDC 2025, arts. 29–33. The issue terms set the cash tail. The
+// checkpoint must preserve both whole shares and that residual cash.
+fn entitlement(
+    t: &EbTrustTrancheV13,
+    e: &EbTrustElectionV13,
+) -> Result<(u64, Fen), CbPricingError> {
+    if e.kind == EbTrustElectionKindV13::Put {
+        return Ok((0, v11_mul(t.put_per_unit_fen, e.units.into())?));
+    }
+    let principal = e.frozen_principal_fen.times(&q(e.units.into()))?;
+    let shares = u64::try_from(div(&principal, &e.frozen_strike_fen)?.floor()?)
+        .map_err(|_| v11_numeric())?;
+    let tail = principal.minus(&e.frozen_strike_fen.times(&q(shares.into()))?)?;
+    if tail.denominator != 1 {
+        return Err(v11_tail(
+            "sub-fen exchange tail requires explicit settlement convention",
+        ));
+    }
+    Ok((shares, tail.numerator))
+}
+
+// Physical splits preserve the opening lot's sale restrictions and
+// residual interest. Every change of title has a matching settlement.
+fn validate_title(c: &EbTrustConfigV13, s: &EbTrustStateV13) -> Result<(), CbPricingError> {
+    use EbTrustPropertyDomainV13::*;
+    for lot in &s.lots {
+        let original = c
+            .opening_lots
+            .iter()
+            .find(|x| eb10_inside(&lot.property, &x.property))
+            .ok_or_else(|| invalid("EB title crosses opening lots"))?;
+        if lot.eligible != original.eligible
+            || lot.sale_from != original.sale_from
+            || lot.residual_owner != original.residual_owner
+            || !s.cash.contains_key(&lot.registered_owner)
+            || !s.cash.contains_key(&lot.residual_owner)
+        {
+            return Err(invalid("inconsistent EB lot terms or account"));
+        }
+        let unchanged = lot.domain == original.domain
+            && lot.registered_owner == original.registered_owner
+            && lot.registered_at == original.registered_at
+            && lot.security_id == original.security_id
+            && lot.perfected_at == original.perfected_at;
+        let at = &lot.registered_at;
+        if !unchanged
+            && (at < &original.registered_at
+                || s.last_at.as_ref().is_none_or(|last| last < at)
+                || !matches!(original.domain, SponsorOwn | SegregatedTrust(_)))
+        {
+            return Err(invalid("inconsistent EB transfer time or source"));
+        }
+        let clear = lot.perfected_at.is_none() && lot.security_id.is_none();
+        let valid = match &lot.domain {
+            SegregatedTrust(id) => {
+                id == &c.trust_id
+                    && lot.registered_owner == c.roles.trustee
+                    && lot.security_id.as_ref() == Some(id)
+                    && lot
+                        .perfected_at
+                        .as_ref()
+                        .is_some_and(|p| s.last_at.as_ref().is_none_or(|last| p <= last))
+                    && (unchanged
+                        || (original.domain == SponsorOwn
+                            && original.registered_owner == c.roles.sponsor
+                            && c.maintenance.permit_shares
+                            && lot.eligible
+                            && lot.perfected_at.as_ref() == Some(at)
+                            && c.share_topups.values().any(|(scope, when)| {
+                                when == at && scope.iter().any(|p| eb10_inside(&lot.property, p))
+                            })))
+            }
+            SponsorOwn => unchanged || s.closed && lot.registered_owner == c.roles.sponsor && clear,
+            HolderDelivered(holder) => {
+                &lot.registered_owner == holder
+                    && (unchanged
+                        || clear
+                            && s.elections.iter().any(|e| {
+                                e.status == EbTrustElectionStatusV13::Delivered
+                                    && e.kind == EbTrustElectionKindV13::Exchange
+                                    && &e.holder == holder
+                                    && &e.settle_at == at
+                                    && e.reserved.iter().any(|p| eb10_inside(&lot.property, p))
+                            }))
+            }
+            BuyerDelivered(buyer) => {
+                &lot.registered_owner == buyer
+                    && (unchanged
+                        || clear
+                            && c.trades.iter().any(|trade| {
+                                &trade.buyer == buyer
+                                    && &trade.at == at
+                                    && s.processed.contains(&format!("trade:{}", trade.trade_id))
+                                    && trade.property.iter().any(|p| eb10_inside(&lot.property, p))
+                            }))
+            }
+        };
+        if !valid {
+            return Err(invalid("EB title does not match registered transfer"));
+        }
+    }
+    for id in s
+        .processed
+        .iter()
+        .filter_map(|key| key.strip_prefix("trade:"))
+    {
+        let trade = c
+            .trades
+            .iter()
+            .find(|t| t.trade_id == id)
+            .ok_or_else(|| invalid("unknown completed EB trade"))?;
+        let title = s
+            .lots
+            .iter()
+            .filter(|l| {
+                matches!(&l.domain,BuyerDelivered(a) if a==&trade.buyer)
+                    && l.registered_at == trade.at
+            })
+            .map(|l| l.property.clone())
+            .collect::<Vec<_>>();
+        if !eb10_subtract(&trade.property, &title).is_empty() {
+            return Err(invalid("missing delivered EB sale property"));
+        }
+    }
+    Ok(())
+}
+
 fn validate(c: &EbTrustConfigV13, s: &EbTrustStateV13) -> Result<(), CbPricingError> {
     opening_books(c)?;
     let original = c
@@ -609,11 +762,18 @@ fn validate(c: &EbTrustConfigV13, s: &EbTrustStateV13) -> Result<(), CbPricingEr
     if s.debts.len() != c.tranches.len() || s.strikes.len() != c.tranches.len() {
         return Err(invalid("missing EB debt/strike"));
     }
+    if s.closed
+        && (debt(s)?.numerator != 0
+            || s.lots.iter().any(|l| trust(c, l))
+            || !s.lender_debt_fen.is_empty())
+    {
+        return Err(invalid("closed EB still holds debt or trust title"));
+    }
     inst_unique(s.elections.iter().map(|e| e.election_id.as_str()))?;
+    let mut reserved_units = BTreeMap::new();
     let reserved = s
         .elections
         .iter()
-        .filter(|e| e.status == EbTrustElectionStatusV13::Reserved)
         .flat_map(|e| e.reserved.iter().cloned())
         .collect::<Vec<_>>();
     eb10_disjoint(&reserved)?;
@@ -643,40 +803,64 @@ fn validate(c: &EbTrustConfigV13, s: &EbTrustStateV13) -> Result<(), CbPricingEr
             return Err(invalid("mutated frozen/cancelled EB entitlement"));
         }
         if e.units == 0
+            || !s.cash.contains_key(&e.holder)
+            || e.holder == c.roles.trust_account
+            || !election_window(t, e.kind).contains(&e.elected_at.date)
+            || s.last_at.as_ref().is_none_or(|last| last < &e.elected_at)
+            || e.status == EbTrustElectionStatusV13::Requested
             || e.frozen_principal_fen != t.principal_per_unit_fen
             || e.frozen_strike_fen.checked()?.numerator == 0
             || e.settle_at < e.elected_at
         {
             return Err(invalid("mutated EB election terms"));
         }
-        if matches!(
-            e.status,
-            EbTrustElectionStatusV13::Reserved | EbTrustElectionStatusV13::Delivered
-        ) && e.kind == EbTrustElectionKindV13::Exchange
-        {
-            let principal = e.frozen_principal_fen.times(&q(e.units.into()))?;
-            if e.frozen_strike_fen
-                .times(&q(eb10_count(&e.reserved)?.into()))?
-                .plus(&q(e.cash_fen))?
-                != principal
+        let pending = e.status == EbTrustElectionStatusV13::Reserved;
+        if pending || e.status == EbTrustElectionStatusV13::Delivered {
+            if s.last_at
+                .as_ref()
+                .is_none_or(|at| pending != (at < &e.settle_at))
+                || (eb10_count(&e.reserved)?, e.cash_fen) != entitlement(t, e)?
             {
-                return Err(invalid("exchange title/face/cash reservation mismatch"));
+                return Err(invalid("EB delivery clock/title/cash reservation mismatch"));
             }
-            for p in &e.reserved {
-                let domain = if e.status == EbTrustElectionStatusV13::Reserved {
-                    EbTrustPropertyDomainV13::SegregatedTrust(c.trust_id.clone())
-                } else {
-                    EbTrustPropertyDomainV13::HolderDelivered(e.holder.clone())
-                };
-                let title = s
-                    .lots
-                    .iter()
-                    .filter(|l| l.domain == domain)
-                    .map(|l| l.property.clone())
-                    .collect::<Vec<_>>();
-                if !eb10_subtract(std::slice::from_ref(p), &title).is_empty() {
-                    return Err(invalid("missing reserved/delivered EB title"));
+            if pending {
+                let units = reserved_units
+                    .entry((&e.tranche_id, &e.holder))
+                    .or_insert(0u64);
+                *units = units.checked_add(e.units).ok_or_else(v11_numeric)?;
+                let held = s
+                    .debts
+                    .get(&e.tranche_id)
+                    .and_then(|d| d.holdings.get(&e.holder))
+                    .copied()
+                    .unwrap_or(0);
+                if *units > held {
+                    return Err(invalid("unbacked EB unit reservation"));
                 }
+            }
+            if e.reserved.is_empty() {
+                continue;
+            }
+            let title = s
+                .lots
+                .iter()
+                .filter(|l| {
+                    if pending {
+                        trust(c, l)
+                            && l.eligible
+                            && l.registered_at <= e.elected_at
+                            && l.sale_from <= e.elected_at.date
+                            && l.perfected_at.as_ref().is_some_and(|t| t <= &e.elected_at)
+                    } else {
+                        l.domain == EbTrustPropertyDomainV13::HolderDelivered(e.holder.clone())
+                            && l.registered_owner == e.holder
+                            && l.registered_at == e.settle_at
+                    }
+                })
+                .map(|l| l.property.clone())
+                .collect::<Vec<_>>();
+            if !eb10_subtract(&e.reserved, &title).is_empty() {
+                return Err(invalid("missing reserved/delivered EB title"));
             }
         }
     }
@@ -688,6 +872,9 @@ fn validate(c: &EbTrustConfigV13, s: &EbTrustStateV13) -> Result<(), CbPricingEr
         let active = v11_sum(d.holdings.values().map(|q| u128::from(*q)))?;
         let issued = v11_sum(t.holdings.values().map(|q| u128::from(*q)))?;
         if d.tranche_id != t.tranche_id
+            || d.holdings
+                .keys()
+                .any(|a| a == &c.roles.trust_account || !s.cash.contains_key(a))
             || v11_add(
                 active,
                 v11_add(d.retired_cash.into(), d.retired_exchange.into())?,
@@ -701,18 +888,32 @@ fn validate(c: &EbTrustConfigV13, s: &EbTrustStateV13) -> Result<(), CbPricingEr
         {
             return Err(invalid("EB debt/bond ledger does not close"));
         }
-        let exchanged = v11_sum(
-            s.elections
-                .iter()
-                .filter(|e| {
-                    e.tranche_id == t.tranche_id
-                        && e.kind == EbTrustElectionKindV13::Exchange
-                        && e.status == EbTrustElectionStatusV13::Delivered
-                })
-                .map(|e| u128::from(e.units)),
-        )?;
-        if exchanged != u128::from(d.retired_exchange) {
-            return Err(invalid("altered delivered EB counter"));
+        let delivered = |kind| {
+            v11_sum(
+                s.elections
+                    .iter()
+                    .filter(|e| {
+                        e.tranche_id == t.tranche_id
+                            && e.kind == kind
+                            && e.status == EbTrustElectionStatusV13::Delivered
+                    })
+                    .map(|e| u128::from(e.units)),
+            )
+        };
+        let exchanged = delivered(EbTrustElectionKindV13::Exchange)?;
+        let put = delivered(EbTrustElectionKindV13::Put)?;
+        if exchanged != u128::from(d.retired_exchange)
+            || d.exchange_credit_fen != t.principal_per_unit_fen.times(&q(exchanged))?
+            || put > u128::from(d.retired_cash)
+            || (!s.defaulted
+                && (put != u128::from(d.retired_cash) || d.discharged_fen.numerator != 0))
+            || v11_ratio_cmp(
+                &d.paid_principal_fen,
+                &t.principal_per_unit_fen.times(&q(put))?,
+            )?
+            .is_lt()
+        {
+            return Err(invalid("altered delivered EB counter or claim"));
         }
         let mut strike = t.exchange_price_fen.clone();
         for event in &c.dividends {
@@ -726,40 +927,14 @@ fn validate(c: &EbTrustConfigV13, s: &EbTrustStateV13) -> Result<(), CbPricingEr
             return Err(invalid("unbound EB strike adjustment"));
         }
     }
-    for l in &s.lots {
-        if !s.cash.contains_key(&l.registered_owner) || !s.cash.contains_key(&l.residual_owner) {
-            return Err(invalid("unknown EB title account"));
-        }
-        if trust(c, l) {
-            if l.registered_owner != c.roles.trustee {
-                return Err(invalid(
-                    "segregated trust title must be registered to trustee",
-                ));
-            }
-            let original = c
-                .opening_lots
-                .iter()
-                .find(|x| eb10_inside(&l.property, &x.property) && trust(c, x));
-            let expected = original.and_then(|x| x.perfected_at.as_ref()).or_else(|| {
-                c.share_topups
-                    .values()
-                    .find(|(p, _)| p.iter().any(|x| eb10_inside(&l.property, x)))
-                    .map(|(_, at)| at)
-            });
-            if l.security_id.as_deref() != Some(c.trust_id.as_str())
-                || l.perfected_at.as_ref() != expected
-                || l.perfected_at
-                    .as_ref()
-                    .is_none_or(|at| s.last_at.as_ref().is_some_and(|last| at > last))
-            {
-                return Err(invalid("forged EB trust perfection"));
-            }
-        }
-    }
+    validate_title(c, s)?;
     for f in &c.facilities {
         let funded = s.funded_facilities.contains(&f.facility_id);
         let repaid = s.repaid_facilities.contains(&f.facility_id);
-        if repaid && !funded
+        if funded
+            && (!s.facility_requests.contains(&f.facility_id)
+                || s.last_at.as_ref().is_none_or(|at| at < &f.funding_at))
+            || repaid && (!funded || s.last_at.as_ref().is_none_or(|at| at < &f.repayment_at))
             || s.lender_debt_fen.get(&f.facility_id).copied().unwrap_or(0)
                 != if funded && !repaid {
                     f.repayment_fen
@@ -772,6 +947,9 @@ fn validate(c: &EbTrustConfigV13, s: &EbTrustStateV13) -> Result<(), CbPricingEr
     }
     if s.lender_debt_fen
         .keys()
+        .chain(&s.facility_requests)
+        .chain(&s.funded_facilities)
+        .chain(&s.repaid_facilities)
         .any(|id| !c.facilities.iter().any(|f| &f.facility_id == id))
     {
         return Err(invalid("unknown EB lender debt"));
@@ -782,6 +960,18 @@ fn validate(c: &EbTrustConfigV13, s: &EbTrustStateV13) -> Result<(), CbPricingEr
             .iter()
             .filter(|claim| claim.event_id == event.event_id)
             .collect::<Vec<_>>();
+        for (prefix, at) in [
+            ("record", &event.record_at),
+            ("ex", &event.ex_at),
+            ("pay", &event.pay_at),
+        ] {
+            if s.processed
+                .contains(&format!("{prefix}:{}", event.event_id))
+                != s.last_at.as_ref().is_some_and(|last| last >= at)
+            {
+                return Err(invalid("dividend checkpoint clock mismatch"));
+            }
+        }
         if s.processed.contains(&format!("record:{}", event.event_id)) {
             let source = claims
                 .iter()
@@ -796,9 +986,8 @@ fn validate(c: &EbTrustConfigV13, s: &EbTrustStateV13) -> Result<(), CbPricingEr
         } else if !claims.is_empty() {
             return Err(invalid("dividend claims without record event"));
         }
-        if s.processed.contains(&format!("pay:{}", event.event_id))
-            != (!claims.is_empty() && claims.iter().all(|c| c.paid))
-        {
+        let paid = s.processed.contains(&format!("pay:{}", event.event_id));
+        if claims.iter().any(|c| c.paid != paid) {
             return Err(invalid("dividend payment source checkpoint mismatch"));
         }
     }
@@ -808,16 +997,40 @@ fn validate(c: &EbTrustConfigV13, s: &EbTrustStateV13) -> Result<(), CbPricingEr
             .iter()
             .find(|e| e.event_id == claim.event_id)
             .ok_or_else(|| invalid("unknown dividend claim"))?;
-        if claim.gross_fen != v11_mul(eb10_quantity(&claim.source)?.into(), e.gross_per_share_fen)?
+        let pass = matches!(
+            e.rule,
+            EbGameDividendRule::FullPassThrough | EbGameDividendRule::CumulativeExcess { .. }
+        );
+        if !s.cash.contains_key(&claim.recipient)
+            || claim.recorded_in_trust
+                && (!pass && claim.recipient != c.roles.trust_account
+                    || pass
+                        && !e.record_beneficiaries.is_empty()
+                        && !e
+                            .record_beneficiaries
+                            .iter()
+                            .any(|(p, a)| a == &claim.recipient && eb10_inside(&claim.source, p)))
+            || claim.gross_fen
+                != v11_mul(eb10_quantity(&claim.source)?.into(), e.gross_per_share_fen)?
             || claim.tax_fen != v11_mul(eb10_quantity(&claim.source)?.into(), e.tax_per_share_fen)?
         {
             return Err(invalid("mutated dividend source claim"));
         }
     }
+    inst_unique(s.calls.iter().map(|call| call.call_id.as_str()))?;
     for call in &s.calls {
-        if call.due_at.date
-            != c.calendar
-                .advance_business_days(call.triggered_at.date, c.maintenance.cure_business_days)?
+        let mut due = call.triggered_at.clone();
+        due.date = c
+            .calendar
+            .advance_business_days(call.triggered_at.date, c.maintenance.cure_business_days)?;
+        if call.due_at != due
+            || (call.status == EbTrustCallStatusV13::Cured) != call.cured_at.is_some()
+            || s.last_at.as_ref().is_none_or(|at| {
+                at < &call.triggered_at
+                    || call.cured_at.as_ref().is_some_and(|c| c > at)
+                    || (call.status == EbTrustCallStatusV13::Open && at > &due)
+                    || (call.status == EbTrustCallStatusV13::Defaulted && at <= &due)
+            })
             || call
                 .cured_at
                 .as_ref()
@@ -1059,6 +1272,13 @@ fn enter(
     {
         return Err(invalid("EB clock/capability"));
     }
+    if input
+        .elections
+        .iter()
+        .any(|e| e.status == EbTrustElectionStatusV13::Reserved && e.settle_at < n.at)
+    {
+        return Err(v11_tail("skipped atomic EB delivery"));
+    }
     n.mark_fen.checked()?;
     let mut s = input.clone();
     let physical = s
@@ -1198,6 +1418,7 @@ fn act(
                 || !n.securities_open
                 || at != &n.at
                 || !c.maintenance.permit_shares
+                || eb10_count(p)? == 0
                 || s.calls
                     .iter()
                     .any(|x| x.status == EbTrustCallStatusV13::Defaulted)
@@ -1205,6 +1426,8 @@ fn act(
                     blocked(s, p)
                         || !s.lots.iter().any(|l| {
                             l.domain == EbTrustPropertyDomainV13::SponsorOwn
+                                && l.registered_owner == c.roles.sponsor
+                                && l.registered_at <= n.at
                                 && l.eligible
                                 && eb10_inside(p, &l.property)
                         })
@@ -1315,12 +1538,7 @@ fn act(
             {
                 return Err(inst_action("unavailable EB election"));
             }
-            let (from, through) = if *kind == EbTrustElectionKindV13::Put {
-                (t.put_from, t.put_through)
-            } else {
-                (t.exchange_from, t.exchange_through)
-            };
-            if n.at.date < from || n.at.date > through {
+            if !election_window(t, *kind).contains(&n.at.date) {
                 return Err(inst_action("EB election window closed"));
             }
             s.elections.push(EbTrustElectionV13 {
@@ -1367,6 +1585,7 @@ fn act(
                 .get(tranche_id)
                 .is_none_or(|d| d.holdings.get(a).copied().unwrap_or(0) == 0)
                 || !s.cash.contains_key(to)
+                || to == &c.roles.trust_account
                 || !n.securities_open
                 || s.defaulted
             {
@@ -1508,17 +1727,8 @@ fn settle(
                     .filter(|e| e.status == EbTrustElectionStatusV13::Reserved)
                     .map(|e| e.cash_fen),
             )?;
-            let due = if e.kind == EbTrustElectionKindV13::Put {
-                v11_mul(tranche(c, &e.tranche_id)?.put_per_unit_fen, e.units.into())?
-            } else {
-                let shares = u64::try_from(div(&principal, &e.frozen_strike_fen)?.floor()?)
-                    .map_err(|_| v11_numeric())?;
-                let tail = principal.minus(&e.frozen_strike_fen.times(&q(shares.into()))?)?;
-                if tail.denominator != 1 {
-                    return Err(v11_tail(
-                        "sub-fen exchange tail requires explicit settlement convention",
-                    ));
-                }
+            let (shares, due) = entitlement(tranche(c, &e.tranche_id)?, &e)?;
+            if shares != 0 {
                 let reserved = s
                     .elections
                     .iter()
@@ -1531,8 +1741,7 @@ fn settle(
                     continue;
                 }
                 s.elections[i].reserved = eb10_take(&free, shares)?;
-                tail.numerator
-            };
+            }
             if e.kind == EbTrustElectionKindV13::Put
                 && s.cash[&c.roles.trust_account] < v11_add(due, reserved_cash)?
             {
@@ -1655,78 +1864,46 @@ fn default_close(
         .as_deref()
         .ok_or_else(|| v11_tail("EB default requires funded disposition and resolved discharge"))?;
     trade(c, s, n, id)?;
-    // Reuse the original exact same-rank allocation, with one linked claim per holder/tranche.
-    let domain = PropertyDomainV11::EbTrust(c.trust_id.clone());
-    let mut book = ReorgStateV11 {
-        last_processed: None,
-        phase: ReorgPhaseV11::Execution,
-        domain_cash_fen: BTreeMap::from([(domain.clone(), s.cash[&c.roles.trust_account])]),
-        actor_cash_fen: c.opening_cash.keys().cloned().map(|a| (a, 0)).collect(),
-        claims: vec![],
-        asset_realized: BTreeSet::new(),
-        selected_plan_id: None,
-        ballots: vec![],
-        voting_claims_fen: BTreeMap::new(),
-        investment_escrow_fen: BTreeMap::new(),
-        confirmed_plan_id: None,
-        issued_equity_units: BTreeMap::new(),
-        extinguished_fen_by_claim: BTreeMap::new(),
-    };
+    // Keep the original label order for ties. Distinct (tranche, holder)
+    // pairs remain distinct even if either name contains a colon.
+    let mut demands = BTreeMap::new();
     for t in &c.tranches {
-        for (a, u) in s.debts[&t.tranche_id]
-            .holdings
-            .iter()
-            .filter(|(_, u)| **u > 0)
-        {
-            let due = t.principal_per_unit_fen.times(&q((*u).into()))?;
+        for (actor, units) in &s.debts[&t.tranche_id].holdings {
+            let due = t.principal_per_unit_fen.times(&q((*units).into()))?;
             if due.denominator != 1 {
                 return Err(v11_tail("fractional default principal"));
             }
-            book.claims.push(ReorgClaimV11 {
-                claim_id: format!("{}:{}", t.tranche_id, a.0),
-                creditor: a.clone(),
-                debtor_id: c.trust_id.clone(),
-                class: ReorgClassV11::Ordinary,
-                admitted_fen: due.numerator,
-                collateral_asset_ids: vec![],
-                prior_recovered_fen: 0,
-                deficiency_to_ordinary: false,
-                voting_eligible: false,
-            });
+            let label = format!("{}:{}", t.tranche_id, actor.0);
+            demands.insert((label, t.tranche_id.clone(), actor.clone()), due);
         }
     }
-    if v11_sum(book.claims.iter().map(|c| c.admitted_fen))? > s.cash[&c.roles.trust_account]
+    let budget = s.cash[&c.roles.trust_account];
+    if v11_sum(demands.values().map(|d| d.numerator))? > budget
         && c.default_discharge_authority
             .as_ref()
-            .is_none_or(|a| a.is_empty())
+            .is_none_or(String::is_empty)
     {
         return Err(v11_tail(
             "default deficiency lacks resolved discharge authority",
         ));
     }
-    let ids = book
-        .claims
-        .iter()
-        .map(|x| x.claim_id.clone())
-        .collect::<Vec<_>>();
-    let mut paid = BTreeMap::new();
-    reorg_allocate(&mut book, &domain, &ids, Fen::MAX, &mut paid)?;
-    for t in &c.tranches {
-        let holdings = s.debts[&t.tranche_id].holdings.clone();
-        for (a, u) in holdings {
-            let amount = paid
-                .get(&format!("{}:{}", t.tranche_id, a.0))
-                .copied()
-                .unwrap_or(0);
-            cash(s, &c.roles.trust_account, &a, amount)?;
-            let d = s.debts.get_mut(&t.tranche_id).expect("tranche");
-            let principal = t.principal_per_unit_fen.times(&q(u.into()))?;
-            d.retired_cash = d.retired_cash.checked_add(u).ok_or_else(v11_numeric)?;
-            d.paid_principal_fen = d.paid_principal_fen.plus(&q(amount))?;
-            d.discharged_fen = d.discharged_fen.plus(&principal.minus(&q(amount))?)?;
-            d.remaining_fen = d.remaining_fen.minus(&principal)?;
-            d.holdings.remove(&a);
-        }
+    let (paid, _) = insolvency_waterfalls::apportion_rank(budget, &demands, true)?;
+    for (key, amount) in paid {
+        let (_, id, actor) = &key;
+        cash(s, &c.roles.trust_account, actor, amount)?;
+        let d = s
+            .debts
+            .get_mut(id)
+            .ok_or_else(|| invalid("missing EB tranche"))?;
+        let units = d
+            .holdings
+            .remove(actor)
+            .ok_or_else(|| invalid("missing EB holder"))?;
+        let principal = &demands[&key];
+        d.retired_cash = d.retired_cash.checked_add(units).ok_or_else(v11_numeric)?;
+        d.paid_principal_fen = d.paid_principal_fen.plus(&q(amount))?;
+        d.discharged_fen = d.discharged_fen.plus(&principal.minus(&q(amount))?)?;
+        d.remaining_fen = d.remaining_fen.minus(principal)?;
     }
     Ok(())
 }
@@ -1950,6 +2127,10 @@ pub(crate) fn terminal_values(
     s: &EbTrustStateV13,
     n: usize,
 ) -> Result<V11Values, CbPricingError> {
+    validate(c, s)?;
+    if n >= nodes.len() {
+        return Err(invalid("unknown EB terminal node"));
+    }
     EbTrustGameV13 { c, initial, nodes }.terminal(s, n)
 }
 pub fn solve_eb_trust_margin_game_v13(

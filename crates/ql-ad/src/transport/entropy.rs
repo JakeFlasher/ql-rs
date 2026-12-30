@@ -387,13 +387,16 @@ pub fn try_entropy_martingale<T: Real>(
             .lu()
             .solve(&r)
             .ok_or(Numerical)?;
-        let merit = |g: &[f64]| g.iter().map(|v| v * v).sum::<f64>();
+        // A rare row can carry the only residual. Squaring its mass
+        // would make even a large conditional-mean error look like zero.
+        let merit = |r: &[f64]| r.iter().fold(0_f64, |norm, &v| norm.hypot(v));
+        let current = merit(&grad);
         let mut step = 1.;
         loop {
             let trial = &params - step * &dir;
             let (new_law, next) = face.evaluate(&g, trial.as_slice(), &face.targets);
             if next.iter().all(|v| v.is_finite())
-                && (merit(&next) < merit(&grad)
+                && (merit(&next) < current
                     || (!face.gaps.is_empty() && norm(&next, &new_law) < err))
             {
                 params = trial;
@@ -440,7 +443,7 @@ pub fn try_entropy_martingale<T: Real>(
                 .hessian(&g, &law.coupling)
                 .try_inverse()
                 .ok_or(Numerical)?;
-            for _ in 0..if T::needs_second_order() { 2 } else { 1 } {
+            for _ in 0..T::derivative_order() {
                 let (_, r) = face.evaluate(&active, &theta, &targets);
                 for (i, z) in theta.iter_mut().enumerate() {
                     for (j, &v) in r.iter().enumerate() {

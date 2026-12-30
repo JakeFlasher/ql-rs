@@ -2743,3 +2743,963 @@ fn test_regression_mc_extreme_vol_non_finite_output_and_quanto_log_diff() {
         mc_quanto.std_error
     );
 }
+
+fn flat_triangle() -> CalibratedFxTriangleLocalCorr<f64> {
+    flat_vol_triangle(1., [0.1; 3], 4)
+}
+
+fn flat_vol_triangle<T: Real>(
+    expiry: f64,
+    vols: [T; 3],
+    nt: usize,
+) -> CalibratedFxTriangleLocalCorr<T> {
+    let market = FxTriangleMarket::try_from_flat_rates(
+        T::from_f64(2.),
+        T::one(),
+        T::zero(),
+        T::zero(),
+        T::zero(),
+    )
+    .unwrap();
+    let [x, y, z] = vols.map(|v| ConstantFxLocalVol::try_new(v).unwrap());
+    try_calibrate_fx_triangle_local_corr(
+        &market,
+        expiry,
+        &x,
+        &y,
+        &z,
+        &FxTriangleCalibrationConfig {
+            nx: 15,
+            ny: 15,
+            nz: 15,
+            nt,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn triangle_flat_corr_preserves_the_small_leg_and_its_slope() {
+    type D = Dual<1>;
+    let big = D::from_f64(0.1);
+    let tiny = D::variable(1e-19, 0);
+    for vols in [[tiny, big, big], [big, tiny, big]] {
+        let cal = flat_vol_triangle(1., vols, 4);
+        // When the two large legs match, rho = tiny / (2 * big) exactly.
+        for r in cal.rho_raw_slices.iter().flatten() {
+            assert!(
+                (r.val / 5e-19 - 1.).abs() < 1e-12 && (r.d[0] - 5.).abs() < 1e-11,
+                "{r:?}"
+            );
+        }
+        assert!((cal.arbitrage_diagnostic.atm_implied_corr / 5e-19 - 1.).abs() < 1e-12);
+    }
+    for (vols, expected) in [([1e-210; 3], 0.5), ([0.1, 1e-210, 0.1], 5e-210)] {
+        let cal = flat_vol_triangle(1., vols, 4);
+        assert!((cal.local_corr(0.5, 0.) / expected - 1.).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn triangle_same_total_width_on_extreme_clocks() {
+    let price = |cal: &CalibratedFxTriangleLocalCorr<f64>| {
+        try_price_fx_triangle_exotic_adi(
+            cal,
+            &FxTrianglePayoff::LegXVanilla {
+                strike: 2.,
+                is_call: true,
+            },
+            &FxTriangleAdiConfig {
+                nx: 15,
+                ny: 15,
+                nt: 8,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .price
+    };
+    let reference = flat_triangle();
+    for expiry in [1e-312_f64, 1e308] {
+        let cal = flat_vol_triangle(expiry, [0.1 / expiry.sqrt(); 3], 4);
+        assert_eq!(cal.times[4], expiry);
+        assert!(cal.max_slice_conservation_error < 1e-12);
+        for (&q, &q0) in cal
+            .terminal_masses_xy
+            .iter()
+            .zip(&reference.terminal_masses_xy)
+        {
+            assert!((q - q0).abs() < 2e-12, "{expiry:e} {q} {q0}");
+        }
+        assert!((price(&cal) - price(&reference)).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn triangle_adi_single_leg_has_no_pivot_exposure_and_respects_units() {
+    let price = |scale: f64| {
+        let mut cal = flat_triangle();
+        cal.market.spot_x *= scale;
+        cal.market.spot_y *= scale;
+        try_price_fx_triangle_exotic_adi(
+            &cal,
+            &FxTrianglePayoff::LegXVanilla {
+                strike: 2. * scale,
+                is_call: true,
+            },
+            &FxTriangleAdiConfig {
+                nx: 31,
+                ny: 31,
+                nt: 8,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let p = price(1.);
+    for s in [1., 1e165, 1e-165] {
+        let q = price(s);
+        assert!((q.price / s - p.price).abs() < 1e-13);
+        assert!((q.delta_x - p.delta_x).abs() < 1e-13);
+        assert!((q.gamma_xx * s - p.gamma_xx).abs() < 1e-11);
+        assert!(
+            q.delta_y.abs() < 1e-13
+                && (q.gamma_yy * s).abs() < 1e-11
+                && (q.cross_gamma_xy * s).abs() < 1e-11,
+            "{q:?}"
+        );
+    }
+}
+
+#[test]
+fn triangle_adi_negative_digital_fails_without_recording_the_trial() {
+    let _guard = TapeScope::guard();
+    let c = TapeVar::from_f64;
+    let cal = flat_vol_triangle(1., [c(0.1); 3], 4);
+    let y = cal.y_grid[6].exp();
+    let payoff = FxTrianglePayoff::DualCurrencyCorridorDigital {
+        lower_x: c(1.98),
+        upper_x: c(2.02),
+        lower_y: c(0.99 * y),
+        upper_y: c(1.01 * y),
+        notional: TapeScope::with_active(|t| t.input(1.)),
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    let result = try_price_fx_triangle_exotic_adi(
+        &cal,
+        &payoff,
+        &FxTriangleAdiConfig {
+            nx: 15,
+            ny: 15,
+            nt: 4,
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(result, Err(FxTriangleError::CalibrationFailed(_))),
+        "{result:?}"
+    );
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+}
+
+#[test]
+fn triangle_rejects_malformed_slices_and_unscaled_time_tolerances() {
+    let mut cal = flat_triangle();
+    let payoff = FxTrianglePayoff::LegXVanilla {
+        strike: 2.,
+        is_call: true,
+    };
+    let check = |cal: &CalibratedFxTriangleLocalCorr<f64>| {
+        assert!(matches!(
+            try_price_fx_triangle_exotic_mc(
+                cal,
+                &payoff,
+                &FxTriangleMcConfig {
+                    n_paths: 2,
+                    steps_per_year: 8,
+                    seed: 1
+                }
+            ),
+            Err(FxTriangleError::InvalidInput(_))
+        ));
+    };
+    cal.sig_z_slices[4].clear();
+    check(&cal);
+    let mut cal = flat_triangle();
+    cal.expiry = 1e-15;
+    for t in &mut cal.times {
+        *t *= cal.expiry
+    }
+    cal.times[4] *= 10.;
+    check(&cal);
+    let after_expiry = FxTrianglePayoff::CrossPairKnockOut {
+        strike_z: 1.,
+        is_call: true,
+        barrier_y: 1.2,
+        barrier_dir: FxTriangleKnockOutDirection::UpAndOut,
+        monitoring: TriangleBarrierMonitoring::Discrete {
+            times: vec![2. * cal.expiry],
+        },
+        settle_in_pivot_c2: false,
+        notional: 1.,
+    };
+    assert!(after_expiry.validate(cal.expiry).is_err());
+}
+
+#[test]
+fn triangle_cross_forward_preserves_nested_curvature() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let table = |v| FxTriangleDiscountCurve::try_table(vec![0., 1.], vec![c(1.), c(v)]).unwrap();
+    let y = J::variable(Dual2::variable(1., 0));
+    for unit in [1., 1e200, 1e-200] {
+        let market = FxTriangleMarket::try_from_curves(
+            c(unit),
+            y / unit,
+            table(1.),
+            table(1. / unit),
+            table(unit),
+        )
+        .unwrap();
+        let f = market.forward_z(1.);
+        // All three quote conventions give f(y) = 1/y.
+        assert!((f.dv.d2[0][0] + 6.).abs() < 1e-13, "{f:?}");
+    }
+}
+
+#[test]
+fn triangle_exchange_prices_prepaid_legs_and_preserves_a_sub_tick_gap() {
+    let market = |r| FxTriangleMarket::try_from_flat_rates(1., 1., r, 0., 0.).unwrap();
+    let price = |r| try_price_margrabe_closed_form(&market(r), 1., 0.1, 0.1, 0., 1., 1.).unwrap();
+    for r in [-800., 800.] {
+        assert_eq!(price(r), price(0.));
+    }
+    type D = Dual<1>;
+    let c = D::from_f64;
+    let spot = 1_f64.next_down();
+    let weight = 1_f64.next_up();
+    assert_eq!(spot * weight, 1.);
+    let m = FxTriangleMarket::try_from_flat_rates(c(spot), c(1.), c(0.), c(0.), c(0.)).unwrap();
+    let exchange = try_price_margrabe_closed_form(
+        &m,
+        1.,
+        c(1e-22),
+        c(1e-22),
+        c(0.),
+        D::variable(weight, 0),
+        c(1.),
+    )
+    .unwrap();
+    let gap = spot.mul_add(weight, -1.);
+    assert!(
+        (exchange.val / gap - 1.).abs() < 1e-13 && (exchange.d[0] - spot).abs() < 1e-13,
+        "{exchange:?}"
+    );
+    let quanto = try_price_quanto_cross_vanilla_closed_form(
+        &market(0.),
+        1.,
+        1e-22,
+        1e-22,
+        0.,
+        1.,
+        true,
+        1e160,
+        1e160,
+    )
+    .unwrap();
+    assert!((quanto / 1e298 - 1. / std::f64::consts::PI.sqrt()).abs() < 1e-13);
+}
+
+fn continuous_ko<T: Real>(
+    barrier_y: T,
+    barrier_dir: FxTriangleKnockOutDirection,
+) -> FxTrianglePayoff<T> {
+    FxTrianglePayoff::CrossPairKnockOut {
+        strike_z: T::one(),
+        is_call: true,
+        barrier_y,
+        barrier_dir,
+        monitoring: TriangleBarrierMonitoring::Continuous,
+        settle_in_pivot_c2: false,
+        notional: T::one(),
+    }
+}
+
+fn excursion<T: Real>(peak: T) -> FxTriangleDiscountCurve<T> {
+    FxTriangleDiscountCurve::try_table(
+        vec![0., 0.0625, 0.125, 1.],
+        vec![T::one(), peak, T::one(), T::one()],
+    )
+    .unwrap()
+}
+
+#[test]
+fn triangle_adi_barrier_tracks_carry_extrema_in_both_directions() {
+    let cfg = FxTriangleAdiConfig {
+        nx: 15,
+        ny: 31,
+        nt: 8,
+        ..Default::default()
+    };
+    let mut cal = flat_vol_triangle(1., [1e-14; 3], 4);
+    let up = FxTriangleKnockOutDirection::UpAndOut;
+    let down = FxTriangleKnockOutDirection::DownAndOut;
+    for (peak, limit) in [(1.19, 1.), (1.2, 0.5), (1.21, 0.)] {
+        // At a unique exact touch the centered Brownian shock at the peak
+        // selects the surviving half in the positive-volatility limit.
+        for (h, dir, pivot, domestic) in [(1.2, up, peak, 1.), (1. / 1.2, down, 1., peak)] {
+            cal.market.curve_c2_pivot = excursion(pivot);
+            cal.market.curve_c0_dom = excursion(domestic);
+            let payoff = continuous_ko(h, dir);
+            let report = try_price_fx_triangle_exotic_adi(&cal, &payoff, &cfg).unwrap();
+            assert!(
+                (report.price - limit).abs() < 1e-10,
+                "{peak} {dir:?} {report:?}"
+            );
+            if peak < 1.2 {
+                assert!(
+                    (report.delta_x - 1.).abs() < 1e-4
+                        && (report.delta_y + 1.).abs() < 1e-4
+                        && report.gamma_xx.abs() < 1e-4
+                        && report.gamma_yy.abs() < 1e-4
+                );
+            }
+            assert!(report.time_steps_executed > cfg.nt + cfg.rannacher_steps);
+            let capped = FxTriangleAdiConfig {
+                max_time_steps: report.time_steps_executed - 1,
+                ..cfg
+            };
+            assert!(matches!(
+                try_price_fx_triangle_exotic_adi(&cal, &payoff, &capped),
+                Err(FxTriangleError::InvalidInput(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn triangle_adi_resolves_a_one_sigma_static_barrier_at_small_vol() {
+    let sigma = 1e-14_f64;
+    let cal = flat_vol_triangle(1., [sigma; 3], 4);
+    let h = sigma.exp();
+    let payoff = continuous_ko(h, FxTriangleKnockOutDirection::UpAndOut);
+    let report = try_price_fx_triangle_exotic_adi(
+        &cal,
+        &payoff,
+        &FxTriangleAdiConfig {
+            nx: 15,
+            ny: 61,
+            nt: 40,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // X - Y tends to one. The reflection principle gives P(max W < log(H)/σ).
+    let expected = 2. * ql_math::norm_cdf(h.ln() / sigma) - 1.;
+    assert!(
+        (report.price - expected).abs() < 0.001,
+        "{report:?} {expected}"
+    );
+}
+
+#[test]
+fn triangle_moving_barrier_prices_and_peak_sensitivity_agree_with_bridge_and_bumps() {
+    type D = Dual<1>;
+    let cfg = FxTriangleAdiConfig {
+        nx: 15,
+        ny: 61,
+        nt: 20,
+        ..Default::default()
+    };
+    let mut cal = flat_vol_triangle(1., [D::from_f64(0.1); 3], 4);
+    let payoff = continuous_ko(D::from_f64(1.2), FxTriangleKnockOutDirection::UpAndOut);
+    let peak = 1.1871;
+    cal.market.curve_c2_pivot = excursion(D::variable(peak, 0));
+    let adi = try_price_fx_triangle_exotic_adi(&cal, &payoff, &cfg).unwrap();
+    let mut cal = cal.to_primal();
+    let payoff = payoff.to_primal();
+    let mc = try_price_fx_triangle_exotic_mc(
+        &cal,
+        &payoff,
+        &FxTriangleMcConfig {
+            n_paths: 32_768,
+            steps_per_year: 8,
+            seed: 1234,
+        },
+    )
+    .unwrap();
+    assert!(
+        (adi.price.val - mc.price).abs() < 4. * mc.std_error,
+        "{:?} {mc:?}",
+        adi.price
+    );
+    let mut bump = |x| {
+        cal.market.curve_c2_pivot = excursion(x);
+        try_price_fx_triangle_exotic_adi(&cal, &payoff, &cfg)
+            .unwrap()
+            .price
+    };
+    let eps = 1e-7;
+    let fd = (bump(peak + eps) - bump(peak - eps)) / (2. * eps);
+    assert!(
+        (adi.price.d[0] / fd - 1.).abs() < 1e-6 && fd < 0.,
+        "{:?} FD {fd}",
+        adi.price
+    );
+}
+
+#[test]
+fn triangle_mc_quanto_uses_the_y_ratio_even_for_subnormal_units() {
+    let mut cal = flat_triangle();
+    let payoff = FxTrianglePayoff::QuantoCrossBasket {
+        weight_y: 1.,
+        weight_z: 0.,
+        strike: 1.,
+        is_call: true,
+        quanto_fx_rate: 1.,
+        notional: 1.,
+    };
+    let price = |cal: &CalibratedFxTriangleLocalCorr<f64>| {
+        try_price_fx_triangle_exotic_mc(
+            cal,
+            &payoff,
+            &FxTriangleMcConfig {
+                n_paths: 32,
+                steps_per_year: 8,
+                seed: 1234,
+            },
+        )
+        .unwrap()
+    };
+    let regular = price(&cal);
+    cal.market.spot_x *= 1e-310;
+    cal.market.spot_y *= 1e-310;
+    let scaled = price(&cal);
+    assert!((regular.price - scaled.price).abs() < 1e-13);
+    assert!((regular.std_error - scaled.std_error).abs() < 1e-13);
+}
+
+#[test]
+fn triangle_small_return_limit_preserves_variance_price_and_risk() {
+    type D = Dual<1>;
+    // With equal volatilities and rho=1/2, both quoted calls have the
+    // same positive normal-shock limit, 2 φ(0) per unit of width.
+    let phi = ql_math::norm_pdf(0.);
+    for s in [1e-19, 1e-210] {
+        let v = D::variable(1., 0) * s;
+        let cal = flat_vol_triangle(1., [v; 3], 4);
+        let strike = D::from_f64(2.);
+        let fp = try_reprice_triangle_smiles_from_fp(&cal, &[strike], &[], &[strike]).unwrap();
+        for iv in [fp.leg_x_implied_vols[0], fp.cross_z_implied_vols[0]] {
+            assert!(
+                (iv.val / s - 1.).abs() < 0.05 && (iv.d[0] / s - 1.).abs() < 0.05,
+                "{iv:?}"
+            );
+        }
+        let atm = try_implied_black_vol_ift(strike, strike, 1., v * (2. * phi), true).unwrap();
+        assert!((atm.val / s - 1.).abs() < 1e-12 && (atm.d[0] / s - 1.).abs() < 1e-12);
+        for payoff in [
+            FxTrianglePayoff::LegXVanilla {
+                strike,
+                is_call: true,
+            },
+            FxTrianglePayoff::CrossPairVanilla {
+                strike_z: strike,
+                is_call: true,
+                settle_in_pivot_c2: false,
+            },
+        ] {
+            let report = try_price_fx_triangle_exotic_adi(
+                &cal,
+                &payoff,
+                &FxTriangleAdiConfig {
+                    nx: 31,
+                    ny: 31,
+                    nt: 20,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                (report.price.val / s - 2. * phi).abs() < 0.008,
+                "{report:?}"
+            );
+            assert!(
+                (report.price.d[0] / s - 2. * phi).abs() < 0.008,
+                "{report:?}"
+            );
+            assert!(
+                (report.gamma_xx.val * s - 0.5 * phi).abs() < 0.003,
+                "{report:?}"
+            );
+            let mc = try_price_fx_triangle_exotic_mc(
+                &cal.to_primal(),
+                &payoff.to_primal(),
+                &FxTriangleMcConfig {
+                    n_paths: 4096,
+                    steps_per_year: 8,
+                    seed: 1234,
+                },
+            )
+            .unwrap();
+            assert!(
+                mc.std_error > 0. && (mc.price - 2. * s * phi).abs() < 4. * mc.std_error,
+                "{mc:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn triangle_prepaid_weights_balance_extreme_quote_and_carry_factors() {
+    let price = |market: &FxTriangleMarket<f64>, wx, wy| {
+        try_price_margrabe_closed_form(market, 1., 0.1, 0.1, 0.5, wx, wy).unwrap()
+    };
+    let unit = FxTriangleMarket::try_from_flat_rates(1., 1., 0., 0., 0.).unwrap();
+    let base = price(&unit, 1., 1.);
+    let table = |d| FxTriangleDiscountCurve::try_table(vec![0., 1.], vec![1., d]).unwrap();
+    for (x, w, d) in [(1e220, 1e-220, 1e-150), (1e-220, 1e220, 1e150)] {
+        let market =
+            FxTriangleMarket::try_from_curves(x, 1., table(1.), table(d), table(1.)).unwrap();
+        assert!((price(&market, w, d) / d - base).abs() < 1e-13);
+    }
+    let carry = 2. * (1e220_f64).ln();
+    let market = FxTriangleMarket::try_from_flat_rates(1e-220, 1e220, 0., 0., carry).unwrap();
+    assert!((market.forward_z(1.) - 1.).abs() < 1e-12);
+    assert!((price(&market, 1., 1.) / 1e-220 - base).abs() < 1e-12);
+}
+
+#[test]
+fn triangle_adi_enforces_both_time_value_bounds_for_calls_and_puts() {
+    // The short grid gives a negative call. The longer grid gives a
+    // positive premium larger than allowed by the ratio's variance.
+    for (expiry, n, nt) in [(0.25, 35, 20), (1., 61, 50)] {
+        let cal = flat_vol_triangle(expiry, [0.1, 0.1, 0.01], 4);
+        let cfg = FxTriangleAdiConfig {
+            nx: n,
+            ny: n,
+            nt,
+            ..Default::default()
+        };
+        let exact = try_price_margrabe_closed_form(
+            &cal.market,
+            expiry,
+            0.1,
+            0.1,
+            cal.local_corr(0., 0.),
+            1.,
+            2.05,
+        )
+        .unwrap();
+        assert!(exact > 0.);
+        for is_call in [true, false] {
+            let payoff = FxTrianglePayoff::CrossPairVanilla {
+                strike_z: 2.05,
+                is_call,
+                settle_in_pivot_c2: false,
+            };
+            let result = try_price_fx_triangle_exotic_adi(&cal, &payoff, &cfg);
+            assert!(
+                matches!(result, Err(FxTriangleError::CalibrationFailed(_))),
+                "{expiry} {is_call} {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn triangle_probability_access_checks_cells_and_recomputes_moments() {
+    let signed = flat_triangle();
+    assert!(signed.max_slice_conservation_error < 1e-12);
+    assert!(signed.terminal_masses_xy.iter().any(|&q| q < -0.001));
+    assert!(matches!(
+        signed.try_terminal_probabilities(),
+        Err(FxTriangleError::CalibrationFailed(_))
+    ));
+    let mut positive = flat_vol_triangle(1., [0.1, 0.1, 0.1 * 2_f64.sqrt()], 10);
+    assert_eq!(
+        positive.try_terminal_probabilities().unwrap(),
+        positive.terminal_masses_xy
+    );
+    positive.terminal_masses_xy[0] += 0.01;
+    assert!(positive.try_terminal_probabilities().is_err());
+}
+
+#[test]
+fn triangle_mc_checks_step_count_before_building_the_grid() {
+    let mut cal = flat_triangle();
+    let cfg = FxTriangleMcConfig {
+        n_paths: 1,
+        steps_per_year: 8,
+        seed: 3,
+    };
+    let payoff = FxTrianglePayoff::LegXVanilla {
+        strike: 1.,
+        is_call: true,
+    };
+    for expiry in [1250.1, 1e300, f64::MAX] {
+        cal.expiry = expiry;
+        *cal.times.last_mut().unwrap() = expiry;
+        assert!(matches!(
+            try_price_fx_triangle_exotic_mc(&cal, &payoff, &cfg),
+            Err(FxTriangleError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+fn triangle_mc_prices_singletons_and_large_constant_cash() {
+    let cal = flat_triangle();
+    let cfg = FxTriangleMcConfig {
+        n_paths: 5,
+        steps_per_year: 8,
+        seed: 1234,
+    };
+    let payoff = FxTrianglePayoff::LegXVanilla {
+        strike: 1.,
+        is_call: true,
+    };
+    let mc = try_price_fx_triangle_exotic_mc(&cal, &payoff, &cfg).unwrap();
+    // Independent scalar Box-Muller reconstruction of the first three lanes.
+    let rng = ql_mc::PhiloxRng::new(cfg.seed);
+    let paths: [f64; 5] = std::array::from_fn(|i| {
+        let w = (0..8).map(|m| rng.normal4(0, m)[i / 2]).sum::<f64>() / 8_f64.sqrt();
+        let shock = if i % 2 == 0 { w } else { -w };
+        2. * (0.1 * shock - 0.005).exp() - 1.
+    });
+    let [a, b, c, d, _] = paths;
+    let pair_var = ((a + b) - (c + d)).powi(2) / 8.;
+    let diff_sq = ((a - b).powi(2) + (c - d).powi(2)) / 8.;
+    assert!((mc.price - paths.iter().sum::<f64>() / 5.).abs() < 1e-9);
+    assert!((mc.std_error - (9. * pair_var + diff_sq).sqrt() / 5.).abs() < 1e-9);
+    let digital = FxTrianglePayoff::DualCurrencyCorridorDigital {
+        lower_x: 0.1,
+        upper_x: 10.,
+        lower_y: 0.1,
+        upper_y: 10.,
+        notional: 1e308,
+    };
+    let mc = try_price_fx_triangle_exotic_mc(&cal, &digital, &cfg).unwrap();
+    assert_eq!((mc.price, mc.std_error), (1e308, 0.));
+}
+
+#[test]
+fn triangle_mc_continuous_barrier_follows_discount_knots_and_tiny_variance() {
+    let mut cal = flat_triangle();
+    for row in cal.sig_x_slices.iter_mut().chain(&mut cal.sig_y_slices) {
+        row.fill(1e-14);
+    }
+    let cfg = FxTriangleMcConfig {
+        n_paths: 32,
+        steps_per_year: 8,
+        seed: 1234,
+    };
+    let ko = |barrier_y, monitoring| FxTrianglePayoff::CrossPairKnockOut {
+        strike_z: 1.,
+        is_call: true,
+        barrier_y,
+        barrier_dir: FxTriangleKnockOutDirection::UpAndOut,
+        monitoring,
+        settle_in_pivot_c2: false,
+        notional: 1.,
+    };
+    let continuous = TriangleBarrierMonitoring::Continuous;
+    let mc =
+        try_price_fx_triangle_exotic_mc(&cal, &ko(1. + 1e-13, continuous.clone()), &cfg).unwrap();
+    assert!((mc.price - 1.).abs() < 1e-12);
+    cal.market.curve_c2_pivot =
+        FxTriangleDiscountCurve::try_table(vec![0., 0.0625, 0.125, 1.], vec![1., 1.4, 1., 1.])
+            .unwrap();
+    let mc = try_price_fx_triangle_exotic_mc(&cal, &ko(1.2, continuous), &cfg).unwrap();
+    assert_eq!((mc.price, mc.time_steps), (0., 9));
+    let discrete = TriangleBarrierMonitoring::Discrete { times: vec![0.125] };
+    let mc = try_price_fx_triangle_exotic_mc(&cal, &ko(1.2, discrete), &cfg).unwrap();
+    assert!((mc.price - 1.).abs() < 1e-12);
+    assert_eq!(mc.time_steps, 8);
+}
+
+#[test]
+fn triangle_curve_preserves_discount_nodes_origin_and_cross_forward_scale() {
+    let flat = FxTriangleDiscountCurve::try_table(vec![0., 1e-320], vec![1., 1.]).unwrap();
+    assert_eq!(flat.discount_factor(1.), 1.);
+    for rate in [-800., 800.] {
+        let m = FxTriangleMarket::try_from_flat_rates(2., 1., rate, rate, rate).unwrap();
+        assert_eq!(
+            [m.forward_x(1.), m.forward_y(1.), m.forward_z(1.)],
+            [2., 1., 2.]
+        );
+    }
+    assert!(FxTriangleDiscountCurve::try_table(vec![0., 1.], vec![1_f64.next_down(), 1.]).is_err());
+    for first in [-1e-16, 1e-16] {
+        assert!(FxTriangleDiscountCurve::try_table(vec![first, 1.], vec![1., 0.95]).is_err());
+    }
+    let curve =
+        FxTriangleDiscountCurve::try_table(vec![0., 1., 2.], vec![1., 1e200, 1e-180]).unwrap();
+    assert_eq!(curve.discount_factor(1.), 1e200);
+    assert_eq!(curve.discount_factor(2.), 1e-180);
+    assert!((curve.discount_factor(2.25) / 1e-275 - 1.).abs() < 3e-13);
+    let curve = |df| FxTriangleDiscountCurve::try_table(vec![0., 1.], vec![1., df]).unwrap();
+    let m = FxTriangleMarket::try_from_curves(1e-200, 1., curve(1e-200), curve(1e200), curve(1.))
+        .unwrap();
+    assert!((m.forward_x(1.) / 1e200 - 1.).abs() < 1e-14);
+    assert_eq!(m.forward_y(1.), 1e200);
+    assert_eq!(m.forward_z(1.), 1.);
+    let m =
+        FxTriangleMarket::try_from_curves(1e200, 1e-200, curve(1.), curve(1e-200), curve(1e200))
+            .unwrap();
+    assert_eq!(m.forward_z(1.), 1.);
+    type J = Dual2<1>;
+    let d = J::from_f64;
+    let c = |v| FxTriangleDiscountCurve::try_table(vec![0., 1.], vec![d(1.), d(v)]).unwrap();
+    let m = FxTriangleMarket::try_from_curves(
+        d(1e200),
+        J::variable(1., 0) * 1e-200,
+        c(1.),
+        c(1e-200),
+        c(1e200),
+    )
+    .unwrap();
+    let f = m.forward_z(1.);
+    assert_eq!((f.val(), f.d1[0], f.d2[0][0]), (1., -1., 2.));
+}
+
+#[test]
+fn triangle_sabr_preserves_short_tenors_and_live_expiry_risk() {
+    type D = Dual2<1>;
+    let section = |t, alpha| {
+        SabrFxDeltaSmileSection::try_new(
+            D::one(),
+            D::zero(),
+            D::zero(),
+            t,
+            ql_fx::SabrFxSmileParams::try_new(D::from_f64(alpha), D::one(), D::zero(), D::zero())
+                .unwrap(),
+            SabrFxDeltaConvention::SpotUnadjusted,
+        )
+        .unwrap()
+    };
+    let surface = |t0, t1| {
+        SabrFxDupireSurface::try_from_sections(vec![section(t0, 0.1), section(t1, 0.2)]).unwrap()
+    };
+    let short = surface(D::from_f64(1e-4), D::from_f64(0.002));
+    assert_eq!(
+        short
+            .implied_vol_at_log_forward(1e-4, D::zero())
+            .unwrap()
+            .val(),
+        0.1
+    );
+    let tiny = SabrFxDupireSurface::try_from_section(section(D::one(), 1e-5)).unwrap();
+    assert_eq!(
+        tiny.implied_vol_at_log_forward(1., D::zero())
+            .unwrap()
+            .val(),
+        1e-5
+    );
+    for t in [0., 5e-5] {
+        let local =
+            ql_fx::FxTriangleLocalVol::local_vol_at_log_forward(&short, t, D::zero(), D::one())
+                .unwrap();
+        assert!((local.val() - 0.1).abs() < 1e-12);
+    }
+    let t0 = D::variable(0.5, 0);
+    let iv = surface(t0, D::one())
+        .implied_vol_at_log_forward(0.75, D::zero())
+        .unwrap();
+    // With beta = 1 and nu = 0, each section is exactly Black.
+    let expected =
+        ((t0 * 0.01 * 0.25 + (D::from_f64(0.75) - t0) * 0.04) / ((D::one() - t0) * 0.75)).sqrt();
+    assert!((iv.val() - expected.val()).abs() < 1e-14);
+    assert!((iv.d1[0] - expected.d1[0]).abs() < 1e-14);
+    assert!((iv.d2[0][0] - expected.d2[0][0]).abs() < 1e-14);
+}
+
+#[test]
+fn triangle_steps_are_capped_after_merging_discrete_observations() {
+    let cal = flat_triangle();
+    let config = FxTriangleMcConfig {
+        n_paths: 2,
+        steps_per_year: 8,
+        seed: 129,
+    };
+    let price = |times| {
+        try_price_fx_triangle_exotic_mc(
+            &cal,
+            &FxTrianglePayoff::CrossPairKnockOut {
+                strike_z: 1.,
+                is_call: true,
+                barrier_y: 1.2,
+                barrier_dir: FxTriangleKnockOutDirection::UpAndOut,
+                monitoring: TriangleBarrierMonitoring::Discrete { times },
+                settle_in_pivot_c2: false,
+                notional: 1.,
+            },
+            &config,
+        )
+    };
+    let count = ql_fx::MAX_TRIANGLE_MC_STEPS + 1;
+    let dense = (1..=count).map(|i| i as f64 / count as f64).collect();
+    assert!(matches!(
+        price(dense),
+        Err(FxTriangleError::InvalidInput(_))
+    ));
+    let near_origin = (1..=count).map(|i| i as f64 * 1e-17).collect();
+    assert_eq!(price(near_origin).unwrap().time_steps, 8);
+}
+
+#[test]
+fn triangle_black_inverse_preserves_total_width_when_annual_vega_overflows_or_underflows() {
+    // At the money, the premium in units of forward is 2 Phi(w/2) - 1.
+    type D = Dual2<1>;
+    let w = D::variable(0.1, 0);
+    let price = (w * 0.5).norm_cdf() * 2.0 - 1.0;
+    for (forward, t) in [(1e200, 1e300_f64), (1e-200, 1e-300), (1.0, 1e-320)] {
+        for call in [true, false] {
+            let f = D::from_f64(forward);
+            let sigma = try_implied_black_vol_ift(f, f, t, price * forward, call).unwrap();
+            let recovered = sigma * t.sqrt();
+            assert!((recovered.val - 0.1).abs() < 5e-15);
+            assert!((recovered.d1[0] - 1.0).abs() < 5e-15);
+            assert!(recovered.d2[0][0].abs() < 5e-15);
+        }
+    }
+}
+
+#[test]
+fn flat_triangle_low_volatility_has_no_cross_variance_floor() {
+    type D = Dual<1>;
+    let c = D::from_value;
+    let market = FxTriangleMarket::try_from_flat_rates(c(1.), c(1.), c(0.), c(0.), c(0.)).unwrap();
+    let v = D::variable(1e-12, 0);
+    let exchange = try_price_margrabe_closed_form(&market, 1., v, v, c(0.), c(1.), c(1.)).unwrap();
+    let quanto = try_price_quanto_cross_vanilla_closed_form(
+        &market,
+        1.,
+        v,
+        v,
+        c(0.),
+        c(1.),
+        true,
+        c(1.),
+        c(1.),
+    )
+    .unwrap();
+    // At the money the lognormal premiums approach the positive parts
+    // of two independent normal shocks. The quanto drift is O(v²).
+    let phi = ql_math::norm_pdf(0.);
+    let check = |price: D, slope: f64| {
+        assert!(
+            (price.val / v.val - slope).abs() < 3e-12,
+            "{price:?} expected slope {slope}"
+        );
+        assert!(
+            (price.d[0] - slope).abs() < 3e-12,
+            "{price:?} expected slope {slope}"
+        );
+    };
+    check(exchange, phi * 2_f64.sqrt());
+    check(quanto, phi * 2_f64.sqrt());
+    for (kind, sign) in [(RainbowKind::WorstOf, -1.), (RainbowKind::BestOf, 1.)] {
+        for call in [true, false] {
+            let price = try_price_stulz_rainbow_closed_form(
+                &market,
+                1.,
+                v,
+                v,
+                c(0.),
+                kind,
+                call,
+                c(1.),
+                c(1.),
+                c(1.),
+                c(1.),
+            )
+            .unwrap();
+            let tilt = if call { sign } else { -sign };
+            check(price, phi * (1. + tilt / 2_f64.sqrt()));
+        }
+    }
+}
+
+#[test]
+fn flat_triangle_out_of_the_money_put_retains_the_joint_tail() {
+    let market = FxTriangleMarket::try_from_flat_rates(100., 100., 0., 0., 0.).unwrap();
+    // At independence the put on the maximum is the integral from
+    // zero to K of P(X < x)². Evaluate that integral directly.
+    let rule = ql_math::quadrature::gauss_legendre(64);
+    let mut expected = 0.;
+    for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+        let x = 15. * (node + 1.);
+        let prob = ql_math::norm_cdf(((x / 100.).ln() + 0.02) / 0.2);
+        expected += 15. * weight * prob * prob;
+    }
+    let put = try_price_stulz_rainbow_closed_form(
+        &market,
+        1.,
+        0.2,
+        0.2,
+        0.,
+        RainbowKind::BestOf,
+        false,
+        1.,
+        1.,
+        30.,
+        1.,
+    )
+    .unwrap();
+    assert!(
+        (put / expected - 1.).abs() < 1e-10,
+        "{put:e} expected {expected:e}"
+    );
+}
+
+#[test]
+fn flat_triangle_corridor_keeps_remote_and_narrow_joint_probabilities() {
+    type D = Dual<1>;
+    let c = D::from_value;
+    let market = FxTriangleMarket::try_from_flat_rates(c(1.), c(1.), c(0.), c(0.), c(0.)).unwrap();
+    let price = |low, high| {
+        try_price_corridor_digital_closed_form(
+            &market,
+            1.,
+            c(0.2),
+            c(0.2),
+            D::variable(0., 0),
+            c(low),
+            c(high),
+            c(low),
+            c(high),
+            c(1.),
+        )
+        .unwrap()
+    };
+    for (lo, hi) in [(8., 9.), (0., 1e-8)] {
+        let bound = |z: f64| (0.2 * z - 0.02).exp();
+        let price = price(bound(lo), bound(hi));
+        let p = ql_math::normal_cdf_increment(lo, hi - lo);
+        assert!(
+            (price.val / (p * p) - 1.).abs() < 2e-7,
+            "{price:?} expected {}",
+            p * p
+        );
+        if lo > 0. {
+            let slope = (ql_math::norm_pdf(lo) - ql_math::norm_pdf(hi)).powi(2);
+            assert!((price.d[0] / slope - 1.).abs() < 2e-12);
+        }
+    }
+    // Adjacent strikes can map to the same standardized threshold.
+    // The local joint density gives the probability and its rho slope.
+    for low in [1.5_f64, 3.] {
+        let high = low.next_up();
+        let z = low.ln() / 0.2 + 0.1;
+        let width = ((high - low) / low).ln_1p() / 0.2;
+        let p = (ql_math::norm_pdf(z) * width).powi(2);
+        let price = price(low, high);
+        assert!(
+            (price.val / p - 1.).abs() < 5e-14,
+            "{price:?} expected {p:e}"
+        );
+        assert!((price.d[0] / (z * z * p) - 1.).abs() < 5e-14);
+    }
+}

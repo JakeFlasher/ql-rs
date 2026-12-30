@@ -1,9 +1,10 @@
 //! High-Dimensional Coupled $(Y_t, Z_t)$ Nonlinear and Doubly-Reflected FBSDE Engine.
 //!
-//! Implements El Karoui--Peng--Quenez (1997), Huré--Pham--Warin (2020) Deep Backward Dynamic
-//! Programming (`DBDP`), Bender--Denk (2007) centered martingale projection, and
-//! Bender--Schweizer--Zhuo (2017) non-nested primal-dual certification over $d$-dimensional
-//! correlated GBM/log-normal and Ornstein--Uhlenbeck SDEs ($d = 1 \dots 30$).
+//! Backward regression follows the [Huré--Pham--Warin](https://arxiv.org/abs/1902.01599)
+//! squared-residual scheme with fitted basis functions. The engine also supports
+//! Bender--Denk centered martingale projection and [out-of-sample primal-dual
+//! diagnostics](try_evaluate_fbsde_primal_dual) for correlated GBM and
+//! Ornstein--Uhlenbeck states ($d = 1 \dots 30$).
 
 pub mod dbdp_solver;
 pub mod drivers;
@@ -16,7 +17,8 @@ pub use dual_bounds::*;
 use crate::chebyshev_tensor_train::ChebyshevTtError;
 use crate::cholesky_aad::cholesky_lower_typed;
 use core::simd::prelude::SimdFloat;
-use ql_ad::{Dual, F64x8, Real, TapeVar8};
+pub(crate) use ql_ad::smooth_positive_part as smooth_pos_and_d1_real;
+use ql_ad::{Dual, F64x8, Real, ScaledJetCoeff, TapeVar8};
 use ql_math::PhiloxRng;
 use std::f64::consts::TAU;
 use thiserror::Error;
@@ -74,30 +76,6 @@ pub(crate) fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 #[inline]
-pub(crate) fn smooth_pos_and_d1_real<T: Real>(u: T, eps: f64) -> (T, T) {
-    if u.val().is_nan() {
-        let nan = T::from_f64(f64::NAN);
-        return (nan, nan);
-    }
-    if eps <= 0.0 {
-        return if u.val() > 0.0 {
-            (u, T::one())
-        } else {
-            (T::zero(), T::zero())
-        };
-    }
-    let s = u.val().abs().max(eps);
-    let (us, es) = (u / s, eps / s);
-    let rs = (us * us + T::from_f64(es * es)).sqrt();
-    let val = if u.val() >= 0.0 {
-        (us + rs) * (0.5 * s)
-    } else {
-        T::from_f64(0.5 * s * es * es) / (rs - us)
-    };
-    (val, (T::one() + us / rs) * 0.5)
-}
-
-#[inline]
 pub(crate) fn smooth_pos_and_d1_simd8(u: TapeVar8, eps: f64) -> (TapeVar8, TapeVar8) {
     if eps <= 0.0 {
         let neg_u = -u;
@@ -110,11 +88,13 @@ pub(crate) fn smooth_pos_and_d1_simd8(u: TapeVar8, eps: f64) -> (TapeVar8, TapeV
     let s = u.val().abs().simd_max(ev);
     let (us, es) = (u / s, ev / s);
     let rs = (us * us + es * es).sqrt();
-    let val = u.select_ge_zero(
-        (us + rs) * (s * F64x8::splat(0.5)),
-        TapeVar8::from_simd(s * es * es * F64x8::splat(0.5)) / (rs - us),
-    );
-    (val, (TapeVar8::one() + us / rs) * 0.5)
+    let denom = rs + u.select_ge_zero(us, -us);
+    let tail = TapeVar8::from_simd(F64x8::splat(0.5 * eps) * es) / denom;
+    let slope = TapeVar8::from_simd(F64x8::splat(0.5) * es * es) / (rs * denom);
+    (
+        u.select_ge_zero(u, TapeVar8::zero()) + tail,
+        u.select_ge_zero(TapeVar8::one() - slope, slope),
+    )
 }
 
 pub(crate) fn solve_lower_triangular_real<T: Real>(
@@ -257,7 +237,7 @@ impl ForwardSdeSpec {
     pub fn state_to_coords_f64(&self, state: &[f64], anchor: &[f64], out: &mut [f64]) {
         for i in 0..state.len() {
             out[i] = if self.is_gbm() {
-                (state[i] / anchor[i]).ln()
+                log_relative(state[i], anchor[i])
             } else {
                 state[i] - anchor[i]
             };
@@ -318,11 +298,64 @@ pub(crate) fn validate_and_factor_corr_f64(
 
 #[inline]
 pub(crate) fn ou_diffusion_scale(kappa: f64, dt: f64) -> f64 {
-    let t = 2.0 * kappa * dt;
-    if t <= 1e-12 {
+    let t = (kappa * dt) * 2.0;
+    if t.is_infinite() {
+        std::f64::consts::FRAC_1_SQRT_2 / kappa.sqrt() / dt.sqrt()
+    } else if t <= 1e-12 {
         1.0
     } else {
         (-(-t).exp_m1() / t).sqrt()
+    }
+}
+
+#[inline]
+fn ou_step_mean<T>(state: T, target: f64, time: f64) -> T
+where
+    T: std::ops::Mul<f64, Output = T>
+        + std::ops::Add<f64, Output = T>
+        + std::ops::Sub<f64, Output = T>,
+{
+    if time == 0. {
+        return state;
+    }
+    let decay = (-time).exp();
+    if time < f64::EPSILON.sqrt() || target.abs() > f64::MAX * 0.5 {
+        // Keep the small mean-reverting drift even when exp(−time) rounds to one.
+        state * decay + target * -(-time).exp_m1()
+    } else {
+        (state - target) * decay + target
+    }
+}
+
+#[inline]
+fn log_relative<T: Real>(state: T, anchor: f64) -> T {
+    if (state.val() / anchor).is_normal() {
+        (state / anchor).ln()
+    } else {
+        state.ln() - anchor.ln()
+    }
+}
+
+#[inline]
+fn log_relative_simd8(state: TapeVar8, anchor: f64) -> TapeVar8 {
+    if state.to_array().iter().all(|&s| (s / anchor).is_normal()) {
+        (state / anchor).ln()
+    } else {
+        state.ln() - anchor.ln()
+    }
+}
+
+#[inline]
+fn needs_log_level(x: f64) -> bool {
+    x < f64::MIN_POSITIVE.ln() || x > f64::MAX.ln()
+}
+
+#[inline]
+fn gbm_level<T: Real>(anchor: T, x: T) -> T {
+    if needs_log_level(x.val()) {
+        (anchor.ln() + x).exp()
+    } else {
+        anchor * x.exp()
     }
 }
 
@@ -337,7 +370,7 @@ pub(crate) fn step_forward_state_f64(
     anc: &[f64],
     s_n: &mut [f64],
     x_n: &mut [f64],
-) {
+) -> Result<(), NonlinearFbsdeError> {
     for i in 0..s_c.len() {
         let diff: f64 = (0..=i).map(|j| sigma0[i][j] * dw[j]).sum();
         match sde {
@@ -348,7 +381,7 @@ pub(crate) fn step_forward_state_f64(
                 ..
             } => {
                 x_n[i] = x_c[i] + (mu[i] - q[i] - 0.5 * v[i] * v[i]) * dt + diff;
-                s_n[i] = anc[i] * x_n[i].exp();
+                s_n[i] = gbm_level(anc[i], x_n[i]);
             }
             ForwardSdeSpec::OrnsteinUhlenbeck {
                 mean_reversion: k,
@@ -356,11 +389,15 @@ pub(crate) fn step_forward_state_f64(
                 ..
             } => {
                 let ds = ou_diffusion_scale(k[i], dt);
-                s_n[i] = m[i] + (s_c[i] - m[i]) * (-k[i] * dt).exp() + ds * diff;
+                s_n[i] = ou_step_mean(s_c[i], m[i], k[i] * dt) + ds * diff;
                 x_n[i] = s_n[i] - anc[i];
             }
         }
+        if !s_n[i].is_finite() || !x_n[i].is_finite() || (sde.is_gbm() && s_n[i] <= 0.) {
+            return Err(NonlinearFbsdeError::NonFinite("simulated forward path"));
+        }
     }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -413,6 +450,28 @@ pub(crate) fn fill_philox_normals(
     Ok(())
 }
 
+fn validate_time_grid(
+    maturity: f64,
+    n_steps: usize,
+    dim: usize,
+) -> Result<f64, NonlinearFbsdeError> {
+    let dt = maturity / n_steps as f64;
+    if !dt.is_finite()
+        || dt <= 0.0
+        || n_steps == usize::MAX
+        || (n_steps - 1) as f64 * dt >= maturity
+    {
+        return Err(fbsde_invalid(
+            "require positive finite maturity and time step",
+        ));
+    }
+    let draws = n_steps.checked_mul(dim.div_ceil(4));
+    if draws.is_none_or(|n| n == 0 || u32::try_from(n - 1).is_err()) {
+        return Err(fbsde_invalid("RNG counter overflow"));
+    }
+    Ok(dt)
+}
+
 /// Simulate correlated forward SDE paths on a uniform time grid $0 = t_0 < \dots < t_N = T$.
 pub fn simulate_fbsde_paths(
     sde: &ForwardSdeSpec,
@@ -422,13 +481,17 @@ pub fn simulate_fbsde_paths(
     anti: bool,
     seed: u64,
 ) -> Result<SimulatedFbsdePaths, NonlinearFbsdeError> {
-    if !maturity.is_finite() || maturity <= 0.0 || n_steps == 0 || n_paths < 2 {
-        return Err(fbsde_invalid(
-            "maturity > 0, n_steps >= 1, n_paths >= 2 required",
-        ));
-    }
     let (_, sigma0, inv_sigma0_ones) = sde.validate_and_factor()?;
-    let (d, dt) = (sde.dim(), maturity / (n_steps as f64));
+    let d = sde.dim();
+    let dt = validate_time_grid(maturity, n_steps, d)?;
+    let row_size = size_of::<Vec<f64>>() + d * size_of::<f64>();
+    if n_paths < 2
+        || (n_steps + 1)
+            .checked_mul(n_paths)
+            .is_none_or(|n| n > isize::MAX as usize / row_size)
+    {
+        return Err(fbsde_invalid("invalid path count or path storage overflow"));
+    }
     let sqrt_dt = dt.sqrt();
     let times: Vec<f64> = (0..n_steps)
         .map(|k| dt * k as f64)
@@ -459,7 +522,7 @@ pub fn simulate_fbsde_paths(
                 &anchor,
                 &mut s_hi[0][p],
                 &mut x_hi[0][p],
-            );
+            )?;
         }
     }
     Ok(SimulatedFbsdePaths {
@@ -541,12 +604,86 @@ pub enum FbsdePayoffKind {
     },
 }
 
+// For a subnormal strike 1/S can overflow before multiplication by the
+// basket level G restores finite slopes w_i G/S_i.
+fn geometric_point(state: &[f64], weights: &[f64], strike: f64) -> (f64, ScaledJetCoeff) {
+    let relative = state.iter().all(|&x| (x - strike).abs() <= strike * 0.5);
+    if relative {
+        let r = state
+            .iter()
+            .zip(weights)
+            .map(|(&x, &a)| ((x - strike) / strike).ln_1p() * a)
+            .sum::<f64>()
+            .exp_m1();
+        let k = ScaledJetCoeff::from_f64(strike);
+        (strike * r, k + k * r)
+    } else {
+        let log = state.iter().zip(weights).map(|(&x, &a)| x.ln() * a).sum();
+        let level = ScaledJetCoeff::from_log_product(1., log);
+        (level.to_f64() - strike, level)
+    }
+}
+
+fn scaled_geo_gap<T: Real>(state: &[T], weights: &[f64], strike: f64) -> Option<T> {
+    if T::derivative_order() > 2 {
+        return None;
+    }
+    let levels: Vec<_> = state.iter().map(|x| x.val()).collect();
+    let (gap, g) = geometric_point(&levels, weights, strike);
+    let slope = |i: usize| g * weights[i] / levels[i];
+    Some(T::lift_jet2_fn(state, gap, slope, |i, j| {
+        slope(i) * (weights[j] - if i == j { 1. } else { 0. }) / levels[j]
+    }))
+}
+
+fn scaled_geo_gap_simd8(state: &[TapeVar8], weights: &[f64], strike: f64) -> Option<TapeVar8> {
+    let mut slopes = vec![[0.; 8]; state.len()];
+    let mut levels = vec![0.; state.len()];
+    let gaps = std::array::from_fn(|lane| {
+        for (i, x) in state.iter().enumerate() {
+            levels[i] = x.val()[lane];
+        }
+        let (gap, g) = geometric_point(&levels, weights, strike);
+        for (i, &weight) in weights.iter().enumerate() {
+            slopes[i][lane] = (g * weight / levels[i]).to_f64();
+        }
+        gap
+    });
+    let mut out = TapeVar8::from_array(gaps);
+    for (x, slope) in state.iter().zip(slopes) {
+        out += (*x - x.val()) * F64x8::from_array(slope);
+    }
+    Some(out)
+}
+
 macro_rules! eval_payoff_body {
-    ($self:expr, $s:expr, $e:expr, $ty:ty, $pos:ident, $rec:ident, $lse:expr) => {{
+    ($self:expr, $s:expr, $e:expr, $ty:ty, $pos:ident, $rec:ident, $log_relative:ident, $scaled_geo:ident, $lse:expr) => {{
         let c = <$ty>::from_f64;
         let pos = |v: $ty| $pos(v, $e).0;
         let dot = |w: &[f64]| $s.iter().zip(w).fold(<$ty>::zero(), |a, (&x, &wi)| a + x * wi);
-        let geo = |w: &[f64]| $s.iter().zip(w).fold(<$ty>::zero(), |a, (&x, &wi)| a + x.ln() * wi).exp();
+        let geo_gap = |w: &[f64], strike: f64| {
+            let zero = <$ty>::zero();
+            let normalized = strike > 0. && w.iter().all(|&a| a >= 0.) && w.iter().sum::<f64>() == 1.;
+            if normalized && strike.is_subnormal() && $s.len() == w.len()
+                && let Some(gap) = $scaled_geo($s, w, strike)
+            {
+                return gap;
+            }
+            let log_level = $s.iter().zip(w).fold(zero, |a, (&x, &wi)| a + x.ln() * wi);
+            let gap = log_level.exp() - c(strike);
+            if !normalized {
+                return gap;
+            }
+            // Near a common strike, resolve the return before converting
+            // back to cash. Mask distant SIMD lanes before taking log1p.
+            let radius = $s.iter().fold(zero, |r, &x| r.max_val((x - c(strike)).abs()));
+            let near = c(0.5 * strike) - radius;
+            let y = $s.iter().zip(w).fold(zero, |a, (&x, &wi)| {
+                let d = near.select_ge_zero(x - c(strike), zero);
+                a + (d / strike).ln_1p() * wi
+            });
+            near.select_ge_zero(y.exp_m1() * strike, gap)
+        };
         match $self {
             Self::EuropeanCall { strike: k, asset_index: i } => pos($s[*i] - c(*k)),
             Self::EuropeanPut { strike: k, asset_index: i } => pos(c(*k) - $s[*i]),
@@ -557,12 +694,12 @@ macro_rules! eval_payoff_body {
             Self::PlusSpread { base, spread } => base.$rec($s, $e) + c(*spread),
             Self::ArithmeticBasketCall { strike: k, weights: w } => pos(dot(w) - c(*k)),
             Self::ArithmeticBasketPut { strike: k, weights: w } => pos(c(*k) - dot(w)),
-            Self::GeometricBasketCall { strike: k, weights: w } => pos(geo(w) - c(*k)),
-            Self::GeometricBasketPut { strike: k, weights: w } => pos(c(*k) - geo(w)),
+            Self::GeometricBasketCall { strike: k, weights: w } => pos(geo_gap(w, *k)),
+            Self::GeometricBasketPut { strike: k, weights: w } => pos(-geo_gap(w, *k)),
             Self::MaxCall { strike: k } => pos($s[1..].iter().fold($s[0], |a, &x| a.max_val(x)) - c(*k)),
             Self::MinPut { strike: k } => pos(c(*k) - $s[1..].iter().fold($s[0], |a, &x| a.min_val(x))),
             Self::AffineLogSpot { constant: c0, weights: w, anchor_spots: a } => {
-                $s.iter().zip(w).zip(a).fold(c(*c0), |acc, ((&x, &wi), &ai)| acc + (x / ai).ln() * wi)
+                $s.iter().zip(w).zip(a).fold(c(*c0), |acc, ((&x, &wi), &ai)| acc + $log_relative(x, ai) * wi)
             }
             Self::LogSumExpLogSpot { gamma, weights, loadings, anchor_spots } => {
                 ($lse)(*gamma, weights, loadings, anchor_spots, $s)
@@ -601,6 +738,9 @@ impl FbsdePayoffKind {
     }
 
     pub fn validate(&self, d: usize, gbm: bool) -> Result<(), NonlinearFbsdeError> {
+        if d == 0 {
+            return Err(fbsde_invalid("empty payoff state"));
+        }
         let fv = |v: &[f64]| v.len() == d && v.iter().all(|x| x.is_finite());
         let pv = |v: &[f64]| v.len() == d && v.iter().all(|&x| x.is_finite() && x > 0.0);
         let nn = |k: &f64| k.is_finite() && *k >= 0.0;
@@ -688,6 +828,8 @@ impl FbsdePayoffKind {
             T,
             smooth_pos_and_d1_real,
             eval_real,
+            log_relative,
+            scaled_geo_gap,
             |g: f64, w: &[f64], l: &[Vec<f64>], anc: &[f64], s: &[T]| {
                 let mut mx = f64::NEG_INFINITY;
                 let exps: Vec<T> = w
@@ -695,7 +837,7 @@ impl FbsdePayoffKind {
                     .enumerate()
                     .map(|(m, &wm)| {
                         let e = (0..s.len())
-                            .fold(T::zero(), |a, i| a + (s[i] / anc[i]).ln() * l[m][i])
+                            .fold(T::zero(), |a, i| a + log_relative(s[i], anc[i]) * l[m][i])
                             * g
                             + T::from_f64(wm.ln());
                         mx = mx.max(e.val());
@@ -717,15 +859,17 @@ impl FbsdePayoffKind {
             TapeVar8,
             smooth_pos_and_d1_simd8,
             eval_simd8,
+            log_relative_simd8,
+            scaled_geo_gap_simd8,
             |g: f64, w: &[f64], l: &[Vec<f64>], anc: &[f64], s: &[TapeVar8]| {
                 let mut mx = [f64::NEG_INFINITY; 8];
                 let exps: Vec<TapeVar8> = w
                     .iter()
                     .enumerate()
                     .map(|(m, &wm)| {
-                        let e = (0..s.len())
-                            .fold(TapeVar8::zero(), |a, i| a + (s[i] / anc[i]).ln() * l[m][i])
-                            * g
+                        let e = (0..s.len()).fold(TapeVar8::zero(), |a, i| {
+                            a + log_relative_simd8(s[i], anc[i]) * l[m][i]
+                        }) * g
                             + wm.ln();
                         for (slot, &ea) in mx.iter_mut().zip(e.to_array().iter()) {
                             *slot = slot.max(ea);
@@ -835,15 +979,26 @@ impl FbsdeObstacleSpec {
         s: &[f64],
         eps: f64,
     ) -> Result<(Option<f64>, Option<f64>), NonlinearFbsdeError> {
-        if (self.can_exercise(k) || self.can_cancel(k)) && s.iter().any(|v| !v.is_finite()) {
-            return Err(NonlinearFbsdeError::NonFinite("obstacle bound"));
+        if !is_valid_smoothing_eps(eps) {
+            return Err(fbsde_invalid("invalid obstacle smoothing"));
+        }
+        if self.can_exercise(k) || self.can_cancel(k) {
+            if s.iter().any(|v| !v.is_finite()) {
+                return Err(NonlinearFbsdeError::NonFinite("obstacle bound"));
+            }
+            for payoff in [self.active_lower(k), self.active_upper(k)]
+                .into_iter()
+                .flatten()
+            {
+                payoff.validate(s.len(), s.iter().all(|&x| x > 0.))?;
+            }
         }
         let (lo, hi) = self.eval_bounds_real(k, s, eps);
         if lo.is_some_and(|v| !v.is_finite()) || hi.is_some_and(|v| !v.is_finite()) {
             return Err(NonlinearFbsdeError::NonFinite("obstacle bound"));
         }
         if let (Some(l), Some(u)) = (lo, hi)
-            && l > u + 1e-10
+            && l > u
         {
             return Err(fbsde_invalid(format!(
                 "obstacle violated at step {k}: L={l:.4e} > U={u:.4e}"
@@ -877,12 +1032,13 @@ pub struct NonlinearFbsdeProblem {
 
 impl NonlinearFbsdeProblem {
     pub fn validate(&self) -> Result<ForwardSdeFactorization, NonlinearFbsdeError> {
-        if !self.maturity.is_finite() || self.maturity <= 0.0 || self.n_steps == 0 {
-            return Err(fbsde_invalid("maturity > 0 and n_steps >= 1 required"));
-        }
         let f = self.forward_sde.validate_and_factor()?;
         let (d, gbm) = (self.forward_sde.dim(), self.forward_sde.is_gbm());
+        let dt = validate_time_grid(self.maturity, self.n_steps, d)?;
         self.driver.validate()?;
+        let bounds = self.driver.dual_bounds_meta(&f.2);
+        dual_bounds::disc_step_factor(bounds.beta_min, dt)?;
+        dual_bounds::disc_step_factor(bounds.beta_max, dt)?;
         self.terminal_payoff.validate(d, gbm)?;
         self.obstacle.validate(d, self.n_steps, gbm)?;
         Ok(f)
@@ -938,7 +1094,9 @@ impl FbsdeBasisKind {
             return Err(fbsde_invalid("dim out of bounds"));
         }
         let fit = |m: usize| {
-            m <= 8 && binomial_bounded(dim + m, m, MAX_FBSDE_BASIS_DIM + 1) <= MAX_FBSDE_BASIS_DIM
+            m <= 8
+                && ql_math::total_degree_basis_size(dim, m)
+                    .is_some_and(|n| n <= MAX_FBSDE_BASIS_DIM)
         };
         let ok = match *self {
             Self::HermitePolynomial { degree: m } => fit(m),
@@ -952,7 +1110,7 @@ impl FbsdeBasisKind {
                 ..
             } => {
                 nf > 0
-                    && nf + dim < MAX_FBSDE_BASIS_DIM
+                    && nf < MAX_FBSDE_BASIS_DIM - dim
                     && ls.is_none_or(|x| x.is_finite() && x > 0.0)
             }
             Self::ChebyshevTensorTrain {
@@ -976,36 +1134,6 @@ impl FbsdeBasisKind {
             Err(fbsde_invalid("invalid FbsdeBasisKind parameters"))
         }
     }
-}
-
-fn binomial_bounded(n: usize, k: usize, cap: usize) -> usize {
-    let (k, mut acc) = (k.min(n.saturating_sub(k)), 1u128);
-    for i in 1..=k {
-        acc = acc.saturating_mul((n - k + i) as u128) / (i as u128);
-        if acc >= cap as u128 {
-            return cap;
-        }
-    }
-    acc as usize
-}
-
-pub(crate) fn generate_total_degree_multi_indices(dim: usize, max_deg: usize) -> Vec<Vec<usize>> {
-    fn rec(ax: usize, rem: usize, d: usize, cur: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
-        if ax == d {
-            out.push(cur.clone());
-            return;
-        }
-        for deg in 0..=rem {
-            cur[ax] = deg;
-            rec(ax + 1, rem - deg, d, cur, out);
-        }
-        cur[ax] = 0;
-    }
-    let (mut res, mut cur) = (Vec::new(), vec![0usize; dim]);
-    for tot in 0..=max_deg {
-        rec(0, tot, dim, &mut cur, &mut res);
-    }
-    res
 }
 
 #[derive(Clone, Debug)]
@@ -1033,26 +1161,23 @@ pub(crate) struct SliceBasis {
 
 pub(crate) fn compute_slice_stats_real<T: Real>(coords_k: &[Vec<T>]) -> (Vec<T>, Vec<T>) {
     let (d, inv_n) = (coords_k[0].len(), 1.0 / (coords_k.len() as f64));
-    let (mut mean, mut inv_std) = (vec![T::zero(); d], vec![T::zero(); d]);
-    for row in coords_k {
-        for j in 0..d {
-            mean[j] += row[j] * inv_n;
-        }
-    }
-    for j in 0..d {
-        let mut var = T::zero();
-        for r in coords_k {
-            let df = r[j] - mean[j];
-            var += df * df * inv_n;
-        }
-        inv_std[j] = T::one()
-            / if var.val() > 1e-12 {
-                var.sqrt()
+    (0..d)
+        .map(|j| {
+            // A fixed variance floor changes the effective ridge penalty when
+            // state units change. Only a constant slice needs a default scale.
+            let column: Vec<_> = coords_k.iter().map(|row| row[j]).collect();
+            let (centered, mean, unit) = crate::regression::centered_column(&column);
+            let var = centered
+                .into_iter()
+                .fold(T::zero(), |a, v| a + v * v * inv_n);
+            let inv_std = if var.val() == 0. {
+                T::from_f64(1e6)
             } else {
-                T::from_f64(1e-6)
+                T::one() / var.sqrt() / unit
             };
-    }
-    (mean, inv_std)
+            (mean, inv_std)
+        })
+        .unzip()
 }
 
 macro_rules! eval_1d_basis {
@@ -1062,17 +1187,20 @@ macro_rules! eval_1d_basis {
         for i in 0..d {
             let (off, z) = (i * deg1, ($x[i] - $mean[i]) * $inv_std[i]);
             p[off] = <$ty>::one();
-            let u = if let Some(c) = $clip {
-                (z / c).tanh()
+            let (u, du) = if let Some(c) = $clip {
+                let arg = z / c;
+                let u = arg.tanh();
+                // sech(x) stays representable after tanh(x) rounds to ±1.
+                let sech = (u.abs() + 1.) * (-arg.abs()).exp();
+                (u, (sech * $inv_std[i] / c) * sech)
             } else {
-                z
+                (z, <$ty>::one())
             };
             if $deg >= 1 {
                 p[off + 1] = u;
                 dp[off + 1] = <$ty>::one();
             }
-            if let Some(c) = $clip {
-                let du = (<$ty>::one() - u * u) * $inv_std[i] / c;
+            if $clip.is_some() {
                 for n in 2..=$deg {
                     p[off + n] = u * p[off + n - 1] * 2.0 - p[off + n - 2];
                     dp[off + n] =
@@ -1109,9 +1237,9 @@ impl SliceBasis {
         }
         let (d, (mean, inv_std)) = (coords_k[0].len(), compute_slice_stats_real(coords_k));
         let inner = match kind {
-            FbsdeBasisKind::HermitePolynomial { degree } => Self::poly_kind(d, degree, None),
+            FbsdeBasisKind::HermitePolynomial { degree } => Self::poly_kind(d, degree, None)?,
             FbsdeBasisKind::ChebyshevPolynomial { degree, clip_sigma } => {
-                Self::poly_kind(d, degree, Some(clip_sigma))
+                Self::poly_kind(d, degree, Some(clip_sigma))?
             }
             FbsdeBasisKind::CosineRandomFourier {
                 num_features,
@@ -1139,7 +1267,7 @@ impl SliceBasis {
                     3..=4 => degree.min(3),
                     _ => degree.min(2),
                 };
-                Self::poly_kind(d, eff, None)
+                Self::poly_kind(d, eff, None)?
             }
         };
         Ok(Self {
@@ -1150,18 +1278,26 @@ impl SliceBasis {
         })
     }
 
-    fn poly_kind(d: usize, degree: usize, clip_sigma: Option<f64>) -> SliceBasisKind {
+    fn poly_kind(
+        d: usize,
+        degree: usize,
+        clip_sigma: Option<f64>,
+    ) -> Result<SliceBasisKind, NonlinearFbsdeError> {
         let (mut isf, mut fact) = (vec![1.0_f64; degree + 1], 1.0_f64);
         for (m, slot) in isf.iter_mut().enumerate().skip(1) {
             fact *= m as f64;
             *slot = 1.0 / fact.sqrt();
         }
-        SliceBasisKind::Poly {
+        let mut multi_indices = crate::regression::enumerate_total_degree(d, degree)
+            .ok_or_else(|| fbsde_invalid("polynomial design too large"))?;
+        // Keep the original degree-first order without repeating lower-degree terms.
+        multi_indices.sort_by_key(|row| row.iter().sum::<usize>());
+        Ok(SliceBasisKind::Poly {
             degree,
-            multi_indices: generate_total_degree_multi_indices(d, degree),
+            multi_indices,
             clip_sigma,
             inv_sqrt_fact: isf,
-        }
+        })
     }
 
     pub(crate) fn len(&self) -> usize {

@@ -145,3 +145,27 @@ fn invalid_term_structures_and_excess_work_are_not_repaired() {
         Err(ChoiError::WorkLimit)
     ));
 }
+
+#[test]
+fn the_unrounded_sum_decides_exercise_for_known_and_flat_variance_fixings() {
+    let cfg = ChoiConfig::default();
+    for (historical, expected) in [
+        ([1., 1f64.next_up()], f64::EPSILON / 2.),
+        ([2., 1e-200], 0.5e-200),
+    ] {
+        for order in [historical, [historical[1], historical[0]]] {
+            assert_eq!(price(&order, &[], 1., 1., 1., Call, cfg).unwrap(), expected);
+            let today = fixing(0., order[1], 0.);
+            assert_eq!(
+                price(&order[..1], &[today], 1., 1., 1., Call, cfg).unwrap(),
+                expected
+            );
+        }
+    }
+    let fixings = [fixing(0.5, 1., 1e-40), fixing(1., 1f64.next_up(), 1e-40)];
+    compare(
+        price(&[], &fixings, 1., 1., 1., Call, cfg).unwrap(),
+        f64::EPSILON / 2.,
+        1e-30,
+    );
+}

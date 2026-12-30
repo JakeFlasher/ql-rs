@@ -25,6 +25,30 @@ fn close(x: f64, y: f64, t: f64) {
     assert!((x - y).abs() < t, "{x} vs {y}");
 }
 #[test]
+fn nonfinite_quote_restores_the_projection_tape() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    let _guard = TapeScope::guard();
+    let idx = Arc::new(RateIndex::sofr());
+    let start = d(7, 1);
+    let future =
+        DatedOvernightFuture::try_new(idx.clone(), start, d(7, 12), Avg::Compounded).unwrap();
+    let curve = FlatForwardCurve::new(start, TapeScope::with_active(|t| t.input(0.03)));
+    let m = OvernightMarket {
+        as_of: start,
+        history: &IndexFixings::empty(&idx),
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        future.price(&m, TapeVar::from_f64(f64::MAX), false),
+        Err(OvernightFutureError::InvalidQuote),
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
 fn mixed_contract_price_and_convexity_risk() {
     let idx = Arc::new(RateIndex::sofr());
     for (mode, unknown, known) in [

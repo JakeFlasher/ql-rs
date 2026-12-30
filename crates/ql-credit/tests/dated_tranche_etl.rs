@@ -220,6 +220,39 @@ fn flat_clock_preserves_common_risk_and_rejects_an_unidentified_moving_mark() {
 }
 
 #[test]
+fn nested_clock_and_its_repeated_cap_anchor_keep_the_shared_mark() {
+    use ql_ad::{Jet1, TapeScope, TapeVar};
+    type J = Jet1<TapeVar>;
+    let guard = TapeScope::guard_with_hessian();
+    let [m, other] =
+        TapeScope::with_active(|g| [J::variable(g.input(0.1875)), J::variable(g.input(0.1875))]);
+    let pillar = |t, anchor| row(t, &[0.25, 0.5], &[m / 1.5, anchor], m);
+    let invalid = pillar(10, other);
+    let before = TapeScope::with_active(|g| g.len());
+    assert!(matches!(
+        DatedEtlSurface::new(day(0), 0.5, vec![invalid], &[]),
+        Err(TrancheError::UndefinedRisk)
+    ));
+    assert_eq!(before, TapeScope::with_active(|g| g.len()));
+    let s = DatedEtlSurface::new(
+        day(0),
+        0.5,
+        vec![pillar(10, m), pillar(20, m)],
+        &[(day(15), m)],
+    )
+    .unwrap();
+    let loss = s
+        .expected_layer_loss(day(12), J::from_f64(0.25), J::from_f64(0.375))
+        .unwrap();
+    near(loss.dv.val(), 1. / 6., 1e-15);
+    near(
+        guard.stop().unwrap().gradient_from(loss.v).gradient(m.v),
+        1. / 6.,
+        1e-15,
+    );
+}
+
+#[test]
 fn inputs_must_represent_ordered_losses_and_an_anchored_clock() {
     let p = || row(10, &[0., 0.25, 0.5], &[0., 0.1, 0.14], 0.14);
     let create = |p, c: &[(Date, f64)]| DatedEtlSurface::new(day(0), 0.5, vec![p], c);

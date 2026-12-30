@@ -104,7 +104,7 @@ fn partial_linear_ratio_prices_and_risk_match_independent_gaussian_path_integral
         }
         let q = out.nominal_quote.unwrap();
         assert_eq!(q.accrued_per_100.val, 0.);
-        assert_eq!(q.clean_per_100, q.dirty_per_100);
+        assert_eq!(q.clean_per_100.into_parts(), q.dirty_per_100.into_parts());
         assert!(out.book_npv.val < out.settlement_value.val);
     }
     // Par means original face even if the full indexed redemption is 110 per 100.
@@ -281,4 +281,86 @@ fn two_unknown_months_require_a_basket_law_not_two_marginals_or_a_clipped_mean()
         )
         .unwrap();
     assert_eq!(zero.book_npv, 0.);
+}
+
+#[test]
+fn terminal_floor_offsets_growth_only_redemption_through_partial_and_known_months() {
+    let full = bond(100., CpiBondPrincipal::Full);
+    let growth = bond(100., CpiBondPrincipal::GrowthOnly);
+    let index = MonthlyCpiIndex::us_cpi();
+    let last = growth.real_cashflows().len() - 1;
+    let down = 100.0_f64.next_down();
+    for (x, y) in [(down, 100.), (down, down), (70., 101.), (130., 99.)] {
+        let history = MonthlyCpiHistory::try_new(&index, vec![(d(2, 1), x), (d(3, 1), y)]).unwrap();
+        let now = d(5, 30);
+        let dates = CpiBondDates {
+            book: now,
+            settlement: now,
+            include_book_date_cash: false,
+        };
+        let pv = full
+            .principal_floor(
+                now,
+                &history,
+                &FlatForwardCurve::new(now, 0.),
+                &Dc::Act365Fixed,
+                dates,
+                |_| panic!("both prints known"),
+            )
+            .unwrap()
+            .book_npv;
+        let cash = growth
+            .cashflow(
+                last,
+                now,
+                &history,
+                |_| -> Result<f64, ql_fixed_income::DatedCpiBondError> {
+                    panic!("both prints known")
+                },
+            )
+            .unwrap()
+            .amount;
+        // May 31 interpolates 1 day of February and 30 days of March.
+        let growth_amount = ((x - 100.) + 30. * (y - 100.)) / 31. * 1e4;
+        near(cash, growth_amount, growth_amount.abs() * 1e-14);
+        near(pv, (-growth_amount).max(0.), growth_amount.abs() * 1e-14);
+    }
+
+    // Only the first print is known. Its loss is smaller than one ulp of
+    // the remaining basket's strike, but is still a positive intrinsic put.
+    let now = d(4, 8);
+    let dates = CpiBondDates {
+        book: now,
+        settlement: now,
+        include_book_date_cash: false,
+    };
+    let history = MonthlyCpiHistory::try_new(&index, vec![(d(2, 1), down)]).unwrap();
+    let mu = Dual::<1>::variable(1., 0);
+    for model in [
+        OptionletModel::Normal,
+        OptionletModel::ShiftedLognormal {
+            shift: Dual::from_value(1.),
+        },
+    ] {
+        let pv = full
+            .principal_floor(
+                now,
+                &history,
+                &FlatForwardCurve::new(now, Dual::from_value(0.)),
+                &Dc::Act365Fixed,
+                dates,
+                |e| {
+                    assert_eq!(e.strike, 1.);
+                    Ok(CpiFloorLaw {
+                        model,
+                        mean_ratio: mu,
+                        total_std_dev: Dual::from_value(0.),
+                    })
+                },
+            )
+            .unwrap()
+            .book_npv;
+        near(pv.val, (100. - down) / 31. * 1e4, 1e-25);
+        near(pv.d[0], -1e6 * 30. / 31., 1e-9);
+    }
 }

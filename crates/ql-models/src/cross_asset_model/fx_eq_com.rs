@@ -3,9 +3,32 @@
 
 use super::CrossAssetError;
 use super::lgm1f::{eval_piecewise_at, normalize_piecewise_values, validate_knot_times};
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff as Wide};
 use ql_curves::{DiscountCurve, YieldTermStructure, ZeroCurve};
-use ql_math::ou_moments::decay_ratio;
+use ql_math::scaled_math::scaled_sqrt;
+
+// A finite σ² Δt does not require σ² to fit in the return type.
+fn variance_increment<T: Real>(sigma: T, dt: f64, total: f64) -> T {
+    if dt == 0. {
+        return T::zero();
+    }
+    let v = sigma.val();
+    let w = dt / total;
+    if !(v * v).is_normal() || !w.is_normal() {
+        return T::sum_products(&[(Wide::from_f64(dt) / total, [sigma, sigma])]);
+    }
+    // Preserve the usual price operation order while contracting
+    // both derivative seeds with the interval before rounding.
+    let h = Wide::from_f64(w) * 2.;
+    T::lift_jet2(
+        &[sigma],
+        v * v * w,
+        &ql_ad::Jet2Term {
+            grad: [h * v],
+            hess: [[h]],
+        },
+    )
+}
 
 pub(super) fn build_cumulative_variance<T: Real>(times: &[f64], vols: &[T]) -> Vec<T> {
     let mut cum = Vec::with_capacity(times.len() + 1);
@@ -14,7 +37,7 @@ pub(super) fn build_cumulative_variance<T: Real>(times: &[f64], vols: &[T]) -> V
     for (m, &t_end) in times.iter().enumerate() {
         let t_start = if m == 0 { 0.0 } else { times[m - 1] };
         let v = vols[m];
-        acc += v * v * (t_end - t_start);
+        acc += variance_increment(v, t_end - t_start, 1.);
         cum.push(acc);
     }
     cum
@@ -33,7 +56,96 @@ pub(super) fn eval_cumulative_variance<T: Real>(
     let idx = times.partition_point(|&knot| knot <= t);
     let start = if idx == 0 { 0.0 } else { times[idx - 1] };
     let v = vols[idx.min(vols.len() - 1)];
-    cum_at_knots[idx] + v * v * (t - start)
+    cum_at_knots[idx] + variance_increment(v, t - start, 1.)
+}
+
+// At a knot the step to its right starts the window. The step to
+// its left ends it. No midpoint or cumulative subtraction is needed.
+fn variance_window<'a, T: Real>(
+    times: &'a [f64],
+    vols: &'a [T],
+    t0: f64,
+    t1: f64,
+) -> (&'a [T], impl Iterator<Item = f64> + 'a) {
+    let first = times.partition_point(|&k| k <= t0);
+    let last = times.partition_point(|&k| k < t1).max(first);
+    let mut start = t0;
+    let widths = times[first..last]
+        .iter()
+        .copied()
+        .chain([t1])
+        .map(move |end| {
+            let dt = end - start;
+            start = end;
+            dt
+        });
+    (&vols[first..=last], widths)
+}
+
+// Keep the sum of squares and its partials scaled until the final norm.
+pub(super) fn weighted_rms<T: Real>(vols: &[T], weights: &[Wide]) -> T {
+    let variance = weights
+        .iter()
+        .zip(vols)
+        .fold(Wide::ZERO, |acc, (&w, &s)| acc + w * s.val() * s.val());
+    if variance.is_zero() {
+        return T::zero();
+    }
+    let width = scaled_sqrt(variance);
+    if T::has_nested_derivatives() {
+        let terms = weights
+            .iter()
+            .zip(vols)
+            .map(|(&w, &s)| (w / variance, [s, s]))
+            .collect::<Vec<_>>();
+        return normalized_width(&terms, width.to_f64());
+    }
+    let grad = |i: usize| weights[i] * vols[i].val() / width;
+    T::lift_jet2_fn(vols, width.to_f64(), grad, |i, j| {
+        let diagonal = if i == j { weights[i] } else { Wide::ZERO };
+        (diagonal - grad(i) * grad(j)) / width
+    })
+}
+
+// A tangent over a second-order scalar needs the underlying square
+// root, since the local Hessian alone cannot supply its third derivative.
+pub(super) fn normalized_width<T: Real>(terms: &[(Wide, [T; 2])], width: f64) -> T {
+    let q = T::sum_products(terms);
+    (q - q.val() + 1.).sqrt() * width
+}
+
+pub(super) fn piecewise_rms<T: Real>(times: &[f64], vols: &[T], t0: f64, t1: f64) -> T {
+    let (slice, widths) = variance_window(times, vols, t0, t1);
+    if slice.len() == 1 {
+        return slice[0];
+    }
+    // Keep the original step reduction in the ordinary simulation range.
+    if slice.iter().all(|v| (1e-50..=1e50).contains(&v.val())) {
+        return avg_piecewise_vol_sq(times, vols, t0, t1).sqrt();
+    }
+    let weights = widths
+        .map(|dt| Wide::from_f64(dt) / (t1 - t0))
+        .collect::<Vec<_>>();
+    weighted_rms(slice, &weights)
+}
+
+pub(super) fn piecewise_variance<T: Real>(times: &[f64], vols: &[T], t0: f64, t1: f64) -> T {
+    let (slice, widths) = variance_window(times, vols, t0, t1);
+    slice.iter().zip(widths).fold(T::zero(), |sum, (&v, dt)| {
+        sum + variance_increment(v, dt, 1.)
+    })
+}
+
+/// Time-averaged squared volatility with the instantaneous limit at t0.
+pub(super) fn avg_piecewise_vol_sq<T: Real>(times: &[f64], vols: &[T], t0: f64, t1: f64) -> T {
+    if t1 <= t0 {
+        let v = eval_piecewise_at(times, vols, t0.max(0.));
+        return v * v;
+    }
+    let (slice, widths) = variance_window(times, vols, t0, t1);
+    slice.iter().zip(widths).fold(T::zero(), |sum, (&v, dt)| {
+        sum + variance_increment(v, dt, t1 - t0)
+    })
 }
 
 /// Piecewise-constant Black-Scholes FX log-spot volatility component for foreign currency $i \ge 1$.
@@ -108,6 +220,14 @@ impl<T: Real> FxBsComponent<T> {
         eval_cumulative_variance(&self.times, &self.vols, &self.cum_var_at_knots, t)
     }
 
+    pub(super) fn variance_between(&self, start: f64, end: f64) -> T {
+        if start == 0. {
+            self.variance(end)
+        } else {
+            piecewise_variance(&self.times, &self.vols, start, end)
+        }
+    }
+
     /// Reconstructs FX spot $S_{\mathrm{FX}}(t) = \exp(x_t)$ from log-spot state $x_t$.
     #[inline]
     pub fn spot_from_log(&self, log_spot: T) -> T {
@@ -149,6 +269,17 @@ impl<T: Real> DividendYieldSpec<T> {
             Self::Discount(c) => c.discount_factor(t),
             Self::Zero(c) => c.discount_factor(t),
         }
+    }
+
+    pub(crate) fn log_growth(&self, start: f64, end: f64) -> super::CamResult<T> {
+        let ds = super::cpos(self.discount_factor(start), "dividend discount")?;
+        let dt = super::cpos(self.discount_factor(end), "dividend discount")?;
+        let growth = match self {
+            Self::Flat(q) => *q * (end - start),
+            Self::Discount(c) => ql_curves::log_discount_ratio(c, start, ds, end, dt),
+            Self::Zero(c) => ql_curves::log_discount_ratio(c, start, ds, end, dt),
+        };
+        super::cfin(growth, "dividend carry")
     }
 
     pub(crate) fn is_valid(&self) -> bool {
@@ -375,26 +506,7 @@ impl<T: Real> ComSchwartzComponent<T> {
         if t1 <= t0 {
             return T::zero();
         }
-        let n_seg = self.times.len() + 1;
-        let mut total = T::zero();
-        for m in 0..n_seg {
-            let seg_start = if m == 0 { 0.0 } else { self.times[m - 1] };
-            let seg_end = if m < self.times.len() {
-                self.times[m]
-            } else {
-                f64::INFINITY
-            };
-            let a = t0.max(seg_start);
-            let b = t1.min(seg_end);
-            if b > a {
-                let dt = b - a;
-                let sig = self.vols[m];
-                let decay_to_big_t = (-self.kappa * (2.0 * (big_t - b))).exp();
-                let seg_int = decay_to_big_t * decay_ratio(self.kappa * (2.0 * dt)) * dt;
-                total += sig * sig * seg_int;
-            }
-        }
-        total
+        super::com_implied_and_engine::com_forward_variance(self, t0, t1, big_t, false)
     }
 
     /// Conditional Schwartz commodity futures/forward price
@@ -432,7 +544,10 @@ impl<T: Real> ComSchwartzComponent<T> {
             {
                 return Err(CrossAssetError::NonFiniteInput("commodity forward inputs"));
             }
-            Ok(self.conditional_forward_price(initial_forward_big_t, t, big_t, z_com))
+            super::cpos(
+                self.conditional_forward_price(initial_forward_big_t, t, big_t, z_com),
+                "commodity forward price",
+            )
         })
     }
 }

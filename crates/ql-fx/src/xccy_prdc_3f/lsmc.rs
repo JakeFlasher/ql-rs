@@ -8,19 +8,21 @@
 //!   evaluating the frozen Stage-1 exercise policy for unbiased pricing, unbiased pair standard
 //!   error, and smooth pathwise Danskin sensitivities.
 
-use crate::TargetRedemptionStyle;
 use crate::xccy_prdc_3f::model::{
     FxSkewSpec, XccyHybrid3fModel, XccyMarketCurves, XccyPrdc3fError, merged_knots,
 };
 use crate::xccy_prdc_3f::{
-    CallableTarnPrdcSpec, PrdcKnockoutTiming, PrecomputedSwapCurve, XccyBermudanSwaptionSpec,
+    CallableTarnPrdcSpec, PrdcPath, PrecomputedSwapCurve, XccyBermudanSwaptionSpec,
     XccyNotionalSpec, constant_domestic_leg_pv_at, constant_foreign_leg_pv_at,
     constant_xccy_swap_pv_at, mtm_domestic_reset_entry_adj, mtm_domestic_reset_period_pv_at,
-    mtm_foreign_reset_entry_adj, mtm_foreign_reset_period_pv_at, prdc_period_coupon_fraction,
+    mtm_foreign_reset_entry_adj, mtm_foreign_reset_period_pv_at,
 };
 use nalgebra::{DMatrix, DVector};
 use ql_ad::{Real, TapeScope};
-use ql_math::ou_moments::{decay_moment2, decay_ratio};
+use ql_math::ou_moments::{
+    b_difference_moments, decay_moment2, decay_ratio, exponential_b, exponential_difference_square,
+    integrated_b_product, integrated_decay_square, projected_std_dev,
+};
 use ql_mc::PhiloxRng;
 
 /// Configuration for the 2-pass out-of-sample LSMC companion pricer.
@@ -96,22 +98,145 @@ pub struct LsmcReport<T: Real = f64> {
 // Precomputed 3F SDE Simulation Schedule
 // =============================================================================
 
+const MAX_SIM_STEPS: usize = 4096;
+
+// Keep the original three Brownian increments at (path, step). Both
+// antithetic partners reuse the same five draws with opposite signs.
+// The fourth lane and the high-bit step range were previously unused.
+#[inline]
+fn innovations(rng: PhiloxRng, pair: usize, step: usize, sign: f64) -> [f64; 5] {
+    debug_assert!(step < MAX_SIM_STEPS);
+    let path = pair as u64;
+    let u = step as u32;
+    let [a, b, c, d] = rng.normal4(path, u);
+    let e = rng.normal4(path, u | 0x8000_0000)[0];
+    [a, b, c, d, e].map(|z| sign * z)
+}
+
+// On the unit step, center B_x(u) about its mean. For large x use
+// x * B_x instead, so that its variance needs no large subtractions.
+fn centered_covariance<T: Real>(x: T, y: T) -> T {
+    match (x.val() > 1., y.val() > 1.) {
+        (false, false) => integrated_b_product(x, y, 1.) - decay_moment2(x) * decay_moment2(y),
+        (true, true) => decay_ratio(x + y) - decay_ratio(x) * decay_ratio(y),
+        (true, false) => decay_ratio(x) * decay_moment2(y) - exponential_b(x, y, 1.),
+        (false, true) => decay_ratio(y) * decay_moment2(x) - exponential_b(y, x, 1.),
+    }
+}
+
+// Near equal reversions compute sqrt(1-corr²) from the divided difference
+// orthogonal to the constant and to the first centered loading.
+fn bridge_residual<T: Real>(x: T, y: T) -> T {
+    let (a, b) = if x.val() <= y.val() { (x, y) } else { (y, x) };
+    let gap = b - a;
+    if a.val() > 35. {
+        // Retain the projection on the constant when exponentials vanish.
+        let (u, v) = (T::from_f64(2.) / a, T::from_f64(2.) / b);
+        return (gap / (a + b)) * ((T::one() - u - v) / ((T::one() - u) * (T::one() - v))).sqrt();
+    }
+    let ([ma, md, aa, ad, dd], vb) = if a.val() > 1. && gap.val() <= 0.25 {
+        // Center the exponential loading directly. The common constant
+        // in B drops out and the two positive scales cancel in corr².
+        (
+            [
+                decay_ratio(a),
+                exponential_b(a, gap, 1.),
+                decay_ratio(a * 2.),
+                exponential_b(a * 2., gap, 1.),
+                exponential_difference_square(a + b, gap),
+            ],
+            centered_covariance(b, b),
+        )
+    } else {
+        let mean = decay_moment2(b);
+        (
+            b_difference_moments(a, b, 1., |u| (0., u)),
+            integrated_decay_square(b) - mean * mean,
+        )
+    };
+    let var = aa - ma * ma;
+    let cov = ad - ma * md;
+    let orth = dd - md * md - cov * (cov / var);
+    gap * (orth / vb).sqrt()
+}
+
+// The two rate bridges are independent of all three Brownian increments.
+// Their correlation is rho times the overlap of their centered loadings.
+fn bridge_pair<T: Real>(x: T, y: T, rho: T) -> (T, T, [T; 2]) {
+    let sx = centered_covariance(x, x).sqrt();
+    let independent = (T::one() - rho) * (T::one() + rho);
+    if x.val() == y.val() && !x.has_nonzero_derivative_lanes() && !y.has_nonzero_derivative_lanes()
+    {
+        return (sx, sx, [rho, independent.sqrt()]);
+    }
+    let sy = centered_covariance(y, y).sqrt();
+    let corr = centered_covariance(x, y) / sx / sy;
+    let pair = if rho.val().abs() > 0.9 && corr.val() > 1. - 1e-4 {
+        let r = bridge_residual(x, y);
+        [
+            rho * (T::one() - r * r).sqrt(),
+            projected_std_dev(rho * r, independent),
+        ]
+    } else {
+        let p = rho * corr;
+        [p, ((T::one() - p) * (T::one() + p)).sqrt()]
+    };
+    (sx, sy, pair)
+}
+
+struct RateStep<T: Real> {
+    decay: T,
+    loading: T,
+    state: [T; 2],
+    integral: [T; 2],
+    dphi: T,
+}
+
+impl<T: Real> RateStep<T> {
+    fn new(x: T, h: f64, sigma: T, bridge: T, dphi: T) -> Self {
+        // J = integral B_a dW. The terminal innovation is dW - a J.
+        // Project both components onto the same increment and bridge.
+        let (j, e) = if x.val() > 1. {
+            (bridge / x, bridge)
+        } else {
+            (bridge, bridge * x)
+        };
+        let d = decay_ratio(x);
+        let s = sigma * h.sqrt();
+        Self {
+            decay: (-x).exp(),
+            loading: d * h,
+            state: [s * d, -s * e],
+            integral: [s * decay_moment2(x) * h, s * j * h],
+            dphi,
+        }
+    }
+
+    fn primal(&self) -> RateStep<f64> {
+        RateStep {
+            decay: self.decay.val(),
+            loading: self.loading.val(),
+            state: self.state.map(Real::val),
+            integral: self.integral.map(Real::val),
+            dphi: self.dphi.val(),
+        }
+    }
+
+    #[inline]
+    fn advance(&self, x: &mut T, z: T, bridge: T) -> T {
+        let di = self.loading * *x + self.integral[0] * z + self.integral[1] * bridge + self.dphi;
+        *x = self.decay * *x + self.state[0] * z + self.state[1] * bridge;
+        di
+    }
+}
+
 struct SimStep<T: Real> {
     t_lo: f64,
     h: f64,
     sqrt_h: f64,
-    ed: T,
-    bd: T,
-    sd_step: T,
-    alpha_d: T,
-    dphi_d: T,
-    ef: T,
-    bf: T,
-    sf_step: T,
-    sf_mid: T,
-    alpha_f: T,
-    quanto_int_f: T,
-    dphi_f: T,
+    domestic: RateStep<T>,
+    foreign: RateStep<T>,
+    bridge: [T; 2],
     sig_fx_base: T,
     fwd_lo: T,
 }
@@ -150,14 +275,10 @@ impl<T: Real> SimSchedule<T> {
             knots.push(0.0);
         }
 
-        const MAX_SIM_STEPS: usize = 4096;
         let mut grid_times = vec![0.0];
         for w in knots.windows(2) {
             let (ta, tb) = (w[0], w[1]);
             let dt = tb - ta;
-            if dt <= 1e-14 {
-                continue;
-            }
             let n_sub = ((dt * substeps_per_year as f64).ceil() as usize).max(1);
             if grid_times.len().saturating_add(n_sub) > MAX_SIM_STEPS + 1 {
                 return Err(XccyPrdc3fError::GridLimitExceeded(
@@ -181,14 +302,8 @@ impl<T: Real> SimSchedule<T> {
         let mut search_from = 0usize;
         for &te in event_times {
             let pos = grid_times[search_from..].partition_point(|&tg| tg < te);
-            let cand_hi = (search_from + pos).min(grid_times.len() - 1);
-            let cand_lo = cand_hi.saturating_sub(1);
-            let idx = if (grid_times[cand_lo] - te).abs() <= (grid_times[cand_hi] - te).abs() {
-                cand_lo
-            } else {
-                cand_hi
-            };
-            if (grid_times[idx] - te).abs() > 1e-10 {
+            let idx = search_from + pos;
+            if grid_times.get(idx) != Some(&te) {
                 return Err(XccyPrdc3fError::InvalidInput(
                     "failed to align LSMC event time to simulation grid",
                 ));
@@ -220,41 +335,24 @@ impl<T: Real> SimSchedule<T> {
             let t_hi = grid_times[s + 1];
             let h = t_hi - t_lo;
             let sqrt_h = h.sqrt();
-            let t_mid = 0.5 * (t_lo + t_hi);
 
-            let sd_mid = model.sigma_dom.value_at(t_mid);
-            let sf_mid = model.sigma_for.value_at(t_mid);
-            let sig_fx_base = model.sigma_fx.value_at(t_mid);
+            let sd_mid = model.sigma_dom.value_at(t_hi);
+            let sf_mid = model.sigma_for.value_at(t_hi);
+            let sig_fx_base = model.sigma_fx.value_at(t_hi);
 
-            let ed = (-model.a_dom * h).exp();
-            let bd = XccyHybrid3fModel::hw_b(model.a_dom, h);
-            let sd_step = sd_mid * (decay_ratio(model.a_dom * (2.0 * h)) * h).sqrt();
-            let alpha_d = sd_mid * decay_moment2(model.a_dom * h) * (h * sqrt_h);
-
-            let ef = (-model.a_for * h).exp();
-            let bf = XccyHybrid3fModel::hw_b(model.a_for, h);
-            let sf_step = sf_mid * (decay_ratio(model.a_for * (2.0 * h)) * h).sqrt();
-            let alpha_f = sf_mid * decay_moment2(model.a_for * h) * (h * sqrt_h);
-            let quanto_int_f = decay_moment2(model.a_for * h) * (h * h);
-
+            let (x, y) = (model.a_dom * h, model.a_for * h);
+            let (sd, sf, bridge) = bridge_pair(x, y, model.rho_dom_for);
+            let domestic = RateStep::new(x, h, sd_mid, sd, phi_int_d[s + 1] - phi_int_d[s]);
+            let foreign = RateStep::new(y, h, sf_mid, sf, phi_int_f[s + 1] - phi_int_f[s]);
             let fwd_lo = model.forward_fx(curves, t_lo)?;
 
             steps.push(SimStep {
                 t_lo,
                 h,
                 sqrt_h,
-                ed,
-                bd,
-                sd_step,
-                alpha_d,
-                dphi_d: phi_int_d[s + 1] - phi_int_d[s],
-                ef,
-                bf,
-                sf_step,
-                sf_mid,
-                alpha_f,
-                quanto_int_f,
-                dphi_f: phi_int_f[s + 1] - phi_int_f[s],
+                domestic,
+                foreign,
+                bridge,
                 sig_fx_base,
                 fwd_lo,
             });
@@ -280,18 +378,9 @@ impl<T: Real> SimSchedule<T> {
                     t_lo: st.t_lo,
                     h: st.h,
                     sqrt_h: st.sqrt_h,
-                    ed: st.ed.val(),
-                    bd: st.bd.val(),
-                    sd_step: st.sd_step.val(),
-                    alpha_d: st.alpha_d.val(),
-                    dphi_d: st.dphi_d.val(),
-                    ef: st.ef.val(),
-                    bf: st.bf.val(),
-                    sf_step: st.sf_step.val(),
-                    sf_mid: st.sf_mid.val(),
-                    alpha_f: st.alpha_f.val(),
-                    quanto_int_f: st.quanto_int_f.val(),
-                    dphi_f: st.dphi_f.val(),
+                    domestic: st.domestic.primal(),
+                    foreign: st.foreign.primal(),
+                    bridge: st.bridge.map(Real::val),
                     sig_fx_base: st.sig_fx_base.val(),
                     fwd_lo: st.fwd_lo.val(),
                 })
@@ -311,7 +400,7 @@ impl<T: Real> SimSchedule<T> {
         &self,
         fx_skew: &FxSkewSpec<T>,
         s: usize,
-        eps: [f64; 3],
+        eps: [f64; 5],
         xd: &mut T,
         xf: &mut T,
         ys: &mut T,
@@ -324,13 +413,13 @@ impl<T: Real> SimSchedule<T> {
 
         let spot_lo = st.fwd_lo * ys.exp();
         let sig_s = st.sig_fx_base * fx_skew.multiplier(st.t_lo, spot_lo, st.fwd_lo);
-        let q_coeff = self.rho_for_fx * st.sf_mid * sig_s;
-
-        let di_d = st.bd * *xd + st.alpha_d * zd + st.dphi_d;
-        let di_f = st.bf * *xf - q_coeff * st.quanto_int_f + st.alpha_f * zf + st.dphi_f;
-
-        *xd = st.ed * *xd + st.sd_step * zd;
-        *xf = st.ef * *xf - q_coeff * st.bf + st.sf_step * zf;
+        let bd = T::from_f64(eps[3]);
+        let bf = st.bridge[0] * eps[3] + st.bridge[1] * eps[4];
+        // Under the domestic measure the foreign Brownian increment has
+        // quanto shift -rho_fS * sigma_S * h. Its centered bridge is unchanged.
+        let zf_dom = zf - self.rho_for_fx * sig_s * st.sqrt_h;
+        let di_d = st.domestic.advance(xd, zd, bd);
+        let di_f = st.foreign.advance(xf, zf_dom, bf);
         *i_d += di_d;
         *ys += di_d - di_f - (sig_s * sig_s) * (0.5 * st.h) + sig_s * (zs * st.sqrt_h);
     }
@@ -596,13 +685,12 @@ pub fn try_price_callable_tarn_prdc_lsmc<T: Real>(
                     let (mut xd, mut xf, mut ys, mut i_d) = (0.0, 0.0, 0.0, 0.0);
                     let mut step_cursor = 0usize;
                     let mut alive = true;
-                    let mut accum = spec.tarn.map_or(0.0, |t| t.initial_accumulated.val());
+                    let mut path = PrdcPath::new(spec, Real::val);
 
                     for k in 0..n_periods {
                         let target_step = sim_f64.event_step_indices[k];
                         while step_cursor < target_step {
-                            let z4 = rng1.normal4(pair as u64, step_cursor as u32);
-                            let eps = [sign * z4[0], sign * z4[1], sign * z4[2]];
+                            let eps = innovations(rng1, pair, step_cursor, sign);
                             sim_f64.advance_step(
                                 &skew_f64,
                                 step_cursor,
@@ -626,49 +714,14 @@ pub fn try_price_callable_tarn_prdc_lsmc<T: Real>(
                         let period = &spec.periods[k];
                         let spot = sim.event_fwd[k].val() * ys.exp();
                         let spread_cf = notional_v * spread.val() * period.accrual_factor;
-                        let hit_ko = period.fx_knockout_barrier.is_some_and(|b| spot >= b.val());
-
-                        if hit_ko && spec.knockout_timing == PrdcKnockoutTiming::PreCoupon {
-                            st_cf_at_k[k][pid] = par_v - spread_cf;
-                            alive = false;
-                            continue;
-                        }
-
-                        let raw = period.foreign_gearing.val() * (spot / s0_v)
-                            - period.domestic_gearing.val();
-                        let cpn = raw.clamp(period.coupon_floor.val(), period.coupon_cap.val())
-                            * period.accrual_factor;
-
-                        if let Some(tarn) = spec.tarn {
-                            let c_target = tarn.target_cap.val();
-                            let room = (c_target - accum).max(0.0);
-                            if cpn >= room - 1e-15 {
-                                let final_cpn = match tarn.redemption_style {
-                                    TargetRedemptionStyle::ExactCap => room,
-                                    TargetRedemptionStyle::FullCoupon => cpn,
-                                    TargetRedemptionStyle::ZeroKnockout => 0.0,
-                                };
-                                st_cf_at_k[k][pid] = notional_v * final_cpn - spread_cf + par_v;
-                                st_ua_after[k][pid] = 1.0;
-                                alive = false;
-                                continue;
-                            }
-                            accum += cpn;
-                            st_ua_after[k][pid] = (accum / c_target).clamp(0.0, 1.0);
-                        }
-
-                        if hit_ko && spec.knockout_timing == PrdcKnockoutTiming::PostCoupon {
-                            st_cf_at_k[k][pid] = notional_v * cpn - spread_cf + par_v;
-                            alive = false;
-                            continue;
-                        }
-
-                        if k + 1 == n_periods {
-                            st_cf_at_k[k][pid] = notional_v * cpn - spread_cf + par_v;
+                        let (cpn, redeem) = path.observe(spec, k, spot, s0_v, Real::val);
+                        st_cf_at_k[k][pid] = notional_v * cpn - spread_cf;
+                        if redeem {
+                            st_cf_at_k[k][pid] += par_v;
                             alive = false;
                         } else {
-                            st_cf_at_k[k][pid] = notional_v * cpn - spread_cf;
                             st_survives_after[k][pid] = true;
+                            st_ua_after[k][pid] = path.state(spec);
                         }
                     }
                 }
@@ -738,14 +791,13 @@ pub fn try_price_callable_tarn_prdc_lsmc<T: Real>(
                 let (mut xd, mut xf, mut ys, mut i_d) =
                     (T::zero(), T::zero(), T::zero(), T::zero());
                 let mut step_cursor = 0usize;
-                let mut accum = spec.tarn.map_or(T::zero(), |t| t.initial_accumulated);
+                let mut path = PrdcPath::new(spec, std::convert::identity);
                 let mut path_pv = T::zero();
 
                 for k in 0..n_periods {
                     let target_step = sim.event_step_indices[k];
                     while step_cursor < target_step {
-                        let z4 = rng2.normal4(pair as u64, step_cursor as u32);
-                        let eps = [sign * z4[0], sign * z4[1], sign * z4[2]];
+                        let eps = innovations(rng2, pair, step_cursor, sign);
                         sim.advance_step(
                             &model.fx_skew,
                             step_cursor,
@@ -763,57 +815,21 @@ pub fn try_price_callable_tarn_prdc_lsmc<T: Real>(
                     let spot = sim.event_fwd[k] * ys.exp();
                     let spread_cf = spec.notional * spread * period.accrual_factor;
 
-                    let hit_ko = period
-                        .fx_knockout_barrier
-                        .is_some_and(|b| spot.val() >= b.val());
-                    if hit_ko && spec.knockout_timing == PrdcKnockoutTiming::PreCoupon {
-                        path_pv += df_k * (par_t - spread_cf);
+                    let (cpn, redeem) = path.observe(spec, k, spot, ref_fx, std::convert::identity);
+                    let cash = spec.notional * cpn - spread_cf;
+                    if redeem {
+                        path_pv += df_k * (cash + par_t);
                         if k + 1 < n_periods {
                             early_terminations += 1;
                         }
                         break;
                     }
-
-                    let cpn = prdc_period_coupon_fraction(period, spot, ref_fx);
-
-                    if let Some(tarn) = spec.tarn {
-                        let room = tarn.target_cap - accum;
-                        if cpn.val() >= room.val() - 1e-15 {
-                            let final_cpn = match tarn.redemption_style {
-                                TargetRedemptionStyle::ExactCap => room.max_val(T::zero()),
-                                TargetRedemptionStyle::FullCoupon => cpn,
-                                TargetRedemptionStyle::ZeroKnockout => T::zero(),
-                            };
-                            path_pv += df_k * (spec.notional * final_cpn - spread_cf + par_t);
-                            if k + 1 < n_periods {
-                                early_terminations += 1;
-                            }
-                            break;
-                        }
-                        accum += cpn;
-                    }
-
-                    if hit_ko && spec.knockout_timing == PrdcKnockoutTiming::PostCoupon {
-                        path_pv += df_k * (spec.notional * cpn - spread_cf + par_t);
-                        if k + 1 < n_periods {
-                            early_terminations += 1;
-                        }
-                        break;
-                    }
-
-                    if k + 1 == n_periods {
-                        path_pv += df_k * (spec.notional * cpn - spread_cf + par_t);
-                        break;
-                    }
-
-                    path_pv += df_k * (spec.notional * cpn - spread_cf);
+                    path_pv += df_k * cash;
 
                     if let Some(call_px) = period.call_price
                         && let Some(ref reg) = regressions[k]
                     {
-                        let ua_v = spec
-                            .tarn
-                            .map_or(0.0, |t| (accum.val() / t.target_cap.val()).clamp(0.0, 1.0));
+                        let ua_v = path.state(spec);
                         let c_hat = reg.eval(xd.val(), xf.val(), ys.val(), ua_v);
                         if c_hat > notional_v * call_px.val() {
                             path_pv += df_k * (spec.notional * call_px);
@@ -906,8 +922,7 @@ pub fn try_price_xccy_bermudan_swaption_lsmc<T: Real>(
                     for ev in 0..n_ev {
                         let target_step = sim_f64.event_step_indices[ev];
                         while step_cursor < target_step {
-                            let z4 = rng1.normal4(pair as u64, step_cursor as u32);
-                            let eps = [sign * z4[0], sign * z4[1], sign * z4[2]];
+                            let eps = innovations(rng1, pair, step_cursor, sign);
                             sim_f64.advance_step(
                                 &skew_f64,
                                 step_cursor,
@@ -1111,8 +1126,7 @@ pub fn try_price_xccy_bermudan_swaption_lsmc<T: Real>(
                 for ev in 0..n_ev {
                     let target_step = sim.event_step_indices[ev];
                     while step_cursor < target_step {
-                        let z4 = rng2.normal4(pair as u64, step_cursor as u32);
-                        let eps = [sign * z4[0], sign * z4[1], sign * z4[2]];
+                        let eps = innovations(rng2, pair, step_cursor, sign);
                         sim.advance_step(
                             &model.fx_skew,
                             step_cursor,

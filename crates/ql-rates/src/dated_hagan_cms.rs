@@ -1,5 +1,6 @@
 //! Hagan's yield-curve mappings for a dated CMS coupon. The first-order
 //! moment approximation and smile-integrated replication are separate models.
+use crate::cms::integrate_smile;
 use crate::dated_cms::CmsProjection;
 use crate::quadrature::gauss_legendre;
 use crate::{
@@ -170,6 +171,20 @@ fn regime<T: Real>(m: OptionletModel<T>) -> Result<bool, CmsError> {
         _ => Err(CmsError::InvalidSmile),
     }
 }
+// At zero volatility a moving wing contains no quadrature nodes. Its
+// integrated call (or put) divided by half the variance has the limit
+// Phi(c)-1/2 + c*Bachelier(0,c,1). The normalized mapping subtracts the
+// last term through the slope jump at the cutoff.
+fn zero_wing(count: f64, normalized: bool) -> (f64, f64) {
+    let mass = ql_math::normal_cdf_increment(0., count);
+    let tail = ql_vol::bachelier_price(0., count, 1., 1., 1., true);
+    if normalized {
+        (mass, tail)
+    } else {
+        (mass + count * tail, 0.)
+    }
+}
+
 /// Yield mapping for one resolved underlying swap and CMS payment date.
 pub struct HaganRateMapping<'a, T: Real = f64>(Mapping<'a, T>);
 impl<'a, T: Real> HaganRateMapping<'a, T> {
@@ -237,26 +252,10 @@ impl<'a, T: Real> HaganRateMapping<'a, T> {
     }
     /// G(rate), its slope, and its curvature on the positive-discount domain.
     pub fn value_derivatives(&self, rate: T) -> Result<(T, T, T), CmsError> {
-        self.0.derivatives(rate)
+        ql_ad::TapeScope::rollback_on_err(|| self.0.derivatives(rate))
     }
 }
 
-fn integrate<T: Real>(
-    rule: &crate::quadrature::GaussLegendreRule,
-    lo: T,
-    hi: T,
-    mut eval: impl FnMut(T) -> Result<T, CmsError>,
-) -> Result<T, CmsError> {
-    if hi.val() <= lo.val() {
-        return Ok(T::zero());
-    }
-    let half = (hi - lo) * 0.5;
-    let mut sum = T::zero();
-    for (&x, &w) in rule.nodes().iter().zip(rule.weights()) {
-        sum += eval(half.mul_add(T::from_f64(x + 1.), lo))? * w;
-    }
-    finite(half * sum)
-}
 impl<T: Real> DatedCmsCoupon<T> {
     /// Hagan's G-function pricers use the market swap forward and the vol at
     /// each strike. Shifted Black with a nonzero displacement is not this model.
@@ -299,13 +298,21 @@ impl<T: Real> DatedCmsCoupon<T> {
                     }
                     let sd = atm.volatility * time.sqrt();
                     let var = sd * sd;
+                    let common = matches!(self.payoff(), crate::CmsPayoff::Naked(s) if s.common_strike().is_some());
                     let (g, g1, _) = mapping.value_derivatives(f)?;
-                    let mut vanilla = |k: T, call: bool| {
+                    let mut vanilla = |k: T, gap: T, call: bool| {
                         let q = quote(k)?;
                         if regime(q.model)? != black {
                             return Err(CmsError::InvalidSmile);
                         }
-                        Ok::<T, CmsError>(q.model.unit_price(f, k, time, q.volatility, call)?)
+                        Ok::<T, CmsError>(q.model.unit_price_with_difference(
+                            f,
+                            k,
+                            gap,
+                            time,
+                            q.volatility,
+                            call,
+                        )?)
                     };
                     match cfg.replication {
                         HaganReplication::Analytic => {
@@ -318,12 +325,13 @@ impl<T: Real> DatedCmsCoupon<T> {
                             let coef = g1 * (annuity / d);
                             let adjustment = coef * if black { f * f * var.exp_m1() } else { var };
                             let adjusted = finite(f + adjustment)?;
-                            self.cash_from_options(f, adjusted, |k, call| {
+                            let parity = |_| common;
+                            self.cash_from_options(f, adjusted, parity, |k, call| {
                                 let sign = if call { 1. } else { -1. };
                                 if black && k.val() <= 0. {
                                     return Ok(if call { adjusted - k } else { T::zero() });
                                 }
-                                let base = vanilla(k, call)?;
+                                let base = vanilla(k, f - k, call)?;
                                 let moment = if sd.val() == 0. {
                                     let active = if sign * (f.val() - k.val()) > 0. {
                                         1.
@@ -383,7 +391,8 @@ impl<T: Real> DatedCmsCoupon<T> {
                                 {
                                     return Err(CmsError::InvalidTerms);
                                 }
-                                return self.cash_from_options(f, f, |k, call| {
+                                let parity = |_| common;
+                                return self.cash_from_options(f, f, parity, |k, call| {
                                     let q = quote(k)?;
                                     if regime(q.model)? != black
                                         || q.volatility.val() != 0.
@@ -398,27 +407,30 @@ impl<T: Real> DatedCmsCoupon<T> {
                             if !(2..=256).contains(&order) {
                                 return Err(CmsError::InvalidTerms);
                             }
-                            let (lo, hi) = match range {
+                            let width = if black { f * sd } else { sd };
+                            let (lo, hi, lower, upper) = match range {
                                 HaganRange::Rates { lower, upper } => {
-                                    (T::from_f64(lower), T::from_f64(upper))
+                                    let (lo, hi) = (T::from_f64(lower), T::from_f64(upper));
+                                    (lo, hi, lo - f, hi - f)
                                 }
                                 HaganRange::StdDevs { count, hard_upper } => {
                                     if !count.is_finite() || count <= 0. || !hard_upper.is_finite()
                                     {
                                         return Err(CmsError::InvalidTerms);
                                     }
-                                    if black {
-                                        (
-                                            T::zero(),
-                                            (f * (sd * count).exp())
-                                                .min_val(T::from_f64(hard_upper)),
-                                        )
+                                    let lower = if black { -f } else { -sd * count };
+                                    let upper = if black {
+                                        f * (sd * count).exp_m1()
                                     } else {
-                                        (
-                                            f - sd * count,
-                                            (f + sd * count).min_val(T::from_f64(hard_upper)),
-                                        )
-                                    }
+                                        sd * count
+                                    };
+                                    let cap = T::from_f64(hard_upper);
+                                    let (hi, upper) = if upper.val() > (cap - f).val() {
+                                        (cap, cap - f)
+                                    } else {
+                                        (f + upper, upper)
+                                    };
+                                    (f + lower, hi, lower, upper)
                                 }
                             };
                             if !lo.all_lanes_finite()
@@ -429,6 +441,24 @@ impl<T: Real> DatedCmsCoupon<T> {
                             {
                                 return Err(CmsError::InvalidSmile);
                             }
+                            let zero_limit = if let HaganRange::StdDevs { count, hard_upper } =
+                                range
+                                && sd.val() == 0.
+                            {
+                                let (l, lp) = if black {
+                                    (0.5, 0.)
+                                } else {
+                                    zero_wing(count, normalized)
+                                };
+                                let (u, up) = zero_wing(
+                                    if hard_upper == f.val() { 0. } else { count },
+                                    normalized,
+                                );
+                                let slope = g1 / g;
+                                Some((l, u, slope * width * (lp - up), slope * width * width))
+                            } else {
+                                None
+                            };
                             let rule = gauss_legendre(order);
                             // The normalized model holds its likelihood ratio constant outside
                             // the integration bounds. Boundary slope jumps multiply puts/calls.
@@ -441,61 +471,83 @@ impl<T: Real> DatedCmsCoupon<T> {
                                 let (u, u1, _) = mapping.value_derivatives(hi)?;
                                 gl = l / g;
                                 gu = u / g;
-                                left = l1 / g * vanilla(lo, false)?;
-                                right = u1 / g * vanilla(hi, true)?;
-                                z += left - right;
-                                for (l, r, side) in [(lo, f, false), (f, hi, true)] {
-                                    z += integrate(&rule, l, r, |x| {
-                                        Ok(mapping.value_derivatives(x)?.2 / g * vanilla(x, side)?)
-                                    })?;
+                                if !black || lo.val() > 0. {
+                                    left = l1 / g * vanilla(lo, -lower, false)?;
                                 }
+                                right = u1 / g * vanilla(hi, -upper, true)?;
+                                z += left - right;
+                                z += integrate_smile(&rule, lower, upper, width, |x| {
+                                    Ok::<_, CmsError>((
+                                        mapping.value_derivatives(f + x)?.2 / g,
+                                        vanilla(f + x, -x, x.val() >= 0.)?,
+                                    ))
+                                })?;
                                 if !z.all_lanes_finite() || z.val() <= 0. {
                                     return Err(CmsError::InvalidSmile);
                                 }
                             }
-                            let mut opt = |k: T, call: bool| -> Result<T, CmsError> {
+                            let mut opt = |k: T,
+                                           call: bool,
+                                           subtract_atm: bool|
+                             -> Result<T, CmsError> {
                                 if k.val() < lo.val() || k.val() > hi.val() {
                                     if normalized && (call == (k.val() > hi.val())) {
                                         return finite(
-                                            vanilla(k, call)? * if call { gu } else { gl } / z,
+                                            vanilla(k, f - k, call)? * if call { gu } else { gl }
+                                                / z,
                                         );
                                     }
                                     return Err(CmsError::InvalidSmile);
                                 }
                                 let sign = if call { 1. } else { -1. };
-                                let mut value =
-                                    mapping.value_derivatives(k)?.0 / g * vanilla(k, call)?;
-                                let (l, r) = if call { (k, hi) } else { (lo, k) };
-                                let split = if l.val() < f.val() && f.val() < r.val() {
-                                    f
+                                // The two ATM vanilla terms cancel in the CMS
+                                // adjustment. Avoid rounding the smaller integrals
+                                // away by adding that common value to each side.
+                                let boundary = if subtract_atm {
+                                    T::zero()
                                 } else {
-                                    l
+                                    mapping.value_derivatives(k)?.0 / g * vanilla(k, f - k, call)?
                                 };
-                                for (a, b) in [(l, split), (split, r)] {
-                                    value += integrate(&rule, a, b, |x| {
-                                        let (_, gp, gpp) = mapping.value_derivatives(x)?;
-                                        Ok(vanilla(x, call)? * (gp * 2. + (x - k) * gpp) / g)
-                                    })? * sign;
+                                if let Some((l, u, norm, adj)) = zero_limit
+                                    && k.val() == f.val()
+                                {
+                                    return finite(
+                                        boundary * (T::one() - norm)
+                                            + adj * if call { u } else { -l },
+                                    );
                                 }
-                                value += if call {
-                                    -(hi - k) * right
+                                let delta = k - f;
+                                let (l, r) = if call { (delta, upper) } else { (lower, delta) };
+                                let integral = integrate_smile(&rule, l, r, width, |x| {
+                                    let (_, gp, gpp) = mapping.value_derivatives(f + x)?;
+                                    Ok::<_, CmsError>((
+                                        (gp * 2. + (x - delta) * gpp) / g,
+                                        vanilla(f + x, -x, call)?,
+                                    ))
+                                })?;
+                                let jump = if call {
+                                    -(upper - delta) * right
                                 } else {
-                                    (k - lo) * left
+                                    (delta - lower) * left
                                 };
-                                finite(value / z)
+                                finite((boundary + integral * sign + jump) / z)
                             };
-                            let adjusted = finite(f + opt(f, true)? - opt(f, false)?)?;
-                            let cash = self.cash_from_options(f, adjusted, |k, call| {
+                            let adjusted =
+                                finite(f + (opt(f, true, true)? - opt(f, false, true)?))?;
+                            let parity = |_| normalized && common;
+                            let cash = self.cash_from_options(f, adjusted, parity, |k, call| {
                                 if black && k.val() <= 0. {
                                     return Ok(if call { adjusted - k } else { T::zero() });
                                 }
-                                if normalized && k.val() < lo.val() && call {
-                                    return finite(opt(k, false)? + (adjusted - k));
+                                // The normalized model has exact parity. Replicate
+                                // the OTM side also inside the moving bounds.
+                                if normalized && k.val() < f.val() && call {
+                                    return finite(opt(k, false, false)? + (adjusted - k));
                                 }
-                                if normalized && k.val() > hi.val() && !call {
-                                    return finite(opt(k, true)? + (k - adjusted));
+                                if normalized && k.val() > f.val() && !call {
+                                    return finite(opt(k, true, false)? + (k - adjusted));
                                 }
-                                opt(k, call)
+                                opt(k, call, false)
                             })?;
                             if normalized {
                                 use crate::{CmsPayoff, DatedCapFloorStrike as Strike};
@@ -531,10 +583,8 @@ impl<T: Real> DatedCmsCoupon<T> {
         cfg: CmsHagan<'_, T>,
         lookup: impl FnMut(SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError>,
     ) -> Result<CmsValue<T>, CmsError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            self.discounted_cash(market.ibor.as_of, discount, discount_clock, dates, || {
-                self.cash_hagan(market, cfg, lookup)
-            })
+        self.discounted_cash(market.ibor.as_of, discount, discount_clock, dates, || {
+            self.cash_hagan(market, cfg, lookup)
         })
     }
 }

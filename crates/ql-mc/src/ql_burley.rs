@@ -27,6 +27,12 @@ pub struct QuantLibBurleySobol {
 }
 
 impl QuantLibBurleySobol {
+    // This word determines both the ordinal permutation and the first
+    // four coordinate scrambles. Distinct MT seeds can share it.
+    pub(crate) fn first_group(seed: u32) -> u32 {
+        Mt19937UniformRng::new(u64::from(seed)).next_u32()
+    }
+
     /// `scramble_seed` must be nonzero: QuantLib seeds MT nondeterministically
     /// at zero. The separate direction seed is irrelevant for tabulated D6.
     pub fn try_new(dimension: usize, scramble_seed: u32) -> Result<Self, QmcError> {
@@ -46,26 +52,38 @@ impl QuantLibBurleySobol {
         }
         let directions =
             SobolGenerator::try_with_family(dimension, family, direction_seed)?.dir_nums;
+        let mut generator = Self {
+            directions,
+            shuffle_seed: 0,
+            coordinate_seeds: Vec::with_capacity(dimension),
+            next: 0,
+        };
+        generator.reseed(scramble_seed)?;
+        Ok(generator)
+    }
+
+    /// Restart the ordinal stream with the same direction numbers.
+    pub(crate) fn reseed(&mut self, scramble_seed: u32) -> Result<(), QmcError> {
+        if scramble_seed == 0 {
+            return Err(QmcError::InvalidSeed);
+        }
+        let dimension = self.dimension();
         let mut mt = Mt19937UniformRng::new(u64::from(scramble_seed));
-        let shuffle_seed = mt.next_u32();
-        let mut coordinate_seeds = Vec::with_capacity(dimension);
-        for group in std::iter::once(shuffle_seed)
+        self.next = 0;
+        self.shuffle_seed = mt.next_u32();
+        self.coordinate_seeds.clear();
+        for group in std::iter::once(self.shuffle_seed)
             .chain(std::iter::from_fn(|| Some(mt.next_u32())))
             .take(dimension.div_ceil(4))
         {
             let mut h = u64::from(group);
-            for offset in 0..4.min(dimension - coordinate_seeds.len()) {
+            for offset in 0..4.min(dimension - self.coordinate_seeds.len()) {
                 // QuantLib's 64-bit hash of the small offset is the offset itself.
                 h = mix64(h.wrapping_add(0x9e37_79b9).wrapping_add(offset as u64));
-                coordinate_seeds.push(h as u32);
+                self.coordinate_seeds.push(h as u32);
             }
         }
-        Ok(Self {
-            directions,
-            shuffle_seed,
-            coordinate_seeds,
-            next: 0,
-        })
+        Ok(())
     }
     pub fn dimension(&self) -> usize {
         self.directions.len()

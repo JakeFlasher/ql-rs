@@ -20,8 +20,7 @@ struct Mark {
     default_cut: f64,
     latent: f64,
     lgd: f64,
-    loss: f64,
-    low: f64,
+    recovered: f64,
 }
 
 // A monotone coordinate even when ordinary PD or survival rounds to zero.
@@ -159,8 +158,6 @@ impl<'a> DatedSpotLossPool<'a> {
         let (f, noise) = row.split_at(row.len() - 2 * n);
         for (j, (model, w)) in models.iter().zip(self.state.survivor_weights()).enumerate() {
             let mark = model.sample(f, noise[j], noise[n + j])?;
-            let lgd = mark.loss_given_default();
-            let loss = w * lgd;
             // Monotone coordinates: log(PD) for the lower half, −log(survival)
             // for the upper. Neither side rounds through a unit probability.
             let y = mark.default_latent();
@@ -172,9 +169,8 @@ impl<'a> DatedSpotLossPool<'a> {
             self.marks.push(Mark {
                 default_cut,
                 latent: y,
-                lgd,
-                loss,
-                low: w.mul_add(lgd, -loss),
+                lgd: mark.loss_given_default(),
+                recovered: w * mark.recovery(),
             });
         }
         Ok(())
@@ -190,7 +186,12 @@ impl<'a> DatedSpotLossPool<'a> {
         self.paths
     }
 
-    fn visit(&self, date: Date, mut f: impl FnMut(LossSum<f64>) -> Result<()>) -> Result<()> {
+    fn visit(
+        &self,
+        date: Date,
+        track_balance: bool,
+        mut f: impl FnMut(LossSum<f64>, f64) -> Result<()>,
+    ) -> Result<()> {
         let mut cuts = self.state.survivor_hazards(date)?;
         for h in &mut cuts {
             *h = hazard_cut(*h)?;
@@ -199,12 +200,28 @@ impl<'a> DatedSpotLossPool<'a> {
         for path in 0..self.paths {
             let start = path * n;
             let mut s = LossSum::zero();
-            for (m, &cut) in self.marks[start..start + n].iter().zip(&cuts) {
+            let mut retained = LossSum::zero().add(self.state.observed_face());
+            for ((m, &cut), weight) in self.marks[start..start + n]
+                .iter()
+                .zip(&cuts)
+                .zip(self.state.survivor_weights())
+            {
                 if cut != f64::NEG_INFINITY && m.default_cut <= cut {
-                    s = s.add(m.loss).add(m.low);
+                    let hi = weight * m.lgd;
+                    let lo = if m.lgd == 1. {
+                        -m.recovered
+                    } else {
+                        weight.mul_add(m.lgd, -hi)
+                    };
+                    s = s.add_mark(LossSum { hi, lo });
+                    if track_balance {
+                        retained = retained.add(m.recovered);
+                    }
+                } else if track_balance {
+                    retained = retained.add(weight);
                 }
             }
-            f(s)?;
+            f(s, retained.value())?;
         }
         Ok(())
     }
@@ -226,7 +243,7 @@ impl<'a> DatedSpotLossPool<'a> {
         sample
             .try_reserve_exact(self.paths)
             .map_err(|_| TrancheError::Numerical)?;
-        self.visit(date, |s| {
+        self.visit(date, false, |s, _| {
             sample.push(s.layer(a, d)?);
             Ok(())
         })?;
@@ -238,18 +255,26 @@ impl TrancheLossLaw<f64> for DatedSpotLossPool<'_> {
         self.history().as_of()
     }
     fn expected_layer_loss(&self, date: Date, a: f64, d: f64) -> Result<f64> {
+        self.expected_layer_loss_and_balance(date, a, d)
+            .map(|p| p.0)
+    }
+    fn expected_layer_loss_and_balance(&self, date: Date, a: f64, d: f64) -> Result<(f64, f64)> {
         checked_strikes(a, d)?;
         if date < self.reference_date() {
             return Err(TrancheError::Date);
         }
         if a == d || date == self.reference_date() || self.survivor_indices().is_empty() {
-            return Ok(0.);
+            return Ok((0., d - a));
         }
-        let mut sum = LossSum::zero();
-        self.visit(date, |s| {
-            sum = sum.add(s.layer(a, d)?);
+        let (mut loss, mut balance) = (LossSum::zero(), LossSum::zero());
+        self.visit(date, d == 1., |s, retained| {
+            let (l, b) = s.layer_and_balance(a, d)?;
+            let b = if d == 1. { retained.min(d - a) } else { b };
+            loss = loss.add(l);
+            balance = balance.add(b);
             Ok(())
         })?;
-        Ok(sum.value() / self.paths as f64)
+        let n = self.paths as f64;
+        Ok((loss.value() / n, balance.value() / n))
     }
 }

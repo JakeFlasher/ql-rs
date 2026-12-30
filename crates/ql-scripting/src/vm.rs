@@ -39,6 +39,14 @@ pub enum ScriptError {
     #[error("invalid bytecode program: {0}")]
     InvalidProgram(String),
 }
+fn discount_factor<T: Real, const CHECKED: bool>(rate: T, time: f64) -> Result<T, String> {
+    let df = (-rate * T::from_f64(time)).exp();
+    if CHECKED && (!df.all_lanes_finite() || df.val() <= 0.) {
+        return Err("discount factor must be finite and positive".into());
+    }
+    Ok(df)
+}
+
 impl BytecodeProgram {
     pub fn compile(p: &ScriptedProduct) -> Self {
         let mut ops = Vec::with_capacity(p.event_steps.len().saturating_mul(4));
@@ -110,7 +118,9 @@ impl BytecodeProgram {
             {
                 return Err("non-finite spot path or rate".into());
             }
-            self.eval_path_impl::<T, true>(spots, rate, vars, stack, &[])
+            self.eval_path_impl::<T, true>(spots, vars, stack, |_, t| {
+                discount_factor::<T, true>(rate, t)
+            })
         });
         if res.is_err() {
             stack.clear();
@@ -258,29 +268,24 @@ impl BytecodeProgram {
         vars: &mut [T],
         stack: &mut Vec<T>,
     ) -> T {
-        self.eval_path_impl::<T, false>(spots, rate, vars, stack, &[])
-            .expect("unchecked interpreter cannot return an error")
+        self.eval_path_impl::<T, false>(spots, vars, stack, |_, t| {
+            discount_factor::<T, false>(rate, t)
+        })
+        .expect("unchecked interpreter cannot return an error")
     }
 
     fn eval_path_impl<T: Real, const CHECKED: bool>(
         &self,
         spots: &[T],
-        rate: T,
         vars: &mut [T],
         stack: &mut Vec<T>,
-        discounts: &[T],
+        discount: impl Fn(usize, f64) -> Result<T, String>,
     ) -> Result<T, String> {
         vars.fill(T::zero());
         stack.clear();
         let mut pv = T::zero();
         let mut alive = T::one();
         let mut cur = T::zero();
-        let discount = |pc: usize, time: f64| {
-            discounts
-                .get(pc)
-                .copied()
-                .unwrap_or_else(|| (-rate * T::from_f64(time)).exp())
-        };
         for (pc, op) in self.ops.iter().enumerate() {
             match *op {
                 OpCode::BeginStep { step_idx } => {
@@ -305,7 +310,7 @@ impl BytecodeProgram {
                 }
                 OpCode::Pay { discount_time } => {
                     let a = stack.pop().expect("invalid bytecode stack");
-                    let df = discount(pc, discount_time);
+                    let df = discount(pc, discount_time)?;
                     pv += alive * a * df;
                 }
                 OpCode::Autocall {
@@ -316,9 +321,15 @@ impl BytecodeProgram {
                     let red = stack.pop().expect("invalid bytecode stack");
                     let x = stack.pop().expect("invalid bytecode stack");
                     let w = x.smooth_heaviside(T::from_f64(barrier), half_width);
-                    let df = discount(pc, discount_time);
+                    let df = discount(pc, discount_time)?;
                     pv += alive * w * red * df;
-                    alive *= T::one() - w;
+                    // An exercise probability rounded to one can still
+                    // leave a payable survival tail at the next event.
+                    alive *= if half_width > 0. && x.val() - barrier > 0.5 * half_width {
+                        T::from_f64(barrier).smooth_heaviside(x, half_width)
+                    } else {
+                        T::one() - w
+                    };
                 }
             }
             if CHECKED
@@ -397,12 +408,17 @@ pub struct ScriptMcEngine {
     pub n_paths: usize,
     pub seed: u64,
 }
+
+#[derive(Clone, Copy)]
+enum GbmCarry<'a, T> {
+    Flat { rate: T, div: T },
+    Curve(&'a dyn Fn(f64) -> T),
+}
+
 impl ScriptMcEngine {
     pub fn price_gbm<T: Real>(&self, p: &BytecodeProgram, spot: T, vol: T, rate: T, div: T) -> T {
-        p.validate_typed()
-            .expect("ScriptMcEngine::price_gbm requires a validated program");
-        self.run_gbm::<T, false>(p, spot, vol, rate, div)
-            .expect("unchecked GBM cannot return an error")
+        self.run_gbm::<T, false>(p, spot, vol, GbmCarry::Flat { rate, div })
+            .expect("ScriptMcEngine::price_gbm requires a validated program")
     }
 
     /// Checked GBM evaluation requires at least one antithetic path pair.
@@ -415,25 +431,24 @@ impl ScriptMcEngine {
         div: T,
     ) -> Result<T, ScriptError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            p.validate_typed()?;
-            if self.n_paths == 0 {
-                return Err(ScriptError::InvalidProgram(
-                    "GBM requires at least one antithetic path pair".into(),
-                ));
-            }
-            if !spot.all_lanes_finite()
-                || !vol.all_lanes_finite()
-                || !rate.all_lanes_finite()
-                || !div.all_lanes_finite()
-                || spot.val() <= 0.0
-                || vol.val() < 0.0
-            {
-                return Err(ScriptError::InvalidProgram(
-                    "GBM parameters must be finite with positive spot and non-negative volatility"
-                        .into(),
-                ));
-            }
-            self.run_gbm::<T, true>(p, spot, vol, rate, div)
+            self.run_gbm::<T, true>(p, spot, vol, GbmCarry::Flat { rate, div })
+                .map_err(ScriptError::InvalidProgram)
+        })
+    }
+
+    /// Price with a discount curve and zero dividend yield. Both forms
+    /// validate the bytecode. The portfolio engine can skip the numerical
+    /// checks when replaying an already checked path on the reverse tape.
+    #[doc(hidden)]
+    pub fn price_gbm_on_curve<T: Real, const CHECKED: bool>(
+        &self,
+        p: &BytecodeProgram,
+        spot: T,
+        vol: T,
+        discount: impl Fn(f64) -> T,
+    ) -> Result<T, ScriptError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.run_gbm::<T, CHECKED>(p, spot, vol, GbmCarry::Curve(&discount))
                 .map_err(ScriptError::InvalidProgram)
         })
     }
@@ -443,31 +458,91 @@ impl ScriptMcEngine {
         p: &BytecodeProgram,
         spot: T,
         vol: T,
-        rate: T,
-        div: T,
+        carry: GbmCarry<'_, T>,
     ) -> Result<T, String> {
+        p.validate()?;
+        if CHECKED {
+            if self.n_paths == 0 {
+                return Err("GBM requires at least one antithetic path pair".into());
+            }
+            if !spot.all_lanes_finite()
+                || !vol.all_lanes_finite()
+                || spot.val() <= 0.
+                || vol.val() < 0.
+                || matches!(carry, GbmCarry::Flat { rate, div } if !rate.all_lanes_finite() || !div.all_lanes_finite())
+            {
+                return Err(
+                    "GBM parameters must be finite with positive spot and non-negative volatility"
+                        .into(),
+                );
+            }
+        }
+        let discount = |t| {
+            let curve = match carry {
+                GbmCarry::Flat { rate, .. } => return discount_factor::<T, CHECKED>(rate, t),
+                GbmCarry::Curve(f) => f,
+            };
+            let df = curve(t);
+            if CHECKED && (!df.all_lanes_finite() || df.val() <= 0.) {
+                return Err("non-finite or non-positive curve discount factor".into());
+            }
+            Ok(df)
+        };
         let rng = ql_mc::PhiloxRng::new(self.seed);
         let n = self.n_paths.max(1);
-        let mut sum = T::zero();
-        let mut path_weight = 0.5;
+        let mut mean = ql_mc::sample_moments::AntitheticMean::new(true);
         let mut vars = Vec::new();
-        if CHECKED {
-            vars.try_reserve_exact(p.num_vars)
-                .map_err(|_| "GBM variable buffer is too large".to_owned())?;
-        }
+        vars.try_reserve_exact(p.num_vars)
+            .map_err(|_| "GBM variable buffer is too large".to_owned())?;
         vars.resize(p.num_vars, T::zero());
         let mut stack = Vec::with_capacity(16);
         let mut pos = vec![T::zero(); p.times.len()];
         let mut neg = vec![T::zero(); p.times.len()];
         let mut step_terms = Vec::with_capacity(p.times.len());
         let half = T::from_f64(0.5);
-        let drift_rate = rate - div - half * vol * vol;
+        // Preserve the usual ordering unless the annualized drift overflows.
+        // On very short steps the integrated carry and variance can still fit.
+        let drift_rate = match carry {
+            GbmCarry::Flat { rate, div }
+                if (rate.val() - div.val() - 0.5 * vol.val() * vol.val()).is_finite() =>
+            {
+                Some(rate - div - half * vol * vol)
+            }
+            _ => None,
+        };
         let mut prev = 0.0;
         for &tm in &p.times {
             let dt = tm - prev;
-            let drift = (drift_rate * dt).exp();
             let vol_sqrt_dt = vol * dt.sqrt();
-            step_terms.push((drift, vol_sqrt_dt));
+            let (drift, log_drift) = match carry {
+                GbmCarry::Curve(_) => {
+                    if dt == 0. {
+                        (Some(T::one()), T::zero())
+                    } else {
+                        let a = discount(prev)?;
+                        let b = discount(tm)?;
+                        let ratio = a.val() / b.val();
+                        let variance = vol.val() * vol.val();
+                        if ratio.is_normal()
+                            && variance.is_finite()
+                            && ratio.ln().abs() + 0.5 * variance * dt <= 700.
+                        {
+                            let step = (a / b) * (-half * vol * vol * dt).exp();
+                            (Some(step), step.ln())
+                        } else {
+                            (None, a.ln() - b.ln() - half * vol_sqrt_dt * vol_sqrt_dt)
+                        }
+                    }
+                }
+                GbmCarry::Flat { rate, div } => {
+                    let log = drift_rate.map_or_else(
+                        || rate * dt - div * dt - half * vol_sqrt_dt * vol_sqrt_dt,
+                        |mu| mu * dt,
+                    );
+                    ((log.val().abs() <= 700.).then(|| log.exp()), log)
+                }
+            };
+            step_terms.push((drift, log_drift, vol_sqrt_dt));
             prev = tm;
         }
 
@@ -476,11 +551,12 @@ impl ScriptMcEngine {
         for (pc, op) in p.ops.iter().enumerate() {
             discounts[pc] = match *op {
                 OpCode::Pay { discount_time } | OpCode::Autocall { discount_time, .. } => {
-                    (-rate * T::from_f64(discount_time)).exp()
+                    discount(discount_time)?
                 }
                 _ => T::one(),
             };
         }
+        let at_payment = |pc: usize, _| Ok(discounts[pc]);
         for block_start in (0..n).step_by(4) {
             let block = (block_start / 4) as u64;
             let normal_count = (n - block_start).min(4);
@@ -491,38 +567,42 @@ impl ScriptMcEngine {
                 let lane = path - block_start;
                 let mut sp = spot;
                 let mut sn = spot;
-                for (j, &(drift, vol_sqrt_dt)) in step_terms.iter().enumerate() {
-                    let z = T::from_f64(normals[j][lane]);
-                    let u = (vol_sqrt_dt * z).exp();
-                    // Share one stochastic exponential between the two
-                    // antithetic paths; the reciprocal preserves exact
-                    // sign symmetry and avoids a second transcendental call.
-                    sp *= drift * u;
-                    sn *= drift / u;
+                for (j, &(drift, log_drift, vol_sqrt_dt)) in step_terms.iter().enumerate() {
+                    let shock = vol_sqrt_dt * T::from_f64(normals[j][lane]);
+                    if let Some(drift) = drift
+                        && log_drift.val().abs() + shock.val().abs() <= 700.
+                    {
+                        // Share one stochastic exponential for the pair.
+                        let u = shock.exp();
+                        sp *= drift * u;
+                        sn *= drift / u;
+                    } else {
+                        sp = ql_mc::spot_from_log_return(sp, log_drift + shock);
+                        sn = ql_mc::spot_from_log_return(sn, log_drift - shock);
+                    }
+                    if CHECKED
+                        && (!sp.all_lanes_finite()
+                            || !sn.all_lanes_finite()
+                            || sp.val() <= 0.
+                            || sn.val() <= 0.)
+                    {
+                        return Err(format!("invalid GBM spot at step {j}"));
+                    }
                     pos[j] = sp;
                     neg[j] = sn;
                 }
-                let a =
-                    p.eval_path_impl::<T, CHECKED>(&pos, rate, &mut vars, &mut stack, &discounts)?;
-                let b =
-                    p.eval_path_impl::<T, CHECKED>(&neg, rate, &mut vars, &mut stack, &discounts)?;
-                let pair = a + b;
-                let term = if pair.all_lanes_finite() {
-                    pair * path_weight
-                } else {
-                    a * path_weight + b * path_weight
-                };
-                let next = sum + term;
-                if !next.all_lanes_finite() && sum.all_lanes_finite() && term.all_lanes_finite() {
-                    // Halve both past and future weights only on overflow.
-                    sum = sum * 0.5 + term * 0.5;
-                    path_weight *= 0.5;
-                } else {
-                    sum = next;
-                }
+                let a = p.eval_path_impl::<T, CHECKED>(&pos, &mut vars, &mut stack, at_payment)?;
+                let b = p.eval_path_impl::<T, CHECKED>(&neg, &mut vars, &mut stack, at_payment)?;
+                mean.push(a);
+                mean.push(b);
             }
         }
-        let value = sum / T::from_f64(n as f64 * (2. * path_weight));
+        let value = if matches!(carry, GbmCarry::Curve(_)) {
+            mean.finish()
+        } else {
+            mean.finish_by(|sum, count| sum / T::from_f64(count))
+        }
+        .map_err(|_| "GBM requires at least one pair".to_owned())?;
         if CHECKED && !value.all_lanes_finite() {
             return Err("non-finite GBM average".into());
         }

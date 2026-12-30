@@ -601,12 +601,17 @@ pub fn benchmark_crif_simm_v28_portfolio_aggregation_ordered(
 // Suite 2: Computation-Graph XVA Reverse-Mode AAD Netting-Set Greeks
 // ============================================================================
 
+// Wide fixture has 18 zero rates, 2 spots, 5 vols, 8 hazards and 3 spreads.
+const CG_GRADIENT_CAPACITY: usize = 36;
+
 fn flatten_cg_gradients(bundle: &CgXvaGradientBundle) -> Vec<f64> {
-    let mut out = Vec::with_capacity(32);
+    let mut out = Vec::with_capacity(CG_GRADIENT_CAPACITY);
     for row in &bundle.d_zero_rates {
         out.extend_from_slice(row);
     }
     out.extend_from_slice(&bundle.d_fx_spots);
+    out.extend_from_slice(&bundle.d_ir_vols);
+    out.extend_from_slice(&bundle.d_fx_vols);
     out.extend_from_slice(&bundle.d_cpty_hazard_rates);
     out.extend_from_slice(&bundle.d_own_hazard_rates);
     out.extend_from_slice(&[
@@ -778,40 +783,47 @@ pub fn benchmark_cg_xva_reverse_aad_netting_set_greeks_ordered(
                 .try_evaluate_cg_xva(m0, &trades, &exposure_times)
                 .expect("primal CG XVA");
             let mut m_buf = m0.clone();
-            let (mut cva_grads, mut tot_grads) = (Vec::with_capacity(32), Vec::with_capacity(32));
+            let mut cva_grads = Vec::with_capacity(CG_GRADIENT_CAPACITY);
+            let mut tot_grads = Vec::with_capacity(CG_GRADIENT_CAPACITY);
 
-            let mut bump =
-                |m: &mut CgXvaMarketInputs<f64>,
-                 apply: &mut dyn FnMut(&mut CgXvaMarketInputs<f64>, f64)| {
-                    apply(m, h);
-                    let up = engine
-                        .try_evaluate_cg_xva(m, &trades, &exposure_times)
-                        .expect("FD up");
-                    apply(m, -2.0 * h);
-                    let dn = engine
-                        .try_evaluate_cg_xva(m, &trades, &exposure_times)
-                        .expect("FD dn");
-                    apply(m, h);
-                    cva_grads.push((up.cva - dn.cva) / (2.0 * h));
-                    tot_grads.push((up.total_xva - dn.total_xva) / (2.0 * h));
-                };
+            // Always start both sides of each bump at the original quote.
+            let mut bump = |field: &dyn Fn(&mut CgXvaMarketInputs<f64>) -> &mut f64| {
+                let x = *field(&mut m_buf);
+                *field(&mut m_buf) = x + h;
+                let up = engine
+                    .try_evaluate_cg_xva(&m_buf, &trades, &exposure_times)
+                    .expect("FD up");
+                *field(&mut m_buf) = x - h;
+                let dn = engine
+                    .try_evaluate_cg_xva(&m_buf, &trades, &exposure_times)
+                    .expect("FD dn");
+                *field(&mut m_buf) = x;
+                cva_grads.push((up.cva - dn.cva) / (2.0 * h));
+                tot_grads.push((up.total_xva - dn.total_xva) / (2.0 * h));
+            };
             for c in 0..m0.zero_curves.len() {
                 for j in 0..m0.zero_curves[c].zero_rates.len() {
-                    bump(&mut m_buf, &mut |m, d| m.zero_curves[c].zero_rates[j] += d);
+                    bump(&|m| &mut m.zero_curves[c].zero_rates[j]);
                 }
             }
             for f in 0..m0.fx_spots.len() {
-                bump(&mut m_buf, &mut |m, d| m.fx_spots[f] += d);
+                bump(&|m| &mut m.fx_spots[f]);
+            }
+            for c in 0..m0.ir_vols.len() {
+                bump(&|m| &mut m.ir_vols[c]);
+            }
+            for f in 0..m0.fx_vols.len() {
+                bump(&|m| &mut m.fx_vols[f]);
             }
             for j in 0..m0.cpty_hazard.hazard_rates.len() {
-                bump(&mut m_buf, &mut |m, d| m.cpty_hazard.hazard_rates[j] += d);
+                bump(&|m| &mut m.cpty_hazard.hazard_rates[j]);
             }
             for j in 0..m0.own_hazard.hazard_rates.len() {
-                bump(&mut m_buf, &mut |m, d| m.own_hazard.hazard_rates[j] += d);
+                bump(&|m| &mut m.own_hazard.hazard_rates[j]);
             }
-            bump(&mut m_buf, &mut |m, d| m.funding_borrow_spread += d);
-            bump(&mut m_buf, &mut |m, d| m.funding_lend_spread += d);
-            bump(&mut m_buf, &mut |m, d| m.im_funding_spread += d);
+            bump(&|m| &mut m.funding_borrow_spread);
+            bump(&|m| &mut m.funding_lend_spread);
+            bump(&|m| &mut m.im_funding_spread);
 
             let out = CgXvaGreeksOutput {
                 cva: base.cva,

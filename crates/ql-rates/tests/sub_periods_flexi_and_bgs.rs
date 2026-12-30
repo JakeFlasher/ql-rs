@@ -376,6 +376,280 @@ fn sub_periods_single_period_telescoping_stubs_overnight_seasoned_and_convexity(
 }
 
 #[test]
+fn joint_timing_telescopes_across_stubs_and_preserves_marginal_diagnostics() {
+    let as_of = ymd(2025, 1, 15);
+    let (start, end) = (ymd(2029, 3, 15), ymd(2030, 2, 20));
+    let dc = DayCounter::Act365Fixed;
+    let c = Dual::<1>::from_value;
+    let curve = Curve::flat(as_of, c(0.04));
+    let timing = SubPeriodsTiming::HullWhite {
+        reversion: c(0.03),
+        volatility: Dual::variable(0.02, 0),
+        model_clock: dc.clone(),
+    };
+    for index in [overnight_rfr(), ibor_3m()] {
+        let history = IndexFixings::empty(&index);
+        let market = IndexMarket {
+            as_of,
+            history: &history,
+            policy: FixingPolicy::default(),
+            forward: &curve,
+            curve_clock: &dc,
+        };
+        let price = |months, payment, mode| {
+            let coupon = DatedSubPeriodsCoupon::resolve(
+                index.clone(),
+                start,
+                end,
+                payment,
+                1.,
+                c(1.),
+                c(0.),
+                SubPeriodsRateMode::Compounded,
+                mode,
+                DatedSubPeriodsCouponConfig {
+                    sub_tenor: Some(Period::Months(months)),
+                    convention: BusinessDayConvention::Unadjusted,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            coupon.value_with_timing(&market, Some(&timing)).unwrap()
+        };
+        for mode in [
+            SubPeriodsSpreadMode::IncludeSpread,
+            SubPeriodsSpreadMode::ExcludeSpread,
+        ] {
+            let split = price(3, end, mode);
+            assert!(split.adjusted_sub_period_rates[0].val < split.sub_period_rates[0].val);
+            let tau = dc.year_fraction(start, end, None, None);
+            near(split.amount.val, (0.04 * tau).exp_m1(), 1e-13);
+            near(split.amount.d[0], 0., 1e-12);
+            if index.is_overnight() {
+                let pay = end.add_days(60);
+                let whole = price(12, pay, mode);
+                let split = price(3, pay, mode);
+                near(split.amount.val, whole.amount.val, 1e-13);
+                near(split.amount.d[0], whole.amount.d[0], 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn joint_timing_two_factor_spread_jets_and_fair_spread_round_trip() {
+    let as_of = ymd(2025, 1, 15);
+    let (start, end) = (ymd(2029, 3, 15), ymd(2030, 3, 15));
+    let index = ibor_6m();
+    let history = IndexFixings::empty(&index);
+    let dc = DayCounter::Act365Fixed;
+    let c = Dual2::<1>::from_value;
+    let curve = Curve::flat(as_of, c(0.04));
+    let market = IndexMarket {
+        as_of,
+        history: &history,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &dc,
+    };
+    let timing = SubPeriodsTiming::HullWhite {
+        reversion: c(0.03),
+        volatility: c(0.02),
+        model_clock: dc.clone(),
+    };
+    let cal = null_cal();
+    let schedule = ScheduleBuilder::new(start, end, Period::Years(1), cal.clone())
+        .convention(BusinessDayConvention::Unadjusted)
+        .try_build()
+        .unwrap();
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: BusinessDayConvention::Unadjusted,
+        lag_business_days: 0,
+    };
+    let swap = |side, fixed_rate, spread| {
+        DatedSubPeriodsSwap::from_schedules(
+            &schedule,
+            &schedule,
+            index.clone(),
+            DatedSubPeriodsSwapTerms {
+                side,
+                notional: 1.,
+                fixed_rate,
+                fixed_tenor: Period::Years(1),
+                fixed_clock: dc.clone(),
+                fixed_payment: pay,
+                gearing: c(1.),
+                spread,
+                float_payment: pay,
+                rate_mode: SubPeriodsRateMode::Compounded,
+                spread_mode: SubPeriodsSpreadMode::IncludeSpread,
+                coupon_config: DatedSubPeriodsCouponConfig {
+                    convention: BusinessDayConvention::Unadjusted,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap()
+    };
+    let dates = SwapValuationDates::at(as_of);
+    let price = |side, k, s| {
+        swap(side, k, s)
+            .price(&market, &curve, &dc, dates, Some(&timing))
+            .unwrap()
+    };
+    let trial = swap(SwapType::Payer, c(0.04), Dual2::variable(0., 0));
+    let coupon = &trial.floating_leg().coupons()[0];
+    let value = coupon.value_with_timing(&market, Some(&timing)).unwrap();
+    let [a, b] = coupon.sub_periods() else {
+        panic!("expected two resets")
+    };
+    let (u, v) = (a.accrual_fraction, b.accrual_fraction);
+    let rates = &value.adjusted_sub_period_rates;
+    // Expand (R1 + u*s)(R2 + v*s). The joint gross term telescopes,
+    // while the first spread derivative uses both marginal means.
+    let slope = u * (1. + v * rates[1].val) + v * (1. + u * rates[0].val);
+    let base = 0.04_f64.exp_m1();
+    near(value.amount.val, base, 1e-13);
+    near(value.amount.d1[0], slope, 1e-13);
+    near(value.amount.d2[0][0], 2. * u * v, 1e-13);
+    for side in [SwapType::Payer, SwapType::Receiver] {
+        for spread in [-0.003, 0., 0.005] {
+            let k = base + spread * (slope + spread * u * v);
+            let result = price(side, Dual2::variable(k, 0), c(0.));
+            let fair = result.fair_spread.unwrap();
+            let derivative = 1. / (slope + 2. * spread * u * v);
+            near(fair.val, spread, 1e-12);
+            near(fair.d1[0], derivative, 1e-11);
+            near(fair.d2[0][0], -2. * u * v * derivative.powi(3), 1e-11);
+            let par = price(side, c(k), c(fair.val));
+            near(par.npv.val, 0., 1e-12);
+            near(par.fair_fixed_rate.unwrap().val, k, 1e-12);
+        }
+    }
+}
+
+#[test]
+fn joint_timing_four_shifted_gross_returns_against_exact_enumeration() {
+    let today = ymd(2025, 1, 15);
+    let start = today.add_days(1460);
+    let dates = [0, 90, 180, 270, 360].map(|d| start.add_days(d));
+    let index = ibor_3m();
+    let history = IndexFixings::empty(&index);
+    let dc = DayCounter::Act365Fixed;
+    let curve = Curve::flat(today, 0.04);
+    let market = IndexMarket {
+        as_of: today,
+        history: &history,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &dc,
+    };
+    let (gear, spread) = (1.5, 0.0025);
+    let coupon = DatedSubPeriodsCoupon::resolve_from_sub_period_dates(
+        index,
+        &dates,
+        dates[4].add_days(30),
+        1.,
+        gear,
+        spread,
+        SubPeriodsRateMode::Compounded,
+        SubPeriodsSpreadMode::IncludeSpread,
+        None,
+        None,
+        None,
+        None,
+        IborCouponForecast::AtPar,
+        OvernightConvention::default(),
+    )
+    .unwrap();
+    let tau = 90. / 365.;
+    let k = 0.03;
+    let decay = |t: f64| (-k * t).exp();
+    let loading = |t| (1. - decay(t)) / k;
+    for (volatility, tol_bp) in [(0.02, 1e-6), (0.08, 0.001)] {
+        let timing = SubPeriodsTiming::HullWhite {
+            reversion: k,
+            volatility,
+            model_clock: dc.clone(),
+        };
+        let value = coupon.value_with_timing(&market, Some(&timing)).unwrap();
+        // Each of the 16 subsets is a lognormal moment with all cross
+        // covariances for included gross returns in the exponent.
+        let mut exact = 0.;
+        for selected in 0..16 {
+            let mut product = 1.;
+            for i in 0..4 {
+                if selected & (1 << i) == 0 {
+                    product *= 1. - gear + spread * tau;
+                    continue;
+                }
+                let t = 4. + i as f64 * tau;
+                let variance = volatility.powi(2) * (1. - decay(2. * t)) / (2. * k);
+                let mut exponent = 0.04 * tau
+                    - variance
+                        * loading(tau)
+                        * decay(tau)
+                        * loading((3 - i) as f64 * tau + 30. / 365.);
+                for j in i + 1..4 {
+                    if selected & (1 << j) != 0 {
+                        exponent += variance * loading(tau).powi(2) * decay((j - i) as f64 * tau);
+                    }
+                }
+                product *= gear * exponent.exp();
+            }
+            exact += product;
+        }
+        near(value.rate, (exact - 1.) / (4. * tau), tol_bp / 1e4);
+    }
+}
+
+#[test]
+fn fully_known_overnight_lockout_has_no_timing_risk() {
+    let today = ymd(2025, 1, 15);
+    let index = overnight_rfr();
+    let history = IndexFixings::try_new(&index, vec![(today.add_days(-1), 0.047)]).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let curve = Curve::flat(today, 0.04);
+    let market = IndexMarket {
+        as_of: today,
+        history: &history,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &dc,
+    };
+    let coupon = DatedSubPeriodsCoupon::resolve_from_sub_period_dates(
+        index,
+        &[today.add_days(-1), today.add_days(2)],
+        today.add_days(120),
+        1.,
+        1.,
+        0.,
+        SubPeriodsRateMode::Compounded,
+        SubPeriodsSpreadMode::ExcludeSpread,
+        None,
+        None,
+        None,
+        None,
+        IborCouponForecast::AtPar,
+        OvernightConvention {
+            lockout_days: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let timing = SubPeriodsTiming::HullWhite {
+        reversion: 0.03,
+        volatility: 0.02,
+        model_clock: dc.clone(),
+    };
+    assert_eq!(
+        coupon.value_with_timing(&market, Some(&timing)).unwrap(),
+        coupon.value(&market).unwrap()
+    );
+}
+
+#[test]
 fn sub_periods_zero_gearing_ad_and_swap_par_rates_dual_dual2_tape() {
     let as_of = ymd(2025, 1, 15);
     let dc = DayCounter::Act365Fixed;
@@ -1709,6 +1983,17 @@ fn flexi_swap_non_separable_can_prepay_replication_and_forward_measure_rebind() 
             near(c_short.npv, c_long.npv, 1e-12);
             near(r_short.npv, r_long.npv, 1e-12);
             near(b_short.npv, b_long.npv, 1e-12);
+            // P(0,T*) is subnormal. The contract still has five annual
+            // payments and the normalization should cancel before division.
+            let far = gsr_long_tstar.with_forward_measure_time(26_000.).unwrap();
+            let c_far = conv_engine
+                .price(&flexi_5y, &far, &mkt, &curve_disc, &dc, dates)
+                .unwrap();
+            let r_far = repl_engine
+                .price(&flexi_5y, &far, &mkt, &curve_disc, &dc, dates)
+                .unwrap();
+            near(c_far.npv, c_long.npv, 1e-12);
+            near(r_far.npv, r_long.npv, 1e-12);
         } else {
             // Smooth BGS has no exercise kink, matching across forward measures to < 1e-5;
             // FlexiSwap Bermudan kink discretization shrinks O(h^2) (~4x) on a 2x finer grid.
@@ -2118,4 +2403,1113 @@ fn flexi_ad_distinct_notional_knots_and_bgs_seasoned_and_zero_vol_guard() {
     let expected_last =
         cur_balance * (0.040 - 0.032) * tau_p5 * disc_last.at(ymd(2028, 7, 15)).unwrap();
     near(val_last.npv, expected_last, 1e-12);
+}
+
+#[test]
+fn opposite_subperiod_rates_retain_their_product_and_curvature() {
+    type J = Dual2<1>;
+    let start = ymd(2025, 7, 1);
+    let mid = ymd(2025, 10, 1);
+    let end = ymd(2026, 1, 1);
+    let index = ibor_3m();
+    let r = 1e-16;
+    let history = IndexFixings::try_new(&index, vec![(start, r), (mid, -r)]).unwrap();
+    let f = Curve::flat(end, J::zero());
+    let m = IndexMarket {
+        as_of: end,
+        history: &history,
+        forward: &f,
+        policy: Default::default(),
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+    let coupon = DatedSubPeriodsCoupon::resolve(
+        index,
+        start,
+        end,
+        end,
+        1e30,
+        J::new(1., 0),
+        J::zero(),
+        SubPeriodsRateMode::Compounded,
+        SubPeriodsSpreadMode::IncludeSpread,
+        DatedSubPeriodsCouponConfig {
+            convention: BusinessDayConvention::Unadjusted,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let v = coupon.value(&m).unwrap();
+    let expected = -(r * 92. / 365.).powi(2) * 1e30;
+    near(v.amount.val, expected, 1e-18);
+    near(v.amount.d1[0], 2. * expected, 2e-18);
+    near(v.amount.d2[0][0], 2. * expected, 2e-18);
+}
+
+#[test]
+fn passive_zero_gearing_in_valued_legs_does_not_require_an_index_fixing() {
+    use ql_rates::{DatedSubPeriodsLeg, FlexiSwapPeriod};
+    let start = ymd(2025, 7, 1);
+    let end = ymd(2026, 1, 1);
+    let as_of = ymd(2025, 12, 1);
+    let index = ibor_3m();
+    let history = IndexFixings::empty(&index);
+    let dc = DayCounter::Act365Fixed;
+    let f = Curve::flat(as_of, 0.);
+    let m = IndexMarket {
+        as_of,
+        history: &history,
+        forward: &f,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    let dates = SwapValuationDates::at(as_of);
+    let spread = 0.01;
+    let delta = 92. / 365.;
+    for mode in [
+        SubPeriodsSpreadMode::IncludeSpread,
+        SubPeriodsSpreadMode::ExcludeSpread,
+    ] {
+        let c = DatedSubPeriodsCoupon::resolve(
+            index.clone(),
+            start,
+            end,
+            end,
+            1e6,
+            0.,
+            spread,
+            SubPeriodsRateMode::Compounded,
+            mode,
+            DatedSubPeriodsCouponConfig {
+                convention: BusinessDayConvention::Unadjusted,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Diagnostic values still require the historical index observations.
+        assert!(matches!(c.value(&m), Err(SubPeriodsError::Index(_))));
+        let leg = DatedSubPeriodsLeg::new(vec![c]).unwrap();
+        let expected = 2. * spread * delta
+            + if mode == SubPeriodsSpreadMode::IncludeSpread {
+                (spread * delta).powi(2)
+            } else {
+                0.
+            };
+        near(
+            leg.npv(&m, &f, &dc, dates, None).unwrap(),
+            1e6 * expected,
+            1e-10,
+        );
+    }
+    // At active zero gearing the fixing still determines the first derivative.
+    let active = DatedSubPeriodsCoupon::resolve(
+        index.clone(),
+        start,
+        end,
+        end,
+        1e6,
+        Dual::<1>::variable(0., 0),
+        Dual::from_value(spread),
+        SubPeriodsRateMode::Compounded,
+        SubPeriodsSpreadMode::IncludeSpread,
+        DatedSubPeriodsCouponConfig {
+            convention: BusinessDayConvention::Unadjusted,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let active_leg = DatedSubPeriodsLeg::new(vec![active]).unwrap();
+    let active_forward = Curve::flat(as_of, Dual::<1>::zero());
+    let active_market = IndexMarket {
+        as_of,
+        history: &history,
+        forward: &active_forward,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    assert!(matches!(
+        active_leg.npv(&active_market, &active_forward, &dc, dates, None),
+        Err(SubPeriodsError::Index(_))
+    ));
+    let ibor = IborCoupon::resolve(
+        index.clone(),
+        start,
+        end,
+        end,
+        dc.clone(),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let p = FlexiSwapPeriod {
+        accrual_start: start,
+        accrual_end: end,
+        fixed_payment_date: end,
+        fixed_accrual_fraction: 2. * delta,
+        fixed_rate: 0.,
+        floating_coupons: vec![ibor],
+        gearing: 0.,
+        spread,
+        min_notional: 1e6,
+        max_notional: 1e6,
+        can_prepay: false,
+    };
+    let swap =
+        DatedFlexiSwap::new(SwapType::Payer, FlexiOptionPosition::Long, index, vec![p]).unwrap();
+    near(
+        swap.upper_bound_vanilla_npv(&m, &f, &dc, dates).unwrap(),
+        1e6 * 2. * spread * delta,
+        1e-10,
+    );
+}
+
+#[test]
+fn balance_guaranteed_terms_validate_direct_periods_and_public_prepayment_fields() {
+    use ql_rates::{FlexiBgsError, FlexiSwapPeriod};
+    let index = ibor_6m();
+    let start = ymd(2025, 7, 1);
+    let end = ymd(2026, 1, 1);
+    let c = IborCoupon::resolve(
+        index.clone(),
+        start,
+        end,
+        end,
+        DayCounter::Act365Fixed,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let p = FlexiSwapPeriod {
+        accrual_start: start,
+        accrual_end: end,
+        fixed_payment_date: end,
+        fixed_accrual_fraction: c.accrual_fraction(),
+        fixed_rate: 0.03,
+        floating_coupons: vec![c],
+        gearing: 1.,
+        spread: 0.,
+        min_notional: 0.,
+        max_notional: 1e6,
+        can_prepay: true,
+    };
+    let prep = BgsPrepaymentModel::new(0.03, 0.01, 0.1, 10.).unwrap();
+    assert!(BgsPrepaymentModel::new(0.03, 0., -1e-15, 10.).is_err());
+    let make = |period, model| {
+        DatedBalanceGuaranteedSwap::new(
+            SwapType::Payer,
+            index.clone(),
+            1e6,
+            vec![0.],
+            model,
+            vec![period],
+        )
+    };
+    assert!(make(p.clone(), prep).is_ok());
+    for bad in [
+        FlexiSwapPeriod {
+            fixed_accrual_fraction: f64::NAN,
+            ..p.clone()
+        },
+        FlexiSwapPeriod {
+            fixed_accrual_fraction: 0.,
+            ..p.clone()
+        },
+        FlexiSwapPeriod {
+            fixed_payment_date: start.add_days(-1),
+            ..p.clone()
+        },
+        FlexiSwapPeriod {
+            max_notional: -1e-15,
+            ..p.clone()
+        },
+    ] {
+        assert!(matches!(make(bad, prep), Err(FlexiBgsError::InvalidTerms)));
+    }
+    assert!(matches!(
+        make(
+            p,
+            BgsPrepaymentModel {
+                max_cpr: 1.,
+                ..prep
+            }
+        ),
+        Err(FlexiBgsError::InvalidTerms)
+    ));
+}
+
+#[test]
+fn small_single_period_mortality_is_measured_directly() {
+    type J = Dual2<1>;
+    let cpr = J::new(1e-18, 0);
+    let model = BgsPrepaymentModel::new(J::zero(), cpr, cpr, J::zero()).unwrap();
+    let smm = model.smm(J::zero(), 0.25);
+    near(smm.val, 0.25e-18, 1e-34);
+    near(smm.d1[0], 0.25, 1e-15);
+    near(smm.d2[0][0], 0.1875, 1e-15);
+}
+
+#[test]
+fn nonlinear_subperiod_spread_bracketing_and_cash_units_do_not_limit_the_quote() {
+    let at = ymd(2025, 1, 15);
+    let end = ymd(2025, 4, 15);
+    let dc = DayCounter::Act365Fixed;
+    let cal = null_cal();
+    let sched = ScheduleBuilder::new(at, end, Period::Months(3), cal.clone())
+        .convention(BusinessDayConvention::Unadjusted)
+        .try_build()
+        .unwrap();
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: BusinessDayConvention::Unadjusted,
+        lag_business_days: 0,
+    };
+    let index = ibor_3m();
+    let history = IndexFixings::try_new(&index, vec![(at, 0.01)]).unwrap();
+    let f = Curve::flat(at, 0.);
+    let m = IndexMarket {
+        as_of: at,
+        history: &history,
+        forward: &f,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    for (notional, fixed_rate, gearing, spread) in [
+        (1., 1e24, 1., 0.),
+        (1e-310, 0.02, 1., 0.),
+        (1e280, 0.02, 1., 0.),
+        // Zero spread violates the positive gross-return constraint.
+        (1., 0.02, -500., 6.),
+    ] {
+        let swap = DatedSubPeriodsSwap::from_schedules(
+            &sched,
+            &sched,
+            index.clone(),
+            DatedSubPeriodsSwapTerms {
+                side: SwapType::Payer,
+                notional,
+                fixed_rate,
+                fixed_tenor: Period::Months(3),
+                fixed_clock: dc.clone(),
+                fixed_payment: pay,
+                gearing,
+                spread,
+                float_payment: pay,
+                rate_mode: SubPeriodsRateMode::Compounded,
+                spread_mode: SubPeriodsSpreadMode::IncludeSpread,
+                coupon_config: DatedSubPeriodsCouponConfig {
+                    convention: BusinessDayConvention::Unadjusted,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        let quote = swap
+            .fair_spread(&m, &f, &dc, SwapValuationDates::at(at), None)
+            .unwrap();
+        near(quote, fixed_rate - gearing * 0.01, 2e-10 * fixed_rate.abs());
+    }
+}
+
+fn one_period_optional_swaps(
+    scale: f64,
+    gearing: f64,
+    sigma: f64,
+    settlement: ql_time::Date,
+    include: bool,
+) -> [f64; 4] {
+    use ql_rates::FlexiSwapPeriod;
+    let at = ymd(2025, 1, 1);
+    let start = ymd(2025, 7, 1);
+    let end = ymd(2026, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let index = ibor_6m();
+    let forward = Curve::flat(at, 0.02);
+    let disc = Curve::flat(at, 0.);
+    let history = IndexFixings::empty(&index);
+    let market = IndexMarket {
+        as_of: at,
+        history: &history,
+        forward: &forward,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    let dates = SwapValuationDates {
+        settlement,
+        npv_date: at,
+        include_settlement_payments: include,
+    };
+    let model = DatedGsrModel::constant(at, dc.clone(), 0.03, sigma, 5.).unwrap();
+    let c = IborCoupon::resolve(
+        index.clone(),
+        start,
+        end,
+        end,
+        dc.clone(),
+        None,
+        Default::default(),
+    )
+    .unwrap()
+    .with_ex_coupon_date(end.add_days(-3))
+    .unwrap();
+    let p = FlexiSwapPeriod {
+        accrual_start: start,
+        accrual_end: end,
+        fixed_payment_date: end,
+        fixed_accrual_fraction: c.accrual_fraction(),
+        fixed_rate: 0.032 * gearing,
+        floating_coupons: vec![c],
+        gearing,
+        spread: 0.,
+        min_notional: scale * 0.25,
+        max_notional: scale,
+        can_prepay: true,
+    };
+    let side = if gearing > 0. {
+        SwapType::Payer
+    } else {
+        SwapType::Receiver
+    };
+    let flexi = DatedFlexiSwap::new(
+        side,
+        FlexiOptionPosition::Long,
+        index.clone(),
+        vec![p.clone()],
+    )
+    .unwrap();
+    let grid = GsrSwaptionGrid::new(32, 7.);
+    let conv = LgmFlexiSwapConvolutionEngine::new(grid)
+        .price(&flexi, &model, &market, &disc, &dc, dates)
+        .unwrap();
+    let repl = |analytic| {
+        FlexiSwapSwaptionReplicationEngine::new(grid)
+            .with_analytic_european_slices(analytic)
+            .price(&flexi, &model, &market, &disc, &dc, dates)
+            .unwrap()
+            .npv
+    };
+    let bgs = DatedBalanceGuaranteedSwap::new(
+        side,
+        index,
+        scale * 0.5,
+        vec![0.],
+        BgsPrepaymentModel::new(0.03, 0., 0., 0.).unwrap(),
+        vec![p],
+    )
+    .unwrap();
+    let engine = LgmBgsEngine {
+        band_smoothing: 0.,
+        ..Default::default()
+    };
+    let value = bgs
+        .price(&engine, &model, &market, &disc, &dc, dates)
+        .unwrap();
+    [conv.npv, repl(true), repl(false), value.npv].map(|v| v / scale)
+}
+
+#[test]
+fn flexi_and_bgs_optional_cash_obeys_settlement_and_ex_dates() {
+    let end = ymd(2026, 1, 1);
+    let fixed = -0.032 * 184. / 365.;
+    for (date, include, net) in [
+        (end, false, 0.),
+        (end, true, fixed),
+        (end.add_days(-3), false, fixed),
+    ] {
+        for sigma in [0., 0.015] {
+            let values = one_period_optional_swaps(1., 1., sigma, date, include);
+            for (i, v) in values.into_iter().enumerate() {
+                near(v, net * if i == 3 { 0.5 } else { 0.25 }, 1e-11);
+            }
+        }
+    }
+}
+
+#[test]
+fn optional_notionals_scale_without_collapsing_tiny_bands() {
+    let date = ymd(2025, 1, 1);
+    let tau = 184_f64 / 365.;
+    let net = (0.02 * tau).exp_m1() - 0.032 * tau;
+    for scale in [1., 1e-18] {
+        let values = one_period_optional_swaps(scale, 1., 0., date, false);
+        for (i, v) in values.into_iter().enumerate() {
+            near(v, net * if i == 3 { 0.5 } else { 0.25 }, 1e-14);
+        }
+    }
+}
+
+#[test]
+fn reversing_both_legs_and_the_swap_side_preserves_european_cancellation() {
+    let date = ymd(2025, 1, 1);
+    let positive = one_period_optional_swaps(1., 1., 0.02, date, false);
+    let negative = one_period_optional_swaps(1., -1., 0.02, date, false);
+    for (a, b) in positive.into_iter().zip(negative) {
+        near(a, b, 1e-10);
+    }
+}
+
+#[test]
+fn european_exercise_boundary_curvature_is_invariant_to_rate_leg_units() {
+    use ql_rates::FlexiSwapPeriod;
+    type J = Dual2<1>;
+    let at = ymd(2025, 1, 1);
+    let start = ymd(2025, 7, 1);
+    let end = ymd(2026, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let index = ibor_6m();
+    let f = Curve::flat(at, J::from_value(0.02));
+    let history = IndexFixings::empty(&index);
+    let market = IndexMarket {
+        as_of: at,
+        history: &history,
+        forward: &f,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    let model =
+        DatedGsrModel::constant(at, dc.clone(), J::from_value(0.03), J::from_value(0.02), 5.)
+            .unwrap();
+    let c = IborCoupon::resolve(
+        index.clone(),
+        start,
+        end,
+        end,
+        dc.clone(),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let price = |scale| {
+        let period = FlexiSwapPeriod {
+            accrual_start: start,
+            accrual_end: end,
+            fixed_payment_date: end,
+            fixed_accrual_fraction: c.accrual_fraction(),
+            fixed_rate: J::new(0.032, 0) * scale,
+            floating_coupons: vec![c.clone()],
+            gearing: J::from_value(scale),
+            spread: J::zero(),
+            min_notional: J::from_value(0.25),
+            max_notional: J::from_value(1.),
+            can_prepay: true,
+        };
+        let swap = DatedFlexiSwap::new(
+            SwapType::Payer,
+            FlexiOptionPosition::Long,
+            index.clone(),
+            vec![period],
+        )
+        .unwrap();
+        FlexiSwapSwaptionReplicationEngine::default()
+            .price(&swap, &model, &market, &f, &dc, SwapValuationDates::at(at))
+            .unwrap()
+            .npv
+            / scale
+    };
+    let x = price(1.);
+    let y = price(1e-20);
+    assert!(x.d2[0][0] > 0.);
+    near(y.val, x.val, 1e-15);
+    near(y.d1[0], x.d1[0], 1e-13);
+    near(y.d2[0][0], x.d2[0][0], 1e-10);
+}
+
+fn cash_period<T: Real>(
+    index: &Arc<RateIndex>,
+    start: ql_time::Date,
+    fixed_rate: T,
+    lower: f64,
+    upper: f64,
+    can_prepay: bool,
+) -> ql_rates::FlexiSwapPeriod<T> {
+    let end = start.add_days(365);
+    let coupon = IborCoupon::resolve(
+        index.clone(),
+        start,
+        end,
+        end,
+        DayCounter::Act365Fixed,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    ql_rates::FlexiSwapPeriod {
+        accrual_start: start,
+        accrual_end: end,
+        fixed_payment_date: end,
+        fixed_accrual_fraction: 1.,
+        fixed_rate,
+        floating_coupons: vec![coupon],
+        gearing: T::zero(),
+        spread: T::zero(),
+        min_notional: T::from_f64(lower),
+        max_notional: T::from_f64(upper),
+        can_prepay,
+    }
+}
+
+#[test]
+fn signed_european_cancellation_prices_both_boundaries_and_their_curvature() {
+    type J = Dual2<1>;
+    let at = ymd(2025, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let index = ibor_6m();
+    let f = Curve::flat(at, J::zero());
+    let history = IndexFixings::empty(&index);
+    let market = IndexMarket {
+        as_of: at,
+        history: &history,
+        forward: &f,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    let model = DatedGsrModel::constant(at, dc.clone(), J::zero(), J::one(), 4.).unwrap();
+    // With u=exp(-Z), cancelling receives u(u-a)(b-u), positive only for a<u<b.
+    let (a, b) = (0.5_f64, 1.5_f64);
+    let cash = [
+        -a * b * 0.5_f64.exp(),
+        (a + b) * 2_f64.exp(),
+        -4.5_f64.exp(),
+    ];
+    let periods = cash
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| {
+            let rate = if i == 0 {
+                J::new(k, 0)
+            } else {
+                J::from_value(k)
+            };
+            cash_period(
+                &index,
+                at.add_days(365 * (i as i32 + 1)),
+                rate,
+                0.,
+                1.,
+                i == 0,
+            )
+        })
+        .collect();
+    let sw =
+        DatedFlexiSwap::new(SwapType::Payer, FlexiOptionPosition::Long, index, periods).unwrap();
+    let v = FlexiSwapSwaptionReplicationEngine::default()
+        .price(&sw, &model, &market, &f, &dc, SwapValuationDates::at(at))
+        .unwrap()
+        .prepayment_option_value;
+    let prob = |h| ql_math::norm_cdf(h - a.ln()) - ql_math::norm_cdf(h - b.ln());
+    let expected = cash[0] * prob(1.) + cash[1] * prob(2.) + cash[2] * prob(3.);
+    let gamma = (ql_math::norm_pdf(a.ln()) + ql_math::norm_pdf(b.ln())) * (-1_f64).exp() / (b - a);
+    near(v.val, expected, 1e-13);
+    near(v.d1[0], prob(1.), 1e-13);
+    near(v.d2[0][0], gamma, 1e-12);
+}
+
+#[test]
+fn known_balance_uses_the_actual_amortization_across_grid_sizes() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let at = ymd(2025, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let index = ibor_6m();
+    let f = Curve::flat(at, J::zero());
+    let history = IndexFixings::empty(&index);
+    let market = IndexMarket {
+        as_of: at,
+        history: &history,
+        forward: &f,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    for (sigma, base, cap, slope) in [
+        (0., 0.05, 0.15, 32_f64),
+        (0.015, 0., 0., 32.),
+        (0.015, 0.05, 0.15, 0.),
+    ] {
+        let model = DatedGsrModel::constant(at, dc.clone(), J::zero(), c(sigma), 4.).unwrap();
+        let prepay = BgsPrepaymentModel::new(c(0.03), c(base), c(cap), c(slope)).unwrap();
+        let survival = 1. - base - (cap - base) / (1. + (-0.03 * slope).exp());
+        let pool = DatedBalanceGuaranteedSwap::new(
+            SwapType::Receiver,
+            index.clone(),
+            c(100.),
+            vec![J::new(1. - 0.697 / survival, 0), J::zero()],
+            prepay,
+            vec![
+                cash_period(&index, at.add_days(365), J::zero(), 0., 100., true),
+                cash_period(&index, at.add_days(730), c(0.05), 68.3, 100., true),
+            ],
+        )
+        .unwrap();
+        for balance_points in [5, 17, 33] {
+            let engine = LgmBgsEngine {
+                balance_points,
+                band_smoothing: 0.,
+                ..Default::default()
+            };
+            let v = pool
+                .price(
+                    &engine,
+                    &model,
+                    &market,
+                    &f,
+                    &dc,
+                    SwapValuationDates::at(at),
+                )
+                .unwrap();
+            near(v.npv.val, 69.7 * 0.05, 1e-14);
+            near(v.npv.d1[0], -5. * survival, 1e-13);
+            near(v.npv.d2[0][0], 0., 1e-13);
+        }
+    }
+}
+
+#[test]
+fn shared_band_and_prepayment_quotes_keep_the_exact_balance_and_its_risk() {
+    let guard = TapeScope::guard();
+    let [bound, balance, cpr] = TapeScope::with_active(|t| [100., 100., 0.303].map(|x| t.input(x)));
+    let c = ql_ad::TapeVar::from_f64;
+    let at = ymd(2025, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let index = ibor_6m();
+    let f = Curve::flat(at, c(0.));
+    let history = IndexFixings::empty(&index);
+    let market = IndexMarket {
+        as_of: at,
+        history: &history,
+        forward: &f,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    let model = DatedGsrModel::constant(at, dc.clone(), c(0.), c(0.015), 4.).unwrap();
+    let engine = LgmBgsEngine {
+        balance_points: 5,
+        band_smoothing: 0.,
+        ..Default::default()
+    };
+    let price = |periods: Vec<_>| {
+        DatedBalanceGuaranteedSwap::new(
+            SwapType::Receiver,
+            index.clone(),
+            balance,
+            vec![c(0.); periods.len()],
+            BgsPrepaymentModel::new(c(0.03), cpr, cpr, c(32.)).unwrap(),
+            periods,
+        )
+        .unwrap()
+        .price(
+            &engine,
+            &model,
+            &market,
+            &f,
+            &dc,
+            SwapValuationDates::at(at),
+        )
+        .unwrap()
+    };
+    let mut first = cash_period(&index, at.add_days(365), c(0.05), 100., 100., true);
+    first.max_notional = bound;
+    let distinct = price(vec![first.clone()]);
+    first.min_notional = bound;
+    let locked = price(vec![first.clone()]);
+    let second = cash_period(&index, at.add_days(730), c(0.05), 68.3, 100., true);
+    let mixed = price(vec![first, second]);
+    let tape = guard.stop().unwrap();
+    assert_eq!(tape.gradient_from(distinct.npv).gradient(balance), 0.05);
+    assert_eq!(tape.gradient_from(locked.npv).gradient(bound), 0.05);
+    assert_eq!(
+        tape.gradient_from(mixed.expected_initial_notional)
+            .gradient(bound),
+        1.
+    );
+    // At zero rates the two cash amounts are 5% of the locked 100 and the surviving 69.7.
+    near(mixed.npv.val(), 0.05 * (100. + 69.7), 1e-14);
+    let grad = tape.gradient_from(mixed.npv);
+    near(grad.gradient(bound), 0.05, 1e-14);
+    near(grad.gradient(balance), 0.05 * 0.697, 1e-14);
+    near(grad.gradient(cpr), -5., 1e-14);
+}
+
+#[test]
+fn zero_notional_skips_historical_fixings_only_if_it_is_passive() {
+    type J = Dual<1>;
+    let start = ymd(2025, 1, 1);
+    let at = start.add_days(10);
+    let dc = DayCounter::Act365Fixed;
+    let index = ibor_6m();
+    let history = IndexFixings::empty(&index);
+    let f = Curve::flat(at, J::zero());
+    let market = IndexMarket {
+        as_of: at,
+        history: &history,
+        forward: &f,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    let mut p = cash_period(&index, start, J::from_value(0.03), 0., 0., true);
+    p.gearing = J::one();
+    let sw =
+        DatedFlexiSwap::new(SwapType::Payer, FlexiOptionPosition::Long, index, vec![p]).unwrap();
+    let value = |notional| {
+        sw.price_with_deterministic_notionals(
+            &[notional],
+            &market,
+            &f,
+            &dc,
+            SwapValuationDates::at(at),
+        )
+    };
+    assert_eq!(value(J::zero()).unwrap().val, 0.);
+    assert!(matches!(value(J::new(0.,0)),
+        Err(ql_rates::FlexiBgsError::Index(ql_curves::RateIndexError::MissingFixing(d))) if d == start
+    ));
+}
+
+#[test]
+fn smoothed_tranche_preserves_a_small_positive_upper_bound() {
+    let at = ymd(2025, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let index = ibor_6m();
+    let history = IndexFixings::empty(&index);
+    let f = Curve::flat(at, 0.);
+    let market = IndexMarket {
+        as_of: at,
+        history: &history,
+        forward: &f,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    let model = DatedGsrModel::constant(at, dc.clone(), 0., 0., 4.).unwrap();
+    for balance in [1e20, 1e308] {
+        let pool = DatedBalanceGuaranteedSwap::new(
+            SwapType::Receiver,
+            index.clone(),
+            balance,
+            vec![0.],
+            BgsPrepaymentModel::new(0.03, 0., 0., 32.).unwrap(),
+            vec![cash_period(&index, at.add_days(365), 1., 0.2, 0.25, true)],
+        )
+        .unwrap();
+        let v = pool
+            .price(
+                &LgmBgsEngine::default(),
+                &model,
+                &market,
+                &f,
+                &dc,
+                SwapValuationDates::at(at),
+            )
+            .unwrap();
+        assert_eq!((v.expected_initial_notional, v.npv), (0.25, 0.25));
+    }
+}
+
+#[test]
+fn at_the_money_flexi_cancellation_retains_tiny_growth_and_volatility() {
+    let at = ymd(2025, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let index = ibor_6m();
+    let history = IndexFixings::empty(&index);
+    let discount = ql_curves::FlatForwardCurve::new(at, 0.);
+    for rate in [1e-12_f64, 1e-16, 1e-20, 1e-180] {
+        let forward = ql_curves::FlatForwardCurve::new(at, rate);
+        let market = IndexMarket {
+            as_of: at,
+            history: &history,
+            forward: &forward,
+            policy: Default::default(),
+            curve_clock: &dc,
+        };
+        let model = DatedGsrModel::constant(at, dc.clone(), 0., rate, 2.).unwrap();
+        let mut p = cash_period(&index, at.add_days(365), rate.exp_m1(), 0., 1., true);
+        p.gearing = 1.;
+        let swap = DatedFlexiSwap::new(
+            SwapType::Payer,
+            FlexiOptionPosition::Long,
+            index.clone(),
+            vec![p],
+        )
+        .unwrap();
+        let v = FlexiSwapSwaptionReplicationEngine::default()
+            .price(
+                &swap,
+                &model,
+                &market,
+                &discount,
+                &dc,
+                SwapValuationDates::at(at),
+            )
+            .unwrap();
+        // One year both to fixing and from fixing to payment, with zero reversion.
+        let expected = rate.exp() * ql_math::erf(rate / 8_f64.sqrt());
+        near(v.prepayment_option_value / expected, 1., 1e-13);
+    }
+}
+
+mod sub_period_cash {
+    use super::*;
+    use ql_curves::{FixedCouponPeriod, FlatForwardCurve};
+    use ql_rates::{DatedSubPeriodsLeg, SubPeriodsFixedCoupon};
+    use ql_time::Date;
+    fn d(day: i32) -> Date {
+        Date::EPOCH.add_days(day)
+    }
+    const DC: DayCounter = DayCounter::Act365Fixed;
+    type J = Dual2<1>;
+
+    fn coupon(
+        ix: Arc<RateIndex>,
+        n: f64,
+        gear: J,
+        spread: J,
+        mode: SubPeriodsRateMode,
+        kind: SubPeriodsSpreadMode,
+        pay: Date,
+    ) -> DatedSubPeriodsCoupon<J> {
+        DatedSubPeriodsCoupon::resolve_from_sub_period_dates(
+            ix,
+            &[d(365), d(730)],
+            pay,
+            n,
+            gear,
+            spread,
+            mode,
+            kind,
+            None,
+            None,
+            None,
+            None,
+            IborCouponForecast::AtPar,
+            OvernightConvention::default(),
+        )
+        .unwrap()
+    }
+    fn fixed<T: Real>(n: f64, r: T) -> SubPeriodsFixedCoupon<T> {
+        SubPeriodsFixedCoupon {
+            period: FixedCouponPeriod {
+                accrual_start: d(365),
+                accrual_end: d(730),
+                reference_start: d(365),
+                reference_end: d(730),
+                payment_date: d(730),
+                fraction: 1.,
+            },
+            notional: n,
+            fixed_rate: r,
+        }
+    }
+    #[test]
+    fn compounded_par_spread_inverts_the_complete_coupon_polynomial() {
+        type X = ql_ad::Jet1<Dual2<1>>;
+        let ix = ibor_3m();
+        let history = IndexFixings::empty(&ix);
+        let curve = FlatForwardCurve::new(d(0), X::zero());
+        let market = IndexMarket {
+            as_of: d(0),
+            history: &history,
+            policy: Default::default(),
+            forward: &curve,
+            curve_clock: &DC,
+        };
+        let dates = [365, 455, 546, 638, 730].map(d);
+        let float = DatedSubPeriodsCoupon::resolve_from_sub_period_dates(
+            ix,
+            &dates,
+            d(730),
+            1.,
+            X::one(),
+            X::zero(),
+            SubPeriodsRateMode::Compounded,
+            SubPeriodsSpreadMode::IncludeSpread,
+            None,
+            None,
+            None,
+            None,
+            IborCouponForecast::AtPar,
+            OvernightConvention::default(),
+        )
+        .unwrap();
+        let k = X::variable(Dual2::variable(0., 0));
+        let swap = DatedSubPeriodsSwap::new(
+            SwapType::Payer,
+            vec![fixed(1., k)],
+            DatedSubPeriodsLeg::new(vec![float]).unwrap(),
+        )
+        .unwrap();
+        let s = swap
+            .fair_spread(&market, &curve, &DC, SwapValuationDates::at(d(0)), None)
+            .unwrap();
+        // P(s) = product(1 + days/365 * s) - 1 = k. Invert at zero where P' = 1.
+        let mut p = [1_f64, 0., 0., 0.];
+        for days in [90., 91., 92., 92.] {
+            for j in (1..=3).rev() {
+                p[j] += days / 365. * p[j - 1];
+            }
+        }
+        near(s.v.d1[0], 1., 1e-13);
+        near(s.v.d2[0][0], -2. * p[2], 1e-13);
+        near(s.dv.d2[0][0], 12. * p[2].powi(2) - 6. * p[3], 1e-13);
+    }
+    #[test]
+    fn matching_fixed_and_spread_payments_keep_the_index_amount() {
+        let ix = ibor_3m();
+        let h = IndexFixings::empty(&ix);
+        let z = FlatForwardCurve::new(d(0), J::zero());
+        for rate in [-1e-18, 1e-18] {
+            let f = FlatForwardCurve::new(d(0), J::variable(rate, 0));
+            let m = IndexMarket {
+                as_of: d(0),
+                history: &h,
+                policy: Default::default(),
+                forward: &f,
+                curve_clock: &DC,
+            };
+            for mode in [SubPeriodsRateMode::Compounded, SubPeriodsRateMode::Averaged] {
+                for kind in [
+                    SubPeriodsSpreadMode::IncludeSpread,
+                    SubPeriodsSpreadMode::ExcludeSpread,
+                ] {
+                    let n = 1e18;
+                    let c = coupon(ix.clone(), n, J::one(), J::one(), mode, kind, d(730));
+                    let s = DatedSubPeriodsSwap::new(
+                        SwapType::Payer,
+                        vec![fixed(n, J::one())],
+                        DatedSubPeriodsLeg::new(vec![c]).unwrap(),
+                    )
+                    .unwrap();
+                    let v = s
+                        .price(&m, &z, &DC, SwapValuationDates::at(d(0)), None)
+                        .unwrap();
+                    near(v.npv.d1[0] / n, 1., 1e-14);
+                    near(v.npv.d2[0][0] / n, 1., 1e-14);
+                    near(v.npv.val, n * rate, 1e-12);
+                }
+            }
+        }
+    }
+    #[test]
+    fn ibor_payment_timing_retains_late_reversion_and_vega() {
+        let ix = ibor_3m();
+        let h = IndexFixings::empty(&ix);
+        let z = FlatForwardCurve::new(d(0), J::zero());
+        let m = IndexMarket {
+            as_of: d(0),
+            history: &h,
+            policy: Default::default(),
+            forward: &z,
+            curve_clock: &DC,
+        };
+        let n = 1e32;
+        let c = coupon(
+            ix,
+            n,
+            J::one(),
+            J::zero(),
+            SubPeriodsRateMode::Averaged,
+            SubPeriodsSpreadMode::ExcludeSpread,
+            d(1095),
+        );
+        let sig = J::variable(0.1, 0);
+        for k in [0.01_f64, 28., 36., 40., 55.] {
+            let v = c
+                .value_with_timing(
+                    &m,
+                    Some(&SubPeriodsTiming::HullWhite {
+                        reversion: J::from_value(k),
+                        volatility: sig,
+                        model_clock: DC,
+                    }),
+                )
+                .unwrap();
+            // The payment delay is a second year starting one year after fixing.
+            let g = -(-k).exp_m1() / k;
+            let z = -(-2. * k).exp_m1() / (2. * k);
+            let expected = (-sig * sig * g * g * z * (-k).exp()).exp_m1() * n;
+            near(v.amount.d1[0] / expected.d1[0], 1., 1e-10);
+            near(v.amount.d2[0][0] / expected.d2[0][0], 1., 1e-10);
+            near(v.amount.val / expected.val, 1., 1e-10);
+        }
+    }
+    #[test]
+    fn leg_nets_opposite_coupons_without_erasing_the_middle_payment() {
+        let ix = ibor_3m();
+        let h = IndexFixings::empty(&ix);
+        let z = FlatForwardCurve::new(d(0), J::zero());
+        let m = IndexMarket {
+            as_of: d(0),
+            history: &h,
+            policy: Default::default(),
+            forward: &z,
+            curve_clock: &DC,
+        };
+        let f = |spread| {
+            coupon(
+                ix.clone(),
+                1.,
+                J::one(),
+                spread,
+                SubPeriodsRateMode::Averaged,
+                SubPeriodsSpreadMode::ExcludeSpread,
+                d(730),
+            )
+        };
+        let leg = DatedSubPeriodsLeg::new(vec![
+            f(J::from_value(1e30)),
+            f(J::variable(1., 0)),
+            f(J::from_value(-1e30)),
+        ])
+        .unwrap();
+        let v = leg.npv(&m, &z, &DC, SwapValuationDates::at(d(0)), None);
+
+        assert_eq!(v.unwrap().val, 1.);
+    }
+    #[test]
+    fn amount_reaches_its_cash_units_before_rounding() {
+        let ix = ibor_3m();
+        let h = IndexFixings::empty(&ix);
+        let z = FlatForwardCurve::new(d(0), J::zero());
+        let m = IndexMarket {
+            as_of: d(0),
+            history: &h,
+            policy: Default::default(),
+            forward: &z,
+            curve_clock: &DC,
+        };
+        let c = DatedSubPeriodsCoupon::resolve_from_sub_period_dates(
+            ix,
+            &[d(365), d(730), d(1095)],
+            d(1095),
+            1e308,
+            J::one(),
+            J::from_value(0.01),
+            SubPeriodsRateMode::Averaged,
+            SubPeriodsSpreadMode::ExcludeSpread,
+            None,
+            None,
+            None,
+            None,
+            IborCouponForecast::AtPar,
+            OvernightConvention::default(),
+        )
+        .unwrap();
+        let v = c.value(&m);
+        assert!((v.unwrap().amount.val / 2e306 - 1.).abs() < 1e-14);
+    }
+    #[test]
+    fn fixed_leg_rejects_reversed_accrual_dates() {
+        let mut f = fixed(1., J::one());
+        let c = coupon(
+            ibor_3m(),
+            1.,
+            J::one(),
+            J::one(),
+            SubPeriodsRateMode::Averaged,
+            SubPeriodsSpreadMode::ExcludeSpread,
+            d(730),
+        );
+        f.period.accrual_end = d(360);
+        let v = DatedSubPeriodsSwap::new(
+            SwapType::Payer,
+            vec![f],
+            DatedSubPeriodsLeg::new(vec![c]).unwrap(),
+        );
+        assert!(v.is_err());
+    }
 }

@@ -808,6 +808,40 @@ fn feasibility_rejections_and_tape_rollback() {
 }
 
 #[test]
+fn penalty_risk_preserves_terminal_law_and_both_conditional_moments() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let (base, _) = build_two_regime_spx_vix_marginals(&compact_two_regime_spec()).unwrap();
+    let spec = JointSpxVixBridgeSpec {
+        marginals: lift_marginals(&base),
+        prior: JointSpxVixPrior::LognormalTransition,
+        epsilon: J::variable(Dual2::variable(1., 0)),
+        max_iterations: 250,
+        tolerance: 1e-12,
+    };
+    let report = solve_joint_spx_vix_schrodinger_bridge_with_payoff(&spec, |x, _, y| {
+        (y - x).max_val(J::zero())
+    })
+    .unwrap();
+    // Only the tilt changes. All three constraint families are fixed.
+    let mut marginal = vec![0.; report.n_spx_t2];
+    for i in 0..report.n_spx_t1 {
+        let f = base.forward_spx_t1(i);
+        for (j, &v) in base.vix_t1.support.iter().enumerate() {
+            let (mut martingale, mut dispersion) = (0., 0.);
+            for (k, &y) in base.spx_t2.support.iter().enumerate() {
+                let dw = report.prob(i, j, k).dv.d2[0][0];
+                marginal[k] += dw;
+                martingale += dw * (y - f);
+                dispersion += dw * (-2. * (y / f).ln() / base.tau - v * v);
+            }
+            assert!(martingale.abs() < 1e-8, "{i} {j} {martingale}");
+            assert!(dispersion.abs() < 1e-8, "{i} {j} {dispersion}");
+        }
+    }
+    assert!(marginal.iter().all(|x| x.abs() < 1e-8), "{marginal:?}");
+}
+
+#[test]
 fn ad_svd_ift_parity_dual_dual2_tapevar_vs_central_fd() {
     let (base, _) = build_two_regime_spx_vix_marginals(&compact_two_regime_spec()).unwrap();
 
@@ -2385,9 +2419,9 @@ fn discretization_helpers_high_vol_tight_forward_and_expiry_validation() {
     assert!(rep_hi.max_vix_t1_marginal_error < 1e-11);
     assert!(rep_hi.max_spx_t2_marginal_error < 1e-11);
 
-    // 2. Parametric discretizer must reject t2_expiry <= t1_expiry.
+    // 2. The two expiries must span the stated VIX horizon.
     let tau = 30.0 / 365.0;
-    for t2_bad in [0.25, 0.15] {
+    for t2_bad in [0.25, 0.15, 0.5] {
         let err = discretize_parametric_spx_vix_marginals(
             100.0,
             1.0,
@@ -3418,4 +3452,605 @@ fn ift_svd_alignment_close_vix_and_near_tight_hall_cut_ad_parity() {
             );
         }
     }
+}
+#[test]
+fn joint_lp_digital_bounds_and_hedges_scale_with_cash() {
+    let (m, _) = build_two_regime_spx_vix_marginals(&compact_two_regime_spec()).unwrap();
+    for i in 0..m.spx_t1.support.len() {
+        assert!(m.spx_t2.support.contains(&m.forward_spx_t1(i)));
+    }
+    // Independent HiGHS LP using the untransformed log-contract equations on all 108 triples.
+    for cash in [1., 1e-12, 1e-100, 1e100] {
+        let payoff = |s, v, y| if y > s && v > 0.20 { cash } else { 0. };
+        let lp = certify_joint_spx_vix_mot_lp(&m, payoff).unwrap();
+        assert!((lp.exact_lower_bound / cash - 0.126_002_503_821_686_3).abs() < 1e-10);
+        assert!((lp.exact_upper_bound / cash - 0.306_874_813_255_142_7).abs() < 1e-10);
+        assert!(lp.lower_duality_gap.max(lp.upper_duality_gap) < 1e-10 * cash);
+        assert_all_triples_dominated(&m, &payoff, &lp, 1e-10 * cash);
+    }
+}
+
+#[test]
+fn generator_keeps_the_same_transitions_in_different_spx_units() {
+    let mut spec = TwoRegimeSpxVixSpec {
+        forward_t1: 1.,
+        t1: 0.25,
+        tau: 0.25,
+        carry_factor: 1.04,
+        spx_t1_vol: 0.2,
+        n_spx_t1: 3,
+        vix_levels: vec![0.1, 0.3],
+        spot_vol_leverage: -0.8,
+        n_spx_t2: 9,
+        spx_t2_z_max: 3.2,
+    };
+    let (base, plan) = build_two_regime_spx_vix_marginals(&spec).unwrap();
+    // Holding v²τ fixed must preserve each conditional transition.
+    for (f, v) in [
+        (1e-180, 1.),
+        (1e-20, 1.),
+        (1e180, 1.),
+        (1., 1e-100),
+        (1., 1e100),
+    ] {
+        spec.forward_t1 = f;
+        spec.tau = 0.25 / v / v;
+        spec.vix_levels = vec![0.1 * v, 0.3 * v];
+        let (m, scaled) = build_two_regime_spx_vix_marginals(&spec).unwrap();
+        for (&p, q) in plan.iter().zip(scaled) {
+            assert!((p - q).abs() < 1e-12);
+        }
+        for (&x, y) in base.spx_t2.support.iter().zip(m.spx_t2.support) {
+            assert!((y / f - x).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn joint_lp_payoffs_are_detached_on_success_and_failure() {
+    let atom = |s| DiscreteMarginal {
+        support: vec![s],
+        probabilities: vec![1.],
+    };
+    let m = JointSpxVixMarginals::new(atom(1.), atom(0.), atom(1.), 1.);
+    let _guard = TapeScope::guard_with_capacity(128);
+    let x = TapeScope::with_active(|t| t.input(1.));
+    let before = TapeScope::with_active(|t| t.ops.len());
+    for c in [1., f64::NAN] {
+        let lp = certify_joint_spx_vix_mot_lp(&m, |s, _, t| (x * (s + t)).val() * c);
+        assert_eq!(lp.is_ok(), c.is_finite());
+        assert_eq!(TapeScope::with_active(|t| t.ops.len()), before);
+    }
+    assert_eq!(TapeScope::gradient_from(x * x).gradient(x), 2.);
+}
+
+#[test]
+fn tight_essvi_smiles_must_still_satisfy_the_butterfly_cap() {
+    let smile = |expiry, theta: f64| SpxSmileSpec::Essvi {
+        expiry,
+        theta,
+        rho: 0.,
+        psi: 4.5 * theta.sqrt(),
+    };
+    // At k = sqrt(theta), w/theta = (1 + sqrt(1 + 4.5²))/2.
+    // This smile has a negative density between the sampled strikes.
+    let q = 4.5_f64;
+    let r = q.hypot(1.);
+    let w = (1. + r) / 2.;
+    let wp = q * q / (2. * r);
+    let wpp = q * q / (2. * r.powi(3));
+    assert!((1. - wp / (2. * w)).powi(2) - wp * wp / (4. * w) + wpp / 2. < 0.);
+    let bad = discretize_parametric_spx_vix_marginals(
+        1.,
+        1.,
+        0.25,
+        smile(0.25, 1e-14),
+        smile(0.5, 2e-14),
+        0.4,
+        3,
+        2,
+        9,
+        3.,
+    );
+    assert!(matches!(bad, Err(JointSpxVixMotError::InvalidInput(_))));
+}
+
+#[test]
+fn tight_smiles_recover_the_chord_premiums_and_forward_log_variance() {
+    let vol = 1e-7;
+    let smile = |expiry| SpxSmileSpec::FlatVol { expiry, vol };
+    for f in [1., 100., 1e-180, 1e180, 1e-300, 1e300] {
+        let m = discretize_parametric_spx_vix_marginals(
+            f,
+            1.,
+            0.25,
+            smile(0.25),
+            smile(0.5),
+            0.4,
+            3,
+            2,
+            9,
+            3.,
+        )
+        .unwrap();
+        let last = &m.spx_t2;
+        for &k in &last.support[1..last.support.len() - 1] {
+            let call = k >= f;
+            let sign = if call { 1. } else { -1. };
+            let price = last
+                .support
+                .iter()
+                .zip(&last.probabilities)
+                .map(|(&s, &p)| p * (sign * (s - k)).max(0.))
+                .sum::<f64>();
+            let expected = ql_vol::black76_price(f, k, vol, 0.5, 1., call);
+            assert!((price / expected - 1.).abs() < 1e-7);
+        }
+        // 80-digit Black truncated moments at z=±1.5, then exact chord
+        // slopes on the seven interior knots, including the three barycenters.
+        let ratio = m.log_contract_implied_vix_sq() / (vol * vol);
+        assert!(
+            (ratio - 1.759_378_606_333_989_5).abs() < 1e-7,
+            "{f} {ratio}"
+        );
+    }
+}
+
+#[test]
+fn joint_log_contract_small_moves_and_changes_of_units() {
+    for (s, h) in [
+        (64., 2_f64.powi(-25)),
+        (1., 2_f64.powi(-20)),
+        (1e-60, 0.25),
+        (1e60, 0.25),
+    ] {
+        let v2 = -0.5 * (-h * h).ln_1p();
+        let atom = |x| DiscreteMarginal {
+            support: vec![x],
+            probabilities: vec![1.],
+        };
+        let mut m = JointSpxVixMarginals::new(
+            atom(s),
+            atom(v2.sqrt()),
+            DiscreteMarginal {
+                support: vec![s * (1. - h), s, s * (1. + h)],
+                probabilities: vec![0.25, 0.5, 0.25],
+            },
+            1.,
+        );
+        assert!((m.log_contract_implied_vix_sq() / v2 - 1.).abs() < 1e-12);
+        let summary = m.validate().unwrap();
+        assert_eq!(summary.interior_cells, 1);
+        assert!((summary.log_contract_variance / v2 - 1.).abs() < 1e-12);
+        let report = solve_joint_spx_vix_schrodinger_bridge(&JointSpxVixBridgeSpec {
+            marginals: m.clone(),
+            prior: JointSpxVixPrior::Product,
+            epsilon: 1.,
+            max_iterations: 100,
+            tolerance: 1e-11,
+        })
+        .unwrap();
+        for (k, &p) in m.spx_t2.probabilities.iter().enumerate() {
+            assert!((report.prob(0, 0, k) - p).abs() < 1e-11);
+        }
+        let variance = report.conditional_vix_log_contract_var(&m, 0, 0).unwrap();
+        assert!((variance / v2 - 1.).abs() < 1e-11);
+        assert!(report.kl_divergence.abs() < 1e-12);
+        let payoff = |_, _, y| f64::from(y > s);
+        let lp = certify_joint_spx_vix_mot_lp(&m, payoff).unwrap();
+        assert!((lp.exact_lower_bound - 0.25).abs() < 1e-12);
+        assert!((lp.exact_upper_bound - 0.25).abs() < 1e-12);
+        assert_all_triples_dominated(&m, &payoff, &lp, 1e-10);
+        m.vix_t1 = atom(0.);
+        assert_eq!(
+            m.validate().unwrap_err(),
+            JointSpxVixMotError::VixLogContractMismatch
+        );
+    }
+}
+
+#[test]
+fn log_contract_derivatives_and_custom_prior_normalization() {
+    let c = Dual2::<2>::from_value;
+    let h = Dual2::<2>::variable(2_f64.powi(-25), 0);
+    let s = c(64.);
+    let v2 = (-h * h).ln_1p() * -0.5;
+    let atom = |x| DiscreteMarginal {
+        support: vec![x],
+        probabilities: vec![c(1.)],
+    };
+    let m = JointSpxVixMarginals::new(
+        atom(s),
+        atom(v2.sqrt()),
+        DiscreteMarginal {
+            support: vec![s * (c(1.) - h), s, s * (c(1.) + h)],
+            probabilities: vec![c(0.25), c(0.5), c(0.25)],
+        },
+        c(1.),
+    );
+    for scale in [1., 1e-200, 1e308] {
+        let w = Dual2::<2>::variable(1., 1) * scale;
+        let r = solve_joint_spx_vix_schrodinger_bridge(&JointSpxVixBridgeSpec {
+            marginals: m.clone(),
+            prior: JointSpxVixPrior::Custom(vec![w; 3]),
+            epsilon: c(1.),
+            max_iterations: 100,
+            tolerance: 1e-11,
+        })
+        .unwrap();
+        for v in [
+            m.log_contract_implied_vix_sq(),
+            r.conditional_vix_log_contract_var(&m, 0, 0).unwrap(),
+        ] {
+            assert!(v.all_lanes_finite());
+            assert!((v.d1[0] / v2.d1[0] - 1.).abs() < 1e-12);
+            assert!((v.d2[0][0] / v2.d2[0][0] - 1.).abs() < 1e-12);
+        }
+        let kl = r.kl_divergence;
+        assert!((kl.val - 0.5 * (9_f64 / 8.).ln()).abs() < 1e-12);
+        assert!(kl.d1[1].abs() < 1e-12 && kl.d2[1][1].abs() < 1e-12);
+    }
+}
+
+#[test]
+fn joint_correlation_uses_dimensionless_centered_spreads() {
+    let (m, _) = build_two_regime_spx_vix_marginals(&compact_two_regime_spec()).unwrap();
+    let r = solve_joint_spx_vix_schrodinger_bridge(&JointSpxVixBridgeSpec {
+        marginals: m.clone(),
+        prior: JointSpxVixPrior::Product,
+        epsilon: 1.,
+        max_iterations: 200,
+        tolerance: 1e-11,
+    })
+    .unwrap();
+    let rho = r.spx_vix_correlation(&m);
+    assert!(rho < -0.05);
+    for scale in [1e-200, 1e180] {
+        let mut scaled = m.clone();
+        for s in scaled
+            .spx_t1
+            .support
+            .iter_mut()
+            .chain(&mut scaled.spx_t2.support)
+        {
+            *s *= scale;
+        }
+        assert!((r.spx_vix_correlation(&scaled) - rho).abs() < 1e-12);
+    }
+    let huge = TwoRegimeSpxVixSpec {
+        n_spx_t1: usize::MAX,
+        n_spx_t2: usize::MAX,
+        ..compact_two_regime_spec()
+    };
+    assert!(matches!(
+        build_two_regime_spx_vix_marginals(&huge),
+        Err(JointSpxVixMotError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn joint_sure_cash_does_not_change_the_extremal_laws() {
+    let (m, _) = build_two_regime_spx_vix_marginals(&compact_two_regime_spec()).unwrap();
+    let spec = JointSpxVixMotBoundsSpec {
+        marginals: m.clone(),
+        prior: JointSpxVixPrior::Product,
+        epsilon: 0.1,
+        max_iterations: 200,
+        tolerance: 1e-11,
+        certify_lp: true,
+    };
+    let payoff = |s, v, y| f64::from(y > s && v > 0.20);
+    let base = solve_joint_spx_vix_mot_bounds_with_payoff(&spec, payoff).unwrap();
+    for cash in [1e12, -1e12] {
+        let shifted = |s, v, y| cash + payoff(s, v, y);
+        let r = solve_joint_spx_vix_mot_bounds_with_payoff(&spec, shifted).unwrap();
+        let lp = r.lp_certification.unwrap();
+        let reference = base.lp_certification.as_ref().unwrap();
+        for (x, y) in [
+            (lp.exact_lower_bound, reference.exact_lower_bound),
+            (lp.exact_upper_bound, reference.exact_upper_bound),
+            (r.lower_primal_expectation, base.lower_primal_expectation),
+            (r.upper_primal_expectation, base.upper_primal_expectation),
+            (r.entropic_lower_objective, base.entropic_lower_objective),
+            (r.entropic_upper_objective, base.entropic_upper_objective),
+        ] {
+            assert!((x - cash - y).abs() < 2e-4);
+        }
+        assert_all_triples_dominated(&m, &shifted, &lp, 5e-4);
+    }
+}
+
+#[test]
+fn fixed_terminal_law_needs_no_dense_solve_and_rejects_infinite_hedge_weights() {
+    let point = |x| DiscreteMarginal {
+        support: vec![x],
+        probabilities: vec![1.],
+    };
+    let n = 8192;
+    let support: Vec<f64> = (0..n).map(|k| 0.5 + (k as f64 + 0.5) / n as f64).collect();
+    let v2 = -2. * support.iter().map(|x| x.ln()).sum::<f64>() / n as f64;
+    let m = JointSpxVixMarginals::new(
+        point(1.),
+        point(v2.sqrt()),
+        DiscreteMarginal {
+            support,
+            probabilities: vec![1. / n as f64; n],
+        },
+        1.,
+    );
+    let price = certify_joint_spx_vix_mot_lp(&m, |_, _, x| (x - 1.).max(0.)).unwrap();
+    assert_eq!(
+        (price.exact_lower_bound, price.exact_upper_bound),
+        (0.125, 0.125)
+    );
+    let bridge = solve_joint_spx_vix_schrodinger_bridge(&JointSpxVixBridgeSpec {
+        marginals: m,
+        prior: JointSpxVixPrior::Product,
+        epsilon: 1.,
+        max_iterations: 2,
+        tolerance: 1e-11,
+    })
+    .unwrap();
+    assert_eq!((bridge.kl_divergence, bridge.outer_iterations), (0., 0));
+    // The prices are finite. A unit digital at an adjacent strike
+    // would require a call position larger than f64 can represent.
+    let s = f64::MIN_POSITIVE;
+    let v = (-0.5 * (-0.125_f64.powi(2)).ln_1p()).sqrt();
+    let tiny = JointSpxVixMarginals::new(
+        point(s),
+        point(v),
+        DiscreteMarginal {
+            support: vec![0.875 * s, s, 1.125 * s],
+            probabilities: vec![0.25, 0.5, 0.25],
+        },
+        1.,
+    );
+    assert!(matches!(
+        certify_joint_spx_vix_mot_lp(&tiny, |_, _, y| f64::from(y > s)),
+        Err(JointSpxVixMotError::Numerical(_))
+    ));
+}
+
+#[test]
+fn one_tick_return_and_variance_payoffs_use_the_original_spread() {
+    let spot = 100_f64;
+    let dx = spot.next_up() - spot;
+    let h = dx / spot;
+    let v = (-0.5 * (-h * h).ln_1p()).sqrt();
+    let atom = |s| DiscreteMarginal {
+        support: vec![s],
+        probabilities: vec![1.],
+    };
+    let m = JointSpxVixMarginals::new(
+        atom(spot),
+        atom(v),
+        DiscreteMarginal {
+            support: vec![spot - dx, spot, spot + dx],
+            probabilities: vec![0.25, 0.5, 0.25],
+        },
+        1.,
+    );
+    let r = solve_joint_spx_vix_schrodinger_bridge(&JointSpxVixBridgeSpec {
+        marginals: m.clone(),
+        prior: JointSpxVixPrior::Product,
+        epsilon: 1.,
+        max_iterations: 20,
+        tolerance: 1e-12,
+    })
+    .unwrap();
+    for (payoff, expected) in [
+        (
+            JointSpxVixPayoff::ForwardStartSpxCall { rel_strike: 1. },
+            h * 0.25,
+        ),
+        (
+            JointSpxVixPayoff::VixLeveragedSpxPayoff {
+                rel_strike: 1.,
+                is_call: false,
+            },
+            h * v * 0.25,
+        ),
+        (
+            JointSpxVixPayoff::MidCurveVixSpxSpread {
+                vix_weight: 0.,
+                spx_weight: 1.,
+                strike: 0.,
+            },
+            h * 0.25,
+        ),
+        (
+            JointSpxVixPayoff::ConditionalVarianceCall {
+                spx_threshold: None,
+                var_strike: 0.,
+            },
+            0.5 * h * h,
+        ),
+    ] {
+        let value = r.price_builtin_payoff(&m, &payoff);
+        assert!(
+            (value / expected - 1.).abs() < 1e-14,
+            "{payoff:?} {value} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn separate_spot_clusters_keep_their_own_log_returns_and_shared_risk() {
+    fn law<T: Real>(h: T, carry: T, upper: f64) -> JointSpxVixMarginals<T> {
+        let c = T::from_f64;
+        let s1 = [c(1.), c(upper)];
+        let s2 = s1
+            .into_iter()
+            .flat_map(|x| [x * carry * (c(1.) - h), x * carry * (c(1.) + h)])
+            .collect();
+        JointSpxVixMarginals::new(
+            DiscreteMarginal {
+                support: s1.to_vec(),
+                probabilities: vec![c(0.25), c(0.75)],
+            },
+            DiscreteMarginal {
+                support: vec![(-(-h * h).ln_1p()).sqrt()],
+                probabilities: vec![c(1.)],
+            },
+            DiscreteMarginal {
+                support: s2,
+                probabilities: vec![c(0.125), c(0.125), c(0.375), c(0.375)],
+            },
+            c(1.),
+        )
+        .with_carry_factor(carry)
+    }
+
+    // Within each initial state the two returns are ±h with equal mass.
+    let h = 2_f64.powi(-30);
+    let variance = -(-h * h).ln_1p();
+    for upper in [2., 1. + 2_f64.powi(-12)] {
+        let mut m = law(h, 1., upper);
+        assert!((m.log_contract_implied_vix_sq() / variance - 1.).abs() < 1e-13);
+        let report = solve_joint_spx_vix_schrodinger_bridge(&JointSpxVixBridgeSpec {
+            marginals: m.clone(),
+            prior: JointSpxVixPrior::Product,
+            epsilon: 1.,
+            max_iterations: 100,
+            tolerance: 1e-12,
+        })
+        .unwrap();
+        for i in [0, 1] {
+            let var = report.conditional_vix_log_contract_var(&m, i, 0).unwrap();
+            assert!((var / variance - 1.).abs() < 1e-12);
+        }
+        let v = law(Dual2::<2>::variable(h, 0), Dual2::variable(1., 1), upper)
+            .log_contract_implied_vix_sq();
+        assert!((v.d1[0] / (2. * h / (1. - h * h)) - 1.).abs() < 1e-13);
+        assert!((v.d2[0][0] - 2. * (1. + h * h) / (1. - h * h).powi(2)).abs() < 1e-13);
+        assert!(v.d1[1].abs() < 1e-15 && v.d2[0][1].abs() < 1e-15);
+
+        m.spx_t2.support[3] += 1e-6;
+        assert_eq!(
+            m.validate(),
+            Err(JointSpxVixMotError::MartingaleMeanViolation)
+        );
+    }
+}
+
+#[test]
+fn asymmetric_one_tick_dispersion_has_matching_primal_and_dual_checks() {
+    for (s, n) in [(100_f64, 1.), (42., 128.), (1e-250, 4096.), (1e270, 1.)] {
+        let h = (s.next_up() - s) * n;
+        let x = h / s;
+        // E[log(S2/S1)] = log((1−3x)(1+x)^3)/4.
+        let v2 = -0.5 * (-x * x * (6. + x * (8. + 3. * x))).ln_1p();
+        let atom = |s| DiscreteMarginal {
+            support: vec![s],
+            probabilities: vec![1.],
+        };
+        let m = JointSpxVixMarginals::new(
+            atom(s),
+            atom(v2.sqrt()),
+            DiscreteMarginal {
+                support: vec![s - 3. * h, s + h],
+                probabilities: vec![0.25, 0.75],
+            },
+            1.,
+        );
+        assert!((m.log_contract_implied_vix_sq() / v2 - 1.).abs() < 1e-12);
+        let report = solve_joint_spx_vix_schrodinger_bridge(&JointSpxVixBridgeSpec {
+            marginals: m.clone(),
+            prior: JointSpxVixPrior::Product,
+            epsilon: 1.,
+            max_iterations: 100,
+            tolerance: 1e-12,
+        })
+        .unwrap();
+        assert!(
+            (report.conditional_vix_log_contract_var(&m, 0, 0).unwrap() / v2 - 1.).abs() < 1e-12
+        );
+        let lp = certify_joint_spx_vix_mot_lp(&m, |_, _, z| f64::from(z > s)).unwrap();
+        assert!((lp.exact_lower_bound - 0.75).abs() < 1e-13);
+        assert!((lp.exact_upper_bound - 0.75).abs() < 1e-13);
+        assert!(lp.max_vix_dispersion_error / v2 < 1e-12);
+    }
+}
+#[test]
+fn signed_terminal_portfolio_keeps_cash_and_rejects_lost_nodal_replication() {
+    let h = 0.25_f64;
+    let atom = |s| DiscreteMarginal {
+        support: vec![s],
+        probabilities: vec![1.],
+    };
+    let m = JointSpxVixMarginals::new(
+        atom(1.),
+        atom((-0.5 * (-h * h).ln_1p()).sqrt()),
+        DiscreteMarginal {
+            support: vec![1. - h, 1., 1. + h],
+            probabilities: vec![0.25, 0.5, 0.25],
+        },
+        1.,
+    );
+    let payoff = |_: f64, _: f64, y: f64| {
+        if y < 1. {
+            4e20
+        } else if y > 1. {
+            -4e20
+        } else {
+            2.
+        }
+    };
+    let bridge = solve_joint_spx_vix_schrodinger_bridge_with_payoff(
+        &JointSpxVixBridgeSpec {
+            marginals: m.clone(),
+            prior: JointSpxVixPrior::Product,
+            epsilon: 1.,
+            max_iterations: 20,
+            tolerance: 1e-10,
+        },
+        payoff,
+    )
+    .unwrap();
+    // The wings cancel. The central 2 carries probability 1/2.
+    assert_eq!(bridge.price_payoff(&m, payoff), 1.);
+    assert_eq!(bridge.payoff_expectation, 1.);
+    assert_eq!(bridge.objective_value, 1.);
+    assert_eq!(bridge.dual_hedge.static_cost(&m), 1.);
+    // The slope (2−4e20)/0.25 loses the entire central cashflow in f64.
+    assert!(matches!(
+        certify_joint_spx_vix_mot_lp(&m, payoff),
+        Err(JointSpxVixMotError::Numerical(_))
+    ));
+}
+
+#[test]
+fn physical_hedge_cancellation_cannot_hide_a_pointwise_violation() {
+    let s = 1. + 2_f64.powi(-8);
+    let h = 2_f64.powi(-30);
+    let m = JointSpxVixMarginals::new(
+        DiscreteMarginal {
+            support: vec![1., s],
+            probabilities: vec![0.25, 0.75],
+        },
+        DiscreteMarginal {
+            support: vec![h],
+            probabilities: vec![1.],
+        },
+        DiscreteMarginal {
+            support: vec![1. - h, 1. + h, s * (1. - h), s * (1. + h)],
+            probabilities: vec![0.125, 0.125, 0.375, 0.375],
+        },
+        1.,
+    );
+    let digital = |x: f64, _: f64, y: f64| f64::from(y > x);
+    let lp = certify_joint_spx_vix_mot_lp(&m, digital).unwrap();
+    assert!(
+        (lp.exact_lower_bound - 0.5).abs() < 1e-12 && (lp.exact_upper_bound - 0.5).abs() < 1e-12
+    );
+    assert_all_triples_dominated(&m, &digital, &lp, 1e-9);
+    // Reprice a separately rounded delta pair at the lowest up-cluster
+    // knot. 92-digit log-contract evaluation puts the hedge above one.
+    let mut rounded = lp.lower_hedge;
+    rounded.static_spx_t1[0] = 0.;
+    rounded.static_vix_t1[0] = 0.5;
+    rounded.static_spx_t2[2] = 0.;
+    rounded.dynamic_spx_delta[0] = -275056631467.4481;
+    rounded.dynamic_var_hedge[0] = -137796751189.72406;
+    assert!((rounded.evaluate_triple(&m, 0, 0, 2) - 1.000000034911097).abs() < 2e-15);
 }

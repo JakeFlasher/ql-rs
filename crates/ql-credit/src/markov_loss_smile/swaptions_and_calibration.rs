@@ -1,7 +1,6 @@
 //! Endogenous CDX/iTraxx option smiles, European & Bermudan CDO tranche swaptions,
 //! multi-maturity slice-by-slice local contagion calibration (piecewise-linear log-intensity
-//! knots), and $(\sigma_X, \gamma_J)$ smile calibration with [`IftSystemSensitivity`] & 1-/2-pass
-//! IFT.
+//! knots), and $(\sigma_X, \gamma_J)$ smile calibration with [`IftSystemSensitivity`].
 
 use super::{
     DiscountOps, DownturnLgdSpec, ForwardTrancheConvention, Jet1, LgdOps, LocalIntensitySlice,
@@ -11,7 +10,8 @@ use super::{
     StepOperator, SweepScratch, build_model_time_grid, build_spatial_discretization,
     build_time_grid, compute_q_max_by_slice, dot_slice, find_nearest_grid_knot, forward_macro_step,
     forward_slice_sweep, invert_bachelier_spread_implied_vol, invert_black_spread_implied_vol,
-    resolve_coupon_periods, step_payment_time, tranche_layer_loss, validate_base_model_params,
+    resolve_coupon_periods, resolve_period_grid_indices, step_payment_time, tranche_layer_loss,
+    validate_base_model_params,
 };
 use crate::ArbitrageFreeEtlSurface;
 use nalgebra::{DMatrix, DVector};
@@ -73,18 +73,6 @@ struct CdxExpiryState<S: MarkovScalar> {
     unit_fwd_prot: S,
     unit_fwd_ann: S,
     unit_fep: S,
-}
-
-fn resolve_period_grid_indices(
-    grid: &[f64],
-    periods: &[(f64, f64, f64)],
-    err_msg: &str,
-) -> MResult<Vec<usize>> {
-    let mut indices = Vec::with_capacity(periods.len());
-    for &(_, pe, _) in periods {
-        indices.push(find_nearest_grid_knot(grid, pe, err_msg)?);
-    }
-    Ok(indices)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -339,7 +327,7 @@ fn compute_cdx_expiry_state<S: MarkovScalar>(
             n_pool,
             0,
             n_pool,
-            grid[k + 1] - grid[k],
+            (grid[k], grid[k + 1]),
             cfg.integrator,
             &mut p_te,
             &mut scratch,
@@ -416,6 +404,19 @@ pub fn price_markov_cdx_option_smile<T: Real>(
         )?;
         let (n_pool, m) = (model.pool_size, st.spatial.x_grid.len());
         let state_len = (n_pool + 1) * m;
+        let fwd_prot_pv = spec.notional * st.unit_fwd_prot;
+        let fwd_rpv01 = spec.notional * st.unit_fwd_ann;
+        let fep_pv = spec.notional * st.unit_fep;
+        let fwd_spread = st.unit_fwd_prot / st.unit_fwd_ann;
+        let fep_adj_fwd = (st.unit_fwd_prot + st.unit_fep) / st.unit_fwd_ann;
+        if ![fwd_prot_pv, fwd_rpv01, fep_pv, fwd_spread, fep_adj_fwd]
+            .iter()
+            .all(|v| v.all_lanes_finite())
+        {
+            return Err(MarkovLossSmileError::NonFiniteResult(
+                "non-finite CDX forward".into(),
+            ));
+        }
 
         let mut ops_0_te = Vec::with_capacity(st.grid_0_te.len().saturating_sub(1));
         for w in st.grid_0_te.windows(2) {
@@ -428,12 +429,6 @@ pub fn price_markov_cdx_option_smile<T: Real>(
                 cfg,
             )?);
         }
-        let fwd_prot_pv = spec.notional * st.unit_fwd_prot;
-        let fwd_rpv01 = spec.notional * st.unit_fwd_ann;
-        let fep_pv = spec.notional * st.unit_fep;
-        let fwd_spread = st.unit_fwd_prot / st.unit_fwd_ann;
-        let fep_adj_fwd = (st.unit_fwd_prot + st.unit_fep) / st.unit_fwd_ann;
-
         let mut scratch = SweepScratch::new(state_len);
         let mut v_pay = vec![T::zero(); state_len];
         let mut v_rec = vec![T::zero(); state_len];
@@ -617,18 +612,17 @@ pub fn price_markov_tranche_swaption<T: Real>(
             0.0
         };
         let periods = resolve_coupon_periods(origin, &spec.payment_times, &spec.accrual_fractions)?;
-        // Enforce clean period-boundary exercise dates (`origin` or `payment_times`) within 1e-12.
+        // Snap exercise only. Model slices and query times remain distinct.
+        let mut boundaries = vec![origin];
+        boundaries.extend_from_slice(&spec.payment_times);
+        let mut exercises = Vec::with_capacity(spec.exercise_times.len());
         for &te in &spec.exercise_times {
-            let aligned = (te - origin).abs() <= 1e-12
-                || spec
-                    .payment_times
-                    .iter()
-                    .any(|&tp| (tp - te).abs() <= 1e-12);
-            if !aligned {
-                return Err(MarkovLossSmileError::InvalidInput(
+            let i = find_nearest_grid_knot(&boundaries, te, "exercise boundary").map_err(|_| {
+                MarkovLossSmileError::InvalidInput(
                     "exercise_times must align with resolved period boundaries within 1e-12".into(),
-                ));
-            }
+                )
+            })?;
+            exercises.push(boundaries[i]);
         }
         let n_pool = model.pool_size;
         let width = spec.detachment - spec.attachment;
@@ -649,22 +643,18 @@ pub fn price_markov_tranche_swaption<T: Real>(
         let m = spatial.x_grid.len();
         let state_len = (n_pool + 1) * m;
 
-        let mut extra = spec.exercise_times.clone();
-        extra.extend_from_slice(&spec.payment_times);
-        let grid = build_model_time_grid(model, &spatial, maturity, &extra, cfg, false)?;
+        let grid = build_model_time_grid(model, &spatial, maturity, &boundaries, cfg, false)?;
         let origin_idx = find_nearest_grid_knot(&grid, origin, "swaption origin knot missing")?;
         let cpn_indices =
             resolve_period_grid_indices(&grid, &periods, "swaption payment knot missing")?;
         let mut ex_indices = Vec::with_capacity(spec.exercise_times.len());
-        for &te in &spec.exercise_times {
+        for &te in &exercises {
             ex_indices.push(find_nearest_grid_knot(&grid, te, "exercise knot missing")?);
         }
-        let mut ops = Vec::with_capacity(grid.len().saturating_sub(1));
-        for w in grid.windows(2) {
-            ops.push(StepOperator::build_backward(
-                model, &spatial, discount, w[0], w[1], cfg,
-            )?);
-        }
+        let steps = grid.len() - 1;
+        let step = |k: usize| {
+            StepOperator::build_backward(model, &spatial, discount, grid[k], grid[k + 1], cfg)
+        };
 
         let mut scratch = SweepScratch::new(state_len);
         let is_euro = spec.exercise_times.len() == 1;
@@ -689,7 +679,7 @@ pub fn price_markov_tranche_swaption<T: Real>(
                 let (mut cpn_rev, mut ex_ptr, mut started) =
                     (periods.len(), ex_indices.len(), false);
 
-                for k in (0..ops.len()).rev() {
+                for k in (0..steps).rev() {
                     let grid_idx = k + 1;
                     add_scheduled_coupons(
                         &periods,
@@ -702,12 +692,12 @@ pub fn price_markov_tranche_swaption<T: Real>(
                         &tr_out,
                         &mut v_ann,
                     );
-                    let op = &ops[k];
+                    let op = step(k)?;
                     if ex_ptr > 0 {
                         let active_period = (grid_idx > origin_idx && cpn_rev < periods.len())
                             .then(|| periods[cpn_rev]);
                         step_backward_legs(
-                            op,
+                            &op,
                             model,
                             &spatial,
                             0,
@@ -749,6 +739,8 @@ pub fn price_markov_tranche_swaption<T: Real>(
                 }
             }
             ForwardTrancheConvention::IncrementalLossReset => {
+                // Reset surfaces reuse the same operators across initial default counts.
+                let ops = (0..steps).map(step).collect::<MResult<Vec<_>>>()?;
                 let mut ex_surfaces = Vec::with_capacity(ex_indices.len());
                 let (mut v_prot, mut v_ann) =
                     (vec![T::zero(); state_len], vec![T::zero(); state_len]);
@@ -849,7 +841,7 @@ pub fn price_markov_tranche_swaption<T: Real>(
         let npv = spec.notional * dot_slice(&p0, &v_opt);
 
         let (euro_tower, fwd_swap_npv, fwd_fair, tower_err) = if is_euro {
-            let (te_idx, te) = (ex_indices[0], spec.exercise_times[0]);
+            let (te_idx, te) = (ex_indices[0], exercises[0]);
             let mut p_te = p0;
             for k in 0..te_idx {
                 let sl_idx = model.slice_index_for_step(grid[k + 1]);
@@ -859,7 +851,7 @@ pub fn price_markov_tranche_swaption<T: Real>(
                     n_pool,
                     0,
                     n_pool,
-                    grid[k + 1] - grid[k],
+                    (grid[k], grid[k + 1]),
                     cfg.integrator,
                     &mut p_te,
                     &mut scratch,
@@ -888,6 +880,8 @@ pub fn price_markov_tranche_swaption<T: Real>(
         if !npv.all_lanes_finite()
             || euro_tower.is_some_and(|v| !v.all_lanes_finite())
             || fwd_swap_npv.is_some_and(|v| !v.all_lanes_finite())
+            || fwd_fair.is_some_and(|v| !v.all_lanes_finite())
+            || tower_err.is_some_and(|v| !v.all_lanes_finite())
         {
             return Err(MarkovLossSmileError::NonFiniteResult(
                 "non-finite tranche swaption".into(),
@@ -1501,7 +1495,7 @@ fn calibrate_slices_inner<S: MarkovScalar>(
                 Ok((p_tr, mv, r))
             };
 
-            let (_, _, mut r_cur) = eval_r_f(&theta_k, &mut scratch_f)?;
+            let (mut p_next, mut mv_fin, mut r_cur) = eval_r_f(&theta_k, &mut scratch_f)?;
             let mut cost = 0.5 * r_cur.iter().map(|x| x * x).sum::<f64>();
             let mut damp = if warm_start.is_some() { 1e-8 } else { 1e-4 };
 
@@ -1576,10 +1570,12 @@ fn calibrate_slices_inner<S: MarkovScalar>(
                         .enumerate()
                         .map(|(i, &v)| (v + scale * step[i]).clamp(lo_b, hi_b))
                         .collect();
-                    if let Ok((_, _, r_try)) = eval_r_f(&th_try, &mut scratch_f) {
+                    if let Ok((p_try, mv_try, r_try)) = eval_r_f(&th_try, &mut scratch_f) {
                         let c_try = 0.5 * r_try.iter().map(|x| x * x).sum::<f64>();
                         if c_try < cost {
                             theta_k = th_try;
+                            p_next = p_try;
+                            mv_fin = mv_try;
                             r_cur = r_try;
                             cost = c_try;
                             damp = (damp * 0.25).max(1e-13);
@@ -1594,8 +1590,7 @@ fn calibrate_slices_inner<S: MarkovScalar>(
                 }
             }
 
-            let (p_next, mv_fin, r_fin) = eval_r_f(&theta_k, &mut scratch_f)?;
-            let max_rk = r_fin.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+            let max_rk = r_cur.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
             if !max_rk.is_finite() || max_rk > cfg.residual_tol {
                 return Err(MarkovLossSmileError::ConvergenceFailure(format!(
                     "slice {k} calibration residual {max_rk:.3e} > tol {:.3e}",
@@ -1606,7 +1601,7 @@ fn calibrate_slices_inner<S: MarkovScalar>(
             prev_theta_last = Some(theta_k.clone());
             theta_all.extend_from_slice(&theta_k);
             mvs_all.extend_from_slice(&mv_fin);
-            res_all.extend_from_slice(&r_fin);
+            res_all.extend_from_slice(&r_cur);
         }
         Ok((theta_all, mvs_all, res_all, p_starts))
     };
@@ -1760,46 +1755,20 @@ fn calibrate_slices_inner<S: MarkovScalar>(
             )
         });
 
-        // 1-/2-/3-pass SVD-guarded centered Newton-IFT lift into <S: MarkovScalar>.
-        let lifted = if any_active {
-            let (_, r0) = evaluate_all_slice_targets(
-                base,
-                slices,
-                &slice_knots,
-                &slice_grids,
-                &th0,
-                &cfg.solver,
-            )?;
-            let th1 = centered_ift_newton_step(&th0, &r0, &h_inv);
-            let th2 = if S::needs_second_order() {
-                let (_, r1) = evaluate_all_slice_targets(
+        let mut lifted = th0;
+        if any_active {
+            for _ in 0..S::derivative_order() {
+                let (_, r) = evaluate_all_slice_targets(
                     base,
                     slices,
                     &slice_knots,
                     &slice_grids,
-                    &th1,
+                    &lifted,
                     &cfg.solver,
                 )?;
-                centered_ift_newton_step(&th1, &r1, &h_inv)
-            } else {
-                th1
-            };
-            if S::needs_third_order() {
-                let (_, r2) = evaluate_all_slice_targets(
-                    base,
-                    slices,
-                    &slice_knots,
-                    &slice_grids,
-                    &th2,
-                    &cfg.solver,
-                )?;
-                centered_ift_newton_step(&th2, &r2, &h_inv)
-            } else {
-                th2
+                lifted = centered_ift_newton_step(&lifted, &r, &h_inv);
             }
-        } else {
-            th0
-        };
+        }
         (lifted, diag)
     } else {
         (th0, None)
@@ -1860,9 +1829,8 @@ fn calibrate_slices_inner<S: MarkovScalar>(
 }
 
 /// Calibrate multi-maturity local contagion slices $a_k(n)$ on $[T_{k-1}, T_k]$ to index CDS
-/// and CDO tranche ETL surfaces (including [`ArbitrageFreeEtlSurface`]), lifting exact 1st- and
-/// 2nd-order `<T: Real>` sensitivities via SVD-guarded 1-/2-pass IFT and returning
-/// [`IftSystemSensitivity`].
+/// and CDO tranche ETL surfaces (including [`ArbitrageFreeEtlSurface`]). The SVD-guarded
+/// implicit solve retains the derivative order of the input and returns [`IftSystemSensitivity`].
 pub fn calibrate_markov_local_contagion_slices<T: Real>(
     base: &MarkovLossBaseSpec<T>,
     slices: &[MarkovEtlSliceTarget<T>],
@@ -2381,18 +2349,17 @@ fn lift_smile_params_ift<T: Real>(
                         }
                     })
                     .collect();
+                // Jet1<T> requests the extra slice derivative needed by Jᵀr.
                 let (_, _, rj, _) = ctx_j1.eval_residuals(&phi_j1, frozen_grid)?;
                 out.push(rj.iter().fold(T::zero(), |acc, r| acc + r.dv * r.v));
             }
             Ok(out)
         }
     };
-    let phi1 = centered_ift_newton_step(&phi0, &eval_opt_f(&phi0)?, h_inv);
-    let lifted = if T::needs_second_order() {
-        centered_ift_newton_step(&phi1, &eval_opt_f(&phi1)?, h_inv)
-    } else {
-        phi1
-    };
+    let mut lifted = phi0;
+    for _ in 0..T::derivative_order() {
+        lifted = centered_ift_newton_step(&lifted, &eval_opt_f(&lifted)?, h_inv);
+    }
     if lifted.iter().any(|x| !x.all_lanes_finite()) {
         return Err(MarkovLossSmileError::NonFiniteResult(
             "non-finite lifted smile params".into(),
@@ -2404,7 +2371,7 @@ fn lift_smile_params_ift<T: Real>(
 /// Calibrate spread-factor volatility $\sigma_X$ and self-exciting default jump $\gamma_J$
 /// to multi-strike CDX option prices via damped Levenberg–Marquardt + exact Newton optimality
 /// polish, optionally recalibrating multi-maturity local contagion slices $a_k(n)$ at every step,
-/// and lifting exact 1st- and 2nd-order `<T: Real>` sensitivities via SVD-guarded 1-/2-pass IFT.
+/// with SVD-guarded implicit differentiation of the optimality equations.
 #[allow(clippy::too_many_arguments)]
 pub fn calibrate_markov_cdx_option_smile<T: Real>(
     initial_model: &MarkovLossSmileModel<T>,

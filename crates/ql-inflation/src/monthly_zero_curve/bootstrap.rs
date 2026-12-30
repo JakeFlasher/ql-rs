@@ -1,6 +1,7 @@
 //! Reprice real dated swaps. A linear CPI observation can reach beyond its chosen pillar,
 //! so the full quote/rate Jacobian need not be triangular.
 use super::{MonthlyZeroCurve, MonthlyZeroError, MonthlyZeroTerms};
+use crate::dated_zciis::CpiProjection;
 use crate::{
     CpiInterpolation, DatedMultiplicativeSeasonality, DatedZciis, MonthlyCpiHistory,
     cpi_month_offset,
@@ -9,6 +10,43 @@ use nalgebra::{DMatrix, DVector};
 use ql_ad::{Dual, Real, TapeScope};
 use ql_curves::{FrozenDiscount, SwapValuationDates, YieldTermStructure};
 use ql_time::{Date, DayCounter};
+
+// Price helper quotes with the same settlement and fixing logic as the
+// trade. Also retain a forecast's small change from the base index when
+// the projected level rounds back to the published print.
+impl<T: Real> MonthlyZeroCurve<T> {
+    fn implied_zciis<D: YieldTermStructure<T> + ?Sized>(
+        &self,
+        swap: &DatedZciis,
+        as_of: Date,
+        history: &MonthlyCpiHistory,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
+    ) -> Result<T, MonthlyZeroError> {
+        TapeScope::rollback_on_err(|| {
+            let observe = |obs| {
+                CpiProjection::observe(obs, swap.index(), as_of, history, |month| {
+                    self.monthly_projection(month)
+                })
+            };
+            swap.price_with_inflation_ratio(
+                as_of,
+                discount,
+                discount_clock,
+                dates,
+                T::zero(),
+                || {
+                    let start = observe(swap.start_observation())?;
+                    let end = observe(swap.end_observation())?;
+                    Ok::<_, MonthlyZeroError>((start.level, end.level, start.growth_to(end)))
+                },
+            )?
+            .fair_fixed_rate
+            .ok_or(MonthlyZeroError::InvalidLadder)
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonthlyZeroPillar {
@@ -64,20 +102,14 @@ impl DatedZciisRateHelper {
         curve: &MonthlyZeroCurve<T>,
         market: &MonthlyZciisMarket<'_>,
     ) -> Result<T, MonthlyZeroError> {
-        TapeScope::rollback_on_err(|| {
-            self.trade
-                .price(
-                    market.as_of,
-                    market.history,
-                    &FrozenDiscount(market.discount),
-                    market.discount_clock,
-                    market.dates,
-                    T::zero(),
-                    |d| curve.monthly_level(d),
-                )?
-                .fair_fixed_rate
-                .ok_or(MonthlyZeroError::InvalidLadder)
-        })
+        curve.implied_zciis(
+            &self.trade,
+            market.as_of,
+            market.history,
+            &FrozenDiscount(market.discount),
+            market.discount_clock,
+            market.dates,
+        )
     }
 }
 
@@ -155,20 +187,7 @@ impl<T: Real> DatedZciisAdHelper<T> {
         discount_clock: &DayCounter,
         dates: SwapValuationDates,
     ) -> Result<T, MonthlyZeroError> {
-        TapeScope::rollback_on_err(|| {
-            self.trade
-                .price(
-                    as_of,
-                    history,
-                    discount,
-                    discount_clock,
-                    dates,
-                    T::zero(),
-                    |d| curve.monthly_level(d),
-                )?
-                .fair_fixed_rate
-                .ok_or(MonthlyZeroError::InvalidLadder)
-        })
+        curve.implied_zciis(&self.trade, as_of, history, discount, discount_clock, dates)
     }
 }
 
@@ -256,7 +275,7 @@ impl MonthlyZciisCalibration {
             )
         };
         let mut rates = DVector::zeros(n);
-        for _ in 0..48 {
+        for iteration in 0..48 {
             let c = curve(rates.as_slice())?;
             let residual = residuals(&c, market, helpers)?;
             let mut j = DMatrix::zeros(n, n);
@@ -281,7 +300,8 @@ impl MonthlyZciisCalibration {
             }
             let lu = crate::quote_lu(j).ok_or(MonthlyZeroError::InvalidLadder)?;
             let err = residual.amax();
-            if err <= 3e-14 {
+            // Do not accept the zero initial guess for a small nonzero quote.
+            if err == 0. || (iteration > 0 && err <= 3e-14) {
                 let inv = lu.try_inverse().ok_or(MonthlyZeroError::InvalidLadder)?;
                 if inv.iter().any(|x| !x.is_finite()) {
                     return Err(MonthlyZeroError::InvalidLadder);
@@ -346,17 +366,14 @@ pub fn bootstrap_monthly_zero_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
             discount_clock,
             dates,
         };
-        let mut cal = None;
-        let _ = TapeScope::rollback_on_err(|| -> Result<(), ()> {
-            cal = Some(MonthlyZciisCalibration::fit_with_seasonality(
+        let cal = TapeScope::probe(|| {
+            MonthlyZciisCalibration::fit_with_seasonality(
                 terms,
                 &scalar_market,
                 &scalar_helpers,
                 seasonality,
-            ));
-            Err(())
-        });
-        let cal = cal.expect("primal ZCIIS fit executed")?;
+            )
+        })?;
         crate::lift_multivariate_ift_knots(
             &cal.curve.rates()[1..],
             &cal.quote_sensitivity,

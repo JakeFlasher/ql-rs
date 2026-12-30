@@ -135,6 +135,26 @@ fn a_common_rotation_rotates_every_fine_root_but_not_its_magnitude() {
 }
 
 #[test]
+fn subnormal_integrated_variance_keeps_the_quoted_annual_rms_and_direction() {
+    let shape = Abcd::new(1e-120, 1., 1., 0.).unwrap();
+    for t in [1e-107, 1e-108, 1e-120] {
+        let prior = Prior::new(
+            &[t, 1., 2.],
+            &[0, 1, 2],
+            &[0.5; 2],
+            &[shape; 2],
+            &[0.2; 2],
+            1,
+            &[vec![-1., 1.], vec![0., 1.]],
+        )
+        .unwrap();
+        let roots = prior.roots(&[1., 1.], 0.3).unwrap();
+        near(roots[0][0] / t.sqrt(), -0.2, 1e-15);
+        near(roots[0][1].hypot(roots[1][1]), 0.3, 1e-15);
+    }
+}
+
+#[test]
 fn zero_pillar_amplitudes_do_not_erase_a_distinct_terminal_cap_shape() {
     let mut dirs = directions();
     for m in &mut dirs {

@@ -10,11 +10,11 @@ use std::sync::Arc;
 impl RateIndex {
     // --- Overnight RFR & interbank overnight indices ---
 
-    /// Australia Overnight Index Average (AONIA), RBA cash rate on Sydney settlement days.
+    /// Australia Overnight Index Average (AONIA), RBA overnight cash-market calendar.
     pub fn aonia() -> Self {
         Self::named_on(
             "AONIA",
-            BitsetCalendar::australia_settlement(),
+            BitsetCalendar::australia_cash_rate(),
             1,
             DayCounter::Act365Fixed,
         )
@@ -239,15 +239,26 @@ impl RateIndex {
         )
     }
 
-    /// Hong Kong Interbank Offered Rate (HIBOR): T+0 Hong Kong settlement, Actual/365 (Fixed).
+    /// HKD HIBOR has same-day value and Actual/365 (Fixed). HKAB specifies
+    /// Following through two weeks and a business month-end roll for month tenors.
     pub fn hibor(tenor: Period) -> Result<Self, RateIndexError> {
-        Self::domestic_ibor_with_on(
-            "HIBOR",
-            tenor,
-            BitsetCalendar::hong_kong_hkex(),
-            0,
-            DayCounter::Act365Fixed,
-        )
+        let mut fixing = BitsetCalendar::hong_kong_hkex();
+        fixing.name = Arc::from("HKD HIBOR fixing");
+        // HKMA daily fixings omit these severe-weather dates even though HKEX traded.
+        for (month, day) in [(8, 5), (9, 8), (9, 24)] {
+            fixing
+                .add_holiday(Date::from_ymd(2025, month, day)?)
+                .map_err(|_| RateIndexError::InvalidConvention)?;
+        }
+        let mut index =
+            Self::domestic_ibor_with_on("HIBOR", tenor, fixing, 0, DayCounter::Act365Fixed)?;
+        // A missing print does not defer a maturing interbank payment via RTGS.
+        index.joint = Some(Arc::new(BitsetCalendar::hong_kong_settlement()));
+        if matches!(tenor, Period::Weeks(1 | 2)) {
+            index.convention = Bdc::Following;
+        }
+        index.eom = matches!(tenor, Period::Months(_) | Period::Years(_));
+        Ok(index)
     }
 
     /// Singapore Interbank Offered Rate (SIBOR): T+2 Singapore settlement, Actual/365 (Fixed).
@@ -321,7 +332,7 @@ impl RateIndex {
         Self::domestic_ibor_with_on(
             "PRIBOR",
             tenor,
-            BitsetCalendar::european(EuropeanMarket::PragueExchange),
+            BitsetCalendar::czech_settlement(),
             2,
             DayCounter::Act360,
         )
@@ -338,7 +349,7 @@ impl RateIndex {
         )
     }
 
-    /// Budapest Interbank Offered Rate (BUBOR): Hungarian calendar, T+0 O/N or T+2 term, Actual/360.
+    /// Budapest Interbank Offered Rate (BUBOR). VIBER banking days, T+0 O/N or T+2 term, Actual/360.
     pub fn bubor(tenor: Period) -> Result<Self, RateIndexError> {
         Self::domestic_ibor_with_on(
             "BUBOR",

@@ -66,10 +66,63 @@ pub enum DatedNonstandardSwaptionError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GsrProbabilityMode {
     None,
-    /// Risk-neutral $T^*$-forward exercise probabilities.
+    /// Forward-measure exercise indicators, discounted at the supplied OAS.
     Naive,
-    /// Present-value digital exercise indicators ($1 / (P(0, t_e) N(t_e, z))$).
+    /// Digital exercise indicators weighted by `N(0)/(P(0,t) N(t,z))` and the supplied OAS.
     Digital,
+}
+
+// The rollback already discounts to the event on the model time axis.
+fn oas_discount<T: Real>(oas: Option<T>, from: f64, to: f64) -> T {
+    oas.map_or_else(T::one, |s| (-s * (to - from)).exp())
+}
+
+impl GsrProbabilityMode {
+    fn record<T: Real>(
+        self,
+        rows: &mut [Vec<T>],
+        slot: usize,
+        node: usize,
+        df: T,
+        initial: T,
+        exercised: bool,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let last = rows.len() - 1;
+        let indicator = match self {
+            Self::None => return,
+            Self::Naive => T::one(),
+            Self::Digital => df / initial,
+        };
+        // The last row is the no-exercise indicator.
+        if slot + 1 == last {
+            rows[last][node] = indicator;
+        }
+        if exercised {
+            rows[slot][node] = indicator;
+            for row in &mut rows[slot + 1..] {
+                row[node] = T::zero();
+            }
+        }
+    }
+}
+
+fn collect_probabilities<T: Real>(
+    rows: Vec<Vec<T>>,
+) -> Result<Option<Vec<T>>, DatedNonstandardSwaptionError> {
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut values = Vec::with_capacity(rows.len());
+    for row in rows {
+        if !row[0].all_lanes_finite() {
+            return Err(DatedNonstandardSwaptionError::InvalidValue);
+        }
+        values.push(row[0]);
+    }
+    Ok(Some(values))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,6 +151,17 @@ pub struct NonstandardFloatingFlow<T: Real = f64> {
     pub spread: T,
     /// `Some(amount)` when this entry represents a principal redemption flow.
     pub redemption: Option<f64>,
+}
+
+impl<T: Real> NonstandardFloatingFlow<T> {
+    fn entitled(&self, dates: SwapValuationDates) -> bool {
+        let payment = self.coupon.payment_date();
+        if self.redemption.is_some() {
+            dates.entitled(payment)
+        } else {
+            dates.entitled_coupon(payment, self.coupon.ex_coupon_date())
+        }
+    }
 }
 
 /// Dated fixed-vs-IBOR swap with period-dependent step-up/amortizing notionals, step-up fixed
@@ -394,19 +458,22 @@ impl<T: Real> DatedNonstandardSwap<T> {
         let mut flt = T::zero();
         for c in &self.floating_leg {
             let pay = c.coupon.payment_date();
-            if !dates.entitled(pay)
-                || c.coupon
-                    .ex_coupon_date()
-                    .is_some_and(|ex| ex <= dates.settlement)
-            {
+            if !c.entitled(dates) {
                 continue;
             }
             let amt = match c.redemption {
                 Some(r) => T::from_f64(r),
                 None => {
-                    c.coupon
-                        .value(market, c.notional, c.gearing, c.spread)?
-                        .amount
+                    let rate = if floating_exposure(c.gearing) {
+                        let fixing = c
+                            .coupon
+                            .value(market, 1., T::one(), T::zero())?
+                            .adjusted_fixing;
+                        c.gearing.mul_add(fixing, c.spread)
+                    } else {
+                        c.spread
+                    };
+                    rate * c.coupon.accrual_fraction() * c.notional
                 }
             };
             flt += amt * disc.at(pay)?;
@@ -416,7 +483,11 @@ impl<T: Real> DatedNonstandardSwap<T> {
         } else {
             fxd - flt
         };
-        Ok((net, fxd, flt))
+        [net, fxd, flt]
+            .iter()
+            .all(Real::all_lanes_finite)
+            .then_some((net, fxd, flt))
+            .ok_or(DatedNonstandardSwaptionError::InvalidValue)
     }
 }
 
@@ -424,6 +495,10 @@ impl<T: Real> DatedNonstandardSwap<T> {
 pub struct DatedNonstandardSwaptionValue<T: Real = f64> {
     pub npv: T,
     pub probabilities: Option<Vec<T>>,
+}
+
+fn floating_exposure<T: Real>(gearing: T) -> bool {
+    gearing.val() != 0. || gearing.has_nonzero_derivative_lanes()
 }
 
 /// Physical Bermudan or European swaption on a [`DatedNonstandardSwap`] (`Gaussian1dNonstandardSwaptionEngine`).
@@ -570,7 +645,6 @@ impl<T: Real> DatedNonstandardSwaption<T> {
         let t_exp = model.time_from_reference(expiry)?;
         let disc = CashflowDiscount::new(discount, discount_clock, origin)?;
         let p0_exp = disc.at(expiry)?;
-        let y_exp = model.state_variance(t_exp);
 
         let mut fxd_npv = T::zero();
         for f in self
@@ -585,42 +659,28 @@ impl<T: Real> DatedNonstandardSwaption<T> {
             };
             let t_pay = model.time_from_reference(f.payment_date)?;
             let zb = model.zerobond_standardized(p0_exp, disc.at(f.payment_date)?, t_exp, t_pay, z);
-            let z_df = match self.oas {
-                Some(oas) => {
-                    let dt = model
-                        .model_clock()
-                        .year_fraction(expiry, f.payment_date, None, None);
-                    (-oas * dt).exp()
-                }
-                None => T::one(),
-            };
+            let z_df = oas_discount(self.oas, t_exp, t_pay);
             fxd_npv += amt * zb * z_df;
         }
 
         let mut flt_npv = T::zero();
-        for c in self.swap.floating_leg.iter().filter(|c| {
-            c.coupon.accrual_start() >= right.effective
-                && c.coupon.payment_date() > right.effective
-                && c.coupon
-                    .ex_coupon_date()
-                    .is_none_or(|ex| ex > right.effective)
-        }) {
+        let dates = SwapValuationDates::at(right.effective);
+        for c in self
+            .swap
+            .floating_leg
+            .iter()
+            .filter(|c| c.coupon.accrual_start() >= right.effective && c.entitled(dates))
+        {
             let pay = c.coupon.payment_date();
             let t_pay = model.time_from_reference(pay)?;
             let zb_pay = model.zerobond_standardized(p0_exp, disc.at(pay)?, t_exp, t_pay, z);
-            let z_df = match self.oas {
-                Some(oas) => {
-                    let dt = model.model_clock().year_fraction(expiry, pay, None, None);
-                    (-oas * dt).exp()
-                }
-                None => T::one(),
-            };
+            let z_df = oas_discount(self.oas, t_exp, t_pay);
             let amt = if let Some(r) = c.redemption {
                 T::from_f64(r)
             } else {
                 let scale = c.notional * c.coupon.accrual_fraction();
                 let mut base = c.spread * scale;
-                if c.gearing.val() != 0.0 || c.gearing.has_nonzero_derivative_lanes() {
+                if floating_exposure(c.gearing) {
                     let fix = c.coupon.fixing_date();
                     if let Some(hist) = c.coupon.index().historical_fixing(
                         fix,
@@ -660,20 +720,10 @@ impl<T: Real> DatedNonstandardSwaption<T> {
                             }
                         }
                         let mult = c.gearing * (scale / tau_idx);
-                        if t_exp <= 0.0 || y_exp.val() <= 0.0 {
-                            base += mult * log_g.exp_m1();
-                        } else {
-                            let ts = model.time_from_reference(s)?;
-                            let te = model.time_from_reference(e)?;
-                            let gs = model.g_factor(t_exp, ts);
-                            let ge = model.g_factor(t_exp, te);
-                            let g_star = model.g_factor(t_exp, model.forward_measure_time());
-                            let dg = ge - gs;
-                            let exp_arg = log_g
-                                + dg * y_exp.sqrt() * z
-                                + (-dg * g_star + (ge * ge - gs * gs) * 0.5) * y_exp;
-                            base += mult * exp_arg.exp_m1();
-                        }
+                        let ts = model.time_from_reference(s)?;
+                        let te = model.time_from_reference(e)?;
+                        let (drift, width) = model.deposit_adjustment(t_exp, ts, te);
+                        base += mult * (log_g + width * z + drift).exp_m1();
                     }
                 }
                 base
@@ -681,11 +731,14 @@ impl<T: Real> DatedNonstandardSwaption<T> {
             flt_npv += amt * zb_pay * z_df;
         }
 
-        Ok(if self.swap.side == SwapType::Payer {
+        let net = if self.swap.side == SwapType::Payer {
             flt_npv - fxd_npv
         } else {
             fxd_npv - flt_npv
-        })
+        };
+        net.all_lanes_finite()
+            .then_some(net)
+            .ok_or(DatedNonstandardSwaptionError::InvalidValue)
     }
 
     /// Value the Bermudan/European nonstandard swaption with optional exercise probabilities.
@@ -716,7 +769,7 @@ impl<T: Real> DatedNonstandardSwaption<T> {
         discount_clock: &DayCounter,
         grid: GsrSwaptionGrid,
     ) -> Result<DatedNonstandardSwaptionValue<T>, DatedNonstandardSwaptionError> {
-        if !grid.valid() || model.has_zero_vol_with_nonzero_derivatives() {
+        if !grid.valid_for::<T>() || model.has_zero_vol_with_nonzero_derivatives() {
             return Err(DatedNonstandardSwaptionError::InvalidGrid);
         }
         let origin = model.reference_date();
@@ -737,63 +790,60 @@ impl<T: Real> DatedNonstandardSwaption<T> {
         }
 
         let disc = CashflowDiscount::new(discount, discount_clock, origin)?;
-        let raw_p0_star = discount.discount_factor(model.forward_measure_time());
-        let p0_t_star = if raw_p0_star.all_lanes_finite() && raw_p0_star.val() > 0.0 {
-            raw_p0_star
-        } else {
-            T::one()
-        };
+        let no_ex = self.rights.len() - min_idx_alive;
+        let want_probs = self.probabilities != GsrProbabilityMode::None;
 
         if model.is_deterministic() {
             let mut best = T::zero();
-            for j in min_idx_alive..self.rights.len() {
-                let r = self.rights[j];
-                let t_exp = model.time_from_reference(r.notice)?;
-                let mut ex_val =
-                    self.underlying_npv_at(r, T::zero(), model, market, discount, discount_clock)?;
+            let mut winner = no_ex;
+            let mut weight = T::one();
+            for (slot, &right) in self.rights[min_idx_alive..].iter().enumerate() {
+                let t = model.time_from_reference(right.notice)?;
+                let df = disc.at(right.notice)?;
+                let mut cash = self.underlying_npv_at(
+                    right,
+                    T::zero(),
+                    model,
+                    market,
+                    discount,
+                    discount_clock,
+                )? * df;
                 if let Some(rebs) = &self.rebates {
-                    let reb = rebs[j];
-                    let z_df = match self.oas {
-                        Some(oas) => {
-                            let dt = model.model_clock().year_fraction(
-                                r.notice,
-                                reb.payment_date,
-                                None,
-                                None,
-                            );
-                            (-oas * dt).exp()
-                        }
-                        None => T::one(),
-                    };
-                    ex_val += reb.amount * (disc.at(reb.payment_date)? / disc.at(r.notice)?) * z_df;
+                    let reb = rebs[min_idx_alive + slot];
+                    let pay = model.time_from_reference(reb.payment_date)?;
+                    cash +=
+                        reb.amount * disc.at(reb.payment_date)? * oas_discount(self.oas, t, pay);
                 }
-                let num = model.numeraire(disc.at(r.notice)?, p0_t_star, t_exp, T::zero());
-                best = best.max_val((ex_val / num).max_val(T::zero()));
+                let spread = oas_discount(self.oas, 0., t);
+                let present = cash * spread;
+                if !present.all_lanes_finite() {
+                    return Err(DatedNonstandardSwaptionError::InvalidValue);
+                }
+                // The first tied notice exercises. If no right is taken,
+                // discount the no-exercise indicator to the last notice.
+                if present.val() > best.val() || winner == no_ex {
+                    weight = spread;
+                    if present.val() >= 0. {
+                        winner = slot;
+                    }
+                }
+                best = best.max_val(present.max_val(T::zero()));
             }
-            let npv = best * p0_t_star;
-            return (npv.all_lanes_finite() && npv.val() >= 0.0)
-                .then_some(DatedNonstandardSwaptionValue {
-                    npv,
-                    probabilities: None,
-                })
-                .ok_or(DatedNonstandardSwaptionError::InvalidValue);
+            let probabilities = want_probs.then(|| {
+                let mut p = vec![T::zero(); no_ex + 1];
+                p[winner] = weight;
+                p
+            });
+            return Ok(DatedNonstandardSwaptionValue {
+                npv: best,
+                probabilities,
+            });
         }
 
         let is_call = self.swap.side == SwapType::Payer;
         let n_pts = grid.total_points();
-        let step = 2.0 * grid.std_devs / (n_pts - 1) as f64;
-        let z_nodes = grid.z_nodes();
-        let gh_storage = match grid.integration {
-            GsrGridIntegration::GaussHermite { order } => Some(
-                ql_math::probabilist_gauss_hermite(order)
-                    .map_err(|_| DatedNonstandardSwaptionError::InvalidValue)?,
-            ),
-            _ => None,
-        };
-        let gh_ref = gh_storage.as_ref().map(|r| (r.nodes(), r.weights()));
-
-        let no_ex = self.rights.len() - min_idx_alive;
-        let want_probs = self.probabilities != GsrProbabilityMode::None;
+        let rollback = RollbackGrid::new(grid, is_call)
+            .map_err(|_| DatedNonstandardSwaptionError::InvalidValue)?;
 
         let mut npv1 = vec![T::zero(); n_pts];
         let mut npvp1: Vec<Vec<T>> = if want_probs {
@@ -821,76 +871,18 @@ impl<T: Real> DatedNonstandardSwaption<T> {
                 break;
             }
 
-            let need_spline = !matches!(grid.integration, GsrGridIntegration::PiecewiseLinear);
-            let spline0 = if expiry1_time.is_some() && need_spline {
-                Some(UniformLagrangeSpline::fit(-grid.std_devs, step, &npv1))
-            } else {
-                None
-            };
-            let prob_splines: Vec<UniformLagrangeSpline<T>> =
-                if want_probs && expiry1_time.is_some() && need_spline {
-                    npvp1
-                        .iter()
-                        .map(|m| UniformLagrangeSpline::fit(-grid.std_devs, step, m))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-
-            let z_spread_df = match (expiry1_time, self.oas) {
-                (Some(t1), Some(oas)) => (-oas * (t1 - expiry0_time)).exp(),
-                _ => T::one(),
-            };
-            let trans = expiry1_time.and_then(|t1| model.standardized_transition(expiry0_time, t1));
-
-            let active_nodes = if expiry0_time > 0.0 { n_pts } else { 1 };
-            let mut npv0 = vec![T::zero(); n_pts];
-            let mut npvp0: Vec<Vec<T>> = if want_probs {
-                vec![vec![T::zero(); n_pts]; no_ex + 1]
-            } else {
-                Vec::new()
-            };
-
+            let state = (expiry0_time == 0.).then(T::zero);
+            let project =
+                rollback.discounted_step(model, expiry0_time, expiry1_time, self.oas, state)?;
+            let mut npv0 = project(&npv1);
+            let mut npvp0: Vec<_> = npvp1.iter().map(|row| project(row)).collect();
             let p0_exp0 = disc.at(expiry0)?;
-
-            for k in 0..active_nodes {
-                let zk_f64 = if expiry0_time > 0.0 { z_nodes[k] } else { 0.0 };
-                let zk = T::from_f64(zk_f64);
-
-                let mut cont = T::zero();
-                if let Some((rho, sd)) = trans {
-                    cont = rollback_expectation_at(
-                        &npv1,
-                        spline0.as_ref(),
-                        gh_ref,
-                        grid,
-                        &z_nodes,
-                        rho,
-                        sd,
-                        zk_f64,
-                        is_call,
-                    ) * z_spread_df;
-                    if want_probs {
-                        for m in 0..npvp0.len() {
-                            npvp0[m][k] = rollback_expectation_at(
-                                &npvp1[m],
-                                prob_splines.get(m),
-                                gh_ref,
-                                grid,
-                                &z_nodes,
-                                rho,
-                                sd,
-                                zk_f64,
-                                is_call,
-                            ) * z_spread_df;
-                        }
-                    }
-                }
-                if !cont.all_lanes_finite() {
+            let deflator = model.rollback_discount(p0_exp0, expiry0_time)?;
+            for k in 0..npv0.len() {
+                let zk = state.unwrap_or_else(|| T::from_f64(rollback.nodes[k]));
+                if !npv0[k].all_lanes_finite() {
                     return Err(DatedNonstandardSwaptionError::InvalidValue);
                 }
-                npv0[k] = cont;
-
                 if !on_origin_step {
                     let right = self.rights[idx as usize];
                     let mut raw_ex =
@@ -905,67 +897,38 @@ impl<T: Real> DatedNonstandardSwaption<T> {
                             t_reb,
                             zk,
                         );
-                        let z_df = match self.oas {
-                            Some(oas) => {
-                                let dt = model.model_clock().year_fraction(
-                                    expiry0,
-                                    reb.payment_date,
-                                    None,
-                                    None,
-                                );
-                                (-oas * dt).exp()
-                            }
-                            None => T::one(),
-                        };
+                        let z_df = oas_discount(self.oas, expiry0_time, t_reb);
                         raw_ex += reb.amount * zb_reb * z_df;
                     }
-                    let num = model.numeraire(p0_exp0, p0_t_star, expiry0_time, zk);
-                    let ex_val = raw_ex / num;
-
-                    if want_probs {
-                        let slot_idx = idx as usize - min_idx_alive;
-                        let indicator = match self.probabilities {
-                            GsrProbabilityMode::Naive => T::one(),
-                            GsrProbabilityMode::Digital => T::one() / (p0_exp0 * num),
-                            GsrProbabilityMode::None => T::zero(),
-                        };
-                        if idx as usize == self.rights.len() - 1 {
-                            npvp0[no_ex][k] = indicator;
-                        }
-                        if ex_val.val() >= npv0[k].val() {
-                            npvp0[slot_idx][k] = indicator;
-                            for s in &mut npvp0[slot_idx + 1..=no_ex] {
-                                s[k] = T::zero();
-                            }
-                        }
+                    let df = deflator.at(zk)?;
+                    let ex_val = raw_ex * df;
+                    if !ex_val.all_lanes_finite() {
+                        return Err(DatedNonstandardSwaptionError::InvalidValue);
                     }
 
+                    self.probabilities.record(
+                        &mut npvp0,
+                        idx as usize - min_idx_alive,
+                        k,
+                        df,
+                        p0_exp0,
+                        ex_val.val() >= npv0[k].val(),
+                    );
                     npv0[k] = npv0[k].max_val(ex_val.max_val(T::zero()));
                 }
             }
 
             npv1 = npv0;
-            if want_probs {
-                npvp1 = npvp0;
-            }
+            npvp1 = npvp0;
             expiry1_time = Some(expiry0_time);
             idx -= 1;
         }
 
-        let npv = npv1[0] * p0_t_star;
+        let npv = npv1[0];
         if !npv.all_lanes_finite() || npv.val() < 0.0 {
             return Err(DatedNonstandardSwaptionError::InvalidValue);
         }
-        let probabilities = if want_probs {
-            let scale = match self.probabilities {
-                GsrProbabilityMode::Naive => T::one(),
-                GsrProbabilityMode::Digital => p0_t_star,
-                GsrProbabilityMode::None => T::zero(),
-            };
-            Some(npvp1.into_iter().map(|v| v[0] * scale).collect())
-        } else {
-            None
-        };
+        let probabilities = collect_probabilities(npvp1)?;
 
         Ok(DatedNonstandardSwaptionValue { npv, probabilities })
     }
@@ -1212,9 +1175,6 @@ fn standard_swap_unit_legs_at_triple(
 ) -> Result<[f64; 6], DatedNonstandardSwaptionError> {
     let origin = model.reference_date();
     let t_exp = model.time_from_reference(expiry)?;
-    let y_exp = model.state_variance(t_exp);
-    let sd_exp = y_exp.max(0.0).sqrt();
-    let g_star = model.g_factor(t_exp, model.forward_measure_time());
     let disc = CashflowDiscount::new(discount_curve, discount_clock, origin)?;
     let p0_exp = disc.at(expiry)?;
 
@@ -1242,17 +1202,10 @@ fn standard_swap_unit_legs_at_triple(
         let te = model.time_from_reference(e)?;
         let t_pay = model.time_from_reference(pay)?;
         let p0_pay = disc.at(pay)?;
-        let gs = model.g_factor(t_exp, ts);
-        let ge = model.g_factor(t_exp, te);
-        let dg = ge - gs;
-        let drift = (-dg * g_star + (ge * ge - gs * gs) * 0.5) * y_exp;
+        let (drift, width) = model.deposit_adjustment(t_exp, ts, te);
         let mult = c.accrual_fraction() / tau_idx;
         for (k, &z) in zs.iter().enumerate() {
-            let growth = if t_exp <= 0.0 || y_exp <= 0.0 {
-                log_g.exp_m1()
-            } else {
-                (log_g + dg * sd_exp * z + drift).exp_m1()
-            };
+            let growth = (log_g + width * z + drift).exp_m1();
             let zb = model.zerobond_standardized(p0_exp, p0_pay, t_exp, t_pay, z);
             flt[k] += mult * growth * zb;
         }
@@ -1372,18 +1325,7 @@ pub fn generate_calibrating_swaption_basket<
                         t_reb,
                         z,
                     );
-                    let z_df = match exotic.oas_value() {
-                        Some(oas) => {
-                            let dt = model.model_clock().year_fraction(
-                                expiry,
-                                reb.payment_date,
-                                None,
-                                None,
-                            );
-                            (-oas * dt).exp()
-                        }
-                        None => 1.0,
-                    };
+                    let z_df = oas_discount(exotic.oas_value(), t_exp, t_reb);
                     Ok(reb.amount * zb * z_df)
                 };
 

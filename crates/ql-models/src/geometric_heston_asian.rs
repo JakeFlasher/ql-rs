@@ -7,6 +7,7 @@ use crate::{
 mod average_strike;
 pub use average_strike::GeometricHestonAverageStrike;
 use ql_ad::Real;
+use ql_math::{sample_moments::OrderedSum, scaled_math::log_ratio};
 
 #[derive(Clone, Copy, Debug)]
 pub struct GeometricHestonAsian<'a> {
@@ -94,11 +95,12 @@ impl GeometricHestonAsian<'_> {
     ) -> Result<GeometricHestonPrice, ForwardStartError> {
         let ts = self.fixing_times;
         let n = self.check_terms(cfg)?;
-        let nn = n as f64;
         let anchor = if ts.is_empty() { 1.0 } else { self.spot };
-        let carry = self.fixing_log_carries.iter().fold(
-            (-(self.observed_count as f64)).mul_add(anchor.ln(), self.observed_log_sum) / nn,
-            |s, &c| s + c / nn,
+        let mut carry = average_log_carry(
+            anchor,
+            self.observed_count,
+            self.observed_log_sum,
+            self.fixing_log_carries,
         );
         let dynamic = ts.last().is_some_and(|&t| t > 0.);
         if dynamic
@@ -125,12 +127,8 @@ impl GeometricHestonAsian<'_> {
         } else {
             cv_mean
         };
-        let lr = carry + lm;
-        let mean = if lr.abs() < 0.5 {
-            anchor * lr.exp()
-        } else {
-            (anchor.ln() + lr).exp()
-        };
+        carry.add(lm);
+        let mean = level(anchor, carry.value());
         let df = self.discount_payment;
         if !mean.is_finite() || mean <= 0. || !var.is_finite() || var < 0. {
             return Err(ForwardStartError::Numerical);
@@ -149,28 +147,18 @@ impl GeometricHestonAsian<'_> {
         if self.strike == 0. {
             return output(if is_call { df * mean } else { 0. }, 0., 0);
         }
-        let log_fk = if (anchor - self.strike).abs() < 0.5 * self.strike {
-            ((anchor - self.strike) / self.strike).ln_1p() + lr
-        } else {
-            anchor.ln() - self.strike.ln() + lr
-        };
+        carry.add(log_ratio(anchor, self.strike));
+        let log_fk = carry.value();
         let diff = if log_fk.abs() < 0.5 {
             self.strike * log_fk.exp_m1()
         } else {
             mean - self.strike
         };
-        let intrinsic = if is_call {
-            diff.max(0.)
-        } else {
-            (-diff).max(0.)
-        };
-        if !stochastic && var == 0. {
-            return output(df * intrinsic, 0., 0);
-        }
-        let base = df
-            * ql_vol::black76_with_difference(mean, self.strike, diff, var.sqrt(), 1., diff <= 0.);
         if !stochastic {
-            return output(df * intrinsic + base, 0., 0);
+            let sd = deterministic_width(p, n, ts, None, var);
+            let value =
+                ql_vol::black76_price_with_difference(mean, self.strike, diff, sd, 1., df, is_call);
+            return output(value, 0., 0);
         }
         let (price, error, evals) = stochastic_pv(
             p,
@@ -187,6 +175,84 @@ impl GeometricHestonAsian<'_> {
             cfg,
         )?;
         output(price, error, evals)
+    }
+}
+
+// A variance can underflow when its square root is still a usable option
+// width. For G/S_T the stock loading complements the average loading.
+// A forward start is the special case G=S_reset.
+pub(super) fn deterministic_width<T: Real>(
+    p: &HestonParams<T>,
+    n: usize,
+    times: &[f64],
+    terminal: Option<f64>,
+    variance: T,
+) -> T {
+    if variance.val().is_normal() {
+        return variance.sqrt();
+    }
+    let mut previous = 0.;
+    let mut v = p.v0;
+    let mut width = T::zero();
+    for (i, &end) in times.iter().chain(terminal.iter()).enumerate() {
+        let dt = end - previous;
+        let x = p.kappa * dt;
+        let remaining = times.len() - i;
+        let count = if terminal.is_some() {
+            n - remaining
+        } else {
+            remaining
+        };
+        if count > 0 && dt > 0. {
+            let mean = crate::heston::mean_reverting_average(v, p.theta, x);
+            if mean.val() > 0. {
+                let piece = mean.sqrt() * (dt.sqrt() * (count as f64 / n as f64));
+                width = if width.val() == 0. {
+                    piece
+                } else {
+                    ql_math::scaled_math::hypot(width, piece)
+                };
+            }
+        }
+        v = v * (-x).exp() + p.theta * (-(-x).exp_m1());
+        previous = end;
+    }
+    width
+}
+
+// Keep the low-order carry until the strike and stochastic shifts have
+// also been added. Either can almost cancel the fixing forwards.
+fn average_log_carry(
+    spot: f64,
+    observed: usize,
+    observed_log_sum: f64,
+    carries: &[f64],
+) -> OrderedSum<f64> {
+    let history = (-(observed as f64)).mul_add(spot.ln(), observed_log_sum);
+    average_carry(history, observed + carries.len(), carries)
+}
+
+pub(super) fn average_carry<T: Real>(history: T, count: usize, carries: &[T]) -> OrderedSum<T> {
+    let mut total = OrderedSum::default();
+    total.add(history);
+    for &c in carries {
+        total.add(c);
+    }
+    let n = T::from_f64(count as f64);
+    let rounded = total.value() / n;
+    let (high, low) = total.split_value();
+    let mut result = OrderedSum::default();
+    result.add(rounded);
+    result.add(((-rounded).mul_add(n, high) + low) / n);
+    result
+}
+
+fn level(anchor: f64, log_return: f64) -> f64 {
+    let scaled = anchor * log_return.exp();
+    if scaled.is_normal() {
+        scaled
+    } else {
+        (anchor.ln() + log_return).exp()
     }
 }
 
@@ -222,7 +288,7 @@ pub(super) fn stochastic_pv<T: Real>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn exchange_pv<T: Real>(
+pub(super) fn exchange_pv<T: Real>(
     log_normalized: impl Fn(Complex<T>) -> Complex<T>,
     slow_tail: bool,
     var: T,
@@ -251,7 +317,7 @@ fn exchange_pv<T: Real>(
         sd.val(),
         scale,
         tol,
-        slow_tail,
+        if slow_tail { 2 } else { 0 },
         cfg,
     )?;
     let tv = base - correction;

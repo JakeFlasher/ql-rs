@@ -2,60 +2,90 @@
 use super::arena_core::DIRECTORY_LOCKS;
 use super::arena_core::{OPTIONAL_STATE_PUBLISHED, OpKey, OpRecord, prefix_last_key};
 use crate::scalar::WideVal;
-use std::sync::atomic::Ordering;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 const ADDR_TABLE_CAP: usize = 16384;
 
-// One-based links leave every empty slab, freelist and directory bit zero.
-// Addresses are allocation identities only; they are never dereferenced.
+// An explicit zero tag keeps empty tape tables in zero-fill storage.
+// A Vec or a rational coefficient can have a nonzero empty representation.
 #[derive(Copy, Clone)]
-pub(super) struct SlabEntry<T: Copy> {
+#[repr(u8)]
+enum Storage<T> {
+    Empty,
+    Present(T),
+}
+
+impl<T> Storage<T> {
+    #[inline]
+    fn get(&self) -> &T {
+        let Self::Present(value) = self else {
+            unreachable!("unallocated tape storage")
+        };
+        value
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut T {
+        let Self::Present(value) = self else {
+            unreachable!("unallocated tape storage")
+        };
+        value
+    }
+}
+
+#[derive(Copy, Clone)]
+struct SlabEntry<T> {
     value: T,
     next: u32,
 }
 
 pub(super) struct TwoTierSlab<T: Copy, const N: usize> {
-    inline: [SlabEntry<T>; N],
-    bump_inline: u32,
+    // One-based links reserve zero for the end of a chain.
+    inline: [Storage<SlabEntry<T>>; N],
     free_inline: u32,
     pub(super) used_inline: usize,
-    pub(super) overflow: Vec<SlabEntry<T>>,
+    overflow: Storage<Vec<SlabEntry<T>>>,
     pub(super) free_overflow: u32,
     pub(super) used_overflow: usize,
 }
 
 impl<T: Copy, const N: usize> TwoTierSlab<T, N> {
-    pub(super) const fn new(empty: T) -> Self {
+    pub(super) const fn new() -> Self {
         Self {
-            inline: [SlabEntry {
-                value: empty,
-                next: 0,
-            }; N],
-            bump_inline: 0,
+            inline: [Storage::Empty; N],
             free_inline: 0,
             used_inline: 0,
-            overflow: Vec::new(),
+            overflow: Storage::Empty,
             free_overflow: 0,
             used_overflow: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn overflow_capacity(&self) -> usize {
+        match &self.overflow {
+            Storage::Empty => 0,
+            Storage::Present(v) => v.capacity(),
         }
     }
 
     #[inline(always)]
     fn entry(&self, id: u32) -> &SlabEntry<T> {
         if id as usize <= N {
-            &self.inline[id as usize - 1]
+            self.inline[id as usize - 1].get()
         } else {
-            &self.overflow[id as usize - N - 1]
+            &self.overflow.get()[id as usize - N - 1]
         }
     }
 
     #[inline(always)]
     fn entry_mut(&mut self, id: u32) -> &mut SlabEntry<T> {
         if id as usize <= N {
-            &mut self.inline[id as usize - 1]
+            self.inline[id as usize - 1].get_mut()
         } else {
-            &mut self.overflow[id as usize - N - 1]
+            &mut self.overflow.get_mut()[id as usize - N - 1]
         }
     }
 
@@ -79,30 +109,35 @@ impl<T: Copy, const N: usize> TwoTierSlab<T, N> {
     }
 
     pub(super) fn allocate(&mut self, value: T) -> u32 {
-        let id = if self.free_inline != 0 {
-            let id = self.free_inline;
-            self.free_inline = self.next(id);
-            self.used_inline += 1;
-            id
-        } else if (self.bump_inline as usize) < N {
-            self.bump_inline += 1;
-            self.used_inline += 1;
-            self.bump_inline
-        } else {
-            let id = if self.free_overflow != 0 {
-                let id = self.free_overflow;
-                self.free_overflow = self.next(id);
+        let entry = SlabEntry { value, next: 0 };
+        if self.used_inline < N {
+            let id = if self.free_inline != 0 {
+                let id = self.free_inline;
+                self.free_inline = self.next(id);
                 id
             } else {
-                let id =
-                    u32::try_from(N + self.overflow.len() + 1).expect("Tape slab index overflow");
-                self.overflow.push(SlabEntry { value, next: 0 });
-                id
+                // With no holes, live entries fill the entire prefix.
+                self.used_inline as u32 + 1
             };
-            self.used_overflow += 1;
+            self.inline[id as usize - 1] = Storage::Present(entry);
+            self.used_inline += 1;
+            return id;
+        }
+        let id = if self.free_overflow != 0 {
+            let id = self.free_overflow;
+            self.free_overflow = self.next(id);
+            *self.entry_mut(id) = entry;
+            id
+        } else {
+            if matches!(self.overflow, Storage::Empty) {
+                self.overflow = Storage::Present(Vec::new());
+            }
+            let entries = self.overflow.get_mut();
+            let id = u32::try_from(N + entries.len() + 1).expect("Tape slab index overflow");
+            entries.push(entry);
             id
         };
-        *self.entry_mut(id) = SlabEntry { value, next: 0 };
+        self.used_overflow += 1;
         id
     }
 
@@ -114,7 +149,7 @@ impl<T: Copy, const N: usize> TwoTierSlab<T, N> {
         } else {
             self.used_overflow -= 1;
             if self.used_overflow == 0 {
-                self.overflow = Vec::new();
+                self.overflow = Storage::Empty;
                 self.free_overflow = 0;
             } else {
                 self.link(id, self.free_overflow);
@@ -203,6 +238,7 @@ macro_rules! impl_indexed_slot {
 pub(super) use impl_indexed_slot;
 
 pub(super) struct QuarantineRing<const QCAP: usize> {
+    // Addresses identify allocations. The directory never dereferences them.
     addr_table: [u32; ADDR_TABLE_CAP],
     id_table: [u32; ADDR_TABLE_CAP],
     quarantine: [(u32, u32, u64, usize); QCAP],
@@ -400,7 +436,7 @@ pub(super) struct CheckpointValue {
     pub(super) len: usize,
     special: f64,
     denom_inline: u128,
-    pub(super) denom_len: u16,
+    pub(super) denom_len: usize,
 }
 
 impl CheckpointValue {
@@ -420,7 +456,7 @@ impl CheckpointValue {
             special,
             len: limbs.len(),
             denom_inline,
-            denom_len: u16::try_from(denom_words.len()).expect("Jet2 denominator size overflow"),
+            denom_len: denom_words.len(),
             ..Self::ZERO
         };
         if let Some(&first) = limbs.first() {
@@ -471,7 +507,7 @@ impl CheckpointValue {
             overflow.extend(limbs);
         }
         let words = payload
-            .take(usize::from(self.denom_len))
+            .take(self.denom_len)
             .map(|(_, word)| word as u64)
             .collect();
         WideVal::from_raw_rational_parts(
@@ -545,14 +581,18 @@ pub(super) struct CheckpointTable {
     index: QuarantineRing<CP_QUARANTINE_CAP>,
     pub(super) prefixes: TwoTierSlab<[CheckpointEntry; PREFIX_BLOCK_CAP], MAX_PREFIX_BLOCKS>,
     pub(super) limbs: LimbSlab,
+    // Plain suffixes use the caller's f64 reduction until the first wide
+    // path. Reuse the slot's owner, clone and rollback identity.
+    plain: BTreeMap<u32, Box<[f64]>>,
 }
 
 impl CheckpointTable {
     pub(super) const NEW: Self = Self {
-        slots: TwoTierSlab::new(CheckpointSlot::EMPTY),
+        slots: TwoTierSlab::new(),
         index: QuarantineRing::NEW,
-        prefixes: TwoTierSlab::new([CheckpointEntry::ZERO; PREFIX_BLOCK_CAP]),
-        limbs: TwoTierSlab::new([(0.0, 0); LIMB_BLOCK_CAP]),
+        prefixes: TwoTierSlab::new(),
+        limbs: TwoTierSlab::new(),
+        plain: BTreeMap::new(),
     };
 
     pub(super) fn find(&self, address: usize) -> Option<u32> {
@@ -606,10 +646,14 @@ impl CheckpointTable {
         Some(id)
     }
 
-    pub(super) fn copy_slot(&mut self, source: u32, address: usize) {
-        let mut slot = *self.slots.get(source);
-        slot.address = address;
-        slot.detach_gen = 0;
+    fn duplicate(&mut self, source: u32, address: usize) -> u32 {
+        let mut slot = CheckpointSlot {
+            address,
+            detach_gen: 0,
+            addr_next: 0,
+            id_next: 0,
+            ..*self.slots.get(source)
+        };
         slot.prefix_head = self.prefixes.copy_chain(slot.prefix_head).0;
         let mut block = slot.prefix_head;
         while block != 0 {
@@ -620,6 +664,14 @@ impl CheckpointTable {
             block = self.prefixes.next(block);
         }
         let id = self.slots.allocate(slot);
+        if let Some(values) = self.plain.get(&source) {
+            self.plain.insert(id, values.clone());
+        }
+        id
+    }
+
+    pub(super) fn copy_slot(&mut self, source: u32, address: usize) {
+        let id = self.duplicate(source, address);
         self.index.insert_address(&mut self.slots, id);
         self.index.insert_id(&mut self.slots, id);
     }
@@ -630,6 +682,7 @@ impl CheckpointTable {
             self.index.remove_address(&mut self.slots, id);
         }
         self.index.remove_id(&mut self.slots, id);
+        self.plain.remove(&id);
         let mut head = slot.prefix_head;
         while head != 0 {
             let next = self.prefixes.next(head);
@@ -713,8 +766,9 @@ impl CheckpointTable {
         ops: &[OpRecord<f64>],
         has_alloc: bool,
         recover: bool,
-        len: usize,
+        retired_mark: usize,
     ) {
+        let len = ops.len();
         let owned = self.find_owned(tape_id, address, has_alloc);
         let id = owned.or_else(|| {
             (has_alloc && recover)
@@ -722,8 +776,8 @@ impl CheckpointTable {
                     self.id_chain(tape_id).find(|&id| {
                         let slot = self.slots.get(id);
                         len < slot.boundary
-                            || (len == slot.boundary
-                                && slot.last_key == prefix_last_key(&ops[..len]))
+                            || ((len == slot.boundary || retired_mark == slot.boundary)
+                                && slot.last_key == prefix_last_key(&ops[..slot.boundary]))
                     })
                 })
                 .flatten()
@@ -731,7 +785,10 @@ impl CheckpointTable {
         if let Some(id) = id {
             self.relocate_slot(id, address);
             let slot = self.slots.get_mut(id);
-            if len == slot.boundary && slot.last_key == prefix_last_key(&ops[..len]) {
+            if slot.boundary == retired_mark {
+                // Preserve explicit split sweeps unrelated to the old mark.
+                self.release(id);
+            } else if len == slot.boundary && slot.last_key == prefix_last_key(ops) {
                 slot.rewound = true;
             } else if len <= slot.boundary {
                 self.release(id);
@@ -747,11 +804,21 @@ impl CheckpointTable {
 
     fn matching_seed(&self, id: u32, adjoints: &[f64]) -> Option<bool> {
         let slot = self.slots.get(id);
+        if slot.prefix_head == 0 {
+            return None;
+        }
         let mut last = true;
-        let mut sum = slot.has_accum;
+        // Even a single rewound path may have gone through +0 + seed,
+        // which turns a rounded −0 into +0 in the caller's accumulator.
+        let mut sum = slot.has_accum || slot.rewound;
         for (entry, &value) in self.entries(slot.prefix_head).zip(adjoints) {
             last &= entry.last_bits == value.to_bits();
-            sum &= entry.sum_bits == value.to_bits();
+            // The retained prefix can still contain the last rounded −0
+            // where the separately accumulated +0 + (−0) would be positive.
+            sum &= entry.sum_bits == value.to_bits()
+                || (entry.sum_bits == 0
+                    && entry.last_bits == (-0_f64).to_bits()
+                    && value.to_bits() == entry.last_bits);
         }
         // Rounded infinities can coincide: after rewinding prefer the path sum.
         let use_sum = sum && (slot.rewound || !last);
@@ -778,8 +845,18 @@ impl CheckpointTable {
             }
             id
         } else if has_alloc && recover {
-            self.id_chain(tape_id)
-                .find(|id| compatible(id) && self.matching_seed(*id, adjoints).is_some())?
+            let mut candidates = self.id_chain(tape_id).filter(compatible);
+            let mut plain = None;
+            candidates
+                .find(|&id| {
+                    if self.slots.get(id).prefix_head == 0 {
+                        plain = Some(id);
+                        false
+                    } else {
+                        self.matching_seed(id, adjoints).is_some()
+                    }
+                })
+                .or(plain)?
         } else {
             return None;
         };
@@ -804,6 +881,37 @@ impl CheckpointTable {
         result
     }
 
+    // A nonzero seed on entry to a new path is already part of this
+    // sweep. Only resume a wide sum when the entire rounded prefix matches.
+    pub(super) fn resume_mark(
+        &mut self,
+        tape_id: u32,
+        prefix: &[OpRecord<f64>],
+        recover: bool,
+        adjoints: &[f64],
+    ) -> Option<Vec<WideVal>> {
+        let id = self.lookup(tape_id, prefix, true, recover)?;
+        let slot = *self.slots.get(id);
+        if !slot.rewound {
+            return None;
+        }
+        if let Some(plain) = self.plain.get_mut(&id) {
+            plain.fill(0.);
+            return None;
+        }
+        let matching = self
+            .matching_seed(id, adjoints)
+            .is_some_and(|sum| sum || !slot.has_accum);
+        let result = matching.then(|| {
+            self.entries(slot.prefix_head)
+                .take(slot.boundary)
+                .map(|entry| entry.sum_wide.to_wide(&self.limbs))
+                .collect()
+        });
+        self.release(id);
+        result
+    }
+
     pub(super) fn save(
         &mut self,
         tape_id: u32,
@@ -813,11 +921,23 @@ impl CheckpointTable {
         bar: &[WideVal],
         adjoints: &[f64],
     ) {
+        self.save_prefix(tape_id, address, ops_prefix, recover, Some(bar), adjoints);
+    }
+
+    pub(super) fn save_prefix(
+        &mut self,
+        tape_id: u32,
+        address: usize,
+        ops_prefix: &[OpRecord<f64>],
+        recover: bool,
+        bar: Option<&[WideVal]>,
+        adjoints: &[f64],
+    ) {
         let owned = self.find_owned(tape_id, address, true);
         let last_key = prefix_last_key(ops_prefix);
         let compatible = |id: &u32| {
             let slot = self.slots.get(*id);
-            slot.boundary == bar.len() && slot.last_key == last_key && slot.rewound
+            slot.boundary == adjoints.len() && slot.last_key == last_key && slot.rewound
         };
         let existing = if owned.is_some() {
             owned.filter(compatible)
@@ -832,9 +952,42 @@ impl CheckpointTable {
             id
         } else {
             self.clear_address_for(tape_id, address);
+            let id = self.slots.allocate(CheckpointSlot {
+                tape_id,
+                address,
+                boundary: adjoints.len(),
+                last_key,
+                ..CheckpointSlot::EMPTY
+            });
+            self.index.insert_address(&mut self.slots, id);
+            self.index.insert_id(&mut self.slots, id);
+            id
+        };
+        if bar.is_none() && self.slots.get(id).prefix_head == 0 {
+            self.slots.get_mut(id).rewound = false;
+            let Some(sum) = self.plain.get_mut(&id) else {
+                self.plain
+                    .insert(id, adjoints.iter().map(|&x| 0. + x).collect());
+                return;
+            };
+            // Promote before an addition of finite seeds overflows. Keep
+            // the caller's rounded sum as the key for the continuation.
+            let overflow = sum.iter().zip(adjoints).fold(false, |found, (&s, &x)| {
+                found | (s.is_finite() & x.is_finite() & !(s + x).is_finite())
+            });
+            if !overflow {
+                for (s, x) in sum.iter_mut().zip(adjoints) {
+                    *s += *x;
+                }
+                return;
+            }
+            OPTIONAL_STATE_PUBLISHED.store(true, Ordering::Release);
+        }
+        let previous = self.plain.remove(&id);
+        if self.slots.get(id).prefix_head == 0 {
             let mut head = 0;
             let mut tail = 0;
-            for _ in 0..bar.len().div_ceil(PREFIX_BLOCK_CAP) {
+            for _ in 0..adjoints.len().div_ceil(PREFIX_BLOCK_CAP) {
                 let next = self
                     .prefixes
                     .allocate([CheckpointEntry::ZERO; PREFIX_BLOCK_CAP]);
@@ -845,20 +998,17 @@ impl CheckpointTable {
                 }
                 tail = next;
             }
-            let id = self.slots.allocate(CheckpointSlot {
-                tape_id,
-                address,
-                boundary: bar.len(),
-                last_key,
-                prefix_head: head,
-                ..CheckpointSlot::EMPTY
-            });
-            self.index.insert_address(&mut self.slots, id);
-            self.index.insert_id(&mut self.slots, id);
-            id
-        };
+            self.slots.get_mut(id).prefix_head = head;
+        }
         let mut block = self.slots.get(id).prefix_head;
-        for (i, (value, &rounded)) in bar.iter().zip(adjoints).enumerate() {
+        for (i, &rounded) in adjoints.iter().enumerate() {
+            let plain;
+            let value = if let Some(values) = bar {
+                &values[i]
+            } else {
+                plain = WideVal::from_f64(rounded);
+                &plain
+            };
             if i != 0 && i.is_multiple_of(PREFIX_BLOCK_CAP) {
                 block = self.prefixes.next(block);
             }
@@ -868,7 +1018,12 @@ impl CheckpointTable {
                 .get_mut(i % PREFIX_BLOCK_CAP)
                 .unwrap();
             let sum = if accumulate {
-                let mut sum = entry.sum_wide.to_wide(&self.limbs);
+                let mut sum = if let Some(previous) = &previous {
+                    entry.sum_bits = previous[i].to_bits();
+                    WideVal::from_f64(previous[i])
+                } else {
+                    entry.sum_wide.to_wide(&self.limbs)
+                };
                 sum.add_assign(value);
                 Some(sum)
             } else {
@@ -886,7 +1041,7 @@ impl CheckpointTable {
             entry.sum_bits = if accumulate {
                 (f64::from_bits(entry.sum_bits) + rounded).to_bits()
             } else {
-                rounded.to_bits()
+                (0. + rounded).to_bits()
             };
         }
         let slot = self.slots.get_mut(id);
@@ -894,40 +1049,44 @@ impl CheckpointTable {
         slot.has_accum = accumulate;
     }
 
-    pub(super) fn snapshot_for_rollback(
+    // Explicit range sweeps can leave a continuation at a boundary other
+    // than tape.mark. Validate the checkpoint's own endpoint.
+    pub(super) fn saved_prefix(
         &mut self,
         tape_id: u32,
-        address: usize,
         ops: &[OpRecord<f64>],
         has_alloc: bool,
         recover: bool,
+        destination: Option<usize>,
     ) -> Option<u32> {
-        let len = ops.len();
-        let owned = self.find_owned(tape_id, address, has_alloc);
+        let owned = self.find_owned(tape_id, ops.as_ptr() as usize, has_alloc);
         let compatible = |id: u32| {
             let slot = self.slots.get(id);
-            slot.boundary <= len && slot.last_key == prefix_last_key(&ops[..slot.boundary])
+            slot.tape_id == tape_id
+                && slot.boundary <= ops.len()
+                && slot.last_key == prefix_last_key(&ops[..slot.boundary])
         };
-        let source = owned.filter(|&id| compatible(id)).or_else(|| {
-            (has_alloc && recover)
-                .then(|| self.id_chain(tape_id).filter(|&id| compatible(id)).last())
-                .flatten()
-        })?;
-        let mut slot = *self.slots.get(source);
-        slot.address = 0;
-        slot.detach_gen = 0;
-        slot.addr_next = 0;
-        slot.id_next = 0;
-        slot.prefix_head = self.prefixes.copy_chain(slot.prefix_head).0;
-        let mut block = slot.prefix_head;
-        while block != 0 {
-            for entry in self.prefixes.get_mut(block) {
-                entry.last_wide = entry.last_wide.copy(&mut self.limbs);
-                entry.sum_wide = entry.sum_wide.copy(&mut self.limbs);
-            }
-            block = self.prefixes.next(block);
+        if let Some(id) = owned {
+            return compatible(id).then_some(id);
         }
-        Some(self.slots.allocate(slot))
+        if !has_alloc || !recover {
+            return None;
+        }
+        // A newly allocated clone can reuse the source's pre-reserve address.
+        destination
+            .and_then(|addr| self.find(addr))
+            .filter(|&id| compatible(id))
+            .or_else(|| self.id_chain(tape_id).filter(|&id| compatible(id)).last())
+    }
+
+    pub(super) fn snapshot_for_rollback(
+        &mut self,
+        tape_id: u32,
+        ops: &[OpRecord<f64>],
+        recover: bool,
+    ) -> Option<u32> {
+        let source = self.saved_prefix(tape_id, ops, true, recover, None)?;
+        Some(self.duplicate(source, 0))
     }
 
     pub(super) fn discard_snapshot(&mut self, id: u32) {
@@ -951,8 +1110,23 @@ impl CheckpointTable {
 
 static CHECKPOINTS: Mutex<CheckpointTable> = Mutex::new(CheckpointTable::NEW);
 
+// Tracking plain prefix sums must not enable per-operation jet metadata.
+// Both representations share one checkpoint table and follow a moved tape.
+static PLAIN_PREFIXES: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn plain_prefixes() -> bool {
+    PLAIN_PREFIXES.load(Ordering::Acquire)
+}
+
 pub(super) fn checkpoints() -> MutexGuard<'static, CheckpointTable> {
     OPTIONAL_STATE_PUBLISHED.store(true, Ordering::Release);
+    checkpoint_storage()
+}
+
+pub(super) fn checkpoint_storage() -> MutexGuard<'static, CheckpointTable> {
+    if !plain_prefixes() {
+        PLAIN_PREFIXES.store(true, Ordering::Release);
+    }
     #[cfg(test)]
     DIRECTORY_LOCKS.fetch_add(1, Ordering::Release);
     CHECKPOINTS
@@ -961,3 +1135,15 @@ pub(super) fn checkpoints() -> MutexGuard<'static, CheckpointTable> {
 }
 
 impl_indexed_slot!(CheckpointSlot);
+
+#[test]
+fn denominator_word_count_crosses_u16_boundary() {
+    let words = vec![1_u64; 1 << 16];
+    let input = WideVal::from_raw_rational_parts(&[(0.5, 4_194_241)], 0., 1, words);
+    let mut store = checkpoints();
+    let saved = CheckpointValue::from_wide(&input, &mut store.limbs);
+    let value = saved.to_wide(&store.limbs);
+    store.limbs.free_chain(saved.head);
+    assert_eq!(input.raw_parts(), value.raw_parts());
+    assert_eq!(input.denom_parts(), value.denom_parts());
+}

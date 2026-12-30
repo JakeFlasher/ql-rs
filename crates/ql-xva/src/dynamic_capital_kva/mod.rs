@@ -29,7 +29,10 @@ mod trade_grads;
 pub use pipeline::try_evaluate_dynamic_capital_kva;
 pub(crate) use pipeline::*;
 pub(crate) use regulatory::*;
-pub use regulatory::{build_t0_ba_cva_spec, build_t0_sa_ccr_netting_set};
+pub use regulatory::{
+    build_t0_ba_cva_spec, build_t0_sa_ccr_netting_set,
+    build_t0_sa_ccr_netting_set_with_bermudan_marks,
+};
 pub use simd_aad_and_allocation::*;
 pub use surrogate::try_fit_differential_cva_surrogate;
 pub(crate) use surrogate::*;
@@ -37,27 +40,27 @@ pub(crate) use trade_grads::*;
 
 use crate::basel_endgame::{BaselEndgameError, BaselEndgameSpec};
 use crate::cam_amc_cube::{
-    BermudanSettlement, CamAmcBasisKind, CamAmcCubeError, dense_cholesky_factor,
+    BermudanSettlement, CamAmcBasisKind, CamAmcCubeError, cholesky_with_ridge_ladder,
     dense_cholesky_solve, dense_cholesky_solve_f64_lower, eval_poly_1d, generate_multi_indices,
-    nearest_time_index,
+    nearest_time_index, standardized_feature_moments,
 };
-use crate::cg_xva_checkpoint::{CgXvaParPullback, date_window_lo};
+use crate::cg_xva_checkpoint::CgXvaParPullback;
 use crate::cg_xva_csa_wwr_predeal::{
     CgXvaCsaGradients, CgXvaCsaSpec, CgXvaKvaSpec, CgXvaKvaTradeAddonSpec, CgXvaWwrSpec,
-    build_addon_schedule_from_specs, compute_cr_v_dom, csa_partials, eval_csa_target,
-    eval_mta_gate, eval_unpaid_cf, mta_partials,
+    DefaultIncrements, ExposurePathState, MtaRules, build_addon_schedule_from_specs,
+    build_csa_balances, build_exposure_state, compute_cr_v_dom, csa_partials, eval_unpaid_cf,
 };
 use crate::cg_xva_extensions::{
     CgXvaExtendedGradientBundle, CgXvaMarketExtensions, CgXvaParSwaptionVegaReport,
     TradeEvalPrecomp, build_curves_and_cam_ext,
 };
 use crate::cg_xva_sensi::{
-    CgSimulationGrid, CgXvaConfig, CgXvaEngine, CgXvaFrozenBermudanPolicy, CgXvaMarketInputs,
-    CgXvaTradeSpec, CgXvaZeroCurveSpec, FittedBermudanPolicy, MvaDimMode, Q_99, build_sim_grid,
+    CashflowWindow, CgSimulationGrid, CgXvaConfig, CgXvaEngine, CgXvaMarketInputs, CgXvaTradeSpec,
+    CgXvaZeroCurveSpec, FittedBermudanPolicy, MvaDimMode, Q_99, build_sim_grid,
     eval_conditional_regression_dim_weighted_generic, eval_frozen_policy_on_states,
     eval_trade_at_ext, eval_trade_cashflows_in_interval_ext,
-    eval_vanilla_swap_cashflows_in_interval, fit_single_bermudan_policy, primal_market,
-    safe_pos_sqrt, time_in_interval, time_tol, validate_cg_inputs_ext,
+    eval_vanilla_swap_cashflows_in_interval, fit_single_bermudan_policy, gaussian_dim, path_mean,
+    primal_market, time_tol, validate_cg_inputs_ext,
 };
 use crate::cg_xva_simd_aad::CgXvaSimdAadDiagnostics;
 use crate::cube::path_buffer;
@@ -94,7 +97,6 @@ pub(crate) const MAR50_CR_TENORS: [(SaCvaTenorV16, f64); 5] = [
 
 const SA_CVA_LIQUID_CCYS: [&str; 7] = ["USD", "EUR", "GBP", "AUD", "CAD", "SEK", "JPY"];
 const MAX_SURROGATE_DEGREE: usize = 6;
-pub(crate) const EULER_ZERO_TOL: f64 = 1e-12;
 
 // ===========================================================================
 // 1. Error Type & Public Configuration / Report Types
@@ -126,6 +128,18 @@ pub enum DynamicCapitalKvaError {
 }
 
 pub(crate) type DynResult<T> = Result<T, DynamicCapitalKvaError>;
+
+// A surviving path's continuation is quoted at the current date. Only
+// a zero joint survival has no conditional value. The reciprocal itself
+// can exceed the floating-point range even for a finite conditional cashflow.
+fn conditional_amount<T: Real>(num: T, joint: T) -> impl Fn(T) -> T {
+    let factor = (joint.val() >= 1e-60 && num.val().abs() <= 1e60).then(|| num / joint);
+    move |x| match factor {
+        Some(scale) => scale * x,
+        None if joint.val() > 0. => ql_math::scaled_math::mul_ratio(x, num, joint),
+        None => T::zero(),
+    }
+}
 
 /// Smoothing strategy for piecewise-linear regulatory kinks (`RC`, `PFE` multiplier,
 /// output floor, leverage ratio, and fungible-reserve capital-at-risk).
@@ -177,8 +191,9 @@ pub enum DynamicInternalModelRwaSpec<T: Real = f64> {
     /// Explicit internal-model CCR risk weight and CVA RWA scale factor:
     /// $\mathrm{RWA}_{\mathrm{model}} = \mathrm{RW}_{\mathrm{CCR}}^{\mathrm{model}} \cdot \mathrm{EAD} + s_{\mathrm{CVA}} \cdot \mathrm{RWA}_{\mathrm{CVA}}$.
     ExplicitRiskWeight { ccr_rw_model: T, cva_rwa_scale: T },
-    /// Basel CRE31/32 Vasicek ASRF IRB counterparty credit risk formula (with optional IMM EAD
-    /// scaling) plus CVA RWA (Basel Endgame removes IMA-CVA, so CVA RWA uses MAR50).
+    /// CRE31.5 IRB credit risk with optional IMM EAD scaling and CVA RWA.
+    /// The caller applies any applicable PD and LGD floors. Effective maturity
+    /// uses remaining tenors weighted by notional, bounded to one to five years.
     IrbVasicek {
         pd: T,
         lgd: T,
@@ -190,8 +205,10 @@ pub enum DynamicInternalModelRwaSpec<T: Real = f64> {
 /// Leverage-ratio derivative exposure measure convention (`LEV30.14`–`LEV30.30`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DynamicLeverageExposureMode {
-    /// Basel `LEV30.15`/`LEV30.28`: $\mathrm{EM}_{\mathrm{LR}} = \alpha (\mathrm{RC}_{\mathrm{LR}} + \mathrm{AddOn}^{\mathrm{agg}})$
-    /// with PFE multiplier fixed at `1.0` and optional eligible cash VM offset in $\mathrm{RC}_{\mathrm{LR}}$.
+    /// Under Basel `LEV30.14–16`, $\mathrm{EM}_{\mathrm{LR}} = \alpha (\mathrm{RC}_{\mathrm{LR}} + \mathrm{AddOn}^{\mathrm{agg}})$
+    /// with PFE multiplier fixed at `1.0`. Set `recognize_cash_vm` only for eligible
+    /// cash VM under LEV30.24–25. The replacement cost uses the current mark
+    /// and excludes independent collateral and the MPoR unpaid cashflow gap.
     Lev30SaCcr { alpha: f64, recognize_cash_vm: bool },
     /// Direct sum $\mathrm{EM}_{\mathrm{LR}} = \mathrm{RC} + \mathrm{PFE}$.
     DirectRcPlusPfe,
@@ -312,8 +329,13 @@ pub struct DynamicCapitalKvaSpec<T: Real = f64> {
     pub cva_static_risk_weight: T,
     pub sa_cva_m_cva: f64,
     pub saccr_alpha: f64,
+    /// Common displacement. Shifted strike and forward must stay positive at each live option node.
     pub saccr_ir_option_shift: f64,
     pub saccr_credit_sf: f64,
+    /// Signed independent cash collateral eligible under CRE52.17. Supply
+    /// the net prudential amount separately from any contractual CSA amount.
+    /// CRE52 uses this plus transferred net VM, or this amount alone for an
+    /// unmargined set and the unmargined cap. Positive amounts are held.
     pub saccr_nica: T,
     pub saccr_mode: DynamicSaCcrMode,
     pub cva_capital_method: DynamicCvaCapitalMethod,
@@ -329,7 +351,8 @@ pub struct DynamicCapitalKvaSpec<T: Real = f64> {
     /// Weight on conditional KVA reserve deducted from positive exposure in coupled `FCA`.
     pub fca_kva_deduction_weight: T,
     pub cva_hedges: Vec<DynamicCvaHedgeSpec<T>>,
-    /// Optional explicit per-trade static add-ons used only in [`DynamicSaCcrMode::StaticAddonLegacy`].
+    /// Optional explicit add-ons for base trades in [`DynamicSaCcrMode::StaticAddonLegacy`].
+    /// The Jarrow–Yildirim overlay appends its own inflation add-ons.
     pub legacy_trade_addons: Vec<CgXvaKvaTradeAddonSpec>,
 }
 
@@ -540,6 +563,11 @@ impl<T: Real> DynamicCapitalKvaSpec<T> {
                 "legacy_trade_addons length must match trades.len()".into(),
             ));
         }
+        for addon in &self.legacy_trade_addons {
+            addon
+                .validate("legacy_trade_addons")
+                .map_err(|e| DynamicCapitalKvaError::InvalidConfig(e.to_string()))?;
+        }
         for h in &self.cva_hedges {
             match h {
                 DynamicCvaHedgeSpec::SingleNameCdsDeltaRatio {
@@ -628,6 +656,14 @@ impl<T: Real> DynamicCapitalKvaSpec<T> {
 /// Unified options bundle for dynamic capital-integrated XVA valuation and 8-lane SIMD AAD.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DynamicCapitalKvaOptions<T: Real = f64> {
+    /// The contractual independent amount enters the collateral call before
+    /// thresholds. The opening balance is settled at target. Later cash VM
+    /// follows the same lag and transfer fraction as total collateral, toward
+    /// the thresholded mark excluding the independent amount. Only same-sign
+    /// targets and balances qualify, so a zero cash balance implies zero VM.
+    /// An offsetting independent amount may reduce net cash below gross VM.
+    /// Funding and closeout use actual collateral. CRE52 uses this VM and
+    /// [`DynamicCapitalKvaSpec::saccr_nica`], each counted once.
     pub csa: Option<CgXvaCsaSpec<T>>,
     pub wwr: CgXvaWwrSpec,
     pub capital: DynamicCapitalKvaSpec<T>,
@@ -635,6 +671,9 @@ pub struct DynamicCapitalKvaOptions<T: Real = f64> {
     pub compute_euler_allocation: bool,
     pub compute_correlation_sensitivities: bool,
     pub surrogate_adjoint_mode: SurrogateAdjointMode,
+    /// Also compute time-zero capital and sensitivities. Disabling the
+    /// snapshot permits the lightweight BA-CVA and static-weight paths.
+    /// See [`DynamicCapitalKvaValuation::expected_sa_cva_profile`].
     pub record_t0_snapshot: bool,
 }
 
@@ -686,6 +725,25 @@ impl<T: Real> DynamicCapitalKvaOptions<T> {
     pub fn with_record_t0_snapshot(mut self, on: bool) -> Self {
         self.record_t0_snapshot = on;
         self
+    }
+
+    fn report_sa_cva(&self) -> bool {
+        self.record_t0_snapshot
+            || self.capital.cva_capital_method == DynamicCvaCapitalMethod::SaCva
+            || self.capital.fca_cva_deduction_weight.val() > 0.
+    }
+
+    fn gap_window(&self, m: usize, times: &[f64]) -> Option<CashflowWindow> {
+        let csa = self.csa.as_ref().filter(|c| c.include_mpor_cashflow_gap)?;
+        let lo = m
+            .checked_sub(csa.mpor_steps.max(1))
+            .map_or(0., |j| times[j]);
+        let window = CashflowWindow::new(lo, times[m]);
+        (!window.is_empty()).then_some(if csa.mpor_steps == 0 {
+            window.on_date()
+        } else {
+            window
+        })
     }
 
     pub(crate) fn need_cf_date(&self) -> bool {
@@ -809,6 +867,9 @@ pub struct DynamicCapitalT0Snapshot<T: Real = f64> {
     pub k_req_lr: T,
     pub k_req: T,
     pub leverage_ratio_binding: bool,
+    /// Includes the opening CSA target and unpaid settlement risk. Future
+    /// conditional labels keep prior margins fixed while differentiating
+    /// new calls, fixings, and the domestic numeraire roll.
     /// Analytical Differential-Surrogate state gradient $\nabla_{X_0} \widehat{\mathrm{CVA}}_0(X_0)$.
     pub cva_state_gradient: Vec<T>,
     /// $\partial \widehat{\mathrm{CVA}}_0 / \partial S_{\mathrm{FX}, j}(0)$ per foreign currency.
@@ -873,6 +934,9 @@ pub struct DynamicCapitalKvaValuation<T: Real = f64> {
     pub expected_rc_profile: Vec<T>,
     pub expected_pfe_profile: Vec<T>,
     pub expected_addon_profile: Vec<T>,
+    /// Zero-filled when using BA-CVA or static weights without a time-zero
+    /// snapshot and the CVA deduction weight is zero. Its right derivative
+    /// in FCA still uses the fitted CVA reserve.
     pub expected_sa_cva_profile: Vec<T>,
     pub expected_ba_cva_profile: Vec<T>,
     pub expected_rwa_model_profile: Vec<T>,
@@ -1100,7 +1164,7 @@ pub(crate) fn smax_signed_mode<T: Real>(a: T, b: T, mode: SmoothClampMode) -> (T
 #[inline]
 pub(crate) fn smax_nonneg_hom<T: Real>(a: T, b: T, rel_eps: f64) -> (T, T, T) {
     let sum = a + b;
-    if sum.val() <= 1e-30 {
+    if sum.val() <= 0. {
         return (T::zero(), T::zero(), T::zero());
     }
     let eta = T::from_f64(rel_eps);
@@ -1177,8 +1241,16 @@ pub(crate) fn ssqrt_nonneg_mode<T: Real>(q: T, mode: SmoothClampMode) -> (T, T) 
         }
         SmoothClampMode::SmoothC2 { eps } => {
             let e = eps * 1e-3;
-            let e2 = T::from_f64(e * e);
-            let s = (q.max_val(T::zero()) + e2).sqrt();
+            // At an empty bucket the shifted root is zero even when the
+            // squared smoothing width rounds to zero in normalized units.
+            if q.val() <= 0. && e * e == 0. {
+                if e == 0. {
+                    return (T::zero(), T::zero());
+                }
+                let slope = T::from_f64(0.5 / e);
+                return (q.max_val(T::zero()) * slope, slope);
+            }
+            let s = (q.max_val(T::zero()) + T::from_f64(e * e)).sqrt();
             (s - T::from_f64(e), T::from_f64(0.5) / s)
         }
     }

@@ -1,8 +1,88 @@
 use ql_ad::{Dual, Dual2, Real};
 use ql_models::{
-    CalibratedSlvModel, HestonParams, SlvLeverageSlice, calibrate_slv_particle_leverage,
-    dupire_local_vol_from_total_variance_derivatives, price_slv_european_mc, slv_particle_shock,
+    AndreasenHugeGridSpec, CalibratedSlvModel, HestonParams, SlvLeverageSlice,
+    calibrate_slv_particle_leverage, dupire_local_vol_from_total_variance_derivatives,
+    interpolate_andreasen_huge_call, price_slv_european_mc, slv_particle_shock,
+    solve_andreasen_huge_step,
 };
+
+#[test]
+fn andreasen_huge_zero_diffusion_preserves_the_payoff_and_right_jet() {
+    type D = Dual2<1>;
+    let spec = AndreasenHugeGridSpec {
+        forward: D::from_f64(100.),
+        rate: D::zero(),
+        dt: D::one(),
+        strike_min: D::from_f64(98.),
+        strike_max: D::from_f64(102.),
+        n_grid: 5,
+        local_vol_atm: D::variable(0., 0),
+        local_vol_skew: D::zero(),
+        local_vol_smile: D::zero(),
+    };
+    let zero = solve_andreasen_huge_step(&spec, None);
+    for (c, payoff) in zero.call_prices.iter().zip([2., 1., 0., 0., 0.]) {
+        assert_eq!(c.val, payoff);
+        assert_eq!(c.d1[0], 0.);
+    }
+    // At zero the second sigma derivative is dt * K² times the payoff curvature.
+    assert_eq!(zero.call_prices[2].d2[0][0], 10_000.);
+    let small = solve_andreasen_huge_step(
+        &AndreasenHugeGridSpec {
+            local_vol_atm: D::from_f64(0.005),
+            ..spec
+        },
+        None,
+    );
+    assert_eq!(small.local_vols[2].val, 0.005);
+    assert!(small.call_prices[2].val > 0. && small.call_prices[2].val < 0.125);
+}
+
+#[test]
+fn andreasen_huge_step_respects_intrinsic_boundary_and_currency_units() {
+    let solve = |unit: f64, dt| {
+        solve_andreasen_huge_step(
+            &AndreasenHugeGridSpec {
+                forward: 100. * unit,
+                rate: 0.03,
+                dt,
+                strike_min: 60. * unit,
+                strike_max: 140. * unit,
+                n_grid: 81,
+                local_vol_atm: 0.2,
+                local_vol_skew: -0.07,
+                local_vol_smile: 0.12,
+            },
+            None,
+        )
+    };
+    let reference = solve(1., 1.);
+    for unit in [1., 1e-12, 1e-20, 1e-180, 1e180] {
+        let surface = solve(unit, 1.);
+        let calls = &surface.undiscounted_calls;
+        assert!((calls[0] / unit - 40.).abs() < 1e-12);
+        assert_eq!(calls[80], 0.);
+        for i in 1..80 {
+            // Apply the discrete Dupire operator in the original currency, dK = 1.
+            let k = 60. + i as f64;
+            let m = (k - 100.) / 100.;
+            let sigma = 0.2 - 0.07 * m + 0.06 * m * m;
+            let density = ((calls[i + 1] - calls[i]) - (calls[i] - calls[i - 1])) / unit;
+            let rhs = calls[i] / unit - 0.5 * (sigma * k).powi(2) * density;
+            assert!(
+                (rhs - (100. - k).max(0.)).abs() < 2e-11,
+                "unit={unit} k={k}"
+            );
+            assert!((surface.implied_densities[i] * unit - density).abs() < 1e-12);
+        }
+        let at_quarter = interpolate_andreasen_huge_call(&surface, 100.25 * unit);
+        let expected = 0.75 * reference.call_prices[40] + 0.25 * reference.call_prices[41];
+        assert!((at_quarter / unit - expected).abs() < 2e-12, "unit={unit}");
+    }
+    let expiry = solve(1., 0.);
+    assert_eq!(expiry.call_prices[40], 0.);
+    assert_eq!(expiry.implied_densities[40], 1.);
+}
 
 #[test]
 fn dupire_preserves_total_variance_parameter_jets() {
@@ -207,6 +287,95 @@ fn slv_pricing_uses_addressed_shocks_and_calibration_is_repeatable() {
     let calibrated = calibrate(7);
     assert_eq!(calibrated, calibrate(7));
     assert_ne!(calibrated, calibrate(8));
+}
+
+#[test]
+fn slv_uniform_calendar_grids_keep_every_calibration_shock_address() {
+    let heston = HestonParams {
+        v0: 0.04,
+        kappa: 1.5,
+        theta: 0.04,
+        sigma_v: 0.,
+        rho: 0.,
+    };
+    for steps in [52, 252, 365] {
+        let model = calibrate_slv_particle_leverage(
+            100.,
+            0.02,
+            0.01,
+            1.,
+            &heston,
+            0.,
+            |_, _| 0.2,
+            steps,
+            8,
+            3,
+            7,
+        );
+        let expected = (0..11)
+            .map(|path| {
+                let sign = if path % 2 == 0 { 1. } else { -1. };
+                let z = (0..steps)
+                    .map(|m| slv_particle_shock(7, m as u64, path / 2, 0))
+                    .sum::<f64>();
+                let st = 100. * (-0.01 + 0.2 * sign * z / (steps as f64).sqrt()).exp();
+                (st - 100.).max(0.)
+            })
+            .sum::<f64>()
+            / 11.
+            * (-0.02_f64).exp();
+        let price = price_slv_european_mc(&model, 100., 100., 0.02, 0.01, 1., 11, true, 7);
+        assert!(
+            (price - expected).abs() < 1e-12,
+            "{steps}: {price} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn slv_calibration_and_repricing_include_the_bandwidth_sensitivity() {
+    fn evaluate<T: Real>(mix: T, sigma: T) -> [T; 2] {
+        let c = T::from_f64;
+        let heston = HestonParams {
+            v0: c(0.04),
+            kappa: c(1.5),
+            theta: c(0.04),
+            sigma_v: sigma,
+            rho: c(-0.65),
+        };
+        let model = calibrate_slv_particle_leverage(
+            c(100.),
+            c(0.03),
+            c(0.01),
+            1.,
+            &heston,
+            mix,
+            |_, _| c(0.2),
+            12,
+            512,
+            13,
+            7,
+        );
+        [
+            model.leverage_at_time(0.5, c(-0.15)),
+            price_slv_european_mc(&model, c(100.), c(100.), c(0.03), c(0.01), 1., 256, true, 5),
+        ]
+    }
+    let result = evaluate(Dual::<2>::variable(0.5, 0), Dual::variable(0.3, 1));
+    let h = 1e-5;
+    for (lane, up, down) in [
+        (0, evaluate(0.5 + h, 0.3), evaluate(0.5 - h, 0.3)),
+        (1, evaluate(0.5, 0.3 + h), evaluate(0.5, 0.3 - h)),
+    ] {
+        for i in 0..2 {
+            let fd = (up[i] - down[i]) / (2. * h);
+            assert!(
+                (result[i].d[lane] - fd).abs() < 1e-7,
+                "{i} {lane}: {fd} vs {:?}",
+                result[i]
+            );
+        }
+    }
 }
 
 #[test]
@@ -1385,4 +1554,225 @@ fn models_reject_nonfinite_ad_derivative_lanes() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn slv_monte_carlo_keeps_tiny_carry_and_large_price_units() {
+    use ql_models::{CalibratedSlvModel, HestonParams, try_price_slv_european_mc};
+    let m = CalibratedSlvModel {
+        heston: HestonParams {
+            v0: 0.,
+            theta: 0.,
+            kappa: 1.,
+            sigma_v: 0.,
+            rho: 0.,
+        },
+        mixing_fraction: 0.,
+        slices: vec![],
+    };
+    let p = try_price_slv_european_mc(&m, 1e16, 1e16, 1e-18, 0., 1., 5, true, 42).unwrap();
+    assert!((p - 0.01_f64).abs() < 1e-16);
+    let m = CalibratedSlvModel {
+        heston: HestonParams {
+            v0: 0.04,
+            theta: 0.04,
+            ..m.heston
+        },
+        ..m
+    };
+    let price =
+        |s| try_price_slv_european_mc(&m, s, 0.5 * s, 0.02, 0., 1., 128, true, 42).unwrap() / s;
+    assert!((price(1e307) - price(1.)).abs() < 1e-14);
+}
+
+#[test]
+fn dupire_large_relative_slope_keeps_finite_volatility_and_derivatives() {
+    let c = Dual2::<1>::from_value;
+    let s = Dual2::variable(0.4, 0);
+    let v = dupire_local_vol_from_total_variance_derivatives(c(1e-200), c(0.04), c(0.5), s, c(0.))
+        .unwrap();
+    // In this limit the denominator is (y w_y/(2w))^2 to 199 digits.
+    let target = c(0.8e-200) / s;
+    for (x, y) in [
+        (v.val, target.val),
+        (v.d1[0], target.d1[0]),
+        (v.d2[0][0], target.d2[0][0]),
+    ] {
+        assert!((x / y - 1.).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn feldman_uniform_grid_recovers_shifted_sabr_parameters_in_cash_units() {
+    // Independent 90-digit fixtures. On the uniform mesh the row equation is
+    // OTM = T κ_h α² K^(2β) (1−2ρν y+ν² y²) Δ²C/h². The center row uses κ₀=1.
+    let center = [
+        0.122_898_581_898_431_68,
+        0.079_788_456_080_286_54,
+        0.047_898_581_898_431_686,
+    ];
+    for (beta, lo, hi, nu, rho) in [
+        (
+            0.,
+            0.174_677_180_891_737_78,
+            0.027_734_501_031_892_51,
+            0.6,
+            -0.35,
+        ),
+        (
+            0.5,
+            0.175_340_930_516_522_4,
+            0.026_903_815_590_803_865,
+            0.6,
+            -0.35,
+        ),
+        (
+            1.,
+            0.176_054_253_771_863_6,
+            0.026_131_909_858_563_85,
+            0.6,
+            -0.35,
+        ),
+        (
+            0.5,
+            0.178_749_025_834_179_73,
+            0.024_757_956_123_431_218,
+            0.15,
+            0.9995,
+        ),
+    ] {
+        let c = [lo, center[0], center[1], center[2], hi];
+        for unit in [1., 1e-200, 1e200] {
+            let fit = ql_models::feldman_analytic_sabr_calibration(
+                0.75 * unit,
+                0.25 * unit,
+                beta,
+                1.,
+                0.075 * unit,
+                c.map(|v| v * unit),
+            );
+            assert!((fit.alpha / unit.powf(1. - beta) - 0.2).abs() < 2e-14);
+            assert!(
+                (fit.nu - nu).abs() < 2e-12 && (fit.rho - rho).abs() < 2e-11,
+                "{fit:?}"
+            );
+        }
+        let cst = Dual2::<1>::from_value;
+        let scale = Dual2::variable(1., 0);
+        let fit = ql_models::feldman_analytic_sabr_calibration(
+            scale * 0.75,
+            scale * 0.25,
+            cst(beta),
+            cst(1.),
+            scale * 0.075,
+            c.map(|v| scale * v),
+        );
+        assert!((fit.alpha.d1[0] - 0.2 * (1. - beta)).abs() < 1e-13);
+        assert!((fit.alpha.d2[0][0] + 0.2 * beta * (1. - beta)).abs() < 1e-13);
+        for x in [fit.nu, fit.rho] {
+            assert!(x.d1[0].abs() < 1e-11 && x.d2[0][0].abs() < 1e-10);
+        }
+    }
+}
+
+#[test]
+fn zabr_sabr_limit_keeps_normal_and_black_quotes_under_cash_rescaling() {
+    use ql_models::{ZabrParams, try_evaluate_zabr_smile as quote};
+    for beta in [0., 0.5, 1.] {
+        let eval = |unit: f64| {
+            let p = ZabrParams {
+                alpha: 0.2 * unit.powf(1. - beta),
+                beta,
+                nu: 0.35,
+                rho: -0.35,
+                gamma: 1.,
+            };
+            quote(&p, unit, 0.95 * unit, 1.).unwrap()
+        };
+        let base = eval(1.);
+        for unit in [1e-18, 1e-200, 1e200] {
+            let v = eval(unit);
+            assert!((v.normal_vol / unit - base.normal_vol).abs() < 2e-14);
+            assert!((v.call_price / unit - base.call_price).abs() < 2e-14);
+            assert!((v.black_vol.unwrap() - base.black_vol.unwrap()).abs() < 2e-13);
+        }
+    }
+    let c = Dual2::<1>::from_value;
+    for unit in [1e-200, 1., 1e200] {
+        let x = Dual2::variable(1., 0);
+        let p = ZabrParams {
+            alpha: x * (0.2 * unit),
+            beta: c(0.),
+            nu: c(0.),
+            rho: c(0.),
+            gamma: c(1.),
+        };
+        let q = quote(&p, x * unit, x * unit, c(1.)).unwrap();
+        let sigma = q.black_vol.unwrap();
+        assert!(
+            sigma.d1[0].abs() < 2e-14 && sigma.d2[0][0].abs() < 2e-13,
+            "{sigma:?}"
+        );
+    }
+}
+
+#[test]
+fn slv_discounted_path_value_survives_extreme_rates() {
+    let model = CalibratedSlvModel {
+        heston: HestonParams {
+            v0: 0.,
+            theta: 0.,
+            kappa: 1.,
+            sigma_v: 0.,
+            rho: 0.,
+        },
+        mixing_fraction: 0.,
+        slices: vec![],
+    };
+    for (s, k, r, q, call, expected) in [
+        (1., 1., 800., 0., true, 1.),
+        (1., 1., -800., 0., true, 0.),
+        (1e-200, 1., 0., -800., true, 2.726_374_572_112_566_6e147),
+        (1., 1e-200, -800., 0., false, 2.726_374_572_112_566_6e147),
+    ] {
+        let p = ql_models::try_price_slv_european_mc(&model, s, k, r, q, 1., 5, call, 3).unwrap();
+        assert!(
+            (p - expected).abs() <= 2e-14 * expected,
+            "{p} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn double_heston_preserves_tiny_immigration_and_conditions_in_remote_wings() {
+    use ql_models::{
+        DoubleHestonKernelSlvSpec, evaluate_double_heston_cumulants_and_kernel_slv as evaluate,
+    };
+    let params = DoubleHestonKernelSlvSpec {
+        spot: 1.,
+        strike: 1e12,
+        maturity: 1.,
+        risk_free_rate: 0.,
+        dividend_yield: 0.,
+        v1_0: 0.04,
+        kappa1: 0.,
+        theta1: 0.04,
+        sigma1: 0.,
+        rho1: 0.,
+        v2_0: 0.02,
+        kappa2: 0.,
+        theta2: 0.02,
+        sigma2: 0.,
+        rho2: 0.,
+        target_dupire_local_vol: 0.2,
+    };
+    let report = evaluate(&params);
+    assert!((report.nadaraya_watson_conditional_var - 0.06).abs() < 1e-14);
+    assert!((report.slv_reconstructed_local_vol - 0.2).abs() < 1e-14);
+    let tiny = evaluate(&DoubleHestonKernelSlvSpec {
+        v1_0: 0.,
+        kappa1: 1e-18,
+        ..params
+    });
+    assert!((tiny.fast_integrated_var_mean / 2e-20 - 1.).abs() < 1e-14);
 }

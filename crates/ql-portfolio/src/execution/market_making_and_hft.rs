@@ -1,6 +1,40 @@
-//! Inventory market making, high-frequency trading competition, latency arbitrage, and liquidity supply models.
+//! Inventory market making, trading competition and latency scenarios.
+//! Fixed response coefficients in the HFT examples are local assumptions.
+//! Estimating trade-level revenue, impact or discovery would require data
+//! on signed trades and quote updates.
 
-use ql_ad::Real;
+use super::{optimal_execution::sinh_series, transient_impact_and_blocks::positive_or};
+use ql_ad::{Dual, Dual2, Real, ScaledJetCoeff, TapeScope};
+use ql_math::{
+    AdaptiveRungeKuttaConfig, MathError, adaptive_runge_kutta, brent_solve, ou_moments::log_ratio,
+};
+
+// A state grid includes index zero. Check the largest work vector before
+// recording any operations or constructing an impossible allocation.
+fn grid_len<T: Real>(last: usize, components: usize) -> Option<usize> {
+    let n = last.checked_add(1)?;
+    std::alloc::Layout::array::<T>(n.checked_mul(components)?).ok()?;
+    Some(n)
+}
+
+// Once gamma/k overflows, the omitted log(1+k/gamma) is below an
+// ulp of log(gamma/k). Form the latter without computing the ratio.
+fn wide_markup<T: Real>(gamma: T, k: T) -> Option<T> {
+    (gamma.val() > 0. && k.val() > 0. && (gamma.val() / k.val()).is_infinite())
+        .then(|| ql_math::scaled_math::log_ratio(gamma, k) / gamma)
+}
+
+fn quote_rate<T: Real>(arrival: T, k: T, offset: T) -> T {
+    if arrival.val() == 0. && !arrival.has_nonzero_derivative_lanes() {
+        return T::zero();
+    }
+    let exponent = -k * offset;
+    if arrival.val() > 0. && exponent.val().abs() > 700. {
+        (arrival.ln() + exponent).exp()
+    } else {
+        arrival * exponent.exp()
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AvellanedaStoikovMmSpec<T: Real = f64> {
@@ -23,52 +57,65 @@ pub struct AvellanedaStoikovMmReport<T: Real> {
     pub optimal_bid_ask_spread: T,
     pub bid_fill_intensity: T,
     pub ask_fill_intensity: T,
+    /// Forward Euler path with rates evaluated at the mean inventory.
     pub expected_inventory_trajectory: Vec<T>,
+    /// Fill cash relative to the contemporaneous mid, before inventory carry and risk.
     pub expected_spread_capture_pnl: T,
 }
 
+/// An unrepresentable trajectory gives an empty grid and NaN scalars.
 pub fn solve_avellaneda_stoikov_market_making<T: Real>(
     spec: &AvellanedaStoikovMmSpec<T>,
 ) -> AvellanedaStoikovMmReport<T> {
     let n = spec.num_steps.max(1);
-    let tau = spec.horizon.max_val(T::from_f64(1e-6));
+    let Some(points) = grid_len::<T>(n, 1) else {
+        let missing = T::from_f64(f64::NAN);
+        return AvellanedaStoikovMmReport {
+            reservation_price: missing,
+            optimal_bid_quote: missing,
+            optimal_ask_quote: missing,
+            optimal_bid_ask_spread: missing,
+            bid_fill_intensity: missing,
+            ask_fill_intensity: missing,
+            expected_inventory_trajectory: Vec::new(),
+            expected_spread_capture_pnl: missing,
+        };
+    };
+    let tau = spec.horizon.max_val(T::zero());
     let dt = tau / n as f64;
-    let gamma = spec.risk_aversion.max_val(T::from_f64(1e-8));
-    let kappa = spec.order_book_kappa.max_val(T::from_f64(1e-8));
-    let sig2 = spec.volatility * spec.volatility;
-
-    // Reservation (indifference) price at t = 0: r(s, q, T) = s + alpha * T - q * gamma * sigma^2 * T
-    let res_price =
-        spec.mid_price + spec.alpha_drift * tau - spec.initial_inventory * gamma * sig2 * tau;
-    let base_half_spread = (T::one() + gamma / kappa).ln() / kappa;
-    let half_spread = base_half_spread + gamma * sig2 * tau * 0.5;
-    let opt_bid = res_price - half_spread;
-    let opt_ask = res_price + half_spread;
-    let opt_spread = opt_ask - opt_bid;
-
-    let delta_bid0 = spec.mid_price - opt_bid;
-    let delta_ask0 = opt_ask - spec.mid_price;
-    let lam_bid0 = spec.base_arrival_intensity * (-kappa * delta_bid0).exp();
-    let lam_ask0 = spec.base_arrival_intensity * (-kappa * delta_ask0).exp();
+    let gamma = if spec.risk_aversion.val() >= 0. {
+        spec.risk_aversion
+    } else {
+        T::from_f64(1e-8)
+    };
+    let kappa = positive_or(spec.order_book_kappa, 1e-8);
+    let risk = gamma * spec.volatility * spec.volatility;
+    let base_half_spread =
+        wide_markup(gamma, kappa).unwrap_or_else(|| log_ratio(gamma / kappa) / kappa);
+    let quote = |q: T, rem: T| {
+        let skew = (spec.alpha_drift - q * risk) * rem;
+        let half = base_half_spread + risk * rem * 0.5;
+        (skew, half, half - skew, half + skew)
+    };
+    let intensity = |offset: T| quote_rate(spec.base_arrival_intensity, kappa, offset);
+    let (skew, half, db, da) = quote(spec.initial_inventory, tau);
+    let res_price = spec.mid_price + skew;
+    let opt_bid = res_price - half;
+    let opt_ask = res_price + half;
+    let opt_spread = half * 2.;
+    let lam_bid0 = intensity(db);
+    let lam_ask0 = intensity(da);
 
     let mut q = spec.initial_inventory;
-    let mut traj = Vec::with_capacity(n + 1);
+    let mut traj = Vec::with_capacity(points);
     traj.push(q);
     let mut pnl = T::zero();
-
     for step in 0..n {
         let rem = tau * ((n - step) as f64 / n as f64);
-        let r_t = spec.mid_price + spec.alpha_drift * rem - q * gamma * sig2 * rem;
-        let hs_t = base_half_spread + gamma * sig2 * rem * 0.5;
-        let db = (spec.mid_price - (r_t - hs_t))
-            .max_val(T::from_f64(-20.0))
-            .min_val(T::from_f64(20.0));
-        let da = ((r_t + hs_t) - spec.mid_price)
-            .max_val(T::from_f64(-20.0))
-            .min_val(T::from_f64(20.0));
-        let lb = spec.base_arrival_intensity * (-kappa * db).exp();
-        let la = spec.base_arrival_intensity * (-kappa * da).exp();
-        pnl += (lb * db + la * da + q * spec.alpha_drift - q * q * gamma * sig2 * 0.5) * dt;
+        let (_, _, db, da) = quote(q, rem);
+        let lb = intensity(db);
+        let la = intensity(da);
+        pnl += (lb * db + la * da) * dt;
         q += (lb - la) * dt;
         traj.push(q);
     }
@@ -96,6 +143,7 @@ pub struct GueantLehalleMarketMakingSpec<T: Real = f64> {
     pub intensity_decay_k: T,
     pub base_intensity_a: T,
     pub terminal_inventory_penalty: T,
+    /// Cash markout charged per fill, separate from the terminal inventory penalty.
     pub adverse_selection_zeta: T,
 }
 
@@ -107,97 +155,161 @@ pub struct GueantLehalleMarketMakingReport<T: Real = f64> {
     pub current_optimal_bid_offset: T,
     pub current_optimal_ask_offset: T,
     pub current_reservation_price_skew: T,
+    /// Large-inventory-bound approximation. Positive risk with no arrivals gives +∞.
     pub asymptotic_stationary_spread: T,
     pub logistic_rfq_optimal_bid_markup: T,
     pub logistic_rfq_optimal_ask_markup: T,
 }
 
+// Both the finite-difference and spectral solvers use the GLFT intensity
+// coefficient A (1+γ/k)^(-1-k/γ), whose zero-risk limit is A/e.
+pub(crate) fn glft_coefficients<T: Real>(gamma: T, k: T, arrival: T) -> (T, T) {
+    if let Some(markup) = wide_markup(gamma, k) {
+        let eta = ql_math::scaled_math::mul_ratio(arrival, k, gamma) * (-k * markup).exp();
+        return (markup, eta);
+    }
+    let ratio = gamma / k;
+    let u = log_ratio(ratio);
+    (u / k, arrival * (-u).exp() / (T::one() + ratio))
+}
+
+// R' = loss − feedback R², R(0) = terminal. Expand in z² near zero so
+// risk-neutral and zero-arrival limits retain both derivative orders.
+fn inventory_riccati<T: Real>(loss: T, feedback: T, terminal: T, tau: T) -> T {
+    // Take roots before multiplying when the squared rate is out of
+    // range. Work in elapsed activity for short intervals and at zero.
+    let rate = loss.val().sqrt() * feedback.val().sqrt();
+    let h = if rate * tau.val().abs() < 0.05 {
+        let z2 = (loss * tau) * (feedback * tau);
+        tau * sinh_series(z2, 1) / sinh_series(z2, 0)
+    } else {
+        let rate = if (loss.val() * feedback.val()).is_normal() {
+            (loss * feedback).sqrt()
+        } else {
+            loss.sqrt() * feedback.sqrt()
+        };
+        (rate * tau).tanh() / rate
+    };
+    (terminal + loss * h) / (T::one() + feedback * h * terminal)
+}
+
+// k(x-p) = 1+exp(1-kx). Solve w exp(w) = exp(-kp) for the
+// exponential term. Use log w when the right-hand side can overflow.
+fn logistic_markup<T: Real>(k: T, p: T) -> T {
+    let rhs = -k * p;
+    if rhs.val() > 1. {
+        let mut y = rhs.ln();
+        for _ in 0..6 {
+            let z = rhs - y;
+            y -= (y - z.ln()) / (T::one() + T::one() / z);
+        }
+        (T::one() - y) / k
+    } else {
+        let mut w = T::zero();
+        for _ in 0..7 {
+            let z = (rhs - w).exp();
+            w -= (w - z) / (T::one() + z);
+        }
+        p + (T::one() + w) / k
+    }
+}
+
+/// An unrepresentable inventory grid gives empty vectors and NaN scalars.
 pub fn solve_gueant_lehalle_bounded_market_making<T: Real>(
     s: &GueantLehalleMarketMakingSpec<T>,
 ) -> GueantLehalleMarketMakingReport<T> {
     let q = s.max_inventory_q.max(1);
-    let m = 2 * q + 1;
-    let q_sq: Vec<f64> = (0..m)
-        .map(|i| {
-            let qi = i as isize - q as isize;
-            (qi * qi) as f64
-        })
-        .collect();
-    let k_safe = s.intensity_decay_k.max_val(T::from_f64(1e-12));
-    let gam_safe = s.risk_aversion_gamma.max_val(T::from_f64(1e-12));
-    let mut v = vec![T::zero(); m];
-    for (i, vi) in v.iter_mut().enumerate() {
-        *vi = (-s.intensity_decay_k * s.terminal_inventory_penalty * q_sq[i]).exp();
-    }
-    let ratio = s.risk_aversion_gamma / k_safe;
-    let eta =
-        s.base_intensity_a * (T::one() + ratio).pow(-(T::one() + s.intensity_decay_k / gam_safe));
-    let dt = s.horizon / T::from_f64(s.num_time_steps.max(1) as f64);
+    let Some(m) = q.checked_mul(2).and_then(|last| grid_len::<T>(last, 1)) else {
+        let missing = T::from_f64(f64::NAN);
+        return GueantLehalleMarketMakingReport {
+            value_function_theta_grid: Vec::new(),
+            optimal_bid_half_spreads_by_q: Vec::new(),
+            optimal_ask_half_spreads_by_q: Vec::new(),
+            current_optimal_bid_offset: missing,
+            current_optimal_ask_offset: missing,
+            current_reservation_price_skew: missing,
+            asymptotic_stationary_spread: missing,
+            logistic_rfq_optimal_bid_markup: missing,
+            logistic_rfq_optimal_ask_markup: missing,
+        };
+    };
+    let k = positive_or(s.intensity_decay_k, 1e-12);
+    let gamma = s.risk_aversion_gamma.max_val(T::zero());
+    // Both quotes widen by ζ and each coupling intensity falls by exp(−kζ).
+    let arrival = quote_rate(s.base_intensity_a, k, s.adverse_selection_zeta);
+    let (base, eta) = glft_coefficients(gamma, k, arrival);
+    let markup = base + s.adverse_selection_zeta;
+    let steps = s.num_time_steps.max(1);
+    let dt = s.horizon / steps as f64;
     let eta_dt = eta * dt;
-    let diag_decay: Vec<T> = q_sq
-        .iter()
-        .map(|&q2| {
-            T::one()
-                + T::from_f64(0.5 * q2)
-                    * s.intensity_decay_k
-                    * s.risk_aversion_gamma
-                    * s.volatility
-                    * s.volatility
-                    * dt
-        })
+    let squared = (0..m).map(|i| (i as f64 - q as f64).powi(2));
+    let risk = gamma * s.volatility * s.volatility;
+    let diagonal: Vec<_> = squared
+        .clone()
+        .map(|q2| (k * risk * dt * (0.5 * q2)).ln_1p())
         .collect();
-    let mut old = vec![T::zero(); m];
-    for _ in 0..s.num_time_steps.max(1) {
-        old.copy_from_slice(&v);
-        for i in 0..m {
-            let mut num = old[i];
-            if i > 0 {
-                num += eta_dt * old[i - 1];
+    // Work in log values to retain large terminal penalties. At each step
+    // use a common offset for the three neighboring inventory states.
+    let mut value: Vec<_> = squared
+        .map(|q2| -k * s.terminal_inventory_penalty * q2)
+        .collect();
+    let mut next = vec![T::zero(); m];
+    let offset = if eta_dt.val() > 0. {
+        eta_dt.val().ln()
+    } else {
+        0.
+    };
+    let weight = if eta_dt.val() > 0. {
+        eta_dt / eta_dt.val()
+    } else {
+        eta_dt
+    };
+    if dt.val() != 0. || dt.has_nonzero_derivative_lanes() {
+        for _ in 0..steps {
+            for i in 0..m {
+                let mut shift = value[i].val();
+                let neighbors = i.saturating_sub(1)..=(i + 1).min(m - 1);
+                if eta_dt.val() > 0. {
+                    for j in neighbors.clone().filter(|&j| j != i) {
+                        shift = shift.max(value[j].val() + offset);
+                    }
+                }
+                let mut sum = (value[i] - shift).exp();
+                if weight.val() != 0. || weight.has_nonzero_derivative_lanes() {
+                    for j in neighbors.filter(|&j| j != i) {
+                        sum += weight * (value[j] + (offset - shift)).exp();
+                    }
+                }
+                next[i] = sum.ln() + shift - diagonal[i];
             }
-            if i + 1 < m {
-                num += eta_dt * old[i + 1];
-            }
-            v[i] = (num / diag_decay[i]).max_val(T::from_f64(1e-14));
+            std::mem::swap(&mut value, &mut next);
         }
     }
-    let theta = v.iter().map(|x| x.ln() / k_safe).collect::<Vec<_>>();
-    let base = (T::one() + ratio).ln() / gam_safe;
+    let theta = value.into_iter().map(|x| x / k).collect::<Vec<_>>();
     let mut bid = vec![T::zero(); m];
     let mut ask = vec![T::zero(); m];
     for i in 0..m {
         if i + 1 < m {
-            bid[i] = base + theta[i] - theta[i + 1] + s.adverse_selection_zeta;
+            bid[i] = markup + (theta[i] - theta[i + 1]);
         }
         if i > 0 {
-            ask[i] = base + theta[i] - theta[i - 1] + s.adverse_selection_zeta;
+            ask[i] = markup + (theta[i] - theta[i - 1]);
         }
     }
-    let idx = (s.current_inventory_q.clamp(-(q as isize), q as isize) + q as isize) as usize;
+    let current = s.current_inventory_q.clamp(-(q as isize), q as isize);
+    let idx = (current + q as isize) as usize;
     let bid_idx = bid[idx];
     let ask_idx = ask[idx];
-    let pb = T::from_f64(0.5)
-        * s.risk_aversion_gamma
-        * s.volatility
-        * s.volatility
-        * s.horizon
-        * T::from_f64((2 * s.current_inventory_q + 1) as f64);
-    let pa = T::from_f64(0.5)
-        * s.risk_aversion_gamma
-        * s.volatility
-        * s.volatility
-        * s.horizon
-        * T::from_f64((-2 * s.current_inventory_q + 1) as f64);
-    let solve = |mut x: T, p: T| {
-        for _ in 0..8 {
-            let z = (T::one() - s.intensity_decay_k * x).exp();
-            let f = s.intensity_decay_k * (x - p) - T::one() - z;
-            let fp = s.intensity_decay_k * (T::one() + z);
-            x -= f / fp;
-        }
-        x
+    let risk_cost = risk * s.horizon;
+    let stationary_risk = if risk.val() == 0. {
+        T::zero()
+    } else if eta.val() == 0. {
+        T::from_f64(f64::INFINITY)
+    } else {
+        (risk * 0.5 / (k * eta)).sqrt()
     };
-    let lb = solve(T::zero(), pb);
-    let la = solve(T::zero(), pa);
+    let lb = logistic_markup(k, risk_cost * (current as f64 + 0.5));
+    let la = logistic_markup(k, risk_cost * (0.5 - current as f64));
     GueantLehalleMarketMakingReport {
         value_function_theta_grid: theta,
         optimal_bid_half_spreads_by_q: bid,
@@ -205,8 +317,7 @@ pub fn solve_gueant_lehalle_bounded_market_making<T: Real>(
         current_optimal_bid_offset: bid_idx,
         current_optimal_ask_offset: ask_idx,
         current_reservation_price_skew: T::from_f64(0.5) * (ask_idx - bid_idx),
-        asymptotic_stationary_spread: T::from_f64(2.0) * base
-            + T::from_f64(2.0) * s.adverse_selection_zeta,
+        asymptotic_stationary_spread: markup * 2. + stationary_risk,
         logistic_rfq_optimal_bid_markup: lb,
         logistic_rfq_optimal_ask_markup: la,
     }
@@ -230,68 +341,287 @@ pub struct CarteaJaimungalPenalvaLobFillHjbReport<T: Real = f64> {
     pub optimal_limit_depths_by_q: Vec<T>,
     pub optimal_fill_intensities_by_q: Vec<T>,
     pub expected_terminal_inventory: T,
+    /// Value advantage over immediately crossing at the terminal penalty.
     pub limit_vs_market_order_pickup: T,
     pub ofi_alpha_reservation_shift: T,
 }
 
+const MIN_DEPTH: f64 = 0.0001;
+
+fn fill_quote<T: Real>(k: T, lambda: T, gain: T, binding: Option<bool>) -> (T, T) {
+    let candidate = T::one() / k - gain;
+    // At a switch the first and last RK stages need the derivative
+    // from inside the segment, independent of the last bit of the root.
+    let depth = match binding {
+        Some(true) => T::from_f64(candidate.val().max(MIN_DEPTH)),
+        Some(false) if candidate.val() < MIN_DEPTH => (candidate - candidate.val()) + MIN_DEPTH,
+        _ => candidate.max_val(T::from_f64(MIN_DEPTH)),
+    };
+    (depth, lambda * (-k * depth).exp())
+}
+
+fn fill_rhs<T: Real>(params: [T; 7], state: &[T], binding: &[bool]) -> Vec<T> {
+    let [horizon, lambda, k, phi, _, drift, cost] = params;
+    let n = state.len() / 2;
+    let mut out = vec![T::zero(); 2 * n];
+    for q in 1..n {
+        let gain = state[q - 1] - state[q] - cost;
+        let (depth, rate) = fill_quote(k, lambda, gain, binding.get(q).copied());
+        let holding = (drift - phi * q as f64) * q as f64;
+        out[q] = horizon * (holding + rate * (depth + gain));
+        // A terminal reward per remaining unit differentiates the value
+        // through the same optimal one-lot generator.
+        out[n + q] = horizon * rate * (state[n + q - 1] - state[n + q]);
+    }
+    out
+}
+
+fn fill_step<T: Real>(
+    params: [T; 7],
+    state: &[T],
+    start: f64,
+    end: f64,
+    binding: &[bool],
+) -> Result<Vec<T>, MathError> {
+    adaptive_runge_kutta(
+        |t, y| {
+            fill_rhs(
+                params,
+                y,
+                if t == start || t == end { binding } else { &[] },
+            )
+        },
+        state,
+        start,
+        end,
+        &AdaptiveRungeKuttaConfig {
+            eps: 1e-12,
+            h1: 1. / 32.,
+            ..Default::default()
+        },
+    )
+}
+
+// If d_q is the gap to the depth bound, w_q = d'_q obeys
+// w'_q = -λ_q w_q + λ_(q-1) w_(q-1). While w_(q-1) has fixed sign,
+// an integrating factor makes w_q monotone. Bracket every turning point
+// before finding the bound crossings, including short excursions.
+fn depth_crossings(
+    params: [f64; 7],
+    initial: Vec<f64>,
+    final_state: Vec<f64>,
+) -> Result<Vec<(f64, usize)>, MathError> {
+    let [_, _, k, _, _, _, cost] = params;
+    let threshold = 1. / k + cost - MIN_DEPTH;
+    let n = initial.len() / 2;
+
+    let state = |t: f64| {
+        if t == 0. {
+            Ok(initial.clone())
+        } else if t == 1. {
+            Ok(final_state.clone())
+        } else {
+            fill_step(params, &initial, 0., t, &[])
+        }
+    };
+    let crosses = |a: f64, b: f64| (a < 0. && b > 0.) || (a > 0. && b < 0.);
+    let mut turns = vec![0., 1.];
+    let mut events = Vec::new();
+    for q in 1..n {
+        let w = |t: f64| {
+            state(t).map_or(f64::NAN, |x| {
+                let f = fill_rhs(params, &x, &[]);
+                f[q] - f[q - 1]
+            })
+        };
+        let mut next = vec![0.];
+        if q > 1 {
+            for pair in turns.windows(2) {
+                let [a, b] = [pair[0], pair[1]];
+                let (left, right) = (w(a), w(b));
+                if crosses(left, right) {
+                    next.push(brent_solve(w, a, b, 1e-12, 64)?);
+                }
+            }
+        }
+        next.push(1.);
+        let gap = |t: f64| state(t).map_or(f64::NAN, |x| threshold + x[q] - x[q - 1]);
+        for pair in next.windows(2) {
+            let [a, b] = [pair[0], pair[1]];
+            if crosses(gap(a), gap(b)) {
+                events.push((brent_solve(gap, a, b, 1e-12, 64)?, q));
+            }
+        }
+        turns = next;
+    }
+    events.sort_by(|x, y| x.0.total_cmp(&y.0));
+    Ok(events)
+}
+
+fn fill_state<T: Real>(params: [T; 7], n: usize) -> Result<Vec<T>, MathError> {
+    let [horizon, lambda, k, _, penalty, _, cost] = params;
+    let mut state = vec![T::zero(); 2 * n];
+    for q in 1..n {
+        state[q] = -penalty * (q as f64).powi(2);
+        state[n + q] = T::from_f64(q as f64);
+    }
+    let mut out = fill_step(params, &state, 0., 1., &[])?;
+    let crossings = depth_crossings(
+        params.map(Real::val),
+        state.iter().map(|x| x.val()).collect(),
+        out.iter().map(|x| x.val()).collect(),
+    )?;
+    if !crossings.is_empty() {
+        let mut start = 0.;
+        let mut binding = vec![false; n];
+        for q in 1..n {
+            binding[q] =
+                1. / k.val() + cost.val() + state[q].val() - state[q - 1].val() < MIN_DEPTH;
+        }
+        for (t, q) in crossings {
+            state = fill_step(params, &state, start, t, &binding)?;
+            start = t;
+            binding[q] = !binding[q];
+            // A rate slope jump of -k λ adds the term
+            // -k λ ΔE (d gap)² / |gap'| to the inventory Hessian.
+            if !T::needs_second_order() {
+                continue;
+            }
+            let rhs = fill_rhs(params, &state, &[]);
+            let slope = (rhs[q].val() - rhs[q - 1].val()).abs();
+            if slope > 0. {
+                let gap = T::one() / k + cost + state[q] - state[q - 1];
+                let dx = gap - gap.val();
+                let rate = lambda.val() * (-k.val() * MIN_DEPTH).exp();
+                let jump =
+                    horizon.val() * k.val() * rate * (state[n + q].val() - state[n + q - 1].val())
+                        / slope;
+                state[n + q] += dx * dx * (0.5 * jump);
+            }
+        }
+        out = fill_step(params, &state, start, 1., &binding)?;
+    }
+    out[n] = out[2 * n - 1];
+    out.truncate(n + 1);
+    Ok(out)
+}
+
+// The RK stages can dwarf the report. Record just the local jets for the
+// seven scalar model inputs when the caller uses a reverse tape.
+fn fill_values<T: Real>(params: [T; 7], n: usize) -> Result<Vec<T>, MathError> {
+    if !params.iter().any(|x| x.shares_recorded_node(x)) {
+        return fill_state(params, n);
+    }
+    if T::needs_second_order() {
+        let seeded = std::array::from_fn(|i| Dual2::<7>::variable(params[i].val(), i));
+        Ok(fill_state(seeded, n)?
+            .iter()
+            .map(|v| {
+                T::lift_jet2_fn(
+                    &params,
+                    v.val,
+                    |i| ScaledJetCoeff::from_f64(v.d1[i]),
+                    |i, j| ScaledJetCoeff::from_f64(v.d2[i][j]),
+                )
+            })
+            .collect())
+    } else {
+        let seeded = std::array::from_fn(|i| Dual::<7>::variable(params[i].val(), i));
+        Ok(fill_state(seeded, n)?
+            .iter()
+            .map(|v| {
+                T::lift_jet2_fn(
+                    &params,
+                    v.val,
+                    |i| ScaledJetCoeff::from_f64(v.d[i]),
+                    |_, _| ScaledJetCoeff::ZERO,
+                )
+            })
+            .collect())
+    }
+}
+
+/// One-unit fills with optimal depth constrained to at least 0.0001.
+/// The terminal value is minus the supplied quadratic crossing cost.
+/// A failed solve returns NaN values, including depths and fill rates.
+/// An unrepresentable inventory grid also leaves the vectors empty.
 pub fn solve_cartea_jaimungal_penalva_lob_fill_hjb<T: Real>(
     s: &CarteaJaimungalPenalvaLobFillHjbSpec<T>,
 ) -> CarteaJaimungalPenalvaLobFillHjbReport<T> {
-    let n = s.initial_inventory + 1;
-    let horizon = s.horizon_seconds.max_val(T::from_f64(1e-8));
-    let dt = horizon / T::from_f64(32.0);
-    let mut vals = (0..n)
-        .map(|q| -s.terminal_liquidation_penalty_alpha * T::from_f64((q * q) as f64))
-        .collect::<Vec<_>>();
-    vals[0] = T::zero();
-    let kappa = s.fill_decay_kappa.max_val(T::from_f64(1e-8));
-    for _ in 0..32 {
-        // The recurrence at q only consumes q-1 from the previous sweep.  A
-        // reverse in-place update therefore preserves the old value at q-1
-        // and avoids allocating a full Dual vector on every time step.
-        for q in (1..n).rev() {
-            let qi = T::from_f64(q as f64);
-            let diff = vals[q - 1] - vals[q];
-            let intensity = s.base_arrival_rate_lambda
-                * (-T::one() - kappa * s.adverse_selection_cost + kappa * diff).exp();
-            let dh = s.running_inventory_penalty_phi * qi * qi
-                - s.ofi_short_term_drift * qi
-                - intensity / kappa;
-            vals[q] -= dt * dh;
+    let unavailable = |n| {
+        let missing = T::from_f64(f64::NAN);
+        CarteaJaimungalPenalvaLobFillHjbReport {
+            hjb_value_functions_by_q: vec![missing; n],
+            optimal_limit_depths_by_q: vec![missing; n],
+            optimal_fill_intensities_by_q: vec![missing; n],
+            expected_terminal_inventory: missing,
+            limit_vs_market_order_pickup: missing,
+            ofi_alpha_reservation_shift: missing,
         }
-        vals[0] = T::zero();
-    }
-    let mut depths = Vec::with_capacity(n);
-    let mut intens = Vec::with_capacity(n);
-    let smooth_max =
-        |a: T, b: T| (a + b + ((a - b) * (a - b) + T::from_f64(1e-8)).sqrt()) / T::from_f64(2.0);
-    for q in 0..n {
-        if q == 0 {
-            depths.push(T::zero());
-            intens.push(s.base_arrival_rate_lambda);
-        } else {
-            let raw_delta = T::one() / kappa + s.adverse_selection_cost + vals[q] - vals[q - 1];
-            let delta = smooth_max(raw_delta, T::from_f64(1e-4));
-            depths.push(delta);
-            intens.push(s.base_arrival_rate_lambda * (-kappa * delta).exp());
+    };
+    let Some(n) = grid_len::<T>(s.initial_inventory, 2) else {
+        return unavailable(0);
+    };
+    TapeScope::rollback_on_err(|| {
+        let k = positive_or(s.fill_decay_kappa, 1e-8);
+        let horizon = s.horizon_seconds.max_val(T::zero());
+        let cost = s.adverse_selection_cost;
+        let params = [
+            horizon,
+            s.base_arrival_rate_lambda,
+            k,
+            s.running_inventory_penalty_phi,
+            s.terminal_liquidation_penalty_alpha,
+            s.ofi_short_term_drift,
+            cost,
+        ];
+        if !s.fill_decay_kappa.all_lanes_finite()
+            || !s.horizon_seconds.all_lanes_finite()
+            || params.iter().any(|x| !x.all_lanes_finite())
+        {
+            return Err(MathError::NonFiniteEvaluation);
         }
-    }
-    let expected = T::from_f64(s.initial_inventory as f64)
-        * (-intens.last().copied().unwrap_or(T::zero()) * horizon).exp();
-    CarteaJaimungalPenalvaLobFillHjbReport {
-        hjb_value_functions_by_q: vals,
-        optimal_limit_depths_by_q: depths,
-        optimal_fill_intensities_by_q: intens,
-        expected_terminal_inventory: expected,
-        limit_vs_market_order_pickup: s.base_arrival_rate_lambda * horizon,
-        ofi_alpha_reservation_shift: s.ofi_short_term_drift - s.adverse_selection_cost,
-    }
+        let mut values = fill_values(params, n)?;
+        let expected = values.pop().ok_or(MathError::NonFiniteEvaluation)?;
+        let mut depths = vec![T::zero(); n];
+        let mut intensities = vec![T::zero(); n];
+        for q in 1..n {
+            (depths[q], intensities[q]) = fill_quote(
+                k,
+                s.base_arrival_rate_lambda,
+                values[q - 1] - values[q] - cost,
+                None,
+            );
+        }
+        let pickup = values[n - 1]
+            + s.terminal_liquidation_penalty_alpha * (s.initial_inventory as f64).powi(2);
+        let shift = s.ofi_short_term_drift * horizon - cost;
+        if values
+            .iter()
+            .chain(&depths)
+            .chain(&intensities)
+            .chain([&expected, &pickup, &shift])
+            .any(|x| !x.all_lanes_finite())
+        {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        Ok(CarteaJaimungalPenalvaLobFillHjbReport {
+            hjb_value_functions_by_q: values,
+            optimal_limit_depths_by_q: depths,
+            optimal_fill_intensities_by_q: intensities,
+            expected_terminal_inventory: expected,
+            limit_vs_market_order_pickup: pickup,
+            ofi_alpha_reservation_shift: shift,
+        })
+    })
+    .unwrap_or_else(|_| unavailable(n))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CarteaJaimungalLobMarketMakingSpec<T: Real = f64> {
     pub mid_price: T,
     pub current_inventory_q: T,
+    /// Running inventory charge φ q² per unit time, in addition to γ σ² q²/2.
     pub running_inventory_penalty_phi: T,
     pub terminal_inventory_penalty_alpha: T,
     pub risk_aversion_gamma: T,
@@ -314,35 +644,34 @@ pub struct CarteaJaimungalLobMarketMakingReport<T: Real = f64> {
     pub expected_instantaneous_spread_capture: T,
 }
 
+/// Quadratic Hamiltonian approximation (Guéant, arXiv:1605.01862 §4.1).
+/// Each side contributes (A/ek) exp(k ΔV) with V = const − θq², so
+/// θ′ = φ + γσ²/2 − (4kA/e)θ² and θ(0) = α in time to expiry.
 #[inline]
 pub fn evaluate_cartea_jaimungal_lob_market_making<T: Real>(
     spec: &CarteaJaimungalLobMarketMakingSpec<T>,
 ) -> CarteaJaimungalLobMarketMakingReport<T> {
-    let kappa = spec.lob_depth_decay_kappa.max_val(T::from_f64(1e-6));
-    let tau = spec.remaining_horizon_tau.max_val(T::from_f64(1e-6));
-    let inv_e = (-T::one()).exp();
-    let theta = T::from_f64(0.5)
-        * (spec.running_inventory_penalty_phi
-            + spec.risk_aversion_gamma * spec.asset_volatility * spec.asset_volatility)
-        * tau
-        + spec.terminal_inventory_penalty_alpha
-            / (T::one()
-                + kappa
-                    * spec.terminal_inventory_penalty_alpha
-                    * spec.order_arrival_baseline_a
-                    * inv_e
-                    * tau);
+    let kappa = positive_or(spec.lob_depth_decay_kappa, 1e-6);
+    let tau = spec.remaining_horizon_tau.max_val(T::zero());
+    let loss = spec.running_inventory_penalty_phi
+        + spec.risk_aversion_gamma * spec.asset_volatility * spec.asset_volatility * 0.5;
+    let theta = inventory_riccati(
+        loss,
+        kappa * spec.order_arrival_baseline_a * (4. / std::f64::consts::E),
+        spec.terminal_inventory_penalty_alpha,
+        tau,
+    );
     let two = T::from_f64(2.0);
     let q = spec.current_inventory_q;
-    let delta_plus = T::one() / kappa + (two * q - T::one()) * theta;
-    let delta_minus = T::one() / kappa - (two * q + T::one()) * theta;
+    let delta_plus = T::one() / kappa - (two * q - T::one()) * theta;
+    let delta_minus = T::one() / kappa + (two * q + T::one()) * theta;
     let ask_quote = spec.mid_price + delta_plus;
     let bid_quote = spec.mid_price - delta_minus;
-    let res_mid = T::from_f64(0.5) * (ask_quote + bid_quote);
     let skew = -two * q * theta;
-    let spread = ask_quote - bid_quote;
-    let lam_plus = spec.order_arrival_baseline_a * (-kappa * delta_plus).exp();
-    let lam_minus = spec.order_arrival_baseline_a * (-kappa * delta_minus).exp();
+    let res_mid = spec.mid_price + skew;
+    let spread = two * (T::one() / kappa + theta);
+    let lam_plus = quote_rate(spec.order_arrival_baseline_a, kappa, delta_plus);
+    let lam_minus = quote_rate(spec.order_arrival_baseline_a, kappa, delta_minus);
     let edge = lam_plus * delta_plus + lam_minus * delta_minus;
 
     CarteaJaimungalLobMarketMakingReport {
@@ -358,9 +687,7 @@ pub fn evaluate_cartea_jaimungal_lob_market_making<T: Real>(
     }
 }
 
-/// Input specification for the Guéant, Lehalle & Fernandez-Tapia (2012, *Mathematics and
-/// Financial Economics* 6(4); 2013, *Risk*) & Avellaneda & Stoikov (2008, *QF* 8(3))
-/// inventory-constrained optimal market-making bid/ask quote engine.
+/// Unit-lot Guéant, Lehalle & Fernandez-Tapia market-making inputs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GueantLehalleTapiaMarketMakingSpec<T: Real> {
     /// Current market-maker inventory $q \in (-Q_{\max}, Q_{\max})$ (e.g., $3.0$ lots).
@@ -390,10 +717,11 @@ pub struct GueantLehalleTapiaMarketMakingAnalytics<T: Real> {
     pub expected_instantaneous_spread_capture: T,
 }
 
-/// Evaluates the Guéant, Lehalle & Fernandez-Tapia (2012, Proposition 1–2) &
-/// Avellaneda & Stoikov (2008) optimal bid and ask half-spreads:
-/// $$\delta^b(q) = \frac{1}{\gamma}\ln\!\left(1 + \frac{\gamma}{\kappa}\right) + \frac{2q + 1}{2}\gamma\sigma^2\tau_{\text{eff}}, \qquad \delta^a(q) = \frac{1}{\gamma}\ln\!\left(1 + \frac{\gamma}{\kappa}\right) - \frac{2q - 1}{2}\gamma\sigma^2\tau_{\text{eff}},$$
-/// where $\tau_{\text{eff}} = \frac{\tau}{1 + \eta_{\text{GLFT}}\tau}$ with $\eta_{\text{GLFT}} = \sqrt{A\gamma\sigma^2 / \kappa}$ incorporates the GLFT asymptotic horizon saturation scale.
+/// Finite-horizon continuum approximation to GLFT (arXiv:1105.3115 §4).
+/// The Gaussian solution with no terminal penalty gives bid and ask offsets
+/// of log(1+γ/k)/γ + (½ ± q)R. Here R′ = γσ² − 2kη R², R(0) = 0.
+/// This recovers the Avellaneda–Stoikov short-horizon expansion and the
+/// GLFT stationary approximation. Use the spectral solver for inventory limits.
 #[inline]
 pub fn evaluate_gueant_lehalle_tapia_inventory_market_making_quotes<T: Real>(
     spec: &GueantLehalleTapiaMarketMakingSpec<T>,
@@ -406,19 +734,13 @@ pub fn evaluate_gueant_lehalle_tapia_inventory_market_making_quotes<T: Real>(
     let tau = spec.remaining_horizon_tau;
     let half = T::from_f64(0.5);
 
-    let base_markup = (T::one() + gamma / kappa).ln() / gamma;
-
-    // GLFT asymptotic characteristic relaxation rate c_glft = sqrt(0.5 * gamma * sigma^2 * A * kappa * (1 + gamma/kappa)^{-(1 + kappa/gamma)})
-    let eta_glft = (a_int * gamma * sig * sig / kappa).sqrt();
-    let tau_eff = tau / (T::one() + eta_glft * tau);
-    let inv_step = gamma * sig * sig * tau_eff;
-
+    let (base_markup, eta) = glft_coefficients(gamma, kappa, a_int);
+    let inv_step = inventory_riccati(gamma * sig * sig, kappa * eta * 2., T::zero(), tau);
     let delta_b = base_markup + (q + half) * inv_step;
     let delta_a = base_markup - (q - half) * inv_step;
-    let skew = delta_b - delta_a;
-
-    let lam_b = a_int * (-kappa * delta_b).exp();
-    let lam_a = a_int * (-kappa * delta_a).exp();
+    let skew = q * inv_step * 2.;
+    let lam_b = quote_rate(a_int, kappa, delta_b);
+    let lam_a = quote_rate(a_int, kappa, delta_a);
     let capture = lam_b * delta_b + lam_a * delta_a;
 
     GueantLehalleTapiaMarketMakingAnalytics {
@@ -476,32 +798,26 @@ pub fn evaluate_budish_cramton_shim_frequent_batch_auction_sniping<T: Real>(
     let one = T::one();
     let two = T::from_f64(2.0);
 
-    let lam_j = spec
-        .fundamental_jump_intensity_lambda_j
-        .max_val(T::from_f64(1e-4));
-    let lam_i = spec
-        .investor_arrival_intensity_lambda_i
-        .max_val(T::from_f64(1e-3));
-    let sig_j = spec.mean_jump_size_sigma_j.max_val(T::from_f64(1e-4));
+    let lam_j = spec.fundamental_jump_intensity_lambda_j.max_val(T::zero());
+    let lam_i = positive_or(spec.investor_arrival_intensity_lambda_i, 1e-3);
+    let sig_j = spec.mean_jump_size_sigma_j.max_val(T::zero());
     let n_hft = spec.competing_hft_count_n.max_val(two);
     let c_spd = spec.speed_technology_cost_c_speed.max_val(T::zero());
-    let delta_lat = spec.reaction_latency_delta.max_val(T::from_f64(1e-6));
-    let tau_b = spec
-        .batch_auction_interval_tau
-        .max_val(delta_lat * T::from_f64(1.2));
+    let delta_lat = spec.reaction_latency_delta.max_val(T::zero());
+    let tau_b = positive_or(spec.batch_auction_interval_tau, 1e-6).max_val(delta_lat);
 
-    let snipe_share = (n_hft - one) / n_hft;
+    let exposed = lam_j * ((n_hft - one) / n_hft);
     // Zero-profit market-making condition in CLOB:
     // (lam_i + lam_j * (N-1)/N) * (s_CLOB / 2) = lam_j * (N-1)/N * sig_j + c_speed
-    let s_clob = two * (lam_j * snipe_share * sig_j + c_spd) / (lam_i + lam_j * snipe_share);
+    let numerator = two * (exposed * sig_j + c_spd);
+    let s_clob = numerator / (lam_i + exposed);
 
     // In Frequent Batch Auctions, only jumps occurring in the final delta_lat / tau_b window are snipeable
     let snipe_prob_fba = delta_lat / tau_b;
-    let p_safe = one - snipe_prob_fba;
-    let eff_lam_j = lam_j * snipe_prob_fba;
-    let s_fba = two * (eff_lam_j * snipe_share * sig_j + snipe_prob_fba * c_spd)
-        / (lam_i + eff_lam_j * snipe_share);
-    let welfare_gain = s_clob - s_fba;
+    let p_safe = (tau_b - delta_lat) / tau_b;
+    let denominator = lam_i + snipe_prob_fba * exposed;
+    let s_fba = numerator * snipe_prob_fba / denominator;
+    let welfare_gain = s_clob * (lam_i / denominator) * p_safe;
 
     BudishCramtonShimFrequentBatchAuctionAnalytics {
         continuous_lob_equilibrium_spread: s_clob,
@@ -542,41 +858,54 @@ pub struct BiaisFoucaultMoinasFastTradingAnalytics<T: Real> {
     pub pigouvian_fast_trading_tax: T,
 }
 
-/// Evaluates the Biais, Foucault & Moinas (2015, *JFE* 116(2), Propositions 2–4)
-/// equilibrium vs. socially optimal investment in fast-trading technology:
-/// because institutions internalize private adverse-selection rents $A_{\text{adv}}$
-/// in addition to fundamental gains from trade $G_{\text{trade}}$, laissez-faire
-/// equilibrium yields excessive investment ($\alpha_{\text{eq}} > \alpha_{\text{opt}}$),
-/// which is corrected by a Pigouvian tax $\tau_{\text{BFM}}^* = A_{\text{adv}}(1 + \lambda_{\text{dw}}\alpha_{\text{opt}})$.
+/// Reduced-form speed choice inspired by Biais, Foucault & Moinas (2015).
+/// Logistic cost heterogeneity gives the private index (G+A−C)/σ. At fast
+/// share α, the planner removes the transfer A and charges marginal external
+/// cost λAα. The tax A(1+λα) then induces the planner's share, including
+/// the zero-rent case where both choices coincide.
 #[inline]
 pub fn evaluate_biais_foucault_moinas_equilibrium_fast_trading<T: Real>(
     spec: &BiaisFoucaultMoinasFastTradingSpec<T>,
 ) -> BiaisFoucaultMoinasFastTradingAnalytics<T> {
     let one = T::one();
-    let g_trade = spec
-        .fast_search_gains_from_trade_g
-        .max_val(T::from_f64(1e-3));
-    let a_adv = spec.adverse_selection_rent_a.max_val(T::from_f64(1e-3));
-    let c_fast = spec
-        .fast_trading_technology_cost_c
-        .max_val(T::from_f64(1e-3));
-    let sig_type = spec
-        .institutional_type_dispersion_sigma
-        .max_val(T::from_f64(0.05));
-    let lam_dw = spec
+    let gain = spec.fast_search_gains_from_trade_g.max_val(T::zero());
+    let rent = spec.adverse_selection_rent_a.max_val(T::zero());
+    let cost = spec.fast_trading_technology_cost_c.max_val(T::zero());
+    let sigma = positive_or(spec.institutional_type_dispersion_sigma, 0.05);
+    let loss = spec
         .illiquidity_deadweight_multiplier_lambda
-        .max_val(T::from_f64(0.05));
-
-    // Private net benefit of becoming fast includes adverse selection rent a_adv
-    let z_eq = (g_trade + a_adv - c_fast) / sig_type;
-    let alpha_eq = one / (one + (-z_eq).exp());
-
-    // Social planner internalizes that adverse-selection rent is a transfer + deadweight loss lam_dw * a_adv
-    let z_opt = (g_trade - lam_dw * a_adv - c_fast) / sig_type;
-    let alpha_opt = one / (one + (-z_opt).exp());
-
+        .max_val(T::zero());
+    let logistic = |z: T| {
+        if z.val() < 0. {
+            let e = z.exp();
+            e / (one + e)
+        } else {
+            one / (one + (-z).exp())
+        }
+    };
+    let alpha_eq = logistic((gain - cost + rent) / sigma);
+    let intercept = (gain - cost) / sigma;
+    let slope = loss * rent / sigma;
+    let demand = |share: T| logistic(intercept - slope * share);
+    // The residual has derivative 1 + slope p(1−p) ≥ 1 on [0,1].
+    let alpha_opt = ql_math::brent_solve_ad_analytic(
+        |share| share - demand(share),
+        |root| {
+            let p = demand(T::from_f64(root));
+            let correction = slope * p * (one - p);
+            (
+                one + correction,
+                -slope.val() * correction.val() * (1. - 2. * p.val()),
+            )
+        },
+        0.,
+        1.,
+        0.,
+        128,
+    )
+    .unwrap_or_else(|_| T::from_f64(f64::NAN));
     let overinvest = alpha_eq - alpha_opt;
-    let pigou_tax = a_adv * (one + lam_dw * (one + alpha_opt));
+    let pigou_tax = rent * (one + loss * alpha_opt);
 
     BiaisFoucaultMoinasFastTradingAnalytics {
         laissez_faire_fast_fraction_alpha_eq: alpha_eq,
@@ -620,7 +949,7 @@ pub struct MenkveldMultiVenueHftMarketMakingAnalytics<T: Real> {
     pub net_hft_market_making_profit: T,
 }
 
-/// Evaluates the Menkveld (2013, *JFM* 16(4)) decomposition of cross-venue HFT
+/// Local scenario inspired by Menkveld (2013, *JFM* 16(4)). It splits cross-venue HFT
 /// market-maker net trading revenue into **passive price-positioning revenue**
 /// $\pi_{\text{pos}}$, **entrant-venue maker rebates** $\pi_{\text{rebate}}$,
 /// and **mean-reverting inventory-holding losses** $\mathcal{L}_{\text{inv}}$:
@@ -634,24 +963,21 @@ pub fn evaluate_menkveld_multi_venue_hft_market_making<T: Real>(
     let two = T::from_f64(2.0);
     let bp_scale = T::from_f64(1e-4);
 
-    let s_half = spec.quoted_half_spread_bps.max_val(T::from_f64(0.05));
-    let vol_v = spec.passive_venue_volume_v.max_val(T::from_f64(1.0));
+    let s_half = spec.quoted_half_spread_bps.max_val(T::zero());
+    let vol_v = spec.passive_venue_volume_v.max_val(T::zero());
     let alpha = spec
         .adverse_selection_fill_fraction_alpha
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.99));
-    let reb = spec
-        .entrant_venue_maker_rebate_bps
-        .max_val(T::from_f64(0.0));
-    let inv_i = spec.rms_inventory_position_i.max_val(T::from_f64(0.1));
-    let kappa = spec
-        .inventory_mean_reversion_speed_kappa
-        .max_val(T::from_f64(0.05));
-    let sigma = spec.intraday_volatility_sigma.max_val(T::from_f64(0.001));
+        .max_val(T::zero())
+        .min_val(one);
+    let reb = spec.entrant_venue_maker_rebate_bps.max_val(T::zero());
+    let inv_i = spec.rms_inventory_position_i.max_val(T::zero());
+    let kappa = positive_or(spec.inventory_mean_reversion_speed_kappa, 0.05);
+    let sigma = spec.intraday_volatility_sigma.max_val(T::zero());
 
     let pi_pos = bp_scale * vol_v * s_half * (one - alpha);
     let pi_reb = bp_scale * vol_v * reb;
-    let loss_inv = (sigma * sigma * inv_i * inv_i) / (two * kappa);
+    let exposure = sigma * inv_i;
+    let loss_inv = exposure * exposure / (two * kappa);
     let net_pnl = pi_pos + pi_reb - loss_inv;
 
     MenkveldMultiVenueHftMarketMakingAnalytics {
@@ -710,7 +1036,7 @@ pub struct FoucaultHombertRosuNewsSpeedReport<T: Real> {
     pub order_flow_autocorrelation: T,
 }
 
-/// Evaluates the Foucault, Hombert & Roşu (2016) dynamic Kyle model comparing a
+/// Local dynamic Kyle scenario inspired by Foucault, Hombert and Roşu (2016), comparing a
 /// fast speculator who trades on advance public news announcements and private
 /// fundamental forecasts against a slow speculator benchmark.
 #[inline]
@@ -777,24 +1103,25 @@ pub struct HendershottJonesMenkveldAlgoLiquidityReport<T: Real> {
     pub at_intensity_effective_spreads_bps: [T; 4],
 }
 
-/// Evaluates the Hendershott, Jones & Menkveld (2011) algorithmic trading effective/realized spread and adverse selection model.
-///
-/// Reference: Hendershott, T., Jones, C. M. & Menkveld, A. J. (2011), *"Does Algorithmic Trading
-/// Improve Liquidity?"*, *Journal of Finance* 66(1), 1–33.
+/// Scenario with the [effective spread identity, equation 4](https://faculty.haas.berkeley.edu/hender/Algo.pdf#page=11).
+/// At zero message intensity the realized half-spread is the supplied
+/// effective half-spread less the baseline adverse-selection component.
 #[inline]
 pub fn evaluate_hendershott_jones_menkveld_algo_liquidity_spread<T: Real>(
     cfg: &HendershottJonesMenkveldAlgoLiquidityConfig<T>,
 ) -> HendershottJonesMenkveldAlgoLiquidityReport<T> {
-    let at_int = cfg.algorithmic_message_intensity.max_val(T::from_f64(0.10));
-    let s0 = cfg.baseline_effective_spread_bps.max_val(T::from_f64(2.0));
-    let pi0 = cfg.baseline_adverse_selection_bps.max_val(T::from_f64(0.5));
-    let eta = cfg.algo_quote_defense_efficiency.max_val(T::from_f64(0.05));
-    let c_inv = cfg.inventory_holding_cost_bps.max_val(T::from_f64(0.2));
+    let at_int = cfg.algorithmic_message_intensity.max_val(T::zero());
+    let s0 = cfg.baseline_effective_spread_bps.max_val(T::zero());
+    let pi0 = cfg.baseline_adverse_selection_bps.max_val(T::zero());
+    let eta = cfg.algo_quote_defense_efficiency.max_val(T::zero());
+    let c_inv = cfg.inventory_holding_cost_bps.max_val(T::zero());
+    let margin = s0 - pi0 - c_inv;
 
     let eval_at_intensity = |at_lvl: T| -> (T, T, T) {
         let adv_sel = pi0 / (T::one() + T::from_f64(0.55) * eta * at_lvl);
-        let realized = c_inv * (T::one() + T::from_f64(0.22) * (at_lvl / (T::one() + at_lvl)))
-            + T::from_f64(0.08) * s0 * (-T::from_f64(0.15) * at_lvl).exp();
+        let realized = (s0 - pi0)
+            + c_inv * 0.22 * (at_lvl / (T::one() + at_lvl))
+            + margin * (-at_lvl * 0.15).exp_m1();
         let eff_spread = adv_sel + realized;
         (eff_spread, adv_sel, realized)
     };
@@ -846,38 +1173,50 @@ pub struct BrogaardHendershottRiordanHftDiscoveryConfig<T> {
 pub struct BrogaardHendershottRiordanHftDiscoveryReport<T> {
     /// Permanent efficient-price innovation driven by HFT order flow (bps).
     pub permanent_efficient_price_innovation_bps: T,
-    /// Reduction in transitory pricing noise induced by HFT trading (bps).
+    /// Signed response to transitory pricing noise (bps).
     pub transitory_noise_dampening_bps: T,
     /// Net HFT trading revenue across aggressive and passive strategies (bps).
     pub net_hft_trading_revenue_bps: T,
-    /// HFT state-space permanent information share ratio $\in (0, 1)$.
+    /// Scenario share from squared flows and local noise floors of 1.5 and 1 bps².
     pub information_share_ratio: T,
 }
 
-/// Evaluates the Brogaard–Hendershott–Riordan (2014) HFT price discovery state-space model.
+/// Uses [buy minus sell volume](https://www.ecb.europa.eu/pub/pdf/scpwps/ecbwp1602.pdf#page=12)
+/// and [observed price minus efficient price](https://www.ecb.europa.eu/pub/pdf/scpwps/ecbwp1602.pdf#page=16).
+/// The scenario pays a signed gain on reversion and applies per-unit
+/// spread and adverse-selection amounts to absolute flow.
 #[inline(always)]
 pub fn evaluate_brogaard_hendershott_riordan_hft_price_discovery<T: Real>(
     cfg: &BrogaardHendershottRiordanHftDiscoveryConfig<T>,
 ) -> BrogaardHendershottRiordanHftDiscoveryReport<T> {
     let aggr = cfg.hft_aggressive_order_imbalance;
     let pass = cfg.hft_passive_limit_imbalance;
-    let beta_perm = cfg.permanent_information_beta_bps.max_val(T::from_f64(0.2));
+    let beta_perm = cfg.permanent_information_beta_bps.max_val(T::zero());
     let trans_err = cfg.transitory_pricing_error_bps;
-    let adv_cost = cfg
-        .adverse_selection_passive_cost_bps
-        .max_val(T::from_f64(0.1));
+    let adv_cost = cfg.adverse_selection_passive_cost_bps.max_val(T::zero());
 
     let permanent_efficient_price_innovation_bps =
         beta_perm * aggr + T::from_f64(0.35) * adv_cost * pass;
-    let transitory_noise_dampening_bps =
-        T::from_f64(0.62) * trans_err * aggr.abs() - T::from_f64(0.28) * pass * trans_err;
-    let aggr_revenue = aggr * (beta_perm * T::from_f64(0.55) + T::from_f64(0.40) * trans_err);
-    let pass_revenue = pass.abs() * (T::from_f64(1.35) * trans_err.abs() - adv_cost);
+    let transitory_noise_dampening_bps = -(aggr * 0.62 + pass * 0.28) * trans_err.abs();
+    let aggr_revenue = aggr.abs() * (beta_perm * 0.55) - aggr * (trans_err * 0.40);
+    let pass_revenue = -pass * (trans_err * 1.35) - pass.abs() * adv_cost;
     let net_hft_trading_revenue_bps = aggr_revenue + pass_revenue;
-    let perm_var = permanent_efficient_price_innovation_bps
-        * permanent_efficient_price_innovation_bps
-        + T::from_f64(1.5);
-    let trans_var = trans_err * trans_err + adv_cost * adv_cost + T::from_f64(1.0);
+    let peak = permanent_efficient_price_innovation_bps
+        .val()
+        .abs()
+        .max(trans_err.val().abs())
+        .max(adv_cost.val());
+    let scale = if peak > 0.5 * f64::MAX.sqrt() {
+        peak
+    } else {
+        1.
+    };
+    let square = |x: T| {
+        let v = x / scale;
+        v * v
+    };
+    let perm_var = square(permanent_efficient_price_innovation_bps) + 1.5 / scale / scale;
+    let trans_var = square(trans_err) + square(adv_cost) + 1. / scale / scale;
     let information_share_ratio = perm_var / (perm_var + trans_var);
 
     BrogaardHendershottRiordanHftDiscoveryReport {
@@ -922,31 +1261,28 @@ pub struct OHaraHighFrequencyToxicityMetrics<S> {
     pub institutional_sweep_slippage_bps: S,
 }
 
-/// Evaluates the O'Hara (2015) high-frequency market microstructure model.
+/// Local depth and imbalance scenario inspired by O'Hara (2015).
 #[inline(always)]
 pub fn evaluate_ohara_high_frequency_quote_to_trade_toxicity<S: Real>(
     spec: &OHaraHighFrequencyToxicitySpec<S>,
 ) -> OHaraHighFrequencyToxicityMetrics<S> {
-    let qtr = spec.quote_to_trade_ratio.max_val(S::from_f64(1.0));
+    let qtr = spec.quote_to_trade_ratio.max_val(S::zero());
     let phi_c = spec
         .sub_millisecond_cancel_fraction
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.98));
+        .max_val(S::zero())
+        .min_val(S::one());
     let vpin = spec
         .volume_clock_imbalance
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
-    let d_lat = spec
-        .cross_venue_latency_dispersion_us
-        .max_val(S::from_f64(1.0));
-    let d_disp = spec.displayed_top_depth_lots.max_val(S::from_f64(0.5));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let d_lat = spec.cross_venue_latency_dispersion_us.max_val(S::zero());
+    let d_disp = spec.displayed_top_depth_lots.max_val(S::zero());
 
     // Multi-venue latency dispersion allows HFT quotes to fade when institutional sweeps arrive
     let latency_fade = d_lat / (d_lat + S::from_f64(35.0));
     let qtr_intensity = qtr / (qtr + S::from_f64(15.0));
-    let phantom_liquidity_fade_fraction = (S::from_f64(0.55) * phi_c
-        + S::from_f64(0.45) * latency_fade * qtr_intensity)
-        .min_val(S::from_f64(0.95));
+    let phantom_liquidity_fade_fraction =
+        S::from_f64(0.55) * phi_c + S::from_f64(0.45) * latency_fade * qtr_intensity;
 
     let accessible_non_phantom_depth_lots = d_disp * (S::one() - phantom_liquidity_fade_fraction);
 
@@ -975,7 +1311,7 @@ pub fn evaluate_ohara_high_frequency_quote_to_trade_toxicity<S: Real>(
 pub struct HendershottMenkveldPricePressureSpec<S: Real> {
     /// Specialist / intermediary net inventory imbalance $I_t$ (in $ millions, e.g., `4.50`).
     pub intermediary_inventory_imbalance: S,
-    /// Intermediary risk-aversion times fundamental return variance $\gamma_{\text{int}} \sigma_v^2 > 0$ (e.g., `0.0048`).
+    /// Risk aversion times return variance in percentage points per $1m of inventory.
     pub risk_aversion_fundamental_var: S,
     /// Daily inventory mean-reversion persistence $\phi_{\text{inv}} \in (0.1, 0.98)$ (e.g., `0.72`).
     pub inventory_ar1_persistence: S,
@@ -992,7 +1328,7 @@ pub struct HendershottMenkveldPricePressureMetrics<S: Real> {
     pub expected_overnight_reversal_bps: S,
     /// Inventory half-life in trading days $\ln(2) / (-\ln \phi_{\text{inv}})$.
     pub inventory_half_life_days: S,
-    /// Liquidity supplier compensation Sharpe ratio from absorbing inventory imbalances.
+    /// Stylized compensation score. A realized Sharpe ratio would require a return series.
     pub intermediary_price_pressure_sharpe: S,
 }
 
@@ -1003,25 +1339,21 @@ pub struct HendershottMenkveldPricePressureMetrics<S: Real> {
 pub fn evaluate_hendershott_menkveld_intermediary_price_pressure<S: Real>(
     spec: &HendershottMenkveldPricePressureSpec<S>,
 ) -> HendershottMenkveldPricePressureMetrics<S> {
-    let inv = spec
-        .intermediary_inventory_imbalance
-        .max_val(S::from_f64(0.05));
-    let gam_v = spec
-        .risk_aversion_fundamental_var
-        .max_val(S::from_f64(1e-5));
+    let inv = spec.intermediary_inventory_imbalance;
+    let gam_v = spec.risk_aversion_fundamental_var.max_val(S::zero());
     let phi = spec
         .inventory_ar1_persistence
         .max_val(S::from_f64(0.05))
         .min_val(S::from_f64(0.98));
-    let r_d = spec.daily_discount_rate.max_val(S::from_f64(1e-4));
+    let r_d = spec.daily_discount_rate.max_val(S::zero());
 
-    let denom = (S::one() + r_d - phi).max_val(S::from_f64(0.01));
-    let psi_hm = gam_v / denom;
-    let pressure_bps = S::from_f64(100.0) * psi_hm * inv;
-    let reversal_bps = pressure_bps * (S::one() - phi);
-    let half_life = S::from_f64(std::f64::consts::LN_2) / (-phi.ln()).max_val(S::from_f64(1e-3));
-    let sharpe =
-        reversal_bps / (S::from_f64(100.0) * gam_v.sqrt() * (S::one() + S::from_f64(0.2) * inv));
+    let reversion = S::one() - phi;
+    let denom = reversion + r_d;
+    let pressure_bps = -gam_v / denom * inv * 100.;
+    let reversal_bps = -pressure_bps * reversion;
+    let half_life = S::from_f64(std::f64::consts::LN_2) / -phi.ln();
+    let size = inv.abs();
+    let sharpe = gam_v.sqrt() / denom * reversion * size / (S::one() + size * 0.2);
 
     HendershottMenkveldPricePressureMetrics {
         transitory_price_pressure_bps: pressure_bps,
@@ -1061,23 +1393,30 @@ pub struct HasbrouckSaarFleetingOrdersMetrics<S: Real> {
     pub net_fleeting_execution_cost_bps: S,
 }
 
-/// Evaluates the Hasbrouck & Saar (2009) microstructure model of low-latency "fleeting" orders,
-/// showing that rapid limit-order submissions and cancellations act as strategic probes searching
-/// for undisplayed liquidity inside the quoted spread rather than traditional patient market making.
+/// Competing cancellation and discovery clocks inspired by Hasbrouck and
+/// Saar (2009). The savings and waiting-cost coefficients are local assumptions.
 #[inline]
 pub fn evaluate_hasbrouck_saar_fleeting_orders_low_latency_liquidity<S: Real>(
     spec: &HasbrouckSaarFleetingOrdersSpec<S>,
 ) -> HasbrouckSaarFleetingOrdersMetrics<S> {
-    let lam_c = spec.fleeting_cancellation_rate.max_val(S::from_f64(0.10));
-    let mu_h = spec
-        .hidden_liquidity_discovery_rate
-        .max_val(S::from_f64(0.05));
-    let s_disp = spec.displayed_half_spread_bps.max_val(S::from_f64(0.50));
-    let kap_s = spec.search_urgency_cost.max_val(S::from_f64(0.01));
+    let lam_c = spec.fleeting_cancellation_rate.max_val(S::zero());
+    let mu_h = positive_or(spec.hidden_liquidity_discovery_rate, 0.05);
+    let s_disp = spec.displayed_half_spread_bps.max_val(S::zero());
+    let kap_s = spec.search_urgency_cost.max_val(S::zero());
 
-    let tot_rate = lam_c + mu_h;
-    let fleeting_sh = (lam_c / tot_rate) * (S::one() - (-S::from_f64(2.0) * tot_rate).exp());
-    let fill_prob = mu_h / tot_rate;
+    // A total hazard can overflow even though the cause probabilities
+    // are both interior. The two-second survival is then exactly zero.
+    let (fleeting_sh, fill_prob) = if (lam_c.val() + mu_h.val()).is_finite() {
+        let tot_rate = lam_c + mu_h;
+        (
+            -(lam_c / tot_rate) * (-tot_rate * 2.).exp_m1(),
+            mu_h / tot_rate,
+        )
+    } else {
+        let scale = lam_c.val().max(mu_h.val());
+        let (cancel, hidden) = (lam_c / scale, mu_h / scale);
+        (cancel / (cancel + hidden), hidden / (cancel + hidden))
+    };
     let c2f = lam_c / mu_h;
     let net_cost_bps =
         s_disp * (S::one() - S::from_f64(0.65) * fill_prob) + kap_s * c2f * S::from_f64(0.45);

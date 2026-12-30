@@ -3,21 +3,19 @@
 //! quote deltas, and exact `Dual2` second-order quote + cross-currency Hessians.
 
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+use ql_ad::{Dual, Dual2, Real, ScaledJetCoeff, TapeScope, TapeVar};
 use ql_curves::{
     DepositInstrument, DiscountCurve, DiscountedIrsMultiHelper, FraInstrument,
     GlobalBootstrapOptions, IrsSwapInstrument, MultiCurveHelper, MultiCurveJet2Evaluator,
     MultiCurveSystem, OisSwapInstrument, SingleCurveMultiAdapter, TenorBasisMultiHelper,
-    YieldTermStructure,
+    YieldTermStructure, curve_time, project_floating_coupon, swap_periods,
 };
 use ql_instruments::{DatedOvernightFutureRateHelper, OvernightFutureConvexity, SwapType};
 use ql_math::PhiloxRng;
+use ql_math::sample_moments::{AntitheticMean, OrderedSum};
 use ql_models::{AnalyticCcLgmFxOptionEngine, FxBsComponent, IrLgm1fParametrization};
-use ql_scripting::{
-    CompiledDslProgram, DslStmt, ScriptDomainError, ScriptDslProgram,
-    evaluate_compiled_dsl_path_with_df,
-};
-use ql_time::{Date, DayCounter, Frequency, Period};
+use ql_scripting::{CompiledDslProgram, ScriptDomainError, evaluate_compiled_dsl_path_with_df};
+use ql_time::{Date, DayCounter, Frequency};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -62,56 +60,8 @@ fn set_mask_bit(mask: &mut u64, idx: usize) {
     }
 }
 
-#[inline]
-fn next_coupon_end(prev: Date, end: Date, freq: Frequency) -> Date {
-    if matches!(freq, Frequency::Once) {
-        end
-    } else {
-        prev.add_period(Period::from(freq), false).min(end)
-    }
-}
-
-#[inline]
-fn curve_time(dc: &DayCounter, reference: Date, date: Date) -> f64 {
-    // Include-last day counts can accrue one day on a same-day cashflow,
-    // but no discounting elapses on the curve's reference date.
-    if date == reference {
-        0.0
-    } else {
-        dc.year_fraction(reference, date, None, None)
-    }
-}
-
 fn discount_on<T: Real>(curve: &DiscountCurve<T>, dc: &DayCounter, date: Date) -> T {
     curve.discount_factor(curve_time(dc, curve.reference_date(), date))
-}
-
-#[inline]
-fn project_floating_coupon<T: Real>(
-    proj: &DiscountCurve<T>,
-    prev: Date,
-    next: Date,
-    accrual_dc: &DayCounter,
-    curve_dc: &DayCounter,
-) -> Option<(T, f64)> {
-    let proj_ref = proj.reference_date();
-    let raw_t1 = curve_time(curve_dc, proj_ref, prev);
-    let t1 = raw_t1.max(0.0);
-    let t2 = curve_dc.year_fraction(proj_ref, next, None, None);
-    let dt_proj = t2 - t1;
-    if next <= proj_ref || !dt_proj.is_finite() || dt_proj <= 0.0 {
-        return None;
-    }
-    let tau_acc = accrual_dc.year_fraction(prev, next, None, None);
-    if !tau_acc.is_finite() || tau_acc <= 0.0 {
-        return None;
-    }
-    let fwd_amt = if raw_t1 >= 0.0 && prev >= proj_ref && accrual_dc == curve_dc {
-        proj.discount_factor(t1) / proj.discount_factor(t2) - T::one()
-    } else {
-        (proj.discount_factor(t1) / proj.discount_factor(t2) - T::one()) * (tau_acc / dt_proj)
-    };
-    Some((fwd_amt, tau_acc))
 }
 
 // ============================================================================
@@ -171,9 +121,7 @@ impl XccyBasisFloatMultiHelper {
         }
         let mut float_pv = T::zero();
         let mut annuity = T::zero();
-        let mut prev = self.start;
-        while prev < self.end {
-            let next = next_coupon_end(prev, self.end, self.frequency);
+        for (prev, next) in swap_periods(self.start, self.end, self.frequency) {
             let Some((fwd_amt, tau_acc)) =
                 project_floating_coupon(proj, prev, next, &self.accrual_dc, &self.curve_dc)
             else {
@@ -182,7 +130,6 @@ impl XccyBasisFloatMultiHelper {
             let p_disc = discount_on(disc, &self.curve_dc, next);
             float_pv += fwd_amt * p_disc;
             annuity += p_disc * tau_acc;
-            prev = next;
         }
         let p_start = discount_on(disc, &self.curve_dc, self.start);
         let p_end = discount_on(disc, &self.curve_dc, self.end);
@@ -242,9 +189,24 @@ impl MultiCurveHelper for XccyBasisFloatMultiHelper {
 // Market Snapshot & Bit-Canonical Comparison
 // ============================================================================
 
-/// Builder closure for custom [`MultiCurveHelper`] instruments parameterized by a live quote.
+/// A custom helper reports the supplied market quote unchanged through
+/// [`MultiCurveHelper::quote_value`]. Its residual and quote derivatives use those units.
 pub type CustomMultiCurveHelperBuilder =
     Arc<dyn Fn(f64) -> Result<Arc<dyn MultiCurveHelper>, String> + Send + Sync>;
+
+pub(crate) fn build_custom_helper(
+    builder: &CustomMultiCurveHelperBuilder,
+    quote: f64,
+) -> Result<Arc<dyn MultiCurveHelper>, String> {
+    if !quote.is_finite() {
+        return Err("non-finite custom market quote".into());
+    }
+    let helper = builder(quote)?;
+    if helper.quote_value() != quote {
+        return Err("custom helper must report the supplied quote in market units".into());
+    }
+    Ok(helper)
+}
 
 #[derive(Clone)]
 pub(crate) struct CustomParMetadata {
@@ -496,7 +458,8 @@ pub enum MultiCurveInstrument {
         accrual_dc: DayCounter,
         curve_dc: DayCounter,
     },
-    /// Custom helper factory identified by `tag` for cache equivalence checks.
+    /// Cache identity uses both `tag` and the builder allocation. Change the
+    /// tag or supply a new builder when captured inputs or behavior change.
     Custom {
         tag: u64,
         builder: CustomMultiCurveHelperBuilder,
@@ -607,8 +570,8 @@ impl MultiCurveInstrument {
         Self::Custom { tag, builder }
     }
 
-    /// Convenience constructor for [`MultiCurveInstrument::Custom`] with a linear quote transform
-    /// `market_quote = quote_offset + quote_scale * par_rate`.
+    /// Attach par-stress metadata `market_quote = quote_offset + quote_scale * par_rate`.
+    /// The builder receives the original market quote and handles conversion in its residual.
     pub fn custom_with_quote_transform(
         tag: u64,
         builder: CustomMultiCurveHelperBuilder,
@@ -937,7 +900,7 @@ impl MultiCurveInstrument {
                 accrual_dc.clone(),
                 curve_dc.clone(),
             ))),
-            Self::Custom { builder, .. } => builder(quote)
+            Self::Custom { builder, .. } => build_custom_helper(builder, quote)
                 .map_err(|message| MultiCurvePortfolioError::CurveCalibration { group, message }),
         }
     }
@@ -1281,8 +1244,16 @@ fn same_group_spec(
     ref_b: Date,
     b: &MultiCurveGroupSpec,
 ) -> bool {
+    same_f64_slice(&a.quotes, &b.quotes) && same_group_template(ref_a, a, ref_b, b)
+}
+
+fn same_group_template(
+    ref_a: Date,
+    a: &MultiCurveGroupSpec,
+    ref_b: Date,
+    b: &MultiCurveGroupSpec,
+) -> bool {
     a.same_effective_ref_dates(ref_a, b, ref_b)
-        && same_f64_slice(&a.quotes, &b.quotes)
         && a.instruments.len() == b.instruments.len()
         && a.instruments
             .iter()
@@ -1432,6 +1403,32 @@ impl MultiCurveMarketSnapshot {
             (Some(a), Some(b)) => same_group_spec(self.ref_date, a, other.ref_date, b),
             _ => false,
         }
+    }
+
+    // P&L pairs quotes by position. Names distinguish otherwise identical
+    // curves in different currencies, even when calibration can be reused.
+    pub(crate) fn same_quote_definitions(&self, other: &Self) -> bool {
+        self.curve_groups.len() == other.curve_groups.len()
+            && self
+                .curve_groups
+                .iter()
+                .zip(&other.curve_groups)
+                .all(|(a, b)| {
+                    a.name == b.name && same_group_template(self.ref_date, a, other.ref_date, b)
+                })
+    }
+
+    // At fixed quotes a desk can stress calibration conventions. Keep
+    // the currency groups and their valuation dates aligned.
+    pub(crate) fn same_curve_groups(&self, other: &Self) -> bool {
+        self.curve_groups.len() == other.curve_groups.len()
+            && self
+                .curve_groups
+                .iter()
+                .zip(&other.curve_groups)
+                .all(|(a, b)| {
+                    a.name == b.name && a.same_effective_ref_dates(self.ref_date, b, other.ref_date)
+                })
     }
 
     /// Allocation-free bit-canonical comparison across the entire market snapshot.
@@ -1613,7 +1610,10 @@ pub struct TradeDependencyMask {
 #[derive(Clone, Debug, PartialEq)]
 pub enum MultiCurveTrade {
     /// Single-currency OIS or multi-curve IRS projecting floating coupons on `proj_curve_idx`
-    /// and discounting on `disc_curve_idx`; converted via `fx_spots[fx_idx]` when foreign.
+    /// and discounting on `disc_curve_idx`, converted via `fx_spots[fx_idx]` when foreign.
+    /// A coupon spanning the projection reference date uses the remaining
+    /// period's projected rate on the full index accrual. This projection-only
+    /// trade has no historical fixing input.
     MultiCurveIrsSwap {
         id: usize,
         curve_group: usize,
@@ -1679,7 +1679,8 @@ pub enum MultiCurveTrade {
         is_call: bool,
     },
     /// Compiled Savine DSL structured note evaluated with smooth fuzzy AD over
-    /// multi-asset, multi-currency scenarios.
+    /// multi-asset, multi-currency scenarios. Each payment must settle at
+    /// or after its observation, including inside conditional branches.
     SavineDslNote {
         id: usize,
         compiled: CompiledDslProgram,
@@ -1687,7 +1688,8 @@ pub enum MultiCurveTrade {
         currency_curves: Vec<(usize, usize)>,
         /// `None` for domestic currency `0`; `Some(fx_idx)` for foreign currencies `c >= 1`.
         currency_fx_indices: Vec<Option<usize>>,
-        /// Optional explicit discount-rate horizon (defaults to max event/payment time).
+        /// Legacy horizon. If supplied, it must be finite and positive.
+        /// Each payment uses its own discount time.
         horizon_override: Option<f64>,
         notional: f64,
         scenario: DslScenarioSpec,
@@ -2032,35 +2034,6 @@ impl<T: Real> ActiveMarketView<'_, T> {
     }
 }
 
-fn dsl_stmt_max_discount_time(stmt: &DslStmt) -> f64 {
-    match stmt {
-        DslStmt::Assign { .. } => 0.0,
-        DslStmt::Pay { discount_time, .. }
-        | DslStmt::Autocall { discount_time, .. }
-        | DslStmt::Exercise { discount_time, .. } => *discount_time,
-        DslStmt::If {
-            then_body,
-            else_body,
-            ..
-        } => then_body
-            .iter()
-            .chain(else_body.iter())
-            .map(dsl_stmt_max_discount_time)
-            .fold(0.0_f64, f64::max),
-    }
-}
-
-fn dsl_natural_horizon(prog: &ScriptDslProgram) -> f64 {
-    let mut max_t = 0.0_f64;
-    for ev in &prog.events {
-        max_t = max_t.max(ev.time);
-        for st in &ev.statements {
-            max_t = max_t.max(dsl_stmt_max_discount_time(st));
-        }
-    }
-    max_t.max(1e-6)
-}
-
 fn eval_xccy_leg<T: Real>(
     trade_id: usize,
     leg: &XccyLegSpec,
@@ -2094,7 +2067,7 @@ fn eval_xccy_leg<T: Real>(
             }
         }
 
-        let mut prev = start;
+        let periods = swap_periods(start, end, leg.frequency);
         match leg.kind {
             XccyLegKind::Fixed { fixed_rate } => {
                 if !fixed_rate.is_finite() {
@@ -2103,14 +2076,12 @@ fn eval_xccy_leg<T: Real>(
                         message: "XCCY fixed rate must be finite".into(),
                     });
                 }
-                while prev < end {
-                    let next = next_coupon_end(prev, end, leg.frequency);
+                for (prev, next) in periods {
                     if next > ref_date {
                         let tau = leg.accrual_dc.year_fraction(prev, next, None, None);
                         pv += discount_on(disc, &leg.curve_dc, next)
                             * (leg.notional * fixed_rate * tau);
                     }
-                    prev = next;
                 }
             }
             XccyLegKind::Floating {
@@ -2124,8 +2095,7 @@ fn eval_xccy_leg<T: Real>(
                     });
                 }
                 let proj = view.curve(leg.curve_group, proj_curve_idx)?;
-                while prev < end {
-                    let next = next_coupon_end(prev, end, leg.frequency);
+                for (prev, next) in periods {
                     if next > ref_date {
                         let (fwd_amt, tau_acc) = project_floating_coupon(
                             proj,
@@ -2143,7 +2113,6 @@ fn eval_xccy_leg<T: Real>(
                         let p_disc = discount_on(disc, &leg.curve_dc, next);
                         pv += p_disc * (fwd_amt + T::from_f64(spread * tau_acc)) * leg.notional;
                     }
-                    prev = next;
                 }
             }
         }
@@ -2161,9 +2130,10 @@ fn eval_xccy_leg<T: Real>(
 fn price_trade_generic<T: Real>(
     trade: &MultiCurveTrade,
     view: &ActiveMarketView<'_, T>,
-) -> Result<T, MultiCurvePortfolioError> {
+) -> Result<(T, f64), MultiCurvePortfolioError> {
     TapeScope::rollback_on_err(|| {
         let trade_id = trade.id();
+        let mut cash_unit = 1.;
         let npv = match trade {
             MultiCurveTrade::MultiCurveIrsSwap {
                 curve_group,
@@ -2199,21 +2169,16 @@ fn price_trade_generic<T: Real>(
                 let ref_date = disc.reference_date();
 
                 let mut fixed_pv = T::zero();
-                let mut prev = *start;
-                while prev < *end {
-                    let next = next_coupon_end(prev, *end, *fixed_frequency);
+                for (prev, next) in swap_periods(*start, *end, *fixed_frequency) {
                     if next > ref_date {
                         let tau = fixed_dc.year_fraction(prev, next, None, None);
                         fixed_pv +=
                             discount_on(disc, curve_dc, next) * (*notional * *fixed_rate * tau);
                     }
-                    prev = next;
                 }
 
                 let mut float_pv = T::zero();
-                let mut f_prev = *start;
-                while f_prev < *end {
-                    let f_next = next_coupon_end(f_prev, *end, *float_frequency);
+                for (f_prev, f_next) in swap_periods(*start, *end, *float_frequency) {
                     if f_next > ref_date {
                         let (fwd_amt, _tau_flt) =
                             project_floating_coupon(proj, f_prev, f_next, float_dc, curve_dc)
@@ -2226,7 +2191,6 @@ fn price_trade_generic<T: Real>(
                         let p_disc = discount_on(disc, curve_dc, f_next);
                         float_pv += fwd_amt * p_disc * *notional;
                     }
-                    f_prev = f_next;
                 }
 
                 let native = match swap_type {
@@ -2298,10 +2262,17 @@ fn price_trade_generic<T: Real>(
                     });
                 }
                 let fx = view.input(DirectFactor::FxSpot(*fx_index))?;
+                // Keep extreme gross leg amounts out of the pillar risk until
+                // the pullback. Equal discount factors can still have distinct risk.
+                cash_unit = crate::allocation::extreme_unit(foreign_notional.max(1.));
+                let n = ScaledJetCoeff::from_f64(*foreign_notional / cash_unit);
                 let p_dom = discount_on(dom_disc, curve_dc, *maturity_date);
-                let p_for = discount_on(for_disc, curve_dc, *maturity_date);
-                let pv_long =
-                    fx * p_for * *foreign_notional - p_dom * (*foreign_notional * *strike_rate);
+                let pv_long = if std::ptr::eq(dom_disc, for_disc) {
+                    T::sum_products(&[(n, [fx - *strike_rate, p_dom])])
+                } else {
+                    let p_for = discount_on(for_disc, curve_dc, *maturity_date);
+                    T::sum_products(&[(n, [fx, p_for]), (-n, [T::from_f64(*strike_rate), p_dom])])
+                };
                 if *long_foreign { pv_long } else { -pv_long }
             }
             MultiCurveTrade::CcLgmFxOption {
@@ -2399,6 +2370,14 @@ fn price_trade_generic<T: Real>(
                         trade_id,
                         message: format!("invalid SavineDslNote program structure: {e}"),
                     })?;
+                for event in &compiled.program.events {
+                    event.validate_payment_times().map_err(|e| {
+                        MultiCurvePortfolioError::InvalidTrade {
+                            trade_id,
+                            message: format!("invalid SavineDslNote settlement: {e}"),
+                        }
+                    })?;
+                }
                 if num_ccy < required_ccy || compiled.num_assets < required_assets {
                     return Err(MultiCurvePortfolioError::InvalidTrade {
                         trade_id,
@@ -2425,16 +2404,12 @@ fn price_trade_generic<T: Real>(
                         message: "foreign currencies (c >= 1) must specify Some(fx_idx)".into(),
                     });
                 }
-                let _horizon = match *horizon_override {
-                    Some(h) if h.is_finite() && h > 0.0 => h,
-                    Some(_) => {
-                        return Err(MultiCurvePortfolioError::InvalidTrade {
-                            trade_id,
-                            message: "horizon_override must be finite and strictly positive".into(),
-                        });
-                    }
-                    None => dsl_natural_horizon(&compiled.program),
-                };
+                if horizon_override.is_some_and(|h| !h.is_finite() || h <= 0.) {
+                    return Err(MultiCurvePortfolioError::InvalidTrade {
+                        trade_id,
+                        message: "horizon_override must be finite and strictly positive".into(),
+                    });
+                }
 
                 let mut disc_curves = Vec::with_capacity(num_ccy);
                 let mut fx_vec = Vec::with_capacity(num_ccy);
@@ -2560,7 +2535,7 @@ fn price_trade_generic<T: Real>(
                         let mut neg_path = vec![T::zero(); slots];
                         let mut cur_pos = vec![T::zero(); num_assets];
                         let mut cur_neg = vec![T::zero(); num_assets];
-                        let mut sum = T::zero();
+                        let mut mean = AntitheticMean::new(true);
 
                         for p in 0..*n_paths {
                             cur_pos.copy_from_slice(&spots0);
@@ -2580,9 +2555,14 @@ fn price_trade_generic<T: Real>(
                             }
                             let v_pos = evaluate(&pos_path, "path")?;
                             let v_neg = evaluate(&neg_path, "path")?;
-                            sum += (v_pos + v_neg) * half;
+                            mean.push(v_pos);
+                            mean.push(v_neg);
                         }
-                        sum / T::from_f64(*n_paths as f64)
+                        mean.finish()
+                            .map_err(|e| MultiCurvePortfolioError::Valuation {
+                                trade_id,
+                                message: e.to_string(),
+                            })?
                     }
                     DslScenarioSpec::DeterministicScenarios {
                         eq_indices,
@@ -2634,7 +2614,7 @@ fn price_trade_generic<T: Real>(
                 message: "non-finite trade NPV or derivative".into(),
             });
         }
-        Ok(npv)
+        Ok((npv, cash_unit))
     })
 }
 
@@ -2745,6 +2725,10 @@ impl MultiCurvePortfolioDag {
         self.trade_cache.len()
     }
 
+    pub(crate) fn cached_trade_npv(&self, id: usize) -> Option<f64> {
+        self.trade_cache.get(&id).map(|entry| entry.result.npv)
+    }
+
     pub fn cached_trade_valuation(&self, id: usize) -> Option<MultiCurveTradeValuation> {
         let result = &self.trade_cache.get(&id)?.result;
         Some(MultiCurveTradeValuation {
@@ -2753,6 +2737,28 @@ impl MultiCurvePortfolioDag {
             mask: result.active.dependency_mask(self.market.as_ref()?),
             has_hessian: result.local_quote_hessian.is_some(),
         })
+    }
+
+    /// Expand a compact trade result in the current portfolio's factor order.
+    pub(crate) fn cached_quote_risk(
+        &self,
+        id: usize,
+        layout: &RiskFactorLayout,
+    ) -> Result<(f64, Vec<f64>, DMatrix<f64>), MultiCurvePortfolioError> {
+        let missing = MultiCurvePortfolioError::CacheUnavailable;
+        let result = &self.trade_cache.get(&id).ok_or(missing.clone())?.result;
+        let hessian = result.local_quote_hessian.as_ref().ok_or(missing)?;
+        let mut map = Vec::new();
+        build_local_to_global_map(&result.active, &result.group_quote_lens, layout, &mut map)?;
+        let mut deltas = vec![0.; layout.total_factors];
+        let mut gamma = DMatrix::zeros(layout.total_factors, layout.total_factors);
+        for (i, &row) in map.iter().enumerate() {
+            deltas[row] = result.local_quote_deltas[i];
+            for (j, &col) in map.iter().enumerate() {
+                gamma[(row, col)] = hessian[(i, j)];
+            }
+        }
+        Ok((result.npv, deltas, gamma))
     }
 
     /// Clear cached trade valuations while preserving calibrated curve groups.
@@ -2872,13 +2878,13 @@ impl MultiCurvePortfolioDag {
 
         let layout = snapshot.risk_factor_layout();
         let total_factors = layout.total_factors;
-        let mut total_npv = 0.0_f64;
-        let mut quote_deltas = vec![0.0_f64; total_factors];
-        let mut quote_hessian = if with_hessian {
-            DMatrix::<f64>::zeros(total_factors, total_factors)
-        } else {
-            DMatrix::<f64>::zeros(0, 0)
-        };
+        let mut total_npv = OrderedSum::default();
+        let mut quote_deltas = vec![OrderedSum::default(); total_factors];
+        // Local Hessians are already symmetric. Accumulate each pair once,
+        // keeping the round-off residual until opposing trades have netted.
+        let dim = if with_hessian { total_factors } else { 0 };
+        let triangle = |n: usize| n * (n + 1) / 2;
+        let mut gamma = vec![OrderedSum::default(); triangle(dim)];
         let mut global_map_buf = Vec::new();
 
         for trade in trades {
@@ -2888,13 +2894,12 @@ impl MultiCurvePortfolioDag {
                 .or_else(|| self.trade_cache.get(&id))
                 .ok_or(MultiCurvePortfolioError::CacheUnavailable)?
                 .result;
-            let next_npv = total_npv + res.npv;
-            if !next_npv.is_finite() {
+            total_npv.add(res.npv);
+            if !total_npv.value().is_finite() {
                 return Err(MultiCurvePortfolioError::Numerical(
                     "aggregated portfolio NPV is non-finite".into(),
                 ));
             }
-            total_npv = next_npv;
 
             build_local_to_global_map(
                 &res.active,
@@ -2906,13 +2911,12 @@ impl MultiCurvePortfolioDag {
                 return Err(MultiCurvePortfolioError::CacheUnavailable);
             }
             for (l_idx, &g_idx) in global_map_buf.iter().enumerate() {
-                let next_d = quote_deltas[g_idx] + res.local_quote_deltas[l_idx];
-                if !next_d.is_finite() {
+                quote_deltas[g_idx].add(res.local_quote_deltas[l_idx]);
+                if !quote_deltas[g_idx].value().is_finite() {
                     return Err(MultiCurvePortfolioError::Numerical(format!(
                         "aggregated delta for factor {g_idx} is non-finite"
                     )));
                 }
-                quote_deltas[g_idx] = next_d;
             }
             if with_hessian {
                 let local_h = res
@@ -2925,38 +2929,51 @@ impl MultiCurvePortfolioDag {
                 }
                 for li in 0..d_loc {
                     let gi = global_map_buf[li];
-                    for lj in 0..d_loc {
-                        let gj = global_map_buf[lj];
-                        let next_h = quote_hessian[(gi, gj)] + local_h[(li, lj)];
-                        if !next_h.is_finite() {
+                    for (lj, &gj) in global_map_buf.iter().enumerate().skip(li) {
+                        let sum = &mut gamma[triangle(gj) + gi];
+                        sum.add(local_h[(li, lj)]);
+                        if !sum.value().is_finite() {
                             return Err(MultiCurvePortfolioError::Numerical(format!(
                                 "aggregated Hessian entry ({gi}, {gj}) is non-finite"
                             )));
                         }
-                        quote_hessian[(gi, gj)] = next_h;
                     }
                 }
             }
         }
 
-        // Only commit after every aggregate has passed the finite-value checks.
+        // Only commit after every aggregate and counter update has passed.
+        let groups_rebuilt = dirty_groups.len();
+        let trades_recomputed = updates.len();
+        let total_curve_groups_rebuilt = self
+            .total_curve_groups_rebuilt
+            .checked_add(groups_rebuilt)
+            .ok_or_else(|| {
+                MultiCurvePortfolioError::Numerical("curve group rebuild count".into())
+            })?;
+        let total_trades_recomputed = self
+            .total_trades_recomputed
+            .checked_add(trades_recomputed)
+            .ok_or_else(|| {
+                MultiCurvePortfolioError::Numerical("trade recomputation count".into())
+            })?;
         if !same_snapshot {
             self.market = Some(snapshot.clone());
             self.cached_groups = active_groups;
         }
-        let groups_rebuilt = dirty_groups.len();
-        let trades_recomputed = updates.len();
         self.trade_cache.retain(|id, _| seen_ids.contains(id));
         self.trade_cache.extend(updates);
         self.last_curve_groups_rebuilt = groups_rebuilt;
         self.last_trades_recomputed = trades_recomputed;
-        self.total_curve_groups_rebuilt += groups_rebuilt;
-        self.total_trades_recomputed += trades_recomputed;
+        self.total_curve_groups_rebuilt = total_curve_groups_rebuilt;
+        self.total_trades_recomputed = total_trades_recomputed;
 
         Ok(MultiCurvePortfolioHessianSummary {
-            total_npv,
-            quote_deltas,
-            quote_hessian,
+            total_npv: total_npv.value(),
+            quote_deltas: quote_deltas.iter().map(OrderedSum::value).collect(),
+            quote_hessian: DMatrix::from_fn(dim, dim, |i, j| {
+                gamma[triangle(i.max(j)) + i.min(j)].value()
+            }),
             layout,
             last_curve_groups_rebuilt: groups_rebuilt,
             last_trades_recomputed: trades_recomputed,
@@ -3035,7 +3052,7 @@ fn evaluate_trade_sensitivities(
     let local_quote_dim = n_curve_quotes + n_direct_vars;
 
     // The guard restores the caller's tape on every exit.
-    let (value, raw_grad, raw_hess_opt) = {
+    let (value, raw_grad, raw_hess_opt, cash_unit) = {
         let _scope = if with_hessian {
             TapeScope::guard_with_hessian_capacity(total_tape_vars)
         } else {
@@ -3070,18 +3087,19 @@ fn evaluate_trade_sensitivities(
             trade_id,
             snapshot,
         };
-        let out = price_trade_generic(trade, &view)?;
+        let (out, cash_unit) = price_trade_generic(trade, &view)?;
         if with_hessian {
             let (value, grad, hess) =
                 TapeScope::with_active(|t| t.value_grad_and_hessian(&out, &vars));
-            (value, grad, Some(hess))
+            (value, grad, Some(hess), cash_unit)
         } else {
             let adj = TapeScope::gradient_from(out);
             let grad = vars.iter().map(|&v| adj.gradient(v)).collect();
-            (out.val, grad, None)
+            (out.val, grad, None, cash_unit)
         }
     };
 
+    let value = value * cash_unit;
     if !value.is_finite() || raw_grad.iter().any(|x| !x.is_finite()) {
         return Err(MultiCurvePortfolioError::Valuation {
             trade_id,
@@ -3108,6 +3126,17 @@ fn evaluate_trade_sensitivities(
         }
     }
     local_quote_deltas[n_curve_quotes..].copy_from_slice(&raw_grad[n_curve_vars..]);
+    if cash_unit != 1. {
+        for delta in &mut local_quote_deltas {
+            *delta *= cash_unit;
+            if !delta.is_finite() {
+                return Err(MultiCurvePortfolioError::Valuation {
+                    trade_id,
+                    message: "non-finite scaled quote delta".into(),
+                });
+            }
+        }
+    }
 
     let local_quote_hessian = if let Some(raw_hess) = raw_hess_opt {
         if raw_hess
@@ -3181,10 +3210,13 @@ fn evaluate_trade_sensitivities(
 
         for i in 0..local_quote_dim {
             for j in (i + 1)..local_quote_dim {
-                let sym = 0.5 * (h_local[(i, j)] + h_local[(j, i)]);
+                let sym = h_local[(i, j)].midpoint(h_local[(j, i)]);
                 h_local[(i, j)] = sym;
                 h_local[(j, i)] = sym;
             }
+        }
+        if cash_unit != 1. {
+            h_local *= cash_unit;
         }
         if h_local.iter().any(|x| !x.is_finite()) {
             return Err(MultiCurvePortfolioError::Valuation {
@@ -3227,4 +3259,73 @@ fn evaluate_compiled_dsl_path_with_curves<T: Real>(
         Ok(df)
     })?;
     Ok(res.domestic_total)
+}
+
+#[test]
+fn lifetime_counter_overflow_leaves_calibration_and_marks_intact() {
+    let start = Date::from_ymd(2026, 2, 2).unwrap();
+    let end = start.add_days(365);
+    let group = MultiCurveGroupSpec::new("discount", 1).with_instrument(
+        MultiCurveInstrument::Deposit {
+            curve_idx: 0,
+            start,
+            end,
+            day_counter: DayCounter::Act365Fixed,
+        },
+        0.04,
+    );
+    let market = MultiCurveMarketSnapshot {
+        ref_date: start,
+        curve_groups: vec![group],
+        fx_spots: vec![1.2],
+        ir_lgm_alphas: vec![],
+        ir_lgm_reversions: vec![],
+        fx_vols: vec![],
+        correlations: vec![],
+        eq_spots: vec![],
+        eq_vols: vec![],
+    };
+    let trades = [MultiCurveTrade::FxForward {
+        id: 1,
+        dom_curve_group: 0,
+        dom_disc_curve_idx: 0,
+        for_curve_group: 0,
+        for_disc_curve_idx: 0,
+        fx_index: 0,
+        foreign_notional: 100.,
+        strike_rate: 1.1,
+        maturity_date: end,
+        curve_dc: DayCounter::Act365Fixed,
+        long_foreign: true,
+    }];
+    let mut bumped = market.clone();
+    bumped.curve_groups[0].quotes[0] += 0.01;
+    for (groups, marks) in [(usize::MAX, 1), (1, usize::MAX)] {
+        let mut dag = MultiCurvePortfolioDag::new();
+        let original = dag.evaluate_portfolio(&trades, &market).unwrap();
+        let curve = Arc::clone(&dag.cached_groups[0]);
+        dag.total_curve_groups_rebuilt = groups;
+        dag.total_trades_recomputed = marks;
+        assert!(matches!(
+            dag.evaluate_portfolio(&trades, &bumped),
+            Err(MultiCurvePortfolioError::Numerical(_))
+        ));
+        assert!(Arc::ptr_eq(&dag.cached_groups[0], &curve));
+        assert_eq!(dag.cached_trade_npv(1), Some(original.total_npv));
+        let cached = dag.evaluate_portfolio(&trades, &market).unwrap();
+        assert_eq!(
+            (
+                cached.last_curve_groups_rebuilt,
+                cached.last_trades_recomputed
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            (
+                cached.total_curve_groups_rebuilt,
+                cached.total_trades_recomputed
+            ),
+            (groups, marks)
+        );
+    }
 }

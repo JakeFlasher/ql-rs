@@ -98,6 +98,7 @@ fn cross_asset_xva_workstation_evaluates_all_scenarios_and_caches_dag() {
         ScenarioKind::EquityCrashMinus15Pct,
         ScenarioKind::CreditWideningPlus100Bp,
         ScenarioKind::StagflationPlus150Bp,
+        ScenarioKind::CurveInversion,
     ];
 
     let mut snapshots = Vec::with_capacity(scenarios.len());
@@ -395,4 +396,111 @@ fn uncollateralized_csa_and_malformed_market_guards() {
     for (a, b) in snap_deflated.gross_epe().iter().zip(snap.gross_epe()) {
         assert!((a - b).abs() <= 1e-12 * (1.0 + b.abs()));
     }
+}
+
+#[test]
+fn quote_order_tracks_market_instruments_on_both_hessian_axes() {
+    let mut ws = CrossAssetXvaWorkstation::new()
+        .with_cube_config(CamAmcCubeConfig::default().with_paths(32, 16));
+    let base = ws.evaluate().unwrap();
+    let mut reordered = ws.scenario_market();
+    let mut order: Vec<_> = (0..base.gradient().len()).collect();
+    for (group, a, b) in [(0, 0, 1), (0, 1, 2), (1, 1, 4)] {
+        let g = &mut reordered.curve_groups[group];
+        g.instruments.swap(a, b);
+        g.quotes.swap(a, b);
+        let offset = base.layout().group_quote_offsets[group];
+        order.swap(offset + a, offset + b);
+    }
+    let snap = ws.evaluate_market(&reordered).unwrap();
+    assert!((snap.value() - base.value()).abs() < 1e-8);
+    for (i, &oi) in order.iter().enumerate() {
+        assert_eq!(snap.factor_labels()[i], base.factor_labels()[oi]);
+        assert!((snap.gradient()[i] - base.gradient()[oi]).abs() < 1e-7);
+        for (j, &oj) in order.iter().enumerate() {
+            assert!((snap.hessian()[i][j] - base.hessian()[oi][oj]).abs() < 1e-6);
+        }
+    }
+    assert_eq!(ws.snapshot(), Some(&base));
+    assert_eq!(ws.evaluate().unwrap().portfolio_jet(), base.portfolio_jet());
+}
+
+#[test]
+fn quote_scales_and_cam_all_in_follow_their_own_market_and_book() {
+    let mut ws = CrossAssetXvaWorkstation::new()
+        .with_cube_config(CamAmcCubeConfig::default().with_paths(32, 16));
+    let mut market = ws.scenario_market();
+    market.fx_spots[0] = 1.24;
+    let quote = ws.evaluate_market(&market).unwrap();
+    let fx = quote.layout().fx_spot_index(0);
+    assert_eq!(quote.factor_scales()[fx], market.fx_spots[0] * 0.01);
+    let bump = market.fx_spots[0] * 0.01;
+    let pv = |sign: f64| {
+        MultiCurvePortfolioDag::new()
+            .evaluate_portfolio(ws.trades(), &bump_factor(&market, fx, sign * bump * 1e-4))
+            .unwrap()
+            .total_npv
+    };
+    let d1 = (pv(1.) - pv(-1.)) / (2e-4);
+    assert!((quote.gradient()[fx] * quote.factor_scales()[fx] - d1).abs() < 1e-5);
+    assert_eq!(quote.all_in_value(), quote.value() - quote.total_xva());
+    let cam = quote.cam_t0_netting_set_value() - quote.numeraire_xva().total_xva;
+    assert!(
+        quote
+            .render_frame(true)
+            .lines()
+            .any(|line| line.contains("CAM All-In") && line.contains(&format!("{cam:.2}")))
+    );
+    market.eq_spots[0] *= 0.83;
+    let other = ws.evaluate_market(&market).unwrap();
+    assert_ne!(other.value(), quote.value());
+    assert_eq!(
+        other.cam_t0_netting_set_value(),
+        quote.cam_t0_netting_set_value()
+    );
+    assert_eq!(other.numeraire_xva(), quote.numeraire_xva());
+}
+
+#[test]
+fn quotes_after_failed_layout_and_joint_changes_match_uncached_repricing() {
+    let make = || {
+        CrossAssetXvaWorkstation::new()
+            .with_cube_config(CamAmcCubeConfig::default().with_paths(32, 16))
+    };
+    let mut ws = make();
+    let base = ws.evaluate().unwrap();
+    let mut market = ws.scenario_market();
+    let mut bad = market.clone();
+    bad.curve_groups[0].quotes[0] += 0.003;
+    bad.eq_spots.push(50.0);
+    bad.eq_vols.push(0.1);
+    assert!(ws.evaluate_market(&bad).is_err());
+    let restored = ws.evaluate().unwrap();
+    assert_eq!(
+        (
+            restored.dag_curve_groups_rebuilt(),
+            restored.dag_trades_recomputed()
+        ),
+        (0, 0)
+    );
+    assert_eq!(restored.portfolio_jet(), base.portfolio_jet());
+    market.ir_lgm_reversions[0] += 0.017;
+    let single = ws.evaluate_market(&market).unwrap();
+    assert_ne!(single.value(), base.value());
+    assert_ne!(
+        single.cam_t0_netting_set_value(),
+        base.cam_t0_netting_set_value()
+    );
+    market.curve_groups[1].quotes[4] -= 0.0007;
+    market.fx_vols[0] *= 1.1;
+    market.eq_vols[0] *= 1.05;
+    let actual = ws.evaluate_market(&market).unwrap();
+    let fresh = make().evaluate_market(&market).unwrap();
+    assert_eq!(actual.portfolio_jet(), fresh.portfolio_jet());
+    assert_eq!(
+        actual.cam_t0_netting_set_value(),
+        fresh.cam_t0_netting_set_value()
+    );
+    assert_eq!(actual.bilateral_xva(), fresh.bilateral_xva());
+    assert_eq!(actual.numeraire_xva(), fresh.numeraire_xva());
 }

@@ -23,7 +23,20 @@ pub fn positive_smooth_min(x: f64, y: f64, q: f64) -> Result<f64, GlobalEssviMot
             "positive smooth minimum requires x,y,q > 0",
         ));
     }
-    let m = smooth_min(x, y, q);
+    // At small orders a tiny ratio can still have a material q-th power.
+    // Keep the scale in the exponent if the multiplier alone underflows.
+    let m = if q < 1. {
+        let lo = x.min(y);
+        let log_ratio = ql_math::scaled_math::log_ratio(lo, x.max(y));
+        let adjustment = -(q * log_ratio).exp().ln_1p() / q;
+        if adjustment < f64::MIN_POSITIVE.ln() {
+            (lo.ln() + adjustment).exp()
+        } else {
+            lo * adjustment.exp()
+        }
+    } else {
+        smooth_min(x, y, q)
+    };
     if m > 0.0 {
         Ok(m)
     } else {
@@ -168,7 +181,8 @@ fn project_levels<T: Real>(
             if i > 0 {
                 let prev = &slices[i - 1];
                 lo = prev.psi * factors[i];
-                hi = hi.min_val(prev.psi * (slices[i].theta / prev.theta) * (1.0 - PAD));
+                let cap = ql_math::scaled_math::mul_ratio(prev.psi, slices[i].theta, prev.theta);
+                hi = hi.min_val(cap * (1.0 - PAD));
             }
             slices[i].psi = slices[i].psi.max_val(lo).min_val(hi);
         }
@@ -201,7 +215,19 @@ fn project_levels<T: Real>(
 
 fn butterfly_caps<T: Real>(s: &EssviSlice<T>) -> (T, T) {
     let d = T::one() + s.rho.abs();
-    (T::from_f64(4.0) / d, (s.theta / d).sqrt() * 2.0)
+    let root = if s.theta.val() < 2. * f64::MIN_POSITIVE {
+        s.theta.sqrt() / d.sqrt()
+    } else {
+        (s.theta / d).sqrt()
+    };
+    (T::from_f64(4.0) / d, root * 2.)
+}
+
+// Gatheral–Jacquier Theorem 4.2 for supplied marginals. The curvature
+// bound is inclusive, with rounding measured relative to the ATM variance.
+pub(crate) fn essvi_within_caps(theta: f64, rho: f64, psi: f64) -> bool {
+    let d = 1. + rho.abs();
+    psi * d < 4. && (psi / theta.sqrt()).powi(2) * d <= 4. * (1. + 4. * f64::EPSILON)
 }
 
 // Both wing slopes and ATM variance must increase while φ = ψ/θ decreases.
@@ -214,15 +240,51 @@ fn calendar_slack<T: Real>(a: &EssviSlice<T>, b: &EssviSlice<T>) -> T {
 
 #[inline]
 fn essvi_total_variance<T: Real>(s: &EssviSlice<T>, k: T) -> T {
-    // Scale before squaring and rationalize the sum in the cancelling wing.
-    let x = s.psi * k;
-    let scale = s.theta.max_val(x.abs());
-    let z = x / scale;
-    let a = s.theta / scale + s.rho * z;
-    let b2 = z * z * (T::one() - s.rho) * (T::one() + s.rho);
-    let r = (a * a + b2).sqrt();
-    let sum = if a.val() >= 0.0 { a + r } else { b2 / (r - a) };
-    scale * (sum * 0.5)
+    if k.val() == 0. && s.theta.val() > 0. && !T::has_nested_derivatives() {
+        // The quadratic coefficient's sensitivities first enter at third
+        // order. Evaluating it directly keeps w(0) exactly linear in θ.
+        let (p, r) = (s.psi.val(), s.rho.val());
+        let c = (p / s.theta.val()) * p * (1. - r) * (1. + r) * 0.25;
+        return s.theta + k * (s.rho * s.psi + k * c);
+    }
+    essvi_geometry(s.theta, s.rho, s.psi, k).0
+}
+
+fn essvi_geometry<T: Real>(theta: T, rho: T, psi: T, k: T) -> (T, T, T, f64) {
+    // Scale only where ψk or a+r could overflow. Normalizing tiny θ to
+    // one before differentiating would square its reciprocal in the Hessian.
+    let large = theta.val().max((psi.val() * k.val()).abs()) > f64::MAX / 4.;
+    let scale = if large { 0.25 } else { 1. };
+    let x = psi * (k * scale);
+    let a = theta * scale + rho * x;
+    let b = x * ((T::one() - rho) * (T::one() + rho)).sqrt();
+    let r = ql_math::scaled_math::hypot(a, b);
+    // Rationalize only the cancelling wing. At the money dividing by
+    // r+a would introduce unnecessary mixed derivatives of 1/θ.
+    let w = if a.val() >= 0. {
+        (a + r) * 0.5
+    } else {
+        b * (b / (r - a)) * 0.5
+    };
+    (w / scale, x, r, scale)
+}
+
+/// Total variance, log-strike slope and Gatheral–Jacquier density factor.
+pub(crate) fn essvi_density_terms<T: Real>(theta: T, rho: T, psi: T, k: T) -> (T, T, T) {
+    let (w, x, r, scale) = essvi_geometry(theta, rho, psi, k);
+    let t = theta * scale;
+    let d = (T::one() - rho) * (T::one() + rho);
+    let u = (x + rho * t) / r;
+    // When ρ and u nearly cancel, use (u² - ρ²) / (u - ρ).
+    let slope = if rho.val() * u.val() < 0. {
+        d * (x / r) * (u + rho * (t / r)) / (u - rho)
+    } else {
+        rho + u
+    };
+    let wp = psi * slope * 0.5;
+    let wpp = (psi / r) * psi * d * (t / r) * (t / r) * (0.5 * scale);
+    let g = crate::surface::durrleman_terms(k, w, wp, wpp).1;
+    (w, wp, g)
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -629,10 +629,12 @@ fn lsv_calibration_preserves_ad_lanes_and_connects_to_tarf_pricing() {
         rep_d.npv.d[4]
     );
 
-    let h = 1e-6;
     let probe_x = cfg.nx / 2;
     let probe_v = 1;
     for lane in 0..5 {
+        // A 1e-6 vol-of-vol bump changes this 39,000 price by only
+        // a few ULPs. Resolve that small sensitivity before differencing.
+        let h = if lane == 3 { 1e-3 } else { 1e-6 };
         let mut up = base;
         let mut dn = base;
         up[lane] += h;
@@ -659,8 +661,9 @@ fn lsv_calibration_preserves_ad_lanes_and_connects_to_tarf_pricing() {
         let ru = try_price_fx_lsv_tarf_pde(&su, &make_tarf(0.20)).unwrap();
         let rd = try_price_fx_lsv_tarf_pde(&sd, &make_tarf(0.20)).unwrap();
         let fd_npv = (ru.npv - rd.npv) / (2.0 * h);
+        let tolerance = if lane == 3 { 1e-7 } else { 1e-5 };
         assert!(
-            (rep_d.npv.d[lane] - fd_npv).abs() < 1e-5 * fd_npv.abs().max(1.0),
+            (rep_d.npv.d[lane] - fd_npv).abs() < tolerance * fd_npv.abs().max(1.0),
             "tarf npv lane {lane}: ad={} fd={fd_npv}",
             rep_d.npv.d[lane]
         );
@@ -1952,6 +1955,133 @@ fn triangular_cross_smile_tiny_and_zero_volatility_exact_price_and_vega() {
     assert!(rep_sub.call_prices[0].all_lanes_finite());
     assert!((rep_sub.call_prices[0].val - sub_vol * inv_sqrt_2pi).abs() < 1e-212);
     assert!((rep_sub.call_prices[0].d1[0] - inv_sqrt_2pi).abs() < 1e-12);
+}
+
+#[test]
+fn tarf_at_the_target_uses_native_forward_to_strike_quotient() {
+    let cfg = FxLsvFokkerPlanckConfig {
+        nx: 11,
+        nv: 7,
+        nt: 4,
+        ..Default::default()
+    };
+    let mut surface =
+        try_calibrate_fx_lsv_fokker_planck(&cfg, &FxHestonSlvParams::<f64>::default()).unwrap();
+    surface.leverage.fill(0.);
+    // 49 * (1 / 49) is just below one. At low volatility this skews the digital.
+    let spec = FxExactTarfScheduleSpec {
+        spot: 49.,
+        strike: 48.,
+        target_cap: 1.,
+        volatility: 2e-12,
+        ..Default::default()
+    };
+    let out = try_price_fx_lsv_tarf_pde(&surface, &spec).unwrap();
+    assert_eq!(
+        out.target_reached_probability,
+        norm_cdf(-0.5 * spec.volatility)
+    );
+}
+
+#[test]
+fn one_smoothed_fixing_retains_the_zero_target_sensitivity() {
+    type D = Dual<1>;
+    let cfg = FxLsvFokkerPlanckConfig {
+        nx: 11,
+        nv: 7,
+        nt: 4,
+        ..Default::default()
+    };
+    let surface =
+        try_calibrate_fx_lsv_fokker_planck(&cfg, &FxHestonSlvParams::<D>::default()).unwrap();
+    let spec = FxExactTarfScheduleSpec {
+        spot: D::from_value(0.875),
+        target_cap: D::variable(0., 0),
+        fixing_times: vec![0.],
+        smoothing_eps: 0.125,
+        ..Default::default()
+    };
+    let out = try_price_fx_lsv_tarf_pde(&surface, &spec).unwrap();
+    // At the transition midpoint the C2 weight is 1/2 with slope 15/(16 eps).
+    assert_eq!(out.target_reached_probability.val, 0.5);
+    assert_eq!(
+        out.target_reached_probability.d[0],
+        -15. / (16. * spec.smoothing_eps)
+    );
+    assert_eq!(out.expected_accumulated_profit.d[0], 0.5);
+}
+
+#[test]
+fn deterministic_lsv_tarf_compares_cumulative_gains_in_cash_units() {
+    let cfg = FxLsvFokkerPlanckConfig {
+        nx: 11,
+        nv: 7,
+        nt: 4,
+        ..Default::default()
+    };
+    let mut surface =
+        try_calibrate_fx_lsv_fokker_planck(&cfg, &FxHestonSlvParams::<f64>::default()).unwrap();
+    surface.leverage.fill(0.);
+    for (style, target_cash) in [
+        (TargetRedemptionStyle::ExactCap, 1.),
+        (TargetRedemptionStyle::FullCoupon, 1.),
+        (TargetRedemptionStyle::ZeroKnockout, 0.9),
+    ] {
+        let s = FxExactTarfScheduleSpec {
+            spot: 0.2,
+            strike: 0.1,
+            volatility: 0.,
+            target_cap: 1.,
+            fixing_times: (1..=11).map(|i| f64::from(i) / 12.).collect(),
+            settlement_times: vec![],
+            redemption_style: style,
+            smoothing_eps: 0.,
+            ..Default::default()
+        };
+        let out = try_price_fx_lsv_tarf_pde(&surface, &s).unwrap();
+        assert_eq!(out.expected_knockout_time, 10. / 12.);
+        assert!((out.npv - target_cash).abs() < 1e-14);
+        assert_eq!(out.target_reached_probability, 1.);
+        let target = 3. * 0.1_f64;
+        for (target_cap, time) in [
+            (target.next_down(), 3.),
+            (target, 3.),
+            (target.next_up(), 4.),
+        ] {
+            let short = FxExactTarfScheduleSpec {
+                target_cap,
+                ..s.clone()
+            };
+            let out = try_price_fx_lsv_tarf_pde(&surface, &short).unwrap();
+            assert_eq!(out.expected_knockout_time, time / 12.);
+        }
+        let mut prefix = s.clone();
+        prefix.fixing_times[..10].fill(0.);
+        prefix.volatility = 0.2;
+        let out = try_price_fx_lsv_tarf_pde(&surface, &prefix).unwrap();
+        assert_eq!(out.expected_knockout_time, 0.);
+        assert_eq!(out.target_reached_probability, 1.);
+        assert!((out.npv - target_cash).abs() < 1e-14);
+        assert_eq!(
+            out.delta,
+            match style {
+                TargetRedemptionStyle::ExactCap => 0.,
+                TargetRedemptionStyle::FullCoupon => 10.,
+                TargetRedemptionStyle::ZeroKnockout => 9.,
+            }
+        );
+        // Adding a one-ulp miss to the strike would round the threshold onto spot.
+        let just_short = FxExactTarfScheduleSpec {
+            spot: 1.125,
+            strike: 1.,
+            target_cap: 0.125_f64.next_up(),
+            fixing_times: vec![0.5],
+            ..s
+        };
+        let out = try_price_fx_lsv_tarf_pde(&surface, &just_short).unwrap();
+        assert_eq!(out.target_reached_probability, 0.);
+        assert_eq!(out.npv, 0.125);
+    }
 }
 
 #[test]
@@ -3669,4 +3799,276 @@ fn ndf_lag_convexity_inverse_usd_matches_3f_gaussian_mc_duality_and_ad() {
     );
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
+}
+
+fn fallback_surface<T: Real>() -> CalibratedFxLsvSurface<T> {
+    CalibratedFxLsvSurface {
+        times: vec![0., 1.],
+        x_grid: vec![-1., 1.],
+        variance_grid: vec![0., 1.],
+        density: [0.5, 0., 0.5, 0.].map(T::from_f64).repeat(2),
+        leverage: vec![T::one(); 8],
+        forward: vec![T::one(); 2],
+        params: FxHestonSlvParams::default(),
+    }
+}
+
+#[test]
+fn legacy_lsv_keeps_absorbing_and_small_cir_variances_distinct() {
+    let cfg = FxLsvFokkerPlanckConfig {
+        nx: 11,
+        nv: 7,
+        nt: 4,
+        ..Default::default()
+    };
+    let spec = FxExactTarfScheduleSpec {
+        target_cap: 10.,
+        downside_leverage: 0.,
+        smoothing_eps: 0.,
+        redemption_style: TargetRedemptionStyle::FullCoupon,
+        ..Default::default()
+    };
+    for vol_of_vol in [0., 0.4] {
+        let p = FxHestonSlvParams {
+            theta: 0.,
+            variance: 0.,
+            vol_of_vol,
+            ..Default::default()
+        };
+        let surf = try_calibrate_fx_lsv_fokker_planck(&cfg, &p).unwrap();
+        assert!(
+            surf.density
+                .chunks_exact(cfg.nv)
+                .all(|row| row[1..].iter().all(|&x| x == 0.))
+        );
+        let price = try_price_fx_lsv_tarf_pde(&surf, &spec).unwrap().npv;
+        assert!((price - (2. * norm_cdf(0.1) - 1.)).abs() < 2e-15);
+        let no_fallback = FxExactTarfScheduleSpec {
+            volatility: 0.,
+            ..spec.clone()
+        };
+        assert_eq!(
+            try_price_fx_lsv_tarf_pde(&surf, &no_fallback).unwrap().npv,
+            0.
+        );
+        // At tiny positive variance the input law takes precedence over
+        // fallback volatility and the grid regularizer.
+        let small = FxHestonSlvParams {
+            theta: 1e-20,
+            variance: 1e-20,
+            ..p
+        };
+        let surf = try_calibrate_fx_lsv_fokker_planck(&cfg, &small).unwrap();
+        let price = try_price_fx_lsv_tarf_pde(&surf, &spec).unwrap().npv;
+        assert!((price / 1e-10 - norm_pdf(0.)).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn lsv_rejects_collapsed_cells_and_negative_leverage() {
+    let cfg = FxLsvFokkerPlanckConfig {
+        nx: 3,
+        x_min: 1.,
+        x_max: 1.0_f64.next_up(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        try_calibrate_fx_lsv_fokker_planck(&cfg, &FxHestonSlvParams::<f64>::default()),
+        Err(FxLsvTarfError::InvalidInput(_))
+    ));
+    let mut surface = fallback_surface::<f64>();
+    surface.leverage[0] = -0.5;
+    assert!(matches!(
+        try_price_fx_lsv_tarf_pde(&surface, &FxExactTarfScheduleSpec::default()),
+        Err(FxLsvTarfError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn legacy_lsv_forward_preserves_representable_levels_under_wide_carry() {
+    let cfg = FxLsvFokkerPlanckConfig {
+        nx: 5,
+        nv: 4,
+        nt: 2,
+        ..Default::default()
+    };
+    for (spot, domestic_rate) in [(1e300, -800.), (1e-300, 800.)] {
+        let p = FxHestonSlvParams {
+            spot,
+            domestic_rate,
+            foreign_rate: 0.,
+            ..Default::default()
+        };
+        let surface = try_calibrate_fx_lsv_fokker_planck(&cfg, &p).unwrap();
+        let half = (0.5_f64 * domestic_rate).exp();
+        assert!((surface.forward[2] / (spot * half * half) - 1.).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn one_fixing_keeps_positive_variance_when_forward_meets_the_cap() {
+    type D = Dual2<2>;
+    for sigma in [1e-12, 1e-18] {
+        let spec = FxExactTarfScheduleSpec {
+            spot: D::variable(1., 0),
+            strike: D::from_value(0.75),
+            target_cap: D::variable(0.25, 1),
+            downside_leverage: D::from_value(0.),
+            volatility: D::from_value(sigma),
+            smoothing_eps: 0.,
+            ..Default::default()
+        };
+        let report = try_price_fx_lsv_tarf_pde(&fallback_surface(), &spec).unwrap();
+        let p = norm_cdf(-sigma * 0.5);
+        assert!((report.target_reached_probability.val - p).abs() < 2e-15);
+        for d in [report.delta.val, report.npv.d1[0], report.npv.d1[1]] {
+            assert!((d - p).abs() < 1e-13);
+        }
+        for g in [report.gamma.val, report.npv.d2[0][0], report.npv.d2[1][1]] {
+            assert!((g * sigma + norm_pdf(0.)).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn one_fixing_zero_knockout_keeps_the_narrow_gain_and_target_derivatives() {
+    type D = Dual2<1>;
+    let cap = 1e-17;
+    let spec = FxExactTarfScheduleSpec {
+        target_cap: D::variable(cap, 0),
+        downside_leverage: D::from_value(0.),
+        redemption_style: TargetRedemptionStyle::ZeroKnockout,
+        smoothing_eps: 0.,
+        ..Default::default()
+    };
+    let report = try_price_fx_lsv_tarf_pde(&fallback_surface(), &spec).unwrap();
+    // Integrate (S-K) times the spot density from K to K+cap.
+    let density = norm_pdf(0.1) / 0.2;
+    assert!((2. * report.npv.val / cap / cap - density).abs() < 1e-13);
+    assert!((report.npv.d1[0] / cap - density).abs() < 1e-13);
+    assert!((report.npv.d2[0][0] - density).abs() < 1e-13);
+}
+
+#[test]
+fn two_date_tarf_resolves_caps_smaller_than_one_ulp_of_strike() {
+    // As sigma tends to zero, the ATM fixing gains divided by sigma
+    // converge to positive Brownian levels. Condition on W(1/2), then
+    // use two normal calls for the last capped payment. Density scores
+    // give delta and sigma times gamma without bumping the cash grid.
+    fn brownian(cap: f64, exact: bool) -> [f64; 4] {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let call = |x: f64| x * norm_cdf(x / h) + h * norm_pdf(x / h);
+        let gl = ql_math::quadrature::gauss_legendre(32);
+        let mut r = [0.; 4];
+        for (lo, hi) in [(-12., 0.), (0., cap / h), (cap / h, 12.)] {
+            let half = (hi - lo) * 0.5;
+            for (&node, &weight) in gl.nodes().iter().zip(gl.weights()) {
+                let z = lo + half * (node + 1.);
+                let x = z * h;
+                let gain = x.max(0.);
+                let (pay, reach) = if gain >= cap {
+                    (if exact { cap } else { 0. }, 1.)
+                } else {
+                    let rem = cap - gain;
+                    let p = norm_cdf((x - rem) / h);
+                    let last = call(x) - call(x - rem);
+                    (gain + last - if exact { 0. } else { rem * p }, p)
+                };
+                let w = weight * half * norm_pdf(z);
+                r[0] += w * pay;
+                r[1] += w * pay * z / h;
+                r[2] += w * pay * (z * z - 1.) / (h * h);
+                r[3] += w * reach;
+            }
+        }
+        r
+    }
+    for style in [
+        TargetRedemptionStyle::ExactCap,
+        TargetRedemptionStyle::ZeroKnockout,
+    ] {
+        for cap in [1., 0.01] {
+            let expected = brownian(cap, style == TargetRedemptionStyle::ExactCap);
+            for sigma in [1e-18, 1e-190] {
+                let spec = FxExactTarfScheduleSpec {
+                    fixing_times: vec![0.5, 1.],
+                    settlement_times: vec![],
+                    target_cap: cap * sigma,
+                    downside_leverage: 0.,
+                    volatility: sigma,
+                    redemption_style: style,
+                    smoothing_eps: 0.,
+                    ..Default::default()
+                };
+                let r = try_price_fx_lsv_tarf_pde(&fallback_surface(), &spec).unwrap();
+                assert!((0.0..=spec.target_cap).contains(&r.npv));
+                let actual = [
+                    r.npv / sigma,
+                    r.delta,
+                    r.gamma * sigma,
+                    r.target_reached_probability,
+                ];
+                for (a, e) in actual.into_iter().zip(expected) {
+                    assert!(
+                        (a - e).abs() < 5e-6,
+                        "{style:?} {cap} {sigma:e} {actual:?} {expected:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tarf_single_and_multi_fixing_greeks_are_invariant_to_quote_units() {
+    type D = Dual<1>;
+    for fixings in [vec![0.5], vec![0.5, 1.]] {
+        let evaluate = |unit: f64| {
+            let spec = FxExactTarfScheduleSpec {
+                spot: D::variable(1., 0) * unit,
+                strike: D::from_value(unit),
+                target_cap: D::from_value(0.15 * unit),
+                fixing_times: fixings.clone(),
+                settlement_times: vec![],
+                smoothing_eps: 0.,
+                ..Default::default()
+            };
+            let r = try_price_fx_lsv_tarf_pde(&fallback_surface(), &spec).unwrap();
+            [
+                r.npv.val / unit,
+                r.delta.val,
+                r.gamma.val * unit,
+                r.npv.d[0] / unit,
+                r.delta.d[0],
+            ]
+        };
+        let base = evaluate(1.);
+        for unit in [1e-190, 1e190] {
+            let row = evaluate(unit);
+            for (a, b) in row.into_iter().zip(base) {
+                assert!((a - b).abs() < 1e-10, "unit {unit:e} {row:?} {base:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ndf_shift_survives_when_the_convexity_factor_rounds_to_one() {
+    let p = NdfSettlementLagSpec {
+        delivery_forward: 1.,
+        fixing_time: 1.,
+        settlement_time: 1.5,
+        spot_volatility: 0.2,
+        domestic_volatility: 1e-16,
+        foreign_volatility: 0.,
+        domestic_mean_reversion: 0.,
+        foreign_mean_reversion: 0.,
+        correlation_spot_domestic: 0.5,
+        correlation_spot_foreign: 0.,
+        correlation_domestic_foreign: 0.,
+        inverse_usd_settlement: false,
+    };
+    let r = try_ndf_lag_convexity_forward(&p).unwrap();
+    assert_eq!(r.convexity_factor, 1.);
+    assert!((r.smile_shift + 5e-18).abs() < 1e-31);
 }

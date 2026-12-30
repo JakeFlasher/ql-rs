@@ -8,6 +8,7 @@
 //! Generic policy-tie jets are selected-branch jets, not certified Hessians.
 
 use crate::errors::CbPricingError;
+use crate::events::EventKind;
 use crate::pide::{CbVwapRollingResetProblem, W15SessionRegime};
 use ql_ad::{Dual, Real};
 use ql_time::Date;
@@ -90,6 +91,15 @@ pub enum W16CbTradingState {
     Halt30 { resume: W16ExchangeInstant },
     AdministrativeSuspension,
     NoTrade,
+}
+
+impl W16CbTradingState {
+    fn resume(self) -> Option<W16ExchangeInstant> {
+        match self {
+            Self::Halt20 { resume } | Self::Halt30 { resume } => Some(resume),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -552,9 +562,13 @@ pub fn w16_daily_band(
     } else {
         (8, 12, 10)
     };
+    let lower = ratio_tick(reference_ticks, lo, den)?;
+    let upper = ratio_tick(reference_ticks, hi, den)?;
+    // Both venues move the rounded limit at least one tick from the
+    // reference, subject to the separate one-tick absolute price floor.
     Ok([
-        ratio_tick(reference_ticks, lo, den)?,
-        ratio_tick(reference_ticks, hi, den)?,
+        lower.min((reference_ticks - 1).max(1)),
+        upper.max(reference_ticks.saturating_add(1)),
     ])
 }
 
@@ -587,22 +601,34 @@ pub fn w16_cb_order_valid<T: Real>(
         return Err(invalid("missing positive last CB print"));
     }
     if profile.venue == W16Venue::Szse {
-        return Ok(p * 10 >= i128::from(last) * 9 && p * 10 <= i128::from(last) * 11);
+        // SZSE Art. 17 also limits the unrounded full-day order price.
+        let issue = i128::from(issue_ticks);
+        return Ok(p * 1000 >= issue * 567
+            && p * 1000 <= issue * 1573
+            && p * 10 >= i128::from(last) * 9
+            && p * 10 <= i128::from(last) * 11);
     }
+    // SSE Art. 17 combines the opposite side and the latest print.
     let bid = state
         .cb_best_bid_ticks
-        .or(state.cb_best_ask_ticks)
-        .unwrap_or(last);
+        .unwrap_or_else(|| state.cb_best_ask_ticks.unwrap_or(last).min(last));
     let ask = state
         .cb_best_ask_ticks
-        .or(state.cb_best_bid_ticks)
-        .unwrap_or(last);
+        .unwrap_or_else(|| state.cb_best_bid_ticks.unwrap_or(last).max(last));
     if bid <= 0 || ask < bid {
         return Err(invalid("invalid fixed/fallback CB book"));
     }
     let b = i128::from(bid);
     let a = i128::from(ask);
     Ok(p * 10 >= b * 9 && p * 20 >= (a + b) * 7 && p * 10 <= a * 11 && p * 20 <= (a + b) * 13)
+}
+
+fn halt20_resume(at: W16ExchangeInstant) -> W16ExchangeInstant {
+    let mut second = (at.second + 1800).min(REOPEN);
+    if (LUNCH..AFTERNOON).contains(&second) {
+        second = AFTERNOON;
+    }
+    W16ExchangeInstant { second, ..at }
 }
 
 /// Only an eligible matched print triggers first-day halts, never a latent price.
@@ -641,19 +667,8 @@ pub fn w16_matched_cb_halt(
         });
     }
     if short {
-        let mut second = at
-            .second
-            .checked_add(1800)
-            .ok_or_else(|| invalid("timer overflow"))?
-            .min(REOPEN);
-        if (LUNCH..AFTERNOON).contains(&second) {
-            second = AFTERNOON;
-        }
         return Ok(W16CbTradingState::Halt20 {
-            resume: W16ExchangeInstant {
-                date: at.date,
-                second,
-            },
+            resume: halt20_resume(at),
         });
     }
     Ok(current)
@@ -913,12 +928,18 @@ impl<T: Real> W16SparseGenerator<T> {
     }
 }
 
-fn weights(dt: f64, envelope: f64, terms: usize) -> Result<Vec<f64>, W16K2Error> {
+pub(in crate::pide) fn short_poisson_weights(
+    dt: f64,
+    envelope: f64,
+    terms: usize,
+) -> Result<Vec<f64>, W16K2Error> {
     let mean = dt * envelope;
     if !dt.is_finite() || dt < 0.0 || mean > 1.0 + 4.0 * f64::EPSILON || terms < 2 {
         return Err(invalid("uniformization requires lambda dt <= 1"));
     }
-    let mut out = Vec::with_capacity(terms);
+    let mut out = Vec::new();
+    out.try_reserve_exact(terms)
+        .map_err(|_| W16K2Error::ResourceLimit)?;
     let mut p = (-mean).exp();
     let mut sum = 0.0;
     for n in 0..terms - 1 {
@@ -926,16 +947,72 @@ fn weights(dt: f64, envelope: f64, terms: usize) -> Result<Vec<f64>, W16K2Error>
         sum += p;
         p *= mean / (n + 1) as f64;
     }
-    if sum > 1.0 + 8.0 * f64::EPSILON {
+    // The final power absorbs the entire remaining tail. Computing
+    // 1−sum here can erase it or even create a negative coefficient.
+    let mut tail = p;
+    let mut k = terms;
+    loop {
+        p *= mean / k as f64;
+        if tail + p == tail {
+            break;
+        }
+        tail += p;
+        k += 1;
+    }
+    out.push(tail);
+    let correction = 1. - (sum + tail);
+    if correction.abs() > 8.0 * f64::EPSILON {
         return Err(W16K2Error::Kernel("Poisson mass overflow".into()));
     }
-    out.push((1.0 - sum).max(0.0));
-    // The last coefficient closes all remaining probability, including roundoff.
-    let last = out.len() - 1;
-    out[last] = 1.0 - out[..last].iter().sum::<f64>();
-    if out[last] < 0.0 {
-        out[last - 1] += out[last];
-        out[last] = 0.0;
+    // The leading coefficient is at least exp(−1) in this chart.
+    out[0] += correction;
+    Ok(out)
+}
+
+// Propagate all columns of a claim together. The final state pays the
+// supplied recovery once. Discount is absent from the probability adjoint.
+fn backward_columns<T: Real, const N: usize>(
+    generator: &W16SparseGenerator<T>,
+    mut power: Vec<[T; N]>,
+    weights: &[f64],
+    envelope: f64,
+    discounted: bool,
+    recovery: impl Fn(usize) -> [T; N],
+) -> Result<Vec<[T; N]>, W16K2Error> {
+    let mut next = vec![[T::zero(); N]; power.len()];
+    let mut out: Vec<_> = power
+        .iter()
+        .map(|row| row.map(|v| v * weights[0]))
+        .collect();
+    for &weight in &weights[1..] {
+        for (i, dest) in next.iter_mut().enumerate() {
+            let h = generator.hazard[i];
+            let mut exit = h;
+            let mut v = [T::zero(); N];
+            for &(j, q) in &generator.off_diagonal[i] {
+                exit += q;
+                let move_prob = q / envelope;
+                for (s, x) in v.iter_mut().zip(power[j]) {
+                    *s += x * move_prob;
+                }
+            }
+            if discounted {
+                exit += generator.discount_rate[i];
+            }
+            let stay = T::one() - exit / envelope;
+            let default = h / envelope;
+            let rec = recovery(i);
+            *dest = std::array::from_fn(|k| v[k] + power[i][k] * stay + rec[k] * default);
+        }
+        std::mem::swap(&mut power, &mut next);
+        for (value, p) in out.iter_mut().zip(&power) {
+            for (s, &x) in value.iter_mut().zip(p) {
+                *s += x * weight;
+            }
+        }
+    }
+    if out.iter().flatten().any(|x| !x.all_lanes_finite()) {
+        return Err(W16K2Error::NonFinite);
     }
     Ok(out)
 }
@@ -957,31 +1034,19 @@ pub fn w16_uniformized_value<T: Real>(
         for &v in terminal {
             check_pair(v)?;
         }
-        let w = weights(dt, envelope, terms)?;
-        let mut power = terminal.to_vec();
-        let mut next = vec![zero(); n];
-        let mut out = power
-            .iter()
-            .map(|&v| scale(v, T::from_f64(w[0])))
-            .collect::<Vec<_>>();
-        for &weight in &w[1..] {
-            for i in 0..n {
-                let mut exit = generator.hazard[i] + generator.discount_rate[i];
-                let mut v = zero();
-                for &(j, q) in &generator.off_diagonal[i] {
-                    exit += q;
-                    v = add(v, scale(power[j], q / envelope));
-                }
-                next[i] = add(
-                    add(v, scale(power[i], T::one() - exit / envelope)),
-                    scale(generator.recovery[i], generator.hazard[i] / envelope),
-                );
-            }
-            std::mem::swap(&mut next, &mut power);
-            for (value, &p) in out.iter_mut().zip(&power) {
-                *value = add(*value, scale(p, T::from_f64(weight)));
-            }
-        }
+        let w = short_poisson_weights(dt, envelope, terms)?;
+        let pair = |v: &W16K2Value<T>| [v.dirty, v.cash];
+        let out: Vec<_> = backward_columns(
+            generator,
+            terminal.iter().map(pair).collect(),
+            &w,
+            envelope,
+            true,
+            |i| pair(&generator.recovery[i]),
+        )?
+        .into_iter()
+        .map(|[dirty, cash]| W16K2Value { dirty, cash })
+        .collect();
         for &v in &out {
             check_pair(v)?;
         }
@@ -1003,7 +1068,7 @@ pub fn w16_uniformized_forward<T: Real>(
         if mass.len() != n + 1 || mass.iter().any(|m| !m.all_lanes_finite() || m.val() < 0.0) {
             return Err(invalid("probability shape/domain"));
         }
-        let w = weights(dt, envelope, terms)?;
+        let w = short_poisson_weights(dt, envelope, terms)?;
         let mut power = mass.to_vec();
         let mut next = vec![T::zero(); n + 1];
         let mut out = power.iter().map(|&p| p * w[0]).collect::<Vec<_>>();
@@ -1011,14 +1076,14 @@ pub fn w16_uniformized_forward<T: Real>(
             next.fill(T::zero());
             next[n] = power[n];
             for i in 0..n {
-                let mut exit = generator.hazard[i] / envelope;
+                let mut exit = generator.hazard[i];
                 next[n] += power[i] * (generator.hazard[i] / envelope);
                 for &(j, q) in &generator.off_diagonal[i] {
                     let p = q / envelope;
-                    exit += p;
+                    exit += q;
                     next[j] += power[i] * p;
                 }
-                next[i] += power[i] * (T::one() - exit);
+                next[i] += power[i] * (T::one() - exit / envelope);
             }
             std::mem::swap(&mut power, &mut next);
             for (v, &p) in out.iter_mut().zip(&power) {
@@ -1049,7 +1114,8 @@ struct Binding {
     overrides: Vec<W16HaltOverride>,
     windows: Vec<W16ConversionWindow>,
     dates: Vec<Date>,
-    cashflows: Vec<(Date, f64)>,
+    cashflows: Vec<(Date, &'static str, f64)>,
+    default_terms: crate::contract::DefaultTerms,
 }
 fn binding<L>(p: &W16K2Problem<'_, L>) -> Binding {
     let c = p.base.contract;
@@ -1069,12 +1135,18 @@ fn binding<L>(p: &W16K2Problem<'_, L>) -> Binding {
         overrides: p.halt_overrides.to_vec(),
         windows: p.conversion_windows.to_vec(),
         dates: c.future_exchange_dates.clone(),
+        default_terms: c.spec.spec.default_terms,
         cashflows: c
             .event_book
             .events
             .iter()
-            .filter(|e| e.cash_amount != 0.0)
-            .map(|e| (e.date, e.cash_amount))
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::Coupon | EventKind::Redemption | EventKind::Default
+                )
+            })
+            .map(|e| (e.date, e.kind.label(), e.cash_amount))
             .collect(),
     }
 }
@@ -1118,8 +1190,17 @@ fn same_topology(a: &W16K2State<f64>, b: &W16K2State<f64>) -> bool {
             })
 }
 
+fn valid_placement(q: W16Queue, shares: u64, at: W16ExchangeInstant) -> bool {
+    q.own_shares <= shares
+        && instant_valid(q.submitted_at)
+        && q.submitted_at <= at
+        && (!q.day_order || q.submitted_at.date == at.date)
+        && q.submitted_price_ticks > 0
+}
+
 fn validate_state<T: Real>(s: &W16K2State<T>) -> Result<(), W16K2Error> {
     if !instant_valid(s.at)
+        || s.bond_state.resume().is_some_and(|t| !instant_valid(t))
         || [
             s.stock_fundamental,
             s.bond_fundamental,
@@ -1144,7 +1225,17 @@ fn validate_state<T: Real>(s: &W16K2State<T>) -> Result<(), W16K2Error> {
         return Err(invalid("invalid coupled state"));
     }
     for lot in &s.inventory.pending {
-        if lot.delivered_at < lot.elected_at
+        if [
+            lot.elected_at,
+            lot.delivered_at,
+            lot.first_sale,
+            lot.fractional_cash_date,
+            lot.interest_cash_date,
+        ]
+        .into_iter()
+        .any(|t| !instant_valid(t))
+            || lot.elected_at > s.at
+            || lot.delivered_at < lot.elected_at
             || lot.first_sale < lot.delivered_at
             || lot.fractional_cash_date < lot.elected_at
             || lot.interest_cash_date < lot.elected_at
@@ -1156,10 +1247,20 @@ fn validate_state<T: Real>(s: &W16K2State<T>) -> Result<(), W16K2Error> {
             return Err(invalid("invalid pending lot"));
         }
     }
+    if s.cb_best_bid_ticks.is_some_and(|p| p <= 0)
+        || s.cb_best_ask_ticks.is_some_and(|p| p <= 0)
+        || s.cb_best_bid_ticks
+            .zip(s.cb_best_ask_ticks)
+            .is_some_and(|(b, a)| b > a)
+        || s.cb_trailing_matches
+            .iter()
+            .any(|t| t.at.date != s.at.date || t.at > s.at)
+    {
+        return Err(invalid("invalid CB book or trailing print time"));
+    }
+    w16_cb_fallback_close(&s.cb_trailing_matches, s.bond_reference_ticks)?;
     if let Some(q) = s.queue
-        && (q.own_shares > s.inventory.sellable_shares
-            || q.submitted_at > s.at
-            || q.submitted_price_ticks <= 0)
+        && !valid_placement(q, s.inventory.sellable_shares, s.at)
     {
         return Err(invalid("queue inventory/priority mismatch"));
     }
@@ -1293,15 +1394,23 @@ fn normalize<T: Real>(weights: &mut [T]) -> Result<(), W16K2Error> {
     if !total.all_lanes_finite() || total.val() <= 0.0 {
         return Err(invalid("zero probability mass"));
     }
+    // Keep small probabilities and their derivatives when the leading
+    // masses already round to one. Absorb roundoff on the largest atom.
     let mut used = T::zero();
-    let last = weights.len() - 1;
-    for w in &mut weights[..last] {
-        *w /= total;
-        used += *w;
+    let mut largest = 0;
+    for i in 0..weights.len() {
+        weights[i] /= total;
+        used += weights[i];
+        if weights[i].val() > weights[largest].val() {
+            largest = i;
+        }
     }
-    weights[last] = T::one() - used;
-    if weights[last].val() < 0.0 {
-        return Err(W16K2Error::Kernel("negative normalized tail".into()));
+    weights[largest] += T::one() - used;
+    if weights
+        .iter()
+        .any(|w| !w.all_lanes_finite() || w.val() < 0.0)
+    {
+        return Err(W16K2Error::Kernel("invalid normalized atom".into()));
     }
     Ok(())
 }
@@ -1469,7 +1578,7 @@ fn generator<L: W16K2Law, T: Real>(
             }
         }
         let pending = s.inventory.pending.iter().any(|lot| {
-            s.at < lot.delivered_at
+            (lot.whole_shares > 0 && s.at < lot.delivered_at)
                 || lot.fractional_cash.val() > 0.0
                 || lot.interest_cash.val() > 0.0
         });
@@ -1523,7 +1632,7 @@ fn executable(state: W16CbTradingState, phase: W16TradingPhase) -> bool {
 }
 fn issue_ticks(price: f64) -> Result<i64, W16K2Error> {
     if !price.is_finite()
-        || price <= 0.0
+        || (price * 1000.).round() < 1.
         || price * 1000.0 >= i64::MAX as f64
         || (price * 1000.0 - (price * 1000.0).round()).abs() > 1e-8
     {
@@ -1601,43 +1710,73 @@ fn due<T: Real, L>(
             W16TradingPhase::ClosingAuction
         };
     }
-    if matches!(s.bond_state,W16CbTradingState::Halt20{resume}|W16CbTradingState::Halt30{resume} if at>=resume)
-    {
+    if s.bond_state.resume().is_some_and(|resume| at >= resume) {
         s.bond_state = W16CbTradingState::Open;
         if profile.venue == W16Venue::Szse && at.second == REOPEN {
             s.bond_phase = W16TradingPhase::ReopeningAuction;
         }
     }
-    for h in p.halt_overrides {
-        if at >= h.start && at < h.resume {
-            if matches!(h.scope, W16HaltScope::Stock | W16HaltScope::StockAndBond) {
-                s.stock_regime = W15SessionRegime::Suspended;
-            }
-            if matches!(h.scope, W16HaltScope::Bond | W16HaltScope::StockAndBond)
-                || h.administrative && profile.venue == W16Venue::Szse
+    // Release expired scopes before applying all current scopes, so a
+    // stock-only release cannot reopen the bond or cancel a longer halt.
+    let stock =
+        |h: &W16HaltOverride| matches!(h.scope, W16HaltScope::Stock | W16HaltScope::StockAndBond);
+    let bond = |h: &W16HaltOverride| {
+        matches!(h.scope, W16HaltScope::Bond | W16HaltScope::StockAndBond)
+            || h.administrative && profile.venue == W16Venue::Szse
+    };
+    for h in p
+        .halt_overrides
+        .iter()
+        .filter(|h| previous < h.resume && at >= h.resume)
+    {
+        if stock(h) {
+            s.stock_regime = W15SessionRegime::Open;
+        }
+        if bond(h)
+            && h.administrative
+            && s.bond_state == W16CbTradingState::AdministrativeSuspension
+        {
+            s.bond_state = if p.initial.bond_state.resume().is_some_and(|t| t > at) {
+                p.initial.bond_state
+            } else {
+                W16CbTradingState::Open
+            };
+        }
+    }
+    for h in p
+        .halt_overrides
+        .iter()
+        .filter(|h| at >= h.start && at < h.resume)
+    {
+        if stock(h) {
+            s.stock_regime = W15SessionRegime::Suspended;
+        }
+        if bond(h) {
+            if h.administrative {
+                s.bond_state = W16CbTradingState::AdministrativeSuspension;
+            } else if s.bond_state != W16CbTradingState::AdministrativeSuspension
+                && s.bond_state.resume().is_none_or(|t| t < h.resume)
             {
-                s.bond_state = if h.administrative {
-                    W16CbTradingState::AdministrativeSuspension
-                } else {
-                    W16CbTradingState::Halt30 { resume: h.resume }
-                };
+                s.bond_state = W16CbTradingState::Halt30 { resume: h.resume };
             }
-        } else if previous < h.resume && at >= h.resume {
-            if matches!(h.scope, W16HaltScope::Stock | W16HaltScope::StockAndBond) {
-                s.stock_regime = W15SessionRegime::Open;
-            }
-            s.bond_state = W16CbTradingState::Open;
         }
     }
     if previous < at && at.second == CLOSE {
-        for e in p.base.contract.events_on(at.date) {
-            if matches!(
-                e.kind,
-                crate::events::EventKind::Coupon | crate::events::EventKind::Redemption
-            ) {
-                reward += T::from_f64(e.cash_amount * s.inventory.live_bond_units as f64);
-                if matches!(e.kind, crate::events::EventKind::Redemption) {
-                    s.inventory.live_bond_units = 0;
+        let c = p.base.contract;
+        let events = c.live_events_on(at.date);
+        let units = s.inventory.live_bond_units as f64;
+        if let Some(default) = events.iter().find(|e| matches!(e.kind, EventKind::Default)) {
+            reward += T::from_f64(
+                crate::resolve::default_settlement(c, at.date, default.cash_amount) * units,
+            );
+            s.inventory.live_bond_units = 0;
+        } else {
+            for e in events {
+                if matches!(e.kind, EventKind::Coupon | EventKind::Redemption) {
+                    reward += T::from_f64(e.cash_amount * units);
+                    if matches!(e.kind, EventKind::Redemption) {
+                        s.inventory.live_bond_units = 0;
+                    }
                 }
             }
         }
@@ -1781,10 +1920,7 @@ fn event_actions<L: W16K2Law, T: Real>(
                             submitted_at: at,
                             day_order: true,
                         });
-                        if q.own_shares > shares
-                            || q.submitted_at > at
-                            || q.submitted_price_ticks <= 0
-                        {
+                        if !valid_placement(q, shares, at) {
                             return Err(invalid("invalid eligible queue placement"));
                         }
                         if ticks >= q.submitted_price_ticks {
@@ -1832,12 +1968,14 @@ fn event_actions<L: W16K2Law, T: Real>(
             .is_business_day(at.date)
             .map_err(CbPricingError::from)?;
     if channel_open
-        && start.inventory.live_bond_units > 0
+        && start.inventory.live_bond_units as f64
+            >= p.base.contract.spec.spec.conversion.minimum_units
         && let Some(window) = p
             .conversion_windows
             .iter()
             .find(|w| w.open <= at && at <= w.cutoff)
     {
+        check_share_dates(p.base.contract, at, window.delivery, window.first_sale)?;
         let mut next = start.clone();
         let units = next.inventory.live_bond_units;
         let amount = p.base.contract.state.outstanding_principal
@@ -1867,22 +2005,7 @@ fn event_actions<L: W16K2Law, T: Real>(
         } else {
             T::zero()
         };
-        let interest = if p.base.contract.spec.spec.conversion.accrued_interest
-            || p.base
-                .contract
-                .spec
-                .spec
-                .conversion_settlement
-                .accrued_interest_on_conversion
-        {
-            crate::cashflows::exercise_accrued_amount(
-                &p.base.contract.coupons,
-                at.date,
-                p.base.contract.spec.spec.face_per_unit,
-            ) * units as f64
-        } else {
-            0.0
-        };
+        let interest = p.base.contract.conversion_accrual(at.date) * units as f64;
         next.inventory.live_bond_units = 0;
         next.inventory.pending.push(W16PendingLot {
             elected_at: at,
@@ -1915,6 +2038,8 @@ struct Stage<T> {
     dt: f64,
 }
 struct Graph<T> {
+    initial: W16K2State<T>,
+    initial_row: Vec<(usize, T)>,
     states: Vec<W16K2State<T>>,
     layers: Vec<Vec<usize>>,
     stages: Vec<Stage<T>>,
@@ -1944,6 +2069,8 @@ fn build<L: W16K2Law, T: Real>(
     let mut current = Vec::new();
     insert_grid(&mut current, &initial, n, 0)?;
     let mut graph = Graph {
+        initial_row: remap(&current, &initial, n)?,
+        initial,
         states: Vec::new(),
         layers: Vec::new(),
         stages: Vec::new(),
@@ -2027,7 +2154,7 @@ fn build<L: W16K2Law, T: Real>(
     )?;
     graph.layers.push((start..end).collect());
     graph.states.extend(current);
-    let mut absorbed = initial;
+    let mut absorbed = graph.initial.clone();
     absorbed.at = *clock.last().expect("clock");
     absorbed.legal_state = usize::MAX;
     absorbed.inventory.live_bond_units = 0;
@@ -2140,6 +2267,24 @@ fn clock_for<L: W16K2Law>(
             }
         }
     }
+    for lot in &p.initial.inventory.pending {
+        for t in [
+            lot.delivered_at,
+            lot.first_sale,
+            lot.fractional_cash_date,
+            lot.interest_cash_date,
+        ] {
+            if t >= p.initial.at && t <= end {
+                times.insert(t);
+            }
+        }
+    }
+    if let Some(t) = p.initial.bond_state.resume()
+        && t >= p.initial.at
+        && t <= end
+    {
+        times.insert(t);
+    }
     for h in p.halt_overrides {
         for t in [h.start, h.resume] {
             if t >= p.initial.at && t <= end {
@@ -2151,12 +2296,8 @@ fn clock_for<L: W16K2Law>(
     loop {
         let before = times.len();
         for t in times.iter().copied().collect::<Vec<_>>() {
-            if t.second < REOPEN && t.second >= OPEN {
-                let mut second = (t.second + 1800).min(REOPEN);
-                if (LUNCH..AFTERNOON).contains(&second) {
-                    second = AFTERNOON;
-                }
-                let release = W16ExchangeInstant { second, ..t };
+            if (33300..33900).contains(&t.second) || (OPEN..REOPEN).contains(&t.second) {
+                let release = halt20_resume(t);
                 if release <= end {
                     times.insert(release);
                 }
@@ -2175,8 +2316,52 @@ fn clock_for<L: W16K2Law>(
     Ok(clock)
 }
 
+fn check_share_dates(
+    c: &crate::resolve::ResolvedConvertibleBond,
+    elected: W16ExchangeInstant,
+    delivery: W16ExchangeInstant,
+    sale: W16ExchangeInstant,
+) -> Result<(), W16K2Error> {
+    let lag = c
+        .effective_conversion_settlement_lag()
+        .map_err(CbPricingError::from)?;
+    let advance = |days| {
+        c.calendar
+            .advance_business_days(elected.date, days)
+            .map_err(CbPricingError::from)
+    };
+    if !c
+        .calendar
+        .is_business_day(elected.date)
+        .map_err(CbPricingError::from)?
+        || !c
+            .calendar
+            .is_business_day(delivery.date)
+            .map_err(CbPricingError::from)?
+        || !c
+            .calendar
+            .is_business_day(sale.date)
+            .map_err(CbPricingError::from)?
+        || delivery.date < advance(lag)?
+        || sale.date < advance(1)?
+    {
+        return Err(invalid("conversion delivery lag or first-sale date"));
+    }
+    Ok(())
+}
+
 fn admit<L: W16K2Law>(p: &W16K2Problem<'_, L>, n: &W16K2Numerics) -> Result<(), W16K2Error> {
     validate_state(p.initial)?;
+    for lot in &p.initial.inventory.pending {
+        if lot.whole_shares > 0 {
+            check_share_dates(
+                p.base.contract,
+                lot.elected_at,
+                lot.delivered_at,
+                lot.first_sale,
+            )?;
+        }
+    }
     issue_ticks(p.issue_price_per100)?;
     if p.initial.at.date != p.base.contract.valuation_date
         || p.base.market.valuation_date != p.initial.at.date
@@ -2267,6 +2452,32 @@ fn admit<L: W16K2Law>(p: &W16K2Problem<'_, L>, n: &W16K2Numerics) -> Result<(), 
         return Err(unsupported(
             "notice/history/action/reset topology needs a richer prepared legal chart",
         ));
+    }
+    if p.initial.inventory.live_bond_units > 0 {
+        let c = p.base.contract;
+        if c.closed_lifecycle() {
+            return Err(invalid("live units for a closed contract"));
+        }
+        for e in &c.event_book.events {
+            let at = W16ExchangeInstant {
+                date: e.date,
+                second: CLOSE,
+            };
+            if at <= p.initial.at
+                || matches!(p.mandate, W16LiquidationMandate::Liquidate {last_decision,..} if at > last_decision)
+            {
+                continue;
+            }
+            match e.kind {
+                EventKind::Coupon | EventKind::Redemption => {}
+                EventKind::Default if spec.default_terms.policy.deterministic_supported() => {}
+                _ => {
+                    return Err(unsupported(
+                        "live legal event outside fixed execution chart",
+                    ));
+                }
+            }
+        }
     }
     p.law.validate(p.coordinates)
 }
@@ -2437,7 +2648,7 @@ fn run<L: W16K2Law, T: Real>(
     prepared: &PreparedW16K2,
     x: &[T],
     work: &mut W16K2Work,
-) -> Result<(W16K2Evaluation<T>, Vec<Boundary<T>>), W16K2Error> {
+) -> Result<(W16K2Evaluation<T>, Graph<T>), W16K2Error> {
     let mut g = rebind(p, prepared, x, work)?;
     let n = &prepared.numerics;
     let mut values = g
@@ -2526,15 +2737,13 @@ fn run<L: W16K2Law, T: Real>(
         }
         values = next;
     }
-    let (initial, _) = p.law.inputs(p.base, p.initial, x)?;
-    let first = g.layers[0]
-        .iter()
-        .map(|&i| g.states[i].clone())
-        .collect::<Vec<_>>();
+    let initial = &g.initial;
+    let first = &g.states[..g.layers[0].len()];
     let mut value = zero();
-    for (i, w) in remap(&first, &initial, n)? {
+    for &(i, w) in &g.initial_row {
         value = add(value, scale(values[i], w));
     }
+    check_pair(value)?;
     for (axis, query) in [
         (&n.stock_fundamental_nodes, initial.stock_fundamental),
         (&n.bond_fundamental_nodes, initial.bond_fundamental),
@@ -2559,7 +2768,7 @@ fn run<L: W16K2Law, T: Real>(
                     } else {
                         point.bond_fundamental = T::from_f64(nodes[index]);
                     }
-                    Ok(remap(&first, &point, n)?
+                    Ok(remap(first, &point, n)?
                         .into_iter()
                         .fold(zero(), |sum, (i, w)| add(sum, scale(values[i], w))))
                 };
@@ -2592,7 +2801,7 @@ fn run<L: W16K2Law, T: Real>(
             value,
             encountered_boundaries: reasons,
         },
-        g.boundaries,
+        g,
     ))
 }
 pub fn evaluate_w16_k2<L: W16K2Law, T: Real>(
@@ -2602,6 +2811,55 @@ pub fn evaluate_w16_k2<L: W16K2Law, T: Real>(
     work: &mut W16K2Work,
 ) -> Result<W16K2Evaluation<T>, W16K2Error> {
     ql_ad::TapeScope::rollback_on_err(|| Ok(run(p, prepared, x, work)?.0))
+}
+
+fn stage_forward<T: Real>(
+    stage: &Stage<T>,
+    selectors: Option<&[usize]>,
+    mut mass: Vec<T>,
+    targets: usize,
+    n: &W16K2Numerics,
+    work: &mut W16K2Work,
+    record_receipts: bool,
+) -> Result<(Vec<T>, T, f64), W16K2Error> {
+    work.started_slabs = work
+        .started_slabs
+        .checked_add(1)
+        .ok_or(W16K2Error::ResourceLimit)?;
+    let pieces = (stage.dt * n.uniformization_envelope).ceil().max(1.0) as usize;
+    let dt = stage.dt / pieces as f64;
+    let terms = n.max_uniformization_terms;
+    let count = terms
+        .checked_mul(stage.actions.len())
+        .ok_or(W16K2Error::ResourceLimit)?;
+    for _ in 0..pieces {
+        charge(work, n, count)?;
+        mass = w16_uniformized_forward(
+            &stage.generator,
+            &mass,
+            dt,
+            n.uniformization_envelope,
+            terms,
+        )?;
+    }
+    let mut out = vec![T::zero(); targets + 1];
+    let mut received = T::zero();
+    out[targets] = mass[stage.actions.len()];
+    for (i, actions) in stage.actions.iter().enumerate() {
+        let selected = selectors.map_or(0, |row| row[i]);
+        for e in &actions[selected] {
+            let moved = mass[i] * e.weight;
+            out[e.target] += moved;
+            if record_receipts {
+                received += moved * e.reward.cash;
+            }
+        }
+    }
+    if out.iter().any(|x| !x.all_lanes_finite() || x.val() < 0.0) || !received.all_lanes_finite() {
+        return Err(W16K2Error::NonFinite);
+    }
+    let tail = pieces as f64 * poisson_tail_at(n.uniformization_envelope * dt, terms);
+    Ok((out, received, tail))
 }
 
 pub fn forward_w16_k2<L: W16K2Law, T: Real>(
@@ -2645,40 +2903,15 @@ pub fn forward_w16_k2<L: W16K2Law, T: Real>(
         {
             return Err(invalid("policy shape/admissibility"));
         }
-        work.started_slabs = work
-            .started_slabs
-            .checked_add(1)
-            .ok_or(W16K2Error::ResourceLimit)?;
-        let pieces = (stage.dt * prepared.numerics.uniformization_envelope)
-            .ceil()
-            .max(1.0) as usize;
-        for _ in 0..pieces {
-            charge(
-                work,
-                &prepared.numerics,
-                prepared
-                    .numerics
-                    .max_uniformization_terms
-                    .checked_mul(n)
-                    .ok_or(W16K2Error::ResourceLimit)?,
-            )?;
-            mass = w16_uniformized_forward(
-                &stage.generator,
-                &mass,
-                stage.dt / pieces as f64,
-                prepared.numerics.uniformization_envelope,
-                prepared.numerics.max_uniformization_terms,
-            )?;
-        }
-        let mut out = vec![T::zero(); g.layers[slab + 1].len() + 1];
-        let default = out.len() - 1;
-        out[default] = mass[n];
-        for (i, &m) in mass[..n].iter().enumerate() {
-            let action = policy.map_or(0, |p| p.selectors_by_slab[slab][i]);
-            for e in &stage.actions[i][action] {
-                out[e.target] += m * e.weight;
-            }
-        }
+        let (out, _, _) = stage_forward(
+            stage,
+            policy.map(|p| p.selectors_by_slab[slab].as_slice()),
+            mass,
+            g.layers[slab + 1].len(),
+            &prepared.numerics,
+            work,
+            false,
+        )?;
         let mut indices = g.layers[slab + 1].clone();
         indices.push(prepared.states.len() - 1);
         Ok(W16K2Distribution {
@@ -2701,8 +2934,14 @@ pub fn price_w16_k2_with_tangents<L: W16K2Law>(
         }
     }
     let x = p.coordinates.iter().map(|c| c.value).collect::<Vec<_>>();
-    let scalar = evaluate_w16_k2(p, prepared, &x, work)?;
+    let (scalar, g) = run(p, prepared, &x, work)?;
+    let measured = measure(p, prepared, &g, &scalar.policy, work)?;
+    drop(g);
     let mut sensitivities = Vec::new();
+    let mut tangent_mass_errors = Vec::new();
+    let mut tangent_moment_errors = Vec::new();
+    let mut tangent_adjoint_errors = Vec::new();
+    let mut tangent_cash_reward_errors = Vec::new();
     for &column in request.columns {
         let jets = x
             .iter()
@@ -2715,14 +2954,15 @@ pub fn price_w16_k2_with_tangents<L: W16K2Law>(
                 }
             })
             .collect::<Vec<_>>();
-        let (result, boundaries) = run(p, prepared, &jets, work)?;
+        let (result, g) = run(p, prepared, &jets, work)?;
         if result.value.dirty.val.to_bits() != scalar.value.dirty.to_bits()
             || result.value.cash.val.to_bits() != scalar.value.cash.to_bits()
         {
             return Err(W16K2Error::Kernel("seed-dependent primal".into()));
         }
+        let m = measure(p, prepared, &g, &scalar.policy, work)?;
         let mut reasons = Vec::new();
-        for b in boundaries {
+        for b in g.boundaries {
             if (b.dirty.d[0] != 0.0 || b.cash.d[0] != 0.0) && !reasons.contains(&b.reason) {
                 reasons.push(b.reason);
             }
@@ -2743,25 +2983,6 @@ pub fn price_w16_k2_with_tangents<L: W16K2Law>(
             right: None,
             reasons,
         });
-    }
-    let measured = measure(p, prepared, &x, &scalar.policy, work)?;
-    let mut tangent_mass_errors = Vec::new();
-    let mut tangent_moment_errors = Vec::new();
-    let mut tangent_adjoint_errors = Vec::new();
-    let mut tangent_cash_reward_errors = Vec::new();
-    for &column in request.columns {
-        let jets = x
-            .iter()
-            .enumerate()
-            .map(|(j, &v)| {
-                if j == column {
-                    Dual::<1>::variable(v, 0)
-                } else {
-                    Dual::from_value(v)
-                }
-            })
-            .collect::<Vec<_>>();
-        let m = measure(p, prepared, &jets, &scalar.policy, work)?;
         tangent_mass_errors.push(m.mass_gaps.iter().map(|v| v.d[0].abs()).fold(0.0, f64::max));
         tangent_moment_errors.push(m.gaps.map(|v| v.d[0].abs()));
         tangent_adjoint_errors.push(m.gaps.iter().map(|v| v.d[0].abs()).fold(0.0, f64::max));
@@ -2802,7 +3023,12 @@ pub fn price_w16_k2_with_tangents<L: W16K2Law>(
         cash_reward_error: measured.reward.abs(),
         tangent_cash_reward_errors,
         first_hit_step_seconds: prepared.numerics.first_hit_step_seconds,
-        first_sale: p.conversion_windows.iter().map(|w| w.first_sale).min(),
+        first_sale: p
+            .conversion_windows
+            .iter()
+            .map(|w| w.first_sale)
+            .chain(p.initial.inventory.pending.iter().map(|lot| lot.first_sale))
+            .min(),
     };
     Ok(W16K2Report {
         policy: scalar.policy,
@@ -2821,6 +3047,9 @@ fn poisson_tail_at(mean: f64, terms: usize) -> f64 {
     let mut p = (-mean).exp();
     for k in 1..terms {
         p *= mean / k as f64;
+        if p == 0. {
+            return 0.;
+        }
     }
     p / (1.0 - mean / terms as f64)
 }
@@ -2876,7 +3105,18 @@ pub struct W16DatedJointLaw {
     pub fundamental_bounds: [(f64, f64); 2],
 }
 impl W16DatedJointLaw {
-    fn row<T: Real>(&self, s: &W16K2State<T>) -> Result<&W16DatedJointRow, W16K2Error> {
+    fn check_coordinates<T: Real>(&self, x: &[T]) -> Result<(), W16K2Error> {
+        if self
+            .loadings
+            .iter()
+            .any(|l| !l.amount.is_finite() || x.get(l.column).is_none_or(|v| !v.all_lanes_finite()))
+        {
+            return Err(invalid("law coordinate shape or value"));
+        }
+        Ok(())
+    }
+    fn row<T: Real>(&self, s: &W16K2State<T>, x: &[T]) -> Result<&W16DatedJointRow, W16K2Error> {
+        self.check_coordinates(x)?;
         let mut matches = self.rows.iter().filter(|r| {
             r.from <= s.at
                 && s.at <= r.through
@@ -2904,6 +3144,10 @@ impl W16K2Law for W16DatedJointLaw {
     }
     fn validate(&self, domain: &[W16K2Coordinate]) -> Result<(), W16K2Error> {
         if self.rows.is_empty()
+            || self
+                .rows
+                .iter()
+                .any(|r| !instant_valid(r.from) || !instant_valid(r.through) || r.through < r.from)
             || self
                 .fundamental_bounds
                 .iter()
@@ -2939,9 +3183,7 @@ impl W16K2Law for W16DatedJointLaw {
         initial: &W16K2State<f64>,
         x: &[T],
     ) -> Result<(W16K2State<T>, Vec<W16K2FixingInputs<T>>), W16K2Error> {
-        if self.loadings.iter().any(|l| l.column >= x.len()) {
-            return Err(invalid("law coordinate shape"));
-        }
+        self.check_coordinates(x)?;
         let mut s = map_state(initial);
         s.stock_fundamental = self.parameter(initial.stock_fundamental, W16LawParameter::Spot, x);
         s.bond_fundamental = self.parameter(initial.bond_fundamental, W16LawParameter::BondSpot, x);
@@ -2961,7 +3203,7 @@ impl W16K2Law for W16DatedJointLaw {
         x: &[T],
     ) -> Result<W16K2Coefficients<T>, W16K2Error> {
         use W16LawParameter::*;
-        let r = &self.row(s)?.coefficients;
+        let r = &self.row(s, x)?.coefficients;
         let taper = |v: T, (lo, hi): (f64, f64)| {
             (v - lo) * (T::from_f64(hi) - v) * (4.0 / (hi - lo).powi(2))
         };
@@ -2999,7 +3241,7 @@ impl W16K2Law for W16DatedJointLaw {
         x: &[T],
     ) -> Result<Vec<W16K2JumpAtom<T>>, W16K2Error> {
         Ok(self
-            .row(s)?
+            .row(s, x)?
             .jumps
             .iter()
             .enumerate()
@@ -3022,7 +3264,7 @@ impl W16K2Law for W16DatedJointLaw {
         x: &[T],
         action: W16ExecutionAction,
     ) -> Result<Vec<W16ExecutionAtom<T>>, W16K2Error> {
-        Ok(self.row(s)?.executions[action_index(action)]
+        Ok(self.row(s, x)?.executions[action_index(action)]
             .iter()
             .enumerate()
             .map(|(i, a)| W16ExecutionAtom {
@@ -3093,61 +3335,36 @@ struct Measurements<T> {
 fn measure<L: W16K2Law, T: Real>(
     p: &W16K2Problem<'_, L>,
     prepared: &PreparedW16K2,
-    x: &[T],
+    g: &Graph<T>,
     policy: &W16K2Policy,
     work: &mut W16K2Work,
 ) -> Result<Measurements<T>, W16K2Error> {
-    let g = rebind(p, prepared, x, work)?;
     let n = &prepared.numerics;
-    let (initial, _) = p.law.inputs(p.base, p.initial, x)?;
-    let first = g.layers[0]
-        .iter()
-        .map(|&i| g.states[i].clone())
-        .collect::<Vec<_>>();
-    let initial_row = remap(&first, &initial, n)?;
+    let first = &g.states[..g.layers[0].len()];
+    let initial_row = &g.initial_row;
     let mut mass = vec![T::zero(); first.len() + 1];
     let mut realized = T::zero();
-    for &(i, w) in &initial_row {
+    for &(i, w) in initial_row {
         mass[i] += w;
         realized += w * first[i].stock_fundamental;
     }
-    let leakage = realized - initial.stock_fundamental;
+    let leakage = realized - g.initial.stock_fundamental;
     let mut minimum = 1.0_f64;
     let mut mass_gaps = Vec::new();
     let mut reward = T::zero();
     let mut tail = 0.0;
     for (k, stage) in g.stages.iter().enumerate() {
-        work.started_slabs = work
-            .started_slabs
-            .checked_add(1)
-            .ok_or(W16K2Error::ResourceLimit)?;
-        let pieces = (stage.dt * n.uniformization_envelope).ceil().max(1.0) as usize;
-        for _ in 0..pieces {
-            charge(
-                work,
-                n,
-                n.max_uniformization_terms
-                    .checked_mul(stage.generator.off_diagonal.len())
-                    .ok_or(W16K2Error::ResourceLimit)?,
-            )?;
-            mass = w16_uniformized_forward(
-                &stage.generator,
-                &mass,
-                stage.dt / pieces as f64,
-                n.uniformization_envelope,
-                n.max_uniformization_terms,
-            )?;
-            tail += poisson_tail(n.max_uniformization_terms);
-        }
-        let mut next = vec![T::zero(); g.layers[k + 1].len() + 1];
-        let last = next.len() - 1;
-        next[last] = mass[mass.len() - 1];
-        for (i, &m) in mass[..mass.len() - 1].iter().enumerate() {
-            for e in &stage.actions[i][policy.selectors_by_slab[k][i]] {
-                next[e.target] += m * e.weight;
-                reward += m * e.weight * (e.reward.dirty - e.reward.cash);
-            }
-        }
+        let (next, receipts, slab_tail) = stage_forward(
+            stage,
+            Some(&policy.selectors_by_slab[k]),
+            mass,
+            g.layers[k + 1].len(),
+            n,
+            work,
+            true,
+        )?;
+        reward += receipts;
+        tail += slab_tail;
         minimum = next.iter().fold(minimum, |a, b| a.min(b.val()));
         mass_gaps.push(next.iter().copied().fold(T::zero(), |a, b| a + b) - T::one());
         mass = next;
@@ -3155,9 +3372,13 @@ fn measure<L: W16K2Law, T: Real>(
     let final_indices = g.layers.last().expect("final layer");
     let mut moments = [T::zero(); 10];
     let mut classified = [T::zero(); 3];
+    let mut values = Vec::with_capacity(final_indices.len());
     for (&i, &m) in final_indices.iter().zip(&mass) {
         let s = &g.states[i];
         let f = observables(s, w16_profile(p.profiles, s.at.date)?);
+        let mut terminal = [T::zero(); 11];
+        terminal[..10].copy_from_slice(&f);
+        values.push(terminal);
         for (v, a) in moments.iter_mut().zip(f) {
             *v += m * a;
         }
@@ -3170,55 +3391,54 @@ fn measure<L: W16K2Law, T: Real>(
     }
     classified[1] = mass[mass.len() - 1];
     moments[0] += classified[1];
-    let mut gaps = [T::zero(); 10];
-    for moment in 0..10 {
-        let default = T::from_f64(f64::from(moment == 0));
-        let mut values = final_indices
-            .iter()
-            .map(|&i| {
-                Ok(cash(
-                    observables(&g.states[i], w16_profile(p.profiles, g.states[i].at.date)?)
-                        [moment],
-                ))
-            })
-            .collect::<Result<Vec<_>, W16K2Error>>()?;
-        for (k, stage) in g.stages.iter().enumerate().rev() {
-            let mut v = stage
-                .actions
-                .iter()
-                .enumerate()
-                .map(|(i, a)| {
-                    a[policy.selectors_by_slab[k][i]]
-                        .iter()
-                        .fold(zero(), |sum, e| add(sum, scale(values[e.target], e.weight)))
-                })
-                .collect::<Vec<_>>();
-            let mut probability = stage.generator.clone();
-            probability.discount_rate.fill(T::zero());
-            probability.recovery.fill(cash(default));
-            let pieces = (stage.dt * n.uniformization_envelope).ceil().max(1.0) as usize;
-            for _ in 0..pieces {
-                charge(
-                    work,
-                    n,
-                    n.max_uniformization_terms
-                        .checked_mul(v.len())
-                        .ok_or(W16K2Error::ResourceLimit)?,
-                )?;
-                v = w16_uniformized_value(
-                    &probability,
-                    &v,
-                    stage.dt / pieces as f64,
-                    n.uniformization_envelope,
-                    n.max_uniformization_terms,
-                )?;
+    // The eleventh column is a backward claim on actual execution and
+    // settlement cash. Compare it with the receipts accumulated forward.
+    let mut default = [T::zero(); 11];
+    default[0] = T::one();
+    for (k, stage) in g.stages.iter().enumerate().rev() {
+        let mut continuation = Vec::with_capacity(stage.actions.len());
+        for (i, actions) in stage.actions.iter().enumerate() {
+            let mut total = [T::zero(); 11];
+            for e in &actions[policy.selectors_by_slab[k][i]] {
+                let mut payoff = values[e.target];
+                payoff[10] += e.reward.dirty;
+                for (s, x) in total.iter_mut().zip(payoff) {
+                    *s += x * e.weight;
+                }
             }
-            values = v;
+            continuation.push(total);
         }
-        let backward = initial_row
+        let pieces = (stage.dt * n.uniformization_envelope).ceil().max(1.0) as usize;
+        let dt = stage.dt / pieces as f64;
+        let count = n
+            .max_uniformization_terms
+            .checked_mul(continuation.len())
+            .and_then(|v| v.checked_mul(11))
+            .ok_or(W16K2Error::ResourceLimit)?;
+        let weights =
+            short_poisson_weights(dt, n.uniformization_envelope, n.max_uniformization_terms)?;
+        for _ in 0..pieces {
+            charge(work, n, count)?;
+            continuation = backward_columns(
+                &stage.generator,
+                continuation,
+                &weights,
+                n.uniformization_envelope,
+                false,
+                |_| default,
+            )?;
+        }
+        values = continuation;
+    }
+    let backward = |j: usize| {
+        initial_row
             .iter()
-            .fold(T::zero(), |v, &(i, w)| v + w * values[i].dirty);
-        gaps[moment] = backward - moments[moment];
+            .fold(T::zero(), |sum, &(i, w)| sum + w * values[i][j])
+    };
+    let gaps = std::array::from_fn(|j| backward(j) - moments[j]);
+    reward -= backward(10);
+    if !reward.all_lanes_finite() || gaps.iter().any(|x| !x.all_lanes_finite()) {
+        return Err(W16K2Error::NonFinite);
     }
     Ok(Measurements {
         gaps,
@@ -3265,8 +3485,8 @@ pub fn evaluate_w16_k2_second_order<L: W16K2Law, const N: usize>(
     x: &[ql_ad::Dual2<N>],
     work: &mut W16K2Work,
 ) -> Result<W16K2Evaluation<ql_ad::Dual2<N>>, W16K2Error> {
-    let (value, boundaries) = run(problem, prepared, x, work)?;
-    for boundary in boundaries {
+    let (value, graph) = run(problem, prepared, x, work)?;
+    for boundary in graph.boundaries {
         let disagrees = |v: ql_ad::Dual2<N>| {
             v.d1.iter().any(|&d| d != 0.0) || v.d2.iter().flatten().any(|&d| d != 0.0)
         };

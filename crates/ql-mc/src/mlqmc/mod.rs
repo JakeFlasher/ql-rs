@@ -12,8 +12,8 @@
 //!    $\Delta W_{2j}^{(k)} = \frac{1}{2}\Delta W_j^{(k-1)} + \sqrt{\Delta t_k / 2}\,Z_{k,j}$,
 //!    $\Delta W_{2j+1}^{(k)} = \frac{1}{2}\Delta W_j^{(k-1)} - \sqrt{\Delta t_k / 2}\,Z_{k,j}$.
 //!    Coarse increments at level $\ell$ occupy the exact prefix coordinates
-//!    $[0, d M_{\ell-1})$ of level $\ell - 1$ for machine-exact telescoping and
-//!    $O(1)$ effective dimension.
+//!    $[0, d M_{\ell-1})$ of level $\ell - 1$ under the same scramble.
+//!    Effective dimension depends on the payoff and time discretization.
 //! 2. **Coupled SDE Steppers**:
 //!    - Multi-asset correlated GBM & smooth local-volatility baskets ($d \ge 1$)
 //!      with Giles–Szpruch antithetic fine-pair Milstein coupling
@@ -26,8 +26,8 @@
 //!    Analytically integrates the principal conditional Gaussian direction on
 //!    terminal steps (multi-asset baskets, Margrabe exchange, arithmetic Asians,
 //!    basket/worst-of digitals, Romano–Touzi Heston) and intra-step
-//!    Brownian-bridge survival probabilities for 1D and 2-asset continuous
-//!    knock-out barriers.
+//!    Brownian-bridge survival for single barriers. For two correlated
+//!    barriers, multiplying marginal survivals introduces finite-step bias.
 //! 4. **$R$-Replicate Owen-Scrambled Variance & Giles–Waterhouse Allocator**:
 //!    Estimates unbiased RQMC level variance across $R \ge 8$ independent
 //!    Owen-scrambled digital-net replicates of size $N_\ell = 2^{m_\ell}$ and
@@ -67,7 +67,10 @@ pub use simd_aad::{
     try_price_and_greeks_heston_mlqmc_simd_aad,
 };
 
-use crate::{BridgeError, MAX_SOBOL_DIMENSION, QmcError, SobolFamily};
+use crate::{
+    BridgeError, MAX_SOBOL_DIMENSION, MonteCarloMoments, QmcError, SobolFamily,
+    sample_moments::{AntitheticMean, OrderedSum},
+};
 use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use ql_ad::{F64x8, Real, TapeVar8};
 use thiserror::Error;
@@ -210,14 +213,12 @@ impl MlqmcConfig {
         base_steps: usize,
         level: usize,
     ) -> Result<usize, MlqmcError> {
-        let steps = base_steps
-            .checked_shl(level as u32)
-            .ok_or(MlqmcError::DimensionExceeded {
-                required: usize::MAX,
-                max: MAX_SOBOL_DIMENSION,
-            })?;
-        let dim = factors
-            .checked_mul(steps)
+        // A checked shift only checks the shift count, not discarded high bits.
+        let dim = u32::try_from(level)
+            .ok()
+            .and_then(|n| 1_usize.checked_shl(n))
+            .and_then(|refinement| base_steps.checked_mul(refinement))
+            .and_then(|steps| factors.checked_mul(steps))
             .ok_or(MlqmcError::DimensionExceeded {
                 required: usize::MAX,
                 max: MAX_SOBOL_DIMENSION,
@@ -235,6 +236,15 @@ impl MlqmcConfig {
         }
         Ok(dim)
     }
+
+    // Match the first unsupported level reported by the SIMD evaluators.
+    // A genuinely adaptive run requires only its initial levels up front.
+    fn check_hierarchy(factors: usize, base_steps: usize, last: usize) -> Result<(), MlqmcError> {
+        for level in 0..=last {
+            Self::check_dimension(factors, base_steps, level)?;
+        }
+        Ok(())
+    }
 }
 
 /// Per-level summary from an adaptive MLQMC run.
@@ -248,7 +258,8 @@ pub struct MlqmcLevelReport {
     /// Unbiased RQMC variance of the level estimator $\hat Y_\ell$:
     /// $\hat V_\ell^{\mathrm{RQMC}} = \frac{1}{R(R-1)}\sum_{r=1}^R (\bar Y_{\ell,r} - \hat Y_\ell)^2$.
     pub rqmc_variance: f64,
-    /// Sampling standard error $\sqrt{\hat V_\ell^{\mathrm{RQMC}}}$ of level $\ell$.
+    /// Sampling standard error of level $\ell$. This can be positive even
+    /// when its square rounds to zero in `rqmc_variance`.
     pub standard_error: f64,
     /// Total work executed across all $R$ replicates at level $\ell$.
     pub work: f64,
@@ -260,7 +271,8 @@ pub struct MlqmcLevelReport {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MlqmcReport {
     pub estimate: f64,
-    /// Total sampling standard error $\sqrt{\sum_\ell \hat V_\ell^{\mathrm{RQMC}}}$.
+    /// Total sampling standard error. Use this field for comparisons when
+    /// the variance in squared cash units underflows.
     pub standard_error: f64,
     /// Total RQMC estimator variance $\sum_\ell \hat V_\ell^{\mathrm{RQMC}}$.
     pub total_rqmc_variance: f64,
@@ -353,6 +365,76 @@ impl MlqmcFixedAllocation {
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct RealScalar<T: Real>(pub T);
 
+// A one-dimensional conditional payoff depends on the forward and its
+// difference from strike. Keep the unrounded carry for narrow distributions.
+fn conditional_black<T: Real>(
+    [spot, strike, carry, width, cash]: [T; 5],
+    call: bool,
+    digital: bool,
+) -> T {
+    let forward = spot * carry.exp();
+    // At narrow widths even a few basis points of carry can move the
+    // forward by several standard deviations. Keep that move unrounded.
+    let gap = if width.val() <= 0.002
+        && carry.val().abs() <= 0.01
+        && (spot.val() - strike.val()).abs() <= 0.01 * strike.val()
+    {
+        spot.mul_add(carry.exp_m1(), spot - strike)
+    } else {
+        ql_math::scaled_math::forward_gap(spot, strike, carry, forward)
+    };
+    if width.val() == 0. || strike.val() <= 0. {
+        // Both sampled cash digitals pay on a true tie. Rounding the
+        // forward before comparison can falsely turn a gain into a tie.
+        let signed = if call { gap } else { -gap };
+        return if digital {
+            signed.select_ge_zero(cash, T::zero())
+        } else {
+            cash * signed.max_val(T::zero())
+        };
+    }
+    if digital {
+        ql_vol::black76_digital_with_difference(forward, strike, gap, width, cash, call)
+    } else {
+        ql_vol::black76_price_with_difference(forward, strike, gap, width, T::one(), cash, call)
+    }
+}
+
+// Terminal European cash is homogeneous in S₀ exp(-qT) and K exp(-rT).
+// Use this reduction only where the random growth is independent of carry.
+// Splitting the two discounts keeps a representable product even when a
+// full discount alone underflows.
+fn discounted_european<S: MlqmcScalar>(
+    spot: S,
+    strike: S,
+    rate: S,
+    div: S,
+    t: S,
+) -> Option<(S, S)> {
+    let [s, k, r, q, expiry] = [spot, strike, rate, div, t].map(|x| x.primal_lanes()[0]);
+    if !crate::paths::discount_before_payoff(s, k, r, q, expiry) {
+        return None;
+    }
+    let pv = |x: S, y: S| {
+        let half = (-(y * t).mul_f64(0.5)).exp();
+        x * half * half
+    };
+    Some((pv(spot, div), pv(strike, rate)))
+}
+
+// Compare with either log(S) or the centered path log(S/S₀).
+fn log_level<S: MlqmcScalar>(level: S, spot: S, log_spot: S, centered: bool) -> S {
+    if !centered {
+        level.ln()
+    } else if (level.primal_lanes()[0] - spot.primal_lanes()[0]).abs()
+        <= 0.5 * spot.primal_lanes()[0]
+    {
+        ((level - spot) / spot).ln_1p()
+    } else {
+        level.ln() - log_spot
+    }
+}
+
 pub(crate) trait MlqmcScalar:
     Copy
     + Clone
@@ -369,6 +451,7 @@ pub(crate) trait MlqmcScalar:
     type Shock: Copy;
     const LANES: usize;
     fn needs_second_order() -> bool;
+    fn conditional_black(input: [Self; 5], call: bool, digital: bool) -> Self;
 
     fn zero() -> Self;
     fn one() -> Self;
@@ -379,6 +462,15 @@ pub(crate) trait MlqmcScalar:
     fn primal_lanes(self) -> [f64; 8];
     fn all_lanes_finite(self, valid_lanes: usize) -> bool;
     fn has_nonzero_derivative_lanes(self) -> bool;
+
+    fn midpoint(self, other: Self) -> Self {
+        let sum = self + other;
+        if sum.all_lanes_finite(Self::LANES) {
+            sum.mul_f64(0.5)
+        } else {
+            self.mul_f64(0.5) + other.mul_f64(0.5)
+        }
+    }
 
     fn mul_f64(self, c: f64) -> Self;
     fn add_f64(self, c: f64) -> Self;
@@ -466,6 +558,11 @@ impl<T: Real> MlqmcScalar for RealScalar<T> {
     #[inline(always)]
     fn needs_second_order() -> bool {
         T::needs_second_order()
+    }
+
+    #[inline]
+    fn conditional_black(input: [Self; 5], call: bool, digital: bool) -> Self {
+        Self(conditional_black(input.map(|x| x.0), call, digital))
     }
 
     #[inline(always)]
@@ -577,6 +674,39 @@ impl MlqmcScalar for TapeVar8 {
     #[inline(always)]
     fn needs_second_order() -> bool {
         false
+    }
+
+    fn conditional_black(input: [Self; 5], call: bool, digital: bool) -> Self {
+        let [spot, strike, carry, width, cash] = input;
+        if width.to_array().iter().any(|&w| w <= 0.002 || w > 12.) {
+            // Recover each lane's local partials from the shared scalar Black
+            // kernel. Keep the batch on the existing first-order SIMD tape.
+            let jets: [_; 8] = std::array::from_fn(|lane| {
+                let active =
+                    std::array::from_fn(|i| ql_ad::Dual::<5>::variable(input[i].val()[lane], i));
+                conditional_black(active, call, digital)
+            });
+            return ql_ad::SimdTapeScope::with_active(|tape| {
+                let value = F64x8::from_array(jets.map(|x| x.val));
+                let mut out = tape.constant(value);
+                for (i, x) in input.iter().enumerate() {
+                    let weight = F64x8::from_array(jets.map(|x| x.d[i]));
+                    out = tape.record_binary(out, x.raw(), value, F64x8::splat(1.), weight);
+                }
+                Self(out)
+            });
+        }
+        let f = spot * carry.exp();
+        let k = (-strike).select_ge_zero(f, strike);
+        let sign = if call { 1. } else { -1. };
+        let m = (f / k).ln() / width;
+        let lo = ((m - width * 0.5) * sign).norm_cdf();
+        if digital {
+            return cash * lo;
+        }
+        let hi = ((m + width * 0.5) * sign).norm_cdf();
+        let bs = (f * hi - k * lo) * sign;
+        cash * (-strike).select_ge_zero(if call { f - strike } else { Self::zero() }, bs)
     }
 
     #[inline(always)]
@@ -691,33 +821,129 @@ pub(crate) fn any_active_lane_le<S: MlqmcScalar>(x: S, threshold: f64, valid_lan
         .any(|&v| !v.is_finite() || v <= threshold)
 }
 
-/// Compute mean and unbiased RQMC estimator variance across replicate means,
-/// centered on `rep_means[0]` to preserve precision on large cash offsets.
-#[inline]
-pub(crate) fn rqmc_mean_and_variance(rep_means: &[f64]) -> (f64, f64) {
-    let r = rep_means.len();
-    if r == 0 {
-        return (0.0, 0.0);
-    }
-    let rf = r as f64;
-    let base = rep_means[0];
-    let mut mean_shift = 0.0;
-    for &m in rep_means {
-        mean_shift += m - base;
-    }
-    mean_shift /= rf;
-    let mean = base + mean_shift;
-    let var = if r >= 2 {
-        let mut sum_sq = 0.0;
-        for &m in rep_means {
-            let diff = (m - base) - mean_shift;
-            sum_sq += diff * diff;
+// Keep the sampling error in cash units when the variance underflows.
+// Preserve the original variance summation for ordinary-sized estimates.
+#[derive(Clone, Copy, Debug, Default)]
+struct SamplingVariance {
+    variance: f64,
+    standard_error: f64,
+}
+
+impl SamplingVariance {
+    fn from_error(standard_error: f64) -> Self {
+        Self {
+            variance: standard_error * standard_error,
+            standard_error,
         }
-        sum_sq / (rf * (rf - 1.0))
-    } else {
-        0.0
-    };
-    (mean, var)
+    }
+
+    fn combine(self, other: Self) -> Self {
+        let variance = self.variance + other.variance;
+        if variance.is_normal() {
+            Self {
+                variance,
+                standard_error: variance.sqrt(),
+            }
+        } else {
+            Self::from_error(self.standard_error.hypot(other.standard_error))
+        }
+    }
+}
+
+impl From<crate::SampleError> for MlqmcError {
+    fn from(_: crate::SampleError) -> Self {
+        Self::Numerical("invalid MLQMC sample or statistic")
+    }
+}
+
+fn fixed_price<T: Real>(
+    alloc: &MlqmcFixedAllocation,
+    params: bridge::SobolLevelParams,
+    mut payoff: impl FnMut(usize, HierarchicalBrownianIncrements<'_>) -> Result<T, MlqmcError>,
+) -> Result<T, MlqmcError> {
+    MlqmcConfig::check_hierarchy(
+        params.factors,
+        params.base_steps,
+        alloc.log2_points_per_level.len() - 1,
+    )?;
+    let mut total = OrderedSum::default();
+    for (level, &m) in alloc.log2_points_per_level.iter().enumerate() {
+        let mut level_mean = AntitheticMean::new(false);
+        bridge::for_each_replicate_tree(level, params, |tree| {
+            let mut net = AntitheticMean::new(false);
+            for ordinal in 0..(1_u32 << m) {
+                let value = payoff(level, tree.sample_increments_at(ordinal)?)?;
+                if !value.all_lanes_finite() {
+                    return Err(MlqmcError::Numerical(
+                        "non-finite AD lane in MLQMC evaluation",
+                    ));
+                }
+                net.push(value);
+            }
+            level_mean.push(net.finish()?);
+            Ok(())
+        })?;
+        total.add(level_mean.finish()?);
+    }
+    let estimate = total.value();
+    if !estimate.all_lanes_finite() {
+        return Err(MlqmcError::Numerical(
+            "non-finite AD output in MLQMC pricer",
+        ));
+    }
+    Ok(estimate)
+}
+
+#[derive(Clone, Debug)]
+struct Net {
+    points: MonteCarloMoments,
+    mean: f64,
+}
+
+impl Net {
+    fn new(points: MonteCarloMoments) -> Result<Self, MlqmcError> {
+        Ok(Self {
+            mean: points.sample_mean()?,
+            points,
+        })
+    }
+}
+
+/// Preserve the two-pass centered reduction for ordinary replicates.
+/// Near cancellation, tightly clustered replicates, and lost squares require
+/// the low part of each net mean and scaled dispersion.
+fn rqmc_mean_and_variance<'a>(
+    nets: impl ExactSizeIterator<Item = &'a Net> + Clone,
+) -> Result<(f64, SamplingVariance), MlqmcError> {
+    let means = nets.clone().map(|n| n.mean);
+    let base = means.clone().next().expect("nonempty allocation");
+    if means.len() == 1 {
+        return Ok((base, SamplingVariance::default()));
+    }
+    let r = means.len() as f64;
+    let offset = means.clone().map(|m| m - base).sum::<f64>() / r;
+    let mean = base + offset;
+    let sum_sq = means
+        .clone()
+        .map(|m| ((m - base) - offset).powi(2))
+        .sum::<f64>();
+    let variance = sum_sq / (r * (r - 1.));
+    let peak = means.map(f64::abs).fold(0., f64::max);
+    if variance.is_normal() && mean.abs() > 1e-8 * peak && sum_sq.sqrt() > 1e-8 * peak {
+        return Ok((
+            mean,
+            SamplingVariance {
+                variance,
+                standard_error: variance.sqrt(),
+            },
+        ));
+    }
+    let mut stats = MonteCarloMoments::default();
+    for net in nets {
+        stats.push_replicate_mean(&net.points)?;
+    }
+    let (mean, se) = stats.estimate()?;
+    Ok((mean, SamplingVariance::from_error(se)))
 }
 
 /// Ordinary least squares slope of `y` on `x` for `(x, y)` pairs.

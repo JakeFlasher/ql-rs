@@ -561,3 +561,32 @@ fn three_genuinely_active_issues_can_certify_a_tight_strike_bracket() {
     assert!(left.seller_npv + left.npv_error_bound < 0.);
     assert!(right.seller_npv - right.npv_error_bound > 0.);
 }
+
+#[test]
+fn fractional_face_retains_the_sign_and_bounds_of_the_delivery_invoice() {
+    let notes = vec![issue(1, zero(0.01, 0.00953, 730), 0.505, on(365))];
+    for sigma in [0., 0.015] {
+        let p = prepare(notes.clone(), 365, 365, 0., sigma, DeliveryForward);
+        let k = 188.7128712871287;
+        // Exact binary input fractions in (K * CF − 100 * cash / face) * 1000.
+        let v = p.physical_forward_value(k, opt(1e-28)).unwrap();
+        contains(
+            v.seller_npv,
+            -3.2110686497016483e-12,
+            v.npv_error_bound,
+            1.61e-28,
+        );
+        assert!(v.npv_error_bound < 1e-24);
+        assert_eq!(v.seller_npv, v.expected_seller_cash);
+        let quote = p
+            .fair_physical_forward(GaussianEnvelopeOptions {
+                abs_tolerance: 7e-15,
+                max_intervals: 1,
+            })
+            .unwrap();
+        assert_eq!((quote.quote_100, quote.intervals), (k, 1));
+        assert!(quote.error_bound <= 7e-15);
+        // True par equals K plus 6.35855e-15 points, smaller than one ulp of K.
+        assert!(((quote.quote_100 - k) - 6.358551781587424e-15).abs() <= quote.error_bound);
+    }
+}

@@ -10,17 +10,19 @@
 //!   coupons (`QuantExt::DurationAdjustedCmsCoupon`, `DurationAdjustedCmsCouponTsrPricer`) under
 //!   linear and exponential TSR annuity mappings over Normal or Shifted-SABR swaption smiles.
 
-use crate::g2::decay_ratio;
+use crate::cms::integrate_smile;
+use crate::dated_capfloor::coupon_gap;
 use crate::quadrature::gauss_legendre;
-use ql_ad::{Real, TapeScope};
-use ql_curves::YieldTermStructure;
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
+use ql_curves::{YieldTermStructure, forecast_log_growth};
 use ql_instruments::SwapType;
+use ql_math::ou_moments::decay_ratio;
 use ql_models::IrLgm1fParametrization;
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, DayCounter, Period,
     ScheduleBuilder, TimeError,
 };
-use ql_vol::{AdSabrSmile, OptionletModel, bachelier_price, normal_sabr_vol};
+use ql_vol::{AdSabrSmile, OptionletModel, normal_sabr_vol};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -106,7 +108,7 @@ fn checked_df<T: Real>(
 #[inline]
 fn curve_time(ref_date: Date, target: Date, clock: &DayCounter) -> Result<f64, DsfCdiCmsError> {
     req_dates(target >= ref_date, "target precedes curve reference")?;
-    let t = clock.year_fraction(ref_date, target, None, None);
+    let t = ql_curves::curve_time(clock, ref_date, target);
     req_dates(t.is_finite() && t >= 0.0, "invalid curve year fraction")?;
     Ok(t)
 }
@@ -125,39 +127,8 @@ pub fn lgm1f_futures_mean_shift<T: Real>(
         if t_delivery <= 0.0 {
             return Ok(T::zero());
         }
-        let h_td = lgm.h(t_delivery);
-        let mut pts = Vec::with_capacity(lgm.knot_times().len() + 2);
-        pts.push(0.0);
-        pts.extend(
-            lgm.knot_times()
-                .iter()
-                .copied()
-                .filter(|&k| k > 0.0 && k < t_delivery),
-        );
-        pts.push(t_delivery);
-
-        let gl = gauss_legendre(16);
-        let mut total = T::zero();
-        for seg in pts.windows(2) {
-            let (a, b) = (seg[0], seg[1]);
-            if b <= a {
-                continue;
-            }
-            let n_sub = ((b - a) / 5.0).ceil().max(1.0) as usize;
-            let step = (b - a) / (n_sub as f64);
-            for s in 0..n_sub {
-                let lo = a + (s as f64) * step;
-                let hi = if s + 1 == n_sub { b } else { lo + step };
-                let (mid, half) = (0.5 * (lo + hi), 0.5 * (hi - lo));
-                let mut acc = T::zero();
-                for (&x, &w) in gl.nodes().iter().zip(gl.weights().iter()) {
-                    let u = mid + half * x;
-                    let a_u = lgm.alpha(u);
-                    acc += (h_td - lgm.h(u)) * a_u * a_u * w;
-                }
-                total += acc * half;
-            }
-        }
+        let (total, _) =
+            crate::multileg_lgm_solvers::lgm_coupon_moments(lgm, 0., t_delivery, false);
         req_num(total.all_lanes_finite(), "non-finite LGM shift")?;
         Ok(total)
     })
@@ -192,7 +163,8 @@ pub struct DsfFloatingCoupon<T: Real = f64> {
 /// Valuation output for [`DeliverableSwapFuture`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DsfPriceResult<T: Real = f64> {
-    /// Strata discounting decimal price $1 + V_{\text{swap}}(0)/(N_{\text{swap}} P_d(0, T_d))$.
+    /// Forward decimal price $1 + V_{\text{swap}}(0)/(N_{\text{swap}} P_d(0, T_d))$.
+    /// With LGM the swap PV includes any index payment-lag adjustment.
     pub decimal_price_disc: T,
     /// LGM1F daily-margining futures-vs-forward convexity adjustment
     /// $\mathbb{E}^{\mathbb{Q}}[V_{\text{swap}}(T_d)/N_{\text{swap}}]
@@ -250,64 +222,68 @@ impl<T: Real> DeliverableSwapFuture<T> {
         fixed_coupons: Vec<DsfFixedCoupon>,
         floating_coupons: Vec<DsfFloatingCoupon<T>>,
     ) -> Result<Self, DsfCdiCmsError> {
-        TapeScope::rollback_on_err(|| {
-            if let Some(ltd) = last_trade_date
-                && ltd > delivery_date
-            {
-                return Err(DsfCdiCmsError::InvalidDates(
-                    "DSF last_trade_date must be <= delivery_date",
-                ));
-            }
-            if !contract_notional.all_lanes_finite()
-                || contract_notional.val() <= 0.0
-                || !swap_notional.all_lanes_finite()
-                || swap_notional.val() <= 0.0
-                || !fixed_rate.all_lanes_finite()
-            {
-                return Err(DsfCdiCmsError::InvalidTerms(
-                    "DSF notionals must be finite and positive; fixed_rate must be finite",
-                ));
-            }
-            if fixed_coupons.is_empty() || floating_coupons.is_empty() {
-                return Err(DsfCdiCmsError::InvalidTerms(
-                    "DSF underlying swap requires non-empty fixed and floating legs",
-                ));
-            }
-            let bad_fixed = fixed_coupons.iter().any(|c| {
-                c.accrual_start < delivery_date
-                    || c.accrual_start >= c.accrual_end
-                    || c.payment_date < delivery_date
-                    || !c.accrual_fraction.is_finite()
-                    || c.accrual_fraction <= 0.0
-            });
-            let bad_float = floating_coupons.iter().any(|c| {
-                c.accrual_start < delivery_date
-                    || c.accrual_start >= c.accrual_end
-                    || c.fixing_start < delivery_date
-                    || c.fixing_start >= c.fixing_end
-                    || c.payment_date < delivery_date
-                    || !c.accrual_fraction.is_finite()
-                    || c.accrual_fraction <= 0.0
-                    || !c.index_accrual_fraction.is_finite()
-                    || c.index_accrual_fraction <= 0.0
-                    || !c.spread.all_lanes_finite()
-            });
-            if bad_fixed || bad_float {
-                return Err(DsfCdiCmsError::InvalidDates(
-                    "invalid DSF coupon dates or accruals",
-                ));
-            }
-            Ok(Self {
-                delivery_date,
-                last_trade_date,
-                contract_notional,
-                swap_notional,
-                fixed_rate,
-                is_receiver,
-                fixed_coupons,
-                floating_coupons,
-            })
-        })
+        let value = Self {
+            delivery_date,
+            last_trade_date,
+            contract_notional,
+            swap_notional,
+            fixed_rate,
+            is_receiver,
+            fixed_coupons,
+            floating_coupons,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    fn validate(&self) -> Result<(), DsfCdiCmsError> {
+        if let Some(ltd) = self.last_trade_date
+            && ltd > self.delivery_date
+        {
+            return Err(DsfCdiCmsError::InvalidDates(
+                "DSF last_trade_date must be <= delivery_date",
+            ));
+        }
+        if !self.contract_notional.all_lanes_finite()
+            || self.contract_notional.val() <= 0.0
+            || !self.swap_notional.all_lanes_finite()
+            || self.swap_notional.val() <= 0.0
+            || !self.fixed_rate.all_lanes_finite()
+        {
+            return Err(DsfCdiCmsError::InvalidTerms(
+                "DSF notionals must be finite and positive; fixed_rate must be finite",
+            ));
+        }
+        if self.fixed_coupons.is_empty() || self.floating_coupons.is_empty() {
+            return Err(DsfCdiCmsError::InvalidTerms(
+                "DSF underlying swap requires non-empty fixed and floating legs",
+            ));
+        }
+        let bad_fixed = self.fixed_coupons.iter().any(|c| {
+            c.accrual_start < self.delivery_date
+                || c.accrual_start >= c.accrual_end
+                || c.payment_date < self.delivery_date
+                || !c.accrual_fraction.is_finite()
+                || c.accrual_fraction <= 0.0
+        });
+        let bad_float = self.floating_coupons.iter().any(|c| {
+            c.accrual_start < self.delivery_date
+                || c.accrual_start >= c.accrual_end
+                || c.fixing_start < self.delivery_date
+                || c.fixing_start >= c.fixing_end
+                || c.payment_date < self.delivery_date
+                || !c.accrual_fraction.is_finite()
+                || c.accrual_fraction <= 0.0
+                || !c.index_accrual_fraction.is_finite()
+                || c.index_accrual_fraction <= 0.0
+                || !c.spread.all_lanes_finite()
+        });
+        if bad_fixed || bad_float {
+            return Err(DsfCdiCmsError::InvalidDates(
+                "invalid DSF coupon dates or accruals",
+            ));
+        }
+        Ok(())
     }
 
     /// Build a standard receiver (default CME/Strata) or payer DSF from vanilla swap schedules.
@@ -408,7 +384,8 @@ impl<T: Real> DeliverableSwapFuture<T> {
         self.price(as_of, discount_curve, forward_curve, curve_clock, None)
     }
 
-    /// Price with exact LGM1F daily-margining futures-vs-forward convexity adjustment.
+    /// Price with the LGM1F payment-lag correction in the underlying swap
+    /// PV and the daily-margining futures-vs-forward adjustment separately.
     pub fn price_with_lgm<D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Sized>(
         &self,
         as_of: Date,
@@ -436,7 +413,23 @@ impl<T: Real> DeliverableSwapFuture<T> {
         curve_clock: &DayCounter,
         lgm: Option<&IrLgm1fParametrization<T>>,
     ) -> Result<DsfPriceResult<T>, DsfCdiCmsError> {
+        self.price_and_forward_value(as_of, discount_curve, forward_curve, curve_clock, lgm)
+            .map(|(price, _)| price)
+    }
+
+    fn price_and_forward_value<
+        D: YieldTermStructure<T> + ?Sized,
+        F: YieldTermStructure<T> + ?Sized,
+    >(
+        &self,
+        as_of: Date,
+        discount_curve: &D,
+        forward_curve: &F,
+        curve_clock: &DayCounter,
+        lgm: Option<&IrLgm1fParametrization<T>>,
+    ) -> Result<(DsfPriceResult<T>, T), DsfCdiCmsError> {
         TapeScope::rollback_on_err(|| {
+            self.validate()?;
             let (d_ref, f_ref) = (
                 discount_curve.reference_date(),
                 forward_curve.reference_date(),
@@ -447,20 +440,13 @@ impl<T: Real> DeliverableSwapFuture<T> {
             )?;
             let df_d_asof =
                 checked_df(discount_curve, curve_time(d_ref, as_of, curve_clock)?, "df")?;
-            let df_f_asof =
-                checked_df(forward_curve, curve_time(f_ref, as_of, curve_clock)?, "fwd")?;
+            checked_df(forward_curve, curve_time(f_ref, as_of, curve_clock)?, "fwd")?;
             let df_d = |d: Date| -> Result<T, DsfCdiCmsError> {
                 Ok(checked_df(
                     discount_curve,
                     curve_time(d_ref, d, curve_clock)?,
                     "disc df",
                 )? / df_d_asof)
-            };
-            let df_f = |d: Date| -> Result<T, DsfCdiCmsError> {
-                Ok(
-                    checked_df(forward_curve, curve_time(f_ref, d, curve_clock)?, "fwd df")?
-                        / df_f_asof,
-                )
             };
             let p_disc_deliv = df_d(self.delivery_date)?;
             let sign = if self.is_receiver {
@@ -471,71 +457,81 @@ impl<T: Real> DeliverableSwapFuture<T> {
             let lgm_ctx = match lgm {
                 Some(model) => {
                     let t_d = curve_time(as_of, self.delivery_date, curve_clock)?;
-                    if t_d > 0.0 {
-                        Some((model, model.h(t_d), lgm1f_futures_mean_shift(model, t_d)?))
-                    } else {
-                        None
-                    }
+                    Some((model, t_d, lgm1f_futures_mean_shift(model, t_d)?))
                 }
                 None => None,
             };
 
-            let (mut pv_fix_unit, mut pv_flt_unit) = (T::zero(), T::zero());
-            let (mut fwd_fix_unit, mut fut_fix_unit) = (T::zero(), T::zero());
-            let (mut fwd_flt_unit, mut fut_flt_unit) = (T::zero(), T::zero());
-
+            // Net fixed, spread and projected interest in separate terms.
+            // Their common coupon can mask the entire remaining index cash.
+            let mut pv = Vec::new();
+            let mut adjustment = Vec::new();
             for c in &self.fixed_coupons {
-                let cf_pv = self.fixed_rate * c.accrual_fraction * df_d(c.payment_date)?;
-                pv_fix_unit += cf_pv;
-                if let Some((model, h_d, delta_mu)) = lgm_ctx {
-                    let base = cf_pv / p_disc_deliv;
-                    let alpha_p = model.h(curve_time(as_of, c.payment_date, curve_clock)?) - h_d;
-                    fwd_fix_unit += base;
-                    fut_fix_unit += base * (-alpha_p * delta_mu).exp();
+                let df = df_d(c.payment_date)?;
+                let tau = Wide::from_f64(c.accrual_fraction);
+                pv.push((tau, [self.fixed_rate, df]));
+                if let Some((model, td, delta_mu)) = lgm_ctx
+                    && td > 0.
+                {
+                    let tp = curve_time(as_of, c.payment_date, curve_clock)?;
+                    let payment = -model.h_increment(td, tp) * delta_mu;
+                    adjustment.push((tau, [self.fixed_rate, df, payment.exp_m1()]));
                 }
             }
 
             for c in &self.floating_coupons {
-                let (p_fs, p_fe, p_dp) = (
-                    df_f(c.fixing_start)?,
-                    df_f(c.fixing_end)?,
-                    df_d(c.payment_date)?,
-                );
-                let fwd_rate = (p_fs / p_fe - T::one()) / c.index_accrual_fraction;
-                pv_flt_unit += (fwd_rate + c.spread) * c.accrual_fraction * p_dp;
-
-                if let Some((model, h_d, delta_mu)) = lgm_ctx {
-                    let t_s = curve_time(as_of, c.fixing_start, curve_clock)?;
-                    let t_e = curve_time(as_of, c.fixing_end, curve_clock)?;
-                    let t_p = curve_time(as_of, c.payment_date, curve_clock)?;
-                    let (h_s, h_e, h_p) = (model.h(t_s), model.h(t_e), model.h(t_p));
-                    let delay = ((h_e - h_s) * (h_e - h_p) * model.zeta(t_s)).exp();
-                    let scale = c.accrual_fraction / c.index_accrual_fraction;
-                    let ratio_fwd = (p_fs / p_fe) * (p_dp / p_disc_deliv) * delay * scale;
-                    let ratio_fut = ratio_fwd * (-((h_p - h_e) + (h_s - h_d)) * delta_mu).exp();
-                    let const_fwd = (c.spread - T::from_f64(1.0 / c.index_accrual_fraction))
-                        * c.accrual_fraction
-                        * (p_dp / p_disc_deliv);
-                    let const_fut = const_fwd * (-(h_p - h_d) * delta_mu).exp();
-                    fwd_flt_unit += ratio_fwd + const_fwd;
-                    fut_flt_unit += ratio_fut + const_fut;
-                }
+                let log =
+                    forecast_log_growth(c.fixing_start, c.fixing_end, forward_curve, curve_clock)
+                        .map_err(|_| DsfCdiCmsError::Numerical("invalid DSF projection"))?;
+                let df = df_d(c.payment_date)?;
+                let tau = -Wide::from_f64(c.accrual_fraction);
+                let scale = tau / c.index_accrual_fraction;
+                let interest = if let Some((model, td, delta_mu)) = lgm_ctx {
+                    let ts = curve_time(as_of, c.fixing_start, curve_clock)?;
+                    let te = curve_time(as_of, c.fixing_end, curve_clock)?;
+                    let tp = curve_time(as_of, c.payment_date, curve_clock)?;
+                    let delta_h = model.h_increment(ts, te);
+                    let delay = crate::multileg_lgm_solvers::lgm_payment_delay(
+                        model, 0., ts, delta_h, tp, te,
+                    );
+                    // Payment-measure growth belongs to the underlying swap,
+                    // including on the delivery date. Keep a small lag separate
+                    // when fixed interest may cancel the entire index coupon.
+                    let growth = log + delay;
+                    let projected = growth.exp_m1();
+                    if td > 0. {
+                        let payment = -model.h_increment(td, tp) * delta_mu;
+                        let shift = (growth + payment).exp() * (delta_h * delta_mu).exp_m1();
+                        let change = payment.exp_m1();
+                        adjustment.push((scale, [projected, df, change]));
+                        adjustment.push((tau, [c.spread, df, change]));
+                        adjustment.push((scale, [shift, df, T::one()]));
+                    }
+                    if tp != te && delay.val().abs() <= f64::EPSILON.sqrt() * log.val().abs() {
+                        pv.push((scale, [log.exp() * delay.exp_m1(), df]));
+                        log.exp_m1()
+                    } else {
+                        projected
+                    }
+                } else {
+                    log.exp_m1()
+                };
+                pv.push((scale, [interest, df]));
+                pv.push((tau, [c.spread, df]));
             }
-
-            let pv_swap_unit = sign * (pv_fix_unit - pv_flt_unit);
+            let pv_swap_unit = sign * T::sum_products(&pv);
             let swap_pv = self.swap_notional * pv_swap_unit;
-            let decimal_price_disc = T::one() + pv_swap_unit / p_disc_deliv;
-            let convexity_adjustment = if lgm_ctx.is_some() {
-                sign * ((fut_fix_unit - fut_flt_unit) - (fwd_fix_unit - fwd_flt_unit))
-            } else {
-                T::zero()
-            };
-
+            let forward_value = pv_swap_unit / p_disc_deliv;
+            let decimal_price_disc = T::one() + forward_value;
+            let convexity_adjustment = sign * T::sum_products(&adjustment) / p_disc_deliv;
             let decimal_price = decimal_price_disc + convexity_adjustment;
             let quoted_price = decimal_price * 100.0;
             let margin_index = self.margin_index(decimal_price);
 
-            if !decimal_price.all_lanes_finite()
+            if !p_disc_deliv.all_lanes_finite()
+                || p_disc_deliv.val() <= 0.
+                || !quoted_price.all_lanes_finite()
+                || !decimal_price.all_lanes_finite()
                 || !convexity_adjustment.all_lanes_finite()
                 || !swap_pv.all_lanes_finite()
                 || !margin_index.all_lanes_finite()
@@ -543,15 +539,18 @@ impl<T: Real> DeliverableSwapFuture<T> {
                 return Err(DsfCdiCmsError::Numerical("non-finite DSF valuation"));
             }
 
-            Ok(DsfPriceResult {
-                decimal_price_disc,
-                convexity_adjustment,
-                decimal_price,
-                quoted_price,
-                swap_pv,
-                delivery_discount_factor: p_disc_deliv,
-                margin_index,
-            })
+            Ok((
+                DsfPriceResult {
+                    decimal_price_disc,
+                    convexity_adjustment,
+                    decimal_price,
+                    quoted_price,
+                    swap_pv,
+                    delivery_discount_factor: p_disc_deliv,
+                    margin_index,
+                },
+                forward_value,
+            ))
         })
     }
 }
@@ -598,12 +597,26 @@ impl<T: Real> DeliverableSwapFutureTrade<T> {
     ) -> Result<DsfTradeValuation<T>, DsfCdiCmsError> {
         TapeScope::rollback_on_err(|| {
             let reference_price = self.reference_price(as_of, last_settlement_price)?;
-            let price_result =
-                self.future
-                    .price(as_of, discount_curve, forward_curve, curve_clock, lgm)?;
-            let pv = (self.future.margin_index(price_result.decimal_price)
-                - self.future.margin_index(reference_price))
-                * self.quantity;
+            let (price_result, forward_value) = self.future.price_and_forward_value(
+                as_of,
+                discount_curve,
+                forward_curve,
+                curve_clock,
+                lgm,
+            )?;
+            // Subtract the settlement before rounding the forward and
+            // convexity to an exchange quote near one.
+            let margin = |v| {
+                (
+                    Wide::from_f64(1.),
+                    [v, self.future.contract_notional, self.quantity],
+                )
+            };
+            let pv = T::sum_products(&[
+                margin(T::one() - reference_price),
+                margin(forward_value),
+                margin(price_result.convexity_adjustment),
+            ]);
             if !pv.all_lanes_finite() {
                 return Err(DsfCdiCmsError::Numerical("non-finite DSF trade PV"));
             }
@@ -619,45 +632,6 @@ impl<T: Real> DeliverableSwapFutureTrade<T> {
 // =============================================================================
 // 2. Brazilian CDI Business/252 Overnight Coupon & Swap (QuantExt)
 // =============================================================================
-
-/// Collect the ordered ANBIMA Business/252 fixing dates in `[start_date, end_date)` on `calendar`.
-fn brl_cdi_business_days(
-    start_date: Date,
-    end_date: Date,
-    calendar: &BitsetCalendar,
-) -> Result<Vec<Date>, DsfCdiCmsError> {
-    if start_date >= end_date {
-        return Err(DsfCdiCmsError::InvalidDates(
-            "BRL CDI period requires start_date < end_date",
-        ));
-    }
-    let count = calendar.business_days_between_with(start_date, end_date, true, false);
-    if count <= 0 {
-        return Err(DsfCdiCmsError::InvalidDates(
-            "BRL CDI period contains zero business days",
-        ));
-    }
-    let n = count as usize;
-    let mut days = Vec::with_capacity(n);
-    let mut d = calendar.try_adjust(start_date, BusinessDayConvention::Following)?;
-    for i in 0..n {
-        if i != 0 {
-            d = calendar.try_advance(
-                d,
-                Period::Days(1),
-                BusinessDayConvention::Following,
-                false,
-            )?;
-        }
-        if d >= end_date {
-            return Err(DsfCdiCmsError::InvalidDates(
-                "BRL CDI business-day enumeration exceeded end_date",
-            ));
-        }
-        days.push(d);
-    }
-    Ok(days)
-}
 
 /// Valuation output for [`BrlCdiOvernightCoupon`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -696,6 +670,16 @@ pub struct BrlCdiOvernightCoupon<T: Real = f64> {
     pub telescopic_value_dates: bool,
 }
 
+// Accrued interest is gross growth minus principal. Preserve the small
+// component when growth is close to either one or zero.
+fn cdi_parts<T: Real>(interest: T, gross: T) -> (T, f64) {
+    if interest.val() < -0.5 {
+        (gross, 1.)
+    } else {
+        (interest, 0.)
+    }
+}
+
 impl<T: Real> BrlCdiOvernightCoupon<T> {
     pub fn new(
         start_date: Date,
@@ -706,31 +690,35 @@ impl<T: Real> BrlCdiOvernightCoupon<T> {
         spread: T,
         telescopic_value_dates: bool,
     ) -> Result<Self, DsfCdiCmsError> {
-        TapeScope::rollback_on_err(|| {
-            if start_date >= end_date || payment_date < end_date {
-                return Err(DsfCdiCmsError::InvalidDates(
-                    "BRL CDI coupon requires start_date < end_date <= payment_date",
-                ));
-            }
-            if !notional.all_lanes_finite()
-                || notional.val() <= 0.0
-                || !gearing.all_lanes_finite()
-                || !spread.all_lanes_finite()
-            {
-                return Err(DsfCdiCmsError::InvalidTerms(
-                    "BRL CDI coupon notional must be positive and terms finite",
-                ));
-            }
-            Ok(Self {
-                start_date,
-                end_date,
-                payment_date,
-                notional,
-                gearing,
-                spread,
-                telescopic_value_dates,
-            })
-        })
+        let value = Self {
+            start_date,
+            end_date,
+            payment_date,
+            notional,
+            gearing,
+            spread,
+            telescopic_value_dates,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    fn validate(&self) -> Result<(), DsfCdiCmsError> {
+        if self.start_date >= self.end_date || self.payment_date < self.end_date {
+            return Err(DsfCdiCmsError::InvalidDates(
+                "BRL CDI coupon requires start_date < end_date <= payment_date",
+            ));
+        }
+        if !self.notional.all_lanes_finite()
+            || self.notional.val() <= 0.0
+            || !self.gearing.all_lanes_finite()
+            || !self.spread.all_lanes_finite()
+        {
+            return Err(DsfCdiCmsError::InvalidTerms(
+                "BRL CDI coupon notional must be positive and terms finite",
+            ));
+        }
+        Ok(())
     }
 
     /// Evaluate the compounded CDI coupon rate, cashflow amount, and present value at `as_of`.
@@ -741,143 +729,168 @@ impl<T: Real> BrlCdiOvernightCoupon<T> {
         forward_curve: &F,
         discount_curve: &D,
         curve_clock: &DayCounter,
-        mut historical_fixing: impl FnMut(Date) -> Option<T>,
+        historical_fixing: impl FnMut(Date) -> Option<T>,
     ) -> Result<BrlCdiCouponValue<T>, DsfCdiCmsError> {
+        self.with_interest(
+            as_of,
+            calendar,
+            forward_curve,
+            discount_curve,
+            curve_clock,
+            historical_fixing,
+        )
+        .map(|(value, _)| value)
+    }
+
+    // Keep unrounded index interest available when the swap spread and
+    // fixed payment are settled together.
+    fn with_interest<F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
+        &self,
+        as_of: Date,
+        calendar: &BitsetCalendar,
+        forward_curve: &F,
+        discount_curve: &D,
+        curve_clock: &DayCounter,
+        mut historical_fixing: impl FnMut(Date) -> Option<T>,
+    ) -> Result<(BrlCdiCouponValue<T>, T), DsfCdiCmsError> {
         TapeScope::rollback_on_err(|| {
-            let fixing_days = brl_cdi_business_days(self.start_date, self.end_date, calendar)?;
-            let n = fixing_days.len();
+            self.validate()?;
+            let count =
+                calendar.business_days_between_with(self.start_date, self.end_date, true, false);
+            req_dates(count > 0, "BRL CDI period contains zero business days")?;
+            let n = count as usize;
             let tau = (n as f64) / 252.0;
             let day_dt = 1.0 / 252.0;
 
             if self.payment_date <= as_of {
-                return Ok(BrlCdiCouponValue {
-                    compound_factor: T::one(),
-                    swaplet_rate: T::zero(),
-                    amount: T::zero(),
-                    npv: T::zero(),
-                    payment_discount_factor: T::zero(),
-                    accrual_fraction: tau,
-                    business_days: n,
-                    known_fixings: 0,
-                    projected_days: 0,
-                });
+                return Ok((
+                    BrlCdiCouponValue {
+                        compound_factor: T::one(),
+                        swaplet_rate: T::zero(),
+                        amount: T::zero(),
+                        npv: T::zero(),
+                        payment_discount_factor: T::zero(),
+                        accrual_fraction: tau,
+                        business_days: n,
+                        known_fixings: 0,
+                        projected_days: 0,
+                    },
+                    T::zero(),
+                ));
             }
 
-            let mut compound_factor = T::one();
-            let mut i = 0usize;
-
-            let apply_fixing = |cf: &mut T, r: T| -> Result<(), DsfCdiCmsError> {
-                if !r.all_lanes_finite() || r.val() <= -1.0 {
-                    return Err(DsfCdiCmsError::Numerical(
-                        "BRL CDI fixing must be finite and > -1",
-                    ));
-                }
-                *cf *= (T::one() + r).powf(day_dt);
-                Ok(())
+            // Visit only the observations we need. For a telescopic
+            // projection the two remaining endpoints suffice.
+            let next = |day| {
+                calendar.try_advance(
+                    day,
+                    Period::Days(1),
+                    BusinessDayConvention::Following,
+                    false,
+                )
             };
-            while i < n && fixing_days[i] < as_of {
-                let d = fixing_days[i];
-                let r = historical_fixing(d).ok_or(DsfCdiCmsError::MissingFixing(d))?;
-                apply_fixing(&mut compound_factor, r)?;
-                i += 1;
-            }
-            if i < n
-                && fixing_days[i] == as_of
-                && let Some(r) = historical_fixing(fixing_days[i])
-            {
-                apply_fixing(&mut compound_factor, r)?;
-                i += 1;
-            }
-
-            let (known_fixings, projected_days) = (i, n - i);
-            if i < n {
-                let f_ref = forward_curve.reference_date();
-                if f_ref > fixing_days[i] {
-                    return Err(DsfCdiCmsError::InvalidDates(
-                        "forward curve reference_date exceeds remaining CDI start date",
-                    ));
-                }
-                let end_value_date =
-                    calendar.try_adjust(self.end_date, BusinessDayConvention::Following)?;
-                if self.telescopic_value_dates {
-                    let df_s = checked_df(
-                        forward_curve,
-                        curve_time(f_ref, fixing_days[i], curve_clock)?,
-                        "CDI start df",
-                    )?;
-                    let df_e = checked_df(
-                        forward_curve,
-                        curve_time(f_ref, end_value_date, curve_clock)?,
-                        "CDI end df",
-                    )?;
-                    compound_factor *= df_s / df_e;
-                } else {
-                    for k in i..n {
-                        let d_next = if k + 1 < n {
-                            fixing_days[k + 1]
-                        } else {
-                            end_value_date
-                        };
-                        let df_k = checked_df(
-                            forward_curve,
-                            curve_time(f_ref, fixing_days[k], curve_clock)?,
-                            "CDI daily start df",
-                        )?;
-                        let df_n = checked_df(
-                            forward_curve,
-                            curve_time(f_ref, d_next, curve_clock)?,
-                            "CDI daily end df",
-                        )?;
-                        compound_factor *= df_k / df_n;
+            let mut date =
+                calendar.try_adjust(self.start_date, BusinessDayConvention::Following)?;
+            let mut logs = ql_math::sample_moments::OrderedSum::default();
+            let mut known_fixings = 0;
+            while known_fixings < n && date <= as_of {
+                let Some(rate) = historical_fixing(date) else {
+                    if date == as_of {
+                        break;
                     }
+                    return Err(DsfCdiCmsError::MissingFixing(date));
+                };
+                req_num(
+                    rate.all_lanes_finite() && rate.val() > -1.,
+                    "BRL CDI fixing must be finite and > -1",
+                )?;
+                logs.add(rate.ln_1p() * day_dt);
+                known_fixings += 1;
+                if known_fixings < n {
+                    date = next(date)?;
                 }
             }
-
-            let raw_rate = (compound_factor - T::one()) / tau;
-            let swaplet_rate = self.gearing * raw_rate + self.spread;
-            let amount =
-                self.notional * (self.gearing * (compound_factor - T::one()) + self.spread * tau);
-            let payment_discount_factor = if self.payment_date <= as_of {
-                T::zero()
-            } else {
-                let d_ref = discount_curve.reference_date();
-                if as_of < d_ref {
-                    return Err(DsfCdiCmsError::InvalidDates(
-                        "as_of precedes discount curve reference_date",
-                    ));
+            let projected_days = n - known_fixings;
+            if projected_days > 0 {
+                req_dates(
+                    forward_curve.reference_date() <= date,
+                    "forward curve reference_date exceeds remaining CDI start date",
+                )?;
+                let end = calendar.try_adjust(self.end_date, BusinessDayConvention::Following)?;
+                let periods = if self.telescopic_value_dates {
+                    1
+                } else {
+                    projected_days
+                };
+                for i in 1..=periods {
+                    let until = if i == periods { end } else { next(date)? };
+                    logs.add(
+                        forecast_log_growth(date, until, forward_curve, curve_clock)
+                            .map_err(|_| DsfCdiCmsError::Numerical("invalid CDI projection"))?,
+                    );
+                    date = until;
                 }
-                checked_df(
-                    discount_curve,
-                    curve_time(d_ref, self.payment_date, curve_clock)?,
-                    "CDI payment df",
-                )? / checked_df(
-                    discount_curve,
-                    curve_time(d_ref, as_of, curve_clock)?,
-                    "CDI as_of df",
-                )?
+            }
+            let log_growth = logs.value();
+            let compound_factor = log_growth.exp();
+            let interest = log_growth.exp_m1();
+            let (growth, principal) = cdi_parts(interest, compound_factor);
+            let one = Wide::from_f64(1.);
+            let cash = |factor, scale: Wide, spread_scale| {
+                T::sum_products(&[
+                    (scale, [self.gearing, growth, factor]),
+                    (-scale * principal, [self.gearing, T::one(), factor]),
+                    (spread_scale, [self.spread, T::one(), factor]),
+                ])
             };
+            let swaplet_rate = cash(T::one(), one / tau, one);
+            let amount = cash(self.notional, one, one * tau);
+            let d_ref = discount_curve.reference_date();
+            if as_of < d_ref {
+                return Err(DsfCdiCmsError::InvalidDates(
+                    "as_of precedes discount curve reference_date",
+                ));
+            }
+            let payment_discount_factor = checked_df(
+                discount_curve,
+                curve_time(d_ref, self.payment_date, curve_clock)?,
+                "CDI payment df",
+            )? / checked_df(
+                discount_curve,
+                curve_time(d_ref, as_of, curve_clock)?,
+                "CDI as_of df",
+            )?;
             let npv = amount * payment_discount_factor;
 
-            if ![compound_factor, swaplet_rate, amount, npv]
-                .iter()
-                .all(|v| v.all_lanes_finite())
+            if ![
+                compound_factor,
+                swaplet_rate,
+                amount,
+                npv,
+                payment_discount_factor,
+            ]
+            .iter()
+            .all(|v| v.all_lanes_finite())
             {
                 return Err(DsfCdiCmsError::Numerical(
                     "non-finite BRL CDI coupon result",
                 ));
             }
 
-            Ok(BrlCdiCouponValue {
-                compound_factor,
-                swaplet_rate,
-                amount,
-                npv,
-                payment_discount_factor,
-                accrual_fraction: tau,
-                business_days: n,
-                known_fixings,
-                projected_days,
-            })
+            Ok((
+                BrlCdiCouponValue {
+                    compound_factor,
+                    swaplet_rate,
+                    amount,
+                    npv,
+                    payment_discount_factor,
+                    accrual_fraction: tau,
+                    business_days: n,
+                    known_fixings,
+                    projected_days,
+                },
+                interest,
+            ))
         })
     }
 }
@@ -929,36 +942,41 @@ impl<T: Real> BrlCdiSwap<T> {
         spread: T,
         telescopic_value_dates: bool,
     ) -> Result<Self, DsfCdiCmsError> {
-        TapeScope::rollback_on_err(|| {
-            if start_date >= end_date || payment_date < end_date {
-                return Err(DsfCdiCmsError::InvalidDates(
-                    "BRL CDI swap requires start_date < end_date <= payment_date",
-                ));
-            }
-            if !notional.all_lanes_finite()
-                || notional.val() <= 0.0
-                || !fixed_rate.all_lanes_finite()
-                || fixed_rate.val() <= -1.0
-                || !spread.all_lanes_finite()
-            {
-                return Err(DsfCdiCmsError::InvalidTerms(
-                    "BRL CDI swap notional must be positive, fixed_rate > -1, spread finite",
-                ));
-            }
-            Ok(Self {
-                swap_type,
-                notional,
-                start_date,
-                end_date,
-                payment_date,
-                fixed_rate,
-                spread,
-                telescopic_value_dates,
-            })
-        })
+        let value = Self {
+            swap_type,
+            notional,
+            start_date,
+            end_date,
+            payment_date,
+            fixed_rate,
+            spread,
+            telescopic_value_dates,
+        };
+        value.validate()?;
+        Ok(value)
     }
 
-    /// Evaluate full swap analytics (`npv`, `fixed_leg_bps`, closed-form `fair_fixed_rate`).
+    fn validate(&self) -> Result<(), DsfCdiCmsError> {
+        if self.start_date >= self.end_date || self.payment_date < self.end_date {
+            return Err(DsfCdiCmsError::InvalidDates(
+                "BRL CDI swap requires start_date < end_date <= payment_date",
+            ));
+        }
+        if !self.notional.all_lanes_finite()
+            || self.notional.val() <= 0.0
+            || !self.fixed_rate.all_lanes_finite()
+            || self.fixed_rate.val() <= -1.0
+            || !self.spread.all_lanes_finite()
+        {
+            return Err(DsfCdiCmsError::InvalidTerms(
+                "BRL CDI swap notional must be positive, fixed_rate > -1, spread finite",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Full swap analytics. A par quote which rounds to the excluded
+    /// boundary of −100% is an error. NPV and BPS do not need that quote.
     pub fn evaluate<F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
         &self,
         as_of: Date,
@@ -969,6 +987,50 @@ impl<T: Real> BrlCdiSwap<T> {
         historical_fixing: impl FnMut(Date) -> Option<T>,
     ) -> Result<BrlCdiSwapValue<T>, DsfCdiCmsError> {
         TapeScope::rollback_on_err(|| {
+            let (mut value, interest) = self.leg_values(
+                as_of,
+                calendar,
+                forward_curve,
+                discount_curve,
+                curve_clock,
+                historical_fixing,
+            )?;
+            if self.payment_date > as_of {
+                let tau = value.accrual_fraction;
+                let (growth, principal) = cdi_parts(interest, value.compound_factor);
+                let amount = |p| coupon_gap(T::from_f64(tau), self.spread, growth, T::from_f64(p));
+                let net = amount(principal);
+                let gross = amount(principal - 1.);
+                req_num(
+                    gross.all_lanes_finite() && gross.val() > 0.,
+                    "non-positive gross floating factor for BRL CDI fair_fixed_rate",
+                )?;
+                let log = if net.val().abs() < 0.5 {
+                    net.ln_1p()
+                } else {
+                    gross.ln()
+                };
+                value.fair_fixed_rate = (log / tau).exp_m1();
+                req_num(
+                    value.fair_fixed_rate.all_lanes_finite() && value.fair_fixed_rate.val() > -1.,
+                    "unrepresentable BRL CDI fair fixed rate",
+                )?;
+            }
+            Ok(value)
+        })
+    }
+
+    fn leg_values<F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
+        &self,
+        as_of: Date,
+        calendar: &BitsetCalendar,
+        forward_curve: &F,
+        discount_curve: &D,
+        curve_clock: &DayCounter,
+        historical_fixing: impl FnMut(Date) -> Option<T>,
+    ) -> Result<(BrlCdiSwapValue<T>, T), DsfCdiCmsError> {
+        TapeScope::rollback_on_err(|| {
+            self.validate()?;
             let coupon = BrlCdiOvernightCoupon::new(
                 self.start_date,
                 self.end_date,
@@ -978,7 +1040,7 @@ impl<T: Real> BrlCdiSwap<T> {
                 self.spread,
                 self.telescopic_value_dates,
             )?;
-            let cpn_val = coupon.evaluate(
+            let (cpn_val, interest) = coupon.with_interest(
                 as_of,
                 calendar,
                 forward_curve,
@@ -992,47 +1054,70 @@ impl<T: Real> BrlCdiSwap<T> {
                 SwapType::Payer => -T::one(),
                 SwapType::Receiver => T::one(),
             };
-            let fixed_base = (T::one() + self.fixed_rate).powf(tau);
-            let fixed_leg_npv = payer_fixed * self.notional * (fixed_base - T::one()) * df_pay;
             let overnight_leg_npv = -payer_fixed * cpn_val.npv;
-            let npv = fixed_leg_npv + overnight_leg_npv;
-            let fixed_leg_bps = payer_fixed
-                * df_pay
-                * self.notional
-                * ((T::one() + self.fixed_rate + T::from_f64(1.0e-4)).powf(tau) - fixed_base);
-
-            let fair_fixed_rate = if self.payment_date <= as_of {
-                T::zero()
+            let (fixed_leg_npv, fixed_leg_bps, npv) = if self.payment_date <= as_of {
+                (T::zero(), T::zero(), T::zero())
             } else {
-                let fair_gross = cpn_val.compound_factor + self.spread * tau;
-                if !fair_gross.all_lanes_finite() || fair_gross.val() <= 0.0 {
-                    return Err(DsfCdiCmsError::Numerical(
-                        "non-positive gross floating factor for BRL CDI fair_fixed_rate",
-                    ));
-                }
-                fair_gross.powf(1.0 / tau) - T::one()
+                let fixed_log = self.fixed_rate.ln_1p() * tau;
+                let fixed = if tau == 1. {
+                    self.fixed_rate
+                } else {
+                    fixed_log.exp_m1()
+                };
+                let w = Wide::from_f64(payer_fixed.val());
+                let term = |rate| [self.notional, rate, df_pay];
+                let fixed_leg_npv = T::sum_products(&[(w, term(fixed))]);
+                // A finite +1 bp bump, not the tangent at the fixed quote.
+                let bump = T::from_f64(1e-4) / (T::one() + self.fixed_rate);
+                let fixed_growth = if tau == 1. {
+                    T::one() + self.fixed_rate
+                } else {
+                    fixed_log.exp()
+                };
+                let change = bump.ln_1p() * tau;
+                // Anchor at the bumped quote when the relative change
+                // would overflow before multiplying by the fixed growth.
+                let (base, relative) = if change.val() > 0.5 {
+                    let bumped = (T::one() + self.fixed_rate + 1e-4).ln() * tau;
+                    (bumped.exp(), -(-change).exp_m1())
+                } else {
+                    (fixed_growth, change.exp_m1())
+                };
+                let fixed_leg_bps =
+                    T::sum_products(&[(w, [self.notional, df_pay, base, relative])]);
+                let (fixed_part, fixed_principal) = cdi_parts(fixed, fixed_growth);
+                let (cdi_part, cdi_principal) = cdi_parts(interest, cpn_val.compound_factor);
+                let npv = T::sum_products(&[
+                    (w, term(fixed_part)),
+                    (-w, term(cdi_part)),
+                    (w * (cdi_principal - fixed_principal), term(T::one())),
+                    (-w * tau, term(self.spread)),
+                ]);
+                (fixed_leg_npv, fixed_leg_bps, npv)
             };
-            if ![npv, fixed_leg_bps, fair_fixed_rate]
-                .iter()
-                .all(|v| v.all_lanes_finite())
-            {
-                return Err(DsfCdiCmsError::Numerical("non-finite BRL CDI swap result"));
-            }
-
-            Ok(BrlCdiSwapValue {
-                npv,
-                fixed_leg_npv,
-                overnight_leg_npv,
-                fixed_leg_bps,
-                fair_fixed_rate,
-                compound_factor: cpn_val.compound_factor,
-                overnight_swaplet_rate: cpn_val.swaplet_rate,
-                accrual_fraction: tau,
-                business_days: cpn_val.business_days,
-                known_fixings: cpn_val.known_fixings,
-                projected_days: cpn_val.projected_days,
-                payment_discount_factor: df_pay,
-            })
+            req_num(
+                [npv, fixed_leg_npv, overnight_leg_npv, fixed_leg_bps]
+                    .iter()
+                    .all(Real::all_lanes_finite),
+                "non-finite BRL CDI swap result",
+            )?;
+            Ok((
+                BrlCdiSwapValue {
+                    npv,
+                    fixed_leg_npv,
+                    overnight_leg_npv,
+                    fixed_leg_bps,
+                    fair_fixed_rate: T::zero(),
+                    compound_factor: cpn_val.compound_factor,
+                    overnight_swaplet_rate: cpn_val.swaplet_rate,
+                    accrual_fraction: tau,
+                    business_days: cpn_val.business_days,
+                    known_fixings: cpn_val.known_fixings,
+                    projected_days: cpn_val.projected_days,
+                    payment_discount_factor: df_pay,
+                },
+                interest,
+            ))
         })
     }
 
@@ -1046,7 +1131,7 @@ impl<T: Real> BrlCdiSwap<T> {
         clock: &DayCounter,
         hist: impl FnMut(Date) -> Option<T>,
     ) -> Result<T, DsfCdiCmsError> {
-        Ok(self.evaluate(as_of, cal, fwd, disc, clock, hist)?.npv)
+        Ok(self.leg_values(as_of, cal, fwd, disc, clock, hist)?.0.npv)
     }
 
     /// Convenience accessor returning fixed-leg BPS.
@@ -1060,7 +1145,8 @@ impl<T: Real> BrlCdiSwap<T> {
         hist: impl FnMut(Date) -> Option<T>,
     ) -> Result<T, DsfCdiCmsError> {
         Ok(self
-            .evaluate(as_of, cal, fwd, disc, clock, hist)?
+            .leg_values(as_of, cal, fwd, disc, clock, hist)?
+            .0
             .fixed_leg_bps)
     }
 
@@ -1084,78 +1170,52 @@ impl<T: Real> BrlCdiSwap<T> {
 // 3. Duration-Adjusted CMS Coupon & TSR Pricer (QuantExt)
 // =============================================================================
 
-/// Compute `(D(S), (1 + S)^{-(duration + 1)})` for `duration >= 1`.
-#[inline]
-fn duration_sum_and_next_pow<T: Real>(
-    swap_rate: T,
-    duration: usize,
-) -> Result<(T, T), DsfCdiCmsError> {
-    let one_plus_s = T::one() + swap_rate;
-    if one_plus_s.val() <= 0.0 {
-        return Err(DsfCdiCmsError::Numerical(
-            "duration adjustment requires swap_rate > -1",
-        ));
-    }
-    let inv = T::one() / one_plus_s;
-    let (mut power, mut sum) = (inv, T::zero());
-    for _ in 0..duration {
-        sum += power;
-        power *= inv;
-    }
-    Ok((sum, power))
-}
-
-/// Exact duration adjustment factor:
-/// $D(S) = 1$ if `duration == 0`, else $\sum_{i=1}^{d} (1 + S)^{-i}$ (exact $D(0) = d$).
+/// Exact duration adjustment factor, with the removable zero-rate value d.
 pub fn cms_duration_adjustment<T: Real>(
     swap_rate: T,
     duration: usize,
 ) -> Result<T, DsfCdiCmsError> {
     TapeScope::rollback_on_err(|| {
-        if !swap_rate.all_lanes_finite() {
-            return Err(DsfCdiCmsError::Numerical("non-finite swap rate"));
-        }
+        req_num(swap_rate.all_lanes_finite(), "non-finite swap rate")?;
         if duration == 0 {
             return Ok(T::one());
         }
-        Ok(duration_sum_and_next_pow(swap_rate, duration)?.0)
+        req_num(
+            swap_rate.val() > -1.,
+            "duration adjustment requires swap_rate > -1",
+        )?;
+        let factor = ql_math::ou_moments::annuity(swap_rate, duration);
+        req_num(factor.all_lanes_finite(), "non-finite duration adjustment")?;
+        Ok(factor)
     })
 }
 
-/// Effective duration-adjusted CMS index rate $R(S) = S \cdot D(S)$ together with exact
-/// first and second derivatives $(R(S), R'(S), R''(S))$.
+/// Effective duration-adjusted CMS rate and its first two derivatives.
+/// For positive duration d, R(S) = 1 − (1 + S)^(−d).
 pub fn duration_adjusted_rate_and_derivs<T: Real>(
     swap_rate: T,
     duration: usize,
 ) -> Result<(T, T, T), DsfCdiCmsError> {
     TapeScope::rollback_on_err(|| {
-        if !swap_rate.all_lanes_finite() {
-            return Err(DsfCdiCmsError::Numerical("non-finite swap rate"));
-        }
+        req_num(swap_rate.all_lanes_finite(), "non-finite swap rate")?;
         if duration == 0 {
             return Ok((swap_rate, T::one(), T::zero()));
         }
-        let (d_sum, next_pow) = duration_sum_and_next_pow(swap_rate, duration)?;
-        let inv = T::one() / (T::one() + swap_rate);
-        let d_f = duration as f64;
-        Ok((
-            swap_rate * d_sum,
-            next_pow * d_f,
-            -(next_pow * inv) * (d_f * (d_f + 1.0)),
-        ))
+        req_num(
+            swap_rate.val() > -1.,
+            "duration adjustment requires swap_rate > -1",
+        )?;
+        let d = duration as f64;
+        let x = -swap_rate.ln_1p();
+        let r = -(x * d).exp_m1();
+        let first = (x * (d + 1.)).exp() * d;
+        let second = -(x * (d + 2.)).exp() * (d * (d + 1.));
+        req_num(
+            [r, first, second].iter().all(Real::all_lanes_finite),
+            "non-finite duration-adjusted rate or derivative",
+        )?;
+        Ok((r, first, second))
     })
-}
-
-/// Exact inverse $S^*(K) = R^{-1}(K)$ of $R(S) = S \cdot D(S)$ (`None` when $d \ge 1$ and $K \ge 1$).
-fn invert_duration_adjusted_rate<T: Real>(effective_strike: T, duration: usize) -> Option<T> {
-    if duration == 0 {
-        return Some(effective_strike);
-    }
-    let one_minus_k = T::one() - effective_strike;
-    if one_minus_k.val() <= 0.0 {
-        return None;
-    }
-    Some(one_minus_k.powf(-1.0 / (duration as f64)) - T::one())
 }
 
 /// Fixed-leg coupon schedule entry of the CMS swap index underlying a [`DurationAdjustedCmsCoupon`].
@@ -1200,48 +1260,50 @@ impl<T: Real> DurationAdjustedCmsCoupon<T> {
         gearing: T,
         spread: T,
     ) -> Result<Self, DsfCdiCmsError> {
-        TapeScope::rollback_on_err(|| {
+        let value = Self {
+            start_date,
+            end_date,
+            payment_date,
+            fixing_date,
+            swap_start_date,
+            swap_fixed_coupons,
+            notional,
+            accrual_fraction,
+            duration,
+            gearing,
+            spread,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    fn validate(&self) -> Result<(), DsfCdiCmsError> {
+        req_dates(
+            self.start_date < self.end_date
+                && self.payment_date > self.start_date
+                && self.fixing_date <= self.payment_date
+                && self.swap_start_date >= self.fixing_date,
+            "invalid CMS dates",
+        )?;
+        req_terms(!self.swap_fixed_coupons.is_empty(), "empty CMS swap leg")?;
+        let mut prev = self.swap_start_date;
+        for c in &self.swap_fixed_coupons {
             req_dates(
-                start_date < end_date
-                    && payment_date > start_date
-                    && fixing_date <= payment_date
-                    && swap_start_date >= fixing_date,
-                "invalid CMS dates",
+                c.payment_date > prev && c.accrual_fraction.is_finite() && c.accrual_fraction > 0.0,
+                "invalid CMS underlying coupon",
             )?;
-            req_terms(!swap_fixed_coupons.is_empty(), "empty CMS swap leg")?;
-            let mut prev = swap_start_date;
-            for c in &swap_fixed_coupons {
-                req_dates(
-                    c.payment_date > prev
-                        && c.accrual_fraction.is_finite()
-                        && c.accrual_fraction > 0.0,
-                    "invalid CMS underlying coupon",
-                )?;
-                prev = c.payment_date;
-            }
-            req_terms(
-                notional.all_lanes_finite()
-                    && notional.val() > 0.0
-                    && accrual_fraction.is_finite()
-                    && accrual_fraction > 0.0
-                    && gearing.all_lanes_finite()
-                    && spread.all_lanes_finite(),
-                "invalid CMS coupon terms",
-            )?;
-            Ok(Self {
-                start_date,
-                end_date,
-                payment_date,
-                fixing_date,
-                swap_start_date,
-                swap_fixed_coupons,
-                notional,
-                accrual_fraction,
-                duration,
-                gearing,
-                spread,
-            })
-        })
+            prev = c.payment_date;
+        }
+        req_terms(
+            self.notional.all_lanes_finite()
+                && self.notional.val() > 0.0
+                && self.accrual_fraction.is_finite()
+                && self.accrual_fraction > 0.0
+                && self.gearing.all_lanes_finite()
+                && self.spread.all_lanes_finite(),
+            "invalid CMS coupon terms",
+        )?;
+        Ok(())
     }
 
     /// Build a [`DurationAdjustedCmsCoupon`] generating the underlying CMS swap fixed leg automatically.
@@ -1305,7 +1367,45 @@ impl<T: Real> DurationAdjustedCmsCoupon<T> {
 
     /// Evaluate effective index fixing $S \cdot D(S)$.
     pub fn effective_index_fixing(&self, swap_rate: T) -> Result<T, DsfCdiCmsError> {
-        Ok(swap_rate * self.duration_adjustment(swap_rate)?)
+        Ok(duration_adjusted_rate_and_derivs(swap_rate, self.duration)?.0)
+    }
+
+    // Near the upper limit R(S) = 1 - (1+S)^(-d), the complementary
+    // payment can remain material long after R itself has rounded to one.
+    fn gap(&self, s: T, r: T, k: T) -> T {
+        if self.duration > 0 && r.val() > 0.5 {
+            let tail = (-s.ln_1p() * self.duration as f64).exp();
+            (-self.gearing).mul_add(tail, coupon_gap(self.gearing, T::one(), self.spread, k))
+        } else {
+            coupon_gap(self.gearing, r, self.spread, k)
+        }
+    }
+
+    // Return the exercise root and its signed distance from the forward.
+    // Invert around F when mapping the strike would round away that gap.
+    fn exercise_root(&self, f: T, k: T, gap: T) -> Option<(T, T)> {
+        let raw = (k - self.spread) / self.gearing;
+        let delta = gap / self.gearing;
+        if self.duration == 0 {
+            return Some((raw, -delta));
+        }
+        let d = self.duration as f64;
+        let tail = (-f.ln_1p() * d).exp();
+        if tail.val() > 0. && delta.val().abs() <= tail.val() * 0.5 {
+            let x = (f + 1.) * (-(delta / tail).ln_1p() / d).exp_m1();
+            return Some((f + x, x));
+        }
+        let log = if raw.val() > 0.5 {
+            let distance = coupon_gap(self.gearing, T::one(), self.spread, k) / self.gearing;
+            if distance.val() <= 0. {
+                return None;
+            }
+            distance.ln()
+        } else {
+            (-raw).ln_1p()
+        };
+        let root = (-log / d).exp_m1();
+        Some((root, root - f))
     }
 }
 
@@ -1401,88 +1501,70 @@ impl<T: Real> CmsSwaptionSmile<T> {
         }
     }
 
-    fn shifted_price(
-        forward: T,
-        strike: T,
-        expiry: f64,
-        shift: T,
-        is_call: bool,
-        vol_fn: impl FnOnce(T, T) -> Result<T, DsfCdiCmsError>,
-    ) -> Result<T, DsfCdiCmsError> {
-        let (f_s, k_s) = (forward + shift, strike + shift);
-        if f_s.val() <= 0.0 {
-            return Err(DsfCdiCmsError::InvalidTerms(
-                "shifted smile forward + shift must be > 0",
-            ));
-        }
-        if k_s.val() <= 1e-12 {
-            return Ok(if is_call {
-                (forward - strike).max_val(T::zero())
-            } else {
-                T::zero()
-            });
-        }
-        let vol = vol_fn(f_s, k_s)?;
-        if !vol.all_lanes_finite() || vol.val() < 0.0 {
-            return Err(DsfCdiCmsError::Numerical("invalid shifted swaption vol"));
-        }
-        Ok(OptionletModel::ShiftedLognormal { shift }
-            .unit_price(forward, strike, expiry, vol, is_call)?)
-    }
-
-    /// Undiscounted unit swaption price $\mathbb{E}^{\mathbb{Q}^A}[(\omega (S - K))^+]$.
-    fn unit_option_price(
+    fn quote(
         &self,
         forward: T,
         strike: T,
+        gap: T,
         expiry: f64,
-        is_call: bool,
-    ) -> Result<T, DsfCdiCmsError> {
+    ) -> Result<(OptionletModel<T>, T), DsfCdiCmsError> {
         let t = T::from_f64(expiry);
-        match *self {
-            Self::FlatNormal { vol } => {
-                Ok(bachelier_price(forward, strike, vol, t, T::one(), is_call))
+        let (model, vol) = match *self {
+            Self::FlatNormal { vol } => (OptionletModel::Normal, vol),
+            Self::FlatShiftedLognormal { vol, shift } => {
+                (OptionletModel::ShiftedLognormal { shift }, vol)
             }
             Self::NormalSabr {
                 alpha,
                 beta,
                 rho,
                 nu,
-            } => {
-                if beta.val() > 0.0 && strike.val() <= 0.0 {
-                    return Ok(if is_call {
-                        (forward - strike).max_val(T::zero())
-                    } else {
-                        T::zero()
-                    });
-                }
-                let vol = normal_sabr_vol(forward, strike, t, alpha, beta, rho, nu);
-                if !vol.all_lanes_finite() || vol.val() < 0.0 {
-                    return Err(DsfCdiCmsError::Numerical("invalid NormalSabr vol"));
-                }
-                Ok(bachelier_price(forward, strike, vol, t, T::one(), is_call))
-            }
+            } => (
+                OptionletModel::Normal,
+                normal_sabr_vol(forward, strike, t, alpha, beta, rho, nu),
+            ),
             Self::ShiftedSabr {
                 alpha,
                 beta,
                 rho,
                 nu,
                 shift,
-            } => Self::shifted_price(forward, strike, expiry, shift, is_call, |f_s, k_s| {
-                if alpha.val() == 0.0 || expiry <= 0.0 {
-                    return Ok(T::zero());
-                }
-                Ok(AdSabrSmile::try_new(f_s, t, alpha, beta, rho, nu)?.vol(k_s))
-            }),
-            Self::FlatShiftedLognormal { vol, shift } => {
-                Self::shifted_price(forward, strike, expiry, shift, is_call, |_, _| Ok(vol))
+            } => {
+                let vol = if alpha.val() == 0. || expiry == 0. {
+                    T::zero()
+                } else {
+                    AdSabrSmile::try_new(forward + shift, t, alpha, beta, rho, nu)?
+                        .vol_with_difference(strike + shift, gap)
+                };
+                (OptionletModel::ShiftedLognormal { shift }, vol)
             }
-        }
+        };
+        req_num(
+            vol.all_lanes_finite() && vol.val() >= 0.,
+            "invalid CMS swaption vol",
+        )?;
+        Ok((model, vol))
     }
 
-    #[inline]
-    fn otm_option_price(&self, forward: T, strike: T, expiry: f64) -> Result<T, DsfCdiCmsError> {
-        self.unit_option_price(forward, strike, expiry, strike.val() >= forward.val())
+    fn unit_option_price(
+        &self,
+        forward: T,
+        strike: T,
+        gap: T,
+        expiry: f64,
+        is_call: bool,
+    ) -> Result<T, DsfCdiCmsError> {
+        if self.min_strike_floor().is_some_and(|k| strike.val() <= k)
+            || matches!(*self,Self::NormalSabr{beta,..} if beta.val()>0. && strike.val()<=0.)
+        {
+            return Ok(if is_call {
+                gap.max_val(T::zero())
+            } else {
+                T::zero()
+            });
+        }
+        let (model, vol) = self.quote(forward, strike, gap, expiry)?;
+        Ok(model.unit_price_with_difference(forward, strike, gap, expiry, vol, is_call)?)
     }
 }
 
@@ -1490,21 +1572,17 @@ impl<T: Real> CmsSwaptionSmile<T> {
 /// $\mathbb{E}^{\mathbb{Q}^A}[\tilde{M}(S)] = 1$.
 #[derive(Clone, Copy, Debug)]
 enum ResolvedAnnuityMap<T: Real> {
-    Linear { s0: T, slope: T },
-    Exponential { s0: T, slope: T, inv_norm: T },
+    Linear { slope: T },
+    Exponential { slope: T, inv_norm: T },
 }
 
 impl<T: Real> ResolvedAnnuityMap<T> {
     #[inline]
-    fn eval_and_derivs(&self, s: T) -> (T, T, T) {
+    fn eval_and_derivs(&self, offset: T) -> (T, T, T) {
         match *self {
-            Self::Linear { s0, slope } => (T::one() + slope * (s - s0), slope, T::zero()),
-            Self::Exponential {
-                s0,
-                slope,
-                inv_norm,
-            } => {
-                let m = (slope * (s - s0)).exp() * inv_norm;
+            Self::Linear { slope } => (slope.mul_add(offset, T::one()), slope, T::zero()),
+            Self::Exponential { slope, inv_norm } => {
+                let m = (slope * offset).exp() * inv_norm;
                 let mp = slope * m;
                 let mpp = slope * mp;
                 (m, mp, mpp)
@@ -1544,6 +1622,12 @@ pub struct DurationAdjustedCmsValuation<T: Real = f64> {
 }
 
 /// Static-replication Terminal Swap Rate (`TSR`) pricer for [`DurationAdjustedCmsCoupon`].
+///
+/// Both mappings use the same finite strike domain for replication and
+/// normalization. The linear approximation can assign negative weight to a
+/// tail. A negative option or parity complement, or an exercise boundary
+/// beyond the sign change with material negative mass, returns
+/// [`DsfCdiCmsError::Numerical`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TsrDurationAdjustedCmsPricer<T: Real = f64> {
     pub annuity_mapping: TsrAnnuityMappingSpec<T>,
@@ -1561,41 +1645,45 @@ impl<T: Real> TsrDurationAdjustedCmsPricer<T> {
         upper_bound: f64,
         quadrature_order: usize,
     ) -> Result<Self, DsfCdiCmsError> {
-        TapeScope::rollback_on_err(|| {
-            smile.validate()?;
-            if !lower_bound.is_finite()
-                || !upper_bound.is_finite()
-                || lower_bound >= upper_bound
-                || !(4..=512).contains(&quadrature_order)
-            {
-                return Err(DsfCdiCmsError::InvalidTerms(
-                    "CMS TSR bounds must satisfy lower < upper and quadrature_order in 4..=512",
-                ));
-            }
-            match annuity_mapping {
-                TsrAnnuityMappingSpec::Linear { mean_reversion }
-                | TsrAnnuityMappingSpec::Exponential { mean_reversion } => {
-                    if !mean_reversion.all_lanes_finite() {
-                        return Err(DsfCdiCmsError::InvalidTerms(
-                            "CMS TSR mean_reversion must be finite",
-                        ));
-                    }
+        let value = Self {
+            annuity_mapping,
+            smile,
+            lower_bound,
+            upper_bound,
+            quadrature_order,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    fn validate(&self) -> Result<(), DsfCdiCmsError> {
+        self.smile.validate()?;
+        if !self.lower_bound.is_finite()
+            || !self.upper_bound.is_finite()
+            || self.lower_bound >= self.upper_bound
+            || !(4..=512).contains(&self.quadrature_order)
+        {
+            return Err(DsfCdiCmsError::InvalidTerms(
+                "CMS TSR bounds must satisfy lower < upper and quadrature_order in 4..=512",
+            ));
+        }
+        match self.annuity_mapping {
+            TsrAnnuityMappingSpec::Linear { mean_reversion }
+            | TsrAnnuityMappingSpec::Exponential { mean_reversion } => {
+                if !mean_reversion.all_lanes_finite() {
+                    return Err(DsfCdiCmsError::InvalidTerms(
+                        "CMS TSR mean_reversion must be finite",
+                    ));
                 }
-                TsrAnnuityMappingSpec::LinearExplicit { slope }
-                | TsrAnnuityMappingSpec::ExponentialExplicit { slope } => {
-                    if !slope.all_lanes_finite() {
-                        return Err(DsfCdiCmsError::InvalidTerms("CMS TSR slope must be finite"));
-                    }
+            }
+            TsrAnnuityMappingSpec::LinearExplicit { slope }
+            | TsrAnnuityMappingSpec::ExponentialExplicit { slope } => {
+                if !slope.all_lanes_finite() {
+                    return Err(DsfCdiCmsError::InvalidTerms("CMS TSR slope must be finite"));
                 }
             }
-            Ok(Self {
-                annuity_mapping,
-                smile,
-                lower_bound,
-                upper_bound,
-                quadrature_order,
-            })
-        })
+        }
+        Ok(())
     }
 
     fn resolve_context<D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Sized>(
@@ -1607,6 +1695,8 @@ impl<T: Real> TsrDurationAdjustedCmsPricer<T> {
         curve_clock: &DayCounter,
         historical_fixing: Option<T>,
     ) -> Result<ResolvedCmsContext<T>, DsfCdiCmsError> {
+        self.validate()?;
+        coupon.validate()?;
         let d_ref = discount_curve.reference_date();
         let f_ref = forward_curve.reference_date();
         if as_of < d_ref || as_of < f_ref {
@@ -1643,17 +1733,14 @@ impl<T: Real> TsrDurationAdjustedCmsPricer<T> {
                 expiry: 0.0,
                 lower: self.lower_bound,
                 upper: self.upper_bound,
-                mapping: ResolvedAnnuityMap::Linear {
-                    s0: s_fix,
-                    slope: T::zero(),
-                },
+                mapping: ResolvedAnnuityMap::Linear { slope: T::zero() },
                 payment_df,
             });
         }
 
         let expiry = curve_time(as_of, coupon.fixing_date, curve_clock)?;
         let t_asof_f = curve_time(f_ref, as_of, curve_clock)?;
-        let df_asof_f = checked_df(forward_curve, t_asof_f, "CMS forward df at as_of")?;
+        checked_df(forward_curve, t_asof_f, "CMS forward df at as_of")?;
 
         let df_d = |d: Date| -> Result<T, DsfCdiCmsError> {
             Ok(
@@ -1661,26 +1748,23 @@ impl<T: Real> TsrDurationAdjustedCmsPricer<T> {
                     / df_asof_d,
             )
         };
-        let df_f = |d: Date| -> Result<T, DsfCdiCmsError> {
-            Ok(
-                checked_df(forward_curve, curve_time(f_ref, d, curve_clock)?, "CMS fwd")?
-                    / df_asof_f,
-            )
-        };
         let (mut annuity, mut float_leg_pv) = (T::zero(), T::zero());
-        let mut prev_p_f = df_f(coupon.swap_start_date)?;
+        let mut start = coupon.swap_start_date;
         let mut swap_dfs = Vec::with_capacity(coupon.swap_fixed_coupons.len());
         for c in &coupon.swap_fixed_coupons {
-            let (p_d, p_f) = (df_d(c.payment_date)?, df_f(c.payment_date)?);
+            let p_d = df_d(c.payment_date)?;
+            let log = forecast_log_growth(start, c.payment_date, forward_curve, curve_clock)
+                .map_err(|_| DsfCdiCmsError::Numerical("invalid CMS projection"))?;
             annuity += p_d * c.accrual_fraction;
-            float_leg_pv += (prev_p_f / p_f - T::one()) * p_d;
-            prev_p_f = p_f;
+            float_leg_pv += log.exp_m1() * p_d;
+            start = c.payment_date;
             swap_dfs.push((c.payment_date, c.accrual_fraction, p_d));
         }
         if !annuity.all_lanes_finite() || annuity.val() <= 0.0 {
             return Err(DsfCdiCmsError::Numerical("non-positive CMS swap annuity"));
         }
         let s0 = float_leg_pv / annuity;
+        req_num(s0.all_lanes_finite(), "non-finite CMS forward")?;
 
         // Effective integration domain respecting duration pole S > -1 and Shifted-SABR floor -shift.
         if coupon.duration > 0 && self.lower_bound <= -0.95 {
@@ -1703,27 +1787,24 @@ impl<T: Real> TsrDurationAdjustedCmsPricer<T> {
         }
 
         let compute_mr_slope = |mr: T| -> Result<T, DsfCdiCmsError> {
-            let g_fn = |d: Date| -> Result<T, DsfCdiCmsError> {
-                let u = curve_clock.year_fraction(coupon.fixing_date, d, None, None);
-                (u.is_finite() && u >= 0.0)
-                    .then(|| decay_ratio(mr * u) * u)
-                    .ok_or(DsfCdiCmsError::InvalidDates(
-                        "CMS payment date precedes fixing date",
-                    ))
-            };
-            let mut gx = T::zero();
+            let pay = curve_time(coupon.fixing_date, coupon.payment_date, curve_clock)?;
+            let (mut gx, mut last) = (T::zero(), T::zero());
+            let mut differences = Vec::with_capacity(swap_dfs.len());
             for &(pay_d, tau, p_d) in &swap_dfs {
-                gx += p_d * tau * g_fn(pay_d)?;
+                let u = curve_time(coupon.fixing_date, pay_d, curve_clock)?;
+                let g = decay_ratio(mr * u) * u;
+                gx += p_d * tau * g;
+                let diff = crate::dated_cms::loading_difference(mr, pay, u);
+                differences.push((Wide::from_f64(tau), [p_d, diff]));
+                last = p_d * g;
             }
-            let &(last_pay_date, _, last_disc_df) = swap_dfs
-                .last()
-                .ok_or(DsfCdiCmsError::InvalidTerms("empty CMS swap leg"))?;
-            let gamma = gx / annuity;
-            let denom = last_disc_df * g_fn(last_pay_date)? + s0 * annuity * gamma;
-            if !denom.all_lanes_finite() || denom.val().abs() <= 1e-15 {
-                return Err(DsfCdiCmsError::Numerical("singular TSR annuity slope"));
-            }
-            Ok(annuity * (gamma - g_fn(coupon.payment_date)?) / denom)
+            let shifted = T::sum_products(&differences);
+            let denom = s0.mul_add(gx, last);
+            req_num(
+                denom.all_lanes_finite() && denom.val() != 0.,
+                "singular TSR annuity slope",
+            )?;
+            Ok(shifted / denom)
         };
 
         let (is_exp, slope) = match self.annuity_mapping {
@@ -1738,12 +1819,11 @@ impl<T: Real> TsrDurationAdjustedCmsPricer<T> {
         };
         let mapping = if is_exp {
             ResolvedAnnuityMap::Exponential {
-                s0,
                 slope,
                 inv_norm: self.exponential_inv_norm(s0, expiry, slope, lower, upper)?,
             }
         } else {
-            ResolvedAnnuityMap::Linear { s0, slope }
+            ResolvedAnnuityMap::Linear { slope }
         };
 
         Ok(ResolvedCmsContext {
@@ -1768,10 +1848,13 @@ impl<T: Real> TsrDurationAdjustedCmsPricer<T> {
         upper: f64,
     ) -> Result<T, DsfCdiCmsError> {
         let slope2 = slope * slope;
-        let integral = self.integrate_split_t(s0, T::from_f64(lower), T::from_f64(upper), |u| {
-            let otm = self.smile.otm_option_price(s0, u, expiry)?;
-            Ok(slope2 * (slope * (u - s0)).exp() * otm)
-        })?;
+        let integral = self.integrate_offsets(
+            s0,
+            expiry,
+            T::from_f64(lower) - s0,
+            T::from_f64(upper) - s0,
+            |_, x| Ok(slope2 * (slope * x).exp()),
+        )?;
         let norm = T::one() + integral;
         if !norm.all_lanes_finite() || norm.val() <= 0.0 {
             return Err(DsfCdiCmsError::Numerical(
@@ -1781,116 +1864,140 @@ impl<T: Real> TsrDurationAdjustedCmsPricer<T> {
         Ok(T::one() / norm)
     }
 
-    /// Gauss–Legendre integration over `[lo, hi]` split at `s0` so the OTM put/call slope kink
-    /// at $S = S_0$ never lies inside a quadrature panel (preserves AD dependence on `lo`/`hi`).
-    fn integrate_split_t(
+    // Multiply the replication kernel by the OTM swaption in rate units.
+    fn integrate_offsets(
         &self,
         s0: T,
+        expiry: f64,
         lo: T,
         hi: T,
-        mut f: impl FnMut(T) -> Result<T, DsfCdiCmsError>,
+        mut kernel: impl FnMut(T, T) -> Result<T, DsfCdiCmsError>,
     ) -> Result<T, DsfCdiCmsError> {
-        if hi.val() <= lo.val() {
-            return Ok(T::zero());
-        }
-        let gl = gauss_legendre(self.quadrature_order);
-        let nodes = gl.nodes();
-        let weights = gl.weights();
-        let panels: [(T, T); 2] = if s0.val() > lo.val() && s0.val() < hi.val() {
-            [(lo, s0), (s0, hi)]
-        } else {
-            [(lo, hi), (hi, hi)]
-        };
-        let mut total = T::zero();
-        for (p_lo, p_hi) in panels {
-            if p_hi.val() <= p_lo.val() {
-                continue;
-            }
-            let half = (p_hi - p_lo) * 0.5;
-            let mut acc = T::zero();
-            for (&z, &w) in nodes.iter().zip(weights.iter()) {
-                let u = half.mul_add(T::from_f64(z + 1.0), p_lo);
-                acc += f(u)? * w;
-            }
-            total += acc * half;
-        }
-        Ok(total)
+        let (model, atm) = self.smile.quote(s0, s0, T::zero(), expiry)?;
+        let width = atm
+            * expiry.sqrt()
+            * match model {
+                OptionletModel::Normal => T::one(),
+                OptionletModel::ShiftedLognormal { shift } => s0 + shift,
+            };
+        let rule = gauss_legendre(self.quadrature_order);
+        integrate_smile(&rule, lo, hi, width, |x| {
+            let k = s0 + x;
+            Ok((
+                kernel(k, x)?,
+                self.smile
+                    .unit_option_price(s0, k, -x, expiry, x.val() >= 0.)?,
+            ))
+        })
     }
 
-    /// Raw expected duration-adjusted rate $\mathbb{E}^{\mathbb{Q}^{T_p}}[R(S)]$.
-    fn raw_swaplet_rate(
+    // E[M] = 1 in both mappings. Replicate M(S)(R(S) - R(F)) so the
+    // correction survives when the geared forward is offset by the strike.
+    fn coupon_gap_and_mean(
         &self,
         ctx: &ResolvedCmsContext<T>,
-        duration: usize,
-    ) -> Result<T, DsfCdiCmsError> {
-        let s0 = ctx.forward_swap_rate;
-        let (r0, _, _) = duration_adjusted_rate_and_derivs(s0, duration)?;
+        cpn: &DurationAdjustedCmsCoupon<T>,
+        strike: T,
+    ) -> Result<(T, T), DsfCdiCmsError> {
+        let f = ctx.forward_swap_rate;
+        let d = cpn.duration;
+        let (r0, _, _) = duration_adjusted_rate_and_derivs(f, d)?;
+        let gap = cpn.gap(f, r0, strike);
         if ctx.is_fixed {
-            return Ok(r0);
+            return Ok((gap, gap));
         }
-        let (m0, _, _) = ctx.mapping.eval_and_derivs(s0);
-        let integral =
-            self.integrate_split_t(s0, T::from_f64(ctx.lower), T::from_f64(ctx.upper), |u| {
-                let (r, rp, rpp) = duration_adjusted_rate_and_derivs(u, duration)?;
-                let (m, mp, mpp) = ctx.mapping.eval_and_derivs(u);
-                let f_pp = mpp * r + T::from_f64(2.0) * mp * rp + m * rpp;
-                Ok(f_pp * self.smile.otm_option_price(s0, u, ctx.expiry)?)
-            })?;
-        Ok(m0 * r0 + integral)
-    }
-
-    /// Raw duration-adjusted optionlet rate $\mathbb{E}^{\mathbb{Q}^{T_p}}[(\omega (R(S) - K))^+]$
-    /// ($\omega = +1$ for call/caplet, $-1$ for put/floorlet).
-    fn raw_optionlet_rate(
-        &self,
-        ctx: &ResolvedCmsContext<T>,
-        duration: usize,
-        raw_strike: T,
-        is_call: bool,
-    ) -> Result<T, DsfCdiCmsError> {
-        let s0 = ctx.forward_swap_rate;
-        let omega = if is_call { T::one() } else { -T::one() };
-        let (r0, _, _) = duration_adjusted_rate_and_derivs(s0, duration)?;
-        if ctx.is_fixed {
-            return Ok((omega * (r0 - raw_strike)).max_val(T::zero()));
-        }
-
-        let s_star = match invert_duration_adjusted_rate(raw_strike, duration) {
-            Some(s) => s,
-            None => {
-                return if is_call {
-                    Ok(T::zero())
+        let tail = (d > 0 && r0.val() > 0.5).then(|| (-f.ln_1p() * d as f64).exp());
+        let adjustment = self.integrate_offsets(
+            f,
+            ctx.expiry,
+            T::from_f64(ctx.lower) - f,
+            T::from_f64(ctx.upper) - f,
+            |u, x| {
+                let (r, rp, rpp) = duration_adjusted_rate_and_derivs(u, d)?;
+                let (m, mp, mpp) = ctx.mapping.eval_and_derivs(x);
+                let change = if d == 0 {
+                    x
+                } else if let Some(tail) = tail {
+                    tail - (-u.ln_1p() * d as f64).exp()
                 } else {
-                    Ok(raw_strike - self.raw_swaplet_rate(ctx, duration)?)
+                    r - r0
                 };
+                Ok(mpp * change + mp * rp * 2. + m * rpp)
+            },
+        )?;
+        let mean = cpn.gearing.mul_add(adjustment, gap);
+        req_num(mean.all_lanes_finite(), "non-finite CMS expectation")?;
+        Ok((gap, mean))
+    }
+
+    fn option_in_coupon_units(
+        &self,
+        ctx: &ResolvedCmsContext<T>,
+        cpn: &DurationAdjustedCmsCoupon<T>,
+        strike: T,
+        is_cap: bool,
+    ) -> Result<T, DsfCdiCmsError> {
+        let f = ctx.forward_swap_rate;
+        let (gap, mean) = self.coupon_gap_and_mean(ctx, cpn, strike)?;
+        if ctx.is_fixed {
+            return Ok((if is_cap { gap } else { -gap }).max_val(T::zero()));
+        }
+
+        // Price the out-of-the-money side and recover its complement by
+        // parity. A positive gearing makes a cap a call on the swap rate.
+        let positive = cpn.gearing.val() > 0.;
+        let cap = gap.val() < 0. || gap.val() == 0. && positive;
+        let call = cap == positive;
+        let sign = if cap { 1. } else { -1. };
+        let mut premium = T::zero();
+        if let Some((root, x0)) = cpn.exercise_root(f, strike, gap) {
+            if let ResolvedAnnuityMap::Linear { slope } = ctx.mapping
+                && slope.val() * x0.val() <= -1.
+            {
+                // Beyond F − 1/c the linear weight is negative. Its omitted
+                // mass is |c| times the OTM swaption at that crossing.
+                let mass = TapeScope::probe(|| {
+                    let x = T::from_f64(-1. / slope.val());
+                    self.smile
+                        .unit_option_price(f, f + x, -x, ctx.expiry, call)
+                        .map(|p| slope.val().abs() * p.val())
+                })?;
+                req_num(
+                    mass <= 64. * f64::EPSILON,
+                    "negative linear TSR mass at option strike",
+                )?;
             }
-        };
-
-        if (is_call && s_star.val() >= ctx.upper) || (!is_call && s_star.val() <= ctx.lower) {
-            return Ok(T::zero());
+            if ctx.lower < root.val() && root.val() < ctx.upper {
+                let (_, rp, _) = duration_adjusted_rate_and_derivs(root, cpn.duration)?;
+                let (m, _, _) = ctx.mapping.eval_and_derivs(x0);
+                let boundary = cpn.gearing.abs()
+                    * m
+                    * rp
+                    * self
+                        .smile
+                        .unit_option_price(f, root, -x0, ctx.expiry, call)?;
+                let (lo, hi) = if call {
+                    (x0, T::from_f64(ctx.upper) - f)
+                } else {
+                    (T::from_f64(ctx.lower) - f, x0)
+                };
+                let integral = self.integrate_offsets(f, ctx.expiry, lo, hi, |u, x| {
+                    let (r, rp, rpp) = duration_adjusted_rate_and_derivs(u, cpn.duration)?;
+                    let (m, mp, mpp) = ctx.mapping.eval_and_derivs(x);
+                    Ok(
+                        (mpp * cpn.gap(u, r, strike) + (mp * rp * 2. + m * rpp) * cpn.gearing)
+                            * sign,
+                    )
+                })?;
+                premium = boundary + integral;
+            }
         }
-        if (is_call && s_star.val() <= ctx.lower) || (!is_call && s_star.val() >= ctx.upper) {
-            return Ok(omega * (self.raw_swaplet_rate(ctx, duration)? - raw_strike));
-        }
-
-        let (m0, _, _) = ctx.mapping.eval_and_derivs(s0);
-        let intrinsic = m0 * (omega * (r0 - raw_strike)).max_val(T::zero());
-        let (_, rp_star, _) = duration_adjusted_rate_and_derivs(s_star, duration)?;
-        let (m_star, _, _) = ctx.mapping.eval_and_derivs(s_star);
-        let delta_term = m_star * rp_star * self.smile.otm_option_price(s0, s_star, ctx.expiry)?;
-
-        let (lo_t, hi_t) = if is_call {
-            (s_star, T::from_f64(ctx.upper))
-        } else {
-            (T::from_f64(ctx.lower), s_star)
-        };
-        let integral = self.integrate_split_t(s0, lo_t, hi_t, |u| {
-            let (r, rp, rpp) = duration_adjusted_rate_and_derivs(u, duration)?;
-            let (m, mp, mpp) = ctx.mapping.eval_and_derivs(u);
-            let f_pp = omega * (mpp * (r - raw_strike) + T::from_f64(2.0) * mp * rp + m * rpp);
-            Ok(f_pp * self.smile.otm_option_price(s0, u, ctx.expiry)?)
-        })?;
-        Ok(intrinsic + delta_term + integral)
+        let other = premium - mean * sign;
+        req_num(
+            premium.val() >= 0. && other.val() >= 0.,
+            "negative CMS optionlet or parity complement",
+        )?;
+        Ok(if is_cap == cap { premium } else { other })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1908,12 +2015,27 @@ impl<T: Real> TsrDurationAdjustedCmsPricer<T> {
         TapeScope::rollback_on_err(|| {
             req_terms(strike.all_lanes_finite(), "CMS strike must be finite")?;
             if coupon.gearing.val() == 0.0 {
+                self.validate()?;
+                coupon.validate()?;
                 let d = if is_cap {
                     coupon.spread - strike
                 } else {
                     strike - coupon.spread
                 };
-                return Ok(d.max_val(T::zero()));
+                if d.val() <= 0. || !coupon.gearing.has_nonzero_derivative_lanes() {
+                    return Ok(d.max_val(T::zero()));
+                }
+                // Away from the strike, the live gearing derivative is the
+                // signed expected index fixing even when the gearing is zero.
+                let rate = self.swaplet_rate(
+                    coupon,
+                    as_of,
+                    discount_curve,
+                    forward_curve,
+                    curve_clock,
+                    historical_fixing,
+                )?;
+                return Ok(if is_cap { rate - strike } else { strike - rate });
             }
             let ctx = self.resolve_context(
                 coupon,
@@ -1923,10 +2045,7 @@ impl<T: Real> TsrDurationAdjustedCmsPricer<T> {
                 curve_clock,
                 historical_fixing,
             )?;
-            let raw_strike = (strike - coupon.spread) / coupon.gearing;
-            let is_call = is_cap == (coupon.gearing.val() > 0.0);
-            let rate = coupon.gearing.abs()
-                * self.raw_optionlet_rate(&ctx, coupon.duration, raw_strike, is_call)?;
+            let rate = self.option_in_coupon_units(&ctx, coupon, strike, is_cap)?;
             req_num(rate.all_lanes_finite(), "non-finite CMS optionlet_rate")?;
             Ok(rate)
         })
@@ -1978,6 +2097,8 @@ impl<T: Real> TsrDurationAdjustedCmsPricer<T> {
     }
 
     /// Full coupon valuation returning swaplet rate, TSR diagnostics, coupon cashflow, and NPV.
+    /// Payment on or before `as_of` has zero NPV. The realized coupon
+    /// diagnostics still require a fixing on and after the fixing date.
     pub fn price_coupon<D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Sized>(
         &self,
         coupon: &DurationAdjustedCmsCoupon<T>,
@@ -1996,13 +2117,18 @@ impl<T: Real> TsrDurationAdjustedCmsPricer<T> {
                 curve_clock,
                 historical_fixing,
             )?;
-            let raw = self.raw_swaplet_rate(&ctx, coupon.duration)?;
-            let swaplet_rate = coupon.gearing * raw + coupon.spread;
-            let coupon_amount = coupon.notional * coupon.accrual_fraction * swaplet_rate;
+            let (_, swaplet_rate) = self.coupon_gap_and_mean(&ctx, coupon, T::zero())?;
+            let coupon_amount = T::sum_products(&[(
+                Wide::from_f64(coupon.accrual_fraction),
+                [coupon.notional, swaplet_rate],
+            )]);
             let npv = coupon_amount * ctx.payment_df;
             let duration_adjustment_atm =
                 cms_duration_adjustment(ctx.forward_swap_rate, coupon.duration)?;
-            if !npv.all_lanes_finite() || !swaplet_rate.all_lanes_finite() {
+            if ![npv, swaplet_rate, coupon_amount, ctx.mapping.slope()]
+                .iter()
+                .all(Real::all_lanes_finite)
+            {
                 return Err(DsfCdiCmsError::Numerical("non-finite CMS valuation"));
             }
             Ok(DurationAdjustedCmsValuation {

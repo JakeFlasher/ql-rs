@@ -2,11 +2,13 @@
 //! calculators (`BsmRnd`, `CevRnd`, `SquareRootCirRnd`, `HestonRnd`,
 //! `LocalVolFokkerPlanck1dRnd`), and 2D Heston-SLV FDM leverage calibration and pricing.
 
-use crate::{AdiScheme, PdeError, SinhGrid1D};
+use crate::grid2d::cir_rates;
+use crate::{AdiScheme, PdeError, SinhGrid1D, checked_grid_size};
 use ql_ad::Real;
 use ql_math::{
-    brent_solve, inv_chi_square_cdf, inv_norm_cdf_f64, lgamma_f64, norm_cdf, norm_pdf,
-    try_incomplete_gamma_pq_f64, try_noncentral_chi_square_cdf_f64,
+    brent_solve, gauss_kronrod_integrate_report_with_relative_tol, inv_chi_square_cdf,
+    inv_norm_cdf_f64, lgamma_f64, norm_cdf, norm_pdf, try_incomplete_gamma_pq_f64,
+    try_noncentral_chi_square_cdf_f64, try_noncentral_chi_square_sf_f64,
 };
 use ql_models::{Complex, HestonParams};
 
@@ -17,7 +19,7 @@ pub const TRBDF2_DEFAULT_ALPHA: f64 = 2.0 - std::f64::consts::SQRT_2;
 
 // -----------------------------------------------------------------------------
 // Special functions: lgamma, regularized incomplete gamma, non-central chi^2,
-// and adaptive Gauss-Lobatto quadrature.
+// and positive quantiles.
 // -----------------------------------------------------------------------------
 
 #[inline]
@@ -46,34 +48,46 @@ pub(crate) fn nc_chi2_pdf(df: f64, ncp: f64, x: f64) -> f64 {
         return f64::NAN;
     }
     if x <= 0.0 {
-        return if x == 0.0 && df == 2.0 {
+        return if x == 0. && df < 2. {
+            f64::INFINITY
+        } else if x == 0.0 && df == 2.0 {
             0.5 * (-0.5 * ncp).exp()
         } else {
             0.0
         };
     }
-    if ncp == 0.0 {
-        let a = 0.5 * df;
-        let z = 0.5 * x;
-        return 0.5 * ((a - 1.0) * z.ln() - z - lgamma_f64(a)).exp();
-    }
     let half_df = 0.5 * df;
     let half_l = 0.5 * ncp;
     let half_x = 0.5 * x;
-    let prod = ncp * x;
-    if prod > 1e14 {
-        // Bessel I_{nu/2-1}(sqrt(lambda x)) asymptotic: exact Gaussian-Bessel saddle.
-        let s = prod.sqrt();
-        let nu = half_df - 1.0;
-        let log_bessel =
-            s - 0.5 * (2.0 * std::f64::consts::PI * s).ln() - (4.0 * nu * nu - 1.0) / (8.0 * s);
-        let log_res =
-            -std::f64::consts::LN_2 - (half_x + half_l) + 0.5 * nu * (x / ncp).ln() + log_bessel;
-        return if log_res < -745.0 { 0.0 } else { log_res.exp() };
+    let nu = half_df - 1.;
+    let r = nu.hypot(ncp.sqrt() * x.sqrt());
+    if r >= 1e4 {
+        // DLMF 10.41.3, 10.41.10. Uniform in Bessel order and argument.
+        // Write the exponent in d = x/(nu+r)-1 to cancel the linear term
+        // analytically near the mode, even when df is as large as ncp.
+        let d = ((x - ncp) - 2. * nu) / (nu + r + ncp);
+        if d <= -1. || !d.is_finite() {
+            return 0.;
+        }
+        let w = ql_ad::ScaledJetCoeff::from_f64;
+        let log_gap = if d.abs() < 1e-3 {
+            (ql_math::scaled_math::scaled_ln_1p(w(d)) - w(d)).to_f64()
+        } else {
+            d.ln_1p() - d
+        };
+        let exponent = nu * log_gap - half_l * d * d;
+        let p2 = (nu / r).powi(2);
+        let u1 = (3. - 5. * p2) / 24.;
+        let u2 = (81. + p2 * (-462. + 385. * p2)) / 1152.;
+        return (1. + (u1 + u2 / r) / r) * exponent.exp()
+            / (2. * std::f64::consts::TAU.sqrt() * r.sqrt());
     }
+    if ncp == 0. {
+        return 0.5 * ((half_df - 1.) * half_x.ln() - half_x - lgamma_f64(half_df)).exp();
+    }
+    let prod = ncp * x;
     // Exact joint mode j* of w_j * g_j where ratio t_{j+1}/t_j = (ncp*x) / (4*(j+1)*(df/2 + j)).
-    let disc = ((half_df - 1.0) * (half_df - 1.0) + prod).sqrt();
-    let j_star = ((-half_df - 1.0 + disc) * 0.5).floor().max(0.0) as usize;
+    let j_star = ((-half_df - 1.0 + r) * 0.5).floor().max(0.0) as usize;
     let jf = j_star as f64;
     let log_t_star = -half_l + jf * half_l.ln() - lgamma_f64(jf + 1.0) - std::f64::consts::LN_2
         + (half_df + jf - 1.0) * half_x.ln()
@@ -112,198 +126,64 @@ pub(crate) fn nc_chi2_cdf(df: f64, ncp: f64, x: f64) -> f64 {
     try_noncentral_chi_square_cdf_f64(x, df, ncp).unwrap_or(f64::NAN)
 }
 
-pub(crate) fn nc_chi2_quantile(df: f64, ncp: f64, q: f64) -> f64 {
-    if q <= 0.0 {
-        return 0.0;
+// Invert in log units around a model scale. A fixed tolerance on the
+// original axis can exceed the entire lower tail or the cash unit.
+fn positive_quantile(scale: f64, q: f64, cdf: impl Fn(f64) -> f64) -> f64 {
+    if !scale.is_finite() || scale <= 0. {
+        return f64::NAN;
     }
-    if q >= 1.0 {
-        return f64::INFINITY;
-    }
-    if ncp == 0.0 {
-        return 2.0 * gamma_p_inv(0.5 * df, q);
-    }
-    let k1 = df + ncp;
-    let k2 = 2.0 * (df + 2.0 * ncp);
-    let k3 = 8.0 * (df + 3.0 * ncp);
-    let h = 1.0 - (2.0 * k1 * k3) / (3.0 * k2 * k2);
-    let p = k2 / (2.0 * k1 * k1);
-    let m = (h - 1.0) * (1.0 - 3.0 * h);
-    let z = inv_norm_cdf_f64(q);
-    let base = 1.0
-        + h * p * (h - 1.0 - 0.5 * (2.0 - h) * m * p)
-        + z * h * (2.0 * p).sqrt() * (1.0 + 0.5 * m * p);
-    let mut x = if base > 0.05 && h.abs() > 1e-4 {
-        k1 * base.powf(1.0 / h)
-    } else {
-        (k1 + z * k2.sqrt()).max(1e-8)
+    let state = |z: f64| {
+        let x = scale * z.exp();
+        if x.is_normal() {
+            x
+        } else {
+            (scale.ln() + z).exp()
+        }
     };
-    let sd = k2.sqrt();
-    let mut lo = (x * 0.25).min((k1 - 8.0 * sd).max(0.0));
-    let mut hi = (x * 2.0 + 1.0).max(k1 + 8.0 * sd);
-    while lo > 0.0 && nc_chi2_cdf(df, ncp, lo) > q {
-        hi = lo;
-        lo *= 0.25;
-        if lo < 1e-300 {
-            lo = 0.0;
-            break;
-        }
+    let gap = |z: f64| {
+        let x = state(z);
+        if x.is_infinite() { 1. - q } else { cdf(x) - q }
+    };
+    let center = gap(0.);
+    if center == 0. {
+        return scale;
     }
-    while nc_chi2_cdf(df, ncp, hi) < q && hi < 1e300 {
-        lo = hi;
-        hi *= 2.0;
+    if !center.is_finite() {
+        return f64::NAN;
     }
-    x = x.clamp(lo, hi);
-    for _ in 0..64 {
-        let c = nc_chi2_cdf(df, ncp, x);
-        let err = c - q;
-        if err.abs() <= 1e-13 * q.min(1.0 - q).max(1e-15) {
-            break;
+    let mut right = -center.signum() * std::f64::consts::LN_2;
+    let mut left = 0.0_f64;
+    // Twelve doublings span the entire positive binary64 range.
+    for _ in 0..=12 {
+        let y = gap(right);
+        if !y.is_finite() {
+            return f64::NAN;
         }
-        if err < 0.0 {
-            lo = lo.max(x);
-        } else {
-            hi = hi.min(x);
+        if y == 0. {
+            return state(right);
         }
-        let pdf = nc_chi2_pdf(df, ncp, x);
-        if pdf > 0.0 && pdf.is_finite() {
-            let cand = x - err / pdf;
-            if cand > lo && cand < hi {
-                x = cand;
-            } else {
-                x = 0.5 * (lo + hi);
-            }
-        } else {
-            x = 0.5 * (lo + hi);
+        if y.signum() != center.signum() {
+            return brent_solve(gap, left.min(right), left.max(right), 2e-15, 128)
+                .map(state)
+                .unwrap_or(f64::NAN);
         }
-        if (hi - lo) <= 4.0 * f64::EPSILON * (1.0 + x) {
-            break;
-        }
+        left = right;
+        right *= 2.;
     }
-    x
+    f64::NAN
 }
 
-/// Adaptive 4-point Gauss–Lobatto with 7-point Kronrod-Lobatto error estimator
-/// (Gander & Gautschi 2000, matching QuantLib `GaussLobattoIntegral`).
-pub(crate) fn adaptive_gauss_lobatto<F: Fn(f64) -> f64>(
-    f: &F,
-    a: f64,
-    b: f64,
-    abs_tol: f64,
-    max_evals: usize,
-) -> f64 {
-    const ALPHA: f64 = 0.816_496_580_927_726; // sqrt(2/3)
-    const BETA: f64 = 0.447_213_595_499_957_9; // 1/sqrt(5)
-
-    #[allow(clippy::too_many_arguments)]
-    fn step<F: Fn(f64) -> f64>(
-        f: &F,
-        a: f64,
-        b: f64,
-        fa: f64,
-        fb: f64,
-        tol: f64,
-        evals: &mut usize,
-        max_evals: usize,
-        depth: usize,
-    ) -> f64 {
-        let h = 0.5 * (b - a);
-        let m = 0.5 * (a + b);
-        let y_ma = f(m - ALPHA * h);
-        let y_mb = f(m - BETA * h);
-        let y_m = f(m);
-        let y_pb = f(m + BETA * h);
-        let y_pa = f(m + ALPHA * h);
-        *evals += 5;
-
-        let i2 = (h / 6.0) * (fa + fb + 5.0 * (y_mb + y_pb));
-        let i1 = (h / 1470.0)
-            * (77.0 * (fa + fb) + 432.0 * (y_ma + y_pa) + 625.0 * (y_mb + y_pb) + 672.0 * y_m);
-
-        if (i1 - i2).abs() <= tol || *evals >= max_evals || depth >= 32 || m - h == m {
-            return i1;
-        }
-
-        let sub_tol = (tol / 6.0).max(f64::EPSILON * i1.abs());
-        step(
-            f,
-            a,
-            m - ALPHA * h,
-            fa,
-            y_ma,
-            sub_tol,
-            evals,
-            max_evals,
-            depth + 1,
-        ) + step(
-            f,
-            m - ALPHA * h,
-            m - BETA * h,
-            y_ma,
-            y_mb,
-            sub_tol,
-            evals,
-            max_evals,
-            depth + 1,
-        ) + step(
-            f,
-            m - BETA * h,
-            m,
-            y_mb,
-            y_m,
-            sub_tol,
-            evals,
-            max_evals,
-            depth + 1,
-        ) + step(
-            f,
-            m,
-            m + BETA * h,
-            y_m,
-            y_pb,
-            sub_tol,
-            evals,
-            max_evals,
-            depth + 1,
-        ) + step(
-            f,
-            m + BETA * h,
-            m + ALPHA * h,
-            y_pb,
-            y_pa,
-            sub_tol,
-            evals,
-            max_evals,
-            depth + 1,
-        ) + step(
-            f,
-            m + ALPHA * h,
-            b,
-            y_pa,
-            fb,
-            sub_tol,
-            evals,
-            max_evals,
-            depth + 1,
-        )
+fn nc_chi2_quantile(df: f64, ncp: f64, q: f64) -> f64 {
+    if ncp == 0. {
+        return inv_chi_square_cdf(q, df);
     }
-
-    if b == a {
-        return 0.0;
+    // The j=0 Poisson component alone puts a lower bound on the CDF.
+    // In particular, if its upper quantile rounds to zero, so does ours.
+    let log_upper = q.ln() + 0.5 * ncp;
+    if log_upper < 0. && inv_chi_square_cdf(log_upper.exp(), df) == 0. {
+        return 0.;
     }
-    let fa = f(a);
-    let fb = f(b);
-    let mut evals = 2usize;
-    step(
-        f,
-        a,
-        b,
-        fa,
-        fb,
-        abs_tol.max(1e-15),
-        &mut evals,
-        max_evals.max(32),
-        0,
-    )
+    positive_quantile(df + ncp, q, |x| nc_chi2_cdf(df, ncp, x))
 }
 
 // -----------------------------------------------------------------------------
@@ -336,6 +216,17 @@ impl<T: Real> TridiagOp1D<T> {
 
     pub fn is_empty(&self) -> bool {
         self.diag.is_empty()
+    }
+
+    fn check_shape(&self, n: usize) -> Result<(), PdeError> {
+        if self.len() != n
+            || self.lower.len() != n
+            || self.upper.len() != n
+            || self.forcing.len() != n
+        {
+            return Err(PdeError::InvalidGrid);
+        }
+        Ok(())
     }
 
     pub fn apply_into(&self, u: &[T], out: &mut [T]) {
@@ -622,7 +513,7 @@ pub trait AdiOperator2D {
     fn apply_parts(&self, t: f64, u: &[f64], a0: &mut [f64], a1: &mut [f64], a2: &mut [f64]);
     /// Solve $(I - s A_{\text{dir}}(t)) \text{out} = \text{rhs}$ for `dir` $\in \{1, 2\}$.
     fn solve_direction(&self, dir: usize, t: f64, s: f64, rhs: &[f64], out: &mut [f64]);
-    /// Optional post-solve boundary enforcement (no-op by default).
+    /// Set prescribed Dirichlet data on zero operator rows (no-op by default).
     fn enforce_boundaries(&self, _t: f64, _u: &mut [f64]) {}
 }
 
@@ -672,17 +563,45 @@ impl TrBdf2Stepper {
     where
         F: FnMut(f64, &mut TridiagOp1D<T>),
     {
+        let op = TridiagOp1D::new(u.len());
+        self.step_1d_impl(u, t0, dt, op, |t, op| {
+            build_op(t, op);
+            Ok(())
+        })
+    }
+
+    /// Convenience 1D autonomous TR-BDF2 step $\frac{du}{d\tau} = L u$.
+    pub fn step_1d<T: Real>(
+        &self,
+        u: &mut [T],
+        dt: T,
+        op: &TridiagOp1D<T>,
+    ) -> Result<(), PdeError> {
+        self.step_1d_impl(u, 0., dt, op, |_, _| Ok(()))
+    }
+
+    // Borrow a fixed operator or rebuild an owned operator at each stage.
+    fn step_1d_impl<T: Real, O: std::borrow::Borrow<TridiagOp1D<T>>>(
+        &self,
+        u: &mut [T],
+        t0: f64,
+        dt: T,
+        mut op: O,
+        mut build_op: impl FnMut(f64, &mut O) -> Result<(), PdeError>,
+    ) -> Result<(), PdeError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             if !self.alpha.is_finite()
                 || self.alpha <= 0.0
                 || self.alpha >= 1.0
                 || !t0.is_finite()
                 || !dt.all_lanes_finite()
+                || !(t0 + dt.val()).is_finite()
             {
                 return Err(PdeError::InvalidParameters(
                     "invalid TR-BDF2 step parameters",
                 ));
             }
+            op.borrow().check_shape(u.len())?;
             if !u.iter().all(|x| x.all_lanes_finite()) {
                 return Err(PdeError::InvalidParameters(
                     "non-finite TR-BDF2 input state",
@@ -697,7 +616,6 @@ impl TrBdf2Stepper {
             let t_star = t0 + self.alpha * dt.val();
             let t_next = t0 + dt.val();
 
-            let mut op = TridiagOp1D::new(n);
             let mut lu0 = vec![T::zero(); n];
             let mut rhs_tr = vec![T::zero(); n];
             let mut u_star = vec![T::zero(); n];
@@ -705,83 +623,26 @@ impl TrBdf2Stepper {
             let mut c_scratch = vec![T::zero(); n];
 
             // Stage 1: Trapezoidal step over [t0, t0 + alpha * dt].
-            build_op(t0, &mut op);
-            op.apply_into(u, &mut lu0);
+            build_op(t0, &mut op)?;
+            op.borrow().check_shape(n)?;
+            op.borrow().apply_into(u, &mut lu0);
             for i in 0..n {
                 rhs_tr[i] = u[i] + half_alpha_dt * lu0[i];
             }
-            build_op(t_star, &mut op);
-            op.solve_implicit(&rhs_tr, half_alpha_dt, true, &mut u_star, &mut c_scratch);
+            build_op(t_star, &mut op)?;
+            op.borrow().check_shape(n)?;
+            op.borrow()
+                .solve_implicit(&rhs_tr, half_alpha_dt, true, &mut u_star, &mut c_scratch);
 
             // Stage 2: BDF2 step from (u^n, u^*) to u^{n+1}.
-            let c_star = T::from_f64(1.0 / (self.alpha * (2.0 - self.alpha)));
-            let c_old = T::from_f64(
-                ((1.0 - self.alpha) * (1.0 - self.alpha)) / (self.alpha * (2.0 - self.alpha)),
-            );
+            let denom = T::from_f64(self.alpha * (2.0 - self.alpha));
             for i in 0..n {
-                rhs_tr[i] = c_star * u_star[i] - c_old * u[i];
+                rhs_tr[i] = u[i] + (u_star[i] - u[i]) / denom;
             }
-            build_op(t_next, &mut op);
-            op.solve_implicit(&rhs_tr, beta_dt, true, &mut u_next, &mut c_scratch);
-            if !u_next.iter().all(|x| x.all_lanes_finite()) {
-                return Err(PdeError::SolverFailed("non-finite TR-BDF2 output state"));
-            }
-            u.copy_from_slice(&u_next);
-            Ok(())
-        })
-    }
-
-    /// Convenience 1D autonomous TR-BDF2 step $\frac{du}{d\tau} = L u$.
-    pub fn step_1d<T: Real>(
-        &self,
-        u: &mut [T],
-        dt: T,
-        op: &TridiagOp1D<T>,
-    ) -> Result<(), PdeError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            if !self.alpha.is_finite()
-                || self.alpha <= 0.0
-                || self.alpha >= 1.0
-                || !dt.all_lanes_finite()
-            {
-                return Err(PdeError::InvalidParameters(
-                    "invalid TR-BDF2 step parameters",
-                ));
-            }
-            let n = u.len();
-            if n != op.len() {
-                return Err(PdeError::InvalidGrid);
-            }
-            if !u.iter().all(|x| x.all_lanes_finite()) {
-                return Err(PdeError::InvalidParameters(
-                    "non-finite TR-BDF2 input state",
-                ));
-            }
-            if n == 0 {
-                return Ok(());
-            }
-            let half_alpha_dt = dt * T::from_f64(0.5 * self.alpha);
-            let beta_dt = dt * T::from_f64((1.0 - self.alpha) / (2.0 - self.alpha));
-            let mut lu0 = vec![T::zero(); n];
-            let mut rhs = vec![T::zero(); n];
-            let mut u_star = vec![T::zero(); n];
-            let mut u_next = vec![T::zero(); n];
-            let mut c_scratch = vec![T::zero(); n];
-
-            op.apply_into(u, &mut lu0);
-            for i in 0..n {
-                rhs[i] = u[i] + half_alpha_dt * lu0[i];
-            }
-            op.solve_implicit(&rhs, half_alpha_dt, true, &mut u_star, &mut c_scratch);
-
-            let c_star = T::from_f64(1.0 / (self.alpha * (2.0 - self.alpha)));
-            let c_old = T::from_f64(
-                ((1.0 - self.alpha) * (1.0 - self.alpha)) / (self.alpha * (2.0 - self.alpha)),
-            );
-            for i in 0..n {
-                rhs[i] = c_star * u_star[i] - c_old * u[i];
-            }
-            op.solve_implicit(&rhs, beta_dt, true, &mut u_next, &mut c_scratch);
+            build_op(t_next, &mut op)?;
+            op.borrow().check_shape(n)?;
+            op.borrow()
+                .solve_implicit(&rhs_tr, beta_dt, true, &mut u_next, &mut c_scratch);
             if !u_next.iter().all(|x| x.all_lanes_finite()) {
                 return Err(PdeError::SolverFailed("non-finite TR-BDF2 output state"));
             }
@@ -791,7 +652,7 @@ impl TrBdf2Stepper {
     }
 
     /// Advance a 2D ADI operator $\frac{du}{d\tau} = (A_0 + A_1 + A_2) u$ from $t_0$ to $t_0 + \Delta t$
-    /// using a Craig–Sneyd trapezoidal predictor over $\alpha \Delta t$ followed by ADI-preconditioned
+    /// using a Hundsdorfer–Verwer predictor over $\alpha \Delta t$ followed by ADI-preconditioned
     /// BiCGSTAB on the BDF2 stage $(I - \beta L) u^{n+1} = f$ (matching QuantLib `TrBDF2Scheme`).
     /// Returns the number of BiCGSTAB iterations performed.
     pub fn step_2d_adi<O: AdiOperator2D>(
@@ -806,6 +667,7 @@ impl TrBdf2Stepper {
             || self.alpha >= 1.0
             || !t0.is_finite()
             || !dt.is_finite()
+            || !(t0 + dt).is_finite()
             || !self.rel_tol.is_finite()
             || self.rel_tol <= 0.0
         {
@@ -829,51 +691,65 @@ impl TrBdf2Stepper {
         let t_next = t0 + dt;
         let beta = (1.0 - self.alpha) / (2.0 - self.alpha) * dt;
 
-        // Stage 1: 2nd-order Craig-Sneyd trapezoidal step over h_tr = alpha * dt.
-        let mut a0 = vec![0.0; n];
-        let mut a1 = vec![0.0; n];
-        let mut a2 = vec![0.0; n];
-        let mut y0 = vec![0.0; n];
-        let mut tmp = vec![0.0; n];
-        let mut y1 = vec![0.0; n];
-        let mut y2 = vec![0.0; n];
-        let mut a0_y2 = vec![0.0; n];
-        let mut a1_y2 = vec![0.0; n];
-        let mut a2_y2 = vec![0.0; n];
-
-        op.apply_parts(t0, u, &mut a0, &mut a1, &mut a2);
-        for k in 0..n {
-            y0[k] = u[k] + h_tr * (a0[k] + a1[k] + a2[k]);
-            tmp[k] = y0[k] - 0.5 * h_tr * a1[k];
-        }
-        op.solve_direction(1, t_star, 0.5 * h_tr, &tmp, &mut y1);
-        for k in 0..n {
-            tmp[k] = y1[k] - 0.5 * h_tr * a2[k];
-        }
-        op.solve_direction(2, t_star, 0.5 * h_tr, &tmp, &mut y2);
-        op.enforce_boundaries(t_star, &mut y2);
-
-        op.apply_parts(t_star, &y2, &mut a0_y2, &mut a1_y2, &mut a2_y2);
+        // Stage 1: second-order HV step over h_tr = alpha * dt.
+        let mut ws = AdiWorkspace2D::new(n);
         let mut u_star = vec![0.0; n];
-        for k in 0..n {
-            let dl = (a0_y2[k] - a0[k]) + (a1_y2[k] - a1[k]) + (a2_y2[k] - a2[k]);
-            tmp[k] = y0[k] + 0.5 * h_tr * dl - 0.5 * h_tr * a1_y2[k];
-        }
-        op.solve_direction(1, t_star, 0.5 * h_tr, &tmp, &mut y1);
-        for k in 0..n {
-            tmp[k] = y1[k] - 0.5 * h_tr * a2_y2[k];
-        }
-        op.solve_direction(2, t_star, 0.5 * h_tr, &tmp, &mut u_star);
-        op.enforce_boundaries(t_star, &mut u_star);
+        ws.step_into(
+            u,
+            &mut u_star,
+            AdiStep2D {
+                h: h_tr,
+                scheme: AdiScheme::HundsdorferVerwer,
+                is_damp: false,
+                hv_theta: 0.5,
+            },
+            &mut (),
+            |_, corrector, state, a0, a1, a2| {
+                op.apply_parts(if corrector { t_star } else { t0 }, state, a0, a1, a2)
+            },
+            |_, rhs, out, h| op.solve_direction(1, t_star, h, rhs, out),
+            |_, rhs, out, h| {
+                op.solve_direction(2, t_star, h, rhs, out);
+                op.enforce_boundaries(t_star, out);
+            },
+        );
+        let AdiWorkspace2D {
+            mut a0,
+            mut a1,
+            mut a2,
+            mut tmp,
+            ..
+        } = ws;
 
         // Stage 2: BDF2 right-hand side f = (u^* - (1-alpha)^2 u^n) / (alpha*(2-alpha)).
-        let c_star = 1.0 / (self.alpha * (2.0 - self.alpha));
-        let c_old = ((1.0 - self.alpha) * (1.0 - self.alpha)) / (self.alpha * (2.0 - self.alpha));
+        let denom = self.alpha * (2.0 - self.alpha);
         let mut f_rhs = vec![0.0; n];
         for k in 0..n {
-            f_rhs[k] = c_star * u_star[k] - c_old * u[k];
+            f_rhs[k] = u[k] + (u_star[k] - u[k]) / denom;
         }
+        // Dirichlet rows of L vanish, so their prescribed values enter
+        // the right-hand side before the interior solve.
+        op.enforce_boundaries(t_next, &mut f_rhs);
 
+        // A power-of-two change of units protects BiCGSTAB dot products
+        // from underflow and overflow without changing the linear system.
+        let magnitude = f_rhs.iter().map(|x| x.abs()).fold(0., f64::max);
+        let unit =
+            f64::from_bits(magnitude.to_bits() & f64::INFINITY.to_bits()).max(f64::MIN_POSITIVE);
+        for x in &mut f_rhs {
+            *x /= unit;
+        }
+        let mut finish = |x: &mut [f64], iters| {
+            for value in x.iter_mut() {
+                *value *= unit;
+            }
+            op.enforce_boundaries(t_next, x);
+            if !x.iter().all(|v| v.is_finite()) {
+                return Err(PdeError::SolverFailed("non-finite 2D TR-BDF2 output state"));
+            }
+            u.copy_from_slice(x);
+            Ok(iters)
+        };
         // Preconditioned BiCGSTAB solving A(x) = x - beta * L(t_next) x = f_rhs,
         // with ADI preconditioner M^{-1}(r) = (I - beta A_2)^{-1} (I - beta A_1)^{-1} r.
         let apply_a =
@@ -906,12 +782,7 @@ impl TrBdf2Stepper {
             ));
         }
         if r_norm0 <= self.rel_tol * rhs_norm {
-            op.enforce_boundaries(t_next, &mut x);
-            if !x.iter().all(|v| v.is_finite()) {
-                return Err(PdeError::SolverFailed("non-finite 2D TR-BDF2 output state"));
-            }
-            u.copy_from_slice(&x);
-            return Ok(0);
+            return finish(&mut x, 0);
         }
 
         let r_hat = r.clone();
@@ -926,7 +797,7 @@ impl TrBdf2Stepper {
         let mut omega_bcg = 1.0_f64;
         let mut iters = 0usize;
 
-        for iter in 1..=self.max_iter.max(1) {
+        for iter in 1..=self.max_iter {
             iters = iter;
             let rho = dot(&r_hat, &r);
             if rho.abs() < 1e-60 {
@@ -976,12 +847,18 @@ impl TrBdf2Stepper {
             rho_prev = rho;
         }
 
-        op.enforce_boundaries(t_next, &mut x);
-        if !x.iter().all(|v| v.is_finite()) {
-            return Err(PdeError::SolverFailed("non-finite 2D TR-BDF2 output state"));
+        // Recompute the true residual after convergence, breakdown or the cap.
+        apply_a(&x, &mut ax, &mut a0, &mut a1, &mut a2);
+        for k in 0..n {
+            r[k] = f_rhs[k] - ax[k];
         }
-        u.copy_from_slice(&x);
-        Ok(iters)
+        let residual = dot(&r, &r).sqrt();
+        if !residual.is_finite() || residual > self.rel_tol * rhs_norm {
+            return Err(PdeError::SolverFailed(
+                "2D TR-BDF2 BiCGSTAB did not converge",
+            ));
+        }
+        finish(&mut x, iters)
     }
 }
 
@@ -1000,7 +877,7 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 #[inline]
 fn v_bernoulli_peclet(v: f64, two_h_mu: f64) -> f64 {
     let v_pos = v.max(0.0);
-    if v_pos <= 1e-18 * two_h_mu.abs().max(1.0) {
+    if v_pos == 0. {
         return (-two_h_mu).max(0.0);
     }
     let z = two_h_mu / v_pos;
@@ -1111,7 +988,7 @@ impl BsmRnd {
     #[inline]
     fn params(&self, t: f64) -> (f64, f64) {
         let sd = self.sigma * t.sqrt();
-        let mean = self.spot.ln() + (self.rate - self.div - 0.5 * self.sigma * self.sigma) * t;
+        let mean = self.spot.ln() + (self.rate - self.div) * t - 0.5 * sd * sd;
         (mean, sd)
     }
 }
@@ -1174,15 +1051,23 @@ impl CevRnd {
     #[inline]
     fn transform_x(&self, f: f64) -> f64 {
         let omb = 1.0 - self.beta;
-        let denom = self.alpha * omb;
-        f.powf(2.0 * omb) / (denom * denom)
+        let z = f.powf(omb) / (self.alpha * omb);
+        if z.is_normal() {
+            z * z
+        } else {
+            (2. * (omb * f.ln() - self.alpha.ln() - omb.abs().ln())).exp()
+        }
     }
 
     #[inline]
     fn inv_transform_x(&self, x: f64) -> f64 {
         let omb = 1.0 - self.beta;
-        let denom = self.alpha * omb;
-        (x * denom * denom).powf(1.0 / (2.0 * omb))
+        let root = x.sqrt() * omb.abs() * self.alpha;
+        if root.is_normal() {
+            root.powf(1. / omb)
+        } else {
+            ((0.5 * x.ln() + self.alpha.ln() + omb.abs().ln()) / omb).exp()
+        }
     }
 
     /// Probability mass absorbed at $F_t = 0$ by time $t$ ($> 0$ for $\beta < 1$, $0$ for $\beta \ge 1$).
@@ -1208,9 +1093,8 @@ impl RiskNeutralDensity for CevRnd {
             return 0.0;
         }
         if self.is_lognormal() {
-            let sd = self.alpha * t.sqrt();
-            let mean = self.f0.ln() - 0.5 * sd * sd;
-            return norm_pdf((f.ln() - mean) / sd) / (f * sd);
+            let sd = self.alpha * self.f0.powf(self.beta - 1.) * t.sqrt();
+            return norm_pdf(ql_math::scaled_math::log_ratio(f, self.f0) / sd + 0.5 * sd) / sd / f;
         }
         let delta = self.delta();
         let x0 = self.transform_x(self.f0);
@@ -1226,22 +1110,25 @@ impl RiskNeutralDensity for CevRnd {
         if !(f.is_finite() && t.is_finite() && t > 0.0) {
             return f64::NAN;
         }
-        if f <= 0.0 {
-            return self.mass_at_zero(t);
+        if f <= 0. {
+            return if f < 0. { 0. } else { self.mass_at_zero(t) };
         }
         if self.is_lognormal() {
-            let sd = self.alpha * t.sqrt();
-            let mean = self.f0.ln() - 0.5 * sd * sd;
-            return norm_cdf((f.ln() - mean) / sd);
+            let sd = self.alpha * self.f0.powf(self.beta - 1.) * t.sqrt();
+            return norm_cdf(ql_math::scaled_math::log_ratio(f, self.f0) / sd + 0.5 * sd);
         }
         let delta = self.delta();
         let x0 = self.transform_x(self.f0);
         let y = self.transform_x(f);
-        if delta < 2.0 {
-            (1.0 - nc_chi2_cdf(2.0 - delta, y / t, x0 / t)).clamp(0.0, 1.0)
-        } else {
-            (1.0 - nc_chi2_cdf(delta, x0 / t, y / t)).clamp(0.0, 1.0)
+        if y.is_infinite() && x0.is_finite() {
+            return if delta < 2. { 1. } else { 0. };
         }
+        if delta < 2.0 {
+            try_noncentral_chi_square_sf_f64(x0 / t, 2.0 - delta, y / t)
+        } else {
+            try_noncentral_chi_square_sf_f64(y / t, delta, x0 / t)
+        }
+        .unwrap_or(f64::NAN)
     }
 
     fn invcdf(&self, q: f64, t: f64) -> f64 {
@@ -1249,75 +1136,25 @@ impl RiskNeutralDensity for CevRnd {
             return f64::NAN;
         }
         if self.is_lognormal() {
-            let sd = self.alpha * t.sqrt();
-            let mean = self.f0.ln() - 0.5 * sd * sd;
-            return (mean + sd * inv_norm_cdf_f64(q)).exp();
+            let sd = self.alpha * self.f0.powf(self.beta - 1.) * t.sqrt();
+            return ql_ad::ScaledJetCoeff::from_log_product(
+                self.f0,
+                sd * (inv_norm_cdf_f64(q) - 0.5 * sd),
+            )
+            .to_f64();
         }
         let delta = self.delta();
-        if delta >= 2.0 {
+        if delta >= 2.0 && q > 0.5 {
             let x0 = self.transform_x(self.f0);
             let q_chi = nc_chi2_quantile(delta, x0 / t, 1.0 - q);
-            return self.inv_transform_x((q_chi * t).max(1e-300));
+            return self.inv_transform_x(q_chi * t);
         }
         let m0 = self.mass_at_zero(t);
         if q <= m0 {
             return 0.0;
         }
-        // Bracket cdf(f, t) = q for beta < 1 and polish with Brent + Newton.
-        let local_sd = self.alpha * self.f0.powf(self.beta) * t.sqrt();
-        let z = inv_norm_cdf_f64(q);
-        let guess = (self.f0 + z * local_sd).max(self.f0 * 0.1).max(1e-12);
-        let mut lo = (guess * 0.25).max(1e-14);
-        let mut hi = guess * 2.0 + local_sd;
-        while lo > 1e-300 && self.cdf(lo, t) > q {
-            hi = lo;
-            lo *= 0.25;
-        }
-        if self.cdf(lo, t) > q {
-            lo = 0.0;
-        }
-        while self.cdf(hi, t) < q && hi < 1e200 {
-            lo = hi;
-            hi *= 2.0;
-        }
-        invert_cdf_brent_newton(self, q, t, lo, hi, 1e-12, 128, 8, 1e-13)
+        positive_quantile(self.f0, q, |f| self.cdf(f, t))
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn invert_cdf_brent_newton<R: RiskNeutralDensity>(
-    rnd: &R,
-    target: f64,
-    t: f64,
-    lo: f64,
-    hi: f64,
-    brent_tol: f64,
-    brent_max_iter: usize,
-    newton_iters: usize,
-    newton_tol: f64,
-) -> f64 {
-    let mut guess = brent_solve(
-        |x| rnd.cdf(x, t) - target,
-        lo,
-        hi,
-        brent_tol,
-        brent_max_iter,
-    )
-    .unwrap_or(0.5 * (lo + hi));
-    for _ in 0..newton_iters {
-        let err = rnd.cdf(guess, t) - target;
-        let pdf = rnd.pdf(guess, t);
-        if err.abs() <= newton_tol || pdf <= 0.0 || !pdf.is_finite() {
-            break;
-        }
-        let cand = guess - err / pdf;
-        if cand > lo && cand < hi {
-            guess = cand;
-        } else {
-            break;
-        }
-    }
-    guess
 }
 
 /// Cox–Ingersoll–Ross / Feller square-root process density (`SquareRootProcessRNDCalculator`,
@@ -1356,19 +1193,17 @@ impl SquareRootCirRnd {
         let df = d * self.theta;
         let kt = self.kappa * t;
         let one_m_e = -(-kt).exp_m1();
-        let e = (-kt).exp();
         let k = d / one_m_e;
-        let ncp = k * self.v0 * e;
+        let ncp = (ql_ad::ScaledJetCoeff::from_log_product(self.v0, -kt) * k).to_f64();
         (df, k, ncp)
     }
 
     pub fn stationary_pdf(&self, v: f64) -> f64 {
-        if !(v.is_finite() && v > 0.0) {
-            return if v == 0.0 { 0.0 } else { f64::NAN };
+        if !v.is_finite() {
+            return f64::NAN;
         }
-        let alpha = 2.0 * self.kappa * self.theta / (self.sigma * self.sigma);
-        let beta = alpha / self.theta;
-        (alpha * beta.ln() + (alpha - 1.0) * v.ln() - beta * v - lgamma_f64(alpha)).exp()
+        let d = 4. * self.kappa / (self.sigma * self.sigma);
+        nc_chi2_pdf(d * self.theta, 0., d * v) * d
     }
 
     pub fn stationary_cdf(&self, v: f64) -> f64 {
@@ -1398,11 +1233,8 @@ impl RiskNeutralDensity for SquareRootCirRnd {
         if !(v.is_finite() && t.is_finite() && t > 0.0) {
             return f64::NAN;
         }
-        if v <= 0.0 {
+        if v < 0.0 {
             return 0.0;
-        }
-        if self.kappa * t > 55.0 {
-            return self.stationary_pdf(v);
         }
         let (df, k, ncp) = self.df_and_scale(t);
         nc_chi2_pdf(df, ncp, v * k) * k
@@ -1415,9 +1247,6 @@ impl RiskNeutralDensity for SquareRootCirRnd {
         if v <= 0.0 {
             return 0.0;
         }
-        if self.kappa * t > 55.0 {
-            return self.stationary_cdf(v);
-        }
         let (df, k, ncp) = self.df_and_scale(t);
         nc_chi2_cdf(df, ncp, v * k)
     }
@@ -1426,16 +1255,13 @@ impl RiskNeutralDensity for SquareRootCirRnd {
         if !(q.is_finite() && t.is_finite() && q > 0.0 && q < 1.0 && t > 0.0) {
             return f64::NAN;
         }
-        if self.kappa * t > 55.0 {
-            return self.stationary_invcdf(q);
-        }
         let (df, k, ncp) = self.df_and_scale(t);
         nc_chi2_quantile(df, ncp, q) / k
     }
 }
 
 /// Heston log-spot risk-neutral density (`HestonRNDCalculator`, state $x = \ln S_t$)
-/// via Little-Heston-Trap Fourier inversion on $u(z) = -\ln(z)/c_\infty \in [0, \infty)$.
+/// via Little-Heston-Trap Fourier inversion with a scaled logarithmic frequency transform.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HestonRnd {
     pub spot: f64,
@@ -1484,129 +1310,100 @@ impl HestonRnd {
         })
     }
 
-    #[inline]
-    fn c_inf(&self, t: f64) -> f64 {
-        let ratio = if self.params.sigma_v > 1e-8 {
-            ((1.0 - self.params.rho * self.params.rho).sqrt() / self.params.sigma_v)
-                .clamp(1e-4, 10.0)
-        } else {
-            10.0
+    fn normal(&self, t: f64) -> BsmRnd {
+        let h = self.params;
+        BsmRnd {
+            spot: self.spot,
+            rate: self.rate,
+            div: self.div,
+            sigma: ql_math::ou_moments::mean_reverting_average(h.v0, h.theta, h.kappa * t).sqrt(),
+        }
+    }
+
+    fn inverse_fourier(&self, x: f64, t: f64, pdf: bool) -> f64 {
+        if !(x.is_finite() && t.is_finite() && t > 0.) {
+            return f64::NAN;
+        }
+        let normal = self.normal(t);
+        let (mean, sd) = normal.params(t);
+        let h = self.params;
+        if sd == 0. {
+            return if pdf || x < mean { 0. } else { 1. };
+        }
+        if h.sigma_v == 0. {
+            return if pdf {
+                normal.pdf(x, t)
+            } else {
+                normal.cdf(x, t)
+            };
+        }
+        // The large-frequency exponential decay is a poor proxy for the
+        // Gaussian core at short expiries. Resolve both frequency scales.
+        let asymptotic = (1. - h.rho * h.rho).sqrt() / h.sigma_v * (h.v0 + h.kappa * h.theta * t);
+        let scale = sd.min(asymptotic / 6.);
+        let centered = x - self.spot.ln() - (self.rate - self.div) * t;
+        let integrand = |z: f64| {
+            let y = -z.ln();
+            let u = y / scale;
+            let cf = h.char_func_unit_spot(Complex::from_real(u), 0., 0., t);
+            let v = cf * Complex::new(0., -u * centered).exp();
+            if pdf { v.re / z } else { -v.im / (z * y) }
         };
-        (ratio * (self.params.v0 + self.params.kappa * self.params.theta * t)).max(1e-6)
+        let eps = 0.1 * self.integration_eps;
+        let Ok(report) = gauss_kronrod_integrate_report_with_relative_tol(
+            integrand,
+            0.,
+            1.,
+            eps,
+            eps,
+            self.max_evals,
+        ) else {
+            return f64::NAN;
+        };
+        let value = report.value / std::f64::consts::PI;
+        if pdf {
+            (value / scale).max(0.)
+        } else {
+            (0.5 + value).clamp(0., 1.)
+        }
     }
 }
 
 impl RiskNeutralDensity for HestonRnd {
     fn pdf(&self, x: f64, t: f64) -> f64 {
-        if !(x.is_finite() && t.is_finite() && t > 0.0) {
-            return f64::NAN;
-        }
-        let log_ret = x - self.spot.ln();
-        let c_inf = self.c_inf(t);
-        let integrand = |z: f64| -> f64 {
-            if z <= f64::EPSILON {
-                return 0.0;
-            }
-            if z >= 1.0 {
-                return 1.0 / c_inf;
-            }
-            let u = -z.ln() / c_inf;
-            let cf = self
-                .params
-                .char_func_unit_spot(Complex::from_real(u), self.rate, self.div, t);
-            let phase = Complex::new(0.0, -u * log_ret).exp();
-            (cf * phase).re / (z * c_inf)
-        };
-        let val = adaptive_gauss_lobatto(
-            &integrand,
-            0.0,
-            1.0,
-            0.1 * self.integration_eps,
-            self.max_evals,
-        ) / std::f64::consts::PI;
-        val.max(0.0)
+        self.inverse_fourier(x, t, true)
     }
-
     fn cdf(&self, x: f64, t: f64) -> f64 {
-        if !(x.is_finite() && t.is_finite() && t > 0.0) {
-            return f64::NAN;
-        }
-        let log_ret = x - self.spot.ln();
-        let c_inf = self.c_inf(t);
-        let mean_var = if (self.params.kappa * t).abs() < 1e-6 {
-            self.params.v0 * t
-        } else {
-            self.params.theta * t
-                + (self.params.v0 - self.params.theta)
-                    * (-(-self.params.kappa * t).exp_m1() / self.params.kappa)
-        };
-        let limit_at_u0 = ((self.rate - self.div) * t - 0.5 * mean_var - log_ret) / c_inf;
-        let integrand = |z: f64| -> f64 {
-            if z <= f64::EPSILON {
-                return 0.0;
-            }
-            if z >= 1.0 - 1e-14 {
-                return limit_at_u0;
-            }
-            let u = -z.ln() / c_inf;
-            let cf = self
-                .params
-                .char_func_unit_spot(Complex::from_real(u), self.rate, self.div, t);
-            let phase = Complex::new(0.0, -u * log_ret).exp();
-            -(cf * phase).im / (u * z * c_inf)
-        };
-        let integral = adaptive_gauss_lobatto(
-            &integrand,
-            0.0,
-            1.0,
-            0.1 * self.integration_eps,
-            self.max_evals,
-        );
-        (0.5 + integral / std::f64::consts::PI).clamp(0.0, 1.0)
+        self.inverse_fourier(x, t, false)
     }
-
     fn invcdf(&self, p: f64, t: f64) -> f64 {
         if !(p.is_finite() && t.is_finite() && p > 0.0 && p < 1.0 && t > 0.0) {
             return f64::NAN;
         }
-        let exp_var = if (self.params.kappa * t).abs() < 1e-6 {
-            self.params.v0
-        } else {
-            self.params.theta
-                + (self.params.v0 - self.params.theta) * (-(-self.params.kappa * t).exp_m1())
-                    / (self.params.kappa * t)
+        let normal = self.normal(t);
+        let (mean, sd) = normal.params(t);
+        if self.params.sigma_v == 0. || sd == 0. {
+            return normal.invcdf(p, t);
         }
-        .max(1e-8);
-        let bsm = BsmRnd {
-            spot: self.spot,
-            rate: self.rate,
-            div: self.div,
-            sigma: exp_var.sqrt(),
-        };
-        let guess = bsm.invcdf(p, t);
-        let step = (exp_var * t).sqrt().max(0.02);
-        let mut lo = guess - 2.0 * step;
-        let mut hi = guess + 2.0 * step;
-        while self.cdf(lo, t) > p {
-            hi = lo;
-            lo -= 2.0 * step;
+        let gap = |z: f64| self.cdf(mean + z * sd, t) - p;
+        let mut width = inv_norm_cdf_f64(p).abs() + 1.;
+        for _ in 0..16 {
+            if gap(-width) <= 0. && gap(width) >= 0. {
+                return brent_solve(gap, -width, width, 0.1 * self.integration_eps, 100)
+                    .map(|z| mean + sd * z)
+                    .unwrap_or(f64::NAN);
+            }
+            width *= 2.;
         }
-        while self.cdf(hi, t) < p {
-            lo = hi;
-            hi += 2.0 * step;
-        }
-        invert_cdf_brent_newton(
-            self,
-            p,
-            t,
-            lo,
-            hi,
-            0.1 * self.integration_eps,
-            100,
-            4,
-            0.05 * self.integration_eps,
-        )
+        f64::NAN
     }
+}
+
+fn checked_local_vol(lv: f64) -> Result<f64, PdeError> {
+    if !lv.is_finite() || lv < 0. || !(lv * lv).is_finite() {
+        return Err(PdeError::InvalidParameters("invalid local volatility"));
+    }
+    Ok(lv)
 }
 
 /// 1D Fokker–Planck forward PDE risk-neutral density calculator (`LocalVolRNDCalculator`,
@@ -1622,8 +1419,10 @@ pub struct LocalVolFokkerPlanck1dRnd {
     pub cell_widths: Vec<f64>,
     /// Density slices `slices[m][i]` at `times[m]` ($m = 0 \dots N_t$).
     pub slices: Vec<Vec<f64>>,
-    /// Exact piecewise-quadratic cumulative mass `cdf_slices[m][i]` at `x_nodes[i]`.
-    cdf_slices: Vec<Vec<f64>>,
+    initial_vol: f64,
+    // Density and cumulative mass in log-forward units. Projecting each
+    // slice onto the public spot grid is only for reporting.
+    forward: Vec<Vec<(f64, f64)>>,
 }
 
 impl LocalVolFokkerPlanck1dRnd {
@@ -1651,8 +1450,10 @@ impl LocalVolFokkerPlanck1dRnd {
         if nx < 15 || nt < 2 {
             return Err(PdeError::InvalidGrid);
         }
-        let lv0 = local_vol(0.0, spot);
-        if !lv0.is_finite() || lv0 <= 0.0 {
+        let n_times = nt.checked_add(4).ok_or(PdeError::InvalidGrid)?;
+        checked_grid_size(n_times, nx, n_times)?;
+        let lv0 = checked_local_vol(local_vol(0.0, spot))?;
+        if lv0 <= 0.0 {
             return Err(PdeError::InvalidParameters(
                 "non-positive initial local vol",
             ));
@@ -1662,34 +1463,50 @@ impl LocalVolFokkerPlanck1dRnd {
         let mut max_lv = lv0;
         for q in [-2.0_f64, -1.0, 0.0, 1.0, 2.0] {
             let s_probe = (x0 + (rate - div) * max_time + q * lv0 * max_time.sqrt()).exp();
-            let v_probe = local_vol(0.5 * max_time, s_probe);
-            if v_probe.is_finite() && v_probe > max_lv {
-                max_lv = v_probe;
-            }
+            let v_probe = checked_local_vol(local_vol(0.5 * max_time, s_probe))?;
+            max_lv = max_lv.max(v_probe);
         }
-        let half_span = (6.5 * max_lv * max_time.sqrt() + ((rate - div) * max_time).abs()).max(0.5);
-        let center_end = x0 + (rate - div - 0.5 * lv0 * lv0) * 0.5 * max_time;
-        let x_min = x0.min(center_end) - half_span;
-        let x_max = x0.max(center_end) + half_span;
-        let scale = (0.15 * lv0 * max_time.sqrt()).max(0.05);
-        let grid = SinhGrid1D::new(nx, x_min, x_max, x0, scale);
+        // Work in Y(t)=log S(t)+carry*(T-t) to remove deterministic
+        // transport. The centered grid resolves the terminal diffusion
+        // even when the carry is many standard deviations.
+        let shift = |t: f64| (rate - div) * (t - max_time);
+        let center = x0 - shift(0.);
+        let width = 6.5 * max_lv * max_time.sqrt();
+        let x_min = x0.min(center) - width - 0.5 * lv0 * lv0 * max_time;
+        let x_max = x0.max(center) + width;
+        let grid = SinhGrid1D::new(nx, x_min, x_max, center, 0.15 * lv0 * max_time.sqrt());
         let x_nodes = grid.nodes;
+        if x_nodes
+            .windows(2)
+            .any(|p| !p[0].is_finite() || !p[1].is_finite() || p[0] >= p[1])
+        {
+            return Err(PdeError::InvalidGrid);
+        }
         let cell_widths = dual_cell_widths(&x_nodes);
 
-        // Initialize discrete Dirac delta at x0 on dual cells so sum_i p_i * dx_i == 1 and E[x] == x0.
-        let mut p = vec![0.0; nx];
-        let upper = x_nodes.partition_point(|&nd| nd < x0).clamp(1, nx - 1);
-        let lower = upper - 1;
-        let w_up = ((x0 - x_nodes[lower]) / (x_nodes[upper] - x_nodes[lower])).clamp(0.0, 1.0);
-        let w_lo = 1.0 - w_up;
-        p[lower] = w_lo / cell_widths[lower];
-        p[upper] = w_up / cell_widths[upper];
+        // Split each mass across its two neighbours linearly in stock,
+        // preserving both total probability and the first stock moment.
+        let deposit = |out: &mut [f64], i: usize, x: f64, mass: f64| {
+            let weight = ((x - x_nodes[i - 1]).exp_m1() / (x_nodes[i] - x_nodes[i - 1]).exp_m1())
+                .clamp(0., 1.);
+            out[i - 1] += mass * (1. - weight) / cell_widths[i - 1];
+            out[i] += mass * weight / cell_widths[i];
+        };
+        let atom = |level: f64| {
+            let mut out = vec![0.; nx];
+            let i = x_nodes.partition_point(|&x| x < level).clamp(1, nx - 1);
+            deposit(&mut out, i, level, 1.);
+            out
+        };
+        let mut p = atom(center);
 
-        // Exponentially refined time grid near t = 0 + uniform coverage up to max_time.
         let dt_base = max_time / nt as f64;
-        let mut times = Vec::with_capacity(nt + 4);
+        if 0.25 * dt_base <= 0. {
+            return Err(PdeError::InvalidGrid);
+        }
+        let mut times = Vec::with_capacity(n_times);
         times.push(0.0);
-        // Split first two intervals into Rannacher quarter-steps for smooth Green's startup.
+        // Keep four stored slices across the first time interval.
         let first_steps = [0.25 * dt_base, 0.5 * dt_base, 0.75 * dt_base, dt_base];
         for &ts in &first_steps {
             if ts < max_time {
@@ -1704,9 +1521,10 @@ impl LocalVolFokkerPlanck1dRnd {
             });
         }
 
-        let spot_nodes: Vec<f64> = x_nodes.iter().map(|&x| x.exp()).collect();
         let mut slices = Vec::with_capacity(times.len());
-        slices.push(p.clone());
+        slices.push(atom(x0));
+        let mut forward = Vec::with_capacity(times.len());
+        forward.push(density_slice(&x_nodes, &p));
 
         let stepper = TrBdf2Stepper::default();
         let mut op = TridiagOp1D::new(nx);
@@ -1715,56 +1533,79 @@ impl LocalVolFokkerPlanck1dRnd {
         let mut p_next = vec![0.0; nx];
         let mut c_scratch = vec![0.0; nx];
 
+        let mut build = |t, op: &mut TridiagOp1D<f64>| {
+            for i in 0..nx {
+                let spot = (x_nodes[i] + shift(t)).exp();
+                let lv = checked_local_vol(local_vol(t, spot))?;
+                variance[i] = lv * lv;
+                drift[i] = -0.5 * variance[i];
+            }
+            build_conservative_fp_1d(&x_nodes, &cell_widths, &drift, &variance, op);
+            Ok(())
+        };
         for m in 1..times.len() {
             let t_prev = times[m - 1];
             let t_curr = times[m];
             let dt = t_curr - t_prev;
-            if m <= 4 {
-                // Backward Euler Rannacher startup steps preserve M-matrix non-negativity
-                // and exact discrete mass from the singular Dirac initial state.
-                let t_mid = 0.5 * (t_prev + t_curr);
-                for i in 0..nx {
-                    let lv = local_vol(t_mid, spot_nodes[i]).max(1e-6);
-                    variance[i] = lv * lv;
-                    drift[i] = rate - div - 0.5 * variance[i];
-                }
-                build_conservative_fp_1d(&x_nodes, &cell_widths, &drift, &variance, &mut op);
-                op.solve_implicit(&p, dt, false, &mut p_next, &mut c_scratch);
-                for val in &mut p_next {
-                    *val = val.max(0.0);
-                }
-                std::mem::swap(&mut p, &mut p_next);
+            // Damp the initial Dirac with two short implicit steps. A
+            // single implicit solve across the first slice leaves a
+            // Laplace-shaped peak in place of the Gaussian short-time law.
+            let steps = if m == 1 {
+                16
+            } else if m <= 4 {
+                2
             } else {
-                stepper.step_1d_with(&mut p, t_prev, dt, |tau, op_t| {
-                    for i in 0..nx {
-                        let lv = local_vol(tau, spot_nodes[i]).max(1e-6);
-                        variance[i] = lv * lv;
-                        drift[i] = rate - div - 0.5 * variance[i];
-                    }
-                    build_conservative_fp_1d(&x_nodes, &cell_widths, &drift, &variance, op_t);
-                })?;
-                for val in &mut p {
-                    *val = val.max(0.0);
+                1
+            };
+            let h = dt / steps as f64;
+            if h <= 0. {
+                return Err(PdeError::InvalidGrid);
+            }
+            for k in 0..steps {
+                let a = t_prev + h * k as f64;
+                if m == 1 && k < 2 {
+                    build(a + 0.5 * h, &mut op)?;
+                    op.solve_implicit(&p, h, false, &mut p_next, &mut c_scratch);
+                    std::mem::swap(&mut p, &mut p_next);
+                } else {
+                    stepper.step_1d_impl(&mut p, a, h, &mut op, |t, op| build(t, op))?;
                 }
             }
-            // Renormalize only floating-point roundoff (~1e-16) to keep CDF endpoint exact 1.0.
+            for val in &mut p {
+                if !val.is_finite() {
+                    return Err(PdeError::SolverFailed("non-finite density"));
+                }
+                *val = val.max(0.);
+            }
+            // Clipping the negative tail can add mass on coarse grids.
             let mass: f64 = p
                 .iter()
                 .zip(cell_widths.iter())
                 .map(|(pi, dxi)| pi * dxi)
                 .sum();
-            if mass > 0.0 && (mass - 1.0).abs() < 1e-6 {
-                for val in &mut p {
-                    *val /= mass;
-                }
+            if !mass.is_finite() || mass <= 0. {
+                return Err(PdeError::SolverFailed("invalid probability mass"));
             }
-            slices.push(p.clone());
+            for val in &mut p {
+                *val /= mass;
+            }
+            forward.push(density_slice(&x_nodes, &p));
+            let offset = shift(t_curr);
+            if offset == 0. {
+                slices.push(p.clone());
+            } else {
+                let mut out = vec![0.; nx];
+                let mut j = 1;
+                for i in 0..nx {
+                    let x = x_nodes[i] + offset;
+                    while j + 1 < nx && x_nodes[j] < x {
+                        j += 1;
+                    }
+                    deposit(&mut out, j, x, p[i] * cell_widths[i]);
+                }
+                slices.push(out);
+            }
         }
-
-        let cdf_slices = slices
-            .iter()
-            .map(|sl| build_trapezoidal_cdf(&x_nodes, sl))
-            .collect();
 
         Ok(Self {
             spot,
@@ -1774,7 +1615,8 @@ impl LocalVolFokkerPlanck1dRnd {
             x_nodes,
             cell_widths,
             slices,
-            cdf_slices,
+            forward,
+            initial_vol: lv0,
         })
     }
 
@@ -1795,182 +1637,149 @@ impl LocalVolFokkerPlanck1dRnd {
             .fold(f64::INFINITY, f64::min)
     }
 
-    fn interpolated_slice(&self, t: f64, out_p: &mut [f64], out_cdf: &mut [f64]) {
-        let t_clamped = t.clamp(self.times[1], *self.times.last().unwrap());
-        let upper = self
-            .times
-            .partition_point(|&ti| ti < t_clamped)
-            .clamp(1, self.times.len() - 1);
-        let lower = upper - 1;
-        let dt = self.times[upper] - self.times[lower];
-        let w = if dt > 0.0 {
-            ((t_clamped - self.times[lower]) / dt).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        for i in 0..self.x_nodes.len() {
-            out_p[i] = (1.0 - w) * self.slices[lower][i] + w * self.slices[upper][i];
-            out_cdf[i] = (1.0 - w) * self.cdf_slices[lower][i] + w * self.cdf_slices[upper][i];
-        }
+    fn valid_time(&self, t: f64) -> bool {
+        t.is_finite() && t > 0. && t <= *self.times.last().unwrap() * (1. + 1e-12)
     }
 
-    /// Short-time moment-matched Gaussian asymptotic before the first grid slice
-    /// (QuantLib `LocalVolRNDCalculator`).
-    fn short_time_bsm(&self) -> BsmRnd {
-        let m1 = self
-            .x_nodes
-            .iter()
-            .zip(self.slices[1].iter())
-            .zip(self.cell_widths.iter())
-            .map(|((&xi, &pi), &dxi)| xi * pi * dxi)
-            .sum::<f64>();
-        let var1 = self
-            .x_nodes
-            .iter()
-            .zip(self.slices[1].iter())
-            .zip(self.cell_widths.iter())
-            .map(|((&xi, &pi), &dxi)| (xi - m1) * (xi - m1) * pi * dxi)
-            .sum::<f64>();
-        let lv0 = (var1 / self.times[1]).max(1e-8).sqrt();
+    fn initial(&self) -> BsmRnd {
         BsmRnd {
             spot: self.spot,
             rate: self.rate,
             div: self.div,
-            sigma: lv0,
+            sigma: self.initial_vol,
         }
     }
-}
 
-fn build_trapezoidal_cdf(x: &[f64], p: &[f64]) -> Vec<f64> {
-    let n = x.len();
-    let mut cdf = vec![0.0; n];
-    for i in 0..n - 1 {
-        cdf[i + 1] = cdf[i] + 0.5 * (p[i] + p[i + 1]) * (x[i + 1] - x[i]);
+    fn interpolated(&self, t: f64) -> (f64, impl Fn(usize) -> (f64, f64) + '_) {
+        let end = *self.times.last().unwrap();
+        let t = t.min(end);
+        let b = self
+            .times
+            .partition_point(|&v| v < t)
+            .clamp(1, self.times.len() - 1);
+        let a = b - 1;
+        let w = (t - self.times[a]) / (self.times[b] - self.times[a]);
+        let node = move |i: usize| {
+            let (p0, c0) = self.forward[a][i];
+            let (p1, c1) = self.forward[b][i];
+            ((1. - w) * p0 + w * p1, (1. - w) * c0 + w * c1)
+        };
+        ((self.rate - self.div) * (t - end), node)
     }
-    if cdf[n - 1] > 0.0 {
-        let inv = 1.0 / cdf[n - 1];
-        for c in &mut cdf {
-            *c *= inv;
+
+    fn at(&self, x: f64, t: f64) -> (f64, f64) {
+        if !x.is_finite() || !self.valid_time(t) {
+            return (f64::NAN, f64::NAN);
         }
+        let first = self.times[1];
+        if t < first {
+            // Interpolate in standardized log returns, so the limiting
+            // density is Gaussian and the first stored slice joins exactly.
+            let bsm = self.initial();
+            let w = t / first;
+            let scale = w.sqrt();
+            let (mean, _) = bsm.params(t);
+            let (start, _) = bsm.params(first);
+            let y = start + (x - mean) / scale;
+            if !y.is_finite() {
+                return (bsm.pdf(x, t), bsm.cdf(x, t));
+            }
+            let (p, c) = self.at(y, first);
+            return (
+                (1. - w) * bsm.pdf(x, t) + scale * p,
+                (1. - w) * bsm.cdf(x, t) + w * c,
+            );
+        }
+        let (offset, node) = self.interpolated(t);
+        let y = x - offset;
+        let grid = &self.x_nodes;
+        if y <= grid[0] {
+            return (0., 0.);
+        }
+        if y >= grid[grid.len() - 1] {
+            return (0., 1.);
+        }
+        let i = grid.partition_point(|&z| z <= y) - 1;
+        let (p, c) = node(i);
+        let dx = y - grid[i];
+        let w = dx / (grid[i + 1] - grid[i]);
+        let pdf = (1. - w) * p + w * node(i + 1).0;
+        (pdf, (c + dx * p.midpoint(pdf)).clamp(0., 1.))
     }
-    cdf
 }
 
-fn eval_piecewise_linear_pdf(x_nodes: &[f64], p: &[f64], x: f64) -> f64 {
-    let n = x_nodes.len();
-    if x <= x_nodes[0] || x >= x_nodes[n - 1] {
-        return 0.0;
+fn density_slice(nodes: &[f64], p: &[f64]) -> Vec<(f64, f64)> {
+    let mut out = Vec::with_capacity(nodes.len());
+    let mut cdf = 0.;
+    out.push((p[0], 0.));
+    for i in 1..nodes.len() {
+        cdf += p[i - 1].midpoint(p[i]) * (nodes[i] - nodes[i - 1]);
+        out.push((p[i], cdf));
     }
-    let i = x_nodes
-        .partition_point(|&xi| xi <= x)
-        .saturating_sub(1)
-        .min(n - 2);
-    let w = (x - x_nodes[i]) / (x_nodes[i + 1] - x_nodes[i]);
-    (1.0 - w) * p[i] + w * p[i + 1]
-}
-
-fn eval_piecewise_quad_cdf(x_nodes: &[f64], p: &[f64], cdf_nodes: &[f64], x: f64) -> f64 {
-    let n = x_nodes.len();
-    if x <= x_nodes[0] {
-        return 0.0;
+    for (p, c) in &mut out {
+        *p /= cdf;
+        *c /= cdf;
     }
-    if x >= x_nodes[n - 1] {
-        return 1.0;
-    }
-    let i = x_nodes
-        .partition_point(|&xi| xi <= x)
-        .saturating_sub(1)
-        .min(n - 2);
-    let h = x_nodes[i + 1] - x_nodes[i];
-    let dx = x - x_nodes[i];
-    let slope = (p[i + 1] - p[i]) / h;
-    (cdf_nodes[i] + dx * (p[i] + 0.5 * slope * dx)).clamp(0.0, 1.0)
-}
-
-fn eval_piecewise_quad_invcdf(x_nodes: &[f64], p: &[f64], cdf_nodes: &[f64], q: f64) -> f64 {
-    let n = x_nodes.len();
-    if q <= 0.0 {
-        return x_nodes[0];
-    }
-    if q >= 1.0 {
-        return x_nodes[n - 1];
-    }
-    let i = cdf_nodes
-        .partition_point(|&ci| ci < q)
-        .saturating_sub(1)
-        .min(n - 2);
-    let dc = (q - cdf_nodes[i]).max(0.0);
-    let seg_mass = cdf_nodes[i + 1] - cdf_nodes[i];
-    if seg_mass <= 0.0 {
-        return x_nodes[i];
-    }
-    let h = x_nodes[i + 1] - x_nodes[i];
-    let slope = (p[i + 1] - p[i]) / h;
-    let disc = (p[i] * p[i] + 2.0 * slope * dc).max(0.0).sqrt();
-    let denom = p[i] + disc;
-    let dx = if denom > 0.0 {
-        (2.0 * dc / denom).clamp(0.0, h)
-    } else {
-        h * (dc / seg_mass).clamp(0.0, 1.0)
-    };
-    x_nodes[i] + dx
+    out
 }
 
 impl RiskNeutralDensity for LocalVolFokkerPlanck1dRnd {
     fn pdf(&self, x: f64, t: f64) -> f64 {
-        if !(x.is_finite()
-            && t.is_finite()
-            && t > 0.0
-            && t <= *self.times.last().unwrap() * (1.0 + 1e-12))
-        {
-            return f64::NAN;
-        }
-        if t < self.times[1] {
-            return self.short_time_bsm().pdf(x, t);
-        }
-        let n = self.x_nodes.len();
-        let mut p_interp = vec![0.0; n];
-        let mut cdf_interp = vec![0.0; n];
-        self.interpolated_slice(t, &mut p_interp, &mut cdf_interp);
-        eval_piecewise_linear_pdf(&self.x_nodes, &p_interp, x)
+        self.at(x, t).0
     }
-
     fn cdf(&self, x: f64, t: f64) -> f64 {
-        if !(x.is_finite()
-            && t.is_finite()
-            && t > 0.0
-            && t <= *self.times.last().unwrap() * (1.0 + 1e-12))
-        {
-            return f64::NAN;
-        }
-        if t < self.times[1] {
-            return self.short_time_bsm().cdf(x, t);
-        }
-        let n = self.x_nodes.len();
-        let mut p_interp = vec![0.0; n];
-        let mut cdf_interp = vec![0.0; n];
-        self.interpolated_slice(t, &mut p_interp, &mut cdf_interp);
-        eval_piecewise_quad_cdf(&self.x_nodes, &p_interp, &cdf_interp, x)
+        self.at(x, t).1
     }
-
     fn invcdf(&self, q: f64, t: f64) -> f64 {
-        if !(q.is_finite()
-            && t.is_finite()
-            && q > 0.0
-            && q < 1.0
-            && t > 0.0
-            && t <= *self.times.last().unwrap() * (1.0 + 1e-12))
-        {
+        if !(q > 0. && q < 1. && self.valid_time(t)) {
             return f64::NAN;
         }
-        if t < self.times[1] {
-            return self.short_time_bsm().invcdf(q, t);
+        let first = self.times[1];
+        if t < first {
+            let bsm = self.initial();
+            if t / first == 0. {
+                return bsm.invcdf(q, t);
+            }
+            let (mean, sd) = bsm.params(t);
+            let (start, sd1) = bsm.params(first);
+            let a = inv_norm_cdf_f64(q);
+            let b = (self.invcdf(q, first) - start) / sd1;
+            // The quantile of a mixture lies between the two quantiles.
+            return brent_solve(
+                |z| self.cdf(mean + sd * z, t) - q,
+                a.min(b) - 1.,
+                a.max(b) + 1.,
+                1e-13,
+                100,
+            )
+            .map(|z| mean + sd * z)
+            .unwrap_or(f64::NAN);
         }
-        let n = self.x_nodes.len();
-        let mut p_interp = vec![0.0; n];
-        let mut cdf_interp = vec![0.0; n];
-        self.interpolated_slice(t, &mut p_interp, &mut cdf_interp);
-        eval_piecewise_quad_invcdf(&self.x_nodes, &p_interp, &cdf_interp, q)
+        let (offset, node) = self.interpolated(t);
+        let mut lo = 0;
+        let mut hi = self.x_nodes.len() - 1;
+        while hi - lo > 1 {
+            let m = lo + (hi - lo) / 2;
+            if node(m).1 < q {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        // Integrate the linear density and solve the resulting quadratic
+        // in fractional cell units. Avoid squaring a very high density.
+        let (p0, c0) = node(lo);
+        let (p1, c1) = node(hi);
+        let h = self.x_nodes[hi] - self.x_nodes[lo];
+        let dc = (q - c0).max(0.);
+        let (a, b) = (h * p0, h * p1);
+        let denom = a + (a * a + 2. * (b - a) * dc).max(0.).sqrt();
+        let w = if denom > 0. {
+            2. * dc / denom
+        } else {
+            dc / (c1 - c0)
+        };
+        (self.x_nodes[lo] + h * w.clamp(0., 1.)) + offset
     }
 }
 
@@ -2042,7 +1851,7 @@ impl HestonSlvFdmCalibration {
         if nx == 0 || nt == 0 {
             return 1.0;
         }
-        let x = spot.max(1e-12).ln();
+        let x = spot.max(0.).ln();
         let ix = self
             .log_spot_grid
             .partition_point(|&xi| xi <= x)
@@ -2090,8 +1899,6 @@ fn fp_slv_sweep_x(
     x_nodes: &[f64],
     dx: &[f64],
     v_nodes: &[f64],
-    rate: f64,
-    div: f64,
     lev_x: &[f64],
     s: f64,
     op1d: &mut TridiagOp1D<f64>,
@@ -2108,7 +1915,7 @@ fn fp_slv_sweep_x(
         for i in 0..nx {
             let l2v = lev_x[i] * lev_x[i] * vj;
             var_buf[i] = l2v;
-            drift_buf[i] = rate - div - 0.5 * l2v;
+            drift_buf[i] = -0.5 * l2v;
             col_rhs[i] = rhs[i * nv + j];
         }
         build_conservative_fp_1d(x_nodes, dx, drift_buf, var_buf, op1d);
@@ -2119,37 +1926,51 @@ fn fp_slv_sweep_x(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fp_slv_sweep_z(
-    rhs: &[f64],
-    out: &mut [f64],
-    nx: usize,
-    z_nodes: &[f64],
-    dz: &[f64],
-    v_nodes: &[f64],
+pub(crate) fn cir_backward(
+    v: &[f64],
     kappa: f64,
     theta: f64,
-    mixed_sigma: f64,
-    s: f64,
-    op1d: &mut TridiagOp1D<f64>,
-    drift_buf: &mut [f64],
-    var_buf: &mut [f64],
-    c_scratch: &mut [f64],
-) {
-    let nv = z_nodes.len();
-    let kt_m_half = kappa * theta - 0.5 * mixed_sigma * mixed_sigma;
-    let s2 = mixed_sigma * mixed_sigma;
-    for j in 0..nv {
-        let inv_v = 1.0 / v_nodes[j];
-        drift_buf[j] = kt_m_half * inv_v - kappa;
-        var_buf[j] = s2 * inv_v;
+    sigma: f64,
+    discount: f64,
+) -> TridiagOp1D<f64> {
+    let mut op = TridiagOp1D::new(v.len());
+    for j in 0..v.len() {
+        let (lo, hi) = if v.len() == 1 {
+            (0., 0.)
+        } else {
+            cir_rates(v, j, kappa, theta, sigma)
+        };
+        op.lower[j] = lo;
+        op.diag[j] = -lo - hi - discount;
+        op.upper[j] = hi;
     }
-    build_conservative_fp_1d(z_nodes, dz, drift_buf, var_buf, op1d);
-    for i in 0..nx {
-        let r_row = &rhs[i * nv..(i + 1) * nv];
-        let o_row = &mut out[i * nv..(i + 1) * nv];
-        op1d.solve_implicit(r_row, s, false, o_row, c_scratch);
+    op
+}
+
+// Weighted adjoint M^-1 A^T M. Every variance column has zero total
+// flux and the first moment evolves with drift kappa*(theta-v).
+fn cir_forward(v: &[f64], dv: &[f64], kappa: f64, theta: f64, sigma: f64) -> TridiagOp1D<f64> {
+    let mut op = cir_backward(v, kappa, theta, sigma, 0.);
+    for j in 1..v.len() {
+        let ratio = dv[j] / dv[j - 1];
+        let upper = op.upper[j - 1];
+        op.upper[j - 1] = op.lower[j] * ratio;
+        op.lower[j] = upper / ratio;
     }
+    op
+}
+
+fn cir_mean(p: &HestonParams<f64>, t: f64) -> f64 {
+    let z = -p.kappa * t;
+    p.v0 * z.exp() - p.theta * z.exp_m1()
+}
+
+fn slv_leverage(local: f64, variance: f64) -> Result<f64, PdeError> {
+    let l = checked_local_vol(local)? / variance.sqrt();
+    if !l.is_finite() {
+        return Err(PdeError::SolverFailed("non-finite SLV leverage"));
+    }
+    Ok(l)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2160,33 +1981,14 @@ fn compute_leverage_from_joint_density<LV: Fn(f64, f64) -> f64>(
     v_grid: &[f64],
     dv: &[f64],
     t: f64,
-    exact_uncond_v: f64,
     prob_eps: f64,
     local_vol: &LV,
     lev_out: &mut [f64],
     cond_var_out: &mut [f64],
     marg_out: &mut [f64],
-) {
+) -> Result<(), PdeError> {
     let nx = spot_grid.len();
     let nv = v_grid.len();
-    // Enforce exact CIR tower-property identity E[E[v_t | S_t]] == theta + (v0 - theta) exp(-kappa t)
-    // to eliminate O(dz^2) exp(z) quadrature bias on stretched log-variance grids.
-    let mut disc_ev = 0.0;
-    let mut disc_mass = 0.0;
-    for i in 0..nx {
-        let dxi = dx[i];
-        for j in 0..nv {
-            let w = p[i * nv + j].max(0.0) * dv[j] * dxi;
-            disc_mass += w;
-            disc_ev += v_grid[j] * w;
-        }
-    }
-    let v_corr = if disc_ev > 1e-18 && disc_mass > 1e-12 && exact_uncond_v > 0.0 {
-        (exact_uncond_v / (disc_ev / disc_mass)).clamp(0.85, 1.15)
-    } else {
-        1.0
-    };
-
     let mut cum_mass = 0.0;
     let mut lo_valid = 0usize;
     let mut hi_valid = nx - 1;
@@ -2211,14 +2013,13 @@ fn compute_leverage_from_joint_density<LV: Fn(f64, f64) -> f64>(
         if prev_cum <= 1.0 - prob_eps {
             hi_valid = i;
         }
-        let cond_v = if p_int > 1e-18 && vp_int > 0.0 {
-            v_corr * (vp_int / p_int)
+        let cond_v = if p_int > 0. && vp_int > 0.0 {
+            vp_int / p_int
         } else {
-            exact_uncond_v
+            1.
         };
         cond_var_out[i] = cond_v;
-        let lv = local_vol(t, spot_grid[i]).max(1e-6);
-        lev_out[i] = (lv / cond_v.max(1e-12).sqrt()).clamp(0.01, 50.0);
+        lev_out[i] = slv_leverage(local_vol(t, spot_grid[i]), cond_v)?;
     }
 
     if lo_valid > hi_valid {
@@ -2227,16 +2028,117 @@ fn compute_leverage_from_joint_density<LV: Fn(f64, f64) -> f64>(
     }
     let l_lo = lev_out[lo_valid];
     let l_hi = lev_out[hi_valid];
-    for val in &mut lev_out[..lo_valid] {
-        *val = l_lo;
+    lev_out[..lo_valid].fill(l_lo);
+    lev_out[hi_valid + 1..].fill(l_hi);
+    Ok(())
+}
+
+fn normalize_joint_density(p: &mut [f64], mass: f64) -> Result<(), PdeError> {
+    if !mass.is_finite() || mass <= 0. || !(1. / mass).is_finite() {
+        return Err(PdeError::SolverFailed("invalid SLV probability mass"));
     }
-    for val in &mut lev_out[hi_valid + 1..] {
-        *val = l_hi;
+    let inv_mass = 1. / mass;
+    for val in p {
+        *val *= inv_mass;
     }
+    Ok(())
+}
+
+// The mixed derivative integrates to zero along either axis. Restore
+// the two marginal masses after clipping negative mixed-term ripples
+// by fitting to the local-volatility spot and forward CIR marginals.
+fn balance_slv_density(
+    p: &mut [f64],
+    dx: &[f64],
+    dv: &[f64],
+    x_marginal: &[(f64, f64)],
+    v_mass: &mut [f64],
+    work: &mut [f64],
+) -> Result<(), PdeError> {
+    let nv = dv.len();
+    v_mass.fill(0.);
+    for (i, row) in p.chunks_exact_mut(nv).enumerate() {
+        for j in 0..nv {
+            let mass = row[j] * dv[j] * dx[i];
+            if !mass.is_finite() {
+                return Err(PdeError::SolverFailed("non-finite SLV density"));
+            }
+            v_mass[j] += mass;
+            row[j] = mass.max(0.);
+        }
+    }
+    for m in v_mass.iter_mut() {
+        *m = m.max(0.);
+    }
+    normalize_joint_density(v_mass, v_mass.iter().sum())?;
+    for pass in 0..16 {
+        work.fill(0.);
+        for (i, row) in p.chunks_exact_mut(nv).enumerate() {
+            let target = x_marginal[i].0 * dx[i];
+            let sum: f64 = row.iter().sum();
+            for j in 0..nv {
+                row[j] = if sum > 0. {
+                    row[j] / sum * target
+                } else {
+                    v_mass[j] * target
+                };
+                work[j] += row[j];
+            }
+        }
+        let defect: f64 = work
+            .iter()
+            .zip(v_mass.iter())
+            .map(|(x, y)| (x - y).abs())
+            .sum();
+        if defect < 1e-12 || pass == 15 {
+            break;
+        }
+        for row in p.chunks_exact_mut(nv) {
+            for j in 0..nv {
+                if work[j] > 0. {
+                    row[j] = row[j] / work[j] * v_mass[j];
+                }
+            }
+        }
+    }
+    // Altschuler–Weed–Rigollet, Algorithm 2: trim overfull columns
+    // and couple the remaining row and column deficits by a product.
+    let mut deficit = 0.;
+    for j in 0..nv {
+        let missing = (v_mass[j] - work[j]).max(0.);
+        work[j] = if work[j] > v_mass[j] {
+            v_mass[j] / work[j]
+        } else {
+            1.
+        };
+        v_mass[j] = missing;
+        deficit += missing;
+    }
+    if deficit > 0. {
+        for v in v_mass.iter_mut() {
+            *v /= deficit;
+        }
+    }
+    for (i, row) in p.chunks_exact_mut(nv).enumerate() {
+        let mut removed = 0.;
+        for j in 0..nv {
+            removed += row[j] * (1. - work[j]);
+            row[j] *= work[j];
+        }
+        for j in 0..nv {
+            row[j] = (row[j] + removed * v_mass[j]) / dx[i] / dv[j];
+            if !row[j].is_finite() {
+                return Err(PdeError::SolverFailed("unresolved SLV density"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Calibrate the Heston-SLV leverage surface $L(t, S) = \sigma_{\text{Dupire}}(t, S) / \sqrt{\mathbb{E}[v_t \mid S_t = S]}$
-/// via 2D forward Fokker–Planck ADI evolution (Ren–Madan–Qian 2007 / QuantLib `HestonSLVFDMModel`).
+/// via 2D forward Fokker–Planck ADI evolution. Each step fits the joint
+/// density to the local-volatility spot marginal and the CIR variance
+/// marginal. Zero volatility of variance reduces to the 1D forward solve.
 pub fn calibrate_heston_slv_fdm<LV>(
     spot: f64,
     rate: f64,
@@ -2286,155 +2188,147 @@ where
     let nx = cfg.nx;
     let nv = cfg.nv;
     let nt = cfg.nt;
-    let mixed_sigma = (cfg.mixing_factor * heston.sigma_v).max(1e-6);
-
-    let lv0 = local_vol(0.0, spot);
-    if !lv0.is_finite() || lv0 <= 0.0 {
+    let rann = cfg.rannacher_steps.max(1);
+    let pc_iters = cfg.predictor_corrector_steps.max(1);
+    let n_times = nt.checked_add(4).ok_or(PdeError::InvalidGrid)?;
+    let n2 = checked_grid_size(n_times, nx, nv)?;
+    checked_grid_size(n_times, nx, n_times)?;
+    n2.checked_mul(n_times)
+        .and_then(|n| n.checked_mul(pc_iters))
+        .ok_or(PdeError::InvalidGrid)?;
+    let mixed_sigma = cfg.mixing_factor * heston.sigma_v;
+    if !(mixed_sigma * mixed_sigma).is_finite() {
         return Err(PdeError::InvalidParameters(
-            "non-positive Dupire local vol at spot",
+            "invalid mixed variance volatility",
         ));
     }
+    let mut law = LocalVolFokkerPlanck1dRnd::new(spot, rate, div, expiry, &local_vol, nx, nt)?;
+    let lv0 = law.initial_vol;
+    let spot_grid: Vec<_> = law.x_nodes.iter().map(|x| x.exp()).collect();
 
-    // Build concentrated log-spot and log-variance (z = ln v) grids (matching QuantLib FdmSquareRootFwdOp::Log,
-    // which keeps p_xz(t, x, z) = v * p(t, x, v) smooth and exponentially decaying at both z -> +-infty
-    // even when Feller 2*kappa*theta < sigma_v^2 is violated!).
-    let x0 = spot.ln();
-    let v_ref = heston.v0.max(heston.theta).max(lv0 * lv0);
-    let half_span_x = (6.0 * v_ref.sqrt() * expiry.sqrt() + ((rate - div) * expiry).abs()).max(0.6);
-    let x_grid = SinhGrid1D::new(
-        nx,
-        x0 - half_span_x,
-        x0 + half_span_x,
-        x0,
-        (0.18 * v_ref.sqrt() * expiry.sqrt()).max(0.05),
-    );
-    let log_spot_grid = x_grid.nodes.clone();
-    let spot_grid: Vec<f64> = log_spot_grid.iter().map(|&x| x.exp()).collect();
-    let dx = dual_cell_widths(&log_spot_grid);
-
-    let cir_rnd = SquareRootCirRnd::new(heston.v0, heston.kappa, heston.theta, mixed_sigma)?;
-    let v_upper = (cir_rnd.invcdf(1.0 - 1e-6, expiry) * 1.5)
-        .max(heston.v0 * 8.0)
-        .max(heston.theta * 8.0)
-        .max(0.35);
-    let v_lower = cir_rnd
-        .invcdf(1e-6, expiry)
-        .min(heston.v0 * 1e-4)
-        .min(heston.theta * 1e-4)
-        .clamp(1e-7, 1e-4);
-    let z0 = heston.v0.ln();
-    let z_sinh = SinhGrid1D::new(nv, v_lower.ln(), v_upper.ln(), z0, 0.5);
-    let z_grid = z_sinh.nodes;
-    let dz = dual_cell_widths(&z_grid);
-    let v_grid: Vec<f64> = z_grid.iter().map(|&z| z.exp()).collect();
+    if spot_grid.iter().any(|x| !x.is_finite() || *x <= 0.) {
+        return Err(PdeError::InvalidGrid);
+    }
+    if mixed_sigma == 0. {
+        let l0 = slv_leverage(lv0, heston.v0)?;
+        // The variance is deterministic. The joint law is exactly the
+        // one-dimensional local-volatility law times a point mass.
+        let mut leverage_slices = vec![vec![l0; nx]];
+        for &t in &law.times[1..] {
+            let v = cir_mean(heston, t);
+            let row = spot_grid
+                .iter()
+                .map(|&s| slv_leverage(local_vol(t, s), v))
+                .collect::<Result<_, _>>()?;
+            leverage_slices.push(row);
+        }
+        let v = cir_mean(heston, expiry);
+        let mid = nv / 2;
+        let v_grid: Vec<_> = (0..nv).map(|j| v * (j as f64 / mid as f64)).collect();
+        if !v_grid[nv - 1].is_finite() || v_grid.windows(2).any(|p| p[0] >= p[1]) {
+            return Err(PdeError::InvalidGrid);
+        }
+        let dv = dual_cell_widths(&v_grid)[mid];
+        let total_mass = law.slice_mass(law.times.len() - 1);
+        let marginal = law.slices.pop().unwrap();
+        let mut terminal_density = vec![0.; n2];
+        for i in 0..nx {
+            let density = marginal[i] / dv;
+            if !density.is_finite() {
+                return Err(PdeError::SolverFailed("unresolved SLV density"));
+            }
+            terminal_density[i * nv + mid] = density;
+        }
+        return Ok(HestonSlvFdmCalibration {
+            spot,
+            rate,
+            div,
+            expiry,
+            heston: *heston,
+            mixing_factor: cfg.mixing_factor,
+            times: law.times,
+            log_spot_grid: law.x_nodes,
+            spot_grid,
+            v_grid,
+            leverage_slices,
+            terminal_density,
+            marginal_log_spot_density: marginal,
+            conditional_variance_terminal: vec![v; nx],
+            total_mass,
+        });
+    }
+    // As in the 1D forward solver, the log-forward removes carry. Then
+    // the spot flux is linear in L² v and its marginal uses the Dupire
+    // variance exactly wherever leverage is not extrapolated.
+    let shift = |t: f64| (rate - div) * (t - expiry);
+    let forward_vol = |t, s| local_vol(t, s * shift(t).exp());
+    let times = law.times;
+    let log_spot_grid = law.x_nodes;
+    let dx = law.cell_widths;
+    // U(t)=V(t)/E[V(t)] has mean one. Its CIR generator has speed
+    // kappa*theta/E[V(t)] and vol-of-vol sigma/sqrt(E[V(t)]).
+    let mean_t = cir_mean(heston, expiry);
+    let cir = SquareRootCirRnd::new(heston.v0, heston.kappa, heston.theta, mixed_sigma)?;
+    let v_upper = (1.5 * cir.invcdf(1. - 1e-6, expiry) / mean_t).max(8.);
+    let mut v_grid = SinhGrid1D::new(nv, 0., v_upper, 1., 0.65).nodes;
+    // Near the origin the CIR density is proportional to v^(feller-1).
+    // Represent the first half cell by its mean.
+    let feller = 2. * heston.kappa * heston.theta / (mixed_sigma * mixed_sigma);
+    v_grid[0] = (0.5 * v_grid[1] / (1. + 1. / feller)).min(0.5);
+    let j0 = (1..nv - 1)
+        .min_by(|&i, &j| (v_grid[i] - 1.).abs().total_cmp(&(v_grid[j] - 1.).abs()))
+        .unwrap();
+    v_grid[j0] = 1.;
     let dv = dual_cell_widths(&v_grid);
-
-    let l0 = (lv0 / heston.v0.sqrt()).clamp(0.01, 50.0);
-    let ix0 = log_spot_grid
-        .partition_point(|&xi| xi < x0)
-        .clamp(1, nx - 2);
-    let dx0 = dx[ix0];
-    let dz0 = dz[z_grid.partition_point(|&zj| zj < z0).clamp(1, nv - 2)];
-
-    // Short-time Green's step t1 (QuantLib FdmHestonGreensFct::Gaussian in (x, z = ln v))
-    // sized so the initial bivariate Gaussian spans >= 1.25 grid cells in both x and z.
-    let dt_base = expiry / nt as f64;
-    let t1_x = 1.6 * (dx0 / (l0 * heston.v0.sqrt()).max(1e-4)).powi(2);
-    let t1_z = 1.6 * (dz0 / (mixed_sigma / heston.v0.sqrt()).max(1e-4)).powi(2);
-    let t1 = t1_x.max(t1_z).clamp(2e-4 * expiry, 0.35 * dt_base);
-
-    let mut times = Vec::with_capacity(nt + 5);
-    times.push(0.0);
-    times.push(t1);
-    let rann = cfg.rannacher_steps.max(1);
-    for s_idx in 1..=rann {
-        let t_sub = t1 + (s_idx as f64 / rann as f64) * (dt_base - t1);
-        if t_sub > *times.last().unwrap() + 1e-12 && t_sub < expiry {
-            times.push(t_sub);
-        }
+    if dx.iter().chain(&dv).any(|x| !x.is_finite() || *x <= 0.)
+        || v_grid.windows(2).any(|w| w[0] >= w[1])
+    {
+        return Err(PdeError::InvalidGrid);
     }
-    for m in 2..=nt {
-        let tm = if m == nt { expiry } else { m as f64 * dt_base };
-        if tm > *times.last().unwrap() + 1e-12 {
-            times.push(tm);
-        }
-    }
-
-    // Initialize p_xz(t1, x_i, z_j) via correlated bivariate Gaussian Green's function at t1.
-    let mut p = vec![0.0; nx * nv];
-    let mean_x1 = x0 + (rate - div - 0.5 * l0 * l0 * heston.v0) * t1;
-    let mean_z1 = z0
-        + ((heston.kappa * heston.theta - 0.5 * mixed_sigma * mixed_sigma) / heston.v0
-            - heston.kappa)
-            * t1;
-    let sd_x1 = (l0 * (heston.v0 * t1).sqrt()).max(0.9 * dx0);
-    let sd_z1 = (mixed_sigma * (t1 / heston.v0).sqrt()).max(0.9 * dz0);
-    let om_rho2 = (1.0 - heston.rho * heston.rho).max(1e-4);
-    let mut init_mass = 0.0;
+    // Project the starting point mass in spot, retaining the exact
+    // initial variance node. No Gaussian regularisation is needed.
+    let mut p = vec![0.; n2];
     for i in 0..nx {
-        let ux = (log_spot_grid[i] - mean_x1) / sd_x1;
-        for j in 0..nv {
-            let uz = (z_grid[j] - mean_z1) / sd_z1;
-            let quad = (ux * ux - 2.0 * heston.rho * ux * uz + uz * uz) / (2.0 * om_rho2);
-            let val = if quad > 700.0 { 0.0 } else { (-quad).exp() };
-            p[i * nv + j] = val;
-            init_mass += val * dx[i] * dz[j];
-        }
+        p[i * nv + j0] = law.forward[0][i].0 / dv[j0];
     }
-    if init_mass > 0.0 {
-        let inv_m = 1.0 / init_mass;
-        for val in &mut p {
-            *val *= inv_m;
-        }
-    }
-
-    let exact_ev = |t_val: f64| -> f64 {
-        heston.theta + (heston.v0 - heston.theta) * (-heston.kappa * t_val).exp()
-    };
-
     let mut leverage_slices = Vec::with_capacity(times.len());
-    leverage_slices.push(vec![l0; nx]);
-    let mut lev_curr = vec![l0; nx];
-    let mut lev_mid = vec![l0; nx];
-    let mut cond_var = vec![heston.v0; nx];
-    let mut marg_x = vec![0.0; nx];
-    compute_leverage_from_joint_density(
-        &p,
-        &spot_grid,
-        &dx,
-        &v_grid,
-        &dz,
-        t1,
-        exact_ev(t1),
-        cfg.leverage_prob_eps,
-        &local_vol,
-        &mut lev_curr,
-        &mut cond_var,
-        &mut marg_x,
-    );
-    leverage_slices.push(lev_curr.clone());
+    leverage_slices.push(vec![lv0; nx]);
+    let mut lev_curr = vec![lv0; nx];
+    let mut lev_mid = vec![lv0; nx];
+    let mut cond_var = vec![1.; nx];
+    let mut marg_x = vec![0.; nx];
 
-    let n2 = nx * nv;
     let mut adi = AdiWorkspace2D::new(n2);
     let mut pn = vec![0.0; n2];
 
     let n_max = nx.max(nv);
     let mut op1d_x = TridiagOp1D::new(nx);
-    let mut op1d_v = TridiagOp1D::new(nv);
     let mut drift_buf = vec![0.0; n_max];
     let mut var_buf = vec![0.0; n_max];
     let mut col_in = vec![0.0; nx];
     let mut col_out = vec![0.0; nx];
     let mut c_scratch = vec![0.0; n_max];
 
-    let pc_iters = cfg.predictor_corrector_steps.max(1);
-    let hv_theta = 1.0 - 0.5 * std::f64::consts::SQRT_2;
+    let hv_theta = match cfg.scheme {
+        AdiScheme::Douglas | AdiScheme::CraigSneyd => 0.5,
+        AdiScheme::ModifiedCraigSneyd => 1. / 3.,
+        AdiScheme::HundsdorferVerwer => crate::hundsdorfer_verwer_theta(),
+    };
 
-    for m in 2..times.len() {
+    for m in 1..times.len() {
         let t_prev = times[m - 1];
         let t_curr = times[m];
         let h = t_curr - t_prev;
         let lev_prev = &leverage_slices[m - 1];
+        let mean = cir_mean(heston, t_prev.midpoint(t_curr));
+        let mixed_sigma = mixed_sigma / mean.sqrt();
+        let mut op1d_v = cir_forward(
+            &v_grid,
+            &dv,
+            heston.kappa * heston.theta / mean,
+            1.,
+            mixed_sigma,
+        );
 
         pn.copy_from_slice(&p);
         for pc in 0..pc_iters {
@@ -2448,20 +2342,19 @@ where
                 &spot_grid,
                 &dx,
                 &v_grid,
-                &dz,
+                &dv,
                 t_probe,
-                exact_ev(t_probe),
                 cfg.leverage_prob_eps,
-                &local_vol,
+                &forward_vol,
                 &mut lev_curr,
                 &mut cond_var,
                 &mut marg_x,
-            );
+            )?;
             for i in 0..nx {
                 lev_mid[i] = 0.5 * (lev_prev[i] + lev_curr[i]);
             }
 
-            let use_rannacher = m < 2 + rann;
+            let use_rannacher = m <= rann;
             let lev_stage0: &[f64] = if use_rannacher || matches!(cfg.scheme, AdiScheme::Douglas) {
                 &lev_mid
             } else {
@@ -2493,17 +2386,9 @@ where
                         state,
                         &log_spot_grid,
                         &dx,
-                        &z_grid,
-                        &dz,
+                        &dv,
                         &v_grid,
-                        (
-                            rate,
-                            div,
-                            heston.kappa,
-                            heston.theta,
-                            mixed_sigma,
-                            heston.rho,
-                        ),
+                        (mixed_sigma, heston.rho),
                         lev,
                         (a0, a1, a2),
                         (c.0, c.1),
@@ -2517,8 +2402,6 @@ where
                         &log_spot_grid,
                         &dx,
                         &v_grid,
-                        rate,
-                        div,
                         &lev_curr,
                         s,
                         c.0,
@@ -2530,70 +2413,73 @@ where
                     );
                 },
                 |c, rhs, out, s| {
-                    fp_slv_sweep_z(
-                        rhs,
-                        out,
-                        nx,
-                        &z_grid,
-                        &dz,
-                        &v_grid,
-                        heston.kappa,
-                        heston.theta,
-                        mixed_sigma,
-                        s,
-                        c.1,
-                        &mut c.2[..nv],
-                        &mut c.3[..nv],
-                        &mut c.6[..nv],
-                    );
+                    for (src, dst) in rhs.chunks_exact(nv).zip(out.chunks_exact_mut(nv)) {
+                        c.1.solve_implicit(src, s, false, dst, &mut c.6[..nv]);
+                    }
                 },
             );
         }
 
-        // Clamp minuscule negative mixed-term ripples in deep tails and rescale total mass to 1.
-        let mut mass = 0.0;
-        for i in 0..nx {
-            for j in 0..nv {
-                let val = pn[i * nv + j].max(0.0);
-                pn[i * nv + j] = val;
-                mass += val * dx[i] * dz[j];
-            }
-        }
-        if mass > 0.0 {
-            let inv_m = 1.0 / mass;
-            for val in &mut pn {
-                *val *= inv_m;
-            }
-        }
+        balance_slv_density(
+            &mut pn,
+            &dx,
+            &dv,
+            &law.forward[m],
+            &mut var_buf[..nv],
+            &mut drift_buf[..nv],
+        )?;
         compute_leverage_from_joint_density(
             &pn,
             &spot_grid,
             &dx,
             &v_grid,
-            &dz,
+            &dv,
             t_curr,
-            exact_ev(t_curr),
             cfg.leverage_prob_eps,
-            &local_vol,
+            &forward_vol,
             &mut lev_curr,
             &mut cond_var,
             &mut marg_x,
-        );
+        )?;
         p.copy_from_slice(&pn);
         leverage_slices.push(lev_curr.clone());
     }
 
-    // Map terminal log-variance density p_xz(T, x_i, z_j) to v-space density p(T, x_i, v_j)
-    // preserving cell mass p_{i,j} dx_i dv_j = p_xz_{i,j} dx_i dz_j identically.
-    let mut terminal_density = vec![0.0; n2];
-    let mut total_mass = 0.0;
-    for i in 0..nx {
-        for j in 0..nv {
-            let pv = p[i * nv + j] * dz[j] / dv[j];
-            terminal_density[i * nv + j] = pv;
-            total_mass += pv * dx[i] * dv[j];
+    // Convert back to physical variance and spot, preserving each cell mass.
+    for v in &mut v_grid {
+        *v *= mean_t;
+    }
+    for v in &mut cond_var {
+        *v *= mean_t;
+    }
+    for value in &mut p {
+        *value /= mean_t;
+    }
+    for (row, &t) in leverage_slices.iter_mut().zip(&times) {
+        let vol = cir_mean(heston, t).sqrt();
+        for l in row.iter_mut() {
+            *l /= vol;
+        }
+        let offset = shift(t);
+        if offset != 0. && t > 0. {
+            for (p, &x) in lev_curr.iter_mut().zip(&log_spot_grid) {
+                *p = crate::fd_barriers::linear_interp_clamped(&log_spot_grid, row, x - offset);
+            }
+            std::mem::swap(row, &mut lev_curr);
         }
     }
+    if !v_grid[nv - 1].is_finite() || v_grid.windows(2).any(|x| x[0] >= x[1]) {
+        return Err(PdeError::InvalidGrid);
+    }
+    if p.iter()
+        .chain(&cond_var)
+        .chain(leverage_slices.iter().flatten())
+        .any(|x| !x.is_finite())
+    {
+        return Err(PdeError::SolverFailed("non-finite calibrated SLV surface"));
+    }
+    let terminal_density = p;
+    let total_mass = marg_x.iter().zip(&dx).map(|(p, dx)| p * dx).sum();
 
     Ok(HestonSlvFdmCalibration {
         spot,
@@ -2619,21 +2505,20 @@ fn apply_fp_slv_general(
     p: &[f64],
     x_nodes: &[f64],
     dx: &[f64],
-    z_nodes: &[f64],
-    dz: &[f64],
+    dv: &[f64],
     v_nodes: &[f64],
-    params: (f64, f64, f64, f64, f64, f64),
+    params: (f64, f64),
     lev_x: &[f64],
     outs: (&mut [f64], &mut [f64], &mut [f64]),
     ops: (&mut TridiagOp1D<f64>, &mut TridiagOp1D<f64>),
     bufs: (&mut [f64], &mut [f64], &mut [f64], &mut [f64]),
 ) {
-    let (rate, div, kappa, theta, mixed_sigma, rho) = params;
+    let (mixed_sigma, rho) = params;
     let (a0, a1, a2) = outs;
     let (op_x, op_v) = ops;
     let (drift_buf, var_buf, col_in, col_out) = bufs;
     let nx = x_nodes.len();
-    let nv = z_nodes.len();
+    let nv = v_nodes.len();
     a0.fill(0.0);
     a1.fill(0.0);
     a2.fill(0.0);
@@ -2643,7 +2528,7 @@ fn apply_fp_slv_general(
         for i in 0..nx {
             let l2v = lev_x[i] * lev_x[i] * vj;
             var_buf[i] = l2v;
-            drift_buf[i] = rate - div - 0.5 * l2v;
+            drift_buf[i] = -0.5 * l2v;
             col_in[i] = p[i * nv + j];
         }
         build_conservative_fp_1d(x_nodes, dx, &drift_buf[..nx], &var_buf[..nx], op_x);
@@ -2653,35 +2538,81 @@ fn apply_fp_slv_general(
         }
     }
 
-    let kt_m_half = kappa * theta - 0.5 * mixed_sigma * mixed_sigma;
-    let s2 = mixed_sigma * mixed_sigma;
-    for j in 0..nv {
-        let inv_v = 1.0 / v_nodes[j];
-        drift_buf[j] = kt_m_half * inv_v - kappa;
-        var_buf[j] = s2 * inv_v;
-    }
-    build_conservative_fp_1d(z_nodes, dz, &drift_buf[..nv], &var_buf[..nv], op_v);
     for i in 0..nx {
         op_v.apply_into(&p[i * nv..(i + 1) * nv], &mut a2[i * nv..(i + 1) * nv]);
     }
 
-    // In (x, z = ln v), d<x, z>_t = rho * mixed_sigma * L(t, e^x) dt (v^{1/2} * v^{-1/2} == 1!).
+    // Corner flux in (log S, v) has covariance rho * sigma * L * v.
     let corr_scale = 0.25 * rho * mixed_sigma;
     if corr_scale.abs() > 0.0 {
         for i in 0..nx - 1 {
             for j in 0..nv - 1 {
-                let q00 = lev_x[i] * p[i * nv + j];
-                let q10 = lev_x[i + 1] * p[(i + 1) * nv + j];
-                let q01 = lev_x[i] * p[i * nv + j + 1];
-                let q11 = lev_x[i + 1] * p[(i + 1) * nv + j + 1];
+                let q00 = v_nodes[j] * lev_x[i] * p[i * nv + j];
+                let q10 = v_nodes[j] * lev_x[i + 1] * p[(i + 1) * nv + j];
+                let q01 = v_nodes[j + 1] * lev_x[i] * p[i * nv + j + 1];
+                let q11 = v_nodes[j + 1] * lev_x[i + 1] * p[(i + 1) * nv + j + 1];
                 let phi = corr_scale * (q00 + q10 + q01 + q11);
-                a0[i * nv + j] += phi / (dx[i] * dz[j]);
-                a0[(i + 1) * nv + j] -= phi / (dx[i + 1] * dz[j]);
-                a0[i * nv + j + 1] -= phi / (dx[i] * dz[j + 1]);
-                a0[(i + 1) * nv + j + 1] += phi / (dx[i + 1] * dz[j + 1]);
+                a0[i * nv + j] += phi / (dx[i] * dv[j]);
+                a0[(i + 1) * nv + j] -= phi / (dx[i + 1] * dv[j]);
+                a0[i * nv + j + 1] -= phi / (dx[i] * dv[j + 1]);
+                a0[(i + 1) * nv + j + 1] += phi / (dx[i + 1] * dv[j + 1]);
             }
         }
     }
+}
+
+fn check_slv_pricing(
+    cal: &HestonSlvFdmCalibration,
+    strike: f64,
+    expiry: f64,
+    nx: usize,
+    nv: usize,
+    nt: usize,
+) -> Result<(), PdeError> {
+    if ![
+        strike,
+        expiry,
+        cal.spot,
+        cal.rate,
+        cal.div,
+        cal.expiry,
+        cal.mixing_factor,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+        || strike <= 0.
+        || expiry < 0.
+        || cal.spot <= 0.
+        || cal.expiry <= 0.
+        || expiry > cal.expiry * (1. + 1e-8)
+        || !cal.heston.is_valid()
+        || cal.mixing_factor <= 0.
+        || !(cal.mixing_factor * cal.heston.sigma_v).is_finite()
+    {
+        return Err(PdeError::InvalidParameters("invalid SLV pricing inputs"));
+    }
+    // A caller can edit every field of a calibration after construction.
+    let axis = |x: &[f64]| {
+        x.len() > 1 && x.iter().all(|v| v.is_finite()) && x.windows(2).all(|w| w[0] < w[1])
+    };
+    if nx < 11
+        || nv < 7
+        || nt < 2
+        || !axis(&cal.log_spot_grid)
+        || !axis(&cal.v_grid)
+        || !axis(&cal.times)
+        || cal.v_grid[0] < 0.
+        || cal.times[0] != 0.
+        || cal.times.last() != Some(&cal.expiry)
+        || cal.leverage_slices.len() != cal.times.len()
+        || cal.leverage_slices.iter().any(|row| {
+            row.len() != cal.log_spot_grid.len() || row.iter().any(|l| !l.is_finite() || *l < 0.)
+        })
+    {
+        return Err(PdeError::InvalidGrid);
+    }
+    checked_grid_size(nt, nx, nv)?;
+    Ok(())
 }
 
 /// Backward 2D Heston-SLV ADI pricer for European / American vanilla options using
@@ -2697,8 +2628,26 @@ pub fn price_heston_slv_fdm_vanilla(
     nv: usize,
     nt: usize,
 ) -> Result<f64, PdeError> {
+    check_slv_pricing(cal, strike, expiry, nx, nv, nt)?;
+    // If discounted intrinsic is a submartingale, holding to expiry is optimal.
+    let can_exercise = if is_call {
+        cal.div > 0. || cal.rate < 0.
+    } else {
+        cal.div < 0. || cal.rate > 0.
+    };
     price_heston_slv_fdm_internal(
-        cal, strike, expiry, is_call, american, None, None, 0.0, None, nx, nv, nt,
+        cal,
+        strike,
+        expiry,
+        is_call,
+        american && can_exercise,
+        None,
+        None,
+        0.0,
+        None,
+        nx,
+        nv,
+        nt,
     )
 }
 
@@ -2713,104 +2662,58 @@ pub fn price_heston_slv_fdm_barrier(
     nv: usize,
     nt: usize,
 ) -> Result<f64, PdeError> {
-    if !expiry.is_finite()
-        || expiry < 0.0
-        || !option.strike.is_finite()
-        || option.strike <= 0.0
-        || !option.barrier.is_finite()
-        || option.barrier <= 0.0
-        || !option.rebate.is_finite()
-    {
+    use ql_instruments::BarrierType::*;
+    check_slv_pricing(cal, option.strike, expiry, nx, nv, nt)?;
+    if !option.barrier.is_finite() || option.barrier <= 0. || !option.rebate.is_finite() {
         return Err(PdeError::InvalidParameters(
             "invalid SLV barrier option inputs",
         ));
     }
-    let eps = 1e-12 * option.barrier.max(1.0);
     let is_call = option.option_type.is_call();
-    let (already_hit, lower_b, upper_b, is_knock_in) = match option.barrier_type {
-        ql_instruments::BarrierType::DownAndOut => (
-            cal.spot <= option.barrier + eps,
-            Some(option.barrier),
-            None,
-            false,
-        ),
-        ql_instruments::BarrierType::UpAndOut => (
-            cal.spot >= option.barrier - eps,
-            None,
-            Some(option.barrier),
-            false,
-        ),
-        ql_instruments::BarrierType::DownAndIn => (
-            cal.spot <= option.barrier + eps,
-            Some(option.barrier),
-            None,
-            true,
-        ),
-        ql_instruments::BarrierType::UpAndIn => (
-            cal.spot >= option.barrier - eps,
-            None,
-            Some(option.barrier),
-            true,
-        ),
+    let barrier = option.barrier;
+    let (hit, lower, upper) = match option.barrier_type {
+        DownAndOut | DownAndIn => (cal.spot <= barrier, Some(barrier), None),
+        UpAndOut | UpAndIn => (cal.spot >= barrier, None, Some(barrier)),
     };
-    if already_hit {
-        return if is_knock_in {
-            price_heston_slv_fdm_vanilla(cal, option.strike, expiry, is_call, false, nx, nv, nt)
-        } else {
-            Ok(option.rebate)
-        };
-    }
-    if !is_knock_in {
-        return price_heston_slv_fdm_internal(
-            cal,
-            option.strike,
-            expiry,
-            is_call,
-            false,
-            lower_b,
-            upper_b,
-            option.rebate,
-            None,
-            nx,
-            nv,
-            nt,
-        );
-    }
-    let vanilla =
-        price_heston_slv_fdm_vanilla(cal, option.strike, expiry, is_call, false, nx, nv, nt)?;
-    let ko_zero = price_heston_slv_fdm_internal(
-        cal,
-        option.strike,
-        expiry,
-        is_call,
-        false,
-        lower_b,
-        upper_b,
-        0.0,
-        None,
-        nx,
-        nv,
-        nt,
-    )?;
-    let rebate_survival = if option.rebate != 0.0 {
+    let knock_in = matches!(option.barrier_type, DownAndIn | UpAndIn);
+    let price = |lo, hi, rebate, terminal| {
         price_heston_slv_fdm_internal(
             cal,
             option.strike,
             expiry,
             is_call,
             false,
-            lower_b,
-            upper_b,
-            0.0,
-            Some(option.rebate),
+            lo,
+            hi,
+            rebate,
+            terminal,
             nx,
             nv,
             nt,
-        )?
-    } else {
-        0.0
+        )
     };
-    Ok((vanilla - ko_zero).max(0.0) + rebate_survival)
+    if hit {
+        return if knock_in {
+            price(None, None, 0., None)
+        } else {
+            Ok(option.rebate)
+        };
+    }
+    let vanilla = price(None, None, 0., None)?;
+    let ko_zero = price(lower, upper, 0., None)?.max(0.).min(vanilla);
+    let leg = if knock_in { vanilla - ko_zero } else { ko_zero };
+    let cash = if option.rebate == 0. {
+        0.
+    } else if knock_in {
+        price(lower, upper, 0., Some(option.rebate))?
+    } else {
+        price(lower, upper, option.rebate, Some(0.))?
+    };
+    let result = leg + cash;
+    if !result.is_finite() {
+        return Err(PdeError::SolverFailed("non-finite SLV barrier price"));
+    }
+    Ok(result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2824,23 +2727,10 @@ fn price_heston_slv_fdm_internal(
     upper_barrier: Option<f64>,
     rebate: f64,
     terminal_rebate: Option<f64>,
-    nx_in: usize,
-    nv_in: usize,
-    nt_in: usize,
+    nx: usize,
+    nv: usize,
+    nt: usize,
 ) -> Result<f64, PdeError> {
-    if !strike.is_finite()
-        || strike <= 0.0
-        || !expiry.is_finite()
-        || expiry < 0.0
-        || expiry > cal.expiry * (1.0 + 1e-8)
-    {
-        return Err(PdeError::InvalidParameters(
-            "invalid SLV pricing strike or expiry",
-        ));
-    }
-    if nx_in < 11 || nv_in < 7 || nt_in < 2 {
-        return Err(PdeError::InvalidGrid);
-    }
     if expiry == 0.0 {
         if let Some(tr) = terminal_rebate {
             return Ok(tr);
@@ -2852,37 +2742,62 @@ fn price_heston_slv_fdm_internal(
         });
     }
 
-    let nx = nx_in;
-    let nv = nv_in;
-    let nt = nt_in;
     let p = &cal.heston;
     let mixed_sigma = cal.mixing_factor * p.sigma_v;
     let rate = cal.rate;
-    let div = cal.div;
-
+    // The log-forward coordinate removes carry when there is no exercise
+    // obstacle or physical barrier to move with the spot.
+    let forward = !american && lower_barrier.is_none() && upper_barrier.is_none();
+    let div = if forward { rate } else { cal.div };
+    let carry = div - cal.div;
+    let x0 = cal.spot.ln() + carry * expiry;
     let focus_x = strike.ln();
+    let sd = cal.leverage(0., cal.spot) * p.v0.sqrt() * expiry.sqrt();
     let span_x = (*cal.log_spot_grid.last().unwrap() - cal.log_spot_grid[0]) * 0.5;
-    let x_min = lower_barrier.map_or(cal.spot.ln().min(focus_x) - span_x, f64::ln);
-    let x_max = upper_barrier.map_or(cal.spot.ln().max(focus_x) + span_x, f64::ln);
+    let x_min = lower_barrier.map_or(x0.min(focus_x) - span_x, f64::ln);
+    let x_max = upper_barrier.map_or(x0.max(focus_x) + span_x, f64::ln);
+    if !x_min.is_finite() || !x_max.is_finite() || x_min >= x_max {
+        return Err(PdeError::InvalidGrid);
+    }
     let xg = SinhGrid1D::new(
         nx,
         x_min,
         x_max,
-        focus_x.clamp(x_min + 1e-4, x_max - 1e-4),
-        0.15,
+        focus_x.clamp(x_min, x_max),
+        if sd > 0. { 0.5 * sd } else { 0.1 * span_x },
     );
-    let vg = SinhGrid1D::new(
-        nv,
-        0.0,
-        *cal.v_grid.last().unwrap(),
-        p.v0.max(0.01),
-        (0.12 * p.v0).max(0.005),
-    );
+    let deterministic = mixed_sigma == 0.;
+    let mean_t = cir_mean(p, cal.expiry);
+    if !deterministic && (!mean_t.is_finite() || mean_t <= 0.) {
+        return Err(PdeError::InvalidParameters("invalid SLV variance mean"));
+    }
+    let vg = if deterministic {
+        SinhGrid1D::from_nodes(vec![1.])
+    } else {
+        let last = cal.v_grid.len() - 1;
+        let nodes = (0..nv)
+            .map(|j| {
+                let y = (j as f64) * (last as f64) / ((nv - 1) as f64);
+                let k = (y as usize).min(last - 1);
+                let w = y - k as f64;
+                ((1. - w) * cal.v_grid[k] + w * cal.v_grid[k + 1]) / mean_t
+            })
+            .collect();
+        SinhGrid1D::from_nodes(nodes)
+    };
+    let nv = vg.nodes.len();
     let spot_nodes: Vec<f64> = xg.nodes.iter().map(|&x| x.exp()).collect();
+
+    if spot_nodes.iter().any(|x| !x.is_finite() || *x <= 0.)
+        || spot_nodes.windows(2).any(|x| x[0] >= x[1])
+        || vg.nodes.windows(2).any(|v| v[0] >= v[1])
+    {
+        return Err(PdeError::InvalidGrid);
+    }
 
     // Symmetric S-space cell-averaged terminal payoff around strike (zero exp(x) Jensen bias).
     let (mut pay_1d, intrinsic) =
-        crate::fd_models_ext::build_spot_cell_averaged_payoff(&spot_nodes, strike, is_call, true);
+        crate::fd_models_ext::build_spot_cell_averaged_payoff(&spot_nodes, strike, is_call);
     if let Some(tr) = terminal_rebate {
         pay_1d.fill(tr);
     }
@@ -2899,27 +2814,22 @@ fn price_heston_slv_fdm_internal(
 
     // Backward rollback from t = expiry down to t = 0 with Hundsdorfer-Verwer ADI + Rannacher startup.
     let dt_base = expiry / nt as f64;
-    let mut step_sizes = Vec::with_capacity(nt + 2);
-    step_sizes.push((0.5 * dt_base, true));
-    step_sizes.push((0.5 * dt_base, true));
-    for _ in 1..nt {
-        step_sizes.push((dt_base, false));
-    }
 
     let n2 = nx * nv;
     let mut adi = AdiWorkspace2D::new(n2);
     let mut lev_phys = vec![1.0; nx];
     let mut lev_next = vec![1.0; nx];
     let mut op_x = TridiagOp1D::new(nx);
-    let mut op_v = TridiagOp1D::new(nv);
     let mut col_rhs = vec![0.0; nx];
     let mut col_sol = vec![0.0; nx];
     let mut c_scratch = vec![0.0; nx.max(nv)];
 
-    let hv_theta = 1.0 - 0.5 * std::f64::consts::SQRT_2;
+    let hv_theta = crate::hundsdorfer_verwer_theta();
     let mut t_phys = expiry;
 
-    for &(h, is_rannacher) in &step_sizes {
+    for step in 0..=nt {
+        let is_rannacher = step < 2;
+        let h = if is_rannacher { 0.5 * dt_base } else { dt_base };
         let t_next = (t_phys - h).max(0.0);
         let tau_next = expiry - t_next;
         let df_r = (-rate * tau_next).exp();
@@ -2949,17 +2859,29 @@ fn price_heston_slv_fdm_internal(
             0.0
         };
 
-        for i in 0..nx {
-            lev_phys[i] = cal.leverage(t_phys, spot_nodes[i]);
-            lev_next[i] = cal.leverage(t_next, spot_nodes[i]);
-        }
-        let mut ctx = (
-            &mut op_x,
-            &mut op_v,
-            &mut col_rhs,
-            &mut col_sol,
-            &mut c_scratch,
+        let mean = cir_mean(p, t_phys.midpoint(t_next));
+        let mixed_sigma = if deterministic {
+            0.
+        } else {
+            mixed_sigma / mean.sqrt()
+        };
+        let op_v = cir_backward(
+            &vg.nodes,
+            p.kappa * p.theta / mean,
+            1.,
+            mixed_sigma,
+            0.5 * rate,
         );
+        let fill = |t: f64, lev: &mut [f64]| {
+            let scale = cir_mean(p, t).sqrt();
+            let shift = (carry * (t - expiry)).exp();
+            for i in 0..nx {
+                lev[i] = cal.leverage(t, spot_nodes[i] * shift) * scale;
+            }
+        };
+        fill(t_phys, &mut lev_phys);
+        fill(t_next, &mut lev_next);
+        let mut ctx = (&mut op_x, &op_v, &mut col_rhs, &mut col_sol, &mut c_scratch);
         adi.step_in_place(
             &mut u,
             AdiStep2D {
@@ -2977,8 +2899,7 @@ fn price_heston_slv_fdm_internal(
                     &vg,
                     rate,
                     div,
-                    p.kappa,
-                    p.theta,
+                    &op_v,
                     mixed_sigma,
                     p.rho,
                     lev,
@@ -3005,23 +2926,18 @@ fn price_heston_slv_fdm_internal(
                 );
             },
             |c, rhs, out, s| {
-                slv_bwd_sweep_v(
-                    rhs,
-                    out,
-                    nx,
-                    &vg,
-                    rate,
-                    p.kappa,
-                    p.theta,
-                    mixed_sigma,
-                    s,
-                    (bc_low, bc_high),
-                    c.1,
-                    &mut c.4[..nv],
-                );
+                out[..nv].fill(bc_low);
+                out[(nx - 1) * nv..].fill(bc_high);
+                for i in 1..nx - 1 {
+                    let row = i * nv..(i + 1) * nv;
+                    c.1.solve_implicit(&rhs[row.clone()], s, false, &mut out[row], &mut c.4[..nv]);
+                }
             },
         );
 
+        if !u.iter().all(|v| v.is_finite()) {
+            return Err(PdeError::SolverFailed("non-finite SLV pricing state"));
+        }
         if american {
             let i_start = if lower_barrier.is_some() { 1 } else { 0 };
             let i_end = if upper_barrier.is_some() { nx - 1 } else { nx };
@@ -3035,7 +2951,12 @@ fn price_heston_slv_fdm_internal(
         t_phys = t_next;
     }
 
-    let mut price = interp_quadratic_2d(&xg.nodes, &vg.nodes, &u, cal.spot.ln(), p.v0);
+    // Interpolate in relative stock to reproduce cash and forward exactly.
+    let relative_stock: Vec<_> = xg.nodes.iter().map(|x| (x - x0).exp()).collect();
+    let mut price = interp_quadratic_2d(&relative_stock, &vg.nodes, &u, 1., 1.);
+    if !price.is_finite() {
+        return Err(PdeError::SolverFailed("non-finite SLV price"));
+    }
     if american && lower_barrier.is_none() && upper_barrier.is_none() {
         let spot_intrinsic = if is_call {
             (cal.spot - strike).max(0.0)
@@ -3047,6 +2968,17 @@ fn price_heston_slv_fdm_internal(
     Ok(price)
 }
 
+// Interior row of the weighted transpose of build_conservative_fp_1d.
+pub(crate) fn slv_stock_rates(x: &[f64], i: usize, carry: f64, variance: f64) -> (f64, f64) {
+    let hm = x[i] - x[i - 1];
+    let hp = x[i + 1] - x[i];
+    let drift = 2. * carry - variance;
+    (
+        v_bernoulli_peclet(variance, hm * drift) / (hm * (hm + hp)),
+        v_bernoulli_peclet(variance, -hp * drift) / (hp * (hm + hp)),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn slv_bwd_apply(
     u: &[f64],
@@ -3054,8 +2986,7 @@ fn slv_bwd_apply(
     vg: &SinhGrid1D,
     rate: f64,
     div: f64,
-    kappa: f64,
-    theta: f64,
+    op_v: &TridiagOp1D<f64>,
     mixed_sigma: f64,
     rho: f64,
     lev_x: &[f64],
@@ -3069,51 +3000,27 @@ fn slv_bwd_apply(
     a1.fill(0.0);
     a2.fill(0.0);
     let half_r = 0.5 * rate;
-    let half_sv2 = 0.5 * mixed_sigma * mixed_sigma;
     let rho_sv = rho * mixed_sigma;
 
     for i in 1..nx - 1 {
+        let row = i * nv..(i + 1) * nv;
+        op_v.apply_into(&u[row.clone()], &mut a2[row]);
         let l_i = lev_x[i];
         let l2 = l_i * l_i;
-        let xa = [xg.first_minus[i], xg.first_zero[i], xg.first_plus[i]];
+        let dx = xg.nodes[i + 1] - xg.nodes[i - 1];
         for j in 0..nv {
             let id = i * nv + j;
             let v = vg.nodes[j];
-            let eff_v = l2 * v;
-            let mu_x = rate - div - 0.5 * eff_v;
-            a1[id] = (mu_x * xg.first_minus[i] + 0.5 * eff_v * xg.second_minus[i])
-                * u[(i - 1) * nv + j]
-                + (mu_x * xg.first_zero[i] + 0.5 * eff_v * xg.second_zero[i] - half_r) * u[id]
-                + (mu_x * xg.first_plus[i] + 0.5 * eff_v * xg.second_plus[i]) * u[(i + 1) * nv + j];
-
-            if j == 0 {
-                let dv0 = vg.nodes[1] - vg.nodes[0];
-                a2[id] = kappa * (theta - v) * (u[i * nv + 1] - u[id]) / dv0 - half_r * u[id];
-            } else if j == nv - 1 {
-                let dvm = vg.nodes[nv - 1] - vg.nodes[nv - 2];
-                let mu_v = kappa * (theta - v);
-                if mu_v < 0.0 {
-                    a2[id] = mu_v * (u[id] - u[i * nv + nv - 2]) / dvm - half_r * u[id];
-                } else {
-                    a2[id] = -half_r * u[id];
-                }
-            } else {
-                let mu_v = kappa * (theta - v);
-                let diff_v = half_sv2 * v;
-                a2[id] = (mu_v * vg.first_minus[j] + diff_v * vg.second_minus[j])
-                    * u[i * nv + j - 1]
-                    + (mu_v * vg.first_zero[j] + diff_v * vg.second_zero[j] - half_r) * u[id]
-                    + (mu_v * vg.first_plus[j] + diff_v * vg.second_plus[j]) * u[i * nv + j + 1];
-            }
-
-            if j > 0 && j < nv - 1 {
-                let va = [vg.first_minus[j], vg.first_zero[j], vg.first_plus[j]];
-                let cross = rho_sv * l_i * v;
-                for (di, &wx) in xa.iter().enumerate() {
-                    for (dj, &wv) in va.iter().enumerate() {
-                        a0[id] += cross * wx * wv * u[(i + di - 1) * nv + j + dj - 1];
-                    }
-                }
+            let (lo, hi) = slv_stock_rates(&xg.nodes, i, rate - div, l2 * v);
+            a1[id] = lo * (u[id - nv] - u[id]) + hi * (u[id + nv] - u[id]) - half_r * u[id];
+            if nv > 1 {
+                // Adjoint of the four corner fluxes, with half cells at
+                // the lower and upper variance boundaries.
+                let jm = j.saturating_sub(1);
+                let jp = (j + 1).min(nv - 1);
+                let dv = vg.nodes[jp] - vg.nodes[jm];
+                let gradient = |k: usize| u[(i + 1) * nv + k] - u[(i - 1) * nv + k];
+                a0[id] = rho_sv * l_i * v * (gradient(jp) - gradient(jm)) / (dx * dv);
             }
         }
     }
@@ -3147,11 +3054,10 @@ fn slv_bwd_sweep_x(
         op_x.upper[0] = 0.0;
         col_rhs[0] = y1_bc0;
         for i in 1..nx - 1 {
-            let eff_v = lev_x[i] * lev_x[i] * v;
-            let mu_x = rate - div - 0.5 * eff_v;
-            op_x.lower[i] = mu_x * xg.first_minus[i] + 0.5 * eff_v * xg.second_minus[i];
-            op_x.diag[i] = mu_x * xg.first_zero[i] + 0.5 * eff_v * xg.second_zero[i] - half_r;
-            op_x.upper[i] = mu_x * xg.first_plus[i] + 0.5 * eff_v * xg.second_plus[i];
+            let (lo, hi) = slv_stock_rates(&xg.nodes, i, rate - div, lev_x[i] * lev_x[i] * v);
+            op_x.lower[i] = lo;
+            op_x.diag[i] = -lo - hi - half_r;
+            op_x.upper[i] = hi;
             col_rhs[i] = rhs[i * nv + j];
         }
         op_x.lower[nx - 1] = 0.0;
@@ -3162,62 +3068,6 @@ fn slv_bwd_sweep_x(
         for i in 0..nx {
             out[i * nv + j] = col_sol[i];
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn slv_bwd_sweep_v(
-    rhs: &[f64],
-    out: &mut [f64],
-    nx: usize,
-    vg: &SinhGrid1D,
-    rate: f64,
-    kappa: f64,
-    theta: f64,
-    mixed_sigma: f64,
-    s: f64,
-    bc: (f64, f64),
-    op_v: &mut TridiagOp1D<f64>,
-    c_scratch: &mut [f64],
-) {
-    let nv = vg.nodes.len();
-    let half_r = 0.5 * rate;
-    let half_sv2 = 0.5 * mixed_sigma * mixed_sigma;
-    for j in 0..nv {
-        out[j] = bc.0;
-        out[(nx - 1) * nv + j] = bc.1;
-    }
-    let dv0 = vg.nodes[1] - vg.nodes[0];
-    op_v.lower[0] = 0.0;
-    op_v.diag[0] = -kappa * (theta - vg.nodes[0]) / dv0 - half_r;
-    op_v.upper[0] = kappa * (theta - vg.nodes[0]) / dv0;
-    for j in 1..nv - 1 {
-        let v = vg.nodes[j];
-        let mu_v = kappa * (theta - v);
-        let diff_v = half_sv2 * v;
-        op_v.lower[j] = mu_v * vg.first_minus[j] + diff_v * vg.second_minus[j];
-        op_v.diag[j] = mu_v * vg.first_zero[j] + diff_v * vg.second_zero[j] - half_r;
-        op_v.upper[j] = mu_v * vg.first_plus[j] + diff_v * vg.second_plus[j];
-    }
-    let dvm = vg.nodes[nv - 1] - vg.nodes[nv - 2];
-    let mu_top = kappa * (theta - vg.nodes[nv - 1]);
-    if mu_top < 0.0 {
-        op_v.lower[nv - 1] = -mu_top / dvm;
-        op_v.diag[nv - 1] = mu_top / dvm - half_r;
-    } else {
-        op_v.lower[nv - 1] = 0.0;
-        op_v.diag[nv - 1] = -half_r;
-    }
-    op_v.upper[nv - 1] = 0.0;
-
-    for i in 1..nx - 1 {
-        op_v.solve_implicit(
-            &rhs[i * nv..(i + 1) * nv],
-            s,
-            false,
-            &mut out[i * nv..(i + 1) * nv],
-            c_scratch,
-        );
     }
 }
 

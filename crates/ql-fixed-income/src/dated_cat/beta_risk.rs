@@ -3,16 +3,17 @@
 //! generation, analytical single-event/window loss checks, and par fair-spread solving.
 
 use super::{
-    BaseCoupon, CatAsOf, CatCouponVesting, CatEntitlement, CatEvent, CatLossRule, CatMeasure,
-    CatScenarioBook, DatedCatBond, DatedCatError as E, WeightedCatPath, finite,
+    BaseCoupon, CatAsOf, CatEntitlement, CatEvent, CatLossRule, CatMeasure, CatScenarioBook,
+    DatedCatBond, DatedCatError as E, WeightedCatPath, finite,
 };
 use crate::cococat::PhiloxStream;
-use ql_ad::{Dual2, Real, try_ift_lift_1d};
+use ql_ad::{Dual2, Real, ScaledJetCoeff as Wide};
 use ql_curves::{
     CashflowDiscount, Compounding, InterestRate, SwapValuationDates, YieldTermStructure,
+    curve_time, discount_growth,
 };
 use ql_instruments::{DatedFixedBond, DatedFixedCoupon, OvernightMarket};
-use ql_math::brent_solve;
+use ql_math::solve_monotone_spread_with_bracket;
 use ql_mc::PhiloxRng;
 use ql_time::{Date, DayCounter};
 
@@ -56,18 +57,31 @@ impl BetaCatRisk {
                 "BetaCatRisk requires finite max_loss > mean > 0, years > 0, and std_dev > 0",
             ));
         }
-        let variance = std_dev * std_dev;
-        let max_variance = mean * (max_loss - mean);
-        if !variance.is_finite() || !max_variance.is_finite() || variance >= max_variance {
-            return Err(E::Terms(
-                "BetaCatRisk requires std_dev^2 < mean * (max_loss - mean)",
-            ));
+        let lambda = years.recip();
+        if !lambda.is_finite() {
+            return Err(E::Terms("BetaCatRisk requires a finite arrival intensity"));
         }
-        let normalized_mean = mean / max_loss;
-        let normalized_var = variance / (max_loss * max_loss);
-        let nu = normalized_mean * (1.0 - normalized_mean) / normalized_var - 1.0;
-        let alpha = normalized_mean * nu;
-        let beta = (1.0 - normalized_mean) * nu;
+        let m = mean / max_loss;
+        let v = std_dev * std_dev / (max_loss * max_loss);
+        let nu = m * (1. - m) / v - 1.;
+        // Preserve the usual QuantLib shape calculation and seeded draws.
+        // Near the variance boundary and at extreme cash scales, form the
+        // difference in the original loss units before normalization.
+        let (alpha, beta) = if nu.is_normal()
+            && nu > f64::EPSILON.sqrt()
+            && v.is_normal()
+            && (max_loss * max_loss).is_normal()
+            && (std_dev * std_dev).is_normal()
+            && m < 1. - f64::EPSILON.sqrt()
+        {
+            (m * nu, (1. - m) * nu)
+        } else {
+            let w = Wide::from_f64;
+            let rem = w(max_loss) - w(mean);
+            let var = w(std_dev) * std_dev;
+            let k = (rem * mean - var) / var / max_loss;
+            ((k * mean).to_f64(), (k * rem).to_f64())
+        };
         if !alpha.is_finite() || alpha <= 0.0 || !beta.is_finite() || beta <= 0.0 {
             return Err(E::Terms(
                 "BetaCatRisk shape parameters alpha, beta must be positive",
@@ -76,7 +90,7 @@ impl BetaCatRisk {
         Ok(Self {
             max_loss,
             years,
-            lambda: 1.0 / years,
+            lambda,
             mean,
             std_dev,
             alpha,
@@ -121,51 +135,96 @@ impl BetaCatRisk {
         if !loss.is_finite() || loss <= 0.0 || loss >= self.max_loss {
             return 0.0;
         }
-        let u = loss / self.max_loss;
-        let ln_beta = ql_math::lgamma_f64(self.alpha) + ql_math::lgamma_f64(self.beta)
-            - ql_math::lgamma_f64(self.alpha + self.beta);
-        let log_pdf = (self.alpha - 1.0) * u.ln() + (self.beta - 1.0) * (-u).ln_1p()
-            - ln_beta
-            - self.max_loss.ln();
-        log_pdf.exp()
+        self.edge(loss).map_or(f64::NAN, |log_edge| {
+            (log_edge + self.max_loss.ln() - loss.ln() - (self.max_loss - loss).ln()).exp()
+        })
     }
 
-    /// Analytical CDF $\mathbb{P}(X \le x) = I_{x / M}(\alpha, \beta)$ of a single catastrophe event.
+    // Orient the argument toward the nearer endpoint, retaining the actual
+    // distance to exhaustion when loss/M would round to one.
+    fn oriented(&self, loss: f64) -> (f64, f64, f64, bool) {
+        if loss <= self.max_loss / 2. {
+            (self.alpha, self.beta, loss / self.max_loss, false)
+        } else {
+            (
+                self.beta,
+                self.alpha,
+                (self.max_loss - loss) / self.max_loss,
+                true,
+            )
+        }
+    }
+
+    // Below the smallest positive coordinate the leading power x^α
+    // controls both the beta edge and the lower tail. The next relative
+    // correction is at most β times the smallest subnormal.
+    fn lower_shift(&self, loss: f64) -> f64 {
+        let ratio = (Wide::from_f64(loss) / self.max_loss).scale_exp2(1074);
+        self.alpha * ql_math::scaled_math::scaled_ln(ratio).to_f64()
+    }
+
+    fn edge(&self, loss: f64) -> Result<f64, E> {
+        let (a, b, x, _) = self.oriented(loss);
+        let edge =
+            ql_math::try_log_beta_edge_f64(a, b, x.max(f64::from_bits(1))).map_err(|_| E::Value)?;
+        Ok(if x == 0. {
+            edge + self.lower_shift(loss)
+        } else {
+            edge
+        })
+    }
+
+    fn tails(&self, loss: f64) -> Result<(f64, f64), E> {
+        if loss <= 0. {
+            return Ok((0., 1.));
+        }
+        if loss >= self.max_loss {
+            return Ok((1., 0.));
+        }
+        let (a, b, x, flip) = self.oriented(loss);
+        if x == 0. {
+            let (p, q) = ql_math::try_incomplete_beta_tails_f64(a, b, f64::from_bits(1))
+                .map_err(|_| E::Value)?;
+            let shift = self.lower_shift(loss);
+            return Ok((p * shift.exp(), q - p * shift.exp_m1()));
+        }
+        let (p, q) = ql_math::try_incomplete_beta_tails_f64(a, b, x).map_err(|_| E::Value)?;
+        Ok(if flip { (q, p) } else { (p, q) })
+    }
+
+    /// Analytical CDF $P(X \leq x)$ of a single catastrophe event.
     pub fn single_event_cdf(&self, loss: f64) -> f64 {
-        if loss.is_nan() {
-            return f64::NAN;
-        }
-        if loss <= 0.0 {
-            return 0.0;
-        }
-        if loss >= self.max_loss {
-            return 1.0;
-        }
-        ql_math::try_incomplete_beta_f64(
-            self.alpha,
-            self.beta,
-            (loss / self.max_loss).clamp(0.0, 1.0),
-        )
-        .unwrap_or(f64::NAN)
+        self.tails(loss).map_or(f64::NAN, |t| t.0)
     }
 
-    /// Analytical exceedance probability $\mathbb{P}(X > x) = I_{1 - x / M}(\beta, \alpha)$.
+    /// Analytical exceedance probability $P(X > x)$.
     pub fn single_event_survival(&self, loss: f64) -> f64 {
-        if loss.is_nan() {
-            return f64::NAN;
+        self.tails(loss).map_or(f64::NAN, |t| t.1)
+    }
+
+    // Integration by parts gives E[(X−k)+] = (mean−k) S(k) +
+    // M x^α (1−x)^β / ((α+β) B(α,β)), x=k/M. This retains the
+    // centered moment even for concentrated shapes with α+1 == α.
+    fn stop_loss(&self, k: f64) -> Result<Wide, E> {
+        if k <= 0. {
+            return Ok(Wide::from_f64(self.mean));
         }
-        if loss <= 0.0 {
-            return 1.0;
+        if k >= self.max_loss {
+            return Ok(Wide::ZERO);
         }
-        if loss >= self.max_loss {
-            return 0.0;
+        let w = Wide::from_f64;
+        let survival = self.tails(k)?.1;
+        if k - self.mean >= self.max_loss - k {
+            // At the upper edge use the truncated first moment of M−X,
+            // so that both terms scale with the distance to the edge.
+            let y = (self.max_loss - k) / self.max_loss;
+            let q = ql_math::try_incomplete_beta_f64(self.beta + 1., self.alpha, y)
+                .map_err(|_| E::Value)?;
+            return Ok(w(self.max_loss - k) * survival - (w(self.max_loss) - w(self.mean)) * q);
         }
-        ql_math::try_incomplete_beta_f64(
-            self.beta,
-            self.alpha,
-            (1.0 - loss / self.max_loss).clamp(0.0, 1.0),
-        )
-        .unwrap_or(f64::NAN)
+        let excess = (w(self.mean) - w(k)) * survival;
+        let edge = Wide::from_log_product(self.max_loss, self.edge(k)?);
+        Ok(excess + edge / (w(self.alpha) + w(self.beta)))
     }
 
     /// Exact analytical expected fractional principal loss $\mathbb{E}[L(X)]$ given a single event.
@@ -176,7 +235,7 @@ impl BetaCatRisk {
                 if !threshold.is_finite() || threshold <= 0.0 {
                     return Err(E::Terms("digital threshold must be positive"));
                 }
-                Ok(self.single_event_survival(threshold))
+                Ok(self.tails(threshold)?.1)
             }
             CatLossRule::OccurrenceLayer {
                 attachment,
@@ -196,24 +255,42 @@ impl BetaCatRisk {
                 if attachment >= self.max_loss {
                     return Ok(0.0);
                 }
-                let a = (attachment / self.max_loss).clamp(0.0, 1.0);
-                let b = (exhaustion / self.max_loss).clamp(0.0, 1.0);
-                let reg_beta = |alpha: f64, beta: f64, x: f64| {
-                    ql_math::try_incomplete_beta_f64(alpha, beta, x.clamp(0.0, 1.0))
-                        .unwrap_or(f64::NAN)
+                let a = attachment;
+                let b = exhaustion.min(self.max_loss);
+                let width = exhaustion - a;
+                // The exact band loss is the average survival across the layer.
+                // Integrate in layer coordinates only when differencing nearly
+                // equal stop losses is ill-conditioned.
+                let loss = if width < 0.01 * a.min(self.max_loss - a).min(self.std_dev) {
+                    let rule = ql_math::quadrature::gauss_legendre(8);
+                    let mut sum = 0.;
+                    for (&x, &w) in rule.nodes().iter().zip(rule.weights()) {
+                        sum += w * self.tails((0.5 * (1. + x)).mul_add(width, a))?.1;
+                    }
+                    0.5 * sum
+                } else if b <= 0.5 * self.mean {
+                    // In the lower tail subtract truncated first moments, not
+                    // two stop losses both close to the unconditional mean.
+                    let cap = |k| -> Result<Wide, E> {
+                        if k > 0. && k / self.max_loss == 0. {
+                            let (p, q) = self.tails(k)?;
+                            return Ok(
+                                Wide::from_f64(k) * (q + p * (self.alpha / (self.alpha + 1.)))
+                            );
+                        }
+                        let p = ql_math::try_incomplete_beta_f64(
+                            self.alpha + 1.,
+                            self.beta,
+                            k / self.max_loss,
+                        )
+                        .map_err(|_| E::Value)?;
+                        Ok(Wide::from_f64(self.mean) * p + Wide::from_f64(k) * self.tails(k)?.1)
+                    };
+                    ((cap(b)? - cap(a)?) / width).to_f64()
+                } else {
+                    ((self.stop_loss(a)? - self.stop_loss(b)?) / width).to_f64()
                 };
-                // E[X * 1_{a < U <= b}] = mean * (I_b(alpha + 1, beta) - I_a(alpha + 1, beta)).
-                let trunc_first_moment = self.mean
-                    * (reg_beta(self.alpha + 1.0, self.beta, b)
-                        - reg_beta(self.alpha + 1.0, self.beta, a));
-                let prob_in_band =
-                    reg_beta(self.alpha, self.beta, b) - reg_beta(self.alpha, self.beta, a);
-                let prob_exhaust = reg_beta(self.beta, self.alpha, 1.0 - b);
-                let expected = ((trunc_first_moment - attachment * prob_in_band)
-                    / (exhaustion - attachment)
-                    + prob_exhaust)
-                    .clamp(0.0, 1.0);
-                Ok(expected)
+                Ok(finite(loss)?.clamp(0., 1.))
             }
         }
     }
@@ -229,8 +306,9 @@ impl BetaCatRisk {
             return Err(E::Terms("invalid digital window or threshold"));
         }
         let yf = DayCounter::ActActIsda.year_fraction(start, end, None, None);
-        let exceed = self.single_event_survival(threshold);
-        Ok(-(-self.lambda * yf * exceed).exp_m1())
+        let exceed = self.tails(threshold)?.1;
+        let triggers = (Wide::from_f64(self.lambda) * yf * exceed).to_f64();
+        finite(-(-triggers).exp_m1())
     }
 
     /// Exact compound-Poisson count and aggregate-severity moments on `[start, end]` under `ActActIsda`.
@@ -243,13 +321,15 @@ impl BetaCatRisk {
             return Err(E::Terms("window start cannot follow end"));
         }
         let yf = DayCounter::ActActIsda.year_fraction(start, end, None, None);
-        let mean_n = self.lambda * yf;
+        let mean_n = finite(self.lambda * yf)?;
+        let w = Wide::from_f64;
+        let moment2 = w(self.std_dev) * self.std_dev + w(self.mean) * self.mean;
         Ok(BetaCatWindowMoments {
             year_fraction: yf,
             expected_event_count: mean_n,
             variance_event_count: mean_n,
-            expected_aggregate_loss: mean_n * self.mean,
-            variance_aggregate_loss: mean_n * (self.std_dev * self.std_dev + self.mean * self.mean),
+            expected_aggregate_loss: finite(mean_n * self.mean)?,
+            variance_aggregate_loss: finite((moment2 * mean_n).to_f64())?,
         })
     }
 
@@ -307,26 +387,43 @@ impl BetaCatRisk {
             return CatScenarioBook::new(as_of, cutoff, measure, known, paths);
         }
 
-        let day_count = end.days() - as_of.days();
+        let day_count = end
+            .days()
+            .checked_sub(as_of.days())
+            .ok_or(E::Terms("simulation horizon outside date range"))?;
         let yf = DayCounter::ActActIsda.year_fraction(as_of, end, None, None);
         if !yf.is_finite() || yf <= 0.0 || day_count <= 0 {
             return Err(E::Terms("invalid simulation horizon"));
         }
 
+        if self.lambda * yf > (isize::MAX as usize / size_of::<CatEvent>()) as f64 {
+            return Err(E::Terms("expected events exceed path capacity"));
+        }
         let rng = PhiloxRng::new(seed);
-        let mut future = Vec::with_capacity(n_paths);
+        let mut future = Vec::new();
+        future
+            .try_reserve_exact(n_paths)
+            .map_err(|_| E::Terms("path count exceeds capacity"))?;
 
         for path_idx in 0..n_paths {
             let mut stream = PhiloxStream::from_rng(rng, path_idx as u64, false);
             let mut events = Vec::new();
-            let mut tau = stream.next_exponential(self.lambda);
-            while tau <= yf {
+            let mut tau = 0.;
+            loop {
+                let next = tau + stream.next_exponential(self.lambda);
+                if next <= tau {
+                    return Err(E::Terms("arrival clock cannot advance"));
+                }
+                if next > yf {
+                    break;
+                }
+                tau = next;
                 let frac = (tau / yf).clamp(0.0, 1.0);
                 let day_offset = match cutoff {
                     // Strictly after `as_of`: partition (0, yf] across calendar days `as_of + 1 ..= end`.
-                    CatAsOf::ThroughToday => {
-                        ((frac * day_count as f64).floor() as i32 + 1).clamp(1, day_count)
-                    }
+                    CatAsOf::ThroughToday => ((frac * day_count as f64).floor() as i32)
+                        .saturating_add(1)
+                        .clamp(1, day_count),
                     CatAsOf::BeforeToday => (frac * day_count as f64).round() as i32,
                 }
                 .clamp(0, day_count);
@@ -349,7 +446,6 @@ impl BetaCatRisk {
                     recognized,
                     severity,
                 });
-                tau += stream.next_exponential(self.lambda);
             }
             future.push(WeightedCatPath {
                 weight: 1.0,
@@ -365,7 +461,7 @@ impl BetaCatRisk {
         let ln_y = stream.next_log_gamma(self.beta);
         let diff = ln_y - ln_x;
         if diff > 709.0 {
-            0.0
+            Wide::from_log_product(self.max_loss, -diff).to_f64()
         } else if diff < -709.0 {
             self.max_loss
         } else {
@@ -420,32 +516,70 @@ impl DatedCatBond {
                 })
                 .collect::<Result<_, E>>()?;
             let rebuilt = DatedFixedBond::try_new(
-                self.issue_date(),
+                self.bond.issue_date(),
                 fixed_coupons,
                 self.bond.principal_payments().to_vec(),
             )?;
             Self::from_fixed(&rebuilt, self.cover, self.vesting)
         }
     }
+}
 
-    fn issue_date(&self) -> Date {
-        let hi = self
-            .bond
-            .principal_payments()
-            .first()
-            .map_or(0, |p| p.payment_date.days() - 1);
-        let mut lo = -1_000_000_i32;
-        let mut right = hi;
-        while lo < right {
-            let mid = lo + (right - lo) / 2;
-            if self.bond.outstanding_face(Date::from_days(mid)).is_ok() {
-                right = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        Date::from_days(lo)
+// Effective simple quote, using exactly the fixed bond's conversion.
+struct FixedLeg<'a, T: Real> {
+    coupon: &'a DatedFixedCoupon,
+    tau: f64,
+    annuity: T,
+}
+impl<T: Real> FixedLeg<'_, T> {
+    fn rate<R: Real>(&self, s: R) -> Result<R, E> {
+        let c = &self.coupon.rate;
+        let rate = InterestRate::try_new(s, c.day_counter().clone(), c.compounding())
+            .and_then(|r| r.equivalent_rate(Compounding::Simple, R::from_f64(self.tau)))
+            .map_err(ql_instruments::DatedFixedBondError::from)?;
+        Ok(rate.rate())
     }
+}
+
+fn fixed_root<T: Real>(legs: &[FixedLeg<'_, T>], target: T) -> Result<T, E> {
+    let residual = |s: f64| -> Result<f64, E> {
+        let mut pv = 0.;
+        for leg in legs {
+            pv += leg.annuity.val() * leg.rate(s)?;
+        }
+        finite(pv - target.val())
+    };
+    let (root, _) = solve_monotone_spread_with_bracket(
+        -target.val(),
+        target.val().signum() * 0.25,
+        128,
+        E::Terms("failed to solve fixed cat par spread"),
+        |s| Ok(residual(s).ok()),
+    )?;
+    let s = Dual2::<1>::variable(root, 0);
+    let mut pv = T::zero();
+    let mut slope = T::zero();
+    let mut curvature = 0.;
+    for leg in legs {
+        let rate = leg.rate(s)?;
+        pv += leg.annuity * rate.val;
+        slope += leg.annuity * rate.d1[0];
+        curvature += leg.annuity.val() * rate.d2[0][0];
+    }
+    ql_instruments::try_lift_cashflow_rate(
+        root,
+        || pv - target,
+        slope,
+        curvature,
+        |s| {
+            let mut price = T::zero();
+            for leg in legs {
+                price += leg.annuity * leg.rate(s)?;
+            }
+            Ok(price - target)
+        },
+        |_| E::Value,
+    )
 }
 
 /// Solve for the uniform coupon spread (or fixed coupon rate) that prices `bond` to par
@@ -475,225 +609,101 @@ pub fn solve_dated_cat_fair_spread<T: Real, D: YieldTermStructure<T> + ?Sized>(
             return Err(E::Terms("no entitled principal remaining at settlement"));
         }
 
-        let settle_df =
-            CashflowDiscount::new(discount, clock, dates.npv_date)?.at(dates.settlement)?;
-        let target_npv = finite(settle_df * gross_face)?;
-
-        if matches!(bond.coupons[0].base, BaseCoupon::Ibor(_)) {
-            let zero_bond = bond.with_coupon_spread(0.0)?;
-            let val0 = zero_bond.value(book, dates, owner, discount, clock, ibor)?;
-            if !val0.ibor_spread_annuity.all_lanes_finite() || val0.ibor_spread_annuity.val() <= 0.0
-            {
-                return Err(E::Terms(
-                    "entitled risky coupon annuity is zero; par spread is undefined",
-                ));
-            }
-            return finite((target_npv - val0.discounted_expectation) / val0.ibor_spread_annuity);
-        }
-
-        // Fixed-coupon cat bond: exact closed-form when all coupons use Simple compounding;
-        // Brent + analytical IFT for periodic/continuous coupon compounding.
-        let all_simple = bond
-            .bond
-            .fixed_coupons()
-            .iter()
-            .all(|c| c.rate.compounding() == Compounding::Simple);
-        if all_simple {
-            let val0 = bond
-                .with_coupon_spread(0.0)?
-                .value(book, dates, owner, discount, clock, None)?;
-            let val1 = bond
-                .with_coupon_spread(1.0)?
-                .value(book, dates, owner, discount, clock, None)?;
-            let annuity = val1.discounted_expectation - val0.discounted_expectation;
-            if !annuity.all_lanes_finite() || annuity.val() <= 0.0 {
-                return Err(E::Terms(
-                    "entitled risky coupon annuity is zero; par spread is undefined",
-                ));
-            }
-            return finite((target_npv - val0.discounted_expectation) / annuity);
-        }
-
-        let val0 = bond
-            .with_coupon_spread(0.0)?
-            .value(book, dates, owner, discount, clock, None)?;
         let disc = CashflowDiscount::new(discount, clock, dates.npv_date)?;
-        let paths = book.paths(bond.cover);
-
-        struct EntitledFixedLeg<T: Real> {
-            tau: f64,
-            risky_notional: f64,
-            df: T,
-            compounding: Compounding,
-            day_counter: DayCounter,
-        }
-        let mut legs = Vec::with_capacity(bond.coupons.len());
-        let mut domain_floor = f64::NEG_INFINITY;
-        for (c, fc) in bond.coupons.iter().zip(bond.bond.fixed_coupons()) {
-            if !dates.entitled(c.pay)
-                || c.ex.is_some_and(|d| {
-                    d <= dates.settlement && !matches!(owner, CatEntitlement::HeldSince(h) if h < d)
-                })
-            {
-                continue;
-            }
-            let tau = fc.rate.day_counter().year_fraction(
-                fc.accrual_start,
-                fc.accrual_end,
-                Some(fc.reference_start),
-                Some(fc.reference_end),
-            );
-            if !tau.is_finite() || tau <= 0.0 {
-                continue;
-            }
-            let p = paths
-                .iter()
-                .map(|(w, lp)| {
-                    w * match bond.vesting {
-                        CatCouponVesting::AtPayment => lp.fraction(c.pay),
-                        CatCouponVesting::AtExOrPayment => lp.fraction(c.ex.unwrap_or(c.pay)),
-                        CatCouponVesting::CalendarDayAccrual => lp.accrual(c.start, c.end),
-                    }
-                })
-                .sum::<f64>()
-                .clamp(0.0, 1.0);
-            let risky_notional = fc.notional * p;
-            if risky_notional <= 0.0 {
-                continue;
-            }
-            match fc.rate.compounding() {
-                Compounding::Compounded(f)
-                | Compounding::SimpleThenCompounded(f)
-                | Compounding::CompoundedThenSimple(f) => {
-                    domain_floor = domain_floor.max(-(f.periods_per_year() as f64));
+        let settle_df = disc.at(dates.settlement)?;
+        let paths = bond.checked_paths(book, dates, owner, discount.reference_date())?;
+        let w = Wide::from_f64;
+        let mut target_terms = Vec::new();
+        let mut annuity = T::zero();
+        let mut fixed = Vec::new();
+        // Work per unit of gross entitled face. Separate the payment lag
+        // from the haircut and any contractual premium on redemption.
+        for pr in bond
+            .bond
+            .principal_payments()
+            .iter()
+            .filter(|p| dates.entitled(p.payment_date))
+        {
+            let df = disc.at(pr.payment_date)?;
+            let lag = if (settle_df.val() - df.val()).abs() <= f64::EPSILON.sqrt() * df.val() {
+                let t = |d| curve_time(clock, discount.reference_date(), d);
+                let (s, p) = (t(dates.settlement), t(pr.payment_date));
+                if s == p {
+                    T::zero()
+                } else {
+                    df * discount_growth(
+                        discount,
+                        s,
+                        discount.discount_factor(s),
+                        p,
+                        discount.discount_factor(p),
+                    )
                 }
-                Compounding::Simple => {
-                    domain_floor = domain_floor.max(-1.0 / tau);
-                }
-                Compounding::Continuous => {}
-            }
-            legs.push(EntitledFixedLeg {
-                tau,
-                risky_notional,
-                df: disc.at(c.pay)?,
-                compounding: fc.rate.compounding(),
-                day_counter: fc.rate.day_counter().clone(),
-            });
+            } else {
+                settle_df - df
+            };
+            let loss = paths.average(|p| p.loss(pr.payment_date));
+            let haircut = if loss <= 0.5 {
+                w(pr.face_repaid) - w(pr.amount) + w(pr.amount) * loss
+            } else {
+                w(pr.face_repaid) - w(pr.amount) * paths.average(|p| p.fraction(pr.payment_date))
+            };
+            target_terms.push((w(pr.face_repaid) / gross_face, [lag, T::one()]));
+            target_terms.push((haircut / gross_face, [df, T::one()]));
         }
-        if legs.is_empty() {
+        for (i, c) in bond.coupons.iter().enumerate() {
+            let Some(p) = c.factor(&paths, dates, owner, bond.vesting) else {
+                continue;
+            };
+            if p == 0. {
+                continue;
+            }
+            let df = disc.at(c.pay)?;
+            let weight = w(p) / gross_face;
+            match &c.base {
+                BaseCoupon::Ibor(x) => {
+                    let (amount, accrual) = x.project(book.as_of(), ibor, 0.)?;
+                    target_terms.push((-weight, [df, amount]));
+                    annuity += T::sum_products(&[(weight, [df, accrual])]);
+                }
+                BaseCoupon::Fixed(_) => {
+                    let fc = &bond.bond.fixed_coupons()[i];
+                    let tau = fc.rate.day_counter().year_fraction(
+                        fc.accrual_start,
+                        fc.accrual_end,
+                        Some(fc.reference_start),
+                        Some(fc.reference_end),
+                    );
+                    let pv01 = T::sum_products(&[(weight * fc.notional * tau, [df])]);
+                    annuity += pv01;
+                    fixed.push(FixedLeg {
+                        coupon: fc,
+                        tau,
+                        annuity: pv01,
+                    });
+                }
+            }
+        }
+        let target = finite(T::sum_products(&target_terms))?;
+        if !annuity.all_lanes_finite() || annuity.val() <= 0. {
             return Err(E::Terms(
                 "entitled risky coupon annuity is zero; par spread is undefined",
             ));
         }
-
-        let coupon_cash_scalar = |leg: &EntitledFixedLeg<T>, s: f64| -> Option<f64> {
-            let ir = InterestRate::try_new(s, leg.day_counter.clone(), leg.compounding).ok()?;
-            let simple = ir
-                .equivalent_rate(Compounding::Simple, leg.tau)
-                .ok()?
-                .rate();
-            let cash = leg.risky_notional * (simple * leg.tau);
-            cash.is_finite().then_some(cash)
-        };
-        let primal_target = (target_npv - val0.principal_pv).val();
-        let primal_res = |s: f64| -> Option<f64> {
-            let mut pv = 0.0;
-            for leg in &legs {
-                pv += coupon_cash_scalar(leg, s)? * leg.df.val();
+        // A coupon accruing for exactly one compounding period also pays
+        // linear interest, independent of the quote frequency.
+        if fixed.iter().all(|l| match l.coupon.rate.compounding() {
+            Compounding::Simple => true,
+            Compounding::Compounded(f) => l.tau == 1. / f.periods_per_year() as f64,
+            _ => false,
+        }) {
+            let root = finite(target / annuity)?;
+            for leg in fixed {
+                leg.rate(root.val())?;
             }
-            let r = pv - primal_target;
-            r.is_finite().then_some(r)
-        };
-
-        let r0 = primal_res(0.0).ok_or(E::Value)?;
-        let root = if r0 == 0.0 {
-            0.0
-        } else if r0 > 0.0 {
-            let mut hi = 0.0_f64;
-            let mut lo = if domain_floor.is_finite() {
-                0.5 * domain_floor
-            } else {
-                -0.5
-            };
-            let mut bracketed = false;
-            for _ in 0..64 {
-                if let Some(rl) = primal_res(lo) {
-                    if rl <= 0.0 {
-                        bracketed = true;
-                        break;
-                    }
-                    hi = lo;
-                    lo = if domain_floor.is_finite() {
-                        0.5 * (lo + domain_floor)
-                    } else {
-                        2.0 * lo
-                    };
-                } else {
-                    lo = 0.5 * (hi + lo);
-                }
-            }
-            if !bracketed {
-                return Err(E::Terms("failed to bracket negative fixed cat par spread"));
-            }
-            brent_solve(|s| primal_res(s).unwrap_or(f64::NAN), lo, hi, 1e-14, 128)
-                .map_err(|_| E::Terms("failed to solve fixed cat par spread"))?
+            Ok(root)
         } else {
-            let mut lo = 0.0_f64;
-            let mut hi = 0.25_f64;
-            let mut bracketed = false;
-            for _ in 0..64 {
-                if let Some(rh) = primal_res(hi)
-                    && rh >= 0.0
-                {
-                    bracketed = true;
-                    break;
-                }
-                lo = hi;
-                hi *= 2.0;
-            }
-            if !bracketed {
-                return Err(E::Terms("failed to bracket positive fixed cat par spread"));
-            }
-            brent_solve(|s| primal_res(s).unwrap_or(f64::NAN), lo, hi, 1e-14, 128)
-                .map_err(|_| E::Terms("failed to solve fixed cat par spread"))?
-        };
-
-        let mut f_x = T::zero();
-        let mut f_xx = 0.0_f64;
-        let s_d2 = Dual2::<1>::variable(root, 0);
-        for leg in &legs {
-            let ir = InterestRate::try_new(s_d2, leg.day_counter.clone(), leg.compounding)
-                .map_err(ql_instruments::DatedFixedBondError::from)?;
-            let simple = ir
-                .equivalent_rate(Compounding::Simple, Dual2::from_value(leg.tau))
-                .map_err(ql_instruments::DatedFixedBondError::from)?
-                .rate();
-            let cash_d2 = simple * (leg.risky_notional * leg.tau);
-            f_x += leg.df * cash_d2.d1[0];
-            f_xx += leg.df.val() * cash_d2.d2[0][0];
+            fixed_root(&fixed, target)
         }
-
-        try_ift_lift_1d(
-            root,
-            |s_cand: T| {
-                let mut pv = val0.principal_pv;
-                for leg in &legs {
-                    let Ok(ir) =
-                        InterestRate::try_new(s_cand, leg.day_counter.clone(), leg.compounding)
-                    else {
-                        return T::from_f64(f64::NAN);
-                    };
-                    let Ok(eq) = ir.equivalent_rate(Compounding::Simple, T::from_f64(leg.tau))
-                    else {
-                        return T::from_f64(f64::NAN);
-                    };
-                    pv += leg.df * (eq.rate() * (leg.risky_notional * leg.tau));
-                }
-                pv - target_npv
-            },
-            f_x,
-            f_xx,
-        )
-        .map_err(|_| E::Value)
     })
 }

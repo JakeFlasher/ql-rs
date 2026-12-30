@@ -17,13 +17,16 @@ pub struct AscotExerciseWindow {
     pub start: f64,
     pub end: f64,
     pub dirty_price: f64,
-    /// Calls activate above this spot; puts below it. No rolling observation rule.
+    /// Calls activate at or above this spot, puts at or below it.
     pub trigger_spot: Option<f64>,
 }
 
 /// Borrowed, already-resolved cashflows and exercise terms (times in years).
 /// Coupon amounts and redemption are cash per bond, not prices per 100.
 /// The redemption amount excludes coupons listed in `coupon_amounts`.
+/// The lattice places coupons on the nearest positive grid date. Choose
+/// aligned steps for exact timing. Each exercise window, including a
+/// single conversion date, must contain a grid date.
 #[derive(Debug, Clone, Copy)]
 pub struct ConvertibleAscotXvaSpec<'a> {
     pub face_value: f64,
@@ -250,13 +253,9 @@ pub(super) fn validate(
             "invalid conversion window or resolved cashflows",
         ));
     }
-    // A non-empty conversion window must be represented by at least one
-    // exercise date on the actual lattice.  Without this guard a narrow
-    // window silently turns a convertible into pure cash.
-    if bond.conversion_end > bond.conversion_start + 1e-12
-        && ((bond.conversion_start - 1e-12) / dt).ceil()
-            > ((bond.conversion_end + 1e-12) / dt).floor()
-    {
+    let misses_grid =
+        |start: f64, end: f64| ((start - 1e-12) / dt).ceil() > ((end + 1e-12) / dt).floor();
+    if misses_grid(bond.conversion_start, bond.conversion_end) {
         return Err(InvalidInput(
             "conversion window has no grid date; align/refine the lattice",
         ));
@@ -273,7 +272,7 @@ pub(super) fn validate(
         {
             return Err(InvalidInput("invalid immediate exercise window"));
         }
-        if ((window.start - 1e-12) / dt).ceil() > ((window.end + 1e-12) / dt).floor() {
+        if misses_grid(window.start, window.end) {
             return Err(InvalidInput(
                 "exercise window has no grid date; align/refine the lattice",
             ));
@@ -687,13 +686,31 @@ fn deterministic_with_options(
         (0..n).map(|i| if eta == 0.0 || dx == 0.0 { 1 } else { i + 1 }),
         0.0,
     )?;
+    // Preserve the legacy calculation at ordinary widths. For narrow
+    // steps both the jump adjustment and the CRR spread can round away.
+    let narrow = dx > 0.0 && dx < f64::EPSILON.sqrt();
+    let probability = |rate: f64, log_survival: f64| {
+        let carry = (rate - market.dividend_yield) * dt;
+        if narrow {
+            let log_weight = if eta == 1.0 {
+                log_survival
+            } else {
+                (eta * log_survival.exp_m1()).ln_1p()
+            };
+            ql_math::scaled_math::crr_probability(carry - log_weight, dx)
+        } else {
+            let q = log_survival.exp();
+            let growth = carry.exp() / (q + (1.0 - q) * (1.0 - eta));
+            (growth - (-dx).exp()) / (dx.exp() - (-dx).exp())
+        }
+    };
     for (i, &rate) in rates.iter().enumerate() {
-        let p = if dx == 0.0 {
+        let p = if dx == 0.0 || eta != 0.0 {
             0.5
         } else {
-            (((rate - market.dividend_yield) * dt).exp() - (-dx).exp()) / (dx.exp() - (-dx).exp())
+            probability(rate, 0.0)
         };
-        if eta == 0.0 && !(0.0..=1.0).contains(&p) {
+        if !(0.0..=1.0).contains(&p) {
             return Err(AscotXvaError::Numerical(
                 "CRR arbitrage; increase lattice_steps",
             ));
@@ -712,7 +729,12 @@ fn deterministic_with_options(
         let conversion_available =
             time + 1e-12 >= bond.conversion_start && time <= bond.conversion_end + 1e-12;
         for j in 0..=i {
-            let stock = log_spot(i, j).exp();
+            let node_log_spot = log_spot(i, j);
+            let stock = if node_log_spot == log_initial_spot {
+                market.spot
+            } else {
+                node_log_spot.exp()
+            };
             let conversion = if conversion_available {
                 bond.conversion_ratio * stock
             } else {
@@ -725,15 +747,13 @@ fn deterministic_with_options(
                 let h = intensity(
                     hazards[i],
                     market.issuer_wwr_elasticity,
-                    market.spot.ln() - log_spot(i, j),
+                    log_initial_spot - node_log_spot,
                 )?;
                 let q = (-h * dt).exp();
                 let p = if eta == 0.0 || dx == 0.0 {
                     probabilities[i][0]
                 } else {
-                    let denominator = q + (1.0 - q) * (1.0 - eta);
-                    let growth = ((rates[i] - market.dividend_yield) * dt).exp() / denominator;
-                    let p = (growth - (-dx).exp()) / (dx.exp() - (-dx).exp());
+                    let p = probability(rates[i], -h * dt);
                     if !p.is_finite() || !(0.0..=1.0).contains(&p) {
                         return Err(AscotXvaError::Numerical(
                             "CRR arbitrage under issuer default jump; increase lattice_steps",
@@ -787,16 +807,29 @@ fn deterministic_with_options(
                 forced |= conversion > value + 64.0 * f64::EPSILON * value.abs().max(1.0);
             }
             value = value.max(conversion);
-            let intrinsic = match strike {
-                Some(strike) => (value - strike).max(0.0),
-                None => (value - floor - penalty).max(0.0),
+            let intrinsic = if narrow && i == n && conversion_available {
+                // At expiry the convertible is max(cash, conversion). Form
+                // each excess directly even when the stock move is sub-ulp.
+                let base = bond.conversion_ratio * market.spot;
+                let move_log = (2.0 * j as f64 - i as f64) * dx;
+                let (strike, fee) = strike.map_or((floor, penalty), |s| (s, 0.0));
+                ((base - strike + base * move_log.exp_m1()).max(floor - strike) - fee).max(0.0)
+            } else {
+                match strike {
+                    Some(strike) => (value - strike).max(0.0),
+                    None => (value - floor - penalty).max(0.0),
+                }
             };
+            let exercise = intrinsic > continuation + 32.0 * f64::EPSILON * value.abs().max(1.0);
             let option = if forced {
                 intrinsic
+            } else if narrow && !exercise && continuation > 0.0 {
+                // In a tie, preserve the small option continuation instead of
+                // subtracting two rounded full-size bond values.
+                continuation
             } else {
                 continuation.max(intrinsic)
             };
-            let exercise = intrinsic > continuation + 32.0 * f64::EPSILON * value.abs().max(1.0);
             if stock <= 0.0 || [stock, value, floor, option].iter().any(|x| !x.is_finite()) {
                 return Err(AscotXvaError::Numerical("non-finite lattice value"));
             }

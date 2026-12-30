@@ -1,7 +1,7 @@
 //! European equity rights chosen at one date. Conditional forwards and future
 //! variance are measured over each actual interval; payment need not be at expiry.
 use crate::{DecisionVanilla, EquityDecisionError, EquityDecisionLaw};
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_instruments::{DatedEquityMarket, DatedEquityMarketError, OptionType};
 use ql_time::Date;
 use thiserror::Error;
@@ -77,6 +77,14 @@ type E = DatedEquityDecisionError;
 fn finite<T: Real>(x: T) -> Result<T, E> {
     x.all_lanes_finite().then_some(x).ok_or(E::InvalidTerms)
 }
+fn forward<T: Real>(spot: T, market: &DatedEquityMarket<T>, from: Date, to: Date) -> Result<T, E> {
+    let carry = market.carry.relative_discount(from, to)?;
+    let df = market.risk_free.relative_discount(from, to)?;
+    if carry.same_value_and_risk(&T::one()) && df.same_value_and_risk(&T::one()) {
+        return Ok(spot);
+    }
+    finite(spot * carry / df)
+}
 fn deviation<T: Real>(v: T) -> Result<T, E> {
     if v.val() == 0. {
         if v.has_nonzero_derivative_lanes() {
@@ -137,6 +145,15 @@ impl<T: Real> DatedEquityDecision<T> {
         spot: T,
         m: &DatedEquityMarket<T>,
     ) -> Result<DatedDecisionValue<T>, E> {
+        TapeScope::rollback_on_err(|| self.price_before_election(valuation, spot, m))
+    }
+
+    fn price_before_election(
+        &self,
+        valuation: Date,
+        spot: T,
+        m: &DatedEquityMarket<T>,
+    ) -> Result<DatedDecisionValue<T>, E> {
         use DatedDecisionRights::*;
         if valuation > self.date {
             return Err(E::MissingObservation);
@@ -148,13 +165,20 @@ impl<T: Real> DatedEquityDecision<T> {
         let disc = |a, b| m.risk_free.relative_discount(a, b);
         let r1 = disc(valuation, d)?;
         let first = deviation(m.variance.variance_increment(valuation, d)?)?;
-        let vanilla = |v: DatedDecisionVanilla<T>| {
+        // Same-expiry choices share a forward and its recorded risk.
+        let mut previous = None;
+        let mut vanilla = |v: DatedDecisionVanilla<T>| {
+            let forward = match previous {
+                Some((expiry, f)) if v.expiry == expiry => f,
+                _ => {
+                    let f = forward(spot, m, valuation, v.expiry)?;
+                    previous = Some((v.expiry, f));
+                    f
+                }
+            };
             Ok::<_, E>(DecisionVanilla {
                 is_call: v.side.is_call(),
-                forward: finite(
-                    spot * m.carry.relative_discount(valuation, v.expiry)?
-                        / disc(valuation, v.expiry)?,
-                )?,
+                forward,
                 strike: v.strike,
                 discount: disc(d, v.payment)?,
                 stddev: deviation(m.variance.variance_increment(d, v.expiry)?)?,
@@ -209,6 +233,20 @@ impl<T: Real> DatedEquityDecision<T> {
         fixing: Option<T>,
         include_today: bool,
     ) -> Result<T, E> {
+        TapeScope::rollback_on_err(|| {
+            self.price_after_election(valuation, spot, m, election, fixing, include_today)
+        })
+    }
+
+    fn price_after_election(
+        &self,
+        valuation: Date,
+        spot: T,
+        m: &DatedEquityMarket<T>,
+        election: EquityElection,
+        fixing: Option<T>,
+        include_today: bool,
+    ) -> Result<T, E> {
         use DatedDecisionRights::*;
         use EquityElection::*;
         if valuation < self.date {
@@ -238,7 +276,7 @@ impl<T: Real> DatedEquityDecision<T> {
                 } else {
                     v.strike - s
                 };
-                if gap.val() == 0. && gap.has_nonzero_derivative_lanes() {
+                if gap.val() == 0. && !s.same_value_and_risk(&v.strike) {
                     return Err(E::InvalidTerms);
                 }
                 return finite(df * gap.max_val(T::zero()));
@@ -246,15 +284,9 @@ impl<T: Real> DatedEquityDecision<T> {
             if !spot.all_lanes_finite() || spot.val() <= 0. {
                 return Err(E::InvalidTerms);
             }
-            let f = finite(
-                spot * m.carry.relative_discount(valuation, v.expiry)?
-                    / m.risk_free.relative_discount(valuation, v.expiry)?,
-            )?;
+            let f = forward(spot, m, valuation, v.expiry)?;
             let sd = deviation(m.variance.variance_increment(valuation, v.expiry)?)?;
-            if sd.val() == 0.
-                && (f - v.strike).val() == 0.
-                && (f - v.strike).has_nonzero_derivative_lanes()
-            {
+            if sd.val() == 0. && f.val() == v.strike.val() && !f.same_value_and_risk(&v.strike) {
                 return Err(E::InvalidTerms);
             }
             finite(df * ql_vol::black76_undiscounted(f, v.strike, sd, T::one(), v.side.is_call()))

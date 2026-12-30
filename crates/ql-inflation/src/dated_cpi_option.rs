@@ -1,5 +1,6 @@
 //! A single cumulative cap/floor on the contractual reference CPI, payable
 //! in nominal currency. Monthly forwards and optionality are in the payment measure.
+use crate::dated_zciis::{CpiGrowth, CpiProjection};
 use crate::{CpiInterpolation, CpiObservation, DatedCpiError, MonthlyCpiHistory, MonthlyCpiIndex};
 use ql_ad::{Real, TapeScope};
 use ql_curves::{CashflowDiscount, DatedCashflowError, SwapValuationDates, YieldTermStructure};
@@ -79,6 +80,20 @@ pub enum DatedCpiOptionError {
     #[error(transparent)]
     Joint(#[from] TwoAssetError),
 }
+impl<T: Real> CpiGrowth<T> {
+    pub(crate) fn strike_gap(self, gross: T, net: T) -> T {
+        // Keep exact ATM ties on a quoted non-unit gross strike.
+        if self.gross.val() == gross.val() && gross.val() != 1. {
+            return self.gross - gross;
+        }
+        if self.net.val().abs() <= 0.5 && net.val().abs() <= 0.5 {
+            self.net - net
+        } else {
+            self.gross - gross
+        }
+    }
+}
+
 impl<T: Real> DatedCpiOption<T> {
     pub fn new(
         index: MonthlyCpiIndex,
@@ -171,11 +186,20 @@ impl<T: Real> DatedCpiOption<T> {
         as_of: Date,
         history: &MonthlyCpiHistory,
     ) -> Result<T, DatedCpiOptionError> {
+        TapeScope::rollback_on_err(|| self.base_projection(as_of, history).map(|p| p.level))
+    }
+    pub(crate) fn base_projection(
+        &self,
+        as_of: Date,
+        history: &MonthlyCpiHistory,
+    ) -> Result<CpiProjection<T>, DatedCpiOptionError> {
         match self.base {
-            CpiOptionBase::Explicit(v) => Ok(v),
-            CpiOptionBase::KnownStart => self.start.level(&self.index, as_of, history, |_| {
-                Err(DatedCpiOptionError::UnknownBase)
-            }),
+            CpiOptionBase::Explicit(v) => Ok(CpiProjection::exact(v)),
+            CpiOptionBase::KnownStart => {
+                CpiProjection::observe(self.start, &self.index, as_of, history, |_| {
+                    Err(DatedCpiOptionError::UnknownBase)
+                })
+            }
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -200,7 +224,8 @@ impl<T: Real> DatedCpiOption<T> {
                     npv: T::zero(),
                 });
             }
-            let base = self.known_base(as_of, history)?;
+            let start = self.base_projection(as_of, history)?;
+            let base = start.level;
             let log_strike = self.annual_strike.ln_1p() * self.years;
             let gross_strike = log_strike.exp();
             if !gross_strike.all_lanes_finite() || gross_strike.val() <= 0. {
@@ -251,7 +276,13 @@ impl<T: Real> DatedCpiOption<T> {
                         || (levels[i].val() - base.val()).abs() < 0.5 * base.val()
                 });
             let law = TwoAssetLaw {
-                means: levels.map(|v| if net { (v - base) / base } else { v / base }),
+                means: levels.map(|v| {
+                    if net {
+                        start.growth_to(CpiProjection::exact(v)).net
+                    } else {
+                        v / base
+                    }
+                }),
                 annual_vols: dev,
                 weights,
                 spread: T::zero(),

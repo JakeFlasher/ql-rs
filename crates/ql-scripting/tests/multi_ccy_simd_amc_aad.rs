@@ -1614,6 +1614,274 @@ fn inactive_branch_divisions_match_dsl_reference_across_all_evaluators() {
 }
 
 #[test]
+fn weighted_quotient_keeps_representable_adjoints_at_extreme_scales() {
+    let compile = |source: &str| {
+        lower_to_compiled_multi_asset(
+            &parse_script_dsl(source).unwrap(),
+            &ScriptLoweringConfig::default(),
+        )
+        .unwrap()
+    };
+    let ratio = compile("event 1 { pay(spot(0) / spot(1), 1); }");
+    let scales = [
+        1e-200, 1e-160, 1e-150, 1., 1e150, 1e160, 1e200, -1e-200, -1e200,
+    ];
+    let (_, weighted) = ratio
+        .eval_f64x8_aad_with_adjoints(&[&[1.; 9], &scales], &scales)
+        .unwrap();
+    for (i, &b) in scales.iter().enumerate() {
+        let script = compile(&format!(
+            "event 1 {{ pay({b:e} * (spot(0) / spot(1)), 1); }}"
+        ));
+        let (_, scalar) = script.eval_path_aad(&[1., b]).unwrap();
+        let (_, simd) = script.eval_f64x8_aad(&[&[1.; 9], &[b; 9]]).unwrap();
+        for (num, den) in [
+            (scalar[0], scalar[1]),
+            (simd[0][i], simd[1][i]),
+            (weighted[0][i], weighted[1][i]),
+        ] {
+            assert_eq!(num, 1.);
+            assert!((den * b + 1.).abs() < 1e-14);
+        }
+    }
+    // The denominator square overflows and the scaled numerator derivative underflows.
+    let (_, gradients) = ratio
+        .eval_f64x8_aad_with_adjoints(&[&[1e300], &[1e200]], &[1e-200])
+        .unwrap();
+    assert!((gradients[1][0] * 1e300 + 1.).abs() < 1e-14);
+}
+
+#[test]
+fn shared_register_adjoint_cancels_before_accumulation() {
+    // All three terms vanish identically. Their large, opposing derivatives
+    // must not erase the existing unit delta of the first spot.
+    for term in [
+        "1e17 * (spot() - fixing(0, 0))",
+        "1e15 * (spot() / fixing(0, 0) - 1)",
+        "smooth_step(spot(), fixing(0, 0), 1e-20) - 0.5",
+    ] {
+        for guarded in [false, true] {
+            let pay = format!("pay(spot() + ({term}), 1);");
+            let body = if guarded {
+                format!("if spot() > 0 {{ {pay} }} else {{ pay(7, 1); }}")
+            } else {
+                pay
+            };
+            let prog = parse_script_dsl(&format!("event 1 {{ {body} }}")).unwrap();
+            let script =
+                lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::default()).unwrap();
+            let mut xs = [0.1, 0.21, 1., 1e-18, 1e-310, 2., 3., 0.2, 1e-310];
+            if guarded {
+                xs[1] = 0.;
+            }
+            let (pv, grad) = script.eval_f64x8_aad(&[&xs]).unwrap();
+            for (p, &x) in xs.iter().enumerate() {
+                let (value, delta) = if x == 0. { (7., 0.) } else { (x, 1.) };
+                let jet = script
+                    .eval_path_generic(&[Dual2::<1>::variable(x, 0)])
+                    .unwrap();
+                assert_eq!(
+                    (jet.val, jet.d1[0], jet.d2[0][0]),
+                    (value, delta, 0.),
+                    "{body}"
+                );
+                assert_eq!((pv[p], grad[0][p]), (value, delta), "{body}");
+                assert_eq!(
+                    script.eval_path_aad(&[x]).unwrap(),
+                    (value, vec![delta]),
+                    "{body}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_division_still_checks_zero_and_distinct_spots_keep_both_deltas() {
+    let compile = |src| {
+        let prog = parse_script_dsl(src).unwrap();
+        lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::default()).unwrap()
+    };
+    let same = compile("event 1 { pay(spot() / spot(), 1); }");
+    let err = ScriptingCompileError::NonFinite("SSA register");
+    assert_eq!(same.eval_path_aad(&[0.]), Err(err.clone()));
+    assert_eq!(same.eval_f64x8_aad(&[&[0.]]), Err(err));
+
+    let distinct = compile("event 1 { pay(spot(0) / spot(1), 1); }");
+    assert_eq!(
+        distinct.eval_path_aad(&[2., 2.]).unwrap(),
+        (1., vec![0.5, -0.5])
+    );
+    let (_, grads) = distinct.eval_f64x8_aad(&[&[2.], &[2.]]).unwrap();
+    assert_eq!(grads, [vec![0.5], vec![-0.5]]);
+}
+
+#[test]
+fn opposing_payments_retain_small_cash_and_independent_risk() {
+    let env = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0., 0.], &[1., 1.]).unwrap();
+    // Offset legs span a single block, different currencies, and different observations.
+    for source in [
+        "event 1 { pay(1e16*spot(),1); pay_ccy(0.5*spot()*spot(),1,1); pay(-1e16*spot(),1); }",
+        "event 1 { pay(1e16*spot(),1); pay_ccy(-1e16*spot(),1,1); pay_ccy(0.5*spot()*spot(),1,1); }",
+        "event 1 { pay(1e16*spot(),1); } event 2 { pay(0.5*fixing(0,0)*fixing(0,0),2); }
+         event 3 { pay(-1e16*fixing(0,0),3); }",
+    ] {
+        let p = parse_script_dsl(source).unwrap();
+        let s =
+            lower_to_compiled_multi_currency(&p, &ScriptLoweringConfig::default(), &env).unwrap();
+        let inputs = s
+            .assemble_path_inputs(&vec![1.; p.events.len()], None)
+            .unwrap();
+        let mut jets = vec![Dual2::<1>::one(); inputs.len()];
+        jets[0] = Dual2::variable(1., 0);
+        let direct = evaluate_dsl_generic(&p, 0., None, &jets, &[], &[Dual2::one(); 2]).unwrap();
+        for result in [direct.domestic_total, s.eval_path_generic(&jets).unwrap()] {
+            assert_eq!(result.into_parts(), (0.5, [1.], [[1.]]), "{source}");
+        }
+        let _scope = TapeScope::guard_with_hessian();
+        let spot = TapeScope::with_active(|t| t.input(1.));
+        let mut recorded = vec![TapeVar::one(); inputs.len()];
+        recorded[0] = spot;
+        let amount = s.eval_path_generic(&recorded).unwrap();
+        assert_eq!(
+            TapeScope::gradient_from(amount).gradient(spot),
+            1.,
+            "{source}"
+        );
+        assert_eq!(
+            TapeScope::with_active(|t| t.value_grad_and_hessian(&amount, &[spot])),
+            (0.5, vec![1.], vec![vec![1.]]),
+            "{source}"
+        );
+        let (pv, grad) = s.eval_path_aad(&inputs).unwrap();
+        assert_eq!((pv, grad[0]), (0.5, 1.), "{source}");
+        let weights = [1., -1., 0., 2., -2., 0.5, -0.5, 1., 1.];
+        let (pv, grad) = s
+            .eval_f64x8_aad_with_adjoints(&vec![&[1.; 9][..]; inputs.len()], &weights)
+            .unwrap();
+        assert_eq!(pv, [0.5; 9]);
+        assert_eq!(grad[0], weights);
+    }
+}
+
+#[test]
+fn zero_cash_offsets_retain_a_curvature_only_input() {
+    let p = parse_script_dsl(
+        "event 1 { pay(1e16*(spot()-1),1); pay(spot(),1); pay(-1e16*(spot()-1),1); }",
+    )
+    .unwrap();
+    let s = lower_to_compiled_multi_asset(&p, &ScriptLoweringConfig::default()).unwrap();
+    let x = Dual2::<1> {
+        val: 1.,
+        d1: [0.],
+        d2: [[1.]],
+    };
+    let direct = evaluate_dsl_generic(&p, 0., None, &[x], &[], &[]).unwrap();
+    assert_eq!(direct.domestic_total.into_parts(), x.into_parts());
+    assert_eq!(
+        s.eval_path_generic(&[x]).unwrap().into_parts(),
+        x.into_parts()
+    );
+    assert_eq!(s.eval_path_aad(&[1.]).unwrap(), (1., vec![1.]));
+    let _scope = TapeScope::guard_with_hessian();
+    let z = TapeScope::with_active(|t| t.input(0.));
+    let amount = s.eval_path_generic(&[1. + 0.5 * z * z]).unwrap();
+    assert_eq!(
+        TapeScope::with_active(|t| t.value_grad_and_hessian(&amount, &[z])),
+        (1., vec![0.], vec![vec![1.]])
+    );
+}
+
+#[test]
+fn exercise_does_not_discard_a_small_foreign_continuation() {
+    let p = parse_script_dsl(
+        "event 1 { pay_ccy(0.125,1,1); exercise(0.25,1 | 1); }
+         event 2 { pay(1e16*spot(),2); pay_ccy(0.5*spot()*spot(),1,2); pay(-1e16*spot(),2); }",
+    )
+    .unwrap();
+    let env = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0., 0.], &[1., 1.]).unwrap();
+    let s = lower_to_compiled_multi_currency(&p, &ScriptLoweringConfig::default(), &env).unwrap();
+    let paths = [&[1.; 9][..]; 2];
+    let result = s
+        .eval_multi_ccy_amc_cg_aad(
+            &paths,
+            None,
+            &paths,
+            None,
+            0.,
+            AmcAadMode::FullRegressionVjp,
+        )
+        .unwrap();
+    assert_eq!(result.regression_betas[0], [0.5]);
+    assert_eq!(result.eval_pvs, [0.625; 9]);
+    assert!((result.d_eval_slots_total[1] - 1.).abs() < 1e-14);
+}
+
+#[test]
+fn reporting_currency_conversion_waits_for_offsetting_foreign_amounts() {
+    for positive in [
+        "pay_ccy(1e308,1,1);",
+        "if spot()>0 { pay_ccy(1e308,1,1); }",
+        "if spot()>2 { pay_ccy(1e308,1,1); } else { pay_ccy(1e308,1,1); }",
+    ] {
+        let p = parse_script_dsl(&format!(
+            "event 1 {{ {positive} pay(spot(),1); pay_ccy(-1e308,1,1); }}"
+        ))
+        .unwrap();
+        let x = Dual2::<2>::variable(2., 0);
+        let fx = [Dual2::one(), Dual2::variable(2., 1)];
+        let r = evaluate_dsl_generic(&p, 1., None, &[x], &[], &fx).unwrap();
+        assert_eq!(r.domestic_total.into_parts(), x.into_parts());
+        assert_eq!(
+            r.per_currency_pv[1].into_parts(),
+            Dual2::<2>::zero().into_parts()
+        );
+    }
+}
+
+#[test]
+fn payment_sums_respect_the_register_budget_and_checked_public_layout() {
+    let mut p = parse_script_dsl("event 1 { pay(spot(),1); pay(spot(),1); }").unwrap();
+    let cfg = ScriptLoweringConfig::default();
+    let mut s = lower_to_compiled_multi_asset(&p, &cfg.clone().with_max_registers(4)).unwrap();
+    // A caller can assign a valid destination beyond the last instruction.
+    s.ssa.registers = 8;
+    s.ssa.outputs[0] = 7;
+    s.ssa.instructions[3] = SsaOpcode::Add { dst: 7, a: 2, b: 2 };
+    assert_eq!(s.eval_path_aad(&[2.]).unwrap(), (4., vec![2.]));
+    assert_eq!(
+        s.eval_f64x8_aad(&[&[2.]]).unwrap(),
+        (vec![4.], vec![vec![2.]])
+    );
+    s.ssa.instructions[3] = SsaOpcode::Add {
+        dst: 7,
+        a: 2,
+        b: u16::MAX,
+    };
+    assert!(matches!(
+        s.eval_path_aad(&[2.]),
+        Err(ScriptingCompileError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        s.eval_f64x8_aad(&[&[2.]]),
+        Err(ScriptingCompileError::InvalidInput(_))
+    ));
+
+    let row = &mut p.events[0].statements;
+    row.resize(u16::MAX as usize - 2, row[0].clone());
+    let full = lower_to_compiled_multi_asset(&p, &cfg).unwrap();
+    assert_eq!(full.instruction_count(), u16::MAX as usize);
+    let extra = p.events[0].statements[0].clone();
+    p.events[0].statements.push(extra);
+    assert!(matches!(
+        lower_to_compiled_multi_asset(&p, &cfg),
+        Err(ScriptDomainError::CompileError(
+            ScriptingCompileError::RegisterOverflow { .. }
+        ))
+    ));
+}
+
+#[test]
 fn reverse_sweep_masks_zero_adjoints_and_underflowing_divisors() {
     let prog = parse_script_dsl(
         r#"
@@ -2175,6 +2443,303 @@ fn amc_cg_dsl_bermudan_put_cond_exp_and_multi_ccy_match_binomial_and_fd() {
 }
 
 #[test]
+fn amc_fits_nested_expectations_before_evaluating_their_consumers() {
+    let prog = parse_script_dsl("event 1 { pay(1 / E(ln(E(spot() | 1)) | 1), 1); }").unwrap();
+    let script = lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::default()).unwrap();
+    let train = [1., 2., 3., 4., 5., 6., 7., 8., 9.];
+    let eval = [23.; 11];
+    let fit = script.fit_amc_cg(&[&train], 0.).unwrap();
+    let result = script
+        .eval_amc_cg_aad(&[&train], &[&eval], 0., AmcAadMode::FullRegressionVjp)
+        .unwrap();
+    let log_mean = 5_f64.ln();
+    assert_eq!(fit, result.regression_betas);
+    assert_eq!(
+        script.eval_amc_cg_with_betas(&[&eval], &fit).unwrap(),
+        result.eval_pvs
+    );
+    assert!((result.mean_pv - 1. / log_mean).abs() < 1e-14);
+    assert_eq!(result.d_eval_slots_total, [0.]);
+    for &d in &result.d_train_slots[0] {
+        assert!((d + 1. / (9. * 5. * log_mean * log_mean)).abs() < 1e-14);
+    }
+    // Reject a genuine invalid logarithm after the first fit.
+    assert!(script.fit_amc_cg(&[&[-1.; 9]], 0.).is_err());
+}
+
+#[test]
+fn cached_conditionals_preserve_basis_and_target_derivatives_across_units() {
+    let prog = parse_script_dsl("event 1 { pay(E(spot(0) | spot(1)), 1); }").unwrap();
+    let script = lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::default()).unwrap();
+    for s in [1., 1e308, 1e-310] {
+        let train = [s; 4];
+        let eval = [s; 2];
+        let result = script
+            .eval_amc_cg_aad(
+                &[&train, &train],
+                &[&eval, &eval],
+                0.,
+                AmcAadMode::FullRegressionVjp,
+            )
+            .unwrap();
+        assert_eq!(result.mean_pv, s);
+        assert_eq!(result.regression_betas[0], [1.]);
+        assert_eq!(result.d_eval_slots[1], [0.5; 2]);
+        assert_eq!(result.d_train_slots[0], [0.25; 4]);
+        assert_eq!(result.d_train_slots[1], [-0.25; 4]);
+    }
+}
+
+#[test]
+fn saturated_exercise_has_zero_boundary_derivative_in_both_aad_modes() {
+    for (h, y, seed) in [(1e308, -1e308, 1.), (1., -1., 1e308)] {
+        let step = amc_lsmc_step_forward(&[h], &[y], &[1.], 1, 0., 1.).unwrap();
+        assert_eq!(step.values, [h]);
+        for mode in [
+            AmcAadMode::FullRegressionVjp,
+            AmcAadMode::FrozenPolicyDanskin,
+        ] {
+            let g = amc_lsmc_step_vjp(&[h], &[y], &[1.], 1, 0., 1., &step, &[seed], mode).unwrap();
+            assert_eq!(g.bar_intrinsic, [seed]);
+            assert_eq!(g.bar_continuation, [0.]);
+            assert_eq!(g.bar_basis_phi, [0.]);
+        }
+    }
+}
+
+#[test]
+fn weighted_barriers_keep_representable_slopes_at_extreme_widths() {
+    // 15/16 (1 - (x/width)^2)^2 evaluated before rounding x/width.
+    for (width, slopes) in [
+        (
+            1e-310,
+            [0.9375, 0.6615000000000248, 1.3499921662587267e-16, 0.],
+        ),
+        (1e308, [0.9375, 0.6615, 1.3500000457756003e-16, 0.]),
+    ] {
+        let src = format!("event 1 {{ pay({width:e} * barrier(spot(), 0, {width:e}), 1); }}");
+        let script = lower_to_compiled_multi_asset(
+            &parse_script_dsl(&src).unwrap(),
+            &ScriptLoweringConfig::default(),
+        )
+        .unwrap();
+        let xs = [0., 0.4 * width, 0.999999994 * width, width];
+        let (_, batch) = script.eval_f64x8_aad(&[&xs]).unwrap();
+        for ((&x, &simd), slope) in xs.iter().zip(&batch[0]).zip(slopes) {
+            let (_, scalar) = script.eval_path_aad(&[x]).unwrap();
+            assert_eq!(scalar[0], simd);
+            assert!((simd - slope).abs() <= 2e-15 * slope);
+        }
+    }
+}
+
+#[test]
+fn exercise_boundary_risk_uses_the_payoff_scale_before_rounding() {
+    let w = f64::MIN_POSITIVE / 8.;
+    let step = amc_lsmc_step_forward(&[w / 2.], &[0.], &[1.], 1, 0., w).unwrap();
+    let g = amc_lsmc_step_vjp(
+        &[w / 2.],
+        &[0.],
+        &[1.],
+        1,
+        0.,
+        w,
+        &step,
+        &[1.],
+        AmcAadMode::FullRegressionVjp,
+    )
+    .unwrap();
+    // At u = 1/2, dw/du = 135 / 256, and the exercise and continuation
+    // deltas sum to one.
+    let delta = step.exercise_weights[0] + 135. / 512.;
+    assert_eq!(g.bar_intrinsic, [delta]);
+    assert_eq!(g.bar_continuation, [1. - delta]);
+
+    let prog = parse_script_dsl("event 1 { pay(spot(0) + spot(1), 1); }").unwrap();
+    let mut script =
+        lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::default()).unwrap();
+    script.ssa =
+        compile_multi_asset(&[MultiAssetExpr::Asset(0) + MultiAssetExpr::Asset(1)]).unwrap();
+    script.ssa.instructions[2] = SsaOpcode::Exercise {
+        dst: 2,
+        intrinsic: 0,
+        continuation: 1,
+        half_width: w,
+    };
+    let h = [w / 2., 1e308, -1e308, 0.];
+    let y = [0., -1e308, 1e308, 0.];
+    let (_, batch) = script.eval_f64x8_aad(&[&h, &y]).unwrap();
+    for (i, dx) in [delta, 1., 0., 0.5].into_iter().enumerate() {
+        let (_, scalar) = script.eval_path_aad(&[h[i], y[i]]).unwrap();
+        assert_eq!(scalar, [dx, 1. - dx]);
+        assert_eq!(scalar, [batch[0][i], batch[1][i]]);
+    }
+}
+
+#[test]
+fn flat_forward_extrapolation_is_invariant_to_time_units() {
+    for t in [1., 1e-310] {
+        let dc = CurrencyDiscountCurve::LogLinearDfs {
+            times: vec![0., t],
+            dfs: vec![1., 0.5],
+        };
+        assert!((dc.df(2. * t).unwrap() - 0.25).abs() < 1e-15);
+        let flat = CurrencyDiscountCurve::LogLinearDfs {
+            times: vec![t],
+            dfs: vec![1.],
+        };
+        assert_eq!(flat.df(1.).unwrap(), 1.);
+    }
+}
+
+#[test]
+fn conditional_regression_uses_only_paths_entering_the_branch() {
+    let train = [2., 4., 2., 4.];
+    for expr in [
+        "spot()",
+        "spot()*2*0.5",
+        "exp(ln(spot()))",
+        "spot()+spot()-spot()",
+    ] {
+        let src = format!("event 1 {{ if spot() > 3 {{ pay(E({expr} | 1), 1); }} }}");
+        let prog = parse_script_dsl(&src).unwrap();
+        for width in [0., 0.5] {
+            let script =
+                lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::new(width, 0.))
+                    .unwrap();
+            let result = script
+                .eval_amc_cg_aad(&[&train], &[&[4.; 3]], 0., AmcAadMode::FullRegressionVjp)
+                .unwrap();
+            assert!((result.mean_pv - 4.).abs() < 1e-14);
+            for (&actual, expected) in result.d_train_slots[0].iter().zip([0., 0.5, 0., 0.5]) {
+                assert!((actual - expected).abs() < 1e-14);
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_regression_excludes_paths_already_autocalled() {
+    let src = "event 1 { autocall(spot(), 100, 0, 100, 1); }
+               event 2 { exercise(10, 2 | 1); }
+               event 3 { pay(E(exp(ln(spot())) | 1), 3); }";
+    let prog = parse_script_dsl(src).unwrap();
+    let script = lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::new(0., 0.)).unwrap();
+    for dead in [1., 0., 100.] {
+        let paths: &[&[f64]] = &[
+            &[120., 120., 120., 80., 80.],
+            &[100.; 5],
+            &[dead, dead, dead, 20., 20.],
+        ];
+        let result = script
+            .eval_amc_cg_aad(paths, paths, 0., AmcAadMode::FullRegressionVjp)
+            .unwrap();
+        assert!((result.mean_pv - 68.).abs() < 1e-13);
+        assert_eq!(result.d_train_slots[2][..3], [0.; 3]);
+        assert!((result.d_train_slots[2][3] - 0.2).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn exercise_fit_excludes_prior_cash_without_cancelling_future_payments() {
+    let source =
+        "event 1 { pay(spot(), 1); } event 2 { exercise(0.5, 2 | 1); } event 3 { pay(spot(), 3); }";
+    let prog = parse_script_dsl(source).unwrap();
+    let script = lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::new(1., 0.)).unwrap();
+    let evaluate = |cash| {
+        script
+            .eval_amc_cg_aad(
+                &[&[cash; 9], &[1.; 9], &[1.; 9]],
+                &[&[0.; 3], &[1.; 3], &[1.; 3]],
+                0.,
+                AmcAadMode::FullRegressionVjp,
+            )
+            .unwrap()
+    };
+    let expected = evaluate(0.);
+    assert!((expected.regression_betas[0][0] - 1.).abs() < 1e-14);
+    assert_eq!(expected.d_train_slots[0], [0.; 9]);
+    assert!(expected.d_train_slots[2][0] > 0.);
+    let frozen = script
+        .eval_amc_cg_aad(
+            &[&[1e16; 9], &[1.; 9], &[1.; 9]],
+            &[&[0.; 3], &[1.; 3], &[1.; 3]],
+            0.,
+            AmcAadMode::FrozenPolicyDanskin,
+        )
+        .unwrap();
+    assert_eq!(frozen.d_eval_slots[0], [1. / 3.; 3]);
+    for cash in [1e16, -1e20] {
+        let shifted = evaluate(cash);
+        assert_eq!(shifted.regression_betas, expected.regression_betas);
+        assert_eq!(shifted.mean_pv, expected.mean_pv);
+        assert_eq!(shifted.d_train_slots, expected.d_train_slots);
+    }
+}
+
+#[test]
+fn amc_rejects_malformed_node_references_before_training_or_evaluation() {
+    let prog = parse_script_dsl("event 1 { exercise(E(spot() | 1), 1 | 1); }").unwrap();
+    let script = lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::default()).unwrap();
+    let inputs: &[&[f64]] = &[&[1., 2., 3.]];
+    let fit = script.fit_amc_cg(inputs, 0.).unwrap();
+    for case in 0..9 {
+        let mut bad = script.clone();
+        let node = &mut bad.amc_nodes[0];
+        match case {
+            0 => node.id = u16::MAX,
+            1 => node.basis_regs[0] = u16::MAX,
+            2 => node.target_kind = AmcTargetKind::DirectReg(node.dst_reg),
+            3 => node.dst_reg = 0,
+            4 => node.event_idx = bad.num_events,
+            5 => node.half_width = f64::NAN,
+            _ => {
+                let AmcTargetKind::ExerciseFuture {
+                    ref mut weight_reg,
+                    ref mut exercise_payoff_reg,
+                    ref mut pv_before_reg,
+                    ..
+                } = bad.amc_nodes[1].target_kind
+                else {
+                    unreachable!()
+                };
+                if case == 6 {
+                    *weight_reg = u16::MAX;
+                } else if case == 7 {
+                    *exercise_payoff_reg = 0;
+                } else {
+                    *pv_before_reg = 0;
+                }
+            }
+        }
+        assert!(bad.fit_amc_cg(inputs, 0.).is_err());
+        assert!(bad.eval_amc_cg_with_betas(inputs, &fit).is_err());
+        assert!(
+            bad.eval_amc_cg_aad(inputs, inputs, 0., AmcAadMode::FullRegressionVjp)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn amc_standard_error_respects_cash_units_even_when_squares_do_not_fit() {
+    let prog = parse_script_dsl("event 1 { pay(spot(), 1); }").unwrap();
+    let script = lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::default()).unwrap();
+    for unit in [1e-200, 1., 1e200, f64::MAX] {
+        let result = script
+            .eval_amc_cg_aad(
+                &[&[1.]],
+                &[&[-unit, unit]],
+                0.,
+                AmcAadMode::FrozenPolicyDanskin,
+            )
+            .unwrap();
+        assert_eq!(result.mean_pv, 0.);
+        assert_eq!(result.std_err, unit);
+    }
+}
+
+#[test]
 fn amc_cg_survival_weighting_prevents_dead_path_autocall_bias_and_rejects_if_nested_exercise() {
     // 1. 60% of paths autocall at t = 1.0 for 100.0; surviving 40% receive 20.0 at t = 3.0.
     //    True continuation at t = 2.0 on surviving paths is identically 20.0 > 10.0, so surviving
@@ -2214,4 +2779,134 @@ fn amc_cg_survival_weighting_prevents_dead_path_autocall_bias_and_rejects_if_nes
         event 2.0 { pay(20.0, 2.0); }";
     let nested_prog = parse_script_dsl(nested).unwrap();
     assert!(lower_to_compiled_multi_asset(&nested_prog, &cfg).is_err());
+}
+
+#[test]
+fn folding_respects_the_range_of_fitted_conditional_predictions() {
+    let env = ScriptDomainEnv::single_asset(1., 2.)
+        .unwrap()
+        .with_half_width(0.);
+    let paths = &[&[1., 2.][..]];
+    // No intercept. The fit has slope (1+2)/(1+4) = 0.6, so one prediction exceeds its target.
+    let p = parse_script_dsl("var y; event 1 { y=E(1 | spot()); if y>1.1 { pay(1,1); } }").unwrap();
+    let folded = fold_constant_conditions(&p, &env).unwrap();
+    assert_eq!(folded.eliminated_branches, 0);
+    for value in [0.6, 1.2] {
+        assert!(folded.report.final_var_bounds[0].contains(value));
+    }
+    for script in [&p, &folded.program] {
+        let ssa =
+            lower_to_compiled_multi_asset(script, &ScriptLoweringConfig::new(0., 0.)).unwrap();
+        assert_eq!(
+            ssa.eval_amc_cg_aad(paths, paths, 0., AmcAadMode::FullRegressionVjp)
+                .unwrap()
+                .eval_pvs,
+            [0., 1.]
+        );
+        assert!(
+            ssa.eval_amc_cg_with_betas(paths, &[vec![f64::MAX]])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn all_compiled_paths_require_positive_fx_and_df_slots() {
+    let p = parse_script_dsl("event 1 { pay_ccy(1,1,1); }").unwrap();
+    let env = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0., 0.], &[1., 2.]).unwrap();
+    let s = lower_to_compiled_multi_currency(&p, &ScriptLoweringConfig::default(), &env).unwrap();
+    for path in [[1., 1., -2.], [1., -1., 2.], [1., 0., 2.], [1., 1., 0.]] {
+        assert!(s.eval_path_aad(&path).is_err());
+        assert!(
+            s.eval_path_generic(&path.map(|v| Dual::<1>::variable(v, 0)))
+                .is_err()
+        );
+        let batch = path.map(|x| [x; 9]);
+        let rows = batch.each_ref().map(|r| &r[..]);
+        assert!(s.eval_f64x8_aad(&rows).is_err());
+        assert!(
+            s.eval_amc_cg_aad(&rows, &rows, 0., AmcAadMode::FrozenPolicyDanskin)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn pathwise_fx_delta_combines_units_before_rounding_the_ratio() {
+    let p = parse_script_dsl("event 1 { pay_ccy(1e-310,1,1); }").unwrap();
+    let env = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0., 0.], &[1., 1e-310])
+        .unwrap()
+        .with_pathwise_fx(1)
+        .unwrap();
+    let s = lower_to_compiled_multi_currency(&p, &ScriptLoweringConfig::default(), &env).unwrap();
+    let scalar = s.eval_multi_ccy_path_aad(&[1.], Some(&[1.])).unwrap();
+    assert_eq!(scalar.fx_currency_grads[1], 1.);
+    let batch = s
+        .eval_multi_ccy_soa_aad(&[&[1.; 9]], Some(&[&[1.; 9]]))
+        .unwrap();
+    assert_eq!(batch.fx_currency_grads[1], [1.; 9]);
+}
+
+#[test]
+fn fuzzy_exercise_keeps_the_survival_tail_in_both_aad_modes() {
+    let p =
+        parse_script_dsl("event 1 { exercise(spot(),1,1 | 1); } event 2 {pay(spot(),2);}").unwrap();
+    let s = lower_to_compiled_multi_asset(&p, &ScriptLoweringConfig::new(0., 0.)).unwrap();
+    let y = -0.999999;
+    let t = (1. + y) * 0.5;
+    let survive = t * t * t * (10. + t * (-15. + 6. * t));
+    let slope = 15. * t * t * (1. - t) * (1. - t);
+    let st = amc_lsmc_step_forward(&[0.], &[y], &[1.], 1, 0., 1.).unwrap();
+    assert_eq!(st.values, [survive * y]);
+    let val = eval_amc_lsmc_step_generic(&[0.], &[y], &[1.], 1, 0., 1.).unwrap();
+    assert_eq!(val, st.values);
+    for mode in [
+        AmcAadMode::FullRegressionVjp,
+        AmcAadMode::FrozenPolicyDanskin,
+    ] {
+        let full = mode == AmcAadMode::FullRegressionVjp;
+        let g = amc_lsmc_step_vjp(&[0.], &[y], &[1.], 1, 0., 1., &st, &[1.], mode).unwrap();
+        let expected = survive + if full { y * slope } else { 0. };
+        assert!((g.bar_continuation[0] - expected).abs() <= 5e-15 * expected.abs());
+        let a = s
+            .eval_amc_cg_aad(&[&[0.], &[y]], &[&[0.], &[1e18]], 0., mode)
+            .unwrap();
+        assert_eq!(a.mean_pv, survive * 1e18);
+        assert_eq!(a.d_eval_slots[1][0], survive);
+        let h = if full { slope * 1e18 } else { 0. };
+        assert!((a.d_eval_slots[0][0] - (1. - h)).abs() <= 5e-15 * h);
+        assert!((a.d_train_slots[1][0] - h).abs() <= 5e-15 * h);
+        for (h, y, want) in [(1e308, -1e308, 1e308), (-1e308, 1e308, 1e308)] {
+            let result = s
+                .eval_amc_cg_aad(&[&[0.], &[y]], &[&[h], &[y]], 0., mode)
+                .unwrap();
+            assert_eq!(result.mean_pv, want);
+        }
+    }
+}
+
+#[test]
+fn adjacent_df_pillars_keep_the_last_forward_on_replay() {
+    let p = parse_script_dsl("event 1 { pay_ccy(1,1,2); }").unwrap();
+    let cfg = ScriptLoweringConfig::default();
+    let base = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0., 0.], &[1., 1.]).unwrap();
+    let compiled = lower_to_compiled_multi_currency(&p, &cfg, &base).unwrap();
+    // D(2) = D(t) [D(t)/D(1)]^((2−t)/(t−1)), evaluated at 100 digits.
+    for (first, expected) in [(0.98_f64, 0.5883655803744363), (0.215, 0.12021029643513496)] {
+        let mut env = base.clone();
+        let t = 1_f64.next_up();
+        env.discount_curves[1] = CurrencyDiscountCurve::LogLinearDfs {
+            times: vec![1., t],
+            dfs: vec![first, first.next_down()],
+        };
+        let inputs = compiled
+            .assemble_path_inputs_with_env(&[1.], &env, None)
+            .unwrap();
+        let replay = compiled.eval_path(&inputs).unwrap();
+        assert!((replay - expected).abs() < 5e-16, "{replay} vs {expected}");
+        let fresh = lower_to_compiled_multi_currency(&p, &cfg, &env).unwrap();
+        let risk = fresh.eval_multi_ccy_path_aad(&[1.], None).unwrap();
+        assert_eq!(risk.pv, replay);
+        assert_eq!(risk.zero_rate_grads[1], -2. * replay);
+    }
 }

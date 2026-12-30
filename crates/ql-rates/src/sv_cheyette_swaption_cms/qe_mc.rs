@@ -2,9 +2,11 @@
 //! for European/Bermudan swaptions and CMS/CMS-spread derivatives under [`SvCheyetteModel`].
 
 use super::{
-    SvCheyetteBermudanSpec, SvCheyetteCmsSpec, SvCheyetteModel, build_time_grid, real_decay_ratio,
+    SvCheyetteBermudanSpec, SvCheyetteCmsSpec, SvCheyetteModel, build_time_grid, event_steps,
+    real_decay_ratio,
 };
 use crate::capfloor::RatesError;
+use crate::sv_cheyette::cir_exp_mean_gamma2;
 use nalgebra::{DMatrix, DVector};
 use ql_ad::Real;
 use ql_curves::YieldTermStructure;
@@ -63,38 +65,23 @@ impl SvCheyetteQeMcConfig {
         model: &SvCheyetteModel<f64>,
         events: &[f64],
     ) -> Result<Vec<f64>, RatesError> {
-        let horizon = *events
-            .last()
-            .expect("validated non-empty exercise schedule");
-        let mut mandatory = events.to_vec();
-        mandatory.extend(
-            model
-                .pillars
-                .iter()
-                .map(|p| p.time)
-                .filter(|&t| t < horizon),
-        );
-        // Philox uses the step index as a u32 counter. Check before allocating the grid.
-        let target = ((horizon * self.steps_per_year as f64).ceil() as usize).max(self.min_steps);
-        let max_steps = target.saturating_add(mandatory.len());
-        if max_steps > u32::MAX as usize
-            || std::alloc::Layout::array::<(f64, f64, f64)>(max_steps).is_err()
-        {
-            return Err(RatesError::InvalidInput("too many QE time steps".into()));
-        }
-        Ok(build_time_grid(
-            horizon,
-            &mandatory,
+        // Philox uses the step index as a u32 counter.
+        let limit = (u32::MAX as usize).min(isize::MAX as usize / size_of::<(f64, f64, f64)>());
+        build_time_grid(
+            events,
+            model.pillars.iter().map(|p| p.time),
             self.steps_per_year,
             self.min_steps,
-        ))
+            limit,
+        )
+        .ok_or_else(|| RatesError::InvalidInput("too many QE time steps".into()))
     }
 }
 
 fn step_parameters(model: &SvCheyetteModel<f64>, grid: &[f64]) -> Vec<(f64, f64, f64)> {
     grid.windows(2)
         .map(|w| {
-            let (sig, b) = model.sigma_and_skew_at(0.5 * (w[0] + w[1]));
+            let (sig, b) = model.sigma_and_skew_at(w[1]);
             (w[1] - w[0], sig, b)
         })
         .collect()
@@ -125,20 +112,6 @@ pub struct SvCheyetteCmsMcReport {
     pub discount_bond_pay: f64,
 }
 
-/// Andersen exponential-mean quadrature weight `gamma2` so that
-/// `E[(1 - gamma2) * V_t + gamma2 * V_{t+dt} | V_t] == (1/dt) * int_t^{t+dt} E[V_s | V_t] ds`.
-#[inline]
-fn cir_exp_mean_gamma2(u: f64) -> f64 {
-    if u <= 0.0 {
-        0.5
-    } else if u < 1e-3 {
-        let u2 = u * u;
-        0.5 + u * (1.0 / 12.0 - u2 * (1.0 / 720.0 - u2 / 30_240.0))
-    } else {
-        (1.0 - real_decay_ratio(u)) / (-(-u).exp_m1())
-    }
-}
-
 /// One Andersen (2008) QE step for the full 3-state SV-Cheyette SDE `(x, y, V, int_x)` over `dt`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -162,46 +135,35 @@ fn qe_step_3state(
     let v_cur = *v;
     let u = theta_v * dt;
     let e_v = (-u).exp();
-    let v_next = if eps_v <= 1e-14 {
-        (1.0 + (v_cur - 1.0) * e_v).max(0.0)
+    let d1_v = dt * real_decay_ratio(u);
+    let m = (v_cur * e_v + theta_v * d1_v).max(0.);
+    let s = eps_v * (d1_v * (v_cur * e_v + 0.5 * theta_v * d1_v)).sqrt();
+    // Standardizing the QE innovation also gives the correct Gaussian
+    // increment at zero vol of vol, without subtracting nearly equal V's.
+    let (v_next, innovation) = if s == 0. {
+        (m, z_v)
     } else {
-        let d1_v = dt * real_decay_ratio(u);
-        let m = (v_cur * e_v + (1.0 - e_v)).max(1e-16);
-        let s2 = (v_cur * eps_v * eps_v * e_v * d1_v + 0.5 * eps_v * eps_v * theta_v * d1_v * d1_v)
-            .max(0.0);
-        let psi = s2 / (m * m);
-        if psi <= 1e-12 {
-            (m + s2.sqrt() * z_v).max(0.0)
-        } else if psi <= psi_c {
-            let two_over_psi = 2.0 / psi;
-            let b2 = (two_over_psi - 1.0 + (two_over_psi * (two_over_psi - 1.0)).max(0.0).sqrt())
-                .max(0.0);
-            let a = m / (1.0 + b2);
-            let b = b2.sqrt();
-            a * (b + z_v) * (b + z_v)
+        let psi = (s / m).powi(2);
+        if psi <= psi_c {
+            let r = (1. - 0.5 * psi).sqrt();
+            let root = (m * r).sqrt() + s * z_v / (2. * m * (1. + r)).sqrt();
+            let z = (2. * r / (1. + r)).sqrt() * z_v + s * (z_v * z_v - 1.) / (2. * m * (1. + r));
+            (root * root, z)
         } else {
-            let p = (psi - 1.0) / (psi + 1.0);
-            let beta = (1.0 - p) / m;
-            let u_cdf = z_v.norm_cdf().clamp(1e-15, 1.0 - 1e-15);
-            if u_cdf <= p {
-                0.0
+            let survival = 2. / (psi + 1.);
+            let q = (-z_v).norm_cdf();
+            let next = if q >= survival {
+                0.
             } else {
-                ((1.0 - p) / (1.0 - u_cdf)).ln() / beta
-            }
+                (survival / q).ln() * m / survival
+            };
+            (next, (next - m) / s)
         }
     };
-
-    // Exact exponential-mean CIR drift quadrature:
-    // v_next - v_cur - theta_v * (1 - v_bar_exp) * dt == (1 + u * gamma2) * (v_next - m)
-    // has identically zero drift for all (v_cur, theta_v, dt, eps_v).
     let gamma2 = cir_exp_mean_gamma2(u);
     let gamma1 = 1.0 - gamma2;
     let v_bar_exp = gamma1 * v_cur + gamma2 * v_next;
-    let i_v = if eps_v > 1e-6 {
-        (v_next - v_cur - theta_v * (1.0 - v_bar_exp) * dt) / eps_v
-    } else {
-        (v_bar_exp * dt).sqrt() * z_v
-    };
+    let i_v = ((gamma1 * v_cur + gamma2 * m) * dt).sqrt() * innovation;
     let dm = rho_xv * i_v + sqrt_one_minus_rho2 * (v_bar_exp * dt).sqrt() * z_perp;
 
     let x_cur = *x;
@@ -431,16 +393,8 @@ pub fn price_sv_cheyette_qe_mc<C: YieldTermStructure<f64>>(
     let n_ex = spec.exercise_times.len();
     let time_grid = cfg.time_grid(model, &spec.exercise_times)?;
 
-    let mut ex_at_step: Vec<Option<usize>> = vec![None; time_grid.len()];
-    for (ex_idx, &te) in spec.exercise_times.iter().enumerate() {
-        let g_idx = time_grid
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| (*a - te).abs().total_cmp(&(*b - te).abs()))
-            .map(|(idx, _)| idx)
-            .unwrap();
-        ex_at_step[g_idx] = Some(ex_idx);
-    }
+    let (_, ex_at_step) = event_steps(&time_grid, &spec.exercise_times)
+        .ok_or_else(|| RatesError::InvalidInput("colliding SV-Cheyette exercise times".into()))?;
 
     let step_params = step_parameters(model, &time_grid);
 

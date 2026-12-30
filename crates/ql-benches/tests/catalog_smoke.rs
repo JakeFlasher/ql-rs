@@ -1,6 +1,7 @@
 use ql_ad::Dual;
 use ql_benches::{
     balduzzi_das_foresi_sundaram_central_tendency_campbell_cocco_mortgage_choice_cremers_driessen_maenhout_option_credit_ait_sahalia_karaman_mancini_varswap_term_elliott_golub_jackson_cross_holdings_xva_bessembinder_futures_mean_reversion_jurek_crash_neutral_fx_carry_gerber_shiu_discounted_penalty_lookback_chamberlain_rothschild_approximate_factor_schied_schoneborn_cara_liquidation_podolskij_vetter_modulated_bipower_croce_long_run_productivity_sdf_workloads as suite_90,
+    bauer_rudebusch_qe_signaling_boyarchenko_fuster_lucca_mbs_oas_azizpour_giesecke_schwenkler_default_clustering_bollerslev_todorov_jump_fear_ghamami_glasserman_clearing_mva_szymanowska_de_roon_nijman_commodity_premia_menkhoff_sarno_schmeling_schrimpf_fx_vol_milevsky_posner_reciprocal_gamma_asian_kozak_nagel_santosh_sdf_shrinkage_acharya_pedersen_philippon_richardson_ses_bnhls_realized_kernel_brunnermeier_pedersen_margin_spiral_workloads as suite_80,
     filipovic_larsson_trolle_linear_rational_duffie_krishnamurthy_special_repo_duffie_saita_wang_stochastic_default_carr_madan_neuberger_log_contract_hull_white_burgard_kjaer_fva_windfall_casassus_collin_dufresne_convenience_yield_lustig_roussanov_verdelhan_fx_carry_carr_lee_corridor_varswap_garlappi_uppal_wang_multi_prior_mcneil_frey_evt_garch_patton_sjc_copula_pastor_veronesi_political_uncertainty_workloads as suite_74,
     filipovic_trolle_interbank_risk_korkeamaki_moore_convertible_call_kalemanova_schmid_werner_nig_cdo_egloff_leippold_wu_varswap_term_cherubini_contingent_cds_cva_fama_french_commodity_storage_basis_colacito_riddiough_sarno_business_cycle_fx_howison_steinberg_matched_asymptotic_barrier_hou_xue_zhang_q_factor_foucault_kadan_kandel_lob_resiliency_corsi_reno_persistent_leverage_har_belo_lin_vitorino_brand_capital_sdf_workloads as suite_102,
     froot_survey_expectations_hypothesis_deng_quigley_van_order_mbs_hazard_ericsson_jacobs_oviedo_cds_determinants_bondarenko_price_weighted_variance_acemoglu_ozdaglar_tahbaz_salehi_network_xva_hong_yogo_commodity_open_interest_ready_roussanov_ward_commodity_fx_fusai_abrahams_sgarra_wiener_hopf_barrier_maccheroni_marinacci_ruffino_ambiguity_portfolio_cherny_madan_acceptability_index_zhang_mykland_ait_sahalia_tsrv_kaltenbrunner_lochstoer_production_lrr_workloads as suite_89,
@@ -55,6 +56,308 @@ fn check_partials<const M: usize>(
 }
 
 #[test]
+fn weighted_workloads_report_individual_derivative_errors_even_when_the_sum_is_closer() {
+    // The last contribution to suite 126 is the uncertainty premium.
+    fn premium<T: ql_ad::Real>(persistence_shift: T) -> T {
+        ql_models::evaluate_bekaert_engstrom_xing_uncertainty_risk_aversion_sdf(
+            &ql_models::BekaertEngstromXingUncertaintyConfig {
+                macro_uncertainty_variance: T::from_f64(0.5 * 0.00003 + 0.0004),
+                local_risk_aversion_q: T::from_f64(0.4 * 0.2 + 3.8),
+                uncertainty_persistence: persistence_shift * 0.005 + 0.92,
+                risk_aversion_persistence: T::from_f64(0.6 * 0.005 + 0.88),
+                dividend_leverage_phi: T::from_f64(3.2),
+            },
+        )
+        .uncertainty_equity_premium_bps
+            * 0.04
+    }
+
+    let h = 1e-5;
+    let fd = (premium(0.3 + h) - premium(0.3 - h)) / (2. * h);
+    let ad = premium(Dual::<1>::variable(0.3, 0)).d[0];
+    let row = ql_benches::harness::with_config_override(0, 1, || {
+        ql_benches::benchmark_suite_registry()[125](1)
+    });
+    assert!(row.id.starts_with("126_"));
+    assert!(row.max_abs_diff >= (ad - fd).abs());
+}
+
+#[test]
+fn autocall_parity_includes_the_individual_rate_derivative() {
+    use ql_scripting::{BytecodeProgram, ScriptMcEngine, ScriptedProduct};
+    let program = BytecodeProgram::compile(&ScriptedProduct::autocallable(
+        vec![0.25, 0.5, 0.75, 1.0],
+        105.,
+        95.,
+        0.04,
+        100.,
+        85.,
+        2.,
+    ));
+    let engine = ScriptMcEngine {
+        n_paths: 256,
+        seed: 19,
+    };
+    let h = 1e-4;
+    let price = |rate| engine.price_gbm(&program, 100., 0.2, rate, 0.);
+    let fd = (price(0.03 + h) - price(0.03 - h)) / (2. * h);
+    let ad = engine.price_gbm(
+        &program,
+        Dual::from_value(100.),
+        Dual::from_value(0.2),
+        Dual::<1>::variable(0.03, 0),
+        Dual::from_value(0.),
+    );
+    let error = (ad.d[0] - fd).abs();
+    let row = ql_benches::harness::with_config_override(0, 1, || {
+        ql_benches::benchmark_suite_registry()[6](1)
+    });
+    assert!(
+        row.parity_ok && row.max_abs_diff >= error,
+        "{error} vs {row:?}"
+    );
+}
+
+fn check_component_error(suite: usize, error: f64) {
+    let row = ql_benches::harness::with_config_override(0, 1, || {
+        ql_benches::benchmark_suite_registry()[suite - 1](1)
+    });
+    assert!(
+        row.parity_ok && row.max_abs_diff >= error,
+        "{error} vs {row:?}"
+    );
+}
+
+#[test]
+fn margin_parity_covers_the_profile_before_integration() {
+    use ql_curves::FlatForwardCurve;
+    use ql_models::HullWhite1F;
+    use ql_xva::{NettingSetSwap, compute_bruteforce_dim_and_mva, compute_chebyshev_dim_and_mva};
+
+    let model = HullWhite1F {
+        a: 0.05,
+        sigma: 0.01,
+    };
+    let curve = FlatForwardCurve::new(ql_time::Date::from_ymd(2024, 1, 1).unwrap(), 0.02);
+    let swaps: Vec<_> = (0..5)
+        .map(|i| NettingSetSwap {
+            notional: 1e6,
+            fixed_rate: 0.02 + i as f64 * 0.0001,
+            payment_times: (1..=10).map(f64::from).collect(),
+            accruals: vec![1.; 10],
+            is_payer: i % 2 == 0,
+        })
+        .collect();
+    let times: Vec<_> = (1..=12).map(|i| i as f64 * 5. / 12.).collect();
+    let direct = compute_bruteforce_dim_and_mva(&model, &curve, &swaps, &times, 128, 6, 0.01, 13);
+    let proxy = compute_chebyshev_dim_and_mva(&model, &curve, &swaps, &times, 128, 6, 0.01, 13);
+    check_component_error(12, (direct.pfe_im_95[7] - proxy.pfe_im_95[7]).abs());
+}
+
+#[test]
+fn caplet_parity_covers_an_individual_strike_delta() {
+    use ql_rates::{RfrCapletSpec, RfrRateType, willems_backward_sabr_caplet_price};
+    fn price<T: ql_ad::Real>(forward: T) -> T {
+        let c = T::from_f64;
+        willems_backward_sabr_caplet_price(
+            &RfrCapletSpec {
+                notional: T::one(),
+                forward_rate: forward,
+                strike: c(0.02 + 0.06 * 8. / 31.),
+                tau_0: c(0.5),
+                tau_1: T::one(),
+                accrual_fraction: c(0.5),
+                discount_tau_1: c(0.98),
+                is_caplet: true,
+                rate_type: RfrRateType::BackwardLooking,
+            },
+            c(0.08),
+            c(0.5),
+            c(-0.35),
+            c(0.45),
+            T::one(),
+        )
+    }
+    let h = 1e-5;
+    let fd = (price(0.045 + h) - price(0.045 - h)) / (2. * h);
+    let ad = price(Dual::<1>::variable(0.045, 0)).d[0];
+    check_component_error(17, (fd - ad).abs());
+}
+
+#[test]
+fn allocation_parity_covers_a_single_sabr_quote_before_the_weighted_sum() {
+    use ql_vol::{AdSabrSmile, CalibratedSabrSmile, SmileStrikeQuote};
+    let true_smile = AdSabrSmile::new(0.03, 2., 0.012, 0.5, -0.25, 0.45);
+    let quotes: Vec<_> = (0..7)
+        .map(|i| {
+            let k = 0.022 + i as f64 * 0.0025;
+            SmileStrikeQuote {
+                strike: k,
+                market_vol: true_smile.vol(k),
+                weight: 0.5 + i as f64 * 0.25,
+            }
+        })
+        .collect();
+    let base = CalibratedSabrSmile::calibrate(0.03, 2., 0.5, (0.011, -0.2, 0.4), &quotes).unwrap();
+    let seed = (base.smile.alpha, base.smile.rho, base.smile.nu);
+    let k = quotes[3].strike;
+    let bumped = |shift| {
+        let mut strip = quotes.clone();
+        strip[6].market_vol += shift;
+        CalibratedSabrSmile::calibrate(0.03, 2., 0.5, seed, &strip)
+            .unwrap()
+            .smile
+            .vol(k)
+    };
+    let h = 1e-5;
+    let fd = (bumped(h) - bumped(-h)) / (2. * h);
+    check_component_error(22, (fd - base.vol_and_quote_vega(k).1[6]).abs());
+}
+
+#[test]
+fn parisian_window_partial_is_distinct_from_volatility() {
+    use ql_exotics::{
+        BarrierType, ExcursionClockKind, ParisianBarrierOptionSpec, price_parisian_option_mc_ad,
+    };
+    fn price<T: ql_ad::Real>(window_duration: T) -> T {
+        let c = T::from_f64;
+        price_parisian_option_mc_ad(
+            &ParisianBarrierOptionSpec {
+                option_type: ql_instruments::OptionType::Call,
+                barrier_type: BarrierType::DownOut,
+                clock_kind: ExcursionClockKind::ParisianConsecutive,
+                spot: c(100.),
+                strike: c(100.),
+                barrier: c(90.),
+                rebate: T::zero(),
+                window_duration,
+                rate: c(0.02),
+                div_yield: T::zero(),
+                vol: c(0.20),
+                expiry: T::one(),
+            },
+            64,
+            16,
+            0.01,
+            23,
+        )
+    }
+    let h = 1e-5;
+    let fd = (price(0.20 + h) - price(0.20 - h)) / (2. * h);
+    let ad = price(Dual::<1>::variable(0.20, 0)).d[0];
+    check_component_error(25, (fd - ad).abs());
+}
+
+#[test]
+fn jy_partial_is_checked_separately_from_mortgages_and_bergomi() {
+    use ql_inflation::{
+        JarrowYildirimParams, YoYInflationCapFloor, YoYInflationCapFloorType, ZeroInflationCurve,
+        price_yoy_capfloor_jarrow_yildirim,
+    };
+    fn price<T: ql_ad::Real>(sigma_nom: T) -> T {
+        let c = T::from_f64;
+        let d = ql_time::Date::from_ymd(2024, 1, 1).unwrap();
+        price_yoy_capfloor_jarrow_yildirim(
+            &YoYInflationCapFloor {
+                notional: T::one(),
+                maturity_years: 10,
+                cap_rate: Some(c(0.025)),
+                floor_rate: None,
+                gearing: T::one(),
+                spread: T::zero(),
+                cap_floor_type: YoYInflationCapFloorType::Cap,
+            },
+            &ql_curves::FlatForwardCurve::new(d, c(0.025)),
+            &ZeroInflationCurve::new(d, 100., vec![1., 2., 5., 10.], vec![c(0.02); 4], None),
+            &JarrowYildirimParams {
+                a_nom: c(0.1),
+                sigma_nom,
+                a_real: c(0.08),
+                sigma_real: c(0.015),
+                sigma_cpi: c(0.012),
+                rho_nom_real: c(0.2),
+                rho_nom_cpi: c(0.1),
+                rho_real_cpi: c(-0.2),
+            },
+        )
+        .0
+    }
+    let h = 1e-5;
+    let fd = (price(0.01 + h) - price(0.01 - h)) / (2. * h);
+    let ad = price(Dual::<1>::variable(0.01, 0)).d[0];
+    check_component_error(27, (fd - ad).abs());
+}
+
+#[test]
+fn contour_strip_parity_includes_the_separate_cos_derivative() {
+    use ql_ad::Real;
+    use ql_models::{BatesParams, CertifiedCosConfig, HestonParams, try_certified_cos_price_strip};
+
+    // The compact strip uses a single direction for all six market shifts.
+    fn cos<T: Real>(x: T) -> T {
+        let c = T::from_f64;
+        let model = BatesParams {
+            heston: HestonParams {
+                v0: c(0.045) + x * 0.01,
+                kappa: c(1.8) + x * 0.2,
+                theta: c(0.04) + x * 0.01,
+                sigma_v: c(0.55) + x * 0.04,
+                rho: c(-0.7),
+            },
+            lambda: c(0.6) + x * 0.05,
+            mu_j: c(-0.05),
+            sigma_j: c(0.09),
+        };
+        let config = CertifiedCosConfig {
+            eps_trunc: 1e-9,
+            eps_series: 1e-9,
+            ..Default::default()
+        };
+        try_certified_cos_price_strip(
+            &model,
+            c(100.) + x,
+            &[c(102.)],
+            c(0.03),
+            c(0.01),
+            c(0.25),
+            true,
+            &config,
+        )
+        .unwrap()
+        .0[0]
+    }
+
+    let h = 1e-4;
+    let fd = (cos(0.25 + h) - cos(0.25 - h)) / (2. * h);
+    let ad = cos(Dual::<1>::variable(0.25, 0)).d[0];
+    let error = (ad - fd).abs();
+    for reversed in [false, true] {
+        let row = ql_benches::harness::with_config_override(0, 1, || {
+            ql_benches::benchmark_optimal_contour_certified_cos_ordered(1, reversed)
+        });
+        assert!(
+            row.parity_ok && row.max_abs_diff >= error,
+            "{error} vs {row:?}"
+        );
+    }
+}
+
+#[test]
+fn suite_80_rates_use_the_volatility_magnitude_only() {
+    // The second shock enters both rates reports only through its absolute value.
+    let rates = |shock| {
+        let mut x = [0.2, 0., 0.3, -0.2].map(Dual::<1>::from_value);
+        x[1] = Dual::variable(shock, 0);
+        let [qe, mbs, ..] = suite_80(x);
+        [qe, mbs]
+    };
+    for (up, down) in rates(0.1).into_iter().zip(rates(-0.1)) {
+        assert_eq!(up.val, down.val);
+        assert_eq!(up.d[0], -down.d[0]);
+    }
+}
+
+#[test]
 fn inlined_catalog_workloads_have_finite_ad_fd_partials() {
     for (suite, scalar, dual) in [
         (
@@ -63,6 +366,7 @@ fn inlined_catalog_workloads_have_finite_ad_fd_partials() {
             suite_74::<Dual<4>> as fn(_) -> _,
         ),
         (79, suite_79::<f64>, suite_79::<Dual<4>>),
+        (80, suite_80::<f64>, suite_80::<Dual<4>>),
     ] {
         check_partials(suite, [0.2, -0.1, 0.3, -0.2], scalar, dual);
     }

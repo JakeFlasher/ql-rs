@@ -1,5 +1,5 @@
 //! Dated cash entitlement and relative discount factors.
-use crate::YieldTermStructure;
+use crate::curves::{YieldTermStructure, curve_time};
 use ql_ad::{Real, TapeScope};
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DayCounter, Period, Schedule, TimeError,
@@ -71,6 +71,13 @@ impl SwapValuationDates {
     pub fn entitled(self, d: Date) -> bool {
         d > self.settlement || self.include_settlement_payments && d == self.settlement
     }
+
+    /// Coupon entitlement ends on the ex-date, even if settlement-day
+    /// payments are included. Principal exchanges use [`Self::entitled`].
+    pub fn entitled_coupon(self, payment: Date, ex_coupon: Option<Date>) -> bool {
+        self.entitled(payment) && ex_coupon.is_none_or(|ex| ex > self.settlement)
+    }
+
     /// Settlement cannot precede valuation; neither cash reporting date can precede the discount origin.
     pub fn valid(self, as_of: Date, reference: Date) -> bool {
         self.settlement >= as_of && self.settlement >= reference && self.npv_date >= reference
@@ -82,37 +89,57 @@ pub struct CashflowDiscount<'a, T: Real, C: ?Sized> {
     curve: &'a C,
     clock: &'a DayCounter,
     numeraire: T,
+    numeraire_time: f64,
 }
 impl<'a, T: Real, C: YieldTermStructure<T> + ?Sized> CashflowDiscount<'a, T, C> {
-    fn df(c: &C, dc: &DayCounter, d: Date) -> Result<T, DatedCashflowError> {
-        TapeScope::rollback_on_err(|| {
-            let t = dc.year_fraction(c.reference_date(), d, None, None);
-            if d < c.reference_date() || !t.is_finite() || t < 0. {
-                return Err(DatedCashflowError::Terms);
-            }
-            let v = c.discount_factor(t);
-            (v.all_lanes_finite() && v.val() > 0.)
-                .then_some(v)
-                .ok_or(DatedCashflowError::Value)
-        })
+    fn time(c: &C, dc: &DayCounter, d: Date) -> Result<f64, DatedCashflowError> {
+        let origin = c.reference_date();
+        let t = curve_time(dc, origin, d);
+        (d >= origin && t.is_finite() && t >= 0.)
+            .then_some(t)
+            .ok_or(DatedCashflowError::Terms)
     }
+
+    fn positive(value: T) -> Result<T, DatedCashflowError> {
+        (value.all_lanes_finite() && value.val() > 0.)
+            .then_some(value)
+            .ok_or(DatedCashflowError::Value)
+    }
+
     pub fn new(c: &'a C, dc: &'a DayCounter, d: Date) -> Result<Self, DatedCashflowError> {
-        TapeScope::rollback_on_err(|| {
-            Ok(Self {
-                curve: c,
-                clock: dc,
-                numeraire: Self::df(c, dc, d)?,
-            })
+        let numeraire_time = Self::time(c, dc, d)?;
+        let numeraire =
+            TapeScope::rollback_on_err(|| Self::positive(c.discount_factor(numeraire_time)))?;
+        Ok(Self {
+            curve: c,
+            clock: dc,
+            numeraire,
+            numeraire_time,
         })
     }
     pub fn at(&self, date: Date) -> Result<T, DatedCashflowError> {
+        let t = Self::time(self.curve, self.clock, date)?;
+        // Distinct dates can still have equal curve times. Entitlement is
+        // decided on the dates, but the discount ratio is exactly one.
+        if t == self.numeraire_time {
+            return Ok(T::one());
+        }
         TapeScope::rollback_on_err(|| {
-            let d = Self::df(self.curve, self.clock, date)? / self.numeraire;
-            (d.all_lanes_finite() && d.val() > 0.)
-                .then_some(d)
-                .ok_or(DatedCashflowError::Value)
+            let d = Self::positive(self.curve.discount_factor(t))?;
+            if d.val().is_subnormal() || self.numeraire.val().is_subnormal() {
+                let growth = crate::log_discount_ratio(
+                    self.curve,
+                    t,
+                    d,
+                    self.numeraire_time,
+                    self.numeraire,
+                );
+                return Self::positive(growth.exp());
+            }
+            Self::positive(d / self.numeraire)
         })
     }
+
     /// Discount notional times each entitled contractual accrual fraction.
     pub fn fixed_annuity(
         &self,
@@ -139,7 +166,8 @@ impl<'a, T: Real, C: YieldTermStructure<T> + ?Sized> CashflowDiscount<'a, T, C> 
                     return Err(DatedCashflowError::Terms);
                 }
                 if dates.entitled(pay) {
-                    a += self.at(pay)? * tau * notional;
+                    let scale = ql_ad::ScaledJetCoeff::from_f64(tau) * notional;
+                    a += T::sum_products(&[(scale, [self.at(pay)?])]);
                 }
             }
             a.all_lanes_finite()
@@ -220,6 +248,12 @@ impl SwapPayment<'_> {
 /// projection nodes. A single-curve helper instead uses the live trial twice.
 pub struct FrozenDiscount<'a>(pub &'a dyn YieldTermStructure<f64>);
 impl<T: Real> YieldTermStructure<T> for FrozenDiscount<'_> {
+    fn flat_zero_rate(&self) -> Option<T> {
+        self.0.flat_zero_rate().map(T::from_f64)
+    }
+    fn forward_rate(&self, d1: Date, d2: Date, dc: DayCounter) -> T {
+        T::from_f64(self.0.forward_rate(d1, d2, dc))
+    }
     fn reference_date(&self) -> Date {
         self.0.reference_date()
     }

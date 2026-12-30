@@ -9,8 +9,8 @@
 use std::hint::black_box;
 
 use crate::harness::{
-    BenchConfig, ComparisonRow, checked_max_error, def_ordered_forwarders, patch_row_parity,
-    run_comparison_ordered, zero_sample_row,
+    BenchConfig, ComparisonRow, checked_max_error, def_ordered_forwarders, max_abs_diff,
+    patch_row_parity, run_comparison_ordered, zero_sample_row,
 };
 use ql_ad::{Dual, Dual2, Real};
 use ql_credit::{
@@ -35,7 +35,7 @@ use ql_mc::{
     AutocallPayoffKind, AutocallUnderlyingKind, GbmBasketMlmcSpec, GbmScheme, KnockInPutSpec,
     LsmcAdMode, MlmcConfig, MlmcDiscontinuousMethod, MlmcFixedAllocation, MlmcPayoff,
     SimdAutocallableSpec, SimdBasketBermudanSpec, SimdBasketPayoff, SimdLsmcBasisKind,
-    SimdMultiAssetMarket, SimdPathGenerator, try_price_and_greeks_gbm_mlmc,
+    SimdMultiAssetGreeks, SimdMultiAssetMarket, SimdPathGenerator, try_price_and_greeks_gbm_mlmc,
     try_price_gbm_mlmc_real, try_price_scalar_aad_autocallable,
     try_price_scalar_aad_basket_bermudan, try_price_simd_aad_autocallable,
     try_price_simd_aad_basket_bermudan,
@@ -53,7 +53,7 @@ use ql_portfolio::{
 use ql_rates::rfr_spike_hike::{MeetingJump, SpikeHikeModel};
 use ql_rates::{
     SvCheyetteAdiConfig, SvCheyetteCmsSpec, SvCheyetteModel, price_sv_cheyette_cms_and_spread,
-    price_sv_cheyette_european_swaption_strip, project_sv_cheyette_swaption,
+    price_sv_cheyette_european_swaption_strip,
 };
 use ql_time::{Date, DayCounter, Frequency};
 use ql_vol::{
@@ -168,29 +168,46 @@ fn build_r14_cg_xva_system(
     (sys, market)
 }
 
+fn compare_slice(a: &[f64], b: &[f64]) -> f64 {
+    assert_eq!(a.len(), b.len(), "component count");
+    checked_max_error(
+        "relative difference",
+        a.iter().zip(b).map(|(&x, &y)| rel_diff(x, y)),
+    )
+}
+
 fn gradient_bundle_max_rel_diff(a: &CgXvaGradientBundle, b: &CgXvaGradientBundle) -> f64 {
-    let mut diffs = Vec::new();
-    for (ra, rb) in a.d_zero_rates.iter().zip(&b.d_zero_rates) {
-        for (&ga, &gb) in ra.iter().zip(rb) {
-            diffs.push(rel_diff(ga, gb));
-        }
-    }
-    for (&ga, &gb) in a.d_fx_spots.iter().zip(&b.d_fx_spots) {
-        diffs.push(rel_diff(ga, gb));
-    }
-    for (&ga, &gb) in a.d_cpty_hazard_rates.iter().zip(&b.d_cpty_hazard_rates) {
-        diffs.push(rel_diff(ga, gb));
-    }
-    for (&ga, &gb) in a.d_own_hazard_rates.iter().zip(&b.d_own_hazard_rates) {
-        diffs.push(rel_diff(ga, gb));
-    }
-    diffs.push(rel_diff(
-        a.d_funding_borrow_spread,
-        b.d_funding_borrow_spread,
-    ));
-    diffs.push(rel_diff(a.d_funding_lend_spread, b.d_funding_lend_spread));
-    diffs.push(rel_diff(a.d_im_funding_spread, b.d_im_funding_spread));
-    checked_max_error("cg_xva_grad", diffs.into_iter())
+    assert_eq!(
+        a.d_zero_rates.len(),
+        b.d_zero_rates.len(),
+        "CG-XVA curve count"
+    );
+    let rates = a
+        .d_zero_rates
+        .iter()
+        .zip(&b.d_zero_rates)
+        .map(|(x, y)| compare_slice(x, y));
+    let other = [
+        compare_slice(&a.d_fx_spots, &b.d_fx_spots),
+        compare_slice(&a.d_ir_vols, &b.d_ir_vols),
+        compare_slice(&a.d_fx_vols, &b.d_fx_vols),
+        compare_slice(&a.d_cpty_hazard_rates, &b.d_cpty_hazard_rates),
+        compare_slice(&a.d_own_hazard_rates, &b.d_own_hazard_rates),
+        rel_diff(a.d_funding_borrow_spread, b.d_funding_borrow_spread),
+        rel_diff(a.d_funding_lend_spread, b.d_funding_lend_spread),
+        rel_diff(a.d_im_funding_spread, b.d_im_funding_spread),
+    ];
+    checked_max_error("CG-XVA gradients", rates.chain(other))
+}
+
+fn valuation_max_rel_diff(a: &ql_xva::CgXvaValuation, b: &ql_xva::CgXvaValuation) -> f64 {
+    assert_eq!(a.exposure_times, b.exposure_times);
+    let cash =
+        |v: &ql_xva::CgXvaValuation| [v.t0_mtm, v.cva, v.dva, v.fca, v.fba, v.mva, v.total_xva];
+    compare_slice(&cash(a), &cash(b))
+        .max(compare_slice(&a.discounted_epe, &b.discounted_epe))
+        .max(compare_slice(&a.discounted_ene, &b.discounted_ene))
+        .max(compare_slice(&a.dynamic_im_profile, &b.dynamic_im_profile))
 }
 
 pub fn benchmark_cg_xva_simd_checkpoint_ift_parity_ordered(
@@ -287,33 +304,28 @@ pub fn benchmark_cg_xva_simd_checkpoint_ift_parity_ordered(
         mono.tape_ops
     );
 
+    let p_ckpt = ckpt.par_quote_sensitivities.as_ref().expect("ckpt IFT");
+    let p_simd = simd.par_quote_sensitivities.as_ref().expect("simd IFT");
+    let n_quotes = usd_quotes.len() + eur_quotes.len();
     let mut errs = vec![
-        rel_diff(mono.valuation.cva, simd.valuation.cva),
-        rel_diff(mono.valuation.dva, simd.valuation.dva),
-        rel_diff(mono.valuation.fca, simd.valuation.fca),
-        rel_diff(mono.valuation.mva, simd.valuation.mva),
-        rel_diff(mono.valuation.total_xva, simd.valuation.total_xva),
-        rel_diff(ckpt.valuation.total_xva, simd.valuation.total_xva),
+        valuation_max_rel_diff(&mono.valuation, &simd.valuation),
+        valuation_max_rel_diff(&ckpt.valuation, &simd.valuation),
         gradient_bundle_max_rel_diff(&mono.cva_gradients, &simd.cva_gradients),
+        gradient_bundle_max_rel_diff(&ckpt.cva_gradients, &simd.cva_gradients),
         gradient_bundle_max_rel_diff(&mono.total_xva_gradients, &simd.total_xva_gradients),
         gradient_bundle_max_rel_diff(&ckpt.total_xva_gradients, &simd.total_xva_gradients),
         gradient_bundle_max_rel_diff(&ckpt.t0_mtm_gradients, &simd.t0_mtm_gradients),
     ];
-    let p_ckpt = ckpt.par_quote_sensitivities.as_ref().expect("ckpt IFT");
-    let p_simd = simd.par_quote_sensitivities.as_ref().expect("simd IFT");
-    for q in 0..p_simd.d_total_xva_d_par_quotes.len() {
-        errs.push(rel_diff(
-            p_ckpt.d_cva_d_par_quotes[q],
-            p_simd.d_cva_d_par_quotes[q],
-        ));
-        errs.push(rel_diff(
-            p_ckpt.d_total_xva_d_par_quotes[q],
-            p_simd.d_total_xva_d_par_quotes[q],
-        ));
-        errs.push(rel_diff(
-            p_ckpt.d_t0_mtm_d_par_quotes[q],
-            p_simd.d_t0_mtm_d_par_quotes[q],
-        ));
+    for (a, b) in [
+        (&p_ckpt.d_cva_d_par_quotes, &p_simd.d_cva_d_par_quotes),
+        (
+            &p_ckpt.d_total_xva_d_par_quotes,
+            &p_simd.d_total_xva_d_par_quotes,
+        ),
+        (&p_ckpt.d_t0_mtm_d_par_quotes, &p_simd.d_t0_mtm_d_par_quotes),
+    ] {
+        assert_eq!(a.len(), n_quotes, "CG-XVA IFT quote count");
+        errs.push(compare_slice(a, b));
     }
 
     // Independent re-bootstrapped central FD check on USD 2Y par quote.
@@ -473,6 +485,64 @@ fn build_r14_simm_configs() -> ([SimmRiskClassConfig; 6], ZeroToParJacobian) {
     )
 }
 
+fn fhs_margin<T: Real>(
+    live: &[Vec<f64>],
+    stressed: &[Vec<f64>],
+    weights: [T; 2],
+) -> ql_xva::FhsMarginReport<T> {
+    FhsCcpMarginModel::new(
+        FhsCcpMarginConfig::default()
+            .with_filter(VolFilterSpec::default())
+            .with_quantile_method(QuantileMethod::HarrellDavis)
+            .with_measure(MarginMeasure::ExpectedShortfall)
+            .with_apc_tool(ApcTool::stressed_weight(
+                T::from_f64(0.25),
+                stressed.to_vec(),
+            )),
+        live.to_vec(),
+    )
+    .expect("FHS model")
+    .evaluate(&weights)
+    .expect("FHS eval")
+}
+
+fn simm_mva<T: Real>(
+    risk_classes: &[SimmRiskClassConfig; 6],
+    ir_jac: &ZeroToParJacobian,
+    ir: impl Fn(f64, f64) -> T,
+    fx_sens: T,
+) -> T {
+    let c = T::from_f64;
+    let times = vec![0.25, 0.50, 1.00];
+    let slice_sensitivities = times
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let d = 1.0 - 0.15 * i as f64;
+            [
+                vec![ir(d, 4.), ir(d, 7.), ir(d, 10.), ir(d, 12.)],
+                vec![c(1.5 * d)],
+                vec![c(0.6 * d)],
+                vec![c(3.2 * d)],
+                vec![c(1.9 * d)],
+                vec![fx_sens * d],
+            ]
+        })
+        .collect();
+    compute_simm_mva_from_sensitivities(&SimmMvaSensitivitySpec {
+        ir_zero_to_par_jacobians: Some(vec![ir_jac.clone(); times.len()]),
+        times,
+        risk_classes: risk_classes.clone(),
+        slice_sensitivities,
+        risk_free_rate: c(0.03),
+        cpty_hazard_rate: c(0.02),
+        bank_hazard_rate: c(0.01),
+        im_funding_spread: c(0.009),
+    })
+    .expect("SIMM MVA")
+    .mva
+}
+
 pub fn benchmark_fhs_ccp_margin_and_absde_simm_mva_parity_ordered(
     scale: usize,
     reversed: bool,
@@ -490,113 +560,32 @@ pub fn benchmark_fhs_ccp_margin_and_absde_simm_mva_parity_ordered(
     let (live_ret, stressed_ret) = build_r14_fhs_returns(120);
     let (simm_cfgs, ir_jac) = build_r14_simm_configs();
 
-    let eval_fhs = |w0: f64, w1: f64| -> f64 {
-        let model = FhsCcpMarginModel::new(
-            FhsCcpMarginConfig::default()
-                .with_filter(VolFilterSpec::default())
-                .with_quantile_method(QuantileMethod::HarrellDavis)
-                .with_measure(MarginMeasure::ExpectedShortfall)
-                .with_apc_tool(ApcTool::stressed_weight(0.25, stressed_ret.clone())),
-            live_ret.clone(),
+    let eval_fhs = |w0, w1| fhs_margin(&live_ret, &stressed_ret, [w0, w1]).apc_initial_margin;
+    let eval_fhs_dual = || {
+        fhs_margin(
+            &live_ret,
+            &stressed_ret,
+            [Dual::<2>::variable(100., 0), Dual::variable(60., 1)],
         )
-        .expect("FHS model");
-        model
-            .evaluate(&[w0, w1])
-            .expect("FHS eval")
-            .apc_initial_margin
+        .apc_initial_margin
     };
-
-    let eval_fhs_dual = || -> Dual<2> {
-        let model = FhsCcpMarginModel::new(
-            FhsCcpMarginConfig::default()
-                .with_filter(VolFilterSpec::default())
-                .with_quantile_method(QuantileMethod::HarrellDavis)
-                .with_measure(MarginMeasure::ExpectedShortfall)
-                .with_apc_tool(ApcTool::stressed_weight(
-                    Dual::from_value(0.25),
-                    stressed_ret.clone(),
-                )),
-            live_ret.clone(),
+    // Keep the original grouping of scalar products and precomputed dual coefficients.
+    let eval_simm_mva = |ir_scale: f64, fx_sens: f64| {
+        simm_mva(
+            &simm_cfgs,
+            &ir_jac,
+            |d, weight| ir_scale * d * weight,
+            fx_sens,
         )
-        .expect("FHS Dual model");
-        model
-            .evaluate(&[Dual::variable(100.0, 0), Dual::variable(60.0, 1)])
-            .expect("FHS Dual eval")
-            .apc_initial_margin
     };
-
-    let eval_simm_mva = |ir_scale: f64, fx_sens: f64| -> f64 {
-        let slices = [0.25, 0.50, 1.00]
-            .iter()
-            .enumerate()
-            .map(|(i, _)| {
-                let d = 1.0 - 0.15 * i as f64;
-                [
-                    vec![
-                        ir_scale * d * 4.0,
-                        ir_scale * d * 7.0,
-                        ir_scale * d * 10.0,
-                        ir_scale * d * 12.0,
-                    ],
-                    vec![1.5 * d],
-                    vec![0.6 * d],
-                    vec![3.2 * d],
-                    vec![1.9 * d],
-                    vec![fx_sens * d],
-                ]
-            })
-            .collect();
-        let spec = SimmMvaSensitivitySpec {
-            times: vec![0.25, 0.50, 1.00],
-            risk_classes: simm_cfgs.clone(),
-            slice_sensitivities: slices,
-            ir_zero_to_par_jacobians: Some(vec![ir_jac.clone(); 3]),
-            risk_free_rate: 0.03,
-            cpty_hazard_rate: 0.02,
-            bank_hazard_rate: 0.01,
-            im_funding_spread: 0.009,
-        };
-        compute_simm_mva_from_sensitivities(&spec)
-            .expect("SIMM MVA")
-            .mva
-    };
-
-    let eval_simm_mva_dual2 = || -> Dual2<2> {
-        let ir_scale = Dual2::variable(1.25, 0);
-        let fx_sens = Dual2::variable(11.0, 1);
-        let slices = [0.25, 0.50, 1.00]
-            .iter()
-            .enumerate()
-            .map(|(i, _)| {
-                let d = 1.0 - 0.15 * i as f64;
-                [
-                    vec![
-                        ir_scale * (d * 4.0),
-                        ir_scale * (d * 7.0),
-                        ir_scale * (d * 10.0),
-                        ir_scale * (d * 12.0),
-                    ],
-                    vec![Dual2::from_value(1.5 * d)],
-                    vec![Dual2::from_value(0.6 * d)],
-                    vec![Dual2::from_value(3.2 * d)],
-                    vec![Dual2::from_value(1.9 * d)],
-                    vec![fx_sens * d],
-                ]
-            })
-            .collect();
-        let spec = SimmMvaSensitivitySpec {
-            times: vec![0.25, 0.50, 1.00],
-            risk_classes: simm_cfgs.clone(),
-            slice_sensitivities: slices,
-            ir_zero_to_par_jacobians: Some(vec![ir_jac.clone(); 3]),
-            risk_free_rate: Dual2::from_value(0.03),
-            cpty_hazard_rate: Dual2::from_value(0.02),
-            bank_hazard_rate: Dual2::from_value(0.01),
-            im_funding_spread: Dual2::from_value(0.009),
-        };
-        compute_simm_mva_from_sensitivities(&spec)
-            .expect("SIMM MVA Dual2")
-            .mva
+    let eval_simm_mva_dual2 = || {
+        let scale = Dual2::<2>::variable(1.25, 0);
+        simm_mva(
+            &simm_cfgs,
+            &ir_jac,
+            |d, weight| scale * (d * weight),
+            Dual2::variable(11., 1),
+        )
     };
 
     let h = 1e-4;
@@ -636,16 +625,7 @@ pub fn benchmark_fhs_ccp_margin_and_absde_simm_mva_parity_ordered(
     let picard = solve_picard_reference_bsde_xva(&absde_spec, 8, 1e-10).expect("Picard");
     let absde = solve_anticipated_bsde_xva(&absde_spec).expect("ABSDE");
     let ca_decomp = absde.cva_t0 - absde.dva_t0 + absde.fca_t0 - absde.fba_t0 + absde.mva_t0;
-    let fhs_model = FhsCcpMarginModel::new(
-        FhsCcpMarginConfig::default()
-            .with_filter(VolFilterSpec::default())
-            .with_quantile_method(QuantileMethod::HarrellDavis)
-            .with_measure(MarginMeasure::ExpectedShortfall)
-            .with_apc_tool(ApcTool::stressed_weight(0.25, stressed_ret.clone())),
-        live_ret.clone(),
-    )
-    .expect("FHS model");
-    let fhs_rep = fhs_model.evaluate(&[100.0, 60.0]).expect("FHS rep");
+    let fhs_rep = fhs_margin(&live_ret, &stressed_ret, [100., 60.]);
     let euler_sum: f64 = fhs_rep.euler_allocations.iter().sum();
     let fhs_d = eval_fhs_dual();
     let mva_d = eval_simm_mva_dual2();
@@ -658,17 +638,43 @@ pub fn benchmark_fhs_ccp_margin_and_absde_simm_mva_parity_ordered(
     let mva_fd_d00 =
         (eval_simm_mva(1.25 + h2, 11.0) - 2.0 * mva_0 + eval_simm_mva(1.25 - h2, 11.0)) / (h2 * h2);
 
+    let mva_fd_d11 =
+        (eval_simm_mva(1.25, 11. + h2) - 2. * mva_0 + eval_simm_mva(1.25, 11. - h2)) / (h2 * h2);
+    let mva_fd_d01 = (eval_simm_mva(1.25 + h2, 11. + h2)
+        - eval_simm_mva(1.25 + h2, 11. - h2)
+        - eval_simm_mva(1.25 - h2, 11. + h2)
+        + eval_simm_mva(1.25 - h2, 11. - h2))
+        / (4. * h2 * h2);
+    let components = |r: &ql_xva::AnticipatedBsdeXvaReport| {
+        [
+            r.cva_t0, r.dva_t0, r.fca_t0, r.fba_t0, r.fva_t0, r.mva_t0, r.ec_t0,
+        ]
+    };
     let errs = [
+        compare_slice(&components(&absde), &components(&picard)),
+        compare_slice(&absde.mean_ca_profile, &picard.mean_ca_profile),
+        compare_slice(&absde.mean_kva_profile, &picard.mean_kva_profile),
+        compare_slice(&absde.mean_ec_profile, &picard.mean_ec_profile),
         rel_diff(absde.ca_t0, picard.ca_t0),
         rel_diff(absde.kva_t0, picard.kva_t0),
         rel_diff(absde.total_xva_t0, picard.total_xva_t0),
         rel_diff(absde.ca_t0, ca_decomp),
         rel_diff(euler_sum, fhs_rep.apc_initial_margin),
+        rel_diff(fhs_d.val, fhs_rep.apc_initial_margin),
+        compare_slice(&fhs_rep.marginal_im, &fhs_d.d),
+        compare_slice(
+            &fhs_rep.euler_allocations,
+            &[100. * fhs_d.d[0], 60. * fhs_d.d[1]],
+        ),
+        rel_diff(mva_d.val, mva_0),
         rel_diff(fhs_d.d[0], fhs_fd0),
         rel_diff(fhs_d.d[1], fhs_fd1),
         rel_diff(mva_d.d1[0], mva_fd0),
         rel_diff(mva_d.d1[1], mva_fd1),
         rel_diff(mva_d.d2[0][0], mva_fd_d00),
+        rel_diff(mva_d.d2[0][1], mva_fd_d01),
+        rel_diff(mva_d.d2[1][0], mva_fd_d01),
+        rel_diff(mva_d.d2[1][1], mva_fd_d11),
     ];
     patch_row_parity(&mut row, checked_max_error(ID, errs.into_iter()));
     row
@@ -698,6 +704,82 @@ fn lift_joint_marginals<T: Real>(m: &JointSpxVixMarginals<f64>, tau: T) -> Joint
     }
 }
 
+fn rbergomi_strip<T: Real>(hurst: T, eta: T, cfg: &RbergomiTurboConfig) -> T {
+    let c = T::from_f64;
+    let params = TurboRoughBergomiParams {
+        xi0_curve: ForwardVarianceCurve::try_piecewise(vec![0.25, 0.5], vec![c(0.036), c(0.044)])
+            .expect("xi0 curve"),
+        eta,
+        rho: c(-0.75),
+        hurst,
+    };
+    let res = try_price_rbergomi_turbo_strip(
+        c(100.0),
+        &[c(95.0), c(100.0), c(105.0)],
+        c(0.5),
+        c(0.03),
+        c(0.01),
+        &params,
+        true,
+        cfg,
+    )
+    .expect("rBergomi strip");
+    res.prices.into_iter().fold(T::zero(), |a, b| a + b)
+}
+
+fn sigvol_strip<T: Real>(c0: T, c1: T) -> T {
+    let c = T::from_f64;
+    let pure = PureOuPolynomialVolModel {
+        coeffs: vec![c0, c1, c(0.02)],
+        lambda: c(2.0),
+        eta: c(0.45),
+        rho: c(-0.70),
+    };
+    let res = pure
+        .try_price_vix_strip_gauss_hermite(
+            c(0.25),
+            c(1.0 / 12.0),
+            &[c(0.18), c(0.22), c(0.26)],
+            c((-0.03 * 0.25_f64).exp()),
+            1.0,
+            1e-3,
+        )
+        .expect("SigVol GH VIX");
+    res.vix_future + res.call_prices.into_iter().fold(T::zero(), |a, b| a + b)
+}
+
+fn bridge_value<T: Real>(marginals: JointSpxVixMarginals<T>, epsilon: T) -> T {
+    solve_joint_spx_vix_schrodinger_bridge(&JointSpxVixBridgeSpec {
+        marginals,
+        prior: JointSpxVixPrior::LognormalTransition,
+        epsilon,
+        max_iterations: 150,
+        tolerance: 1e-11,
+    })
+    .expect("SPX-VIX bridge")
+    .objective_value
+}
+
+fn bass_marks<T: Real>(cfg: &BassCalibrationConfig, vol_a: T, vol_b: T) -> (T, T) {
+    let c = T::from_f64;
+    let slices = [
+        BassMarginalSlice::FlatVol {
+            expiry: c(0.25),
+            vol: vol_a,
+        },
+        BassMarginalSlice::FlatVol {
+            expiry: c(0.50),
+            vol: vol_b,
+        },
+    ];
+    let surf = BassLocalVolSurface::calibrate(c(100.), &slices, cfg).expect("Bass LV");
+    (
+        surf.local_vol(c(0.37), c(100.)).expect("local vol"),
+        surf.price_forward_start_call(0, 1, T::one())
+            .expect("fwd start"),
+    )
+}
+
 pub fn benchmark_rbergomi_sigvol_bass_and_spx_vix_mot_parity_ordered(
     scale: usize,
     reversed: bool,
@@ -722,128 +804,32 @@ pub fn benchmark_rbergomi_sigvol_bass_and_spx_vix_mot_parity_ordered(
         ad_mode: ControlVariateAdMode::DifferentiableAlpha,
         compute_implied_vols: false,
     };
-    let eval_rbergomi = |hurst: f64, eta: f64| -> f64 {
-        let curve = ForwardVarianceCurve::try_piecewise(vec![0.25, 0.5], vec![0.036, 0.044])
-            .expect("xi0 curve");
-        let params = TurboRoughBergomiParams {
-            xi0_curve: curve,
-            eta,
-            rho: -0.75,
-            hurst,
-        };
-        let res = try_price_rbergomi_turbo_strip(
-            100.0,
-            &[95.0, 100.0, 105.0],
-            0.5,
-            0.03,
-            0.01,
-            &params,
-            true,
+    let eval_rbergomi = |h: f64, e: f64| rbergomi_strip(h, e, &rb_cfg);
+    let eval_rbergomi_dual = || {
+        rbergomi_strip(
+            Dual::<2>::variable(0.10, 0),
+            Dual::variable(1.6, 1),
             &rb_cfg,
         )
-        .expect("rBergomi strip");
-        res.prices.iter().sum()
-    };
-    let eval_rbergomi_dual = || -> Dual<2> {
-        let c = Dual::from_value;
-        let curve = ForwardVarianceCurve::try_piecewise(vec![0.25, 0.5], vec![c(0.036), c(0.044)])
-            .expect("xi0 Dual curve");
-        let params = TurboRoughBergomiParams {
-            xi0_curve: curve,
-            eta: Dual::variable(1.6, 1),
-            rho: c(-0.75),
-            hurst: Dual::variable(0.10, 0),
-        };
-        let res = try_price_rbergomi_turbo_strip(
-            c(100.0),
-            &[c(95.0), c(100.0), c(105.0)],
-            c(0.5),
-            c(0.03),
-            c(0.01),
-            &params,
-            true,
-            &rb_cfg,
-        )
-        .expect("rBergomi Dual strip");
-        res.prices.into_iter().fold(Dual::zero(), |a, b| a + b)
     };
 
-    // 2. Signature-based stochastic vol (`PureOuPolynomialVolModel` + `SignatureVolModel`).
-    let eval_sigvol_gh = |c0: f64, c1: f64| -> f64 {
-        let pure = PureOuPolynomialVolModel {
-            coeffs: vec![c0, c1, 0.02],
-            lambda: 2.0,
-            eta: 0.45,
-            rho: -0.70,
-        };
-        let res = pure
-            .try_price_vix_strip_gauss_hermite(
-                0.25,
-                1.0 / 12.0,
-                &[0.18, 0.22, 0.26],
-                (-0.03 * 0.25_f64).exp(),
-                1.0,
-                1e-3,
-            )
-            .expect("SigVol GH VIX");
-        res.vix_future + res.call_prices.iter().sum::<f64>()
-    };
-    let eval_sigvol_gh_dual = || -> Dual<2> {
-        let c = Dual::from_value;
-        let pure = PureOuPolynomialVolModel {
-            coeffs: vec![Dual::variable(0.18, 0), Dual::variable(0.14, 1), c(0.02)],
-            lambda: c(2.0),
-            eta: c(0.45),
-            rho: c(-0.70),
-        };
-        let res = pure
-            .try_price_vix_strip_gauss_hermite(
-                c(0.25),
-                c(1.0 / 12.0),
-                &[c(0.18), c(0.22), c(0.26)],
-                c((-0.03 * 0.25_f64).exp()),
-                1.0,
-                1e-3,
-            )
-            .expect("SigVol GH Dual");
-        res.vix_future + res.call_prices.into_iter().fold(Dual::zero(), |a, b| a + b)
-    };
+    // 2. Signature-based stochastic vol with Gauss-Hermite integration.
+    let eval_sigvol_gh = sigvol_strip::<f64>;
+    let eval_sigvol_gh_dual =
+        || sigvol_strip(Dual::<2>::variable(0.18, 0), Dual::variable(0.14, 1));
 
     // 3. Bass Local Vol surface calibration + forward-start pricing + Dual<2> AD.
     let bass_cfg = BassCalibrationConfig::default();
-    let eval_bass = |sig0: f64, sig1: f64| -> f64 {
-        let slices = [
-            BassMarginalSlice::FlatVol {
-                expiry: 0.25,
-                vol: sig0,
-            },
-            BassMarginalSlice::FlatVol {
-                expiry: 0.50,
-                vol: sig1,
-            },
-        ];
-        let surf = BassLocalVolSurface::calibrate(100.0, &slices, &bass_cfg).expect("Bass LV");
-        surf.local_vol(0.37, 100.0).expect("local vol")
-            + surf.price_forward_start_call(0, 1, 1.0).expect("fwd start")
+    let eval_bass = |s0: f64, s1: f64| {
+        let (lv, call) = bass_marks(&bass_cfg, s0, s1);
+        lv + call
     };
-    let eval_bass_dual = || -> Dual<2> {
-        let slices = [
-            BassMarginalSlice::FlatVol {
-                expiry: Dual::from_value(0.25),
-                vol: Dual::variable(0.24, 0),
-            },
-            BassMarginalSlice::FlatVol {
-                expiry: Dual::from_value(0.50),
-                vol: Dual::variable(0.24, 1),
-            },
-        ];
-        let surf = BassLocalVolSurface::calibrate(Dual::from_value(100.0), &slices, &bass_cfg)
-            .expect("Bass LV Dual");
-        surf.local_vol(Dual::from_value(0.37), Dual::from_value(100.0))
-            .expect("local vol Dual")
-            + surf
-                .price_forward_start_call(0, 1, Dual::from_value(1.0))
-                .expect("fwd start Dual")
+    let eval_bass_dual = || {
+        bass_marks(
+            &bass_cfg,
+            Dual::<2>::variable(0.24, 0),
+            Dual::variable(0.24, 1),
+        )
     };
 
     // 4. Joint SPX-VIX Schrödinger bridge + IFT AD wrt `epsilon`.
@@ -860,27 +846,12 @@ pub fn benchmark_rbergomi_sigvol_bass_and_spx_vix_mot_parity_ordered(
         spx_t2_z_max: 4.2,
     })
     .expect("two-regime SPX-VIX marginals");
-    let eval_spx_vix = |eps: f64| -> f64 {
-        let rep = solve_joint_spx_vix_schrodinger_bridge(&JointSpxVixBridgeSpec {
-            marginals: joint_marg.clone(),
-            prior: JointSpxVixPrior::LognormalTransition,
-            epsilon: eps,
-            max_iterations: 150,
-            tolerance: 1e-11,
-        })
-        .expect("SPX-VIX bridge");
-        rep.objective_value
-    };
-    let eval_spx_vix_dual = || -> Dual<1> {
-        let rep = solve_joint_spx_vix_schrodinger_bridge(&JointSpxVixBridgeSpec {
-            marginals: lift_joint_marginals(&joint_marg, Dual::from_value(joint_marg.tau)),
-            prior: JointSpxVixPrior::LognormalTransition,
-            epsilon: Dual::variable(1.0, 0),
-            max_iterations: 150,
-            tolerance: 1e-11,
-        })
-        .expect("SPX-VIX bridge Dual");
-        rep.objective_value
+    let eval_spx_vix = |eps| bridge_value(joint_marg.clone(), eps);
+    let eval_spx_vix_dual = || {
+        bridge_value(
+            lift_joint_marginals(&joint_marg, Dual::from_value(joint_marg.tau)),
+            Dual::<1>::variable(1., 0),
+        )
     };
 
     let h = 1e-5;
@@ -907,7 +878,8 @@ pub fn benchmark_rbergomi_sigvol_bass_and_spx_vix_mot_parity_ordered(
             let fft = try_volterra_far_field_fft_convolve(0.10, &shocks).expect("FFT");
             let rb = eval_rbergomi_dual();
             let sv = eval_sigvol_gh_dual();
-            let bl = eval_bass_dual();
+            let (lv, call) = eval_bass_dual();
+            let bl = lv + call;
             let mot = eval_spx_vix_dual();
             black_box(
                 fft.iter().sum::<f64>()
@@ -925,13 +897,11 @@ pub fn benchmark_rbergomi_sigvol_bass_and_spx_vix_mot_parity_ordered(
     // Independent mathematical & multi-period MOT parity checks.
     let direct = try_volterra_far_field_direct_convolve(0.10, &shocks).expect("direct");
     let fft = try_volterra_far_field_fft_convolve(0.10, &shocks).expect("FFT");
-    let volt_err = checked_max_error(
-        "volterra_fft",
-        direct.iter().zip(&fft).map(|(a, b)| (a - b).abs()),
-    );
+    let volt_err = max_abs_diff("volterra_fft", &direct, &fft);
     let rb = eval_rbergomi_dual();
     let sv = eval_sigvol_gh_dual();
-    let bl = eval_bass_dual();
+    let (lv, call) = eval_bass_dual();
+    let bl = lv + call;
     let mot = eval_spx_vix_dual();
 
     // Exercise SignaturePathBank + SignatureVolModel SPX & VIX strip evaluation too.
@@ -968,6 +938,9 @@ pub fn benchmark_rbergomi_sigvol_bass_and_spx_vix_mot_parity_ordered(
 
     // Check Bass flat-vol recovery vs Black-76 and 2-period MOT LP certification.
     let bs_fs = black76_undiscounted(1.0, 1.0, 0.24, 0.25, true);
+    // sigma_fwd^2 = 2 sigma_b^2 - sigma_a^2. The normalized ATM
+    // Black call has forward vega sqrt(dt) phi(sigma_fwd sqrt(dt) / 2).
+    let vega = 0.5 * (0.24_f64 * 0.5 / 2.).norm_pdf();
     let bass_fs_err = ((bl.val - 0.24) - bs_fs).abs();
     let m1 = DiscreteMarginal {
         support: vec![90.0, 100.0, 110.0],
@@ -999,6 +972,19 @@ pub fn benchmark_rbergomi_sigvol_bass_and_spx_vix_mot_parity_ordered(
     let errs = [
         volt_err,
         bass_fs_err,
+        // Exact extrema of (S2/S1 - 1)+ by enumerating the 9-column bases
+        // of the 3x5 transport constraints (marginals and row means).
+        (lp.exact_lower_bound - 193. / 6600.).abs(),
+        (lp.exact_upper_bound - 481. / 8250.).abs(),
+        // Zero extra payoff makes the objective epsilon * min(KL).
+        rel_diff(mot.val, mot.d[0]),
+        (lv.val - 0.24).abs(),
+        (call.val - bs_fs).abs(),
+        compare_slice(&lv.d, &[-1., 2.]),
+        compare_slice(&call.d, &[-vega, 2. * vega]),
+        rel_diff(rb.val, eval_rbergomi(0.10, 1.6)),
+        rel_diff(sv.val, eval_sigvol_gh(0.18, 0.14)),
+        rel_diff(mot.val, eval_spx_vix(1.0)),
         rel_diff(rb.d[0], central_fd(|hh| eval_rbergomi(hh, 1.6), 0.10, h)),
         rel_diff(rb.d[1], central_fd(|ee| eval_rbergomi(0.10, ee), 1.6, h)),
         rel_diff(sv.d[0], central_fd(|c0| eval_sigvol_gh(c0, 0.14), 0.18, h)),
@@ -1029,39 +1015,33 @@ pub fn benchmark_hawkes_sv_cheyette_spike_hike_and_factor_levy_parity_ordered(
     }
 
     // 1. Self-exciting Hawkes + macro dynamic contagion expected tranche losses.
+    fn hawkes<T: Real>(initial_intensity: T, self_excitation: T) -> HawkesContagionParams<T> {
+        let c = T::from_f64;
+        HawkesContagionParams {
+            initial_intensity,
+            mean_reversion: c(1.4),
+            baseline: PiecewiseBaselineIntensity::constant(c(1.2)),
+            self_excitation,
+            loss_distribution: HawkesJumpDistribution::Exponential { mean: c(0.012) },
+            ext_arrival_rate: c(0.25),
+            ext_excitation: c(0.30),
+            ext_shock_distribution: HawkesJumpDistribution::Fixed { loss: c(1.0) },
+        }
+    }
     let hawkes_cfg = HawkesFourierConfig::default();
+    let tranches = [(0.0, 0.03), (0.03, 0.07)];
     let eval_hawkes = |lam0: f64, delta_self: f64| -> f64 {
-        let p = HawkesContagionParams {
-            initial_intensity: lam0,
-            mean_reversion: 1.4,
-            baseline: PiecewiseBaselineIntensity::constant(1.2),
-            self_excitation: delta_self,
-            loss_distribution: HawkesJumpDistribution::Exponential { mean: 0.012 },
-            ext_arrival_rate: 0.25,
-            ext_excitation: 0.30,
-            ext_shock_distribution: HawkesJumpDistribution::Fixed { loss: 1.0 },
-        };
-        hawkes_expected_tranche_losses_batch(&p, 3.0, &[(0.0, 0.03), (0.03, 0.07)], hawkes_cfg)
+        hawkes_expected_tranche_losses_batch(&hawkes(lam0, delta_self), 3.0, &tranches, hawkes_cfg)
             .expect("Hawkes tranches")
             .into_iter()
             .sum()
     };
     let eval_hawkes_dual = || -> Dual<2> {
         let c = Dual::from_value;
-        let p = HawkesContagionParams {
-            initial_intensity: Dual::variable(1.5, 0),
-            mean_reversion: c(1.4),
-            baseline: PiecewiseBaselineIntensity::constant(c(1.2)),
-            self_excitation: Dual::variable(0.45, 1),
-            loss_distribution: HawkesJumpDistribution::Exponential { mean: c(0.012) },
-            ext_arrival_rate: c(0.25),
-            ext_excitation: c(0.30),
-            ext_shock_distribution: HawkesJumpDistribution::Fixed { loss: c(1.0) },
-        };
         hawkes_expected_tranche_losses_batch(
-            &p,
+            &hawkes(Dual::variable(1.5, 0), Dual::variable(0.45, 1)),
             3.0,
-            &[(c(0.0), c(0.03)), (c(0.03), c(0.07))],
+            &tranches.map(|(a, d)| (c(a), c(d))),
             hawkes_cfg,
         )
         .expect("Hawkes Dual tranches")
@@ -1073,19 +1053,25 @@ pub fn benchmark_hawkes_sv_cheyette_spike_hike_and_factor_levy_parity_ordered(
     let ref_date = Date::from_ymd(2025, 1, 2).expect("date");
     let flat_f64 = FlatForwardCurve::new(ref_date, 0.035);
     let swap_times: Vec<f64> = (0..=4).map(|i| 1.0 + i as f64).collect();
-    let eval_cheyette = |sig_r: f64, eps_v: f64| -> f64 {
+    let strikes = [0.030, 0.035, 0.040];
+    let cheyette_strip = |sig_r, eps_v, payer| {
         let mdl = SvCheyetteModel::new_constant(0.04, sig_r, 15.0, 1.2, eps_v, -0.45, 10.0);
-        let (_, payers) = price_sv_cheyette_european_swaption_strip(
+        price_sv_cheyette_european_swaption_strip(
             &mdl,
             &flat_f64,
             1_000.0,
             1.0,
             &swap_times,
-            &[0.030, 0.035, 0.040],
-            true,
+            &strikes,
+            payer,
         )
-        .expect("SV-Cheyette strip");
-        payers.into_iter().sum()
+        .expect("SV-Cheyette strip")
+    };
+    let eval_cheyette = |sig_r, eps_v| {
+        cheyette_strip(sig_r, eps_v, true)
+            .1
+            .into_iter()
+            .sum::<f64>()
     };
     let eval_cheyette_dual = || -> Dual<2> {
         let c = Dual::from_value;
@@ -1105,7 +1091,7 @@ pub fn benchmark_hawkes_sv_cheyette_spike_hike_and_factor_levy_parity_ordered(
             c(1_000.0),
             1.0,
             &swap_times,
-            &[c(0.030), c(0.035), c(0.040)],
+            &strikes.map(c),
             true,
         )
         .expect("SV-Cheyette Dual strip");
@@ -1114,25 +1100,32 @@ pub fn benchmark_hawkes_sv_cheyette_spike_hike_and_factor_levy_parity_ordered(
 
     // 3. Multi-meeting RFR Spike-Hike compounded caplet strip (Mixture vs Fourier + AD).
     let sh_strikes = [0.030, 0.035, 0.040, 0.045];
-    let eval_spike_mix = |sigma: f64| -> f64 {
+    fn spike_model<T: Real>(sigma: T) -> SpikeHikeModel<T> {
+        let c = T::from_f64;
         let meetings = vec![
-            MeetingJump::new(0.15, vec![(0.35, 0.0), (0.65, 0.0025)]).expect("meeting 1"),
-            MeetingJump::new(0.40, vec![(0.55, 0.0), (0.45, 0.0025)]).expect("meeting 2"),
+            MeetingJump::new(0.15, vec![(c(0.35), c(0.0)), (c(0.65), c(0.0025))])
+                .expect("meeting 1"),
+            MeetingJump::new(0.40, vec![(c(0.55), c(0.0)), (c(0.45), c(0.0025))])
+                .expect("meeting 2"),
         ];
-        let mdl =
-            SpikeHikeModel::new(0.25, sigma, 0.035, meetings, vec![], None).expect("SpikeHike");
-        mdl.price_compounded_caplet_strip_fitted(&flat_f64, 0.50, 0.75, &sh_strikes, 10_000.0, true)
+        SpikeHikeModel::new(c(0.25), sigma, c(0.035), meetings, vec![], None).expect("SpikeHike")
+    }
+    let eval_spike_mix = |sigma: f64| -> f64 {
+        spike_model(sigma)
+            .price_compounded_caplet_strip_fitted(
+                &flat_f64,
+                0.50,
+                0.75,
+                &sh_strikes,
+                10_000.0,
+                true,
+            )
             .expect("SpikeHike mix")
             .into_iter()
             .sum()
     };
     let eval_spike_fourier = |sigma: f64| -> f64 {
-        let meetings = vec![
-            MeetingJump::new(0.15, vec![(0.35, 0.0), (0.65, 0.0025)]).expect("meeting 1"),
-            MeetingJump::new(0.40, vec![(0.55, 0.0), (0.45, 0.0025)]).expect("meeting 2"),
-        ];
-        let mdl =
-            SpikeHikeModel::new(0.25, sigma, 0.035, meetings, vec![], None).expect("SpikeHike");
+        let mdl = spike_model(sigma);
         sh_strikes
             .iter()
             .map(|&k| {
@@ -1144,21 +1137,7 @@ pub fn benchmark_hawkes_sv_cheyette_spike_hike_and_factor_levy_parity_ordered(
     let eval_spike_dual = || -> Dual<1> {
         let c = Dual::from_value;
         let flat_d = FlatForwardCurve::new(ref_date, c(0.035));
-        let meetings = vec![
-            MeetingJump::new(0.15, vec![(c(0.35), c(0.0)), (c(0.65), c(0.0025))])
-                .expect("meeting 1"),
-            MeetingJump::new(0.40, vec![(c(0.55), c(0.0)), (c(0.45), c(0.0025))])
-                .expect("meeting 2"),
-        ];
-        let mdl = SpikeHikeModel::new(
-            c(0.25),
-            Dual::variable(0.011, 0),
-            c(0.035),
-            meetings,
-            vec![],
-            None,
-        )
-        .expect("SpikeHike Dual");
+        let mdl = spike_model(Dual::variable(0.011, 0));
         mdl.price_compounded_caplet_strip_fitted(
             &flat_d,
             0.50,
@@ -1215,14 +1194,19 @@ pub fn benchmark_hawkes_sv_cheyette_spike_hike_and_factor_levy_parity_ordered(
         dx: None,
         ..HurdZhouFftConfig::default()
     };
-    let spread_spots: Vec<(f64, f64)> = (0..(4 + 2 * scale.min(3)))
-        .map(|i| {
-            (
-                15.0 * (center_x[0] + (i as f64 - 2.0) * dx_fft).exp(),
-                100.0,
-            )
+    let spreads: Vec<_> = (0..(4 + 2 * scale.min(3)))
+        .map(|i| SpreadOptionSpec {
+            spot1: 15.0 * (center_x[0] + (i as f64 - 2.0) * dx_fft).exp(),
+            spot2: 100.0,
+            weight1: 1.0,
+            weight2: 1.0,
+            strike: 15.0,
+            expiry: 0.75,
+            option_type: OptionType::Call,
         })
         .collect();
+    let quadrature =
+        |spec: &SpreadOptionSpec| price_spread_hurd_zhou(&levy_2d, spec, &quad_cfg).expect("HZ GL");
 
     let h = 1e-5;
     let h_sig = 1e-6;
@@ -1239,26 +1223,7 @@ pub fn benchmark_hawkes_sv_cheyette_spike_hike_and_factor_levy_parity_ordered(
             let ch_d1 = 1e-2 * central_fd(|e| eval_cheyette(0.0085, e), 0.55, h);
             let sh_val = 1e-2 * eval_spike_fourier(0.011);
             let sh_d0 = 1e-4 * central_fd(eval_spike_mix, 0.011, h_sig);
-            let hz_sum: f64 = 1e-2
-                * spread_spots
-                    .iter()
-                    .map(|&(s1, s2)| {
-                        price_spread_hurd_zhou(
-                            &levy_2d,
-                            &SpreadOptionSpec {
-                                spot1: s1,
-                                spot2: s2,
-                                weight1: 1.0,
-                                weight2: 1.0,
-                                strike: 15.0,
-                                expiry: 0.75,
-                                option_type: OptionType::Call,
-                            },
-                            &quad_cfg,
-                        )
-                        .expect("HZ GL")
-                    })
-                    .sum::<f64>();
+            let hz_sum: f64 = 1e-2 * spreads.iter().map(quadrature).sum::<f64>();
             black_box(hk_d0 + hk_d1 + ch_d0 + ch_d1 + sh_val + sh_d0 + hz_sum)
         },
         || {
@@ -1267,22 +1232,11 @@ pub fn benchmark_hawkes_sv_cheyette_spike_hike_and_factor_levy_parity_ordered(
             let sh = eval_spike_dual();
             let grid = price_spread_hurd_zhou_fft_grid(&levy_2d, 0.75, &fft_cfg).expect("HZ FFT");
             let hz_sum: f64 = 1e-2
-                * spread_spots
+                * spreads
                     .iter()
-                    .map(|&(s1, s2)| {
-                        grid.price_spread(
-                            &SpreadOptionSpec {
-                                spot1: s1,
-                                spot2: s2,
-                                weight1: 1.0,
-                                weight2: 1.0,
-                                strike: 15.0,
-                                expiry: 0.75,
-                                option_type: OptionType::Call,
-                            },
-                            GridInterpolation::Bicubic,
-                        )
-                        .expect("HZ FFT interp")
+                    .map(|spec| {
+                        grid.price_spread(spec, GridInterpolation::Bicubic)
+                            .expect("HZ FFT interp")
                     })
                     .sum::<f64>();
             black_box(
@@ -1304,50 +1258,23 @@ pub fn benchmark_hawkes_sv_cheyette_spike_hike_and_factor_levy_parity_ordered(
     let sh_fourier = eval_spike_fourier(0.011);
 
     // Check Hawkes analytical moments and SV-Cheyette put-call parity + CMS evaluation.
-    let hk_f64 = HawkesContagionParams {
-        initial_intensity: 1.5,
-        mean_reversion: 1.4,
-        baseline: PiecewiseBaselineIntensity::constant(1.2),
-        self_excitation: 0.45,
-        loss_distribution: HawkesJumpDistribution::Exponential { mean: 0.012 },
-        ext_arrival_rate: 0.25,
-        ext_excitation: 0.30,
-        ext_shock_distribution: HawkesJumpDistribution::Fixed { loss: 1.0 },
-    };
-    let mom = hawkes_analytical_moments(&hk_f64, 3.0).expect("Hawkes moments");
-    assert!(mom.expected_cumulative_loss > 0.0 && mom.variance_cumulative_loss > 0.0);
+    let mom = hawkes_analytical_moments(&hawkes(1.5, 0.45), 3.0).expect("Hawkes moments");
+    assert!(mom.expected_cumulative_loss.is_finite() && mom.expected_cumulative_loss > 0.0);
+    assert!(mom.variance_cumulative_loss.is_finite() && mom.variance_cumulative_loss > 0.0);
 
-    let mdl_ch = SvCheyetteModel::new_constant(0.04, 0.0085, 15.0, 1.2, 0.55, -0.45, 10.0);
-    let proj = project_sv_cheyette_swaption(&mdl_ch, &flat_f64, 1.0, &swap_times).expect("proj");
-    let (_, receivers) = price_sv_cheyette_european_swaption_strip(
-        &mdl_ch,
-        &flat_f64,
-        1_000.0,
-        1.0,
-        &swap_times,
-        &[0.030, 0.035, 0.040],
-        false,
-    )
-    .expect("SV-Cheyette receivers");
-    let (_, payers) = price_sv_cheyette_european_swaption_strip(
-        &mdl_ch,
-        &flat_f64,
-        1_000.0,
-        1.0,
-        &swap_times,
-        &[0.030, 0.035, 0.040],
-        true,
-    )
-    .expect("SV-Cheyette payers");
-    let pcp_err = [0.030, 0.035, 0.040]
-        .iter()
-        .enumerate()
-        .map(|(i, &k)| {
+    let (_, receivers) = cheyette_strip(0.0085, 0.55, false);
+    let (proj, payers) = cheyette_strip(0.0085, 0.55, true);
+    assert_eq!(payers.len(), strikes.len());
+    assert_eq!(receivers.len(), strikes.len());
+    let pcp_err = checked_max_error(
+        ID,
+        strikes.iter().enumerate().map(|(i, &k)| {
             ((payers[i] - receivers[i]) - 1_000.0 * proj.annuity * (proj.forward_swap_rate - k))
                 .abs()
                 / 1_000.0
-        })
-        .fold(0.0_f64, f64::max);
+        }),
+    );
+    let mdl_ch = SvCheyetteModel::new_constant(0.04, 0.0085, 15.0, 1.2, 0.55, -0.45, 10.0);
     let cms_rep = price_sv_cheyette_cms_and_spread(
         &mdl_ch,
         &flat_f64,
@@ -1360,34 +1287,30 @@ pub fn benchmark_hawkes_sv_cheyette_spike_hike_and_factor_levy_parity_ordered(
         },
     )
     .expect("SV-Cheyette CMS");
-    assert!(cms_rep.cms_coupon_pv.is_finite() && cms_rep.option_pv > 0.0);
+    assert!(
+        cms_rep.cms_coupon_pv.is_finite()
+            && cms_rep.option_pv.is_finite()
+            && cms_rep.option_pv > 0.0
+    );
 
     let grid = price_spread_hurd_zhou_fft_grid(&levy_2d, 0.75, &fft_cfg).expect("HZ FFT");
-    let hz_err = spread_spots
-        .iter()
-        .map(|&(s1, s2)| {
-            let sp = SpreadOptionSpec {
-                spot1: s1,
-                spot2: s2,
-                weight1: 1.0,
-                weight2: 1.0,
-                strike: 15.0,
-                expiry: 0.75,
-                option_type: OptionType::Call,
-            };
-            let q = price_spread_hurd_zhou(&levy_2d, &sp, &quad_cfg).expect("HZ GL");
-            let f = grid
-                .price_spread(&sp, GridInterpolation::Bicubic)
+    let hz_err = checked_max_error(
+        ID,
+        spreads.iter().map(|spec| {
+            let fft = grid
+                .price_spread(spec, GridInterpolation::Bicubic)
                 .expect("HZ FFT");
-            rel_diff(q, f)
-        })
-        .fold(0.0_f64, f64::max);
+            rel_diff(quadrature(spec), fft)
+        }),
+    );
     let exch =
         price_exchange_levy_margrabe(&levy_2d, 105.0, 100.0, 1.0, 1.0, 0.75, OptionType::Call)
             .expect("Margrabe exchange");
     assert!(exch.is_finite() && exch > 0.0);
 
     let errs = [
+        rel_diff(hk.val, eval_hawkes(1.5, 0.45)),
+        rel_diff(ch.val, payers.iter().sum()),
         rel_diff(hk.d[0], central_fd(|l| eval_hawkes(l, 0.45), 1.5, h)),
         rel_diff(hk.d[1], central_fd(|d| eval_hawkes(1.5, d), 0.45, h)),
         rel_diff(
@@ -1407,6 +1330,116 @@ pub fn benchmark_hawkes_sv_cheyette_spike_hike_and_factor_levy_parity_ordered(
 // ============================================================================
 // 8-Lane SIMD LSMC/Autocall, MLMC Greeks, Sig-Hedging & Queue LOB
 // ============================================================================
+
+fn mlmc_call<T: Real>(spot: T, vol: T, allocation: &MlmcFixedAllocation) -> T {
+    let c = T::from_f64;
+    let sp = GbmBasketMlmcSpec::single_asset(
+        spot,
+        vol,
+        c(0.01),
+        c(0.04),
+        c(0.5),
+        4,
+        GbmScheme::AntitheticMilstein,
+    );
+    try_price_gbm_mlmc_real(
+        &sp,
+        &MlmcPayoff::EuropeanCall { strike: c(100.) },
+        MlmcDiscontinuousMethod::PathwiseAndFirstStepLrm,
+        allocation,
+    )
+    .expect("MLMC")
+}
+
+fn eval_sig_ift<T: Real>(spot: T, cost: T) -> T {
+    let c = T::from_f64;
+    let spec = SignatureHedgingIftSpec {
+        spot,
+        vol: c(0.22),
+        rate: c(0.02),
+        dividend: c(0.0),
+        maturity: c(0.25),
+        strike: c(100.0),
+        proportional_cost: cost,
+        quadratic_impact: c(0.01),
+        risk_aversion: c(0.35),
+        payoff_kind: IftPayoffKind::EuropeanCall,
+        risk_kind: IftRiskKind::Entropic,
+        cost_basis: ProportionalCostBasis::Notional,
+        terminal_liquidation: true,
+        smoothing_eps: 0.02,
+        payoff_smoothing_eps: 0.25,
+        basis: SignatureHedgingBasis::TruncatedSignature,
+        truncation_level: 2,
+        policy_mode: SignaturePolicyMode::SharedWeights,
+        recurrent_inertia: 0.0,
+        baseline_mode: IndifferenceBaselineMode::ZeroHedge,
+        ridge_lambda: 1e-4,
+        grad_tol: 1e-10,
+        max_newton_iters: 40,
+        svd_rel_tol: 1e-12,
+        n_steps: 4,
+        n_paths: 96,
+        antithetic: true,
+        seed: 140_504,
+    };
+    try_solve_signature_hedging_ift(&spec)
+        .expect("signature IFT")
+        .indifference_price
+}
+
+fn queue_model<T: Real>(bid_arrival: T, ask_market: T) -> QueueReactiveModelI<T> {
+    let c = T::from_f64;
+    QueueReactiveModelI::constant_rates(
+        6,
+        QueueLevelIntensities::new(bid_arrival, c(0.9), c(1.1)),
+        QueueLevelIntensities::new(c(1.2), c(0.8), ask_market),
+    )
+    .expect("LOB model")
+}
+
+fn lob_marks<T: Real>(bid_arrival: T, ask_market: T) -> [T; 2] {
+    let model = queue_model(bid_arrival, ask_market);
+    let mv = try_mid_price_move_analytics_model_i(&model).expect("LOB move");
+    [
+        mv.up_move_probability(3, 3).expect("u(3,3)"),
+        mv.expected_time_to_move(3, 3).expect("t(3,3)"),
+    ]
+}
+
+fn compare_market_greeks(a: &SimdMultiAssetGreeks, b: &SimdMultiAssetGreeks) -> f64 {
+    let mut errors = vec![
+        compare_slice(&a.deltas, &b.deltas),
+        compare_slice(&a.total_vegas, &b.total_vegas),
+        compare_slice(&a.bucketed_rhos, &b.bucketed_rhos),
+        rel_diff(a.total_rho, b.total_rho),
+        compare_slice(&a.dividend_sensitivities, &b.dividend_sensitivities),
+        compare_slice(&a.cegas, &b.cegas),
+    ];
+    for g in [a, b] {
+        assert_eq!(g.deltas.len(), 3);
+        assert_eq!(g.dividend_sensitivities.len(), 3);
+        assert_eq!(g.bucketed_rhos.len(), 4);
+        assert_eq!(g.bucketed_vegas.len(), 4);
+        assert!(g.bucketed_vegas.iter().all(|v| v.len() == 3));
+        assert_eq!(g.total_vegas.len(), 3);
+        errors.push(rel_diff(g.total_rho, g.bucketed_rhos.iter().sum()));
+        for (i, total) in g.total_vegas.iter().enumerate() {
+            errors.push(rel_diff(
+                *total,
+                g.bucketed_vegas.iter().map(|row| row[i]).sum(),
+            ));
+        }
+        let &[xy, xz, yz] = g.cegas.as_slice() else {
+            panic!("three asset pairs")
+        };
+        assert_eq!(g.cega_matrix, [[0., xy, xz], [xy, 0., yz], [xz, yz, 0.]]);
+    }
+    for (u, v) in a.bucketed_vegas.iter().zip(&b.bucketed_vegas) {
+        errors.push(compare_slice(u, v));
+    }
+    checked_max_error("market greeks", errors.into_iter())
+}
 
 pub fn benchmark_simd_lsmc_mlmc_sig_hedging_and_queue_lob_parity_ordered(
     scale: usize,
@@ -1476,141 +1509,20 @@ pub fn benchmark_simd_lsmc_mlmc_sig_hedging_and_queue_lob_parity_ordered(
         samples_per_level: vec![64, 32, 16],
         seed: 140_503,
     };
-    let eval_mlmc = |spot: f64, vol: f64| -> f64 {
-        let sp = GbmBasketMlmcSpec::single_asset(
-            spot,
-            vol,
-            0.01,
-            0.04,
-            0.5,
-            4,
-            GbmScheme::AntitheticMilstein,
-        );
-        try_price_gbm_mlmc_real(
-            &sp,
-            &MlmcPayoff::EuropeanCall { strike: 100.0 },
-            MlmcDiscontinuousMethod::PathwiseAndFirstStepLrm,
-            &mlmc_alloc,
-        )
-        .expect("MLMC f64")
-    };
-    let eval_mlmc_dual = || -> Dual<2> {
-        let c = Dual::from_value;
-        let sp = GbmBasketMlmcSpec::single_asset(
-            Dual::variable(100.0, 0),
+    let eval_mlmc = |s: f64, v: f64| mlmc_call(s, v, &mlmc_alloc);
+    let eval_mlmc_dual = || {
+        mlmc_call(
+            Dual::<2>::variable(100., 0),
             Dual::variable(0.24, 1),
-            c(0.01),
-            c(0.04),
-            c(0.5),
-            4,
-            GbmScheme::AntitheticMilstein,
-        );
-        try_price_gbm_mlmc_real(
-            &sp,
-            &MlmcPayoff::EuropeanCall { strike: c(100.0) },
-            MlmcDiscontinuousMethod::PathwiseAndFirstStepLrm,
             &mlmc_alloc,
         )
-        .expect("MLMC Dual")
     };
-
-    // 3. Convex path-signature hedging optimality-Hessian IFT (`Dual`) vs FD.
-    let build_sig_ift = |spot: f64, cost: f64| SignatureHedgingIftSpec {
-        spot,
-        vol: 0.22,
-        rate: 0.02,
-        dividend: 0.0,
-        maturity: 0.25,
-        strike: 100.0,
-        proportional_cost: cost,
-        quadratic_impact: 0.01,
-        risk_aversion: 0.35,
-        payoff_kind: IftPayoffKind::EuropeanCall,
-        risk_kind: IftRiskKind::Entropic,
-        cost_basis: ProportionalCostBasis::Notional,
-        terminal_liquidation: true,
-        smoothing_eps: 0.02,
-        payoff_smoothing_eps: 0.25,
-        basis: SignatureHedgingBasis::TruncatedSignature,
-        truncation_level: 2,
-        policy_mode: SignaturePolicyMode::SharedWeights,
-        recurrent_inertia: 0.0,
-        baseline_mode: IndifferenceBaselineMode::ZeroHedge,
-        ridge_lambda: 1e-4,
-        grad_tol: 1e-10,
-        max_newton_iters: 40,
-        svd_rel_tol: 1e-12,
-        n_steps: 4,
-        n_paths: 96,
-        antithetic: true,
-        seed: 140_504,
+    let eval_sig_ift_dual = || eval_sig_ift(Dual::<2>::variable(100., 0), Dual::variable(0.005, 1));
+    let eval_lob = |l: f64, m: f64| {
+        let [up, time] = lob_marks(l, m);
+        up + time
     };
-    let eval_sig_ift = |spot: f64, cost: f64| -> f64 {
-        try_solve_signature_hedging_ift(&build_sig_ift(spot, cost))
-            .expect("sig hedging IFT f64")
-            .indifference_price
-    };
-    let eval_sig_ift_dual = || -> Dual<2> {
-        let c = Dual::from_value;
-        let spec = SignatureHedgingIftSpec {
-            spot: Dual::variable(100.0, 0),
-            vol: c(0.22),
-            rate: c(0.02),
-            dividend: c(0.0),
-            maturity: c(0.25),
-            strike: c(100.0),
-            proportional_cost: Dual::variable(0.005, 1),
-            quadratic_impact: c(0.01),
-            risk_aversion: c(0.35),
-            payoff_kind: IftPayoffKind::EuropeanCall,
-            risk_kind: IftRiskKind::Entropic,
-            cost_basis: ProportionalCostBasis::Notional,
-            terminal_liquidation: true,
-            smoothing_eps: 0.02,
-            payoff_smoothing_eps: 0.25,
-            basis: SignatureHedgingBasis::TruncatedSignature,
-            truncation_level: 2,
-            policy_mode: SignaturePolicyMode::SharedWeights,
-            recurrent_inertia: 0.0,
-            baseline_mode: IndifferenceBaselineMode::ZeroHedge,
-            ridge_lambda: 1e-4,
-            grad_tol: 1e-10,
-            max_newton_iters: 40,
-            svd_rel_tol: 1e-12,
-            n_steps: 4,
-            n_paths: 96,
-            antithetic: true,
-            seed: 140_504,
-        };
-        try_solve_signature_hedging_ift(&spec)
-            .expect("sig hedging IFT Dual")
-            .indifference_price
-    };
-
-    // 4. Queue-reactive LOB CTMC mid-price move & stationary distribution (`Dual` banded-LU IFT vs FD).
-    let eval_lob = |lam_b: f64, mo_a: f64| -> f64 {
-        let model = QueueReactiveModelI::constant_rates(
-            6,
-            QueueLevelIntensities::new(lam_b, 0.9, 1.1),
-            QueueLevelIntensities::new(1.2, 0.8, mo_a),
-        )
-        .expect("LOB model");
-        let mv = try_mid_price_move_analytics_model_i(&model).expect("LOB move");
-        mv.up_move_probability(3, 3).expect("u(3,3)")
-            + mv.expected_time_to_move(3, 3).expect("t(3,3)")
-    };
-    let eval_lob_dual = || -> Dual<2> {
-        let c = Dual::from_value;
-        let model = QueueReactiveModelI::constant_rates(
-            6,
-            QueueLevelIntensities::new(Dual::variable(1.3, 0), c(0.9), c(1.1)),
-            QueueLevelIntensities::new(c(1.2), c(0.8), Dual::variable(1.4, 1)),
-        )
-        .expect("LOB Dual model");
-        let mv = try_mid_price_move_analytics_model_i(&model).expect("LOB Dual move");
-        mv.up_move_probability(3, 3).expect("u(3,3)")
-            + mv.expected_time_to_move(3, 3).expect("t(3,3)")
-    };
+    let eval_lob_dual = || lob_marks(Dual::<2>::variable(1.3, 0), Dual::variable(1.4, 1));
 
     let h = 1e-5;
     let mut row = run_comparison_ordered(
@@ -1647,7 +1559,8 @@ pub fn benchmark_simd_lsmc_mlmc_sig_hedging_and_queue_lob_parity_ordered(
             let a = try_price_simd_aad_autocallable(&market, &autocall_spec).expect("SIMD auto");
             let ml = eval_mlmc_dual();
             let sh = eval_sig_ift_dual();
-            let lb = eval_lob_dual();
+            let [up, time] = eval_lob_dual();
+            let lb = up + time;
             black_box(
                 b.price
                     + a.price
@@ -1671,6 +1584,7 @@ pub fn benchmark_simd_lsmc_mlmc_sig_hedging_and_queue_lob_parity_ordered(
     let ml = eval_mlmc_dual();
     let sh = eval_sig_ift_dual();
     let lb = eval_lob_dual();
+    let lb_base = lob_marks(1.3, 1.4);
 
     // Exercise Vibrato MLMC discontinuous Greeks, SignatureHedgingEngine + Leland benchmark,
     // and QueueReactiveModelI stationary distribution conservation.
@@ -1724,41 +1638,56 @@ pub fn benchmark_simd_lsmc_mlmc_sig_hedging_and_queue_lob_parity_ordered(
         .expect("Leland benchmark");
     assert!(leland.leland_price.is_finite() && leland.whalley_wilmott_band_half_width > 0.0);
 
-    let lob_mdl = QueueReactiveModelI::constant_rates(
-        6,
-        QueueLevelIntensities::new(1.3, 0.9, 1.1),
-        QueueLevelIntensities::new(1.2, 0.8, 1.4),
-    )
-    .expect("LOB f64");
-    let stat = try_stationary_distribution_model_i(&lob_mdl).expect("LOB stationary");
-    let pi_sum: f64 = 0.5 * (stat.bid.iter().sum::<f64>() + stat.ask.iter().sum::<f64>());
-
+    let stat = try_stationary_distribution_model_i(&queue_model(1.3, 1.4)).expect("LOB stationary");
+    for b in [&b_sc, &b_sm] {
+        assert!((0.0..=1.0).contains(&b.early_exercise_probability));
+    }
+    for a in [&a_sc, &a_sm] {
+        // Knock-in here includes survival to maturity.
+        assert!(a.autocall_probability >= 0.0 && a.knock_in_probability >= 0.0);
+        assert!(a.autocall_probability + a.knock_in_probability <= 1.0 + TOL);
+    }
     let mut errs = vec![
         rel_diff(b_sc.price, b_sm.price),
         rel_diff(a_sc.price, a_sm.price),
-        (pi_sum - 1.0).abs(),
+        rel_diff(b_sc.std_error, b_sm.std_error),
+        rel_diff(a_sc.std_error, a_sm.std_error),
+        rel_diff(
+            b_sc.early_exercise_probability,
+            b_sm.early_exercise_probability,
+        ),
+        rel_diff(a_sc.autocall_probability, a_sm.autocall_probability),
+        rel_diff(a_sc.knock_in_probability, a_sm.knock_in_probability),
+        compare_market_greeks(&a_sc.greeks, &a_sm.greeks),
+        compare_market_greeks(&b_sc.greeks, &b_sm.greeks),
+        rel_diff(ml.val, eval_mlmc(100., 0.24)),
+        rel_diff(sh.val, eval_sig_ift(100., 0.005)),
         rel_diff(ml.d[0], central_fd(|s| eval_mlmc(s, 0.24), 100.0, h)),
         rel_diff(ml.d[1], central_fd(|v| eval_mlmc(100.0, v), 0.24, h)),
         rel_diff(sh.d[0], central_fd(|s| eval_sig_ift(s, 0.005), 100.0, h)),
         rel_diff(sh.d[1], central_fd(|cc| eval_sig_ift(100.0, cc), 0.005, h)),
-        rel_diff(lb.d[0], central_fd(|l| eval_lob(l, 1.4), 1.3, h)),
-        rel_diff(lb.d[1], central_fd(|m| eval_lob(1.3, m), 1.4, h)),
     ];
-    for i in 0..3 {
-        errs.push(rel_diff(b_sc.greeks.deltas[i], b_sm.greeks.deltas[i]));
+    // Keep probability and waiting time separate in the AD/FD comparison.
+    errs.push(compare_slice(&lb.map(|x| x.val), &lb_base));
+    for (i, (dl, dm)) in [(h, 0.), (0., h)].into_iter().enumerate() {
+        let pos = lob_marks(1.3 + dl, 1.4 + dm);
+        let neg = lob_marks(1.3 - dl, 1.4 - dm);
+        let fd = [0, 1].map(|j| (pos[j] - neg[j]) / (2. * h));
+        errs.push(compare_slice(&lb.map(|x| x.d[i]), &fd));
         errs.push(rel_diff(
-            b_sc.greeks.total_vegas[i],
-            b_sm.greeks.total_vegas[i],
-        ));
-        errs.push(rel_diff(a_sc.greeks.deltas[i], a_sm.greeks.deltas[i]));
-        errs.push(rel_diff(
-            a_sc.greeks.total_vegas[i],
-            a_sm.greeks.total_vegas[i],
+            lb[0].d[i] + lb[1].d[i],
+            ((pos[0] + pos[1]) - (neg[0] + neg[1])) / (2. * h),
         ));
     }
-    for p in 0..b_sc.greeks.cegas.len() {
-        errs.push(rel_diff(b_sc.greeks.cegas[p], b_sm.greeks.cegas[p]));
-        errs.push(rel_diff(a_sc.greeks.cegas[p], a_sm.greeks.cegas[p]));
+    // Independent birth/death balance on each side of the book, including q=0.
+    for (pi, arrival, depletion) in [(&stat.bid, 1.3, 0.9 + 1.1), (&stat.ask, 1.2, 0.8 + 1.4)] {
+        assert_eq!(pi.len(), 7);
+        assert!(pi.iter().all(|p| *p >= 0.));
+        errs.push((pi.iter().sum::<f64>() - 1.).abs());
+        errs.extend(
+            pi.windows(2)
+                .map(|w| rel_diff(arrival * w[0], depletion * w[1])),
+        );
     }
     patch_row_parity(&mut row, checked_max_error(ID, errs.into_iter()));
     row

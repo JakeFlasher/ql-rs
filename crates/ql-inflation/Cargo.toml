@@ -6,6 +6,7 @@ repository.workspace = true
 description = "Inflation curves and indexed swaps"
 keywords = ["finance", "inflation"]
 categories = ["finance"]
+
 [dependencies]
 thiserror.workspace = true
 nalgebra.workspace = true
@@ -18,5 +19,6 @@ ql-math.workspace = true
 ql-time.workspace = true
 
 [lib]
+bench = false
 test = false
 doctest = false

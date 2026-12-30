@@ -269,3 +269,198 @@ fn subnormal_discount_does_not_erase_the_protection_integral() {
     .unwrap();
     close(v.protection, 600_000. * h / (r + h), 1e-12);
 }
+
+#[test]
+fn nearly_offsetting_discount_and_hazard_retain_accrual_curvature_across_conventions() {
+    use ql_credit::{
+        CreditDefaultSwap, DatedIndexCds, IndexBasisTarget, IndexCdsConstituent, IndexCdsCoupon,
+        IsdaCdsEngine,
+    };
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let date = Date::from_ymd(2025, 1, 2).unwrap();
+    let end = date.add_days(365);
+    let calendar = Arc::new(BitsetCalendar::null_calendar());
+    let convention = BusinessDayConvention::Unadjusted;
+    // The dated engine stops accrual on the day before payment.
+    let schedule = ScheduleBuilder::new(date, end.add_days(1), Period::Years(2), calendar.clone())
+        .convention(convention)
+        .try_build()
+        .unwrap();
+    let dated = DatedCds::try_new_with_day_count(
+        &schedule,
+        &calendar,
+        convention,
+        date,
+        date,
+        date,
+        false,
+        false,
+        DayCounter::Act365Fixed,
+    )
+    .unwrap();
+    let cds = CreditDefaultSwap {
+        side: Buyer,
+        notional: 1.,
+        running_spread: 1.,
+        recovery_rate: 0.,
+        payment_times: vec![1.],
+        accrual_fractions: vec![1.],
+    };
+    let index = DatedIndexCds::new(
+        Buyer,
+        c(1.),
+        c(1.),
+        date,
+        vec![IndexCdsCoupon {
+            accrual_start: date,
+            accrual_end: end,
+            payment_date: end,
+            accrual_fraction: 1.,
+        }],
+        vec![IndexCdsConstituent::new("one", 1., c(0.), false).unwrap()],
+        true,
+        true,
+    )
+    .unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let rule = ql_math::quadrature::gauss_legendre(12);
+    let check = |got: D, expected: D| {
+        close(got.val, expected.val, 1e-14);
+        close(got.d1[0], expected.d1[0], 5e-14);
+        close(got.d2[0][0], expected.d2[0][0], 5e-13);
+    };
+    for shift in [-0.00010000001, 0., 0.00010000001] {
+        let h = D::variable(0.1, 0);
+        let r = c(-h.val + shift);
+        let curve = SurvivalProbabilityCurve::new(date, vec![2.], vec![h]);
+        let discount = FlatForwardCurve::new(date, r);
+        // Integrate discounted default density directly with its hazard derivatives.
+        let mut mass = D::zero();
+        let mut first = D::zero();
+        for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+            let time = (node + 1.) * 0.5;
+            let density = h * (-(h + r) * time).exp() * (weight * 0.5);
+            mass += density;
+            first += density * time;
+        }
+        let plain = IsdaCdsEngine::try_price(&cds, &discount, &curve).unwrap();
+        let scheduled =
+            IsdaCdsEngine::try_price_with_accruals(&cds, &discount, &curve, 0., &[(0., 1.)])
+                .unwrap();
+        let single = std::slice::from_ref(&curve);
+        let intrinsic = index.price_intrinsic(date, &discount, single, &dc).unwrap();
+        for amount in [
+            plain.accrual_on_default_npv,
+            scheduled.accrual_on_default_npv,
+            intrinsic.accrual_on_default_npv,
+        ] {
+            check(amount, first);
+        }
+        let target = IndexBasisTarget::MarketSpread(mass / (first + (-(h + r)).exp()));
+        let fitted = index
+            .calibrate_basis_to_target(date, &discount, single, &dc, target)
+            .unwrap();
+        check(fitted.hazard_multiplier, c(1.));
+        let value = price(
+            &dated,
+            Buyer,
+            1.,
+            c(1.),
+            c(0.),
+            c(0.),
+            &IsdaDiscount::Flat(discount),
+            &curve,
+        )
+        .unwrap();
+        // One day before accrual start plus the half-day ISDA bias.
+        check(-value.accrual_on_default, first + mass * (1.5 / 365.));
+    }
+}
+
+#[test]
+fn subnormal_hazard_and_unit_discount_telescoping_keep_quote_derivatives() {
+    use ql_ad::Dual;
+    let d = Date::from_ymd(2026, 1, 1).unwrap();
+    let cal = Arc::new(BitsetCalendar::null_calendar());
+    let bdc = BusinessDayConvention::Unadjusted;
+    let stub = |days: i32| {
+        let s = Schedule {
+            dates: vec![d, d.add_days(days)].into(),
+            is_regular: vec![false].into(),
+            calendar: cal.clone(),
+            convention: bdc,
+            end_of_month: false,
+        };
+        DatedCds::try_new_with_day_count(
+            &s,
+            &cal,
+            bdc,
+            d,
+            d,
+            d.add_days(3),
+            false,
+            false,
+            DayCounter::Act365Fixed,
+        )
+        .unwrap()
+    };
+
+    // Tiny-cash scaling preserves a subnormal hazard spread and extreme-DF tangent.
+    let two_day = stub(2);
+    let tiny = f64::from_bits(1);
+    let flat0 = IsdaDiscount::Flat(FlatForwardCurve::new(d, 0.));
+    let tiny_curve = SurvivalProbabilityCurve::new(d, vec![3. / 365.], vec![tiny]);
+    let tiny_val = price(&two_day, Buyer, 1., 0., 0., 0., &flat0, &tiny_curve).unwrap();
+    assert_eq!(tiny_val.fair_spread, Some(tiny));
+
+    let big_df = IsdaDiscount::LogLinear(DiscountCurve::new(
+        d,
+        vec![2. / 365., 3. / 365.],
+        vec![Dual::<1>::from_value(1.), Dual::<1>::from_value(1e308)],
+    ));
+    let zero_tangent =
+        SurvivalProbabilityCurve::new(d, vec![3. / 365.], vec![Dual::<1>::variable(0., 0)]);
+    let v = price(
+        &two_day,
+        Buyer,
+        1.,
+        Dual::zero(),
+        Dual::zero(),
+        Dual::from_value(0.4),
+        &big_df,
+        &zero_tangent,
+    )
+    .unwrap();
+    let uf = v.fair_upfront.unwrap();
+    assert_eq!(uf.val, 0.);
+    let expected_slope = 0.6 * (2. / 365.) / 1e308;
+    assert!((uf.d[0] / expected_slope - 1.).abs() < 1e-10);
+
+    // On a unit funding curve, telescoping retains early-pillar sensitivity when q0 << 1.
+    let five_year = stub(1825);
+    let left = 366. / 365.;
+    let c = Dual2::<2>::from_value;
+    for (h2, rate) in [(9., c(0.)), (12., Dual2::variable(0., 1))] {
+        let curve =
+            SurvivalProbabilityCurve::new(d, vec![left, 5.], vec![Dual2::variable(0.1, 0), c(h2)]);
+        let flat = IsdaDiscount::Flat(FlatForwardCurve::new(d, rate));
+        let loss = price(&five_year, Buyer, 1., c(0.), c(0.), c(0.4), &flat, &curve)
+            .unwrap()
+            .protection;
+        let q1 = (-0.1 * left).exp();
+        let q2 = (-(0.1 * left + h2 * (5. - left))).exp();
+        close(loss.val, 0.6 * (1. - q2), 1e-15);
+        close(loss.d1[0] / (0.6 * left * q2), 1., 1e-13);
+        close(loss.d2[0][0] / (-0.6 * left * left * q2), 1., 1e-13);
+        // Differentiating the discount gives the first moment of default time.
+        let area = (1. - q1) / 0.1 + (q1 - q2) / h2;
+        let moment = (1. - (1. + 0.1 * left) * q1) / 0.01 + left * (q1 - q2) / h2;
+        close(loss.d1[1], rate.d1[1] * 0.6 * (5. * q2 - area), 1e-14);
+        close(
+            loss.d2[0][1],
+            rate.d1[1] * 0.6 * (moment - 5. * left * q2),
+            2e-14,
+        );
+    }
+}

@@ -83,6 +83,17 @@ impl<T: Real> Envelope<T> {
         Ok(())
     }
     pub fn expectation(&self, mean: T, sd: T) -> T {
+        if sd.val() == 0. {
+            let i = self.cells.partition_point(|c| c.hi.val() < mean.val());
+            let Some(c) = self.cells.get(i) else {
+                return self.cells[i - 1].right;
+            };
+            if mean.val() <= c.lo.val() {
+                return c.left;
+            }
+            let w = (mean - c.lo) / (c.hi - c.lo);
+            return w.mul_add(c.right - c.left, c.left);
+        }
         let first = &self.cells[0];
         let mut a = (first.lo - mean) / sd;
         let (mut cdf, mut sf, mut phi) = (a.norm_cdf(), (-a).norm_cdf(), a.norm_pdf());

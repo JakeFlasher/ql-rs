@@ -164,6 +164,80 @@ fn inverse_preserves_target_forward_funding_and_mixed_risk_not_just_fitted_cash(
 }
 
 #[test]
+fn nested_seasoned_scale_risk_matches_the_inverse_atm_black_premium() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let at = d(2025, 5, 15);
+    let h = MonthlyCpiHistory::try_new(&ix(), vec![(d(2025, 4, 1), 100.)]).unwrap();
+    let mut contract = terms(c(0.), c(100.), true);
+    contract.notional = c(2.);
+    let trade = DatedCpiOption::new(ix(), contract).unwrap();
+    // April has fixed at the strike. May carries half the face, so premium = erf(s / √8).
+    let s = 0.325;
+    let vega = Real::norm_pdf(0.5 * s);
+    let premium = J::variable(Dual2::variable(Real::erf(s / 8_f64.sqrt()), 0));
+    let CpiScaleFit::Identified { scale, repriced_pv } = fit_seasoned_cpi_scale(
+        &trade,
+        premium,
+        &h,
+        at,
+        SwapValuationDates::at(at),
+        &FlatForwardCurve::new(at, c(0.)),
+        &DC,
+        c(0.),
+        |_| Ok(q(c(100.), c(0.25))),
+        options(),
+    )
+    .unwrap() else {
+        panic!("expected an interior scale");
+    };
+    near(scale.val(), 1.3, 1e-12);
+    near(scale.dv.d2[0][0] * vega.powi(3), 1. + s * s / 2., 1e-11);
+    near(repriced_pv.dv.val, 1., 1e-12);
+    near(repriced_pv.dv.d1[0], 0., 1e-12);
+    near(repriced_pv.dv.d2[0][0], 0., 1e-12);
+}
+
+#[test]
+fn nested_seasoned_scale_risk_includes_the_shifted_black_third_derivative() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let at = d(2025, 5, 15);
+    let h = MonthlyCpiHistory::try_new(&ix(), vec![(d(2025, 4, 1), 205.3)]).unwrap();
+    let t = trade(c(0.03), c(190.), false);
+    let premium = J::variable(Dual2::variable(144024.2198912702 / 1e4, 0)) * 1e4;
+    let CpiScaleFit::Identified { scale, repriced_pv } = fit_seasoned_cpi_scale(
+        &t,
+        premium,
+        &h,
+        at,
+        SwapValuationDates::at(at),
+        &FlatForwardCurve::new(at, c(0.036)),
+        &DC,
+        c(-0.4),
+        |_| Ok(q(c(222.8), c(0.25))),
+        options(),
+    )
+    .unwrap() else {
+        panic!("expected an interior scale");
+    };
+    // The April print shifts the strike on May. Differentiate the inverse
+    // Black price with respect to a 10,000 cash bump, with s = 0.25 * scale.
+    let s = 0.25 * 1.3;
+    let strike = 380. * 1.03_f64.powf(t.years()) - 205.3;
+    let d1 = (222.8 / strike).ln() / s + 0.5 * s;
+    let d2 = d1 - s;
+    let vega = 2.5e6 / 380. * (-0.036_f64 * 39. / 360.).exp() * 222.8 * Real::norm_pdf(d1);
+    let shape = 2. * (d1 * d2).powi(2) + d1 * d1 + d2 * d2 + d1 * d2;
+    near(
+        scale.dv.d2[0][0],
+        (1e4 / vega).powi(3) * shape / (0.25 * s * s),
+        1e-14,
+    );
+    near(repriced_pv.dv.d2[0][0], 0., 1e-10);
+}
+
+#[test]
 fn opposed_lognormal_components_have_a_positive_intrinsic_plateau() {
     let at = d(2025, 4, 15);
     let h = MonthlyCpiHistory::empty(&ix());
@@ -520,6 +594,40 @@ fn exact_transfer_keeps_base_and_reporting_discount_risk_and_rejects_a_different
         Err(SeasonedCpiError::IncompatiblePillar)
     ));
 }
+#[test]
+fn nested_cpi_reporting_discount_risk_cancels_when_rebased_to_today() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let at = d(2010, 6, 1);
+    let end = d(2014, 4, 1);
+    let report = d(2010, 10, 4);
+    let quoted = FlatForwardCurve::new(at, c(0.036));
+    let (surf, _) = market(basis(at, at), end, end, &quoted);
+    let h = MonthlyCpiHistory::try_new(&ix(), vec![(d(2010, 4, 1), 222.8)]).unwrap();
+    let option = DatedCpiOption::new(
+        ix(),
+        DatedCpiOptionTerms {
+            start: at,
+            maturity: end,
+            payment: end,
+            interpolation: CpiInterpolation::Flat,
+            ..terms(c(0.03), c(222.8), true)
+        },
+    )
+    .unwrap();
+    let dates = SwapValuationDates {
+        npv_date: report,
+        ..SwapValuationDates::at(at)
+    };
+    let curve = FlatForwardCurve::new(at, J::variable(Dual2::variable(0.036, 0)));
+    let mark = price_seasoned_cpi_from_pillar(&option, &surf, end, &h, dates, &curve, &DC).unwrap();
+    let tau = DC.year_fraction(at, report, None, None);
+    near(mark.dv.d2[0][0], mark.val() * tau.powi(3), 1e-10);
+    let today = mark * curve.discount_factor(tau);
+    near(today.val(), 2.5e6 * 0.02764343956043951, 1e-9);
+    near(today.dv.d2[0][0], 0., 1e-10);
+}
+
 #[test]
 fn excluded_dated_cash_is_lazy_and_published_cpi_is_not_a_stale_smile() {
     let at = d(2025, 5, 15);

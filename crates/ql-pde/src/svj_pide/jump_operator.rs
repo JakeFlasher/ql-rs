@@ -6,8 +6,8 @@
 //!   zero $O(N_x^2)$ dense jump matrix) with exact analytical wing tails.
 //! - **Merton Gaussian jumps**: exact analytical wing tails paired with either
 //!   adaptive cell Gaussian quadrature (exact piecewise-linear cell moments with
-//!   cancellation-free Gauss–Legendre on narrow cells) or probabilists'
-//!   Gauss–Hermite quadrature mapped onto `SinhGrid1D`.
+//!   cancellation-free Gauss–Legendre on narrow cells) or mapped
+//!   Gaussian-weighted Gauss–Legendre quadrature mapped onto `SinhGrid1D`.
 
 use super::{MertonQuadratureMode, SvjJumpLaw, SvjPideError};
 use ql_ad::{Real, TapeScope};
@@ -84,47 +84,15 @@ impl<T: Real> WingAsymptotic<T> {
 /// - `w1` $= 1 - \frac{1 - e^{-a}}{a}$ (weight on the near endpoint of the cell)
 ///
 /// Satisfies $w_0(a) + w_1(a) = 1 - e^{-a}$ and $w_0(a), w_1(a) > 0$ for all $a > 0$.
-/// Uses cancellation-free Horner Taylor expansions for $a \le 10^{-2}$ so all
-/// forward/reverse AD derivatives remain smooth and accurate.
 #[inline]
 pub(crate) fn toivanen_exp_weights<T: Real>(a: T) -> (T, T, T) {
     let exp_neg_a = (-a).exp();
     if a.val().abs() <= 1e-2 {
-        // w1(a) = sum_{k=1..8} (-1)^(k-1) a^k / (k+1)!
-        // w0(a) = sum_{k=1..8} (-1)^(k-1) k a^k / (k+1)!
-        const W1_C: [f64; 8] = [
-            1.0 / 2.0,
-            -1.0 / 6.0,
-            1.0 / 24.0,
-            -1.0 / 120.0,
-            1.0 / 720.0,
-            -1.0 / 5_040.0,
-            1.0 / 40_320.0,
-            -1.0 / 362_880.0,
-        ];
-        const W0_C: [f64; 8] = [
-            1.0 / 2.0,
-            -2.0 / 6.0,
-            3.0 / 24.0,
-            -4.0 / 120.0,
-            5.0 / 720.0,
-            -6.0 / 5_040.0,
-            7.0 / 40_320.0,
-            -8.0 / 362_880.0,
-        ];
-        let mut p1 = T::from_f64(W1_C[7]);
-        let mut p0 = T::from_f64(W0_C[7]);
-        for k in (0..7).rev() {
-            p1 = p1 * a + W1_C[k];
-            p0 = p0 * a + W0_C[k];
-        }
-        (exp_neg_a, a * p0, a * p1)
+        let near = a * ql_math::ou_moments::decay_moment2(a);
+        (exp_neg_a, -(-a).exp_m1() - near, near)
     } else {
-        let one_minus_exp = -(-a).exp_m1();
-        let phi1 = one_minus_exp / a;
-        let w1 = T::one() - phi1;
-        let w0 = phi1 - exp_neg_a;
-        (exp_neg_a, w0, w1)
+        let ratio = -(-a).exp_m1() / a;
+        (exp_neg_a, ratio - exp_neg_a, T::one() - ratio)
     }
 }
 
@@ -296,13 +264,46 @@ const GL6_WEIGHTS_01: [f64; 6] = [
     0.085_662_246_189_585_17,
 ];
 
-/// Exact Gaussian cell weights $(c^L, c^R)$ for piecewise-linear $u$ on $[x_k, x_{k+1}]$
-/// integrated against $\mathcal{N}(m, \sigma^2)$, where $z_0 = (x_k - m)/\sigma$,
-/// $z_1 = (x_{k+1} - m)/\sigma$, $\Delta z = z_1 - z_0 > 0$.
-#[inline]
-fn merton_cell_weights<T: Real>(z0: T, z1: T) -> (T, T) {
-    let dz = z1 - z0;
-    if dz.val() < 0.25 {
+const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
+
+// Past 80 standard deviations the omitted Gaussian correction remains
+// negligible even under two large derivative seeds. Avoid dividing by a
+// tiny sigma on that branch.
+fn standardized<T: Real>(distance: T, sigma: T) -> T {
+    if distance.val().abs() > 80. * sigma.val() {
+        T::from_f64(80_f64.copysign(distance.val()))
+    } else {
+        distance / sigma
+    }
+}
+
+fn interval_mass<T: Real>(z0: T, z1: T) -> T {
+    if z0.val() > 0. {
+        (-z0).norm_cdf() - (-z1).norm_cdf()
+    } else {
+        z1.norm_cdf() - z0.norm_cdf()
+    }
+}
+
+// Completing the square gives exp(m + sigma²/2) Phi(tilted).
+// In the tail combine the exponential and density at the finite boundary.
+fn exponential_wing<T: Real>(log_moment: T, boundary: f64, z: T, tilted: T) -> T {
+    if tilted.val() < -6. {
+        (T::from_f64(boundary) - z * z * 0.5).exp()
+            * INV_SQRT_2PI
+            * ql_math::normal_mills_ratio_ad(-tilted)
+    } else {
+        log_moment.exp() * tilted.norm_cdf()
+    }
+}
+
+/// Gaussian cell weights for the piecewise-linear interpolant between two
+/// distances from the conditional mean. Use physical distances in the first
+/// moment to retain a narrow jump even if the standardized span overflows.
+fn merton_cell_weights<T: Real>(left: T, right: T, width: f64, sigma: T) -> (T, T) {
+    let z0 = standardized(left, sigma);
+    if width < 0.25 * sigma.val() {
+        let dz = T::from_f64(width) / sigma;
         let mut c_left = T::zero();
         let mut c_right = T::zero();
         for (&s, &w) in GL6_NODES_01.iter().zip(GL6_WEIGHTS_01.iter()) {
@@ -313,336 +314,239 @@ fn merton_cell_weights<T: Real>(z0: T, z1: T) -> (T, T) {
         }
         (dz * c_left, dz * c_right)
     } else {
-        let prob = if z0.val() > 0.0 {
-            (-z0).norm_cdf() - (-z1).norm_cdf()
-        } else {
-            z1.norm_cdf() - z0.norm_cdf()
-        };
-        let m1 = z0.norm_pdf() - z1.norm_pdf();
-        let inv_dz = T::one() / dz;
-        let c_left = (z1 * prob - m1) * inv_dz;
-        let c_right = (m1 - z0 * prob) * inv_dz;
-        (c_left, c_right)
+        let z1 = standardized(right, sigma);
+        let prob = interval_mass(z0, z1);
+        let moment = sigma * (z0.norm_pdf() - z1.norm_pdf());
+        (
+            (right * prob - moment) / width,
+            (moment - left * prob) / width,
+        )
     }
 }
 
-/// Sparse banded Merton row weights + analytical wing coefficients for one node $x_i$.
 #[derive(Clone, Debug)]
-struct MertonRow<T: Real> {
-    col_start: usize,
-    weights: Vec<T>,
+enum Interior<T> {
+    Cells {
+        first: usize,
+        weights: Vec<T>,
+    },
+    Quadrature {
+        points: Vec<(usize, T, T)>,
+        multiplier: T,
+    },
+}
+
+impl<T: Real> Interior<T> {
+    fn mapped(x: &[f64], m: T, sigma: T, z0: T, z1: T, nodes: &[f64], weights: &[f64]) -> Self {
+        let mass = interval_mass(z0, z1);
+        let a = z0.max_val(T::from_f64(-12.));
+        let b = z1.min_val(T::from_f64(12.));
+        let mid = (a + b) * 0.5;
+        let half = (b - a) * 0.5;
+        let mut points = Vec::new();
+        let mut total = T::zero();
+        if b.val() > a.val() && mass.val() > 0. {
+            points.reserve(nodes.len());
+            for (&node, &weight) in nodes.iter().zip(weights) {
+                let t = mid + half * node;
+                let location = m + sigma * t;
+                let k = x
+                    .partition_point(|&z| z <= location.val())
+                    .clamp(1, x.len() - 1)
+                    - 1;
+                let frac = (location - x[k]) / (x[k + 1] - x[k]);
+                let w = (t * t * (-0.5)).exp() * INV_SQRT_2PI * half * weight;
+                total += w;
+                points.push((k, frac, w));
+            }
+        }
+        Self::Quadrature {
+            points,
+            multiplier: if total.val() > 0. {
+                mass / total
+            } else {
+                T::zero()
+            },
+        }
+    }
+
+    fn cells(x: &[f64], xi: f64, mu: T, sigma: T) -> Self {
+        let n = x.len();
+        let distance = |v: f64| T::from_f64(v - xi) - mu;
+        let cutoff = 9.5 * sigma.val();
+        let first = x
+            .partition_point(|&v| (v - xi) - mu.val() < -cutoff)
+            .saturating_sub(1)
+            .min(n - 2);
+        let last = x
+            .partition_point(|&v| (v - xi) - mu.val() <= cutoff)
+            .clamp(first + 1, n - 1);
+        let mut weights = vec![T::zero(); last - first + 1];
+        for k in first..last {
+            let (left, right) =
+                merton_cell_weights(distance(x[k]), distance(x[k + 1]), x[k + 1] - x[k], sigma);
+            weights[k - first] += left;
+            weights[k + 1 - first] += right;
+        }
+        Self::Cells { first, weights }
+    }
+}
+
+/// Banded interpolation coefficients and exact Gaussian tails for one log-spot node.
+#[derive(Clone, Debug)]
+struct MertonRow<T> {
+    interior: Interior<T>,
     left_const: T,
     left_exp: T,
     right_const: T,
     right_exp: T,
 }
 
-/// Precomputed adaptive-cell Merton Gaussian jump operator on non-uniform `SinhGrid1D`
-/// with exact analytical wing tails.
+impl<T: Real> MertonRow<T> {
+    fn new(x: &[f64], xi: f64, mu: T, sigma: T, rule: Option<(&[f64], &[f64])>) -> Self {
+        let n = x.len();
+        let m = T::from_f64(xi) + mu;
+        let zero = T::zero();
+        let one = T::one();
+        let mut row = Self {
+            interior: Interior::Cells {
+                first: 0,
+                weights: Vec::new(),
+            },
+            left_const: zero,
+            left_exp: zero,
+            right_const: zero,
+            right_exp: zero,
+        };
+        if sigma.val() == 0. {
+            if m.val() <= x[0] {
+                row.left_const = one;
+                row.left_exp = m.exp();
+            } else if m.val() >= x[n - 1] {
+                row.right_const = one;
+                row.right_exp = m.exp();
+            } else {
+                let first = x.partition_point(|&v| v <= m.val()) - 1;
+                let t = (m - x[first]) / (x[first + 1] - x[first]);
+                row.interior = Interior::Cells {
+                    first,
+                    weights: vec![one - t, t],
+                };
+            }
+            return row;
+        }
+
+        // If a single interior knot covers the Gaussian mass, integrate
+        // both linear ramps directly. This also keeps mu/sigma Hessians
+        // finite when intermediate derivatives of Phi grow as 1/sigma².
+        let reach = 80. * sigma.val();
+        let k = x.partition_point(|&v| (v - xi) - mu.val() < -reach);
+        if k > 0
+            && k + 1 < n
+            && (x[k] - xi) - mu.val() <= reach
+            && (x[k + 1] - xi) - mu.val() > reach
+        {
+            let ramp =
+                |call| ql_vol::bachelier_price(mu, T::from_f64(x[k] - xi), sigma, one, one, call);
+            let left = ramp(false) / (x[k] - x[k - 1]);
+            let right = ramp(true) / (x[k + 1] - x[k]);
+            row.interior = Interior::Cells {
+                first: k - 1,
+                weights: vec![left, one - left - right, right],
+            };
+            return row;
+        }
+
+        let z0 = standardized(T::from_f64(x[0] - xi) - mu, sigma);
+        let z1 = standardized(T::from_f64(x[n - 1] - xi) - mu, sigma);
+        let log_moment = m + sigma * 0.5 * sigma;
+        row.left_const = z0.norm_cdf();
+        row.right_const = (-z1).norm_cdf();
+        row.left_exp = exponential_wing(log_moment, x[0], z0, z0 - sigma);
+        row.right_exp = exponential_wing(log_moment, x[n - 1], z1, sigma - z1);
+        if let Some((nodes, weights)) = rule {
+            row.interior = Interior::mapped(x, m, sigma, z0, z1, nodes, weights);
+        } else if z0.val() < 9.5 && z1.val() > -9.5 {
+            row.interior = Interior::cells(x, xi, mu, sigma);
+        }
+        row
+    }
+}
+
+/// Precomputed adaptive-cell Merton jump operator with analytical wing tails.
 #[derive(Clone, Debug)]
 pub struct MertonCellOperator<T: Real> {
-    nx: usize,
     rows: Vec<MertonRow<T>>,
 }
 
 impl<T: Real> MertonCellOperator<T> {
     pub fn new(x_nodes: &[f64], mu_j: T, sigma_j: T) -> Result<Self, SvjPideError> {
+        Self::build(x_nodes, mu_j, sigma_j, None)
+    }
+
+    fn build(
+        x_nodes: &[f64],
+        mu_j: T,
+        sigma_j: T,
+        order: Option<usize>,
+    ) -> Result<Self, SvjPideError> {
         TapeScope::rollback_on_err(|| {
             validate_x_nodes(x_nodes)?;
             SvjJumpLaw::Merton { mu_j, sigma_j }.validate()?;
-            let nx = x_nodes.len();
-            let x0 = x_nodes[0];
-            let x_last = x_nodes[nx - 1];
-            let mut rows = Vec::with_capacity(nx);
-
-            let is_det = sigma_j.val() == 0.0 && !sigma_j.has_nonzero_derivative_lanes();
-            let half_s2 = T::from_f64(0.5) * sigma_j * sigma_j;
-
-            for &xi in x_nodes {
-                let m = T::from_f64(xi) + mu_j;
-                if is_det {
-                    let mv = m.val();
-                    if mv <= x0 {
-                        rows.push(MertonRow {
-                            col_start: 0,
-                            weights: Vec::new(),
-                            left_const: T::one(),
-                            left_exp: m.exp(),
-                            right_const: T::zero(),
-                            right_exp: T::zero(),
-                        });
-                    } else if mv >= x_last {
-                        rows.push(MertonRow {
-                            col_start: 0,
-                            weights: Vec::new(),
-                            left_const: T::zero(),
-                            left_exp: T::zero(),
-                            right_const: T::one(),
-                            right_exp: m.exp(),
-                        });
-                    } else {
-                        let k = x_nodes.partition_point(|&nd| nd <= mv).clamp(1, nx - 1) - 1;
-                        let h = x_nodes[k + 1] - x_nodes[k];
-                        let w_r = (m - x_nodes[k]) / h;
-                        let w_l = T::one() - w_r;
-                        rows.push(MertonRow {
-                            col_start: k,
-                            weights: vec![w_l, w_r],
-                            left_const: T::zero(),
-                            left_exp: T::zero(),
-                            right_const: T::zero(),
-                            right_exp: T::zero(),
-                        });
-                    }
-                    continue;
-                }
-
-                // Guard against sigma_j == 0 with active derivative lane: treat tiny floor cleanly.
-                let sig = if sigma_j.val() == 0.0 {
-                    return Err(SvjPideError::InvalidParameters(
-                        "AD differentiation wrt sigma_j at sigma_j = 0 requires positive sigma_j",
-                    ));
-                } else {
-                    sigma_j
-                };
-                let inv_sig = T::one() / sig;
-                let d_left = (T::from_f64(x0) - m) * inv_sig;
-                let d_right = (m - T::from_f64(x_last)) * inv_sig;
-                let exp_m_half = (m + half_s2).exp();
-
-                let left_const = d_left.norm_cdf();
-                let left_exp = if (d_left - sig).val() < -38.0 {
-                    T::zero()
-                } else {
-                    exp_m_half * (d_left - sig).norm_cdf()
-                };
-                let right_const = d_right.norm_cdf();
-                let right_exp = if (d_right + sig).val() < -38.0 {
-                    T::zero()
-                } else {
-                    exp_m_half * (d_right + sig).norm_cdf()
-                };
-
-                // Determine active cell band within +/- 9.5 sigma around m.
-                let cutoff = 9.5 * sig.val();
-                let lo_val = m.val() - cutoff;
-                let hi_val = m.val() + cutoff;
-                if hi_val <= x0 || lo_val >= x_last {
-                    rows.push(MertonRow {
-                        col_start: 0,
-                        weights: Vec::new(),
-                        left_const,
-                        left_exp,
-                        right_const,
-                        right_exp,
-                    });
-                    continue;
-                }
-                let k_start = x_nodes
-                    .partition_point(|&nd| nd < lo_val)
-                    .saturating_sub(1)
-                    .min(nx - 2);
-                let k_end = x_nodes
-                    .partition_point(|&nd| nd <= hi_val)
-                    .clamp(k_start + 1, nx - 1);
-                let width = k_end - k_start + 1;
-                let mut weights = vec![T::zero(); width];
-                for k in k_start..k_end {
-                    let z0 = (T::from_f64(x_nodes[k]) - m) * inv_sig;
-                    let z1 = (T::from_f64(x_nodes[k + 1]) - m) * inv_sig;
-                    let (cl, cr) = merton_cell_weights(z0, z1);
-                    weights[k - k_start] += cl;
-                    weights[k - k_start + 1] += cr;
-                }
-                rows.push(MertonRow {
-                    col_start: k_start,
-                    weights,
-                    left_const,
-                    left_exp,
-                    right_const,
-                    right_exp,
-                });
-            }
-
-            Ok(Self { nx, rows })
-        })
-    }
-
-    pub fn eval_slice_1d(&self, u_col: &[T], wing: WingAsymptotic<T>, out_col: &mut [T]) {
-        let nx = self.nx;
-        debug_assert_eq!(u_col.len(), nx);
-        debug_assert_eq!(out_col.len(), nx);
-        let has_bl = wing.b_left.val() != 0.0 || wing.b_left.has_nonzero_derivative_lanes();
-        let has_br = wing.b_right.val() != 0.0 || wing.b_right.has_nonzero_derivative_lanes();
-        let has_al = wing.a_left.val() != 0.0 || wing.a_left.has_nonzero_derivative_lanes();
-        let has_ar = wing.a_right.val() != 0.0 || wing.a_right.has_nonzero_derivative_lanes();
-
-        for (i, row) in self.rows.iter().enumerate() {
-            let mut acc = T::zero();
-            for (offset, &w) in row.weights.iter().enumerate() {
-                acc += w * u_col[row.col_start + offset];
-            }
-            if has_al {
-                acc += wing.a_left * row.left_const;
-            }
-            if has_bl {
-                acc += wing.b_left * row.left_exp;
-            }
-            if has_ar {
-                acc += wing.a_right * row.right_const;
-            }
-            if has_br {
-                acc += wing.b_right * row.right_exp;
-            }
-            out_col[i] = acc;
-        }
-    }
-
-    pub fn apply_2d<F>(&self, u: &[T], nv: usize, wing_for_v: F, scale: T, out: &mut [T])
-    where
-        F: FnMut(usize) -> WingAsymptotic<T>,
-    {
-        apply_2d_with(self.nx, u, nv, wing_for_v, scale, out, |c, w, o| {
-            self.eval_slice_1d(c, w, o);
-        });
-    }
-}
-
-/// Smooth Gaussian-density Merton jump operator on `SinhGrid1D` combining exact
-/// analytical Gaussian wing tails on $(-\infty, x_0] \cup [x_{N_x - 1}, \infty)$ with
-/// smooth mapped interior quadrature strictly over $(x_0, x_{N_x - 1})$, preserving
-/// exact `<T: Real>` `mu_j` / `sigma_j` derivatives across barrier overshoot rebates.
-#[derive(Clone, Debug)]
-pub struct MertonGaussHermiteOperator<T: Real> {
-    nx: usize,
-    x_nodes: Vec<f64>,
-    mu_j: T,
-    sigma_j: T,
-    gl_nodes: Vec<f64>,
-    gl_weights: Vec<f64>,
-}
-
-impl<T: Real> MertonGaussHermiteOperator<T> {
-    pub fn new(x_nodes: &[f64], mu_j: T, sigma_j: T, order: usize) -> Result<Self, SvjPideError> {
-        TapeScope::rollback_on_err(|| {
-            validate_x_nodes(x_nodes)?;
-            SvjJumpLaw::Merton { mu_j, sigma_j }.validate()?;
-            if !(4..=128).contains(&order) {
+            if order.is_some_and(|n| !(4..=128).contains(&n)) {
                 return Err(SvjPideError::InvalidParameters(
                     "Gauss-Hermite order must be in 4..=128",
                 ));
             }
-            if sigma_j.val() == 0.0 && sigma_j.has_nonzero_derivative_lanes() {
+            if sigma_j.val() == 0. && sigma_j.has_nonzero_derivative_lanes() {
                 return Err(SvjPideError::InvalidParameters(
                     "active AD lane on sigma_j = 0 is not smooth for Merton jump operator",
                 ));
             }
-            let rule = gauss_legendre(order);
-            Ok(Self {
-                nx: x_nodes.len(),
-                x_nodes: x_nodes.to_vec(),
-                mu_j,
-                sigma_j,
-                gl_nodes: rule.nodes().to_vec(),
-                gl_weights: rule.weights().to_vec(),
-            })
+            let rule = order.map(gauss_legendre);
+            let quadrature = rule.as_ref().map(|r| (r.nodes(), r.weights()));
+            let rows = x_nodes
+                .iter()
+                .map(|&xi| MertonRow::new(x_nodes, xi, mu_j, sigma_j, quadrature))
+                .collect();
+            Ok(Self { rows })
         })
     }
 
     pub fn eval_slice_1d(&self, u_col: &[T], wing: WingAsymptotic<T>, out_col: &mut [T]) {
-        const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
-        let nx = self.nx;
-        let x0 = self.x_nodes[0];
-        let x_last = self.x_nodes[nx - 1];
-        let is_det = self.sigma_j.val() == 0.0 && !self.sigma_j.has_nonzero_derivative_lanes();
-        let half_s2 = T::from_f64(0.5) * self.sigma_j * self.sigma_j;
-        let has_al = wing.a_left.val() != 0.0 || wing.a_left.has_nonzero_derivative_lanes();
-        let has_bl = wing.b_left.val() != 0.0 || wing.b_left.has_nonzero_derivative_lanes();
-        let has_ar = wing.a_right.val() != 0.0 || wing.a_right.has_nonzero_derivative_lanes();
-        let has_br = wing.b_right.val() != 0.0 || wing.b_right.has_nonzero_derivative_lanes();
-
-        for (i, &xi) in self.x_nodes.iter().enumerate() {
-            let m = T::from_f64(xi) + self.mu_j;
-            if is_det {
-                let mv = m.val();
-                out_col[i] = if mv <= x0 {
-                    wing.eval_left(m)
-                } else if mv >= x_last {
-                    wing.eval_right(m)
-                } else {
-                    let k = self
-                        .x_nodes
-                        .partition_point(|&nd| nd <= mv)
-                        .clamp(1, nx - 1)
-                        - 1;
-                    let h = self.x_nodes[k + 1] - self.x_nodes[k];
-                    let t = (m - self.x_nodes[k]) / h;
-                    u_col[k] * (T::one() - t) + u_col[k + 1] * t
-                };
-                continue;
+        debug_assert_eq!(u_col.len(), self.rows.len());
+        debug_assert_eq!(out_col.len(), self.rows.len());
+        let has_al = wing.a_left.val() != 0. || wing.a_left.has_nonzero_derivative_lanes();
+        let has_bl = wing.b_left.val() != 0. || wing.b_left.has_nonzero_derivative_lanes();
+        let has_ar = wing.a_right.val() != 0. || wing.a_right.has_nonzero_derivative_lanes();
+        let has_br = wing.b_right.val() != 0. || wing.b_right.has_nonzero_derivative_lanes();
+        for (out, row) in out_col.iter_mut().zip(&self.rows) {
+            let mut value = T::zero();
+            if let Interior::Cells { first, weights } = &row.interior {
+                for (offset, &w) in weights.iter().enumerate() {
+                    value += w * u_col[first + offset];
+                }
             }
-
-            let z_lo = (T::from_f64(x0) - m) / self.sigma_j;
-            let z_hi = (T::from_f64(x_last) - m) / self.sigma_j;
-            let exp_ms = (m + half_s2).exp();
-
-            // Exact analytical Gaussian wing tails on (-inf, x0] and [x_last, +inf).
-            let left_mass = z_lo.norm_cdf();
-            let right_mass = (-z_hi).norm_cdf();
-            let exact_interior_mass = (T::one() - left_mass - right_mass).max_val(T::zero());
-            let mut acc = T::zero();
             if has_al {
-                acc += wing.a_left * left_mass;
+                value += wing.a_left * row.left_const;
             }
             if has_bl {
-                acc += wing.b_left * exp_ms * (z_lo - self.sigma_j).norm_cdf();
+                value += wing.b_left * row.left_exp;
             }
             if has_ar {
-                acc += wing.a_right * right_mass;
+                value += wing.a_right * row.right_const;
             }
             if has_br {
-                acc += wing.b_right * exp_ms * (self.sigma_j - z_hi).norm_cdf();
+                value += wing.b_right * row.right_exp;
             }
-
-            // Smooth mapped interior integral on [a, b] = [z_lo, z_hi] \cap [-12, 12],
-            // normalized to `exact_interior_mass` so constant preservation I[1] == 1 holds
-            // to machine precision while retaining live <T: Real> Leibniz endpoint AD.
-            let a = if z_lo.val() > -12.0 {
-                z_lo
-            } else {
-                T::from_f64(-12.0)
-            };
-            let b = if z_hi.val() < 12.0 {
-                z_hi
-            } else {
-                T::from_f64(12.0)
-            };
-            if b.val() > a.val() && exact_interior_mass.val() > 0.0 {
-                let mid = (a + b) * 0.5;
-                let half = (b - a) * 0.5;
-                let mut int_u = T::zero();
-                let mut int_1 = T::zero();
-                for (&gl_t, &gl_w) in self.gl_nodes.iter().zip(self.gl_weights.iter()) {
-                    let z_std = mid + half * gl_t;
-                    let z = m + self.sigma_j * z_std;
-                    let zv = z.val();
-                    let k = self
-                        .x_nodes
-                        .partition_point(|&nd| nd <= zv)
-                        .clamp(1, nx - 1)
-                        - 1;
-                    let h = self.x_nodes[k + 1] - self.x_nodes[k];
-                    let frac = (z - self.x_nodes[k]) / h;
-                    let u_val = u_col[k] * (T::one() - frac) + u_col[k + 1] * frac;
-                    let w = (z_std * z_std * -0.5).exp() * INV_SQRT_2PI * half * gl_w;
-                    int_u += u_val * w;
-                    int_1 += w;
+            if let Interior::Quadrature { points, multiplier } = &row.interior {
+                let mut interior = T::zero();
+                for &(k, t, w) in points {
+                    interior += (u_col[k] * (T::one() - t) + u_col[k + 1] * t) * w;
                 }
-                if int_1.val() > 1e-30 {
-                    acc += int_u * (exact_interior_mass / int_1);
-                }
+                value += interior * *multiplier;
             }
-            out_col[i] = acc;
+            *out = value;
         }
     }
 
@@ -650,9 +554,31 @@ impl<T: Real> MertonGaussHermiteOperator<T> {
     where
         F: FnMut(usize) -> WingAsymptotic<T>,
     {
-        apply_2d_with(self.nx, u, nv, wing_for_v, scale, out, |c, w, o| {
-            self.eval_slice_1d(c, w, o);
+        apply_2d_with(self.rows.len(), u, nv, wing_for_v, scale, out, |c, w, o| {
+            self.eval_slice_1d(c, w, o)
         });
+    }
+}
+
+/// Gaussian-weighted quadrature on the interior with analytical wing tails.
+/// The historical name denotes a mapped Gauss-Legendre rule for this kernel.
+#[derive(Clone, Debug)]
+pub struct MertonGaussHermiteOperator<T: Real>(MertonCellOperator<T>);
+
+impl<T: Real> MertonGaussHermiteOperator<T> {
+    pub fn new(x_nodes: &[f64], mu_j: T, sigma_j: T, order: usize) -> Result<Self, SvjPideError> {
+        MertonCellOperator::build(x_nodes, mu_j, sigma_j, Some(order)).map(Self)
+    }
+
+    pub fn eval_slice_1d(&self, u_col: &[T], wing: WingAsymptotic<T>, out_col: &mut [T]) {
+        self.0.eval_slice_1d(u_col, wing, out_col)
+    }
+
+    pub fn apply_2d<F>(&self, u: &[T], nv: usize, wing_for_v: F, scale: T, out: &mut [T])
+    where
+        F: FnMut(usize) -> WingAsymptotic<T>,
+    {
+        self.0.apply_2d(u, nv, wing_for_v, scale, out)
     }
 }
 

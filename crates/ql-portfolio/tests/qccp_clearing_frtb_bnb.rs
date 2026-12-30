@@ -142,6 +142,80 @@ fn fixture() -> QccpClearingFrtbBnbSpecV17<2> {
 }
 
 #[test]
+fn large_finite_mixed_partials_survive_hessian_symmetrization() {
+    let mut s = fixture();
+    s.axes.routes = vec![QccpClearingFrtbRouteV17::Bilateral];
+    s.axes.books = vec![QccpClearingFrtbBookV17::Trading];
+    s.axes.compression_lots = vec![0];
+    s.axes.client_account_routes.truncate(1);
+    s.axes.default_fund_routes.truncate(1);
+    s.axes.quote_hedges = vec![vec![0., 0.]];
+    for q in &mut s.context.quotes {
+        q.unit = 1e-150;
+        q.raw_value = 0.;
+    }
+    // Independent equal-weight deltas give the Euclidean norm. At (d,d)
+    // the mixed derivative is minus the diagonal, scaled by the squared quote slope.
+    let d = 3.5e-17;
+    s.sbm.buckets.truncate(1);
+    s.sbm.inter_bucket_corr.clear();
+    let b = &mut s.sbm.buckets[0];
+    b.delta_sensitivities.fill(d);
+    b.delta_risk_weights.fill(1.);
+    b.intra_bucket_corr = vec![1., 0., 0., 1.];
+    b.vega_sensitivities.clear();
+    b.vega_risk_weights.clear();
+    b.curvature_up_pnl.fill(0.);
+    b.curvature_down_pnl.fill(0.);
+    b.curvature_shock_weights.fill(0.);
+    let p = prepare_qccp_clearing_frtb_bnb_v17(&s).unwrap();
+    for solve in [
+        solve_qccp_clearing_frtb_exhaustive_v17,
+        solve_qccp_clearing_frtb_bnb_v17,
+    ] {
+        let w = solve(&p, usize::MAX).unwrap().winner.unwrap();
+        let h = w.bilateral_capital.d2;
+        let expected = 1e292 / (2. * 2_f64.sqrt() * d);
+        assert!((h[0][0] / expected - 1.).abs() < 1e-14);
+        assert!((h[0][1] / expected + 1.).abs() < 1e-14);
+        assert_eq!(h[0][1], h[1][0]);
+    }
+}
+
+#[test]
+fn tight_cap_retains_high_curvature_winner_at_squared_baseline_correlations() {
+    let mut s = fixture();
+    s.axes.routes = vec![QccpClearingFrtbRouteV17::Bilateral];
+    s.axes.books = vec![QccpClearingFrtbBookV17::Trading];
+    s.axes.compression_lots = vec![0];
+    s.sbm.buckets.truncate(2);
+    s.sbm.exotic_residual_notionals.clear();
+    s.sbm.other_residual_notionals.clear();
+    for b in &mut s.sbm.buckets {
+        b.vega_sensitivities.clear();
+        b.vega_risk_weights.clear();
+        b.delta_risk_weights.fill(0.);
+        b.curvature_up_pnl.fill(-100.);
+        b.curvature_down_pnl.fill(-50.);
+        b.curvature_shock_weights.fill(0.);
+    }
+    // K1² + K2² + 2 * gamma * S1 * S2 where S1=200 and S2=100.
+    let expected = (30_000.0_f64 + 25_000. * 0.65 * 0.65 + 50_000. * 0.35 * 0.35).sqrt();
+    s.capital_cap = Some(expected + 1e-8);
+    let p = prepare_qccp_clearing_frtb_bnb_v17(&s).unwrap();
+    let ex = solve_qccp_clearing_frtb_exhaustive_v17(&p, usize::MAX).unwrap();
+    let bnb = solve_qccp_clearing_frtb_bnb_v17(&p, usize::MAX).unwrap();
+    let w = bnb.winner.as_ref().unwrap();
+    assert!((w.bilateral_capital.val - expected).abs() < 1e-12);
+    assert!(w.interval_proof.contains(w.objective.val));
+    assert!(
+        compare_qccp_clearing_frtb_reports_v17(&ex, &bnb)
+            .unwrap()
+            .financial_bits_equal
+    );
+}
+
+#[test]
 fn exhaustive_and_bnb_have_bit_exact_financial_parity() {
     let prepared = prepare_qccp_clearing_frtb_bnb_v17(&fixture()).unwrap();
     assert_eq!(prepared.cardinality(), 384);
@@ -359,6 +433,26 @@ fn dual2_quote_derivatives_match_central_finite_differences_and_symmetric_hessia
         "fd={d2_00_fd} ad={}",
         w.objective.d2[0][0]
     );
+}
+
+#[test]
+fn capital_cap_is_inclusive_at_the_exact_leaf_charge() {
+    let mut s = fixture();
+    let p = prepare_qccp_clearing_frtb_bnb_v17(&s).unwrap();
+    let w = evaluate_qccp_clearing_frtb_decision_v17(&p, 0)
+        .unwrap()
+        .unwrap();
+    let charge = w.qccp_capital.unwrap_or(w.bilateral_capital).val;
+    for (cap, feasible) in [(charge, true), (charge.next_down(), false)] {
+        s.capital_cap = Some(cap);
+        let p = prepare_qccp_clearing_frtb_bnb_v17(&s).unwrap();
+        let leaf = evaluate_qccp_clearing_frtb_decision_v17(&p, 0).unwrap();
+        let ex = solve_qccp_clearing_frtb_exhaustive_v17(&p, 1).unwrap();
+        let bnb = solve_qccp_clearing_frtb_bnb_v17(&p, 1).unwrap();
+        assert_eq!(leaf.is_some(), feasible);
+        assert_eq!(ex.winner.is_some(), feasible);
+        assert_eq!(bnb.winner.is_some(), feasible);
+    }
 }
 
 #[test]
@@ -673,4 +767,126 @@ fn version_free_domain_aliases_resolve_and_execute_cleanly() {
     let err: QccpClearingFrtbBnbError =
         evaluate_qccp_clearing_frtb_decision(&prepared, prepared.cardinality()).unwrap_err();
     assert!(matches!(err, QccpClearingFrtbBnbError::InvalidInput(_)));
+}
+
+#[test]
+fn clearing_certificate_rejects_overflowing_external_counts() {
+    let grid = prepare_qccp_clearing_frtb_bnb_v17(&fixture()).unwrap();
+    let mut report = solve_qccp_clearing_frtb_bnb_v17(&grid, usize::MAX).unwrap();
+    report.priced_leaves = usize::MAX;
+    report.pruned_leaves = report.full_cardinality + 1;
+    assert!(compare_qccp_clearing_frtb_reports_v17(&report, &report).is_err());
+}
+
+#[test]
+fn clearing_parity_includes_the_regulatory_profiles_and_member_amounts() {
+    let mut input = fixture();
+    input.axes.routes = vec![QccpClearingFrtbRouteV17::Qccp];
+    input.axes.books.truncate(1);
+    input.axes.compression_lots.truncate(1);
+    input.axes.quote_hedges.truncate(1);
+    input.axes.client_account_routes.truncate(1);
+    input.axes.default_fund_routes.truncate(1);
+
+    for nfra in [false, true] {
+        let sbm = |local| {
+            if local {
+                FrtbSbmRegulatoryProfileV17::NfraOrder4Annex14V17
+            } else {
+                FrtbSbmRegulatoryProfileV17::BaselMar21
+            }
+        };
+        let qccp = |local| {
+            if local {
+                QccpRegulatoryProfileV17::NfraOrder4Annex10V17
+            } else {
+                QccpRegulatoryProfileV17::BaselCre54
+            }
+        };
+        input.sbm.profile = sbm(nfra);
+        input.qccp.profile = qccp(nfra);
+        let grid = prepare_qccp_clearing_frtb_bnb_v17(&input).unwrap();
+        let report = solve_qccp_clearing_frtb_bnb_v17(&grid, usize::MAX).unwrap();
+        let winner = report.winner.as_ref().unwrap();
+        assert_eq!(winner.sbm.profile, input.sbm.profile);
+        assert_eq!(winner.qccp.as_ref().unwrap().profile, input.qccp.profile);
+        for case in 0..3 {
+            let mut changed = report.clone();
+            let w = changed.winner.as_mut().unwrap();
+            let cleared = w.qccp.as_mut().unwrap();
+            match case {
+                0 => w.sbm.profile = sbm(!nfra),
+                1 => cleared.profile = qccp(!nfra),
+                _ => cleared.members[0].ead.d1[0] += 1.,
+            }
+            let parity = compare_qccp_clearing_frtb_reports_v17(&report, &changed).unwrap();
+            assert_eq!(parity.parity_diff, 0.);
+            assert!(!parity.financial_bits_equal, "case {case}, NFRA {nfra}");
+        }
+    }
+}
+
+#[test]
+fn clearing_certificate_reconciles_winner_and_route_metadata() {
+    let mut input = fixture();
+    input.axes.routes = vec![QccpClearingFrtbRouteV17::Qccp];
+    let grid = prepare_qccp_clearing_frtb_bnb_v17(&input).unwrap();
+    let report = solve_qccp_clearing_frtb_bnb_v17(&grid, usize::MAX).unwrap();
+    compare_qccp_clearing_frtb_reports_v17(&report, &report).unwrap();
+    for case in 0..7 {
+        let mut bad = report.clone();
+        let winner = bad.winner.as_mut().unwrap();
+        match case {
+            0 => winner.decision.rank = bad.full_cardinality,
+            1 => winner.cap_status = QccpClearingFrtbCapStatusV17::NotApplicable,
+            2 => winner.qccp = None,
+            3 => winner.sbm.charge.val += 1.,
+            4 => winner.decision.quote_hedge_coordinates.clear(),
+            5 => bad.search_domain_lower_bound = None,
+            _ => winner.qccp.as_mut().unwrap().total_k_cm.val += 1.,
+        }
+        assert!(
+            compare_qccp_clearing_frtb_reports_v17(&bad, &bad).is_err(),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn quote_cost_and_derivatives_fit_even_when_unweighted_terms_do_not() {
+    // One uncapped trading route, no market charges. Cost is 1e-6 times the
+    // squared normalized quote, so the Hessian is 2e-6 per squared unit.
+    for (raw, shift, unit, price, delta, gamma) in [
+        (1e155, 0., 1., 1e304, 2e149, 2e-6),
+        (1e308, 1e308, 1e308, 4e-6, 4e-314, 0.),
+        (0., 0., 1e-155, 0., 0., 2e304),
+    ] {
+        let mut s = fixture();
+        s.axes.routes = vec![QccpClearingFrtbRouteV17::Bilateral];
+        s.axes.books = vec![QccpClearingFrtbBookV17::Trading];
+        s.axes.compression_lots = vec![0];
+        s.axes.quote_hedges = vec![vec![shift, 0.]];
+        s.sbm.buckets.clear();
+        s.sbm.inter_bucket_corr.clear();
+        s.sbm.exotic_residual_notionals.clear();
+        s.sbm.other_residual_notionals.clear();
+        for q in &mut s.context.quotes {
+            q.raw_value = 0.;
+            q.unit = 1.;
+        }
+        s.context.quotes[0].raw_value = raw;
+        s.context.quotes[0].unit = unit;
+        let p = prepare_qccp_clearing_frtb_bnb_v17(&s).unwrap();
+        let ex = solve_qccp_clearing_frtb_exhaustive_v17(&p, usize::MAX).unwrap();
+        let opt = solve_qccp_clearing_frtb_bnb_v17(&p, usize::MAX).unwrap();
+        assert!(
+            compare_qccp_clearing_frtb_reports_v17(&ex, &opt)
+                .unwrap()
+                .financial_bits_equal
+        );
+        let x = opt.winner.unwrap().objective;
+        for (v, expected) in [(x.val, price), (x.d1[0], delta), (x.d2[0][0], gamma)] {
+            assert!((v - expected).abs() <= 3e-15 * expected + f64::from_bits(1));
+        }
+    }
 }

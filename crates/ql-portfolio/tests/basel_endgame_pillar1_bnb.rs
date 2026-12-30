@@ -1,9 +1,83 @@
 use ql_portfolio::{
-    BaselEndgameBnbError, BaselEndgamePillar1Spec, prepare_basel_endgame_pillar1_bnb,
-    solve_basel_endgame_pillar1_bnb, solve_basel_endgame_pillar1_exhaustive,
-    solve_prepared_basel_endgame_pillar1_bnb,
+    BaselEndgameBnbError, BaselEndgamePillar1Spec, BaselEndgameWinner, EndgameInterval,
+    prepare_basel_endgame_pillar1_bnb, solve_basel_endgame_pillar1_bnb,
+    solve_basel_endgame_pillar1_exhaustive, solve_prepared_basel_endgame_pillar1_bnb,
 };
 use ql_xva::BaselEndgameSpec;
+
+fn assert_same_winner<const Q: usize>(a: &BaselEndgameWinner<Q>, b: &BaselEndgameWinner<Q>) {
+    assert_eq!(a, b);
+    assert_eq!(
+        a.capital_requirement.val.to_bits(),
+        b.capital_requirement.val.to_bits()
+    );
+    for (x, y) in [
+        (a.capital_requirement, b.capital_requirement),
+        (a.hqla, b.hqla),
+        (a.lcr, b.lcr),
+        (a.nsfr, b.nsfr),
+    ] {
+        assert_eq!(x.into_parts(), y.into_parts());
+    }
+}
+
+#[test]
+fn finite_endgame_bounds_keep_their_midpoint_in_the_interval() {
+    for (lo, hi) in [
+        (f64::MAX, f64::MAX),
+        (1e308, 1.5e308),
+        (-f64::MAX, f64::MAX),
+        (0., f64::from_bits(1)),
+    ] {
+        let b = EndgameInterval::new(lo, hi).unwrap();
+        assert!((lo..=hi).contains(&b.midpoint()));
+    }
+}
+
+#[test]
+fn prepared_bounds_keep_net_asset_risk_and_caller_ties() {
+    let high = BaselEndgameSpec {
+        rwa_model: 100.,
+        total_exposure: 100.,
+        derivative_asset: 60.,
+        derivative_liability: 5.,
+        collateral_vm: 10.,
+        pfe: 5.,
+        leverage_min: 0.1,
+        ..Default::default()
+    };
+    let low = BaselEndgameSpec {
+        derivative_asset: 30.,
+        collateral_vm: -5.,
+        ..high.clone()
+    };
+    let mut candidates = vec![high; 32];
+    candidates[8] = low.clone();
+    candidates[20] = low;
+    for (reversed, expected) in [(false, 8), (true, 20)] {
+        let spec = BaselEndgamePillar1Spec {
+            candidates: candidates.clone(),
+            capital_cap: 23.,
+            reversed,
+        };
+        let prepared = prepare_basel_endgame_pillar1_bnb(&spec).unwrap();
+        let fast = solve_prepared_basel_endgame_pillar1_bnb::<17>(&prepared).unwrap();
+        let full = solve_basel_endgame_pillar1_exhaustive::<17>(&spec).unwrap();
+        assert!(fast.nodes_visited < full.nodes_visited);
+        let w = fast.winner.unwrap();
+        assert_same_winner(&w, full.winner.as_ref().unwrap());
+        assert_eq!(w.candidate_index, expected);
+        // 8 + 0.1 * (100 + 1.4 * (30 - 5 + 5 + 5)).
+        assert!((w.capital_requirement.val - 22.9).abs() < 1e-13);
+        for (i, sign) in [(11, -1.), (12, 1.), (13, -1.), (14, 1.)] {
+            assert!((w.capital_requirement.d1[i] - sign * 0.14).abs() < 1e-14);
+            assert!((w.capital_requirement.d2[i][16] - sign * 1.4).abs() < 1e-14);
+        }
+        assert!(fast.certified_lower <= full.certified_lower);
+        assert!(fast.certified_upper >= full.certified_upper);
+        assert!((fast.certified_upper - 25.).abs() < 1e-12);
+    }
+}
 
 #[test]
 fn bnb_matches_single_candidate_and_is_stack_safe() {
@@ -106,12 +180,7 @@ fn bnb_prunes_dominated_subtrees_matches_exhaustive_and_lifts_exact_dual2_sensit
     let w_bnb = bnb.winner.as_ref().unwrap();
     let w_exh = exh.winner.as_ref().unwrap();
     assert_eq!(w_bnb.candidate_index, 43);
-    assert_eq!(w_bnb.candidate_index, w_exh.candidate_index);
-    assert_eq!(
-        w_bnb.capital_requirement.val.to_bits(),
-        w_exh.capital_requirement.val.to_bits()
-    );
-    assert_eq!(w_bnb.branch, w_exh.branch);
+    assert_same_winner(w_bnb, w_exh);
     assert!(bnb.certified_lower <= w_exh.capital_requirement.val);
     assert!(bnb.certified_upper >= w_exh.capital_requirement.val);
 
@@ -144,7 +213,7 @@ fn bnb_matches_exhaustive_failure_contract_on_pruned_ratio_overflow_and_cross_ca
         tier1_capital: 20.0,
         total_exposure: 100.0,
         hqla_level1: 1.0e308,
-        outflows: 0.0, // net = 1e-14 => lcr = 1e308 / 1e-14 = inf
+        outflows: 0.0, // Positive HQLA without a denominator is invalid.
         ..Default::default()
     };
     let mut cands = vec![good.clone(); 16];
@@ -209,24 +278,7 @@ fn bnb_matches_exhaustive_failure_contract_on_pruned_ratio_overflow_and_cross_ca
     };
     let bnb = solve_basel_endgame_pillar1_bnb::<4>(&spec_box_overflow).unwrap();
     let exh = solve_basel_endgame_pillar1_exhaustive::<4>(&spec_box_overflow).unwrap();
-    assert_eq!(
-        bnb.winner.as_ref().unwrap().candidate_index,
-        exh.winner.as_ref().unwrap().candidate_index
-    );
-    assert_eq!(
-        bnb.winner
-            .as_ref()
-            .unwrap()
-            .capital_requirement
-            .val
-            .to_bits(),
-        exh.winner
-            .as_ref()
-            .unwrap()
-            .capital_requirement
-            .val
-            .to_bits()
-    );
+    assert_same_winner(bnb.winner.as_ref().unwrap(), exh.winner.as_ref().unwrap());
     assert!(bnb.certified_lower.is_finite() && bnb.certified_upper.is_finite());
     assert!(bnb.certified_lower <= exh.winner.as_ref().unwrap().capital_requirement.val);
     assert!(bnb.certified_upper >= exh.certified_upper);

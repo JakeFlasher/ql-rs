@@ -7,8 +7,10 @@
 //! - ORE/QuantExt `qle/termstructures/commoditybasispricecurve.hpp`
 //! - ORE/QuantExt `qle/termstructures/commodityaveragebasispricecurve.hpp`
 
+use crate::apo_moments::{in_units, match_lognormal, quote_unit, quoted_covariance, weight_total};
 use crate::futures_curve::CommodityFuturesCurve;
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
+use ql_math::scaled_math::{mul_ratio, scaled_sqrt};
 use ql_vol::{StrippedVolSurface, StripperVolModel, black76_with_difference, implied_black_vol};
 use thiserror::Error;
 
@@ -240,28 +242,24 @@ impl<T: Real> CommodityApoSmileSlice<T> {
                 return fin(self.implied_vols[0]);
             }
             let m = moneyness.val();
-            if m <= self.moneyness[0] {
-                return match strike_extrap {
-                    CommodityApoStrikeExtrapolation::Flat => fin(self.implied_vols[0]),
-                    CommodityApoStrikeExtrapolation::Linear => {
-                        let dm = self.moneyness[1] - self.moneyness[0];
-                        let slope = (self.implied_vols[1] - self.implied_vols[0]) / dm;
-                        let v = self.implied_vols[0] + slope * (moneyness - self.moneyness[0]);
-                        fin(v.max_val(T::from_f64(MIN_EXTRAPOLATED_VOL)))
-                    }
+            if m <= self.moneyness[0] || m >= self.moneyness[n - 1] {
+                let (i, j) = if m <= self.moneyness[0] {
+                    (0, 1)
+                } else {
+                    (n - 1, n - 2)
                 };
-            }
-            if m >= self.moneyness[n - 1] {
-                return match strike_extrap {
-                    CommodityApoStrikeExtrapolation::Flat => fin(self.implied_vols[n - 1]),
-                    CommodityApoStrikeExtrapolation::Linear => {
-                        let dm = self.moneyness[n - 1] - self.moneyness[n - 2];
-                        let slope = (self.implied_vols[n - 1] - self.implied_vols[n - 2]) / dm;
-                        let v =
-                            self.implied_vols[n - 1] + slope * (moneyness - self.moneyness[n - 1]);
-                        fin(v.max_val(T::from_f64(MIN_EXTRAPOLATED_VOL)))
-                    }
-                };
+                let edge = self.implied_vols[i];
+                if strike_extrap == CommodityApoStrikeExtrapolation::Flat {
+                    return fin(edge);
+                }
+                let slope = (self.implied_vols[j] - edge) / (self.moneyness[j] - self.moneyness[i]);
+                let v = edge + slope * (moneyness - self.moneyness[i]);
+                // A quoted boundary is still a surface node.
+                return fin(if m == self.moneyness[i] {
+                    v
+                } else {
+                    v.max_val(T::from_f64(MIN_EXTRAPOLATED_VOL))
+                });
             }
             let idx = self
                 .moneyness
@@ -280,6 +278,8 @@ impl<T: Real> CommodityApoSmileSlice<T> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommodityApoSurface<T: Real = f64> {
     slices: Vec<CommodityApoSmileSlice<T>>,
+    // Rounding a negative average before applying its shift can erase its distance to zero.
+    shifted_forwards: Vec<T>,
     config: CommodityApoSurfaceConfig<T>,
 }
 
@@ -336,10 +336,10 @@ impl<T: Real> CommodityApoSurface<T> {
             let beta = config.decorrelation_beta;
             let disp = config.displacement;
             let mut slices = Vec::with_capacity(periods.len());
+            let mut shifted_forwards = Vec::with_capacity(periods.len());
 
             for period in periods {
                 let n = period.observations.len();
-                let mut w_sum = 0.0_f64;
                 for obs in &period.observations {
                     if !obs.fixing_time.is_finite()
                         || !obs.contract_maturity.is_finite()
@@ -353,17 +353,17 @@ impl<T: Real> CommodityApoSurface<T> {
                             "invalid APO observation fixing time, maturity, or weight",
                         ));
                     }
-                    w_sum += obs.weight;
                 }
-                if !w_sum.is_finite() || w_sum <= 0.0 {
-                    return Err(CommoditySurfaceBasisError::InvalidInput(
-                        "observation weights must sum to a finite positive value",
-                    ));
-                }
+                let (unit, w_sum) = weight_total(period.observations.iter().map(|o| o.weight));
                 let mut shifted_wf = Vec::with_capacity(n);
-                let mut avg_fwd = T::zero();
+                let mut forward_terms = Vec::with_capacity(n);
                 for obs in &period.observations {
-                    let w = obs.weight / w_sum;
+                    let w = (obs.weight / unit) / w_sum;
+                    if w == 0. {
+                        return Err(CommoditySurfaceBasisError::InvalidInput(
+                            "normalized observation weight underflows",
+                        ));
+                    }
                     let f = base_forward(obs.contract_maturity)?;
                     if !f.all_lanes_finite() {
                         return Err(CommoditySurfaceBasisError::NumericalFailure(
@@ -377,10 +377,18 @@ impl<T: Real> CommodityApoSurface<T> {
                             price: f_sh.val(),
                         });
                     }
-                    shifted_wf.push(f_sh * w);
-                    avg_fwd += f * w;
+                    forward_terms.push((Wide::from_f64(w), [f]));
+                    shifted_wf.push(f_sh);
                 }
-                let m1 = avg_fwd + disp;
+                let avg_fwd = T::sum_products(&forward_terms);
+                let m1 = if avg_fwd.val() < 0. {
+                    for ((_, [f]), &shifted) in forward_terms.iter_mut().zip(&shifted_wf) {
+                        *f = shifted;
+                    }
+                    T::sum_products(&forward_terms)
+                } else {
+                    avg_fwd + disp
+                };
                 if !is_pos(m1) {
                     return Err(CommoditySurfaceBasisError::NonPositiveForwardPrice {
                         time: period.expiry,
@@ -396,14 +404,18 @@ impl<T: Real> CommodityApoSurface<T> {
                 }
 
                 // Normalize before forming products so the variance is independent of price units.
-                for wf in &mut shifted_wf {
-                    *wf /= m1;
+                for (f, (w, _)) in shifted_wf.iter_mut().zip(forward_terms) {
+                    *f = mul_ratio(T::from_f64(w.to_f64()), *f, m1);
                 }
 
                 // Only the strict lower triangle is used. Keep active zero-beta sensitivities.
                 let mut rho = Vec::new();
                 if beta != T::zero() || beta.has_nonzero_derivative_lanes() {
-                    rho.reserve(n * (n - 1) / 2);
+                    let too_large = CommoditySurfaceBasisError::InvalidInput(
+                        "APO correlation matrix too large",
+                    );
+                    let entries = n.checked_mul(n - 1).ok_or_else(|| too_large.clone())? / 2;
+                    rho.try_reserve_exact(entries).map_err(|_| too_large)?;
                     for (i, obs) in period.observations.iter().enumerate() {
                         for prev in &period.observations[..i] {
                             let dt = (obs.contract_maturity - prev.contract_maturity).abs();
@@ -418,7 +430,11 @@ impl<T: Real> CommodityApoSurface<T> {
                 let mut total_variances = Vec::with_capacity(moneyness_grid.len());
 
                 for &m_lvl in moneyness_grid {
-                    let strike = m1 * m_lvl - disp;
+                    let strike = if avg_fwd.val() < -0.5 * disp.val() {
+                        m1.mul_add(T::from_f64(m_lvl), -disp)
+                    } else {
+                        avg_fwd * m_lvl + disp * (m_lvl - 1.)
+                    };
                     if !is_pos(strike + disp) {
                         return Err(CommoditySurfaceBasisError::InvalidInput(
                             "shifted strike must be > 0",
@@ -436,42 +452,40 @@ impl<T: Real> CommodityApoSurface<T> {
                         obs_vols.push(v);
                     }
 
-                    // Turnbull-Wakeman two-moment centered variance using exp_m1 / ln_1p.
-                    let mut rel_var = T::zero();
-                    let mut correlations = rho.iter().copied();
-                    for i in 0..n {
-                        let ti = period.observations[i].fixing_time;
-                        let c_ii = obs_vols[i] * obs_vols[i] * ti;
-                        rel_var += shifted_wf[i] * shifted_wf[i] * c_ii.exp_m1();
-                        for j in 0..i {
-                            let t_min = ti.min(period.observations[j].fixing_time);
-                            let corr = correlations.next().unwrap_or_else(T::one);
-                            let c_ij = corr * obs_vols[i] * obs_vols[j] * t_min;
-                            rel_var += shifted_wf[i] * shifted_wf[j] * c_ij.exp_m1() * 2.0;
-                        }
+                    let unit =
+                        quote_unit(&obs_vols, period.observations.iter().map(|o| o.fixing_time));
+                    for vol in &mut obs_vols {
+                        *vol = in_units(*vol, unit);
                     }
-
-                    if !rel_var.all_lanes_finite() || rel_var.val() < -1e-10 {
+                    let mut correlations = rho.iter().copied();
+                    let (sd, rv) = match_lognormal(&shifted_wf, unit, |i, j| {
+                        let ti = period.observations[i].fixing_time;
+                        let corr = if i == j {
+                            T::one()
+                        } else {
+                            correlations.next().unwrap_or_else(T::one)
+                        };
+                        quoted_covariance(
+                            obs_vols[i],
+                            obs_vols[j],
+                            corr,
+                            ti.min(period.observations[j].fixing_time),
+                        )
+                    });
+                    if !rv.valid() {
                         return Err(CommoditySurfaceBasisError::NumericalFailure(
                             "Turnbull-Wakeman matched variance is negative or non-finite",
                         ));
                     }
-                    let total_var = if rel_var.val() > 0.0 {
-                        fin(rel_var.ln_1p())?
-                    } else {
-                        T::zero()
-                    };
-                    let sigma = if total_var.val() > 0.0 {
-                        fin((total_var / period.expiry).sqrt())?
-                    } else {
-                        T::zero()
-                    };
+                    let total_var = fin(sd * sd)?;
+                    let sigma = fin(sd / period.expiry.sqrt())?;
 
                     strikes.push(strike);
                     implied_vols.push(sigma);
                     total_variances.push(total_var);
                 }
 
+                shifted_forwards.push(m1);
                 slices.push(CommodityApoSmileSlice {
                     expiry: period.expiry,
                     average_forward: fin(avg_fwd)?,
@@ -483,7 +497,11 @@ impl<T: Real> CommodityApoSurface<T> {
                 });
             }
 
-            Ok(Self { slices, config })
+            Ok(Self {
+                slices,
+                shifted_forwards,
+                config,
+            })
         })
     }
 
@@ -558,29 +576,38 @@ impl<T: Real> CommodityApoSurface<T> {
     /// Interpolated APO average forward $\bar{F}(t)$ across APO expiries (linear with flat
     /// boundary extrapolation).
     pub fn average_forward(&self, expiry: f64) -> Res<T> {
-        TapeScope::rollback_on_err(|| {
-            if !expiry.is_finite() || expiry < 0.0 {
-                return Err(CommoditySurfaceBasisError::InvalidInput(
-                    "query expiry must be finite and >= 0",
-                ));
+        TapeScope::rollback_on_err(|| self.forward(expiry, false))
+    }
+
+    fn forward(&self, expiry: f64, shifted: bool) -> Res<T> {
+        if !expiry.is_finite() || expiry < 0.0 {
+            return Err(CommoditySurfaceBasisError::InvalidInput(
+                "query expiry must be finite and >= 0",
+            ));
+        }
+        let m = self.slices.len();
+        let at = |i: usize| {
+            if shifted {
+                self.shifted_forwards[i]
+            } else {
+                self.slices[i].average_forward
             }
-            let m = self.slices.len();
-            if expiry <= self.slices[0].expiry {
-                return fin(self.slices[0].average_forward);
-            }
-            if expiry >= self.slices[m - 1].expiry {
-                return fin(self.slices[m - 1].average_forward);
-            }
-            let i = self
-                .slices
-                .partition_point(|s| s.expiry <= expiry)
-                .saturating_sub(1)
-                .min(m - 2);
-            let s0 = &self.slices[i];
-            let s1 = &self.slices[i + 1];
-            let alpha = (expiry - s0.expiry) / (s1.expiry - s0.expiry);
-            fin(s0.average_forward + (s1.average_forward - s0.average_forward) * alpha)
-        })
+        };
+        if expiry <= self.slices[0].expiry {
+            return fin(at(0));
+        }
+        if expiry >= self.slices[m - 1].expiry {
+            return fin(at(m - 1));
+        }
+        let i = self
+            .slices
+            .partition_point(|s| s.expiry <= expiry)
+            .saturating_sub(1)
+            .min(m - 2);
+        let s0 = &self.slices[i];
+        let s1 = &self.slices[i + 1];
+        let alpha = (expiry - s0.expiry) / (s1.expiry - s0.expiry);
+        fin(blend(at(i), at(i + 1), alpha))
     }
 
     /// Log-linearly interpolated discount factor $D(t)$ with $D(0) = 1$.
@@ -595,13 +622,14 @@ impl<T: Real> CommodityApoSurface<T> {
                 return Ok(T::one());
             }
             let m = self.slices.len();
-            if expiry <= self.slices[0].expiry {
-                let s0 = &self.slices[0];
-                return fin((s0.discount_factor.ln() * (expiry / s0.expiry)).exp());
-            }
-            if expiry >= self.slices[m - 1].expiry {
-                let sl = &self.slices[m - 1];
-                return fin((sl.discount_factor.ln() * (expiry / sl.expiry)).exp());
+            if expiry <= self.slices[0].expiry || expiry >= self.slices[m - 1].expiry {
+                let edge = &self.slices[if expiry <= self.slices[0].expiry {
+                    0
+                } else {
+                    m - 1
+                }];
+                let ratio = Wide::from_f64(expiry) / Wide::from_f64(edge.expiry);
+                return fin(T::sum_products(&[(ratio, [edge.discount_factor.ln()])]).exp());
             }
             let i = self
                 .slices
@@ -636,7 +664,9 @@ impl<T: Real> CommodityApoSurface<T> {
                 return match self.config.time_extrapolation {
                     CommodityApoTimeExtrapolation::FlatVolatility => fin(v_last),
                     CommodityApoTimeExtrapolation::FlatVariance => {
-                        fin(v_last * (self.slices[m - 1].expiry / expiry).sqrt())
+                        let ratio =
+                            Wide::from_f64(self.slices[m - 1].expiry) / Wide::from_f64(expiry);
+                        fin(T::sum_products(&[(scaled_sqrt(ratio), [v_last])]))
                     }
                 };
             }
@@ -649,20 +679,16 @@ impl<T: Real> CommodityApoSurface<T> {
             let s1 = &self.slices[i + 1];
             let v0 = s0.implied_vol_at_moneyness(moneyness, sx)?;
             let v1 = s1.implied_vol_at_moneyness(moneyness, sx)?;
-            let w0 = v0 * v0 * s0.expiry;
-            let w1 = v1 * v1 * s1.expiry;
-            let alpha = (expiry - s0.expiry) / (s1.expiry - s0.expiry);
-            let w = w0 + (w1 - w0) * alpha;
-            if !w.all_lanes_finite() || w.val() < 0.0 {
-                return Err(CommoditySurfaceBasisError::NumericalFailure(
-                    "interpolated APO total variance is negative or non-finite",
-                ));
-            }
-            if w.val() == 0.0 {
-                Ok(T::zero())
-            } else {
-                fin((w / expiry).sqrt())
-            }
+            let scale = |v, t, dt| {
+                let r = Wide::from_f64(t) * Wide::from_f64(dt)
+                    / (Wide::from_f64(s1.expiry - s0.expiry) * Wide::from_f64(expiry));
+                T::sum_products(&[(scaled_sqrt(r), [v])])
+            };
+            fin(ql_math::correlated_difference_std_dev(
+                scale(v0, s0.expiry, s1.expiry - expiry),
+                scale(v1, s1.expiry, expiry - s0.expiry),
+                T::zero(),
+            ))
         })
     }
 
@@ -676,15 +702,14 @@ impl<T: Real> CommodityApoSurface<T> {
                     "shifted query strike must be finite and > 0",
                 ));
             }
-            let fwd = self.average_forward(expiry)?;
-            let f_sh = fwd + disp;
+            let f_sh = self.forward(expiry, true)?;
             if !is_pos(f_sh) {
                 return Err(CommoditySurfaceBasisError::NonPositiveForwardPrice {
                     time: expiry,
                     price: f_sh.val(),
                 });
             }
-            self.implied_vol_by_moneyness(expiry, k_sh / f_sh)
+            self.implied_vol_by_moneyness(expiry, mul_ratio(T::one(), k_sh, f_sh))
         })
     }
 
@@ -692,7 +717,7 @@ impl<T: Real> CommodityApoSurface<T> {
     pub fn total_variance(&self, expiry: f64, strike: T) -> Res<T> {
         TapeScope::rollback_on_err(|| {
             let v = self.implied_vol(expiry, strike)?;
-            fin(v * v * expiry)
+            fin(T::sum_products(&[(Wide::from_f64(expiry), [v, v])]))
         })
     }
 
@@ -703,7 +728,7 @@ impl<T: Real> CommodityApoSurface<T> {
             let df = self.discount_factor(expiry)?;
             let vol = self.implied_vol(expiry, strike)?;
             let disp = self.config.displacement;
-            let f_sh = fwd + disp;
+            let f_sh = self.forward(expiry, true)?;
             let k_sh = strike + disp;
             if !is_pos(f_sh) || !is_pos(k_sh) {
                 return Err(CommoditySurfaceBasisError::InvalidInput(
@@ -713,7 +738,11 @@ impl<T: Real> CommodityApoSurface<T> {
             let undisc = black76_with_difference(
                 f_sh,
                 k_sh,
-                fwd - strike,
+                if fwd.val() < -0.5 * disp.val() {
+                    f_sh - k_sh
+                } else {
+                    fwd - strike
+                },
                 vol,
                 T::from_f64(expiry),
                 is_call,
@@ -910,6 +939,12 @@ pub enum CommodityBasisInterpolation {
     PiecewiseLinear,
 }
 
+// Signed price and basis levels can span more than f64::MAX.
+fn blend<T: Real>(a: T, b: T, alpha: f64) -> T {
+    let fraction = Wide::from_f64(alpha);
+    T::sum_products(&[(Wide::from_f64(1.) - fraction, [a]), (fraction, [b])])
+}
+
 fn eval_basis_grid<T: Real>(
     times: &[f64],
     values: &[T],
@@ -945,30 +980,9 @@ fn eval_basis_grid<T: Real>(
                 .saturating_sub(1)
                 .min(n - 2);
             let alpha = (t - times[idx]) / (times[idx + 1] - times[idx]);
-            fin(values[idx] + (values[idx + 1] - values[idx]) * alpha)
+            fin(blend(values[idx], values[idx + 1], alpha))
         }
     }
-}
-
-fn combine_base_and_basis<T: Real>(
-    base: T,
-    basis: T,
-    config: CommodityBasisCurveConfig,
-    time: f64,
-) -> Res<T> {
-    let px = match config.convention {
-        CommodityBasisConvention::Additive => base + basis,
-        CommodityBasisConvention::Subtractive => base - basis,
-        CommodityBasisConvention::Multiplicative => base * basis,
-    };
-    let px = fin(px)?;
-    if config.enforce_positive_price && px.val() <= 0.0 {
-        return Err(CommoditySurfaceBasisError::NonPositiveForwardPrice {
-            time,
-            price: px.val(),
-        });
-    }
-    Ok(px)
 }
 
 // ============================================================================
@@ -1037,6 +1051,9 @@ pub struct CommodityBasisPriceCurve<T: Real = f64> {
     base_curve: CommodityBaseForwardCurve<T>,
     pillar_times: Vec<f64>,
     pillar_bases: Vec<T>,
+    // For market spread quotes, a rounded ratio can lose the entire spread.
+    // Both representations are immutable and travel with a curve snapshot.
+    ratio_offsets: Option<Vec<T>>,
     config: CommodityBasisCurveConfig,
 }
 
@@ -1081,6 +1098,8 @@ impl<T: Real> CommodityBasisPriceCurve<T> {
             let curve = Self {
                 base_curve,
                 pillar_times,
+                ratio_offsets: (config.convention == CommodityBasisConvention::Multiplicative)
+                    .then(|| pillar_bases.iter().map(|&b| b - T::one()).collect()),
                 pillar_bases,
                 config,
             };
@@ -1152,18 +1171,39 @@ impl<T: Real> CommodityBasisPriceCurve<T> {
         TapeScope::rollback_on_err(|| self.base_curve.price_validated(t))
     }
 
+    // A spread query still validates the outright, including positivity.
+    fn local_or_spread(&self, t: f64, spread: bool) -> Res<T> {
+        let base = self.base_curve.price_validated(t)?;
+        let (price, basis) = if let Some(grid) = &self.ratio_offsets {
+            let d = eval_basis_grid(&self.pillar_times, grid, self.config.interpolation, t)?;
+            let local = if d.val().abs() < 0.5 {
+                base.mul_add(d, base)
+            } else {
+                base * self.basis(t)?
+            };
+            (local, if spread { base * d } else { T::zero() })
+        } else {
+            let b = self.basis(t)?;
+            let local = if self.config.convention == CommodityBasisConvention::Additive {
+                base + b
+            } else {
+                base - b
+            };
+            (local, b)
+        };
+        let price = fin(price)?;
+        if self.config.enforce_positive_price && price.val() <= 0. {
+            return Err(CommoditySurfaceBasisError::NonPositiveForwardPrice {
+                time: t,
+                price: price.val(),
+            });
+        }
+        if spread { fin(basis) } else { Ok(price) }
+    }
+
     /// Outright regional/grade forward price $F_{\text{loc}}(t)$.
     pub fn price(&self, t: f64) -> Res<T> {
-        TapeScope::rollback_on_err(|| {
-            let f_base = self.base_curve.price_validated(t)?;
-            let b = eval_basis_grid(
-                &self.pillar_times,
-                &self.pillar_bases,
-                self.config.interpolation,
-                t,
-            )?;
-            combine_base_and_basis(f_base, b, self.config, t)
-        })
+        TapeScope::rollback_on_err(|| self.local_or_spread(t, false))
     }
 }
 
@@ -1208,20 +1248,31 @@ impl<T: Real> CommodityAverageBasisPillar<T> {
                     "invalid uniform average-basis pillar specification",
                 ));
             }
-            let observation_times = if num_observations == 1 || end_time == start_time {
-                vec![end_time; num_observations]
+            let mut observation_times = Vec::new();
+            observation_times
+                .try_reserve_exact(num_observations)
+                .map_err(|_| {
+                    CommoditySurfaceBasisError::InvalidInput(
+                        "average-basis observation count too large",
+                    )
+                })?;
+            if end_time == start_time {
+                observation_times.resize(num_observations, end_time);
             } else {
                 let dt = (end_time - start_time) / (num_observations as f64);
-                (1..=num_observations)
-                    .map(|j| {
-                        if j == num_observations {
-                            end_time
-                        } else {
-                            start_time + (j as f64) * dt
-                        }
-                    })
-                    .collect()
-            };
+                let mut previous = start_time;
+                for j in 1..num_observations {
+                    let t = start_time + (j as f64) * dt;
+                    if t <= previous || t >= end_time {
+                        return Err(CommoditySurfaceBasisError::InvalidInput(
+                            "unrepresentable uniform observation spacing",
+                        ));
+                    }
+                    observation_times.push(t);
+                    previous = t;
+                }
+                observation_times.push(end_time);
+            }
             Ok(Self {
                 start_time,
                 end_time,
@@ -1330,6 +1381,8 @@ impl<T: Real> CommodityAverageBasisPriceCurve<T> {
             let m = pillars.len();
             let mut pillar_times = Vec::with_capacity(m);
             let mut pillar_bases = Vec::with_capacity(m);
+            let multiplicative = config.convention == CommodityBasisConvention::Multiplicative;
+            let mut ratio_offsets = multiplicative.then(|| Vec::with_capacity(m));
 
             for (k, pillar) in pillars.iter().enumerate() {
                 if !pillar.start_time.is_finite()
@@ -1367,76 +1420,74 @@ impl<T: Real> CommodityAverageBasisPriceCurve<T> {
                 let prev_end = pillar_times.last().copied().unwrap_or(f64::NEG_INFINITY);
                 let cur_end = pillar.end_time;
 
-                let mut known_sum = T::zero();
+                // Interpolate B for additive/subtractive spreads and B-1 for
+                // multiplicative ones. In either case the quote is linear in
+                // the new node, with respective exposures w and w*F_base.
+                let known_nodes = ratio_offsets.as_ref().unwrap_or(&pillar_bases);
+                let one = Wide::from_f64(1.);
+                let mut residual = vec![(one, [pillar.quoted_average_basis, T::one()])];
                 let mut active_coeff = T::zero();
-
                 for (&t_obs, &w) in pillar.observation_times.iter().zip(&weights) {
-                    let base = match config.convention {
-                        CommodityBasisConvention::Additive
-                        | CommodityBasisConvention::Subtractive => None,
-                        CommodityBasisConvention::Multiplicative => {
-                            let fb = base_curve.price_validated(t_obs)?;
-                            if !is_pos(fb) {
-                                return Err(CommoditySurfaceBasisError::BootstrapFailed {
-                                    pillar_index: k,
-                                    reason: "multiplicative bootstrap requires positive base forward",
-                                });
-                            }
-                            Some(fb)
+                    let exposure = if multiplicative {
+                        let base = base_curve.price_validated(t_obs)?;
+                        if !is_pos(base) {
+                            return Err(CommoditySurfaceBasisError::BootstrapFailed {
+                                pillar_index: k,
+                                reason: "multiplicative bootstrap requires positive base forward",
+                            });
                         }
+                        w * base
+                    } else {
+                        w
                     };
-
                     if t_obs <= prev_end {
-                        let b_known = eval_basis_grid(
+                        let b = eval_basis_grid(
                             &pillar_times,
-                            &pillar_bases,
+                            known_nodes,
                             config.interpolation,
                             t_obs,
                         )?;
-                        known_sum += match base {
-                            Some(fb) => w * fb * (b_known - T::one()),
-                            None => w * b_known,
-                        };
+                        residual.push((-one, [exposure, b]));
                     } else if k == 0
                         || config.interpolation == CommodityBasisInterpolation::PiecewiseConstant
                     {
-                        // Every new observation takes the full current pillar.
-                        if let Some(fb) = base {
-                            known_sum -= w * fb;
-                            active_coeff += w * fb;
-                        } else {
-                            active_coeff += w;
-                        }
+                        active_coeff += exposure;
                     } else {
-                        let alpha = ((t_obs - prev_end) / (cur_end - prev_end)).clamp(0.0, 1.0);
-                        let b_prev = pillar_bases[k - 1];
-                        if let Some(fb) = base {
-                            known_sum += w * fb * (b_prev * (1.0 - alpha) - T::one());
-                            active_coeff += w * fb * alpha;
-                        } else {
-                            known_sum += w * b_prev * (1.0 - alpha);
-                            active_coeff += w * alpha;
-                        }
+                        let alpha = (t_obs - prev_end) / (cur_end - prev_end);
+                        residual
+                            .push((Wide::from_f64(alpha) - one, [exposure, known_nodes[k - 1]]));
+                        active_coeff += exposure * alpha;
                     }
                 }
-
-                if !active_coeff.all_lanes_finite() || active_coeff.val() <= 1e-15 {
+                if !is_pos(active_coeff) {
                     return Err(CommoditySurfaceBasisError::BootstrapFailed {
                         pillar_index: k,
                         reason: "pillar has no active observation weight beyond previous pillar end",
                     });
                 }
 
-                let b_k = fin((pillar.quoted_average_basis - known_sum) / active_coeff)?;
-                if config.convention == CommodityBasisConvention::Multiplicative
-                    && config.enforce_positive_price
-                    && b_k.val() <= 0.0
-                {
-                    return Err(CommoditySurfaceBasisError::BootstrapFailed {
-                        pillar_index: k,
-                        reason: "bootstrapped multiplicative basis factor is non-positive",
-                    });
-                }
+                let solve = |amount| fin(mul_ratio(T::one(), amount, active_coeff));
+                let node = solve(T::sum_products(&residual))?;
+                let b_k = if let Some(offsets) = &mut ratio_offsets {
+                    offsets.push(node);
+                    // When the outright is close to zero, add back the base
+                    // in cash units before dividing by the exposure.
+                    let b = if node.val() < -0.5 {
+                        residual.push((one, [active_coeff, T::one()]));
+                        solve(T::sum_products(&residual))?
+                    } else {
+                        node + T::one()
+                    };
+                    if config.enforce_positive_price && b.val() <= 0.0 {
+                        return Err(CommoditySurfaceBasisError::BootstrapFailed {
+                            pillar_index: k,
+                            reason: "bootstrapped multiplicative basis factor is non-positive",
+                        });
+                    }
+                    b
+                } else {
+                    node
+                };
                 pillar_times.push(cur_end);
                 pillar_bases.push(b_k);
             }
@@ -1444,6 +1495,7 @@ impl<T: Real> CommodityAverageBasisPriceCurve<T> {
             let curve = CommodityBasisPriceCurve {
                 base_curve,
                 pillar_times,
+                ratio_offsets,
                 pillar_bases,
                 config: CommodityBasisCurveConfig {
                     convention: config.convention,
@@ -1506,36 +1558,25 @@ impl<T: Real> CommodityAverageBasisPriceCurve<T> {
     /// $\sum_j w_j (F_{\text{loc}}(t_j) - F_{\text{base}}(t_j))$ for `Additive`/`Multiplicative`
     /// and $\sum_j w_j (F_{\text{base}}(t_j) - F_{\text{loc}}(t_j))$ for `Subtractive`.
     pub fn average_basis_spread(&self, observation_times: &[f64], weights: Option<&[T]>) -> Res<T> {
-        TapeScope::rollback_on_err(|| {
-            let norm_w = normalize_pillar_weights(observation_times.len(), weights)?;
-            let config = self.curve.config();
-            let mut sum = T::zero();
-            for (&t, &w) in observation_times.iter().zip(&norm_w) {
-                let base = self.base_curve().price_validated(t)?;
-                let basis = self.basis(t)?;
-                // Check the outright, but avoid differencing two nearly equal prices.
-                combine_base_and_basis(base, basis, config, t)?;
-                let diff = match config.convention {
-                    CommodityBasisConvention::Additive | CommodityBasisConvention::Subtractive => {
-                        basis
-                    }
-                    CommodityBasisConvention::Multiplicative => base * (basis - T::one()),
-                };
-                sum += w * diff;
-            }
-            fin(sum)
-        })
+        self.average(observation_times, weights, true)
     }
 
     /// Weighted average outright local forward price $\sum_j w_j F_{\text{loc}}(t_j)$.
     pub fn average_local_price(&self, observation_times: &[f64], weights: Option<&[T]>) -> Res<T> {
+        self.average(observation_times, weights, false)
+    }
+
+    fn average(&self, observation_times: &[f64], weights: Option<&[T]>, spread: bool) -> Res<T> {
         TapeScope::rollback_on_err(|| {
             let norm_w = normalize_pillar_weights(observation_times.len(), weights)?;
-            let mut sum = T::zero();
-            for (&t, &w) in observation_times.iter().zip(&norm_w) {
-                sum += w * self.price(t)?;
+            let mut terms = Vec::with_capacity(norm_w.len());
+            for (&t, w) in observation_times.iter().zip(norm_w) {
+                terms.push((
+                    Wide::from_f64(1.),
+                    [w, self.curve.local_or_spread(t, spread)?],
+                ));
             }
-            fin(sum)
+            fin(T::sum_products(&terms))
         })
     }
 
@@ -1566,21 +1607,34 @@ fn normalize_pillar_weights<T: Real>(n: usize, weights: Option<&[T]>) -> Res<Vec
                     "weights length must match observation_times length",
                 ));
             }
+            if !raw.iter().copied().all(is_pos) {
+                return Err(CommoditySurfaceBasisError::InvalidInput(
+                    "observation weights must be finite and strictly positive",
+                ));
+            }
+            let (scale, _) = weight_total(raw.iter().map(|w| w.val()));
+            let mut normalized = raw.to_vec();
             let mut sum = T::zero();
-            for &w in raw {
-                if !is_pos(w) {
-                    return Err(CommoditySurfaceBasisError::InvalidInput(
-                        "observation weights must be finite and strictly positive",
-                    ));
+            for w in &mut normalized {
+                if scale != 1. {
+                    *w = *w / scale;
                 }
-                sum += w;
+                sum += *w;
             }
             if !is_pos(sum) {
                 return Err(CommoditySurfaceBasisError::InvalidInput(
                     "sum of observation weights must be finite and > 0",
                 ));
             }
-            Ok(raw.iter().map(|&w| w / sum).collect())
+            for w in &mut normalized {
+                *w = ql_math::scaled_math::mul_ratio(T::one(), *w, sum);
+                if !is_pos(*w) {
+                    return Err(CommoditySurfaceBasisError::InvalidInput(
+                        "unrepresentable normalized observation weight",
+                    ));
+                }
+            }
+            Ok(normalized)
         }
     }
 }

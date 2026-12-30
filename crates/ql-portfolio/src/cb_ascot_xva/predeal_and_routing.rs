@@ -399,16 +399,7 @@ pub(super) fn prepare_candidate_impl<'g>(
         trade_id: t.trade_id.into(),
         unit_face: t.prepared.contract().spec.spec.face_per_unit,
         tape: std::sync::Arc::new(tape),
-        binding: Some(ConvertibleNettingTradeBinding {
-            trade_id: t.trade_id.into(),
-            issuer_id: t.issuer_id.into(),
-            equity_id: t.equity_id.into(),
-            signed_face_notional: 0.0,
-            contract: t.prepared.contract().clone(),
-            market: t.prepared.market().clone(),
-            model: *t.prepared.model(),
-            payoff: t.payoff.clone(),
-        }),
+        binding: Some(t.binding(0.0)),
         preparation_work: work,
         spot_second_supported: !local
             .responses
@@ -2033,9 +2024,149 @@ struct RoutingReplayCache {
     sets: Vec<RoutingReplayRows>,
     remaining_values: usize,
 }
+struct RoutingCandidate<'g> {
+    additions: Vec<PreparedIncrementalConvertibleTrade<'g>>,
+    // Alternative unit tapes, indexed by source set and original trade.
+    removals: std::collections::BTreeMap<(usize, usize), PreparedIncrementalConvertibleTrade<'g>>,
+}
+
+fn shared_routing_valuation(
+    source: &PreparedConvertibleXvaGreekCache<'_, '_, '_>,
+    target: &PreparedConvertibleXvaGreekCache<'_, '_, '_>,
+    spec: &IncrementalConvertibleCandidateSpec<'_>,
+    removal: Option<usize>,
+) -> bool {
+    // The universe shares paths and ordered risk factors. Check the actual
+    // unit's live responses, including the candidate's appended patches.
+    fn responses<'a>(
+        cfg: &'a OwnedMarginConfig,
+        id: &'a str,
+        extra: &'a [ConvertibleParameterResponsePatch<'a>],
+    ) -> impl Iterator<
+        Item = (
+            &'a NettingXvaRiskFactor,
+            &'a ccb::HybridCbCoefficientResponsePatch,
+        ),
+    > {
+        cfg.responses
+            .iter()
+            .filter(move |r| r.trade_id == id)
+            .map(|r| (&r.factor, &r.patch))
+            .chain(extra.iter().map(|r| (&r.factor, r.patch)))
+    }
+
+    let left = &source.data.config;
+    let right = &target.data.config;
+    let a = source.base.owner;
+    let b = target.base.owner;
+    let trade = &spec.trade;
+    let (id, extra) = if let Some(i) = removal {
+        if !std::ptr::eq(b.trades[i].surface, trade.surface) {
+            return false;
+        }
+        (b.trades[i].trade_id, &[][..])
+    } else {
+        // A shared tape must not bypass destination lifetime or patch checks.
+        if !b.trades.iter().any(|t| {
+            t.equity_id == trade.equity_id
+                && t.issuer_id == trade.issuer_id
+                && t.prepared.times().last() >= trade.prepared.times().last()
+        }) || (!spec.ascot_risk_patches.is_empty()
+            && b.trades.iter().any(|t| t.trade_id == trade.trade_id))
+        {
+            return false;
+        }
+        (trade.trade_id, spec.parameter_responses)
+    };
+    if source.data.slots != target.data.slots
+        || left.state_fd_steps != right.state_fd_steps
+        || left.state_fd_hessian != right.state_fd_hessian
+        || left.order3 != right.order3
+        || left
+            .settlement_cash
+            .iter()
+            .any(|c| c.binding.trade_id == trade.trade_id)
+        || right
+            .settlement_cash
+            .iter()
+            .any(|c| c.binding.trade_id == id)
+        || !responses(left, trade.trade_id, spec.parameter_responses)
+            .eq(responses(right, id, extra))
+    {
+        return false;
+    }
+    if matches!(trade.payoff, ConvertibleExposurePayoff::CbLinkedClaim) {
+        return true;
+    }
+    // A fresh ASCOT uses the same training paths and explicit candidate
+    // patches. Inherited continuation patches or settlement must stay local.
+    if removal.is_some()
+        || a.config.horizon_times != b.config.horizon_times
+        || spec.ascot_risk_patches.is_empty()
+    {
+        return false;
+    }
+    match (a.matching_incumbent(trade), b.matching_incumbent(trade)) {
+        (None, None) => true,
+        (Some(i), Some(j)) => {
+            a.policy[i] == b.policy[j]
+                && a.policy_identified[i] == b.policy_identified[j]
+                && a.actions.iter().zip(&b.actions).all(|(x, y)| x[i] == y[j])
+        }
+        _ => false,
+    }
+}
+
+type RoutingUnit = std::sync::Arc<Vec<Vec<MarginNode<MARGIN_LANES>>>>;
+
+fn incumbent_routing_unit(
+    node: &PreparedConvertibleXvaGreekCache<'_, '_, '_>,
+    index: usize,
+    work: &mut ConvertibleMarginWork,
+) -> Result<RoutingUnit, AscotXvaError> {
+    let owner = node.base.owner;
+    let before = work.scalar_queries + work.value_gradient_hessian_queries;
+    let tape = (0..owner.paths.len())
+        .map(|path| {
+            owner.margin_unit_path(
+                &owner.trade_view(index),
+                path,
+                &owner.policy[index],
+                Some(&owner.actions[path][index]),
+                &node.data.config,
+                MarginPathRisk {
+                    law: &node.data.laws[path],
+                    slots: &node.data.slots,
+                    work,
+                },
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    work.incumbent_queries += work.scalar_queries + work.value_gradient_hessian_queries - before;
+    Ok(std::sync::Arc::new(tape))
+}
+
+fn routing_tape<'g>(
+    node: &'g PreparedConvertibleXvaGreekCache<'_, '_, '_>,
+    candidate: &PreparedIncrementalConvertibleTrade<'_>,
+    tape: RoutingUnit,
+) -> PreparedIncrementalConvertibleTrade<'g> {
+    PreparedIncrementalConvertibleTrade {
+        owner: node.base.owner,
+        cache_identity: node as *const _ as *const (),
+        trade_id: candidate.trade_id.clone(),
+        unit_face: candidate.unit_face,
+        tape,
+        binding: candidate.binding.clone(),
+        preparation_work: Default::default(),
+        response_sources: candidate.response_sources.clone(),
+        spot_second_supported: candidate.spot_second_supported,
+    }
+}
+
 fn evaluate_routing_bundle(
     cache: &PreparedConvertibleXvaRoutingCache<'_, '_, '_, '_>,
-    prepared: &[Option<Vec<PreparedIncrementalConvertibleTrade<'_>>>],
+    prepared: &[Option<RoutingCandidate<'_>>],
     choices: &[(usize, &ConvertiblePreDealRoute)],
     limits: &[Vec<ConvertiblePreDealLimit>],
     memo: &mut Option<RoutingReplayCache>,
@@ -2046,15 +2177,17 @@ fn evaluate_routing_bundle(
     let mut consumption = std::collections::BTreeMap::<(usize, &str), f64>::new();
     let mut fee = 0.0;
     for &(candidate, route) in choices {
-        let tapes = prepared[candidate].as_ref().ok_or(netting_input(
+        let candidate = prepared[candidate].as_ref().ok_or(netting_input(
             "candidate pricing/risk preparation unavailable",
         ))?;
+        let tapes = &candidate.additions;
         fee += route.execution_fee;
         if let Some((source, id)) = &route.source {
-            let incumbent = cache.universe.sets[*source]
+            let (index, incumbent) = cache.universe.sets[*source]
                 .trades
                 .iter()
-                .find(|t| t.trade_id == id)
+                .enumerate()
+                .find(|(_, t)| t.trade_id == id)
                 .ok_or(netting_input("novation source does not own trade"))?;
             let binding = tapes[*source]
                 .binding
@@ -2082,7 +2215,11 @@ fn evaluate_routing_bundle(
                 if !used.is_finite() || used.abs() > incumbent.signed_face_notional.abs() {
                     return Err(netting_input("novation exceeds original source capacity"));
                 }
-                legs[*source].push((&tapes[*source], -route.signed_face));
+                let removal = candidate
+                    .removals
+                    .get(&(*source, index))
+                    .unwrap_or(&tapes[*source]);
+                legs[*source].push((removal, -route.signed_face));
                 legs[route.destination].push((&tapes[route.destination], route.signed_face));
             } else if route.signed_face.abs() > incumbent.signed_face_notional.abs() {
                 return Err(netting_input("same-set novation exceeds source capacity"));
@@ -2326,6 +2463,7 @@ fn evaluate_batch_predeal_impl(
     let mut work = ConvertibleMarginWork::default();
     let mut prepared = Vec::new();
     let mut preparation_errors = Vec::new();
+    let mut incumbents = std::collections::BTreeMap::new();
     for c in candidates {
         let source = cache
             .nodes
@@ -2343,29 +2481,64 @@ fn evaluate_batch_predeal_impl(
                 work.value_gradient_hessian_queries +=
                     p.preparation_work.value_gradient_hessian_queries;
                 work.scalar_queries += p.preparation_work.scalar_queries;
-                let mut tapes = Vec::new();
-                for (index, n) in cache.nodes.iter().enumerate() {
-                    if reuse || index == source {
-                        tapes.push(PreparedIncrementalConvertibleTrade {
-                            owner: n.base.owner,
-                            cache_identity: n as *const _ as *const (),
-                            trade_id: p.trade_id.clone(),
-                            unit_face: p.unit_face,
-                            tape: p.tape.clone(),
-                            binding: p.binding.clone(),
-                            preparation_work: Default::default(),
-                            response_sources: p.response_sources.clone(),
-                            spot_second_supported: p.spot_second_supported,
-                        });
+                let shared = |node: &PreparedConvertibleXvaGreekCache<'_, '_, '_>, removal| {
+                    shared_routing_valuation(&cache.nodes[source], node, &c.spec, removal)
+                };
+                let mut adding = vec![false; cache.nodes.len()];
+                let mut removals = std::collections::BTreeMap::new();
+                for route in c.routes {
+                    if route
+                        .source
+                        .as_ref()
+                        .is_some_and(|(s, _)| *s == route.destination)
+                    {
+                        continue;
+                    }
+                    adding[route.destination] = true;
+                    let Some((set, id)) = &route.source else {
+                        continue;
+                    };
+                    let node = &cache.nodes[*set];
+                    let Some(index) = node.base.owner.trades.iter().position(|t| t.trade_id == id)
+                    else {
+                        // The route evaluator reports missing ownership on its own row.
+                        continue;
+                    };
+                    let key = (*set, index);
+                    if removals.contains_key(&key) {
+                        continue;
+                    }
+                    if shared(node, Some(index)) {
+                        removals.insert(key, routing_tape(node, &p, p.tape.clone()));
+                        continue;
+                    }
+                    // Replay the incumbent's frozen policy once across all RFQs.
+                    // Novation discharges the original position at its own marks.
+                    use std::collections::btree_map::Entry;
+                    let unit = match incumbents.entry(key) {
+                        Entry::Occupied(e) => e.into_mut(),
+                        Entry::Vacant(e) => {
+                            e.insert(incumbent_routing_unit(node, index, &mut work)?)
+                        }
+                    };
+                    removals.insert(key, routing_tape(node, &p, unit.clone()));
+                }
+                let mut additions = Vec::with_capacity(cache.nodes.len());
+                for (index, node) in cache.nodes.iter().enumerate() {
+                    if index == source || !adding[index] || (reuse && shared(node, None)) {
+                        additions.push(routing_tape(node, &p, p.tape.clone()));
                     } else {
-                        let separate = prepare_incremental_convertible_trade(n, &c.spec)?;
+                        let separate = prepare_incremental_convertible_trade(node, &c.spec)?;
                         work.value_gradient_hessian_queries +=
                             separate.preparation_work.value_gradient_hessian_queries;
                         work.scalar_queries += separate.preparation_work.scalar_queries;
-                        tapes.push(separate);
+                        additions.push(separate);
                     }
                 }
-                prepared.push(Some(tapes));
+                prepared.push(Some(RoutingCandidate {
+                    additions,
+                    removals,
+                }));
                 preparation_errors.push(None);
             }
             Err(e) => {
@@ -2405,16 +2578,7 @@ fn evaluate_batch_predeal_impl(
                 Err(e) => (None, Some(e)),
             };
             rows.push(ConvertiblePreDealRouteQuote {
-                trade_binding: ConvertibleNettingTradeBinding {
-                    trade_id: c.spec.trade.trade_id.into(),
-                    issuer_id: c.spec.trade.issuer_id.into(),
-                    equity_id: c.spec.trade.equity_id.into(),
-                    signed_face_notional: 0.0,
-                    contract: c.spec.trade.prepared.contract().clone(),
-                    market: c.spec.trade.prepared.market().clone(),
-                    model: *c.spec.trade.prepared.model(),
-                    payoff: c.spec.trade.payoff.clone(),
-                },
+                trade_binding: c.spec.trade.binding(0.0),
                 candidate_id: c.candidate_id.into(),
                 rfq_group: c.rfq_group.into(),
                 route: route.clone(),

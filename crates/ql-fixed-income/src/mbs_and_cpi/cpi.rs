@@ -118,22 +118,15 @@ pub fn price_cpi_bond<T: Real>(
     nominal_discount: &impl YieldTermStructure<T>,
     inflation_curve: &ZeroInflationCurve<T>,
 ) -> T {
-    let inv_base_cpi = T::one() / spec.base_cpi.max_val(T::from_f64(1e-12));
+    let base = if spec.base_cpi.val() > 0. {
+        spec.base_cpi
+    } else {
+        T::from_f64(1e-12)
+    };
     let base_coupon = spec.face_amount * spec.real_coupon_rate;
     let mut pv = T::zero();
     for (i, &t) in spec.payment_times.iter().enumerate() {
-        // Keep month arithmetic in a wide integer domain.  Casting directly
-        // to `u8` wrapped for maturities beyond ~21 years (e.g. month 256
-        // became month 0), selecting the wrong seasonal factor.  The
-        // inflation helper expects the lagged month `(index - 1) mod 12`;
-        // month zero is retained as January for a zero-time payment.
-        let idx = (t * 12.0).round();
-        let month = if idx <= 0.0 {
-            1u8
-        } else {
-            (((idx - 1.0).rem_euclid(12.0)) as u8) + 1
-        };
-        let ratio = inflation_curve.forward_cpi(t, Some(month)) * inv_base_cpi;
+        let ratio = inflation_curve.forward_cpi(t, None) / base;
         let accrual = cpi_bond_accrual(spec, i, t);
         let mut cf = base_coupon * accrual * ratio;
         if i + 1 == spec.payment_times.len() {
@@ -158,17 +151,20 @@ pub fn breakeven_inflation_rate<T: Real>(
         return T::zero();
     }
     let t_last = *spec.payment_times.last().unwrap();
-    if !t_last.is_finite() || t_last <= 0.0 || spec.face_amount.val().abs() <= 1e-14 {
+    if !t_last.is_finite() || t_last <= 0.0 || spec.face_amount.val() == 0.0 {
         return T::zero();
     }
     if !nominal_price.all_lanes_finite()
         || nominal_price.val() <= 0.0
         || !spec.face_amount.all_lanes_finite()
+        || spec.face_amount.val() < 0.0
         || !spec.real_coupon_rate.all_lanes_finite()
     {
         return T::from_f64(f64::NAN);
     }
 
+    // Solve per unit face so a change of denomination cannot move the root.
+    let nominal_price = nominal_price / spec.face_amount;
     let n = spec.payment_times.len();
     let mut disc_coupons: Vec<(f64, T)> = Vec::with_capacity(n);
     let mut disc_principal = T::zero();
@@ -181,9 +177,9 @@ pub fn breakeven_inflation_rate<T: Real>(
         if !df.all_lanes_finite() || df.val() <= 0.0 {
             return T::from_f64(f64::NAN);
         }
-        disc_coupons.push((t, spec.face_amount * spec.real_coupon_rate * acc * df));
+        disc_coupons.push((t, spec.real_coupon_rate * acc * df));
         if i + 1 == n {
-            disc_principal = spec.face_amount * df;
+            disc_principal = df;
         }
     }
 
@@ -193,7 +189,7 @@ pub fn breakeven_inflation_rate<T: Real>(
         if spec.deflation_floor && nominal_price.val() < disc_principal.val() {
             return T::from_f64(f64::NAN);
         }
-        let target = nominal_price / disc_principal.max_val(T::from_f64(1e-12));
+        let target = nominal_price / disc_principal;
         return target.powf(1.0 / t_last) - T::one();
     }
 
@@ -238,13 +234,13 @@ pub fn breakeven_inflation_rate<T: Real>(
     };
 
     let pole = -1.0_f64;
-    let init_target = target_val / disc_principal.val().max(1e-12);
+    let init_target = target_val / disc_principal.val();
     let mut x = if init_target > 0.0 {
         (init_target.powf(1.0 / t_last) - 1.0).max(-0.5)
     } else {
         0.0
     };
-    let tol = 1e-13 * target_val.max(1.0);
+    let tol = 1e-13 * target_val;
     let mut root = None;
     for _ in 0..64 {
         let (f, df) = eval_scalar(x);
@@ -255,7 +251,7 @@ pub fn breakeven_inflation_rate<T: Real>(
             root = Some(x);
             break;
         }
-        if df.abs() < 1e-15 {
+        if df.abs() <= 1e-15 * target_val {
             break;
         }
         let mut xn = x - f / df;
@@ -270,7 +266,7 @@ pub fn breakeven_inflation_rate<T: Real>(
         }
         if (xn - x).abs() <= 1e-13 * (1.0 + xn.abs()) {
             let (fc, _) = eval_scalar(xn);
-            if fc.is_finite() && fc.abs() <= 1e-10 * target_val.max(1.0) {
+            if fc.is_finite() && fc.abs() <= 1e-10 * target_val {
                 root = Some(xn);
             }
             break;
@@ -327,7 +323,15 @@ pub fn breakeven_inflation_rate<T: Real>(
         f_x += disc_principal * (t_last * one_p_pi.powf(t_last - 1.0));
         f_xx += disc_principal.val() * t_last * (t_last - 1.0) * one_p_pi.powf(t_last - 2.0);
     }
-    ql_ad::ift_lift_1d(pi_star, |z| eval_pv_t(z) - nominal_price, f_x, f_xx)
+    ql_instruments::try_lift_cashflow_rate(
+        pi_star,
+        || eval_pv_t(T::from_f64(pi_star)) - nominal_price,
+        f_x,
+        f_xx,
+        |z| Ok(eval_pv_t(z) - nominal_price),
+        |_| (),
+    )
+    .unwrap_or_else(|_| T::from_f64(pi_star))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -619,60 +623,23 @@ pub fn analyze_bond_asset_swap_and_z_spread<T: Real>(
         };
         let cf_df = cf * df;
         theo_dirty += cf_df;
-        schedule.push((t, cf_df, cf_df.val()));
+        schedule.push((t, cf_df));
     }
     let ann_safe = ann.max_val(T::from_f64(1e-12));
     let dirty_safe = dirty.max_val(T::from_f64(1e-12));
     let par_asw = (theo_dirty - dirty) / ann_safe;
     let mv_asw = (theo_dirty - dirty) / (dirty_safe * ann_safe);
 
-    let dirty_f64 = dirty.val();
-    let eval_f64 = |z: f64| -> (f64, f64, f64) {
-        let mut r = -dirty_f64;
-        let mut dr = 0.0;
-        let mut d2r = 0.0;
-        for &(t, _, cf_df_f64) in &schedule {
-            let term = cf_df_f64 * (-z * t).exp();
-            r += term;
-            dr -= t * term;
-            d2r += t * t * term;
-        }
-        (r, dr, d2r)
-    };
-    let mut lo = -0.10f64;
-    let mut hi = 0.50f64;
-    let f_lo = eval_f64(lo).0;
-    for _ in 0..52 {
-        let mid = 0.5 * (lo + hi);
-        let f_mid = eval_f64(mid).0;
-        if (f_mid >= 0.0) == (f_lo >= 0.0) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let mut z_root = 0.5 * (lo + hi);
-    for _ in 0..4 {
-        let (r, dr, _) = eval_f64(z_root);
-        if dr.abs() > 1e-14 {
-            z_root = (z_root - r / dr).clamp(-0.20, 1.0);
-        }
-    }
-    let (_, _, f_zz_f64) = eval_f64(z_root);
-    let mut f_z = T::zero();
-    for &(t, cf_df, _) in &schedule {
-        f_z -= cf_df * (-z_root * t).exp() * t;
-    }
-    let residual_at = |z_t: T| -> T {
-        let mut pv = T::zero();
-        for &(t, cf_df, _) in &schedule {
-            pv += cf_df * (-z_t * t).exp();
-        }
-        pv - dirty
-    };
-    let z_spread = ql_ad::ift_lift_1d(z_root, residual_at, f_z, f_zz_f64);
+    let z_spread = crate::mbs_cmo_path_oas::fit_timed_spread(
+        schedule.iter().copied(),
+        T::one(),
+        T::zero(),
+        T::zero(),
+        dirty,
+    )
+    .unwrap_or_else(|| T::from_f64(f64::NAN));
     let mut dv01 = T::zero();
-    for &(t, cf_df, _) in &schedule {
+    for &(t, cf_df) in &schedule {
         dv01 += cf_df * (-z_spread * t).exp() * t;
     }
     BondSpreadReport {

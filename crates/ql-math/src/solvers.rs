@@ -16,6 +16,13 @@ pub enum MathError {
 /// Compatibility spelling used by solver-service callers.
 pub type SolverError = MathError;
 
+pub(crate) fn root_error(error: ql_ad::AdError) -> MathError {
+    match error {
+        ql_ad::AdError::SingularJacobian => MathError::Singular,
+        ql_ad::AdError::NonFiniteJacobian => MathError::NonFiniteEvaluation,
+    }
+}
+
 pub fn checked_small_solve<T: Real, const N: usize>(a: [[T; N]; N], b: [T; N]) -> Option<[T; N]> {
     ql_ad::TapeScope::rollback_on_err(|| checked_small_solve_inner(a, b).ok_or(())).ok()
 }
@@ -122,13 +129,53 @@ pub(crate) fn checked_bracket(
     }
 }
 
+// Every evaluation of a scalar-only callback is a trial. Keep external
+// callback effects, but never retain its intermediate derivative graph.
+pub(crate) fn scalar_trials<R>(mut f: impl FnMut(f64) -> R) -> impl FnMut(f64) -> R {
+    move |x| ql_ad::TapeScope::probe(|| f(x))
+}
+
+/// Brent solve with a fallible pricing callback. Stop at its first error,
+/// including at an endpoint, and translate only errors from the solver.
+/// As for [`brent_solve`], each scalar probe restores the caller's tape.
+pub fn try_brent_solve<E>(
+    mut f: impl FnMut(f64) -> Result<f64, E>,
+    a: f64,
+    b: f64,
+    tol: f64,
+    max_iter: usize,
+    solver_error: impl FnOnce(MathError) -> E,
+) -> Result<f64, E> {
+    let mut failure = None;
+    let root = brent_solve(
+        |x| {
+            if failure.is_some() {
+                return f64::NAN;
+            }
+            f(x).unwrap_or_else(|e| {
+                failure = Some(e);
+                f64::NAN
+            })
+        },
+        a,
+        b,
+        tol,
+        max_iter,
+    );
+    match failure {
+        Some(e) => Err(e),
+        None => root.map_err(solver_error),
+    }
+}
+
 pub fn brent_solve<F: FnMut(f64) -> f64>(
-    mut f: F,
+    f: F,
     mut a: f64,
     mut b: f64,
     tol: f64,
     max_iter: usize,
 ) -> Result<f64, MathError> {
+    let mut f = scalar_trials(f);
     let (mut fa, mut fb) = match checked_bracket(&mut f, a, b, tol)? {
         RootBracket::Exact(x) => return Ok(x),
         RootBracket::OppositeSigns(fa, fb) => (fa, fb),
@@ -202,112 +249,105 @@ pub fn brent_solve<F: FnMut(f64) -> f64>(
     }
     Err(MathError::MaxIterations)
 }
-fn accept_derivative_step<F: FnMut(f64) -> (f64, f64)>(
-    x: f64,
-    step: f64,
-    tol: f64,
-    mut eval_vd: F,
-) -> Result<(f64, bool), MathError> {
-    if !step.is_finite() || step.abs() > f64::MAX * 0.5 {
-        return Err(MathError::Singular);
-    }
-    let n = x - step;
-    if !n.is_finite() {
-        return Err(MathError::Singular);
-    }
-    let (v_next, d_next) = eval_vd(n);
-    if !v_next.is_finite() {
-        return Err(MathError::Singular);
-    }
-    // A Halley step can vanish at a stationary point far from a root.
-    // Test the residual in units of displacement at the new point.
-    if v_next == 0.0
-        || (d_next.is_finite()
-            && d_next != 0.0
-            && (v_next / d_next).abs() <= tol.max(4.0 * f64::EPSILON) * (1.0 + n.abs()))
-    {
-        return Ok((n, true));
-    }
-    if n == x {
-        return Err(MathError::Singular);
-    }
-    Ok((n, false))
-}
 
 pub fn newton_solve<F: FnMut(f64) -> (f64, f64)>(
     mut f: F,
-    mut x: f64,
+    x: f64,
     tol: f64,
     max_iter: usize,
 ) -> Result<f64, MathError> {
-    if !x.is_finite() || !tol.is_finite() || tol < 0.0 {
-        return Err(MathError::NotBracketed);
-    }
-    for _ in 0..max_iter {
-        let (v, d) = f(x);
-        if !v.is_finite() || !d.is_finite() {
-            return Err(MathError::Singular);
-        }
-        if v == 0.0 {
-            return Ok(x);
-        }
-        if d == 0.0 {
-            return Err(MathError::Singular);
-        }
-        let (n, converged) = accept_derivative_step(x, v / d, tol, &mut f)?;
-        if converged {
-            return Ok(n);
-        }
-        x = n;
-    }
-    Err(MathError::MaxIterations)
+    halley_solve(
+        |x| {
+            let (v, d) = f(x);
+            (v, d, 0.)
+        },
+        x,
+        tol,
+        max_iter,
+    )
 }
+
 pub fn halley_solve<F: FnMut(f64) -> (f64, f64, f64)>(
-    mut f: F,
+    f: F,
     mut x: f64,
     tol: f64,
     max_iter: usize,
 ) -> Result<f64, MathError> {
-    if !x.is_finite() || !tol.is_finite() || tol < 0.0 {
+    if !x.is_finite() || !tol.is_finite() || tol < 0. {
         return Err(MathError::NotBracketed);
     }
-    for _ in 0..max_iter {
-        let (v, d, dd) = f(x);
+    let mut eval = scalar_trials(f);
+    let mut initial = 0.;
+    let eps = tol.max(4. * f64::EPSILON);
+    for iteration in 0..max_iter {
+        let (v, d, dd) = eval(x);
         if !v.is_finite() || !d.is_finite() || !dd.is_finite() {
             return Err(MathError::Singular);
         }
-        if v == 0.0 {
+        if v == 0. {
             return Ok(x);
         }
-        // The Halley denominator is homogeneous of degree two in the
-        // residual scale.  Normalize all three terms before forming it so a
-        // residual multiplied by 1e-200 or 1e200 follows the same path.
-        let cross_scale = v.abs().sqrt() * dd.abs().sqrt();
-        let scale = d.abs().max(cross_scale);
-        if scale == 0.0 || !scale.is_finite() {
+        if d == 0. {
             return Err(MathError::Singular);
         }
-        let vn = v / scale;
-        let dn = d / scale;
-        let ddn = dd / scale;
-        let den = 2.0 * dn * dn - vn * ddn;
-        if !den.is_finite() || den == 0.0 {
+        if iteration == 0 {
+            initial = v.abs();
+        }
+        let mut step = v / d;
+        if dd != 0. {
+            // Scale the quadratic terms together. A curvature correction
+            // of magnitude >= 1 can reverse the Newton direction.
+            let scale = d.abs().max(v.abs().sqrt() * dd.abs().sqrt());
+            let first = 2. * (d / scale).powi(2);
+            let second = (v / scale) * (dd / scale);
+            if second.abs() < first {
+                step /= 1. - second / first;
+            }
+        }
+        let next = x - step;
+        if !next.is_finite() {
             return Err(MathError::Singular);
         }
-        let step = 2.0 * vn * dn / den;
-        let (n, converged) = accept_derivative_step(x, step, tol, |t| {
-            let (vn, dn, _) = f(t);
-            (vn, dn)
-        })?;
-        if converged {
-            return Ok(n);
+        let (value, slope, _) = eval(next);
+        if !value.is_finite() {
+            return Err(MathError::Singular);
         }
-        x = n;
+        if value == 0. {
+            return Ok(next);
+        }
+        let window = eps * (1. + next.abs());
+        let correction = value / slope;
+        if slope.is_finite() && correction.abs() <= window {
+            if value.abs() <= eps * initial {
+                return Ok(next);
+            }
+            // A steep transition can make the estimated displacement
+            // arbitrarily small far from a root. Verify a local crossing.
+            let beyond = next - window.copysign(correction);
+            if beyond.is_finite() && beyond != next {
+                let other = eval(beyond).0;
+                if other.is_finite()
+                    && (other == 0. || other.is_sign_positive() != value.is_sign_positive())
+                {
+                    return Ok(next);
+                }
+            }
+        }
+        if next == x {
+            return Err(MathError::Singular);
+        }
+        x = next;
     }
     Err(MathError::MaxIterations)
 }
+
 /// Scale-invariant implicit lifting of a simple root.
 /// Checks all stored forward lanes; reverse scalars check primal storage only.
+/// Derivative probes stay inside distinct bounds. Adjacent floating-point
+/// endpoints only allow a secant. Use [`brent_solve_ad_analytic`] for curvature
+/// in that case. Equal endpoints denote a supplied root with one-sided probes.
+/// On narrow brackets or with nested AD, built-in types seed the root at its converged value.
+/// The callback must preserve derivatives of the root and its parameters.
 pub fn brent_solve_ad<T: Real, F: FnMut(T) -> T>(
     f: F,
     a: f64,
@@ -315,7 +355,7 @@ pub fn brent_solve_ad<T: Real, F: FnMut(T) -> T>(
     tol: f64,
     max_iter: usize,
 ) -> Result<T, MathError> {
-    crate::solvers_opt_ext::lift_scalar_root_with_stencil(f, Some(a.min(b)), Some(a.max(b)), |fp| {
+    crate::solvers_opt_ext::lift_scalar_root_with_stencil(f, Some((a, b)), |fp| {
         brent_solve(fp, a, b, tol, max_iter)
     })
 }
@@ -323,7 +363,8 @@ pub fn brent_solve_ad<T: Real, F: FnMut(T) -> T>(
 /// Lift a simple Brent root using exact root derivatives, without finite differences.
 /// `derivatives(root)` returns `(f_x, f_xx)` at a fixed scalar root. Keep `f_x`
 /// in `T` so its parameter lanes/graph supply the mixed partials for the Hessian.
-/// Brent probes are discarded; errors restore the caller's tape checkpoint.
+/// Higher orders replay the differentiable residual once per derivative order.
+/// Brent probes are discarded and errors restore the caller's tape checkpoint.
 pub fn brent_solve_ad_analytic<T: Real, F: FnMut(T) -> T, D: FnOnce(f64) -> (T, f64)>(
     mut f: F,
     derivatives: D,
@@ -347,15 +388,13 @@ where
 {
     let mut nonfinite = false;
     let root = solve_primal(&mut |x| {
-        ql_ad::TapeScope::probe(|| {
-            let y = f(T::from_f64(x));
-            if y.all_lanes_finite() {
-                y.val()
-            } else {
-                nonfinite = true;
-                f64::NAN
-            }
-        })
+        let y = f(T::from_f64(x));
+        if y.all_lanes_finite() {
+            y.val()
+        } else {
+            nonfinite = true;
+            f64::NAN
+        }
     });
     if nonfinite {
         Err(MathError::NonFiniteEvaluation)
@@ -373,29 +412,36 @@ pub(crate) fn lift_scaled_root<T: Real, F: FnMut(T) -> T>(
     if !fx.all_lanes_finite() || !fxx.is_finite() {
         return Err(MathError::NonFiniteEvaluation);
     }
+    if T::derivative_order() > 2 {
+        return ql_ad::try_ift_lift_1d_iterated(root, fx.val(), f).map_err(root_error);
+    }
     let scale = fx.val().abs();
     if scale == 0.0 {
         return Err(MathError::Singular);
     }
-    // Balance exponents before IFT's slope guard and reciprocal powers. A
-    // single 1/scale can overflow for subnormal residual units.
-    let first = if scale < 1e-150 {
-        1e150
-    } else if scale > 1e150 {
-        1e-150
+    // Normalizing a large curvature by a tiny slope (or conversely)
+    // can destroy a representable root Hessian. The direct lift retains
+    // separate exponents as long as its slope floor is met.
+    let floor = f64::MIN_POSITIVE * root.abs().max(1.);
+    let (first, second) = if scale > floor && fxx != 0. && !(fxx / scale).is_normal() {
+        (1., 1.)
     } else {
-        1.0
+        // A single reciprocal can overflow for subnormal residual units.
+        let first = if scale < 1e-150 {
+            1e150
+        } else if scale > 1e150 {
+            1e-150
+        } else {
+            1.0
+        };
+        (first, (2. * floor).max(1.) / (scale * first))
     };
-    let second = 1.0 / (scale * first);
     let fx = (fx * first) * second;
     let fxx = (fxx * first) * second;
     if !fxx.is_finite() {
         return Err(MathError::Singular);
     }
-    try_ift_lift_1d(root, |x| (f(x) * first) * second, fx, fxx).map_err(|e| match e {
-        ql_ad::AdError::SingularJacobian => MathError::Singular,
-        ql_ad::AdError::NonFiniteJacobian => MathError::NonFiniteEvaluation,
-    })
+    try_ift_lift_1d(root, |x| (f(x) * first) * second, fx, fxx).map_err(root_error)
 }
 
 pub fn levenberg_marquardt<F>(
@@ -410,26 +456,54 @@ where
     if theta.iter().any(|value| !value.is_finite()) || !tol.is_finite() || tol < 0.0 {
         return Err(MathError::NonFiniteEvaluation);
     }
-    let mut lambda: f64 = 1e-3;
-    let cos_tol = tol.sqrt().clamp(64.0 * f64::EPSILON, 1e-4);
-    let at_roundoff_root = |rv: &DVector<f64>, th: &DVector<f64>, j_mat: &DMatrix<f64>| -> bool {
-        let x_scale = 1.0 + th.norm();
-        (0..rv.nrows())
-            .all(|i| rv[i].abs() <= tol.max(256.0 * f64::EPSILON * x_scale * j_mat.row(i).norm()))
-    };
-    for _ in 0..max_iter {
-        let (r, j) = residual(&theta);
-        if r.ncols() != 1 || j.nrows() != r.nrows() || j.ncols() != theta.nrows() {
-            return Err(MathError::Singular);
-        }
-        let cost = r.norm_squared();
-        if !cost.is_finite()
-            || r.iter().any(|value| !value.is_finite())
-            || j.iter().any(|value| !value.is_finite())
-        {
+    let evaluate = |x: &DVector<f64>, rows: Option<usize>| {
+        if x.iter().any(|v| !v.is_finite()) {
             return Err(MathError::NonFiniteEvaluation);
         }
-        if cost < tol * tol {
+        let (r, j) = ql_ad::TapeScope::probe(|| residual(x));
+        if j.shape() != (r.len(), x.len()) || rows.is_some_and(|m| m != r.len()) {
+            return Err(MathError::Singular);
+        }
+        if r.iter().chain(j.iter()).any(|v| !v.is_finite()) {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        Ok((r, j))
+    };
+    let mut lambda: f64 = 1e-3;
+    let cos_tol = tol.sqrt().clamp(64.0 * f64::EPSILON, 1e-4);
+    let mut rows = None;
+    for _ in 0..max_iter {
+        let (mut r, mut j) = evaluate(&theta, rows)?;
+        rows = Some(r.len());
+        // Keep a common residual unit through the trust-region trials.
+        // Below the damping floor's square root, or when quartic terms
+        // could overflow, normalize the equations before forming JᵀJ.
+        let magnitude = r.amax().max(j.amax());
+        let unit = if magnitude > 0. && !(1e-6..=2_f64.powi(200)).contains(&magnitude) {
+            r.unscale_mut(magnitude);
+            j.unscale_mut(magnitude);
+            magnitude
+        } else {
+            1.
+        };
+        let residual_tol = tol / unit;
+        let at_roundoff_root = |rv: &DVector<f64>, th: &DVector<f64>, jac: &DMatrix<f64>| {
+            rv.iter().zip(jac.row_iter()).all(|(&v, row)| {
+                // Only parameters on which this row depends can account
+                // for its rounding error.
+                let noise = row
+                    .iter()
+                    .zip(th.iter())
+                    .map(|(&s, &x)| s.abs() * (256. * f64::EPSILON * (1. + x.abs())))
+                    .sum::<f64>();
+                v.abs() <= residual_tol.max(noise)
+            })
+        };
+        let cost = r.norm_squared();
+        if !cost.is_finite() {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        if r.amax() == 0. || cost < residual_tol * residual_tol {
             return Ok(theta);
         }
         let m = r.nrows();
@@ -485,28 +559,31 @@ where
                 let jd = &j * &d;
                 first_pred = (2.0 * rhs.dot(&d) - jd.norm_squared()).max(0.0);
             }
-            if d.norm() == 0.0 {
+            if d.amax() == 0.0 {
                 break;
             }
             let trial = &theta + &d;
-            let (rt, _) = residual(&trial);
-            // A residual callback is allowed to be dynamically assembled;
-            // reject a shape change before touching the trust-region state.
-            if rt.ncols() != 1 || rt.nrows() != r.nrows() {
-                return Err(MathError::Singular);
+            let (mut rt, mut trial_j) = evaluate(&trial, rows)?;
+            if unit != 1. {
+                rt.unscale_mut(unit);
+                trial_j.unscale_mut(unit);
             }
             let trial_cost = rt.norm_squared();
-            if !trial_cost.is_finite() || rt.iter().any(|value| !value.is_finite()) {
+            if !trial_cost.is_finite() {
                 return Err(MathError::NonFiniteEvaluation);
             }
             if trial_cost < cost {
-                let rel_step = d.norm() / (1.0 + theta.norm());
+                let rel_step = d
+                    .iter()
+                    .zip(theta.iter())
+                    .map(|(step, x)| step.abs() / (1. + x.abs()))
+                    .fold(0., f64::max);
                 theta = trial;
                 lambda = (lambda * 0.3).max(1e-12);
                 accepted = true;
-                if trial_cost < tol * tol
-                    || (d.norm() <= 16.0 * f64::EPSILON * (1.0 + theta.norm())
-                        && at_roundoff_root(&rt, &theta, &j))
+                if rt.amax() == 0.
+                    || trial_cost < residual_tol * residual_tol
+                    || (rel_step <= 16.0 * f64::EPSILON && at_roundoff_root(&rt, &theta, &trial_j))
                     || (m > n && rel_step < tol && col_cos_max <= cos_tol.max(1e-2))
                 {
                     return Ok(theta);
@@ -636,32 +713,14 @@ pub fn solve_monotone_spread_with_bracket<E>(
     };
     let root = match bracket {
         MonotoneBracket::Exact { root, .. } => root,
-        MonotoneBracket::Bracket { lo, hi } => {
-            let mut fatal = None;
-            let res = brent_solve(
-                |s| {
-                    if fatal.is_some() {
-                        return f64::NAN;
-                    }
-                    match eval(s) {
-                        Ok(Some(v)) => v,
-                        Ok(None) => f64::NAN,
-                        Err(e) => {
-                            fatal = Some(e);
-                            f64::NAN
-                        }
-                    }
-                },
-                lo,
-                hi,
-                0.0,
-                max_iter,
-            );
-            if let Some(e) = fatal {
-                return Err(e);
-            }
-            res.map_err(|_| no_root)?
-        }
+        MonotoneBracket::Bracket { lo, hi } => try_brent_solve(
+            |s| Ok(eval(s)?.unwrap_or(f64::NAN)),
+            lo,
+            hi,
+            0.,
+            max_iter,
+            |_| no_root,
+        )?,
     };
     Ok((root, bracket.bounds()))
 }

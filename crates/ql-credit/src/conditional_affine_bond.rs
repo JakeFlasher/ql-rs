@@ -4,8 +4,8 @@
 use crate::{
     AffineCondition, AffineSurvivalError, DatedAffineSurvival, IsdaDiscount,
     affine_default_cash::{
-        AffineDefaultCash, CashError, affine_default_cash_segment, affine_discount_segment, finite,
-        passive_zero,
+        AffineCashClock, AffineDefaultCash, CashError, affine_default_cash_segment,
+        affine_discount_segment, finite, passive_zero,
     },
     dated_affine_survival::weighted_cash,
     dated_risky_bond::delivery_events,
@@ -80,30 +80,24 @@ pub fn price_conditional_affine_frp_bond<T: Real>(
         }
         let face = bond.outstanding_face(as_of)?;
         let accrued = bond.accrued_per_100(as_of)?;
-        let anchor = years(law.reference_date(), as_of);
-        // Keep contractual dates on both original clocks. Adding two rounded
-        // year fractions can move a genuine maturity beyond its last credit knot.
-        let mut events: Vec<_> = delivery_events(bond, as_of)
-            .into_iter()
-            .map(|(d, c, p)| (years(law.reference_date(), d), years(as_of, d), c, p))
-            .collect();
+        let clock = AffineCashClock::new(discount, law);
         let end = bond
             .principal_payments()
             .last()
             .ok_or(ConditionalFrpError::Input)?
             .payment_date;
-        let (end_abs, end_local) = (years(law.reference_date(), end), years(as_of, end));
-        let end_log = law.log_survival_span(anchor, end_abs, end_local, condition)?;
-        for (abs, local) in discount
-            .knots()
-            .iter()
-            .map(|&v| (anchor + v, v))
-            .chain(law.knot_times().iter().map(|&v| (v, v - anchor)))
-        {
-            if anchor < abs && abs < end_abs && 0. < local && local < end_local {
-                events.push((abs, local, 0., 0.));
-            }
-        }
+        let end_local = years(as_of, end);
+        let end_log = law.log_survival_span(
+            clock.anchor(),
+            clock.model_time(end_local),
+            end_local,
+            condition,
+        )?;
+        let mut events: Vec<_> = delivery_events(bond, as_of)
+            .into_iter()
+            .map(|(d, c, p)| (years(as_of, d), c, p))
+            .chain(clock.between(0., end_local).map(|t| (t, 0., 0.)))
+            .collect();
         events.sort_by(|x, y| x.0.total_cmp(&y.0));
         // Price in the larger of local currency and per-100 units, so producing
         // one display does not require the other to have survived rounding.
@@ -112,19 +106,18 @@ pub fn price_conditional_affine_frp_bond<T: Real>(
         let normal = if face < 100. { ratio } else { w(1.) };
         let (mut promised, mut recovered) = (Vec::new(), Vec::new());
         let mut outstanding = Wide::ZERO;
-        let (mut right, mut right_local) = (end_abs, end_local);
-        for &(left, local, cash, repaid) in events.iter().rev() {
+        let mut right = end_local;
+        for &(local, cash, repaid) in events.iter().rev() {
             let (log_df, slope) = affine_discount_segment(discount, local)?;
-            if left < right && !passive_zero(recovery) && !outstanding.is_zero() {
+            if local < right && !passive_zero(recovery) && !outstanding.is_zero() {
+                let window = clock.window(local, right);
                 let v = affine_default_cash_segment(
                     law,
                     condition,
-                    anchor,
-                    left,
-                    right,
+                    window,
                     AffineDefaultCash {
                         log_discount_start: log_df,
-                        log_discount_increment: slope * (right_local - local),
+                        log_discount_increment: slope * window[4],
                         payout_start: recovery,
                         payout_end: recovery,
                         scale: outstanding * normal,
@@ -133,10 +126,15 @@ pub fn price_conditional_affine_frp_bond<T: Real>(
                 recovered.push((w(1.), [v]));
             }
             if cash != 0. {
-                let l = if left == end_abs {
+                let l = if local == end_local {
                     end_log
                 } else {
-                    law.log_survival_span(anchor, left, local, condition)?
+                    law.log_survival_span(
+                        clock.anchor(),
+                        clock.model_time(local),
+                        local,
+                        condition,
+                    )?
                 };
                 promised.push((
                     w(1.),
@@ -144,8 +142,7 @@ pub fn price_conditional_affine_frp_bond<T: Real>(
                 ));
             }
             outstanding = outstanding + w(repaid);
-            right = left;
-            right_local = local;
+            right = local;
         }
         let cf = finite(sum_products(&promised))?;
         let rec = finite(sum_products(&recovered))?;

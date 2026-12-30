@@ -47,6 +47,35 @@ impl Row {
             .collect()
     }
 
+    // Fit the first and second derivative bands to 1, x, and exp(-b*x).
+    // decay_moment2(z) = (exp(-z) - 1 + z) / z², regular at zero.
+    fn fitted<T: Real>(hm: f64, hp: f64, b: T) -> ([T; 2], [T; 2]) {
+        use ql_math::ou_moments::decay_moment2;
+        let l = decay_moment2(-b * hm) * hm;
+        let r = decay_moment2(b * hp) * hp;
+        let lo = T::one() / ((l + r) * hm);
+        let hi = T::one() / ((l + r) * hp);
+        ([-r * lo, l * hi], [lo, hi])
+    }
+
+    fn stock_rows(axis: &SinhGrid1D) -> Result<Vec<Self>, PdeError> {
+        let mut rows = Self::rows(axis, 1)?;
+        let x = &axis.nodes;
+        let n = x.len();
+        if n > 1 {
+            // Zero physical curvature at the two truncated spot faces.
+            rows[0].first[1] = (x[1] - x[0]).exp_m1().recip();
+            rows[n - 1].first[0] = (x[n - 2] - x[n - 1]).exp_m1().recip();
+            for i in 1..n - 1 {
+                let (d, g) = Self::fitted(x[i] - x[i - 1], x[i + 1] - x[i], -1.);
+                rows[i].first = d;
+                // S² Vss = Vxx - Vx for x = log(S).
+                rows[i].second = [g[0] - d[0], g[1] - d[1]];
+            }
+        }
+        Ok(rows)
+    }
+
     #[inline(always)]
     fn derivative<T: Real>(self, u: &[T], p: usize) -> T {
         if self.first[0] == 0.0 {
@@ -80,18 +109,36 @@ impl Row {
         }
     }
 
+    // Keep active factors on the left to preserve Hessian summation order.
+    // Passive factors use scalar multiplication on every live solution lane.
     #[inline(always)]
-    fn stencil_apply<T: Real>(self, a: T, c: T, u: &[T], p: usize, up: T) -> T {
+    fn stencil_apply<T: Real, C: Real>(
+        self,
+        [a, c]: [C; 2],
+        u: &[T],
+        p: usize,
+        up: T,
+        mul: impl Fn(C, T) -> T,
+    ) -> T {
         if self.minus == 0 {
             if self.plus == 0 {
                 T::zero()
             } else {
-                c * (u[p + self.plus] - up)
+                mul(c, u[p + self.plus] - up)
             }
         } else if self.plus == 0 {
-            a * (u[p - self.minus] - up)
+            mul(a, u[p - self.minus] - up)
         } else {
-            a * (u[p - self.minus] - up) + c * (u[p + self.plus] - up)
+            mul(a, u[p - self.minus] - up) + mul(c, u[p + self.plus] - up)
+        }
+    }
+
+    #[inline(always)]
+    fn directional<T: Real>(self, band: [T; 2], u: &[T], p: usize, up: T) -> T {
+        if band.iter().any(Real::has_nonzero_derivative_lanes) {
+            self.stencil_apply(band, u, p, up, |a, x| a * x)
+        } else {
+            self.stencil_apply(band.map(Real::val), u, p, up, |a, x| x * a)
         }
     }
 
@@ -112,29 +159,27 @@ impl Row {
     }
 }
 
-pub(super) struct LineScratch<T: Real> {
-    lo: Vec<T>,
-    inv_piv: Vec<T>,
-    upper: Vec<T>,
+#[derive(Default)]
+pub(super) struct LineScratch<T> {
+    live: Vec<T>,
+    fixed: Vec<f64>,
 }
 
-impl<T: Real> LineScratch<T> {
-    pub(super) fn new(max_axis: usize) -> Self {
-        Self {
-            lo: vec![T::zero(); max_axis],
-            inv_piv: vec![T::zero(); max_axis],
-            upper: vec![T::zero(); max_axis],
-        }
+// Spot lines need only the upper diagonal. The shared solves keep all three.
+fn workspace<C: Real>(scratch: &mut Vec<C>, n: usize) -> &mut [C] {
+    if scratch.len() < n {
+        scratch.resize(n, C::zero());
     }
+    &mut scratch[..n]
 }
 
 pub(super) struct Operator<'a, T: Real> {
     g: &'a Grid,
     rows: [Vec<Row>; 3],
     var_band: Vec<[T; 2]>,
-    rate_band: Vec<[T; 2]>,
+    pub(super) rate_band: Vec<[T; 2]>,
     mixed: Vec<[T; 3]>,
-    rho_sr_rate_vol: T,
+    variance: Vec<T>,
     n: usize,
 }
 
@@ -148,69 +193,112 @@ impl<'a, T: Real> Operator<'a, T> {
             .checked_mul(g.z.nodes.len())
             .ok_or(PdeError::InvalidGrid)?;
         let rows = [
-            Row::rows(&g.x, 1)?,
+            Row::stock_rows(&g.x)?,
             Row::rows(&g.v, nx)?,
             Row::rows(&g.z, plane)?,
         ];
         if g.v.nodes.iter().any(|&v| v < 0.) {
             return Err(PdeError::InvalidGrid);
         }
-        let half_vov2 = m.vol_of_vol * m.vol_of_vol * 0.5;
-        let var_band: Vec<_> = rows[1]
-            .iter()
-            .zip(&g.v.nodes)
-            .map(|(&row, &v)| row.band(m.kappa * (m.theta - v), half_vov2 * v))
-            .collect();
-        let half_rv2 = m.rate_vol * m.rate_vol * 0.5;
-        let rate_band: Vec<_> = rows[2]
-            .iter()
-            .zip(&g.z.nodes)
-            .map(|(&row, &z)| row.band(-m.rate_reversion * z, half_rv2))
-            .collect();
-        let rho_sv_vov = m.rho_sv * m.vol_of_vol;
-        let rho_sr_rv = m.rho_sr * m.rate_vol;
-        let rho_vr_vov_rv = m.rho_vr * m.vol_of_vol * m.rate_vol;
-        let mixed: Vec<_> =
-            g.v.nodes
-                .iter()
-                .map(|&v| {
-                    let sv = v.sqrt();
-                    [rho_sv_vov * v, rho_sr_rv * sv, rho_vr_vov_rv * sv]
-                })
-                .collect();
-        if var_band
-            .iter()
-            .chain(&rate_band)
-            .flatten()
-            .chain(mixed.iter().flatten())
-            .any(|v| !v.all_lanes_finite())
-        {
-            return Err(PdeError::SolverFailed("non-finite HHW coefficients"));
-        }
-        Ok(Self {
+        let nv = g.v.nodes.len();
+        let mut op = Self {
             g,
             rows,
-            var_band,
-            rate_band,
-            mixed,
-            rho_sr_rate_vol: rho_sr_rv,
             n,
-        })
+            var_band: vec![[T::zero(); 2]; nv],
+            rate_band: vec![[T::zero(); 2]; g.z.nodes.len()],
+            mixed: vec![[T::zero(); 3]; nv],
+            variance: vec![T::zero(); nv],
+        };
+        if nv > 1 {
+            op.set_variance(m, None, 0., T::zero())?;
+        }
+        Ok(op)
+    }
+
+    // At zero vol-of-vol a live transverse sensitivity uses a grid of
+    // deviations about the time-dependent deterministic variance.
+    pub(super) fn set_variance(
+        &mut self,
+        m: &HhwDynamics<T>,
+        level: Option<T>,
+        weight: f64,
+        vol_change: T,
+    ) -> Result<(), PdeError> {
+        let v = &self.g.v.nodes;
+        let half_vov2 = m.vol_of_vol * m.vol_of_vol * 0.5;
+        let sv = m.rho_sv * m.vol_of_vol;
+        let sr = m.rho_sr * m.rate_vol;
+        let vr = m.rho_vr * m.vol_of_vol * m.rate_vol;
+        for (i, &node) in v.iter().enumerate() {
+            let (value, drift) = if let Some(base) = level {
+                let d = node - v[v.len() / 2];
+                let level = (base + d) * weight + node * (1. - weight);
+                let pull = (m.theta - node) * (1. - weight) - d * weight;
+                (level.max_val(T::zero()), m.kappa * pull)
+            } else {
+                (T::from_f64(node), m.kappa * (m.theta - node))
+            };
+            let mut root = if value.val() > 0. {
+                value.sqrt()
+            } else {
+                T::zero()
+            };
+            if i == v.len() / 2 {
+                root += vol_change;
+            }
+            self.variance[i] = value;
+            self.var_band[i] = self.rows[1][i].band(drift, half_vov2 * value);
+            self.mixed[i] = [sv * value, sr * root, vr * root];
+            if self.var_band[i]
+                .iter()
+                .chain(&self.mixed[i])
+                .any(|x| !x.all_lanes_finite())
+            {
+                return Err(PdeError::SolverFailed("non-finite HHW coefficients"));
+            }
+        }
+        Ok(())
+    }
+
+    // Match the generator on z and exp(-B z), the rate factor in a
+    // zero-coupon bond. At B = 0 the interior stencil is central.
+    pub(super) fn set_horizon(&mut self, m: &HhwDynamics<T>, tau: T) {
+        use ql_math::ou_moments::decay_ratio;
+        let z = &self.g.z.nodes;
+        if z.len() == 1 {
+            return;
+        }
+        let b = super::decay_integral(m.rate_reversion, tau);
+        let half_var = m.rate_vol * m.rate_vol * 0.5;
+
+        for (i, pair) in self.rate_band.iter_mut().enumerate() {
+            let drift = -m.rate_reversion * z[i];
+            if i == 0 {
+                let h = z[1] - z[0];
+                *pair = [T::zero(), (drift - b * half_var) / (decay_ratio(b * h) * h)];
+            } else if i + 1 == z.len() {
+                let h = z[i] - z[i - 1];
+                *pair = [
+                    (b * half_var - drift) / (decay_ratio(-b * h) * h),
+                    T::zero(),
+                ];
+            } else {
+                let (d, g) = Row::fitted(z[i] - z[i - 1], z[i + 1] - z[i], b);
+                *pair = [
+                    drift * d[0] + half_var * g[0],
+                    drift * d[1] + half_var * g[1],
+                ];
+            }
+        }
     }
 
     pub(super) fn len(&self) -> usize {
         self.n
     }
 
-    pub(super) fn max_axis_len(&self) -> usize {
-        self.rows[0]
-            .len()
-            .max(self.rows[1].len())
-            .max(self.rows[2].len())
-    }
-
     #[inline(always)]
-    fn is_active(x: T) -> bool {
+    fn is_active<C: Real>(x: C) -> bool {
         x.val() != 0.0 || x.has_nonzero_derivative_lanes()
     }
 
@@ -227,47 +315,35 @@ impl<'a, T: Real> Operator<'a, T> {
         for (k, &z) in z_rows.iter().enumerate() {
             let r = rates.phi + self.g.z.nodes[k];
             let r_minus_q = r - rates.q;
-            let [za, zc] = self.rate_band[k];
+            let rate_band = self.rate_band[k];
             let reaction = -r;
             for (j, &v) in v_rows.iter().enumerate() {
-                let half_var = rates
-                    .variance
-                    .unwrap_or_else(|| T::from_f64(self.g.v.nodes[j]))
-                    * 0.5;
-                let drift_int = r_minus_q - half_var;
-                let [va, vc] = self.var_band[j];
-                let [xv, mut xz, vz] = self.mixed[j];
-                if let Some(var) = rates.variance {
-                    xz = if !Self::is_active(self.rho_sr_rate_vol) || !Self::is_active(var) {
-                        T::zero()
-                    } else {
-                        self.rho_sr_rate_vol * var.sqrt()
-                    };
-                }
+                let half_var = self.variance[j] * 0.5;
+                let fixed_x = !r_minus_q.has_nonzero_derivative_lanes()
+                    && !half_var.has_nonzero_derivative_lanes();
+                let var_band = self.var_band[j];
+                let [xv, xz, vz] = self.mixed[j];
                 let has_xv = has_v_axis && Self::is_active(xv);
                 let has_xz = has_z_axis && Self::is_active(xz);
                 let has_vz = has_v_axis && has_z_axis && Self::is_active(vz);
-                for (i, &x) in x_rows.iter().enumerate() {
+                for &x in x_rows {
                     let up = u[p];
                     let dir0 = if nx == 1 {
                         T::zero()
+                    } else if fixed_x {
+                        let band = x.band(r_minus_q.val(), half_var.val());
+                        x.stencil_apply(band, u, p, up, |a, x| x * a)
                     } else {
-                        // Zero physical spot curvature: dxx = dx on the truncated log-spot faces.
-                        let drift = if i == 0 || i + 1 == nx {
-                            r_minus_q
-                        } else {
-                            drift_int
-                        };
-                        let [xa, xc] = x.band(drift, half_var);
-                        x.stencil_apply(xa, xc, u, p, up)
+                        let band = x.band(r_minus_q, half_var);
+                        x.stencil_apply(band, u, p, up, |a, x| a * x)
                     };
                     let dir1 = if has_v_axis {
-                        v.stencil_apply(va, vc, u, p, up)
+                        v.directional(var_band, u, p, up)
                     } else {
                         T::zero()
                     };
                     let dir2 = if has_z_axis {
-                        z.stencil_apply(za, zc, u, p, up) + reaction * up
+                        z.directional(rate_band, u, p, up) + reaction * up
                     } else {
                         reaction * up
                     };
@@ -289,10 +365,135 @@ impl<'a, T: Real> Operator<'a, T> {
     }
 
     #[inline(always)]
-    fn check_pivot(pivot: T, diag: T, lo: T, hi: T) -> Result<(), PdeError> {
+    fn check_pivot<C: Real>(pivot: C, diag: C, lo: C, hi: C) -> Result<(), PdeError> {
         let scale = diag.val().abs().max(lo.val().abs()).max(hi.val().abs());
         if !pivot.all_lanes_finite() || pivot.val().abs() <= 32. * f64::EPSILON * scale {
             return Err(PdeError::SolverFailed("singular HHW directional solve"));
+        }
+        Ok(())
+    }
+
+    // Each log-spot line has its own tridiagonal coefficients. A linear
+    // operator with passive coefficients acts on every AD lane identically.
+    fn solve_spot<C: Real>(
+        &self,
+        dt_theta: C,
+        carry: C,
+        variance: impl Fn(T) -> C,
+        plane: &mut [T],
+        scratch: &mut Vec<C>,
+        mul: impl Fn(C, T) -> T,
+    ) -> Result<(), PdeError>
+    where
+        T: std::ops::Mul<C, Output = T>,
+    {
+        let nx = self.rows[0].len();
+        let upper = workspace(scratch, nx);
+        for (&node, line) in self.variance.iter().zip(plane.chunks_exact_mut(nx)) {
+            let half_var = variance(node) * 0.5;
+
+            for (i, &x) in self.rows[0].iter().enumerate() {
+                let [a, c] = x.band(carry, half_var);
+                let lo = if i == 0 { C::zero() } else { -dt_theta * a };
+                let hi = if i + 1 == nx {
+                    C::zero()
+                } else {
+                    -dt_theta * c
+                };
+                let diag = C::one() - lo - hi;
+                let pivot = if i == 0 {
+                    diag
+                } else {
+                    diag - lo * upper[i - 1]
+                };
+                Self::check_pivot(pivot, diag, lo, hi)?;
+                let ip = C::one() / pivot;
+                if i > 0 {
+                    line[i] -= mul(lo, line[i - 1]);
+                }
+                line[i] = line[i] * ip;
+                upper[i] = if i + 1 < nx { hi * ip } else { C::zero() };
+            }
+            for i in (0..nx - 1).rev() {
+                let u = upper[i];
+                if Self::is_active(u) {
+                    line[i] -= mul(u, line[i + 1]);
+                }
+            }
+            if !line.iter().all(Real::all_lanes_finite) {
+                return Err(PdeError::SolverFailed("non-finite HHW directional solve"));
+            }
+        }
+        Ok(())
+    }
+
+    // One variance or short-rate factorization serves every parallel line.
+    fn solve_shared<C: Real>(
+        &self,
+        axis: usize,
+        (dt_theta, phi): (C, C),
+        rhs: &mut [T],
+        scratch: &mut Vec<C>,
+        mul: impl Fn(C, T) -> T,
+        coeff: impl Fn(T) -> C,
+    ) -> Result<(), PdeError>
+    where
+        T: std::ops::Mul<C, Output = T>,
+    {
+        let nx = self.rows[0].len();
+        let (band, stride) = if axis == 1 {
+            (&self.var_band, nx)
+        } else {
+            (&self.rate_band, nx * self.rows[1].len())
+        };
+        let n = band.len();
+        let (lo, rest) = workspace(scratch, 3 * n).split_at_mut(n);
+        let (inv_piv, upper) = rest.split_at_mut(n);
+        for (i, [a, c]) in band.iter().copied().enumerate() {
+            let l = -dt_theta * coeff(a);
+            let h = -dt_theta * coeff(c);
+            let reaction = if axis == 1 {
+                C::one()
+            } else {
+                C::one() - dt_theta * -(phi + self.g.z.nodes[i])
+            };
+            let diag = reaction - l - h;
+            let pivot = if i == 0 {
+                diag
+            } else {
+                diag - l * upper[i - 1]
+            };
+            Self::check_pivot(pivot, diag, l, h)?;
+            let ip = C::one() / pivot;
+            lo[i] = l;
+            inv_piv[i] = ip;
+            upper[i] = if i + 1 < n { h * ip } else { C::zero() };
+        }
+        for block in rhs.chunks_exact_mut(n * stride) {
+            for x in &mut block[..stride] {
+                *x = *x * inv_piv[0];
+            }
+            for i in 1..n {
+                let (left, right) = block.split_at_mut(i * stride);
+                let prev = &left[(i - 1) * stride..];
+                let curr = &mut right[..stride];
+                let l = lo[i];
+                let ip = inv_piv[i];
+                for k in 0..stride {
+                    curr[k] = (curr[k] - mul(l, prev[k])) * ip;
+                }
+            }
+            for i in (0..n - 1).rev() {
+                let u = upper[i];
+                if Self::is_active(u) {
+                    let (left, right) = block.split_at_mut((i + 1) * stride);
+                    let curr = &mut left[i * stride..];
+                    let next = &right[..stride];
+                    for k in 0..stride {
+                        curr[k] -= mul(u, next[k]);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -307,173 +508,72 @@ impl<'a, T: Real> Operator<'a, T> {
     ) -> Result<(), PdeError> {
         let nx = self.rows[0].len();
         let nv = self.rows[1].len();
-        let nr = self.rows[2].len();
-        let plane = nx * nv;
-        match axis {
-            0 => {
-                if nx == 1 {
-                    return Ok(());
-                }
-                let x_rows = &self.rows[0];
-                let upper = &mut scratch.upper[..nx];
-                let mut base = 0;
-                for &z_node in &self.g.z.nodes {
-                    let r_minus_q = (rates.phi + z_node) - rates.q;
-                    for &v_node in &self.g.v.nodes {
-                        let half_var = rates.variance.unwrap_or_else(|| T::from_f64(v_node)) * 0.5;
-                        let drift_int = r_minus_q - half_var;
-                        let line = &mut rhs[base..base + nx];
-                        for (i, &x) in x_rows.iter().enumerate() {
-                            let drift = if i == 0 || i + 1 == nx {
-                                r_minus_q
-                            } else {
-                                drift_int
-                            };
-                            let [a, c] = x.band(drift, half_var);
-                            let lo = if i == 0 { T::zero() } else { -dt_theta * a };
-                            let hi = if i + 1 == nx {
-                                T::zero()
-                            } else {
-                                -dt_theta * c
-                            };
-                            let diag = T::one() - lo - hi;
-                            let pivot = if i == 0 {
-                                diag
-                            } else {
-                                diag - lo * upper[i - 1]
-                            };
-                            Self::check_pivot(pivot, diag, lo, hi)?;
-                            let ip = T::one() / pivot;
-                            if i > 0 {
-                                line[i] -= lo * line[i - 1];
-                            }
-                            line[i] *= ip;
-                            upper[i] = if i + 1 < nx { hi * ip } else { T::zero() };
-                        }
-                        for i in (0..nx - 1).rev() {
-                            let u_i = upper[i];
-                            if Self::is_active(u_i) {
-                                line[i] -= u_i * line[i + 1];
-                            }
-                        }
-                        if !line.iter().all(|v| v.all_lanes_finite()) {
-                            return Err(PdeError::SolverFailed("non-finite HHW directional solve"));
-                        }
-                        base += nx;
-                    }
-                }
-                Ok(())
-            }
-            1 => {
-                if nv == 1 {
-                    return Ok(());
-                }
-                // Variance matrix is identical across all (k, i) lines; factor once.
-                let lo = &mut scratch.lo[..nv];
-                let inv_piv = &mut scratch.inv_piv[..nv];
-                let upper = &mut scratch.upper[..nv];
-                for j in 0..nv {
-                    let [a, c] = self.var_band[j];
-                    let l = -dt_theta * a;
-                    let h = -dt_theta * c;
-                    let diag = T::one() - l - h;
-                    let pivot = if j == 0 {
-                        diag
-                    } else {
-                        diag - l * upper[j - 1]
-                    };
-                    Self::check_pivot(pivot, diag, l, h)?;
-                    let ip = T::one() / pivot;
-                    lo[j] = l;
-                    inv_piv[j] = ip;
-                    upper[j] = if j + 1 < nv { h * ip } else { T::zero() };
-                }
-                for k in 0..nr {
-                    let base_k = k * plane;
-                    let ip0 = inv_piv[0];
-                    for cell in &mut rhs[base_k..base_k + nx] {
-                        *cell *= ip0;
-                    }
-                    for j in 1..nv {
-                        let l = lo[j];
-                        let ip = inv_piv[j];
-                        let (prev_part, curr_part) = rhs[base_k..].split_at_mut(j * nx);
-                        let prev = &prev_part[(j - 1) * nx..j * nx];
-                        let curr = &mut curr_part[..nx];
-                        for i in 0..nx {
-                            curr[i] = (curr[i] - l * prev[i]) * ip;
-                        }
-                    }
-                    for j in (0..nv - 1).rev() {
-                        let u_j = upper[j];
-                        if Self::is_active(u_j) {
-                            let (curr_part, next_part) = rhs[base_k..].split_at_mut((j + 1) * nx);
-                            let curr = &mut curr_part[j * nx..(j + 1) * nx];
-                            let next = &next_part[..nx];
-                            for i in 0..nx {
-                                curr[i] -= u_j * next[i];
-                            }
-                        }
-                    }
-                }
-                if !rhs.iter().all(|v| v.all_lanes_finite()) {
-                    return Err(PdeError::SolverFailed("non-finite HHW directional solve"));
-                }
-                Ok(())
-            }
-            2 => {
-                // Short-rate matrix (including discounting reaction) is identical across all (j, i) lines; factor once.
-                let lo = &mut scratch.lo[..nr];
-                let inv_piv = &mut scratch.inv_piv[..nr];
-                let upper = &mut scratch.upper[..nr];
-                for k in 0..nr {
-                    let [a, c] = self.rate_band[k];
-                    let reaction = -(rates.phi + self.g.z.nodes[k]);
-                    let l = -dt_theta * a;
-                    let h = -dt_theta * c;
-                    let diag = (T::one() - dt_theta * reaction) - l - h;
-                    let pivot = if k == 0 {
-                        diag
-                    } else {
-                        diag - l * upper[k - 1]
-                    };
-                    Self::check_pivot(pivot, diag, l, h)?;
-                    let ip = T::one() / pivot;
-                    lo[k] = l;
-                    inv_piv[k] = ip;
-                    upper[k] = if k + 1 < nr { h * ip } else { T::zero() };
-                }
-                let ip0 = inv_piv[0];
-                for cell in &mut rhs[..plane] {
-                    *cell *= ip0;
-                }
-                for k in 1..nr {
-                    let l = lo[k];
-                    let ip = inv_piv[k];
-                    let (prev_part, curr_part) = rhs.split_at_mut(k * plane);
-                    let prev = &prev_part[(k - 1) * plane..k * plane];
-                    let curr = &mut curr_part[..plane];
-                    for idx in 0..plane {
-                        curr[idx] = (curr[idx] - l * prev[idx]) * ip;
-                    }
-                }
-                for k in (0..nr - 1).rev() {
-                    let u_k = upper[k];
-                    if Self::is_active(u_k) {
-                        let (curr_part, next_part) = rhs.split_at_mut((k + 1) * plane);
-                        let curr = &mut curr_part[k * plane..(k + 1) * plane];
-                        let next = &next_part[..plane];
-                        for idx in 0..plane {
-                            curr[idx] -= u_k * next[idx];
-                        }
-                    }
-                }
-                if !rhs.iter().all(|v| v.all_lanes_finite()) {
-                    return Err(PdeError::SolverFailed("non-finite HHW directional solve"));
-                }
-                Ok(())
-            }
-            _ => unreachable!(),
+        if (axis == 0 && nx == 1) || (axis == 1 && nv == 1) {
+            return Ok(());
         }
+        if axis == 0 {
+            for (&z, plane) in self.g.z.nodes.iter().zip(rhs.chunks_exact_mut(nx * nv)) {
+                let carry = (rates.phi + z) - rates.q;
+                if !dt_theta.has_nonzero_derivative_lanes()
+                    && !carry.has_nonzero_derivative_lanes()
+                    && !rates
+                        .variance
+                        .is_some_and(|v| v.has_nonzero_derivative_lanes())
+                {
+                    self.solve_spot(
+                        dt_theta.val(),
+                        carry.val(),
+                        Real::val,
+                        plane,
+                        &mut scratch.fixed,
+                        |a, x| x * a,
+                    )?;
+                } else {
+                    self.solve_spot(
+                        dt_theta,
+                        carry,
+                        |x| x,
+                        plane,
+                        &mut scratch.live,
+                        |a, x| a * x,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        let band = if axis == 1 {
+            &self.var_band
+        } else {
+            &self.rate_band
+        };
+        if !dt_theta.has_nonzero_derivative_lanes()
+            && (axis == 1 || !rates.phi.has_nonzero_derivative_lanes())
+            && !band
+                .iter()
+                .flatten()
+                .any(Real::has_nonzero_derivative_lanes)
+        {
+            self.solve_shared(
+                axis,
+                (dt_theta.val(), rates.phi.val()),
+                rhs,
+                &mut scratch.fixed,
+                |a, x| x * a,
+                Real::val,
+            )?;
+        } else {
+            self.solve_shared(
+                axis,
+                (dt_theta, rates.phi),
+                rhs,
+                &mut scratch.live,
+                |a, x| a * x,
+                |v| v,
+            )?;
+        }
+        if !rhs.iter().all(Real::all_lanes_finite) {
+            return Err(PdeError::SolverFailed("non-finite HHW directional solve"));
+        }
+        Ok(())
     }
 }

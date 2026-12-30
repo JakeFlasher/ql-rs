@@ -1,4 +1,4 @@
-use super::{BitsetCalendar, Date, Weekday, easter_sunday};
+use super::{BitsetCalendar, Date, Weekday, easter_sunday, weekday_on_or_after};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6,14 +6,6 @@ pub enum NewZealandMarket {
     Wellington,
     Auckland,
     Nzfma,
-}
-
-fn wellington_anniversary(d: u8, m: u8, w: Weekday) -> bool {
-    w == Weekday::Monday && m == 1 && (19..=25).contains(&d)
-}
-
-fn auckland_anniversary(d: u8, m: u8, w: Weekday) -> bool {
-    w == Weekday::Monday && ((m == 1 && d >= 26) || (m == 2 && d == 1))
 }
 
 // Official NZ Government Matariki dates (MMDD) for 2022..=2052.
@@ -78,26 +70,17 @@ impl BitsetCalendar {
                 c.add_fixed(y, (md / 100) as u8, (md % 100) as u8);
             }
 
-            // Provincial Anniversary Days.
-            let close_wellington = matches!(market, NewZealandMarket::Wellington)
-                || (market == NewZealandMarket::Nzfma && y <= 2025);
-            let close_auckland = matches!(market, NewZealandMarket::Auckland)
-                || (market == NewZealandMarket::Nzfma && y <= 2025);
-            if close_wellington {
-                for d in 19..=25 {
-                    let date = Date::from_ymd(y, 1, d).expect("valid date");
-                    if wellington_anniversary(d, 1, date.weekday()) {
-                        c.set(date, false);
-                    }
-                }
+            // The Monday nearest January 22 or 29. NZFMA adopted national
+            // business days in October 2025, before the 2026 anniversaries.
+            if market == NewZealandMarket::Wellington
+                || (market == NewZealandMarket::Nzfma && y <= 2025)
+            {
+                c.set(weekday_on_or_after(y, 1, 19, Weekday::Monday), false);
             }
-            if close_auckland {
-                for (m, d) in [(1, 26), (1, 27), (1, 28), (1, 29), (1, 30), (1, 31), (2, 1)] {
-                    let date = Date::from_ymd(y, m, d).expect("valid date");
-                    if auckland_anniversary(d, m, date.weekday()) {
-                        c.set(date, false);
-                    }
-                }
+            if market == NewZealandMarket::Auckland
+                || (market == NewZealandMarket::Nzfma && y <= 2025)
+            {
+                c.set(weekday_on_or_after(y, 1, 26, Weekday::Monday), false);
             }
         }
         // Queen Elizabeth II Memorial Day.
@@ -138,10 +121,18 @@ impl BitsetCalendar {
             c.add_easter(y, -2);
             c.add_easter(y, 1);
         }
+        // Election dates and one-off declarations under the Public Holidays Act.
         for (y, m, d) in [
             (2004, 4, 14),
+            (2006, 3, 1),
+            (2008, 5, 2),
             (2009, 4, 22),
+            (2011, 5, 18),
+            (2011, 12, 27),
+            (2014, 5, 7),
             (2016, 8, 3),
+            (2016, 12, 27),
+            (2019, 5, 8),
             (2021, 11, 1),
             (2022, 12, 27),
             (2023, 12, 15),
@@ -175,10 +166,7 @@ impl BitsetCalendar {
             c.observed_fixed(y, 7, 1, false);
 
             // Presidents' Day (3rd Monday of July) and following Tuesday.
-            let mut july_mon = Date::from_ymd(y, 7, 15).expect("valid date");
-            while july_mon.weekday() != Weekday::Monday {
-                july_mon = july_mon.add_days(1);
-            }
+            let july_mon = weekday_on_or_after(y, 7, 15, Weekday::Monday);
             c.set(july_mon, false);
             c.set(july_mon.add_days(1), false);
 
@@ -198,8 +186,18 @@ impl BitsetCalendar {
                 c.set(dec27, false);
             }
         }
-        // Public holiday in honour of former President Festus Mogae.
-        c.add_fixed(2026, 5, 15);
+        // Year-specific BSE notices and presidential declarations.
+        for (y, m, d) in [
+            (2021, 12, 28),
+            (2022, 1, 4),
+            (2023, 7, 3),
+            (2024, 10, 30),
+            (2024, 10, 31),
+            (2024, 11, 8),
+            (2026, 5, 15), // Former President Festus Mogae.
+        ] {
+            c.add_fixed(y, m, d);
+        }
         c
     }
 }

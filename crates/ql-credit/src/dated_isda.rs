@@ -6,7 +6,7 @@ pub use affine::*;
 mod bootstrap;
 pub use bootstrap::*;
 
-use crate::{CreditError, ProtectionSide, SurvivalProbabilityCurve, interval_terms_from_values};
+use crate::{CreditError, ProtectionSide, SurvivalProbabilityCurve, default_interval_cash};
 use ql_ad::{Real, ScaledJetCoeff as Coeff, TapeScope, sum_products};
 use ql_curves::{DiscountCurve, FlatForwardCurve, YieldTermStructure};
 use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Period, Schedule};
@@ -482,16 +482,45 @@ pub(super) fn price_dated_isda_cds_flags<T: Real>(
     include_step_premium: bool,
     include_today_cash: bool,
 ) -> Result<DatedCdsValue<T>, CreditError> {
+    if !discount.valid() || credit.reference_date != discount.reference_date() {
+        return Err(CreditError::InvalidInput);
+    }
+    price_isda_with_discount(
+        cds,
+        side,
+        notional,
+        spread,
+        upfront,
+        recovery,
+        discount.knots(),
+        |t| discount.discount_factor(t),
+        credit,
+        include_step_premium,
+        include_today_cash,
+    )
+}
+
+// Extra binary range for a subnormal rate, its day span and coupon accrual.
+const TINY_CASH_SCALE: f64 = f64::from_bits((1023 + 128) << 52);
+
+// Use the same dated integration and cash settlement for calibration and pricing.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn price_isda_with_discount<T: Real>(
+    cds: &DatedCds,
+    side: ProtectionSide,
+    notional: f64,
+    spread: T,
+    upfront: T,
+    recovery: T,
+    discount_knots: &[f64],
+    discount: impl Fn(f64) -> T,
+    credit: &SurvivalProbabilityCurve<T>,
+    include_step_premium: bool,
+    include_today_cash: bool,
+) -> Result<DatedCdsValue<T>, CreditError> {
     TapeScope::rollback_on_err(|| {
-        if !discount.valid()
-            || !valid_times(&credit.pillar_times)
-            || credit.pillar_times.len() != credit.hazard_rates.len()
-            || credit
-                .hazard_rates
-                .iter()
-                .any(|h| !h.all_lanes_finite() || h.val() < 0.)
-            || credit.reference_date != discount.reference_date()
-            || !notional.is_finite()
+        credit.validate_nodes()?;
+        if !notional.is_finite()
             || notional <= 0.
             || !spread.all_lanes_finite()
             || spread.val() < 0.
@@ -502,64 +531,98 @@ pub(super) fn price_dated_isda_cds_flags<T: Real>(
             return Err(CreditError::InvalidInput);
         }
         let df = |x| {
-            let p = discount.discount_factor(x);
+            let p = discount(x);
             if !p.all_lanes_finite() || p.val() <= 0. {
                 Err(CreditError::InvalidInput)
             } else {
                 Ok(p)
             }
         };
-        let mut knots = Vec::with_capacity(discount.knots().len() + credit.pillar_times.len());
-        knots.extend_from_slice(discount.knots());
-        knots.extend_from_slice(&credit.pillar_times);
-        knots.sort_unstable_by(f64::total_cmp);
-        knots.dedup();
-        let integrate = |start: f64, end: f64, coupon_origin: f64| -> Result<(T, T), CreditError> {
-            let (mut mass, mut accrual) = (T::zero(), T::zero());
-            if end <= start {
-                return Ok((mass, accrual));
-            }
-            let interior =
-                &knots[knots.partition_point(|&x| x <= start)..knots.partition_point(|&x| x < end)];
-            let mut a = start;
-            let (mut p0, mut q0) = (df(a)?, credit.survival_probability(a));
-            for b in interior.iter().copied().chain(std::iter::once(end)) {
-                let (p1, q1) = (df(b)?, credit.survival_probability(b));
-                let hh = credit.hazard_rate(b) * (b - a);
-                let (h, aod) =
-                    interval_terms_from_values([p0, p1, q0, q1, hh], a, b, coupon_origin);
-                mass += h;
-                accrual += aod;
-                a = b;
-                p0 = p1;
-                q0 = q1;
-            }
-            if mass.all_lanes_finite() && accrual.all_lanes_finite() {
-                Ok((mass, accrual))
-            } else {
-                Err(CreditError::InvalidInput)
-            }
+        let knots = crate::exact_curve_knots(discount_knots, &credit.pillar_times);
+        let integrate =
+            |start: f64, end: f64, origin: Option<f64>, scale: f64| -> Result<T, CreditError> {
+                if end <= start {
+                    return Ok(T::zero());
+                }
+                let lo = knots.partition_point(|&x| x <= start);
+                let hi = knots.partition_point(|&x| x < end);
+                let interior = &knots[lo..hi];
+                let mut a = start;
+                let (mut p0, mut q0) = (df(a)?, credit.survival_probability(a));
+                let first = p0;
+                let mut undiscounted = origin.is_none() && start == 0. && p0.val() == 1.;
+                let mut funding = T::zero();
+                let (mut mass, mut accrual) = (T::zero(), T::zero());
+                for b in interior.iter().copied().chain(std::iter::once(end)) {
+                    let (p1, q1) = (df(b)?, credit.survival_probability(b));
+                    undiscounted &= p1.val() == 1.;
+                    let hazard = credit.hazard_rate(b);
+                    let hh = hazard * (b - a);
+                    let exposure = if scale == 1. {
+                        hh
+                    } else {
+                        hazard * scale * (b - a)
+                    };
+                    let cash = |amount| {
+                        default_interval_cash(
+                            [p0, p1, q0, q1, hh],
+                            (a, b, origin.unwrap_or(0.)),
+                            amount,
+                            None,
+                        )
+                    };
+                    let [h, _, aod, _] = cash(exposure);
+                    mass += h;
+                    accrual += aod;
+                    if undiscounted
+                        && (p0.has_nonzero_derivative_lanes() || p1.has_nonzero_derivative_lanes())
+                    {
+                        funding += cash(ql_math::scaled_math::log_ratio(p0, p1) * scale)[0];
+                    }
+                    a = b;
+                    p0 = p1;
+                    q0 = q1;
+                }
+                // ∫hPQ = [PQ]start − [PQ]end − ∫fPQ. The funding integral
+                // vanishes at zero rates but retains rate and mixed derivatives.
+                if undiscounted && q0.val() < 0.5 {
+                    mass = (first - p0 * q0) * scale - funding;
+                }
+                if mass.all_lanes_finite() && accrual.all_lanes_finite() {
+                    Ok(if origin.is_some() { accrual } else { mass })
+                } else {
+                    Err(CreditError::InvalidInput)
+                }
+            };
+        let price = |scale: f64| {
+            let funded = |t| df(t).map(|p| if scale == 1. { p } else { p * scale });
+            cds.isda_legs::<T, CreditError>(
+                credit.reference_date,
+                include_step_premium,
+                include_today_cash,
+                |pay, life, frac| Ok(funded(pay)? * credit.survival_probability(life) * frac),
+                |a, b, o| integrate(a, b, o, scale),
+                funded,
+            )?
+            .settle(
+                side,
+                notional,
+                spread,
+                upfront,
+                recovery,
+                cds.rebate_fraction,
+                Coeff::from_f64(1. / scale),
+            )
         };
-        cds.isda_legs::<T, CreditError>(
-            credit.reference_date,
-            include_step_premium,
-            include_today_cash,
-            |pay, life, frac| Ok(df(pay)? * credit.survival_probability(life) * frac),
-            |a, b, o| {
-                let (m, t) = integrate(a, b, o.unwrap_or(0.))?;
-                Ok(if o.is_some() { t } else { m })
-            },
-            df,
-        )?
-        .settle(
-            side,
-            notional,
-            spread,
-            upfront,
-            recovery,
-            cds.rebate_fraction,
-            Coeff::from_f64(1.),
-        )
+        // One day of positive hazard can round away before a fair quote
+        // divides by the premium leg. Carry all cash in larger binary units.
+        let tiny = credit.hazard_rates.iter().any(|h| {
+            h.val() < 365. * f64::MIN_POSITIVE && (h.val() > 0. || h.has_nonzero_derivative_lanes())
+        });
+        if tiny && let Ok(v) = TapeScope::rollback_on_err(|| price(TINY_CASH_SCALE)) {
+            return Ok(v);
+        }
+        price(1.)
     })
 }
 
@@ -619,18 +682,26 @@ impl DatedCds {
 
 /// Unsigned cash measures in one common normalization before contractual amounts. Price the original
 /// signed cash together; netting rounded currency reports can lose the entire mark.
-struct CdsLegs<T> {
-    mass: T,
-    premium: T,
-    aod: T,
-    cash_df: Option<T>,
+pub(super) struct CdsLegs<T> {
+    pub(super) mass: T,
+    pub(super) premium: T,
+    pub(super) aod: T,
+    pub(super) cash_df: Option<T>,
 }
-fn normalizer<T: Real>(d: T) -> Coeff {
-    Coeff::from_f64(1.).scale_exp2(-Coeff::from_f64(d.val()).exp2)
+fn normalizer<T: Real>(d: T, mass: T, recovery: T) -> Coeff {
+    let one = Coeff::from_f64(1.);
+    // A subnormal quote can be erased by multiplying by the fractional
+    // part of the denominator. Round it once at its final scale.
+    let lgd = 1. - recovery.val();
+    if lgd > 0. && mass.val() > 0. && mass.val() / d.val() < f64::MIN_POSITIVE / lgd {
+        one / d.val()
+    } else {
+        one.scale_exp2(-Coeff::from_f64(d.val()).exp2)
+    }
 }
 impl<T: Real> CdsLegs<T> {
     #[allow(clippy::too_many_arguments)]
-    fn settle(
+    pub(super) fn settle(
         self,
         side: ProtectionSide,
         notional: f64,
@@ -681,11 +752,11 @@ impl<T: Real> CdsLegs<T> {
         let scaled_clean = sum_products(&terms);
         let clean = sum_products(&terms.map(|(k, f)| (k * to_unit, f)));
         let fair_spread = (scaled_clean.val() > 0.).then(|| {
-            let m = normalizer(scaled_clean);
+            let m = normalizer(scaled_clean, mass, recovery);
             loss(m) / sum_products(&[(m, [scaled_clean])])
         });
         let fair_upfront = cash_df.map(|d| {
-            let m = normalizer(d);
+            let m = normalizer(d, mass, recovery);
             sum_products(&risk.map(|(k, f)| (k * m, f))) / sum_products(&[(m, [d])])
         });
         if [

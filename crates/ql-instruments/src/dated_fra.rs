@@ -1,7 +1,7 @@
 //! Advance-settled, simple-interest term forward rate agreements (ISDA settlement).
 //! No payment-in-arrears, AFMA, undiscounted settlement, or timing convexity adjustment.
 use crate::IndexMarket;
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff as Wide};
 use ql_curves::{RateIndex, RateIndexError, YieldTermStructure, forecast_log_growth};
 use ql_time::{BusinessDayConvention, Date, DayCounter, Period, TimeError};
 use std::sync::Arc;
@@ -126,11 +126,10 @@ impl DatedFra {
         Ok((checked(g.exp_m1() / self.projection_accrual)?, g))
     }
 
-    fn rate_and_growth<T: Real, C: YieldTermStructure<T> + ?Sized>(
+    fn rate_and_log_growth<T: Real, C: YieldTermStructure<T> + ?Sized>(
         &self,
         market: &IndexMarket<'_, C>,
-    ) -> Result<(T, T), DatedFraError> {
-        let tau = T::from_f64(self.accrual);
+    ) -> Result<(T, Option<T>), DatedFraError> {
         if self.mode == FraForecast::Indexed
             && let Some(f) = self.index.historical_fixing(
                 self.fixing,
@@ -139,22 +138,10 @@ impl DatedFra {
                 market.history,
             )?
         {
-            let f = T::from_f64(f);
-            return Ok((f, f.mul_add(tau, T::one())));
+            return Ok((T::from_f64(f), None));
         }
         let (f, g) = self.projection(market.forward, market.curve_clock)?;
-        // 1 + tau*F = (alpha - tau + tau*exp(g))/alpha. Preserve a tiny
-        // positive growth factor when expm1(g) has rounded to -1.
-        let growth = if g.val() < -std::f64::consts::LN_2 {
-            let a = self.projection_accrual;
-            g.exp().mul_add(
-                T::from_f64(self.accrual / a),
-                T::from_f64((a - self.accrual) / a),
-            )
-        } else {
-            f.mul_add(tau, T::one())
-        };
-        Ok((f, growth))
+        Ok((f, Some(g)))
     }
 
     /// An indexed trade consumes available observations; a par trade intentionally
@@ -163,7 +150,7 @@ impl DatedFra {
         &self,
         market: &IndexMarket<'_, C>,
     ) -> Result<T, DatedFraError> {
-        ql_ad::TapeScope::rollback_on_err(|| Ok(self.rate_and_growth(market)?.0))
+        ql_ad::TapeScope::rollback_on_err(|| Ok(self.rate_and_log_growth(market)?.0))
     }
 
     /// Hypothetical cash payment on the value date, before discounting.
@@ -176,24 +163,82 @@ impl DatedFra {
     ) -> Result<T, DatedFraError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             validate_trade(notional, strike)?;
-            let (forward, growth) = self.rate_and_growth(market)?;
-            if !growth.all_lanes_finite() || growth.val() <= 0. {
-                return Err(DatedFraError::InvalidValue);
-            }
-            let tau = T::from_f64(self.accrual);
-            let unit = if growth.val() < 0.5 {
-                T::one() - strike.mul_add(tau, T::one()) / growth
-            } else {
-                (forward - strike) * (tau / growth)
-            };
-            checked(
-                unit * (if side == FraSide::Long {
-                    notional
-                } else {
-                    -notional
-                }),
-            )
+            self.discounted_payment(side, notional, strike, market, T::one())
         })
+    }
+
+    fn discounted_payment<T: Real, C: YieldTermStructure<T> + ?Sized>(
+        &self,
+        side: FraSide,
+        notional: f64,
+        strike: T,
+        market: &IndexMarket<'_, C>,
+        discount: T,
+    ) -> Result<T, DatedFraError> {
+        let (forward, log_growth) = self.rate_and_log_growth(market)?;
+        let signed = if side == FraSide::Long {
+            notional
+        } else {
+            -notional
+        };
+        let tau = self.accrual;
+        let alpha = self.projection_accrual;
+        let face = Wide::from_f64(signed);
+        let complement = |weight: Wide, factor: T| {
+            T::sum_products(&[
+                (face, [discount, T::one(), T::one()]),
+                (-weight, [discount, factor, T::one()]),
+                (-weight * tau, [discount, factor, strike]),
+            ])
+        };
+        if let Some(g) = log_growth
+            && tau == alpha
+            && g.val().abs() > std::f64::consts::LN_2
+        {
+            // N * (1 - (1 + tau*K) exp(-g)). Keep the tail and its
+            // sensitivity even when the quoted forward loses the full factor.
+            let weight = face * ql_math::scaled_math::scaled_exp(-Wide::from_f64(g.val()));
+            let active = (T::from_f64(g.val()) - g).exp();
+            return checked(complement(weight, active));
+        }
+        // A two-calendar deposit can have a different accrual from the FRA.
+        let growth = if let Some(g) = log_growth
+            && g.val() < -std::f64::consts::LN_2
+        {
+            g.exp()
+                .mul_add(T::from_f64(tau / alpha), T::from_f64((alpha - tau) / alpha))
+        } else {
+            forward.mul_add(T::from_f64(tau), T::one())
+        };
+        if !growth.all_lanes_finite() || growth.val() <= 0. {
+            return Err(DatedFraError::InvalidValue);
+        }
+        let gap = (forward.val() - strike.val()).abs();
+        if (1e-60..=1e60).contains(&notional)
+            && (1e-60..=1e60).contains(&discount.val())
+            && (0.5..=2.).contains(&growth.val())
+            && gap >= 1e-60
+            && gap * tau <= 0.5 * growth.val()
+        {
+            return checked((forward - strike) * (T::from_f64(tau) / growth) * signed * discount);
+        }
+        // Put the binary scale of the denominator into the notional. Its
+        // reciprocal may overflow even for a finite payment and sensitivity.
+        let scale = Wide::from_f64(1.).scale_exp2(-Wide::from_f64(growth.val()).exp2);
+        let inv = T::one() / T::sum_products(&[(scale, [growth])]);
+        let weight = face * scale;
+        let cash = if (growth.val() < 0.5 && growth.val() != forward.val().mul_add(tau, 1.))
+            || gap * tau > 0.5 * growth.val()
+        {
+            complement(weight, inv)
+        } else {
+            let coefficient = weight * tau;
+            T::sum_products(&[
+                (coefficient, [discount, inv, forward]),
+                (-coefficient, [discount, inv, strike]),
+            ])
+        };
+        checked(cash)
     }
 
     /// Cash PV on the discount curve's reference date. The as-of date controls
@@ -214,7 +259,7 @@ impl DatedFra {
             if self.value < market.as_of || (self.value == market.as_of && !include_settlement) {
                 return Ok(T::zero());
             }
-            let t = discount_clock.year_fraction(discount.reference_date(), self.value, None, None);
+            let t = ql_curves::curve_time(discount_clock, discount.reference_date(), self.value);
             if self.value < discount.reference_date() || !t.is_finite() || t < 0. {
                 return Err(DatedFraError::InvalidPeriod);
             }
@@ -222,7 +267,7 @@ impl DatedFra {
             if df.val() <= 0. {
                 return Err(DatedFraError::InvalidValue);
             }
-            checked(self.settlement_amount(side, notional, strike, market)? * df)
+            self.discounted_payment(side, notional, strike, market, df)
         })
     }
 }

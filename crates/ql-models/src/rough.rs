@@ -1,6 +1,8 @@
+use crate::cross_asset_model::heston_sv::smooth_sqrt_pos;
 use crate::{Complex, CosHestonEngine, HestonParams};
 use ql_ad::Real;
-use ql_math as ql_mc;
+use ql_math::PhiloxRng;
+use ql_math::scaled_math::forward_gap;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct BayerFrizGatheralMarkovianRoughSpec<T: Real = f64> {
@@ -27,27 +29,30 @@ pub struct BayerFrizGatheralMarkovianRoughReport<T: Real = f64> {
     pub kernel_variance_markov: T,
     pub kernel_variance_exact: T,
 }
+/// A common Brownian driver loads each exponential factor. Normalize the
+/// kernel at the quoted expiry so its integrated square is T^(2H). This
+/// matches the fractional loading sqrt(2H) u^(H-1/2) in variance, while the
+/// smile and corrected SSR use the actual finite sum of exponentials.
+/// A finite nonpositive volatility signals a breakdown of the local smile.
+/// In that case the quote and option price both use the 1e-8 guard.
 pub fn evaluate_bayer_friz_gatheral_markovian_rough<T: Real>(
     s: &BayerFrizGatheralMarkovianRoughSpec<T>,
 ) -> BayerFrizGatheralMarkovianRoughReport<T> {
-    let h = s
-        .hurst
-        .max_val(T::from_f64(0.02))
-        .min_val(T::from_f64(0.48));
+    use ql_math::ou_moments::{decay_moment2, decay_ratio, exponential_b, integrated_b_product};
+    use ql_math::scaled_math::forward_log_ratio;
+    use ql_vol::bergomi_bg::{KernelMoments, hurst, positive_or};
+
+    let h = hurst(s.hurst, 0.02);
+    let t = positive_or(s.expiry, 1e-8);
     let m = s.num_markov_factors.clamp(2, 16);
     let rm = (1.0 + 3.2 / m as f64).min(2.5);
-    let ah = T::from_f64(0.5) - h;
-    let rm_t = T::from_f64(rm);
-    let prefactor = (h * 2.0).sqrt() * (ah * std::f64::consts::PI).sin() / std::f64::consts::PI
-        * ((rm_t.pow(ah) - T::one()) / ah.max_val(T::from_f64(1e-8)));
     let mut gam = Vec::with_capacity(m);
-    let mut raw = Vec::with_capacity(m);
+    let mut weights = Vec::with_capacity(m);
     let mut g = rm.powf(1.0 - 0.5 * (m as f64 + 1.0));
     for k in 1..=m {
         gam.push(T::from_f64(g));
-        let g_t = T::from_f64(g);
-        let rw = prefactor * g_t.pow(ah);
-        raw.push(rw);
+        // A common prefactor cancels in the normalization, even at H=1/2.
+        weights.push(T::from_f64(g).pow(T::from_f64(0.5) - h));
         if k == m / 2 {
             // Reanchor halfway to bound accumulated multiplication rounding.
             g = rm.powf(k as f64 + 1.0 - 0.5 * (m as f64 + 1.0));
@@ -55,75 +60,49 @@ pub fn evaluate_bayer_friz_gatheral_markovian_rough<T: Real>(
             g *= rm;
         }
     }
-    let t = s.expiry.max_val(T::from_f64(1e-8));
-    let t_pow_2h = t.pow(h * 2.0);
-    let mut var = T::zero();
-    for i in 0..m {
-        for j in 0..m {
-            let gij = gam[i] + gam[j];
-            var += raw[i] * raw[j] * t * crate::short_rate::decay_integral_ratio(gij * t);
-        }
-    }
-    let scale = (t_pow_2h / var.max_val(T::from_f64(1e-12))).sqrt()
-        * T::from_f64(1.0 - 0.02 / (m as f64 * m as f64));
-    let weights: Vec<T> = raw.iter().map(|x| *x * scale).collect();
-    let mut vm = T::zero();
-    for i in 0..m {
-        for j in 0..m {
-            let gij = gam[i] + gam[j];
-            vm += weights[i] * weights[j] * t * crate::short_rate::decay_integral_ratio(gij * t);
-        }
-    }
-    let mut csv = T::zero();
-    for i in 0..m {
-        let g = gam[i];
-        let x = g * t;
-        let integral = if x.val().abs() <= 0.5 {
-            let mut p = T::one();
-            for n in (3..=26).rev() {
-                p = T::one() - x * p / n as f64;
+
+    let variance = |w: &[T]| {
+        let mut sum = T::zero();
+        for i in 0..m {
+            for j in 0..m {
+                sum += w[i] * w[j] * decay_ratio((gam[i] + gam[j]) * t);
             }
-            t * t * p * 0.5
-        } else {
-            t * t * (x + (-x).exp_m1()) / (x * x)
-        };
-        csv += weights[i] * integral;
+        }
+        sum
+    };
+    let scale = t.pow(h - 0.5) / variance(&weights).sqrt();
+    for w in &mut weights {
+        *w *= scale;
     }
-    // The finite-factor lift uses dimensionless decay rates; rescale the
-    // integrated kernel by the short-end Brownian-time factor so its
-    // double-integral has the exact T^(H+3/2) rough-kernel homogeneity.
-    csv *= t.powf(-0.5);
-    let cs = s.rho * s.eta * s.xi0 * csv;
-    let xi = s.xi0.max_val(T::from_f64(1e-12));
-    let xi_sqrt = xi.sqrt();
-    let vatm = xi_sqrt
-        * (T::one()
-            + cs / (xi * t * 4.0)
-            + s.eta * s.eta * (T::from_f64(2.0) - s.rho * s.rho * 3.0) * vm / 24.0);
-    let skew = s.rho * s.eta * csv / (t * t.sqrt() * 2.0);
-    let k = (s.strike / (s.spot * ((s.rate - s.div_yield) * t).exp())).ln();
-    let chi = s.eta * s.eta * (T::one() - s.rho * s.rho) * vm / (xi_sqrt * t * 4.0);
-    let imp = vatm + skew * k + chi * k * k * 0.5;
-    let price = ql_vol::black_scholes_price(
-        s.spot,
-        s.strike,
-        imp.max_val(T::from_f64(1e-8)),
-        t,
-        s.rate,
-        s.div_yield,
-        s.is_call,
-    );
-    let ssr = (h + 1.5) / (h + 0.5)
-        * (T::one() - s.eta * s.eta * s.rho * s.rho * vm / ((h + 1.0) * (h + 1.0) * 4.0));
+    let vm = variance(&weights) * t;
+    let mut kernel = KernelMoments::<T>::default();
+    for i in 0..m {
+        let x = gam[i] * t;
+        kernel.mass += weights[i] * decay_ratio(x);
+        kernel.area += weights[i] * decay_moment2(x);
+        for j in i..m {
+            let y = gam[j] * t;
+            let w = weights[i] * weights[j] * if i == j { 1. } else { 2. };
+            kernel.square += w * integrated_b_product(x, y, 1.);
+            kernel.cross += w * crate::bergomi::bg_cross(x, y);
+            kernel.convolution += w * exponential_b(x, y - x, 1.);
+        }
+    }
+    let sigma = positive_or(s.xi0, 1e-12).sqrt();
+    let k = -forward_log_ratio(s.spot, s.strike, (s.rate - s.div_yield) * t);
+    let smile = kernel.expansion(sigma, t, s.eta, s.rho, k);
+    let imp = positive_or(smile.strike_implied_vol, 1e-8);
+    let price =
+        ql_vol::black_scholes_price(s.spot, s.strike, imp, t, s.rate, s.div_yield, s.is_call);
     BayerFrizGatheralMarkovianRoughReport {
         option_price: price,
         implied_vol: imp,
-        atm_skew: skew,
-        skew_stickiness_ratio_ssr: ssr,
+        atm_skew: smile.atm_skew_st,
+        skew_stickiness_ratio_ssr: smile.second_order_ssr,
         markov_weights: weights,
         markov_gammas: gam,
         kernel_variance_markov: vm,
-        kernel_variance_exact: t_pow_2h,
+        kernel_variance_exact: t.pow(h * 2.0),
     }
 }
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -137,6 +116,21 @@ pub struct LiftedHestonParams<T: Real> {
     pub n_factors: usize,
     pub r_n: f64,
 }
+impl<T: Real> LiftedHestonParams<T> {
+    fn classical(&self) -> Option<HestonParams<T>> {
+        (self.n_factors == 1 || (self.hurst - 0.5).abs() < 1e-8).then(|| self.window_params())
+    }
+    fn window_params(&self) -> HestonParams<T> {
+        HestonParams {
+            v0: self.v0,
+            kappa: self.lambda,
+            theta: self.theta,
+            sigma_v: self.nu,
+            rho: self.rho,
+        }
+    }
+}
+
 pub fn lifted_heston_kernel(h: f64, n: usize, r_n: f64) -> (Vec<f64>, Vec<f64>) {
     if n == 0 {
         return (Vec::new(), Vec::new());
@@ -149,124 +143,104 @@ pub fn lifted_heston_kernel(h: f64, n: usize, r_n: f64) -> (Vec<f64>, Vec<f64>) 
     }
     let a = h + 0.5;
     let den = libm::tgamma(a) * libm::tgamma(2. - a);
-    let rn_m1 = r_n.powf(1. - a) - 1.;
-    let c_pref = rn_m1 * r_n.powf((a - 1.) * (1. + n as f64 / 2.)) / den;
-    let g_pref = (1. - a) / (2. - a) * (r_n.powf(2. - a) - 1.) / rn_m1;
+    let log_r = r_n.ln();
+    let rn_m1 = ((1. - a) * log_r).exp_m1();
+    let c_pref = rn_m1 / den;
+    let g_pref = if log_r == 0. {
+        1.
+    } else {
+        (1. - a) / (2. - a) * ((2. - a) * log_r).exp_m1() / rn_m1
+    };
     let mut c = Vec::with_capacity(n);
     let mut g = Vec::with_capacity(n);
-    for i in 1..=n {
-        c.push(c_pref * r_n.powf((1. - a) * i as f64));
-        g.push(g_pref * r_n.powf(i as f64 - 1. - n as f64 / 2.));
+    for i in 0..n {
+        let exponent = i as f64 - n as f64 / 2.;
+        c.push(c_pref * r_n.powf((1. - a) * exponent));
+        g.push(g_pref * r_n.powf(exponent));
     }
     (c, g)
 }
 
-/// Frequency-independent state for the lifted-Heston Riccati integration.
-///
-/// The factor kernel, exponential updates, and deterministic variance source
-/// are identical for every COS frequency.  Keeping those values (and the
-/// Riccati state) in one reusable buffer avoids rebuilding the same vectors on
-/// every characteristic-function evaluation without changing the RK2 update
-/// order.
+struct LiftedFactor<T: Real> {
+    mean_weight: T,
+    decay: T,
+    forcing: T,
+    psi: Complex<T>,
+}
+
+/// Exponential updates and step-average weights shared by every COS frequency.
 struct LiftedHestonPrecomputed<T: Real> {
-    c: Vec<f64>,
-    half_exp: Vec<T>,
-    full_exp: Vec<T>,
-    dt_half_phi: Vec<T>,
-    dt_full_phi: Vec<T>,
-    dt_g_mid: Vec<T>,
-    psi: Vec<Complex<T>>,
+    factors: Vec<LiftedFactor<T>>,
+    mean_forcing: T,
+    steps: usize,
+    dt: T,
     expiry: T,
 }
 
 impl<T: Real> LiftedHestonPrecomputed<T> {
     fn new(p: &LiftedHestonParams<T>, expiry: T, steps: usize) -> Self {
+        use ql_math::ou_moments::{decay_moment2, decay_ratio};
         let (c, gamma) = lifted_heston_kernel(p.hurst, p.n_factors, p.r_n);
-        let n = c.len();
-        let n_steps = steps.max(64);
-        let dt = expiry / T::from_f64(n_steps as f64);
-        let half_exp: Vec<T> = gamma
-            .iter()
-            .map(|&g| (-T::from_f64(0.5 * g) * dt).exp())
-            .collect();
-        let half_phi: Vec<T> = gamma
-            .iter()
-            .map(|&g| ql_math::ou_moments::decay_ratio(T::from_f64(0.5 * g) * dt) * 0.5)
-            .collect();
-        let full_exp: Vec<T> = half_exp.iter().map(|x| *x * *x).collect();
-        let dt_half_phi: Vec<T> = half_phi.iter().map(|x| dt * *x).collect();
-        let dt_full_phi: Vec<T> = gamma
-            .iter()
-            .map(|&g| dt * ql_math::ou_moments::decay_ratio(T::from_f64(g) * dt))
-            .collect();
-        let mut dt_g_mid = Vec::with_capacity(n_steps);
-        for step in 0..n_steps {
-            let tau_mid = expiry - dt * T::from_f64(step as f64 + 0.5);
-            let kernel_mid = c
-                .iter()
-                .zip(gamma.iter())
-                .map(|(&ci, &gi)| {
-                    T::from_f64(ci) * ql_math::ou_moments::decay_ratio(T::from_f64(gi) * tau_mid)
-                })
-                .fold(T::zero(), |acc, x| acc + x);
-            let g_mid = p.v0 + p.lambda * p.theta * tau_mid * kernel_mid;
-            dt_g_mid.push(dt * g_mid);
+        let steps = steps.max(64);
+        let dt = expiry / T::from_f64(steps as f64);
+        let mut factors = Vec::with_capacity(c.len());
+        let mut mean_forcing = T::zero();
+        for (weight, rate) in c.into_iter().zip(gamma) {
+            let x = dt * rate;
+            let ratio = decay_ratio(x);
+            mean_forcing += decay_moment2(x) * weight * dt;
+            factors.push(LiftedFactor {
+                mean_weight: ratio * weight,
+                decay: (-x).exp(),
+                forcing: dt * ratio,
+                psi: Complex::zero(),
+            });
         }
         Self {
-            c,
-            half_exp,
-            full_exp,
-            dt_half_phi,
-            dt_full_phi,
-            dt_g_mid,
-            psi: vec![Complex::zero(); n],
+            factors,
+            mean_forcing,
+            steps,
+            dt,
             expiry,
         }
     }
 
-    fn eval_unit_spot(
-        &mut self,
-        u: T,
-        rate: T,
-        div: T,
-        p: &LiftedHestonParams<T>,
-        n_steps: usize,
-    ) -> Complex<T> {
+    fn eval_unit_spot(&mut self, u: T, rate: T, div: T, p: &LiftedHestonParams<T>) -> Complex<T> {
         let z = Complex::new(T::zero(), u);
-        self.psi.fill(Complex::zero());
-        let half = T::from_f64(0.5);
-        let ric_c0 = (z * z - z) * half;
-        let ric_c1 = z * p.rho * p.nu - p.lambda;
-        let ric_c2 = half * p.nu * p.nu;
-        let riccati =
-            |psi: Complex<T>| -> Complex<T> { ric_c0 + ric_c1 * psi + (psi * psi) * ric_c2 };
-        let steps = n_steps.max(64).min(self.dt_g_mid.len());
+        for f in &mut self.factors {
+            f.psi = Complex::zero();
+        }
+        let a = (z * z - z) * T::from_f64(0.5);
+        let b = z * p.rho * p.nu - p.lambda;
+        let c = p.nu * p.nu * 0.5;
+        let d = self.mean_forcing;
+        let linear = Complex::one() - b * d;
+        let linear_sq = linear * linear;
         let mut phi_int = Complex::zero();
-        for step in 0..steps {
-            let mut aggregate = Complex::zero();
-            for i in 0..self.c.len() {
-                aggregate = aggregate + self.psi[i] * T::from_f64(self.c[i]);
+        for _ in 0..self.steps {
+            // Freeze F(y) = a + by + cy² at the exponential step average y.
+            // Solve y = sum_i c_i phi1(gamma_i dt) psi_i + d F(y) on the
+            // branch continuous at dt=0, including the linear limit c=0.
+            let mut rhs = Complex::zero();
+            for f in &self.factors {
+                rhs = rhs + f.psi * f.mean_weight;
             }
-            let f_k = riccati(aggregate);
-            let mut mid_aggregate = Complex::zero();
-            for i in 0..self.c.len() {
-                let mid = self.psi[i] * self.half_exp[i] + f_k * self.dt_half_phi[i];
-                mid_aggregate = mid_aggregate + mid * T::from_f64(self.c[i]);
+            rhs = rhs + a * d;
+            let root = (linear_sq - rhs * (d * c * 4.)).sqrt();
+            let y = (rhs + rhs) / (linear + root);
+            let forcing = a + (b + y * c) * y;
+            for f in &mut self.factors {
+                f.psi = f.psi * f.decay + forcing * f.forcing;
             }
-            let f_mid = riccati(mid_aggregate);
-            for i in 0..self.c.len() {
-                self.psi[i] = self.psi[i] * self.full_exp[i] + f_mid * self.dt_full_phi[i];
-            }
-            phi_int = phi_int + f_mid * self.dt_g_mid[step];
+            // Exchanging the g0 convolution integrals gives integral(v0 F + lambda theta y).
+            phi_int = phi_int + (forcing * p.v0 + y * (p.lambda * p.theta)) * self.dt;
         }
         (z * (rate - div) * self.expiry + phi_int).exp()
     }
 }
 
-/// Characteristic function of the Markovian lifted rough-Heston model with
-/// unit spot.  The factors are integrated with the exponential-midpoint
-/// scheme, while the common Riccati non-linearity is evaluated at the
-/// weighted aggregate of the factor states.
+/// Unit-spot lifted-Heston characteristic function using exponential factor
+/// updates with an implicit step-average Riccati nonlinearity.
 #[allow(clippy::too_many_arguments)]
 pub fn lifted_heston_char_func_unit_spot<T: Real>(
     u: T,
@@ -276,22 +250,10 @@ pub fn lifted_heston_char_func_unit_spot<T: Real>(
     p: &LiftedHestonParams<T>,
     steps: usize,
 ) -> Complex<T> {
-    // A one-factor lift is exactly the classical Heston model.  Keeping this
-    // branch also avoids a loss of accuracy in the short integration for the
-    // limiting kernel gamma=0.
-    if (p.hurst - 0.5).abs() < 1e-8 {
-        let h = HestonParams {
-            v0: p.v0,
-            kappa: p.lambda,
-            theta: p.theta,
-            sigma_v: p.nu,
-            rho: p.rho,
-        };
+    if let Some(h) = p.classical() {
         return h.char_func_unit_spot(Complex::from_real(u), rate, div, expiry);
     }
-
-    let mut precomputed = LiftedHestonPrecomputed::new(p, expiry, steps);
-    precomputed.eval_unit_spot(u, rate, div, p, steps)
+    LiftedHestonPrecomputed::new(p, expiry, steps).eval_unit_spot(u, rate, div, p)
 }
 
 pub fn lifted_heston_char_fn<T: Real>(
@@ -320,42 +282,16 @@ pub fn lifted_heston_cos_price<T: Real>(
     is_call: bool,
 ) -> T {
     let engine = CosHestonEngine { n_terms, l_trunc };
-    if (p.hurst - 0.5).abs() < 1e-8 {
-        engine.price_single_impl_extra(
-            |u| lifted_heston_char_func_unit_spot(u.re, expiry, rate, div, p, ode_steps),
-            p.v0,
-            p.theta,
-            p.nu,
-            p.lambda,
-            p.rho,
-            spot,
-            rate,
-            div,
-            expiry,
-            strike,
-            is_call,
-            T::zero(),
-            T::zero(),
-        )
-    } else {
-        let mut precomputed = LiftedHestonPrecomputed::new(p, expiry, ode_steps);
-        engine.price_single_impl_extra(
-            |u| precomputed.eval_unit_spot(u.re, rate, div, p, ode_steps),
-            p.v0,
-            p.theta,
-            p.nu,
-            p.lambda,
-            p.rho,
-            spot,
-            rate,
-            div,
-            expiry,
-            strike,
-            is_call,
-            T::zero(),
-            T::zero(),
-        )
+    if let Some(h) = p.classical() {
+        return engine.price(&h, spot, strike, rate, div, expiry, is_call);
     }
+    let mut precomputed = LiftedHestonPrecomputed::new(p, expiry, ode_steps);
+    let market = crate::cos::CosMarket::new(spot, rate, div, expiry, is_call);
+    engine.heston_expansion(market, &p.window_params()).single(
+        strike,
+        |u| precomputed.eval_unit_spot(u.re, T::zero(), T::zero(), p),
+        None,
+    )
 }
 
 /// Price a lifted rough-Heston smile in one COS integration.  The Riccati
@@ -374,42 +310,16 @@ pub fn lifted_heston_cos_price_strip<T: Real>(
     is_call: bool,
 ) -> Vec<T> {
     let engine = CosHestonEngine { n_terms, l_trunc };
-    if (p.hurst - 0.5).abs() < 1e-8 {
-        engine.price_impl_extra(
-            |u| lifted_heston_char_func_unit_spot(u.re, expiry, rate, div, p, ode_steps),
-            p.v0,
-            p.theta,
-            p.nu,
-            p.lambda,
-            p.rho,
-            spot,
-            rate,
-            div,
-            expiry,
-            strikes,
-            is_call,
-            T::zero(),
-            T::zero(),
-        )
-    } else {
-        let mut precomputed = LiftedHestonPrecomputed::new(p, expiry, ode_steps);
-        engine.price_impl_extra(
-            |u| precomputed.eval_unit_spot(u.re, rate, div, p, ode_steps),
-            p.v0,
-            p.theta,
-            p.nu,
-            p.lambda,
-            p.rho,
-            spot,
-            rate,
-            div,
-            expiry,
-            strikes,
-            is_call,
-            T::zero(),
-            T::zero(),
-        )
+    if let Some(h) = p.classical() {
+        return engine.price_strikes(&h, spot, rate, div, expiry, strikes, is_call);
     }
+    let mut precomputed = LiftedHestonPrecomputed::new(p, expiry, ode_steps);
+    let market = crate::cos::CosMarket::new(spot, rate, div, expiry, is_call);
+    engine.heston_expansion(market, &p.window_params()).strip(
+        strikes,
+        |u| precomputed.eval_unit_spot(u.re, T::zero(), T::zero(), p),
+        crate::cos::CosStripTermLimit::STANDARD,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -434,22 +344,27 @@ pub fn rbergomi_hybrid_mc_price<T: Real>(
     seed: u64,
 ) -> T {
     assert!((0.01..0.499).contains(&params.hurst));
+    if expiry.val() == 0. {
+        return (if is_call {
+            spot - strike
+        } else {
+            strike - spot
+        })
+        .max_val(T::zero());
+    }
     let n = n_steps.max(2);
     let dt = expiry / T::from_f64(n as f64);
-    let h = params.hurst;
-    let ch = (2. * h).sqrt() / (h + 0.5);
-    let sh = (1. - ch * ch).max(0.).sqrt();
+    let kernel = crate::rbergomi_turbo::BlpKernel::new(params.hurst, n);
     let sqrt_dt = dt.sqrt();
-    let dt_h = dt.powf(h);
-    let sqrt_2h = (2.0 * h).sqrt();
+    let dt_h = dt.powf(params.hurst);
+    let drift = params.eta * params.eta * dt_h * dt_h * 0.5;
+    let unit_variances = kernel.unit_variances();
     let rho_sq = params.rho * params.rho;
     let rho_complement = (T::one() - rho_sq).max_val(T::zero());
     let forward = spot * ((rate - div) * expiry).exp();
     let discount = (-rate * expiry).exp();
-    let t_pow_2h: Vec<T> = (0..n)
-        .map(|k| (T::from_f64((k + 1) as f64) * dt).powf(2. * h))
-        .collect();
-    let mut paths: Vec<(T, T)> = Vec::with_capacity(n_paths.max(2));
+    let mut logs = Vec::with_capacity(n_paths.max(2));
+    let mut variances = Vec::with_capacity(n_paths.max(2));
     fn nr(s: &mut u64) -> f64 {
         *s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
         let u = ((*s >> 11) as f64 + 0.5) / 9007199254740992.;
@@ -457,11 +372,6 @@ pub fn rbergomi_hybrid_mc_price<T: Real>(
         let v = ((*s >> 11) as f64 + 0.5) / 9007199254740992.;
         (-2. * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
     }
-    let mut weights = vec![0.; n + 1];
-    for (m, weight) in weights.iter_mut().enumerate().take(n + 1).skip(2) {
-        *weight = ((m as f64).powf(h + 0.5) - ((m - 1) as f64).powf(h + 0.5)) / (h + 0.5);
-    }
-    let kernel_w: Vec<f64> = weights.iter().map(|&w| sqrt_2h * w).collect();
     let mut shocks = vec![0.0; n];
     let mut convolution = vec![0.0; n];
     for p in 0..n_paths.max(2) {
@@ -472,56 +382,56 @@ pub fn rbergomi_hybrid_mc_price<T: Real>(
                 let u1 = nr(&mut rng);
                 let u2 = nr(&mut rng);
                 shocks[j] = u1;
-                convolution[j] = ch * u1 + sh * u2;
-                for k in 0..j {
-                    convolution[j] += kernel_w[j + 1 - k] * shocks[k];
+                if j + 1 < n {
+                    convolution[j + 1] = kernel.c_h * u1 + kernel.s_h * u2;
+                    for k in 0..j {
+                        convolution[j + 1] += kernel.weights[j + 1 - k] * shocks[k];
+                    }
                 }
             }
         }
-        let mut s_par = forward;
+        let mut log_s = T::zero();
         let mut qv = T::zero();
-        let mut v = params.xi0;
         for k in 0..n {
-            s_par *= (params.rho * v.sqrt() * (sqrt_dt * (shocks[k] * sign))
-                - params.rho * params.rho * v * dt * 0.5)
-                .exp();
-            qv += rho_complement * v * dt;
             let conv = dt_h * (convolution[k] * sign);
-            v = params.xi0
-                * (params.eta * conv - params.eta * params.eta * t_pow_2h[k] * 0.5).exp();
+            let v = params.xi0 * (params.eta * conv - drift * unit_variances[k]).exp();
+            log_s += params.rho * smooth_sqrt_pos(v) * (sqrt_dt * (shocks[k] * sign))
+                - rho_sq * v * dt * 0.5;
+            qv += rho_complement * v * dt;
         }
-        let vol = (qv / expiry.max_val(T::from_f64(1e-12)))
-            .max_val(T::from_f64(1e-16))
-            .sqrt();
-        paths.push((s_par, vol));
+        logs.push(log_s);
+        variances.push(qv);
     }
-    let target_forward = forward;
-    let mean_spot = paths
-        .iter()
-        .map(|(s_path, _)| *s_path)
-        .fold(T::zero(), |a, z| a + z)
-        / paths.len() as f64;
-    let martingale_scale = target_forward / mean_spot.max_val(T::from_f64(1e-12));
-    let sum = paths
-        .into_iter()
-        .map(|(s_path, vol)| {
-            ql_vol::black_scholes_price(
-                s_path * martingale_scale,
-                strike,
-                vol,
-                expiry,
-                T::zero(),
-                T::zero(),
-                is_call,
-            ) * discount
-        })
-        .fold(T::zero(), |a, z| a + z);
-    sum / n_paths.max(2) as f64
+    let (_, near) = center_returns(&mut logs, true);
+    let unit = payoff_unit(forward.val().max(strike.val()), logs.len());
+    let gap = forward_gap(spot, strike, (rate - div) * expiry, forward) / unit;
+    let (forward, strike) = (forward / unit, strike / unit);
+    let mut sum = T::zero();
+    for (x, v) in logs.into_iter().zip(variances) {
+        let (f, delta) = if near {
+            (forward * (T::one() + x), gap + forward * x)
+        } else {
+            let f = forward * x;
+            (f, f - strike)
+        };
+        sum += ql_vol::black76_price_with_difference(
+            f,
+            strike,
+            delta,
+            smooth_sqrt_pos(v),
+            T::one(),
+            discount,
+            is_call,
+        );
+    }
+    sum / n_paths.max(2) as f64 * unit
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct QuadraticRoughHestonParams<T: Real = f64> {
     pub hurst: f64,
+    /// Combined diffusion loading on the same Brownian shock as equity.
+    /// In Gatheral–Jusselin–Rosenbaum notation this is lambda times eta.
     pub nu: T,
     pub lambda: T,
     pub a: T,
@@ -530,6 +440,7 @@ pub struct QuadraticRoughHestonParams<T: Real = f64> {
     pub z0: T,
 }
 
+/// Supply VIX strikes as decimal volatility, e.g. 0.20 for 20%.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GatheralRosenbaumJointSpxVixQrhSpec<T: Real = f64> {
     pub params: QuadraticRoughHestonParams<T>,
@@ -540,27 +451,34 @@ pub struct GatheralRosenbaumJointSpxVixQrhSpec<T: Real = f64> {
     pub rate: T,
 }
 
+/// Volatilities, VIX futures and discounted VIX premiums use decimal units.
+/// Both ATM skews are signed slopes per unit of log strike.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GatheralRosenbaumJointSpxVixQrhReport<T: Real = f64> {
     pub spx_implied_vol: T,
     pub spx_atm_skew: T,
     pub vix_futures_fair_value: T,
+    /// Square root of the expected squared VIX.
     pub vix_variance_swap_strike: T,
     pub vix_call_option_price: T,
     pub vix_implied_vol: T,
     pub vix_atm_upside_skew: T,
+    /// Absolute leading-order asymmetry diagnostic.
     pub zumbach_time_reversal_asymmetry: T,
 }
+
+/// Joint approximation using the SPX expansion and a nine-node Gaussian
+/// approximation for the factor driving the 30-day VIX. VIX implied vol
+/// inverts the smoothed option on that same rule, with zero for no time
+/// value and NaN if inversion fails.
 pub fn evaluate_gatheral_rosenbaum_joint_spx_vix_qrh<T: Real>(
     s: &GatheralRosenbaumJointSpxVixQrhSpec<T>,
 ) -> GatheralRosenbaumJointSpxVixQrhReport<T> {
     let p = &s.params;
     let fwd_spx = s.spot * (s.rate * s.expiry).exp();
-    let iv = qrh_implied_vol_expansion(p, fwd_spx, s.spx_strike, s.expiry);
+    let (iv, spx_atm_skew) = qrh_smile(p, fwd_spx, s.spx_strike, s.expiry);
     let zb = p.z0 - p.b;
-    let abs_zb = (zb * zb + T::from_f64(1e-12)).sqrt();
-    let t_safe = s.expiry.max_val(T::from_f64(1e-8));
-    let v0 = (p.a * zb * zb + p.c).max_val(T::from_f64(1e-8));
+    let v0 = (p.a * zb * zb + p.c).max_val(T::zero());
     let h = p.hurst.clamp(0.02, 0.49);
     let gh = T::from_f64(libm::tgamma(h + 0.5));
     // At zero expiry the state is deterministic; fractional time derivatives
@@ -570,8 +488,9 @@ pub fn evaluate_gatheral_rosenbaum_joint_spx_vix_qrh<T: Real>(
     } else {
         s.expiry.powf(h)
     };
-    let varz = p.nu * p.nu * v0 * t_h * t_h / (T::from_f64(2.0 * h) * gh * gh)
-        * crate::short_rate::decay_integral_ratio(T::from_f64(2.0) * p.lambda * s.expiry);
+    let scale = v0 / (T::from_f64(2.0 * h) * gh * gh);
+    let decay = crate::short_rate::decay_integral_ratio(T::from_f64(2.0) * p.lambda * s.expiry);
+    let sqrt_varz = p.nu * t_h * smooth_sqrt_pos(scale * decay);
     let muz = p.z0 * (-p.lambda * s.expiry).exp();
     let nodes = [
         -4.512745863399783,
@@ -596,51 +515,28 @@ pub fn evaluate_gatheral_rosenbaum_joint_spx_vix_qrh<T: Real>(
         2.2345844007746583e-05,
     ];
     let dv = T::from_f64(30.0 / 365.0);
-    let mut vf = T::zero();
     let mut vv = T::zero();
-    let mut call_sum = T::zero();
     let dv_decay = (-p.lambda * dv).exp();
-    let dv_var = p.nu * p.nu * v0 * dv.powf(2.0 * h) / (T::from_f64(2.0 * h) * gh * gh) * dv_decay;
-    let mut vix_nodes = Vec::with_capacity(9);
-    let sqrt_varz = varz.max_val(T::zero()).sqrt();
+    let dv_var = p.nu * p.nu * scale * dv.powf(2.0 * h) * dv_decay;
+    let mut levels = [T::zero(); 9];
     for i in 0..9 {
-        let z = muz + sqrt_varz * T::from_f64(nodes[i]);
-        let fwd = p.a * ((z - p.b) * (z - p.b) * dv_decay + dv_var).max_val(T::zero()) + p.c;
-        let w = T::from_f64(weights[i]);
-        let vix_i = fwd.max_val(T::from_f64(1e-16)).sqrt();
-        vf += w * vix_i;
-        vv += w * fwd;
-        let diff = vix_i - s.vix_strike;
-        let smooth_pos = T::from_f64(0.5) * (diff + (diff * diff + T::from_f64(1e-12)).sqrt());
-        call_sum += w * smooth_pos;
-        vix_nodes.push(vix_i);
+        let z = muz + sqrt_varz * nodes[i];
+        let fwd = p.a * ((z - p.b) * (z - p.b) * dv_decay + dv_var) + p.c;
+        levels[i] = smooth_sqrt_pos(fwd);
+        vv += fwd * weights[i];
     }
-    let call = (-s.rate * s.expiry).exp() * call_sum;
-    let vf_safe = vf.max_val(T::from_f64(1e-8));
-    let zshock = p.nu * v0.sqrt() * t_h;
+    let quotes = crate::vix::VixQuadrature::new(levels, weights, s.expiry, 1e-6);
+    let (call, _, vix_implied_vol) = quotes.option(s.vix_strike);
+    let zshock = p.nu * smooth_sqrt_pos(v0) * t_h;
     let asym = T::from_f64(4.0) * p.a * p.b * zshock;
-    let eta_h = p.nu * t_safe.powf(h - 0.5) / gh;
     GatheralRosenbaumJointSpxVixQrhReport {
         spx_implied_vol: iv,
-        spx_atm_skew: -p.a * abs_zb * eta_h / (iv * t_safe.sqrt()).max_val(T::from_f64(1e-12)),
-        vix_futures_fair_value: vf,
-        vix_variance_swap_strike: vv.max_val(T::zero()).sqrt(),
-        vix_call_option_price: call,
-        vix_implied_vol: ((vix_nodes
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                T::from_f64(weights[i]) * {
-                    let lv = (*v / vf_safe).ln();
-                    lv * lv
-                }
-            })
-            .fold(T::zero(), |a, x| a + x)
-            / t_safe)
-            .max_val(T::from_f64(1e-8)))
-        .sqrt()
-            + T::from_f64(0.5) * (-p.a * abs_zb) * (s.vix_strike / vf_safe).ln(),
-        vix_atm_upside_skew: (T::from_f64(2.0) * p.a * zshock).abs(),
+        spx_atm_skew,
+        vix_futures_fair_value: quotes.forward,
+        vix_variance_swap_strike: smooth_sqrt_pos(vv),
+        vix_call_option_price: (-s.rate * s.expiry).exp() * call,
+        vix_implied_vol,
+        vix_atm_upside_skew: quotes.atm_skew(),
         zumbach_time_reversal_asymmetry: asym.abs(),
     }
 }
@@ -651,22 +547,135 @@ pub fn qrh_implied_vol_expansion<T: Real>(
     strike: T,
     expiry: T,
 ) -> T {
+    qrh_smile(p, forward, strike, expiry).0
+}
+
+fn qrh_smile<T: Real>(
+    p: &QuadraticRoughHestonParams<T>,
+    forward: T,
+    strike: T,
+    expiry: T,
+) -> (T, T) {
     let h = p.hurst.clamp(0.02, 0.49);
     let t = expiry.max_val(T::from_f64(1e-8));
     let zb = p.z0 - p.b;
-    let v0 = (p.a * zb * zb + p.c).max_val(T::from_f64(1e-10));
+    let v0 = p.a * zb * zb + p.c;
+    if crate::cos::passive_zero(p.a)
+        || (v0.val() == 0. && (p.lambda.val() == 0. || p.z0.val() == 0.))
+    {
+        return (smooth_sqrt_pos(v0), T::zero());
+    }
+    // At zero initial variance with nonzero drift the smile expansion
+    // remains singular. Keep its original regularization only there.
+    let v0 = if v0.val() > 0. {
+        v0
+    } else {
+        T::from_f64(1e-10)
+    };
     let gh = libm::tgamma(h + 1.5);
     let th = t.powf(h);
     let eta_h = p.nu * th / (T::from_f64(gh) + p.lambda * t.powf(h + 0.5));
     let atm_var = v0 + p.a * eta_h * eta_h * v0 * (2.0 * h / (2.0 * h + 1.0)) * 0.5;
-    let atm = atm_var.max_val(T::from_f64(1e-10)).sqrt();
+    let atm = atm_var.sqrt();
     let k = (strike / forward).ln();
-    let skew = p.a * zb * eta_h / (atm * atm * t.sqrt());
-    let curv = eta_h * eta_h / (atm * atm * atm * t)
-        * (p.a + p.a * p.a * zb * zb * 2.0 / (atm * atm) * ((1.0 - 2.0 * h) / (1.0 + 2.0 * h)));
-    let total =
-        (T::one() + skew * k * 2.0 + (curv + skew * skew) * k * k).max_val(T::from_f64(0.04));
-    atm * total.sqrt()
+    let loading = p.a * zb / atm;
+    let slope = loading * eta_h / t.sqrt();
+    let linear = atm + slope * k;
+    let bend = eta_h * k / t.sqrt();
+    let curvature = p.a + loading * loading * (2. * (1. - 2. * h) / (1. + 2. * h));
+    let variance = linear * linear + bend * bend * curvature / atm;
+    (variance.max_val(atm_var * 0.04).sqrt(), slope)
+}
+
+// Keep the symmetric delta of the old smoothed payoff at an exact tie.
+fn rough_payoff<T: Real>(gap: T, is_call: bool) -> T {
+    let x = if is_call { gap } else { -gap };
+    if x.val() == 0. {
+        x * 0.5
+    } else {
+        x.max_val(T::zero())
+    }
+}
+
+// A passive unit avoids overflowing the payoff sum without changing
+// ordinary arithmetic, the order of paths, or their weights.
+pub(crate) fn payoff_unit(scale: f64, paths: usize) -> f64 {
+    if (scale * paths as f64).is_finite() {
+        1.
+    } else {
+        scale
+    }
+}
+
+// Convert carry-free logs to growth factors in caller order. If the
+// sample is concentrated, store displacements from one instead. Matching
+// the sample forward can bias small path counts.
+pub(crate) fn center_returns<T: Real>(logs: &mut [T], control: bool) -> (T, bool) {
+    let n = logs.len() as f64;
+    let pivot = if control {
+        logs.iter()
+            .map(|x| x.val())
+            .fold(f64::NEG_INFINITY, f64::max)
+    } else {
+        0.
+    };
+    let near = logs.iter().all(|x| (x.val() - pivot).abs() < 0.5);
+    let mut mean = T::zero();
+    for x in logs.iter_mut() {
+        let shifted = *x - pivot;
+        *x = if near {
+            shifted.exp_m1()
+        } else {
+            shifted.exp()
+        };
+        mean += *x;
+    }
+    mean = mean / n;
+    let level = if near { mean + T::one() } else { mean };
+    if control {
+        for x in logs {
+            *x = if near {
+                (*x - mean) / level
+            } else {
+                *x / level
+            };
+        }
+    }
+    (level * pivot.exp(), near)
+}
+
+fn matched_vanilla<T: Real>(
+    mut logs: Vec<T>,
+    spot: T,
+    strike: T,
+    rate: T,
+    div: T,
+    t: T,
+    is_call: bool,
+) -> T {
+    let n = logs.len();
+    let (_, near) = center_returns(&mut logs, true);
+    let prepaid = spot * (-div * t).exp();
+    let df = (-rate * t).exp();
+    let discounted_strike = strike * df;
+    let unit = payoff_unit(prepaid.val().max(discounted_strike.val()), n);
+    let growth = (rate - div) * t;
+    let gap = if growth.val().abs() < 1e-8 {
+        forward_gap(spot, strike, growth, spot * growth.exp()) * df / unit
+    } else {
+        (prepaid - discounted_strike) / unit
+    };
+    let (prepaid, discounted_strike) = (prepaid / unit, discounted_strike / unit);
+    let mut sum = T::zero();
+    for x in logs {
+        let path_gap = if near {
+            gap + prepaid * x
+        } else {
+            prepaid * x - discounted_strike
+        };
+        sum += rough_payoff(path_gap, is_call);
+    }
+    sum / n as f64 * unit
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -682,60 +691,47 @@ pub fn qrh_mc_price<T: Real>(
     is_call: bool,
     seed: u64,
 ) -> T {
+    if expiry.val() == 0. {
+        return rough_payoff(spot - strike, is_call);
+    }
     let h = p.hurst.clamp(0.02, 0.49);
     let steps = n_steps.max(4);
     let paths = n_paths.max(2);
     let dt = expiry / steps as f64;
     let sqrt_dt = dt.sqrt();
     let gh = libm::tgamma(h + 1.5);
-    let dt_h = dt.powf(h + 0.5);
-    let log_spot = spot.ln();
+    let dt_h = dt.powf(h - 0.5);
     let mut w_k = Vec::with_capacity(steps + 1);
     w_k.push(T::zero());
     for k in 1..=steps {
         let diff = (k as f64).powf(h + 0.5) - ((k - 1) as f64).powf(h + 0.5);
-        w_k.push((dt_h * (diff / gh)) / dt);
+        w_k.push(dt_h * (diff / gh));
     }
-    let rng = ql_math::PhiloxRng::new(seed);
-    let mut term_spots = Vec::with_capacity(paths);
-    let mut mean_spot = T::zero();
+    let rng = PhiloxRng::new(seed);
+    let mut logs = Vec::with_capacity(paths);
     let mut dz_hist = vec![T::zero(); steps];
     for path in 0..paths {
         let anti = path % 2 == 1;
         let id = (path / 2) as u64;
-        let mut log_s = log_spot;
+        let mut log_s = T::zero();
         let mut z = p.z0;
-        dz_hist.fill(T::zero());
         for i in 0..steps {
             let zb = z - p.b;
-            let v = (p.a * zb * zb + p.c).max_val(T::from_f64(1e-10));
-            let sqrt_v = v.sqrt();
+            let v = (p.a * zb * zb + p.c).max_val(T::zero());
+            let sqrt_v = smooth_sqrt_pos(v);
             let eps = rng.normal4(id, i as u32)[0] * if anti { -1.0 } else { 1.0 };
             let dw = sqrt_dt * eps;
-            log_s += (rate - div - v * 0.5) * dt + sqrt_v * dw;
-            dz_hist[i] = -p.lambda * z * dt - p.nu * sqrt_v * dw;
+            log_s += sqrt_v * dw - v * 0.5 * dt;
+            dz_hist[i] = -p.lambda * z * dt + p.nu * sqrt_v * dw;
             let mut conv = T::zero();
             for (j, &dz_j) in dz_hist.iter().enumerate().take(i + 1) {
                 conv += w_k[i + 1 - j] * dz_j;
             }
             z = p.z0 + conv;
         }
-        let s_t = log_s.exp();
-        mean_spot += s_t;
-        term_spots.push(s_t);
+        logs.push(log_s);
     }
-    mean_spot = mean_spot / paths as f64;
-    let target_fwd = spot * ((rate - div) * expiry).exp();
-    let scale = target_fwd / mean_spot.max_val(T::from_f64(1e-12));
-    let df = (-rate * expiry).exp();
-    let mut sum = T::zero();
-    for s_raw in term_spots {
-        let s_t = s_raw * scale;
-        let diff = if is_call { s_t - strike } else { strike - s_t };
-        let payoff = (diff + (diff * diff + 1e-8).sqrt()) * 0.5;
-        sum += payoff * df;
-    }
-    sum / paths as f64
+    matched_vanilla(logs, spot, strike, rate, div, expiry, is_call)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -778,65 +774,49 @@ pub fn pdv_mc_price<T: Real>(
     vol: T,
     paths: usize,
 ) -> T {
+    if expiry.val() == 0. {
+        return rough_payoff(spot - strike, true);
+    }
     let n_paths = paths.max(2);
     let n_steps = 8usize;
-    let t_tot = expiry.max_val(T::from_f64(1e-6));
-    let dt = t_tot / (n_steps as f64);
+    let dt = expiry / n_steps as f64;
     let sqrt_dt = dt.sqrt();
-    let e10 = (-dt * 8.0).exp();
-    let e11 = (-dt * 1.5).exp();
-    let e20 = (-dt * 6.0).exp();
-    let e21 = (-dt * 1.0).exp();
     let vol_floor = vol.abs().min_val(T::from_f64(0.01));
-    let dt_safe = dt.max_val(T::from_f64(1e-8));
-    let one_m_e10 = T::one() - e10;
-    let one_m_e11 = T::one() - e11;
-    let one_m_e20 = T::one() - e20;
-    let one_m_e21 = T::one() - e21;
+    let [e10, e11, e20, e21] = [8., 1.5, 6., 1.].map(|speed| (-dt * speed).exp_m1());
+    let [w10, w11] =
+        [8., 1.5].map(|speed| crate::short_rate::decay_integral_ratio(dt * speed) * speed);
     let one_m_theta1 = T::one() - p.theta1;
     let one_m_theta2 = T::one() - p.theta2;
-    let rng = ql_mc::PhiloxRng::new(0x5044_5634_u64);
+    let rng = PhiloxRng::new(0x5044_5634_u64);
 
-    let mut terminals = Vec::with_capacity(n_paths);
-    let mut mean_s = T::zero();
+    let mut logs = Vec::with_capacity(n_paths);
     for pth in 0..n_paths {
         let anti = pth % 2 == 1;
         let pair = (pth / 2) as u64;
         let sgn = if anti { -1.0 } else { 1.0 };
-        let mut s_cur = spot;
+        let mut log_s = T::zero();
         let mut r10 = p.r10;
         let mut r11 = p.r11;
-        let mut r20 = p.r20.max_val(T::from_f64(1e-8));
-        let mut r21 = p.r21.max_val(T::from_f64(1e-8));
+        let mut r20 = p.r20.max_val(T::zero());
+        let mut r21 = p.r21.max_val(T::zero());
 
         for step in 0..n_steps {
             let z = rng.normal4(pair, step as u32)[0] * sgn;
             let dw = sqrt_dt * z;
             let r1 = one_m_theta1 * r10 + p.theta1 * r11;
-            let r2 = (one_m_theta2 * r20 + p.theta2 * r21).max_val(T::from_f64(1e-8));
-            let sig = (p.beta0 + p.beta1 * r1 + p.beta2 * r2.sqrt()).max_val(vol_floor);
-            let sig_dw_dt = sig * dw / dt_safe;
+            let r2 = one_m_theta2 * r20 + p.theta2 * r21;
+            let sig = (p.beta0 + p.beta1 * r1 + p.beta2 * smooth_sqrt_pos(r2)).max_val(vol_floor);
+            let sig_dw = sig * dw;
             let sig2 = sig * sig;
-            s_cur *= ((rate - sig2 * 0.5) * dt + sig * dw).exp();
-            r10 = e10 * r10 + one_m_e10 * sig_dw_dt;
-            r11 = e11 * r11 + one_m_e11 * sig_dw_dt;
-            r20 = e20 * r20 + one_m_e20 * sig2;
-            r21 = e21 * r21 + one_m_e21 * sig2;
+            log_s += sig_dw - sig2 * 0.5 * dt;
+            r10 += e10 * r10 + w10 * sig_dw;
+            r11 += e11 * r11 + w11 * sig_dw;
+            r20 += e20 * (r20 - sig2);
+            r21 += e21 * (r21 - sig2);
         }
-        mean_s += s_cur;
-        terminals.push(s_cur);
+        logs.push(log_s);
     }
-    mean_s /= T::from_f64(n_paths as f64);
-    let fwd = spot * (rate * t_tot).exp();
-    let scale = fwd / mean_s.max_val(T::from_f64(1e-12));
-    let df = (-rate * t_tot).exp();
-    let mut sum_payoff = T::zero();
-    for s_end in terminals {
-        let diff = s_end * scale - strike;
-        let pay = (diff + (diff * diff + T::from_f64(1e-8)).sqrt()) * 0.5;
-        sum_payoff += df * pay;
-    }
-    sum_payoff / (n_paths as f64)
+    matched_vanilla(logs, spot, strike, rate, T::zero(), expiry, true)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -945,9 +925,6 @@ fn solve7<T: Real>(mut a: [[T; 7]; 7], mut b: [T; 7]) -> [T; 7] {
     }
     x
 }
-fn smooth_pos_sig<T: Real>(x: T) -> T {
-    (x + (x * x + T::from_f64(1e-8)).sqrt()) / T::from_f64(2.0)
-}
 pub fn evaluate_bayer_oberhauser_signature_option_pricing<T: Real>(
     s: &BayerHorvathOberhauserPathSignatureSpec<T>,
 ) -> BayerHorvathOberhauserPathSignatureReport<T> {
@@ -985,17 +962,16 @@ pub fn evaluate_bayer_oberhauser_signature_option_pricing<T: Real>(
     let mut xty = [T::zero(); 7];
     let mut ys = Vec::with_capacity(s.sample_paths.len());
     let mut feats = Vec::with_capacity(s.sample_paths.len());
-    let t = s
-        .time_grid
-        .last()
-        .copied()
-        .unwrap_or(T::one())
-        .max_val(T::from_f64(1e-12));
     for path in &s.sample_paths {
         let sg = sig_path(&s.time_grid, path);
         let x0 = path.first().copied().unwrap_or(T::zero());
-        let avg = x0 + sg.1[2] / t;
-        let y = s.discount_factor * smooth_pos_sig(avg - s.strike);
+        let elapsed = sg.0[0];
+        let avg = if elapsed.val() > 0. {
+            x0 + sg.1[2] / elapsed
+        } else {
+            x0
+        };
+        let y = s.discount_factor * ql_ad::smooth_positive_part(avg - s.strike, 1e-4).0;
         let f = [
             T::one(),
             sg.0[0],

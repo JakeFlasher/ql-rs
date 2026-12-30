@@ -5,22 +5,55 @@
 use super::{
     Cx, GL5_UNIT_NODES, GL5_UNIT_WEIGHTS, LevySimdCharExponent, SimdCx, TimeChangedSatoError,
     accumulate_onesided_cubic_quadrature, build_gl5_cubic_quadrature_nodes_and_masses,
-    clipped_return_cf_from_betas, cubic_bspline_exp_moment, cubic_clipped_vanilla_inner_product,
-    dual_cubic_symbol, eval_cubic_bspline, integrate_cliquet_sum_cf, levy_unit_raw_cumulants,
-    nufft_type1_pos_i, proj_cumulant_half_width, project_cubic_from_cf, simd_sin_cos, softplus,
+    cubic_bspline_exp_moment, cubic_clipped_vanilla_inner_product, dual_cubic_symbol,
+    eval_cubic_bspline, levy_unit_pricing_cumulants, nufft_type1_pos_i, project_cubic_from_cf,
+    simd_sin_cos, softplus,
 };
+use crate::cos::{forward_log_ratio, prepaid_difference};
 use crate::fft::radix2_fft_in_place;
+use crate::proj::{
+    OccupationContractKind, ProjBarrierSide, ProjOccupationSpec, ProjSplineOrder, ProjectedPut,
+    price_proj_occupation,
+};
+use crate::time_changed_and_sato::PricingExponent;
 use crate::{
-    LevyModel, ProjAsianReport, ProjAsianSpec, ProjConservationDiagnostics,
+    BlackScholesLevy, LevyComponent, LevyModel, ProjAsianReport, ProjAsianSpec,
     build_proj_toeplitz_circulant_symbol,
 };
 use core::simd::prelude::SimdFloat;
-use ql_ad::{F64x8, Real, SimdReal};
+use ql_ad::{F64x8, Real, ScaledJetCoeff, SimdReal};
 use ql_instruments::OptionType;
 
 // ============================================================================
 // 1. Normal Inverse Gaussian (NIG) — Barndorff-Nielsen (1997)
 // ============================================================================
+
+// The longest products below have six factors.
+fn ordinary_units<T: Real>(values: &[T]) -> bool {
+    values
+        .iter()
+        .all(|v| v.val() == 0. || (1e-45..=1e45).contains(&v.val().abs()))
+}
+
+// Keep sigma² z(z-shift) (a+b) step together until the time and frequency
+// scales cancel. The stock compensator sets shift to one.
+#[cold]
+fn scaled_diffusion_increment<T: Real>(s: T, z: Cx<T>, a: T, b: T, step: T, shift: f64) -> Cx<T> {
+    let (x, y) = (z.re, z.im);
+    let half = ScaledJetCoeff::from_f64(0.5);
+    let one = ScaledJetCoeff::from_f64(1.);
+    let p = x - shift;
+    let q = x - shift * 0.5;
+    Cx::new(
+        T::sum_products(&[
+            (half, [s, s, x, p, a, step]),
+            (half, [s, s, x, p, b, step]),
+            (-half, [s, s, y, y, a, step]),
+            (-half, [s, s, y, y, b, step]),
+        ]),
+        T::sum_products(&[(one, [s, s, q, y, a, step]), (one, [s, s, q, y, b, step])]),
+    )
+}
 
 /// Normal Inverse Gaussian (NIG) exponential Lévy model with optional Brownian diffusion overlay
 /// $(\alpha, \beta, \delta, \sigma)$ (Barndorff-Nielsen 1997).
@@ -84,8 +117,110 @@ impl<T: Real> NormalInverseGaussian<T> {
         })
     }
 
+    pub(super) fn center_drift(&self) -> bool {
+        self.alpha.val() > 128.
+    }
+
+    // (alpha^2 - p^2) / alpha^2, without forming either large square.
+    fn scaled_gap(&self, p: T) -> T {
+        let p = if p.val() < 0. { -p } else { p };
+        ((self.alpha - p) / self.alpha) * (T::one() + p / self.alpha)
+    }
+
+    // Return the common unit, alpha in that unit, and the scaled radicand.
+    // At very high frequencies even (u/alpha)^2 can overflow.
+    fn scaled_radicand(&self, z: Cx<T>) -> (T, T, Cx<T>) {
+        let (unit, k) = if z.im.val().abs() > self.alpha.val().max(1e150) {
+            let unit = T::from_f64(z.im.val().abs());
+            (unit, self.alpha / unit)
+        } else {
+            (self.alpha, T::one())
+        };
+        let p = self.beta + z.re;
+        let w = z.im / unit;
+        (
+            unit,
+            k,
+            Cx::new(self.scaled_gap(p) * k * k + w * w, -(p / unit) * w * 2.),
+        )
+    }
+
+    // delta * step * z² * ratio / unit. Keep the primal unit outside
+    // the product and differentiate its relative change.
+    #[cold]
+    fn jump_product(&self, z: Cx<T>, ratio: Cx<T>, unit: T, step: T) -> Cx<T> {
+        let w = ScaledJetCoeff::from_f64(1.) / unit.val();
+        let r = ql_math::scaled_math::mul_ratio(T::one(), T::from_f64(unit.val()), unit);
+        let d = self.delta;
+        let part = |a, b| {
+            T::sum_products(&[
+                (w, [z.re, z.re, a, d, step, r]),
+                (-w, [z.im, z.im, a, d, step, r]),
+                (-w * 2., [z.re, z.im, b, d, step, r]),
+            ])
+        };
+        Cx::new(part(ratio.re, ratio.im), part(ratio.im, -ratio.re))
+    }
+
+    fn scaled_exponent(&self, u: T, eta: T, centered: bool) -> (T, T) {
+        let z = Cx::new(eta, u);
+        let wide = !ordinary_units(&[eta, u, self.alpha, self.delta]);
+        if self.gaussian_diffusion_vol().is_some() {
+            let diff = crate::diffusion_exponent(self.sigma, z);
+            return (diff.re, diff.im);
+        }
+        let b = self.beta / self.alpha;
+        let h2 = self.scaled_gap(self.beta);
+        let h = h2.sqrt();
+        let (unit, k, rad) = self.scaled_radicand(z);
+        let root = rad.sqrt();
+        let t = Cx::new(eta / unit, u / unit);
+        let nig = if centered {
+            // Rationalize h - root - b*t/h a second time. This removes
+            // the linear jump mean before multiplying by delta.
+            let denom = Cx::from_real(h2 * k).sub(t.scale(b)).add(root.scale(h));
+            if wide {
+                self.jump_product(z, Cx::one().div(denom.scale(h)), unit, T::one())
+            } else {
+                z.mul(z).div(denom).scale((self.delta / unit) / h)
+            }
+        } else if wide && root.re.val() > 0. {
+            // Write the root as R - i p u, p = (beta + eta) / R.
+            // Rationalize the real difference before rounding u² or p u.
+            let w = ScaledJetCoeff::from_f64(1.) / unit.val();
+            let r = ql_math::scaled_math::mul_ratio(T::one(), T::from_f64(unit.val()), unit);
+            let d = self.delta;
+            let p = (self.beta + eta) / unit / root.re;
+            let inv = r / (h * k + root.re);
+            Cx::new(
+                T::sum_products(&[
+                    (w * 2., [eta, self.beta + eta * 0.5, d, inv]),
+                    (-w, [u, u, d, inv * (T::one() + p * p)]),
+                ]),
+                T::sum_products(&[(w, [u, d, self.beta + eta, r / root.re])]),
+            )
+        } else {
+            let ratio = Cx::from_real(b * k * 2.)
+                .add(t)
+                .div(Cx::from_real(h * k).add(root));
+            z.mul(ratio).scale(self.delta)
+        };
+        let diff = if wide || !ordinary_units(&[self.sigma]) {
+            crate::diffusion_exponent(self.sigma, z)
+        } else {
+            let v = z.scale(self.sigma);
+            v.mul(v).scale(T::from_f64(0.5))
+        };
+        let psi = nig.add(diff);
+        (psi.re, psi.im)
+    }
+
     pub(crate) fn raw_unit_cumulants_unchecked(&self) -> (T, T, T, T) {
-        let gamma = ((self.alpha - self.beta) * (self.alpha + self.beta)).sqrt();
+        let gamma = if self.center_drift() {
+            self.alpha * self.scaled_gap(self.beta).sqrt()
+        } else {
+            ((self.alpha - self.beta) * (self.alpha + self.beta)).sqrt()
+        };
         let r_a = self.alpha / gamma;
         let r_b = self.beta / gamma;
         let r_a2 = r_a * r_a;
@@ -119,21 +254,38 @@ impl<T: Real> NormalInverseGaussian<T> {
                     "rate, div_yield must be finite and expiry >= 0",
                 ));
             }
-            let om = self.martingale_compensator();
-            let (k1, k2, k3, k4) = self.raw_unit_cumulants_unchecked();
-            Ok((
-                (rate - div_yield + om + k1) * expiry,
-                k2 * expiry,
-                k3 * expiry,
-                k4 * expiry,
-            ))
+            let out = self.log_cumulants(rate, div_yield, expiry);
+            if [out.0, out.1, out.2, out.3]
+                .iter()
+                .any(|x| !x.all_lanes_finite())
+            {
+                return Err(TimeChangedSatoError::NumericalFailure(
+                    "non-finite NIG cumulants",
+                ));
+            }
+            Ok(out)
         })
+    }
+
+    fn log_cumulants(&self, rate: T, div_yield: T, expiry: T) -> (T, T, T, T) {
+        let (k1, k2, k3, k4) = self.raw_unit_cumulants_unchecked();
+        let mean = if self.center_drift() {
+            rate - div_yield + self.pricing_compensator()
+        } else {
+            rate - div_yield + self.martingale_compensator() + k1
+        };
+        (mean * expiry, k2 * expiry, k3 * expiry, k4 * expiry)
     }
 }
 
 impl NormalInverseGaussian<f64> {
     #[inline]
     pub(crate) fn char_exponent_simd_impl(&self, u: F64x8) -> (F64x8, F64x8) {
+        if u.abs().reduce_max() > 1e150
+            || (self.sigma != 0. && !(1e-150..=1e150).contains(&self.sigma))
+        {
+            return super::scalar_exponents(self, u);
+        }
         let (a, b) = (self.alpha, self.beta);
         let g0_sq = F64x8::splat((a - b) * (a + b));
         let g0 = F64x8::splat(((a - b) * (a + b)).sqrt());
@@ -153,6 +305,47 @@ impl NormalInverseGaussian<f64> {
 }
 
 impl<T: Real> LevyModel<T> for NormalInverseGaussian<T> {
+    fn centered_increment(&self, u: T, eta: T, a: T, b: T, step: T) -> Option<(T, T)> {
+        let z = Cx::new(eta, u);
+        let wide = !ordinary_units(&[self.sigma, self.delta, self.alpha, u, eta, a, b, step]);
+        let diff = if wide {
+            scaled_diffusion_increment(self.sigma, z, a, b, step, 0.)
+        } else {
+            crate::diffusion_exponent(self.sigma, z).scale(a + b)
+        };
+        if self.gaussian_diffusion_vol().is_some() {
+            let diff = if wide { diff } else { diff.scale(step) };
+            return Some((diff.re, diff.im));
+        }
+        let skew = self.beta / self.alpha;
+        let h = self.scaled_gap(self.beta).sqrt();
+        // Anchor at the certified upper endpoint. Even when a rounds to b,
+        // the change in the radicand can be comparable to its final value.
+        let (unit, k, rad) = self.scaled_radicand(z.scale(b));
+        let linear = Cx::from_real(skew * k * 2.);
+        let change = z
+            .scale(step / unit)
+            .mul(linear.add(z.scale((a + b) / unit)));
+        let endpoint = |s, root| {
+            let ratio = linear
+                .add(z.scale(s / unit))
+                .div(Cx::from_real(h * k).add(root));
+            Cx::one().add(ratio.scale(skew / h)).scale(s)
+        };
+        let (ra, rb) = (rad.add(change).sqrt(), rad.sqrt());
+        let (ca, cb) = (endpoint(a, ra), endpoint(b, rb));
+        let jumps = ca.add(cb).div(ra.add(rb));
+        let psi = if wide {
+            self.jump_product(z, jumps, unit, step).add(diff)
+        } else {
+            z.mul(z)
+                .mul(jumps.scale(self.delta / unit))
+                .add(diff)
+                .scale(step)
+        };
+        Some((psi.re, psi.im))
+    }
+
     fn exponential_moment_is_finite(&self, beta: f64) -> Result<Option<bool>, &'static str> {
         self.validate_martingale_domain()?;
         Ok(Some(
@@ -165,9 +358,20 @@ impl<T: Real> LevyModel<T> for NormalInverseGaussian<T> {
             .then_some(self.sigma)
     }
 
+    fn tilted_real_exponent(&self, u: T, eta: T) -> Option<T> {
+        let tilted = Self {
+            beta: self.beta + eta,
+            ..*self
+        };
+        Some(tilted.pricing_exponent(u, T::zero()).0)
+    }
+
     fn martingale_compensator(&self) -> T {
         self.validate_martingale_domain()
             .expect("invalid NIG martingale domain");
+        if self.center_drift() {
+            return -self.scaled_exponent(T::zero(), T::one(), false).0;
+        }
         let a0 = ((self.alpha - self.beta) * (self.alpha + self.beta)).sqrt();
         let bp1 = self.beta + T::one();
         let a1 = ((self.alpha - bp1) * (self.alpha + bp1)).sqrt();
@@ -180,28 +384,33 @@ impl<T: Real> LevyModel<T> for NormalInverseGaussian<T> {
     }
 
     fn char_exponent_shifted(&self, u: T, eta: T) -> (T, T) {
-        let sig2 = self.sigma * self.sigma;
-        let diff_re = sig2 * (eta * eta - u * u) * 0.5;
-        let diff_im = sig2 * u * eta;
+        if self.center_drift() || u.val().abs() > 1e150 {
+            return self.scaled_exponent(u, eta, false);
+        }
+        let z = Cx::new(eta, u);
+        let diff = crate::diffusion_exponent(self.sigma, z);
+        if self.gaussian_diffusion_vol().is_some() {
+            return (diff.re, diff.im);
+        }
         let g0 = ((self.alpha - self.beta) * (self.alpha + self.beta)).sqrt();
         let p = self.beta + eta;
         let rad = Cx::new((self.alpha - p) * (self.alpha + p) + u * u, -(p * u * 2.0)).sqrt();
         let denom = Cx::new(g0 + rad.re, rad.im);
-        let num = Cx::new(eta, u)
-            .mul(Cx::new(self.beta * 2.0 + eta, u))
-            .scale(self.delta);
+        let num = z.mul(Cx::new(self.beta * 2.0 + eta, u)).scale(self.delta);
         let nig = num.div(denom);
-        (diff_re + nig.re, diff_im + nig.im)
+        (diff.re + nig.re, diff.im + nig.im)
+    }
+
+    fn centered_exponent(&self, u: T, eta: T) -> Option<(T, T)> {
+        self.center_drift()
+            .then(|| self.scaled_exponent(u, eta, true))
     }
 
     fn cumulants(&self, rate: T, div_yield: T, expiry: T) -> (T, T, T) {
-        let om = self.martingale_compensator();
-        let (k1, k2, _, k4) = self.raw_unit_cumulants_unchecked();
-        (
-            (rate - div_yield + om + k1) * expiry,
-            k2 * expiry,
-            k4 * expiry,
-        )
+        self.validate_martingale_domain()
+            .expect("invalid NIG martingale domain");
+        let (c1, c2, _, c4) = self.log_cumulants(rate, div_yield, expiry);
+        (c1, c2, c4)
     }
 }
 
@@ -244,6 +453,19 @@ impl<T: Real, L: LevyModel<T>> SatoProcess<T, L> {
         } else {
             t.pow(self.gamma)
         }
+    }
+
+    fn close_scales(&self, start: T, end: T) -> Option<(T, T, T)> {
+        if start.val() <= 0. || (end.val() - start.val()) * self.gamma.val() > 1e-4 * start.val() {
+            return None;
+        }
+        let b = self.time_scale(end);
+        let log_ratio = ql_math::scaled_math::log_ratio(start, end);
+        Some((
+            self.time_scale(start),
+            b,
+            -b * (self.gamma * log_ratio).exp_m1(),
+        ))
     }
 
     /// Certify $\gamma > 0$, $T \ge 0$, and $T^\gamma$ strictly inside `L::exponential_moment_is_finite`.
@@ -337,10 +559,16 @@ impl<T: Real, L: LevyModel<T>> SatoProcess<T, L> {
                     "shifted Sato contour eta * T^gamma lies outside base moment strip",
                 ));
             }
-            let omega = -self.base.char_exponent_shifted(T::zero(), s).0;
-            let drift = (rate - div_yield) * expiry + omega;
-            let (psi_re, psi_im) = self.base.char_exponent_shifted(s * u, s * eta);
-            let (re, im) = (eta * drift + psi_re, u * drift + psi_im);
+            let carry = (rate - div_yield) * expiry;
+            let psi = if let Some(sigma) = self.base.gaussian_diffusion_vol()
+                && !ordinary_units(&[sigma, u, eta, s])
+            {
+                scaled_diffusion_increment(sigma, Cx::new(eta, u), T::zero(), s, s, 1.)
+            } else {
+                let omega = -self.base.pricing_exponent(T::zero(), s).0;
+                self.base.compensated_shifted(u, eta, s, omega)
+            };
+            let (re, im) = (eta * carry + psi.re, u * carry + psi.im);
             if !re.all_lanes_finite() || !im.all_lanes_finite() {
                 return Err(TimeChangedSatoError::NumericalFailure(
                     "non-finite Sato marginal log-CF",
@@ -398,16 +626,48 @@ impl<T: Real, L: LevyModel<T>> SatoProcess<T, L> {
             {
                 return Ok((T::zero(), T::zero()));
             }
+            let close = self.close_scales(t_start, t_end);
+            if let Some(sigma) = self.base.gaussian_diffusion_vol()
+                && !ordinary_units(&[sigma, u, t_start, t_end])
+            {
+                let (a, b, step) = close.unwrap_or_else(|| {
+                    let (a, b) = (self.time_scale(t_start), self.time_scale(t_end));
+                    (a, b, b - a)
+                });
+                let mut psi =
+                    scaled_diffusion_increment(sigma, Cx::new(T::zero(), u), a, b, step, 1.);
+                psi.im += u * ((rate - div_yield) * (t_end - t_start));
+                if !psi.all_lanes_finite() {
+                    return Err(TimeChangedSatoError::NumericalFailure(
+                        "non-finite Sato increment log-CF",
+                    ));
+                }
+                return Ok((psi.re, psi.im));
+            }
+            if let Some((a, b, step)) = close
+                && let Some((stock, _)) =
+                    self.base
+                        .centered_increment(T::zero(), T::one(), a, b, step)
+                && let Some((re, im)) = self.base.centered_increment(u, T::zero(), a, b, step)
+            {
+                let im = im + u * ((rate - div_yield) * (t_end - t_start) - stock);
+                if !im.all_lanes_finite() || !re.all_lanes_finite() {
+                    return Err(TimeChangedSatoError::NumericalFailure(
+                        "non-finite Sato increment log-CF",
+                    ));
+                }
+                return Ok((re, im));
+            }
             let s_end = self.time_scale(t_end);
-            let omega_end = -self.base.char_exponent_shifted(T::zero(), s_end).0;
-            let (psi_end_re, psi_end_im) = self.base.char_exponent(s_end * u);
+            let omega_end = -self.base.pricing_exponent(T::zero(), s_end).0;
+            let (psi_end_re, psi_end_im) = self.base.pricing_exponent(s_end * u, T::zero());
             let (omega_start, psi_start_re, psi_start_im) =
                 if t_start.val() == 0.0 && !t_start.has_nonzero_derivative_lanes() {
                     (T::zero(), T::zero(), T::zero())
                 } else {
                     let s_start = self.time_scale(t_start);
-                    let om0 = -self.base.char_exponent_shifted(T::zero(), s_start).0;
-                    let (p0r, p0i) = self.base.char_exponent(s_start * u);
+                    let om0 = -self.base.pricing_exponent(T::zero(), s_start).0;
+                    let (p0r, p0i) = self.base.pricing_exponent(s_start * u, T::zero());
                     (om0, p0r, p0i)
                 };
             let drift = (rate - div_yield) * (t_end - t_start) + (omega_end - omega_start);
@@ -462,10 +722,10 @@ impl<T: Real, L: LevyModel<T>> SatoProcess<T, L> {
             if expiry.val() == 0.0 && !expiry.has_nonzero_derivative_lanes() {
                 return Ok((T::zero(), T::zero(), T::zero(), T::zero()));
             }
-            let (k1, k2, k3, k4) = levy_unit_raw_cumulants(&self.base)?;
+            let (k1, k2, k3, k4) = levy_unit_pricing_cumulants(&self.base)?;
             let s = self.time_scale(expiry);
             let s2 = s * s;
-            let omega = -self.base.char_exponent_shifted(T::zero(), s).0;
+            let omega = -self.base.pricing_exponent(T::zero(), s).0;
             let out = (
                 (rate - div_yield) * expiry + omega + s * k1,
                 s2 * k2,
@@ -503,6 +763,31 @@ impl<T: Real, L: LevyModel<T>> SatoProcess<T, L> {
                     "Sato increment requires 0 <= t_start <= t_end",
                 ));
             }
+            self.validate_at_expiry(t_end)?;
+            if let Some((a, b, step)) = self.close_scales(t_start, t_end)
+                && let Some((stock, _)) =
+                    self.base
+                        .centered_increment(T::zero(), T::one(), a, b, step)
+            {
+                let (_, k2, k3, k4) = levy_unit_pricing_cumulants(&self.base)?;
+                let ds2 = step * (a + b);
+                let squares = a * a + b * b;
+                let out = (
+                    (rate - div_yield) * (t_end - t_start) - stock,
+                    k2 * ds2,
+                    k3 * step * (squares + a * b),
+                    k4 * ds2 * squares,
+                );
+                if [out.0, out.1, out.2, out.3]
+                    .iter()
+                    .any(|x| !x.all_lanes_finite())
+                {
+                    return Err(TimeChangedSatoError::NumericalFailure(
+                        "non-finite Sato increment cumulants",
+                    ));
+                }
+                return Ok(out);
+            }
             let (e1, e2, e3, e4) = self.cumulants(rate, div_yield, t_end)?;
             if t_start.val() == 0.0 && !t_start.has_nonzero_derivative_lanes() {
                 return Ok((e1, e2, e3, e4));
@@ -515,19 +800,10 @@ impl<T: Real, L: LevyModel<T>> SatoProcess<T, L> {
 
 impl<L: LevyModel<f64>> SatoProcess<f64, L> {
     #[inline]
-    pub(crate) fn marginal_cf_simd(
-        &self,
-        u: F64x8,
-        rate: f64,
-        div_yield: f64,
-        expiry: f64,
-        omega_t: f64,
-        t_gamma: f64,
-    ) -> (F64x8, F64x8) {
+    fn forward_cf_simd(&self, u: F64x8, omega_t: f64, t_gamma: f64) -> (F64x8, F64x8) {
         let (re_psi, im_psi) = self.base.char_exponent_simd(F64x8::splat(t_gamma) * u);
-        let drift = (rate - div_yield) * expiry + omega_t;
         let amp = <F64x8 as SimdReal>::exp(re_psi);
-        let (s, c) = simd_sin_cos(im_psi + F64x8::splat(drift) * u);
+        let (s, c) = simd_sin_cos(im_psi + F64x8::splat(omega_t) * u);
         (amp * c, amp * s)
     }
 }
@@ -615,9 +891,9 @@ pub struct MomentCertifiedCosBounds<T: Real = f64> {
     pub markov_half_width: T,
     /// Certified half-width applied around the strike union.
     pub certified_half_width: T,
-    /// Number of COS terms used.
+    /// Number of COS terms used. Zero for analytic or conditional evaluation.
     pub n_terms: usize,
-    /// Terminal CF envelope $|\Phi_T(u_{N-1})|$.
+    /// Terminal CF envelope $|\Phi_T(u_{N-1})|$, zero when no COS terms are used.
     pub terminal_cf_modulus: f64,
 }
 
@@ -640,7 +916,7 @@ pub(crate) fn certified_cos_half_width<T: Real>(
     let markov = ((abs_c4 + c2 * c2 * 3.0) / cfg.tail_tolerance)
         .sqrt()
         .sqrt();
-    let fo = if c4.val() > 1e-24 {
+    let fo = if c4.val() > 0. {
         (c2 + c4.sqrt()).sqrt() * cfg.fang_oosterlee_floor_l
     } else {
         c2.sqrt() * cfg.fang_oosterlee_floor_l
@@ -649,8 +925,67 @@ pub(crate) fn certified_cos_half_width<T: Real>(
     (markov, width)
 }
 
+// A deterministic time change multiplies intensities by speed. Sato
+// multiplies log jumps by scale and uses exactly one unit of business time.
+pub(super) fn simple_terminal_law<T: Real>(
+    base: &impl LevyModel<T>,
+    scale: T,
+    speed: T,
+    extra: T,
+) -> Option<LevyComponent<T>> {
+    let volatility = |s: T| {
+        let combined = if s.val() == 0. && !s.has_nonzero_derivative_lanes() {
+            extra
+        } else if extra.val() == 0. && !extra.has_nonzero_derivative_lanes() {
+            s
+        } else {
+            (s * s + extra * extra).sqrt()
+        };
+        combined * (scale * speed.sqrt())
+    };
+    if let Some(sigma) = base.gaussian_diffusion_vol() {
+        return Some(
+            BlackScholesLevy {
+                sigma: volatility(sigma),
+            }
+            .into(),
+        );
+    }
+    let mut law = base.conditional_component()?;
+    match &mut law {
+        LevyComponent::Merton(m) => {
+            m.sigma = volatility(m.sigma);
+            m.lambda_j *= speed;
+            m.mu_j *= scale;
+            m.delta_j *= scale;
+        }
+        LevyComponent::Kou(m) => {
+            m.sigma = volatility(m.sigma);
+            m.lambda_j *= speed;
+            m.eta1 /= scale;
+            m.eta2 /= scale;
+        }
+        LevyComponent::VarianceGamma(m)
+            if speed.val() > 0. && extra.val() == 0. && !extra.has_nonzero_derivative_lanes() =>
+        {
+            m.sigma = volatility(m.sigma);
+            m.nu /= speed;
+            if m.theta.val() != 0. || m.theta.has_nonzero_derivative_lanes() {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(law)
+}
+
+enum CosPlan<T: Real> {
+    Ready(MomentCertifiedCosReport<T>),
+    Series(MomentCertifiedCosBounds<T>),
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn cos_price_strip_from_cf<T: Real, F>(
+fn cos_plan<T: Real, F>(
     spot: T,
     strikes: &[T],
     option_type: OptionType,
@@ -659,12 +994,12 @@ pub(crate) fn cos_price_strip_from_cf<T: Real, F>(
     div_yield: T,
     expiry: T,
     cumulants: (T, T, T),
-    gaussian_diffusion_vol: Option<T>,
+    law: Option<LevyComponent<T>>,
     cfg: &MomentCertifiedCosConfig,
-    cf_eval: F,
-) -> Result<MomentCertifiedCosReport<T>, TimeChangedSatoError>
+    modulus: F,
+) -> Result<CosPlan<T>, TimeChangedSatoError>
 where
-    F: Fn(T) -> Result<(T, T), TimeChangedSatoError>,
+    F: Fn(f64) -> Result<f64, TimeChangedSatoError>,
 {
     cfg.validate()?;
     if [spot, rate, div_yield, expiry]
@@ -694,10 +1029,10 @@ where
         terminal_cf_modulus: 0.0,
     };
     if strikes.is_empty() {
-        return Ok(MomentCertifiedCosReport {
+        return Ok(CosPlan::Ready(MomentCertifiedCosReport {
             prices: Vec::new(),
             bounds: zero_bounds,
-        });
+        }));
     }
     let ot_at = |idx: usize| option_types.map_or(option_type, |ots| ots[idx]);
     if expiry.val() == 0.0 {
@@ -706,57 +1041,50 @@ where
             .enumerate()
             .map(|(idx, &k)| crate::intrinsic_value(spot, k, ot_at(idx)))
             .collect();
-        return Ok(MomentCertifiedCosReport {
+        return Ok(CosPlan::Ready(MomentCertifiedCosReport {
             prices,
             bounds: zero_bounds,
-        });
+        }));
     }
     let (c1, c2, c4) = cumulants;
     if ![c1, c2, c4].iter().all(|x| x.all_lanes_finite()) || c2.val() < 0.0 {
         return Err(TimeChangedSatoError::InvalidModel("invalid COS cumulants"));
     }
+    let conditional = |last: f64| {
+        let model = law.as_ref()?;
+        if let Some(sigma) = model.gaussian_diffusion_vol()
+            && (c2.val() <= f64::EPSILON.sqrt() || sigma.val() * expiry.val().sqrt() * last < 6.)
+        {
+            return Some(crate::fft::gaussian_strip(
+                spot, strikes, rate, div_yield, expiry, ot_at, sigma,
+            ));
+        }
+        crate::fft::conditional_jump_strip(
+            model, spot, strikes, rate, div_yield, expiry, ot_at, last,
+        )
+    };
     if c2.val() <= 1e-18 {
-        let sigma = gaussian_diffusion_vol.unwrap_or(T::zero());
-        let prices = if let Some(ots) = option_types {
-            let fwd = spot * ((rate - div_yield) * expiry).exp();
-            let df_r = (-rate * expiry).exp();
-            if !fwd.all_lanes_finite()
-                || !df_r.all_lanes_finite()
-                || !sigma.all_lanes_finite()
-                || sigma.val() < 0.0
-            {
-                return Err(TimeChangedSatoError::InvalidInput(
-                    "invalid zero-variance COS inputs",
-                ));
-            }
-            let mut out = Vec::with_capacity(strikes.len());
-            for (&k, &ot) in strikes.iter().zip(ots.iter()) {
-                let p = ql_vol::black76_price(fwd, k, sigma, expiry, df_r, ot.is_call());
-                if !p.all_lanes_finite() {
-                    return Err(TimeChangedSatoError::NumericalFailure(
-                        "non-finite zero-variance COS price",
-                    ));
-                }
-                out.push(p);
-            }
-            out
-        } else {
-            crate::fft::gaussian_strip(spot, strikes, rate, div_yield, expiry, option_type, sigma)?
-        };
-        return Ok(MomentCertifiedCosReport {
-            prices,
-            bounds: zero_bounds,
-        });
+        let exact = conditional(0.);
+        if c2.val() == 0. || exact.is_some() {
+            let prices = exact.unwrap_or_else(|| {
+                crate::fft::gaussian_strip(spot, strikes, rate, div_yield, expiry, ot_at, T::zero())
+            })?;
+            return Ok(CosPlan::Ready(MomentCertifiedCosReport {
+                prices,
+                bounds: zero_bounds,
+            }));
+        }
     }
     let (markov_hw, width) = certified_cos_half_width(c2, c4, cfg);
+    let carry = (rate - div_yield) * expiry;
     let (mut a, mut b) = (T::zero(), T::zero());
     for &k in strikes {
-        let center = (spot / k).ln() + c1;
+        let center = forward_log_ratio(spot, k, carry) + c1;
         a = a.min_val(center - width);
         b = b.max_val(center + width);
     }
     let w = b - a;
-    if !w.all_lanes_finite() || w.val() <= 1e-15 {
+    if !w.all_lanes_finite() || w.val() <= 0. {
         return Err(TimeChangedSatoError::NumericalFailure(
             "degenerate COS truncation interval",
         ));
@@ -769,19 +1097,74 @@ where
             .max(cfg.min_terms)
             .min(cfg.max_terms);
         while n < cfg.max_terms {
-            let u_p = T::from_f64((n - 1) as f64 * std::f64::consts::PI / w.val());
-            let (pr, pi) = cf_eval(u_p)?;
-            let u_v = u_p.val();
-            if pr.val().hypot(pi.val()) * (2.0 / (w.val() * (1.0 + u_v * u_v)))
-                <= cfg.series_tolerance
-            {
+            let u = (n - 1) as f64 * std::f64::consts::PI / w.val();
+            let envelope = ql_ad::TapeScope::probe(|| modulus(u))?;
+            if envelope * (2. / (w.val() * (1. + u * u))) <= cfg.series_tolerance {
                 break;
             }
             n = (n * 2).min(cfg.max_terms);
         }
         n
     };
+    let mut bounds = MomentCertifiedCosBounds {
+        lower_a: a,
+        upper_b: b,
+        markov_half_width: markov_hw,
+        certified_half_width: width,
+        n_terms,
+        terminal_cf_modulus: 0.,
+    };
+    if let Some(prices) = conditional((n_terms - 1) as f64 * std::f64::consts::PI / w.val()) {
+        bounds.n_terms = 0;
+        return Ok(CosPlan::Ready(MomentCertifiedCosReport {
+            prices: prices?,
+            bounds,
+        }));
+    }
+    Ok(CosPlan::Series(bounds))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cos_price_strip_from_cf<T: Real, F>(
+    spot: T,
+    strikes: &[T],
+    option_type: OptionType,
+    option_types: Option<&[OptionType]>,
+    rate: T,
+    div_yield: T,
+    expiry: T,
+    cumulants: (T, T, T),
+    law: Option<LevyComponent<T>>,
+    cfg: &MomentCertifiedCosConfig,
+    cf_eval: F,
+) -> Result<MomentCertifiedCosReport<T>, TimeChangedSatoError>
+where
+    F: Fn(T) -> Result<(T, T), TimeChangedSatoError>,
+{
+    let mut bounds = match cos_plan(
+        spot,
+        strikes,
+        option_type,
+        option_types,
+        rate,
+        div_yield,
+        expiry,
+        cumulants,
+        law,
+        cfg,
+        |u| {
+            let (re, im) = cf_eval(T::from_f64(u))?;
+            Ok(re.val().hypot(im.val()))
+        },
+    )? {
+        CosPlan::Ready(rep) => return Ok(rep),
+        CosPlan::Series(b) => b,
+    };
+    let (a, b, n_terms) = (bounds.lower_a, bounds.upper_b, bounds.n_terms);
+    let w = b - a;
+    let ot_at = |i: usize| option_types.map_or(option_type, |ots| ots[i]);
     let mut terms = Vec::with_capacity(n_terms);
+    let exp_m1 = a.exp_m1();
     let mut last_mod = 0.0_f64;
     for n in 0..n_terms {
         let u = T::from_f64(n as f64 * std::f64::consts::PI) / w;
@@ -794,14 +1177,15 @@ where
         if n + 1 == n_terms {
             last_mod = pr.val().hypot(pi.val());
         }
-        let cw = crate::cos::coeff_put(a, b, n, u) * if n == 0 { 0.5 } else { 1.0 };
+        let cw = crate::cos::coeff_put(a, w, exp_m1, n, u) * if n == 0 { 0.5 } else { 1.0 };
         terms.push((u, pr * cw, pi * cw));
     }
-    let df_r = (-rate * expiry).exp();
-    let spot_df_q = spot * (-div_yield * expiry).exp();
+    let carry = (rate - div_yield) * expiry;
+    let df_r = crate::fft::discount(rate, expiry);
+    let spot_df_q = crate::fft::discount(div_yield, expiry)(spot);
     let mut prices = Vec::with_capacity(strikes.len());
     for (idx, &k) in strikes.iter().enumerate() {
-        let x0 = (spot / k).ln();
+        let x0 = forward_log_ratio(spot, k, carry);
         let delta = T::from_f64(std::f64::consts::PI) * (x0 - a) / w;
         let (d_re, d_im) = (delta.cos(), delta.sin());
         let (mut ph_re, mut ph_im, mut sum) = (T::one(), T::zero(), T::zero());
@@ -819,9 +1203,10 @@ where
             }
             sum += cr * ph_re - ci * ph_im;
         }
-        let put = k * df_r * sum;
+        let cash = df_r(k);
+        let put = cash * sum;
         let price = if ot_at(idx).is_call() {
-            put + spot_df_q - k * df_r
+            put + prepaid_difference(spot_df_q, cash, x0)
         } else {
             put
         };
@@ -832,17 +1217,8 @@ where
         }
         prices.push(price);
     }
-    Ok(MomentCertifiedCosReport {
-        prices,
-        bounds: MomentCertifiedCosBounds {
-            lower_a: a,
-            upper_b: b,
-            markov_half_width: markov_hw,
-            certified_half_width: width,
-            n_terms,
-            terminal_cf_modulus: last_mod,
-        },
-    })
+    bounds.terminal_cf_modulus = last_mod;
+    Ok(MomentCertifiedCosReport { prices, bounds })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -854,113 +1230,37 @@ pub(crate) fn cos_price_strip_simd_f64<F>(
     div_yield: f64,
     expiry: f64,
     cumulants: (f64, f64, f64),
+    law: Option<LevyComponent<f64>>,
     cfg: &MomentCertifiedCosConfig,
     cf_simd: F,
 ) -> Result<(Vec<f64>, MomentCertifiedCosBounds<f64>), TimeChangedSatoError>
 where
     F: Fn(F64x8) -> (F64x8, F64x8),
 {
-    cfg.validate()?;
-    if ![spot, rate, div_yield, expiry]
-        .iter()
-        .all(|x| x.is_finite())
-        || spot <= 0.0
-        || expiry < 0.0
-        || strikes.len() != option_types.len()
-    {
-        return Err(TimeChangedSatoError::InvalidInput(
-            "invalid SIMD COS inputs",
-        ));
-    }
-    for &k in strikes {
-        if !k.is_finite() || k <= 0.0 {
-            return Err(TimeChangedSatoError::InvalidInput(
-                "strikes must be finite and positive",
-            ));
-        }
-    }
-    let zero_bounds = MomentCertifiedCosBounds {
-        lower_a: 0.0,
-        upper_b: 0.0,
-        markov_half_width: 0.0,
-        certified_half_width: 0.0,
-        n_terms: 0,
-        terminal_cf_modulus: 0.0,
+    let mut bounds = match cos_plan(
+        spot,
+        strikes,
+        OptionType::Call,
+        Some(option_types),
+        rate,
+        div_yield,
+        expiry,
+        cumulants,
+        law,
+        cfg,
+        |u| {
+            let (re, im) = cf_simd(F64x8::splat(u));
+            Ok(re.to_array()[0].hypot(im.to_array()[0]))
+        },
+    )? {
+        CosPlan::Ready(rep) => return Ok((rep.prices, rep.bounds)),
+        CosPlan::Series(b) => b,
     };
-    if strikes.is_empty() {
-        return Ok((Vec::new(), zero_bounds));
-    }
-    if expiry == 0.0 {
-        let prices = strikes
-            .iter()
-            .zip(option_types.iter())
-            .map(|(&k, &ot)| crate::intrinsic_value(spot, k, ot))
-            .collect();
-        return Ok((prices, zero_bounds));
-    }
-    let (c1, c2, c4) = cumulants;
-    if ![c1, c2, c4].iter().all(|x| x.is_finite()) || c2 < 0.0 {
-        return Err(TimeChangedSatoError::InvalidModel(
-            "invalid SIMD COS cumulants",
-        ));
-    }
-    if c2 <= 1e-18 {
-        let fwd = spot * ((rate - div_yield) * expiry).exp();
-        let df_r = (-rate * expiry).exp();
-        if !fwd.is_finite() || !df_r.is_finite() {
-            return Err(TimeChangedSatoError::NumericalFailure(
-                "non-finite zero-variance SIMD COS forward or discount",
-            ));
-        }
-        let mut prices = Vec::with_capacity(strikes.len());
-        for (&k, &ot) in strikes.iter().zip(option_types.iter()) {
-            let p = ql_vol::black76_price(fwd, k, 0.0, expiry, df_r, ot.is_call());
-            if !p.is_finite() {
-                return Err(TimeChangedSatoError::NumericalFailure(
-                    "non-finite zero-variance SIMD COS price",
-                ));
-            }
-            prices.push(p);
-        }
-        return Ok((prices, zero_bounds));
-    }
-    let (markov_hw, width) = certified_cos_half_width(c2, c4, cfg);
-    let (mut a, mut b) = (0.0_f64, 0.0_f64);
-    for &k in strikes {
-        let center = (spot / k).ln() + c1;
-        a = a.min(center - width);
-        b = b.max(center + width);
-    }
+    let (a, b, n_raw) = (bounds.lower_a, bounds.upper_b, bounds.n_terms);
     let w = b - a;
-    if !w.is_finite() || w <= 1e-15 {
-        return Err(TimeChangedSatoError::NumericalFailure(
-            "degenerate COS truncation interval",
-        ));
-    }
-    let n_raw = if let Some(fixed) = cfg.fixed_terms {
-        fixed
-    } else {
-        let ratio = (w / (2.0 * width)).max(1.0);
-        let mut n = ((cfg.min_terms as f64 * ratio).ceil() as usize)
-            .max(cfg.min_terms)
-            .min(cfg.max_terms);
-        while n < cfg.max_terms {
-            let u_p = (n - 1) as f64 * std::f64::consts::PI / w;
-            let (pr, pi) = cf_simd(F64x8::splat(u_p));
-            if pr.to_array()[0].hypot(pi.to_array()[0]) * (2.0 / (w * (1.0 + u_p * u_p)))
-                <= cfg.series_tolerance
-            {
-                break;
-            }
-            n = (n * 2).min(cfg.max_terms);
-        }
-        n
-    };
     let n_blocks = n_raw.div_ceil(8);
     let du = std::f64::consts::PI / w;
-    let d_cut = b.min(0.0);
-    let active_put = d_cut > a;
-    let (exp_c, exp_d, d_minus_a, two_over_w) = (a.exp(), d_cut.exp(), d_cut - a, 2.0 / w);
+    let exp_m1 = a.exp_m1();
 
     let mut c_re_blocks = Vec::with_capacity(n_blocks);
     let mut c_im_blocks = Vec::with_capacity(n_blocks);
@@ -971,26 +1271,19 @@ where
         let base_n = blk * 8;
         let u = (F64x8::splat(base_n as f64) + lane_offsets) * F64x8::splat(du);
         let (pr, pi) = cf_simd(u);
-        let coeff = if !active_put {
-            F64x8::splat(0.0)
+        let coeff = if a >= 0. {
+            F64x8::splat(0.)
         } else {
-            let (sin_a, cos_a) = simd_sin_cos(u * F64x8::splat(d_minus_a));
-            let safe_u = if blk == 0 {
-                let mut u_arr = u.to_array();
-                u_arr[0] = 1.0;
-                F64x8::from_array(u_arr)
-            } else {
-                u
-            };
-            let mut psi = sin_a / safe_u;
-            if blk == 0 {
-                let mut p_arr = psi.to_array();
-                p_arr[0] = d_minus_a;
-                psi = F64x8::from_array(p_arr);
-            }
-            let chi = (F64x8::splat(exp_d) * (cos_a + u * sin_a) - F64x8::splat(exp_c))
-                / (F64x8::splat(1.0) + u * u);
-            (psi - chi) * F64x8::splat(two_over_w)
+            let (sin_a, cos_a) = simd_sin_cos(u * F64x8::splat(-a));
+            let (freq, sin, cos) = (u.to_array(), sin_a.to_array(), cos_a.to_array());
+            F64x8::from_array(std::array::from_fn(|i| {
+                let v = if base_n + i == 0 {
+                    ql_math::cos_put_vk_zero_unscaled(a, exp_m1)
+                } else {
+                    ql_math::cos_put_vk_phasor_unscaled(exp_m1, freq[i], cos[i], sin[i])
+                };
+                (v * 2.) / w
+            }))
         };
         let mut w_arr = [1.0_f64; 8];
         if blk == 0 {
@@ -1020,11 +1313,13 @@ where
         c_im_blocks.push(ci);
     }
 
-    let df_r = (-rate * expiry).exp();
-    let spot_df_q = spot * (-div_yield * expiry).exp();
+    let carry = (rate - div_yield) * expiry;
+    let df_r = crate::fft::discount(rate, expiry);
+    let spot_df_q = crate::fft::discount(div_yield, expiry)(spot);
     let mut prices = Vec::with_capacity(strikes.len());
     for (&k, &opt_type) in strikes.iter().zip(option_types.iter()) {
-        let delta = du * ((spot / k).ln() - a);
+        let x0 = forward_log_ratio(spot, k, carry);
+        let delta = du * (x0 - a);
         let (step_sin, step_cos) = (8.0 * delta).sin_cos();
         let (step_re, step_im) = (F64x8::splat(step_cos), F64x8::splat(step_sin));
         let (mut ph_im, mut ph_re) = simd_sin_cos(lane_offsets * F64x8::splat(delta));
@@ -1045,9 +1340,10 @@ where
             }
             acc += c_re_blocks[blk] * ph_re - c_im_blocks[blk] * ph_im;
         }
-        let put = k * df_r * acc.reduce_sum();
+        let cash = df_r(k);
+        let put = cash * acc.reduce_sum();
         let price = if opt_type.is_call() {
-            put + spot_df_q - k * df_r
+            put + prepaid_difference(spot_df_q, cash, x0)
         } else {
             put
         };
@@ -1058,17 +1354,8 @@ where
         }
         prices.push(price);
     }
-    Ok((
-        prices,
-        MomentCertifiedCosBounds {
-            lower_a: a,
-            upper_b: b,
-            markov_half_width: markov_hw,
-            certified_half_width: width,
-            n_terms: n_raw,
-            terminal_cf_modulus: last_mod,
-        },
-    ))
+    bounds.terminal_cf_modulus = last_mod;
+    Ok((prices, bounds))
 }
 
 /// Price European options under any stationary [`LevyModel`] with Junike–Pankrashkin (2022)
@@ -1090,9 +1377,8 @@ pub fn try_cos_levy_certified_price_strip<T: Real, M: LevyModel<T>>(
                 "Levy model lacks finite first exponential stock moment",
             ));
         }
-        let comp = model.martingale_compensator();
-        let cum = model.cumulants(rate, div_yield, expiry);
-        let drift = rate - div_yield + comp;
+        let comp = model.pricing_compensator();
+        let cum = model.cumulants(T::zero(), T::zero(), expiry);
         cos_price_strip_from_cf(
             spot,
             strikes,
@@ -1102,12 +1388,12 @@ pub fn try_cos_levy_certified_price_strip<T: Real, M: LevyModel<T>>(
             div_yield,
             expiry,
             cum,
-            model.gaussian_diffusion_vol(),
+            simple_terminal_law(model, T::one(), T::one(), T::zero()),
             cfg,
             |u| {
-                let (re, im) = model.char_exponent(u);
+                let (re, im) = model.pricing_exponent(u, T::zero());
                 let amp = (re * expiry).exp();
-                let ph = (im + u * drift) * expiry;
+                let ph = (im + u * comp) * expiry;
                 Ok((amp * ph.cos(), amp * ph.sin()))
             },
         )
@@ -1126,6 +1412,31 @@ pub fn try_cos_sato_price_strip<T: Real, L: LevyModel<T>>(
     option_type: OptionType,
     cfg: &MomentCertifiedCosConfig,
 ) -> Result<MomentCertifiedCosReport<T>, TimeChangedSatoError> {
+    cos_sato_mixed(
+        model,
+        spot,
+        strikes,
+        rate,
+        div_yield,
+        expiry,
+        option_type,
+        None,
+        cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cos_sato_mixed<T: Real, L: LevyModel<T>>(
+    model: &SatoProcess<T, L>,
+    spot: T,
+    strikes: &[T],
+    rate: T,
+    div_yield: T,
+    expiry: T,
+    option_type: OptionType,
+    option_types: Option<&[OptionType]>,
+    cfg: &MomentCertifiedCosConfig,
+) -> Result<MomentCertifiedCosReport<T>, TimeChangedSatoError> {
     ql_ad::TapeScope::rollback_on_err(|| {
         model.validate_at_expiry(expiry)?;
         if expiry.val() == 0.0 {
@@ -1133,7 +1444,7 @@ pub fn try_cos_sato_price_strip<T: Real, L: LevyModel<T>>(
                 spot,
                 strikes,
                 option_type,
-                None,
+                option_types,
                 rate,
                 div_yield,
                 expiry,
@@ -1143,29 +1454,24 @@ pub fn try_cos_sato_price_strip<T: Real, L: LevyModel<T>>(
                 |_| Ok((T::one(), T::zero())),
             );
         }
-        let (c1, c2, _, c4) = model.cumulants(rate, div_yield, expiry)?;
+        let (c1, c2, _, c4) = model.cumulants(T::zero(), T::zero(), expiry)?;
         let s = model.time_scale(expiry);
-        let omega = -model.base.char_exponent_shifted(T::zero(), s).0;
-        let drift = (rate - div_yield) * expiry + omega;
-        let gvol = model
-            .base
-            .gaussian_diffusion_vol()
-            .map(|sig| sig * (s / expiry.sqrt()));
+        let omega = -model.base.pricing_exponent(T::zero(), s).0;
         cos_price_strip_from_cf(
             spot,
             strikes,
             option_type,
-            None,
+            option_types,
             rate,
             div_yield,
             expiry,
             (c1, c2, c4),
-            gvol,
+            simple_terminal_law(&model.base, s, T::one() / expiry, T::zero()),
             cfg,
             |u| {
-                let (re_psi, im_psi) = model.base.char_exponent(s * u);
+                let (re_psi, im_psi) = model.base.pricing_exponent(s * u, T::zero());
                 let amp = re_psi.exp();
-                let ph = im_psi + u * drift;
+                let ph = im_psi + u * omega;
                 Ok((amp * ph.cos(), amp * ph.sin()))
             },
         )
@@ -1185,9 +1491,9 @@ pub fn try_cos_sato_price_strip_simd<L: LevyModel<f64>>(
     cfg: &MomentCertifiedCosConfig,
 ) -> Result<(Vec<f64>, MomentCertifiedCosBounds<f64>), TimeChangedSatoError> {
     model.validate_at_expiry(expiry)?;
-    let (c1, c2, _, c4) = model.cumulants(rate, div_yield, expiry)?;
+    let (c1, c2, _, c4) = model.cumulants(0., 0., expiry)?;
     let t_gamma = expiry.powf(model.gamma);
-    let omega_t = -model.base.char_exponent_shifted(0.0, t_gamma).0;
+    let omega_t = -model.base.pricing_exponent(0.0, t_gamma).0;
     cos_price_strip_simd_f64(
         spot,
         strikes,
@@ -1196,8 +1502,11 @@ pub fn try_cos_sato_price_strip_simd<L: LevyModel<f64>>(
         div_yield,
         expiry,
         (c1, c2, c4),
+        (expiry > 0.)
+            .then(|| simple_terminal_law(&model.base, t_gamma, 1. / expiry, 0.))
+            .flatten(),
         cfg,
-        |u| model.marginal_cf_simd(u, rate, div_yield, expiry, omega_t, t_gamma),
+        |u| model.forward_cf_simd(u, omega_t, t_gamma),
     )
 }
 
@@ -1263,6 +1572,8 @@ pub enum ForwardStartCliquetKind<T: Real = f64> {
         t_start: T,
         relative_strike: T,
         option_type: OptionType,
+        /// True pays in units of spot observed at fixing. False pays
+        /// in units of initial spot on the subsequent return.
         spot_proportional: bool,
     },
     /// Locally/globally capped & floored cliquet paying
@@ -1437,151 +1748,533 @@ pub(crate) fn validate_fwd_cliquet_spec<T: Real>(
     Ok(1usize << spec.grid_power)
 }
 
+struct SatoSingleStepLevy<'a, T: Real, L: LevyModel<T>> {
+    base: &'a L,
+    scale: T,
+    expiry: T,
+}
+
+impl<T: Real, L: LevyModel<T>> LevyModel<T> for SatoSingleStepLevy<'_, T, L> {
+    fn exponential_moment_is_finite(&self, beta: f64) -> Result<Option<bool>, &'static str> {
+        self.base
+            .exponential_moment_is_finite(beta * self.scale.val())
+    }
+
+    fn gaussian_diffusion_vol(&self) -> Option<T> {
+        self.base
+            .gaussian_diffusion_vol()
+            .map(|s| s * (self.scale / self.expiry.sqrt()))
+    }
+
+    fn centered_exponent(&self, u: T, beta: T) -> Option<(T, T)> {
+        self.base
+            .centered_exponent(self.scale * u, self.scale * beta)
+            .map(|(re, im)| (re / self.expiry, im / self.expiry))
+    }
+
+    fn martingale_compensator(&self) -> T {
+        -self.char_exponent_shifted(T::zero(), T::one()).0
+    }
+
+    fn char_exponent(&self, u: T) -> (T, T) {
+        let (re, im) = self.base.char_exponent(self.scale * u);
+        (re / self.expiry, im / self.expiry)
+    }
+
+    fn char_exponent_shifted(&self, u: T, beta: T) -> (T, T) {
+        let (re, im) = self
+            .base
+            .char_exponent_shifted(self.scale * u, self.scale * beta);
+        (re / self.expiry, im / self.expiry)
+    }
+
+    fn cumulants(&self, r: T, q: T, tau: T) -> (T, T, T) {
+        if let Some(sig) = self.gaussian_diffusion_vol() {
+            return BlackScholesLevy { sigma: sig }.cumulants(r, q, tau);
+        }
+        let (c1_1, k2, k4) = self.base.cumulants(T::zero(), T::zero(), T::one());
+        let k1 = c1_1 - self.base.pricing_compensator();
+        let om = -self.base.pricing_exponent(T::zero(), self.scale).0;
+        let ratio = tau / self.expiry;
+        let s2 = self.scale * self.scale;
+        (
+            (r - q) * tau + (om + self.scale * k1) * ratio,
+            (s2 * k2) * ratio,
+            (s2 * s2 * k4) * ratio,
+        )
+    }
+}
+
 pub(crate) struct AlignedBarrierGrid<T: Real> {
     pub(crate) k_basis: usize,
     pub(crate) n0: usize,
     pub(crate) cap_radius: usize,
     pub(crate) dx: T,
-    n_split: usize,
-    subgrid_delta_h: Option<T>,
-    pub(crate) theta_left_m: Vec<T>,
-    pub(crate) theta_right_m: Vec<T>,
+    pub(crate) moving: bool,
+    parity_call: bool,
+    reflect: bool,
+    scale_0: T,
+    strike_0: T,
+    r_0: T,
+    q_0: T,
+    opt_0: OptionType,
+    spot_orig: T,
+    rate_orig: T,
+    div_orig: T,
+    barrier_orig: Option<T>,
+    h_0: Option<T>,
+    is_down_0: Option<bool>,
+    m_steps: usize,
+    dt: T,
+    expiry: T,
+    n_h_opt: Option<usize>,
+    parity_eu_none: T,
+    theta_left_m: Vec<T>,
+    theta_right_m: Vec<T>,
+    wing_left_m: (T, T),
+    wing_right_m: (T, T),
 }
 
 impl<T: Real> AlignedBarrierGrid<T> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         spec: &BarrierBermudanSpec<T>,
+        barrier_info: Option<&ParsedBarrierInfo<T>>,
         k_basis: usize,
-        phys_alpha: T,
-        barrier_opt: Option<T>,
+        c1_t: T,
+        c2_t: T,
+        base_width: T,
+        gaussian_base: bool,
+        independent_gaussian: bool,
+        min_step_sd: f64,
     ) -> Self {
         let n0 = k_basis / 2;
-        let log_k = (spec.strike / spec.spot).ln();
-        let h_opt = barrier_opt.map(|b| (b / spec.spot).ln());
-        let h_abs = h_opt.map_or(T::zero(), |h| if h.val() >= 0.0 { h } else { -h });
-        let log_k_abs = if log_k.val() >= 0.0 { log_k } else { -log_k };
-        let alpha = phys_alpha
-            .max_val(h_abs * 2.2)
-            .max_val(log_k_abs * 2.2)
-            .max_val(T::from_f64(0.6));
-        let dx0 = alpha * (2.3 / k_basis as f64);
-        let (dx, n_h_opt) = if let Some(h) = h_opt {
-            let abs_h_val = h.val().abs();
-            if abs_h_val >= dx0.val()
-                || (abs_h_val > 1e-12 && (n0 as f64) * abs_h_val >= 0.85 * alpha.val())
-            {
-                let m_h = ((abs_h_val / dx0.val()).floor() as usize)
-                    .max(1)
-                    .min(k_basis / 3);
-                let abs_h = if h.val() >= 0.0 { h } else { -h };
-                let n_h = if h.val() >= 0.0 { n0 + m_h } else { n0 - m_h };
-                (abs_h / m_h as f64, Some(n_h))
-            } else {
-                (dx0, None)
+        let cap_radius = ((k_basis * 3) / 8).max(4).min(n0 - 1);
+        let is_berm = spec.exercise_style == ExerciseStyle::Bermudan;
+        let m_steps = spec.monitoring_dates;
+        let dt = spec.expiry / m_steps as f64;
+        let log_k_orig = ql_math::scaled_math::log_ratio(spec.strike, spec.spot);
+        let h_orig = barrier_info.map(|b| ql_math::scaled_math::log_ratio(b.barrier, spec.spot));
+        let limit = -0.25 * f64::EPSILON.ln();
+
+        let nonmoving_grid = |c1: T, h_opt: Option<T>, log_k: T| -> (T, Option<usize>) {
+            let c1_abs = (c1 * c1 + c2_t * 1e-4).sqrt();
+            let phys_alpha = (base_width + c1_abs).max_val(c1_abs * 2.2);
+            let h_abs = h_opt.map_or(T::zero(), |h| if h.val() >= 0.0 { h } else { -h });
+            let log_k_abs = if log_k.val() >= 0.0 { log_k } else { -log_k };
+            let mut alpha = phys_alpha;
+            if h_opt.is_some() && h_abs.val() <= phys_alpha.val() {
+                alpha = alpha.max_val(h_abs * 2.2);
             }
-        } else {
+            if (h_opt.is_some() || is_berm) && log_k_abs.val() <= phys_alpha.val() {
+                alpha = alpha.max_val(log_k_abs * 2.2);
+            }
+            if !gaussian_base && (h_opt.is_some() || is_berm) {
+                alpha = alpha.max_val(T::from_f64(0.6));
+            }
+            let dx0 = alpha * (2.3 / k_basis as f64);
+            if let Some(h) = h_opt {
+                let abs_h_val = h.val().abs();
+                if abs_h_val <= alpha.val()
+                    && (abs_h_val >= dx0.val()
+                        || (abs_h_val > 1e-12 && (n0 as f64) * abs_h_val >= 0.85 * alpha.val()))
+                {
+                    let m_h = ((abs_h_val / dx0.val()).floor() as usize)
+                        .max(1)
+                        .min(k_basis / 3);
+                    let abs_h = if h.val() >= 0.0 { h } else { -h };
+                    let n_h = if h.val() >= 0.0 { n0 + m_h } else { n0 - m_h };
+                    return (abs_h / m_h as f64, Some(n_h));
+                }
+            }
             (dx0, None)
         };
-        let cap_radius = ((k_basis * 3) / 8).max(4).min(n0 - 1);
+
+        let (dx_cand, n_h_cand) = nonmoving_grid(c1_t, h_orig, log_k_orig);
+        let width_moving = if independent_gaussian {
+            c2_t.sqrt() * 14.0 + c2_t * 0.5
+        } else {
+            base_width + c2_t * 0.5
+        };
+        let dx_moving = width_moving * (2.3 / k_basis as f64);
+        let h_or_neg_inf = h_orig.map_or(f64::NEG_INFINITY, |h| h.val());
+
+        // Decide share-measure log-barrier reflection BEFORE moving coordinates so
+        // independent Gaussian wide Calls become bounded Puts and moving && parity_call stay disjoint.
+        let reflect = independent_gaussian
+            && spec.option_type.is_call()
+            && (dx_cand.val().max(dx_moving.val()) * (cap_radius + 2) as f64 > limit
+                || h_or_neg_inf.max(log_k_orig.val()) > limit);
+
+        let (
+            scale_0,
+            strike_0,
+            r_0,
+            q_0,
+            opt_0,
+            h_0,
+            is_down_0,
+            log_k_0,
+            dx_nonmoving,
+            n_h_nonmoving,
+        ) = if reflect {
+            let c1_ref = c1_t - (spec.rate - spec.div_yield) * spec.expiry * 2.0;
+            let h_ref = h_orig.map(|h| -h);
+            let log_k_ref = -log_k_orig;
+            let (dx_r, nh_r) = nonmoving_grid(c1_ref, h_ref, log_k_ref);
+            (
+                spec.strike,
+                spec.spot,
+                spec.div_yield,
+                spec.rate,
+                OptionType::Put,
+                h_ref,
+                barrier_info.map(|b| !b.is_down),
+                log_k_ref,
+                dx_r,
+                nh_r,
+            )
+        } else {
+            (
+                spec.spot,
+                spec.strike,
+                spec.rate,
+                spec.div_yield,
+                spec.option_type,
+                h_orig,
+                barrier_info.map(|b| b.is_down),
+                log_k_orig,
+                dx_cand,
+                n_h_cand,
+            )
+        };
+
+        let scale_t = crate::fft::discount(q_0, spec.expiry)(scale_0);
+        let strike_t = crate::fft::discount(r_0, spec.expiry)(strike_0);
+        let moving = gaussian_base
+            && dx_nonmoving.val() > min_step_sd
+            && dx_moving.val() < dx_nonmoving.val()
+            && !(opt_0.is_call() && dx_moving.val() * (cap_radius + 2) as f64 > limit)
+            && scale_t.all_lanes_finite()
+            && strike_t.all_lanes_finite()
+            && scale_t.val() > 0.0
+            && strike_t.val() > 0.0;
+
+        let (dx, n_h_opt) = if moving {
+            (dx_moving, None)
+        } else {
+            (dx_nonmoving, n_h_nonmoving)
+        };
+
+        let parity_call = opt_0.is_call() && dx.val() * (cap_radius + 2) as f64 > limit;
+        debug_assert!(!(moving && parity_call));
+
+        let (scale_m, strike_m) = if moving {
+            (scale_t, strike_t)
+        } else {
+            (scale_0, strike_0)
+        };
+        let (rate_cf, div_cf) = if moving {
+            (T::zero(), T::zero())
+        } else {
+            (r_0, q_0)
+        };
+
+        let h_m_opt = h_0.map(|h_static| {
+            if !moving {
+                h_static
+            } else {
+                let carry = (spec.rate - spec.div_yield) * spec.expiry;
+                let gap = forward_log_ratio(spec.spot, barrier_info.unwrap().barrier, carry);
+                if reflect { gap } else { -gap }
+            }
+        });
+
+        let vanilla = (barrier_info.is_none() && !is_berm && !parity_call).then(|| {
+            ProjectedPut::new(
+                scale_m,
+                strike_m,
+                opt_0,
+                ((rate_cf - div_cf) * spec.expiry).exp(),
+                independent_gaussian,
+                dx.val() * (cap_radius + 2) as f64,
+            )
+        });
+        let parity_eu_none = vanilla.as_ref().map_or_else(T::zero, |p| {
+            if moving {
+                p.parity
+            } else {
+                crate::fft::discount(r_0, spec.expiry)(p.parity)
+            }
+        });
+
         let (mut theta_left_m, mut theta_right_m) =
             (vec![T::zero(); k_basis], vec![T::zero(); k_basis]);
+        let (mut wing_left_m, mut wing_right_m) = ((T::zero(), T::zero()), (T::zero(), T::zero()));
         let (neg_big, pos_big) = (T::from_f64(-8.0), T::from_f64(8.0));
-        for j in 0..k_basis {
-            if j.abs_diff(n0) > cap_radius {
-                continue;
-            }
-            let x_j = dx * ((j as isize - n0 as isize) as f64);
-            if let Some(h) = h_opt {
-                let u_h = if let Some(nh) = n_h_opt {
-                    T::from_f64((nh as isize - j as isize) as f64)
+
+        if let Some(h_m) = h_m_opt {
+            let index = n0 as f64 + (h_m / dx).val();
+            if parity_call {
+                if index < 3.0 {
+                    wing_right_m = (T::one(), T::one());
+                    for (j, slot) in theta_right_m
+                        .iter_mut()
+                        .enumerate()
+                        .take(n0 + cap_radius + 1)
+                        .skip(n0 - cap_radius)
+                    {
+                        let x_j = dx * ((j as isize - n0 as isize) as f64);
+                        *slot = cubic_clipped_vanilla_inner_product(
+                            scale_m,
+                            strike_m,
+                            x_j,
+                            dx,
+                            OptionType::Put,
+                            neg_big,
+                            pos_big,
+                        );
+                    }
+                } else if index > (k_basis - 4) as f64 {
+                    wing_left_m = (T::one(), T::one());
+                    for (j, slot) in theta_left_m
+                        .iter_mut()
+                        .enumerate()
+                        .take(n0 + cap_radius + 1)
+                        .skip(n0 - cap_radius)
+                    {
+                        let x_j = dx * ((j as isize - n0 as isize) as f64);
+                        *slot = cubic_clipped_vanilla_inner_product(
+                            scale_m,
+                            strike_m,
+                            x_j,
+                            dx,
+                            OptionType::Put,
+                            neg_big,
+                            pos_big,
+                        );
+                    }
                 } else {
-                    (h - x_j) / dx
-                };
-                theta_left_m[j] = cubic_clipped_vanilla_inner_product(
-                    spec.spot,
-                    spec.strike,
-                    x_j,
-                    dx,
-                    spec.option_type,
-                    neg_big,
-                    u_h,
-                );
-                theta_right_m[j] = cubic_clipped_vanilla_inner_product(
-                    spec.spot,
-                    spec.strike,
-                    x_j,
-                    dx,
-                    spec.option_type,
-                    u_h,
-                    pos_big,
-                );
+                    wing_right_m = (T::one(), T::one());
+                    for j in n0 - cap_radius..=n0 + cap_radius {
+                        let x_j = dx * ((j as isize - n0 as isize) as f64);
+                        let u_h = if let Some(nh) = n_h_opt {
+                            T::from_f64((nh as isize - j as isize) as f64)
+                        } else {
+                            (h_m - x_j) / dx
+                        };
+                        let call_l = cubic_clipped_vanilla_inner_product(
+                            scale_m,
+                            strike_m,
+                            x_j,
+                            dx,
+                            OptionType::Call,
+                            neg_big,
+                            u_h,
+                        );
+                        let put_full = cubic_clipped_vanilla_inner_product(
+                            scale_m,
+                            strike_m,
+                            x_j,
+                            dx,
+                            OptionType::Put,
+                            neg_big,
+                            pos_big,
+                        );
+                        theta_left_m[j] = call_l;
+                        theta_right_m[j] = put_full - call_l;
+                    }
+                }
             } else {
-                theta_left_m[j] = cubic_clipped_vanilla_inner_product(
-                    spec.spot,
-                    spec.strike,
-                    x_j,
-                    dx,
-                    spec.option_type,
-                    neg_big,
-                    pos_big,
+                for j in n0 - cap_radius..=n0 + cap_radius {
+                    let x_j = dx * ((j as isize - n0 as isize) as f64);
+                    let u_h = if let Some(nh) = n_h_opt {
+                        T::from_f64((nh as isize - j as isize) as f64)
+                    } else {
+                        (h_m - x_j) / dx
+                    };
+                    theta_left_m[j] = cubic_clipped_vanilla_inner_product(
+                        scale_m, strike_m, x_j, dx, opt_0, neg_big, u_h,
+                    );
+                    theta_right_m[j] = cubic_clipped_vanilla_inner_product(
+                        scale_m, strike_m, x_j, dx, opt_0, u_h, pos_big,
+                    );
+                }
+            }
+        } else if parity_call {
+            if !is_berm && log_k_0.val() > dx.val() * (cap_radius + 2) as f64 {
+                wing_left_m = (T::zero(), T::zero());
+            } else {
+                wing_left_m = (T::one(), T::one());
+                for (j, slot) in theta_left_m
+                    .iter_mut()
+                    .enumerate()
+                    .take(n0 + cap_radius + 1)
+                    .skip(n0 - cap_radius)
+                {
+                    let x_j = dx * ((j as isize - n0 as isize) as f64);
+                    *slot = cubic_clipped_vanilla_inner_product(
+                        scale_m,
+                        strike_m,
+                        x_j,
+                        dx,
+                        OptionType::Put,
+                        neg_big,
+                        pos_big,
+                    );
+                }
+            }
+        } else if let Some(put) = &vanilla {
+            for (j, slot) in theta_left_m
+                .iter_mut()
+                .enumerate()
+                .take(n0 + cap_radius + 1)
+                .skip(n0 - cap_radius)
+            {
+                let x_j = dx * ((j as isize - n0 as isize) as f64);
+                *slot = put.coefficient(x_j, dx);
+            }
+        } else {
+            for (j, slot) in theta_left_m
+                .iter_mut()
+                .enumerate()
+                .take(n0 + cap_radius + 1)
+                .skip(n0 - cap_radius)
+            {
+                let x_j = dx * ((j as isize - n0 as isize) as f64);
+                *slot = cubic_clipped_vanilla_inner_product(
+                    scale_m, strike_m, x_j, dx, opt_0, neg_big, pos_big,
                 );
             }
         }
-        let n_split = if let Some(h) = h_opt {
-            n_h_opt.unwrap_or_else(|| {
-                ((n0 as f64 + (h / dx).val()).round() as isize).clamp(3, k_basis as isize - 4)
-                    as usize
-            })
-        } else {
-            n0
-        };
-        let subgrid_delta_h = if let (Some(h), None) = (h_opt, n_h_opt) {
-            Some(h / dx - T::from_f64((n_split as isize - n0 as isize) as f64))
-        } else {
-            None
-        };
+
         Self {
             k_basis,
             n0,
             cap_radius,
             dx,
-            n_split,
-            subgrid_delta_h,
+            moving,
+            parity_call,
+            reflect,
+            scale_0,
+            strike_0,
+            r_0,
+            q_0,
+            opt_0,
+            spot_orig: spec.spot,
+            rate_orig: spec.rate,
+            div_orig: spec.div_yield,
+            barrier_orig: barrier_info.map(|b| b.barrier),
+            h_0,
+            is_down_0,
+            m_steps,
+            dt,
+            expiry: spec.expiry,
+            n_h_opt,
+            parity_eu_none,
             theta_left_m,
             theta_right_m,
+            wing_left_m,
+            wing_right_m,
         }
     }
 
-    pub(crate) fn split_quadrature(&self, v_left: &[T], v_right: &[T]) -> Vec<T> {
+    pub(crate) fn step_cf_rates(&self) -> (T, T) {
+        if self.moving {
+            (T::zero(), T::zero())
+        } else {
+            (self.r_0, self.q_0)
+        }
+    }
+
+    fn h_at(&self, step: usize) -> T {
+        if !self.moving {
+            return self.h_0.expect("barrier required");
+        }
+        let barrier = self.barrier_orig.expect("barrier required");
+        let t_m = if step == self.m_steps {
+            self.expiry
+        } else {
+            self.dt * step as f64
+        };
+        let carry = (self.rate_orig - self.div_orig) * t_m;
+        let gap = forward_log_ratio(self.spot_orig, barrier, carry);
+        if self.reflect { gap } else { -gap }
+    }
+
+    fn scale_strike_at(&self, step: usize) -> (T, T) {
+        if self.moving {
+            let t_m = if step == self.m_steps {
+                self.expiry
+            } else {
+                self.dt * step as f64
+            };
+            (
+                crate::fft::discount(self.q_0, t_m)(self.scale_0),
+                crate::fft::discount(self.r_0, t_m)(self.strike_0),
+            )
+        } else {
+            (self.scale_0, self.strike_0)
+        }
+    }
+
+    pub(crate) fn split_quadrature(
+        &self,
+        step: usize,
+        v_left: &[T],
+        wing_l: (T, T),
+        v_right: &[T],
+        wing_r: (T, T),
+    ) -> (Vec<T>, T, T) {
+        let h = self.h_at(step);
+        let h_div_dx = h / self.dx;
+        let index = self.n0 as f64 + h_div_dx.val();
+        if index < 3.0 {
+            return (self.full_quadrature(v_right), wing_r.0, wing_r.1);
+        }
+        if index > (self.k_basis - 4) as f64 {
+            return (self.full_quadrature(v_left), wing_l.0, wing_l.1);
+        }
+
+        let (n_split, delta_h_opt) = if let Some(nh) = self.n_h_opt {
+            (nh, None)
+        } else {
+            let ns = index.round() as usize;
+            let dh = h_div_dx - T::from_f64((ns as isize - self.n0 as isize) as f64);
+            let active_dh = (dh.val() != 0.0 || dh.has_nonzero_derivative_lanes()).then_some(dh);
+            (ns, active_dh)
+        };
+
         let mut theta = vec![T::zero(); self.k_basis];
-        accumulate_onesided_cubic_quadrature(&v_left[..=self.n_split], 0, self.k_basis, &mut theta);
+        accumulate_onesided_cubic_quadrature(&v_left[..=n_split], 0, self.k_basis, &mut theta);
         accumulate_onesided_cubic_quadrature(
-            &v_right[self.n_split..],
-            self.n_split,
+            &v_right[n_split..],
+            n_split,
             self.k_basis,
             &mut theta,
         );
-        if let Some(delta_h) = self.subgrid_delta_h {
-            let j_lo = self.n_split.saturating_sub(3);
-            let j_hi = (self.n_split + 3).min(self.k_basis - 1);
+
+        if let Some(delta_h) = delta_h_opt {
+            let j_lo = n_split.saturating_sub(3);
+            let j_hi = (n_split + 3).min(self.k_basis - 1);
             let (mut u_q, mut diff_w) = ([T::zero(); 5], [T::zero(); 5]);
             for q in 0..5 {
                 let u = delta_h * GL5_UNIT_NODES[q];
                 u_q[q] = u;
                 let (u1, u2, u3) = (u + T::one(), u + T::from_f64(2.0), u + T::from_f64(3.0));
-                let vl = v_left[self.n_split - 3] * (u * u1 * u2 * (-1.0 / 6.0))
-                    + v_left[self.n_split - 2] * (u * u1 * u3 * 0.5)
-                    + v_left[self.n_split - 1] * (u * u2 * u3 * (-0.5))
-                    + v_left[self.n_split] * (u1 * u2 * u3 * (1.0 / 6.0));
+                let vl = v_left[n_split - 3] * (u * u1 * u2 * (-1.0 / 6.0))
+                    + v_left[n_split - 2] * (u * u1 * u3 * 0.5)
+                    + v_left[n_split - 1] * (u * u2 * u3 * (-0.5))
+                    + v_left[n_split] * (u1 * u2 * u3 * (1.0 / 6.0));
                 let (m1, m2, m3) = (u - T::one(), u - T::from_f64(2.0), u - T::from_f64(3.0));
-                let vr = v_right[self.n_split] * (m1 * m2 * m3 * (-1.0 / 6.0))
-                    + v_right[self.n_split + 1] * (u * m2 * m3 * 0.5)
-                    + v_right[self.n_split + 2] * (u * m1 * m3 * (-0.5))
-                    + v_right[self.n_split + 3] * (u * m1 * m2 * (1.0 / 6.0));
+                let vr = v_right[n_split] * (m1 * m2 * m3 * (-1.0 / 6.0))
+                    + v_right[n_split + 1] * (u * m2 * m3 * 0.5)
+                    + v_right[n_split + 2] * (u * m1 * m3 * (-0.5))
+                    + v_right[n_split + 3] * (u * m1 * m2 * (1.0 / 6.0));
                 diff_w[q] = (vl - vr) * (delta_h * GL5_UNIT_WEIGHTS[q]);
             }
             for (j, slot) in theta.iter_mut().enumerate().take(j_hi + 1).skip(j_lo) {
-                let d = T::from_f64((j as isize - self.n_split as isize) as f64);
+                let d = T::from_f64((j as isize - n_split as isize) as f64);
                 let mut corr = T::zero();
                 for q in 0..5 {
                     corr += diff_w[q] * eval_cubic_bspline(u_q[q] - d);
@@ -1589,7 +2282,78 @@ impl<T: Real> AlignedBarrierGrid<T> {
                 *slot += corr;
             }
         }
-        theta
+
+        if self.parity_call {
+            let d_alpha = wing_l.0 - wing_r.0;
+            let d_beta = wing_l.1 - wing_r.1;
+            let da_zero = d_alpha.same_value_and_risk(&T::zero());
+            let db_zero = d_beta.same_value_and_risk(&T::zero());
+            if !(da_zero && db_zero) {
+                const SEG: [(f64, f64); 4] = [(-2.0, -1.0), (-1.0, 0.0), (0.0, 1.0), (1.0, 2.0)];
+                let log_scale_0 = self.scale_0.ln();
+                let exp_mom = cubic_bspline_exp_moment(self.dx);
+                for (j, slot) in theta
+                    .iter_mut()
+                    .enumerate()
+                    .take(self.n0 + self.cap_radius + 1)
+                    .skip(self.n0 - self.cap_radius)
+                {
+                    let pos = (j as isize - self.n0 as isize) as f64;
+                    let u_h = if let Some(nh) = self.n_h_opt {
+                        T::from_f64((nh as isize - j as isize) as f64)
+                    } else {
+                        h_div_dx - T::from_f64(pos)
+                    };
+                    if u_h.val() <= -2.0 {
+                        break;
+                    }
+                    let x_j = self.dx * pos;
+                    if u_h.val() >= 2.0 {
+                        let term_s = if da_zero {
+                            T::zero()
+                        } else {
+                            d_alpha * (log_scale_0 + x_j).exp() * exp_mom
+                        };
+                        let term_k = if db_zero {
+                            T::zero()
+                        } else {
+                            d_beta * self.strike_0
+                        };
+                        *slot += term_s - term_k;
+                    } else {
+                        let mut cell_total = T::zero();
+                        for &(sa, sb) in &SEG {
+                            if u_h.val() <= sa {
+                                break;
+                            }
+                            let a = T::from_f64(sa);
+                            let b = if u_h.val() < sb { u_h } else { T::from_f64(sb) };
+                            let span = b - a;
+                            let mut sum = T::zero();
+                            for q in 0..5 {
+                                let u = a + span * GL5_UNIT_NODES[q];
+                                let term_s = if da_zero {
+                                    T::zero()
+                                } else {
+                                    d_alpha * (log_scale_0 + x_j + u * self.dx).exp()
+                                };
+                                let term_k = if db_zero {
+                                    T::zero()
+                                } else {
+                                    d_beta * self.strike_0
+                                };
+                                sum +=
+                                    (term_s - term_k) * eval_cubic_bspline(u) * GL5_UNIT_WEIGHTS[q];
+                            }
+                            cell_total += span * sum;
+                        }
+                        *slot += cell_total;
+                    }
+                }
+            }
+        }
+
+        (theta, wing_r.0, wing_r.1)
     }
 
     pub(crate) fn full_quadrature(&self, v: &[T]) -> Vec<T> {
@@ -1598,20 +2362,147 @@ impl<T: Real> AlignedBarrierGrid<T> {
         theta
     }
 
-    pub(crate) fn apply_bermudan_exercise(
+    fn apply_bermudan_states(
         &self,
-        v: &mut [T],
-        spot: T,
-        strike: T,
-        option_type: OptionType,
+        step: usize,
+        states: &mut [Vec<T>],
+        wing: &mut (T, T),
+        up_and_out_cap: bool,
     ) {
-        for (j, slot) in v.iter_mut().enumerate() {
-            if j.abs_diff(self.n0) > self.cap_radius {
-                *slot = T::zero();
-                continue;
+        if !self.parity_call {
+            let (sc, st) = self.scale_strike_at(step);
+            let log_sc = sc.ln();
+            let log_st_val = st.val().ln();
+            let j_max_cap = if up_and_out_cap {
+                let index = self.n0 as f64 + (self.h_at(step) / self.dx).val();
+                if index < 3.0 {
+                    return;
+                }
+                if index <= (self.k_basis - 4) as f64 {
+                    (index.round() as usize + 3).min(self.k_basis - 1)
+                } else {
+                    self.k_basis - 1
+                }
+            } else {
+                self.k_basis - 1
+            };
+            for v_s in states {
+                for (j, slot) in v_s.iter_mut().enumerate() {
+                    if j.abs_diff(self.n0) > self.cap_radius {
+                        *slot = T::zero();
+                        continue;
+                    }
+                    if j > j_max_cap {
+                        continue;
+                    }
+                    let log_sj = log_sc + self.dx * ((j as isize - self.n0 as isize) as f64);
+                    if log_sj.val() <= 700.0 {
+                        let s_j = log_sj.exp();
+                        *slot = slot.max_val(crate::intrinsic_value(s_j, st, self.opt_0));
+                    } else if !self.opt_0.is_call() {
+                        let intr = if log_st_val > log_sj.val() && log_sj.val() <= 709.0 {
+                            st - log_sj.exp()
+                        } else {
+                            T::zero()
+                        };
+                        *slot = slot.max_val(intr);
+                    }
+                }
             }
-            let s_j = spot * (self.dx * ((j as isize - self.n0 as isize) as f64)).exp();
-            *slot = slot.max_val(crate::intrinsic_value(s_j, strike, option_type));
+            return;
+        }
+
+        // Parity-call Bermudan early exercise (opt_0 is Call, moving == false):
+        if wing.0.same_value_and_risk(&T::zero()) && wing.1.same_value_and_risk(&T::zero()) {
+            // Up-and-out branch with zero upper wing: cap exercise at n_split + 3 and log_sj <= 700.
+            let index = self.n0 as f64 + (self.h_at(step) / self.dx).val();
+            if index < 3.0 {
+                return;
+            }
+            let j_max_cap = if index <= (self.k_basis - 4) as f64 {
+                (index.round() as usize + 3).min(self.k_basis - 1)
+            } else {
+                self.k_basis - 1
+            };
+            let log_sc = self.scale_0.ln();
+            for v_s in states {
+                for (j, slot) in v_s.iter_mut().enumerate() {
+                    if j.abs_diff(self.n0) > self.cap_radius {
+                        *slot = T::zero();
+                        continue;
+                    }
+                    if j > j_max_cap {
+                        continue;
+                    }
+                    let log_sj = log_sc + self.dx * ((j as isize - self.n0 as isize) as f64);
+                    if log_sj.val() <= 700.0 {
+                        let s_j = log_sj.exp();
+                        *slot = slot.max_val((s_j - self.strike_0).max_val(T::zero()));
+                    }
+                }
+            }
+            return;
+        }
+
+        if wing.0.val() >= 1.0 && wing.1.val() <= 1.0 {
+            // Continuation strictly dominates Call intrinsic; skip exercise completely so
+            // active q = 0 Dual2 right-wing nodes are never corrupted.
+            return;
+        }
+
+        let log_sc = self.scale_0.ln();
+        let log_st_val = self.strike_0.val().ln();
+        if wing.0.val() < 1.0 || (wing.0.val() == 1.0 && wing.1.val() > 1.0) {
+            // Case I: intrinsic dominates as x -> +inf; reset wing to (1, 1).
+            let (old_alpha, old_beta) = *wing;
+            *wing = (T::one(), T::one());
+            let alpha_is_one = old_alpha.same_value_and_risk(&T::one());
+            let one_m_alpha = T::one() - old_alpha;
+            let one_m_beta_k = (T::one() - old_beta) * self.strike_0;
+            for v_s in states {
+                for (j, slot) in v_s.iter_mut().enumerate() {
+                    if j.abs_diff(self.n0) > self.cap_radius {
+                        *slot = T::zero();
+                        continue;
+                    }
+                    let log_sj = log_sc + self.dx * ((j as isize - self.n0 as isize) as f64);
+                    if log_sj.val() <= 700.0 {
+                        let s_j = log_sj.exp();
+                        let term_s = if alpha_is_one {
+                            T::zero()
+                        } else {
+                            one_m_alpha * s_j
+                        };
+                        *slot = (*slot - term_s + one_m_beta_k)
+                            .max_val((self.strike_0 - s_j).max_val(T::zero()));
+                    } else {
+                        *slot = if log_st_val > log_sj.val() && log_sj.val() <= 709.0 {
+                            self.strike_0 - log_sj.exp()
+                        } else {
+                            T::zero()
+                        };
+                    }
+                }
+            }
+        } else {
+            // Case II (alpha > 1 && beta > 1): keep (alpha, beta).
+            let alpha_m_one = wing.0 - T::one();
+            let beta_m_one_k = (wing.1 - T::one()) * self.strike_0;
+            for v_s in states {
+                for (j, slot) in v_s.iter_mut().enumerate() {
+                    if j.abs_diff(self.n0) > self.cap_radius {
+                        *slot = T::zero();
+                        continue;
+                    }
+                    let log_sj = log_sc + self.dx * ((j as isize - self.n0 as isize) as f64);
+                    if log_sj.val() <= 700.0 {
+                        let s_j = log_sj.exp();
+                        let intr_res = (self.strike_0 - s_j).max_val(T::zero()) - alpha_m_one * s_j
+                            + beta_m_one_k;
+                        *slot = slot.max_val(intr_res);
+                    }
+                }
+            }
         }
     }
 
@@ -1633,74 +2524,88 @@ impl<T: Real> AlignedBarrierGrid<T> {
         let m_steps = spec.monitoring_dates;
         let is_berm = spec.exercise_style == ExerciseStyle::Bermudan;
         let zero_vec = vec![T::zero(); self.k_basis];
-        match barrier_info {
-            None => {
+        let zero_wing = (T::zero(), T::zero());
+        let (df_q_dt, df_r_dt) = if self.parity_call {
+            ((-self.q_0 * self.dt).exp(), (-self.r_0 * self.dt).exp())
+        } else {
+            (T::one(), T::one())
+        };
+        let step_wing = |(a, b): (T, T)| -> (T, T) {
+            if self.parity_call {
+                (a * df_q_dt, b * df_r_dt)
+            } else {
+                zero_wing
+            }
+        };
+
+        match (self.is_down_0, barrier_info.map(|b| b.is_knock_in)) {
+            (None, _) => {
                 let (mut states, _) =
                     propagate_pair(m_steps, &vec![self.theta_left_m.clone(); m0], None)?;
+                let mut wing = step_wing(self.wing_left_m);
                 for step in (1..m_steps).rev() {
-                    let mut next = Vec::with_capacity(m0);
-                    for v_s in &mut states {
-                        if is_berm {
-                            self.apply_bermudan_exercise(
-                                v_s,
-                                spec.spot,
-                                spec.strike,
-                                spec.option_type,
-                            );
-                        }
-                        next.push(self.full_quadrature(v_s));
+                    if is_berm {
+                        self.apply_bermudan_states(step, &mut states, &mut wing, false);
                     }
+                    let next: Vec<Vec<T>> =
+                        states.iter().map(|v_s| self.full_quadrature(v_s)).collect();
                     states = propagate_pair(step, &next, None)?.0;
+                    wing = step_wing(wing);
                 }
-                Ok(states[s0][self.n0])
-            }
-            Some(ParsedBarrierInfo {
-                is_down,
-                is_knock_in: false,
-                ..
-            }) => {
-                let th_m = if *is_down {
-                    &self.theta_right_m
+                if self.parity_call {
+                    Ok(states[s0][self.n0] + wing.0 * self.scale_0 - wing.1 * self.strike_0)
                 } else {
-                    &self.theta_left_m
+                    Ok(states[s0][self.n0] + self.parity_eu_none)
+                }
+            }
+            (Some(is_down), Some(false)) => {
+                let (th_m, init_wing) = if is_down {
+                    (&self.theta_right_m, self.wing_right_m)
+                } else {
+                    (&self.theta_left_m, self.wing_left_m)
                 };
                 let (mut states, _) = propagate_pair(m_steps, &vec![th_m.clone(); m0], None)?;
+                let mut wing = step_wing(init_wing);
                 for step in (1..m_steps).rev() {
+                    if is_berm {
+                        self.apply_bermudan_states(step, &mut states, &mut wing, !is_down);
+                    }
                     let mut next = Vec::with_capacity(m0);
-                    for v_s in &mut states {
-                        if is_berm {
-                            self.apply_bermudan_exercise(
-                                v_s,
-                                spec.spot,
-                                spec.strike,
-                                spec.option_type,
-                            );
-                        }
-                        next.push(if *is_down {
-                            self.split_quadrature(&zero_vec, v_s)
+                    let mut post_wing = wing;
+                    for v_s in &states {
+                        let (th, w_a, w_b) = if is_down {
+                            self.split_quadrature(step, &zero_vec, zero_wing, v_s, wing)
                         } else {
-                            self.split_quadrature(v_s, &zero_vec)
-                        });
+                            self.split_quadrature(step, v_s, wing, &zero_vec, zero_wing)
+                        };
+                        next.push(th);
+                        post_wing = (w_a, w_b);
                     }
                     states = propagate_pair(step, &next, None)?.0;
+                    wing = step_wing(post_wing);
                 }
-                Ok(states[s0][self.n0])
+                Ok(states[s0][self.n0]
+                    + if self.parity_call {
+                        wing.0 * self.scale_0 - wing.1 * self.strike_0
+                    } else {
+                        T::zero()
+                    })
             }
-            Some(ParsedBarrierInfo {
-                is_down,
-                is_knock_in: true,
-                ..
-            }) => {
+            (Some(is_down), Some(true)) => {
                 let theta_van_m: Vec<T> = self
                     .theta_left_m
                     .iter()
                     .zip(self.theta_right_m.iter())
                     .map(|(&l, &r)| l + r)
                     .collect();
-                let th_b = if *is_down {
-                    &self.theta_left_m
+                let init_wing_van = (
+                    self.wing_left_m.0 + self.wing_right_m.0,
+                    self.wing_left_m.1 + self.wing_right_m.1,
+                );
+                let (th_b, init_wing_ki) = if is_down {
+                    (&self.theta_left_m, self.wing_left_m)
                 } else {
-                    &self.theta_right_m
+                    (&self.theta_right_m, self.wing_right_m)
                 };
                 let (mut v_ki, v_van_opt) = propagate_pair(
                     m_steps,
@@ -1708,98 +2613,48 @@ impl<T: Real> AlignedBarrierGrid<T> {
                     Some(&vec![theta_van_m; m0]),
                 )?;
                 let mut v_van = v_van_opt.expect("vanilla batch requested");
+                let mut wing_ki = step_wing(init_wing_ki);
+                let mut wing_van = step_wing(init_wing_van);
                 for step in (1..m_steps).rev() {
                     if is_berm {
-                        for v_s in &mut v_van {
-                            self.apply_bermudan_exercise(
-                                v_s,
-                                spec.spot,
-                                spec.strike,
-                                spec.option_type,
-                            );
-                        }
+                        self.apply_bermudan_states(step, &mut v_van, &mut wing_van, false);
                     }
-                    let next_ki: Vec<Vec<T>> = (0..m0)
-                        .map(|s| {
-                            if *is_down {
-                                self.split_quadrature(&v_van[s], &v_ki[s])
-                            } else {
-                                self.split_quadrature(&v_ki[s], &v_van[s])
-                            }
-                        })
-                        .collect();
+                    let mut next_ki = Vec::with_capacity(m0);
+                    let mut post_wing_ki = wing_ki;
+                    for s in 0..m0 {
+                        let (th, w_a, w_b) = if is_down {
+                            self.split_quadrature(step, &v_van[s], wing_van, &v_ki[s], wing_ki)
+                        } else {
+                            self.split_quadrature(step, &v_ki[s], wing_ki, &v_van[s], wing_van)
+                        };
+                        next_ki.push(th);
+                        post_wing_ki = (w_a, w_b);
+                    }
                     let next_van_opt = (step > 1).then(|| {
                         v_van
                             .iter()
-                            .map(|v_s| self.split_quadrature(v_s, v_s))
+                            .map(|v_s| self.full_quadrature(v_s))
                             .collect::<Vec<_>>()
                     });
                     let (ki_out, van_out) =
                         propagate_pair(step, &next_ki, next_van_opt.as_deref())?;
                     v_ki = ki_out;
+                    wing_ki = step_wing(post_wing_ki);
                     if let Some(vo) = van_out {
                         v_van = vo;
+                        wing_van = step_wing(wing_van);
                     }
                 }
-                Ok(v_ki[s0][self.n0])
+                Ok(v_ki[s0][self.n0]
+                    + if self.parity_call {
+                        wing_ki.0 * self.scale_0 - wing_ki.1 * self.strike_0
+                    } else {
+                        T::zero()
+                    })
             }
+            (Some(_), None) => unreachable!("barrier metadata consistent"),
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn integrate_forward_start_proj_payoff<T: Real>(
-    cf_samples: &[(T, T)],
-    x_min: T,
-    dx: T,
-    spot: T,
-    rate: T,
-    div_yield: T,
-    t_start: T,
-    expiry: T,
-    relative_strike: T,
-    option_type: OptionType,
-    spot_proportional: bool,
-) -> Result<ForwardStartCliquetReport<T>, TimeChangedSatoError> {
-    let k_basis = cf_samples.len() / 2;
-    let delta = expiry - t_start;
-    let expected_exp = ((rate - div_yield) * delta).exp();
-    let (betas, mass_err, _) = project_cubic_from_cf(cf_samples, x_min, dx, expected_exp)?;
-    let (neg_big, pos_big) = (T::from_f64(-8.0), T::from_f64(8.0));
-    let j_lim = if option_type.is_call() {
-        ((k_basis * 7) / 8).max(4).min(k_basis)
-    } else {
-        k_basis
-    };
-    let mut sum = T::zero();
-    for (j, &b_j) in betas.iter().enumerate().take(j_lim) {
-        sum += b_j
-            * cubic_clipped_vanilla_inner_product(
-                T::one(),
-                relative_strike,
-                x_min + dx * j as f64,
-                dx,
-                option_type,
-                neg_big,
-                pos_big,
-            );
-    }
-    let scale = if spot_proportional {
-        spot * (-div_yield * t_start).exp() * (-rate * delta).exp()
-    } else {
-        spot * (-rate * expiry).exp()
-    };
-    let price = scale * dx * sum;
-    if !price.all_lanes_finite() {
-        return Err(TimeChangedSatoError::NumericalFailure(
-            "non-finite forward-start PROJ price",
-        ));
-    }
-    Ok(ForwardStartCliquetReport {
-        price,
-        basis_size: k_basis,
-        prob_mass_error: mass_err,
-    })
 }
 
 /// Price discrete barrier and/or Bermudan options under an inhomogeneous self-decomposable
@@ -1819,32 +2674,143 @@ pub fn price_sato_bproj_barrier_bermudan<T: Real, L: LevyModel<T>>(
                 "Sato BPROJ requires strictly positive variance",
             ));
         }
-        let c1_abs = (c1_t * c1_t + T::from_f64(1e-16)).sqrt();
-        let width_t = proj_cumulant_half_width(c1_t, c2_t, c4_t)? + c1_abs;
+
+        let gaussian_vol = model.base.gaussian_diffusion_vol();
+        let gaussian_base = gaussian_vol.is_some();
+        let base_width = crate::proj::centered_projection_width(c1_t, c2_t, c4_t, 0.)?;
+
+        if spec.exercise_style == ExerciseStyle::European
+            && let Some(ref info) = barrier_info
+        {
+            let c1_abs_val = (c1_t.val() * c1_t.val() + c2_t.val() * 1e-4).sqrt();
+            let phys_alpha_val = (base_width.val() + c1_abs_val).max(c1_abs_val * 2.2);
+            let h_abs_val =
+                ql_math::scaled_math::log_ratio(info.barrier.val(), spec.spot.val()).abs();
+            let log_k_abs_val =
+                ql_math::scaled_math::log_ratio(spec.strike.val(), spec.spot.val()).abs();
+            let reachable_in_proj =
+                gaussian_base || (h_abs_val <= phys_alpha_val && log_k_abs_val <= phys_alpha_val);
+            if reachable_in_proj {
+                let occ_spec = ProjOccupationSpec {
+                    spot: spec.spot,
+                    strike: spec.strike,
+                    barrier: info.barrier,
+                    rate: spec.rate,
+                    div_yield: spec.div_yield,
+                    expiry: spec.expiry,
+                    option_type: spec.option_type,
+                    barrier_side: if info.is_down {
+                        ProjBarrierSide::Down
+                    } else {
+                        ProjBarrierSide::Up
+                    },
+                    contract_kind: OccupationContractKind::ResettingParisian {
+                        max_breach_steps: 1,
+                    },
+                    knock_in: info.is_knock_in,
+                    monitoring_dates: m_steps,
+                    grid_power: spec.grid_power,
+                    spline_order: ProjSplineOrder::Cubic,
+                };
+                if gaussian_base
+                    && model.gamma.val() == 0.5
+                    && !model.gamma.has_nonzero_derivative_lanes()
+                {
+                    let rep = price_proj_occupation(&model.base, &occ_spec)?;
+                    return Ok(BarrierBermudanReport {
+                        price: rep.price,
+                        grid_spacing: rep.diagnostics.grid_spacing,
+                        basis_size: rep.diagnostics.basis_size,
+                        max_step_mass_error: rep.diagnostics.prob_mass_error,
+                        max_step_martingale_error: rep.diagnostics.martingale_mean_error,
+                    });
+                }
+                if m_steps == 1 {
+                    let adapter = SatoSingleStepLevy {
+                        base: &model.base,
+                        scale: model.time_scale(spec.expiry),
+                        expiry: spec.expiry,
+                    };
+                    let rep = price_proj_occupation(&adapter, &occ_spec)?;
+                    return Ok(BarrierBermudanReport {
+                        price: rep.price,
+                        grid_spacing: rep.diagnostics.grid_spacing,
+                        basis_size: rep.diagnostics.basis_size,
+                        max_step_mass_error: rep.diagnostics.prob_mass_error,
+                        max_step_martingale_error: rep.diagnostics.martingale_mean_error,
+                    });
+                }
+            }
+        }
+
+        let min_step_sd = if let Some(sigma) = gaussian_vol {
+            let gamma = model.gamma.val();
+            let sd_1 = sigma.val() * dt.val().powf(gamma);
+            if m_steps == 1 {
+                sd_1
+            } else {
+                let s_end = spec.expiry.val().powf(gamma);
+                let rel_var = -(2.0 * gamma * (-1.0 / m_steps as f64).ln_1p()).exp_m1();
+                let sd_m = sigma.val() * s_end * rel_var.max(0.0).sqrt();
+                sd_1.min(sd_m)
+            }
+        } else {
+            f64::INFINITY
+        };
         let grid = AlignedBarrierGrid::build(
             spec,
+            barrier_info.as_ref(),
             k_basis,
-            width_t,
-            barrier_info.as_ref().map(|b| b.barrier),
+            c1_t,
+            c2_t,
+            base_width,
+            gaussian_base,
+            gaussian_base,
+            min_step_sd,
         );
         let n_fft = 2 * k_basis;
         let z_min = -grid.dx * (grid.n0 as f64);
         let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / grid.dx;
-        let df_dt = (-spec.rate * dt).exp();
-        let expected_exp_dt = ((spec.rate - spec.div_yield) * dt).exp();
+        let (rate_cf, div_cf) = grid.step_cf_rates();
+        let df_dt = if grid.moving {
+            T::one()
+        } else {
+            (-rate_cf * dt).exp()
+        };
+        let expected_exp_dt = if grid.moving {
+            T::one()
+        } else {
+            ((rate_cf - div_cf) * dt).exp()
+        };
+        if !z_min.all_lanes_finite()
+            || !grid.dx.all_lanes_finite()
+            || grid.dx.val() <= 0.0
+            || !df_dt.all_lanes_finite()
+            || !expected_exp_dt.all_lanes_finite()
+            || expected_exp_dt.val() <= 0.0
+        {
+            return Err(TimeChangedSatoError::NumericalFailure(
+                "unrepresentable projection grid or discount/drift factor",
+            ));
+        }
         let (mut max_mass_err, mut max_mart_err) = (T::zero(), T::zero());
 
         let build_step_symbol = |step_m: usize,
                                  max_me: &mut T,
                                  max_marte: &mut T|
          -> Result<Vec<(T, T)>, TimeChangedSatoError> {
-            let (t0, t1) = (dt * (step_m - 1) as f64, dt * step_m as f64);
+            let t0 = dt * (step_m - 1) as f64;
+            let t1 = if step_m == m_steps {
+                spec.expiry
+            } else {
+                dt * step_m as f64
+            };
             let mut cf_samples = Vec::with_capacity(n_fft);
             for ell in 0..n_fft {
                 cf_samples.push(model.increment_cf(
                     d_omega * ell as f64,
-                    spec.rate,
-                    spec.div_yield,
+                    rate_cf,
+                    div_cf,
                     t0,
                     t1,
                 )?);
@@ -1888,7 +2854,10 @@ pub fn price_sato_bproj_barrier_bermudan<T: Real, L: LevyModel<T>>(
                 Ok((out_a, out_b))
             },
         )?;
-        if !price.all_lanes_finite() {
+        if !price.all_lanes_finite()
+            || !max_mass_err.all_lanes_finite()
+            || !max_mart_err.all_lanes_finite()
+        {
             return Err(TimeChangedSatoError::NumericalFailure(
                 "non-finite Sato BPROJ option price",
             ));
@@ -1949,7 +2918,7 @@ pub fn price_sato_aproj_arithmetic_asian<T: Real, L: LevyModel<T>>(
                 "Sato APROJ requires strictly positive variance",
             ));
         }
-        let alpha = proj_cumulant_half_width(c1_t, c2_t, c4_t)?.max_val(T::from_f64(0.6));
+        let alpha = crate::proj::centered_projection_width(c1_t, c2_t, c4_t, 0.6)?;
         let dx = (alpha * 2.0) / k_basis as f64;
         let half_span = dx * (k_basis as f64 * 0.5);
         let n_fft = 2 * k_basis;
@@ -2012,75 +2981,22 @@ pub fn price_sato_aproj_arithmetic_asian<T: Real, L: LevyModel<T>>(
             x_min = next_x_min;
         }
 
-        let (mut mass_sum, mut exp_sum) = (T::zero(), T::zero());
-        for (j, &b_j) in betas.iter().enumerate() {
-            let z_j = x_min + dx * j as f64;
-            mass_sum += b_j;
-            if z_j.val() <= 680.0 {
-                exp_sum += b_j * z_j.exp();
-            }
-        }
-        let mut exact_e_sum = T::zero();
-        for m in 1..=m_dates {
-            exact_e_sum += ((spec.rate - spec.div_yield) * dt * m as f64).exp();
-        }
-        let df_r = (-spec.rate * spec.expiry).exp();
-        let (spot_scale, strike_eff) = if spec.include_spot_in_average {
-            let s_part = spec.spot / (m_dates + 1) as f64;
-            (s_part, spec.strike - s_part)
-        } else {
-            (spec.spot / m_dates as f64, spec.strike)
-        };
-        let price = if strike_eff.val() <= 0.0 {
-            if spec.option_type.is_call() {
-                let e_exp_z = dx * cubic_bspline_exp_moment(dx) * exp_sum;
-                df_r * (spot_scale * e_exp_z - strike_eff * (dx * mass_sum))
-            } else {
-                T::zero()
-            }
-        } else {
-            let (neg_big, pos_big) = (T::from_f64(-8.0), T::from_f64(8.0));
-            let j_lim = if spec.option_type.is_call() {
-                ((k_basis * 7) / 8).max(4).min(k_basis)
-            } else {
-                k_basis
-            };
-            let mut sum = T::zero();
-            for (j, &b_j) in betas.iter().enumerate().take(j_lim) {
-                sum += b_j
-                    * cubic_clipped_vanilla_inner_product(
-                        spot_scale,
-                        strike_eff,
-                        x_min + dx * j as f64,
-                        dx,
-                        spec.option_type,
-                        neg_big,
-                        pos_big,
-                    );
-            }
-            df_r * dx * sum
-        };
-        if !price.all_lanes_finite() {
-            return Err(TimeChangedSatoError::NumericalFailure(
-                "non-finite Sato APROJ option price",
-            ));
-        }
-        Ok(ProjAsianReport {
-            price,
-            diagnostics: ProjConservationDiagnostics {
-                prob_mass_error: (dx * mass_sum - T::one()).abs(),
-                martingale_mean_error: (dx * cubic_bspline_exp_moment(dx) * exp_sum / exact_e_sum
-                    - T::one())
-                .abs(),
-                grid_spacing: dx,
-                basis_size: k_basis,
-            },
-        })
+        crate::proj::finish_arithmetic_projection(
+            &betas,
+            x_min,
+            dx,
+            spec,
+            None,
+            model.base.gaussian_diffusion_vol().is_some(),
+        )
+        .map_err(Into::into)
     })
 }
 
 /// Price a forward-start or multi-period locally/globally capped-floored cliquet option under
 /// an inhomogeneous self-decomposable [`SatoProcess`] in $O(M K \log K)$.
+/// Prices single-reset and globally unconstrained payoffs from the
+/// individual increments. Pure diffusions use exact Black values there.
 pub fn price_sato_forward_start_cliquet<T: Real, L: LevyModel<T>>(
     model: &SatoProcess<T, L>,
     spec: &ForwardStartCliquetSpec<T>,
@@ -2088,129 +3004,14 @@ pub fn price_sato_forward_start_cliquet<T: Real, L: LevyModel<T>>(
     ql_ad::TapeScope::rollback_on_err(|| {
         let k_basis = validate_fwd_cliquet_spec(spec)?;
         model.validate_at_expiry(spec.expiry)?;
-        let n_fft = 2 * k_basis;
-
-        match spec.kind {
-            ForwardStartCliquetKind::ForwardStart {
-                t_start,
-                relative_strike,
-                option_type,
-                spot_proportional,
-            } => {
-                let (c1, c2, _, c4) =
-                    model.increment_cumulants(spec.rate, spec.div_yield, t_start, spec.expiry)?;
-                if c2.val() <= 1e-18 {
-                    return Err(TimeChangedSatoError::InvalidModel(
-                        "forward-start requires strictly positive forward-period variance",
-                    ));
-                }
-                let alpha = proj_cumulant_half_width(c1, c2, c4)?
-                    .max_val(T::from_f64(2.2 * relative_strike.ln().val().abs()))
-                    .max_val(T::from_f64(0.6));
-                let dx = (alpha * 2.0) / k_basis as f64;
-                let x_min = c1 - dx * (k_basis as f64 * 0.5);
-                let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / dx;
-                let mut cf_samples = Vec::with_capacity(n_fft);
-                for ell in 0..n_fft {
-                    cf_samples.push(model.increment_cf(
-                        d_omega * ell as f64,
-                        spec.rate,
-                        spec.div_yield,
-                        t_start,
-                        spec.expiry,
-                    )?);
-                }
-                integrate_forward_start_proj_payoff(
-                    &cf_samples,
-                    x_min,
-                    dx,
-                    spec.spot,
-                    spec.rate,
-                    spec.div_yield,
-                    t_start,
-                    spec.expiry,
-                    relative_strike,
-                    option_type,
-                    spot_proportional,
-                )
-            }
-            ForwardStartCliquetKind::Cliquet {
-                reset_dates,
-                local_floor,
-                local_cap,
-                global_floor,
-                global_cap,
-                notional,
-            } => {
-                let dt = spec.expiry / reset_dates as f64;
-                let span_sum = (local_cap - local_floor) * reset_dates as f64;
-                let pad = span_sum * 0.35 + T::from_f64(0.15);
-                let s_min = local_floor * reset_dates as f64 - pad;
-                let ds = (local_cap * reset_dates as f64 + pad - s_min) / k_basis as f64;
-                let ds_period = ds * n_fft as f64;
-                let d_xi = T::from_f64(std::f64::consts::TAU / n_fft as f64) / ds;
-
-                let mut cf_total = vec![(T::one(), T::zero()); n_fft];
-                let expected_exp_dt = ((spec.rate - spec.div_yield) * dt).exp();
-                let x_lim = local_floor
-                    .ln_1p()
-                    .val()
-                    .abs()
-                    .max(local_cap.ln_1p().val().abs());
-                for m in 1..=reset_dates {
-                    let (t0, t1) = (dt * (m - 1) as f64, dt * m as f64);
-                    let (c1, c2, _, c4) =
-                        model.increment_cumulants(spec.rate, spec.div_yield, t0, t1)?;
-                    if c2.val() <= 1e-18 {
-                        return Err(TimeChangedSatoError::InvalidModel(
-                            "Sato cliquet requires positive step variance",
-                        ));
-                    }
-                    let alpha = proj_cumulant_half_width(c1, c2, c4)?
-                        .max_val(T::from_f64(2.2 * x_lim))
-                        .max_val(T::from_f64(0.4));
-                    let dx = (alpha * 2.0) / k_basis as f64;
-                    let x_min = c1 - dx * (k_basis as f64 * 0.5);
-                    let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / dx;
-                    let mut cf_r = Vec::with_capacity(n_fft);
-                    for ell in 0..n_fft {
-                        cf_r.push(model.increment_cf(
-                            d_omega * ell as f64,
-                            spec.rate,
-                            spec.div_yield,
-                            t0,
-                            t1,
-                        )?);
-                    }
-                    let (betas, _, _) = project_cubic_from_cf(&cf_r, x_min, dx, expected_exp_dt)?;
-                    let cf_y = clipped_return_cf_from_betas(
-                        &betas,
-                        x_min,
-                        dx,
-                        local_floor,
-                        local_cap,
-                        d_xi,
-                        n_fft,
-                        ds_period,
-                    );
-                    for (tot, &(yr, yi)) in cf_total.iter_mut().zip(cf_y.iter()) {
-                        *tot = (tot.0 * yr - tot.1 * yi, tot.0 * yi + tot.1 * yr);
-                    }
-                }
-                let (price, mass_err) = integrate_cliquet_sum_cf(
-                    &cf_total,
-                    s_min,
-                    ds,
-                    global_floor,
-                    global_cap,
-                    notional * (-spec.rate * spec.expiry).exp(),
-                )?;
-                Ok(ForwardStartCliquetReport {
-                    price,
-                    basis_size: k_basis,
-                    prob_mass_error: mass_err,
-                })
-            }
-        }
+        let gaussian = model.base.gaussian_diffusion_vol().is_some();
+        super::forward::price_returns(
+            spec,
+            k_basis,
+            gaussian,
+            gaussian,
+            |a, b, _| model.increment_cumulants(spec.rate, spec.div_yield, a, b),
+            |a, b, _| move |u| model.increment_cf(u, spec.rate, spec.div_yield, a, b),
+        )
     })
 }

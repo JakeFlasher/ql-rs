@@ -183,7 +183,7 @@ pub struct EquityIndexMarket<'a, T: Real = f64> {
 }
 
 #[inline]
-fn relative_df<T: Real>(
+fn log_growth<T: Real>(
     curve: &dyn YieldTermStructure<T>,
     clock: &DayCounter,
     from: Date,
@@ -194,10 +194,10 @@ fn relative_df<T: Real>(
         return Err(DatedEquityTrsError::InvalidTerms);
     }
     if from == to {
-        return Ok(T::one());
+        return Ok(T::zero());
     }
-    let t0 = clock.year_fraction(ref_date, from, None, None);
-    let t1 = clock.year_fraction(ref_date, to, None, None);
+    let t0 = ql_curves::curve_time(clock, ref_date, from);
+    let t1 = ql_curves::curve_time(clock, ref_date, to);
     if !t0.is_finite() || !t1.is_finite() || t0 < 0.0 || t1 < t0 {
         return Err(DatedEquityTrsError::InvalidTerms);
     }
@@ -214,9 +214,10 @@ fn relative_df<T: Real>(
     if !d0.all_lanes_finite() || !d1.all_lanes_finite() || d0.val() <= 0.0 || d1.val() <= 0.0 {
         return Err(DatedEquityTrsError::InvalidValue);
     }
-    let ratio = d1 / d0;
-    (ratio.all_lanes_finite() && ratio.val() > 0.0)
-        .then_some(ratio)
+    let growth = ql_curves::log_discount_ratio(curve, t0, d0, t1, d1);
+    growth
+        .all_lanes_finite()
+        .then_some(growth)
         .ok_or(DatedEquityTrsError::InvalidValue)
 }
 
@@ -269,7 +270,10 @@ impl DatedEquityIndex {
             return Err(DatedEquityTrsError::InvalidTerms);
         }
         let spot = self.resolve_spot(market)?;
-        self.project_forward_from(spot, market.as_of, fixing_date, market, 0.0)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.project_forward_from(spot, market.as_of, fixing_date, market, 0.0)
+                .map(|p| p.0)
+        })
     }
 
     fn project_forward_from<T: Real>(
@@ -279,64 +283,45 @@ impl DatedEquityIndex {
         fixing_date: Date,
         market: &EquityIndexMarket<'_, T>,
         dividend_pass_through: f64,
-    ) -> Result<T, DatedEquityTrsError> {
-        if fixing_date == start_date {
-            return Ok(start_level);
+    ) -> Result<(T, T), DatedEquityTrsError> {
+        if fixing_date == start_date || self.return_type == EquityReturnType::ExcessReturn {
+            return Ok((start_level, T::zero()));
         }
-        match self.return_type {
-            EquityReturnType::ExcessReturn => Ok(start_level),
-            EquityReturnType::TotalReturn => {
-                let (r_curve, r_dc) = market
-                    .interest
-                    .ok_or(DatedEquityTrsError::MissingInterestCurve)?;
-                let p_r = relative_df(r_curve, r_dc, start_date, fixing_date)?;
-                let fwd = start_level / p_r;
-                (fwd.all_lanes_finite() && fwd.val() > 0.0)
-                    .then_some(fwd)
-                    .ok_or(DatedEquityTrsError::InvalidValue)
+        let (r_curve, r_dc) = market
+            .interest
+            .ok_or(DatedEquityTrsError::MissingInterestCurve)?;
+        let deduction = if self.return_type == EquityReturnType::Price {
+            1. - dividend_pass_through
+        } else {
+            0.
+        };
+        let carry = |from: Date| -> Result<T, DatedEquityTrsError> {
+            let r = log_growth(r_curve, r_dc, from, fixing_date)?;
+            if deduction != 0.
+                && let Some((q_curve, q_dc)) = market.dividend
+            {
+                return Ok(r - log_growth(q_curve, q_dc, from, fixing_date)? * deduction);
             }
-            EquityReturnType::Price => {
-                let (r_curve, r_dc) = market
-                    .interest
-                    .ok_or(DatedEquityTrsError::MissingInterestCurve)?;
-                let p_r = relative_df(r_curve, r_dc, start_date, fixing_date)?;
-                let deduction = 1.0 - dividend_pass_through;
-                let div_df = |from: Date, to: Date| -> Result<T, DatedEquityTrsError> {
-                    let Some((q_curve, q_dc)) = market.dividend else {
-                        return Ok(T::one());
-                    };
-                    if deduction == 0.0 || from == to {
-                        return Ok(T::one());
-                    }
-                    let raw = relative_df(q_curve, q_dc, from, to)?;
-                    if deduction == 1.0 {
-                        Ok(raw)
-                    } else {
-                        let out = (raw.ln() * deduction).exp();
-                        (out.all_lanes_finite() && out.val() > 0.0)
-                            .then_some(out)
-                            .ok_or(DatedEquityTrsError::InvalidValue)
-                    }
-                };
-
-                let mut fwd = start_level * div_df(start_date, fixing_date)? / p_r;
-                if deduction != 0.0 {
-                    for &(ex_date, div_cash) in market.discrete_dividends {
-                        if ex_date > start_date
-                            && ex_date <= fixing_date
-                            && (div_cash.val() > 0.0 || div_cash.has_nonzero_derivative_lanes())
-                        {
-                            let p_r_div = relative_df(r_curve, r_dc, ex_date, fixing_date)?;
-                            let p_q_div = div_df(ex_date, fixing_date)?;
-                            fwd -= (div_cash * deduction) * (p_q_div / p_r_div);
-                        }
-                    }
+            Ok(r)
+        };
+        let growth = carry(start_date)?;
+        let mut cash = T::zero();
+        if deduction != 0. {
+            for &(ex, div) in market.discrete_dividends {
+                if ex > start_date
+                    && ex <= fixing_date
+                    && (div.val() > 0. || div.has_nonzero_derivative_lanes())
+                {
+                    cash += div * deduction * carry(ex)?.exp();
                 }
-                (fwd.all_lanes_finite() && fwd.val() > 0.0)
-                    .then_some(fwd)
-                    .ok_or(DatedEquityTrsError::InvalidValue)
             }
         }
+        // Keep the index move even if both reported levels round to the same value.
+        let level = start_level * growth.exp() - cash;
+        let change = start_level * growth.exp_m1() - cash;
+        (level.all_lanes_finite() && level.val() > 0.)
+            .then_some((level, change))
+            .ok_or(DatedEquityTrsError::InvalidValue)
     }
 
     /// Resolve a historical or forecasted index fixing (`QuantLib::EquityIndex::fixing`).
@@ -345,14 +330,14 @@ impl DatedEquityIndex {
         fixing_date: Date,
         market: &EquityIndexMarket<'_, T>,
     ) -> Result<T, DatedEquityTrsError> {
-        self.validate_market(market)?;
-        if !self.is_valid_fixing_date(fixing_date) {
-            return Err(DatedEquityTrsError::InvalidFixingDate(fixing_date));
-        }
         if fixing_date > market.as_of
             || (fixing_date == market.as_of && market.forecast_todays_fixing)
         {
             return self.forecast_fixing(fixing_date, market);
+        }
+        self.validate_market(market)?;
+        if !self.is_valid_fixing_date(fixing_date) {
+            return Err(DatedEquityTrsError::InvalidFixingDate(fixing_date));
         }
         if let Some(h) = market.history.get(fixing_date) {
             return Ok(T::from_f64(h));
@@ -445,60 +430,61 @@ impl DatedEquityCashFlow {
         &self,
         market: &EquityIndexMarket<'_, T>,
     ) -> Result<T, DatedEquityTrsError> {
-        let i0 = self.index.fixing(self.base_date, market)?;
-        if i0.val() <= 0.0 {
-            return Err(DatedEquityTrsError::InvalidValue);
-        }
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let i0 = self.index.fixing(self.base_date, market)?;
+            if i0.val() <= 0.0 {
+                return Err(DatedEquityTrsError::InvalidValue);
+            }
 
-        let i1_effective = if self.index.return_type() == EquityReturnType::Price
-            && self.dividend_pass_through != 0.0
-            && self.fixing_date > self.base_date
-        {
-            let mut terminal = if self.fixing_date > market.as_of
-                || (self.fixing_date == market.as_of && market.forecast_todays_fixing)
-            {
-                let (start_date, start_level) = if self.base_date > market.as_of {
+            let price_return = self.index.return_type() == EquityReturnType::Price;
+            let share = if price_return {
+                self.dividend_pass_through
+            } else {
+                0.
+            };
+            let projected = self.fixing_date > market.as_of
+                || (self.fixing_date == market.as_of && market.forecast_todays_fixing);
+            let mut amount = if projected {
+                let (start, level) = if self.base_date > market.as_of {
                     (self.base_date, i0)
                 } else {
                     (market.as_of, self.index.resolve_spot(market)?)
                 };
-                self.index.project_forward_from(
-                    start_level,
-                    start_date,
+                let (end, change) = self.index.project_forward_from(
+                    level,
+                    start,
                     self.fixing_date,
                     market,
-                    self.dividend_pass_through,
-                )?
+                    share,
+                )?;
+                if self.growth_only {
+                    if change.val().abs() < 0.5 * level.val().abs() {
+                        (level - i0) + change
+                    } else {
+                        end - i0
+                    }
+                } else {
+                    end
+                }
             } else {
-                self.index.fixing(self.fixing_date, market)?
+                let end = self.index.fixing(self.fixing_date, market)?;
+                if self.growth_only { end - i0 } else { end }
             };
-
-            // Realized discrete cash dividends on `(base_date, min(fixing_date, as_of)]`.
-            let hist_cutoff = self.fixing_date.min(market.as_of);
-            if self.base_date < hist_cutoff {
-                for &(ex_date, div_cash) in market.discrete_dividends {
-                    if ex_date > self.base_date
-                        && ex_date <= hist_cutoff
-                        && (div_cash.val() > 0.0 || div_cash.has_nonzero_derivative_lanes())
-                    {
-                        terminal += div_cash * self.dividend_pass_through;
+            // Realized cash is added after the level difference. A dividend
+            // on the base date is already detached.
+            if share != 0. {
+                let cutoff = self.fixing_date.min(market.as_of);
+                for &(ex, div) in market.discrete_dividends {
+                    if ex > self.base_date && ex <= cutoff {
+                        amount += div * share;
                     }
                 }
             }
-            terminal
-        } else {
-            self.index.fixing(self.fixing_date, market)?
-        };
-
-        let unit = if self.growth_only {
-            i1_effective / i0 - 1.0
-        } else {
-            i1_effective / i0
-        };
-        let cash = unit * self.notional;
-        cash.all_lanes_finite()
-            .then_some(cash)
-            .ok_or(DatedEquityTrsError::InvalidValue)
+            let cash = ql_math::scaled_math::mul_ratio(T::from_f64(self.notional), amount, i0);
+            cash.all_lanes_finite()
+                .then_some(cash)
+                .ok_or(DatedEquityTrsError::InvalidValue)
+        })
     }
 }
 
@@ -577,106 +563,59 @@ impl DatedEquityTotalReturnSwap {
         {
             return Err(DatedEquityTrsError::InvalidTerms);
         }
-        let lag = i32::try_from(terms.payment.lag_business_days)
-            .map_err(|_| DatedEquityTrsError::InvalidTerms)?;
-        let eom = funding_schedule.end_of_month;
-        let pay_date_for = |end: Date| -> Result<Date, DatedEquityTrsError> {
-            Ok(terms.payment.calendar.try_advance(
-                end,
-                Period::Days(lag),
-                terms.payment.convention,
-                eom,
-            )?)
-        };
-
-        let mut latest = *sched_dates.last().unwrap();
-        let mut equity_leg = Vec::new();
-        match terms.equity_payment_frequency {
-            Frequency::Once => {
-                let start = sched_dates[0];
-                let end = *sched_dates.last().unwrap();
-                let pay = pay_date_for(end)?;
-                latest = latest.max(pay);
-                equity_leg.push(DatedEquityCashFlow::try_new(
-                    Arc::clone(&terms.equity_index),
-                    terms.notional,
-                    start,
-                    end,
-                    pay,
-                    true,
-                    terms.dividend_pass_through,
-                )?);
-            }
-            Frequency::NoFrequency => {
-                return Err(DatedEquityTrsError::InvalidTerms);
-            }
+        let endpoints = [sched_dates[0], sched_dates[sched_dates.len() - 1]];
+        let recurring;
+        let equity_dates: &[Date] = match terms.equity_payment_frequency {
+            Frequency::Once => &endpoints,
+            Frequency::NoFrequency => return Err(DatedEquityTrsError::InvalidTerms),
             freq => {
-                let tenor = Period::from(freq);
-                let eq_sched = ScheduleBuilder::new(
-                    sched_dates[0],
-                    *sched_dates.last().unwrap(),
-                    tenor,
-                    Arc::clone(&funding_schedule.calendar),
+                recurring = ScheduleBuilder::new(
+                    endpoints[0],
+                    endpoints[1],
+                    freq.into(),
+                    funding_schedule.calendar.clone(),
                 )
                 .convention(funding_schedule.convention)
-                .termination_convention(funding_schedule.convention)
+                // The funding schedule has already resolved its termination convention.
+                .termination_convention(BusinessDayConvention::Unadjusted)
                 .rule(terms.equity_schedule_rule)
-                .end_of_month(eom)
+                .end_of_month(funding_schedule.end_of_month)
                 .try_build()?;
-                let eq_dates = eq_sched.dates();
-                if eq_dates.windows(2).any(|w| w[0] >= w[1]) {
-                    return Err(DatedEquityTrsError::InvalidTerms);
-                }
-                equity_leg.reserve(eq_dates.len() - 1);
-                for w in eq_dates.windows(2) {
-                    let pay = pay_date_for(w[1])?;
-                    latest = latest.max(pay);
-                    equity_leg.push(DatedEquityCashFlow::try_new(
-                        Arc::clone(&terms.equity_index),
-                        terms.notional,
-                        w[0],
-                        w[1],
-                        pay,
-                        true,
-                        terms.dividend_pass_through,
-                    )?);
-                }
+                recurring.dates()
             }
+        };
+        let mut latest = endpoints[1];
+        let mut equity_leg = Vec::with_capacity(equity_dates.len() - 1);
+        for w in equity_dates.windows(2) {
+            let pay = terms.payment.pay(w[1])?;
+            latest = latest.max(pay);
+            equity_leg.push(DatedEquityCashFlow::try_new(
+                terms.equity_index.clone(),
+                terms.notional,
+                w[0],
+                w[1],
+                pay,
+                true,
+                terms.dividend_pass_through,
+            )?);
         }
 
-        let refs = funding_schedule
-            .floating_coupon_reference_periods(terms.funding_tenor, terms.payment.convention)?;
-        let is_on = terms.funding_index.is_overnight();
-        let mut funding_leg = Vec::with_capacity(refs.len());
-        for (w, rr) in sched_dates.windows(2).zip(refs) {
-            let pay = terms.payment.pay(w[1])?;
-            if is_on {
-                let c = OvernightCoupon::resolve_with_periods(
-                    Arc::clone(&terms.funding_index),
-                    w[0],
-                    w[1],
-                    pay,
-                    terms.funding_clock.clone(),
+        let daily_funding_spread =
+            terms.funding_index.is_overnight() && terms.overnight_convention.daily_spread;
+        let (funding_leg, funding_latest) =
+            crate::dated_swap_helper::resolve_funding_leg::<_, DatedEquityTrsError>(
+                funding_schedule,
+                terms.funding_tenor,
+                terms.funding_index,
+                &terms.funding_clock,
+                terms.payment,
+                (terms.ibor_convention, EquityTrsFundingCoupon::Ibor),
+                (
                     terms.overnight_convention,
-                    Some(rr),
-                    None,
-                )?;
-                latest = latest.max(pay).max(c.latest_observation_maturity());
-                funding_leg.push(EquityTrsFundingCoupon::Overnight(c));
-            } else {
-                let c = IborCoupon::resolve(
-                    Arc::clone(&terms.funding_index),
-                    w[0],
-                    w[1],
-                    pay,
-                    terms.funding_clock.clone(),
-                    Some(rr),
-                    terms.ibor_convention,
-                )?;
-                latest = latest.max(pay).max(c.fixing_end_date());
-                funding_leg.push(EquityTrsFundingCoupon::Ibor(c));
-            }
-        }
+                    EquityTrsFundingCoupon::Overnight,
+                ),
+            )?;
+        latest = latest.max(funding_latest);
 
         Ok(Self {
             side: terms.side,
@@ -684,7 +623,7 @@ impl DatedEquityTotalReturnSwap {
             equity_payment_frequency: terms.equity_payment_frequency,
             equity_leg,
             funding_leg,
-            daily_funding_spread: is_on && terms.overnight_convention.daily_spread,
+            daily_funding_spread,
             latest,
         })
     }
@@ -719,164 +658,98 @@ impl DatedEquityTotalReturnSwap {
         gearing: T,
         margin: T,
     ) -> Result<DatedEquityTrsValue<T>, DatedEquityTrsError> {
-        if !dates.valid(equity_market.as_of, discount.reference_date())
-            || !dates.valid(funding_market.as_of, discount.reference_date())
+        if equity_market.as_of != funding_market.as_of
+            || !dates.valid(equity_market.as_of, discount.reference_date())
             || !gearing.all_lanes_finite()
             || !margin.all_lanes_finite()
         {
             return Err(DatedEquityTrsError::InvalidTerms);
         }
-        let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
 
-        let mut equity_cash = T::zero();
-        for cf in &self.equity_leg {
-            if dates.entitled(cf.payment_date()) {
-                let df = disc.at(cf.payment_date())?;
-                equity_cash += cf.amount(equity_market)? * df;
+            let mut equity_cash = T::zero();
+            for cf in &self.equity_leg {
+                if dates.entitled(cf.payment_date()) {
+                    let df = disc.at(cf.payment_date())?;
+                    equity_cash += cf.amount(equity_market)? * df;
+                }
             }
-        }
 
-        let mut funding_annuity = T::zero();
-        let mut funding_without_margin = T::zero();
-        let mut funding_cash = T::zero();
-        for c in &self.funding_leg {
-            if dates.entitled(c.payment_date()) {
-                let df = disc.at(c.payment_date())?;
-                let pv01 = df * c.accrual_fraction() * self.notional;
-                funding_annuity += pv01;
-                match c {
-                    EquityTrsFundingCoupon::Ibor(ic) => {
-                        if gearing.val() != 0.0 || gearing.has_nonzero_derivative_lanes() {
+            let mut daily_periods = Vec::new();
+            let passive_zero = gearing.val() == 0. && !gearing.has_nonzero_derivative_lanes();
+            let mut funding_annuity = T::zero();
+            let mut funding_without_margin = T::zero();
+            let mut funding_cash = T::zero();
+            for c in &self.funding_leg {
+                if dates.entitled(c.payment_date()) {
+                    let df = disc.at(c.payment_date())?;
+                    let pv01 = df * c.accrual_fraction() * self.notional;
+                    funding_annuity += pv01;
+                    if passive_zero {
+                        if !self.daily_funding_spread {
+                            funding_cash += margin * pv01;
+                        }
+                        continue;
+                    }
+                    match c {
+                        EquityTrsFundingCoupon::Ibor(ic) => {
                             let (_, adj) = ic.fixings(funding_market, || None)?;
                             let base = (gearing * adj) * pv01;
                             funding_without_margin += base;
                             funding_cash += base + margin * pv01;
-                        } else {
-                            funding_cash += margin * pv01;
                         }
-                    }
-                    EquityTrsFundingCoupon::Overnight(oc) => {
-                        let val = oc.value(funding_market, self.notional, gearing, margin)?;
-                        funding_cash += val.amount * df;
-                        if !self.daily_funding_spread {
-                            funding_without_margin += (gearing * val.effective_index_rate) * pv01;
+                        EquityTrsFundingCoupon::Overnight(oc) => {
+                            let val = oc.value(funding_market, self.notional, gearing, margin)?;
+                            funding_cash += val.amount * df;
+                            if !self.daily_funding_spread {
+                                funding_without_margin +=
+                                    (gearing * val.effective_index_rate) * pv01;
+                            } else if gearing.val() != 0. {
+                                daily_periods.push((df, oc.daily_spread_accrual(funding_market)?));
+                            }
                         }
                     }
                 }
             }
-        }
 
-        // In QuantLib::EquityTotalReturnSwap, Payer pays equity (-1) and receives funding (+1).
-        let sign = if self.side == SwapType::Payer {
-            1.0
-        } else {
-            -1.0
-        };
-        let equity_leg_npv = equity_cash * (-sign);
-        let funding_leg_npv = funding_cash * sign;
-        let npv = (funding_cash - equity_cash) * sign;
+            // In QuantLib::EquityTotalReturnSwap, Payer pays equity (-1) and receives funding (+1).
+            let sign = if self.side == SwapType::Payer {
+                1.0
+            } else {
+                -1.0
+            };
+            let equity_leg_npv = equity_cash * (-sign);
+            let funding_leg_npv = funding_cash * sign;
+            let npv = (funding_cash - equity_cash) * sign;
 
-        let fair_margin = if !self.daily_funding_spread && funding_annuity.val() > 0.0 {
-            Some((equity_cash - funding_without_margin) / funding_annuity)
-        } else if self.daily_funding_spread && funding_annuity.val() > 0.0 && gearing.val() != 0.0 {
-            // Solve nonlinear daily-compounded overnight margin if requested.
-            match self.solve_daily_fair_margin(equity_cash, funding_market, &disc, dates, gearing) {
-                Ok(m) => Some(m),
-                Err(DatedEquityTrsError::NoFairMargin) => None,
-                Err(e) => return Err(e),
-            }
-        } else {
-            None
-        };
-
-        if ![npv, equity_leg_npv, funding_leg_npv, funding_annuity]
-            .iter()
-            .all(|v| v.all_lanes_finite())
-            || fair_margin.is_some_and(|v| !v.all_lanes_finite())
-        {
-            return Err(DatedEquityTrsError::InvalidValue);
-        }
-
-        Ok(DatedEquityTrsValue {
-            npv,
-            equity_leg_npv,
-            funding_leg_npv,
-            funding_annuity,
-            fair_margin,
-        })
-    }
-
-    fn solve_daily_fair_margin<
-        T: Real,
-        FF: YieldTermStructure<T> + ?Sized,
-        D: YieldTermStructure<T> + ?Sized,
-    >(
-        &self,
-        equity_cash: T,
-        funding_market: &IndexMarket<'_, FF>,
-        disc: &CashflowDiscount<'_, T, D>,
-        dates: SwapValuationDates,
-        gearing: T,
-    ) -> Result<T, DatedEquityTrsError> {
-        let eval_cash = |m: T| -> Result<T, DatedEquityTrsError> {
-            let mut sum = T::zero();
-            for c in &self.funding_leg {
-                if dates.entitled(c.payment_date())
-                    && let EquityTrsFundingCoupon::Overnight(oc) = c
-                {
-                    let df = disc.at(c.payment_date())?;
-                    let val = oc.value(funding_market, self.notional, gearing, m)?;
-                    sum += val.amount * df;
-                }
-            }
-            Ok(sum)
-        };
-        let target_0 = equity_cash.val();
-        let (a, b) =
-            ql_ad::TapeScope::rollback_on_err(|| -> Result<(f64, f64), DatedEquityTrsError> {
-                let scalar_res = |m_f64: f64| -> Result<f64, DatedEquityTrsError> {
-                    let v = ql_ad::TapeScope::probe(|| {
-                        eval_cash(T::from_f64(m_f64)).map(|cash| cash.val() - target_0)
-                    })?;
-                    v.is_finite()
-                        .then_some(v)
-                        .ok_or(DatedEquityTrsError::InvalidValue)
-                };
-                let at_zero = scalar_res(0.0)?;
-                if at_zero == 0.0 {
-                    let mut h = 1e-4_f64;
-                    for _ in 0..64 {
-                        if let (Ok(rm), Ok(rp)) = (scalar_res(-h), scalar_res(h))
-                            && (rm == 0.0
-                                || rp == 0.0
-                                || rm.is_sign_positive() != rp.is_sign_positive())
-                        {
-                            return Ok((-h, h));
-                        }
-                        h *= 0.5;
-                    }
-                    return Err(DatedEquityTrsError::NoFairMargin);
-                }
-                crate::dated_swap_helper::bracket_monotone_spread(
-                    at_zero,
-                    -at_zero.signum() * gearing.val().signum(),
-                    |s| Ok::<_, DatedEquityTrsError>(scalar_res(s).ok()),
+            let fair_margin = if !self.daily_funding_spread && funding_annuity.val() > 0.0 {
+                Some((equity_cash - funding_without_margin) / funding_annuity)
+            } else if !daily_periods.is_empty() && funding_annuity.val() > 0. {
+                crate::implied_daily_spread(
+                    &daily_periods,
+                    equity_cash / (gearing * self.notional),
                 )?
-                .map(crate::dated_swap_helper::MonotoneBracket::bounds)
-                .ok_or(DatedEquityTrsError::NoFairMargin)
-            })?;
-        ql_math::brent_solve_ad(
-            |m| {
-                eval_cash(m)
-                    .map(|v| v - equity_cash)
-                    .unwrap_or_else(|_| T::from_f64(f64::NAN))
-            },
-            a,
-            b,
-            1e-13,
-            160,
-        )
-        .map_err(|_| DatedEquityTrsError::NoFairMargin)
+            } else {
+                None
+            };
+
+            if ![npv, equity_leg_npv, funding_leg_npv, funding_annuity]
+                .iter()
+                .all(|v| v.all_lanes_finite())
+                || fair_margin.is_some_and(|v| !v.all_lanes_finite())
+            {
+                return Err(DatedEquityTrsError::InvalidValue);
+            }
+
+            Ok(DatedEquityTrsValue {
+                npv,
+                equity_leg_npv,
+                funding_leg_npv,
+                funding_annuity,
+                fair_margin,
+            })
+        })
     }
 }
 
@@ -1238,7 +1111,7 @@ impl DatedPerpetualFutures {
         Ok(self
             .price_position(
                 BondForwardSide::Long,
-                1.0,
+                0.0,
                 T::one(),
                 spot,
                 domestic_discount,
@@ -1317,18 +1190,25 @@ impl DatedPerpetualFutures {
                 BondForwardSide::Long => 1.0,
                 BondForwardSide::Short => -1.0,
             };
-            let (fair_price, unit_npv) = match self.payoff_type {
-                PerpetualPayoffType::Linear => {
-                    let fair = spot * factor;
-                    (fair, fair - entry_price)
-                }
-                PerpetualPayoffType::Inverse => {
-                    let fair = spot / factor;
-                    (fair, T::one() / entry_price - T::one() / fair)
-                }
+            let fair_price = match self.payoff_type {
+                PerpetualPayoffType::Linear => spot * factor,
+                PerpetualPayoffType::Inverse => spot / factor,
             };
-            let npv = unit_npv * (quantity * sign);
-            if !fair_price.all_lanes_finite() || !npv.all_lanes_finite() {
+            let npv = if quantity == 0. {
+                T::zero()
+            } else if self.payoff_type == PerpetualPayoffType::Linear {
+                (fair_price - entry_price) * (quantity * sign)
+            } else {
+                // Factor the reciprocal difference before applying quantity.
+                let (large, small) = if fair_price.val() >= entry_price.val() {
+                    (fair_price, entry_price)
+                } else {
+                    (entry_price, fair_price)
+                };
+                let relative = (fair_price - entry_price) / large;
+                ql_math::scaled_math::mul_ratio(T::from_f64(quantity * sign), relative, small)
+            };
+            if !fair_price.all_lanes_finite() || fair_price.val() <= 0. || !npv.all_lanes_finite() {
                 return Err(DatedEquityTrsError::InvalidValue);
             }
             Ok(PerpetualFuturesValuation {
@@ -1417,6 +1297,30 @@ impl DatedPerpetualFutures {
         schedule: &PerpetualFundingSchedule<T>,
     ) -> Result<T, DatedEquityTrsError> {
         let max_t = schedule.max_t;
+        // A flat carry and piecewise constant funding give an exponential
+        // integral on each panel. Roll back from the stationary final tail.
+        if (schedule.times.len() == 1
+            || schedule.interpolation == PerpetualFundingInterpolation::PiecewiseConstant)
+            && let (Some(dom), Some(foreign)) = (eff_dom.flat_zero_rate(), eff_for.flat_zero_rate())
+        {
+            let carry = dom - foreign;
+            let mut value =
+                funding_tail(k_interp.eval_at(max_t), diff_interp.eval_at(max_t), carry)?;
+            for i in (0..schedule.times.len() - 1).rev() {
+                let end = schedule.times[i];
+                if end >= max_t || end == 0. {
+                    continue;
+                }
+                let start = if i == 0 { 0. } else { schedule.times[i - 1] };
+                let k = schedule.funding_rates[i];
+                let excess = k - schedule.interest_rate_diffs[i];
+                let t = end - start;
+                let x = (k - carry) * t;
+                value = excess * (ql_math::ou_moments::decay_ratio(x) * t) + value * (-x).exp();
+            }
+            return Ok(value);
+        }
+
         // Assemble deterministic composite panel breakpoints from [0, max_t], funding knots,
         // curve integration knots, and 1.0-year subdivisions for high-order Gauss-Legendre accuracy.
         let mut breaks = vec![0.0, max_t];
@@ -1440,7 +1344,7 @@ impl DatedPerpetualFutures {
             breaks.push(t);
         }
         breaks.sort_by(f64::total_cmp);
-        breaks.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+        breaks.dedup();
 
         let rule = gauss_legendre(16);
         let nodes = rule.nodes();

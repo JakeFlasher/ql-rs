@@ -3,16 +3,71 @@ use crate::hhw_fd::{BlackInputs, price_dated_black};
 use crate::{
     HhwCashDividend, HhwDynamics, HhwExercise, HhwFdConfig, HhwFdValue, HhwOption, PdeError,
 };
+use ql_ad::ScaledJetCoeff;
 use ql_curves::{DiscountCurve, YieldTermStructure};
 pub use ql_instruments::dated_equity_market::*;
-use ql_time::{Date, DayCounter};
+use ql_time::Date;
 impl From<DatedEquityMarketError> for PdeError {
     fn from(e: DatedEquityMarketError) -> Self {
         Self::InvalidParameters(e.0)
     }
 }
+
+// Only a detached payment can expire a same-day cum right.
+pub(crate) fn ex_dividend_snapshot(o: &DatedEquityOption<'_>) -> bool {
+    o.today == EquitySpotSide::Ex
+        && o.dividends
+            .iter()
+            .any(|&(d, amount)| d == o.valuation && amount > 0.)
+}
+
+// Keep dated discount, carry and variance knots on one physical time axis.
+pub(crate) fn market_dates(
+    market: &DatedEquityMarket,
+    a: Date,
+    end: Date,
+) -> Result<Vec<Date>, PdeError> {
+    let clocks = [
+        market.risk_free.clock(),
+        market.carry.clock(),
+        market.variance.clock(),
+    ];
+    // On clocks with nonuniform calendar-day increments, keep each actual day
+    // so intra-interval carry/variance is not silently changed at a leap/roll.
+    if clocks.iter().any(|c| !c.is_linear_in_days()) {
+        if i64::from(end.days()) - i64::from(a.days()) > 1_000_000 {
+            return Err(PdeError::InvalidGrid);
+        }
+        return Ok((a.days()..=end.days()).map(Date::from_days).collect());
+    }
+    let mut dates = vec![a, end];
+    for knots in [
+        market.risk_free.knot_dates(),
+        market.carry.knot_dates(),
+        market.variance.knot_dates(),
+    ] {
+        dates.extend(knots.iter().copied().filter(|d| a < *d && *d < end));
+    }
+    Ok(dates)
+}
+
+// Annualize the interval movement before rounding. Subtracting separately
+// rounded lifetime variances can erase a positive forward variance.
+pub(crate) fn variance_rate(
+    market: &DatedEquityMarket,
+    from: Date,
+    to: Date,
+    dt: f64,
+) -> Result<f64, PdeError> {
+    Ok(market
+        .variance
+        .weighted_variance_increment(from, to, ScaledJetCoeff::from_f64(1.) / dt)?)
+}
+
 /// Price and spatial spot Greeks on the shared reduced HHW mesh. Physical time
-/// is ACT/365F; every interval uses its own dated DF ratios and variance increment.
+/// is ACT/365F. Each interval uses dated DF ratios and a variance increment.
+/// A Bermudan right coinciding with a dividend acts on the cum side, so it
+/// expires at an ex-dividend snapshot. An American window remains open.
 /// Escrowed theta is not reported (the diffusing state is not the quoted spot).
 pub fn price_dated_equity(
     market: &DatedEquityMarket,
@@ -24,7 +79,7 @@ pub fn price_dated_equity(
     let time = |d: Date| (i64::from(d.days()) - i64::from(a.days())) as f64 / 365.;
     let expiry = time(end);
     let amounts = o.active_cash()?;
-    let mut dates = vec![a, end];
+    let mut dates = market_dates(market, a, end)?;
     dates.extend(amounts.iter().map(|&(d, _)| d));
     let mut berm = Vec::new();
     let exercise = match o.exercise {
@@ -36,36 +91,14 @@ pub fn price_dated_equity(
             }
         }
         EquityExercise::Bermudan(ds) => {
-            for &d in ds.iter().filter(|d| **d >= a) {
+            let ex = ex_dividend_snapshot(o);
+            for &d in ds.iter().filter(|&&d| d > a || d == a && !ex) {
                 dates.push(d);
                 berm.push(time(d));
             }
             HhwExercise::Bermudan(&berm)
         }
     };
-    let clocks = [
-        market.risk_free.clock(),
-        market.carry.clock(),
-        market.variance.clock(),
-    ];
-    // On clocks with nonuniform calendar-day increments, keep each actual day
-    // so intra-interval carry/variance is not silently changed at a leap/roll.
-    if clocks
-        .iter()
-        .any(|c| !matches!(c, DayCounter::Act360 | DayCounter::Act365Fixed))
-    {
-        if i64::from(end.days()) - i64::from(a.days()) > 1_000_000 {
-            return Err(PdeError::InvalidGrid);
-        }
-        dates.extend((a.days()..end.days()).map(Date::from_days));
-    }
-    for knots in [
-        market.risk_free.knot_dates(),
-        market.carry.knot_dates(),
-        market.variance.knot_dates(),
-    ] {
-        dates.extend(knots.iter().copied().filter(|d| a < *d && *d < end));
-    }
     dates.sort_unstable();
     dates.dedup();
     let ts: Vec<_> = dates.iter().map(|&d| time(d)).collect();
@@ -73,6 +106,13 @@ pub fn price_dated_equity(
         c.relative_discount(a, a)?;
         if dates.len() == 1 {
             return Ok(DiscountCurve::new(a, vec![1.], vec![1.]));
+        }
+        // All dates can lie after valuation while an interior calendar
+        // day moves the curve clock backwards. Negative rates are valid.
+        if !c.clock().is_linear_in_days() {
+            for pair in dates.windows(2) {
+                c.log_discount_change(pair[0], pair[1])?;
+            }
         }
         let factors = dates[1..]
             .iter()
@@ -83,21 +123,19 @@ pub fn price_dated_equity(
     };
     let risk = normalized(&market.risk_free)?;
     let carry = normalized(&market.carry)?;
-    let variance = dates
-        .iter()
-        .map(|&d| market.variance.total_variance(d))
+    let rates = dates
+        .windows(2)
+        .zip(ts.windows(2))
+        .map(|(d, t)| variance_rate(market, d[0], d[1], t[1] - t[0]))
         .collect::<Result<Vec<_>, _>>()?;
-    if variance.windows(2).any(|w| w[0] > w[1]) {
-        return Err(PdeError::InvalidParameters("decreasing equity variance"));
-    }
-    let avg = if expiry == 0. {
-        0.
-    } else {
-        (variance[variance.len() - 1] - variance[0]) / expiry
+    let avg = match rates.as_slice() {
+        [] => market.variance.variance_increment(a, end)?,
+        [v] => *v,
+        _ => variance_rate(market, a, end, expiry)?,
     };
     let variance_rate = |t: f64, _: f64| {
         let i = ts.partition_point(|s| *s <= t);
-        (variance[i] - variance[i - 1]) / (ts[i] - ts[i - 1])
+        rates[i - 1]
     };
     let escrow = o.model == EquityDividendModel::Escrowed;
     let cash: Vec<_> = amounts
@@ -122,7 +160,18 @@ pub fn price_dated_equity(
         }
         suffix.reverse();
     }
+    let maturity_cash = if escrow {
+        amounts
+            .last()
+            .filter(|(d, _)| *d == end)
+            .map_or(0., |(_, v)| *v)
+    } else {
+        0.
+    };
     let reserve = |t: f64| {
+        if t == expiry {
+            return maturity_cash;
+        }
         suffix
             .get(suffix.partition_point(|(s, _)| *s < t))
             .map_or(0., |&(_, v)| {
@@ -141,11 +190,8 @@ pub fn price_dated_equity(
             0.
         })
     };
-    let terminal_reserve = if escrow && o.maturity_cash == EquitySpotSide::Cum {
-        amounts
-            .last()
-            .filter(|(d, _)| *d == end)
-            .map_or(0., |(_, v)| *v)
+    let terminal_reserve = if o.maturity_cash == EquitySpotSide::Cum {
+        maturity_cash
     } else {
         0.
     };

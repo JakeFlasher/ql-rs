@@ -361,3 +361,99 @@ fn diagonal_quotes_propagate_to_a_noncalibrating_four_notice_swaption() {
     // Independent QuantLib FD at 192 time steps / 385 space nodes.
     near(pv.val, 12_126.234_417_797_25, 10.);
 }
+
+#[test]
+fn a_tiny_flat_forward_remains_visible_to_the_hull_white_helper() {
+    let mut c = convention();
+    c.quote_model = OptionletModel::Normal;
+    let quote = HwHelperQuote {
+        expiry: Period::Years(1),
+        tenor: Period::Years(1),
+        strike: None,
+        volatility: 0.01,
+    };
+    let now = d(2023, 6, 14);
+    for r in [-1e-18, 1e-18] {
+        let f = ql_curves::FlatForwardCurve::new(now, r);
+        let h = HwCalibrationHelper::resolve(&c, quote, &f, &DayCounter::Act365Fixed).unwrap();
+        let dt = f64::from(h.end() - h.start()) / 365.;
+        near(h.forward() / (r * dt).exp_m1() * h.annuity(), 1., 1e-14);
+    }
+}
+
+fn fixed_option_control(rate: f64, strike: Option<f64>, sigma: f64) {
+    use ql_ad::Dual2;
+    use ql_rates::{DatedGsrModel, GsrSwaptionHelper};
+    use ql_time::{BitsetCalendar, BusinessDayConvention};
+    type J = Dual2<1>;
+    let at = d(2021, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let c = J::from_value;
+    let index = Arc::new(
+        RateIndex::ibor(
+            "annual",
+            Period::Years(1),
+            Arc::new(BitsetCalendar::null_calendar()),
+            0,
+            BusinessDayConvention::Unadjusted,
+            false,
+            dc.clone(),
+        )
+        .unwrap(),
+    );
+    let terms = HwHelperConvention {
+        index,
+        fixed_tenor: Period::Years(1),
+        fixed_clock: dc.clone(),
+        float_clock: dc.clone(),
+        quote_model: OptionletModel::Normal,
+    };
+    let quote = HwHelperQuote {
+        expiry: Period::Years(1),
+        tenor: Period::Years(3),
+        strike,
+        volatility: 0.01,
+    };
+    let curve = ql_curves::FlatForwardCurve::new(at, rate);
+    let h = HwCalibrationHelper::resolve(&terms, quote, &curve, &dc).unwrap();
+    let m = HullWhite1F {
+        a: c(0.),
+        sigma: J::variable(sigma, 0),
+    };
+    let times = [2., 3., 4. + 1. / 365.];
+    let accrual = [1., 1., 366. / 365.];
+    let expected = ql_models::hull_white::price_fixed_swaption(
+        &ql_curves::FlatForwardCurve::new(at, c(rate)),
+        1.,
+        &times,
+        &accrual,
+        c(h.strike()),
+        h.is_payer(),
+        |s, e| m.sigma * (e - s),
+    )
+    .unwrap();
+    let g = DatedGsrModel::from_hull_white(at, dc.clone(), &m, 5.).unwrap();
+    let converted = GsrSwaptionHelper::from(&h)
+        .lift_with_vol(c(quote.volatility))
+        .unwrap();
+    for pv in [
+        h.model_value(&m).unwrap(),
+        converted.model_value(&g).unwrap(),
+    ] {
+        near(pv.val / expected.val, 1., 2e-12);
+        near(pv.d1[0], expected.d1[0], 2e-12);
+        near(pv.d2[0][0] * sigma, expected.d2[0][0] * sigma, 2e-11);
+    }
+}
+
+#[test]
+fn negative_strike_helpers_keep_the_telescoping_floating_leg() {
+    for k in [None, Some(-0.025), Some(-0.015)] {
+        fixed_option_control(-0.02, k, 0.01);
+    }
+}
+
+#[test]
+fn tiny_helper_moneyness_survives_the_redemption_amount() {
+    fixed_option_control(1e-18, Some(0.), 1e-18);
+}

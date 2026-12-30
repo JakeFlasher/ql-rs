@@ -1,23 +1,7 @@
 //! Remote cash regions: exact lognormal hinge expectations and bounded convex rollback.
-use super::{Hull, Jet, Line, Res, Stage, Terminal, bad, choose, logratio, w};
+use super::{Hull, Jet, Line, Res, Stage, Terminal, Wide, bad, choose, density, logratio, w};
 use crate::{DatedEquityMarket, PdeError};
-use ql_ad::ScaledJetCoeff as Wide;
 use ql_time::Date;
-use ql_vol::black76_with_difference;
-// An affine upper envelope has a static portfolio of convex Black hinges.
-// Use Mills ratios where an unscaled tail probability could round to zero
-// before meeting the cash slope or the (possibly very large) forward.
-pub(super) fn time_value(x: f64, k: f64, sd: f64, d1: f64, a: f64) -> f64 {
-    let d2 = d1 - sd;
-    let z = if x <= k { -d1 } else { d2 };
-    if z < 8. {
-        return a * black76_with_difference(x, k, x - k, sd, 1., x <= k);
-    }
-    let diff = ql_math::scaled_normal_mills_drop(z, sd);
-    (w(a) * x * Wide::from_log_product(1. / std::f64::consts::TAU.sqrt(), -0.5 * d1 * d1) * diff)
-        .to_f64()
-}
-
 #[derive(Clone, Copy)]
 struct Moment {
     u: f64,
@@ -41,16 +25,26 @@ impl Moment {
 fn switches(first: &Hull, last: &Hull, root: Moment, between: f64, lo: f64, hi: f64) -> Vec<f64> {
     let mut breaks = vec![lo, hi];
     for (i, &(k, f)) in first.0.iter().enumerate() {
-        let zl = if k == 0. { lo } else { root.z(k).max(lo) };
-        let zr = first.0.get(i + 1).map_or(hi, |(j, _)| root.z(*j).min(hi));
+        let zl = if k.is_zero() {
+            lo
+        } else {
+            root.z(k.to_f64()).max(lo)
+        };
+        let zr = first
+            .0
+            .get(i + 1)
+            .map_or(hi, |(j, _)| root.z(j.to_f64()).min(hi));
         if zl >= zr {
             continue;
         }
         let gap = |z| {
-            let x = root.at(z);
+            let x = w(root.at(z));
             let d = last.0[last.index(x)].1;
             let v = last.parts(x, between);
-            (((f.c - d.c) + w(x) * (f.m - d.m)).to_f64() - v.p, f.m - v.d)
+            (
+                ((f.c - d.c) + x * (f.m - d.m)).to_f64() - v.p,
+                f.m.to_f64() - v.d,
+            )
         };
         let bisect = |mut a: f64, mut b: f64, test: &dyn Fn(f64) -> bool| {
             for _ in 0..60 {
@@ -59,9 +53,9 @@ fn switches(first: &Hull, last: &Hull, root: Moment, between: f64, lo: f64, hi: 
             }
             0.5 * (a + b)
         };
-        let peak = if f.m >= last.0.last().unwrap().1.m {
+        let peak = if (f.m - last.0.last().unwrap().1.m).hi >= 0. {
             zr
-        } else if f.m <= last.0[0].1.m || gap(zl).1 <= 0. {
+        } else if (f.m - last.0[0].1.m).hi <= 0. || gap(zl).1 <= 0. {
             zl
         } else if gap(zr).1 >= 0. {
             zr
@@ -90,7 +84,7 @@ fn two_locks(first: &Hull, last: &Hull, root: Moment, between: f64, total: f64) 
             "remote shout integration work limit",
         ));
     }
-    let base = last.expected(root.u, total.sqrt());
+    let base = last.expected(w(root.u), total.sqrt());
     let lo = -56.;
     let hi = 56. + root.sd;
     if hi > 250. || !root.at(hi).is_finite() || root.at(lo) <= 0. {
@@ -98,8 +92,8 @@ fn two_locks(first: &Hull, last: &Hull, root: Moment, between: f64, total: f64) 
     }
     let mut breaks = switches(first, last, root, between, lo, hi);
     for &(k, _) in &last.0 {
-        if k > 0. {
-            let z = root.z(k);
+        if k.hi > 0. {
+            let z = root.z(k.to_f64());
             if lo < z && z < hi {
                 breaks.push(z)
             }
@@ -119,13 +113,12 @@ fn two_locks(first: &Hull, last: &Hull, root: Moment, between: f64, total: f64) 
         for i in 0..n {
             let mid = width.mul_add(i as f64 + 0.5, ab[0]);
             let calc = |z: f64| -> Wide {
-                let x = root.at(z);
+                let x = w(root.at(z));
                 let a = first.0[first.index(x)].1;
                 let b = last.0[last.index(x)].1;
-                let gain = ((a.c - b.c) + w(x) * (a.m - b.m)).to_f64() - last.parts(x, between).p;
+                let gain = ((a.c - b.c) + x * (a.m - b.m)).to_f64() - last.parts(x, between).p;
                 if gain > 0. {
-                    w(gain)
-                        * Wide::from_log_product(1. / std::f64::consts::TAU.sqrt(), -0.5 * z * z)
+                    w(gain) * density(z)
                 } else {
                     Wide::ZERO
                 }
@@ -162,7 +155,11 @@ fn two_locks(first: &Hull, last: &Hull, root: Moment, between: f64, total: f64) 
     };
     // Positive exercise gain is bounded by the first affine lock. Check the
     // unintegrated tails in their cash and two tilted-score units as well.
-    let slope = first.0.iter().map(|(_, l)| l.m.abs()).fold(0., f64::max);
+    let slope = first
+        .0
+        .iter()
+        .map(|(_, l)| l.m.to_f64().abs())
+        .fold(0., f64::max);
     let offset = first
         .0
         .iter()
@@ -187,11 +184,11 @@ pub(super) fn landmarks(term: Terminal, lines: impl Iterator<Item = Line>, u0: f
     };
     add(term.k.to_f64());
     for l in lines {
-        if l.m != 0. {
+        if !l.m.is_zero() {
             add((-l.c / l.m).to_f64());
         }
-        let a = 1. - term.w * l.m;
-        if a != 0. {
+        let a = w(1.) - l.m * term.w;
+        if !a.is_zero() {
             add(((term.k + l.c * term.w) / a).to_f64());
         }
     }
@@ -224,8 +221,31 @@ struct Mesh<'a> {
     total: f64,
     nx: usize,
 }
+// A positive affine part is bounded by the in-the-money cash (put) or
+// asset (call) digital. Keep the product scaled even when both option
+// prices round to zero and their sensitivities remain material.
+fn cap(line: Line, u: Wide, sd: f64) -> Wide {
+    let x = line.m * u;
+    if x.hi * line.c.hi >= 0. {
+        let v = x + line.c;
+        return if v.hi > 0. { v } else { Wide::ZERO };
+    }
+    let (amount, k) = if x.hi > 0. {
+        (x, -line.c)
+    } else {
+        (line.c, -x)
+    };
+    let z = super::logratio_wide(amount, k) / sd + 0.5 * sd;
+    amount * Wide::from_log_product(1., ql_math::normal_log_cdf(z))
+}
+
+fn tilted_cap(initial: Wide, s: f64, bound: impl Fn(Wide) -> Wide) -> Wide {
+    let shifted = |sign: f64| bound(initial * ql_math::scaled_math::scaled_exp(w(sign * ETA * s)));
+    (shifted(1.) + shifted(-1.)) * (0.5 * (0.5 * ETA * ETA).exp())
+}
+
 pub(super) fn solve(
-    u: f64,
+    initial: Wide,
     term: Terminal,
     m: &DatedEquityMarket,
     stages: Vec<Stage>,
@@ -233,6 +253,7 @@ pub(super) fn solve(
     anchors: Vec<f64>,
     nx: usize,
 ) -> Res<(Jet, usize, usize)> {
+    let u = initial.to_f64();
     let mesh = Mesh {
         u,
         term,
@@ -242,28 +263,32 @@ pub(super) fn solve(
     };
     let sd = total.sqrt();
     let s = stages[0].pre.sqrt();
+    // The benefit of exercising early over waiting for the last right
+    // is bounded pointwise by the sum of all earlier positive locks.
+    // Tilt the first normal both ways to certify price, delta and gamma.
+    let (last, early) = stages.split_last().unwrap();
+    let omitted = tilted_cap(initial, s, |x| {
+        early
+            .iter()
+            .flat_map(|g| g.h.0.iter().map(move |(_, l)| cap(*l, x, g.pre.sqrt())))
+            .fold(Wide::ZERO, |a, b| a + b)
+    });
+    let tol = 0.25 * f64::EPSILON;
+    if let Ok(j) = super::single(initial, term, &last.h, last.pre.sqrt(), last.post.sqrt())
+        && small(omitted, j.p, tol)
+        && score_ok(omitted, u, s, j, tol)
+    {
+        return Ok((j, 0, 0));
+    }
     let lower = stages
         .iter()
-        .map(|g| g.h.expected(u, g.pre.sqrt()).p)
+        .map(|g| g.h.expected(initial, g.pre.sqrt()).p)
         .fold(0., f64::max);
     // For any policy max(L,I_T)−L lies in [0,I_T]. Tilted asset/cash digitals
     // majorize the omitted terminal exposure before exponentiation/rounding.
-    let cap = |log_shift: f64| {
-        let f = w(u) * Wide::from_log_product(1., log_shift);
-        if term.k.hi <= 0. {
-            return if term.w > 0. { f - term.k } else { Wide::ZERO };
-        }
-        let d1 =
-            (u.ln() - ql_math::scaled_math::scaled_ln(term.k).to_f64() + log_shift) / sd + 0.5 * sd;
-        let (amount, z) = if term.w > 0. {
-            (f, d1)
-        } else {
-            (term.k, sd - d1)
-        };
-        amount * Wide::from_log_product(1., ql_math::normal_log_cdf(z))
-    };
-    if lower > 0. && small(cap(0.), lower, 1e-12) {
-        let tilted = (cap(ETA * s) + cap(-ETA * s)) * (0.5 * (0.5 * ETA * ETA).exp());
+    let terminal = |x: Wide| cap(term.intrinsic(), x, sd);
+    if lower > 0. && small(terminal(initial), lower, 1e-12) {
+        let tilted = tilted_cap(initial, s, terminal);
         if let Ok(result) = locks(mesh, stages.clone())
             && score_ok(tilted, u, s, result.0, 1e-8)
         {
@@ -280,7 +305,7 @@ fn locks(mesh: Mesh<'_>, mut stages: Vec<Stage>) -> Res<(Jet, usize, usize)> {
     let mut j = stages.len() - 1;
     while j > 0 {
         if stages[j - 1].h.0.iter().all(|(_, l)| {
-            l.m == 0. && l.c.is_zero()
+            l.m.is_zero() && l.c.is_zero()
                 || stages[j]
                     .h
                     .0
@@ -293,7 +318,7 @@ fn locks(mesh: Mesh<'_>, mut stages: Vec<Stage>) -> Res<(Jet, usize, usize)> {
     }
     let last = stages.last().unwrap();
     if stages.len() == 1 {
-        return Ok((last.h.expected(u, last.pre.sqrt()), 0, 0));
+        return Ok((last.h.expected(w(u), last.pre.sqrt()), 0, 0));
     }
     if stages.len() == 2 {
         let a = &stages[0];
@@ -333,7 +358,7 @@ fn envelope(
     let work_error =
         || PdeError::SolverFailed("remote shout envelope not resolved; refine spatial grid");
     for s in &stages {
-        anchors.extend(s.h.0.iter().map(|(k, _)| *k).filter(|k| *k > 0.));
+        anchors.extend(s.h.0.iter().map(|(k, _)| k.to_f64()).filter(|k| *k > 0.));
     }
     let first = stages[0].pre;
     let span = (if bare { 3. } else { 8. }) * total.sqrt() + 0.25;
@@ -356,12 +381,12 @@ fn envelope(
     let mut work = 0usize;
     for s in stages.into_iter().rev() {
         let linear = bare || s.post == 0.;
-        let mut slope = s.h.0.last().unwrap().1.m;
+        let mut slope = s.h.0.last().unwrap().1.m.to_f64();
         if !linear && term.w > 0. {
             slope += 1.;
         }
         max_slope = max_slope.max(slope);
-        zero = zero.max(s.h.slopes(0.).0);
+        zero = zero.max(s.h.slopes(Wide::ZERO).0);
         if !linear {
             zero = zero.max((-term.k * term.w).to_f64());
         }
@@ -406,14 +431,14 @@ fn envelope(
         let (mut prev, mut prev_value) = (0., zero);
         for &x in &nodes {
             let immediate = if linear {
-                s.h.expected(x, 0.)
+                s.h.expected(w(x), 0.)
             } else {
-                term.with_lock(x, &s.h, s.post.sqrt())
+                term.with_lock(w(x), &s.h, s.post.sqrt())
             };
             let (l, v) = if let Some((_, a, b)) = &next {
                 (
-                    choose(immediate, a.expected(x, sd)),
-                    immediate.p.max(b.expected(x, sd).p),
+                    choose(immediate, a.expected(w(x), sd)),
+                    immediate.p.max(b.expected(w(x), sd).p),
                 )
             } else {
                 (immediate, immediate.p)
@@ -422,7 +447,7 @@ fn envelope(
                 return Err(work_error());
             }
             low.push(Line {
-                m: l.d,
+                m: w(l.d),
                 c: w(l.p) - w(x) * l.d,
             });
             let slope = (v - prev_value) / (x - prev);
@@ -430,23 +455,24 @@ fn envelope(
                 return Err(work_error());
             }
             high.push(Line {
-                m: slope,
+                m: w(slope),
                 c: w(prev_value) - w(prev) * slope,
             });
             prev = x;
             prev_value = v;
         }
         high.push(Line {
-            m: max_slope,
+            m: w(max_slope),
             c: w(prev_value) - w(prev) * max_slope,
         });
         next = Some((s.date, Hull::new(low), Hull::new(high)));
     }
     let (_, lo, hi) = next.unwrap();
-    let a = lo.expected(u, first.sqrt());
-    let b = hi.expected(u, first.sqrt());
+    let a = lo.expected(w(u), first.sqrt());
+    let b = hi.expected(w(u), first.sqrt());
     let gap = (b.p - a.p).abs();
-    if !gap.is_finite() || gap > 0.005 * a.p {
+    // Two rounded zero cash brackets give no derivative bound.
+    if !a.p.is_normal() || !gap.is_finite() || gap > 0.005 * a.p {
         return Err(work_error());
     }
     let estimate = Jet {
@@ -457,7 +483,7 @@ fn envelope(
     let s = first.sqrt();
     let width = |shift: f64| {
         let x = u * shift.exp();
-        (hi.expected(x, s).p - lo.expected(x, s).p).abs()
+        (hi.expected(w(x), s).p - lo.expected(w(x), s).p).abs()
     };
     // Midpoint error is at most half the convex envelope separation.
     let tilted = (w(width(ETA * s)) + w(width(-ETA * s))) * (0.25 * (0.5 * ETA * ETA).exp());

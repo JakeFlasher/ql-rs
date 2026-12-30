@@ -156,14 +156,6 @@ fn anchor_date(year: i32, md: u16) -> Date {
     Date::from_ymd(year, (md / 100) as u8, (md % 100) as u8).expect("valid tabulated date")
 }
 
-fn close_range(c: &mut BitsetCalendar, start: Ymd, end: Ymd) {
-    let lo = Date::from_ymd(start.0, start.1, start.2).expect("valid range start");
-    let hi = Date::from_ymd(end.0, end.1, end.2).expect("valid range end");
-    for day in lo.days()..=hi.days() {
-        c.set(Date::from_days(day), false);
-    }
-}
-
 fn with_weekend_transition(
     name: &str,
     switch: Ymd,
@@ -328,11 +320,8 @@ impl BitsetCalendar {
         }
         c.add_fixed(2011, 2, 26);
         c.add_fixed(2011, 3, 19);
-        for &(start, end) in &TADAWUL_EID_AL_ADHA {
-            close_range(&mut c, start, end);
-        }
-        for &(start, end) in &TADAWUL_EID_AL_FITR {
-            close_range(&mut c, start, end);
+        for &(start, end) in TADAWUL_EID_AL_ADHA.iter().chain(&TADAWUL_EID_AL_FITR) {
+            c.close_range(start, end);
         }
         c
     }

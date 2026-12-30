@@ -66,25 +66,13 @@ fn cb10_loans(s: &CbMultiBlockLendingState) -> Result<ExactRatio, CbPricingError
         .try_fold(ExactRatio::integer(0), |a, l| a.plus(&l.shares_due))
 }
 fn cb10_ratio_residual(a: &ExactRatio, b: &ExactRatio) -> Result<SignedExactRatio, CbPricingError> {
-    let a = a.checked()?;
-    let b = b.checked()?;
-    let g = inst_gcd(a.denominator, b.denominator);
-    let denominator = inst_mul(a.denominator, b.denominator / g)?;
-    let numerator = inst_balance(
-        &[inst_mul(a.numerator, b.denominator / g)?],
-        &[inst_mul(b.numerator, a.denominator / g)?],
-    )?;
-    if numerator == 0 {
-        return Ok(SignedExactRatio {
-            numerator: 0,
-            denominator: 1,
-        });
-    }
-    let g = inst_gcd(numerator.unsigned_abs(), denominator);
+    let error = || invalid("rational residual overflow");
+    let (negative, delta) = a.checked()?.net(&b.checked()?, true).ok_or_else(error)?;
+    let value = ExactValueV11::magnitude(negative, delta.numerator, delta.denominator)
+        .map_err(|_| error())?;
     Ok(SignedExactRatio {
-        numerator: numerator
-            / i128::try_from(g).map_err(|_| invalid("rational residual overflow"))?,
-        denominator: denominator / g,
+        numerator: value.numerator,
+        denominator: value.denominator,
     })
 }
 fn cb10_validate(s: &CbMultiBlockLendingState) -> Result<(), CbPricingError> {
@@ -96,7 +84,8 @@ fn cb10_validate(s: &CbMultiBlockLendingState) -> Result<(), CbPricingError> {
     inst_unique(s.legal.processed_event_ids.iter().map(String::as_str))?;
     if s.issuer.cash_fen > s.issuer.assets_including_cash_fen
         || s.issuer.conversion_price_fen == 0
-        || s.issuer.principal_per_live_bond_fen == 0
+        || (s.issuer.principal_per_live_bond_fen == 0
+            && (s.issuer.issued_bonds == 0 || s.issuer.retired_bonds != s.issuer.issued_bonds))
     {
         return Err(invalid("invalid shared issuer ledger"));
     }
@@ -168,6 +157,12 @@ fn cb10_validate(s: &CbMultiBlockLendingState) -> Result<(), CbPricingError> {
     for c in &s.cash_claims {
         if c.payment_at < c.earned_at {
             return Err(invalid("cash claim paid before earning"));
+        }
+        if s.legal
+            .processed_event_ids
+            .contains(&format!("paid:{}", c.claim_id))
+        {
+            return Err(invalid("cash claim was already paid"));
         }
     }
     Ok(())
@@ -462,37 +457,69 @@ fn cb10_register(
     }
     Ok(())
 }
+fn cb10_bond_owners(s: &CbMultiBlockLendingState) -> Vec<(CbClaimOwnerV10, u64)> {
+    s.holders
+        .iter()
+        .map(|h| (CbClaimOwnerV10::Holder(h.block_id.clone()), h.active_bonds))
+        .chain(std::iter::once((
+            CbClaimOwnerV10::PassiveOutside,
+            s.issuer.external_bonds,
+        )))
+        .collect()
+}
+
+// The record fixes the entitlement for the entire register, even if a
+// subsequent buyer has no coupon claim in their own name.
+fn cb10_coupon_recorded(s: &CbMultiBlockLendingState, index: usize) -> bool {
+    s.legal
+        .processed_event_ids
+        .contains(&format!("coupon-record:{index}"))
+}
+
 fn cb10_accrued(
     contract: &ResolvedConvertibleBond,
     s: &CbMultiBlockLendingState,
-    owner: &CbClaimOwnerV10,
     units: u64,
     date: Date,
 ) -> Result<Fen, CbPricingError> {
-    let mut amount = ExactRatio::integer(0);
+    use num_traits::ToPrimitive;
+    let mut amount = ExactRatio::integer(0).wide();
+    let principal = ExactRatio::new(s.issuer.principal_per_live_bond_fen, 100)?;
     for (i, c) in contract.coupons.iter().enumerate() {
         if date <= c.accrual_start
             || date >= c.payment_date
             || c.ex_coupon_date.is_some_and(|d| date >= d)
-            || s.cash_claims.iter().any(|p| {
-                p.owner == *owner
-                    && matches!(p.kind,CbCashClaimKindV10::Coupon{coupon_index} if coupon_index==i)
-            })
+            || cb10_coupon_recorded(s, i)
         {
             continue;
         }
         let elapsed = (date.min(c.accrual_end) - c.accrual_start) as u128;
         let total = (c.accrual_end - c.accrual_start) as u128;
-        amount = amount.plus(&inst_decimal(c.amount.unwrap_or(0.0))?.times(
-            &ExactRatio::new(inst_mul(u128::from(units), inst_mul(100, elapsed)?)?, total)?,
-        )?)?;
+        // A later repayment can even zero the coupon. Rebase the full-face
+        // amount on the live ledger balance, retaining sub-fen fractions.
+        let before_payment = (c.payment_date.add_days(-1) - contract.valuation_date) as f64 / 365.;
+        let coupon = if let Some(rate) = c.rate
+            && principal
+                != inst_decimal(contract.outstanding_principal_after_events_at(before_payment))?
+        {
+            let face = contract.spec.spec.face_per_unit;
+            let cash = crate::cashflows::coupon_cash(face, rate, c.accrual_fraction);
+            let basis = inst_decimal(face)?;
+            inst_decimal(cash)?.wide()
+                * ExactRatio::new(basis.denominator, basis.numerator)?.wide()
+                * principal.wide()
+        } else {
+            inst_decimal(c.amount.unwrap_or(0.))?.wide()
+        };
+        amount += coupon
+            * ExactRatio::new(inst_mul(u128::from(units), inst_mul(100, elapsed)?)?, total)?.wide();
     }
-    amount.floor()
+    amount
+        .to_u128()
+        .ok_or_else(|| invalid("accrued interest overflow"))
 }
 fn cb10_cash_per_units(units: u64, cny: f64) -> Result<Fen, CbPricingError> {
-    inst_decimal(cny)?
-        .times(&ExactRatio::integer(inst_mul(u128::from(units), 100)?))?
-        .floor()
+    crate::state::cash_proceeds_fen(units, cny, 0.0).ok_or_else(|| invalid("invalid cash amount"))
 }
 fn cb10_snapshot_owners(
     s: &CbMultiBlockLendingState,
@@ -740,10 +767,7 @@ fn cb10_corporate(
                         let price = e
                             .fractional_share_cash_price_fen
                             .ok_or_else(|| invalid("fractional bonus requires cash-in-lieu"))?;
-                        fractional.push((
-                            b.owner.clone(),
-                            remainder.times(&ExactRatio::integer(price))?.floor()?,
-                        ));
+                        fractional.push((b.owner.clone(), remainder.scaled_floor(price)?));
                     }
                     b.shares = ExactRatio::integer(b.shares.floor()?);
                     b.effective = true;
@@ -760,11 +784,7 @@ fn cb10_corporate(
                     )?;
                 }
                 s.issuer.issued_conversion_shares = u64::try_from(
-                    ratio
-                        .times(&ExactRatio::integer(u128::from(
-                            s.issuer.issued_conversion_shares,
-                        )))?
-                        .floor()?,
+                    ratio.scaled_floor(u128::from(s.issuer.issued_conversion_shares))?,
                 )
                 .map_err(|_| invalid("issued bonus quantity overflow"))?;
                 s.issuer.original_equity_shares = cb10_title(s)?
@@ -785,7 +805,7 @@ fn cb10_corporate(
                             })?;
                             fraction_claims.push((
                                 CbClaimOwnerV10::Holder(h.block_id.clone()),
-                                fraction.times(&ExactRatio::integer(p))?.floor()?,
+                                fraction.scaled_floor(p)?,
                                 l.lot_id.clone(),
                             ));
                         }
@@ -799,11 +819,9 @@ fn cb10_corporate(
                         CbPendingCorporateEntitlementV10::ContractualPendingOwnersIncluded
                     ) {
                         c.shares_entitled = c.shares_entitled.times(&ratio)?;
-                        c.election_strike_fen = ExactRatio::new(
-                            inst_mul(c.election_strike_fen, ratio.denominator)?,
-                            ratio.numerator,
-                        )?
-                        .floor()?;
+                        c.election_strike_fen =
+                            ExactRatio::new(ratio.denominator, ratio.numerator)?
+                                .scaled_floor(c.election_strike_fen)?;
                         if c.shares_entitled.denominator != 1 {
                             let p = e.fractional_share_cash_price_fen.ok_or_else(|| {
                                 invalid("pending fractional title requires explicit cash-in-lieu")
@@ -812,8 +830,7 @@ fn cb10_corporate(
                             fraction_claims.push((
                                 CbClaimOwnerV10::Holder(c.owner.clone()),
                                 ExactRatio::new(q.numerator % q.denominator, q.denominator)?
-                                    .times(&ExactRatio::integer(p))?
-                                    .floor()?,
+                                    .scaled_floor(p)?,
                                 c.cohort_id.clone(),
                             ));
                             c.shares_entitled = ExactRatio::integer(q.floor()?);
@@ -833,18 +850,13 @@ fn cb10_corporate(
                             outside.numerator % outside.denominator,
                             outside.denominator,
                         )?
-                        .times(&ExactRatio::integer(p))?
-                        .floor()?,
+                        .scaled_floor(p)?,
                         "outside".into(),
                     ));
                 }
                 s.issuer.external_registered_shares = u64::try_from(outside.floor()?)
                     .map_err(|_| invalid("outside split overflow"))?;
-                let issued = ratio
-                    .times(&ExactRatio::integer(u128::from(
-                        s.issuer.issued_conversion_shares,
-                    )))?
-                    .floor()?;
+                let issued = ratio.scaled_floor(u128::from(s.issuer.issued_conversion_shares))?;
                 s.issuer.issued_conversion_shares =
                     u64::try_from(issued).map_err(|_| invalid("issued split overflow"))?;
                 let total = cb10_title(s)?.whole()?;
@@ -890,21 +902,10 @@ fn cb10_corporate(
                 }
             }
             if let CorporateAction::PartialRedemption { fraction, .. } = e.action {
-                let paid = ExactRatio::integer(s.issuer.principal_per_live_bond_fen)
-                    .times(&inst_decimal(fraction)?)?
-                    .floor()?;
+                let paid = lending_repayment(s.issuer.principal_per_live_bond_fen, fraction)?;
                 s.issuer.principal_per_live_bond_fen =
                     inst_sub(s.issuer.principal_per_live_bond_fen, paid)?;
-                let owners = s
-                    .holders
-                    .iter()
-                    .map(|h| (CbClaimOwnerV10::Holder(h.block_id.clone()), h.active_bonds))
-                    .chain(std::iter::once((
-                        CbClaimOwnerV10::PassiveOutside,
-                        s.issuer.external_bonds,
-                    )))
-                    .collect::<Vec<_>>();
-                for (owner, q) in owners {
+                for (owner, q) in cb10_bond_owners(s) {
                     cb10_claim(
                         s,
                         format!("capital:{}:{owner:?}", e.source_id),
@@ -914,6 +915,13 @@ fn cb10_corporate(
                         &e.cash_payment_at,
                         lending_cash(q, paid)?,
                     )?;
+                }
+                if s.issuer.principal_per_live_bond_fen == 0 {
+                    for holder in &mut s.holders {
+                        holder.active_bonds = 0;
+                    }
+                    s.issuer.external_bonds = 0;
+                    s.issuer.retired_bonds = s.issuer.issued_bonds;
                 }
             }
             let price = ExactRatio::integer(s.issuer.conversion_price_fen);
@@ -1300,20 +1308,15 @@ fn cb10_exercise(
             n.date.days(),
             s.issuer.retired_bonds
         );
-        let claim = format!("{cohort}:remainder");
-        let accrued = if c.spec.spec.conversion.accrued_interest
-            || c.spec
-                .spec
-                .conversion_settlement
-                .accrued_interest_on_conversion
-        {
-            cb10_accrued(c, s, &owner, convert, n.date)?
+        let accrued = if c.pays_conversion_accrual(n.date) {
+            cb10_accrued(c, s, convert, n.date)?
         } else {
             0
         };
+        let start = s.cash_claims.len();
         cb10_claim(
             s,
-            claim.clone(),
+            format!("{cohort}:remainder"),
             owner.clone(),
             CbCashClaimKindV10::ConversionRemainder,
             &at,
@@ -1343,7 +1346,10 @@ fn cb10_exercise(
             registered_at: registered,
             sale_eligible_date: eligible,
             return_eligible_date: eligible,
-            cash_claim_ids: vec![claim],
+            cash_claim_ids: s.cash_claims[start..]
+                .iter()
+                .map(|claim| claim.claim_id.clone())
+                .collect(),
         });
     }
     if put > 0 {
@@ -1359,7 +1365,7 @@ fn cb10_exercise(
                 s.holders[index].annual_put,
                 AnnualPutState::Used | AnnualPutState::Forfeited
             )
-            || (s.legal.call_notice.is_some() && !put_precedes_call(c))
+            || (s.legal.call_notice.is_some() && !c.event_book.conflict_policy.put_precedes_call())
         {
             return Err(inst_action("put unavailable or lower priority"));
         }
@@ -1373,9 +1379,14 @@ fn cb10_exercise(
             return Err(inst_action("outside declaration window"));
         }
         let amount = inst_add(
-            cb10_cash_per_units(put, p.price)?,
+            lending_bond_cash(
+                put,
+                s.issuer.principal_per_live_bond_fen,
+                p.price,
+                c.spec.spec.face_per_unit,
+            )?,
             if p.clean_price {
-                cb10_accrued(c, s, &owner, put, n.date)?
+                cb10_accrued(c, s, put, n.date)?
             } else {
                 0
             },
@@ -1435,12 +1446,16 @@ fn cb10_board(
                 || dates.dates.payment > maturity
                 || dates.dates.payment
                     < c.calendar.advance_business_days(n.date, call.notice_days)?
-                || call.hard_protection_until.is_some_and(|d| n.date < d)
             {
                 return Err(inst_action("unlawful call notice schedule"));
             }
             s.legal.call_notice = Some(dates.clone());
-            s.legal.call_cash_per_bond_fen = Some(cb10_cash_per_units(1, call.price)?);
+            s.legal.call_cash_per_bond_fen = Some(lending_bond_cash(
+                1,
+                s.issuer.principal_per_live_bond_fen,
+                call.price,
+                c.spec.spec.face_per_unit,
+            )?);
             s.legal.call_decision_due = false;
             if cfg.lending.call_triggers_lender_recall {
                 let d = c
@@ -1597,44 +1612,33 @@ fn cb10_coupons(
     contract: &ResolvedConvertibleBond,
     at: &InstitutionalInstant,
 ) -> Result<(), CbPricingError> {
-    if !s.issuer.defaulted {
-        for (i, coupon) in contract.coupons.iter().enumerate() {
-            let record = config
-                .coupon_records
-                .iter()
-                .find(|r| r.coupon_index == i)
-                .map_or(cb10_at(coupon.payment_date, 0), |r| r.record_at.clone());
-            let key = format!("coupon-record:{i}");
-            if record.date < at.date
-                && coupon.payment_date >= at.date
-                && !s.legal.processed_event_ids.contains(&key)
-            {
-                return Err(invalid("past coupon record requires seeded claim"));
-            }
-            if record <= *at && !s.legal.processed_event_ids.contains(&key) {
-                let owners = s
-                    .holders
-                    .iter()
-                    .map(|h| (CbClaimOwnerV10::Holder(h.block_id.clone()), h.active_bonds))
-                    .chain(std::iter::once((
-                        CbClaimOwnerV10::PassiveOutside,
-                        s.issuer.external_bonds,
-                    )))
-                    .collect::<Vec<_>>();
-                for (owner, q) in owners {
-                    cb10_claim(
-                        s,
-                        format!("coupon:{i}:{owner:?}"),
-                        owner,
-                        CbCashClaimKindV10::Coupon { coupon_index: i },
-                        &record,
-                        &cb10_at(coupon.payment_date, 0),
-                        lending_resolved_cash(q, coupon.amount.unwrap_or(0.0))?,
-                    )?;
-                }
-                s.legal.processed_event_ids.push(key);
-            }
+    for (i, coupon) in contract.coupons.iter().enumerate() {
+        if coupon.payment_date < contract.valuation_date {
+            continue;
         }
+        let payment = cb10_at(coupon.payment_date, 0);
+        let record = config
+            .coupon_records
+            .iter()
+            .find(|r| r.coupon_index == i)
+            .map_or(&payment, |r| &r.record_at);
+        if record > at || cb10_coupon_recorded(s, i) {
+            continue;
+        }
+        for (owner, q) in cb10_bond_owners(s) {
+            cb10_claim(
+                s,
+                format!("coupon:{i}:{owner:?}"),
+                owner,
+                CbCashClaimKindV10::Coupon { coupon_index: i },
+                record,
+                &payment,
+                lending_resolved_cash(q, coupon.amount.unwrap_or(0.0))?,
+            )?;
+        }
+        s.legal
+            .processed_event_ids
+            .push(format!("coupon-record:{i}"));
     }
     Ok(())
 }
@@ -1702,14 +1706,14 @@ fn cb10_cover_and_margin(
             )?;
             let price = inst_add(
                 execution.stock_ask_fen,
-                ExactRatio::new(
-                    inst_mul(
+                crate::state::rational_product_floor(
+                    &[
                         execution.stock_ask_fen,
                         u128::from(config.lending.forced_buyin_penalty_bps),
-                    )?,
-                    10_000,
-                )?
-                .floor()?,
+                    ],
+                    &[10_000],
+                )
+                .ok_or_else(|| invalid("buy-in penalty overflow"))?,
             )?;
             let q = if execution.stock_trading_halted || execution.limit_up {
                 0
@@ -1745,8 +1749,7 @@ fn cb10_cover_and_margin(
             .loans
             .iter()
             .try_fold(ExactRatio::integer(0), |a, l| a.plus(&l.shares_due))?
-            .times(&ExactRatio::integer(execution.stock_ask_fen))?
-            .floor()?;
+            .scaled_floor(execution.stock_ask_fen)?;
         let margin = lending_ratio(debt, config.lending.maintenance_margin_ratio)?;
         let extra = margin.saturating_sub(h.cash.margin_collateral_fen);
         if extra > 0 {
@@ -1763,6 +1766,127 @@ fn cb10_cover_and_margin(
             h.loans[0].margin_collateral_fen = inst_add(h.loans[0].margin_collateral_fen, extra)?;
         }
     }
+    Ok(())
+}
+
+fn cb10_default(
+    s: &mut CbMultiBlockLendingState,
+    contract: &ResolvedConvertibleBond,
+    open: &InstitutionalInstant,
+) -> Result<(), CbPricingError> {
+    let terms = &contract.spec.spec.default_terms;
+    if terms.equity_loss != 1.0
+        || !matches!(
+            terms.policy,
+            crate::DefaultResolutionPolicy::BondRecovery
+                | crate::DefaultResolutionPolicy::CashSettlement
+        )
+    {
+        return Err(CbPricingError::UnsupportedClause(
+            "multi-block default requires resolved total-equity-loss cash recovery".into(),
+        ));
+    }
+    let issuer_claim = |c: &CbDatedCashClaimV10| {
+        matches!(
+            c.payer,
+            InstitutionalCashParty::Actor(InstitutionalActor::CbIssuer)
+        )
+    };
+    let recovery = inst_decimal(terms.recovery_rate)?;
+    // Reprice previously earned claims before creating principal recoveries.
+    // Caller-supplied claim IDs have no bearing on the recovery rule.
+    for claim in &mut s.cash_claims {
+        if claim.default_recovery_applies && issuer_claim(claim) {
+            if claim.earned_at > *open {
+                return Err(invalid("default claim has not been earned"));
+            }
+            if !(terms.accrued_coupon
+                && claim.payment_at.date == open.date
+                && matches!(claim.kind, CbCashClaimKindV10::Coupon { .. }))
+            {
+                claim.amount_fen = recovery.scaled_floor(claim.amount_fen)?;
+            }
+            claim.payment_at = open.clone();
+        }
+    }
+    let coupons = contract
+        .coupons
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            terms.accrued_coupon && c.payment_date == open.date && !cb10_coupon_recorded(s, *i)
+        })
+        .filter_map(|(_, c)| c.amount)
+        .collect::<Vec<_>>();
+    for (owner, q) in cb10_bond_owners(s) {
+        let mut amount = crate::state::rational_product_floor(
+            &[
+                u128::from(q),
+                s.issuer.principal_per_live_bond_fen,
+                recovery.numerator,
+            ],
+            &[recovery.denominator],
+        )
+        .ok_or_else(|| invalid("default claim overflow"))?;
+        for &coupon in &coupons {
+            amount = inst_add(amount, lending_resolved_cash(q, coupon)?)?;
+        }
+        cb10_claim(
+            s,
+            format!("default:{owner:?}"),
+            owner,
+            CbCashClaimKindV10::Maturity,
+            open,
+            open,
+            amount,
+        )?;
+    }
+
+    // Claims can exceed the ledger's range while their cash-limited payments fit.
+    use num_rational::BigRational;
+    use num_traits::ToPrimitive;
+    let mut due = s
+        .cash_claims
+        .iter_mut()
+        .filter(|c| c.payment_at <= *open && issuer_claim(c) && c.amount_fen > 0)
+        .collect::<Vec<_>>();
+    let total: BigRational = due
+        .iter()
+        .map(|c| BigRational::from_integer(c.amount_fen.into()))
+        .sum();
+    let mut left = s.issuer.cash_fen;
+    let available = BigRational::from_integer(left.into());
+    if total > available {
+        let fraction = available / total;
+        for claim in &mut due {
+            let allocation = &fraction * BigRational::from_integer(claim.amount_fen.into());
+            claim.amount_fen = allocation
+                .to_u128()
+                .ok_or_else(|| invalid("default allocation overflow"))?;
+            left -= claim.amount_fen;
+        }
+        // Every positive claim was rounded below its cap. Assign the remaining
+        // fen in claim ID order, preserving the ledger's deterministic tie rule.
+        due.sort_by(|a, b| a.claim_id.cmp(&b.claim_id));
+        for claim in due {
+            if left == 0 {
+                break;
+            }
+            claim.amount_fen += 1;
+            left -= 1;
+        }
+        if left != 0 {
+            return Err(invalid("default allocation remainder"));
+        }
+    }
+    s.issuer.retired_bonds = s.issuer.issued_bonds;
+    s.issuer.external_bonds = 0;
+    for h in &mut s.holders {
+        h.active_bonds = 0;
+    }
+    s.issuer.defaulted = true;
+    s.legal.pending_meeting = None;
+    s.legal.call_notice = None;
     Ok(())
 }
 
@@ -1857,8 +1981,15 @@ pub fn advance_cb_multi_block_lending_state(
         ));
     }
     for event in &contract.event_book.events {
-        if event.date >= date
-            && matches!(event.kind, EventKind::CorporateAction(_))
+        let unpaid_principal = matches!(event.kind, EventKind::Redemption)
+            && event.date >= contract.valuation_date
+            && input
+                .last_processed
+                .as_ref()
+                .is_none_or(|last| last.date < event.date)
+            && is_partial_redemption(contract, event);
+        if (unpaid_principal
+            || event.date >= date && matches!(event.kind, EventKind::CorporateAction(_)))
             && !config
                 .corporate_actions
                 .iter()
@@ -1867,6 +1998,57 @@ pub fn advance_cb_multi_block_lending_state(
             return Err(invalid(
                 "contractual corporate action lacks an ownership/payment schedule",
             ));
+        }
+    }
+    // Imported claims can predate the event log. Persist their record even
+    // after payment so later phases cannot recreate the same entitlement.
+    let mut s = input.clone();
+    for claim in &input.cash_claims {
+        let CbCashClaimKindV10::Coupon { coupon_index } = claim.kind else {
+            continue;
+        };
+        if !matches!(
+            claim.payer,
+            InstitutionalCashParty::Actor(InstitutionalActor::CbIssuer)
+        ) {
+            continue;
+        }
+        let Some(coupon) = contract.coupons.get(coupon_index) else {
+            return Err(invalid("unknown coupon claim index"));
+        };
+        if claim.earned_at > open
+            || claim.earned_at.date < contract.spec.spec.issue_date
+            || claim.payment_at.date != coupon.payment_date
+            || config
+                .coupon_records
+                .iter()
+                .any(|r| r.coupon_index == coupon_index && r.record_at != claim.earned_at)
+        {
+            return Err(invalid("misdated coupon claim"));
+        }
+        if !cb10_coupon_recorded(&s, coupon_index) {
+            s.legal
+                .processed_event_ids
+                .push(format!("coupon-record:{coupon_index}"));
+        }
+    }
+    let mut recorded = BTreeSet::new();
+    for r in &config.coupon_records {
+        let Some(coupon) = contract.coupons.get(r.coupon_index) else {
+            return Err(invalid("unknown coupon record index"));
+        };
+        if !recorded.insert(r.coupon_index)
+            || r.record_at.date < contract.spec.spec.issue_date
+            || r.record_at > cb10_at(coupon.payment_date, 0)
+        {
+            return Err(invalid("duplicate or misdated coupon record"));
+        }
+        if !input.issuer.defaulted
+            && r.record_at.date < date
+            && coupon.payment_date >= date
+            && !cb10_coupon_recorded(&s, r.coupon_index)
+        {
+            return Err(invalid("past coupon record requires seeded claim"));
         }
     }
     inst_unique(
@@ -1994,7 +2176,6 @@ pub fn advance_cb_multi_block_lending_state(
             return Err(invalid("multi-block tape skips live economic event"));
         }
     }
-    let mut s = input.clone();
     s.holders.sort_by(|a, b| a.block_id.cmp(&b.block_id));
     let before_cash = cb10_cash(input)?;
     let mut log = vec![];
@@ -2005,9 +2186,7 @@ pub fn advance_cb_multi_block_lending_state(
     let cash_growth = node.cash_account_gross_growth.checked()?;
     let asset_growth = node.issuer_noncash_asset_gross_growth.checked()?;
     let noncash = s.issuer.assets_including_cash_fen - s.issuer.cash_fen;
-    let grown = ExactRatio::integer(s.issuer.cash_fen)
-        .times(&cash_growth)?
-        .floor()?;
+    let grown = cash_growth.scaled_floor(s.issuer.cash_fen)?;
     if grown >= s.issuer.cash_fen {
         cb10_transfer(
             &mut log,
@@ -2028,14 +2207,9 @@ pub fn advance_cb_multi_block_lending_state(
         );
     }
     s.issuer.cash_fen = grown;
-    s.issuer.assets_including_cash_fen = inst_add(
-        grown,
-        ExactRatio::integer(noncash).times(&asset_growth)?.floor()?,
-    )?;
+    s.issuer.assets_including_cash_fen = inst_add(grown, asset_growth.scaled_floor(noncash)?)?;
     for h in &mut s.holders {
-        let grown = ExactRatio::integer(h.cash.free_cash_fen)
-            .times(&cash_growth)?
-            .floor()?;
+        let grown = cash_growth.scaled_floor(h.cash.free_cash_fen)?;
         let old = h.cash.free_cash_fen;
         h.cash.free_cash_fen = grown;
         if grown >= old {
@@ -2062,12 +2236,8 @@ pub fn advance_cb_multi_block_lending_state(
             h.cash.margin_collateral_fen,
         )?;
         for l in &mut h.loans {
-            l.restricted_proceeds_fen = ExactRatio::integer(l.restricted_proceeds_fen)
-                .times(&cash_growth)?
-                .floor()?;
-            l.margin_collateral_fen = ExactRatio::integer(l.margin_collateral_fen)
-                .times(&cash_growth)?
-                .floor()?;
+            l.restricted_proceeds_fen = cash_growth.scaled_floor(l.restricted_proceeds_fen)?;
+            l.margin_collateral_fen = cash_growth.scaled_floor(l.margin_collateral_fen)?;
         }
         h.cash.restricted_short_proceeds_fen = h
             .loans
@@ -2115,26 +2285,29 @@ pub fn advance_cb_multi_block_lending_state(
                     .ok_or_else(|| {
                         invalid("borrow-fee accrual requires the previous observed close")
                     })?;
-                let mark = inst_decimal(previous.close)?.times(&ExactRatio::integer(100))?;
-                fee = inst_add(
-                    fee,
-                    l.shares_due
-                        .times(&mark)?
-                        .times(&ExactRatio::new(
-                            inst_mul(u128::from(l.annual_fee_bps), days)?,
-                            3_650_000,
-                        )?)?
-                        .floor()?,
-                )?;
+                let mark = inst_decimal(previous.close)?;
+                let borrow = crate::state::rational_product_floor(
+                    &[
+                        l.shares_due.numerator,
+                        mark.numerator,
+                        100,
+                        u128::from(l.annual_fee_bps),
+                        days,
+                    ],
+                    &[l.shares_due.denominator, mark.denominator, 3_650_000],
+                )
+                .ok_or_else(|| invalid("borrow fee overflow"))?;
+                fee = inst_add(fee, borrow)?;
             }
-            let credit_fee = ExactRatio::new(
-                inst_mul(
+            let credit_fee = crate::state::rational_product_floor(
+                &[
                     h.cash.credit_facility_drawn_fen,
-                    inst_mul(u128::from(config.lending.annual_credit_fee_bps), days)?,
-                )?,
-                3_650_000,
-            )?
-            .floor()?;
+                    u128::from(config.lending.annual_credit_fee_bps),
+                    days,
+                ],
+                &[3_650_000],
+            )
+            .ok_or_else(|| invalid("credit fee overflow"))?;
             cb10_spend(
                 h,
                 fee,
@@ -2165,123 +2338,8 @@ pub fn advance_cb_multi_block_lending_state(
                 .default_date
                 .is_some_and(|d| d <= date))
     {
-        if contract.spec.spec.default_terms.equity_loss != 1.0
-            || !matches!(
-                contract.spec.spec.default_terms.policy,
-                crate::DefaultResolutionPolicy::BondRecovery
-                    | crate::DefaultResolutionPolicy::CashSettlement
-            )
-        {
-            return Err(CbPricingError::UnsupportedClause(
-                "multi-block default requires resolved total-equity-loss cash recovery".into(),
-            ));
-        }
-        let recovery = inst_decimal(contract.spec.spec.default_terms.recovery_rate)?;
-        let mut claims = vec![];
-        for h in &s.holders {
-            claims.push((CbClaimOwnerV10::Holder(h.block_id.clone()), h.active_bonds));
-        }
-        claims.push((CbClaimOwnerV10::PassiveOutside, s.issuer.external_bonds));
-        for (owner, q) in claims {
-            let mut amount =
-                ExactRatio::integer(lending_cash(q, s.issuer.principal_per_live_bond_fen)?)
-                    .times(&recovery)?
-                    .floor()?;
-            if contract.spec.spec.default_terms.accrued_coupon
-                && !s.cash_claims.iter().any(|c| {
-                    c.owner == owner
-                        && matches!(c.kind, CbCashClaimKindV10::Coupon { .. })
-                        && c.payment_at.date == date
-                })
-            {
-                for e in contract
-                    .events_on(date)
-                    .iter()
-                    .filter(|e| matches!(e.kind, EventKind::Coupon))
-                {
-                    amount = inst_add(amount, lending_resolved_cash(q, e.cash_amount)?)?;
-                }
-            }
-            cb10_claim(
-                &mut s,
-                format!("default:{owner:?}"),
-                owner,
-                CbCashClaimKindV10::Maturity,
-                &open,
-                &open,
-                amount,
-            )?;
-        }
-        for claim in &mut s.cash_claims {
-            if !claim.claim_id.starts_with("default:")
-                && claim.default_recovery_applies
-                && matches!(
-                    claim.payer,
-                    InstitutionalCashParty::Actor(InstitutionalActor::CbIssuer)
-                )
-            {
-                if !(matches!(claim.kind, CbCashClaimKindV10::Coupon { .. })
-                    && claim.payment_at.date == date
-                    && contract.spec.spec.default_terms.accrued_coupon)
-                {
-                    claim.amount_fen = ExactRatio::integer(claim.amount_fen)
-                        .times(&recovery)?
-                        .floor()?;
-                }
-                claim.payment_at = open.clone();
-            }
-        }
-        let total = s
-            .cash_claims
-            .iter()
-            .filter(|c| {
-                c.payment_at <= open
-                    && matches!(
-                        c.payer,
-                        InstitutionalCashParty::Actor(InstitutionalActor::CbIssuer)
-                    )
-            })
-            .try_fold(0, |a, c| inst_add(a, c.amount_fen))?;
-        if total > s.issuer.cash_fen {
-            s.cash_claims.sort_by(|a, b| a.claim_id.cmp(&b.claim_id));
-            let available = s.issuer.cash_fen;
-            let mut left = available;
-            let mut indices = vec![];
-            for (i, c) in s.cash_claims.iter_mut().enumerate() {
-                if c.payment_at <= open
-                    && matches!(
-                        c.payer,
-                        InstitutionalCashParty::Actor(InstitutionalActor::CbIssuer)
-                    )
-                {
-                    let cap = c.amount_fen;
-                    let paid = crate::state::rational_product_floor(&[cap, available], &[total])
-                        .ok_or_else(|| invalid("default allocation overflow"))?;
-                    c.amount_fen = paid;
-                    left -= paid;
-                    indices.push((i, cap));
-                }
-            }
-            for (i, cap) in indices {
-                if left > 0 && s.cash_claims[i].amount_fen < cap {
-                    s.cash_claims[i].amount_fen += 1;
-                    left -= 1;
-                }
-            }
-            if left != 0 {
-                return Err(invalid("default allocation remainder"));
-            }
-        }
-        s.issuer.retired_bonds = s.issuer.issued_bonds;
-        s.issuer.external_bonds = 0;
-        for h in &mut s.holders {
-            h.active_bonds = 0;
-        }
-        s.issuer.defaulted = true;
-        s.legal.pending_meeting = None;
-        s.legal.call_notice = None;
+        cb10_default(&mut s, contract, &open)?;
     }
-    cb10_register(&mut s, &open)?;
     cb10_phases(
         &mut s,
         config,
@@ -2290,9 +2348,6 @@ pub fn advance_cb_multi_block_lending_state(
         &mut log,
         &mut expected_loans,
     )?;
-    cb10_meeting_snapshot(&mut s, &open, config.lending.recuse_bondholders)?;
-    cb10_coupons(&mut s, config, contract, &open)?;
-    cb10_pay(&mut s, &open, &mut log)?;
     if node.execution.dividend_fen_per_share > 0 {
         for h in &mut s.holders {
             let quantity = h
@@ -2313,8 +2368,7 @@ pub fn advance_cb_multi_block_lending_state(
                 .loans
                 .iter()
                 .try_fold(ExactRatio::integer(0), |a, l| a.plus(&l.shares_due))?
-                .times(&ExactRatio::integer(node.execution.dividend_fen_per_share))?
-                .floor()?;
+                .scaled_floor(node.execution.dividend_fen_per_share)?;
             cb10_spend(
                 h,
                 owed,
@@ -2611,22 +2665,14 @@ pub fn advance_cb_multi_block_lending_state(
     }
     let (maturity, redemption) = lending_maturity(contract)?;
     if !s.issuer.defaulted
+        && s.issuer.principal_per_live_bond_fen > 0
         && (date == maturity
             || s.legal
                 .call_notice
                 .as_ref()
                 .is_some_and(|x| x.redemption_date == date))
     {
-        let owners = s
-            .holders
-            .iter()
-            .map(|h| (CbClaimOwnerV10::Holder(h.block_id.clone()), h.active_bonds))
-            .chain(std::iter::once((
-                CbClaimOwnerV10::PassiveOutside,
-                s.issuer.external_bonds,
-            )))
-            .collect::<Vec<_>>();
-        for (owner, q) in owners {
+        for (owner, q) in cb10_bond_owners(&s) {
             let (kind, payment, amount) = if let Some(call) = &s.legal.call_notice
                 && call.redemption_date == date
             {
@@ -2647,7 +2693,7 @@ pub fn advance_cb_multi_block_lending_state(
                             .first()
                             .is_some_and(|c| c.clean_price)
                         {
-                            cb10_accrued(contract, &s, &owner, q, date)?
+                            cb10_accrued(contract, &s, q, date)?
                         } else {
                             0
                         },
@@ -2655,18 +2701,13 @@ pub fn advance_cb_multi_block_lending_state(
                 )
             } else {
                 (CbCashClaimKindV10::Maturity, end.clone(), {
-                    let basis = inst_decimal(contract.outstanding_principal_after_events_at(
+                    let basis = contract.outstanding_principal_after_events_at(
                         (date - contract.valuation_date) as f64 / 365.0,
-                    ))?
-                    .times(&ExactRatio::integer(100))?;
-                    if basis.numerator == 0 {
+                    );
+                    if basis == 0. {
                         return Err(invalid("missing live maturity principal basis"));
                     }
-                    inst_decimal(redemption)?
-                        .times(&ExactRatio::integer(lending_cash(q, 100)?))?
-                        .times(&ExactRatio::integer(s.issuer.principal_per_live_bond_fen))?
-                        .times(&ExactRatio::new(basis.denominator, basis.numerator)?)?
-                        .floor()?
+                    lending_bond_cash(q, s.issuer.principal_per_live_bond_fen, redemption, basis)?
                 })
             };
             cb10_claim(
@@ -2693,8 +2734,6 @@ pub fn advance_cb_multi_block_lending_state(
         &mut log,
         &mut expected_loans,
     )?;
-    cb10_register(&mut s, &end)?;
-    cb10_pay(&mut s, &end, &mut log)?;
     s.last_exchange_session = Some(date);
     s.last_processed = Some(end);
     cb10_validate(&s)?;
@@ -3213,8 +3252,7 @@ fn cb10_observe_close(
             let close = inst_decimal(observation.close)?.times(&ExactRatio::integer(100))?;
             let level = ExactRatio::integer(s.issuer.conversion_price_fen)
                 .times(&inst_decimal(rule.threshold)?)?;
-            let comparison = inst_mul(close.numerator, level.denominator)?
-                .cmp(&inst_mul(level.numerator, close.denominator)?);
+            let comparison = close.checked_cmp(&level)?;
             let hit = match rule.direction {
                 crate::TriggerDirection::AtLeast => comparison.is_ge(),
                 crate::TriggerDirection::Greater => comparison.is_gt(),
@@ -3229,6 +3267,10 @@ fn cb10_observe_close(
             eligible[i] = h.iter().filter(|v| **v).count() >= rule.required_days;
         }
     }
+    eligible[0] &= c
+        .live_events_on(execution.date)
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::IssuerCall { .. }));
     execution.call_eligible = eligible[0];
     execution.reset_eligible = eligible[1];
     execution.put_eligible = eligible[2];

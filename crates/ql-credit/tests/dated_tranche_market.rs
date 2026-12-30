@@ -513,3 +513,159 @@ fn no_independent_quote_risk_through_a_rank_deficient_boundary() {
     assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before);
     let _ = guard.stop();
 }
+
+fn one_year_fit<T: Real>(
+    quotes: &[(f64, T, T)],
+    mean: T,
+    clock_mark: Option<T>,
+    budget: usize,
+) -> Result<ql_credit::TrancheMarketFit<T>, TrancheMarketError> {
+    let mut low = 0.;
+    let tranches = quotes
+        .iter()
+        .map(|&(high, run, up)| {
+            let deal = DatedSyntheticTranche::from_periods(
+                vec![period(0, 365, 0)],
+                DayCounter::Act365Fixed,
+                terms(low, high, 365, run, up),
+            )
+            .unwrap();
+            low = high;
+            deal
+        })
+        .collect();
+    DatedTrancheMarket {
+        reference_date: day(0),
+        max_loss: low,
+        index_clock: clock_mark.into_iter().map(|m| (day(365), m)).collect(),
+        pillars: vec![TrancheQuotePillar {
+            date: day(365),
+            index_loss: mean,
+            tranches,
+        }],
+    }
+    .calibrate(
+        &FlatForwardCurve::new(day(0), T::zero()),
+        &DayCounter::Act365Fixed,
+        dates(),
+        grid(),
+        TrancheCalibrationSettings {
+            max_trade_prices: budget,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn adjacent_quoted_strikes_keep_their_own_loss_and_quote_risk() {
+    let a = 0.5;
+    let b = 0.5f64.next_up();
+    let width = b - a;
+    fn fit<T: Real>(
+        a: f64,
+        b: f64,
+        q: T,
+        r: T,
+    ) -> Result<ql_credit::TrancheMarketFit<T>, TrancheMarketError> {
+        let c = T::from_f64;
+        one_year_fit(
+            &[(a, c(0.), c(0.5)), (b, r, q), (1., c(0.), c(0.125))],
+            c(0.3125),
+            None,
+            usize::MAX,
+        )
+    }
+    // Each annual loss fraction solves x=(upfront+running)/(1+running).
+    // Cumulative equity 0.25 plus this thin layer rounds back to 0.25.
+    type J = Dual2<2>;
+    for r in [0., 1e-16, 0.0625] {
+        let q = 0.25 - 0.75 * r;
+        let f = fit(a, b, J::variable(q, 0), J::variable(r, 1)).unwrap();
+        let loss = f.layer_losses[0][1] / width;
+        close(loss.val, 0.25, 2e-16);
+        close(loss.d1[0], 1. / (1. + r), 3e-16);
+        close(loss.d1[1], 0.75 / (1. + r), 3e-16);
+        close(loss.d2[0][1], -1. / (1. + r).powi(2), 5e-16);
+        for residual in &f.upfront_residuals[0] {
+            close(residual.val, 0., 2e-16);
+        }
+        assert_eq!(f.trade_prices, 7);
+    }
+    assert!(matches!(
+        fit(a, b, 0.75, 0.),
+        Err(TrancheMarketError::Surface(TrancheError::InconsistentLoss))
+    ));
+    let _guard = ql_ad::TapeScope::guard_with_hessian();
+    let q = ql_ad::TapeScope::with_active(|t| t.input(0.25));
+    let f = fit(a, b, q, ql_ad::TapeVar::zero()).unwrap();
+    let value = f.layer_losses[0][1];
+    close(
+        ql_ad::TapeScope::gradient_from(value).gradient(q),
+        width,
+        1e-31,
+    );
+}
+
+#[test]
+fn senior_roundoff_preserves_index_rounding_and_only_exposes_quote_residual_risk() {
+    fn fit<T: Real>(
+        mean: T,
+        q: T,
+        budget: usize,
+    ) -> Result<ql_credit::TrancheMarketFit<T>, TrancheMarketError> {
+        let c = T::from_f64;
+        let b = 0.5f64.next_up();
+        one_year_fit(&[(0.5, c(0.), c(0.5)), (b, c(0.), q)], mean, None, budget)
+    }
+    let width = 0.5f64.next_up() - 0.5;
+    // At 0.25 the senior loss adds half an ulp to the even index.
+    // The following quote moves the correctly rounded index up one bit.
+    let f = fit(0.25, 0.25, 8).unwrap();
+    assert_eq!(f.trade_prices, 8);
+    assert_eq!(f.layer_losses[0], [0.25, 0.25 * width]);
+    assert_eq!(f.upfront_residuals[0], [0., 0.]);
+    assert_eq!(fit(0.25, 0.25, 7).unwrap_err(), TrancheMarketError::Budget);
+    assert_eq!(
+        fit(0.25, 0.25f64.next_up(), 8).unwrap_err(),
+        TrancheMarketError::Repricing {
+            pillar: 0,
+            layer: 1
+        }
+    );
+    type J = Dual2<2>;
+    let f = fit(J::variable(0.25f64.next_up(), 0), J::variable(0.3, 1), 8).unwrap();
+    let loss = f.layer_losses[0][1];
+    assert_eq!(
+        (loss.val, loss.d1, loss.d2),
+        (width * 0.3, [1., 0.], [[0.; 2]; 2])
+    );
+    assert_eq!(f.upfront_residuals[0][1].d1, [1. / width, -1.]);
+}
+
+#[test]
+fn repeated_reverse_index_marks_require_shared_risk() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard_with_hessian();
+    let c = TapeVar::from_f64;
+    let mean = TapeScope::with_active(|a| a.input(0.375));
+    let independent = TapeScope::with_active(|a| a.input(0.375));
+    let price = |mark| {
+        one_year_fit(
+            &[(0.5, c(0.), c(0.5)), (1., c(0.), c(0.25))],
+            mean,
+            Some(mark),
+            4,
+        )
+    };
+    let before = TapeScope::with_active(|a| a.len());
+    assert_eq!(
+        price(independent).unwrap_err(),
+        TrancheMarketError::Input(TrancheError::UndefinedRisk)
+    );
+    assert_eq!(TapeScope::with_active(|a| a.len()), before);
+    let fit = price(mean).unwrap();
+    assert_eq!(
+        TapeScope::gradient_from(fit.layer_losses[0][1]).gradient(mean),
+        1.
+    );
+}

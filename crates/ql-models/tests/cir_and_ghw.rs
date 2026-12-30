@@ -4,6 +4,106 @@ use ql_models::*;
 use ql_time::Date;
 
 #[test]
+fn cir_bond_options_keep_zero_coupon_risk_and_empty_bond_put_parity() {
+    let c = Dual::<1>::from_value;
+    let cir = CirShortRateParams::new(c(0.03), c(0.3), c(0.04), c(0.1));
+    let shifted = ExtendedCirModel::from_cir(cir);
+    let curve = FlatForwardCurve::new(Date(0), c(0.035));
+    let amount = Dual::variable(0., 0);
+    for (put, pe, pm) in [
+        (
+            cir.coupon_bond_option(1., &[2.], &[amount], c(1.), false),
+            cir.discount_factor(1.),
+            cir.discount_factor(2.),
+        ),
+        (
+            shifted.coupon_bond_option(&curve, 1., &[2.], &[amount], c(1.), false),
+            curve.discount_factor(1.),
+            curve.discount_factor(2.),
+        ),
+    ] {
+        let price = put.unwrap();
+        assert_eq!(price.val, pe.val);
+        assert_eq!(price.d[0], -pm.val);
+    }
+    let times = [2., 3.];
+    let cash = [amount, c(1.)];
+    let call = cir
+        .coupon_bond_option(1., &times, &cash, c(0.98), true)
+        .unwrap();
+    let put = cir
+        .coupon_bond_option(1., &times, &cash, c(0.98), false)
+        .unwrap();
+    assert!(((call - put).d[0] - cir.discount_factor(2.).val).abs() < 1e-12);
+    assert!(
+        cir.coupon_bond_option(1., &times, &[c(-0.02), c(1.)], c(0.98), true)
+            .is_err()
+    );
+}
+
+#[test]
+fn cir_feller_ratio_keeps_the_scale_of_small_nonzero_coefficients() {
+    let cir = CirShortRateParams::new(0.03, 1e-16, 1e-16, 1e-15);
+    let h = HestonParams {
+        v0: cir.r0,
+        kappa: cir.kappa,
+        theta: cir.theta,
+        sigma_v: cir.sigma,
+        rho: 0.,
+    };
+    for ratio in [cir.feller_ratio(), h.feller_ratio()] {
+        assert!((ratio - 0.02).abs() < 1e-16);
+    }
+    assert!(!cir.satisfies_feller() && !h.satisfies_feller());
+    let underflow = CirShortRateParams::new(0.03, 1e-166, 1e-166, 1e-151);
+    assert!((underflow.feller_ratio() / 2e-30 - 1.).abs() < 1e-14);
+    assert_eq!(
+        CirShortRateParams::new(0., 0., 1., 1e-320).feller_ratio(),
+        0.
+    );
+    for (kappa, theta, sigma) in [(1e308_f64, 1e-314, 1e-155), (1e-300, 1e300, 1e155)] {
+        let expected = 2. * (kappa * theta) / sigma / sigma;
+        let x = CirShortRateParams::new(0.03, kappa, theta, sigma).feller_ratio();
+        assert!((x / expected - 1.).abs() < 1e-12, "{x}");
+    }
+}
+
+#[test]
+fn cir_swaption_requires_future_ordered_payments_and_tiny_noise_retains_time_value() {
+    let cir = CirShortRateParams::new(0.03, 1.2, 0.04, 0.1);
+    for times in [[0.5, 0.8], [3., 2.], [2., 2.]] {
+        assert!(
+            cir.swaption_jamshidian(1., &times, &[1., 1.], 0.04, true)
+                .is_err()
+        );
+    }
+    // Missing accruals retain the unit-year convention shared with Hull–White.
+    assert_eq!(
+        cir.swaption_jamshidian(1., &[2., 3.], &[], 0.04, true),
+        cir.swaption_jamshidian(1., &[2., 3.], &[1., 1.], 0.04, true),
+    );
+    assert!(matches!(
+        cir.coupon_bond_option(1., &[2.], &[1e100], 1e-300, true),
+        Err(ql_math::MathError::NonFiniteEvaluation)
+    ));
+    // Small-noise ATM coefficient from the variance of the linearized short rate.
+    let limit = 0.025_014_787_414_153_67;
+    for sigma in [1e-6, 1e-8, 1e-12, -1e-8] {
+        let cir = CirShortRateParams { sigma, ..cir };
+        let k = cir.discount_factor(2.) / cir.discount_factor(1.);
+        for call in [true, false] {
+            let price = cir.zcb_call_put(1., 2., k, call);
+            assert!(
+                (price / sigma.abs() - limit).abs() < 1e-9,
+                "{sigma} {price}"
+            );
+            let bond = cir.coupon_bond_option(1., &[2.], &[1.], k, call).unwrap();
+            assert!((bond / sigma.abs() - limit).abs() < 1e-9, "{sigma} {bond}");
+        }
+    }
+}
+
+#[test]
 fn cir_and_extended_cir_match_quantlib_short_expiry_oracle_curve_fit_and_jamshidian() {
     // 1. Reproduce QuantLib `testCoxIngersollRossShortExpiryBondOptions` 15-digit reference values!
     let cir = CirShortRateParams::new(0.03, 0.3, 0.04, 0.1);
@@ -373,6 +473,12 @@ fn cir_and_extended_cir_bond_option_validation_and_tape_rollback() {
     let curve_tv = FlatForwardCurve::new(Date(0), TapeVar::from_f64(0.035));
     let cf_tv = [TapeVar::from_f64(0.04), TapeVar::from_f64(1.04)];
     let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        cir_tv
+            .swaption_jamshidian(-1., &[2., 3.], &[1., 1.], r0_tv, true)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
     assert!(price_cir_bond_option(&cir_tv, 1.0, &[2.0, 3.0], &cf_tv, strike_tv, true).is_err());
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     assert!(
@@ -393,4 +499,201 @@ fn cir_and_extended_cir_bond_option_validation_and_tape_rollback() {
     .unwrap();
     assert!(ok.all_lanes_finite() && ok.val() > 0.0);
     drop(guard.stop());
+}
+
+#[test]
+fn ghw_analytic_exposures_resolve_short_and_stiff_intervals() {
+    // The constant-speed formulas also apply to the interval between consecutive floats.
+    for a in [0_f64, 0.1, 1e6] {
+        let model = GeneralizedHullWhite::constant_hull_white(a, 0.2);
+        for (start, end) in [(0., 1.), (1., 1_f64.next_up())] {
+            let dt = end - start;
+            let moment = |k: f64| if k == 0. { dt } else { -(-k * dt).exp_m1() / k };
+            assert!((model.analytic_hw_b(start, end) / moment(a) - 1.).abs() < 5e-15);
+            assert!((model.analytic_hw_v(start, end) / (0.04 * moment(2. * a)) - 1.).abs() < 5e-15);
+        }
+    }
+    // Independent 75-digit integration, with linear reversion and volatility on [0,1].
+    for (a0, a1, b, v) in [
+        (
+            0.,
+            1e6,
+            0.001_253_314_137_315_500_3,
+            2.000_000_500_000_812_7e-8,
+        ),
+        (1e6, 0., 1.000_001_000_003e-6, 3.543_907_812_589_398e-5),
+    ] {
+        let model = GeneralizedHullWhite::hull_white(
+            vec![0., 1.],
+            vec![a0, a1],
+            vec![0., 1.],
+            vec![0.15, 0.2],
+        );
+        assert!((model.analytic_hw_b(0., 1.) / b - 1.).abs() < 2e-13);
+        assert!((model.analytic_hw_v(0., 1.) / v - 1.).abs() < 2e-13);
+    }
+}
+
+#[test]
+fn ghw_zero_noise_limit_and_empty_coupon_bond_payoff() {
+    let curve = FlatForwardCurve::new(Date(0), 0.);
+    let c = Dual2::<1>::from_value;
+    let vega = 1. / std::f64::consts::TAU.sqrt();
+    for vol in [0., 1e-200, 1e-18] {
+        let model = GeneralizedHullWhite::constant_hull_white(c(0.), Dual2::variable(vol, 0));
+        let price = model.analytic_hw_zcb_option(
+            &FlatForwardCurve::new(Date(0), c(0.)),
+            1.,
+            2.,
+            c(1.),
+            true,
+        );
+        assert!((price.val - vega * vol).abs() <= 2e-15 * vol);
+        assert!((price.d1[0] - vega).abs() < 2e-15);
+        let tree = GeneralizedHullWhite::constant_hull_white(0., vol)
+            .build_tree(&curve, &[0., 1., 2.])
+            .unwrap();
+        assert!((tree.dx[1] - 3f64.sqrt() * vol).abs() <= 2e-15 * vol);
+        // The two-step tree has one in-the-money branch of probability 1/6.
+        let expected = 3f64.sqrt() * vol / 6.;
+        assert!((tree.zcb_option(1, 2, 1., true) - expected).abs() <= 2e-15 * vol);
+        let put = tree.coupon_bond_option(1, &[(1, 0.97)], 0.8, false);
+        assert!((put - 0.8).abs() < 2e-15);
+    }
+    let curve = FlatForwardCurve::new(Date(0), 1e-18);
+    let price = GeneralizedHullWhite::constant_hull_white(0., 0.)
+        .analytic_hw_zcb_option(&curve, 1., 2., 1., false);
+    assert!((price / 1e-18 - 1.).abs() < 2e-15);
+}
+
+#[test]
+fn ghw_irregular_tree_matches_conditional_ou_moments() {
+    let curve = FlatForwardCurve::new(Date(0), 0.03);
+    let grid = [0., 1., 1.00001, 1.3, 1.31, 1.4];
+    for model in [
+        GeneralizedHullWhite::constant_hull_white(1., 0.1),
+        GeneralizedHullWhite::constant_black_karasinski(5., 0.2),
+        GeneralizedHullWhite::hull_white(vec![0.], vec![0.1], vec![0., 1.], vec![0.1, 0.]),
+    ] {
+        let tree = model.build_tree(&curve, &grid).unwrap();
+        for (i, pair) in grid.windows(2).enumerate() {
+            let dt = pair[1] - pair[0];
+            let a = model.speed_at(pair[0]);
+            let sigma = model.vol_at(pair[0]);
+            let variance = sigma * sigma * -(-2. * a * dt).exp_m1() / (2. * a);
+            let d = tree.dx[i + 1];
+            let n = tree.level_size(i + 1);
+            let mut probabilities = Vec::new();
+            for node in 0..n {
+                let mut indicator = vec![0.; n];
+                indicator[node] = 1.;
+                probabilities.push(tree.rollback_step(i, &indicator));
+            }
+            for j in 0..tree.level_size(i) {
+                let mean = (tree.j_min[i] as f64 + j as f64) * tree.dx[i] * (-a * dt).exp();
+                let mut moments = [0.; 3];
+                for (k, values) in probabilities.iter().enumerate() {
+                    let p = values[j] * (tree.short_rate(i, j) * dt).exp();
+                    assert!(p >= 0.);
+                    let y = (tree.j_min[i + 1] as f64 + k as f64) * d - mean;
+                    moments[0] += p;
+                    moments[1] += p * y;
+                    moments[2] += p * y * y;
+                }
+                assert!((moments[0] - 1.).abs() < 2e-15);
+                assert!(moments[1].abs() < 2e-15 * d.max(1.));
+                assert!((moments[2] - variance).abs() <= 5e-14 * variance + 1e-30 * d * d);
+            }
+        }
+    }
+}
+
+#[test]
+fn ghw_tree_recovers_tiny_forwards_and_deep_discounts() {
+    for rate in [1e-18, 0.03, 700.] {
+        let curve = FlatForwardCurve::new(Date(0), rate);
+        for model in [
+            GeneralizedHullWhite::constant_hull_white(0.1, 0.02),
+            GeneralizedHullWhite::constant_black_karasinski(0.1, 0.2),
+        ] {
+            let tree = model.build_uniform_tree(&curve, 1., 4).unwrap();
+            assert!((tree.short_rate(0, 0) / rate - 1.).abs() < 3e-14);
+            assert!((tree.state_price_discount(4) / curve.discount_factor(1.) - 1.).abs() < 4e-12);
+        }
+    }
+}
+
+#[test]
+fn ghw_unattainable_discount_restores_tape() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    let _guard = TapeScope::guard_with_hessian();
+    let rate = TapeScope::with_active(|t| t.input(-0.02));
+    let curve = FlatForwardCurve::new(Date(0), rate);
+    let model = GeneralizedHullWhite::constant_black_karasinski(
+        TapeVar::from_f64(0.1),
+        TapeVar::from_f64(0.2),
+    );
+    let nodes = || TapeScope::with_active(|t| t.len());
+    let before = nodes();
+    assert!(model.build_tree(&curve, &[0., 1., 2.]).is_err());
+    assert_eq!(nodes(), before);
+}
+
+#[test]
+fn ghw_tree_validates_impossible_curves_and_degenerate_grids() {
+    let curve = FlatForwardCurve::new(Date(0), 0.03);
+    let bk = GeneralizedHullWhite::constant_black_karasinski(0.1, 0.2);
+    let hw = GeneralizedHullWhite::constant_hull_white(0.1, 0.02);
+    for model in [&bk, &hw] {
+        assert!(
+            model
+                .build_tree(&FlatForwardCurve::new(Date(0), 1000.), &[0., 1.])
+                .is_err()
+        );
+        for grid in [&[][..], &[0.], &[1., 2.], &[0., 0.], &[0., f64::INFINITY]] {
+            assert!(model.build_tree(&curve, grid).is_err());
+        }
+        assert!(model.build_uniform_tree(&curve, 1., 0).is_err());
+        assert!(model.build_uniform_tree(&curve, 1., usize::MAX).is_err());
+        let tiny = FlatForwardCurve::new(Date(0), 745.);
+        let tree = model.build_tree(&tiny, &[0., 0.5, 1.]).unwrap();
+        assert_eq!(tree.state_price_discount(2), tiny.discount_factor(1.));
+    }
+    assert!(
+        bk.build_tree(&FlatForwardCurve::new(Date(0), 0.), &[0., 1.])
+            .is_err()
+    );
+    let mut sigma = Dual::<1>::from_value(0.05);
+    sigma.d[0] = f64::NAN;
+    let bad = GeneralizedHullWhite::constant_hull_white(Dual::from_value(0.1), sigma);
+    let curve = FlatForwardCurve::new(Date(0), Dual::from_value(0.02));
+    assert!(bad.build_uniform_tree(&curve, 1., 2).is_err());
+}
+
+#[test]
+fn ghw_tree_constant_scale_risk_and_convergence() {
+    let c = Dual2::<1>::from_value;
+    let rate = c(0.03);
+    let curve = FlatForwardCurve::new(Date(0), rate);
+    for sigma in [0., 1e-200, 1e-18, 0.02] {
+        let v = Dual2::variable(sigma, 0);
+        for model in [
+            GeneralizedHullWhite::constant_hull_white(c(0.1), v),
+            GeneralizedHullWhite::constant_black_karasinski(c(0.1), v),
+        ] {
+            let tree = model.build_uniform_tree(&curve, 2., 8).unwrap();
+            let df = tree.discount_bond(8);
+            assert!((df.val - (-0.06f64).exp()).abs() < 1e-14);
+            assert!(df.d1[0].abs() < 2e-14 && df.d2[0][0].abs() < 2e-13);
+        }
+    }
+    let curve = FlatForwardCurve::new(Date(0), 0.03);
+    let model = GeneralizedHullWhite::constant_hull_white(0.05, 0.02);
+    let reference = model.analytic_hw_zcb_option(&curve, 1., 2., 0.97, true);
+    let error = |n| {
+        let tree = model.build_uniform_tree(&curve, 2., n).unwrap();
+        (tree.zcb_option(n / 2, n, 0.97, true) - reference).abs()
+    };
+    let (a, b, c) = (error(16), error(64), error(256));
+    assert!(b < 0.3 * a && c < 0.3 * b && c < 1.2e-5);
 }

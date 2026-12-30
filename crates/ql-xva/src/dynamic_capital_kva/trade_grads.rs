@@ -1,13 +1,17 @@
 //! Optional Jarrow–Yildirim (`InfJy`) Overlay, Option Forward Observables, Analytical
 //! Trade State Gradients (`<T: Real>` and `TapeVar8`), and CVA Differential Labels `(Y, Z, CS)`.
 
+mod cashflows;
+pub(super) use cashflows::gap_gradients;
+
 use super::*;
 use crate::cam_amc_cube::XccyLegKind;
-use crate::cg_xva_checkpoint::date_window_lo;
-use crate::cg_xva_extensions::TradePrecompEntry;
-use crate::cg_xva_simd_aad::SimdPricingCtx;
+use crate::cg_xva_extensions::{CdsHazard, TradePrecompEntry};
+use crate::cg_xva_simd_aad::{SimdPricingCtx, lift_fx_option, needs_scalar_black};
 use ql_ad::{Real, TapeVar8};
 use ql_curves::{YieldTermStructure, ZeroCurve};
+use ql_math::sample_moments::OrderedSum;
+use ql_math::scaled_math::forward_gap;
 use ql_mc::PhiloxRng;
 use ql_models::{CrossAssetModel, InfJyComponent, IrLgm1fParametrization};
 
@@ -15,7 +19,17 @@ use ql_models::{CrossAssetModel, InfJyComponent, IrLgm1fParametrization};
 // 1. Optional Jarrow–Yildirim (`InfJy`) 2-Factor Inflation Overlay
 // ===========================================================================
 
+struct JyPayment<T> {
+    trade: usize,
+    time: f64,
+    real_h: f64,
+    cash: T,
+    inflation_leg: T,
+}
+
 pub(crate) struct InfJyPathSim<T: Real> {
+    pub(super) initial_inflation_delta: T,
+    payments: Vec<Vec<JyPayment<T>>>,
     pub(crate) t0_per_trade: Vec<T>,
     pub(crate) v_all: Vec<T>,
     pub(crate) cf_all: Vec<T>,
@@ -71,33 +85,14 @@ pub(crate) fn build_inf_jy_component<T: Real>(
 fn unpivoted_cholesky_3x3<T: Real>(cov: [[T; 3]; 3]) -> [T; 6] {
     let (c00, c01, c02) = (cov[0][0], cov[0][1], cov[0][2]);
     let (c11, c12, c22) = (cov[1][1], cov[1][2], cov[2][2]);
-    let (l00, l10, l20) = if c00.val() > 1e-28 {
-        let s = c00.sqrt();
-        (s, c01 / s, c02 / s)
-    } else {
-        (T::zero(), T::zero(), T::zero())
-    };
-    let s11 = c11 - l10 * l10;
-    let s12 = c12 - l10 * l20;
-    let s22 = c22 - l20 * l20;
-    let (l11, l21, l22) = if s11.val() > 1e-28 {
-        let s = s11.sqrt();
-        let l21 = s12 / s;
-        let r22 = s22 - l21 * l21;
-        let l22 = if r22.val() > 1e-28 {
-            r22.sqrt()
-        } else {
-            T::zero()
-        };
-        (s, l21, l22)
-    } else {
-        let l22 = if s22.val() > 1e-28 {
-            s22.sqrt()
-        } else {
-            T::zero()
-        };
-        (T::zero(), T::zero(), l22)
-    };
+    let root = |v: T| if v.val() > 0. { v.sqrt() } else { T::zero() };
+    let divide = |x: T, s: T| if s.val() > 0. { x / s } else { T::zero() };
+    let l00 = root(c00);
+    let l10 = divide(c01, l00);
+    let l20 = divide(c02, l00);
+    let l11 = root(c11 - l10 * l10);
+    let l21 = divide(c12 - l10 * l20, l11);
+    let l22 = root(c22 - l20 * l20 - l21 * l21);
     [l00, l10, l20, l11, l21, l22]
 }
 
@@ -113,8 +108,9 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
     cam_nums: &[T],
     np: usize,
     seed: u64,
-    need_cfd: bool,
+    options: &DynamicCapitalKvaOptions<T>,
 ) -> DynResult<InfJyPathSim<T>> {
+    let need_cfd = options.need_cf_date();
     let (real_curve, jy) = build_inf_jy_component(overlay, &cam.ir[0], dom_curve)?;
 
     let n_sim = sim_times.len();
@@ -124,11 +120,9 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
     let n_tr = overlay.trades.len();
 
     let mut steps = Vec::with_capacity(n_sim.saturating_sub(1));
-    let mut step_chol = Vec::with_capacity(n_sim.saturating_sub(1));
     for s in 0..n_sim.saturating_sub(1) {
         let stp = jy.step_kernel(dom_curve, &real_curve, sim_times[s], sim_times[s + 1])?;
-        step_chol.push(unpivoted_cholesky_3x3(stp.covariance));
-        steps.push(stp);
+        steps.push((stp, unpivoted_cholesky_3x3(stp.covariance)));
     }
 
     // Evolve (z_r, y_I) conditional on the already-simulated domestic nominal z_0 path via the
@@ -141,8 +135,7 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
         let p_plus = 2 * pair;
         let p_minus = p_plus + 1;
         let has_minus = p_minus < np;
-        for (s, (stp, &[l00, l10, l20, l11, l21, l22])) in steps.iter().zip(&step_chol).enumerate()
-        {
+        for (s, &(stp, [l00, l10, l20, l11, l21, l22])) in steps.iter().enumerate() {
             let draw = rng.normal4(pair as u64, (s as u32).wrapping_add(0x1000));
             for &(p, sgn) in &[(p_plus, 1.0), (p_minus, -1.0)] {
                 if p == p_minus && !has_minus {
@@ -150,7 +143,7 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
                 }
                 let z0_prev = cam_states[(s * np + p) * dim + z0_idx];
                 let z0_next = cam_states[((s + 1) * np + p) * dim + z0_idx];
-                let xi0 = if l00.val() > 1e-14 {
+                let xi0 = if l00.val() > 0. {
                     (z0_next - z0_prev) / l00
                 } else {
                     T::zero()
@@ -164,8 +157,17 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
         }
     }
 
+    let mut initial_inflation_delta = OrderedSum::default();
+    let mut payments: Vec<Vec<JyPayment<T>>> = (0..nt * np).map(|_| Vec::new()).collect();
     let mut t0_per_trade = Vec::with_capacity(n_tr);
     for tr in &overlay.trades {
+        let n = if tr.receive_inflation {
+            tr.notional
+        } else {
+            -tr.notional
+        };
+        initial_inflation_delta
+            .add(n * jy.real_ir().h(tr.maturity) * real_curve.discount_factor(tr.maturity));
         t0_per_trade.push(jy.zciis_npv(
             dom_curve,
             &real_curve,
@@ -181,21 +183,26 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
     let mut v_all = vec![T::zero(); nt * np];
     let mut cf_all = vec![T::zero(); nt * np];
     let mut cf_date_all = vec![T::zero(); if need_cfd { nt * np } else { 0 }];
-    let mut v_tr = vec![T::zero(); n_tr * nt * np];
-    let mut cf_tr = vec![T::zero(); n_tr * nt * np];
-    let mut cf_date_tr = vec![T::zero(); if need_cfd { n_tr * nt * np } else { 0 }];
+    let per_trade = if options.compute_euler_allocation {
+        n_tr * nt * np
+    } else {
+        0
+    };
+    let mut v_tr = vec![T::zero(); per_trade];
+    let mut cf_tr = vec![T::zero(); per_trade];
+    let mut cf_date_tr = vec![T::zero(); if need_cfd { per_trade } else { 0 }];
     let mut dv_dz0_all = vec![T::zero(); nt * np];
-    let mut dv_dz0_tr = vec![T::zero(); n_tr * nt * np];
+    let mut dv_dz0_tr = vec![T::zero(); per_trade];
     let mut dv_dzr_neg_all = vec![T::zero(); nt * np];
-    let mut dv_dzr_neg_tr = vec![T::zero(); n_tr * nt * np];
+    let mut dv_dzr_neg_tr = vec![T::zero(); per_trade];
     let mut dv_dyi_all = vec![T::zero(); nt * np];
-    let mut dv_dyi_tr = vec![T::zero(); n_tr * nt * np];
+    let mut dv_dyi_tr = vec![T::zero(); per_trade];
     let h_r_exp: Vec<f64> = exp_times.iter().map(|&t| jy.real_ir().h(t).val()).collect();
 
     let mut prev_t = 0.0;
     for (m, (&t_m, &sk)) in exp_times.iter().zip(exp_to_sim).enumerate() {
         let dt = t_m - prev_t;
-        let t_dlo = need_cfd.then(|| date_window_lo(t_m, prev_t)).flatten();
+        let gap = options.gap_window(m, exp_times);
         for p in 0..np {
             let idx = m * np + p;
             let z0 = cam_states[(sk * np + p) * dim + z0_idx];
@@ -203,6 +210,14 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
             let yi = yi_sim[sk * np + p];
             let n0_m = cam_nums[sk * np + p];
 
+            let [
+                mut mark,
+                mut cash,
+                mut dated,
+                mut nominal,
+                mut real,
+                mut inflation,
+            ] = [OrderedSum::default(); 6];
             for (ji, tr) in overlay.trades.iter().enumerate() {
                 let sgn = if tr.receive_inflation {
                     T::one()
@@ -217,9 +232,9 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
                     let k_g = (T::one() + tr.fixed_rate).powf(tr.maturity);
                     let cpi_leg = yi.exp() * pr;
                     let fix_leg = pn * k_g;
-                    let val = tr.notional * sgn * (cpi_leg - fix_leg);
-                    let dh0 = cam.ir[0].h(tr.maturity) - cam.ir[0].h(t_m);
-                    let dhr = jy.real_ir().h(tr.maturity) - jy.real_ir().h(t_m);
+                    let val = tr.notional * sgn * forward_gap(pr, fix_leg, yi, cpi_leg);
+                    let dh0 = cam.ir[0].h_increment(t_m, tr.maturity);
+                    let dhr = jy.real_ir().h_increment(t_m, tr.maturity);
                     // d(fix_leg)/dz0 = -dh0 * fix_leg => d(-fix_leg)/dz0 = +dh0 * fix_leg
                     let g_z0 = tr.notional * sgn * dh0 * fix_leg;
                     let g_yi = tr.notional * sgn * cpi_leg;
@@ -228,45 +243,72 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
                 } else {
                     (T::zero(), T::zero(), T::zero(), T::zero())
                 };
-                let eval_cf = |lo: f64| -> T {
-                    if !time_in_interval(tr.maturity, lo, t_m) {
-                        return T::zero();
-                    }
-                    let Some(pk) = nearest_time_index(sim_times, tr.maturity) else {
-                        return T::zero();
-                    };
-                    let y_mat = yi_sim[pk * np + p];
-                    let k_g = (T::one() + tr.fixed_rate).powf(tr.maturity);
-                    let cf_raw = tr.notional * sgn * (y_mat.exp() - k_g);
-                    if tr.maturity < t_m - time_tol(t_m) {
-                        cf_raw * (n0_m / cam_nums[pk * np + p])
+                let current = dt > 0. && CashflowWindow::new(prev_t, t_m).contains(tr.maturity);
+                let unpaid = gap.is_some_and(|window| window.contains(tr.maturity));
+                let (mut cft, mut cfd) = (T::zero(), T::zero());
+                if (current || unpaid)
+                    && let Some(pk) = nearest_time_index(sim_times, tr.maturity)
+                {
+                    let y = yi_sim[pk * np + p];
+                    let index = y.exp();
+                    let fixed = (T::one() + tr.fixed_rate).powf(tr.maturity);
+                    let growth = if tr.maturity < t_m - time_tol(t_m) {
+                        n0_m / cam_nums[pk * np + p]
                     } else {
-                        cf_raw
+                        T::one()
+                    };
+                    let cash = tr.notional * sgn * forward_gap(T::one(), fixed, y, index) * growth;
+                    if current {
+                        cft = cash;
                     }
-                };
-                let cft = if dt > 0.0 { eval_cf(prev_t) } else { T::zero() };
-                let cfd = t_dlo.map_or_else(T::zero, eval_cf);
-                let ti_idx = (ji * nt + m) * np + p;
-                v_tr[ti_idx] = vt;
-                cf_tr[ti_idx] = cft;
-                dv_dz0_tr[ti_idx] = dz0;
-                dv_dzr_neg_tr[ti_idx] = dzr_neg;
-                dv_dyi_tr[ti_idx] = dyi;
-                v_all[idx] += vt;
-                cf_all[idx] += cft;
-                dv_dz0_all[idx] += dz0;
-                dv_dzr_neg_all[idx] += dzr_neg;
-                dv_dyi_all[idx] += dyi;
-                if need_cfd {
-                    cf_date_tr[ti_idx] = cfd;
-                    cf_date_all[idx] += cfd;
+                    if unpaid {
+                        if need_cfd {
+                            cfd = cash;
+                        }
+                        payments[idx].push(JyPayment {
+                            trade: ji,
+                            time: tr.maturity,
+                            real_h: jy.real_ir().h(tr.maturity).val(),
+                            cash,
+                            inflation_leg: tr.notional * sgn * index * growth,
+                        });
+                    }
                 }
+                if options.compute_euler_allocation {
+                    let ti_idx = (ji * nt + m) * np + p;
+                    v_tr[ti_idx] = vt;
+                    cf_tr[ti_idx] = cft;
+                    dv_dz0_tr[ti_idx] = dz0;
+                    dv_dzr_neg_tr[ti_idx] = dzr_neg;
+                    dv_dyi_tr[ti_idx] = dyi;
+                    if need_cfd {
+                        cf_date_tr[ti_idx] = cfd;
+                    }
+                }
+                mark.add(vt);
+                cash.add(cft);
+                nominal.add(dz0);
+                real.add(dzr_neg);
+                inflation.add(dyi);
+                if need_cfd {
+                    dated.add(cfd);
+                }
+            }
+            v_all[idx] = mark.value();
+            cf_all[idx] = cash.value();
+            dv_dz0_all[idx] = nominal.value();
+            dv_dzr_neg_all[idx] = real.value();
+            dv_dyi_all[idx] = inflation.value();
+            if need_cfd {
+                cf_date_all[idx] = dated.value();
             }
         }
         prev_t = t_m;
     }
 
     Ok(InfJyPathSim {
+        payments,
+        initial_inflation_delta: initial_inflation_delta.value(),
         t0_per_trade,
         v_all,
         cf_all,
@@ -295,6 +337,8 @@ pub(crate) struct TradeResetDeriv<T: Real> {
     pub(crate) reset_time: f64,
     pub(crate) state_idx: usize,
     pub(crate) deriv: T,
+    /// Unsettled cash enters closeout after margining, never the collateral call.
+    pub(super) cashflow: bool,
     /// `Some((berm_idx, ex_idx))` for post-exercise physical Bermudan swap resets;
     /// `None` for deterministic non-Bermudan resets.
     pub(crate) berm_ex: Option<(usize, usize)>,
@@ -321,90 +365,92 @@ pub(crate) fn vanilla_swap_active_reset_time(
     (s_first < t_m - time_tol(t_m)).then_some(s_first)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_option_fwds_at<T: Real>(
-    cam: &CrossAssetModel<T>,
-    curves: &[ZeroCurve<T>],
+/// Use the actual underlying start for the par quote, independently of
+/// CRE52's exercise dates. A small positive annuity is still meaningful.
+pub(super) fn swaption_forward<P: GradPricingOps>(
+    ctx: &P,
+    option: &crate::cg_xva_sensi::CamBermudanSwaption,
+    now: f64,
+    state: &[P::S],
+) -> P::S {
+    let strike = ctx.scalar(option.fixed_rate);
+    let Some(j) = option
+        .exercise_times
+        .iter()
+        .position(|&t| t > now + time_tol(t))
+    else {
+        return strike;
+    };
+    let start = option
+        .swap_start_times
+        .as_ref()
+        .map_or(option.exercise_times[j], |s| s[j]);
+    let end = *option.payment_times.last().expect("validated schedule");
+    let c = option.ccy_idx;
+    let z = state[ctx.ir_state_idx(c)];
+    let bond = |t| ctx.discount_bond(c, now, t, z);
+    let numerator = bond(start) - bond(end);
+    let mut ann = ctx.zero();
+    for (&tp, &tau) in option.payment_times.iter().zip(&option.accruals) {
+        if tp > start + time_tol(tp) {
+            ann += ctx.scale(bond(tp), tau);
+        }
+    }
+    let safe = ctx.select(-ann, ctx.one(), ann);
+    ctx.select(-ann, strike, numerator / safe)
+}
+
+pub(super) fn eval_option_fwds<P: GradPricingOps, T: Real>(
+    ctx: &P,
     trades: &[CgXvaTradeSpec],
     layout: &DynSaccrLayout<T>,
-    berm_policies: &[FittedBermudanPolicy],
-    t_m: f64,
-    sim_k: usize,
-    p: usize,
-    state: &[T],
-) -> Vec<T> {
-    let mut out = vec![T::zero(); layout.n_opt_obs];
+    now: f64,
+    state: &[P::S],
+    exercised: impl Fn(usize) -> bool,
+    out: &mut [P::S],
+) {
     for tm in &layout.trades {
         match tm.option {
             DynSaccrOptionMeta::FxOption {
                 opt_idx, expiry, ..
             } => {
-                if t_m < expiry - time_tol(expiry)
+                if now < expiry - time_tol(expiry)
                     && let CgXvaTradeSpec::FxOption(o) = &trades[tm.trade_idx]
                 {
-                    let z0 = state[cam.ir_state_idx(0)];
-                    let zf = state[cam.ir_state_idx(o.foreign_ccy_idx)];
-                    let s_fx = state[cam.fx_state_idx(o.foreign_ccy_idx - 1)].exp();
-                    let p0 = cam.ir[0].discount_bond(&curves[0], t_m, expiry, z0);
-                    let pf = cam.ir[o.foreign_ccy_idx].discount_bond(
-                        &curves[o.foreign_ccy_idx],
-                        t_m,
-                        expiry,
-                        zf,
-                    );
-                    out[opt_idx] = s_fx * pf / p0;
+                    let c = o.foreign_ccy_idx;
+                    let bond = |i| ctx.discount_bond(i, now, expiry, state[ctx.ir_state_idx(i)]);
+                    out[opt_idx] = ctx.fx_spot(state, c) * bond(c) / bond(0);
+                } else {
+                    out[opt_idx] = ctx.zero();
                 }
             }
             DynSaccrOptionMeta::BermudanSwaption {
                 opt_idx, berm_idx, ..
             } => {
                 if let CgXvaTradeSpec::BermudanSwaption(b) = &trades[tm.trade_idx] {
-                    let exercised = berm_policies.get(berm_idx).is_some_and(|pol| {
-                        pol.tau_star[p].is_some_and(|j| pol.ex_sim_indices[j] <= sim_k)
-                    });
-                    if exercised {
-                        out[opt_idx] = T::from_f64(b.fixed_rate);
-                        continue;
-                    }
-                    let next_idx = b
-                        .exercise_times
-                        .iter()
-                        .position(|&te| te > t_m + time_tol(te));
-                    let Some(ej) = next_idx else {
-                        out[opt_idx] = T::from_f64(b.fixed_rate);
-                        continue;
-                    };
-                    let start = b
-                        .swap_start_times
-                        .as_ref()
-                        .and_then(|v| v.get(ej).copied())
-                        .unwrap_or(b.exercise_times[ej]);
-                    let end = b.payment_times.last().copied().unwrap_or(start);
-                    let zc = state[cam.ir_state_idx(b.ccy_idx)];
-                    let ir = &cam.ir[b.ccy_idx];
-                    let crv = &curves[b.ccy_idx];
-                    let ps = ir.discount_bond(crv, t_m, start, zc);
-                    let pe = ir.discount_bond(crv, t_m, end, zc);
-                    let mut ann = T::zero();
-                    for (&tp, &tau) in b.payment_times.iter().zip(&b.accruals) {
-                        if tp > start + time_tol(tp) {
-                            ann += ir.discount_bond(crv, t_m, tp, zc) * T::from_f64(tau);
-                        }
-                    }
-                    out[opt_idx] = if ann.val() > 1e-12 {
-                        (ps - pe) / ann
+                    out[opt_idx] = if exercised(berm_idx) {
+                        ctx.scalar(b.fixed_rate)
                     } else {
-                        T::from_f64(b.fixed_rate)
+                        swaption_forward(ctx, b, now, state)
                     };
                 }
             }
             DynSaccrOptionMeta::None => {}
         }
     }
-    out
 }
 
-trait GradPricingOps {
+// In discounted coordinates the strike delta is the spot delta of the
+// opposite option with the two legs exchanged.
+fn fx_option_deltas<T: Real>(f: T, k: T, std: T, call: bool) -> [T; 2] {
+    [
+        ql_vol::black_scholes_delta(f, k, std, T::one(), T::zero(), T::zero(), call),
+        ql_vol::black_scholes_delta(k, f, std, T::one(), T::zero(), T::zero(), !call),
+    ]
+}
+
+use crate::cam_amc_cube::FloatingCurve;
+pub(super) trait GradPricingOps {
     type S: Copy
         + std::ops::Add<Output = Self::S>
         + std::ops::Sub<Output = Self::S>
@@ -413,38 +459,44 @@ trait GradPricingOps {
         + std::ops::AddAssign
         + std::ops::SubAssign
         + std::ops::Neg<Output = Self::S>;
+    fn rates(&self, c: usize) -> impl FloatingCurve<Self::S>;
     fn zero(&self) -> Self::S;
     fn one(&self) -> Self::S;
     fn scalar(&self, v: f64) -> Self::S;
     fn scale(&self, x: Self::S, c: f64) -> Self::S;
     fn add_f64(&self, x: Self::S, c: f64) -> Self::S;
     fn exp(&self, x: Self::S) -> Self::S;
-    fn black_option_n1_n2(
+    fn select(&self, x: Self::S, pos: Self::S, neg: Self::S) -> Self::S;
+    fn cds_projection(
         &self,
-        fwd: Self::S,
-        strike: f64,
-        std: Self::S,
-        is_call: bool,
-    ) -> (Self::S, Self::S);
+        h: CdsHazard<Self::S>,
+        a: Self::S,
+        b: Self::S,
+    ) -> (Self::S, Self::S, Self::S);
+    fn fx_deltas(&self, f: Self::S, k: Self::S, std: Self::S, call: bool) -> [Self::S; 2];
     fn ir_state_idx(&self, ccy_idx: usize) -> usize;
     fn fx_state_idx(&self, fx_idx: usize) -> usize;
     fn inf_state_indices(&self, inf_idx: usize) -> (usize, usize);
     fn inf_currency_idx(&self, inf_idx: usize) -> usize;
     fn cr_state_indices(&self, cr_idx: usize) -> (usize, usize);
     fn ir_h(&self, ccy_idx: usize, t: f64) -> Self::S;
+    fn ir_dh(&self, ccy: usize, start: f64, end: f64) -> Self::S;
     fn inf_h(&self, inf_idx: usize, t: f64) -> Self::S;
     fn cr_h(&self, cr_idx: usize, t: f64) -> Self::S;
     fn discount_bond(&self, ccy_idx: usize, t: f64, mat: f64, z: Self::S) -> Self::S;
     fn fx_spot(&self, state: &[Self::S], ccy_idx: usize) -> Self::S;
 }
 
-struct ScalarGradCtx<'a, T: Real> {
-    cam: &'a CrossAssetModel<T>,
-    curves: &'a [ZeroCurve<T>],
+pub(super) struct ScalarGradCtx<'a, T: Real> {
+    pub(super) cam: &'a CrossAssetModel<T>,
+    pub(super) curves: &'a [ZeroCurve<T>],
 }
 
 impl<T: Real> GradPricingOps for ScalarGradCtx<'_, T> {
     type S = T;
+    fn rates(&self, c: usize) -> impl FloatingCurve<T> {
+        (&self.cam.ir[c], &self.curves[c])
+    }
     #[inline]
     fn zero(&self) -> T {
         T::zero()
@@ -466,25 +518,20 @@ impl<T: Real> GradPricingOps for ScalarGradCtx<'_, T> {
         x + T::from_f64(c)
     }
     #[inline]
+    fn cds_projection(&self, h: CdsHazard<T>, a: T, b: T) -> (T, T, T) {
+        h.project(a, b, T::exp, T::exp_m1, T::select_ge_zero)
+    }
+    #[inline]
+    fn select(&self, x: T, pos: T, neg: T) -> T {
+        x.select_ge_zero(pos, neg)
+    }
+    #[inline]
     fn exp(&self, x: T) -> T {
         Real::exp(x)
     }
     #[inline]
-    fn black_option_n1_n2(&self, fwd: T, strike: f64, std: T, is_call: bool) -> (T, T) {
-        let phi = T::from_f64(if is_call { 1.0 } else { -1.0 });
-        if std.val() <= 1e-12 {
-            let itm = if (fwd.val() > strike) == is_call {
-                T::one()
-            } else {
-                T::zero()
-            };
-            (itm, itm)
-        } else {
-            let k = T::from_f64(strike);
-            let d1 = ((fwd / k).ln() + T::from_f64(0.5) * std * std) / std;
-            let d2 = d1 - std;
-            ((phi * d1).norm_cdf(), (phi * d2).norm_cdf())
-        }
+    fn fx_deltas(&self, f: T, k: T, std: T, call: bool) -> [T; 2] {
+        fx_option_deltas(f, k, std, call)
     }
     #[inline]
     fn ir_state_idx(&self, ccy_idx: usize) -> usize {
@@ -511,6 +558,10 @@ impl<T: Real> GradPricingOps for ScalarGradCtx<'_, T> {
         self.cam.ir[ccy_idx].h(t)
     }
     #[inline]
+    fn ir_dh(&self, ccy: usize, start: f64, end: f64) -> T {
+        self.cam.ir[ccy].h_increment(start, end)
+    }
+    #[inline]
     fn inf_h(&self, inf_idx: usize, t: f64) -> T {
         self.cam.inf[inf_idx].h(t)
     }
@@ -534,6 +585,9 @@ impl<T: Real> GradPricingOps for ScalarGradCtx<'_, T> {
 
 impl GradPricingOps for SimdPricingCtx<'_> {
     type S = TapeVar8;
+    fn rates(&self, c: usize) -> impl FloatingCurve<TapeVar8> {
+        (self, c)
+    }
     #[inline]
     fn zero(&self) -> TapeVar8 {
         TapeVar8::zero()
@@ -555,33 +609,37 @@ impl GradPricingOps for SimdPricingCtx<'_> {
         x + c
     }
     #[inline]
+    fn cds_projection(
+        &self,
+        h: CdsHazard<TapeVar8>,
+        a: TapeVar8,
+        b: TapeVar8,
+    ) -> (TapeVar8, TapeVar8, TapeVar8) {
+        h.project(
+            a,
+            b,
+            TapeVar8::exp,
+            TapeVar8::exp_m1,
+            TapeVar8::select_ge_zero,
+        )
+    }
+    #[inline]
+    fn select(&self, x: TapeVar8, pos: TapeVar8, neg: TapeVar8) -> TapeVar8 {
+        x.select_ge_zero(pos, neg)
+    }
+    #[inline]
     fn exp(&self, x: TapeVar8) -> TapeVar8 {
         TapeVar8::exp(x)
     }
     #[inline]
-    fn black_option_n1_n2(
-        &self,
-        fwd: TapeVar8,
-        strike: f64,
-        std: TapeVar8,
-        is_call: bool,
-    ) -> (TapeVar8, TapeVar8) {
-        let phi = if is_call { 1.0 } else { -1.0 };
-        if std.val.to_array()[0] <= 1e-12 {
-            let fwd_arr = fwd.val.to_array();
-            let itm_arr = std::array::from_fn(|l| {
-                if (fwd_arr[l] > strike) == is_call {
-                    1.0
-                } else {
-                    0.0
-                }
-            });
-            let itm = TapeVar8::from_array(itm_arr);
-            (itm, itm)
+    fn fx_deltas(&self, f: TapeVar8, k: TapeVar8, std: TapeVar8, call: bool) -> [TapeVar8; 2] {
+        if needs_scalar_black(f, k, std) {
+            lift_fx_option(f, k, std, |f, k, s| fx_option_deltas(f, k, s, call))
         } else {
-            let d1 = ((fwd / strike).ln() + std * std * 0.5) / std;
+            let phi = if call { 1. } else { -1. };
+            let d1 = ((f / k).ln() + std * std * 0.5) / std;
             let d2 = d1 - std;
-            ((d1 * phi).norm_cdf(), (d2 * phi).norm_cdf())
+            [(d1 * phi).norm_cdf() * phi, (d2 * phi).norm_cdf() * (-phi)]
         }
     }
     #[inline]
@@ -607,6 +665,10 @@ impl GradPricingOps for SimdPricingCtx<'_> {
     #[inline]
     fn ir_h(&self, ccy_idx: usize, t: f64) -> TapeVar8 {
         TapeVar8::from_f64(self.cam.ir[ccy_idx].h(t))
+    }
+    #[inline]
+    fn ir_dh(&self, ccy: usize, start: f64, end: f64) -> TapeVar8 {
+        TapeVar8::from_f64(self.cam.ir[ccy].h_increment(start, end))
     }
     #[inline]
     fn inf_h(&self, inf_idx: usize, t: f64) -> TapeVar8 {
@@ -644,6 +706,7 @@ impl<T: Real> ResetSink<T> for ScalarResetSink<'_, T> {
             reset_time,
             state_idx,
             deriv,
+            cashflow: false,
             berm_ex: self.berm_ex,
         });
     }
@@ -668,7 +731,7 @@ fn floating_leg_pv_and_grad_generic<P: GradPricingOps>(
     spread: f64,
     t_m: f64,
     z_now: P::S,
-    mut z_at_reset: impl FnMut(f64) -> Option<P::S>,
+    z_at_reset: impl FnMut(f64) -> Option<P::S>,
 ) -> LegGradWithReset<P::S> {
     let Some(first_idx) = payment_times.iter().position(|&tp| tp > t_m + time_tol(tp)) else {
         return (ctx.zero(), ctx.zero(), None);
@@ -682,33 +745,24 @@ fn floating_leg_pv_and_grad_generic<P: GradPricingOps>(
     let Some(&t_last) = payment_times.last() else {
         return (ctx.zero(), ctx.zero(), None);
     };
-    let h_tm = ctx.ir_h(ccy_idx, t_m);
 
-    let p_last = ctx.discount_bond(ccy_idx, t_m, t_last, z_now);
-    let dp_last = -(ctx.ir_h(ccy_idx, t_last) - h_tm) * p_last;
-
-    let (head, d_head_curr, reset_opt) = if s_first >= t_m - time_tol(t_m) {
-        let ts = s_first.max(t_m);
-        let h = ctx.discount_bond(ccy_idx, t_m, ts, z_now);
-        (h, -(ctx.ir_h(ccy_idx, ts) - h_tm) * h, None)
-    } else {
-        let z_r = z_at_reset(s_first).unwrap_or(z_now);
-        let p_r = ctx.discount_bond(ccy_idx, s_first, t_first, z_r);
-        let h = ctx.discount_bond(ccy_idx, t_m, t_first, z_now) / p_r;
-        let dh_curr = -(ctx.ir_h(ccy_idx, t_first) - h_tm) * h;
-        let dh_reset = (ctx.ir_h(ccy_idx, t_first) - ctx.ir_h(ccy_idx, s_first)) * h;
-        (h, dh_curr, Some((s_first, dh_reset)))
-    };
-
-    let mut pv = head - p_last;
-    let mut dpv = d_head_curr - dp_last;
+    let leg = ctx
+        .rates(ccy_idx)
+        .leg(t_m, z_now, s_first, t_first, t_last, z_at_reset);
+    let mut pv = leg.value;
+    let reset_opt = leg
+        .reset
+        .map(|s| (s, ctx.ir_dh(ccy_idx, s, t_first) * leg.head));
+    // Differentiate the net present value without subtracting nearly equal duration terms.
+    let mut dpv =
+        ctx.ir_dh(ccy_idx, leg.front, t_last) * leg.tail - ctx.ir_dh(ccy_idx, t_m, leg.front) * pv;
     if spread != 0.0 {
         for j in first_idx..payment_times.len() {
             let tp = payment_times[j];
             let pj = ctx.discount_bond(ccy_idx, t_m, tp, z_now);
             let coeff = spread * accruals[j];
             pv += ctx.scale(pj, coeff);
-            dpv -= ctx.scale((ctx.ir_h(ccy_idx, tp) - h_tm) * pj, coeff);
+            dpv -= ctx.scale(ctx.ir_dh(ccy_idx, t_m, tp) * pj, coeff);
         }
     }
     (pv, dpv, reset_opt)
@@ -724,14 +778,13 @@ fn fixed_leg_pv_and_grad_generic<P: GradPricingOps>(
     t_m: f64,
     z_now: P::S,
 ) -> (P::S, P::S) {
-    let h_tm = ctx.ir_h(ccy_idx, t_m);
     let (mut pv, mut dpv) = (ctx.zero(), ctx.zero());
     for (&tp, &tau) in payment_times.iter().zip(accruals) {
         if tp > t_m + time_tol(tp) {
             let pj = ctx.discount_bond(ccy_idx, t_m, tp, z_now);
             let w = fixed_rate * tau;
             pv += ctx.scale(pj, w);
-            dpv -= ctx.scale((ctx.ir_h(ccy_idx, tp) - h_tm) * pj, w);
+            dpv -= ctx.scale(ctx.ir_dh(ccy_idx, t_m, tp) * pj, w);
         }
     }
     (pv, dpv)
@@ -758,7 +811,6 @@ fn xccy_leg_pv_and_grad_generic<P: GradPricingOps>(
     if t_m >= t_last - time_tol(t_last) {
         return (ctx.zero(), ctx.zero(), None);
     }
-    let h_tm = ctx.ir_h(ccy_idx, t_m);
     let (mut pv, mut dpv, mut rst) = match leg {
         XccyLegKind::Fixed { rate } => {
             let (p, dp) = fixed_leg_pv_and_grad_generic(
@@ -787,12 +839,12 @@ fn xccy_leg_pv_and_grad_generic<P: GradPricingOps>(
     if ex_final {
         let pl = ctx.discount_bond(ccy_idx, t_m, t_last, z_now);
         pv += pl;
-        dpv -= (ctx.ir_h(ccy_idx, t_last) - h_tm) * pl;
+        dpv -= ctx.ir_dh(ccy_idx, t_m, t_last) * pl;
     }
     if ex_init && t_m < start_time - time_tol(start_time) {
         let ps = ctx.discount_bond(ccy_idx, t_m, start_time, z_now);
         pv -= ps;
-        dpv += (ctx.ir_h(ccy_idx, start_time) - h_tm) * ps;
+        dpv += ctx.ir_dh(ccy_idx, t_m, start_time) * ps;
     }
     if let Some((_, ref mut dr)) = rst {
         *dr = ctx.scale(*dr, notional);
@@ -801,6 +853,7 @@ fn xccy_leg_pv_and_grad_generic<P: GradPricingOps>(
 }
 
 struct VanillaSwapGradParts<S> {
+    value: S,
     zi: usize,
     dz: S,
     dfx: Option<(usize, S)>,
@@ -843,14 +896,16 @@ fn eval_vanilla_swap_parts<P: GradPricingOps>(
     let sgn = if s.is_payer { s.notional } else { -s.notional };
     let s_fx = ctx.fx_spot(state, s.ccy_idx);
     let dz = ctx.scale((fl_dz - fx_dz) * s_fx, sgn);
-    let dfx = (s.ccy_idx > 0).then(|| {
-        (
-            ctx.fx_state_idx(s.ccy_idx - 1),
-            ctx.scale((fl_pv - fx_pv) * s_fx, sgn),
-        )
-    });
+    let value = ctx.scale((fl_pv - fx_pv) * s_fx, sgn);
+    let dfx = (s.ccy_idx > 0).then(|| (ctx.fx_state_idx(s.ccy_idx - 1), value));
     let dr = fl_rst.map(|(rt, r)| (rt, ctx.scale(r * s_fx, sgn)));
-    Some(VanillaSwapGradParts { zi, dz, dfx, dr })
+    Some(VanillaSwapGradParts {
+        value,
+        zi,
+        dz,
+        dfx,
+        dr,
+    })
 }
 
 /// Unified analytical state gradient $\nabla_{X_k} V_i(t_k, X_k)$ shared by `<T: Real>` and
@@ -893,10 +948,8 @@ fn eval_trade_state_grad_generic<P: GradPricingOps>(
             let f_leg = ctx.scale(s_fx * pf, sgn * f.foreign_notional);
             let d_leg = ctx.scale(p0, sgn * f.domestic_notional);
             grad_out[fx_i] += f_leg;
-            grad_out[zf_i] -= (ctx.ir_h(f.foreign_ccy_idx, f.maturity)
-                - ctx.ir_h(f.foreign_ccy_idx, t_m))
-                * f_leg;
-            grad_out[z0_i] += (ctx.ir_h(0, f.maturity) - ctx.ir_h(0, t_m)) * d_leg;
+            grad_out[zf_i] -= ctx.ir_dh(f.foreign_ccy_idx, t_m, f.maturity) * f_leg;
+            grad_out[z0_i] += ctx.ir_dh(0, t_m, f.maturity) * d_leg;
         }
         (CgXvaTradeSpec::ConstNotionalXccy(x), _) => {
             let z0_i = ctx.ir_state_idx(0);
@@ -955,24 +1008,18 @@ fn eval_trade_state_grad_generic<P: GradPricingOps>(
             let s_fx = ctx.exp(state[fx_i]);
             let p0 = ctx.discount_bond(0, t_m, opt.expiry, state[z0_i]);
             let pf = ctx.discount_bond(opt.foreign_ccy_idx, t_m, opt.expiry, state[zf_i]);
-            let fwd = s_fx * pf / p0;
-            let phi = if opt.is_call { 1.0 } else { -1.0 };
+            let f = s_fx * pf;
+            let k = ctx.scale(p0, opt.strike);
             let sgn = if opt.is_long {
                 opt.foreign_notional
             } else {
                 -opt.foreign_notional
             };
-            let (n1, n2) = ctx.black_option_n1_n2(fwd, opt.strike, std, opt.is_call);
-            // Exact Black-76 envelope derivatives: V = sgn * phi * (S_fx * P_f * N1 - K * P_0 * N2)
-            let d_fx = ctx.scale(s_fx * pf * n1, sgn * phi);
+            let [df, dk] = ctx.fx_deltas(f, k, std, opt.is_call);
+            let d_fx = ctx.scale(f * df, sgn);
             grad_out[fx_i] += d_fx;
-            grad_out[zf_i] -= (ctx.ir_h(opt.foreign_ccy_idx, opt.expiry)
-                - ctx.ir_h(opt.foreign_ccy_idx, t_m))
-                * d_fx;
-            grad_out[z0_i] += ctx.scale(
-                (ctx.ir_h(0, opt.expiry) - ctx.ir_h(0, t_m)) * p0 * n2,
-                sgn * phi * opt.strike,
-            );
+            grad_out[zf_i] -= ctx.ir_dh(opt.foreign_ccy_idx, t_m, opt.expiry) * d_fx;
+            grad_out[z0_i] -= ctx.ir_dh(0, t_m, opt.expiry) * ctx.scale(k * dk, sgn);
         }
         (CgXvaTradeSpec::MtmResetXccy(x), TradePrecompEntry::MtmResetXccy { conv_per_eval }) => {
             let Some(&t_last) = x.payment_times.last() else {
@@ -1007,15 +1054,13 @@ fn eval_trade_state_grad_generic<P: GradPricingOps>(
                 resets.push_reset(rt, zf_i, ctx.scale(s_fx * dr, sgn));
             }
             // Domestic FX-resetting leg gradient.
-            let h0_tm = ctx.ir_h(0, t_m);
-            let hf_tm = ctx.ir_h(f_ccy, t_m);
             let nf = x.foreign_notional;
             let conv = &conv_per_eval[eval_idx];
             if x.exchange_initial_notional && t_m < x.start_time - time_tol(x.start_time) {
                 let pf_s = ctx.discount_bond(f_ccy, t_m, x.start_time, state[zf_i]);
                 let term = ctx.scale(s_fx * pf_s, nf * sgn);
                 grad_out[fx_i] += term;
-                grad_out[zf_i] -= (ctx.ir_h(f_ccy, x.start_time) - hf_tm) * term;
+                grad_out[zf_i] -= ctx.ir_dh(f_ccy, t_m, x.start_time) * term;
             }
             let Some(first_idx) = x
                 .payment_times
@@ -1033,28 +1078,29 @@ fn eval_trade_state_grad_generic<P: GradPricingOps>(
                 };
                 let t_j = x.payment_times[j];
                 let tau_j = x.accruals[j];
+                let returns_principal = x.returns_principal(j);
                 if s_j <= t_m + time_tol(t_m) {
                     let z0_s = state_at_time(z0_i, s_j).unwrap_or(state[z0_i]);
                     let fx_s = state_at_time(fx_i, s_j).map_or(s_fx, |xv| ctx.exp(xv));
                     let p0_tj = ctx.discount_bond(0, t_m, t_j, state[z0_i]);
                     let (mult, dr_z0s) = match x.domestic_leg {
                         XccyLegKind::Fixed { rate } => {
-                            let pr = if x.exchange_final_notional { 1.0 } else { 0.0 };
+                            let pr = if returns_principal { 1.0 } else { 0.0 };
                             (ctx.scalar(rate * tau_j + pr), None)
                         }
                         XccyLegKind::Floating { spread } => {
                             let p0_st = ctx.discount_bond(0, s_j, t_j, z0_s);
                             let inv_p = ctx.one() / p0_st;
-                            let ex = if x.exchange_final_notional { 0.0 } else { -1.0 };
+                            let ex = if returns_principal { 0.0 } else { -1.0 };
                             // Always emit a reset slot for a floating domestic reset (0 when h(t_j) == h(s_j)).
                             (
                                 ctx.add_f64(inv_p, spread * tau_j + ex),
-                                Some((ctx.ir_h(0, t_j) - ctx.ir_h(0, s_j)) * inv_p),
+                                Some(ctx.ir_dh(0, s_j, t_j) * inv_p),
                             )
                         }
                     };
                     let term = ctx.scale(fx_s * mult * p0_tj, nf);
-                    grad_out[z0_i] += ctx.scale((ctx.ir_h(0, t_j) - h0_tm) * term, sgn);
+                    grad_out[z0_i] += ctx.scale(ctx.ir_dh(0, t_m, t_j) * term, sgn);
                     resets.push_reset(s_j, fx_i, ctx.scale(term, -sgn));
                     if let Some(dr) = dr_z0s {
                         resets.push_reset(s_j, z0_i, ctx.scale(fx_s * dr * p0_tj, -sgn * nf));
@@ -1067,12 +1113,12 @@ fn eval_trade_state_grad_generic<P: GradPricingOps>(
                     let add_a = |c_a: f64, g: &mut [P::S]| {
                         let t_a = ctx.scale(a_j, nf * c_a * sgn);
                         g[fx_i] -= t_a;
-                        g[zf_i] += (ctx.ir_h(f_ccy, s_j) - hf_tm) * t_a;
-                        g[z0_i] += (ctx.ir_h(0, t_j) - ctx.ir_h(0, s_j)) * t_a;
+                        g[zf_i] += ctx.ir_dh(f_ccy, t_m, s_j) * t_a;
+                        g[z0_i] += ctx.ir_dh(0, s_j, t_j) * t_a;
                     };
                     match x.domestic_leg {
                         XccyLegKind::Fixed { rate } => {
-                            let mult = if x.exchange_final_notional {
+                            let mult = if returns_principal {
                                 1.0 + rate * tau_j
                             } else {
                                 rate * tau_j
@@ -1082,8 +1128,8 @@ fn eval_trade_state_grad_generic<P: GradPricingOps>(
                         XccyLegKind::Floating { spread } => {
                             let f_t = ctx.scale(s_fx * pf_sj, nf * sgn);
                             grad_out[fx_i] -= f_t;
-                            grad_out[zf_i] += (ctx.ir_h(f_ccy, s_j) - hf_tm) * f_t;
-                            let am = if x.exchange_final_notional {
+                            grad_out[zf_i] += ctx.ir_dh(f_ccy, t_m, s_j) * f_t;
+                            let am = if returns_principal {
                                 spread * tau_j
                             } else {
                                 spread * tau_j - 1.0
@@ -1094,11 +1140,11 @@ fn eval_trade_state_grad_generic<P: GradPricingOps>(
                         }
                     }
                 }
-                if x.exchange_final_notional && j + 1 < n_per {
+                if j + 1 < n_per {
                     let pf_tj = ctx.discount_bond(f_ccy, t_m, t_j, state[zf_i]);
                     let term = ctx.scale(s_fx * pf_tj, nf * sgn);
                     grad_out[fx_i] += term;
-                    grad_out[zf_i] -= (ctx.ir_h(f_ccy, t_j) - hf_tm) * term;
+                    grad_out[zf_i] -= ctx.ir_dh(f_ccy, t_m, t_j) * term;
                 }
             }
         }
@@ -1129,7 +1175,7 @@ fn eval_trade_state_grad_generic<P: GradPricingOps>(
             };
             let s_fx = ctx.fx_spot(state, ccy);
             let v_ccy = ctx.scale(cpi_b - fix_b, sgn);
-            grad_out[zc_i] -= (ctx.ir_h(ccy, z.maturity) - ctx.ir_h(ccy, t_m)) * v_ccy * s_fx;
+            grad_out[zc_i] -= ctx.ir_dh(ccy, t_m, z.maturity) * v_ccy * s_fx;
             grad_out[zi] += ctx.scale(h_it * cpi_b * s_fx, sgn);
             grad_out[yi] -= ctx.scale(cpi_b * s_fx, sgn);
             if ccy > 0 {
@@ -1139,8 +1185,7 @@ fn eval_trade_state_grad_generic<P: GradPricingOps>(
         (
             CgXvaTradeSpec::Cds(c),
             TradePrecompEntry::Cds {
-                s0_start,
-                s0_pay,
+                hazards,
                 dv_s_per_eval,
                 dv_s_at_start,
                 dv_t_mid_per_eval,
@@ -1160,7 +1205,6 @@ fn eval_trade_state_grad_generic<P: GradPricingOps>(
             let z_cr = state[zcr_i];
             let y_cr = state[ycr_i];
             let z_c = state[zc_i];
-            let h_tm = ctx.ir_h(ccy, t_m);
             let lgd = 1.0 - c.recovery_rate;
             let sgn = if c.buy_protection {
                 c.notional
@@ -1182,11 +1226,11 @@ fn eval_trade_state_grad_generic<P: GradPricingOps>(
                 let m_j = 0.5 * (s_j + t_j);
                 let h_tj = ctx.cr_h(c.cr_idx, t_j);
                 let q_pay =
-                    s0_pay[j] * ctx.exp(-h_tj * z_cr + y_cr + dv_t_pay_per_eval[eval_idx][j]);
+                    ctx.exp(-h_tj * z_cr + y_cr + dv_t_pay_per_eval[eval_idx][j] - hazards[j].pay);
                 let p_pay = ctx.discount_bond(ccy, t_m, t_j, z_c);
                 let coup = ctx.scale(q_pay * p_pay, c.spread * tau_j);
                 v_ccy -= coup;
-                dz_c += (ctx.ir_h(ccy, t_j) - h_tm) * coup;
+                dz_c += ctx.ir_dh(ccy, t_m, t_j) * coup;
                 dz_cr += h_tj * coup;
                 dy_cr -= coup;
 
@@ -1194,30 +1238,30 @@ fn eval_trade_state_grad_generic<P: GradPricingOps>(
                     let h_sj = ctx.cr_h(c.cr_idx, s_j);
                     let p_mid = ctx.discount_bond(ccy, t_m, m_j, z_c);
                     let net_c = lgd - 0.5 * c.spread * tau_j;
-                    let q_end =
-                        s0_pay[j] * ctx.exp(-h_tj * z_cr + y_cr + dv_t_mid_per_eval[eval_idx][j]);
-                    let t_end = ctx.scale(q_end * p_mid, net_c);
-                    let q_start = if s_j <= t_m + time_tol(t_m) {
+                    let locked = s_j <= t_m + time_tol(t_m);
+                    let a = if locked {
                         let zs = state_at_time(zcr_i, s_j).unwrap_or(z_cr);
                         let ys = state_at_time(ycr_i, s_j).unwrap_or(y_cr);
-                        let qs = s0_start[j] * ctx.exp(-h_sj * zs + ys + dv_s_at_start[j]);
-                        let t_s = ctx.scale(qs * p_mid, net_c);
+                        -h_sj * zs + ys + dv_s_at_start[j]
+                    } else {
+                        -h_sj * z_cr + y_cr + dv_s_per_eval[eval_idx][j]
+                    };
+                    let b = -h_tj * z_cr + y_cr + dv_t_mid_per_eval[eval_idx][j];
+                    let (q_start, q_end, mass) = ctx.cds_projection(hazards[j], a, b);
+                    let t_end = ctx.scale(q_end * p_mid, net_c);
+                    let t_net = ctx.scale(mass * p_mid, net_c);
+                    if locked {
+                        let t_s = ctx.scale(q_start * p_mid, net_c);
                         resets.push_reset(s_j, zcr_i, ctx.scale(h_sj * t_s * s_fx, -sgn));
                         resets.push_reset(s_j, ycr_i, ctx.scale(t_s * s_fx, sgn));
-                        qs
+                        dz_cr += h_tj * t_end;
+                        dy_cr -= t_end;
                     } else {
-                        let qs =
-                            s0_start[j] * ctx.exp(-h_sj * z_cr + y_cr + dv_s_per_eval[eval_idx][j]);
-                        let t_s = ctx.scale(qs * p_mid, net_c);
-                        dz_cr -= h_sj * t_s;
-                        dy_cr += t_s;
-                        qs
-                    };
-                    let t_net = ctx.scale((q_start - q_end) * p_mid, net_c);
+                        dz_cr += (h_tj - h_sj) * t_end - h_sj * t_net;
+                        dy_cr += t_net;
+                    }
                     v_ccy += t_net;
-                    dz_c -= (ctx.ir_h(ccy, m_j) - h_tm) * t_net;
-                    dz_cr += h_tj * t_end;
-                    dy_cr -= t_end;
+                    dz_c -= ctx.ir_dh(ccy, t_m, m_j) * t_net;
                 }
             }
             grad_out[zc_i] += ctx.scale(dz_c * s_fx, sgn);
@@ -1266,6 +1310,70 @@ pub(crate) fn eval_trade_state_grad_ext<T: Real>(
     );
 }
 
+/// A discounted exercise mark moves with its own currency's short-rate
+/// factor. Foreign conversion cancels the domestic numeraire sensitivity.
+pub(super) fn exercise_ir_delta<P: GradPricingOps>(
+    ctx: &P,
+    pol: &FittedBermudanPolicy,
+    j: usize,
+    state: &[P::S],
+    num: P::S,
+) -> P::S {
+    let ex = pol.ex_times[j];
+    let swap = &pol.ex_swaps[j];
+    eval_vanilla_swap_parts(ctx, swap, ex, state, |_, _| None).map_or_else(
+        || ctx.zero(),
+        |g| (g.dz - ctx.ir_h(swap.ccy_idx, ex) * g.value) / num,
+    )
+}
+
+pub(super) struct BermudanRisk<T> {
+    pub(super) initial: T,
+    pub(super) projected: Vec<T>,
+}
+
+impl<T: Real> BermudanRisk<T> {
+    pub(super) fn fit(
+        cam: &CrossAssetModel<T>,
+        curves: &[ZeroCurve<T>],
+        pol: &FittedBermudanPolicy,
+        times: &[f64],
+        states: &[T],
+        nums: &[T],
+    ) -> Self {
+        let np = pol.tau_star.len();
+        let ctx = ScalarGradCtx { cam, curves };
+        let mut delta = vec![T::zero(); np * pol.ex_times.len()];
+        for (j, &sk) in pol.ex_sim_indices.iter().enumerate() {
+            for p in 0..np {
+                let idx = sk * np + p;
+                delta[j * np + p] =
+                    exercise_ir_delta(&ctx, pol, j, &states[idx * cam.state_dim()..], nums[idx]);
+            }
+        }
+        let targets = |stops: &[Option<usize>]| {
+            stops
+                .iter()
+                .enumerate()
+                .map(|(p, j)| j.map_or(T::zero(), |j| delta[j * np + p]))
+                .collect::<Vec<_>>()
+        };
+        let initial = path_mean(&targets(&pol.tau_star), T::from_f64(1. / np as f64));
+        let mut projected = vec![T::zero(); np * times.len()];
+        for (m, &t) in times.iter().enumerate() {
+            let row = &mut projected[m * np..(m + 1) * np];
+            if t <= time_tol(0.) {
+                row.fill(initial);
+            } else if let (Some(proj), Some(stops)) =
+                (&pol.exp_projections[m], &pol.exp_tail_stop[m])
+            {
+                row.copy_from_slice(&proj.project(&targets(stops)));
+            }
+        }
+        Self { initial, projected }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_bermudan_state_grad<T: Real>(
     cam: &CrossAssetModel<T>,
@@ -1278,6 +1386,7 @@ pub(crate) fn eval_bermudan_state_grad<T: Real>(
     t_m: f64,
     state: &[T],
     berm_mtm_mp: T,
+    projected_delta: T,
     state_at_time: impl FnMut(usize, f64) -> Option<T>,
     grad_out: &mut [T],
     resets_out: &mut Vec<TradeResetDeriv<T>>,
@@ -1300,17 +1409,18 @@ pub(crate) fn eval_bermudan_state_grad<T: Real>(
                         reset_time: rt,
                         state_idx: g.zi,
                         deriv: r,
+                        cashflow: false,
                         berm_ex: Some((berm_idx, j_star)),
                     });
                 }
             }
         }
-    } else if let Some(u_hat) = pol.exp_u_hat[m].as_ref()
-        && u_hat[p] > 0.0
-    {
-        // Pre-exercise continuation value V = N_0(t_m) * u_hat: numeraire sensitivity.
-        let z0_i = cam.ir_state_idx(0);
-        grad_out[z0_i] += cam.ir[0].h(t_m) * berm_mtm_mp;
+    } else if t_m <= time_tol(0.) || pol.exp_u_hat[m].as_ref().is_some_and(|u| u[p] > 0.) {
+        let ccy = pol.ex_swaps[0].ccy_idx;
+        grad_out[cam.ir_state_idx(ccy)] += cam.ir[ccy].h(t_m) * berm_mtm_mp + projected_delta;
+        if ccy != 0 {
+            grad_out[cam.fx_state_idx(ccy - 1)] += berm_mtm_mp;
+        }
     }
 }
 
@@ -1318,97 +1428,82 @@ pub(crate) fn eval_bermudan_state_grad<T: Real>(
 // 3. Pathwise CVA Differential Labels `(Y, Z, CS)` & Shared State-Grad Sweep
 // ===========================================================================
 
-/// Generic `<T: Real>` smooth-MTA derivative $\theta(d) = \partial (g(d) d) / \partial d$
-/// preserving exact AD sensitivities wrt both `d` and `mta_call` / `mta_post` when
-/// `csa.mta_smooth_eps > 0`.
-#[inline]
-pub(crate) fn eval_mta_theta_generic<T: Real>(delta: T, csa: &CgXvaCsaSpec<T>) -> T {
-    let (mta, abs_d) = if delta.val() >= 0.0 {
-        (csa.mta_call, delta)
-    } else {
-        (csa.mta_post, -delta)
-    };
-    if mta.val() == 0.0 {
-        return T::one();
+/// The CSA opens at the time-zero target. Its mark includes the discounted
+/// exercise value under the same frozen policy as the primal valuation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn opening_mark_grad<T: Real>(
+    cam: &CrossAssetModel<T>,
+    curves: &[ZeroCurve<T>],
+    trades: &[CgXvaTradeSpec],
+    precomp: &TradeEvalPrecomp<T>,
+    policies: &[FittedBermudanPolicy],
+    overlay: Option<&DynamicInfJyOverlay<T>>,
+    risk: &[BermudanRisk<T>],
+    initial_marks: &[T],
+) -> Vec<T> {
+    let dim = cam.state_dim();
+    let mut grad = vec![T::zero(); dim];
+    let mut resets = Vec::new();
+    let x = cam.initial_state();
+    for (i, tr) in trades.iter().enumerate() {
+        eval_trade_state_grad_ext(
+            cam,
+            curves,
+            tr,
+            &precomp.entries[i],
+            0,
+            0.,
+            &x,
+            |k, _| Some(x[k]),
+            i,
+            &mut grad,
+            &mut resets,
+        );
     }
-    if csa.mta_smooth_eps == 0.0 {
-        return if abs_d.val() >= mta.val() {
-            T::one()
-        } else {
-            T::zero()
-        };
+    for r in resets {
+        grad[r.state_idx] += r.deriv;
     }
-    let km = T::from_f64(4.0) * mta;
-    let eps_t = T::from_f64(csa.mta_smooth_eps);
-    let eps_eff = km * eps_t / (km * km + eps_t * eps_t).sqrt();
-    let u = (abs_d - mta) / eps_eff;
-    if u.val() <= 0.0 {
-        T::zero()
-    } else if u.val() >= 1.0 {
-        T::one()
-    } else {
-        let u2 = u * u;
-        let om = T::one() - u;
-        let g = u2 * u * (T::from_f64(10.0) - T::from_f64(15.0) * u + T::from_f64(6.0) * u2);
-        let dg = T::from_f64(30.0) * u2 * om * om;
-        g + abs_d * dg / eps_eff
+    let z0 = cam.ir_state_idx(0);
+    for (pol, r) in policies.iter().zip(risk) {
+        let ccy = pol.ex_swaps[0].ccy_idx;
+        grad[cam.ir_state_idx(ccy)] += r.initial;
+        if ccy != 0 {
+            grad[cam.fx_state_idx(ccy - 1)] += initial_marks[pol.trade_idx];
+        }
     }
-}
-
-/// Exact partial derivatives `(d_theta / d_delta, d_theta / d_mta, is_call)` of
-/// [`eval_mta_theta_generic`] for Pass-1 SIMD reverse-mode unfolding.
-#[inline]
-pub(crate) fn mta_theta_partials<T: Real>(delta: f64, csa: &CgXvaCsaSpec<T>) -> (f64, f64, bool) {
-    let ic = delta >= 0.0;
-    let (mta, abs_d, sgn) = if ic {
-        (csa.mta_call.val(), delta, 1.0)
-    } else {
-        (csa.mta_post.val(), -delta, -1.0)
-    };
-    if mta == 0.0 || csa.mta_smooth_eps == 0.0 {
-        return (0.0, 0.0, ic);
+    if let Some(jy) = overlay {
+        for tr in &jy.trades {
+            let signed = if tr.receive_inflation {
+                tr.notional
+            } else {
+                -tr.notional
+            };
+            let fixed = (T::one() + tr.fixed_rate).powf(tr.maturity);
+            let bond = cam.ir[0].discount_bond(&curves[0], 0., tr.maturity, x[z0]);
+            grad[z0] += signed * fixed * bond * cam.ir[0].h(tr.maturity);
+        }
     }
-    let eps = csa.mta_smooth_eps;
-    let km = 4.0 * mta;
-    let r2 = km * km + eps * eps;
-    let r = r2.sqrt();
-    let eps_eff = km * eps / r;
-    let inv_eps = 1.0 / eps_eff;
-    let u = (abs_d - mta) * inv_eps;
-    if u <= 0.0 || u >= 1.0 {
-        return (0.0, 0.0, ic);
-    }
-    let om = 1.0 - u;
-    let dg = 30.0 * u * u * om * om;
-    let d2g = 60.0 * u * om * (1.0 - 2.0 * u);
-    let a_inv = abs_d * inv_eps;
-    let dth_dd = sgn * inv_eps * (2.0 * dg + a_inv * d2g);
-    let d_eps_dm = 4.0 * (eps * eps * eps) / (r2 * r);
-    let du_dm = -(1.0 + u * d_eps_dm) * inv_eps;
-    let dth_dm = (dg + a_inv * d2g) * du_dm - a_inv * dg * inv_eps * d_eps_dm;
-    (dth_dd, dth_dm, ic)
+    grad
 }
 
 /// Forward state-gradient propagation `(grad_v, grad_c, grad_e)` over `k = start_k..nt`
 /// shared by portfolio CVA labels, per-trade Euler labels, and Pass-1 SIMD AAD unfolding.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn propagate_cva_state_grads<T: Real>(
+pub(super) fn propagate_cva_state_grads<T: Real>(
     cam: &CrossAssetModel<T>,
     has_csa: bool,
     csa_lag: usize,
     csa_th: &[T],
     csa_dv: &[f64],
+    opening: &[T],
     simple_csa_threshold: Option<f64>,
     v_all: &[T],
-    j_cum_row: &[Vec<f64>],
+    factors: &CvaFactors,
     dv_dx_slice: &[T],
     dv_dx_base: usize,
     resets_all: &[Vec<TradeResetDeriv<T>>],
     trade_filter: Option<usize>,
-    fx_ccy_of_state: &[Option<usize>],
-    h0_t: &[f64],
-    h0_now: f64,
-    inf_jy_dyi: Option<(&[T], usize)>,
+    inf_jy: Option<(&InfJyPathSim<T>, Option<usize>)>,
     t_now: f64,
     start_k: usize,
     nt: usize,
@@ -1420,38 +1515,75 @@ pub(crate) fn propagate_cva_state_grads<T: Real>(
     grad_e: &mut [T],
 ) {
     let z0_i = cam.ir_state_idx(0);
+    let state_dim = cam.state_dim();
+    let prior_real_h = inf_jy.map_or(0., |(sim, _)| {
+        if start_k == 0 {
+            0.
+        } else {
+            sim.h_r_exp[start_k - 1]
+        }
+    });
     for k in start_k..nt {
         let idx_k = k * np + p;
-        let j_mat = &j_cum_row[k];
-        let dv_off = (dv_dx_base + idx_k) * dim;
-        let dv_k = &dv_dx_slice[dv_off..dv_off + dim];
-        for c in 0..dim {
-            let mut s = T::zero();
-            for r in 0..dim {
-                let a = j_mat[r * dim + c];
-                if a != 0.0 {
-                    s += T::from_f64(a) * dv_k[r];
-                }
+        let carry = factors.carry(start_k, k);
+        let dv_off = (dv_dx_base + idx_k) * state_dim;
+        let dv_k = &dv_dx_slice[dv_off..dv_off + state_dim];
+        let g = &mut grad_v[k * dim..(k + 1) * dim];
+        g[..state_dim].copy_from_slice(dv_k);
+        g[state_dim..].fill(T::zero());
+        for c in 1..carry.len() {
+            let spot = dv_k[cam.fx_state_idx(c - 1)];
+            if carry[0] != 0. {
+                g[z0_i] += T::from_f64(carry[0]) * spot;
             }
-            grad_v[k * dim + c] = s;
+            if carry[c] != 0. {
+                g[cam.ir_state_idx(c)] += T::from_f64(carry[c]) * spot;
+            }
         }
-        if let Some((dyi_slice, dyi_base)) = inf_jy_dyi {
-            grad_v[k * dim + z0_i] += T::from_f64(h0_t[k] - h0_now) * dyi_slice[dyi_base + idx_k];
+        let gap = &mut grad_e[k * dim..(k + 1) * dim];
+        gap.fill(T::zero());
+        if let Some((jy, filter)) = inf_jy {
+            let (dy, dr) = if let Some(i) = filter {
+                let idx = i * nt * np + idx_k;
+                (jy.dv_dyi_tr[idx], jy.dv_dzr_neg_tr[idx])
+            } else {
+                (jy.dv_dyi_all[idx_k], jy.dv_dzr_neg_all[idx_k])
+            };
+            g[z0_i] += T::from_f64(carry[0]) * dy;
+            // Keep the inflation label on the same margin and exposure path as CAM states.
+            g[state_dim] = dr + T::from_f64(jy.h_r_exp[k] - prior_real_h) * dy;
+            for pay in &jy.payments[idx_k] {
+                if filter.is_some_and(|j| j != pay.trade) {
+                    continue;
+                }
+                let mut growth = cam.ir[0].h(factors.times[k]);
+                if pay.time >= t_now - time_tol(t_now) {
+                    growth = cam.ir[0].h_increment(pay.time, factors.times[k]);
+                    gap[z0_i] += cam.ir[0].h_increment(t_now, pay.time) * pay.inflation_leg;
+                    gap[state_dim] += T::from_f64(pay.real_h - prior_real_h) * pay.inflation_leg;
+                }
+                gap[z0_i] += growth * pay.cash;
+            }
         }
         for rst in &resets_all[idx_k] {
             if trade_filter.is_some_and(|ti| rst.trade_idx != ti) {
                 continue;
             }
+            let grad = if rst.cashflow {
+                &mut *grad_e
+            } else {
+                &mut *grad_v
+            };
             let rtol = time_tol(rst.reset_time.max(t_now));
             if rst.reset_time >= t_now - rtol {
-                grad_v[k * dim + rst.state_idx] += rst.deriv;
+                grad[k * dim + rst.state_idx] += rst.deriv;
                 if rst.reset_time > t_now + rtol
-                    && let Some(f_ccy) = fx_ccy_of_state[rst.state_idx]
+                    && let Some(f_ccy) = factors.fx_ccy_of_state[rst.state_idx]
                 {
-                    let dh0 = cam.ir[0].h(rst.reset_time) - cam.ir[0].h(t_now);
-                    let dhf = cam.ir[f_ccy].h(rst.reset_time) - cam.ir[f_ccy].h(t_now);
-                    grad_v[k * dim + z0_i] += dh0 * rst.deriv;
-                    grad_v[k * dim + cam.ir_state_idx(f_ccy)] -= dhf * rst.deriv;
+                    let dh0 = cam.ir[0].h_increment(t_now, rst.reset_time);
+                    let dhf = cam.ir[f_ccy].h_increment(t_now, rst.reset_time);
+                    grad[k * dim + z0_i] += dh0 * rst.deriv;
+                    grad[k * dim + cam.ir_state_idx(f_ccy)] -= dhf * rst.deriv;
                 }
             }
         }
@@ -1468,12 +1600,16 @@ pub(crate) fn propagate_cva_state_grads<T: Real>(
                 let mut gc = T::zero();
                 if has_prev {
                     gc += om_th * grad_c[(k - 1) * dim + d];
+                } else if start_k == 0 && !opening.is_empty() {
+                    gc += om_th * opening[d];
                 }
                 if has_lag {
                     gc += th * dv * grad_v[(k - csa_lag) * dim + d];
+                } else if start_k == 0 && !opening.is_empty() {
+                    gc += th * opening[d];
                 }
                 grad_c[k * dim + d] = gc;
-                grad_e[k * dim + d] = grad_v[k * dim + d] - gc;
+                grad_e[k * dim + d] += grad_v[k * dim + d] - gc;
             }
         }
     } else if let Some(h) = simple_csa_threshold {
@@ -1496,6 +1632,7 @@ pub(crate) fn propagate_cva_state_grads<T: Real>(
     }
 }
 
+#[derive(Default)]
 pub(crate) struct CvaDiffLabels<T: Real> {
     pub(crate) y: Vec<T>,
     pub(crate) z: Vec<T>,
@@ -1510,47 +1647,122 @@ pub(crate) struct CvaDiffLabels<T: Real> {
     pub(crate) jy_grad_tr: Vec<T>,
 }
 
-pub(crate) fn mat_mul_sq(a: &[f64], b: &[f64], d: usize) -> Vec<f64> {
-    let mut c = vec![0.0; d * d];
-    for i in 0..d {
-        for j in 0..d {
-            let mut s = 0.0;
-            for k in 0..d {
-                s += a[i * d + k] * b[k * d + j];
+/// In the IR/FX/inflation/credit CAM used here, only log FX has
+/// off-diagonal transition terms. Store the two rate loadings per FX
+/// row from the actual simulation steps, sharing the domestic loading.
+#[derive(Default)]
+pub(super) struct CvaFactors {
+    times: Vec<f64>,
+    pub(super) fx_ccy_of_state: Vec<Option<usize>>,
+    pub(super) hc_t: Vec<Vec<f64>>,
+    pub(super) hb_t: Vec<Vec<f64>>,
+    rates: usize,
+    carry: Vec<Vec<f64>>,
+}
+
+impl CvaFactors {
+    pub(super) fn build<T: Real>(
+        cam: &CrossAssetModel<T>,
+        grid: &CgSimulationGrid<T>,
+        times: &[f64],
+        wwr: CgXvaWwrSpec,
+    ) -> Self {
+        let (nt, dim) = (times.len(), cam.state_dim());
+        let mut fx_ccy_of_state = vec![None; dim];
+        for f in 0..cam.fx.len() {
+            fx_ccy_of_state[cam.fx_state_idx(f)] = Some(f + 1);
+        }
+        let rates = cam.num_currencies();
+        let mut increments = vec![vec![0.; rates]; nt];
+        if cam.fx.is_empty() {
+            let mut prev = 0.;
+            for (dst, &t) in increments.iter_mut().zip(times) {
+                dst[0] = cam.ir[0].h_increment(prev, t).val();
+                prev = t;
             }
-            c[i * d + j] = s;
+        } else if let Some(prop) = &grid.propagator {
+            let mut start = 0;
+            for (dst, &end) in increments.iter_mut().zip(&grid.exp_to_sim) {
+                for step in &prop.steps()[start..end] {
+                    for (c, x) in dst.iter_mut().enumerate() {
+                        let row = cam.fx_state_idx(c.saturating_sub(1));
+                        *x += step.a_matrix[row * dim + cam.ir_state_idx(c)].val();
+                    }
+                }
+                start = end;
+            }
+        }
+        let mut carry = Vec::with_capacity(nt + 1);
+        for e in 0..=nt {
+            let mut row = Vec::with_capacity((nt - e) * rates);
+            let mut sum = vec![0.; rates];
+            for step in &increments[e..] {
+                for (s, &v) in sum.iter_mut().zip(step) {
+                    *s += v;
+                }
+                row.extend_from_slice(&sum);
+            }
+            carry.push(row);
+        }
+        let credit = |index: Option<usize>| {
+            times
+                .iter()
+                .map(|&t| {
+                    let mut h = vec![0.; dim];
+                    if let Some(k) = index {
+                        let (zi, yi) = cam.cr_state_indices(k);
+                        h[zi] = -cam.cr[k].h(t).val();
+                        h[yi] = 1.;
+                    }
+                    h
+                })
+                .collect()
+        };
+        Self {
+            times: times.to_vec(),
+            fx_ccy_of_state,
+            hc_t: credit(wwr.cpty_cr_idx),
+            hb_t: credit(wwr.own_cr_idx),
+            rates,
+            carry,
         }
     }
-    c
+
+    pub(super) fn carry(&self, start: usize, end: usize) -> &[f64] {
+        let offset = (end - start) * self.rates;
+        &self.carry[start][offset..offset + self.rates]
+    }
 }
 
 /// Computes `(Y_{m,p}, Z_{m,p} = grad_{X_m} Y_{m,p}, CS_{m,p,b} = dY_{m,p}/ds_{c,b})` for every
 /// exposure step `m = 0..nt` and for `t = 0`, plus per-trade Euler decompositions when requested.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_cva_differential_labels<T: Real>(
+pub(super) fn build_cva_differential_labels<T: Real>(
     market: &CgXvaMarketInputs<T>,
     options: &DynamicCapitalKvaOptions<T>,
     cam: &CrossAssetModel<T>,
     times: &[f64],
     dts: &[f64],
-    fmap: &FactorMappingSchedule,
-    j_step: &[Vec<f64>],
+    fmap: &FactorMappingSchedule<T>,
+    factors: &CvaFactors,
     exp_net: &[T],
     v_all: &[T],
-    c_all: &[T],
+    csa_th: &[T],
+    csa_dv: &[f64],
+    opening: &[T],
     n0: &[T],
     sc: &[T],
     sb: &[T],
+    dc: &DefaultIncrements<T>,
     dv_dx_all: &[T],
     resets_all: &[Vec<TradeResetDeriv<T>>],
     inf_jy_sim: Option<&InfJyPathSim<T>>,
     np: usize,
-    want_euler: bool,
-    total_tr: usize,
+    fallback_weights: &[f64],
     exp_tr: &[T],
     dv_dx_tr: &[T],
-    t0_mtm: T,
 ) -> CvaDiffLabels<T> {
+    let total_tr = fallback_weights.len();
     let (nt, dim) = (times.len(), cam.state_dim());
     let mode = options.capital.smooth_mode;
     let z0_i = cam.ir_state_idx(0);
@@ -1558,461 +1770,192 @@ pub(crate) fn build_cva_differential_labels<T: Real>(
     let has_csa = options.csa.is_some();
     let simple_h = market.csa_threshold.map(|h| h.val());
 
-    let mut y = vec![T::zero(); nt * np];
-    let mut z = vec![T::zero(); nt * np * dim];
-    let mut cs = vec![T::zero(); nt * np * 5];
+    let count = nt * np;
+    let mut y = vec![T::zero(); count];
+    let mut z = vec![T::zero(); count * dim];
+    let mut cs = vec![T::zero(); count * 5];
     let mut z_t0 = vec![T::zero(); np * dim];
     let mut cs_t0 = vec![T::zero(); np * 5];
-    let mut y_tr = vec![T::zero(); if want_euler { total_tr * nt * np } else { 0 }];
-    let mut z_tr = vec![
-        T::zero();
-        if want_euler {
-            total_tr * nt * np * dim
-        } else {
-            0
-        }
-    ];
-    let mut cs_tr = vec![
-        T::zero();
-        if want_euler {
-            total_tr * nt * np * 5
-        } else {
-            0
-        }
-    ];
-    let mut jy_grad = vec![T::zero(); if inf_jy_sim.is_some() { nt * np } else { 0 }];
-    let mut jy_grad_t0 = vec![T::zero(); if inf_jy_sim.is_some() { np } else { 0 }];
-    let mut jy_grad_tr = vec![
-        T::zero();
-        if want_euler && inf_jy_sim.is_some() {
-            total_tr * nt * np
-        } else {
-            0
-        }
-    ];
-    let n_jy_tr = inf_jy_sim.map_or(0, |s| s.t0_per_trade.len());
-    let n_base_tr = total_tr - n_jy_tr;
-    let mut fx_ccy_of_state = vec![None; dim];
-    for f in 0..cam.fx.len() {
-        fx_ccy_of_state[cam.fx_state_idx(f)] = Some(f + 1);
-    }
+    let mut y_tr = vec![T::zero(); total_tr * count];
+    let mut z_tr = vec![T::zero(); total_tr * count * dim];
+    let mut cs_tr = vec![T::zero(); total_tr * count * 5];
+    let jy = usize::from(inf_jy_sim.is_some());
+    let mut jy_grad = vec![T::zero(); jy * count];
+    let mut jy_grad_t0 = vec![T::zero(); jy * np];
+    let mut jy_grad_tr = vec![T::zero(); jy * total_tr * count];
+    let base_trades = total_tr.saturating_sub(inf_jy_sim.map_or(0, |s| s.t0_per_trade.len()));
 
-    // Precompute J_{k | e} for eval_step e = 0 (t=0) and e = m+1 (times[m]).
-    let mut j_cum: Vec<Vec<Vec<f64>>> = Vec::with_capacity(nt + 1);
-    for e in 0..=nt {
-        let mut row = vec![vec![0.0; dim * dim]; nt];
-        let mut cur = vec![0.0; dim * dim];
-        for i in 0..dim {
-            cur[i * dim + i] = 1.0;
-        }
-        let start_k = e;
-        if e == 0 {
-            for k in 0..nt {
-                cur = mat_mul_sq(&j_step[k], &cur, dim);
-                row[k] = cur.clone();
-            }
-        } else {
-            row[e - 1] = cur.clone();
-            for k in start_k..nt {
-                cur = mat_mul_sq(&j_step[k], &cur, dim);
-                row[k] = cur.clone();
-            }
-        }
-        j_cum.push(row);
-    }
-
-    let cr_h_vec = |cr_opt: Option<usize>, t: f64| -> Vec<f64> {
-        let mut h = vec![0.0; dim];
-        if let Some(k) = cr_opt {
-            let (zi, yi) = cam.cr_state_indices(k);
-            h[zi] = -cam.cr[k].h(t).val();
-            h[yi] = 1.0;
-        }
-        h
-    };
-    let h0_t: Vec<f64> = times.iter().map(|&t| cam.ir[0].h(t).val()).collect();
-    let hc_t: Vec<Vec<f64>> = times
-        .iter()
-        .map(|&t| cr_h_vec(options.wwr.cpty_cr_idx, t))
-        .collect();
-    let hb_t: Vec<Vec<f64>> = times
-        .iter()
-        .map(|&t| cr_h_vec(options.wwr.own_cr_idx, t))
-        .collect();
-
-    // Precompute generic `<T: Real>` CSA sensitivity weights per (k, p) preserving smooth-MTA AD lanes.
+    let CvaFactors { hc_t, hb_t, .. } = factors;
     let csa_lag = options.csa.as_ref().map_or(0, |c| c.mpor_steps);
-    let mut csa_th = vec![T::zero(); if has_csa { nt * np } else { 0 }];
-    let mut csa_dv = vec![0.0; if has_csa { nt * np } else { 0 }];
-    if let Some(csa) = &options.csa {
-        let c0 = eval_csa_target(t0_mtm, csa);
-        for p in 0..np {
-            let mut cp = c0;
-            for k in 0..nt {
-                let idx = k * np + p;
-                let vl = if k >= csa_lag {
-                    v_all[(k - csa_lag) * np + p]
-                } else {
-                    t0_mtm
-                };
-                let tgt = eval_csa_target(vl, csa);
-                let d = tgt - cp;
-                csa_th[idx] = eval_mta_theta_generic(d, csa);
-                csa_dv[idx] = csa_partials(vl.val(), csa).0;
-                cp = c_all[idx];
-            }
-        }
-    }
-
-    // For each eval step e in 0..=nt (e == 0 is t=0; e == m+1 is times[m]):
-    let mut grad_v_e = vec![T::zero(); nt * dim];
-    let mut grad_c_e = vec![T::zero(); nt * dim];
-    let mut grad_e_e = vec![T::zero(); nt * dim];
-    let mut grad_v_ti = vec![T::zero(); if want_euler { nt * dim } else { 0 }];
-    let mut grad_c_ti = vec![T::zero(); if want_euler { nt * dim } else { 0 }];
-    let mut grad_e_ti = vec![T::zero(); if want_euler { nt * dim } else { 0 }];
-    let mut epi_by_k = vec![T::zero(); if want_euler { nt * total_tr } else { 0 }];
-    let mut wwr_cpty_vec = vec![
+    let width = dim + jy;
+    let mut grad_v = vec![T::zero(); nt * width];
+    let mut grad_c = grad_v.clone();
+    let mut grad_e = grad_v.clone();
+    let mut g = vec![T::zero(); width];
+    let mut positive = vec![T::zero(); nt];
+    let mut weights = vec![(T::zero(), T::zero()); nt];
+    let mut shares = vec![T::zero(); nt * total_tr];
+    let mut credit = vec![
         T::zero();
-        if want_euler && options.wwr.cpty_cr_idx.is_some() {
+        if options.wwr.cpty_cr_idx.is_some() {
             nt * dim
         } else {
             0
         }
     ];
-    let mut wwr_own_vec = vec![
-        0.0;
-        if want_euler && options.wwr.own_cr_idx.is_some() {
-            nt * dim
-        } else {
-            0
-        }
-    ];
-
     for p in 0..np {
-        for e in 0..=nt {
-            let t_now = if e == 0 { 0.0 } else { times[e - 1] };
-            let h0_now = if e == 0 { 0.0 } else { h0_t[e - 1] };
-            let hr_now =
-                inf_jy_sim.map_or(0.0, |jy_s| if e == 0 { 0.0 } else { jy_s.h_r_exp[e - 1] });
-            let start_k = e;
-            let scale_m = if e == 0 {
-                T::one()
-            } else {
-                let idx_m = (e - 1) * np + p;
-                let den = sc[idx_m] * sb[idx_m];
-                if den.val() > 1e-18 {
-                    n0[idx_m] / den
-                } else {
-                    T::zero()
-                }
-            };
-
-            propagate_cva_state_grads(
-                cam,
-                has_csa,
-                csa_lag,
-                &csa_th,
-                &csa_dv,
-                simple_h,
-                v_all,
-                &j_cum[e],
-                dv_dx_all,
-                0,
-                resets_all,
-                None,
-                &fx_ccy_of_state,
-                &h0_t,
-                h0_now,
-                inf_jy_sim.map(|jy_s| (jy_s.dv_dyi_all.as_slice(), 0)),
-                t_now,
-                start_k,
-                nt,
-                np,
-                p,
-                dim,
-                &mut grad_v_e,
-                &mut grad_c_e,
-                &mut grad_e_e,
-            );
-
-            let mut u_sum = T::zero();
-            let mut g_u = vec![T::zero(); dim];
-            let mut cs_acc = [T::zero(); 5];
-            let mut jy_acc = T::zero();
-
-            for k in start_k..nt {
-                if dts[k] <= 0.0 {
-                    continue;
-                }
-                let idx_k = k * np + p;
-                let (ep, dep, _) = spos_mode(exp_net[idx_k], mode);
-                let (sc_p, sb_p) = if k == 0 {
-                    (T::one(), T::one())
-                } else {
-                    (sc[(k - 1) * np + p], sb[(k - 1) * np + p])
-                };
-                let (sc_c, n0_k) = (sc[idx_k], n0[idx_k]);
-                let dsc = sc_p - sc_c;
-                let w_k = lgdc * sb_p * dsc / n0_k;
-                let du_k = w_k * ep;
-                u_sum += du_k;
-
-                // 1. Exposure gradient contribution.
-                let wg = w_k * dep;
-                for d in 0..dim {
-                    g_u[d] += wg * grad_e_e[k * dim + d];
-                }
-                // 2. Numeraire gradient contribution (-du_k * H_0(t_k) * e_{z0}).
-                g_u[z0_i] -= du_k * T::from_f64(h0_t[k]);
-                // 3. WWR counterparty survival gradient contribution.
-                if options.wwr.cpty_cr_idx.is_some() {
-                    let base = lgdc * sb_p * ep / n0_k;
-                    let j_k = &j_cum[e][k];
-                    for d in 0..dim {
-                        let mut h_k_d = 0.0;
-                        for r in 0..dim {
-                            h_k_d += j_k[r * dim + d] * hc_t[k][r];
-                        }
-                        let mut h_p_d = 0.0;
-                        if k > start_k {
-                            let j_p = &j_cum[e][k - 1];
-                            for r in 0..dim {
-                                h_p_d += j_p[r * dim + d] * hc_t[k - 1][r];
-                            }
-                        } else if k == start_k && e > 0 {
-                            h_p_d = hc_t[e - 1][d];
-                        }
-                        let wwr_c = sc_p * T::from_f64(h_p_d) - sc_c * T::from_f64(h_k_d);
-                        g_u[d] += base * wwr_c;
-                        if want_euler && e >= 1 {
-                            wwr_cpty_vec[k * dim + d] = wwr_c;
-                        }
-                    }
-                }
-                // 4. WWR own survival gradient contribution.
-                if options.wwr.own_cr_idx.is_some() && k > 0 {
-                    for d in 0..dim {
-                        let mut h_p_d = 0.0;
-                        if k > start_k {
-                            let j_p = &j_cum[e][k - 1];
-                            for r in 0..dim {
-                                h_p_d += j_p[r * dim + d] * hb_t[k - 1][r];
-                            }
-                        } else if e > 0 {
-                            h_p_d = hb_t[e - 1][d];
-                        }
-                        g_u[d] += du_k * T::from_f64(h_p_d);
-                        if want_euler && e >= 1 {
-                            wwr_own_vec[k * dim + d] = h_p_d;
-                        }
-                    }
-                }
-                // 5. Exact MAR50 counterparty credit spread tenor derivative dY/ds_{c,b}.
-                let om_k = &fmap.cr_omega[e][k];
-                let om_p = if k > start_k {
-                    fmap.cr_omega[e][k - 1]
-                } else {
-                    [0.0; 5]
-                };
-                let cs_w = (sb_p / n0_k) * ep;
-                for b in 0..5 {
-                    cs_acc[b] += cs_w * (T::from_f64(om_k[b]) * sc_c - T::from_f64(om_p[b]) * sc_p);
-                }
-                // 6. Optional InfJy annualized inflation-rate sensitivity.
-                if let Some(jy_s) = inf_jy_sim {
-                    let d_inf_k = jy_s.dv_dzr_neg_all[idx_k]
-                        + T::from_f64(jy_s.h_r_exp[k] - hr_now) * jy_s.dv_dyi_all[idx_k];
-                    jy_acc += wg * d_inf_k;
-                }
-                // Precompute Euler-exact per-trade positive exposure shares epi_{k,i} summing to ep.
-                if want_euler && e >= 1 {
-                    let mut sum_epi = T::zero();
-                    for ti in 0..total_tr {
-                        let v = dep * exp_tr[ti * nt * np + idx_k];
-                        epi_by_k[k * total_tr + ti] = v;
-                        sum_epi += v;
-                    }
-                    let rem = ep - sum_epi;
-                    if rem.val().abs() > 1e-15 {
-                        if sum_epi.val().abs() > EULER_ZERO_TOL {
-                            let sc_ep = ep / sum_epi;
-                            for ti in 0..total_tr {
-                                epi_by_k[k * total_tr + ti] *= sc_ep;
-                            }
-                        } else {
-                            let sum_abs: f64 = (0..total_tr)
-                                .map(|ti| epi_by_k[k * total_tr + ti].val().abs())
-                                .sum();
-                            if sum_abs > EULER_ZERO_TOL {
-                                for ti in 0..total_tr {
-                                    let w = epi_by_k[k * total_tr + ti].val().abs() / sum_abs;
-                                    epi_by_k[k * total_tr + ti] += rem * T::from_f64(w);
-                                }
-                            }
-                        }
-                    }
-                }
+        // Amounts, slopes and credit weights are independent of the
+        // conditioning date. Retain date order when summing each tail.
+        for k in 0..nt {
+            if dts[k] <= 0. {
+                continue;
             }
-
-            if e == 0 {
-                z_t0[p * dim..(p + 1) * dim].copy_from_slice(&g_u);
-                cs_t0[p * 5..(p + 1) * 5].copy_from_slice(&cs_acc);
-                if inf_jy_sim.is_some() {
-                    jy_grad_t0[p] = jy_acc;
-                }
-            } else {
-                let m = e - 1;
-                let idx_m = m * np + p;
-                y[idx_m] = scale_m * u_sum;
+            let i = k * np + p;
+            let (ep, dep, _) = spos_mode(exp_net[i], mode);
+            positive[k] = ep;
+            let sb_prev = if k == 0 { T::one() } else { sb[i - np] };
+            let weight = lgdc * sb_prev * dc.at(k, i) / n0[i];
+            weights[k] = (weight, weight * dep);
+            if !credit.is_empty() {
                 for d in 0..dim {
-                    let bnd = (if d == z0_i { h0_t[m] } else { 0.0 }) - hc_t[m][d] - hb_t[m][d];
-                    z[idx_m * dim + d] = scale_m * (g_u[d] + u_sum * T::from_f64(bnd));
-                }
-                for b in 0..5 {
-                    cs[idx_m * 5 + b] = scale_m * cs_acc[b];
-                }
-                if inf_jy_sim.is_some() {
-                    jy_grad[idx_m] = scale_m * jy_acc;
-                }
-            }
-
-            // Per-trade Euler labels (for e >= 1): propagate per-trade linear CSA collateral
-            // gradients and Euler-homogeneous WWR shares so sum_i z_{d,i} == z up to FP rounding
-            // and zero-notional / matured trades remain identically 0.0.
-            if want_euler && e >= 1 {
-                let m = e - 1;
-                let idx_m = m * np + p;
-                for ti in 0..total_tr {
-                    let jy_tr_opt = if ti >= n_base_tr {
-                        inf_jy_sim
-                            .map(|jy_s| (jy_s.dv_dyi_tr.as_slice(), (ti - n_base_tr) * nt * np))
+                    let prev = if k == 0 {
+                        T::zero()
                     } else {
-                        None
+                        sc[i - np] * T::from_f64(hc_t[k - 1][d])
                     };
-                    propagate_cva_state_grads(
-                        cam,
-                        has_csa,
-                        csa_lag,
-                        &csa_th,
-                        &csa_dv,
-                        simple_h,
-                        v_all,
-                        &j_cum[e],
-                        dv_dx_tr,
-                        ti * nt * np,
-                        resets_all,
-                        Some(ti),
-                        &fx_ccy_of_state,
-                        &h0_t,
-                        h0_now,
-                        jy_tr_opt,
-                        t_now,
-                        start_k,
-                        nt,
-                        np,
-                        p,
-                        dim,
-                        &mut grad_v_ti,
-                        &mut grad_c_ti,
-                        &mut grad_e_ti,
-                    );
+                    credit[k * dim + d] = prev - sc[i] * T::from_f64(hc_t[k][d]);
+                }
+            }
+            if total_tr > 0 && k > 0 {
+                for ti in 0..total_tr {
+                    let part = dep * exp_tr[ti * count + i];
+                    shares[k * total_tr + ti] = part;
+                }
+                enforce_euler_sum(&mut shares, 1, k * total_tr, ep, fallback_weights);
+            }
+        }
 
-                    let mut ui = T::zero();
-                    let mut gi = vec![T::zero(); dim];
-                    let mut csi = [T::zero(); 5];
-                    let mut jyi = T::zero();
-                    for k in start_k..nt {
-                        if dts[k] <= 0.0 {
-                            continue;
-                        }
-                        let idx_k = k * np + p;
-                        let (_, dep, _) = spos_mode(exp_net[idx_k], mode);
-                        let epi = epi_by_k[k * total_tr + ti];
-                        let (sc_p, sb_p) = if k == 0 {
-                            (T::one(), T::one())
-                        } else {
-                            (sc[(k - 1) * np + p], sb[(k - 1) * np + p])
-                        };
-                        let (sc_c, n0_k) = (sc[idx_k], n0[idx_k]);
-                        let w_k = lgdc * sb_p * (sc_p - sc_c) / n0_k;
-                        let du_i = w_k * epi;
-                        ui += du_i;
-                        let wg = w_k * dep;
+        // e=0 is the opening snapshot. e>0 conditions on times[e-1].
+        for (e, omega) in fmap
+            .cr_omega
+            .iter()
+            .enumerate()
+            .take(nt)
+            .skip(usize::from(!options.record_t0_snapshot))
+        {
+            let at = e.checked_sub(1);
+            let now = at.map_or(0., |m| times[m]);
+            let (num, joint) = at.map_or((T::one(), T::one()), |m| {
+                let i = m * np + p;
+                (n0[i], sc[i] * sb[i])
+            });
+            let condition = conditional_amount(num, joint);
+            let n_parts = if e == 0 { 0 } else { total_tr };
+            for trade in std::iter::once(None).chain((0..n_parts).map(Some)) {
+                let jy_trade = match trade {
+                    None => inf_jy_sim.map(|sim| (sim, None)),
+                    Some(i) if i >= base_trades => {
+                        inf_jy_sim.map(|sim| (sim, Some(i - base_trades)))
+                    }
+                    Some(_) => None,
+                };
+                propagate_cva_state_grads(
+                    cam,
+                    has_csa,
+                    csa_lag,
+                    csa_th,
+                    csa_dv,
+                    opening,
+                    simple_h,
+                    v_all,
+                    factors,
+                    if trade.is_some() { dv_dx_tr } else { dv_dx_all },
+                    trade.unwrap_or(0) * count,
+                    resets_all,
+                    trade,
+                    jy_trade,
+                    now,
+                    e,
+                    nt,
+                    np,
+                    p,
+                    width,
+                    &mut grad_v,
+                    &mut grad_c,
+                    &mut grad_e,
+                );
+                let mut amount = T::zero();
+                g.fill(T::zero());
+                let mut spread = [T::zero(); 5];
+                for k in e..nt {
+                    if dts[k] <= 0. {
+                        continue;
+                    }
+                    let i = k * np + p;
+                    let ep = trade.map_or_else(|| positive[k], |ti| shares[k * total_tr + ti]);
+                    let (sc_prev, sb_prev) = if k == 0 {
+                        (T::one(), T::one())
+                    } else {
+                        (sc[i - np], sb[i - np])
+                    };
+                    let (weight, slope) = weights[k];
+                    let cash = weight * ep;
+                    amount += cash;
+                    for d in 0..width {
+                        g[d] += slope * grad_e[k * width + d];
+                    }
+                    // Differentiate N(now)/N(k) as one ratio even when H has saturated.
+                    g[z0_i] -= cash * T::from_f64(factors.carry(e, k)[0]);
+                    if !credit.is_empty() {
+                        let base = lgdc * sb_prev * ep / n0[i];
                         for d in 0..dim {
-                            gi[d] += wg * grad_e_ti[k * dim + d];
-                        }
-                        gi[z0_i] -= du_i * T::from_f64(h0_t[k]);
-                        if options.wwr.cpty_cr_idx.is_some() {
-                            let base_i = lgdc * sb_p * epi / n0_k;
-                            for d in 0..dim {
-                                gi[d] += base_i * wwr_cpty_vec[k * dim + d];
-                            }
-                        }
-                        if options.wwr.own_cr_idx.is_some() && k > 0 {
-                            for d in 0..dim {
-                                gi[d] += du_i * T::from_f64(wwr_own_vec[k * dim + d]);
-                            }
-                        }
-                        let om_k = &fmap.cr_omega[e][k];
-                        let om_p = if k > start_k {
-                            fmap.cr_omega[e][k - 1]
-                        } else {
-                            [0.0; 5]
-                        };
-                        let cs_wi = (sb_p / n0_k) * epi;
-                        for b in 0..5 {
-                            csi[b] +=
-                                cs_wi * (T::from_f64(om_k[b]) * sc_c - T::from_f64(om_p[b]) * sc_p);
-                        }
-                        if ti >= n_base_tr
-                            && let Some(jy_s) = inf_jy_sim
-                        {
-                            let ji = ti - n_base_tr;
-                            let j_idx = (ji * nt + k) * np + p;
-                            let d_inf_ti = jy_s.dv_dzr_neg_tr[j_idx]
-                                + T::from_f64(jy_s.h_r_exp[k] - hr_now) * jy_s.dv_dyi_tr[j_idx];
-                            jyi += wg * d_inf_ti;
+                            g[d] += base * credit[k * dim + d];
                         }
                     }
-                    let tr_idx = (ti * nt + m) * np + p;
-                    y_tr[tr_idx] = scale_m * ui;
-                    for d in 0..dim {
-                        let bnd = (if d == z0_i { h0_t[m] } else { 0.0 }) - hc_t[m][d] - hb_t[m][d];
-                        z_tr[tr_idx * dim + d] = scale_m * (gi[d] + ui * T::from_f64(bnd));
+                    if options.wwr.own_cr_idx.is_some() && k > 0 {
+                        for d in 0..dim {
+                            g[d] += cash * T::from_f64(hb_t[k - 1][d]);
+                        }
                     }
+                    let prev = if k > e { omega[k - 1] } else { [0.; 5] };
+                    let scale = (sb_prev / n0[i]) * ep;
                     for b in 0..5 {
-                        cs_tr[tr_idx * 5 + b] = scale_m * csi[b];
-                    }
-                    if inf_jy_sim.is_some() {
-                        jy_grad_tr[tr_idx] = scale_m * jyi;
+                        spread[b] += scale
+                            * (T::from_f64(omega[k][b]) * sc[i] - T::from_f64(prev[b]) * sc_prev);
                     }
                 }
-                // Proportional FP-rounding reconciliation only (never smears onto zero-notional/matured trades).
+                let Some(m) = at else {
+                    z_t0[p * dim..(p + 1) * dim].copy_from_slice(&g[..dim]);
+                    cs_t0[p * 5..(p + 1) * 5].copy_from_slice(&spread);
+                    if jy != 0 {
+                        jy_grad_t0[p] = g[dim];
+                    }
+                    continue;
+                };
+                let idx = trade.unwrap_or(0) * count + m * np + p;
+                let (values, states, spreads, inflation) = if trade.is_some() {
+                    (&mut y_tr, &mut z_tr, &mut cs_tr, &mut jy_grad_tr)
+                } else {
+                    (&mut y, &mut z, &mut cs, &mut jy_grad)
+                };
+                values[idx] = condition(amount);
                 for d in 0..dim {
-                    let mut sum_zd = T::zero();
-                    let mut sum_abs_zd = 0.0_f64;
-                    for ti in 0..total_tr {
-                        let v = z_tr[((ti * nt + m) * np + p) * dim + d];
-                        sum_zd += v;
-                        sum_abs_zd += v.val().abs();
-                    }
-                    let target = z[idx_m * dim + d];
-                    let rem = target - sum_zd;
-                    if rem.val().abs() > 1e-15 {
-                        if sum_zd.val().abs() > EULER_ZERO_TOL {
-                            let scale = target / sum_zd;
-                            for ti in 0..total_tr {
-                                z_tr[((ti * nt + m) * np + p) * dim + d] *= scale;
-                            }
-                        } else if sum_abs_zd > EULER_ZERO_TOL {
-                            for ti in 0..total_tr {
-                                let w = z_tr[((ti * nt + m) * np + p) * dim + d].val().abs()
-                                    / sum_abs_zd;
-                                z_tr[((ti * nt + m) * np + p) * dim + d] += rem * T::from_f64(w);
-                            }
-                        }
-                    }
+                    let boundary = -hc_t[m][d] - hb_t[m][d];
+                    states[idx * dim + d] = condition(g[d] + amount * T::from_f64(boundary));
+                }
+                for b in 0..5 {
+                    spreads[idx * 5 + b] = condition(spread[b]);
+                }
+                if jy != 0 {
+                    inflation[idx] = condition(g[dim]);
+                }
+            }
+            if let Some(m) = at
+                && total_tr > 0
+            {
+                for d in 0..dim {
+                    let idx = (m * np + p) * dim + d;
+                    enforce_euler_sum(&mut z_tr, count * dim, idx, z[idx], fallback_weights);
                 }
             }
         }
@@ -2034,82 +1977,8 @@ pub(crate) fn build_cva_differential_labels<T: Real>(
 }
 
 // ===========================================================================
-// 4. 8-Lane SIMD (`TapeVar8`) Option Forward & Trade State Gradient Entry Points
+// 4. 8-Lane SIMD (`TapeVar8`) Trade State Gradient Entry Points
 // ===========================================================================
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_option_fwds_simd_step(
-    pricing: &SimdPricingCtx<'_>,
-    trades: &[CgXvaTradeSpec],
-    layout: &DynSaccrLayout<f64>,
-    t_m: f64,
-    state: &[TapeVar8],
-    out: &mut [TapeVar8],
-) {
-    for tm in &layout.trades {
-        match tm.option {
-            DynSaccrOptionMeta::FxOption {
-                opt_idx, expiry, ..
-            } => {
-                if t_m < expiry - time_tol(expiry)
-                    && let CgXvaTradeSpec::FxOption(o) = &trades[tm.trade_idx]
-                {
-                    let z0 = state[pricing.cam.ir_state_idx(0)];
-                    let zf = state[pricing.cam.ir_state_idx(o.foreign_ccy_idx)];
-                    let s_fx = pricing.fx_spot(state, o.foreign_ccy_idx);
-                    let p0 = pricing.discount_bond(0, t_m, expiry, z0);
-                    let pf = pricing.discount_bond(o.foreign_ccy_idx, t_m, expiry, zf);
-                    out[opt_idx] = s_fx * pf / p0;
-                } else {
-                    out[opt_idx] = TapeVar8::zero();
-                }
-            }
-            DynSaccrOptionMeta::BermudanSwaption { opt_idx, .. } => {
-                if let CgXvaTradeSpec::BermudanSwaption(b) = &trades[tm.trade_idx] {
-                    if let Some(ej) = b
-                        .exercise_times
-                        .iter()
-                        .position(|&te| te > t_m + time_tol(te))
-                    {
-                        let start = b
-                            .swap_start_times
-                            .as_ref()
-                            .and_then(|v| v.get(ej).copied())
-                            .unwrap_or(b.exercise_times[ej]);
-                        let end = b.payment_times.last().copied().unwrap_or(start);
-                        let zc = state[pricing.cam.ir_state_idx(b.ccy_idx)];
-                        let ps = pricing.discount_bond(b.ccy_idx, t_m, start, zc);
-                        let pe = pricing.discount_bond(b.ccy_idx, t_m, end, zc);
-                        let mut ann = TapeVar8::zero();
-                        for (&tp, &tau) in b.payment_times.iter().zip(&b.accruals) {
-                            if tp > start + time_tol(tp) {
-                                ann += pricing.discount_bond(b.ccy_idx, t_m, tp, zc) * tau;
-                            }
-                        }
-                        let ann_arr = ann.val.to_array();
-                        if ann_arr.iter().all(|&a| a <= 1e-12) {
-                            out[opt_idx] = TapeVar8::from_f64(b.fixed_rate);
-                        } else if ann_arr.iter().all(|&a| a > 1e-12) {
-                            out[opt_idx] = (ps - pe) / ann;
-                        } else {
-                            let mask = TapeVar8::from_array(std::array::from_fn(|l| {
-                                if ann_arr[l] > 1e-12 { 1.0 } else { -1.0 }
-                            }));
-                            let safe_ann = mask.select_ge_zero(ann, TapeVar8::one());
-                            out[opt_idx] = mask.select_ge_zero(
-                                (ps - pe) / safe_ann,
-                                TapeVar8::from_f64(b.fixed_rate),
-                            );
-                        }
-                    } else {
-                        out[opt_idx] = TapeVar8::from_f64(b.fixed_rate);
-                    }
-                }
-            }
-            DynSaccrOptionMeta::None => {}
-        }
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_berm_physical_state_grad_simd_step(

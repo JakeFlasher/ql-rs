@@ -11,8 +11,8 @@ use super::exotic_adi::{
     RainbowKind, TriangleBarrierMonitoring, try_price_fx_triangle_exotic_adi,
 };
 use super::{
-    FxTriangleError, FxTriangleMarket, MAX_TRIANGLE_MC_PATHS, MAX_TRIANGLE_MC_STEPS,
-    build_time_knots, linear_bracket,
+    FxTriangleError, FxTriangleMarket, MAX_TRIANGLE_MC_PATHS, MAX_TRIANGLE_MC_STEPS, TerminalLeg,
+    build_time_knots, cash_product, linear_bracket,
 };
 use crate::FxSmileQuote;
 use crate::fx_slv_tarf_adi::FxVannaVolgaDupireSurface;
@@ -20,6 +20,8 @@ use crate::sabr_fx_smile::{FxMarketSmileQuotes, SabrFxDeltaConvention, SabrFxDel
 use core::simd::Select;
 use core::simd::prelude::{SimdFloat, SimdPartialOrd};
 use ql_ad::{F64x8, Real, SimdReal, TapeScope, TapeVar};
+use ql_math::sample_moments::{AntitheticMean, AntitheticStats};
+use ql_math::scaled_math::log_ratio;
 use ql_mc::PhiloxRng;
 
 /// Configuration for the 8-lane `F64x8` / `PhiloxRng` antithetic triangle MC simulator.
@@ -52,28 +54,34 @@ pub struct FxTriangleMcReport {
     pub time_steps: usize,
 }
 
-/// Fast 8-lane linear interpolation on a calibrated 1D time-slice table (`f64`).
-#[inline(always)]
-fn interp_1d_simd8(grid: &[f64], vals: &[f64], u: F64x8) -> F64x8 {
-    let n = grid.len();
-    let arr = u.to_array();
-    let mut out = [0.0_f64; 8];
-    let lo_g = grid[0];
-    let hi_g = grid[n - 1];
-    for lane in 0..8 {
-        let x = arr[lane];
-        if x <= lo_g {
-            out[lane] = vals[0];
-        } else if x >= hi_g {
-            out[lane] = vals[n - 1];
-        } else {
-            let hi = grid.partition_point(|&nd| nd < x).clamp(1, n - 1);
-            let lo = hi - 1;
-            let w = (x - grid[lo]) / (grid[hi] - grid[lo]);
-            out[lane] = vals[lo] * (1.0 - w) + vals[hi] * w;
-        }
-    }
-    F64x8::from_array(out)
+/// Interpolate only the spatial nodes visited by this batch. The time
+/// interpolation remains first, without a new surface per simulation step.
+#[inline]
+fn interpolate(grid: &[f64], slices: &[Vec<f64>], (it, wt): (usize, f64), u: F64x8) -> F64x8 {
+    let (a, b) = (&slices[it], &slices[it + 1]);
+    let at = |i: usize| a[i] * (1. - wt) + b[i] * wt;
+    F64x8::from_array(u.to_array().map(|x| {
+        let (lo, w) = linear_bracket(grid, x);
+        at(lo) * (1. - w) + at(lo + 1) * w
+    }))
+}
+
+struct McStep {
+    time_bracket: (usize, f64),
+    sqrt_dt: f64,
+    observe: bool,
+    barrier_start: f64,
+    barrier_end: f64,
+}
+
+#[inline]
+fn bridge_survival(d0: F64x8, d1: F64x8, std_dev: F64x8) -> F64x8 {
+    let zero = F64x8::splat(0.);
+    let alive = d0.simd_gt(zero) & d1.simd_gt(zero);
+    // Standardize before multiplying so small positive variances need no floor.
+    let exponent = F64x8::splat(-2.) * (d0 / std_dev) * (d1 / std_dev);
+    let survival = -F64x8::from_array(exponent.simd_min(zero).to_array().map(f64::exp_m1));
+    alive.select(survival, zero)
 }
 
 /// Evaluate terminal payoff in `F64x8` (domestic currency $C_0$, excluding barrier factor).
@@ -162,14 +170,22 @@ fn eval_payoff_simd8(
             quanto_fx_rate,
             notional,
         } => {
-            let b = F64x8::splat(weight_z) * z_spot + F64x8::splat(weight_y / y0) * y_spot;
+            let b = F64x8::splat(weight_z) * z_spot
+                + F64x8::splat(weight_y) * (y_spot / F64x8::splat(y0));
             let k = F64x8::splat(strike);
             let intr = if is_call {
                 (b - k).simd_max(zero)
             } else {
                 (k - b).simd_max(zero)
             };
-            F64x8::splat(notional * quanto_fx_rate) * intr
+            if (notional * quanto_fx_rate).is_normal() {
+                F64x8::splat(notional * quanto_fx_rate) * intr
+            } else {
+                F64x8::from_array(
+                    intr.to_array()
+                        .map(|x| cash_product(notional, quanto_fx_rate, x)),
+                )
+            }
         }
         FxTrianglePayoff::CrossPairKnockOut {
             strike_z,
@@ -221,60 +237,23 @@ pub fn try_price_fx_triangle_exotic_mc(
         ));
     }
 
+    const TOO_MANY_STEPS: FxTriangleError =
+        FxTriangleError::InvalidInput("MC time step count exceeds MAX_TRIANGLE_MC_STEPS");
     let expiry = cal.expiry;
     let y0 = cal.market.spot_y;
 
     // Build MC time grid aligned to any discrete barrier observation times.
-    let base_steps = ((expiry * cfg.steps_per_year as f64).ceil() as usize).max(8);
-    let discrete_times: &[f64] = match payoff {
-        FxTrianglePayoff::CrossPairKnockOut {
-            monitoring: TriangleBarrierMonitoring::Discrete { times },
-            ..
-        } => times.as_slice(),
-        _ => &[],
-    };
-    let mc_knots = build_time_knots(expiry, base_steps, discrete_times);
-    let obs_at_zero = mc_knots.first().is_some_and(|k| k.1);
-    let n_steps = mc_knots.len() - 1;
-    if n_steps == 0 || n_steps > MAX_TRIANGLE_MC_STEPS {
-        return Err(FxTriangleError::InvalidInput(
-            "MC time step count exceeds MAX_TRIANGLE_MC_STEPS",
-        ));
+    let base_steps = (expiry * cfg.steps_per_year as f64).ceil().max(8.0);
+    if base_steps > MAX_TRIANGLE_MC_STEPS as f64 {
+        return Err(TOO_MANY_STEPS);
     }
-
-    // Immediate t = 0 breach shortcut for continuous knock-out or discrete observation merged into t = 0.
-    if let FxTrianglePayoff::CrossPairKnockOut {
-        barrier_y,
-        barrier_dir,
-        monitoring,
-        ..
-    } = payoff
-        && (matches!(monitoring, TriangleBarrierMonitoring::Continuous) || obs_at_zero)
-    {
-        let breached = match barrier_dir {
-            FxTriangleKnockOutDirection::UpAndOut => y0 >= *barrier_y,
-            FxTriangleKnockOutDirection::DownAndOut => y0 <= *barrier_y,
-        };
-        if breached {
-            return Ok(FxTriangleMcReport {
-                price: 0.0,
-                std_error: 0.0,
-                paths_simulated: cfg.n_paths,
-                time_steps: 0,
-            });
-        }
-    }
-
-    // Precompute time-interpolated local-vol and local-correlation tables at each MC step midpoint.
-    let mut step_sig_x = Vec::with_capacity(n_steps);
-    let mut step_sig_y = Vec::with_capacity(n_steps);
-    let mut step_rho = Vec::with_capacity(n_steps);
-    let mut step_dt = Vec::with_capacity(n_steps);
-    let mut step_sqrt_dt = Vec::with_capacity(n_steps);
-    let mut step_is_obs = Vec::with_capacity(n_steps);
-    let mut step_y_bar_lo = Vec::with_capacity(n_steps);
-    let mut step_y_bar_hi = Vec::with_capacity(n_steps);
-
+    let mc_knots = build_time_knots(
+        &cal.market,
+        expiry,
+        base_steps as usize,
+        payoff,
+        MAX_TRIANGLE_MC_STEPS,
+    )?;
     let ko_info = match payoff {
         FxTrianglePayoff::CrossPairKnockOut {
             barrier_y,
@@ -288,44 +267,50 @@ pub fn try_price_fx_triangle_exotic_mc(
         )),
         _ => None,
     };
-
-    for m in 0..n_steps {
-        let (t0, t1) = (mc_knots[m].0, mc_knots[m + 1].0);
-        let tm = 0.5 * (t0 + t1);
-        let dt = t1 - t0;
-        let (it, wt) = linear_bracket(&cal.times, tm);
-        let om = 1.0 - wt;
-        step_sig_x.push(
-            cal.sig_x_slices[it]
-                .iter()
-                .zip(cal.sig_x_slices[it + 1].iter())
-                .map(|(&a, &b)| a * om + b * wt)
-                .collect::<Vec<_>>(),
-        );
-        step_sig_y.push(
-            cal.sig_y_slices[it]
-                .iter()
-                .zip(cal.sig_y_slices[it + 1].iter())
-                .map(|(&a, &b)| a * om + b * wt)
-                .collect::<Vec<_>>(),
-        );
-        step_rho.push(
-            cal.rho_loc_slices[it]
-                .iter()
-                .zip(cal.rho_loc_slices[it + 1].iter())
-                .map(|(&a, &b)| a * om + b * wt)
-                .collect::<Vec<_>>(),
-        );
-        step_dt.push(dt);
-        step_sqrt_dt.push(dt.sqrt());
-        step_is_obs.push(mc_knots[m + 1].1);
-        if let Some((barrier_y, _, _)) = ko_info {
-            step_y_bar_lo.push((barrier_y / cal.market.forward_y(t0)).ln());
-            step_y_bar_hi.push((barrier_y / cal.market.forward_y(t1)).ln());
-        } else {
-            step_y_bar_lo.push(0.0);
-            step_y_bar_hi.push(0.0);
+    let n_steps = mc_knots.len() - 1;
+    if n_steps == 0 {
+        return Err(TOO_MANY_STEPS);
+    }
+    if let Some((barrier_y, dir, continuous)) = ko_info
+        && (continuous || mc_knots[0].1)
+    {
+        let breached = match dir {
+            FxTriangleKnockOutDirection::UpAndOut => y0 >= barrier_y,
+            FxTriangleKnockOutDirection::DownAndOut => y0 <= barrier_y,
+        };
+        if breached {
+            return Ok(FxTriangleMcReport {
+                price: 0.0,
+                std_error: 0.0,
+                paths_simulated: cfg.n_paths,
+                time_steps: 0,
+            });
         }
+    }
+
+    let mut steps = Vec::with_capacity(n_steps);
+    let mut barrier_start = ko_info.map_or(0., |(h, _, _)| log_ratio(h, y0));
+    for &[(t0, _), (t1, observe)] in mc_knots.array_windows() {
+        let dt = t1 - t0;
+        let barrier_end = if let Some((h, _, continuous)) = ko_info
+            && (continuous || observe)
+        {
+            let fy = cal.market.forward_y(t1);
+            if !fy.is_finite() || fy <= 0. {
+                return Err(FxTriangleError::NonFiniteOutput);
+            }
+            log_ratio(h, fy)
+        } else {
+            0.
+        };
+        steps.push(McStep {
+            time_bracket: linear_bracket(&cal.times, t0.midpoint(t1)),
+            sqrt_dt: dt.sqrt(),
+            observe,
+            barrier_start,
+            barrier_end,
+        });
+        barrier_start = barrier_end;
     }
 
     let fwd_x_t = cal.market.forward_x(expiry);
@@ -345,15 +330,10 @@ pub fn try_price_fx_triangle_exotic_mc(
     let zero = F64x8::splat(0.0);
     let one = F64x8::splat(1.0);
     let half = F64x8::splat(0.5);
-    let neg_two = F64x8::splat(-2.0);
-    let eps_var = F64x8::splat(1e-24);
-
-    // Exact equal-weight accumulation across all `n_paths` via O(1)-memory Welford pair variance.
-    let mut sum_paths = 0.0_f64;
-    let mut full_pairs = 0usize;
-    let mut mean_pair = 0.0_f64;
-    let mut m2_pair = 0.0_f64;
-    let mut unpaired_val: Option<f64> = None;
+    // Keep the historical pairwise order for price and use independent
+    // pair observations, plus a possible singleton, for sampling error.
+    let mut mean = AntitheticMean::new(true);
+    let mut stats = AntitheticStats::new(true);
 
     for b in 0..n_batches {
         let mut xp = zero;
@@ -364,37 +344,33 @@ pub fn try_price_fx_triangle_exotic_mc(
         let mut ya = zero;
         let mut surv_a = one;
 
-        for m in 0..n_steps {
+        for (m, step) in steps.iter().enumerate() {
             let z1 = rng.normal_simd8(4 * b as u64, m as u32);
             let z2 = rng.normal_simd8(4 * b as u64 + 2, m as u32);
-            let dt_v = F64x8::splat(step_dt[m]);
-            let sq_dt = F64x8::splat(step_sqrt_dt[m]);
-            let sx_tab = &step_sig_x[m];
-            let sy_tab = &step_sig_y[m];
-            let r_tab = &step_rho[m];
 
-            // Primal 8-lane step.
-            let sx_p = interp_1d_simd8(&cal.x_grid, sx_tab, xp);
-            let sy_p = interp_1d_simd8(&cal.y_grid, sy_tab, yp);
-            let rho_p = interp_1d_simd8(&cal.z_grid, r_tab, xp - yp);
-            let rho_cp = <F64x8 as SimdReal>::sqrt((one - rho_p * rho_p).simd_max(zero));
-            let yp_prev = yp;
-            xp += -half * sx_p * sx_p * dt_v + sx_p * sq_dt * z1;
-            yp += -half * sy_p * sy_p * dt_v + sy_p * sq_dt * (rho_p * z1 + rho_cp * z2);
-
-            // Antithetic 8-lane step (-z1, -z2).
-            let sx_a = interp_1d_simd8(&cal.x_grid, sx_tab, xa);
-            let sy_a = interp_1d_simd8(&cal.y_grid, sy_tab, ya);
-            let rho_a = interp_1d_simd8(&cal.z_grid, r_tab, xa - ya);
-            let rho_ca = <F64x8 as SimdReal>::sqrt((one - rho_a * rho_a).simd_max(zero));
-            let ya_prev = ya;
-            xa += -half * sx_a * sx_a * dt_v - sx_a * sq_dt * z1;
-            ya += -half * sy_a * sy_a * dt_v - sy_a * sq_dt * (rho_a * z1 + rho_ca * z2);
+            // Work in step standard deviations so annualized variance need
+            // never be formed, even on an extremely short clock.
+            let sq_dt = F64x8::splat(step.sqrt_dt);
+            let step_pair = |x: &mut F64x8, y: &mut F64x8, antithetic: bool| {
+                let time = step.time_bracket;
+                let sx = interpolate(&cal.x_grid, &cal.sig_x_slices, time, *x) * sq_dt;
+                let sy = interpolate(&cal.y_grid, &cal.sig_y_slices, time, *y) * sq_dt;
+                let rho = interpolate(&cal.z_grid, &cal.rho_loc_slices, time, *x - *y);
+                let residual = <F64x8 as SimdReal>::sqrt((one - rho * rho).simd_max(zero));
+                let zx = sx * z1;
+                let zy = sy * (rho * z1 + residual * z2);
+                *x += -half * sx * sx + if antithetic { -zx } else { zx };
+                *y += -half * sy * sy + if antithetic { -zy } else { zy };
+                sy
+            };
+            let (yp_prev, ya_prev) = (yp, ya);
+            let sy_p = step_pair(&mut xp, &mut yp, false);
+            let sy_a = step_pair(&mut xa, &mut ya, true);
 
             // Barrier survival updates (continuous Brownian-bridge or discrete check).
             if let Some((_, dir, is_continuous)) = ko_info {
-                let yb0 = F64x8::splat(step_y_bar_lo[m]);
-                let yb1 = F64x8::splat(step_y_bar_hi[m]);
+                let yb0 = F64x8::splat(step.barrier_start);
+                let yb1 = F64x8::splat(step.barrier_end);
                 if is_continuous {
                     let (d0_p, d1_p, d0_a, d1_a) = match dir {
                         FxTriangleKnockOutDirection::UpAndOut => {
@@ -404,16 +380,9 @@ pub fn try_price_fx_triangle_exotic_mc(
                             (yp_prev - yb0, yp - yb1, ya_prev - yb0, ya - yb1)
                         }
                     };
-                    let alive_p = d0_p.simd_gt(zero) & d1_p.simd_gt(zero);
-                    let var_p = (sy_p * sy_p * dt_v).simd_max(eps_var);
-                    let hit_p = <F64x8 as SimdReal>::exp((neg_two * d0_p * d1_p) / var_p);
-                    surv_p *= alive_p.select((one - hit_p).simd_max(zero), zero);
-
-                    let alive_a = d0_a.simd_gt(zero) & d1_a.simd_gt(zero);
-                    let var_a = (sy_a * sy_a * dt_v).simd_max(eps_var);
-                    let hit_a = <F64x8 as SimdReal>::exp((neg_two * d0_a * d1_a) / var_a);
-                    surv_a *= alive_a.select((one - hit_a).simd_max(zero), zero);
-                } else if step_is_obs[m] {
+                    surv_p *= bridge_survival(d0_p, d1_p, sy_p);
+                    surv_a *= bridge_survival(d0_a, d1_a, sy_a);
+                } else if step.observe {
                     let alive_p = match dir {
                         FxTriangleKnockOutDirection::UpAndOut => yp.simd_lt(yb1),
                         FxTriangleKnockOutDirection::DownAndOut => yp.simd_gt(yb1),
@@ -472,58 +441,46 @@ pub fn try_price_fx_triangle_exotic_mc(
             }
         }
 
-        let pay_p = (F64x8::splat(scale)
-            * surv_p
-            * eval_payoff_simd8(payoff, x_spot_p, y_spot_p, z_spot_p, y0))
-        .to_array();
-        let pay_a = (F64x8::splat(scale)
-            * surv_a
-            * eval_payoff_simd8(payoff, x_spot_a, y_spot_a, z_spot_a, y0))
-        .to_array();
+        let terminal = |x: F64x8, y: F64x8, sx: F64x8, sy: F64x8, sz: F64x8, surv: F64x8| {
+            let threshold = F64x8::splat(f64::EPSILON.sqrt());
+            let tiny = |u: F64x8| u.simd_lt(threshold) & u.simd_gt(-threshold);
+            let near = tiny(x) | tiny(y) | tiny(x - y);
+            let mut pay = eval_payoff_simd8(payoff, sx, sy, sz, y0);
+            if near.any() {
+                for (i, adjust) in near.to_array().into_iter().enumerate() {
+                    if adjust {
+                        let a = TerminalLeg::new(fwd_x_t, x[i]);
+                        let b = TerminalLeg::new(fwd_y_t, y[i]);
+                        pay[i] = payoff.terminal_cashflow_c0(a, b, fwd_z_t, y0);
+                    }
+                }
+            }
+            (F64x8::splat(scale) * surv * pay).to_array()
+        };
+        let pay_p = terminal(xp, yp, x_spot_p, y_spot_p, z_spot_p, surv_p);
+        let pay_a = terminal(xa, ya, x_spot_a, y_spot_a, z_spot_a, surv_a);
 
         for lane in 0..8 {
             let pair_idx = 8 * b + lane;
             if pair_idx >= n_pairs {
                 break;
             }
-            if 2 * pair_idx + 1 < n_paths {
-                let p1 = pay_p[lane];
-                let p2 = pay_a[lane];
-                if !p1.is_finite() || !p2.is_finite() {
-                    return Err(FxTriangleError::NonFiniteOutput);
-                }
-                sum_paths += p1 + p2;
-                let avg = 0.5 * (p1 + p2);
-                full_pairs += 1;
-                let delta = avg - mean_pair;
-                mean_pair += delta / full_pairs as f64;
-                m2_pair += delta * (avg - mean_pair);
-            } else {
-                let p1 = pay_p[lane];
-                if !p1.is_finite() {
-                    return Err(FxTriangleError::NonFiniteOutput);
-                }
-                sum_paths += p1;
-                unpaired_val = Some(p1);
+            let pair = [pay_p[lane], pay_a[lane]];
+            for &value in pair.iter().take(n_paths - 2 * pair_idx) {
+                mean.push(value);
+                stats
+                    .push(value)
+                    .map_err(|_| FxTriangleError::NonFiniteOutput)?;
             }
         }
     }
-
-    let mean = sum_paths / n_paths as f64;
-    let std_error = if n_pairs <= 1 {
-        0.0
-    } else {
-        let mut ss = 4.0 * (m2_pair + full_pairs as f64 * (mean_pair - mean).powi(2));
-        if let Some(last) = unpaired_val {
-            let d = last - mean;
-            ss += d * d;
-        }
-        let n_f = n_paths as f64;
-        let bessel = n_pairs as f64 / (n_pairs - 1) as f64;
-        ((ss * bessel) / (n_f * n_f)).max(0.0).sqrt()
-    };
-
-    if !mean.is_finite() || !std_error.is_finite() {
+    let mean = mean
+        .finish()
+        .map_err(|_| FxTriangleError::NonFiniteOutput)?;
+    let (_, std_error) = stats
+        .finish()
+        .map_err(|_| FxTriangleError::NonFiniteOutput)?;
+    if !mean.is_finite() {
         return Err(FxTriangleError::NonFiniteOutput);
     }
 
@@ -795,8 +752,9 @@ pub fn try_compute_fx_triangle_nine_pillar_risk(
             quotes.leg_y.atm_vol,
             quotes.cross_z.atm_vol,
         );
-        let implied_atm_corr = (sx * sx + sy * sy - sz * sz) / (2.0 * sx * sy);
-        let corr_level_sensitivity = -(sx * sy / sz) * cross_z_quote_vegas[0];
+        let implied_atm_corr = super::calibration::implied_corr(sx, sy, sz);
+        let corr_level_sensitivity =
+            -ql_math::scaled_math::mul_ratio(sx, sy, sz) * cross_z_quote_vegas[0];
 
         let report = FxTriangleNinePillarRiskReport {
             price: adi_rep.price.val(),

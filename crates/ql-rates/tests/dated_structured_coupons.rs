@@ -358,32 +358,39 @@ fn digital_cms_coupon_supports_tsr_and_hagan_call_put_parity_and_seasoned_fixing
         vol_clock: &dc,
     });
 
+    fn cms_terms<T: ql_ad::Real, P>(gearing: T, spread: T, payoff: P) -> DatedCmsTerms<T, P> {
+        DatedCmsTerms {
+            start: ymd(2026, 1, 19),
+            end: ymd(2027, 1, 19),
+            payment: ymd(2027, 1, 19),
+            reference_period: None,
+            ex_coupon: None,
+            day_counter: DayCounter::Thirty360(Thirty360Convention::BondBasis),
+            fixing_days: 2,
+            fixing_convention: BusinessDayConvention::Preceding,
+            in_arrears: false,
+            notional: 1_000_000.0,
+            gearing,
+            spread,
+            payoff,
+        }
+    }
     for pricer in [tsr, hagan] {
         let make_cms = |method: DigitalValuationMethod,
                         call: Option<DigitalOptionLeg>,
                         put: Option<DigitalOptionLeg>| {
             DatedDigitalCmsCoupon::new(
                 &swap_idx,
-                DatedCmsTerms {
-                    start: ymd(2026, 1, 19),
-                    end: ymd(2027, 1, 19),
-                    payment: ymd(2027, 1, 19),
-                    reference_period: None,
-                    ex_coupon: None,
-                    day_counter: DayCounter::Thirty360(Thirty360Convention::BondBasis),
-                    fixing_days: 2,
-                    fixing_convention: BusinessDayConvention::Preceding,
-                    in_arrears: false,
-                    notional: 1_000_000.0,
-                    gearing: 1.2,
-                    spread: 0.002,
-                    payoff: DigitalCouponSpec {
+                cms_terms(
+                    1.2,
+                    0.002,
+                    DigitalCouponSpec {
                         call,
                         put,
                         naked_option: true,
                         method,
                     },
-                },
+                ),
             )
             .unwrap()
         };
@@ -434,6 +441,119 @@ fn digital_cms_coupon_supports_tsr_and_hagan_call_put_parity_and_seasoned_fixing
             })
             .unwrap();
         near(spread_call.rate, exact_call.rate, 5e-4);
+        // A quanto drift changes the rate in the payoff. At zero drift the
+        // full CMS marginal (including its convexity correction) must survive.
+        let quote = |_| {
+            Ok(SwaptionVolQuote {
+                model: OptionletModel::Normal,
+                volatility: 0.018,
+            })
+        };
+        let templ = |g, s, p| DatedCmsCoupon::new(&swap_idx, cms_terms(g, s, p)).unwrap();
+        let term = |g, s| CmsPayoff::Covered(DatedCapFloorStrike::Cap(g * 0.034 + s));
+        for g in [1., -1.5] {
+            for rho in [0., 0.4] {
+                let s = 0.007;
+                let drift = -rho * 0.12 * 0.018;
+                let actual = templ(g, s + g * drift, term(g, s));
+                let reference = match pricer {
+                    CmsMarginalPricer::LinearTsr(k) => actual.cash(&swap_mkt, k, quote),
+                    CmsMarginalPricer::Hagan(k) => actual.cash_hagan(&swap_mkt, k, quote),
+                }
+                .unwrap();
+                // The explicit gearing, spread and face govern the payable coupon.
+                for base in [0., 1.] {
+                    let template = templ(base, 0., term(g, s));
+                    let value = QuantoRateAdjustment::new(0.12, rho)
+                        .unwrap()
+                        .price_cms_coupon(
+                            &template,
+                            1e6,
+                            g,
+                            s,
+                            &swap_mkt,
+                            &yts_ois,
+                            &dc,
+                            SwapValuationDates::at(today),
+                            pricer,
+                            quote,
+                        )
+                        .unwrap();
+                    near(value.rate.unwrap(), reference.rate, 3e-15);
+                    near(value.amount.unwrap(), reference.amount, 3e-9);
+                }
+            }
+        }
+        let no_shift = QuantoRateAdjustment::new(0.12, 0.).unwrap();
+        let digital = make_cms(rep, Some(call_leg), None);
+        let reference = digital.cash(&swap_mkt, pricer, quote).unwrap();
+        let same = digital
+            .cash_with_quanto(&swap_mkt, pricer, Some(&no_shift), quote)
+            .unwrap();
+        near(same.rate, reference.rate, 1e-14);
+        // A spread a few ulps wide must retain both tails. Under linear
+        // TSR with a flat normal smile, the integrand is (1 + λ(S-F)) φ.
+        let tiny =
+            DigitalValuationMethod::CallSpread(CallSpreadReplication::central(1e-17).unwrap());
+        let dual_cash = |strike, sigma| {
+            let leg = DigitalOptionLeg {
+                strike,
+                payoff: DigitalPayoffKind::CashOrNothing(1.),
+                ..call_leg
+            };
+            make_cms(tiny, Some(leg), Some(leg)).cash(&swap_mkt, pricer, |_| {
+                Ok(SwaptionVolQuote {
+                    model: OptionletModel::Normal,
+                    volatility: sigma,
+                })
+            })
+        };
+        let fixed = dual_cash(0.01, 0.).unwrap();
+        assert_eq!((fixed.call_option_rate, fixed.put_option_rate), (1., 0.));
+        // A central spread across the deterministic rate straddles the
+        // kink. Independent exact product and addition residuals locate it.
+        let f = fixed.index_fixing;
+        let product = 1.2 * f;
+        let rate = product + 0.002;
+        let residual = 1.2f64.mul_add(f, -product) + ((product - rate) + 0.002);
+        let at_money = dual_cash(rate, 0.).unwrap();
+        let lower = rate - 5e-18;
+        let upper = rate + 5e-18;
+        let target = ((rate - lower) + residual) / (upper - lower);
+        near(at_money.call_option_rate, target, 1e-15);
+        near(at_money.put_option_rate, 1. - target, 1e-15);
+        let sigma = 0.008;
+        let narrow = dual_cash(0.041, sigma);
+        if matches!(pricer, CmsMarginalPricer::LinearTsr(_)) {
+            let p = narrow.unwrap();
+            let d = (p.index_fixing - (0.041 - 0.002) / 1.2) / sigma;
+            let density = (-0.5 * d * d).exp() / std::f64::consts::TAU.sqrt();
+            let target =
+                ql_math::norm_cdf(d) + (p.adjusted_fixing - p.index_fixing) / sigma * density;
+            near(p.call_option_rate, target, 2e-14);
+            near(p.put_option_rate, 1. - target, 2e-14);
+        } else {
+            assert!(matches!(
+                narrow,
+                Err(ql_rates::StructuredCouponError::InvalidReplication)
+            ));
+        }
+        let invalid = match pricer {
+            CmsMarginalPricer::LinearTsr(mut cfg) => {
+                cfg.vol_reference = digital.fixing_date().add_days(1);
+                CmsMarginalPricer::LinearTsr(cfg)
+            }
+            CmsMarginalPricer::Hagan(mut cfg) => {
+                cfg.vol_reference = digital.fixing_date().add_days(1);
+                CmsMarginalPricer::Hagan(cfg)
+            }
+        };
+        assert!(matches!(
+            digital.cash(&swap_mkt, invalid, |_| panic!("expired smile")),
+            Err(ql_rates::StructuredCouponError::Cms(
+                ql_rates::CmsError::InvalidDates
+            ))
+        ));
     }
 
     // Seasoned CMS digital fixing on `today` (2025-01-15 -> 0.0345):
@@ -479,6 +599,281 @@ fn digital_cms_coupon_supports_tsr_and_hagan_call_put_parity_and_seasoned_fixing
     let s_cash = s_val.cash.unwrap();
     assert!(s_cash.seasoned);
     near(s_cash.rate, 0.0345, 1e-15);
+    // Forecasting today's fixing leaves no variance, even with an older smile.
+    let forecast = DatedSwapIndexMarket {
+        today: TodayFixing::Forecast,
+        ..swap_mkt
+    };
+    let CmsMarginalPricer::LinearTsr(cfg) = tsr else {
+        unreachable!()
+    };
+    let old = CmsMarginalPricer::LinearTsr(CmsLinearTsr {
+        vol_reference: today.add_days(-30),
+        ..cfg
+    });
+    let cash = seasoned_cms
+        .cash(&forecast, old, |_| panic!("same-day volatility"))
+        .unwrap();
+    assert!(cash.seasoned);
+    near(
+        cash.rate,
+        forecast.rate(today, Period::Years(10)).unwrap(),
+        1e-14,
+    );
+
+    // Explicit active zero gearing carries the adjusted forward and its FX sensitivity.
+    type J = Dual2<2>;
+    let c = J::from_value;
+    let curve = FlatForwardCurve::new(today, c(0.032));
+    let m = DatedSwapIndexMarket {
+        index: &swap_idx,
+        ibor: IndexMarket {
+            as_of: today,
+            history: &fixings,
+            policy: Default::default(),
+            forward: &curve,
+            curve_clock: &dc,
+        },
+        discount: &curve,
+        discount_clock: &dc,
+        today: TodayFixing::UseIfKnown,
+    };
+    let template = DatedCmsCoupon::new(
+        &swap_idx,
+        cms_terms(
+            c(0.),
+            c(0.),
+            CmsPayoff::Covered(DatedCapFloorStrike::Cap(c(0.04))),
+        ),
+    )
+    .unwrap();
+    let pricer = CmsMarginalPricer::LinearTsr(CmsLinearTsr {
+        vol_reference: today,
+        vol_clock: &dc,
+        mean_reversion: c(0.02),
+        smile_forward: None,
+        bounds: cfg.bounds,
+        quadrature_order: 32,
+    });
+    let value = QuantoRateAdjustment::new(c(0.12), J::new(0.4, 1))
+        .unwrap()
+        .price_cms_coupon(
+            &template,
+            1e6,
+            J::new(0., 0),
+            c(0.01),
+            &m,
+            &curve,
+            &dc,
+            SwapValuationDates::at(today),
+            pricer,
+            |_| {
+                Ok(SwaptionVolQuote {
+                    model: OptionletModel::Normal,
+                    volatility: c(0.008),
+                })
+            },
+        )
+        .unwrap();
+    let r = value.rate.unwrap();
+    assert_eq!(r.val, 0.01);
+    near(r.d1[0], value.quanto_forward.unwrap().val, 1e-15);
+    near(r.d2[0][1], -0.12 * 0.008, 1e-16);
+}
+
+#[test]
+fn cdi_range_uses_annual_yields_and_publication_status() {
+    let today = ymd(2025, 1, 15);
+    let index = Arc::new(RateIndex::cdi());
+    let dc = index.day_counter();
+    let curve = FlatForwardCurve::with_day_counter(today, 0.125_f64.ln_1p(), dc.clone());
+    let history = IndexFixings::try_new(&index, vec![(today, 0.50)]).unwrap();
+    let mut market = IndexMarket {
+        as_of: today,
+        history: &history,
+        forward: &curve,
+        curve_clock: dc,
+        policy: FixingPolicy {
+            basis: ql_curves::FixingBasis::PublicationDate,
+            ..Default::default()
+        },
+    };
+    let end = today.add_days(7);
+    let coupon = DatedRangeAccrualCoupon::new(
+        index.clone(),
+        today,
+        end,
+        end,
+        None,
+        dc,
+        1.,
+        0,
+        vec![ql_rates::RangeAccrualObservation {
+            observation_date: today,
+            fixing_date: today,
+            weight: 1.,
+        }],
+        0.12,
+        0.13,
+        RangeAccrualPayoff::FloatingObservation {
+            gearing: 1.,
+            spread: 0.,
+            base_spread: 0.,
+        },
+        DigitalValuationMethod::ExactDensity,
+    )
+    .unwrap();
+    let price = |market: &IndexMarket<'_, FlatForwardCurve<f64>>| {
+        coupon
+            .cash(
+                market,
+                OptionletModel::Normal,
+                today,
+                dc,
+                |_, _| unreachable!(),
+            )
+            .unwrap()
+    };
+    let pending = price(&market);
+    near(pending.rate, 0.125, 1e-12);
+    assert_eq!(
+        (pending.known_observations, pending.future_observations),
+        (0, 1)
+    );
+    assert!(!pending.observations[0].seasoned);
+    market.as_of = index.publication_date(today).unwrap();
+    let printed = price(&market);
+    assert_eq!(printed.rate, 0.);
+    assert_eq!(printed.known_observations, 1);
+    assert!(printed.observations[0].seasoned);
+}
+
+#[test]
+fn future_digital_keeps_the_unshifted_rate_gap_and_the_realized_spread_width() {
+    let today = ymd(2025, 1, 15);
+    let dc = DayCounter::Act365Fixed;
+    let curve = FlatForwardCurve::new(today, 0.);
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let history = IndexFixings::empty(&index);
+    let market = IndexMarket {
+        as_of: today,
+        history: &history,
+        policy: Default::default(),
+        forward: &curve,
+        curve_clock: &dc,
+    };
+    let end = ymd(2026, 7, 15);
+    let ibor = IborCoupon::resolve(
+        index,
+        ymd(2026, 1, 15),
+        end,
+        end,
+        DayCounter::Act360,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let cash = |strike, spread, method, model, std_dev| {
+        let spec = DigitalCouponSpec {
+            call: Some(DigitalOptionLeg {
+                strike,
+                position: DigitalPosition::Long,
+                include_atm: false,
+                payoff: DigitalPayoffKind::CashOrNothing(1.),
+            }),
+            put: None,
+            naked_option: true,
+            method,
+        };
+        DatedDigitalIborCoupon::new(ibor.clone(), 1., 1., spread, None, spec)
+            .unwrap()
+            .cash(&market, model, today, &dc, |day, _| {
+                Ok(std_dev / dc.year_fraction(today, day, None, None).sqrt())
+            })
+            .unwrap()
+            .rate
+    };
+    let shifted = OptionletModel::ShiftedLognormal { shift: 1e16 };
+    let p = cash(
+        -1.,
+        0.,
+        DigitalValuationMethod::ExactDensity,
+        shifted,
+        1e-16,
+    );
+    near(p, 0.8413447460685429, 2e-15);
+    let replication = CallSpreadReplication::central(3e-16).unwrap();
+    let p = cash(
+        1.,
+        1_f64.next_up(),
+        DigitalValuationMethod::CallSpread(replication),
+        OptionletModel::Normal,
+        0.,
+    );
+    assert_eq!(p, 1.);
+}
+
+#[test]
+fn deterministic_digitals_respect_strike_inclusion_and_reject_collapsed_spreads() {
+    let today = ymd(2025, 1, 15);
+    let dc = DayCounter::Act365Fixed;
+    let curve = FlatForwardCurve::new(today, 0.);
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let history = IndexFixings::empty(&index);
+    let market = IndexMarket {
+        as_of: today,
+        history: &history,
+        policy: Default::default(),
+        forward: &curve,
+        curve_clock: &dc,
+    };
+    let start = ymd(2026, 1, 15);
+    let end = ymd(2026, 7, 15);
+    let ibor = IborCoupon::resolve(
+        index,
+        start,
+        end,
+        end,
+        DayCounter::Act360,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let cash = |include_atm, method| {
+        let spec = DigitalCouponSpec {
+            call: Some(DigitalOptionLeg {
+                strike: 0.05,
+                position: DigitalPosition::Long,
+                include_atm,
+                payoff: DigitalPayoffKind::CashOrNothing(0.02),
+            }),
+            put: None,
+            naked_option: true,
+            method,
+        };
+        DatedDigitalIborCoupon::new(ibor.clone(), 1., -1., 0.05, None, spec)
+            .unwrap()
+            .cash(&market, OptionletModel::Normal, today, &dc, |_, _| Ok(0.))
+    };
+    assert_eq!(
+        cash(false, DigitalValuationMethod::ExactDensity)
+            .unwrap()
+            .rate,
+        0.
+    );
+    assert_eq!(
+        cash(true, DigitalValuationMethod::ExactDensity)
+            .unwrap()
+            .rate,
+        0.02
+    );
+    assert!(matches!(
+        cash(
+            true,
+            DigitalValuationMethod::CallSpread(CallSpreadReplication::central(1e-30).unwrap())
+        ),
+        Err(ql_rates::StructuredCouponError::InvalidReplication)
+    ));
 }
 
 #[test]
@@ -624,6 +1019,28 @@ fn range_accrual_coupon_handles_ibor_and_rfr_seasoned_fixings_partition_and_ad()
         1e-14,
     );
     near(c_left.rate + c_right.rate, c_union.rate, 1e-14);
+
+    // Both thresholds are above the forward. Inconsistent strike volatilities
+    // cannot make the upper exceedance more probable than the lower one.
+    let crossed =
+        make_corridor(0.05, 0.06).cash(&e_mkt, OptionletModel::Normal, as_of, &dc, |_, k| {
+            Ok(if k < 0.055 { 1e-4 } else { 0.20 })
+        });
+    assert!(matches!(
+        crossed,
+        Err(ql_rates::StructuredCouponError::InvalidReplication)
+    ));
+    // Ordered digital tails can still imply a conditional fixing outside the corridor.
+    for (low, high) in [(0.04, 0.01), (0.01, 0.04)] {
+        let out_of_bounds =
+            make_corridor(0.025, 0.045).cash(&e_mkt, OptionletModel::Normal, as_of, &dc, |_, k| {
+                Ok(if k < 0.035 { low } else { high })
+            });
+        assert!(matches!(
+            out_of_bounds,
+            Err(ql_rates::StructuredCouponError::InvalidReplication)
+        ));
+    }
 
     // Wide bounds [-0.5, +0.5] recover 100% accrual probability:
     let c_wide = make_corridor(-0.5, 0.5)
@@ -922,4 +1339,695 @@ fn quanto_rate_adjustment_matches_cpp_quantlib_oracle_sign_cms_and_dual2_ad() {
         near(d2.d1[i], (v_up - v_dn) / (2.0 * h), 1e-4);
         near(d2.d2[i][i], (v_up - 2.0 * d2.val + v_dn) / (h * h), 1e-1);
     }
+}
+
+fn future_range(
+    bounds: [f64; 2],
+    model: OptionletModel<Dual2<1>>,
+    method: DigitalValuationMethod,
+    lookup: impl FnMut(Date, Dual2<1>) -> Result<Dual2<1>, OptionletError>,
+) -> Result<ql_rates::DatedRangeAccrualCash<Dual2<1>>, ql_rates::StructuredCouponError> {
+    let c = Dual2::<1>::from_value;
+    let today = ymd(2025, 1, 15);
+    let fixing = ymd(2026, 1, 15);
+    let end = ymd(2026, 7, 15);
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let history = IndexFixings::empty(&index);
+    let dc = DayCounter::Act365Fixed;
+    let curve = FlatForwardCurve::new(today, c(0.));
+    let coupon = DatedRangeAccrualCoupon::new(
+        index,
+        fixing,
+        end,
+        end,
+        None,
+        &dc,
+        1.,
+        0,
+        vec![ql_rates::RangeAccrualObservation {
+            observation_date: fixing,
+            fixing_date: fixing,
+            weight: 1.,
+        }],
+        c(bounds[0]),
+        c(bounds[1]),
+        RangeAccrualPayoff::FloatingObservation {
+            gearing: c(1.),
+            spread: c(0.),
+            base_spread: c(0.),
+        },
+        method,
+    )?;
+    coupon.cash(
+        &IndexMarket {
+            as_of: today,
+            history: &history,
+            forward: &curve,
+            curve_clock: &dc,
+            policy: FixingPolicy::default(),
+        },
+        model,
+        today,
+        &dc,
+        lookup,
+    )
+}
+
+#[test]
+fn range_accrual_recovers_both_rare_tails_and_volatility_risk() {
+    // 100-decimal Gaussian interval probabilities and first moments.
+    let c = Dual2::<1>::from_value;
+    let scale = Dual2::variable(1., 0);
+    for (model, sigma) in [
+        (OptionletModel::Normal, 1.),
+        (OptionletModel::ShiftedLognormal { shift: c(1e16) }, 1e-16),
+    ] {
+        for sign in [-1., 1.] {
+            let bounds = if sign < 0. { [-13., -12.] } else { [12., 13.] };
+            let r = future_range(
+                bounds,
+                model,
+                DigitalValuationMethod::ExactDensity,
+                |_, _| Ok(scale * sigma),
+            )
+            .unwrap();
+            let p = r.expected_in_range_fraction;
+            let x = r.rate * sign;
+            for (got, reference) in [
+                (p.val, 1.7764759949132794e-33),
+                (p.d1[0], 2.575_650_084_319_588e-31),
+                (p.d2[0][0], 3.6574205201147944e-29),
+                (x.val, 2.1463757368353033e-32),
+                (x.d1[0], 3.1122428187042506e-30),
+                (x.d2[0][0], 4.419810678205606e-28),
+            ] {
+                assert!(
+                    (got / reference - 1.).abs() < 5e-12,
+                    "{got:e} != {reference:e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn range_spread_keeps_quoted_strikes_in_order_when_using_put_parity() {
+    let mut calls = Vec::new();
+    let r = future_range(
+        [-13., -12.],
+        OptionletModel::Normal,
+        DigitalValuationMethod::CallSpread(CallSpreadReplication::central(0.01).unwrap()),
+        |_, k| {
+            calls.push(k.val);
+            Ok(Dual2::from_value(1.))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, [-13.005, -12.995, -12.005, -11.995, -13., -12.]);
+    assert!((r.expected_in_range_fraction.val / 1.7775493716130012e-33 - 1.).abs() < 1e-11);
+    assert!((r.rate.val / (-2.1476637884416097e-32) - 1.).abs() < 1e-11);
+}
+
+#[test]
+fn narrow_corridors_retain_the_cash_and_the_signed_first_moment() {
+    let c = Dual2::<1>::from_value;
+    let width = 1e-20;
+    let mass = width / std::f64::consts::TAU.sqrt();
+    for (model, sigma) in [
+        (OptionletModel::Normal, 1.),
+        (OptionletModel::ShiftedLognormal { shift: c(1e16) }, 1e-16),
+    ] {
+        for bounds in [[0., width], [-width, 0.]] {
+            let r = future_range(
+                bounds,
+                model,
+                DigitalValuationMethod::ExactDensity,
+                |_, _| Ok(Dual2::variable(1., 0) * sigma),
+            )
+            .unwrap();
+            for (x, expected) in [
+                (r.expected_in_range_fraction, mass),
+                (r.rate, mass * (bounds[0] + bounds[1]) / 2.),
+            ] {
+                assert!((x.val / expected - 1.).abs() < 1e-13, "{x:?}");
+                assert!((x.d1[0] / expected + 1.).abs() < 1e-13);
+                assert!((x.d2[0][0] / expected - 2.).abs() < 1e-13);
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_corridor_has_independent_quote_sensitivities() {
+    use ql_ad::Real;
+    let bounds = [0.5, 0.50001];
+    let c = Dual2::<1>::from_value;
+    for model in [
+        OptionletModel::Normal,
+        OptionletModel::ShiftedLognormal { shift: c(1.) },
+    ] {
+        for slopes in [[1., 0.], [0., 1.], [1., -1.]] {
+            let [sl, sh] = slopes.map(|d| c(1.) + Dual2::variable(0., 0) * d);
+            let r = future_range(
+                bounds,
+                model,
+                DigitalValuationMethod::ExactDensity,
+                |_, k| Ok(if k.val == bounds[0] { sl } else { sh }),
+            )
+            .unwrap();
+            // Write the asset digital directly in the shifted asset measure.
+            let tails = |x: f64, s: Dual2<1>| match model {
+                OptionletModel::Normal => {
+                    let z = c(x) / s;
+                    ((-z).norm_cdf(), s * z.norm_pdf())
+                }
+                OptionletModel::ShiftedLognormal { .. } => {
+                    let z = c(x.ln_1p()) / s + s * 0.5;
+                    let p = (-z).norm_cdf();
+                    (p, (s - z).norm_cdf() - p)
+                }
+            };
+            let (pl, al) = tails(bounds[0], sl);
+            let (ph, ah) = tails(bounds[1], sh);
+            for (v, w) in [(r.rate, al - ah), (r.expected_in_range_fraction, pl - ph)] {
+                near(v.val, w.val, 1e-15);
+                near(v.d1[0], w.d1[0], 1e-14);
+                near(v.d2[0][0], w.d2[0][0], 1e-13);
+            }
+        }
+    }
+}
+
+#[test]
+fn floating_corridor_rejects_an_impossible_first_moment_even_in_the_wings() {
+    // The upper digital is negligible, so the implied conditional mean is
+    // phi(12) / Phi(-12) > 12.08, above the 12.01 upper strike.
+    let result = future_range(
+        [12., 12.01],
+        OptionletModel::Normal,
+        DigitalValuationMethod::ExactDensity,
+        |_, k| Ok(Dual2::from_value(if k.val == 12. { 1. } else { 0.5 })),
+    );
+    assert!(matches!(
+        result,
+        Err(ql_rates::StructuredCouponError::InvalidReplication)
+    ));
+}
+
+#[test]
+fn narrow_in_the_money_digital_spreads_preserve_unit_cash_and_query_order() {
+    let at = ymd(2025, 1, 1);
+    let start = ymd(2025, 7, 1);
+    let end = ymd(2026, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let c = IborCoupon::resolve(
+        index.clone(),
+        start,
+        end,
+        end,
+        DayCounter::Act360,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    for (forward, expected) in [(0.03, 0.125), (0., 0.0625)] {
+        let f = FlatForwardCurve::new(at, forward);
+        let h = IndexFixings::empty(&index);
+        let market = IndexMarket {
+            as_of: at,
+            policy: Default::default(),
+            history: &h,
+            forward: &f,
+            curve_clock: &dc,
+        };
+        for call in [true, false] {
+            let leg = DigitalOptionLeg {
+                strike: 0.,
+                position: DigitalPosition::Long,
+                include_atm: false,
+                payoff: DigitalPayoffKind::CashOrNothing(0.125),
+            };
+            let spec = DigitalCouponSpec {
+                call: call.then_some(leg),
+                put: (!call).then_some(leg),
+                naked_option: true,
+                method: DigitalValuationMethod::CallSpread(
+                    CallSpreadReplication::central(2e-20).unwrap(),
+                ),
+            };
+            let g = if call { 1. } else { -1. };
+            let digital = DatedDigitalIborCoupon::new(c.clone(), 1., g, 0., None, spec).unwrap();
+            let mut queries = vec![];
+            let v = digital
+                .cash(&market, OptionletModel::Normal, at, &dc, |_, k| {
+                    queries.push(k);
+                    Ok(1e-6)
+                })
+                .unwrap();
+            assert_eq!(queries, vec![-1e-20, 1e-20]);
+            assert_eq!(v.rate, expected);
+        }
+    }
+}
+
+#[test]
+fn quanto_shifted_drift_preserves_the_unshifted_forward_and_correlation_risk() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let shift = 1e15;
+    for rho in [0., 1e-14, -1e-14] {
+        let q = QuantoRateAdjustment::new(c(0.1), J::new(rho, 0)).unwrap();
+        let y = q
+            .adjust_forward(
+                c(0.03),
+                c(0.02),
+                0.5,
+                OptionletModel::ShiftedLognormal { shift: c(shift) },
+            )
+            .unwrap();
+        let d = -0.001 * rho;
+        near(y.val, 0.03 + (0.03 + shift) * d.exp_m1(), 2e-17);
+        near(y.d1[0], -0.001 * (0.03 + shift) * d.exp(), 1e-3);
+        near(y.d2[0][0], 1e-6 * (0.03 + shift) * d.exp(), 1e-6);
+    }
+}
+
+#[test]
+fn quanto_covered_values_keep_small_fixed_bounds_on_both_gearing_signs() {
+    let at = ymd(2025, 1, 1);
+    let start = ymd(2025, 7, 1);
+    let end = ymd(2026, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let c = IborCoupon::resolve(
+        index.clone(),
+        start,
+        end,
+        end,
+        DayCounter::Act360,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let f = FlatForwardCurve::new(at, 0.03);
+    let h = IndexFixings::empty(&index);
+    let m = IndexMarket {
+        as_of: at,
+        policy: Default::default(),
+        history: &h,
+        forward: &f,
+        curve_clock: &dc,
+    };
+    let q = QuantoRateAdjustment::new(0.1, 0.).unwrap();
+    for (gear, bounds) in [
+        (1., DatedCapFloorStrike::Cap(1e-19)),
+        (-1., DatedCapFloorStrike::Floor(-1e-19)),
+    ] {
+        let v = q
+            .price_ibor_coupon(
+                &c,
+                1e18,
+                gear,
+                0.,
+                Some((bounds, false)),
+                None,
+                &m,
+                &f,
+                &dc,
+                SwapValuationDates::at(at),
+                OptionletModel::Normal,
+                at,
+                &dc,
+                |_, _| Ok(1e-8),
+            )
+            .unwrap();
+        assert_eq!(v.rate, Some(gear * 1e-19));
+        near(v.amount.unwrap(), gear * 0.1 * c.accrual_fraction(), 2e-17);
+    }
+    let flat = FlatForwardCurve::new(at, 0.);
+    let v = q
+        .price_ibor_coupon(
+            &c,
+            1e280,
+            -1e50,
+            1e-280,
+            Some((DatedCapFloorStrike::Cap(0.), true)),
+            None,
+            &IndexMarket {
+                forward: &flat,
+                ..m
+            },
+            &flat,
+            &dc,
+            SwapValuationDates::at(at),
+            OptionletModel::Normal,
+            at,
+            &dc,
+            |_, _| Ok(0.),
+        )
+        .unwrap();
+    near(v.amount.unwrap(), c.accrual_fraction(), 2e-16);
+}
+
+#[test]
+fn a_large_digital_payment_retains_the_forty_sigma_normal_tail() {
+    let start = ymd(2026, 7, 1);
+    let end = ymd(2027, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let c = IborCoupon::resolve(
+        index.clone(),
+        start,
+        end,
+        end,
+        DayCounter::Act360,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let at = c.fixing_date().add_days(-365);
+    let f = FlatForwardCurve::new(at, 0.);
+    let h = IndexFixings::empty(&index);
+    let m = IndexMarket {
+        as_of: at,
+        policy: Default::default(),
+        history: &h,
+        forward: &f,
+        curve_clock: &dc,
+    };
+    for call in [true, false] {
+        let leg = DigitalOptionLeg {
+            strike: if call { 40. } else { -40. },
+            position: DigitalPosition::Long,
+            include_atm: false,
+            payoff: DigitalPayoffKind::CashOrNothing(1e200),
+        };
+        let spec = DigitalCouponSpec {
+            call: call.then_some(leg),
+            put: (!call).then_some(leg),
+            naked_option: true,
+            method: DigitalValuationMethod::ExactDensity,
+        };
+        let rate = DatedDigitalIborCoupon::new(c.clone(), 1., 1., 0., None, spec)
+            .unwrap()
+            .cash(&m, OptionletModel::Normal, at, &dc, |_, _| Ok(1.))
+            .unwrap()
+            .rate;
+        near(rate / 3.65589354091503e-150, 1., 2e-12);
+    }
+}
+
+#[test]
+fn tight_range_spreads_keep_the_probability_first_moment_and_volatility_risk() {
+    let c = Dual2::<1>::from_value;
+    for model in [
+        OptionletModel::Normal,
+        OptionletModel::ShiftedLognormal { shift: c(1.) },
+    ] {
+        for bounds in [[0., 0.001], [-0.001, -0.0005], [-0.0005, 0.001]] {
+            let price = |method| {
+                future_range(bounds, model, method, |_, _| Ok(Dual2::variable(0.01, 0))).unwrap()
+            };
+            let exact = price(DigitalValuationMethod::ExactDensity);
+            let spread = price(DigitalValuationMethod::CallSpread(
+                CallSpreadReplication::central(1e-18).unwrap(),
+            ));
+            for (v, w) in [
+                (
+                    spread.expected_in_range_fraction,
+                    exact.expected_in_range_fraction,
+                ),
+                (spread.rate, exact.rate),
+            ] {
+                near(v.val, w.val, 1e-15);
+                near(v.d1[0], w.d1[0], 1e-13);
+                near(v.d2[0][0], w.d2[0][0], 2e-12);
+            }
+        }
+    }
+}
+
+fn one_year_fixing() -> (IborCoupon, IndexFixings) {
+    let index = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let history = IndexFixings::empty(&index);
+    let end = ymd(2026, 7, 19);
+    let coupon = IborCoupon::resolve(
+        index,
+        ymd(2026, 1, 19),
+        end,
+        end,
+        DayCounter::Act360,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    (coupon, history)
+}
+
+#[test]
+fn crossed_smiles_reject_negative_and_oversized_digital_payments_and_restore_the_tape() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    let _guard = TapeScope::guard();
+    let today = ymd(2025, 1, 15);
+    let dc = DayCounter::Act365Fixed;
+    let input = TapeScope::with_active(|t| t.input(0.032));
+    let c = TapeVar::from_f64;
+    let f = FlatForwardCurve::new(today, input);
+    let (ibor, history) = one_year_fixing();
+    let m = IndexMarket {
+        as_of: today,
+        history: &history,
+        policy: Default::default(),
+        forward: &f,
+        curve_clock: &dc,
+    };
+
+    let spec = DigitalCouponSpec {
+        call: Some(DigitalOptionLeg {
+            strike: c(0.031),
+            position: DigitalPosition::Long,
+            include_atm: false,
+            payoff: DigitalPayoffKind::CashOrNothing(c(0.03)),
+        }),
+        put: None,
+        naked_option: true,
+        method: DigitalValuationMethod::CallSpread(CallSpreadReplication::central(0.0001).unwrap()),
+    };
+    let digital = DatedDigitalIborCoupon::new(ibor, 1e6, c(1.), c(0.), None, spec).unwrap();
+    for steep in [true, false] {
+        let start = TapeScope::with_active(|t| t.len());
+        let res = digital.cash(&m, OptionletModel::Normal, today, &dc, |_, k| {
+            Ok(c(if (k.val() > 0.031) == steep {
+                0.01
+            } else {
+                0.02
+            }))
+        });
+        assert!(matches!(
+            res,
+            Err(ql_rates::StructuredCouponError::InvalidReplication)
+        ));
+        assert_eq!(start, TapeScope::with_active(|t| t.len()));
+    }
+}
+
+#[test]
+fn quanto_ibor_validates_collars_before_any_lookup() {
+    let today = ymd(2025, 1, 15);
+    let dc = DayCounter::Act365Fixed;
+    let f = FlatForwardCurve::new(today, 0.032);
+    let (ibor, history) = one_year_fixing();
+    let m = IndexMarket {
+        as_of: today,
+        history: &history,
+        policy: Default::default(),
+        forward: &f,
+        curve_clock: &dc,
+    };
+
+    let q = QuantoRateAdjustment::new(0.01, 0.2).unwrap();
+    for (cap, floor) in [(0.01, 0.07), (f64::NAN, 0.), (0.04, f64::INFINITY)] {
+        let res = q.price_ibor_coupon(
+            &ibor,
+            1e6,
+            1.,
+            0.,
+            Some((DatedCapFloorStrike::Collar { cap, floor }, false)),
+            None,
+            &m,
+            &f,
+            &dc,
+            SwapValuationDates::at(today),
+            OptionletModel::Normal,
+            today,
+            &dc,
+            |_, _| panic!("invalid terms"),
+        );
+        assert!(matches!(
+            res,
+            Err(ql_rates::StructuredCouponError::InvalidTerms)
+        ));
+    }
+}
+#[test]
+fn geared_digitals_keep_the_signed_gap_when_both_index_strikes_round_to_the_fixing() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let today = ymd(2025, 1, 15);
+    let dc = DayCounter::Act365Fixed;
+    let curve = FlatForwardCurve::new(today, c(0.032));
+    let (coupon, history) = one_year_fixing();
+    let market = IndexMarket {
+        as_of: today,
+        history: &history,
+        policy: Default::default(),
+        forward: &curve,
+        curve_clock: &dc,
+    };
+
+    let forward = coupon.value(&market, 1., c(1.), c(0.)).unwrap().fixing.val;
+    let width = 1e-17;
+    let exact = DigitalValuationMethod::ExactDensity;
+    let central =
+        DigitalValuationMethod::CallSpread(CallSpreadReplication::central(width).unwrap());
+    for gear in [1., -1., 3., -3.] {
+        let spread = -gear * forward;
+        for call in [true, false] {
+            let side = if call { 1. } else { -1. };
+            let price = |method, vol, include_atm| {
+                let leg = DigitalOptionLeg {
+                    strike: c(0.),
+                    position: DigitalPosition::Long,
+                    include_atm,
+                    payoff: DigitalPayoffKind::CashOrNothing(c(1.)),
+                };
+                let spec = DigitalCouponSpec {
+                    call: call.then_some(leg),
+                    put: (!call).then_some(leg),
+                    naked_option: true,
+                    method,
+                };
+                DatedDigitalIborCoupon::new(
+                    coupon.clone(),
+                    1.,
+                    c(gear),
+                    J::new(spread, 0),
+                    None,
+                    spec,
+                )
+                .unwrap()
+                .cash(&market, OptionletModel::Normal, today, &dc, |_, _| {
+                    Ok(c(vol))
+                })
+                .unwrap()
+                .rate
+            };
+            let residual = gear.mul_add(forward, spread);
+            if residual == 0. {
+                for include in [true, false] {
+                    assert_eq!(price(exact, 0., include).val, if include { 1. } else { 0. });
+                }
+                let p = price(central, 0., false);
+                near(p.val, 0.5, 1e-15);
+                near(p.d1[0] * width, side, 1e-15);
+            }
+            let scale = gear.abs() * width;
+            let z = side * residual / scale;
+            let p = price(exact, width, false);
+            let density = (-z * z / 2.).exp() / std::f64::consts::TAU.sqrt();
+            near(p.val, ql_math::norm_cdf(z), 2e-15);
+            near(p.d1[0] * scale, side * density, 2e-15);
+            near(p.d2[0][0] * scale * scale, -z * density, 3e-15);
+        }
+    }
+}
+
+#[test]
+fn equal_strike_quanto_collar_keeps_the_unrounded_forward_gap() {
+    let at = ymd(2025, 1, 15);
+    let dc = DayCounter::Act365Fixed;
+    let f = FlatForwardCurve::new(at, 0.032);
+    let (coupon, h) = one_year_fixing();
+    let m = IndexMarket {
+        as_of: at,
+        history: &h,
+        policy: Default::default(),
+        forward: &f,
+        curve_clock: &dc,
+    };
+    let fwd = coupon.value(&m, 1., 1., 0.).unwrap().fixing;
+    let q = QuantoRateAdjustment::new(0.1, 0.).unwrap();
+    for g in [-1., 1.] {
+        for sign in [-1., 1.] {
+            let k = g * fwd;
+            let v = q
+                .price_ibor_coupon(
+                    &coupon,
+                    1e16,
+                    g,
+                    sign * 1e-18,
+                    Some((DatedCapFloorStrike::Collar { cap: k, floor: k }, true)),
+                    None,
+                    &m,
+                    &f,
+                    &dc,
+                    SwapValuationDates::at(at),
+                    OptionletModel::Normal,
+                    at,
+                    &dc,
+                    |_, _| Ok(0.01),
+                )
+                .unwrap();
+            near(
+                v.amount.unwrap(),
+                sign * 0.01 * coupon.accrual_fraction(),
+                2e-18,
+            );
+        }
+    }
+}
+
+#[test]
+fn quanto_ibor_known_shared_bound_skips_missing_fixings_only_for_covered_cash() {
+    type J = Dual<2>;
+    let c = J::from_value;
+    let (coupon, h) = one_year_fixing();
+    let at = coupon.fixing_date();
+    let f = FlatForwardCurve::new(at, c(0.));
+    let dc = DayCounter::Act365Fixed;
+    let k = J::variable(0., 0);
+    let q = QuantoRateAdjustment::new(c(0.1), c(0.)).unwrap();
+    let price = |as_of, cap, naked| {
+        let m = IndexMarket {
+            as_of,
+            history: &h,
+            policy: Default::default(),
+            forward: &f,
+            curve_clock: &dc,
+        };
+        q.price_ibor_coupon(
+            &coupon,
+            1.,
+            c(-1.5),
+            J::variable(0., 1),
+            Some((DatedCapFloorStrike::Collar { cap, floor: k }, naked)),
+            None,
+            &m,
+            &f,
+            &dc,
+            SwapValuationDates::at(as_of),
+            OptionletModel::Normal,
+            at,
+            &dc,
+            |_, _| panic!("no remaining variance"),
+        )
+    };
+    let late = at.add_days(1);
+    let fixed = price(late, k, false).unwrap();
+    assert!(fixed.unadjusted_forward.is_none() && fixed.quanto_forward.is_none());
+    assert_eq!(fixed.rate.unwrap().d, [1., 0.]);
+    assert!(price(late, k, true).is_err());
+    assert!(price(late, c(0.), false).is_err());
+    assert_eq!(price(at, k, true).unwrap().rate.unwrap().d, [-1., 1.]);
 }

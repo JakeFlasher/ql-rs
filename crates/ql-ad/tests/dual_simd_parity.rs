@@ -7,6 +7,98 @@
 
 use ql_ad::{Dual, Dual2, Real};
 
+#[test]
+fn lanes_above_63_keep_the_support_mask_conservative() {
+    let mut x = Dual::<65>::variable(1., 4);
+    assert_eq!(x.nonzero_derivative_lane_mask(), 1 << 4);
+    x.d[64] = 1.;
+    assert_eq!(x.nonzero_derivative_lane_mask(), u64::MAX);
+
+    let mut y = Dual2::<65>::variable(1., 4);
+    assert_eq!(y.nonzero_derivative_lane_mask(), 1 << 4);
+    y.d2[64][1] = 1.;
+    assert_eq!(y.nonzero_derivative_lane_mask(), u64::MAX);
+    y.d2[64][1] = 0.;
+    y.d2[1][64] = 1.;
+    assert_eq!(y.nonzero_derivative_lane_mask(), u64::MAX);
+}
+
+#[test]
+fn proportional_quotients_keep_one_tick_moves() {
+    for a in [1.1_f64, 0.1, 1e-8, 1e-20, 1e-35, 1e-100] {
+        let b = -0.3 * a;
+        // (a + s t)/(b + b t) has first and second derivatives d and −2d.
+        let slopes = [a.next_down(), a, a.next_up()];
+        let d = Dual { val: a, d: slopes } / Dual { val: b, d: [b; 3] };
+        let q = Dual2 {
+            val: a,
+            d1: slopes,
+            d2: [[0.; 3]; 3],
+        } / Dual2 {
+            val: b,
+            d1: [b; 3],
+            d2: [[0.; 3]; 3],
+        };
+        for (i, slope) in slopes.into_iter().enumerate() {
+            let expected = (slope - a) / b;
+            for value in [d.d[i], q.d1[i], -0.5 * q.d2[i][i]] {
+                assert!(
+                    (value - expected).abs() <= 2e-15 * expected.abs(),
+                    "{a:e}, {value:e} vs {expected:e}"
+                );
+            }
+        }
+        // A common cash scale has zero risk. A separate multiplier stays live.
+        let x = Dual2::<2>::variable(a, 0);
+        let k = Dual2::variable(2., 1);
+        let r = x * k / x;
+        assert_eq!(r.d1, [0., 1.]);
+        assert_eq!(r.d2, [[0.; 2]; 2]);
+    }
+}
+
+#[test]
+fn a_cancelling_seed_keeps_other_quotient_lanes_bit_exact() {
+    let single = Dual2 {
+        val: 0.5,
+        d1: [0.7],
+        d2: [[0.1]],
+    } / Dual2 {
+        val: 0.1,
+        d1: [0.03],
+        d2: [[0.01]],
+    };
+    let pair = Dual2 {
+        val: 0.5,
+        d1: [0.7, 0.5],
+        d2: [[0.1, 0.], [0., 0.]],
+    } / Dual2 {
+        val: 0.1,
+        d1: [0.03, 0.1],
+        d2: [[0.01, 0.], [0., 0.]],
+    };
+    assert_eq!(pair.d1[1], 0.);
+    assert_eq!(pair.d2[1][1], 0.);
+    assert_eq!(single.d1[0], pair.d1[0]);
+    assert_eq!(single.d2[0][0], pair.d2[0][0]);
+}
+
+#[test]
+fn quotient_mixed_risk_survives_without_cancelling_first_derivatives() {
+    for level in [0.95, 1e-8, -1e-15, 1e-20, 1e-100] {
+        let x = Dual2::<2>::variable(0., 0);
+        let y = Dual2::variable(level, 1);
+        // xy/y = x at x=0 has neither a y-delta nor mixed risk.
+        let r = x * y / y;
+        assert_eq!(r.d2, [[0.; 2]; 2]);
+        let x = Dual2::<2>::variable(level, 0);
+        let r = x / (x + y);
+        assert_eq!(r.d2[0][1], 0.);
+        assert_eq!(r.d2[1][0], 0.);
+        assert!((r.d2[0][0] * level * level + 0.25).abs() < 5e-16);
+    }
+}
+
 const DIV_LOWER: f64 = f64::from_bits(0x37f0_0000_0000_0000);
 const DIV_UPPER: f64 = f64::from_bits(0x47f0_0000_0000_0000);
 
@@ -225,13 +317,21 @@ fn check_dual_arithmetic_and_predicates<const N: usize>() {
             let b = make_dual::<N>(bv, &finite_box_pool, bi * 5 + 1);
             let q = a / b;
             let inv = 1.0 / bv;
-            assert_bits_eq(q.val, av * inv, "div_fast.val");
+            assert_bits_eq(q.val, av / bv, "div_fast.val");
             for k in 0..N {
-                let exp = ((a.d[k] * bv - av * b.d[k]) * inv) * inv;
+                let (u, v) = (a.d[k] * bv, av * b.d[k]);
+                // Even if rounded products coincide, their exact residuals
+                // can differ (1e-12 * 1e12 versus 2^128 * 2^-128).
+                let numerator = if u == v && u != 0. {
+                    a.d[k].mul_add(bv, -u) - av.mul_add(b.d[k], -v)
+                } else {
+                    u - v
+                };
+                let exp = (numerator * inv) * inv;
                 assert_bits_eq(q.d[k], exp, "div_fast.d");
             }
             let qs = a / bv;
-            assert_bits_eq(qs.val, av * inv, "div_f64_fast.val");
+            assert_bits_eq(qs.val, av / bv, "div_f64_fast.val");
             for k in 0..N {
                 assert_bits_eq(qs.d[k], (a.d[k] * inv) + 0.0, "div_f64_fast.d");
             }
@@ -647,8 +747,8 @@ fn check_dual2_parity<const N: usize>() {
         assert_bits_eq(prod.val, prod_ref.val, "d2 mul.val");
         assert_bits_eq(mul_s.val, a.val * s, "d2 mul_f64.val");
         assert_bits_eq(s_mul.val, a.val * s, "d2 f64_mul.val");
-        assert_bits_eq(div.val, div_ref.val, "d2 div.val");
-        assert_bits_eq(div_s.val, a.val * inv_s, "d2 div_f64.val");
+        assert_bits_eq(div.val, a.val / b.val, "d2 div.val");
+        assert_bits_eq(div_s.val, a.val / s, "d2 div_f64.val");
         for i in 0..N {
             assert_bits_eq(sum.d1[i], a.d1[i] + b.d1[i], "d2 add.d1");
             assert_bits_eq(sum_eq.d1[i], sum.d1[i], "d2 add_assign.d1");

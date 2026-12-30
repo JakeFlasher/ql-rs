@@ -6,6 +6,7 @@ repository.workspace = true
 description = "Structure of arrays Monte Carlo engines"
 keywords = ["finance", "monte-carlo"]
 categories = ["finance", "mathematics"]
+
 [dependencies]
 sobol.workspace = true
 thiserror.workspace = true
@@ -21,5 +22,6 @@ ql-instruments.workspace = true
 ql-time.workspace = true
 
 [lib]
+bench = false
 test = false
 doctest = false

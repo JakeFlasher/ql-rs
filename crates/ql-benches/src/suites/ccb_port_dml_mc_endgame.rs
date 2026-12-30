@@ -47,7 +47,7 @@ pub fn benchmark_ccb_csdc_repo_mandate_pide_cross2_coopt(scale: usize) -> Compar
     let h = [1e-4, 1e-4, 1e-4, 1e-4, 1e-5, 1e-5];
     run_dual_fd_comparison(
         "194_ccb_csdc_repo_mandate_pide_cross2_coopt",
-        "CSDC repo PIDE & C-ROSS Phase-2 solvency 6-param central FD vs single-pass Dual<6> AD",
+        "Stationary repo grid and C-ROSS II gross capital scenario, 6-param central FD vs Dual<6> AD",
         batched_config(scale),
         1e-6,
         x0,

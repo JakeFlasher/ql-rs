@@ -630,6 +630,86 @@ fn zero_to_par_credit_cds_roundtrip_and_bump_rebootstrap_parity() {
 }
 
 #[test]
+fn par_cds_preserves_the_quoted_end_and_all_stub_accruals() {
+    for maturity in [1e-14, 0.25f64.next_down(), 1., 1f64.next_up(), 1.125] {
+        let q = ParCdsInstrument::quarterly(maturity, 0.4).unwrap();
+        assert_eq!(q.payment_times.last(), Some(&maturity));
+        assert_eq!(q.payment_times.len(), (maturity * 4.).ceil() as usize);
+        assert!(q.accrual_fractions.iter().all(|x| *x > 0.));
+        assert_eq!(q.accrual_fractions.iter().sum::<f64>(), maturity);
+    }
+    assert!(ParCdsInstrument::quarterly(f64::MAX, 0.4).is_err());
+}
+
+#[test]
+fn par_stress_zero_and_uniform_average_hazard_shifts_preserve_local_forwards() {
+    let curve =
+        SurvivalProbabilityCurve::new(Date::EPOCH, vec![1., 2., 3.], vec![0.02, 1e-20, 0.008]);
+    let average = CreditZeroPillarKind::AverageHazardRate;
+    assert_eq!(
+        apply_hazard_shifts_to_credit_curve(&curve, &[0.; 3], average).unwrap(),
+        curve
+    );
+    let shifted = apply_hazard_shifts_to_credit_curve(&curve, &[1e-20; 3], average).unwrap();
+    assert_eq!(shifted.hazard_rates[1], 2e-20);
+    assert!(apply_hazard_shifts_to_credit_curve(&curve, &[0., -1e-20, 0.], average).is_err());
+}
+
+#[test]
+fn par_rate_conversions_preserve_finite_cash_and_reject_unrepresentable_results() {
+    let converter = ZeroToParConverter::from_jacobian(
+        DMatrix::identity(1, 1),
+        vec![0.],
+        ParJacobianRegularization::None,
+    )
+    .unwrap();
+    for (cash, shift) in [(1e308, 1e-20), (1e-308, 1e20)] {
+        assert_eq!(
+            converter
+                .convert_zero_to_par_scaled(&[cash], &[shift], &[shift])
+                .unwrap(),
+            [cash]
+        );
+    }
+    assert!(
+        converter
+            .convert_zero_to_par_scaled(&[1e308], &[1.], &[2.])
+            .is_err()
+    );
+    let ordinary = DiscountCurve::new(Date::EPOCH, vec![2.], vec![0.9]);
+    assert!(discount_to_zero_sensitivities(&[ordinary], &[1e308]).is_err());
+    for (t, p, s) in [(1e-100, 1e-250, 1e300), (1e100, 1e250, 1e-300)] {
+        let curves = [DiscountCurve::new(Date::EPOCH, vec![t], vec![p])];
+        let dz = discount_to_zero_sensitivities(&curves, &[s]).unwrap();
+        assert!((dz[0] / (-(t * s) * p) - 1.).abs() < 5e-16);
+        let back = zero_to_discount_sensitivities(&curves, &dz).unwrap();
+        assert!((back[0] / s - 1.).abs() < 5e-16);
+    }
+    for (p, shift) in [(1e-300, -800.), (1e300, 800.)] {
+        let curve = DiscountCurve::new(Date::EPOCH, vec![1.], vec![p]);
+        let result = apply_zero_shifts_to_curves(&[curve], &[shift]).unwrap();
+        assert!((result[0].discounts[0].ln() - (p.ln() - shift)).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn taylor_cash_terms_scale_before_multiplication_and_differentiate_cross_risk() {
+    let x = ql_ad::Dual2::<2>::variable(1., 0) * 1e-154;
+    let y = ql_ad::Dual2::<2>::variable(1., 1) * 1e-154;
+    let zero = ql_ad::Dual2::zero();
+    let h = ql_ad::Dual2::from_value(1e308);
+    let (_, pure, cross, total) =
+        try_taylor_pnl_components(&[zero; 2], &[zero, h, h, zero], &[x, y]).unwrap();
+    assert_eq!(pure.into_parts(), zero.into_parts());
+    for v in [cross.val, total.d1[0], total.d1[1], total.d2[0][1]] {
+        assert!((v - 1.).abs() < 5e-16);
+    }
+    let h = f64::from_bits(1);
+    let (_, pure, _, _) = try_taylor_pnl_components(&[0.], &[h], &[1e160]).unwrap();
+    assert!((pure / ((h * 1e160) * 0.5e160) - 1.).abs() < 5e-16);
+}
+
+#[test]
 fn zero_to_par_regularization_handles_small_and_zero_diagonals() {
     let singular_j = DMatrix::from_row_slice(3, 3, &[1.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.1, 0.3, 1.0]);
     let base = vec![0.03, 0.04, 0.05];
@@ -927,6 +1007,217 @@ fn perturb_snapshot(base: &MultiCurveMarketSnapshot, scale: f64) -> MultiCurveMa
 }
 
 #[test]
+fn seasoned_projection_only_ois_reprices_its_pillar_and_quote_risk() {
+    let today = d(2026, 1, 1);
+    let end = d(2027, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let mut dag = MultiCurvePortfolioDag::new();
+    let mut market = build_pnl_explain_snapshot(today);
+    let strike = 0.04;
+    // One payment is left. For annual coupons the preceding payment settled today.
+    for (start, frequency, accrual) in [
+        (today.add_days(-30), Frequency::Once, 395. / 365.),
+        (today.add_days(-365), Frequency::Annual, 1.),
+    ] {
+        let ois = MultiCurveInstrument::OisSwap {
+            curve_idx: 0,
+            start,
+            end,
+            frequency,
+            day_counter: dc.clone(),
+        };
+        market.curve_groups = vec![
+            MultiCurveGroupSpec::new("USD", 1)
+                .with_options(tight_opts())
+                .with_instrument(ois, strike),
+        ];
+        let trades = [MultiCurveTrade::domestic_ois_swap(
+            1,
+            1e8,
+            strike,
+            start,
+            end,
+            frequency,
+            dc.clone(),
+            SwapType::Payer,
+        )];
+        for quote in [strike, 0.038] {
+            market.curve_groups[0].quotes[0] = quote;
+            let mark = dag.evaluate_with_quote_hessian(&trades, &market).unwrap();
+            let fresh = MultiCurvePortfolioDag::new()
+                .evaluate_with_quote_hessian(&trades, &market)
+                .unwrap();
+            assert_eq!(mark.total_npv, fresh.total_npv);
+            assert_eq!(mark.quote_deltas, fresh.quote_deltas);
+            assert_eq!(mark.quote_hessian, fresh.quote_hessian);
+            let ann = 1e8 * accrual / (1. + quote);
+            let delta = ann * (1. + strike) / (1. + quote);
+            assert!((mark.total_npv - ann * (quote - strike)).abs() < 1e-6);
+            assert!((mark.quote_deltas[0] - delta).abs() < 1e-5);
+            assert!((mark.quote_hessian[(0, 0)] + 2. * delta / (1. + quote)).abs() < 1e-5);
+        }
+    }
+    let paid = ParCurveInstrument::ois(0, today.add_days(-365), today, Frequency::Annual, dc);
+    assert!(
+        paid.try_par_rate(&dag.cached_curve_group(0).unwrap().system.curves)
+            .is_err()
+    );
+}
+
+#[test]
+fn par_conversion_requires_a_current_calibration() {
+    let date = d(2026, 2, 2);
+    let system = build_single_curve_system(date, &[0.03, 0.031, 0.032, 0.033, 0.034]);
+    let instruments = single_curve_par_instruments(date);
+    let convert = |s: &MultiCurveSystem| {
+        ZeroToParConverter::from_multicurve_system(s, &instruments, Default::default())
+    };
+    let control = convert(&system).unwrap();
+    for field in 0..4 {
+        let mut stale = system.clone();
+        match field {
+            0 => stale.parameters[0] += 0.01,
+            1 => stale.quotes[0] += 0.01,
+            2 => stale.curves[0].discounts[0] += 0.01,
+            _ => stale.sensitivity.j_q[(0, 0)] += 0.01,
+        }
+        assert!(!stale.matches_snapshot());
+        assert!(matches!(
+            convert(&stale),
+            Err(ParSensitivityError::Curve(_))
+        ));
+    }
+    assert_eq!(convert(&system).unwrap().jacobian(), control.jacobian());
+}
+
+#[test]
+fn clean_pnl_rejects_relabelled_quotes_and_changes_outside_the_factor_vector() {
+    use ql_portfolio::PnlExplainError;
+    let date = d(2026, 2, 2);
+    let base = build_pnl_explain_snapshot(date);
+    let trades = build_pnl_explain_portfolio(date, 1.5);
+    let mut dag = MultiCurvePortfolioDag::new();
+    let engine = PnlExplainEngine::new();
+    let warm = dag.evaluate_with_quote_hessian(&trades, &base).unwrap();
+    let mut reordered = base.clone();
+    reordered.curve_groups[0].instruments.swap(1, 2);
+    reordered.curve_groups[0].quotes.swap(1, 2);
+    // Reordering whole OIS rows leaves the market unchanged but moves the delta buckets.
+    let mark = MultiCurvePortfolioDag::new()
+        .evaluate_portfolio(&trades, &reordered)
+        .unwrap();
+    assert!((mark.total_npv - warm.total_npv).abs() < 1e-6);
+    let mut renamed = base.clone();
+    renamed.curve_groups[0].name = "GBP".into();
+    let mut rolled = base.clone();
+    rolled.curve_groups[0].reference_dates = vec![date, date.add_days(1)];
+    for other in [reordered, renamed, rolled] {
+        assert_eq!(base.risk_factor_layout(), other.risk_factor_layout());
+        assert!(matches!(
+            engine.explain_clean(&mut dag, &trades, &base, &other),
+            Err(PnlExplainError::LayoutMismatch(_))
+        ));
+        assert!(matches!(
+            engine.explain_stress(&mut dag, &trades, &base, &other),
+            Err(PnlExplainError::LayoutMismatch(_))
+        ));
+    }
+    let mut dynamics = base.clone();
+    dynamics.ir_lgm_reversions[0] += 0.1;
+    assert_eq!(
+        snapshot_factor_vector(&dynamics),
+        snapshot_factor_vector(&base)
+    );
+    assert!(matches!(
+        engine.explain_clean(&mut dag, &trades, &base, &dynamics),
+        Err(PnlExplainError::InvalidRequest(_))
+    ));
+    assert_eq!(dag.total_trades_recomputed(), warm.total_trades_recomputed);
+    let mut explicit = base.clone();
+    explicit.curve_groups[0].reference_dates = vec![date; 2];
+    let report = engine
+        .explain_clean(&mut dag, &trades, &base, &explicit)
+        .unwrap();
+    assert_eq!(report.portfolio.full_reval_clean_pnl, 0.);
+    assert_eq!(dag.last_trades_recomputed(), 0);
+
+    let stress = engine
+        .explain_stress(&mut dag, &trades, &base, &dynamics)
+        .unwrap();
+    assert!(stress.factor_shifts.iter().all(|&x| x == 0.));
+    let p = stress.portfolio;
+    assert_ne!(p.full_reval_clean_pnl, 0.);
+    assert_eq!(p.full_reval_clean_pnl, p.unexplained_pnl);
+    assert_eq!(p.taylor_explained_pnl, 0.);
+    assert_eq!(p.base_npv, warm.total_npv);
+    for row in stress.trades {
+        let a = row.attribution;
+        assert_eq!(a.unexplained_pnl, a.full_reval_clean_pnl);
+        assert_eq!(a.taylor_explained_pnl, 0.);
+    }
+
+    // Neither a quote shock nor an instrument reordering can be hidden
+    // inside a model change.
+    dynamics.fx_spots[0] += 0.01;
+    assert!(matches!(
+        engine.explain_stress(&mut dag, &trades, &base, &dynamics),
+        Err(PnlExplainError::InvalidRequest(_))
+    ));
+    dynamics
+        .ir_lgm_reversions
+        .clone_from(&base.ir_lgm_reversions);
+    assert_eq!(
+        engine
+            .explain_stress(&mut dag, &trades, &base, &dynamics)
+            .unwrap(),
+        engine
+            .explain_clean(&mut dag, &trades, &base, &dynamics)
+            .unwrap()
+    );
+}
+
+#[test]
+fn pnl_breakdown_preserves_cached_portfolio_and_does_not_publish_partial_books() {
+    let as_of = d(2026, 2, 2);
+    let base = build_pnl_explain_snapshot(as_of);
+    let mut trades = build_pnl_explain_portfolio(as_of, 1.5);
+    let engine = PnlExplainEngine::new();
+    let mut dag = MultiCurvePortfolioDag::new();
+    let warm = dag.evaluate_with_quote_hessian(&trades, &base).unwrap();
+    trades.reverse();
+    let report = engine
+        .explain_clean(&mut dag, &trades, &base, &base)
+        .unwrap();
+    assert!(
+        report
+            .trades
+            .iter()
+            .map(|r| r.trade_id)
+            .eq(trades.iter().map(|t| t.id()))
+    );
+    assert_eq!(dag.total_trades_recomputed(), trades.len());
+    let mut invalid = trades.clone();
+    if let MultiCurveTrade::MultiCurveIrsSwap { notional, .. } = invalid.last_mut().unwrap() {
+        *notional = f64::NAN;
+    }
+    let moved = perturb_snapshot(&base, 0.2);
+    assert!(
+        engine
+            .explain_clean(&mut dag, &invalid, &moved, &moved)
+            .is_err()
+    );
+    assert_eq!(
+        dag.total_curve_groups_rebuilt(),
+        warm.total_curve_groups_rebuilt
+    );
+    assert_eq!(dag.cached_trade_count(), trades.len());
+    trades.reverse();
+    let hit = dag.evaluate_with_quote_hessian(&trades, &base).unwrap();
+    assert_eq!(hit.last_trades_recomputed, 0);
+    assert_eq!(hit.quote_hessian, warm.quote_hessian);
+}
+
+#[test]
 fn pnl_explain_cubic_convergence_and_trade_portfolio_reconciliation() {
     let as_of = d(2026, 2, 2);
     let base = build_pnl_explain_snapshot(as_of);
@@ -1049,6 +1340,14 @@ fn pnl_explain_theta_rolldown_dirty_and_historical_taylor_parity() {
 
     let report = engine.explain(&mut dag, &req).unwrap();
     let p = &report.portfolio;
+
+    // An additional realized cash payment enters both dirty values equally.
+    // It must not change the mixed market/time move or the dirty residual.
+    let mut paid = req.clone();
+    paid.realized_cashflows_by_trade.insert(1, 1e17);
+    let with_payment = engine.explain(&mut dag, &paid).unwrap().portfolio;
+    assert_eq!(p.time_market_cross_pnl, with_payment.time_market_cross_pnl);
+    assert_eq!(p.unexplained_dirty_pnl, with_payment.unexplained_dirty_pnl);
 
     assert!((p.realized_cashflows - 0.30).abs() < 1e-15);
     assert!(p.aged_base_npv.is_some());
@@ -1283,13 +1582,13 @@ fn backtest_moments_preserve_representable_extreme_cash_scales() {
 
 #[test]
 fn christoffersen_edge_cases_and_clustered_vs_independent_exceptions() {
-    // 0 exceptions: finite, LR_ind = 0, LR_cc = LR_uc.
+    // With no exceptions, LR_cc is the null deviance of 249 transitions.
     let zeros = vec![false; 250];
     let c0 = christoffersen_test(&zeros, 0.99).unwrap();
     assert_eq!((c0.n00, c0.n01, c0.n10, c0.n11), (249, 0, 0, 0));
     assert_eq!(c0.lr_ind, 0.0);
     assert_eq!(c0.p_value_ind, 1.0);
-    let k0 = kupiec_pof_test(250, 0, 0.99).unwrap();
+    let k0 = kupiec_pof_test(249, 0, 0.99).unwrap();
     assert!((c0.lr_cc - k0.lr_uc).abs() < 1e-13);
     assert!((c0.p_value_cc - (-0.5 * c0.lr_cc).exp()).abs() < 1e-14);
 
@@ -1329,6 +1628,58 @@ fn christoffersen_edge_cases_and_clustered_vs_independent_exceptions() {
     assert!(cc_clust.lr_cc > cc_indep.lr_cc + 20.0);
     assert!((cc_clust.p_value_cc - (-0.5 * cc_clust.lr_cc).exp()).abs() < 1e-14);
     assert!((cc_indep.p_value_cc - (-0.5 * cc_indep.lr_cc).exp()).abs() < 1e-14);
+}
+
+#[test]
+fn binomial_traffic_light_compares_before_rounding_the_tail() {
+    // At k=3 and n=24 the exact CDF is
+    // (7^24 + 24×7^23 + 276×7^22 + 2024×7^21) / 8^24.
+    let lo = 0.6475648632839055_f64;
+    let r = basel_traffic_light(24, 3, 0.875, [lo, lo.next_up()]).unwrap();
+    assert_eq!(r.rag_bounds, [2, 3]);
+    assert_eq!(r.zone, BaselTrafficLightZone::Amber);
+    // Compare the two cutoffs on opposite sides of CDF(125).
+    let lo = 0.5252061065736547_f64;
+    let r = basel_traffic_light(250, 125, 0.5, [lo, lo.next_up()]).unwrap();
+    assert_eq!(r.rag_bounds, [124, 125]);
+    assert_eq!(r.zone, BaselTrafficLightZone::Amber);
+    // The per-day miss probability rounds to one, its thousandth power does not.
+    let tiny = 1e-17_f64;
+    let r = basel_traffic_light(1000, 1000, tiny, [0.95, 0.9999]).unwrap();
+    assert_eq!(r.binomial_upper_tail, (1000. * (-tiny).ln_1p()).exp());
+}
+
+#[test]
+fn conditional_coverage_uses_the_same_transitions_in_both_likelihoods() {
+    let c = 0.99_f64;
+    for (flags, prob) in [([true, false], c), ([false, true], 1. - c)] {
+        let r = christoffersen_test(&flags, c).unwrap();
+        assert_eq!(r.exceptions, 1);
+        assert_eq!(r.lr_ind, 0.);
+        // One deterministic transition in the fitted chain has unit likelihood.
+        assert!((r.lr_cc + 2. * prob.ln()).abs() < 1e-14);
+        assert!((r.p_value_cc - prob).abs() < 1e-14);
+    }
+    let r = christoffersen_test(&[true], c).unwrap();
+    assert_eq!((r.lr_cc, r.p_value_cc), (0., 1.));
+    // Conditioning on the first flag leaves one transition of each type.
+    let r = christoffersen_test(&[true, true, false, false, true], c).unwrap();
+    assert_eq!((r.n00, r.n01, r.n10, r.n11), (1, 1, 1, 1));
+    let expected = (0.5_f64.powi(4) / (c * (1. - c)).powi(2)).ln() * 2.;
+    assert!((r.lr_cc - expected).abs() < 1e-13);
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn very_long_symmetric_panel_keeps_the_central_count() {
+    // At an odd size the CDF at floor(n/2) is exactly 1/2.
+    let n = usize::MAX;
+    let bound = basel_traffic_light_bounds(n, 0.5, [0.5_f64.next_up(), 0.5000000001]).unwrap();
+    assert_eq!(bound, [n / 2, n / 2]);
+    for x in [n / 2, n / 2 + 1] {
+        let r = kupiec_pof_test(n, x, 0.5).unwrap();
+        assert!((r.lr_uc * n as f64 - 1.).abs() < 1e-14);
+    }
 }
 
 #[test]
@@ -1463,6 +1814,19 @@ fn fz0_checks_forecasts_and_differentiates_selected_exceedances() {
     assert_eq!(grad.gradient(tie), 0.);
     assert_eq!(grad.gradient(var), 0.);
     assert_eq!(grad.gradient(es), -0.125);
+}
+
+#[test]
+fn exactly_independent_transition_frequencies_have_unit_p_value() {
+    // Transition counts [[9,6],[6,4]] have identical conditional hit rates.
+    let mut flags = vec![false; 10];
+    flags.extend([true; 5]);
+    flags.push(false);
+    flags.extend(std::iter::repeat_n([true, false], 5).flatten());
+    let r = christoffersen_test(&flags, 0.99).unwrap();
+    assert_eq!([r.n00, r.n01, r.n10, r.n11], [9, 6, 6, 4]);
+    assert_eq!(r.lr_ind, 0.);
+    assert_eq!(r.p_value_ind, 1.);
 }
 
 #[test]
@@ -1625,4 +1989,333 @@ fn bilateral_simm_and_benchmark_var_es_end_to_end() {
     assert_eq!(rpt.observations, 500);
     assert_eq!(rpt.basel.rag_bounds, [8, 14]);
     assert!(rpt.acerbi_szekely.is_some());
+}
+
+#[test]
+fn basel_upper_quantiles_keep_exact_ties_and_distinguish_adjacent_levels() {
+    // At P(X<=3)=(1+6+15+20)/64, three exceptions trigger Amber.
+    let p = 42.0_f64 / 64.;
+    for (level, zone, bounds) in [
+        (p.next_down(), BaselTrafficLightZone::Amber, [2, 3]),
+        (p, BaselTrafficLightZone::Amber, [2, 3]),
+        (p.next_up(), BaselTrafficLightZone::Green, [3, 3]),
+    ] {
+        let r = basel_traffic_light(6, 3, 0.5, [level, 0.828125]).unwrap();
+        assert_eq!(r.rag_bounds, bounds);
+        assert_eq!(r.zone, zone);
+        assert_eq!(r.binomial_cdf, p);
+        assert_eq!(r.binomial_upper_tail, p);
+    }
+    let tiny = f64::from_bits(1);
+    let r = basel_traffic_light(2, 1, tiny, [0.95, 0.9999]).unwrap();
+    assert_eq!(r.binomial_cdf, 2. * tiny);
+    // With binary64 c=0.99 the exact P(X > 31) is 3.39428260388830e-16,
+    // a little more than 3 * 2^-53. Comparing 1 - tail loses that difference.
+    let step = f64::EPSILON / 2.;
+    assert_eq!(
+        basel_traffic_light_bounds(500, 0.99, [1. - 4. * step, 1. - 3. * step]).unwrap(),
+        [30, 31]
+    );
+}
+
+#[test]
+fn acerbi_scales_ratios_before_overflow_and_keeps_small_mean_severity() {
+    let v = f64::MAX / 2.;
+    let es = [1.; 8];
+    let vars = [0.125; 8];
+    let mut pnls = [0.; 8];
+    pnls[..4].fill(-v);
+    for expected in [es, [0.25, 1., 1., 1., 1., 1., 1., 1.]] {
+        let r = acerbi_szekely_es_backtest(&pnls, &vars, &expected, 0.5, 0.).unwrap();
+        let ratio = if expected[0] == 1. { 0.5 } else { 0.875 };
+        assert_eq!(r.exceptions, 4);
+        assert!((r.mean_exceedance_loss_to_es_ratio.unwrap() / f64::MAX - ratio).abs() < 1e-14);
+        assert!((r.z1.unwrap() / f64::MAX + ratio).abs() < 1e-14);
+        assert!((r.z2 / f64::MAX + ratio).abs() < 1e-14);
+    }
+    let r = acerbi_szekely_es_backtest(&[-1e-20], &[1e-21], &[1.], 0.9, 0.).unwrap();
+    assert_eq!(r.mean_exceedance_loss_to_es_ratio, Some(1e-20));
+    assert!(matches!(
+        acerbi_szekely_es_backtest(&[-v; 8], &vars, &es, 0.9, 0.),
+        Err(MarketRiskBacktestError::NonFiniteValue(_))
+    ));
+}
+#[test]
+fn par_jacobian_transposed_pillar_units_keep_both_sensitivity_directions() {
+    let (a, b) = (1e175, 1e-175);
+    let c = ZeroToParConverter::from_jacobian(
+        DMatrix::from_row_slice(2, 2, &[a, b, a, -b]),
+        vec![0.; 2],
+        ParJacobianRegularization::None,
+    )
+    .unwrap();
+    for (risk, expected) in [([a, b], [1., 0.]), ([a, -b], [0., 1.])] {
+        let converted = c.convert_zero_to_par(&risk).unwrap();
+        for i in 0..2 {
+            assert!((converted[i] - expected[i]).abs() < 1e-14, "{converted:?}");
+        }
+    }
+    let c = ZeroToParConverter::from_jacobian(
+        DMatrix::from_row_slice(2, 2, &[1e308, 1e308, 1., -1.]),
+        vec![0.; 2],
+        ParJacobianRegularization::None,
+    )
+    .unwrap();
+    assert_eq!(
+        c.convert_zero_shifts_to_par_shifts(&[2., -2.]).unwrap(),
+        [0., 4.]
+    );
+}
+
+#[test]
+fn par_jacobian_preserves_duality_under_independent_quote_units() {
+    for (a, b) in [(1., 1.), (1e308, 1e308), (1e-180, 1e180), (1e180, 1e-180)] {
+        // dc = diag(a,b) [dz0 + dz1, dz1 - dz0]. Both solves should undo
+        // the change of quote units in opposite directions.
+        let c = ZeroToParConverter::from_jacobian(
+            DMatrix::from_row_slice(2, 2, &[a, a, -b, b]),
+            vec![0.; 2],
+            ParJacobianRegularization::None,
+        )
+        .unwrap();
+        let shifts = c.convert_par_stress_to_zero_shifts(&[a, b]).unwrap();
+        let risk = c.convert_zero_to_par(&[1., 3.]).unwrap();
+        assert!(shifts[0].abs() < 1e-14 && (shifts[1] - 1.).abs() < 1e-14);
+        assert!((risk[0] * a - 2.).abs() < 1e-14 && (risk[1] * b - 1.).abs() < 1e-14);
+        let zero = c.convert_par_to_zero(&risk).unwrap();
+        assert!((zero[0] - 1.).abs() < 1e-14 && (zero[1] - 3.).abs() < 1e-14);
+        assert!(matches!(
+            ZeroToParConverter::from_jacobian(
+                DMatrix::from_row_slice(2, 2, &[a, a, b, b]),
+                vec![0.; 2],
+                ParJacobianRegularization::None,
+            ),
+            Err(ParSensitivityError::SingularJacobian { .. })
+        ));
+    }
+}
+
+#[test]
+fn scaled_par_cash_and_condition_number_survive_extreme_jacobian_units() {
+    let converter = ZeroToParConverter::from_jacobian(
+        DMatrix::from_element(1, 1, 1e200),
+        vec![0.],
+        ParJacobianRegularization::None,
+    )
+    .unwrap();
+    let par = converter
+        .convert_zero_to_par_scaled(&[1e-200], &[1.], &[1e200])
+        .unwrap();
+    assert!((par[0] / 1e-200 - 1.).abs() < 5e-16);
+    let converter = ZeroToParConverter::from_jacobian(
+        DMatrix::from_row_slice(2, 2, &[1e308, 1e308, 0., 1e308]),
+        vec![0.; 2],
+        ParJacobianRegularization::None,
+    )
+    .unwrap();
+    assert!((converter.condition_number_inf() - 4.).abs() < 2e-15);
+}
+
+#[test]
+fn taylor_hedges_net_before_rounding_in_values_and_mixed_risk() {
+    use ql_ad::Dual2;
+    type D = Dual2<2>;
+    let x = D::variable(1., 0);
+    let y = D::variable(1., 1);
+    let h = 1e20;
+    // The hedge legs cancel. The surviving polynomial is x y + 1.5 x² y.
+    let grad = [h, 1., -h].map(|g| y * g);
+    let hess = [h, h, 1., h, 1., -h, 1., -h, -h].map(|a| y * a);
+    let (delta, pure, cross, total) = try_taylor_pnl_components(&grad, &hess, &[x; 3]).unwrap();
+    assert_eq!(
+        (delta.val, pure.val, cross.val, total.val),
+        (1., 0.5, 1., 2.5)
+    );
+    assert_eq!(total.d1, [4., 2.5]);
+    assert_eq!(total.d2, [[3., 4.], [4., 0.]]);
+    // Individually overflowing terms cancel within each reported component.
+    let m = 1e308;
+    assert_eq!(
+        try_taylor_pnl_components(&[m, -m], &[m, m, -m, -m], &[2., 2.]).unwrap(),
+        (0., 0., 0., 0.)
+    );
+    let e = f64::EPSILON;
+    let r = try_taylor_pnl_components(&[1. + e, -1.], &[0.; 4], &[1. - e, 1.]).unwrap();
+    assert_eq!(r.0, -e * e);
+    assert_eq!(r.3, -e * e);
+    // Keep the unequal H10 entry even when H01 + H10 rounds to H01.
+    let m = 2_f64.powi(25);
+    let small = 2_f64.powi(-30);
+    let h = [0., m, 0., small, 0., -m, 0., 4., 0.];
+    let r = try_taylor_pnl_components(&[0.; 3], &h, &[1.; 3]).unwrap();
+    assert_eq!(r.2, 2. + small / 2.);
+    assert_eq!(r.3, r.2);
+    let guard = TapeScope::guard_with_capacity(128);
+    let v = TapeScope::with_active(|t| t.input(1.));
+    let (delta, _, _, total) = try_taylor_pnl_components(
+        &grad.map(|d| TapeVar::from_f64(d.val)),
+        &hess.map(|d| TapeVar::from_f64(d.val)),
+        &[v; 3],
+    )
+    .unwrap();
+    assert_eq!(TapeScope::gradient_from(delta).gradient(v), 1.);
+    assert_eq!(TapeScope::gradient_from(total).gradient(v), 4.);
+    drop(guard);
+}
+
+#[test]
+fn clean_dirty_and_realized_cash_survive_unrelated_large_marks_in_either_order() {
+    let date = d(2025, 1, 6);
+    let base = build_pnl_explain_snapshot(date);
+    let mut target = base.clone();
+    target.fx_spots[0] += 0.125;
+    let mut book = build_pnl_explain_portfolio(date, 1.25);
+    let mut dag = MultiCurvePortfolioDag::new();
+    let engine = PnlExplainEngine::new();
+    for cash in [[1e20, 1., -1e20], [1e20, -1e20, 1.], [1e308, 1e308, -1e308]] {
+        let cfs = BTreeMap::from([(1, cash[0]), (2, cash[1]), (3, cash[2]), (999, 5.)]);
+        let request = PnlExplainRequest::clean(&book, &base, &base).with_realized_cashflows(cfs);
+        let r = engine.explain(&mut dag, &request).unwrap();
+        let wanted = if cash[0] == 1e308 { 1e308 } else { 1. };
+        assert_eq!(r.portfolio.realized_cashflows, wanted);
+        assert_eq!(r.portfolio.full_reval_dirty_pnl, wanted);
+    }
+    let one = engine
+        .explain_clean(&mut dag, &book[2..3], &base, &target)
+        .unwrap()
+        .portfolio;
+    assert!(one.full_reval_clean_pnl > 9.);
+    if let MultiCurveTrade::MultiCurveIrsSwap { notional, .. } = &mut book[0] {
+        *notional = 1e22;
+    }
+    let mut trades = [book[0].clone(), book[2].clone()];
+    for breakdown in [true, false] {
+        trades.reverse();
+        let req = PnlExplainRequest::clean(&trades, &base, &target)
+            .with_aged_base(&base)
+            .with_aged_target(&target)
+            .with_realized_cashflows(BTreeMap::from([(3, 1.)]))
+            .with_trade_breakdown(breakdown);
+        let r = engine.explain(&mut dag, &req).unwrap();
+        assert_eq!(r.portfolio.full_reval_clean_pnl, one.full_reval_clean_pnl);
+        assert_eq!(
+            r.portfolio.full_reval_dirty_pnl,
+            one.full_reval_clean_pnl + 1.
+        );
+        assert_eq!(r.portfolio.time_market_cross_pnl, 0.);
+        assert_eq!(r.trades.len(), if breakdown { 2 } else { 0 });
+        for (row, trade) in r.trades.iter().zip(&trades) {
+            assert_eq!(row.trade_id, trade.id());
+        }
+    }
+}
+
+#[test]
+fn mean_threshold_and_tail_scores_keep_offsetting_risk_lanes() {
+    use ql_ad::Dual2;
+    let m = MarketRiskBacktester::new(0.99, 0.).unwrap();
+    let r = m
+        .backtest_var(
+            &[0., 0., 0.],
+            &[1e20, 1., -1e20],
+            BacktestBenchmarkKind::HistoricalSimulation,
+        )
+        .unwrap();
+    assert_eq!(r.mean_risk_threshold, 1. / 3.);
+    type D = Dual2<2>;
+    let x = D::variable(0., 0);
+    let y = D::variable(1., 1);
+    let pnls = [1e20, 1., -1e20].map(|s| x * y * s - 2.);
+    let ones = [D::one(); 3];
+    let (z1, z2, n) = try_acerbi_szekely_z1_z2(&pnls, &ones, &ones, 0.5, 0.).unwrap();
+    let score = try_fz0_score(&pnls, &ones, &ones, 0.5).unwrap();
+    assert_eq!(n, 3);
+    for (value, derivative) in [(z1.unwrap(), 1. / 3.), (z2, 2. / 3.), (score, -2. / 3.)] {
+        assert_eq!(value.d1[0], derivative);
+        assert_eq!(value.d2[0][1], derivative);
+    }
+}
+
+#[test]
+fn par_solve_and_reconstruction_keep_signed_hedge_residuals() {
+    let j = DMatrix::from_row_slice(3, 3, &[1., 1., 1., 0., 1., 0., 0., 0., 1.]);
+    let converter = |a| {
+        ZeroToParConverter::from_jacobian(a, vec![0.; 3], ParJacobianRegularization::None).unwrap()
+    };
+    let t = converter(j.transpose());
+    let c = converter(j);
+    // Row one sums the three signed shifts. The inverse subtracts the two hedges.
+    for [a, b] in [[1e20, -1.], [-1., 1e20]] {
+        let v = [1e20, a, b];
+        let h = [1e20, -a, -b];
+        assert_eq!(
+            c.convert_zero_shifts_to_par_shifts(&h).unwrap(),
+            [1., -a, -b]
+        );
+        assert_eq!(t.convert_par_to_zero(&h).unwrap(), [1., -a, -b]);
+        assert_eq!(c.convert_par_stress_to_zero_shifts(&v).unwrap(), [1., a, b]);
+        assert_eq!(t.convert_zero_to_par(&v).unwrap(), [1., a, b]);
+    }
+}
+
+#[test]
+fn par_mixed_pillar_and_quote_scales_keep_representable_inverses() {
+    // J = R A C. Multiply by [1,-2,3] before applying the output units.
+    let r = [1e50, 1e-50, 1.];
+    let c = [1e200, 1e-200, 1.];
+    let a = [
+        [1.25, 0.125, 0.125],
+        [0.25, 1.25, 0.125],
+        [0.25, 0.25, 1.25],
+    ];
+    let mut j = DMatrix::from_fn(3, 3, |i, k| r[i] * a[i][k] * c[k]);
+    let cv =
+        ZeroToParConverter::from_jacobian(j.clone(), vec![0.; 3], ParJacobianRegularization::None)
+            .unwrap();
+    let z = cv
+        .convert_par_stress_to_zero_shifts(&[1.375 * r[0], -1.875 * r[1], 3.5])
+        .unwrap();
+    let p = cv
+        .convert_zero_to_par(&[1.5 * c[0], -1.625 * c[1], 3.625])
+        .unwrap();
+    for (i, y) in [1., -2., 3.].into_iter().enumerate() {
+        assert!((z[i] * c[i] - y).abs() < 1e-13, "{z:?}");
+        assert!((p[i] * r[i] - y).abs() < 1e-13, "{p:?}");
+    }
+    for k in 0..3 {
+        j[(1, k)] = j[(0, k)];
+    }
+    assert!(matches!(
+        ZeroToParConverter::from_jacobian(j, vec![0.; 3], ParJacobianRegularization::None),
+        Err(ParSensitivityError::SingularJacobian { .. })
+    ));
+}
+
+#[test]
+fn normal_benchmark_retains_dispersion_beside_a_large_common_offset() {
+    let c = 0.99;
+    let bt = MarketRiskBacktester::new(c, 0.).unwrap();
+    let z = inv_norm_cdf(c);
+    // Equal frequencies at a and a+1 give sample variance n/[4(n−1)].
+    let a = 1e12;
+    let n = 10000;
+    let sd = 0.5 * ((n as f64) / ((n - 1) as f64)).sqrt();
+    let exact = [sd * z - (a + 0.5), sd * norm_pdf(z) / (1. - c) - (a + 0.5)];
+    let mut values = vec![a; n];
+    values[n / 2..].fill(a + 1.);
+    for _ in 0..2 {
+        let (v, e) = bt
+            .benchmark_var_and_es(&values, BacktestBenchmarkKind::ParametricNormal)
+            .unwrap();
+        for (x, y) in [v, e].into_iter().zip(exact) {
+            assert!((x - y).abs() <= y.next_up() - y, "{x} vs {y}");
+        }
+        values.reverse();
+    }
+    let p = f64::from_bits(1);
+    assert_eq!(
+        bt.benchmark_var_and_es(&[p], BacktestBenchmarkKind::ParametricNormal)
+            .unwrap(),
+        (-p, -p)
+    );
 }

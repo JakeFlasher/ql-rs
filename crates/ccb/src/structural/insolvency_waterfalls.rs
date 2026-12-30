@@ -25,111 +25,102 @@ fn allocate_exact_fen(
     demands: &BTreeMap<String, ExactRatio>,
     hard_caps: bool,
 ) -> Result<ExactFenAllocationV15, CbError> {
-    let mut rows = Vec::with_capacity(demands.len());
-    let mut total = ExactRatio::integer(0);
-    for (id, demand) in demands {
-        if id.is_empty() {
-            return Err(invalid("empty claim/actor id in rank allocator"));
-        }
-        let demand = demand.checked()?;
-        if demand.numerator == 0 {
-            rows.push((id.clone(), demand));
-            continue;
-        }
-        total = total.plus(&demand)?;
-        rows.push((id.clone(), demand));
+    if demands.keys().any(String::is_empty) {
+        return Err(invalid("empty claim/actor id in rank allocator"));
     }
-    let available = if hard_caps {
-        budget_fen.min(total.floor()?)
-    } else {
-        budget_fen
-    };
-    let scale = if available == 0 || total.numerator == 0 {
-        ExactRatio::integer(0)
-    } else {
-        ExactRatio::integer(available)
-            .times(&ExactRatio::new(total.denominator, total.numerator)?)?
-    };
-    let mut paid = BTreeMap::new();
-    let mut exact = BTreeMap::new();
-    for (id, demand) in &rows {
-        let entitlement = scale.times(demand)?;
-        paid.insert(
-            id.clone(),
-            if hard_caps {
-                entitlement.floor()?.min(demand.floor()?)
-            } else {
-                entitlement.floor()?
-            },
-        );
-        exact.insert(id.clone(), entitlement);
+    apportion_rank(budget_fen, demands, hard_caps)
+}
+
+type RankAllocation<K> = (BTreeMap<K, Fen>, BTreeMap<K, ExactValueV11>);
+
+pub(super) fn apportion_rank<K: Ord + Clone>(
+    budget: Fen,
+    demands: &BTreeMap<K, ExactRatio>,
+    hard_caps: bool,
+) -> Result<RankAllocation<K>, CbError> {
+    use num_rational::BigRational;
+    use num_traits::ToPrimitive;
+    if demands.values().any(|d| d.denominator == 0) {
+        return Err(invalid("zero rational denominator"));
     }
-    let used = paid
-        .values()
-        .try_fold(0u128, |a, q| a.checked_add(*q).ok_or_else(v11_numeric))?;
-    let mut remainder = available
-        .checked_sub(used)
-        .ok_or_else(|| invalid("rank floor exceeds budget"))?;
-    let mut fractional = rows
-        .iter()
-        .filter_map(|(id, demand)| {
-            let entitlement = exact.get(id)?;
-            if entitlement.numerator % entitlement.denominator == 0 {
-                return None;
-            }
-            Some((
-                id.clone(),
-                entitlement.numerator % entitlement.denominator,
-                entitlement.denominator,
-                demand.clone(),
-            ))
+    // The usual case is a book of whole-fen claims. For rational claims
+    // or an overflowing sum, narrow only each paid quota and its residual.
+    let integer_total = if budget == 0 {
+        Some(0)
+    } else {
+        demands.values().try_fold(0u128, |t, d| {
+            (d.denominator == 1).then_some(())?;
+            t.checked_add(d.numerator)
         })
-        .collect::<Vec<_>>();
-    fractional.sort_by(|a, b| {
-        v11_unsigned_cmp(b.1, b.2, a.1, a.2)
+    };
+    let total = integer_total
+        .is_none()
+        .then(|| demands.values().map(ExactRatio::wide).sum::<BigRational>());
+    let cap = integer_total
+        .or_else(|| total.as_ref()?.to_u128())
+        .unwrap_or(Fen::MAX);
+    let available = if hard_caps { budget.min(cap) } else { budget };
+    let mut rows = Vec::with_capacity(demands.len());
+    let mut remainder = available;
+    for (id, demand) in demands {
+        let (whole, numerator, denominator) = if available == 0 || demand.numerator == 0 {
+            (0, 0, 1)
+        } else if let Some(t) = integer_total
+            && let Some(n) = available.checked_mul(demand.numerator)
+        {
+            (n / t, n % t, t)
+        } else {
+            // This branch has a positive demand, hence a positive rank total.
+            let weighted = demand.wide() * BigRational::from_integer(available.into());
+            let amount = match &total {
+                Some(sum) => weighted / sum,
+                None => weighted / BigRational::from_integer(cap.into()),
+            };
+            let fraction = amount.fract();
+            (
+                amount.to_u128().ok_or_else(v11_numeric)?,
+                fraction.numer().to_u128().ok_or_else(v11_numeric)?,
+                fraction.denom().to_u128().ok_or_else(v11_numeric)?,
+            )
+        };
+        remainder = v11_sub(remainder, whole)?;
+        let can_round = numerator != 0 && (!hard_caps || whole < demand.floor()?);
+        rows.push((
+            id,
+            whole,
+            ExactRatio::new(numerator, denominator)?,
+            can_round,
+        ));
+    }
+    rows.sort_by(|a, b| {
+        v11_ratio_cmp(&b.2, &a.2)
             .expect("validated positive denominators")
-            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.0.cmp(b.0))
     });
-    for (id, _, _, demand) in fractional {
-        if remainder == 0 {
-            break;
-        }
-        let current = *paid.get(&id).ok_or_else(|| invalid("rank row missing"))?;
-        let next = current.checked_add(1).ok_or_else(v11_numeric)?;
-        if !hard_caps || next <= demand.floor()? {
-            paid.insert(id, next);
-            remainder -= 1;
-        }
+    let mut paid = BTreeMap::new();
+    let mut residual = BTreeMap::new();
+    for (id, whole, fraction, can_round) in rows {
+        let up = can_round && remainder != 0;
+        remainder -= u128::from(up);
+        paid.insert(id.clone(), v11_add(whole, up.into())?);
+        // Only the reduced, signed rounding error has to fit in i128.
+        let magnitude = if up {
+            fraction.denominator - fraction.numerator
+        } else {
+            fraction.numerator
+        };
+        residual.insert(
+            id.clone(),
+            ExactValueV11::magnitude(up, magnitude, fraction.denominator)?,
+        );
     }
     // Hard-cap tails remain original debt, not an additional compensation claim.
     if !hard_caps && remainder != 0 {
         return Err(invalid("weight allocation has no positive owner"));
     }
-    let residual = rows
-        .iter()
-        .map(|(id, _)| {
-            let entitlement = exact
-                .get(id)
-                .ok_or_else(|| invalid("rank entitlement missing"))?;
-            let actual = ExactValueV11::from_fen(
-                *paid
-                    .get(id)
-                    .ok_or_else(|| invalid("rank payment missing"))?,
-            )?;
-            Ok((
-                id.clone(),
-                ExactValueV11::new(
-                    i128::try_from(entitlement.numerator).map_err(|_| v11_numeric())?,
-                    entitlement.denominator,
-                )?
-                .checked_sub(&actual)?,
-            ))
-        })
-        .collect::<Result<BTreeMap<_, _>, CbError>>()?;
     Ok((paid, residual))
 }
 
-// Separate legally resolved debtor estates and EB trusts without implicit consolidation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PropertyDomainV11 {
     DebtorEstate(String),
@@ -346,6 +337,7 @@ pub(super) fn reorg_validate(
                     old.creditor != c.creditor
                         || old.debtor_id != c.debtor_id
                         || old.admitted_fen != c.admitted_fen
+                        || old.prior_recovered_fen > c.prior_recovered_fen
                         || old.class != c.class
                         || old.collateral_asset_ids != c.collateral_asset_ids
                         || old.deficiency_to_ordinary != c.deficiency_to_ordinary
@@ -356,6 +348,14 @@ pub(super) fn reorg_validate(
         return Err(invalid(
             "global claim identity cannot change across estate/trust distributions",
         ));
+    }
+    if s.selected_plan_id
+        .iter()
+        .chain(&s.confirmed_plan_id)
+        .any(|id| !cfg.plans.iter().any(|p| &p.plan_id == id))
+        || matches!((&s.selected_plan_id,&s.confirmed_plan_id),(Some(x),Some(y)) if x!=y)
+    {
+        return Err(invalid("unbound reorganization plan version"));
     }
     for c in &s.claims {
         if c.debtor_id != cfg.debtor_id || !s.actor_cash_fen.contains_key(&c.creditor) {
@@ -512,42 +512,33 @@ pub(super) fn reorg_allocate(
     cap: Fen,
     paid: &mut BTreeMap<String, Fen>,
 ) -> Result<Fen, CbPricingError> {
-    let mut demands = ids
+    let index = s
+        .claims
         .iter()
-        .map(|id| {
-            let i = s
-                .claims
-                .iter()
-                .position(|c| &c.claim_id == id)
-                .ok_or_else(|| invalid("unknown ranked claim"))?;
-            Ok((id.clone(), i, reorg_remaining(s, &s.claims[i])?))
-        })
-        .collect::<Result<Vec<_>, CbPricingError>>()?;
-    demands.sort_by(|a, b| a.0.cmp(&b.0));
-    let total = v11_sum(demands.iter().map(|(_, _, q)| *q))?;
-    let cash = s
-        .domain_cash_fen
-        .get(domain)
-        .copied()
-        .unwrap_or(0)
-        .min(cap)
-        .min(total);
-    if cash == 0 {
+        .enumerate()
+        .map(|(i, c)| (c.claim_id.as_str(), i))
+        .collect::<BTreeMap<_, _>>();
+    let mut demands = BTreeMap::new();
+    for id in ids {
+        let i = *index
+            .get(id.as_str())
+            .ok_or_else(|| invalid("unknown ranked claim"))?;
+        let amount = ExactRatio::integer(reorg_remaining(s, &s.claims[i])?);
+        if demands.insert((id, i), amount).is_some() {
+            return Err(invalid("duplicate ranked claim"));
+        }
+    }
+    let budget = s.domain_cash_fen.get(domain).copied().unwrap_or(0).min(cap);
+    if budget == 0 || demands.values().all(|d| d.numerator == 0) {
         return Ok(0);
     }
-    let ratio_demands = demands
-        .iter()
-        .map(|(id, _, q)| (id.clone(), ExactRatio::integer(*q)))
-        .collect::<BTreeMap<_, _>>();
-    let (amounts_by_id, _) = exact_largest_remainder(cash, &ratio_demands)?;
+    let (amounts, _) = apportion_rank(budget, &demands, true)?;
+    let cash = v11_sum(amounts.values().copied())?;
     *s.domain_cash_fen.entry(domain.clone()).or_default() -= cash;
-    for (id, i, _) in demands {
-        let q = *amounts_by_id
-            .get(&id)
-            .ok_or_else(|| invalid("ranked allocation row missing"))?;
+    for ((id, i), q) in amounts {
         s.claims[i].prior_recovered_fen = v11_add(s.claims[i].prior_recovered_fen, q)?;
         reorg_credit(s, &s.claims[i].creditor.clone(), q)?;
-        let p = paid.entry(id).or_default();
+        let p = paid.entry(id.clone()).or_default();
         *p = v11_add(*p, q)?;
     }
     Ok(cash)
@@ -742,6 +733,17 @@ fn reorg_plan_value(
     };
     ExactRatio::integer(d.cash_fen).plus(&equity)
 }
+fn matches_claim(d: Option<&ReorgDistributionV11>, remaining: Fen) -> bool {
+    match d {
+        None => remaining == 0,
+        Some(d) => {
+            d.debt_extinguished_fen == remaining
+                && d.cash_fen <= remaining
+                && (remaining > 0 || d.new_equity_units == 0)
+        }
+    }
+}
+
 pub(super) fn reorg_protections(
     cfg: &ReorgConfigV11,
     s: &ReorgStateV11,
@@ -765,23 +767,18 @@ pub(super) fn reorg_protections(
     let mut treatments = BTreeMap::<ReorgClassV11, ExactRatio>::new();
     for c in &s.claims {
         let remaining = reorg_remaining(s, c)?;
+        let d = p.distributions.iter().find(|d| d.claim_id == c.claim_id);
+        if !matches_claim(d, remaining) {
+            return Ok(false);
+        }
         if remaining == 0 {
             continue;
         }
         let class = reorg_class(s, c);
-        let d = p.distributions.iter().find(|d| d.claim_id == c.claim_id);
         let value = d
             .map(|d| reorg_plan_value(p, d))
             .transpose()?
             .unwrap_or(ExactRatio::integer(0));
-        if d.is_none_or(|d| d.debt_extinguished_fen != remaining) {
-            return Ok(false);
-        }
-        if let Some(d) = d
-            && d.cash_fen > remaining
-        {
-            return Err(invalid("plan over-recovers admitted cash claim"));
-        }
         let rate = value.times(&ExactRatio::new(1, remaining)?)?;
         if cfg
             .same_class_discrimination_authority
@@ -861,6 +858,127 @@ fn expected_voting_classes(cfg: &ReorgConfigV11, s: &ReorgStateV11) -> BTreeSet<
     }
     classes
 }
+type ClassRegister = BTreeMap<(ReorgClassV11, ActorIdV11), Fen>;
+
+fn class_register(
+    cfg: &ReorgConfigV11,
+    s: &ReorgStateV11,
+) -> Result<ClassRegister, CbPricingError> {
+    let mut register = ClassRegister::new();
+    for c in &s.claims {
+        if c.voting_eligible && c.class != ReorgClassV11::NonVotingSocialInsurance {
+            let entry = register
+                .entry((reorg_class(s, c), c.creditor.clone()))
+                .or_default();
+            *entry = v11_add(*entry, reorg_remaining(s, c)?)?;
+        }
+    }
+    for (a, q) in &cfg.old_equity_votes {
+        register.insert((ReorgClassV11::Equity, a.clone()), u128::from(*q));
+    }
+    Ok(register)
+}
+
+// Article 84 counts each legal creditor once per class. Later receipts can
+// lower the live debt without reducing the earlier, frozen vote weight.
+fn validate_votes(cfg: &ReorgConfigV11, s: &ReorgStateV11) -> Result<(), CbPricingError> {
+    let mut ballots = BTreeSet::new();
+    for b in &s.ballots {
+        let key = (
+            b.plan_id.clone(),
+            b.round,
+            b.class.clone(),
+            b.creditor.clone(),
+        );
+        if (b.yes && !b.attends)
+            || s.voting_claims_fen.get(&key).is_none_or(|q| *q == 0)
+            || !ballots.insert(key)
+        {
+            return Err(invalid("unbound or duplicate reorganization ballot"));
+        }
+    }
+    if cfg
+        .initial
+        .voting_claims_fen
+        .iter()
+        .any(|(key, q)| s.voting_claims_fen.get(key) != Some(q))
+    {
+        return Err(invalid("mutated opening ballot register"));
+    }
+    if s.voting_claims_fen.is_empty() {
+        return Ok(());
+    }
+    let mut registers = BTreeMap::<_, ClassRegister>::new();
+    for (key @ (plan, round, class, actor), q) in &s.voting_claims_fen {
+        let version = (plan.clone(), *round);
+        if !matches!(round, 1 | 2)
+            || !cfg.plans.iter().any(|p| &p.plan_id == plan)
+            || cfg.ballot_record_at.get(&version).map_or_else(
+                || !cfg.initial.voting_claims_fen.contains_key(key),
+                |at| s.last_processed.as_ref().is_none_or(|last| last < at),
+            )
+        {
+            return Err(invalid("unbound or premature ballot register"));
+        }
+        registers
+            .entry(version)
+            .or_default()
+            .insert((class.clone(), actor.clone()), *q);
+    }
+    let current = class_register(cfg, s)?;
+    for (version, register) in registers {
+        if !matches!(s.phase, ReorgPhaseV11::Execution)
+            && (s.asset_realized.is_empty()
+                || cfg.ballot_record_at.get(&version) == s.last_processed.as_ref())
+        {
+            if current != register {
+                return Err(invalid("incomplete or altered class register"));
+            }
+            continue;
+        }
+        // V11 records no realization instants. Bound an older register by
+        // today’s unpaid balance and the admitted debt for each creditor.
+        let mut totals = BTreeMap::new();
+        for ((class, actor), q) in &register {
+            if *class == ReorgClassV11::Equity {
+                if current.get(&(class.clone(), actor.clone())) != Some(q) {
+                    return Err(invalid("mutated equity register"));
+                }
+            } else {
+                if !s.claims.iter().any(|c| {
+                    c.voting_eligible
+                        && c.class != ReorgClassV11::NonVotingSocialInsurance
+                        && &c.creditor == actor
+                        && (&c.class == class || &reorg_class(s, c) == class)
+                }) {
+                    return Err(invalid("unknown ballot creditor or class"));
+                }
+                let entry = totals.entry(actor).or_insert(0);
+                *entry = v11_add(*entry, *q)?;
+            }
+        }
+        let mut bounds = BTreeMap::new();
+        for c in &s.claims {
+            if c.voting_eligible && c.class != ReorgClassV11::NonVotingSocialInsurance {
+                let (min, max) = bounds.entry(&c.creditor).or_insert((0, 0));
+                *min = v11_add(*min, reorg_remaining(s, c)?)?;
+                *max = v11_add(*max, c.admitted_fen)?;
+            }
+        }
+        if bounds
+            .iter()
+            .any(|(actor, (min, max))| totals.get(*actor).is_none_or(|q| q < min || q > max))
+            || cfg
+                .old_equity_votes
+                .keys()
+                .any(|a| !register.contains_key(&(ReorgClassV11::Equity, a.clone())))
+        {
+            return Err(invalid("missing or out-of-range ballot weights"));
+        }
+    }
+    Ok(())
+}
+
 fn reorg_enter(
     cfg: &ReorgConfigV11,
     input: &ReorgStateV11,
@@ -868,6 +986,7 @@ fn reorg_enter(
     calendar: &ChinaExchangeCalendar,
 ) -> Result<ReorgStateV11, CbPricingError> {
     reorg_validate(cfg, input)?;
+    validate_votes(cfg, input)?;
     if input.last_processed.as_ref().is_some_and(|t| t >= &node.at)
         || ((node.cash_open || node.securities_open) && !calendar.is_business_day(node.at.date)?)
     {
@@ -917,23 +1036,9 @@ fn reorg_enter(
             return Err(v11_tail("missing frozen class vote record"));
         }
         if at == &node.at && !recorded {
-            for c in &s.claims {
-                if !c.voting_eligible || c.class == ReorgClassV11::NonVotingSocialInsurance {
-                    continue;
-                }
-                let class = reorg_class(&s, c);
-                let amount = reorg_remaining(&s, c)?;
-                let entry = s
-                    .voting_claims_fen
-                    .entry((plan.clone(), *round, class, c.creditor.clone()))
-                    .or_default();
-                *entry = v11_add(*entry, amount)?;
-            }
-            for (a, q) in &cfg.old_equity_votes {
-                s.voting_claims_fen.insert(
-                    (plan.clone(), *round, ReorgClassV11::Equity, a.clone()),
-                    u128::from(*q),
-                );
+            for ((class, actor), amount) in class_register(cfg, &s)? {
+                s.voting_claims_fen
+                    .insert((plan.clone(), *round, class, actor), amount);
             }
         }
     }
@@ -1070,32 +1175,17 @@ fn reorg_equity_surplus(
     if cash == 0 {
         return Ok(());
     }
-    let total = v11_sum(cfg.old_equity_votes.values().map(|q| u128::from(*q)))?;
-    if total == 0 {
+    if cfg.old_equity_votes.values().all(|&votes| votes == 0) {
         return Err(v11_tail("estate surplus lacks a resolved old-equity owner"));
     }
-    let mut paid = cfg
+    let weights = cfg
         .old_equity_votes
         .iter()
-        .map(|(a, q)| {
-            Ok((
-                a.clone(),
-                ExactRatio::new(u128::from(*q), total)?
-                    .times(&ExactRatio::integer(cash))?
-                    .floor()?,
-            ))
-        })
-        .collect::<Result<Vec<_>, CbPricingError>>()?;
-    let mut remainder = v11_sub(cash, v11_sum(paid.iter().map(|(_, q)| *q))?)?;
-    for (a, q) in &mut paid {
-        if remainder > 0 && cfg.old_equity_votes[a] > 0 {
-            *q = v11_add(*q, 1)?;
-            remainder -= 1;
-        }
-        reorg_credit(s, a, *q)?;
-    }
-    if remainder != 0 {
-        return Err(invalid("old-equity cash allocation residual"));
+        .map(|(actor, votes)| (actor.0.clone(), ExactRatio::integer(u128::from(*votes))))
+        .collect();
+    let (amounts, _) = exact_weight_apportionment(cash, &weights)?;
+    for (owner, amount) in amounts {
+        reorg_credit(s, &ActorIdV11(owner), amount)?;
     }
     Ok(())
 }
@@ -1149,12 +1239,8 @@ fn reorg_execute(
         }
         for c in &s.claims {
             let remaining = reorg_remaining(s, c)?;
-            if remaining > 0
-                && p.distributions
-                    .iter()
-                    .find(|d| d.claim_id == c.claim_id)
-                    .is_none_or(|d| d.debt_extinguished_fen != remaining || d.cash_fen > remaining)
-            {
+            let d = p.distributions.iter().find(|d| d.claim_id == c.claim_id);
+            if !matches_claim(d, remaining) {
                 return Err(v11_tail("deferred/unvalued debt in plan"));
             }
         }
@@ -1412,9 +1498,8 @@ fn reorg_terminal(cfg: &ReorgConfigV11, s: &ReorgStateV11) -> Result<V11Values, 
         }
         if units > 0 {
             for (actor, q) in &s.issued_equity_units {
-                let equity = ExactValueV11::from_fen(u128::from(*q))?
-                    .scale(&p.post_plan_equity_value_fen)?
-                    .scale(&ExactRatio::new(1, units)?)?;
+                let equity = ExactValueV11::new(i128::from(*q), units)?
+                    .scale(&p.post_plan_equity_value_fen)?;
                 let cash = values
                     .get(actor)
                     .ok_or_else(|| invalid("unknown equity owner"))?;

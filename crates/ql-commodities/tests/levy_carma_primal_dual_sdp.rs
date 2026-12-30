@@ -879,6 +879,7 @@ fn bess_storage_handles_coarse_grid_dual_bound_and_negative_price_non_concavity(
         coarse_rep.upper_bound
     );
     assert!(coarse_rep.upper_bound >= coarse_rep.lower_bound - 1e-9);
+    assert!((coarse_rep.upper_bound - coarse_rep.lower_bound).abs() < 1e-10);
 
     // 2. Negative electricity prices with eta_c * eta_d < 1 produce non-concave continuation;
     //    propagating non-concavity keeps deterministic Bellman value and rollout zero-gap.
@@ -910,4 +911,329 @@ fn bess_storage_handles_coarse_grid_dual_bound_and_negative_price_non_concavity(
     let mut bad_deg = neg_spec;
     bad_deg.degradation_cost = -0.5;
     assert!(solve_primal_dual_bess_storage(&bad_deg).is_err());
+}
+
+#[test]
+fn battery_actions_use_the_actual_interval_and_preserve_grid_cash() {
+    for (time, capacity) in [(0., 1.), (1e-12, 1.), (1., 1e-14), (1., 1.)] {
+        let s = PrimalDualBessStorageSpec {
+            decision_times: vec![time],
+            prices: vec![50.],
+            initial_soc: capacity * 0.5,
+            min_soc: 0.,
+            max_soc: capacity,
+            max_charge: 0.,
+            max_discharge: capacity,
+            charge_efficiency: 1.,
+            discharge_efficiency: 1.,
+            soc_grid_points: 5,
+            ..Default::default()
+        };
+        let p = solve_primal_dual_bess_storage(&s).unwrap();
+        let movement = capacity * time.min(0.5_f64);
+        assert!((p.value - 50. * movement).abs() <= 1e-13 * movement);
+        assert_eq!(p.lower_bound, p.upper_bound);
+        assert_eq!(p.charge_policy, [0.]);
+        assert_eq!(p.discharge_policy[0] * time, movement);
+        assert_eq!(p.terminal_soc, s.initial_soc - movement);
+    }
+    let s = PrimalDualBessStorageSpec {
+        decision_times: vec![0., 0.],
+        prices: vec![50., 70.],
+        initial_soc: 1.,
+        reserve_capacity: vec![100., 200.],
+        renewable_generation: vec![10.; 2],
+        ..Default::default()
+    };
+    let p = solve_primal_dual_bess_storage(&s).unwrap();
+    assert_eq!(p.value, 3.);
+    assert_eq!(p.terminal_soc, 1.);
+    assert_eq!(p.regimes, [0, 0]);
+    for times in [vec![1.], vec![-1., 1.], vec![1., 2., 3.]] {
+        assert!(matches!(
+            solve_primal_dual_bess_storage(&PrimalDualBessStorageSpec {
+                decision_times: times,
+                ..s.clone()
+            }),
+            Err(LevyCarmaStorageError::InvalidInput(_))
+        ));
+    }
+    assert!(matches!(
+        solve_primal_dual_bess_storage(&PrimalDualBessStorageSpec {
+            soc_grid_points: usize::MAX,
+            ..s
+        }),
+        Err(LevyCarmaStorageError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn stochastic_battery_samples_and_integrates_the_full_jump_count() {
+    // At zero opening time the entire position sells one year later.
+    // The hedge removes path noise, leaving the Poisson generating function.
+    for (lambda, mu) in [(50., 0.01), (750., 0.001)] {
+        let mut s = StochasticBessStorageSpec {
+            decision_times: vec![0., 1.],
+            initial_price: 50.,
+            mean_reversion: 0.,
+            volatility: 0.,
+            jump_intensity: lambda,
+            jump_mean: mu,
+            jump_volatility: 0.,
+            initial_soc: 1.,
+            max_soc: 1.,
+            max_charge: 0.,
+            max_discharge: 1.,
+            charge_efficiency: 1.,
+            discharge_efficiency: 1.,
+            soc_grid_points: 3,
+            training_paths: 16,
+            evaluation_paths: 4,
+            basis_degree: 1,
+            seed: 7,
+            ..Default::default()
+        };
+        let expected = 50. * (lambda * mu.exp_m1()).exp();
+        let p = solve_stochastic_primal_dual_bess_storage(&s).unwrap();
+        assert!((p.lower_bound - expected).abs() < 2e-11);
+        assert!((p.upper_bound - expected).abs() < 2e-11);
+        assert_eq!(p.expected_terminal_soc, 0.);
+        // Without an earlier decision the same payoff is estimated by
+        // simulation. Both antithetic paths share the jump count.
+        s.decision_times = vec![1.];
+        s.evaluation_paths = 1024;
+        let p = solve_stochastic_primal_dual_bess_storage(&s).unwrap();
+        assert!(p.lower_bound_std_err > 0.);
+        assert!((p.value - expected).abs() < 5. * p.lower_bound_std_err);
+    }
+}
+
+#[test]
+fn negative_price_storage_keeps_internal_switches_between_grid_knots() {
+    // At 4 MWh it pays to discharge 0.5 grid MWh for -60 to make room
+    // for a 4 MWh charge for +320. Filling immediately would earn 240.
+    for grid in [2, 3, 7, 48] {
+        let s = PrimalDualBessStorageSpec {
+            decision_times: vec![1., 2.],
+            prices: vec![-120., -80.],
+            initial_soc: 4.,
+            max_soc: 5.,
+            max_charge: 4.,
+            max_discharge: 1.5,
+            charge_efficiency: 0.5,
+            discharge_efficiency: 0.5,
+            soc_grid_points: grid,
+            ..Default::default()
+        };
+        let p = solve_primal_dual_bess_storage(&s).unwrap();
+        assert_eq!(p.value, 260.);
+        assert_eq!(p.charge_policy, [0., 4.]);
+        assert_eq!(p.discharge_policy, [0.5, 0.]);
+        assert_eq!(p.terminal_soc, 5.);
+        assert_eq!(p.duality_gap, 0.);
+    }
+}
+
+#[test]
+fn independent_reserve_cash_does_not_change_storage_dispatch() {
+    let mut s = PrimalDualBessStorageSpec {
+        decision_times: vec![1., 2.],
+        prices: vec![5., 10.],
+        initial_soc: 0.,
+        max_soc: 1.,
+        max_charge: 1.,
+        max_discharge: 1.,
+        charge_efficiency: 1.,
+        discharge_efficiency: 1.,
+        soc_grid_points: 3,
+        ..Default::default()
+    };
+    let p = solve_primal_dual_bess_storage(&s).unwrap();
+    s.reserve_capacity = vec![0., 1e22];
+    let q = solve_primal_dual_bess_storage(&s).unwrap();
+    assert_eq!(q.charge_policy, p.charge_policy);
+    assert_eq!(q.discharge_policy, p.discharge_policy);
+    assert_eq!(q.water_values, p.water_values);
+}
+
+#[test]
+fn terminal_storage_martingale_integrates_the_lognormal_sale() {
+    // No power at the opening decision. At t=1, sell the unit only
+    // above degradation cost. The conditional payoff is a Black call.
+    for sigma in [0.2_f64, 0.6, 4., 8.] {
+        for cost in [0., 36., 50., 80.] {
+            let p = solve_stochastic_primal_dual_bess_storage(&StochasticBessStorageSpec {
+                decision_times: vec![0., 1.],
+                initial_price: 50.,
+                mean_reversion: 0.,
+                volatility: sigma,
+                initial_soc: 1.,
+                max_soc: 1.,
+                max_charge: 0.,
+                max_discharge: 1.,
+                charge_efficiency: 1.,
+                discharge_efficiency: 1.,
+                degradation_cost: cost,
+                soc_grid_points: 3,
+                training_paths: 16,
+                evaluation_paths: 32,
+                basis_degree: 1,
+                seed: 7,
+                ..Default::default()
+            })
+            .unwrap();
+            let f = 50. * (0.5 * sigma * sigma).exp();
+            let expected = ql_vol::black76_price(f, cost, sigma, 1., 1., true);
+            for v in [p.lower_bound, p.upper_bound] {
+                assert!(
+                    (v - expected).abs() < 2e-13 * expected.abs().max(1.),
+                    "{sigma} {cost} {v} vs {expected}"
+                );
+            }
+            assert!(p.lower_bound_std_err < 1e-13 * expected.abs().max(1.));
+        }
+    }
+}
+
+#[test]
+fn storage_rejects_out_of_range_opening_inventory() {
+    for initial in [-1e-14, 1.0001] {
+        let s = PrimalDualBessStorageSpec {
+            decision_times: vec![1.],
+            prices: vec![7.],
+            initial_soc: initial,
+            ..Default::default()
+        };
+        assert!(matches!(
+            solve_primal_dual_bess_storage(&s),
+            Err(LevyCarmaStorageError::InvalidInput(_))
+        ));
+        let t = StochasticBessStorageSpec {
+            initial_soc: initial,
+            max_soc: 1.,
+            ..Default::default()
+        };
+        assert!(matches!(
+            solve_stochastic_primal_dual_bess_storage(&t),
+            Err(LevyCarmaStorageError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+fn storage_penalty_majorizes_the_forward_policy_across_inventory_cells() {
+    // One training seed and both bounds evaluated on the same antithetic paths.
+    let s = StochasticBessStorageSpec {
+        decision_times: vec![
+            0.0178632, 0.031834, 0.0334194, 0.0351058, 0.0531828, 0.0700896, 0.0721768,
+        ],
+        initial_price: 188.464,
+        mean_reversion: 1.25277,
+        long_run_log_price: 4.648852087074232,
+        volatility: 0.96899,
+        initial_soc: 0.1369,
+        max_soc: 1.,
+        max_charge: 4.7911,
+        max_discharge: 1.8801,
+        charge_efficiency: 0.73972,
+        discharge_efficiency: 0.884005,
+        degradation_cost: 76.614,
+        discount_rate: 0.25,
+        soc_grid_points: 8,
+        training_paths: 8,
+        evaluation_paths: 10,
+        basis_degree: 2,
+        seed: 9623,
+        ..Default::default()
+    };
+    let p = solve_stochastic_primal_dual_bess_storage(&s).unwrap();
+    assert!(p.upper_bound >= p.lower_bound, "{p:?}");
+}
+
+#[test]
+fn storage_power_and_terminal_risk_survive_sub_ulp_movements() {
+    use ql_ad::Dual2 as J;
+    let c = J::<1>::from_value;
+    for dt in [1e-12_f64, 1e-20, 1e-180] {
+        for side in [-1., 1.] {
+            let s = PrimalDualBessStorageSpec {
+                decision_times: vec![dt],
+                prices: vec![side / dt],
+                initial_soc: 0.5,
+                charge_efficiency: 1.,
+                discharge_efficiency: 1.,
+                ..Default::default()
+            };
+            let p = solve_primal_dual_bess_storage(&s).unwrap();
+            assert!((p.value - 1.).abs() < 1e-14);
+            assert!((p.charge_policy[0] + p.discharge_policy[0] - 1.).abs() < 1e-14);
+        }
+        let s = StochasticBessStorageSpec {
+            decision_times: vec![c(0.), c(1.)],
+            initial_price: c(50.),
+            mean_reversion: c(0.),
+            volatility: J::variable(dt, 0),
+            initial_soc: c(1.),
+            max_soc: c(1.),
+            max_charge: c(0.),
+            max_discharge: c(1.),
+            charge_efficiency: c(1.),
+            discharge_efficiency: c(1.),
+            degradation_cost: c(50.),
+            soc_grid_points: 2,
+            training_paths: 2,
+            evaluation_paths: 2,
+            ..Default::default()
+        };
+        let p = solve_stochastic_primal_dual_bess_storage(&s).unwrap();
+        let vega = 50. / std::f64::consts::TAU.sqrt();
+        assert!((p.value.val / dt - vega).abs() < 1e-10, "{p:?}");
+        assert!((p.value.d1[0] - vega).abs() < 1e-10, "{p:?}");
+        assert!((p.value.d2[0][0] - 25.).abs() < 1e-9, "{p:?}");
+    }
+}
+
+#[test]
+fn opening_water_value_uses_the_same_stencil_in_the_deterministic_limit() {
+    for sigma in [0., 1e-14] {
+        let p = solve_stochastic_primal_dual_bess_storage(&StochasticBessStorageSpec {
+            decision_times: vec![0., 1.],
+            initial_price: 50.,
+            mean_reversion: 0.,
+            volatility: sigma,
+            max_charge: 0.,
+            max_discharge: 2.,
+            initial_soc: 0.4,
+            max_soc: 1.,
+            discharge_efficiency: 0.75,
+            soc_grid_points: 2,
+            training_paths: 2,
+            evaluation_paths: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!((p.water_value_at_initial_soc - 37.5).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn storage_checks_combined_shapes_and_workspace_before_allocating() {
+    let extra = PrimalDualBessStorageSpec {
+        decision_times: vec![1.],
+        prices: vec![1.],
+        reserve_capacity: vec![0., 1.],
+        ..Default::default()
+    };
+    assert!(matches!(
+        solve_primal_dual_bess_storage(&extra),
+        Err(LevyCarmaStorageError::InvalidInput(_))
+    ));
+    let excessive = StochasticBessStorageSpec::<f64> {
+        evaluation_paths: usize::MAX,
+        ..Default::default()
+    };
+    assert!(matches!(
+        solve_stochastic_primal_dual_bess_storage(&excessive),
+        Err(LevyCarmaStorageError::InvalidInput(_))
+    ));
 }

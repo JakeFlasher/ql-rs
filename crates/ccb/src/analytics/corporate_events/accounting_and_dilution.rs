@@ -1,9 +1,19 @@
 //! Compound-instrument accounting bifurcation (CAS 22/37), FVTPL volatility, deferred tax, corporate tax shields, SOE NAV impairment unlocks, and EPS/ROE dilution analytics.
 
-use crate::analytics::common::all_finite;
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use super::{cash_products, decimal_product, price_difference};
+use crate::analytics::CbAnalyticsContext;
+use crate::analytics::common::{all_finite, solve_yield, validated_bridge};
 use ql_curves::YieldTermStructure;
 use serde::{Deserialize, Serialize};
+
+// The outstanding-time weight multiplies both extra earnings and new shares.
+// Compare annual amounts before weighting so an EPS tie stays anti-dilutive.
+fn conversion_eps(income: f64, shares: f64, extra_income: f64, par: f64, price: f64) -> (f64, f64) {
+    let per_share_numerator = decimal_product(extra_income, price);
+    let margin = cash_products([[extra_income, price, shares], [-income, par, 1.0]]);
+    let relative_change = margin / (income * (shares * price + par));
+    (per_share_numerator / par, relative_change)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CbCapexProjectRoeDilutionSpec {
@@ -27,8 +37,7 @@ impl CbCapexProjectRoeDilutionSpec {
     /// 50% conversion, 60% utilization, 12% project ROIC, 4% accounting interest
     /// and 25% tax. These are scenario defaults, not observed issuer financials.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let cb_issue_par_million_cny = ctx.contract.state.outstanding_principal;
         let pre_issue_book_equity_million_cny = 2.0 * cb_issue_par_million_cny;
         let spec = Self {
@@ -113,9 +122,12 @@ pub fn evaluate_cb_capex_project_eps_and_roe_dilution(
     let unconverted_par_million_cny =
         spec.cb_issue_par_million_cny * (1.0 - spec.converted_par_fraction);
     let converted_new_shares_million = converted_par_million_cny / spec.active_conversion_price;
-    let full_conversion_reset_extra_shares_million = (spec.cb_issue_par_million_cny
-        / spec.active_conversion_price)
-        - (spec.cb_issue_par_million_cny / spec.initial_conversion_price);
+    let full_conversion_reset_extra_shares_million =
+        (ql_ad::ScaledJetCoeff::from_f64(spec.cb_issue_par_million_cny)
+            * (spec.initial_conversion_price - spec.active_conversion_price)
+            / spec.active_conversion_price
+            / spec.initial_conversion_price)
+            .to_f64();
     let post_conversion_total_shares_million =
         spec.pre_issue_shares_million + converted_new_shares_million;
     let incremental_project_after_tax_profit_million_cny = spec.cb_issue_par_million_cny
@@ -248,14 +260,18 @@ pub fn evaluate_cb_fundraising_project_roic_and_eps_dilution_breakeven(
     let post_conversion_fully_diluted_eps_yuan = (spec.baseline_annual_net_profit_million_yuan
         + spec.projected_project_annual_net_profit_million_yuan)
         / post_conversion_total_shares_million;
-    let eps_accretion_or_dilution_ratio =
-        (post_conversion_fully_diluted_eps_yuan - baseline_eps_yuan) / baseline_eps_yuan;
+    let (_, eps_accretion_or_dilution_ratio) = conversion_eps(
+        spec.baseline_annual_net_profit_million_yuan,
+        spec.baseline_total_shares_million,
+        spec.projected_project_annual_net_profit_million_yuan,
+        spec.cb_issuance_proceeds_million_yuan,
+        spec.conversion_price_rmb,
+    );
     let projected_project_roic_rate = spec.projected_project_annual_net_profit_million_yuan
         / spec.cb_issuance_proceeds_million_yuan;
     let breakeven_project_roic_for_non_dilutive_conversion_rate =
         baseline_eps_yuan / spec.conversion_price_rmb;
-    let is_full_conversion_eps_accretive =
-        post_conversion_fully_diluted_eps_yuan >= baseline_eps_yuan;
+    let is_full_conversion_eps_accretive = eps_accretion_or_dilution_ratio >= 0.0;
     let report = CbFundraisingProjectEpsDilutionReport {
         baseline_eps_yuan,
         conversion_new_shares_million,
@@ -311,6 +327,9 @@ pub struct CbCompoundInstrumentAccountingBifurcationReport {
     pub conversion_at_year_one_capital_reserve_accretion_yuan: f64,
 }
 
+/// Six annual payments with the final coupon included in redemption. The
+/// comparable yield values the gross debt. The effective rate discounts the
+/// same payments to debt net of allocated issuance fees (CAS 22 and 37).
 pub fn evaluate_cb_compound_instrument_accounting_bifurcation_and_amortization(
     spec: &CbCompoundInstrumentAccountingBifurcationSpec,
 ) -> Result<CbCompoundInstrumentAccountingBifurcationReport, crate::errors::CcbError> {
@@ -341,24 +360,33 @@ pub fn evaluate_cb_compound_instrument_accounting_bifurcation_and_amortization(
         ));
     }
 
-    let net_issue_proceeds_yuan =
-        spec.par_value_yuan * (1.0 - spec.underwriting_and_issuance_fee_rate);
+    let net_share = 1.0 - spec.underwriting_and_issuance_fee_rate;
+    let net_issue_proceeds_yuan = spec.par_value_yuan * net_share;
     let r = spec.comparable_straight_bond_discount_rate_annual;
-    let gross_liability_present_value_yuan = (1..=5)
-        .map(|t| spec.step_up_annual_coupons_yuan[t - 1] / (1.0 + r).powi(t as i32))
-        .sum::<f64>()
-        + spec.maturity_redemption_price_incl_final_coupon_yuan / (1.0 + r).powi(6);
+    let mut payments = spec.step_up_annual_coupons_yuan;
+    payments[5] = spec.maturity_redemption_price_incl_final_coupon_yuan;
+    let flows: [_; 6] = std::array::from_fn(|i| ((i + 1) as f64, payments[i]));
+    let gross_liability_present_value_yuan = flows
+        .iter()
+        .map(|&(time, cash)| cash / (1.0 + r).powi(time as i32))
+        .sum::<f64>();
     if gross_liability_present_value_yuan >= spec.par_value_yuan {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "CB compound instrument liability PV must be below par".into(),
         ));
     }
 
-    let initial_allocated_liability_component_yuan =
-        gross_liability_present_value_yuan * (1.0 - spec.underwriting_and_issuance_fee_rate);
+    let initial_allocated_liability_component_yuan = gross_liability_present_value_yuan * net_share;
     let initial_allocated_other_equity_instrument_yuan =
         (net_issue_proceeds_yuan - initial_allocated_liability_component_yuan).max(0.0);
-    let first_year_effective_interest_expense_yuan = initial_allocated_liability_component_yuan * r;
+    let effective_rate = if net_share == 1. {
+        r
+    } else {
+        solve_yield(initial_allocated_liability_component_yuan, &flows)
+            .ok_or_else(|| crate::errors::CcbError::Solver("CB net liability yield".into()))?
+    };
+    let first_year_effective_interest_expense_yuan =
+        initial_allocated_liability_component_yuan * effective_rate;
     let first_year_non_cash_amortization_drag_yuan =
         (first_year_effective_interest_expense_yuan - spec.step_up_annual_coupons_yuan[0]).max(0.0);
     let year_one_ending_carrying_liability_yuan = initial_allocated_liability_component_yuan
@@ -422,8 +450,7 @@ pub struct CbIfConvertedDilutedEpsAccountingReport {
 
 impl CbIfConvertedDilutedEpsAccountingSpec {
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let outstanding_cb_par_billion_yuan =
             (ctx.contract.state.outstanding_principal / 1_000.0).clamp(0.08, 50.0);
         let spec = Self {
@@ -473,18 +500,27 @@ pub fn evaluate_cb_if_converted_diluted_eps_and_antidilution_test(
 
     let basic_eps_yuan = spec.net_profit_attributable_to_common_billion_yuan
         / spec.weighted_average_common_shares_billion;
-    let after_tax_interest_saved_billion_yuan = spec.cb_effective_interest_expense_billion_yuan
-        * (1.0 - spec.corporate_income_tax_rate)
-        * spec.period_outstanding_time_weight;
-    let incremental_if_converted_shares_billion = (spec.outstanding_cb_par_billion_yuan
-        / spec.conversion_price_yuan)
-        * spec.period_outstanding_time_weight;
-    let incremental_cb_eps_yuan =
-        after_tax_interest_saved_billion_yuan / incremental_if_converted_shares_billion;
+    let annual_addback = decimal_product(
+        spec.cb_effective_interest_expense_billion_yuan,
+        price_difference(1.0, spec.corporate_income_tax_rate),
+    );
+    let after_tax_interest_saved_billion_yuan =
+        decimal_product(annual_addback, spec.period_outstanding_time_weight);
+    let incremental_if_converted_shares_billion = decimal_product(
+        spec.outstanding_cb_par_billion_yuan,
+        spec.period_outstanding_time_weight,
+    ) / spec.conversion_price_yuan;
+    let (incremental_cb_eps_yuan, change) = conversion_eps(
+        spec.net_profit_attributable_to_common_billion_yuan,
+        spec.weighted_average_common_shares_billion,
+        annual_addback,
+        spec.outstanding_cb_par_billion_yuan,
+        spec.conversion_price_yuan,
+    );
     let raw_if_converted_eps_yuan = (spec.net_profit_attributable_to_common_billion_yuan
         + after_tax_interest_saved_billion_yuan)
         / (spec.weighted_average_common_shares_billion + incremental_if_converted_shares_billion);
-    let is_cb_dilutive = incremental_cb_eps_yuan < basic_eps_yuan;
+    let is_cb_dilutive = change < 0.0;
     let reported_diluted_eps_yuan = if is_cb_dilutive {
         raw_if_converted_eps_yuan
     } else {
@@ -538,8 +574,7 @@ impl CbConversionDeleveragingImpactSpec {
     /// earnings and tax inputs are illustrative issuer-wide defaults; the
     /// contract's per-unit principal is not an aggregate liability balance.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             total_assets_billion_yuan: 100.0,
             total_liabilities_billion_yuan: 60.0,
@@ -692,8 +727,7 @@ impl CbCorporateTaxShieldAndCapitalReserveSpec {
         converted_par_fraction: f64,
         maturity_redemption_price_per_100: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         // Reject an invalid lower bound before calling the panicking clamp API.
         if !(50.0..=100.0).contains(&initial_liability_component_per_100) {
             return Err(crate::errors::CcbError::InvalidMarketData(
@@ -859,8 +893,7 @@ impl CbSoeNavFloorAndImpairmentResetUnlockSpec {
         goodwill_and_asset_impairment_writeoff_billion_yuan: f64,
         sasac_minimum_pb_safety_multiplier: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let candidate = Self {
             current_conversion_price_yuan: ctx
                 .contract
@@ -999,8 +1032,7 @@ impl CbCas37FixedForFixedTestSpec {
         underlying_stock_return_pct: f64,
         issuer_operating_net_profit_million_yuan: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             outstanding_cb_par_million_yuan,
             has_variable_share_or_fx_derivative_clause,
@@ -1146,8 +1178,7 @@ impl CbDilutedEpsAndRoeThresholdSpec {
         cb_effective_interest_rate_annual: f64,
         corporate_income_tax_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let current_conversion_price_yuan = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date);
@@ -1217,14 +1248,23 @@ pub fn evaluate_cb_if_converted_diluted_eps_and_roe_threshold(
 
     let basic_eps_yuan = spec.net_profit_attributable_to_common_million_yuan
         / spec.weighted_average_common_shares_million;
-    let after_tax_cb_interest_addback_million_yuan = spec.cb_liability_carrying_amount_million_yuan
-        * spec.cb_effective_interest_rate_annual
-        * (1.0 - spec.corporate_income_tax_rate);
+    let after_tax_cb_interest_addback_million_yuan = decimal_product(
+        decimal_product(
+            spec.cb_liability_carrying_amount_million_yuan,
+            spec.cb_effective_interest_rate_annual,
+        ),
+        price_difference(1.0, spec.corporate_income_tax_rate),
+    );
     let potential_converted_shares_million =
         spec.outstanding_cb_par_million_yuan / spec.current_conversion_price_yuan;
-    let incremental_cb_eps_yuan =
-        after_tax_cb_interest_addback_million_yuan / potential_converted_shares_million;
-    let is_cb_anti_dilutive_under_cas34 = incremental_cb_eps_yuan >= basic_eps_yuan;
+    let (incremental_cb_eps_yuan, change) = conversion_eps(
+        spec.net_profit_attributable_to_common_million_yuan,
+        spec.weighted_average_common_shares_million,
+        after_tax_cb_interest_addback_million_yuan,
+        spec.outstanding_cb_par_million_yuan,
+        spec.current_conversion_price_yuan,
+    );
+    let is_cb_anti_dilutive_under_cas34 = change >= 0.0;
     let if_converted_eps = (spec.net_profit_attributable_to_common_million_yuan
         + after_tax_cb_interest_addback_million_yuan)
         / (spec.weighted_average_common_shares_million + potential_converted_shares_million);
@@ -1306,8 +1346,7 @@ impl CbCas22And37BifurcationFvtplDesignationAndDeferredTaxMismatchSpec {
         pre_cb_operating_net_profit_million_yuan: f64,
         pre_cb_book_equity_million_yuan: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let spec = Self {
             issue_par_million_yuan: ctx
                 .contract

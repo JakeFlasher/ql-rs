@@ -8,7 +8,7 @@ use crate::{
 use ql_ad::Real;
 use ql_curves::{
     CashflowDiscount, FixedCouponPeriod, RateIndex, SwapPayment, SwapValuationDates,
-    YieldTermStructure,
+    YieldTermStructure, curve_time, discount_growth,
 };
 use ql_instruments::{
     DatedIborSwap, DatedIborSwapTerms, IborCoupon, IborCouponConvention, IndexMarket, SwapType,
@@ -99,6 +99,7 @@ impl<T: Real> TenorIborLegCashFlows<T> {
             float_weights.push(T::from_f64(n0));
 
             let mut prev_pay_date = start_bond_date;
+            let mut dq = disc.at(start_bond_date)?;
             for c in coupons {
                 let pay_date = if let Some(exp_pay) = expected_payment {
                     let expected_pay = exp_pay.pay(c.accrual_end())?;
@@ -117,24 +118,19 @@ impl<T: Real> TenorIborLegCashFlows<T> {
                 if !delta_i.is_finite() || delta_i <= 0. {
                     return Err(TenorVolError::InvalidAccrual);
                 }
-                let fwd = c.value(market, 1., T::one(), T::zero())?.rate;
-                let gross = T::one() + fwd * delta_i;
-                if !gross.all_lanes_finite() || gross.val() <= 0. {
+                let interest = c.value(market, 1., T::one(), T::zero())?.amount;
+                if 1. + interest.val() <= 0. || prev_pay_date > pay_date {
                     return Err(TenorVolError::InvalidAccrual);
                 }
-                if prev_pay_date > pay_date {
-                    return Err(TenorVolError::InvalidAccrual);
-                }
-                let (q_i, p_i) = (prev_pay_date, pay_date);
-                let dq = disc.at(q_i)?;
-                let dp = disc.at(p_i)?;
+                let dp = disc.at(pay_date)?;
+                let a = curve_time(discount_clock, dref, prev_pay_date);
+                let b = curve_time(discount_clock, dref, pay_date);
+                let basis = interest - discount_growth(discount, a, dq, b, dp);
                 let (pay_d, basis_cash) = match spread_mode {
-                    TenorBasisSpreadMode::Continuous => (q_i, (gross * (dp / dq) - T::one()) * n0),
-                    TenorBasisSpreadMode::SimpleAdditive => {
-                        let disc_fwd_accrual = dq / dp - T::one();
-                        (p_i, (fwd * delta_i - disc_fwd_accrual) * n0)
-                    }
+                    TenorBasisSpreadMode::Continuous => (prev_pay_date, basis * (dp / dq) * n0),
+                    TenorBasisSpreadMode::SimpleAdditive => (pay_date, basis * n0),
                 };
+                dq = dp;
                 if !basis_cash.all_lanes_finite() {
                     return Err(TenorVolError::InvalidAccrual);
                 }
@@ -231,8 +227,26 @@ impl<T: Real> TenorIborLegCashFlows<T> {
             let dref = discount.reference_date();
             let disc = CashflowDiscount::new(discount, discount_clock, dref)?;
             let mut pv = T::zero();
-            for (&d, &w) in self.float_dates.iter().zip(&self.float_weights) {
-                pv += w * disc.at(d)?;
+            let dates = &self.float_dates;
+            let w = &self.float_weights;
+            let last = dates.len() - 1;
+            let mut range = 0..dates.len();
+            // Discount the two opposing principals together. Adding a
+            // sub-ulp basis amount to principal first would lose it.
+            if last > 0 && w[0].val() == -w[last].val() {
+                let (d0, d1) = (disc.at(dates[0])?, disc.at(dates[last])?);
+                let change = if (d0.val() - d1.val()).abs() <= f64::EPSILON.sqrt() * d1.val() {
+                    let a = curve_time(discount_clock, dref, dates[0]);
+                    let b = curve_time(discount_clock, dref, dates[last]);
+                    d1 * discount_growth(discount, a, d0, b, d1)
+                } else {
+                    d0 - d1
+                };
+                pv = w[0] * change + (w[0] + w[last]) * d1;
+                range = 1..last;
+            }
+            for i in range {
+                pv += w[i] * disc.at(dates[i])?;
             }
             if !pv.all_lanes_finite() {
                 return Err(TenorVolError::InvalidAccrual);
@@ -268,11 +282,14 @@ impl<T: Real> TenorSwapCashFlows<T> {
             .map(|(&tau, &t)| tau * (h_fix - t))
             .sum();
 
+        let last = self.ibor.float_weights.len() - 1;
         let mut w0 = T::zero();
-        let mut w1 = T::zero();
-        for (&w, &t) in self.ibor.float_weights.iter().zip(&self.ibor.float_times) {
+        let mut w1 =
+            self.ibor.float_weights[0] * (self.ibor.float_times[last] - self.ibor.float_times[0]);
+        for i in 1..last {
+            let w = self.ibor.float_weights[i];
             w0 += w;
-            w1 += w * (h_fix - t);
+            w1 += w * (h_fix - self.ibor.float_times[i]);
         }
         let den = w0 * a1 - w1 * a0;
         if !den.all_lanes_finite() || den.val().abs() <= 1e-15 {
@@ -628,7 +645,12 @@ impl TenorSwaptionTransport {
         let base_cal = self.base_index.fixing_calendar();
         let adj_ex = base_cal.try_adjust(exercise, BusinessDayConvention::Following)?;
         let effective_date = self.base_index.value_date(adj_ex)?;
-        let maturity_date = effective_date.add_months(months, false);
+        let maturity_date = base_cal.try_advance(
+            effective_date,
+            Period::Months(months),
+            BusinessDayConvention::Unadjusted,
+            false,
+        )?;
         self.section_for_dates(
             exercise,
             effective_date,
@@ -657,237 +679,16 @@ impl TenorSwaptionTransport {
         discount: &D,
         discount_clock: &DayCounter,
     ) -> Result<TenorSwaptionSection<T>, TenorVolError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            let dref = discount.reference_date();
-            if exercise <= base_market.as_of
-                || exercise <= target_market.as_of
-                || exercise <= self.vol_reference
-            {
-                return Err(TenorVolError::NonFutureFixing(exercise));
-            }
-            if exercise < dref || effective_date < exercise {
-                return Err(TenorVolError::SeasonedSwap);
-            }
-            if maturity_date <= effective_date {
-                return Err(TenorVolError::InvalidIndex);
-            }
-            let expiry_time =
-                self.vol_clock
-                    .year_fraction(self.vol_reference, exercise, None, None);
-            if !expiry_time.is_finite() || expiry_time <= 0. {
-                return Err(TenorVolError::NonFutureFixing(exercise));
-            }
-            let swap_length = rounded_swap_length(effective_date, maturity_date)?.max(1. / 12.);
-
-            let base_cal = Arc::new(self.base_index.fixing_calendar().clone());
-            let targ_cal = Arc::new(self.target_index.fixing_calendar().clone());
-
-            let mk_sched = |tenor: Period,
-                            cal: Arc<ql_time::BitsetCalendar>,
-                            bdc: BusinessDayConvention,
-                            eom: bool| {
-                ScheduleBuilder::new(effective_date, maturity_date, tenor, cal)
-                    .convention(bdc)
-                    .termination_convention(BusinessDayConvention::Unadjusted)
-                    .rule(DateGenerationRule::Backward)
-                    .end_of_month(eom)
-                    .try_build()
-            };
-
-            let base_fixed_sched = mk_sched(
-                self.base_fixed_tenor,
-                base_cal.clone(),
-                BusinessDayConvention::ModifiedFollowing,
-                false,
-            )?;
-            let final_fixed_sched = mk_sched(
-                self.target_fixed_tenor,
-                targ_cal.clone(),
-                BusinessDayConvention::ModifiedFollowing,
-                false,
-            )?;
-            let base_float_sched = mk_sched(
-                self.base_index.tenor(),
-                base_cal.clone(),
-                self.base_index.business_day_convention(),
-                self.base_index.end_of_month(),
-            )?;
-            let targ_float_sched = mk_sched(
-                self.target_index.tenor(),
-                targ_cal.clone(),
-                self.target_index.business_day_convention(),
-                self.target_index.end_of_month(),
-            )?;
-
-            let base_pay_cal = self
-                .payment_calendar
-                .clone()
-                .unwrap_or_else(|| base_cal.clone());
-            let targ_pay_cal = self
-                .payment_calendar
-                .clone()
-                .unwrap_or_else(|| targ_cal.clone());
-            let base_float_conv = self
-                .float_payment_convention
-                .unwrap_or_else(|| self.base_index.business_day_convention());
-            let targ_float_conv = self
-                .float_payment_convention
-                .unwrap_or_else(|| self.target_index.business_day_convention());
-            let pay_base_fixed = SwapPayment {
-                calendar: &base_pay_cal,
-                convention: self.fixed_payment_convention,
-                lag_business_days: self.fixed_payment_lag_business_days,
-            };
-            let pay_base_float = SwapPayment {
-                calendar: &base_pay_cal,
-                convention: base_float_conv,
-                lag_business_days: self.payment_lag_business_days,
-            };
-            let pay_targ_fixed = SwapPayment {
-                calendar: &targ_pay_cal,
-                convention: self.fixed_payment_convention,
-                lag_business_days: self.fixed_payment_lag_business_days,
-            };
-            let pay_targ_float = SwapPayment {
-                calendar: &targ_pay_cal,
-                convention: targ_float_conv,
-                lag_business_days: self.payment_lag_business_days,
-            };
-
-            let base_swap = DatedIborSwap::from_schedules(
-                &base_fixed_sched,
-                &base_float_sched,
-                DatedIborSwapTerms {
-                    side: SwapType::Payer,
-                    notional: 1.,
-                    index: self.base_index.clone(),
-                    fixed_tenor: self.base_fixed_tenor,
-                    float_tenor: self.base_index.tenor(),
-                    fixed_clock: self.base_fixed_dc.clone(),
-                    float_clock: self.base_index.day_counter().clone(),
-                    fixed_payment: pay_base_fixed,
-                    float_payment: pay_base_float,
-                    coupon_convention: IborCouponConvention::default(),
-                },
-            )?;
-            let targ_swap = DatedIborSwap::from_schedules(
-                &base_fixed_sched,
-                &targ_float_sched,
-                DatedIborSwapTerms {
-                    side: SwapType::Payer,
-                    notional: 1.,
-                    index: self.target_index.clone(),
-                    fixed_tenor: self.base_fixed_tenor,
-                    float_tenor: self.target_index.tenor(),
-                    fixed_clock: self.base_fixed_dc.clone(),
-                    float_clock: self.target_index.day_counter().clone(),
-                    fixed_payment: pay_base_fixed,
-                    float_payment: pay_targ_float,
-                    coupon_convention: IborCouponConvention::default(),
-                },
-            )?;
-            let final_swap = DatedIborSwap::from_schedules(
-                &final_fixed_sched,
-                &targ_float_sched,
-                DatedIborSwapTerms {
-                    side: SwapType::Payer,
-                    notional: 1.,
-                    index: self.target_index.clone(),
-                    fixed_tenor: self.target_fixed_tenor,
-                    float_tenor: self.target_index.tenor(),
-                    fixed_clock: self.target_fixed_dc.clone(),
-                    float_clock: self.target_index.day_counter().clone(),
-                    fixed_payment: pay_targ_fixed,
-                    float_payment: pay_targ_float,
-                    coupon_convention: IborCouponConvention::default(),
-                },
-            )?;
-
-            let val_dates = SwapValuationDates {
-                settlement: dref.max(base_market.as_of).max(target_market.as_of),
-                npv_date: dref,
-                include_settlement_payments: false,
-            };
-            let bv = base_swap.price(
-                base_market,
-                discount,
-                discount_clock,
-                val_dates,
-                T::zero(),
-                T::one(),
-                T::zero(),
-            )?;
-            let tv = targ_swap.price(
-                target_market,
-                discount,
-                discount_clock,
-                val_dates,
-                T::zero(),
-                T::one(),
-                T::zero(),
-            )?;
-            let fv = final_swap.price(
-                target_market,
-                discount,
-                discount_clock,
-                val_dates,
-                T::zero(),
-                T::one(),
-                T::zero(),
-            )?;
-
-            let s_b = bv.fair_fixed_rate.ok_or(TenorVolError::InvalidAnnuity)?;
-            let s_t = tv.fair_fixed_rate.ok_or(TenorVolError::InvalidAnnuity)?;
-            let s_f = fv.fair_fixed_rate.ok_or(TenorVolError::InvalidAnnuity)?;
-            if !bv.fixed_annuity.all_lanes_finite()
-                || bv.fixed_annuity.val() <= 0.
-                || !fv.fixed_annuity.all_lanes_finite()
-                || fv.fixed_annuity.val() <= 0.
-            {
-                return Err(TenorVolError::InvalidAnnuity);
-            }
-            let c = tv.fixed_annuity / fv.fixed_annuity;
-            if !c.all_lanes_finite() || c.val() <= 0. {
-                return Err(TenorVolError::InvalidAnnuity);
-            }
-
-            let cfs_base = TenorSwapCashFlows::from_swap(
-                &base_swap,
-                pay_base_float,
-                base_market,
-                discount,
-                discount_clock,
-                self.spread_mode,
-            )?;
-            let cfs_targ = TenorSwapCashFlows::from_swap(
-                &targ_swap,
-                pay_targ_float,
-                target_market,
-                discount,
-                discount_clock,
-                self.spread_mode,
-            )?;
-
-            let (u, v, lambda, slope) = cfs_base.tsr_coefficients(&cfs_targ.ibor)?;
-
-            Ok(TenorSwaptionSection {
-                exercise,
-                effective_date,
-                maturity_date,
-                expiry_time,
-                swap_length,
-                swap_rate_base: s_b,
-                swap_rate_target: s_t,
-                swap_rate_final: s_f,
-                base_fixed_annuity: bv.fixed_annuity,
-                final_fixed_annuity: fv.fixed_annuity,
-                u,
-                v,
-                lambda,
-                slope,
-                annuity_scaling: c,
-            })
-        })
+        self.resolve_section(
+            exercise,
+            effective_date,
+            maturity_date,
+            None,
+            base_market,
+            target_market,
+            discount,
+            discount_clock,
+        )
     }
 
     /// Validate a contractual `DatedIborSwap` (rejecting seasoned, amortizing, or
@@ -907,21 +708,110 @@ impl TenorSwaptionTransport {
         discount: &D,
         discount_clock: &DayCounter,
     ) -> Result<TenorSwaptionSection<T>, TenorVolError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            let flt = target_swap.floating_leg();
-            let first = flt.first().ok_or(TenorVolError::InvalidIndex)?;
-            let last = flt.last().ok_or(TenorVolError::InvalidIndex)?;
-            if *first.index() != *self.target_index {
-                return Err(TenorVolError::InvalidIndex);
-            }
-            if !target_swap.notional().is_finite() || target_swap.notional() <= 0. {
-                return Err(TenorVolError::AmortizingNotional);
-            }
+        let flt = target_swap.floating_leg();
+        let first = flt.first().ok_or(TenorVolError::InvalidIndex)?;
+        let last = flt.last().ok_or(TenorVolError::InvalidIndex)?;
+        if *first.index() != *self.target_index {
+            return Err(TenorVolError::InvalidIndex);
+        }
+        if !target_swap.notional().is_finite() || target_swap.notional() <= 0. {
+            return Err(TenorVolError::AmortizingNotional);
+        }
+        self.resolve_section(
+            exercise,
+            first.accrual_start(),
+            last.accrual_end(),
+            Some(target_swap),
+            base_market,
+            target_market,
+            discount,
+            discount_clock,
+        )
+    }
 
-            // Evaluate directly against the target swap's actual contractual schedules and
-            // payment dates; in strict mode enforce exact configured fixed/float payment lags.
-            let effective_date = first.accrual_start();
-            let maturity_date = last.accrual_end();
+    fn payments<'a>(&'a self, index: &'a RateIndex) -> (SwapPayment<'a>, SwapPayment<'a>) {
+        let calendar = self
+            .payment_calendar
+            .as_deref()
+            .unwrap_or_else(|| index.fixing_calendar());
+        (
+            SwapPayment {
+                calendar,
+                convention: self.fixed_payment_convention,
+                lag_business_days: self.fixed_payment_lag_business_days,
+            },
+            SwapPayment {
+                calendar,
+                convention: self
+                    .float_payment_convention
+                    .unwrap_or_else(|| index.business_day_convention()),
+                lag_business_days: self.payment_lag_business_days,
+            },
+        )
+    }
+
+    fn unit_swap(
+        &self,
+        start: Date,
+        end: Date,
+        index: &Arc<RateIndex>,
+        fixed_tenor: Period,
+        fixed_clock: &DayCounter,
+    ) -> Result<DatedIborSwap, TenorVolError> {
+        let cal = Arc::new(index.fixing_calendar().clone());
+        let schedule = |tenor, convention, eom| {
+            ScheduleBuilder::new(start, end, tenor, cal.clone())
+                .convention(convention)
+                .termination_convention(BusinessDayConvention::Unadjusted)
+                .rule(DateGenerationRule::Backward)
+                .end_of_month(eom)
+                .try_build()
+        };
+        let fixed = schedule(fixed_tenor, BusinessDayConvention::ModifiedFollowing, false)?;
+        let float = schedule(
+            index.tenor(),
+            index.business_day_convention(),
+            index.end_of_month(),
+        )?;
+        let (fixed_payment, float_payment) = self.payments(index);
+        Ok(DatedIborSwap::from_schedules(
+            &fixed,
+            &float,
+            DatedIborSwapTerms {
+                side: SwapType::Payer,
+                notional: 1.,
+                index: index.clone(),
+                fixed_tenor,
+                float_tenor: index.tenor(),
+                fixed_clock: fixed_clock.clone(),
+                float_clock: index.day_counter().clone(),
+                fixed_payment,
+                float_payment,
+                coupon_convention: IborCouponConvention::default(),
+            },
+        )?)
+    }
+
+    // Generated and contractual swaps use the same TSR equations. Keep the
+    // requested endpoints separate from dates rolled by the target calendar.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_section<
+        T: Real,
+        Fb: YieldTermStructure<T> + ?Sized,
+        Ft: YieldTermStructure<T> + ?Sized,
+        D: YieldTermStructure<T> + ?Sized,
+    >(
+        &self,
+        exercise: Date,
+        effective_date: Date,
+        maturity_date: Date,
+        contract: Option<&DatedIborSwap>,
+        base_market: &IndexMarket<'_, Fb>,
+        target_market: &IndexMarket<'_, Ft>,
+        discount: &D,
+        discount_clock: &DayCounter,
+    ) -> Result<TenorSwaptionSection<T>, TenorVolError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
             let dref = discount.reference_date();
             if exercise <= base_market.as_of
                 || exercise <= target_market.as_of
@@ -942,6 +832,19 @@ impl TenorSwaptionTransport {
                 return Err(TenorVolError::NonFutureFixing(exercise));
             }
             let swap_length = rounded_swap_length(effective_date, maturity_date)?.max(1. / 12.);
+            let generated;
+            let target_swap = if let Some(swap) = contract {
+                swap
+            } else {
+                generated = self.unit_swap(
+                    effective_date,
+                    maturity_date,
+                    &self.target_index,
+                    self.target_fixed_tenor,
+                    &self.target_fixed_dc,
+                )?;
+                &generated
+            };
             let fixed_leg = target_swap.fixed_leg();
             if fixed_leg.is_empty()
                 || fixed_leg[0].accrual_start < target_market.as_of
@@ -949,125 +852,46 @@ impl TenorSwaptionTransport {
             {
                 return Err(TenorVolError::SeasonedSwap);
             }
-
-            let targ_pay_cal = self
-                .payment_calendar
-                .as_deref()
-                .unwrap_or_else(|| self.target_index.fixing_calendar());
-            let targ_float_conv = self
-                .float_payment_convention
-                .unwrap_or_else(|| self.target_index.business_day_convention());
-            let pay_targ_float = SwapPayment {
-                calendar: targ_pay_cal,
-                convention: targ_float_conv,
-                lag_business_days: self.payment_lag_business_days,
-            };
-            let unit_notionals = vec![1.0; flt.len()];
-            let ibor_targ = if !self.allow_irregular_payment_lags {
-                let pay_targ_fixed = SwapPayment {
-                    calendar: targ_pay_cal,
-                    convention: self.fixed_payment_convention,
-                    lag_business_days: self.fixed_payment_lag_business_days,
+            let (pay_targ_fixed, pay_targ_float) = self.payments(&self.target_index);
+            let irregular = contract.is_some() && self.allow_irregular_payment_lags;
+            for f in fixed_leg {
+                if !f.fraction.is_finite() || f.fraction <= 0. {
+                    return Err(TenorVolError::InvalidAccrual);
+                }
+                let valid = if irregular {
+                    f.payment_date >= f.accrual_start && f.payment_date >= dref
+                } else {
+                    f.payment_date == pay_targ_fixed.pay(f.accrual_end)?
                 };
-                for f in fixed_leg {
-                    if !f.fraction.is_finite() || f.fraction <= 0. {
-                        return Err(TenorVolError::InvalidAccrual);
-                    }
-                    if f.payment_date != pay_targ_fixed.pay(f.accrual_end)? {
-                        return Err(TenorVolError::UnsupportedPaymentLag);
-                    }
+                if !valid {
+                    return Err(TenorVolError::UnsupportedPaymentLag);
                 }
-                TenorIborLegCashFlows::resolve(
-                    flt,
-                    &unit_notionals,
-                    pay_targ_float,
-                    target_market,
-                    discount,
-                    discount_clock,
-                    self.spread_mode,
-                )?
-            } else {
-                for f in fixed_leg {
-                    if !f.fraction.is_finite() || f.fraction <= 0. {
-                        return Err(TenorVolError::InvalidAccrual);
-                    }
-                    if f.payment_date < f.accrual_start || f.payment_date < dref {
-                        return Err(TenorVolError::UnsupportedPaymentLag);
-                    }
-                }
-                let start_bond_date = pay_targ_float
-                    .pay(effective_date)?
-                    .min(first.payment_date());
-                TenorIborLegCashFlows::resolve_actual_payments(
-                    flt,
-                    &unit_notionals,
-                    start_bond_date,
-                    target_market,
-                    discount,
-                    discount_clock,
-                    self.spread_mode,
-                )?
-            };
+            }
+            let flt = target_swap.floating_leg();
+            let first = flt.first().ok_or(TenorVolError::InvalidIndex)?;
+            let mut start_bond = pay_targ_float.pay(first.accrual_start())?;
+            if irregular {
+                start_bond = start_bond.min(first.payment_date());
+            }
+            let ibor_targ = TenorIborLegCashFlows::resolve_telescoping(
+                flt,
+                &vec![1.; flt.len()],
+                start_bond,
+                (!irregular).then_some(pay_targ_float),
+                target_market,
+                discount,
+                discount_clock,
+                self.spread_mode,
+            )?;
 
-            let base_cal = Arc::new(self.base_index.fixing_calendar().clone());
-            let base_pay_cal = self
-                .payment_calendar
-                .clone()
-                .unwrap_or_else(|| base_cal.clone());
-            let float_conv = self
-                .float_payment_convention
-                .unwrap_or_else(|| self.base_index.business_day_convention());
-            let pay_base_fixed = SwapPayment {
-                calendar: &base_pay_cal,
-                convention: self.fixed_payment_convention,
-                lag_business_days: self.fixed_payment_lag_business_days,
-            };
-            let pay_base_float = SwapPayment {
-                calendar: &base_pay_cal,
-                convention: float_conv,
-                lag_business_days: self.payment_lag_business_days,
-            };
-
-            let mk_sched = |tenor: Period,
-                            cal: Arc<ql_time::BitsetCalendar>,
-                            bdc: BusinessDayConvention,
-                            eom: bool| {
-                ScheduleBuilder::new(effective_date, maturity_date, tenor, cal)
-                    .convention(bdc)
-                    .termination_convention(BusinessDayConvention::Unadjusted)
-                    .rule(DateGenerationRule::Backward)
-                    .end_of_month(eom)
-                    .try_build()
-            };
-            let base_fixed_sched = mk_sched(
+            let base_swap = self.unit_swap(
+                effective_date,
+                maturity_date,
+                &self.base_index,
                 self.base_fixed_tenor,
-                base_cal.clone(),
-                BusinessDayConvention::ModifiedFollowing,
-                false,
+                &self.base_fixed_dc,
             )?;
-            let base_float_sched = mk_sched(
-                self.base_index.tenor(),
-                base_cal.clone(),
-                self.base_index.business_day_convention(),
-                self.base_index.end_of_month(),
-            )?;
-            let base_swap = DatedIborSwap::from_schedules(
-                &base_fixed_sched,
-                &base_float_sched,
-                DatedIborSwapTerms {
-                    side: SwapType::Payer,
-                    notional: 1.,
-                    index: self.base_index.clone(),
-                    fixed_tenor: self.base_fixed_tenor,
-                    float_tenor: self.base_index.tenor(),
-                    fixed_clock: self.base_fixed_dc.clone(),
-                    float_clock: self.base_index.day_counter().clone(),
-                    fixed_payment: pay_base_fixed,
-                    float_payment: pay_base_float,
-                    coupon_convention: IborCouponConvention::default(),
-                },
-            )?;
-
+            let (_, pay_base_float) = self.payments(&self.base_index);
             let val_dates = SwapValuationDates {
                 settlement: dref.max(base_market.as_of).max(target_market.as_of),
                 npv_date: dref,
@@ -1091,14 +915,14 @@ impl TenorSwaptionTransport {
                 T::one(),
                 T::zero(),
             )?;
-            let inv_n = 1.0 / target_swap.notional();
+            let notional = target_swap.notional();
             let float_sign = if target_swap.side() == SwapType::Payer {
                 1.0
             } else {
                 -1.0
             };
-            let final_fixed_annuity = fv.fixed_annuity * inv_n;
-            let targ_float_pv = fv.floating_leg_npv * (float_sign * inv_n);
+            let final_fixed_annuity = fv.fixed_annuity / notional;
+            let targ_float_pv = fv.floating_leg_npv * float_sign / notional;
 
             let s_b = bv.fair_fixed_rate.ok_or(TenorVolError::InvalidAnnuity)?;
             let s_f = fv.fair_fixed_rate.ok_or(TenorVolError::InvalidAnnuity)?;

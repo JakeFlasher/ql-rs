@@ -178,3 +178,38 @@ fn neighboring_calls_and_puts_obey_parity_without_fabricated_intrinsic() {
         }
     }
 }
+
+#[test]
+fn optionlet_preserves_independent_gross_gap_and_checks_failed_traces() {
+    use ql_ad::{TapeScope, TapeVar};
+    use ql_vol::{OptionletError, OptionletModel};
+    for model in [
+        OptionletModel::Normal,
+        OptionletModel::ShiftedLognormal { shift: 0.25 },
+    ] {
+        let price = |call| {
+            model
+                .unit_price_with_difference(1., 1., -1e-20, 1., 1e-20, call)
+                .unwrap()
+        };
+        assert!(((price(true) - price(false)) / 1e-20 + 1.).abs() < 3e-15);
+        assert_eq!(
+            model.unit_price_with_difference(1., 1., f64::NAN, 1., 0.2, true),
+            Err(OptionletError::InvalidInput)
+        );
+    }
+    let _guard = TapeScope::guard();
+    let shift = TapeScope::with_active(|t| t.input(0.125));
+    let before = TapeScope::with_active(|t| t.len());
+    let c = TapeVar::from_f64;
+    let bad = OptionletModel::ShiftedLognormal { shift }.unit_price_with_difference(
+        c(-0.2),
+        c(0.),
+        c(-0.2),
+        1.,
+        c(0.02),
+        true,
+    );
+    assert_eq!(bad, Err(OptionletError::InvalidInput));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}

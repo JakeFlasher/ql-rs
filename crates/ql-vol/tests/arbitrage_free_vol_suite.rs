@@ -16,6 +16,428 @@ use std::sync::Arc;
 // ============================================================================
 
 #[test]
+fn nested_kahale_fit_tracks_the_wing_and_interior_chords() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let x = J::variable(Dual2::variable(0., 0));
+    let strikes = [0., 65., 85., 100., 115., 135., 155.];
+    let mut calls = strikes.map(|k| {
+        c(if k == 0. {
+            100.
+        } else {
+            black76_undiscounted(100., k, 0.28, 1., true)
+        })
+    });
+    calls[2] += x;
+    calls[4] += x * 0.7;
+    let cfg = KahaleSmileConfig {
+        interpolate_interior: true,
+        ..Default::default()
+    };
+    let fit = ql_vol::KahaleInterpolation::fit::<ql_vol::KahaleError>(
+        strikes.map(c).to_vec(),
+        calls.to_vec(),
+        cfg,
+        |_| unreachable!(),
+    )
+    .unwrap();
+    // Independently refit the lognormal wing and match both call slopes
+    // and premiums on each interior chord at 75 decimal digits.
+    for (k, expected) in [
+        (55., -0.009442027440593366),
+        (92., -0.5379152899969946),
+        (111., 0.13486521328632725),
+    ] {
+        let v = fit.price(c(k), c(100.), true).unwrap();
+        assert!((v.dv.d2[0][0] - expected).abs() < 2e-10, "{k} {v:?}");
+    }
+}
+
+#[test]
+fn kahale_inverts_the_discounted_call_before_rounding_the_otm_premium() {
+    // Deleting an outlier while fitting the wings leaves the source
+    // volatility available at that interior strike.
+    let f = 1.3_f64;
+    let strikes = [0.8, 0.9, 1., 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.8];
+    let cfg = KahaleSmileConfig::default().with_delete_arbitrage_points(true);
+    let build = |df, price| {
+        let mut calls = strikes.map(|k| ql_vol::black76_price(f, k, 0.3, 1., df, true));
+        calls[2] = price;
+        KahaleSmileSection::from_call_prices(f, 1., &strikes, &calls, df, cfg)
+    };
+    let smile = build(0.75, (f * 0.75).next_down()).unwrap();
+    // A 116-digit inversion of the exact cash price. Its discounted
+    // time value falls halfway between 0.75 and its predecessor.
+    let iv = smile.implied_vol(1.).unwrap();
+    assert!((iv - 16.711845747315326).abs() < 2e-13, "{iv}");
+    assert!(matches!(
+        build(0.8, f * 0.8),
+        Err(ql_vol::KahaleError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn kahale_checks_the_displayed_intrinsic_before_converting_to_time_value() {
+    let (f, df) = (1.3_f64, 0.6_f64);
+    let strikes = [0.003, 0.8, 0.9, 1., 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.8];
+    let floor = df * (f - strikes[0]);
+    let build = |price| {
+        let mut calls = strikes.map(|k| ql_vol::black76_price(f, k, 0.3, 1., df, true));
+        calls[0] = price;
+        KahaleSmileSection::from_call_prices(f, 1., &strikes, &calls, df, Default::default())
+    };
+    // Here the previous cash increment also rounds to intrinsic after division.
+    assert!(matches!(
+        build(floor.next_down()),
+        Err(ql_vol::KahaleError::InvalidInput(_))
+    ));
+    assert!(build(floor).is_ok());
+    assert!(build(floor.next_up()).is_ok());
+}
+
+#[test]
+fn kahale_itm_knots_keep_put_premiums_in_the_original_discount_units() {
+    // Solve the put at 116 decimal digits from the exact discounted
+    // calls one step above their displayed intrinsic values.
+    let cfg = KahaleSmileConfig::default().with_interpolate_interior(true);
+    for (f, k, df, put, iv) in [
+        (
+            0.019_f64,
+            0.003_f64,
+            1.,
+            5. * 2_f64.powi(-60),
+            0.24381235851571545,
+        ),
+        (
+            0.019,
+            0.003,
+            0.98,
+            3.771011281017423e-18,
+            0.24332945773639203,
+        ),
+        (1.3, 0.03, 1.25, 7.632783294297951e-17, 0.4873198455929948),
+    ] {
+        let strikes = [k, 0.91 * f, f, f * 1.1, f * 1.25, f * 1.5];
+        let mut calls = strikes.map(|k| ql_vol::black76_price(f, k, iv, 1., df, true));
+        calls[0] = (df * (f - k)).next_up();
+        let s = KahaleSmileSection::from_call_prices(f, 1., &strikes, &calls, df, cfg).unwrap();
+        assert_eq!(s.left_core_strike(), k);
+        assert!((s.put_price(k) / put - 1.).abs() < 1e-14);
+        assert!((s.implied_vol(k).unwrap() - iv).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn kahale_narrow_intervals_remain_convex_and_match_digital_and_density() {
+    let h = 2_f64.powi(-48);
+    let strikes: [f64; 9] = std::array::from_fn(|i| 1. + (i as f64 - 4.) * h);
+    let smile = KahaleSmileSection::new(1., 1., &strikes, &[h; 9], true, false).unwrap();
+    assert_eq!(smile.core_indices(), (1, 9));
+    // Independent 116-digit fit of Kahale's Black function to the two
+    // endpoint prices and the mean of adjoining secants at each end.
+    let mid = 1. + 0.5 * h;
+    for (x, y) in [
+        (smile.call_price(mid) / h, 0.20307049060042438),
+        (smile.digital_call(mid), 0.2989581895004416),
+        (smile.density(mid) * h, 0.3038305084553395),
+    ] {
+        assert!((x - y).abs() < 2e-12, "{x} vs {y}");
+    }
+    let mut prev = smile.call_price(strikes[0]);
+    let mut sec = -1.;
+    for i in -31..=32 {
+        let k = 1. + i as f64 * h / 8.;
+        let call = smile.option_price_ad(Dual2::<1>::variable(k, 0), true, Dual2::from_value(1.));
+        let next = (call.val - prev) / (h / 8.);
+        assert!(next >= sec - 1e-12 && next <= 1e-12, "{i} {sec} {next}");
+        assert!(
+            (call.d1[0] + smile.digital_call(k)).abs() < 1e-11,
+            "{i} {call:?}"
+        );
+        assert!(
+            ((call.d2[0][0] - smile.density(k)) * h).abs() < 1e-10,
+            "{i} {call:?}"
+        );
+        prev = call.val;
+        sec = next;
+    }
+}
+
+#[test]
+fn narrow_kahale_quote_risk_matches_recalibration() {
+    fn price<T: Real>(bump: T) -> T {
+        let h = 2_f64.powi(-48);
+        let c = T::from_f64;
+        let mut strikes = vec![c(0.)];
+        let mut calls = vec![c(1.)];
+        for i in -4..=4 {
+            let k = 1. + i as f64 * h;
+            strikes.push(c(k));
+            calls.push(c(black76_undiscounted(1., k, h, 1., true)));
+        }
+        calls[5] += bump * h;
+        let cfg = KahaleSmileConfig::default().with_interpolate_interior(true);
+        let smile = ql_vol::KahaleInterpolation::fit::<ql_vol::KahaleError>(
+            strikes,
+            calls,
+            cfg,
+            |_| unreachable!(),
+        )
+        .unwrap();
+        smile.price(c(1. + h * 0.5), c(1.), true).unwrap() / h
+    }
+    // Five-point finite differences of 116-digit refits per unit of h.
+    let x = price(Dual2::<1>::variable(0., 0));
+    assert!((x.d1[0] - 0.5321587977396989).abs() < 2e-12, "{x:?}");
+    assert!((x.d2[0][0] - 1.1562678256786028).abs() < 2e-11, "{x:?}");
+    let _guard = ql_ad::TapeScope::guard();
+    let q = ql_ad::TapeScope::with_active(|t| t.input(0.));
+    let adj = ql_ad::TapeScope::gradient_from(price(q));
+    assert!((adj.gradient(q) - x.d1[0]).abs() < 2e-12);
+}
+
+#[test]
+fn kahale_strike_gamma_keeps_its_inverse_cash_units() {
+    let h = 2_f64.powi(-48);
+    for f in [2_f64.powi(-850), 2_f64.powi(850)] {
+        let strikes: [f64; 9] = std::array::from_fn(|i| f * (1. + (i as f64 - 4.) * h));
+        let s = KahaleSmileSection::new(f, 1., &strikes, &[h; 9], true, false).unwrap();
+        let k = Dual2::<1>::variable(f * (1. + h * 0.5), 0);
+        let v = s.option_price_ad(k, true, Dual2::from_value(1.));
+        assert!(
+            (v.d2[0][0] * f * h - 0.3038305084553395).abs() < 2e-12,
+            "{v:?}"
+        );
+    }
+}
+
+#[test]
+fn kahale_preserves_the_source_smile_and_its_risk_across_quote_units() {
+    use ql_vol::{InterpolatedBlackSmileSlice, black76_price};
+
+    let m = [0.6, 0.7, 0.8, 0.9, 1., 1.1, 1.2, 1.3, 1.4];
+    let vols = m.map(|x| 0.4 - 0.04 * (x - 1.));
+    let df = 0.93;
+    for f in [1., 1e-10, 1e-20, 1e-250, 1e250] {
+        let strikes = m.map(|x| x * f);
+        let calls: Vec<_> = strikes
+            .iter()
+            .zip(vols)
+            .map(|(&k, v)| black76_price(f, k, v, 1., df, true))
+            .collect();
+        let source =
+            InterpolatedBlackSmileSlice::try_new(f, 1., 0., strikes.to_vec(), &vols).unwrap();
+        let cfg = KahaleSmileConfig {
+            discount: df,
+            gap: f * 1e-5,
+            ..Default::default()
+        };
+        let grid = [0., 0.4, 0.6, 0.7, 0.8, 0.9, 1., 1.1, 1.2, 1.3, 1.4, 1.6];
+        for smile in [
+            KahaleSmileSection::from_black_vols(f, 1., &strikes, &vols, cfg),
+            KahaleSmileSection::from_call_prices(f, 1., &strikes, &calls, df, cfg),
+            KahaleSmileSection::from_source(Arc::new(source), Some(&grid), cfg),
+        ] {
+            let smile = smile.unwrap();
+            assert_eq!(smile.core_indices(), (1, 9));
+            let x = Dual2::<1>::variable(1.05, 0) * f;
+            let iv = smile.implied_vol_ad(x).unwrap();
+            assert_close(iv.val, 0.398, 1e-13, "linear vol");
+            assert_close(iv.d1[0], -0.04, 1e-12, "skew");
+            assert_close(iv.d2[0][0], 0., 1e-13, "curvature");
+
+            // 90-digit differentiation of Phi(d1)-m Phi(d2), s=0.4-0.04(m-1).
+            let c = smile.option_price_ad(x, true, Dual2::from_value(df)) / f;
+            let density = smile.density_ad(x) * f;
+            assert_close(c.val / df, 0.1378777996932873, 1e-13, "call");
+            assert_close(c.d1[0] / df, -0.3897934572853371, 1e-12, "strike delta");
+            assert_close(-c.d1[0], smile.digital_call(x.val), 1e-9, "digital");
+            assert_close(c.d2[0][0] / df, 0.9006686457445912, 1e-12, "strike gamma");
+            assert_close(density.val, c.d2[0][0] / df, 1e-12, "density");
+            assert_close(density.d1[0], -1.2781143120970501, 1e-11, "density slope");
+            assert_close(
+                density.d2[0][0],
+                -1.7639714752127085,
+                1e-10,
+                "density curvature",
+            );
+        }
+    }
+}
+
+#[test]
+fn kahale_respects_source_bounds_and_distinguishes_invalid_quotes() {
+    use ql_vol::{KahaleError, SmileSectionSlice, VolError};
+
+    struct Bounded(f64, f64, f64);
+    impl SmileSectionSlice for Bounded {
+        fn forward(&self) -> f64 {
+            self.0
+        }
+        fn expiry(&self) -> f64 {
+            1.
+        }
+        fn min_strike(&self) -> f64 {
+            self.1
+        }
+        fn max_strike(&self) -> f64 {
+            self.2
+        }
+        fn volatility(&self, k: f64) -> f64 {
+            assert!(
+                (self.1..=self.2).contains(&k),
+                "{k} outside [{}, {}]",
+                self.1,
+                self.2
+            );
+            let u = k / self.0 - 1.;
+            if u == 0.125 {
+                return f64::NAN;
+            }
+            0.4 + u * (0.05 + 0.07 * u)
+        }
+    }
+
+    let build = |source: Bounded| {
+        let cfg = KahaleSmileConfig {
+            gap: source.0 * 1e-5,
+            ..Default::default()
+        };
+        KahaleSmileSection::from_source(Arc::new(source), None, cfg)
+    };
+    for (lo, hi) in [(1.2, 0.8), (f64::NAN, 1.3), (0., f64::NAN)] {
+        assert!(matches!(
+            build(Bounded(1., lo, hi)),
+            Err(KahaleError::InvalidInput(_))
+        ));
+    }
+    for f in [1., 1e-250, 1e250] {
+        let s = build(Bounded(f, f * 0.8, f * 1.3)).unwrap();
+        let iv = s.implied_vol_ad(Dual2::<1>::variable(1.05, 0) * f).unwrap();
+        assert_close(iv.d1[0], 0.057, 1e-10, "source skew");
+        assert_close(iv.d2[0][0], 0.14, 1e-7, "source curvature");
+        for k in [s.left_core_strike(), s.right_core_strike().next_down()] {
+            assert!(s.digital_call(k).is_finite());
+            assert!(
+                s.density_ad(Dual::<1>::variable(k / f, 0) * f)
+                    .all_lanes_finite()
+            );
+        }
+        if f == 1. {
+            assert_eq!(s.implied_vol(1.125), Err(VolError::InvalidInput));
+        }
+    }
+}
+
+#[test]
+fn kahale_keeps_representable_wing_values_and_tail_probabilities() {
+    use ql_vol::KahaleWingPiece;
+    let black = KahaleWingPiece::BlackFunctional {
+        f: 1.,
+        s: 1e-20,
+        a: 0.,
+        b: 0.,
+        f_plus_b: 1.,
+    };
+    let phi = 1. / std::f64::consts::TAU.sqrt();
+    assert_close(
+        black.eval_call_undiscounted(1.) * 1e20,
+        phi,
+        1e-15,
+        "ATM price",
+    );
+    assert_eq!(black.eval_digital_call_undiscounted_ad(1.), 0.5);
+    assert_close(
+        black.eval_density_undiscounted_ad(1.) * 1e-20,
+        phi,
+        1e-15,
+        "ATM density",
+    );
+    let exp = KahaleWingPiece::Exponential {
+        alpha: 1e200,
+        beta: -699.,
+    };
+    assert_close(
+        exp.eval_density_undiscounted_ad(1e-200) / 1e95,
+        9.85967654375977,
+        2e-12,
+        "exponential density",
+    );
+
+    let s =
+        KahaleSmileSection::new(1., 1., &[0.6, 0.8, 1., 1.2, 1.4], &[0.4; 5], true, false).unwrap();
+    let k = Dual::<1>::variable(0.01, 0);
+    let digital = s.option_price_ad(k, false, Dual::from_value(1.)).d[0];
+    assert!(digital > 0. && digital < f64::EPSILON * 0.25, "{digital}");
+    assert_close(s.digital_put(k.val) / digital, 1., 1e-11, "left tail put");
+}
+
+#[test]
+fn kahale_reprices_the_retained_knots_after_removing_unfittable_intervals() {
+    for f in [0.05, 100., 1e-80, 1e80] {
+        let strikes: Vec<_> = (1..=20).map(|p| f * p as f64 * 0.1).collect();
+        for vol in [0.025, 0.125, 0.25, 0.475, 1.] {
+            let sec = KahaleSmileSection::new(f, 1., &strikes, &[vol; 20], true, false).unwrap();
+            let (l, r) = sec.core_indices();
+            let knots = &sec.shifted_strike_grid()[l..=r];
+            assert!(knots.len() >= 2);
+            for &k in knots {
+                let oracle = black76_undiscounted(f, k, vol, 1., true);
+                for x in [k.next_down(), k, k.next_up()] {
+                    let c = sec.call_price(x);
+                    let p = sec.put_price(x);
+                    assert!((c - oracle).abs() / f < 1e-12, "{f} {vol} {k} {c} {oracle}");
+                    assert!(((c - p) - (f - x)).abs() / f < 1e-12);
+                }
+            }
+            // Wing densities can be very high. Test C1 at interior knots.
+            for &k in knots.iter().skip(1).take(knots.len() - 2) {
+                assert!((sec.digital_call(k.next_down()) - sec.digital_call(k)).abs() < 1e-10);
+            }
+        }
+    }
+}
+
+#[test]
+fn live_kahale_price_risk_matches_recalibration() {
+    use ql_vol::{KahaleError, KahaleInterpolation};
+    let f = 0.05;
+    let strikes: Vec<_> = (1..=10).map(|i| i as f64 * 0.01).collect();
+    let vol = Dual2::<1>::variable(0.45, 0);
+    let c = Dual2::from_value;
+    let mut cash = vec![c(f)];
+    let mut knots = vec![c(0.)];
+    for &k in &strikes {
+        cash.push(black76_undiscounted(c(f), c(k), vol, c(1.), true));
+        knots.push(c(k));
+    }
+    let cfg = KahaleSmileConfig::default().with_interpolate_interior(true);
+    let fit =
+        KahaleInterpolation::fit::<KahaleError>(knots, cash, cfg, |_| unreachable!()).unwrap();
+    for k in [0.007, 0.034, 0.065, 0.12] {
+        let ad = fit.price(c(k), c(f), true).unwrap();
+        let price = |v| {
+            KahaleSmileSection::new(f, 1., &strikes, &[v; 10], true, false)
+                .unwrap()
+                .call_price(k)
+        };
+        assert_close(ad.val, price(vol.val), 1e-14, "live fit");
+        assert_close(
+            ad.d1[0],
+            fd2_first(price, vol.val, 1e-5),
+            2e-8,
+            "fitted vega",
+        );
+        assert_close(
+            ad.d2[0][0],
+            fd2_second_diag(price, vol.val, 1e-4),
+            2e-6,
+            "fitted volga",
+        );
+    }
+}
+
+#[test]
 fn kahale_matches_quantlib_oracle_and_preserves_c1_wings_and_convexity() {
     let atm = 0.05;
     let t = 1.0;
@@ -640,6 +1062,169 @@ fn abcd_function_analytical_integrals_degenerate_limits_and_validation() {
 }
 
 #[test]
+fn abcd_extreme_vega_weights_still_normalize_and_invalid_k_factors_fail() {
+    let times = [1., 4.];
+    let quotes = [80., 40.];
+    // Both ATM Black standard deviations are 80, so the weights are equal
+    // even though each unnormalized Gaussian density rounds to zero.
+    let config = AbcdCalibrationConfig::default()
+        .with_fixed(true, true, true, true)
+        .with_vega_weighted(true);
+    let fit = AbcdCalibration::fit_with_config(&times, &quotes, config).unwrap();
+    for (i, error) in fit.errors().iter().enumerate() {
+        let expected = (fit.value(times[i]).unwrap() - quotes[i]) * std::f64::consts::FRAC_1_SQRT_2;
+        assert_close(*error, expected, 1e-13, "weighted ABCD residual");
+    }
+    assert!(fit.rms_error().is_finite());
+    for bad in [0., -1., f64::NAN, f64::INFINITY] {
+        assert!(fit.k_factors(&[1.], &[bad]).is_err());
+    }
+}
+
+#[test]
+fn abcd_singular_or_failed_lifts_restore_the_outer_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let f = AbcdFunction::default();
+    let target = f.volatility(0., 1., 1.).unwrap();
+    let primal = AbcdCalibration::fit(&[1.], &[target], false).unwrap();
+    assert!(primal.ift_sensitivity().is_none());
+    let _guard = TapeScope::guard();
+    let q = TapeScope::with_active(|t| t.input(target));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(AbcdCalibration::fit(&[1.], &[q], true).is_err());
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+    let mut invalid = AbcdCalibrationConfig::default().with_vega_weighted(true);
+    invalid.lbfgsb.memory = 0;
+    assert!(AbcdCalibration::fit_with_config(&[1., 2., 3., 4.], &[q; 4], invalid).is_err());
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+    let fixed = AbcdCalibrationConfig::default().with_fixed(true, true, true, true);
+    let fit = AbcdCalibration::fit_with_config(&[1.], &[q], fixed).unwrap();
+    assert!(
+        fit.k_factors(&[1., -1.], &[q, TapeVar::from_f64(0.1)])
+            .is_err()
+    );
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+
+    // The fit succeeds, but the quote divided by this model volatility
+    // is too large to represent as a multiplicative adjustment.
+    let tiny = AbcdCalibrationConfig::default()
+        .with_fixed(true, true, true, true)
+        .with_vega_weighted(true)
+        .with_guesses(1e-320, 0., 0.54, 0.);
+    assert!(AbcdAtmVolCurve::new(&[1.], &[q], None, tiny).is_err());
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+}
+
+#[test]
+fn abcd_checked_queries_reject_overflow_and_restore_the_outer_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard();
+    let c = TapeVar::from_f64;
+    let large = TapeScope::with_active(|t| t.input(1e200));
+    let f = AbcdFunction::new(large, c(0.), c(0.5), c(0.)).unwrap();
+    let size = || TapeScope::with_active(|t| t.len());
+    let before = size();
+    assert!(f.variance(c(0.), c(1.), c(1.)).is_err());
+    assert_eq!(before, size());
+    let constant = AbcdFunction::new(c(0.), c(0.), c(0.5), large).unwrap();
+    assert!(constant.definite_integral(c(0.), c(1e120)).is_err());
+    assert_eq!(before, size());
+
+    let fixed = AbcdCalibrationConfig::default().with_fixed(true, true, true, true);
+    let curve = AbcdAtmVolCurve::new(&[1.], &[large], None, fixed).unwrap();
+    let before = size();
+    assert!(curve.atm_variance(c(1.)).is_err());
+    assert_eq!(before, size());
+}
+
+#[test]
+fn abcd_rejects_an_interior_loss_maximum_before_lifting_quote_risk() {
+    use ql_ad::{TapeScope, TapeVar};
+    let c = Dual2::<1>::from_value;
+    let times = [0.25, 30.];
+    let b = -0.02;
+    let vols = |slope| {
+        let model = AbcdFunction::new(c(0.2), Dual2::variable(slope, 0), c(0.5), c(0.01)).unwrap();
+        times.map(|t| model.volatility(c(0.), c(t), c(t)).unwrap())
+    };
+    // Choose two positive quotes whose weighted slope residuals cancel.
+    let [short, long] = vols(b);
+    let q0 = short.val * 0.5;
+    let q1 = long.val + (short.val - q0) * (short.d1[0] / long.d1[0]);
+    let cost = |slope| {
+        let [u, v] = vols(slope);
+        ((u - q0) * (u - q0) + (v - q1) * (v - q1)) * 0.25
+    };
+    let stationary = cost(b);
+    assert!(stationary.d1[0].abs() < 1e-14 && stationary.d2[0][0] < 0.);
+    assert!(cost(b - 1e-4).val < stationary.val && cost(b + 1e-4).val < stationary.val);
+    let cfg = AbcdCalibrationConfig::default()
+        .with_guesses(0.2, b, 0.5, 0.01)
+        .with_fixed(true, false, true, true);
+    let dual = [Dual::<1>::variable(q0, 0), Dual::from_value(q1)];
+    assert!(matches!(
+        AbcdCalibration::fit_with_config(&times, &dual, cfg.clone()),
+        Err(AbcdError::OptimizationFailed(_))
+    ));
+    assert!(AbcdCalibration::fit_with_config(&times, &[q0, q1], cfg.clone()).is_err());
+    let _guard = TapeScope::guard();
+    let quote = TapeScope::with_active(|t| t.input(q0));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        AbcdCalibration::fit_with_config(&times, &[quote, TapeVar::from_f64(q1)], cfg).is_err()
+    );
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+}
+
+#[test]
+fn abcd_short_expiry_identifies_the_only_free_slope() {
+    let t = 1e-8;
+    let planted = AbcdFunction::new(0.2, 1.1, 0.5, 0.01).unwrap();
+    let vol = planted.volatility(0., t, t).unwrap();
+    let cfg = AbcdCalibrationConfig::default()
+        .with_guesses(0.2, 0.1, 0.5, 0.01)
+        .with_fixed(true, false, true, true);
+    let fit = |v| AbcdCalibration::fit_with_config(&[t], &[v], cfg.clone()).unwrap();
+    let scalar = fit(vol);
+    assert!((scalar.b() - planted.b).abs() < 1e-7);
+    let jac = scalar.ift_sensitivity().unwrap().jvp(&[1.])[0];
+    // At short expiries d(vol)/db = t/2 + O(t^2).
+    assert!((jac * t - 2.).abs() < 1e-7);
+    let bump = 0.01 * t;
+    let fd = (fit(vol + bump).b() - fit(vol - bump).b()) / (2. * bump);
+    assert!((fd / jac - 1.).abs() < 2e-6);
+    let quote = Dual::<1>::variable(vol, 0);
+    let calibrated = AbcdCalibration::fit_with_config(&[t], &[quote], cfg).unwrap();
+    assert!((calibrated.b().d[0] / jac - 1.).abs() < 1e-12);
+}
+
+#[test]
+fn abcd_vega_weighted_quote_risk_matches_recalibration_with_two_free_parameters() {
+    let times = [0.25, 0.5, 1., 2., 3., 5., 7., 10.];
+    let quotes = [0.145, 0.168, 0.198, 0.228, 0.236, 0.231, 0.220, 0.208];
+    let cfg = AbcdCalibrationConfig::default()
+        .with_vega_weighted(true)
+        .with_fixed(false, false, true, true);
+    let fit = |q: &[f64]| AbcdCalibration::fit_with_config(&times, q, cfg.clone()).unwrap();
+    let jac = fit(&quotes).ift_sensitivity().unwrap().jacobian_dtheta_dq();
+    let seed: [Dual<8>; 8] = std::array::from_fn(|i| Dual::variable(quotes[i], i));
+    let ad = AbcdCalibration::fit_with_config(&times, &seed, cfg.clone()).unwrap();
+    for i in 0..quotes.len() {
+        assert_close(ad.a().d[i], jac[(0, i)], 1e-11, "weighted da/dq");
+        assert_close(ad.b().d[i], jac[(1, i)], 1e-11, "weighted db/dq");
+    }
+    for i in [2, 6] {
+        let mut bumped = quotes;
+        bumped[i] += 1e-6;
+        let up = fit(&bumped);
+        bumped[i] -= 2e-6;
+        let down = fit(&bumped);
+        assert_close((up.a() - down.a()) / 2e-6, jac[(0, i)], 1e-8, "FD da/dq");
+        assert_close((up.b() - down.b()) / 2e-6, jac[(1, i)], 1e-8, "FD db/dq");
+    }
+}
+
+#[test]
 fn abcd_calibration_parameter_recovery_atm_curve_and_ift_sensitivities() {
     let true_fn = AbcdFunction::new(-0.06, 0.17, 0.54, 0.17).unwrap();
     let tenors = [0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0];
@@ -741,6 +1326,255 @@ fn abcd_calibration_parameter_recovery_atm_curve_and_ift_sensitivities() {
 // ============================================================================
 // 4. PiecewiseBlackVarianceSurface Tests
 // ============================================================================
+
+#[test]
+fn piecewise_calendar_checks_cubic_troughs_between_quoted_strikes() {
+    let strikes = [-0.03_f64, 0., 0.03, 0.06].map(|y| 100. * y.exp());
+    let rows = [0.002, 0., 0., 0.002].map(|d| vec![0.2, ((0.04_f64 + d) / 1.01).sqrt()]);
+    let build = |cfg| {
+        PiecewiseBlackVarianceSurface::make_from_grid(
+            100.,
+            &[1., 1.01],
+            &[100.; 2],
+            &strikes,
+            &rows,
+            cfg,
+        )
+    };
+    let cfg = PiecewiseSurfaceConfig::default();
+    let unchecked = build(cfg.with_calendar_check(false)).unwrap();
+    // At all four knots the second variance equals or exceeds the first.
+    // The natural cubic through the spreads reaches −0.0003 at the midpoint.
+    let k = 100. * 0.015_f64.exp();
+    let earlier = unchecked.call_price(1., k, 1.).unwrap();
+    let later = unchecked.call_price(1.01, k, 1.).unwrap();
+    assert!(later < earlier - 0.02);
+    assert!(matches!(
+        build(cfg),
+        Err(PiecewiseSurfaceError::CalendarArbitrage { .. })
+    ));
+    assert_close(
+        unchecked.min_calendar_variance_spread(),
+        -0.0003,
+        1e-14,
+        "calendar minimum",
+    );
+}
+
+#[test]
+fn piecewise_calendar_minimum_risk_includes_the_motion_of_the_trough() {
+    use ql_ad::{TapeScope, TapeVar};
+    fn tabulated<T: Real, const N: usize>(spreads: [T; N]) -> T {
+        let c = T::from_f64;
+        let strikes = [-0.03_f64, 0., 0.03, 0.06].map(|y| c(100. * y.exp()));
+        let rows = spreads.map(|s| vec![c(0.2), ((s + 0.04) / 1.01).sqrt()]);
+        PiecewiseBlackVarianceSurface::make_from_grid(
+            c(100.),
+            &[c(1.), c(1.01)],
+            &[c(100.); 2],
+            &strikes[..N],
+            &rows,
+            PiecewiseSurfaceConfig::default(),
+        )
+        .unwrap()
+        .min_calendar_variance_spread()
+    }
+    fn minimum<T: Real>(spread: T) -> T {
+        let c = T::from_f64;
+        tabulated([c(0.002), spread, c(0.0001), c(0.001)])
+    }
+
+    let d = 0.0005;
+    let jet = minimum(Dual2::<1>::variable(d, 0));
+    assert!(jet.val > 0. && jet.val < 0.0001);
+    assert_close(jet.d1[0], fd2_first(minimum, d, 1e-7), 1e-8, "trough delta");
+    assert_close(
+        jet.d2[0][0],
+        fd2_second_diag(minimum, d, 5e-7),
+        1e-3,
+        "trough gamma",
+    );
+    let _guard = TapeScope::guard();
+    let q: TapeVar = TapeScope::with_active(|t| t.input(d));
+    let reverse = TapeScope::gradient_from(minimum(q)).gradient(q);
+    assert_close(reverse, jet.d1[0], 1e-12, "reverse trough delta");
+
+    // At a symmetric ATM knot the first derivative vanishes. The slope's
+    // left-wing sensitivity is -1/(2h), the curvature 3(d-0.0001)/h².
+    let c = Dual2::<1>::from_value;
+    let symmetric = tabulated([Dual2::variable(d, 0), c(0.0001), c(d)]);
+    assert_close(symmetric.d1[0], 0., 1e-12, "symmetric trough delta");
+    assert_close(
+        symmetric.d2[0][0],
+        -1. / (12. * (d - 0.0001)),
+        1e-9,
+        "symmetric trough gamma",
+    );
+}
+
+#[test]
+fn piecewise_butterfly_checks_local_density_and_interior_slope_jumps() {
+    for (cfg, strikes, bump) in [
+        (
+            PiecewiseSurfaceConfig::default(),
+            vec![80., 99., 100., 101., 120.],
+            0.0002,
+        ),
+        (
+            PiecewiseSurfaceConfig::quantlib_grid_default(),
+            vec![80., 100., 120.],
+            0.001,
+        ),
+    ] {
+        let rows = strikes
+            .iter()
+            .map(|&k| vec![if k == 100. { 0.2 + bump } else { 0.2 }])
+            .collect::<Vec<_>>();
+        let build = |cfg| {
+            PiecewiseBlackVarianceSurface::make_from_grid(
+                100.,
+                &[1.],
+                &[100.],
+                &strikes,
+                &rows,
+                cfg,
+            )
+        };
+        let unchecked = build(cfg.with_butterfly_check(false)).unwrap();
+        let call = |k| unchecked.call_price(1., k, 1.).unwrap();
+        assert!(call(99.9) + call(100.1) - 2. * call(100.) < -1e-5);
+        assert!(matches!(
+            build(cfg),
+            Err(PiecewiseSurfaceError::ButterflyArbitrage { .. })
+        ));
+    }
+}
+
+#[test]
+fn piecewise_zero_atm_quote_keeps_the_black_right_vega() {
+    use ql_ad::{TapeScope, TapeVar};
+    let expected = 97. / std::f64::consts::TAU.sqrt();
+    for cfg in [
+        PiecewiseSurfaceConfig::default(),
+        PiecewiseSurfaceConfig::quantlib_grid_default(),
+    ] {
+        let c = Dual2::<1>::from_value;
+        for raw in [0., 1e-200] {
+            let q = Dual2::variable(raw, 0);
+            let surf = PiecewiseBlackVarianceSurface::make_from_grid(
+                c(100.),
+                &[c(1.)],
+                &[c(100.)],
+                &[c(90.), c(100.), c(110.)],
+                &[vec![c(raw)], vec![q], vec![c(raw)]],
+                cfg,
+            )
+            .unwrap();
+            for t in [0.25_f64, 1., 2.] {
+                let vol = surf.black_vol(c(t), c(100.)).unwrap();
+                let price = surf.call_price(c(t), c(100.), c(0.97)).unwrap();
+                assert_eq!(vol.into_parts(), q.into_parts());
+                assert_eq!(vol.d1, q.d1);
+                let vega = expected * t.sqrt();
+                assert_close(price.val, vega * raw, 1e-212, "small quote premium");
+                assert_close(price.d1[0], vega, 1e-13, "small quote vega");
+                assert_close(
+                    price.d2[0][0],
+                    -raw * t * vega / 4.,
+                    1e-212,
+                    "small quote volga",
+                );
+            }
+        }
+        let _guard = TapeScope::guard();
+        let c = TapeVar::from_f64;
+        let q = TapeScope::with_active(|t| t.input(0.));
+        let surf = PiecewiseBlackVarianceSurface::make_from_grid(
+            c(100.),
+            &[c(1.)],
+            &[c(100.)],
+            &[c(100.)],
+            &[vec![q]],
+            cfg,
+        )
+        .unwrap();
+        let p = surf.put_price(c(1.), c(100.), c(0.97)).unwrap();
+        assert_close(
+            TapeScope::gradient_from(p).gradient(q),
+            expected,
+            1e-13,
+            "put vega",
+        );
+    }
+
+    // The linear standard-deviation interpolator also identifies both
+    // vegas at a strike between two zero-volatility quotes.
+    let c = Dual2::<2>::from_value;
+    let surface = PiecewiseBlackVarianceSurface::make_from_grid(
+        c(100.),
+        &[c(2.)],
+        &[c(100.)],
+        &[c(90.), c(110.)],
+        &[vec![Dual2::variable(0., 0)], vec![Dual2::variable(0., 1)]],
+        PiecewiseSurfaceConfig::quantlib_grid_default(),
+    )
+    .unwrap();
+    let interp = surface.black_vol(c(1.), c(100.)).unwrap();
+    assert_eq!(interp.d1, [0.5; 2]);
+    for vega in surface.call_price(c(1.), c(100.), c(0.97)).unwrap().d1 {
+        assert_close(vega, expected * 0.5, 1e-13, "interpolated vega");
+    }
+}
+
+#[test]
+fn piecewise_forward_reproduces_its_pillar_exactly_without_losing_carry_risk() {
+    let c = Dual2::<1>::from_value;
+    let q = Dual2::variable(0., 0);
+    let surface = PiecewiseBlackVarianceSurface::make_from_grid(
+        c(100.),
+        &[c(1.)],
+        &[c(109.)],
+        &[c(108.), c(109.), c(110.)],
+        &[vec![c(0.)], vec![q], vec![c(0.)]],
+        PiecewiseSurfaceConfig::default(),
+    )
+    .unwrap();
+    // Rounding F to an adjacent float puts an exactly ATM zero-vol call
+    // on the wrong side of the exercise boundary and destroys its vega.
+    let forward = surface.forward_at(Dual2::variable(1., 0)).unwrap();
+    assert_eq!(forward.val, 109.);
+    assert_close(forward.d1[0], 109. * 1.09_f64.ln(), 1e-13, "carry");
+    let price = surface.call_price(c(1.), c(109.), c(1.)).unwrap();
+    assert_eq!(price.val, 0.);
+    assert_close(
+        price.d1[0],
+        109. / std::f64::consts::TAU.sqrt(),
+        1e-13,
+        "pillar vega",
+    );
+}
+
+#[test]
+fn dupire_rejects_negative_forward_variance_but_accepts_a_flat_calendar() {
+    let surface = |last_vol| {
+        PiecewiseBlackVarianceSurface::make_from_grid(
+            100.,
+            &[1., 4.],
+            &[100.; 2],
+            &[90., 100., 110.],
+            &vec![vec![0.4, last_vol]; 3],
+            PiecewiseSurfaceConfig::default().with_calendar_check(false),
+        )
+        .unwrap()
+    };
+    let decreasing = surface(0.1);
+    assert!(decreasing.dw_dt(2., 100.).unwrap() < 0.);
+    assert!(matches!(
+        decreasing.dupire_local_vol(2., 100.),
+        Err(PiecewiseSurfaceError::InvalidLocalVariance { .. })
+    ));
+    assert_eq!(surface(0.2).dupire_local_vol(2., 100.).unwrap(), 0.);
+}
 
 #[test]
 fn piecewise_black_variance_surface_dated_grid_forward_moneyness_and_arbitrage_checks() {
@@ -1078,8 +1912,10 @@ fn piecewise_black_variance_surface_kahale_slices_and_dual2_ad_sensitivities() {
     );
     assert_close(
         call_d2.d2[2][2],
-        fd2_second_diag(|dv| eval_primal(0.0, 0.0, dv), 0.0, hv),
-        1e-5,
+        // A wider high-order stencil keeps the second difference above
+        // price roundoff without changing the strike or expiry interval.
+        common::fd4_second_diag(|dv| eval_primal(0.0, 0.0, dv), 0.0, 1e-3),
+        2e-7,
         "d2Call/dVolQuote2 (surface quote volga)",
     );
 
@@ -1434,4 +2270,157 @@ fn piecewise_surface_errors_restore_the_tape_and_preserve_successful_quote_risk(
         1e-13,
         "surface vega",
     );
+}
+
+#[test]
+fn piecewise_calendar_kink_moves_with_its_strike_and_forward() {
+    fn minimum<T: Real>(k: T, f: T) -> T {
+        let c = T::from_f64;
+        PiecewiseBlackVarianceSurface::from_tenor_slices(
+            c(100.),
+            &[c(1.), c(2.)],
+            &[c(100.), f],
+            &[vec![c(80.), c(120.)], vec![c(80.), k, c(120.)]],
+            &[
+                vec![c(0.15), c(0.25)],
+                vec![
+                    c(0.33 / 2f64.sqrt()),
+                    c(0.26 / 2f64.sqrt()),
+                    c(0.33 / 2f64.sqrt()),
+                ],
+            ],
+            PiecewiseSurfaceConfig::quantlib_grid_default().with_butterfly_check(false),
+        )
+        .unwrap()
+        .min_calendar_variance_spread()
+    }
+    let k = Dual2::<2>::variable(103., 0);
+    let f = Dual2::<2>::variable(100., 1);
+    let early = (k * 100. / f - 80.) * 0.0025 + 0.15;
+    let expected = Dual2::from_value(0.26 * 0.26) - early * early;
+    let found = minimum(k, f);
+    assert_close(found.val, expected.val, 1e-14, "kink minimum");
+    for i in 0..2 {
+        assert_close(found.d1[i], expected.d1[i], 1e-14, "kink delta");
+        for j in 0..2 {
+            assert_close(found.d2[i][j], expected.d2[i][j], 1e-14, "kink gamma");
+        }
+    }
+    let _guard = ql_ad::TapeScope::guard();
+    let (a, b) = ql_ad::TapeScope::with_active(|t| (t.input(103.), t.input(100.)));
+    let reverse = ql_ad::TapeScope::gradient_from(minimum(a, b));
+    assert_close(
+        reverse.gradient(a),
+        expected.d1[0],
+        1e-14,
+        "reverse strike risk",
+    );
+    assert_close(
+        reverse.gradient(b),
+        expected.d1[1],
+        1e-14,
+        "reverse forward risk",
+    );
+}
+
+#[test]
+fn piecewise_adjacent_strike_and_small_blended_quote_risk() {
+    type J = Dual2<2>;
+    let c = J::from_value;
+    for cfg in [
+        PiecewiseSurfaceConfig::default(),
+        PiecewiseSurfaceConfig::quantlib_grid_default(),
+    ] {
+        for f in [100., 220.] {
+            let k = 100_f64.next_up();
+            let quote = J::variable(0.21, 0);
+            let surface = PiecewiseBlackVarianceSurface::make_from_grid(
+                c(f),
+                &[c(1.)],
+                &[c(f)],
+                &[c(100.), c(k), c(k.next_up())],
+                &[vec![c(0.2)], vec![quote], vec![c(0.19)]],
+                cfg.with_butterfly_check(false),
+            )
+            .unwrap();
+            let v = surface.black_vol(c(1.), c(k)).unwrap();
+            assert_close(v.val, quote.val, 1e-15, "adjacent quote");
+            assert_close(v.d1[0], 1., 1e-14, "adjacent vega");
+        }
+        for tiny in [1e-160, 1e-200, 1e-290] {
+            let q0 = J::variable(tiny, 0);
+            let q1 = J::variable(tiny, 1);
+            let s = PiecewiseBlackVarianceSurface::make_from_grid(
+                c(100.),
+                &[c(1.), c(2.)],
+                &[c(100.); 2],
+                &[c(100.)],
+                &[vec![q0, q1]],
+                cfg,
+            )
+            .unwrap();
+            // The annualized result is the norm sqrt(q0^2/3 + 2 q1^2/3).
+            let v = s.black_vol(c(1.5), c(100.)).unwrap();
+            assert_close(v.val / tiny, 1., 1e-14, "tiny vol");
+            for i in 0..2 {
+                assert_close(v.d1[i], (1 + i) as f64 / 3., 1e-14, "tiny vega");
+                for (j, &curvature) in v.d2[i].iter().enumerate() {
+                    let sign = if i == j { 1. } else { -1. };
+                    assert_close(curvature * tiny, sign * 2. / 9., 1e-14, "tiny volga");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn linear_stddev_rejects_negative_local_call_curvature_at_a_probe() {
+    let build = |check| {
+        PiecewiseBlackVarianceSurface::make_from_grid(
+            1.,
+            &[1.],
+            &[1.],
+            &[0.6, 1.4],
+            &[vec![0.85], vec![0.17]],
+            PiecewiseSurfaceConfig::quantlib_grid_default().with_butterfly_check(check),
+        )
+    };
+    let raw = build(false).unwrap();
+    let k = 0.6 + (1.4 - 0.6) / 24.;
+    let h = 0.0001;
+    let call = |strike| raw.call_price(1., strike, 1.).unwrap();
+    let density = (call(k + h) + call(k - h) - 2. * call(k)) / (h * h);
+    assert!(density < -1e-4);
+    assert!(raw.dupire_local_vol(1., k).is_err());
+    assert!(matches!(
+        build(true),
+        Err(PiecewiseSurfaceError::ButterflyArbitrage { .. })
+    ));
+}
+
+#[test]
+fn dated_surface_checks_mutated_dates_and_forward_horizon() {
+    let date = |m| SurfaceDate::from_ymd(2026, m, 28).unwrap();
+    let build = |ref_date, expiry| {
+        PiecewiseBlackVarianceSurface::from_dated_grid(
+            ref_date,
+            &[expiry],
+            100.,
+            &[102.],
+            &[100.],
+            &[vec![0.2]],
+            PiecewiseSurfaceConfig::default().with_extrapolation(false),
+        )
+    };
+    let valid = build(date(1), date(3)).unwrap();
+    let t = date(1).year_fraction_act365f(date(3));
+    assert_eq!(valid.forward_at(t).unwrap(), 102.);
+    assert!(valid.forward_at(t + 0.1).is_err());
+    for day in [27, 29] {
+        let mut bad = date(2);
+        bad.day = day;
+        assert!(build(date(1), bad).is_err());
+        assert!(build(bad, date(3)).is_err());
+        assert!(valid.black_vol_on_date(bad, 100.).is_err());
+    }
 }

@@ -23,7 +23,7 @@ pub fn benchmark_basel_capital_buffers(scale: usize) -> ComparisonRow {
             capital_conservation_buffer: c(0.025),
         }
     }
-    fn eval<T: Real>(spec: &mut ql_xva::CapitalBufferSpec<T>, x: [T; 6]) -> [T; 8] {
+    fn eval<T: Real>(spec: &mut ql_xva::CapitalBufferSpec<T>, x: [T; 6]) -> [T; 14] {
         spec.cet1_capital = x[0];
         spec.tier1_capital = x[1];
         spec.total_capital = x[2];
@@ -36,10 +36,16 @@ pub fn benchmark_basel_capital_buffers(scale: usize) -> ComparisonRow {
             r.tier1_ratio,
             r.total_capital_ratio,
             r.leverage_ratio,
+            r.bank_specific_buffer,
             r.cet1_buffer_requirement,
             r.leverage_buffer_requirement,
             r.cet1_shortfall,
+            r.tier1_shortfall,
+            r.total_capital_shortfall,
             r.leverage_shortfall,
+            r.conservation_ratio,
+            r.maximum_distribution_ratio,
+            r.maximum_distribution,
         ]
     }
 

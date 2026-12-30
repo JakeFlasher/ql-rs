@@ -1,7 +1,7 @@
 //! Settlement-price quote for a log-linear discount-curve bootstrap.
 use super::{DatedBondPrice, DatedFixedBond, DatedFixedBondError};
-use ql_ad::Real;
-use ql_curves::{InterestRateError, YieldTermStructure};
+use ql_ad::{Real, TapeScope};
+use ql_curves::{CashflowDiscount, DatedCashflowError, InterestRateError, YieldTermStructure};
 use ql_time::{Date, DayCounter};
 
 /// A settled bond quote in price points per 100 outstanding face, not a yield.
@@ -38,15 +38,8 @@ impl FixedBondCurveHelper {
             .ok_or(DatedFixedBondError::NotTradable)?
             .payment_date;
         let mut payments_per_100 = Vec::new();
-        for flow in &flows[flows.partition_point(|cf| cf.payment_date <= settlement)..] {
-            if flow
-                .coupon
-                .and_then(|c| c.ex_coupon_date)
-                .is_some_and(|ex| settlement >= ex)
-            {
-                continue;
-            }
-            let amount = (flow.amount / face) * 100.0;
+        for flow in bond.entitled_cashflows(settlement)? {
+            let amount = ql_math::scaled_math::mul_ratio(flow.amount, 100., face);
             if !amount.is_finite() {
                 return Err(DatedFixedBondError::NonFinite);
             }
@@ -70,41 +63,37 @@ impl FixedBondCurveHelper {
         &self,
         curve: &impl YieldTermStructure<T>,
     ) -> Result<T, DatedFixedBondError> {
-        let reference = curve.reference_date();
-        if reference > self.settlement {
-            return Err(DatedFixedBondError::InvalidDates);
-        }
-        let df = |date| {
-            let t = self.curve_clock.year_fraction(reference, date, None, None);
-            if !t.is_finite() || t < 0.0 {
-                return Err(DatedFixedBondError::InvalidDates);
+        TapeScope::rollback_on_err(|| {
+            let map_error = |e| match e {
+                DatedCashflowError::Value => {
+                    DatedFixedBondError::Rate(InterestRateError::InvalidFactor)
+                }
+                _ => DatedFixedBondError::InvalidDates,
+            };
+            let disc = CashflowDiscount::new(curve, &self.curve_clock, self.settlement)
+                .map_err(map_error)?;
+            let mut dirty = T::zero();
+            for &(date, amount) in &self.payments_per_100 {
+                dirty += disc.at(date).map_err(map_error)? * amount;
             }
-            let d = curve.discount_factor(t);
-            if !d.all_lanes_finite() || d.val() <= 0.0 {
-                return Err(InterestRateError::InvalidFactor.into());
-            }
-            Ok(d)
-        };
-        let settlement_df = df(self.settlement)?;
-        let mut dirty = T::zero();
-        for &(date, amount) in &self.payments_per_100 {
-            dirty += (df(date)? / settlement_df) * amount;
-        }
-        let value = dirty - self.accrued_deduction;
-        value
-            .all_lanes_finite()
-            .then_some(value)
-            .ok_or(DatedFixedBondError::NonFinite)
+            let value = dirty - self.accrued_deduction;
+            value
+                .all_lanes_finite()
+                .then_some(value)
+                .ok_or(DatedFixedBondError::NonFinite)
+        })
     }
 
     pub fn residual<T: Real>(
         &self,
         curve: &impl YieldTermStructure<T>,
     ) -> Result<T, DatedFixedBondError> {
-        let r = self.implied_quote(curve)? - self.quote;
-        r.all_lanes_finite()
-            .then_some(r)
-            .ok_or(DatedFixedBondError::NonFinite)
+        TapeScope::rollback_on_err(|| {
+            let r = self.implied_quote(curve)? - self.quote;
+            r.all_lanes_finite()
+                .then_some(r)
+                .ok_or(DatedFixedBondError::NonFinite)
+        })
     }
 }
 

@@ -1,8 +1,11 @@
-use super::{MarketMcEstimate, MarketStoppingEstimate, MarketStoppingPolicy, Result, finite};
+use super::{
+    Mark, MarkSamples, MarketMcEstimate, MarketStoppingEstimate, MarketStoppingPolicy, Result,
+    cancels, finite,
+};
 use crate::{
     MarketExerciseCash, MarketExerciseSwap, MarketModelDriver, MarketModelError, MarketModelPath,
 };
-use ql_math::PhiloxRng;
+use ql_math::{PhiloxRng, sample_moments::OrderedSum};
 use ql_mc::MonteCarloMoments;
 
 /// One side of a common-shock market bump. Two Retrained legs also report the
@@ -105,37 +108,60 @@ fn change(plus: [f64; 2], minus: [f64; 2], h: f64) -> Result<f64> {
 
 // Signed gross and fee remain distinct until after differencing. A fee
 // smaller than one ULP of the gross mark can still have a measurable Greek.
-type Parts = (f64, f64);
+type Parts = super::ExercisePvs<f64>;
 fn net_slope(plus: Parts, minus: Parts, h: f64) -> Result<f64> {
-    change([plus.1, plus.0], [minus.1, minus.0], h)
+    if plus.net != plus.gross - plus.fee || minus.net != minus.gross - minus.fee {
+        return central(plus.net, minus.net, h);
+    }
+    let d = change([plus.fee, plus.gross], [minus.fee, minus.gross], h)?;
+    if plus.cancellation_residual == minus.cancellation_residual {
+        return Ok(d);
+    }
+    finite(d + central(plus.cancellation_residual, minus.cancellation_residual, h)?)
 }
 fn effect(plus: [Parts; 2], minus: [Parts; 2], h: f64) -> Result<f64> {
-    let gross = change(plus.map(|x| x.0), minus.map(|x| x.0), h);
-    let fees = change(plus.map(|x| x.1), minus.map(|x| x.1), h);
-    if let (Ok(g), Ok(f)) = (gross, fees)
-        && (g - f).is_finite()
-    {
-        return Ok(g - f);
+    if plus.iter().chain(&minus).all(|p| p.net == p.gross - p.fee) {
+        let gross = change(plus.map(|x| x.gross), minus.map(|x| x.gross), h);
+        let fees = change(plus.map(|x| x.fee), minus.map(|x| x.fee), h);
+        if let (Ok(g), Ok(f)) = (gross, fees)
+            && (g - f).is_finite()
+        {
+            let d = g - f;
+            if plus
+                .iter()
+                .chain(&minus)
+                .all(|p| p.cancellation_residual == 0.)
+            {
+                return Ok(d);
+            }
+            return finite(
+                d + change(
+                    plus.map(|x| x.cancellation_residual),
+                    minus.map(|x| x.cancellation_residual),
+                    h,
+                )?,
+            );
+        }
     }
-    change(plus.map(|x| x.0 - x.1), minus.map(|x| x.0 - x.1), h)
+    change(plus.map(|x| x.net), minus.map(|x| x.net), h)
 }
 
 #[derive(Clone, Copy, Default)]
 struct Moments {
-    mark: MonteCarloMoments,
+    mark: MarkSamples,
     physical: MonteCarloMoments,
 }
 impl Moments {
-    fn push(&mut self, mark: f64, cash: f64) -> Result<()> {
-        self.mark
-            .push(mark)
-            .and_then(|_| self.physical.push(cash))
+    fn push(&mut self, mark: Mark, cash: f64, base: f64) -> Result<()> {
+        self.mark.push(mark, base)?;
+        self.physical
+            .push(cash)
             .map_err(|_| MarketModelError::Numerical)
     }
     fn estimate(&self, base: f64) -> Result<MarketRiskEstimate> {
         Ok(MarketRiskEstimate {
-            mark: MarketMcEstimate::from_moments(&self.mark, base)?,
-            physical: MarketMcEstimate::from_moments(&self.physical, 0.)?,
+            mark: self.mark.estimate(base)?,
+            physical: MarketMcEstimate::from_moments(&self.physical)?,
         })
     }
 }
@@ -149,7 +175,7 @@ impl<'a> Elections<'a> {
     fn new(contract: &'a MarketExerciseSwap<f64>) -> Self {
         Self {
             cash: std::array::from_fn(|_| contract.cash_state()),
-            mark: [(0., 0.); 3],
+            mark: [Parts::default(); 3],
         }
     }
     fn step(
@@ -160,7 +186,7 @@ impl<'a> Elections<'a> {
         parts: Parts,
         count: usize,
     ) -> Result<[Parts; 3]> {
-        let mut event = [(0., 0.); 3];
+        let mut event = [Parts::default(); 3];
         for i in 0..count {
             let take = self.cash[i].election().is_none() && choose[i];
             event[i] = self.cash[i].step_components(path, reset, take)?;
@@ -227,14 +253,15 @@ impl MarketStoppingPolicy<'_> {
         let count = if retrained { 3 } else { 2 };
         // An unchanged large base coupon must not mask a bump in another
         // coupon of the held swap. Keep this deterministic delta out of SEs.
-        let mut base_change = 0.;
+        let mut base_change = OrderedSum::default();
         if self.contract.kind() == crate::MarketExerciseKind::Cancel {
             for i in self.contract.first_reset()..self.contract.end_reset() {
                 let a = legs[0].contract.period_pv(legs[0].initial, i)?;
                 let b = legs[1].contract.period_pv(legs[1].initial, i)?;
-                base_change = finite(base_change + central(a, b, h)?)?;
+                base_change.add(central(a, b, h)?);
             }
         }
+        let base_delta = finite(base_change.value())?;
         let mut base = Moments::default();
         let mut estimates = [Moments::default(); 3];
         let mut effects = [Moments::default(); 2];
@@ -245,11 +272,11 @@ impl MarketStoppingPolicy<'_> {
         for id in 0..paths {
             let mut original = self.initial.clone();
             let mut cash = self.contract.cash_state();
-            let mut mark = 0.;
+            let mut mark = Mark::default();
             let mut shocked = legs.map(|l| l.initial.clone());
             let mut states = legs.map(|l| Elections::new(l.contract));
-            let mut cash_delta = [0.; 3];
-            let mut cash_effect = [0.; 2];
+            let mut cash_delta = [OrderedSum::default(); 3];
+            let mut cash_effect = [OrderedSum::default(); 2];
             let mut begin = 0;
             for (reset, &end) in self.nodes.iter().enumerate() {
                 for slab in begin..end {
@@ -271,18 +298,18 @@ impl MarketStoppingPolicy<'_> {
                 if let Some(j) = right
                     && cash.election().is_none()
                 {
-                    let o = self.observe(&original, j)?;
+                    let (o, parts) = Self::observation_components(self.contract, &original, j)?;
                     take = Self::decision(&self.models[j], o)?.0;
                     if take {
-                        mark = o.signed;
+                        mark = self.reward_mark(parts)?;
                         probabilities[j] += 1.;
                     }
                 }
                 cash.step(&original, reset, take)?;
-                let mut events = [[(0., 0.); 3]; 2];
+                let mut events = [[Parts::default(); 3]; 2];
                 for b in 0..2 {
                     let mut choose = [take, false, false];
-                    let mut parts = (0., 0.);
+                    let mut parts = Parts::default();
                     let open = states[b].cash[1].election().is_none();
                     let own_open = retrained && states[b].cash[2].election().is_none();
                     if let Some(j) = right
@@ -301,32 +328,57 @@ impl MarketStoppingPolicy<'_> {
                     events[b] = states[b].step(&shocked[b], reset, choose, parts, count)?;
                 }
                 for (i, d) in cash_delta.iter_mut().enumerate().take(count) {
-                    *d = finite(*d + net_slope(events[0][i], events[1][i], h)?)?;
+                    d.add(net_slope(events[0][i], events[1][i], h)?);
                     if i > 0 {
                         let shift = effect(
                             [events[0][i - 1], events[0][i]],
                             [events[1][i - 1], events[1][i]],
                             h,
                         )?;
-                        cash_effect[i - 1] = finite(cash_effect[i - 1] + shift)?;
+                        cash_effect[i - 1].add(shift);
                     }
                 }
             }
-            base.push(mark, cash.pv())?;
-            let mut mark_delta = [0.; 3];
+            base.push(mark, cash.pv(), self.base)?;
             for i in 0..count {
-                mark_delta[i] = net_slope(states[0].mark[i], states[1].mark[i], h)?;
-                estimates[i].push(mark_delta[i], cash_delta[i])?;
+                let [plus, minus] = states.each_ref().map(|state| state.mark[i]);
+                let incremental = net_slope(plus, minus, h)?;
+                let retained = if cancels(base_delta, incremental) {
+                    let mut sum = base_change;
+                    sum.add(central(plus.gross, minus.gross, h)?);
+                    sum.add(central(
+                        plus.cancellation_residual,
+                        minus.cancellation_residual,
+                        h,
+                    )?);
+                    sum.add(-central(plus.fee, minus.fee, h)?);
+                    Some(finite(sum.value())?)
+                } else {
+                    None
+                };
+                estimates[i].push(
+                    Mark {
+                        incremental,
+                        retained,
+                    },
+                    cash_delta[i].value(),
+                    base_delta,
+                )?;
                 flips[i] +=
                     usize::from(states[0].cash[i].election() != states[1].cash[i].election());
                 if i > 0 {
+                    let incremental = effect(
+                        [states[0].mark[i - 1], states[0].mark[i]],
+                        [states[1].mark[i - 1], states[1].mark[i]],
+                        h,
+                    )?;
                     effects[i - 1].push(
-                        effect(
-                            [states[0].mark[i - 1], states[0].mark[i]],
-                            [states[1].mark[i - 1], states[1].mark[i]],
-                            h,
-                        )?,
-                        cash_effect[i - 1],
+                        Mark {
+                            incremental,
+                            retained: None,
+                        },
+                        cash_effect[i - 1].value(),
+                        0.,
                     )?;
                 }
             }
@@ -341,11 +393,11 @@ impl MarketStoppingPolicy<'_> {
                 physical: b.physical,
                 exercise_probabilities: probabilities,
             },
-            locked: estimates[0].estimate(base_change)?,
-            reapplied: estimates[1].estimate(base_change)?,
+            locked: estimates[0].estimate(base_delta)?,
+            reapplied: estimates[1].estimate(base_delta)?,
             boundary: effects[0].estimate(0.)?,
             retrained: retrained
-                .then(|| estimates[2].estimate(base_change))
+                .then(|| estimates[2].estimate(base_delta))
                 .transpose()?,
             training_effect: retrained.then(|| effects[1].estimate(0.)).transpose()?,
             reapplied_flips: flips[1],

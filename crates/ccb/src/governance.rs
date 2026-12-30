@@ -5,9 +5,8 @@
 //! Governance uses supplied legal floors/commitment lengths, not a legal calendar
 //! approximation hidden in the solver. Prices and cashflows are per CB unit.
 use crate::{
-    CbPricingError, ConvertibleMarketSnapshot, CorporateAction, Date, EventKind,
-    ExerciseConflictPriority, InstrumentClass, MissingObservationPolicy, ResolvedConvertibleBond,
-    TriggerRule,
+    CbPricingError, ConvertibleMarketSnapshot, CorporateAction, Date, EventKind, InstrumentClass,
+    MissingObservationPolicy, ResolvedConvertibleBond, TriggerRule,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,17 +41,15 @@ pub(crate) use control_and_refinancing::{
     v11_ratio_cmp, v11_solve, v11_sub, v11_sum, v11_tail, v11_unsigned_cmp, v11_verify,
 };
 pub(crate) use lending_and_arb::{
-    InstValues, InstitutionalFiniteGame, inst_action, inst_add, inst_balance, inst_incomplete,
-    inst_mul, inst_solve, inst_sub, inst_tree, inst_unique, inst_verify,
+    InstValues, InstitutionalFiniteGame, inst_action, inst_add, inst_balance, inst_decimal,
+    inst_incomplete, inst_mul, inst_solve, inst_sub, inst_tree, inst_unique, inst_verify,
 };
 
 use clause_game::{Dyadic1074, ExactVoteCount, is_partial_redemption};
 use hedge_replay::{cb_trade, replay_book, stock_trade};
-use institutional_game::put_precedes_call;
 use lending_and_arb::{
-    inst_decimal, inst_gcd, is_infeasible_institutional, lending_cash, lending_maturity,
-    lending_nominal_ratio, lending_position, lending_ratio, lending_resolved_cash, lending_shares,
-    lending_validate,
+    inst_gcd, is_infeasible_institutional, lending_cash, lending_maturity, lending_nominal_ratio,
+    lending_position, lending_ratio, lending_resolved_cash, lending_shares, lending_validate,
 };
 
 pub mod cliff;

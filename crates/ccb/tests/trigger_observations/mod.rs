@@ -392,12 +392,70 @@ fn rule_fail_scope_is_retained_tail_but_tape_validation_is_global() {
         }
         assert_eq!(replay(&spec, &future, day(3)), Err(CbDataError::LookAhead));
     }
+    let mut revision = closes.clone();
+    revision[0].revision_of = Some("preliminary".into());
+    revision[0].effective_at = Some(day(4));
+    assert_eq!(
+        replay(&spec, &revision, day(3)),
+        Err(CbDataError::LookAhead)
+    );
+    revision[0].effective_at = Some(day(3));
+    assert_eq!(
+        replay(&spec, &revision, day(3)),
+        replay(&spec, &closes, day(3))
+    );
     assert_eq!(replay(&spec, &closes, day(2)), Err(CbDataError::LookAhead));
     closes.swap(0, 1);
     assert_eq!(
         replay(&spec, &closes, day(3)),
         Err(CbDataError::NonChronological)
     );
+}
+
+#[test]
+fn restored_full_counter_wraps_without_losing_ring_position() {
+    let rule = rule(MissingObservationPolicy::Skip, TriggerDirection::AtLeast);
+    let mut raw = serde_json::to_value(FutureTriggerPathState::new(rule).unwrap()).unwrap();
+    raw["cursor"] = serde_json::json!(usize::MAX % rule.window_days);
+    raw["observations_seen"] = serde_json::json!(usize::MAX);
+    let mut state: FutureTriggerPathState = serde_json::from_value(raw).unwrap();
+    for (index, hit) in [true, true, false, false].into_iter().enumerate() {
+        let close = if hit { 10. } else { 9. };
+        assert_eq!(
+            state
+                .try_observe(
+                    day(index as i32),
+                    Some(close),
+                    10.,
+                    ObservationStatus::Traded
+                )
+                .unwrap(),
+            matches!(index, 1 | 2)
+        );
+        state = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+    }
+    state.rule.window_days += 1;
+    let saved = state.clone();
+    assert_eq!(
+        state.try_observe(day(5), Some(10.), 10., ObservationStatus::Traded),
+        Err(CbDataError::InvalidTriggerRule)
+    );
+    assert_eq!(state, saved);
+}
+
+#[test]
+fn incompatible_public_distribution_dimensions_leave_masses_unchanged() {
+    let rule = rule(MissingObservationPolicy::Skip, TriggerDirection::AtLeast);
+    let space = TriggerStateSpace::new(rule, 8).unwrap();
+    let mut dist = TriggerStateDistribution::new(space);
+    dist.advance(1.);
+    let original = dist.clone();
+    dist.space.rule.window_days = 20;
+    dist.advance(1.);
+    assert_eq!(dist.total_probability(), 0.);
+    assert_eq!(dist.active_probability(), 0.);
+    dist.space = space;
+    assert_eq!(dist, original);
 }
 
 #[test]

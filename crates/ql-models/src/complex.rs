@@ -30,8 +30,23 @@ impl<T: Real> Complex<T> {
     pub fn norm_sqr(self) -> T {
         self.re * self.re + self.im * self.im
     }
+    // Scale only where a direct square can overflow or lose precision to underflow.
+    // The common factor cancels, so it can be passive even for active coordinates.
+    #[inline]
+    fn rescaled(self) -> Option<(Self, T)> {
+        let m = self.re.val().abs().max(self.im.val().abs());
+        if (1e-150..=1e150).contains(&m) || m == 0. || !m.is_finite() {
+            None
+        } else {
+            let scale = T::from_f64(m);
+            Some((self / scale, scale))
+        }
+    }
     pub fn abs(self) -> T {
-        self.norm_sqr().sqrt()
+        match self.rescaled() {
+            Some((z, scale)) => z.norm_sqr().sqrt() * scale,
+            None => self.norm_sqr().sqrt(),
+        }
     }
     pub fn conj(self) -> Self {
         Self::new(self.re, -self.im)
@@ -44,18 +59,28 @@ impl<T: Real> Complex<T> {
         if self.re.val() == 0. && self.im.val() == 0. {
             return Self::zero();
         }
-        let r = self.abs();
+        let dominant = |z: Self| {
+            let a = if z.re.val() >= 0. { z.re } else { -z.re };
+            ((z.norm_sqr().sqrt() + a) * 0.5).sqrt()
+        };
+        let u = match self.rescaled() {
+            Some((z, scale)) => dominant(z) * scale.sqrt(),
+            None => dominant(self),
+        };
         if self.re.val() >= 0. {
-            let u = ((r + self.re) * 0.5).sqrt();
             Self::new(u, self.im / (u * 2.))
         } else {
             let sign = if self.im.val() >= 0. { 1. } else { -1. };
-            let v = ((r - self.re) * 0.5).sqrt() * sign;
+            let v = u * sign;
             Self::new(self.im / (v * 2.), v)
         }
     }
     pub fn arg(self) -> T {
-        if self.re.val() != 0. {
+        if self.im.val().abs() > self.re.val().abs() {
+            // Use the bounded ratio even for active points close to the imaginary axis.
+            let vertical = std::f64::consts::FRAC_PI_2.copysign(self.im.val());
+            T::from_f64(vertical) - (self.re / self.im).atan()
+        } else {
             let atan_ratio = (self.im / self.re).atan();
             if self.re.val() > 0. {
                 atan_ratio
@@ -64,16 +89,13 @@ impl<T: Real> Complex<T> {
             } else {
                 atan_ratio - std::f64::consts::PI
             }
-        } else if self.im.val() > 0. {
-            // Smooth atan2 limit on the imaginary axis.  `pi/2` by itself
-            // drops the derivative with respect to a perturbation in Re.
-            T::from_f64(std::f64::consts::FRAC_PI_2) - self.re / self.im
-        } else {
-            T::from_f64(-std::f64::consts::FRAC_PI_2) - self.re / self.im
         }
     }
     pub fn ln(self) -> Self {
-        Self::new(self.abs().ln(), self.arg())
+        match self.rescaled() {
+            Some((z, scale)) => Self::new(z.norm_sqr().ln() * 0.5 + scale.ln(), z.arg()),
+            None => Self::new(self.norm_sqr().sqrt().ln(), self.arg()),
+        }
     }
 }
 impl<T: Real> Add for Complex<T> {
@@ -100,11 +122,26 @@ impl<T: Real> Mul for Complex<T> {
 impl<T: Real> Div for Complex<T> {
     type Output = Self;
     fn div(self, o: Self) -> Self {
-        let d = o.norm_sqr();
-        Self::new(
-            (self.re * o.re + self.im * o.im) / d,
-            (self.im * o.re - self.re * o.im) / d,
-        )
+        let quotient = |a: Self, b: Self| {
+            let d = b.norm_sqr();
+            Self::new(
+                (a.re * b.re + a.im * b.im) / d,
+                (a.im * b.re - a.re * b.im) / d,
+            )
+        };
+        if let Some((b, scale)) = o.rescaled() {
+            // A representable quotient may still overflow the two-term numerator.
+            if scale.val() < 1.
+                && self.re.val().abs().max(self.im.val().abs()) > (f64::MAX / 2.) * scale.val()
+            {
+                return quotient(self, b) / scale;
+            }
+            quotient(self / scale, b)
+        } else if let Some((a, scale)) = self.rescaled() {
+            quotient(a, o) * scale
+        } else {
+            quotient(self, o)
+        }
     }
 }
 impl<T: Real> Neg for Complex<T> {

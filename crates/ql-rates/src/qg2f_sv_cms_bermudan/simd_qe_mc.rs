@@ -2,7 +2,7 @@
 //! 2-pass out-of-sample LSMC, and Andersen-Broadie martingale dual upper-bound engines.
 
 use super::adi_and_lsmc::{
-    Qg2fSvBermudanSteepenerSpec, Qg2fSvBermudanSwaptionSpec, Qg2fSvCmsSpreadSpec, build_time_grid,
+    Qg2fSvBermudanSteepenerSpec, Qg2fSvBermudanSwaptionSpec, Qg2fSvCmsSpreadSpec,
     map_events_to_grid,
 };
 use super::{DualCurveSwapLegs, Qg2fSvError, Qg2fSvModel, checked_df};
@@ -55,11 +55,12 @@ impl Default for Qg2fSvMcConfig {
 }
 
 impl Qg2fSvMcConfig {
-    pub(super) fn validate(
+    pub(super) fn time_grid(
         &self,
-        n_steps: usize,
+        model: &Qg2fSvModel<f64>,
+        events: &[f64],
         n_exercises: usize,
-    ) -> Result<(usize, usize, usize, usize), Qg2fSvError> {
+    ) -> Result<(Vec<f64>, usize, usize, usize, usize), Qg2fSvError> {
         if self.n_train_paths < 8
             || self.n_eval_paths < 8
             || self.steps_per_year == 0
@@ -89,23 +90,26 @@ impl Qg2fSvMcConfig {
         } else {
             (0, 0)
         };
-        let main_work = n_train
-            .checked_add(n_eval)
-            .and_then(|p| p.checked_mul(n_steps))
-            .ok_or_else(|| Qg2fSvError::WorkLimitExceeded("MC path-step overflow".into()))?;
-        let ab_work = ab_out
+        let paths_per_step = ab_out
             .checked_mul(ab_in)
-            .and_then(|v| v.checked_mul(n_exercises.max(1)))
-            .and_then(|v| v.checked_mul(n_steps))
-            .ok_or_else(|| Qg2fSvError::WorkLimitExceeded("AB nested work overflow".into()))?;
-        let total = main_work.saturating_add(ab_work);
-        if total > self.max_work_steps {
-            return Err(Qg2fSvError::WorkLimitExceeded(format!(
-                "MC total path-steps ({total}) exceed max_work_steps ({})",
-                self.max_work_steps
-            )));
-        }
-        Ok((n_train, n_eval, ab_out, ab_in))
+            .and_then(|n| n.checked_mul(n_exercises.max(1)))
+            .and_then(|n| n.checked_add(n_train))
+            .and_then(|n| n.checked_add(n_eval))
+            .ok_or_else(|| Qg2fSvError::WorkLimitExceeded("MC path count overflow".into()))?;
+        let limit = (self.max_work_steps / paths_per_step).min(u32::MAX as usize);
+        let grid = crate::sv_cheyette::grid::build_time_grid(
+            events,
+            model.pillars.iter().map(|p| p.time),
+            self.steps_per_year,
+            self.min_steps,
+            limit,
+        )
+        .ok_or_else(|| {
+            Qg2fSvError::WorkLimitExceeded(format!(
+                "MC time grid exceeds {limit} steps or allocation limit"
+            ))
+        })?;
+        Ok((grid, n_train, n_eval, ab_out, ab_in))
     }
 }
 
@@ -301,7 +305,6 @@ pub(super) struct SimdStepCoeff<S: SimdScalar> {
     d1_v: S,
     gamma1: S,
     gamma2: S,
-    one_plus_ug2: S,
     e1: S,
     e2: S,
     e1_sq: S,
@@ -334,7 +337,6 @@ pub(super) struct SimdModelPrefix<S: SimdScalar> {
     l20: S,
     l21: S,
     l22: S,
-    use_small_eps: bool,
 }
 
 impl<S: SimdScalar> SimdModelPrefix<S> {
@@ -373,7 +375,6 @@ impl<S: SimdScalar> SimdModelPrefix<S> {
             l20,
             l21,
             l22,
-            use_small_eps: eps_v.to_array()[0] <= 1e-5,
         }
     }
 }
@@ -423,7 +424,7 @@ pub(super) fn qe_step_6state_simd<S: SimdScalar>(
     // 1. CIR variance step with smooth C^2 quintic QE blend on psi in [1.2, 1.8]
     //    and cancellation-free survival tail q_tail = norm_cdf(-z_v).
     let v_cur = st.v.max_val(zero);
-    let m = (v_cur * sc.e_v + (one - sc.e_v)).max_val(S::splat(1e-16));
+    let m = (v_cur * sc.e_v + mp.theta_v * sc.d1_v).max_val(S::splat(1e-16));
     let s_tilde_sq =
         (v_cur * sc.e_v * sc.d1_v + mp.theta_v * sc.d1_v * sc.d1_v * half).max_val(S::splat(1e-30));
     let s_tilde = s_tilde_sq.sqrt();
@@ -451,15 +452,17 @@ pub(super) fn qe_step_6state_simd<S: SimdScalar>(
     let w_blend = psi.smooth_heaviside_c2(1.5, 0.3);
     let v_next = (one - w_blend) * v_quad + w_blend * v_exp;
 
-    // Exact zero-drift exponential-mean integrated variance & correlated increments.
+    // Scale the QE innovation by the conditional Brownian variance
+    // E[int V ds | V_t]. For V_t = 1 and epsilon = 0 this gives
+    // sqrt(dt) * z_v independently of the reversion speed.
     let v_bar = (sc.gamma1 * v_cur + sc.gamma2 * v_next).max_val(zero);
-    let i_v = if mp.use_small_eps {
-        let t1 = s_tilde * ((r * two) / (one + r)).sqrt() * z_v;
-        let t2 = mp.eps_v * (s_tilde_sq / (m * (one + r) * two)) * (z_v * z_v - one);
-        sc.one_plus_ug2 * (t1 + t2)
-    } else {
-        sc.one_plus_ug2 * (v_next - m) / mp.eps_v
-    };
+    let expected_clock = (sc.gamma1 * v_cur + sc.gamma2 * m) * S::splat(sc.dt);
+    // Standardize each branch before blending. In the quadratic
+    // branch (v_next - m) / s loses the small vol-of-vol tangent.
+    let z_quad =
+        ((r * two) / (one + r)).sqrt() * z_v + s / (m * (one + r) * two) * (z_v * z_v - one);
+    let z_exp = (v_exp - m) / (psi - one).select_ge_zero(s, one);
+    let i_v = expected_clock.sqrt() * ((one - w_blend) * z_quad + w_blend * z_exp);
     let vbar_dt = v_bar * S::splat(sc.dt);
     let sqrt_vbar_dt = (v_bar - S::splat(1e-28)).select_ge_zero(
         (v_bar.max_val(S::splat(1e-28)) * S::splat(sc.dt)).sqrt(),
@@ -528,25 +531,20 @@ pub(super) fn build_simd_step_coeffs<S: SimdScalar>(
     pillars_s: &[(S, S, S, S, S, S)],
     time_grid: &[f64],
 ) -> Vec<SimdStepCoeff<S>> {
-    let find_pillar = |t_mid: f64| -> (S, S, S, S, S, S) {
-        for (k, &pt) in pillar_times.iter().enumerate() {
-            if t_mid <= pt {
-                return pillars_s[k];
-            }
-        }
-        *pillars_s.last().unwrap()
-    };
+    let mut pillar = 0;
     time_grid
         .windows(2)
         .map(|w| {
             let dt = w[1] - w[0];
-            let (sig_1, sig_2, b_11, b_12, b_21, b_22) = find_pillar(0.5 * (w[0] + w[1]));
+            while pillar + 1 < pillar_times.len() && pillar_times[pillar] < w[1] {
+                pillar += 1;
+            }
+            let (sig_1, sig_2, b_11, b_12, b_21, b_22) = pillars_s[pillar];
             let u_v = theta_v * S::splat(dt);
             let e_v = (-u_v).exp();
             let d1_v = simd_decay_ratio_scalar(u_v) * S::splat(dt);
             let gamma2 = simd_cir_gamma2_scalar(u_v);
             let gamma1 = S::splat(1.0) - gamma2;
-            let one_plus_ug2 = S::splat(1.0) + u_v * gamma2;
 
             let e1 = (-kappa_1 * S::splat(dt)).exp();
             let e2 = (-kappa_2 * S::splat(dt)).exp();
@@ -564,7 +562,6 @@ pub(super) fn build_simd_step_coeffs<S: SimdScalar>(
                 d1_v,
                 gamma1,
                 gamma2,
-                one_plus_ug2,
                 e1,
                 e2,
                 e1_sq: e1 * e1,
@@ -921,15 +918,7 @@ pub fn price_qg2f_sv_cms_spread_qe_mc<
         None => None,
     };
 
-    let mut mandatory: Vec<f64> = model
-        .pillars
-        .iter()
-        .map(|p| p.time)
-        .filter(|&t| t < tf)
-        .collect();
-    mandatory.push(tf);
-    let time_grid = build_time_grid(tf, &mandatory, cfg.steps_per_year, cfg.min_steps);
-    let (_, n_eval, _, _) = cfg.validate(time_grid.len() - 1, 1)?;
+    let (time_grid, _, n_eval, _, _) = cfg.time_grid(model, &[tf], 1)?;
 
     let (mp, steps) = build_primal_prefix_and_steps(model, &time_grid);
     let swap1 = SimdSwapLegs::<F64x8>::build(
@@ -1166,16 +1155,8 @@ pub fn price_qg2f_sv_bermudan_swaption_qe_mc<
     spec.validate()?;
 
     let n_ex = spec.exercises.len();
-    let horizon = spec.exercises[n_ex - 1].exercise_time;
     let ex_times: Vec<f64> = spec.exercises.iter().map(|e| e.exercise_time).collect();
-    let mut mandatory = ex_times.clone();
-    for p in &model.pillars {
-        if p.time < horizon {
-            mandatory.push(p.time);
-        }
-    }
-    let time_grid = build_time_grid(horizon, &mandatory, cfg.steps_per_year, cfg.min_steps);
-    let (n_train, n_eval, ab_out, ab_in) = cfg.validate(time_grid.len() - 1, n_ex)?;
+    let (time_grid, n_train, n_eval, ab_out, ab_in) = cfg.time_grid(model, &ex_times, n_ex)?;
 
     let (ex_step_idx, ex_at_step) = map_events_to_grid(
         &time_grid,
@@ -1723,16 +1704,8 @@ pub fn price_qg2f_sv_bermudan_steepener_qe_mc<
 
     let n_cpn = spec.coupons.len();
     let n_calls = spec.call_indices.len();
-    let horizon = spec.coupons[n_cpn - 1].fixing_time;
     let cpn_times: Vec<f64> = spec.coupons.iter().map(|c| c.fixing_time).collect();
-    let mut mandatory = cpn_times.clone();
-    for p in &model.pillars {
-        if p.time < horizon {
-            mandatory.push(p.time);
-        }
-    }
-    let time_grid = build_time_grid(horizon, &mandatory, cfg.steps_per_year, cfg.min_steps);
-    let (n_train, n_eval, ab_out, ab_in) = cfg.validate(time_grid.len() - 1, n_calls)?;
+    let (time_grid, n_train, n_eval, ab_out, ab_in) = cfg.time_grid(model, &cpn_times, n_calls)?;
 
     let (cpn_step_idx, cpn_at_step) = map_events_to_grid(
         &time_grid,

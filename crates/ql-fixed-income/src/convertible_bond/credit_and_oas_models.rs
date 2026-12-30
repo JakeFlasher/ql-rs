@@ -2,11 +2,14 @@
 //! callable-puttable game, LYON, convertible arbitrage, and pledged exchangeable bond models.
 
 use super::tf_and_afv_pde::{
-    ConvertibleBondSpec, annuity, assert_nonnegative, check_live_bond, coupon_step_table, crr_step,
-    tf_step_discounts, validated_crr_step,
+    ConvertibleBondSpec, annuity, assert_nonnegative, check_live_bond, coupon_step_table,
+    fixed_proxy_step, tf_step_discounts, validated_crr_step,
 };
+use crate::mbs_and_cpi::{logistic_sigmoid, seasoning_ramp};
 use ql_ad::Real;
 use ql_math::norm_cdf;
+use ql_math::scaled_math::{forward_gap, forward_log_ratio};
+use ql_vol::{black_scholes_delta, black_scholes_price, black76_price};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThorpKassoufCalamosConvertibleArbSpec<T: Real = f64> {
@@ -38,30 +41,28 @@ pub struct ThorpKassoufCalamosConvertibleArbReport<T: Real = f64> {
 pub fn analyze_thorp_kassouf_calamos_convertible_arbitrage<T: Real>(
     s: &ThorpKassoufCalamosConvertibleArbSpec<T>,
 ) -> ThorpKassoufCalamosConvertibleArbReport<T> {
-    let t = s.maturity.max_val(T::from_f64(1e-12));
+    let t = s.maturity.max_val(T::zero());
     let parity = s.stock_price * s.conversion_ratio;
-    let y = (s.risk_free_rate + s.credit_spread).max_val(T::from_f64(1e-8));
-    let exp_yt = (-y * t).exp();
-    let coupon_pv = s.annual_coupon_rate * s.face_value * (T::one() - exp_yt) / y;
-    let floor = coupon_pv + s.face_value * exp_yt;
-    let vol = s.implied_volatility.max_val(T::from_f64(1e-8));
-    let vol_sqrt_t = vol * t.sqrt();
-    let d1 = ((s.stock_price / (s.face_value / s.conversion_ratio + T::from_f64(1e-14))).ln()
-        + (s.risk_free_rate - s.stock_dividend_yield + T::from_f64(0.5) * vol * vol) * t)
-        / vol_sqrt_t;
-    let d2 = d1 - vol_sqrt_t;
-    let div_df = (-s.stock_dividend_yield * t).exp();
-    let nd1 = d1.norm_cdf();
-    let call = s.stock_price * div_df * nd1
-        - (s.face_value / s.conversion_ratio) * (-(s.risk_free_rate) * t).exp() * d2.norm_cdf();
-    let theo = floor + call * s.conversion_ratio;
-    let delta = s.conversion_ratio * div_df * nd1;
-    let gamma = s.conversion_ratio * div_df * d1.norm_pdf() / (s.stock_price * vol_sqrt_t);
+    let r = s.risk_free_rate;
+    let q = s.stock_dividend_yield;
+    let y = r + s.credit_spread;
+    let floor = s.face_value * ((-y * t).exp() + s.annual_coupon_rate * annuity(y, t));
+    let vol = s.implied_volatility;
+    let theo = floor + black_scholes_price(parity, s.face_value, vol, t, r, q, true);
+    let delta = s.conversion_ratio * black_scholes_delta(parity, s.face_value, vol, t, r, q, true);
+    let gamma = if vol.val() > 0. && t.val() > 0. && parity.val() > 0. && s.face_value.val() > 0. {
+        let std = vol * t.sqrt();
+        let d1 = forward_log_ratio(parity, s.face_value, (r - q) * t) / std + std * 0.5;
+        s.conversion_ratio * (-q * t).exp() * d1.norm_pdf() / (s.stock_price * std)
+    } else {
+        T::zero()
+    };
     let adv = s.annual_coupon_rate * s.face_value
         + s.short_stock_rebate_rate * s.stock_price * delta
         - s.stock_dividend_yield * s.stock_price * delta
         - s.credit_spread * floor;
-    let pay = (s.convertible_market_price - parity).abs() / (adv.abs() + T::from_f64(1e-14));
+    let denominator = |x: T| if x.val() > 0. { x } else { T::from_f64(1e-14) };
+    let pay = (s.convertible_market_price - parity).abs() / denominator(adv.abs());
     let carry = gamma
         * s.stock_price
         * s.stock_price
@@ -71,8 +72,7 @@ pub fn analyze_thorp_kassouf_calamos_convertible_arbitrage<T: Real>(
         + adv;
     ThorpKassoufCalamosConvertibleArbReport {
         conversion_parity: parity,
-        conversion_premium_ratio: s.convertible_market_price / parity.max_val(T::from_f64(1e-14))
-            - T::one(),
+        conversion_premium_ratio: s.convertible_market_price / denominator(parity) - T::one(),
         straight_bond_investment_floor: floor,
         theoretical_convertible_value: theo,
         delta_neutral_short_shares: delta,
@@ -110,63 +110,63 @@ pub struct DavidsonLevinFourFactorIoPoReport<T: Real = f64> {
 pub fn evaluate_davidson_levin_four_factor_prepayment_io_po<T: Real>(
     s: &DavidsonLevinFourFactorIoPoSpec<T>,
 ) -> DavidsonLevinFourFactorIoPoReport<T> {
-    let mut bal = T::one();
-    let mut dbal_dr = T::zero();
+    // The pool factor tracks prepayment survival before the balloon.
+    // Accumulating its logarithm also preserves very small burnout factors.
+    let mut log_balance = T::zero();
+    let mut dlog_dr = T::zero();
     let mut io = T::zero();
     let mut po = T::zero();
     let mut dio_dr = T::zero();
     let mut dpo_dr = T::zero();
     let n_per = s.num_periods.max(1);
-    let exp_arg = (T::from_f64(-40.0)
-        * (s.gross_wac_rate - s.current_mortgage_rate - T::from_f64(0.005)))
-    .exp();
-    let sig = T::one() / (T::one() + exp_arg);
-    let dsig_drmtg = -T::from_f64(40.0) * exp_arg * sig * sig;
-    let c_m = s.net_passthrough_coupon / T::from_f64(12.0);
-    let exp_neg_oas_dt = (-s.oas_discount_rate / T::from_f64(12.0)).exp();
-    let mut disc = exp_neg_oas_dt;
+    let z = (s.gross_wac_rate - s.current_mortgage_rate - 0.005) * 40.;
+    let sig = logistic_sigmoid(z);
+    let dsig_dr = sig * logistic_sigmoid(-z) * -40.;
+    let coupon = s.net_passthrough_coupon / 12.;
+    let df = (-s.oas_discount_rate / 12.).exp();
+    let mut disc = df;
     for i in 1..=n_per {
-        let age = T::from_f64((i as f64 / 30.0).min(1.0));
-        let bal_safe = bal.max_val(T::from_f64(1e-12));
-        let burnout = (bal_safe.ln() * s.burnout_sensitivity_beta).exp();
-        let dburn_dbal = s.burnout_sensitivity_beta * burnout / bal_safe;
-        let refi = s.max_refi_cpr * burnout * sig;
-        let drefi_dr = s.max_refi_cpr * (dburn_dbal * dbal_dr * sig + burnout * dsig_drmtg);
-        let seas = T::one()
-            + s.seasonality_amplitude * T::from_f64((i as f64 * std::f64::consts::PI / 6.0).sin());
-        let cpr_annual = ((s.base_turnover_cpr * age + refi) * seas)
-            .min_val(T::from_f64(0.95))
-            .max_val(T::from_f64(1e-6));
-        let dcpr_dr = drefi_dr * seas;
-        let one_minus_cpr = (T::one() - cpr_annual).max_val(T::from_f64(1e-6));
-        let smm = T::one() - one_minus_cpr.powf(1.0 / 12.0);
-        let dsmm_dr = (T::one() - smm) / (T::from_f64(12.0) * one_minus_cpr) * dcpr_dr;
-        io += bal * c_m * disc;
-        dio_dr += dbal_dr * c_m * disc;
-        let pre = if i == n_per { bal } else { bal * smm };
-        let dpre_dr = if i == n_per {
-            dbal_dr
+        let bal = log_balance.exp();
+        let dbal_dr = bal * dlog_dr;
+        let burnout = (log_balance * s.burnout_sensitivity_beta).exp();
+        let refi = s.max_refi_cpr * burnout;
+        let seasonal =
+            T::one() + s.seasonality_amplitude * (i as f64 * std::f64::consts::PI / 6.).sin();
+        let raw = (s.base_turnover_cpr * seasoning_ramp(0, i) + refi * sig) * seasonal;
+        let cpr = raw.min_val(T::from_f64(0.95)).max_val(T::from_f64(1e-6));
+        let dcpr_dr = if raw.val() == cpr.val() {
+            refi * (dsig_dr + sig * s.burnout_sensitivity_beta * dlog_dr) * seasonal
         } else {
-            dbal_dr * smm + bal * dsmm_dr
+            T::zero()
         };
-        po += pre * disc;
-        dpo_dr += dpre_dr * disc;
-        let next_bal = bal * (T::one() - smm);
-        dbal_dr = dbal_dr * (T::one() - smm) - bal * dsmm_dr;
-        bal = next_bal;
-        disc *= exp_neg_oas_dt;
+        let log_survival = (-cpr).ln_1p() / 12.;
+        let dlog_survival = -dcpr_dr / ((T::one() - cpr) * 12.);
+        io += bal * coupon * disc;
+        dio_dr += dbal_dr * coupon * disc;
+        let (principal, dprincipal) = if i == n_per {
+            (bal, dbal_dr)
+        } else {
+            let smm = -log_survival.exp_m1();
+            (
+                bal * smm,
+                dbal_dr * smm - bal * (T::one() - smm) * dlog_survival,
+            )
+        };
+        po += principal * disc;
+        dpo_dr += dprincipal * disc;
+        log_balance += log_survival;
+        dlog_dr += dlog_survival;
+        disc *= df;
     }
     let pv = io + po;
-    let avg = T::one()
-        - (bal.max_val(T::from_f64(1e-12)).ln() * T::from_f64(12.0 / (n_per as f64))).exp();
     let err = (pv - io - po) * s.initial_balance;
     DavidsonLevinFourFactorIoPoReport {
-        terminal_pool_factor: bal,
-        average_realized_cpr: avg,
+        terminal_pool_factor: log_balance.exp(),
+        average_realized_cpr: -(log_balance * (12. / n_per as f64)).exp_m1(),
         passthrough_present_value: pv * s.initial_balance,
         io_strip_present_value: io * s.initial_balance,
         po_strip_present_value: po * s.initial_balance,
-        io_po_strip_conservation_error: (err * err + T::from_f64(1e-30)).sqrt(),
+        io_po_strip_conservation_error: err.abs(),
         io_effective_rate_sensitivity: dio_dr * s.initial_balance,
         po_effective_rate_sensitivity: dpo_dr * s.initial_balance,
     }
@@ -200,47 +200,51 @@ pub struct TsiveriotisFernandesSplitConvertibleReport<T: Real = f64> {
     pub single_rate_risky_discount_wedge: T,
 }
 
+/// European conversion with a continuous coupon strip. Deterministic
+/// redemption ties settle in shares, as in the TF lattice.
 pub fn evaluate_tsiveriotis_fernandes_split_discount_convertible<T: Real>(
     spec: &TsiveriotisFernandesSplitConvertibleSpec<T>,
 ) -> TsiveriotisFernandesSplitConvertibleReport<T> {
-    let s0 = spec.stock_price_s0.max_val(T::from_f64(1.0));
-    let cr = spec.conversion_ratio_cr.max_val(T::from_f64(0.01));
-    let par = spec.par_redemption_value.max_val(T::from_f64(10.0));
-    let c = spec.annual_coupon_rate_c.max_val(T::zero());
+    let parity =
+        spec.stock_price_s0.max_val(T::zero()) * spec.conversion_ratio_cr.max_val(T::zero());
+    let par = spec.par_redemption_value.max_val(T::zero());
     let r = spec.risk_free_rate_r;
     let sc = spec.credit_spread_sc;
     assert_nonnegative([sc], "finite nonnegative credit spread required");
     let q = spec.dividend_yield_q;
-    let sig = spec.equity_volatility_sigma.max_val(T::from_f64(0.05));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
-
-    let parity = cr * s0;
+    let sig = spec.equity_volatility_sigma;
+    let t = spec.maturity_years_t.max_val(T::zero());
     let r_risky = r + sc;
-    let df_risky = (-r_risky * t).exp();
-    let coupon_pv_risky = par * c * annuity(r_risky, t);
-    let bond_floor = coupon_pv_risky + par * df_risky;
+    let debt = par * (-r_risky * t).exp();
+    let coupons = par * spec.annual_coupon_rate_c.max_val(T::zero()) * annuity(r_risky, t);
+    let bond_floor = coupons + debt;
+    let equity = parity * (-q * t).exp();
 
-    let k_conv = par / cr;
-    let std = sig * t.sqrt();
-    let d1 = ((s0 / k_conv).ln() + (r - q + T::from_f64(0.5) * sig * sig) * t) / std;
-    let d2 = d1 - std;
-    let p_conv = norm_cdf(d2);
-    let nd1 = norm_cdf(d1);
-
-    // Tsiveriotis-Fernandes (1998) split:
-    // Equity-settled component E_0 is discounted at risk-free rate r (no credit spread on own stock delivery);
-    // Cash-only debt component U_0 (non-conversion principal + coupons) is discounted at r + s_c:
-    let eq_comp = cr * s0 * (-q * t).exp() * nd1;
-    let cash_comp = coupon_pv_risky + par * df_risky * (T::one() - p_conv);
+    // The cash and share legs use the cash and share numeraires respectively.
+    // Compute the opposite normal tails directly for small redemption claims.
+    let carry = (r - q) * t;
+    let (p_conv, eq_comp, cash_comp) =
+        if t.val() > 0. && sig.val() > 0. && parity.val() > 0. && par.val() > 0. {
+            let width = sig * t.sqrt();
+            let d = forward_log_ratio(parity, par, carry) / width;
+            let d2 = d - width * 0.5;
+            (
+                norm_cdf(d2),
+                equity * norm_cdf(d + width * 0.5),
+                coupons + debt * norm_cdf(-d2),
+            )
+        } else if forward_gap(parity, par, carry, parity * carry.exp()).val() >= 0. {
+            (T::one(), equity, coupons)
+        } else {
+            (T::zero(), T::zero(), bond_floor)
+        };
     let tf_val = eq_comp + cash_comp;
-
-    // Naive single-rate risky discounting applies (r + s_c) to the embedded call as well:
-    let call_risky = df_risky * (cr * s0 * ((r - q) * t).exp() * nd1 - par * p_conv);
-    let single_risky_val = bond_floor + call_risky;
-    let wedge = tf_val - single_risky_val;
-
-    let w_eq = eq_comp / tf_val.max_val(T::from_f64(1.0));
-    let r_blended = (T::one() - w_eq) * r_risky + w_eq * r;
+    let wedge = -eq_comp * (-sc * t).exp_m1();
+    let r_blended = if tf_val.val() > 0. {
+        r + sc * (cash_comp / tf_val)
+    } else {
+        r_risky
+    };
 
     TsiveriotisFernandesSplitConvertibleReport {
         parity_conversion_value: parity,
@@ -284,61 +288,38 @@ pub struct BrennanSchwartzCallablePuttableCbReport<T: Real = f64> {
     pub effective_equity_dollar_delta: T,
 }
 
+/// Option decomposition proxy. The issuer call has half weight and the put
+/// on the straight bond sits halfway through the term.
 pub fn evaluate_brennan_schwartz_callable_puttable_convertible_game<T: Real>(
     spec: &BrennanSchwartzCallablePuttableCbSpec<T>,
 ) -> BrennanSchwartzCallablePuttableCbReport<T> {
-    let s0 = spec.stock_price_s0.max_val(T::from_f64(1.0));
-    let n_c = spec.conversion_ratio_n_c.max_val(T::from_f64(0.01));
-    let par = spec.par_notional_n.max_val(T::from_f64(1.0));
-    let c = spec.coupon_rate_c;
+    let n_c = spec.conversion_ratio_n_c.max_val(T::zero());
+    let parity = n_c * spec.stock_price_s0.max_val(T::zero());
+    let par = spec.par_notional_n.max_val(T::zero());
     let r = spec.risk_free_rate_r;
-    let s_c = spec.credit_spread_s_c.max_val(T::from_f64(0.0005));
+    let sc = spec.credit_spread_s_c.max_val(T::zero());
     let q = spec.dividend_yield_q;
-    let sig_s = spec.equity_volatility_sigma_s.max_val(T::from_f64(0.02));
-    let k_put = spec.investor_put_price_k_put.max_val(T::from_f64(1.0));
-    let k_call = spec
-        .issuer_call_trigger_price_k_call
-        .max_val(par + T::from_f64(1.0));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
-
-    let y_risky = (r + s_c).max_val(T::from_f64(1e-4));
-    let df_risky = (-y_risky * t).exp();
-    let b_floor = par * ((c / y_risky) * (T::one() - df_risky) + df_risky);
-    let parity = n_c * s0;
-
-    let sqrt_t = t.sqrt();
-    let std_s = sig_s * sqrt_t;
-    let df_r = (-r * t).exp();
-    let df_q = (-q * t).exp();
-    let drift_t = (r - q + T::from_f64(0.5) * sig_s * sig_s) * t;
-
-    // Conversion call option on n_c shares above effective per-share bond floor strike:
-    let k_conv = (b_floor / n_c).max_val(T::from_f64(0.1));
-    let d1_conv = ((s0 / k_conv).ln() + drift_t) / std_s;
-    let d2_conv = d1_conv - std_s;
-    let nd1_conv = norm_cdf(d1_conv);
-    let c_conv = n_c * (s0 * df_q * nd1_conv - k_conv * df_r * norm_cdf(d2_conv));
-
-    // Issuer forced-conversion call option above per-share call trigger S_call* = K_call / n_c:
-    let s_call_star = (k_call / n_c).max_val(k_conv + T::from_f64(0.5));
-    let d1_call = ((s0 / s_call_star).ln() + drift_t) / std_s;
-    let d2_call = d1_call - std_s;
-    let nd1_call = norm_cdf(d1_call);
-    // Call protection attenuates issuer call-forcing by 0.5 over the life of the bond:
-    let call_giveup =
-        T::from_f64(0.5) * n_c * (s0 * df_q * nd1_call - s_call_star * df_r * norm_cdf(d2_call));
-
-    // Investor put floor option at intermediate put date T_p = 0.5 * T on the risky bond floor:
-    let t_p = T::from_f64(0.5) * t;
-    let sig_b = T::from_f64(0.06) + T::from_f64(0.5) * t * s_c;
-    let std_b = sig_b * t_p.sqrt();
-    let d1_put = ((b_floor / k_put).ln() + T::from_f64(0.5) * sig_b * sig_b * t_p) / std_b;
-    let d2_put = d1_put - std_b;
-    let p_floor = (-r * t_p).exp() * (k_put * norm_cdf(-d2_put) - b_floor * norm_cdf(-d1_put));
-
+    let vol = spec.equity_volatility_sigma_s;
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let y = r + sc;
+    let b_floor = par * (spec.coupon_rate_c * annuity(y, t) + (-y * t).exp());
+    let call = |strike| black_scholes_price(parity, strike, vol, t, r, q, true);
+    let delta = |strike| black_scholes_delta(parity, strike, vol, t, r, q, true);
+    let k_call = spec.issuer_call_trigger_price_k_call.max_val(T::zero());
+    let c_conv = call(b_floor);
+    let call_giveup = call(k_call) * 0.5;
+    let eq_delta = n_c * (delta(b_floor) - delta(k_call) * 0.5);
+    let t_p = t * 0.5;
+    let sig_b = T::from_f64(0.06) + t_p * sc;
+    let p_floor = black76_price(
+        b_floor,
+        spec.investor_put_price_k_put.max_val(T::zero()),
+        sig_b,
+        t_p,
+        (-r * t_p).exp(),
+        false,
+    );
     let cb_fair = b_floor + c_conv + p_floor - call_giveup;
-    let eq_delta = n_c * df_q * (nd1_conv - T::from_f64(0.5) * nd1_call);
-
     BrennanSchwartzCallablePuttableCbReport {
         straight_risky_bond_floor: b_floor,
         conversion_parity_value: parity,
@@ -392,65 +373,54 @@ pub struct TsiveriotisFernandesConvertibleAnalytics<T: Real> {
 
 /// Evaluates the Tsiveriotis–Fernandes (1998) coupled two-component $(V, U)$ backward induction on a
 /// 4-step binomial lattice with smooth conversion and call exercise boundaries.
+/// If CRR would imply a negative probability, the two log moves are equally
+/// likely and centered so the expected stock is the forward.
 pub fn evaluate_tsiveriotis_fernandes_convertible_bond_credit_split<T: Real>(
     spec: &TsiveriotisFernandesConvertibleSpec<T>,
 ) -> TsiveriotisFernandesConvertibleAnalytics<T> {
     const STEPS: usize = 4;
-    let t = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-    let dt = t / T::from_f64(STEPS as f64);
-    let sig = spec.equity_volatility_sigma.max_val(T::from_f64(1e-4));
-    let sig_sqrt_dt = sig * dt.sqrt();
-    let (_, _, p_up) = crr_step(spec.risk_free_rate_r - spec.dividend_yield_q, sig, dt);
+    let dt = spec.maturity_years_t.max_val(T::zero()) / STEPS as f64;
+    let (node, p_up) = fixed_proxy_step(
+        spec.risk_free_rate_r - spec.dividend_yield_q,
+        spec.equity_volatility_sigma.max_val(T::zero()),
+        dt,
+    );
     let p_dn = T::one() - p_up;
-
     let (df_rf, df_risky) = tf_step_discounts(spec.risk_free_rate_r, spec.credit_spread_sc, dt);
-    let step_coupon = spec.par_value * spec.coupon_rate_c * dt;
-    let final_redemption = spec.par_value;
-    let temp = spec.par_value * T::from_f64(0.06);
+    let coupon = spec.par_value * spec.coupon_rate_c * dt;
+    let temp = spec.par_value * 0.06;
+    let parity = |n: usize, j: usize| spec.conversion_ratio_gamma * node(spec.spot_price_s0, n, j);
 
-    let mut v_nodes = [T::zero(); STEPS + 1];
-    let mut u_nodes = [T::zero(); STEPS + 1];
-
-    // Terminal payoff at step N
-    for j in 0..=STEPS {
-        let up_pow = (2 * j as isize - STEPS as isize) as f64;
-        let s_nj = spec.spot_price_s0 * (sig_sqrt_dt * T::from_f64(up_pow)).exp();
-        let cv_nj = spec.conversion_ratio_gamma * s_nj;
-        let pi_conv = T::one() / (T::one() + (-(cv_nj - final_redemption) / temp).exp());
-        v_nodes[j] = pi_conv * cv_nj + (T::one() - pi_conv) * final_redemption;
-        u_nodes[j] = (T::one() - pi_conv) * final_redemption;
-    }
-
-    // Backward induction across steps n = STEPS-1 ..= 0
-    for n in (0..STEPS).rev() {
+    let mut cash = [T::zero(); STEPS + 1];
+    let mut equity = [T::zero(); STEPS + 1];
+    for n in (0..=STEPS).rev() {
         for j in 0..=n {
-            let up_pow = (2 * j as isize - n as isize) as f64;
-            let s_nj = spec.spot_price_s0 * (sig_sqrt_dt * T::from_f64(up_pow)).exp();
-            let cv_nj = spec.conversion_ratio_gamma * s_nj;
-
-            // Cash-only part + period coupon discounted at risky rate r + s_c
-            let u_cont = df_risky * (p_up * u_nodes[j + 1] + p_dn * u_nodes[j] + step_coupon);
-            // Equity part E = V - U discounted at risk-free rate r
-            let e_up = v_nodes[j + 1] - u_nodes[j + 1];
-            let e_dn = v_nodes[j] - u_nodes[j];
-            let e_cont = df_rf * (p_up * e_up + p_dn * e_dn);
-            let v_cont = u_cont + e_cont;
-
-            // Smooth issuer call at K_call and smooth holder conversion at cv_nj
-            let pi_call = T::one() / (T::one() + (-(v_cont - spec.call_price_k) / temp).exp());
-            let v_after_call = (T::one() - pi_call) * v_cont + pi_call * spec.call_price_k;
-            let u_after_call = (T::one() - pi_call) * u_cont + pi_call * spec.call_price_k;
-
-            let pi_conv = T::one() / (T::one() + (-(cv_nj - v_after_call) / temp).exp());
-            v_nodes[j] = pi_conv * cv_nj + (T::one() - pi_conv) * v_after_call;
-            u_nodes[j] = (T::one() - pi_conv) * u_after_call;
+            let conversion = parity(n, j);
+            let (debt, shares) = if n == STEPS {
+                (spec.par_value, T::zero())
+            } else {
+                let debt = df_risky * (p_up * cash[j + 1] + p_dn * cash[j] + coupon);
+                let shares = df_rf * (p_up * equity[j + 1] + p_dn * equity[j]);
+                let call = (debt + shares - spec.call_price_k) / temp;
+                let keep = logistic_sigmoid(-call);
+                (
+                    keep * debt + logistic_sigmoid(call) * spec.call_price_k,
+                    keep * shares,
+                )
+            };
+            let election = (conversion - (debt + shares)) / temp;
+            let keep = logistic_sigmoid(-election);
+            cash[j] = keep * debt;
+            equity[j] = logistic_sigmoid(election) * conversion + keep * shares;
         }
     }
-
-    let v0 = v_nodes[0];
-    let u0 = u_nodes[0];
-    let e0 = v0 - u0;
-    let s_eff = spec.credit_spread_sc * (u0 / v0.max_val(T::from_f64(1e-6)));
+    let (u0, e0) = (cash[0], equity[0]);
+    let v0 = u0 + e0;
+    let s_eff = if v0.val() > 0. {
+        spec.credit_spread_sc * (u0 / v0)
+    } else {
+        T::zero()
+    };
 
     TsiveriotisFernandesConvertibleAnalytics {
         convertible_bond_value: v0,
@@ -499,6 +469,9 @@ pub struct AndersenBuffumConvertibleBondAnalytics<T: Real> {
 /// Evaluates the Andersen & Buffum (2004) / Ayache, Forsyth & Vetzal (2003) convertible bond
 /// under equity-linked default hazard $\lambda(S) = \lambda_0 (S_0 / S)^p$ where stock drops
 /// to zero on default (requiring total-return drift compensation $r + \lambda(S)$ on surviving paths).
+/// The one-step approximation samples hazard at the two unshifted shocks.
+/// If the compensated forward falls outside those shocks, equally likely
+/// log moves around the forward preserve its mean and the given log variance.
 pub fn evaluate_andersen_buffum_equity_linked_hazard_convertible_bond<T: Real>(
     spec: &AndersenBuffumConvertibleBondSpec<T>,
 ) -> AndersenBuffumConvertibleBondAnalytics<T> {
@@ -510,42 +483,29 @@ pub fn evaluate_andersen_buffum_equity_linked_hazard_convertible_bond<T: Real>(
     let p_el = spec.hazard_power_elasticity_p;
     let half = T::from_f64(0.5);
 
-    // Surviving binomial stock nodes S_u, S_d over dt = 1.0 with jump-to-default drift r + lam0
-    let u = sig.exp();
-    let d = T::one() / u;
-    let s_u = s0 * u;
-    let s_d = s0 * d;
-
-    // State-dependent hazard intensities lambda(S_u), lambda(S_d)
-    let lam_u = lam0 * (s0 / s_u).pow(p_el);
-    let lam_d = lam0 * (s0 / s_d).pow(p_el);
+    // Estimate hazard on the unshifted up/down shocks before compensating
+    // the surviving stock return for default.
+    let lam_u = lam0 * (-sig * p_el).exp();
+    let lam_d = lam0 * (sig * p_el).exp();
     let lam_eff = half * (lam0 + half * (lam_u + lam_d));
 
     let surv_prob = (-lam_eff).exp();
-    // Conditional on survival, E[S_1 | survive] = S_0 * exp(r + lam_eff)
-    let q_u = ((r + lam_eff).exp() - d) / (u - d);
+    let (node, q_u) = fixed_proxy_step(r + lam_eff, sig, T::one());
     let q_d = T::one() - q_u;
-
     let cpn = par * spec.coupon_rate_c;
     let straight_redemption = par + cpn;
-    let conv_u = spec.conversion_ratio * s_u + cpn;
-    let conv_d = spec.conversion_ratio * s_d + cpn;
-
-    // Smooth max(conversion, straight_redemption) at u and d
-    let eps_sm = T::from_f64(1e-6);
-    let diff_u = conv_u - straight_redemption;
-    let diff_d = conv_d - straight_redemption;
-    let payoff_u = straight_redemption + half * (diff_u + (diff_u * diff_u + eps_sm).sqrt());
-    let payoff_d = straight_redemption + half * (diff_d + (diff_d * diff_d + eps_sm).sqrt());
+    // The discounted conditional stock leg is exactly spot. Price just
+    // the excess of the smoothed floor over conversion on the tree.
+    let put = |up| {
+        let shares = spec.conversion_ratio * node(s0, 1, up);
+        crate::callable_bond::exercise_bound(T::zero(), par - shares, 1., 1e-3).0
+    };
+    let floor = q_u * put(1) + q_d * put(0);
 
     let df = (-r).exp();
-    let default_recovery_payoff = par * spec.bond_recovery_rate_r;
-
-    let straight_val =
-        df * (surv_prob * straight_redemption + (T::one() - surv_prob) * default_recovery_payoff);
-    let cb_val = df
-        * (surv_prob * (q_u * payoff_u + q_d * payoff_d)
-            + (T::one() - surv_prob) * default_recovery_payoff);
+    let recovery = -(-lam_eff).exp_m1() * par * spec.bond_recovery_rate_r;
+    let straight_val = df * (surv_prob * straight_redemption + recovery);
+    let cb_val = spec.conversion_ratio * s0 + df * (surv_prob * (cpn + floor) + recovery);
 
     AndersenBuffumConvertibleBondAnalytics {
         down_state_hazard_intensity: lam_d,
@@ -609,24 +569,22 @@ pub fn evaluate_pennacchi_sundaresan_coco_at1_trigger_valuation<T: Real>(
     let r = spec.risk_free_rate_r;
     let t = spec.horizon_years_t;
 
-    let b_c = (c_trig / c0).ln();
-    let sig2 = sig_c * sig_c;
-    let nu_c = mu_c - T::from_f64(0.5) * sig2;
-    let std_t = sig_c * t.sqrt();
-
-    let z1 = (b_c - nu_c * t) / std_t;
-    let z2 = (b_c + nu_c * t) / std_t;
-    let refl_weight = (T::from_f64(2.0) * nu_c * b_c / sig2).exp();
-    let p_trig = norm_cdf(z1) + refl_weight * norm_cdf(z2);
-
+    let drift = mu_c - sig_c * sig_c * 0.5;
+    let (p_trig, survived) = crate::coco_bond::lower_barrier(c0, c_trig, drift, sig_c)(t);
     let eq_dilution_loss = T::from_f64(0.5) * lwd * (T::one() - c_trig / c0);
     let lgt = (T::one() - chi) * lwd + chi * eq_dilution_loss;
 
     let df = (-r * t).exp();
     let risky_annuity = annuity(r, t) * (T::one() - T::from_f64(0.5) * p_trig);
-    let expected_redemption = T::one() - lgt * p_trig;
+    let expected_redemption = survived + (T::one() - lgt) * p_trig;
     let price_pct = T::from_f64(100.0) * (q * risky_annuity + df * expected_redemption);
-    let spread_bps = T::from_f64(10_000.0) * (-expected_redemption.ln() / t);
+    let loss = lgt * p_trig;
+    let log_cash = if loss.val() < 0.5 {
+        (-loss).ln_1p()
+    } else {
+        expected_redemption.ln()
+    };
+    let spread_bps = -log_cash * 10000. / t;
 
     PennacchiSundaresanCocoAt1TriggerAnalytics {
         first_passage_trigger_probability: p_trig,

@@ -223,3 +223,47 @@ fn seasoned_price_does_not_round_a_nonzero_cash_strike_gap_to_zero() {
         }
     }
 }
+
+#[test]
+fn observed_forward_start_combines_all_cash_scales_before_rounding() {
+    let curve = EquityDiscountCurve::new(
+        date(0),
+        DayCounter::Act365Fixed,
+        vec![(date(150), 1.), (date(163), 1e-100)],
+    )
+    .unwrap();
+    let m = HestonEquityMarket {
+        spot: f64::NAN,
+        params: params(),
+        funding: &curve,
+        dividends: &curve,
+        model_clock: &DayCounter::Act365Fixed,
+    };
+    let fix =
+        EquityFixings::try_new(&index(), vec![(date(60), 1e-300), (date(150), 2e-300)]).unwrap();
+    for (units, expected) in [
+        (ForwardStartUnits::Currency, 1e-200),
+        (ForwardStartUnits::Ratio, 1e100),
+    ] {
+        let trade = DatedHestonForwardStart::new(
+            index(),
+            (date(60), date(150), date(163)),
+            1.,
+            1e200,
+            OptionType::Call,
+            units,
+        )
+        .unwrap();
+        let p = trade
+            .price(
+                date(150),
+                &m,
+                &fix,
+                true,
+                ForwardStartIntegration::default(),
+            )
+            .unwrap();
+        assert!((p.price / expected - 1.).abs() < 1e-12, "{p:?}");
+        assert_eq!(p.evaluations, 0);
+    }
+}

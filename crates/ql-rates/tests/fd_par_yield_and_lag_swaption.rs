@@ -619,7 +619,7 @@ fn fd_swaptions_request_fixings_only_for_live_index_exposure() {
     };
     let tail_pv = price(&tail, delayed, D::one(), &empty).map(Result::unwrap);
     let full_pv = price(&full, delayed, D::one(), &empty).map(Result::unwrap);
-    assert_eq!(full_pv, tail_pv);
+    assert_eq!(full_pv.map(D::into_parts), tail_pv.map(D::into_parts));
     let passive = price(&full, notice, D::zero(), &empty).map(Result::unwrap);
     let active = D::variable(0.0, 0);
     assert!(
@@ -2845,4 +2845,68 @@ fn fd_par_yield_swap_rate_matches_try_cashflows_npv_at_yield_across_day_counters
             .to_string()
             .contains("supported")
     );
+}
+
+#[test]
+fn deterministic_fd_engines_retain_sub_ulp_signed_index_growth() {
+    type D = Dual2<1>;
+    let today = ymd(2025, 1, 3);
+    let dc = DayCounter::Act365Fixed;
+    let ibor = clean_ibor_6m();
+    let history = IndexFixings::empty(&ibor);
+    let fd_hw = FdHullWhiteSwaptionEngine::new(12, 21, 0, 1e-5, FdSwaptionScheme::CrankNicolson);
+    let fd_g2 = FdG2SwaptionEngine::new(12, 13, 13, 0, 1e-5, FdSwaptionScheme::Hundsdorfer);
+    let hw = HullWhite1F {
+        a: D::from_value(0.03),
+        sigma: D::zero(),
+    };
+    let g2 = G2PlusPlus {
+        a: hw.a,
+        b: D::from_value(0.10),
+        sigma: D::zero(),
+        eta: D::zero(),
+        rho: D::zero(),
+    };
+    let disc = FlatForwardCurve::new(today, D::zero());
+    for r in [-1e-20_f64, 1e-20] {
+        let forward = FlatForwardCurve::new(today, D::variable(r, 0));
+        let market = IndexMarket {
+            as_of: today,
+            history: &history,
+            policy: FixingPolicy::default(),
+            forward: &forward,
+            curve_clock: &dc,
+        };
+        let side = if r > 0. {
+            SwapType::Payer
+        } else {
+            SwapType::Receiver
+        };
+        for exercise in [today, today.add_days(365)] {
+            let end = exercise.add_months(6, false);
+            let swap = build_clean_swap(ibor.clone(), exercise, end, Period::Months(6), side, 1.);
+            let tau = dc.year_fraction(exercise, end, None, None);
+            let s = DatedEuropeanSwaption::new(
+                swap,
+                exercise,
+                D::zero(),
+                D::zero(),
+                DatedSwaptionSettlement::Physical,
+            )
+            .unwrap();
+            let expected = (D::variable(r, 0) * tau).exp_m1() * r.signum();
+            for pv in [
+                fd_hw.price_european(&s, &hw, &market, &disc, &dc, &dc),
+                fd_g2.price_european(&s, &g2, &market, &disc, &dc, &dc),
+            ] {
+                let v = pv.unwrap();
+                assert!(
+                    (v.val / expected.val - 1.).abs() < 1e-14,
+                    "{v:?} vs {expected:?}"
+                );
+                assert!((v.d1[0] - expected.d1[0]).abs() < 1e-14);
+                assert!((v.d2[0][0] - expected.d2[0][0]).abs() < 1e-14);
+            }
+        }
+    }
 }

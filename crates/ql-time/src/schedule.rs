@@ -2,6 +2,9 @@ use crate::{BitsetCalendar, BusinessDayConvention, Date, Frequency, Period, Time
 use smallvec::SmallVec;
 use std::sync::Arc;
 
+/// Maximum number of intervals in an automatically generated schedule.
+pub const MAX_SCHEDULE_PERIODS: usize = 1_000_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DateGenerationRule {
     Backward,
@@ -208,8 +211,19 @@ impl ScheduleBuilder {
             ));
         }
         let convention = self.convention;
-        let term = self.termination_convention.unwrap_or(convention);
+        let term = if modern_cds {
+            BusinessDayConvention::Unadjusted
+        } else {
+            self.termination_convention.unwrap_or(convention)
+        };
         let adjust = |d, c| self.calendar.try_adjust(d, c);
+        // Defer collisions involving a different termination roll until each
+        // boundary has its own adjustment. This also covers backward generation.
+        let distinct = |a, b| -> Result<bool, TimeError> {
+            Ok(a != b
+                && ((term != convention && (a == end || b == end))
+                    || adjust(a, convention)? != adjust(b, convention)?))
+        };
         let mut dates = SmallVec::<[Date; 64]>::new();
         let mut regular = SmallVec::<[bool; 64]>::new();
         if start == end {
@@ -271,7 +285,7 @@ impl ScheduleBuilder {
                 // Every regular roll uses the same seed. Rolling Jan 31 from Feb 28
                 // instead would permanently drift to the 28th.
                 let count = step.periods_between(seed, stop);
-                if count > 1_000_000 {
+                if count > MAX_SCHEDULE_PERIODS as i64 {
                     return Err(TimeError::InvalidSchedule(
                         "schedule exceeds one million periods",
                     ));
@@ -284,8 +298,7 @@ impl ScheduleBuilder {
                         && (d.year(), d.month()) == (stop.year(), stop.month())
                         && self.calendar.try_is_end_of_month(stop)?
                     {
-                        if adjust(*dates.last().unwrap(), convention)? != adjust(stop, convention)?
-                        {
+                        if distinct(*dates.last().unwrap(), stop)? {
                             dates.push(stop);
                             regular.push(true);
                         }
@@ -294,21 +307,20 @@ impl ScheduleBuilder {
                     if if backward { d < stop } else { d > stop } {
                         break;
                     }
-                    if adjust(*dates.last().unwrap(), convention)? != adjust(d, convention)? {
+                    if distinct(*dates.last().unwrap(), d)? {
                         dates.push(d);
                         regular.push(true);
                     }
                 }
                 if let Some(d) = exit_stub {
                     let prev = *dates.last().unwrap();
-                    if adjust(prev, convention)? != adjust(d, convention)? {
+                    if distinct(prev, d)? {
                         dates.push(d);
                         regular.push(is_regular_step(prev, d, direction)?);
                     }
                 }
-                let finish_conv = if backward { convention } else { term };
                 let prev = *dates.last().unwrap();
-                if adjust(prev, finish_conv)? != adjust(finish, finish_conv)? {
+                if distinct(prev, finish)? {
                     let d = if twentieth {
                         next_twentieth(finish, self.rule)?
                     } else {
@@ -337,19 +349,23 @@ impl ScheduleBuilder {
                     let (y, m, _) = d.ymd();
                     *d = Date::from_ymd(y, m, crate::days_in_month(y, m))?;
                 }
-                if !(i == 0 && self.rule == OldCds || i == last_index && modern_cds) {
+                if !(i == 0 && self.rule == OldCds) {
                     *d = adjust(*d, if i == last_index { term } else { convention })?;
                 }
             }
             // A roll can coincide with, or run past, an endpoint. Keep the
             // contractual endpoint and flag a truncated adjacent period as a stub.
-            if dates[last_index - 1] >= dates[last_index] && dates.len() > 2 {
-                regular[last_index - 2] = dates[last_index - 1] == dates[last_index];
-                dates.remove(last_index - 1);
+            while dates.len() > 2 {
+                let i = dates.len() - 1;
+                if dates[i - 1] < dates[i] {
+                    break;
+                }
+                regular[i - 2] &= dates[i - 1] == dates[i];
+                dates.remove(i - 1);
                 regular.pop();
             }
             if dates.len() > 2 && dates[1] <= dates[0] {
-                regular[1] = dates[1] == dates[0];
+                regular[1] &= dates[1] == dates[0];
                 dates.remove(1);
                 regular.remove(0);
             }

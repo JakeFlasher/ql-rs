@@ -19,9 +19,10 @@
 //!   optimality Implicit Function Theorem (IFT) sensitivities assembled via `Dual2<P>` COS strips.
 //! - Multi-period inhomogeneous Sato cubic B-spline `BPROJ`, `APROJ` (with $O(K\log K)$ Type-1
 //!   Gaussian NUFFT), and forward-start/cliquet engines, plus Lo–Skindilias $M_v$-state `sinh`
-//!   CIR `CTMC-BPROJ` barrier/Bermudan and forward-start/cliquet engines for `TimeChangedLevy`.
+//!   CIR `CTMC-BPROJ` barrier/Bermudan and cliquet engines and affine forward returns for `TimeChangedLevy`.
 
 pub mod calibration_and_exotics;
+mod forward;
 pub mod nig_and_sato;
 pub mod tclp_cir;
 
@@ -298,18 +299,20 @@ impl<T: Real> Cx<T> {
     }
 }
 
-/// Smooth real $\phi_1(x) = (1 - e^{-x})/x$ with a 16-term Horner guard near $x = 0$.
+/// Weights for the initial and long-run levels, $\phi_1(x)$ and $1-\phi_1(x)$.
 #[inline]
-pub(crate) fn real_phi1<T: Real>(x: T) -> T {
+pub(crate) fn decay_weights<T: Real>(x: T) -> (T, T) {
     if x.val().abs() < 0.05 {
         let neg = -x;
         let mut sum = T::from_f64(1.0 / 17.0);
-        for m in (1..=16).rev() {
+        for m in (2..=16).rev() {
             sum = (T::one() + neg * sum) / m as f64;
         }
-        sum
+        let drift = x * sum;
+        (T::one() - drift, drift)
     } else {
-        -(-x).exp_m1() / x
+        let initial = -(-x).exp_m1() / x;
+        (initial, T::one() - initial)
     }
 }
 
@@ -474,18 +477,57 @@ impl<T: Real> Jet4<T> {
     }
 }
 
+// A linear term in the exponent cancels with the martingale drift. For
+// tiny jumps, subtract the mean analytically before multiplying by intensity.
+// Public raw exponents and compensators retain their original definitions.
+pub(crate) trait PricingExponent<T: Real>: LevyModel<T> {
+    fn pricing_exponent(&self, u: T, beta: T) -> (T, T) {
+        self.centered_exponent(u, beta).unwrap_or_else(|| {
+            if beta.val() == 0. && !beta.has_nonzero_derivative_lanes() {
+                self.char_exponent(u)
+            } else {
+                self.char_exponent_shifted(u, beta)
+            }
+        })
+    }
+
+    // At the stock moment, keep the small frequency contribution separate.
+    // The zero-frequency difference supplies derivatives of an active shift.
+    fn compensated_shifted(&self, u: T, eta: T, scale: T, omega: T) -> Cx<T> {
+        let (v, beta) = (scale * u, scale * eta);
+        let (re, im) = self.pricing_exponent(v, beta);
+        let mut real = re + eta * omega;
+        if eta.val() == 1.
+            && let Some(delta) = self.tilted_real_exponent(v, beta)
+        {
+            real = delta;
+            if eta.has_nonzero_derivative_lanes() {
+                real += self.pricing_exponent(T::zero(), beta).0 + eta * omega;
+            }
+        }
+        Cx::new(real, im + u * omega)
+    }
+
+    fn pricing_compensator(&self) -> T {
+        self.centered_exponent(T::zero(), T::one())
+            .map_or_else(|| self.martingale_compensator(), |(re, _)| -re)
+    }
+}
+
+impl<T: Real, L: LevyModel<T>> PricingExponent<T> for L {}
+
 // ============================================================================
-// 3. Exact Unit-Time Raw Cumulants (kappa_1, kappa_2, kappa_3, kappa_4)
+// 3. Unit-Time Pricing Cumulants (kappa_1, kappa_2, kappa_3, kappa_4)
 // ============================================================================
 
-/// Extract exact uncompensated unit-time cumulants $(\kappa_1, \kappa_2, \kappa_3, \kappa_4)$ of
-/// any [`LevyModel`] `L` (excluding deterministic carry $r - q$ and martingale compensator $\omega_L$).
+/// Extract unit-time pricing cumulants $(\kappa_1, \kappa_2, \kappa_3, \kappa_4)$ of
+/// the pricing exponent (excluding deterministic carry $r - q$ and its compensator $\omega_L$).
 ///
 /// $(\kappa_1, \kappa_2, \kappa_4)$ come directly from [`LevyModel::cumulants`]; $\kappa_3$ uses
 /// an exact pure-Gaussian short-circuit or an analytic 32-point Cauchy-circle contour integral of
 /// $K(w) = \psi(-iw)$ strictly inside the model's certified exponential-moment strip (zero finite
 /// differences; $O(4^{-29}) \approx 10^{-17}$ truncation error across `f64`, `Dual`, `Dual2`, and `TapeVar`).
-pub(crate) fn levy_unit_raw_cumulants<T: Real, L: LevyModel<T>>(
+pub(crate) fn levy_unit_pricing_cumulants<T: Real, L: LevyModel<T>>(
     model: &L,
 ) -> Result<(T, T, T, T), TimeChangedSatoError> {
     if model.exponential_moment_is_finite(1.0)? == Some(false) {
@@ -493,7 +535,7 @@ pub(crate) fn levy_unit_raw_cumulants<T: Real, L: LevyModel<T>>(
             "Levy model lacks finite first exponential stock moment",
         ));
     }
-    let comp = model.martingale_compensator();
+    let comp = model.pricing_compensator();
     let (c1_total, c2, c4) = model.cumulants(T::zero(), T::zero(), T::one());
     if ![comp, c1_total, c2, c4]
         .iter()
@@ -509,30 +551,25 @@ pub(crate) fn levy_unit_raw_cumulants<T: Real, L: LevyModel<T>>(
     }
 
     // Locate an analytic Cauchy circle radius R <= 0.25 * R_strip strictly inside the moment strip.
-    let mut radius = 0.5_f64;
-    let mut found = false;
-    for _ in 0..20 {
-        let pos_ok = model.exponential_moment_is_finite(4.0 * radius)? != Some(false);
-        let neg_ok = model.exponential_moment_is_finite(-4.0 * radius)? != Some(false);
-        if pos_ok && neg_ok {
-            let (pr, pi) = model.char_exponent_shifted(T::zero(), T::from_f64(radius));
-            let (nr, ni) = model.char_exponent_shifted(T::zero(), T::from_f64(-radius));
-            if pr.all_lanes_finite()
-                && pi.all_lanes_finite()
-                && nr.all_lanes_finite()
-                && ni.all_lanes_finite()
-            {
-                found = true;
-                break;
+    let radius = ql_ad::TapeScope::probe(|| {
+        let mut radius = 0.5_f64;
+        for _ in 0..20 {
+            let ok = |r: f64| -> Result<bool, TimeChangedSatoError> {
+                if model.exponential_moment_is_finite(4. * r)? == Some(false) {
+                    return Ok(false);
+                }
+                let (re, im) = model.pricing_exponent(T::zero(), T::from_f64(r));
+                Ok(re.all_lanes_finite() && im.all_lanes_finite())
+            };
+            if ok(radius)? && ok(-radius)? {
+                return Ok(radius);
             }
+            radius *= 0.5;
         }
-        radius *= 0.5;
-    }
-    if !found {
-        return Err(TimeChangedSatoError::MomentStripViolated(
+        Err(TimeChangedSatoError::MomentStripViolated(
             "cannot find analytic strip radius for Cauchy cumulant extraction",
-        ));
-    }
+        ))
+    })?;
 
     const N_CAUCHY: usize = 32;
     let mut sum = T::zero();
@@ -540,7 +577,7 @@ pub(crate) fn levy_unit_raw_cumulants<T: Real, L: LevyModel<T>>(
         let theta = std::f64::consts::TAU * (k as f64) / (N_CAUCHY as f64);
         let u = T::from_f64(radius * theta.sin());
         let beta = T::from_f64(radius * theta.cos());
-        let (re_k, im_k) = model.char_exponent_shifted(u, beta);
+        let (re_k, im_k) = model.pricing_exponent(u, beta);
         let (s3, c3) = (3.0 * theta).sin_cos();
         sum += re_k * c3 + im_k * s3;
     }
@@ -808,20 +845,24 @@ impl SimdCx {
         }
     }
     #[inline]
-    pub(crate) fn one_minus_exp_neg(self) -> Self {
+    pub(crate) fn phi1_phi2(self) -> (Self, Self) {
         let small = self.abs().simd_lt(F64x8::splat(0.05));
-        let direct = Self::splat(1.0, 0.0).sub(self.neg().exp());
+        let one = Self::splat(1.0, 0.0);
+        let safe = Self::select(small, one, self);
+        let phi1 = one.sub(safe.neg().exp()).div(safe);
+        let phi2 = one.sub(phi1).div(safe);
         if !small.any() {
-            return direct;
+            return (phi1, phi2);
         }
-        let neg_z = self.neg();
-        let mut sum = Self::splat(1.0 / 17.0, 0.0);
-        for m in (1..=16).rev() {
-            sum = Self::splat(1.0, 0.0)
-                .add(neg_z.mul(sum))
-                .scale(F64x8::splat(1.0 / m as f64));
+        let z = Self::select(small, self, Self::splat(0., 0.));
+        let mut sum = Self::splat(1.0 / 18.0, 0.0);
+        for m in (2..=17).rev() {
+            sum = one.sub(z.mul(sum)).scale(F64x8::splat(1.0 / m as f64));
         }
-        Self::select(small, self.mul(sum), direct)
+        (
+            Self::select(small, one.sub(z.mul(sum)), phi1),
+            Self::select(small, sum, phi2),
+        )
     }
 }
 
@@ -832,15 +873,16 @@ pub(crate) trait LevySimdCharExponent: LevyModel<f64> {
 
 impl<L: LevyModel<f64>> LevySimdCharExponent for L {
     default fn char_exponent_simd(&self, u: F64x8) -> (F64x8, F64x8) {
-        let arr = u.to_array();
-        let (mut re, mut im) = ([0.0_f64; 8], [0.0_f64; 8]);
-        for i in 0..8 {
-            let (r, m) = self.char_exponent(arr[i]);
-            re[i] = r;
-            im[i] = m;
-        }
-        (F64x8::from_array(re), F64x8::from_array(im))
+        scalar_exponents(self, u)
     }
+}
+
+fn scalar_exponents(model: &impl LevyModel<f64>, u: F64x8) -> (F64x8, F64x8) {
+    let pairs = u.to_array().map(|x| model.pricing_exponent(x, 0.));
+    (
+        F64x8::from_array(pairs.map(|p| p.0)),
+        F64x8::from_array(pairs.map(|p| p.1)),
+    )
 }
 
 impl LevySimdCharExponent for BlackScholesLevy<f64> {
@@ -856,6 +898,9 @@ impl LevySimdCharExponent for BlackScholesLevy<f64> {
 impl LevySimdCharExponent for NormalInverseGaussian<f64> {
     #[inline]
     fn char_exponent_simd(&self, u: F64x8) -> (F64x8, F64x8) {
+        if self.center_drift() {
+            return scalar_exponents(self, u);
+        }
         self.char_exponent_simd_impl(u)
     }
 }
@@ -863,6 +908,9 @@ impl LevySimdCharExponent for NormalInverseGaussian<f64> {
 impl LevySimdCharExponent for VarianceGamma<f64> {
     #[inline]
     fn char_exponent_simd(&self, u: F64x8) -> (F64x8, F64x8) {
+        if self.center_drift() {
+            return scalar_exponents(self, u);
+        }
         let cr = F64x8::splat(0.5 * self.sigma * self.sigma) * u * u;
         let ci = F64x8::splat(-self.theta) * u;
         let nu = F64x8::splat(self.nu);
@@ -891,6 +939,9 @@ impl LevySimdCharExponent for VarianceGamma<f64> {
 impl LevySimdCharExponent for KouJumpDiffusion<f64> {
     #[inline]
     fn char_exponent_simd(&self, u: F64x8) -> (F64x8, F64x8) {
+        if self.centered_exponent(0., 0.).is_some() {
+            return scalar_exponents(self, u);
+        }
         let u2 = u * u;
         let (e1, e2) = (F64x8::splat(self.eta1), F64x8::splat(self.eta2));
         let (e1_sq, e2_sq) = (e1 * e1, e2 * e2);
@@ -899,7 +950,7 @@ impl LevySimdCharExponent for KouJumpDiffusion<f64> {
         let (d1, d2) = (e1_sq + u2, e2_sq + u2);
         (
             F64x8::splat(-0.5 * self.sigma * self.sigma) * u2
-                + lam * (p_up * e1_sq / d1 + p_dn * e2_sq / d2 - F64x8::splat(1.0)),
+                - lam * (p_up * (u2 / d1) + p_dn * (u2 / d2)),
             lam * u * (p_up * e1 / d1 - p_dn * e2 / d2),
         )
     }
@@ -908,6 +959,14 @@ impl LevySimdCharExponent for KouJumpDiffusion<f64> {
 impl LevySimdCharExponent for MertonJumpDiffusion<f64> {
     #[inline]
     fn char_exponent_simd(&self, u: F64x8) -> (F64x8, F64x8) {
+        // Near zero the scalar expm1/half-angle form avoids cancellation.
+        if self.centered_exponent(0., 0.).is_some()
+            || (u.abs() * F64x8::splat(self.mu_j.abs() + self.delta_j))
+                .simd_lt(F64x8::splat(0.01))
+                .any()
+        {
+            return scalar_exponents(self, u);
+        }
         let u2 = u * u;
         let e = <F64x8 as SimdReal>::exp(F64x8::splat(-0.5 * self.delta_j * self.delta_j) * u2);
         let (s, c) = simd_sin_cos(F64x8::splat(self.mu_j) * u);
@@ -922,15 +981,8 @@ impl LevySimdCharExponent for MertonJumpDiffusion<f64> {
 impl LevySimdCharExponent for CgmyProcess<f64> {
     #[inline]
     fn char_exponent_simd(&self, u: F64x8) -> (F64x8, F64x8) {
-        if (self.y - 1.0).abs() < 1e-3 {
-            let arr = u.to_array();
-            let (mut re, mut im) = ([0.0_f64; 8], [0.0_f64; 8]);
-            for i in 0..8 {
-                let (r, m) = self.char_exponent(arr[i]);
-                re[i] = r;
-                im[i] = m;
-            }
-            return (F64x8::from_array(re), F64x8::from_array(im));
+        if self.center_drift() || self.y < 1e-3 || (self.y - 1.0).abs() < 1e-3 {
+            return scalar_exponents(self, u);
         }
         let gny = gamma_real(2.0 - self.y) / (self.y * (self.y - 1.0));
         let (m, g, y) = (
@@ -969,36 +1021,8 @@ impl LevySimdCharExponent for LevyComponent<f64> {
 }
 
 // ============================================================================
-// 5. Dense Cholesky, Partial-Pivoting LU, and Complex [6/6] Padé Matrix Exp
+// 5. Dense Cholesky and Complex [6/6] Padé Matrix Exp
 // ============================================================================
-
-pub(crate) fn cholesky_factor(a: &[f64], n: usize) -> Option<Vec<f64>> {
-    if n == 0 || a.len() != n * n {
-        return None;
-    }
-    let mut l = vec![0.0_f64; n * n];
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = if i == j {
-                a[i * n + i]
-            } else {
-                0.5 * (a[i * n + j] + a[j * n + i])
-            };
-            for k in 0..j {
-                sum -= l[i * n + k] * l[j * n + k];
-            }
-            if i == j {
-                if !sum.is_finite() || sum <= 1e-18 {
-                    return None;
-                }
-                l[i * n + j] = sum.sqrt();
-            } else {
-                l[i * n + j] = sum / l[j * n + j];
-            }
-        }
-    }
-    Some(l)
-}
 
 /// Factor symmetric positive-definite `a` ($n \times n$) via diagonal-scaled Cholesky
 /// $D^{-1} A D^{-1} = L_s L_s^\top$, returning $L = D L_s$ iff every diagonal entry is
@@ -1024,7 +1048,7 @@ pub(crate) fn cholesky_factor_scaled_spd(
     let mut max_l = 0.0_f64;
     for i in 0..n {
         for j in 0..=i {
-            let sym_ij = 0.5 * (a[i * n + j] + a[j * n + i]);
+            let sym_ij = a[i * n + j].midpoint(a[j * n + i]);
             if !sym_ij.is_finite() {
                 return None;
             }
@@ -1061,7 +1085,8 @@ pub(crate) fn cholesky_factor_scaled_spd(
     Some(l)
 }
 
-pub(crate) fn cholesky_solve_from_factor(l: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+pub(crate) fn cholesky_solve(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+    let l = cholesky_factor_scaled_spd(a, n, 0.)?;
     let mut y = vec![0.0_f64; n];
     for i in 0..n {
         let mut sum = b[i];
@@ -1079,94 +1104,6 @@ pub(crate) fn cholesky_solve_from_factor(l: &[f64], b: &[f64], n: usize) -> Opti
         x[i] = sum / l[i * n + i];
     }
     x.iter().all(|v| v.is_finite()).then_some(x)
-}
-
-pub(crate) fn cholesky_solve(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
-    let l = cholesky_factor(a, n)?;
-    cholesky_solve_from_factor(&l, b, n)
-}
-
-pub(crate) fn lu_factor(
-    a_in: &[f64],
-    n: usize,
-) -> Result<(Vec<f64>, Vec<usize>), TimeChangedSatoError> {
-    let mut a = a_in.to_vec();
-    let mut piv: Vec<usize> = (0..n).collect();
-    for col in 0..n {
-        let mut best_row = col;
-        let mut best_val = a[col * n + col].abs();
-        for r in (col + 1)..n {
-            let v = a[r * n + col].abs();
-            if v > best_val {
-                best_val = v;
-                best_row = r;
-            }
-        }
-        if !best_val.is_finite() || best_val < 1e-14 {
-            return Err(TimeChangedSatoError::CalibrationFailed(
-                "singular matrix in dense LU factorization",
-            ));
-        }
-        if best_row != col {
-            piv.swap(col, best_row);
-            for j in 0..n {
-                a.swap(col * n + j, best_row * n + j);
-            }
-        }
-        let diag = a[col * n + col];
-        for r in (col + 1)..n {
-            let mult = a[r * n + col] / diag;
-            a[r * n + col] = mult;
-            for j in (col + 1)..n {
-                a[r * n + j] -= mult * a[col * n + j];
-            }
-        }
-    }
-    Ok((a, piv))
-}
-
-pub(crate) fn lu_solve_vec(lu: &[f64], piv: &[usize], b: &[f64], n: usize) -> Vec<f64> {
-    let mut y = vec![0.0_f64; n];
-    for i in 0..n {
-        let mut sum = b[piv[i]];
-        for k in 0..i {
-            sum -= lu[i * n + k] * y[k];
-        }
-        y[i] = sum;
-    }
-    let mut x = vec![0.0_f64; n];
-    for i in (0..n).rev() {
-        let mut sum = y[i];
-        for k in (i + 1)..n {
-            sum -= lu[i * n + k] * x[k];
-        }
-        x[i] = sum / lu[i * n + i];
-    }
-    x
-}
-
-pub(crate) fn lu_solve_transpose_vec(lu: &[f64], piv: &[usize], b: &[f64], n: usize) -> Vec<f64> {
-    let mut y = vec![0.0_f64; n];
-    for i in 0..n {
-        let mut sum = b[i];
-        for k in 0..i {
-            sum -= lu[k * n + i] * y[k];
-        }
-        y[i] = sum / lu[i * n + i];
-    }
-    let mut z = vec![0.0_f64; n];
-    for i in (0..n).rev() {
-        let mut sum = y[i];
-        for k in (i + 1)..n {
-            sum -= lu[k * n + i] * z[k];
-        }
-        z[i] = sum;
-    }
-    let mut x = vec![0.0_f64; n];
-    for i in 0..n {
-        x[piv[i]] = z[i];
-    }
-    x
 }
 
 pub(crate) fn cplx_mat_exp<T: Real>(
@@ -1193,14 +1130,6 @@ pub(crate) fn dual_cubic_symbol<T: Real>(xi: T) -> T {
 #[inline]
 pub(crate) fn cubic_bspline_exp_moment<T: Real>(dx: T) -> T {
     crate::proj::bspline_exp_moment(dx, ProjSplineOrder::Cubic)
-}
-
-pub(crate) fn proj_cumulant_half_width<T: Real>(
-    c1: T,
-    c2: T,
-    c4: T,
-) -> Result<T, TimeChangedSatoError> {
-    Ok(crate::proj::cumulant_half_width(c1, c2, c4)?)
 }
 
 pub(crate) fn project_cubic_from_cf<T: Real>(
@@ -1286,12 +1215,13 @@ pub(crate) fn nufft_type1_pos_i<T: Real>(
             continue;
         }
         let s_p = (y_p - x_shift) * inv_hr;
-        let c = s_p.val().round() as isize;
-        let d = s_p - T::from_f64(c as f64);
+        let center = s_p.val().round();
+        let c = center.rem_euclid(m_r as f64) as isize;
+        let d = s_p - T::from_f64(center);
         let e0 = w_p * (-(d * d) * INV_FOUR_SIG2).exp();
         let step = (d * (2.0 * INV_FOUR_SIG2)).exp();
         let inv_step = T::one() / step;
-        grid[c.rem_euclid(m_r_isize) as usize].0 += e0;
+        grid[c as usize].0 += e0;
         let (mut pow_pos, mut pow_neg) = (T::one(), T::one());
         for (m, &gm) in gauss_m.iter().enumerate().skip(1) {
             pow_pos *= step;
@@ -1352,17 +1282,13 @@ fn cubic_bspline_subintegral<T: Real>(u_a: T, u_b: T) -> T {
     sum
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn clipped_return_cf_from_betas<T: Real>(
+fn clipped_return_weights<T: Real>(
     betas: &[T],
     x_min: T,
     dx: T,
     local_floor: T,
     local_cap: T,
-    d_xi: T,
-    n_clq: usize,
-    ds_period: T,
-) -> Vec<(T, T)> {
+) -> (T, T, Vec<T>, Vec<T>) {
     let k_basis = betas.len();
     let (x_f, x_c) = (local_floor.ln_1p(), local_cap.ln_1p());
     let (neg2, pos2) = (T::from_f64(-2.0), T::from_f64(2.0));
@@ -1380,8 +1306,9 @@ pub(crate) fn clipped_return_cf_from_betas<T: Real>(
             p_hi += b_j * dx * cubic_bspline_subintegral(lo, pos2);
         }
     }
-    let cell_lo = ((x_f.val() - x_min.val()) / dx.val()).floor() as isize - 1;
-    let cell_hi = ((x_c.val() - x_min.val()) / dx.val()).ceil() as isize + 1;
+    // Outside these cells all four contributing spline coefficients vanish.
+    let cell_lo = (((x_f.val() - x_min.val()) / dx.val()).floor() - 1.).max(-2.) as isize;
+    let cell_hi = (((x_c.val() - x_min.val()) / dx.val()).ceil() + 1.).min(k_basis as f64) as isize;
     let (mut y_pts, mut w_pts) = (Vec::new(), Vec::new());
     for c_idx in cell_lo..=cell_hi {
         let seg_a = x_min + dx * c_idx as f64;
@@ -1410,6 +1337,22 @@ pub(crate) fn clipped_return_cf_from_betas<T: Real>(
             w_pts.push(span * GL5_UNIT_WEIGHTS[q] * f_val);
         }
     }
+    (p_lo, p_hi, y_pts, w_pts)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn clipped_return_cf_from_betas<T: Real>(
+    betas: &[T],
+    x_min: T,
+    dx: T,
+    local_floor: T,
+    local_cap: T,
+    d_xi: T,
+    n_clq: usize,
+    ds_period: T,
+) -> Vec<(T, T)> {
+    let (p_lo, p_hi, y_pts, w_pts) =
+        clipped_return_weights(betas, x_min, dx, local_floor, local_cap);
     let mut cf = nufft_type1_pos_i(&y_pts, &w_pts, T::zero(), ds_period, n_clq);
     for (ell, slot) in cf.iter_mut().enumerate() {
         let xi = d_xi * ell as f64;

@@ -1137,3 +1137,830 @@ fn cliff_stock_loan_open_partial_full_return_zero_residual_and_corrupted_lot_rej
     .unwrap_err();
     assert!(err.to_string().contains("conservation"));
 }
+
+fn election(series_id: &BondSeriesIdV17, units: u64) -> W17K3aActionV17 {
+    W17K3aActionV17::ElectConversion {
+        series_id: series_id.clone(),
+        units,
+    }
+}
+
+#[test]
+fn registered_lot_eligibility_and_large_book_are_checked_before_election() {
+    let mut c = base_config(false);
+    c.lots[0].registered_at = at(2024, 7, 3, 0);
+    let s = initialize_w17_k3a_v17(&c).unwrap();
+    let t = &c.terms[0];
+    assert!(
+        step_node(
+            &c,
+            &s,
+            0,
+            W17K3aNodeKindV17::Settlement,
+            t.conversion_from.clone(),
+            "A",
+            election(&t.series_id, 1)
+        )
+        .is_err()
+    );
+    c.lots[0].units = u64::MAX;
+    c.lots.push(W17K3aBondLotV17 {
+        lot_id: "B".into(),
+        units: 1,
+        registered_at: t.issue_end.clone(),
+        ..c.lots[0].clone()
+    });
+    let s = initialize_w17_k3a_v17(&c).unwrap();
+    let q = step_node(
+        &c,
+        &s,
+        0,
+        W17K3aNodeKindV17::Settlement,
+        t.conversion_from.clone(),
+        "A",
+        election(&t.series_id, 1),
+    )
+    .unwrap()
+    .state;
+    assert_eq!(q.bond_lots[0].units, u64::MAX);
+    assert_eq!(q.bond_lots[2].units, 0);
+    let q = step_node(
+        &c,
+        &s,
+        0,
+        W17K3aNodeKindV17::Settlement,
+        t.conversion_through.clone(),
+        "A",
+        election(&t.series_id, 1),
+    )
+    .unwrap()
+    .state;
+    assert_eq!(q.bond_lots[0].units, u64::MAX - 1);
+}
+
+#[test]
+fn conversion_rounding_is_combined_within_each_session_only() {
+    let mut c = base_config(false);
+    c.terms[0].conversion_price_fen = ExactRatio::integer(60);
+    c.terms[0].conversion_through = at(2024, 7, 3, 4);
+    c.lots[0].units = 4;
+    let t = &c.terms[0];
+    let sid = &t.series_id;
+    let s = initialize_w17_k3a_v17(&c).unwrap();
+    let key = (sid.clone(), ActorIdV11("A".into()));
+    for (days, expected_shares, tail) in [([2, 2, 2], 5, 0), ([2, 2, 3], 4, 60), ([2, 3, 3], 4, 60)]
+    {
+        let mut s = s.clone();
+        for (i, day) in days.into_iter().enumerate() {
+            s = step_node(
+                &c,
+                &s,
+                i,
+                W17K3aNodeKindV17::Settlement,
+                at(2024, 7, day, i as u16),
+                "A",
+                election(sid, 1),
+            )
+            .unwrap()
+            .state;
+        }
+        let s = step_node(
+            &c,
+            &s,
+            3,
+            W17K3aNodeKindV17::Settlement,
+            at(2024, 7, 4, 0),
+            "A",
+            W17K3aActionV17::Wait,
+        )
+        .unwrap()
+        .state;
+        assert!(s.pending_share_entitlements.is_empty());
+        assert_eq!(s.registered_shares[&key], expected_shares);
+        assert_eq!(s.conversion_cash_tails_fen[&key], ExactRatio::integer(tail));
+        assert_eq!(u128::from(expected_shares) * 60 + tail, 300);
+    }
+}
+
+fn claim_config() -> W17K3aConfigV17 {
+    let mut c = base_config(false);
+    for (name, amount) in [("A:one", 75), ("A:two", 125)] {
+        c.opening_claims.push(W17K3aClaimV17 {
+            claim_id: name.into(),
+            holder: ActorIdV11("A".into()),
+            series_id: c.terms[0].series_id.clone(),
+            principal_fen: ExactRatio::integer(amount),
+            interest_fen: ExactRatio::integer(0),
+            admitted_fen: ExactRatio::integer(amount),
+            priority: W17K3aClaimPriorityV17::PariPassu,
+        });
+    }
+    c.defaults.push(W17K3aDefaultFactV17 {
+        default_id: "D".into(),
+        at: at(2024, 1, 3, 0),
+        evidence: "missed".into(),
+        mandate: "terms".into(),
+        claim_ids: vec!["A:one".into(), "A:two".into()],
+    });
+    c.external_enforcement_funding_fen
+        .insert("D".into(), ExactRatio::integer(200));
+    c
+}
+fn enforce(c: &W17K3aConfigV17) -> W17K3aStateV17 {
+    let s = initialize_w17_k3a_v17(c).unwrap();
+    let s = step_node(
+        c,
+        &s,
+        0,
+        W17K3aNodeKindV17::Default,
+        at(2024, 1, 3, 0),
+        "trustee",
+        W17K3aActionV17::DeclareDefault {
+            default_id: "D".into(),
+        },
+    )
+    .unwrap()
+    .state;
+    step_node(
+        c,
+        &s,
+        1,
+        W17K3aNodeKindV17::Enforcement,
+        at(2024, 1, 4, 0),
+        "trustee",
+        W17K3aActionV17::TrusteeEnforce {
+            default_id: "D".into(),
+        },
+    )
+    .unwrap()
+    .state
+}
+fn payment(name: &str, amount: u128) -> W17K3aActionV17 {
+    W17K3aActionV17::Pay {
+        claim_id: name.into(),
+        fen: ExactRatio::integer(amount),
+    }
+}
+#[test]
+fn same_holder_recoveries_are_capped_by_claim_and_conserve_the_funded_pool() {
+    let c = claim_config();
+    for order in [
+        [("A:one", 75), ("A:two", 125)],
+        [("A:two", 125), ("A:one", 75)],
+    ] {
+        let mut s = enforce(&c);
+        for (i, (name, amount)) in order.iter().enumerate() {
+            s = step_node(
+                &c,
+                &s,
+                2 + i,
+                W17K3aNodeKindV17::Enforcement,
+                at(2024, 1, 5, i as u16),
+                "trustee",
+                payment(name, *amount),
+            )
+            .unwrap()
+            .state;
+            assert!(
+                step_node(
+                    &c,
+                    &s,
+                    4 + i,
+                    W17K3aNodeKindV17::Enforcement,
+                    at(2024, 1, 8, 0),
+                    "trustee",
+                    payment(name, 1)
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(
+            s.holder_recoveries_fen[&ActorIdV11("A".into())],
+            ExactRatio::integer(200)
+        );
+        assert_eq!(s.trustee_escrow_fen, ExactRatio::integer(0));
+        assert_eq!(s.residual_cash_fen, ExactRatio::integer(0));
+    }
+}
+#[test]
+fn declared_default_cannot_borrow_another_mandates_enforcement_or_funding() {
+    let mut c = claim_config();
+    c.defaults[0].claim_ids = vec!["A:one".into()];
+    c.defaults.push(W17K3aDefaultFactV17 {
+        default_id: "E".into(),
+        claim_ids: vec!["A:two".into()],
+        ..c.defaults[0].clone()
+    });
+    let s = enforce(&c);
+    let s = step_node(
+        &c,
+        &s,
+        2,
+        W17K3aNodeKindV17::Default,
+        at(2024, 1, 5, 0),
+        "trustee",
+        W17K3aActionV17::DeclareDefault {
+            default_id: "E".into(),
+        },
+    )
+    .unwrap()
+    .state;
+    let pay = |s| {
+        step_node(
+            &c,
+            s,
+            4,
+            W17K3aNodeKindV17::Enforcement,
+            at(2024, 1, 8, 0),
+            "trustee",
+            payment("A:two", 10),
+        )
+    };
+    assert!(pay(&s).is_err());
+    let s = step_node(
+        &c,
+        &s,
+        3,
+        W17K3aNodeKindV17::Enforcement,
+        at(2024, 1, 5, 1),
+        "trustee",
+        W17K3aActionV17::TrusteeEnforce {
+            default_id: "E".into(),
+        },
+    )
+    .unwrap()
+    .state;
+    assert!(pay(&s).is_err());
+}
+#[test]
+fn tampering_with_title_escrow_tail_or_recovery_invalidates_the_public_state() {
+    let c = claim_config();
+    let s = enforce(&c);
+    for field in 0..7 {
+        let mut q = s.clone();
+        match field {
+            0 => q.bond_lots[0].holder = ActorIdV11("B".into()),
+            1 => q.trustee_escrow_fen = ExactRatio::integer(1000),
+            2 => {
+                q.cash_fen
+                    .insert(ActorIdV11("A".into()), ExactRatio::integer(50));
+            }
+            3 => {
+                q.holder_recoveries_fen
+                    .insert(ActorIdV11("A".into()), ExactRatio::integer(10));
+            }
+            4 => q.recovery_fen = ExactRatio::integer(1),
+            5 => q.trustee_cost_fen = ExactRatio::integer(1),
+            _ => {
+                q.conversion_cash_tails_fen.insert(
+                    (c.terms[0].series_id.clone(), ActorIdV11("B".into())),
+                    ExactRatio::integer(1),
+                );
+            }
+        }
+        q.residual_cash_fen = q.trustee_escrow_fen.clone();
+        assert!(validate_w17_k3a_state_v17(&c, &q).is_err(), "field {field}");
+    }
+}
+
+fn meeting_step(
+    c: &W17K3aConfigV17,
+    s: &W17K3aStateV17,
+    day: u8,
+    phase: u16,
+    kind: W17K3aNodeKindV17,
+    actor: &str,
+    a: W17K3aActionV17,
+) -> Result<W17K3aStateV17, CbPricingError> {
+    step_node(c, s, day as usize, kind, at(2024, 1, day, phase), actor, a).map(|t| t.state)
+}
+#[test]
+fn self_convening_requires_the_noticed_series_and_real_registered_par() {
+    use W17K3aNodeKindV17 as N;
+    let mut c = base_config(true);
+    c.meetings[0].emergency_notice_source = Some("trustee default".into());
+    c.lots.push(W17K3aBondLotV17 {
+        lot_id: "B".into(),
+        holder: ActorIdV11("B".into()),
+        units: 18,
+        ..c.lots[0].clone()
+    });
+    c.terms.push(W17K3aTermsV17 {
+        series_id: BondSeriesIdV17("other".into()),
+        ..c.terms[0].clone()
+    });
+    c.lots.push(W17K3aBondLotV17 {
+        lot_id: "other".into(),
+        holder: ActorIdV11("other".into()),
+        series_id: c.terms[1].series_id.clone(),
+        units: 50,
+        ..c.lots[0].clone()
+    });
+    let start = |cfg: &W17K3aConfigV17, actor: &str, day: u8, par: u128| {
+        let s = initialize_w17_k3a_v17(cfg).unwrap();
+        meeting_step(
+            cfg,
+            &s,
+            day,
+            0,
+            N::Notice,
+            actor,
+            W17K3aActionV17::SelfConvene {
+                meeting_id: cfg.meetings[0].meeting_id.clone(),
+                caller_par: ExactRatio::integer(par),
+            },
+        )
+    };
+    assert!(start(&c, "A", 3, 200).is_ok());
+    for (actor, day, par) in [
+        ("A", 3, 100),
+        ("A", 3, 300),
+        ("A", 2, 200),
+        ("other", 3, 5000),
+        ("issuer", 3, 300),
+        ("trustee", 3, 500),
+    ] {
+        assert!(start(&c, actor, day, par).is_err(), "{actor}/{day}/{par}");
+    }
+    c.lots[0].registered_at = at(2024, 1, 4, 0);
+    assert!(start(&c, "A", 3, 200).is_err());
+}
+#[test]
+fn wide_threshold_and_frozen_record_are_verified_against_the_actual_ballots() {
+    use W17K3aActionV17 as A;
+    use W17K3aNodeKindV17 as N;
+    let mut c = base_config(true);
+    let mid = c.meetings[0].meeting_id.clone();
+    c.meetings[0].threshold = ExactRatio::new(u128::MAX - 1, u128::MAX).unwrap();
+    c.meetings[0].quorum = c.meetings[0].threshold.clone();
+    let mut s = initialize_w17_k3a_v17(&c).unwrap();
+    let close = || A::CloseMeeting {
+        meeting_id: mid.clone(),
+    };
+    let vote = || A::Vote {
+        meeting_id: mid.clone(),
+        lot_id: "A".into(),
+        yes: true,
+    };
+    s = meeting_step(
+        &c,
+        &s,
+        3,
+        0,
+        N::Notice,
+        "issuer",
+        A::CallMeeting {
+            meeting_id: mid.clone(),
+        },
+    )
+    .unwrap();
+    s = meeting_step(&c, &s, 4, 0, N::Record, "issuer", A::Wait).unwrap();
+    let mut bad = s.clone();
+    bad.frozen_record_lots
+        .get_mut(&mid)
+        .unwrap()
+        .insert("A".into(), 3);
+    assert!(validate_w17_k3a_state_v17(&c, &bad).is_err());
+    let attend = A::Attend {
+        meeting_id: mid.clone(),
+        lot_id: "A".into(),
+    };
+    assert!(meeting_step(&c, &s, 5, 0, N::Settlement, "A", attend.clone()).is_err());
+    s = meeting_step(&c, &s, 5, 0, N::Vote, "A", attend).unwrap();
+    s = meeting_step(&c, &s, 5, 1, N::Vote, "A", vote()).unwrap();
+    assert!(meeting_step(&c, &s, 5, 2, N::Resolution, "A", close()).is_err());
+    assert!(meeting_step(&c, &s, 8, 0, N::Resolution, "outsider", close()).is_err());
+    s = meeting_step(&c, &s, 8, 0, N::Resolution, "A", close()).unwrap();
+    assert!(s.resolutions[&mid].binding);
+    s.resolutions.get_mut(&mid).unwrap().yes_units = 1;
+    assert!(validate_w17_k3a_state_v17(&c, &s).is_err());
+}
+fn meeting_terminal(date: InstitutionalInstant) -> W17K3aNodeV17 {
+    W17K3aNodeV17 {
+        index: 0,
+        kind: W17K3aNodeKindV17::Terminal,
+        at: date,
+        terminal: true,
+        stages: vec![],
+        successors: vec![],
+        terminal_cash_fen: BTreeMap::new(),
+        terminal_marks_fen: BTreeMap::new(),
+    }
+}
+#[test]
+fn solver_and_transition_observe_the_same_mandatory_dates_and_registered_title() {
+    let c = base_config(true);
+    let s = initialize_w17_k3a_v17(&c).unwrap();
+    let node = meeting_terminal(at(2024, 1, 9, 0));
+    assert!(advance_w17_k3a_v17(&c, &s, &node, &[]).is_err());
+    assert!(solve_w17_k3a_game_v17(&c, &s, &[node]).is_err());
+}
+#[test]
+fn terminal_values_include_cash_recoveries_and_reject_double_counted_defaulted_bonds() {
+    use W17K3aNodeKindV17 as N;
+    let mut c = claim_config();
+    let holder = ActorIdV11("A".into());
+    c.opening_cash_fen
+        .insert(holder.clone(), ExactRatio::integer(2));
+    c.opening_cash_fen
+        .insert(ActorIdV11("observer".into()), ExactRatio::integer(11));
+    let s = enforce(&c);
+    let s = meeting_step(
+        &c,
+        &s,
+        5,
+        0,
+        N::Enforcement,
+        "trustee",
+        payment("A:one", 75),
+    )
+    .unwrap();
+    let mut node = meeting_terminal(at(2024, 1, 8, 0));
+    node.terminal_cash_fen
+        .insert(holder.clone(), ExactRatio::integer(7));
+    node.terminal_marks_fen
+        .insert(c.terms[0].series_id.clone(), ExactRatio::integer(105));
+    let result = solve_w17_k3a_game_v17(&c, &s, std::slice::from_ref(&node)).unwrap();
+    assert_eq!(
+        result.values_fen[&holder],
+        ExactValueV11::from_fen(82).unwrap()
+    );
+    assert_eq!(
+        result.values_fen[&c.trustee],
+        ExactValueV11::from_fen(0).unwrap()
+    );
+    assert_eq!(
+        result.values_fen[&ActorIdV11("observer".into())],
+        ExactValueV11::from_fen(11).unwrap()
+    );
+    let verified = verify_w17_k3a_deviation_v17(&c, &s, &[node], &result.policy).unwrap();
+    assert_eq!(
+        verified.max_unilateral_deviation_fen,
+        Some(ExactRatio::integer(0))
+    );
+}
+#[test]
+fn conversion_game_uses_one_mark_per_remaining_bond_and_entitlements_once() {
+    use W17K3aActionV17 as A;
+    let mut c = base_config(false);
+    let sid = c.terms[0].series_id.clone();
+    let holder = c.lots[0].holder.clone();
+    c.terminal_marks_fen
+        .insert(sid.clone(), ExactRatio::integer(120));
+    let s = initialize_w17_k3a_v17(&c).unwrap();
+    let terminal = W17K3aNodeV17 {
+        index: 1,
+        terminal_marks_fen: BTreeMap::from([(sid.clone(), ExactRatio::integer(105))]),
+        ..meeting_terminal(at(2024, 7, 3, 0))
+    };
+    let elect = W17K3aNodeV17 {
+        index: 0,
+        kind: W17K3aNodeKindV17::Settlement,
+        at: c.terms[0].conversion_from.clone(),
+        stages: vec![W17K3aStageV17 {
+            actor: holder.clone(),
+            actions: vec![
+                ("a wait".into(), A::Wait),
+                ("b convert".into(), election(&sid, 1)),
+            ],
+        }],
+        successors: vec![ExactEdgeV11 {
+            child: 1,
+            probability: ExactRatio::integer(1),
+            discount: ExactRatio::integer(1),
+        }],
+        terminal_cash_fen: BTreeMap::new(),
+        terminal_marks_fen: BTreeMap::new(),
+        terminal: false,
+    };
+    let nodes = [elect, terminal];
+    let result = solve_w17_k3a_game_v17(&c, &s, &nodes).unwrap();
+    // A unit converts to three shares at par 100, a tail of ten and one bond marked 105 remains.
+    assert_eq!(
+        result.values_fen[&holder],
+        ExactValueV11::from_fen(415).unwrap()
+    );
+    assert_eq!(result.policy.choices.values().next().unwrap(), "b convert");
+    verify_w17_k3a_deviation_v17(&c, &s, &nodes, &result.policy).unwrap();
+}
+
+#[test]
+fn same_instant_elections_pool_and_stage_menus_must_be_unambiguous() {
+    let mut c = base_config(false);
+    c.terms[0].conversion_price_fen = ExactRatio::integer(60);
+    let s = initialize_w17_k3a_v17(&c).unwrap();
+    let t = &c.terms[0];
+    let actor = c.lots[0].holder.clone();
+    let actions = vec![("elect".into(), election(&t.series_id, 1))];
+    let mut n = W17K3aNodeV17 {
+        kind: W17K3aNodeKindV17::Settlement,
+        terminal: false,
+        stages: vec![
+            W17K3aStageV17 {
+                actor: actor.clone(),
+                actions
+            };
+            2
+        ],
+        ..meeting_terminal(t.conversion_from.clone())
+    };
+    let choice = |stage| W17K3aChoiceV17 {
+        stage,
+        action_id: "elect".into(),
+    };
+    assert!(advance_w17_k3a_v17(&c, &s, &n, &[choice(1), choice(0)]).is_err());
+    assert!(advance_w17_k3a_v17(&c, &s, &n, &[choice(1)]).is_err());
+    let q = advance_w17_k3a_v17(&c, &s, &n, &[choice(0), choice(1)])
+        .unwrap()
+        .state;
+    let key = (t.series_id.clone(), actor);
+    assert_eq!(q.pending_share_entitlements[&key].1, 3);
+    assert_eq!(q.conversion_cash_tails_fen[&key], ExactRatio::integer(20));
+    n.stages[0]
+        .actions
+        .push(("elect".into(), W17K3aActionV17::Wait));
+    assert!(advance_w17_k3a_v17(&c, &s, &n, &[choice(0), choice(1)]).is_err());
+}
+
+#[test]
+fn settlement_of_remaining_bonds_does_not_depend_on_election_order() {
+    let mut c = base_config(false);
+    let t = &mut c.terms[0];
+    t.put_from = t.conversion_from.clone();
+    let id = t.series_id.clone();
+    let actor = c.lots[0].holder.clone();
+    let key = (id.clone(), actor.clone());
+    let put = W17K3aActionV17::ElectPut {
+        series_id: id.clone(),
+        units: 1,
+    };
+    let conversion = election(&id, 1);
+    let initial = initialize_w17_k3a_v17(&c).unwrap();
+    for actions in [[put.clone(), conversion.clone()], [conversion, put]] {
+        let mut s = initial.clone();
+        for (i, a) in actions.into_iter().enumerate() {
+            s = step_node(
+                &c,
+                &s,
+                i,
+                W17K3aNodeKindV17::Settlement,
+                at(2024, 7, 2, i as u16),
+                "A",
+                a,
+            )
+            .unwrap()
+            .state;
+        }
+        assert_eq!(s.put_claims[&key], ExactRatio::integer(100));
+        assert_eq!(s.conversion_claims[&key], ExactRatio::integer(100));
+        assert_eq!(s.bond_lots[0].units, 0);
+        let q = solve_w17_k3a_game_v17(&c, &s, &[meeting_terminal(at(2024, 7, 2, 2))]).unwrap();
+        assert_eq!(q.values_fen[&actor], ExactValueV11::from_fen(410).unwrap());
+    }
+}
+
+#[test]
+fn malformed_claim_and_payment_references_are_rejected() {
+    let c = claim_config();
+    for field in 0..4 {
+        let mut bad = c.clone();
+        match field {
+            0 => bad.opening_claims[0].series_id.0 = "other".into(),
+            1 => bad.opening_claims[0].holder.0.clear(),
+            2 => {
+                bad.terminal_marks_fen
+                    .insert(BondSeriesIdV17("other".into()), ExactRatio::integer(100));
+            }
+            _ => {
+                bad.opening_cash_fen
+                    .insert(ActorIdV11(String::new()), ExactRatio::integer(1));
+            }
+        }
+        assert!(initialize_w17_k3a_v17(&bad).is_err());
+    }
+    let s = enforce(&c);
+    for marker in [
+        "paid:1:0:A:one",
+        "paid:01:1:A:one",
+        "paid:1:1:missing",
+        "paid:1:1:A:two",
+        "convert:999:0:1:1:A",
+    ] {
+        let mut bad = s.clone();
+        bad.processed_ids.insert(marker.into());
+        assert!(validate_w17_k3a_state_v17(&c, &bad).is_err());
+    }
+}
+#[test]
+fn elected_principal_cannot_also_support_recovery_on_the_same_bonds() {
+    use W17K3aActionV17 as A;
+    use W17K3aNodeKindV17 as N;
+    let mut c = claim_config();
+    c.defaults[0].at = at(2024, 7, 3, 0);
+    for conversion in [true, false] {
+        c.terms[0].put_from = at(2024, 7, 2, 0);
+        let id = &c.terms[0].series_id;
+        let s = initialize_w17_k3a_v17(&c).unwrap();
+        let action = if conversion {
+            election(id, 2)
+        } else {
+            A::ElectPut {
+                series_id: id.clone(),
+                units: 2,
+            }
+        };
+        let s = step_node(&c, &s, 0, N::Settlement, at(2024, 7, 2, 0), "A", action)
+            .unwrap()
+            .state;
+        assert_eq!(s.bond_lots[0].units, 0);
+        assert!(
+            step_node(
+                &c,
+                &s,
+                1,
+                N::Default,
+                c.defaults[0].at.clone(),
+                "trustee",
+                A::DeclareDefault {
+                    default_id: "D".into()
+                }
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn infeasible_convening_does_not_prevent_wait_in_a_valid_game() {
+    use W17K3aActionV17 as A;
+    let mut c = base_config(true);
+    c.meetings[0].emergency_notice_source = Some("trustee failure".into());
+    let m = &c.meetings[0];
+    c.terminal_marks_fen
+        .insert(m.series_id.clone(), ExactRatio::integer(100));
+    let s = initialize_w17_k3a_v17(&c).unwrap();
+    let terminal = W17K3aNodeV17 {
+        index: 1,
+        ..meeting_terminal(m.record_at.clone())
+    };
+    let notice = W17K3aNodeV17 {
+        kind: W17K3aNodeKindV17::Notice,
+        terminal: false,
+        stages: vec![W17K3aStageV17 {
+            actor: c.lots[0].holder.clone(),
+            actions: vec![
+                (
+                    "excess".into(),
+                    A::SelfConvene {
+                        meeting_id: m.meeting_id.clone(),
+                        caller_par: ExactRatio::integer(300),
+                    },
+                ),
+                ("wait".into(), A::Wait),
+            ],
+        }],
+        successors: vec![ExactEdgeV11 {
+            child: 1,
+            probability: ExactRatio::integer(1),
+            discount: ExactRatio::integer(1),
+        }],
+        ..meeting_terminal(m.notice_at.clone())
+    };
+    let nodes = [notice, terminal];
+    let result = solve_w17_k3a_game_v17(&c, &s, &nodes).unwrap();
+    assert_eq!(result.policy.choices.values().next().unwrap(), "wait");
+    verify_w17_k3a_deviation_v17(&c, &s, &nodes, &result.policy).unwrap();
+}
+#[test]
+fn shifting_an_election_to_a_later_lot_is_not_a_valid_checkpoint() {
+    let mut c = base_config(false);
+    c.lots.push(W17K3aBondLotV17 {
+        lot_id: "B:second".into(),
+        ..c.lots[0].clone()
+    });
+    let s = initialize_w17_k3a_v17(&c).unwrap();
+    let mut s = step_node(
+        &c,
+        &s,
+        0,
+        W17K3aNodeKindV17::Settlement,
+        at(2024, 7, 2, 0),
+        "A",
+        election(&c.terms[0].series_id, 1),
+    )
+    .unwrap()
+    .state;
+    s.bond_lots[0].units += 1;
+    s.bond_lots[2].units -= 1;
+    let marker = s.processed_ids.pop_first().unwrap();
+    let prefix = marker.strip_suffix(":A").unwrap();
+    s.processed_ids.insert(format!("{prefix}:B:second"));
+    assert!(validate_w17_k3a_state_v17(&c, &s).is_err());
+}
+#[test]
+fn explicit_claims_for_an_unlisted_holder_are_paid_only_from_their_mandate() {
+    let mut c = claim_config();
+    for claim in &mut c.opening_claims {
+        claim.holder = ActorIdV11("outside".into());
+    }
+    let s = enforce(&c);
+    let s = meeting_step(
+        &c,
+        &s,
+        5,
+        0,
+        W17K3aNodeKindV17::Enforcement,
+        "trustee",
+        payment("A:one", 75),
+    )
+    .unwrap();
+    let mut n = meeting_terminal(at(2024, 1, 8, 0));
+    n.terminal_marks_fen
+        .insert(c.terms[0].series_id.clone(), ExactRatio::integer(99));
+    let v = solve_w17_k3a_game_v17(&c, &s, &[n]).unwrap().values_fen;
+    assert_eq!(
+        v[&ActorIdV11("A".into())],
+        ExactValueV11::from_fen(198).unwrap()
+    );
+    assert_eq!(
+        v[&ActorIdV11("outside".into())],
+        ExactValueV11::from_fen(75).unwrap()
+    );
+    assert_eq!(v[&c.trustee], ExactValueV11::from_fen(0).unwrap());
+}
+#[test]
+fn same_clock_checkpoint_continuation_preserves_the_original_lot_order_and_frozen_record() {
+    use W17K3aActionV17 as A;
+    use W17K3aNodeKindV17 as N;
+    let mut c = base_config(true);
+    let id = c.terms[0].series_id.clone();
+    c.terms[0].conversion_price_fen = ExactRatio::integer(60);
+    let m = &mut c.meetings[0];
+    m.notice_at = at(2024, 7, 1, 0);
+    m.record_at = at(2024, 7, 2, 0);
+    m.vote_open_at = at(2024, 7, 3, 0);
+    m.vote_close_at = at(2024, 7, 4, 0);
+    m.effective_at = at(2024, 7, 5, 0);
+    let m = &c.meetings[0];
+    let start = initialize_w17_k3a_v17(&c).unwrap();
+    let called = step_node(
+        &c,
+        &start,
+        0,
+        N::Notice,
+        m.notice_at.clone(),
+        "issuer",
+        A::CallMeeting {
+            meeting_id: m.meeting_id.clone(),
+        },
+    )
+    .unwrap()
+    .state;
+    let first = step_node(
+        &c,
+        &called,
+        1,
+        N::Settlement,
+        m.record_at.clone(),
+        "A",
+        election(&id, 1),
+    )
+    .unwrap()
+    .state;
+    let second = step_node(
+        &c,
+        &first,
+        2,
+        N::Settlement,
+        m.record_at.clone(),
+        "A",
+        election(&id, 1),
+    )
+    .unwrap()
+    .state;
+    assert_eq!(second.frozen_record_lots[&m.meeting_id]["A"], 2);
+    let key = (id, c.lots[0].holder.clone());
+    assert_eq!(second.pending_share_entitlements[&key].1, 3);
+    assert_eq!(
+        second.conversion_cash_tails_fen[&key],
+        ExactRatio::integer(20)
+    );
+    let terminal = meeting_terminal(m.record_at.clone());
+    let solved = solve_w17_k3a_game_v17(&c, &second, &[terminal]).unwrap();
+    assert_eq!(
+        solved.values_fen[&key.1],
+        ExactValueV11::from_fen(320).unwrap()
+    );
+    assert!(
+        step_node(
+            &c,
+            &second,
+            3,
+            N::Settlement,
+            m.notice_at.clone(),
+            "A",
+            A::Wait
+        )
+        .is_err()
+    );
+}

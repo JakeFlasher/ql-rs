@@ -5,20 +5,19 @@
 //! module owns only chart geometry, row aggregation, robust fitting and the
 //! quote-risk gates.
 
+use super::eb_rolling_panel::{basis_wedges, column_tangents, debt_reference_oas};
 use super::*;
 use crate::errors::CcbError;
 use crate::market::ConvertibleMarketSnapshot;
 use crate::pide::{
     CbRollingDeliveryRiskParameter, CbVwapRollingResetApproval, CbVwapRollingResetCandidate,
     CbVwapRollingResetFixing, CbVwapRollingResetProblem, CbVwapRollingResetReport,
-    CbVwapRollingResetRiskParameter, CbVwapRollingResetTangentRequest, CcbJumpModel,
-    EbTwoNameAnchor, EbTwoNameDeliveryReport, EbTwoNameJumpModel, EbTwoNamePideConfig,
-    EbTwoNameRiskParameter, EbTwoNameTangentRequest, JumpRiskParameter, PreparedCbVwapRollingReset,
-    is_nominal_ratio, price_cb_vwap_rolling_reset_with_tangents,
-    price_eb_two_name_anchor_with_tangents, price_eb_two_name_anchor_with_work,
+    CbVwapRollingResetRiskParameter, CbVwapRollingResetTangentRequest, EbTwoNameAnchor,
+    EbTwoNameDeliveryReport, EbTwoNameJumpModel, EbTwoNamePideConfig, EbTwoNameRiskParameter,
+    EbTwoNameTangentRequest, JumpRiskParameter, PreparedCbVwapRollingReset, is_nominal_ratio,
+    price_cb_vwap_rolling_reset_with_tangents, price_eb_two_name_anchor_with_work,
     validate_cb_vwap_rolling_reset_binding, with_pide_work,
 };
-use ql_math::brent_solve;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VwapPanelChart {
@@ -150,7 +149,7 @@ pub struct VwapPanelEvaluation {
     pub work: [usize; 2],
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct VwapPanelQuoteRisk {
     pub method: VwapPanelRiskMethod,
     pub status: EbRollingPanelRiskStatus,
@@ -263,24 +262,6 @@ fn chart_at(config: &VwapPanelFitConfig, index: usize) -> VwapPanelChart {
         .unwrap_or(VwapPanelChart::Identity)
 }
 
-fn parameter_directions(
-    parameter: VwapPanelParameter,
-) -> Vec<(CbVwapRollingResetRiskParameter, f64)> {
-    match parameter {
-        VwapPanelParameter::Vwap(p) => vec![(p, 1.0)],
-        // The marked-intensity VWAP engine is driven through its rolling
-        // delivery risk channel.  A common coordinate is the exact affine
-        // direction (common, -issuer, -underlying) and is expanded by the
-        // underlying PIDE adapter.
-        VwapPanelParameter::FixedMarginalCommon { pillar } => vec![(
-            CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::Market(
-                JumpRiskParameter::HazardPillar(pillar),
-            )),
-            1.0,
-        )],
-    }
-}
-
 fn anchor_parameter_directions(
     parameter: VwapPanelParameter,
 ) -> Vec<(EbTwoNameRiskParameter, f64)> {
@@ -332,39 +313,40 @@ fn anchor_parameter_directions(
     }
 }
 
-fn canonical_loadings(loadings: &[VwapPanelLoading]) -> Result<Vec<VwapPanelLoading>, CcbError> {
-    let mut groups: Vec<(usize, VwapPanelParameter, Vec<f64>)> = Vec::new();
-    for l in loadings {
-        if !l.coefficient.is_finite() {
-            return Err(CcbError::NonFiniteResult);
-        }
-        if let Some(g) = groups
-            .iter_mut()
-            .find(|g| g.0 == l.column && g.1 == l.parameter)
-        {
-            g.2.push(l.coefficient);
-        } else {
-            groups.push((l.column, l.parameter, vec![l.coefficient]));
-        }
-    }
-    groups.sort_by_key(|g| (format!("{:?}", g.1), g.0));
-    groups
-        .into_iter()
-        .map(|(column, parameter, values)| {
-            Ok(VwapPanelLoading {
-                column,
-                parameter,
-                coefficient: bond_halt_queue_panel::stable_sum(values)
-                    .map_err(|e| invalid(e.to_string()))?,
-            })
-        })
-        .collect::<Result<Vec<_>, CcbError>>()
-        .map(|v| v.into_iter().filter(|l| l.coefficient != 0.0).collect())
+fn anchor_terms(
+    loadings: &[VwapPanelLoading],
+) -> impl Iterator<Item = (usize, EbTwoNameRiskParameter, f64)> {
+    loadings.iter().flat_map(|l| {
+        anchor_parameter_directions(l.parameter)
+            .into_iter()
+            .map(move |(p, d)| (l.column, p, l.coefficient * d))
+    })
 }
+
+fn canonical_loadings(
+    loadings: &[VwapPanelLoading],
+    n: usize,
+) -> Result<Vec<VwapPanelLoading>, CcbError> {
+    Ok(bond_halt_queue_panel::grouped_loadings(
+        loadings
+            .iter()
+            .map(|l| (l.column, l.parameter, l.coefficient)),
+        n,
+    )
+    .map_err(|e| invalid(e.to_string()))?
+    .into_iter()
+    .map(|(column, parameter, coefficient)| VwapPanelLoading {
+        column,
+        parameter,
+        coefficient,
+    })
+    .collect())
+}
+
 fn coordinate_for(config: &VwapPanelFitConfig, j: usize, z: f64) -> Result<(f64, f64), CcbError> {
     let (lo, hi) = config.solver.physical_bounds[j];
     if lo == hi {
-        Ok((lo, 1.0))
+        Ok((lo, 0.0))
     } else {
         chart_coordinate(chart_at(config, j), z)
     }
@@ -418,12 +400,15 @@ pub fn prepare_vwap_reset_panel_with_work<'a>(
         [u64::MAX; 2],
         config.max_total_work as u64,
         "VWAP panel admission work",
-        || prepare_vwap_reset_panel_inner(rows, config),
+        || validate_panel(rows, config, true),
     )
 }
-fn prepare_vwap_reset_panel_inner<'a>(
+// Both fields of PreparedVwapResetPanel are public. Recheck the structural
+// invariants at every public entry point without charging admission repricing twice.
+fn validate_panel<'a>(
     rows: &'a [VwapPanelRow<'a>],
     config: &'a VwapPanelFitConfig,
+    price_base: bool,
 ) -> Result<PreparedVwapResetPanel<'a>, CcbError> {
     let n = config.solver.initial_z.len();
     if rows.is_empty()
@@ -439,7 +424,8 @@ fn prepare_vwap_reset_panel_inner<'a>(
         || !config.quote_tolerance.is_finite()
         || config.quote_tolerance <= 0.0
         || !config.max_condition.is_finite()
-        || config.max_condition <= 0.0
+        || config.max_condition < 1.0
+        || matches!(config.quote_risk_method, VwapPanelRiskMethod::FrozenWeightGaussNewton {ridge} if !ridge.is_finite() || ridge < 0.0)
         || !config.inverse_backward_tolerance.is_finite()
         || config.inverse_backward_tolerance <= 0.0
     {
@@ -476,17 +462,23 @@ fn prepare_vwap_reset_panel_inner<'a>(
         {
             return Err(invalid("invalid VWAP panel bound/scale/prior"));
         }
-        coordinate_for(config, j, config.solver.initial_z[j])?;
+        let (initial, _) = coordinate_for(config, j, config.solver.initial_z[j])?;
+        if initial < lo || initial > hi {
+            return Err(invalid(
+                "initial VWAP panel coordinate outside physical bounds",
+            ));
+        }
     }
     let mut ids = std::collections::BTreeSet::new();
     for row in rows {
-        let loadings = canonical_loadings(row.loadings)?;
+        let id = row.row_id;
+        let loadings = canonical_loadings(row.loadings, n)?;
         let row = &VwapPanelRow {
             loadings: &loadings,
             ..*row
         };
         validate_row_binding(row)?;
-        if row.row_id.is_empty() || !ids.insert(row.row_id.to_owned()) {
+        if id.is_empty() || !ids.insert(id) {
             return Err(invalid("VWAP panel row ids must be unique and nonempty"));
         }
         check_quote(row)?;
@@ -496,11 +488,6 @@ fn prepare_vwap_reset_panel_inner<'a>(
             return Err(invalid(
                 "VWAP panel OAS quote requires an immutable reference",
             ));
-        }
-        if matches!(row.quote, VwapPanelQuote::Bond { quote, .. } if quote.convention == QuoteConvention::Oas)
-            && matches!(row.instrument, VwapPanelInstrument::Anchor { .. })
-        {
-            return Err(invalid("anchor Bond/OAS quotes are unsupported"));
         }
         if matches!(row.quote, VwapPanelQuote::Bond { .. })
             && matches!(row.instrument, VwapPanelInstrument::Anchor { .. })
@@ -512,16 +499,11 @@ fn prepare_vwap_reset_panel_inner<'a>(
             if !lo.is_finite() || !hi.is_finite() || lo >= hi {
                 return Err(invalid("invalid VWAP panel OAS bracket"));
             }
-            price_cb_vwap_rolling_reset_with_tangents(
-                reference.problem,
-                reference.prepared,
-                &CbVwapRollingResetTangentRequest { parameters: &[] },
-            )?;
+            if price_base {
+                reset_report_for(reference.problem, reference.prepared, &[])?;
+            }
         }
         for loading in row.loadings {
-            if loading.column >= n || !loading.coefficient.is_finite() {
-                return Err(invalid("VWAP panel loading outside coordinates"));
-            }
             if matches!(row.instrument, VwapPanelInstrument::Anchor { .. })
                 && anchor_parameter_directions(loading.parameter).is_empty()
             {
@@ -535,126 +517,41 @@ fn prepare_vwap_reset_panel_inner<'a>(
                 ));
             }
         }
+        let carry = row.loadings.iter().any(|loading| {
+            matches!(
+                loading.parameter,
+                VwapPanelParameter::Vwap(CbVwapRollingResetRiskParameter::Rolling(
+                    CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::ParallelBorrow)
+                ))
+            )
+        });
+        let market = match row.instrument {
+            VwapPanelInstrument::Reset { problem, .. } => problem.market,
+            VwapPanelInstrument::Anchor { market, .. } => market,
+        };
+        if carry && market.borrow_curve.is_none() {
+            return Err(invalid("carry loading requires a borrow curve"));
+        }
         match row.instrument {
             VwapPanelInstrument::Reset { problem, prepared } => {
-                price_cb_vwap_rolling_reset_with_tangents(
-                    problem,
-                    prepared,
-                    &CbVwapRollingResetTangentRequest { parameters: &[] },
-                )?;
-                if row.loadings.iter().any(|loading| {
-                    matches!(
-                        loading.parameter,
-                        VwapPanelParameter::Vwap(CbVwapRollingResetRiskParameter::Rolling(
-                            CbRollingDeliveryRiskParameter::Market(
-                                JumpRiskParameter::ParallelBorrow,
-                            )
-                        ))
-                    )
-                }) && problem.market.borrow_curve.is_none()
-                {
-                    return Err(invalid("carry loading requires a borrow curve"));
+                if price_base {
+                    reset_report_for(problem, prepared, &[])?;
                 }
             }
             VwapPanelInstrument::Anchor {
                 market,
                 model,
                 numerics,
-                ..
+                anchor,
             } => {
-                if row.loadings.iter().any(|loading| {
-                    matches!(
-                        loading.parameter,
-                        VwapPanelParameter::Vwap(CbVwapRollingResetRiskParameter::Rolling(
-                            CbRollingDeliveryRiskParameter::Market(
-                                JumpRiskParameter::ParallelBorrow,
-                            )
-                        ))
-                    )
-                }) && market.borrow_curve.is_none()
-                {
-                    return Err(invalid("carry loading requires a borrow curve"));
-                }
-                // Fixed-marginal common coordinates are affine in each marked
-                // intensity.  An affine function reaches its minimum on a
-                // box at a corner, so these three minima are an exact
-                // feasibility check for every loaded pillar.
-                let pillars = model
-                    .intensities
-                    .issuer_only
-                    .len()
-                    .min(model.intensities.underlying_only.len())
-                    .min(model.intensities.common.len());
-                for loading in row.loadings {
-                    let pillar = match loading.parameter {
-                        VwapPanelParameter::FixedMarginalCommon { pillar } => Some(pillar),
-                        VwapPanelParameter::Vwap(CbVwapRollingResetRiskParameter::Rolling(
-                            CbRollingDeliveryRiskParameter::Market(
-                                JumpRiskParameter::HazardPillar(pillar),
-                            ),
-                        )) => Some(pillar),
-                        _ => None,
-                    };
-                    if pillar.is_some_and(|pillar| pillar >= pillars) {
-                        return Err(invalid("anchor hazard pillar out of range"));
-                    }
-                }
-                for pillar in 0..pillars {
-                    let mut issuer = Vec::new();
-                    let mut underlying = Vec::new();
-                    let mut common = Vec::new();
-                    for loading in row.loadings {
-                        match loading.parameter {
-                            VwapPanelParameter::FixedMarginalCommon { pillar: k }
-                                if k == pillar =>
-                            {
-                                issuer.push((loading.column, -loading.coefficient));
-                                underlying.push((loading.column, -loading.coefficient));
-                                common.push((loading.column, loading.coefficient));
-                            }
-                            VwapPanelParameter::Vwap(CbVwapRollingResetRiskParameter::Rolling(
-                                CbRollingDeliveryRiskParameter::Market(
-                                    JumpRiskParameter::HazardPillar(k),
-                                ),
-                            )) if k == pillar => common.push((loading.column, loading.coefficient)),
-                            _ => {}
-                        }
-                    }
-                    if issuer.is_empty() && underlying.is_empty() && common.is_empty() {
-                        continue;
-                    }
-                    let minimum = |base: f64, terms: &[(usize, f64)]| {
-                        base + ordered_sum((0..n).map(|j| {
-                            let a =
-                                ordered_sum(terms.iter().filter(|(k, _)| *k == j).map(|(_, a)| *a));
-                            let (lo, hi) = config.solver.physical_bounds[j];
-                            (a * lo).min(a * hi)
-                        }))
-                    };
-                    let issuer_min = minimum(model.intensities.issuer_only[pillar], &issuer);
-                    let underlying_min =
-                        minimum(model.intensities.underlying_only[pillar], &underlying);
-                    let common_min = minimum(model.intensities.common[pillar], &common);
-                    if !issuer_min.is_finite()
-                        || !underlying_min.is_finite()
-                        || !common_min.is_finite()
-                        || issuer_min < 0.0
-                        || underlying_min < 0.0
-                        || common_min < 0.0
-                    {
-                        return Err(invalid("fixed-marginal hazard box is infeasible"));
-                    }
-                }
-                let _ = price_eb_two_name_anchor_with_tangents(
-                    market,
+                super::eb_rolling_panel::validate_hazard_box(
                     model,
-                    match row.instrument {
-                        VwapPanelInstrument::Anchor { anchor, .. } => anchor,
-                        _ => unreachable!(),
-                    },
-                    numerics,
-                    &EbTwoNameTangentRequest { parameters: &[] },
+                    &config.solver.physical_bounds,
+                    anchor_terms(row.loadings),
                 )?;
+                if price_base {
+                    anchor_report_for(market, model, anchor, numerics, &[])?;
+                }
             }
         }
     }
@@ -663,7 +560,7 @@ fn prepare_vwap_reset_panel_inner<'a>(
         .checked_mul(n.max(1))
         .and_then(|v| v.checked_mul(2))
         .ok_or_else(|| invalid("VWAP panel work overflow"))?;
-    if estimated > config.max_total_work {
+    if price_base && estimated > config.max_total_work {
         return Err(CcbError::ResourceLimit("VWAP panel work budget".into()));
     }
     if !rows.iter().any(|r| r.quote.data().1 > 0.0) {
@@ -689,230 +586,7 @@ fn status_for(status: DeliveryDerivativeStatus, unavailable: bool) -> DeliveryDe
     }
 }
 
-fn shift_market_for_parameter(
-    market: &mut ConvertibleMarketSnapshot,
-    model: &mut EbTwoNameJumpModel,
-    spreads: &mut DeliverySpreads,
-    parameter: CbVwapRollingResetRiskParameter,
-    shift: f64,
-) -> Result<(), CcbError> {
-    let CbVwapRollingResetRiskParameter::Rolling(rolling) = parameter else {
-        return Ok(());
-    };
-    match rolling {
-        CbRollingDeliveryRiskParameter::Spot => {
-            market.spot += shift;
-            if let Some(surface) = market.equity_surface.as_mut() {
-                surface.spot = market.spot;
-            }
-        }
-        CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::FlatVolatility) => {
-            market
-                .equity_surface
-                .as_mut()
-                .ok_or_else(|| invalid("VWAP volatility loading requires a volatility surface"))?
-                .flat_volatility += shift;
-        }
-        CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::ParallelRate) => {
-            for (time, discount) in market
-                .discount_curve
-                .times
-                .iter()
-                .zip(&mut market.discount_curve.discounts)
-            {
-                *discount *= (-shift * *time).exp();
-            }
-        }
-        CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::ParallelBorrow) => {
-            let curve = market
-                .borrow_curve
-                .as_mut()
-                .ok_or_else(|| invalid("carry loading requires a borrow curve"))?;
-            for value in &mut curve.values {
-                *value += shift;
-            }
-        }
-        CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::JumpIntensity) => {
-            if let Some(jump) = model.nondefault_jumps.as_mut() {
-                match jump {
-                    CcbJumpModel::Merton { lambda, .. } | CcbJumpModel::Kou { lambda, .. } => {
-                        *lambda += shift
-                    }
-                }
-            } else {
-                return Err(invalid("jump loading requires a jump law"));
-            }
-        }
-        CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::MertonMean) => {
-            if let Some(CcbJumpModel::Merton { mu_j, .. }) = model.nondefault_jumps.as_mut() {
-                *mu_j += shift;
-            } else {
-                return Err(invalid("Merton loading requires a Merton law"));
-            }
-        }
-        CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::MertonStdDev) => {
-            if let Some(CcbJumpModel::Merton { sigma_j, .. }) = model.nondefault_jumps.as_mut() {
-                *sigma_j += shift;
-            } else {
-                return Err(invalid("Merton loading requires a Merton law"));
-            }
-        }
-        CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::KouUpProbability) => {
-            if let Some(CcbJumpModel::Kou { p_up, .. }) = model.nondefault_jumps.as_mut() {
-                *p_up += shift;
-            } else {
-                return Err(invalid("Kou loading requires a Kou law"));
-            }
-        }
-        CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::KouUpDecay) => {
-            if let Some(CcbJumpModel::Kou { eta_up, .. }) = model.nondefault_jumps.as_mut() {
-                *eta_up += shift;
-            } else {
-                return Err(invalid("Kou loading requires a Kou law"));
-            }
-        }
-        CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::KouDownDecay) => {
-            if let Some(CcbJumpModel::Kou { eta_down, .. }) = model.nondefault_jumps.as_mut() {
-                *eta_down += shift;
-            } else {
-                return Err(invalid("Kou loading requires a Kou law"));
-            }
-        }
-        CbRollingDeliveryRiskParameter::LiquidityOas => spreads.liquidity_oas += shift,
-        CbRollingDeliveryRiskParameter::PendingBorrow => spreads.pending_borrow_shift += shift,
-        CbRollingDeliveryRiskParameter::Market(_)
-        | CbRollingDeliveryRiskParameter::PendingRecovery => {}
-        CbRollingDeliveryRiskParameter::OwnerThresholdMultiplier(_) => {}
-    }
-    Ok(())
-}
-
-fn shifted_anchor_inputs(
-    market: &ConvertibleMarketSnapshot,
-    model: &EbTwoNameJumpModel,
-    coordinates: &[f64],
-    loadings: &[VwapPanelLoading],
-) -> Result<(ConvertibleMarketSnapshot, EbTwoNameJumpModel), CcbError> {
-    let mut market = market.clone();
-    let mut model = model.clone();
-    let loadings = canonical_loadings(loadings)?;
-    let mut shifts: Vec<(EbTwoNameRiskParameter, Vec<f64>)> = Vec::new();
-    for loading in &loadings {
-        let coordinate = *coordinates
-            .get(loading.column)
-            .ok_or_else(|| invalid("anchor column"))?;
-        for (parameter, direction) in anchor_parameter_directions(loading.parameter) {
-            let shift = loading.coefficient * coordinate * direction;
-            if let Some(g) = shifts.iter_mut().find(|g| g.0 == parameter) {
-                g.1.push(shift);
-            } else {
-                shifts.push((parameter, vec![shift]));
-            }
-        }
-    }
-    shifts.sort_by_key(|g| format!("{:?}", g.0));
-    for (parameter, terms) in shifts {
-        apply_anchor_parameter(
-            &mut market,
-            &mut model,
-            parameter,
-            bond_halt_queue_panel::stable_sum(terms).map_err(|e| invalid(e.to_string()))?,
-        )?;
-    }
-    Ok((market, model))
-}
-
-fn apply_anchor_parameter(
-    market: &mut ConvertibleMarketSnapshot,
-    model: &mut EbTwoNameJumpModel,
-    parameter: EbTwoNameRiskParameter,
-    shift: f64,
-) -> Result<(), CcbError> {
-    match parameter {
-        EbTwoNameRiskParameter::Spot => {
-            market.spot += shift;
-            if let Some(surface) = market.equity_surface.as_mut() {
-                surface.spot = market.spot;
-            }
-        }
-        EbTwoNameRiskParameter::FlatVolatility => {
-            market
-                .equity_surface
-                .as_mut()
-                .ok_or_else(|| invalid("anchor volatility surface is missing"))?
-                .flat_volatility += shift;
-        }
-        EbTwoNameRiskParameter::ParallelRate => {
-            for (time, discount) in market
-                .discount_curve
-                .times
-                .iter()
-                .zip(&mut market.discount_curve.discounts)
-            {
-                *discount *= (-shift * *time).exp();
-            }
-        }
-        EbTwoNameRiskParameter::Carry => {
-            let curve = market
-                .borrow_curve
-                .as_mut()
-                .ok_or_else(|| invalid("anchor carry curve is missing"))?;
-            for value in &mut curve.values {
-                *value += shift;
-            }
-        }
-        EbTwoNameRiskParameter::IssuerIntensityPillar(k) => {
-            *model
-                .intensities
-                .issuer_only
-                .get_mut(k)
-                .ok_or_else(|| invalid("anchor issuer hazard pillar out of range"))? += shift;
-        }
-        EbTwoNameRiskParameter::UnderlyingIntensityPillar(k) => {
-            *model
-                .intensities
-                .underlying_only
-                .get_mut(k)
-                .ok_or_else(|| invalid("anchor underlying hazard pillar out of range"))? += shift;
-        }
-        EbTwoNameRiskParameter::CommonIntensityPillar(k) => {
-            *model
-                .intensities
-                .common
-                .get_mut(k)
-                .ok_or_else(|| invalid("anchor common hazard pillar out of range"))? += shift;
-        }
-        EbTwoNameRiskParameter::JumpIntensity
-        | EbTwoNameRiskParameter::MertonMean
-        | EbTwoNameRiskParameter::MertonStdDev
-        | EbTwoNameRiskParameter::KouUpProbability
-        | EbTwoNameRiskParameter::KouUpDecay
-        | EbTwoNameRiskParameter::KouDownDecay => {
-            shift_market_for_parameter(
-                market,
-                model,
-                &mut DeliverySpreads::default(),
-                CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::Market(
-                    match parameter {
-                        EbTwoNameRiskParameter::JumpIntensity => JumpRiskParameter::JumpIntensity,
-                        EbTwoNameRiskParameter::MertonMean => JumpRiskParameter::MertonMean,
-                        EbTwoNameRiskParameter::MertonStdDev => JumpRiskParameter::MertonStdDev,
-                        EbTwoNameRiskParameter::KouUpProbability => {
-                            JumpRiskParameter::KouUpProbability
-                        }
-                        EbTwoNameRiskParameter::KouUpDecay => JumpRiskParameter::KouUpDecay,
-                        EbTwoNameRiskParameter::KouDownDecay => JumpRiskParameter::KouDownDecay,
-                        _ => unreachable!(),
-                    },
-                )),
-                shift,
-            )?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
+/// Loadings must already be grouped and checked against the coordinate dimension.
 pub(super) fn shifted_reset_inputs<T>(
     problem: &CbVwapRollingResetProblem<'_>,
     coordinates: &[f64],
@@ -922,26 +596,17 @@ pub(super) fn shifted_reset_inputs<T>(
     use CbRollingDeliveryRiskParameter as R;
     use CbVwapRollingResetRiskParameter as P;
 
-    let loadings = canonical_loadings(loadings)?;
-    let loadings = &loadings;
-    let mut shifts: Vec<(P, f64)> = Vec::new();
+    let mut shifts = Vec::new();
     let mut delivery_loadings = Vec::new();
-    for loading in loadings {
-        let coordinate = coordinates
-            .get(loading.column)
-            .ok_or_else(|| invalid("VWAP panel loading outside coordinates"))?;
-        let shift = loading.coefficient * coordinate;
-        if !shift.is_finite() {
-            return Err(invalid("nonfinite VWAP panel loading shift"));
-        }
-        let VwapPanelParameter::Vwap(parameter) = loading.parameter else {
+    for group in loadings.chunk_by(|a, b| a.parameter == b.parameter) {
+        let VwapPanelParameter::Vwap(parameter) = group[0].parameter else {
             return Err(invalid("fixed-marginal coordinates require an anchor"));
         };
-        if let Some((_, total)) = shifts.iter_mut().find(|(p, _)| *p == parameter) {
-            *total += shift;
-        } else {
-            shifts.push((parameter, shift));
+        let shift = ordered_sum(group.iter().map(|l| l.coefficient * coordinates[l.column]));
+        if !shift.is_finite() {
+            return Err(CcbError::NonFiniteResult);
         }
+        shifts.push((parameter, shift));
         let mapped = match parameter {
             P::Rolling(R::Market(p)) => {
                 if problem.jumps.is_none()
@@ -966,9 +631,9 @@ pub(super) fn shifted_reset_inputs<T>(
         };
         if let Some(parameter) = mapped {
             delivery_loadings.push(DeliveryParameterLoading {
-                column: loading.column,
+                column: 0,
                 parameter,
-                coefficient: loading.coefficient,
+                coefficient: shift,
             });
         }
     }
@@ -979,7 +644,8 @@ pub(super) fn shifted_reset_inputs<T>(
     {
         return Err(invalid("carry loading requires a borrow curve"));
     }
-    // Reuse the delivery panel's additive market/recovery coordinates.
+    // Give the delivery adapter one aggregated shift per primitive.
+    // The single unit coordinate keeps offsets independent of loading order.
     let (mut market, jumps, delivery, spreads) = delivery_trial_checked(
         &CbDeliveryPanelRow {
             contract: problem.contract,
@@ -997,7 +663,7 @@ pub(super) fn shifted_reset_inputs<T>(
             loadings: &delivery_loadings,
             oas_reference: None,
         },
-        coordinates,
+        &[1.0],
         false,
     )?;
     let mut contract = problem.contract.clone();
@@ -1018,9 +684,6 @@ pub(super) fn shifted_reset_inputs<T>(
         })
         .collect();
     for (parameter, shift) in shifts {
-        if !shift.is_finite() {
-            return Err(invalid("nonfinite VWAP panel aggregate shift"));
-        }
         match parameter {
             P::InitialConversionPrice => {
                 contract.spec.spec.conversion.initial_price += shift;
@@ -1047,9 +710,21 @@ pub(super) fn shifted_reset_inputs<T>(
                 let owner = clause_owner_for_trigger_slot(&contract, slot)
                     .map_err(|e| invalid(e.to_string()))?;
                 let rule = match owner {
-                    ClauseOwner::Call(i) => contract.spec.spec.issuer_calls[i].trigger,
-                    ClauseOwner::Put(i) => contract.spec.spec.holder_puts[i].trigger,
-                    ClauseOwner::Reset(i) => contract.spec.spec.resets[i].trigger,
+                    ClauseOwner::Call(i) => contract
+                        .spec
+                        .spec
+                        .issuer_calls
+                        .get(i)
+                        .and_then(|c| c.trigger),
+                    ClauseOwner::Put(i) => contract
+                        .spec
+                        .spec
+                        .holder_puts
+                        .get(i)
+                        .and_then(|p| p.trigger),
+                    ClauseOwner::Reset(i) => {
+                        contract.spec.spec.resets.get(i).and_then(|r| r.trigger)
+                    }
                 }
                 .ok_or_else(|| invalid("owner threshold is not triggered"))?;
                 let threshold = rule.threshold + shift;
@@ -1266,72 +941,37 @@ fn oas_value_and_slope(
         .oas_reference
         .ok_or_else(|| invalid("VWAP OAS reference is missing"))?;
     let (lo, hi) = reference.bracket;
-    let reference_value = |z: f64| -> Result<f64, CcbError> {
+    let price = |z: f64, request: &[CbVwapRollingResetRiskParameter]| {
         let mut problem = CbVwapRollingResetProblem {
-            contract: reference.problem.contract,
-            market: reference.problem.market,
-            jumps: reference.problem.jumps,
-            delivery: reference.problem.delivery,
-            clauses: reference.problem.clauses,
-            spreads: reference.problem.spreads,
-            future_sessions: reference.problem.future_sessions,
-            fixings: reference.problem.fixings,
+            ..*reference.problem
         };
         problem.spreads.liquidity_oas += z;
-        let report = reset_report_for(&problem, reference.prepared, &[])?;
-        Ok(report.dirty_value - dirty)
+        reset_report_for(&problem, reference.prepared, request)
     };
-    let flo = reference_value(lo)?;
-    let fhi = reference_value(hi)?;
-    if !flo.is_finite()
-        || !fhi.is_finite()
-        || flo.signum() == fhi.signum() && flo != 0.0 && fhi != 0.0
-    {
-        return Err(invalid("VWAP OAS quote is outside its bracket"));
-    }
-    let root = if flo == 0.0 {
-        lo
-    } else if fhi == 0.0 {
-        hi
-    } else {
-        brent_solve(
-            |z| reference_value(z).unwrap_or(f64::NAN),
-            lo,
-            hi,
-            1.0e-12,
-            128,
-        )
-        .map_err(|_| invalid("VWAP OAS inversion failed"))?
-    };
+    let root = ql_math::try_brent_solve(
+        |z| Ok(price(z, &[])?.dirty_value - dirty),
+        lo,
+        hi,
+        1.0e-12,
+        128,
+        |e| match e {
+            ql_math::MathError::NotBracketed => invalid("VWAP OAS quote is outside its bracket"),
+            _ => invalid("VWAP OAS inversion failed"),
+        },
+    )?;
     // Only the converged root receives a tangent request.
-    let mut problem = CbVwapRollingResetProblem {
-        contract: reference.problem.contract,
-        market: reference.problem.market,
-        jumps: reference.problem.jumps,
-        delivery: reference.problem.delivery,
-        clauses: reference.problem.clauses,
-        spreads: reference.problem.spreads,
-        future_sessions: reference.problem.future_sessions,
-        fixings: reference.problem.fixings,
-    };
-    problem.spreads.liquidity_oas += root;
     let lane =
         CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::LiquidityOas);
-    let slope_report = reset_report_for(&problem, reference.prepared, &[lane])?;
-    let slope = slope_report
+    let report = price(root, &[lane])?;
+    let sensitivity = report
         .sensitivities
         .first()
-        .and_then(|s| s.dirty_value)
         .ok_or_else(|| invalid("VWAP OAS reference tangent unavailable"))?;
-    if !slope.is_finite() || slope.abs() < 1.0e-14 {
-        return Err(invalid("singular VWAP OAS reference"));
-    }
-    let status = slope_report
-        .sensitivities
-        .first()
-        .map(|s| s.status)
-        .unwrap_or(DeliveryDerivativeStatus::SmoothBranch);
-    Ok((root, slope, status))
+    let slope = sensitivity
+        .dirty_value
+        .filter(|v| v.is_finite() && v.abs() >= 1e-14)
+        .ok_or_else(|| invalid("singular VWAP OAS reference"))?;
+    Ok((root, slope, sensitivity.status))
 }
 
 type VwapPanelRowEvaluation = (
@@ -1349,55 +989,52 @@ fn evaluate_row(
     coordinates: &[f64],
     n: usize,
 ) -> Result<VwapPanelRowEvaluation, CcbError> {
-    validate_row_binding(row)?;
-    let mut request = Vec::<CbVwapRollingResetRiskParameter>::new();
-    for loading in row.loadings {
-        for (parameter, _) in parameter_directions(loading.parameter) {
-            if !request.contains(&parameter) {
-                request.push(parameter);
-            }
-        }
-    }
-    let mut prices = vec![0.0; n];
-    let mut cash_jac = vec![0.0; n];
+    let mut columns = vec![Vec::new(); n];
     let mut unavailable_lanes = vec![false; n];
     let mut status = DeliveryDerivativeStatus::SmoothBranch;
     let (dirty, cash) = match row.instrument {
         VwapPanelInstrument::Reset { problem, prepared } => {
+            let mut request = Vec::new();
+            for loading in row.loadings {
+                let VwapPanelParameter::Vwap(parameter) = loading.parameter else {
+                    return Err(invalid("fixed-marginal coordinates require an anchor"));
+                };
+                if !request.contains(&parameter) {
+                    request.push(parameter);
+                }
+            }
             let report = shifted_reset_inputs(problem, coordinates, row.loadings, |shifted| {
                 reset_report_for(shifted, prepared, &request)
             })?;
-            for loading in row.loadings {
-                for (parameter, mut direction) in parameter_directions(loading.parameter) {
-                    if matches!(
-                        parameter,
-                        CbVwapRollingResetRiskParameter::FutureVolumeScale { .. }
-                    ) {
-                        // The engine seeds a relative bump at the trial volume;
-                        // panel coordinates scale the original volume instead.
-                        let scale = 1.0
-                            + row
-                                .loadings
-                                .iter()
-                                .filter(|other| other.parameter == loading.parameter)
-                                .map(|other| other.coefficient * coordinates[other.column])
-                                .sum::<f64>();
-                        direction /= scale;
-                    }
-                    if let Some(s) = report
-                        .sensitivities
-                        .iter()
-                        .find(|s| s.parameter == parameter)
-                    {
+            for group in row.loadings.chunk_by(|a, b| a.parameter == b.parameter) {
+                let VwapPanelParameter::Vwap(parameter) = group[0].parameter else {
+                    return Err(invalid("fixed-marginal coordinates require an anchor"));
+                };
+                // The engine seeds a relative bump at the trial volume.
+                // Panel coordinates scale the original volume instead.
+                let direction = if matches!(
+                    parameter,
+                    CbVwapRollingResetRiskParameter::FutureVolumeScale { .. }
+                ) {
+                    1.0 / (1.0
+                        + ordered_sum(group.iter().map(|l| l.coefficient * coordinates[l.column])))
+                } else {
+                    1.0
+                };
+                let tangent = report
+                    .sensitivities
+                    .iter()
+                    .find(|s| s.parameter == parameter);
+                for loading in group {
+                    if let Some(s) = tangent {
                         let unavailable = s.dirty_value.is_none() || s.cash_component.is_none();
                         unavailable_lanes[loading.column] |= unavailable;
                         status = merge_delivery_status(status, status_for(s.status, unavailable));
-                        if let Some(value) = s.dirty_value {
-                            prices[loading.column] += loading.coefficient * direction * value;
-                        }
-                        if let Some(value) = s.cash_component {
-                            cash_jac[loading.column] += loading.coefficient * direction * value;
-                        }
+                        let scale = loading.coefficient * direction;
+                        columns[loading.column].push((
+                            scale * s.dirty_value.unwrap_or_default(),
+                            scale * s.cash_component.unwrap_or_default(),
+                        ));
                     } else {
                         unavailable_lanes[loading.column] = true;
                     }
@@ -1411,41 +1048,43 @@ fn evaluate_row(
             anchor,
             numerics,
         } => {
-            let (market, model) = shifted_anchor_inputs(market, model, coordinates, row.loadings)?;
-            let mut arisk = Vec::<EbTwoNameRiskParameter>::new();
-            for loading in row.loadings {
-                for (mapped, _) in anchor_parameter_directions(loading.parameter) {
-                    if !arisk.contains(&mapped) {
-                        arisk.push(mapped);
-                    }
-                }
+            let mut market = market.clone();
+            let mut model = model.clone();
+            let terms = bond_halt_queue_panel::grouped_loadings(anchor_terms(row.loadings), n)
+                .map_err(|e| invalid(e.to_string()))?;
+            let mut arisk = Vec::new();
+            for group in terms.chunk_by(|a, b| a.1 == b.1) {
+                let parameter = group[0].1;
+                let shift = bond_halt_queue_panel::stable_sum(
+                    group.iter().map(|&(j, _, a)| a * coordinates[j]),
+                )
+                .map_err(|_| CcbError::NonFiniteResult)?;
+                super::eb_rolling_panel::shift_market(
+                    &mut market,
+                    &mut model,
+                    None,
+                    parameter,
+                    shift,
+                )?;
+                arisk.push(parameter);
             }
             let report = anchor_report_for(&market, &model, anchor, numerics, &arisk)?;
-            for loading in row.loadings {
-                for (mapped, direction) in anchor_parameter_directions(loading.parameter) {
-                    if let Some(s) = report.sensitivities.iter().find(|s| s.parameter == mapped) {
-                        let unavailable = s.price.is_none() || s.cash_component.is_none();
-                        unavailable_lanes[loading.column] |= unavailable;
-                        status = merge_delivery_status(status, status_for(s.status, unavailable));
-                        if let Some(value) = s.price {
-                            prices[loading.column] += loading.coefficient * direction * value;
-                        }
-                        if let Some(value) = s.cash_component {
-                            cash_jac[loading.column] += loading.coefficient * direction * value;
-                        }
-                    } else {
-                        unavailable_lanes[loading.column] = true;
-                    }
+            for (column, mapped, coefficient) in terms {
+                if let Some(s) = report.sensitivities.iter().find(|s| s.parameter == mapped) {
+                    let unavailable = s.price.is_none() || s.cash_component.is_none();
+                    unavailable_lanes[column] |= unavailable;
+                    status = merge_delivery_status(status, status_for(s.status, unavailable));
+                    columns[column].push((
+                        coefficient * s.price.unwrap_or_default(),
+                        coefficient * s.cash_component.unwrap_or_default(),
+                    ));
+                } else {
+                    unavailable_lanes[column] = true;
                 }
             }
             (report.dirty_value, report.cash_component)
         }
     };
-    // The match above folds statuses while processing lanes; initialize from
-    // the actual lane statuses rather than allowing row ordering to dominate.
-    if row.loadings.is_empty() {
-        status = DeliveryDerivativeStatus::SmoothBranch;
-    }
     let (native, quote_slope) = match row.quote {
         VwapPanelQuote::CashPerPosition { .. } => (dirty, 1.0),
         VwapPanelQuote::Bond { quote, .. } => match quote.convention {
@@ -1471,6 +1110,7 @@ fn evaluate_row(
             }
         },
     };
+    let (mut prices, cash_jac) = column_tangents(columns);
     for derivative in &mut prices {
         *derivative *= quote_slope;
     }
@@ -1485,16 +1125,39 @@ fn evaluate_row(
     ))
 }
 
+/// Evaluate the chart coordinates `z`. Both Jacobians differentiate with respect
+/// to `z`, including a zero derivative for a constant physical coordinate.
 pub fn evaluate_vwap_reset_panel(
     prepared: &PreparedVwapResetPanel<'_>,
     z: &[f64],
 ) -> Result<VwapPanelEvaluation, CcbError> {
-    evaluate_vwap_reset_panel_with_work(prepared, z, &mut [0, 0])
+    validate_panel(prepared.rows, prepared.config, false)?;
+    let (x, dx) = chart_state(prepared.config, z)?;
+    let mut e = evaluate_physical(prepared, &x, &mut [0, 0])?;
+    for row in e.quote_jacobian.iter_mut().chain(&mut e.cash_jacobian) {
+        for (v, d) in row.iter_mut().zip(&dx) {
+            *v *= d;
+            if !v.is_finite() {
+                return Err(CcbError::NonFiniteResult);
+            }
+        }
+    }
+    Ok(e)
 }
 
-fn evaluate_vwap_reset_panel_with_work(
+fn chart_state(config: &VwapPanelFitConfig, z: &[f64]) -> Result<(Vec<f64>, Vec<f64>), CcbError> {
+    if z.len() != config.solver.initial_z.len() || z.iter().any(|v| !v.is_finite()) {
+        return Err(invalid("VWAP panel coordinate shape"));
+    }
+    z.iter()
+        .enumerate()
+        .map(|(j, &v)| coordinate_for(config, j, v))
+        .collect()
+}
+
+fn evaluate_physical(
     prepared: &PreparedVwapResetPanel<'_>,
-    z: &[f64],
+    x: &[f64],
     work: &mut [u64; 2],
 ) -> Result<VwapPanelEvaluation, CcbError> {
     let initial_work = *work;
@@ -1503,7 +1166,7 @@ fn evaluate_vwap_reset_panel_with_work(
         [u64::MAX; 2],
         prepared.config.max_total_work as u64,
         "VWAP panel work budget",
-        || evaluate_vwap_reset_panel_inner(prepared, z),
+        || evaluate_vwap_reset_panel_inner(prepared, x),
     )?;
     evaluation.work = reported_work([work[0] - initial_work[0], work[1] - initial_work[1]])?;
     Ok(evaluation)
@@ -1511,22 +1174,15 @@ fn evaluate_vwap_reset_panel_with_work(
 
 fn evaluate_vwap_reset_panel_inner(
     prepared: &PreparedVwapResetPanel<'_>,
-    z: &[f64],
+    x: &[f64],
 ) -> Result<VwapPanelEvaluation, CcbError> {
     let n = prepared.config.solver.initial_z.len();
-    if z.len() != n || z.iter().any(|value| !value.is_finite()) {
-        return Err(invalid("VWAP panel coordinate shape"));
-    }
-    let mut x = Vec::with_capacity(n);
-    let mut dx = Vec::with_capacity(n);
-    for (j, value) in z.iter().copied().enumerate() {
-        let (physical, derivative) = coordinate_for(prepared.config, j, value)?;
-        let (lo, hi) = prepared.config.solver.physical_bounds[j];
-        if physical < lo || physical > hi {
-            return Err(invalid("VWAP panel coordinate outside physical bounds"));
-        }
-        x.push(physical);
-        dx.push(derivative);
+    if x.len() != n
+        || x.iter()
+            .zip(&prepared.config.solver.physical_bounds)
+            .any(|(&v, &(lo, hi))| !v.is_finite() || v < lo || v > hi)
+    {
+        return Err(invalid("VWAP panel coordinate outside physical bounds"));
     }
     let mut out = VwapPanelEvaluation {
         native_quotes: Vec::with_capacity(prepared.rows.len()),
@@ -1542,21 +1198,28 @@ fn evaluate_vwap_reset_panel_inner(
     };
     let mut losses = Vec::new();
     for row in prepared.rows {
-        let loadings = canonical_loadings(row.loadings)?;
+        let loadings = canonical_loadings(row.loadings, n)?;
         let row = &VwapPanelRow {
             loadings: &loadings,
             ..*row
         };
-        let (native, dirty, cash, mut jac, mut cash_jac, status, unavailable) =
-            evaluate_row(row, &x, n)?;
-        for j in 0..n {
-            jac[j] *= dx[j];
-            cash_jac[j] *= dx[j];
-        }
+        let (native, dirty, cash, jac, cash_jac, status, unavailable) = evaluate_row(row, x, n)?;
         let (target, weight, scale) = quote_data(row);
-        let residual = (native - target) / scale;
+        let residual = joint_and_svd::standardized_difference(native, target, scale);
         let delta = prepared.config.solver.huber_delta.unwrap_or(f64::INFINITY);
-        losses.push(weight * huber_loss(residual, delta));
+        if [native, dirty, cash, residual]
+            .iter()
+            .chain(&jac)
+            .chain(&cash_jac)
+            .any(|v| !v.is_finite())
+        {
+            return Err(CcbError::NonFiniteResult);
+        }
+        if weight > 0.0 {
+            losses.push(joint_and_svd::weighted_huber_loss(
+                residual, delta, weight, 1.0,
+            ));
+        }
         out.native_quotes.push(native);
         out.dirty_cash_values.push(dirty);
         out.cash_components.push(cash);
@@ -1566,16 +1229,19 @@ fn evaluate_vwap_reset_panel_inner(
         out.branch_status.push(status);
         out.unavailable_lanes.push(unavailable);
     }
-    for j in 0..n {
+    for (j, &value) in x.iter().enumerate() {
+        if prepared.config.solver.prior_precision_x[j] == 0.0 {
+            continue;
+        }
         losses.push(prior_loss(
-            x[j],
+            value,
             prepared.config.solver.prior_center_x[j],
             prepared.config.solver.prior_precision_x[j],
             prepared.config.solver.scales_x[j],
         ));
     }
     out.objective = ordered_sum(losses.into_iter());
-    if !out.objective.is_finite() || out.quote_jacobian.iter().flatten().any(|v| !v.is_finite()) {
+    if !out.objective.is_finite() {
         return Err(CcbError::NonFiniteResult);
     }
     Ok(out)
@@ -1617,13 +1283,13 @@ fn inverse_chart(chart: VwapPanelChart, x: f64) -> Result<f64, CcbError> {
 
 fn objective_gradient_inf(
     prepared: &PreparedVwapResetPanel<'_>,
-    z: &[f64],
+    physical: &[f64],
     evaluation: &VwapPanelEvaluation,
 ) -> Result<f64, CcbError> {
     let delta = prepared.config.solver.huber_delta.unwrap_or(f64::INFINITY);
     let mut projected = Vec::new();
     for j in free_columns(prepared.config) {
-        let (x, dx) = coordinate_for(prepared.config, j, z[j])?;
+        let x = physical[j];
         let c = &prepared.config.solver;
         let g = ordered_sum(
             prepared
@@ -1636,11 +1302,16 @@ fn objective_gradient_inf(
                     weight
                         * evaluation.residuals[i].clamp(-delta, delta)
                         * evaluation.quote_jacobian[i][j]
-                        / dx
                         * c.scales_x[j]
                         / scale
                 }),
-        ) + c.prior_precision_x[j] * (x - c.prior_center_x[j]) / c.scales_x[j];
+        ) - c.prior_precision_x[j].sqrt()
+            * bond_halt_queue_panel::prior_rhs(
+                c.prior_precision_x[j],
+                x,
+                c.prior_center_x[j],
+                c.scales_x[j],
+            );
         if !g.is_finite() {
             return Err(CcbError::NonFiniteResult);
         }
@@ -1656,29 +1327,28 @@ fn objective_gradient_inf(
     Ok(projected.into_iter().map(f64::abs).fold(0.0, f64::max))
 }
 
+/// The fit report and its quote risk are in physical coordinates. The
+/// physical tangents are retained even for coordinates pinned by the solver.
 pub fn calibrate_vwap_reset_panel_joint(
     prepared: &PreparedVwapResetPanel<'_>,
 ) -> Result<VwapPanelFitReport, CcbError> {
     let config = prepared.config;
+    validate_panel(prepared.rows, config, false)?;
     let mut z = config.solver.initial_z.clone();
+    let (mut x, mut dx) = chart_state(config, &z)?;
+    let free = free_columns(config);
     let mut total_work = [0, 0];
-    let mut evaluation = evaluate_vwap_reset_panel_with_work(prepared, &z, &mut total_work)?;
+    let mut evaluation = evaluate_physical(prepared, &x, &mut total_work)?;
     let mut damping = config.solver.initial_damping;
     let mut converged = false;
     let mut iterations = 0usize;
     for iteration in 0..config.solver.max_iterations {
         iterations = iteration;
-        if objective_gradient_inf(prepared, &z, &evaluation)? <= config.solver.gradient_tolerance {
+        if objective_gradient_inf(prepared, &x, &evaluation)? <= config.solver.gradient_tolerance {
             converged = true;
             break;
         }
         iterations = iteration + 1;
-        let chart_state: Vec<(f64, f64)> = z
-            .iter()
-            .enumerate()
-            .map(|(j, value)| coordinate_for(config, j, *value))
-            .collect::<Result<_, _>>()?;
-        let free = free_columns(config);
         let delta = config.solver.huber_delta.unwrap_or(f64::INFINITY);
         let mut matrix = Vec::with_capacity(evaluation.quote_jacobian.len() + free.len());
         let mut rhs = Vec::with_capacity(evaluation.quote_jacobian.len() + free.len());
@@ -1693,37 +1363,30 @@ pub fn calibrate_vwap_reset_panel_joint(
             matrix.push(
                 free.iter()
                     .map(|&j| {
-                        weight.max(0.0).sqrt() * robust.sqrt() * evaluation.quote_jacobian[i][j]
+                        weight.sqrt() * robust.sqrt() * (evaluation.quote_jacobian[i][j] * dx[j])
                             / scale
                     })
                     .collect(),
             );
-            rhs.push(-weight.max(0.0).sqrt() * robust.sqrt() * residual);
+            rhs.push(-weight.sqrt() * robust.sqrt() * residual);
         }
         for (k, &j) in free.iter().enumerate() {
             let mut row = vec![0.0; free.len()];
-            row[k] = config.solver.prior_precision_x[j].sqrt() * chart_state[j].1
-                / config.solver.scales_x[j];
+            row[k] = config.solver.prior_precision_x[j].sqrt() * dx[j] / config.solver.scales_x[j];
             matrix.push(row);
-            rhs.push(
-                -config.solver.prior_precision_x[j].sqrt()
-                    * (chart_state[j].0 - config.solver.prior_center_x[j])
-                    / config.solver.scales_x[j],
-            );
+            rhs.push(bond_halt_queue_panel::prior_rhs(
+                config.solver.prior_precision_x[j],
+                x[j],
+                config.solver.prior_center_x[j],
+                config.solver.scales_x[j],
+            ));
         }
         if matrix.iter().flatten().chain(&rhs).any(|v| !v.is_finite()) {
             return Err(CcbError::NonFiniteResult);
         }
-        let h0_diag = (0..free.len())
-            .map(|k| {
-                let col_norm_sq = ordered_sum(matrix.iter().map(|row| row[k] * row[k]));
-                if !col_norm_sq.is_finite() {
-                    return Err(CcbError::NonFiniteResult);
-                }
-                Ok(if col_norm_sq == 0.0 { 1.0 } else { col_norm_sq })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for (k, h0) in h0_diag.iter().copied().enumerate() {
+        let diagonal = bond_halt_queue_panel::damping_diagonal(&matrix, free.len())
+            .map_err(|_| CcbError::NonFiniteResult)?;
+        for (k, h0) in diagonal.into_iter().enumerate() {
             let mut row = vec![0.0; free.len()];
             row[k] = (damping * h0).sqrt();
             if !row[k].is_finite() {
@@ -1743,14 +1406,13 @@ pub fn calibrate_vwap_reset_panel_joint(
         let mut trial = z.clone();
         let mut realized = 0.0_f64;
         for (k, &j) in free.iter().enumerate() {
-            let (x, dx) = chart_state[j];
-            let raw = x + dx * step[k];
+            let raw = x[j] + dx[j] * step[k];
             if !raw.is_finite() {
                 return Err(CcbError::NonFiniteResult);
             }
             let (lo, hi) = config.solver.physical_bounds[j];
             let next = raw.clamp(lo, hi);
-            realized = realized.max(((next - x) / config.solver.scales_x[j]).abs());
+            realized = realized.max(((next - x[j]) / config.solver.scales_x[j]).abs());
             trial[j] = inverse_chart(chart_at(config, j), next)?;
         }
         if !realized.is_finite() {
@@ -1759,8 +1421,11 @@ pub fn calibrate_vwap_reset_panel_joint(
         if realized <= config.solver.step_tolerance {
             break;
         }
-        let candidate = match evaluate_vwap_reset_panel_with_work(prepared, &trial, &mut total_work)
-        {
+        let candidate = chart_state(config, &trial).and_then(|(x, dx)| {
+            let value = evaluate_physical(prepared, &x, &mut total_work)?;
+            Ok((value, x, dx))
+        });
+        let (candidate, trial_x, trial_dx) = match candidate {
             Ok(value) => value,
             Err(CcbError::ResourceLimit(message)) => {
                 return Err(CcbError::ResourceLimit(message));
@@ -1775,9 +1440,11 @@ pub fn calibrate_vwap_reset_panel_joint(
         };
         if candidate.objective < evaluation.objective {
             z = trial;
+            x = trial_x;
+            dx = trial_dx;
             evaluation = candidate;
             damping = (damping * 0.25).max(1.0e-14);
-            let grad_inf = objective_gradient_inf(prepared, &z, &evaluation)?;
+            let grad_inf = objective_gradient_inf(prepared, &x, &evaluation)?;
             if grad_inf <= config.solver.gradient_tolerance {
                 converged = true;
                 break;
@@ -1789,63 +1456,21 @@ pub fn calibrate_vwap_reset_panel_joint(
             }
         }
     }
-    let x: Vec<f64> = z
-        .iter()
-        .enumerate()
-        .map(|(j, value)| coordinate_for(config, j, *value).map(|(x, _)| x))
-        .collect::<Result<_, _>>()?;
-    let derivatives: Vec<f64> = z
-        .iter()
-        .enumerate()
-        .map(|(j, value)| coordinate_for(config, j, *value).map(|(_, dx)| dx))
-        .collect::<Result<_, _>>()?;
-    let mut physical_quote_jacobian = evaluation.quote_jacobian.clone();
-    let mut physical_cash_jacobian = evaluation.cash_jacobian.clone();
-    for row in &mut physical_quote_jacobian {
-        for (j, value) in row.iter_mut().enumerate() {
-            *value /= derivatives[j];
-        }
-    }
-    for row in &mut physical_cash_jacobian {
-        for (j, value) in row.iter_mut().enumerate() {
-            *value /= derivatives[j];
-        }
-    }
-    let free = free_columns(config);
-    let weighted: Vec<Vec<f64>> = physical_quote_jacobian
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let (_, weight, scale) = quote_data(&prepared.rows[i]);
-            free.iter()
-                .map(|&j| weight.max(0.0).sqrt() * row[j] / scale)
-                .collect()
-        })
-        .collect();
-    let svd = DataSvd::new(&weighted);
-    let singular_values = svd.singular_values().to_vec();
-    let effective_rank = svd.rank(config.solver.rank_tolerance);
-    let condition_number = if free.is_empty() {
-        1.0
-    } else if effective_rank == free.len() {
-        singular_values.first().copied().unwrap_or(1.0)
-            / singular_values.last().copied().unwrap_or(1.0)
-    } else {
-        f64::INFINITY
-    };
+    let (singular_values, effective_rank, condition_number) =
+        spectrum(prepared, &evaluation.quote_jacobian)?;
     let [primal_rollbacks, transport_steps] = reported_work(total_work)?;
     let mut report = VwapPanelFitReport {
-        fitted_x: x.clone(),
-        model_quotes: evaluation.native_quotes.clone(),
-        residuals: evaluation.residuals.clone(),
-        quote_jacobian: physical_quote_jacobian,
-        cash_jacobian: physical_cash_jacobian,
+        active_bounds: active_bounds(config, &x),
+        fitted_x: x,
+        model_quotes: evaluation.native_quotes,
+        residuals: evaluation.residuals,
+        quote_jacobian: evaluation.quote_jacobian,
+        cash_jacobian: evaluation.cash_jacobian,
         singular_values,
         effective_rank,
         condition_number,
-        active_bounds: active_bounds(config, &x),
-        branch_status: evaluation.branch_status.clone(),
-        unavailable_lanes: evaluation.unavailable_lanes.clone(),
+        branch_status: evaluation.branch_status,
+        unavailable_lanes: evaluation.unavailable_lanes,
         objective: evaluation.objective,
         converged,
         iterations,
@@ -1860,7 +1485,7 @@ pub fn calibrate_vwap_reset_panel_joint(
             relative_backward_residual: f64::INFINITY,
         },
     };
-    report.quote_risk = checked_vwap_reset_panel_quote_risk(prepared, &report)?;
+    report.quote_risk = quote_risk(prepared, &report)?;
     Ok(report)
 }
 
@@ -1868,22 +1493,40 @@ pub fn checked_vwap_reset_panel_quote_risk(
     prepared: &PreparedVwapResetPanel<'_>,
     fit: &VwapPanelFitReport,
 ) -> Result<VwapPanelQuoteRisk, CcbError> {
+    validate_fit(prepared, fit, &mut [0, 0], false)?;
+    quote_risk(prepared, fit)
+}
+
+fn spectrum(
+    prepared: &PreparedVwapResetPanel<'_>,
+    jacobian: &[Vec<f64>],
+) -> Result<(Vec<f64>, usize, f64), CcbError> {
+    eb_rolling_panel::physical_spectrum(
+        jacobian,
+        &prepared.config.solver.physical_bounds,
+        prepared.rows.iter().map(quote_data),
+        prepared.config.solver.rank_tolerance,
+    )
+}
+
+fn validate_fit(
+    prepared: &PreparedVwapResetPanel<'_>,
+    fit: &VwapPanelFitReport,
+    work: &mut [u64; 2],
+    basis: bool,
+) -> Result<(), CcbError> {
+    validate_panel(prepared.rows, prepared.config, false)?;
     let n = prepared.config.solver.initial_z.len();
     let m = prepared.rows.len();
-    let solver = &prepared.config.solver;
-    if [
-        solver.physical_bounds.len(),
-        solver.scales_x.len(),
-        solver.prior_center_x.len(),
-        solver.prior_precision_x.len(),
-    ]
-    .iter()
-    .any(|k| *k != n)
-    {
-        return Err(invalid("malformed prepared VWAP solver shape"));
-    }
-
     if fit.fitted_x.len() != n
+        || fit.active_bounds != active_bounds(prepared.config, &fit.fitted_x)
+        || fit
+            .fitted_x
+            .iter()
+            .zip(&prepared.config.solver.physical_bounds)
+            .any(|(&x, &(lo, hi))| x < lo || x > hi)
+        || fit.quote_jacobian.len() != m
+        || fit.quote_jacobian.iter().any(|r| r.len() != n)
         || fit.model_quotes.len() != m
         || fit.residuals.len() != m
         || fit.branch_status.len() != m
@@ -1893,6 +1536,7 @@ pub fn checked_vwap_reset_panel_quote_risk(
             .cash_jacobian
             .iter()
             .flatten()
+            .chain(fit.quote_jacobian.iter().flatten())
             .chain(&fit.fitted_x)
             .chain(&fit.model_quotes)
             .chain(&fit.residuals)
@@ -1904,8 +1548,52 @@ pub fn checked_vwap_reset_panel_quote_risk(
     {
         return Err(invalid("malformed VWAP panel fit"));
     }
+    // A standalone local linearization declares available risk without an
+    // inverse. Solver reports always publish the inverse when risk is available.
+    let standalone = fit.quote_risk.status == EbRollingPanelRiskStatus::Available
+        && fit.quote_risk.by_quote.is_none()
+        && fit.primal_rollbacks == 0
+        && fit.transport_steps == 0
+        && fit.iterations == 0;
+    if !standalone || basis {
+        let e = evaluate_physical(prepared, &fit.fitted_x, work)?;
+        if standalone {
+            if e.quote_jacobian != fit.quote_jacobian || e.cash_jacobian != fit.cash_jacobian {
+                return Err(invalid(
+                    "standalone VWAP basis differs from physical slopes",
+                ));
+            }
+            return Ok(());
+        }
+        let (values, rank, condition) = spectrum(prepared, &e.quote_jacobian)?;
+        if fit.singular_values != values
+            || fit.effective_rank != rank
+            || fit.condition_number != condition
+            || fit.iterations > prepared.config.solver.max_iterations
+            || (basis && fit.quote_risk != quote_risk(prepared, fit)?)
+            || e.native_quotes != fit.model_quotes
+            || e.residuals != fit.residuals
+            || e.quote_jacobian != fit.quote_jacobian
+            || e.cash_jacobian != fit.cash_jacobian
+            || e.branch_status != fit.branch_status
+            || e.unavailable_lanes != fit.unavailable_lanes
+            || e.objective != fit.objective
+            || fit.converged
+                != (objective_gradient_inf(prepared, &fit.fitted_x, &e)?
+                    <= prepared.config.solver.gradient_tolerance)
+        {
+            return Err(invalid("VWAP fit disagrees with panel evaluation"));
+        }
+    }
+    Ok(())
+}
+
+fn quote_risk(
+    prepared: &PreparedVwapResetPanel<'_>,
+    fit: &VwapPanelFitReport,
+) -> Result<VwapPanelQuoteRisk, CcbError> {
     let cfg = &prepared.config.solver;
-    let coordinates = (0..n)
+    let coordinates = (0..cfg.initial_z.len())
         .map(|j| BondHaltQueueCoordinate {
             id: j.to_string(),
             initial_x: fit.fitted_x[j],
@@ -1930,18 +1618,16 @@ pub fn checked_vwap_reset_panel_quote_risk(
         .iter()
         .zip(&fit.branch_status)
         .map(|(r, s)| {
-            r.iter()
-                .map(|u| {
-                    *u || (!r.iter().any(|u| *u) && *s != DeliveryDerivativeStatus::SmoothBranch)
-                })
-                .collect()
+            let whole_row = *s != DeliveryDerivativeStatus::SmoothBranch && !r.iter().any(|u| *u);
+            r.iter().map(|u| *u || whole_row).collect()
         })
         .collect();
-    let risk = bond_halt_queue_panel::legacy_risk(
+    let (risk, effective_rank) = bond_halt_queue_panel::legacy_risk(
         bond_halt_queue_panel::LegacyRiskInput {
             coordinates,
             quotes: prepared.rows.iter().map(|r| r.quote.data()).collect(),
             values: &fit.model_quotes,
+            residuals: &fit.residuals,
             jacobian: &fit.quote_jacobian,
             active: &fit.active_bounds,
             unavailable,
@@ -1965,42 +1651,10 @@ pub fn checked_vwap_reset_panel_quote_risk(
         method: prepared.config.quote_risk_method,
         status,
         by_quote: risk.by_quote,
-        effective_rank: if matches!(
-            risk.availability,
-            BondHaltQueueRiskAvailability::RankDeficient
-        ) {
-            0
-        } else {
-            risk.singular_values.len()
-        },
+        effective_rank,
         singular_values: risk.singular_values,
         relative_backward_residual: risk.scaled_backward_residual.unwrap_or(0.0),
     })
-}
-
-fn two_diff(a: f64, b: f64) -> EbRollingPanelTwofold {
-    match bond_halt_queue_panel::checked_two_diff(a, b) {
-        Ok(v) => EbRollingPanelTwofold { hi: v.hi, lo: v.lo },
-        Err(_) => EbRollingPanelTwofold {
-            hi: f64::NAN,
-            lo: f64::NAN,
-        },
-    }
-}
-
-fn sum_twofolds(wedges: &[EbRollingPanelTwofold; 6]) -> EbRollingPanelTwofold {
-    match bond_halt_queue_panel::expansion_sum(wedges.iter().flat_map(|v| [v.hi, v.lo])) {
-        Ok(v) => EbRollingPanelTwofold { hi: v.hi, lo: v.lo },
-        Err(_) => EbRollingPanelTwofold {
-            hi: f64::NAN,
-            lo: f64::NAN,
-        },
-    }
-}
-
-fn twofold_residual(total: EbRollingPanelTwofold, excess: EbRollingPanelTwofold) -> f64 {
-    bond_halt_queue_panel::expansion_sum([total.hi, total.lo, -excess.hi, -excess.lo])
-        .map_or(f64::NAN, |v| v.hi + v.lo)
 }
 
 fn stage_contract(base: &ResolvedConvertibleBond, stage: usize) -> ResolvedConvertibleBond {
@@ -2083,42 +1737,6 @@ fn stage_fixings<'a>(
         .collect()
 }
 
-fn debt_reference_value(
-    contract: &ResolvedConvertibleBond,
-    market: &ConvertibleMarketSnapshot,
-    z: f64,
-    bracket: (f64, f64),
-) -> Result<f64, CcbError> {
-    let mut strip = Vec::new();
-    for event in &contract.event_book.events {
-        if event.date > contract.valuation_date
-            && matches!(
-                event.kind,
-                crate::events::EventKind::Coupon | crate::events::EventKind::Redemption
-            )
-        {
-            let time = (event.date - contract.valuation_date) as f64 / 365.0;
-            strip.push((time, event.cash_amount));
-        }
-    }
-    if strip.is_empty()
-        || strip
-            .iter()
-            .any(|(_, cash)| !cash.is_finite() || *cash < 0.0)
-        || !strip.iter().any(|(time, cash)| *time > 0.0 && *cash > 0.0)
-    {
-        return Err(invalid("debt OAS reference has no positive cashflow strip"));
-    }
-    let value = strip
-        .iter()
-        .map(|(time, cash)| cash * market.discount_factor(*time) * (-z * time).exp())
-        .sum::<f64>();
-    if !value.is_finite() || !z.is_finite() || bracket.0 >= bracket.1 {
-        return Err(invalid("invalid debt OAS reference"));
-    }
-    Ok(value)
-}
-
 pub fn attribute_vwap_reset_panel_basis(
     prepared: &PreparedVwapResetPanel<'_>,
     fit: &VwapPanelFitReport,
@@ -2154,6 +1772,7 @@ fn attribute_vwap_reset_panel_basis_stages(
     numerics: Option<&[crate::pide::CbVwapRollingResetNumerics]>,
     work: &mut [u64; 2],
 ) -> Result<VwapPanelBasisReport, CcbError> {
+    validate_fit(prepared, fit, work, true)?;
     with_pide_work(
         work,
         [u64::MAX; 2],
@@ -2190,8 +1809,9 @@ fn attribute_vwap_reset_panel_basis_inner(
         else {
             continue;
         };
+        let loadings = canonical_loadings(row.loadings, fit.fitted_x.len())?;
         let (stage_values, debt_equivalent_oas) =
-            shifted_reset_inputs(problem, &fit.fitted_x, row.loadings, |base| {
+            shifted_reset_inputs(problem, &fit.fitted_x, &loadings, |base| {
                 let mut stage_values = [0.0; 7];
                 for (stage, value) in stage_values.iter_mut().enumerate() {
                     let contract = stage_contract(base.contract, stage);
@@ -2245,68 +1865,18 @@ fn attribute_vwap_reset_panel_basis_inner(
                     )?;
                     *value = report.dirty_value;
                 }
-                let mut debt_equivalent_oas = [0.0; 7];
-                for (k, stage) in stage_values.iter().copied().enumerate() {
-                    let f_lo =
-                        debt_reference_value(base.contract, base.market, lo, debt_oas_bracket)?
-                            - stage;
-                    let f_hi =
-                        debt_reference_value(base.contract, base.market, hi, debt_oas_bracket)?
-                            - stage;
-                    if !f_lo.is_finite()
-                        || !f_hi.is_finite()
-                        || (f_lo != 0.0 && f_hi != 0.0 && f_lo.signum() == f_hi.signum())
-                    {
-                        return Err(invalid("stage outside debt OAS bracket"));
-                    }
-                    debt_equivalent_oas[k] = if f_lo == 0.0 {
-                        lo
-                    } else if f_hi == 0.0 {
-                        hi
-                    } else {
-                        brent_solve(
-                            |z| {
-                                debt_reference_value(
-                                    base.contract,
-                                    base.market,
-                                    z,
-                                    debt_oas_bracket,
-                                )
-                                .unwrap_or(f64::NAN)
-                                    - stage
-                            },
-                            lo,
-                            hi,
-                            1.0e-13,
-                            128,
-                        )
-                        .map_err(|_| invalid("debt-equivalent OAS inversion failed"))?
-                    };
-                }
+                let debt_equivalent_oas = debt_reference_oas(
+                    base.contract,
+                    base.market,
+                    &stage_values,
+                    true,
+                    debt_oas_bracket,
+                )?;
                 Ok((stage_values, debt_equivalent_oas))
             })?;
-        let mut dirty_wedges = [EbRollingPanelTwofold::default(); 6];
-        for k in 0..6 {
-            dirty_wedges[k] = two_diff(stage_values[k + 1], stage_values[k]);
-        }
-        let mut oas_wedges = [EbRollingPanelTwofold::default(); 6];
-        for k in 0..6 {
-            oas_wedges[k] = two_diff(debt_equivalent_oas[k + 1], debt_equivalent_oas[k]);
-        }
-        let dirty_excess_over_floor = two_diff(stage_values[6], stage_values[0]);
-        let price_identity_residual =
-            twofold_residual(sum_twofolds(&dirty_wedges), dirty_excess_over_floor);
-        let spread_identity_residual = twofold_residual(
-            sum_twofolds(&oas_wedges),
-            two_diff(debt_equivalent_oas[6], debt_equivalent_oas[0]),
-        );
-        if !price_identity_residual.is_finite()
-            || !spread_identity_residual.is_finite()
-            || price_identity_residual.abs() >= 1.0e-13
-            || spread_identity_residual.abs() >= 1.0e-13
-        {
-            return Err(invalid("VWAP panel basis telescoping precision"));
-        }
+        let (dirty_wedges, dirty_excess_over_floor, price_identity_residual) =
+            basis_wedges(&stage_values)?;
+        let (oas_wedges, _, spread_identity_residual) = basis_wedges(&debt_equivalent_oas)?;
         rows.push(VwapPanelBasisAttribution {
             row_index,
             dirty_stage_values: stage_values,

@@ -1,8 +1,9 @@
 //! Core fixed-rate, floating-rate, zero-coupon, step-up, callable, and curve/immunization bond analytics.
 
 use super::brc_log_price_ratio;
-use ql_ad::{Dual, Dual2, Real, TapeScope, ift_lift_1d, try_ift_lift_1d};
-use ql_curves::YieldTermStructure;
+use crate::cashflow_analytics::{PrimalCurve, solve_cashflow_rate, try_lift_cashflow_rate};
+use ql_ad::{Dual, Dual2, Real, ScaledJetCoeff, TapeScope};
+use ql_curves::{YieldTermStructure, curve_time, periodic_spread_factor};
 use ql_math::{brent_solve, norm_cdf};
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, DayCounter, Frequency, Period,
@@ -456,6 +457,46 @@ pub struct ResolvedFloatingRateBond {
     pub day_counter: DayCounter,
 }
 
+fn uses_coupon_reference(dc: &DayCounter) -> bool {
+    matches!(
+        dc,
+        DayCounter::ActActIsma | DayCounter::ActActIcma { .. } | DayCounter::Act365FixedCanadian
+    )
+}
+
+// On a coupon clock the first discount step is the full coupon less
+// elapsed accrual. Anchor the schedule there, using nominal stub dates.
+fn coupon_times(
+    dc: &DayCounter,
+    reference: Date,
+    dates: &[Date],
+    refs: Option<&[(Date, Date)]>,
+) -> Vec<f64> {
+    if dates.len() < 2 || !uses_coupon_reference(dc) {
+        return dates
+            .iter()
+            .map(|&date| curve_time(dc, reference, date))
+            .collect();
+    }
+    let fraction = |i: usize, date| {
+        let (a, b) = refs.map_or((dates[i], dates[i + 1]), |r| r[i]);
+        dc.year_fraction(dates[i], date, Some(a), Some(b))
+    };
+    let anchor = dates
+        .partition_point(|&d| d <= reference)
+        .saturating_sub(1)
+        .min(dates.len() - 2);
+    let mut times = vec![0.; dates.len()];
+    times[anchor] = -fraction(anchor, reference);
+    for i in anchor..dates.len() - 1 {
+        times[i + 1] = times[i] + fraction(i, dates[i + 1]);
+    }
+    for i in (0..anchor).rev() {
+        times[i] = times[i + 1] - fraction(i, dates[i + 1]);
+    }
+    times
+}
+
 impl FloatingRateBondSpec {
     pub fn resolve(self, settlement_date: Date) -> ResolvedFloatingRateBond {
         let schedule = ScheduleBuilder::new(
@@ -468,30 +509,22 @@ impl FloatingRateBondSpec {
         .rule(DateGenerationRule::Forward)
         .build();
         let n = schedule.dates.len().saturating_sub(1);
-        let mut accrual_start_times = Vec::with_capacity(n);
-        let mut payment_times = Vec::with_capacity(n);
         let mut year_fractions = Vec::with_capacity(n);
-        let mut accrual_start_dates = Vec::with_capacity(n);
-        let mut accrual_end_dates = Vec::with_capacity(n);
-        for dates in schedule.dates.windows(2) {
+        let refs = crate::swap::ProjectionLeg::Floating(self.frequency.into())
+            .references(&schedule, &self.day_counter)
+            .expect("valid floating coupon reference periods");
+        let times = coupon_times(
+            &self.day_counter,
+            settlement_date,
+            schedule.dates(),
+            refs.as_deref(),
+        );
+        for (i, dates) in schedule.dates.windows(2).enumerate() {
             let (start, end) = (dates[0], dates[1]);
-            accrual_start_times.push(self.day_counter.year_fraction(
-                settlement_date,
-                start,
-                None,
-                None,
-            ));
-            payment_times.push(
-                self.day_counter
-                    .year_fraction(settlement_date, end, None, None),
-            );
-            year_fractions.push(
-                self.day_counter
-                    .year_fraction(start, end, Some(start), Some(end)),
-            );
-            accrual_start_dates.push(start);
-            accrual_end_dates.push(end);
+            let (a, b) = refs.as_ref().map_or((start, end), |refs| refs[i]);
+            year_fractions.push(self.day_counter.year_fraction(start, end, Some(a), Some(b)));
         }
+        let accrual_end_dates = schedule.dates[1..].to_vec();
         ResolvedFloatingRateBond {
             settlement_date,
             maturity_date: self.maturity_date,
@@ -501,10 +534,10 @@ impl FloatingRateBondSpec {
             floor: self.floor,
             frequency: self.frequency,
             notional: self.notional,
-            accrual_start_times,
-            payment_times,
+            accrual_start_times: times[..n].to_vec(),
+            payment_times: times.into_iter().skip(1).collect(),
             year_fractions,
-            accrual_start_dates,
+            accrual_start_dates: schedule.dates[..n].to_vec(),
             payment_dates: accrual_end_dates.clone(),
             accrual_end_dates,
             day_counter: self.day_counter,
@@ -512,7 +545,39 @@ impl FloatingRateBondSpec {
     }
 }
 
+// A future payment can have zero curve time. Older time-only schedules
+// without a corresponding date keep the original positive-time test.
+fn future_payments<'a>(
+    times: &'a [f64],
+    dates: &'a [Date],
+    settlement: Date,
+) -> impl Iterator<Item = (usize, f64)> + Clone + 'a {
+    times
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(move |&(i, t)| dates.get(i).map_or(t > 0., |&date| date > settlement))
+}
+
 impl ResolvedFloatingRateBond {
+    fn accrued_fraction(&self, i: usize, from: Date, to: Date) -> f64 {
+        let start = self.accrual_start_dates[i];
+        let end = self.accrual_end_dates[i];
+        if matches!(
+            self.day_counter,
+            DayCounter::ActActIcma { .. } | DayCounter::ActActIsma
+        ) || (self.day_counter == DayCounter::Act365FixedCanadian && end - start < 16)
+        {
+            // The forward schedule's short final coupon uses the same
+            // nominal denominator for the accrued and remaining pieces.
+            self.year_fractions[i] * f64::from(to.days() - from.days())
+                / f64::from(end.days() - start.days())
+        } else {
+            self.day_counter
+                .year_fraction(from, to, Some(start), Some(end))
+        }
+    }
+
     /// Project a simply compounded coupon. For an already-started period the
     /// remaining forward is used; historical fixings are not inferred.
     pub fn coupon_rate<T: Real>(
@@ -522,23 +587,34 @@ impl ResolvedFloatingRateBond {
     ) -> T {
         let start = self.accrual_start_times[period_index];
         let end = self.payment_times[period_index];
-        let (start, accrual_yf) = if start < 0.0 && end > 0.0 {
-            let rem_yf = self
-                .day_counter
-                .year_fraction(
-                    self.settlement_date,
-                    self.accrual_end_dates[period_index],
-                    Some(self.accrual_start_dates[period_index]),
-                    Some(self.accrual_end_dates[period_index]),
-                )
-                .max(1e-12);
-            (0.0, rem_yf)
+        let period = self
+            .accrual_start_dates
+            .get(period_index)
+            .zip(self.accrual_end_dates.get(period_index));
+        let (start, accrual_yf) = if let Some((&a, &b)) = period
+            && a < self.settlement_date
+            && self.settlement_date < b
+        {
+            (
+                0.,
+                self.accrued_fraction(period_index, self.settlement_date, b),
+            )
         } else {
             (start, self.year_fractions[period_index])
         };
-        let forward = (forward_curve.discount_factor(start) / forward_curve.discount_factor(end)
-            - T::one())
-            / accrual_yf;
+        // A 30/360 end date can have no remaining accrual while the
+        // coupon is still entitled. Only the contractual spread remains.
+        let forward = if self.gearing == 0. || accrual_yf == 0. {
+            T::zero()
+        } else {
+            ql_curves::discount_growth(
+                forward_curve,
+                start,
+                forward_curve.discount_factor(start),
+                end,
+                forward_curve.discount_factor(end),
+            ) / accrual_yf
+        };
         let mut rate = forward * self.gearing + T::from_f64(self.spread);
         if let Some(floor) = self.floor {
             rate = rate.max_val(T::from_f64(floor));
@@ -560,10 +636,8 @@ impl ResolvedFloatingRateBond {
             .zip(&self.accrual_end_dates)
             .enumerate()
         {
-            if start <= settlement && settlement < end {
-                let accrued_fraction =
-                    self.day_counter
-                        .year_fraction(start, settlement, Some(start), Some(end));
+            if start < settlement && settlement < end {
+                let accrued_fraction = self.accrued_fraction(i, start, settlement);
                 return T::from_f64(self.notional)
                     * self.coupon_rate(forward_curve, i)
                     * accrued_fraction;
@@ -589,16 +663,17 @@ impl ResolvedFloatingRateBond {
         forward_curve: &impl YieldTermStructure<T>,
         discount_margin: T,
     ) -> T {
-        self.payment_times
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| **t > 0.0)
-            .fold(T::zero(), |price, (i, &t)| {
-                price
-                    + self.cashflow_at(forward_curve, i)
-                        * discount_curve.discount_factor(t)
-                        * (-discount_margin * t).exp()
-            })
+        future_payments(
+            &self.payment_times,
+            &self.payment_dates,
+            self.settlement_date,
+        )
+        .fold(T::zero(), |price, (i, t)| {
+            price
+                + self.cashflow_at(forward_curve, i)
+                    * discount_curve.discount_factor(t)
+                    * (-discount_margin * t).exp()
+        })
     }
 
     pub fn clean_price_from_curves<T: Real>(
@@ -612,7 +687,7 @@ impl ResolvedFloatingRateBond {
     }
 
     /// Continuous discount margin on [-5, 5]. Returns NaN if no root is
-    /// bracketed or no future cashflows remain. The IFT lift retains both
+    /// bracketed or no positive-time cashflows remain. The IFT lift retains both
     /// curve-node and target-price sensitivities without differentiating Brent.
     pub fn discount_margin<T: Real>(
         &self,
@@ -620,19 +695,18 @@ impl ResolvedFloatingRateBond {
         forward_curve: &impl YieldTermStructure<T>,
         target_dirty_price: T,
     ) -> T {
-        let flows = self
-            .payment_times
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| **t > 0.0)
-            .map(|(i, &t)| {
-                (
-                    t,
-                    self.cashflow_at(forward_curve, i) * discount_curve.discount_factor(t),
-                )
-            })
-            .collect::<Vec<_>>();
-        solve_continuous_spread_ift(&flows, target_dirty_price, SpreadBracketMode::FixedOrNan)
+        let flows = future_payments(
+            &self.payment_times,
+            &self.payment_dates,
+            self.settlement_date,
+        )
+        .map(|(i, t)| {
+            (
+                t,
+                self.cashflow_at(forward_curve, i) * discount_curve.discount_factor(t),
+            )
+        });
+        solve_continuous_spread_ift(flows, target_dirty_price, SpreadBracketMode::FixedOrNan)
     }
 }
 
@@ -671,58 +745,27 @@ pub struct CallableBondRiskReport {
     pub effective_convexity: f64,
 }
 
-/// Project a discount curve's primal values into another `Real` scalar type (for example `f64`
-/// during primal root-finding so `TapeVar` does not record solver iterations).
-struct LiftedDiscountCurve<'a, C, U> {
-    curve: &'a C,
-    marker: core::marker::PhantomData<U>,
-}
-
-impl<'a, C, U> LiftedDiscountCurve<'a, C, U> {
-    fn new(curve: &'a C) -> Self {
-        Self {
-            curve,
-            marker: core::marker::PhantomData,
-        }
-    }
-}
-
-impl<C, U, V> YieldTermStructure<V> for LiftedDiscountCurve<'_, C, U>
-where
-    C: YieldTermStructure<U>,
-    U: Real,
-    V: Real,
-{
-    fn reference_date(&self) -> Date {
-        self.curve.reference_date()
-    }
-
-    fn discount_factor(&self, t: f64) -> V {
-        V::from_f64(self.curve.discount_factor(t).val())
-    }
-
-    fn zero_rate(&self, t: f64) -> V {
-        V::from_f64(self.curve.zero_rate(t).val())
-    }
-
-    fn instantaneous_forward(&self, t: f64) -> V {
-        V::from_f64(self.curve.instantaneous_forward(t).val())
-    }
-}
-
-fn accrued_at_time(t: f64, periods: &[(f64, f64, f64)]) -> f64 {
+fn accrued_at_time(t: f64, periods: &[(f64, f64, f64, f64)]) -> f64 {
     periods
         .iter()
-        .find(|(start, end, _)| t >= *start && t <= *end && *end > *start)
-        .map_or(0.0, |(start, end, coupon)| {
-            coupon * ((t - *start) / (*end - *start)).clamp(0.0, 1.0)
+        .find(|(start, end, _, _)| t >= *start && t < *end)
+        .map_or(0.0, |(start, end, accrued, coupon)| {
+            accrued + (coupon - accrued) * ((t - *start) / (*end - *start))
         })
 }
 
-struct BondTreeInputs<'a> {
-    payment_times: &'a [f64],
-    cashflows: Vec<f64>,
-    accrual_periods: Vec<(f64, f64, f64)>,
+#[derive(Clone, Copy)]
+enum BondEvent {
+    Payment,
+    Put,
+    Call,
+}
+
+struct BondTreeInputs {
+    dt: f64,
+    tilt: Vec<f64>,
+    // Grid step, contractual year fraction, action and amount.
+    events: Vec<(usize, f64, BondEvent, f64)>,
 }
 
 fn bond_tree_accrual_periods(
@@ -730,19 +773,31 @@ fn bond_tree_accrual_periods(
     day_counter: &DayCounter,
     starts: &[Date],
     ends: &[Date],
+    payment_times: &[f64],
     mut coupon_at: impl FnMut(usize) -> f64,
-) -> Vec<(f64, f64, f64)> {
+) -> Vec<(f64, f64, f64, f64)> {
     starts
         .iter()
         .copied()
         .zip(ends.iter().copied())
+        .zip(payment_times.iter().copied())
         .enumerate()
-        .map(|(index, (start, end))| {
-            (
-                day_counter.year_fraction(settlement_date, start, None, None),
-                day_counter.year_fraction(settlement_date, end, None, None),
-                coupon_at(index),
-            )
+        .map(|(index, ((start, end), pay))| {
+            let coupon = coupon_at(index);
+            if start < settlement_date && settlement_date < end {
+                // Curve times need not be additive. Anchor a seasoned coupon
+                // at its contractual accrued amount before interpolating.
+                let (elapsed, full) = coupon_accruals(day_counter, start, settlement_date, end);
+                return (0., pay, coupon * elapsed / full.max(1e-14), coupon);
+            }
+            let begin = if index > 0 {
+                payment_times[index - 1]
+            } else if uses_coupon_reference(day_counter) {
+                day_counter.year_fraction(settlement_date, start, Some(start), Some(end))
+            } else {
+                curve_time(day_counter, settlement_date, start)
+            };
+            (begin, pay, 0., coupon)
         })
         .collect()
 }
@@ -750,83 +805,71 @@ fn bond_tree_accrual_periods(
 enum SpreadBracketMode {
     FixedOrNan,
     FixedOrZero,
-    ExpandWithNewtonFallback,
+    Expand,
 }
 
 fn solve_continuous_spread_ift<T: Real>(
-    flows: &[(f64, T)],
+    flows: impl Iterator<Item = (f64, T)>,
     target_dirty_price: T,
     mode: SpreadBracketMode,
 ) -> T {
-    let target = target_dirty_price.val();
-    let scalar = |s: f64| {
-        flows
-            .iter()
-            .fold(0.0, |acc, &(t, pv)| acc + pv.val() * (-s * t).exp())
-            - target
+    let unavailable = match mode {
+        SpreadBracketMode::FixedOrZero => T::zero(),
+        _ => T::from_f64(f64::NAN),
     };
-    let root = match mode {
-        SpreadBracketMode::FixedOrNan => {
-            if flows.is_empty() {
-                return T::from_f64(f64::NAN);
-            }
-            let Ok(r) = brent_solve(scalar, -5.0, 5.0, 1e-13, 200) else {
-                return T::from_f64(f64::NAN);
-            };
-            r
-        }
-        SpreadBracketMode::FixedOrZero => brent_solve(scalar, -5.0, 5.0, 1e-13, 200).unwrap_or(0.0),
-        SpreadBracketMode::ExpandWithNewtonFallback => {
-            if !flows.iter().any(|&(t, _)| t > 0.0) {
-                return T::from_f64(f64::NAN);
-            }
-            let (mut lo, mut hi) = (-0.5, 0.5);
-            for _ in 0..12 {
-                let (flo, fhi) = (scalar(lo), scalar(hi));
-                if flo.is_finite() && fhi.is_finite() && flo * fhi <= 0.0 {
-                    break;
-                }
-                lo *= 2.0;
-                hi *= 2.0;
-            }
-            brent_solve(scalar, lo, hi, 1e-13, 200).unwrap_or_else(|_| {
-                let mut x = 0.0;
-                for _ in 0..100 {
-                    let (p, dp) = flows.iter().fold((0.0, 0.0), |(p, dp), &(t, pv)| {
-                        let d = pv.val() * (-x * t).exp();
-                        (p + d, dp - d * t)
-                    });
-                    if dp.abs() < 1e-14 {
-                        break;
-                    }
-                    let xn = x - (p - target) / dp;
-                    if !xn.is_finite() || (xn - x).abs() < 1e-13 {
-                        break;
-                    }
-                    x = xn;
-                }
-                x
-            })
-        }
-    };
-    let mut fx = T::zero();
-    let mut fxx = 0.0;
-    for &(t, pv) in flows {
-        let discounted = pv * (-root * t).exp();
-        fx -= discounted * t;
-        fxx += discounted.val() * t * t;
+    let scale = target_dirty_price.val().abs();
+    if scale == 0. || !target_dirty_price.all_lanes_finite() {
+        return unavailable;
     }
-    ift_lift_1d(
-        root,
-        |s: T| {
-            flows
-                .iter()
-                .fold(T::zero(), |acc, &(t, pv)| acc + pv * (-s * t).exp())
-                - target_dirty_price
-        },
-        fx,
-        fxx,
-    )
+    TapeScope::rollback_on_err(|| {
+        // The lazy cash marks can themselves evaluate active curves.
+        let flows = flows.collect::<Vec<_>>();
+        if !flows.iter().any(|&(t, _)| t > 0.) {
+            return Err(());
+        }
+        let residual = |spread: f64| {
+            let price = flows.iter().fold(0., |p, &(t, cash)| {
+                p + (cash.val() / scale) * (-spread * t).exp()
+            });
+            price - target_dirty_price.val() / scale
+        };
+        let root = match mode {
+            SpreadBracketMode::FixedOrNan | SpreadBracketMode::FixedOrZero => {
+                brent_solve(residual, -5., 5., 1e-13, 200).ok()
+            }
+            SpreadBracketMode::Expand => {
+                solve_cashflow_rate(residual(0.), true, None, (), |s| Ok(residual(s)))
+                    .ok()
+                    .map(|v| v.0)
+            }
+        }
+        .ok_or(())?;
+        let (mut value, mut slope, mut curvature) = (T::zero(), T::zero(), 0.);
+        for &(t, cash) in &flows {
+            let discounted = (cash / scale) * (-root * t).exp();
+            value += discounted;
+            slope -= discounted * t;
+            curvature += discounted.val() * t * t;
+        }
+        let error = value - target_dirty_price / scale;
+        if error.val().abs() > 1e-10 {
+            return Err(());
+        }
+        try_lift_cashflow_rate(
+            root,
+            || error,
+            slope,
+            curvature,
+            |z| {
+                let price = flows.iter().fold(T::zero(), |p, &(t, cash)| {
+                    p + (cash / scale) * (-z * t).exp()
+                });
+                Ok(price - target_dirty_price / scale)
+            },
+            |_| (),
+        )
+    })
+    .unwrap_or(unavailable)
 }
 
 fn resolve_coupon_schedule(
@@ -848,21 +891,32 @@ fn resolve_coupon_schedule(
     .rule(DateGenerationRule::Forward)
     .build();
     let n = schedule.dates.len().saturating_sub(1);
-    let mut payment_times = Vec::with_capacity(n);
-    let mut accrual_start_dates = Vec::with_capacity(n);
-    let mut accrual_end_dates = Vec::with_capacity(n);
-    for dates in schedule.dates.windows(2) {
-        accrual_start_dates.push(dates[0]);
-        accrual_end_dates.push(dates[1]);
-        payment_times.push(day_counter.year_fraction(reference_date, dates[1], None, None));
-    }
-    let payment_dates = accrual_end_dates.clone();
+    let refs = crate::swap::ProjectionLeg::Fixed(frequency.into())
+        .references(&schedule, day_counter)
+        .expect("valid fixed coupon reference periods");
+    let times = coupon_times(
+        day_counter,
+        reference_date,
+        schedule.dates(),
+        refs.as_deref(),
+    );
+    let accrual_end_dates = schedule.dates[1..].to_vec();
     (
-        payment_times,
-        payment_dates,
-        accrual_start_dates,
+        times.into_iter().skip(1).collect(),
+        accrual_end_dates.clone(),
+        schedule.dates[..n].to_vec(),
         accrual_end_dates,
     )
+}
+
+fn coupon_accruals(dc: &DayCounter, start: Date, settlement: Date, end: Date) -> (f64, f64) {
+    // A very short final stub cannot itself identify a Canadian tenor.
+    // Both partial and full accruals are actual/365 in this interval.
+    if *dc == DayCounter::Act365FixedCanadian && end - start < 16 {
+        return (f64::from(settlement - start), f64::from(end - start));
+    }
+    let fraction = |date| dc.year_fraction(start, date, Some(start), Some(end));
+    (fraction(settlement), fraction(end))
 }
 
 fn linear_accrued_interest(
@@ -877,9 +931,8 @@ fn linear_accrued_interest(
         .zip(accrual_end_dates)
         .enumerate()
     {
-        if settlement >= start && settlement < end {
-            let tau = day_counter.year_fraction(start, settlement, None, None);
-            let full = day_counter.year_fraction(start, end, None, None);
+        if start < settlement && settlement < end {
+            let (tau, full) = coupon_accruals(day_counter, start, settlement, end);
             return coupon_at(i) * tau / full.max(1e-14);
         }
     }
@@ -887,32 +940,121 @@ fn linear_accrued_interest(
 }
 
 macro_rules! impl_bond_analytics {
-    ($ty:ty) => {
+    ($ty:ty, $bracket:ident) => {
         impl $ty {
+            pub(super) fn entitled_payments(
+                &self,
+            ) -> impl Iterator<Item = (usize, f64)> + Clone + '_ {
+                future_payments(
+                    &self.payment_times,
+                    &self.payment_dates,
+                    self.settlement_date,
+                )
+            }
+
+            fn yield_payments(
+                &self,
+                tax: BondTaxRegime,
+            ) -> impl Iterator<Item = (f64, f64)> + Clone + '_ {
+                let rates = tax.tax_rates();
+                self.entitled_payments()
+                    .map(move |(i, t)| (t, self.after_tax_cashflow(i, rates)))
+            }
+
+            pub fn dirty_price<T: Real>(&self, y: T) -> T {
+                self.post_tax_dirty_price(y, BondTaxRegime::InstitutionalExempt)
+            }
+
+            pub fn post_tax_dirty_price<T: Real>(&self, y: T, tax_regime: BondTaxRegime) -> T {
+                price_yield_payments(self.yield_payments(tax_regime), self.freq(), y)
+            }
+
+            pub fn yield_to_maturity<T: Real>(&self, dirty_price: T) -> T {
+                self.post_tax_yield_to_maturity(dirty_price, BondTaxRegime::InstitutionalExempt)
+            }
+
+            pub fn post_tax_yield_to_maturity<T: Real>(
+                &self,
+                target_dirty_price: T,
+                tax_regime: BondTaxRegime,
+            ) -> T {
+                solve_yield_ift(
+                    self.yield_payments(tax_regime),
+                    self.freq(),
+                    target_dirty_price,
+                )
+            }
+
             pub fn clean_price<T: Real>(&self, y: T) -> T {
                 self.dirty_price(y) - T::from_f64(self.accrued_interest(self.settlement_date))
             }
 
+            fn price_per_face<T: Real>(&self, y: T) -> T {
+                let flows = self
+                    .yield_payments(BondTaxRegime::InstitutionalExempt)
+                    .map(|(t, cash)| (t, cash / self.notional));
+                price_yield_payments(flows, self.freq(), y)
+            }
+
             pub fn modified_duration(&self, y: f64) -> f64 {
-                let p = self.dirty_price(Dual::<1>::variable(y, 0));
+                let p = self.price_per_face(Dual::<1>::variable(y, 0));
                 -p.d[0] / p.val
             }
 
             pub fn macaulay_duration(&self, y: f64) -> f64 {
-                self.modified_duration(y) * (1.0 + y / self.freq())
+                self.modified_duration(y) * periodic_spread_factor(0., y, self.freq())
             }
 
             pub fn convexity(&self, y: f64) -> f64 {
-                let p = self.dirty_price(Dual2::<1>::variable(y, 0));
+                let p = self.price_per_face(Dual2::<1>::variable(y, 0));
                 p.d2[0][0] / p.val
             }
 
             pub fn risk_profile(&self, yield_rate: f64) -> BondRiskProfile {
+                let p = self.price_per_face(Dual2::<1>::variable(yield_rate, 0));
                 BondRiskProfile {
                     dirty_price: self.dirty_price(yield_rate),
-                    modified_duration: self.modified_duration(yield_rate),
-                    convexity: self.convexity(yield_rate),
+                    modified_duration: -p.d1[0] / p.val,
+                    convexity: p.d2[0][0] / p.val,
                 }
+            }
+
+            pub fn dirty_price_from_curve<T: Real>(
+                &self,
+                discount_curve: &impl YieldTermStructure<T>,
+            ) -> T {
+                self.entitled_payments().fold(T::zero(), |acc, (i, t)| {
+                    acc + T::from_f64(self.cashflow_at(i)) * discount_curve.discount_factor(t)
+                })
+            }
+
+            pub fn z_spread<T: Real>(
+                &self,
+                discount_curve: &impl YieldTermStructure<T>,
+                target_dirty_price: T,
+            ) -> T {
+                let flows = self.entitled_payments().map(|(i, t)| {
+                    (
+                        t,
+                        T::from_f64(self.cashflow_at(i)) * discount_curve.discount_factor(t),
+                    )
+                });
+                solve_continuous_spread_ift(flows, target_dirty_price, SpreadBracketMode::$bracket)
+            }
+
+            fn tree_inputs(&self, config: &CallableBondTreeConfig) -> BondTreeInputs {
+                let periods = bond_tree_accrual_periods(
+                    self.settlement_date,
+                    &self.day_counter,
+                    &self.accrual_start_dates,
+                    &self.accrual_end_dates,
+                    &self.payment_times,
+                    |i| self.coupon_at(i),
+                );
+                let payments = self
+                    .entitled_payments()
+                    .map(|(i, t)| (t, self.cashflow_at(i), self.coupon_at(i)));
+                BondTreeInputs::new(payments, &periods, config)
             }
 
             pub fn price_with_embedded_options<T: Real>(
@@ -921,8 +1063,7 @@ macro_rules! impl_bond_analytics {
                 oas: T,
                 config: &CallableBondTreeConfig,
             ) -> T {
-                self.tree_inputs()
-                    .price_with_embedded_options(discount_curve, oas, config)
+                self.tree_inputs(config).price(discount_curve, oas)
             }
 
             pub fn option_adjusted_spread<T: Real>(
@@ -931,11 +1072,8 @@ macro_rules! impl_bond_analytics {
                 target_dirty_price: T,
                 config: &CallableBondTreeConfig,
             ) -> T {
-                self.tree_inputs().option_adjusted_spread(
-                    discount_curve,
-                    target_dirty_price,
-                    config,
-                )
+                self.tree_inputs(config)
+                    .option_adjusted_spread(discount_curve, target_dirty_price)
             }
 
             pub fn evaluate_callable_bond_risk(
@@ -945,385 +1083,332 @@ macro_rules! impl_bond_analytics {
                 config: &CallableBondTreeConfig,
                 rate_bump_bps: f64,
             ) -> CallableBondRiskReport {
-                self.tree_inputs().evaluate_callable_bond_risk(
+                self.tree_inputs(config).evaluate_callable_bond_risk(
                     discount_curve,
                     target_dirty_price,
-                    config,
                     rate_bump_bps,
-                    self.dirty_price_from_curve(discount_curve).val(),
+                    self.dirty_price_from_curve(discount_curve),
                 )
             }
         }
     };
 }
 
-fn solve_yield_newton_ift<T: Real>(
-    target_dirty_price: T,
-    guess: f64,
-    pole: f64,
-    price_d1: impl Fn(Dual<1>) -> Dual<1>,
-    price_d2: impl Fn(Dual2<1>) -> Dual2<1>,
-    price_t: impl Fn(T) -> T,
-) -> T {
-    if !target_dirty_price.all_lanes_finite()
-        || target_dirty_price.val() <= 0.0
-        || !pole.is_finite()
-    {
-        return T::from_f64(f64::NAN);
-    }
-    let target = target_dirty_price.val();
-    let tol = 1e-13 * target.max(1.0);
-    let mut x = if guess.is_finite() && guess > pole {
-        guess
+fn discounted_yield_cash<T: Real>(cash: T, growth: T) -> T {
+    if cash.val() != 0. && growth.val().abs() > 700. {
+        (cash.abs().ln() - growth).exp() * cash.val().signum()
     } else {
-        0.0_f64.max(pole + 0.5)
-    };
-    let mut newton_root = None;
-    for _ in 0..64 {
-        let flow = price_d1(Dual::<1>::variable(x, 0));
-        let resid = flow.val - target;
-        let deriv = flow.d[0];
-        if !resid.is_finite() || !deriv.is_finite() {
-            break;
-        }
-        if resid.abs() <= tol {
-            newton_root = Some(x);
-            break;
-        }
-        if deriv.abs() < 1e-15 {
-            break;
-        }
-        let mut xn = x - resid / deriv;
-        if !xn.is_finite() {
-            break;
-        }
-        if xn <= pole {
-            xn = 0.5 * (x + pole);
-            if xn <= pole || xn == x {
-                break;
-            }
-        }
-        if (xn - x).abs() <= 1e-13 * (1.0 + xn.abs()) {
-            let check = price_d1(Dual::<1>::variable(xn, 0)).val - target;
-            if check.is_finite() && check.abs() <= 1e-10 * target.max(1.0) {
-                newton_root = Some(xn);
-            }
-            break;
-        }
-        x = xn;
+        cash * (-growth).exp()
     }
-
-    let root = match newton_root {
-        Some(r) => r,
-        None => {
-            let f = |y: f64| price_d1(Dual::<1>::variable(y, 0)).val - target;
-            let eps = 1e-12 * pole.abs().max(1.0);
-            let mut anchor = if x.is_finite() && x > pole {
-                x
-            } else {
-                0.0_f64.max(pole + 0.5)
-            };
-            if !f(anchor).is_finite() {
-                anchor = 0.0_f64.max(pole + 0.5);
-            }
-            let f_anchor = f(anchor);
-            if !f_anchor.is_finite() {
-                return T::from_f64(f64::NAN);
-            }
-            let mut lo = anchor;
-            let mut f_lo = f_anchor;
-            if f_lo < 0.0 {
-                let mut bad_lo = pole;
-                let mut good_hi = lo;
-                for _ in 0..80 {
-                    let mid = 0.5 * (bad_lo + good_hi);
-                    if mid <= pole + eps || mid == bad_lo || mid == good_hi {
-                        break;
-                    }
-                    let fm = f(mid);
-                    if !fm.is_finite() {
-                        bad_lo = mid;
-                    } else if fm >= 0.0 {
-                        lo = mid;
-                        f_lo = fm;
-                        break;
-                    } else {
-                        good_hi = mid;
-                        lo = mid;
-                        f_lo = fm;
-                    }
-                }
-            }
-            let mut hi = anchor;
-            let mut f_hi = f_anchor;
-            let mut step = 1.0_f64;
-            for _ in 0..80 {
-                if f_hi <= 0.0 {
-                    break;
-                }
-                let next_hi = hi + step;
-                if !next_hi.is_finite() {
-                    break;
-                }
-                let fm = f(next_hi);
-                if !fm.is_finite() {
-                    break;
-                }
-                hi = next_hi;
-                f_hi = fm;
-                step *= 2.0;
-            }
-            if !f_lo.is_finite() || !f_hi.is_finite() || f_lo * f_hi > 0.0 {
-                return T::from_f64(f64::NAN);
-            }
-            match brent_solve(f, lo, hi, 1e-13, 200) {
-                Ok(r) if r.is_finite() && r > pole => r,
-                _ => return T::from_f64(f64::NAN),
-            }
-        }
-    };
-
-    let root_flow = price_d2(Dual2::<1>::variable(root, 0));
-    if !root_flow.val.is_finite()
-        || !root_flow.d1[0].is_finite()
-        || !root_flow.d2[0][0].is_finite()
-        || root_flow.d1[0].abs() <= 1e-30
-    {
-        return T::from_f64(f64::NAN);
-    }
-    ift_lift_1d(
-        root,
-        |x: T| price_t(x) - target_dirty_price,
-        T::from_f64(root_flow.d1[0]),
-        root_flow.d2[0][0],
-    )
 }
 
-impl BondTreeInputs<'_> {
-    fn build_tree_discounts<T: Real, C: YieldTermStructure<T>>(
-        &self,
-        discount_curve: &C,
+fn log_period_growth<T: Real>(y: T, frequency: f64) -> T {
+    if y.val() < -0.5 * frequency {
+        periodic_spread_factor(T::zero(), y, frequency).ln()
+    } else {
+        (y / frequency).ln_1p()
+    }
+}
+
+pub(super) fn price_yield_payments<T: Real>(
+    payments: impl Iterator<Item = (f64, f64)>,
+    frequency: f64,
+    y: T,
+) -> T {
+    let force = log_period_growth(y, frequency) * frequency;
+    payments
+        .filter(|&(_, cash)| cash != 0.)
+        .fold(T::zero(), |p, (t, cash)| {
+            p + discounted_yield_cash(T::from_f64(cash), force * t)
+        })
+}
+
+// A discounted payment can fit even when cash / quote or the discount
+// itself does not. Solve in log growth, retaining signs and cash order.
+#[cold]
+fn wide_yield_anchor(
+    payments: impl Iterator<Item = (f64, f64)> + Clone,
+    frequency: f64,
+    scale: f64,
+) -> Option<f64> {
+    let target = ScaledJetCoeff::from_f64(scale);
+    let residual = |growth: f64| {
+        let pv = payments.clone().fold(ScaledJetCoeff::ZERO, |p, (t, cash)| {
+            p + ScaledJetCoeff::from_log_product(cash, -growth * (t * frequency))
+        });
+        let magnitude = if pv.hi < 0. { -pv } else { pv };
+        Ok(((pv - target) / (magnitude + target)).to_f64())
+    };
+    let (growth, _) = solve_cashflow_rate(residual(0.).ok()?, true, None, (), residual).ok()?;
+    let y = growth.exp_m1() * frequency;
+    (y.is_finite() && y > -frequency).then_some(y)
+}
+
+// A quote in units of its own dirty price has target one. The pole and
+// the bracket are independent of face, as are duration and convexity.
+pub(super) fn solve_yield_ift<T: Real>(
+    payments: impl Iterator<Item = (f64, f64)> + Clone,
+    frequency: f64,
+    target: T,
+) -> T {
+    let unavailable = T::from_f64(f64::NAN);
+    let scale = target.val();
+    if !target.all_lanes_finite()
+        || scale <= 0.
+        || !frequency.is_finite()
+        || frequency <= 0.
+        || !payments.clone().any(|(t, cash)| t > 0. && cash != 0.)
+    {
+        return unavailable;
+    }
+    // Outside the normal range for squared ratios, recenter the
+    // equation so its price and curvature are measured in local units.
+    let mut regular = true;
+    let initial = payments.clone().fold(0., |p, (_, cash)| {
+        let ratio = cash / scale;
+        regular &= cash == 0. || (ratio * ratio).is_normal();
+        p + ratio
+    }) - 1.;
+    let anchor = if regular && initial.is_finite() {
+        0.
+    } else {
+        let Some(y) = wide_yield_anchor(payments.clone(), frequency, scale) else {
+            return unavailable;
+        };
+        y
+    };
+    let growth = log_period_growth(anchor, frequency);
+    let normalized = payments.map(|(t, cash)| {
+        let value = if anchor == 0. {
+            cash / scale
+        } else {
+            (ScaledJetCoeff::from_log_product(cash, -growth * (t * frequency)) / scale).to_f64()
+        };
+        (t, value)
+    });
+    let residual = |y: f64| {
+        if y <= -frequency {
+            return Err(());
+        }
+        Ok(price_yield_payments(normalized.clone(), frequency, y) - 1.)
+    };
+    let root = if anchor != 0. {
+        0.
+    } else if let Ok((y, _)) = solve_cashflow_rate(initial, true, Some(1e-10), (), residual) {
+        y
+    } else {
+        return unavailable;
+    };
+    let jet = price_yield_payments(normalized.clone(), frequency, Dual2::<1>::variable(root, 0));
+    if (jet.val - 1.).abs() > 1e-10 {
+        return unavailable;
+    }
+    let lift = || {
+        try_lift_cashflow_rate(
+            root,
+            || T::one() - target / scale,
+            T::from_f64(jet.d1[0]),
+            jet.d2[0][0],
+            |y| Ok(price_yield_payments(normalized.clone(), frequency, y) - target / scale),
+            |_| (),
+        )
+    };
+    if anchor == 0. {
+        return lift().unwrap_or(unavailable);
+    }
+    // (1 + y/m) = (1 + anchor/m)(1 + local/m). Keep the tangent
+    // in local units until the final conversion back to quoted yield.
+    TapeScope::rollback_on_err(|| {
+        let y = lift()? * periodic_spread_factor(0., anchor, frequency) + anchor;
+        y.all_lanes_finite().then_some(y).ok_or(())
+    })
+    .unwrap_or(unavailable)
+}
+
+impl BondTreeInputs {
+    fn new(
+        payments: impl Iterator<Item = (f64, f64, f64)> + Clone,
+        periods: &[(f64, f64, f64, f64)],
         config: &CallableBondTreeConfig,
-    ) -> Option<(usize, f64, Vec<Vec<T>>)> {
-        let maturity = self
-            .payment_times
-            .iter()
-            .copied()
-            .filter(|time| *time > 0.0)
-            .fold(0.0, f64::max);
-        if maturity <= 0.0 || !maturity.is_finite() {
-            return None;
-        }
-        let steps = config.steps.max(4);
-        let dt = maturity / steps as f64;
-        let sigma_r = config.rate_volatility.max(0.0);
-        let mut state_prices = vec![vec![T::zero(); steps + 1]; steps + 1];
-        let mut base_discounts = vec![vec![T::zero(); steps + 1]; steps];
-        state_prices[0][0] = T::one();
-        for step in 0..steps {
-            let t_next = (step + 1) as f64 * dt;
-            let df_next = discount_curve.discount_factor(t_next);
-            let mut normalizer = T::zero();
-            for (j, state_price) in state_prices[step].iter().take(step + 1).enumerate() {
-                let x = sigma_r * dt.sqrt() * (2.0 * j as f64 - step as f64);
-                normalizer += *state_price * T::from_f64((-x * dt).exp());
+    ) -> Self {
+        let payments = payments.filter(|&(t, _, _)| t.is_finite() && t >= 0.);
+        let maturity = payments.clone().map(|(t, _, _)| t).fold(0., f64::max);
+        let steps = if maturity > 0. {
+            config.steps.max(4)
+        } else {
+            0
+        };
+        let dt = if steps > 0 {
+            maturity / steps as f64
+        } else {
+            0.
+        };
+        let grid = |time: f64| {
+            if time == 0. {
+                0
+            } else {
+                ((time / dt).round() as usize).clamp(1, steps)
             }
-            for j in 0..=step {
-                let x = sigma_r * dt.sqrt() * (2.0 * j as f64 - step as f64);
-                let d0 = df_next / normalizer * T::from_f64((-x * dt).exp());
-                base_discounts[step][j] = d0;
-                let propagated = T::from_f64(0.5) * state_prices[step][j] * d0;
-                state_prices[step + 1][j] += propagated;
-                state_prices[step + 1][j + 1] += propagated;
+        };
+        // In rollback a redemption is replaced by exercise. A same-date
+        // coupon is then paid independently. Stable ordering keeps the
+        // caller's exercise precedence at ties.
+        let mut events = Vec::new();
+        let mut terminal_exercise = false;
+        let count = payments.clone().count();
+        for ex in &config.exercises {
+            let time = ex.exercise_time;
+            if count == 0 || !(0. ..=maturity).contains(&time) {
+                continue;
+            }
+            terminal_exercise |= time == maturity;
+            let accrued = accrued_at_time(time, periods);
+            if let Some(put) = ex.put_clean_price {
+                events.push((grid(time), time, BondEvent::Put, put + accrued));
+            }
+            if let Some(call) = ex.call_clean_price {
+                events.push((grid(time), time, BondEvent::Call, call + accrued));
             }
         }
-        Some((steps, dt, base_discounts))
+        for (i, (time, amount, coupon)) in payments.enumerate() {
+            let payment = if terminal_exercise && i + 1 == count {
+                events.insert(0, (steps, time, BondEvent::Payment, amount - coupon));
+                coupon
+            } else {
+                amount
+            };
+            if payment != 0. {
+                events.push((grid(time), time, BondEvent::Payment, payment));
+            }
+        }
+        events.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let shift = -2. * config.rate_volatility.max(0.) * dt.sqrt() * dt;
+        let tilt = (0..steps).map(|j| (shift * j as f64).exp()).collect();
+        Self { dt, tilt, events }
     }
 
-    fn price_with_embedded_options<T: Real, C: YieldTermStructure<T>>(
+    fn price<T: Real, C: YieldTermStructure<T>>(&self, curve: &C, oas: T) -> T {
+        self.rollback::<false, _, _>(curve, oas, 1.).0
+    }
+
+    // Roll back price and, when needed, first and second OAS derivatives.
+    // The first derivative remains active for the mixed terms of the IFT.
+    fn rollback<const RISK: bool, T: Real, C: YieldTermStructure<T>>(
         &self,
-        discount_curve: &C,
+        curve: &C,
         oas: T,
-        config: &CallableBondTreeConfig,
-    ) -> T {
-        let Some((steps, dt, base_discounts)) = self.build_tree_discounts(discount_curve, config)
-        else {
-            return T::zero();
-        };
-
-        let mut mapped_cashflows = vec![T::zero(); steps + 1];
-        for (payment_time, cashflow) in self
-            .payment_times
-            .iter()
-            .copied()
-            .zip(self.cashflows.iter().copied())
-        {
-            if cashflow == 0.0 || payment_time < 0.0 {
-                continue;
-            }
-            if payment_time == 0.0 {
-                mapped_cashflows[0] += T::from_f64(cashflow);
-                continue;
-            }
-            let mapped = ((payment_time / dt).round() as isize).clamp(1, steps as isize) as usize;
-            let mapped_time = mapped as f64 * dt;
-            let ratio = discount_curve.discount_factor(payment_time)
-                / discount_curve.discount_factor(mapped_time);
-            let oas_adjustment = (-oas * (payment_time - mapped_time)).exp();
-            mapped_cashflows[mapped] += T::from_f64(cashflow) * ratio * oas_adjustment;
-        }
-
-        let mut next = vec![mapped_cashflows[steps]; steps + 1];
-        let mut current = vec![T::zero(); steps + 1];
-        for step in (0..steps).rev() {
-            let t = step as f64 * dt;
-            for j in 0..=step {
-                let d = base_discounts[step][j] * (-oas * dt).exp();
-                let mut continuation = d * T::from_f64(0.5) * (next[j] + next[j + 1]);
-                for exercise in config.exercises.iter().filter(|exercise| {
-                    if !exercise.exercise_time.is_finite() {
-                        return false;
-                    }
-                    let exercise_step = ((exercise.exercise_time / dt).round() as isize)
-                        .clamp(0, steps.saturating_sub(1) as isize)
-                        as usize;
-                    exercise_step == step
-                }) {
-                    let accrued = accrued_at_time(t, &self.accrual_periods);
-                    if let Some(put) = exercise.put_clean_price {
-                        continuation = continuation.max_val(T::from_f64(put + accrued));
-                    }
-                    if let Some(call) = exercise.call_clean_price {
-                        continuation = continuation.min_val(T::from_f64(call + accrued));
-                    }
-                }
-                current[j] = continuation + mapped_cashflows[step];
-            }
-            std::mem::swap(&mut next, &mut current);
-        }
-        next[0]
+        scale: f64,
+    ) -> (T, T, f64) {
+        let steps = self.tilt.len();
+        let dt = self.dt;
+        let mut discounts = Vec::with_capacity(steps + 1);
+        discounts.push(T::one());
+        discounts.extend((1..=steps).map(|i| curve.discount_factor(i as f64 * dt)));
+        self.rollback_on_grid::<RISK, _, _>(curve, oas, scale, &discounts, |_| true)
     }
 
-    /// Evaluate `(P(theta, oas), dP/doas(theta, oas), d^2P/doas^2(theta, oas))` at a scalar `oas`
-    /// while preserving full `<T: Real>` dependence on `discount_curve` parameters `theta` in both
-    /// `P` and `dP/doas` (so second-order mixed partials `d^2P/(dtheta doas)` survive `ift_lift_1d`).
-    fn price_and_oas_derivatives<T: Real, C: YieldTermStructure<T>>(
+    fn rollback_on_grid<const RISK: bool, T: Real, C: YieldTermStructure<T>>(
         &self,
-        discount_curve: &C,
-        oas: f64,
-        config: &CallableBondTreeConfig,
+        curve: &C,
+        oas: T,
+        scale: f64,
+        discounts: &[T],
+        include: impl Fn(BondEvent) -> bool,
     ) -> (T, T, f64) {
-        let Some((steps, dt, base_discounts)) = self.build_tree_discounts(discount_curve, config)
-        else {
-            return (T::zero(), T::zero(), 0.0);
-        };
-
-        let mut mapped_cashflows = vec![T::zero(); steps + 1];
-        let mut mapped_cashflows_d1 = vec![T::zero(); steps + 1];
-        let mut mapped_cashflows_d2 = vec![0.0_f64; steps + 1];
-        for (payment_time, cashflow) in self
-            .payment_times
-            .iter()
-            .copied()
-            .zip(self.cashflows.iter().copied())
-        {
-            if cashflow == 0.0 || payment_time < 0.0 {
-                continue;
-            }
-            if payment_time == 0.0 {
-                mapped_cashflows[0] += T::from_f64(cashflow);
-                continue;
-            }
-            let mapped = ((payment_time / dt).round() as isize).clamp(1, steps as isize) as usize;
-            let mapped_time = mapped as f64 * dt;
-            let delta_t = payment_time - mapped_time;
-            let ratio = discount_curve.discount_factor(payment_time)
-                / discount_curve.discount_factor(mapped_time);
-            let oas_adjustment = (-oas * delta_t).exp();
-            let cf = T::from_f64(cashflow) * ratio * T::from_f64(oas_adjustment);
-            mapped_cashflows[mapped] += cf;
-            mapped_cashflows_d1[mapped] += cf * T::from_f64(-delta_t);
-            mapped_cashflows_d2[mapped] += cf.val() * (delta_t * delta_t);
-        }
-
-        let oas_step_factor = (-oas * dt).exp();
-        let mut next = vec![mapped_cashflows[steps]; steps + 1];
-        let mut next_d1 = vec![mapped_cashflows_d1[steps]; steps + 1];
-        let mut next_d2 = vec![mapped_cashflows_d2[steps]; steps + 1];
-        let mut current = vec![T::zero(); steps + 1];
-        let mut current_d1 = vec![T::zero(); steps + 1];
-        let mut current_d2 = vec![0.0_f64; steps + 1];
-        for step in (0..steps).rev() {
-            let t = step as f64 * dt;
-            for j in 0..=step {
-                let d = base_discounts[step][j] * T::from_f64(oas_step_factor);
-                let avg = T::from_f64(0.5) * (next[j] + next[j + 1]);
-                let avg_d1 = T::from_f64(0.5) * (next_d1[j] + next_d1[j + 1]);
-                let avg_d2 = 0.5 * (next_d2[j] + next_d2[j + 1]);
-                let mut continuation = d * avg;
-                let mut continuation_d1 = d * (avg_d1 - avg * T::from_f64(dt));
-                let mut continuation_d2 =
-                    d.val() * (avg_d2 - 2.0 * dt * avg_d1.val() + dt * dt * avg.val());
-                for exercise in config.exercises.iter().filter(|exercise| {
-                    if !exercise.exercise_time.is_finite() {
-                        return false;
-                    }
-                    let exercise_step = ((exercise.exercise_time / dt).round() as isize)
-                        .clamp(0, steps.saturating_sub(1) as isize)
-                        as usize;
-                    exercise_step == step
-                }) {
-                    let accrued = accrued_at_time(t, &self.accrual_periods);
-                    if let Some(put) = exercise.put_clean_price {
-                        let put_dirty = put + accrued;
-                        if continuation.val() < put_dirty {
-                            continuation = T::from_f64(put_dirty);
-                            continuation_d1 = T::zero();
-                            continuation_d2 = 0.0;
-                        }
-                    }
-                    if let Some(call) = exercise.call_clean_price {
-                        let call_dirty = call + accrued;
-                        if continuation.val() > call_dirty {
-                            continuation = T::from_f64(call_dirty);
-                            continuation_d1 = T::zero();
-                            continuation_d2 = 0.0;
-                        }
+        let steps = self.tilt.len();
+        let dt = self.dt;
+        let oas_df = (-oas * dt).exp();
+        let mut events = self.events.iter().filter(|e| include(e.2)).peekable();
+        let mut row = vec![(T::zero(), T::zero(), 0.); steps + 1];
+        for i in (0..=steps).rev() {
+            if i < steps {
+                // In the equal-probability Ho–Lee tree each forward
+                // discount is divided by cosh(i*sigma*dt^(3/2)). Factor
+                // out its growing exponential to get each branch weight.
+                let level = discounts[i + 1] / discounts[i] * oas_df / (1. + self.tilt[i]);
+                for j in 0..=i {
+                    let w = level * self.tilt[j];
+                    let ((a, da, dda), (b, db, ddb)) = (row[j], row[j + 1]);
+                    let v = a * w + b * w;
+                    row[j].0 = v;
+                    if RISK {
+                        let d = da * w + db * w;
+                        row[j].1 = d - v * dt;
+                        row[j].2 =
+                            dda * w.val() + ddb * w.val() - 2. * dt * d.val() + dt * dt * v.val();
                     }
                 }
-                current[j] = continuation + mapped_cashflows[step];
-                current_d1[j] = continuation_d1 + mapped_cashflows_d1[step];
-                current_d2[j] = continuation_d2 + mapped_cashflows_d2[step];
             }
-            std::mem::swap(&mut next, &mut current);
-            std::mem::swap(&mut next_d1, &mut current_d1);
-            std::mem::swap(&mut next_d2, &mut current_d2);
+            while let Some(&(_, time, event, cash)) = events.next_if(|item| item.0 == i) {
+                let gap = time - i as f64 * dt;
+                // Preserve the actual discounted cash and strike when
+                // different contractual dates share a grid point.
+                let v = if gap == 0. {
+                    T::from_f64(cash / scale)
+                } else {
+                    curve.discount_factor(time) / discounts[i] * (-oas * gap).exp() * (cash / scale)
+                };
+                let (d, dd) = if RISK {
+                    (-v * gap, v.val() * gap * gap)
+                } else {
+                    (T::zero(), 0.)
+                };
+                for value in &mut row[..=i] {
+                    match event {
+                        BondEvent::Payment => {
+                            value.0 += v;
+                            if RISK {
+                                value.1 += d;
+                                value.2 += dd;
+                            }
+                        }
+                        BondEvent::Put if value.0.val() < v.val() => *value = (v, d, dd),
+                        BondEvent::Call if value.0.val() > v.val() => *value = (v, d, dd),
+                        _ => {}
+                    }
+                }
+            }
         }
-        (next[0], next_d1[0], next_d2[0])
+        row[0]
     }
 
     fn option_adjusted_spread<T: Real, C: YieldTermStructure<T>>(
         &self,
         discount_curve: &C,
         target_dirty_price: T,
-        config: &CallableBondTreeConfig,
     ) -> T {
+        let scale = target_dirty_price.val();
+        if self.tilt.is_empty() || !target_dirty_price.all_lanes_finite() || scale <= 0. {
+            return T::from_f64(f64::NAN);
+        }
         let root = TapeScope::probe(|| {
-            let primal_curve = LiftedDiscountCurve::<C, T>::new(discount_curve);
-            let scalar = |oas: f64| {
-                self.price_with_embedded_options(&primal_curve, oas, config)
-                    - target_dirty_price.val()
-            };
-            brent_solve(scalar, -5.0, 5.0, 1e-12, 200).ok()
+            let curve = PrimalCurve::<T, C>(discount_curve, core::marker::PhantomData);
+            let residual = |oas: f64| self.rollback::<false, _, _>(&curve, oas, scale).0 - 1.;
+            brent_solve(residual, -5., 5., 1e-12, 200).ok()
         });
         let Some(root) = root else {
             return T::from_f64(f64::NAN);
         };
         TapeScope::rollback_on_err(|| {
-            let (price_t, f_x, f_xx) = self.price_and_oas_derivatives(discount_curve, root, config);
-            try_ift_lift_1d(root, |_| price_t - target_dirty_price, f_x, f_xx)
+            let (price, slope, curvature) =
+                self.rollback::<true, _, _>(discount_curve, T::from_f64(root), scale);
+            try_lift_cashflow_rate(
+                root,
+                || price - target_dirty_price / scale,
+                slope,
+                curvature,
+                |z| {
+                    Ok(self.rollback::<false, _, _>(discount_curve, z, scale).0
+                        - target_dirty_price / scale)
+                },
+                std::convert::identity,
+            )
         })
-        .unwrap_or_else(|_| T::from_f64(root))
+        .unwrap_or_else(|error| match error {
+            // A flat exercise payoff identifies no spread.
+            ql_ad::AdError::SingularJacobian => T::from_f64(f64::NAN),
+            ql_ad::AdError::NonFiniteJacobian => T::from_f64(root),
+        })
     }
 
     // Cashflow descriptors are prepared once; valuation and bump order remain explicit.
@@ -1331,32 +1416,36 @@ impl BondTreeInputs<'_> {
         &self,
         discount_curve: &impl YieldTermStructure<f64>,
         target_dirty_price: f64,
-        config: &CallableBondTreeConfig,
         rate_bump_bps: f64,
         straight_dirty_price: f64,
     ) -> CallableBondRiskReport {
-        let option_embedded_dirty_price = self
-            .price_with_embedded_options(discount_curve, 0.0, config)
-            .val();
+        let option_embedded_dirty_price = self.price(discount_curve, 0.0).val();
         let embedded_option_value = straight_dirty_price - option_embedded_dirty_price;
         let oas = self
-            .option_adjusted_spread(discount_curve, target_dirty_price, config)
+            .option_adjusted_spread(discount_curve, target_dirty_price)
             .val();
         let delta_r = rate_bump_bps.abs().max(1.0) * 1e-4;
-        let v_minus = self
-            .price_with_embedded_options(discount_curve, oas - delta_r, config)
-            .val();
-        let v_plus = self
-            .price_with_embedded_options(discount_curve, oas + delta_r, config)
-            .val();
+        let v_minus = self.price(discount_curve, oas - delta_r).val();
+        let v_plus = self.price(discount_curve, oas + delta_r).val();
         let denominator = target_dirty_price * delta_r;
+        let identified = oas.is_finite() && target_dirty_price > 0.;
         let effective_duration = if denominator.abs() > 1e-14 {
             (v_minus - v_plus) / (2.0 * denominator)
+        } else if identified {
+            (v_minus - v_plus) / target_dirty_price / (2. * delta_r)
         } else {
             0.0
         };
-        let effective_convexity = if target_dirty_price.abs() > 1e-14 {
+        let effective_convexity = if target_dirty_price.abs() > 1e-14
+            && (v_minus + v_plus).is_finite()
+        {
             (v_minus + v_plus - 2.0 * target_dirty_price) / (target_dirty_price * delta_r * delta_r)
+        } else if identified {
+            ((v_minus - target_dirty_price) + (v_plus - target_dirty_price))
+                / target_dirty_price
+                / (delta_r * delta_r)
+        } else if target_dirty_price.abs() > 1e-14 {
+            f64::NAN
         } else {
             0.0
         };
@@ -1459,41 +1548,10 @@ impl FixedRateBondSpec {
         }
     }
 }
-impl_bond_analytics!(ResolvedFixedRateBond);
+impl_bond_analytics!(ResolvedFixedRateBond, Expand);
 impl ResolvedFixedRateBond {
     pub(super) fn freq(&self) -> f64 {
         self.frequency.periods_per_year() as f64
-    }
-    // Preserve the public full schedule; price only payments after settlement.
-    fn entitled_payments(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
-        self.payment_times
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|&(i, t)| {
-                self.payment_dates
-                    .get(i)
-                    .map_or(t > 0.0, |&d| d > self.settlement_date)
-            })
-    }
-
-    fn flows<T: Real>(&self, y: T) -> T {
-        let freq = self.freq();
-        let base = T::one() + y / freq;
-        let c = T::from_f64(self.notional * self.coupon_rate / freq);
-        let mut p = T::zero();
-        for (i, t) in self.entitled_payments() {
-            let cf = if i + 1 == self.payment_times.len() {
-                c + T::from_f64(self.notional)
-            } else {
-                c
-            };
-            p += cf / base.powf(t * freq);
-        }
-        p
-    }
-    pub fn dirty_price<T: Real>(&self, y: T) -> T {
-        self.flows(y)
     }
     pub fn accrued_interest(&self, settlement: Date) -> f64 {
         let coupon = self.notional * self.coupon_rate / self.freq();
@@ -1505,55 +1563,21 @@ impl ResolvedFixedRateBond {
             |_| coupon,
         )
     }
-    pub fn yield_to_maturity<T: Real>(&self, dirty_price: T) -> T {
-        if !self.entitled_payments().any(|(_, t)| t > 0.0) {
-            return T::from_f64(f64::NAN);
-        }
-        solve_yield_newton_ift(
-            dirty_price,
-            self.coupon_rate.max(-0.99),
-            -self.freq(),
-            |y| self.flows(y),
-            |y| self.flows(y),
-            |y| self.flows(y),
-        )
-    }
-
     pub(super) fn cashflow_at(&self, i: usize) -> f64 {
-        let c = self.notional * self.coupon_rate / self.freq();
+        self.after_tax_cashflow(i, (0., 0.))
+    }
+
+    fn after_tax_cashflow(&self, i: usize, (coupon_tax, _): (f64, f64)) -> f64 {
+        let coupon = self.notional * self.coupon_rate / self.freq() * (1. - coupon_tax);
         if i + 1 == self.payment_times.len() {
-            c + self.notional
+            coupon + self.notional
         } else {
-            c
+            coupon
         }
     }
 
-    pub fn dirty_price_from_curve<T: Real>(
-        &self,
-        discount_curve: &impl YieldTermStructure<T>,
-    ) -> T {
-        self.entitled_payments().fold(T::zero(), |acc, (i, t)| {
-            acc + T::from_f64(self.cashflow_at(i)) * discount_curve.discount_factor(t)
-        })
-    }
-
-    fn tree_inputs(&self) -> BondTreeInputs<'_> {
-        let mut cashflows = vec![0.0; self.payment_times.len()];
-        for (index, _) in self.entitled_payments() {
-            cashflows[index] = self.cashflow_at(index);
-        }
-        let coupon = self.notional * self.coupon_rate / self.freq();
-        BondTreeInputs {
-            payment_times: &self.payment_times,
-            cashflows,
-            accrual_periods: bond_tree_accrual_periods(
-                self.settlement_date,
-                &self.day_counter,
-                &self.accrual_start_dates,
-                &self.accrual_end_dates,
-                |_| coupon,
-            ),
-        }
+    fn coupon_at(&self, _: usize) -> f64 {
+        self.notional * self.coupon_rate / self.freq()
     }
 
     pub fn clean_price_from_curve<T: Real>(
@@ -1576,61 +1600,6 @@ impl ResolvedFixedRateBond {
         })
     }
 
-    pub fn z_spread<T: Real>(
-        &self,
-        discount_curve: &impl YieldTermStructure<T>,
-        target_dirty_price: T,
-    ) -> T {
-        let flows = self
-            .entitled_payments()
-            .map(|(i, t)| {
-                (
-                    t,
-                    T::from_f64(self.cashflow_at(i)) * discount_curve.discount_factor(t),
-                )
-            })
-            .collect::<Vec<_>>();
-        solve_continuous_spread_ift(
-            &flows,
-            target_dirty_price,
-            SpreadBracketMode::ExpandWithNewtonFallback,
-        )
-    }
-
-    pub fn post_tax_dirty_price<T: Real>(&self, y: T, tax_regime: BondTaxRegime) -> T {
-        let (coupon_tax, redemption_tax) = tax_regime.tax_rates();
-        let freq = self.freq();
-        let base = T::one() + y / freq;
-        let c = self.notional * self.coupon_rate / freq;
-        self.entitled_payments().fold(T::zero(), |acc, (i, t)| {
-            let coupon = c * (1.0 - coupon_tax);
-            let mut cf = coupon;
-            if i + 1 == self.payment_times.len() {
-                let redemption_gain = 0.0_f64;
-                cf += self.notional + redemption_gain * (1.0 - redemption_tax);
-            }
-            acc + T::from_f64(cf) / base.powf(t * freq)
-        })
-    }
-
-    pub fn post_tax_yield_to_maturity<T: Real>(
-        &self,
-        target_dirty_price: T,
-        tax_regime: BondTaxRegime,
-    ) -> T {
-        if !self.entitled_payments().any(|(_, t)| t > 0.0) {
-            return T::from_f64(f64::NAN);
-        }
-        solve_yield_newton_ift(
-            target_dirty_price,
-            self.coupon_rate.max(-0.99),
-            -self.freq(),
-            |y| self.post_tax_dirty_price(y, tax_regime),
-            |y| self.post_tax_dirty_price(y, tax_regime),
-            |y| self.post_tax_dirty_price(y, tax_regime),
-        )
-    }
-
     pub fn key_rate_durations(
         &self,
         base_yield: f64,
@@ -1640,18 +1609,18 @@ impl ResolvedFixedRateBond {
         if key_tenors.is_empty() {
             return Vec::new();
         }
-        let p = self.dirty_price(base_yield).val();
-        if !p.is_finite() || p.abs() < 1e-14 {
+        let p = self.price_per_face(base_yield);
+        if !p.is_finite() || p == 0. {
             return key_tenors.iter().copied().map(|k| (k, 0.0)).collect();
         }
         let freq = self.freq();
-        let base = 1.0 + base_yield / freq;
+        let base = periodic_spread_factor(0., base_yield, freq);
         let mut out = vec![0.0; key_tenors.len()];
         for (i, t) in self.entitled_payments() {
             if t <= 0.0 {
                 continue;
             }
-            let cf = self.cashflow_at(i);
+            let cf = self.cashflow_at(i) / self.notional;
             let sens = cf * t * base.powf(-t * freq - 1.0) / p;
             let weights = key_rate_tent_weights(t, key_tenors);
             for (j, w) in weights.into_iter().enumerate() {
@@ -1721,12 +1690,7 @@ impl ZeroCouponBondSpec {
         ResolvedZeroCouponBond {
             settlement_date: self.settlement_date,
             maturity_date: self.maturity_date,
-            maturity_time: self.day_counter.year_fraction(
-                self.settlement_date,
-                self.maturity_date,
-                None,
-                None,
-            ),
+            maturity_time: curve_time(&self.day_counter, self.settlement_date, self.maturity_date),
             face_value: self.face_value,
             day_counter: self.day_counter,
         }
@@ -1734,20 +1698,41 @@ impl ZeroCouponBondSpec {
 }
 
 impl ResolvedZeroCouponBond {
+    fn time_to_payment(&self) -> f64 {
+        if self.maturity_date <= self.settlement_date {
+            0.
+        } else {
+            self.maturity_time
+        }
+    }
+
+    fn present_value<T: Real>(&self, discount: impl FnOnce(T, f64) -> T) -> T {
+        if self.maturity_date < self.settlement_date {
+            return T::zero();
+        }
+        let face = T::from_f64(self.face_value);
+        let t = self.time_to_payment();
+        if t == 0. { face } else { discount(face, t) }
+    }
+
+    /// Includes redemption at maturity. After maturity no cash remains.
     pub fn dirty_price<T: Real>(&self, y: T) -> T {
-        T::from_f64(self.face_value) / (T::one() + y).powf(self.maturity_time)
+        self.present_value(|face: T, t| discounted_yield_cash(face, y.ln_1p() * t))
     }
 
     pub fn dirty_price_from_curve<T: Real>(
         &self,
         discount_curve: &impl YieldTermStructure<T>,
     ) -> T {
-        T::from_f64(self.face_value) * discount_curve.discount_factor(self.maturity_time)
+        self.present_value(|face, t| face * discount_curve.discount_factor(t))
     }
 
     pub fn yield_to_maturity<T: Real>(&self, dirty_price: T) -> T {
-        let t = self.maturity_time.max(1e-14);
-        (T::from_f64(self.face_value) / dirty_price).powf(1.0 / t) - T::one()
+        let t = self.time_to_payment();
+        if t <= 0. {
+            return T::from_f64(f64::NAN);
+        }
+        (ql_math::scaled_math::log_ratio(T::from_f64(self.face_value), dirty_price) / t).exp_m1()
     }
 
     pub fn z_spread<T: Real>(
@@ -1755,23 +1740,25 @@ impl ResolvedZeroCouponBond {
         discount_curve: &impl YieldTermStructure<T>,
         target_dirty_price: T,
     ) -> T {
-        let flows = [(
-            self.maturity_time,
-            self.dirty_price_from_curve(discount_curve),
-        )];
-        solve_continuous_spread_ift(&flows, target_dirty_price, SpreadBracketMode::FixedOrZero)
+        let t = self.time_to_payment();
+        if t <= 0. || target_dirty_price.val() <= 0. {
+            return T::zero();
+        }
+        let spot = self.dirty_price_from_curve(discount_curve);
+        ql_math::scaled_math::log_ratio(spot, target_dirty_price) / t
     }
 
     pub fn modified_duration(&self, y: f64) -> f64 {
-        self.maturity_time / (1.0 + y)
+        self.time_to_payment() / (1.0 + y)
     }
 
     pub fn macaulay_duration(&self, _y: f64) -> f64 {
-        self.maturity_time
+        self.time_to_payment()
     }
 
     pub fn convexity(&self, y: f64) -> f64 {
-        self.maturity_time * (self.maturity_time + 1.0) / (1.0 + y).powi(2)
+        let t = self.time_to_payment();
+        t * (t + 1.0) / (1.0 + y).powi(2)
     }
 }
 
@@ -1834,7 +1821,7 @@ impl StepUpBondSpec {
     }
 }
 
-impl_bond_analytics!(ResolvedStepUpBond);
+impl_bond_analytics!(ResolvedStepUpBond, FixedOrZero);
 impl ResolvedStepUpBond {
     fn freq(&self) -> f64 {
         self.frequency.periods_per_year() as f64
@@ -1861,42 +1848,19 @@ impl ResolvedStepUpBond {
         }
     }
 
-    // Preserve the public full schedule; price only payments after settlement.
-    fn entitled_payments(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
-        self.payment_times
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|&(i, t)| {
-                self.payment_dates
-                    .get(i)
-                    .map_or(t > 0.0, |&d| d > self.settlement_date)
-            })
-    }
-
-    fn flows<T: Real>(&self, y: T, tax_regime: Option<BondTaxRegime>) -> T {
-        let freq = self.freq();
-        let base = T::one() + y / freq;
-        let (coupon_tax, redemption_tax) = tax_regime.map_or((0.0, 0.0), BondTaxRegime::tax_rates);
-        let n = self.payment_times.len();
-        let c_last = self.coupon_at(n.saturating_sub(1));
-        let total_maturity = self.total_maturity();
-        self.entitled_payments().fold(T::zero(), |acc, (i, t)| {
-            let c = self.coupon_at(i);
-            let coupon_net = c * (1.0 - coupon_tax);
-            let cf = if i + 1 == n {
-                let gain = (total_maturity - self.notional - c_last).max(0.0);
-                if self.final_coupon_included_in_redemption {
-                    total_maturity - c * coupon_tax - gain * redemption_tax
-                } else {
-                    coupon_net + self.notional * (self.maturity_redemption_pct / 100.0)
-                        - gain * redemption_tax
-                }
-            } else {
-                coupon_net
-            };
-            acc + T::from_f64(cf) / base.powf(t * freq)
-        })
+    fn after_tax_cashflow(&self, i: usize, (coupon_tax, gain_tax): (f64, f64)) -> f64 {
+        let coupon = self.coupon_at(i);
+        if i + 1 < self.payment_times.len() {
+            return coupon * (1. - coupon_tax);
+        }
+        let total = self.total_maturity();
+        let gain = (total - self.notional - coupon).max(0.);
+        let net = if self.final_coupon_included_in_redemption {
+            total - coupon * coupon_tax
+        } else {
+            coupon * (1. - coupon_tax) + self.notional * (self.maturity_redemption_pct / 100.)
+        };
+        net - gain * gain_tax
     }
 
     pub fn accrued_interest(&self, settlement: Date) -> f64 {
@@ -1909,42 +1873,11 @@ impl ResolvedStepUpBond {
         )
     }
 
-    pub fn dirty_price<T: Real>(&self, y: T) -> T {
-        self.flows(y, None)
-    }
-
     fn cashflow_at(&self, i: usize) -> f64 {
         if i + 1 == self.payment_times.len() {
             self.total_maturity()
         } else {
             self.coupon_at(i)
-        }
-    }
-
-    pub fn dirty_price_from_curve<T: Real>(
-        &self,
-        discount_curve: &impl YieldTermStructure<T>,
-    ) -> T {
-        self.entitled_payments().fold(T::zero(), |acc, (i, t)| {
-            acc + T::from_f64(self.cashflow_at(i)) * discount_curve.discount_factor(t)
-        })
-    }
-
-    fn tree_inputs(&self) -> BondTreeInputs<'_> {
-        let mut cashflows = vec![0.0; self.payment_times.len()];
-        for (index, _) in self.entitled_payments() {
-            cashflows[index] = self.cashflow_at(index);
-        }
-        BondTreeInputs {
-            payment_times: &self.payment_times,
-            cashflows,
-            accrual_periods: bond_tree_accrual_periods(
-                self.settlement_date,
-                &self.day_counter,
-                &self.accrual_start_dates,
-                &self.accrual_end_dates,
-                |index| self.coupon_at(index),
-            ),
         }
     }
 
@@ -1957,9 +1890,6 @@ impl ResolvedStepUpBond {
         let mut value = T::zero();
         let mut prev = 0.0;
         for (i, t) in self.entitled_payments() {
-            if t <= 0.0 {
-                continue;
-            }
             let survival_i = (-credit_spread * t).exp();
             value +=
                 T::from_f64(self.cashflow_at(i)) * discount_curve.discount_factor(t) * survival_i;
@@ -1967,64 +1897,12 @@ impl ResolvedStepUpBond {
             let recovery = T::from_f64(self.notional)
                 * recovery_rate
                 * discount_curve.discount_factor(mid)
-                * ((-credit_spread * prev).exp() - survival_i);
+                * (-credit_spread * prev).exp()
+                * -(-credit_spread * (t - prev)).exp_m1();
             value += recovery;
             prev = t;
         }
         value
-    }
-
-    pub fn z_spread<T: Real>(
-        &self,
-        discount_curve: &impl YieldTermStructure<T>,
-        target_dirty_price: T,
-    ) -> T {
-        let flows = self
-            .entitled_payments()
-            .map(|(i, t)| {
-                (
-                    t,
-                    T::from_f64(self.cashflow_at(i)) * discount_curve.discount_factor(t),
-                )
-            })
-            .collect::<Vec<_>>();
-        solve_continuous_spread_ift(&flows, target_dirty_price, SpreadBracketMode::FixedOrZero)
-    }
-
-    pub fn yield_to_maturity<T: Real>(&self, target_dirty_price: T) -> T {
-        if !self.entitled_payments().any(|(_, t)| t > 0.0) {
-            return T::from_f64(f64::NAN);
-        }
-        solve_yield_newton_ift(
-            target_dirty_price,
-            self.coupon_rate_at(0).max(-0.99),
-            -self.freq(),
-            |y| self.dirty_price(y),
-            |y| self.dirty_price(y),
-            |y| self.dirty_price(y),
-        )
-    }
-
-    pub fn post_tax_dirty_price<T: Real>(&self, y: T, tax_regime: BondTaxRegime) -> T {
-        self.flows(y, Some(tax_regime))
-    }
-
-    pub fn post_tax_yield_to_maturity<T: Real>(
-        &self,
-        target_dirty_price: T,
-        tax_regime: BondTaxRegime,
-    ) -> T {
-        if !self.entitled_payments().any(|(_, t)| t > 0.0) {
-            return T::from_f64(f64::NAN);
-        }
-        solve_yield_newton_ift(
-            target_dirty_price,
-            self.coupon_rate_at(0).max(-0.99),
-            -self.freq(),
-            |y| self.post_tax_dirty_price(y, tax_regime),
-            |y| self.post_tax_dirty_price(y, tax_regime),
-            |y| self.post_tax_dirty_price(y, tax_regime),
-        )
     }
 }
 
@@ -2166,272 +2044,62 @@ fn validate_embedded_option_bond_spec(
     Ok(())
 }
 
-fn price_embedded_option_bond_variant(
-    curve: &impl YieldTermStructure<f64>,
-    spec: &EmbeddedOptionBondSpec,
-    spread: f64,
-    activate_calls: bool,
-    activate_puts: bool,
-) -> Result<f64, InstrumentError> {
-    const SUBSTEPS_PER_PERIOD: usize = 8;
-
-    if !spread.is_finite() {
-        return Err(InstrumentError::InvalidRequest(
-            "spread must be finite".into(),
-        ));
-    }
-    let n = spec.schedule.len();
-    if n == 0 {
-        return Err(InstrumentError::InvalidRequest(
-            "schedule must be non-empty".into(),
-        ));
-    }
-    let total_steps = n * SUBSTEPS_PER_PERIOD;
-    let curve_discount_zero = curve.discount_factor(0.0);
-    if !curve_discount_zero.is_finite() || curve_discount_zero <= 0.0 {
-        return Err(InstrumentError::Valuation(
-            "curve discount factor at zero is invalid".into(),
-        ));
-    }
-    let mut tau = vec![0.0_f64; total_steps + 1];
-    for period in 0..n {
-        let t_start = if period == 0 {
-            0.0
-        } else {
-            spec.schedule[period - 1].time
-        };
-        let t_end = spec.schedule[period].time;
-        let dt = (t_end - t_start) / SUBSTEPS_PER_PERIOD as f64;
-        if !dt.is_finite() || dt <= 0.0 {
-            return Err(InstrumentError::Valuation(
-                "schedule interval is invalid".into(),
-            ));
-        }
-        for substep in 0..=SUBSTEPS_PER_PERIOD {
-            let index = period * SUBSTEPS_PER_PERIOD + substep;
-            if period == 0 && substep == 0 {
-                tau[index] = 0.0;
-            } else if substep > 0 {
-                tau[index] = t_start + dt * substep as f64;
-            }
-        }
-    }
-
-    let mut mu = vec![0.0_f64; total_steps];
-    let mut q = vec![1.0_f64];
-    for m in 0..total_steps {
-        let dt = tau[m + 1] - tau[m];
-        if !dt.is_finite() || dt <= 0.0 {
-            return Err(InstrumentError::Valuation(
-                "lattice time step is invalid".into(),
-            ));
-        }
-        let sqrt_dt = dt.sqrt();
-        let df_target = curve.discount_factor(tau[m + 1]) / curve_discount_zero;
-        if !df_target.is_finite() || df_target <= 0.0 {
-            return Err(InstrumentError::Valuation(
-                "curve discount factor is invalid".into(),
-            ));
-        }
-        let mut uncalibrated_sum = 0.0_f64;
-        for (j, q_j) in q.iter().enumerate().take(m + 1) {
-            let offset_j = spec.short_rate_volatility * (2.0 * j as f64 - m as f64) * 0.5 * sqrt_dt;
-            let term = *q_j * (-offset_j * dt).exp();
-            if !offset_j.is_finite() || !term.is_finite() {
-                return Err(InstrumentError::Valuation(
-                    "lattice calibration state is non-finite".into(),
-                ));
-            }
-            uncalibrated_sum += term;
-        }
-        if !uncalibrated_sum.is_finite() || uncalibrated_sum <= 0.0 {
-            return Err(InstrumentError::Valuation(
-                "lattice calibration sum is invalid".into(),
-            ));
-        }
-        let calibrated_mu = (uncalibrated_sum / df_target).ln() / dt;
-        if !calibrated_mu.is_finite() {
-            return Err(InstrumentError::Valuation(
-                "lattice calibration rate is non-finite".into(),
-            ));
-        }
-        mu[m] = calibrated_mu;
-        let mut next_q = vec![0.0_f64; m + 2];
-        for (j, q_j) in q.iter().enumerate().take(m + 1) {
-            let offset_j = spec.short_rate_volatility * (2.0 * j as f64 - m as f64) * 0.5 * sqrt_dt;
-            let df_node = (-(mu[m] + offset_j) * dt).exp();
-            if !df_node.is_finite() || df_node <= 0.0 {
-                return Err(InstrumentError::Valuation(
-                    "lattice node discount is invalid".into(),
-                ));
-            }
-            let discounted_state_price = 0.5 * *q_j * df_node;
-            next_q[j] += discounted_state_price;
-            next_q[j + 1] += discounted_state_price;
-        }
-        if next_q
-            .iter()
-            .any(|value| !value.is_finite() || *value < 0.0)
-        {
-            return Err(InstrumentError::Valuation(
-                "lattice state prices are non-finite".into(),
-            ));
-        }
-        q = next_q;
-    }
-
-    let mut cumulative_sink = vec![0.0_f64; n + 1];
-    for index in 1..=n {
-        cumulative_sink[index] =
-            cumulative_sink[index - 1] + spec.schedule[index - 1].sinking_principal_per_100;
-    }
-    let final_row = spec.schedule[n - 1];
-    let final_cashflow = final_row.coupon_per_100 + final_row.sinking_principal_per_100;
-    if !final_cashflow.is_finite() || final_cashflow < 0.0 {
-        return Err(InstrumentError::Valuation(
-            "terminal cashflow is invalid".into(),
-        ));
-    }
-    let mut values = vec![final_cashflow; total_steps + 1];
-    for m in (0..total_steps).rev() {
-        let dt = tau[m + 1] - tau[m];
-        let sqrt_dt = dt.sqrt();
-        if !sqrt_dt.is_finite() || sqrt_dt <= 0.0 {
-            return Err(InstrumentError::Valuation(
-                "lattice time step is invalid".into(),
-            ));
-        }
-        let mut current_values = vec![0.0_f64; m + 1];
-        for j in 0..=m {
-            let offset_j = spec.short_rate_volatility * (2.0 * j as f64 - m as f64) * 0.5 * sqrt_dt;
-            let r_node = mu[m] + spread + offset_j;
-            let discount_node = (-r_node * dt).exp();
-            let continuation = discount_node * 0.5 * (values[j] + values[j + 1]);
-            if !offset_j.is_finite()
-                || !r_node.is_finite()
-                || !discount_node.is_finite()
-                || !continuation.is_finite()
-            {
-                return Err(InstrumentError::Valuation(
-                    "lattice short rate discount is non-finite".into(),
-                ));
-            }
-            let mut node_value = continuation;
-            if m > 0 && m % SUBSTEPS_PER_PERIOD == 0 {
-                let payment_index = m / SUBSTEPS_PER_PERIOD - 1;
-                let row = spec.schedule[payment_index];
-                let remaining_after = 100.0 - cumulative_sink[payment_index + 1];
-                if remaining_after > 1e-9 {
-                    if activate_puts && let Some(put) = row.put_price_per_100_remaining {
-                        node_value = node_value.max(remaining_after * (put / 100.0));
-                    }
-                    if activate_calls && let Some(call) = row.call_price_per_100_remaining {
-                        node_value = node_value.min(remaining_after * (call / 100.0));
-                    }
-                }
-                node_value += row.coupon_per_100 + row.sinking_principal_per_100;
-            }
-            current_values[j] = node_value;
-            if !node_value.is_finite() {
-                return Err(InstrumentError::Valuation(
-                    "lattice value is non-finite".into(),
-                ));
-            }
-        }
-        values = current_values;
-    }
-    let price = values[0];
-    if !price.is_finite() || price <= 0.0 {
-        return Err(InstrumentError::Valuation(
-            "lattice price is non-positive or non-finite".into(),
-        ));
-    }
-    Ok(price)
-}
-
-fn price_option_free_cashflows(
-    curve: &impl YieldTermStructure<f64>,
-    spec: &EmbeddedOptionBondSpec,
-    spread: f64,
-) -> Result<f64, InstrumentError> {
-    if !spread.is_finite() {
-        return Err(InstrumentError::InvalidRequest(
-            "spread must be finite".into(),
-        ));
-    }
-    let mut price = 0.0;
+// Build one equal-time Ho–Lee tree for all exercise variants and spreads.
+// Coupon and scheduled principal are paid independently of exercise on the
+// remaining face. Empty rows do not alter the tree's resolution.
+fn sinking_fund_tree(spec: &EmbeddedOptionBondSpec) -> BondTreeInputs {
+    let mut remaining = 100.;
+    let mut payments = Vec::new();
+    let mut exercises = Vec::new();
     for row in &spec.schedule {
-        let curve_discount = curve.discount_factor(row.time);
-        let spread_discount = (-spread * row.time).exp();
-        if !curve_discount.is_finite() || curve_discount <= 0.0 || !spread_discount.is_finite() {
-            return Err(InstrumentError::Valuation(
-                "option-free cashflow discount is non-finite".into(),
-            ));
+        let cash = row.coupon_per_100 + row.sinking_principal_per_100;
+        remaining -= row.sinking_principal_per_100;
+        let has_right = remaining > 1e-9
+            && (row.call_price_per_100_remaining.is_some()
+                || row.put_price_per_100_remaining.is_some());
+        if has_right {
+            let strike = |quote: f64| remaining * (quote / 100.);
+            exercises.push(BondCallPutExercise {
+                exercise_time: row.time,
+                put_clean_price: row.put_price_per_100_remaining.map(strike),
+                call_clean_price: row.call_price_per_100_remaining.map(strike),
+            });
         }
-        price +=
-            (row.coupon_per_100 + row.sinking_principal_per_100) * curve_discount * spread_discount;
+        if cash != 0. || has_right {
+            payments.push((row.time, cash, cash));
+        }
     }
-    if !price.is_finite() || price <= 0.0 {
-        return Err(InstrumentError::Valuation(
-            "option-free cashflow price is non-positive or non-finite".into(),
-        ));
-    }
-    Ok(price)
+    let config = CallableBondTreeConfig {
+        rate_volatility: spec.short_rate_volatility,
+        steps: 8 * payments.len(),
+        exercises,
+    };
+    BondTreeInputs::new(payments.iter().copied(), &[], &config)
 }
 
 fn solve_embedded_option_bond_spread(
     target_price: f64,
-    mut price_at: impl FnMut(f64) -> Result<f64, InstrumentError>,
+    price_at: impl Fn(f64) -> Result<f64, InstrumentError>,
 ) -> Result<f64, InstrumentError> {
-    let mut low = -0.15;
-    let mut high = 0.50;
-    let low_price = price_at(low)?;
-    let high_price = price_at(high)?;
-    if !low_price.is_finite() || !high_price.is_finite() {
-        return Err(InstrumentError::Valuation(
-            "spread bracket valuation is non-finite".into(),
-        ));
-    }
-    let lower_price = low_price.min(high_price);
-    let upper_price = low_price.max(high_price);
-    if target_price < lower_price || target_price > upper_price {
+    let root = ql_math::try_brent_solve(
+        |s| Ok(price_at(s)? - target_price),
+        -0.15,
+        0.50,
+        0.,
+        128,
+        |_| InstrumentError::CalibrationBracket,
+    )?;
+    if (price_at(root)? - target_price).abs() > 1e-10 * target_price {
         return Err(InstrumentError::CalibrationBracket);
     }
-    if (target_price - low_price).abs() <= 1e-14 {
-        return Ok(low * 10_000.0);
-    }
-    if (target_price - high_price).abs() <= 1e-14 {
-        return Ok(high * 10_000.0);
-    }
-    let decreasing = low_price >= high_price;
-    for _ in 0..64 {
-        let mid = 0.5 * (low + high);
-        let mid_price = price_at(mid)?;
-        if !mid_price.is_finite() {
-            return Err(InstrumentError::Valuation(
-                "spread bisection valuation is non-finite".into(),
-            ));
-        }
-        if (mid_price - target_price).abs() <= 1e-14 {
-            return Ok(mid * 10_000.0);
-        }
-        if decreasing {
-            if mid_price > target_price {
-                low = mid;
-            } else {
-                high = mid;
-            }
-        } else if mid_price < target_price {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    Ok(0.5 * (low + high) * 10_000.0)
+    Ok(root * 10_000.)
 }
 
 /// Price a step-up, sinking-fund corporate bond with embedded calls and puts,
 /// then report OAS and one-sided/effective rate risk.
+/// Each exercise covers principal outstanding after that date's scheduled
+/// repayment. The coupon and scheduled repayment are paid in either case.
+/// The Ho–Lee tree has eight equal steps per active row over the full horizon.
 pub fn evaluate_embedded_option_bond_oas_and_effective_risk(
     curve: &impl YieldTermStructure<f64>,
     spec: &EmbeddedOptionBondSpec,
@@ -2449,27 +2117,70 @@ pub fn evaluate_embedded_option_bond_oas_and_effective_risk(
             "market_dirty_price must be finite and positive".into(),
         ));
     }
+    let tree = sinking_fund_tree(spec);
+    let discounts: Vec<_> = (0..=tree.tilt.len())
+        .map(|i| curve.discount_factor(i as f64 * tree.dt))
+        .collect();
+    let mut cashflows = Vec::with_capacity(spec.schedule.len());
+    for row in &spec.schedule {
+        let df = curve.discount_factor(row.time);
+        if !df.is_finite() || df <= 0. {
+            return Err(InstrumentError::Valuation(
+                "invalid payment discount".into(),
+            ));
+        }
+        cashflows.push((
+            row.time,
+            row.coupon_per_100 + row.sinking_principal_per_100,
+            df,
+        ));
+    }
+    if tree.dt <= 0.
+        || discounts
+            .iter()
+            .chain(&tree.tilt)
+            .any(|x| !x.is_finite() || *x <= 0.)
+    {
+        return Err(InstrumentError::Valuation(
+            "invalid lattice discount".into(),
+        ));
+    }
+    let has_call = tree.events.iter().any(|e| matches!(e.2, BondEvent::Call));
+    let has_put = tree.events.iter().any(|e| matches!(e.2, BondEvent::Put));
+    let price = |s: f64, calls: bool, puts: bool| {
+        let value = if calls && has_call || puts && has_put {
+            tree.rollback_on_grid::<false, _, _>(curve, s, 1., &discounts, |event| match event {
+                BondEvent::Call => calls,
+                BondEvent::Put => puts,
+                BondEvent::Payment => true,
+            })
+            .0
+        } else {
+            cashflows.iter().fold(0., |pv, &(time, cash, df)| {
+                pv + cash * (df / discounts[0]) * (-s * time).exp()
+            })
+        };
+        if !value.is_finite() || value <= 0. {
+            return Err(InstrumentError::Valuation(
+                "invalid embedded bond price".into(),
+            ));
+        }
+        Ok(value)
+    };
     let spread = oas_bps * 1e-4;
-    let option_free_dirty_price = price_option_free_cashflows(curve, spec, spread)?;
-    let model_dirty_price = price_embedded_option_bond_variant(curve, spec, spread, true, true)?;
-    let callable_only_dirty_price =
-        price_embedded_option_bond_variant(curve, spec, spread, true, false)?;
-    let putable_only_dirty_price =
-        price_embedded_option_bond_variant(curve, spec, spread, false, true)?;
+    let option_free_dirty_price = price(spread, false, false)?;
+    let model_dirty_price = price(spread, true, true)?;
+    let callable_only_dirty_price = price(spread, true, false)?;
+    let putable_only_dirty_price = price(spread, false, true)?;
     let embedded_call_option_value = (option_free_dirty_price - callable_only_dirty_price).max(0.0);
     let embedded_put_option_value = (putable_only_dirty_price - option_free_dirty_price).max(0.0);
-    let implied_oas_bps = solve_embedded_option_bond_spread(market_dirty_price, |candidate| {
-        price_embedded_option_bond_variant(curve, spec, candidate, true, true)
-    })?;
+    let implied_oas_bps =
+        solve_embedded_option_bond_spread(market_dirty_price, |s| price(s, true, true))?;
     let zero_volatility_spread_bps =
-        solve_embedded_option_bond_spread(market_dirty_price, |candidate| {
-            price_option_free_cashflows(curve, spec, candidate)
-        })?;
+        solve_embedded_option_bond_spread(market_dirty_price, |s| price(s, false, false))?;
     let rate_bump = spec.rate_bump_bps * 1e-4;
-    let price_minus =
-        price_embedded_option_bond_variant(curve, spec, spread - rate_bump, true, true)?;
-    let price_plus =
-        price_embedded_option_bond_variant(curve, spec, spread + rate_bump, true, true)?;
+    let price_minus = price(spread - rate_bump, true, true)?;
+    let price_plus = price(spread + rate_bump, true, true)?;
     let effective_duration = (price_minus - price_plus) / (2.0 * model_dirty_price * rate_bump);
     let down_rate_duration = (price_minus - model_dirty_price) / (model_dirty_price * rate_bump);
     let up_rate_duration = (model_dirty_price - price_plus) / (model_dirty_price * rate_bump);
@@ -3533,21 +3244,14 @@ pub fn evaluate_black_bachelier_shifted_lognormal_caplet_equivalence(
     let shifted_forward_rate = spec.forward_rate + spec.displacement_shift;
     let shifted_strike_rate = spec.strike_rate + spec.displacement_shift;
     let scale = spec.notional * spec.payment_discount_factor * spec.accrual_year_fraction;
-    let vt = spec.shifted_lognormal_volatility * spec.option_expiry_years.sqrt();
-    let d1 =
-        (brc_log_price_ratio(shifted_forward_rate, shifted_strike_rate) + 0.5 * vt.powi(2)) / vt;
-    let d2 = d1 - vt;
-    let shifted_black_caplet_price = if spec.is_caplet {
-        scale
-            * (shifted_forward_rate * ql_math::norm_cdf(d1)
-                - shifted_strike_rate * ql_math::norm_cdf(d2))
-            .max(0.0)
-    } else {
-        scale
-            * (shifted_strike_rate * ql_math::norm_cdf(-d2)
-                - shifted_forward_rate * ql_math::norm_cdf(-d1))
-            .max(0.0)
-    };
+    let shifted_black_caplet_price = ql_vol::black76_price(
+        shifted_forward_rate,
+        shifted_strike_rate,
+        spec.shifted_lognormal_volatility,
+        spec.option_expiry_years,
+        scale,
+        spec.is_caplet,
+    );
     let f_mid = 0.5 * (shifted_forward_rate + shifted_strike_rate);
     let log_fk = brc_log_price_ratio(shifted_forward_rate, shifted_strike_rate);
     let u =
@@ -3572,15 +3276,15 @@ pub fn evaluate_black_bachelier_shifted_lognormal_caplet_equivalence(
                 .into(),
         ));
     }
-    let std_n = hagan_equivalent_normal_volatility * spec.option_expiry_years.sqrt();
-    let d_n = (spec.forward_rate - spec.strike_rate) / std_n;
-    let pdf_dn = (-0.5 * d_n.powi(2)).exp() / (2.0 * std::f64::consts::PI).sqrt();
-    let bachelier_normal_caplet_price = if spec.is_caplet {
-        scale * ((spec.forward_rate - spec.strike_rate) * ql_math::norm_cdf(d_n) + std_n * pdf_dn)
-    } else {
-        scale * ((spec.strike_rate - spec.forward_rate) * ql_math::norm_cdf(-d_n) + std_n * pdf_dn)
-    };
-    let bachelier_normal_vega_per_bp = 0.0001 * scale * spec.option_expiry_years.sqrt() * pdf_dn;
+    let (bachelier_normal_caplet_price, _, _, vega, ..) = ql_vol::bachelier_greeks(
+        spec.forward_rate,
+        spec.strike_rate,
+        hagan_equivalent_normal_volatility,
+        spec.option_expiry_years,
+        scale,
+        spec.is_caplet,
+    );
+    let bachelier_normal_vega_per_bp = vega * 1e-4;
     let absolute_pricing_bridge_discrepancy =
         (shifted_black_caplet_price - bachelier_normal_caplet_price).abs();
     crate::checked_instrument_report!(

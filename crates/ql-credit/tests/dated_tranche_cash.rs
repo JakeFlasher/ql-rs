@@ -520,3 +520,190 @@ fn scaled_participation_does_not_change_fair_rates_or_require_full_pool_times_le
     assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before_price);
     let _ = guard.stop();
 }
+
+#[test]
+fn almost_exhausted_layers_retain_conditional_cash_and_hazard_risk() {
+    use ql_ad::Dual2;
+    use ql_credit::{
+        DatedTranchePool, SurvivalProbabilityCurve, TrancheNameStatus, TranchePoolModel,
+        TranchePoolName,
+    };
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let clock = DayCounter::Act365Fixed;
+    let hz = D::variable(40., 0);
+    let curve = SurvivalProbabilityCurve::try_new(day(0), vec![1., 2.], vec![hz, c(0.2)]).unwrap();
+    let name = TranchePoolName {
+        original_face: c(1e18),
+        recovery: c(0.),
+        status: TrancheNameStatus::Alive {
+            curve: &curve,
+            clock: &clock,
+        },
+    };
+    // An equity tranche exhausted by any default survives exactly when every name survives.
+    for (count, detachment) in [(1, 1.), (1, 0.5), (2, 0.25)] {
+        let pool = DatedTranchePool::new(
+            day(0),
+            &vec![name; count],
+            TranchePoolModel::Independent { max_states: 4 },
+        )
+        .unwrap();
+        let deal = DatedSyntheticTranche::from_periods(
+            vec![period(365, 730, 731)],
+            DayCounter::Act360,
+            SyntheticTrancheTerms {
+                attachment: c(0.),
+                detachment: c(detachment),
+                participation: c(1.),
+                side: ProtectionSide::Buyer,
+                protection_start: day(366),
+                protection_end: day(730),
+                running_spread: c(0.01),
+                upfront_fraction: c(0.),
+                upfront_date: day(0),
+                accrual_on_default: false,
+            },
+        )
+        .unwrap();
+        let v = deal
+            .price(
+                pool.history(),
+                &pool,
+                &FlatForwardCurve::new(day(0), c(0.)),
+                &clock,
+                dates(0),
+                TrancheGrid::default(),
+            )
+            .unwrap();
+        let n = count as f64;
+        let remaining = 1e18 * n * detachment * (-40. * n).exp();
+        let check = |mark: D, value: f64| {
+            close(mark.val / value, 1., 2e-14);
+            close(mark.d1[0] / value, -n, 2e-14);
+            close(mark.d2[0][0] / value, n * n, 2e-14);
+        };
+        check(
+            v.scheduled_annuity,
+            remaining * (-0.2 * n).exp() * 365. / 360.,
+        );
+        check(
+            v.projected_protection_pv,
+            remaining * (-(-0.2 * n).exp_m1()),
+        );
+        close(
+            v.fair_running_spread.unwrap().val,
+            (0.2 * n).exp_m1() * 360. / 365.,
+            2e-15,
+        );
+    }
+}
+
+#[test]
+fn fees_and_rates_do_not_round_away_before_cash_and_quote_scaling() {
+    let tiny = f64::from_bits(1);
+    let face = 1e300;
+    let h = TrancheHistory::new(day(0), face, vec![]).unwrap();
+    let law = Jump {
+        reference: day(0),
+        hit: day(360),
+        loss: 0.,
+    };
+    let dcurve = FlatForwardCurve::new(day(0), 0.);
+    for (width, rate) in [(0.25, tiny), (tiny, 0.25)] {
+        let v = DatedSyntheticTranche::from_periods(
+            vec![period(0, 360, 360)],
+            DayCounter::Act360,
+            SyntheticTrancheTerms {
+                running_spread: rate,
+                upfront_fraction: rate,
+                ..terms(0., width)
+            },
+        )
+        .unwrap()
+        .price(
+            &h,
+            &law,
+            &dcurve,
+            &DayCounter::Act365Fixed,
+            dates(0),
+            Default::default(),
+        )
+        .unwrap();
+        let fee = (face * width) * rate;
+        assert_eq!(v.upfront_pv, fee);
+        assert_eq!(v.scheduled_premium_pv, fee);
+        assert_eq!(v.npv, -2. * fee);
+        assert_eq!(v.fair_running_spread, Some(-rate));
+        assert_eq!(v.fair_upfront_fraction, Some(-rate));
+    }
+}
+
+#[test]
+fn projected_loss_survives_cancellation_between_known_protection_and_fee() {
+    let tiny = 2f64.powi(-60);
+    let face = 1e18;
+    let h = TrancheHistory::new(day(0), face, vec![event(0, 0, 0.5)]).unwrap();
+    let law = Jump {
+        reference: day(0),
+        hit: day(360),
+        loss: tiny,
+    };
+    let v = DatedSyntheticTranche::from_periods(
+        vec![period(0, 360, 360)],
+        DayCounter::Act360,
+        SyntheticTrancheTerms {
+            running_spread: 0.,
+            upfront_fraction: 0.5,
+            ..terms(0., 1.)
+        },
+    )
+    .unwrap()
+    .price(
+        &h,
+        &law,
+        &FlatForwardCurve::new(day(0), 0.),
+        &DayCounter::Act365Fixed,
+        dates(0),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(v.known_protection_pv, v.upfront_pv);
+    assert_eq!(v.projected_protection_pv, tiny * face);
+    assert_eq!(v.npv, v.projected_protection_pv);
+    assert_eq!(v.fair_running_spread, Some(2. * tiny));
+}
+
+#[test]
+fn thin_coupon_scales_before_the_quarterly_payment_fraction() {
+    let width = f64::from_bits(1);
+    let face = 1e300;
+    let law = Jump {
+        reference: day(0),
+        hit: day(90),
+        loss: 0.,
+    };
+    let v = DatedSyntheticTranche::from_periods(
+        vec![period(0, 90, 90)],
+        DayCounter::Act360,
+        SyntheticTrancheTerms {
+            running_spread: 0.5,
+            upfront_fraction: 0.25,
+            protection_end: day(90),
+            ..terms(0., width)
+        },
+    )
+    .unwrap()
+    .price(
+        &TrancheHistory::new(day(0), face, vec![]).unwrap(),
+        &law,
+        &FlatForwardCurve::new(day(0), 0.),
+        &DayCounter::Act365Fixed,
+        dates(0),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(v.scheduled_annuity, (face * width) * 0.25);
+    assert_eq!(v.fair_running_spread, Some(-1.));
+    assert_eq!(v.fair_upfront_fraction, Some(-0.125));
+}

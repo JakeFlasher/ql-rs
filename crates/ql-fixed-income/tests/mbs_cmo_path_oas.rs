@@ -67,6 +67,33 @@ fn oas_solver_reprices_target() {
 }
 
 #[test]
+fn nested_path_spread_keeps_mixed_time_and_market_price_risk() {
+    use ql_ad::{Dual2, Jet1, Real};
+    type J = Jet1<Dual2<2>>;
+    let c = J::from_f64;
+    let p = J::variable(Dual2::variable(0.97, 0));
+    let s = MbsPathOasSpec {
+        principal: c(100.),
+        coupon: c(0.),
+        periods: 1,
+        dt: J::constant(Dual2::variable(2., 1)),
+        base_rate: c(0.03),
+        volatility: c(0.),
+        burnout: c(0.),
+        tranche_targets: vec![],
+        classes: vec![],
+        oas: c(0.),
+    };
+    let report = solve_mbs_cmo_oas(&s, p * 100.).unwrap();
+    let expected = -p.ln() / s.dt - s.base_rate;
+    for i in 0..2 {
+        for j in 0..2 {
+            assert!((report.oas.dv.d2[i][j] - expected.dv.d2[i][j]).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
 fn one_payment_oas_and_quote_risk_are_independent_of_cash_units() {
     use ql_ad::Dual2;
     let c = Dual2::<1>::from_value;
@@ -263,4 +290,56 @@ fn solve_mbs_cmo_oas_propagates_ift_derivatives_and_rejects_unsolvable_targets()
     );
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     let _ = guard.stop();
+}
+
+#[test]
+fn discount_bump_convexity_keeps_a_very_short_payment_and_its_time_risk() {
+    use ql_ad::Dual2;
+    let c = Dual2::<1>::from_value;
+    let s = MbsPathOasSpec {
+        principal: c(100.),
+        coupon: c(0.03),
+        periods: 1,
+        dt: Dual2::variable(1e-8, 0),
+        base_rate: c(0.04),
+        volatility: c(0.),
+        burnout: c(0.),
+        tranche_targets: vec![],
+        classes: vec![],
+        oas: c(0.003),
+    };
+    let r = try_price_mbs_cmo_path_oas(&s).unwrap();
+    // At the three prescribed bump sizes the first omitted t^4 term
+    // is below double precision.
+    for (d, g) in r.key_rate_durations.iter().zip(r.key_rate_convexities) {
+        assert!((d.val / s.dt.val - 1.).abs() < 1e-14);
+        assert!((d.d1[0] - 1.).abs() < 1e-14);
+        assert!((g.val / s.dt.val.powi(2) - 1.).abs() < 1e-14);
+        assert!((g.d1[0] / (2. * s.dt.val) - 1.).abs() < 1e-14);
+        assert!((g.d2[0][0] - 2.).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn checked_projection_rejects_negative_volatility_and_burnout() {
+    use ql_fixed_income::MbsPathOasError;
+    for terms in [
+        MbsPathOasSpec {
+            volatility: -0.1,
+            ..fixture()
+        },
+        MbsPathOasSpec {
+            burnout: -0.1,
+            ..fixture()
+        },
+    ] {
+        assert!(matches!(
+            try_price_mbs_cmo_path_oas(&terms),
+            Err(MbsPathOasError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            solve_mbs_cmo_oas(&terms, 100.),
+            Err(MbsPathOasError::InvalidInput(_))
+        ));
+    }
 }

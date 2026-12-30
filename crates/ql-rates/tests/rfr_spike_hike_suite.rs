@@ -686,6 +686,162 @@ fn oracle4_philox_mc_markov_double_exp_and_zero_vol_atom() {
 // Oracle 5: Calibration, <T: Real> AD parity (Dual, Dual2, TapeVar), 0-leak
 // ===========================================================================
 
+fn binary_meeting_model<T: Real>(p: T) -> SpikeHikeModel<T> {
+    let jump = MeetingJump::new(
+        0.1,
+        vec![(T::one() - p, T::zero()), (p, T::from_f64(0.0025))],
+    )
+    .unwrap();
+    SpikeHikeModel::new(
+        T::from_f64(0.15),
+        T::from_f64(0.009),
+        T::from_f64(0.045),
+        vec![jump],
+        vec![],
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn meeting_fit_and_quote_risk_ignore_common_weight_scale() {
+    let periods = [(0., 0.25), (0.25, 0.50)];
+    let rates =
+        |p| periods.map(|(t0, t1)| binary_meeting_model(p).sofr_futures_rate(t0, t1).unwrap());
+    // Futures rates are affine in a single jump probability.
+    let (a, b, targets) = (rates(0.), rates(1.), rates(0.85));
+    let slopes = [b[0] - a[0], b[1] - a[1]];
+    let cfg = MeetingCalibrationConfig::default();
+    let prior = binary_meeting_model(Dual2::<1>::from_value(0.5));
+    for weight in [1e-240, 0.01, 1., 1e240] {
+        let quotes = [0, 1].map(|i| MeetingCalibrationQuote::SofrFuture {
+            t0: periods[i].0,
+            t1: periods[i].1,
+            rate: if i == 0 {
+                Dual2::variable(targets[i], 0)
+            } else {
+                Dual2::from_value(targets[i])
+            },
+            weight,
+        });
+        for n in 1..=2 {
+            let result = calibrate_meeting_probabilities(&prior, &quotes[..n], &cfg).unwrap();
+            let p = result.model.meetings[0].outcomes[1].0;
+            let dp = slopes[0] / slopes[..n].iter().map(|s| s * s).sum::<f64>();
+            assert!((p.val - 0.85).abs() < 1e-8, "weight={weight} p={p:?}");
+            assert!(
+                (p.d1[0] - dp).abs() < 1e-5,
+                "weight={weight} dp={dp:?} p={p:?}"
+            );
+            assert!(p.d2[0][0].abs() < 1e-3, "weight={weight} p={p:?}");
+            let d_logit = result.sensitivity.jvp(&[1., 0.][..n])[0];
+            assert!((d_logit * p.val * (1. - p.val) - dp).abs() < 1e-5);
+            let v = result.model.sofr_futures_rate(0., 0.25).unwrap();
+            assert_eq!(result.residuals[0].val, (v.val - targets[0]) * weight);
+        }
+    }
+}
+
+#[test]
+fn fitted_binary_probability_is_affine_in_futures_quotes() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let prior = binary_meeting_model(J::from_f64(0.5));
+    let rate = |p, t| {
+        binary_meeting_model(p)
+            .sofr_futures_rate(t, t + 0.25)
+            .unwrap()
+    };
+    // A unit probability shift moves each of the two prices by its slope.
+    let quotes = [0., 0.25].map(|t0| {
+        let p = J::variable(Dual2::variable(0.85, 0));
+        MeetingCalibrationQuote::SofrFuture {
+            t0,
+            t1: t0 + 0.25,
+            rate: J::from_f64(rate(0.85, t0)) + (p - p.val()) * (rate(1., t0) - rate(0., t0)),
+            weight: 1.,
+        }
+    });
+    for n in 1..=2 {
+        let fit =
+            calibrate_meeting_probabilities(&prior, &quotes[..n], &Default::default()).unwrap();
+        let p = fit.model.meetings[0].outcomes[1].0;
+        assert!((p.dv.val - 1.).abs() < 1e-9, "{p:?}");
+        assert!(p.dv.d2[0][0].abs() < 1e-7, "{p:?}");
+    }
+}
+
+#[test]
+fn regularized_meeting_fit_is_invariant_to_scaling_the_objective() {
+    let model = |p: [f64; 2]| {
+        let jumps = p
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                MeetingJump::new(0.10 + 0.25 * i as f64, vec![(1. - p, 0.), (p, 0.0025)]).unwrap()
+            })
+            .collect();
+        SpikeHikeModel::new(0.15, 0.009, 0.045, jumps, vec![], None).unwrap()
+    };
+    let prior = model([0.4, 0.65]);
+    let truth = model([0.83, 0.491]);
+    let fit = |w: f64| {
+        let quotes: Vec<_> = [(0., 0.25), (0.25, 0.5), (0., 0.5), (0., 0.125)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (t0, t1))| MeetingCalibrationQuote::SofrFuture {
+                t0,
+                t1,
+                rate: truth.sofr_futures_rate(t0, t1).unwrap(),
+                weight: w * (1. + i as f64),
+            })
+            .collect();
+        let cfg = MeetingCalibrationConfig {
+            l2_regularization: 1e-4 * w * w / 1e4,
+            entropy_regularization: 3e-4 * w * w / 1e4,
+            ..Default::default()
+        };
+        calibrate_meeting_probabilities(&prior, &quotes, &cfg)
+            .unwrap()
+            .logits
+    };
+    let base = fit(1.);
+    for w in [1e-20, 1e15] {
+        let other = fit(w);
+        for (&x, &y) in base.iter().zip(&other) {
+            assert!(
+                (x - y).abs() < 1e-8,
+                "weight={w} logits={other:?} baseline={base:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_quote_ending_before_the_meeting_cannot_identify_its_probability() {
+    fn fit<T: Real>(quote: T) -> Result<MeetingCalibrationResult<T>, SpikeHikeError> {
+        let quotes = [MeetingCalibrationQuote::SofrFuture {
+            t0: 0.,
+            t1: 0.09,
+            rate: quote,
+            weight: 1.,
+        }];
+        calibrate_meeting_probabilities(
+            &binary_meeting_model(T::from_f64(0.5)),
+            &quotes,
+            &MeetingCalibrationConfig::default(),
+        )
+    }
+    let rate = binary_meeting_model(0.85)
+        .sofr_futures_rate(0., 0.09)
+        .unwrap();
+    assert!(matches!(fit(rate), Err(SpikeHikeError::IftLiftFailed(_))));
+    let _guard = TapeScope::guard();
+    let quote = TapeScope::with_active(|t| t.input(rate));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(fit(quote), Err(SpikeHikeError::IftLiftFailed(_))));
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+}
+
 #[test]
 fn oracle5_meeting_calibration_repricing_and_regularization() {
     // 1. Exact square 4-meeting calibration to SOFR futures + OIS forwards
@@ -4221,4 +4377,431 @@ fn zero_vol_poisson_intensity_zero_dual2_atom_extraction_and_gamma() {
         pv_no_mtg_d2.d1[0]
     );
     assert_eq!(pv_no_mtg_d2.d2[1][1], 0.0);
+}
+
+#[test]
+fn spike_hike_pure_gaussian_limit_keeps_the_small_futures_bias_and_option_premium() {
+    type D = Dual<1>;
+    let c = D::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let span = 0.25_f64;
+    let unit = (span.powi(3) / 3.).sqrt() / std::f64::consts::TAU.sqrt();
+    for sigma in [0., 1e-16, 1e-10] {
+        let s = Dual::variable(sigma, 0);
+        let m = SpikeHikeModel::hull_white(c(0.), s, c(0.)).unwrap();
+        let fitted = m.fitted(&curve);
+        let bias = sigma * sigma * span * span / 3.;
+        for r in [
+            fitted.sofr_futures_rate(0., span).unwrap(),
+            fitted.sofr_futures_convexity(0., span).unwrap(),
+            m.sofr_futures_convexity(0., span).unwrap(),
+        ] {
+            assert!((r.val - bias).abs() <= bias * 1e-14);
+            assert!((r.d[0] - 2. * sigma * span * span / 3.).abs() <= sigma * 1e-14);
+        }
+        let forward = m.compounded_forward(0., span).unwrap();
+        assert!((forward.val + 0.5 * bias).abs() <= bias * 1e-14);
+        let unshifted = m.sofr_futures_rate(0., span).unwrap();
+        assert!((unshifted.val - 0.5 * bias).abs() <= bias * 1e-14);
+        for cap in [true, false] {
+            let exact = fitted
+                .price_compounded_caplet(0., span, c(0.), c(1.), cap)
+                .unwrap();
+            let fourier = m
+                .price_compounded_caplet_fourier_fitted(&curve, 0., span, c(0.), c(1.), cap)
+                .unwrap();
+            for pv in [exact, fourier] {
+                assert!((pv.val - unit * sigma).abs() <= unit * sigma * 1e-14);
+                assert!((pv.d[0] - unit).abs() < 2e-15);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_next_meeting_does_not_change_gaussian_vega_or_futures_convexity() {
+    type D = Dual<1>;
+    let c = D::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let unit = (1. / (3. * std::f64::consts::TAU)).sqrt();
+    for sigma in [0., 1e-16, 1e-12] {
+        let s = D::variable(sigma, 0);
+        for meeting in [
+            MeetingJump::new(1.25, vec![(c(0.5), c(0.)), (c(0.5), c(0.0025))]).unwrap(),
+            MeetingJump::deterministic(0.5, c(0.0025)).unwrap(),
+        ] {
+            let model = SpikeHikeModel::new(c(0.), s, c(0.), vec![meeting], vec![], None).unwrap();
+            let fit = model.fitted(&curve);
+            for price in [
+                fit.price_compounded_caplet(0., 1., c(0.), c(1.), true)
+                    .unwrap(),
+                model
+                    .price_compounded_caplet_fourier_fitted(&curve, 0., 1., c(0.), c(1.), false)
+                    .unwrap(),
+            ] {
+                assert!((price.d[0] - unit).abs() < 2e-15, "{price:?}");
+                assert!((price.val - unit * sigma).abs() <= sigma * 2e-15);
+            }
+            for b in [
+                fit.sofr_futures_rate(0., 1.).unwrap(),
+                fit.sofr_futures_convexity(0., 1.).unwrap(),
+            ] {
+                assert!((b.val - sigma * sigma / 3.).abs() <= sigma * sigma * 1e-14);
+                assert!((b.d[0] - 2. * sigma / 3.).abs() <= sigma * 1e-14);
+            }
+        }
+    }
+}
+
+#[test]
+fn deterministic_fitted_carry_survives_rounded_discount_levels_and_gross_strikes() {
+    let model = SpikeHikeModel::hull_white(0., 0., 0.).unwrap();
+    let n = 1e18;
+    for rate in [-1e-18, 1e-18] {
+        let curve = FlatForwardCurve::new(Date::EPOCH, rate);
+        let fit = model.fitted(&curve);
+        let strike = rate * 0.25;
+        let query = SpikeHikeMcQuery {
+            t0: 0.,
+            t1: 1.,
+            strikes: vec![strike],
+            notional: n,
+            cf_u_values: vec![],
+        };
+        let mc = simulate_spike_hike_mc_fitted(
+            &model,
+            &curve,
+            &query,
+            &SpikeHikeMcConfig {
+                num_paths: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for r in [
+            fit.integrated_drift_phi(1.).unwrap(),
+            fit.compounded_forward(0., 1.).unwrap(),
+            fit.sofr_futures_rate(0., 1.).unwrap(),
+            mc.sofr_futures_rate.mean,
+        ] {
+            assert!((r / rate - 1.).abs() < 1e-14, "{r}");
+        }
+        let cap = fit
+            .price_compounded_caplet(0., 1., strike, n, true)
+            .unwrap();
+        let floor = fit
+            .price_compounded_caplet(0., 1., strike, n, false)
+            .unwrap();
+        assert!(((cap - floor) - n * (rate - strike)).abs() < 1e-14);
+        assert_eq!(mc.caplet_prices[0].mean, cap);
+        assert_eq!(mc.floorlet_prices[0].mean, floor);
+    }
+}
+
+#[test]
+fn zero_width_meeting_atoms_keep_the_intrinsic_branch_at_a_strike_tie() {
+    let c = Dual::<2>::from_value;
+    let k = Dual::variable(0., 0);
+    let price = |meetings, cap| {
+        SpikeHikeModel::new(c(0.), Dual::variable(0., 1), c(0.), meetings, vec![], None)
+            .unwrap()
+            .price_compounded_caplet(0., 1., k, c(1.), cap)
+            .unwrap()
+            .d
+    };
+    for cap in [true, false] {
+        let sign = if cap { -1. } else { 1. };
+        // The fixed-ATM pure Gaussian convention keeps strike risk at zero.
+        assert_eq!(price(vec![], cap)[0], 0.);
+        let fixed = MeetingJump::deterministic(0.5, c(0.)).unwrap();
+        assert_eq!(price(vec![fixed], cap)[0], sign);
+        let binary = MeetingJump::new(0.5, vec![(c(0.5), c(0.)), (c(0.5), c(0.005))]).unwrap();
+        let other = if cap { (-0.0025_f64).exp() } else { 0. };
+        let [strike, vega] = price(vec![binary], cap);
+        assert!((strike - sign * 0.5 * (1. + other)).abs() < 1e-14);
+        // Only the zero-jump atom contributes right vega at zero diffusion.
+        let expected = 0.5 / (3. * std::f64::consts::TAU).sqrt();
+        assert!((vega - expected).abs() < 1e-14, "{vega} vs {expected}");
+    }
+}
+
+#[test]
+fn small_symmetric_meeting_retains_the_two_atoms_and_second_moment() {
+    let c = Dual::<1>::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    for size in [1e-14, 0.0025] {
+        let shift = Dual::variable(size, 0);
+        let outcomes = vec![(c(0.5), -shift), (c(0.5), shift)];
+        for (meetings, spikes) in [
+            (
+                vec![MeetingJump::new(0.5, outcomes.clone()).unwrap()],
+                vec![],
+            ),
+            (
+                vec![],
+                vec![ScheduledSpike::discrete(0.5, 0.5, outcomes).unwrap()],
+            ),
+        ] {
+            let model = SpikeHikeModel::new(c(0.), c(0.), c(0.), meetings, spikes, None).unwrap();
+            let fit = model.fitted(&curve);
+            // Equal masses at ±u. Fitting the unit discount adds log(cosh u).
+            let u = 0.5 * size;
+            for cap in [true, false] {
+                let pv = fit
+                    .price_compounded_caplet(0., 1., c(0.), c(1.), cap)
+                    .unwrap();
+                assert!((pv.val / (0.5 * u.tanh()) - 1.).abs() < 1e-10, "{pv:?}");
+                assert!((pv.d[0] - 0.25 / u.cosh().powi(2)).abs() < 1e-11);
+            }
+            let f = fit.sofr_futures_rate(0., 1.).unwrap();
+            assert!((f.val / u.sinh().powi(2) - 1.).abs() < 1e-9, "{f:?}");
+            assert!((f.d[0] / (u.sinh() * u.cosh()) - 1.).abs() < 1e-9);
+            let sloped = FlatForwardCurve::new(Date::EPOCH, c(0.02));
+            let bias = model
+                .sofr_futures_convexity_fitted(&sloped, 0., 1.)
+                .unwrap();
+            assert!((bias.val / (0.02_f64.exp() * u.sinh().powi(2)) - 1.).abs() < 1e-9);
+        }
+    }
+}
+
+#[test]
+fn gaussian_spike_adds_variance_even_when_the_ou_width_is_zero() {
+    let c = Dual::<1>::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let sigma = 1e-16;
+    let spike = ScheduledSpike::gaussian(0.5, 0.5, c(0.01), Dual::variable(sigma, 0)).unwrap();
+    let model = SpikeHikeModel::new(c(0.), c(0.), c(0.), vec![], vec![spike], None).unwrap();
+    let fit = model.fitted(&curve);
+    let price = fit
+        .price_compounded_caplet(0., 1., c(0.), c(1.), true)
+        .unwrap();
+    let unit = 0.5 / std::f64::consts::TAU.sqrt();
+    assert!((price.val / sigma - unit).abs() < 2e-15);
+    assert!((price.d[0] - unit).abs() < 2e-15);
+    let bias = fit.sofr_futures_convexity(0., 1.).unwrap();
+    assert!((bias.val / (sigma * sigma) - 0.25).abs() < 1e-14);
+    assert!((bias.d[0] / sigma - 0.5).abs() < 1e-14);
+}
+
+#[test]
+fn annualized_growth_and_futures_survive_overflowing_gross_factors() {
+    // At kappa = zero the one-year OU integral has variance sigma²/3.
+    // The correction exp(variance) overflows while the rate remains finite.
+    let sigma = 55_f64;
+    let m = SpikeHikeModel::hull_white(0., sigma, 0.).unwrap();
+    let expected = (sigma * sigma / 6.).exp_m1();
+    for x in [
+        m.sofr_futures_rate(0., 1.).unwrap(),
+        m.sofr_futures_convexity(0., 1.).unwrap(),
+    ] {
+        assert!((x / expected - 1.).abs() < 2e-13);
+    }
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.71);
+    let z = SpikeHikeModel::hull_white(0., 0., 0.).unwrap();
+    let fit = z.fitted(&curve);
+    let rate = (710_f64 - 1000_f64.ln()).exp();
+    for x in [
+        fit.compounded_forward(0., 1000.).unwrap(),
+        fit.sofr_futures_rate(0., 1000.).unwrap(),
+    ] {
+        assert!((x / rate - 1.).abs() < 2e-13);
+    }
+    assert_eq!(fit.sofr_futures_convexity(0., 1000.).unwrap(), 0.);
+}
+
+#[test]
+fn successful_sigma_fits_only_record_the_final_curve_risk() {
+    use ql_ad::TapeVar;
+    let m = SpikeHikeModel::hull_white(0.1, 0.01, 0.).unwrap();
+    let market = FlatForwardCurve::new(Date::EPOCH, 0.02);
+    let premiums = [0.018, 0.024].map(|k| {
+        m.price_compounded_caplet_fitted(&market, 0.25, 1., k, 1., true)
+            .unwrap()
+    });
+    let fit = |start| {
+        let scope = TapeScope::guard();
+        let r = TapeScope::with_active(|t| t.input(0.02));
+        let c = TapeVar::from_f64;
+        let model = SpikeHikeModel::hull_white(c(0.1), c(start), c(0.)).unwrap();
+        let curve = FlatForwardCurve::new(Date::EPOCH, r);
+        let quotes = [0, 1].map(|i| CapletCalibrationQuote {
+            t0: 0.25,
+            t1: 1.,
+            strike: c([0.018, 0.024][i]),
+            notional: c(1.),
+            is_cap: true,
+            market_price: c(premiums[i]),
+            weight: 1.,
+        });
+        let result =
+            calibrate_sigma_to_caplets(&model, &curve, &quotes, &Default::default()).unwrap();
+        let tape = scope.stop().unwrap();
+        let delta = tape.gradient_from(result.sigma).gradient(r);
+        assert!((result.sigma.val() - 0.01).abs() < 1e-12);
+        (result.iterations, tape.len(), delta)
+    };
+    let (a, na, da) = fit(0.01);
+    let (b, nb, db) = fit(0.02);
+    assert!(a < b);
+    assert_eq!(na, nb);
+    assert!(da.abs() > 1. && (da - db).abs() < 1e-9);
+}
+
+#[test]
+fn sigma_fit_preserves_price_ift_under_extreme_common_weight_scaling() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let model = SpikeHikeModel::hull_white(c(0.), c(0.03), c(0.)).unwrap();
+    let sigma = 0.01;
+    let scale = 1. / 3_f64.sqrt();
+    let atm = ql_math::erf(sigma * scale / (2. * std::f64::consts::SQRT_2));
+    let vega = scale * (0.5 * sigma * scale).norm_pdf();
+    let noise = 1e-5;
+    let quote = |market_price, weight| CapletCalibrationQuote {
+        t0: 0.,
+        t1: 1.,
+        strike: c(0.),
+        notional: c(1.),
+        is_cap: true,
+        market_price,
+        weight,
+    };
+    let fit = |quotes: &[CapletCalibrationQuote<D>]| {
+        calibrate_sigma_to_caplets(&model, &curve, quotes, &SigmaCalibrationConfig::default())
+    };
+    for w in [1., 1e-190, 1e170] {
+        let q = [
+            quote(D::variable(atm + noise, 0), w),
+            quote(c(atm - noise), w),
+        ];
+        let r = fit(&q).unwrap();
+        let delta = 0.5 / vega;
+        assert!((r.sigma.val - sigma).abs() < 2e-12);
+        assert!((r.sigma.d1[0] - delta).abs() < 2e-10);
+        assert!((r.sigma.d2[0][0] - sigma * scale * scale * 0.25 * delta * delta).abs() < 2e-10);
+        assert!((r.residuals[0].val / w + noise).abs() < 1e-12);
+        assert!((r.rmse.val - noise).abs() < 1e-12);
+    }
+    assert!(matches!(
+        fit(&[quote(c(-atm), 1.), quote(c(3. * atm), 1.)]),
+        Err(SpikeHikeError::CalibrationFailed(_))
+    ));
+}
+
+#[test]
+fn ho_lee_caplet_fit_recovers_the_inverse_price_third_derivative() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let model = SpikeHikeModel::hull_white(c(0.), c(0.03), c(0.)).unwrap();
+    // One year, zero curve, ATM. P(σ) = 2Φ(σ / (2√3)) − 1.
+    let sigma = 0.01;
+    let scale = 1. / 3_f64.sqrt();
+    let price = ql_math::erf(sigma * scale / (2. * std::f64::consts::SQRT_2));
+    let vega = scale * (0.5 * sigma * scale).norm_pdf();
+    let quote = |market_price| CapletCalibrationQuote {
+        t0: 0.,
+        t1: 1.,
+        strike: c(0.),
+        notional: c(1.),
+        is_cap: true,
+        market_price,
+        weight: 1.,
+    };
+    for n in 1..=2 {
+        let noise = if n == 1 { 0. } else { 1e-5 };
+        let quotes = [
+            quote(J::variable(Dual2::variable(price + noise, 0))),
+            quote(c(price - noise)),
+        ];
+        let r =
+            calibrate_sigma_to_caplets(&model, &curve, &quotes[..n], &Default::default()).unwrap();
+        if n == 1 {
+            assert!(r.iterations > 1 && r.iterations <= SigmaCalibrationConfig::default().max_iter);
+        }
+        let delta = 1. / (vega * n as f64);
+        let expected = (1. / 12. + sigma * sigma / 72.) * delta.powi(3);
+        assert!((r.sigma.val() - sigma).abs() < 1e-12);
+        assert!(
+            (r.sigma.dv.d2[0][0] - expected).abs() < 2e-9,
+            "{:?} vs {expected}",
+            r.sigma
+        );
+    }
+}
+
+#[test]
+fn cirpp_zero_diffusion_matches_the_curve_for_small_carry_and_remote_discounts() {
+    use ql_rates::rfr::{CirppSofrFuturesSpec, price_cirpp_sofr_futures};
+    type J = Dual2<2>;
+    for carry in [1e-18_f64, -1e-18, 1.1] {
+        let curve = FlatForwardCurve::new(ref_date(), J::new(carry, 0));
+        for sigma in [J::zero(), J::new(0., 1)] {
+            let v = price_cirpp_sofr_futures(
+                &CirppSofrFuturesSpec {
+                    start_time: 30.,
+                    end_time: 30.25,
+                    x0: J::from_value(0.02),
+                    b_drift: J::from_value(0.005),
+                    beta_mean_reversion: J::from_value(0.25),
+                    sigma,
+                },
+                &curve,
+            );
+            let gross = (carry * 0.25).exp();
+            assert!((v.futures_rate_1m_arithmetic.val - carry).abs() < 2e-13 * carry.abs());
+            assert!(
+                (v.futures_rate_3m_compounded.val - (carry * 0.25).exp_m1() * 4.).abs()
+                    < 2e-13 * carry.abs()
+            );
+            assert_eq!(v.ois_forward_rate.val, v.futures_rate_3m_compounded.val);
+            assert_eq!(v.convexity_adjustment_1m.val, 0.);
+            assert_eq!(v.convexity_adjustment_3m.val, 0.);
+            if sigma.has_nonzero_derivative_lanes() {
+                assert_eq!(v.futures_rate_3m_compounded.d1[1], 0.);
+                assert!(v.futures_rate_3m_compounded.d2[1][1] > 0.);
+            }
+            assert!((v.futures_rate_3m_compounded.d1[0] - gross).abs() < 2e-12);
+            assert!((v.futures_rate_3m_compounded.d2[0][0] - 0.25 * gross).abs() < 2e-11);
+        }
+    }
+}
+
+#[test]
+fn cirpp_convexity_and_its_vega_have_the_small_diffusion_limits() {
+    use ql_rates::rfr::{CirppSofrFuturesSpec, price_cirpp_sofr_futures};
+    type J = Dual2<1>;
+    let curve = FlatForwardCurve::new(ref_date(), J::zero());
+    // At stationary mean m=.02, put B(u)=(1-exp(-.25*u+))/.25.
+    // X=B(T-u), Y=B(S-u). Integrate m*(X²-Y²)/2 and m*X*(X-Y)
+    // over [0,T] and divide by T-S to obtain the sigma² coefficients.
+    for (s, arithmetic, compounded) in [
+        (0., 0.00019884629671390927, 0.00039769259342781853),
+        (0.5, 0.003_379_669_329_475_111, 0.004617841051533463),
+        (30., 0.159_828_476_406_397_7, 0.16472591577158473),
+    ] {
+        for sigma in [1e-14, 1e-8] {
+            let v = price_cirpp_sofr_futures(
+                &CirppSofrFuturesSpec {
+                    start_time: s,
+                    end_time: s + 0.25,
+                    x0: J::from_value(0.02),
+                    b_drift: J::from_value(0.005),
+                    beta_mean_reversion: J::from_value(0.25),
+                    sigma: J::new(sigma, 0),
+                },
+                &curve,
+            );
+            for (bias, c) in [
+                (v.convexity_adjustment_1m, arithmetic),
+                (v.convexity_adjustment_3m, compounded),
+            ] {
+                assert!((bias.val / (sigma * sigma) - c).abs() < 5e-13 * c);
+                assert!((bias.d1[0] / sigma - 2. * c).abs() < 1e-12 * c);
+                assert!((bias.d2[0][0] - 2. * c).abs() < 1e-12 * c);
+            }
+        }
+    }
 }

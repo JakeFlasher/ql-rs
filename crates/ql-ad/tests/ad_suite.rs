@@ -217,7 +217,13 @@ fn elementary_tail_jets_remain_finite_after_primal_saturation() {
         assert!((d.d1[0] - slope).abs() <= 5e-15 * slope + f64::from_bits(1));
         assert_eq!(d.d1, Dual::<1>::variable(value, 0).tanh().d);
         assert_eq!(g, d.d1);
-        assert_eq!(d.d2[0][0], -2. * d.val * d.d1[0]);
+        if value == 360. {
+            // Round -2 tanh(x) sech²(x) independently. At 360 the exact
+            // curvature rounds to an odd multiple of the smallest subnormal.
+            assert_eq!(d.d2[0][0], -f64::from_bits(329_062_474_921));
+        } else {
+            assert_eq!(d.d2[0][0], -2. * d.val * d.d1[0]);
+        }
         assert_eq!(h, d.d2);
     }
     for value in [1e200, -f64::MAX, f64::MAX] {
@@ -356,6 +362,223 @@ fn tape_checkpoint_mark_and_rewind() {
     tape.propagate_mark_to_start(&mut mark_adjoints);
     let expected = -(1.0 + 2.0 + 3.0 + 4.0) * 10.0 * (-0.05_f64).exp();
     assert!((mark_adjoints[r.idx as usize] - expected).abs() < 1e-12);
+}
+
+#[test]
+fn scalar_checkpoint_masks_inactive_partials_like_a_full_sweep() {
+    for seed in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        let mut tape = ArenaTape::new();
+        let x = tape.input(2.);
+        let y = tape.input(3.);
+        let left = tape.record_binary(x, y, 0., 0., 1.);
+        let right = tape.record_binary(y, x, 0., 1., 0.);
+        tape.set_mark();
+        let both = tape.record_binary(left, right, 0., seed, seed);
+        let output = tape.record_binary(x, both, 0., 3., 1.);
+        let full = tape.gradient_from(output);
+        let mut split = vec![0.; tape.len()];
+        split[output.idx as usize] = 1.;
+        tape.propagate_to_mark(&mut split);
+        tape.propagate_mark_to_start(&mut split);
+        assert_eq!(full.gradient(x), 3.);
+        assert_eq!(split[x.idx as usize], full.gradient(x));
+        if seed.is_nan() {
+            assert!(split[y.idx as usize].is_nan());
+        } else {
+            assert_eq!(split[y.idx as usize], seed);
+        }
+    }
+}
+
+#[test]
+fn unused_jet_does_not_change_the_requested_output_or_its_rounding() {
+    let measure = |at| {
+        let guard = TapeScope::guard_with_hessian();
+        let x = TapeScope::with_active(|tx| tx.input(0.5));
+        let extra = || sum_products(&[(ScaledJetCoeff::from_f64(0.7), [x, x])]);
+        if at == 1 {
+            let _ = extra();
+        }
+        let mut y = x;
+        for _ in 0..50 {
+            y = y * 0.99999997 + 1e-8;
+        }
+        if at == 2 {
+            let _ = extra();
+        }
+        let out = y * y;
+        if at == 3 {
+            let _ = extra();
+        }
+        let mut tape = guard.stop().unwrap();
+        let g = tape.gradient_from(out).gradient(x);
+        let (_, v, h) = tape.value_grad_and_hessian(&out, &[x]);
+        let mut bars = vec![0.; tape.len()];
+        bars[out.idx as usize] = 1.;
+        tape.propagate_range(&mut bars, tape.len(), 0);
+        assert_eq!(g, v[0]);
+        assert_eq!(g, bars[x.idx as usize]);
+        tape.clear();
+        (g, h[0][0])
+    };
+    let plain = measure(0);
+    for insertion in 1..=3 {
+        assert_eq!(measure(insertion), plain);
+    }
+}
+
+#[test]
+fn only_a_live_scaled_product_requests_exact_contraction() {
+    // Ordinary tape edges preserve the recorded binary64 reduction order.
+    // The local jet explicitly requests wide contraction through its parents.
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|tx| tx.input(0.5));
+    let z = x * x;
+    let plain = (z * 1e16 + z) - z * 1e16;
+    let tagged = sum_products(&[(ScaledJetCoeff::from_f64(1.), [plain])]);
+    let mut tape = guard.stop().unwrap();
+    for (out, expected) in [(plain, 0.), (tagged, 1.)] {
+        assert_eq!(tape.gradient_from(out).gradient(x), expected);
+        let (_, v, h) = tape.value_grad_and_hessian(&out, &[x]);
+        assert_eq!((v[0], h[0][0]), (expected, 2. * expected));
+        let mut bars = vec![0.; tape.len()];
+        bars[out.idx as usize] = 1.;
+        tape.propagate_range(&mut bars, tape.len(), 0);
+        assert_eq!(bars[x.idx as usize], expected);
+    }
+    tape.clear();
+}
+
+#[test]
+fn generic_tape_propagates_dual_weights_with_zero_primal() {
+    fn propagate<T: Real>(weight: T) -> T {
+        let mut tape = ArenaTape::new();
+        let x = tape.input(T::one());
+        let y = tape.record_unary(x, T::one(), T::from_f64(3.));
+        tape.set_mark();
+        let out = tape.record_unary(y, T::zero(), weight);
+        let mut adjoints = vec![T::zero(); tape.len()];
+        adjoints[out.idx as usize] = T::one();
+        tape.propagate_to_mark(&mut adjoints);
+        tape.propagate_mark_to_start(&mut adjoints);
+        adjoints[0]
+    }
+    assert_eq!(propagate(Dual::<1>::variable(0., 0)).d, [3.]);
+    assert_eq!(propagate(Jet1::<f64>::variable(0.)).dv, 3.);
+    let slope = Dual2::<1>::variable(0., 0);
+    assert_eq!(propagate(slope).d1, [3.]);
+    assert_eq!(propagate(slope * slope).d2, [[6.]]);
+    let (_, gradient) = TapeScope::value_and_gradient(&[0.], |v| propagate(v[0]));
+    assert_eq!(gradient, [3.]);
+}
+
+#[test]
+fn repeated_parents_do_not_erase_an_existing_adjoint() {
+    let guard = TapeScope::guard_with_hessian();
+    let (x, y) = TapeScope::with_active(|t| (t.input(0.1), t.input(0.1)));
+    let same = x;
+    let out = x + (x - same) * 1e17;
+    let different = x - y;
+    let tape = guard.stop().unwrap();
+    assert_eq!(tape.gradient_from(different).gradient(y), -1.);
+    assert_eq!(tape.gradient_from(out).gradient(x), 1.);
+    assert_eq!(
+        tape.value_grad_and_hessian(&out, &[x]),
+        (0.1, vec![1.], vec![vec![0.]])
+    );
+
+    let mut t = ArenaTape::new();
+    t.enable_hessian();
+    let x = t.input(0.1);
+    // d²/dx² of f(x,x) still includes both mixed partials.
+    let z = t.record_binary_with_hessian(x, x, 0., 1e17, -1e17, [3., 2., -3.]);
+    let out = t.add(x, z);
+    assert_eq!(
+        t.value_grad_and_hessian(&out, &[x]),
+        (0.1, vec![1.], vec![vec![4.]])
+    );
+    let z = t.record_binary_with_hessian(x, x, 0., 0., 0., [1e17, 0., -1e17]);
+    let square = t.mul(x, x);
+    let out = t.add(square, z);
+    assert_eq!(t.value_grad_and_hessian(&out, &[x]).2, [vec![2.]]);
+}
+
+#[test]
+fn repeated_parent_combines_near_opposites_and_both_cross_partials() {
+    let mut t = ArenaTape::new();
+    t.enable_hessian();
+    let x = t.input(0.);
+    let y = t.input(0.);
+    let z = t.record_binary(x, x, 0., 1e17 + 16., -1e17);
+    let out = t.add(x, z);
+    assert_eq!(t.gradient_from(out).gradient(x), 17.);
+    assert_eq!(t.value_grad_and_hessian(&out, &[x]).1, [17.]);
+
+    // d²/dx² of f(x,x) is ll + 2lr + rr. Large opposite pieces
+    // must cancel before either touches the curvature of x².
+    for (partials, expected) in [
+        ([2e17, -1e17, 0.], 2.),
+        ([0., -1e17, 2e17], 2.),
+        ([2e17 + 32., -1e17, 0.], 34.),
+        ([f64::MAX, -f64::MAX, f64::MAX], 2.),
+    ] {
+        let z = t.record_binary_with_hessian(x, x, 0., 0., 0., partials);
+        let square = t.mul(x, x);
+        let out = t.add(square, z);
+        assert_eq!(t.value_grad_and_hessian(&out, &[x]).2, [vec![expected]]);
+    }
+    // A genuinely out-of-range local sum can become representable downstream.
+    let m = f64::MAX;
+    let z = t.record_binary_with_hessian(x, x, 0., m, m, [m, m, m]);
+    let out = t.record_unary(z, 0., 0.125);
+    let (_, g, h) = t.value_grad_and_hessian(&out, &[x]);
+    assert_eq!(g, [m * 0.25]);
+    assert_eq!(h, [vec![m * 0.5]]);
+    let z = t.record_binary_with_hessian(x, y, 0., 1e17 + 16., -1e17, [2e17, -1e17, 0.]);
+    let (_, g, h) = t.value_grad_and_hessian(&z, &[x, y]);
+    assert_eq!(g, [1e17 + 16., -1e17]);
+    assert_eq!(h, [vec![2e17, -1e17], vec![-1e17, 0.]]);
+    t.clear();
+}
+
+#[test]
+fn repeated_parents_preserve_partial_cancellation_in_each_lane() {
+    let mut t = ArenaTape::<F64x8>::new();
+    let x = t.input_splat(1.);
+    let one = F64x8::splat(1.);
+    let a = F64x8::from_array([1e17 + 16., -1e17 - 16., 1e17, 0., 3., 1., -1., 1e17 + 32.]);
+    let b = F64x8::from_array([-1e17, 1e17, -1e17, 1., 2., -3., 1., -1e17]);
+    let z = t.record_binary(x.0, x.0, F64x8::splat(0.), a, b);
+    let out = t.record_binary(x.0, z, one, one, one);
+    assert_eq!(t.gradient_from(out).gradient(x), one + (a + b));
+
+    let mut t = ArenaTape::new();
+    let c = Dual2::<1>::from_value;
+    let x = t.input(c(1.));
+    let risk = Dual2::variable(0., 0);
+    let basis = c(1.) + risk + risk * risk;
+    let z = t.record_binary(x, x, c(0.), basis * (1e17 + 16.), basis * (-1e17));
+    let out = t.record_binary(x, z, x.val, basis, c(1.));
+    let mut adjoints = vec![c(0.); t.len()];
+    adjoints[out.idx as usize] = c(1.);
+    t.propagate_range(&mut adjoints, t.len(), 0);
+    assert_eq!(adjoints[x.idx as usize].into_parts(), (17., [17.], [[34.]]));
+}
+
+#[test]
+fn opposite_primal_weights_keep_the_uncancelled_forward_lanes() {
+    let mut tape = ArenaTape::new();
+    let c = Dual2::<1>::from_value;
+    let x = tape.input(c(1.));
+    let seed = Dual2::variable(0., 0);
+    let z = tape.record_binary(x, x, c(0.), seed + 1e17, seed * seed - 1e17);
+    tape.set_mark();
+    let out = tape.record_binary(x, z, x.val, c(1.), c(1.));
+    let mut adjoints = vec![c(0.); tape.len()];
+    adjoints[out.idx as usize] = c(1.);
+    tape.propagate_to_mark(&mut adjoints);
+    tape.propagate_mark_to_start(&mut adjoints);
+    assert_eq!(adjoints[x.idx as usize].into_parts(), (1., [1.], [[2.]]));
 }
 
 #[test]
@@ -536,6 +759,24 @@ fn stable_elementary_functions_and_lane_capabilities() {
 }
 
 #[test]
+fn relative_change_has_no_mixed_scale_exposure_at_par() {
+    // d/dy [(x*y - x)/x] = 1 for every nonzero x. At y=1 the
+    // numerator is zero, but its cross term cancels the quotient term.
+    for level in [(-0.3_f64).exp(), 0.1, 0.3, 1e-40, 1e40] {
+        let guard = TapeScope::guard_with_hessian();
+        let (x, y) = TapeScope::with_active(|t| (t.input(level), t.input(1.)));
+        let relative = (x * y - x) / x;
+        let (_, g, h) = guard
+            .stop()
+            .unwrap()
+            .value_grad_and_hessian(&relative, &[x, y]);
+        assert_eq!(g[0], 0.);
+        assert!((g[1] - 1.).abs() <= 2. * f64::EPSILON);
+        assert_eq!(h, [[0.; 2]; 2], "{level:e}");
+    }
+}
+
+#[test]
 fn quotient_extreme_scales_preserve_cancellation_and_independent_lanes() {
     let mut residual = 0.0_f64;
     for x in [1e200, 1e-200, 1e-310, f64::from_bits(1)] {
@@ -610,7 +851,51 @@ fn quotient_extreme_scales_preserve_cancellation_and_independent_lanes() {
 }
 
 #[test]
-fn quotient_safe_box_retains_legacy_bits_and_nonfinite_semantics() {
+fn division_by_the_same_variable_has_exact_zero_risk() {
+    for v in [
+        0.95,
+        0.1,
+        1e-40,
+        -1e-85,
+        1e-200,
+        f64::MAX,
+        f64::from_bits(1),
+    ] {
+        let a = Dual2 {
+            val: v,
+            d1: [1., -0.5],
+            d2: [[0., 0.2], [0.2, 1.]],
+        };
+        let b = a;
+        let q = a / b;
+        assert_eq!(q.val, 1.);
+        assert_eq!(q.d1, [0.; 2]);
+        assert_eq!(q.d2, [[0.; 2]; 2]);
+        let g = TapeScope::guard_with_hessian();
+        let x = TapeScope::with_active(|t| t.input(v));
+        let y = x;
+        let explicit = TapeScope::with_active(|t| t.div(x, y));
+        let out = x / y;
+        let mut tape = g.stop().unwrap();
+        for value in [explicit, out] {
+            assert_eq!(tape.gradient_from(value).gradient(x), 0.);
+            assert_eq!(
+                tape.value_grad_and_hessian(&value, &[x]),
+                (1., vec![0.], vec![vec![0.]])
+            );
+        }
+        tape.clear();
+    }
+    // Equal marks on independent inputs still carry both sensitivities.
+    let guard = TapeScope::guard();
+    let (a, b) = TapeScope::with_active(|t| (t.input(2.), t.input(2.)));
+    let grad = TapeScope::gradient_from(a / b);
+    assert_eq!((grad.gradient(a), grad.gradient(b)), (0.5, -0.5));
+    drop(guard);
+}
+
+#[test]
+fn quotient_safe_box_retains_legacy_derivative_bits_and_nonfinite_semantics() {
     for b in [1e-90, 0.3, 1.0, 7.0, 1e90] {
         let a = Dual2 {
             val: 1.3,
@@ -635,7 +920,7 @@ fn quotient_safe_box_retains_legacy_bits_and_nonfinite_semantics() {
         };
         let expected = a * reciprocal;
         let got = a / b;
-        assert_eq!(got.val.to_bits(), expected.val.to_bits());
+        assert_eq!(got.val.to_bits(), (a.val / b.val).to_bits());
         assert_eq!(got.d1.map(f64::to_bits), expected.d1.map(f64::to_bits));
         assert_eq!(
             got.d2.map(|r| r.map(f64::to_bits)),
@@ -650,7 +935,7 @@ fn quotient_safe_box_retains_legacy_bits_and_nonfinite_semantics() {
             d: b.d1,
         };
         let q = a1 / b1;
-        assert_eq!(q.val.to_bits(), (a.val * inv).to_bits());
+        assert_eq!(q.val.to_bits(), (a.val / b.val).to_bits());
         for i in 0..2 {
             assert_eq!(
                 q.d[i].to_bits(),
@@ -739,7 +1024,113 @@ fn quotient_ieee_box_boundaries_and_scaled_rescue() {
 }
 
 #[test]
+fn quotient_hessian_keeps_precision_when_the_reciprocal_cube_is_subnormal() {
+    for v in [1.23456789e104, 1.23456789e107, -1.23456789e107] {
+        let x = Dual2::<2>::variable(v, 0);
+        let y = Dual2::variable(v, 1);
+        let amount = 0.016 * v;
+        // A x/(x+y) at x=y=v has Hxx=−A/(4v²), Hyy=−Hxx, Hxy=0.
+        for q in [(x * amount) / (x + y), (x / (x + y)) * amount] {
+            let h = 0.004 / v;
+            assert!((q.d2[0][0] / h + 1.).abs() < 1e-14);
+            assert!((q.d2[1][1] / h - 1.).abs() < 1e-14);
+            assert!((q.d2[0][1] / h).abs() < 1e-14);
+            assert_eq!(q.d2[0][1], q.d2[1][0]);
+        }
+    }
+}
+
+#[test]
+fn quotient_mixed_curvature_can_survive_an_underflowed_gradient() {
+    let b = Dual2 {
+        val: 1.23456789e107,
+        d1: [1e-160, 1e300],
+        d2: [[0.; 2]; 2],
+    };
+    let q = 1. / b;
+    let expected = 2. * (b.d1[0] / b.val) * (b.d1[1] / b.val) / b.val;
+    assert_eq!(q.d1[0], 0.);
+    assert!((q.d2[0][1] / expected - 1.).abs() < 1e-14);
+    assert_eq!(q.d2[0][1], q.d2[1][0]);
+}
+
+#[test]
+fn quotient_mixed_curvature_survives_cancelling_large_terms_in_both_orders() {
+    let p = |n| 2_f64.powi(n);
+    for k in [100, 400] {
+        let a = Dual2 {
+            val: 0.,
+            d1: [p(200), p(-1000)],
+            d2: [[0., p(200 + k)], [p(200 + k), 0.]],
+        };
+        let b = Dual2 {
+            val: p(-k),
+            d1: [1., 1.],
+            d2: [[0.; 2]; 2],
+        };
+        // a_xy/b cancels a_x/b², leaving only −a_y/b².
+        let q = a / b;
+        assert_eq!(q.d2[0][1], -p(-1000 + 2 * k));
+        assert_eq!(q.d2[1][0], q.d2[0][1]);
+    }
+}
+
+#[test]
+fn quotient_extreme_proportional_moves_retain_the_residual() {
+    let a = 1e100_f64;
+    for b in [3e99, -3e99] {
+        for da in [a, a.next_down(), a.next_up()] {
+            // (a + da t) / (b + b t) has derivative (da−a)/b at zero.
+            let first = Dual { val: a, d: [da] } / Dual { val: b, d: [b] };
+            let jet = |val, slope| Dual2 {
+                val,
+                d1: [slope],
+                d2: [[0.]],
+            };
+            let second = jet(a, da) / jet(b, b);
+            let expected = (da - a) / b;
+            for value in [first.d[0], second.d1[0], -0.5 * second.d2[0][0]] {
+                assert!((value - expected).abs() <= 2e-15 * expected.abs());
+            }
+        }
+    }
+}
+
+#[test]
+fn quotient_underflowed_value_keeps_denominator_risk() {
+    let first = 1e-300
+        / Dual {
+            val: 1e100,
+            d: [1e300],
+        };
+    let second = 1e-300
+        / Dual2 {
+            val: 1e100,
+            d1: [1e300],
+            d2: [[0.]],
+        };
+    assert_eq!((first.val, second.val), (0., 0.));
+    for derivative in [first.d[0], second.d1[0]] {
+        assert!((derivative / -1e-200 - 1.).abs() < 1e-14);
+    }
+    assert!((second.d2[0][0] - 2.).abs() < 1e-14);
+}
+
+#[test]
 fn quotient_subnormal_intermediate_keeps_full_precision_for_dual_jets() {
+    // dA * B and A * dB are subnormal before dividing by B².
+    let b = Dual {
+        val: 1e-120,
+        d: [0., 1e-200],
+    };
+    let q = Dual {
+        val: b.val,
+        d: [1e-200, 0.],
+    } / b;
+    for (got, expected) in q.d.into_iter().zip([1e-80, -1e-80]) {
+        assert!((got / expected - 1.).abs() < 1e-14);
+    }
+
     fn scaled_product(x: f64, y: f64, b: f64) -> f64 {
         let (mx, ex) = libm::frexp(x);
         let (my, ey) = libm::frexp(y);
@@ -800,6 +1191,381 @@ fn quotient_subnormal_intermediate_keeps_full_precision_for_dual_jets() {
         expected_dual2,
         ulps(dual2.d2[0][1], expected_dual2)
     );
+}
+
+#[test]
+fn implicit_system_recovers_unit_determinant_after_pivoting() {
+    // det(A) = n² - (n-1)(n+1) = 1. The rounded LU factors alone
+    // lose several decimal places of the inverse in both orientations.
+    let n = 1_000.0;
+    let system = IftSystemSensitivity::from_matrices(
+        &[n, n - 1.0, n + 1.0, n],
+        2,
+        2,
+        &[-1.0, 0.0, 0.0, -1.0],
+        2,
+    );
+    let inverse = system.jacobian_dtheta_dq();
+    let expected = [[n, 1.0 - n], [-1.0 - n, n]];
+    for (i, unit) in [[1.0, 0.0], [0.0, 1.0]].iter().enumerate() {
+        let jvp = system.jvp(unit);
+        let vjp = system.vjp(unit);
+        for j in 0..2 {
+            let tol = n * 2.0 * f64::EPSILON;
+            assert!((inverse[(i, j)] - expected[i][j]).abs() <= tol);
+            assert!((jvp[j] - expected[j][i]).abs() <= tol);
+            assert!((vjp[j] - expected[i][j]).abs() <= tol);
+        }
+    }
+
+    // Singular systems retain the minimum-norm SVD solution.
+    let singular = IftSystemSensitivity::from_matrices(&[1., 2., 2., 4.], 2, 2, &[-1., -2.], 1);
+    let v = singular.jvp(&[1.]);
+    assert!((v[0] - 0.2).abs() < 1e-14 && (v[1] - 0.4).abs() < 1e-14);
+}
+
+#[test]
+fn implicit_system_products_cancel_before_rounding_overflowing_terms() {
+    let s = 1e200;
+    let a = IftSystemSensitivity::from_matrices(&[1., 0., 0., 1.], 2, 2, &[s, s, s, s], 2);
+    assert_eq!(a.jvp(&[s, -s]), [0., 0.]);
+    assert_eq!(a.vjp(&[s, -s]), [0., 0.]);
+}
+
+#[test]
+fn implicit_products_can_fit_even_when_the_jacobian_does_not() {
+    let s = 1e-310;
+    let one = IftSystemSensitivity::from_matrices(&[s], 1, 1, &[1., s], 2);
+    assert_eq!(one.jvp(&[s, 0.]), [-1.]);
+    assert_eq!(one.jvp(&[0., 1.]), [-1.]);
+    assert_eq!(one.vjp(&[s]), [-1., -s]);
+
+    // Equal and opposite sensitivities cancel before division by s.
+    for scale in [s, 1e-120, 1e120, 1e308] {
+        let system = IftSystemSensitivity::from_matrices(
+            &[0., scale, scale, 0.],
+            2,
+            2,
+            &[1., 1., 1., 1.],
+            2,
+        );
+        assert_eq!(system.jvp(&[1., -1.]), [0., 0.]);
+        assert_eq!(system.vjp(&[1., -1.]), [0., 0.]);
+        assert_eq!(system.jvp(&[scale, 0.]), [-1., -1.]);
+        assert_eq!(system.vjp(&[scale, 0.]), [-1., -1.]);
+    }
+
+    // A small seed can underflow when multiplied by Jq or divided by
+    // Jtheta alone. The scale of the composed map here is always one.
+    for scale in [s, 1e-120, 1e120, 1e308] {
+        let system = IftSystemSensitivity::from_matrices(&[scale], 1, 1, &[scale], 1);
+        assert_eq!(system.jvp(&[1e-250]), [-1e-250]);
+        assert_eq!(system.vjp(&[1e-250]), [-1e-250]);
+    }
+
+    // Both the row and parameter scales can be smaller than the
+    // reciprocal range. A shared shift would erase the first component.
+    let m = IftSystemSensitivity::from_matrices(&[1., s, 1., -s], 2, 2, &[s, -s], 1);
+    assert_eq!(m.jvp(&[1e-250]), [0., -1e-250]);
+    assert_eq!(m.vjp(&[0., 1.]), [-1.]);
+    let a = [1., 0., 0., s];
+    let m = IftSystemSensitivity::from_matrices(&a, 2, 2, &a, 2);
+    assert_eq!(m.vjp(&[s, 1e308]), [-s, -1e308]);
+    let m = IftSystemSensitivity::from_matrices(
+        &[1., -1., -1., 0., 1., 0., 0., 0., 1.],
+        3,
+        3,
+        &[-1., 0., 0., 0., -1., 0., 0., 0., -1.],
+        3,
+    );
+    assert_eq!(m.jvp(&[s, 1e308, -1e308]), [s, 1e308, -1e308]);
+}
+
+#[test]
+fn implicit_system_combines_extreme_row_and_column_units_before_rounding() {
+    // J = diag(r) A diag(c). For a well-conditioned central matrix A,
+    // A⁻¹ = [[40,−4],[−8,40]] / 49.
+    for (r, c) in [
+        (1e50, 1e200),
+        (1e-50, 1e-200),
+        (1e250, 1e50),
+        (1e-200, 1e-100),
+    ] {
+        let rows = [r, 1. / r];
+        let cols = [c, 1. / c];
+        let j = [1.25 * r * c, 0.125 * r / c, 0.25 / r * c, 1.25 / r / c];
+        let system = IftSystemSensitivity::from_matrices(&j, 2, 2, &[-1., 0., 0., -1.], 2);
+        let matrix = system.jacobian_dtheta_dq();
+        let (forward, reverse) = (system.jvp(&rows), system.vjp(&cols));
+        for i in 0..2 {
+            for j in 0..2 {
+                let expected = [[40., -4.], [-8., 40.]][i][j] / 49.;
+                assert!(
+                    (matrix[(i, j)] * cols[i] * rows[j] - expected).abs() < 2e-14,
+                    "{r:e}, {c:e}, {matrix:?}"
+                );
+            }
+            assert!((forward[i] * cols[i] - [36., 32.][i] / 49.).abs() < 2e-14);
+            assert!((reverse[i] * rows[i] - [32., 36.][i] / 49.).abs() < 2e-14);
+        }
+    }
+}
+
+#[test]
+fn sparse_curve_chain_retains_all_three_independent_pillars() {
+    // Each quote beyond the first touches two neighboring pillars.
+    // Independent row and column maxima can leave the middle diagonal
+    // arbitrarily small even though the dimensionless inverse is benign.
+    for c in [1e30, 1e100, 1e250] {
+        let system = IftSystemSensitivity::from_matrices(
+            &[c, 0., 0., 0.5 * c, 1., 0., 0., 0.5, 1. / c],
+            3,
+            3,
+            &[-1., 0., 0., 0., -1., 0., 0., 0., -1.],
+            3,
+        );
+        let scale = [c, 1., 1. / c];
+        let expected = [[1., 0., 0.], [-0.5, 1., 0.], [0.25, -0.5, 1.]];
+        let jac = system.jacobian_dtheta_dq();
+        let x = system.jvp(&[1.; 3]);
+        let y = system.vjp(&scale);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!(
+                    (jac[(i, j)] * scale[i] - expected[i][j]).abs() < 5e-15,
+                    "{c:e}, {jac:?}"
+                );
+            }
+            assert!((x[i] * scale[i] - [1., 0.5, 0.75][i]).abs() < 5e-15);
+            assert!((y[i] - [0.75, 0.5, 1.][i]).abs() < 5e-15);
+        }
+    }
+}
+
+#[test]
+fn equilibrated_triangular_system_keeps_a_subnormal_coupling_in_both_directions() {
+    // The second row can also be subtracted from the first without
+    // scaling. In row units that coupling would round to zero.
+    for (a, b) in [(1e200, 1e-200), (1e150, 1e-170), (1e300, 1e-300)] {
+        let system =
+            IftSystemSensitivity::from_matrices(&[a, b, 0., b], 2, 2, &[-1., 0., 0., -1.], 2);
+        let jac = system.jacobian_dtheta_dq();
+        let y = system.jvp(&[0., 1.]);
+        let x = system.vjp(&[1., 0.]);
+        for value in [jac[(0, 1)], y[0], x[1]] {
+            assert!((value * a + 1.).abs() < 5e-15, "{a:e}, {b:e}, {value:e}");
+        }
+    }
+    // The adjoint of the second equation underflows in isolation.
+    let s =
+        IftSystemSensitivity::from_matrices(&[1e100, 1e-300, 0., 1e100], 2, 2, &[0., -1e300], 1);
+    assert!((s.vjp(&[1., 0.])[0] * 1e200 + 1.).abs() < 1e-14);
+    assert!((s.jvp(&[1.])[0] * 1e200 + 1.).abs() < 1e-14);
+}
+
+#[test]
+fn empty_implicit_system_retains_the_supplied_quote_dimension() {
+    use nalgebra::DMatrix;
+    for (n, m) in [(0, 0), (0, 3), (3, 0)] {
+        let system = IftSystemSensitivity::new(DMatrix::identity(n, n), DMatrix::zeros(n, m));
+        assert_eq!(system.jvp(&vec![1.; m]), vec![0.; n]);
+        assert_eq!(system.vjp(&vec![1.; n]), vec![0.; m]);
+        assert_eq!(system.jacobian_dtheta_dq().shape(), (n, m));
+    }
+}
+
+#[test]
+fn invalid_implicit_equations_do_not_publish_zero_risk() {
+    for poison in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut s = IftSystemSensitivity::from_matrices(&[1., 0., 0., 1.], 2, 2, &[-1., -1.], 1);
+        s.j_theta[(1, 1)] = poison;
+        assert!(s.jvp(&[1.]).iter().all(|v| v.is_nan()));
+        assert!(s.vjp(&[1., 0.])[0].is_nan());
+        assert!(s.jacobian_dtheta_dq().iter().all(|v| v.is_nan()));
+        s.j_theta.fill(0.);
+        assert!(s.vjp(&[1., poison])[0].is_nan());
+        assert!(s.jvp(&[poison]).iter().all(|v| v.is_nan()));
+        s.j_q[(0, 0)] = poison;
+        assert!(s.jacobian_dtheta_dq().iter().all(|v| v.is_nan()));
+    }
+}
+
+#[test]
+fn cached_system_factors_follow_the_public_equations_after_a_change() {
+    let mut system = IftSystemSensitivity::from_matrices(&[1., 0., 0., 1.], 2, 2, &[-1., -1.], 1);
+    system.j_theta[(0, 0)] = 2.;
+    assert_eq!(system.jvp(&[1.]), [0.5, 1.]);
+    assert_eq!(system.vjp(&[1., 1.]), [1.5]);
+    assert_eq!(system.jacobian_dtheta_dq().as_slice(), [0.5, 1.]);
+    system.j_theta.fill(0.);
+    assert_eq!(system.jvp(&[1.]), [0., 0.]);
+    assert_eq!(system.vjp(&[1., 1.]), [0.]);
+}
+
+#[test]
+fn implicit_direction_preserves_a_small_component_of_a_large_book() {
+    use nalgebra::DMatrix;
+    let a = DMatrix::from_row_slice(3, 3, &[1., 1., 1., 0., 1., 0., 0., 0., 1.]);
+    let direct = IftSystemSensitivity::new(a.clone(), -DMatrix::identity(3, 3));
+    let reverse = IftSystemSensitivity::new(a.transpose(), -DMatrix::identity(3, 3));
+    for seed in [[1e20, 1e20, -1.], [1e20, -1., 1e20]] {
+        assert_eq!(direct.jvp(&seed), [1., seed[1], seed[2]]);
+        assert_eq!(reverse.vjp(&seed), [1., seed[1], seed[2]]);
+    }
+
+    let u = DMatrix::from_row_slice(1, 3, &[-1., -1., -1.]);
+    let direct = IftSystemSensitivity::new(DMatrix::identity(1, 1), u.clone());
+    let reverse = IftSystemSensitivity::new(DMatrix::identity(3, 3), u.transpose());
+    let seed = [1e20, 1., -1e20];
+    assert_eq!(direct.jvp(&seed), [1.]);
+    assert_eq!(reverse.vjp(&seed), [1.]);
+}
+
+#[test]
+fn jacobian_and_both_system_products_use_the_same_residual_units() {
+    // Both rows of the first system are identical. Its least-norm
+    // solution must not change when the residuals are re-denominated.
+    for scale in [1., 1e-60, 1e-120, 1e-310, 1e120, 1e307] {
+        for (a, expected) in [
+            ([1., 1., 1., 1.], [-0.5, -0.5]),
+            ([1., 2., 2., 3.], [1., -1.]),
+        ] {
+            let system = IftSystemSensitivity::from_matrices(
+                &a.map(|x| x * scale),
+                2,
+                2,
+                &[scale, scale],
+                1,
+            );
+            let matrix = system.jacobian_dtheta_dq();
+            let tangent = system.jvp(&[1.]);
+            for i in 0..2 {
+                let mut seed = [0.; 2];
+                seed[i] = 1.;
+                let adjoint = system.vjp(&seed)[0];
+                for actual in [matrix[(i, 0)], tangent[i], adjoint] {
+                    assert!(
+                        (actual - expected[i]).abs() < 1e-13,
+                        "scale={scale}, matrix={a:?}, actual={actual}, target={}",
+                        expected[i]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dependent_third_row_does_not_create_a_pivot_after_equilibration() {
+    // Row three is the sum of rows one and two. For this rank-two A,
+    // A⁺=(tr(AᵀA)I−AᵀA)Aᵀ divided by the sum of squared 2×2 minors.
+    for (a, inverse, denominator) in [
+        (
+            [1., 2., 3., 4., 5., 7., 5., 7., 10.],
+            [[-121., 92., -29.], [10., -5., 5.], [57., -39., 18.]],
+            105.,
+        ),
+        (
+            [7., -4., -4., -6., 4., -6., 1., 0., -10.],
+            [
+                [1072., -908., 164.],
+                [-620., 592., -28.],
+                [-490., -688., -1178.],
+            ],
+            17916.,
+        ),
+    ] {
+        for scale in [1., 2_f64.powi(-740), 2_f64.powi(690)] {
+            let system = IftSystemSensitivity::from_matrices(
+                &a.map(|v| v * scale),
+                3,
+                3,
+                &[-scale, 0., 0., 0., -scale, 0., 0., 0., -scale],
+                3,
+            );
+            let jac = system.jacobian_dtheta_dq();
+            for i in 0..3 {
+                let mut seed = [0.; 3];
+                seed[i] = 1.;
+                let adj = system.vjp(&seed);
+                let tangent = system.jvp(&seed);
+                for j in 0..3 {
+                    let expected = inverse[i][j] / denominator;
+                    assert!((jac[(i, j)] - expected).abs() < 5e-14);
+                    assert!((adj[j] - expected).abs() < 5e-14);
+                    assert!((tangent[j] - inverse[j][i] / denominator).abs() < 5e-14);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nearly_dependent_and_unequal_columns_still_have_full_rank() {
+    for h in [2_f64.powi(-40), 2_f64.powi(-44)] {
+        let system = IftSystemSensitivity::from_matrices(&[1., 1., 1., 1. + h], 2, 2, &[0., -h], 1);
+        assert_eq!(system.jvp(&[1.]), [-1., 1.]);
+        assert_eq!(system.vjp(&[0., 1.]), [1.]);
+    }
+    let h = 2_f64.powi(-750);
+    let system = IftSystemSensitivity::from_matrices(&[1., h, 1., -h], 2, 2, &[-h, h], 1);
+    assert_eq!(system.jvp(&[1.]), [0., 1.]);
+    assert_eq!(system.vjp(&[0., 1.]), [1.]);
+}
+
+#[test]
+fn checked_ift_keeps_curvature_across_residual_and_seed_units() {
+    // At u=v=0, apply the lift to residual a(ku−h) and slope a(1+v).
+    // For h != 0 the second Newton correction affects both mixed terms.
+    for (a_bits, k_bits) in [(-600, -300), (600, 300), (-50, -500), (50, 500)] {
+        let a = 2.0_f64.powi(a_bits);
+        let k = 2.0_f64.powi(k_bits);
+        for h in [0., 0.125] {
+            let lift = |u: Dual2<2>, v: Dual2<2>| {
+                try_ift_lift_1d(0., |_| (u * k - h) * a, (v + 1.) * a, a).unwrap()
+            };
+            let y = lift(Dual2::variable(0., 0), Dual2::variable(0., 1));
+            let guard = TapeScope::guard_with_hessian();
+            let [u, v] = TapeScope::with_active(|tx| [tx.input(0.), tx.input(0.)]);
+            let out = try_ift_lift_1d(0., |_| (u * k - h) * a, (v + 1.) * a, a).unwrap();
+            let mut tape = guard.stop().unwrap();
+            let (value, g, hess) = tape.value_grad_and_hessian(&out, &[u, v]);
+            let mixed = k * (1. - 3. * h);
+            assert_eq!(y.val, h);
+            assert_eq!(y.d1, [k * (h - 1.), h * (1.5 * h - 1.)]);
+            assert_eq!(y.d2, [[-k * k, mixed], [mixed, 2. * h * (1. - 3. * h)]]);
+            assert_eq!(
+                (value, g, hess),
+                (h, y.d1.to_vec(), y.d2.map(Vec::from).to_vec())
+            );
+            tape.clear();
+        }
+    }
+}
+
+#[test]
+fn reverse_exponentials_retain_extreme_composed_derivatives() {
+    for (x, seed) in [(-800.0_f64, 1e200), (720.0, 1e-200)] {
+        let half = (0.5 * x).exp();
+        let grad = (half * seed) * half;
+        let hess = (half * seed).powi(2);
+        let guard = TapeScope::guard_with_hessian();
+        let z = TapeScope::with_active(|tx| tx.input(0.));
+        let arg = z * seed + x;
+        let values = [
+            arg.exp(),
+            arg.exp_m1(),
+            TapeScope::with_active(|tx| tx.exp(arg)),
+        ];
+        let mut tape = guard.stop().unwrap();
+        for (out, expected) in values.iter().zip([x.exp(), x.exp_m1(), x.exp()]) {
+            let (price, g, h) = tape.value_grad_and_hessian(out, &[z]);
+            assert_eq!(price, expected);
+            assert!((g[0] / grad - 1.).abs() <= 2e-14);
+            assert!((h[0][0] / hess - 1.).abs() <= 2e-14);
+        }
+        tape.clear();
+    }
 }
 
 #[test]
@@ -1136,6 +1902,45 @@ mod scaled_jet {
                 (9.0, vec![6.0], vec![vec![2.0]])
             );
             tape.clear();
+        }
+    }
+
+    #[test]
+    fn coefficient_extraction_rounds_once_at_normal_and_subnormal_boundaries() {
+        let min = f64::MIN_POSITIVE;
+        let tiny = f64::from_bits(1);
+        for (hi, lo, exp2, expected) in [
+            // Pre-rounding hi + lo, then scaling, gives MIN_POSITIVE.
+            (1_f64.next_down(), -tiny, -1022, min.next_down()),
+            (1_f64.next_down(), 0., -1022, min),
+            (1_f64.next_up(), 0., -1022, min.next_up()),
+            (f64::MAX, f64::MAX, -1, f64::MAX),
+            (tiny, tiny, 1023, 2_f64.powi(-50)),
+            (0.5, 0., i64::MAX, f64::INFINITY),
+            (0.5, 0., i64::MIN, 0.),
+        ] {
+            for sign in [1., -1.] {
+                let raw = ScaledJetCoeff {
+                    hi: sign * hi,
+                    lo: sign * lo,
+                    exp2,
+                };
+                assert_eq!(
+                    raw.to_f64().to_bits(),
+                    (sign * expected).to_bits(),
+                    "{raw:?}"
+                );
+            }
+        }
+        for (hi, lo) in [(-0., -0.), (0., -0.), (1., -1.)] {
+            let raw = ScaledJetCoeff { hi, lo, exp2: 8 };
+            assert_eq!(raw.to_f64().to_bits(), 0);
+        }
+        for (hi, exp2) in [(tiny, 1074), (-tiny, i64::MIN), (f64::MAX, i64::MAX)] {
+            assert_eq!(
+                ScaledJetCoeff::from_dd_exp2(hi, -0., exp2),
+                coeff(hi).scale_exp2(exp2)
+            );
         }
     }
 
@@ -1536,6 +2341,56 @@ mod tape_metadata_regressions {
         TapeScope::set_mark();
         let jet = TapeVar::lift_jet2_terms(&[x], 4.0, &cancelling_terms(4.0, 2.0));
         (guard.stop().unwrap(), x, jet)
+    }
+
+    #[test]
+    fn long_tagged_gradient_matches_the_exact_recurrence_and_checkpoint() {
+        let mut tape = ArenaTape::new();
+        let x = tape.input(0.);
+        tape.set_mark();
+        let (mut prev, mut cur) = (x, x);
+        for _ in 0..576 {
+            let next = tape.record_binary(cur, prev, 0., 0.96875, -0.125);
+            (prev, cur) = (cur, next);
+        }
+        let out = tape.record_jet2_terms(&[cur], 0., &[term(-1., 0.)]);
+        // Evaluate p_n = (31 p_{n-1} - 4 p_{n-2})/32 with exact fractions.
+        check_reverse(&tape, out, x, -9.704298792541561e-52);
+
+        // A tiny positive tail breaks the midpoint tie upward. Both the
+        // positive and negative derivative must round away from one.
+        for sign in [1., -1.] {
+            let midpoint = tape.record_binary(x, x, 0., 1., 2f64.powi(-53));
+            let sum = tape.add(midpoint, cur);
+            let out = tape.record_jet2_terms(&[sum], 0., &[term(sign, 0.)]);
+            check_reverse(&tape, out, x, sign * 1f64.next_up());
+        }
+        tape.clear();
+    }
+
+    #[test]
+    fn long_scaled_recurrence_recovers_mixed_curvature() {
+        let mut tape = ArenaTape::new();
+        tape.enable_hessian();
+        let (x, y) = (tape.input(2.), tape.input(0.5));
+        let mut value = tape.mul(x, y);
+        for _ in 0..1024 {
+            value = tape.record_unary_with_hessian(value, 1., 0.99927, 0.0071);
+        }
+        let out = tape.record_jet2_terms(&[value], 1., &[term(-1., 0.375)]);
+        let (_, g, h) = tape.value_grad_and_hessian(&out, &[x, y]);
+        // At the fixed point with slope a and curvature b the nth iterate
+        // has slope a^n and curvature b*a^(n-1)*(1-a^n)/(1-a).
+        // Apply the terminal jet, then the product rule, at 160 digits.
+        assert_eq!(g, [-0.23670511378003892, -0.9468204551201557]);
+        assert_eq!(
+            h,
+            [
+                [-0.5855894248064154, -2.8157679267857394],
+                [-2.8157679267857394, -9.369430796902646]
+            ]
+        );
+        tape.clear();
     }
 
     fn check_square(tape: &ArenaTape, x: TapeVar, out: TapeVar, hessian: bool) {
@@ -3527,8 +4382,12 @@ mod core_scalar_repairs {
         assert!((x - y).abs() <= tol * y.abs().max(1.0), "{x:e} != {y:e}");
     }
     #[test]
-    fn quotient_display_is_seed_invariant_in_all_four_paths() {
+    fn quotient_primal_matches_native_division_for_all_seeds() {
         for (a, b) in [
+            (1.5_f64, 10.0),
+            (5.125, 100.0),
+            (-0.055_f64.next_down(), 0.055),
+            (7.507922310509861e307, 0.417642041620462),
             (0.1, 7.0),
             (0.1, 3e50),
             (1e-300, 1e-310),
@@ -3539,13 +4398,15 @@ mod core_scalar_repairs {
             (1.0, 0.0),
             (1.0, 2.0_f64.powi(128).next_up()),
         ] {
-            let plain = Dual::<1>::from_value(a) / Dual::from_value(b);
-            let plain2 = Dual2::<1>::from_value(a) / Dual2::from_value(b);
+            let expected = (a / b).to_bits();
             for seed in [0.0, -0.0, 1.0, 1e308, 1e-310, f64::INFINITY, f64::NAN] {
                 let x = Dual { val: a, d: [seed] };
                 let y = Dual { val: b, d: [seed] };
-                assert_eq!((x / y).val.to_bits(), plain.val.to_bits());
-                assert_eq!((x / b).val.to_bits(), plain.val.to_bits());
+                let mut assigned = x;
+                assigned /= y;
+                for q in [x / y, x / b, a / y, assigned] {
+                    assert_eq!(q.val.to_bits(), expected);
+                }
                 let x2 = Dual2 {
                     val: a,
                     d1: [seed],
@@ -3556,14 +4417,29 @@ mod core_scalar_repairs {
                     d1: [seed],
                     d2: [[seed]],
                 };
-                assert_eq!((x2 / y2).val.to_bits(), plain2.val.to_bits());
-                assert_eq!((x2 / b).val.to_bits(), plain2.val.to_bits());
+                let mut assigned2 = x2;
+                assigned2 /= y2;
+                for q in [x2 / y2, x2 / b, a / y2, assigned2] {
+                    assert_eq!(q.val.to_bits(), expected);
+                }
             }
         }
-        assert_eq!(
-            (Dual::<1>::variable(0.1, 0) / 7.0).val.to_bits(),
-            (0.1_f64 * (1.0 / 7.0)).to_bits()
-        );
+    }
+
+    #[test]
+    fn quotient_primal_overflow_preserves_finite_reciprocal_derivatives() {
+        let a = Dual2 {
+            val: 7.507922310509861e307,
+            d1: [1.3],
+            d2: [[0.9]],
+        };
+        let b = 0.417642041620462;
+        let expected = a * (1.0 / b);
+        assert!(expected.val.is_finite());
+        let q = a / Dual2::from_value(b);
+        assert_eq!(q.val, f64::INFINITY);
+        assert_eq!(q.d1, expected.d1);
+        assert_eq!(q.d2, expected.d2);
     }
     #[test]
     fn stable_forward_primitives_match_scalar_and_analytic_jets() {
@@ -3663,6 +4539,132 @@ mod core_scalar_repairs {
         close(l.d1[0], 1.0, 1e-15);
         close(l.d2[0][0], 0.0, 1e-15);
     }
+    #[test]
+    fn penman_zero_cost_and_immediate_terminal_policy_have_no_singularities() {
+        let c = Dual2::<1>::from_value;
+        // The first dividend is ten, then a shrinking book pays ten,
+        // nine, ... forever. At a zero cost of equity these total 110.
+        let mut s = PenmanDamodaranResidualIncomeIerpSpec {
+            initial_book_value: c(100.),
+            forecast_roe_schedule: vec![c(0.1)],
+            payout_ratio_schedule: vec![c(1.)],
+            terminal_roe: c(0.),
+            terminal_growth_rate: c(-0.1),
+            risk_free_rate: c(0.),
+            equity_beta: c(1.),
+            observed_market_price: Dual2::variable(110., 0),
+        };
+        let result = try_solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&s).unwrap();
+        close(result.implied_cost_of_equity.val, 0., 1e-14);
+        for value in [
+            result.ohlson_juettner_aeg_value,
+            result.ddm_intrinsic_value,
+            result.riv_intrinsic_value,
+        ] {
+            close(value.val, 110., 1e-12);
+            close(value.d1[0], 1., 1e-12);
+            close(value.d2[0][0], 0., 1e-12);
+        }
+
+        s.terminal_roe = c(0.12);
+        s.terminal_growth_rate = c(0.02);
+        for price in [150., 1e13] {
+            s.observed_market_price = Dual2::variable(price, 0);
+            s.forecast_roe_schedule.clear();
+            s.payout_ratio_schedule.clear();
+            let now = try_solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&s).unwrap();
+            // Pulling one period of the same perpetuity into the explicit
+            // forecast cannot affect either the cost of equity or its jet.
+            s.forecast_roe_schedule.push(s.terminal_roe);
+            s.payout_ratio_schedule.push(c(1. - 0.02 / 0.12));
+            let year = try_solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&s).unwrap();
+            for report in [now, year] {
+                let r = report.implied_cost_of_equity;
+                close(r.val, 0.02 + 10. / price, 2e-15);
+                close(r.d1[0] * price * price, -10., 2e-12);
+                close(r.d2[0][0] * price.powi(3), 20., 2e-12);
+                close(report.riv_intrinsic_value.val / price, 1., 2e-14);
+                close(report.ddm_intrinsic_value.val / price, 1., 2e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn penman_terminal_growth_uses_the_unrounded_cost_spread() {
+        let c = Dual2::<2>::from_value;
+        for g in [0.1_f64, -0.5, (-1_f64).next_up()] {
+            let growth = Dual2::variable(g, 0);
+            let price = Dual2::variable(80., 1);
+            let mut s = PenmanDamodaranResidualIncomeIerpSpec {
+                initial_book_value: c(100.),
+                forecast_roe_schedule: vec![],
+                payout_ratio_schedule: vec![],
+                terminal_roe: c(g.next_up()),
+                terminal_growth_rate: growth,
+                risk_free_rate: c(g),
+                equity_beta: c(1.),
+                observed_market_price: price,
+            };
+            // r = g + (ROE-g) B/P. The rounded r equals ROE, but
+            // the residual income is negative and RIV is below book.
+            let r = try_solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&s).unwrap();
+            close(r.riv_intrinsic_value.val, 80., 1e-12);
+            close(r.riv_ddm_clean_surplus_error.val, 0., 1e-12);
+            close(r.implied_erp.val / (g.next_up() - g), 1.25, 1e-14);
+            close(r.implied_erp.d1[0], -0.25, 1e-13);
+            close(r.implied_erp.d2[0][0], 0., 1e-13);
+            let dg = r.d_ierp_d_terminal_growth;
+            close(dg.val, -0.25, 1e-13);
+            close(dg.d1[0], 0., 1e-13);
+            close(dg.d1[1], 100. / 80_f64.powi(2), 1e-13);
+
+            if g < -0.9 {
+                // With one forecast and no dividend B1=100δ, δ=1+g.
+                // (r-g)(1+r)=100δ(ROE-g)/P. The same spread 5δ/4
+                // gives P=1600/45. Differentiation gives −9/56.
+                s.forecast_roe_schedule.push(c(g));
+                s.payout_ratio_schedule.push(c(0.));
+                s.observed_market_price = c(1600. / 45.);
+                let r = try_solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&s).unwrap();
+                close(r.riv_intrinsic_value.val, 1600. / 45., 1e-13);
+                close(r.ddm_intrinsic_value.val, 1600. / 45., 1e-13);
+                close(r.implied_erp.val / (1. + g), 1.25, 1e-14);
+                close(r.implied_erp.d1[0], -9. / 56., 1e-13);
+                close(r.d_ierp_d_terminal_growth.val, -9. / 56., 1e-13);
+            }
+        }
+    }
+
+    #[test]
+    fn penman_calibrated_marks_keep_the_observed_quote_jet_near_terminal_growth() {
+        let c = Dual2::<2>::from_value;
+        let quote = Dual2::variable(3.5e11, 0);
+        let growth = Dual2::variable(-0.2, 1);
+        let s = PenmanDamodaranResidualIncomeIerpSpec {
+            initial_book_value: c(1.),
+            forecast_roe_schedule: vec![],
+            payout_ratio_schedule: vec![],
+            terminal_roe: c(0.15),
+            terminal_growth_rate: growth,
+            risk_free_rate: c(0.03),
+            equity_beta: c(1.2),
+            observed_market_price: quote,
+        };
+        let r = try_solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&s).unwrap();
+        for value in [
+            r.riv_intrinsic_value,
+            r.ddm_intrinsic_value,
+            r.ohlson_juettner_aeg_value,
+        ] {
+            assert_eq!(value.d1, quote.d1);
+            assert_eq!(value.d2, quote.d2);
+        }
+        assert_eq!(
+            r.riv_ddm_clean_surplus_error.val,
+            (r.riv_intrinsic_value.val - r.ddm_intrinsic_value.val).abs()
+        );
+    }
+
     #[test]
     fn penman_checked_root_retains_price_growth_beta_mixed_hessians() {
         let c = Dual2::<3>::from_value;
@@ -4040,6 +5042,97 @@ mod dynamic_jet {
     }
 }
 
+fn pow_close(actual: f64, expected: f64) {
+    assert!(
+        actual == expected || (actual / expected - 1.).abs() < 1e-13,
+        "{actual:e} vs {expected:e}"
+    );
+}
+
+#[test]
+fn positive_power_curvature_scales_before_applying_the_seeds() {
+    // The last four cases use exact powers of two, including zero and infinite primals.
+    for (x, p, seed, grad, hess) in [
+        (
+            1e-298,
+            0.8,
+            1e-98,
+            3.184857364427882e-39,
+            -6.369714728855762e160,
+        ),
+        (
+            2f64.powi(-1000),
+            -0.75,
+            2f64.powi(-1000),
+            -0.75 * 2f64.powi(750),
+            1.3125 * 2f64.powi(750),
+        ),
+        (
+            2f64.powi(1000),
+            -0.75,
+            2f64.powi(1000),
+            -0.75 * 2f64.powi(-750),
+            1.3125 * 2f64.powi(-750),
+        ),
+        (
+            2f64.powi(-800),
+            1.5,
+            2f64.powi(100),
+            1.5 * 2f64.powi(-300),
+            0.75 * 2f64.powi(600),
+        ),
+        (
+            2f64.powi(800),
+            1.5,
+            2f64.powi(-100),
+            1.5 * 2f64.powi(300),
+            0.75 * 2f64.powi(-600),
+        ),
+    ] {
+        let first = (Dual::<1>::variable(0., 0) * seed + x).powf(p);
+        let second = (Dual2::<1>::variable(0., 0) * seed + x).powf(p);
+        let scope = TapeScope::guard_with_hessian();
+        let z = TapeScope::with_active(|tx| tx.input(0.));
+        let power = (z * seed + x).powf(p);
+        let (value, g, h) = scope.stop().unwrap().value_grad_and_hessian(&power, &[z]);
+        for v in [first.val, second.val, value] {
+            assert_eq!(v, x.powf(p));
+        }
+        for a in [first.d[0], second.d1[0], g[0]] {
+            pow_close(a, grad);
+        }
+        for a in [second.d2[0][0], h[0][0]] {
+            pow_close(a, hess);
+        }
+    }
+}
+
+#[test]
+fn active_power_keeps_mixed_curvature_when_the_primal_underflows() {
+    let x = 2f64.powi(-800);
+    let scale = 2f64.powi(100);
+    let p = 1.5;
+    let q = 2f64.powi(400);
+    let z = Dual2::<2>::variable;
+    let y = (z(0., 0) * scale + x).pow(z(0., 1) * q + p);
+    let scope = TapeScope::guard_with_hessian();
+    let [u, v] = TapeScope::with_active(|t| [t.input(0.), t.input(0.)]);
+    let out = (u * scale + x).pow(v * q + p);
+    let (price, g, h) = scope.stop().unwrap().value_grad_and_hessian(&out, &[u, v]);
+    assert_eq!(price, 0.);
+    assert_eq!(y.val, price);
+    for (a, b, expected) in [
+        (y.d1[0], g[0], p * 2f64.powi(-300)),
+        (y.d1[1], g[1], x.ln() * 2f64.powi(-800)),
+        (y.d2[0][0], h[0][0], 0.75 * 2f64.powi(600)),
+        (y.d2[0][1], h[0][1], p.mul_add(x.ln(), 1.) * 2f64.powi(100)),
+        (y.d2[1][1], h[1][1], x.ln().powi(2) * 2f64.powi(-400)),
+    ] {
+        pow_close(a, expected);
+        pow_close(b, expected);
+    }
+}
+
 #[test]
 fn pow_small_base_near_unit_exponent_avoids_second_order_cancellation() {
     let x0 = 1e-20_f64;
@@ -4161,6 +5254,13 @@ fn value_and_gradient_isolates_nested_prices_and_unwinds() {
     assert_eq!(constant, (7., vec![0., 0.]));
     let result = TapeScope::value_and_gradient(&[3., 2., 3.], |v| v[2] * v[0] + v[1] * v[1]);
     assert_eq!(result, (13., vec![3., 4., 3.]));
+    TapeScope::set_mark();
+    let failed = TapeScope::try_value_and_gradient(&[3., 2.], |v| {
+        let trial = v[0] * v[1];
+        Err(trial.val)
+    });
+    assert_eq!(failed, Err(6.));
+    assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
     assert!(std::panic::catch_unwind(|| TapeScope::value_and_gradient(&[], |_| panic!())).is_err());
     assert_eq!(TapeScope::with_active(|t| t.len()), 1);
     let out = outer * outer;
@@ -4593,6 +5693,175 @@ fn rollback_preserves_outer_checkpoint_and_first_order_demand() {
 }
 
 #[test]
+fn c2_step_preserves_both_tail_risks_and_the_boundary_jet() {
+    let variable = Dual2::<1>::variable;
+    for width in [1.0, 0.1, 1e-310, 1e200] {
+        for u in [
+            0.0,
+            0.5,
+            1.0 - 2f64.powi(-30),
+            1.0_f64.next_down(),
+            1.0,
+            1.25,
+        ] {
+            for sign in [-1., 1.] {
+                let x = variable(u * sign, 0) * width;
+                let t = ((width - x.val.abs()) / width * 0.5).max(0.);
+                // Integral of the beta(3,3) density from the nearer endpoint.
+                let p = t.powi(3) * (10. - 15. * t + 6. * t * t);
+                let d = 15. * t.powi(2) * (1. - t).powi(2);
+                let d2 = -sign * 15. * t * (1. - t) * (1. - 2. * t);
+                let y = x.smooth_heaviside_c2(Dual2::zero(), width);
+                let _guard = TapeScope::guard();
+                let [a, b] = TapeScope::with_active(|t| [t.input(x.val), t.input(0.)]);
+                let z = a.smooth_heaviside_c2(b, width);
+                let g = TapeScope::gradient_from(z);
+                for (got, want) in [
+                    (y.val, if sign < 0. { p } else { 1. - p }),
+                    (y.d1[0], d),
+                    (y.d2[0][0], d2),
+                    (z.val(), y.val),
+                    (g.gradient(a), d / width),
+                    (g.gradient(b), -d / width),
+                ] {
+                    assert!(
+                        got == want || (got / want - 1.).abs() < 5e-14,
+                        "x={:e}, width={width:e}, {got:e} != {want:e}",
+                        x.val
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn smooth_positive_part_preserves_the_small_tail_and_two_orders_of_risk() {
+    let variable = Dual2::<1>::variable;
+    for scale in [1e-200, 1., 1e200] {
+        let x = variable(-3., 0) * scale;
+        let (p, dp) = smooth_positive_part(x, 4. * scale);
+        // The radius is 5. The second derivative is w²/(2r³).
+        for (got, want) in [
+            (p.val / scale, 1.),
+            (p.d1[0] / scale, 0.2),
+            (p.d2[0][0] / scale, 0.064),
+            (dp.val, 0.2),
+            (dp.d1[0], 0.064),
+            (dp.d2[0][0], 0.02304),
+        ] {
+            assert!((got / want - 1.).abs() < 5e-14, "{scale:e} {got:e}");
+        }
+    }
+    let (p, dp) = smooth_positive_part(variable(-1., 0) * 1e200, 1.);
+    assert!((p.val / 2.5e-201 - 1.).abs() < 1e-14);
+    assert!((p.d1[0] / 2.5e-201 - 1.).abs() < 1e-14);
+    assert!((p.d2[0][0] / 5e-201 - 1.).abs() < 1e-14);
+    assert_eq!(dp.val, 0.);
+    assert_eq!(smooth_positive_part(0., 0.), (0., 0.));
+    // The slope is point-symmetric around (0, 1/2), also at small widths.
+    let (_, slope) = smooth_positive_part(variable(0., 0), 1e-20);
+    assert_eq!(slope.d2[0][0], 0.);
+    let (_, slope) = smooth_positive_part(variable(1e-36, 0), 1e-20);
+    assert!((slope.d2[0][0] / -1.5e24 - 1.).abs() < 1e-14);
+    let (p, dp) = smooth_positive_part(variable(-1.024e-7, 0), 1.);
+    assert_eq!((p.val, dp.val), smooth_positive_part(-1.024e-7, 1.));
+}
+
+#[test]
+fn nested_positive_part_recovers_value_and_slope_derivatives_at_every_scale() {
+    type J = Jet1<Jet1<Dual2<1>>>;
+    let variable = J::variable(Jet1::variable(Dual2::variable(-3., 0)));
+    for scale in [1e-200, 1., 1e200] {
+        let (p, dp) = smooth_positive_part(variable * scale, 4. * scale);
+        // Differentiate the radius sqrt(x² + 16) at x = −3.
+        for (got, want) in [
+            (p.v.dv.d2[0][0] / scale, 0.02304),
+            (p.dv.dv.d2[0][0] / scale, 0.006144),
+            (dp.v.dv.d2[0][0], 0.006144),
+            (dp.dv.dv.d2[0][0], -0.00221184),
+        ] {
+            assert!((got / want - 1.).abs() < 5e-14, "{scale:e} {got:e}");
+        }
+        let x = J::variable(Jet1::variable(Dual2::variable(2., 0)));
+        let (p, dp) = smooth_positive_part(x * scale, 4. * scale);
+        assert_eq!(p.dv.dv.d2[0][0], 0.);
+        assert_eq!(dp.v.dv.d2[0][0], 0.);
+    }
+}
+
+#[test]
+fn nested_soft_minimum_recovers_third_and_fourth_cumulants_at_a_tie() {
+    type J = Jet1<Jet1<Dual2<1>>>;
+    let z = J::from_f64(0.);
+    let x = J::variable(Jet1::variable(Dual2::variable(0., 0)));
+    for tau in [1e-200, 1., 1e200] {
+        for n in [2, 3, 5] {
+            let mut xs = vec![z; n];
+            xs[1] = x * tau;
+            let f = try_smooth_min_slice(&xs, tau).unwrap();
+            // Only one input moves. The log partition has the Bernoulli cumulants.
+            let p = 1. / n as f64;
+            let v = p * (1. - p);
+            assert_eq!(f.val(), 0.);
+            assert!((f.v.dv.d2[0][0] / tau - v * (1. - 2. * p)).abs() < 1e-14);
+            assert!((f.dv.dv.d2[0][0] / tau + v * (1. - 6. * v)).abs() < 1e-14);
+        }
+    }
+    // A weight can underflow while the cash sensitivity is still observable.
+    let tau = 1e250;
+    let y = J::variable(Jet1::variable(Dual2::variable(750., 0)));
+    let f = smooth_min_slice(&[z, y * tau], tau);
+    let tail = tau * (-375_f64).exp() * (-375_f64).exp();
+    assert!((f.v.dv.d2[0][0] / tail - 1.).abs() < 5e-13);
+    assert!((f.dv.dv.d2[0][0] / tail + 1.).abs() < 5e-13);
+
+    // −τ log cosh(y/τ) is even. Each seed fits, their difference does not.
+    let y = x * 9.5e307;
+    let f = try_smooth_min_slice(&[y, -y], 1e308).unwrap();
+    assert_eq!(f.v.dv.d2[0][0], 0.);
+    assert!((f.dv.dv.d2[0][0] / 1e308 - 2. * 0.95_f64.powi(4)).abs() < 2e-14);
+}
+
+#[test]
+fn smooth_min_preserves_positive_temperatures_and_scaled_curvature() {
+    let v = Dual2::<2>::variable;
+    let tied = [v(1., 0), v(1., 1)];
+    assert_eq!(smooth_min_slice(&tied, 0.).d1, [1., 0.]);
+    for tau in [1e-200, 1e-20, 1e-12, 1., 1e200] {
+        let y = try_smooth_min_slice(&tied, tau).unwrap();
+        assert_eq!(y.val, 1.);
+        assert!(y.d1.iter().all(|d| (*d - 0.5).abs() < 2e-15));
+        assert!((y.d2[0][1] * tau - 0.25).abs() < 1e-14);
+
+        // A log(3) gap gives weights 3/4 and 1/4 at every scale.
+        let z = 3f64.ln();
+        let f = |x: Dual2<2>, y| smooth_min_slice(&[x * tau, y * tau], tau);
+        let y = f(v(0., 0), v(z, 1));
+        let guard = TapeScope::guard_with_hessian();
+        let [a, b] = TapeScope::with_active(|tx| [tx.input(0.), tx.input(z)]);
+        let out = smooth_min_slice(&[a * tau, b * tau], tau);
+        let mut tape = guard.stop().unwrap();
+        let (p, g, h) = tape.value_grad_and_hessian(&out, &[a, b]);
+        for (fwd, rev, expected) in [
+            (y.val, p, 1.5f64.ln()),
+            (y.d1[0], g[0], 0.75),
+            (y.d1[1], g[1], 0.25),
+            (y.d2[0][0], h[0][0], -0.1875),
+            (y.d2[0][1], h[0][1], 0.1875),
+        ] {
+            for got in [fwd, rev] {
+                assert!(
+                    (got / tau - expected).abs() < 2e-14,
+                    "{tau:e} {got:e} {expected}"
+                );
+            }
+        }
+        tape.clear();
+    }
+}
+
+#[test]
 fn smooth_min_keeps_the_mean_limit_without_changing_the_hard_min() {
     let xs = [1., 3.];
     assert_eq!(try_smooth_min_slice(&xs, 1e18), Some(2.));
@@ -4734,6 +6003,439 @@ fn real_min_max_match_ieee754_nan_symmetry_across_all_scalar_types() {
         } else if a.is_nan() && b.is_finite() {
             assert_eq!((g_min.gradient(ta), g_min.gradient(tb)), (0.0, 1.0));
             assert_eq!((g_max.gradient(ta), g_max.gradient(tb)), (0.0, 1.0));
+        }
+    }
+}
+#[test]
+fn reverse_sweep_retains_intermediate_scales_across_an_ordinary_mark() {
+    for exponent in [400, -400] {
+        let scale = 2.0_f64.powi(exponent);
+        let mut tape = ArenaTape::new();
+        let x = tape.input(0.);
+        let y = tape.input(0.);
+        let r = tape.record_unary(x, 0., 1. / scale);
+        tape.set_mark();
+        // Both parents are updated by the same operation. Retrying its
+        // second contribution must leave the first one counted exactly once.
+        let z = tape.record_binary(y, r, 0., 1., scale);
+        let u = tape.record_unary(z, 0., scale);
+        let out = tape.record_unary(u, 0., scale);
+        let grad = tape.gradient_from(out);
+        let expected = scale * scale;
+        assert_eq!(grad.gradient(x), expected);
+        assert_eq!(grad.gradient(y), expected);
+        let mut adjoints = vec![0.; tape.len()];
+        adjoints[out.idx as usize] = 1.;
+        tape.propagate_to_mark(&mut adjoints);
+        tape.rewind_to_mark();
+        tape.propagate_mark_to_start(&mut adjoints);
+        assert_eq!(adjoints[x.idx as usize], expected);
+        assert_eq!(adjoints[y.idx as usize], expected);
+        tape.clear();
+    }
+}
+
+#[test]
+fn mixed_hessian_survives_temporary_overflow_and_underflow_in_either_order() {
+    for exponent in [600, -600] {
+        let scale = 2.0_f64.powi(exponent);
+        let guard = TapeScope::guard_with_hessian();
+        let [x, y] = TapeScope::with_active(|tx| [tx.input(0.), tx.input(0.)]);
+        let out = (x / scale) * (y * scale) * scale;
+        let mut tape = guard.stop().unwrap();
+        let (_, g, h) = tape.value_grad_and_hessian(&out, &[x, y]);
+        assert_eq!(g, [0., 0.]);
+        assert_eq!(h, [vec![0., scale], vec![scale, 0.]]);
+        tape.clear();
+    }
+}
+
+#[test]
+fn exponent_only_curvature_at_zero_matches_the_reverse_limit() {
+    let v = Dual2::<1>::from_f64(0.).pow(Dual2::variable(0., 0));
+    let guard = TapeScope::guard_with_hessian();
+    let p = TapeScope::with_active(|tx| tx.input(0.));
+    let out = TapeVar::from_f64(0.).pow(p);
+    let mut tape = guard.stop().unwrap();
+    let (_, g, h) = tape.value_grad_and_hessian(&out, &[p]);
+    assert_eq!((v.d1[0], v.d2[0][0]), (f64::NEG_INFINITY, f64::INFINITY));
+    assert_eq!((g[0], h[0][0]), (v.d1[0], v.d2[0][0]));
+    tape.clear();
+}
+#[test]
+fn hkas32_liability_amortizes_to_face_after_issue_costs() {
+    fn settle<T: Real>(coupon: T, rate: T, cost: T, years: usize, units: f64) -> T {
+        let cash = |n: f64| T::from_f64(n * units);
+        let report = evaluate_beneish_wahlen_forensic_mscore_and_hkas32_bifurcation(
+            &BeneishWahlenHkas32ForensicBifurcationSpec {
+                dsri: T::one(),
+                gmi: T::one(),
+                aqi: T::one(),
+                sgi: T::one(),
+                depi: T::one(),
+                sgai: T::one(),
+                lvgi: T::one(),
+                tata: T::zero(),
+                net_income: cash(10.),
+                operating_cash_flow: cash(8.),
+                average_total_assets: cash(200.),
+                convertible_issue_proceeds: cash(100.),
+                convertible_face_value: cash(100.),
+                contractual_coupon_rate: coupon,
+                comparable_straight_debt_yield: rate,
+                direct_issuance_transaction_costs: cost * units,
+                maturity_years: years,
+            },
+        );
+        let mut debt = report.hkas32_net_liability_carrying_amount / units;
+        let interest = report.year1_effective_interest_expense / units;
+        let effective = interest / debt;
+        assert!((report.sloan_balance_sheet_accrual_ratio.val() - 0.01).abs() < 1e-14);
+        assert!(report.hkas32_proceeds_conservation_error.val().abs() < units * 1e-12);
+        assert!(
+            (debt.val() / report.hkas32_gross_liability_component.val() * units - 0.99).abs()
+                < 1e-14
+        );
+        for _ in 0..years {
+            debt = debt * (T::one() + effective) - coupon * 100.;
+        }
+        assert!(
+            (debt.val() - 100.).abs() < 1e-11,
+            "remaining principal {}",
+            debt.val()
+        );
+        assert!(effective.val() > rate.val());
+        debt
+    }
+    for years in [1, 2, 5, 20] {
+        for units in [1., 2.0_f64.powi(600), 2.0_f64.powi(-600)] {
+            let var = Dual2::<3>::variable;
+            let x = settle(var(0.03, 0), var(0.08, 1), var(1., 2), years, units);
+            let guard = TapeScope::guard_with_hessian();
+            let z = TapeScope::with_active(|tx| [tx.input(0.03), tx.input(0.08), tx.input(1.)]);
+            let debt = settle(z[0], z[1], z[2], years, units);
+            let mut tape = guard.stop().unwrap();
+            let (_, g, h) = tape.value_grad_and_hessian(&debt, &z);
+            for d in
+                x.d1.iter()
+                    .chain(x.d2.iter().flatten())
+                    .chain(&g)
+                    .chain(h.iter().flatten())
+            {
+                assert!(d.abs() < 1e-8, "principal risk {d:e}");
+            }
+            tape.clear();
+        }
+    }
+}
+
+#[test]
+fn bsb_checkpoint_adjoint_is_stable_and_matches_the_primal_jet() {
+    for (time, sigma, rate) in [
+        (1., 0.25, 0.03),
+        (0.5, 0.25, 0.03),
+        (2., 0.5, 0.03),
+        (1., 0.15, -0.05),
+        (1., 0.01, 0.08),
+    ] {
+        let var = Dual2::<2>::variable;
+        let c = Dual2::from_value;
+        let out = evaluate_griewank_revolve_checkpointed_bsb_pde_adjoint(
+            &GriewankRevolveBsbAdjointSpec {
+                spot_price: c(100.),
+                strike_price: c(100.),
+                risk_free_rate: var(rate, 1),
+                sigma_min: c(0.15_f64.min(sigma)),
+                sigma_max: var(sigma, 0),
+                bsb_switching_steepness: c(2.),
+                maturity_years: c(time),
+            },
+        );
+        let price = out.primal_bsb_option_value;
+        assert!(
+            price.all_lanes_finite() && (0.0..100.0).contains(&price.val),
+            "PV={price}"
+        );
+        assert_eq!(out.full_tape_vs_revolve_adjoint_error.val, 0.);
+        for (i, d) in [
+            (0, out.full_tape_adjoint_sigma_max_vega),
+            (0, out.revolve_checkpointed_sigma_max_vega),
+            (1, out.revolve_checkpointed_rate_rho),
+        ] {
+            assert!((d.val - price.d1[i]).abs() < 1e-10);
+            for j in 0..2 {
+                assert!((d.d1[j] - price.d2[i][j]).abs() < 1e-9);
+            }
+        }
+        if time == 0.5 {
+            assert!(price.d1[0] > 0.);
+        }
+    }
+}
+
+#[test]
+fn bsb_constant_volatility_matches_a_dense_implicit_solve() {
+    // At r=0 and constant volatility the spatial operator is time independent.
+    let mut system = nalgebra::SMatrix::<f64, 5, 5>::identity();
+    for i in 1..4 {
+        let w = (0.25 * (18 + i) as f64).powi(2) / 12.;
+        system[(i, i)] += 2. * w;
+        system[(i, i - 1)] = -w;
+        system[(i, i + 1)] = -w;
+    }
+    let factor = system.lu();
+    let mut u = nalgebra::SVector::<f64, 5>::from_fn(|i, _| {
+        let d = 5. * i as f64 - 10.;
+        0.5 * (d + d.hypot(2.))
+    });
+    for _ in 0..6 {
+        u = factor.solve(&u).unwrap();
+    }
+    let out =
+        evaluate_griewank_revolve_checkpointed_bsb_pde_adjoint(&GriewankRevolveBsbAdjointSpec {
+            spot_price: 100.,
+            strike_price: 100.,
+            risk_free_rate: 0.,
+            sigma_min: 0.25,
+            sigma_max: 0.25,
+            bsb_switching_steepness: 2.,
+            maturity_years: 1.,
+        });
+    assert!((out.primal_bsb_option_value - u[2]).abs() < 1e-12);
+}
+
+#[test]
+fn savine_checkpoint_tier_respects_binomial_ties_and_replays_every_segment() {
+    // First advances of the offline Revolve scheduler, including partial tiers.
+    for (n, c, tier, first) in [
+        (2, 1, 1, 1),
+        (1024, 1, 1023, 1023),
+        (6, 2, 2, 3),
+        (7, 2, 3, 3),
+        (10, 3, 2, 4),
+        (11, 3, 3, 4),
+        (8, 8, 1, 1),
+    ] {
+        let var = Dual2::<3>::variable;
+        let cst = Dual2::from_value;
+        let out = execute_savine_revolve_checkpointed_adjoint(&SavineRevolveCheckpointSpec {
+            num_time_steps: n,
+            num_checkpoints: c,
+            initial_spot: var(100., 0),
+            strike: cst(98.),
+            drift_rate: var(0.02, 2),
+            volatility: var(0.20, 1),
+            mean_reversion_kappa: cst(0.5),
+            dt: cst(1. / n as f64),
+        });
+        assert_eq!(
+            (
+                out.revolve_repetition_tier_t,
+                out.first_revolve_checkpoint_step
+            ),
+            (tier, first)
+        );
+        assert_eq!(
+            out.memory_compression_ratio.val,
+            n as f64 / c.min(n - 1) as f64
+        );
+        assert_eq!(out.max_adjoint_discrepancy.val, 0.);
+        let price = out.terminal_option_payoff_value;
+        for (i, d) in [
+            out.checkpointed_delta,
+            out.checkpointed_vega,
+            out.checkpointed_rho,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!((price.d1[i] - d.val).abs() < 1e-9);
+            for j in 0..3 {
+                assert!((price.d2[i][j] - d.d1[j]).abs() < 1e-8);
+            }
+        }
+    }
+}
+
+#[test]
+fn savine_checkpointed_payoff_preserves_deep_tails_and_spot_units() {
+    for (spot, strike, value, delta) in [
+        (100., 1_000_100., 2.5e-15, 2.5e-21),
+        (1e200, 5e199, 5e199, 1.),
+        (1e-200, 1e-200, 5e-5, 0.5),
+    ] {
+        let out = execute_savine_revolve_checkpointed_adjoint(&SavineRevolveCheckpointSpec {
+            num_time_steps: 2,
+            num_checkpoints: 1,
+            initial_spot: spot,
+            strike,
+            drift_rate: 0.0,
+            volatility: 0.0,
+            mean_reversion_kappa: 0.5,
+            dt: 0.5,
+        });
+        assert!(
+            (out.terminal_option_payoff_value / value - 1.).abs() < 1e-13,
+            "{out:?}"
+        );
+        assert!(
+            (out.checkpointed_delta / delta - 1.).abs() < 1e-13,
+            "{out:?}"
+        );
+        assert_eq!(out.max_adjoint_discrepancy, 0.);
+    }
+}
+
+#[test]
+fn product_and_power_keep_finite_derivatives_after_opposite_overflows() {
+    // At x=y=2, seed x with m and y with -m. The two terms in
+    // d(xy) cancel and d(x^y) = 4m(1-ln(2)) remains representable.
+    let m = 1e308;
+    let x = Dual { val: 2., d: [m] };
+    let y = Dual { val: 2., d: [-m] };
+    let expected = 4. * (1. - std::f64::consts::LN_2);
+    assert_eq!((x * y).d[0], 0.);
+    assert_eq!(x.pow(y).d[0] / m, expected);
+    let g = TapeScope::guard();
+    let z = TapeScope::with_active(|t| t.input(0.));
+    let (a, b) = (z * m + 2., z * (-m) + 2.);
+    assert_eq!(TapeScope::gradient_from(a * b).gradient(z), 0.);
+    assert_eq!(TapeScope::gradient_from(a.pow(b)).gradient(z) / m, expected);
+    drop(g);
+
+    let a = Dual2 {
+        val: 1.,
+        d1: [m, 0.],
+        d2: [[0., -m], [-m, 0.]],
+    };
+    let b = Dual2 {
+        val: 2.,
+        d1: [-m, 2.],
+        d2: [[0., 3.], [3., 0.]],
+    };
+    // d(xy) = 2m-m; the mixed derivative is -2m+2m+3.
+    let q = a * b;
+    assert_eq!(q.d1, [m, 2.]);
+    assert_eq!(q.d2[0][1], 3.);
+    assert_eq!(q.d2[1][0], 3.);
+    assert_eq!(q.d2[0][0], f64::NEG_INFINITY);
+}
+
+#[test]
+fn normal_tail_with_normal_pdf_keeps_the_ordinary_tape_reduction() {
+    // At 35 and 37.5 sigma the local first and second partials are normal.
+    // Including them in a price must not switch unrelated ordinary sums to
+    // the exact contraction used for subnormal tail coefficients.
+    for t in [-37.5, 35., 37.5] {
+        let guard = TapeScope::guard_with_hessian();
+        let (x, y) = TapeScope::with_active(|tx| (tx.input(0.5), tx.input(t)));
+        let z = x * x;
+        let plain = (z * 1e16 + z) - z * 1e16;
+        let out = plain + y.norm_cdf();
+        let mut tape = guard.stop().unwrap();
+        let (_, g, h) = tape.value_grad_and_hessian(&out, &[x, y]);
+        assert!(t.norm_pdf().is_normal());
+        assert_eq!(g, [0., t.norm_pdf()]);
+        assert_eq!(h[0], [0., 0.]);
+        assert_eq!(h[1], [0., -t * t.norm_pdf()]);
+        assert_eq!(tape.gradient_from(out).gradient(x), 0.);
+        tape.clear();
+    }
+}
+
+#[test]
+fn scaled_normal_and_hyperbolic_tails_keep_both_directions() {
+    let _shared = TAPE_QUARANTINE.read().unwrap();
+    let z = 1e200;
+    let u = (z * (-400_f64).exp()) * (z * (-400_f64).exp());
+    let v = (z * (-450_f64).exp()) * (z * (-450_f64).exp());
+    let p = u / std::f64::consts::TAU.sqrt();
+    let e = v * std::f64::consts::FRAC_2_SQRT_PI;
+    fn eval<T: Real>(x: T, f: usize) -> T {
+        match f {
+            0 => x.norm_cdf(),
+            1 => x.norm_pdf(),
+            2 => x.erf(),
+            3 => x.erfc(),
+            _ => x.tanh(),
+        }
+    }
+    let inputs = [
+        (40., p, -40. * p),
+        (40., -40. * p, 1599. * p),
+        (30., e, -60. * e),
+        (30., -e, 60. * e),
+        (400., 4. * u, -8. * u),
+    ];
+    for (i, (x, d, h)) in inputs.into_iter().enumerate() {
+        let grad = d / z;
+        let check = |v: f64, expected: f64| {
+            assert!((v / expected - 1.).abs() < 5e-14, "{i} {v:e} {expected:e}");
+        };
+        let f = eval(Dual::<1>::variable(0., 0) * z + x, i);
+        let b = eval(Dual2::<1>::variable(0., 0) * z + x, i);
+        let scope = TapeScope::guard_with_hessian();
+        let a = TapeScope::with_active(|t| t.input(0.));
+        let out = eval(a * z + x, i);
+        let (price, g, gamma) = scope.stop().unwrap().value_grad_and_hessian(&out, &[a]);
+        assert_eq!((f.val, b.val, price), (eval(x, i), eval(x, i), eval(x, i)));
+        for v in [f.d[0], b.d1[0], g[0]] {
+            check(v, grad);
+        }
+        check(b.d2[0][0], h);
+        check(gamma[0][0], h);
+    }
+}
+
+#[test]
+fn negative_integer_powers_keep_the_primal_sign_and_base_sensitivities() {
+    // At x = -2^e with seed 2^s, x^p and its derivatives have exact
+    // binary exponents, even when a partial alone rounds to zero.
+    for (e, s, p) in [
+        (-800, 700, 3),
+        (-500, 700, 4),
+        (800, -700, 3),
+        (350, -700, 4),
+        (300, 500, -3),
+    ] {
+        let base = -2_f64.powi(e);
+        let seed = 2_f64.powi(s);
+        let sign = if p % 2 == 0 { 1. } else { -1. };
+        let grad = -sign * f64::from(p) * 2_f64.powi((p - 1) * e + s);
+        let hess = sign * f64::from(p * (p - 1)) * 2_f64.powi((p - 2) * e + 2 * s);
+        let p = f64::from(p);
+        let x = Dual {
+            val: base,
+            d: [seed, 0.],
+        };
+        let a = x.powf(p);
+        let b = x.pow(Dual::variable(p, 1));
+        let y = Dual2 {
+            val: base,
+            d1: [seed, 0.],
+            d2: [[0.; 2]; 2],
+        };
+        let c = y.powf(p);
+        let d = y.pow(Dual2::variable(p, 1));
+        let guard = TapeScope::guard_with_hessian();
+        let [z, q] = TapeScope::with_active(|t| [t.input(0.), t.input(p)]);
+        let t = z * seed + base;
+        let constant = t.powf(p);
+        let active = t.pow(q);
+        let tape = guard.stop().unwrap();
+        let (v, g, h) = tape.value_grad_and_hessian(&constant, &[z]);
+        let (w, dg, dh) = tape.value_grad_and_hessian(&active, &[z, q]);
+        for primal in [a.val, b.val, c.val, d.val, v, w] {
+            assert_eq!(primal.to_bits(), base.powf(p).to_bits());
+        }
+        for r in [a.d[0], b.d[0], c.d1[0], d.d1[0], g[0], dg[0]] {
+            pow_close(r, grad);
+        }
+        for r in [c.d2[0][0], d.d2[0][0], h[0][0], dh[0][0]] {
+            pow_close(r, hess);
+        }
+        for r in [b.d[1], d.d1[1], d.d2[0][1], dg[1], dh[0][1]] {
+            assert!(r.is_nan());
         }
     }
 }

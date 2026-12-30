@@ -5,11 +5,73 @@ fn date(y: i32, m: u8, d: u8) -> Date {
 }
 
 #[test]
+fn nyse_historical_closures_observance_and_reopenings() {
+    let c = BitsetCalendar::us_nyse();
+    for (y, m, d, open) in [
+        (1906, 4, 13, true), // Good Friday exceptions
+        (1907, 3, 29, true),
+        (1927, 6, 13, false), // Lindbergh parade
+        (1928, 11, 22, true), // Thanksgiving moved from last to fourth Thursday
+        (1928, 11, 29, false),
+        (1929, 11, 1, false),
+        (1940, 11, 21, false),
+        (1940, 11, 28, true),
+        (1945, 8, 15, false),
+        (1945, 8, 16, false),
+        (1951, 12, 24, true), // early close
+        (1953, 2, 12, false),
+        (1953, 10, 12, false),
+        (1953, 11, 11, false),
+        (1954, 2, 12, true),
+        (1954, 10, 12, true),
+        (1954, 11, 11, true),
+        (1958, 2, 21, true), // Saturday observance
+        (1959, 5, 29, true),
+        (1959, 7, 3, false),
+        (1964, 5, 29, false),
+        (1970, 5, 29, true),
+    ] {
+        let day = date(y, m, d);
+        assert_eq!(c.is_business_day(day), open, "{day:?}");
+    }
+    for (closed, before, after) in [
+        (date(1914, 8, 3), date(1914, 7, 30), date(1914, 11, 30)),
+        (date(1933, 3, 8), date(1933, 3, 3), date(1933, 3, 15)),
+    ] {
+        assert_eq!(c.adjust(closed, BusinessDayConvention::Preceding), before);
+        assert_eq!(c.adjust(closed, BusinessDayConvention::Following), after);
+    }
+}
+
+#[test]
+fn nyse_elections_are_the_tuesday_after_the_first_monday() {
+    let nyse = BitsetCalendar::us_nyse();
+    for year in [1904, 1910, 1921, 1927, 1932, 1938, 1949, 1955, 1960, 1966] {
+        assert!(nyse.is_business_day(date(year, 11, 1)), "{year}");
+        let election = date(year, 11, 8);
+        for (roll, day) in [
+            (BusinessDayConvention::Preceding, 7),
+            (BusinessDayConvention::Following, 9),
+        ] {
+            assert_eq!(nyse.adjust(election, roll), date(year, 11, day));
+        }
+    }
+}
+
+#[test]
 fn nyse_and_sofr_have_distinct_observance_and_special_closures() {
     let (nyse, sofr) = (BitsetCalendar::us_nyse(), BitsetCalendar::us_sofr());
     for (y, m, d, ny, sf) in [
+        (1968, 2, 12, false, true),
         (1968, 6, 5, true, true), // before Wednesday closures
         (1968, 6, 12, false, true),
+        (1968, 7, 3, true, true), // four-day weeks with a holiday
+        (1968, 9, 4, true, true),
+        (1968, 11, 6, true, true),
+        (1968, 11, 11, false, false),
+        (1968, 11, 13, true, true),
+        (1968, 11, 20, false, true),
+        (1968, 11, 27, true, true),
         (1976, 11, 2, false, true), // presidential election
         (1984, 11, 6, true, true),
         (1997, 1, 20, true, false), // MLK: SOFR rule predates NYSE rule

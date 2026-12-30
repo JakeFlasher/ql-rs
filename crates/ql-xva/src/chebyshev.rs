@@ -3,6 +3,10 @@ use ql_ad::Real;
 use ql_curves::{FlatForwardCurve, YieldTermStructure};
 use ql_models::HullWhite1F;
 
+/// Reduced deterministic balance-sheet model. Amounts are in currency
+/// units, time is in years and spreads are annual decimal rates.
+/// The stylised exposure and five-point Chebyshev margin profiles are
+/// prescribed inputs to the funding approximation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AlbaneseCrepeyZeronBalanceSheetXvaSpec<T: Real = f64> {
     pub maturity: T,
@@ -12,7 +16,9 @@ pub struct AlbaneseCrepeyZeronBalanceSheetXvaSpec<T: Real = f64> {
     pub cpty_recovery: T,
     pub bank_hazard_rate: T,
     pub bank_recovery: T,
+    /// Increment over the bank's own hazard times loss given default.
     pub bank_liquidity_basis: T,
+    /// All-in spread on segregated posted IM, charged only through MVA.
     pub im_funding_spread: T,
     pub shareholder_hurdle_rate: T,
     pub base_unmargined_epe: T,
@@ -29,31 +35,38 @@ pub struct AlbaneseCrepeyZeronBalanceSheetXvaReport<T: Real = f64> {
     pub chebyshev_peak_initial_margin: T,
     pub ftd_cva: T,
     pub ftd_dva: T,
+    /// Funding charge before the capital offset, excluding IM.
     pub naive_fva: T,
     pub shareholder_fva_capital_deducted: T,
     pub mva_chebyshev_simm: T,
     pub kva_retained_earnings: T,
+    /// DVA plus the funding charge avoided by using capital.
     pub double_counting_overlap_eliminated: T,
     pub shareholder_funds_transfer_price_ava: T,
+    /// DVA plus the funding default benefit on net unsecured borrowing.
     pub balance_sheet_wealth_transfer_to_creditors: T,
 }
 
+/// Uses right-endpoint quadrature with joint survival and discounting.
+/// The initial node enters the IM summary only. Capital is a deterministic
+/// fraction of EPE plus IM. Shareholders fund the positive remainder of
+/// EPE at the risky spread plus the liquidity basis. Only the risky
+/// spread transfers to creditors, following the fair-funding identity
+/// in [Albanese et al.](https://arxiv.org/pdf/2009.00368#page=12).
+/// Equality at the funding threshold selects the borrowing-side derivative.
+/// This approximation omits the paper's reserve and capital recursion.
 #[inline]
 pub fn evaluate_albanese_crepey_zeron_balance_sheet_xva<T: Real>(
     s: &AlbaneseCrepeyZeronBalanceSheetXvaSpec<T>,
 ) -> AlbaneseCrepeyZeronBalanceSheetXvaReport<T> {
     let n = s.num_time_steps.max(1);
-    let maturity = s.maturity.max_val(T::from_f64(1e-8));
-    let inv_mat = T::one() / maturity;
+    let maturity = if s.maturity.val() > 0.0 {
+        s.maturity
+    } else {
+        T::from_f64(1e-8)
+    };
     let dt = maturity / T::from_f64(n as f64);
-    let nodes = [
-        1.0_f64,
-        std::f64::consts::FRAC_1_SQRT_2,
-        0.0,
-        -std::f64::consts::FRAC_1_SQRT_2,
-        -1.0,
-    ];
-    let weights = [0.125_f64, 0.25, 0.25, 0.25, 0.125];
+    let nodes = [1.0, std::f64::consts::FRAC_1_SQRT_2, 0.0];
     let mut im0 = T::zero();
     let mut peak = T::zero();
     let mut ftd_cva = T::zero();
@@ -63,14 +76,15 @@ pub fn evaluate_albanese_crepey_zeron_balance_sheet_xva<T: Real>(
     let mut mva = T::zero();
     let mut kva = T::zero();
     let mut creditor_windfall = T::zero();
+    let mut avoided_funding = T::zero();
     let abs_ene = s.base_ene.abs();
     let cpty_lgd_rate = s.cpty_hazard_rate * (T::one() - s.cpty_recovery);
     let s_db = s.bank_hazard_rate * (T::one() - s.bank_recovery);
-    let s_f_plus_im = s_db + s.bank_liquidity_basis + s.im_funding_spread;
+    let funding_spread = s_db + s.bank_liquidity_basis;
     let tot_hazard = s.cpty_hazard_rate + s.bank_hazard_rate;
     for i in 0..=n {
         let ti = dt * T::from_f64(i as f64);
-        let u = ti * inv_mat;
+        let u = T::from_f64(i as f64 / n as f64);
         let phi = (T::one() - T::from_f64(0.5) * u)
             * (T::one() + T::from_f64(4.0) * u * (T::one() - u)).sqrt();
         let mut im_bar = T::zero();
@@ -78,20 +92,27 @@ pub fn evaluate_albanese_crepey_zeron_balance_sheet_xva<T: Real>(
         let ene = abs_ene * (T::one() - u);
         let sqrt_u_1m_u = (u * (T::one() - u) + T::from_f64(1e-8)).sqrt();
         let epe_vega_base = epe * (T::one() - T::from_f64(0.3) * u);
-        for j in 0..5 {
-            let x = T::from_f64(nodes[j]);
-            let delta =
-                s.simm_delta_weight * (epe + T::from_f64(0.25) * abs_ene * x.abs() * sqrt_u_1m_u);
+        // The integrand is even. Evaluate each magnitude once and retain
+        // the five-node quadrature order.
+        let margins = nodes.map(|node| {
+            let x = T::from_f64(node);
+            let delta = s.simm_delta_weight * (epe + T::from_f64(0.25) * abs_ene * x * sqrt_u_1m_u);
             let vega = s.simm_vega_weight * (epe_vega_base + T::from_f64(0.2) * abs_ene * x * x);
-            let im2 = delta * delta
-                + vega * vega
-                + T::from_f64(2.0) * s.simm_delta_vega_corr * delta * vega;
-            let im = if im2.val() <= 0.0 {
-                T::zero()
+            let rho = s.simm_delta_vega_corr;
+            let peak = delta.val().abs().max(vega.val().abs());
+            if (1e-145..=1e145).contains(&peak) && rho.val() > -1.0 + f64::EPSILON.sqrt() {
+                (delta * delta + vega * vega + T::from_f64(2.0) * rho * delta * vega).sqrt()
             } else {
-                im2.sqrt()
-            };
-            im_bar += T::from_f64(weights[j]) * im;
+                crate::sa_cva::quadratic_norm_v16(
+                    2,
+                    |j| [delta, vega][j],
+                    |j, k| if j == k { T::one() } else { rho },
+                )
+                .unwrap_or_else(|_| T::from_f64(f64::NAN))
+            }
+        });
+        for (j, weight) in [(0, 0.125), (1, 0.25), (2, 0.25), (1, 0.25), (0, 0.125)] {
+            im_bar += T::from_f64(weight) * margins[j];
         }
         if i == 0 {
             im0 = im_bar;
@@ -101,16 +122,34 @@ pub fn evaluate_albanese_crepey_zeron_balance_sheet_xva<T: Real>(
             let dt_df_surv = dt * (-(s.risk_free_rate + tot_hazard) * ti).exp();
             ftd_cva += dt_df_surv * cpty_lgd_rate * epe;
             ftd_dva += dt_df_surv * s_db * ene;
-            naive_fva += dt_df_surv * s_f_plus_im * epe;
-            let cap = s.regulatory_capital_ratio * (epe + im_bar);
-            shareholder_deducted +=
-                dt_df_surv * s.bank_liquidity_basis * (epe - cap).max_val(T::zero());
+            let ratio = s.regulatory_capital_ratio;
+            let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+            let cap = if (epe.val() + im_bar.val()).is_finite() {
+                ratio * (epe + im_bar)
+            } else {
+                T::sum_products(&[(one, [ratio, epe]), (one, [ratio, im_bar])])
+            };
+            // Recover the difference before rounding capital at the funding threshold.
+            let gap = if (epe.val() - cap.val()).abs() <= 1e-8 * epe.val() {
+                T::sum_products(&[
+                    (one, [epe, T::one()]),
+                    (-one, [ratio, epe]),
+                    (-one, [ratio, im_bar]),
+                ])
+            } else {
+                epe - cap
+            };
+            let borrowed = gap.max_val(T::zero());
+            let funding = dt_df_surv * funding_spread;
+            naive_fva += funding * epe;
+            shareholder_deducted += funding * borrowed;
+            avoided_funding += funding * if gap.val() >= 0. { cap } else { epe };
             mva += dt_df_surv * s.im_funding_spread * im_bar;
             kva += dt_df_surv * s.shareholder_hurdle_rate * cap;
-            creditor_windfall += dt_df_surv * s_db * epe;
+            creditor_windfall += dt_df_surv * s_db * borrowed;
         }
     }
-    let overlap = ftd_dva + (naive_fva - shareholder_deducted);
+    let overlap = ftd_dva + avoided_funding;
     let shareholder = ftd_cva + shareholder_deducted + mva + kva;
     AlbaneseCrepeyZeronBalanceSheetXvaReport {
         chebyshev_expected_initial_margin_t0: im0,
@@ -137,87 +176,20 @@ pub struct ChebyshevInterpolant1D {
 }
 impl ChebyshevInterpolant1D {
     pub fn from_fn(a: f64, b: f64, degree: usize, f: impl Fn(f64) -> f64) -> Self {
-        let n = if a == b { 0 } else { degree };
-        let mut nodes = Vec::with_capacity(n + 1);
-        let mut values = Vec::with_capacity(n + 1);
-        if n == 0 {
-            let x = a + 0.5 * (b - a);
-            nodes.push(x);
-            values.push(f(x));
-            return Self {
-                a,
-                b,
-                nodes,
-                values: values.clone(),
-                weights: vec![1.0],
-                coeffs: values,
-            };
+        let mut grid = Self::empty_grid(a, b, degree);
+        for (&node, slot) in grid.nodes.iter().zip(&mut grid.values) {
+            *slot = f(node);
         }
-        for j in 0..=n {
-            let x = if j == 0 {
-                b
-            } else if j == n {
-                a
-            } else {
-                a + (b - a) * 0.5 * (1.0 + (std::f64::consts::PI * j as f64 / n as f64).cos())
-            };
-            nodes.push(x);
-            values.push(f(x));
-        }
-        let mut weights = vec![0.0; n + 1];
-        for (j, weight) in weights.iter_mut().enumerate() {
-            let s = if j % 2 == 0 { 1. } else { -1. };
-            *weight = s * if j == 0 || j == n { 0.5 } else { 1. };
-        }
-        let mut coeffs = vec![0.; n + 1];
-        for (k, coeff) in coeffs.iter_mut().enumerate() {
-            let ak = if k == 0 || k == n { 0.5 } else { 1. };
-            *coeff = 2. * ak / n as f64
-                * (0..=n)
-                    .map(|j| {
-                        let aj = if j == 0 || j == n { 0.5 } else { 1. };
-                        aj * values[j]
-                            * (std::f64::consts::PI * j as f64 * k as f64 / n as f64).cos()
-                    })
-                    .sum::<f64>();
-        }
-        Self {
-            a,
-            b,
-            nodes,
-            values,
-            weights,
-            coeffs,
-        }
+        lobatto_coefficients(|j| grid.values[j], &mut grid.coeffs, None);
+        grid
     }
     fn empty_grid(a: f64, b: f64, degree: usize) -> Self {
         let n = if a == b { 0 } else { degree };
-        if n == 0 {
-            let x = a + 0.5 * (b - a);
-            return Self {
-                a,
-                b,
-                nodes: vec![x],
-                values: vec![0.0],
-                weights: vec![1.0],
-                coeffs: vec![0.0],
-            };
-        }
-        let nodes = (0..=n)
-            .map(|j| {
-                if j == 0 {
-                    b
-                } else if j == n {
-                    a
-                } else {
-                    a + (b - a) * 0.5 * (1.0 + (std::f64::consts::PI * j as f64 / n as f64).cos())
-                }
-            })
-            .collect::<Vec<_>>();
+        let nodes = (0..=n).map(|j| lobatto_node(a, b, n, j)).collect();
         let weights = (0..=n)
             .map(|j| {
                 let s = if j % 2 == 0 { 1. } else { -1. };
-                s * if j == 0 || j == n { 0.5 } else { 1. }
+                s * if n > 0 && (j == 0 || j == n) { 0.5 } else { 1. }
             })
             .collect::<Vec<_>>();
         Self {
@@ -313,12 +285,17 @@ impl ChebyshevTensor2D {
             .collect();
         let nx = x.nodes.len() - 1;
         let ny = y.nodes.len() - 1;
-        let mut coeffs: Vec<Vec<f64>> =
-            values.iter().map(|row| lobatto_coefficients(row)).collect();
+        let mut coeffs = vec![vec![0.0; ny + 1]; nx + 1];
+        let cos_y = tensor_cosines(ny);
+        for (src, dst) in values.iter().zip(&mut coeffs) {
+            lobatto_coefficients(|j| src[j], dst, Some(&cos_y));
+        }
+        let cos_x = tensor_cosines(nx);
+        let mut column = vec![0.0; nx + 1];
         for j in 0..=ny {
-            let column: Vec<_> = (0..=nx).map(|i| coeffs[i][j]).collect();
-            for (i, c) in lobatto_coefficients(&column).into_iter().enumerate() {
-                coeffs[i][j] = c;
+            lobatto_coefficients(|i| coeffs[i][j], &mut column, Some(&cos_x));
+            for (row, &v) in coeffs.iter_mut().zip(&column) {
+                row[j] = v;
             }
         }
         Self {
@@ -406,24 +383,65 @@ impl ChebyshevTensor2D {
     }
 }
 
-fn lobatto_coefficients(values: &[f64]) -> Vec<f64> {
-    let n = values.len() - 1;
-    if n == 0 {
-        return values.to_vec();
+fn lobatto_node(a: f64, b: f64, n: usize, j: usize) -> f64 {
+    match j {
+        _ if n == 0 => a + 0.5 * (b - a),
+        0 => b,
+        _ if j == n => a,
+        _ => a + 0.5 * (b - a) * (1.0 + (std::f64::consts::PI * j as f64 / n as f64).cos()),
+    }
+}
+
+const MAX_TENSOR_DEGREE: usize = 256;
+
+/// Reuse one cosine table across all lines of a tensor axis. Keep the
+/// unbounded legacy 2D API linear in memory for a single long axis.
+fn tensor_cosines(n: usize) -> Vec<f64> {
+    if n == 0 || n > MAX_TENSOR_DEGREE {
+        return Vec::new();
     }
     (0..=n)
-        .map(|k| {
-            let sum: f64 = values
-                .iter()
-                .enumerate()
-                .map(|(j, v)| {
-                    let w = if j == 0 || j == n { 0.5 } else { 1.0 };
-                    w * v * (std::f64::consts::PI * (j * k) as f64 / n as f64).cos()
-                })
-                .sum();
-            sum * if k == 0 || k == n { 1.0 } else { 2.0 } / n as f64
+        .flat_map(|k| {
+            (0..=n).map(move |j| (std::f64::consts::PI * (j * k) as f64 / n as f64).cos())
         })
         .collect()
+}
+
+/// DCT-I of one Lobatto line. The scalar constructor and tensor constructors
+/// retain their original angle and endpoint reduction orders.
+fn lobatto_coefficients(get: impl Fn(usize) -> f64, out: &mut [f64], tensor: Option<&[f64]>) {
+    let n = out.len() - 1;
+    let first = get(0);
+    if (1..=n).all(|j| get(j) == first) {
+        out.fill(0.0);
+        out[0] = first;
+        return;
+    }
+    let peak = (0..=n).map(|j| get(j).abs()).fold(0.0, f64::max);
+    let scale = if peak > f64::MAX / (2.0 * n as f64) || peak.is_subnormal() {
+        peak
+    } else {
+        1.0
+    };
+    for (k, coeff) in out.iter_mut().enumerate() {
+        let sum = (0..=n)
+            .map(|j| {
+                let w = if j == 0 || j == n { 0.5 } else { 1.0 };
+                let cos = match tensor {
+                    Some(table) if !table.is_empty() => table[k * (n + 1) + j],
+                    Some(_) => (std::f64::consts::PI * (j * k) as f64 / n as f64).cos(),
+                    None => (std::f64::consts::PI * j as f64 * k as f64 / n as f64).cos(),
+                };
+                w * (get(j) / scale) * cos
+            })
+            .sum::<f64>();
+        let weight = if k == 0 || k == n { 1.0 } else { 2.0 };
+        *coeff = if tensor.is_some() {
+            sum * weight / n as f64
+        } else {
+            (weight / n as f64) * sum
+        } * scale;
+    }
 }
 
 /// Physical coordinate derivatives, in the tensor's [x, z, y] order.
@@ -626,8 +644,18 @@ impl ChebyshevTensor3D {
                 .ok_or("tensor size overflow")?;
         }
         // Bound both storage and the direct separable transform's work.
-        if size > 1_000_000 || degrees.iter().any(|n| *n > 256) {
+        if size > 1_000_000 || degrees.iter().any(|n| *n > MAX_TENSOR_DEGREE) {
             return Err("Chebyshev tensor exceeds size/degree limit");
+        }
+        for (n, (a, b)) in degrees.into_iter().zip(bounds) {
+            let mut last = b;
+            for j in 1..=n {
+                let node = lobatto_node(a, b, n, j);
+                if node >= last {
+                    return Err("Chebyshev axis has coincident nodes");
+                }
+                last = node;
+            }
         }
         Ok(size)
     }
@@ -643,21 +671,7 @@ impl ChebyshevTensor3D {
         Ok(std::array::from_fn(|d| {
             let (a, b) = bounds[d];
             let n = degrees[d];
-            (0..=n)
-                .map(|j| {
-                    if n == 0 {
-                        a + 0.5 * (b - a)
-                    } else if j == 0 {
-                        b
-                    } else if j == n {
-                        a
-                    } else {
-                        a + 0.5
-                            * (b - a)
-                            * (1.0 + (std::f64::consts::PI * j as f64 / n as f64).cos())
-                    }
-                })
-                .collect()
+            (0..=n).map(|j| lobatto_node(a, b, n, j)).collect()
         }))
     }
 
@@ -675,6 +689,7 @@ impl ChebyshevTensor3D {
         }
         let mut coefficients = values;
         let lengths = [nx + 1, nz + 1, ny + 1];
+        let mut line = [0.0; MAX_TENSOR_DEGREE + 1];
         for axis in 0..3 {
             let n = degrees[axis];
             if n == 0 {
@@ -682,23 +697,16 @@ impl ChebyshevTensor3D {
             }
             let stride = lengths[axis + 1..].iter().product::<usize>();
             let block = stride * (n + 1);
-            let mut output = vec![0.0; size];
+            let table = tensor_cosines(n);
             for base in (0..size).step_by(block) {
                 for offset in 0..stride {
-                    for k in 0..=n {
-                        let mut sum = 0.0;
-                        for j in 0..=n {
-                            let w = if j == 0 || j == n { 0.5 } else { 1.0 };
-                            sum += w
-                                * coefficients[base + offset + j * stride]
-                                * (std::f64::consts::PI * (j * k) as f64 / n as f64).cos();
-                        }
-                        output[base + offset + k * stride] =
-                            sum * if k == 0 || k == n { 1.0 } else { 2.0 } / n as f64;
+                    let index = |j| base + offset + j * stride;
+                    lobatto_coefficients(|j| coefficients[index(j)], &mut line[..=n], Some(&table));
+                    for (k, &v) in line[..=n].iter().enumerate() {
+                        coefficients[index(k)] = v;
                     }
                 }
             }
-            coefficients = output;
         }
         if coefficients.iter().any(|v| !v.is_finite()) {
             return Err("nonfinite Chebyshev coefficients");
@@ -718,7 +726,7 @@ impl ChebyshevTensor3D {
         mut f: impl FnMut(f64, f64, f64) -> f64,
     ) -> Result<Self, &'static str> {
         let nodes = Self::nodes(nx, nz, ny, bounds)?;
-        let mut values = Vec::with_capacity(Self::shape([nx, nz, ny], bounds)?);
+        let mut values = Vec::with_capacity(nodes.iter().map(Vec::len).product());
         for &x in &nodes[0] {
             for &z in &nodes[1] {
                 for &y in &nodes[2] {
@@ -745,6 +753,20 @@ impl ChebyshevTensor3D {
             .all(|(v, (a, b))| v.is_finite() && v >= a && v <= b)
     }
 
+    #[inline]
+    fn coordinates(&self, point: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+        let mut u = [0.0; 3];
+        let mut scale = [0.0; 3];
+        for d in 0..3 {
+            if self.degrees[d] > 0 {
+                let (a, b) = self.bounds[d];
+                scale[d] = 2.0 / (b - a);
+                u[d] = 2.0 * ((point[d] - a) / (b - a)) - 1.0;
+            }
+        }
+        (u, scale)
+    }
+
     /// Out-of-domain coordinates return NaN, never extrapolate.
     pub fn eval(&self, x: f64, z: f64, y: f64) -> f64 {
         self.eval_with_derivatives(x, z, y).value
@@ -756,15 +778,7 @@ impl ChebyshevTensor3D {
         if !self.contains(x, z, y) {
             return f64::NAN;
         }
-        let coords = [x, z, y];
-        let u: [f64; 3] = std::array::from_fn(|d| {
-            let (a, b) = self.bounds[d];
-            if self.degrees[d] == 0 {
-                0.0
-            } else {
-                2.0 * ((coords[d] - a) / (b - a)) - 1.0
-            }
-        });
+        let (u, _) = self.coordinates([x, z, y]);
         let [nx, nz, ny] = self.degrees;
         let row = |i: usize, j: usize| {
             let offset = (i * (nz + 1) + j) * (ny + 1);
@@ -802,20 +816,7 @@ impl ChebyshevTensor3D {
                 gradient: [f64::NAN; 3],
             };
         }
-        let scale: [f64; 3] = std::array::from_fn(|d| {
-            if self.degrees[d] == 0 {
-                0.0
-            } else {
-                2.0 / (self.bounds[d].1 - self.bounds[d].0)
-            }
-        });
-        let u: [f64; 3] = std::array::from_fn(|d| {
-            if self.degrees[d] == 0 {
-                0.0
-            } else {
-                2.0 * ((x[d] - self.bounds[d].0) / (self.bounds[d].1 - self.bounds[d].0)) - 1.0
-            }
-        });
+        let (u, scale) = self.coordinates(x);
         let [nx, nz, ny] = self.degrees;
         clenshaw_gradient(nx, u[0], scale[0], 0, |i| {
             clenshaw_gradient(nz, u[1], scale[1], 1, |j| {
@@ -836,21 +837,7 @@ impl ChebyshevTensor3D {
                 hessian_upper: [f64::NAN; 6],
             };
         }
-        let scale: [f64; 3] = std::array::from_fn(|d| {
-            if self.degrees[d] == 0 {
-                0.0
-            } else {
-                2.0 / (self.bounds[d].1 - self.bounds[d].0)
-            }
-        });
-        let u: [f64; 3] = std::array::from_fn(|d| {
-            if self.degrees[d] == 0 {
-                0.0
-            } else {
-                2.0 * ((coordinates[d] - self.bounds[d].0) / (self.bounds[d].1 - self.bounds[d].0))
-                    - 1.0
-            }
-        });
+        let (u, scale) = self.coordinates(coordinates);
         let [nx, nz, ny] = self.degrees;
         clenshaw_jet(nx, u[0], scale[0], 0, |i| {
             clenshaw_jet(nz, u[1], scale[1], 1, |j| {
@@ -867,22 +854,7 @@ impl ChebyshevTensor3D {
         let v = if !self.contains(coordinates[0], coordinates[1], coordinates[2]) {
             [f64::NAN; 20]
         } else {
-            let scale: [f64; 3] = std::array::from_fn(|d| {
-                if self.degrees[d] == 0 {
-                    0.0
-                } else {
-                    2.0 / (self.bounds[d].1 - self.bounds[d].0)
-                }
-            });
-            let u: [f64; 3] = std::array::from_fn(|d| {
-                if self.degrees[d] == 0 {
-                    0.0
-                } else {
-                    2.0 * ((coordinates[d] - self.bounds[d].0)
-                        / (self.bounds[d].1 - self.bounds[d].0))
-                        - 1.0
-                }
-            });
+            let (u, scale) = self.coordinates(coordinates);
             let [nx, nz, ny] = self.degrees;
             clenshaw_jet3(nx, u[0], scale[0], 0, |i| {
                 clenshaw_jet3(nz, u[1], scale[1], 1, |j| {
@@ -961,25 +933,29 @@ fn barycentric_eval_slice(nodes: &[f64], weights: &[f64], values: &[f64], u: f64
     if nodes.len() == 1 && u.is_finite() {
         return values[0];
     }
+    // Use exact hits and scale the nearest distance before division.
+    let mut distance = f64::INFINITY;
+    let mut peak = 0.0_f64;
     for (j, &node) in nodes.iter().enumerate() {
         if u == node {
             return values[j];
         }
+        distance = distance.min((u - node).abs());
+        peak = peak.max(values[j].abs());
     }
-    // Scale by the nearest distance: exact hits only, and no reciprocal overflow
-    // even one ULP from a node on a subnormal or very narrow interval.
-    let distance = nodes
-        .iter()
-        .map(|node| (u - node).abs())
-        .fold(f64::INFINITY, f64::min);
+    let scale = if peak > f64::MAX / nodes.len() as f64 || peak.is_subnormal() {
+        peak
+    } else {
+        1.0
+    };
     let mut num = 0.0;
     let mut den = 0.0;
     for j in 0..nodes.len() {
         let q = weights[j] * (distance / (u - nodes[j]));
-        num += q * values[j];
+        num += q * (values[j] / scale);
         den += q;
     }
-    num / den
+    (num / den) * scale
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct DimMvaReport {
@@ -997,26 +973,7 @@ fn simulate_hw1f_short_rate_paths(
 ) -> Vec<Vec<f64>> {
     let mut states = vec![vec![0.; n_paths]; times.len()];
     let rng = ql_mc::PhiloxRng::new(seed);
-    let mut step_terms = Vec::with_capacity(times.len());
-    let mut prev = 0.0;
-    for &tm in times {
-        let dt = tm - prev;
-        let e = (-model.a * dt).exp();
-        let var = if model.a.abs() < 1e-10 {
-            dt
-        } else {
-            (1. - e * e) / (2. * model.a)
-        };
-        let sigma_std = model.sigma * var.sqrt();
-        let b = if model.a.abs() < 1e-12 {
-            tm
-        } else {
-            (1. - (-model.a * tm).exp()) / model.a
-        };
-        let alpha = curve.instantaneous_forward(tm) + 0.5 * model.sigma * model.sigma * b * b;
-        step_terms.push((e, sigma_std, alpha));
-        prev = tm;
-    }
+    let step_terms = crate::cube::hw_step_terms(model, curve, times);
     for pid in 0..n_paths.div_ceil(2) {
         let mut x = [0.0; 2];
         for (k, &(e, sigma_std, alpha)) in step_terms.iter().enumerate() {
@@ -1117,7 +1074,7 @@ fn report_from_sens(
         a.clear();
         a.extend_from_slice(v);
         a.sort_by(f64::total_cmp);
-        eim.push(a.iter().sum::<f64>() / a.len().max(1) as f64);
+        eim.push(crate::metrics::exposure_mean(&a));
         let i = (0.95 * a.len().saturating_sub(1) as f64).round() as usize;
         pfe.push(a[i.min(a.len().saturating_sub(1))]);
     }
@@ -1144,6 +1101,7 @@ pub fn compute_bruteforce_dim_and_mva(
     spread: f64,
     seed: u64,
 ) -> DimMvaReport {
+    let pairs = crate::cube::OffsetPairs::swaps(swaps);
     let states = simulate_hw1f_short_rate_paths(model, curve, times, n_paths, seed);
     let mut prof = vec![vec![0.; n_paths]; times.len()];
     for k in 0..times.len() {
@@ -1151,7 +1109,11 @@ pub fn compute_bruteforce_dim_and_mva(
             prof[k][p] = simm_from_iter(
                 swaps
                     .iter()
-                    .map(|s| swap_rate_sensitivity_dual(model, curve, s, times[k], states[k][p])),
+                    .enumerate()
+                    .filter(|(i, _)| pairs.keep(*i))
+                    .map(|(_, s)| {
+                        swap_rate_sensitivity_dual(model, curve, s, times[k], states[k][p])
+                    }),
             );
         }
     }
@@ -1168,13 +1130,14 @@ pub fn compute_chebyshev_dim_and_mva(
     spread: f64,
     seed: u64,
 ) -> DimMvaReport {
+    let pairs = crate::cube::OffsetPairs::swaps(swaps);
     let states = simulate_hw1f_short_rate_paths(model, curve, times, n_paths, seed);
     let mut prof = vec![vec![0.; n_paths]; times.len()];
     for k in 0..times.len() {
         let rmin = states[k].iter().copied().fold(f64::INFINITY, f64::min);
         let mut rmax = states[k].iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let mut rmin = rmin;
-        if (rmax - rmin).abs() < 1e-12 {
+        if rmax > rmin && rmax - rmin < 1e-12 {
             rmin -= 1e-6;
             rmax += 1e-6;
         }
@@ -1184,7 +1147,9 @@ pub fn compute_chebyshev_dim_and_mva(
         let interp = ChebyshevInterpolant1D::from_fn(rmin, rmax, degree, |r| {
             swaps
                 .iter()
-                .map(|s| swap_rate_sensitivity_fast(model, curve, s, times[k], r))
+                .enumerate()
+                .filter(|(i, _)| pairs.keep(*i))
+                .map(|(_, s)| swap_rate_sensitivity_fast(model, curve, s, times[k], r))
                 .sum::<f64>()
         });
         for p in 0..n_paths {

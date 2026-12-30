@@ -2196,7 +2196,7 @@ fn fmm_rfr_sv_adversarial_edge_regressions() {
         .is_err()
     );
 
-    // 3. Tiny exercise_time == 5e-14 in (1e-14, 1e-13] must snapshot initial rates (not 0.0%).
+    // 3. A tiny positive exercise time still needs a simulated rate snapshot.
     let tiny_mdl = build_sample_multicurve_model(
         vec![0.5, 1.0, 1.5],
         0.04,
@@ -2447,4 +2447,1182 @@ fn fmm_rfr_sv_adversarial_edge_regressions() {
         )
         .is_err()
     );
+}
+
+fn single_cap_model<T: Real>(vol: T) -> FmmRfrSvModel<T> {
+    let c = T::from_f64;
+    build_sample_multicurve_model(
+        vec![1., 1.5],
+        c(-0.01),
+        c(0.01),
+        vec![vol],
+        vec![c(0.24)],
+        c(0.02),
+        FmmSvDynamics::HestonCir {
+            v0: c(1.),
+            kappa_v: c(1.3),
+            theta_v: c(1.),
+            xi_v: c(0.),
+        },
+        c(-0.3),
+        1.,
+    )
+}
+
+fn single_cap_config() -> FmmCalibrationConfig {
+    FmmCalibrationConfig {
+        calibrate_rho_v: false,
+        calibrate_vol_of_vol: false,
+        ..FmmCalibrationConfig::all_ois_and_sv(1)
+    }
+}
+
+fn single_cap_quote<T: Real>(strike: T, market_price: T, weight: f64) -> FmmCalibrationQuote<T> {
+    FmmCalibrationQuote {
+        instrument: FmmCalibrationInstrument::OisCaplet {
+            period_idx: 0,
+            rate_type: RfrRateType::ForwardLooking,
+            is_caplet: true,
+        },
+        notional: T::one(),
+        strike,
+        market_price,
+        weight,
+    }
+}
+
+#[test]
+fn caplet_calibration_keeps_quote_scale_out_of_fit_and_risk() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let initial = single_cap_model(c(0.3));
+    let f = initial.initial_ois_forwards[0];
+    assert!(f.val < 0.);
+    // The displaced ATM Black call is A * (2 Phi(sigma/2) - 1) at one year.
+    let a = initial.initial_ois_df(1).unwrap().val * 0.5 * (f.val + 0.02);
+    let price = a * (2. * 0.1_f64.norm_cdf() - 1.);
+    let vega = a * 0.1_f64.norm_pdf();
+    let noise = 1e-5;
+    for scale in [1., 1e-20, 1e80, 1e170] {
+        let fit = try_calibrate_fmm_rfr_sv(
+            &initial,
+            &[
+                single_cap_quote(f, D::variable(price + noise, 0), scale),
+                single_cap_quote(f, c(price - 0.25 * noise), 2. * scale),
+            ],
+            &single_cap_config(),
+        )
+        .unwrap();
+        let sigma = fit.model.ois_vols[0];
+        let first = 0.2 / vega;
+        assert!((sigma.val - 0.2).abs() < 2e-13);
+        assert!((fit.sensitivity.jvp(&[1., 0.])[0] - first).abs() < 1e-10);
+        assert!((sigma.d1[0] - first).abs() < 1e-10);
+        assert!((sigma.d2[0][0] - 0.05 * first * first).abs() < 1e-8);
+        assert!((fit.rmse / scale - noise * 0.625_f64.sqrt()).abs() < 2e-16);
+        assert!((fit.max_abs_error / scale - noise).abs() < 2e-16);
+        assert!((fit.residuals[0].val / scale + noise).abs() < 2e-16);
+        assert!((fit.residuals[1].val / scale - 0.5 * noise).abs() < 2e-16);
+    }
+}
+
+#[test]
+fn caplet_calibration_and_quote_risk_are_invariant_to_cash_units() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let initial = single_cap_model(c(0.3));
+    let f = initial.initial_ois_forwards[0];
+    let a = initial.initial_ois_df(1).unwrap().val * 0.5 * (f.val + 0.02);
+    let price = a * (2. * 0.1_f64.norm_cdf() - 1.);
+    let vega = a * 0.1_f64.norm_pdf();
+    for scale in [1e-240, 1e-20, 1., 1e80, 1e240] {
+        let mut q = single_cap_quote(f, D::variable(price, 0) * scale, 1.);
+        q.notional = c(scale);
+        let fit = try_calibrate_fmm_rfr_sv(&initial, &[q], &single_cap_config()).unwrap();
+        let sigma = fit.model.ois_vols[0];
+        assert!((sigma.val - 0.2).abs() < 2e-13);
+        assert!((fit.sensitivity.jvp(&[scale])[0] * vega - 1.).abs() < 1e-12);
+        assert!((sigma.d1[0] * vega - 1.).abs() < 1e-12);
+        // For the annual ATM call, vomma/vega = -sigma/4.
+        assert!((sigma.d2[0][0] * vega * vega - 0.05).abs() < 1e-12);
+    }
+    // Opposite errors cancel exactly when each row has unit cash exposure.
+    let quote = |n: f64, unit: D| {
+        let mut q = single_cap_quote(f, unit * n, 1. / n);
+        q.notional = c(n);
+        q
+    };
+    let quotes = [
+        quote(1e-240, D::variable(price + 1e-5, 0)),
+        quote(1e240, c(price - 1e-5)),
+    ];
+    let fit = try_calibrate_fmm_rfr_sv(&initial, &quotes, &single_cap_config()).unwrap();
+    let sigma = fit.model.ois_vols[0];
+    assert!((sigma.val - 0.2).abs() < 2e-13);
+    assert!((fit.rmse - 1e-5).abs() < 2e-16);
+    assert!((fit.sensitivity.jvp(&[1e-240, 0.])[0] * vega - 0.5).abs() < 1e-12);
+    assert!((sigma.d1[0] * vega - 0.5).abs() < 1e-12);
+    assert!((sigma.d2[0][0] * vega * vega - 0.0125).abs() < 1e-12);
+    // At this notional the derivative per dollar exceeds f64, while
+    // the derivative per unit premium and its JVP are both finite.
+    let scale = 1e-306;
+    let initial = single_cap_model(Dual::<1>::from_value(0.3));
+    let f = initial.initial_ois_forwards[0];
+    let mut q = single_cap_quote(f, Dual::variable(price, 0) * scale, 1.);
+    q.notional = Dual::from_value(scale);
+    let fit = try_calibrate_fmm_rfr_sv(&initial, &[q], &single_cap_config()).unwrap();
+    assert!((fit.model.ois_vols[0].d[0] * vega - 1.).abs() < 1e-12);
+    assert!((fit.sensitivity.jvp(&[scale])[0] * vega - 1.).abs() < 1e-12);
+}
+
+#[test]
+fn caplet_calibration_rejects_negative_option_premiums() {
+    let model = single_cap_model(0.2);
+    let f = model.initial_ois_forwards[0];
+    let price = 0.0006;
+    assert!(
+        try_calibrate_fmm_rfr_sv(
+            &model,
+            &[
+                single_cap_quote(f, -price, 1.),
+                single_cap_quote(f, 3. * price, 1.),
+            ],
+            &single_cap_config()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn caplet_calibration_rejects_stationary_maximum() {
+    let model = single_cap_model(0.2);
+    let f = model.initial_ois_forwards[0];
+    let k = (f + 0.02) * 0.4_f64.exp() - 0.02;
+    let cap = |vol, strike| {
+        try_price_fmm_caplet(
+            &single_cap_model(vol),
+            &FmmCapletSpec {
+                period_idx: 0,
+                kind: FmmCapletKind::Ois(RfrRateType::ForwardLooking),
+                notional: 1.,
+                strike,
+                is_caplet: true,
+            },
+        )
+        .unwrap()
+        .price
+    };
+    // At 20% vol the Black d1s are 0.1 and -1.9. Balance their vegas
+    // against the quote errors to impose J' r = 0 at a strict maximum.
+    let y1 = 0.4 * cap(0.2, f);
+    let y2 = cap(0.2, k) + (cap(0.2, f) - y1) * 0.1_f64.norm_pdf() / (-1.9_f64).norm_pdf();
+    let loss = |v| (cap(v, f) - y1).powi(2) + (cap(v, k) - y2).powi(2);
+    assert!(loss(0.2) > loss(0.1999) && loss(0.2) > loss(0.2001));
+    assert!(
+        try_calibrate_fmm_rfr_sv(
+            &model,
+            &[single_cap_quote(f, y1, 1.), single_cap_quote(k, y2, 1.),],
+            &single_cap_config()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn blocked_caplet_fit_preserves_caller_order_across_more_than_eight_parameters() {
+    let n = 9;
+    let build = |vols| {
+        build_sample_multicurve_model(
+            (0..=n).map(|i| 1. + 0.25 * i as f64).collect(),
+            0.02,
+            0.03,
+            vols,
+            vec![0.12; n],
+            0.01,
+            FmmSvDynamics::HestonCir {
+                v0: 1.,
+                kappa_v: 1.3,
+                theta_v: 1.,
+                xi_v: 0.,
+            },
+            0.,
+            1.,
+        )
+    };
+    let planted = build((0..n).map(|i| 0.11 + 0.01 * i as f64).collect());
+    // Deliberately noncontiguous quotes for the same instrument. Opposite
+    // residuals leave an analytic optimum and force the full Hessian pass.
+    let order = [8, 2, 6, 0, 1, 7, 3, 5, 4, 8];
+    let mut quotes = Vec::new();
+    let mut vegas = Vec::new();
+    for (j, &i) in order.iter().enumerate() {
+        let f = planted.initial_ois_forwards[i];
+        let t = planted.tenor_times[i];
+        let s = planted.ois_vols[i] * t.sqrt();
+        let scale = 0.25 * planted.initial_ois_df(i + 1).unwrap() * (f + 0.01);
+        let price = scale * ql_math::erf(s / (2. * std::f64::consts::SQRT_2));
+        let noise = if j == 0 {
+            1e-6
+        } else if j + 1 == order.len() {
+            -1e-6
+        } else {
+            0.
+        };
+        vegas.push(scale * (0.5 * s).norm_pdf() * t.sqrt());
+        quotes.push(FmmCalibrationQuote {
+            instrument: FmmCalibrationInstrument::OisCaplet {
+                period_idx: i,
+                rate_type: RfrRateType::ForwardLooking,
+                is_caplet: true,
+            },
+            ..single_cap_quote(f, price + noise, 1.)
+        });
+    }
+    let cfg = FmmCalibrationConfig {
+        calibrate_rho_v: false,
+        calibrate_vol_of_vol: false,
+        ..FmmCalibrationConfig::all_ois_and_sv(n)
+    };
+    let fit = try_calibrate_fmm_rfr_sv(&build(vec![0.23; n]), &quotes, &cfg).unwrap();
+    let jac = fit.sensitivity.jacobian_dtheta_dq();
+    for i in 0..n {
+        assert!((fit.model.ois_vols[i] - planted.ois_vols[i]).abs() < 2e-12);
+        for (j, &index) in order.iter().enumerate() {
+            let expected = if i != index {
+                0.
+            } else if index == 8 {
+                0.5
+            } else {
+                1.
+            };
+            assert!((jac[(i, j)] * vegas[j] - expected).abs() < 2e-11);
+        }
+    }
+    assert!((fit.residuals[0] + 1e-6).abs() < 1e-14);
+    assert!((fit.residuals[9] - 1e-6).abs() < 1e-14);
+}
+
+#[test]
+fn signed_small_forwards_survive_initialization_and_swap_projection() {
+    type D = Dual2<2>;
+    let z = D::from_value(0.);
+    let shift = D::from_value(0.01);
+    let tenors = vec![0.5, 1., 1.5];
+    let corr = build_fmm_correlation_matrix(&tenors, 0.1, 0., 0.5, &[z; 2], &[z; 2]).unwrap();
+    let r = 1e-20;
+    let model = FmmRfrSvModel::from_curves(
+        tenors,
+        &SlopedZeroCurve::new(D::variable(r, 0), 0.),
+        &SlopedZeroCurve::new(D::variable(-r, 1), 0.),
+        vec![shift; 2],
+        vec![shift; 2],
+        vec![z; 2],
+        vec![z; 2],
+        vec![1.; 2],
+        FmmSvDynamics::DisplacedSabr { nu: z },
+        corr,
+    )
+    .unwrap();
+    let kind = FmmSwaptionKind::Ois(RfrRateType::BackwardLooking);
+    for n in [1, 2] {
+        let ois = model.ois_par_swap_rate_and_annuity(0, n).unwrap().0;
+        let ibor = model.ibor_par_swap_rate_and_annuity(0, n).unwrap().0;
+        let proj = try_project_fmm_swaption(&model, 0, n, 0.5, kind).unwrap();
+        for f in [model.initial_ois_forwards[n - 1], ois, proj.par_swap_rate] {
+            assert!((f.val / r - 1.).abs() < 1e-14, "{f:?}");
+            assert_eq!(f.d1, [1., 0.]);
+            assert_eq!(f.d2, [[0.5, 0.], [0.; 2]]);
+        }
+        assert!((ibor.val / r + 1.).abs() < 1e-14 && ibor.d1 == [0., 1.]);
+        assert_eq!(ibor.d2, [[0., 0.], [0., 0.5]]);
+        let basis = model.fair_ois_ibor_basis_spread(0, n).unwrap();
+        assert!((basis.val / r + 2.).abs() < 1e-14);
+        assert_eq!(basis.d1, [-1., 1.]);
+    }
+}
+
+#[test]
+fn deterministic_swaps_agree_under_both_numeraires_even_near_a_shift_boundary() {
+    let rt = RfrRateType::BackwardLooking;
+    for (r, l, displacement) in [
+        (1e-20, -1e-20, 0.01),
+        (1e-20, 2e-20, 0.),
+        (-1.99999998, -1.99999997, 2.),
+    ] {
+        let mut m = single_cap_model(0.);
+        m.initial_df_t0 = 1.;
+        m.initial_ois_forwards[0] = r;
+        m.initial_ibor_forwards[0] = l;
+        m.ois_displacements[0] = displacement;
+        m.ibor_displacements[0] = displacement;
+        m.ibor_vols[0] = 0.;
+        let swaption = FmmSwaptionSpec {
+            start_idx: 0,
+            end_idx: 1,
+            exercise_time: 1.,
+            notional: 1.,
+            kind: FmmSwaptionKind::Ois(rt),
+            strike: 0.,
+            is_payer: r > 0.,
+        };
+        let cap = FmmCapletSpec {
+            period_idx: 0,
+            kind: FmmCapletKind::Ois(rt),
+            notional: 1.,
+            strike: 0.,
+            is_caplet: r > 0.,
+        };
+        let basis = FmmBasisSwapSpec {
+            start_idx: 0,
+            end_idx: 1,
+            notional: 1.,
+            spread: 0.,
+            receive_ibor: true,
+            ois_rate_type: rt,
+        };
+        let ann = 0.5 / (1. + r * 0.5);
+        let check = |value: f64, amount: f64| {
+            assert!(
+                (value / (ann * amount) - 1.).abs() < 2e-14,
+                "{value} vs {}",
+                ann * amount
+            )
+        };
+        check(
+            try_price_fmm_swaption(&m, &swaption).unwrap().price,
+            r.abs(),
+        );
+        check(try_price_fmm_caplet(&m, &cap).unwrap().price, r.abs());
+        check(try_price_fmm_basis_swap(&m, &basis).unwrap(), l - r);
+        for measure in [FmmMeasure::Spot, FmmMeasure::Terminal] {
+            let cfg = FmmMcConfig {
+                n_paths: 2,
+                steps_per_year: 1,
+                min_steps_per_period: 1,
+                measure,
+                ..Default::default()
+            };
+            check(
+                try_price_fmm_swaptions_mc(&m, &[swaption], &cfg).unwrap()[0].value,
+                r.abs(),
+            );
+            check(
+                try_price_fmm_caplets_mc(&m, &[cap], &cfg).unwrap()[0].value,
+                r.abs(),
+            );
+            check(
+                try_price_fmm_basis_swap_mc(&m, &basis, &cfg).unwrap().value,
+                l - r,
+            );
+        }
+    }
+}
+
+#[test]
+fn short_positive_resets_keep_their_time_value_and_accrual_moments() {
+    for t in [1e-14, 1e-16, 1e-32] {
+        let (mean, ms, sd) = accrual_decay_moments(0., t, 1., 0., t);
+        assert_eq!((mean, ms, sd), (0.5, 1. / 3., 1. / 12_f64.sqrt()));
+        for rate in [RfrRateType::ForwardLooking, RfrRateType::BackwardLooking] {
+            let mut m = single_cap_model(0.2);
+            let (start, end, te) = if rate == RfrRateType::ForwardLooking {
+                (t, t + 0.5, t)
+            } else {
+                (0., t, t / 3.)
+            };
+            m.tenor_times = vec![start, end];
+            let f = m.initial_ois_forwards[0];
+            let cap = FmmCapletSpec {
+                period_idx: 0,
+                kind: FmmCapletKind::Ois(rate),
+                notional: 1. / (end - start),
+                strike: f,
+                is_caplet: true,
+            };
+            let p = try_price_fmm_caplet(&m, &cap).unwrap();
+            let expected =
+                m.initial_ois_df(1).unwrap() * (f + 0.02) * 0.2 * te.sqrt() * 0_f64.norm_pdf();
+            assert!((p.price / expected - 1.).abs() < 1e-13);
+            assert_eq!(p.price, p.shifted_black_price);
+            if t >= 1e-16 {
+                let cfg = FmmMcConfig {
+                    n_paths: 512,
+                    min_steps_per_period: 1,
+                    steps_per_year: 2,
+                    ..Default::default()
+                };
+                let mc = try_price_fmm_caplets_mc(&m, &[cap], &cfg).unwrap()[0];
+                assert!(mc.value > 0. && (mc.value - expected).abs() <= 4. * mc.std_error);
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_volatility_atm_vega_retains_correlation_with_the_variance_driver() {
+    // Independent integration of (1 - Re phi(u)) / (pi u^2) for the
+    // normalized limiting martingale integral sqrt(V) dW, T = V0 = 1.
+    type D = Dual<1>;
+    let c = D::from_value;
+    for (rho, expected) in [
+        (0., 0.3929236604110479),
+        (-0.8, 0.39194102764983596),
+        (0.8, 0.39194102764983596),
+    ] {
+        for vol in [0., 1e-200, 1e-16, 1e-12] {
+            let m = build_sample_multicurve_model(
+                vec![1., 1.5],
+                c(-0.01),
+                c(0.01),
+                vec![D::variable(vol, 0)],
+                vec![c(0.24)],
+                c(0.02),
+                FmmSvDynamics::HestonCir {
+                    v0: c(1.),
+                    kappa_v: c(1.5),
+                    theta_v: c(1.),
+                    xi_v: c(1.),
+                },
+                c(rho),
+                1.,
+            );
+            let f = m.initial_ois_forwards[0];
+            let cap = FmmCapletSpec {
+                period_idx: 0,
+                kind: FmmCapletKind::Ois(RfrRateType::ForwardLooking),
+                notional: c(1. / (m.initial_ois_df(1).unwrap().val * 0.5 * (f.val + 0.02))),
+                strike: f,
+                is_caplet: true,
+            };
+            let p = try_price_fmm_caplet(&m, &cap).unwrap();
+            if vol > 0. {
+                assert!((p.price.val / vol - expected).abs() < 1e-12);
+            }
+            assert!((p.price.d[0] - expected).abs() < 1e-12);
+            assert!((p.shifted_black_price.d[0] - 0_f64.norm_pdf()).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn very_small_atm_volatility_scales_linearly_and_cash_is_checked() {
+    for sigma in [1e-16, 1e-200] {
+        let m = single_cap_model(sigma);
+        let fwd = m.initial_ois_forwards[0];
+        let cap = FmmCapletSpec {
+            period_idx: 0,
+            kind: FmmCapletKind::Ois(RfrRateType::ForwardLooking),
+            notional: sigma.recip(),
+            strike: fwd,
+            is_caplet: true,
+        };
+        let unit = m.initial_ois_df(1).unwrap() * 0.5 * (fwd + 0.02) / std::f64::consts::TAU.sqrt();
+        let pv = try_price_fmm_caplet(&m, &cap).unwrap().price;
+        assert!((pv / unit - 1.).abs() < 2e-14, "{pv} vs {unit}");
+    }
+}
+
+#[test]
+fn unrepresentable_bonds_and_cash_fail_without_leaving_trial_risk() {
+    let _guard = TapeScope::guard_with_hessian();
+    let n = TapeScope::with_active(|t| t.input(1e308));
+    let c = TapeVar::from_f64;
+    let mut m = single_cap_model(c(0.));
+    let cap = FmmCapletSpec {
+        period_idx: 0,
+        kind: FmmCapletKind::Ibor,
+        notional: n,
+        strike: c(-100.),
+        is_caplet: true,
+    };
+    TapeScope::set_mark();
+    let before = TapeScope::with_active(|t| (t.len(), t.mark()));
+    assert!(try_price_fmm_caplet(&m, &cap).is_err());
+    m.tenor_times[0] = 0.;
+    assert!(try_price_fmm_caplet(&m, &cap).is_err());
+    m.tenor_times[0] = 1.;
+    m.initial_df_t0 = n;
+    m.initial_ois_forwards[0] = c(-1.75);
+    assert!(m.initial_ois_df(1).is_err());
+    assert!(m.ois_par_swap_rate_and_annuity(0, 1).is_err());
+    assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), before);
+    m.initial_df_t0 = c(4.);
+    m.initial_ois_forwards[0] = c(0.);
+    m.ibor_vols[0] = c(0.);
+    let cap = FmmCapletSpec {
+        strike: m.initial_ibor_forwards[0] - 0.01,
+        ..cap
+    };
+    let pv = try_price_fmm_caplet(&m, &cap).unwrap().price;
+    assert!((pv.val / 2e306 - 1.).abs() < 1e-14);
+    assert!((TapeScope::gradient_from(pv).gradient(n) - 0.02).abs() < 1e-15);
+}
+
+#[test]
+fn correlation_boundary_checks_all_signed_third_loadings() {
+    for n in [3, 4, 5, 9] {
+        for sign in [-1., 1.] {
+            let mut rows = vec![vec![0.; n]; n];
+            for (i, row) in rows.iter_mut().enumerate() {
+                row[i] = 1.;
+            }
+            rows[n - 1][1] = sign;
+            rows[1][n - 1] = sign;
+            rows[1][0] = 0.2;
+            rows[0][1] = 0.2;
+            for delta in [0., 1e-7, 1e-12] {
+                rows[n - 1][0] = sign * 0.2 + delta;
+                rows[0][n - 1] = rows[n - 1][0];
+                assert_eq!(
+                    validate_correlation_matrix(&rows.concat(), n).is_ok(),
+                    delta == 0.
+                );
+                assert_eq!(
+                    ql_rates::validate_correlation_psd(&rows).is_ok(),
+                    delta == 0.
+                );
+                let resets = (1..=n).map(|i| i as f64).collect::<Vec<_>>();
+                assert_eq!(
+                    ql_rates::TenorCovariance::flat(&resets, &vec![0.1; n], &[1.], &rows.concat())
+                        .is_ok(),
+                    delta == 0.
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_swap_vol_preserves_extreme_scales_and_a_perfect_hedge_residual() {
+    for n in [2, 3, 5] {
+        let mut model = build_sample_multicurve_model(
+            (1..=n + 1).map(|k| k as f64).collect(),
+            0.01,
+            0.01,
+            vec![0.1; n],
+            vec![0.2; n],
+            0.01,
+            FmmSvDynamics::DisplacedSabr { nu: 0. },
+            0.,
+            1.,
+        );
+        model.initial_ois_forwards.fill(0.);
+        model.initial_ibor_forwards.fill(0.);
+        let dim = 2 * n + 1;
+        model.correlation.fill(0.);
+        for i in 0..dim {
+            model.correlation[i * dim + i] = 1.;
+        }
+        let ois = FmmSwaptionKind::Ois(RfrRateType::ForwardLooking);
+        for sigma in [1e-200, 1e200] {
+            model.ois_vols.fill(sigma);
+            model.ibor_vols.fill(sigma);
+            for kind in [ois, FmmSwaptionKind::Ibor] {
+                let v = try_project_fmm_swaption(&model, 0, n, 1., kind)
+                    .unwrap()
+                    .effective_vol;
+                assert!(
+                    (v / sigma - 1. / (n as f64).sqrt()).abs() < 2e-15,
+                    "n={n} sigma={sigma} v={v}"
+                );
+            }
+        }
+        model.ois_vols.fill(0.3000000001 / (n - 1) as f64);
+        model.ois_vols[0] = 0.3;
+        let sign = |i| if i <= 1 { 1. } else { -1. };
+        for i in 0..=n {
+            for j in 0..=n {
+                model.correlation[i * dim + j] = sign(i) * sign(j);
+            }
+        }
+        let p = try_project_fmm_swaption(&model, 0, n, 1., ois).unwrap();
+        let c = &p.ois_jacobian_weights;
+        let expected = c
+            .iter()
+            .enumerate()
+            .fold(0., |sum, (i, &w)| sum + sign(i + 1) * w * model.ois_vols[i]);
+        assert!((p.effective_vol / expected.abs() - 1.).abs() < 1e-14);
+        assert_eq!(p.effective_rho_sv, -1.);
+    }
+}
+
+#[test]
+fn ibor_sabr_uses_the_pre_displacement_gap_and_reduces_to_normal_limit() {
+    let mut model = single_cap_model(0.);
+    model.initial_ibor_forwards[0] = 0.;
+    let shift = 1e16;
+    model.ibor_displacements[0] = shift;
+    model.ibor_vols[0] = 0.01 / shift;
+    model.dynamics = FmmSvDynamics::DisplacedSabr { nu: 0.5 };
+    let dim = 3;
+    model.correlation.fill(0.);
+    for i in 0..dim {
+        model.correlation[i * dim + i] = 1.;
+    }
+    let cap = FmmCapletSpec {
+        period_idx: 0,
+        kind: FmmCapletKind::Ibor,
+        notional: 1.,
+        strike: 0.01,
+        is_caplet: true,
+    };
+    let value = try_price_fmm_caplet(&model, &cap).unwrap();
+    // In the infinite-displacement limit z = −0.5 and z/chi = 0.5/asinh(0.5).
+    let normal = 0.01 * (0.5 / 0.5_f64.asinh()) * (1. + 0.25 / 12.);
+    let z = -0.01 / normal;
+    let expected =
+        (normal * z.norm_pdf() - 0.01 * z.norm_cdf()) * model.initial_ois_df(1).unwrap() * 0.5;
+    assert!(
+        (value.price / expected - 1.).abs() < 1e-13,
+        "{value:?} vs {expected}"
+    );
+}
+
+#[test]
+fn fast_variance_reversion_preserves_fixed_variance_caplet_paths() {
+    let price = |kappa_v| {
+        let mut model = single_cap_model(0.12);
+        model.dynamics = FmmSvDynamics::HestonCir {
+            v0: 1.,
+            kappa_v,
+            theta_v: 1.,
+            xi_v: 0.,
+        };
+        let spec = FmmCapletSpec {
+            period_idx: 0,
+            kind: FmmCapletKind::Ois(RfrRateType::ForwardLooking),
+            notional: 1.,
+            strike: model.initial_ois_forwards[0],
+            is_caplet: true,
+        };
+        let cfg = FmmMcConfig {
+            n_paths: 512,
+            min_steps_per_period: 1,
+            steps_per_year: 2,
+            ..Default::default()
+        };
+        let exact = try_price_fmm_caplet(&model, &spec).unwrap().price;
+        let mc = try_price_fmm_caplets_mc(&model, &[spec], &cfg).unwrap()[0];
+        assert!((mc.value - exact).abs() <= 4. * mc.std_error);
+        mc.value
+    };
+    assert!((price(0.1) - price(1000.)).abs() < 1e-15);
+}
+
+#[test]
+fn remote_heston_caplet_respects_conditional_second_moment_bound() {
+    let model = build_sample_multicurve_model(
+        vec![1., 1.5],
+        -0.01,
+        0.01,
+        vec![1e-6],
+        vec![0.24],
+        0.02,
+        FmmSvDynamics::HestonCir {
+            v0: 1.,
+            kappa_v: 1.5,
+            theta_v: 1.,
+            xi_v: 1.,
+        },
+        0.,
+        1.,
+    );
+    let f = model.initial_ois_forwards[0];
+    let gap = 1e-4;
+    let spec = FmmCapletSpec {
+        period_idx: 0,
+        kind: FmmCapletKind::Ois(RfrRateType::ForwardLooking),
+        notional: 1.,
+        strike: f + gap,
+        is_caplet: true,
+    };
+    // At rho=0 and T=1, E[Y^2]/Y0^2 = exp(A+B), B'=1e-12-1.5B+B^2/2,
+    // A'=1.5B. Thus B <= 1e-12 t, and Var(Y) <= 2e-12 Y0^2.
+    // For X=Y-Y0, (X-gap)+ <= X^2/(4 gap).
+    let max_cash = model.initial_ois_df(1).unwrap() * 0.5 * 2e-12 * (f + 0.02).powi(2) / (4. * gap);
+    let pv = try_price_fmm_caplet(&model, &spec).unwrap().price;
+    assert!((0. ..=max_cash).contains(&pv), "pv={pv}, bound={max_cash}");
+}
+
+#[test]
+fn caplet_calibration_nested_quote_delta_includes_inverse_black_curvature() {
+    use ql_ad::Jet1;
+    fn calibrate<T: Real>(price: T) -> Jet1<T> {
+        let initial = single_cap_model(Jet1::from_f64(0.3));
+        let quote = single_cap_quote(initial.initial_ois_forwards[0], Jet1::variable(price), 1.);
+        let fit = try_calibrate_fmm_rfr_sv(&initial, &[quote], &single_cap_config()).unwrap();
+        fit.model.ois_vols[0]
+    }
+
+    let initial = single_cap_model(0.3);
+    let f = initial.initial_ois_forwards[0];
+    let a = initial.initial_ois_df(1).unwrap() * 0.5 * (f + 0.02);
+    let price = a * (2. * 0.1_f64.norm_cdf() - 1.);
+    let vega = a * 0.1_f64.norm_pdf();
+    let sigma = calibrate(Dual::<1>::variable(price, 0));
+    // For the annual ATM displaced call, d²sigma/dprice² = sigma/(4 vega²).
+    assert!((sigma.v.val - 0.2).abs() < 2e-13);
+    assert!((sigma.v.d[0] * vega - 1.).abs() < 1e-12);
+    assert!((sigma.dv.val * vega - 1.).abs() < 1e-12);
+    assert!((sigma.dv.d[0] * vega * vega - 0.05).abs() < 1e-12);
+    // Differentiating once more gives (1/4 + sigma²/8)/vega³.
+    let sigma = calibrate(Dual2::<1>::variable(price, 0));
+    assert!((sigma.dv.d2[0][0] * vega.powi(3) - 0.255).abs() < 1e-12);
+}
+
+#[test]
+fn accrual_moments_partition_the_period_at_steep_and_flat_decays() {
+    for q in [1e-10, 0.125, 0.9, 1., 8., 100., 512., 4096.] {
+        let (_, _, bridge) = accrual_decay_moments(0., 1., q, 0., 1.);
+        let expected = q / (q + 1.) / (2. * q + 1.).sqrt();
+        assert!((bridge / expected - 1.).abs() < 5e-14, "{q} {bridge}");
+        let (mut sum1, mut sum2) = (0., 0.);
+        for k in 0..16 {
+            let (g, g2, b) = accrual_decay_moments(0., 1., q, k as f64 / 16., (k + 1) as f64 / 16.);
+            assert!((g * g + b * b - g2).abs() < 5e-15);
+            sum1 += g / 16.;
+            sum2 += g2 / 16.;
+        }
+        assert!((sum1 * (q + 1.) - 1.).abs() < 5e-14, "{q} {sum1}");
+        assert!((sum2 * (2. * q + 1.) - 1.).abs() < 5e-14, "{q} {sum2}");
+    }
+    let h = 2f64.powi(-55);
+    let s = accrual_decay_moments(0., 1., 0.5, 0., h).2;
+    assert!((s * 12_f64.sqrt() / h - 0.5).abs() < 1e-14);
+}
+
+fn annual_ois<T: Real>(sigma: T) -> (FmmRfrSvModel<T>, FmmCapletSpec<T>) {
+    let c = T::from_f64;
+    let mut m = single_cap_model(sigma);
+    m.tenor_times = vec![0., 1.];
+    m.initial_df_t0 = T::one();
+    m.initial_ois_forwards[0] = c(0.03);
+    m.ois_displacements[0] = c(0.01);
+    let spec = FmmCapletSpec {
+        period_idx: 0,
+        kind: FmmCapletKind::Ois(RfrRateType::BackwardLooking),
+        is_caplet: true,
+        notional: T::one(),
+        strike: c(0.03),
+    };
+    (m, spec)
+}
+
+#[test]
+fn deterministic_cir_integrates_variance_together_with_backward_accrual() {
+    // At q=1 the three integrals of (1-t)^j E[V_t] are elementary.
+    let c = Dual2::<1>::from_value;
+    let k = Dual2::variable(4., 0);
+    let y = c(1.) / k;
+    let decay = -(-k).exp_m1() / k;
+    let a0 = c(0.1) + decay * 3.9;
+    let a1 = c(0.05) + y * (c(1.) - decay) * 3.9;
+    let a2 = c(0.1 / 3.) + y * (c(1.) - y * (c(1.) - decay) * 2.) * 3.9;
+    let (mut m, cap) = annual_ois(c(0.3));
+    m.correlation.fill(c(1.));
+    m.dynamics = FmmSvDynamics::HestonCir {
+        v0: c(4.),
+        kappa_v: k,
+        theta_v: c(0.1),
+        xi_v: c(0.),
+    };
+    let black = ql_vol::black76_undiscounted(c(0.04), c(0.04), c(0.3), a2, true) / 1.03;
+    let check = |x: Dual2<1>, y: Dual2<1>| {
+        assert!((x.val - y.val).abs() < 3e-15, "{x:?} vs {y:?}");
+        assert!((x.d1[0] - y.d1[0]).abs() < 3e-15, "{x:?} vs {y:?}");
+        assert!((x.d2[0][0] - y.d2[0][0]).abs() < 3e-15, "{x:?} vs {y:?}");
+    };
+    check(try_price_fmm_caplet_black76_limit(&m, &cap).unwrap(), black);
+    check(try_price_fmm_caplet(&m, &cap).unwrap().price, black);
+    // One terminal-measure step is exact here. Reconstruct the Gaussian
+    // integral from its projection on the variance shock and its residual.
+    let cfg = FmmMcConfig {
+        n_paths: 2,
+        steps_per_year: 1,
+        min_steps_per_period: 1,
+        ..Default::default()
+    };
+    let [z, b, _, _] = ql_math::PhiloxRng::new(cfg.seed).normal4(0, 0);
+    let w = a1 / a0.sqrt();
+    let shock = w * z + (a2 - w * w).sqrt() * b;
+    let path = (shock.abs() * 0.3 - a2 * 0.045).exp_m1().max_val(c(0.)) * (0.02 / 1.03);
+    check(
+        try_price_fmm_caplets_mc(&m, &[cap], &cfg).unwrap()[0].value,
+        path,
+    );
+    // At very high reversion the tiny Hessian is still determined by
+    // the initial transient. Here exp(-k) rounds to zero.
+    let k = Dual2::variable(1e6, 0);
+    m.dynamics = FmmSvDynamics::HestonCir {
+        v0: c(0.01),
+        kappa_v: k,
+        theta_v: c(1.5),
+        xi_v: c(0.),
+    };
+    let y = c(1.) / k;
+    let variance = c(0.5) - y * (c(1.) - y * (c(1.) - y) * 2.) * 1.49;
+    let expected = ql_vol::black76_undiscounted(c(0.04), c(0.04), c(0.3), variance, true) / 1.03;
+    let price = try_price_fmm_caplet(&m, &cap).unwrap().price;
+    assert!(
+        (price.d2[0][0] / expected.d2[0][0] - 1.).abs() < 1e-12,
+        "{price:?} vs {expected:?}"
+    );
+}
+
+#[test]
+fn fmm_prices_and_pair_errors_respect_variance_and_cash_units() {
+    let cfg = FmmMcConfig {
+        n_paths: 32,
+        ..Default::default()
+    };
+    let value = |unit: f64, notional: f64| {
+        let (mut m, mut cap) = annual_ois(0.3 / unit);
+        m.dynamics = FmmSvDynamics::HestonCir {
+            v0: unit * unit,
+            kappa_v: 1.,
+            theta_v: unit * unit,
+            xi_v: 0.5 * unit,
+        };
+        m.ibor_vols[0] /= unit;
+        cap.notional = notional;
+        let analytic = try_price_fmm_caplet(&m, &cap).unwrap();
+        let mc = try_price_fmm_caplets_mc(&m, &[cap], &cfg).unwrap()[0];
+        [analytic.price, mc.value, mc.std_error].map(|p| p / notional)
+    };
+    let reference = value(1., 1.);
+    for (unit, notional) in [
+        (1., 1e-180),
+        (1., 1e180),
+        (1e-10, 1.),
+        (1e-100, 1.),
+        (1e100, 1.),
+    ] {
+        for (x, y) in value(unit, notional).into_iter().zip(reference) {
+            assert!(
+                (x / y - 1.).abs() < 5e-12,
+                "{unit:e} {notional:e} {x} vs {y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn small_rate_increments_survive_at_the_caplet_and_swaption_strike() {
+    let sigma = 1e-20;
+    let (mut model, mut cap) = annual_ois(sigma);
+    model.tenor_times = vec![1., 2.];
+    model.correlation.fill(1.);
+    model.ibor_vols[0] = sigma;
+    let cfg = FmmMcConfig {
+        n_paths: 2,
+        steps_per_year: 1,
+        min_steps_per_period: 1,
+        ..Default::default()
+    };
+    let z = ql_math::PhiloxRng::new(cfg.seed).normal4(0, 0)[0].abs();
+    let forward = RfrRateType::ForwardLooking;
+    for (kind, swap, fwd, disp) in [
+        (
+            FmmCapletKind::Ibor,
+            FmmSwaptionKind::Ibor,
+            model.initial_ibor_forwards[0],
+            model.ibor_displacements[0],
+        ),
+        (
+            FmmCapletKind::Ois(forward),
+            FmmSwaptionKind::Ois(forward),
+            0.03,
+            0.01,
+        ),
+    ] {
+        cap.kind = kind;
+        cap.strike = fwd;
+        let swpt = FmmSwaptionSpec {
+            start_idx: 0,
+            end_idx: 1,
+            exercise_time: 1.,
+            kind: swap,
+            strike: fwd,
+            notional: 1.,
+            is_payer: true,
+        };
+        let expected = 0.5 * (fwd + disp) * sigma * z / 1.03;
+        for pv in [
+            try_price_fmm_caplets_mc(&model, &[cap], &cfg).unwrap()[0].value,
+            try_price_fmm_swaptions_mc(&model, &[swpt], &cfg).unwrap()[0].value,
+        ] {
+            assert!((pv / expected - 1.).abs() < 1e-13, "{pv} vs {expected}");
+        }
+    }
+}
+
+#[test]
+fn qe_blends_normalized_rate_factors_for_all_thresholds() {
+    // The last IBOR fixing is a martingale. With deterministic OIS and
+    // perfect anti-correlation the two pure QE factors can be observed
+    // directly by moving the blend window while reusing the normal draws.
+    let c = Dual2::<1>::from_value;
+    let (mut model, _) = annual_ois(c(0.));
+    model.tenor_times = vec![1., 2.];
+    model.initial_ois_forwards[0] = c(0.);
+    model.initial_ibor_forwards[0] = c(0.03);
+    model.ibor_displacements[0] = c(0.01);
+    model.ibor_vols[0] = Dual2::variable(1., 0);
+    model.correlation = [1., 1., -1., 1., 1., -1., -1., -1., 1.].map(c).to_vec();
+    model.dynamics = FmmSvDynamics::HestonCir {
+        v0: c(1.),
+        kappa_v: c(0.),
+        theta_v: c(1.),
+        xi_v: c(1.5_f64.sqrt()),
+    };
+    let value = |psi_critical, psi_blend_half_width| {
+        let cfg = FmmMcConfig {
+            psi_critical,
+            psi_blend_half_width,
+            n_paths: 8,
+            steps_per_year: 1,
+            min_steps_per_period: 1,
+            ..Default::default()
+        };
+        try_fmm_mc_martingale_diagnostics(&model, &cfg)
+            .unwrap()
+            .ibor_fras[0]
+            .value
+    };
+    let low = value(1.7, 0.05);
+    let high = value(1.3, 0.05);
+    assert!((low.val - high.val).abs() > 1e-5);
+    for (mid, width) in [(1.5, 0.25), (1.4, 0.2), (1.6, 0.125)] {
+        let t = (1.5 - mid + width) / (2. * width);
+        let w = t * t * t * (10. - 15. * t + 6. * t * t);
+        let expected = low * (1. - w) + high * w;
+        let y = value(mid, width);
+        assert!(
+            (y.val - expected.val).abs() < 2e-15,
+            "{y:?} vs {expected:?}"
+        );
+        assert!((y.d1[0] - expected.d1[0]).abs() < 2e-15);
+        assert!((y.d2[0][0] - expected.d2[0][0]).abs() < 2e-15);
+    }
+}
+
+#[test]
+fn forward_variance_clock_retains_fractional_decay_and_right_curvature() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let (mut model, cap) = annual_ois(c(0.3));
+    let v0 = 1e-20;
+    model.dynamics = FmmSvDynamics::HestonCir {
+        v0: c(v0),
+        kappa_v: J::variable(0., 0),
+        theta_v: c(1.),
+        xi_v: c(0.),
+    };
+    for q in [0.075, 0.5, 1.3, 1e5] {
+        model.decay_exponents[0] = q;
+        // At zero speed the first two derivatives integrate t and
+        // -t² against (1-t)^(2q) on [0,1].
+        let p = 2. * q + 1.;
+        let first = (1. - v0) / (p * (p + 1.));
+        let w = J {
+            val: v0 / p,
+            d1: [first],
+            d2: [[-2. * first / (p + 2.)]],
+        };
+        let expected = ql_vol::black76_undiscounted(c(0.04), c(0.04), c(0.3), w, true) / 1.03;
+        let y = try_price_fmm_caplet(&model, &cap).unwrap().price;
+        assert!((y.val / expected.val - 1.).abs() < 1e-12);
+        assert!((y.d1[0] / expected.d1[0] - 1.).abs() < 1e-12);
+        assert!(
+            (y.d2[0][0] / expected.d2[0][0] - 1.).abs() < 1e-12,
+            "{q} {y:?} vs {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn qe_custom_windows_keep_a_normalized_law_near_the_two_branch_limits() {
+    let psi = 1.0001_f64;
+    let blend = [1.00001, 1.00003];
+    // Integrate over the original Gaussian driver, splitting at the atom.
+    let z0 = ql_math::inv_norm_cdf_f64((psi - 1.) / (psi + 1.));
+    let mut mean = 0.;
+    let mut factor = 0.;
+    let endpoints = [-12., z0 - 0.01, z0, z0 + 0.01, 0., 12.];
+    for pair in endpoints.windows(2) {
+        let width = pair[1] - pair[0];
+        for (u, w) in ql_math::quadrature::gauss_legendre(32).unit_interval() {
+            let z = pair[0] + width * u;
+            let (v, log) = ql_models::smooth_cir_qe_with_blend(1., psi.sqrt(), 1., z, -1., blend);
+            mean += v * z.norm_pdf() * w * width;
+            factor += log.exp() * z.norm_pdf() * w * width;
+        }
+    }
+    assert!((mean - 1.).abs() < 1e-10, "{mean}");
+    assert!((factor - 1.).abs() < 1e-10, "{factor}");
+    // Near two, the quadratic moment can hit its pole first.
+    let (_, log) =
+        ql_models::smooth_cir_qe_with_blend(1., 1.99_f64.sqrt(), 1., 0.3, 1.5, [1.95, 1.99998]);
+    assert!(log.is_finite());
+}
+
+#[test]
+fn swaption_clocks_and_black_limits_validate_the_original_terms() {
+    let (mut model, cap) = annual_ois(0.3);
+    let kind = FmmSwaptionKind::Ois(RfrRateType::BackwardLooking);
+    let cfg = FmmMcConfig {
+        n_paths: 2,
+        ..Default::default()
+    };
+    for start in [0., 1e-14, 0.5] {
+        model.tenor_times = vec![start, start + 1.];
+        let late = start.next_up();
+        let s = FmmSwaptionSpec {
+            start_idx: 0,
+            end_idx: 1,
+            exercise_time: late,
+            kind,
+            notional: 1.,
+            strike: 0.03,
+            is_payer: true,
+        };
+        assert!(try_project_fmm_swaption(&model, 0, 1, late, kind).is_err());
+        assert!(try_price_fmm_swaption(&model, &s).is_err());
+        assert!(try_price_fmm_swaptions_mc(&model, &[s], &cfg).is_err());
+        for time in [late, 0., start.next_down()] {
+            let bad = FmmSwaptionSpec {
+                exercise_time: time,
+                ..s
+            };
+            assert!(try_price_fmm_swaption_realized_in_arrears_mc(&model, &bad, &cfg).is_err());
+        }
+    }
+    for dynamics in [
+        FmmSvDynamics::HestonCir {
+            v0: 1.,
+            kappa_v: 1.,
+            theta_v: 1.,
+            xi_v: f64::NAN,
+        },
+        FmmSvDynamics::DisplacedSabr { nu: -0.1 },
+    ] {
+        model.dynamics = dynamics;
+        assert!(try_price_fmm_caplet_black76_limit(&model, &cap).is_err());
+    }
+}
+fn annual_sabr<T: Real>(
+    sigma: T,
+    rho: T,
+    nu: T,
+) -> (FmmRfrSvModel<T>, FmmCapletSpec<T>, FmmMcConfig) {
+    // A unit IBOR caplet with deterministic discounting is a SABR call.
+    let (mut m, mut cap) = annual_ois(T::zero());
+    let c = T::from_f64;
+    m.tenor_times = vec![1., 2.];
+    m.initial_ois_forwards[0] = c(0.);
+    m.initial_ibor_forwards[0] = c(1.);
+    m.ibor_displacements[0] = c(0.);
+    m.ibor_vols[0] = sigma;
+    m.dynamics = FmmSvDynamics::DisplacedSabr { nu };
+    m.correlation = vec![c(1.), c(0.), rho, c(0.), c(1.), c(0.), rho, c(0.), c(1.)];
+    cap.kind = FmmCapletKind::Ibor;
+    cap.strike = c(1.);
+    let cfg = FmmMcConfig {
+        steps_per_year: 1,
+        min_steps_per_period: 1,
+        ..Default::default()
+    };
+    (m, cap, cfg)
+}
+
+#[test]
+fn sabr_one_step_matches_published_fd_prices_and_the_terminal_forward() {
+    // Choi, Hu & Kwok (arXiv:2408.01898, Table 1). F = K = T = 1, beta = 1.
+    for (rho, nu, price) in [
+        (-0.75, 0.2, 0.07910),
+        (-0.50, 0.2, 0.07942),
+        (-0.25, 0.2, 0.07969),
+        (-0.75, 0.4, 0.07860),
+        (-0.75, 0.6, 0.07811),
+    ] {
+        let (m, cap, mut cfg) = annual_sabr(0.2, rho, nu);
+        cfg.n_paths = 65_536;
+        let x = try_price_fmm_caplets_mc(&m, &[cap], &cfg).unwrap()[0];
+        assert!(
+            (x.value - price).abs() <= 4. * x.std_error + 2e-5,
+            "{rho} {nu} {x:?}"
+        );
+    }
+    // A trapezoidal variance clock misses this forward by roughly 1%.
+    let (m, _, cfg) = annual_sabr(1., -1., 1.);
+    let x = try_fmm_mc_martingale_diagnostics(&m, &cfg)
+        .unwrap()
+        .ibor_fras[0];
+    assert!((x.value - 1.).abs() <= 4. * x.std_error, "{x:?}");
+}
+
+#[test]
+fn sabr_variance_bridge_keeps_its_derivatives_at_zero_vol_of_vol() {
+    type J = Dual2<1>;
+    let (m, _, mut cfg) = annual_sabr(J::from_value(1.), J::from_value(-1.), J::variable(0., 0));
+    cfg.n_paths = 2;
+    let rng = ql_math::PhiloxRng::new(cfg.seed);
+    let z = rng.normal4(0, 0)[0];
+    let b = rng.normal4(1 << 63, 0)[0] / 3_f64.sqrt();
+    // At rho = -1 there is no orthogonal rate shock. Expand the exact
+    // volatility integral and the shifted lognormal's first two moments.
+    let path = |z: f64, b: f64| {
+        let i = J {
+            val: z,
+            d1: [(z * z - 1.) * 0.5],
+            d2: [[z.powi(3) / 3. - z]],
+        };
+        let v = J {
+            val: 1.,
+            d1: [z + b],
+            d2: [[(4. * z * z - 1.) / 3. + 2. * z * b + (b * b - 1. / 3.) * 6. / 5.]],
+        };
+        (-i - v * 0.5).exp()
+    };
+    let expected = (path(z, b) + path(-z, -b)) * 0.5;
+    let y = try_fmm_mc_martingale_diagnostics(&m, &cfg)
+        .unwrap()
+        .ibor_fras[0]
+        .value;
+    assert!((y.val - expected.val).abs() < 2e-14);
+    assert!(
+        (y.d1[0] - expected.d1[0]).abs() < 2e-14,
+        "{y:?} vs {expected:?}"
+    );
+    assert!(
+        (y.d2[0][0] - expected.d2[0][0]).abs() < 2e-14,
+        "{y:?} vs {expected:?}"
+    );
+}
+
+#[test]
+fn swaption_batch_keeps_caller_order_with_shared_exercise_times() {
+    let (model, _, mut cfg) = annual_sabr(0.2, -0.5, 0.3);
+    cfg.n_paths = 32;
+    cfg.steps_per_year = 4;
+    // All exercise times are already on the grid, so each standalone
+    // estimate sees exactly the same random coordinates through exercise.
+    let specs = [(1., 1.), (0.5, 0.95), (1., 1.1), (0.75, 1.)].map(|(exercise_time, strike)| {
+        FmmSwaptionSpec {
+            exercise_time,
+            strike,
+            start_idx: 0,
+            end_idx: 1,
+            kind: FmmSwaptionKind::Ibor,
+            is_payer: true,
+            notional: 1.,
+        }
+    });
+    let batch = try_price_fmm_swaptions_mc(&model, &specs, &cfg).unwrap();
+    for (s, x) in specs.into_iter().zip(batch) {
+        assert_eq!(
+            x,
+            try_price_fmm_swaptions_mc(&model, &[s], &cfg).unwrap()[0]
+        );
+    }
 }

@@ -1,16 +1,19 @@
 use super::joint_and_svd::{
     CbCalibrationHessian, JointFitSettings, analytic_afv_compatible, jacobian_spectrum,
-    joint_evaluation, joint_quote_sensitivities, ordered_sum, solve_joint_lm, underidentified,
+    joint_evaluation, joint_quote_sensitivities, normalize_joint_weights, ordered_sum,
+    solve_joint_lm, solve_two, underidentified,
 };
 use crate::afv::{AfvPdeConfig, AfvPdeIftGreeksReport, price_afv_pde_with_ift_from_origin};
-use crate::analytics::accrued_interest_per_100;
+use crate::analytics::{accrued_interest_per_100, future_bond_cashflows};
 use crate::diagnostics::DiagnosticsRequest;
 use crate::errors::CbPricingError;
 use crate::market::ConvertibleMarketSnapshot;
 use crate::resolve::ResolvedConvertibleBond;
+use crate::risk::cash_to_per_100;
 use crate::risk::{CbModel, CbPricingRequest, RiskRequest, try_price_cb};
+use ql_ad::ScaledJetCoeff;
 use ql_credit::SurvivalProbabilityCurve;
-use ql_math::brent_solve;
+use ql_math::try_brent_solve;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,130 +166,7 @@ impl CbCalibrator {
         quotes: &[CalibrationQuote],
         objective: &CbCalibrationObjective,
     ) -> Result<CalibrationResult, CbPricingError> {
-        if quotes.is_empty() {
-            return Err(CbPricingError::InvalidRequest(
-                "at least one calibration quote is required".into(),
-            ));
-        }
-        for quote in quotes {
-            validate_quote(quote, objective)?;
-        }
-        let base_request = calibration_pricing_request(model);
-        let base_model = try_price_cb(contract, market, &base_request)?.model_price;
-        let mut objective_fn = |oas: f64| {
-            let bumped = apply_oas_shift(market, oas, objective.oas_shift_mode);
-            let report = try_price_cb(contract, &bumped, &base_request)
-                .map(|report| report.model_price)
-                .unwrap_or(f64::NAN);
-            let residual = quotes
-                .iter()
-                .map(|quote| {
-                    let model = match quote.convention {
-                        QuoteConvention::Oas => oas,
-                        _ => model_quote_value_with_market(
-                            contract,
-                            &bumped,
-                            report,
-                            quote.convention,
-                        )
-                        .unwrap_or(f64::NAN),
-                    };
-                    robust_weighted_residual(model - quote.target, quote, objective)
-                })
-                .sum::<f64>();
-            residual / quotes.len() as f64
-        };
-        let zero = objective_fn(0.0);
-        if zero.is_finite() && zero.abs() <= 1e-10 {
-            return checked_scalar_result(
-                CalibrationResult {
-                    parameter: 0.0,
-                    model_price: base_model,
-                    residual: zero,
-                    diagnostics: CalibrationDiagnostics {
-                        parameter_count: 1,
-                        quote_count: quotes.len(),
-                        jacobian_rank: 1,
-                        condition_number: 1.0,
-                        residuals: quotes
-                            .iter()
-                            .map(|quote| {
-                                let model = match quote.convention {
-                                    QuoteConvention::Oas => 0.0,
-                                    _ => model_quote_value_with_market(
-                                        contract,
-                                        market,
-                                        base_model,
-                                        quote.convention,
-                                    )
-                                    .unwrap_or(f64::NAN),
-                                };
-                                model - quote.target
-                            })
-                            .collect(),
-                        message: "stationary signed-score compromise; inspect individual residuals"
-                            .into(),
-                    },
-                },
-                objective.robust_loss,
-            );
-        }
-        let (parameter, _low, _high) = solve_bracketed_1d_calibration(
-            &mut objective_fn,
-            -0.5,
-            0.5,
-            "calibration objective returned a non-finite value",
-        )?;
-        let calibrated_market = apply_oas_shift(market, parameter, objective.oas_shift_mode);
-        let model_price = try_price_cb(contract, &calibrated_market, &base_request)?.model_price;
-        let residual = quotes
-            .iter()
-            .map(|quote| {
-                let model = match quote.convention {
-                    QuoteConvention::Oas => parameter,
-                    _ => model_quote_value_with_market(
-                        contract,
-                        &calibrated_market,
-                        model_price,
-                        quote.convention,
-                    )
-                    .unwrap_or(f64::NAN),
-                };
-                robust_weighted_residual(model - quote.target, quote, objective)
-            })
-            .sum::<f64>()
-            / quotes.len() as f64;
-        checked_scalar_result(
-            CalibrationResult {
-                parameter,
-                model_price,
-                residual,
-                diagnostics: CalibrationDiagnostics {
-                    parameter_count: 1,
-                    quote_count: quotes.len(),
-                    jacobian_rank: 1,
-                    condition_number: 1.0,
-                    residuals: quotes
-                        .iter()
-                        .map(|quote| {
-                            let model = match quote.convention {
-                                QuoteConvention::Oas => parameter,
-                                _ => model_quote_value_with_market(
-                                    contract,
-                                    &calibrated_market,
-                                    model_price,
-                                    quote.convention,
-                                )
-                                .unwrap_or(f64::NAN),
-                            };
-                            model - quote.target
-                        })
-                        .collect(),
-                    message: "one-dimensional implied OAS solved with bracketed root".into(),
-                },
-            },
-            objective.robust_loss,
-        )
+        calibrate_scalar_quotes(contract, market, model, quotes, objective, ScalarAxis::Oas)
     }
 
     pub fn implied_volatility(
@@ -296,109 +176,12 @@ impl CbCalibrator {
         quote: &CalibrationQuote,
         objective: &CbCalibrationObjective,
     ) -> Result<CalibrationResult, CbPricingError> {
-        validate_quote(quote, objective)?;
-        if market.equity_surface.is_none() {
-            return Err(CbPricingError::Market(
-                crate::errors::CbMarketError::MissingMarketInput("equity volatility".into()),
-            ));
-        }
-        let base_request = calibration_pricing_request(model);
-        let base_dirty = try_price_cb(contract, market, &base_request)?.model_price;
-        let target_dirty = if quote.convention == QuoteConvention::Oas {
-            try_price_cb(
-                contract,
-                &apply_oas_shift(market, quote.target, objective.oas_shift_mode),
-                &base_request,
-            )?
-            .model_price
-        } else {
-            0.0
-        };
-        let mut objective_fn = |volatility: f64| {
-            let Ok(bumped) = bump_volatility(market, volatility) else {
-                return f64::NAN;
-            };
-            try_price_cb(contract, &bumped, &base_request)
-                .map(|report| {
-                    if quote.convention == QuoteConvention::Oas {
-                        report.model_price - target_dirty
-                    } else {
-                        model_quote_value_with_market(
-                            contract,
-                            &bumped,
-                            report.model_price,
-                            quote.convention,
-                        )
-                        .map(|model| model - quote.target)
-                        .unwrap_or(f64::NAN)
-                    }
-                })
-                .unwrap_or(f64::NAN)
-        };
-        let base_volatility = market
-            .equity_surface
-            .as_ref()
-            .map(|surface| surface.flat_volatility)
-            .unwrap_or(0.0);
-        let base_value = objective_fn(base_volatility);
-        if base_value.is_finite() && base_value.abs() <= 1e-10 {
-            return checked_scalar_result(
-                CalibrationResult {
-                    parameter: base_volatility,
-                    model_price: base_dirty,
-                    residual: base_value,
-                    diagnostics: CalibrationDiagnostics {
-                        parameter_count: 1,
-                        quote_count: 1,
-                        jacobian_rank: 1,
-                        condition_number: 1.0,
-                        residuals: vec![if quote.convention == QuoteConvention::Oas {
-                            base_dirty - target_dirty
-                        } else {
-                            model_quote_value_with_market(
-                                contract,
-                                market,
-                                base_dirty,
-                                quote.convention,
-                            )? - quote.target
-                        }],
-                        message: "stationary signed-score compromise; inspect individual residuals"
-                            .into(),
-                    },
-                },
-                objective.robust_loss,
-            );
-        }
-        let (parameter, _low, _high) = solve_bracketed_1d_calibration(
-            &mut objective_fn,
-            1e-5,
-            3.0,
-            "volatility objective returned a non-finite value",
-        )?;
-        let bumped_market = bump_volatility(market, parameter)?;
-        let model_price = try_price_cb(contract, &bumped_market, &base_request)?.model_price;
-        let raw_residual = if quote.convention == QuoteConvention::Oas {
-            model_price - target_dirty
-        } else {
-            model_quote_value_with_market(contract, &bumped_market, model_price, quote.convention)?
-                - quote.target
-        };
-        let residual = robust_weighted_residual(raw_residual, quote, objective);
-        checked_scalar_result(
-            CalibrationResult {
-                parameter,
-                model_price,
-                residual,
-                diagnostics: CalibrationDiagnostics {
-                    parameter_count: 1,
-                    quote_count: 1,
-                    jacobian_rank: 1,
-                    condition_number: 1.0,
-                    residuals: vec![raw_residual],
-                    message: "one-dimensional implied volatility solved with bracketed root".into(),
-                },
-            },
-            objective.robust_loss,
+        Self::implied_volatility_quotes(
+            contract,
+            market,
+            model,
+            std::slice::from_ref(quote),
+            objective,
         )
     }
 
@@ -409,116 +192,13 @@ impl CbCalibrator {
         quotes: &[CalibrationQuote],
         objective: &CbCalibrationObjective,
     ) -> Result<CalibrationResult, CbPricingError> {
-        if quotes.is_empty() {
-            return Err(CbPricingError::InvalidRequest(
-                "at least one calibration quote is required".into(),
-            ));
-        }
-        for quote in quotes {
-            validate_quote(quote, objective)?;
-        }
-        if market.equity_surface.is_none() {
-            return Err(CbPricingError::Market(
-                crate::errors::CbMarketError::MissingMarketInput("equity volatility".into()),
-            ));
-        }
-        let base_request = calibration_pricing_request(model);
-        let base_dirty = try_price_cb(contract, market, &base_request)?.model_price;
-        let targets = quotes
-            .iter()
-            .map(|quote| {
-                if quote.convention == QuoteConvention::Oas {
-                    let shifted = apply_oas_shift(market, quote.target, objective.oas_shift_mode);
-                    try_price_cb(contract, &shifted, &base_request)
-                        .map(|report| report.model_price)
-                        .unwrap_or(f64::NAN)
-                } else {
-                    quote.target
-                }
-            })
-            .collect::<Vec<_>>();
-        let residuals = |bumped: &ConvertibleMarketSnapshot, dirty| {
-            quotes
-                .iter()
-                .zip(&targets)
-                .map(|(quote, target)| {
-                    let value = if quote.convention == QuoteConvention::Oas {
-                        dirty
-                    } else {
-                        model_quote_value_with_market(contract, bumped, dirty, quote.convention)
-                            .unwrap_or(f64::NAN)
-                    };
-                    value - target
-                })
-                .collect::<Vec<_>>()
-        };
-        let weighted_residual = |residuals: &[f64]| {
-            residuals
-                .iter()
-                .zip(quotes)
-                .map(|(residual, quote)| robust_weighted_residual(*residual, quote, objective))
-                .sum::<f64>()
-                / quotes.len() as f64
-        };
-        let mut objective_fn = |volatility: f64| {
-            let Ok(bumped) = bump_volatility(market, volatility) else {
-                return f64::NAN;
-            };
-            let price = try_price_cb(contract, &bumped, &base_request)
-                .map(|report| report.model_price)
-                .unwrap_or(f64::NAN);
-            weighted_residual(&residuals(&bumped, price))
-        };
-        let base_volatility = market
-            .equity_surface
-            .as_ref()
-            .map_or(0.0, |surface| surface.flat_volatility);
-        let base_residuals = residuals(market, base_dirty);
-        let zero = weighted_residual(&base_residuals);
-        if zero.is_finite() && zero.abs() <= 1e-10 {
-            return checked_scalar_result(
-                CalibrationResult {
-                    parameter: base_volatility,
-                    model_price: base_dirty,
-                    residual: zero,
-                    diagnostics: CalibrationDiagnostics {
-                        parameter_count: 1,
-                        quote_count: quotes.len(),
-                        jacobian_rank: 1,
-                        condition_number: 1.0,
-                        residuals: base_residuals,
-                        message: "stationary signed-score compromise; inspect individual residuals"
-                            .into(),
-                    },
-                },
-                objective.robust_loss,
-            );
-        }
-        let (parameter, _low, _high) = solve_bracketed_1d_calibration(
-            &mut objective_fn,
-            1e-5,
-            3.0,
-            "volatility objective returned a non-finite value",
-        )?;
-        let bumped = bump_volatility(market, parameter)?;
-        let model_price = try_price_cb(contract, &bumped, &base_request)?.model_price;
-        let residuals = residuals(&bumped, model_price);
-        let residual = weighted_residual(&residuals);
-        checked_scalar_result(
-            CalibrationResult {
-                parameter,
-                model_price,
-                residual,
-                diagnostics: CalibrationDiagnostics {
-                    parameter_count: 1,
-                    quote_count: quotes.len(),
-                    jacobian_rank: 1,
-                    condition_number: 1.0,
-                    residuals,
-                    message: "multi-quote implied volatility solved with bracketed root".into(),
-                },
-            },
-            objective.robust_loss,
+        calibrate_scalar_quotes(
+            contract,
+            market,
+            model,
+            quotes,
+            objective,
+            ScalarAxis::Volatility,
         )
     }
 
@@ -538,7 +218,7 @@ impl CbCalibrator {
             ));
         }
         let base_request = calibration_pricing_request(CbModel::TfLattice(*base_config));
-        let mut objective_fn = |elasticity: f64| {
+        let objective_fn = |elasticity: f64| {
             let config = crate::lattice::TfLatticeConfig {
                 jdcev: Some(crate::market::JdcevParams {
                     hazard_equity_elasticity: elasticity,
@@ -631,14 +311,20 @@ impl CbCalibrator {
                 "JDCEV quote has no bracket inside the lattice's feasible domain".into(),
             )
         })?;
-        let (parameter, _low, _high) = if left == right {
-            (left, 0.0, 0.0)
+        let parameter = if left == right {
+            left
         } else {
             solve_bracketed_1d_calibration(
-                &mut objective_fn,
+                |x| {
+                    let v = objective_fn(x);
+                    v.is_finite().then_some(v).ok_or_else(|| {
+                        CbPricingError::Solver(
+                            "JDCEV elasticity left its feasible lattice domain".into(),
+                        )
+                    })
+                },
                 left,
                 right,
-                "JDCEV elasticity left its feasible lattice domain",
             )?
         };
         let config = crate::lattice::TfLatticeConfig {
@@ -783,6 +469,11 @@ impl CbCalibrator {
         }
         let base_request = calibration_pricing_request(model);
         let base_volatility = calibration_base_volatility(market)?;
+        let mut weights: Vec<_> = quotes
+            .iter()
+            .map(|q| quote_weight(q, objective).to_f64())
+            .collect();
+        let normalization = normalize_joint_weights(&mut weights, 0.0)?;
         let analytic = use_ift
             && matches!(model, CbModel::AfvPde(config)
             if analytic_afv_compatible(contract, &config));
@@ -816,38 +507,18 @@ impl CbCalibrator {
             let mut jacobian = analytic.then(|| Vec::with_capacity(quotes.len()));
             let mut values = Vec::with_capacity(quotes.len());
             let mut residuals = Vec::with_capacity(quotes.len());
-            let mut weights = Vec::with_capacity(quotes.len());
             for quote in quotes {
-                let value = if quote.convention == QuoteConvention::Oas {
-                    p[0]
-                } else {
-                    model_quote_value_with_market(contract, &bumped, price, quote.convention)?
-                };
-                if let Some(jacobian) = &mut jacobian {
-                    let Some([doas, dvol]) = derivatives else {
-                        return Err(CbPricingError::Solver(
-                            "analytic calibration derivatives are unavailable".into(),
-                        ));
-                    };
-                    let row = if quote.convention == QuoteConvention::Oas {
+                let (value, slope) =
+                    quote_with_slope(contract, &bumped, price, quote.convention, p[0], analytic)?;
+                if let (Some(jacobian), Some([doas, dvol])) = (&mut jacobian, derivatives) {
+                    jacobian.push(if quote.convention == QuoteConvention::Oas {
                         [1.0, 0.0]
                     } else {
-                        let slope = quote_price_slope(contract, &bumped, price, quote.convention)?;
                         [slope * doas, slope * dvol]
-                    };
-                    jacobian.push(row);
+                    });
                 }
-                let spread_weight = if objective.bid_ask_weighting {
-                    match (quote.bid, quote.ask) {
-                        (Some(bid), Some(ask)) if ask > bid => 1.0 / (ask - bid).powi(2),
-                        _ => 1.0,
-                    }
-                } else {
-                    1.0
-                };
                 values.push(value);
                 residuals.push(value - quote.target);
-                weights.push(quote.weight * spread_weight);
             }
             joint_evaluation(
                 values,
@@ -882,12 +553,16 @@ impl CbCalibrator {
             CbCalibrationHessian::FiniteDifference,
             &vec![1.0; quotes.len()],
         )?;
+        let weighted_objective = fit.evaluation.weighted_objective * normalization;
+        if !weighted_objective.is_finite() {
+            return Err(CbPricingError::NonFiniteResult);
+        }
         Ok(JointLmCalibrationReport {
             oas: fit.parameters[0],
             volatility: fit.parameters[1],
             model_prices: fit.evaluation.model_prices,
             residuals: fit.evaluation.residuals.clone(),
-            weighted_objective: fit.evaluation.weighted_objective,
+            weighted_objective,
             iterations: fit.iterations,
             converged: fit.converged,
             diagnostics: CalibrationDiagnostics {
@@ -923,47 +598,31 @@ pub fn model_quote_value(
     dirty_model_price: f64,
     convention: QuoteConvention,
 ) -> f64 {
-    let dirty_100 = dirty_model_price * 100.0 / contract.spec.spec.face_per_unit;
+    let dirty_100 = cash_to_per_100(contract, dirty_model_price);
     match convention {
         QuoteConvention::DirtyPrice => dirty_100,
         QuoteConvention::CleanPrice => dirty_100 - accrued_interest_per_100(contract),
         // The price-only interface cannot infer OAS. Yield needs only scheduled cashflows.
         QuoteConvention::Oas => f64::NAN,
         QuoteConvention::Yield => {
-            let flows: Vec<_> = contract
-                .event_book
-                .events
-                .iter()
-                .filter(|e| {
-                    e.date > contract.valuation_date
-                        && matches!(
-                            e.kind,
-                            crate::events::EventKind::Coupon | crate::events::EventKind::Redemption
-                        )
-                })
-                .map(|e| {
-                    (
-                        (e.date - contract.valuation_date) as f64 / 365.0,
-                        e.cash_amount,
-                    )
-                })
-                .collect();
-            if dirty_model_price <= 0.0 || !dirty_model_price.is_finite() || flows.is_empty() {
+            // Keep the extended price-only yield range on the same future cash schedule.
+            let flows = future_bond_cashflows(contract);
+            if dirty_100 <= 0.0 || !dirty_100.is_finite() || flows.is_empty() {
                 return f64::NAN;
             }
             let pv = |log_gross: f64| {
                 flows
                     .iter()
-                    .map(|(t, c)| c * (-log_gross * t).exp())
+                    .map(|(t, c, _)| c * (-log_gross * t).exp())
                     .sum::<f64>()
             };
             let (mut low, mut high) = (-700.0, 700.0);
-            if pv(low) < dirty_model_price || pv(high) > dirty_model_price {
+            if pv(low) < dirty_100 || pv(high) > dirty_100 {
                 return f64::NAN;
             }
             for _ in 0..160 {
                 let mid = 0.5 * (low + high);
-                if pv(mid) > dirty_model_price {
+                if pv(mid) > dirty_100 {
                     low = mid;
                 } else {
                     high = mid;
@@ -974,49 +633,99 @@ pub fn model_quote_value(
     }
 }
 
-pub(super) fn quote_price_slope(
+pub(super) fn contractual_quote(
     contract: &ResolvedConvertibleBond,
-    market: &ConvertibleMarketSnapshot,
     price: f64,
     convention: QuoteConvention,
-) -> Result<f64, CbPricingError> {
+) -> Result<(f64, f64), CbPricingError> {
+    let q = model_quote_value(contract, price, convention);
     let slope = if convention == QuoteConvention::Yield {
-        let bump = (price.abs() * 1e-6).max(1e-6).min(price * 0.25);
-        (model_quote_value_with_market(contract, market, price + bump, convention)?
-            - model_quote_value_with_market(contract, market, price - bump, convention)?)
-            / (2.0 * bump)
+        let duration = ordered_sum(
+            future_bond_cashflows(contract)
+                .into_iter()
+                .map(|(time, cash, _)| time * cash * (-time * q.ln_1p()).exp()),
+        );
+        (ScaledJetCoeff::from_f64(-(1.0 + q)) * 100.0 / duration / contract.spec.spec.face_per_unit)
+            .to_f64()
     } else {
         100.0 / contract.spec.spec.face_per_unit
     };
-    if !slope.is_finite() || slope == 0.0 {
-        return Err(CbPricingError::Solver("singular quote-price slope".into()));
+    if !q.is_finite() || !slope.is_finite() || slope == 0.0 {
+        return Err(CbPricingError::Solver(
+            "undefined native calibration quote".into(),
+        ));
     }
-    Ok(slope)
+    Ok((q, slope))
 }
 
-/// Convert a model dirty value to a market quote convention.  Yield quotes
-/// use the analytics' annual effective pre-tax contractual cashflow YTM.
+/// Convert unit dirty cash to a native quote. Yield uses the annual
+/// effective pre-tax cashflow convention of the checked analytics.
 pub fn model_quote_value_with_market(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
     dirty_model_price: f64,
     convention: QuoteConvention,
 ) -> Result<f64, CbPricingError> {
-    let dirty_100 = dirty_model_price * 100.0 / contract.spec.spec.face_per_unit;
-    match convention {
-        QuoteConvention::DirtyPrice => Ok(dirty_100),
-        QuoteConvention::CleanPrice => Ok(dirty_100 - accrued_interest_per_100(contract)),
-        QuoteConvention::Yield => {
-            crate::analytics::bond_yield_analytics(contract, market, dirty_100, None)?
-                .ytm_pre_tax
-                .ok_or_else(|| {
-                    CbPricingError::Solver("pre-tax YTM is undefined for dirty model price".into())
-                })
-        }
-        QuoteConvention::Oas => Err(CbPricingError::UnsupportedClause(
+    if convention == QuoteConvention::Oas {
+        return Err(CbPricingError::UnsupportedClause(
             "direct OAS quote conversion requires implied_oas or implied_volatility".into(),
-        )),
+        ));
     }
+    contract.validate_market_identity(market)?;
+    market.validate_for_pricing()?;
+    quote_with_slope(contract, market, dirty_model_price, convention, 0.0, false).map(|v| v.0)
+}
+
+// Panel prices already have a checked contract/market pairing. A single
+// analytics evaluation supplies yield and dY/dP = −1 / (P × modified duration).
+pub(super) fn quote_with_slope(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    price: f64,
+    convention: QuoteConvention,
+    oas: f64,
+    slope_needed: bool,
+) -> Result<(f64, f64), CbPricingError> {
+    let face = contract.spec.spec.face_per_unit;
+    if !face.is_finite() || face <= 0.0 {
+        return Err(CbPricingError::InvalidRequest(
+            "face_per_unit must be finite and positive".into(),
+        ));
+    }
+    if !price.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    let (value, slope) = match convention {
+        QuoteConvention::Oas => (oas, 1.0),
+        QuoteConvention::Yield => {
+            let a = crate::analytics::bond_yield_analytics(
+                contract,
+                market,
+                cash_to_per_100(contract, price),
+                None,
+            )?;
+            let y = a.ytm_pre_tax.ok_or_else(|| {
+                CbPricingError::Solver("pre-tax YTM is undefined for dirty model price".into())
+            })?;
+            let slope = if slope_needed {
+                let d = a
+                    .modified_duration
+                    .ok_or_else(|| CbPricingError::Solver("missing modified duration".into()))?;
+                (ScaledJetCoeff::from_f64(-1.0) / price / d).to_f64()
+            } else {
+                0.0
+            };
+            (y, slope)
+        }
+        _ => (model_quote_value(contract, price, convention), 100.0 / face),
+    };
+    if !value.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    if slope_needed && (!slope.is_finite() || slope == 0.0) {
+        return Err(CbPricingError::Solver("singular quote-price slope".into()));
+    }
+    Ok((value, slope))
 }
 
 fn validate_quote(
@@ -1102,24 +811,138 @@ pub(super) fn assemble_normal_equations(
     (sum(0), sum(1), sum(2), sum(3), sum(4))
 }
 
-fn robust_weighted_residual(
-    residual: f64,
-    quote: &CalibrationQuote,
-    objective: &CbCalibrationObjective,
-) -> f64 {
-    let spread_weight = if objective.bid_ask_weighting {
-        match (quote.bid, quote.ask) {
-            (Some(bid), Some(ask)) if ask > bid => 1.0 / (ask - bid).powi(2),
-            _ => 1.0,
-        }
+fn quote_weight(quote: &CalibrationQuote, objective: &CbCalibrationObjective) -> ScaledJetCoeff {
+    let wide = ScaledJetCoeff::from_f64;
+    let w = wide(quote.weight);
+    if objective.bid_ask_weighting
+        && let (Some(bid), Some(ask)) = (quote.bid, quote.ask)
+        && ask > bid
+    {
+        let spread = wide(ask) - wide(bid);
+        w / spread / spread
     } else {
-        1.0
+        w
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarAxis {
+    Oas,
+    Volatility,
+}
+
+fn calibrate_scalar_quotes(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    model: CbModel,
+    quotes: &[CalibrationQuote],
+    objective: &CbCalibrationObjective,
+    axis: ScalarAxis,
+) -> Result<CalibrationResult, CbPricingError> {
+    if quotes.is_empty() {
+        return Err(CbPricingError::InvalidRequest(
+            "at least one calibration quote is required".into(),
+        ));
+    }
+    for q in quotes {
+        validate_quote(q, objective)?;
+    }
+    let convention = objective.convention;
+    let (base, lo, hi) = match axis {
+        ScalarAxis::Oas => (0.0, -0.5, 0.5),
+        ScalarAxis::Volatility => (calibration_base_volatility(market)?, 1e-5, 3.0),
     };
-    let loss = match objective.robust_loss {
-        RobustLoss::Quadratic => residual,
-        RobustLoss::Huber => residual.clamp(-1.0, 1.0),
+    let request = calibration_pricing_request(model);
+    let price =
+        |m: &ConvertibleMarketSnapshot| try_price_cb(contract, m, &request).map(|r| r.model_price);
+    let base_dirty = price(market)?;
+    let mut targets = Vec::with_capacity(quotes.len());
+    let mut weights = Vec::with_capacity(quotes.len());
+    let mut total = ScaledJetCoeff::ZERO;
+    for q in quotes {
+        let target = if axis == ScalarAxis::Volatility && convention == QuoteConvention::Oas {
+            price(&apply_oas_shift(market, q.target, objective.oas_shift_mode))?
+        } else {
+            q.target
+        };
+        let w = quote_weight(q, objective);
+        total = total + w;
+        targets.push(target);
+        weights.push(w);
+    }
+    // Normalize only the score used for root finding and the stopping test.
+    // The reported residual remains the mean of weighted signed scores.
+    let normalized: Vec<_> = weights.iter().map(|&w| w / total).collect();
+    let score = |value: f64| {
+        let score = ordered_sum(targets.iter().zip(&normalized).map(|(target, w)| {
+            let r = value - target;
+            let loss = match objective.robust_loss {
+                RobustLoss::Quadratic => r,
+                RobustLoss::Huber => r.clamp(-1.0, 1.0),
+            };
+            (*w * loss).to_f64()
+        }));
+        score
+            .is_finite()
+            .then_some(score)
+            .ok_or(CbPricingError::NonFiniteResult)
     };
-    quote.weight * spread_weight * loss
+    let evaluate = |parameter: f64| {
+        let candidate;
+        let (bumped, dirty) = if parameter == base {
+            (market, base_dirty)
+        } else {
+            candidate = match axis {
+                ScalarAxis::Oas => apply_oas_shift(market, parameter, objective.oas_shift_mode),
+                ScalarAxis::Volatility => bump_volatility(market, parameter)?,
+            };
+            (&candidate, price(&candidate)?)
+        };
+        let value = match (axis, convention) {
+            (ScalarAxis::Oas, QuoteConvention::Oas) => parameter,
+            (ScalarAxis::Volatility, QuoteConvention::Oas) => dirty,
+            _ => quote_with_slope(contract, bumped, dirty, convention, 0.0, false)?.0,
+        };
+        Ok::<_, CbPricingError>((dirty, value))
+    };
+    let base_point = evaluate(base)?;
+    let (parameter, (model_price, value)) = if score(base_point.1)?.abs() <= 1e-10 {
+        (base, base_point)
+    } else {
+        let parameter = solve_bracketed_1d_calibration(
+            |x| {
+                if axis == ScalarAxis::Oas && convention == QuoteConvention::Oas {
+                    score(x)
+                } else {
+                    score(evaluate(x)?.1)
+                }
+            },
+            lo,
+            hi,
+        )?;
+        (parameter, evaluate(parameter)?)
+    };
+    let residual = (total * score(value)? / quotes.len() as f64).to_f64();
+    let message = match axis {
+        ScalarAxis::Oas => "one-dimensional implied OAS",
+        ScalarAxis::Volatility => "one-dimensional implied volatility",
+    };
+    checked_scalar_result(
+        CalibrationResult {
+            parameter,
+            model_price,
+            residual,
+            diagnostics: CalibrationDiagnostics {
+                parameter_count: 1,
+                quote_count: quotes.len(),
+                jacobian_rank: 1,
+                condition_number: 1.0,
+                residuals: targets.iter().map(|t| value - t).collect(),
+                message: message.into(),
+            },
+        },
+        objective.robust_loss,
+    )
 }
 
 pub fn apply_oas_shift(
@@ -1178,23 +1001,20 @@ fn bump_volatility(
     Ok(market.with_parallel_vol_shift(volatility - calibration_base_volatility(market)?)?)
 }
 
-fn solve_bracketed_1d_calibration<F>(
-    objective: &mut F,
-    lower_bound: f64,
-    upper_bound: f64,
-    non_finite_message: &str,
-) -> Result<(f64, f64, f64), CbPricingError>
-where
-    F: FnMut(f64) -> f64,
-{
-    let mut lower_bound = lower_bound;
-    let mut upper_bound = upper_bound;
-    let mut low = objective(lower_bound);
-    let mut high = objective(upper_bound);
-    if !low.is_finite() || !high.is_finite() {
-        return Err(CbPricingError::Solver(non_finite_message.into()));
+fn solve_bracketed_1d_calibration(
+    mut objective: impl FnMut(f64) -> Result<f64, CbPricingError>,
+    mut lower_bound: f64,
+    mut upper_bound: f64,
+) -> Result<f64, CbPricingError> {
+    let mut low = objective(lower_bound)?;
+    if low == 0.0 {
+        return Ok(lower_bound);
     }
-    if low * high > 0.0 {
+    let mut high = objective(upper_bound)?;
+    if high == 0.0 {
+        return Ok(upper_bound);
+    }
+    if low.signum() == high.signum() {
         // Credit/volatility directions need not be globally monotone. Search
         // ordered interior knots and retain the tightest sign-changing pair.
         let mut knots = vec![
@@ -1211,12 +1031,13 @@ where
         let mut previous = (lower_bound, low);
         let mut bracket = None;
         for x in knots {
-            let y = if x == upper_bound { high } else { objective(x) };
-            if !y.is_finite() {
-                return Err(CbPricingError::Solver(non_finite_message.into()));
-            }
+            let y = if x == upper_bound {
+                high
+            } else {
+                objective(x)?
+            };
             if y == 0.0 {
-                return Ok((x, y, y));
+                return Ok(x);
             }
             if previous.1.signum() != y.signum()
                 && bracket.is_none_or(|(a, b, _, _)| x - previous.0 < b - a)
@@ -1229,9 +1050,22 @@ where
             CbPricingError::Solver("target quote lies outside calibration bracket".into())
         })?;
     }
-    let parameter = brent_solve(objective, lower_bound, upper_bound, 1e-10, 200)
-        .map_err(|error| CbPricingError::Solver(error.to_string()))?;
-    Ok((parameter, low, high))
+    try_brent_solve(
+        |x| {
+            if x == lower_bound {
+                Ok(low)
+            } else if x == upper_bound {
+                Ok(high)
+            } else {
+                objective(x)
+            }
+        },
+        lower_bound,
+        upper_bound,
+        1e-10,
+        200,
+        |e| CbPricingError::Solver(e.to_string()),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1361,8 +1195,12 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
     let mut r = residuals(&current_ift);
     let mut iterations = 0;
     let mut damping = config.initial_damping;
+    // Retain the parameter-step criterion in the standard per-100 units.
+    let step_tolerance = cash_to_per_100(contract, config.tolerance);
     let mut last_step = if converged(r) { 0.0 } else { f64::INFINITY };
-    for iteration in 0..config.max_iterations {
+    // Scale both rows by one common price unit. Rank, damping and the
+    // fitted level must not depend on the face amount of the same payoff.
+    loop {
         let jacobian = [
             [current_ift.vega, current_ift.omicron_credit],
             [current_bond_vega, current_ift.bond_floor_omicron],
@@ -1371,27 +1209,24 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
         if rank < 2 || !condition.is_finite() || condition > 1e7 {
             return Err(underidentified(rank));
         }
-        if converged(r) && last_step <= config.tolerance {
+        if (converged(r) && last_step <= step_tolerance) || iterations >= config.max_iterations {
             break;
         }
-        iterations = iteration + 1;
-        let jacobian = [
-            [current_ift.vega, current_ift.omicron_credit],
-            [current_bond_vega, current_ift.bond_floor_omicron],
-        ];
-        let (a00, a01, a11, g0, g1) = assemble_normal_equations(&jacobian, &[1.0; 2], &r);
-        let d00 = a00 + damping * a00.max(1e-6);
-        let d11 = a11 + damping * a11.max(1e-6);
-        let determinant = d00 * d11 - a01 * a01;
-        if !determinant.is_finite() || determinant.abs() <= 1e-24 {
-            damping *= 5.0;
-            continue;
-        }
-        let dv = (-g0 * d11 + a01 * g1) / determinant;
-        let dh = (a01 * g0 - d00 * g1) / determinant;
-        if !dv.is_finite() || !dh.is_finite() {
-            return Err(CbPricingError::NonFiniteResult);
-        }
+        iterations += 1;
+        let unit = jacobian
+            .iter()
+            .flatten()
+            .map(|x| x.abs())
+            .fold(0.0, f64::max);
+        let scaled = jacobian.map(|row| row.map(|x| x / unit));
+        let (a00, a01, a11, g0, g1) =
+            assemble_normal_equations(&scaled, &[1.0; 2], &r.map(|x| x / unit));
+        let [dv, dh] = solve_two(
+            [a00 + damping * a00, a01, a11 + damping * a11],
+            [-g0, -g1],
+            [false; 2],
+        )
+        .ok_or(CbPricingError::NonFiniteResult)?;
         let trial_vol = (vol + dv).clamp(config.min_volatility, config.max_volatility);
         let trial_hazard = (hazard + dh).clamp(min_hazard_shift, config.max_hazard_shift);
         let trial_market = candidate_market(trial_vol, trial_hazard)?;
@@ -1410,16 +1245,6 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
         } else {
             damping *= 5.0;
         }
-    }
-    let (rank, condition) = jacobian_spectrum(
-        &[
-            [current_ift.vega, current_ift.omicron_credit],
-            [current_bond_vega, current_ift.bond_floor_omicron],
-        ],
-        &[1.0; 2],
-    );
-    if rank < 2 || !condition.is_finite() || condition > 1e7 {
-        return Err(underidentified(rank));
     }
     Ok(AfvIftJointCalibrationReport {
         implied_volatility: vol,
@@ -1461,32 +1286,42 @@ impl CbCalibrator {
                 model_quote_value_with_market(contract, &candidate, price, quote.convention)?;
             Ok::<_, CbPricingError>((price, value - quote.target))
         };
-        let (mut lo, mut hi) = (1e-4, 3.0);
-        let (_, mut flo) = evaluate(lo)?;
-        let (_, fhi) = evaluate(hi)?;
-        if flo * fhi > 0.0 || (flo - fhi).abs() < 1e-10 {
-            return Err(CbPricingError::Solver(
+        let (lo, hi) = (1e-4, 3.0);
+        let lower = evaluate(lo)?;
+        let upper = evaluate(hi)?;
+        let unidentifiable = || {
+            CbPricingError::Solver(
                 "delivery volatility quote is unbracketed or unidentifiable".into(),
-            ));
+            )
+        };
+        if (lower.1 - upper.1).abs() < 1e-10 {
+            return Err(unidentifiable());
         }
-        let mut vol = (lo + hi) * 0.5;
-        let mut result = evaluate(vol)?;
-        for _ in 0..100 {
-            vol = (lo + hi) * 0.5;
-            result = evaluate(vol)?;
-            if result.1.abs() <= 1e-9 {
-                break;
-            }
-            if flo.signum() == result.1.signum() {
-                lo = vol;
-                flo = result.1;
+        let cached = |x| {
+            if x == lo {
+                Ok(lower)
+            } else if x == hi {
+                Ok(upper)
             } else {
-                hi = vol;
+                evaluate(x)
             }
-        }
+        };
+        let vol = try_brent_solve(
+            |x| Ok(cached(x)?.1),
+            lo,
+            hi,
+            1e-12,
+            100,
+            |e| match e {
+                ql_math::MathError::NotBracketed => unidentifiable(),
+                _ => CbPricingError::Solver(e.to_string()),
+            },
+        )?;
+        let result = cached(vol)?;
         let bump = (vol * 1e-4).max(1e-6);
-        let derivative = (evaluate(vol + bump)?.1 - evaluate((vol - bump).max(1e-8))?.1)
-            / (vol + bump - (vol - bump).max(1e-8));
+        let left = (vol - bump).max(lo);
+        let right = (vol + bump).min(hi);
+        let derivative = (cached(right)?.1 - cached(left)?.1) / (right - left);
         if result.1.abs() > 1e-8 || !derivative.is_finite() || derivative.abs() < 1e-10 {
             return Err(CbPricingError::Solver(
                 "delivery volatility calibration is unconverged or singular".into(),
@@ -1547,7 +1382,11 @@ fn checked_scalar_result(
     mut result: CalibrationResult,
     loss: RobustLoss,
 ) -> Result<CalibrationResult, CbPricingError> {
-    if result.diagnostics.residuals.iter().any(|r| !r.is_finite()) {
+    if !result.parameter.is_finite()
+        || !result.model_price.is_finite()
+        || !result.residual.is_finite()
+        || result.diagnostics.residuals.iter().any(|r| !r.is_finite())
+    {
         return Err(CbPricingError::NonFiniteResult);
     }
     if loss == RobustLoss::Huber && result.diagnostics.residuals.iter().all(|r| r.abs() >= 1.0) {

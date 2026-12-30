@@ -25,6 +25,49 @@ fn assert_close(actual: f64, expected: f64, rel_tol: f64, abs_tol: f64, label: &
 }
 
 #[test]
+fn smooth_variance_floor_preserves_extreme_scale_values_and_curvature() {
+    let tiny = smooth_positive_variance(Dual2::<1>::variable(0., 0), 1e-200, 0.);
+    assert_eq!(tiny.val, 5e-201);
+    assert_eq!(tiny.d1, [0.5]);
+    assert_close(tiny.d2[0][0], 5e199, 1e-14, 0., "zero curvature");
+    let large = smooth_positive_variance(Dual::<1>::variable(1e200, 0), 1., 0.);
+    assert_eq!(large.val, 1e200);
+    assert_eq!(large.d, [1.]);
+    let negative = smooth_positive_variance(Dual::<1>::variable(-1e200, 0), 1e100, 0.);
+    assert_close(negative.val, 0.25, 1e-14, 0., "negative tail");
+    assert_close(negative.d[0], 2.5e-201, 1e-14, 0., "negative tail risk");
+    let tail = smooth_positive_variance(-1e-100, 1e-200, 0.);
+    assert_close(tail, 2.5e-301, 1e-14, 0., "tiny negative tail");
+    let one = ql_ad::Jet1::<Dual2<1>> {
+        v: Dual2::variable(1., 0),
+        dv: Dual2::one(),
+    };
+    for scale in [1e-200, 1e200] {
+        let v = smooth_positive_variance(one * scale, scale, 0.);
+        assert_close(
+            v.dv.d2[0][0] / scale,
+            -1.5 / 2f64.powf(2.5),
+            1e-14,
+            0.,
+            "scaled third derivative",
+        );
+    }
+}
+
+#[test]
+fn zero_order_dim_preserves_drift_invariance_when_the_sum_overflows() {
+    let calc = RegressionDimCalculator::new(RegressionDimConfig {
+        max_poly_order: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let run = |drift| calc.compute(&[1.], &[vec![drift; 2]], None).unwrap();
+    let large = run(f64::MAX);
+    assert_eq!(large.conditional_mean_drift[0], [f64::MAX; 2]);
+    assert_eq!(large.expected_dim, run(0.).expected_dim);
+}
+
+#[test]
 fn test_regression_dim_drift_invariance_zero_order_anchor_mva_and_exposure_reduction() {
     let times = vec![0.25, 0.5, 1.0, 2.0];
     let n_paths = 6_000;
@@ -599,6 +642,108 @@ fn test_delta_gamma_var_moments_and_cornish_fisher_skewness() {
 }
 
 #[test]
+fn slow_hazard_reversion_preserves_initial_state_and_finite_drift() {
+    for (kappa, expected) in [(0., 0.02), (1e-20, 1.02)] {
+        let model = HazardIntensityModel::OrnsteinUhlenbeck {
+            initial_intensity: 0.02,
+            kappa,
+            theta: 1e20,
+            sigma: 0.,
+        };
+        let sim = simulate_correlated_hazard_survival_cube(&model, &[1.], &[vec![0.]], 0., 1, 2026)
+            .unwrap();
+        let hazard = |x| smooth_positive_variance(x, 1e-7, 0.);
+        let survival = (-0.5_f64 * (hazard(0.02) + hazard(expected))).exp();
+        assert_close(
+            sim.hazard_cube.data[0],
+            hazard(expected),
+            1e-14,
+            0.,
+            "OU hazard",
+        );
+        assert_close(sim.average_survival[0], survival, 1e-14, 0., "OU survival");
+    }
+}
+
+#[test]
+fn joint_exposure_bridge_uses_the_conditional_variance_without_changing_draws() {
+    let model = HazardIntensityModel::OrnsteinUhlenbeck {
+        initial_intensity: 0.02,
+        kappa: 0.1,
+        theta: 0.03,
+        sigma: 0.01,
+    };
+    let times = [0., 0.25, 0.75];
+    let simulate = |bridge| {
+        simulate_joint_gaussian_exposure_and_credit(
+            &times, 3., 2., bridge, &model, 0.6, None, 7, 3, 104,
+        )
+        .unwrap()
+    };
+    let free = simulate(None);
+    let pinned = simulate(Some(1.));
+    assert_eq!(free.exposure_normals, pinned.exposure_normals);
+    assert_eq!(free.cpty_hazard, pinned.cpty_hazard);
+    for p in 0..7 {
+        let z1 = pinned.exposure_normals[1][p];
+        let z2 = pinned.exposure_normals[2][p];
+        assert_eq!(pinned.exposure_cube.get(0, 0, p), 3.);
+        // A unit bridge at t = 1/4 and 3/4 has variance 3/16 at both
+        // dates and covariance 1/16. Use its independent Cholesky factors.
+        let x1 = 3_f64.sqrt() / 4. * z1;
+        let x2 = x1 / 3. + z2 / 6_f64.sqrt();
+        assert_close(
+            pinned.exposure_cube.get(0, 1, p),
+            2.25 + 2. * x1,
+            0.,
+            1e-14,
+            "first",
+        );
+        assert_close(
+            pinned.exposure_cube.get(0, 2, p),
+            0.75 + 2. * x2,
+            0.,
+            1e-14,
+            "second",
+        );
+        assert_close(
+            free.exposure_cube.get(0, 2, p),
+            3. + z1 + 2_f64.sqrt() * z2,
+            0.,
+            1e-14,
+            "free",
+        );
+    }
+}
+
+#[test]
+fn joint_credit_simulation_rejects_unrepresentable_dimensions_and_cash() {
+    let model = HazardIntensityModel::OrnsteinUhlenbeck {
+        initial_intensity: 0.02,
+        kappa: 0.1,
+        theta: 0.03,
+        sigma: 0.01,
+    };
+    let simulate = |paths, steps, vol| {
+        simulate_joint_gaussian_exposure_and_credit(
+            &[0.5, 1.],
+            0.,
+            vol,
+            None,
+            &model,
+            0.4,
+            None,
+            paths,
+            steps,
+            982,
+        )
+    };
+    assert!(simulate(usize::MAX, 1, 1.).is_err());
+    assert!(simulate(1, usize::MAX, 1.).is_err());
+    assert!(simulate(128, 1, f64::MAX).is_err());
+}
+
+#[test]
 fn test_dynamic_credit_xva_wwr_monotonicity_cir_ou_lognormal_and_pipeline() {
     let times: Vec<f64> = (1..=20).map(|i| 0.25 * i as f64).collect();
     let r = 0.025_f64;
@@ -888,6 +1033,36 @@ fn test_dynamic_credit_xva_wwr_monotonicity_cir_ou_lognormal_and_pipeline() {
     assert!(
         rep_csa_dim.mva > 0.0,
         "MVA must be strictly positive with DIM"
+    );
+}
+
+#[test]
+fn migration_scaling_checks_overflow_and_preserves_a_large_finite_hazard() {
+    let m = [vec![1., 0.], vec![0., 1.]];
+    let scaled = |h: f64| {
+        CreditMigrationCalculator::scale_transition_matrix(
+            &m,
+            &TransitionHorizonScaling::ExplicitGenerator {
+                generator: vec![vec![-h, h], vec![0., 0.]],
+                horizon_years: 1.,
+            },
+        )
+    };
+    assert!(matches!(
+        scaled(f64::MAX),
+        Err(DimDynamicCreditError::NumericalFailure(_))
+    ));
+    let (p, _) = scaled(f64::MAX / 4.).unwrap();
+    assert_eq!(p[0], [0., 1.]);
+
+    // A tolerated input roundoff can be amplified beyond any stochastic row.
+    let drifted = [vec![1. + 1e-12, 0.], vec![0., 1.]];
+    assert!(
+        CreditMigrationCalculator::scale_transition_matrix(
+            &drifted,
+            &TransitionHorizonScaling::DiscretePower(usize::MAX)
+        )
+        .is_err()
     );
 }
 
@@ -2191,4 +2366,750 @@ fn test_credit_migration_generic_real_dual_tapevar_and_rollback() {
         "CreditCopulaSpec::homogeneous_single_factor Err leaked tape ops"
     );
     drop(guard);
+}
+
+#[test]
+fn half_year_migration_matches_the_survival_root_through_third_order() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    for p in [0.8, 0.5, 0.01] {
+        let x = J {
+            v: Dual2::variable(p, 0),
+            dv: Dual2::one(),
+        };
+        let (m, _) = CreditMigrationCalculator::scale_transition_matrix(
+            &[vec![x, J::one() - x], vec![J::zero(), J::one()]],
+            &TransitionHorizonScaling::ContinuousGenerator {
+                horizon_years: J::from_f64(0.5),
+            },
+        )
+        .unwrap();
+        let y = m[0][0];
+        for (got, want) in [
+            (y.v.val, p.sqrt()),
+            (y.dv.val, 0.5 / p.sqrt()),
+            (y.dv.d1[0], -0.25 / p.powf(1.5)),
+            (y.dv.d2[0][0], 0.375 / p.powf(2.5)),
+        ] {
+            assert_close(got, want, 1e-10, 0., "migration root");
+        }
+    }
+}
+
+#[test]
+fn dim_retains_signed_cashflows_when_closeout_matches_a_large_mark() {
+    let calc = RegressionDimCalculator::new(RegressionDimConfig {
+        max_poly_order: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut marks = NpvCube::new(1, vec![1.], 2);
+    marks.data.fill(1e20);
+    let mut cash = marks.clone();
+    cash.data.copy_from_slice(&[-1., 1.]);
+    let actual = calc
+        .compute_from_mpor_cubes(&marks, &marks, Some(&cash), 0, None)
+        .unwrap();
+    let expected = calc.compute(&[1.], &[cash.data], None).unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn dim_regression_removes_a_large_common_drift_before_fitting() {
+    let shocks = [-2., 1., 3., -4., 1., -1., 5.];
+    let factors = [vec![-1., -1., -0.5, 0., 0.5, 1., 1.]];
+    for order in 0..=2 {
+        for mode in [
+            DimConfidenceMode::NormalParametric,
+            DimConfidenceMode::EmpiricalStandardized,
+        ] {
+            let calc = RegressionDimCalculator::new(RegressionDimConfig {
+                max_poly_order: order,
+                confidence_mode: mode,
+                ..Default::default()
+            })
+            .unwrap();
+            let run = |shift| {
+                calc.compute_1d(&[1.], &[shocks.map(|x| x + shift).to_vec()], &factors)
+                    .unwrap()
+            };
+            let base = run(0.);
+            let shifted = run(1e15);
+            assert_close(
+                shifted.expected_dim[0],
+                base.expected_dim[0],
+                1e-12,
+                0.,
+                "DIM",
+            );
+            assert_close(
+                shifted.zero_order_dim[0],
+                base.zero_order_dim[0],
+                1e-12,
+                0.,
+                "base DIM",
+            );
+            for (&x, &y) in shifted.conditional_variance[0]
+                .iter()
+                .zip(&base.conditional_variance[0])
+            {
+                assert_close(x, y, 1e-12, 0., "conditional variance");
+            }
+        }
+    }
+}
+
+#[test]
+fn dim_regression_is_independent_of_factor_units_and_mpor_partial_sums() {
+    let calc = RegressionDimCalculator::new(RegressionDimConfig {
+        max_poly_order: 1,
+        ridge_lambda: 0.0,
+        ..Default::default()
+    })
+    .unwrap();
+    let moves = [vec![-2., -1., 1., 2.]];
+    let ordinary = calc.compute_1d(&[0.], &moves, &moves).unwrap();
+    for scale in [1e-310, 1e-14, 1e160, 1e300] {
+        let regressor = [moves[0].iter().map(|x| x * scale).collect()];
+        let large = calc.compute_1d(&[0.], &moves, &regressor).unwrap();
+        assert_close(
+            large.expected_dim[0],
+            ordinary.expected_dim[0],
+            1e-14,
+            0.,
+            "regressor units",
+        );
+        for (fitted, expected) in large.conditional_mean_drift[0].iter().zip(&moves[0]) {
+            assert_close(*fitted, *expected, 1e-14, 0., "conditional mean");
+        }
+    }
+    let mut cube = NpvCube::new(1, vec![0.], 4);
+    cube.data.fill(1e308);
+    let r = calc
+        .compute_from_mpor_cubes(&cube, &cube, Some(&cube), 0, None)
+        .unwrap();
+    assert_eq!(r.conditional_mean_drift[0], [1e308; 4]);
+    assert!(r.zero_order_dim[0].is_finite());
+
+    for (dim, df, spread, dt, expected) in [
+        (1e308, 1., 1., 1., 1e308),
+        (1e200, 1e-200, 1e-200, 1., 1e-200),
+        (1e308, 10., 1., 0.01, 1e307),
+    ] {
+        let mva = compute_mva_from_dim_profile(
+            &[0., dt],
+            &[dim; 2],
+            &[df; 2],
+            &[spread; 2],
+            None,
+            MvaIntegrationRule::Trapezoidal,
+        )
+        .unwrap();
+        assert_close(mva, expected, 1e-15, 0., "trapezoidal MVA");
+    }
+}
+
+#[test]
+fn delta_gamma_mean_retains_offsetting_diagonals_with_correlated_shocks() {
+    let gross = 1e16;
+    let rho = -0.99999;
+    for scale in [0.125, 1., 32.] {
+        let r = delta_gamma_var_point(
+            &[0., 0.],
+            Some(&[vec![gross, 0.], vec![0., (2. - gross) / (scale * scale)]]),
+            &[vec![1., scale * rho], vec![scale * rho, scale * scale]],
+            0.99,
+            DeltaVarMethod::DeltaGammaCornishFisherFull,
+            true,
+            0.,
+            0.,
+        )
+        .unwrap();
+        assert_eq!(r.mean, 1.);
+        let variance = 2. + gross * (gross - 2.) * (1. - rho) * (1. + rho);
+        assert_close(r.variance, variance, 5e-14, 0., "hedged variance");
+    }
+}
+
+#[test]
+fn common_shock_moments_keep_small_trades_between_gross_hedges() {
+    let calc = |d: &[f64], g: &[Vec<f64>]| {
+        delta_gamma_var_point(
+            d,
+            Some(g),
+            &vec![vec![1.; d.len()]; d.len()],
+            0.99,
+            DeltaVarMethod::DeltaGammaCornishFisherFull,
+            true,
+            0.,
+            0.,
+        )
+        .unwrap()
+    };
+    let expected = calc(&[1.], &[vec![1.]]);
+    for mut d in [[1e16, 1., -1e16], [-1e16, 1., 1e16]] {
+        for _ in 0..3 {
+            d.rotate_left(1);
+            let mut g = vec![vec![0.; 3]; 3];
+            for i in 0..3 {
+                g[i][i] = d[i];
+            }
+            assert_eq!(calc(&d, &g), expected);
+        }
+    }
+}
+
+fn opposing_gammas<T: Real>(
+    gross: f64,
+    scale: T,
+    dx: T,
+    covariance: T,
+) -> ql_xva::DeltaGammaVarPoint<T> {
+    let zero = T::zero();
+    delta_gamma_var_point(
+        &[zero; 2],
+        Some(&[vec![scale * gross, zero], vec![zero, scale * (2. - gross)]]),
+        &[vec![scale + dx, covariance], vec![covariance, scale]],
+        0.99,
+        DeltaVarMethod::DeltaGammaCornishFisherFull,
+        true,
+        0.,
+        0.,
+    )
+    .unwrap()
+}
+
+#[test]
+fn two_factor_cornish_fisher_keeps_shape_and_scale_risks_separate() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let x = J {
+        v: Dual2::variable(0., 0),
+        dv: Dual2::one(),
+    };
+    // At a single Gaussian shock both standardized shape derivatives
+    // vanish. The fourth cumulant is 12 - 6 (det(ΓΣ) / variance)².
+    let gross = 1e8;
+    let r = opposing_gammas(gross, c(1.), c(0.), x + 1.);
+    assert_eq!(r.skewness.dv.val, 0.);
+    assert_eq!(r.excess_kurtosis.dv.val, 0.);
+    let curvature = -12. * (gross * (gross - 2.)).powi(2);
+    assert_close(r.excess_kurtosis.dv.d1[0], curvature, 1e-14, 0., "shape");
+
+    // Scaling both gamma and covariance by s multiplies the whole
+    // quadratic P&L by s², so VaR has zero third derivative.
+    for unit in [1., 2f64.powi(-64)] {
+        let s = (x + 1.) * unit;
+        let r = opposing_gammas(1e16, s, c(0.), s * -0.5);
+        assert_eq!(r.var.dv.val, 2. * r.var.v.val);
+        assert_eq!(r.var.dv.d1[0], 2. * r.var.v.val);
+        assert_eq!(r.var.dv.d2[0][0], 0.);
+    }
+}
+
+#[test]
+fn three_factor_pure_gamma_var_scales_quadratically() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let s = J {
+        v: Dual2::variable(1., 0),
+        dv: Dual2::one(),
+    };
+    let mut gamma = vec![vec![J::zero(); 3]; 3];
+    for (i, g) in [1e16, 2e16, -1e16].into_iter().enumerate() {
+        gamma[i][i] = s * g;
+    }
+    for rho in [-0.3, 0., 0.999_999, 1.] {
+        let mut cov = vec![vec![s * rho; 3]; 3];
+        for (i, row) in cov.iter_mut().enumerate() {
+            row[i] = s;
+        }
+        let p = delta_gamma_var_point(
+            &[J::zero(); 3],
+            Some(&gamma),
+            &cov,
+            0.99,
+            DeltaVarMethod::DeltaGammaCornishFisherFull,
+            true,
+            0.,
+            0.,
+        )
+        .unwrap();
+        // X scales as √s, gamma as s, so every path scales as s².
+        assert_eq!(p.var.dv.d2[0][0], 0.);
+    }
+}
+
+#[test]
+fn delta_normal_dim_matches_the_quoted_covariance_of_a_three_to_one_spread() {
+    let edge = 0.03_f64.next_down();
+    for r in [edge, 0.03 * (1. - 1e-8)] {
+        let p = delta_gamma_var_point(
+            &[1e8, -3e8],
+            None,
+            &[vec![0.09, r], vec![r, 0.01_f64.next_down()]],
+            0.99,
+            DeltaVarMethod::DeltaNormal,
+            false,
+            0.,
+            0.,
+        )
+        .unwrap();
+        let gap = 3. * 2f64.powi(-58) + 6. * (edge - r);
+        assert_close(p.variance, 1e16 * gap, 1e-14, 0., "spread variance");
+        assert_close(
+            p.var,
+            p.effective_multiplier * 1e8 * gap.sqrt(),
+            1e-14,
+            0.,
+            "spread VaR",
+        );
+    }
+}
+
+#[test]
+fn outward_rounding_keeps_the_same_projected_spread_in_all_dim_methods() {
+    // At the tolerated outward quote the projected factors are 0.3 and 0.7.
+    let r = 0.21_f64.next_up().next_up();
+    let cov = [vec![0.09, r], vec![r, 0.49]];
+    let weights = [1e8_f64 / 0.3, -1e8 / 0.7];
+    let net = weights[0].mul_add(0.3, -1e8) + weights[1].mul_add(0.7, 1e8);
+    for method in [
+        DeltaVarMethod::DeltaGammaNormal,
+        DeltaVarMethod::DeltaGammaCornishFisherFull,
+    ] {
+        for gamma in [0., 1.] {
+            let p = delta_gamma_var_point(
+                &weights,
+                Some(&[vec![gamma, 0.], vec![0., 0.]]),
+                &cov,
+                0.99,
+                method,
+                true,
+                0.,
+                0.,
+            )
+            .unwrap();
+            let tr = gamma * 0.09;
+            assert_close(
+                p.variance,
+                net * net + 0.5 * tr * tr,
+                1e-14,
+                0.,
+                "projected variance",
+            );
+        }
+    }
+}
+
+#[test]
+fn independent_linear_and_squared_shocks_retain_small_third_var_derivatives() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let s = J {
+        v: Dual2::variable(1., 0),
+        dv: Dual2::one(),
+    };
+    let c = J::from_f64;
+    let g = 1e16;
+    let d = 1e12;
+    let p = delta_gamma_var_point(
+        &[s * d, c(0.)],
+        Some(&[vec![c(0.), c(0.)], vec![c(0.), s * g]]),
+        &[vec![s, c(0.)], vec![c(0.), s]],
+        0.99,
+        DeltaVarMethod::DeltaGammaCornishFisherFull,
+        true,
+        0.,
+        0.,
+    )
+    .unwrap();
+    // In the independent case the tail is g s² F(u/s)/√2. Differentiating
+    // three times at one gives −g u³ F'''(u)/√2 with u = 2(d/g)².
+    let z = ql_math::try_inv_norm_cdf_f64(0.99).unwrap();
+    let u = 2. * (d / g).powi(2);
+    let deriv = |a: f64| a * (a - 1.) * (a - 2.) * (1. + u).powf(a - 3.);
+    let third = z * deriv(0.5)
+        + 2_f64.sqrt() * (z * z - 1.) / 3. * deriv(-1.)
+        + 0.5 * z * (z * z - 3.) * deriv(-1.5)
+        - 2. * z * (2. * z * z - 5.) / 9. * deriv(-2.5);
+    assert_close(
+        p.var.dv.d2[0][0],
+        -g * u.powi(3) * third / 2_f64.sqrt(),
+        1e-6,
+        0.,
+        "third VaR",
+    );
+}
+
+#[test]
+fn nearly_cancelled_spread_has_the_shape_of_one_normal_plus_its_square() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    // Y = X - nZ, P&L = cash (Y + Y²/2). The binary inputs give V = Var(Y)
+    // exactly. Excess kurtosis is 12 - 48/(2+V)² and dV/dVar(X) = 1.
+    for (n, x, y, r, v) in [
+        (1., 1., 1., 1_f64.next_down(), f64::EPSILON),
+        (
+            3.,
+            1.,
+            1. / 9.,
+            (1_f64 / 3.).next_down(),
+            7. * 2f64.powi(-54),
+        ),
+        (
+            3.,
+            0.09,
+            0.01_f64.next_down(),
+            0.03_f64.next_down(),
+            3. * 2f64.powi(-58),
+        ),
+    ] {
+        let x = J {
+            v: Dual2::variable(x, 0),
+            dv: Dual2::one(),
+        };
+        let r = c(r);
+        for cash in [1., 2f64.powi(-380), 2f64.powi(380)] {
+            let g = c(cash);
+            let p = delta_gamma_var_point(
+                &[g, -g * n],
+                Some(&[vec![g, -g * n], vec![-g * n, g * (n * n)]]),
+                &[vec![x, r], vec![r, c(y)]],
+                0.99,
+                DeltaVarMethod::DeltaGammaCornishFisherFull,
+                true,
+                0.,
+                0.,
+            )
+            .unwrap();
+            let e = p.excess_kurtosis;
+            let w = 2. + v;
+            assert_close(e.v.val, 12. * v * (4. + v) / (w * w), 2e-13, 0., "kurtosis");
+            assert_close(e.dv.val, 96. / w.powi(3), 2e-13, 0., "slope");
+            assert_close(e.dv.d1[0], -288. / w.powi(4), 2e-13, 0., "curvature");
+            assert_close(e.dv.d2[0][0], 1152. / w.powi(5), 2e-13, 0., "third");
+        }
+    }
+}
+
+#[test]
+fn kurtosis_retains_a_new_gamma_on_the_orthogonal_shock() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let t = J {
+        v: Dual2::variable(0., 0),
+        dv: Dual2::one(),
+    };
+    let r = J::from_f64(1_f64.next_down());
+    let p = delta_gamma_var_point(
+        &[J::one(), -J::one()],
+        Some(&[vec![t + 1., t - 1.], vec![t - 1., t + 1.]]),
+        &[vec![t + 1., r], vec![r, t + 1.]],
+        0.99,
+        DeltaVarMethod::DeltaGammaCornishFisherFull,
+        true,
+        0.,
+        0.,
+    )
+    .unwrap();
+    // U = X-Y and W = X+Y are independent with variances u = ε+2t
+    // and w = 4-ε+2t. P&L = U + (U²+tW²)/2. Differentiate
+    // (12u³+3u⁴+3t⁴w⁴)/(u+u²/2+t²w²/2)² three times at zero.
+    assert_close(p.excess_kurtosis.dv.d2[0][0], 2016., 1e-13, 0., "third");
+}
+
+#[test]
+fn covariance_risk_preserves_mixed_zeros_and_quadratic_var_homogeneity() {
+    type J = ql_ad::Jet1<Dual2<2>>;
+    let s = J::variable(Dual2::one());
+    let x = J::constant(Dual2::variable(0., 0));
+    let y = J::constant(Dual2::variable(0., 1));
+    let r = s * (1. - 1e-8_f64).next_down() + y;
+    let p = opposing_gammas(1e8, s, x, r);
+    // Diagonal gamma gives no product of the covariance and first variance.
+    assert_eq!(p.variance.v.d2[0][1], 0.);
+    // The second partials of a degree-two function are scale invariant.
+    assert_eq!(p.var.dv.d2[0][1], 0.);
+}
+
+#[test]
+fn opposing_gammas_keep_the_third_covariance_derivative() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let x = J {
+        v: Dual2::variable(0., 0),
+        dv: Dual2::one(),
+    };
+    let r = J::from_f64((1. - 1e-8_f64).next_down());
+    let p = opposing_gammas(1e8, J::one(), x, r);
+    // Exact rational differentiation of 12 - 6(D/V)² at x = 1 with
+    // D = g(2-g)(x-r²), V = (gx+2-g)²/2-D.
+    assert_close(
+        p.excess_kurtosis.dv.d2[0][0],
+        6.8571101528866265,
+        1e-10,
+        0.,
+        "third",
+    );
+}
+
+#[test]
+fn third_partials_of_pure_gamma_var_scale_inversely() {
+    type I = ql_ad::Jet1<Dual2<1>>;
+    type J = ql_ad::Jet1<I>;
+    let s = J::variable(I::one());
+    let x = J::constant(I {
+        v: Dual2::variable(0., 0),
+        dv: Dual2::one(),
+    });
+    let r = s * (1. - 1e-8_f64).next_down();
+    let p = opposing_gammas(1e8, s, x, r);
+    // VaR(sΓ, sΣ+xE) = s² VaR(Γ, Σ+(x/s)E). Three x partials give a 1/s factor.
+    assert_close(
+        p.var.dv.dv.d2[0][0],
+        -p.var.v.dv.d2[0][0],
+        1e-12,
+        0.,
+        "degree -1",
+    );
+}
+
+#[test]
+fn delta_gamma_dim_retains_curvature_after_a_factor_hedge() {
+    let f = Dual2::<2>::from_value;
+    for sign in [1., -1.] {
+        for gross in [1e9, 1e16] {
+            let v = Dual2::variable(1., 0);
+            let g = Dual2::variable(2. - gross, 1);
+            let r = delta_gamma_var_point(
+                &[f(0.), f(0.)],
+                Some(&[vec![f(gross), f(0.)], vec![f(0.), g]]),
+                &[vec![v, v * sign], vec![v * sign, v]],
+                0.99,
+                DeltaVarMethod::DeltaGammaCornishFisherFull,
+                true,
+                0.,
+                0.,
+            )
+            .unwrap();
+            // Both branches reduce to one squared normal with coefficient (gross+g)v/2.
+            let single = delta_gamma_var_point(
+                &[f(0.)],
+                Some(&[vec![f(gross) + g]]),
+                &[vec![v]],
+                0.99,
+                DeltaVarMethod::DeltaGammaCornishFisherFull,
+                true,
+                0.,
+                0.,
+            )
+            .unwrap();
+            for (x, y) in [
+                (r.mean, single.mean),
+                (r.variance, single.variance),
+                (r.skewness, single.skewness),
+                (r.excess_kurtosis, single.excess_kurtosis),
+                (r.var, single.var),
+            ] {
+                for (u, w) in [x.val, x.d1[0], x.d1[1], x.d2[0][0], x.d2[0][1], x.d2[1][1]]
+                    .into_iter()
+                    .zip([y.val, y.d1[0], y.d1[1], y.d2[0][0], y.d2[0][1], y.d2[1][1]])
+                {
+                    assert_close(u, w, 1e-12, 1e-12, "one-factor gamma");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn covariance_validation_and_scaled_chi_square_moments_cover_extreme_units() {
+    let delta = |cov: &[Vec<f64>]| {
+        delta_gamma_var_point(
+            &[1., -1.],
+            None,
+            cov,
+            0.99,
+            DeltaVarMethod::DeltaNormal,
+            false,
+            1e-12,
+            1e-16,
+        )
+    };
+    for covariance in [
+        [vec![1e-20, 2e-20], vec![2e-20, 1e-20]],
+        [vec![1e-40, 1e-20], vec![1e-20, 0.]],
+        [vec![-1e-13, 0.], vec![0., 1.]],
+    ] {
+        assert!(delta(&covariance).is_err());
+    }
+    assert!(delta(&[vec![1e-32, 1e-16], vec![1e-16, 1.]]).is_ok());
+    // A computed covariance may round by one ULP at the PSD boundary.
+    let near = 1.0_f64.next_up();
+    assert!(delta(&[vec![1., near], vec![near, 1.]]).unwrap().variance >= 0.);
+    for rho in [1_f64.next_down(), 1., near] {
+        let gross = 1e8;
+        let r = delta_gamma_var_point(
+            &[1., -1.],
+            Some(&[vec![gross, 0.], vec![0., -gross]]),
+            &[vec![1., rho], vec![rho, 1.]],
+            0.99,
+            DeltaVarMethod::DeltaGammaNormal,
+            false,
+            0.,
+            0.,
+        )
+        .unwrap();
+        let gap = (1. - rho).max(0.);
+        assert_close(
+            r.variance,
+            gap * (2. + gross * gross * (1. + rho)),
+            1e-14,
+            0.,
+            "outward covariance rounding",
+        );
+    }
+    let point = |gamma: f64, eps: f64| {
+        delta_gamma_var_point(
+            &[0.],
+            Some(&[vec![gamma]]),
+            &[vec![1.]],
+            0.99,
+            DeltaVarMethod::DeltaGammaCornishFisherFull,
+            true,
+            eps,
+            1e-290,
+        )
+    };
+    for gamma in [1e-120, 1e120, -1e120] {
+        let r = point(gamma, 1e-290).unwrap();
+        assert_close(r.mean / gamma, 0.5, 1e-14, 0., "mean");
+        assert_close(r.variance / gamma / gamma, 0.5, 1e-14, 0., "variance");
+        assert_close(
+            r.skewness,
+            gamma.signum() * 8.0_f64.sqrt(),
+            1e-14,
+            0.,
+            "skew",
+        );
+        assert_close(r.excess_kurtosis, 12., 1e-14, 0., "excess kurtosis");
+    }
+    assert!(point(1., f64::NAN).is_err());
+    assert!(point(1., -1.).is_err());
+    assert!(point(1e308, 1e-12).is_err());
+
+    let _guard = TapeScope::guard();
+    let g = TapeScope::with_active(|t| t.input(1e308));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        delta_gamma_var_point(
+            &[TapeVar::zero()],
+            Some(&[vec![g]]),
+            &[vec![TapeVar::one()]],
+            0.99,
+            DeltaVarMethod::DeltaGammaNormal,
+            true,
+            1e-12,
+            1e-16,
+        )
+        .is_err()
+    );
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+}
+
+#[test]
+fn migration_losses_are_invariant_to_a_large_riskless_position() {
+    let calc = CreditMigrationCalculator::new(CreditMigrationConfig {
+        transition_matrix: vec![vec![0.5, 0.5], vec![0., 1.]],
+        horizon_scaling: TransitionHorizonScaling::DiscretePower(1),
+        copula: CreditCopulaSpec::SingleFactor {
+            loadings: vec![0.; 2],
+        },
+        confidence: 0.75,
+        n_paths: 16,
+        seed: 42,
+        antithetic: true,
+    })
+    .unwrap();
+    let constant = CreditMigrationObligor {
+        name: "fixed".into(),
+        initial_rating: 0,
+        current_value: 1e20,
+        state_horizon_values: vec![1e20; 2],
+    };
+    for carry in [0., 0.25] {
+        let binary = CreditMigrationObligor {
+            name: "binary".into(),
+            initial_rating: 0,
+            current_value: 1. - carry,
+            state_horizon_values: vec![1., 0.],
+        };
+        let r = calc.evaluate(&[constant.clone(), binary]).unwrap();
+        assert_eq!(r.expected_carry_pnl, carry);
+        assert_eq!(r.expected_default_only_pnl, -0.5);
+        assert_eq!(r.expected_total_pnl, carry - 0.5);
+        assert_eq!(r.portfolio_value_std, 0.5);
+        assert_eq!(r.credit_var, 1. - carry);
+        assert_eq!(r.credit_es, 1. - carry);
+        assert_eq!(r.unexpected_loss_es, 0.5);
+    }
+}
+
+#[test]
+fn migration_preserves_tiny_tail_thresholds_and_full_scale_loss_moments() {
+    let threshold =
+        CreditMigrationCalculator::ordered_probit_thresholds(&[vec![1e-18, 1.], vec![0., 1.]])
+            .unwrap();
+    assert_eq!(threshold[0][0], f64::INFINITY);
+    assert_eq!(threshold[0][1], -inv_norm_cdf_f64(1e-18));
+
+    let config = CreditMigrationConfig {
+        transition_matrix: vec![vec![0.5, 0.5], vec![0., 1.]],
+        horizon_scaling: TransitionHorizonScaling::DiscretePower(1),
+        copula: CreditCopulaSpec::SingleFactor { loadings: vec![0.] },
+        confidence: 0.75,
+        n_paths: 16,
+        seed: 42,
+        antithetic: true,
+    };
+    let calc = CreditMigrationCalculator::new(config.clone()).unwrap();
+    for scale in [1e-200, 1., 1e160, 1e308] {
+        let r = calc
+            .evaluate(&[CreditMigrationObligor {
+                name: "binary".into(),
+                initial_rating: 0,
+                current_value: scale,
+                state_horizon_values: vec![scale, 0.],
+            }])
+            .unwrap();
+        // Each antithetic pair contains one default and one survivor.
+        assert_close(r.expected_portfolio_value / scale, 0.5, 1e-15, 0., "mean");
+        assert_close(
+            r.portfolio_value_std / scale,
+            0.5,
+            1e-15,
+            0.,
+            "standard deviation",
+        );
+        assert_eq!(r.credit_es, scale);
+    }
+    assert!(
+        CreditMigrationCalculator::new(CreditMigrationConfig {
+            n_paths: usize::MAX,
+            ..config.clone()
+        })
+        .is_err()
+    );
+
+    let factors = |rho: f64, x: f64| {
+        CreditMigrationCalculator::new(CreditMigrationConfig {
+            copula: CreditCopulaSpec::MultiFactor {
+                factor_correlation: vec![vec![1., rho, x], vec![rho, 1., 0.], vec![x, 0., 1.]],
+                loadings: vec![vec![0.1, 0., 0.]],
+            },
+            ..config.clone()
+        })
+    };
+    for sign in [1., -1.] {
+        assert!(factors(sign, 0.).is_ok());
+        assert!(factors(sign, 1e-14).is_err());
+        assert!(factors(sign * 1.0_f64.next_up(), 0.).is_err());
+        assert!(factors(sign * 1.0_f64.next_down(), 1e-10).is_ok());
+    }
 }

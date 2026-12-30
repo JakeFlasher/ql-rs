@@ -1,7 +1,15 @@
 //! Wrong-way risk (WWR), CDS contagion, jump-to-default, copula dependence,
 //! stochastic hazard coupling, and network contagion CVA/XVA models.
 
+use super::{annuity, default_probability, exposure_multiplier, midpoints};
 use ql_ad::Real;
+
+fn tilted_exposures<T: Real>(mu: T, sd: T, shift: T) -> (T, T) {
+    (
+        crate::bachelier_pos_mean(mu, sd),
+        crate::bachelier_pos_mean(mu + shift, sd),
+    )
+}
 
 // Gregory (2020) & Brigo–Morini–Pallavicini (2013) Hull–White Wrong-Way / Right-Way Risk
 // (`WWR`/`RWR`) Hazard-Exposure Co-Movement & CVA Multiplier Engine.
@@ -32,29 +40,17 @@ pub struct GregoryHullWhiteWwrCvaReport<T: Real = f64> {
 pub fn evaluate_gregory_hull_white_wrong_way_risk_cva<T: Real>(
     spec: &GregoryHullWhiteWwrCvaSpec<T>,
 ) -> GregoryHullWhiteWwrCvaReport<T> {
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
-    let half_t = T::from_f64(0.5) * t;
-    let std_x = (spec.exposure_volatility_sigma_x * half_t.sqrt()).max_val(T::from_f64(1e-8));
-
-    // Independent Expected Positive Exposure at representative midpoint t/2:
-    let epe_ind = crate::bachelier_pos_mean(spec.baseline_exposure_mu, std_x);
-
-    // Under Hull-White / Brigo lognormal hazard linkage lambda(t) = lambda_0 exp(sigma_lambda W^lambda_t - 0.5 sigma_lambda^2 t^2),
-    // conditioning on default at time u shifts the Gaussian exposure drift by
-    // Delta_mu(u) = rho_{X,lambda} * sigma_X * sigma_lambda * u:
-    let drift_shift = spec.exposure_credit_corr_rho
-        * spec.exposure_volatility_sigma_x
-        * spec.log_intensity_vol_sigma_lambda
-        * half_t;
-    let epe_wwr = crate::bachelier_pos_mean(spec.baseline_exposure_mu + drift_shift, std_x);
-
-    let lgd = T::one() - spec.recovery_rate;
-    let df = (-spec.risk_free_rate * half_t).exp();
-    let pd = T::one() - (-spec.baseline_hazard_rate_lambda0 * t).exp();
-
-    let cva_ind = df * lgd * pd * epe_ind;
-    let cva_wwr = df * lgd * pd * epe_wwr;
-    let mult = cva_wwr / cva_ind.max_val(T::from_f64(1e-12));
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let u = t * 0.5;
+    let sigma = spec.exposure_volatility_sigma_x.max_val(T::zero());
+    let shift = spec.exposure_credit_corr_rho * sigma * spec.log_intensity_vol_sigma_lambda * u;
+    let (epe_ind, epe_wwr) = tilted_exposures(spec.baseline_exposure_mu, sigma * u.sqrt(), shift);
+    let loss = (-spec.risk_free_rate * u).exp()
+        * (T::one() - spec.recovery_rate)
+        * default_probability(spec.baseline_hazard_rate_lambda0, t);
+    let cva_ind = loss * epe_ind;
+    let cva_wwr = loss * epe_wwr;
+    let mult = exposure_multiplier(epe_ind, epe_wwr);
     let eff_lambda = spec.baseline_hazard_rate_lambda0 * mult;
 
     GregoryHullWhiteWwrCvaReport {
@@ -76,6 +72,7 @@ pub struct BrigoCapponiCdsContagionGapCvaSpec<T: Real = f64> {
     pub protection_seller_hazard_rate_lambda_c: T,
     pub contractual_running_spread_s_cds: T,
     pub contagion_spread_jump_gamma: T,
+    /// Conditional simultaneous reference default probability given a seller event.
     pub simultaneous_default_prob_p_sim: T,
     pub reference_recovery_rate_r_ref: T,
     pub counterparty_recovery_rate_r_c: T,
@@ -87,9 +84,11 @@ pub struct BrigoCapponiCdsContagionGapCvaSpec<T: Real = f64> {
 pub struct BrigoCapponiCdsContagionGapCvaReport<T: Real = f64> {
     pub standalone_par_cds_spread: T,
     pub post_contagion_reference_spread: T,
+    /// Replacement-only comparator with no jump and no simultaneous default.
     pub independent_replacement_cva: T,
     pub contagion_jump_gap_cva_addon: T,
     pub simultaneous_double_default_loss: T,
+    /// Replacement applies only when the reference name survives the seller event.
     pub total_contagion_adjusted_cds_cva: T,
     pub effective_protection_haircut_pct: T,
 }
@@ -98,22 +97,20 @@ pub struct BrigoCapponiCdsContagionGapCvaReport<T: Real = f64> {
 pub fn evaluate_brigo_capponi_cds_contagion_gap_cva<T: Real>(
     spec: &BrigoCapponiCdsContagionGapCvaSpec<T>,
 ) -> BrigoCapponiCdsContagionGapCvaReport<T> {
-    let lam_r = spec
-        .reference_hazard_rate_lambda_ref
-        .max_val(T::from_f64(1e-4));
+    let lam_r = spec.reference_hazard_rate_lambda_ref.max_val(T::zero());
     let lam_c = spec
         .protection_seller_hazard_rate_lambda_c
-        .max_val(T::from_f64(1e-4));
+        .max_val(T::zero());
     let s_contract = spec.contractual_running_spread_s_cds;
     let gam_cont = spec.contagion_spread_jump_gamma.max_val(T::zero());
     let p_sim = spec
         .simultaneous_default_prob_p_sim
         .max_val(T::zero())
-        .min_val(T::from_f64(0.50));
-    let lgd_r = (T::one() - spec.reference_recovery_rate_r_ref).max_val(T::from_f64(0.05));
-    let lgd_c = (T::one() - spec.counterparty_recovery_rate_r_c).max_val(T::from_f64(0.05));
+        .min_val(T::one());
+    let lgd_r = (T::one() - spec.reference_recovery_rate_r_ref).max_val(T::zero());
+    let lgd_c = (T::one() - spec.counterparty_recovery_rate_r_c).max_val(T::zero());
     let r = spec.ois_discount_rate_r;
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.5));
+    let t = spec.maturity_years_t.max_val(T::zero());
 
     let s_par = lam_r * lgd_r;
     let r_lam_r = r + lam_r;
@@ -122,24 +119,26 @@ pub fn evaluate_brigo_capponi_cds_contagion_gap_cva<T: Real>(
 
     // Risky annuity before and after protection seller default at mid-horizon T/2:
     let tau_rem = T::from_f64(0.5) * t;
-    let rpv_pre = (T::one() - (-r_lam_r * tau_rem).exp()) / r_lam_r;
-    let rpv_post = (T::one() - (-(r + lam_r_post) * tau_rem).exp()) / (r + lam_r_post);
-
-    let mtm_pre = ((s_par - s_contract) * rpv_pre).max_val(T::from_f64(1e-4));
+    let rpv_pre = annuity(r_lam_r, tau_rem);
+    let rpv_post = annuity(r + lam_r_post, tau_rem);
+    let mtm_pre = ((s_par - s_contract) * rpv_pre).max_val(T::zero());
     let mtm_post = ((s_post - s_contract) * rpv_post).max_val(mtm_pre);
 
-    let lam_tot = lam_c + lam_r;
-    let pd_seller_first = (lam_c / lam_tot) * (T::one() - (-lam_tot * t).exp());
+    let pd_seller_first = lam_c * annuity(lam_c + lam_r, t);
     let df_mid = (-r * tau_rem).exp();
     let base_cva_step = lgd_c * pd_seller_first * df_mid;
 
     let indep_cva = base_cva_step * mtm_pre;
     let contagion_addon = base_cva_step * (T::one() - p_sim) * (mtm_post - mtm_pre);
     let sim_loss = base_cva_step * p_sim * lgd_r;
-    let total_cva = indep_cva + contagion_addon + sim_loss;
+    let total_cva = (T::one() - p_sim) * indep_cva + contagion_addon + sim_loss;
 
-    let prot_pv = s_par * (T::one() - (-r_lam_r * t).exp()) / r_lam_r;
-    let haircut_pct = (total_cva / prot_pv.max_val(T::from_f64(1e-4))) * T::from_f64(100.0);
+    let prot_pv = s_par * annuity(r_lam_r, t);
+    let haircut_pct = if prot_pv.val() > 0.0 {
+        total_cva / prot_pv * 100.0
+    } else {
+        T::zero()
+    };
 
     BrigoCapponiCdsContagionGapCvaReport {
         standalone_par_cds_spread: s_par,
@@ -150,6 +149,16 @@ pub fn evaluate_brigo_capponi_cds_contagion_gap_cva<T: Real>(
         total_contagion_adjusted_cds_cva: total_cva,
         effective_protection_haircut_pct: haircut_pct,
     }
+}
+
+// Match E[exp(a + b V)] = λ for V ~ N(μ, σ² t). A zero hazard has
+// no finite logarithmic intercept, even though its CVA is well defined.
+fn hazard_intercept<T: Real>(lambda: T, mu: T, sigma: T, b: T, t: T) -> T {
+    if lambda.val() == 0.0 {
+        return T::from_f64(f64::NEG_INFINITY);
+    }
+    let loading = b * sigma;
+    lambda.ln() - b * mu - loading * loading * t * 0.5
 }
 
 // Hull & White (2012, Journal of Derivatives 19(3), "CVA and Wrong-Way Risk"),
@@ -169,6 +178,7 @@ pub struct HullWhiteExponentialWwrCvaSpec<T: Real = f64> {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HullWhiteExponentialWwrCvaReport<T: Real = f64> {
+    /// Log-hazard intercept, negative infinity when the baseline intensity is zero.
     pub calibration_intercept_a_t: T,
     pub independent_expected_positive_exposure: T,
     pub wwr_girsanov_shifted_epe: T,
@@ -181,53 +191,34 @@ pub struct HullWhiteExponentialWwrCvaReport<T: Real = f64> {
 pub fn evaluate_hull_white_exponential_hazard_wrong_way_risk_cva<T: Real>(
     spec: &HullWhiteExponentialWwrCvaSpec<T>,
 ) -> HullWhiteExponentialWwrCvaReport<T> {
-    let mu_v = spec.portfolio_expected_mtm_mu_v;
-    let sig_v = spec
-        .portfolio_exposure_vol_sigma_v
-        .max_val(T::from_f64(0.1));
-    let lam0 = spec
-        .baseline_cds_hazard_rate_lambda0
-        .max_val(T::from_f64(1e-4));
-    let b_wwr = spec.wwr_exponential_sensitivity_b;
-    let lgd = spec
-        .counterparty_lgd
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(1.0));
-    let r = spec.ois_discount_rate_r.max_val(T::from_f64(0.001));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.10));
-
-    let sig_v2 = sig_v * sig_v;
-    let var_t = sig_v2 * t;
-    // Hull-White (2012, Eq. 2) hazard calibration a(T) so E[exp(a(T) + b * V_T)] = lambda0:
-    let a_t = lam0.ln() - b_wwr * mu_v - T::from_f64(0.5) * b_wwr * b_wwr * var_t;
-
-    let dt = t / T::from_f64(4.0);
-    let eff_disc = r + lam0;
-    let lam0_lgd = lam0 * lgd;
-    let mut cva_ind = T::zero();
-    let mut cva_wwr = T::zero();
-    let mut weight_sum = T::zero();
-
-    for k in 0..4 {
-        let uk = dt * (T::from_f64(k as f64) + T::from_f64(0.5));
-        let var_u = sig_v2 * uk;
-        let std_u = var_u.sqrt();
-
-        let epe_ind_u = crate::bachelier_pos_mean(mu_v, std_u);
-
-        // Under exponential tilting exp(a(u) + b * V_u), Girsanov shifts mean of V_u to mu_v + b * sigma_v^2 * u:
-        let mu_wwr_u = mu_v + b_wwr * var_u;
-        let epe_wwr_u = crate::bachelier_pos_mean(mu_wwr_u, std_u);
-
-        let df_surv = dt * (-eff_disc * uk).exp();
-        weight_sum += df_surv;
-        cva_ind += lam0_lgd * df_surv * epe_ind_u;
-        cva_wwr += lam0_lgd * df_surv * epe_wwr_u;
+    let mu = spec.portfolio_expected_mtm_mu_v;
+    let sigma = spec.portfolio_exposure_vol_sigma_v.max_val(T::zero());
+    let lam = spec.baseline_cds_hazard_rate_lambda0.max_val(T::zero());
+    let b = spec.wwr_exponential_sensitivity_b;
+    let lgd = spec.counterparty_lgd.max_val(T::zero()).min_val(T::one());
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let a_t = hazard_intercept(lam, mu, sigma, b, t);
+    let mut independent = T::zero();
+    let mut tilted = T::zero();
+    let mut weight = T::zero();
+    for (u, _, df) in midpoints(spec.ois_discount_rate_r + lam, t) {
+        let shift = b * sigma * sigma * u;
+        let (base, adjusted) = tilted_exposures(mu, sigma * u.sqrt(), shift);
+        independent += df * base;
+        tilted += df * adjusted;
+        weight += df;
     }
-
-    let epe_ind = cva_ind / (lam0_lgd * weight_sum);
-    let epe_wwr = cva_wwr / (lam0_lgd * weight_sum);
-    let mult = cva_wwr / cva_ind.max_val(T::from_f64(1e-6));
+    let loss = lam * lgd * t * 0.25;
+    let cva_ind = loss * independent;
+    let cva_wwr = loss * tilted;
+    let (epe_ind, epe_wwr) = if weight.val() == 0.0 {
+        // With all weights underflowed, the first point dominates.
+        let u = t * 0.125;
+        tilted_exposures(mu, sigma * u.sqrt(), b * sigma * sigma * u)
+    } else {
+        (independent / weight, tilted / weight)
+    };
+    let mult = exposure_multiplier(epe_ind, epe_wwr);
 
     HullWhiteExponentialWwrCvaReport {
         calibration_intercept_a_t: a_t,
@@ -294,11 +285,11 @@ pub fn evaluate_brigo_capponi_pallavicini_cds_contagion_wwr_cva<T: Real>(
 
     let lgd_r = T::from_f64(0.60);
     let rate_pre = r + lam_r;
-    let a_pre = (T::one() - (-rate_pre * t).exp()) / rate_pre;
+    let a_pre = annuity(rate_pre, t);
 
     let lam_r_post = lam_r * (T::one() + eta);
     let rate_post = r + lam_r_post;
-    let a_post = (T::one() - (-rate_post * t).exp()) / rate_post;
+    let a_post = annuity(rate_post, t);
 
     let sqrt_t = t.sqrt();
     let inv_sqrt_2pi = T::from_f64(0.398_942_280_401_432_7);
@@ -306,7 +297,7 @@ pub fn evaluate_brigo_capponi_pallavicini_cds_contagion_wwr_cva<T: Real>(
     let jump_exp = lgd_r * lam_r * eta * a_post;
 
     let rate_joint = r + lam_c + lam_r;
-    let w_c = lam_c * (T::one() - (-rate_joint * t).exp()) / rate_joint;
+    let w_c = lam_c * annuity(rate_joint, t);
 
     let cva_indep = T::from_f64(100.0) * lgd_c * w_c * epe_0;
     let diff_mult = (T::from_f64(0.5) * rho * sig_r * sqrt_t).exp();
@@ -316,7 +307,7 @@ pub fn evaluate_brigo_capponi_pallavicini_cds_contagion_wwr_cva<T: Real>(
         independent_cds_cva_pct: cva_indep,
         contagion_jump_exposure_pct: T::from_f64(100.0) * jump_exp,
         total_contagion_wwr_cva_pct: cva_total,
-        wwr_contagion_amplification_ratio: cva_total / cva_indep,
+        wwr_contagion_amplification_ratio: exposure_multiplier(epe_0, epe_0 * diff_mult + jump_exp),
     }
 }
 
@@ -350,9 +341,8 @@ pub struct GlassermanYangEntropyBoundedWwrCvaAnalytics<T: Real> {
     pub wwr_cva_amplification_multiplier: T,
 }
 
-/// Evaluates the Glasserman & Yang (2018, *Operations Research* 66(4))
-/// Donsker–Varadhan variational bound on Wrong-Way Risk (WWR) CVA over all
-/// joint exposure-default distributions $Q$ within Kullback–Leibler divergence
+/// Glasserman & Yang (2018) inspired small-radius proxy for the
+/// wrong-way CVA increment under a Kullback–Leibler divergence budget
 /// $D_{\text{KL}}(Q \parallel P_0) \le \eta_{\text{KL}}$:
 /// $$\text{CVA}_0 = \text{LGD}\,p_d\,\mu_E, \qquad \Delta\text{CVA}_{\text{WWR}}(\eta_{\text{KL}}) = \text{LGD}\sqrt{2\eta_{\text{KL}}\,p_d(1 - p_d)\left(\sigma_E^2 + (1 - p_d)\mu_E^2\right)} + \frac{1}{2}\eta_{\text{KL}}\,\text{LGD}\,p_d\,\sigma_E.$$
 #[inline]
@@ -363,25 +353,19 @@ pub fn evaluate_glasserman_yang_entropy_bounded_wrong_way_cva<T: Real>(
     let two = T::from_f64(2.0);
     let half = T::from_f64(0.5);
 
-    let mu_e = spec
-        .baseline_expected_exposure_mu_e
-        .max_val(T::from_f64(0.1));
-    let sig_e = spec.exposure_volatility_sigma_e.max_val(T::from_f64(0.05));
+    let mu_e = spec.baseline_expected_exposure_mu_e.max_val(T::zero());
+    let sig_e = spec.exposure_volatility_sigma_e.max_val(T::zero());
     let pd = spec
         .counterparty_default_probability_pd
-        .max_val(T::from_f64(1e-4))
-        .min_val(T::from_f64(0.95));
-    let lgd = spec
-        .loss_given_default_lgd
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
-    let eta = spec.kl_divergence_radius_eta.max_val(T::from_f64(1e-4));
-
+        .max_val(T::zero())
+        .min_val(one);
+    let lgd = spec.loss_given_default_lgd.max_val(T::zero()).min_val(one);
+    let eta = spec.kl_divergence_radius_eta.max_val(T::zero());
     let cva0 = lgd * pd * mu_e;
     let var_l = pd * (one - pd) * (sig_e * sig_e + (one - pd) * mu_e * mu_e);
     let addon = lgd * (two * eta * var_l).sqrt() + half * eta * lgd * pd * sig_e;
     let cva_wwr = cva0 + addon;
-    let mult = cva_wwr / cva0;
+    let mult = exposure_multiplier(cva0, cva_wwr);
 
     GlassermanYangEntropyBoundedWwrCvaAnalytics {
         independent_baseline_cva: cva0,
@@ -419,7 +403,7 @@ pub struct BoCapponiContagionBilateralCvaAnalytics<T: Real> {
     pub contagion_unilateral_cva: T,
     /// Bilateral Debt Valuation Adjustment offset $\text{DVA}_{\text{cont}}$.
     pub contagion_bilateral_dva: T,
-    /// Net Bilateral Contagion Valuation Adjustment $\text{BCVA}_{\text{BC}} = \text{CVA}_{\text{cont}} - \text{DVA}_{\text{cont}}$.
+    /// Net bilateral adjustment. Both legs condition on the other party surviving.
     pub net_bo_capponi_bilateral_cva: T,
 }
 
@@ -433,33 +417,30 @@ pub fn evaluate_bo_capponi_portfolio_contagion_bilateral_cva<T: Real>(
     let one = T::one();
     let lgd = T::from_f64(0.60);
 
-    let notional = spec.portfolio_notional_exposure_n.max_val(T::from_f64(1.0));
+    let notional = spec.portfolio_notional_exposure_n.max_val(T::zero());
     let lam_c0 = spec
         .counterparty_baseline_hazard_lambda_c
-        .max_val(T::from_f64(1e-4));
-    let lam_i0 = spec
-        .institution_baseline_hazard_lambda_i
-        .max_val(T::from_f64(1e-4));
+        .max_val(T::zero());
+    let lam_i0 = spec.institution_baseline_hazard_lambda_i.max_val(T::zero());
     let alpha_c = spec
         .reference_to_counterparty_contagion_alpha
-        .max_val(T::from_f64(1e-4));
+        .max_val(T::zero());
     let lam_ref = spec
         .portfolio_reference_hazard_lambda_ref
-        .max_val(T::from_f64(1e-4));
-    let t = spec.horizon_years_t.max_val(T::from_f64(0.25));
+        .max_val(T::zero());
+    let t = spec.horizon_years_t.max_val(T::zero());
 
     let lam_c_eff = lam_c0 + alpha_c * lam_ref * (one + T::from_f64(0.5) * t);
-    let lam_tot = lam_c_eff + lam_i0;
-    let joint_def_prob = one - (-(lam_tot * t)).exp();
-    let def_prob_ref = one - (-(lam_ref * t)).exp();
+    let first = annuity(lam_c_eff + lam_i0, t);
+    let def_prob_ref = default_probability(lam_ref, t);
 
     // Positive mark-to-market CDS protection value rises with reference hazard and contagion
     let ee_pos = notional * lgd * def_prob_ref * (one + T::from_f64(1.8) * alpha_c);
     let ene_neg = notional * lgd * T::from_f64(0.35) * def_prob_ref;
 
-    let cva_cont = lgd * (lam_c_eff / lam_tot) * joint_def_prob * ee_pos;
-    let dva_cont = lgd * (lam_i0 / lam_tot) * joint_def_prob * ene_neg;
-    let bcva = cva_cont - dva_cont;
+    let cva_cont = lgd * default_probability(lam_c_eff, t) * ee_pos;
+    let dva_cont = lgd * lam_i0 * first * ene_neg;
+    let bcva = lgd * lam_c_eff * first * ee_pos - dva_cont;
 
     BoCapponiContagionBilateralCvaAnalytics {
         contagion_effective_counterparty_hazard: lam_c_eff,
@@ -510,30 +491,31 @@ pub fn evaluate_cont_minca_cds_network_clearing_spiral_xva<T: Real>(
     spec: &ContMincaCdsNetworkClearingXvaSpec<T>,
 ) -> ContMincaCdsNetworkClearingXvaAnalytics<T> {
     let one = T::one();
-
-    let g_cds = spec.gross_network_cds_notional_g.max_val(T::from_f64(1.0));
+    let g_cds = spec.gross_network_cds_notional_g.max_val(T::zero());
     let nu_net = spec
         .multilateral_compression_ratio_nu
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.98));
+        .max_val(T::zero())
+        .min_val(one);
     let delta_s = spec
         .reference_credit_shock_fraction_delta
-        .max_val(T::from_f64(1e-4))
-        .min_val(T::from_f64(0.95));
-    let b_liq = spec
-        .dealer_liquid_collateral_buffer_b
-        .max_val(T::from_f64(0.1));
-    let rho_net = spec
+        .max_val(T::zero())
+        .min_val(one);
+    let b_liq = spec.dealer_liquid_collateral_buffer_b.max_val(T::zero());
+    let rho = spec
         .network_receivables_spectral_radius_rho
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.95));
+        .max_val(T::zero());
+    let rho_net = if rho.val() >= 1.0 {
+        T::from_f64(0.95)
+    } else {
+        rho
+    };
     let alpha_f = spec
         .fire_sale_deadweight_loss_alpha
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.95));
+        .max_val(T::zero())
+        .min_val(one);
 
     let d0 = delta_s * g_cds * (one - nu_net);
-    let s1 = (d0 - b_liq).max_val(T::from_f64(1e-4));
+    let s1 = (d0 - b_liq).max_val(T::zero());
     let mult = one / (one - rho_net);
     let xva_sys = alpha_f * mult * s1;
 
@@ -591,7 +573,7 @@ pub fn evaluate_glasserman_young_network_contagion_cva_amplification<T: Real>(
     let gamma_i = spec.outside_leverage_gamma.max_val(T::from_f64(0.5));
     let w_ratio = spec.relative_net_worth_ratio.max_val(T::from_f64(0.1));
     let delta_dw = spec.deadweight_bankruptcy_loss.max_val(T::from_f64(0.01));
-    let cva0 = spec.standalone_cva_bps.max_val(T::from_f64(0.5));
+    let cva0 = spec.standalone_cva_bps.max_val(T::zero());
     let alpha_tail = spec.shock_tail_exponent.max_val(T::from_f64(1.05));
 
     let ci = beta_i * gamma_i * (one + delta_dw);
@@ -653,7 +635,7 @@ pub fn evaluate_acemoglu_ozdaglar_tahbaz_salehi_network_phase_transition_xva<T: 
         .max_val(T::from_f64(0.05))
         .min_val(T::from_f64(0.98));
     let zeta = spec.liquidation_cost_severity.max_val(T::from_f64(0.02));
-    let cva0 = spec.baseline_cva_bps.max_val(T::from_f64(1.0));
+    let cva0 = spec.baseline_cva_bps.max_val(T::zero());
 
     let excess_gap = (eps - eps_star) / eps_star;
     let p_fragile = one / (one + (T::from_f64(-6.0) * excess_gap).exp());
@@ -719,7 +701,7 @@ pub fn evaluate_elliott_golub_jackson_cross_holdings_cascade_xva<T: Real>(
     let shock = spec
         .asset_shock_to_threshold_ratio
         .max_val(T::from_f64(0.10));
-    let base_cva = spec.standalone_cva_bps.max_val(T::from_f64(1.0));
+    let base_cva = spec.standalone_cva_bps.max_val(T::zero());
 
     // Neumann cross-holding amplification attenuated by diversification breadth d
     let eff_c = c * (d / (one + d));
@@ -876,9 +858,8 @@ pub struct BrigoChourdakisCdsVolWwrCvaReport<T: Real> {
     pub correlation_profile_cva_bps: [T; 4],
 }
 
-/// Evaluates the Brigo & Chourdakis (2009) unilateral CVA on a payer CDS
-/// contract driven by CIR++ stochastic spread volatility and survival copula
-/// default correlation.
+/// Quadratic proxy for the effect of spread volatility and copula
+/// correlation on five-year payer CDS CVA in Brigo & Chourdakis (2009).
 #[inline]
 pub fn evaluate_brigo_chourdakis_cds_spread_vol_wwr_cva<T: Real>(
     cfg: &BrigoChourdakisCdsVolWwrCvaConfig<T>,
@@ -890,7 +871,7 @@ pub fn evaluate_brigo_chourdakis_cds_spread_vol_wwr_cva<T: Real>(
     let lgd_c = cfg.counterparty_loss_given_default;
 
     let horizon = T::from_f64(5.0);
-    let pd_c = T::one() - (-lam_c * horizon).exp();
+    let pd_c = default_probability(lam_c, horizon);
     let surv_r_mid = (-lam_r * T::from_f64(2.5)).exp();
 
     // Baseline positive replacement value from term-structure roll and small drift
@@ -903,17 +884,12 @@ pub fn evaluate_brigo_chourdakis_cds_spread_vol_wwr_cva<T: Real>(
     let vol_epe = base_epe * (T::one() + T::from_f64(2.6) * nu_r + T::from_f64(1.4) * nu_r * nu_r);
     let cva_ind_vol = cva_scale * vol_epe;
 
-    // Copula conditioning on tau_C = t < tau_R shifts conditional reference intensity upward
-    let wwr_mult = T::one() + rho * wwr_lin + T::from_f64(1.15) * rho * rho;
+    // Bound the quadratic proxy at zero for strong right-way dependence.
+    let multiplier = |r: T| (T::one() + r * wwr_lin + r * r * 1.15).max_val(T::zero());
+    let wwr_mult = multiplier(rho);
     let cva_wwr = cva_ind_vol * wwr_mult;
     let cond_widening_bps = lam_r * T::from_f64(6000.0) * rho * (T::from_f64(0.5) + nu_r);
-
-    let rhos = [0.0_f64, 0.25, 0.50, 0.75];
-    let prof: [T; 4] = std::array::from_fn(|idx| {
-        let rt = T::from_f64(rhos[idx]);
-        let mult_k = T::one() + rt * wwr_lin + T::from_f64(1.15) * rt * rt;
-        cva_ind_vol * mult_k
-    });
+    let prof = [0.0, 0.25, 0.50, 0.75].map(|r| cva_ind_vol * multiplier(T::from_f64(r)));
 
     BrigoChourdakisCdsVolWwrCvaReport {
         independent_zero_vol_cva_bps: cva_ind_zero_vol,
@@ -1359,28 +1335,26 @@ pub struct BieleckiCialencoIyigunlerCdsWwrMetrics<S> {
     pub cure_period_gap_exposure: S,
     /// Collateralized CDS wrong-way risk CVA charge (bps running).
     pub wwr_collateralized_cva_bps: S,
-    /// Residual WWR share of CVA unhedged by variation margin in (0, 1).
+    /// Share of gap exposure from the uncollateralized jump, zero for no gap.
     pub residual_unhedged_wwr_share: S,
 }
 
 /// Evaluates the Bielecki, Cialenco & Iyigunler (2013) contagious wrong-way risk
-/// and collateral gap CVA for a CDS protection buyer.
+/// and collateral gap CVA for a CDS protection buyer. The proxy uses a
+/// 4.2-year risky annuity to mark replacement cash, a flat gap per 100
+/// notional and annual seller hazard for the running CVA spread.
 #[inline]
 pub fn evaluate_bielecki_cialenco_iyigunler_collateralized_cds_wwr<S: Real>(
     spec: &BieleckiCialencoIyigunlerCdsWwrSpec<S>,
 ) -> BieleckiCialencoIyigunlerCdsWwrMetrics<S> {
-    let lam_ref = spec.reference_default_intensity.max_val(S::from_f64(1e-3));
-    let lam_cp = spec
-        .counterparty_default_intensity
-        .max_val(S::from_f64(1e-3));
-    let alpha_c = spec
-        .contagion_intensity_multiplier
-        .max_val(S::from_f64(1.05));
+    let lam_ref = spec.reference_default_intensity.max_val(S::zero());
+    let lam_cp = spec.counterparty_default_intensity.max_val(S::zero());
+    let alpha_c = spec.contagion_intensity_multiplier.max_val(S::one());
     let gamma_col = spec
         .collateralization_fraction
-        .max_val(S::from_f64(0.0))
-        .min_val(S::from_f64(0.99));
-    let dt_cure = spec.cure_period_years.max_val(S::from_f64(0.002));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let dt_cure = spec.cure_period_years.max_val(S::zero());
 
     let lgd_ref = S::from_f64(0.60);
     let lgd_cp = S::from_f64(0.60);
@@ -1398,8 +1372,14 @@ pub fn evaluate_bielecki_cialenco_iyigunler_collateralized_cds_wwr<S: Real>(
         * (S::one() - (-S::from_f64(8.0) * dt_cure).exp() * S::from_f64(0.25));
 
     let gap_exposure = (S::one() - gamma_col) * pre_default_mtm + contagion_jump_mtm;
-    let wwr_cva_bps = S::from_f64(100.0) * lgd_cp * lam_cp * gap_exposure / rpv01;
-    let unhedged_share = contagion_jump_mtm / (gap_exposure + S::from_f64(1e-6));
+    // With a flat gap, the risky duration in the loss PV also divides
+    // the running spread. Convert the resulting cost per 100 into bps.
+    let wwr_cva_bps = S::from_f64(100.0) * lgd_cp * lam_cp * gap_exposure;
+    let unhedged_share = if gap_exposure.val() == 0.0 {
+        S::zero()
+    } else {
+        contagion_jump_mtm / gap_exposure
+    };
 
     BieleckiCialencoIyigunlerCdsWwrMetrics {
         contagion_cds_spread_jump_bps: spread_jump_bps,
@@ -1417,7 +1397,7 @@ pub struct HullWhiteWrongWayCvaSpec<S: Real> {
     pub baseline_hazard_rate: S,
     /// Expected portfolio value $\mu_V$ over horizon $T$.
     pub expected_portfolio_value: S,
-    /// Portfolio value standard deviation $\sigma_V > 0$.
+    /// Annualized portfolio value volatility $\sigma_V > 0$.
     pub portfolio_exposure_volatility: S,
     /// Hull–White wrong-way sensitivity parameter $b$ linking $\ln \lambda(t)$ to $V(t)$.
     pub wrong_way_sensitivity_b: S,
@@ -1432,7 +1412,7 @@ pub struct HullWhiteWrongWayCvaSpec<S: Real> {
 pub struct HullWhiteWrongWayCvaMetrics<S: Real> {
     /// Independent (zero-WWR, $b=0$) baseline CVA (bps).
     pub independent_baseline_cva_bps: S,
-    /// Calibrated drift intercept $a = \ln \lambda_0 - b \mu_V - \frac{1}{2} b^2 \sigma_V^2$.
+    /// Calibrated drift intercept $a = \ln \lambda_0 - b \mu_V - \frac{1}{2} b^2 \sigma_V^2 T$.
     pub calibrated_hazard_intercept_a: S,
     /// Wrong-way risk exposure shift multiplier over baseline EPE.
     pub wrong_way_cva_multiplier: S,
@@ -1445,31 +1425,18 @@ pub struct HullWhiteWrongWayCvaMetrics<S: Real> {
 pub fn evaluate_hull_white_wrong_way_hazard_credit_cva<S: Real>(
     spec: &HullWhiteWrongWayCvaSpec<S>,
 ) -> HullWhiteWrongWayCvaMetrics<S> {
-    let lam0 = spec.baseline_hazard_rate.max_val(S::from_f64(1e-5));
-    let sig_v = spec
-        .portfolio_exposure_volatility
-        .max_val(S::from_f64(1e-4));
-    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
-    let half = S::from_f64(0.5);
-    let bps = S::from_f64(10_000.0);
-
-    // Matching E[exp(a + b V)] = lam0 for V ~ N(mu_V, sig_V^2 * T) gives a = ln(lam0) - b * mu_V - 0.5 * b^2 * sig_V^2 * T
-    let sig_vt = sig_v * t.sqrt();
+    let lam = spec.baseline_hazard_rate.max_val(S::zero());
+    let sigma = spec.portfolio_exposure_volatility.max_val(S::zero());
+    let t = spec.maturity_years.max_val(S::zero());
+    let mu = spec.expected_portfolio_value;
     let b = spec.wrong_way_sensitivity_b;
-    let sig_vt2 = sig_vt * sig_vt;
-    let a_int = lam0.ln() - b * spec.expected_portfolio_value - half * b * b * sig_vt2;
-
-    // Under the measure tilted by exp(b V - b mu_V - 0.5 b^2 sig_VT^2), V shifts by +b * sig_VT^2
-    let epe_indep = crate::bachelier_pos_mean(spec.expected_portfolio_value, sig_vt);
-
-    let mu_tilted = spec.expected_portfolio_value + b * sig_vt2;
-    let epe_wwr = crate::bachelier_pos_mean(mu_tilted, sig_vt);
-
-    let surv_factor = S::one() - (-lam0 * t).exp();
-    let lgd_surv = spec.loss_given_default * surv_factor;
-    let cva_indep = lgd_surv * epe_indep;
-    let cva_wwr = lgd_surv * epe_wwr;
-    let mult = epe_wwr / epe_indep.max_val(S::from_f64(1e-6));
+    let a_int = hazard_intercept(lam, mu, sigma, b, t);
+    let (epe_indep, epe_wwr) = tilted_exposures(mu, sigma * t.sqrt(), b * sigma * sigma * t);
+    let bps = S::from_f64(10_000.0);
+    let loss = spec.loss_given_default * default_probability(lam, t);
+    let cva_indep = loss * epe_indep;
+    let cva_wwr = loss * epe_wwr;
+    let mult = exposure_multiplier(epe_indep, epe_wwr);
 
     HullWhiteWrongWayCvaMetrics {
         independent_baseline_cva_bps: cva_indep * bps,
@@ -1520,21 +1487,17 @@ pub struct CrepeySongImmersionBeyondXvaMetrics<S> {
 pub fn evaluate_crepey_song_immersion_beyond_wrong_way_xva<S: Real>(
     spec: &CrepeySongImmersionBeyondXvaSpec<S>,
 ) -> CrepeySongImmersionBeyondXvaMetrics<S> {
-    let epe0 = spec.pre_default_epe.max_val(S::from_f64(1e-4));
-    let j_wwr = spec.default_exposure_jump_ratio.max_val(S::from_f64(0.0));
-    let lam_c = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
-    let s_f = spec.funding_spread.max_val(S::from_f64(1e-5));
-    let lgd = spec
-        .counterparty_lgd
-        .max_val(S::from_f64(0.05))
-        .min_val(S::one());
-    let t = spec.maturity_years.max_val(S::from_f64(0.1));
-
-    let pd_c = S::one() - (-lam_c * t).exp();
+    let epe0 = spec.pre_default_epe.max_val(S::zero());
+    let j_wwr = spec.default_exposure_jump_ratio.max_val(S::zero());
+    let lam_c = spec.counterparty_hazard_rate.max_val(S::zero());
+    let s_f = spec.funding_spread.max_val(S::zero());
+    let lgd = spec.counterparty_lgd.max_val(S::zero()).min_val(S::one());
+    let t = spec.maturity_years.max_val(S::zero());
+    let pd_c = default_probability(lam_c, t);
     let cva_imm = lgd * epe0 * pd_c;
     let cva_surcharge = cva_imm * j_wwr;
 
-    let eff_annuity = pd_c / lam_c;
+    let eff_annuity = annuity(lam_c, t);
     let fva = s_f * epe0 * (S::one() + S::from_f64(0.5) * j_wwr * pd_c) * eff_annuity;
     let xva_tot = cva_imm + cva_surcharge + fva;
 
@@ -1586,25 +1549,25 @@ pub struct RuizXvaDeskWrongWayMetrics<S: Real> {
 pub fn evaluate_ruiz_xva_desk_dynamic_wrong_way_multiplier<S: Real>(
     spec: &RuizXvaDeskWrongWaySpec<S>,
 ) -> RuizXvaDeskWrongWayMetrics<S> {
-    let epe0 = spec.independent_baseline_epe.max_val(S::from_f64(0.10));
-    let sig_e = spec.exposure_profile_volatility.max_val(S::from_f64(0.01));
-    let lam0 = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
-    let sig_l = spec.credit_hazard_log_volatility.max_val(S::from_f64(1e-3));
+    let epe0 = spec.independent_baseline_epe.max_val(S::zero());
+    let sig_e = spec.exposure_profile_volatility.max_val(S::zero());
+    let lam0 = spec.counterparty_hazard_rate.max_val(S::zero());
+    let sig_l = spec.credit_hazard_log_volatility.max_val(S::zero());
     let rho = spec
         .market_credit_correlation
         .max_val(S::from_f64(-0.95))
         .min_val(S::from_f64(0.95));
-    let t = spec.maturity_years.max_val(S::from_f64(0.10));
-
-    let lgd = S::from_f64(0.60);
-    let pd = S::one() - (-lam0 * t).exp();
-    let cva_ind = lgd * epe0 * pd;
-
-    let wwr_shift = rho * (sig_e / epe0) * sig_l * t.sqrt() * S::from_f64(0.65);
-    let alpha_wwr = (S::one() + wwr_shift + S::from_f64(0.20) * wwr_shift * wwr_shift)
-        .max_val(S::from_f64(0.20));
+    let t = spec.maturity_years.max_val(S::zero());
+    let cva_ind = S::from_f64(0.60) * epe0 * default_probability(lam0, t);
+    let shift = if epe0.val() == 0.0 {
+        S::zero()
+    } else {
+        rho * (sig_e / epe0) * sig_l * t.sqrt() * 0.65
+    };
+    let change = (shift * (S::one() + shift * 0.20)).max_val(S::from_f64(-0.80));
+    let alpha_wwr = S::one() + change;
     let cva_wwr = cva_ind * alpha_wwr;
-    let surcharge = cva_wwr - cva_ind;
+    let surcharge = cva_ind * change;
 
     RuizXvaDeskWrongWayMetrics {
         independent_baseline_cva: cva_ind,
@@ -1654,22 +1617,21 @@ pub struct SkoglundChenCollateralWwrMetrics<S: Real> {
 pub fn evaluate_skoglund_chen_collateralized_wrong_way_risk_cva<S: Real>(
     spec: &SkoglundChenCollateralWwrSpec<S>,
 ) -> SkoglundChenCollateralWwrMetrics<S> {
-    let epe_u = spec.uncollateralized_epe.max_val(S::from_f64(0.50));
-    let h_csa = spec.csa_threshold_and_mta.max_val(S::from_f64(0.05));
-    let sig_m = spec.mpor_exposure_volatility.max_val(S::from_f64(0.10));
+    let epe_u = spec.uncollateralized_epe.max_val(S::zero());
+    let h_csa = spec.csa_threshold_and_mta.max_val(S::zero());
+    let sig_m = spec.mpor_exposure_volatility.max_val(S::zero());
     let rho_w = spec
         .wwr_default_exposure_coupling
-        .max_val(S::from_f64(0.0))
+        .max_val(S::zero())
         .min_val(S::from_f64(0.95));
     let pd = spec
         .counterparty_default_probability
-        .max_val(S::from_f64(1e-3))
-        .min_val(S::from_f64(0.80));
-
+        .max_val(S::zero())
+        .min_val(S::one());
     let epe_ind = h_csa + S::from_f64(0.3989) * sig_m + S::from_f64(0.04) * epe_u;
     let wwr_jump = rho_w * (S::from_f64(1.45) * sig_m + S::from_f64(0.18) * epe_u);
     let epe_wwr = epe_ind + wwr_jump;
-    let wwr_mult = epe_wwr / epe_ind;
+    let wwr_mult = exposure_multiplier(epe_ind, epe_wwr);
     let cva_wwr = S::from_f64(0.60) * pd * epe_wwr;
 
     SkoglundChenCollateralWwrMetrics {
@@ -1718,21 +1680,21 @@ pub struct RedonStochasticHazardWwrMetrics<S: Real> {
 pub fn evaluate_redon_stochastic_hazard_exposure_wrong_way_cva<S: Real>(
     spec: &RedonStochasticHazardWwrSpec<S>,
 ) -> RedonStochasticHazardWwrMetrics<S> {
-    let epe0 = spec.unconditional_epe.max_val(S::from_f64(0.10));
-    let sig_l = spec.hazard_intensity_volatility.max_val(S::from_f64(1e-3));
-    let sig_e = spec.exposure_relative_volatility.max_val(S::from_f64(1e-3));
+    let epe0 = spec.unconditional_epe.max_val(S::zero());
+    let sig_l = spec.hazard_intensity_volatility.max_val(S::zero());
+    let sig_e = spec.exposure_relative_volatility.max_val(S::zero());
     let rho = spec
         .exposure_hazard_correlation
         .max_val(S::from_f64(-0.95))
         .min_val(S::from_f64(0.95));
-    let lam0 = spec.baseline_hazard_rate.max_val(S::from_f64(1e-4));
+    let lam0 = spec.baseline_hazard_rate.max_val(S::zero());
 
     let t_eff = S::from_f64(2.5);
     let wwr_mult = (rho * sig_e * sig_l * t_eff).exp();
     let epe_cond = epe0 * wwr_mult;
 
     let lgd = S::from_f64(0.60);
-    let pd_5y = S::one() - (-S::from_f64(5.0) * lam0).exp();
+    let pd_5y = default_probability(lam0, S::from_f64(5.0));
     let lgd_pd = lgd * pd_5y;
     let cva_ind = lgd_pd * epe0;
     let cva_wwr = lgd_pd * epe_cond;
@@ -1781,19 +1743,15 @@ pub struct LiMercurioJumpAtDefaultWwrMetrics<S> {
 pub fn evaluate_li_mercurio_jumping_with_default_wrong_way_cva<S: Real>(
     spec: &LiMercurioJumpAtDefaultWwrSpec<S>,
 ) -> LiMercurioJumpAtDefaultWwrMetrics<S> {
-    let e0 = spec.baseline_pre_default_epe.max_val(S::from_f64(0.10));
+    let e0 = spec.baseline_pre_default_epe.max_val(S::zero());
     let gam_j = spec.jump_at_default_proportion;
-    let lam0 = spec.pre_default_hazard_rate.max_val(S::from_f64(1e-4));
+    let lam0 = spec.pre_default_hazard_rate.max_val(S::zero());
     let rho = spec
         .diffusive_exposure_credit_correlation
         .max_val(S::from_f64(-0.95))
         .min_val(S::from_f64(0.95));
-    let lgd = spec
-        .loss_given_default
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.99));
-
-    let pd_5y = S::one() - (-lam0 * S::from_f64(5.0)).exp();
+    let lgd = spec.loss_given_default.max_val(S::zero()).min_val(S::one());
+    let pd_5y = default_probability(lam0, S::from_f64(5.0));
     let diff_mult = S::one() + S::from_f64(0.35) * rho;
     let jump_term = gam_j * (S::one() - S::from_f64(0.5) * pd_5y);
     let cond_epe = e0 * (diff_mult + jump_term);
@@ -1844,31 +1802,44 @@ pub struct JarrowYuPrimarySecondaryContagionMetrics<S> {
 /// Evaluates the Jarrow & Yu (2001) primary–secondary looping-free default contagion model,
 /// where the secondary firm's default intensity jumps from $\lambda_{2,0}$ to
 /// $\lambda_{2,0} + \Delta\lambda_{2\mid 1}$ at the primary firm's default time $\tau_1$, yielding
-/// the closed-form survival probability
-/// $$S_2(0,T) = \frac{\lambda_1 + \Delta\lambda_{2\mid 1}}{\lambda_1 + \Delta\lambda_{2\mid 1}} e^{-\lambda_{2,0} T} \dots = \frac{\Delta\lambda_{2\mid 1}}{\lambda_1 + \Delta\lambda_{2\mid 1}} e^{-(\lambda_1 + \lambda_{2,0})T} + \frac{\lambda_1}{\lambda_1 + \Delta\lambda_{2\mid 1}} e^{-(\lambda_{2,0} + \Delta\lambda_{2\mid 1})T}.$$
+/// the conditional survival averaged over the primary default time. With
+/// a = min(λ₁, Δλ), b = max(λ₁, Δλ), this is
+/// exp(−(λ₂ + a)T) [1 + a ∫₀ᵀ exp(−(b − a)u) du].
 #[inline]
 pub fn evaluate_jarrow_yu_primary_secondary_contagion_counterparty_cva<S: Real>(
     spec: &JarrowYuPrimarySecondaryContagionSpec<S>,
 ) -> JarrowYuPrimarySecondaryContagionMetrics<S> {
-    let l1 = spec.primary_firm_hazard_rate.max_val(S::from_f64(1e-4));
-    let l2 = spec
-        .secondary_firm_baseline_hazard
-        .max_val(S::from_f64(1e-4));
-    let dl = spec.contagion_hazard_jump.max_val(S::from_f64(1e-4));
-    let t = spec.contract_maturity_years.max_val(S::from_f64(0.25));
-    let e0 = spec.reference_exposure.max_val(S::from_f64(0.10));
+    use ql_math::ou_moments::{decay_moment2, decay_ratio};
+    let l1 = spec.primary_firm_hazard_rate.max_val(S::zero());
+    let l2 = spec.secondary_firm_baseline_hazard.max_val(S::zero());
+    let jump = spec.contagion_hazard_jump.max_val(S::zero());
+    let t = spec.contract_maturity_years.max_val(S::zero());
+    let (a, b) = if l1.val() <= jump.val() {
+        (l1, jump)
+    } else {
+        (jump, l1)
+    };
 
-    let denom = l1 + dl;
-    let s2_indep = (-l2 * t).exp();
-    let s2_jy = (dl / denom) * (-(l1 + l2) * t).exp() + (l1 / denom) * (-(l2 + dl) * t).exp();
-
-    let pd_indep = S::one() - s2_indep;
-    let pd_jy = S::one() - s2_jy;
-    let d_pd = pd_jy - pd_indep;
-
+    // Extra cumulative hazard aT - log(1 + x) is O(T²). Separate
+    // aT - x and x - log(1 + x) to retain both small positive terms.
+    let d = (b - a) * t;
+    let phi = decay_ratio(d);
+    let x = a * t * phi;
+    let log = x.ln_1p();
+    let extra_rate = if x.val() > 0.5 {
+        a - log / t
+    } else {
+        // (x - log) / x = log * E₂(−log) / E₁(−log), also at x = 0.
+        let rel = log * decay_moment2(-log) / decay_ratio(-log);
+        a * (d * decay_moment2(d) + phi * rel)
+    };
+    let base_survival = (-l2 * t).exp();
+    let d_pd = crate::metrics::default_mass(base_survival, extra_rate * t);
+    let s2_jy = (-(l2 + extra_rate) * t).exp();
     let lgd = S::from_f64(0.60);
-    let cva = lgd * e0 * pd_jy;
-    let surcharge_bps = S::from_f64(10_000.0) * lgd * (-s2_jy.ln() / t - l2);
+    let cva =
+        lgd * spec.reference_exposure.max_val(S::zero()) * default_probability(l2 + extra_rate, t);
+    let surcharge_bps = S::from_f64(10_000.0) * lgd * extra_rate;
 
     JarrowYuPrimarySecondaryContagionMetrics {
         secondary_unconditional_survival_prob: s2_jy,
@@ -1909,43 +1880,77 @@ pub struct LiptonSeppStructuralJumpCdsCvaMetrics<S: Real> {
     pub conditional_joint_default_probability: S,
 }
 
-/// Evaluates the Lipton–Sepp (2009) 2D structural jump-diffusion CDS CVA engine capturing
-/// diffusive barrier correlation and simultaneous systemic jump-to-default wrong-way risk.
+/// One-year terminal approximation to Lipton–Sepp (2009). The distances
+/// set Gaussian default thresholds. The existing distance-dependent jump
+/// severity gives a conditional probability that a common event defaults both
+/// names. Such scenarios replace the Gaussian outcomes, so each loss counts
+/// once. The input distances do not specify continuous first-passage dynamics.
 #[inline]
 pub fn evaluate_lipton_sepp_structural_correlated_jump_cds_cva<S: Real>(
     spec: &LiptonSeppStructuralJumpCdsCvaSpec<S>,
 ) -> LiptonSeppStructuralJumpCdsCvaMetrics<S> {
-    let d_ref = spec
-        .reference_distance_to_default
-        .max_val(S::from_f64(0.40));
-    let d_cpty = spec
-        .counterparty_distance_to_default
-        .max_val(S::from_f64(0.40));
+    use ql_math::{
+        bivariate_normal_cdf, normal_log_cdf, normal_mills_ratio_ad, scaled_bivariate_normal_cdf,
+    };
+    let dr = spec.reference_distance_to_default.max_val(S::zero());
+    let dc = spec.counterparty_distance_to_default.max_val(S::zero());
     let rho = spec
         .diffusive_asset_correlation
-        .max_val(S::from_f64(-0.90))
-        .min_val(S::from_f64(0.95));
-    let lam_j = spec
-        .simultaneous_downward_jump_intensity
-        .max_val(S::from_f64(1e-4));
-    let lgd_n = spec.reference_cds_lgd_notional.max_val(S::from_f64(1.0));
+        .max_val(-S::one())
+        .min_val(S::one());
+    let lambda = spec.simultaneous_downward_jump_intensity.max_val(S::zero());
+    let severity = spec.reference_cds_lgd_notional.max_val(S::zero()) * 0.60;
+    let prob_jump = default_probability(lambda, S::one());
+    let log_impact = ((rho * 0.40).ln_1p() - (dr + dc) * 0.45).min_val(S::zero());
+    let jump = prob_jump * log_impact.exp();
 
-    let pd_ref = (-d_ref).norm_cdf();
-    let pd_cpty = (-d_cpty).norm_cdf();
-    let lgd_cpty = S::from_f64(0.60);
-
-    // Diffusive structural correlation amplifies joint survival boundary passage
-    let diff_wwr_mult = (S::from_f64(1.35) * rho / (d_ref * d_cpty).sqrt()).exp();
-    let diff_cva = lgd_n * lgd_cpty * pd_ref * pd_cpty * diff_wwr_mult;
-
-    // Simultaneous downward jumps allow instant joint barrier crossing (which pure diffusion misses)
-    let cojump_prob = (S::one() - (-lam_j).exp())
-        * (-S::from_f64(0.45) * (d_ref + d_cpty)).exp()
-        * (S::one() + S::from_f64(0.40) * rho);
-    let jump_cva = lgd_n * lgd_cpty * cojump_prob;
+    // A very remote counterparty can have positive conditional and monetary
+    // risk even when the unscaled joint PD rounds to zero.
+    let tail = |d: S, shift: f64| {
+        if shift == 0.0 {
+            (-d).norm_cdf()
+        } else {
+            (-d * 0.5 * d + shift).exp() * normal_mills_ratio_ad(d) * 0.398_942_280_401_432_7
+        }
+    };
+    let diffusive = bivariate_normal_cdf(-dr, -dc, rho);
+    let joint = |shift: f64| {
+        if shift == 0.0 {
+            diffusive
+        } else if rho.val() == 1.0 {
+            tail(dr.max_val(dc), shift)
+        } else if rho.val() == -1.0 {
+            S::zero()
+        } else {
+            let complement = ((1.0 - rho.val()) * (1.0 + rho.val())).sqrt();
+            scaled_bivariate_normal_cdf(S::from_f64(shift), -dr, -dc, rho, complement)
+        }
+    };
+    let common = |shift: f64| {
+        if shift == 0.0 {
+            return jump;
+        }
+        let weight = ql_ad::ScaledJetCoeff::from_log_product(1.0, shift + log_impact.val());
+        ql_ad::sum_products(&[(weight, [prob_jump, (log_impact - log_impact.val()).exp()])])
+    };
+    let cash_scale = if (diffusive.val() < f64::MIN_POSITIVE || jump.val() < f64::MIN_POSITIVE)
+        && severity.val() > 1.0
+    {
+        severity.val()
+    } else {
+        1.0
+    };
+    let unit = severity / cash_scale;
+    let diff_cva = unit * joint(cash_scale.ln());
+    let jump_cva = unit * common(cash_scale.ln()) * (S::one() - diffusive);
     let total_cva = diff_cva + jump_cva;
-    let cond_joint_pd = (pd_ref * pd_cpty * diff_wwr_mult + cojump_prob)
-        / (pd_cpty + S::from_f64(0.5) * cojump_prob);
+
+    let log_mass = normal_log_cdf(-dc.val()).max(prob_jump.val().ln() + log_impact.val());
+    let shift = if log_mass < -200.0 { -log_mass } else { 0.0 };
+    let cj = common(shift);
+    let conditional =
+        (cj + (S::one() - jump) * joint(shift)) / (cj + (S::one() - jump) * tail(dc, shift));
+    let cond_joint_pd = conditional.min_val(S::one()).max_val(S::zero());
 
     LiptonSeppStructuralJumpCdsCvaMetrics {
         diffusive_structural_cds_cva: diff_cva,

@@ -3,11 +3,22 @@
 //! supporting full-period and Heynen–Kat partial-time monitoring windows, realized historical
 //! extrema (`realized_min` / `realized_max`), continuous and BGK-discrete monitoring,
 //! delayed payment discounting, and generic `T: Real` (`f64`, `Dual`, `Dual2`, `TapeVar`) AD.
+//!
+//! Each date cell has linear log discounts and integrated variance on its
+//! market clocks. Continuous monitoring uses the reflected Gaussian
+//! transition at changes of slope. Discrete counts exclude today's
+//! observation and include expiry when positive. BGK uses the total
+//! variance per future fixing. Discrete approximations require a full
+//! window and unit multiplier. A deterministic path is sampled at equal
+//! calendar intervals, interpolating the log forward within a day.
+
+mod window;
 
 use crate::barrier::MonitoringFrequency;
 use crate::lookback::{
-    intrinsic_payoff, price_fixed_lookback_continuous, price_fixed_lookback_discrete,
-    price_floating_lookback_continuous, price_floating_lookback_discrete,
+    intrinsic_payoff, locked_floating_payoff, price_fixed_lookback_continuous,
+    price_fixed_lookback_discrete, price_floating_lookback_continuous,
+    price_floating_lookback_discrete,
 };
 use crate::partial_lookback_margrabe::{
     ContinuousPartialFixedLookbackSpec, ContinuousPartialFloatingLookbackSpec,
@@ -17,7 +28,6 @@ use crate::partial_lookback_margrabe::{
 use ql_ad::{Real, TapeScope};
 use ql_instruments::{DatedEquityMarket, DatedEquityMarketError, OptionType};
 use ql_time::Date;
-use ql_vol::black76_price;
 use std::ops::RangeInclusive;
 use thiserror::Error;
 
@@ -50,8 +60,17 @@ impl<T: Real> DatedLookbackHistory<T> {
     }
 
     fn extremum(&self, maximum: bool) -> Result<Option<T>, DatedLookbackError> {
+        if [self.realized_min, self.realized_max]
+            .into_iter()
+            .flatten()
+            .any(|m| !m.all_lanes_finite() || m.val() <= 0.)
+        {
+            return Err(DatedLookbackError::InvalidInput(
+                "historical extrema must be finite and positive",
+            ));
+        }
         if let (Some(mn), Some(mx)) = (self.realized_min, self.realized_max)
-            && (!mn.all_lanes_finite() || !mx.all_lanes_finite() || mn.val() > mx.val())
+            && mn.val() > mx.val()
         {
             return Err(DatedLookbackError::InvalidInput(
                 "realized_min cannot exceed realized_max",
@@ -65,6 +84,15 @@ impl<T: Real> DatedLookbackHistory<T> {
     }
 }
 
+fn finite_price<T: Real>(value: T) -> Result<T, DatedLookbackError> {
+    value
+        .all_lanes_finite()
+        .then_some(value)
+        .ok_or(DatedLookbackError::InvalidInput(
+            "non-finite lookback value",
+        ))
+}
+
 fn include_spot<T: Real>(history: Option<T>, spot: T, maximum: bool) -> T {
     match history {
         Some(m) if maximum => m.max_val(spot),
@@ -73,43 +101,63 @@ fn include_spot<T: Real>(history: Option<T>, spot: T, maximum: bool) -> T {
     }
 }
 
-fn deterministic_extremum<T: Real>(
+// Maximize signed exercise values directly. A small change in the best
+// monitored level can be lost when rounded to a stock price first.
+fn deterministic_payoff<T: Real>(
     market: &DatedEquityMarket<T>,
-    as_of: Date,
-    spot: T,
     window: RangeInclusive<Date>,
-    live_extremum: T,
+    accrued: Option<T>,
     maximum: bool,
     monitoring: MonitoringFrequency,
+    value: impl Fn(Date, T) -> Result<T, DatedLookbackError>,
 ) -> Result<T, DatedLookbackError> {
     let (start, end) = window.into_inner();
     let (q, r) = (&market.carry, &market.risk_free);
-    let forward = |date| {
-        let value =
-            spot * (q.relative_discount(as_of, date)? / r.relative_discount(as_of, date)?);
-        (value.all_lanes_finite() && value.val() > 0.)
-            .then_some(value)
-            .ok_or(DatedLookbackError::InvalidInput(
-                "unrepresentable lookback forward",
-            ))
-    };
-    let first = if start > as_of {
-        forward(start)?
-    } else {
-        live_extremum
-    };
+    let first = accrued.map_or_else(|| value(start, T::zero()), Ok)?;
     if start == end {
-        return Ok(first);
+        return Ok(first.max_val(T::zero()));
     }
-    let endpoints = include_spot(Some(first), forward(end)?, maximum);
-    if !matches!(monitoring, MonitoringFrequency::Continuous) {
-        return Ok(endpoints);
+    let mut endpoints = first.max_val(value(end, T::zero())?);
+    let cells = crate::curve_cells(
+        start,
+        end,
+        [q.knot_dates(), r.knot_dates()],
+        q.clock().is_linear_in_days() && r.clock().is_linear_in_days(),
+    );
+    if let MonitoringFrequency::Discrete { observations } = monitoring {
+        // Between consecutive curve knots the log forward is monotone.
+        // Only the two fixings straddling a knot can improve either endpoint.
+        let n = observations as u128;
+        let span = end.days().abs_diff(start.days()) as u128;
+        let mut last = 0;
+        for (_, date) in cells {
+            let at = date.days().abs_diff(start.days()) as u128 * n / span;
+            for k in [at, at + 1] {
+                if k <= last || k >= n {
+                    continue;
+                }
+                let day = start.add_days((span * k / n) as i32);
+                let u = (span * k % n) as f64 / n as f64;
+                let offset = if u == 0. {
+                    T::zero()
+                } else {
+                    let next = day.add_days(1);
+                    (q.log_discount_change(day, next)? - r.log_discount_change(day, next)?) * u
+                };
+                endpoints = endpoints.max_val(value(day, offset)?);
+                last = k;
+            }
+        }
+        return Ok(endpoints.max_val(T::zero()));
     }
 
     // Locate the best interior date in one pass through log-forward increments.
     // Reprice only the selected date from as_of, keeping endpoint priority on ties.
-    let (mut previous, mut best, mut change) = (start, start, 0.);
-    let mut observe = |date| -> Result<(), DatedLookbackError> {
+    let (mut best, mut change) = (start, 0.);
+    for (previous, date) in cells {
+        if date == end {
+            break;
+        }
         change += q.log_discount_change(previous, date)?.val()
             - r.log_discount_change(previous, date)?.val();
         if !change.is_finite() {
@@ -121,34 +169,30 @@ fn deterministic_extremum<T: Real>(
             best = date;
             change = 0.;
         }
-        previous = date;
-        Ok(())
-    };
-    // Between knots the log-forward is linear in calendar days only for
-    // uniform clocks. Other clocks can change relative slope on any date.
-    if q.clock().is_linear_in_days() && r.clock().is_linear_in_days() {
-        let mut dates: Vec<_> = q
-            .knot_dates()
-            .iter()
-            .chain(r.knot_dates())
-            .copied()
-            .filter(|&d| start < d && d < end)
-            .collect();
-        dates.sort_unstable();
-        dates.dedup();
-        for date in dates {
-            observe(date)?;
-        }
-    } else {
-        for day in (start.days()..end.days()).skip(1) {
-            observe(Date::from_days(day))?;
-        }
     }
-    Ok(if best == start {
+    let best_value = if best == start {
         endpoints
     } else {
-        include_spot(Some(endpoints), forward(best)?, maximum)
-    })
+        endpoints.max_val(value(best, T::zero())?)
+    };
+    Ok(best_value.max_val(T::zero()))
+}
+
+fn forward<T: Real>(
+    market: &DatedEquityMarket<T>,
+    as_of: Date,
+    date: Date,
+    offset: T,
+    spot: T,
+    strike: T,
+) -> Result<(T, T), DatedLookbackError> {
+    let (_, _, growth) = crate::discount_carry(&market.risk_free, &market.carry, as_of, date)?;
+    let (price, gap) = crate::forward_and_gap(spot, strike, growth + offset);
+    (price.all_lanes_finite() && price.val() > 0.)
+        .then_some((price, gap))
+        .ok_or(DatedLookbackError::InvalidInput(
+            "unrepresentable lookback forward",
+        ))
 }
 
 /// Dated floating-strike lookback option lifecycle over [`DatedEquityMarket`].
@@ -261,7 +305,10 @@ impl<T: Real> DatedFloatingLookbackOption<T> {
         realized_extremum: Option<T>,
         market: &DatedEquityMarket<T>,
     ) -> Result<T, DatedLookbackError> {
-        TapeScope::rollback_on_err(|| self.price_inner(as_of, spot, realized_extremum, market))
+        TapeScope::rollback_on_err(|| {
+            self.price_inner(as_of, spot, realized_extremum, market)
+                .and_then(finite_price)
+        })
     }
 
     fn price_inner(
@@ -342,34 +389,46 @@ impl<T: Real> DatedFloatingLookbackOption<T> {
                 realized_extremum.ok_or(DatedLookbackError::MissingRealizedExtremum)?
             };
             let df_pay = market.risk_free.relative_discount(as_of, self.payment)?;
-            return Ok(intrinsic_payoff(spot, self.lambda * m_final, self.option_type) * df_pay);
+            return Ok(intrinsic_payoff(
+                (-self.lambda).mul_add(m_final, spot),
+                T::zero(),
+                self.option_type,
+            ) * df_pay);
         }
 
         // Post-monitoring-window lock-in (`mon_end <= as_of < expiry`):
         // Monitoring has ended, so the strike is fixed at `lambda * eff_extremum` and the
         // residual claim is a dated European vanilla option with delayed payment on `payment`.
-        if mon_end <= as_of {
-            let m_locked = if mon_end == as_of {
+        // The extra fixing at expiry cannot increase a floating payoff
+        // for the allowed multipliers, including the fractional cases.
+        let terminal_only = mon_end == self.expiry
+            && matches!(
+                self.monitoring,
+                MonitoringFrequency::Discrete { observations: 1 }
+            );
+        if mon_end <= as_of || !self.monitoring.has_future_checks() || terminal_only {
+            let m_locked = if mon_end >= as_of {
                 live_extremum()
             } else {
                 realized_extremum.ok_or(DatedLookbackError::MissingRealizedExtremum)?
             };
-            let strike_locked = self.lambda * m_locked;
             let df_pay = market.risk_free.relative_discount(as_of, self.payment)?;
-            let df_exp = market.risk_free.relative_discount(as_of, self.expiry)?;
-            let df_q = market.carry.relative_discount(as_of, self.expiry)?;
-            let var = market.variance.variance_increment(as_of, self.expiry)?;
-            let fwd = spot * (df_q / df_exp);
-            if var.val() <= 0.0 {
-                return Ok(df_pay * intrinsic_payoff(fwd, strike_locked, self.option_type));
-            }
-            return Ok(black76_price(
-                fwd,
-                strike_locked,
-                var.sqrt(),
-                T::one(),
+            let (_, _, growth) =
+                crate::discount_carry(&market.risk_free, &market.carry, as_of, self.expiry)?;
+            let variance = market.variance.variance_increment(as_of, self.expiry)?;
+            let width = if variance.val() > 0. {
+                variance.sqrt()
+            } else {
+                T::zero()
+            };
+            return Ok(locked_floating_payoff(
+                spot,
+                m_locked,
+                self.lambda,
+                growth,
+                width,
                 df_pay,
-                self.option_type.is_call(),
+                self.option_type,
             ));
         }
 
@@ -382,8 +441,7 @@ impl<T: Real> DatedFloatingLookbackOption<T> {
         let qt = -market.carry.log_discount_change(as_of, self.expiry)?;
         let w_tot = market.variance.variance_increment(as_of, self.expiry)?;
 
-        let unit_lambda =
-            (self.lambda.val() - 1.0).abs() <= 1e-15 && !self.lambda.has_nonzero_derivative_lanes();
+        let unit_lambda = self.lambda.val() == 1. && !self.lambda.has_nonzero_derivative_lanes();
         if (mon_end != self.expiry || !unit_lambda)
             && !matches!(self.monitoring, MonitoringFrequency::Continuous)
         {
@@ -391,21 +449,47 @@ impl<T: Real> DatedFloatingLookbackOption<T> {
                 "partial-time or fractional-lambda floating lookback requires continuous monitoring",
             ));
         }
-        if w_tot.val() <= f64::MIN_POSITIVE {
+        if w_tot.val() == 0. {
             let df_exp = market.risk_free.relative_discount(as_of, self.expiry)?;
-            let df_q = market.carry.relative_discount(as_of, self.expiry)?;
-            let fwd_exp = spot * (df_q / df_exp);
-            let m_det = deterministic_extremum(
+            let (fwd, _) = forward(market, as_of, self.expiry, T::zero(), spot, T::zero())?;
+            let accrued = if (rt - qt).val().abs() < 0.5 {
+                spot.mul_add((rt - qt).exp_m1(), (-self.lambda).mul_add(eff_ext, spot))
+            } else {
+                (-self.lambda).mul_add(eff_ext, fwd)
+            };
+            let sign = if maximum { -1. } else { 1. };
+            let intr = deterministic_payoff(
                 market,
-                as_of,
-                spot,
                 as_of..=mon_end,
-                eff_ext,
+                Some(accrued * sign),
                 maximum,
                 self.monitoring,
+                |date, offset| {
+                    let (level, _) = forward(market, as_of, date, offset, spot, T::zero())?;
+                    let remaining = market.carry.log_discount_change(date, self.expiry)?
+                        - market.risk_free.log_discount_change(date, self.expiry)?
+                        - offset;
+                    let gap = if remaining.val().abs() < 0.5 {
+                        level * ((T::one() - self.lambda) + remaining.exp_m1())
+                    } else {
+                        (-self.lambda).mul_add(level, fwd)
+                    };
+                    finite_price(gap * sign)
+                },
             )?;
-            let intr = intrinsic_payoff(fwd_exp, self.lambda * m_det, self.option_type);
             return Ok(intr * df_exp * df_delay);
+        }
+
+        if let Some(price) = window::price(
+            market,
+            [as_of, mon_end, self.expiry],
+            [spot, eff_ext],
+            [rt, qt, w_tot],
+            self.option_type,
+            Some(self.lambda),
+            self.monitoring,
+        )? {
+            return Ok(price * df_delay);
         }
 
         if mon_end == self.expiry && unit_lambda {
@@ -433,17 +517,11 @@ impl<T: Real> DatedFloatingLookbackOption<T> {
             return Ok(base * df_delay);
         }
 
-        let t_clock = market
-            .variance
-            .clock()
-            .year_fraction(as_of, self.expiry, None, None)
-            .max(1e-8);
-        let t_tot = T::from_f64(t_clock);
         let t_1 = if mon_end == self.expiry {
-            t_tot
+            T::one()
         } else {
             let w_end = market.variance.variance_increment(as_of, mon_end)?;
-            (t_tot * (w_end / w_tot)).max_val(T::zero()).min_val(t_tot)
+            (w_end / w_tot).max_val(T::zero()).min_val(T::one())
         };
 
         let base =
@@ -453,10 +531,10 @@ impl<T: Real> DatedFloatingLookbackOption<T> {
                 minmax: eff_ext,
                 lambda: self.lambda,
                 lookback_end: t_1,
-                expiry: t_tot,
-                rate: rt / t_tot,
-                div_yield: qt / t_tot,
-                vol: (w_tot / t_tot).sqrt(),
+                expiry: T::one(),
+                rate: rt,
+                div_yield: qt,
+                vol: w_tot.sqrt(),
             })?;
         Ok(base * df_delay)
     }
@@ -549,7 +627,10 @@ impl<T: Real> DatedFixedLookbackOption<T> {
         realized_extremum: Option<T>,
         market: &DatedEquityMarket<T>,
     ) -> Result<T, DatedLookbackError> {
-        TapeScope::rollback_on_err(|| self.price_inner(as_of, spot, realized_extremum, market))
+        TapeScope::rollback_on_err(|| {
+            self.price_inner(as_of, spot, realized_extremum, market)
+                .and_then(finite_price)
+        })
     }
 
     fn price_inner(
@@ -582,6 +663,14 @@ impl<T: Real> DatedFixedLookbackOption<T> {
         }
 
         let maximum = self.option_type.is_call();
+        if self
+            .monitoring_start
+            .is_some_and(|start| start > self.expiry)
+        {
+            return Err(DatedLookbackError::InvalidInput(
+                "monitoring_start cannot exceed expiry",
+            ));
+        }
         let mon_start = self.monitoring_start.unwrap_or(as_of);
         if mon_start < as_of && realized_extremum.is_none() {
             return Err(DatedLookbackError::MissingRealizedExtremum);
@@ -599,6 +688,27 @@ impl<T: Real> DatedFixedLookbackOption<T> {
             return Ok(intrinsic_payoff(m_final, self.strike, self.option_type) * df_pay);
         }
 
+        if mon_start == self.expiry || !self.monitoring.has_future_checks() {
+            let df = market.risk_free.relative_discount(as_of, self.payment)?;
+            return if mon_start > as_of {
+                Ok(crate::dated_vanilla(
+                    market,
+                    as_of,
+                    mon_start,
+                    spot,
+                    self.strike,
+                    df,
+                    self.option_type,
+                )?)
+            } else {
+                Ok(df * intrinsic_payoff(eff_ext, self.strike, self.option_type))
+            };
+        }
+        if mon_start > as_of && !matches!(self.monitoring, MonitoringFrequency::Continuous) {
+            return Err(DatedLookbackError::InvalidInput(
+                "forward-starting partial fixed lookback requires continuous monitoring",
+            ));
+        }
         let df_delay = market
             .risk_free
             .relative_discount(self.expiry, self.payment)?;
@@ -606,27 +716,19 @@ impl<T: Real> DatedFixedLookbackOption<T> {
         let qt = -market.carry.log_discount_change(as_of, self.expiry)?;
         let w_tot = market.variance.variance_increment(as_of, self.expiry)?;
 
-        if mon_start > self.expiry {
-            return Err(DatedLookbackError::InvalidInput(
-                "monitoring_start cannot exceed expiry",
-            ));
-        }
-        if mon_start > as_of && !matches!(self.monitoring, MonitoringFrequency::Continuous) {
-            return Err(DatedLookbackError::InvalidInput(
-                "forward-starting partial fixed lookback requires continuous monitoring",
-            ));
-        }
-        if w_tot.val() <= f64::MIN_POSITIVE {
-            let m_det = deterministic_extremum(
+        if w_tot.val() == 0. {
+            let sign = if maximum { 1. } else { -1. };
+            let intr = deterministic_payoff(
                 market,
-                as_of,
-                spot,
                 mon_start.max(as_of)..=self.expiry,
-                eff_ext,
+                (mon_start <= as_of).then(|| (eff_ext - self.strike) * sign),
                 maximum,
                 self.monitoring,
+                |date, offset| {
+                    let (_, gap) = forward(market, as_of, date, offset, spot, self.strike)?;
+                    finite_price(gap * sign)
+                },
             )?;
-            let intr = intrinsic_payoff(m_det, self.strike, self.option_type);
             if mon_start > as_of {
                 let df_exp = market.risk_free.relative_discount(as_of, self.expiry)?;
                 return Ok(intr * df_exp * df_delay);
@@ -634,31 +736,44 @@ impl<T: Real> DatedFixedLookbackOption<T> {
             return Ok(intr * market.risk_free.relative_discount(as_of, self.payment)?);
         }
 
+        // An already earned amount is independent of the remaining option.
+        let k = if mon_start > as_of {
+            self.strike
+        } else if maximum {
+            eff_ext.max_val(self.strike)
+        } else {
+            eff_ext.min_val(self.strike)
+        };
+        if !matches!(
+            self.monitoring,
+            MonitoringFrequency::Discrete { observations: 1 }
+        ) && let Some(price) = window::price(
+            market,
+            [as_of, mon_start.max(as_of), self.expiry],
+            [spot, k],
+            [rt, qt, w_tot],
+            self.option_type,
+            None,
+            self.monitoring,
+        )? {
+            return Ok(
+                (price + intrinsic_payoff(k, self.strike, self.option_type) * (-rt).exp())
+                    * df_delay,
+            );
+        }
         if mon_start > as_of {
-            let t_clock = market
-                .variance
-                .clock()
-                .year_fraction(as_of, self.expiry, None, None)
-                .max(1e-8);
-            let t_tot = T::from_f64(t_clock);
-            let t_1 = if mon_start == self.expiry {
-                t_tot
-            } else {
-                let w_start = market.variance.variance_increment(as_of, mon_start)?;
-                (t_tot * (w_start / w_tot))
-                    .max_val(T::zero())
-                    .min_val(t_tot)
-            };
+            let w_start = market.variance.variance_increment(as_of, mon_start)?;
+            let t_1 = (w_start / w_tot).max_val(T::zero()).min_val(T::one());
             let base =
                 price_continuous_partial_fixed_lookback(&ContinuousPartialFixedLookbackSpec {
                     option_type: self.option_type,
                     spot,
                     strike: self.strike,
                     lookback_start: t_1,
-                    expiry: t_tot,
-                    rate: rt / t_tot,
-                    div_yield: qt / t_tot,
-                    vol: (w_tot / t_tot).sqrt(),
+                    expiry: T::one(),
+                    rate: rt,
+                    div_yield: qt,
+                    vol: w_tot.sqrt(),
                 })?;
             return Ok(base * df_delay);
         }

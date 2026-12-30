@@ -204,6 +204,7 @@ fn stock_trade_with_constraints(
         let requested = -shares;
         let sell = requested.min(state.sellable_shares);
         state.sellable_shares -= sell;
+        let mut delivered = sell;
         let mut remaining = requested - sell;
         if relax_t1 {
             let locked = remaining.min(state.locked_today_shares);
@@ -212,6 +213,7 @@ fn stock_trade_with_constraints(
             let pending = remaining.min(state.pending_conversion_shares);
             state.pending_conversion_shares -= pending;
             remaining -= pending;
+            delivered += locked + pending;
         }
         let borrow = if relax_locate {
             remaining
@@ -221,7 +223,12 @@ fn stock_trade_with_constraints(
         state.short_borrowed_shares += borrow;
         state.same_day_borrowed_shares += borrow;
         remaining -= borrow;
-        let filled = requested - remaining;
+        // A small partial fill can disappear when subtracted from a large order.
+        let filled = if remaining > 0.0 {
+            delivered + borrow
+        } else {
+            requested
+        };
         state.cash += filled
             * price
             * (1.0 - (config.stock_commission_bps + config.stock_stamp_duty_sell_bps) / 10_000.0);
@@ -301,10 +308,9 @@ pub(super) fn replay_book(
             ]
             .iter()
             .any(|x| !x.is_finite() || *x < 0.0)
-            || !(bar.cb_dirty_close * 1000.0).is_finite()
+            || !cb_quote_on_tick(bar.cb_dirty_close)
             || !bar.cb_model_delta.is_finite()
             || (bar.limit_up_locked && bar.limit_down_locked)
-            || (bar.cb_dirty_close * 1000.0 - (bar.cb_dirty_close * 1000.0).round()).abs() > 1e-7
         {
             return Err(invalid(
                 "invalid/unsorted session bar or off-tick dirty CB price",
@@ -458,8 +464,9 @@ pub(super) fn replay_book(
             prior_locked_residual.min(state.locked_today_shares + state.pending_conversion_shares);
         state.validate()?;
         let wealth = state.wealth(bar.stock_close, bar.cb_dirty_close);
-        finite(&[wealth, gap, slippage])?;
-        pnls.push(wealth - previous_wealth);
+        let pnl = wealth - previous_wealth;
+        finite(&[wealth, gap, slippage, pnl])?;
+        pnls.push(pnl);
         previous_wealth = wealth;
     }
     finite(&[initial_wealth, previous_wealth - initial_wealth])?;
@@ -539,10 +546,7 @@ struct HedgeKey {
 struct HedgeDp<'a> {
     config: &'a CbConstrainedHedgeGridConfig,
     relaxed: bool,
-    steps: usize,
-    dt: f64,
-    jump: f64,
-    p_up: f64,
+    law: HedgeLaw,
     memo: BTreeMap<HedgeKey, (f64, f64)>,
     visited: usize,
 }
@@ -576,21 +580,13 @@ impl HedgeDp<'_> {
                 "hedge DP exceeds max_states".into(),
             ));
         }
-        let spot = self.config.initial_stock_price
-            * if self.jump == 0.0 {
-                (self.config.annual_stock_drift * self.dt * step as f64).exp()
-            } else {
-                (self.jump * f64::from(spot_index)).exp()
-            };
+        let spot = policy_spot(self.config, self.law, step, spot_index);
         finite(&[spot])?;
         if spot <= 0.0 {
             return Err(CbPricingError::NonFiniteResult);
         }
-        if step == self.steps {
-            let cb = self
-                .config
-                .terminal_cb_redemption
-                .max(self.config.terminal_conversion_ratio * spot);
+        if step == self.law.steps {
+            let cb = policy_payoff(self.config, spot);
             let target = self.config.target_cash + self.config.target_cb_units * cb;
             let error = (state.wealth(spot, cb) - target).powi(2);
             finite(&[error])?;
@@ -624,20 +620,12 @@ impl HedgeDp<'_> {
                 if fill.blocked || fill.filled != trade {
                     continue;
                 }
-                after.cash = after.cash * (self.config.execution.annual_cash_rate * self.dt).exp()
-                    - after.short_borrowed_shares
-                        * spot
-                        * self.config.execution.annual_borrow_rate
-                        * self.dt;
-                if (step + 1).is_multiple_of(self.config.periods_per_session) {
-                    after.next_session();
-                }
-                after.validate()?;
-                let error = if self.jump == 0.0 {
+                let after = advance_policy_state(after, spot, step, self.config, self.law)?;
+                let error = if self.law.jump == 0.0 {
                     self.value(step + 1, spot_index, after)?.0
                 } else {
                     let mut error = 0.0;
-                    for (movement, probability) in [(-1, 1.0 - self.p_up), (1, self.p_up)] {
+                    for (movement, probability) in [(-1, 1.0 - self.law.p_up), (1, self.law.p_up)] {
                         if probability > 0.0 {
                             error +=
                                 probability * self.value(step + 1, spot_index + movement, after)?.0;
@@ -664,20 +652,12 @@ pub fn solve_cb_t0_t1_constrained_hedge(
     initial: &CbHedgeInventoryState,
     config: &CbConstrainedHedgeGridConfig,
 ) -> Result<CbConstrainedHedgePolicyReport, CbPricingError> {
-    let HedgeLaw {
-        steps,
-        dt,
-        jump,
-        p_up,
-    } = hedge_law(initial, config, false)?;
+    let law = hedge_law(initial, config, false)?;
     let solve = |relaxed| {
         HedgeDp {
             config,
             relaxed,
-            steps,
-            dt,
-            jump,
-            p_up,
+            law,
             memo: BTreeMap::new(),
             visited: 0,
         }
@@ -763,10 +743,14 @@ fn hedge_law(
     }
     let dt = 1.0 / config.trading_sessions_per_year as f64 / config.periods_per_session as f64;
     let jump = config.annual_stock_volatility * dt.sqrt();
+    let drift = config.annual_stock_drift * dt;
     let p_up = if jump == 0.0 {
         0.5
+    } else if jump < 1e-4 {
+        // Factor exp(-jump) out of both differences near the deterministic limit.
+        (drift + jump).exp_m1() / (2.0 * jump).exp_m1()
     } else {
-        ((config.annual_stock_drift * dt).exp() - (-jump).exp()) / (jump.exp() - (-jump).exp())
+        (drift.exp() - (-jump).exp()) / (jump.exp() - (-jump).exp())
     };
     if !p_up.is_finite() || !(0.0..=1.0).contains(&p_up) {
         return Err(invalid("hedge CRR drift outside branch bounds"));
@@ -952,7 +936,7 @@ fn policy_close(a: f64, b: f64) -> bool {
 
 fn cb_quote_on_tick(price: f64) -> bool {
     let ticks = price * 1000.0;
-    price > 0.0 && ticks.is_finite() && (ticks - ticks.round()).abs() <= 1e-7
+    ticks.is_finite() && ticks.round() >= 1.0 && (ticks - ticks.round()).abs() <= 1e-7
 }
 
 fn validate_policy_node(node: &T0T1NodeInput, terminal: bool) -> Result<(), CbPricingError> {
@@ -1323,11 +1307,13 @@ fn check_policy_decision(
         || decision.action_index >= actions
         || !decision.expected_squared_error.is_finite()
         || decision.expected_squared_error < 0.0
-        || decision
-            .action_values
-            .iter()
-            .flatten()
-            .any(|v| !v.is_finite() || *v < 0.0)
+        || decision.action_values.iter().enumerate().any(|(i, value)| {
+            value.is_some_and(|v| {
+                !v.is_finite()
+                    || v < decision.expected_squared_error
+                    || (v == decision.expected_squared_error && i < decision.action_index)
+            })
+        })
         || decision.action_values[decision.action_index] != Some(decision.expected_squared_error)
     {
         return Err(invalid("invalid stored policy decision/action values"));
@@ -1359,8 +1345,27 @@ fn replay_decision(
     bar: &CbHedgeSessionBar,
     law: HedgeLaw,
     world: T0T1PolicyWorld,
-    mode: T0T1ReplayMode,
+    exact_nodes: &[i32],
 ) -> Result<(usize, bool), CbPricingError> {
+    if let Some((&node, rest)) = exact_nodes.split_first() {
+        let decision = |node| {
+            let key = T0T1PolicyStateKey::new(bar.step, node, &before)?;
+            let value = map.get(&key).ok_or_else(|| {
+                invalid("observation or full inventory state is absent from the exact policy")
+            })?;
+            check_policy_decision(value, solved.actions.len())?;
+            Ok::<_, CbPricingError>(value.action_index)
+        };
+        let index = decision(node)?;
+        for &other in rest {
+            if decision(other)? != index {
+                return Err(CbPricingError::UnsupportedClause(
+                    "indistinguishable policy observations require different actions".into(),
+                ));
+            }
+        }
+        return Ok((index, false));
+    }
     let bits = T0T1PolicyStateKey::new(bar.step, 0, &before)?.inventory_bits;
     let mut lower = None;
     let mut upper = None;
@@ -1402,11 +1407,6 @@ fn replay_decision(
         if spot > bar.stock_price && upper.is_none_or(|(s, _, _)| spot < s) {
             upper = Some((spot, node, value));
         }
-    }
-    if mode == T0T1ReplayMode::OnGridExact {
-        return Err(invalid(
-            "observation or full inventory state is absent from the exact policy",
-        ));
     }
     let (lo, hi) = lower.zip(upper).ok_or_else(unsupported_policy_domain)?;
     let w = (bar.stock_price - lo.0) / (hi.0 - lo.0);
@@ -1477,7 +1477,7 @@ pub fn replay_cb_t0_t1_optimal_policy(
             "policy replay requires a complete horizon and the solved action grid",
         ));
     }
-    let mut previous_node = 0;
+    let mut exact_nodes: Vec<Vec<i32>> = Vec::new();
     for (step, bar) in tape.iter().enumerate() {
         validate_policy_node(&bar.node, step == law.steps)?;
         if bar.step != step
@@ -1498,34 +1498,43 @@ pub fn replay_cb_t0_t1_optimal_policy(
             return Err(invalid("replay terminal mark differs from payoff"));
         }
         if mode == T0T1ReplayMode::OnGridExact {
-            let node = if law.jump == 0.0 {
-                0
+            // Distinct reachable children can round to the same observation.
+            // Retain every tie without looking ahead to the next bar.
+            let parents = exact_nodes.last().map_or(&[0][..], Vec::as_slice);
+            let moves = if step == 0 || law.jump == 0.0 {
+                [(0, 1.0), (0, 0.0)]
             } else {
-                (0..=step)
-                    .map(|i| 2 * i as i32 - step as i32)
-                    .find(|&z| {
-                        policy_close(
-                            bar.stock_price,
-                            policy_spot(&solved.config.grid, law, step, z),
-                        )
-                    })
-                    .ok_or_else(|| invalid("stock observation is off the solved grid"))?
+                [(-1, 1.0 - law.p_up), (1, law.p_up)]
             };
-            if !policy_close(
-                bar.stock_price,
-                policy_spot(&solved.config.grid, law, step, node),
-            ) || bar.node != policy_node(&solved.config, law, step, node)
-                || (step > 0 && law.jump != 0.0 && (node - previous_node).abs() != 1)
-                || (step > 0
-                    && law.jump != 0.0
-                    && ((node > previous_node && law.p_up == 0.0)
-                        || (node < previous_node && law.p_up == 1.0)))
-            {
+            let mut nearest = f64::INFINITY;
+            let mut nodes = Vec::new();
+            for parent in parents {
+                for (movement, probability) in moves {
+                    let node = parent + movement;
+                    if probability == 0.0 || nodes.last() == Some(&node) {
+                        continue;
+                    }
+                    let spot = policy_spot(&solved.config.grid, law, step, node);
+                    let distance = (bar.stock_price - spot).abs();
+                    if distance > nearest
+                        || !policy_close(bar.stock_price, spot)
+                        || bar.node != policy_node(&solved.config, law, step, node)
+                    {
+                        continue;
+                    }
+                    if distance < nearest {
+                        nodes.clear();
+                        nearest = distance;
+                    }
+                    nodes.push(node);
+                }
+            }
+            if nodes.is_empty() {
                 return Err(invalid(
                     "tape is not a reachable path of the solved observation law",
                 ));
             }
-            previous_node = node;
+            exact_nodes.push(nodes);
         } else {
             let low = policy_spot(&solved.config.grid, law, step, -(step as i32));
             let high = policy_spot(&solved.config.grid, law, step, step as i32);
@@ -1589,7 +1598,16 @@ pub fn replay_cb_t0_t1_optimal_policy(
                 if step == law.steps && mode == T0T1ReplayMode::InterpolatedContinuation {
                     (0, false) // Terminal payoff is known analytically, not fitted.
                 } else {
-                    replay_decision(solved, maps[i], before, prepared, bar, law, world, mode)?
+                    replay_decision(
+                        solved,
+                        maps[i],
+                        before,
+                        prepared,
+                        bar,
+                        law,
+                        world,
+                        exact_nodes.get(step).map_or(&[], Vec::as_slice),
+                    )?
                 };
             interpolation_count += usize::from(interpolated);
             let action = *solved
@@ -1943,21 +1961,7 @@ pub fn evaluate_cb_forced_redemption_tail_unwind(
     {
         return Err(invalid("invalid tail discount/survival law"));
     }
-    let accrued = if contract.spec.spec.conversion.accrued_interest
-        || contract
-            .spec
-            .spec
-            .conversion_settlement
-            .accrued_interest_on_conversion
-    {
-        crate::cashflows::exercise_accrued_amount(
-            &contract.coupons,
-            config.as_of,
-            contract.spec.spec.face_per_unit,
-        ) * config.cb_units
-    } else {
-        0.0
-    };
+    let accrued = contract.conversion_accrual(config.as_of) * config.cb_units;
     let today_coupon: f64 = contract
         .events_on(config.as_of)
         .iter()

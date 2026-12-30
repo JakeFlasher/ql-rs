@@ -1,21 +1,38 @@
 //! Cross-currency basis, FX forwards, and CSA-collateralized XCCS curves.
 
 use crate::FxError;
+use crate::black_delta::{forward_level, log_ratio};
+use crate::{garman_kohlhagen_price, garman_kohlhagen_vega};
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Real, TapeScope, TapeVar};
+use ql_ad::{Dual, Real, ScaledJetCoeff as Wide, TapeScope, TapeVar, smooth_positive_part};
 use ql_curves::{DiscountCurve, YieldTermStructure};
-use ql_math::{brent_solve, norm_cdf, norm_pdf};
+use ql_math::brent_solve;
+use ql_math::scaled_math::{forward_gap, hypot};
 use ql_time::Date;
 
-fn xccs_payment_schedule(maturity: f64) -> (Vec<f64>, Vec<f64>) {
+fn schedule_size(maturity: f64) -> Result<(f64, usize), FxError> {
     // Preserve the historical annual convention for whole-year quotes while
     // retaining exact fractional stubs (quarterly grid) instead of rounding
     // 0.25Y/1.5Y maturities to integer years.
     let annual = (maturity - maturity.round()).abs() < 1e-12;
     let step = if annual { 1.0 } else { 0.25 };
-    let n = (maturity / step).ceil().max(1.0) as usize;
-    let mut times = Vec::with_capacity(n);
-    let mut accruals = Vec::with_capacity(n);
+    let count = (maturity / step).ceil();
+    if !(1.0..=ql_time::MAX_SCHEDULE_PERIODS as f64).contains(&count) {
+        return Err(FxError::InvalidQuote);
+    }
+    Ok((step, count as usize))
+}
+
+fn xccs_payment_schedule(maturity: f64) -> Result<(Vec<f64>, Vec<f64>), FxError> {
+    let (step, n) = schedule_size(maturity)?;
+    let mut times = Vec::new();
+    let mut accruals = Vec::new();
+    times
+        .try_reserve_exact(n)
+        .map_err(|_| FxError::InvalidQuote)?;
+    accruals
+        .try_reserve_exact(n)
+        .map_err(|_| FxError::InvalidQuote)?;
     let mut prev = 0.0;
     for i in 1..=n {
         let t = (i as f64 * step).min(maturity);
@@ -23,7 +40,7 @@ fn xccs_payment_schedule(maturity: f64) -> (Vec<f64>, Vec<f64>) {
         accruals.push(t - prev);
         prev = t;
     }
-    (times, accruals)
+    Ok((times, accruals))
 }
 
 #[derive(Clone, Debug)]
@@ -45,7 +62,10 @@ pub struct BaranBianchettiMtmXccyBasisSpec<T: Real = f64> {
 pub struct BaranBianchettiMtmXccyBasisReport<T: Real = f64> {
     pub mtm_domestic_leg_pv: T,
     pub foreign_leg_pv_in_dom: T,
+    /// Discounted interior principal exchanges, previous reset less current reset,
+    /// before the joint FX/rate adjustment. Excludes initial and final principal.
     pub interim_notional_reset_pv: T,
+    /// Change in domestic PV at the quoted spread from the joint FX/rate adjustment.
     pub fx_reset_convexity_adjustment_pv: T,
     pub mtm_swap_npv_in_dom: T,
     pub par_mtm_basis_spread_bps: T,
@@ -53,6 +73,10 @@ pub struct BaranBianchettiMtmXccyBasisReport<T: Real = f64> {
     pub mtm_vs_constant_notional_wedge_bps: T,
 }
 
+/// Receive the resetting domestic leg and pay the constant foreign leg.
+/// Uses Moreni and Pallavicini (2015), equations 33–34 and Appendix B.1
+/// equation 45 with zero displacement and relative forward-rate volatility.
+/// Each FX reset is observed at the preceding payment time, starting today.
 pub fn evaluate_baran_bianchetti_mtm_xccy_basis_swap<T: Real>(
     s: &BaranBianchettiMtmXccyBasisSpec<T>,
 ) -> BaranBianchettiMtmXccyBasisReport<T> {
@@ -73,56 +97,69 @@ pub fn evaluate_baran_bianchetti_mtm_xccy_basis_swap<T: Real>(
             mtm_vs_constant_notional_wedge_bps: T::zero(),
         };
     }
-    let mut dom_cpn_zero_basis = T::zero();
-    let mut const_dom_zero_basis = T::zero();
-    let mut for_cpn_pv = T::zero();
+    let mut domestic = T::zero();
+    let mut constant = T::zero();
+    let mut foreign = T::zero();
     let mut reset = T::zero();
     let mut convex = T::zero();
+    let mut ann_adjustment = T::zero();
     let mut ann_mtm = T::zero();
     let mut const_ann = T::zero();
     let mut prev_t = T::zero();
     let mut dd_prev = T::one();
     let mut df_prev = T::one();
-    let n_spot = s.foreign_notional * s.spot_fx_dom_per_for;
-    let corr_vol = -s.corr_dom_rate_fx * s.dom_rate_vol * s.fx_spot_vol;
+    let mut previous_repayment = T::one();
+    let covariance = s.corr_dom_rate_fx * s.dom_rate_vol * s.fx_spot_vol;
     for i in 0..n {
         let t = s.payment_times[i];
-        let dt = (t - prev_t).max_val(T::from_f64(1e-8));
+        let dt = t - prev_t;
         let dd = s.dom_ois_discount_factors[i];
         let df = s.for_xccy_discount_factors[i];
         let rd = s.dom_forward_rates.get(i).copied().unwrap_or(T::zero());
         let rf = s.for_forward_rates.get(i).copied().unwrap_or(T::zero());
-        let dd_diff = dd_prev - dd;
-        let dt_rd_dd = dt * rd * dd;
-        let f_fx = s.spot_fx_dom_per_for * (df_prev / dd_prev.max_val(T::from_f64(1e-12)));
-        let mid_t = (prev_t + t) * T::from_f64(0.5);
-        let c = (corr_vol * mid_t).exp();
-        let nd = s.foreign_notional * f_fx;
-        reset += nd * dd_diff;
-        dom_cpn_zero_basis += nd * dt_rd_dd;
-        ann_mtm += nd * c * dt * dd;
-        convex += nd * (c - T::one()) * (dd_diff + dt_rd_dd);
-        for_cpn_pv += n_spot * dt * rf * df;
-        const_dom_zero_basis += n_spot * dt_rd_dd;
-        const_ann += n_spot * dt * dd;
+
+        // Per unit of spot-converted foreign principal, pay the reset at
+        // the start of the period and receive it back with the coupon.
+        let repayment = fx_forward_rate(dd, dd_prev, df_prev);
+        if i > 0 {
+            reset += previous_repayment - df_prev;
+        }
+        let a = rd * dt;
+        let unreset = a.mul_add(dd, dd - dd_prev);
+        domestic += fx_forward_rate(unreset, dd_prev, df_prev);
+        constant += unreset;
+        foreign += (rf * dt).mul_add(df, df - df_prev);
+        const_ann += dt * dd;
+
+        // Frozen change of measure for the principal, then the joint
+        // expectation of the same exchange rate and the domestic fixing.
+        let x = covariance * prev_t;
+        let drift = -fx_forward_rate(a, dd_prev, dd) * x;
+        let delayed = drift.exp_m1();
+        convex += repayment * a.mul_add((drift + x).exp_m1(), delayed);
+        ann_adjustment += repayment * dt * delayed;
+        ann_mtm += repayment * dt * drift.exp();
+        previous_repayment = repayment;
         prev_t = t;
         dd_prev = dd;
         df_prev = df;
     }
-    let foreign_leg = for_cpn_pv + n_spot * (T::one() - df_prev);
-    let mtm_dom = dom_cpn_zero_basis + reset + convex + s.quoted_dom_basis_spread * ann_mtm;
-    let npv = mtm_dom - foreign_leg;
-    let par_mtm =
-        (foreign_leg - (dom_cpn_zero_basis + reset + convex)) / ann_mtm.max_val(T::from_f64(1e-12));
-    let const_principal = n_spot * (T::one() - dd_prev);
-    let par_const = (foreign_leg - (const_dom_zero_basis + const_principal))
-        / const_ann.max_val(T::from_f64(1e-12));
+    let spread = s.quoted_dom_basis_spread;
+    let mtm_dom = spread.mul_add(ann_mtm, domestic + convex);
+    let par_mtm = (foreign - domestic - convex) / ann_mtm;
+    let par_const = (foreign - constant) / const_ann;
+    let cash = |x| {
+        T::sum_products(&[(
+            Wide::from_f64(1.),
+            [x, s.foreign_notional, s.spot_fx_dom_per_for],
+        )])
+    };
     BaranBianchettiMtmXccyBasisReport {
-        mtm_domestic_leg_pv: mtm_dom,
-        foreign_leg_pv_in_dom: foreign_leg,
-        interim_notional_reset_pv: reset,
-        fx_reset_convexity_adjustment_pv: convex,
-        mtm_swap_npv_in_dom: npv,
+        mtm_domestic_leg_pv: cash(mtm_dom),
+        foreign_leg_pv_in_dom: cash(foreign),
+        interim_notional_reset_pv: cash(reset),
+        fx_reset_convexity_adjustment_pv: cash(spread.mul_add(ann_adjustment, convex)),
+        mtm_swap_npv_in_dom: cash(mtm_dom - foreign),
         par_mtm_basis_spread_bps: par_mtm * T::from_f64(1e4),
         par_constant_notional_basis_spread_bps: par_const * T::from_f64(1e4),
         mtm_vs_constant_notional_wedge_bps: (par_mtm - par_const) * T::from_f64(1e4),
@@ -130,11 +167,16 @@ pub fn evaluate_baran_bianchetti_mtm_xccy_basis_swap<T: Real>(
 }
 
 pub fn fx_forward_rate<T: Real>(spot_fx: T, dom_csa_df: T, for_csa_df: T) -> T {
-    spot_fx * for_csa_df / dom_csa_df
+    ql_math::scaled_math::mul_ratio(spot_fx, for_csa_df, dom_csa_df)
 }
 
 pub fn fx_swap_points<T: Real>(spot_fx: T, dom_csa_df: T, for_csa_df: T) -> T {
-    fx_forward_rate(spot_fx, dom_csa_df, for_csa_df) - spot_fx
+    // Near par the outright can round all the way back to spot.
+    if (for_csa_df.val() - dom_csa_df.val()).abs() < 0.5 * dom_csa_df.val() {
+        fx_forward_rate(spot_fx, dom_csa_df, for_csa_df - dom_csa_df)
+    } else {
+        fx_forward_rate(spot_fx, dom_csa_df, for_csa_df) - spot_fx
+    }
 }
 
 pub fn implied_foreign_csa_df_from_fx_forward<T: Real>(
@@ -142,7 +184,7 @@ pub fn implied_foreign_csa_df_from_fx_forward<T: Real>(
     forward_fx: T,
     dom_csa_df: T,
 ) -> T {
-    dom_csa_df * forward_fx / spot_fx
+    fx_forward_rate(forward_fx, spot_fx, dom_csa_df)
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -157,52 +199,97 @@ pub struct ConstNotionalXccs {
     pub for_notional: f64,
     pub spot_fx: f64,
     pub payment_times: Vec<f64>,
+    /// Missing entries use elapsed years between payment times, starting at time zero.
     pub accrual_fractions: Vec<f64>,
     pub for_basis_spread: f64,
     pub dom_spread: f64,
     pub receive_foreign: bool,
 }
 
+// Payment time, elapsed curve time and coupon accrual can use different clocks.
+fn xccs_periods<'a>(
+    times: &'a [f64],
+    accruals: &'a [f64],
+) -> impl Iterator<Item = (f64, f64, f64)> + 'a {
+    let mut previous = 0.;
+    times.iter().enumerate().map(move |(i, &t)| {
+        let elapsed = t - previous;
+        previous = t;
+        (t, elapsed, accruals.get(i).copied().unwrap_or(elapsed))
+    })
+}
+
+fn flat_basis<T: Real>(
+    projection: &impl YieldTermStructure<T>,
+    collateral: &impl YieldTermStructure<T>,
+) -> Option<T> {
+    Some(projection.flat_zero_rate()? - collateral.flat_zero_rate()?)
+}
+
+// P(start)/P(end) times D(end), minus D(start). Flat quotes can
+// differ even when their discount factors coincide after rounding.
+fn foreign_period<T: Real>(p0: T, p1: T, d0: T, d1: T, flat: Option<T>, elapsed: f64) -> T {
+    if let Some(basis) = flat
+        && (basis.val() * elapsed).abs() < 0.5
+        && [p0, p1, d0, d1]
+            .iter()
+            .all(|v| v.val() > 0. && v.all_lanes_finite())
+    {
+        return d0 * (basis * elapsed).exp_m1();
+    }
+    if (d1.val() - p1.val()).abs() < 0.5 * p1.val() && (d0.val() - p0.val()).abs() < 0.5 * p0.val()
+    {
+        fx_forward_rate(d1 - p1, p1, p0) - (d0 - p0)
+    } else {
+        fx_forward_rate(d1, p1, p0) - d0
+    }
+}
+
 impl ConstNotionalXccs {
+    fn discounted_units<T: Real>(
+        &self,
+        dom_ois: &impl YieldTermStructure<T>,
+        for_ois: &impl YieldTermStructure<T>,
+        for_csa_discount: &impl YieldTermStructure<T>,
+    ) -> (T, T, T) {
+        let mut domestic = dom_ois.discount_factor(0.) - T::one();
+        let mut p0 = for_ois.discount_factor(0.);
+        let mut d0 = for_csa_discount.discount_factor(0.);
+        let mut foreign = d0 - T::one();
+        if self.payment_times.is_empty() {
+            return (-T::one(), -T::one(), T::zero());
+        }
+        let flat = flat_basis(for_ois, for_csa_discount);
+        let mut ann = T::zero();
+        for (t, elapsed, dt) in xccs_periods(&self.payment_times, &self.accrual_fractions) {
+            let dd = dom_ois.discount_factor(t);
+            let p1 = for_ois.discount_factor(t);
+            let d1 = for_csa_discount.discount_factor(t);
+            // Domestic projection and discounting share one curve. The
+            // floating coupons telescope exactly against principal.
+            domestic += dd * dt * self.dom_spread;
+            foreign += foreign_period(p0, p1, d0, d1, flat, elapsed);
+            ann += d1 * dt;
+            p0 = p1;
+            d0 = d1;
+        }
+        (domestic, foreign, ann)
+    }
+
     pub fn npv<T: Real>(
         &self,
         dom_ois: &impl YieldTermStructure<T>,
         for_ois: &impl YieldTermStructure<T>,
         for_csa_discount: &impl YieldTermStructure<T>,
     ) -> T {
-        let dom_notional_t = T::from_f64(self.dom_notional);
-        let for_notional_spot_t = T::from_f64(self.for_notional * self.spot_fx);
-        let mut dom = -dom_notional_t;
-        let mut foreign = -for_notional_spot_t;
-        let mut prev = 0.0;
-        let mut df_d0 = dom_ois.discount_factor(0.0);
-        let mut df_f0 = for_ois.discount_factor(0.0);
-        let mut last_df_d = df_d0;
-        let mut last_df_csa = for_csa_discount.discount_factor(0.0);
-        for (j, &t) in self.payment_times.iter().enumerate() {
-            let dt = self.accrual_fractions.get(j).copied().unwrap_or(t - prev);
-            let df_d1 = dom_ois.discount_factor(t);
-            let df_f1 = for_ois.discount_factor(t);
-            let df_csa = for_csa_discount.discount_factor(t);
-            let f_d = (df_d0 / df_d1 - T::one()) / dt;
-            let f_f = (df_f0 / df_f1 - T::one()) / dt;
-            dom += dom_notional_t * (f_d + self.dom_spread) * dt * df_d1;
-            foreign += for_notional_spot_t * (f_f + self.for_basis_spread) * dt * df_csa;
-            prev = t;
-            df_d0 = df_d1;
-            df_f0 = df_f1;
-            last_df_d = df_d1;
-            last_df_csa = df_csa;
-        }
-        if !self.payment_times.is_empty() {
-            dom += dom_notional_t * last_df_d;
-            foreign += for_notional_spot_t * last_df_csa;
-        }
-        if self.receive_foreign {
-            foreign - dom
-        } else {
-            dom - foreign
-        }
+        let (dom, foreign, ann) = self.discounted_units(dom_ois, for_ois, for_csa_discount);
+        let spot_face = Wide::from_f64(self.for_notional) * self.spot_fx;
+        let npv = T::sum_products(&[
+            (spot_face, [foreign]),
+            (spot_face * self.for_basis_spread, [ann]),
+            (Wide::from_f64(-self.dom_notional), [dom]),
+        ]);
+        if self.receive_foreign { npv } else { -npv }
     }
 
     pub fn fair_foreign_basis_spread<T: Real>(
@@ -211,13 +298,9 @@ impl ConstNotionalXccs {
         for_ois: &impl YieldTermStructure<T>,
         for_csa_discount: &impl YieldTermStructure<T>,
     ) -> T {
-        let mut zero = self.clone();
-        zero.for_basis_spread = 0.0;
-        let mut one = zero.clone();
-        one.for_basis_spread = 1.0;
-        let p0 = zero.npv(dom_ois, for_ois, for_csa_discount);
-        let p1 = one.npv(dom_ois, for_ois, for_csa_discount);
-        -p0 / (p1 - p0)
+        let (dom, foreign, ann) = self.discounted_units(dom_ois, for_ois, for_csa_discount);
+        let ratio = Wide::from_f64(self.dom_notional) / self.for_notional / self.spot_fx;
+        T::sum_products(&[(ratio, [dom]), (Wide::from_f64(-1.), [foreign])]) / ann
     }
 }
 
@@ -232,18 +315,19 @@ pub struct CalibratedXccsCurve {
     pub basis_jacobian: DMatrix<f64>,
 }
 
-fn xccs_for_quote(spot_fx: f64, q: &XccsQuote) -> ConstNotionalXccs {
-    let (payment_times, accrual_fractions) = xccs_payment_schedule(q.maturity_years);
-    ConstNotionalXccs {
-        dom_notional: spot_fx,
+fn xccs_for_quote(q: &XccsQuote) -> Result<ConstNotionalXccs, FxError> {
+    let (payment_times, accrual_fractions) = xccs_payment_schedule(q.maturity_years)?;
+    // Both legs scale with spot, including the Jacobian of each residual.
+    Ok(ConstNotionalXccs {
+        dom_notional: 1.,
         for_notional: 1.0,
-        spot_fx,
+        spot_fx: 1.,
         payment_times,
         accrual_fractions,
         for_basis_spread: q.basis_spread,
         dom_spread: 0.0,
         receive_foreign: true,
-    }
+    })
 }
 
 fn to_dual1_curve(curve: &DiscountCurve<f64>) -> DiscountCurve<Dual<1>> {
@@ -257,6 +341,9 @@ fn to_dual1_curve(curve: &DiscountCurve<f64>) -> DiscountCurve<Dual<1>> {
 }
 
 impl CalibratedXccsCurve {
+    /// Bootstrap annually on whole years, quarterly with a final stub otherwise.
+    /// Each schedule and the dense quote Jacobian separately permit at most
+    /// [`ql_time::MAX_SCHEDULE_PERIODS`] entries.
     pub fn bootstrap(
         ref_date: Date,
         spot_fx: f64,
@@ -264,28 +351,52 @@ impl CalibratedXccsCurve {
         for_ois: DiscountCurve<f64>,
         quotes: &[XccsQuote],
     ) -> Result<Self, FxError> {
+        let m = quotes.len();
+        let cells = m
+            .checked_mul(m)
+            .filter(|&n| n <= ql_time::MAX_SCHEDULE_PERIODS)
+            .ok_or(FxError::InvalidQuote)?;
         if quotes.is_empty()
-            || quotes.iter().any(|q| {
-                !q.maturity_years.is_finite()
-                    || q.maturity_years <= 0.0
-                    || !q.basis_spread.is_finite()
-            })
+            || !spot_fx.is_finite()
+            || spot_fx <= 0.
+            || dom_ois.reference_date != ref_date
+            || for_ois.reference_date != ref_date
+            || quotes
+                .iter()
+                .any(|q| schedule_size(q.maturity_years).is_err() || !q.basis_spread.is_finite())
             || quotes
                 .windows(2)
                 .any(|w| w[1].maturity_years <= w[0].maturity_years)
         {
             return Err(FxError::InvalidQuote);
         }
+        // The public discount vectors can have been changed after construction.
+        let checked = |curve: DiscountCurve<f64>| {
+            DiscountCurve::try_new(ref_date, curve.times, curve.discounts)
+                .map_err(|_| FxError::InvalidQuote)
+        };
+        let dom_ois = checked(dom_ois)?;
+        let for_ois = checked(for_ois)?;
         let times: Vec<f64> = quotes.iter().map(|q| q.maturity_years).collect();
         let discounts = times
             .iter()
             .map(|&time| for_ois.discount_factor(time))
             .collect::<Vec<_>>();
-        let mut trial_curve = DiscountCurve::new(ref_date, times.clone(), discounts);
+        let mut trial_curve = DiscountCurve::try_new(ref_date, times, discounts)
+            .map_err(|_| FxError::InvalidQuote)?;
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(cells)
+            .map_err(|_| FxError::InvalidQuote)?;
+        storage.resize(cells, 0.);
+        let mut basis_jacobian = DMatrix::from_vec(m, m, storage);
+        let mut row = vec![0.; m];
+        let dom_ad = to_dual1_curve(&dom_ois);
+        let for_ad = to_dual1_curve(&for_ois);
+        let mut dc = to_dual1_curve(&trial_curve);
         for (k, q) in quotes.iter().enumerate() {
-            let guess = for_ois.discount_factor(q.maturity_years);
-            trial_curve.discounts[k] = guess;
-            let inst = xccs_for_quote(spot_fx, q);
+            let guess = trial_curve.discounts[k];
+            let inst = xccs_for_quote(q)?;
             let mut f = |x: f64| {
                 trial_curve.discounts[k] = x;
                 inst.npv(&dom_ois, &for_ois, &trial_curve)
@@ -308,49 +419,53 @@ impl CalibratedXccsCurve {
                 flo = f(lo);
                 fhi = f(hi);
             }
-            let root =
-                brent_solve(&mut f, lo, hi, 1e-14, 200).map_err(|_| FxError::InvalidQuote)?;
-            if !f(root).is_finite() || f(root).abs() > 1e-10 * (1.0 + spot_fx.abs()) {
+            let root = brent_solve(&mut f, lo, hi, 0., 200).map_err(|_| FxError::InvalidQuote)?;
+            let residual = f(root);
+            if !residual.is_finite() || residual.abs() > 1e-10 {
                 return Err(FxError::InvalidQuote);
             }
-            trial_curve.discounts[k] = root;
-        }
-        let curve = trial_curve;
-        let m = quotes.len();
-        let mut jt = DMatrix::zeros(m, m);
-        let mut jq = DMatrix::zeros(m, m);
-        let dom_ad = to_dual1_curve(&dom_ois);
-        let for_ad = to_dual1_curve(&for_ois);
-        let mut dc = to_dual1_curve(&curve);
-        for (i, q) in quotes.iter().enumerate() {
-            let inst = xccs_for_quote(spot_fx, q);
-            for j in 0..m {
-                dc.discounts[j] = Dual::variable(curve.discounts[j], 0);
-                jt[(i, j)] = inst.npv(&dom_ad, &for_ad, &dc).d[0];
-                dc.discounts[j] = Dual::from_value(curve.discounts[j]);
+            // Payments up to this pillar only depend on this and earlier
+            // knots. Solve the triangular IFT system directly into its result.
+            dc.discounts[k] = Dual::from_value(root);
+            for (j, derivative) in row.iter_mut().enumerate().take(k + 1) {
+                dc.discounts[j] = Dual::variable(trial_curve.discounts[j], 0);
+                *derivative = inst.npv(&dom_ad, &for_ad, &dc).d[0];
+                dc.discounts[j] = Dual::from_value(trial_curve.discounts[j]);
             }
-            // The quote derivative is explicit and linear in the foreign
-            // basis coupons (the receive-foreign orientation is positive).
-            jq[(i, i)] = spot_fx
-                * inst
-                    .payment_times
-                    .iter()
-                    .zip(&inst.accrual_fractions)
-                    .map(|(&t, &accrual)| accrual * curve.discount_factor(t))
-                    .sum::<f64>();
+            if row[k] == 0. || !row[k].is_finite() {
+                return Err(FxError::InvalidQuote);
+            }
+            let annuity = inst
+                .payment_times
+                .iter()
+                .zip(&inst.accrual_fractions)
+                .map(|(&t, &tau)| tau * trial_curve.discount_factor(t))
+                .sum::<f64>();
+            for col in 0..=k {
+                let mut rhs = if col == k { -annuity } else { 0. };
+                for j in col..k {
+                    rhs -= row[j] * basis_jacobian[(j, col)];
+                }
+                let risk = rhs / row[k];
+                if !risk.is_finite() {
+                    return Err(FxError::InvalidQuote);
+                }
+                basis_jacobian[(k, col)] = risk;
+            }
         }
-        let basis_jacobian = jt.lu().solve(&(-jq)).ok_or(FxError::InvalidQuote)?;
         Ok(Self {
             ref_date,
             spot_fx,
             dom_ois,
             for_ois,
-            for_csa_curve: curve,
+            for_csa_curve: trial_curve,
             quotes: quotes.to_vec(),
             basis_jacobian,
         })
     }
 
+    /// Value and derivatives per unit decimal basis quote. Multiply by 1e-4
+    /// for the first-order value change from a one-basis-point bump.
     pub fn value_and_par_basis_dv01<F>(&self, pricer: F) -> (f64, Vec<f64>)
     where
         F: Fn(&DiscountCurve<TapeVar<f64>>) -> TapeVar<f64>,
@@ -381,6 +496,7 @@ pub struct MtmResettingXccs<T: Real = f64> {
     pub for_notional: T,
     pub spot_fx: T,
     pub payment_times: Vec<f64>,
+    /// Missing entries use elapsed years between payment times, starting at time zero.
     pub accrual_fractions: Vec<f64>,
     pub for_basis_spread: T,
     pub dom_spread: T,
@@ -402,7 +518,7 @@ pub fn price_mtm_resetting_xccs<T: Real>(
     for_ois: &impl YieldTermStructure<T>,
     for_csa_discount: &impl YieldTermStructure<T>,
 ) -> MtmXccsValuation<T> {
-    let n = swap.payment_times.len().min(swap.accrual_fractions.len());
+    let n = swap.payment_times.len();
     if n == 0 {
         return MtmXccsValuation {
             npv: T::zero(),
@@ -413,48 +529,43 @@ pub fn price_mtm_resetting_xccs<T: Real>(
         };
     }
     let mut prof = Vec::with_capacity(n);
-    let mut dom = T::zero();
-    let mut f0 = -swap.for_notional * swap.spot_fx;
-    let mut bpv = T::zero();
-    let mut prev = 0.0;
-    let n_spot = swap.for_notional * swap.spot_fx;
+    let mut dom_ann = T::zero();
+    let mut foreign = T::zero();
+    let mut for_ann = T::zero();
+    let spot_face = swap.for_notional * swap.spot_fx;
     let mut ddp = T::one();
     let mut fcp = T::one();
     let mut pp = T::one();
-    for i in 0..n {
-        let t = swap.payment_times[i].max(prev + 1e-8);
-        let tau = swap.accrual_fractions[i].max(0.0);
-        let ddc = dom_ois.discount_factor(t).max_val(T::from_f64(1e-12));
+    let flat = flat_basis(for_ois, for_csa_discount);
+    for (t, elapsed, tau) in xccs_periods(&swap.payment_times, &swap.accrual_fractions) {
+        let ddc = dom_ois.discount_factor(t);
         let fcc = for_csa_discount.discount_factor(t);
-        let nf = n_spot * fcp / ddp.max_val(T::from_f64(1e-12));
-        prof.push(nf);
-        let dom_flt_tau = ddp / ddc - T::one();
-        // Explicit period-by-period MtM principal draw (-nf at prev) + floating coupon + spread + principal repayment at t
-        dom += -nf * ddp + nf * (T::one() + dom_flt_tau + swap.dom_spread * tau) * ddc;
-
-        let pc = for_ois.discount_factor(t).max_val(T::from_f64(1e-12));
-        f0 += n_spot * (pp / pc - T::one()) * fcc;
-        bpv += n_spot * fcc * tau;
-        if i + 1 == n {
-            f0 += n_spot * fcc;
-        }
-        prev = t;
+        prof.push(fx_forward_rate(spot_face, ddp, fcp));
+        // At each reset the domestic floating coupon cancels period principal.
+        dom_ann += fx_forward_rate(ddc, ddp, fcp) * tau;
+        let pc = for_ois.discount_factor(t);
+        foreign += foreign_period(pp, pc, fcp, fcc, flat, elapsed);
+        for_ann += fcc * tau;
         ddp = ddc;
         fcp = fcc;
         pp = pc;
     }
-    let fair = (dom - f0) / bpv.max_val(T::from_f64(1e-12));
-    let fp = f0 + swap.for_basis_spread * bpv;
-    let npv = if swap.receive_foreign {
-        fp - dom
-    } else {
-        dom - fp
-    };
+    let dom = swap.dom_spread * dom_ann;
+    let fair = (dom - foreign) / for_ann;
+    let fp = swap.for_basis_spread.mul_add(for_ann, foreign);
+    // Net the two spread coupons before rounding away a small floating basis.
+    let one = Wide::from_f64(1.);
+    let net = T::sum_products(&[
+        (one, [foreign, T::one()]),
+        (one, [swap.for_basis_spread, for_ann]),
+        (-one, [swap.dom_spread, dom_ann]),
+    ]);
+    let npv = if swap.receive_foreign { net } else { -net };
     MtmXccsValuation {
-        npv,
+        npv: npv * spot_face,
         fair_foreign_basis_spread: fair,
-        foreign_leg_pv: fp,
-        resetting_domestic_leg_pv: dom,
+        foreign_leg_pv: fp * spot_face,
+        resetting_domestic_leg_pv: dom * spot_face,
         reset_notional_profile: prof,
     }
 }
@@ -483,37 +594,41 @@ pub struct BabaPackerCipCrossCurrencyBasisWedgeReport<T: Real = f64> {
     pub forward_points_dislocation_pips: T,
 }
 
+// USD per foreign unit. Subtract the forward premium from the rate
+// differential directly so a small premium survives equal OIS rates.
+fn usd_log_premium_and_basis<T: Real>(
+    spot: T,
+    forward: T,
+    usd_minus_foreign: T,
+    tenor: T,
+) -> (T, T) {
+    let premium = log_ratio(forward, spot) / tenor;
+    (premium, usd_minus_foreign - premium)
+}
+
+/// USD per foreign unit, continuously compounded annual rates. Basis is
+/// direct minus synthetic USD in bp. Executable profit is zero inside the
+/// supplied cost band. One pip is 0.0001 USD per foreign unit.
 pub fn evaluate_baba_packer_cip_cross_currency_basis_wedge<T: Real>(
     spec: &BabaPackerCipCrossCurrencyBasisWedgeSpec<T>,
 ) -> BabaPackerCipCrossCurrencyBasisWedgeReport<T> {
-    let s0 = spec.spot_fx_s0.max_val(T::from_f64(0.05));
-    let f_mkt = spec.market_outright_forward_fx_f.max_val(T::from_f64(0.05));
-    let rd = spec.domestic_usd_ois_rate_rd;
-    let rf = spec.foreign_ois_rate_rf;
-    let cap_bps = spec
+    let spot = spec.spot_fx_s0;
+    let f = spec.market_outright_forward_fx_f;
+    let annual = spec.domestic_usd_ois_rate_rd - spec.foreign_ois_rate_rf;
+    let t = spec.maturity_years_t;
+    let growth = annual * t;
+    let f_cip = forward_level(spot, growth);
+    let (prem, basis) = usd_log_premium_and_basis(spot, f, annual, t);
+    let r_usd_syn = spec.foreign_ois_rate_rf + prem;
+    let cip_basis_bps = basis * 1e4;
+    let band_bps = spec
         .gsib_leverage_ratio_capital_charge_bps
-        .max_val(T::zero());
-    let hair_bps = spec
-        .fx_swap_bid_ask_and_funding_haircut_bps
-        .max_val(T::zero());
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-
-    // Theoretical CIP frictionless forward: F_CIP = S0 * exp((rd - rf) * T)
-    let f_cip = s0 * ((rd - rf) * t).exp();
-
-    // Synthetic USD rate implied by FX swap market: r_syn = rf + (1/T) * ln(F_mkt / S0)
-    let r_usd_syn = rf + (f_mkt / s0).ln() / t;
-
-    // Du-Tepper-Verdelhan (2018) cross-currency basis x_{t, T} = r_d - r_d^{syn} (in bps):
-    let cip_basis_bps = (rd - r_usd_syn) * T::from_f64(10_000.0);
-    let band_bps = cap_bps + hair_bps;
-
-    let abs_basis = (cip_basis_bps * cip_basis_bps + T::from_f64(1e-4)).sqrt();
-    let raw_arb = abs_basis - band_bps;
-    let eps = T::from_f64(1e-2);
-    let net_arb_bps = T::from_f64(0.5) * (raw_arb + (raw_arb * raw_arb + eps * eps).sqrt());
-    let pips_disloc = (f_mkt - f_cip) * T::from_f64(10_000.0);
-
+        .max_val(T::zero())
+        + spec
+            .fx_swap_bid_ask_and_funding_haircut_bps
+            .max_val(T::zero());
+    let net_arb_bps = (cip_basis_bps.abs() - band_bps).max_val(T::zero());
+    let pips_disloc = -forward_gap(spot, f, growth, f_cip) * 1e4;
     BabaPackerCipCrossCurrencyBasisWedgeReport {
         theoretical_cip_forward_fx: f_cip,
         fx_swap_implied_synthetic_usd_rate: r_usd_syn,
@@ -547,38 +662,53 @@ pub struct WystupDualCurrencyDepositYieldReport<T: Real = f64> {
     pub expected_redemption_value_pct: T,
 }
 
+/// Unit domestic principal converts to 1/K foreign units strictly below K.
+/// Interest remains domestic. Input rates are continuously compounded. The
+/// output coupon is a simple annual rate. Premium and margin are percentages
+/// of principal and the margin is limited to the option proceeds.
 pub fn evaluate_wystup_dual_currency_deposit_yield_enhancement<T: Real>(
     spec: &WystupDualCurrencyDepositYieldSpec<T>,
 ) -> WystupDualCurrencyDepositYieldReport<T> {
-    let s0 = spec.spot_fx_s0.max_val(T::from_f64(1e-4));
-    let k = spec.conversion_strike_fx_k.max_val(T::from_f64(1e-4));
+    let s0 = spec.spot_fx_s0;
+    let k = spec.conversion_strike_fx_k;
+    // The option is paid as a fraction of strike. Rescale both levels by
+    // the same power of two if the cash premium itself may lose range.
+    let (s0, k) = if s0.val().max(k.val()) < f64::MIN_POSITIVE.sqrt() {
+        (s0 / f64::MIN_POSITIVE, k / f64::MIN_POSITIVE)
+    } else if s0.val().min(k.val()) > f64::MAX.sqrt() {
+        (s0 * f64::MIN_POSITIVE, k * f64::MIN_POSITIVE)
+    } else {
+        (s0, k)
+    };
     let rd = spec.domestic_deposit_rate_rd;
     let rf = spec.foreign_deposit_rate_rf;
-    let sig = spec.fx_volatility_sigma.max_val(T::from_f64(0.01));
-    let t = spec.deposit_tenor_years_t.max_val(T::from_f64(0.02));
+    let sig = spec.fx_volatility_sigma.max_val(T::zero());
+    let t = spec.deposit_tenor_years_t.max_val(T::zero());
     let margin = spec.bank_structuring_margin_pct.max_val(T::zero());
-
-    let std = sig * t.sqrt();
-    let d1 = ((s0 / k).ln() + (rd - rf + T::from_f64(0.5) * sig * sig) * t) / std;
-    let d2 = d1 - std;
-
-    // In a DCD with domestic principal N_d = 1, the investor sells (1 / K) units of a Garman-Kohlhagen put:
-    let gk_put_per_unit =
-        k * (-rd * t).exp() * norm_cdf(-d2) - s0 * (-rf * t).exp() * norm_cdf(-d1);
-    let put_pv_pct = (gk_put_per_unit / k) * T::from_f64(100.0);
-    let net_prem_pct = (put_pv_pct - margin).max_val(T::from_f64(0.01));
-
-    // Future-valued annualized yield enhancement over deposit tenor T:
-    let df_d = (-rd * t).exp();
-    let yield_enh = (net_prem_pct / T::from_f64(100.0)) / (df_d * t);
-    let yield_enh_bps = yield_enh * T::from_f64(10_000.0);
-    let enhanced_rate = rd + yield_enh;
-    let conv_prob = norm_cdf(-d2);
-
-    let exp_redemption_pct = (T::one() + enhanced_rate * t
-        - (put_pv_pct / T::from_f64(100.0)) / df_d)
-        * T::from_f64(100.0);
-
+    let put_pv_pct = garman_kohlhagen_price(s0, k, sig, t, rd, rf, false) / k * 100.;
+    let fee_pct = margin.min_val(put_pv_pct);
+    let net_prem_pct = put_pv_pct - fee_pct;
+    let growth = (rd - rf) * t;
+    let forward = forward_level(s0, growth);
+    let gap = forward_gap(s0, k, growth, forward);
+    let conv_prob = if sig.val() == 0. || t.val() == 0. {
+        T::from_f64(f64::from(gap.val() < 0.))
+    } else {
+        ql_vol::black76_digital_with_difference(forward, k, gap, sig * t.sqrt(), T::one(), false)
+    };
+    let gross = (rd * t).exp();
+    let yield_enh = if t.val() > 0. {
+        net_prem_pct * 0.01 * gross / t
+    } else {
+        T::zero()
+    };
+    let yield_enh_bps = yield_enh * 1e4;
+    let enhanced_rate = rd * ql_math::ou_moments::decay_ratio(-rd * t) + yield_enh;
+    let exp_redemption_pct = if t.val() > 0. {
+        gross * (T::from_f64(100.) - fee_pct)
+    } else {
+        T::from_f64(100.) - put_pv_pct
+    };
     WystupDualCurrencyDepositYieldReport {
         embedded_foreign_put_pv_pct: put_pv_pct,
         net_investor_option_premium_pct: net_prem_pct,
@@ -615,45 +745,47 @@ pub struct WystupFxForwardExtraCollarReport<T: Real = f64> {
     pub participation_pickup_over_outright_fwd: T,
 }
 
+/// European down-and-in trigger at expiry, including equality. The client
+/// buys the call and sells the triggered put. The reported put is a positive
+/// liability per foreign unit and xi = d(vol)/d(log strike).
 pub fn evaluate_wystup_fx_forward_extra_participating_collar<T: Real>(
     spec: &WystupFxForwardExtraCollarSpec<T>,
 ) -> WystupFxForwardExtraCollarReport<T> {
-    let s0 = spec.spot_fx_s0.max_val(T::from_f64(0.05));
-    let k = spec.worst_case_strike_k.max_val(T::from_f64(0.05));
-    let b = spec
-        .downside_trigger_barrier_b
-        .max_val(T::from_f64(0.04))
-        .min_val(k - T::from_f64(0.005));
+    let s0 = spec.spot_fx_s0;
+    let k = spec.worst_case_strike_k;
+    let b = spec.downside_trigger_barrier_b.min_val(k);
     let rd = spec.domestic_rate_rd;
     let rf = spec.foreign_rate_rf;
-    let sig_k = spec.strike_vol_sigma_k.max_val(T::from_f64(0.01));
+    let sig_k = spec.strike_vol_sigma_k.max_val(T::zero());
     let xi = spec.put_wing_skew_slope_xi;
-    let t = spec.expiry_years_t.max_val(T::from_f64(0.02));
-
-    let sqrt_t = t.sqrt();
-    let df_d = (-rd * t).exp();
-    let fwd = s0 * ((rd - rf) * t).exp();
-
-    let std_k = sig_k * sqrt_t;
-    let d1_k = ((fwd / k).ln() + T::from_f64(0.5) * sig_k * sig_k * t) / std_k;
-    let d2_k = d1_k - std_k;
-    let call_k = df_d * (fwd * norm_cdf(d1_k) - k * norm_cdf(d2_k));
-    let put_k = df_d * (k * norm_cdf(-d2_k) - fwd * norm_cdf(-d1_k));
-
-    let sig_b = (sig_k + xi * (b / k).ln()).max_val(T::from_f64(0.01));
-    let std_b = sig_b * sqrt_t;
-    let d1_b = ((fwd / b).ln() + T::from_f64(0.5) * sig_b * sig_b * t) / std_b;
-    let d2_b = d1_b - std_b;
-
-    let put_b = df_d * (b * norm_cdf(-d2_b) - fwd * norm_cdf(-d1_b));
-    let vega_b = df_d * fwd * norm_pdf(d1_b) * sqrt_t;
-    let k_minus_b = k - b;
-    let dig_put_b = df_d * k_minus_b * norm_cdf(-d2_b) - k_minus_b * vega_b * (xi / b);
-    let ki_put = put_b + dig_put_b;
-
+    let t = spec.expiry_years_t.max_val(T::zero());
+    let growth = (rd - rf) * t;
+    let fwd = forward_level(s0, growth);
+    let call_k = garman_kohlhagen_price(s0, k, sig_k, t, rd, rf, true);
+    let put_k = garman_kohlhagen_price(s0, k, sig_k, t, rd, rf, false);
+    let sig_b = (sig_k + xi * log_ratio(b, k)).max_val(T::zero());
+    let gap = forward_gap(s0, b, growth, fwd);
+    let ki_put = if b.val() >= k.val() {
+        put_k
+    } else if sig_b.val() == 0. || t.val() == 0. {
+        if gap.val() <= 0. { put_k } else { T::zero() }
+    } else {
+        // P(B) + (K-B) dP/dB. For a strike smile, the total put
+        // derivative includes +vega times d(vol)/dB.
+        let put_b = garman_kohlhagen_price(s0, b, sig_b, t, rd, rf, false);
+        let digital = ql_vol::black76_digital_with_difference(
+            fwd,
+            b,
+            gap,
+            sig_b * t.sqrt(),
+            (-rd * t).exp(),
+            false,
+        );
+        let vega = garman_kohlhagen_vega(s0, b, sig_b, t, rd, rf);
+        put_b + (k - b) * (digital + ql_math::scaled_math::mul_ratio(vega, xi, b))
+    };
     let fe_npv = call_k - ki_put;
     let pickup = put_k - ki_put;
-
     WystupFxForwardExtraCollarReport {
         outright_fx_forward_rate: fwd,
         garman_kohlhagen_call_at_k: call_k,
@@ -688,59 +820,49 @@ pub struct ReinerWystupQuantoFxReport<T: Real = f64> {
     pub quanto_adjusted_forward_price: T,
     pub quanto_covariance_drift_rate_bps: T,
     pub quanto_call_domestic_value: T,
+    /// Fixed-conversion benchmark before the covariance drift adjustment.
     pub standard_compo_unadjusted_call_value: T,
     pub quanto_forward_discount_premium: T,
+}
+
+impl<T: Real> ReinerWystupQuantoFxSpec<T> {
+    fn call_at_forward(&self, forward: T) -> T {
+        let t = self.maturity_years_t;
+        self.fixed_quanto_exchange_rate_q_fx
+            * ql_vol::black76_price(
+                forward,
+                self.strike_price_k,
+                self.asset_volatility_sigma_s,
+                t,
+                (-self.domestic_rate_rd * t).exp(),
+                true,
+            )
+    }
+
+    pub(crate) fn quanto_call(&self) -> (T, T, T) {
+        let adjustment = -self.asset_fx_correlation_rho_sx
+            * self.asset_volatility_sigma_s
+            * self.fx_volatility_sigma_x;
+        let drift = self.foreign_rate_rf - self.foreign_dividend_yield_q + adjustment;
+        let forward = self.foreign_asset_spot_s0 * (drift * self.maturity_years_t).exp();
+        (adjustment, forward, self.call_at_forward(forward))
+    }
 }
 
 pub fn evaluate_reiner_wystup_quanto_fx_correlation_convexity<T: Real>(
     spec: &ReinerWystupQuantoFxSpec<T>,
 ) -> ReinerWystupQuantoFxReport<T> {
-    let s0 = spec.foreign_asset_spot_s0.max_val(T::from_f64(1.0));
-    let k = spec.strike_price_k.max_val(T::from_f64(1.0));
-    let q_fx = spec
-        .fixed_quanto_exchange_rate_q_fx
-        .max_val(T::from_f64(0.01));
-    let rd = spec.domestic_rate_rd;
-    let rf = spec.foreign_rate_rf;
-    let q_div = spec.foreign_dividend_yield_q;
-    let sig_s = spec.asset_volatility_sigma_s.max_val(T::from_f64(0.01));
-    let sig_x = spec.fx_volatility_sigma_x.max_val(T::from_f64(0.01));
-    let rho = spec
-        .asset_fx_correlation_rho_sx
-        .max_val(T::from_f64(-0.98))
-        .min_val(T::from_f64(0.98));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-
-    let cov_sx = rho * sig_s * sig_x;
-    let drift_unadj = rf - q_div;
-    let drift_quanto = drift_unadj - cov_sx;
-
-    let f_unadj = s0 * (drift_unadj * t).exp();
-    let f_quanto = s0 * (drift_quanto * t).exp();
-
-    let sqrt_t = t.sqrt();
-    let std_s = sig_s * sqrt_t;
-    let df_d = (-rd * t).exp();
-    let half_sig_s2_t = T::from_f64(0.5) * sig_s * sig_s * t;
-
-    let d1_q = ((f_quanto / k).ln() + half_sig_s2_t) / std_s;
-    let d2_q = d1_q - std_s;
-    let c_quanto = q_fx * df_d * (f_quanto * norm_cdf(d1_q) - k * norm_cdf(d2_q));
-
-    let d1_u = ((f_unadj / k).ln() + half_sig_s2_t) / std_s;
-    let d2_u = d1_u - std_s;
-    let c_unadj = q_fx * df_d * (f_unadj * norm_cdf(d1_u) - k * norm_cdf(d2_u));
-
-    let cov_bps = -cov_sx * T::from_f64(10_000.0);
-    let quanto_prem = c_quanto - c_unadj;
-
+    let (adjustment, forward, call) = spec.quanto_call();
+    let carry = spec.foreign_rate_rf - spec.foreign_dividend_yield_q;
+    let unadjusted = spec.foreign_asset_spot_s0 * (carry * spec.maturity_years_t).exp();
+    let benchmark = spec.call_at_forward(unadjusted);
     ReinerWystupQuantoFxReport {
-        unadjusted_foreign_forward_price: f_unadj,
-        quanto_adjusted_forward_price: f_quanto,
-        quanto_covariance_drift_rate_bps: cov_bps,
-        quanto_call_domestic_value: c_quanto,
-        standard_compo_unadjusted_call_value: c_unadj,
-        quanto_forward_discount_premium: quanto_prem,
+        unadjusted_foreign_forward_price: unadjusted,
+        quanto_adjusted_forward_price: forward,
+        quanto_covariance_drift_rate_bps: adjustment * 10_000.,
+        quanto_call_domestic_value: call,
+        standard_compo_unadjusted_call_value: benchmark,
+        quanto_forward_discount_premium: call - benchmark,
     }
 }
 /// Specification for the Du–Tepper–Verdelhan (2018) / Andersen–Duffie–Song (2019) Covered Interest
@@ -788,31 +910,22 @@ pub struct DuTepperVerdelhanCipBasisAnalytics<T: Real> {
 pub fn evaluate_du_tepper_verdelhan_cip_treasury_basis_arb<T: Real>(
     spec: &DuTepperVerdelhanCipBasisSpec<T>,
 ) -> DuTepperVerdelhanCipBasisAnalytics<T> {
-    let tau = spec.maturity_years_tau.max_val(T::from_f64(1e-4));
-    let s0 = spec.spot_fx_s0.max_val(T::from_f64(1e-6));
-    let f0 = spec.outright_forward_fx_f0.max_val(T::from_f64(1e-6));
-
-    // Annualized FX forward premium rho_fx = (1 / tau) * ln(F_{0,tau} / S_0)
-    let fwd_prem = (f0 / s0).ln() / tau;
-
-    // Du, Tepper & Verdelhan (2018, Eq. 2): b_CIP = r_d - (r_f + fwd_prem)
-    let b_cip = spec.domestic_usd_ois_rate_rd - (spec.foreign_ois_rate_rf + fwd_prem);
-    let b_cip_bps = b_cip * T::from_f64(10_000.0);
-
-    // Synthetic USD yield of swapped foreign sovereign bond: y_gov^synth_USD = y_ForeignGov + fwd_prem
-    // US Treasury convenience yield premium Phi_UST = y_ForeignGov + fwd_prem - y_UST = (y_ForeignGov - r_f) - (y_UST - r_d) - b_CIP
-    let synth_usd_gov_yield = spec.foreign_gov_yield + fwd_prem;
-    let ust_conv_prem_bps = (synth_usd_gov_yield - spec.domestic_ust_yield) * T::from_f64(10_000.0);
-
-    // Andersen, Duffie & Song (2019): dealer balance-sheet SLR cost + funding spread + horizon term charge
-    let hurdle = spec.dealer_slr_balance_sheet_cost
-        + spec.dealer_funding_spread_delta_s * (T::one() + T::from_f64(0.10) * tau.sqrt());
-    let hurdle_bps = hurdle * T::from_f64(10_000.0);
-
-    // Smooth absolute CIP basis magnitude minus dealer hurdle + treasury convenience contribution
-    let abs_b_cip_bps = (b_cip_bps * b_cip_bps + T::from_f64(0.25)).sqrt();
-    let net_alpha_bps = abs_b_cip_bps + T::from_f64(0.20) * ust_conv_prem_bps - hurdle_bps;
-
+    let tau = spec.maturity_years_tau;
+    // Du et al. (2017 working paper, Eq. 4) quote foreign per USD.
+    // Our USD-per-foreign quotation reverses their forward premium sign.
+    let (fwd_prem, basis) = usd_log_premium_and_basis(
+        spec.spot_fx_s0,
+        spec.outright_forward_fx_f0,
+        spec.domestic_usd_ois_rate_rd - spec.foreign_ois_rate_rf,
+        tau,
+    );
+    let b_cip_bps = basis * 1e4;
+    let ust_conv_prem_bps = (spec.foreign_gov_yield - spec.domestic_ust_yield + fwd_prem) * 1e4;
+    // The existing horizon uplift is a reduced funding-cost assumption.
+    let hurdle_bps = (spec.dealer_slr_balance_sheet_cost
+        + spec.dealer_funding_spread_delta_s * (T::one() + tau.sqrt() * 0.10))
+        * 1e4;
+    let net_alpha_bps = b_cip_bps.abs() - hurdle_bps;
     DuTepperVerdelhanCipBasisAnalytics {
         implied_cip_cross_currency_basis_bps: b_cip_bps,
         swapped_treasury_convenience_premium_bps: ust_conv_prem_bps,
@@ -858,48 +971,46 @@ pub struct FujiiShimadaTakahashiXccsAnalytics<T: Real> {
     pub collateralized_xccs_present_value: T,
 }
 
-/// Evaluates the Fujii, Shimada & Takahashi (2010) collateralized foreign curve discount factor
-/// and 4-period cross-currency swap valuation under a domestic USD CSA.
+/// Receive four equal-period fixed foreign coupons and principal against
+/// a par domestic OIS floater with principal. The reduced curve assumes
+/// ln(Df_CSA/Df_OIS) = -basis t + rho sigma_f sigma_FX t² / 2.
+/// Values are in USD per unit foreign face, including principal exchanges.
 pub fn evaluate_fujii_shimada_takahashi_collateralized_xccs_curve_discount<T: Real>(
     spec: &FujiiShimadaTakahashiXccsSpec<T>,
 ) -> FujiiShimadaTakahashiXccsAnalytics<T> {
-    const PERIODS: usize = 4;
-    let t_mat = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-    let dt = t_mat / T::from_f64(PERIODS as f64);
-    let s0 = spec.spot_fx_s0.max_val(T::from_f64(1e-4));
-    let rf_plus_b = spec.foreign_ois_rate_rf + spec.xccy_collateral_basis_spread_b;
-    let quanto_coeff = T::from_f64(0.5)
-        * spec.foreign_fx_correlation_rho
+    let t = spec.maturity_years_t;
+    let dt = t * 0.25;
+    let spot = spec.spot_fx_s0;
+    let rf = spec.foreign_ois_rate_rf;
+    let quanto = spec.foreign_fx_correlation_rho
         * spec.foreign_rate_volatility_sigma_f
-        * spec.fx_volatility_sigma_fx;
-
-    let df_f_csa = |tm: T| -> T { (-(rf_plus_b * tm) + quanto_coeff * tm * tm).exp() };
-
-    let mut foreign_leg_pv = T::zero();
-    let mut pf_csa_t = T::zero();
-    for m in 1..=PERIODS {
-        let tm = T::from_f64(m as f64) * dt;
-        let df_m = df_f_csa(tm);
-        foreign_leg_pv += dt * spec.foreign_swap_coupon_cf * df_m;
-        if m == PERIODS {
-            pf_csa_t = df_m;
-        }
+        * spec.fx_volatility_sigma_fx
+        * 0.5;
+    let shift = |u: T| (quanto * u - spec.xccy_collateral_basis_spread_b) * u;
+    let shift_t = shift(t);
+    let log_pf_csa = shift_t - rf * t;
+    let pf_csa_t = log_pf_csa.exp();
+    let mut annuity = T::zero();
+    for i in 1..4 {
+        let u = dt * i as f64;
+        annuity += dt * (shift(u) - rf * u).exp();
     }
-    foreign_leg_pv += pf_csa_t;
-
-    let pf_local_t = (-spec.foreign_ois_rate_rf * t_mat).exp();
-    let pd_ois_t = (-spec.domestic_ois_rate_rd * t_mat).exp();
-    let fx_fwd_csa = s0 * pf_csa_t / pd_ois_t;
-
-    // Domestic USD OIS floating leg with notional exchange prices at par (1.0 in USD per $1 notional,
-    // scaled by initial spot S0 plus domestic-rate sensitivity on unreset stub)
-    let dom_stub_pv = T::one()
-        + T::from_f64(0.25) * dt * (spec.domestic_ois_rate_rd - T::from_f64(0.03)) * pd_ois_t;
-    let xccs_pv = s0 * (foreign_leg_pv - dom_stub_pv);
+    annuity += dt * pf_csa_t;
+    let pf_local_t = (-rf * t).exp();
+    let wedge = if shift_t.val().abs() <= 0.5 {
+        pf_local_t * shift_t.exp_m1()
+    } else {
+        pf_csa_t - pf_local_t
+    };
+    let fx_fwd_csa = forward_level(spot, (spec.domestic_ois_rate_rd - rf) * t + shift_t);
+    let xccs_pv = spot
+        * spec
+            .foreign_swap_coupon_cf
+            .mul_add(annuity, log_pf_csa.exp_m1());
 
     FujiiShimadaTakahashiXccsAnalytics {
         foreign_usd_csa_discount_factor: pf_csa_t,
-        collateral_basis_discount_wedge: pf_csa_t - pf_local_t,
+        collateral_basis_discount_wedge: wedge,
         csa_implied_fx_forward: fx_fwd_csa,
         collateralized_xccs_present_value: xccs_pv,
     }
@@ -945,21 +1056,19 @@ pub struct BabaPackerFxSwapDollarBasisAnalytics<T: Real> {
 pub fn evaluate_baba_packer_nagano_fx_swap_implied_dollar_funding_basis<T: Real>(
     spec: &BabaPackerFxSwapDollarBasisSpec<T>,
 ) -> BabaPackerFxSwapDollarBasisAnalytics<T> {
-    let s0 = spec.spot_fx_s0.max_val(T::from_f64(1e-4));
-    let fwd = spec.outright_forward_fx_f.max_val(T::from_f64(1e-4));
-    let t = spec.swap_tenor_years_t.max_val(T::from_f64(1e-4));
-
-    // Synthetic USD funding rate implied by borrowing foreign currency and swapping into USD
-    let r_usd_fx_imp = spec.foreign_ois_rate_r_for + (fwd / s0).ln() / t;
-    let cip_basis_mkt = spec.usd_ois_rate_r_usd - r_usd_fx_imp;
-
-    // Du, Tepper & Verdelhan (2018) intermediary balance-sheet leverage + dollar demand wedge
+    let t = spec.swap_tenor_years_t;
+    let (premium, cip_basis_mkt) = usd_log_premium_and_basis(
+        spec.spot_fx_s0,
+        spec.outright_forward_fx_f,
+        spec.usd_ois_rate_r_usd - spec.foreign_ois_rate_r_for,
+        t,
+    );
+    let r_usd_fx_imp = spec.foreign_ois_rate_r_for + premium;
+    // Reduced-form funding and demand costs per annum.
     let structural_wedge = spec.dealer_balance_sheet_leverage_cost_lambda_bs
         + spec.foreign_dollar_funding_demand_pressure_d_usd * t.sqrt();
-
     let df_usd = (-spec.usd_ois_rate_r_usd * t).exp();
-    let funding_pv = df_usd * t * (r_usd_fx_imp - spec.usd_ois_rate_r_usd + structural_wedge);
-
+    let funding_pv = df_usd * t * (structural_wedge - cip_basis_mkt);
     BabaPackerFxSwapDollarBasisAnalytics {
         synthetic_fx_swap_implied_usd_rate: r_usd_fx_imp,
         market_cip_cross_currency_basis: cip_basis_mkt,
@@ -1068,95 +1177,29 @@ pub struct WystupFxFaderOptionAnalytics<T: Real> {
     pub fade_out_corridor_call_value: T,
 }
 
-#[inline]
-fn wystup_fx_fader_option_mod_corridor_prob<T: Real>(
-    ln_u_s0: T,
-    ln_l_s0: T,
-    rd: T,
-    rf: T,
-    sig: T,
-    t: T,
-    sqrt_t: T,
-) -> T {
-    let std_dev = sig * sqrt_t;
-    let drift = (rd - rf - T::from_f64(0.5) * sig * sig) * t;
-    let d_u = (ln_u_s0 - drift) / std_dev;
-    let d_l = (ln_l_s0 - drift) / std_dev;
-    norm_cdf(d_u) - norm_cdf(d_l)
-}
-
-/// Evaluates the Wystup (2017, §5.4) FX Fade-In and Fade-Out corridor call options,
-/// satisfying exact fade-in + fade-out parity $V_{\text{fade-in}} + V_{\text{fade-out}} \equiv c_{\text{GK}}(S_0, K, T)$.
+/// Equally weighted corridor observations at half maturity and maturity.
+/// Each fixing gates the same terminal call payoff.
 pub fn evaluate_wystup_fx_corridor_fader_option_and_forward<T: Real>(
     spec: &WystupFxFaderOptionSpec<T>,
 ) -> WystupFxFaderOptionAnalytics<T> {
-    let s0 = spec.spot_fx_s0;
-    let k = spec.strike_k;
-    let l = spec.corridor_lower_bound_l;
-    let u = spec.corridor_upper_bound_u;
-    let rd = spec.domestic_rate_rd;
-    let rf = spec.foreign_rate_rf;
-    let sig = spec.fx_volatility_sigma;
-    let t = spec.maturity_years_t;
-    let half = T::from_f64(0.5);
-    let half_t = half * t;
-    let sig_sq = sig * sig;
-    let rd_plus_sig2 = rd + sig_sq;
-    let ln_u_s0 = (u / s0).ln();
-    let ln_l_s0 = (l / s0).ln();
-    let sqrt_t = t.sqrt();
-    let sqrt_half_t = half_t.sqrt();
-
-    // Two-point (mid-horizon t/2 and terminal T) corridor occupancy probability under Q and spot-measure Q^S
-    let p_q_mid = wystup_fx_fader_option_mod_corridor_prob(
-        ln_u_s0,
-        ln_l_s0,
-        rd,
-        rf,
-        sig,
-        half_t,
-        sqrt_half_t,
+    let values = crate::barriers_and_prdc::fader_values(
+        &crate::WystupFxFaderRangeAccrualSpec {
+            spot_fx_s0: spec.spot_fx_s0,
+            strike_fx_k: spec.strike_k,
+            accrual_corridor_lower_l: spec.corridor_lower_bound_l,
+            accrual_corridor_upper_u: spec.corridor_upper_bound_u,
+            domestic_rate_rd: spec.domestic_rate_rd,
+            foreign_rate_rf: spec.foreign_rate_rf,
+            volatility_sigma: spec.fx_volatility_sigma,
+            maturity_years_t: spec.maturity_years_t,
+        },
+        &[0.5, 1.],
     );
-    let p_q_end =
-        wystup_fx_fader_option_mod_corridor_prob(ln_u_s0, ln_l_s0, rd, rf, sig, t, sqrt_t);
-    let p_accrual = half * (p_q_mid + p_q_end);
-
-    // Under spot-numeraire measure Q^S, drift shifts by +sig^2 (equivalent to r_d -> r_d + sig^2)
-    let p_s_mid = wystup_fx_fader_option_mod_corridor_prob(
-        ln_u_s0,
-        ln_l_s0,
-        rd_plus_sig2,
-        rf,
-        sig,
-        half_t,
-        sqrt_half_t,
-    );
-    let p_s_end = wystup_fx_fader_option_mod_corridor_prob(
-        ln_u_s0,
-        ln_l_s0,
-        rd_plus_sig2,
-        rf,
-        sig,
-        t,
-        sqrt_t,
-    );
-    let p_s_accrual = half * (p_s_mid + p_s_end);
-
-    let std_dev = sig * sqrt_t;
-    let d1 = ((s0 / k).ln() + (rd - rf + half * sig_sq) * t) / std_dev;
-    let d2 = d1 - std_dev;
-    let asset_leg = s0 * (-rf * t).exp() * norm_cdf(d1);
-    let strike_leg = k * (-rd * t).exp() * norm_cdf(d2);
-    let vanilla_call = asset_leg - strike_leg;
-
-    let fade_in_call = p_s_accrual * asset_leg - p_accrual * strike_leg;
-    let fade_out_call = vanilla_call - fade_in_call;
-
     WystupFxFaderOptionAnalytics {
-        expected_corridor_accrual_fraction: p_accrual,
-        vanilla_garman_kohlhagen_call: vanilla_call,
-        fade_in_corridor_call_value: fade_in_call,
-        fade_out_corridor_call_value: fade_out_call,
+        expected_corridor_accrual_fraction: values.expected_corridor_accrual_fraction,
+        vanilla_garman_kohlhagen_call: values.garman_kohlhagen_vanilla_call,
+        fade_in_corridor_call_value: values.fade_in_call_value,
+        fade_out_corridor_call_value: values.fade_out_call_value,
     }
 }
 /// Input specification for the Lustig, Roussanov & Verdelhan (2011, *Review of Financial
@@ -1227,9 +1270,7 @@ pub fn evaluate_lustig_roussanov_verdelhan_fx_carry_factor_pricing<T: Real>(
         carry_factor_sharpe_ratio: sharpe,
     }
 }
-/// Input specification for the Ivashina, Scharfstein & Stein (2015, *Quarterly
-/// Journal of Economics* 130(3)) & Rime, Schrimpf & Syrstad (2022, *RFS* 35(11))
-/// Global Dollar Wholesale Funding Segmentation & FX Swap CIP Basis engine.
+/// Wholesale dollar funding, foreign deposits and FX swap costs.
 #[derive(Debug, Clone, Copy)]
 pub struct IvashinaScharfsteinSteinDollarFundingCipSpec<T: Real> {
     /// Direct wholesale USD commercial paper funding rate $r_{\text{USD}}^{\text{CP}}$.
@@ -1261,13 +1302,24 @@ pub struct IvashinaScharfsteinSteinDollarFundingCipAnalytics<T: Real> {
     pub synthetic_usd_funding_rate: T,
     /// Segmented equilibrium FX forward rate $F_{\text{segmented}}$.
     pub segmented_fx_forward_rate: T,
-    /// Dollar syndicated lending contraction rate $\Delta L_{\text{USD}} < 0$.
+    /// Lending pressure proxy, the signed annualized basis times the committed dollar share.
     pub dollar_lending_contraction_rate: T,
 }
 
-/// Evaluates the Ivashina, Scharfstein & Stein (2015, *QJE* 130(3)) & Rime,
-/// Schrimpf & Syrstad (2022) global bank dollar wholesale funding segmentation,
-/// synthetic FX swap borrowing cost, and real dollar lending contraction.
+// Keep the infallible scenarios' fallback for invalid nonpositive inputs
+// without turning it into a floor on valid small quantities.
+fn positive_or<T: Real>(x: T, fallback: f64) -> T {
+    if x.val() <= 0. {
+        T::from_f64(fallback)
+    } else {
+        x
+    }
+}
+
+/// Dollar funding stress scenario inspired by Ivashina, Scharfstein & Stein
+/// (2015), section II.B. Demand, basis and lending pressure are illustrative.
+/// With spot and forward quoted in foreign units per USD, synthetic dollar
+/// funding costs the foreign deposit rate plus `ln(spot / forward) / tenor`.
 pub fn evaluate_ivashina_scharfstein_stein_dollar_funding_cip_basis<T: Real>(
     spec: &IvashinaScharfsteinSteinDollarFundingCipSpec<T>,
 ) -> IvashinaScharfsteinSteinDollarFundingCipAnalytics<T> {
@@ -1276,33 +1328,29 @@ pub fn evaluate_ivashina_scharfstein_stein_dollar_funding_cip_basis<T: Real>(
     let r_for = spec.foreign_domestic_deposit_rate_r_for;
     let delta = spec
         .wholesale_usd_deposit_outflow_shock_delta
-        .max_val(T::from_f64(1e-4));
-    let theta = spec
-        .dollar_loan_book_rigidity_theta
-        .max_val(T::from_f64(1e-4));
+        .max_val(T::zero());
+    let theta = spec.dollar_loan_book_rigidity_theta.max_val(T::zero());
     let eta = spec
         .fx_swap_dealer_balance_sheet_cost_eta
-        .max_val(T::from_f64(1e-5));
-    let s0 = spec.spot_fx_s0.max_val(T::from_f64(1e-4));
-    let alpha = spec
-        .credit_worthiness_haircut_alpha
-        .max_val(T::from_f64(1e-4));
-    let t = spec.tenor_years_t.max_val(T::from_f64(1e-4));
+        .max_val(T::zero());
+    let alpha = spec.credit_worthiness_haircut_alpha.max_val(T::zero());
 
     let d_swap = theta * delta * (one + alpha * delta);
     let rate_diff = r_usd - r_for;
     let b_cip = -eta * d_swap - alpha * delta * (one + rate_diff * rate_diff);
     let r_synth = r_usd - b_cip;
 
-    let f_seg = s0 * ((r_for - r_usd + b_cip) * t).exp();
-    let loan_contraction = -theta * (r_synth - r_usd) * (one + f_seg / (s0 + T::from_f64(10.0)));
+    let f_seg = forward_level(
+        positive_or(spec.spot_fx_s0, 1e-4),
+        (b_cip - rate_diff) * positive_or(spec.tenor_years_t, 1e-4),
+    );
 
     IvashinaScharfsteinSteinDollarFundingCipAnalytics {
         synthetic_fx_swap_dollar_demand: d_swap,
         equilibrium_cip_basis_wedge: b_cip,
         synthetic_usd_funding_rate: r_synth,
         segmented_fx_forward_rate: f_seg,
-        dollar_lending_contraction_rate: loan_contraction,
+        dollar_lending_contraction_rate: theta * b_cip,
     }
 }
 
@@ -2418,15 +2466,15 @@ pub fn evaluate_itskhoki_mukhin_financial_shock_fx_disconnect<S: Real>(
     }
 }
 
-/// Configuration for the Du, Im & Schreger (2018, *Journal of Finance* 73(3), 1017-1050)
-/// U.S. Treasury premium, CIP deviation & sovereign convenience yield term structure model.
+/// Inputs for the Treasury premium of Du, Im & Schreger (2018, *Journal of International Economics*).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DuImSchregerTreasuryPremiumSpec<S> {
     /// Foreign local-currency government bond yield $y_{i,t}^{\text{gov}}$ (in bps, e.g. 245.0).
     pub foreign_sovereign_yield_bps: S,
     /// U.S. Treasury bond yield $y_{t}^{\text{UST}}$ at matched maturity (in bps, e.g. 385.0).
     pub us_treasury_yield_bps: S,
-    /// Forward-implied FX swap / cross-currency differential $\rho_{i,t}^{\text{FX}}$ (in bps, e.g. -175.0).
+    /// FX swap differential in bp. For an outright, use the annualized
+    /// log forward premium on a foreign-units-per-USD quote.
     pub fx_swap_implied_rate_diff_bps: S,
     /// Sovereign CDS differential $s_{i,t}^{\text{CDS}} - s_{\text{US},t}^{\text{CDS}}$ (in bps, e.g. 18.0).
     pub sovereign_cds_differential_bps: S,
@@ -2441,9 +2489,9 @@ pub struct DuImSchregerTreasuryPremiumReport<S> {
     pub synthetic_dollar_sovereign_yield_bps: S,
     /// Raw U.S. Treasury premium before credit adjustment (in bps).
     pub raw_us_treasury_premium_bps: S,
-    /// Credit-adjusted pure U.S. Treasury convenience yield $\bar{\psi}_{i,t}$ (in bps).
+    /// Treasury premium after subtracting the supplied CDS differential, in bp.
     pub credit_adjusted_treasury_convenience_bps: S,
-    /// Net specialness relative to CIP intermediary friction.
+    /// Remaining premium under an illustrative 65% pass-through of intermediary costs.
     pub net_sovereign_specialness_bps: S,
 }
 
@@ -2458,7 +2506,6 @@ pub fn evaluate_du_im_schreger_us_treasury_cip_convenience<S: Real>(
     let cds_diff = cfg.sovereign_cds_differential_bps;
     let cip_fric = cfg.cip_intermediary_friction_bps;
 
-    // Du, Im & Schreger (2018, Eq. 3-5): Synthetic USD sovereign yield minus US Treasury yield
     let synth_usd_bps = y_for - rho_fx;
     let raw_prem_bps = synth_usd_bps - y_ust;
     let conv_yield_bps = raw_prem_bps - cds_diff;
@@ -2671,13 +2718,7 @@ pub fn evaluate_sarno_schneider_wagner_affine_fx_risk_premium<S: Real>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Coffey, Hrung & Sarkar (2009) — Capital Constraints, Swap Lines & CIP Basis
-// ---------------------------------------------------------------------------
-
-/// Specification for the Coffey, Hrung & Sarkar (2009, *Journal of International
-/// Economics* 79(2), 185–201) model of arbitrageur capital constraints, counterparty
-/// credit risk, and central bank dollar swap line compression of CIP deviations.
+/// Dealer capital costs, counterparty spreads and dollar swap-line allotments.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CoffeyHrungSarkarCipBasisSpec<S> {
     /// Dealer balance-sheet shadow capital cost / margin hair-cut spread `s_cap` (bps, e.g. 68.0).
@@ -2699,67 +2740,50 @@ pub struct CoffeyHrungSarkarCipBasisMetrics<S> {
     pub equilibrium_cip_deviation_bps: S,
     /// Basis compression achieved by central bank dollar swap auctions (bps).
     pub swap_line_compression_bps: S,
-    /// Share of CIP deviation driven by dealer capital constraints vs counterparty risk in (0, 1).
+    /// Dealer capital cost share of the deviation, zero when both costs vanish.
     pub capital_constraint_basis_share: S,
     /// Residual unhedged dollar funding pressure index.
     pub residual_dollar_funding_pressure: S,
 }
 
-/// Evaluates the Coffey, Hrung & Sarkar (2009) capital-constrained CIP deviation model.
+/// Capital-constrained funding scenario inspired by Coffey, Hrung & Sarkar
+/// (New York Fed Staff Report 393, section V). The loadings are illustrative.
+/// The scenario offsets 65% of allotments against the nonnegative funding gap.
+/// Both amounts use $100 billion units. Smoothing with width 0.30 leaves
+/// pressure of 0.15 at a zero net gap. Both costs enter as magnitudes.
 #[inline(always)]
 pub fn evaluate_coffey_hrung_sarkar_capital_constraint_cip<S: Real>(
     spec: &CoffeyHrungSarkarCipBasisSpec<S>,
 ) -> CoffeyHrungSarkarCipBasisMetrics<S> {
-    let s_cap = spec
-        .dealer_shadow_capital_cost_bps
-        .max_val(S::from_f64(2.0));
-    let d_cds = spec
-        .counterparty_cds_differential_bps
-        .max_val(S::from_f64(1.0));
-    let d_usd = spec.foreign_dollar_funding_gap.max_val(S::from_f64(0.10));
-    let a_swap = spec.central_bank_swap_allotment.max_val(S::zero());
-    let eta = spec
-        .arbitrageur_balance_sheet_elasticity
-        .max_val(S::from_f64(0.05));
+    let gap = spec.foreign_dollar_funding_gap.max_val(S::zero());
+    let relief = spec.central_bank_swap_allotment.max_val(S::zero()) * 0.65;
+    let net = gap - relief;
+    let pressure = smooth_positive_part(net, 0.30).0;
+    let unassisted = smooth_positive_part(gap, 0.30).0;
 
-    // Smooth positive residual dollar demand after central bank swap allotment
-    let net_gap = d_usd - S::from_f64(0.65) * a_swap;
-    let residual_dollar_funding_pressure =
-        S::from_f64(0.5) * (net_gap + (net_gap * net_gap + S::from_f64(0.09)).sqrt());
-
-    let no_swap_pressure = S::from_f64(0.5) * (d_usd + (d_usd * d_usd + S::from_f64(0.09)).sqrt());
-
-    let cap_component = s_cap
-        * (S::from_f64(0.45) + S::from_f64(0.38) * residual_dollar_funding_pressure)
-        / (S::one() + S::from_f64(0.40) * eta);
-    let credit_component = S::from_f64(0.52)
-        * d_cds
-        * (S::one() + S::from_f64(0.15) * residual_dollar_funding_pressure);
-
-    let equilibrium_cip_deviation_bps = cap_component + credit_component;
-    let counterfactual_no_swap_bps = s_cap
-        * (S::from_f64(0.45) + S::from_f64(0.38) * no_swap_pressure)
-        / (S::one() + S::from_f64(0.40) * eta)
-        + S::from_f64(0.52) * d_cds * (S::one() + S::from_f64(0.15) * no_swap_pressure);
-    let swap_line_compression_bps = counterfactual_no_swap_bps - equilibrium_cip_deviation_bps;
-    let capital_constraint_basis_share = cap_component / equilibrium_cip_deviation_bps;
+    // P(x) P(-x) = width²/4. Factor P(gap) - P(net) by the allotment
+    // to retain relief even when the two pressures round to the same value.
+    let drop = ql_math::scaled_math::mul_ratio(relief, unassisted, unassisted + (pressure - net));
+    let eta = spec.arbitrageur_balance_sheet_elasticity.max_val(S::zero());
+    let capital = spec.dealer_shadow_capital_cost_bps.max_val(S::zero()) / (S::one() + eta * 0.40);
+    let credit = spec.counterparty_cds_differential_bps.abs() * 0.52;
+    let capital_cost = capital * (pressure * 0.38 + 0.45);
+    let deviation = capital_cost + credit * (pressure * 0.15 + 1.);
 
     CoffeyHrungSarkarCipBasisMetrics {
-        equilibrium_cip_deviation_bps,
-        swap_line_compression_bps,
-        capital_constraint_basis_share,
-        residual_dollar_funding_pressure,
+        equilibrium_cip_deviation_bps: deviation,
+        swap_line_compression_bps: drop * (capital * 0.38 + credit * 0.15),
+        capital_constraint_basis_share: if deviation.val() == 0. {
+            S::zero()
+        } else {
+            capital_cost / deviation
+        },
+        residual_dollar_funding_pressure: pressure,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Cenedese, Della Corte & Wang (2021) — Currency Mispricing & Dealer Balance Sheets
-// ---------------------------------------------------------------------------
-
-/// Specification for the Cenedese, Della Corte & Wang (2021, *Journal of
-/// Financial Economics* 142(3), 1187–1214) contract-level model of covered
-/// interest parity (CIP) deviations driven by Basel III dealer leverage-ratio
-/// requirements and client synthetic dollar demand imbalance.
+/// Inputs for the dealer balance-sheet scenario based on Cenedese, Della
+/// Corte & Wang (2021), *The Journal of Finance* 76, 2763–2803.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CenedeseDellaCorteWangDealerCipSpec<S> {
     /// Dealer regulatory supplementary leverage ratio excess buffer `SLR_buf` (% above minimum, e.g. 1.15).
@@ -2787,20 +2811,20 @@ pub struct CenedeseDellaCorteWangDealerCipMetrics<S> {
     pub cross_dealer_quote_dispersion_bps: S,
 }
 
-/// Evaluates the Cenedese, Della Corte & Wang (2021) dealer balance-sheet CIP mispricing model.
+/// Dealer leverage scenario inspired by Cenedese, Della Corte & Wang (2021).
+/// The illustrative quarter-end charge scales with demand magnitude and
+/// inversely with the square root of the supplied maturity in years.
 #[inline(always)]
 pub fn evaluate_cenedese_della_corte_wang_dealer_leverage_cip<S: Real>(
     spec: &CenedeseDellaCorteWangDealerCipSpec<S>,
 ) -> CenedeseDellaCorteWangDealerCipMetrics<S> {
-    let slr_buf = spec.dealer_leverage_buffer_pct.max_val(S::from_f64(0.15));
-    let d_cli = spec
-        .client_dollar_demand_imbalance
-        .max_val(S::from_f64(0.10));
+    let slr_buf = spec.dealer_leverage_buffer_pct.max_val(S::zero());
+    let d_cli = spec.client_dollar_demand_imbalance.abs();
     let i_qe = spec
         .quarter_end_window_dressing_intensity
-        .max_val(S::from_f64(0.05));
-    let w_mat = spec.forward_maturity_years.max_val(S::from_f64(0.04));
-    let s_fund = spec.dealer_funding_spread_bps.max_val(S::from_f64(2.0));
+        .max_val(S::zero());
+    let w_mat = positive_or(spec.forward_maturity_years, 0.04);
+    let s_fund = spec.dealer_funding_spread_bps.max_val(S::zero());
 
     // Constrained dealers (small SLR buffer) charge a convex balance-sheet rental fee
     let dealer_leverage_shadow_cost_bps =
@@ -2835,7 +2859,7 @@ pub struct BahajReisSwapLineCipSpec<S: Real> {
     pub collateral_stigma_cost_bps: S,
     /// Auction frequency / settlement friction parameter $\nu_{\text{auc}} > 0$ (bps).
     pub auction_settlement_friction_bps: S,
-    /// Dealer balance-sheet elasticity $\eta_{\text{dealer}} > 0$.
+    /// Dealer balance-sheet response per unit decimal change in funding cost.
     pub dealer_arbitrage_elasticity: S,
 }
 
@@ -2846,13 +2870,15 @@ pub struct BahajReisSwapLineCipMetrics<S: Real> {
     pub effective_swap_line_ceiling_bps: S,
     /// Equilibrium capped CIP deviation $x_{\text{eq}}$ (bps).
     pub capped_equilibrium_cip_bps: S,
-    /// Central bank swap-line allotment utilization intensity.
+    /// Illustrative utilization intensity, dealer response times relief in decimal rates.
     pub swap_line_utilization_intensity: S,
     /// Tail CIP relief generated by the swap-line facility (bps).
     pub swap_line_tail_relief_bps: S,
 }
 
-/// Evaluates the Bahaj & Reis (2022) central bank dollar swap-line CIP ceiling model.
+/// Apply the Bahaj & Reis (Bank of England WP 741, propositions 1–2)
+/// no-arbitrage bound assuming access to the facility at the supplied
+/// all-in cost. The linear utilization proxy assumes a constant dealer response.
 #[inline]
 pub fn evaluate_bahaj_reis_central_bank_swap_line_cip_ceiling<S: Real>(
     spec: &BahajReisSwapLineCipSpec<S>,
@@ -2861,22 +2887,13 @@ pub fn evaluate_bahaj_reis_central_bank_swap_line_cip_ceiling<S: Real>(
         + spec.collateral_stigma_cost_bps
         + spec.auction_settlement_friction_bps;
 
-    let gap = spec.unconstrained_cip_deviation_bps - ceiling;
-    let smooth_scale = spec
-        .auction_settlement_friction_bps
-        .max_val(S::from_f64(2.0));
-    // Smooth positive excess above swap-line ceiling
-    let excess = (gap + (gap * gap + smooth_scale * smooth_scale).sqrt()) * S::from_f64(0.5);
-
-    let absorb_weight = S::one() / (S::one() + spec.dealer_arbitrage_elasticity);
-    let relief = excess * (S::one() - absorb_weight * S::from_f64(0.25));
-    let eq_cip = spec.unconstrained_cip_deviation_bps - relief;
-    let util = excess / ceiling.max_val(S::from_f64(10.0));
+    let eq_cip = spec.unconstrained_cip_deviation_bps.min_val(ceiling);
+    let relief = spec.unconstrained_cip_deviation_bps - eq_cip;
 
     BahajReisSwapLineCipMetrics {
         effective_swap_line_ceiling_bps: ceiling,
         capped_equilibrium_cip_bps: eq_cip,
-        swap_line_utilization_intensity: util,
+        swap_line_utilization_intensity: spec.dealer_arbitrage_elasticity * (relief / 1e4),
         swap_line_tail_relief_bps: relief,
     }
 }
@@ -2967,41 +2984,37 @@ pub struct FrenkelLevichNeutralBandMetrics<S> {
     pub neutral_band_half_width_bps: S,
     /// Net arbitrage basis deviation outside the neutral band (in bps, signed).
     pub net_arbitrage_gap_bps: S,
-    /// Smooth exploitable arbitrage profit outside the neutral band (in bps).
+    /// Smooth positive part of the gap in bp, with smoothing width 0.25 bp.
+    /// This proxy is 0.125 bp at the boundary, even at frictionless parity.
     pub exploitable_arbitrage_profit_bps: S,
 }
 
 /// Evaluates the Frenkel & Levich (1975) four-market transaction-cost neutral
-/// band around Covered Interest Parity and net exploitable arbitrage profit.
+/// band around covered interest parity in annual log rates. Each transaction
+/// cost is a fraction in [0, 1) and the horizon is in positive years.
+/// Use the signed gap to decide whether the observed deviation exceeds costs.
 #[inline]
 pub fn evaluate_frenkel_levich_covered_interest_arbitrage_neutral_band<S: Real>(
     spec: &FrenkelLevichNeutralBandSpec<S>,
 ) -> FrenkelLevichNeutralBandMetrics<S> {
-    let half = S::from_f64(0.5);
-    let bps = S::from_f64(10000.0);
-    let t = spec.horizon_years.max_val(S::from_f64(1e-4));
-    let ts = spec
-        .spot_fx_transaction_cost
-        .max_val(S::from_f64(1e-6))
-        .min_val(S::from_f64(0.05));
-    let tf = spec
-        .forward_fx_transaction_cost
-        .max_val(S::from_f64(1e-6))
-        .min_val(S::from_f64(0.05));
-    let td = spec
-        .domestic_security_transaction_cost
-        .max_val(S::from_f64(1e-6))
-        .min_val(S::from_f64(0.05));
-    let tfor = spec
-        .foreign_security_transaction_cost
-        .max_val(S::from_f64(1e-6))
-        .min_val(S::from_f64(0.05));
-
-    let omega = (S::one() - ts) * (S::one() - tf) * (S::one() - td) * (S::one() - tfor);
-    let band_bps = bps * (-omega.ln()) / t;
+    let mut omega = S::one();
+    let mut log_omega = S::zero();
+    for cost in [
+        spec.spot_fx_transaction_cost,
+        spec.forward_fx_transaction_cost,
+        spec.domestic_security_transaction_cost,
+        spec.foreign_security_transaction_cost,
+    ] {
+        let c = cost
+            .max_val(S::zero())
+            .min_val(S::from_f64(1.0_f64.next_down()));
+        omega *= S::one() - c;
+        log_omega += (-c).ln_1p();
+    }
+    let t = positive_or(spec.horizon_years, 1e-4);
+    let band_bps = -log_omega * 1e4 / t;
     let gap_bps = spec.observed_cip_deviation_bps - band_bps;
-    let eps = S::from_f64(0.25);
-    let profit_bps = half * (gap_bps + (gap_bps * gap_bps + eps * eps).sqrt());
+    let profit_bps = smooth_positive_part(gap_bps, 0.25).0;
 
     FrenkelLevichNeutralBandMetrics {
         round_trip_retention_factor: omega,
@@ -3097,35 +3110,44 @@ pub struct RimeSchrimpfSyrstadCipSpec<S> {
 pub struct RimeSchrimpfSyrstadCipMetrics<S> {
     /// True marginal funding-adjusted CIP arbitrage spread before balance-sheet charges (in bps).
     pub marginal_funding_cip_spread_bps: S,
-    /// Net actionable CIP arbitrage profit after Basel III leverage charge (in bps).
+    /// Signed marginal spread after the leverage charge, in bp (negative inside the bound).
     pub net_actionable_arbitrage_bps: S,
     /// Minimum textbook OIS basis no-arbitrage bound required for marginal entry (in bps).
     pub no_arbitrage_ois_basis_bound_bps: S,
-    /// Share of global banks with positive net CIP arbitrage profit $\in (0, 1)$.
+    /// Modeled bank share above the entry threshold, in [0, 1].
     pub active_arbitrageur_bank_share: S,
 }
 
 /// Evaluates the Rime, Schrimpf & Syrstad (2022) marginal wholesale-funding
-/// CIP arbitrage profitability and active arbitrageur bank share.
+/// CIP spread for borrowing USD and depositing the swapped funds abroad.
+/// The bank share uses a Gaussian funding dispersion in annual rate units.
+/// Its symmetric zero-dispersion limit gives half weight to an exact tie.
 #[inline]
 pub fn evaluate_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage<S: Real>(
     spec: &RimeSchrimpfSyrstadCipSpec<S>,
 ) -> RimeSchrimpfSyrstadCipMetrics<S> {
     let bps = S::from_f64(10000.0);
-    let b_ois = spec.ois_cip_basis_magnitude.max_val(S::from_f64(1e-5));
+    let b_ois = spec.ois_cip_basis_magnitude.max_val(S::zero());
     let s_cp = spec
         .marginal_usd_cp_funding_spread
         .max_val(S::from_f64(0.0));
     let s_cb = spec.foreign_cb_deposit_spread;
     let c_lr = spec.balance_sheet_leverage_charge.max_val(S::from_f64(0.0));
-    let sig_b = spec.bank_funding_dispersion.max_val(S::from_f64(1e-4));
+    let sig_b = spec.bank_funding_dispersion;
 
     let marg_spread = b_ois - s_cp + s_cb;
     let net_arb = marg_spread - c_lr;
     let bound = s_cp - s_cb + c_lr;
 
-    let z_bank = net_arb / sig_b;
-    let share = z_bank.norm_cdf();
+    let share = if sig_b.val() <= 0. {
+        S::from_f64(if net_arb.val() == 0. {
+            0.5
+        } else {
+            f64::from(net_arb.val() > 0.)
+        })
+    } else {
+        (net_arb / sig_b).norm_cdf()
+    };
 
     RimeSchrimpfSyrstadCipMetrics {
         marginal_funding_cip_spread_bps: marg_spread * bps,
@@ -3168,22 +3190,19 @@ pub struct AkramRimeSarnoHighFrequencyCipMetrics<S: Real> {
 }
 
 /// Evaluates the Akram, Rime & Sarno (2008) high-frequency microstructure CIP arbitrage model,
-/// quantifying executable net CIP deviations after spot/swap/deposit bid-ask spreads and the
-/// mean duration and fill probability of fleeting intraday arbitrage opportunities.
+/// using the positive part of the midpoint deviation less round-trip costs, in bp.
+/// Duration and capture probability are reduced-form proxies for an open
+/// window. Realized gain is zero whenever the spread covers the deviation.
 #[inline]
 pub fn evaluate_akram_rime_sarno_high_frequency_cip_arbitrage<S: Real>(
     spec: &AkramRimeSarnoHighFrequencyCipSpec<S>,
 ) -> AkramRimeSarnoHighFrequencyCipMetrics<S> {
-    let b_mid = spec.midpoint_cip_deviation_bps.max_val(S::from_f64(0.10));
-    let c_ba = spec.round_trip_bid_ask_cost_bps.max_val(S::from_f64(0.05));
-    let freq = spec.quote_update_frequency_hz.max_val(S::from_f64(0.10));
-    let eta = spec
-        .arbitrageur_arrival_intensity
-        .max_val(S::from_f64(0.10));
-    let sig = spec.intraday_fx_volatility.max_val(S::from_f64(1e-3));
-
-    let diff = b_mid - c_ba;
-    let net_gain_bps = S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(0.01)).sqrt());
+    let b_mid = spec.midpoint_cip_deviation_bps.max_val(S::zero());
+    let c_ba = spec.round_trip_bid_ask_cost_bps.max_val(S::zero());
+    let freq = positive_or(spec.quote_update_frequency_hz, 0.10);
+    let eta = spec.arbitrageur_arrival_intensity.max_val(S::zero());
+    let sig = spec.intraday_fx_volatility.max_val(S::zero());
+    let net_gain_bps = (b_mid - c_ba).max_val(S::zero());
     let decay_rate =
         freq * (S::from_f64(0.12) + S::from_f64(0.35) * eta) * (S::one() + S::from_f64(2.0) * sig);
     let duration_sec = S::from_f64(60.0) / decay_rate;
@@ -3268,12 +3287,8 @@ pub fn evaluate_chaboud_chiquoine_hjalmarsson_vega_algorithmic_fx_arbitrage<S: R
     }
 }
 
-/// Input specification for the Borio, Iqbal, McCauley, McGuire & Sushko (2018)
-/// FX hedging demand and dealer balance-sheet cost model of CIP basis deviations (`evaluate_borio_iqbal_mccauley_fx_hedging_demand_cip_basis`).
-///
-/// Reference: Borio, C., Iqbal, M., McCauley, R., McGuire, P., & Sushko, V. (2018),
-/// "The failure of covered interest parity: FX hedging demand and costly balance sheets,"
-/// *Journal of International Money and Finance* 87, 30–49.
+/// FX hedging demand and dealer balance-sheet costs, based on Borio, Iqbal,
+/// McCauley, McGuire & Sushko (BIS Working Paper 590, revised 2018).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BorioIqbalMcCauleyCipBasisSpec<S: Real> {
     /// Net non-US institutional USD asset hedging demand $D_{\text{hedge}} > 0$ (normalized $100B units, e.g., `1.85`).
@@ -3295,27 +3310,24 @@ pub struct BorioIqbalMcCauleyCipBasisMetrics<S: Real> {
     pub cip_basis_widening_bps: S,
     /// Signed cross-currency basis swap spread $b_{\text{CIP}} < 0$ in basis points.
     pub signed_cross_currency_basis_bps: S,
-    /// Synthetic FX-swapped USD funding rate $r_{\text{USD}}^{\text{synth}}$ (annualized decimal).
+    /// Synthetic USD rate assuming the scenario's 3% foreign funding rate (annualized decimal).
     pub synthetic_usd_funding_rate: S,
 }
 
-/// Evaluates the Borio et al. (2018) structural supply-and-demand equilibrium for FX swaps
-/// and cross-currency basis swaps, where institutional USD hedging demand driven by cross-country
-/// interest rate differentials meets an upward-sloping dealer balance-sheet supply curve.
+/// Linear hedging-demand scenario inspired by Borio et al. The volatility
+/// and rate loadings and the 3% foreign rate are illustrative assumptions.
+/// The reported slope is in bp per $100 billion of input demand.
 #[inline]
 pub fn evaluate_borio_iqbal_mccauley_fx_hedging_demand_cip_basis<S: Real>(
     spec: &BorioIqbalMcCauleyCipBasisSpec<S>,
 ) -> BorioIqbalMcCauleyCipBasisMetrics<S> {
-    let d_hdg = spec.net_usd_hedging_demand.max_val(S::from_f64(0.05));
-    let slr_bps = spec
-        .dealer_balance_sheet_shadow_cost_bps
-        .max_val(S::from_f64(1.0));
-    let sig_fx = spec.fx_volatility.max_val(S::from_f64(1e-3));
-    let dr = spec.interest_rate_differential.max_val(S::from_f64(1e-4));
+    let d_hdg = spec.net_usd_hedging_demand.max_val(S::zero());
+    let slr_bps = spec.dealer_balance_sheet_shadow_cost_bps.max_val(S::zero());
+    let sig_fx = spec.fx_volatility.max_val(S::zero());
+    let dr = spec.interest_rate_differential.max_val(S::zero());
 
-    let inelast = slr_bps * (S::one() + S::from_f64(4.5) * sig_fx);
-    let eff_demand = d_hdg * (S::one() + S::from_f64(8.0) * dr);
-    let width_bps = inelast * eff_demand * S::from_f64(0.55);
+    let inelast = slr_bps * (S::one() + sig_fx * 4.5) * (S::one() + dr * 8.) * 0.55;
+    let width_bps = inelast * d_hdg;
     let signed_bps = -width_bps;
     let r_synth = S::from_f64(0.03) + dr + width_bps / S::from_f64(10_000.0);
 
@@ -3455,9 +3467,7 @@ pub fn evaluate_jeanne_rose_noise_trader_exchange_rate_regime<S: Real>(
     }
 }
 
-/// Configuration for the Mancini-Griffoli & Ranaldo (2011, SNB / *JIMF*) funding-liquidity
-/// vs. counterparty-credit decomposition of FX swap Covered Interest Parity (CIP) deviations
-/// (`evaluate_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip`).
+/// Liquidity and unsecured-rate inputs for a USD-funded covered foreign investment.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ManciniGriffoliRanaldoCipSpec<S> {
     /// Unsecured USD LIBOR–OIS spread $s_{\text{USD}}^{\text{L-O}}$ (bps, e.g., 45.0).
@@ -3477,36 +3487,39 @@ pub struct ManciniGriffoliRanaldoCipSpec<S> {
 pub struct ManciniGriffoliRanaldoCipMetrics<S> {
     /// OIS-based riskless CIP deviation attributed to USD funding illiquidity (bps).
     pub ois_funding_liquidity_cip_wedge_bps: S,
-    /// Credit-risk differential component from unsecured IBOR–OIS spreads (bps).
+    /// Foreign IBOR–OIS less USD LIBOR–OIS, in bp.
     pub unsecured_credit_differential_bps: S,
     /// Total LIBOR-based FX swap CIP deviation (bps).
     pub total_libor_cip_deviation_bps: S,
-    /// Share of CIP deviation explained by funding liquidity vs credit risk.
+    /// Liquidity share of gross component magnitudes, zero when both vanish.
     pub funding_liquidity_explanation_share: S,
 }
 
-/// Evaluates the Mancini-Griffoli & Ranaldo (2011) arbitrage-capital constraint model of CIP
-/// deviations, separating the unsecured interbank credit differential (LIBOR–OIS minus foreign
-/// IBOR–OIS) from the pure USD funding liquidity squeeze captured by OIS-based CIP deviations.
+/// A USD-funded foreign investment earns the foreign spread and pays the
+/// dollar spread (Mancini-Griffoli & Ranaldo, SNB WP 2010-14, section 2.4).
+/// The repo, volatility and swap-line loadings provide an illustrative OIS
+/// gain. Spreads add in annual log-rate bp and may offset the OIS gain.
 #[inline]
 pub fn evaluate_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip<S: Real>(
     spec: &ManciniGriffoliRanaldoCipSpec<S>,
 ) -> ManciniGriffoliRanaldoCipMetrics<S> {
-    let lo_usd = spec.usd_libor_ois_spread_bps.max_val(S::from_f64(1.0));
-    let lo_fx = spec.foreign_ibor_ois_spread_bps.max_val(S::from_f64(1.0));
-    let h_repo = spec.repo_funding_scarcity_bps.max_val(S::from_f64(1.0));
+    let h_repo = spec.repo_funding_scarcity_bps.max_val(S::zero());
     let relief = spec
         .central_bank_swap_line_relief
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.90));
-    let sig_fx = spec.fx_spot_volatility.max_val(S::from_f64(0.02));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let sig_fx = spec.fx_spot_volatility.max_val(S::zero());
 
     let liq_wedge =
         h_repo * (S::one() + S::from_f64(2.5) * sig_fx) * (S::one() - S::from_f64(0.65) * relief);
-    let diff = lo_usd - lo_fx;
-    let credit_comp = S::from_f64(0.45) * (diff * diff + S::from_f64(16.0)).sqrt();
+    let credit_comp = spec.foreign_ibor_ois_spread_bps - spec.usd_libor_ois_spread_bps;
     let total_cip = liq_wedge + credit_comp;
-    let liq_share = liq_wedge / total_cip;
+    let gross = liq_wedge + credit_comp.abs();
+    let liq_share = if gross.val() == 0. {
+        S::zero()
+    } else {
+        liq_wedge / gross
+    };
 
     ManciniGriffoliRanaldoCipMetrics {
         ois_funding_liquidity_cip_wedge_bps: liq_wedge,
@@ -3613,22 +3626,17 @@ pub struct DumasSpatiallySeparatedRealFxMetrics<S: Real> {
     pub real_interest_rate_differential: S,
 }
 
-/// Evaluates the Dumas (1992) spatially separated two-country equilibrium real exchange rate
-/// with iceberg shipping costs, interior near-random-walk behavior, and boundary reflection.
+/// Smooth shipping-band scenario inspired by Dumas (1992). The tanh map
+/// and its loadings approximate saturation as goods trade becomes attractive.
 #[inline]
 pub fn evaluate_dumas_spatially_separated_shipping_cost_real_fx<S: Real>(
     spec: &DumasSpatiallySeparatedRealFxSpec<S>,
 ) -> DumasSpatiallySeparatedRealFxMetrics<S> {
     let om = spec.log_capital_stock_imbalance;
-    let tau_s = spec
-        .iceberg_shipping_cost_rate
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.45));
-    let gam = spec.relative_risk_aversion.max_val(S::from_f64(0.50));
-    let sig_a = spec
-        .productivity_shock_volatility
-        .max_val(S::from_f64(0.01));
-    let drift_k = spec.capital_productivity_drift.max_val(S::from_f64(0.01));
+    let tau_s = positive_or(spec.iceberg_shipping_cost_rate, 0.01).min_val(S::from_f64(0.50));
+    let gam = spec.relative_risk_aversion.max_val(S::zero());
+    let sig_a = spec.productivity_shock_volatility.max_val(S::zero());
+    let drift_k = spec.capital_productivity_drift.max_val(S::zero());
 
     // Smooth hyperbolic tangent mapping capital imbalance into the shipping band [-tau_s, tau_s]
     let scaled_om = S::from_f64(0.85)
@@ -3636,15 +3644,17 @@ pub fn evaluate_dumas_spatially_separated_shipping_cost_real_fx<S: Real>(
         * om
         * (S::one() + S::from_f64(0.20) * sig_a + S::from_f64(0.15) * drift_k)
         / tau_s;
-    let exp_2x = (S::from_f64(2.0) * scaled_om).exp();
-    let tanh_om = (exp_2x - S::one()) / (exp_2x + S::one());
-    let sech2_om = S::from_f64(4.0) * exp_2x / ((exp_2x + S::one()) * (exp_2x + S::one()));
+    let tanh_om = scaled_om.tanh();
+    let activity = tanh_om * tanh_om;
+    // Keep sech² after tanh rounds to ±1, without a growing exponential.
+    let z = (-scaled_om.abs()).exp();
+    let sech = z * 2. / (S::one() + z * z);
 
     let q_real = tau_s * tanh_om;
     // Volatility is highest in the middle of the no-trade band and vanishes at the reflecting boundary
-    let cond_vol = S::from_f64(0.85) * gam * sig_a * sech2_om;
-    let trade_intensity = sig_a * sig_a * (S::one() - sech2_om) / tau_s;
-    let real_rate_diff = -drift_k * q_real * (S::one() + S::from_f64(0.40) * (S::one() - sech2_om));
+    let cond_vol = S::from_f64(0.85) * gam * sig_a * sech * sech;
+    let trade_intensity = sig_a * sig_a * activity / tau_s;
+    let real_rate_diff = -drift_k * q_real * (S::one() + activity * 0.40);
 
     DumasSpatiallySeparatedRealFxMetrics {
         equilibrium_log_real_exchange_rate: q_real,
@@ -3819,26 +3829,20 @@ pub struct DornbuschExchangeRateOvershootingMetrics<S: Real> {
     pub horizon_exchange_rate_response: S,
 }
 
-/// Evaluates the Dornbusch (1976) sticky-price exchange rate overshooting and saddle-path dynamics
-/// model (*Journal of Political Economy* 84(6), 1161-1176).
+/// Dornbusch (1976), equations 13, 15 and 16. The scenario fixes the
+/// interest sensitivity of goods demand at 0.35. Time zero is the impact.
 #[inline]
 pub fn evaluate_dornbusch_sticky_price_exchange_rate_overshooting<S: Real>(
     spec: &DornbuschExchangeRateOvershootingSpec<S>,
 ) -> DornbuschExchangeRateOvershootingMetrics<S> {
     let dm = spec.permanent_monetary_expansion;
-    let lam = spec
-        .money_demand_interest_semi_elasticity
-        .max_val(S::from_f64(0.1));
-    let pi_p = spec.goods_price_adjustment_speed.max_val(S::from_f64(0.05));
-    let delta_d = spec
-        .real_exchange_rate_demand_sensitivity
-        .max_val(S::from_f64(0.05));
-    let t_el = spec.elapsed_horizon_years.max_val(S::from_f64(0.01));
+    let lam = positive_or(spec.money_demand_interest_semi_elasticity, 0.1);
+    let pi_p = positive_or(spec.goods_price_adjustment_speed, 0.05);
+    let delta_d = positive_or(spec.real_exchange_rate_demand_sensitivity, 0.05);
+    let t_el = spec.elapsed_horizon_years.max_val(S::zero());
 
-    // Exact Dornbusch (1976, Eq. 12) consistent expectations saddle-path root:
-    let b_coef = pi_p * (delta_d + S::from_f64(0.35) / lam);
-    let saddle_path_convergence_rate = S::from_f64(0.5)
-        * (b_coef + (b_coef * b_coef + S::from_f64(4.0) * pi_p * delta_d / lam).sqrt());
+    let half_b = pi_p * (delta_d + S::from_f64(0.35) / lam) * 0.5;
+    let saddle_path_convergence_rate = half_b + hypot(half_b, (pi_p * delta_d / lam).sqrt());
     let overshooting_magnification_ratio =
         S::one() + S::one() / (lam * saddle_path_convergence_rate);
     let impact_exchange_rate_jump = dm * overshooting_magnification_ratio;

@@ -82,7 +82,7 @@ impl EventKind {
             _ => None,
         };
         if let Some(rule) = trigger {
-            crate::state::FutureTriggerPathState::new(rule).map_err(|_| invalid())?;
+            crate::state::FutureTriggerPathState::validate_rule(rule).map_err(|_| invalid())?;
         }
         Ok(())
     }
@@ -121,6 +121,25 @@ pub struct ResolvedEvent {
     pub kind: EventKind,
     pub cash_amount: f64,
     pub source_id: String,
+}
+
+impl ResolvedEvent {
+    fn order_key(&self) -> (Date, EventPhase, EventPriority, &str) {
+        (self.date, self.phase, self.priority, &self.source_id)
+    }
+
+    pub(crate) fn sort(events: &mut [Self]) {
+        events.sort_by(|left, right| left.order_key().cmp(&right.order_key()));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoppingAction {
+    Redemption,
+    Conversion,
+    IssuerCall,
+    HolderPut,
+    Default,
 }
 
 /// Legal timeline for an announced issuer call or holder put.
@@ -162,9 +181,23 @@ pub enum AccruedAmountPolicy {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExerciseConflictPolicy {
+    /// Highest priority first. With simultaneous eligible rights, apply the
+    /// junior obstacle first so a senior call caps a put and a senior put
+    /// floors a call. Default and mandatory conversion preempt optional rights.
     pub priority: Vec<ExerciseConflictPriority>,
     pub accrued_amount: AccruedAmountPolicy,
     pub residual_principal: bool,
+}
+
+impl ExerciseConflictPolicy {
+    pub(crate) fn put_precedes_call(&self) -> bool {
+        self.priority.iter().find(|p| {
+            matches!(
+                p,
+                ExerciseConflictPriority::HolderPut | ExerciseConflictPriority::IssuerCall
+            )
+        }) == Some(&ExerciseConflictPriority::HolderPut)
+    }
 }
 
 impl Default for ExerciseConflictPolicy {
@@ -210,6 +243,14 @@ impl ResolvedEventBook {
         mut events: Vec<ResolvedEvent>,
         conflict_policy: ExerciseConflictPolicy,
     ) -> Result<Self, CbContractError> {
+        ResolvedEvent::sort(&mut events);
+        Self::from_ordered(events, conflict_policy)
+    }
+
+    pub(crate) fn from_ordered(
+        events: Vec<ResolvedEvent>,
+        conflict_policy: ExerciseConflictPolicy,
+    ) -> Result<Self, CbContractError> {
         if events.iter().any(|event| {
             !event.cash_amount.is_finite()
                 || event.source_id.is_empty()
@@ -231,13 +272,6 @@ impl ResolvedEventBook {
         {
             return Err(CbContractError::ConflictingEvents);
         }
-        events.sort_by(|left, right| {
-            left.date
-                .cmp(&right.date)
-                .then(left.phase.cmp(&right.phase))
-                .then(left.priority.cmp(&right.priority))
-                .then(left.source_id.cmp(&right.source_id))
-        });
         let mut group = None;
         let mut classes = [false; 4];
         for event in &events {
@@ -259,6 +293,10 @@ impl ResolvedEventBook {
             conflict_policy,
             version,
         })
+    }
+
+    pub(crate) fn current_version(&self) -> EventLedgerVersion {
+        EventLedgerVersion(build_version(&self.events, &self.conflict_policy))
     }
 
     pub fn mandatory_times(&self, valuation_date: Date) -> Vec<Date> {
@@ -309,55 +347,37 @@ fn exercise_class(kind: &EventKind) -> Option<u8> {
 
 fn build_version(events: &[ResolvedEvent], policy: &ExerciseConflictPolicy) -> String {
     let mut value = String::from("event-ledger-v2|");
-    let mut emitted = vec![false; events.len()];
-    let prefixes = events
-        .iter()
-        .map(canonical_source_prefix)
-        .collect::<Vec<_>>();
-    let compact_kinds = events
-        .iter()
-        .map(|event| compact_kind(&event.kind))
-        .collect::<Vec<_>>();
-    let clean_signatures = events
-        .iter()
-        .map(|event| clean_signature(&event.kind))
-        .collect::<Vec<_>>();
-    while let Some(first_index) = emitted.iter().position(|used| !*used) {
-        let first = &events[first_index];
-        let first_prefix = prefixes[first_index];
-        let first_compact = &compact_kinds[first_index];
-        let first_clean = clean_signatures[first_index].as_ref();
-        let mut indices = Vec::new();
-        for (index, candidate) in events.iter().enumerate().skip(first_index) {
-            if emitted[index]
-                || candidate.phase != first.phase
-                || candidate.priority != first.priority
-            {
-                continue;
+    // Positions are implicit only for strictly ordered events. Public edits and
+    // stable ties otherwise lose their interleaving when signatures repeat.
+    let implicit_order = events.is_sorted_by(|a, b| a.order_key() < b.order_key());
+    // Group matching signatures once, then emit in first-observation order.
+    // Clean exercise quotes retain each date's dirty price and cash separately.
+    let mut groups = std::collections::BTreeMap::new();
+    for (i, event) in events.iter().enumerate() {
+        let prefix = canonical_source_prefix(event);
+        let source = (prefix.is_some(), prefix.unwrap_or(&event.source_id));
+        let (cash, kind) = match clean_signature(&event.kind) {
+            Some(clean) => (None, clean),
+            None => (Some(event.cash_amount.to_bits()), compact_kind(&event.kind)),
+        };
+        groups
+            .entry((event.phase, event.priority, source, cash, kind))
+            .or_insert_with(Vec::new)
+            .push(i);
+    }
+    let mut ordered = groups.into_iter().collect::<Vec<_>>();
+    ordered.sort_unstable_by_key(|(_, indices)| indices[0]);
+    for ((_, _, (dated, source), cash, kind), indices) in ordered {
+        let first = &events[indices[0]];
+        if !implicit_order && indices.len() > 1 {
+            value.push('i');
+            for index in &indices {
+                let _ = write!(value, "{index},");
             }
-            let same_source = match (first_prefix, prefixes[index]) {
-                (Some(prefix), Some(candidate_prefix)) => prefix == candidate_prefix,
-                (None, None) => candidate.source_id == first.source_id,
-                _ => false,
-            };
-            if !same_source {
-                continue;
-            }
-            if let Some(signature) = first_clean {
-                if clean_signatures[index].as_deref() != Some(signature.as_str()) {
-                    continue;
-                }
-            } else if candidate.cash_amount.to_bits() != first.cash_amount.to_bits()
-                || compact_kinds[index] != *first_compact
-            {
-                continue;
-            }
-            indices.push(index);
         }
-        for index in &indices {
-            emitted[*index] = true;
-        }
-        if let Some(signature) = first_clean {
+        // A literal "put" differs from the prefix of "put-<date>".
+        let literal = if dated { "" } else { "!" };
+        if cash.is_none() {
             value.push('c');
             append_group_bounds(&mut value, events, &indices);
             value.push(':');
@@ -369,7 +389,7 @@ fn build_version(events: &[ResolvedEvent], policy: &ExerciseConflictPolicy) -> S
                 let delta = if offset == 0 {
                     0
                 } else {
-                    event.date.days() - events[indices[offset - 1]].date.days()
+                    day_delta(events, indices[offset - 1], *index)
                 };
                 let price_bits = match &event.kind {
                     EventKind::IssuerCall { price, .. } | EventKind::HolderPut { price, .. } => {
@@ -386,11 +406,11 @@ fn build_version(events: &[ResolvedEvent], policy: &ExerciseConflictPolicy) -> S
             value.push_str("]:");
             let _ = write!(
                 value,
-                "{}:{}:{}:{};",
+                "{}:{}:{}:{literal}{};",
                 event_phase_code(first.phase),
                 first.priority.0,
-                signature,
-                hex_text(first_prefix.unwrap_or(first.source_id.as_str()))
+                kind,
+                hex_text(source)
             );
         } else if indices.len() > 1 {
             value.push('r');
@@ -398,12 +418,12 @@ fn build_version(events: &[ResolvedEvent], policy: &ExerciseConflictPolicy) -> S
             value.push_str("]:");
             let _ = write!(
                 value,
-                "{}:{}:{:016x}:{}:{};",
+                "{}:{}:{:016x}:{}:{literal}{};",
                 event_phase_code(first.phase),
                 first.priority.0,
                 first.cash_amount.to_bits(),
-                first_compact,
-                hex_text(first_prefix.unwrap_or(first.source_id.as_str()))
+                kind,
+                hex_text(source)
             );
         } else {
             value.push('e');
@@ -414,7 +434,7 @@ fn build_version(events: &[ResolvedEvent], policy: &ExerciseConflictPolicy) -> S
                 event_phase_code(first.phase),
                 first.priority.0,
                 first.cash_amount.to_bits(),
-                first_compact,
+                kind,
                 hex_text(&first.source_id)
             );
         }
@@ -466,10 +486,18 @@ fn event_phase_code(phase: EventPhase) -> u8 {
 
 fn canonical_source_prefix(event: &ResolvedEvent) -> Option<&str> {
     let (prefix, suffix) = event.source_id.rsplit_once('-')?;
-    if prefix.is_empty() || suffix.parse::<i32>().ok()? != event.date.days() {
+    if prefix.is_empty()
+        || suffix.starts_with('+')
+        || (suffix.len() > 1 && suffix.starts_with('0'))
+        || suffix.parse::<i32>().ok()? != event.date.days()
+    {
         return None;
     }
     Some(prefix)
+}
+
+fn day_delta(events: &[ResolvedEvent], previous: usize, current: usize) -> i64 {
+    i64::from(events[current].date.days()) - i64::from(events[previous].date.days())
 }
 
 fn day_deltas_rle_indices(events: &[ResolvedEvent], indices: &[usize]) -> String {
@@ -477,10 +505,10 @@ fn day_deltas_rle_indices(events: &[ResolvedEvent], indices: &[usize]) -> String
         return String::from("-");
     }
     let mut result = String::new();
-    let mut current_delta = events[indices[1]].date.days() - events[indices[0]].date.days();
+    let mut current_delta = day_delta(events, indices[0], indices[1]);
     let mut count = 1_usize;
     for pair in indices.windows(2).skip(1) {
-        let delta = events[pair[1]].date.days() - events[pair[0]].date.days();
+        let delta = day_delta(events, pair[0], pair[1]);
         if delta == current_delta {
             count += 1;
         } else {

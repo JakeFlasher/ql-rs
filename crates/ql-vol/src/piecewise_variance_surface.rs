@@ -1,15 +1,20 @@
 //! Piecewise arbitrage-checked Black variance surface (`PiecewiseBlackVarianceSurface`).
 //!
 //! Interpolates total Black variance linearly in expiry at fixed forward log-moneyness.
-//! Optional butterfly and calendar checks sample the smile at a finite set of strikes.
+//! Optional checks sample a finite strike range. They include extrema of cubic
+//! calendar spreads and local butterfly tests at smile knots. They do not
+//! certify every strike, extrapolated wing or interpolated expiry.
 //!
 //! Reference: QuantLib `ql/termstructures/volatility/equityfx/piecewiseblackvariancesurface.{hpp,cpp}`
 //! and Jim Gatheral & Antoine Jacquier (2014), *"Arbitrage-Free SVI Volatility Surfaces"*.
 
 use crate::black::{VolError, black76_price, black76_undiscounted};
 use crate::kahale_smile::{KahaleError, KahaleSmileConfig, KahaleSmileSection, SmileSectionSlice};
-use ql_ad::{Dual2, Real, TapeScope};
-use ql_math::solve_tridiagonal;
+use ql_ad::{Dual2, Jet2Term, Real, ScaledJetCoeff, TapeScope};
+use ql_math::{
+    scaled_math::{log_ratio, mul_ratio, scaled_sqrt},
+    solve_tridiagonal,
+};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -44,7 +49,7 @@ pub enum PiecewiseSurfaceError {
         tenor_index: usize,
         source: KahaleError,
     },
-    #[error("Dupire local variance denominator non-positive at (T={t}, K={strike})")]
+    #[error("invalid Dupire local variance at (T={t}, K={strike})")]
     InvalidLocalVariance { t: f64, strike: f64 },
     #[error("volatility solver error: {0}")]
     Vol(#[from] VolError),
@@ -96,6 +101,16 @@ impl SurfaceDate {
         })
     }
 
+    fn validate(self) -> Result<(), PiecewiseSurfaceError> {
+        let Self {
+            year, month, day, ..
+        } = self;
+        if Self::from_ymd(year, month, day)? != self {
+            return Err(PiecewiseSurfaceError::InvalidDate { year, month, day });
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn serial_days(self) -> i64 {
         self.serial_days
@@ -111,7 +126,7 @@ impl SurfaceDate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SliceSmileInterpolation {
     /// Linear interpolation in total standard deviation $\sigma(K)\sqrt{T}$ across strike $K$
-    /// with flat-volatility extrapolation outside `[k_min, k_max]` (matching QuantLib `makeFromGrid`).
+    /// with flat annual volatility outside `[k_min, k_max]` when extrapolation is enabled.
     LinearStdDev,
     /// $C^2$ natural cubic spline in total variance $w(y)$ over forward log-moneyness $y = \ln(K / F_j)$
     /// with Roger Lee slope-clamped linear wings ($|w'(y)| \le 2$).
@@ -178,6 +193,27 @@ impl PiecewiseSurfaceConfig {
     }
 }
 
+fn section_vol(
+    section: &dyn SmileSectionSlice,
+    strike: f64,
+    extrapolate: bool,
+) -> Result<f64, PiecewiseSurfaceError> {
+    // The domain check permits roundoff from exp(log(K/F)). Clamp that
+    // last ulp before calling a section that enforces exact endpoints.
+    let k = if extrapolate {
+        strike
+    } else {
+        strike.clamp(section.min_strike(), section.max_strike())
+    };
+    let v = section.volatility(k);
+    if !v.is_finite() || v < 0. {
+        return Err(PiecewiseSurfaceError::InvalidInput(
+            "invalid smile volatility",
+        ));
+    }
+    Ok(v)
+}
+
 fn finite<T: Real>(value: T) -> Result<T, PiecewiseSurfaceError> {
     value
         .all_lanes_finite()
@@ -191,20 +227,248 @@ fn log_moneyness_probes() -> impl Iterator<Item = f64> {
     (-12..=12).map(|k| k as f64 * 0.05)
 }
 
+// Gatheral and Jacquier (2.1), also the denominator in Dupire's formula.
+fn density_factor(y: f64, variance: Dual2<1>) -> f64 {
+    crate::surface::durrleman_terms(y, variance.val, variance.d1[0], variance.d2[0][0]).1
+}
+
+// The annual variance may underflow or overflow before the time factor.
+pub(crate) fn total_variance<T: Real>(v: T, t: T) -> T {
+    if (v.val() * v.val()).is_normal() {
+        v * v * t
+    } else {
+        T::sum_products(&[(ScaledJetCoeff::from_f64(1.), [v, v, t])])
+    }
+}
+
+// Keep the anchor quote separate from its spline increment. Even one
+// ulp of rounding in v² can dominate a short forward variance.
+#[derive(Clone, Copy)]
+struct VarianceMark<T> {
+    value: T,
+    quote: T,
+    offset: T,
+    clock: T,
+    annual: bool,
+}
+
+fn close_variances(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-5 * a.max(b)
+}
+
+impl<T: Real> VarianceMark<T> {
+    fn quote(v: T, expiry: T) -> Self {
+        Self {
+            value: total_variance(v, expiry),
+            quote: v,
+            offset: T::zero(),
+            clock: expiry,
+            annual: true,
+        }
+    }
+
+    fn difference(self, earlier: Self, left: T, right: T) -> T {
+        let w = ScaledJetCoeff::from_f64(1.);
+        let one = T::one();
+        T::sum_products(&[
+            (w, [self.quote, self.quote, right]),
+            (w, [self.offset, one, right]),
+            (-w, [earlier.quote, earlier.quote, left]),
+            (-w, [earlier.offset, one, left]),
+        ])
+    }
+
+    fn spread(self, earlier: Self) -> T {
+        if close_variances(self.value.val(), earlier.value.val()) {
+            self.difference(earlier, earlier.clock, self.clock)
+        } else {
+            self.value - earlier.value
+        }
+    }
+
+    // (B*t1 - A*t0)/(t1-t0) = B + (B-A)*t0/(t1-t0).
+    // If the annual marks coincide the slope is independent of both dates.
+    fn annual_slope(self, earlier: Self, dt: T) -> Option<T> {
+        if !self.annual || !earlier.annual {
+            return None;
+        }
+        let rate = |m: Self| m.quote.val() * m.quote.val() + m.offset.val();
+        let (a, b) = (rate(earlier), rate(self));
+        if !close_variances(a, b) || !b.is_normal() || !a.is_normal() {
+            return None;
+        }
+        if T::derivative_order() == 0
+            && self.quote.val() == earlier.quote.val()
+            && self.offset.val() == earlier.offset.val()
+        {
+            return Some(T::from_f64(b));
+        }
+        let adj = mul_ratio(b - a, earlier.clock.val(), dt.val());
+        if !adj.is_finite() || adj < -0.5 * b {
+            return None;
+        }
+        let change = self.difference(earlier, T::one(), T::one());
+        Some(self.quote * self.quote + self.offset + mul_ratio(change, earlier.clock, dt))
+    }
+}
+
+// Unlike a fixed interpolation grid, strike and expiry knots can themselves
+// carry risk. Anchor at the nearer knot and form the scaled increment once.
+pub(crate) fn linear_segment<T: Real>(x: T, a: T, b: T, left: T, right: T) -> T {
+    let (a, b, left, right) = if (x.val() - a.val()).abs() <= (x.val() - b.val()).abs() {
+        (a, b, left, right)
+    } else {
+        (b, a, right, left)
+    };
+    let (dx, width) = if (x.val() - a.val()).is_finite() && (b.val() - a.val()).is_finite() {
+        (x - a, b - a)
+    } else {
+        (x * 0.5 - a * 0.5, b * 0.5 - a * 0.5)
+    };
+    if dx.val() == 0. && !dx.has_nonzero_derivative_lanes() {
+        return left;
+    }
+    if (right.val() - left.val()).is_finite() {
+        left + mul_ratio(right - left, dx, width)
+    } else {
+        mul_ratio(left, width - dx, width) + mul_ratio(right, dx, width)
+    }
+}
+
+fn preserve_quote(w: f64, t: f64) -> bool {
+    w < f64::MIN_POSITIVE || !(1e-60..=1e60).contains(&(w / t))
+}
+
+// Differentiate the annualized root directly if its intermediate variance
+// or the square-root curvature would exceed the scalar exponent range.
+pub(crate) fn sqrt_ratio<T: Real>(w: T, t: T) -> T {
+    if w.val() <= 0.
+        || [w.val(), t.val()]
+            .iter()
+            .all(|v| (1e-60..=1e60).contains(v))
+    {
+        return (w / t).sqrt();
+    }
+    let [a, b] = [w, t].map(|x| ScaledJetCoeff::from_f64(x.val()));
+    let vol = scaled_sqrt(a / b);
+    if T::derivative_order() > 2 {
+        // Scale the variance to one before expanding the square root.
+        let unit = ql_math::scaled_math::scaled_mul_ratio(w, T::one(), t, b / a).sqrt();
+        return T::from_f64(vol.to_f64()) + T::sum_products(&[(vol, [unit - unit.val()])]);
+    }
+    let dw = vol * 0.5 / a;
+    let dt = -vol * 0.5 / b;
+    let cross = dt * 0.5 / a;
+    T::lift_jet2(
+        &[w, t],
+        vol.to_f64(),
+        &Jet2Term {
+            grad: [dw, dt],
+            hess: [[-dw * 0.5 / a, cross], [cross, -dt * 1.5 / b]],
+        },
+    )
+}
+
+// Preserve the original ratio when mapping a strike across tenors.
+// Rebuilding K via F exp(log(K/F)) can move it to an adjacent knot.
+#[derive(Clone, Copy)]
+enum Moneyness<T> {
+    Log(T),
+    Ratio(T, T),
+}
+
+impl<T: Real> Moneyness<T> {
+    fn log(self) -> T {
+        match self {
+            Self::Log(y) => y,
+            Self::Ratio(k, f) => log_ratio(k, f),
+        }
+    }
+    fn strike(self, forward: T) -> T {
+        match self {
+            Self::Ratio(k, f) => mul_ratio(k, forward, f),
+            Self::Log(y) if y.val().abs() <= 0.5 => forward.mul_add(y.exp_m1(), forward),
+            Self::Log(y) if y.val().abs() > 700. => (forward.ln() + y).exp(),
+            Self::Log(y) => forward * y.exp(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CalendarProbe {
+    y: f64,
+    knot: Option<(usize, usize)>,
+}
+
+impl CalendarProbe {
+    fn fixed(y: f64) -> Self {
+        Self { y, knot: None }
+    }
+    // A coincident knot from an unrelated tenor may have survived
+    // deduplication. Use the first matching knot in the binding pair.
+    fn for_pair<T: Real>(self, slices: &[PiecewiseSmileSlice<T>], j: usize) -> Self {
+        if self
+            .knot
+            .is_none_or(|(owner, _)| (j..=j + 1).contains(&owner))
+        {
+            return self;
+        }
+        for i in [j, j + 1] {
+            let slice = &slices[i];
+            let index = match &slice.backend {
+                SliceBackend::LinearStdDev { strikes, .. } => strikes
+                    .iter()
+                    .position(|k| log_ratio(k.val(), slice.forward.val()) == self.y),
+                SliceBackend::CubicLogMoneyness { y_nodes, .. } => {
+                    y_nodes.iter().position(|y| y.val() == self.y)
+                }
+                _ => None,
+            };
+            if let Some(index) = index {
+                return Self {
+                    knot: Some((i, index)),
+                    ..self
+                };
+            }
+        }
+        self
+    }
+
+    fn point<T: Real, U: Real>(
+        self,
+        slices: &[PiecewiseSmileSlice<T>],
+        lift: impl Fn(T) -> U,
+    ) -> Moneyness<U> {
+        if let Some((j, i)) = self.knot {
+            let slice = &slices[j];
+            match &slice.backend {
+                SliceBackend::LinearStdDev { strikes, .. } => {
+                    return Moneyness::Ratio(lift(strikes[i]), lift(slice.forward));
+                }
+                SliceBackend::CubicLogMoneyness { y_nodes, .. } => {
+                    return Moneyness::Log(lift(y_nodes[i]));
+                }
+                _ => {}
+            }
+        }
+        Moneyness::Log(U::from_f64(self.y))
+    }
+}
+
 #[derive(Clone)]
 enum SliceBackend<T: Real> {
     LinearStdDev {
         strikes: Vec<T>,
-        std_devs: Vec<T>,
+        vols: Vec<T>,
     },
     CubicLogMoneyness {
         y_nodes: Vec<T>,
+        annual: bool,
         w_nodes: Vec<T>,
         w_second: Vec<T>,
+        quotes: Vec<(T, T)>,
         left_slope: T,
         right_slope: T,
-        min_strike: T,
-        max_strike: T,
     },
     ExternalSection {
         section: Arc<dyn SmileSectionSlice>,
@@ -302,30 +566,49 @@ impl<T: Real> PiecewiseSmileSlice<T> {
 
         let backend = match config.smile_interpolation {
             SliceSmileInterpolation::LinearStdDev => {
-                let sq = expiry.sqrt();
-                let std_devs = black_vols
+                // All strikes share √T. Keeping annual marks avoids losing
+                // the quote when even the standard deviation is subnormal.
+                if black_vols
                     .iter()
-                    .map(|&v| finite(v * sq))
-                    .collect::<Result<_, _>>()?;
+                    .any(|v| !(v.val() * expiry.val().sqrt()).is_finite())
+                {
+                    return Err(PiecewiseSurfaceError::InvalidInput(
+                        "non-finite standard deviation",
+                    ));
+                }
                 SliceBackend::LinearStdDev {
                     strikes: strikes.to_vec(),
-                    std_devs,
+                    vols: black_vols.to_vec(),
                 }
             }
             SliceSmileInterpolation::SmoothLogMoneynessVariance => {
                 let n = strikes.len();
                 let y_nodes: Vec<T> = strikes
                     .iter()
-                    .map(|&k| finite((k / forward).ln()))
+                    .map(|&k| finite(log_ratio(k, forward)))
                     .collect::<Result<_, _>>()?;
                 if y_nodes.windows(2).any(|p| p[0].val() >= p[1].val()) {
                     return Err(PiecewiseSurfaceError::InvalidInput(
                         "indistinguishable log-moneyness knots",
                     ));
                 }
+                // Natural splines are homogeneous. Leave a common expiry
+                // outside the solve when annual variances are well scaled.
+                let annual = black_vols.iter().all(|v| {
+                    let w = v.val() * v.val() * expiry.val();
+                    (v.val() == 0. && !v.has_extreme_derivative_lanes())
+                        || (w.is_normal() && !preserve_quote(w, expiry.val()))
+                });
+                let clock = if annual { expiry } else { T::one() };
                 let w_nodes: Vec<T> = black_vols
                     .iter()
-                    .map(|&v| finite(v * v * expiry))
+                    .map(|&v| {
+                        finite(if annual {
+                            v * v
+                        } else {
+                            total_variance(v, expiry)
+                        })
+                    })
                     .collect::<Result<_, _>>()?;
                 let mut w_second = vec![T::zero(); n];
                 if n > 2 {
@@ -367,24 +650,25 @@ impl<T: Real> PiecewiseSmileSlice<T> {
                     let s_r_raw = (w_nodes[n - 1] - w_nodes[n - 2]) / hn
                         + hn * (w_second[n - 2] + w_second[n - 1] * 2.0) / 6.0;
                     // Clamp asymptotic total-variance slopes into Roger Lee's moment-finite range [-1.95, 0] and [0, 1.95].
-                    let left_s = finite(s_l_raw)?
-                        .min_val(T::zero())
-                        .max_val(T::from_f64(-1.95));
-                    let right_s = finite(s_r_raw)?
-                        .max_val(T::zero())
-                        .min_val(T::from_f64(1.95));
+                    let cap = T::from_f64(1.95) / clock;
+                    let left_s = finite(s_l_raw)?.min_val(T::zero()).max_val(-cap);
+                    let right_s = finite(s_r_raw)?.max_val(T::zero()).min_val(cap);
                     (left_s, right_s)
                 } else {
                     (T::zero(), T::zero())
                 };
                 SliceBackend::CubicLogMoneyness {
                     y_nodes,
-                    w_nodes,
+                    annual,
                     w_second,
+                    quotes: strikes
+                        .iter()
+                        .copied()
+                        .zip(black_vols.iter().copied())
+                        .collect(),
+                    w_nodes,
                     left_slope,
                     right_slope,
-                    min_strike: strikes[0],
-                    max_strike: strikes[n - 1],
                 }
             }
         };
@@ -417,11 +701,9 @@ impl<T: Real> PiecewiseSmileSlice<T> {
                 strikes[0].val(),
                 strikes.last().expect("non-empty strikes").val(),
             ),
-            SliceBackend::CubicLogMoneyness {
-                min_strike,
-                max_strike,
-                ..
-            } => (min_strike.val(), max_strike.val()),
+            SliceBackend::CubicLogMoneyness { quotes, .. } => {
+                (quotes[0].0.val(), quotes[quotes.len() - 1].0.val())
+            }
             SliceBackend::ExternalSection { section } => {
                 (section.min_strike(), section.max_strike())
             }
@@ -429,97 +711,342 @@ impl<T: Real> PiecewiseSmileSlice<T> {
         }
     }
 
+    fn check_strike(&self, strike: f64) -> Result<(), PiecewiseSurfaceError> {
+        let (k_min, k_max) = self.strike_bounds();
+        let roundoff = 64. * f64::EPSILON * strike.abs();
+        if !strike.is_finite() || strike < k_min - roundoff || strike > k_max + roundoff {
+            return Err(PiecewiseSurfaceError::StrikeOutOfBounds {
+                strike,
+                min_strike: k_min,
+                max_strike: k_max,
+            });
+        }
+        Ok(())
+    }
+
+    fn log_bounds(&self) -> (f64, f64) {
+        let (lo, hi) = self.strike_bounds();
+        let f = self.forward.val();
+        (
+            if lo > 0. {
+                log_ratio(lo, f)
+            } else {
+                f64::NEG_INFINITY
+            },
+            if hi.is_finite() {
+                log_ratio(hi, f)
+            } else {
+                f64::INFINITY
+            },
+        )
+    }
+
     pub fn variance_at_log_moneyness(
         &self,
         y: T,
         allow_extrapolation: bool,
     ) -> Result<T, PiecewiseSurfaceError> {
-        TapeScope::rollback_on_err(|| self.interpolate(y, allow_extrapolation, |x| x))
+        TapeScope::rollback_on_err(|| {
+            self.interpolate(Moneyness::Log(y), allow_extrapolation, |x| x)
+        })
+    }
+
+    fn linear_vol<U: Real>(strikes: &[T], vols: &[T], strike: U, lift: impl Fn(T) -> U) -> U {
+        let last = strikes.len() - 1;
+        if last == 0 || strike.val() <= strikes[0].val() {
+            return lift(vols[0]);
+        }
+        if strike.val() >= strikes[last].val() {
+            return lift(vols[last]);
+        }
+        let i = strikes.partition_point(|k| k.val() <= strike.val()) - 1;
+        linear_segment(
+            strike,
+            lift(strikes[i]),
+            lift(strikes[i + 1]),
+            lift(vols[i]),
+            lift(vols[i + 1]),
+        )
+    }
+
+    fn original_vol<U: Real>(
+        &self,
+        point: Moneyness<U>,
+        extrapolate: bool,
+        lift: impl Fn(T) -> U + Copy,
+    ) -> Result<Option<U>, PiecewiseSurfaceError> {
+        Ok(match &self.backend {
+            SliceBackend::LinearStdDev { strikes, vols } => Some(Self::linear_vol(
+                strikes,
+                vols,
+                point.strike(lift(self.forward)),
+                lift,
+            )),
+            SliceBackend::CubicLogMoneyness {
+                y_nodes,
+                w_nodes,
+                quotes,
+                ..
+            } => {
+                if y_nodes.len() == 1 {
+                    return Ok(Some(lift(quotes[0].1)));
+                }
+                let y = point.log();
+                if let Some((_, &(_, v))) = quotes.iter().enumerate().find(|&(i, &(_, v))| {
+                    y_nodes[i].val() == y.val()
+                        && (v.val() == 0. || !(y - lift(y_nodes[i])).has_nonzero_derivative_lanes())
+                }) {
+                    return Ok(Some(lift(v)));
+                }
+                // If the whole slice underflows, spline the same annual
+                // quotes in a common unit. Undo it inside the root so a
+                // representable volga never needs a larger intermediate.
+                if w_nodes.iter().any(|w| w.val() >= f64::MIN_POSITIVE) {
+                    return Ok(None);
+                }
+                let peak = quotes.iter().map(|q| q.1.val()).fold(0., f64::max);
+                if peak == 0. {
+                    return Ok(None);
+                }
+                let scale = if peak < 1e-300 {
+                    1e180
+                } else {
+                    (f64::EPSILON / peak).min(1e148)
+                };
+                let (strikes, vols): (Vec<_>, Vec<_>) = quotes
+                    .iter()
+                    .map(|&(k, v)| (lift(k), lift(v) * scale))
+                    .unzip();
+                let scaled = PiecewiseSmileSlice::build(
+                    0,
+                    U::one(),
+                    lift(self.forward),
+                    &strikes,
+                    &vols,
+                    &PiecewiseSurfaceConfig::default().with_butterfly_check(false),
+                )?;
+                let w = scaled.interpolate(point, true, |x| x)?;
+                Some(if (scale * scale).is_finite() {
+                    sqrt_ratio(w, U::from_f64(scale * scale))
+                } else {
+                    w.sqrt() / scale
+                })
+            }
+            SliceBackend::ExternalSection { section } => {
+                let k = point.strike(lift(self.forward)).val();
+                let v = section_vol(section.as_ref(), k, extrapolate)?;
+                Some(U::from_f64(mul_ratio(
+                    v,
+                    section.expiry().sqrt(),
+                    self.expiry.val().sqrt(),
+                )))
+            }
+            SliceBackend::KahaleSection { section } => {
+                Some(section.implied_vol_ad(point.strike(lift(self.forward)))?)
+            }
+        })
     }
 
     // Use one interpolation path for market jets, primal arbitrage probes
     // and Dupire's independent log-moneyness jet.
     fn interpolate<U: Real>(
         &self,
-        y: U,
+        point: Moneyness<U>,
         extrapolate: bool,
         lift: impl Fn(T) -> U,
     ) -> Result<U, PiecewiseSurfaceError> {
-        finite(y)?;
-        let strike = lift(self.forward) * y.exp();
-        if !extrapolate {
-            let (k_min, k_max) = self.strike_bounds();
-            let roundoff = 64. * f64::EPSILON * strike.val().abs();
-            if !strike.val().is_finite()
-                || strike.val() < k_min - roundoff
-                || strike.val() > k_max + roundoff
-            {
-                return Err(PiecewiseSurfaceError::StrikeOutOfBounds {
-                    strike: strike.val(),
-                    min_strike: k_min,
-                    max_strike: k_max,
-                });
-            }
+        self.mark(point, extrapolate, lift).map(|m| m.value)
+    }
+
+    fn mark<U: Real>(
+        &self,
+        point: Moneyness<U>,
+        extrapolate: bool,
+        lift: impl Fn(T) -> U,
+    ) -> Result<VarianceMark<U>, PiecewiseSurfaceError> {
+        if let Moneyness::Log(y) = point {
+            finite(y)?;
         }
-        let w = match &self.backend {
-            SliceBackend::LinearStdDev { strikes, std_devs } => {
-                let last = strikes.len() - 1;
-                let sd = if last == 0 || strike.val() <= strikes[0].val() {
-                    lift(std_devs[0])
-                } else if strike.val() >= strikes[last].val() {
-                    lift(std_devs[last])
-                } else {
-                    let i = strikes.partition_point(|k| k.val() <= strike.val()) - 1;
-                    let k0 = lift(strikes[i]);
-                    let u = (strike - k0) / (lift(strikes[i + 1]) - k0);
-                    let v0 = lift(std_devs[i]);
-                    v0 + u * (lift(std_devs[i + 1]) - v0)
-                };
-                sd * sd
+        let strike =
+            if extrapolate && matches!(self.backend, SliceBackend::CubicLogMoneyness { .. }) {
+                U::zero()
+            } else {
+                point.strike(lift(self.forward))
+            };
+        if !extrapolate {
+            self.check_strike(strike.val())?;
+        }
+        let mark = match &self.backend {
+            SliceBackend::LinearStdDev { strikes, vols } => {
+                let v = Self::linear_vol(strikes, vols, strike, &lift);
+                VarianceMark::quote(v, lift(self.expiry))
             }
             SliceBackend::CubicLogMoneyness {
                 y_nodes,
+                annual,
                 w_nodes,
                 w_second,
                 left_slope,
                 right_slope,
-                ..
+                quotes,
             } => {
+                let y = finite(point.log())?;
                 let last = y_nodes.len() - 1;
-                if last == 0 {
-                    lift(w_nodes[0])
+                let (i, offset) = if last == 0 {
+                    (0, U::zero())
                 } else if y.val() <= y_nodes[0].val() {
-                    lift(w_nodes[0]) + lift(*left_slope) * (y - lift(y_nodes[0]))
+                    (0, lift(*left_slope) * (y - lift(y_nodes[0])))
                 } else if y.val() >= y_nodes[last].val() {
-                    lift(w_nodes[last]) + lift(*right_slope) * (y - lift(y_nodes[last]))
+                    (last, lift(*right_slope) * (y - lift(y_nodes[last])))
                 } else {
                     let i = y_nodes.partition_point(|yn| yn.val() <= y.val()) - 1;
                     let (lo, hi) = (lift(y_nodes[i]), lift(y_nodes[i + 1]));
                     let h = hi - lo;
                     let a = (hi - y) / h;
                     let b = (y - lo) / h;
-                    a * lift(w_nodes[i])
-                        + b * lift(w_nodes[i + 1])
-                        + ((a * a * a - a) * lift(w_second[i])
-                            + (b * b * b - b) * lift(w_second[i + 1]))
-                            * (h * h / 6.)
+                    let correction = ((a * a * a - a) * lift(w_second[i])
+                        + (b * b * b - b) * lift(w_second[i + 1]))
+                        * (h * h / 6.);
+                    let (near, far, u) = if a.val() >= b.val() {
+                        (i, i + 1, b)
+                    } else {
+                        (i + 1, i, a)
+                    };
+                    (
+                        near,
+                        (lift(w_nodes[far]) - lift(w_nodes[near])) * u + correction,
+                    )
+                };
+                let w = finite(lift(w_nodes[i]) + offset)?;
+                if *annual && w.val() >= 0. {
+                    let clock = lift(self.expiry);
+                    VarianceMark {
+                        value: w * clock,
+                        quote: lift(quotes[i].1),
+                        offset,
+                        clock,
+                        annual: true,
+                    }
+                } else {
+                    let w = w.max_val(U::zero());
+                    VarianceMark {
+                        value: w,
+                        quote: U::zero(),
+                        offset: w,
+                        clock: U::one(),
+                        annual: false,
+                    }
                 }
             }
             SliceBackend::ExternalSection { section } => {
-                let v = section.volatility(finite(strike)?.val());
-                if !v.is_finite() || v < 0. {
-                    return Err(PiecewiseSurfaceError::InvalidInput(
-                        "invalid smile volatility",
-                    ));
-                }
-                U::from_f64(v * v * section.expiry())
+                let v = section_vol(section.as_ref(), finite(strike)?.val(), extrapolate)?;
+                let mut quote = VarianceMark::quote(U::from_f64(v), U::from_f64(section.expiry()));
+                quote.annual = section.expiry() == self.expiry.val();
+                quote
             }
             SliceBackend::KahaleSection { section } => {
                 let iv = section.implied_vol_ad(strike)?;
-                iv * iv * lift(self.expiry)
+                VarianceMark::quote(iv, lift(self.expiry))
             }
         };
-        Ok(finite(w)?.max_val(U::zero()))
+        finite(mark.value)?;
+        Ok(mark)
+    }
+
+    // On a common knot interval the calendar spread is cubic. Its derivative
+    // in the centered coordinate u = (y - mid) / half is a quadratic.
+    fn calendar_trough<U: Real>(
+        &self,
+        later: &Self,
+        lo: f64,
+        hi: f64,
+        lift: impl Fn(T) -> U,
+    ) -> Option<U> {
+        let mid = lo.midpoint(hi);
+        let half = hi.midpoint(-lo);
+        let gradient = |slice: &Self| {
+            let SliceBackend::CubicLogMoneyness {
+                y_nodes,
+                annual,
+                w_nodes,
+                w_second,
+                left_slope,
+                right_slope,
+                ..
+            } = &slice.backend
+            else {
+                return None;
+            };
+            let clock = if *annual {
+                lift(slice.expiry)
+            } else {
+                U::one()
+            };
+            let j = y_nodes.partition_point(|k| k.val() <= mid);
+            if j == 0 || j == y_nodes.len() {
+                let slope = if j == 0 { *left_slope } else { *right_slope };
+                return Some([U::zero(), U::zero(), lift(slope) * clock]);
+            }
+            let y0 = lift(y_nodes[j - 1]);
+            let h = lift(y_nodes[j]) - y0;
+            let r = (U::from_f64(mid) - y0) / h;
+            let l = U::one() - r;
+            let d0 = lift(w_second[j - 1]);
+            let d1 = lift(w_second[j]);
+            let secant = (lift(w_nodes[j]) - lift(w_nodes[j - 1])) / h;
+            Some(
+                [
+                    (d1 - d0) * (U::from_f64(half) / h) * (half * 0.5),
+                    (l * d0 + r * d1) * half,
+                    secant + h / 6. * ((U::one() - l * l * 3.) * d0 + (r * r * 3. - 1.) * d1),
+                ]
+                .map(|v| v * clock),
+            )
+        };
+        let first = gradient(self)?;
+        let last = gradient(later)?;
+        let slopes: [U; 3] = std::array::from_fn(|i| last[i] - first[i]);
+        let scale = slopes.iter().map(|x| x.val().abs()).fold(0., f64::max);
+        if scale == 0. {
+            return None;
+        }
+        let [a, b, c] = slopes.map(|x| x / scale);
+        let disc = b * b - a * c * 4.;
+        if disc.val() <= 0. {
+            return None;
+        }
+        // Select the root with positive curvature, using the conjugate to
+        // avoid cancellation and to include a linear derivative (a = 0).
+        let u = if b.val() > 0. {
+            -c * 2. / (b + disc.sqrt())
+        } else if a.val() != 0. {
+            (disc.sqrt() - b) / (a * 2.)
+        } else {
+            return None;
+        };
+        if (u.val().abs() - 1.).abs() <= 32. * f64::EPSILON {
+            // A stationary knot and its solved root can differ by roundoff.
+            // Keep the knot's value and the root's motion with market quotes.
+            let knot = if u.val() < 0. { lo } else { hi };
+            return Some((u - u.val()) * half + knot);
+        }
+        (u.val().abs() < 1.).then(|| u * half + mid)
+    }
+
+    // A unit perturbation in log strike gives dK/dy = d²K/dy² = K.
+    // Keep the original strike at exact nodes of linear or Kahale smiles.
+    fn jet_point(&self, k: f64, f: f64, y: f64) -> Moneyness<Dual2<1>> {
+        match self.backend {
+            SliceBackend::CubicLogMoneyness { .. } => Moneyness::Log(Dual2::variable(y, 0)),
+            _ => Moneyness::Ratio(
+                Dual2 {
+                    val: k,
+                    d1: [k],
+                    d2: [[k]],
+                },
+                Dual2::from_value(f),
+            ),
+        }
     }
 
     fn verify_butterfly_convexity(
@@ -533,8 +1060,33 @@ impl<T: Real> PiecewiseSmileSlice<T> {
         }
         let f = self.forward.val();
         let mut strikes: Vec<_> = input_strikes.iter().map(|k| k.val()).collect();
+        if let SliceBackend::LinearStdDev { vols, .. } = &self.backend {
+            // A downward jump in call slope gives a negative point mass.
+            let root = self.expiry.val().sqrt();
+            for (ks, vs) in strikes.windows(3).zip(vols.windows(3)) {
+                let v = vs[1].val() * root;
+                if v == 0. {
+                    continue;
+                }
+                let left = (v - vs[0].val() * root) / (ks[1] - ks[0]);
+                let right = (vs[2].val() * root - v) / (ks[2] - ks[1]);
+                let d1 = log_ratio(f, ks[1]) / v + 0.5 * v;
+                let jump = f * d1.norm_pdf() * (right - left);
+                if !jump.is_finite() || jump < -tol {
+                    return Err(PiecewiseSurfaceError::ButterflyArbitrage {
+                        tenor_index,
+                        strike: ks[1],
+                    });
+                }
+            }
+        }
         let first = strikes[0];
         let width = strikes[strikes.len() - 1] - first;
+        strikes.extend(
+            input_strikes
+                .windows(2)
+                .map(|w| w[0].val().midpoint(w[1].val())),
+        );
         strikes.extend((1..24).map(|i| first + width * (i as f64 / 24.)));
         strikes.sort_by(f64::total_cmp);
         strikes.dedup();
@@ -543,7 +1095,27 @@ impl<T: Real> PiecewiseSmileSlice<T> {
         // and exact intrinsic differences to preserve deep ITM slopes.
         let (mut prev_k, mut prev_otm, mut prev_slope, mut prev_err) = (0_f64, 0., -1., 0.);
         for k in strikes {
-            let w = self.interpolate((k / f).ln(), true, |x| x.val())?;
+            let y = log_ratio(k, f);
+            let w = if matches!(
+                self.backend,
+                SliceBackend::CubicLogMoneyness { .. } | SliceBackend::LinearStdDev { .. }
+            ) {
+                let jet = self.interpolate(self.jet_point(k, f, y), true, |x| {
+                    Dual2::from_value(x.val())
+                })?;
+                if jet.val > 0. {
+                    let g = density_factor(y, jet);
+                    if !g.is_finite() || g < -tol {
+                        return Err(PiecewiseSurfaceError::ButterflyArbitrage {
+                            tenor_index,
+                            strike: k,
+                        });
+                    }
+                }
+                jet.val
+            } else {
+                self.interpolate(Moneyness::Ratio(k, f), true, |x| x.val())?
+            };
             let otm = black76_undiscounted(f, k, w.sqrt(), 1., k >= f);
             let dk = k - prev_k;
             let slope = (otm - prev_otm - (k.min(f) - prev_k.min(f))) / dk;
@@ -628,14 +1200,17 @@ impl<T: Real> PiecewiseBlackVarianceSurface<T> {
                     vols.as_ref(),
                     &config,
                 )?);
-                y_probe.extend(strikes.iter().map(|k| (k.val() / forwards[j].val()).ln()));
+                y_probe.extend(strikes.iter().enumerate().map(|(i, k)| CalendarProbe {
+                    y: log_ratio(k.val(), forwards[j].val()),
+                    knot: Some((j, i)),
+                }));
             }
             Self::assemble(spot_forward, slices, y_probe, config)
         })
     }
 
-    /// Rectangular grid factory matching QuantLib `PiecewiseBlackVarianceSurface::makeFromGrid`
-    /// where `vols_strike_by_tenor[i][j]` is indexed by `i = strike` (row) and `j = tenor` (column).
+    /// Uses the matrix orientation of QuantLib `PiecewiseBlackVarianceSurface::makeFromGrid`.
+    /// The entry `vols_strike_by_tenor[i][j]` is indexed by `i = strike` (row) and `j = tenor` (column).
     pub fn make_from_grid(
         spot_forward: T,
         times: &[T],
@@ -675,7 +1250,7 @@ impl<T: Real> PiecewiseBlackVarianceSurface<T> {
         vols_strike_by_tenor: &[Vec<T>],
         config: PiecewiseSurfaceConfig,
     ) -> Result<Self, PiecewiseSurfaceError> {
-        let times = expiry_times(reference_date, dates);
+        let times = expiry_times(reference_date, dates)?;
         let mut surf = Self::make_from_grid(
             spot_forward,
             &times,
@@ -692,38 +1267,14 @@ impl<T: Real> PiecewiseBlackVarianceSurface<T> {
     fn assemble(
         spot_forward: T,
         slices: Vec<PiecewiseSmileSlice<T>>,
-        mut y_probe: Vec<f64>,
+        mut y_probe: Vec<CalendarProbe>,
         config: PiecewiseSurfaceConfig,
     ) -> Result<Self, PiecewiseSurfaceError> {
-        y_probe.extend(log_moneyness_probes());
-        y_probe.sort_by(f64::total_cmp);
-        y_probe.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+        y_probe.extend(log_moneyness_probes().map(CalendarProbe::fixed));
+        y_probe.sort_by(|a, b| a.y.total_cmp(&b.y));
+        y_probe.dedup_by(|a, b| a.y == b.y);
 
-        let m = slices.len();
-        let mut min_calendar_spread = if m == 1 {
-            slices[0].interpolate(T::zero(), true, |x| x)?
-        } else {
-            T::from_f64(f64::INFINITY)
-        };
-
-        for j in 0..m.saturating_sub(1) {
-            for &y_v in &y_probe {
-                let y = T::from_f64(y_v);
-                let w_curr = slices[j].interpolate(y, true, |x| x)?;
-                let w_next = slices[j + 1].interpolate(y, true, |x| x)?;
-                let spread = finite(w_next - w_curr)?;
-                min_calendar_spread = min_calendar_spread.min_val(spread);
-                if config.check_calendar_arbitrage && spread.val() < -config.arbitrage_tolerance {
-                    return Err(PiecewiseSurfaceError::CalendarArbitrage {
-                        tenor_index: j,
-                        log_moneyness: y_v,
-                        w_curr: w_curr.val(),
-                        w_next: w_next.val(),
-                    });
-                }
-            }
-        }
-
+        let min_calendar_spread = Self::calendar_minimum(&slices, &y_probe, config)?;
         Ok(Self {
             reference_date: None,
             dates: Vec::new(),
@@ -734,6 +1285,103 @@ impl<T: Real> PiecewiseBlackVarianceSurface<T> {
             config,
             min_calendar_spread,
         })
+    }
+
+    fn calendar_minimum(
+        slices: &[PiecewiseSmileSlice<T>],
+        y_probe: &[CalendarProbe],
+        config: PiecewiseSurfaceConfig,
+    ) -> Result<T, PiecewiseSurfaceError> {
+        let restricted = !config.allow_extrapolation
+            && matches!(slices[0].backend, SliceBackend::ExternalSection { .. });
+        if slices.len() == 1 {
+            return slices[0].interpolate(Moneyness::Log(T::zero()), !restricted, |x| x);
+        }
+        // Keep rejected candidates off the caller's tape. At ties, prefer
+        // the first minimum in the original tenor and probe order.
+        let mut best = (f64::INFINITY, 0, CalendarProbe::fixed(0.), None);
+        for (j, pair) in slices.windows(2).enumerate() {
+            let mut inspect = |probe: CalendarProbe, bracket| {
+                let point = probe.point(slices, |x| x.val());
+                let early = pair[0].mark(point, !restricted, |x| x.val())?;
+                let late = pair[1].mark(point, !restricted, |x| x.val())?;
+                let spread = finite(late.spread(early))?;
+                let (w_curr, w_next) = (early.value, late.value);
+                if spread < best.0 {
+                    best = (spread, j, probe, bracket);
+                } else if j == best.1 && probe.y == best.2.y && best.3.is_none() {
+                    best.3 = bracket;
+                }
+                if config.check_calendar_arbitrage && spread < -config.arbitrage_tolerance {
+                    return Err(PiecewiseSurfaceError::CalendarArbitrage {
+                        tenor_index: j,
+                        log_moneyness: probe.y,
+                        w_curr,
+                        w_next,
+                    });
+                }
+                Ok(())
+            };
+            let mut probes = y_probe;
+            let mut end = None;
+            if !config.allow_extrapolation {
+                let (a, b) = pair[0].log_bounds();
+                let (c, d) = pair[1].log_bounds();
+                let (lo, hi) = (a.max(c), b.min(d));
+                if lo > hi {
+                    return Err(PiecewiseSurfaceError::InvalidInput(
+                        "adjacent smiles have no common forward moneyness",
+                    ));
+                }
+                let left = probes.partition_point(|p| p.y < lo);
+                let right = probes.partition_point(|p| p.y <= hi);
+                probes = &probes[left..right];
+                // Native endpoints are live quote knots. External sections
+                // supply their own bounds independently of the probe grid.
+                if lo.is_finite() && probes.first().is_none_or(|p| p.y != lo) {
+                    inspect(CalendarProbe::fixed(lo), None)?;
+                }
+                if hi.is_finite() && hi != lo && probes.last().is_none_or(|p| p.y != hi) {
+                    end = Some(hi);
+                }
+            }
+            for &probe in probes {
+                inspect(probe, None)?;
+            }
+            if let Some(y) = end {
+                inspect(CalendarProbe::fixed(y), None)?;
+            }
+            for interval in probes.windows(2) {
+                let (lo, hi) = (interval[0].y, interval[1].y);
+                if let Some(y) = pair[0].calendar_trough(&pair[1], lo, hi, |v| v.val()) {
+                    inspect(CalendarProbe::fixed(y), Some((lo, hi)))?;
+                }
+            }
+        }
+        let (spread, j, probe, bracket) = best;
+        let (early, late) = (&slices[j], &slices[j + 1]);
+        if matches!(
+            early.backend,
+            SliceBackend::ExternalSection { .. } | SliceBackend::KahaleSection { .. }
+        ) {
+            // These constructors only accept f64 sections.
+            return Ok(T::from_f64(spread));
+        }
+        // A smooth stationary point moves only the second derivative.
+        // A quoted kink also contributes its motion to the first.
+        let location = if let Some((lo, hi)) = bracket {
+            let root = if T::needs_second_order() {
+                early.calendar_trough(late, lo, hi, |v| v)
+            } else {
+                None
+            };
+            Moneyness::Log(root.unwrap_or_else(|| T::from_f64(probe.y)))
+        } else {
+            probe.for_pair(slices, j).point(slices, |x| x)
+        };
+        let w_curr = early.mark(location, true, |v| v)?;
+        let w_next = late.mark(location, true, |v| v)?;
+        finite(w_next.spread(w_curr))
     }
 
     #[inline]
@@ -771,6 +1419,9 @@ impl<T: Real> PiecewiseBlackVarianceSurface<T> {
         &self.slices
     }
 
+    /// Smallest adjacent-tenor spread on the construction probes, including
+    /// cubic troughs between them. With extrapolation disabled only the common
+    /// moneyness range is tested. A single tenor returns its ATM variance.
     #[inline]
     pub fn min_calendar_variance_spread(&self) -> T {
         self.min_calendar_spread
@@ -781,12 +1432,23 @@ impl<T: Real> PiecewiseBlackVarianceSurface<T> {
         TapeScope::rollback_on_err(|| self.forward(t))
     }
 
-    fn forward(&self, t: T) -> Result<T, PiecewiseSurfaceError> {
+    fn validate_time(&self, t: T) -> Result<(), PiecewiseSurfaceError> {
         if !t.all_lanes_finite() || t.val() < 0. {
             return Err(PiecewiseSurfaceError::InvalidInput(
                 "query time must be finite and non-negative",
             ));
         }
+        let last = self.max_time().val();
+        if !self.config.allow_extrapolation && t.val() - last > 64. * f64::EPSILON * last {
+            return Err(PiecewiseSurfaceError::InvalidInput(
+                "query time exceeds max_time with extrapolation disabled",
+            ));
+        }
+        Ok(())
+    }
+
+    fn forward(&self, t: T) -> Result<T, PiecewiseSurfaceError> {
+        self.validate_time(t)?;
         if t.val() == 0. && !t.has_nonzero_derivative_lanes() {
             return Ok(self.spot_forward);
         }
@@ -807,21 +1469,23 @@ impl<T: Real> PiecewiseBlackVarianceSurface<T> {
                 self.times[j],
             )
         };
-        let ratio = hi / lo;
-        if ratio.val() == 1. && !ratio.has_nonzero_derivative_lanes() {
+        let carry = log_ratio(hi, lo);
+        if carry.val() == 0. && !carry.has_nonzero_derivative_lanes() {
             return Ok(hi);
         }
-        let alpha = (t - t0) / (t1 - t0);
-        let change = alpha
-            * if ratio.val().is_normal() {
-                ratio.ln()
-            } else {
-                hi.ln() - lo.ln()
-            };
-        let value = if change.val().abs() < 700. {
-            lo * change.exp()
+        // Anchor an exact pillar query at its quoted forward. A one-ulp
+        // log/exp round trip changes the ATM branch at zero volatility.
+        let (base, origin) = if t.val() == t1.val() {
+            (hi, t1)
         } else {
-            (lo.ln() + change).exp()
+            (lo, t0)
+        };
+        let alpha = (t - origin) / (t1 - t0);
+        let change = alpha * carry;
+        let value = if change.val().abs() < 700. {
+            base * change.exp()
+        } else {
+            (base.ln() + change).exp()
         };
         if !value.all_lanes_finite() || value.val() <= 0. {
             return Err(PiecewiseSurfaceError::InvalidInput(
@@ -833,56 +1497,96 @@ impl<T: Real> PiecewiseBlackVarianceSurface<T> {
 
     /// Total Black variance at fixed log-moneyness `y = ln(K / F(t))`.
     pub fn total_variance_at_log_moneyness(&self, t: T, y: T) -> Result<T, PiecewiseSurfaceError> {
-        TapeScope::rollback_on_err(|| self.variance(t, y, false))
+        TapeScope::rollback_on_err(|| self.variance(t, Moneyness::Log(y), false))
     }
 
     // Before the first tenor and beyond the last, annualized volatility is flat.
-    fn variance(&self, t: T, y: T, slope: bool) -> Result<T, PiecewiseSurfaceError> {
-        if !t.all_lanes_finite() || !y.all_lanes_finite() || t.val() < 0. {
-            return Err(PiecewiseSurfaceError::InvalidInput(
-                "time t >= 0 and log-moneyness y must be finite",
-            ));
+    fn variance(&self, t: T, y: Moneyness<T>, slope: bool) -> Result<T, PiecewiseSurfaceError> {
+        self.validate_time(t)?;
+        if let Moneyness::Log(y) = y {
+            finite(y)?;
         }
         if !slope && t.val() == 0. && !t.has_nonzero_derivative_lanes() {
             return Ok(T::zero());
         }
         let last = self.times.len() - 1;
-        if !self.config.allow_extrapolation && t.val() > self.times[last].val() + 1e-12 {
-            return Err(PiecewiseSurfaceError::InvalidInput(
-                "query time exceeds max_time with extrapolation disabled",
-            ));
-        }
-        let at = |i: usize| self.slices[i].interpolate(y, self.config.allow_extrapolation, |x| x);
+        let at = |i: usize| self.slices[i].mark(y, self.config.allow_extrapolation, |x| x);
         if t.val() <= self.times[0].val() || t.val() >= self.times[last].val() {
             let i = if t.val() <= self.times[0].val() {
                 0
             } else {
                 last
             };
-            let annual = at(i)? / self.times[i];
-            return finite(if slope { annual } else { annual * t });
+            let w = at(i)?.value;
+            // A rounded-away pillar variance can still imply a nonzero
+            // annual slope and a representable longer-dated variance.
+            if w.val() < f64::MIN_POSITIVE
+                && (slope || t.val() != self.times[i].val())
+                && let Some(v) =
+                    self.slices[i].original_vol(y, self.config.allow_extrapolation, |x| x)?
+            {
+                return finite(total_variance(v, if slope { T::one() } else { t }));
+            }
+            return finite(if slope {
+                w / self.times[i]
+            } else {
+                mul_ratio(w, t, self.times[i])
+            });
         }
         let hi = self.times.partition_point(|u| u.val() <= t.val());
         let lo = hi - 1;
-        let w = at(lo)?;
+        let a = at(lo)?;
+        let w = a.value;
         let delta = t - self.times[lo];
         if !slope && delta.val() == 0. && !delta.has_nonzero_derivative_lanes() {
             return Ok(w);
         }
-        let dw = at(hi)? - w;
+        let b = at(hi)?;
+        let next = b.value;
         let dt = self.times[hi] - self.times[lo];
-        finite(if slope {
-            dw / dt
+        let close = if slope || dt.val() < self.times[hi].val() * 1e-5 {
+            // A slope sensitivity may overflow even when its contribution
+            // over the interpolation interval is representable.
+            b.annual_slope(a, dt).filter(Real::all_lanes_finite)
         } else {
-            w + dw * (delta / dt)
-        })
+            None
+        };
+        if !slope {
+            let (anchor, offset) = if delta.val() <= self.times[hi].val() - t.val() {
+                (w, delta)
+            } else {
+                (next, t - self.times[hi])
+            };
+            let increment =
+                close.map_or_else(|| mul_ratio(b.spread(a), offset, dt), |s| s * offset);
+            return finite(anchor + increment);
+        }
+        if let Some(s) = close {
+            return Ok(s);
+        }
+        if w.val().min(next.val()) < f64::MIN_POSITIVE
+            && let Some(v0) =
+                self.slices[lo].original_vol(y, self.config.allow_extrapolation, |x| x)?
+            && let Some(v1) =
+                self.slices[hi].original_vol(y, self.config.allow_extrapolation, |x| x)?
+        {
+            // Keep each product on the slope scale until after subtraction.
+            // Retain the risk of the interval length in the final ratio.
+            let inv = ScaledJetCoeff::from_f64(1.) / dt.val();
+            let scaled = T::sum_products(&[
+                (inv, [v1, v1, self.times[hi]]),
+                (-inv, [v0, v0, self.times[lo]]),
+            ]);
+            return finite(mul_ratio(scaled, T::from_f64(dt.val()), dt));
+        }
+        finite(b.spread(a) / dt)
     }
 
     fn at_strike<R>(
         &self,
         t: T,
         strike: T,
-        evaluate: impl FnOnce(T, T) -> Result<R, PiecewiseSurfaceError>,
+        evaluate: impl FnOnce(T, Moneyness<T>) -> Result<R, PiecewiseSurfaceError>,
     ) -> Result<R, PiecewiseSurfaceError> {
         TapeScope::rollback_on_err(|| {
             if !strike.all_lanes_finite() || strike.val() <= 0. {
@@ -891,17 +1595,50 @@ impl<T: Real> PiecewiseBlackVarianceSurface<T> {
                 ));
             }
             let f = self.forward(t)?;
-            evaluate(f, (strike / f).ln())
+            evaluate(f, Moneyness::Ratio(strike, f))
         })
     }
 
-    fn volatility(&self, t: T, y: T) -> Result<T, PiecewiseSurfaceError> {
-        let annual = if t.val() < self.times[0].val() {
-            self.variance(t, y, true)?
+    fn volatility(&self, t: T, y: Moneyness<T>) -> Result<T, PiecewiseSurfaceError> {
+        // Annualize the boundary pillar directly on flat extensions. The
+        // extrapolated total variance need not itself fit in a float.
+        let expiry = if t.val() < self.times[0].val() {
+            self.times[0]
+        } else if t.val() > self.max_time().val() {
+            self.max_time()
         } else {
-            self.variance(t, y, false)? / t
+            t
         };
-        finite(annual.sqrt())
+        let total = self.variance(expiry, y, false)?;
+        if preserve_quote(total.val(), expiry.val()) {
+            // At a quoted tenor (or its flat-volatility extension), the
+            // original nonnegative quote identifies the one-sided vega.
+            let last = self.times.len() - 1;
+            let i = self.times.partition_point(|u| u.val() < t.val()).min(last);
+            if (i == 0 || t.val() == self.times[i].val() || t.val() >= self.times[last].val())
+                && let Some(vol) =
+                    self.slices[i].original_vol(y, self.config.allow_extrapolation, |x| x)?
+            {
+                return finite(vol);
+            }
+            if i > 0
+                && t.val() < self.times[i].val()
+                && let Some(v0) =
+                    self.slices[i - 1].original_vol(y, self.config.allow_extrapolation, |x| x)?
+                && let Some(v1) =
+                    self.slices[i].original_vol(y, self.config.allow_extrapolation, |x| x)?
+                && v0.val().max(v1.val()) > 0.
+            {
+                return finite(crate::surface::variance_blend(
+                    t,
+                    self.times[i - 1],
+                    self.times[i],
+                    v0,
+                    v1,
+                ));
+            }
+        }
+        finite(sqrt_ratio(total, expiry))
     }
 
     /// Total Black variance at `strike > 0`.
@@ -925,6 +1662,7 @@ impl<T: Real> PiecewiseBlackVarianceSurface<T> {
             .ok_or(PiecewiseSurfaceError::InvalidInput(
                 "surface was constructed without a reference_date",
             ))?;
+        date.validate()?;
         let t = reference.year_fraction_act365f(date);
         if t < 0. {
             return Err(PiecewiseSurfaceError::InvalidInput(
@@ -986,6 +1724,106 @@ impl<T: Real> PiecewiseBlackVarianceSurface<T> {
     }
 }
 
+impl PiecewiseSmileSlice<f64> {
+    // w, w_y, w_yy on the pillar's own clock. Annual quotes can survive
+    // even when a short tenor's variance has rounded to zero.
+    fn dupire_jet(
+        &self,
+        t: f64,
+        k: f64,
+        f: f64,
+        y: f64,
+        allow: bool,
+    ) -> Result<[ScaledJetCoeff; 3], PiecewiseSurfaceError> {
+        let wide = ScaledJetCoeff::from_f64;
+        let SliceBackend::ExternalSection { section } = &self.backend else {
+            let point = self.jet_point(k, f, y);
+            let mark = self.mark(point, allow, Dual2::from_value)?;
+            let jet = mark.value;
+            if jet.val < f64::MIN_POSITIVE
+                && let Some(v) = self.original_vol(point, allow, Dual2::from_value)?
+            {
+                let [v, p, q] = [v.val, v.d1[0], v.d2[0][0]].map(wide);
+                return Ok([v * v, v * p * 2., (p * p + v * q) * 2.].map(|x| x * self.expiry));
+            }
+            let w =
+                (wide(mark.quote.val) * mark.quote.val + wide(mark.offset.val)) * mark.clock.val;
+            return Ok([w, wide(jet.d1[0]), wide(jet.d2[0][0])]);
+        };
+
+        // A centered stencil, with second-order one-sided differences at
+        // finite boundaries. No query may escape a non-extrapolating smile.
+        let at = |point: Moneyness<f64>| {
+            let strike = point.strike(self.forward);
+            if !allow {
+                self.check_strike(strike)?;
+            }
+            section_vol(section.as_ref(), finite(strike)?, allow)
+        };
+        let v = at(Moneyness::Ratio(k, f))?;
+        let shifted = |dy| at(Moneyness::Log(y + dy));
+        let h = 1e-4;
+        let edge = if allow {
+            None
+        } else {
+            let (lo, hi) = self.log_bounds();
+            let (left, right) = (y - lo, hi - y);
+            (left.min(right) < h).then(|| {
+                let step = h.min(left.max(right).max(0.) / 3.);
+                if left > right { -step } else { step }
+            })
+        };
+        let step = edge.unwrap_or(h);
+        if y + step == y {
+            return Err(PiecewiseSurfaceError::InvalidLocalVariance { t, strike: k });
+        }
+        let a = shifted(step)?;
+        let (b, c) = if edge.is_some() {
+            (shifted(2. * step)?, shifted(3. * step)?)
+        } else {
+            (shifted(-step)?, 0.)
+        };
+        // Difference the squares before applying their common expiry.
+        let peak = v.max(a).max(b).max(c);
+        let scale = if peak == 0. || (1e-80..=1e80).contains(&peak) {
+            1.
+        } else {
+            peak
+        };
+        let change = |x: f64| ((x - v) / scale) * (x / scale + v / scale);
+        let (a, b) = (change(a), change(b));
+        let (p, q) = if edge.is_some() {
+            (4. * a - b, 4. * b - 5. * a - change(c))
+        } else {
+            (a - b, a + b)
+        };
+        let jet = [(v / scale).powi(2), p / (2. * step), q / (step * step)];
+        if scale == 1. && (1e-60..=1e60).contains(&section.expiry()) {
+            return Ok([
+                wide(v) * v * section.expiry(),
+                wide(jet[1] * section.expiry()),
+                wide(jet[2] * section.expiry()),
+            ]);
+        }
+        let factor = wide(scale) * scale * section.expiry();
+        Ok(jet.map(|z| factor * z))
+    }
+}
+
+// One interpolation for the variance and both strike derivatives.
+// The origin has zero total variance for the flat-volatility extensions.
+fn calendar_jet<X>(a: [X; 3], b: [X; 3], l: f64, r: f64, t: f64) -> (X, [X; 3])
+where
+    X: Copy
+        + std::ops::Add<Output = X>
+        + std::ops::Sub<Output = X>
+        + std::ops::Mul<f64, Output = X>
+        + std::ops::Div<f64, Output = X>,
+{
+    let jet = std::array::from_fn(|i| (a[i] * (r - t) + b[i] * (t - l)) / (r - l));
+    ((b[0] - a[0]) / (r - l), jet)
+}
+
 impl PiecewiseBlackVarianceSurface<f64> {
     fn validate_shift(shift: f64) -> Result<(), PiecewiseSurfaceError> {
         if shift != 0. {
@@ -997,7 +1835,8 @@ impl PiecewiseBlackVarianceSurface<f64> {
     }
 
     /// Maps each unshifted [`SmileSectionSlice`] to a surface time, preserving
-    /// total variance on the section's own expiry clock.
+    /// total variance on the section's own expiry clock. Without extrapolation
+    /// the calendar diagnostic requires overlapping forward-moneyness ranges.
     pub fn from_smile_sections(
         spot_forward: f64,
         times: &[f64],
@@ -1063,7 +1902,7 @@ impl PiecewiseBlackVarianceSurface<f64> {
         sections: Vec<Arc<dyn SmileSectionSlice>>,
         config: PiecewiseSurfaceConfig,
     ) -> Result<Self, PiecewiseSurfaceError> {
-        let times = expiry_times(reference_date, dates);
+        let times = expiry_times(reference_date, dates)?;
         let mut surf = Self::from_smile_sections(spot_forward, &times, sections, config)?;
         surf.reference_date = Some(reference_date);
         surf.dates = dates.to_vec();
@@ -1113,7 +1952,7 @@ impl PiecewiseBlackVarianceSurface<f64> {
             })?;
             for &k in &strikes_per_tenor[j] {
                 if k > 0.0 && forwards[j] > 0.0 {
-                    y_probe.push((k / forwards[j]).ln());
+                    y_probe.push(CalendarProbe::fixed(log_ratio(k, forwards[j])));
                 }
             }
             slices.push(PiecewiseSmileSlice {
@@ -1133,68 +1972,73 @@ impl PiecewiseBlackVarianceSurface<f64> {
         Self::assemble(spot_forward, slices, y_probe, cfg)
     }
 
-    /// Evaluates Dupire local volatility $\sigma_{\text{loc}}(T, K)$ using exact `Dual2` derivatives wrt $y = \ln(K / F(T))$.
+    /// Evaluates Dupire local volatility at fixed forward log-moneyness.
+    /// External scalar smiles use finite differences within their allowed domain.
     pub fn dupire_local_vol(&self, t: f64, strike: f64) -> Result<f64, PiecewiseSurfaceError> {
         if !t.is_finite() || t <= 0.0 || !strike.is_finite() || strike <= 0.0 {
             return Err(PiecewiseSurfaceError::InvalidInput(
                 "dupire_local_vol requires finite t > 0 and strike > 0",
             ));
         }
-        let (dw_dt, y_val) =
-            self.at_strike(t, strike, |_, y| Ok((self.variance(t, y, true)?, y)))?;
-        if dw_dt <= 0.0 {
-            return Ok(0.0);
-        }
-        let eval_slice_jet = |idx: usize| -> Result<Dual2<1>, PiecewiseSurfaceError> {
-            let s = &self.slices[idx];
-            if matches!(s.backend, SliceBackend::ExternalSection { .. }) {
-                // External sections only expose scalar volatility.
-                let h = 1e-4;
-                let w = s.variance_at_log_moneyness(y_val, true)?;
-                let up = s.variance_at_log_moneyness(y_val + h, true)?;
-                let down = s.variance_at_log_moneyness(y_val - h, true)?;
-                return Ok(Dual2 {
-                    val: w,
-                    d1: [(up - down) / (2. * h)],
-                    d2: [[(up - 2. * w + down) / (h * h)]],
-                });
-            }
-            s.interpolate(Dual2::variable(y_val, 0), true, Dual2::from_value)
+        let forward = self.forward(t)?;
+        let y = log_ratio(strike, forward);
+        let at = |i: usize| {
+            self.slices[i].dupire_jet(t, strike, forward, y, self.config.allow_extrapolation)
         };
-
-        let m = self.slices.len();
-        let w_jet = if t <= self.times[0] {
-            eval_slice_jet(0)? * (t / self.times[0])
-        } else if t >= self.times[m - 1] {
-            eval_slice_jet(m - 1)? * (t / self.times[m - 1])
+        let last = self.times.len() - 1;
+        let (a, b, l, r) = if t <= self.times[0] || t >= self.times[last] {
+            let i = if t <= self.times[0] { 0 } else { last };
+            ([ScaledJetCoeff::ZERO; 3], at(i)?, 0., self.times[i])
         } else {
-            let lo = self
-                .times
-                .partition_point(|&ti| ti <= t)
-                .saturating_sub(1)
-                .min(m - 2);
-            let hi = lo + 1;
-            let alpha = (t - self.times[lo]) / (self.times[hi] - self.times[lo]);
-            eval_slice_jet(lo)? * (1.0 - alpha) + eval_slice_jet(hi)? * alpha
+            let hi = self.times.partition_point(|&ti| ti <= t);
+            (at(hi - 1)?, at(hi)?, self.times[hi - 1], self.times[hi])
         };
-
-        let w = w_jet.val;
-        let wp = w_jet.d1[0];
-        let wpp = w_jet.d2[0][0];
-        let relative = wp / w;
-        let level = 1. - y_val * relative * 0.5;
-        let denom = level * level - wp * (relative + wp * 0.25) * 0.25 + 0.5 * wpp;
-        if !denom.is_finite() || denom <= 0.0 {
+        if (1e-40..=1e40).contains(&t)
+            && (1e-40..=1e40).contains(&r)
+            && a.iter().chain(&b).all(|x| (-128..=128).contains(&x.exp2))
+            && !close_variances(a[0].to_f64(), b[0].to_f64())
+        {
+            let (dw, [w, p, q]) = calendar_jet(
+                a.map(ScaledJetCoeff::to_f64),
+                b.map(ScaledJetCoeff::to_f64),
+                l,
+                r,
+                t,
+            );
+            if dw > 0. && w > 0. {
+                let g = crate::surface::durrleman_terms(y, w, p, q).1;
+                let local_var = dw / g;
+                if local_var > 0. && local_var.is_normal() {
+                    return Ok(local_var.sqrt());
+                }
+            }
+        }
+        let (dw, [w, p, q]) = calendar_jet(a, b, l, r, t);
+        if dw.hi <= 0. {
+            if (b[0] - a[0]).to_f64() < -self.config.arbitrage_tolerance {
+                return Err(PiecewiseSurfaceError::InvalidLocalVariance { t, strike });
+            }
+            return Ok(0.);
+        }
+        let g = crate::surface::durrleman_jets([ScaledJetCoeff::from_f64(y), w, p, q])[1].0;
+        if !g.hi.is_finite() || g.hi <= 0. {
             return Err(PiecewiseSurfaceError::InvalidLocalVariance { t, strike });
         }
-        finite((dw_dt / denom).sqrt())
+        finite(scaled_sqrt(dw / g).to_f64())
     }
 }
 
-fn expiry_times<T: Real>(reference: SurfaceDate, dates: &[SurfaceDate]) -> Vec<T> {
+fn expiry_times<T: Real>(
+    reference: SurfaceDate,
+    dates: &[SurfaceDate],
+) -> Result<Vec<T>, PiecewiseSurfaceError> {
+    reference.validate()?;
     dates
         .iter()
-        .map(|&d| T::from_f64(reference.year_fraction_act365f(d)))
+        .map(|&d| {
+            d.validate()?;
+            Ok(T::from_f64(reference.year_fraction_act365f(d)))
+        })
         .collect()
 }
 

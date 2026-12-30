@@ -30,6 +30,47 @@ mod cochrane_zero_yield_regressions {
     }
 
     #[test]
+    fn price_level_and_duration_do_not_depend_on_the_unit_of_account() {
+        for scale in [1.0, 1e-200] {
+            let mut s = spec(vec![0.02], vec![scale], 0.);
+            s.nominal_debt_face_values = vec![50. * scale];
+            s.nominal_zero_yields = vec![-0.03];
+            let got = evaluate_cochrane_ftpl_and_maturity_inflation_smoothing(&s);
+            // Real surplus is a level perpetuity worth 50, debt is a one-year zero.
+            assert!(
+                (got.equilibrium_price_level_p0 - 0.03_f64.exp()).abs() < 1e-15,
+                "{got:?}"
+            );
+            assert_eq!(got.debt_portfolio_duration_years, 1.);
+        }
+    }
+
+    #[test]
+    fn small_fiscal_shocks_preserve_long_and_short_responses_and_risk() {
+        type J = Dual2<1>;
+        for (shock, rise, absorbed) in [(-2e-18, 1e-18, 0.5), (-0.1, 1e-19, 1e-18)] {
+            let mut s = spec(vec![J::from_value(0.02)], vec![J::one()], J::zero());
+            s.fiscal_surplus_shock_fraction = J::from_value(shock);
+            s.expected_future_inflation_rise = J::variable(rise, 0);
+            let got = evaluate_cochrane_ftpl_and_maturity_inflation_smoothing(&s);
+            let short = got.short_debt_immediate_inflation_jump;
+            let long = got.long_debt_smoothed_inflation_jump;
+            let ratio = got.maturity_structure_shock_absorption_ratio;
+            assert!(
+                (short.val / (-shock) * (1. + shock) - 1.).abs() < 1e-15,
+                "{short:?}"
+            );
+            assert!(
+                (long.val / (-rise - shock) * (1. + shock) - 1.).abs() < 1e-15,
+                "{long:?}"
+            );
+            assert!((ratio.val / absorbed - 1.).abs() < 1e-15, "{ratio:?}");
+            assert!((ratio.d1[0] * shock + 1.).abs() < 1e-15);
+            assert!((ratio.d2[0][0] * shock - 1.).abs() < 1e-15);
+        }
+    }
+
+    #[test]
     fn nonflat_zero_yield_pv_and_analytic_pillar_derivatives() {
         let r0: f64 = 0.01;
         let r1: f64 = 0.02;
@@ -463,6 +504,20 @@ fn jy_cap_floor_limits_preserve_cash_and_spread_risk() {
             assert!((collar.d[0] - 100.).abs() < 1e-12);
         }
     }
+    // At a fixed zero net strike the cap scales linearly with gearing.
+    // With unit gross forward its right slope is 2 Phi(sigma / 2) - 1.
+    params.sigma_cpi = d(0.2);
+    let at_zero = YoYInflationCapFloor {
+        notional: d(1.),
+        maturity_years: 1,
+        cap_rate: Some(d(0.)),
+        floor_rate: None,
+        gearing: Dual::variable(0., 0),
+        spread: d(0.),
+        cap_floor_type: YoYInflationCapFloorType::Cap,
+    };
+    let pv = price_yoy_capfloor_jarrow_yildirim(&at_zero, &discount, &inflation, &params).0;
+    assert!((pv.d[0] - 0.07965567455405796).abs() < 2e-15);
 }
 
 #[test]
@@ -1010,4 +1065,190 @@ fn yoy_black_zero_deflation_floor_is_continuous_and_exact() {
     );
     assert_eq!(ad_floor.val, 0.0);
     assert_eq!(ad_floor.d[0], 0.0);
+}
+
+#[test]
+fn legacy_zero_pillars_are_direct_even_for_tiny_quotes_and_long_tenors() {
+    use ql_ad::Dual2;
+    type D = Dual2<3>;
+    let today = Date::EPOCH;
+    let discount = FlatForwardCurve::new(today, D::variable(-0.002, 2));
+    let quotes = [(1., D::variable(-1e-18, 0)), (1000., D::variable(0.01, 1))];
+    let curve =
+        ZeroInflationCurve::bootstrap_with_seasonality(today, 100., &discount, &quotes, None)
+            .unwrap();
+    // With no seasonality, each zero-swap quote is itself the annualized node.
+    for (node, (_, quote)) in curve.zero_rates.iter().zip(quotes) {
+        assert_eq!(
+            (node.val, node.d1, node.d2),
+            (quote.val, quote.d1, quote.d2)
+        );
+    }
+}
+
+#[test]
+fn small_inflation_cash_is_preserved_in_swaps_caps_and_compounded_lpi() {
+    let today = Date::EPOCH;
+    let d = FlatForwardCurve::new(today, 0.);
+    let jy = JarrowYildirimParams {
+        a_nom: 0.1,
+        a_real: 0.2,
+        sigma_nom: 0.,
+        sigma_real: 0.,
+        sigma_cpi: 0.,
+        rho_nom_real: 0.,
+        rho_nom_cpi: 0.,
+        rho_real_cpi: 0.,
+    };
+    for base in [1e-20, 100., 1e200] {
+        for rate in [-1e-18, 1e-18, 0.02] {
+            let curve = ZeroInflationCurve::new(today, base, vec![1.], vec![rate], None);
+            let n = 1e18;
+            let zc = ZeroCouponInflationSwap {
+                notional: n,
+                fixed_rate: 0.,
+                maturity_years: 1.,
+                target_month: None,
+                pay_fixed: true,
+            };
+            let yoy = YearOnYearInflationSwap {
+                notional: n,
+                fixed_rate: 0.,
+                maturity_years: 1,
+                pay_fixed: true,
+            };
+            let options = [true, false].map(|is_cap| {
+                price_zciis_capfloor_jarrow_yildirim(
+                    &ZciisCapFloorSpec {
+                        notional: n,
+                        maturity_years: 1.,
+                        strike_annual_rate: 0.,
+                        target_month: None,
+                        is_cap,
+                    },
+                    &d,
+                    &curve,
+                    &jy,
+                )
+            });
+            for pv in [
+                zc.npv(&d, &curve),
+                yoy.npv(&d, &curve),
+                options[0].npv - options[1].npv,
+            ] {
+                assert!((pv / (n * rate) - 1.).abs() < 1e-13, "{pv} vs {}", n * rate);
+            }
+            for fair in [
+                zc.fair_rate(&curve),
+                options[0].implied_annual_inflation_forward,
+            ] {
+                assert!((fair / rate - 1.).abs() < 1e-13);
+            }
+            for compound in [true, false] {
+                let (pv, fair) = lpi_inflation_swap_npv(
+                    &LpiInflationSwapSpec {
+                        notional: n,
+                        fixed_rate: 0.,
+                        floor_rate: -0.05,
+                        cap_rate: 0.05,
+                        maturity_years: 1,
+                        pay_fixed: true,
+                        is_compounded_zero_coupon: compound,
+                    },
+                    &d,
+                    &curve,
+                    0.,
+                    YoYOptionletModel::Bachelier,
+                );
+                assert!((pv / (n * rate) - 1.).abs() < 1e-13 && (fair / rate - 1.).abs() < 1e-13);
+            }
+        }
+    }
+}
+
+#[test]
+fn yoy_positive_gearing_limit_retains_value_and_right_risk() {
+    let c = Dual::<1>::from_value;
+    let d = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let curve = ZeroInflationCurve::new(Date::EPOCH, 100., vec![1.], vec![c(0.02)], None);
+    for (gearing, spread, sigma) in [
+        (0., 0., 0.),
+        (1e-18, 0., 0.),
+        (0.5, 0., 0.),
+        (1e-315, 0.02, 0.2),
+    ] {
+        for model in [
+            YoYOptionletModel::Black,
+            YoYOptionletModel::UnitDisplacedBlack,
+            YoYOptionletModel::Bachelier,
+        ] {
+            let option = YoYInflationCapFloor {
+                notional: c(1e18),
+                maturity_years: 1,
+                cap_rate: Some(c(0.)),
+                floor_rate: None,
+                gearing: Dual::variable(gearing, 0),
+                spread: c(spread),
+                cap_floor_type: YoYInflationCapFloorType::Cap,
+            };
+            let pv = price_yoy_inflation_capfloor(&option, &d, &curve, c(sigma), model);
+            assert!((pv.d[0] / 2e16 - 1.).abs() < 1e-13);
+            if gearing > 0. {
+                assert!((pv.val / (2e16 * gearing + 1e18 * spread) - 1.).abs() < 1e-13);
+            }
+        }
+    }
+}
+
+#[test]
+fn lpi_market_model_has_no_artificial_floorlet_at_zero_volatility() {
+    let c = Dual::<1>::from_value;
+    for vol in [0., 1e-13] {
+        let v =
+            price_brigo_mercurio_yoy_and_lpi_market_model(&BrigoMercurioInflationMarketModelSpec {
+                notional: c(100.),
+                base_cpi: c(100.),
+                payment_times: vec![c(1.)],
+                forward_cpis: vec![c(100.)],
+                nominal_forward_rates: vec![c(0.)],
+                nominal_discount_factors: vec![c(1.)],
+                forward_cpi_vols: vec![Dual::variable(vol, 0)],
+                nominal_forward_vols: vec![c(0.)],
+                inter_maturity_cpi_corr: c(0.5),
+                nominal_cpi_corr: c(0.),
+                lpi_floor: c(0.),
+                lpi_cap: c(0.05),
+                fixed_swap_rate: c(0.),
+            });
+        let unit = v.fimm_lpi_expected_rates[0];
+        let right = 1. / std::f64::consts::TAU.sqrt();
+        assert_eq!(v.yoy_effective_total_vols[0].val, vol);
+        assert!((unit.val - right * vol).abs() <= 1e-14 * vol);
+        assert!((unit.d[0] - right).abs() < 2e-14);
+    }
+}
+
+#[test]
+fn brigo_zero_width_clamp_and_convexity_bps_remain_visible() {
+    let mut s = BrigoMercurioInflationMarketModelSpec {
+        notional: 1e18,
+        base_cpi: 100.,
+        payment_times: vec![1., 2.],
+        forward_cpis: vec![100., 102.],
+        nominal_forward_rates: vec![0.; 2],
+        nominal_discount_factors: vec![1.; 2],
+        forward_cpi_vols: vec![0.1, 0.2],
+        nominal_forward_vols: vec![0.; 2],
+        inter_maturity_cpi_corr: 0.,
+        nominal_cpi_corr: 0.,
+        lpi_floor: 1e-18,
+        lpi_cap: 1e-18,
+        fixed_swap_rate: 0.,
+    };
+    let v = price_brigo_mercurio_yoy_and_lpi_market_model(&s);
+    assert_eq!(v.fimm_lpi_expected_rates, [1e-18; 2]);
+    assert_eq!(v.fimm_convexity_adjusted_lpi_swap_npv, 2.);
+    s.forward_cpi_vols = vec![1e-9, 0.];
+    let bps = price_brigo_mercurio_yoy_and_lpi_market_model(&s).total_yoy_convexity_adjustment_bps;
+    assert!((bps / 1.02e-14 - 1.).abs() < 1e-14, "{bps}");
 }

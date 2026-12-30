@@ -5,15 +5,14 @@
 use super::{
     DiscountOps, LgdOps, MAX_MARKOV_MC_EVENTS_PER_PATH, MAX_MARKOV_MC_PATHS, MResult,
     MarkovDiscountCurve, MarkovLossSmileError, MarkovLossSmileModel, MarkovLossSolverConfig,
-    ModelOps, StepOperator, SweepScratch, build_model_time_grid, build_spatial_discretization,
-    build_time_grid, expect_state_vec, find_nearest_grid_knot, forward_macro_step,
-    resolve_coupon_periods, step_payment_time, tranche_layer_loss,
+    ModelOps, SpatialDiscretization, StepOperator, SweepScratch, build_model_time_grid,
+    build_spatial_discretization, build_time_grid, expect_state_vec, find_nearest_grid_knot,
+    forward_macro_step, resolve_coupon_periods, resolve_period_grid_indices, step_payment_time,
+    tranche_layer_loss,
 };
 use crate::ProtectionSide;
-use ql_ad::{Real, TapeScope, try_ift_lift_1d};
-use ql_math::brent_solve;
-
-const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
+use ql_math::sample_moments::{AntitheticStats, SampleError};
 
 // ============================================================================
 // 1. Spot & Forward-Starting Index CDS and CDO Tranche Pricers
@@ -84,6 +83,46 @@ pub struct MarkovCdoTrancheReport<T = f64> {
     pub expected_tranche_loss_at_maturity: T,
 }
 
+// Use the smaller of cumulative and still-attainable loss. At a late
+// forward start both cumulative values may already round to the same cap.
+fn earned<T: Real>([before, left]: [T; 2], [after, right]: [T; 2]) -> T {
+    if after.val() > left.val() {
+        left - right
+    } else {
+        after - before
+    }
+}
+
+fn remaining_losses<T: Real>(losses: &[T]) -> Vec<T> {
+    let cap = losses[losses.len() - 1];
+    losses.iter().map(|&x| cap - x).collect()
+}
+
+fn fee_pv<T: Real>(face: T, rate: T, units: T) -> T {
+    if (face.val() * rate.val()).is_normal() {
+        face * rate * units
+    } else {
+        T::sum_products(&[(ScaledJetCoeff::from_f64(1.), [face, rate, units])])
+    }
+}
+
+fn coupon_grid<T: Real>(
+    model: &MarkovLossSmileModel<T>,
+    spatial: &SpatialDiscretization<T>,
+    periods: &[(f64, f64, f64)],
+    cfg: &MarkovLossSolverConfig,
+) -> MResult<(Vec<f64>, usize, Vec<usize>)> {
+    let start = periods[0].0;
+    let maturity = periods[periods.len() - 1].1;
+    let mut knots = vec![start];
+    knots.extend(periods.iter().map(|p| p.1));
+    let grid = build_model_time_grid(model, spatial, maturity, &knots, cfg, false)?;
+    let first = find_nearest_grid_knot(&grid, start, "start time missing from PDE grid")?;
+    let payments =
+        resolve_period_grid_indices(&grid, periods, "payment time missing from PDE grid")?;
+    Ok((grid, first, payments))
+}
+
 /// Price a spot ($T_s = 0$) or forward-starting ($T_s > 0$) credit index CDS via the
 /// 2D forward Fokker–Planck PDE solver.
 pub fn price_markov_index_cds<T: Real>(
@@ -127,27 +166,22 @@ pub fn price_markov_index_cds<T: Real>(
             .map(|n| T::from_f64((n_pool - n) as f64 * inv_n))
             .collect();
 
-        let mut extra = vec![spec.start_time];
-        extra.extend_from_slice(&spec.payment_times);
-        let grid = build_model_time_grid(model, &spatial, maturity, &extra, cfg, false)?;
-        let start_idx = find_nearest_grid_knot(
-            &grid,
-            spec.start_time,
-            "index CDS start_time missing from PDE grid",
-        )?;
-        let mut cpn_indices = Vec::with_capacity(periods.len());
-        for &(_, pe, _) in &periods {
-            cpn_indices.push(find_nearest_grid_knot(
-                &grid,
-                pe,
-                "index CDS payment knot missing from PDE grid",
-            )?);
-        }
+        let (grid, start_idx, cpn_indices) = coupon_grid(model, &spatial, &periods, cfg)?;
 
         let mut p = spatial.init_state_vector(n_pool);
         let mut scratch = SweepScratch::new(p.len());
-        let mut prev_loss = expect_state_vec(&p, &cum_losses, 0, n_pool, m);
-        let mut prev_def = expect_state_vec(&p, &def_frac, 0, n_pool, m);
+        let attainable = remaining_losses(&cum_losses);
+        let expected = |p: &[T]| {
+            let [l, r, d, s] = expect_state_vec(
+                p,
+                [&cum_losses, &attainable, &def_frac, &surv_not],
+                0,
+                n_pool,
+                m,
+            );
+            ([l, r], [d, s])
+        };
+        let (mut prev_loss, mut prev_def) = expected(&p);
         let (mut u_prot, mut u_sched, mut u_aod, mut cpn_ptr) =
             (T::zero(), T::zero(), T::zero(), 0usize);
 
@@ -161,27 +195,25 @@ pub fn price_markov_index_cds<T: Real>(
                 n_pool,
                 0,
                 n_pool,
-                t_r - t_l,
+                (t_l, t_r),
                 cfg.integrator,
                 &mut p,
                 &mut scratch,
             )?;
-            let cur_loss = expect_state_vec(&p, &cum_losses, 0, n_pool, m);
-            let cur_def = expect_state_vec(&p, &def_frac, 0, n_pool, m);
+            let (cur_loss, cur_def) = expected(&p);
             if grid_idx > start_idx {
                 let t_pay = step_payment_time(t_l, t_r, cfg.protection_timing);
                 let df_pay = discount.discount_factor_inner(t_pay);
-                u_prot += df_pay * (cur_loss - prev_loss);
+                u_prot += df_pay * earned(prev_loss, cur_loss);
                 if spec.settles_accrual && cpn_ptr < periods.len() {
                     let (ps, pe, alpha) = periods[cpn_ptr];
-                    u_aod += df_pay * (cur_def - prev_def) * (alpha * (t_pay - ps) / (pe - ps));
+                    u_aod +=
+                        df_pay * earned(prev_def, cur_def) * (alpha * (t_pay - ps) / (pe - ps));
                 }
             }
             while cpn_ptr < periods.len() && cpn_indices[cpn_ptr] == grid_idx {
                 let (_, pe, alpha) = periods[cpn_ptr];
-                u_sched += discount.discount_factor_inner(pe)
-                    * expect_state_vec(&p, &surv_not, 0, n_pool, m)
-                    * alpha;
+                u_sched += discount.discount_factor_inner(pe) * cur_def[1] * alpha;
                 cpn_ptr += 1;
             }
             prev_loss = cur_loss;
@@ -195,8 +227,8 @@ pub fn price_markov_index_cds<T: Real>(
             ));
         }
         let prot_pv = spec.notional * u_prot;
-        let sched_pv = spec.notional * spec.running_spread * u_sched;
-        let aod_pv = spec.notional * spec.running_spread * u_aod;
+        let sched_pv = fee_pv(spec.notional, spec.running_spread, u_sched);
+        let aod_pv = fee_pv(spec.notional, spec.running_spread, u_aod);
         let ann_pv = spec.notional * u_ann;
         let net = prot_pv - (sched_pv + aod_pv);
         let npv = if spec.side == ProtectionSide::Buyer {
@@ -212,7 +244,7 @@ pub fn price_markov_index_cds<T: Real>(
             ann_pv,
             npv,
             fair_spread,
-            prev_loss,
+            prev_loss[0],
         ]
         .iter()
         .all(|v| v.all_lanes_finite())
@@ -228,7 +260,7 @@ pub fn price_markov_index_cds<T: Real>(
             risky_annuity: ann_pv,
             npv,
             fair_spread,
-            expected_loss_at_maturity: prev_loss,
+            expected_loss_at_maturity: prev_loss[0],
         })
     })
 }
@@ -280,22 +312,7 @@ pub fn price_markov_cdo_tranche<T: Real>(
         let m = spatial.x_grid.len();
         let width = spec.detachment - spec.attachment;
 
-        let mut extra = vec![spec.start_time];
-        extra.extend_from_slice(&spec.payment_times);
-        let grid = build_model_time_grid(model, &spatial, maturity, &extra, cfg, false)?;
-        let start_idx = find_nearest_grid_knot(
-            &grid,
-            spec.start_time,
-            "CDO tranche start_time missing from PDE grid",
-        )?;
-        let mut cpn_indices = Vec::with_capacity(periods.len());
-        for &(_, pe, _) in &periods {
-            cpn_indices.push(find_nearest_grid_knot(
-                &grid,
-                pe,
-                "CDO tranche payment knot missing from PDE grid",
-            )?);
-        }
+        let (grid, start_idx, cpn_indices) = coupon_grid(model, &spatial, &periods, cfg)?;
 
         let (u_prot, u_sched, u_aod, etl_earned) = if start_idx == 0
             || spec.forward_convention == ForwardTrancheConvention::SpotAttachmentForwardWindow
@@ -307,8 +324,10 @@ pub fn price_markov_cdo_tranche<T: Real>(
             let tr_out: Vec<T> = tr_loss.iter().map(|&tl| width - tl).collect();
             let mut p = spatial.init_state_vector(n_pool);
             let mut scratch = SweepScratch::new(p.len());
-            let mut prev_tl = expect_state_vec(&p, &tr_loss, 0, n_pool, m);
-            let mut tl_start = if start_idx == 0 { prev_tl } else { T::zero() };
+            let attainable = remaining_losses(&tr_loss);
+            let expected = |p: &[T]| expect_state_vec(p, [&tr_loss, &attainable], 0, n_pool, m);
+            let mut prev_tl = expected(&p);
+            let mut tl_start = prev_tl;
             let (mut up, mut us, mut ua, mut cpn_ptr) = (T::zero(), T::zero(), T::zero(), 0usize);
 
             for (step_idx, w) in grid.windows(2).enumerate() {
@@ -321,19 +340,19 @@ pub fn price_markov_cdo_tranche<T: Real>(
                     n_pool,
                     0,
                     n_pool,
-                    t_r - t_l,
+                    (t_l, t_r),
                     cfg.integrator,
                     &mut p,
                     &mut scratch,
                 )?;
-                let cur_tl = expect_state_vec(&p, &tr_loss, 0, n_pool, m);
+                let cur_tl = expected(&p);
                 if grid_idx == start_idx {
                     tl_start = cur_tl;
                 }
                 if grid_idx > start_idx {
                     let t_pay = step_payment_time(t_l, t_r, cfg.protection_timing);
                     let df_pay = discount.discount_factor_inner(t_pay);
-                    let d_tl = cur_tl - prev_tl;
+                    let d_tl = earned(prev_tl, cur_tl);
                     up += df_pay * d_tl;
                     if spec.settles_accrual && cpn_ptr < periods.len() {
                         let (ps, pe, alpha) = periods[cpn_ptr];
@@ -343,13 +362,13 @@ pub fn price_markov_cdo_tranche<T: Real>(
                 while cpn_ptr < periods.len() && cpn_indices[cpn_ptr] == grid_idx {
                     let (_, pe, alpha) = periods[cpn_ptr];
                     us += discount.discount_factor_inner(pe)
-                        * expect_state_vec(&p, &tr_out, 0, n_pool, m)
+                        * expect_state_vec(&p, [&tr_out], 0, n_pool, m)[0]
                         * alpha;
                     cpn_ptr += 1;
                 }
                 prev_tl = cur_tl;
             }
-            (up, us, ua, prev_tl - tl_start)
+            (up, us, ua, earned(tl_start, prev_tl))
         } else {
             // IncrementalLossReset: advance to T_s, pre-factor forward steps on [T_s, T_m] once,
             // and propagate conditional rows n_0..=N for each starting default count n_0.
@@ -365,7 +384,7 @@ pub fn price_markov_cdo_tranche<T: Real>(
                     n_pool,
                     0,
                     n_pool,
-                    t_r - t_l,
+                    (t_l, t_r),
                     cfg.integrator,
                     &mut p_ts,
                     &mut scratch,
@@ -395,6 +414,7 @@ pub fn price_markov_cdo_tranche<T: Real>(
             let mut p_cond = vec![T::zero(); (n_pool + 1) * m];
             let mut tr_loss = vec![T::zero(); n_pool + 1];
             let mut tr_out = vec![T::zero(); n_pool + 1];
+            let mut attainable = vec![T::zero(); n_pool + 1];
 
             for n0 in 0..=n_pool {
                 let row_slice = &p_ts[n0 * m..(n0 + 1) * m];
@@ -427,7 +447,10 @@ pub fn price_markov_cdo_tranche<T: Real>(
                 }
                 p_cond[n0 * m..(n0 + 1) * m].copy_from_slice(row_slice);
 
-                let (mut prev_tl, mut cpn_ptr) = (T::zero(), 0usize);
+                for n in n0..=n_pool {
+                    attainable[n] = tr_loss[n_pool] - tr_loss[n];
+                }
+                let (mut prev_tl, mut cpn_ptr) = ([T::zero(), row_mass * tr_loss[n_pool]], 0usize);
                 for (op_idx, op) in fwd_ops.iter().enumerate() {
                     let grid_idx = ts_idx + op_idx + 1;
                     op.apply_forward(
@@ -439,10 +462,10 @@ pub fn price_markov_cdo_tranche<T: Real>(
                         &mut p_cond,
                         &mut scratch,
                     );
-                    let cur_tl = expect_state_vec(&p_cond, &tr_loss, n0, n_pool, m);
+                    let cur_tl = expect_state_vec(&p_cond, [&tr_loss, &attainable], n0, n_pool, m);
                     let t_pay = step_payment_time(op.t_l, op.t_r, cfg.protection_timing);
                     let df_pay = discount.discount_factor_inner(t_pay);
-                    let d_tl = cur_tl - prev_tl;
+                    let d_tl = earned(prev_tl, cur_tl);
                     up += df_pay * d_tl;
                     if spec.settles_accrual && cpn_ptr < periods.len() {
                         let (ps, pe, alpha) = periods[cpn_ptr];
@@ -451,13 +474,13 @@ pub fn price_markov_cdo_tranche<T: Real>(
                     while cpn_ptr < periods.len() && cpn_indices[cpn_ptr] == grid_idx {
                         let (_, pe, alpha) = periods[cpn_ptr];
                         us += discount.discount_factor_inner(pe)
-                            * expect_state_vec(&p_cond, &tr_out, n0, n_pool, m)
+                            * expect_state_vec(&p_cond, [&tr_out], n0, n_pool, m)[0]
                             * alpha;
                         cpn_ptr += 1;
                     }
                     prev_tl = cur_tl;
                 }
-                etl_tot += prev_tl;
+                etl_tot += prev_tl[0];
             }
             (up, us, ua, etl_tot)
         };
@@ -474,10 +497,10 @@ pub fn price_markov_cdo_tranche<T: Real>(
             ));
         }
         let prot_pv = spec.notional * u_prot;
-        let sched_pv = spec.notional * spec.running_spread * u_sched;
-        let aod_pv = spec.notional * spec.running_spread * u_aod;
+        let sched_pv = fee_pv(spec.notional, spec.running_spread, u_sched);
+        let aod_pv = fee_pv(spec.notional, spec.running_spread, u_aod);
         let ann_pv = spec.notional * u_ann;
-        let upfront_pv = spec.notional * spec.upfront_fraction * upfront_base;
+        let upfront_pv = fee_pv(spec.notional, spec.upfront_fraction, upfront_base);
         let net = prot_pv - (sched_pv + aod_pv) - upfront_pv;
         let npv = if spec.side == ProtectionSide::Buyer {
             net
@@ -526,8 +549,10 @@ pub fn price_markov_cdo_tranche<T: Real>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkovMcMode {
     /// Exact continuous-time Gillespie simulation of the discrete-space CTMC $(N_t, J_t)$.
+    /// With one moving node the event clock integrates its deterministic intensity link.
     ExactCtmcGillespie,
-    /// Continuous-space exact OU stepping + Poisson default thinning + upward jump $\Delta X = \gamma_J$.
+    /// Exact OU transitions with midpoint intensities and jumps decayed to the step end.
+    /// The default-time approximation depends on the step size.
     ContinuousJumpDiffusion { time_steps_per_year: usize },
 }
 
@@ -618,81 +643,8 @@ impl SplitMix64 {
     }
 }
 
-#[inline]
-fn mean_and_se(sum: f64, sum2: f64, n: usize) -> (f64, f64) {
-    let nf = n as f64;
-    let mean = sum / nf;
-    let var = if n > 1 {
-        ((sum2 - nf * mean * mean) / (nf - 1.0)).max(0.0)
-    } else {
-        0.0
-    };
-    (mean, (var / nf).sqrt())
-}
-
-struct McAccum {
-    sum_n: f64,
-    sum2_n: f64,
-    sum_l: f64,
-    sum2_l: f64,
-    sum_x: f64,
-    sum2_x: f64,
-    spot_s: Vec<f64>,
-    spot_s2: Vec<f64>,
-    rst_s: Vec<f64>,
-    rst_s2: Vec<f64>,
-    win_s: Vec<f64>,
-    win_s2: Vec<f64>,
-}
-
-impl McAccum {
-    fn new(n_tr: usize) -> Self {
-        Self {
-            sum_n: 0.0,
-            sum2_n: 0.0,
-            sum_l: 0.0,
-            sum2_l: 0.0,
-            sum_x: 0.0,
-            sum2_x: 0.0,
-            spot_s: vec![0.0; n_tr],
-            spot_s2: vec![0.0; n_tr],
-            rst_s: vec![0.0; n_tr],
-            rst_s2: vec![0.0; n_tr],
-            win_s: vec![0.0; n_tr],
-            win_s2: vec![0.0; n_tr],
-        }
-    }
-
-    fn record(
-        &mut self,
-        n: usize,
-        lf: f64,
-        xf: f64,
-        l_ts: f64,
-        has_fwd: bool,
-        tranches: &[(f64, f64)],
-    ) {
-        let nf = n as f64;
-        self.sum_n += nf;
-        self.sum2_n += nf * nf;
-        self.sum_l += lf;
-        self.sum2_l += lf * lf;
-        self.sum_x += xf;
-        self.sum2_x += xf * xf;
-        for (i, &(a, d)) in tranches.iter().enumerate() {
-            let tl = tranche_layer_loss(lf, a, d);
-            self.spot_s[i] += tl;
-            self.spot_s2[i] += tl * tl;
-            if has_fwd {
-                let tr_rst = tranche_layer_loss(lf - l_ts, a, d);
-                let tr_win = tl - tranche_layer_loss(l_ts, a, d);
-                self.rst_s[i] += tr_rst;
-                self.rst_s2[i] += tr_rst * tr_rst;
-                self.win_s[i] += tr_win;
-                self.win_s2[i] += tr_win * tr_win;
-            }
-        }
-    }
+fn sample_error(error: SampleError) -> MarkovLossSmileError {
+    MarkovLossSmileError::NonFiniteResult(error.to_string())
 }
 
 /// Companion deterministic Monte Carlo verifier supporting exact continuous-time Gillespie
@@ -738,7 +690,58 @@ pub fn simulate_markov_loss_mc(
     let (_, cum_losses) = model.downturn_lgd.loss_schedule_inner(model.pool_size);
     let n_pool = model.pool_size;
     let has_fwd = cfg.forward_start_time.is_some();
-    let mut acc = McAccum::new(cfg.tranches.len());
+    let independent = || AntitheticStats::new(false);
+    let mut count = independent();
+    let mut loss = independent();
+    let mut factor = independent();
+    let stats = |n| {
+        std::iter::repeat_with(independent)
+            .take(n)
+            .collect::<Vec<_>>()
+    };
+    let n = cfg.tranches.len();
+    let n_fwd = if has_fwd { n } else { 0 };
+    let mut spot = stats(n);
+    let mut reset = stats(n_fwd);
+    let mut window = stats(n_fwd);
+    let mut record = |n: usize, x: f64, n_ts: usize| -> Result<(), SampleError> {
+        let lf = cum_losses[n];
+        let l_ts = cum_losses[n_ts];
+        count.push(n as f64)?;
+        loss.push(lf)?;
+        factor.push(x)?;
+        for (i, &(a, d)) in cfg.tranches.iter().enumerate() {
+            let tl = tranche_layer_loss(lf, a, d);
+            spot[i].push(tl)?;
+            if has_fwd {
+                reset[i].push(tranche_layer_loss(lf - l_ts, a, d))?;
+                window[i].push(tl - tranche_layer_loss(l_ts, a, d))?;
+            }
+        }
+        Ok(())
+    };
+
+    let frequency = match cfg.mode {
+        // Zero retains just the mandatory knots for exact event simulation.
+        MarkovMcMode::ExactCtmcGillespie => 0,
+        MarkovMcMode::ContinuousJumpDiffusion {
+            time_steps_per_year: 0,
+        } => {
+            return Err(MarkovLossSmileError::InvalidInput(
+                "time_steps_per_year must be >= 1".into(),
+            ));
+        }
+        MarkovMcMode::ContinuousJumpDiffusion {
+            time_steps_per_year,
+        } => time_steps_per_year,
+    };
+    let mut knots: Vec<_> = model.slices.iter().map(|s| s.maturity).collect();
+    knots.extend(cfg.forward_start_time);
+    let grid = build_time_grid(0., cfg.horizon, &knots, frequency, None, &[])?;
+    let ts_idx = cfg
+        .forward_start_time
+        .map(|ts| find_nearest_grid_knot(&grid, ts, "MC forward_start_time knot missing"))
+        .transpose()?;
 
     match cfg.mode {
         MarkovMcMode::ExactCtmcGillespie => {
@@ -749,49 +752,49 @@ pub fn simulate_markov_loss_mc(
                 model.reference_horizon(cfg.horizon),
                 &cfg.solver_cfg,
             )?;
-            let mut segs = vec![0.0_f64, cfg.horizon];
-            for sl in &model.slices {
-                if sl.maturity > 1e-13 && sl.maturity < cfg.horizon - 1e-13 {
-                    segs.push(sl.maturity);
-                }
-            }
-            if let Some(ts) = cfg.forward_start_time {
-                segs.push(ts);
-            }
-            segs.sort_by(f64::total_cmp);
-            segs.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
-            let ts_idx = cfg
-                .forward_start_time
-                .map(|ts| find_nearest_grid_knot(&segs, ts, "MC forward_start_time knot missing"))
-                .transpose()?;
-
+            let intervals = grid
+                .windows(2)
+                .map(|w| {
+                    let rates =
+                        &model.slices[model.slice_index_for_step(w[1])].rates_by_default_count;
+                    Ok((w[1] - w[0], rates, spatial.first_link(w[0], w[1])?))
+                })
+                .collect::<MResult<Vec<_>>>()?;
+            let terminal_x = spatial.nodes_at(cfg.horizon)?;
             let (j0, w0, j1, _) = spatial.init_weights;
             for path in 0..cfg.num_paths as u64 {
                 let mut rng = SplitMix64::for_path(cfg.seed, path);
                 let mut n = 0usize;
-                let mut j = if rng.next_u01() < w0 { j0 } else { j1 };
+                let mut j = if rng.next_u01() < w0 || w0 == 1. {
+                    j0
+                } else {
+                    j1
+                };
                 let (mut events, mut n_ts) = (0usize, 0usize);
 
-                for (step_idx, w) in segs.windows(2).enumerate() {
-                    let (mut t, t_end) = (w[0], w[1]);
-                    let rates =
-                        &model.slices[model.slice_index_for_step(t_end)].rates_by_default_count;
-                    while t < t_end {
+                for (step_idx, &(mut remaining, rates, psi0)) in intervals.iter().enumerate() {
+                    while remaining > 0. {
                         let (dr, ur) = (spatial.d_rate[j], spatial.u_rate[j]);
                         let lam = if n < n_pool {
-                            (n_pool - n) as f64 * rates[n] * spatial.psi[j]
+                            let psi = if j == 0 { psi0 } else { spatial.psi[j] };
+                            (n_pool - n) as f64 * rates[n] * psi
                         } else {
                             0.0
                         };
                         let r_tot = dr + ur + lam;
+                        if !r_tot.is_finite() {
+                            return Err(MarkovLossSmileError::NonFiniteResult(
+                                "CTMC event rate".into(),
+                            ));
+                        }
                         if r_tot <= 0.0 {
                             break;
                         }
                         let dt = -rng.next_u01().ln() / r_tot;
-                        if t + dt >= t_end {
+                        if dt >= remaining {
                             break;
                         }
-                        t += dt;
+                        remaining -= dt;
                         events += 1;
                         if events > cfg.max_events_per_path {
                             return Err(MarkovLossSmileError::PathEventCapExceeded(
@@ -799,78 +802,61 @@ pub fn simulate_markov_loss_mc(
                             ));
                         }
                         let pick = rng.next_u01() * r_tot;
-                        if pick < dr {
+                        // A rounded upper endpoint still selects a positive-rate event.
+                        if pick < dr || (ur == 0. && lam == 0.) {
                             j -= 1;
-                        } else if pick < dr + ur {
+                        } else if pick < dr + ur || lam == 0. {
                             j += 1;
                         } else {
                             n += 1;
                             let (k0, kw0, k1, _) = spatial.jump_rows[j];
-                            j = if rng.next_u01() < kw0 { k0 } else { k1 };
+                            j = if rng.next_u01() < kw0 || kw0 == 1. {
+                                k0
+                            } else {
+                                k1
+                            };
                         }
                     }
                     if ts_idx == Some(step_idx + 1) {
                         n_ts = n;
                     }
                 }
-                acc.record(
-                    n,
-                    cum_losses[n],
-                    spatial.x_grid[j],
-                    cum_losses[n_ts],
-                    has_fwd,
-                    &cfg.tranches,
-                );
+                record(n, terminal_x[j], n_ts).map_err(sample_error)?;
             }
         }
-        MarkovMcMode::ContinuousJumpDiffusion {
-            time_steps_per_year,
-        } => {
-            if time_steps_per_year == 0 {
-                return Err(MarkovLossSmileError::InvalidInput(
-                    "time_steps_per_year must be >= 1".into(),
-                ));
-            }
-            let mut knots: Vec<f64> = model
-                .slices
-                .iter()
-                .filter(|s| s.maturity < cfg.horizon)
-                .map(|s| s.maturity)
-                .collect();
-            if let Some(ts) = cfg.forward_start_time {
-                knots.push(ts);
-            }
-            let grid = build_time_grid(0.0, cfg.horizon, &knots, time_steps_per_year, None, &[])?;
-            let ts_idx = cfg
-                .forward_start_time
-                .map(|ts| find_nearest_grid_knot(&grid, ts, "MC forward_start_time knot missing"))
-                .transpose()?;
+        MarkovMcMode::ContinuousJumpDiffusion { .. } => {
             let sf = &model.spread_factor;
+            let steps = grid
+                .windows(2)
+                .map(|w| {
+                    let dt = w[1] - w[0];
+                    let rates =
+                        &model.slices[model.slice_index_for_step(w[1])].rates_by_default_count;
+                    let decay = (-sf.mean_reversion * dt).exp();
+                    let std = super::ou_horizon_std(sf.mean_reversion, sf.volatility, dt);
+                    (dt, rates, decay, std)
+                })
+                .collect::<Vec<_>>();
 
             for path in 0..cfg.num_paths as u64 {
                 let mut rng = SplitMix64::for_path(cfg.seed, path);
                 let (mut n, mut x, mut events, mut n_ts) =
                     (0usize, sf.initial_factor, 0usize, 0usize);
-                for (step_idx, w) in grid.windows(2).enumerate() {
-                    let dt = w[1] - w[0];
-                    let rates =
-                        &model.slices[model.slice_index_for_step(w[1])].rates_by_default_count;
-                    let (dec, std_ou) = if sf.mean_reversion > 1e-12 {
-                        let d = (-sf.mean_reversion * dt).exp();
-                        (
-                            d,
-                            ((sf.volatility * sf.volatility) * (1.0 - d * d)
-                                / (2.0 * sf.mean_reversion))
-                                .max(0.0)
-                                .sqrt(),
-                        )
+                for (step_idx, &(dt, rates, dec, std_ou)) in steps.iter().enumerate() {
+                    let mean = if dec.is_normal() {
+                        x * dec
                     } else {
-                        (1.0, sf.volatility * dt.sqrt())
+                        super::weighted_exp(-sf.mean_reversion * dt, x)
                     };
-                    let x_next_ou = x * dec + std_ou * rng.next_normal();
-                    let (mut rem, mut x_eff, mut jump_dx) = (dt, 0.5 * (x + x_next_ou), 0.0_f64);
+                    let x_next_ou = mean + std_ou * rng.next_normal();
+                    let (mut rem, mut x_eff, mut jump_dx) = (dt, x.midpoint(x_next_ou), 0.0_f64);
                     while rem > 0.0 && n < n_pool {
                         let lam = (n_pool - n) as f64 * rates[n] * sf.link.eval_inner(x_eff)?;
+                        if !lam.is_finite() {
+                            return Err(MarkovLossSmileError::NonFiniteResult(
+                                "jump intensity".into(),
+                            ));
+                        }
                         if lam <= 0.0 {
                             break;
                         }
@@ -886,7 +872,7 @@ pub fn simulate_markov_loss_mc(
                             ));
                         }
                         n += 1;
-                        jump_dx += sf.default_jump * (-sf.mean_reversion * rem).exp();
+                        jump_dx += super::weighted_exp(-sf.mean_reversion * rem, sf.default_jump);
                         x_eff += sf.default_jump;
                     }
                     x = x_next_ou + jump_dx;
@@ -894,23 +880,20 @@ pub fn simulate_markov_loss_mc(
                         n_ts = n;
                     }
                 }
-                acc.record(
-                    n,
-                    cum_losses[n],
-                    x,
-                    cum_losses[n_ts],
-                    has_fwd,
-                    &cfg.tranches,
-                );
+                record(n, x, n_ts).map_err(sample_error)?;
             }
         }
     }
 
-    let (mean_default_count, se_default_count) = mean_and_se(acc.sum_n, acc.sum2_n, cfg.num_paths);
-    let (mean_cumulative_loss, se_cumulative_loss) =
-        mean_and_se(acc.sum_l, acc.sum2_l, cfg.num_paths);
-    let (mean_spread_factor, se_spread_factor) = mean_and_se(acc.sum_x, acc.sum2_x, cfg.num_paths);
-    let n_tr = cfg.tranches.len();
+    let (mean_default_count, se_default_count) = count.finish().map_err(sample_error)?;
+    let (mean_cumulative_loss, se_cumulative_loss) = loss.finish().map_err(sample_error)?;
+    let (mean_spread_factor, se_spread_factor) = factor.finish().map_err(sample_error)?;
+    let finish = |stats: Vec<AntitheticStats>| {
+        stats
+            .into_iter()
+            .map(|s| s.finish().map_err(sample_error))
+            .collect::<MResult<Vec<_>>>()
+    };
     Ok(MarkovMcReport {
         num_paths: cfg.num_paths,
         mean_default_count,
@@ -919,23 +902,9 @@ pub fn simulate_markov_loss_mc(
         se_cumulative_loss,
         mean_spread_factor,
         se_spread_factor,
-        spot_tranche_etls: (0..n_tr)
-            .map(|i| mean_and_se(acc.spot_s[i], acc.spot_s2[i], cfg.num_paths))
-            .collect(),
-        forward_reset_tranche_etls: if has_fwd {
-            (0..n_tr)
-                .map(|i| mean_and_se(acc.rst_s[i], acc.rst_s2[i], cfg.num_paths))
-                .collect()
-        } else {
-            Vec::new()
-        },
-        forward_spot_window_tranche_etls: if has_fwd {
-            (0..n_tr)
-                .map(|i| mean_and_se(acc.win_s[i], acc.win_s2[i], cfg.num_paths))
-                .collect()
-        } else {
-            Vec::new()
-        },
+        spot_tranche_etls: finish(spot)?,
+        forward_reset_tranche_etls: finish(reset)?,
+        forward_spot_window_tranche_etls: finish(window)?,
     })
 }
 
@@ -952,105 +921,71 @@ pub enum MarkovOptionSide {
     Receiver,
 }
 
-fn black_price_derivs<T: Real>(
-    is_payer: bool,
+fn spread_iv<T: Real>(
+    black: bool,
+    side: MarkovOptionSide,
     f: T,
     k: T,
-    rpv01: T,
-    t: f64,
-    sig: T,
-) -> (T, T, f64) {
-    let st = t.sqrt();
-    let std = sig * st;
-    let sgn = if is_payer { T::one() } else { -T::one() };
-    let rel_diff = (f.val() - k.val()) / k.val();
-    let log_fk = if rel_diff.abs() <= 1e-4 {
-        ((f - k) / k).ln_1p()
-    } else {
-        (f / k).ln()
-    };
-    let d1 = (log_fk + std * std * 0.5) / std;
-    let d2 = d1 - std;
-    let price = rpv01 * sgn * (f * (sgn * d1).norm_cdf() - k * (sgn * d2).norm_cdf());
-    let vega = rpv01 * f * (d1.norm_pdf() * st);
-    (price, vega, vega.val() * d1.val() * d2.val() / sig.val())
-}
-
-fn bachelier_price_derivs<T: Real>(
-    is_payer: bool,
-    f: T,
-    k: T,
-    rpv01: T,
-    t: f64,
-    sig: T,
-) -> (T, T, f64) {
-    let st = t.sqrt();
-    let std = sig * st;
-    let sgn = if is_payer { T::one() } else { -T::one() };
-    let diff = f - k;
-    let d = diff / std;
-    let pdf = d.norm_pdf();
-    let price = rpv01 * (sgn * diff * (sgn * d).norm_cdf() + std * pdf);
-    let vega = rpv01 * (pdf * st);
-    (price, vega, vega.val() * d.val() * d.val() / sig.val())
-}
-
-fn solve_and_lift_iv<T: Real>(
-    p0: f64,
-    price_scale: f64,
-    vega_floor: f64,
-    (mut lo, mut hi, min_lo, max_hi): (f64, f64, f64, f64),
-    eval_f64: impl Fn(f64) -> (f64, f64, f64),
-    eval_ad: impl Fn(T) -> (T, T, f64),
-    option_price: T,
+    annuity: T,
+    expiry: f64,
+    price: T,
 ) -> MResult<T> {
-    let res = |s: f64| eval_f64(s).0 - p0;
-    while res(lo) > 0.0 && lo > min_lo {
-        lo *= 0.1;
-    }
-    while res(hi) < 0.0 && hi < max_hi {
-        hi *= 2.0;
-    }
-    if !(res(lo) <= 0.0 && res(hi) >= 0.0) {
-        return Err(MarkovLossSmileError::ConvergenceFailure(
-            "implied vol root not bracketed".into(),
-        ));
-    }
-    let mut sig = brent_solve(res, lo, hi, 1e-15, 200)
-        .map_err(|e| MarkovLossSmileError::ConvergenceFailure(e.to_string()))?;
-    for _ in 0..3 {
-        let (pv, vg, _) = eval_f64(sig);
-        if vg > 1e-18 {
-            let cand = sig - (pv - p0) / vg;
-            if cand >= lo && cand <= hi && cand.is_finite() {
-                sig = cand;
-            }
+    TapeScope::rollback_on_err(|| {
+        if !expiry.is_finite()
+            || expiry <= 0.
+            || annuity.val() <= 0.
+            || ![f, k, annuity, price].iter().all(Real::all_lanes_finite)
+            || (black && (f.val() <= 0. || k.val() <= 0.))
+        {
+            return Err(MarkovLossSmileError::InvalidInput(
+                "invalid spread IV inputs, expiry or RPV01".into(),
+            ));
         }
-    }
-    let (pv_fin, vg_fin, _) = eval_f64(sig);
-    if !pv_fin.is_finite() || (pv_fin - p0).abs() > 1e-8 * price_scale.max(1e-14) {
-        return Err(MarkovLossSmileError::ConvergenceFailure(
-            "implied vol root did not converge to target price".into(),
-        ));
-    }
-    if !vg_fin.is_finite() || vg_fin <= vega_floor {
-        return Err(MarkovLossSmileError::SingularCalibrationJacobian(
-            "implied vol vega below numerical floor".into(),
-        ));
-    }
-    let (_, vega_t, vomma) = eval_ad(T::from_f64(sig));
-    let lifted = try_ift_lift_1d(sig, |s| eval_ad(s).0 - option_price, vega_t, vomma)
-        .map_err(|e| MarkovLossSmileError::SingularCalibrationJacobian(e.to_string()))?;
-    if !lifted.all_lanes_finite() || lifted.val() <= 0.0 {
-        return Err(MarkovLossSmileError::NonFiniteResult(
-            "non-finite or non-positive lifted implied vol".into(),
-        ));
-    }
-    Ok(lifted)
+        let payer = side == MarkovOptionSide::Payer;
+        let (asset, strike) = if payer { (f, k) } else { (k, f) };
+        let gap = asset - strike;
+        let intrinsic = gap.val().max(0.) * annuity.val();
+        if price.val() <= intrinsic || (black && price.val() >= asset.val() * annuity.val()) {
+            return Err(MarkovLossSmileError::ArbitrageViolation(
+                "spread price outside the open implied volatility bounds".into(),
+            ));
+        }
+        // Remove intrinsic in cash units before dividing by the risky annuity.
+        let (time_value, call) = if gap.val() > 0. {
+            ((-gap).mul_add(annuity, price), !payer)
+        } else {
+            (price, payer)
+        };
+        let premium = time_value / annuity;
+        let t = T::from_f64(expiry);
+        let vol = if black {
+            ql_vol::implied_black_vol(f, k, t, premium, call)
+        } else {
+            ql_vol::implied_normal_vol(f, k, t, premium, call)
+        }
+        .map_err(|e| MarkovLossSmileError::ConvergenceFailure(e.to_string()))?;
+        if !vol.all_lanes_finite() || vol.val() <= 0. {
+            return Err(MarkovLossSmileError::NonFiniteResult(
+                "non-finite or non-positive spread IV".into(),
+            ));
+        }
+        // The vega floor is in units of RPV01 * sqrt(t) (and F for Black).
+        let width = vol.val() * expiry.sqrt();
+        let d = if black {
+            ql_math::scaled_math::log_ratio(f.val(), k.val()) / width + width * 0.5
+        } else {
+            (f.val() - k.val()) / width
+        };
+        if !d.is_finite() || d.norm_pdf() <= 1e-14 {
+            return Err(MarkovLossSmileError::SingularCalibrationJacobian(
+                "implied vol vega below numerical floor".into(),
+            ));
+        }
+        Ok(vol)
+    })
 }
 
-/// Invert Black (lognormal) spread implied volatility, lifting exact `<T: Real>` derivatives
-/// via [`ql_ad::try_ift_lift_1d`].
+/// Invert a Black spread premium strictly between intrinsic and its upper bound.
 pub fn invert_black_spread_implied_vol<T: Real>(
     side: MarkovOptionSide,
     forward_spread: T,
@@ -1059,62 +994,18 @@ pub fn invert_black_spread_implied_vol<T: Real>(
     expiry: f64,
     option_price: T,
 ) -> MResult<T> {
-    TapeScope::rollback_on_err(|| {
-        if !expiry.is_finite()
-            || expiry <= 0.0
-            || ![forward_spread, strike_spread, forward_rpv01, option_price]
-                .iter()
-                .all(|x| x.all_lanes_finite())
-            || forward_spread.val() <= 0.0
-            || strike_spread.val() <= 0.0
-            || forward_rpv01.val() <= 0.0
-        {
-            return Err(MarkovLossSmileError::InvalidInput(
-                "Black implied vol requires expiry > 0, F > 0, K > 0, RPV01 > 0".into(),
-            ));
-        }
-        let is_payer = side == MarkovOptionSide::Payer;
-        let (f0, k0, r0, p0) = (
-            forward_spread.val(),
-            strike_spread.val(),
-            forward_rpv01.val(),
-            option_price.val(),
-        );
-        let intr = if is_payer {
-            (f0 - k0).max(0.0) * r0
-        } else {
-            (k0 - f0).max(0.0) * r0
-        };
-        let upper = if is_payer { f0 * r0 } else { k0 * r0 };
-        let sc = upper.max(1e-14);
-        if p0 <= intr + 1e-14 * sc || p0 >= upper - 1e-14 * sc {
-            return Err(MarkovLossSmileError::ArbitrageViolation(format!(
-                "Black option price {p0:.6e} outside ({intr:.6e}, {upper:.6e})"
-            )));
-        }
-        solve_and_lift_iv(
-            p0,
-            upper,
-            1e-14 * r0 * f0 * expiry.sqrt(),
-            (1e-6, 4.0, 1e-12, 50.0),
-            |s| black_price_derivs(is_payer, f0, k0, r0, expiry, s),
-            |s| {
-                black_price_derivs(
-                    is_payer,
-                    forward_spread,
-                    strike_spread,
-                    forward_rpv01,
-                    expiry,
-                    s,
-                )
-            },
-            option_price,
-        )
-    })
+    spread_iv(
+        true,
+        side,
+        forward_spread,
+        strike_spread,
+        forward_rpv01,
+        expiry,
+        option_price,
+    )
 }
 
-/// Invert Bachelier (normal) spread implied volatility, lifting exact `<T: Real>` derivatives
-/// via [`ql_ad::try_ift_lift_1d`].
+/// Invert a Bachelier spread premium strictly above intrinsic.
 pub fn invert_bachelier_spread_implied_vol<T: Real>(
     side: MarkovOptionSide,
     forward_spread: T,
@@ -1123,54 +1014,13 @@ pub fn invert_bachelier_spread_implied_vol<T: Real>(
     expiry: f64,
     option_price: T,
 ) -> MResult<T> {
-    TapeScope::rollback_on_err(|| {
-        if !expiry.is_finite()
-            || expiry <= 0.0
-            || ![forward_spread, strike_spread, forward_rpv01, option_price]
-                .iter()
-                .all(|x| x.all_lanes_finite())
-            || forward_rpv01.val() <= 0.0
-        {
-            return Err(MarkovLossSmileError::InvalidInput(
-                "Bachelier implied vol requires expiry > 0 and RPV01 > 0".into(),
-            ));
-        }
-        let is_payer = side == MarkovOptionSide::Payer;
-        let (f0, k0, r0, p0) = (
-            forward_spread.val(),
-            strike_spread.val(),
-            forward_rpv01.val(),
-            option_price.val(),
-        );
-        let intr = if is_payer {
-            (f0 - k0).max(0.0) * r0
-        } else {
-            (k0 - f0).max(0.0) * r0
-        };
-        let sc = (r0 * f0.abs().max(k0.abs()).max(1e-4)).max(1e-14);
-        if p0 <= intr + 1e-14 * sc {
-            return Err(MarkovLossSmileError::ArbitrageViolation(format!(
-                "Bachelier option price {p0:.6e} <= intrinsic {intr:.6e}"
-            )));
-        }
-        let hi_init = (p0 / (r0 * expiry.sqrt() * INV_SQRT_2PI)).max(1e-4) * 2.0;
-        solve_and_lift_iv(
-            p0,
-            sc,
-            1e-14 * r0 * expiry.sqrt(),
-            (1e-9, hi_init, 1e-14, 100.0),
-            |s| bachelier_price_derivs(is_payer, f0, k0, r0, expiry, s),
-            |s| {
-                bachelier_price_derivs(
-                    is_payer,
-                    forward_spread,
-                    strike_spread,
-                    forward_rpv01,
-                    expiry,
-                    s,
-                )
-            },
-            option_price,
-        )
-    })
+    spread_iv(
+        false,
+        side,
+        forward_spread,
+        strike_spread,
+        forward_rpv01,
+        expiry,
+        option_price,
+    )
 }

@@ -214,6 +214,55 @@ fn different_quoted_strikes_imply_two_coupled_nontrivial_endpoints() {
     )
     .unwrap();
     let r = late.log_variation_bounds(Some(&early), cfg(3e-8)).unwrap();
+    let early_quotes = [(80., false, 0.), (112., false, 5.), (176., true, 0.)];
+    let wrong_start = sheet(89, 128., 1., &early_quotes, 0.).unwrap();
+    let missing_strike = sheet(90, 128., 1., &[early_quotes[0], early_quotes[2]], 0.).unwrap();
+    let collapsed = sheet(90, 128., 1., &[(128., false, 0.)], 0.).unwrap();
+    let other_calendar = DatedVariancePremiumStrip::new(
+        VarianceStripBasis {
+            index: DatedEquityIndex::price_index(
+                "equity",
+                Arc::new(BitsetCalendar::weekend_only()),
+            )
+            .unwrap(),
+            ..early.basis().clone()
+        },
+        &early_quotes.map(|(strike, is_call, pv)| EuropeanVariancePremium {
+            strike,
+            is_call,
+            pv,
+            notional: 1.,
+        }),
+        VarianceStripSupport::default(),
+        &EquityDiscountCurve::new(a(), DayCounter::Act365Fixed, vec![(day(92), 1.)]).unwrap(),
+        0.,
+    )
+    .unwrap();
+    for x in [&r.minimum, &r.maximum] {
+        let hedge = x.hedge.as_ref().unwrap();
+        for start in [
+            None,
+            Some(&wrong_start),
+            Some(&missing_strike),
+            Some(&collapsed),
+            Some(&other_calendar),
+        ] {
+            assert!(matches!(
+                hedge.original_cost(start, &late),
+                Err(VarianceStripError::Window)
+            ));
+        }
+        assert!(matches!(
+            hedge.holdings(&wrong_start, true),
+            Err(VarianceStripError::Window)
+        ));
+        assert!(matches!(
+            hedge.reset_strategy_at_price(&wrong_start, 112.),
+            Err(VarianceStripError::Window)
+        ));
+        let reset = hedge.reset_strategy_at_price(&early, 112.).unwrap();
+        assert_eq!(reset, hedge.reset_strategy(0.875).unwrap());
+    }
     covers(
         r.minimum.outer,
         r.minimum.inner,

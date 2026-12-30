@@ -93,6 +93,17 @@ impl FixedRateLeg {
     pub fn npv_simd_flat_batch(&self, rates: &[f64]) -> Vec<f64> {
         use core::simd::Simd;
         let n = self.cashflows.len().min(self.payment_times.len());
+        // The serialized spacing is only a hint. Payment times can be edited
+        // independently after resolution.
+        let spacing = self.regular_dt.filter(|&dt| {
+            n > 1
+                && dt.is_finite()
+                && dt > 0.
+                && self.payment_times[..n]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &t)| dt.mul_add(i as f64, self.payment_times[0]) == t)
+        });
         let mut out = vec![0.0; rates.len()];
         for (batch, chunk) in rates.chunks(8).enumerate() {
             let mut rate_arr = [0.0; 8];
@@ -101,7 +112,7 @@ impl FixedRateLeg {
             }
             let neg_rate = -Simd::<f64, 8>::from_array(rate_arr);
             let mut sum = Simd::<f64, 8>::splat(0.0);
-            if let Some(dt) = self.regular_dt.filter(|_| n > 0) {
+            if let Some(dt) = spacing {
                 let mut discount = SimdReal::exp(neg_rate * Simd::splat(self.payment_times[0]));
                 let q = SimdReal::exp(neg_rate * Simd::splat(dt));
                 for &cash in &self.cashflows[..n] {
@@ -153,7 +164,7 @@ impl ResolvedCouponLeg {
     ) -> T {
         let mut x = T::zero();
         for i in self.entitled_rows(settlement) {
-            let t = self.payment_times.get(i).copied().unwrap_or(0.0);
+            let t = self.payment_times[i];
             x += T::from_f64(self.notionals[i] * self.year_fractions[i] * self.rates_or_spreads[i])
                 * discount.discount_factor(t);
         }
@@ -174,6 +185,20 @@ impl ResolvedCouponLeg {
         quoted_spreads: bool,
     ) -> T {
         let mut x = T::zero();
+        self.projected_coupons(discount, forward, settlement, |scale, rate, spread, df| {
+            let quoted = if quoted_spreads { spread } else { 0. };
+            x += scale * (rate + quoted) * df;
+        });
+        x
+    }
+
+    pub(crate) fn projected_coupons<T: Real>(
+        &self,
+        discount: &impl YieldTermStructure<T>,
+        forward: &impl YieldTermStructure<T>,
+        settlement: Option<Date>,
+        mut add: impl FnMut(T, T, f64, T),
+    ) {
         let mut prev_b: Option<(f64, T)> = None;
         for i in self.entitled_rows(settlement) {
             if self.year_fractions[i].abs() < 1e-16 {
@@ -191,18 +216,14 @@ impl ResolvedCouponLeg {
             };
             let df_b = forward.discount_factor(b);
             prev_b = Some((b, df_b));
-            let f = (df_a / df_b - T::one()) / self.year_fractions[i];
-            let rate = f * self.gearings.get(i).copied().unwrap_or(1.0)
-                + if quoted_spreads {
-                    self.rates_or_spreads[i]
-                } else {
-                    0.
-                };
-            x += T::from_f64(self.notionals[i] * self.year_fractions[i])
-                * rate
-                * discount.discount_factor(self.payment_times.get(i).copied().unwrap_or(b));
+            let f = ql_curves::discount_growth(forward, a, df_a, b, df_b) / self.year_fractions[i];
+            add(
+                T::from_f64(self.notionals[i] * self.year_fractions[i]),
+                f * self.gearings.get(i).copied().unwrap_or(1.0),
+                self.rates_or_spreads[i],
+                discount.discount_factor(self.payment_times[i]),
+            );
         }
-        x
     }
     pub fn npv_fixed_leg_simd(&self, discount: &impl YieldTermStructure<f64>) -> f64 {
         use core::simd::Simd;

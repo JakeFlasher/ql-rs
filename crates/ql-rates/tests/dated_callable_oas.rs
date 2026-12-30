@@ -394,3 +394,66 @@ fn negative_clean_quote_with_positive_dirty_price_is_identifiable() {
         5e-13,
     );
 }
+
+#[test]
+fn failed_oas_calls_and_successful_root_trials_preserve_the_callers_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let start = d(2024, 1, 1);
+    let end = d(2026, 1, 1);
+    let guard = TapeScope::guard();
+    let rate = TapeScope::with_active(|t| t.input(0.03));
+    let target = TapeScope::with_active(|t| t.input(95.));
+    let b = DatedCallableBond::new(zero(start, end), vec![]).unwrap();
+    let c = FlatForwardCurve::new(start, rate);
+    let m = market(start, start, TapeVar::zero());
+    let cv = CallableOasConvention {
+        quote_start: start,
+        quote_clock: &Dc::Act365Fixed,
+        compounding: C::Simple,
+    };
+    TapeScope::set_mark();
+    let snapshot = || TapeScope::with_active(|t| (t.len(), t.mark()));
+    let initial = snapshot();
+    assert!(cv.model_spread(m, &c, end, TapeVar::from_f64(-2.)).is_err());
+    assert_eq!(snapshot(), initial);
+    assert!(cv.implied(&b, m, &c, P::Dirty(target), [0.1, 0.2]).is_err());
+    assert_eq!(snapshot(), initial);
+    // A wide and a short search leave the same live implicit quote.
+    let wide = TapeScope::probe(|| {
+        cv.implied(&b, m, &c, P::Dirty(target), [-0.5, 0.9])
+            .unwrap();
+        snapshot()
+    });
+    assert_eq!(snapshot(), initial);
+    let quote = cv
+        .implied(&b, m, &c, P::Dirty(target), [-0.01, 0.03])
+        .unwrap();
+    assert_eq!(snapshot(), wide);
+    let tau = Dc::Act365Fixed.year_fraction(start, end, None, None);
+    let mut tape = guard.stop().unwrap();
+    let adj = tape.gradient_from(quote);
+    near(adj.gradient(rate), -(0.03 * tau).exp(), 2e-14);
+    near(adj.gradient(target), -100. / (95. * 95. * tau), 2e-15);
+    tape.clear();
+}
+
+#[test]
+fn an_include_last_clock_starts_at_zero_on_the_valuation_date() {
+    let at = d(2025, 2, 12);
+    let end = at.add_days(359);
+    let curve = FlatForwardCurve::new(at, 0.);
+    let b = DatedCallableBond::new(zero(at, end), vec![]).unwrap();
+    let mut m = market(at, at, 0.);
+    m.model_clock = &Dc::Act360IncludeLast;
+    let cv = CallableOasConvention {
+        quote_start: at,
+        quote_clock: m.model_clock,
+        compounding: C::Continuous,
+    };
+    near(cv.model_spread(m, &curve, end, 0.03).unwrap(), 0.03, 1e-16);
+    near(
+        b.price(m, &curve, 0.03).unwrap().dirty_per_100,
+        100. * (-0.03f64).exp(),
+        1e-13,
+    );
+}

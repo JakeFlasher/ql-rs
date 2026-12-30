@@ -1,24 +1,22 @@
-use super::engine_dispatch::{
-    credit_discounted_bond_floor, risk_free_bond_value, rolled_price_with, shift_market,
-    try_price_cb,
-};
+use super::engine_dispatch::{report_quotes, rolled_price_with, shift_market, try_price_cb};
 use super::types_and_surrogate::{
-    AscotValuationReport, CbPricingRequest, ConvertibleBondReport, Greeks, ModelCapability,
-    cash_to_per_100, per_100_to_cash,
+    AscotValuationReport, CbPricingRequest, ConvertibleBondReport, Greeks, cash_to_per_100,
+    per_100_to_cash, validate_theta_days,
 };
 use crate::afv::AfvPdeConfig;
-use crate::analytics::accrued_interest_per_100;
-use crate::contract::CorporateAction;
+use crate::contract::{CorporateAction, TriggerDirection, TriggerRule};
 use crate::diagnostics::DiagnosticsRequest;
 use crate::errors::{CbMarketError, CbPricingError};
 use crate::events::EventKind;
 use crate::lattice::{TfLatticeConfig, price_tf_lattice};
 use crate::market::ConvertibleMarketSnapshot;
-use crate::resolve::ResolvedConvertibleBond;
+use crate::resolve::{ClauseOwner, ResolvedConvertibleBond, clause_owner};
 use ql_credit::SurvivalProbabilityCurve;
 use ql_math::brent_solve;
+use ql_time::BusinessDayConvention;
 use serde::{Deserialize, Serialize};
 
+/// Decompose the marked CB, including any unpaid opening coupon or principal.
 pub fn price_convertible_asset_swap(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -31,60 +29,290 @@ pub fn price_convertible_asset_swap(
         ));
     }
     let report = try_price_cb(contract, market, request)?;
-    let risk_free_bond_value = risk_free_bond_value(contract, market);
-    let credit_bond_floor = credit_discounted_bond_floor(contract, market);
-    let credit_bond_leg_value = credit_bond_floor;
+    let mut risk_free_bond_value = 0.0;
+    let mut credit_bond_floor = 0.0;
+    let mut credit_drag = 0.;
+    let recovery = contract.effective_recovery_rate(market);
+    let mut recall_floor_price = f64::INFINITY;
+    for event in contract.live_events() {
+        if let EventKind::IssuerCall { price, .. } = event.kind {
+            recall_floor_price = recall_floor_price.min(contract.frozen_notice_price(event, price));
+        }
+        if !matches!(event.kind, EventKind::Coupon | EventKind::Redemption) {
+            continue;
+        }
+        let time = (event.date - contract.valuation_date) as f64 / 365.0;
+        let discount = market.discount_factor(time);
+        let hazard = market
+            .credit_curve
+            .as_ref()
+            .map_or(0., |c| c.integrated_hazard(0., time));
+        let default = -(-hazard).exp_m1();
+        let pv = event.cash_amount * discount;
+        risk_free_bond_value += pv;
+        let recovered = if matches!(event.kind, EventKind::Redemption) {
+            // Recover each principal tranche at its own due date, excluding premium.
+            contract.redemption_principal(event, time) * recovery
+        } else {
+            0.
+        };
+        credit_bond_floor += pv * (-hazard).exp() + recovered * discount * default;
+        credit_drag += (event.cash_amount - recovered) * discount * default;
+    }
+    let recall_floor_price = if recall_floor_price.is_finite() {
+        recall_floor_price.max(report.bond_floor)
+    } else {
+        report.bond_floor
+    };
     let ascot_option_value = (report.model_price - report.bond_floor).max(0.0);
-    let recall_floor_price = contract
-        .spec
-        .spec
-        .issuer_calls
-        .iter()
-        .map(|call| call.price)
-        .min_by(f64::total_cmp)
-        .unwrap_or(report.bond_floor)
-        .max(report.bond_floor);
-    let asset_swap_spread_bps = if credit_bond_leg_value > 1e-12 {
-        (risk_free_bond_value - credit_bond_leg_value) / credit_bond_leg_value * 10_000.0
-            + funding_spread_bps
+    let asset_swap_spread_bps = if credit_bond_floor > 0. {
+        credit_drag / credit_bond_floor * 10_000.0 + funding_spread_bps
     } else {
         funding_spread_bps
     };
+    let implied_leverage =
+        report.model_price / ascot_option_value.max(per_100_to_cash(contract, 1e-6));
+    if ![
+        risk_free_bond_value,
+        credit_bond_floor,
+        recall_floor_price,
+        ascot_option_value,
+        asset_swap_spread_bps,
+        implied_leverage,
+    ]
+    .into_iter()
+    .all(f64::is_finite)
+    {
+        return Err(CbPricingError::NonFiniteResult);
+    }
     Ok(AscotValuationReport {
         model_price: report.model_price,
         risk_free_bond_value,
         bond_floor: report.bond_floor,
         credit_bond_floor,
         credit_discounted_bond_floor: credit_bond_floor,
-        credit_bond_leg_value,
+        credit_bond_leg_value: credit_bond_floor,
         ascot_option_value,
         recall_floor_price,
         asset_swap_spread_bps,
-        implied_leverage: report.model_price / ascot_option_value.max(1e-6),
+        implied_leverage,
     })
 }
 
 struct LoweredConvertibleMarket {
+    conversion_ratio: f64,
     spot: f64,
     vol: f64,
     maturity: f64,
     rate: f64,
     div_yield: f64,
     recovery_rate: f64,
+    redemption_cash: f64,
+}
+
+fn coupon_cashflows(contract: &ResolvedConvertibleBond) -> impl Iterator<Item = (f64, f64)> + '_ {
+    contract
+        .event_book
+        .events
+        .chunk_by(|a, b| a.date == b.date)
+        .filter_map(|day| {
+            let days = day[0].date - contract.valuation_date;
+            if days <= 0 {
+                return None;
+            }
+            let cash = day
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::Coupon))
+                .map(|e| e.cash_amount)
+                .reduce(|a, b| a + b)?;
+            Some((days as f64 / 365., cash))
+        })
+}
+
+fn annual_coupon(cash: f64, face: f64, years: f64) -> Result<f64, CbPricingError> {
+    use ql_ad::ScaledJetCoeff as Wide;
+    let rate = (Wide::from_f64(cash) / (Wide::from_f64(face) * years)).to_f64();
+    if rate.is_finite() {
+        Ok(rate)
+    } else {
+        Err(CbPricingError::NonFiniteResult)
+    }
+}
+
+struct ExerciseTerms {
+    call: Option<f64>,
+    put: Option<f64>,
+    call_above: Option<f64>,
+    put_below: Option<f64>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ScalarEngine {
+    StepUp,
+    StepUpWithPolicy,
+    Afv,
+}
+
+fn threshold(rule: TriggerRule, strike: f64, upper: bool) -> Result<f64, CbPricingError> {
+    let spot = rule.threshold * strike;
+    let threshold = match (rule.direction, upper) {
+        (TriggerDirection::AtLeast, true) | (TriggerDirection::Less, false) => spot,
+        (TriggerDirection::Greater, true) | (TriggerDirection::AtMost, false) => spot.next_up(),
+        _ => {
+            return Err(CbPricingError::UnsupportedClause(
+                "fixed-income bridge requires an upper call or lower put/reset trigger".into(),
+            ));
+        }
+    };
+    if threshold.is_finite() {
+        Ok(threshold)
+    } else {
+        Err(CbPricingError::NonFiniteResult)
+    }
+}
+
+fn exercise_terms(
+    contract: &ResolvedConvertibleBond,
+    engine: ScalarEngine,
+) -> Result<ExerciseTerms, CbPricingError> {
+    // First legal decision of the first remaining window in contract order.
+    let mut call = None;
+    let mut put = None;
+    for event in contract.live_events() {
+        let (price, trigger) = match event.kind {
+            EventKind::IssuerCall { price, trigger, .. }
+            | EventKind::HolderPut { price, trigger, .. } => (price, trigger),
+            _ => continue,
+        };
+        let (index, window) = match clause_owner(contract, event)? {
+            ClauseOwner::Call(i) => (i, &mut call),
+            ClauseOwner::Put(i) => (i, &mut put),
+            ClauseOwner::Reset(_) => continue,
+        };
+        if window.is_none_or(|(previous, _, _)| index < previous) {
+            *window = Some((index, price, trigger));
+        }
+    }
+    let strike = contract.state.conversion_price;
+    let mut terms = ExerciseTerms {
+        call: call.map(|(_, price, _)| price),
+        put: put.map(|(_, price, _)| price),
+        call_above: call
+            .and_then(|(_, _, rule)| rule)
+            .map(|r| threshold(r, strike, true))
+            .transpose()?,
+        put_below: put
+            .and_then(|(_, _, rule)| rule)
+            .map(|r| threshold(r, strike, false))
+            .transpose()?,
+    };
+    if engine == ScalarEngine::Afv && terms.put_below.is_some() {
+        return Err(CbPricingError::UnsupportedClause(
+            "generic AFV cannot represent a conditional put".into(),
+        ));
+    }
+    // AFV applies its put last. Step-up applies its call last. A permanent
+    // senior right can be encoded by clipping the subordinate cash strike.
+    let put_first = contract.event_book.conflict_policy.put_precedes_call();
+    let fixed_put_first = match engine {
+        ScalarEngine::Afv => true,
+        ScalarEngine::StepUp => false,
+        ScalarEngine::StepUpWithPolicy => return Ok(terms),
+    };
+    if let (Some(call), Some(put)) = (terms.call, terms.put)
+        && put > call
+        && put_first != fixed_put_first
+        && terms.call_above.unwrap_or(0.) < terms.put_below.unwrap_or(f64::INFINITY)
+    {
+        if put_first && terms.put_below.is_none() {
+            terms.call = Some(put);
+        } else if !put_first && terms.call_above.is_none() {
+            terms.put = Some(call);
+        } else {
+            return Err(CbPricingError::UnsupportedClause(
+                "generic exercise ordering cannot preserve a conditional senior right".into(),
+            ));
+        }
+    }
+    Ok(terms)
+}
+
+fn scalar_conversion_ratio(contract: &ResolvedConvertibleBond) -> Result<f64, CbPricingError> {
+    let terms = &contract.spec.spec.conversion;
+    for event in contract.live_events() {
+        match event.kind {
+            EventKind::Default => {
+                return Err(CbPricingError::UnsupportedClause(
+                    "fixed-income bridge cannot enforce a dated default".into(),
+                ));
+            }
+            EventKind::Coupon
+                if event.date == contract.valuation_date && event.cash_amount != 0. =>
+            {
+                return Err(CbPricingError::UnsupportedClause(
+                    "fixed-income bridge cannot pay an opening coupon".into(),
+                ));
+            }
+            EventKind::IssuerCall { .. }
+                if terms.window_end >= contract.valuation_date
+                    && !contract.conversion_is_available(event.date) =>
+            {
+                return Err(CbPricingError::UnsupportedClause(
+                    "fixed-income bridge cannot suppress exchange at an ineligible call".into(),
+                ));
+            }
+            EventKind::MandatoryConversion => {
+                return Err(CbPricingError::UnsupportedClause(
+                    "fixed-income bridge cannot enforce a mandatory exchange".into(),
+                ));
+            }
+            EventKind::MakeWhole
+                if contract.elective_conversion_on(event.date, None)
+                    && (contract.make_whole_ratio(event.date)? != 0. || event.cash_amount > 0.) =>
+            {
+                return Err(CbPricingError::UnsupportedClause(
+                    "fixed-income bridge cannot change conversion terms on the award date".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if terms.window_end < contract.valuation_date {
+        return Ok(0.);
+    }
+    // Test the last potentially accruing election of each period. A flag
+    // alone does not imply a cash payment, e.g. after the ex-coupon date.
+    if terms.accrued_interest
+        || contract
+            .spec
+            .spec
+            .conversion_settlement
+            .accrued_interest_on_conversion
+    {
+        let start = contract.valuation_date.max(terms.window_start);
+        for coupon in &contract.coupons {
+            let cutoff = coupon.ex_coupon_date.unwrap_or(coupon.payment_date);
+            let date = terms.window_end.min(cutoff.add_days(-1));
+            if date >= start
+                && date > coupon.accrual_start
+                && contract.elective_conversion_on(date, None)
+                && contract.conversion_accrual(date) != 0.
+            {
+                return Err(CbPricingError::UnsupportedClause(
+                    "fixed-income bridge cannot pay accrued interest on conversion".into(),
+                ));
+            }
+        }
+    }
+    Ok(contract.state.conversion_ratio)
 }
 
 fn lower_convertible_market(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
 ) -> Result<LoweredConvertibleMarket, CbPricingError> {
-    if market.valuation_date != contract.valuation_date
-        || market.venue != contract.spec.spec.venue
-        || market.currency != contract.spec.spec.currency
-    {
-        return Err(CbPricingError::InvalidRequest(
-            "market identity must match the resolved contract".into(),
-        ));
-    }
+    contract.validate_market_identity(market)?;
+    crate::pide::require_immediate_conversion(contract)?;
     let spec = &contract.spec.spec;
     if spec.transfer_restrictions.restricted
         || spec
@@ -133,37 +361,35 @@ fn lower_convertible_market(
             ))
         })?
         .flat_volatility;
-    let spot = if market.cross_currency.is_some() {
-        market.effective_spot()
-    } else {
-        market.spot
-    };
-    let vol = if market.cross_currency.is_some() {
-        market.effective_volatility(base_sigma)
-    } else {
-        base_sigma
-    };
-    let maturity = contract
-        .event_grid
-        .times
-        .last()
-        .copied()
-        .unwrap_or_else(|| {
-            (contract.spec.spec.maturity_date - contract.valuation_date) as f64 / 365.0
-        });
+    let spot = market.effective_spot();
+    let vol = market.effective_volatility(base_sigma);
+    let maturity = contract.pricing_horizon();
     if !maturity.is_finite() || maturity <= 0.0 {
         return Err(CbPricingError::InvalidRequest(
             "resolved convertible maturity must be finite and positive".into(),
         ));
     }
     let rate = market.instantaneous_rate(0.0, maturity);
-    let div_yield = if market.cross_currency.is_some() {
-        market.effective_carry_drain(rate, base_sigma)
-    } else {
-        market.borrow_rate(0.5 * maturity).unwrap_or(0.0)
-    };
+    let div_yield = market.average_carry_drain(maturity, rate, base_sigma)?;
     let recovery_rate = contract.effective_recovery_rate(market);
+    // The resolver already deducted any final coupon included in the quote.
+    let redemption_cash = contract
+        .event_book
+        .events
+        .iter()
+        .find(|e| e.date > contract.valuation_date && matches!(e.kind, EventKind::Redemption))
+        .ok_or_else(|| {
+            CbPricingError::UnsupportedClause(
+                "fixed-income bridge requires a live redemption".into(),
+            )
+        })?
+        .cash_amount;
+    if !redemption_cash.is_finite() || !spot.is_finite() || !vol.is_finite() || !rate.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
     Ok(LoweredConvertibleMarket {
+        conversion_ratio: scalar_conversion_ratio(contract)?,
+        redemption_cash,
         spot,
         vol,
         maturity,
@@ -177,12 +403,44 @@ fn lower_convertible_market(
 /// the generic fixed-income step-up convertible engine.  This adapter keeps
 /// the contract resolver as the single source of truth for dated cashflows
 /// while exposing the scalar parameters consumed by the generic AD kernel.
+/// Uses the first resolved prices of the first remaining call and put as
+/// undated rights. Triggers become one-close tests in the scalar model.
+/// A conditional priority conflict that cannot be encoded is unsupported.
+/// A dated default, positive delivery lag, unpaid opening coupon, live
+/// mandatory exchange, payable make-whole award or conversion accrual
+/// returns [`CbPricingError::UnsupportedClause`]. Calls outside a still-live
+/// exchange window are unsupported. An expired window leaves debt with
+/// no conversion or reset.
+/// Use [`price_with_ql_step_up_ad_bridge`] for coupons earned before exercise.
+/// The Goldman Sachs discount uses the loss-adjusted hazard as credit spread.
+///
+/// The separate debt rollback cannot encode positive hazard at exactly 100%
+/// recovery. It returns `UnsupportedClause` in that case. Goldman Sachs
+/// discounting remains available at zero loss given default.
 pub fn to_ql_step_up_convertible_spec(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
     dilution: Option<&crate::contract::DilutionTerms>,
     reset_floor_conversion_price: Option<f64>,
     use_goldman_sachs_discounting: bool,
+) -> Result<ql_fixed_income::StepUpConvertibleBondSpec<f64>, CbPricingError> {
+    lower_step_up(
+        contract,
+        market,
+        dilution,
+        reset_floor_conversion_price,
+        use_goldman_sachs_discounting,
+        ScalarEngine::StepUp,
+    )
+}
+
+fn lower_step_up(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    dilution: Option<&crate::contract::DilutionTerms>,
+    reset_floor_conversion_price: Option<f64>,
+    use_goldman_sachs_discounting: bool,
+    engine: ScalarEngine,
 ) -> Result<ql_fixed_income::StepUpConvertibleBondSpec<f64>, CbPricingError> {
     market
         .validate_for_pricing()
@@ -191,6 +449,8 @@ pub fn to_ql_step_up_convertible_spec(
         terms.validate()?;
     }
     let LoweredConvertibleMarket {
+        conversion_ratio,
+        redemption_cash,
         spot,
         vol,
         maturity,
@@ -198,60 +458,57 @@ pub fn to_ql_step_up_convertible_spec(
         div_yield,
         recovery_rate,
     } = lower_convertible_market(contract, market)?;
-    let hazard = market.hazard_rate(0.5 * maturity).max(0.0);
-    let credit_spread = if recovery_rate < 1.0 - 1e-6 {
-        hazard / (1.0 - recovery_rate)
-    } else {
+    let hazard = market.average_hazard_rate(0.0, maturity);
+    // The separate debt rollback needs survival at the full hazard. The
+    // Goldman Sachs rate needs the loss-adjusted spread instead.
+    let credit_spread = if use_goldman_sachs_discounting || hazard == 0. {
         hazard
+    } else if recovery_rate < 1. {
+        hazard / (1. - recovery_rate)
+    } else {
+        return Err(CbPricingError::UnsupportedClause(
+            "step-up debt rollback cannot encode positive hazard with full recovery".into(),
+        ));
     };
+    if !credit_spread.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
     let face_value = contract.state.outstanding_principal;
-    let conversion_ratio = contract.state.conversion_ratio;
 
     let mut coupon_times = Vec::new();
     let mut coupon_rates = Vec::new();
     let mut previous_time = 0.0;
-    for coupon in &contract.coupons {
-        if coupon.payment_date <= contract.valuation_date {
-            continue;
-        }
-        let time = (coupon.payment_date - contract.valuation_date) as f64 / 365.0;
-        if !time.is_finite() || time <= previous_time {
-            continue;
-        }
-        let dt_period = (time - previous_time).max(1e-8);
-        let cash = coupon.amount.unwrap_or(0.0);
-        let annualized_rate = cash / (face_value.max(1e-12) * dt_period);
+    let maturity_redemption_pct = cash_to_per_100(contract, redemption_cash);
+    if !maturity_redemption_pct.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    for (time, cash) in coupon_cashflows(contract) {
+        let rate = annual_coupon(cash, face_value, time - previous_time)?;
         coupon_times.push(time);
-        coupon_rates.push(annualized_rate);
+        coupon_rates.push(rate);
         previous_time = time;
     }
 
-    let call_price = contract
-        .spec
-        .spec
-        .issuer_calls
-        .first()
-        .map(|call| call.price);
-    let soft_call_trigger_spot = contract.spec.spec.issuer_calls.first().and_then(|call| {
-        call.trigger
-            .map(|trigger| trigger.threshold * contract.state.conversion_price)
-    });
-    let put_price = contract.spec.spec.holder_puts.first().map(|put| put.price);
-    let put_trigger_spot = contract.spec.spec.holder_puts.first().and_then(|put| {
-        put.trigger
-            .map(|trigger| trigger.threshold * contract.state.conversion_price)
-    });
-    let reset_trigger_spot = contract.spec.spec.resets.first().and_then(|reset| {
-        reset
-            .trigger
-            .map(|trigger| trigger.threshold * contract.state.conversion_price)
-    });
-    let dilution_ratio = dilution.map_or(0.0, |terms| {
-        let multiplier = terms
-            .effective_ratio_multiplier(conversion_ratio)
-            .clamp(1e-6, 1.0);
-        (1.0 / multiplier - 1.0).max(0.0)
-    });
+    let exercise = exercise_terms(contract, engine)?;
+    let mut reset_trigger_spot = None;
+    if conversion_ratio > 0. {
+        for reset in &contract.spec.spec.resets {
+            let date = contract
+                .calendar
+                .adjust(reset.effective_date, BusinessDayConvention::Following)?;
+            if contract.live_event_date(date) {
+                reset_trigger_spot = reset
+                    .trigger
+                    .map(|r| threshold(r, contract.state.conversion_price, false))
+                    .transpose()?;
+                break;
+            }
+        }
+    }
+    let dilution_ratio = dilution.map_or(0., |terms| terms.new_to_existing(conversion_ratio));
+    if !dilution_ratio.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
 
     Ok(ql_fixed_income::StepUpConvertibleBondSpec {
         spot,
@@ -259,17 +516,17 @@ pub fn to_ql_step_up_convertible_spec(
         face_value,
         coupon_rates,
         coupon_times,
-        maturity_redemption_pct: contract.spec.spec.maturity_redemption_pct,
+        maturity_redemption_pct,
         maturity,
         rate,
         div_yield,
         credit_spread,
         recovery_rate,
         vol,
-        call_price,
-        soft_call_trigger_spot,
-        put_price,
-        put_trigger_spot,
+        call_price: exercise.call,
+        soft_call_trigger_spot: exercise.call_above,
+        put_price: exercise.put,
+        put_trigger_spot: exercise.put_below,
         reset_trigger_spot,
         reset_floor_conversion_price,
         dilution_ratio,
@@ -280,6 +537,15 @@ pub fn to_ql_step_up_convertible_spec(
 /// Lower a resolved contract to the generic Ayache--Forsyth--Vetzal PDE
 /// specification.  JDCEV's credit elasticity is represented with the sign
 /// convention used by the generic engine (`lambda = lambda_0 exp(-eta x)`).
+/// Uses the first resolved prices of the first remaining call and put as
+/// undated rights. The generic PDE supports an upper spot trigger for a
+/// call. Conditional puts and unrepresentable exercise priorities return
+/// [`CbPricingError::UnsupportedClause`].
+/// Conversion eligibility and unsupported payments follow
+/// [`to_ql_step_up_convertible_spec`].
+/// Its face is the resolved redemption after any inclusive coupon deduction.
+/// It spreads future coupon cash over the remaining life and freezes local
+/// volatility at spot. The power hazard is anchored there, without node caps.
 pub fn to_ql_afv_convertible_spec(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -292,6 +558,8 @@ pub fn to_ql_afv_convertible_spec(
         params.validate().map_err(CbPricingError::Market)?;
     }
     let LoweredConvertibleMarket {
+        conversion_ratio,
+        redemption_cash,
         spot,
         vol,
         maturity,
@@ -299,19 +567,41 @@ pub fn to_ql_afv_convertible_spec(
         div_yield,
         recovery_rate,
     } = lower_convertible_market(contract, market)?;
-    let face_value = contract.state.outstanding_principal;
-    let total_future_coupon: f64 = contract
-        .coupons
-        .iter()
-        .filter(|coupon| coupon.payment_date > contract.valuation_date)
-        .map(|coupon| coupon.amount.unwrap_or(0.0))
-        .sum();
-    let coupon_rate = total_future_coupon / (face_value * maturity).max(1e-12);
-    let base_hazard_rate = market.hazard_rate(0.5 * maturity).max(0.0);
-    let hazard_equity_elasticity = jdcev.map_or(0.0, |params| -params.hazard_equity_elasticity);
+    let face_value = redemption_cash;
+    if face_value <= 0. {
+        return Err(CbPricingError::UnsupportedClause(
+            "generic AFV requires positive redemption cash".into(),
+        ));
+    }
+    let coupon_rate = annual_coupon(
+        coupon_cashflows(contract).map(|(_, cash)| cash).sum(),
+        face_value,
+        maturity,
+    )?;
+    let bond_recovery_rate = ql_math::scaled_math::mul_ratio(
+        recovery_rate,
+        contract.state.outstanding_principal,
+        face_value,
+    );
+    if !bond_recovery_rate.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    let hazard = market.average_hazard_rate(0., maturity);
+    let (vol, base_hazard_rate, hazard_equity_elasticity) = match jdcev {
+        Some(params) => (
+            params.local_volatility(spot, vol),
+            params.local_hazard(spot, hazard),
+            -params.hazard_equity_elasticity,
+        ),
+        None => (vol, hazard, 0.),
+    };
+    if !base_hazard_rate.is_finite() || !vol.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    let exercise = exercise_terms(contract, ScalarEngine::Afv)?;
     Ok(ql_fixed_income::AfvConvertibleBondSpec {
         spot,
-        conversion_ratio: contract.state.conversion_ratio,
+        conversion_ratio,
         face_value,
         coupon_rate,
         maturity,
@@ -321,23 +611,19 @@ pub fn to_ql_afv_convertible_spec(
         base_hazard_rate,
         hazard_equity_elasticity,
         equity_loss_on_default_eta: contract.spec.spec.default_terms.equity_loss.clamp(0.0, 1.0),
-        bond_recovery_rate: recovery_rate,
-        call_price: contract
-            .spec
-            .spec
-            .issuer_calls
-            .first()
-            .map(|call| call.price),
-        soft_call_trigger_spot: contract.spec.spec.issuer_calls.first().and_then(|call| {
-            call.trigger
-                .map(|trigger| trigger.threshold * contract.state.conversion_price)
-        }),
-        put_price: contract.spec.spec.holder_puts.first().map(|put| put.price),
+        bond_recovery_rate,
+        call_price: exercise.call,
+        soft_call_trigger_spot: exercise.call_above,
+        put_price: exercise.put,
     })
 }
 
 /// Price a lowered contract with the generic step-up lattice and return its
-/// value together with six forward-mode AD sensitivities.
+/// value together with six forward-mode AD sensitivities to the lowered
+/// inputs, including effective spot and volatility. Uses the same scalar
+/// schedule as [`to_ql_step_up_convertible_spec`] with the dated contract's
+/// coupon entitlement and priority even for conditional rights. The engine
+/// requires a dilution ratio in `[0, 0.95]`.
 pub fn price_with_ql_step_up_ad_bridge(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -346,18 +632,28 @@ pub fn price_with_ql_step_up_ad_bridge(
     use_goldman_sachs_discounting: bool,
     steps: usize,
 ) -> Result<(ql_fixed_income::StepUpConvertibleValuation<f64>, [f64; 6]), CbPricingError> {
-    crate::pide::require_immediate_conversion(contract)?;
-    let spec = to_ql_step_up_convertible_spec(
+    let spec = lower_step_up(
         contract,
         market,
         dilution,
         reset_floor_conversion_price,
         use_goldman_sachs_discounting,
+        ScalarEngine::StepUpWithPolicy,
     )?;
-    Ok(ql_fixed_income::step_up_convertible_greeks_dual6(
+    ql_fixed_income::try_step_up_convertible_greeks_dual6_with_policy(
         &spec,
         steps.max(1),
-    ))
+        ql_fixed_income::StepUpExercisePolicy {
+            coupon_before_conversion: true,
+            put_precedes_call: contract.event_book.conflict_policy.put_precedes_call(),
+        },
+    )
+    .map_err(|error| match error {
+        ql_fixed_income::ConvertibleBondError::InvalidInput(reason) => {
+            CbPricingError::InvalidRequest(reason.into())
+        }
+        ql_fixed_income::ConvertibleBondError::NonFiniteValue => CbPricingError::NonFiniteResult,
+    })
 }
 
 /// Chinese domestic credit-rating buckets used by the JLT migration model.
@@ -490,6 +786,11 @@ fn validate_rating_migration_spec(
 
 /// Price a convertible across JLT credit-rating states and apply the
 /// continuous-time rating migration distribution over its resolved horizon.
+/// The state probabilities use the exponential of an approximate generator.
+/// Valuation applies a linear adjustment for the change in default probability
+/// to state prices that already include credit risk. If all survivor weights
+/// underflow and distinct surviving values are required, pricing returns a
+/// solver error.
 pub fn price_jlt_rating_migration_cb(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -508,97 +809,69 @@ pub fn price_jlt_rating_migration_cb(
         ));
     }
 
-    let mut generator = [[0.0_f64; 6]; 6];
+    // Keep the exit-rate approximation, then propagate it with exp(Q t).
+    // Default is absorbing, so the last generator row remains zero.
+    // CCB accepts rounded rows within 1e-6. The exponential requires stochastic rows.
+    let mut annual = migration_spec.annual_transition_probabilities.map(|row| {
+        let sum = row.iter().sum::<f64>();
+        row.map(|p| p / sum).to_vec()
+    });
+    annual[5] = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let mut generator = vec![vec![0.0; 6]; 6];
     for i in 0..5 {
-        let diagonal = migration_spec.annual_transition_probabilities[i][i];
-        if diagonal < 1.0 {
-            let scale = migration_spec.risk_neutral_drift_multiplier * (-diagonal.max(1e-6).ln());
-            let denominator = (1.0 - diagonal).max(1e-12);
-            let mut off_diagonal_sum = 0.0;
+        let diagonal = annual[i][i];
+        let exit_mass = annual[i]
+            .iter()
+            .enumerate()
+            .filter_map(|(j, &p)| (i != j).then_some(p))
+            .sum::<f64>();
+        if exit_mass > 0. {
+            // Rare exits survive even when the rounded diagonal equals one.
+            let intensity = if exit_mass < 0.5 {
+                -(-exit_mass).ln_1p()
+            } else {
+                -diagonal.max(1e-6).ln()
+            };
             for j in 0..6 {
-                if j == i {
-                    continue;
+                if j != i {
+                    generator[i][j] = (intensity / exit_mass)
+                        * annual[i][j]
+                        * migration_spec.risk_neutral_drift_multiplier;
                 }
-                let value =
-                    scale * migration_spec.annual_transition_probabilities[i][j] / denominator;
-                generator[i][j] = value;
-                off_diagonal_sum += value;
             }
-            generator[i][i] = -off_diagonal_sum;
+            generator[i][i] = -generator[i].iter().sum::<f64>();
         }
     }
-    let minimum_diagonal = (0..6)
-        .map(|index| generator[index][index])
-        .fold(0.0_f64, f64::min);
-    let base_steps = (52.0 * maturity).ceil().max(32.0);
-    if !base_steps.is_finite() || base_steps > usize::MAX as f64 {
-        return Err(CbPricingError::ResourceLimit(
-            "rating migration horizon has too many integration steps".into(),
-        ));
-    }
-    let mut steps = base_steps as usize;
-    const MAX_MIGRATION_STEPS: usize = 5_000_000;
-    if steps > MAX_MIGRATION_STEPS {
-        return Err(CbPricingError::ResourceLimit(
-            "rating migration horizon exceeds the explicit step budget".into(),
-        ));
-    }
-    while 1.0 + maturity / steps as f64 * minimum_diagonal < 0.5 {
-        let next = steps.saturating_mul(2);
-        if next == steps || next > MAX_MIGRATION_STEPS {
-            return Err(CbPricingError::ResourceLimit(
-                "rating migration step refinement overflowed".into(),
-            ));
-        }
-        steps = next;
-    }
-    let dt = maturity / steps as f64;
-    let mut probabilities = [0.0_f64; 6];
-    probabilities[migration_spec.initial_rating.index()] = 1.0;
-    for _ in 0..steps {
-        let mut next = [0.0_f64; 6];
-        for j in 0..6 {
-            for i in 0..6 {
-                let transition = if i == j {
-                    1.0 + dt * generator[i][i]
-                } else {
-                    dt * generator[i][j]
-                };
-                next[j] += probabilities[i] * transition;
-            }
-        }
-        probabilities = next;
-    }
-    for probability in &mut probabilities {
-        if *probability < 0.0 && *probability > -1e-14 {
-            *probability = 0.0;
-        }
-    }
-    let probability_sum = probabilities.iter().sum::<f64>();
-    if !probability_sum.is_finite() || probability_sum <= 0.0 {
-        return Err(CbPricingError::NonFiniteResult);
-    }
-    for probability in &mut probabilities {
-        *probability /= probability_sum;
-    }
+    let initial_index = migration_spec.initial_rating.index();
+    let (transition, _) = ql_xva::CreditMigrationCalculator::scale_transition_matrix(
+        &annual,
+        &ql_xva::TransitionHorizonScaling::ExplicitGenerator {
+            generator,
+            horizon_years: maturity,
+        },
+    )
+    .map_err(|error| CbPricingError::Solver(format!("rating migration: {error}")))?;
+    let probabilities: [f64; 6] = std::array::from_fn(|j| transition[initial_index][j]);
 
-    let recovery = market
-        .credit_recovery
-        .unwrap_or(contract.spec.spec.default_terms.recovery_rate)
-        .clamp(0.0, 0.95);
+    let recovery = contract.effective_recovery_rate(market);
     if !recovery.is_finite() {
         return Err(CbPricingError::InvalidRequest(
             "credit recovery must be finite".into(),
         ));
     }
-    let loss_given_default = (1.0 - recovery).max(0.05);
+    let mut hazards = [0.; 5];
+    for (hazard, spread) in hazards
+        .iter_mut()
+        .zip(migration_spec.state_credit_spreads_bps)
+    {
+        *hazard = crate::market::hazard_from_spread(spread * 1e-4, recovery)?;
+    }
     let mut state_dirty_prices = [0.0_f64; 5];
     let mut state_clean_prices = [0.0_f64; 5];
-    let accrued_interest_cash = per_100_to_cash(contract, accrued_interest_per_100(contract));
+    let accrued_interest_cash = contract.accrued_cash();
     let mut fast_request = *request;
     fast_request.risk.include_greeks = false;
-    for state in 0..5 {
-        let hazard = (migration_spec.state_credit_spreads_bps[state] * 1e-4) / loss_given_default;
+    for (state, hazard) in hazards.into_iter().enumerate() {
         let credit_curve =
             SurvivalProbabilityCurve::try_new(market.valuation_date, vec![maturity], vec![hazard])
                 .map_err(|_| {
@@ -613,25 +886,38 @@ pub fn price_jlt_rating_migration_cb(
         state_clean_prices[state] = report.model_price - accrued_interest_cash;
     }
 
-    let initial_index = migration_spec.initial_rating.index();
     let static_rating_dirty_price = state_dirty_prices[initial_index];
-    let non_default_probability = probabilities[..5].iter().sum::<f64>();
-    let non_default_value = probabilities[..5]
-        .iter()
-        .enumerate()
-        .map(|(state, probability)| {
-            probability / non_default_probability.max(1e-12) * state_dirty_prices[state]
-        })
-        .sum::<f64>();
-    let initial_hazard =
-        (migration_spec.state_credit_spreads_bps[initial_index] * 1e-4) / loss_given_default;
-    let static_default_probability = 1.0 - (-initial_hazard * maturity).exp();
-    let recovery_value = contract.state.outstanding_principal
-        * (1.0 - loss_given_default)
-        * market.discount_factor(maturity);
-    let migration_adjusted_dirty_price = non_default_value
-        + (probabilities[CreditRatingBucket::Default.index()] - static_default_probability)
-            * (recovery_value - non_default_value);
+    let initial_hazard = hazards[initial_index];
+    let static_default_probability = -(-initial_hazard * maturity).exp_m1();
+    let recovery_value =
+        contract.state.outstanding_principal * recovery * market.discount_factor(maturity);
+    let default_change =
+        probabilities[CreditRatingBucket::Default.index()] - static_default_probability;
+    let survival = probabilities[..5].iter().sum::<f64>();
+    let conditional_value = if survival > 0. {
+        probabilities[..5]
+            .iter()
+            .zip(state_dirty_prices)
+            .map(|(p, price)| p / survival * price)
+            .sum::<f64>()
+    } else if default_change == 1.
+        || state_dirty_prices
+            .iter()
+            .all(|&price| price == static_rating_dirty_price)
+        || annual[initial_index][..5]
+            .iter()
+            .enumerate()
+            .all(|(i, &p)| i == initial_index || p == 0.)
+    {
+        // Even when survival underflows, the only possible surviving price may be known.
+        static_rating_dirty_price
+    } else {
+        return Err(CbPricingError::Solver(
+            "rating migration survival underflow".into(),
+        ));
+    };
+    let migration_adjusted_dirty_price =
+        conditional_value + default_change * (recovery_value - conditional_value);
     let migration_adjusted_clean_price = migration_adjusted_dirty_price - accrued_interest_cash;
     let rating_migration_pnl_drag = migration_adjusted_dirty_price - static_rating_dirty_price;
     let one_notch_downgrade_pnl = state_dirty_prices
@@ -688,17 +974,19 @@ pub struct AscotCashflowScheduleReport {
     pub ascot_time_value_over_intrinsic: f64,
     pub implied_breakeven_asset_swap_spread_bps: f64,
     pub credit_buyer_spread_dv01: f64,
+    /// Cash derivative per unit change in the quoted stock price.
     pub ascot_option_delta_per_unit: f64,
     pub ascot_effective_leverage_multiple: f64,
 }
 
-/// Price a convertible asset-swap credit strip and its American recall option
-/// on a recombining equity tree.
+/// Price the future credit strip and its American recall option. Opening
+/// payments are excluded from a newly written term sheet.
 pub fn price_convertible_asset_swap_schedule(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
     spec: &AscotTermSheetSpec,
 ) -> Result<AscotCashflowScheduleReport, CbPricingError> {
+    contract.validate_market_identity(market)?;
     market
         .validate_for_pricing()
         .map_err(CbPricingError::Market)?;
@@ -740,17 +1028,7 @@ pub fn price_convertible_asset_swap_schedule(
         {
             continue;
         }
-        let time = contract
-            .event_grid
-            .dates
-            .iter()
-            .zip(contract.event_grid.times.iter())
-            .find(|(date, _)| **date == event.date)
-            .map(|(_, time)| *time)
-            .unwrap_or_else(|| (event.date - contract.valuation_date) as f64 / 365.0);
-        // `resolve_contract` has already applied the post-redemption
-        // principal schedule to every event.  Scaling once more here used to
-        // replay amortisation and distorted both the strip and the option.
+        let time = (event.date - contract.valuation_date) as f64 / 365.0;
         let cash = event.cash_amount;
         if !time.is_finite() || time <= 0.0 || !cash.is_finite() {
             return Err(CbPricingError::InvalidRequest(
@@ -817,25 +1095,17 @@ pub fn price_convertible_asset_swap_schedule(
         )));
     }
     let r = market.instantaneous_rate(0.0, maturity);
-    let q = market.borrow_rate(0.5 * maturity).unwrap_or(0.0);
+    let q = market.average_carry_drain(maturity, r, base_sigma)?;
     let r_opt = r + 1e-4 * spec.equity_buyer_funding_spread_bps;
     let steps = spec.american_exercise_steps;
     let dt = maturity / steps as f64;
-    let root_dt = dt.sqrt();
-    // Symmetric two-point step with an exact discounted first moment.  Unlike
-    // a clipped CRR probability this remains a martingale for very small
-    // volatility and for either sign of the carry.
-    let shock = sigma * root_dt;
-    // Use distinct up/down factors.  A reciprocal pair is only a martingale
-    // when carry is zero; with non-zero carry it would replace
-    // E[S_{t+dt}/S_t] by cosh((r-q)dt), producing a material zero-vol bias.
-    // The common log shift keeps the two-point first moment exactly at the
-    // discounted forward for every sigma, including sigma -> 0.
+    // Symmetric shocks with exactly the forward first moment, including sigma = 0.
+    let shock = sigma * dt.sqrt();
     let forward_log = (r - q) * dt - shock.cosh().ln();
     let up = (forward_log + shock).exp();
     let down = (forward_log - shock).exp();
     let p = 0.5;
-    let cb_discount = (-(r + market.hazard_rate(0.5 * maturity).max(0.0)) * dt).exp();
+    let cb_discount = (-(r + market.average_hazard_rate(0.0, maturity)) * dt).exp();
     let option_discount = (-r_opt * dt).exp();
 
     let baseline_config = TfLatticeConfig {
@@ -844,156 +1114,127 @@ pub fn price_convertible_asset_swap_schedule(
         include_convergence: false,
         ..TfLatticeConfig::default()
     };
-    let baseline_current_market = {
+    // The frozen quote offset cancels in the CB delta. Only the two bumped
+    // prices require the separate TF model.
+    let cb_price = |relative: f64| {
         let mut bumped = market.clone();
-        if let Some(terms) = bumped.cross_currency {
-            bumped.spot = spot / terms.parity_fx_multiplier();
-        } else {
-            bumped.spot = spot;
-        }
+        bumped.spot *= relative;
         if let Some(surface) = bumped.equity_surface.as_mut() {
             surface.spot = bumped.spot;
         }
-        bumped
-    };
-    let baseline_current = price_tf_lattice(
-        contract,
-        &baseline_current_market,
-        &baseline_config,
-        &DiagnosticsRequest::default(),
-    )?
-    .total_price;
-    let credit_floor_offset = spec.cb_market_dirty_price - baseline_current;
-
-    let price_ascot_option_for_spot = |spot_override: f64| {
-        if !spot_override.is_finite() || spot_override <= 0.0 {
-            return Err(CbPricingError::InvalidRequest(
-                "ASCOT spot override must be finite and positive".into(),
-            ));
-        }
-        let mut bumped_market = market.clone();
-        if let Some(terms) = bumped_market.cross_currency {
-            bumped_market.spot = spot_override / terms.parity_fx_multiplier();
-        } else {
-            bumped_market.spot = spot_override;
-        }
-        if let Some(surface) = bumped_market.equity_surface.as_mut() {
-            surface.spot = bumped_market.spot;
-        }
-        let baseline_price = price_tf_lattice(
+        price_tf_lattice(
             contract,
-            &bumped_market,
+            &bumped,
             &baseline_config,
             &DiagnosticsRequest::default(),
-        )?
-        .total_price;
-        let underlying_cb_model_price = baseline_price + credit_floor_offset;
+        )
+        .map(|report| report.total_price)
+    };
+    let spot_up = spot * 1.005;
+    let spot_down = spot * 0.995;
+    let span = market.spot * 1.005 - market.spot * 0.995;
+    if !span.is_finite() || span <= 0.0 {
+        return Err(CbPricingError::InvalidRequest(
+            "invalid ASCOT spot bump".into(),
+        ));
+    }
+    let cb_delta_per_unit = (cb_price(1.005)? - cb_price(0.995)?) / span;
 
-        let mut remaining_bond_floor = vec![0.0; steps + 1];
-        for (step, floor_slot) in remaining_bond_floor.iter_mut().enumerate() {
-            let time = step as f64 * dt;
-            let remaining_notional = contract.outstanding_principal_after_events_at(time);
-            if step == steps {
-                *floor_slot = remaining_notional;
-                continue;
+    // Use the resolved, adjusted exercise dates and their outstanding-balance prices.
+    let mut call_caps = vec![f64::INFINITY; steps + 1];
+    for event in contract.live_events() {
+        if let EventKind::IssuerCall { price, .. } = event.kind {
+            let time = (event.date - contract.valuation_date) as f64 / 365.0;
+            let step = (time / dt).round() as usize;
+            if step <= steps {
+                call_caps[step] = call_caps[step].min(contract.frozen_notice_price(event, price));
             }
+        }
+    }
+
+    let mut terms = Vec::with_capacity(steps + 1);
+    let horizon_days = (365.0 * maturity).round() as i64;
+    for step in 0..=steps {
+        let time = step as f64 * dt;
+        // Calendar events through this node, without rounding into tomorrow's payment.
+        let days = (horizon_days * step as i64 / steps as i64) as i32;
+        let date = contract.valuation_date.add_days(days);
+        let through = f64::from(days) / 365.0;
+        let principal = contract.outstanding_principal_after_events_at(through);
+        let ratio = if contract.conversion_is_available(date) {
+            crate::resolve::conversion_terms_at(contract, Some(date), true).1
+        } else {
+            0.0
+        };
+        let strike = principal
+            + initial_swap_penalty
+                * (1.0 - time / maturity)
+                    .max(0.0)
+                    .powf(spec.recall_penalty_amortization_power);
+        let floor = if step == steps {
+            principal
+        } else {
             let discount_time = market.discount_factor(time);
             if !discount_time.is_finite() || discount_time <= 0.0 {
-                return Err(CbPricingError::Market(CbMarketError::InvalidMarketInput(
+                return Err(CbMarketError::InvalidMarketInput(
                     "ASCOT tree discount factor must be finite and positive".into(),
-                )));
+                )
+                .into());
             }
-            *floor_slot = cashflows
+            cashflows
                 .iter()
-                .filter(|(cash_time, _, _)| *cash_time > time)
+                .filter(|(cash_time, _, _)| *cash_time > through)
                 .map(|(cash_time, cash, discount)| {
                     cash * discount / discount_time
                         * (-1e-4 * spec.asset_swap_spread_bps * (cash_time - time)).exp()
                 })
-                .sum::<f64>();
-            if !floor_slot.is_finite() {
-                return Err(CbPricingError::NonFiniteResult);
-            }
-        }
-
-        let mut cb_values = vec![0.0; steps + 1];
-        let mut ascot_values = vec![0.0; steps + 1];
-        let final_strike = contract.outstanding_principal_after_events_at(maturity);
-        let node_spot = |level: usize, index: usize| {
-            spot_override * up.powi(index as i32) * down.powi((level - index) as i32)
+                .sum::<f64>()
         };
-        for j in 0..=steps {
-            let node_spot = node_spot(steps, j);
-            let parity = contract.state.conversion_ratio * node_spot;
-            let cb_value = parity.max(final_strike);
-            cb_values[j] = cb_value;
-            ascot_values[j] = (cb_value - final_strike).max(0.0);
-        }
-
-        let call_cap = contract
-            .spec
-            .spec
-            .issuer_calls
-            .iter()
-            .filter_map(|call| {
-                // Call prices in the resolved specification are scaled by the
-                // principal schedule in the same way as cashflow events.
-                let price = call.price * face / face_per_unit;
-                price.is_finite().then_some(price)
-            })
-            .min_by(f64::total_cmp);
-        for step in (0..steps).rev() {
-            let time = step as f64 * dt;
-            let remaining_floor = remaining_bond_floor[step];
-            let remaining_notional = contract.outstanding_principal_after_events_at(time);
-            let recall_strike = remaining_notional
-                + initial_swap_penalty
-                    * (1.0 - time / maturity)
-                        .max(0.0)
-                        .powf(spec.recall_penalty_amortization_power);
-            let call_window_active = contract.state.soft_call_active
-                || contract.spec.spec.issuer_calls.iter().any(|call| {
-                    let start = (call.start_date - contract.valuation_date).max(0) as f64 / 365.0;
-                    let end = (call.end_date - contract.valuation_date).max(0) as f64 / 365.0;
-                    time + 0.5 * dt >= start && time - 0.5 * dt <= end
-                });
-            for j in 0..=step {
-                let node_spot = node_spot(step, j);
-                let parity = contract.state.conversion_ratio * node_spot;
-                let cb_cont = cb_discount * (p * cb_values[j + 1] + (1.0 - p) * cb_values[j]);
-                let mut cb_value = cb_cont.max(parity).max(remaining_floor);
-                if call_window_active && let Some(cap) = call_cap {
-                    cb_value = cb_value.min(cap.max(parity));
-                }
-                let ascot_cont =
-                    option_discount * (p * ascot_values[j + 1] + (1.0 - p) * ascot_values[j]);
-                let ascot_exercise = (parity.max(cb_value) - recall_strike).max(0.0);
-                cb_values[j] = cb_value;
-                ascot_values[j] = ascot_cont.max(ascot_exercise);
-            }
-        }
-
-        // The observed CB quote is frozen for this spot Greek. Its immediate
-        // exercise floor therefore has zero spot derivative at every bump.
-        let option_value = ascot_values[0].max(intrinsic_ascot_option_value);
-        if !option_value.is_finite() || !underlying_cb_model_price.is_finite() {
+        if ![floor, strike, ratio].into_iter().all(f64::is_finite) {
             return Err(CbPricingError::NonFiniteResult);
         }
-        Ok((option_value, underlying_cb_model_price))
+        terms.push((ratio, floor, strike));
+    }
+
+    let mut cb_values = vec![0.0; steps + 1];
+    let mut ascot_values = vec![0.0; steps + 1];
+    let mut option_price = |spot_override: f64| {
+        for step in (0..=steps).rev() {
+            let (ratio, floor, strike) = terms[step];
+            for j in 0..=step {
+                let node_spot = spot_override * up.powi(j as i32) * down.powi((step - j) as i32);
+                let parity = ratio * node_spot;
+                let (cb_cont, option_cont) = if step == steps {
+                    (0.0, 0.0)
+                } else {
+                    (
+                        cb_discount * (p * cb_values[j + 1] + (1.0 - p) * cb_values[j]),
+                        option_discount * (p * ascot_values[j + 1] + (1.0 - p) * ascot_values[j]),
+                    )
+                };
+                if ![parity, cb_cont, option_cont]
+                    .into_iter()
+                    .all(f64::is_finite)
+                {
+                    return Err(CbPricingError::NonFiniteResult);
+                }
+                let cb_value = cb_cont.max(floor).min(call_caps[step]).max(parity);
+                cb_values[j] = cb_value;
+                ascot_values[j] = option_cont.max(cb_value - strike);
+            }
+        }
+        Ok(ascot_values[0].max(intrinsic_ascot_option_value))
     };
 
-    let (model_ascot_american_option_value, _) = price_ascot_option_for_spot(spot)?;
+    let model_ascot_american_option_value = option_price(spot)?;
     let ascot_time_value_over_intrinsic =
         (model_ascot_american_option_value - intrinsic_ascot_option_value).max(0.0);
-    let bump = 0.005 * spot;
-    let (option_up, cb_up) = price_ascot_option_for_spot(spot + bump)?;
-    let (option_down, cb_down) = price_ascot_option_for_spot((spot - bump).max(1e-8))?;
-    let denominator_delta = 2.0 * bump;
-    let ascot_option_delta_per_unit = (option_up - option_down) / denominator_delta;
-    let cb_delta_per_unit = (cb_up - cb_down) / denominator_delta;
+    let ascot_option_delta_per_unit = (option_price(spot_up)? - option_price(spot_down)?) / span;
+    let cash_floor = per_100_to_cash(contract, 1e-6);
     let ascot_effective_leverage_multiple = (spec.cb_market_dirty_price
-        / model_ascot_american_option_value.max(1e-6))
-        * (ascot_option_delta_per_unit.abs() / cb_delta_per_unit.abs().max(1e-6));
+        / model_ascot_american_option_value.max(cash_floor))
+        * (ascot_option_delta_per_unit.abs()
+            / cb_delta_per_unit.abs().max(cash_floor / market.spot));
 
     let target_credit_strip_pv = if spec.cb_market_dirty_price <= model_ascot_american_option_value
     {
@@ -1063,20 +1304,18 @@ pub fn evaluate_afv_ift_cb_risk(
             "face_per_unit must be finite and positive".into(),
         ));
     }
-    if theta_days.is_some_and(|days| {
-        !days.is_finite()
-            || days <= 0.0
-            || days > f64::from(i32::MAX)
-            || (days - days.round()).abs() > 1e-12
-            || contract
-                .valuation_date
-                .days()
-                .checked_add(days as i32)
-                .is_none()
-    }) {
-        return Err(CbPricingError::InvalidRequest(
-            "theta_days must be a positive whole number within the date range".into(),
-        ));
+    if let Some(days) = theta_days {
+        validate_theta_days(days)?;
+        if contract
+            .valuation_date
+            .days()
+            .checked_add(days as i32)
+            .is_none()
+        {
+            return Err(CbPricingError::InvalidRequest(
+                "theta_days must be a positive whole number within the date range".into(),
+            ));
+        }
     }
     let (ift_greeks, _, mut pde_solves) = crate::afv::price_afv_pde_with_ift_greeks_and_bond_vega(
         contract,
@@ -1104,19 +1343,16 @@ pub fn evaluate_afv_ift_cb_risk(
         pde_solves += count.get();
         theta = (rolled - result.total_price) / days;
     }
-    let parity = contract.state.conversion_ratio * market.effective_spot()
-        / contract.spec.spec.face_per_unit
-        * 100.0;
-    let capability = match result.diagnostics.capability.status {
-        crate::diagnostics::CapabilityStatus::Supported => ModelCapability::Exact,
-        crate::diagnostics::CapabilityStatus::Approximation => ModelCapability::Approximate,
-        _ => ModelCapability::Unsupported,
-    };
+    let (parity, premium, capability) =
+        report_quotes(contract, market, result.total_price, &result.diagnostics)?;
+    if !theta.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
     let valuation = ConvertibleBondReport {
         fair_value: None,
         model_price: result.total_price,
         parity,
-        premium: cash_to_per_100(contract, result.total_price) - parity,
+        premium,
         bond_floor: result.bond_floor,
         equity_value: result.equity_value,
         greeks: Greeks {
@@ -1176,7 +1412,7 @@ pub fn evaluate_conversion_delivery_risk(
     )?;
     let theta_per_day = theta_days
         .map(|days| {
-            let rolled = shift_market(market, days as i32, days as f64 / 365.0)?;
+            let rolled = shift_market(contract, market, days as i32)?;
             let next = crate::pide::price_resolved_conversion_delivery(
                 contract,
                 &rolled,

@@ -36,7 +36,7 @@ pub enum OvernightFutureError {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DatedOvernightFuture {
-    coupon: OvernightCoupon,
+    pub(crate) coupon: OvernightCoupon,
 }
 
 impl DatedOvernightFuture {
@@ -126,11 +126,13 @@ impl DatedOvernightFuture {
         {
             return Ok(T::zero());
         }
-        let quote = (T::one() - (self.rate(market)? + convexity)) * 100.;
-        quote
-            .all_lanes_finite()
-            .then_some(quote)
-            .ok_or(OvernightFutureError::InvalidQuote)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let quote = (T::one() - (self.rate(market)? + convexity)) * 100.;
+            quote
+                .all_lanes_finite()
+                .then_some(quote)
+                .ok_or(OvernightFutureError::InvalidQuote)
+        })
     }
     /// Final unrounded price from fixings only, without a model convexity
     /// adjustment. The curve is not used. On publication day a fixing is required.
@@ -225,10 +227,12 @@ impl OvernightFutureRateHelper {
         &self,
         curve: &impl YieldTermStructure<T>,
     ) -> Result<T, OvernightFutureError> {
-        let x = self.implied_quote(curve)? - self.quote;
-        x.all_lanes_finite()
-            .then_some(x)
-            .ok_or(OvernightFutureError::InvalidQuote)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let x = self.implied_quote(curve)? - self.quote;
+            x.all_lanes_finite()
+                .then_some(x)
+                .ok_or(OvernightFutureError::InvalidQuote)
+        })
     }
 }
 crate::dated_swap_helper::impl_single_curve_helper!(

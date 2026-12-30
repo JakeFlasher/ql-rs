@@ -182,7 +182,8 @@ pub(in crate::deep_and_signature_hedging) fn smooth_cvar_loss_scale(
         .iter()
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
-    let payoff_spread = (max_p - min_p).max(0.0);
+    // Both endpoints can be finite while their spread overflows the continuation scale.
+    let payoff_spread = (max_p - min_p).min(f64::MAX);
     let payoff_mag = min_p.abs().max(max_p.abs());
     let ds_scale = prob
         .ds
@@ -454,104 +455,84 @@ fn is_newton_krylov_step_at_machine_floor(
         )
 }
 
-#[allow(clippy::too_many_arguments)]
+// A failed Newton direction can be retried along the normalized negative gradient.
+// Reduced CVaR stages cap consecutive retries to avoid stalling near a kink.
+fn line_search_with_fallback(
+    grad: &[f64],
+    g_inf: f64,
+    step: &DVector<f64>,
+    dir_deriv: f64,
+    used_sd: bool,
+    consecutive: Option<&mut usize>,
+    mut search: impl FnMut(&DVector<f64>, f64, bool) -> bool,
+) -> bool {
+    if search(step, dir_deriv, false) {
+        if let Some(count) = consecutive {
+            *count = 0;
+        }
+        return true;
+    }
+    if used_sd || g_inf <= 0.0 || consecutive.as_deref().is_some_and(|&n| n >= 3) {
+        return false;
+    }
+    let sd = DVector::from_fn(grad.len(), |i, _| -grad[i] / g_inf);
+    if !search(&sd, dot_slice(grad, sd.as_slice()), true) {
+        return false;
+    }
+    if let Some(count) = consecutive {
+        *count += 1;
+    }
+    true
+}
+
 fn run_reduced_smooth_cvar_newton_krylov(
     prob: &ConvexSignatureProblem<'_>,
     alpha: f64,
     eta: f64,
     eps_override: Option<f64>,
-    loss_scale: f64,
-    feat_sens: &[f64],
     theta: &mut [f64],
     stage_tol: f64,
     stage_max: usize,
-) -> Result<(usize, f64, bool), DeepHedgingError> {
-    let p_dim = prob.theta_dim;
-    let eps_cur = eps_override.unwrap_or(prob.config.friction.smoothing_eps);
-    let (mut it_used, mut last_g_inf, mut converged) = (0usize, f64::INFINITY, false);
-
-    let mut consec_sd = 0usize;
-    for iter in 0..stage_max {
-        it_used = iter;
+) -> Result<usize, DeepHedgingError> {
+    let mut it_used = 0;
+    let mut consec_sd = 0;
+    for _ in 0..stage_max {
         let mf = prob.eval_matrix_free_reduced_cvar(theta, alpha, eta, eps_override)?;
-        last_g_inf = inf_norm(&mf.grad);
-        if last_g_inf <= stage_tol {
-            converged = true;
+        let g_inf = inf_norm(&mf.grad);
+        if g_inf <= stage_tol {
             break;
         }
-        let cg_tol = if last_g_inf > 1e-2 { 1e-4 } else { 1e-8 };
-        let (step, dir_deriv, rel_resid, used_sd) =
+        let cg_tol = if g_inf > 1e-2 { 1e-4 } else { 1e-8 };
+        let (step, dir_deriv, _, used_sd) =
             solve_matrix_free_newton_step(prob, &mf, &mf.grad, cg_tol);
-        let mut accepted = line_search_reduced_smooth_cvar(
-            prob,
-            alpha,
-            eta,
-            eps_override,
-            theta,
-            mf.obj,
-            last_g_inf,
+        if !line_search_with_fallback(
+            &mf.grad,
+            g_inf,
             &step,
             dir_deriv,
-            false,
-        );
-        if accepted {
-            consec_sd = 0;
-        } else if !used_sd && last_g_inf > 0.0 && consec_sd < 3 {
-            let sd = DVector::from_fn(p_dim, |i, _| -mf.grad[i] / last_g_inf);
-            let sd_dd: f64 = mf.grad.iter().zip(sd.iter()).map(|(&g, &d)| g * d).sum();
-            accepted = line_search_reduced_smooth_cvar(
-                prob,
-                alpha,
-                eta,
-                eps_override,
-                theta,
-                mf.obj,
-                last_g_inf,
-                &sd,
-                sd_dd,
-                true,
-            );
-            if accepted {
-                consec_sd += 1;
-            }
-        }
-        if !accepted {
-            let delta_scale = prob.max_abs_delta(theta);
-            let (caps, obj_scale) = prob.smooth_cvar_grad_caps(
-                &coord_sens_from_g_paths(&mf.eval.g_paths, prob.theta_dim),
-                feat_sens,
-                alpha,
-                eta,
-                loss_scale,
-                eps_cur,
-                delta_scale,
-                stage_tol,
-                false,
-            );
-            let (check_step, check_dd, check_rel) = if rel_resid > 1e-2 || used_sd {
-                let (s_tight, dd_tight, r_tight, _) =
-                    solve_matrix_free_newton_step(prob, &mf, &mf.grad, 1e-9);
-                (s_tight, dd_tight, r_tight)
-            } else {
-                (step, dir_deriv, rel_resid)
-            };
-            let exact_dec =
-                (check_rel == 0.0 && check_dd.is_finite() && check_dd < 0.0).then_some(-check_dd);
-            converged = is_newton_krylov_step_at_machine_floor(
-                theta,
-                &mf.grad,
-                check_step.as_slice(),
-                exact_dec,
-                check_rel,
-                stage_tol,
-                &caps,
-                obj_scale,
-                None,
-            );
+            used_sd,
+            Some(&mut consec_sd),
+            |dir, dd, strict| {
+                line_search_reduced_smooth_cvar(
+                    prob,
+                    alpha,
+                    eta,
+                    eps_override,
+                    theta,
+                    mf.obj,
+                    g_inf,
+                    dir,
+                    dd,
+                    strict,
+                )
+            },
+        ) {
             break;
         }
+        it_used += 1;
     }
-    Ok((it_used, last_g_inf, converged))
+    // Convergence is checked on the joint (theta, w) problem after continuation.
+    Ok(it_used)
 }
 
 fn run_matrix_free_convex_newton_krylov(
@@ -562,12 +543,10 @@ fn run_matrix_free_convex_newton_krylov(
     stage_tol: f64,
     stage_max: usize,
 ) -> Result<(usize, f64, bool), DeepHedgingError> {
-    let dim = z.len();
     let eps_cur = eps_override.unwrap_or(prob.config.friction.smoothing_eps);
     let (mut it_used, mut last_g_inf, mut converged) = (0usize, f64::INFINITY, false);
 
-    for iter in 0..stage_max {
-        it_used = iter;
+    for _ in 0..stage_max {
         let mf = prob.eval_matrix_free_convex(z, eps_override)?;
         last_g_inf = inf_norm(&mf.grad);
         if last_g_inf <= stage_tol {
@@ -577,23 +556,22 @@ fn run_matrix_free_convex_newton_krylov(
         let cg_tol = if last_g_inf > 1e-2 { 1e-4 } else { 1e-8 };
         let (step, dir_deriv, rel_resid, used_sd) =
             solve_matrix_free_newton_step(prob, &mf, &mf.grad, cg_tol);
-        let mut accepted =
-            line_search_secant_zoom(z, mf.obj, last_g_inf, &step, dir_deriv, false, |cand| {
-                let ev = prob
-                    .eval_obj_grad_hess_with_overrides(cand, false, None, eps_override)
-                    .ok()?;
-                Some((ev.obj, ev.grad))
-            });
-        if !accepted && !used_sd && last_g_inf > 0.0 {
-            let sd = DVector::from_fn(dim, |i, _| -mf.grad[i] / last_g_inf);
-            let sd_dd: f64 = mf.grad.iter().zip(sd.iter()).map(|(&g, &d)| g * d).sum();
-            accepted = line_search_secant_zoom(z, mf.obj, last_g_inf, &sd, sd_dd, true, |cand| {
-                let ev = prob
-                    .eval_obj_grad_hess_with_overrides(cand, false, None, eps_override)
-                    .ok()?;
-                Some((ev.obj, ev.grad))
-            });
-        }
+        let accepted = line_search_with_fallback(
+            &mf.grad,
+            last_g_inf,
+            &step,
+            dir_deriv,
+            used_sd,
+            None,
+            |dir, dd, strict| {
+                line_search_secant_zoom(z, mf.obj, last_g_inf, dir, dd, strict, |cand| {
+                    let ev = prob
+                        .eval_obj_grad_hess_with_overrides(cand, false, None, eps_override)
+                        .ok()?;
+                    Some((ev.obj, ev.grad))
+                })
+            },
+        );
         if !accepted {
             let delta_scale = prob.max_abs_delta(z);
             if let Some((caps, friction_scale)) =
@@ -622,6 +600,12 @@ fn run_matrix_free_convex_newton_krylov(
             }
             break;
         }
+        it_used += 1;
+    }
+    if it_used == stage_max {
+        // The last accepted update exhausted the budget after the gradient was measured.
+        last_g_inf = inf_norm(&prob.eval_matrix_free_convex(z, eps_override)?.grad);
+        converged = last_g_inf <= stage_tol;
     }
     Ok((it_used, last_g_inf, converged))
 }
@@ -829,13 +813,11 @@ fn polish_smooth_cvar_sub_ulp(
     }
     let mut theta_pol = best_z[..p_dim].to_vec();
     if use_matrix_free {
-        let (pit, _, _) = run_reduced_smooth_cvar_newton_krylov(
+        let pit = run_reduced_smooth_cvar_newton_krylov(
             prob,
             alpha,
             target_eta,
             None,
-            loss_scale,
-            feat_sens,
             &mut theta_pol,
             grad_tol,
             4,
@@ -910,6 +892,7 @@ fn polish_smooth_cvar_sub_ulp(
         ) {
             break;
         }
+        *total_iters = total_iters.saturating_add(1);
         if let Ok((fc, gc, w_r)) =
             prob.eval_projected_smooth_cvar_joint(&theta_pol, alpha, target_eta, None)
             && fc.is_finite()
@@ -1064,8 +1047,8 @@ fn solve_smooth_cvar_signature_problem(
             prev_eps = eps_stage;
             if !conv_l {
                 let nk_max = if is_final { max_iters.max(40) } else { 40 };
-                let (it_nk, _, _) = run_reduced_smooth_cvar_newton_krylov(
-                    prob, alpha, eta, eps_ov, loss_scale, &feat_sens, &mut theta, stage_tol, nk_max,
+                let it_nk = run_reduced_smooth_cvar_newton_krylov(
+                    prob, alpha, eta, eps_ov, &mut theta, stage_tol, nk_max,
                 )?;
                 total_iters = total_iters.saturating_add(it_nk);
             }
@@ -1121,14 +1104,13 @@ fn solve_smooth_cvar_signature_problem(
                               theta: &mut [f64],
                               stage_tol: f64,
                               stage_max: usize|
-     -> Result<(usize, f64, bool), DeepHedgingError> {
+     -> Result<(usize, bool), DeepHedgingError> {
         let eps_cur = eps_ov.unwrap_or(target_eps);
-        let (mut last_g_inf, mut it_used, mut stage_conv) = (f64::INFINITY, 0usize, false);
+        let (mut it_used, mut stage_conv) = (0usize, false);
         let mut consec_sd = 0usize;
-        for iter in 0..stage_max {
-            it_used = iter;
+        for _ in 0..stage_max {
             let mf = prob.eval_matrix_free_reduced_cvar(theta, alpha, eta, eps_ov)?;
-            last_g_inf = inf_norm(&mf.grad);
+            let last_g_inf = inf_norm(&mf.grad);
             if last_g_inf <= stage_tol {
                 stage_conv = true;
                 break;
@@ -1136,39 +1118,31 @@ fn solve_smooth_cvar_signature_problem(
             let whitened = (eta < 1e-5 * loss_scale && eps_cur >= 1e-6)
                 .then(|| prob.solve_dense_cvar_reduced_whitened(&mf, &mf.grad))
                 .flatten();
-            let (step, dir_deriv, used_sd, exact_dec_sq, dense_hess) =
-                if let Some((s_vec, dec_sq)) = whitened {
-                    if dec_sq > 0.0 {
-                        (DVector::from_vec(s_vec), -dec_sq, false, Some(dec_sq), None)
-                    } else {
-                        let mut h = DMatrix::<f64>::zeros(p_dim, p_dim);
-                        prob.assemble_pathwise_hessian(&mf.eval, &mf.a_w, &mut h);
-                        prob.assemble_oce_hessian(&mf.eval, &mf.oce_op, &mut h);
-                        let (s, dd, sd) = compute_damped_newton_step(&mf.grad, &h);
-                        (s, dd, sd, None, Some(h))
-                    }
-                } else {
-                    let mut h = DMatrix::<f64>::zeros(p_dim, p_dim);
-                    prob.assemble_pathwise_hessian(&mf.eval, &mf.a_w, &mut h);
-                    prob.assemble_oce_hessian(&mf.eval, &mf.oce_op, &mut h);
-                    let (s, dd, sd) = compute_damped_newton_step(&mf.grad, &h);
-                    (s, dd, sd, None, Some(h))
-                };
-            let mut accepted = line_search_reduced_smooth_cvar(
-                prob, alpha, eta, eps_ov, theta, mf.obj, last_g_inf, &step, dir_deriv, false,
+            let (step, dir_deriv, used_sd, exact_dec_sq, dense_hess) = if let Some((s_vec, dec_sq)) =
+                whitened
+                && dec_sq > 0.0
+            {
+                (DVector::from_vec(s_vec), -dec_sq, false, Some(dec_sq), None)
+            } else {
+                let mut h = DMatrix::<f64>::zeros(p_dim, p_dim);
+                prob.assemble_pathwise_hessian(&mf.eval, &mf.a_w, &mut h);
+                prob.assemble_oce_hessian(&mf.eval, &mf.oce_op, &mut h);
+                let (s, dd, sd) = compute_damped_newton_step(&mf.grad, &h);
+                (s, dd, sd, None, Some(h))
+            };
+            let accepted = line_search_with_fallback(
+                &mf.grad,
+                last_g_inf,
+                &step,
+                dir_deriv,
+                used_sd,
+                Some(&mut consec_sd),
+                |dir, dd, strict| {
+                    line_search_reduced_smooth_cvar(
+                        prob, alpha, eta, eps_ov, theta, mf.obj, last_g_inf, dir, dd, strict,
+                    )
+                },
             );
-            if accepted {
-                consec_sd = 0;
-            } else if !used_sd && last_g_inf > 0.0 && consec_sd < 3 {
-                let sd = DVector::from_fn(p_dim, |i, _| -mf.grad[i] / last_g_inf);
-                let sd_dd: f64 = mf.grad.iter().zip(sd.iter()).map(|(&g, &d)| g * d).sum();
-                accepted = line_search_reduced_smooth_cvar(
-                    prob, alpha, eta, eps_ov, theta, mf.obj, last_g_inf, &sd, sd_dd, true,
-                );
-                if accepted {
-                    consec_sd += 1;
-                }
-            }
             if !accepted {
                 let delta_scale = prob.max_abs_delta(theta);
                 let (caps, obj_scale) = prob.smooth_cvar_grad_caps(
@@ -1201,8 +1175,9 @@ fn solve_smooth_cvar_signature_problem(
                 };
                 break;
             }
+            it_used += 1;
         }
-        Ok((it_used, last_g_inf, stage_conv))
+        Ok((it_used, stage_conv))
     };
 
     let mut prev_eps = stages[0].1;
@@ -1222,15 +1197,14 @@ fn solve_smooth_cvar_signature_problem(
             total_iters = total_iters.saturating_add(it_l);
         }
         prev_eps = eps_stage;
-        let (it, _, stage_conv) =
-            run_reduced_newton(eta, eps_ov, &mut theta, stage_tol, stage_max)?;
+        let (it, stage_conv) = run_reduced_newton(eta, eps_ov, &mut theta, stage_tol, stage_max)?;
         total_iters = total_iters.saturating_add(it);
         if is_final && !stage_conv {
             let (lit, _) = run_reduced_smooth_cvar_lbfgs(
                 prob, alpha, eta, eps_ov, loss_scale, &mut theta, 200, grad_tol,
             )?;
             total_iters = total_iters.saturating_add(lit);
-            let (pit, _, _) = run_reduced_newton(eta, eps_ov, &mut theta, grad_tol, 25)?;
+            let (pit, _) = run_reduced_newton(eta, eps_ov, &mut theta, grad_tol, 25)?;
             total_iters = total_iters.saturating_add(pit);
         }
     }
@@ -1257,7 +1231,7 @@ fn solve_smooth_cvar_signature_problem(
     let mut best_z = z.clone();
     let (mut best_g_inf, mut best_f) = (f64::INFINITY, f64::INFINITY);
     let f_tie_tol = |a: f64, b: f64| 64.0 * f64::EPSILON * (1.0 + a.abs().min(b.abs()));
-    for polish in 0..16 {
+    for _ in 0..16 {
         let ev = prob.eval_obj_grad_hess_with_overrides(&z, true, Some(solve_eta), solve_eps_ov)?;
         let hess = ev.hess.as_ref().expect("joint Hessian requested");
         last_grad_inf = inf_norm(&ev.grad);
@@ -1555,9 +1529,7 @@ fn solve_smooth_cvar_signature_problem(
             last_hess = None;
             break;
         }
-        if polish + 1 == 16 {
-            last_hess = None;
-        }
+        total_iters = total_iters.saturating_add(1);
     }
 
     if last_hess.is_none() {
@@ -1737,7 +1709,6 @@ pub(in crate::deep_and_signature_hedging) fn solve_convex_signature_problem(
             (0usize, false, f64::INFINITY, None);
         let mut prev_grad_inf = f64::INFINITY;
         for iter in 0..stage_max {
-            iters = iter;
             let ev = prob.eval_obj_grad_hess_with_overrides(z_vec, true, None, eps_override)?;
             let hess = ev.hess.expect("Hessian requested");
             last_grad_inf = inf_norm(&ev.grad);
@@ -1753,47 +1724,33 @@ pub(in crate::deep_and_signature_hedging) fn solve_convex_signature_problem(
                 break;
             }
             prev_grad_inf = last_grad_inf;
-            let at_floor = at_friction_floor(z_vec, &ev.grad, &hess, stage_tol, eps_cur);
             let (step, dir_deriv, used_sd) = compute_damped_newton_step(&ev.grad, &hess);
-            let mut accepted = line_search_secant_zoom(
-                z_vec,
-                ev.obj,
+            let accepted = line_search_with_fallback(
+                &ev.grad,
                 last_grad_inf,
                 &step,
                 dir_deriv,
-                false,
-                |cand| {
-                    let c_ev = prob
-                        .eval_obj_grad_hess_with_overrides(cand, false, None, eps_override)
-                        .ok()?;
-                    Some((c_ev.obj, c_ev.grad))
-                },
-            );
-            if !accepted && !used_sd && last_grad_inf > 0.0 {
-                let sd = DVector::from_fn(dim, |i, _| -ev.grad[i] / last_grad_inf);
-                let sd_dd: f64 = ev.grad.iter().zip(sd.iter()).map(|(&g, &d)| g * d).sum();
-                accepted = line_search_secant_zoom(
-                    z_vec,
-                    ev.obj,
-                    last_grad_inf,
-                    &sd,
-                    sd_dd,
-                    true,
-                    |cand| {
+                used_sd,
+                None,
+                |dir, dd, strict| {
+                    line_search_secant_zoom(z_vec, ev.obj, last_grad_inf, dir, dd, strict, |cand| {
                         let c_ev = prob
                             .eval_obj_grad_hess_with_overrides(cand, false, None, eps_override)
                             .ok()?;
                         Some((c_ev.obj, c_ev.grad))
-                    },
-                );
-            }
+                    })
+                },
+            );
             if !accepted {
-                if at_floor || (last_grad_inf <= stage_tol * 100.0 && eps_override.is_none()) {
+                if at_friction_floor(z_vec, &ev.grad, &hess, stage_tol, eps_cur)
+                    || (last_grad_inf <= stage_tol * 100.0 && eps_override.is_none())
+                {
                     converged = true;
                     last_hess = Some(hess);
                 }
                 break;
             }
+            iters += 1;
         }
         Ok((iters, last_grad_inf, converged, last_hess))
     };
@@ -1802,6 +1759,7 @@ pub(in crate::deep_and_signature_hedging) fn solve_convex_signature_problem(
     if has_prop && target_eps < 1e-4 {
         let mut z_probe = z.clone();
         let (p_it, p_g, p_conv, p_hess) = run_newton_stage(&mut z_probe, grad_tol, 12, None, true)?;
+        total_iters = p_it;
         if p_conv {
             return Ok(ConvexSolveOutput {
                 z_star: z_probe,

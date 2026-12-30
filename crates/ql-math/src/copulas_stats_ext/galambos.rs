@@ -2,13 +2,13 @@
 //! reduction from independence in log space and the positive upper-tail mass.
 use super::{GalambosCopula, check_param_range, check_unit_prob, clamp_prob_closed};
 use crate::copula_ev::{contact_ratio, wide_log1p};
-use crate::scaled_math::{scaled_exp as dd_exp_coeff, scaled_ln as dd_log_coeff};
+use crate::scaled_math::scaled_ln as dd_log_coeff;
 use crate::{
     MathError,
     copula_ev::{
-        EvMargins, Mode, boundary, centered_log, decay, directional_geometry, independent, loss,
+        EvMargins, Family, Mode, boundary, centered_log, decay, directional_geometry, independent,
+        logistic_scores, loss,
     },
-    copula_tangent::tangent_lift,
 };
 use ql_ad::{Real, ScaledJetCoeff as W};
 use std::f64::consts::LN_2;
@@ -62,41 +62,6 @@ impl NegativeLogistic {
                 v.clamp((p.min(q) - (1. - p.max(q))).max(0.), p.min(q))
             }
         }
-    }
-    // A θ-slope vanishes on a radial surface, not just at a parameter
-    // boundary. Recover the actual binary margin displacements and entropy
-    // before cancellation in J[x−(1+T)w]+wz log(x/y).
-    fn contact_theta(&self, p: f64, q: f64) -> (W, W) {
-        let t = self.theta;
-        let one = w(1.);
-        let log_mark = |p: f64| {
-            if self.upper && p < 0.125 {
-                -wide_log1p(w(-p))
-            } else {
-                -dd_log_coeff(if self.upper { one - w(p) } else { w(p) })
-            }
-        };
-        let x = log_mark(p);
-        let y = log_mark(q);
-        let d = if self.margins.d.abs() < 0.125 {
-            contact_ratio(p, q, self.upper, self.margins.d)
-        } else {
-            dd_log_coeff(x / y)
-        };
-        let positive = d.hi >= 0.;
-        let h = if positive { d * t } else { -d * t };
-        let e = dd_exp_coeff(-h);
-        let a = one / (one + e);
-        let sm = e * a;
-        let (wx, z) = if positive { (sm, a) } else { (a, sm) };
-        let soft = wide_log1p(e);
-        let power = (if positive { y } else { x }) * dd_exp_coeff(-soft / t);
-        let j = (soft + sm * h) / t / t;
-        let cross = wx * z * d;
-        (
-            power / x * (j * (x - (one + power) * wx) + cross),
-            power / y * (j * (y - (one + power) * z) - cross),
-        )
     }
     fn jet<T: Real>(self, args: [T; 3], value: f64, mode: Mode) -> T {
         let EvMargins { u, v, x, y, dx, d } = self.margins;
@@ -206,7 +171,7 @@ impl NegativeLogistic {
         let contact =
             near(gtheta, power * ax + px, px * z * d) || near(ktheta, power * ay + py, py * wx * d);
         if contact {
-            (gtheta, ktheta) = self.contact_theta(p, q);
+            (gtheta, ktheta) = logistic_scores::<true>(p, q, self.upper, d, t);
         }
         let hu = -fx * px * iu * (ax + n * z / x);
         let cv = norm * (ax * ay + spectral);
@@ -279,12 +244,17 @@ impl NegativeLogistic {
             let ctheta =
                 px * z * (one + n * (one + power) * j - (w(t) * imbalance + z) * d) - wz * d * cx;
             let mix = |ell: W, m: W, dinc: W| fx * (ell * gtheta + jt * ax * m + ctheta * dinc);
+            // px+rx=wx. Near u=1, center 3*x*px-3*z as well so
+            // the theta=1, y=1 limit survives in the conditional slope.
+            let score = if x < 0.125 && d < -0.125 {
+                let gap = w((ym - ((t - 1.) * d).exp_m1()) / y) - loss(s);
+                (wx - z) * (t - 1.) + wx * x * gap * 3.
+            } else {
+                px * (3. * xm) - ti - rx * 3.
+            };
             g = [hu, cv, gu];
             hh = [
-                fx * px
-                    * iu
-                    * iu
-                    * (ax * (one + px) + n * z / x / x * (px * (3. * xm) - ti - rx * 3.)),
+                fx * px * iu * iu * (ax * (one + px) + n * z / x / x * score),
                 uv,
                 mix(l1, -wx * ku, -ku),
                 vv,
@@ -401,7 +371,7 @@ impl NegativeLogistic {
                 hh[3] = tang[3] - hh[1];
             }
         }
-        tangent_lift(args, value, g, hh, 1., tang)
+        Family::NegativeLogistic.lift(args, value, mode, g, hh, tang)
     }
 }
 impl<T: Real> GalambosCopula<T> {
@@ -441,6 +411,9 @@ impl<T: Real> GalambosCopula<T> {
         }
         let ln2 = w(LN_2) + w(2.319_046_813_846_299_6e-17);
         let v = exp(-LN_2 / p);
+        if T::derivative_order() > 2 {
+            return crate::copulas::at_value(v.to_f64(), (-T::from_f64(LN_2) / t).exp());
+        }
         let g = v * ln2 / p / p;
         T::lift_jet2_fn(
             &[t],

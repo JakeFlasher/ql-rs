@@ -95,6 +95,135 @@ fn assert_dual_grad_vs_fd<F, G>(
 // =============================================================================
 
 #[test]
+fn worstof_swap_coupons_calls_and_knock_ins_share_an_observation() {
+    let start = d(2025, 1, 2);
+    let first = start.add_days(180);
+    let end = start.add_days(365);
+    let c = Dual::<1>::from_value;
+    let mut market = WorstOfSwapMarket::from_flat(
+        start,
+        end,
+        DayCounter::Act365Fixed,
+        c(0.),
+        &[Dual::variable(1., 0)],
+        &[c(0.)],
+        &[c(0.2)],
+        equicorr(1, c(0.)),
+    )
+    .unwrap();
+    market.assets[0].variance_curve =
+        EquityVarianceCurve::new(start, DayCounter::Act365Fixed, vec![(end, c(0.))]).unwrap();
+    let mut swap = DatedWorstOfBasketSwap::new(
+        c(1.),
+        vec![c(1.)],
+        vec![
+            WorstOfSwapObsDate::new(first, first, 1., c(1.), c(0.04), Some(c(1.)), c(0.)),
+            WorstOfSwapObsDate::new(end, end, 1., c(0.), c(0.02), None, c(0.)),
+        ],
+        true,
+        WorstOfSwapKnockInStyle::None,
+        c(1.),
+        c(1.5),
+    )
+    .unwrap();
+    let cfg = |eps| WorstOfSwapMcConfig {
+        num_paths: 5,
+        indicator_eps: eps,
+        ..Default::default()
+    };
+    let r = swap.price_qmc(&market, &cfg(0.01)).unwrap();
+    // At the first date, either collect 4% or roll all of it into 6%.
+    assert_close(r.structured_leg_npv.val, 0.05, 1e-14, "shared coupon");
+    assert_close(
+        r.structured_leg_npv.d[0],
+        -0.5,
+        1e-13,
+        "shared coupon delta",
+    );
+    assert_close(
+        swap.price_qmc(&market, &cfg(0.))
+            .unwrap()
+            .structured_leg_npv
+            .val,
+        0.04,
+        1e-14,
+        "call tie",
+    );
+    swap.schedule.pop();
+    for (style, hard) in [
+        (WorstOfSwapKnockInStyle::European, 0.5),
+        (WorstOfSwapKnockInStyle::Bermudan, 0.),
+    ] {
+        swap.knock_in_style = style;
+        swap.schedule[0].autocall_barrier = None;
+        assert_close(
+            swap.price_qmc(&market, &cfg(0.))
+                .unwrap()
+                .downside_put_npv
+                .val,
+            hard,
+            1e-14,
+            "KI tie",
+        );
+        swap.schedule[0].autocall_barrier = Some(c(1.));
+        let r = swap.price_qmc(&market, &cfg(0.01)).unwrap();
+        assert_close(
+            r.downside_put_npv.val,
+            0.25,
+            1e-14,
+            "shared survival and KI",
+        );
+        assert_close(r.downside_put_npv.d[0], -13., 1e-12, "joint put delta");
+    }
+}
+
+#[test]
+fn worstof_swap_preserves_small_funding_and_large_finite_redemptions() {
+    let start = d(2025, 1, 2);
+    let end = start.add_days(365);
+    let market = WorstOfSwapMarket::from_flat(
+        start,
+        end,
+        DayCounter::Act365Fixed,
+        1e-20,
+        &[1.],
+        &[0.],
+        &[0.2],
+        equicorr(1, 0.),
+    )
+    .unwrap();
+    let mut swap = DatedWorstOfBasketSwap::new(
+        1.,
+        vec![1.],
+        vec![WorstOfSwapObsDate::new(end, end, 1., 0., 1., None, 0.)],
+        false,
+        WorstOfSwapKnockInStyle::None,
+        0.,
+        0.,
+    )
+    .unwrap();
+    for amount in [1., 1e308] {
+        swap.notional = amount;
+        let out = swap
+            .price_qmc(
+                &market,
+                &WorstOfSwapMcConfig {
+                    num_paths: 5,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_close(
+            out.structured_leg_npv / amount,
+            1.,
+            1e-14,
+            "unit redemption",
+        );
+        assert_close(out.funding_leg_npv / amount, 1e-20, 1e-34, "funding carry");
+    }
+}
+
+#[test]
 fn worstof_swap_uses_the_requested_sobol_path_prefix() {
     let start = d(2025, 1, 2);
     let end = start.add_days(365);
@@ -754,6 +883,35 @@ fn mc_strike_reset_price(
 }
 
 #[test]
+fn a_single_favorable_reset_cannot_lower_the_low_volatility_vanilla_price() {
+    let start = d(2025, 1, 2);
+    let reset = start.add_days(180);
+    let end = start.add_days(365);
+    let t = 180. / 365_f64;
+    // Small-volatility limit of max(0, B_1, B_1 - B_t) and its put reflection.
+    let coefficient = (1. + t.sqrt() + (1. - t).sqrt()) / (2. * (2. * std::f64::consts::PI).sqrt());
+    for option in [
+        DatedStrikeResettableOption::new_call(1., vec![reset], end, end).unwrap(),
+        DatedStrikeResettableOption::new_put(1., vec![reset], end, end).unwrap(),
+    ] {
+        for sigma in [1e-12, 1e-20] {
+            let market = flat_equity_market(start, end, 0., 0., sigma);
+            for v in [
+                option
+                    .price_analytic_single_reset(start, 1., &[], &market)
+                    .unwrap(),
+                option
+                    .price_markov_quadrature(start, 1., &[], &market, &Default::default())
+                    .unwrap(),
+            ] {
+                assert!(v.reset_premium > 0.);
+                assert_close(v.price / sigma, coefficient, 2e-12, "low-volatility reset");
+            }
+        }
+    }
+}
+
+#[test]
 fn strike_reset_single_date_analytic_vs_quadrature_parity_and_mc() {
     let as_of = d(2025, 1, 2);
     let reset = as_of.add_days(150);
@@ -1222,6 +1380,166 @@ fn strike_reset_dual_and_arena_ad_single_and_multi_date() {
 // 3. DatedForwardVolatilityAgreement: Fair-Vol Roundtrip, Arbitrage Rejection, AD
 // =============================================================================
 
+fn fva_from_spot_vols<T: Real>(
+    vol_start: T,
+    vol_expiry: T,
+    years: i32,
+) -> Result<ql_exotics::FvaValuation<T>, WorstOfResettableFvaError> {
+    let c = T::from_f64;
+    let as_of = d(2025, 1, 2);
+    let start = as_of.add_days(365);
+    let expiry = as_of.add_days(years * 365);
+    let flat = flat_equity_market(as_of, expiry, c(0.), c(0.), c(0.));
+    let fva = DatedForwardVolatilityAgreement::new(
+        FvaPosition::Long,
+        FvaPayoffStyle::ForwardVolDiff,
+        FvaStrikeBasis::Forward,
+        start,
+        expiry,
+        expiry,
+        c(1.),
+        c(0.2),
+        c(1.),
+    )
+    .unwrap();
+    fva.price(&FvaMarket {
+        as_of,
+        day_counter: DayCounter::Act365Fixed,
+        spot: c(1.),
+        discount_curve: &flat.risk_free,
+        carry_curve: &flat.carry,
+        vol_input: FvaVolInput::SpotVols {
+            vol_start,
+            vol_expiry,
+        },
+    })
+}
+
+#[test]
+fn fva_zero_spot_vols_preserve_only_zero_variance_directions() {
+    fn boundary<T: Real>(v: T) {
+        for start in [T::zero(), v] {
+            assert_eq!(
+                fva_from_spot_vols(start, v, 2).unwrap_err(),
+                WorstOfResettableFvaError::DeterministicKink
+            );
+        }
+    }
+    assert_eq!(fva_from_spot_vols(0., 0., 2).unwrap().fair_forward_vol, 0.);
+    boundary(Dual::<1>::variable(0., 0));
+    let v = Dual2::<1>::variable(0., 0);
+    boundary(v);
+    // At T1=1 and T2=4, the variance spread along (2v,v) is identically zero.
+    assert_eq!(
+        fva_from_spot_vols(v * 2., v, 4)
+            .unwrap()
+            .fair_forward_vol
+            .into_parts(),
+        Dual2::zero().into_parts()
+    );
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.variable(0.));
+    let n = TapeScope::with_active(|t| t.len());
+    boundary(x);
+    assert_eq!(TapeScope::with_active(|t| t.len()), n);
+    assert_eq!(
+        fva_from_spot_vols(x * 2., x, 4)
+            .unwrap()
+            .fair_forward_vol
+            .val(),
+        0.
+    );
+    drop(guard.stop());
+}
+
+#[test]
+fn fva_spot_variance_cancellation_and_low_volatility_vega() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let value = |a, b| fva_from_spot_vols(a, b, 2);
+    // The rounded spot variances coincide. Their product residuals do not.
+    let (a, b) = (0.3_f64, 0.21213203435596426_f64);
+    let forward = (2. * b.mul_add(b, -b * b) - a.mul_add(a, -a * a)).sqrt();
+    let p = value(c(a), c(b)).unwrap();
+    assert_close(
+        p.fair_forward_vol.val,
+        forward,
+        1e-22,
+        "forward spot variance",
+    );
+    assert!(matches!(
+        value(c(a), c(b.next_down())),
+        Err(WorstOfResettableFvaError::CalendarVarianceArbitrage)
+    ));
+    for vol in [1e-15, 1e-16, 1e-200] {
+        let sigma = D::variable(vol, 0);
+        let p = value(sigma, sigma).unwrap();
+        assert_close(p.fair_forward_vol.val / vol, 1., 1e-14, "flat volatility");
+        assert_close(
+            p.fair_forward_vol.d1[0],
+            1.,
+            1e-14,
+            "flat volatility tangent",
+        );
+        assert_close(
+            p.fair_straddle_premium.val / vol,
+            (2. / std::f64::consts::PI).sqrt(),
+            1e-14,
+            "small ATM premium",
+        );
+        let marks = value(sigma, D::variable(vol, 1)).unwrap().fair_forward_vol;
+        assert_close(
+            marks.d2[0][1] * vol,
+            2.,
+            1e-14,
+            "scaled forward-vol cross derivative",
+        );
+    }
+}
+
+#[test]
+fn fva_retains_the_forward_variance_of_a_short_flattening_curve_segment() {
+    let as_of = d(2025, 1, 2);
+    let start = as_of.add_days(365);
+    let expiry = start.add_days(1);
+    let end = start.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let flat = flat_equity_market(as_of, end, 0., 0., 0.);
+    let vc = EquityVarianceCurve::new(
+        as_of,
+        dc.clone(),
+        vec![(start, 1.), (end, 1. + f64::EPSILON)],
+    )
+    .unwrap();
+    let market = FvaMarket {
+        as_of,
+        day_counter: dc,
+        spot: 100.,
+        discount_curve: &flat.risk_free,
+        carry_curve: &flat.carry,
+        vol_input: FvaVolInput::VarianceCurve(&vc),
+    };
+    let fva = DatedForwardVolatilityAgreement::new(
+        FvaPosition::Long,
+        FvaPayoffStyle::ForwardVolDiff,
+        FvaStrikeBasis::Forward,
+        start,
+        expiry,
+        start,
+        1.,
+        0.2,
+        1.,
+    )
+    .unwrap();
+    // The local annual variance is exactly the slope of the second segment.
+    assert_close(
+        fva.price(&market).unwrap().fair_forward_vol,
+        f64::EPSILON.sqrt(),
+        1e-20,
+        "forward variance increment",
+    );
+}
+
 #[test]
 fn fva_fair_vol_zero_npv_roundtrip_straddle_identity_and_calendar_arbitrage() {
     let as_of = d(2025, 1, 2);
@@ -1670,6 +1988,41 @@ fn fva_dual_and_arena_ad_vs_fd() {
 // =============================================================================
 // 4. AnalyticAutoDeltaHedgedOptionEngine: El Karoui Convergence, Expected P&L, AD
 // =============================================================================
+
+#[test]
+fn a_short_hedge_still_buys_and_finances_the_option_premium() {
+    for (time, vol) in [(1e-16, 0.2), (1., 1e-20)] {
+        let engine = AnalyticAutoDeltaHedgedOptionEngine::new(
+            OptionType::Call,
+            AutoDeltaHedgePosition::Long,
+            1.,
+            time,
+            0.,
+            0.,
+            vol,
+        )
+        .unwrap();
+        let out = engine
+            .evaluate_path(&[(0., 1.), (time, 1.)], Some(vol))
+            .unwrap();
+        let sd = vol * time.sqrt();
+        let price = sd / (2. * std::f64::consts::PI).sqrt();
+        assert_close(
+            out.initial_option_value / price,
+            1.,
+            1e-13,
+            "option premium",
+        );
+        assert_close(out.terminal_pnl / price, -1., 1e-13, "funded loss");
+        assert_close(out.steps[1].step_pnl / price, -1., 1e-13, "step P&L");
+        assert_close(
+            out.steps[0].gamma * sd,
+            1. / (2. * std::f64::consts::PI).sqrt(),
+            1e-13,
+            "live gamma",
+        );
+    }
+}
 
 #[test]
 fn auto_delta_hedge_forward_identity_step_accounting_and_transaction_costs() {
@@ -2942,4 +3295,336 @@ fn fva_mid_settlement_lag_discount_and_autohedge_terminal_atm_kink() {
     );
     let mut tape = guard.stop().unwrap();
     tape.clear();
+}
+
+#[test]
+fn one_ulp_below_perfect_correlation_keeps_the_independent_sobol_shock() {
+    let a = d(2025, 1, 2);
+    let t = a.add_days(365);
+    let c = Dual::<1>::from_value;
+    let rho = 1_f64.next_down();
+    let r = Dual::variable(rho, 0);
+    let m = WorstOfSwapMarket::from_flat(
+        a,
+        t,
+        DayCounter::Act365Fixed,
+        c(0.),
+        &[c(1.); 2],
+        &[c(0.); 2],
+        &[c(0.2); 2],
+        vec![vec![c(1.), r], vec![r, c(1.)]],
+    )
+    .unwrap();
+    let swap = DatedWorstOfBasketSwap::new(
+        c(1.),
+        vec![c(1.); 2],
+        vec![WorstOfSwapObsDate::new(t, t, 1., c(1.), c(0.), None, c(0.))],
+        false,
+        WorstOfSwapKnockInStyle::European,
+        c(10.),
+        c(2.),
+    )
+    .unwrap();
+    let num_paths = 10;
+    let p = swap
+        .price_qmc(
+            &m,
+            &WorstOfSwapMcConfig {
+                num_paths,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .swap_npv;
+    let mut sobol = SobolGenerator::try_new(2).unwrap();
+    let sd = ((1. - rho) * (1. + rho)).sqrt();
+    let (mut value, mut cega) = (0., 0.);
+    for _ in 0..num_paths / 2 {
+        let mut z = [0.; 2];
+        sobol.try_next_normal_point(&mut z).unwrap();
+        for sign in [1., -1.] {
+            let (x, y) = (sign * z[0], sign * z[1]);
+            let second = rho * x + sd * y;
+            let asset = |z: f64| (-0.5 * 0.2 * 0.2 + 0.2 * z).exp();
+            let perf = asset(x).min(asset(second));
+            value += perf - 2.;
+            // The first pair rounds onto a performance tie. The first minimum wins.
+            if asset(second) < asset(x) {
+                cega += perf * 0.2 * (x - rho * y / sd);
+            }
+        }
+    }
+    assert_close(p.val, value / num_paths as f64, 1e-14, "one-ulp price");
+    assert_close(
+        p.d[0] / cega * num_paths as f64,
+        1.,
+        1e-13,
+        "one-ulp correlation derivative",
+    );
+    let bad = vec![vec![1., 1., 0.], vec![1., 1., 1e-8], vec![0., 1e-8, 1.]];
+    assert!(matches!(
+        WorstOfSwapMarket::from_flat(
+            a,
+            t,
+            DayCounter::Act365Fixed,
+            0.,
+            &[1.; 3],
+            &[0.; 3],
+            &[0.2; 3],
+            bad
+        ),
+        Err(WorstOfResettableFvaError::InvalidCorrelation(_))
+    ));
+}
+
+#[test]
+fn swap_retains_sub_ulp_trigger_moves_and_nets_cash_before_rounding_legs() {
+    let a = d(2025, 1, 2);
+    let t = a.add_days(365);
+    let cfg = WorstOfSwapMcConfig {
+        num_paths: 5,
+        ..Default::default()
+    };
+    let market = |r| {
+        let mut m = WorstOfSwapMarket::from_flat(
+            a,
+            t,
+            DayCounter::Act365Fixed,
+            r,
+            &[1.],
+            &[0.],
+            &[0.2],
+            vec![vec![1.]],
+        )
+        .unwrap();
+        m.assets[0].variance_curve =
+            EquityVarianceCurve::new(a, DayCounter::Act365Fixed, vec![(t, 0.)]).unwrap();
+        m
+    };
+    let swap = DatedWorstOfBasketSwap::new(
+        1.,
+        vec![1.],
+        vec![WorstOfSwapObsDate::new(t, t, 1., 1., 0.25, Some(1.), 0.)],
+        false,
+        WorstOfSwapKnockInStyle::Bermudan,
+        1.,
+        1.5,
+    )
+    .unwrap();
+    for (r, price, call) in [(-1e-20, -0.5, 0.), (0., 0.25, 1.), (1e-20, 0.25, 1.)] {
+        let p = swap.price_qmc(&market(r), &cfg).unwrap();
+        assert_eq!(p.swap_npv, price);
+        assert_eq!(p.autocall_probabilities, [call]);
+    }
+    let net = DatedWorstOfBasketSwap::new(
+        1.,
+        vec![1.],
+        vec![
+            WorstOfSwapObsDate::new(a.add_days(180), t, 1., 1., 1e30, None, 1e30),
+            WorstOfSwapObsDate::new(t, t, 1., 1., 1., None, 0.),
+        ],
+        false,
+        WorstOfSwapKnockInStyle::None,
+        0.,
+        0.,
+    )
+    .unwrap();
+    let p = net.price_qmc(&market(0.), &cfg).unwrap();
+    assert_eq!(p.structured_leg_npv, p.funding_leg_npv);
+    assert_eq!(p.swap_npv, 1.);
+}
+
+#[test]
+fn adjacent_volatility_marks_agree_with_integrated_vega_for_a_straddle_and_both_hedges() {
+    let a = d(2025, 1, 2);
+    let t = a.add_days(365);
+    let e = t.add_days(365);
+    let c = Dual::<1>::from_value;
+    for (rate, vol, k) in [(0., 0.2_f64, 1.), (0., 0.2, 0.1), (1e-20, 1e-20, 1.)] {
+        let m = flat_equity_market(a, e, c(rate), c(0.), c(vol));
+        let x = Dual::variable(vol.next_up(), 0);
+        let vega = ql_math::norm_pdf((rate - k.ln()) / vol + vol * 0.5);
+        let expected = vega * (x.val - vol);
+        let fva = DatedForwardVolatilityAgreement::new(
+            FvaPosition::Long,
+            FvaPayoffStyle::ForwardStraddlePriceDiff,
+            FvaStrikeBasis::Spot,
+            t,
+            e,
+            e,
+            c(k),
+            c(vol),
+            c(1.),
+        )
+        .unwrap();
+        let p = fva
+            .price(&FvaMarket {
+                as_of: a,
+                day_counter: DayCounter::Act365Fixed,
+                spot: c(1.),
+                discount_curve: &m.risk_free,
+                carry_curve: &m.carry,
+                vol_input: FvaVolInput::SpotVols {
+                    vol_start: x,
+                    vol_expiry: x,
+                },
+            })
+            .unwrap();
+        assert_close(p.npv.val / (2. * expected), 1., 1e-12, "straddle change");
+        assert_close(p.npv.d[0] / (2. * vega), 1., 1e-12, "straddle vega");
+        for kind in [OptionType::Call, OptionType::Put] {
+            let engine = AnalyticAutoDeltaHedgedOptionEngine::new(
+                kind,
+                AutoDeltaHedgePosition::Long,
+                c(k),
+                1.,
+                c(rate),
+                c(0.),
+                c(vol),
+            )
+            .unwrap();
+            let price = engine.expected_discounted_pnl(c(1.), x).unwrap();
+            assert_close(price.val / expected, 1., 1e-12, "hedge change");
+            assert_close(price.d[0] / vega, 1., 1e-12, "hedge vega");
+        }
+    }
+}
+
+#[test]
+fn reset_tiny_carry_low_variance_and_narrow_terminal_transition() {
+    use StrikeResetDirection::{MaximumStrike, MinimumStrike};
+    let a = d(2025, 1, 2);
+    let t = a.add_days(365);
+    let e = t.add_days(365);
+    let h = e.add_days(365);
+    let cfg = StrikeResetGridConfig::default();
+    for (kind, sign, good, bad) in [
+        (OptionType::Call, 1., MinimumStrike, MaximumStrike),
+        (OptionType::Put, -1., MaximumStrike, MinimumStrike),
+    ] {
+        let r = sign * 1e-20;
+        let m = flat_equity_market(a, e, r, 0., 0.);
+        for (dir, expected) in [(good, 2e-20), (bad, 1e-20)] {
+            let b = DatedStrikeResettableOption::new(kind, dir, 1., 1., vec![t], e, e).unwrap();
+            for p in [
+                b.price_analytic_single_reset(a, 1., &[], &m).unwrap(),
+                b.price_markov_quadrature(a, 1., &[], &m, &cfg).unwrap(),
+            ] {
+                assert_close(p.price / expected, 1., 1e-14, "deterministic reset");
+            }
+            assert_close(
+                b.price(t, 1., &[], &m, &cfg).unwrap().price / 1e-20,
+                1.,
+                1e-14,
+                "seasoned reset",
+            );
+        }
+        let b = DatedStrikeResettableOption::new(kind, good, 1., 1., vec![t, e], h, h).unwrap();
+        let sigma = 1e-20;
+        let m = flat_equity_market(a, h, 0., 0., sigma);
+        // Spitzer's identity for the maximum of a three-step Gaussian walk.
+        let limit = (1. + 1. / 2_f64.sqrt() + 1. / 3_f64.sqrt()) * ql_math::norm_pdf(0.);
+        assert_close(
+            b.price(a, 1., &[], &m, &cfg).unwrap().price / sigma,
+            limit,
+            2e-7,
+            "two-reset limit",
+        );
+    }
+    let b =
+        DatedStrikeResettableOption::new(OptionType::Call, MaximumStrike, 0.95, 0.8, vec![t], e, h)
+            .unwrap();
+    let mut m = flat_equity_market(a, h, 0., 0., 0.2);
+    m.variance = EquityVarianceCurve::new(
+        a,
+        DayCounter::Act365Fixed,
+        vec![(t, 0.04), (e, 0.04 + 1e-8)],
+    )
+    .unwrap();
+    let analytic = b.price_analytic_single_reset(a, 1., &[], &m).unwrap().price;
+    let grid = b
+        .price_markov_quadrature(a, 1., &[], &m, &cfg)
+        .unwrap()
+        .price;
+    assert_close(grid, analytic, 2e-13, "sharp terminal exercise");
+}
+
+#[test]
+fn hedge_constant_spot_finances_both_option_and_delta() {
+    let sigma = 1e-20;
+    for rate in [-sigma, sigma] {
+        for kind in [OptionType::Call, OptionType::Put] {
+            let engine = AnalyticAutoDeltaHedgedOptionEngine::new(
+                kind,
+                AutoDeltaHedgePosition::Long,
+                1.,
+                1.,
+                rate,
+                0.,
+                sigma,
+            )
+            .unwrap();
+            let p = engine.evaluate_path(&[(0., 1.), (1., 1.)], None).unwrap();
+            // The one-step delta hedge cancels the leading intrinsic part
+            // of either premium, leaving -sigma phi(rate/sigma).
+            for cash in [p.terminal_pnl, p.steps[1].step_pnl] {
+                assert_close(
+                    cash / sigma,
+                    -ql_math::norm_pdf(1.),
+                    1e-14,
+                    "financed hedge",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn forward_vol_adjustment_survives_equal_rounded_marks() {
+    let a = d(2025, 1, 2);
+    let t = a.add_days(365);
+    let e = t.add_days(365);
+    let c = Dual::<1>::from_value;
+    let m = flat_equity_market(a, e, c(0.), c(0.), c(0.2));
+    let xi = Dual::variable(1e-10, 0);
+    let trade = DatedForwardVolatilityAgreement::new(
+        FvaPosition::Long,
+        FvaPayoffStyle::ForwardVolDiff,
+        FvaStrikeBasis::Forward,
+        t,
+        e,
+        e,
+        c(1.),
+        c(0.2),
+        c(1.),
+    )
+    .unwrap()
+    .with_convexity_vol_of_vol(xi)
+    .unwrap();
+    let p = trade
+        .price(&FvaMarket {
+            as_of: a,
+            day_counter: DayCounter::Act365Fixed,
+            spot: c(1.),
+            discount_curve: &m.risk_free,
+            carry_curve: &m.carry,
+            vol_input: FvaVolInput::SpotVols {
+                vol_start: c(0.2),
+                vol_expiry: c(0.2),
+            },
+        })
+        .unwrap();
+    assert_eq!(p.fair_forward_vol.val, trade.strike_vol.val);
+    assert_close(
+        p.npv.val / (-0.2 * xi.val * xi.val / 8.),
+        1.,
+        1e-13,
+        "adjustment",
+    );
+    assert_close(
+        p.npv.d[0] / (-0.2 * xi.val / 4.),
+        1.,
+        1e-13,
+        "vol-of-vol risk",
+    );
 }

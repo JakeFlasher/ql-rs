@@ -1,10 +1,10 @@
 //! Andersen--Bang (2024) Spike-and-Hike overnight risk-free rate (RFR) model.
 //!
 //! References:
-//! - L. Andersen & D. Bang (2024), *"Spike and Hike: Modelling Overnight Rates"*,
-//!   *Quantitative Finance* 24(8):1017--1033.
+//! - L. Andersen & D. Bang (2024), [Spike and hike modeling for interest rate derivatives](https://doi.org/10.1080/14697688.2024.2364800),
+//!   *Quantitative Finance* 24(8), 1017–1033.
 //! - A. Lyashenko & F. Mercurio (2019), *"Looking Forward to Backward-Looking Rates"*.
-//! - J. Skov & D. Skovmand (2021), *"Dynamic Term Structure Models for SOFR Futures"*.
+//! - J. Skov & D. Skovmand (2021), [Dynamic Term Structure Models for SOFR Futures](https://arxiv.org/abs/2103.11180), equations (18)–(21).
 //!
 //! # Decomposition (`r_t = x_t + phi(t) + H_t + S_t`)
 //!
@@ -22,25 +22,30 @@
 //!
 //! # Continuous vs. Daily Compounding Error Bound
 //!
-//! Over business-day intervals `delta_i ~ 1/252` spanning accrual `tau = t_1 - t_0`:
-//! `|ln prod_i (1 + delta_i r_{t_{i-1}}) - sum_i delta_i r_{t_{i-1}}| <= 0.5 * tau * delta_max * max_i r_i^2`.
-//! At `r = 5%` and `delta = 1/252`, this annualized compounding bias is `<= 0.05 bps`, while
-//! left-endpoint Riemann discretization of `x_t` adds `sigma * sqrt(tau) * delta / sqrt(3) ~ 0.1 bps`
-//! at `sigma = 100 bps`; business-day-aligned meeting steps and turn-of-period spikes integrate identically.
+//! For nonnegative annual rates bounded by `r`, replacing daily compounding
+//! by continuous compounding at the same sampled rates changes log growth
+//! by at most `0.5 * tau * delta_max * r²`. For signed rates with
+//! `|r_i| <= r` and `delta_max * r < 1`, divide this bound by `1 - delta_max * r`.
+//! This follows by integrating `x/(1+x)` over each accrual increment.
+//! At 5% and equal steps of 1/252 year the annualized log difference is below
+//! 0.05 bp. This excludes the separate error from sampling a continuous rate path.
 
+use crate::rfr::{RfrRateType, hw_accrual_deviation, hw_optionlet_pv};
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual2, IftSystemSensitivity, Real, TapeScope, try_ift_lift_1d};
-use ql_curves::YieldTermStructure;
+use ql_ad::{Dual2, IftSystemSensitivity, Real, TapeScope, try_ift_lift_1d_fallible};
+use ql_curves::{
+    YieldTermStructure, hull_white_compounded_log_convexity_per_year, log_discount_ratio,
+};
 use ql_math::ou_moments::{decay_ratio, integrated_decay_square};
 use ql_math::quadrature::gauss_legendre;
-use ql_math::{PhiloxRng, brent_solve};
+use ql_math::{MathError, PhiloxRng, try_brent_solve};
 use ql_mc::MonteCarloMoments;
 pub use ql_models::Complex;
 use std::f64::consts::{FRAC_1_PI, TAU};
 use thiserror::Error;
 
 // Convolving meeting states must retain mixed shift derivatives.
-type Jet1<T> = crate::jet::Jet1<T, true>;
+type Jet1<T> = ql_ad::Jet1<T, true>;
 type NonPoissonMixture<T> = (T, T, Vec<(T, T)>);
 
 const PROB_SUM_TOL: f64 = 1e-9;
@@ -162,21 +167,29 @@ fn quantize_pow2_round(x: f64, lo: f64, hi: f64) -> f64 {
     2.0_f64.powi(x.clamp(lo, hi).log2().round() as i32)
 }
 
-fn black76_gross_optionlet<T: Real>(f_gross: T, k_tilde: T, variance: T, is_cap: bool) -> T {
-    if variance.val() <= 1e-28 {
-        return if is_cap {
-            (f_gross - k_tilde).max_val(T::zero())
-        } else {
-            (k_tilde - f_gross).max_val(T::zero())
-        };
-    }
-    let st = variance.sqrt();
-    let d1 = ((f_gross / k_tilde).ln() + variance * 0.5) / st;
-    let d2 = d1 - st;
-    if is_cap {
-        f_gross * d1.norm_cdf() - k_tilde * d2.norm_cdf()
+fn black76_gross_optionlet<T: Real>(f: T, k: T, variance: T, cap: bool) -> T {
+    atom_optionlet(f, k, f - k, variance.sqrt(), cap)
+}
+
+fn mixture_optionlet<T: Real>(log: T, accrual: T, deviation: T, cap: bool) -> T {
+    let f = log.exp();
+    let k = accrual + 1.;
+    let gap = if log.val().abs() <= f64::EPSILON.sqrt() {
+        log.exp_m1() - accrual
     } else {
-        k_tilde * (-d2).norm_cdf() - f_gross * (-d1).norm_cdf()
+        f - k
+    };
+    atom_optionlet(f, k, gap, deviation, cap)
+}
+
+fn atom_optionlet<T: Real>(f: T, k: T, gap: T, deviation: T, cap: bool) -> T {
+    let pv = ql_vol::black76_with_difference(f, k, gap, deviation, T::one(), cap);
+    // A discrete atom selects the intrinsic branch at an exact strike
+    // tie. Keep the fixed-ATM right vega when a Gaussian width is active.
+    if deviation.val() == 0. && gap.val() == 0. {
+        pv + if cap { gap } else { -gap }
+    } else {
+        pv
     }
 }
 
@@ -204,6 +217,9 @@ impl<T: Real, U: Real, C: YieldTermStructure<T> + ?Sized, F: Fn(T) -> U + Sync +
     }
     fn discount_factor(&self, t: f64) -> U {
         (self.map)(self.inner.discount_factor(t))
+    }
+    fn flat_zero_rate(&self) -> Option<U> {
+        self.inner.flat_zero_rate().map(&self.map)
     }
     fn zero_rate(&self, t: f64) -> U {
         (self.map)(self.inner.zero_rate(t))
@@ -515,17 +531,17 @@ impl<T: Real> MarkovMeetingChain<T> {
         (st[0] + st[1], log_scale)
     }
 
-    fn unshifted_log_discount(&self, t: f64) -> Result<T, SpikeHikeError> {
+    fn log_moment(&self, t0: f64, t1: f64, sign: f64) -> Result<T, SpikeHikeError> {
         let zs: Vec<_> = self
             .steps
             .iter()
-            .map(|s| Complex::from_f64(-(t - s.time).max(0.0), 0.0))
+            .map(|s| Complex::from_f64(sign * (t1 - t0.max(s.time)).max(0.0), 0.0))
             .collect();
         let (val, ls) = self.joint_mgf_complex_scaled(&zs);
         let re = val.re;
         if !is_finite_t(re) || re.val() <= 0.0 || !ls.is_finite() {
             return Err(SpikeHikeError::NonPositiveDiscount {
-                time: t,
+                time: t1,
                 discount: re.val(),
             });
         }
@@ -849,19 +865,10 @@ impl<T: Real> ScheduledSpike<T> {
                         "shifted-exponential spike moment explosion",
                     ));
                 }
-                Ok(*shift * w - den.ln())
+                Ok(*shift * w - (-*mean_excess * w).ln_1p())
             }
             SpikeAmplitude::Discrete(outcomes) => {
-                let mx = outcomes
-                    .iter()
-                    .filter(|&&(p, _)| is_active_prob(p))
-                    .map(|&(_, a)| w * a.val())
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let s = outcomes
-                    .iter()
-                    .filter(|&&(p, _)| is_active_prob(p))
-                    .fold(T::zero(), |acc, &(p, a)| acc + p * (a * w - mx).exp());
-                let res = s.ln() + mx;
+                let res = discrete_log_mgf(outcomes, w);
                 if !is_finite_t(res) {
                     return Err(SpikeHikeError::MomentExplosion(
                         "discrete scheduled spike log-MGF overflow",
@@ -1176,15 +1183,6 @@ impl<T: Real> PoissonSpike<T> {
                 PricingMeasure::RiskNeutral,
             )?
             .re)
-    }
-
-    fn log_discount_exponent(&self, t: f64) -> Result<T, SpikeHikeError> {
-        if t <= 0.0
-            || (self.intensity.val() == 0.0 && !self.intensity.has_nonzero_derivative_lanes())
-        {
-            return Ok(T::zero());
-        }
-        Ok(self.intensity * self.unit_log_discount_exponent(t)?)
     }
 
     fn log_char_func(
@@ -1575,6 +1573,42 @@ pub struct FittedSpikeHikeModel<'a, T: Real, C: YieldTermStructure<T> + ?Sized> 
     pub curve: &'a C,
 }
 
+// The exact log growth can be smaller than one tick of the quoted discounts.
+#[derive(Clone, Copy)]
+struct Accrual<T> {
+    t0: f64,
+    t1: f64,
+    p0: T,
+    p1: T,
+    phi: T,
+    log_growth: T,
+    drift_adjustment: T,
+}
+impl<T: Real> Accrual<T> {
+    fn annualize(self, log: T) -> T {
+        let span = self.t1 - self.t0;
+        if log.val() > 700. && span > 1. {
+            (log - span.ln()).exp() - span.recip()
+        } else {
+            log.exp_m1() / span
+        }
+    }
+
+    fn forward(self) -> Result<T, SpikeHikeError> {
+        let rate =
+            if self.log_growth.val().abs() <= f64::EPSILON.sqrt() || self.log_growth.val() > 700. {
+                self.annualize(self.log_growth)
+            } else {
+                (self.p0 - self.p1) / self.p1 / (self.t1 - self.t0)
+            };
+        is_finite_t(rate)
+            .then_some(rate)
+            .ok_or(SpikeHikeError::MomentExplosion(
+                "compounded forward overflow",
+            ))
+    }
+}
+
 impl<T: Real> SpikeHikeModel<T> {
     pub fn hull_white(kappa: T, sigma: T, base_rate: T) -> Result<Self, SpikeHikeError> {
         Self::new(kappa, sigma, base_rate, Vec::new(), Vec::new(), None)
@@ -1667,59 +1701,66 @@ impl<T: Real> SpikeHikeModel<T> {
         if t == 0.0 {
             return Ok(T::zero());
         }
-        let mut log_p =
-            (self.sigma * self.sigma) * (0.5 * t.powi(3)) * integrated_decay_square(self.kappa * t);
+        self.stochastic_log_moment(0., t, -1.)
+    }
+
+    // Negative moment for discounting, positive moment for futures.
+    fn stochastic_log_moment(&self, t0: f64, t1: f64, sign: f64) -> Result<T, SpikeHikeError> {
+        let mut log_p = if t0 == 0. {
+            (self.sigma * self.sigma)
+                * (0.5 * t1.powi(3))
+                * integrated_decay_square(self.kappa * t1)
+        } else {
+            self.ou_integrated_variance_and_cov(t0, t1).0 * 0.5
+        };
         for m in &self.meetings {
-            let d_m = m.discount_weight(t);
-            if d_m > 0.0 {
-                let mx = m
-                    .outcomes
-                    .iter()
-                    .filter(|&&(p, _)| is_active_prob(p))
-                    .map(|&(_, h)| -d_m * h.val())
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let s = m
-                    .outcomes
-                    .iter()
-                    .filter(|&&(p, _)| is_active_prob(p))
-                    .fold(T::zero(), |a, &(p, h)| a + p * (-h * d_m - mx).exp());
-                log_p += s.ln() + mx;
+            let c = m.accrual_weight(t0, t1);
+            if c > 0. {
+                log_p += discrete_log_mgf(&m.outcomes, sign * c);
             }
         }
         if let Some(chain) = &self.markov_meetings {
-            log_p += chain.unshifted_log_discount(t)?;
+            log_p += chain.log_moment(t0, t1, sign)?;
         }
         for s in &self.scheduled_spikes {
-            let d_s = s.overlap(0.0, t);
-            if d_s > 0.0 {
-                log_p += s.log_mgf_real(-d_s)?;
+            let c = s.overlap(t0, t1);
+            if c > 0. {
+                log_p += s.log_mgf_real(sign * c)?;
             }
         }
         if let Some(pois) = &self.poisson {
-            log_p += pois.log_discount_exponent(t)?;
+            log_p += pois
+                .log_char_func(
+                    t0,
+                    t1,
+                    Complex::from_f64(0., -sign),
+                    PricingMeasure::RiskNeutral,
+                )?
+                .re;
         }
         if !is_finite_t(log_p) {
             return Err(SpikeHikeError::MomentExplosion(
-                "stochastic log-discount overflow",
+                "stochastic log moment overflow",
             ));
         }
         Ok(log_p)
     }
 
-    fn unshifted_discount(&self, t: f64) -> Result<T, SpikeHikeError> {
-        let df = (-self.base_rate * t + self.stochastic_log_discount(t)?).exp();
+    fn unshifted_discount(&self, t: f64) -> Result<(T, T), SpikeHikeError> {
+        let log_adjustment = self.stochastic_log_discount(t)?;
+        let df = (-self.base_rate * t + log_adjustment).exp();
         if !is_finite_t(df) || df.val() <= 0.0 {
             return Err(SpikeHikeError::MomentExplosion(
                 "unshifted discount factor overflow or underflow",
             ));
         }
-        Ok(df)
+        Ok((df, log_adjustment))
     }
 
     pub fn discount(&self, t: f64) -> Result<T, SpikeHikeError> {
         TapeScope::rollback_on_err(|| {
             self.validate()?;
-            self.unshifted_discount(t)
+            Ok(self.unshifted_discount(t)?.0)
         })
     }
 
@@ -1738,7 +1779,9 @@ impl<T: Real> SpikeHikeModel<T> {
             if t == 0.0 {
                 return Ok(T::zero());
             }
-            let res = -checked_curve_discount(curve, t)?.ln() + self.stochastic_log_discount(t)?;
+            let df = checked_curve_discount(curve, t)?;
+            let res =
+                log_discount_ratio(curve, 0., T::one(), t, df) + self.stochastic_log_discount(t)?;
             if !is_finite_t(res) {
                 return Err(SpikeHikeError::MomentExplosion("integrated drift overflow"));
             }
@@ -1767,19 +1810,35 @@ impl<T: Real> SpikeHikeModel<T> {
         })
     }
 
-    fn unshifted_drift_and_discounts(&self, t0: f64, t1: f64) -> Result<(T, T, T), SpikeHikeError> {
+    fn unshifted_accrual(&self, t0: f64, t1: f64) -> Result<Accrual<T>, SpikeHikeError> {
         validate_time_interval(t0, t1)?;
-        let p0 = self.unshifted_discount(t0)?;
-        let p1 = self.unshifted_discount(t1)?;
-        Ok((self.base_rate * (t1 - t0), p0, p1))
+        let (p0, l0) = self.unshifted_discount(t0)?;
+        let (p1, l1) = self.unshifted_discount(t1)?;
+        let phi = self.base_rate * (t1 - t0);
+        let drift_adjustment = l1 - l0;
+        let log_growth = if self.is_hull_white() {
+            let (variance, covariance) = self.ou_integrated_variance_and_cov(t0, t1);
+            phi + variance * 0.5 - covariance
+        } else {
+            phi - drift_adjustment
+        };
+        Ok(Accrual {
+            t0,
+            t1,
+            p0,
+            p1,
+            phi,
+            log_growth,
+            drift_adjustment,
+        })
     }
 
-    fn fitted_drift_and_discounts<C: YieldTermStructure<T> + ?Sized>(
+    fn fitted_accrual<C: YieldTermStructure<T> + ?Sized>(
         &self,
         curve: &C,
         t0: f64,
         t1: f64,
-    ) -> Result<(T, T, T), SpikeHikeError> {
+    ) -> Result<Accrual<T>, SpikeHikeError> {
         validate_time_interval(t0, t1)?;
         let (l0, l1) = (
             self.stochastic_log_discount(t0)?,
@@ -1791,11 +1850,21 @@ impl<T: Real> SpikeHikeModel<T> {
             checked_curve_discount(curve, t0)?
         };
         let p1 = checked_curve_discount(curve, t1)?;
-        let phi_01 = (p0 / p1).ln() + (l1 - l0);
-        if !is_finite_t(phi_01) {
+        let log_growth = log_discount_ratio(curve, t0, p0, t1, p1);
+        let drift_adjustment = l1 - l0;
+        let phi = log_growth + drift_adjustment;
+        if !is_finite_t(phi) {
             return Err(SpikeHikeError::MomentExplosion("fitted drift overflow"));
         }
-        Ok((phi_01, p0, p1))
+        Ok(Accrual {
+            t0,
+            t1,
+            p0,
+            p1,
+            phi,
+            log_growth,
+            drift_adjustment,
+        })
     }
 
     fn char_func_with_drift(
@@ -1915,22 +1984,43 @@ impl<T: Real> SpikeHikeModel<T> {
     ) -> Result<Complex<T>, SpikeHikeError> {
         TapeScope::rollback_on_err(|| {
             self.validate()?;
-            let (phi_01, _, _) = self.fitted_drift_and_discounts(curve, t0, t1)?;
-            self.char_func_with_drift(t0, t1, phi_01, u, measure, true)
+            let interval = self.fitted_accrual(curve, t0, t1)?;
+            self.char_func_with_drift(t0, t1, interval.phi, u, measure, true)
         })
+    }
+
+    fn is_hull_white(&self) -> bool {
+        self.meetings.is_empty()
+            && self.markov_meetings.is_none()
+            && self.scheduled_spikes.is_empty()
+            && self.poisson.is_none()
+    }
+
+    // Conditioning on a deterministic jump shifts the mean only. A
+    // Gaussian spike additionally contributes to the accrual covariance.
+    fn gaussian_accrual(&self, t0: f64, t1: f64) -> bool {
+        !self.has_active_poisson()
+            && !self
+                .meetings
+                .iter()
+                .any(|m| m.time < t1 && m.outcomes.len() > 1)
+            && !self
+                .markov_meetings
+                .as_ref()
+                .is_some_and(|chain| chain.steps.iter().any(|m| m.time < t1))
+            && self.scheduled_spikes.iter().all(|s| {
+                s.overlap(t0, t1) == 0.
+                    || matches!(
+                        s.amplitude,
+                        SpikeAmplitude::Deterministic(_) | SpikeAmplitude::Gaussian { .. }
+                    )
+            })
     }
 
     pub fn compounded_forward(&self, t0: f64, t1: f64) -> Result<T, SpikeHikeError> {
         TapeScope::rollback_on_err(|| {
             self.validate()?;
-            let (_, p0, p1) = self.unshifted_drift_and_discounts(t0, t1)?;
-            let res = (p0 / p1 - T::one()) / (t1 - t0);
-            if !is_finite_t(res) {
-                return Err(SpikeHikeError::MomentExplosion(
-                    "compounded forward overflow",
-                ));
-            }
-            Ok(res)
+            self.unshifted_accrual(t0, t1)?.forward()
         })
     }
 
@@ -1942,38 +2032,71 @@ impl<T: Real> SpikeHikeModel<T> {
     ) -> Result<T, SpikeHikeError> {
         TapeScope::rollback_on_err(|| {
             self.validate()?;
-            let (_, p0, p1) = self.fitted_drift_and_discounts(curve, t0, t1)?;
-            let res = (p0 / p1 - T::one()) / (t1 - t0);
-            if !is_finite_t(res) {
-                return Err(SpikeHikeError::MomentExplosion(
-                    "compounded forward overflow",
-                ));
-            }
-            Ok(res)
+            self.fitted_accrual(curve, t0, t1)?.forward()
         })
+    }
+
+    // Log expected gross return and the annual log difference from the
+    // forward. Keep the latter separate when it is below a price tick.
+    fn futures_logs(&self, interval: Accrual<T>) -> Result<(T, T), SpikeHikeError> {
+        let Accrual { t0, t1, .. } = interval;
+        let tau = t1 - t0;
+        if self.gaussian_accrual(t0, t1) {
+            let mut spread = hull_white_compounded_log_convexity_per_year(
+                self.kappa,
+                self.sigma,
+                T::from_f64(t0),
+                T::from_f64(tau),
+            );
+            for s in &self.scheduled_spikes {
+                if let SpikeAmplitude::Gaussian { std_dev, .. } = s.amplitude {
+                    let overlap = s.overlap(t0, t1);
+                    if overlap > 0. {
+                        spread += std_dev * std_dev * ((overlap / tau) * s.overlap(0., t1));
+                    }
+                }
+            }
+            Ok((interval.log_growth + spread * tau, spread))
+        } else {
+            let positive = self.stochastic_log_moment(t0, t1, 1.)?;
+            Ok((
+                interval.phi + positive,
+                (interval.drift_adjustment + positive) / tau,
+            ))
+        }
+    }
+
+    fn futures_bias(&self, interval: Accrual<T>) -> Result<T, SpikeHikeError> {
+        let (log, spread) = self.futures_logs(interval)?;
+        let tau = interval.t1 - interval.t0;
+        let adj = spread * tau;
+        let bias = if adj.val() > 0.5 {
+            -(log - tau.ln()).exp() * (-adj).exp_m1()
+        } else if interval.log_growth.val() > 700. {
+            (interval.log_growth - tau.ln()).exp() * adj.exp_m1()
+        } else {
+            (interval.p0 / interval.p1) * spread * decay_ratio(-adj)
+        };
+        is_finite_t(bias)
+            .then_some(bias)
+            .ok_or(SpikeHikeError::MomentExplosion(
+                "SOFR futures convexity overflow",
+            ))
+    }
+
+    fn futures_rate(&self, interval: Accrual<T>) -> Result<T, SpikeHikeError> {
+        let rate = interval.annualize(self.futures_logs(interval)?.0);
+        is_finite_t(rate)
+            .then_some(rate)
+            .ok_or(SpikeHikeError::MomentExplosion(
+                "SOFR futures rate overflow",
+            ))
     }
 
     pub fn sofr_futures_rate(&self, t0: f64, t1: f64) -> Result<T, SpikeHikeError> {
         TapeScope::rollback_on_err(|| {
             self.validate()?;
-            let (phi_01, _, _) = self.unshifted_drift_and_discounts(t0, t1)?;
-            let gross = self
-                .char_func_with_drift(
-                    t0,
-                    t1,
-                    phi_01,
-                    Complex::from_f64(0.0, -1.0),
-                    PricingMeasure::RiskNeutral,
-                    true,
-                )?
-                .re;
-            let res = (gross - T::one()) / (t1 - t0);
-            if !is_finite_t(res) {
-                return Err(SpikeHikeError::MomentExplosion(
-                    "SOFR futures rate overflow",
-                ));
-            }
-            Ok(res)
+            self.futures_rate(self.unshifted_accrual(t0, t1)?)
         })
     }
 
@@ -1985,36 +2108,14 @@ impl<T: Real> SpikeHikeModel<T> {
     ) -> Result<T, SpikeHikeError> {
         TapeScope::rollback_on_err(|| {
             self.validate()?;
-            let (phi_01, _, _) = self.fitted_drift_and_discounts(curve, t0, t1)?;
-            let gross = self
-                .char_func_with_drift(
-                    t0,
-                    t1,
-                    phi_01,
-                    Complex::from_f64(0.0, -1.0),
-                    PricingMeasure::RiskNeutral,
-                    true,
-                )?
-                .re;
-            let res = (gross - T::one()) / (t1 - t0);
-            if !is_finite_t(res) {
-                return Err(SpikeHikeError::MomentExplosion(
-                    "SOFR futures rate overflow",
-                ));
-            }
-            Ok(res)
+            self.futures_rate(self.fitted_accrual(curve, t0, t1)?)
         })
     }
 
     pub fn sofr_futures_convexity(&self, t0: f64, t1: f64) -> Result<T, SpikeHikeError> {
         TapeScope::rollback_on_err(|| {
-            let res = self.sofr_futures_rate(t0, t1)? - self.compounded_forward(t0, t1)?;
-            if !is_finite_t(res) {
-                return Err(SpikeHikeError::MomentExplosion(
-                    "SOFR futures convexity overflow",
-                ));
-            }
-            Ok(res)
+            self.validate()?;
+            self.futures_bias(self.unshifted_accrual(t0, t1)?)
         })
     }
 
@@ -2025,14 +2126,8 @@ impl<T: Real> SpikeHikeModel<T> {
         t1: f64,
     ) -> Result<T, SpikeHikeError> {
         TapeScope::rollback_on_err(|| {
-            let res = self.sofr_futures_rate_fitted(curve, t0, t1)?
-                - self.compounded_forward_fitted(curve, t0, t1)?;
-            if !is_finite_t(res) {
-                return Err(SpikeHikeError::MomentExplosion(
-                    "SOFR futures convexity overflow",
-                ));
-            }
-            Ok(res)
+            self.validate()?;
+            self.futures_bias(self.fitted_accrual(curve, t0, t1)?)
         })
     }
 
@@ -2046,18 +2141,8 @@ impl<T: Real> SpikeHikeModel<T> {
     ) -> Result<T, SpikeHikeError> {
         TapeScope::rollback_on_err(|| {
             self.validate()?;
-            let (phi_01, p0, p1) = self.unshifted_drift_and_discounts(t0, t1)?;
-            Ok(self.price_caplet_strip_core(
-                t0,
-                t1,
-                phi_01,
-                p0,
-                p1,
-                &[strike],
-                notional,
-                is_cap,
-                false,
-            )?[0])
+            let interval = self.unshifted_accrual(t0, t1)?;
+            Ok(self.price_caplet_strip_core(interval, &[strike], notional, is_cap, false)?[0])
         })
     }
 
@@ -2072,18 +2157,8 @@ impl<T: Real> SpikeHikeModel<T> {
     ) -> Result<T, SpikeHikeError> {
         TapeScope::rollback_on_err(|| {
             self.validate()?;
-            let (phi_01, p0, p1) = self.fitted_drift_and_discounts(curve, t0, t1)?;
-            Ok(self.price_caplet_strip_core(
-                t0,
-                t1,
-                phi_01,
-                p0,
-                p1,
-                &[strike],
-                notional,
-                is_cap,
-                false,
-            )?[0])
+            let interval = self.fitted_accrual(curve, t0, t1)?;
+            Ok(self.price_caplet_strip_core(interval, &[strike], notional, is_cap, false)?[0])
         })
     }
 
@@ -2098,18 +2173,8 @@ impl<T: Real> SpikeHikeModel<T> {
     ) -> Result<T, SpikeHikeError> {
         TapeScope::rollback_on_err(|| {
             self.validate()?;
-            let (phi_01, p0, p1) = self.fitted_drift_and_discounts(curve, t0, t1)?;
-            Ok(self.price_caplet_strip_core(
-                t0,
-                t1,
-                phi_01,
-                p0,
-                p1,
-                &[strike],
-                notional,
-                is_cap,
-                true,
-            )?[0])
+            let interval = self.fitted_accrual(curve, t0, t1)?;
+            Ok(self.price_caplet_strip_core(interval, &[strike], notional, is_cap, true)?[0])
         })
     }
 
@@ -2129,8 +2194,8 @@ impl<T: Real> SpikeHikeModel<T> {
                     "strikes slice must be non-empty",
                 ));
             }
-            let (phi_01, p0, p1) = self.fitted_drift_and_discounts(curve, t0, t1)?;
-            self.price_caplet_strip_core(t0, t1, phi_01, p0, p1, strikes, notional, is_cap, false)
+            let interval = self.fitted_accrual(curve, t0, t1)?;
+            self.price_caplet_strip_core(interval, strikes, notional, is_cap, false)
         })
     }
 
@@ -2279,41 +2344,57 @@ impl<T: Real> SpikeHikeModel<T> {
         Some((bm, bv, states))
     }
 
+    fn gaussian_deviation(&self, t0: f64, t1: f64) -> T {
+        let ou = hw_accrual_deviation(
+            self.kappa,
+            self.sigma,
+            t0,
+            t1 - t0,
+            RfrRateType::BackwardLooking,
+        );
+        if self.scheduled_spikes.is_empty() {
+            return ou;
+        }
+        let mut widths = vec![ou];
+        for s in &self.scheduled_spikes {
+            if let SpikeAmplitude::Gaussian { std_dev, .. } = s.amplitude
+                && s.overlap(t0, t1) > 0.
+            {
+                widths.push(std_dev * s.overlap(t0, t1));
+            }
+        }
+        crate::dated_gsr::gaussian_width(widths)
+    }
+
     fn eval_mixture_optionlets(
-        base_mean: T,
-        base_var: T,
-        states: &[(T, T)],
-        k_tildes: &[T],
+        &self,
+        interval: Accrual<T>,
+        (base_mean, base_var, states): NonPoissonMixture<T>,
+        accruals: &[T],
         scale: T,
         is_cap: bool,
     ) -> Result<Vec<T>, SpikeHikeError> {
-        let mut out = Vec::with_capacity(k_tildes.len());
-        for &kt in k_tildes {
-            let sum = states.iter().fold(T::zero(), |a, &(w, sh)| {
-                a + w * black76_gross_optionlet(
-                    (base_mean + sh + base_var * 0.5).exp(),
-                    kt,
-                    base_var,
-                    is_cap,
-                )
-            });
-            let px = scale * sum;
-            if !is_finite_t(px) {
-                return Err(SpikeHikeError::MomentExplosion("optionlet price overflow"));
-            }
-            out.push(px);
-        }
-        Ok(out)
+        // A squared width can underflow or erase the right vega of an ATM atom.
+        let deviation = if base_var.val() < f64::MIN_POSITIVE {
+            self.gaussian_deviation(interval.t0, interval.t1)
+        } else {
+            base_var.sqrt()
+        };
+        accruals
+            .iter()
+            .map(|&accrual| {
+                let sum = states.iter().fold(T::zero(), |a, &(w, sh)| {
+                    let log = base_mean + sh + base_var * 0.5;
+                    a + w * mixture_optionlet(log, accrual, deviation, is_cap)
+                });
+                checked_optionlet(scale * sum)
+            })
+            .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn price_caplet_strip_core(
         &self,
-        t0: f64,
-        t1: f64,
-        phi_01: T,
-        p0: T,
-        p1: T,
+        interval: Accrual<T>,
         strikes: &[T],
         notional: T,
         is_cap: bool,
@@ -2322,38 +2403,61 @@ impl<T: Real> SpikeHikeModel<T> {
         if !is_finite_t(notional) {
             return Err(SpikeHikeError::NonFiniteInput("notional"));
         }
+        let Accrual {
+            t0,
+            t1,
+            p0,
+            p1,
+            phi,
+            log_growth,
+            ..
+        } = interval;
         let tau = t1 - t0;
-        let k_tildes = strikes
+        let accruals = strikes
             .iter()
-            .map(|&k| checked_gross_strike(k, tau))
+            .map(|&k| checked_strike_accrual(k, tau))
             .collect::<Result<Vec<_>, _>>()?;
-
-        if !force_fourier && self.can_use_exact_mixture(t0, t1) {
-            if let Some((bm, bv, states)) = self.build_non_poisson_states(t0, t1, phi_01, false) {
-                return Self::eval_mixture_optionlets(
-                    bm,
-                    bv,
-                    &states,
-                    &k_tildes,
-                    notional * p1,
-                    is_cap,
-                );
-            }
-            let (var_gauss, _, _) = self.primal_variance_scales(t0, t1);
-            if var_gauss <= 1e-18
-                && let Some((bm, _, states)) = self.build_non_poisson_states(t0, t1, phi_01, true)
-            {
-                return Self::eval_mixture_optionlets(
-                    bm,
-                    T::zero(),
-                    &states,
-                    &k_tildes,
-                    notional * p1,
-                    is_cap,
-                );
+        if self.gaussian_accrual(t0, t1) {
+            let deviation = self.gaussian_deviation(t0, t1);
+            // Fourier inversion also uses the exact law below this threshold.
+            if !force_fourier || deviation.val() <= 1e-6 {
+                return accruals
+                    .iter()
+                    .map(|&a| {
+                        if deviation.val() == 0.
+                            && !self.is_hull_white()
+                            && log_growth.val().exp() == 1. + a.val()
+                        {
+                            return checked_optionlet(
+                                notional * p1 * mixture_optionlet(log_growth, a, deviation, is_cap),
+                            );
+                        }
+                        checked_optionlet(hw_optionlet_pv(
+                            p0,
+                            p1,
+                            a,
+                            Some(log_growth),
+                            deviation,
+                            notional,
+                            is_cap,
+                        ))
+                    })
+                    .collect();
             }
         }
-        self.price_caplet_strip_fourier(t0, t1, phi_01, p0, p1, &k_tildes, notional, is_cap)
+        if !force_fourier
+            && self.can_use_exact_mixture(t0, t1)
+            && let Some(mixture) = self.build_non_poisson_states(t0, t1, phi, false)
+        {
+            return self.eval_mixture_optionlets(
+                interval,
+                mixture,
+                &accruals,
+                notional * p1,
+                is_cap,
+            );
+        }
+        self.price_caplet_strip_fourier(interval, &accruals, notional, is_cap)
     }
 
     fn primal_variance_scales(&self, t0: f64, t1: f64) -> (f64, f64, f64) {
@@ -2425,39 +2529,54 @@ impl<T: Real> SpikeHikeModel<T> {
         (vg, vt, span)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn price_caplet_strip_fourier(
         &self,
-        t0: f64,
-        t1: f64,
-        phi_01: T,
-        p0: T,
-        p1: T,
-        k_tildes: &[T],
+        interval: Accrual<T>,
+        accruals: &[T],
         notional: T,
         is_cap: bool,
     ) -> Result<Vec<T>, SpikeHikeError> {
+        let Accrual {
+            t0,
+            t1,
+            p0,
+            p1,
+            phi: phi_01,
+            log_growth: ln_f,
+            ..
+        } = interval;
         let f_gross = p0 / p1;
-        let ln_f = f_gross.ln();
         let (var_gauss, var_total, jump_span) = self.primal_variance_scales(t0, t1);
         if self.can_use_exact_mixture(t0, t1)
             && (var_total <= 1e-12 || var_gauss <= 1e-18)
-            && let Some((bm, bv, states)) = self.build_non_poisson_states(t0, t1, phi_01, true)
+            && let Some(mixture) = self.build_non_poisson_states(t0, t1, phi_01, true)
         {
-            return Self::eval_mixture_optionlets(bm, bv, &states, k_tildes, notional * p1, is_cap);
+            return self.eval_mixture_optionlets(
+                interval,
+                mixture,
+                accruals,
+                notional * p1,
+                is_cap,
+            );
         }
+        let k_tildes: Vec<T> = accruals.iter().map(|&a| a + 1.).collect();
         if var_total <= 1e-28 && !self.has_active_poisson() {
-            let mut out = Vec::with_capacity(k_tildes.len());
-            for &kt in k_tildes {
-                let px = notional * p1 * black76_gross_optionlet(f_gross, kt, T::zero(), is_cap);
-                if !is_finite_t(px) {
-                    return Err(SpikeHikeError::MomentExplosion("optionlet price overflow"));
-                }
-                out.push(px);
-            }
-            return Ok(out);
+            return accruals
+                .iter()
+                .map(|&a| {
+                    checked_optionlet(hw_optionlet_pv(
+                        p0,
+                        p1,
+                        a,
+                        Some(ln_f),
+                        T::zero(),
+                        notional,
+                        is_cap,
+                    ))
+                })
+                .collect();
         }
-        let ln_ks: Vec<T> = k_tildes.iter().map(|&kt| kt.ln()).collect();
+        let ln_ks: Vec<T> = accruals.iter().map(|&a| a.ln_1p()).collect();
         let sqrt_ks: Vec<T> = k_tildes.iter().map(|&kt| kt.sqrt()).collect();
         let max_mon = ln_ks
             .iter()
@@ -2524,10 +2643,11 @@ impl<T: Real> SpikeHikeModel<T> {
             let atom_prob = (-b_cap).exp();
             let decay_b = decay_integral_ratio(b_cap);
             let p_rem = b_cap * decay_b;
-            let (bm, bv, states) = self.build_non_poisson_states(t0, t1, phi_01, true).ok_or(
+            let mixture = self.build_non_poisson_states(t0, t1, phi_01, true).ok_or(
                 SpikeHikeError::MomentExplosion("non-Poisson atom state construction failed"),
             )?;
-            let vals = Self::eval_mixture_optionlets(bm, bv, &states, k_tildes, T::one(), is_cap)?;
+            let vals =
+                self.eval_mixture_optionlets(interval, mixture, accruals, T::one(), is_cap)?;
             if p_rem.val() <= 1e-15 && !p_rem.has_nonzero_derivative_lanes() {
                 let mut out = Vec::with_capacity(k_tildes.len());
                 for av in vals {
@@ -2732,6 +2852,30 @@ impl<T: Real, C: YieldTermStructure<T> + ?Sized> FittedSpikeHikeModel<'_, T, C> 
     }
 }
 
+fn discrete_log_mgf<T: Real>(outcomes: &[(T, T)], weight: f64) -> T {
+    let active = outcomes.iter().filter(|&&(p, _)| is_active_prob(p));
+    if active
+        .clone()
+        .all(|&(_, h)| (h.val() * weight).abs() <= f64::EPSILON.sqrt())
+    {
+        // Preserve the second moment if opposite jumps cancel in the mean.
+        let (mut mass, mut linear, mut rest) = (T::zero(), T::zero(), T::zero());
+        for &(p, h) in active {
+            let x = h * weight;
+            mass += p;
+            linear += p * x;
+            rest += p * x * x * ql_math::ou_moments::decay_moment2(-x);
+        }
+        return ((mass - 1.) + linear + rest).ln_1p();
+    }
+    let mx = active
+        .clone()
+        .map(|&(_, a)| weight * a.val())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let sum = active.fold(T::zero(), |acc, &(p, a)| acc + p * (a * weight - mx).exp());
+    sum.ln() + mx
+}
+
 fn discrete_cf_factor<T: Real>(
     outcomes: &[(T, T)],
     iu: Complex<T>,
@@ -2798,12 +2942,20 @@ fn merge_discrete_states<T: Real>(
         return next;
     }
     next.sort_by(|a, b| a.1.val().total_cmp(&b.1.val()));
+    // A small state space can still straddle a strike.
+    let tol = STATE_MERGE_TOL
+        * next[0]
+            .1
+            .val()
+            .abs()
+            .max(next[next.len() - 1].1.val().abs())
+            .min(1.);
     let mut merged: Vec<(T, T)> = Vec::with_capacity(next.len());
     let mut i = 0;
     while i < next.len() {
         let base_s = next[i].1.val();
         let mut j = i + 1;
-        while j < next.len() && (next[j].1.val() - base_s).abs() <= STATE_MERGE_TOL {
+        while j < next.len() && (next[j].1.val() - base_s).abs() <= tol {
             j += 1;
         }
         let cluster = &next[i..j];
@@ -2847,7 +2999,8 @@ fn bin_discrete_states<T: Real>(states: Vec<(T, T)>, n_bins: usize) -> Vec<(T, T
         .iter()
         .map(|x| x.1.val())
         .fold(f64::NEG_INFINITY, f64::max);
-    if (s_max - s_min).abs() <= STATE_MERGE_TOL {
+    let step = (s_max - s_min) / (n_bins - 1) as f64;
+    if step == 0. {
         let tp = states.iter().fold(T::zero(), |a, &(p, _)| a + p);
         if tp.val() > 0.0 {
             let ps = states.iter().fold(T::zero(), |a, &(p, s)| a + p * s);
@@ -2855,7 +3008,6 @@ fn bin_discrete_states<T: Real>(states: Vec<(T, T)>, n_bins: usize) -> Vec<(T, T
         }
         return states;
     }
-    let step = (s_max - s_min) / (n_bins - 1) as f64;
     let mut bin_p = vec![T::zero(); n_bins];
     for (p, s) in states {
         let idx = (((s.val() - s_min) / step)
@@ -2924,20 +3076,27 @@ fn validate_time_interval(t0: f64, t1: f64) -> Result<(), SpikeHikeError> {
     Ok(())
 }
 
-fn checked_gross_strike<T: Real>(strike: T, tau: f64) -> Result<T, SpikeHikeError> {
+fn checked_strike_accrual<T: Real>(strike: T, tau: f64) -> Result<T, SpikeHikeError> {
     if !is_finite_t(strike) {
         return Err(SpikeHikeError::NonFiniteInput("strike"));
     }
-    let gross = T::one() + strike * tau;
-    if !is_finite_t(gross) {
+    let accrual = strike * tau;
+    let gross = 1. + accrual.val();
+    if !is_finite_t(accrual) {
         return Err(SpikeHikeError::NonFiniteInput("gross strike"));
     }
-    if gross.val() <= 0.0 {
+    if gross <= 0.0 {
         return Err(SpikeHikeError::NonPositiveGrossStrike {
-            gross_strike: gross.val(),
+            gross_strike: gross,
         });
     }
-    Ok(gross)
+    Ok(accrual)
+}
+
+fn checked_optionlet<T: Real>(pv: T) -> Result<T, SpikeHikeError> {
+    is_finite_t(pv)
+        .then_some(pv)
+        .ok_or(SpikeHikeError::MomentExplosion("optionlet price overflow"))
 }
 
 fn checked_curve_discount<T: Real, C: YieldTermStructure<T> + ?Sized>(
@@ -3030,7 +3189,7 @@ impl<T: Real> MeetingCalibrationQuote<T> {
                 if !is_finite_t(strike) || !is_finite_t(notional) || !is_finite_t(price) {
                     return Err(SpikeHikeError::NonFiniteInput("caplet quote"));
                 }
-                checked_gross_strike(strike.val(), t1 - t0)?;
+                checked_strike_accrual(strike.val(), t1 - t0)?;
             }
         }
         Ok(())
@@ -3169,16 +3328,22 @@ pub struct MeetingCalibrationResult<T: Real = f64> {
 }
 
 struct SoftmaxMeetingLayout {
-    meeting_indices: Vec<usize>,
-    offsets: Vec<usize>,
-    n_outcomes: Vec<usize>,
+    // (model meeting index, first free logit)
+    meetings: Vec<(usize, usize)>,
     p_dim: usize,
+    weights: Vec<f64>,
+    l2: f64,
+    kl: f64,
 }
 
 impl SoftmaxMeetingLayout {
-    fn from_model<T: Real>(model: &SpikeHikeModel<T>) -> Result<Self, SpikeHikeError> {
-        let (mut meeting_indices, mut offsets, mut n_outcomes, mut p_dim) =
-            (Vec::new(), Vec::new(), Vec::new(), 0);
+    fn new<T: Real>(
+        model: &SpikeHikeModel<T>,
+        quotes: &[MeetingCalibrationQuote<T>],
+        cfg: &MeetingCalibrationConfig,
+    ) -> Result<Self, SpikeHikeError> {
+        let mut meetings = Vec::new();
+        let mut p_dim = 0;
         for (idx, m) in model.meetings.iter().enumerate() {
             if m.outcomes.len() < 2 {
                 continue;
@@ -3188,9 +3353,7 @@ impl SoftmaxMeetingLayout {
                     "softmax calibration requires prior p > 0",
                 ));
             }
-            meeting_indices.push(idx);
-            offsets.push(p_dim);
-            n_outcomes.push(m.outcomes.len());
+            meetings.push((idx, p_dim));
             p_dim += m.outcomes.len() - 1;
         }
         if p_dim == 0 {
@@ -3198,23 +3361,26 @@ impl SoftmaxMeetingLayout {
                 "at least one multi-outcome meeting required",
             ));
         }
+        // A common objective scale preserves the relative penalties and
+        // avoids squaring the caller's possibly very large or small weights.
+        let scale = quotes.iter().map(MeetingCalibrationQuote::weight).fold(
+            cfg.l2_regularization.max(cfg.entropy_regularization).sqrt(),
+            f64::max,
+        );
         Ok(Self {
-            meeting_indices,
-            offsets,
-            n_outcomes,
+            meetings,
             p_dim,
+            weights: quotes.iter().map(|q| q.weight() / scale).collect(),
+            l2: cfg.l2_regularization / scale / scale,
+            kl: cfg.entropy_regularization / scale / scale,
         })
     }
 
     fn build_model<T: Real>(&self, base: &SpikeHikeModel<T>, theta: &[T]) -> SpikeHikeModel<T> {
         let mut mdl = base.clone();
-        for ((&m_idx, &off), &k_m) in self
-            .meeting_indices
-            .iter()
-            .zip(&self.offsets)
-            .zip(&self.n_outcomes)
-        {
+        for &(m_idx, off) in &self.meetings {
             let prior = &base.meetings[m_idx].outcomes;
+            let k_m = prior.len();
             let ln_p0 = prior[0].0.ln();
             let mut logits = Vec::with_capacity(k_m);
             logits.push(T::zero());
@@ -3234,29 +3400,34 @@ impl SoftmaxMeetingLayout {
         base: &SpikeHikeModel<T>,
         quotes: &[MeetingCalibrationQuote<T>],
         theta: &[T],
-        l2_reg: f64,
-        kl_reg: f64,
+        mut record: impl FnMut(usize, T),
     ) -> Result<T, SpikeHikeError> {
         let mdl = self.build_model(base, theta);
         let mut obj = T::zero();
-        for q in quotes {
-            let r = (q.eval_model(&mdl)? - q.target_value()) * q.weight();
+        for (i, q) in quotes.iter().enumerate() {
+            let r = (q.eval_model(&mdl)? - q.target_value()) * self.weights[i];
+            record(i, r);
             obj += r * r * 0.5;
         }
-        if l2_reg > 0.0 {
+        if self.l2 > 0.0 {
             for &th in theta {
-                obj += th * th * (0.5 * l2_reg);
+                obj += th * th * (0.5 * self.l2);
             }
         }
-        if kl_reg > 0.0 {
-            for &m_idx in &self.meeting_indices {
+        if self.kl > 0.0 {
+            for &(m_idx, _) in &self.meetings {
                 let (pr, cu) = (
                     &base.meetings[m_idx].outcomes,
                     &mdl.meetings[m_idx].outcomes,
                 );
                 obj += (0..pr.len()).fold(T::zero(), |a, j| a + cu[j].0 * (cu[j].0 / pr[j].0).ln())
-                    * kl_reg;
+                    * self.kl;
             }
+        }
+        if !is_finite_t(obj) {
+            return Err(SpikeHikeError::CalibrationFailed(
+                "non-finite meeting objective".into(),
+            ));
         }
         Ok(obj)
     }
@@ -3266,8 +3437,6 @@ impl SoftmaxMeetingLayout {
         base: &SpikeHikeModel<T>,
         quotes: &[MeetingCalibrationQuote<T>],
         theta: &[T],
-        l2_reg: f64,
-        kl_reg: f64,
     ) -> Result<Vec<T>, SpikeHikeError> {
         let base_j1 = base.map_scalar(Jet1::constant);
         let quotes_j1: Vec<_> = quotes
@@ -3288,7 +3457,7 @@ impl SoftmaxMeetingLayout {
                     })
                     .collect();
                 Ok(self
-                    .eval_objective(&base_j1, &quotes_j1, &th_j1, l2_reg, kl_reg)?
+                    .eval_objective(&base_j1, &quotes_j1, &th_j1, |_, _| {})?
                     .dv)
             })
             .collect()
@@ -3310,9 +3479,9 @@ fn dual2_pair_vec(th: &[f64], a: usize, b: Option<usize>) -> Vec<Dual2<2>> {
         .collect()
 }
 
-/// Calibrates scheduled meeting jump probabilities via softmax parameterization (with optional
-/// L2 / KL-entropy regularization toward prior probabilities) and lifts exact 1st- and 2nd-order
-/// `<T: Real>` sensitivities (`f64`, `Dual`, `Dual2`, `TapeVar`) via 1-/2-pass IFT.
+/// Calibrates softmax meeting jump probabilities with optional L2 and KL
+/// penalties. The implicit sensitivities solve the fitted price equations
+/// for an exact square fit and the optimality equations otherwise.
 pub fn calibrate_meeting_probabilities<T: Real>(
     base_model: &SpikeHikeModel<T>,
     quotes: &[MeetingCalibrationQuote<T>],
@@ -3343,8 +3512,15 @@ pub fn calibrate_meeting_probabilities<T: Real>(
             ));
         }
 
-        let layout = SoftmaxMeetingLayout::from_model(base_model)?;
+        let layout = SoftmaxMeetingLayout::new(base_model, quotes, cfg)?;
         let (p_dim, m_quotes) = (layout.p_dim, quotes.len());
+        let unregularized = layout.l2 == 0. && layout.kl == 0.;
+        if unregularized && m_quotes < p_dim {
+            return Err(SpikeHikeError::IftLiftFailed(
+                "fewer quotes than free meeting logits".into(),
+            ));
+        }
+        let square = unregularized && m_quotes == p_dim;
         let base_f64 = base_model.map_scalar(|x| x.val());
         let quotes_f64: Vec<_> = quotes.iter().map(|q| q.map_scalar(|x| x.val())).collect();
         let base_d2 = base_model.map_scalar(|x| Dual2::<2>::from_value(x.val()));
@@ -3355,18 +3531,8 @@ pub fn calibrate_meeting_probabilities<T: Real>(
 
         type GradHessEval = (f64, DVector<f64>, DMatrix<f64>, Vec<f64>, DMatrix<f64>);
         let eval_gh = |th: &[f64]| -> Result<GradHessEval, SpikeHikeError> {
-            let mdl_0 = layout.build_model(&base_f64, th);
-            let res0: Vec<f64> = quotes_f64
-                .iter()
-                .map(|q| Ok((q.eval_model(&mdl_0)? - q.target_value()) * q.weight()))
-                .collect::<Result<_, _>>()?;
-            let obj0 = layout.eval_objective(
-                &base_f64,
-                &quotes_f64,
-                th,
-                cfg.l2_regularization,
-                cfg.entropy_regularization,
-            )?;
+            let mut res0 = Vec::with_capacity(m_quotes);
+            let obj0 = layout.eval_objective(&base_f64, &quotes_f64, th, |_, r| res0.push(r))?;
             let (mut g, mut h, mut j_res) = (
                 DVector::<f64>::zeros(p_dim),
                 DMatrix::<f64>::zeros(p_dim, p_dim),
@@ -3374,17 +3540,9 @@ pub fn calibrate_meeting_probabilities<T: Real>(
             );
             for a in 0..p_dim {
                 let th_a = dual2_pair_vec(th, a, None);
-                let mdl_a = layout.build_model(&base_d2, &th_a);
-                for (i, q) in quotes_d2.iter().enumerate() {
-                    j_res[(i, a)] = q.eval_model(&mdl_a)?.d1[0] * q.weight();
-                }
-                let obj_a = layout.eval_objective(
-                    &base_d2,
-                    &quotes_d2,
-                    &th_a,
-                    cfg.l2_regularization,
-                    cfg.entropy_regularization,
-                )?;
+                let obj_a = layout.eval_objective(&base_d2, &quotes_d2, &th_a, |i, r| {
+                    j_res[(i, a)] = r.d1[0];
+                })?;
                 g[a] = obj_a.d1[0];
                 h[(a, a)] = obj_a.d2[0][0];
                 for b in (a + 1)..p_dim {
@@ -3392,8 +3550,7 @@ pub fn calibrate_meeting_probabilities<T: Real>(
                         &base_d2,
                         &quotes_d2,
                         &dual2_pair_vec(th, a, Some(b)),
-                        cfg.l2_regularization,
-                        cfg.entropy_regularization,
+                        |_, _| {},
                     )?;
                     h[(a, b)] = obj_ab.d2[0][1];
                     h[(b, a)] = obj_ab.d2[0][1];
@@ -3402,18 +3559,35 @@ pub fn calibrate_meeting_probabilities<T: Real>(
             Ok((obj0, g, h, res0, j_res))
         };
 
-        let (mut theta_star, mut damping, mut iterations, mut converged) =
-            (vec![0.0; p_dim], 1e-6_f64, 0usize, false);
+        // Measure stationarity in quote units. A tiny logit derivative
+        // (e.g. from a strong prior) must not mask a material pricing error.
+        let gradient_norm = |g: &DVector<f64>, j: &DMatrix<f64>| {
+            let reg = (layout.l2 + layout.kl).sqrt();
+            (0..p_dim)
+                .map(|i| g[i].abs() / j.column(i).norm().max(reg).max(f64::MIN_POSITIVE))
+                .fold(0., f64::max)
+        };
+        let target_scale = quotes_f64
+            .iter()
+            .enumerate()
+            .map(|(i, q)| q.target_value().abs() * layout.weights[i])
+            .fold(1., f64::max);
+        let tolerance = cfg.tol.max(64. * f64::EPSILON * target_scale);
+        let (mut theta_star, mut damping, mut iterations) = (vec![0.0; p_dim], 1e-6_f64, 0usize);
         for iter in 0..cfg.max_iter {
             iterations = iter + 1;
             let (obj0, g, h, _, j_res) = eval_gh(&theta_star)?;
-            if g.iter().map(|v| v.abs()).fold(0.0_f64, f64::max) <= cfg.tol {
-                converged = true;
+            if gradient_norm(&g, &j_res) <= tolerance {
                 break;
             }
             let gn_h = j_res.transpose() * &j_res;
             let diag: Vec<f64> = (0..p_dim)
-                .map(|a| h[(a, a)].abs().max(gn_h[(a, a)].abs()).max(1e-8))
+                .map(|a| {
+                    h[(a, a)]
+                        .abs()
+                        .max(gn_h[(a, a)].abs())
+                        .max(f64::MIN_POSITIVE)
+                })
                 .collect();
             let mut accepted = false;
             for trial in 0..18 {
@@ -3442,13 +3616,7 @@ pub fn calibrate_meeting_probabilities<T: Real>(
                 for _ in 0..10 {
                     let cand: Vec<f64> =
                         (0..p_dim).map(|a| theta_star[a] + alpha * dir[a]).collect();
-                    if let Ok(oc) = layout.eval_objective(
-                        &base_f64,
-                        &quotes_f64,
-                        &cand,
-                        cfg.l2_regularization,
-                        cfg.entropy_regularization,
-                    ) && oc.is_finite()
+                    if let Ok(oc) = layout.eval_objective(&base_f64, &quotes_f64, &cand, |_, _| {})
                         && oc <= obj0 + 1e-4 * alpha * dd
                     {
                         theta_star = cand;
@@ -3463,67 +3631,59 @@ pub fn calibrate_meeting_probabilities<T: Real>(
                 }
             }
             if !accepted {
-                let (_, g_chk, _, _, _) = eval_gh(&theta_star)?;
-                if g_chk.iter().map(|v| v.abs()).fold(0.0_f64, f64::max) <= cfg.tol.sqrt().min(1e-7)
-                {
-                    converged = true;
-                }
                 break;
             }
         }
 
-        // Polish square unregularized roots to machine precision so 2nd-order IFT has zero residual drift.
-        if m_quotes == p_dim && cfg.l2_regularization == 0.0 && cfg.entropy_regularization == 0.0 {
-            for _ in 0..3 {
-                let (_, _, _, res_p, j_p) = eval_gh(&theta_star)?;
-                let max_r = res_p.iter().map(|r| r.abs()).fold(0.0_f64, f64::max);
-                if max_r <= 1e-14 {
-                    break;
-                }
-                let r_vec = DVector::from_column_slice(&res_p);
-                let Some(delta) = j_p.lu().solve(&r_vec) else {
-                    break;
-                };
-                if !delta.iter().all(|v| v.is_finite()) || delta.norm() > 1.0 {
-                    break;
-                }
-                let cand: Vec<f64> = (0..p_dim).map(|a| theta_star[a] - delta[a]).collect();
-                if let Ok(mdl_c) = Ok::<_, SpikeHikeError>(layout.build_model(&base_f64, &cand)) {
-                    let mut ok_max = 0.0_f64;
-                    let mut all_ok = true;
-                    for q in &quotes_f64 {
-                        match q.eval_model(&mdl_c) {
-                            Ok(v) if v.is_finite() => {
-                                ok_max = ok_max.max(((v - q.target_value()) * q.weight()).abs());
-                            }
-                            _ => {
-                                all_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if all_ok && ok_max < max_r {
-                        theta_star = cand;
-                    } else {
-                        break;
-                    }
-                }
+        // A rounded objective may stop decreasing before its gradient
+        // vanishes. Refine the same equations that will be lifted by IFT.
+        let error = |(_, g, _, r, j): &GradHessEval| {
+            if square {
+                r.iter().map(|r| r.abs()).fold(0., f64::max)
+            } else {
+                gradient_norm(g, j)
             }
+        };
+        let mut current = eval_gh(&theta_star)?;
+        for _ in 0..3 {
+            let norm = error(&current);
+            if norm <= 1e-14 * target_scale {
+                break;
+            }
+            let (obj, g, h, r, j) = &current;
+            let step = if square {
+                j.clone().lu().solve(&DVector::from_column_slice(r))
+            } else {
+                h.clone().cholesky().map(|chol| chol.solve(g))
+            };
+            let Some(delta) = step else { break };
+            if !delta.iter().all(|v| v.is_finite()) || delta.norm() > 1. {
+                break;
+            }
+            let cand: Vec<_> = (0..p_dim).map(|a| theta_star[a] - delta[a]).collect();
+            let Ok(next) = eval_gh(&cand) else { break };
+            let roundoff = 256. * f64::EPSILON * target_scale * obj.sqrt();
+            if error(&next) >= norm || (!square && next.0 > obj + roundoff) {
+                break;
+            }
+            theta_star = cand;
+            current = next;
         }
-
-        let (_, g_fin, h_opt, res_fin, j_fin) = eval_gh(&theta_star)?;
-        let g_inf = g_fin.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-        let max_res = res_fin.iter().map(|r| r.abs()).fold(0.0_f64, f64::max);
-        if !converged && g_inf > 1e-6 * (1.0 + max_res) {
+        let (_, g_fin, h_opt, res_fin, j_fin) = current;
+        let g_inf = gradient_norm(&g_fin, &j_fin);
+        if !g_inf.is_finite() || g_inf > tolerance {
             return Err(SpikeHikeError::CalibrationFailed(format!(
-                "did not reach stationarity (|grad|_inf={g_inf:.3e})"
+                "did not reach stationarity (scaled gradient={g_inf:.3e})"
             )));
         }
-
-        let use_sq = m_quotes == p_dim
-            && cfg.l2_regularization == 0.0
-            && cfg.entropy_regularization == 0.0
-            && max_res <= 1e-7;
+        // The result exposes IFT sensitivities even to a passive caller.
+        let use_sq = square && res_fin.iter().all(|r| r.abs() <= tolerance);
+        let inv = svd_guarded_inverse(if use_sq { &j_fin } else { &h_opt })?;
+        if !use_sq && h_opt.clone().cholesky().is_none() {
+            return Err(SpikeHikeError::CalibrationFailed(
+                "meeting fit is not a local minimum".into(),
+            ));
+        }
 
         let (mut h_eq, mut jq_eq) = (vec![0.0; p_dim * p_dim], vec![0.0; p_dim * m_quotes]);
         if use_sq {
@@ -3535,7 +3695,7 @@ pub fn calibrate_meeting_probabilities<T: Real>(
                 for b in 0..p_dim {
                     h_eq[i * p_dim + b] = j_fin[(i, b)] / s_i;
                 }
-                jq_eq[i * m_quotes + i] = -quotes_f64[i].weight() / s_i;
+                jq_eq[i * m_quotes + i] = -layout.weights[i] / s_i;
             }
         } else {
             for a in 0..p_dim {
@@ -3543,8 +3703,8 @@ pub fn calibrate_meeting_probabilities<T: Real>(
                 for b in 0..p_dim {
                     h_eq[a * p_dim + b] = h_opt[(a, b)] / sa;
                 }
-                for (i, q) in quotes_f64.iter().enumerate() {
-                    jq_eq[a * m_quotes + i] = -q.weight() * j_fin[(i, a)] / sa;
+                for i in 0..m_quotes {
+                    jq_eq[a * m_quotes + i] = -layout.weights[i] * j_fin[(i, a)] / sa;
                 }
             }
         }
@@ -3556,27 +3716,18 @@ pub fn calibrate_meeting_probabilities<T: Real>(
 
         let mut theta_t: Vec<T> = theta_star.iter().map(|&v| T::from_f64(v)).collect();
         if any_deriv {
-            let n_passes = if T::needs_second_order() { 2 } else { 1 };
-            let inv = if use_sq {
-                svd_guarded_inverse(&j_fin)?
-            } else {
-                svd_guarded_inverse(&h_opt)?
-            };
-            for _ in 0..n_passes {
+            for _ in 0..T::derivative_order() {
                 let rhs: Vec<T> = if use_sq {
                     let mdl_t = layout.build_model(base_model, &theta_t);
                     quotes
                         .iter()
-                        .map(|q| Ok((q.eval_model(&mdl_t)? - q.target_value()) * q.weight()))
+                        .enumerate()
+                        .map(|(i, q)| {
+                            Ok((q.eval_model(&mdl_t)? - q.target_value()) * layout.weights[i])
+                        })
                         .collect::<Result<_, _>>()?
                 } else {
-                    layout.eval_optimality_gradient(
-                        base_model,
-                        quotes,
-                        &theta_t,
-                        cfg.l2_regularization,
-                        cfg.entropy_regularization,
-                    )?
+                    layout.eval_optimality_gradient(base_model, quotes, &theta_t)?
                 };
                 for a in 0..p_dim {
                     let corr = (0..p_dim).fold(T::zero(), |acc, b| {
@@ -3643,7 +3794,12 @@ impl<T: Real> CapletCalibrationQuote<T> {
                 "caplet notional and weight must be > 0",
             ));
         }
-        checked_gross_strike(self.strike.val(), self.t1 - self.t0)?;
+        if self.market_price.val() < 0. {
+            return Err(SpikeHikeError::CalibrationFailed(
+                "negative caplet premium".into(),
+            ));
+        }
+        checked_strike_accrual(self.strike.val(), self.t1 - self.t0)?;
         Ok(())
     }
 }
@@ -3673,6 +3829,8 @@ pub struct SigmaCalibrationResult<T: Real = f64> {
     pub residuals: Vec<T>,
     pub rmse: T,
     pub max_abs_error: f64,
+    /// Brent steps after the initial bracket for a single quote,
+    /// or iterations of the selected strip optimizer.
     pub iterations: usize,
 }
 
@@ -3723,16 +3881,19 @@ pub fn calibrate_sigma_to_caplets<T: Real, C: YieldTermStructure<T> + ?Sized>(
             gn_curv: f64,
         }
 
+        // A common weight factor leaves the optimum and its derivatives
+        // unchanged. Remove it before the squared objective and live IFT pass.
+        let weight_scale = quotes.iter().map(|q| q.weight).fold(0., f64::max);
         let max_scale_sq = quotes
             .iter()
             .map(|q| {
-                let wn = q.weight * q.notional.val();
+                let wn = (q.weight / weight_scale) * q.notional.val();
                 wn * wn
             })
             .fold(0.0_f64, f64::max);
         let curv_floor = 1e-24 * max_scale_sq;
 
-        let eval_strip_d2 = |sig: f64| -> Result<StripEval, SpikeHikeError> {
+        let strip_trial = |sig: f64| -> Result<StripEval, SpikeHikeError> {
             let mut m = base_d2.clone();
             m.sigma = Dual2::variable(sig, 0);
             let (mut obj, mut all_le, mut any_lt, mut all_ge, mut any_gt, mut gn_curv) =
@@ -3757,9 +3918,10 @@ pub fn calibrate_sigma_to_caplets<T: Real, C: YieldTermStructure<T> + ?Sized>(
                     any_lt = true;
                     all_ge = false;
                 }
-                let r = (pv - Dual2::from_value(mkt)) * q.weight;
+                let weight = q.weight / weight_scale;
+                let r = (pv - Dual2::from_value(mkt)) * weight;
                 obj += r * r * 0.5;
-                let w_vega = q.weight * pv.d1[0];
+                let w_vega = weight * pv.d1[0];
                 gn_curv += w_vega * w_vega;
             }
             Ok(StripEval {
@@ -3772,6 +3934,9 @@ pub fn calibrate_sigma_to_caplets<T: Real, C: YieldTermStructure<T> + ?Sized>(
             })
         };
 
+        // The mapped curve may read from the caller’s active tape before
+        // converting a level to a detached scalar.
+        let eval_strip_d2 = |sig| TapeScope::probe(|| strip_trial(sig));
         let eval_single_d2 = |sig: f64| -> Result<Dual2<1>, SpikeHikeError> {
             let mut m = base_d2.clone();
             m.sigma = Dual2::variable(sig, 0);
@@ -3788,7 +3953,9 @@ pub fn calibrate_sigma_to_caplets<T: Real, C: YieldTermStructure<T> + ?Sized>(
 
         let (sigma_star, iterations, h_opt_strip) = if single {
             let q = &quotes[0];
+            let mut evaluations = 0usize;
             let eval_f64 = |sig: f64| -> Result<f64, SpikeHikeError> {
+                evaluations += 1;
                 let mut m = base_f64.clone();
                 m.sigma = sig;
                 Ok(m.price_compounded_caplet_fitted(
@@ -3800,22 +3967,22 @@ pub fn calibrate_sigma_to_caplets<T: Real, C: YieldTermStructure<T> + ?Sized>(
                     q.is_cap,
                 )? - q.market_price.val())
             };
-            if eval_f64(cfg.sigma_min)? * eval_f64(cfg.sigma_max)? > 0.0 {
-                return Err(SpikeHikeError::CalibrationFailed(
-                    "target caplet price not bracketed on [sigma_min, sigma_max]".into(),
-                ));
-            }
-            let sol = brent_solve(
-                |s| eval_f64(s).unwrap_or(f64::NAN),
+            let sol = try_brent_solve(
+                eval_f64,
                 cfg.sigma_min,
                 cfg.sigma_max,
                 cfg.tol,
                 cfg.max_iter,
-            )
-            .map_err(|e| {
-                SpikeHikeError::CalibrationFailed(format!("sigma Brent solve failed: {e}"))
-            })?;
-            (sol, 1, 0.0)
+                |e| {
+                    SpikeHikeError::CalibrationFailed(match e {
+                        MathError::NotBracketed => {
+                            "target caplet price not bracketed on [sigma_min, sigma_max]".into()
+                        }
+                        _ => format!("sigma Brent solve failed: {e}"),
+                    })
+                },
+            )?;
+            (sol, evaluations.saturating_sub(2), 0.0)
         } else {
             let ev_min = eval_strip_d2(cfg.sigma_min)?;
             let ev_max = eval_strip_d2(cfg.sigma_max)?;
@@ -4166,46 +4333,23 @@ pub fn calibrate_sigma_to_caplets<T: Real, C: YieldTermStructure<T> + ?Sized>(
             (sig, iters, obj_fin.d2[0][0])
         };
 
-        let curve_j1 = MappedCurve::new(curve, Jet1::constant);
         let sigma_t = if single {
             let q = &quotes[0];
-            let f_xx = eval_single_d2(sigma_star)?.d2[0][0];
-            let mut m_j1 = base_model.map_scalar(Jet1::constant);
-            m_j1.sigma = Jet1::variable(T::from_f64(sigma_star));
-            let f_x = m_j1
-                .price_compounded_caplet_fitted(
-                    &curve_j1,
-                    q.t0,
-                    q.t1,
-                    Jet1::constant(q.strike),
-                    Jet1::constant(q.notional),
-                    q.is_cap,
-                )?
-                .dv;
-            let mut err_box: Option<SpikeHikeError> = None;
-            let lifted = try_ift_lift_1d(
+            let vega = TapeScope::probe(|| eval_single_d2(sigma_star))?.d1[0];
+            let mut model = base_model.clone();
+            try_ift_lift_1d_fallible(
                 sigma_star,
-                |s_t| {
-                    let mut m_t = base_model.clone();
-                    m_t.sigma = s_t;
-                    match m_t.price_compounded_caplet_fitted(
+                vega,
+                |s| {
+                    model.sigma = s;
+                    Ok(model.price_compounded_caplet_fitted(
                         curve, q.t0, q.t1, q.strike, q.notional, q.is_cap,
-                    ) {
-                        Ok(pv) => pv - q.market_price,
-                        Err(e) => {
-                            err_box = Some(e);
-                            T::from_f64(f64::NAN)
-                        }
-                    }
+                    )? - q.market_price)
                 },
-                f_x,
-                f_xx,
-            );
-            if let Some(e) = err_box {
-                return Err(e);
-            }
-            lifted.map_err(|e| SpikeHikeError::IftLiftFailed(format!("sigma 1D IFT lift: {e}")))?
+                |e| SpikeHikeError::IftLiftFailed(format!("sigma 1D IFT lift: {e}")),
+            )?
         } else {
+            let curve_j1 = MappedCurve::new(curve, Jet1::constant);
             let h_opt = h_opt_strip;
             if !h_opt.is_finite() || h_opt.abs() <= curv_floor {
                 return Err(SpikeHikeError::IftLiftFailed(
@@ -4213,7 +4357,7 @@ pub fn calibrate_sigma_to_caplets<T: Real, C: YieldTermStructure<T> + ?Sized>(
                 ));
             }
             let mut sig_t = T::from_f64(sigma_star);
-            for _ in 0..if T::needs_second_order() { 2 } else { 1 } {
+            for _ in 0..T::derivative_order() {
                 let mut m_j1 = base_model.map_scalar(Jet1::constant);
                 m_j1.sigma = Jet1::variable(sig_t);
                 let mut g_t = T::zero();
@@ -4226,7 +4370,8 @@ pub fn calibrate_sigma_to_caplets<T: Real, C: YieldTermStructure<T> + ?Sized>(
                         Jet1::constant(q.notional),
                         q.is_cap,
                     )?;
-                    g_t += ((pv.v - q.market_price) * q.weight) * (pv.dv * q.weight);
+                    let weight = q.weight / weight_scale;
+                    g_t += ((pv.v - q.market_price) * weight) * (pv.dv * weight);
                 }
                 sig_t -= (g_t - g_t.val()) / h_opt;
             }
@@ -4328,8 +4473,15 @@ pub fn simulate_spike_hike_mc(
     cfg: &SpikeHikeMcConfig,
 ) -> Result<SpikeHikeMcResult, SpikeHikeError> {
     model.validate()?;
-    let (phi_01, _, p1) = model.unshifted_drift_and_discounts(query.t0, query.t1)?;
-    simulate_mc_core(model, query, cfg, model.base_rate * query.t0, phi_01, p1)
+    let interval = model.unshifted_accrual(query.t0, query.t1)?;
+    simulate_mc_core(
+        model,
+        query,
+        cfg,
+        model.base_rate * query.t0,
+        interval.phi,
+        interval.p1,
+    )
 }
 
 pub fn simulate_spike_hike_mc_fitted<C: YieldTermStructure<f64> + ?Sized>(
@@ -4339,18 +4491,14 @@ pub fn simulate_spike_hike_mc_fitted<C: YieldTermStructure<f64> + ?Sized>(
     cfg: &SpikeHikeMcConfig,
 ) -> Result<SpikeHikeMcResult, SpikeHikeError> {
     model.validate()?;
-    validate_time_interval(query.t0, query.t1)?;
-    let (phi_0, phi_1) = (
-        model.integrated_drift_phi(curve, query.t0)?,
-        model.integrated_drift_phi(curve, query.t1)?,
-    );
+    let interval = model.fitted_accrual(curve, query.t0, query.t1)?;
     simulate_mc_core(
         model,
         query,
         cfg,
-        phi_0,
-        phi_1 - phi_0,
-        checked_curve_discount(curve, query.t1)?,
+        model.integrated_drift_phi(curve, query.t0)?,
+        interval.phi,
+        interval.p1,
     )
 }
 
@@ -4369,10 +4517,10 @@ fn simulate_mc_core(
         return Err(SpikeHikeError::NonFiniteInput("MC notional or cf_u_values"));
     }
     let tau = query.t1 - query.t0;
-    let k_tildes: Vec<f64> = query
+    let accruals: Vec<f64> = query
         .strikes
         .iter()
-        .map(|&k| checked_gross_strike(k, tau))
+        .map(|&k| checked_strike_accrual(k, tau))
         .collect::<Result<_, _>>()?;
 
     let rng = PhiloxRng::new(cfg.seed);
@@ -4502,7 +4650,7 @@ fn simulate_mc_core(
 
     let (pair_len, n_k, n_u) = (
         if cfg.antithetic_gaussian { 2 } else { 1 },
-        k_tildes.len(),
+        accruals.len(),
         query.cf_u_values.len(),
     );
     let (mut disc_st, mut fut_st) = (McSamples::default(), McSamples::default());
@@ -4539,16 +4687,13 @@ fn simulate_mc_core(
             }
             let rn_t1 = df_1 / p1_exact;
             record(&mut disc_st, df_1)?;
-            record(&mut fut_st, (gross - 1.0) / tau)?;
-            for (idx, &kt) in k_tildes.iter().enumerate() {
-                record(
-                    &mut cap_st[idx],
-                    query.notional * df_1 * (gross - kt).max(0.0),
-                )?;
-                record(
-                    &mut flr_st[idx],
-                    query.notional * df_1 * (kt - gross).max(0.0),
-                )?;
+            let small = i_01.abs() <= f64::EPSILON.sqrt();
+            let growth = if small { i_01.exp_m1() } else { gross - 1. };
+            record(&mut fut_st, growth / tau)?;
+            for (idx, &a) in accruals.iter().enumerate() {
+                let gap = if small { growth - a } else { gross - (1. + a) };
+                record(&mut cap_st[idx], query.notional * df_1 * gap.max(0.))?;
+                record(&mut flr_st[idx], query.notional * df_1 * (-gap).max(0.))?;
             }
             for (idx, &u) in query.cf_u_values.iter().enumerate() {
                 let (su, cu) = (u * i_01).sin_cos();

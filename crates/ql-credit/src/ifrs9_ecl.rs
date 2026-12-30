@@ -4,9 +4,10 @@
 //! period.  Consequently, a period's loss contribution is
 //! `PD * LGD * EAD * discount_factor`; no extra hazard-rate conversion is
 //! performed here.  Stage 1 uses the first twelve months, while Stages 2 and
-//! 3 use the complete contractual term.
+//! 3 use the complete contractual term. Each marginal PD belongs to its
+//! supplied period end, with a 2e−10 year inclusion tolerance at one year.
 
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff as Coeff};
 use thiserror::Error;
 
 const EPS: f64 = 2.0e-10;
@@ -45,6 +46,8 @@ pub struct Ifrs9EclSpec<T = f64> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ifrs9EclReport<T = f64> {
     pub stage: u8,
+    /// Longest supplied remaining life, capped at one year for Stage 1.
+    /// At exactly one year the fixed cap determines the Stage 1 sensitivity.
     pub horizon_years: T,
     pub expected_credit_loss: T,
     pub twelve_month_expected_credit_loss: T,
@@ -98,7 +101,13 @@ fn finite<T: Real>(x: T) -> bool {
     x.all_lanes_finite()
 }
 
-fn validate_scenario<T: Real>(s: &Ifrs9EclScenario<T>) -> Result<(), Ifrs9EclError> {
+// A discounted term has five factors. This box leaves room for their
+// product and a usize-sized sum while preserving ordinary reduction order.
+fn extreme(x: f64) -> bool {
+    const LIMIT: f64 = f64::from_bits((1023 + 180) << 52);
+    x != 0. && !(1. / LIMIT..=LIMIT).contains(&x.abs())
+}
+fn validate_scenario<T: Real>(s: &Ifrs9EclScenario<T>) -> Result<bool, Ifrs9EclError> {
     let n = s.period_times.len();
     if n == 0 || s.pd.len() != n || s.lgd.len() != n || s.ead.len() != n {
         return Err(Ifrs9EclError::InvalidTermStructureLength);
@@ -111,6 +120,7 @@ fn validate_scenario<T: Real>(s: &Ifrs9EclScenario<T>) -> Result<(), Ifrs9EclErr
     {
         return Err(Ifrs9EclError::InvalidTermStructureLength);
     }
+    let mut wide = extreme(s.probability.val()) || extreme(s.effective_interest_rate.val());
     let mut previous = 0.0;
     let mut cumulative_pd = 0.0;
     for (i, &time) in s.period_times.iter().enumerate() {
@@ -132,14 +142,19 @@ fn validate_scenario<T: Real>(s: &Ifrs9EclScenario<T>) -> Result<(), Ifrs9EclErr
         if !finite(ead) || ead.val() < 0.0 {
             return Err(Ifrs9EclError::InvalidEad);
         }
+        wide |= extreme(pd.val()) || extreme(lgd.val()) || extreme(ead.val());
         if let Some(df) = &s.discount_factors {
             let d = df[i].val();
             if !finite(df[i]) || d <= 0.0 {
                 return Err(Ifrs9EclError::InvalidDiscountFactor);
             }
+            wide |= extreme(d);
+        } else {
+            wide |= extreme(t)
+                || (s.effective_interest_rate.val() * t).abs() > 180. * std::f64::consts::LN_2;
         }
     }
-    Ok(())
+    Ok(wide)
 }
 
 /// Evaluate a checked scenario-weighted IFRS 9 ECL report.
@@ -162,50 +177,25 @@ fn evaluate<T: Real>(spec: &Ifrs9EclSpec<T>) -> Result<Ifrs9EclReport<T>, Ifrs9E
         return Err(Ifrs9EclError::InvalidCarryingAmount);
     }
     let mut p_sum = 0.0;
+    let mut wide = extreme(gross.val());
     for scenario in &spec.scenarios {
         let p = scenario.probability;
         if !finite(p) || p.val() < 0.0 {
             return Err(Ifrs9EclError::InvalidScenarioProbability);
         }
         p_sum += p.val();
-        validate_scenario(scenario)?;
+        wide |= validate_scenario(scenario)?;
     }
     if !finite(p_sum) || (p_sum - 1.0).abs() > EPS {
         return Err(Ifrs9EclError::ScenarioProbabilitiesDoNotSumToOne(p_sum));
     }
 
-    let mut twelve = T::zero();
-    let mut lifetime = T::zero();
-    let mut weighted_eir = T::zero();
     let lifetime_horizon = spec
         .scenarios
         .iter()
         .filter_map(|s| s.period_times.last())
-        .map(|t| t.val())
-        .fold(0.0_f64, f64::max);
-    for scenario in &spec.scenarios {
-        let p = scenario.probability;
-        let eir = scenario.effective_interest_rate;
-        weighted_eir += p * eir;
-        let mut scenario_12m = T::zero();
-        let mut scenario_lifetime = T::zero();
-        for i in 0..scenario.period_times.len() {
-            let t = scenario.period_times[i];
-            let df = scenario
-                .discount_factors
-                .as_ref()
-                .map(|v| v[i])
-                .unwrap_or_else(|| (-eir * t).exp());
-            let loss = scenario.pd[i] * scenario.lgd[i] * scenario.ead[i] * df;
-            scenario_lifetime += loss;
-            if t.val() <= 1.0 + EPS {
-                scenario_12m += loss;
-            }
-        }
-        twelve += p * scenario_12m;
-        lifetime += p * scenario_lifetime;
-    }
-    let ecl = if spec.stage == 1 { twelve } else { lifetime };
+        .copied()
+        .fold(T::zero(), T::max_val);
     let net = if gross.val() >= allowance.val() {
         gross - allowance
     } else {
@@ -213,12 +203,28 @@ fn evaluate<T: Real>(spec: &Ifrs9EclSpec<T>) -> Result<Ifrs9EclReport<T>, Ifrs9E
     };
     let net_interest = spec.stage == 3;
     let interest_base = if net_interest { net } else { gross };
+    let ordinary = if wide {
+        None
+    } else {
+        // Even ordinary cash inputs can carry a large derivative seed.
+        // Retry with scaled products if an intermediate lane overflowed.
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let (a, b, c) = amounts(spec, interest_base);
+            (finite(a) && finite(b) && finite(c))
+                .then_some((a, b, c))
+                .ok_or(Ifrs9EclError::NonFiniteResult)
+        })
+        .ok()
+    };
+    let (twelve, lifetime, interest_income) =
+        ordinary.unwrap_or_else(|| scaled_amounts(spec, interest_base));
+    let ecl = if spec.stage == 1 { twelve } else { lifetime };
     let report = Ifrs9EclReport {
         stage: spec.stage,
-        horizon_years: if spec.stage == 1 {
+        horizon_years: if spec.stage == 1 && lifetime_horizon.val() >= 1. {
             T::one()
         } else {
-            T::from_f64(lifetime_horizon)
+            lifetime_horizon
         },
         expected_credit_loss: ecl,
         twelve_month_expected_credit_loss: twelve,
@@ -227,7 +233,7 @@ fn evaluate<T: Real>(spec: &Ifrs9EclSpec<T>) -> Result<Ifrs9EclReport<T>, Ifrs9E
         existing_loss_allowance: allowance,
         net_carrying_amount: net,
         interest_income_base: interest_base,
-        interest_income: interest_base * weighted_eir,
+        interest_income,
         interest_income_on_net_carrying_amount: net_interest,
     };
     if [
@@ -249,12 +255,155 @@ fn evaluate<T: Real>(spec: &Ifrs9EclSpec<T>) -> Result<Ifrs9EclReport<T>, Ifrs9E
     Ok(report)
 }
 
+fn discount<T: Real>(rate: T, time: T) -> T {
+    if T::needs_second_order()
+        && rate.has_nonzero_derivative_lanes()
+        && time.has_nonzero_derivative_lanes()
+    {
+        // Mixed derivatives can change sign at r*t=1 or 2. Contract their
+        // coefficients before multiplying by the discount, keeping cash order.
+        let [r, t] = [rate.val(), time.val()];
+        let value = (-r * t).exp();
+        let df = Coeff::from_f64(value);
+        if T::derivative_order() > 2 {
+            let mut terms = Vec::new();
+            discounted_terms(rate, time, df, |w, v| terms.push((w, v)));
+            return T::sum_products(&terms);
+        }
+        return T::lift_jet2_fn(
+            &[rate, time],
+            value,
+            |i| -df * [t, r][i],
+            |i, j| match (i, j) {
+                (0, 0) => df * t * t,
+                (1, 1) => df * r * r,
+                _ => df * r.mul_add(t, -1.),
+            },
+        );
+    }
+    (-rate * time).exp()
+}
+
+fn amounts<T: Real>(spec: &Ifrs9EclSpec<T>, interest_base: T) -> (T, T, T) {
+    let mut twelve = T::zero();
+    let mut lifetime = T::zero();
+    let mut weighted_eir = T::zero();
+    for scenario in &spec.scenarios {
+        let p = scenario.probability;
+        let eir = scenario.effective_interest_rate;
+        weighted_eir += p * eir;
+        let mut scenario_12m = T::zero();
+        let mut scenario_lifetime = T::zero();
+        for i in 0..scenario.period_times.len() {
+            let t = scenario.period_times[i];
+            let df = scenario
+                .discount_factors
+                .as_ref()
+                .map(|v| v[i])
+                .unwrap_or_else(|| discount(eir, t));
+            let loss = scenario.pd[i] * scenario.lgd[i] * scenario.ead[i] * df;
+            scenario_lifetime += loss;
+            if t.val() <= 1.0 + EPS {
+                scenario_12m += loss;
+            }
+        }
+        twelve += p * scenario_12m;
+        lifetime += p * scenario_lifetime;
+    }
+    (twelve, lifetime, interest_base * weighted_eir)
+}
+
+#[cold]
+fn scaled_amounts<T: Real>(spec: &Ifrs9EclSpec<T>, interest_base: T) -> (T, T, T) {
+    let mut losses = Vec::new();
+    let mut first_year = Vec::new();
+    let mut interest = Vec::with_capacity(spec.scenarios.len());
+    let one = Coeff::from_f64(1.);
+    for s in &spec.scenarios {
+        let p = s.probability;
+        let rate = s.effective_interest_rate;
+        interest.push((one, [interest_base, p, rate]));
+        for (i, &t) in s.period_times.iter().enumerate() {
+            let [pd, lgd, ead] = [s.pd[i], s.lgd[i], s.ead[i]];
+            if [p, pd, lgd, ead]
+                .iter()
+                .any(|x| x.val() == 0. && !x.has_nonzero_derivative_lanes())
+            {
+                continue;
+            }
+            let mut add = |weight, [a, b, c, d]: [T; 4]| {
+                let term = (weight, [p, pd, lgd, ead, a, b, c, d]);
+                losses.push(term);
+                if t.val() <= 1. + EPS {
+                    first_year.push(term);
+                }
+            };
+            if let Some(values) = &s.discount_factors {
+                add(one, [values[i], T::one(), T::one(), T::one()]);
+            } else {
+                let rt = Coeff::from_f64(rate.val()) * t.val();
+                discounted_terms(rate, t, ql_math::scaled_math::scaled_exp(-rt), add);
+            }
+        }
+    }
+    let twelve = T::sum_products(&first_year);
+    let lifetime = T::sum_products(&losses);
+    (twelve, lifetime, T::sum_products(&interest))
+}
+
+// Expand exp(−(r+dr)(t+dt)) with wide scalar coefficients. Keeping the
+// increments as separate factors lets the cash scale offset large seeds.
+fn discounted_terms<T: Real>(rate: T, time: T, df: Coeff, mut add: impl FnMut(Coeff, [T; 4])) {
+    let (r, t) = (rate.val(), time.val());
+    add(df, [T::one(); 4]);
+    let order = T::derivative_order();
+    let active_order = |x: T| {
+        if x.has_nonzero_derivative_lanes() {
+            order
+        } else {
+            0
+        }
+    };
+    let (nr, nt) = (active_order(rate), active_order(time));
+    if nr == 0 && nt == 0 {
+        return;
+    }
+    let (dr, dt) = (rate - r, time - t);
+    // c[i,j] is the coefficient of dr^i dt^j after factoring out df.
+    // Differentiation in dt gives j c[i,j] = −r c[i,j−1] − c[i−1,j−1].
+    let mut row = vec![Coeff::from_f64(1.); nr + 1];
+    for i in 1..=nr {
+        row[i] = -row[i - 1] * t / i as f64;
+    }
+    for j in 0..=nt {
+        for i in (0..=nr.min(order - j)).rev() {
+            if j != 0 {
+                let mixed = if i == 0 { Coeff::ZERO } else { row[i - 1] };
+                row[i] = -(row[i] * r + mixed) / j as f64;
+            }
+            if i + j == 0 || row[i].is_zero() {
+                continue;
+            }
+            // Keep each seed separate through order four, then group the
+            // additional increments without truncating deeper nested jets.
+            let mut factors = [T::one(); 4];
+            for k in 0..i + j {
+                let delta = if k < i { dr } else { dt };
+                if k < factors.len() {
+                    factors[k] = delta;
+                } else {
+                    factors[k % factors.len()] *= delta;
+                }
+            }
+            add(df * row[i], factors);
+        }
+    }
+}
+
 /// Return whether lifetime credit risk has increased significantly.
 ///
-/// The trigger is true when either the relative increase exceeds
-/// `relative_threshold` or the absolute increase exceeds
-/// `absolute_threshold`.  Both thresholds are expressed as probability
-/// points, not basis points.
+/// A positive increase triggers when it meets either threshold. The relative
+/// threshold is a fraction of initial PD and the absolute one is a PD difference.
 pub fn try_significant_increase_in_credit_risk(
     initial_lifetime_pd: f64,
     current_lifetime_pd: f64,

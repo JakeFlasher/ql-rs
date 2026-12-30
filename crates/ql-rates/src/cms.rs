@@ -1,136 +1,229 @@
-use crate::quadrature::gauss_legendre;
+use crate::{CmsError, quadrature::gauss_legendre};
 use ql_ad::Real;
-use ql_curves::YieldTermStructure;
+use ql_curves::{YieldTermStructure, discount_growth};
+use ql_math::ou_moments::decay_ratio;
+use ql_vol::bachelier_price;
+
+/// Integrate in strike offsets from the forward. A single broad wing can
+/// miss the entire time value of a narrow smile. Keep the requested tails,
+/// splitting off the central ten deviations when the range is much wider.
+pub(crate) fn integrate_smile<T: Real, E>(
+    rule: &crate::quadrature::GaussLegendreRule,
+    lo: T,
+    hi: T,
+    width: T,
+    mut at: impl FnMut(T) -> Result<(T, T), E>,
+) -> Result<T, E> {
+    if hi.val() <= lo.val() {
+        return Ok(T::zero());
+    }
+    let mut total = T::zero();
+    if width.val() == 0.
+        && width.has_nonzero_derivative_lanes()
+        && T::needs_second_order()
+        && lo.val() <= 0.
+        && hi.val() >= 0.
+    {
+        // At fixed ATM the integrated option time value per wing is
+        // width²/4 to second order under either normal or displaced Black.
+        let wings = if lo.val() < 0. && hi.val() > 0. {
+            2.
+        } else {
+            1.
+        };
+        total = at(T::zero())?.0 * width * width * (0.25 * wings);
+    }
+    let wide = width.val() > 0.
+        && (hi.val() - lo.val()) > width.val() * (rule.nodes().len() as f64 * 0.5).max(20.);
+    let edge = if wide { width * 10. } else { T::zero() };
+    let mut a = lo;
+    for b in [-edge, T::zero(), edge]
+        .into_iter()
+        .filter(|b| b.val() < hi.val())
+        .chain([hi])
+    {
+        if b.val() <= a.val() {
+            continue;
+        }
+        let half = (b - a) * 0.5;
+        let mut sum = T::zero();
+        for (&x, &w) in rule.nodes().iter().zip(rule.weights()) {
+            let (factor, option) = at(half.mul_add(T::from_f64(x + 1.), a))?;
+            sum += factor * option * w;
+        }
+        total += half * sum;
+        a = b;
+    }
+    Ok(total)
+}
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct LinearTsrCmsPricer<T: Real> {
     pub mean_reversion: T,
 }
-impl<T: Real> LinearTsrCmsPricer<T> {
-    fn g(&self, t: f64, tt: f64) -> T {
-        let tau = (tt - t).max(0.0);
-        crate::g2::decay_ratio(self.mean_reversion * tau) * tau
+
+// Mapping from annuity measure to payment measure, normalized to
+// 1 + slope * (S - forward). Integrate in strike offsets to retain small
+// widths next to a much larger forward.
+struct LinearTsr<T: Real> {
+    forward: T,
+    slope: T,
+    discount: T,
+    expiry: f64,
+    width: T,
+}
+impl<T: Real> LinearTsr<T> {
+    fn wing(
+        &self,
+        call: bool,
+        offset: T,
+        smile: &impl Fn(T) -> Result<T, CmsError>,
+    ) -> Result<T, CmsError> {
+        let sign = if call { 1. } else { -1. };
+        if self.width.val() == 0. && offset.val() == 0. {
+            // Fixed-ATM right limit of the six-sigma flat wing integral.
+            let fraction = 1. - 2. * (37. * (-6_f64).norm_cdf() - 6. * 6_f64.norm_pdf());
+            return Ok(self.width * self.width * (fraction / 144.));
+        }
+        let span = self.width - offset * sign;
+        if span.val() <= 0. {
+            return Ok(T::zero());
+        }
+        let mut integral = T::zero();
+        let rule = gauss_legendre(32);
+        for (&x, &weight) in rule.nodes().iter().zip(rule.weights()) {
+            let k = offset + span * ((x + 1.) * 0.5 * sign);
+            let vol = smile(self.forward + k)?;
+            integral +=
+                bachelier_price(T::zero(), k, vol, T::from_f64(self.expiry), T::one(), call)
+                    * weight;
+        }
+        Ok(integral * span * 0.5)
     }
-    fn params<C: YieldTermStructure<T>>(
+
+    fn adjustment(&self, smile: &impl Fn(T) -> Result<T, CmsError>) -> Result<T, CmsError> {
+        let right = self.wing(true, T::zero(), smile)?;
+        let left = self.wing(false, T::zero(), smile)?;
+        Ok(self.slope * (right + left) * 2.)
+    }
+
+    fn optionlet(
+        &self,
+        strike: T,
+        call: bool,
+        smile: &impl Fn(T) -> Result<T, CmsError>,
+    ) -> Result<T, CmsError> {
+        let k = strike - self.forward;
+        let otm_call = k.val() >= 0.;
+        let vanilla = bachelier_price(
+            T::zero(),
+            k,
+            smile(strike)?,
+            T::from_f64(self.expiry),
+            T::one(),
+            otm_call,
+        );
+        let sign = if otm_call { 1. } else { -1. };
+        // Price the OTM side. Parity splits the ITM integral at the forward
+        // and keeps the selected branch smooth even at an active ATM strike.
+        let mut rate = (T::one() + self.slope * k) * vanilla
+            + self.slope * self.wing(otm_call, k, smile)? * (sign * 2.);
+        if call != otm_call {
+            rate += (k - self.adjustment(smile)?) * sign;
+        }
+        Ok(rate * self.discount)
+    }
+}
+
+impl<T: Real> LinearTsrCmsPricer<T> {
+    fn projection<D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
+        &self,
+        discount: &D,
+        projection: &F,
+        tfix: f64,
+        tpay: f64,
+        times: &[f64],
+        smile: &impl Fn(T) -> Result<T, CmsError>,
+    ) -> Result<LinearTsr<T>, CmsError> {
+        let g = |t: f64| {
+            let dt = (t - tfix).max(0.);
+            decay_ratio(self.mean_reversion * dt) * dt
+        };
+        let gpay = g(tpay);
+        let mut a = T::zero();
+        let mut pv = T::zero();
+        let mut gx = T::zero();
+        let mut shifted = T::zero();
+        let mut last = T::zero();
+        for w in times.windows(2) {
+            let df = discount.discount_factor(w[1]);
+            let f0 = projection.discount_factor(w[0]);
+            let f1 = projection.discount_factor(w[1]);
+            if ![df, f0, f1]
+                .iter()
+                .all(|d| d.all_lanes_finite() && d.val() > 0.)
+            {
+                return Err(CmsError::InvalidValue);
+            }
+            let weight = df * (w[1] - w[0]);
+            let g1 = g(w[1]);
+            a += weight;
+            pv += df * discount_growth(projection, w[0], f0, w[1], f1);
+            gx += weight * g1;
+            shifted += weight * (g1 - gpay);
+            last = df * g1;
+        }
+        let discount = discount.discount_factor(tpay);
+        if ![a, discount]
+            .iter()
+            .all(|d| d.all_lanes_finite() && d.val() > 0.)
+        {
+            return Err(CmsError::InvalidValue);
+        }
+        let forward = pv / a;
+        let denom = forward.mul_add(gx, last);
+        if !forward.all_lanes_finite() || !denom.all_lanes_finite() || denom.val() == 0. {
+            return Err(CmsError::InvalidValue);
+        }
+        let slope = shifted / denom;
+        let width = smile(forward)? * tfix.sqrt() * 6.;
+        if !slope.all_lanes_finite() || !width.all_lanes_finite() {
+            return Err(CmsError::InvalidValue);
+        }
+        Ok(LinearTsr {
+            forward,
+            slope,
+            discount,
+            expiry: tfix,
+            width,
+        })
+    }
+
+    fn single_curve<C: YieldTermStructure<T>>(
         &self,
         curve: &C,
         tfix: f64,
         tpay: f64,
         times: &[f64],
-    ) -> (T, T, T, T, T) {
+        option: Option<(T, bool)>,
+        smile: impl Fn(T) -> T,
+    ) -> T {
         if times.len() < 2 {
-            return (
-                T::zero(),
-                T::zero(),
-                T::zero(),
-                T::zero(),
-                curve.discount_factor(tpay),
-            );
+            return T::zero();
         }
-        let mut a = T::zero();
-        let mut gx = T::zero();
-        let mut df_last = T::zero();
-        let mut g_last = T::zero();
-        for w in times.windows(2) {
-            let tau = w[1] - w[0];
-            let df2 = curve.discount_factor(w[1]);
-            let g2 = self.g(tfix, w[1]);
-            a += T::from_f64(tau) * df2;
-            gx += T::from_f64(tau) * df2 * g2;
-            df_last = df2;
-            g_last = g2;
-        }
-        let df_pay = curve.discount_factor(tpay);
-        let s = (curve.discount_factor(times[0]) - df_last) / a;
-        let gamma = gx / a;
-        let aa = df_pay * (gamma - self.g(tfix, tpay)) / (df_last * g_last + s * a * gamma);
-        let bb = df_pay / a - aa * s;
-        (s, a, aa, bb, df_pay)
-    }
-    fn psi(&self, s: T, k: T, tf: f64, vol: T, call: bool) -> T {
-        let st = vol * tf.sqrt();
-        let om = if call { 1. } else { -1. };
-        if st.val() <= 0.0 {
-            return (T::from_f64(om) * (s - k)).max_val(T::zero());
-        }
-        let d = (s - k) / st;
-        T::from_f64(om) * (s - k) * (T::from_f64(om) * d).norm_cdf() + st * d.norm_pdf()
-    }
-    fn otm_psi(&self, s: T, k: T, tf: f64, vol: T) -> T {
-        self.psi(s, k, tf, vol, k.val() >= s.val())
-    }
-    fn eval_otm_psi_integral<F: Fn(T) -> T>(
-        &self,
-        s: T,
-        tfix: f64,
-        lo: T,
-        hi: T,
-        smile: &F,
-        check_smile: bool,
-    ) -> Result<T, crate::CmsError> {
-        let half_span = (hi - lo) * 0.5;
-        let mut integral = T::zero();
-        let rule = gauss_legendre(32);
-        let nodes = rule.nodes();
-        let weights = rule.weights();
-        for q in 0..32 {
-            let z = 0.5 * (nodes[q] + 1.0);
-            let k = lo + (hi - lo) * z;
-            let vol = smile(k);
-            if check_smile && (!vol.all_lanes_finite() || vol.val() < 0.0) {
-                return Err(crate::CmsError::InvalidSmile);
-            }
-            integral += self.otm_psi(s, k, tfix, vol) * half_span * weights[q];
-        }
-        if check_smile && !integral.all_lanes_finite() {
-            return Err(crate::CmsError::InvalidValue);
-        }
-        Ok(integral)
-    }
-    fn eval_cms_optionlet_with_params<F: Fn(T) -> T>(
-        &self,
-        params: (T, T, T, T, T),
-        tfix: f64,
-        strike: T,
-        is_caplet: bool,
-        smile: &F,
-        check_smile: bool,
-    ) -> Result<T, crate::CmsError> {
-        let (s, a, aa, bb, _) = params;
-        let vol_s = smile(s);
-        if check_smile && (!vol_s.all_lanes_finite() || vol_s.val() < 0.0) {
-            return Err(crate::CmsError::InvalidSmile);
-        }
-        let width = vol_s * tfix.sqrt() * 6.;
-        let (lo, hi, intrinsic) = if is_caplet {
-            (
-                strike,
-                (s + width).max_val(strike),
-                (s - strike).max_val(T::zero()),
-            )
-        } else {
-            (
-                (s - width).min_val(strike),
-                strike,
-                (strike - s).max_val(T::zero()),
-            )
-        };
-        let vol_k = smile(strike);
-        if check_smile && (!vol_k.all_lanes_finite() || vol_k.val() < 0.0) {
-            return Err(crate::CmsError::InvalidSmile);
-        }
-        let integral = self.eval_otm_psi_integral(s, tfix, lo, hi, smile, check_smile)?;
-        let singular =
-            intrinsic * (aa * s + bb) + (aa * strike + bb) * self.otm_psi(s, strike, tfix, vol_k);
-        let conv_term = T::from_f64(2.) * aa * integral;
-        let price = a * if is_caplet {
-            singular + conv_term
-        } else {
-            singular - conv_term
-        };
-        if check_smile && !price.all_lanes_finite() {
-            return Err(crate::CmsError::InvalidValue);
-        }
-        Ok(price)
+        let quote = |k| Ok(smile(k));
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let p = self.projection(curve, curve, tfix, tpay, times, &quote)?;
+            let value = match option {
+                Some((k, call)) => p.optionlet(k, call, &quote)?,
+                None => p.forward + p.adjustment(&quote)?,
+            };
+            value
+                .all_lanes_finite()
+                .then_some(value)
+                .ok_or(CmsError::InvalidValue)
+        })
+        .unwrap_or_else(|_| T::from_f64(f64::NAN))
     }
     pub fn cms_caplet_price<C: YieldTermStructure<T>>(
         &self,
@@ -141,9 +234,7 @@ impl<T: Real> LinearTsrCmsPricer<T> {
         strike: T,
         smile: impl Fn(T) -> T,
     ) -> T {
-        let params = self.params(curve, tfix, tpay, times);
-        self.eval_cms_optionlet_with_params(params, tfix, strike, true, &smile, false)
-            .unwrap_or_else(|_| unreachable!())
+        self.single_curve(curve, tfix, tpay, times, Some((strike, true)), smile)
     }
     pub fn cms_floorlet_price<C: YieldTermStructure<T>>(
         &self,
@@ -154,9 +245,7 @@ impl<T: Real> LinearTsrCmsPricer<T> {
         strike: T,
         smile: impl Fn(T) -> T,
     ) -> T {
-        let params = self.params(curve, tfix, tpay, times);
-        self.eval_cms_optionlet_with_params(params, tfix, strike, false, &smile, false)
-            .unwrap_or_else(|_| unreachable!())
+        self.single_curve(curve, tfix, tpay, times, Some((strike, false)), smile)
     }
     pub fn cms_swaplet_rate<C: YieldTermStructure<T>>(
         &self,
@@ -166,89 +255,8 @@ impl<T: Real> LinearTsrCmsPricer<T> {
         times: &[f64],
         smile: impl Fn(T) -> T,
     ) -> T {
-        let params = self.params(curve, tfix, tpay, times);
-        let s = params.0;
-        let df_pay = params.4;
-        let cap = self
-            .eval_cms_optionlet_with_params(params, tfix, s, true, &smile, false)
-            .unwrap_or_else(|_| unreachable!());
-        let floor = self
-            .eval_cms_optionlet_with_params(params, tfix, s, false, &smile, false)
-            .unwrap_or_else(|_| unreachable!());
-        s + (cap - floor) / df_pay
+        self.single_curve(curve, tfix, tpay, times, None, smile)
     }
-
-    fn try_params_dual_curve<D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
-        &self,
-        discount_curve: &D,
-        forward_curve: &F,
-        tfix: f64,
-        tpay: f64,
-        times: &[f64],
-    ) -> Result<(T, T, T, T, T), crate::CmsError> {
-        if !self.mean_reversion.all_lanes_finite() || self.mean_reversion.val() < 0.0 {
-            return Err(crate::CmsError::InvalidValue);
-        }
-        if !tfix.is_finite()
-            || tfix < 0.0
-            || !tpay.is_finite()
-            || tpay < tfix
-            || times.len() < 2
-            || !times.iter().all(|t| t.is_finite() && *t >= 0.0)
-            || times[0] < tfix
-            || !times.windows(2).all(|w| w[1] > w[0])
-        {
-            return Err(crate::CmsError::InvalidDates);
-        }
-        let mut a = T::zero();
-        let mut float_pv = T::zero();
-        let mut gx = T::zero();
-        let mut df_last = T::zero();
-        let mut g_last = T::zero();
-        for w in times.windows(2) {
-            let tau = w[1] - w[0];
-            let df_disc = discount_curve.discount_factor(w[1]);
-            let df_f0 = forward_curve.discount_factor(w[0]);
-            let df_f1 = forward_curve.discount_factor(w[1]);
-            if ![df_disc, df_f0, df_f1]
-                .iter()
-                .all(|x| x.all_lanes_finite() && x.val() > 0.0)
-            {
-                return Err(crate::CmsError::InvalidValue);
-            }
-            let fwd_ratio = df_f0 / df_f1 - T::one();
-            let g2 = self.g(tfix, w[1]);
-            a += T::from_f64(tau) * df_disc;
-            float_pv += fwd_ratio * df_disc;
-            gx += T::from_f64(tau) * df_disc * g2;
-            df_last = df_disc;
-            g_last = g2;
-        }
-        let df_pay = discount_curve.discount_factor(tpay);
-        if !df_pay.all_lanes_finite() || df_pay.val() <= 0.0 {
-            return Err(crate::CmsError::InvalidValue);
-        }
-        if !a.all_lanes_finite() || a.val() <= 0.0 || !float_pv.all_lanes_finite() {
-            return Err(crate::CmsError::InvalidValue);
-        }
-        let s = float_pv / a;
-        let gamma = gx / a;
-        let denom = df_last * g_last + s * a * gamma;
-        if !s.all_lanes_finite()
-            || !gamma.all_lanes_finite()
-            || !denom.all_lanes_finite()
-            || denom.val() == 0.0
-        {
-            return Err(crate::CmsError::InvalidValue);
-        }
-        let aa = df_pay * (gamma - self.g(tfix, tpay)) / denom;
-        let bb = df_pay / a - aa * s;
-        if !aa.all_lanes_finite() || !bb.all_lanes_finite() {
-            return Err(crate::CmsError::InvalidValue);
-        }
-        Ok((s, a, aa, bb, df_pay))
-    }
-
     /// Dual-curve Linear TSR convexity-adjusted CMS swaplet rate using separate OIS discounting
     /// (`discount_curve`) and multi-curve floating-leg projection (`forward_curve`).
     pub fn convexity_adjusted_rate_dual_curve<
@@ -289,16 +297,32 @@ impl<T: Real> LinearTsrCmsPricer<T> {
         smile: impl Fn(T) -> T,
     ) -> Result<T, crate::CmsError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            let params =
-                self.try_params_dual_curve(discount_curve, forward_curve, tfix, tpay, times)?;
-            let s = params.0;
-            let df_pay = params.4;
-            let cap = self.eval_cms_optionlet_with_params(params, tfix, s, true, &smile, true)?;
-            let floor =
-                self.eval_cms_optionlet_with_params(params, tfix, s, false, &smile, true)?;
-            let rate = s + (cap - floor) / df_pay;
-            if !rate.all_lanes_finite() {
+            if !self.mean_reversion.all_lanes_finite() || self.mean_reversion.val() < 0.0 {
                 return Err(crate::CmsError::InvalidValue);
+            }
+            if !tfix.is_finite()
+                || tfix < 0.0
+                || !tpay.is_finite()
+                || tpay < tfix
+                || times.len() < 2
+                || !times.iter().all(|t| t.is_finite() && *t >= 0.0)
+                || times[0] < tfix
+                || !times.windows(2).all(|w| w[1] > w[0])
+            {
+                return Err(crate::CmsError::InvalidDates);
+            }
+            let quote = |k| {
+                let v = smile(k);
+                if v.all_lanes_finite() && v.val() >= 0. {
+                    Ok(v)
+                } else {
+                    Err(CmsError::InvalidSmile)
+                }
+            };
+            let p = self.projection(discount_curve, forward_curve, tfix, tpay, times, &quote)?;
+            let rate = p.forward + p.adjustment(&quote)?;
+            if !rate.all_lanes_finite() {
+                return Err(CmsError::InvalidValue);
             }
             Ok(rate)
         })
@@ -327,30 +351,169 @@ pub struct MarkovFunctionalValuation<T: Real> {
     pub annuity: T,
 }
 
+#[derive(Clone, Copy)]
+struct HermiteRate<T: Real> {
+    c2: T,
+    c3: T,
+}
+
+impl<T: Real> HermiteRate<T> {
+    fn state(self, z: T) -> T {
+        z + self.c2 * (z * z - 1.) + self.c3 * z * (z * z - 3.)
+    }
+
+    // E[H_n(Z+m)] = m^n for Z standard normal.
+    fn mean(self, m: T) -> T {
+        m * (T::one() + m * (self.c2 + self.c3 * m))
+    }
+
+    // Split a possibly nonmonotone smile at its turning points. Each
+    // simple crossing contributes one signed Gaussian half-line.
+    fn integrate(
+        self,
+        terms: &[(T, T)],
+        sd: T,
+        shift: T,
+        payer: bool,
+        limit: f64,
+    ) -> Result<(T, T), ql_math::MathError> {
+        let (a, b) = (self.c2.val(), self.c3.val() * 3.);
+        let disc = a.mul_add(a, -b * (1. - b));
+        let mut cuts = vec![-limit];
+        if disc > 0. && b > 0. {
+            let q = -a - disc.sqrt().copysign(a);
+            let mut turns = [q / b, (1. - b) / q];
+            turns.sort_by(f64::total_cmp);
+            for z in turns {
+                if z.abs() < limit {
+                    cuts.push(z);
+                }
+            }
+        }
+        cuts.push(limit);
+        let f = |z: T| self.state(z) + shift;
+        let value = |z: f64| ql_ad::TapeScope::probe(|| f(T::from_f64(z)).val());
+        let mut crossings = Vec::with_capacity(3);
+        for span in cuts.windows(2) {
+            let (lo, hi) = (span[0], span[1]);
+            let (l, h) = (value(lo), value(hi));
+            if (l < 0. && h > 0.) || (l > 0. && h < 0.) {
+                let root = ql_math::brent_solve_ad_analytic(
+                    f,
+                    |z| {
+                        (
+                            T::one() + self.c2 * (2. * z) + self.c3 * (3. * (z * z - 1.)),
+                            2. * (a + b * z),
+                        )
+                    },
+                    lo,
+                    hi,
+                    1e-14,
+                    128,
+                )?;
+                crossings.push((root, (h - l).signum()));
+            }
+        }
+        let left_call = crossings
+            .first()
+            .map_or_else(|| value(0.) > 0., |&(_, d)| d < 0.);
+        let right_put = crossings.last().map_or(!left_call, |&(_, d)| d < 0.);
+        let mut premium = T::zero();
+        let mut digital = T::zero();
+        for &(cash, m) in terms {
+            if left_call {
+                digital += cash;
+            }
+            if (payer && left_call) || (!payer && right_put) {
+                let sign = if payer { 1. } else { -1. };
+                premium += cash * (self.mean(m) + shift) * sign;
+            }
+            // Translate the cubic to Z = z-m. At each root replace the
+            // constant term by the root identity. The truncated moments
+            // then reduce to the normal option price and its delta.
+            let q = self.c2 + self.c3 * m * 3.;
+            let l = T::one() + self.c2 * m * 2. + self.c3 * m * m * 3.;
+            for &(z, direction) in &crossings {
+                let u = z - m;
+                let (price, delta, d) = if u.val().abs() <= 8. {
+                    let d = cash * (-u).norm_cdf();
+                    let delta = if payer { d } else { -cash * u.norm_cdf() };
+                    (cash * u.norm_pdf() - u * delta, delta, d)
+                } else {
+                    let greeks = |pay| {
+                        ql_vol::bachelier_greeks(-u, T::zero(), T::one(), T::one(), cash, pay)
+                    };
+                    let (price, delta, ..) = greeks(payer);
+                    (price, delta, if payer { delta } else { greeks(true).1 })
+                };
+                digital += d * direction;
+                premium += ((l + q * u + self.c3 * (u * u - 1.)) * price
+                    + (q + self.c3 * u * 2.) * delta)
+                    * direction;
+            }
+        }
+        // A double root has zero mass. A moving tangency has a singular
+        // density, although the vanilla price and its first derivative exist.
+        for &z in &cuts[1..cuts.len() - 1] {
+            if value(z) == 0. {
+                let gap = f(T::from_f64(z));
+                let nan = ql_ad::ScaledJetCoeff::from_f64(f64::NAN);
+                premium += T::lift_jet2_fn(
+                    &[gap],
+                    0.,
+                    |_| ql_ad::ScaledJetCoeff::from_f64(0.),
+                    |_, _| nan,
+                );
+                digital += T::lift_jet2_fn(&[gap], 0., |_| nan, |_, _| nan);
+            }
+        }
+        Ok((premium * sd, digital))
+    }
+
+    fn quadrature(self, terms: &[(T, T)], sd: T, shift: T, payer: bool, n: usize) -> (T, T) {
+        let Ok(rule) = ql_math::probabilist_gauss_hermite(n.clamp(8, 32)) else {
+            return (T::from_f64(f64::NAN), T::from_f64(f64::NAN));
+        };
+        let mut premium = T::zero();
+        let mut digital = T::zero();
+        for &(cash, m) in terms {
+            for (&z, &w) in rule.nodes().iter().zip(rule.weights()) {
+                let diff = self.state(m + z) + shift;
+                premium += cash * w * (if payer { diff } else { -diff }).max_val(T::zero());
+                if diff.val() >= 0. {
+                    digital += cash * if diff.val() > 0. { w } else { 0.5 * w };
+                }
+            }
+        }
+        (premium * sd, digital)
+    }
+}
+
+/// One-factor cubic Hermite swap-rate approximation. Deflated coupons form
+/// a mixture of shifted standard normals. Integrate the exercise regions by
+/// truncated moments, with the requested 8–32 point Gauss–Hermite fallback
+/// if a crossing cannot be resolved.
 pub fn price_markov_functional_1f<T: Real>(
     spec: &MarkovFunctionalSwaptionSpec<T>,
     curve: &impl YieldTermStructure<T>,
     n_gauss_hermite: usize,
 ) -> MarkovFunctionalValuation<T> {
-    let te = spec.expiry.max(1e-6);
-    let mut ann0 = T::zero();
-    let mut prev_t = te;
-    let mut last_t = te;
-    let mut active_pairs: Vec<(f64, T)> = Vec::with_capacity(spec.payment_times.len());
-    let mut active_times: Vec<f64> = Vec::with_capacity(spec.payment_times.len());
+    let te = spec.expiry.max(0.);
+    let mut annuity = T::zero();
+    let mut last = te;
+    let mut end_df = T::one();
+    let mut terms = Vec::with_capacity(spec.payment_times.len());
     for &t in &spec.payment_times {
-        if t <= te {
+        if t <= last {
             continue;
         }
-        let tau = (t - prev_t).max(0.0);
-        let df_t = curve.discount_factor(t);
-        ann0 += df_t * tau;
-        active_pairs.push((tau, df_t));
-        active_times.push(t);
-        prev_t = t;
-        last_t = t;
+        end_df = curve.discount_factor(t);
+        let weight = end_df * (t - last);
+        annuity += weight;
+        terms.push((t, weight));
+        last = t;
     }
-    if ann0.val() <= 1e-14 || last_t <= te {
+    if annuity.val() <= 0. {
         return MarkovFunctionalValuation {
             swaption_npv: T::zero(),
             digital_call_pv: T::zero(),
@@ -359,117 +522,62 @@ pub fn price_markov_functional_1f<T: Real>(
             annuity: T::zero(),
         };
     }
-    let p_te = curve.discount_factor(te);
-    let p_tn = active_pairs
-        .last()
-        .map(|(_, df)| *df)
-        .unwrap_or_else(T::zero);
-    let s0 = (p_te - p_tn) / ann0;
-
-    let n_q = n_gauss_hermite.clamp(8, 32);
-    let rule = gauss_legendre(n_q);
-    let gl_x = rule.nodes();
-    let gl_w = rule.weights();
-    let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
-    let mut z_nodes = Vec::with_capacity(n_q);
-    let mut n_weights = Vec::with_capacity(n_q);
-    let mut w_norm = 0.0;
-    for (&x, &w) in gl_x.iter().zip(gl_w.iter()) {
-        let z = 4.5 * x;
-        let pdf = (-0.5 * z * z).exp() * inv_sqrt_2pi;
-        let nw = 4.5 * w * pdf;
-        z_nodes.push(z);
-        n_weights.push(nw);
-        w_norm += nw;
-    }
-    for nw in &mut n_weights {
-        *nw /= w_norm.max(1e-14);
-    }
-
-    let g_hw = |t1: f64, t2: f64| -> T {
-        let tau = (t2 - t1).max(0.0);
-        crate::g2::decay_ratio(spec.mean_reversion * tau) * tau
+    let start_df = curve.discount_factor(te);
+    let forward = if (start_df.val() - end_df.val()).abs() <= 0.5 * end_df.val() {
+        discount_growth(curve, te, start_df, last, end_df) * (end_df / annuity)
+    } else {
+        (start_df - end_df) / annuity
     };
-    let g_tn = g_hw(te, last_t);
-    let sig_x = spec.atm_normal_vol * te.sqrt();
-
-    let mut defl_ann = [T::zero(); 32];
-    let mut raw_bond = [T::zero(); 32];
-    for (idx, &(tau, df_t)) in active_pairs.iter().enumerate() {
-        let t = active_times[idx];
-        let p0_ratio = df_t / p_tn.max_val(T::from_f64(1e-12));
-        let dg = g_hw(te, t) - g_tn;
-        let neg_dg_sig_x = -dg * sig_x;
-        let mut mean_bond = T::zero();
-        for q in 0..n_q {
-            let b_q = (neg_dg_sig_x * z_nodes[q]).exp();
-            raw_bond[q] = b_q;
-            mean_bond += b_q * n_weights[q];
-        }
-        let scale = p0_ratio / mean_bond.max_val(T::from_f64(1e-12));
-        for q in 0..n_q {
-            defl_ann[q] += raw_bond[q] * scale * tau;
-        }
+    let sd = spec.atm_normal_vol * te.sqrt();
+    let gap = forward - spec.strike;
+    let cash = spec.notional * annuity;
+    let v = spec.sabr_nu * te.sqrt();
+    let rate = HermiteRate {
+        c2: spec.sabr_rho * v * 0.5,
+        c3: v * v / 6.,
+    };
+    let tilt = |t: f64| {
+        let dt = last - t;
+        sd * (-spec.mean_reversion * (t - te)).exp() * decay_ratio(spec.mean_reversion * dt) * dt
+    };
+    let mut mean = T::zero();
+    let mut mixture = Vec::with_capacity(terms.len());
+    for (t, w) in terms {
+        let m = tilt(t);
+        mean += (w / annuity) * rate.mean(m);
+        mixture.push((spec.notional * w, m));
     }
-
-    let mut sum_ann_w = T::zero();
-    for q in 0..n_q {
-        sum_ann_w += defl_ann[q] * n_weights[q];
-    }
-    let mut w_ann = [T::zero(); 32];
-    let inv_sum_ann_w = T::one() / sum_ann_w.max_val(T::from_f64(1e-12));
-    for q in 0..n_q {
-        w_ann[q] = defl_ann[q] * n_weights[q] * inv_sum_ann_w;
-    }
-
-    let mut s_raw = [T::zero(); 32];
-    let mut mean_s_ann = T::zero();
-    let c2_coef = spec.sabr_rho * spec.sabr_nu * sig_x * (te.sqrt() * 0.5);
-    let c3_coef = spec.sabr_nu * spec.sabr_nu * sig_x * (te / 6.0);
-    for q in 0..n_q {
-        let z = z_nodes[q];
-        let sr = s0 + sig_x * z + c2_coef * (z * z - 1.0) + c3_coef * (z * z * z - 3.0 * z);
-        s_raw[q] = sr;
-        mean_s_ann += w_ann[q] * sr;
-    }
-    let shift = s0 - mean_s_ann;
-
-    let mut raw_cms_w = [T::zero(); 32];
-    let mut sum_cms_w = T::zero();
-    let g_tn_sig_x = g_tn * sig_x;
-    for q in 0..n_q {
-        let cw = (g_tn_sig_x * z_nodes[q]).exp() * n_weights[q];
-        raw_cms_w[q] = cw;
-        sum_cms_w += cw;
-    }
-    let inv_sum_cms_w = T::one() / sum_cms_w.max_val(T::from_f64(1e-12));
-
-    let eps = T::from_f64(1e-6);
-    let mut unit_swaption = T::zero();
-    let mut unit_digital = T::zero();
-    let mut cms_rate = T::zero();
-    let eps_sq = eps * eps;
-    for q in 0..n_q {
-        let s_q = s_raw[q] + shift;
-        let diff = if spec.is_payer {
-            s_q - spec.strike
+    let terminal_tilt = tilt(te);
+    let cms = forward + sd * (rate.mean(terminal_tilt) - mean);
+    let atm_vega = sd.val() == 0. && gap.val() == 0. && sd.has_nonzero_derivative_lanes();
+    let (price, digital) = if !atm_vega && (sd.val() <= 0. || !(gap.val() / sd.val()).is_finite()) {
+        let payoff = if spec.is_payer { gap } else { -gap };
+        let digital = if gap.val() > 0. {
+            cash
+        } else if gap.val() < 0. {
+            T::zero()
         } else {
-            spec.strike - s_q
+            cash * 0.5
         };
-        let payoff = (diff + (diff * diff + eps_sq).sqrt()) * 0.5;
-        unit_swaption += w_ann[q] * payoff;
-        let dig_diff = s_q - spec.strike;
-        let dig = T::from_f64(0.5) * (T::one() + dig_diff / (dig_diff * dig_diff + eps_sq).sqrt());
-        unit_digital += w_ann[q] * dig;
-        let w_cms_q = raw_cms_w[q] * inv_sum_cms_w;
-        cms_rate += w_cms_q * s_q;
-    }
-
+        (cash * payoff.max_val(T::zero()), digital)
+    } else {
+        let shift = if sd.val() == 0. {
+            -mean
+        } else {
+            gap / sd - mean
+        };
+        let limit = terminal_tilt.val().abs() + 64.;
+        let (pv, digital) = ql_ad::TapeScope::rollback_on_err(|| {
+            rate.integrate(&mixture, sd, shift, spec.is_payer, limit)
+        })
+        .unwrap_or_else(|_| rate.quadrature(&mixture, sd, shift, spec.is_payer, n_gauss_hermite));
+        (pv, if sd.val() == 0. { cash * 0.5 } else { digital })
+    };
     MarkovFunctionalValuation {
-        swaption_npv: spec.notional * ann0 * unit_swaption,
-        digital_call_pv: spec.notional * ann0 * unit_digital,
-        cms_swaplet_rate: cms_rate,
-        forward_swap_rate: s0,
-        annuity: ann0,
+        swaption_npv: price,
+        digital_call_pv: digital,
+        cms_swaplet_rate: cms,
+        forward_swap_rate: forward,
+        annuity,
     }
 }

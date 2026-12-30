@@ -3,13 +3,13 @@
 //!
 //! Supports Nelson–Siegel, Svensson, exponential splines, cubic B-splines, simple
 //! discount/zero-yield polynomials, and additive zero-spread fitting (`SpreadedBondFit`)
-//! over an arbitrary base [`YieldTermStructure`], with exact first- and second-order
-//! quote sensitivities (`Dual`, `Dual2`, reverse tape) via the Implicit Function Theorem.
+//! over an arbitrary base [`YieldTermStructure`], with implicit quote sensitivities
+//! for forward, nested and reverse AD.
 
 use nalgebra::{DMatrix, DVector};
-use ql_ad::Real;
-use ql_curves::{Compounding, InterestRate, YieldTermStructure};
-use ql_instruments::{DatedBondPrice, DatedFixedBond, DatedFixedBondError, YieldCashflow};
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
+use ql_curves::{Compounding, InterestRate, YieldTermStructure, curve_time};
+use ql_instruments::{DatedBondPrice, DatedFixedBond, DatedFixedBondError};
 use ql_math::{LbfgsbConfig, levenberg_marquardt, minimize_lbfgsb};
 use ql_time::{Date, DayCounter, Frequency};
 use thiserror::Error;
@@ -72,6 +72,7 @@ pub enum FittedBondOptimizer {
 }
 
 /// Optimization, regularization, constraint, and extrapolation settings.
+/// Custom bounds are intersected with the model's parameter domain.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BondFitOptions {
     pub accuracy: f64,
@@ -215,10 +216,11 @@ impl ExponentialSplinesBondFit {
 
     fn validate(&self) -> Result<(), FittedBondCurveError> {
         if self.num_coeffs == 0
+            || !fits_hessian(self.num_coeffs)
             || (self.constrain_at_zero && self.fixed_kappa.is_some() && self.num_coeffs < 2)
         {
             return Err(FittedBondCurveError::InvalidMethod(
-                "ExponentialSplinesBondFit requires at least one free parameter",
+                "invalid ExponentialSplinesBondFit parameter count",
             ));
         }
         if let Some(k) = self.fixed_kappa
@@ -235,9 +237,13 @@ impl ExponentialSplinesBondFit {
         let n = if self.constrain_at_zero {
             self.num_coeffs
         } else {
-            self.num_coeffs + 1
+            self.num_coeffs.saturating_add(1)
         };
-        if self.fixed_kappa.is_some() { n - 1 } else { n }
+        if self.fixed_kappa.is_some() {
+            n.saturating_sub(1)
+        } else {
+            n
+        }
     }
 }
 
@@ -355,6 +361,12 @@ pub struct SimplePolynomialBondFit {
     pub target: SimplePolynomialTarget,
 }
 
+// Every fitted coefficient carries a dense Hessian during the stationarity solve.
+fn fits_hessian(p: usize) -> bool {
+    p.checked_mul(p)
+        .is_some_and(|n| std::alloc::Layout::array::<f64>(n).is_ok())
+}
+
 impl SimplePolynomialBondFit {
     pub fn try_new(degree: usize, constrain_at_zero: bool) -> Result<Self, FittedBondCurveError> {
         let method = Self {
@@ -380,9 +392,9 @@ impl SimplePolynomialBondFit {
     }
 
     fn validate(&self) -> Result<(), FittedBondCurveError> {
-        if self.size() == 0 {
+        if self.size() == 0 || !fits_hessian(self.size()) {
             return Err(FittedBondCurveError::InvalidMethod(
-                "SimplePolynomialBondFit requires at least one parameter",
+                "invalid SimplePolynomialBondFit parameter count",
             ));
         }
         Ok(())
@@ -394,10 +406,10 @@ impl SimplePolynomialBondFit {
                 if self.constrain_at_zero {
                     self.degree
                 } else {
-                    self.degree + 1
+                    self.degree.saturating_add(1)
                 }
             }
-            SimplePolynomialTarget::ZeroYield => self.degree + 1,
+            SimplePolynomialTarget::ZeroYield => self.degree.saturating_add(1),
         }
     }
 }
@@ -441,6 +453,23 @@ impl BondFitFamily {
             Self::ExponentialSplines(m) => m.validate(),
             Self::CubicBSplines(_) => Ok(()),
             Self::SimplePolynomial(m) => m.validate(),
+        }
+    }
+
+    fn positive_decays(&self) -> Option<(std::ops::Range<usize>, &'static str)> {
+        let n = self.size();
+        match self {
+            Self::NelsonSiegel(m) if m.decay_mode == DecayParameterization::Tau => {
+                Some((3..n, "NelsonSiegel tau parameter must be strictly positive"))
+            }
+            Self::Svensson(m) if m.decay_mode == DecayParameterization::Tau => {
+                Some((4..n, "Svensson tau parameters must be strictly positive"))
+            }
+            Self::ExponentialSplines(m) if m.fixed_kappa.is_none() => Some((
+                n - 1..n,
+                "ExponentialSplines kappa parameter must be strictly positive",
+            )),
+            _ => None,
         }
     }
 
@@ -560,13 +589,14 @@ fn validate_base_for<T: Real, C: YieldTermStructure<T> + ?Sized>(
             curve: reference_date,
         });
     }
-    let offset = if base_ref == reference_date {
-        0.0
-    } else {
-        dc.year_fraction(base_ref, reference_date, None, None)
-    };
-    let d0 = base.discount_factor(offset);
-    if !offset.is_finite() || offset < 0.0 || !d0.all_lanes_finite() || d0.val() <= 0.0 {
+    let offset = curve_time(dc, base_ref, reference_date);
+    if !offset.is_finite()
+        || offset < 0.
+        || !TapeScope::probe(|| {
+            let d0 = base.discount_factor(offset);
+            d0.all_lanes_finite() && d0.val() > 0.
+        })
+    {
         return Err(FittedBondCurveError::InvalidBaseDiscount);
     }
     Ok(offset)
@@ -638,36 +668,24 @@ impl<T: Real> BondFitHelper<T> {
         settlement: Date,
         quote: DatedBondPrice<T>,
     ) -> Result<Self, FittedBondCurveError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
+        TapeScope::rollback_on_err(|| {
             let face = bond.outstanding_face(settlement)?;
-            let (accrued_deduction, dirty_check) = match quote {
-                DatedBondPrice::Clean(q) => {
-                    let acc = bond.accrued_per_100(settlement)?;
-                    (acc, q + acc)
-                }
-                DatedBondPrice::Dirty(q) => (0.0, q),
+            let (q_raw, accrued_deduction) = match quote {
+                DatedBondPrice::Clean(q) => (q, bond.accrued_per_100(settlement)?),
+                DatedBondPrice::Dirty(q) => (q, 0.),
             };
-            let q_raw = match quote {
-                DatedBondPrice::Clean(q) | DatedBondPrice::Dirty(q) => q,
-            };
-            if !q_raw.all_lanes_finite()
-                || !dirty_check.all_lanes_finite()
-                || dirty_check.val() <= 0.0
-            {
+            let dirty = q_raw.val() + accrued_deduction;
+            if !q_raw.all_lanes_finite() || !dirty.is_finite() || dirty <= 0. {
                 return Err(FittedBondCurveError::InvalidQuote { index: 0 });
             }
             let flows = bond.cashflows();
             let start = flows.partition_point(|cf| cf.payment_date <= settlement);
             let mut payments_per_100 = Vec::with_capacity(flows.len() - start);
             for flow in &flows[start..] {
-                if flow
-                    .coupon
-                    .and_then(|c| c.ex_coupon_date)
-                    .is_some_and(|ex| settlement >= ex)
-                {
+                if flow.is_ex_coupon(settlement) {
                     continue;
                 }
-                let amount = (flow.amount / face) * 100.0;
+                let amount = ql_math::scaled_math::mul_ratio(flow.amount, 100., face);
                 if !amount.is_finite() {
                     return Err(DatedFixedBondError::NonFinite.into());
                 }
@@ -737,7 +755,7 @@ impl<T: Real> BondFitHelper<T> {
     fn inverse_modified_duration_f64(
         &self,
         yield_dc: &DayCounter,
-    ) -> Result<(f64, f64), FittedBondCurveError> {
+    ) -> Result<(f64, f64, f64), FittedBondCurveError> {
         let comp = Compounding::Compounded(Frequency::Annual);
         let ytm = self.bond.yield_from_price(
             self.settlement,
@@ -751,7 +769,10 @@ impl<T: Real> BondFitHelper<T> {
         if !val.modified_duration.is_finite() || val.modified_duration <= 0.0 {
             return Err(FittedBondCurveError::InvalidWeight { index: 0 });
         }
-        Ok((ytm, 1.0 / val.modified_duration))
+        // w = -P/P′ and dq/dy = P′, with P in dirty points.
+        let w = 1. / val.modified_duration;
+        let d_log_w = (1. - val.convexity * w * w) / val.dirty_per_100;
+        Ok((ytm, w, d_log_w))
     }
 
     fn inverse_modified_duration_ad(
@@ -766,7 +787,8 @@ impl<T: Real> BondFitHelper<T> {
         if !u.all_lanes_finite() || u.val() <= 0.0 {
             return Err(FittedBondCurveError::InvalidWeight { index: 0 });
         }
-        let ln_u = u.ln();
+        let ln_u = ytm.ln_1p();
+        let face = self.bond.outstanding_face(self.settlement)?;
         let flows = self.bond.cashflows();
         let start = flows.partition_point(|cf| cf.payment_date <= self.settlement);
         let mut last = self.settlement;
@@ -774,21 +796,14 @@ impl<T: Real> BondFitHelper<T> {
         let mut pv = T::zero();
         let mut weighted_pv = T::zero();
         for flow in &flows[start..] {
-            let pay = flow.payment_date;
-            if pay != last {
-                tau += yield_step_time(flow, yield_dc, last, self.settlement);
-            }
-            if flow
-                .coupon
-                .and_then(|c| c.ex_coupon_date)
-                .is_none_or(|d| d > self.settlement)
-            {
+            tau += flow.step_time(yield_dc, last, self.settlement);
+            if !flow.is_ex_coupon(self.settlement) {
                 let df = (-ln_u * tau).exp();
-                let term = df * flow.amount;
+                let term = df * (flow.amount / face);
                 pv += term;
                 weighted_pv += term * tau;
             }
-            last = pay;
+            last = flow.payment_date;
         }
         if !pv.all_lanes_finite()
             || pv.val() <= 0.0
@@ -797,31 +812,8 @@ impl<T: Real> BondFitHelper<T> {
         {
             return Err(FittedBondCurveError::InvalidWeight { index: 0 });
         }
-        let mod_dur = weighted_pv / (u * pv);
-        Ok(T::one() / mod_dur)
+        Ok(u * (pv / weighted_pv))
     }
-}
-
-fn yield_step_time(flow: &YieldCashflow, dc: &DayCounter, last: Date, origin: Date) -> f64 {
-    if let Some(c) = flow.coupon {
-        let fraction =
-            |from, to| dc.year_fraction(from, to, Some(c.reference_start), Some(c.reference_end));
-        if last != c.accrual_start {
-            return fraction(c.accrual_start, flow.payment_date) - fraction(c.accrual_start, last);
-        }
-        return fraction(last, flow.payment_date);
-    }
-    let reference = if last == origin {
-        flow.payment_date.add_months(-12, false)
-    } else {
-        last
-    };
-    dc.year_fraction(
-        last,
-        flow.payment_date,
-        Some(reference),
-        Some(flow.payment_date),
-    )
 }
 
 #[derive(Clone, Debug)]
@@ -830,6 +822,7 @@ struct ResolvedBondHelper {
     payments_per_100: Vec<(f64, f64)>,
     accrued_deduction: f64,
     primal_quote: f64,
+    d_log_weight: f64,
 }
 
 // ============================================================================
@@ -846,6 +839,19 @@ trait FitScalar: Clone {
     fn f_neg(&self) -> Self;
     fn f_exp(&self) -> Self;
     fn f_ln(&self) -> Self;
+    fn tail_terms(
+        t: &Self,
+        decay: &Self,
+        mode: DecayParameterization,
+        x: f64,
+        inv: &Self,
+    ) -> (Self, Self) {
+        if x > 10_000. {
+            return (Self::from_const(0.), Self::from_const(0.));
+        }
+        let e = mode.argument(t, decay).f_neg().f_exp();
+        (e.clone(), inv.f_mul(&e))
+    }
 }
 
 impl<T: Real> FitScalar for T {
@@ -884,6 +890,15 @@ impl<T: Real> FitScalar for T {
     #[inline]
     fn f_ln(&self) -> Self {
         self.ln()
+    }
+    fn tail_terms(
+        t: &Self,
+        decay: &Self,
+        mode: DecayParameterization,
+        x: f64,
+        inv: &Self,
+    ) -> (Self, Self) {
+        exponential_terms(*t, *decay, mode, x, Some(*inv))
     }
 }
 
@@ -1103,7 +1118,7 @@ impl<T: Real> FitScalar for HessJet<T> {
 
 // Smooth evaluation of (1 - exp(-x)) / x and (1 - exp(-x)) / x - exp(-x), plus x-derivatives.
 fn ns_loadings<S: FitScalar>(x: &S) -> (S, S) {
-    if x.primal().abs() < 0.75 {
+    if x.primal().abs() < 1. {
         let mut term = S::from_const(1.0);
         let mut h1 = term.clone();
         let mut h2 = S::from_const(0.0);
@@ -1122,6 +1137,98 @@ fn ns_loadings<S: FitScalar>(x: &S) -> (S, S) {
     }
 }
 
+impl DecayParameterization {
+    fn argument<S: FitScalar>(self, t: &S, decay: &S) -> S {
+        match self {
+            Self::Tau => t.f_div(decay),
+            Self::Kappa => decay.f_mul(t),
+        }
+    }
+}
+
+// In the tail exp(-x) can vanish while x exp(-x) or its derivatives
+// still fit. For tau, the exact change in x is h / (a + v) where
+// h = dt - x d(tau), a = tau and v = d(tau). Contract before rounding.
+fn exponential_terms<T: Real>(
+    t: T,
+    decay: T,
+    mode: DecayParameterization,
+    x: f64,
+    reciprocal: Option<T>,
+) -> (T, T) {
+    let min_scale = if T::has_nested_derivatives() {
+        f64::MIN_POSITIVE.cbrt()
+    } else {
+        f64::MIN_POSITIVE.sqrt()
+    };
+    if x <= -f64::MIN_POSITIVE.ln()
+        && (mode == DecayParameterization::Kappa || decay.val() >= x * min_scale)
+    {
+        let x = mode.argument(&t, &decay);
+        let e = (-x).exp();
+        return (e, reciprocal.unwrap_or(x) * e);
+    }
+    if x > 10_000. {
+        return (T::zero(), T::zero());
+    }
+    let (h, v, a) = match mode {
+        DecayParameterization::Tau => {
+            let v = decay - decay.val();
+            (t - t.val() - v * x, v, decay.val())
+        }
+        DecayParameterization::Kappa => (decay * t - x, T::zero(), 1.),
+    };
+    let one = T::one();
+    let e = ql_math::scaled_math::scaled_exp(ScaledJetCoeff::from_f64(-x));
+    // Cubic terms cover a tangent over a second-order scalar.
+    let load = |value: f64, slope: f64, quadratic: f64, cubic: f64| {
+        let d1 = e * (slope - value) / a;
+        let d2 = e * (quadratic - slope + 0.5 * value) / a / a;
+        let d3 = e * (cubic - quadratic + 0.5 * slope - value / 6.) / a / a / a;
+        T::sum_products(&[
+            (e * value, [one; 3]),
+            (d1, [h, one, one]),
+            (d2, [h, h, one]),
+            (-d1 / a, [h, v, one]),
+            (d3, [h, h, h]),
+            (-d2 * 2. / a, [h, h, v]),
+            (d1 / a / a, [h, v, v]),
+        ])
+    };
+    let weighted = if let Some(r) = reciprocal {
+        let r = r.val();
+        load(r, -r * r, r.powi(3), -r.powi(4))
+    } else {
+        load(x, 1., 0., 0.)
+    };
+    (load(1., 0., 0., 0.), weighted)
+}
+
+fn curve_loadings<S: FitScalar>(t: &S, decay: &S, mode: DecayParameterization) -> (S, S) {
+    let x = mode.argument(&t.primal(), &decay.primal());
+    // When the exponential is small, compute 1/x directly to keep
+    // the linear tau term out of the exponential's curvature.
+    if x < -0.5 * f64::EPSILON.ln() {
+        return ns_loadings(&mode.argument(t, decay));
+    }
+    let inv = match mode {
+        DecayParameterization::Tau => decay.f_div(t),
+        DecayParameterization::Kappa => S::from_const(1.).f_div(t).f_div(decay),
+    };
+    let (e, weighted) = S::tail_terms(t, decay, mode, x, &inv);
+    let avg = inv.f_sub(&weighted);
+    (avg.clone(), avg.f_sub(&e))
+}
+
+pub(crate) fn svensson_loadings<T: Real>(t: T, tau: T) -> (T, T) {
+    curve_loadings(&t, &tau, DecayParameterization::Tau)
+}
+
+pub(crate) fn forward_loadings<T: Real>(t: T, decay: T, mode: DecayParameterization) -> (T, T) {
+    let x = mode.argument(&t.val(), &decay.val());
+    exponential_terms(t, decay, mode, x, None)
+}
+
 fn eval_raw_discount<S: FitScalar>(family: &BondFitFamily, theta: &[S], t: f64) -> S {
     let t_s = S::from_const(t);
     match family {
@@ -1129,11 +1236,7 @@ fn eval_raw_discount<S: FitScalar>(family: &BondFitFamily, theta: &[S], t: f64) 
             if t == 0.0 {
                 return S::from_const(1.0);
             }
-            let x = match m.decay_mode {
-                DecayParameterization::Tau => t_s.f_div(&theta[3]),
-                DecayParameterization::Kappa => theta[3].f_mul(&t_s),
-            };
-            let (h1, h2) = ns_loadings(&x);
+            let (h1, h2) = curve_loadings(&t_s, &theta[3], m.decay_mode);
             let z = theta[0]
                 .f_add(&theta[1].f_mul(&h1))
                 .f_add(&theta[2].f_mul(&h2));
@@ -1143,12 +1246,8 @@ fn eval_raw_discount<S: FitScalar>(family: &BondFitFamily, theta: &[S], t: f64) 
             if t == 0.0 {
                 return S::from_const(1.0);
             }
-            let (x1, x2) = match m.decay_mode {
-                DecayParameterization::Tau => (t_s.f_div(&theta[4]), t_s.f_div(&theta[5])),
-                DecayParameterization::Kappa => (theta[4].f_mul(&t_s), theta[5].f_mul(&t_s)),
-            };
-            let (h1, h2) = ns_loadings(&x1);
-            let (_, h2_2) = ns_loadings(&x2);
+            let (h1, h2) = curve_loadings(&t_s, &theta[4], m.decay_mode);
+            let (_, h2_2) = curve_loadings(&t_s, &theta[5], m.decay_mode);
             let z = theta[0]
                 .f_add(&theta[1].f_mul(&h1))
                 .f_add(&theta[2].f_mul(&h2))
@@ -1308,24 +1407,13 @@ fn eval_raw_instantaneous_forward<T: Real>(family: &BondFitFamily, theta: &[T], 
     let t_eval = t.max(0.0);
     match family {
         BondFitFamily::NelsonSiegel(m) => {
-            let x = match m.decay_mode {
-                DecayParameterization::Tau => T::from_f64(t_eval) / theta[3],
-                DecayParameterization::Kappa => theta[3] * t_eval,
-            };
-            let e = (-x).exp();
-            theta[0] + theta[1] * e + theta[2] * x * e
+            let (e, h) = forward_loadings(T::from_f64(t_eval), theta[3], m.decay_mode);
+            theta[0] + theta[1] * e + theta[2] * h
         }
         BondFitFamily::Svensson(m) => {
-            let (x1, x2) = match m.decay_mode {
-                DecayParameterization::Tau => (
-                    T::from_f64(t_eval) / theta[4],
-                    T::from_f64(t_eval) / theta[5],
-                ),
-                DecayParameterization::Kappa => (theta[4] * t_eval, theta[5] * t_eval),
-            };
-            let e1 = (-x1).exp();
-            let e2 = (-x2).exp();
-            theta[0] + theta[1] * e1 + theta[2] * x1 * e1 + theta[3] * x2 * e2
+            let (e, h1) = forward_loadings(T::from_f64(t_eval), theta[4], m.decay_mode);
+            let (_, h2) = forward_loadings(T::from_f64(t_eval), theta[5], m.decay_mode);
+            theta[0] + theta[1] * e + theta[2] * h1 + theta[3] * h2
         }
         BondFitFamily::ExponentialSplines(m) => {
             let n_size = m.size();
@@ -1456,23 +1544,13 @@ fn eval_cutoff_zero_rate<T: Real>(
     if !max_cutoff.is_finite() || t_eval <= max_cutoff {
         match family {
             BondFitFamily::NelsonSiegel(m) => {
-                let x = match m.decay_mode {
-                    DecayParameterization::Tau => T::from_f64(t_eval) / theta[3],
-                    DecayParameterization::Kappa => theta[3] * t_eval,
-                };
-                let (h1, h2) = ns_loadings(&x);
+                let (h1, h2) = curve_loadings(&T::from_f64(t_eval), &theta[3], m.decay_mode);
                 return theta[0] + theta[1] * h1 + theta[2] * h2;
             }
             BondFitFamily::Svensson(m) => {
-                let (x1, x2) = match m.decay_mode {
-                    DecayParameterization::Tau => (
-                        T::from_f64(t_eval) / theta[4],
-                        T::from_f64(t_eval) / theta[5],
-                    ),
-                    DecayParameterization::Kappa => (theta[4] * t_eval, theta[5] * t_eval),
-                };
-                let (h1, h2) = ns_loadings(&x1);
-                let (_, h2_2) = ns_loadings(&x2);
+                let t = T::from_f64(t_eval);
+                let (h1, h2) = curve_loadings(&t, &theta[4], m.decay_mode);
+                let (_, h2_2) = curve_loadings(&t, &theta[5], m.decay_mode);
                 return theta[0] + theta[1] * h1 + theta[2] * h2 + theta[3] * h2_2;
             }
             BondFitFamily::SimplePolynomial(m) if m.target == SimplePolynomialTarget::ZeroYield => {
@@ -1494,11 +1572,10 @@ fn eval_cutoff_zero_rate<T: Real>(
     -eval_cutoff_discount(family, theta, t_safe, min_cutoff, max_cutoff).ln() / t_safe
 }
 
-// Equilibrated complete-pivoting dense linear solver in `T` for the IFT stationarity system.
-fn solve_linear_system_ad<T: Real>(a_in: &[T], b_in: &[T], n: usize) -> Option<Vec<T>> {
-    if n == 0 {
-        return Some(Vec::new());
-    }
+// Use the same scaled pivoting for the full quote Jacobian and individual AD solves.
+// The right hand sides are stored row-major, one column per direction.
+fn solve_stationarity<T: Real>(a_in: &[T], b_in: &[T], n: usize) -> Option<Vec<T>> {
+    let width = b_in.len() / n;
     let mut row_scale = vec![1.0_f64; n];
     let mut col_scale = vec![1.0_f64; n];
     for r in 0..n {
@@ -1521,9 +1598,11 @@ fn solve_linear_system_ad<T: Real>(a_in: &[T], b_in: &[T], n: usize) -> Option<V
     }
 
     let mut a = vec![T::zero(); n * n];
-    let mut b = vec![T::zero(); n];
+    let mut b = b_in.to_vec();
     for r in 0..n {
-        b[r] = b_in[r] * row_scale[r];
+        for y in &mut b[r * width..(r + 1) * width] {
+            *y = *y * row_scale[r];
+        }
         for c in 0..n {
             a[r * n + c] = a_in[r * n + c] * (row_scale[r] * col_scale[c]);
         }
@@ -1556,7 +1635,9 @@ fn solve_linear_system_ad<T: Real>(a_in: &[T], b_in: &[T], n: usize) -> Option<V
             for c in 0..n {
                 a.swap(k * n + c, piv_r * n + c);
             }
-            b.swap(k, piv_r);
+            for j in 0..width {
+                b.swap(k * width + j, piv_r * width + j);
+            }
         }
         if piv_c != k {
             for r in 0..n {
@@ -1571,7 +1652,9 @@ fn solve_linear_system_ad<T: Real>(a_in: &[T], b_in: &[T], n: usize) -> Option<V
         for c in k..n {
             a[k * n + c] /= piv;
         }
-        b[k] /= piv;
+        for y in &mut b[k * width..(k + 1) * width] {
+            *y /= piv;
+        }
         for r in 0..n {
             if r != k {
                 let factor = a[r * n + k];
@@ -1580,20 +1663,25 @@ fn solve_linear_system_ad<T: Real>(a_in: &[T], b_in: &[T], n: usize) -> Option<V
                         let piv_kc = a[k * n + c];
                         a[r * n + c] -= factor * piv_kc;
                     }
-                    let bk = b[k];
-                    b[r] -= factor * bk;
+                    for j in 0..width {
+                        let bk = b[k * width + j];
+                        b[r * width + j] -= factor * bk;
+                    }
                 }
             }
         }
     }
 
-    let mut x = vec![T::zero(); n];
+    let mut x = vec![T::zero(); b.len()];
     for k in 0..n {
-        if !b[k].all_lanes_finite() {
-            return None;
+        let col = col_perm[k];
+        for j in 0..width {
+            let value = b[k * width + j] * col_scale[col];
+            if !value.all_lanes_finite() {
+                return None;
+            }
+            x[col * width + j] = value;
         }
-        let orig_col = col_perm[k];
-        x[orig_col] = b[k] * col_scale[orig_col];
     }
     Some(x)
 }
@@ -1629,7 +1717,7 @@ impl<T: Real> FittedBondDiscountCurve<T, NoBaseCurve> {
         helpers: &[BondFitHelper<T>],
         method: impl Into<BondFitFamily>,
     ) -> Result<Self, FittedBondCurveError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
+        TapeScope::rollback_on_err(|| {
             Self::fit_with_options(
                 reference_date,
                 day_counter,
@@ -1648,7 +1736,7 @@ impl<T: Real> FittedBondDiscountCurve<T, NoBaseCurve> {
         method: impl Into<BondFitFamily>,
         options: &BondFitOptions,
     ) -> Result<Self, FittedBondCurveError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
+        TapeScope::rollback_on_err(|| {
             Self::fit_internal(
                 reference_date,
                 day_counter,
@@ -1689,7 +1777,7 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
         helpers: &[BondFitHelper<T>],
         spread_method: SpreadedBondFit<Base>,
     ) -> Result<Self, FittedBondCurveError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
+        TapeScope::rollback_on_err(|| {
             Self::fit_spreaded_with_options(
                 reference_date,
                 day_counter,
@@ -1708,7 +1796,7 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
         spread_method: SpreadedBondFit<Base>,
         options: &BondFitOptions,
     ) -> Result<Self, FittedBondCurveError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
+        TapeScope::rollback_on_err(|| {
             Self::fit_internal(
                 reference_date,
                 day_counter,
@@ -1775,33 +1863,13 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
                 "parameters must be finite",
             ));
         }
-        match &family {
-            BondFitFamily::NelsonSiegel(ns)
-                if ns.decay_mode == DecayParameterization::Tau && parameters[3].val() <= 0.0 =>
-            {
-                return Err(FittedBondCurveError::InvalidMethod(
-                    "NelsonSiegel tau parameter must be strictly positive",
-                ));
-            }
-            BondFitFamily::Svensson(sv)
-                if sv.decay_mode == DecayParameterization::Tau
-                    && (parameters[4].val() <= 0.0 || parameters[5].val() <= 0.0) =>
-            {
-                return Err(FittedBondCurveError::InvalidMethod(
-                    "Svensson tau parameters must be strictly positive",
-                ));
-            }
-            BondFitFamily::ExponentialSplines(es)
-                if es.fixed_kappa.is_none() && parameters[parameters.len() - 1].val() <= 0.0 =>
-            {
-                return Err(FittedBondCurveError::InvalidMethod(
-                    "ExponentialSplines kappa parameter must be strictly positive",
-                ));
-            }
-            _ => {}
+        if let Some((indices, message)) = family.positive_decays()
+            && parameters[indices].iter().any(|x| x.val() <= 0.)
+        {
+            return Err(FittedBondCurveError::InvalidMethod(message));
         }
         let base_time_offset = validate_base_for(&base, reference_date, &day_counter)?;
-        let max_time = day_counter.year_fraction(reference_date, max_date, None, None);
+        let max_time = curve_time(&day_counter, reference_date, max_date);
         let primal_parameters = parameters.iter().map(|p| p.val()).collect();
         Ok(Self {
             reference_date,
@@ -1900,6 +1968,13 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
             }
             upper.clone_from(hi);
         }
+        if let Some((indices, _)) = family.positive_decays() {
+            for lo in &mut lower[indices] {
+                if *lo <= 0. {
+                    *lo = f64::from_bits(1);
+                }
+            }
+        }
         for idx in 0..p {
             if lower[idx].is_nan()
                 || upper[idx].is_nan()
@@ -1951,11 +2026,10 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
             if !q_val.all_lanes_finite() {
                 return Err(FittedBondCurveError::InvalidQuote { index: idx });
             }
-            let settlement_time =
-                day_counter.year_fraction(reference_date, h.settlement, None, None);
+            let settlement_time = curve_time(&day_counter, reference_date, h.settlement);
             let mut payments = Vec::with_capacity(h.payments_per_100.len());
             for &(pay_date, amt) in &h.payments_per_100 {
-                let t_pay = day_counter.year_fraction(reference_date, pay_date, None, None);
+                let t_pay = curve_time(&day_counter, reference_date, pay_date);
                 if !t_pay.is_finite() || t_pay < settlement_time {
                     return Err(FittedBondCurveError::InvalidQuote { index: idx });
                 }
@@ -1963,30 +2037,30 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
                 max_date = max_date.max(pay_date);
             }
             let t_mat = payments.last().unwrap().0;
-            if let Some(ws) = &options.weights {
-                weights[idx] = ws[idx];
-                if let Ok((ytm, _)) = h.inverse_modified_duration_f64(&day_counter) {
+            let duration = h.inverse_modified_duration_f64(&day_counter);
+            let d_log_weight =
+                if let Some(w) = options.weights.as_ref().map(|ws| ws[idx]).or(h.weight) {
+                    if !w.is_finite() || w <= 0. {
+                        return Err(FittedBondCurveError::InvalidWeight { index: idx });
+                    }
+                    weights[idx] = w;
+                    if let Ok((ytm, _, _)) = duration {
+                        pillar_yields.push((t_mat, ytm));
+                    }
+                    0.
+                } else {
+                    let (ytm, inv_dur, slope) = duration?;
+                    weights[idx] = inv_dur;
                     pillar_yields.push((t_mat, ytm));
-                }
-            } else if let Some(w) = h.weight {
-                if !w.is_finite() || w <= 0.0 {
-                    return Err(FittedBondCurveError::InvalidWeight { index: idx });
-                }
-                weights[idx] = w;
-                if let Ok((ytm, _)) = h.inverse_modified_duration_f64(&day_counter) {
-                    pillar_yields.push((t_mat, ytm));
-                }
-            } else {
-                let (ytm, inv_dur) = h.inverse_modified_duration_f64(&day_counter)?;
-                weights[idx] = inv_dur;
-                pillar_yields.push((t_mat, ytm));
-            }
+                    slope
+                };
 
             resolved.push(ResolvedBondHelper {
                 settlement_time,
                 payments_per_100: payments,
                 accrued_deduction: h.accrued_deduction,
                 primal_quote: q_val.val(),
+                d_log_weight,
             });
         }
 
@@ -2000,39 +2074,59 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
             }
         }
 
-        // Precompute primal base curve discount factors at every helper settlement & payment time.
-        let base_settle_primal: Vec<f64> = resolved
+        // A common multiplier of the least-squares residuals cannot
+        // change the minimizer. Keep the optimizer and the IFT in the
+        // same units, including any independently supplied L2 penalty.
+        let original_weights = weights;
+        let penalties = options.l2_penalty.as_deref().unwrap_or(&[]);
+        let scale = if all_default_weights {
+            1.
+        } else {
+            original_weights
+                .iter()
+                .copied()
+                .chain(penalties.iter().map(|x| x.sqrt()))
+                .fold(0., f64::max)
+        };
+        let weights: Vec<_> = original_weights.iter().map(|&w| w / scale).collect();
+        let l2: Vec<_> = penalties.iter().map(|&x| x / scale / scale).collect();
+
+        // Reuse the same base discounts for optimization and for the final AD lift.
+        let base_settle: Vec<T> = resolved
             .iter()
-            .map(|r| eval_base_discount(&base, base_time_offset, r.settlement_time).val())
+            .map(|r| eval_base_discount(&base, base_time_offset, r.settlement_time))
             .collect();
-        let base_payments_primal: Vec<Vec<f64>> = resolved
+        let base_payments: Vec<Vec<T>> = resolved
             .iter()
             .map(|r| {
                 r.payments_per_100
                     .iter()
-                    .map(|&(t, _)| eval_base_discount(&base, base_time_offset, t).val())
+                    .map(|&(t, _)| eval_base_discount(&base, base_time_offset, t))
                     .collect()
             })
             .collect();
-        if base_settle_primal
+        if base_settle
             .iter()
-            .any(|&d| !d.is_finite() || d <= 0.0)
-            || base_payments_primal
-                .iter()
-                .flatten()
-                .any(|&d| !d.is_finite() || d <= 0.0)
+            .chain(base_payments.iter().flatten())
+            .any(|d| !d.all_lanes_finite() || d.val() <= 0.)
         {
             return Err(FittedBondCurveError::InvalidBaseDiscount);
         }
-
-        // Convert pillar yields into spread yields when fitting over a non-trivial base curve.
-        let spread_pillars: Vec<(f64, f64)> = pillar_yields
-            .into_iter()
-            .map(|(t, y)| {
-                let z_base = eval_base_zero_rate(&base, base_time_offset, t).val();
-                (t, (1.0 + y).ln() - z_base)
-            })
+        let base_settle_primal: Vec<_> = base_settle.iter().map(|v| v.val()).collect();
+        let base_payments_primal: Vec<Vec<_>> = base_payments
+            .iter()
+            .map(|row| row.iter().map(|v| v.val()).collect())
             .collect();
+
+        let spread_pillars: Vec<(f64, f64)> = TapeScope::probe(|| {
+            pillar_yields
+                .into_iter()
+                .map(|(t, y)| {
+                    let z_base = eval_base_zero_rate(&base, base_time_offset, t).val();
+                    (t, y.ln_1p() - z_base)
+                })
+                .collect()
+        });
 
         let seeds = match &options.initial_guess {
             Some(g) => vec![clamp_box(g, &lower, &upper)],
@@ -2049,16 +2143,17 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
         };
 
         let prior = options.initial_guess.as_deref().unwrap_or(&[]);
-        let l2 = options.l2_penalty.as_deref().unwrap_or(&[]);
         let min_cut = options.min_cutoff_time;
         let max_cut = options.max_cutoff_time;
 
         let fit_ctx = FitContext {
             family: &family,
             resolved: &resolved,
+            normalize_weights: all_default_weights,
+            weight_scale: scale,
             lower: &lower,
             upper: &upper,
-            l2,
+            l2: &l2,
             prior,
             min_cut,
             max_cut,
@@ -2115,16 +2210,14 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
         let mut best_theta: Option<Vec<f64>> = None;
         let mut best_cost = f64::INFINITY;
         let mut total_iters = 0usize;
-        let mut best_converged = false;
 
         for seed in seeds {
-            let (cand_theta, cand_cost, cand_iters, cand_conv) =
+            let (cand_theta, cand_cost, cand_iters) =
                 optimize_from_seed(&seed, &lower, &upper, options, &eval_residuals_and_jac)?;
             total_iters += cand_iters;
             if cand_cost < best_cost {
                 best_cost = cand_cost;
                 best_theta = Some(cand_theta);
-                best_converged = cand_conv;
             }
             if best_cost <= options.accuracy * options.accuracy {
                 break;
@@ -2142,7 +2235,7 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
 
         // Exact full-Newton polish using analytical second derivatives `HessJet<f64>`
         // so nonzero-residual (overdetermined) fits attain machine-precision stationarity.
-        let (theta_star, best_cost) = polish_full_newton_stationarity(
+        let (theta_star, best_cost, projected_gradient) = polish_full_newton_stationarity(
             theta_star,
             best_cost,
             &fit_ctx,
@@ -2150,9 +2243,17 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
             &base_settle_primal,
             &base_payments_primal,
         );
+        let converged = best_cost <= options.accuracy * options.accuracy
+            || projected_gradient <= options.accuracy.max(1e-8);
 
-        // Compute unwrapped price RMSE in quote points.
-        let mut sq_quote_err = 0.0;
+        let minimum_cost_value = best_cost * scale * scale;
+        if !minimum_cost_value.is_finite() {
+            return Err(FittedBondCurveError::OptimizationFailed(
+                "unrepresentable cost",
+            ));
+        }
+        // Compute unweighted price RMSE in quote points.
+        let mut quote_error = 0.0_f64;
         for (i, rh) in resolved.iter().enumerate() {
             let ds =
                 eval_cutoff_discount(&family, &theta_star, rh.settlement_time, min_cut, max_cut)
@@ -2164,26 +2265,26 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
                 dirty += (dp / ds) * amt;
             }
             let diff = (dirty - rh.accrued_deduction) - rh.primal_quote;
-            sq_quote_err += diff * diff;
+            quote_error = quote_error.hypot(diff);
         }
-        let rmse = (sq_quote_err / m as f64).sqrt();
+        let rmse = quote_error / (m as f64).sqrt();
 
         // Compute primal IFT sensitivity matrix d(theta)/d(q) and lift `theta_star` into `T`.
         let (parameters, ift_jacobian) = lift_parameters_ift(
             &fit_ctx,
-            &base,
-            base_time_offset,
+            &base_settle,
+            &base_payments,
             &day_counter,
             helpers,
             &weights,
             &base_settle_primal,
             &base_payments_primal,
             use_explicit_options_weights,
-            all_default_weights,
             &theta_star,
+            converged,
         )?;
 
-        let max_time = day_counter.year_fraction(reference_date, max_date, None, None);
+        let max_time = curve_time(&day_counter, reference_date, max_date);
         Ok(Self {
             reference_date,
             day_counter,
@@ -2196,11 +2297,11 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
             max_cutoff_time: max_cut,
             parameters,
             primal_parameters: theta_star,
-            weights,
-            minimum_cost_value: best_cost,
+            weights: original_weights,
+            minimum_cost_value,
             rmse,
             iterations: total_iters,
-            converged: best_converged,
+            converged,
             number_of_bonds: m,
             ift_jacobian,
         })
@@ -2255,6 +2356,7 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
     }
 
     /// Sensitivity matrix $\partial \theta^* / \partial q \in \mathbb{R}^{p \times m}$ at the primal optimum.
+    /// Unavailable for unconverged or singular fits and for direct parameter input.
     pub fn ift_parameter_jacobian(&self) -> Option<&DMatrix<f64>> {
         self.ift_jacobian.as_ref()
     }
@@ -2272,7 +2374,16 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
                 max_time: self.max_time,
             });
         }
-        Ok(self.discount_factor(t))
+        TapeScope::rollback_on_err(|| self.positive_discount(t))
+    }
+
+    fn positive_discount(&self, t: f64) -> Result<T, FittedBondCurveError> {
+        let df = self.discount_factor(t);
+        if df.all_lanes_finite() && df.val() > 0. {
+            Ok(df)
+        } else {
+            Err(FittedBondCurveError::InvalidBaseDiscount)
+        }
     }
 
     /// Parametric spread discount factor $d_{\text{spread}}(t)$ (equals `discount_factor(t)` when unspreaded).
@@ -2302,7 +2413,7 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
         &self,
         helper: &BondFitHelper<Q>,
     ) -> Result<T, FittedBondCurveError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
+        TapeScope::rollback_on_err(|| {
             if helper.settlement < self.reference_date {
                 return Err(FittedBondCurveError::SettlementBeforeReference {
                     index: 0,
@@ -2310,19 +2421,12 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
                     reference: self.reference_date,
                 });
             }
-            let t_settle =
-                self.day_counter
-                    .year_fraction(self.reference_date, helper.settlement, None, None);
-            let ds = self.discount_factor(t_settle);
-            if !ds.all_lanes_finite() || ds.val() <= 0.0 {
-                return Err(FittedBondCurveError::InvalidBaseDiscount);
-            }
+            let t_settle = curve_time(&self.day_counter, self.reference_date, helper.settlement);
+            let ds = self.positive_discount(t_settle)?;
             let mut dirty = T::zero();
             for &(pay_date, amt) in &helper.payments_per_100 {
-                let t_pay =
-                    self.day_counter
-                        .year_fraction(self.reference_date, pay_date, None, None);
-                let dp = self.discount_factor(t_pay);
+                let t_pay = curve_time(&self.day_counter, self.reference_date, pay_date);
+                let dp = self.positive_discount(t_pay)?;
                 dirty += (dp / ds) * amt;
             }
             let implied = dirty - helper.accrued_deduction;
@@ -2537,12 +2641,12 @@ fn fit_ols_nss_seed(pillars: &[(f64, f64)], tau1: f64, tau2: Option<f64>) -> Opt
         if t <= 0.0 || !r.is_finite() {
             return None;
         }
-        let (h1, h2) = ns_loadings(&(t / tau1));
+        let (h1, h2) = svensson_loadings(t, tau1);
         a[(i, 0)] = 1.0;
         a[(i, 1)] = h1;
         a[(i, 2)] = h2;
         if let Some(t2) = tau2 {
-            let (_, h2_long) = ns_loadings(&(t / t2));
+            let (_, h2_long) = svensson_loadings(t, t2);
             a[(i, 3)] = h2_long;
         }
         b[i] = r;
@@ -2626,7 +2730,7 @@ fn optimize_from_seed<F>(
     upper: &[f64],
     options: &BondFitOptions,
     eval_res_jac: &F,
-) -> Result<(Vec<f64>, f64, usize, bool), FittedBondCurveError>
+) -> Result<(Vec<f64>, f64, usize), FittedBondCurveError>
 where
     F: Fn(&[f64]) -> Option<(DVector<f64>, DMatrix<f64>)>,
 {
@@ -2725,16 +2829,12 @@ where
                 if let Some((rt, jt)) = eval_res_jac(&trial) {
                     let trial_cost = rt.norm_squared();
                     if trial_cost < cost {
-                        let rel_change = (cost - trial_cost) / (1.0 + cost);
                         current = trial;
                         r = rt;
                         j = jt;
                         cost = trial_cost;
                         lambda = (lambda * 0.25).max(1e-14);
                         step_accepted = true;
-                        if rel_change < 1e-15 && step.norm() < 1e-13 {
-                            break;
-                        }
                         break;
                     }
                 }
@@ -2753,7 +2853,7 @@ where
     let (r_now, j_now) = eval_res_jac(&current).ok_or(FittedBondCurveError::OptimizationFailed(
         "infeasible iterate after LM",
     ))?;
-    let cost_now = r_now.norm_squared();
+    let mut cost_now = r_now.norm_squared();
     let grad_now = j_now.tr_mul(&r_now);
     let pg_now = projected_grad_inf_norm(&current, grad_now.as_slice(), lower, upper);
 
@@ -2786,19 +2886,12 @@ where
                 && r_cand.norm_squared() <= cost_now
             {
                 current = res.solution;
+                cost_now = r_cand.norm_squared();
             }
         }
     }
 
-    let (r_final, j_final) = eval_res_jac(&current).ok_or(
-        FittedBondCurveError::OptimizationFailed("final parameter vector is infeasible"),
-    )?;
-    let final_cost = r_final.norm_squared();
-    let final_grad = j_final.tr_mul(&r_final);
-    let final_pg = projected_grad_inf_norm(&current, final_grad.as_slice(), lower, upper);
-    let converged =
-        final_cost <= options.accuracy * options.accuracy || final_pg <= options.accuracy.max(1e-8);
-    Ok((current, final_cost, iters, converged))
+    Ok((current, cost_now, iters))
 }
 
 fn projected_grad_inf_norm(x: &[f64], g: &[f64], lo: &[f64], hi: &[f64]) -> f64 {
@@ -2813,6 +2906,8 @@ fn projected_grad_inf_norm(x: &[f64], g: &[f64], lo: &[f64], hi: &[f64]) -> f64 
 struct FitContext<'a> {
     family: &'a BondFitFamily,
     resolved: &'a [ResolvedBondHelper],
+    normalize_weights: bool,
+    weight_scale: f64,
     lower: &'a [f64],
     upper: &'a [f64],
     l2: &'a [f64],
@@ -2842,7 +2937,6 @@ impl FitContext<'_> {
         theta: &[T],
         rhs: &mut [T],
         rhs_sign: f64,
-        grad_tol: f64,
         hess: &mut [T],
         mut jtw: Option<(&mut [T], usize)>,
         mu: f64,
@@ -2850,11 +2944,11 @@ impl FitContext<'_> {
         let p = theta.len();
         for k in 0..p {
             let (xk, gk) = (theta[k].val(), rhs[k].val() * rhs_sign);
-            let at_lo =
-                self.lower[k].is_finite() && (xk - self.lower[k]).abs() <= 1e-12 && gk > grad_tol;
-            let at_hi =
-                self.upper[k].is_finite() && (xk - self.upper[k]).abs() <= 1e-12 && gk < -grad_tol;
-            if at_lo || at_hi {
+            // The projected optimum stays pinned while its gradient
+            // points strictly out of the box, regardless of weight units.
+            let at_lo = xk == self.lower[k] && gk > 0.;
+            let at_hi = xk == self.upper[k] && gk < 0.;
+            if self.lower[k] == self.upper[k] || at_lo || at_hi {
                 for c in 0..p {
                     hess[k * p + c] = T::zero();
                     hess[c * p + k] = T::zero();
@@ -2915,12 +3009,26 @@ fn assemble_stationarity_system<T: Real>(
         }
         for a in 0..p {
             if let Some(jtw_mat) = jtw.as_mut() {
-                jtw_mat[a * m + i] = w2 * implied.grad[a];
+                // Differentiate the quote-dependent duration weight as well as the residual.
+                let shift = res_i * (2. * ctx.resolved[i].d_log_weight);
+                jtw_mat[a * m + i] = w2 * implied.grad[a] * (T::one() - shift);
             }
             grad[a] += w2 * res_i * implied.grad[a];
             for b in 0..p {
                 hess[a * p + b] +=
                     w2 * (implied.grad[a] * implied.grad[b] + res_i * implied.hess[a * p + b]);
+            }
+        }
+    }
+    // Normalizing all default weights couples their derivatives. The common
+    // factor multiplies only the data gradient, before adding regularization.
+    if ctx.normalize_weights
+        && let Some(jtw) = &mut jtw
+    {
+        for i in 0..m {
+            let shift = weights[i] * weights[i] * (2. * ctx.resolved[i].d_log_weight);
+            for a in 0..p {
+                jtw[a * m + i] += shift * grad[a];
             }
         }
     }
@@ -2944,7 +3052,6 @@ fn assemble_stationarity_system<T: Real>(
             theta,
             &mut grad,
             1.0,
-            1e-9,
             &mut hess,
             jtw.as_deref_mut().map(|j| (j, m)),
             0.0,
@@ -2965,7 +3072,7 @@ fn polish_full_newton_stationarity(
     weights: &[f64],
     base_settle: &[f64],
     base_payments: &[Vec<f64>],
-) -> (Vec<f64>, f64) {
+) -> (Vec<f64>, f64, f64) {
     let p = current.len();
     let eval_cost_grad_hess = |theta: &[f64]| -> Option<StationaritySystem<f64>> {
         if (0..p).any(|i| {
@@ -2987,7 +3094,7 @@ fn polish_full_newton_stationarity(
     };
 
     let Some(sys0) = eval_cost_grad_hess(&current) else {
-        return (current, current_cost);
+        return (current, current_cost, f64::INFINITY);
     };
     current_cost = sys0.cost;
     let (mut grad, mut hess) = (sys0.grad, sys0.hess);
@@ -3002,7 +3109,7 @@ fn polish_full_newton_stationarity(
         for _ in 0..16 {
             let mut h_damped = hess.clone();
             let mut rhs: Vec<f64> = grad.iter().map(|g| -*g).collect();
-            ctx.pin_box(&current, &mut rhs, -1.0, 0.0, &mut h_damped, None, mu);
+            ctx.pin_box(&current, &mut rhs, -1.0, &mut h_damped, None, mu);
             // Symmetric Jacobi equilibration avoids losing poorly scaled polynomial modes.
             let mut scale = vec![1.0_f64; p];
             for k in 0..p {
@@ -3068,32 +3175,50 @@ fn polish_full_newton_stationarity(
             break;
         }
     }
-    (current, current_cost)
+    let projected_gradient = projected_grad_inf_norm(&current, &grad, ctx.lower, ctx.upper);
+    (current, current_cost, projected_gradient)
 }
 
 // ============================================================================
-// Exact First- & Second-Order Implicit Function Theorem Lifting
+// Implicit differentiation of the stationarity equations
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
-fn lift_parameters_ift<T: Real, Base: YieldTermStructure<T>>(
+fn lift_parameters_ift<T: Real>(
     ctx: &FitContext<'_>,
-    base: &Base,
-    base_time_offset: f64,
+    base_settle_t: &[T],
+    base_payments_t: &[Vec<T>],
     day_counter: &DayCounter,
     helpers: &[BondFitHelper<T>],
     primal_weights: &[f64],
     base_settle_primal: &[f64],
     base_payments_primal: &[Vec<f64>],
     use_explicit_options_weights: bool,
-    all_default_weights: bool,
     theta_star: &[f64],
+    converged: bool,
 ) -> Result<(Vec<T>, Option<DMatrix<f64>>), FittedBondCurveError> {
     let p = theta_star.len();
     let m = helpers.len();
+    let active = helpers
+        .iter()
+        .any(|h| h.quote_value().has_nonzero_derivative_lanes())
+        || base_settle_t
+            .iter()
+            .chain(base_payments_t.iter().flatten())
+            .any(Real::has_nonzero_derivative_lanes);
+    let primal: Vec<T> = theta_star.iter().copied().map(T::from_f64).collect();
+    if !converged {
+        return if active {
+            Err(FittedBondCurveError::OptimizationFailed(
+                "quote sensitivities require a converged fit",
+            ))
+        } else {
+            Ok((primal, None))
+        };
+    }
 
-    // Assemble primal Gauss-Newton / exact stationarity Jacobian d(theta)/d(q):
-    // (J^T W J + Lambda + sum_i w_i^2 r_i Hess(P_i)) d(theta) = J^T W dq.
+    // Solve H d(theta)/dq = -d(gradient)/dq, including the derivative
+    // of the duration weights and the nonzero-residual Hessian terms.
     let primal_sys = assemble_stationarity_system(
         ctx,
         theta_star,
@@ -3104,32 +3229,11 @@ fn lift_parameters_ift<T: Real, Base: YieldTermStructure<T>>(
         StationarityMode::IftPrimal,
     )
     .expect("primal stationarity assembly does not reject");
-    let h_mat = DMatrix::from_row_slice(p, p, &primal_sys.hess);
-    let jtw = DMatrix::from_row_slice(p, m, primal_sys.jtw.as_ref().unwrap());
+    let ift_jacobian = solve_stationarity(&primal_sys.hess, primal_sys.jtw.as_ref().unwrap(), p)
+        .map(|solution| DMatrix::from_row_slice(p, m, &solution));
 
-    let ift_jacobian = h_mat
-        .svd(true, true)
-        .solve(&jtw, 1e-12)
-        .ok()
-        .filter(|mat| mat.iter().all(|v| v.is_finite()));
-
-    let tape_active = ql_ad::TapeScope::try_with_active(|_| ()).is_some();
-    let quotes_have_ad = helpers
-        .iter()
-        .any(|h| h.quote_value().has_nonzero_derivative_lanes());
-    let base_has_ad = ctx.resolved.iter().any(|rh| {
-        eval_base_discount(base, base_time_offset, rh.settlement_time)
-            .has_nonzero_derivative_lanes()
-            || rh.payments_per_100.iter().any(|&(t, _)| {
-                eval_base_discount(base, base_time_offset, t).has_nonzero_derivative_lanes()
-            })
-    });
-
-    if !tape_active && !quotes_have_ad && !base_has_ad {
-        return Ok((
-            theta_star.iter().copied().map(T::from_f64).collect(),
-            ift_jacobian,
-        ));
+    if !active {
+        return Ok((primal, ift_jacobian));
     }
 
     // Build AD weights in `T` matching the primal weight rule.
@@ -3138,10 +3242,10 @@ fn lift_parameters_ift<T: Real, Base: YieldTermStructure<T>>(
         if use_explicit_options_weights || h.weight.is_some() {
             weights_t.push(T::from_f64(primal_weights[idx]));
         } else {
-            weights_t.push(h.inverse_modified_duration_ad(day_counter)?);
+            weights_t.push(h.inverse_modified_duration_ad(day_counter)? / ctx.weight_scale);
         }
     }
-    if all_default_weights {
+    if ctx.normalize_weights {
         let sq_sum = weights_t
             .iter()
             .copied()
@@ -3152,39 +3256,25 @@ fn lift_parameters_ift<T: Real, Base: YieldTermStructure<T>>(
         }
     }
 
-    let base_settle_t: Vec<T> = ctx
-        .resolved
-        .iter()
-        .map(|rh| eval_base_discount(base, base_time_offset, rh.settlement_time))
-        .collect();
-    let base_payments_t: Vec<Vec<T>> = ctx
-        .resolved
-        .iter()
-        .map(|rh| {
-            rh.payments_per_100
-                .iter()
-                .map(|&(t, _)| eval_base_discount(base, base_time_offset, t))
-                .collect()
-        })
-        .collect();
-
-    let mut theta_ad: Vec<T> = theta_star.iter().copied().map(T::from_f64).collect();
-    let n_ift_steps = if T::needs_second_order() { 2 } else { 1 };
+    let mut theta_ad = primal;
+    // The full active Hessian makes this a Newton update. Each step
+    // doubles the order of the remaining error, starting at order one.
+    let n_ift_steps = T::newton_lift_steps();
     for _ in 0..n_ift_steps {
         let sys = assemble_stationarity_system(
             ctx,
             &theta_ad,
             &weights_t,
-            &base_settle_t,
-            &base_payments_t,
+            base_settle_t,
+            base_payments_t,
             |i| helpers[i].quote_value(),
             StationarityMode::IftAd,
         )
         .expect("AD stationarity assembly does not reject");
-        let delta = solve_linear_system_ad(&sys.hess, &sys.grad, p)
+        let delta = solve_stationarity(&sys.hess, &sys.grad, p)
             .ok_or(FittedBondCurveError::SingularJacobian)?;
         for k in 0..p {
-            // Preserve the converged primal root bit-for-bit while accumulating 1st & 2nd order AD jets.
+            // Preserve the converged primal root bit-for-bit.
             let step_centered = delta[k] - T::from_f64(delta[k].val());
             theta_ad[k] -= step_centered;
         }

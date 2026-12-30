@@ -437,6 +437,13 @@ fn single_issue_coupon_at_late_delivery_matches_hull_white_forward_bond_put_iden
     ];
     let win = PreparedTreasuryDeliveryWindow::new(&basket, &model, &curve, &DC, &opps).unwrap();
 
+    let delayed = [
+        TreasuryDeliveryOpportunity::new(d(210), d(256), d(284)),
+        TreasuryDeliveryOpportunity::new(d(345), d(366), d(369)),
+    ];
+    let lagged =
+        PreparedTreasuryDeliveryWindow::new(&basket, &model, &curve, &DC, &delayed).unwrap();
+
     let late_only = PreparedTreasuryQuality::new(
         &basket,
         &model,
@@ -459,6 +466,13 @@ fn single_issue_coupon_at_late_delivery_matches_hull_white_forward_bond_put_iden
         (110.0, 6.800_593_345_888_553),
     ] {
         let v = win.value(k, opt(2e-12)).unwrap();
+        let delayed_value = lagged.value(k, opt(2e-12)).unwrap();
+        contains(
+            delayed_value.seller_npv_100,
+            v.seller_npv_100,
+            delayed_value.npv_100_error_bound + v.npv_100_error_bound,
+            0.,
+        );
         let late_pv = late_only
             .physical_forward_value(k, opt(2e-12))
             .unwrap()
@@ -758,4 +772,201 @@ fn deterministic_zero_vol_zero_innovation_transition_spot_intention_and_work_lim
         ),
         Err(TreasuryQualityError::NoEligibleIssues)
     ));
+}
+
+#[test]
+fn single_compulsory_issue_has_no_optional_exposure_and_certifies_rounding() {
+    let prepare = |face, amount, cf, lot, sigma| {
+        let curve = FlatForwardCurve::new(on(0), 0.);
+        let bond = DatedFixedBond::try_new(
+            on(0),
+            vec![],
+            vec![DatedPrincipal {
+                payment_date: on(730),
+                face_repaid: face,
+                amount,
+            }],
+        )
+        .unwrap();
+        let contract = DatedTreasuryFuture::new(
+            on(0),
+            lot,
+            vec![TreasuryDeliverable {
+                bond_id: 1,
+                bond,
+                conversion_factor: cf,
+                delivery_dates: vec![on(97)],
+            }],
+        )
+        .unwrap();
+        let opps = [TreasuryDeliveryOpportunity::new(on(61), on(92), on(97))];
+        let model = DatedGsrModel::constant(on(0), DC, 0.05, sigma, 10.).unwrap();
+        PreparedTreasuryDeliveryWindow::new(&contract, &model, &curve, &DC, &opps).unwrap()
+    };
+    let cf = 1.01;
+    for sigma in [0., 0.015] {
+        let window = prepare(100., 100., cf, 100_000., sigma);
+        let opts = GaussianEnvelopeOptions {
+            abs_tolerance: 1e-12,
+            max_intervals: 1,
+        };
+        let k = 0.01_f64;
+        let v = window.value(k, opts).unwrap();
+        assert_eq!(v.intervals, 1);
+        assert_eq!(v.seller_npv_100, k.mul_add(cf, -100.));
+        // Adding back 100 is exact by Sterbenz. FMA measures the lost invoice residue.
+        let roundoff = k.mul_add(cf, -(100. + v.seller_npv_100)).abs();
+        assert!(roundoff > 1e-18 && roundoff <= v.npv_100_error_bound);
+        assert!(v.npv_100_error_bound <= opts.abs_tolerance);
+        assert_eq!(
+            window.value(k, opt(1e-18)),
+            Err(TreasuryPhysicalError::Numerical)
+        );
+        let quote = window.fair_quote(opts).unwrap();
+        assert_eq!((quote.evaluations, quote.intervals), (1, 1));
+        assert!(quote.quote_100.mul_add(cf, -100.).abs() / cf <= quote.error_bound);
+        assert!(quote.error_bound <= opts.abs_tolerance);
+    }
+
+    // Exact rational arithmetic on the binary64 inputs to K*CF−100*amount/face.
+    // The small nonzero division residual survives cancellation of principal.
+    let window = prepare(0.01, 0.00953, 0.505, 100., 0.);
+    let k = 188.7128712871287;
+    let v = window.value(k, opt(1e-28)).unwrap();
+    assert_eq!(v.seller_npv_100, -3.2110686497016486e-15);
+    assert!(v.npv_100_error_bound >= 1.7402221494996967e-31);
+    assert!(v.npv_error_bound >= 1.7402221494996967e-31);
+    assert_eq!(
+        window.value(k, opt(1e-32)),
+        Err(TreasuryPhysicalError::Numerical)
+    );
+}
+
+fn zero_issue(id: u32, pay: i32, delivery: i32) -> TreasuryDeliverable {
+    TreasuryDeliverable {
+        bond_id: id,
+        conversion_factor: 1.,
+        delivery_dates: vec![on(delivery)],
+        bond: DatedFixedBond::try_new(
+            on(0),
+            vec![],
+            vec![DatedPrincipal {
+                payment_date: on(pay),
+                face_repaid: 100.,
+                amount: 100.,
+            }],
+        )
+        .unwrap(),
+    }
+}
+
+#[test]
+fn early_choice_survives_tiny_first_period_deviation() {
+    let model = DatedGsrModel::new(
+        on(0),
+        DC,
+        vec![on(365), on(731)],
+        vec![1e-180, 0.01, 0.],
+        vec![0., 0., -410.],
+        731. / 365.,
+    )
+    .unwrap();
+    let contract = DatedTreasuryFuture::new(
+        on(0),
+        100.,
+        vec![zero_issue(1, 1096, 365), zero_issue(2, 731, 730)],
+    )
+    .unwrap();
+    let opportunities = [
+        TreasuryDeliveryOpportunity::same_day(on(365), on(365)),
+        TreasuryDeliveryOpportunity::same_day(on(730), on(730)),
+    ];
+    let window = PreparedTreasuryDeliveryWindow::new(
+        &contract,
+        &model,
+        &FlatForwardCurve::new(on(0), 0.),
+        &DC,
+        &opportunities,
+    )
+    .unwrap();
+    let v = window.value(100., opt(1e-8)).unwrap();
+    // In the day-731 measure the second bond is the numeraire. The
+    // extra year's loading on the first bond leaves a Gaussian exchange.
+    let width = 1e-180 * (410f64.exp_m1() / 410.);
+    let expected = 100. * ql_math::erf(width / (8f64.sqrt()));
+    contains(v.seller_npv_100, expected, v.npv_100_error_bound, 1e-14);
+}
+
+#[test]
+fn explicit_numeraire_may_precede_later_curve_steps() {
+    let now = day(2025, 1, 2);
+    let delivery = now.add_days(365);
+    let notice = now.add_days(300);
+    let basket = holdout_basket(now, 100., &[delivery], true);
+    let model = DatedGsrModel::new(
+        now,
+        DC,
+        vec![now.add_days(730)],
+        vec![0.015, 0.02],
+        vec![0.1, 0.13],
+        5.,
+    )
+    .unwrap();
+    let curve = FlatForwardCurve::new(now, 0.035);
+    let at = |horizon| {
+        PreparedTreasuryDeliveryWindow::with_numeraire_time(
+            &basket,
+            &model,
+            &curve,
+            &DC,
+            &[TreasuryDeliveryOpportunity::same_day(notice, delivery)],
+            horizon,
+        )
+    };
+    let v = at(1.).unwrap().value(100., opt(1e-8)).unwrap();
+    let other = at(5.).unwrap().value(100., opt(1e-8)).unwrap();
+    contains(
+        v.seller_npv,
+        other.seller_npv,
+        v.npv_error_bound + other.npv_error_bound,
+        1e-13,
+    );
+    assert!(matches!(
+        at(1_f64.next_down()),
+        Err(TreasuryQualityError::InvalidDates)
+    ));
+}
+
+#[test]
+fn one_day_deviation_can_be_smaller_than_the_minimum_volatility() {
+    let sigma = f64::from_bits(1);
+    let model = DatedGsrModel::new(
+        on(0),
+        DC,
+        vec![on(1), on(366)],
+        vec![sigma, 0., 0.],
+        vec![0., -700., -47.],
+        366. / 365.,
+    )
+    .unwrap();
+    let contract = DatedTreasuryFuture::new(
+        on(0),
+        100.,
+        vec![zero_issue(1, 731, 366), zero_issue(2, 367, 366)],
+    )
+    .unwrap();
+    let window = PreparedTreasuryDeliveryWindow::new(
+        &contract,
+        &model,
+        &FlatForwardCurve::new(on(0), 0.),
+        &DC,
+        &[TreasuryDeliveryOpportunity::same_day(on(1), on(366))],
+    )
+    .unwrap();
+    let v = window.value(100., opt(1e-8)).unwrap();
+    // Two equal forwards. The variance of their log ratio is the
+    // squared difference between their loadings at issue election.
+    let width = sigma * 700f64.exp() * (47f64.exp() - (47. / 365f64).exp()) / (47. * 365f64.sqrt());
+    let expected = 100. * ql_math::erf(width / (8f64.sqrt()));
+    contains(v.seller_npv_100, expected, v.npv_100_error_bound, 1e-13);
 }

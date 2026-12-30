@@ -12,6 +12,38 @@ pub enum SwapType {
     Payer,
     Receiver,
 }
+impl SwapType {
+    fn signed_npv<T: Real>(self, (first, a): (T, T), (second, b): (T, T)) -> T {
+        let net =
+            crate::dated_swap_helper::net_coupon_cash((second, b, T::one()), (first, a, T::one()));
+        match self {
+            Self::Payer => net,
+            Self::Receiver => -net,
+        }
+    }
+}
+
+// A uniform quote can disappear against a much larger index rate even
+// when it accounts for the entire net payment.
+fn projected_components<T: Real>(
+    leg: &ResolvedCouponLeg,
+    discount: &impl YieldTermStructure<T>,
+    forward: &impl YieldTermStructure<T>,
+    cutoff: Option<Date>,
+) -> (T, T) {
+    let (mut base, mut margin) = (T::zero(), T::zero());
+    leg.projected_coupons(discount, forward, cutoff, |scale, rate, spread, df| {
+        if spread == 0. {
+            base += scale * rate * df;
+        } else if (scale.val() * rate.val().abs().max(spread.abs()) * df.val()).is_finite() {
+            base += scale * rate * df;
+            margin += scale * spread * df;
+        } else {
+            base += scale * (rate + spread) * df;
+        }
+    });
+    (base, margin)
+}
 #[derive(Debug, Clone, PartialEq)]
 pub struct VanillaSwapSpec {
     pub effective_date: Date,
@@ -32,17 +64,45 @@ pub struct ResolvedVanillaSwap {
     pub floating_leg: ResolvedCouponLeg,
     pub swap_type: SwapType,
 }
+pub(crate) enum ProjectionLeg {
+    Fixed(Period),
+    Floating(Period),
+}
+impl ProjectionLeg {
+    pub(crate) fn references(
+        self,
+        s: &ql_time::Schedule,
+        dc: &DayCounter,
+    ) -> Result<Option<Vec<(Date, Date)>>, TimeError> {
+        if !matches!(
+            dc,
+            DayCounter::ActActIcma { .. }
+                | DayCounter::ActActIsma
+                | DayCounter::Act365FixedCanadian
+        ) || !s.is_regular().contains(&false)
+        {
+            return Ok(None);
+        }
+        let refs = match self {
+            Self::Fixed(tenor) => s.coupon_reference_periods(tenor)?,
+            Self::Floating(tenor) => s.floating_coupon_reference_periods(tenor, s.convention)?,
+        };
+        Ok(Some(refs))
+    }
+}
 fn leg_from_schedule(
     s: &ql_time::Schedule,
     ref_date: Date,
     notional: f64,
     rate: f64,
     dc: DayCounter,
-) -> ResolvedCouponLeg {
+    leg: ProjectionLeg,
+) -> Result<ResolvedCouponLeg, TimeError> {
     let mut l = ResolvedCouponLeg::default();
     if s.dates.len() < 2 {
-        return l;
+        return Ok(l);
     }
+    let refs = leg.references(s, &dc)?;
     let n = s.dates.len() - 1;
     l.payment_dates = Vec::with_capacity(n);
     l.accrual_start_dates = Vec::with_capacity(n);
@@ -55,12 +115,16 @@ fn leg_from_schedule(
     l.payment_times = Vec::with_capacity(n);
     l.accrual_start_times = Vec::with_capacity(n);
     l.accrual_end_times = Vec::with_capacity(n);
-    let mut prev_t = dc.year_fraction(ref_date, s.dates[0], None, None);
+    let mut prev_t = ql_curves::curve_time(&dc, ref_date, s.dates[0]);
     for i in 1..s.dates.len() {
         let a = s.dates[i - 1];
         let b = s.dates[i];
-        let tau = dc.year_fraction(a, b, Some(a), Some(b));
-        let payment_time = dc.year_fraction(ref_date, b, None, None);
+        let (start, end) = refs.as_ref().map_or((a, b), |r| r[i - 1]);
+        let tau = dc.try_year_fraction(a, b, Some(start), Some(end))?;
+        let payment_time = ql_curves::curve_time(&dc, ref_date, b);
+        if !prev_t.is_finite() || !payment_time.is_finite() {
+            return Err(TimeError::InvalidDayCount("undefined projection time"));
+        }
         l.payment_dates.push(b);
         l.accrual_start_dates.push(a);
         l.accrual_end_dates.push(b);
@@ -75,7 +139,7 @@ fn leg_from_schedule(
         prev_t = payment_time;
     }
     l.day_counter = Some(dc);
-    l
+    Ok(l)
 }
 
 fn forward_schedule(
@@ -135,7 +199,7 @@ impl VanillaSwapSpec {
         self.try_resolve(reference_date).expect("valid schedule")
     }
 
-    /// Resolve a projection-only swap, returning any schedule construction error.
+    /// Resolve a projection-only swap, returning schedule and day-count errors.
     pub fn try_resolve(self, reference_date: Date) -> Result<ResolvedVanillaSwap, TimeError> {
         let fs = self.schedule(self.fixed_tenor).try_build()?;
         let fl = (self.float_tenor != self.fixed_tenor)
@@ -148,14 +212,16 @@ impl VanillaSwapSpec {
                 self.notional,
                 self.fixed_rate_or_coupon,
                 self.fixed_dc,
-            ),
+                ProjectionLeg::Fixed(self.fixed_tenor),
+            )?,
             floating_leg: leg_from_schedule(
                 fl.as_ref().unwrap_or(&fs),
                 reference_date,
                 self.notional,
                 0.0,
                 self.float_dc,
-            ),
+                ProjectionLeg::Floating(self.float_tenor),
+            )?,
             swap_type: self.swap_type,
         })
     }
@@ -168,14 +234,8 @@ impl ResolvedVanillaSwap {
     ) -> T {
         let cutoff = Some(discount.reference_date());
         let x = self.fixed_leg.fixed_pv(discount, cutoff);
-        let y = self
-            .floating_leg
-            .floating_pv(discount, forward, cutoff, true);
-        if matches!(self.swap_type, SwapType::Payer) {
-            y - x
-        } else {
-            x - y
-        }
+        let y = projected_components(&self.floating_leg, discount, forward, cutoff);
+        self.swap_type.signed_npv((x, T::zero()), y)
     }
     pub fn annuity<T: Real>(&self, discount: &impl YieldTermStructure<T>) -> T {
         Self::leg_annuity(&self.fixed_leg, discount)
@@ -266,6 +326,7 @@ pub struct BasisSwapSpec {
     pub calendar: Arc<BitsetCalendar>,
     pub bdc: BusinessDayConvention,
     pub day_counter: DayCounter,
+    /// A payer pays the first leg including its spread and receives the second.
     pub swap_type: SwapType,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -276,42 +337,34 @@ pub struct ResolvedBasisSwap {
 }
 impl BasisSwapSpec {
     pub fn resolve(&self, reference_date: Date) -> ResolvedBasisSwap {
-        let s1 = forward_schedule(
-            self.effective_date,
-            self.termination_date,
-            self.tenor1,
-            self.calendar.clone(),
-            self.bdc,
-        )
-        .build();
-        let s2 = forward_schedule(
-            self.effective_date,
-            self.termination_date,
-            self.tenor2,
-            self.calendar.clone(),
-            self.bdc,
-        )
-        .build();
+        let leg = |tenor, spread| {
+            let schedule = forward_schedule(
+                self.effective_date,
+                self.termination_date,
+                tenor,
+                self.calendar.clone(),
+                self.bdc,
+            )
+            .build();
+            leg_from_schedule(
+                &schedule,
+                reference_date,
+                self.notional,
+                spread,
+                self.day_counter.clone(),
+                ProjectionLeg::Floating(tenor),
+            )
+            .expect("valid schedule")
+        };
         ResolvedBasisSwap {
-            leg1: leg_from_schedule(
-                &s1,
-                reference_date,
-                self.notional,
-                self.spread,
-                self.day_counter.clone(),
-            ),
-            leg2: leg_from_schedule(
-                &s2,
-                reference_date,
-                self.notional,
-                0.0,
-                self.day_counter.clone(),
-            ),
+            leg1: leg(self.tenor1, self.spread),
+            leg2: leg(self.tenor2, 0.),
             swap_type: self.swap_type,
         }
     }
 }
 impl ResolvedBasisSwap {
+    /// Payer value equals the second leg less the first leg, including its spread.
     pub fn npv<T: Real>(
         &self,
         discount: &impl YieldTermStructure<T>,
@@ -319,12 +372,8 @@ impl ResolvedBasisSwap {
         fwd2: &impl YieldTermStructure<T>,
     ) -> T {
         let cutoff = Some(discount.reference_date());
-        let a = self.leg1.floating_pv(discount, fwd1, cutoff, true);
-        let b = self.leg2.floating_pv(discount, fwd2, cutoff, true);
-        if matches!(self.swap_type, SwapType::Payer) {
-            a - b
-        } else {
-            b - a
-        }
+        let a = projected_components(&self.leg1, discount, fwd1, cutoff);
+        let b = projected_components(&self.leg2, discount, fwd2, cutoff);
+        self.swap_type.signed_npv(a, b)
     }
 }

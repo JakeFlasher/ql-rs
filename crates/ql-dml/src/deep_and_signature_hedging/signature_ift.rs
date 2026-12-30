@@ -2,14 +2,13 @@
 //! differentiation for path-signature optimal hedging.
 
 use super::{
-    ConvexSignatureProblem, DeepHedgingError, FrictionConfig, GbmMarketSpec, HedgingPayoff,
-    IndifferenceBaselineMode, MIN_SMOOTHING_WIDTH, OceRiskMeasure, ProportionalCostBasis,
-    SignatureFeatureLayout, SignatureHedgingBasis, SignatureHedgingConfig, SignaturePolicyMode,
-    antithetic_index, block_off_len, build_signature_layout, compute_path_features,
-    div_ieee_primal, div_ieee_primal_f64, invalid, sigmoid_and_tail_real,
+    ConvexSignatureProblem, CvarAxis, DeepHedgingError, FrictionConfig, GbmMarketSpec,
+    HedgingPayoff, IndifferenceBaselineMode, MIN_SMOOTHING_WIDTH, OceRiskMeasure,
+    ProportionalCostBasis, SignatureFeatureLayout, SignatureHedgingBasis, SignatureHedgingConfig,
+    SignaturePolicyMode, antithetic_index, asian_average, block_off_len, build_signature_layout,
+    compute_path_features, discounted_gain, entropic_risk, invalid, quadratic_risk,
     simulate_gbm_hedging_paths, smooth_abs_deriv_real, smooth_abs_real, smooth_cvar_eta_ulp_floor,
-    smooth_cvar_loss_scale, smooth_pos_real, softplus_real, softplus_val_d1_d2,
-    solve_convex_signature_problem,
+    smooth_cvar_loss_scale, smooth_pos_real, solve_convex_signature_problem,
 };
 use nalgebra::DMatrix;
 use ql_ad::{Dual, Real, TapeScope};
@@ -101,6 +100,17 @@ pub struct SignatureHedgingIftReport<T: Real = f64> {
     pub iterations: usize,
 }
 
+struct IftSystem {
+    point: Vec<f64>,
+    inverse: DMatrix<f64>,
+    condition: f64,
+    axis: CvarAxis,
+    scale: f64,
+    loss_scale: f64,
+    grad_inf_norm: f64,
+    iterations: usize,
+}
+
 struct RealIftContext<T: Real> {
     n_paths: usize,
     n_steps: usize,
@@ -108,6 +118,8 @@ struct RealIftContext<T: Real> {
     theta_dim: usize,
     policy_mode: SignaturePolicyMode,
     risk_kind: IftRiskKind,
+    cvar_axis: CvarAxis,
+    cvar_w_scale: f64,
     risk_aversion: T,
     ridge_lambda: f64,
     smoothing_eps: f64,
@@ -210,25 +222,12 @@ impl<T: Real> RealIftContext<T> {
         let theta = &z[..p_dim];
         let (losses, g_paths) = self.eval_losses_and_grads(theta, true);
 
-        let inv_n = 1.0 / (self.n_paths as f64);
         let mut grad = vec![T::zero(); tot_dim];
         let (risk_val, shift_w) = match self.risk_kind {
             IftRiskKind::Entropic => {
-                let g = self.risk_aversion;
-                let m_shift = losses
-                    .iter()
-                    .map(|l| g.val() * l.val())
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let mut exps = Vec::with_capacity(self.n_paths);
-                let mut sum_e = T::zero();
-                for &lp in &losses {
-                    let e = (g * lp - m_shift).exp();
-                    exps.push(e);
-                    sum_e += e;
-                }
-                let rho = div_ieee_primal(T::from_f64(m_shift) + (sum_e * inv_n).ln(), g);
+                let (rho, exps, sum_e) = entropic_risk(&losses, self.risk_aversion)?;
                 for (p, &ep) in exps.iter().enumerate() {
-                    let pi_p = div_ieee_primal(ep, sum_e);
+                    let pi_p = ep / sum_e;
                     for j in 0..p_dim {
                         grad[j] += pi_p * g_paths[p][j];
                     }
@@ -239,48 +238,25 @@ impl<T: Real> RealIftContext<T> {
                 alpha,
                 smoothing_eta: eta,
             } => {
-                let w = z[p_dim];
-                let inv_tail = 1.0 / (1.0 - alpha);
-                let mut sum_v = T::zero();
-                let mut n_pos = 0usize;
-                let (mut pos_comp_sum, mut neg_sig_sum) = (T::zero(), T::zero());
-                for (p, &lp) in losses.iter().enumerate() {
-                    let u = lp - w;
-                    sum_v += softplus_real(u, eta) * inv_tail;
-                    let (sig, tail, is_nonneg) = sigmoid_and_tail_real(div_ieee_primal_f64(u, eta));
-                    if is_nonneg {
-                        n_pos += 1;
-                        pos_comp_sum += tail;
-                    } else {
-                        neg_sig_sum += tail;
-                    }
-                    let a_p = sig * (inv_n * inv_tail);
+                let offset = z[p_dim] * self.cvar_w_scale;
+                let (excess, _, w, weights, d_w) =
+                    self.cvar_axis.evaluate(&losses, offset, alpha, eta);
+                for (gp, a) in g_paths.iter().zip(weights) {
                     for j in 0..p_dim {
-                        grad[j] += a_p * g_paths[p][j];
+                        grad[j] += a * gp[j];
                     }
                 }
-                let count_diff = (self.n_paths as f64) * (1.0 - alpha) - (n_pos as f64);
-                grad[p_dim] =
-                    (T::from_f64(count_diff) + (pos_comp_sum - neg_sig_sum)) * (inv_n * inv_tail);
-                (w + sum_v * inv_n, w)
+                grad[p_dim] = d_w * self.cvar_w_scale;
+                (excess, w)
             }
             IftRiskKind::QuadraticMse => {
-                let lam = self.risk_aversion;
-                let mut sum_l = T::zero();
-                for &lp in &losses {
-                    sum_l += lp;
-                }
-                let mean_l = sum_l * inv_n;
-                let mut var_acc = T::zero();
-                for (p, &lp) in losses.iter().enumerate() {
-                    let diff = lp - mean_l;
-                    var_acc += diff * diff;
-                    let a_p = (T::one() + lam * diff) * inv_n;
+                let (rho, mean, weights) = quadratic_risk(&losses, self.risk_aversion);
+                for (p, &a_p) in weights.iter().enumerate() {
                     for j in 0..p_dim {
                         grad[j] += a_p * g_paths[p][j];
                     }
                 }
-                (mean_l + lam * var_acc * (0.5 * inv_n), mean_l)
+                (rho, mean)
             }
         };
         for j in 0..p_dim {
@@ -311,7 +287,13 @@ fn svd_guarded_inverse(
         )));
     }
     let scaled = hess / scale;
-    let svd = scaled.clone().svd(true, true);
+    let max_iters = n.saturating_mul(64);
+    let svd = scaled
+        .clone()
+        .try_svd(true, true, 5.0 * f64::EPSILON, max_iters)
+        .ok_or_else(|| {
+            DeepHedgingError::SingularIftHessian(format!("{label}: SVD did not converge"))
+        })?;
     let s_max_s = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
     let s_min_s = svd
         .singular_values
@@ -328,7 +310,13 @@ fn svd_guarded_inverse(
         )));
     }
     let min_eig_s = scaled
-        .symmetric_eigenvalues()
+        .try_symmetric_eigen(f64::EPSILON, max_iters)
+        .ok_or_else(|| {
+            DeepHedgingError::SingularIftHessian(format!(
+                "{label}: symmetric eigensolver did not converge"
+            ))
+        })?
+        .eigenvalues
         .iter()
         .copied()
         .fold(f64::INFINITY, f64::min);
@@ -441,19 +429,20 @@ fn validate_smooth_cvar_second_order_ulp_bias(
         )));
     }
     let (losses, _) = ctx_d1.eval_losses_and_grads(&z_d1[..p_dim], false);
-    let w_d1 = z_d1[p_dim];
-    let scale = 1.0 / ((ctx_d1.n_paths as f64) * (1.0 - alpha));
+    let dw_d1 = z_d1[p_dim] * ctx_d1.cvar_w_scale;
+    let c0 = ctx_d1.cvar_axis.origin;
+    let inv_n = 1.0 / (ctx_d1.n_paths as f64);
     let mut sum_b = 0.0_f64;
     let mut sum_b_u1_sq = 0.0_f64;
-    let mut active_u_scale = w_d1.val.abs();
+    let mut active_u_scale = c0.abs().max(dw_d1.val.abs());
     for lp in losses {
-        let u_p = lp - w_d1;
-        let b_p = scale * softplus_val_d1_d2(u_p.val, eta).2;
-        if b_p > 0.0 {
+        let u_p = lp - Dual::from_f64(c0) - dw_d1;
+        let tb_p = ctx_d1.cvar_axis.curvature(u_p.val / eta, alpha, inv_n);
+        if tb_p > 0.0 {
             let u1_p = u_p.d[0];
             active_u_scale = active_u_scale.max(lp.val.abs());
-            sum_b += b_p;
-            sum_b_u1_sq += (b_p * u1_p) * u1_p;
+            sum_b += tb_p;
+            sum_b_u1_sq += (tb_p * u1_p) * u1_p;
         }
     }
     let v1 = sum_b_u1_sq / sum_b;
@@ -480,6 +469,8 @@ fn build_real_ift_context<T: Real, U: Real>(
     layout: &SignatureFeatureLayout,
     norm_times: &[f64],
     theta_dim: usize,
+    cvar_axis: CvarAxis,
+    cvar_w_scale: f64,
 ) -> Result<RealIftContext<U>, DeepHedgingError> {
     let [
         spot,
@@ -495,7 +486,7 @@ fn build_real_ift_context<T: Real, U: Real>(
     let m = spec.n_steps;
     let has_quadratic =
         quadratic_impact.val() > 0.0 || quadratic_impact.has_nonzero_derivative_lanes();
-    let dt = div_ieee_primal_f64(maturity, m as f64);
+    let dt = maturity / m as f64;
     let times_u: Vec<U> = (0..=m)
         .map(|k| {
             if k == 0 {
@@ -538,15 +529,20 @@ fn build_real_ift_context<T: Real, U: Real>(
             s_curr *= step_mult;
             s_path.push(s_curr);
             if k + 1 < m {
-                augmented.push([
-                    U::from_f64(norm_times[k + 1]),
-                    div_ieee_primal(s_curr - spot, spot),
-                ]);
+                augmented.push([U::from_f64(norm_times[k + 1]), (s_curr - spot) / spot]);
             }
         }
         ds_all.push(
             (0..m)
-                .map(|k| dfs[k + 1] * div_growth[k] * s_path[k + 1] - dfs[k] * s_path[k])
+                .map(|k| {
+                    discounted_gain(
+                        s_path[k],
+                        s_path[k + 1],
+                        dfs[k],
+                        dfs[k + 1] * div_growth[k],
+                        (dividend - rate) * (times_u[k + 1] - times_u[k]),
+                    )
+                })
                 .collect(),
         );
         prop_all.push(
@@ -564,24 +560,13 @@ fn build_real_ift_context<T: Real, U: Real>(
             IftPayoffKind::EuropeanPut => {
                 smooth_pos_real(strike - s_path[m], spec.payoff_smoothing_eps)
             }
-            IftPayoffKind::AsianCall => {
-                let mut acc = U::zero();
-                for &sk in &s_path {
-                    acc += sk;
-                }
-                smooth_pos_real(
-                    div_ieee_primal_f64(acc, (m + 1) as f64) - strike,
-                    spec.payoff_smoothing_eps,
-                )
-            }
+            IftPayoffKind::AsianCall => smooth_pos_real(
+                asian_average(s_path.iter().copied()) - strike,
+                spec.payoff_smoothing_eps,
+            ),
         };
         disc_z_u.push(dfs[m] * raw_z);
-        feat_all.push(compute_path_features(
-            layout,
-            &augmented,
-            spec.recurrent_inertia,
-            spec.policy_mode,
-        )?);
+        feat_all.push(compute_path_features(layout, &augmented)?);
     }
 
     Ok(RealIftContext {
@@ -591,6 +576,8 @@ fn build_real_ift_context<T: Real, U: Real>(
         theta_dim,
         policy_mode: spec.policy_mode,
         risk_kind: spec.risk_kind,
+        cvar_axis,
+        cvar_w_scale,
         risk_aversion,
         ridge_lambda: spec.ridge_lambda,
         smoothing_eps: spec.smoothing_eps,
@@ -613,7 +600,9 @@ fn lift_optimal_solution_ift<T: Real>(
     let dim = z_star.len();
     let mut z_t: Vec<T> = z_star.iter().copied().map(T::from_f64).collect();
     if any_deriv {
-        let passes = if T::needs_second_order() { 3 } else { 1 };
+        // Each pass with a frozen inverse recovers one derivative order.
+        // Keep the existing refinement pass for Hessians.
+        let passes = T::derivative_order().max(if T::needs_second_order() { 3 } else { 1 });
         for _ in 0..passes {
             let (_, _, r) = ctx.eval_risk_and_kkt_residual(&z_t)?;
             if r.iter().any(|x| !x.all_lanes_finite()) {
@@ -762,109 +751,81 @@ fn try_solve_signature_hedging_ift_inner<T: Real>(
     }
 
     let layout = build_signature_layout(&batch, &config)?;
-    let prob = ConvexSignatureProblem::new(&batch, &payoffs_f, &layout, &config)?;
+    let mut prob = ConvexSignatureProblem::new(&batch, &payoffs_f, &layout, &config)?;
     let any_deriv = inputs.iter().any(|x| x.has_nonzero_derivative_lanes());
     let need_second = any_deriv && T::needs_second_order();
 
-    if let IftRiskKind::SmoothCvar { smoothing_eta, .. } = spec.risk_kind {
-        let loss_scale = smooth_cvar_loss_scale(&prob);
+    let solve = |problem: &ConvexSignatureProblem<'_>, label: &str| {
+        let loss_scale = smooth_cvar_loss_scale(problem);
         let eta_ulp = smooth_cvar_eta_ulp_floor(loss_scale);
-        if smoothing_eta < eta_ulp {
+        if let IftRiskKind::SmoothCvar { smoothing_eta, .. } = spec.risk_kind
+            && smoothing_eta < eta_ulp
+        {
             return Err(DeepHedgingError::SingularIftHessian(format!(
-                "hedged: SmoothCvar smoothing_eta={smoothing_eta:.3e} below binary64 ULP floor {eta_ulp:.3e}"
+                "{label}: SmoothCvar smoothing_eta={smoothing_eta:.3e} below binary64 ULP floor {eta_ulp:.3e}"
             )));
         }
-    }
-
-    let sol = solve_convex_signature_problem(&prob, true)?;
-    if !sol.converged {
-        return Err(DeepHedgingError::OptimizationFailed(format!(
-            "primal signature IFT Newton did not converge (grad_inf={:.3e})",
-            sol.grad_inf_norm
-        )));
-    }
-    let hess = sol
-        .hessian
-        .as_ref()
-        .ok_or_else(|| DeepHedgingError::SingularIftHessian("missing Hessian".into()))?;
-    if prob.has_cvar_w() {
-        let h_ww = hess[(prob.theta_dim, prob.theta_dim)];
-        if !h_ww.is_finite() || h_ww <= 0.0 {
-            return Err(DeepHedgingError::SingularIftHessian(
-                "hedged: SmoothCvar H_ww underflowed to zero".into(),
-            ));
+        let mut sol = solve_convex_signature_problem(problem, true)?;
+        if !sol.converged {
+            return Err(DeepHedgingError::OptimizationFailed(format!(
+                "{label}: signature IFT Newton did not converge (grad_inf={:.3e})",
+                sol.grad_inf_norm
+            )));
         }
-    }
-    let (h_inv, cond_num) = svd_guarded_inverse(hess, spec.svd_rel_tol, "hedged")?;
-    if let IftRiskKind::SmoothCvar { smoothing_eta, .. } = spec.risk_kind {
-        let loss_scale = smooth_cvar_loss_scale(&prob);
-        validate_smooth_cvar_ift_stability(
+        let dim = problem.theta_dim;
+        let (axis, scale, hess) = if let IftRiskKind::SmoothCvar {
+            alpha,
             smoothing_eta,
+        } = spec.risk_kind
+        {
+            let (axis, scale, offset, hess) = problem.build_centered_smooth_cvar_ift_system(
+                &sol.z_star[..dim],
+                alpha,
+                smoothing_eta,
+            )?;
+            sol.z_star[dim] = offset;
+            (axis, scale, hess)
+        } else {
+            let hess = sol.hessian.take().ok_or_else(|| {
+                DeepHedgingError::SingularIftHessian(format!("{label}: missing Hessian"))
+            })?;
+            (CvarAxis::default(), 1., hess)
+        };
+        let (inverse, condition) = svd_guarded_inverse(&hess, spec.svd_rel_tol, label)?;
+        if let IftRiskKind::SmoothCvar { smoothing_eta, .. } = spec.risk_kind {
+            validate_smooth_cvar_ift_stability(
+                smoothing_eta,
+                loss_scale,
+                sol.grad_inf_norm,
+                &hess,
+                condition,
+                dim,
+                need_second,
+                label,
+            )?;
+        }
+        Ok(IftSystem {
+            point: sol.z_star,
+            inverse,
+            condition,
+            axis,
+            scale,
             loss_scale,
-            sol.grad_inf_norm,
-            hess,
-            cond_num,
-            prob.theta_dim,
-            need_second,
-            "hedged",
-        )?;
-    }
-
+            grad_inf_norm: sol.grad_inf_norm,
+            iterations: sol.iterations,
+        })
+    };
+    let sol = solve(&prob, "hedged")?;
     let base_solve = match spec.baseline_mode {
         IndifferenceBaselineMode::ZeroHedge => None,
         IndifferenceBaselineMode::OptimalTrading => {
-            let zeros = vec![0.0_f64; spec.n_paths];
-            let b_prob = ConvexSignatureProblem::new(&batch, &zeros, &layout, &config)?;
-            if let IftRiskKind::SmoothCvar { smoothing_eta, .. } = spec.risk_kind {
-                let b_loss_scale = smooth_cvar_loss_scale(&b_prob);
-                let b_eta_ulp = smooth_cvar_eta_ulp_floor(b_loss_scale);
-                if smoothing_eta < b_eta_ulp {
-                    return Err(DeepHedgingError::SingularIftHessian(format!(
-                        "baseline: SmoothCvar smoothing_eta={smoothing_eta:.3e} below binary64 ULP floor {b_eta_ulp:.3e}"
-                    )));
-                }
-            }
-            let b_sol = solve_convex_signature_problem(&b_prob, true)?;
-            if !b_sol.converged {
-                return Err(DeepHedgingError::OptimizationFailed(
-                    "baseline signature IFT Newton did not converge".into(),
-                ));
-            }
-            let b_hess = b_sol.hessian.as_ref().ok_or_else(|| {
-                DeepHedgingError::SingularIftHessian("missing baseline Hessian".into())
-            })?;
-            if b_prob.has_cvar_w() {
-                let bh_ww = b_hess[(b_prob.theta_dim, b_prob.theta_dim)];
-                if !bh_ww.is_finite() || bh_ww <= 0.0 {
-                    return Err(DeepHedgingError::SingularIftHessian(
-                        "baseline: SmoothCvar H_ww underflowed to zero".into(),
-                    ));
-                }
-            }
-            let (bh_inv, b_cond) = svd_guarded_inverse(b_hess, spec.svd_rel_tol, "baseline")?;
-            let b_loss_scale = if let IftRiskKind::SmoothCvar { smoothing_eta, .. } = spec.risk_kind
-            {
-                let ls = smooth_cvar_loss_scale(&b_prob);
-                validate_smooth_cvar_ift_stability(
-                    smoothing_eta,
-                    ls,
-                    b_sol.grad_inf_norm,
-                    b_hess,
-                    b_cond,
-                    b_prob.theta_dim,
-                    need_second,
-                    "baseline",
-                )?;
-                ls
-            } else {
-                0.0
-            };
-            Some((b_sol, bh_inv, b_loss_scale))
+            prob.disc_payoffs.fill(0.);
+            Some(solve(&prob, "baseline")?)
         }
     };
 
     let t0 = batch.times[0];
-    let span = (batch.times[spec.n_steps] - t0).max(1e-12);
+    let span = batch.times[spec.n_steps] - t0;
     let norm_times: Vec<f64> = batch.times.iter().map(|&t| (t - t0) / span).collect();
 
     if need_second
@@ -873,7 +834,6 @@ fn try_solve_signature_hedging_ift_inner<T: Real>(
             smoothing_eta,
         } = spec.risk_kind
     {
-        let hedged_loss_scale = smooth_cvar_loss_scale(&prob);
         for (k, &inp) in inputs.iter().enumerate() {
             if !inp.has_nonzero_derivative_lanes() {
                 continue;
@@ -885,30 +845,39 @@ fn try_solve_signature_hedging_ift_inner<T: Real>(
                     Dual::from_f64(inputs[j].val())
                 }
             });
-            let ctx_d1 =
-                build_real_ift_context(spec, inputs_d1, &layout, &norm_times, prob.theta_dim)?;
+            let ctx_d1 = build_real_ift_context(
+                spec,
+                inputs_d1,
+                &layout,
+                &norm_times,
+                prob.theta_dim,
+                sol.axis,
+                sol.scale,
+            )?;
             validate_smooth_cvar_second_order_ulp_bias(
-                &sol.z_star,
-                &h_inv,
+                &sol.point,
+                &sol.inverse,
                 &ctx_d1,
                 alpha,
                 smoothing_eta,
-                hedged_loss_scale,
+                sol.loss_scale,
                 inp.val(),
                 "hedged",
             )?;
-            if let Some((b_sol, bh_inv, b_loss_scale)) = &base_solve {
+            if let Some(base) = &base_solve {
                 let b_ctx_d1 = RealIftContext {
                     disc_payoffs: vec![Dual::zero(); spec.n_paths],
+                    cvar_axis: base.axis,
+                    cvar_w_scale: base.scale,
                     ..ctx_d1
                 };
                 validate_smooth_cvar_second_order_ulp_bias(
-                    &b_sol.z_star,
-                    bh_inv,
+                    &base.point,
+                    &base.inverse,
                     &b_ctx_d1,
                     alpha,
                     smoothing_eta,
-                    *b_loss_scale,
+                    base.loss_scale,
                     inp.val(),
                     "baseline",
                 )?;
@@ -916,24 +885,46 @@ fn try_solve_signature_hedging_ift_inner<T: Real>(
         }
     }
 
-    let ctx = build_real_ift_context(spec, inputs, &layout, &norm_times, prob.theta_dim)?;
-    let (z_t, hedged_risk, oce_shift_w) =
-        lift_optimal_solution_ift(&sol.z_star, &h_inv, &ctx, any_deriv)?;
+    let ctx = build_real_ift_context(
+        spec,
+        inputs,
+        &layout,
+        &norm_times,
+        prob.theta_dim,
+        sol.axis,
+        sol.scale,
+    )?;
+    let (z_t, hedged_excess, oce_shift_w) =
+        lift_optimal_solution_ift(&sol.point, &sol.inverse, &ctx, any_deriv)?;
 
-    let (baseline_risk, baseline_kkt_grad_inf_norm) = if let Some((b_sol, bh_inv, _)) = base_solve {
+    let (baseline_excess, baseline_kkt_grad_inf_norm) = if let Some(base) = base_solve {
         let b_ctx = RealIftContext {
             disc_payoffs: vec![T::zero(); spec.n_paths],
+            cvar_axis: base.axis,
+            cvar_w_scale: base.scale,
             ..ctx
         };
-        let (_, b_risk, _) = lift_optimal_solution_ift(&b_sol.z_star, &bh_inv, &b_ctx, any_deriv)?;
-        (b_risk, b_sol.grad_inf_norm)
+        let (_, b_excess, _) =
+            lift_optimal_solution_ift(&base.point, &base.inverse, &b_ctx, any_deriv)?;
+        (b_excess, base.grad_inf_norm)
     } else {
-        (T::from_f64(config.risk_measure.zero_wealth_risk()), 0.0)
+        (T::zero(), 0.0)
     };
 
     let optimal_weights = z_t[..prob.theta_dim].to_vec();
     let initial_hedge = optimal_weights[0]; // Phi_0 = (1, 0, ..., 0) in both TimeIndexed and SharedWeights
-    let indifference_price = hedged_risk - baseline_risk;
+    let indifference_price = hedged_excess - baseline_excess;
+    let rho_0 = config.risk_measure.zero_wealth_risk();
+    let hedged_risk = if rho_0 != 0.0 {
+        hedged_excess + T::from_f64(rho_0)
+    } else {
+        hedged_excess
+    };
+    let baseline_risk = if rho_0 != 0.0 {
+        baseline_excess + T::from_f64(rho_0)
+    } else {
+        baseline_excess
+    };
     if !indifference_price.all_lanes_finite()
         || !hedged_risk.all_lanes_finite()
         || !baseline_risk.all_lanes_finite()
@@ -953,7 +944,7 @@ fn try_solve_signature_hedging_ift_inner<T: Real>(
         optimal_weights,
         kkt_grad_inf_norm: sol.grad_inf_norm,
         baseline_kkt_grad_inf_norm,
-        hessian_condition_number: cond_num,
+        hessian_condition_number: sol.condition,
         iterations: sol.iterations,
     })
 }

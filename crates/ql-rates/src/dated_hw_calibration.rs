@@ -9,7 +9,7 @@ use ql_models::{HullWhite1F, HwBondCashflow, HwBondOptionError};
 use ql_time::{
     BusinessDayConvention, Date, DateGenerationRule, DayCounter, Period, ScheduleBuilder, TimeError,
 };
-use ql_vol::{OptionletError, OptionletModel, implied_black_vol, implied_normal_vol};
+use ql_vol::{OptionletError, OptionletModel, implied_black_with_difference, implied_normal_vol};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -67,6 +67,8 @@ pub enum HwFitError {
 }
 #[derive(Clone, Debug)]
 pub struct HwCalibrationHelper {
+    pub(crate) reference_date: Date,
+    pub(crate) model_clock: DayCounter,
     expiry: Date,
     start: Date,
     end: Date,
@@ -83,6 +85,58 @@ pub struct HwCalibrationHelper {
     vol: f64,
     market: f64,
 }
+// The single- and multi-curve helpers share the same spot convention.
+pub(crate) fn resolve_helper_swap<
+    E: From<TimeError> + From<ql_curves::RateIndexError> + From<DatedIborError>,
+>(
+    c: &HwHelperConvention,
+    q: HwHelperQuote,
+    origin: Date,
+    side: SwapType,
+    bad_dates: E,
+) -> Result<(Date, Date, Date, DatedIborSwap), E> {
+    let cal = c.index.fixing_calendar();
+    let bdc = c.index.business_day_convention();
+    let expiry = cal.try_advance(origin, q.expiry, bdc, false)?;
+    let start = c
+        .index
+        .value_date(cal.try_adjust(expiry, BusinessDayConvention::Following)?)?;
+    let end = cal.try_advance(start, q.tenor, bdc, false)?;
+    if expiry <= origin || start < expiry || end <= start {
+        return Err(bad_dates);
+    }
+    let schedule = |tenor| {
+        ScheduleBuilder::new(start, end, tenor, Arc::new(cal.clone()))
+            .rule(DateGenerationRule::Forward)
+            .convention(bdc)
+            .termination_convention(bdc)
+            .end_of_month(false)
+            .try_build()
+    };
+    let pay = SwapPayment {
+        calendar: cal,
+        convention: bdc,
+        lag_business_days: 0,
+    };
+    let swap = DatedIborSwap::from_schedules(
+        &schedule(c.fixed_tenor)?,
+        &schedule(c.index.tenor())?,
+        DatedIborSwapTerms {
+            side,
+            notional: 1.,
+            index: c.index.clone(),
+            fixed_tenor: c.fixed_tenor,
+            float_tenor: c.index.tenor(),
+            fixed_clock: c.fixed_clock.clone(),
+            float_clock: c.float_clock.clone(),
+            fixed_payment: pay,
+            float_payment: pay,
+            coupon_convention: Default::default(),
+        },
+    )?;
+    Ok((expiry, start, end, swap))
+}
+
 impl HwCalibrationHelper {
     /// Spot start uses the index value-date convention. Schedules run forward
     /// without EOM. Market vol expires on ACT/365F; model time uses curve_clock.
@@ -96,45 +150,8 @@ impl HwCalibrationHelper {
             return Err(HwFitError::InvalidTerms);
         }
         let origin = curve.reference_date();
-        let cal = c.index.fixing_calendar();
-        let bdc = c.index.business_day_convention();
-        let expiry = cal.try_advance(origin, q.expiry, bdc, false)?;
-        let start = c
-            .index
-            .value_date(cal.try_adjust(expiry, BusinessDayConvention::Following)?)?;
-        let end = cal.try_advance(start, q.tenor, bdc, false)?;
-        if expiry <= origin || start < expiry || end <= start {
-            return Err(HwFitError::InvalidTerms);
-        }
-        let schedule = |tenor| {
-            ScheduleBuilder::new(start, end, tenor, Arc::new(cal.clone()))
-                .rule(DateGenerationRule::Forward)
-                .convention(bdc)
-                .termination_convention(bdc)
-                .end_of_month(false)
-                .try_build()
-        };
-        let pay = SwapPayment {
-            calendar: cal,
-            convention: bdc,
-            lag_business_days: 0,
-        };
-        let swap = DatedIborSwap::from_schedules(
-            &schedule(c.fixed_tenor)?,
-            &schedule(c.index.tenor())?,
-            DatedIborSwapTerms {
-                side: SwapType::Receiver,
-                notional: 1.,
-                index: c.index.clone(),
-                fixed_tenor: c.fixed_tenor,
-                float_tenor: c.index.tenor(),
-                fixed_clock: c.fixed_clock.clone(),
-                float_clock: c.float_clock.clone(),
-                fixed_payment: pay,
-                float_payment: pay,
-                coupon_convention: Default::default(),
-            },
-        )?;
+        let (expiry, start, end, swap) =
+            resolve_helper_swap(c, q, origin, SwapType::Receiver, HwFitError::InvalidTerms)?;
         let mut cursor = start;
         for f in swap.floating_leg() {
             if f.fixing_value_date() != cursor
@@ -172,7 +189,13 @@ impl HwCalibrationHelper {
                 amount: f.fraction,
             });
         }
-        let forward = (ds - df.at(end)?) / annuity;
+        let de = df.at(end)?;
+        let float_cash = if (ds - de).abs() <= f64::EPSILON.sqrt() * de {
+            ql_curves::forecast_log_growth(start, end, curve, curve_clock)?.exp_m1() * de
+        } else {
+            ds - de
+        };
+        let forward = float_cash / annuity;
         let strike = q.strike.unwrap_or(forward);
         let payer = strike > forward;
         let model_expiry = time(expiry);
@@ -191,11 +214,13 @@ impl HwCalibrationHelper {
         let last = flows.len() - 1;
         for (i, f) in flows.iter_mut().enumerate() {
             f.amount = f.amount.mul_add(strike, if i == last { 1. } else { 0. });
-            if !f.amount.is_finite() || f.amount < 0. {
+            if !f.amount.is_finite() {
                 return Err(HwFitError::NonEquivalentSwap);
             }
         }
         let mut h = Self {
+            reference_date: origin,
+            model_clock: curve_clock.clone(),
             expiry,
             start,
             end,
@@ -266,32 +291,42 @@ impl HwCalibrationHelper {
                 shift: T::from_f64(shift),
             },
         };
-        Ok(model.unit_price(
+        Ok(crate::dated_swaption::swaption_premium(
+            model,
             T::from_f64(self.forward),
             T::from_f64(self.strike),
             self.quote_time,
             vol,
             self.payer,
-        )? * self.annuity)
+            T::from_f64(self.annuity),
+        )?)
     }
     pub fn model_value<T: Real>(&self, m: &HullWhite1F<T>) -> Result<T, HwFitError> {
-        let flows = self
-            .flows
-            .iter()
-            .map(|f| HwBondCashflow {
-                payment_time: f.payment_time,
-                discount: T::from_f64(f.discount),
-                amount: T::from_f64(f.amount),
-            })
-            .collect::<Vec<_>>();
-        Ok(m.forward_coupon_bond_option(
-            self.model_expiry,
-            self.model_start,
-            T::from_f64(self.ds),
-            &flows,
-            T::one(),
-            !self.payer,
-        )?)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if [m.a, m.sigma]
+                .iter()
+                .any(|v| !v.all_lanes_finite() || v.val() < 0.)
+            {
+                return Err(HwBondOptionError::InvalidTerms.into());
+            }
+            let width = m.sigma
+                * crate::dated_hw_swaption::unit_var(m, self.model_expiry).sqrt()
+                * (-m.a * (self.model_start - self.model_expiry)).exp();
+            let terms = self
+                .flows
+                .iter()
+                .map(|cash| ql_vol::gaussian_exposure::GaussianTerm {
+                    pv: T::from_f64(cash.discount * cash.amount),
+                    vol: width * m.b_factor(self.model_start, cash.payment_time),
+                })
+                .collect();
+            Ok(crate::swaption::coupon_swaption(
+                terms,
+                T::from_f64(self.ds),
+                T::from_f64((self.strike - self.forward) * self.annuity),
+                self.payer,
+            )?)
+        })
     }
     fn residual<T: Real>(
         &self,
@@ -320,9 +355,10 @@ impl HwCalibrationHelper {
                         unit,
                         self.payer,
                     ),
-                    OptionletModel::ShiftedLognormal { shift } => implied_black_vol(
+                    OptionletModel::ShiftedLognormal { shift } => implied_black_with_difference(
                         T::from_f64(self.forward + shift),
                         T::from_f64(self.strike + shift),
+                        T::from_f64(self.forward - self.strike),
                         e,
                         unit,
                         self.payer,

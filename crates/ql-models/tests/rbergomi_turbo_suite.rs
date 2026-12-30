@@ -1204,3 +1204,174 @@ fn edge_cases_validation_nonfinite_lanes_and_tape_rollback() {
         t.clear();
     }
 }
+
+#[test]
+fn blp_projection_matches_cell_integrals_and_three_step_compensation() {
+    // BLP Proposition 2.8 gives the L2 projection as the cell mean.
+    let mut impulse = [0.; 33];
+    impulse[0] = 1.;
+    for h in [0.01_f64, 0.1, 0.49] {
+        let u = Dual::<1>::variable(h, 0);
+        let direct = try_volterra_far_field_direct_convolve(u, &impulse).unwrap();
+        let fft = try_volterra_far_field_fft_convolve(u, &impulse).unwrap();
+        for k in 2..impulse.len() {
+            let weight = |h: f64| {
+                let b = h + 0.5;
+                (2. * h).sqrt() * ((k as f64).powf(b) - ((k - 1) as f64).powf(b)) / b
+            };
+            for v in [direct[k], fft[k]] {
+                assert!((v.val - weight(h)).abs() < 2e-14);
+                assert!((v.d[0] - fd_central(weight, h, 1e-6)).abs() < 2e-8);
+            }
+        }
+    }
+
+    // One antithetic pair with rho=0 makes the parallel spot deterministic.
+    // The third variance uses the variance of the projected kernel, not t^(2H).
+    let h = 0.1_f64;
+    let c = (2. * h).sqrt() / (0.5 + h);
+    let s = (1. - c * c).sqrt();
+    let w = c * (2_f64.powf(h + 0.5) - 1.);
+    let rng = ql_math::PhiloxRng::new(42);
+    let a = rng.normal4(0, 0);
+    let b = rng.normal4(0, 1);
+    let e = 1.9 * (1. / 3_f64).powf(h);
+    let v = |sign: f64| {
+        let y1 = sign * e * (c * a[0] + s * a[1]);
+        let y2 = sign * e * (c * b[0] + s * b[1] + w * a[0]);
+        0.04 / 3. * (1. + (y1 - 0.5 * e * e).exp() + (y2 - 0.5 * e * e * (1. + w * w)).exp())
+    };
+    let p = TurboRoughBergomiParams {
+        xi0_curve: ForwardVarianceCurve::flat(0.04).unwrap(),
+        eta: 1.9,
+        rho: 0.,
+        hurst: h,
+    };
+    let cfg = RbergomiTurboConfig {
+        n_steps: 3,
+        n_paths: 2,
+        seed: 42,
+        ..Default::default()
+    };
+    let out = try_price_rbergomi_turbo(1., 1., 1., 0., 0., &p, true, &cfg).unwrap();
+    assert!((out.sample_mean_integrated_variance - 0.5 * (v(1.) + v(-1.))).abs() < 1e-14);
+}
+
+#[test]
+fn turbo_control_variates_and_diagnostics_are_independent_of_currency_units() {
+    let p = TurboRoughBergomiParams {
+        xi0_curve: ForwardVarianceCurve::flat(0.04).unwrap(),
+        eta: 1.9,
+        rho: -0.8,
+        hurst: 0.1,
+    };
+    let cfg = RbergomiTurboConfig {
+        n_steps: 32,
+        n_paths: 256,
+        ..Default::default()
+    };
+    let price = |s| try_price_rbergomi_turbo(s, s, 1., 0., 0., &p, true, &cfg).unwrap();
+    let r = price(1.);
+    for s in [1e-15, 1e-170, 1e170] {
+        let v = price(s);
+        assert!((v.price / s - r.price).abs() < 1e-13);
+        assert!((v.standard_error / s - r.standard_error).abs() < 1e-13);
+        assert!((v.parallel_spot_se / s - r.parallel_spot_se).abs() < 1e-13);
+        assert!((v.variance_reduction_ratio - r.variance_reduction_ratio).abs() < 1e-10);
+        assert!((v.implied_vol.unwrap() - r.implied_vol.unwrap()).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn checked_curve_and_volterra_overflow_roll_back_tape() {
+    let _guard = TapeScope::guard();
+    let c = TapeVar::from_f64;
+    let h = TapeScope::with_active(|t| t.input(0.4));
+    let xi = ForwardVarianceCurve::flat(c(1e308)).unwrap();
+    let t = TapeScope::with_active(|t| t.input(2.));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(xi.integrated_variance(t).is_err());
+    assert!(try_volterra_far_field_fft_convolve(h, &[1e308; 8]).is_err());
+    assert!(try_volterra_far_field_direct_convolve(h, &[1e308; 8]).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let curve = ForwardVarianceCurve::try_piecewise(vec![0.1], vec![1e308]).unwrap();
+    for x in curve.step_average_variances(4., 2).unwrap() {
+        assert_eq!(x, 1e308);
+    }
+}
+
+#[test]
+fn variance_swap_bootstrap_keeps_adjacent_bucket_value_and_shared_risk() {
+    let time = [1., 1_f64.next_up()];
+    let flat = Dual2::<1>::variable(0.04, 0);
+    let curve = ForwardVarianceCurve::try_from_variance_swap_curve(&time, &[flat, flat]).unwrap();
+    assert_eq!(curve.forward_variances().len(), 2);
+    for rate in curve.forward_variances() {
+        assert_eq!(rate.into_parts(), flat.into_parts());
+    }
+
+    // The total variance difference is positive but smaller than half a
+    // rounding unit of either product. One rate ulp divided by dt is 1/32.
+    let lower = 0.04_f64.next_down();
+    let curve = ForwardVarianceCurve::try_from_variance_swap_curve(&time, &[0.04, lower]).unwrap();
+    assert_eq!(curve.forward_variances()[1], lower - 1. / 32.);
+    let invalid =
+        ForwardVarianceCurve::try_from_variance_swap_curve(&time, &[0.04, lower.next_down()]);
+    assert!(matches!(invalid, Err(RbergomiTurboError::InvalidCurve(_))));
+}
+
+#[test]
+fn turbo_conditional_black_preserves_sub_ulp_carry_and_forward_spreads() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let cfg = RbergomiTurboConfig {
+        n_steps: 4,
+        n_paths: 64,
+        seed: 42,
+        compute_implied_vols: true,
+        ..Default::default()
+    };
+    let spot = c(1e16);
+    let growth = D::variable(1., 0) * 1e-18;
+    for rho in [-0.8, 0., 1.] {
+        let p = TurboRoughBergomiParams {
+            xi0_curve: ForwardVarianceCurve::flat(c(1e-36)).unwrap(),
+            eta: c(0.),
+            rho: c(rho),
+            hurst: c(0.1),
+        };
+        for call in [false, true] {
+            let z =
+                try_price_rbergomi_turbo(spot, spot, c(1.), growth, c(0.), &p, call, &cfg).unwrap();
+            let exact = black_scholes_price(spot, spot, c(1e-18), c(1.), growth, c(0.), call);
+            for (a, b) in [
+                (z.price.val, exact.val),
+                (z.price.d1[0], exact.d1[0]),
+                (z.price.d2[0][0], exact.d2[0][0]),
+            ] {
+                assert!((a - b).abs() < 2e-14, "{rho} {a} vs {b}");
+            }
+            if rho == 0. {
+                assert!((z.naive_cond_bs_price.val - exact.val).abs() < 2e-14);
+            }
+            let implied = z.implied_vol.unwrap();
+            assert!(
+                (implied.val / 1e-18 - 1.).abs() < 2e-12 && implied.d1[0].abs() < 1e-30,
+                "{implied:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn turbo_piecewise_averages_keep_the_right_expiry_derivative_at_interior_grid_knots() {
+    let c = Dual2::<1>::from_value;
+    let curve = ForwardVarianceCurve::try_piecewise(vec![0.5, 1.], vec![c(0.02), c(0.06)]).unwrap();
+    let t = Dual2::variable(1., 0);
+    let a = curve.step_average_variances(t, 2).unwrap();
+    assert!((a[0].d1[0] - 0.04).abs() < 1e-15);
+    assert!((a[0].d2[0][0] + 0.08).abs() < 1e-15);
+    assert!(a[1].d1[0].abs() < 1e-15 && a[1].d2[0][0].abs() < 1e-15);
+    let tiny = curve.step_average_variances(c(1e-320), 7).unwrap();
+    assert!(tiny.iter().all(|z| (z.val - 0.02).abs() < 1e-15));
+}

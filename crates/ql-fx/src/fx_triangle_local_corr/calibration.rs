@@ -6,9 +6,9 @@
 use super::{
     AdiOps2D, AdiWorkspace2D, FX_TRIANGLE_DEFAULT_RHO_MAX, FX_TRIANGLE_HV_THETA, FxTriangleError,
     FxTriangleLocalVol, FxTriangleMarket, MAX_TRIANGLE_GRID_CELLS, MAX_TRIANGLE_TIME_STEPS,
-    TridiagOp1D, central_first_deriv_weights, checked_grid_cells, dual_cell_widths, linear_bracket,
-    linear_bracket_real, martingale_backward_stencil, smooth_clamp_correlation,
-    symmetric_sinh_grid, try_implied_black_vol_ift,
+    TerminalLeg, TridiagOp1D, central_first_deriv_weights, checked_grid_cells, dual_cell_widths,
+    intrinsic, linear_bracket, linear_bracket_real, martingale_backward_stencil,
+    smooth_clamp_correlation, symmetric_sinh_grid, try_implied_black_vol_ift,
 };
 use ql_ad::{Real, TapeScope};
 
@@ -101,7 +101,7 @@ pub struct TriangleCorrelationArbitrageDiagnostic {
     pub worst_violation_z: Option<f64>,
 }
 
-/// Calibrated 3-currency FX triangle local-correlation surface and forward 2D FP terminal law.
+/// Calibrated 3-currency FX triangle local-correlation surface and forward 2D FP quadrature.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalibratedFxTriangleLocalCorr<T: Real = f64> {
     pub market: FxTriangleMarket<T>,
@@ -122,9 +122,11 @@ pub struct CalibratedFxTriangleLocalCorr<T: Real = f64> {
     pub rho_raw_slices: Vec<Vec<T>>,
     /// Smoothly $C^2$-clamped local correlation $\rho_{\mathrm{loc}}(t_n, z_k)$ (`times.len() x nz`).
     pub rho_loc_slices: Vec<Vec<T>>,
-    /// Terminal 2D cell probability masses $Q_{i,j} \approx q(T, x_i, y_j)\Delta x_i \Delta y_j$ (`nx * ny`, x-major).
+    /// Signed terminal HV-ADI quadrature weights $Q_{i,j} \approx q(T, x_i, y_j)\Delta x_i \Delta y_j$ (`nx * ny`, x-major).
+    /// The mixed stencil preserves mass and both martingales but can produce negative
+    /// weights. Use [`Self::try_terminal_probabilities`] before probability calculations.
     pub terminal_masses_xy: Vec<T>,
-    /// Terminal total probability $\sum_{i,j} Q_{i,j}$.
+    /// Terminal total mass $\sum_{i,j} Q_{i,j}$.
     pub terminal_total_mass: T,
     /// Terminal $X$-martingale expectation $\sum_{i,j} e^{x_i} Q_{i,j}$.
     pub terminal_martingale_x: T,
@@ -150,6 +152,30 @@ impl<T: Real> CalibratedFxTriangleLocalCorr<T> {
     #[inline]
     pub fn nz(&self) -> usize {
         self.z_grid.len()
+    }
+
+    /// Return the unmodified weights if every cell is nonnegative and total
+    /// mass and both normalized forwards equal one within `1e-10` in primal
+    /// units. Recompute the moments since the public mesh and weights are mutable.
+    pub fn try_terminal_probabilities(&self) -> Result<&[T], FxTriangleError> {
+        validate_calibrated_surface(self)?;
+        if self.terminal_masses_xy.iter().any(|q| q.val() < 0.) {
+            return Err(FxTriangleError::CalibrationFailed(
+                "signed quadrature contains negative weights",
+            ));
+        }
+        let exp_x: Vec<_> = self.x_grid.iter().map(|x| x.exp()).collect();
+        let exp_y: Vec<_> = self.y_grid.iter().map(|y| y.exp()).collect();
+        let (mass, mx, my) = moment_check(&self.terminal_masses_xy, &exp_x, &exp_y, |q| q.val());
+        if [mass, mx, my]
+            .into_iter()
+            .any(|m| !m.is_finite() || (m - 1.).abs() > 1e-10)
+        {
+            return Err(FxTriangleError::CalibrationFailed(
+                "quadrature violates probability or forward conservation",
+            ));
+        }
+        Ok(&self.terminal_masses_xy)
     }
 
     #[inline]
@@ -254,16 +280,17 @@ pub(crate) fn validate_calibrated_surface<T: Real>(
         cal.y_grid.len(),
         cal.z_grid.len(),
     );
-    if nt < 2 || nx < 3 || ny < 3 || nz < 3 {
+    let n2 = checked_grid_cells::<T>(nx, ny, MAX_TRIANGLE_GRID_CELLS)?;
+    checked_grid_cells::<T>(ny, nz, MAX_TRIANGLE_GRID_CELLS)?;
+    if !(2..=MAX_TRIANGLE_TIME_STEPS + 1).contains(&nt) || nx < 3 || ny < 3 || nz < 3 {
         return Err(FxTriangleError::InvalidInput(
-            "calibrated surface grids are too small",
+            "invalid calibrated surface grid size",
         ));
     }
     if !cal.times.iter().all(|t| t.is_finite())
         || !cal.times.windows(2).all(|w| w[1] > w[0])
-        || cal.times[0] < 0.0
-        || cal.times[0] > 1e-12 * cal.expiry.max(1.0)
-        || (cal.times[nt - 1] - cal.expiry).abs() > 1e-12 * cal.expiry.max(1.0)
+        || cal.times[0] != 0.0
+        || cal.times[nt - 1] != cal.expiry
     {
         return Err(FxTriangleError::InvalidInput(
             "calibrated times must be finite, strictly increasing, and span [0, expiry]",
@@ -283,20 +310,32 @@ pub(crate) fn validate_calibrated_surface<T: Real>(
         || cal.sig_y_slices.len() != nt
         || cal.sig_z_slices.len() != nt
         || cal.rho_loc_slices.len() != nt
-        || cal.terminal_masses_xy.len() != nx * ny
+        || cal.terminal_masses_xy.len() != n2
+        || cal.rho_raw_slices.len() != nt
+        || cal.dx.len() != nx
+        || cal.dy.len() != ny
     {
         return Err(FxTriangleError::InvalidInput(
             "calibrated surface slice dimensions mismatch",
         ));
     }
-    if cal
-        .sig_x_slices
-        .iter()
-        .any(|s| s.len() != nx || s.iter().any(|v| !v.all_lanes_finite() || v.val() <= 0.0))
+    let bad_vols = |vols: &[Vec<T>], n| {
+        vols.iter()
+            .any(|s| s.len() != n || s.iter().any(|v| !v.all_lanes_finite() || v.val() <= 0.0))
+    };
+    if bad_vols(&cal.sig_x_slices, nx)
+        || bad_vols(&cal.sig_y_slices, ny)
+        || bad_vols(&cal.sig_z_slices, nz)
         || cal
-            .sig_y_slices
+            .dx
             .iter()
-            .any(|s| s.len() != ny || s.iter().any(|v| !v.all_lanes_finite() || v.val() <= 0.0))
+            .chain(&cal.dy)
+            .any(|&v| !v.is_finite() || v <= 0.)
+        || cal.terminal_masses_xy.iter().any(|v| !v.all_lanes_finite())
+        || cal
+            .rho_raw_slices
+            .iter()
+            .any(|s| s.len() != nz || s.iter().any(|v| !v.all_lanes_finite()))
         || cal.rho_loc_slices.iter().any(|s| {
             s.len() != nz
                 || s.iter()
@@ -304,7 +343,7 @@ pub(crate) fn validate_calibrated_surface<T: Real>(
         })
     {
         return Err(FxTriangleError::InvalidInput(
-            "calibrated surface contains non-finite or out-of-domain local vols/correlations",
+            "invalid calibrated surface data",
         ));
     }
     Ok(())
@@ -338,7 +377,7 @@ impl ZLookupTable {
 
 /// Precomputed diagonal quadrature lookup for $x = y_j + z_k$ on `x_grid`.
 struct DiagonalLookupTable {
-    /// For each `k in 0..nz`, list of `(j, ix, wx, exp_y_dy)` where $y_j + z_k \in [x_0, x_{nx-1}]$.
+    /// For each `k in 0..nz`, list of `(j, ix, wx, exp_y)` where $y_j + z_k \in [x_0, x_{nx-1}]$.
     entries: Vec<Vec<(usize, usize, f64, f64)>>,
     /// Fallback anchor `(ix, wx, iy, wy)` for the Gaussian conditional mean $(x^*(z_k), y^*(z_k))$.
     prior_anchors: Vec<(usize, f64, usize, f64)>,
@@ -349,7 +388,6 @@ impl DiagonalLookupTable {
         x_grid: &[f64],
         y_grid: &[f64],
         z_grid: &[f64],
-        dy: &[f64],
         sig_x0: f64,
         sig_y0: f64,
         sig_z0: f64,
@@ -358,16 +396,16 @@ impl DiagonalLookupTable {
         let (x_lo, x_hi) = (x_grid[0], x_grid[nx - 1]);
         let mut entries = Vec::with_capacity(nz);
         let mut prior_anchors = Vec::with_capacity(nz);
-        let y_slope = ((sig_x0 * sig_x0 - sig_y0 * sig_y0 - sig_z0 * sig_z0)
-            / (2.0 * sig_z0 * sig_z0).max(1e-12))
-        .clamp(-1.0, 0.0);
+        let ratio = (sig_x0 - sig_y0) / sig_z0;
+        let y_slope =
+            ((ratio * sig_x0 / sig_z0 + ratio * sig_y0 / sig_z0 - 1.) * 0.5).clamp(-1., 0.);
         for &zk in z_grid {
             let mut row = Vec::with_capacity(ny);
-            for (j, (&yj, &dyj)) in y_grid.iter().zip(dy.iter()).enumerate() {
+            for (j, &yj) in y_grid.iter().enumerate() {
                 let x = yj + zk;
                 if x >= x_lo && x <= x_hi {
                     let (ix, wx) = linear_bracket(x_grid, x);
-                    row.push((j, ix, wx, yj.exp() * dyj));
+                    row.push((j, ix, wx, yj.exp()));
                 }
             }
             entries.push(row);
@@ -385,14 +423,14 @@ impl DiagonalLookupTable {
 }
 
 /// Build the exact-martingale 1D forward FP operator $A = L^T$ acting on cell masses $Q$.
-fn build_martingale_fp_1d<T: Real>(nodes: &[f64], sig: &[T], op: &mut TridiagOp1D<T>) {
+fn build_martingale_fp_1d<T: Real>(nodes: &[f64], sig: &[T], sqrt_t: f64, op: &mut TridiagOp1D<T>) {
     let n = nodes.len();
     op.clear();
     for i in 1..n - 1 {
         let hm = nodes[i] - nodes[i - 1];
         let hp = nodes[i + 1] - nodes[i];
-        let diff = sig[i] * sig[i];
-        let (cm, cp) = martingale_backward_stencil(hm, hp, diff);
+        let width = sig[i] * sqrt_t;
+        let (cm, cp) = martingale_backward_stencil(hm, hp, width);
         op.upper[i - 1] += cm;
         op.diag[i] -= cm + cp;
         op.lower[i + 1] += cp;
@@ -400,6 +438,7 @@ fn build_martingale_fp_1d<T: Real>(nodes: &[f64], sig: &[T], op: &mut TridiagOp1
 }
 
 struct FpTriangleStepOps<'a, T: Real> {
+    sqrt_t: f64,
     x_grid: &'a [f64],
     y_grid: &'a [f64],
     dx_w: &'a [[f64; 3]],
@@ -431,7 +470,7 @@ impl<T: Real> AdiOps2D<T> for FpTriangleStepOps<'_, T> {
         a2.fill(T::zero());
 
         // Direction 1 (x): build once since sig_x depends only on x!
-        build_martingale_fp_1d(self.x_grid, sig_x, self.op_x);
+        build_martingale_fp_1d(self.x_grid, sig_x, self.sqrt_t, self.op_x);
         for j in 0..ny {
             for i in 0..nx {
                 self.col_in[i] = q[i * ny + j];
@@ -444,7 +483,7 @@ impl<T: Real> AdiOps2D<T> for FpTriangleStepOps<'_, T> {
         }
 
         // Direction 2 (y): build once since sig_y depends only on y!
-        build_martingale_fp_1d(self.y_grid, sig_y, self.op_y);
+        build_martingale_fp_1d(self.y_grid, sig_y, self.sqrt_t, self.op_y);
         for i in 0..nx {
             let row = i * ny;
             self.op_y
@@ -452,15 +491,17 @@ impl<T: Real> AdiOps2D<T> for FpTriangleStepOps<'_, T> {
         }
 
         // Mixed derivative transpose A_0 = L_{xy}^T preserving 1, e^x, e^y identically.
+        let sx_scale = self.sqrt_t / super::axis_unit(self.x_grid);
+        let sy_scale = self.sqrt_t / super::axis_unit(self.y_grid);
         for i in 1..nx - 1 {
             let ax = self.dx_w[i];
-            let sx = sig_x[i];
+            let sx = sig_x[i] * sx_scale;
             for j in 1..ny - 1 {
                 let idx = i * ny + j;
                 let iz = self.z_lookup.idx[idx];
                 let wz = self.z_lookup.wt[idx];
                 let rho_ij = rho_z[iz] * (1.0 - wz) + rho_z[iz + 1] * wz;
-                let m = rho_ij * sx * sig_y[j] * q[idx];
+                let m = rho_ij * sx * (sig_y[j] * sy_scale) * q[idx];
                 let ay = self.dy_w[j];
                 for (pi, &axi) in ax.iter().enumerate() {
                     if axi == 0.0 {
@@ -481,7 +522,7 @@ impl<T: Real> AdiOps2D<T> for FpTriangleStepOps<'_, T> {
 
     fn sweep_1(&mut self, rhs: &[T], out: &mut [T], s: f64) {
         let (nx, ny) = (self.x_grid.len(), self.y_grid.len());
-        build_martingale_fp_1d(self.x_grid, self.sig_x_curr, self.op_x);
+        build_martingale_fp_1d(self.x_grid, self.sig_x_curr, self.sqrt_t, self.op_x);
         for j in 0..ny {
             for i in 0..nx {
                 self.col_in[i] = rhs[i * ny + j];
@@ -499,17 +540,40 @@ impl<T: Real> AdiOps2D<T> for FpTriangleStepOps<'_, T> {
     }
 
     fn sweep_2(&mut self, rhs: &[T], out: &mut [T], s: f64) {
-        let (nx, ny) = (self.x_grid.len(), self.y_grid.len());
-        build_martingale_fp_1d(self.y_grid, self.sig_y_curr, self.op_y);
-        for i in 0..nx {
-            let row = i * ny;
-            self.op_y.solve_implicit(
-                &rhs[row..row + ny],
-                s,
-                &mut out[row..row + ny],
-                &mut self.c_sc[..ny],
-            );
-        }
+        build_martingale_fp_1d(self.y_grid, self.sig_y_curr, self.sqrt_t, self.op_y);
+        self.op_y.solve_implicit(rhs, s, out, self.c_sc);
+    }
+}
+
+// A common power-of-two unit cancels from each covariance ratio and
+// preserves equal quoted values even at extreme annualization scales.
+fn vol_unit(x: f64, y: f64) -> f64 {
+    let peak = x.sqrt() * y.sqrt();
+    f64::from_bits(peak.to_bits() & 0x7ff0_0000_0000_0000).max(f64::MIN_POSITIVE)
+}
+
+// Form x² + y² − z² without losing the smaller leg when the larger
+// volatility equals (or almost equals) the cross volatility.
+fn cov_numerator<T: Real>(sx: T, sy: T, sz: T) -> T {
+    let (big, small) = if sx.val() >= sy.val() {
+        (sx, sy)
+    } else {
+        (sy, sx)
+    };
+    (big - sz) * (big + sz) + small * small
+}
+
+pub(super) fn implied_corr<T: Real>(sx: T, sy: T, sz: T) -> T {
+    let unit = vol_unit(sx.val(), sy.val());
+    let (x, y, z) = (sx / unit, sy / unit, sz / unit);
+    cov_numerator(x, y, z) / (x * y * 2.)
+}
+
+fn interpolate<T: Real>(slice: &[T], i: usize, w: f64) -> T {
+    if w <= 0.5 {
+        slice[i] + (slice[i + 1] - slice[i]) * w
+    } else {
+        slice[i + 1] + (slice[i] - slice[i + 1]) * (1. - w)
     }
 }
 
@@ -521,7 +585,6 @@ fn project_gyongy_local_corr<T: Real>(
     nx: usize,
     ny: usize,
     dx: &[f64],
-    dy: &[f64],
     z_grid: &[f64],
     diag_lookup: &DiagonalLookupTable,
     sig_x: &[T],
@@ -535,59 +598,70 @@ fn project_gyongy_local_corr<T: Real>(
     rho_loc_out: &mut [T],
     diag_accum: Option<&mut ArbDiagAccumulator>,
 ) {
-    // Convert cell masses Q_{ij} to positive-part density q^+_{ij} = max(Q_{ij}, 0) / (dx_i * dy_j).
+    // The y-cell width in the conditional integral cancels its factor
+    // in the density. Form Q⁺/dx directly, even on very narrow meshes.
     for (i, &dxi) in dx.iter().enumerate().take(nx) {
         let inv_dxi = 1.0 / dxi;
         let row = i * ny;
-        for (j, &dyj) in dy.iter().enumerate().take(ny) {
+        for j in 0..ny {
             let qp = q_masses[row + j].max_val(T::zero());
-            density_buf[row + j] = qp * (inv_dxi / dyj);
+            density_buf[row + j] = qp * inv_dxi;
         }
     }
 
     let nz = z_grid.len();
-    let mut slice_z_dens = vec![0.0_f64; nz];
+    let mut bounds = vec![[0.; 3]; nz];
     let mut slice_max_dens = 0.0_f64;
 
+    let max_vol = |s: &[T]| s.iter().map(|s| s.val()).fold(0., f64::max);
+    let (mx, my) = (max_vol(sig_x), max_vol(sig_y));
+    let unit = vol_unit(mx, my);
+    let bound_scale = unit / mx.max(my);
     for k in 0..nz {
-        let mut d0 = T::zero();
+        let sz = sig_z[k] / unit;
+        let [mut mass, mut lower, mut upper] = [0.; 3];
         let mut n_var = T::zero();
         let mut n_prod = T::zero();
-        for &(j, ix, wx, exp_y_dy) in &diag_lookup.entries[k] {
+        for &(j, ix, wx, exp_y) in &diag_lookup.entries[k] {
             let omx = 1.0 - wx;
             let q_interp = density_buf[ix * ny + j] * omx + density_buf[(ix + 1) * ny + j] * wx;
-            let w = q_interp * exp_y_dy;
-            let sx = sig_x[ix] * omx + sig_x[ix + 1] * wx;
-            let sy = sig_y[j];
-            d0 += w;
-            n_var += w * (sx * sx + sy * sy);
+            let w = q_interp * exp_y;
+            let sx = interpolate(sig_x, ix, wx) / unit;
+            let sy = sig_y[j] / unit;
+            if diag_accum.is_some() {
+                let (x, y) = (sx.val() * bound_scale, sy.val() * bound_scale);
+                mass += w.val();
+                lower += w.val() * (x - y) * (x - y);
+                upper += w.val() * (x + y) * (x + y);
+            }
+            n_var += w * cov_numerator(sx, sy, sz);
             n_prod += w * (sx * sy * 2.0);
         }
         let (ix_p, wx_p, iy_p, wy_p) = diag_lookup.prior_anchors[k];
-        let sx_p = sig_x[ix_p] * (1.0 - wx_p) + sig_x[ix_p + 1] * wx_p;
-        let sy_p = sig_y[iy_p] * (1.0 - wy_p) + sig_y[iy_p + 1] * wy_p;
-        let sz2 = sig_z[k] * sig_z[k];
-
-        let num = (n_var - sz2 * d0) + (sx_p * sx_p + sy_p * sy_p - sz2) * wing_reg;
+        let sx_p = interpolate(sig_x, ix_p, wx_p) / unit;
+        let sy_p = interpolate(sig_y, iy_p, wy_p) / unit;
+        let num = n_var + cov_numerator(sx_p, sy_p, sz) * wing_reg;
         let den = n_prod + (sx_p * sy_p * 2.0) * wing_reg;
         let raw = num / den;
         let (clamped, _hit) = smooth_clamp_correlation(raw, rho_max);
         rho_raw_out[k] = raw;
         rho_loc_out[k] = clamped;
-        let dv = d0.val();
-        slice_z_dens[k] = dv;
-        slice_max_dens = slice_max_dens.max(dv);
+        bounds[k] = [mass, lower, upper];
+        slice_max_dens = slice_max_dens.max(mass);
     }
 
     if let Some(acc) = diag_accum {
+        let unit = mx.max(my);
         let dz = dual_cell_widths(z_grid);
         let floor = acc.density_floor * slice_max_dens.max(1e-12);
         for k in 0..nz {
-            let dv = slice_z_dens[k];
+            let [dv, diff_sq, sum_sq] = bounds[k];
+            let clamped_v = rho_loc_out[k].val();
+            acc.min_clamped = acc.min_clamped.min(clamped_v);
+            acc.max_clamped = acc.max_clamped.max(clamped_v);
             let mass_k = dv * dz[k];
-            if dv >= floor {
+            if dv > 0. && dv >= floor {
                 let raw_v = rho_raw_out[k].val();
-                let clamped_v = rho_loc_out[k].val();
                 let clamped = raw_v.abs() > acc.soft_threshold;
                 acc.total_active_nodes += 1;
                 acc.total_active_mass += mass_k;
@@ -598,44 +672,21 @@ fn project_gyongy_local_corr<T: Real>(
                     acc.clamped_nodes += 1;
                     acc.clamped_mass += mass_k;
                 }
-                // Compute conditional Q_2 triangle bounds directly from raw_v and n_var/n_prod/d0.
-                let mut d0_v = 0.0;
-                let mut diff_sq = 0.0;
-                let mut sum_sq = 0.0;
-                for &(j, ix, wx, exp_y_dy) in &diag_lookup.entries[k] {
-                    let omx = 1.0 - wx;
-                    let qv = density_buf[ix * ny + j].val() * omx
-                        + density_buf[(ix + 1) * ny + j].val() * wx;
-                    let w = qv * exp_y_dy;
-                    let sx = sig_x[ix].val() * omx + sig_x[ix + 1].val() * wx;
-                    let sy = sig_y[j].val();
-                    d0_v += w;
-                    diff_sq += w * (sx - sy) * (sx - sy);
-                    sum_sq += w * (sx + sy) * (sx + sy);
-                }
-                if d0_v > 0.0 {
-                    let sz_min = (diff_sq / d0_v).max(0.0).sqrt();
-                    let sz_max = (sum_sq / d0_v).max(0.0).sqrt();
-                    let sz_v = sig_z[k].val();
-                    let lo_viol = (sz_min - sz_v).max(0.0);
-                    let hi_viol = (sz_v - sz_max).max(0.0);
-                    if raw_v.abs() > 1.0 + 1e-12 || lo_viol > 1e-12 || hi_viol > 1e-12 {
-                        acc.triangle_violated = true;
-                        let viol = lo_viol.max(hi_viol);
-                        if viol > acc.max_lo_viol.max(acc.max_hi_viol) {
-                            acc.worst_time = Some(t_slice);
-                            acc.worst_z = Some(z_grid[k]);
-                        }
-                        acc.max_lo_viol = acc.max_lo_viol.max(lo_viol);
-                        acc.max_hi_viol = acc.max_hi_viol.max(hi_viol);
+                let sz_min = (diff_sq / dv).sqrt() * unit;
+                let sz_max = (sum_sq / dv).sqrt() * unit;
+                let sz_v = sig_z[k].val();
+                let lo_viol = (sz_min - sz_v).max(0.0);
+                let hi_viol = (sz_v - sz_max).max(0.0);
+                if raw_v.abs() > 1.0 + 1e-12 || lo_viol > 1e-12 || hi_viol > 1e-12 {
+                    acc.triangle_violated = true;
+                    let viol = lo_viol.max(hi_viol);
+                    if viol > acc.max_lo_viol.max(acc.max_hi_viol) {
+                        acc.worst_time = Some(t_slice);
+                        acc.worst_z = Some(z_grid[k]);
                     }
+                    acc.max_lo_viol = acc.max_lo_viol.max(lo_viol);
+                    acc.max_hi_viol = acc.max_hi_viol.max(hi_viol);
                 }
-                acc.min_clamped = acc.min_clamped.min(clamped_v);
-                acc.max_clamped = acc.max_clamped.max(clamped_v);
-            } else {
-                let clamped_v = rho_loc_out[k].val();
-                acc.min_clamped = acc.min_clamped.min(clamped_v);
-                acc.max_clamped = acc.max_clamped.max(clamped_v);
             }
         }
     }
@@ -679,18 +730,16 @@ fn eval_local_vol_slice<T: Real, LV: FxTriangleLocalVol<T>>(
     Ok(out)
 }
 
-fn moment_check<T: Real>(
-    masses: &[T],
+fn moment_check<M, T: Real>(
+    masses: &[M],
     exp_x: &[f64],
     exp_y: &[f64],
-    nx: usize,
-    ny: usize,
+    value: impl Fn(&M) -> T,
 ) -> (T, T, T) {
     let (mut m0, mut mx, mut my) = (T::zero(), T::zero(), T::zero());
-    for (i, &ex) in exp_x.iter().enumerate().take(nx) {
-        let row = i * ny;
-        for (j, &ey) in exp_y.iter().enumerate().take(ny) {
-            let q = masses[row + j];
+    for (&ex, row) in exp_x.iter().zip(masses.chunks_exact(exp_y.len())) {
+        for (&ey, weight) in exp_y.iter().zip(row) {
+            let q = value(weight);
             m0 += q;
             mx += q * ex;
             my += q * ey;
@@ -746,6 +795,8 @@ pub fn try_calibrate_fx_triangle_local_corr<
 
         let (nx, ny, nz, nt) = (cfg.nx, cfg.ny, cfg.nz, cfg.nt);
         let n2 = checked_grid_cells::<T>(nx, ny, MAX_TRIANGLE_GRID_CELLS)?;
+        // The diagonal projection also allocates up to ny entries per z node.
+        checked_grid_cells::<T>(ny, nz, MAX_TRIANGLE_GRID_CELLS)?;
         let total_time_slots = nt
             .checked_add(1)
             .ok_or(FxTriangleError::InvalidInput("time grid overflow"))?;
@@ -776,7 +827,10 @@ pub fn try_calibrate_fx_triangle_local_corr<
         let sqrt_t = expiry.sqrt();
         let (half_x, half_y, half_z, scale_x, scale_y, scale_z, diag_sx, diag_sy, diag_sz) =
             if let Some((hx, hy, hz)) = cfg.fixed_half_widths {
-                if ![hx, hy, hz].iter().all(|v| v.is_finite() && *v > 0.05) {
+                if ![hx, hy, hz]
+                    .iter()
+                    .all(|v| v.is_finite() && *v > super::MIN_FIXED_HALF_WIDTH)
+                {
                     return Err(FxTriangleError::InvalidInput(
                         "fixed_half_widths must be finite and > 0.05",
                     ));
@@ -794,22 +848,31 @@ pub fn try_calibrate_fx_triangle_local_corr<
                     hz,
                 )
             } else {
-                let sx_ref = sx_0.val().max(sx_m.val()).max(1e-3);
-                let sy_ref = sy_0.val().max(sy_m.val()).max(1e-3);
-                let sz_ref = sz_0.val().max(sz_m.val()).max(1e-3);
+                let sx_ref = sx_0.val().max(sx_m.val()) * sqrt_t;
+                let sy_ref = sy_0.val().max(sy_m.val()) * sqrt_t;
+                let sz_ref = sz_0.val().max(sz_m.val()) * sqrt_t;
+                // Keep the customary mesh at ordinary scales but cap both
+                // floors in units of terminal standard deviation.
+                let half = |s: f64| (cfg.std_dev_width * s).max(0.25_f64.min(8. * s));
+                let scale = |s: f64| (0.35 * s).max(0.05_f64.min(s));
                 (
-                    (cfg.std_dev_width * sx_ref * sqrt_t).max(0.25),
-                    (cfg.std_dev_width * sy_ref * sqrt_t).max(0.25),
-                    (cfg.std_dev_width * sz_ref * sqrt_t).max(0.25),
-                    (0.35 * sx_ref * sqrt_t).max(0.05),
-                    (0.35 * sy_ref * sqrt_t).max(0.05),
-                    (0.35 * sz_ref * sqrt_t).max(0.05),
+                    half(sx_ref),
+                    half(sy_ref),
+                    half(sz_ref),
+                    scale(sx_ref),
+                    scale(sy_ref),
+                    scale(sz_ref),
                     sx_ref,
                     sy_ref,
                     sz_ref,
                 )
             };
 
+        if [half_x, half_y, half_z].into_iter().any(|w| !w.is_normal()) {
+            return Err(FxTriangleError::InvalidInput(
+                "spatial grid cannot resolve volatility",
+            ));
+        }
         let x_grid = symmetric_sinh_grid(nx, half_x, scale_x);
         let y_grid = symmetric_sinh_grid(ny, half_y, scale_y);
         let z_grid = symmetric_sinh_grid(nz, half_z, scale_z);
@@ -822,25 +885,31 @@ pub fn try_calibrate_fx_triangle_local_corr<
 
         let z_lookup = ZLookupTable::build(&x_grid, &y_grid, &z_grid);
         let diag_lookup =
-            DiagonalLookupTable::build(&x_grid, &y_grid, &z_grid, &dy, diag_sx, diag_sy, diag_sz);
+            DiagonalLookupTable::build(&x_grid, &y_grid, &z_grid, diag_sx, diag_sy, diag_sz);
 
         let dt = expiry / nt as f64;
         let times: Vec<f64> = (0..=nt)
             .map(|m| if m == nt { expiry } else { m as f64 * dt })
             .collect();
 
+        if times.windows(2).any(|p| p[0] >= p[1]) {
+            return Err(FxTriangleError::InvalidInput(
+                "time grid cannot resolve expiry",
+            ));
+        }
+
         // Exact-martingale initial Dirac (or 2-node moment-matched) cell-mass distribution at (0, 0).
         let mut q = vec![T::zero(); n2];
         let seed_1d = |grid: &[f64]| -> [(usize, f64); 2] {
             let n = grid.len();
             let hi = grid.partition_point(|&v| v < 0.0).clamp(1, n - 1);
-            if grid[hi].abs() <= 1e-15 {
+            if grid[hi] == 0. {
                 [(hi, 1.0), (hi, 0.0)]
-            } else if grid[hi - 1].abs() <= 1e-15 {
+            } else if grid[hi - 1] == 0. {
                 [(hi - 1, 1.0), (hi - 1, 0.0)]
             } else {
-                let (ea, eb) = (grid[hi - 1].exp(), grid[hi].exp());
-                let w_lo = (eb - 1.0) / (eb - ea);
+                let (ea, eb) = (grid[hi - 1].exp_m1(), grid[hi].exp_m1());
+                let w_lo = eb / (eb - ea);
                 [(hi - 1, w_lo), (hi, 1.0 - w_lo)]
             }
         };
@@ -886,10 +955,9 @@ pub fn try_calibrate_fx_triangle_local_corr<
         let mut rho_loc0 = Vec::with_capacity(nz);
         for k in 0..nz {
             let (ix_p, wx_p, iy_p, wy_p) = diag_lookup.prior_anchors[k];
-            let sx = sig_x_slices[0][ix_p] * (1.0 - wx_p) + sig_x_slices[0][ix_p + 1] * wx_p;
-            let sy = sig_y_slices[0][iy_p] * (1.0 - wy_p) + sig_y_slices[0][iy_p + 1] * wy_p;
-            let sz = sig_z_slices[0][k];
-            let raw = (sx * sx + sy * sy - sz * sz) / (sx * sy * 2.0);
+            let sx = interpolate(&sig_x_slices[0], ix_p, wx_p);
+            let sy = interpolate(&sig_y_slices[0], iy_p, wy_p);
+            let raw = implied_corr(sx, sy, sig_z_slices[0][k]);
             let (clamped, _) = smooth_clamp_correlation(raw, cfg.rho_max);
             rho_raw0.push(raw);
             rho_loc0.push(clamped);
@@ -902,7 +970,7 @@ pub fn try_calibrate_fx_triangle_local_corr<
         let (sx0_v, sy0_v, sz0_v) = (sx_0.val(), sy_0.val(), sz_0.val());
         let atm_lo = (sx0_v - sy0_v).abs();
         let atm_hi = sx0_v + sy0_v;
-        let atm_rho = (sx0_v * sx0_v + sy0_v * sy0_v - sz0_v * sz0_v) / (2.0 * sx0_v * sy0_v);
+        let atm_rho = implied_corr(sx0_v, sy0_v, sz0_v);
         let (atm_clamped, _) = smooth_clamp_correlation(atm_rho, cfg.rho_max);
         let atm_is_clamped = atm_rho.abs() > soft_threshold;
         let atm_lo_viol = (atm_lo - sz0_v).max(0.0);
@@ -951,9 +1019,9 @@ pub fn try_calibrate_fx_triangle_local_corr<
         let mut rho_s = vec![T::zero(); nz];
         let mut max_cons_err = 0.0_f64;
 
-        // Forward march from t_0 = 0 to t_nt = T.
+        // March in t/T with widths σ√T. Keep quoted market slices annualized.
         for m in 1..=nt {
-            let h = times[m] - times[m - 1];
+            let h = (times[m] - times[m - 1]) / expiry;
             let rho_prev = &rho_loc_slices[m - 1];
             let pc_iters = cfg.predictor_corrector_steps;
 
@@ -977,6 +1045,7 @@ pub fn try_calibrate_fx_triangle_local_corr<
                             rho_s[k] = rho_prev[k] * w0 + rho_loc_curr[k] * w1;
                         }
                         let mut ops = FpTriangleStepOps {
+                            sqrt_t,
                             x_grid: &x_grid,
                             y_grid: &y_grid,
                             dx_w: &dx_w,
@@ -1002,7 +1071,6 @@ pub fn try_calibrate_fx_triangle_local_corr<
                         nx,
                         ny,
                         &dx,
-                        &dy,
                         &z_grid,
                         &diag_lookup,
                         &sig_x_slices[1],
@@ -1026,6 +1094,7 @@ pub fn try_calibrate_fx_triangle_local_corr<
                 rho_loc_curr.copy_from_slice(rho_prev);
                 for pc in 0..pc_iters {
                     let mut ops = FpTriangleStepOps {
+                        sqrt_t,
                         x_grid: &x_grid,
                         y_grid: &y_grid,
                         dx_w: &dx_w,
@@ -1056,7 +1125,6 @@ pub fn try_calibrate_fx_triangle_local_corr<
                         nx,
                         ny,
                         &dx,
-                        &dy,
                         &z_grid,
                         &diag_lookup,
                         &sig_x_slices[m],
@@ -1078,7 +1146,7 @@ pub fn try_calibrate_fx_triangle_local_corr<
             }
 
             q.copy_from_slice(&q_next);
-            let (m0, mx, my) = moment_check(&q, &exp_x, &exp_y, nx, ny);
+            let (m0, mx, my) = moment_check(&q, &exp_x, &exp_y, |&q| q);
             if ![m0, mx, my].iter().all(|v| v.all_lanes_finite()) {
                 return Err(FxTriangleError::NonFiniteOutput);
             }
@@ -1092,10 +1160,11 @@ pub fn try_calibrate_fx_triangle_local_corr<
             rho_loc_slices.push(rho_loc_curr.clone());
         }
 
-        let (m0, mx, my) = moment_check(&q, &exp_x, &exp_y, nx, ny);
+        let (m0, mx, my) = moment_check(&q, &exp_x, &exp_y, |&q| q);
         if q.iter().any(|v| !v.all_lanes_finite())
             || rho_loc_slices
                 .iter()
+                .chain(&rho_raw_slices)
                 .flatten()
                 .any(|v| !v.all_lanes_finite())
             || ![m0, mx, my].iter().all(|v| v.all_lanes_finite())
@@ -1207,9 +1276,6 @@ pub fn try_reprice_triangle_smiles_from_fp<T: Real>(
         let fwd_x = cal.market.forward_x(t);
         let fwd_y = cal.market.forward_y(t);
         let fwd_z = cal.market.forward_z(t);
-        let exp_x: Vec<f64> = cal.x_grid.iter().map(|&x| x.exp()).collect();
-        let exp_y: Vec<f64> = cal.y_grid.iter().map(|&y| y.exp()).collect();
-
         // Marginal cell masses for X and Y.
         let mut marg_x = vec![T::zero(); nx];
         let mut marg_y = vec![T::zero(); ny];
@@ -1228,13 +1294,8 @@ pub fn try_reprice_triangle_smiles_from_fp<T: Real>(
         for &kx in strikes_x {
             let is_call = kx.val() >= fwd_x.val();
             let mut undisc = T::zero();
-            for (i, &ex) in exp_x.iter().enumerate() {
-                let x_spot = fwd_x * ex;
-                let pay = if is_call {
-                    (x_spot - kx).max_val(T::zero())
-                } else {
-                    (kx - x_spot).max_val(T::zero())
-                };
+            for (i, &x) in cal.x_grid.iter().enumerate() {
+                let pay = intrinsic(TerminalLeg::new(fwd_x, x).gap(kx), is_call);
                 undisc += marg_x[i] * pay;
             }
             let iv = try_implied_black_vol_ift(fwd_x, kx, t, undisc, is_call)?;
@@ -1254,13 +1315,8 @@ pub fn try_reprice_triangle_smiles_from_fp<T: Real>(
         for &ky in strikes_y {
             let is_call = ky.val() >= fwd_y.val();
             let mut undisc = T::zero();
-            for (j, &ey) in exp_y.iter().enumerate() {
-                let y_spot = fwd_y * ey;
-                let pay = if is_call {
-                    (y_spot - ky).max_val(T::zero())
-                } else {
-                    (ky - y_spot).max_val(T::zero())
-                };
+            for (j, &y) in cal.y_grid.iter().enumerate() {
+                let pay = intrinsic(TerminalLeg::new(fwd_y, y).gap(ky), is_call);
                 undisc += marg_y[j] * pay;
             }
             let iv = try_implied_black_vol_ift(fwd_y, ky, t, undisc, is_call)?;
@@ -1281,16 +1337,12 @@ pub fn try_reprice_triangle_smiles_from_fp<T: Real>(
         for &kz in strikes_z {
             let is_call = kz.val() >= fwd_z.val();
             let mut undisc_c2 = T::zero();
-            for (i, &ex) in exp_x.iter().enumerate() {
-                let fz_ex = fwd_z * ex;
+            for (i, &x) in cal.x_grid.iter().enumerate() {
+                let a = TerminalLeg::new(fwd_z, x);
                 let row = i * ny;
-                for (j, &ey) in exp_y.iter().enumerate() {
-                    let kz_ey = kz * ey;
-                    let pay = if is_call {
-                        (fz_ex - kz_ey).max_val(T::zero())
-                    } else {
-                        (kz_ey - fz_ex).max_val(T::zero())
-                    };
+                for (j, &y) in cal.y_grid.iter().enumerate() {
+                    let b = TerminalLeg::new(kz, y);
+                    let pay = intrinsic(a.weighted(T::one(), b, -T::one(), T::zero()), is_call);
                     undisc_c2 += cal.terminal_masses_xy[row + j] * pay;
                 }
             }
@@ -1304,6 +1356,14 @@ pub fn try_reprice_triangle_smiles_from_fp<T: Real>(
             cross_z_implied_vols.push(iv);
         }
 
+        if leg_x_prices_c0
+            .iter()
+            .chain(&leg_y_prices_c0)
+            .chain(&cross_z_prices_c2)
+            .any(|v| !v.all_lanes_finite())
+        {
+            return Err(FxTriangleError::NonFiniteOutput);
+        }
         Ok(TriangleSmileRepricingReport {
             leg_x_strikes: strikes_x.to_vec(),
             leg_x_prices_c0,

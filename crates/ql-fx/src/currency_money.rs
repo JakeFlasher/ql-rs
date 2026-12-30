@@ -898,7 +898,13 @@ impl<T: Real> ExchangeRate<T> {
         let (source, target, rate) = if r1.source == r2.source {
             (r1.target, r2.target, r2.rate / r1.rate)
         } else if r1.source == r2.target {
-            (r1.target, r2.source, T::one() / (r1.rate * r2.rate))
+            let inverse = if (r1.rate.val() * r2.rate.val()).is_infinite() {
+                // Both factors exceed one. The reciprocal product can be subnormal.
+                (T::one() / r1.rate) / r2.rate
+            } else {
+                T::one() / (r1.rate * r2.rate)
+            };
+            (r1.target, r2.source, inverse)
         } else if r1.target == r2.source {
             (r1.source, r2.target, r1.rate * r2.rate)
         } else if r1.target == r2.target {

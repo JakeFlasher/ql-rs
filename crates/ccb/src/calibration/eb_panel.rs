@@ -198,64 +198,17 @@ fn trial(row: &EbTwoNameDeliveryPanelRow<'_>, x: &[f64]) -> Result<Trial, CbPric
     }
     for (p, v) in primitive {
         let shift = ordered_sum(v.into_iter());
-        use EbTwoNameRiskParameter::*;
-        let field = match p {
-            FlatVolatility => {
-                &mut t
-                    .market
-                    .equity_surface
-                    .as_mut()
-                    .ok_or_else(|| delivery_fit_error("missing EB volatility"))?
-                    .flat_volatility
-            }
-            IssuerIntensityPillar(k) => t
-                .model
-                .intensities
-                .issuer_only
-                .get_mut(k)
-                .ok_or_else(|| delivery_fit_error("issuer pillar"))?,
-            UnderlyingIntensityPillar(k) => t
-                .model
-                .intensities
-                .underlying_only
-                .get_mut(k)
-                .ok_or_else(|| delivery_fit_error("underlying pillar"))?,
-            CommonIntensityPillar(k) => t
-                .model
-                .intensities
-                .common
-                .get_mut(k)
-                .ok_or_else(|| delivery_fit_error("common pillar"))?,
-            IssuerOnlyStockLoss => &mut t.model.issuer_only_stock_loss,
-            LiveCashRecovery => match &mut t.model.live_default {
-                EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery } => recovery,
-                EbLiveDefaultSettlement::GreaterOfCashAndShares { cash_recovery, .. } => {
-                    cash_recovery
-                }
-                _ => return Err(delivery_fit_error("live cash recovery absent")),
-            },
-            PendingCashRecovery => match &mut t.delivery.issuer_default {
-                EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { recovery } => recovery,
-                EbPendingIssuerDefault::SegregatedShares {
-                    fixed_cash_recovery,
-                } => fixed_cash_recovery,
-            },
-            LiquidityOas => &mut t.spreads.liquidity_oas,
-            PendingBorrow => &mut t.spreads.pending_borrow_shift,
-            _ => match (&mut t.model.nondefault_jumps, p) {
-                (
-                    Some(CcbJumpModel::Merton { lambda, .. } | CcbJumpModel::Kou { lambda, .. }),
-                    JumpIntensity,
-                ) => lambda,
-                (Some(CcbJumpModel::Merton { mu_j, .. }), MertonMean) => mu_j,
-                (Some(CcbJumpModel::Merton { sigma_j, .. }), MertonStdDev) => sigma_j,
-                (Some(CcbJumpModel::Kou { p_up, .. }), KouUpProbability) => p_up,
-                (Some(CcbJumpModel::Kou { eta_up, .. }), KouUpDecay) => eta_up,
-                (Some(CcbJumpModel::Kou { eta_down, .. }), KouDownDecay) => eta_down,
-                _ => return Err(delivery_fit_error("incompatible EB jump loading")),
-            },
-        };
-        *field += shift;
+        match p {
+            EbTwoNameRiskParameter::LiquidityOas => t.spreads.liquidity_oas += shift,
+            EbTwoNameRiskParameter::PendingBorrow => t.spreads.pending_borrow_shift += shift,
+            _ => eb_rolling_panel::shift_market(
+                &mut t.market,
+                &mut t.model,
+                Some(&mut t.delivery),
+                p,
+                shift,
+            )?,
+        }
     }
     for (p, v) in pledged {
         let z = t
@@ -273,150 +226,169 @@ fn trial(row: &EbTwoNameDeliveryPanelRow<'_>, x: &[f64]) -> Result<Trial, CbPric
     }
     Ok(t)
 }
-/// Physical affine functionals; strict lower bounds are marked separately.
-fn physical(t: &Trial) -> Vec<(f64, f64, f64, bool)> {
-    let mut v = vec![
-        (
-            t.market.equity_surface.map_or(0.0, |s| s.flat_volatility),
-            0.0,
-            f64::INFINITY,
-            false,
-        ),
-        (t.model.issuer_only_stock_loss, 0.0, 1.0, false),
-        (
-            t.spreads.liquidity_oas,
-            f64::NEG_INFINITY,
-            f64::INFINITY,
-            false,
-        ),
-        (
-            t.spreads.pending_borrow_shift,
-            f64::NEG_INFINITY,
-            f64::INFINITY,
-            false,
-        ),
-    ];
-    for curve in [
-        &t.model.intensities.issuer_only,
-        &t.model.intensities.underlying_only,
-        &t.model.intensities.common,
-    ] {
-        v.extend(curve.iter().map(|x| (*x, 0.0, f64::INFINITY, false)));
+fn geometry(
+    row: &EbTwoNameDeliveryPanelRow<'_>,
+    cfg: &EbTwoNameDeliveryCalibrationConfig,
+) -> Result<EbPanelGeometry, CbPricingError> {
+    use EbTwoNameFitParameter as F;
+    use EbTwoNameRiskParameter as P;
+    row.market.validate_for_pricing()?;
+    let coefficients: Vec<_> = row
+        .loadings
+        .iter()
+        .flat_map(|l| {
+            l.parameter
+                .directions()
+                .into_iter()
+                .map(move |(p, a)| (l.column, p, a * l.coefficient))
+        })
+        .collect();
+    eb_rolling_panel::validate_hazard_box(
+        row.model,
+        &cfg.solver.bounds,
+        coefficients.iter().copied(),
+    )?;
+    if let Some(pledge) = row.pledge {
+        pledge.validate(row.model, row.delivery)?;
     }
-    match t.model.live_default {
+    let base = trial(row, &vec![0.0; cfg.solver.bounds.len()])?;
+    // Use the physical loading itself. A unit perturbation can round to
+    // zero at the base level even if a box endpoint violates the domain.
+    let range = |f: F, x: f64, l: f64, u: f64| {
+        let [lo, hi] = delivery_panel::loading_range(
+            &cfg.solver.bounds,
+            row.loadings
+                .iter()
+                .filter_map(|a| (a.parameter == f).then_some((a.column, a.coefficient))),
+        )?
+        .map(|v| x + v);
+        if !lo.is_finite() || !hi.is_finite() || lo < l || hi > u {
+            return Err(delivery_fit_error(
+                "EB parameter box violates affine physical domain",
+            ));
+        }
+        Ok([lo, hi])
+    };
+    let positive = |p, v| range(p, v, 0.0, f64::INFINITY);
+    let unrestricted = |p, v| range(p, v, f64::NEG_INFINITY, f64::INFINITY);
+    let fraction = |p, v| range(p, v, 0.0, 1.0);
+    let sigma = positive(
+        F::FlatVolatility,
+        base.market
+            .equity_surface
+            .map_or(0.0, |s| s.flat_volatility),
+    )?[1];
+    let oas = unrestricted(F::LiquidityOas, base.spreads.liquidity_oas)?;
+    let borrow = unrestricted(F::PendingBorrow, base.spreads.pending_borrow_shift)?;
+    fraction(F::IssuerOnlyStockLoss, base.model.issuer_only_stock_loss)?;
+    match base.model.live_default {
         EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery } => {
-            v.push((recovery, 0.0, 1.0, false))
+            fraction(F::LiveCashRecovery, recovery)?;
         }
         EbLiveDefaultSettlement::GreaterOfCashAndShares {
             cash_recovery,
             fraction_of_conversion_shares,
         } => {
-            v.push((cash_recovery, 0.0, 1.0, false));
-            v.push((fraction_of_conversion_shares, 0.0, 1.0, false));
+            fraction(F::LiveCashRecovery, cash_recovery)?;
+            if !(0.0..=1.0).contains(&fraction_of_conversion_shares) {
+                return Err(delivery_fit_error("invalid EB live share fraction"));
+            }
         }
         EbLiveDefaultSettlement::PostDefaultShares {
             fraction_of_conversion_shares,
-        } => v.push((fraction_of_conversion_shares, 0.0, 1.0, false)),
+        } => {
+            if !(0.0..=1.0).contains(&fraction_of_conversion_shares) {
+                return Err(delivery_fit_error("invalid EB live share fraction"));
+            }
+        }
     }
-    v.push((
-        match t.delivery.issuer_default {
-            EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { recovery } => recovery,
-            EbPendingIssuerDefault::SegregatedShares {
-                fixed_cash_recovery,
-            } => fixed_cash_recovery,
-        },
+    let pending = match base.delivery.issuer_default {
+        EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { recovery } => recovery,
+        EbPendingIssuerDefault::SegregatedShares {
+            fixed_cash_recovery,
+        } => fixed_cash_recovery,
+    };
+    range(
+        F::PendingCashRecovery,
+        pending,
         0.0,
-        if t.pledge.is_some() { 0.0 } else { 1.0 },
-        false,
-    ));
-    if let Some(j) = t.model.nondefault_jumps {
-        match j {
-            CcbJumpModel::Merton {
-                lambda,
-                mu_j,
-                sigma_j,
-            } => v.extend([
-                (lambda, 0.0, f64::INFINITY, false),
-                (mu_j, f64::NEG_INFINITY, f64::INFINITY, false),
-                (sigma_j, 0.0, f64::INFINITY, false),
-            ]),
-            CcbJumpModel::Kou {
-                lambda,
-                p_up,
-                eta_up,
-                eta_down,
-            } => v.extend([
-                (lambda, 0.0, f64::INFINITY, false),
-                (p_up, 0.0, 1.0, false),
-                (eta_up, 1.0, f64::INFINITY, true),
-                (eta_down, 0.0, f64::INFINITY, true),
-            ]),
+        if base.pledge.is_some() { 0.0 } else { 1.0 },
+    )?;
+    if let Some(p) = &base.pledge {
+        use EbPledgeRiskParameter as R;
+        positive(F::Pledge(R::LiveCoverage), p.live_coverage)?;
+        fraction(F::Pledge(R::LiquidationHaircut), p.liquidation_haircut)?;
+        fraction(
+            F::Pledge(R::PendingSegregatedFraction),
+            p.pending_segregated_fraction,
+        )?;
+        fraction(
+            F::Pledge(R::PendingUnsecuredRecovery),
+            p.pending_unsecured_recovery,
+        )?;
+        fraction(
+            F::Pledge(R::PendingFixedCashRecovery),
+            p.pending_fixed_cash_recovery,
+        )?;
+    }
+    let [low, high] = match base.model.nondefault_jumps {
+        Some(CcbJumpModel::Merton {
+            lambda,
+            mu_j,
+            sigma_j,
+        }) => {
+            let lambda = positive(F::JumpIntensity, lambda)?;
+            let mu = unrestricted(F::MertonMean, mu_j)?;
+            let sig = positive(F::MertonStdDev, sigma_j)?;
+            [0, 1].map(|i| CcbJumpModel::Merton {
+                lambda: lambda[i],
+                mu_j: mu[i],
+                sigma_j: sig[i],
+            })
         }
-    }
-    if let Some(p) = &t.pledge {
-        v.push((p.live_coverage, 0.0, f64::INFINITY, false));
-        v.extend(
-            [
-                p.liquidation_haircut,
-                p.pending_segregated_fraction,
-                p.pending_unsecured_recovery,
-                p.pending_fixed_cash_recovery,
-            ]
-            .map(|x| (x, 0.0, 1.0, false)),
-        );
-    }
-    v
-}
-fn geometry(
-    row: &EbTwoNameDeliveryPanelRow<'_>,
-    cfg: &EbTwoNameDeliveryCalibrationConfig,
-) -> Result<EbPanelGeometry, CbPricingError> {
-    let m = cfg.solver.bounds.len();
-    row.market.validate_for_pricing()?;
-    let curve = &row.model.intensities;
-    if curve.end_times.is_empty()
-        || curve.end_times.iter().any(|t| !t.is_finite() || *t <= 0.0)
-        || curve.end_times.windows(2).any(|w| w[0] >= w[1])
-        || [&curve.issuer_only, &curve.underlying_only, &curve.common]
-            .iter()
-            .any(|v| v.len() != curve.end_times.len())
-    {
-        return Err(delivery_fit_error("invalid EB panel intensity curve"));
-    }
-    if let Some(pledge) = row.pledge {
-        pledge.validate(row.model, row.delivery)?;
-    }
-    let zero = vec![0.0; m];
-    let base = trial(row, &zero)?;
-    let fields = physical(&base);
-    let mut coefficients = vec![vec![0.0; m]; fields.len()];
-    for j in 0..m {
-        let mut unit = zero.clone();
-        unit[j] = 1.0;
-        for (k, (x, _, _, _)) in physical(&trial(row, &unit)?).into_iter().enumerate() {
-            coefficients[k][j] = x - fields[k].0;
+        Some(CcbJumpModel::Kou {
+            lambda,
+            p_up,
+            eta_up,
+            eta_down,
+        }) => {
+            let lambda = positive(F::JumpIntensity, lambda)?;
+            let p = fraction(F::KouUpProbability, p_up)?;
+            let up = positive(F::KouUpDecay, eta_up)?;
+            let down = positive(F::KouDownDecay, eta_down)?;
+            if up[0] <= 1.0 || down[0] <= 0.0 {
+                return Err(delivery_fit_error("invalid EB jump decay box"));
+            }
+            [0, 1].map(|i| CcbJumpModel::Kou {
+                lambda: lambda[i],
+                p_up: p[i],
+                eta_up: up[i],
+                eta_down: down[i],
+            })
         }
-    }
-    let mut extrema = Vec::new();
-    for (k, &(b, l, u, strict)) in fields.iter().enumerate() {
-        let lo = b + ordered_sum(
-            coefficients[k]
-                .iter()
-                .zip(&cfg.solver.bounds)
-                .map(|(a, (l, u))| a * if *a >= 0.0 { *l } else { *u }),
-        );
-        let hi = b + ordered_sum(
-            coefficients[k]
-                .iter()
-                .zip(&cfg.solver.bounds)
-                .map(|(a, (l, u))| a * if *a >= 0.0 { *u } else { *l }),
-        );
-        if !lo.is_finite() || !hi.is_finite() || lo < l || hi > u || strict && lo <= l {
-            return Err(delivery_fit_error(
-                "EB parameter box violates affine physical domain",
-            ));
+        None => [zero_jump(); 2],
+    };
+    let mut hazard = 0.0;
+    for (pillar, curve) in [
+        (
+            P::IssuerIntensityPillar as fn(usize) -> P,
+            &row.model.intensities.issuer_only,
+        ),
+        (
+            P::UnderlyingIntensityPillar,
+            &row.model.intensities.underlying_only,
+        ),
+        (P::CommonIntensityPillar, &row.model.intensities.common),
+    ] {
+        for (k, &h) in curve.iter().enumerate() {
+            let max_shift = delivery_panel::loading_range(
+                &cfg.solver.bounds,
+                coefficients
+                    .iter()
+                    .filter_map(|&(j, p, a)| (p == pillar(k)).then_some((j, a))),
+            )?[1];
+            hazard += h + max_shift;
         }
-        extrema.push((lo, hi));
     }
     let n = &cfg.numerics;
     if n.spot_nodes < 3 || !n.log_half_width.is_finite() || n.log_half_width <= 0.0 {
@@ -448,70 +420,12 @@ fn geometry(
                 scale * (-width + 2.0 * width * i as f64 / (n.spot_nodes - 1) as f64).exp()
             }))
             .collect();
-    let mut low = base.model.nondefault_jumps.unwrap_or_else(zero_jump);
-    let mut high = low;
-    let jump_offset = 4
-        + 3 * base.model.intensities.common.len()
-        + match base.model.live_default {
-            EbLiveDefaultSettlement::GreaterOfCashAndShares { .. } => 2,
-            _ => 1,
-        }
-        + 1;
-    match (&mut low, &mut high) {
-        (
-            CcbJumpModel::Merton {
-                lambda: a,
-                mu_j: b,
-                sigma_j: c,
-            },
-            CcbJumpModel::Merton {
-                lambda: d,
-                mu_j: e,
-                sigma_j: f,
-            },
-        ) if base.model.nondefault_jumps.is_some() => {
-            *a = extrema[jump_offset].0;
-            *d = extrema[jump_offset].1;
-            *b = extrema[jump_offset + 1].0;
-            *e = extrema[jump_offset + 1].1;
-            *c = extrema[jump_offset + 2].0;
-            *f = extrema[jump_offset + 2].1;
-        }
-        (
-            CcbJumpModel::Kou {
-                lambda: a,
-                p_up: b,
-                eta_up: c,
-                eta_down: d,
-            },
-            CcbJumpModel::Kou {
-                lambda: e,
-                p_up: f,
-                eta_up: g,
-                eta_down: h,
-            },
-        ) => {
-            *a = extrema[jump_offset].0;
-            *e = extrema[jump_offset].1;
-            *b = extrema[jump_offset + 1].0;
-            *f = extrema[jump_offset + 1].1;
-            *c = extrema[jump_offset + 2].0;
-            *g = extrema[jump_offset + 2].1;
-            *d = extrema[jump_offset + 3].0;
-            *h = extrema[jump_offset + 3].1;
-        }
-        _ => {}
-    }
     let jump_cfg = JumpAfvPideConfig {
         jump_nodes: n.jump_nodes,
         jump_tail_tolerance: n.jump_tail_tolerance,
         ..Default::default()
     };
-    let jumps = PreparedJumpGeometry::new(low, high, extrema[0].1, &jump_cfg)?;
-    let hazard = extrema[4..4 + 3 * base.model.intensities.common.len()]
-        .iter()
-        .map(|(_, u)| *u)
-        .sum::<f64>();
+    let jumps = PreparedJumpGeometry::new(low, high, sigma, &jump_cfg)?;
     let jump_bound = match high {
         CcbJumpModel::Merton {
             lambda,
@@ -553,7 +467,7 @@ fn geometry(
                 + row.market.average_borrow_rate(w[0], w[1]).abs()
         })
         .fold(0.0, f64::max);
-    let drift = rates + hazard + jump_bound + extrema[3].0.abs().max(extrema[3].1.abs());
+    let drift = rates + hazard + jump_bound + borrow[0].abs().max(borrow[1].abs());
     let mut bound = 1.0_f64;
     for i in 1..spots.len() {
         let s = spots[i];
@@ -564,14 +478,10 @@ fn geometry(
             down
         };
         bound = bound.max(
-            extrema[0].1.powi(2) * s * s / (down * up)
-                + drift * s / down.min(up)
-                + hazard
-                + jump_bound,
+            sigma.powi(2) * s * s / (down * up) + drift * s / down.min(up) + hazard + jump_bound,
         );
     }
-    let uniformization_rate =
-        1.25 * (bound + rates + extrema[2].0.abs().max(extrema[2].1.abs()) + 1.0);
+    let uniformization_rate = 1.25 * (bound + rates + oas[0].abs().max(oas[1].abs()) + 1.0);
     if !uniformization_rate.is_finite() || spots.iter().any(|s| !s.is_finite()) {
         return Err(delivery_fit_error("unrepresentable EB box geometry"));
     }
@@ -669,40 +579,22 @@ fn native_quote(
         ..*row
     };
     let base = trial(&r, &[])?;
-    let value_at = |z| -> Result<f64, CbPricingError> {
+    let z = delivery_panel::delivery_oas_root(reference.bracket, |z| {
         let mut t = base.clone();
         t.spreads.liquidity_oas += z;
-        let p = price(&r, &t, n, g, &[], &[])?.pricing;
-        Ok(p.dirty_value - value)
-    };
-    if value_at(lo)? < 0.0 || value_at(hi)? > 0.0 {
-        return Err(delivery_fit_error("EB OAS outside reference bracket"));
-    }
-    let mut error = None;
-    let z = ql_math::brent_solve(
-        |z| match value_at(z) {
-            Ok(f) => f,
-            Err(e) => {
-                error = Some(e);
-                f64::NAN
-            }
-        },
-        lo,
-        hi,
-        1e-13,
-        100,
-    );
-    if let Some(e) = error {
-        return Err(e);
-    }
-    let z = z.map_err(|_| delivery_fit_error("EB OAS root failed"))?;
+        let residual = price(&r, &t, n, g, &[], &[])?.pricing.dirty_value - value;
+        if (z == lo && residual < 0.0) || (z == hi && residual > 0.0) {
+            return Err(delivery_fit_error("EB OAS outside reference bracket"));
+        }
+        Ok(residual)
+    })?;
     let mut t = base;
     t.spreads.liquidity_oas += z;
     let p = price(&r, &t, n, g, &[EbTwoNameRiskParameter::LiquidityOas], &[])?.pricing;
     let slope = p.sensitivities[0]
         .price
         .ok_or_else(|| delivery_fit_error("EB OAS tangent unavailable"))?;
-    if slope >= -1e-12 {
+    if !slope.is_finite() || slope >= -1e-12 {
         return Err(delivery_fit_error("singular EB OAS reference"));
     }
     let status = p.sensitivities[0].status;
@@ -737,18 +629,7 @@ fn evaluate_inner(
 ) -> Result<DeliveryEvaluation, CbPricingError> {
     let n = x.len();
     let c = cfg.solver.shared();
-    let mut e = DeliveryEvaluation {
-        quotes: vec![],
-        residuals: vec![],
-        cash: vec![],
-        jac: vec![],
-        cash_jac: vec![],
-        data: vec![],
-        robust: vec![],
-        status: vec![],
-        objective: 0.0,
-    };
-    let mut losses = vec![];
+    let mut e = DeliveryEvaluation::default();
     for (row, g) in rows.iter().zip(grids) {
         let t = trial(row, x)?;
         let mut dirs = vec![];
@@ -778,74 +659,75 @@ fn evaluate_inner(
             pderiv = r.pledge_sensitivities;
             value = Some(r.pricing);
         }
-        let value = value.unwrap();
+        let value = value.ok_or_else(|| delivery_fit_error("missing EB valuation"))?;
         let (q, slope, quote_status) = native_quote(row, value.dirty_value, &cfg.numerics, g)?;
-        let mut jac = vec![0.0; n];
-        let mut cash = jac.clone();
-        let mut status = DeliveryDerivativeStatus::SmoothBranch;
-        status = merge_delivery_status(status, quote_status);
+        let mut columns = vec![Vec::new(); n];
+        let mut status = quote_status;
         for l in row.loadings.iter().filter(|l| l.coefficient != 0.0) {
             let mut dd = vec![];
             for (p, a) in l.parameter.directions() {
-                let s = deriv.iter().find(|s| s.parameter == p).unwrap();
+                let s = deriv
+                    .iter()
+                    .find(|s| s.parameter == p)
+                    .ok_or_else(|| delivery_fit_error("missing EB tangent"))?;
                 dd.push((s.price, s.cash_component, s.status, a));
             }
             if let EbTwoNameFitParameter::Pledge(p) = l.parameter {
-                let s = pderiv.iter().find(|s| s.parameter == p).unwrap();
+                let s = pderiv
+                    .iter()
+                    .find(|s| s.parameter == p)
+                    .ok_or_else(|| delivery_fit_error("missing EB pledge tangent"))?;
                 dd.push((s.price, s.cash_component, s.status, 1.0));
             }
             for (dv, db, st, a) in dd {
-                jac[l.column] += slope
-                    * l.coefficient
-                    * a
-                    * dv.ok_or_else(|| delivery_fit_error("nonsmooth EB trial direction"))?;
-                cash[l.column] += l.coefficient
-                    * a
-                    * db.ok_or_else(|| delivery_fit_error("nonsmooth EB trial cash direction"))?;
+                let coefficient = l.coefficient * a;
+                columns[l.column].push((
+                    coefficient
+                        * dv.ok_or_else(|| delivery_fit_error("nonsmooth EB trial direction"))?,
+                    coefficient
+                        * db.ok_or_else(|| {
+                            delivery_fit_error("nonsmooth EB trial cash direction")
+                        })?,
+                ));
                 status = merge_delivery_status(status, st);
             }
         }
-        let (target, weight, scale) = row.quote.data();
-        let residual = (q - target) / scale;
-        let delta = c.huber_delta.unwrap_or(f64::INFINITY);
-        let robust = if residual.abs() > delta {
-            delta / residual.abs()
-        } else {
-            1.0
-        };
-        losses.push(
-            weight
-                * if residual.abs() > delta {
-                    delta * (residual.abs() - 0.5 * delta)
-                } else {
-                    0.5 * residual * residual
-                },
-        );
-        e.data.push(
-            jac.iter()
-                .zip(&c.scales)
-                .map(|(j, a)| weight.sqrt() * j * a / scale)
-                .collect(),
-        );
+        let (mut jac, cash) = eb_rolling_panel::column_tangents(columns);
+        for v in &mut jac {
+            *v *= slope;
+        }
         e.quotes.push(q);
-        e.residuals.push(residual);
         e.cash.push(value.cash_component);
         e.jac.push(jac);
         e.cash_jac.push(cash);
-        e.robust.push(robust);
         e.status.push(status);
     }
-    losses.extend(
-        (0..n).map(|j| {
-            0.5 * c.prior_precision[j] * ((x[j] - c.prior_center[j]) / c.scales[j]).powi(2)
-        }),
-    );
-    e.objective = ordered_sum(losses.into_iter());
-    if !e.objective.is_finite() || e.data.iter().flatten().any(|x| !x.is_finite()) {
-        return Err(CbPricingError::NonFiniteResult);
-    }
-    Ok(e)
+    Ok(e.finish(rows.iter().map(|r| r.quote), &c, x))
 }
+
+fn grouped_loadings(
+    row: &EbTwoNameDeliveryPanelRow<'_>,
+    n: usize,
+) -> Result<Vec<EbTwoNameParameterLoading>, CbPricingError> {
+    let terms = bond_halt_queue_panel::grouped_loadings(
+        row.loadings
+            .iter()
+            .map(|l| (l.column, l.parameter, l.coefficient)),
+        n,
+    )
+    .map_err(|e| delivery_fit_error(&e.to_string()))?;
+    Ok(terms
+        .into_iter()
+        .map(
+            |(column, parameter, coefficient)| EbTwoNameParameterLoading {
+                column,
+                parameter,
+                coefficient,
+            },
+        )
+        .collect())
+}
+
 pub fn calibrate_eb_two_name_delivery_panel_joint(
     rows: &[EbTwoNameDeliveryPanelRow<'_>],
     config: &EbTwoNameDeliveryCalibrationConfig,
@@ -860,19 +742,14 @@ pub fn calibrate_eb_two_name_delivery_panel_joint(
     {
         return Err(CbPricingError::ResourceLimit("EB panel storage".into()));
     }
-    if cfg.bounds.is_empty() || !quotes.iter().any(|q| q.data().1 > 0.0) {
+    if cfg.bounds.is_empty() {
         return Err(delivery_fit_error(
-            "EB panel requires 1..32 coordinates and positive data weight",
+            "EB panel requires a fitted or pinned coordinate",
         ));
     }
+    let mut loadings = Vec::with_capacity(rows.len());
     for row in rows {
-        let (target, w, s) = row.quote.data();
-        if !target.is_finite() || !w.is_finite() || w < 0.0 || !s.is_finite() || s <= 0.0 {
-            return Err(delivery_fit_error("invalid EB quote"));
-        }
-        if let DeliveryFitQuote::Bond { quote, .. } = row.quote {
-            validate_joint_quote(&quote, &CbCalibrationObjective::default())?;
-        }
+        loadings.push(grouped_loadings(row, cfg.bounds.len())?);
         if matches!(row.quote, DeliveryFitQuote::Bond { .. })
             && !matches!(
                 row.instrument,
@@ -882,13 +759,21 @@ pub fn calibrate_eb_two_name_delivery_panel_joint(
             return Err(delivery_fit_error("anchor/frozen EB quote units"));
         }
     }
+    let rows = rows
+        .iter()
+        .zip(&loadings)
+        .map(|(row, l)| EbTwoNameDeliveryPanelRow {
+            loadings: l,
+            ..*row
+        })
+        .collect::<Vec<_>>();
     let grids = rows
         .iter()
         .map(|r| geometry(r, config))
         .collect::<Result<Vec<_>, _>>()?;
     bounded_delivery_fit(&quotes, &cfg, |x, refine, work| {
         if !refine {
-            return evaluate(rows, config, &grids, x, work);
+            return evaluate(&rows, config, &grids, x, work);
         }
         let mut n = config.numerics.clone();
         n.spot_nodes = n
@@ -908,7 +793,7 @@ pub fn calibrate_eb_two_name_delivery_panel_joint(
             .iter()
             .map(|r| geometry(r, &fine))
             .collect::<Result<Vec<_>, _>>()?;
-        evaluate(rows, &fine, &grids, x, work)
+        evaluate(&rows, &fine, &grids, x, work)
     })
 }
 
@@ -959,6 +844,11 @@ pub fn solve_eb_two_name_oas_pledge_and_cojump_basis(
         if !matches!(row.instrument, EbTwoNamePanelInstrument::Bond(_)) {
             continue;
         }
+        let loadings = grouped_loadings(row, fit.fitted_shifts.len())?;
+        let row = &EbTwoNameDeliveryPanelRow {
+            loadings: &loadings,
+            ..*row
+        };
         let g = geometry(row, &config.calibration)?;
         let full = trial(row, &fit.fitted_shifts)?;
         let mut independent = full.clone();
@@ -1010,55 +900,41 @@ pub fn solve_eb_two_name_oas_pledge_and_cojump_basis(
         let c = price(row, &marked, n, &g, &[], &[])?.pricing.dirty_value;
         let l = price(row, &full, n, &g, &[], &[])?.pricing.dirty_value;
         let stage_values = [d, e, p, c, l];
-        let strip: Vec<_> = row
-            .contract
-            .event_book
-            .events
-            .iter()
-            .filter(|e| {
-                e.date >= row.contract.valuation_date
-                    && matches!(
-                        e.kind,
-                        crate::events::EventKind::Coupon | crate::events::EventKind::Redemption
-                    )
-            })
-            .map(|e| {
-                (
-                    (e.date - row.contract.valuation_date) as f64 / 365.0,
-                    e.cash_amount,
-                )
-            })
-            .collect();
-        if strip.iter().any(|(_, c)| !c.is_finite() || *c < 0.0)
-            || !strip.iter().any(|(t, c)| *t > 0.0 && *c > 0.0)
-        {
-            return Err(delivery_fit_error(
-                "debt reference requires positive promised cashflows",
-            ));
+        let strip = eb_rolling_panel::debt_reference(row.contract, row.market)?;
+        let live = matches!(
+            row.instrument,
+            EbTwoNamePanelInstrument::Bond(EbTwoNameClaim::LiveConvertible)
+        );
+        // The debt comparator itself is live even for a frozen election.
+        let mut targets = stage_values;
+        for (i, v) in targets.iter_mut().enumerate() {
+            if live || i == 0 {
+                *v -= strip.opening;
+            }
         }
-        let c0: f64 = strip
-            .iter()
-            .filter(|(t, _)| *t == 0.0)
-            .map(|(_, c)| *c)
-            .sum();
         let reference = |z: f64| {
-            ordered_sum(
-                strip
-                    .iter()
-                    .map(|(t, c)| c * row.market.discount_factor(*t) * (-z * t).exp()),
+            let pv = ordered_sum(strip.future.iter().map(|(t, c)| c * (-z * t).exp()));
+            pv.is_finite()
+                .then_some(pv)
+                .ok_or(CbPricingError::NonFiniteResult)
+        };
+        let outside = || {
+            CbPricingError::InvalidRequest(
+                "stage outside positive debt-equivalent strip bracket".into(),
             )
         };
-        let mut stage_debt_equivalent_oas = [0.0; 5];
-        for (j, value) in stage_values.iter().enumerate() {
-            if *value <= c0 || reference(lo) < *value || reference(hi) > *value {
-                return Err(CbPricingError::InvalidRequest(
-                    "stage outside positive debt-equivalent strip bracket".into(),
-                ));
-            }
-            stage_debt_equivalent_oas[j] =
-                ql_math::brent_solve(|z| reference(z) - value, lo, hi, 1e-14, 128)
-                    .map_err(|_| delivery_fit_error("debt-equivalent spread root failed"))?;
-        }
+        let stage_debt_equivalent_oas = bond_halt_queue_panel::spread_roots(
+            &targets,
+            (lo, hi),
+            1e-14,
+            reference,
+            outside,
+            |e| match e {
+                ql_math::MathError::NotBracketed => outside(),
+                _ => delivery_fit_error("debt-equivalent spread root failed"),
+            },
+        )
+        .map_err(|(_, e)| e)?;
         let differences = |a: [f64; 5]| [a[0], a[1] - a[0], a[2] - a[1], a[3] - a[2], a[4] - a[3]];
         let price_components = differences(stage_values);
         let spread_components = differences(stage_debt_equivalent_oas);

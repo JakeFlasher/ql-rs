@@ -5,13 +5,29 @@
 //! branching, and Giles (2008) Brownian-bridge midpoint coupling for continuous
 //! knock-out barriers, paired with exact first-macro-step likelihood ratio
 //! (LRM) scores and pathwise automatic differentiation.
+//!
+//! With total GBM log variance at most machine epsilon, digital risks and
+//! Vibrato prices use the Gaussian limit with the grid's second-order log
+//! correction. Hard indicators still sample their payoffs. The integrated
+//! estimate has no sampling error, but can retain a discretization bias.
+//! For deterministic Heston variance, Vibrato integrates both spot drivers.
+//!
+//! For GBM digitals, the identity Vega = σ T S² Gamma applies to exact
+//! log-Euler. On Euler and Milstein grids the estimator integrates the first
+//! Gaussian score conditional on later shocks, including the derivative of
+//! each discrete multiplier. Discretely monitored Milstein barriers include
+//! the derivative of the Gaussian crossing threshold.
 
-use crate::MonteCarloMoments;
 use crate::mlmc::{
-    MlmcConfig, MlmcDiagnostics, MlmcError, MlmcLevelReport, MlmcReport, adaptive_mlmc_with_cost,
+    LevelTracker, MlmcConfig, MlmcDiagnostics, MlmcError, MlmcReport, adaptive_mlmc_with_cost,
 };
-use ql_ad::{Dual2, Real, TapeScope};
-use ql_math::{PhiloxRng, norm_cdf, norm_pdf};
+use crate::{
+    MonteCarloMoments,
+    paths::{gbm_origin, gbm_step, spot_from_log_return},
+    sample_moments::{AntitheticMean, OrderedSum},
+};
+use ql_ad::{Dual, Dual2, Real, TapeScope};
+use ql_math::{PhiloxRng, norm_cdf, norm_pdf, scaled_math::log_ratio};
 use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
 const MAX_MLMC_LEVEL: usize = 16;
@@ -207,6 +223,8 @@ pub struct MlmcLevelRateStats {
     pub samples: usize,
     pub mean: f64,
     pub mean_se: f64,
+    /// Sample variance of the correction, which may round to zero even
+    /// when `mean_se` is positive. The rate fit uses the latter in this case.
     pub variance: f64,
     pub cost: f64,
     pub fine_mean: f64,
@@ -644,9 +662,16 @@ fn gbm_step_f64(
     match scheme {
         GbmScheme::ExactLogEuler => {
             let expo = (r_minus_q - 0.5 * sigma * sigma) * h + sigma * dw;
-            let mult = expo.exp();
-            let s_next = s * mult;
-            let ds_next = ds_dsigma * mult + s_next * (dw - sigma * h);
+            let (s_next, ds_grown) = if expo.abs() <= 700. {
+                let mult = expo.exp();
+                (s * mult, ds_dsigma * mult)
+            } else {
+                (
+                    spot_from_log_return(s, expo),
+                    spot_from_log_return(ds_dsigma, expo),
+                )
+            };
+            let ds_next = ds_grown + s_next * (dw - sigma * h);
             (s_next, ds_next)
         }
         GbmScheme::AntitheticMilstein => {
@@ -670,6 +695,16 @@ fn gbm_step_f64(
 }
 
 #[inline]
+fn midpoint<T: Real>(a: T, b: T) -> T {
+    let pair = a + b;
+    if pair.all_lanes_finite() {
+        pair * 0.5
+    } else {
+        a * 0.5 + b * 0.5
+    }
+}
+
+#[inline]
 fn gbm_step_real<T: Real>(s: T, r_minus_q: T, sigma: T, h: T, dw: T, scheme: GbmScheme) -> T {
     if s.val() == 0.0 {
         return T::zero();
@@ -677,7 +712,7 @@ fn gbm_step_real<T: Real>(s: T, r_minus_q: T, sigma: T, h: T, dw: T, scheme: Gbm
     match scheme {
         GbmScheme::ExactLogEuler => {
             let expo = (r_minus_q - sigma * sigma * 0.5) * h + sigma * dw;
-            s * expo.exp()
+            spot_from_log_return(s, expo)
         }
         GbmScheme::AntitheticMilstein => {
             let mult = T::one() + r_minus_q * h + sigma * dw + sigma * sigma * (dw * dw - h) * 0.5;
@@ -696,6 +731,77 @@ fn gbm_step_real<T: Real>(s: T, r_minus_q: T, sigma: T, h: T, dw: T, scheme: Gbm
             }
         }
     }
+}
+
+// A rounded level can equal the strike on both signs of a nonzero move.
+// Keep the displacement from spot on narrow one-asset terminal paths.
+fn terminal_origin<T: Real>(spec: &GbmBasketMlmcSpec<T>, strike: T) -> T {
+    let t = spec.maturity.val();
+    gbm_origin(
+        spec.spots[0],
+        strike,
+        (spec.rate.val() - spec.dividends[0].val()) * t,
+        spec.vols[0].val() * t.sqrt(),
+        1,
+    )
+}
+
+// Subtract the initial basket in one reduction, before introducing the
+// small path displacements. The same calculation retains active weights.
+fn shifted_strike<T: Real>(spec: &GbmBasketMlmcSpec<T>, strike: T, basket: bool) -> Option<T> {
+    if !basket {
+        let origin = terminal_origin(spec, strike);
+        return (origin.val() != 0.).then(|| strike - origin);
+    }
+    let t = spec.maturity.val();
+    if spec.vols.iter().zip(&spec.dividends).any(|(v, q)| {
+        !crate::paths::small_gbm_moves((spec.rate.val() - q.val()) * t, v.val() * t.sqrt(), 1)
+    }) {
+        return None;
+    }
+    let mut terms = Vec::with_capacity(spec.spots.len() + 1);
+    terms.push((ql_ad::ScaledJetCoeff::from_f64(1.), [strike, T::one()]));
+    for (&s, &w) in spec.spots.iter().zip(&spec.weights) {
+        terms.push((ql_ad::ScaledJetCoeff::from_f64(-1.), [s, w]));
+    }
+    Some(ql_ad::sum_products(&terms))
+}
+
+fn terminal_step<T: Real>(s: T, origin: T, rq: T, sig: T, h: T, dw: T, scheme: GbmScheme) -> T {
+    if origin.val() == 0. {
+        return gbm_step_real(s, rq, sig, h, dw, scheme);
+    }
+    let change = match scheme {
+        GbmScheme::ExactLogEuler => {
+            return gbm_step(s, (rq - sig * sig * 0.5) * h + sig * dw, origin);
+        }
+        GbmScheme::EulerMaruyama => rq * h + sig * dw,
+        GbmScheme::AntitheticMilstein => rq * h + sig * dw + sig * sig * (dw * dw - h) * 0.5,
+    };
+    s + (origin + s) * change
+}
+
+// Keep the sampled path arithmetic where the ordinary ratio is
+// well-resolved. Near equality or extreme scales need the shared log ratio.
+#[inline]
+fn path_log_ratio<T: Real>(num: T, den: T) -> T {
+    let (a, b) = (num.val(), den.val());
+    if (a - b).abs() <= f64::EPSILON.sqrt() * b || a.min(b) < 1e-50 || a.max(b) > 1e50 {
+        log_ratio(num, den)
+    } else {
+        (num / den).ln()
+    }
+}
+
+#[inline]
+fn bridge_probabilities<T: Real>(expo: T) -> (T, T) {
+    let hit = (-expo).exp();
+    let survive = if expo.val() < f64::EPSILON.sqrt() {
+        -(-expo).exp_m1()
+    } else {
+        T::one() - hit
+    };
+    (survive, hit)
 }
 
 #[inline]
@@ -720,8 +826,8 @@ fn barrier_bridge_s0_log_derivs(
     if s0 <= 0.0 || s1 <= 0.0 {
         return (1.0, 0.0, 0.0);
     }
-    let u = (s0 / barrier).ln();
-    let v = (s1 / barrier).ln();
+    let u = path_log_ratio(s0, barrier);
+    let v = path_log_ratio(s1, barrier);
     let var = sigma * sigma * h;
     if var <= 0.0 {
         return (1.0, 0.0, 0.0);
@@ -734,8 +840,7 @@ fn barrier_bridge_s0_log_derivs(
     if !a.is_finite() {
         return (1.0, 0.0, 0.0);
     }
-    let e = (-expo).exp();
-    let p = 1.0 - e;
+    let (p, e) = bridge_probabilities(expo);
     let dp_log = a * e;
     let d2p_log = -dp_log * (1.0 + a);
     (p, dp_log, d2p_log)
@@ -761,8 +866,8 @@ fn barrier_bridge_sigma_deriv(
     if sa <= 0.0 || sb <= 0.0 {
         return (1.0, 0.0);
     }
-    let u = (sa / barrier).ln();
-    let v = (sb / barrier).ln();
+    let u = path_log_ratio(sa, barrier);
+    let v = path_log_ratio(sb, barrier);
     let var = sigma * sigma * h;
     if var <= 0.0 {
         return (1.0, 0.0);
@@ -771,8 +876,7 @@ fn barrier_bridge_sigma_deriv(
     if !expo.is_finite() || expo > 700.0 {
         return (1.0, 0.0);
     }
-    let e = (-expo).exp();
-    let p = 1.0 - e;
+    let (p, e) = bridge_probabilities(expo);
     let du = dsa / sa;
     let dv = dsb / sb;
     let dexpo = (2.0 * (du * v + u * dv)) / var - (2.0 * expo / sigma);
@@ -796,7 +900,7 @@ fn barrier_bridge_ln_var(ln_sa: f64, ln_sb: f64, ln_barrier: f64, var: f64, is_d
     if !alive_a || !alive_b {
         return 0.0;
     }
-    if var <= 1e-30 {
+    if var <= 0. {
         return 1.0;
     }
     let u = ln_sa - ln_barrier;
@@ -805,7 +909,7 @@ fn barrier_bridge_ln_var(ln_sa: f64, ln_sb: f64, ln_barrier: f64, var: f64, is_d
     if !expo.is_finite() || expo > 700.0 {
         return 1.0;
     }
-    1.0 - (-expo).exp()
+    bridge_probabilities(expo).0
 }
 
 /// Intra-step Brownian-bridge survival probability and its tangent derivative in log-spot
@@ -835,7 +939,7 @@ fn barrier_bridge_ln_var_deriv(
     if !alive_a || !alive_b {
         return (0.0, 0.0);
     }
-    if var <= 1e-30 {
+    if var <= 0. {
         return (1.0, 0.0);
     }
     let u = ln_sa - ln_barrier;
@@ -844,20 +948,10 @@ fn barrier_bridge_ln_var_deriv(
     if !expo.is_finite() || expo > 700.0 {
         return (1.0, 0.0);
     }
-    let e = (-expo).exp();
+    let (p, e) = bridge_probabilities(expo);
     let dexpo = (2.0 * (dln_sa * v + u * dln_sb) - expo * dvar) / var;
     let dp = if dexpo.is_finite() { e * dexpo } else { 0.0 };
-    (1.0 - e, dp)
-}
-
-#[inline]
-fn safe_log_ratio_real<T: Real>(num: T, den: T) -> T {
-    let rv = num.val() / den.val();
-    if rv > 0.0 && rv.is_finite() {
-        (num / den).ln()
-    } else {
-        num.ln() - den.ln()
-    }
+    (p, dp)
 }
 
 #[inline]
@@ -874,13 +968,13 @@ fn barrier_bridge_real<T: Real>(sa: T, sb: T, barrier: T, sigma: T, h: T, is_dow
     if var.val() <= 0.0 {
         return T::one();
     }
-    let u = safe_log_ratio_real(sa, barrier);
-    let v = safe_log_ratio_real(sb, barrier);
+    let u = path_log_ratio(sa, barrier);
+    let v = path_log_ratio(sb, barrier);
     let expo = (u * v * 2.0) / var;
     if !expo.val().is_finite() || expo.val() > 700.0 {
         return T::one();
     }
-    T::one() - (-expo).exp()
+    bridge_probabilities(expo).0
 }
 
 #[inline]
@@ -888,13 +982,7 @@ fn digital_d(s: f64, strike: f64, r_minus_q: f64, sigma: f64, h: f64) -> f64 {
     if s <= 0.0 {
         return f64::NEG_INFINITY;
     }
-    let ratio = s / strike;
-    let log_ratio = if ratio > 0.0 && ratio.is_finite() {
-        ratio.ln()
-    } else {
-        s.ln() - strike.ln()
-    };
-    let num = log_ratio + (r_minus_q - 0.5 * sigma * sigma) * h;
+    let num = path_log_ratio(s, strike) + (r_minus_q - 0.5 * sigma * sigma) * h;
     let sd = sigma * h.sqrt();
     if sd <= 0.0 {
         if num >= 0.0 {
@@ -909,7 +997,7 @@ fn digital_d(s: f64, strike: f64, r_minus_q: f64, sigma: f64, h: f64) -> f64 {
 
 #[inline]
 fn digital_d_real<T: Real>(s: T, strike: T, r_minus_q: T, sigma: T, h: T) -> T {
-    let log_ratio = safe_log_ratio_real(s, strike);
+    let log_ratio = path_log_ratio(s, strike);
     (log_ratio + (r_minus_q - sigma * sigma * 0.5) * h) / (sigma * h.sqrt())
 }
 
@@ -921,31 +1009,156 @@ fn digital_prob_real<T: Real>(s: T, strike: T, r_minus_q: T, sigma: T, h: T, dir
     (digital_d_real(s, strike, r_minus_q, sigma, h) * dir).norm_cdf()
 }
 
-/// Dimensionless first-macro-step log-spot LRM weights `(s0 * w_delta, s0^2 * w_gamma)`.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn compute_lrm_log_weights(
-    z0: &[f64],
-    corr: &ValidatedCorr,
-    vols: &[f64],
-    h0: f64,
-    eta: &mut [f64],
-    w_delta_log: &mut [f64],
-    w_gamma_log: &mut [f64],
-) {
-    corr.solve_lt(z0, eta);
-    let sqrt_h0 = h0.sqrt();
-    for i in 0..corr.dim {
-        let sig_sh = vols[i] * sqrt_h0;
-        if sig_sh < TINY_VOL_TOL {
-            w_delta_log[i] = 0.0;
-            w_gamma_log[i] = 0.0;
-        } else {
-            w_delta_log[i] = eta[i] / sig_sh;
-            w_gamma_log[i] =
-                ((eta[i] * eta[i] - corr.inv_diag[i] - sig_sh * eta[i]) / sig_sh) / sig_sh;
-        }
+fn vibrato_digital<T: Real>(
+    payoff: &MlmcPayoff<T>,
+    method: MlmcDiscontinuousMethod,
+) -> Option<(T, T, f64)> {
+    if !matches!(
+        method,
+        MlmcDiscontinuousMethod::VibratoSplit | MlmcDiscontinuousMethod::VibratoAdaptiveBranch
+    ) {
+        return None;
     }
+    digital_terms(payoff)
+}
+
+fn digital_terms<T: Real>(payoff: &MlmcPayoff<T>) -> Option<(T, T, f64)> {
+    match *payoff {
+        MlmcPayoff::DigitalCall { strike, payout } => Some((strike, payout, 1.)),
+        MlmcPayoff::DigitalPut { strike, payout } => Some((strike, payout, -1.)),
+        _ => None,
+    }
+}
+
+struct DigitalLaw<T> {
+    log_forward: T,
+    shape: T,
+    sd: T,
+    cash: T,
+    dir: f64,
+}
+
+impl<T: Real> DigitalLaw<T> {
+    fn price(&self) -> T {
+        let m = self.log_forward.val();
+        let sd = self.sd.val();
+        if sd == 0. || (m / sd).is_infinite() {
+            return if self.dir * m > 0. {
+                self.cash
+            } else {
+                T::zero()
+            };
+        }
+        let d2 = self.log_forward / self.sd - self.sd * 0.5;
+        let d = if d2.val().abs() < 40. {
+            d2 + self.shape * self.sd * (d2 * d2 - 1.)
+        } else {
+            d2
+        };
+        self.cash * (d * self.dir).norm_cdf()
+    }
+}
+
+impl DigitalLaw<f64> {
+    fn greeks(&self, spot: f64, d_sd: f64) -> (f64, f64, f64, f64) {
+        let shape = self.shape;
+        let p = self.price();
+        if self.sd == 0. {
+            return (p, 0., 0., 0.);
+        }
+        let z = self.log_forward / self.sd;
+        let d2 = z - 0.5 * self.sd;
+        if d2.abs() >= 40. {
+            return (p, 0., 0., 0.);
+        }
+        let d = d2 + shape * self.sd * (d2 * d2 - 1.);
+        let density = self.dir * self.cash * norm_pdf(d);
+        if density == 0. {
+            return (p, 0., 0., 0.);
+        }
+        let d1_over_sd = z / self.sd + 0.5;
+        let delta = (density / spot) / self.sd;
+        if shape != 0. {
+            let slope = 1. + 2. * shape * self.sd * d2;
+            let curvature = 2. * shape - slope - d / self.sd * slope * slope;
+            let tangent = shape * (d2 * d2 - 1.) - slope * d1_over_sd;
+            return (
+                p,
+                delta * slope,
+                delta * curvature / spot,
+                density * tangent * d_sd,
+            );
+        }
+        (
+            p,
+            delta,
+            -delta * d1_over_sd / spot,
+            -density * d1_over_sd * d_sd,
+        )
+    }
+}
+
+// For a discrete multiplier a + sigma sqrt(h) Z + m sigma² h (Z²-1)/2,
+// m = 0 for Euler and 1 for Milstein. The centered quadratic log term is
+// sigma² h (m a - 1) (Z²-1)/(2 a²). Conditional on the standardized linear
+// sum D at exercise, E[Z²-1 | D] = h (D²-1)/(a² V), V the sum of h/a².
+// This term survives in ATM Vega and Gamma as volatility tends to zero.
+fn narrow_gbm_digital<T: Real>(
+    spec: &GbmBasketMlmcSpec<T>,
+    payoff: &MlmcPayoff<T>,
+    method: MlmcDiscontinuousMethod,
+    level: usize,
+) -> Option<(DigitalLaw<T>, T)> {
+    let (strike, payout, dir) = digital_terms(payoff)?;
+    let t = spec.maturity;
+    // Choose the branch before recording AD operations. The discrete
+    // expansion needs positive gross factors away from the floor.
+    let discrete = spec.scheme != GbmScheme::ExactLogEuler;
+    let base_carry =
+        (spec.rate.val() - spec.dividends[0].val()) * (t.val() / spec.base_steps as f64);
+    if spec.vols[0].val() * t.val().sqrt() > f64::EPSILON.sqrt()
+        || (discrete && base_carry.abs() > 0.5)
+    {
+        return None;
+    }
+    let carry = spec.rate - spec.dividends[0];
+    let mut m = carry.mul_add(t, log_ratio(spec.spots[0], strike));
+    let mut v = t;
+    let mut shape = T::zero();
+    if discrete {
+        let h = t / (spec.base_steps << level) as f64;
+        let n = (((spec.base_steps - 1) << level)
+            - usize::from(method != MlmcDiscontinuousMethod::NaiveIndicator))
+            as f64;
+        let x = carry * h;
+        let a = T::one() + x;
+        let variance = h / a / a;
+        v += (variance - h) * n;
+        let correction = if x.val().abs() < f64::EPSILON.sqrt() {
+            x * x * (x / 3. - 0.5)
+        } else {
+            x.ln_1p() - x
+        };
+        m += correction * n;
+        let fraction = variance / v;
+        let curvature = if spec.scheme == GbmScheme::EulerMaruyama {
+            -T::one()
+        } else {
+            x
+        };
+        shape = curvature * (0.5 * n) * fraction * fraction;
+    }
+    let root = v.sqrt();
+    Some((
+        DigitalLaw {
+            log_forward: m,
+            shape,
+            sd: spec.vols[0] * root,
+            cash: payout * (-spec.rate * t).exp(),
+            dir,
+        },
+        root,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1035,6 +1248,12 @@ fn eval_gbm_coupled_sample(
     path_key: u64,
 ) -> CoupledSample {
     let dim = corr.dim;
+    let narrow = |l| {
+        let (law, root) = narrow_gbm_digital(spec, payoff, method, l)?;
+        Some(law.greeks(spec.spots[0], root))
+    };
+    let integrated = narrow(level);
+    let sampled = integrated.is_none() || method == MlmcDiscontinuousMethod::NaiveIndicator;
     if let Some((barrier, is_down)) = barrier_params(payoff)
         && !barrier_alive(spec.spots[0], barrier, is_down)
     {
@@ -1042,15 +1261,29 @@ fn eval_gbm_coupled_sample(
         s.work = 1.0;
         return s;
     }
-    if level == 0 {
+    let mut out = if !sampled {
+        CoupledSample::zeros(1)
+    } else if level == 0 {
         let pos = eval_gbm_one_sign(spec, corr, payoff, method, 0, path_key, 1.0, 1);
         let neg = eval_gbm_one_sign(spec, corr, payoff, method, 0, path_key, -1.0, 2);
         let mut out = CoupledSample::zeros(dim);
         out.add_scaled(&pos, 0.5);
         out.add_scaled(&neg, 0.5);
-        return out;
+        out
+    } else {
+        eval_gbm_one_sign(spec, corr, payoff, method, level, path_key, 1.0, 1)
+    };
+    if let Some(mut fine) = integrated {
+        let coarse = level.checked_sub(1).and_then(narrow);
+        let work = out.work + if coarse.is_some() { 2. } else { 1. };
+        let mut coarse = coarse.unwrap_or_default();
+        if sampled {
+            fine.0 = out.fine_price;
+            coarse.0 = out.coarse_price;
+        }
+        out.set_1d(fine, coarse, work);
     }
-    eval_gbm_one_sign(spec, corr, payoff, method, level, path_key, 1.0, 1)
+    out
 }
 
 #[inline]
@@ -1151,10 +1384,15 @@ fn eval_gbm_smooth_terminal(
     // Forward intrinsic control variate for zero-mean LRM Gamma variance reduction.
     let fwd_level: f64 = if is_basket {
         (0..d)
-            .map(|i| spec.weights[i] * spec.spots[i] * ((spec.rate - spec.dividends[i]) * t).exp())
+            .map(|i| {
+                spot_from_log_return(
+                    spec.weights[i] * spec.spots[i],
+                    (spec.rate - spec.dividends[i]) * t,
+                )
+            })
             .sum()
     } else {
-        spec.spots[0] * ((spec.rate - spec.dividends[0]) * t).exp()
+        spot_from_log_return(spec.spots[0], (spec.rate - spec.dividends[0]) * t)
     };
     let cv_const = df
         * if is_call {
@@ -1172,27 +1410,38 @@ fn eval_gbm_smooth_terminal(
     corr.correlate_scaled(&z0, sqrt_h0, &mut dw0);
 
     let mut eta = vec![0.0_f64; d];
-    let mut w_delta_log = vec![0.0_f64; d];
-    let mut w_gamma_log = vec![0.0_f64; d];
-    compute_lrm_log_weights(
-        &z0,
-        corr,
-        &spec.vols,
-        h0,
-        &mut eta,
-        &mut w_delta_log,
-        &mut w_gamma_log,
-    );
+    corr.solve_lt(&z0, &mut eta);
+
+    let shifted = shifted_strike(spec, strike, is_basket);
+    let origin = |i: usize| if shifted.is_some() { spec.spots[i] } else { 0. };
+    let strike = shifted.unwrap_or(strike);
+    let step = |i, s, ds, h, dw, scheme| {
+        let rq = spec.rate - spec.dividends[i];
+        let sig = spec.vols[i];
+        let origin = origin(i);
+        if origin == 0. {
+            return gbm_step_f64(s, ds, rq, sig, h, dw, scheme);
+        }
+        let v = terminal_step(
+            Dual { val: s, d: [ds] },
+            Dual::from_value(origin),
+            Dual::from_value(rq),
+            Dual::variable(sig, 0),
+            Dual::from_value(h),
+            Dual::from_value(dw),
+            scheme,
+        );
+        (v.val, v.d[0])
+    };
 
     // Macro-step 0: exact lognormal transition [0, h0] shared across fine, antithetic-fine, coarse.
     let mut s_h0 = vec![0.0_f64; d];
     let mut ds_h0 = vec![0.0_f64; d];
     for i in 0..d {
-        let (sn, dsn) = gbm_step_f64(
-            spec.spots[i],
+        let (sn, dsn) = step(
+            i,
+            spec.spots[i] - origin(i),
             0.0,
-            spec.rate - spec.dividends[i],
-            spec.vols[i],
             h0,
             dw0[i],
             GbmScheme::ExactLogEuler,
@@ -1223,9 +1472,33 @@ fn eval_gbm_smooth_terminal(
         let mut vegas = vec![0.0_f64; d];
         for i in 0..d {
             let wi = if is_basket { spec.weights[i] } else { 1.0 };
-            deltas[i] = df * itm_sign * wi * (s[i] / spec.spots[i]);
+            deltas[i] = if itm_sign == 0. || wi == 0. {
+                0.
+            } else {
+                ql_math::scaled_math::mul_ratio(df * itm_sign * wi, s[i] + origin(i), spec.spots[i])
+            };
             vegas[i] = df * itm_sign * wi * ds[i];
-            gammas[i] = (((price - cv_const) / spec.spots[i]) * w_gamma_log[i]) / spec.spots[i];
+            let width = spec.vols[i] * sqrt_h0;
+            let score = eta[i] * eta[i] - corr.inv_diag[i] - width * eta[i];
+            let centered = (price - cv_const) / spec.spots[i];
+            gammas[i] = if width >= TINY_VOL_TOL {
+                (centered * (score / width / width)) / spec.spots[i]
+            } else {
+                // Integrate the singular first-step score conditional on all
+                // other drivers. Its residual variance is 1 / precision[i,i].
+                let leg = wi * (s[i] + origin(i));
+                let gap = level_val - strike;
+                if width == 0. || leg <= 0. || gap >= leg {
+                    0.
+                } else {
+                    let precision = corr.inv_diag[i].sqrt();
+                    let z = eta[i] / precision;
+                    let sd = width / precision;
+                    let d1 = -(-gap / leg).ln_1p() / sd - z + sd;
+                    let fwd = leg * (sd * (sd * 0.5 - z)).exp();
+                    df * norm_pdf(d1) * (fwd / spec.spots[i]) / spec.spots[i] / sd
+                }
+            };
         }
         (price, deltas, gammas, vegas)
     };
@@ -1242,15 +1515,7 @@ fn eval_gbm_smooth_terminal(
             }
             corr.correlate_scaled(&z, sqrt_h0, &mut dw);
             for i in 0..d {
-                let (sn, dsn) = gbm_step_f64(
-                    s[i],
-                    ds[i],
-                    spec.rate - spec.dividends[i],
-                    spec.vols[i],
-                    h0,
-                    dw[i],
-                    spec.scheme,
-                );
+                let (sn, dsn) = step(i, s[i], ds[i], h0, dw[i], spec.scheme);
                 s[i] = sn;
                 ds[i] = dsn;
             }
@@ -1291,20 +1556,17 @@ fn eval_gbm_smooth_terminal(
         corr.correlate_scaled(&z1, sqrt_hf, &mut dw1);
         corr.correlate_scaled(&z2, sqrt_hf, &mut dw2);
         for i in 0..d {
-            let rq = spec.rate - spec.dividends[i];
-            let sig = spec.vols[i];
-            let (s1, ds1) = gbm_step_f64(s_f[i], ds_f[i], rq, sig, h_f, dw1[i], spec.scheme);
-            let (s2, ds2) = gbm_step_f64(s1, ds1, rq, sig, h_f, dw2[i], spec.scheme);
+            let (s1, ds1) = step(i, s_f[i], ds_f[i], h_f, dw1[i], spec.scheme);
+            let (s2, ds2) = step(i, s1, ds1, h_f, dw2[i], spec.scheme);
             s_f[i] = s2;
             ds_f[i] = ds2;
 
-            let (sa1, dsa1) = gbm_step_f64(s_fa[i], ds_fa[i], rq, sig, h_f, dw2[i], spec.scheme);
-            let (sa2, dsa2) = gbm_step_f64(sa1, dsa1, rq, sig, h_f, dw1[i], spec.scheme);
+            let (sa1, dsa1) = step(i, s_fa[i], ds_fa[i], h_f, dw2[i], spec.scheme);
+            let (sa2, dsa2) = step(i, sa1, dsa1, h_f, dw1[i], spec.scheme);
             s_fa[i] = sa2;
             ds_fa[i] = dsa2;
 
-            let (sc, dsc) =
-                gbm_step_f64(s_c[i], ds_c[i], rq, sig, h_c, dw1[i] + dw2[i], spec.scheme);
+            let (sc, dsc) = step(i, s_c[i], ds_c[i], h_c, dw1[i] + dw2[i], spec.scheme);
             s_c[i] = sc;
             ds_c[i] = dsc;
         }
@@ -1314,14 +1576,14 @@ fn eval_gbm_smooth_terminal(
     let (pfa, dfa_vec, gfa_vec, vfa_vec) = eval_terminal(&s_fa, &ds_fa);
     let (pc, dc_vec, gc_vec, vc_vec) = eval_terminal(&s_c, &ds_c);
 
-    out.fine_price = 0.5 * (pf + pfa);
+    out.fine_price = pf.midpoint(pfa);
     out.coarse_price = pc;
     for i in 0..d {
-        out.fine_deltas[i] = 0.5 * (df_vec[i] + dfa_vec[i]);
+        out.fine_deltas[i] = df_vec[i].midpoint(dfa_vec[i]);
         out.coarse_deltas[i] = dc_vec[i];
-        out.fine_gammas[i] = 0.5 * (gf_vec[i] + gfa_vec[i]);
+        out.fine_gammas[i] = gf_vec[i].midpoint(gfa_vec[i]);
         out.coarse_gammas[i] = gc_vec[i];
-        out.fine_vegas[i] = 0.5 * (vf_vec[i] + vfa_vec[i]);
+        out.fine_vegas[i] = vf_vec[i].midpoint(vfa_vec[i]);
         out.coarse_vegas[i] = vc_vec[i];
     }
     out.work = ((1 + 5 * coarse_rest) * d) as f64;
@@ -1488,10 +1750,10 @@ fn eval_gbm_asian(
     let gc = pc.greeks(s0, strike, df, t, sig, h0, z0);
     out.set_1d(
         (
-            0.5 * (gf.0 + gfa.0),
-            0.5 * (gf.1 + gfa.1),
-            0.5 * (gf.2 + gfa.2),
-            0.5 * (gf.3 + gfa.3),
+            gf.0.midpoint(gfa.0),
+            gf.1.midpoint(gfa.1),
+            gf.2.midpoint(gfa.2),
+            gf.3.midpoint(gfa.3),
         ),
         gc,
         (5 * (n_c0 + coarse_rest)) as f64,
@@ -1499,9 +1761,50 @@ fn eval_gbm_asian(
     out
 }
 
+#[derive(Clone, Copy)]
+struct DigitalPath {
+    spot: f64,
+    origin: f64,
+    // Multiplier after the common exact first step and its volatility tangent.
+    growth: f64,
+    d_growth: f64,
+}
+
+impl DigitalPath {
+    fn new(spot: f64, origin: f64) -> Self {
+        Self {
+            spot,
+            origin,
+            growth: 1.,
+            d_growth: 0.,
+        }
+    }
+
+    fn step(self, rq: f64, sigma: f64, h: f64, dw: f64, scheme: GbmScheme) -> Self {
+        if self.origin != 0. {
+            // Only the sampled indicator uses a displaced state. Its narrow
+            // Greeks are already integrated on the complete grid.
+            return Self {
+                spot: terminal_step(self.spot, self.origin, rq, sigma, h, dw, scheme),
+                ..self
+            };
+        }
+        if scheme == GbmScheme::ExactLogEuler {
+            return Self::new(gbm_step_f64(self.spot, 0., rq, sigma, h, dw, scheme).0, 0.);
+        }
+        let (m, dm) = gbm_step_f64(1., 0., rq, sigma, h, dw, scheme);
+        Self {
+            spot: self.spot * m,
+            origin: 0.,
+            growth: self.growth * m,
+            d_growth: self.d_growth * m + self.growth * dm,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn advance_1d_coupled_f64(
-    s_init: f64,
+    initial: DigitalPath,
     steps: usize,
     rq: f64,
     sig: f64,
@@ -1509,36 +1812,22 @@ fn advance_1d_coupled_f64(
     scheme: GbmScheme,
     sign: f64,
     rng: &mut PhiloxNormalCursor,
-) -> (f64, f64, f64) {
+) -> (DigitalPath, DigitalPath, DigitalPath) {
     let h_f = 0.5 * h_c;
     let sqrt_hf = h_f.sqrt();
-    let (mut s_f, mut s_fa, mut s_c) = (s_init, s_init, s_init);
+    let (mut fine, mut swapped, mut coarse) = (initial, initial, initial);
     for _ in 0..steps {
         let dw1 = sqrt_hf * sign * rng.next_normal();
         let dw2 = sqrt_hf * sign * rng.next_normal();
-        s_f = gbm_step_f64(
-            gbm_step_f64(s_f, 0.0, rq, sig, h_f, dw1, scheme).0,
-            0.0,
-            rq,
-            sig,
-            h_f,
-            dw2,
-            scheme,
-        )
-        .0;
-        s_fa = gbm_step_f64(
-            gbm_step_f64(s_fa, 0.0, rq, sig, h_f, dw2, scheme).0,
-            0.0,
-            rq,
-            sig,
-            h_f,
-            dw1,
-            scheme,
-        )
-        .0;
-        s_c = gbm_step_f64(s_c, 0.0, rq, sig, h_c, dw1 + dw2, scheme).0;
+        fine = fine
+            .step(rq, sig, h_f, dw1, scheme)
+            .step(rq, sig, h_f, dw2, scheme);
+        swapped = swapped
+            .step(rq, sig, h_f, dw2, scheme)
+            .step(rq, sig, h_f, dw1, scheme);
+        coarse = coarse.step(rq, sig, h_c, dw1 + dw2, scheme);
     }
-    (s_f, s_fa, s_c)
+    (fine, swapped, coarse)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1568,7 +1857,21 @@ fn eval_gbm_digital(
     let mut rng = PhiloxNormalCursor::new(path_key, 0);
     let z0 = sign * rng.next_normal();
     let dw0 = sqrt_h0 * z0;
-    let (s_h0, _) = gbm_step_f64(s0, 0.0, rq, sig, h0, dw0, GbmScheme::ExactLogEuler);
+    let naive = method == MlmcDiscontinuousMethod::NaiveIndicator;
+    let origin = if naive {
+        terminal_origin(spec, strike)
+    } else {
+        0.
+    };
+    let s_h0 = terminal_step(
+        s0 - origin,
+        origin,
+        rq,
+        sig,
+        h0,
+        dw0,
+        GbmScheme::ExactLogEuler,
+    );
 
     // Exact fixed first-macro-step log-spot LRM scores (independent of level l and scale-safe).
     let sig_sh0 = sig * sqrt_h0;
@@ -1581,81 +1884,78 @@ fn eval_gbm_digital(
             (wd, wg, sig * t * wg)
         };
 
+    let initial = DigitalPath::new(s_h0, origin);
+    let exact = spec.scheme == GbmScheme::ExactLogEuler;
+    let log_moneyness = if exact { 0. } else { log_ratio(s0, strike) };
+
+    // Integrate the first Gaussian score conditional on the later multipliers.
+    // The final analytic step (if present) contributes independent log variance.
+    // A supplied half-step shock couples the exact coarse control to the fine path.
+    let vega = |path: DigitalPath, last_h: f64, half_step: Option<f64>| {
+        if exact || origin != 0. || path.growth == 0. {
+            return 0.;
+        }
+        let duration = h0 + last_h;
+        let root = duration.sqrt();
+        let sd = sig * root;
+        let mut forward = rq.mul_add(duration, log_moneyness + path.growth.ln());
+        let mut d_forward = path.d_growth / path.growth;
+        if let Some(dw) = half_step {
+            forward += (rq - 0.5 * sig * sig) * last_h + sig * dw;
+            d_forward += dw - sig * last_h;
+        }
+        let z = forward / sd;
+        let density = dir * norm_pdf(z - 0.5 * sd);
+        if density == 0. {
+            0.
+        } else {
+            density * (d_forward / sd - (z / sd + 0.5) * root)
+        }
+    };
+
     let mut out = CoupledSample::zeros(1);
-    let pack = |val: f64| -> (f64, f64, f64, f64) {
+    let pack = |val: f64, dp: f64| {
         let centered = val - cv;
         (
             val,
             (centered * w_delta_log) / s0,
             ((centered * w_gamma_log) / s0) / s0,
-            centered * w_vega,
+            if exact { centered * w_vega } else { scale * dp },
         )
     };
-
-    if method == MlmcDiscontinuousMethod::NaiveIndicator {
-        let indicator = |s: f64| -> f64 {
-            if if is_call { s > strike } else { s < strike } {
-                scale
-            } else {
-                0.0
-            }
-        };
-        if level == 0 {
-            let mut s = s_h0;
-            for _ in 1..m0 {
-                s = gbm_step_f64(
-                    s,
-                    0.0,
-                    rq,
-                    sig,
-                    h0,
-                    sqrt_h0 * sign * rng.next_normal(),
-                    spec.scheme,
-                )
-                .0;
-            }
-            out.set_1d(pack(indicator(s)), (0.0, 0.0, 0.0, 0.0), m0 as f64);
-            return out;
+    let analytic_steps = usize::from(!naive);
+    let indicator = |s: f64| {
+        if dir * (s - (strike - origin)) > 0. {
+            scale
+        } else {
+            0.
         }
-        let coarse_rest = (m0 - 1) << (level - 1);
-        let h_c = t / ((m0 << (level - 1)) as f64);
-        let (s_f, s_fa, s_c) =
-            advance_1d_coupled_f64(s_h0, coarse_rest, rq, sig, h_c, spec.scheme, sign, &mut rng);
-        out.set_1d(
-            pack(0.5 * (indicator(s_f) + indicator(s_fa))),
-            pack(indicator(s_c)),
-            (1 + 5 * coarse_rest) as f64,
-        );
-        return out;
-    }
+    };
 
-    // VibratoSplit or VibratoAdaptiveBranch: condition analytically on final step [T - h, T].
     if level == 0 {
-        let mut s = s_h0;
-        for _ in 1..(m0 - 1) {
-            s = gbm_step_f64(
-                s,
-                0.0,
-                rq,
-                sig,
-                h0,
-                sqrt_h0 * sign * rng.next_normal(),
-                spec.scheme,
-            )
-            .0;
+        let mut path = initial;
+        for _ in 1..(m0 - analytic_steps) {
+            path = path.step(rq, sig, h0, sqrt_h0 * sign * rng.next_normal(), spec.scheme);
         }
-        let v0 = scale * norm_cdf(dir * digital_d(s, strike, rq, sig, h0));
-        out.set_1d(pack(v0), (0.0, 0.0, 0.0, 0.0), m0 as f64);
+        let (val, dp) = if naive {
+            (indicator(path.spot), vega(path, 0., None))
+        } else {
+            (
+                scale * norm_cdf(dir * digital_d(path.spot, strike, rq, sig, h0)),
+                vega(path, h0, None),
+            )
+        };
+        out.set_1d(pack(val, dp), (0., 0., 0., 0.), m0 as f64);
         return out;
     }
 
-    let coarse_before_last = ((m0 - 1) << (level - 1)) - 1;
+    let coarse_steps = ((m0 - 1) << (level - 1)) - analytic_steps;
     let h_c = t / ((m0 << (level - 1)) as f64);
     let h_f = 0.5 * h_c;
     let sqrt_hf = h_f.sqrt();
-    let (s_f, s_fa, s_c) = advance_1d_coupled_f64(
-        s_h0,
-        coarse_before_last,
+    let (fine, swapped, coarse) = advance_1d_coupled_f64(
+        initial,
+        coarse_steps,
         rq,
         sig,
         h_c,
@@ -1663,88 +1963,90 @@ fn eval_gbm_digital(
         sign,
         &mut rng,
     );
+    let work = (1 + 5 * coarse_steps) as f64;
+    if naive {
+        let val = indicator(fine.spot).midpoint(indicator(swapped.spot));
+        let dp = vega(fine, 0., None).midpoint(vega(swapped, 0., None));
+        out.set_1d(
+            pack(val, dp),
+            pack(indicator(coarse.spot), vega(coarse, 0., None)),
+            work,
+        );
+        return out;
+    }
 
-    let eval_randomized_half_step = |m_draws: usize| -> (f64, f64, f64) {
-        let d_c = digital_d(s_c, strike, rq, sig, h_c);
+    let d_c = digital_d(coarse.spot, strike, rq, sig, h_c);
+    let advance = |p: DigitalPath, z: f64| p.step(rq, sig, h_f, sqrt_hf * z, spec.scheme);
+    let prob_f = |p: DigitalPath| norm_cdf(dir * digital_d(p.spot, strike, rq, sig, h_f));
+    let eval_randomized_half_step = |m_draws: usize| {
         let mut br_rng = PhiloxNormalCursor::new(path_key, branch_stream);
-        let eval_branch_z = |z: f64| -> (f64, f64) {
-            let (sm_f, _) = gbm_step_f64(s_f, 0.0, rq, sig, h_f, sqrt_hf * z, spec.scheme);
-            let (sm_fa, _) = gbm_step_f64(s_fa, 0.0, rq, sig, h_f, sqrt_hf * z, spec.scheme);
-            let pf = 0.5
-                * (norm_cdf(dir * digital_d(sm_f, strike, rq, sig, h_f))
-                    + norm_cdf(dir * digital_d(sm_fa, strike, rq, sig, h_f)));
-            // Coupled coarse conditional expectation with exact tower property E[. | F_{T-h_c}] = Phi(dir * d_c).
-            let pc = norm_cdf(dir * (SQRT_2 * d_c + z));
-            (pf, pc)
+        let eval = |z: f64| {
+            let a = advance(fine, z);
+            let b = advance(swapped, z);
+            [
+                (prob_f(a) + prob_f(b)) * 0.5,
+                norm_cdf(dir * (SQRT_2 * d_c + z)),
+                vega(a, h_f, None).midpoint(vega(b, h_f, None)),
+                vega(coarse, h_f, Some(sqrt_hf * z)),
+            ]
         };
-        let (sum_f, sum_c) = if m_draws == 1 {
-            eval_branch_z(br_rng.next_normal())
+        let [pf, pc, vf, vc] = if m_draws == 1 {
+            eval(br_rng.next_normal())
         } else {
-            let pairs = m_draws / 2;
-            let mut sf = 0.0;
-            let mut sc = 0.0;
-            for _ in 0..pairs {
+            let mut sums = [0.; 4];
+            for _ in 0..(m_draws / 2) {
                 let z = br_rng.next_normal();
-                let (pf1, pc1) = eval_branch_z(z);
-                let (pf2, pc2) = eval_branch_z(-z);
-                sf += pf1 + pf2;
-                sc += pc1 + pc2;
+                let (a, b) = (eval(z), eval(-z));
+                for j in 0..4 {
+                    sums[j] += a[j] + b[j];
+                }
             }
-            (sf / (m_draws as f64), sc / (m_draws as f64))
+            sums.map(|s| s / m_draws as f64)
         };
-        (scale * sum_f, scale * sum_c, m_draws as f64)
+        (pack(scale * pf, vf), pack(scale * pc, vc), m_draws as f64)
     };
 
-    let (v_fine, v_coarse, extra_work) = match method {
+    let (fine_sample, coarse_sample, extra_work) = match method {
+        MlmcDiscontinuousMethod::VibratoSplit
+            if !exact && sig * h_c.sqrt() > VIBRATO_SPLIT_GH_SIGMA_MAX =>
+        {
+            eval_randomized_half_step(VIBRATO_SPLIT_MC_DRAWS)
+        }
         MlmcDiscontinuousMethod::VibratoSplit => {
-            if spec.scheme != GbmScheme::ExactLogEuler
-                && sig * h_c.sqrt() > VIBRATO_SPLIT_GH_SIGMA_MAX
-            {
-                // Unbiased randomized half-step coupling guarantees exact telescoping for large sigma*sqrt(h_c).
-                eval_randomized_half_step(VIBRATO_SPLIT_MC_DRAWS)
-            } else {
-                // Control-variated 5-point Gauss--Hermite quadrature on [T - h_c, T - h_f]:
-                // exact for ExactLogEuler and O(h_f^6) telescoping residual for small-step Milstein.
-                let eval_gh_fine = |s_penult: f64| -> f64 {
-                    let d_c = digital_d(s_penult, strike, rq, sig, h_c);
-                    let base = norm_cdf(dir * d_c);
-                    if spec.scheme == GbmScheme::ExactLogEuler {
-                        return scale * base;
-                    }
-                    let mut residual = 0.0;
-                    for j in 0..5 {
-                        let z = GH5_NODES[j];
-                        let (s_mid, _) =
-                            gbm_step_f64(s_penult, 0.0, rq, sig, h_f, sqrt_hf * z, spec.scheme);
-                        let d_f = digital_d(s_mid, strike, rq, sig, h_f);
-                        let p_mil = norm_cdf(dir * d_f);
-                        let p_exact = norm_cdf(dir * (SQRT_2 * d_c + z));
-                        residual += GH5_WEIGHTS[j] * (p_mil - p_exact);
-                    }
-                    scale * (base + residual)
-                };
-                let vf = 0.5 * (eval_gh_fine(s_f) + eval_gh_fine(s_fa));
-                let vc = scale * norm_cdf(dir * digital_d(s_c, strike, rq, sig, h_c));
-                (vf, vc, 10.0)
-            }
+            // Differentiate the same five-node residual as the price,
+            // including the exact half-step control at each node.
+            let eval = |path: DigitalPath| {
+                let d = digital_d(path.spot, strike, rq, sig, h_c);
+                let base = norm_cdf(dir * d);
+                if exact {
+                    return (scale * base, 0.);
+                }
+                let mut residual = 0.;
+                let mut tangent = 0.;
+                for (&z, &weight) in GH5_NODES.iter().zip(&GH5_WEIGHTS) {
+                    let mid = advance(path, z);
+                    residual += weight * (prob_f(mid) - norm_cdf(dir * (SQRT_2 * d + z)));
+                    tangent += weight * (vega(mid, h_f, None) - vega(path, h_f, Some(sqrt_hf * z)));
+                }
+                (scale * (base + residual), vega(path, h_c, None) + tangent)
+            };
+            let (a, da) = eval(fine);
+            let (b, db) = eval(swapped);
+            (
+                pack(a.midpoint(b), da.midpoint(db)),
+                pack(scale * norm_cdf(dir * d_c), vega(coarse, h_c, None)),
+                10.,
+            )
         }
         MlmcDiscontinuousMethod::VibratoAdaptiveBranch => {
-            let near_strike = (s_c - strike).abs() < BRANCH_BAND_SIGMA * sig * s_c * h_c.sqrt();
-            let m_branch = if near_strike {
-                (1_usize << level).min(16)
-            } else {
-                1
-            };
-            eval_randomized_half_step(m_branch)
+            let near =
+                (coarse.spot - strike).abs() < BRANCH_BAND_SIGMA * sig * coarse.spot * h_c.sqrt();
+            let draws = if near { (1_usize << level).min(16) } else { 1 };
+            eval_randomized_half_step(draws)
         }
         _ => unreachable!(),
     };
-
-    out.set_1d(
-        pack(v_fine),
-        pack(v_coarse),
-        ((1 + 5 * coarse_before_last) as f64) + extra_work,
-    );
+    out.set_1d(fine_sample, coarse_sample, work + extra_work);
     out
 }
 
@@ -1773,28 +2075,70 @@ fn eval_gbm_barrier(
     let mut out = CoupledSample::zeros(1);
 
     if method == MlmcDiscontinuousMethod::NaiveIndicator {
-        let step_vega_score = |z: f64, sqrt_h: f64, sch: GbmScheme| -> f64 {
-            match sch {
-                GbmScheme::ExactLogEuler | GbmScheme::AntitheticMilstein => {
-                    (z * z - 1.0 - sig * sqrt_h * z) / sig
-                }
-                GbmScheme::EulerMaruyama => (z * z - 1.0) / sig,
+        #[derive(Clone, Copy)]
+        struct MonitoredPath {
+            spot: f64,
+            tangent: f64,
+            extremum: f64,
+            d_extremum: f64,
+        }
+        let initial = MonitoredPath {
+            spot: s0,
+            tangent: 0.,
+            extremum: if is_down {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            },
+            d_extremum: 0.,
+        };
+        let advance = |path: &mut MonitoredPath, h, dw, scheme| {
+            (path.spot, path.tangent) =
+                gbm_step_f64(path.spot, path.tangent, rq, sig, h, dw, scheme);
+            if (is_down && path.spot < path.extremum) || (!is_down && path.spot > path.extremum) {
+                path.extremum = path.spot;
+                path.d_extremum = path.tangent;
             }
         };
-        let eval_naive = |s_t: f64, alive: bool| -> (f64, f64) {
-            if !alive {
-                return (0.0, 0.0);
-            }
-            if is_call {
-                if s_t > strike {
-                    (df * (s_t - strike), df * s_t / s0)
-                } else {
-                    (0.0, 0.0)
-                }
-            } else if s_t < strike {
-                (df * (strike - s_t), -df * s_t / s0)
+        let eval_naive = |path: MonitoredPath| {
+            let itm = dir_sign * (path.spot - strike);
+            if itm > 0. && barrier_alive(path.extremum, barrier, is_down) {
+                (df * itm, dir_sign * df * path.spot / s0)
             } else {
-                (0.0, 0.0)
+                (0., 0.)
+            }
+        };
+
+        // Milstein's quadratic transition has a moving support. Conditional
+        // on all draws after the first exact step, every monitored level is
+        // proportional to exp(sd * z0). Differentiate the moving Gaussian
+        // cutoff in addition to the smooth payoff on surviving paths.
+        let milstein = spec.scheme == GbmScheme::AntitheticMilstein;
+        let boundary_vega = |path: MonitoredPath, price: f64, z0: f64, sd: f64| {
+            let smooth = if price > 0. {
+                dir_sign * df * path.tangent
+            } else {
+                0.
+            };
+            if path.extremum <= 0. || !path.extremum.is_finite() {
+                return smooth;
+            }
+            let shift = path_log_ratio(barrier, path.extremum) / sd;
+            let density = norm_pdf(z0 + shift);
+            if density == 0. {
+                return smooth;
+            }
+            let d_cutoff = -shift / sig - (path.d_extremum / path.extremum) / sd;
+            let terminal = ql_math::scaled_math::mul_ratio(path.spot, barrier, path.extremum);
+            let jump = df * (dir_sign * (terminal - strike)).max(0.);
+            let signed = if is_down { -jump } else { jump };
+            smooth + signed * density * d_cutoff
+        };
+        let step_vega_score = |z: f64, sqrt_h: f64, sch: GbmScheme| -> f64 {
+            match sch {
+                GbmScheme::ExactLogEuler => (z * z - 1.0 - sig * sqrt_h * z) / sig,
+                GbmScheme::EulerMaruyama => (z * z - 1.0) / sig,
+                GbmScheme::AntitheticMilstein => unreachable!(),
             }
         };
         let lrm_log =
@@ -1802,7 +2146,7 @@ fn eval_gbm_barrier(
 
         if level == 0 {
             let tiny_vol = sig * t.sqrt() < TINY_VOL_TOL || sig * sqrt_h0 < TINY_VOL_TOL;
-            let (mut s, mut alive, mut z0, mut w_vega) = (s0, true, 0.0_f64, 0.0_f64);
+            let (mut path, mut z0, mut w_vega) = (initial, 0., 0.);
             for k in 0..m0 {
                 let zk = sign * rng.next_normal();
                 let sch = if k == 0 {
@@ -1811,16 +2155,13 @@ fn eval_gbm_barrier(
                 } else {
                     spec.scheme
                 };
-                if !tiny_vol {
+                if !tiny_vol && !milstein {
                     w_vega += step_vega_score(zk, sqrt_h0, sch);
                 }
-                s = gbm_step_f64(s, 0.0, rq, sig, h0, sqrt_h0 * zk, sch).0;
-                if alive && !barrier_alive(s, barrier, is_down) {
-                    alive = false;
-                }
+                advance(&mut path, h0, sqrt_h0 * zk, sch);
             }
-            let (val, pw_delta) = eval_naive(s, alive);
-            if val == 0.0 {
+            let (val, pw_delta) = eval_naive(path);
+            if val == 0.0 && !milstein {
                 out.work = m0 as f64;
                 return out;
             }
@@ -1829,7 +2170,12 @@ fn eval_gbm_barrier(
             } else {
                 let (wd, wg) = lrm_log(z0, sig * sqrt_h0);
                 let val_s0 = val / s0;
-                (val, wd * val_s0, (wg * val_s0) / s0, val * w_vega)
+                let vega = if milstein {
+                    boundary_vega(path, val, z0, sig * sqrt_h0)
+                } else {
+                    val * w_vega
+                };
+                (val, wd * val_s0, (wg * val_s0) / s0, vega)
             };
             out.set_1d(fine, (0.0, 0.0, 0.0, 0.0), m0 as f64);
             return out;
@@ -1843,8 +2189,7 @@ fn eval_gbm_barrier(
         let sqrt_hc = h_c.sqrt();
         let tiny_vol = sig * t.sqrt() < TINY_VOL_TOL || sig * sqrt_hf < TINY_VOL_TOL;
 
-        let (mut sf, mut sfa, mut sc) = (s0, s0, s0);
-        let (mut alive_f, mut alive_fa, mut alive_c) = (true, true, true);
+        let (mut sf, mut sfa, mut sc) = (initial, initial, initial);
         let (mut z1_0, mut z2_0, mut w_vega_f) = (0.0_f64, 0.0_f64, 0.0_f64);
 
         for k in 0..coarse_total {
@@ -1859,58 +2204,49 @@ fn eval_gbm_barrier(
                 z1_0 = z1;
                 z2_0 = z2;
             }
-            if !tiny_vol {
+            if !tiny_vol && !milstein {
                 w_vega_f += step_vega_score(z1, sqrt_hf, sch) + step_vega_score(z2, sqrt_hf, sch);
             }
             let dw1 = sqrt_hf * z1;
             let dw2 = sqrt_hf * z2;
 
-            let sf1 = gbm_step_f64(sf, 0.0, rq, sig, h_f, dw1, sch).0;
-            if alive_f && !barrier_alive(sf1, barrier, is_down) {
-                alive_f = false;
-            }
-            sf = gbm_step_f64(sf1, 0.0, rq, sig, h_f, dw2, sch).0;
-            if alive_f && !barrier_alive(sf, barrier, is_down) {
-                alive_f = false;
-            }
-
-            let sfa1 = gbm_step_f64(sfa, 0.0, rq, sig, h_f, dw2, sch).0;
-            if alive_fa && !barrier_alive(sfa1, barrier, is_down) {
-                alive_fa = false;
-            }
-            sfa = gbm_step_f64(sfa1, 0.0, rq, sig, h_f, dw1, sch).0;
-            if alive_fa && !barrier_alive(sfa, barrier, is_down) {
-                alive_fa = false;
-            }
-
-            sc = gbm_step_f64(sc, 0.0, rq, sig, h_c, dw1 + dw2, sch).0;
-            if alive_c && !barrier_alive(sc, barrier, is_down) {
-                alive_c = false;
-            }
+            advance(&mut sf, h_f, dw1, sch);
+            advance(&mut sf, h_f, dw2, sch);
+            advance(&mut sfa, h_f, dw2, sch);
+            advance(&mut sfa, h_f, dw1, sch);
+            advance(&mut sc, h_c, dw1 + dw2, sch);
         }
 
-        let (ff, df_pw) = eval_naive(sf, alive_f);
-        let (ffa, dfa_pw) = eval_naive(sfa, alive_fa);
-        let (fc, dc_pw) = eval_naive(sc, alive_c);
-        let f_fine = 0.5 * (ff + ffa);
+        let (ff, df_pw) = eval_naive(sf);
+        let (ffa, dfa_pw) = eval_naive(sfa);
+        let (fc, dc_pw) = eval_naive(sc);
+        let f_fine = ff.midpoint(ffa);
         let (fine, coarse) = if tiny_vol {
             (
-                (f_fine, 0.5 * (df_pw + dfa_pw), 0.0, 0.0),
+                (f_fine, df_pw.midpoint(dfa_pw), 0.0, 0.0),
                 (fc, dc_pw, 0.0, 0.0),
             )
         } else {
             let (wd_f, wg_f) = lrm_log(z1_0, sig * sqrt_hf);
             let (wd_fa, wg_fa) = lrm_log(z2_0, sig * sqrt_hf);
-            let (wd_c, wg_c) = lrm_log((z1_0 + z2_0) * FRAC_1_SQRT_2, sig * sqrt_hc);
+            let z_c = (z1_0 + z2_0) * FRAC_1_SQRT_2;
+            let (wd_c, wg_c) = lrm_log(z_c, sig * sqrt_hc);
+            let (vf, vc) = if milstein {
+                let v1 = boundary_vega(sf, ff, z1_0, sig * sqrt_hf);
+                let v2 = boundary_vega(sfa, ffa, z2_0, sig * sqrt_hf);
+                (v1.midpoint(v2), boundary_vega(sc, fc, z_c, sig * sqrt_hc))
+            } else {
+                (f_fine * w_vega_f, fc * w_vega_f)
+            };
             let fc_s0 = fc / s0;
             (
                 (
                     f_fine,
                     0.5 * (wd_f * ff + wd_fa * ffa) / s0,
                     0.5 * ((wg_f * ff + wg_fa * ffa) / s0) / s0,
-                    f_fine * w_vega_f,
+                    vf,
                 ),
-                (fc, wd_c * fc_s0, (wg_c * fc_s0) / s0, fc * w_vega_f),
+                (fc, wd_c * fc_s0, (wg_c * fc_s0) / s0, vc),
             )
         };
         out.set_1d(fine, coarse, (5 * coarse_total) as f64);
@@ -2049,9 +2385,9 @@ fn eval_gbm_barrier(
     let (ffa, dffa, pwfa) = eval_payoff(s_fa, ds_fa, surv_fa, dsurv_fa);
     let (fcp, dfcp, pwcp) = eval_payoff(s_c, ds_c, surv_c_pos, dsurv_c_pos);
     let (fcn, dfcn, pwcn) = eval_payoff(s_c, ds_c, surv_c_neg, dsurv_c_neg);
-    let (f_fine, df_fine, pw_fine) = (0.5 * (ff + ffa), 0.5 * (dff + dffa), 0.5 * (pwf + pwfa));
+    let (f_fine, df_fine, pw_fine) = (ff.midpoint(ffa), dff.midpoint(dffa), pwf.midpoint(pwfa));
     let (f_coarse, df_coarse, pw_coarse) =
-        (0.5 * (fcp + fcn), 0.5 * (dfcp + dfcn), 0.5 * (pwcp + pwcn));
+        (fcp.midpoint(fcn), dfcp.midpoint(dfcn), pwcp.midpoint(pwcn));
     let (fine, coarse) = if tiny_vol {
         (
             (p0 * f_fine, p0 * pw_fine, 0.0, 0.0),
@@ -2117,7 +2453,7 @@ fn eval_macro0_bridge_jet(
         if !alive_a || !alive_b {
             return Dual2::<1>::from_value(0.0);
         }
-        if seg.var <= 1e-30 {
+        if seg.var <= 0. {
             continue;
         }
         let alpha_a = if inv_i0 > 0.0 {
@@ -2136,7 +2472,7 @@ fn eval_macro0_bridge_jet(
         if expo.val > 700.0 {
             continue;
         }
-        p0 *= Dual2::from_value(1.0) - (-expo).exp();
+        p0 *= bridge_probabilities(expo).0;
     }
     p0
 }
@@ -2243,7 +2579,7 @@ fn bs_price_delta(
     let fwd_disc = spot * dq;
     let sd = sig0 * t.sqrt();
     if sd > 1e-12 {
-        let d1 = ((spot / strike).ln() + (rate - div + 0.5 * sig0 * sig0) * t) / sd;
+        let d1 = (log_ratio(spot, strike) + (rate - div + 0.5 * sig0 * sig0) * t) / sd;
         let d2 = d1 - sd;
         if is_call {
             (
@@ -2287,7 +2623,7 @@ fn asian_fwd_disc(spec: &HestonMlmcSpec<f64>, df: f64, m: usize) -> f64 {
 fn bs_asian_call_approx(asian_fwd: f64, strike_disc: f64, t: f64, sig0: f64) -> (f64, f64) {
     let sd = (sig0 / 3.0_f64.sqrt()) * t.sqrt();
     if sd > 1e-12 && asian_fwd > 0.0 && strike_disc > 0.0 {
-        let d1 = (asian_fwd / strike_disc).ln() / sd + 0.5 * sd;
+        let d1 = log_ratio(asian_fwd, strike_disc) / sd + 0.5 * sd;
         let d2 = d1 - sd;
         let n1 = norm_cdf(d1);
         (asian_fwd * n1 - strike_disc * norm_cdf(d2), n1)
@@ -2627,10 +2963,10 @@ fn eval_heston_primal_payoff(
     payoff: &MlmcPayoff<f64>,
     df: f64,
     st: &HestonPrimal,
+    s_t: f64,
 ) -> f64 {
     match *payoff {
         MlmcPayoff::EuropeanCall { strike } => {
-            let s_t = st.ln_s.exp();
             if s_t > strike {
                 df * (s_t - strike)
             } else {
@@ -2638,7 +2974,6 @@ fn eval_heston_primal_payoff(
             }
         }
         MlmcPayoff::EuropeanPut { strike } => {
-            let s_t = st.ln_s.exp();
             if s_t < strike {
                 df * (strike - s_t)
             } else {
@@ -2655,7 +2990,6 @@ fn eval_heston_primal_payoff(
         }
         MlmcPayoff::DigitalCall { strike, payout } | MlmcPayoff::DigitalPut { strike, payout } => {
             let is_call = matches!(payoff, MlmcPayoff::DigitalCall { .. });
-            let s_t = st.ln_s.exp();
             let itm = if is_call { s_t > strike } else { s_t < strike };
             if itm { payout * df } else { 0.0 }
         }
@@ -2663,7 +2997,6 @@ fn eval_heston_primal_payoff(
             if st.surv == 0.0 {
                 return 0.0;
             }
-            let s_t = st.ln_s.exp();
             if s_t > strike {
                 st.surv * df * (s_t - strike)
             } else {
@@ -2674,7 +3007,6 @@ fn eval_heston_primal_payoff(
             if st.surv == 0.0 {
                 return 0.0;
             }
-            let s_t = st.ln_s.exp();
             if s_t < strike {
                 st.surv * df * (strike - s_t)
             } else {
@@ -2692,6 +3024,51 @@ fn eval_heston_coupled_sample(
     level: usize,
     path_key: u64,
 ) -> CoupledSample {
+    if spec.sigma_v == 0.
+        && let Some((strike, payout, dir)) = vibrato_digital(payoff, method)
+    {
+        // Both spot drivers are conditionally Gaussian. Retain the requested
+        // full-truncation grid and differentiate it with theta held fixed.
+        let terminal = |steps: usize| {
+            let h = spec.maturity / steps as f64;
+            let (mut v, mut dv) = (spec.v0, 2. * spec.v0.sqrt());
+            let (mut v_sum, mut dv_sum) = (0., 0.);
+            for _ in 0..steps {
+                if v > 0. {
+                    v_sum += v;
+                    dv_sum += dv;
+                    dv -= spec.kappa * dv * h;
+                }
+                v += spec.kappa * (spec.theta - v.max(0.)) * h;
+            }
+            // Take the square roots before multiplying to retain subnormal v.
+            let sd = v_sum.sqrt() * h.sqrt();
+            let law = DigitalLaw {
+                shape: 0.,
+                log_forward: (spec.rate - spec.dividend)
+                    .mul_add(spec.maturity, log_ratio(spec.spot, strike)),
+                sd,
+                cash: payout * (-spec.rate * spec.maturity).exp(),
+                dir,
+            };
+            law.greeks(
+                spec.spot,
+                if sd > 0. {
+                    0.5 * dv_sum / v_sum.sqrt() * h.sqrt()
+                } else {
+                    0.
+                },
+            )
+        };
+        let n = spec.base_steps << level;
+        let mut sample = CoupledSample::zeros(1);
+        if level == 0 {
+            sample.set_1d(terminal(n), (0., 0., 0., 0.), n as f64);
+        } else {
+            sample.set_1d(terminal(n), terminal(n / 2), (n + n / 2) as f64);
+        }
+        return sample;
+    }
     if let Some((barrier, is_down)) = barrier_params(payoff)
         && !barrier_alive(spec.spot, barrier, is_down)
     {
@@ -2714,176 +3091,125 @@ fn eval_heston_coupled_sample(
 /// `VibratoAdaptiveBranch`. Conditional on the variance trajectory `W^v` over `[0, T]`,
 /// `ln S_T | W^v ~ N(mu_T, rho_perp^2 * I_T)` with `O(1)` variance `rho_perp^2 * I_T`
 /// independent of step size `h_f`, yielding exact telescoping, smooth analytical Delta/Gamma,
-/// and `beta >= 1` variance decay for CRN central-FD Vega.
+/// and a pathwise Vega in the Feller-safe regime.
 #[allow(clippy::too_many_arguments)]
 fn eval_heston_digital_vibrato(
     spec: &HestonMlmcSpec<f64>,
     strike: f64,
     payout: f64,
-    is_call: bool,
+    dir: f64,
     level: usize,
     path_key: u64,
     sign: f64,
 ) -> CoupledSample {
     let m0 = spec.base_steps;
     let t = spec.maturity;
-    let df = (-spec.rate * t).exp();
-    let scale = payout * df;
-    let dir = if is_call { 1.0 } else { -1.0 };
-    let ln_s0 = spec.spot.ln();
-    let ln_k = strike.ln();
+    let scale = payout * (-spec.rate * t).exp();
+    let log_forward = (spec.rate - spec.dividend).mul_add(t, log_ratio(spec.spot, strike));
     let rho_perp = (1.0 - spec.rho * spec.rho).sqrt();
-    let rq = spec.rate - spec.dividend;
-
-    let feller_safe = is_feller_safe(spec);
     let sig0 = spec.v0.sqrt();
-    let use_bel_vega = !feller_safe && spec.v0 > 0.0;
-    let (use_crn_vega, v_up, v_dn, inv_2d) = if feller_safe && spec.v0 > 0.0 {
-        let base_d = 1e-4 * sig0.max(0.05);
-        let delta_sig = if sig0 > 2.0 * base_d {
-            base_d
-        } else {
-            0.25 * sig0
-        };
-        (
-            true,
-            (sig0 + delta_sig).powi(2),
-            (sig0 - delta_sig).powi(2),
-            0.5 / delta_sig,
-        )
-    } else {
-        (false, spec.v0, spec.v0, 0.0)
-    };
+    let use_bel_vega = !is_feller_safe(spec) && spec.v0 > 0.0;
 
-    // Analytic BS digital CV constants for Regime 2 (exact zero-Vega martingale CV).
-    let fwd_disc = spec.spot * (-spec.dividend * t).exp();
-    let (bs_dig, alpha_cv) = if use_bel_vega {
-        let sd_bs = sig0 * t.sqrt();
-        if sd_bs > 1e-12 {
-            let d2 = ((spec.spot / strike).ln() + (rq - 0.5 * spec.v0) * t) / sd_bs;
-            let p_bs = scale * norm_cdf(dir * d2);
-            let a =
-                0.5 * dir * scale * norm_pdf(d2) / (spec.spot * sd_bs) * (spec.dividend * t).exp();
-            (p_bs, a)
-        } else {
-            let itm = if is_call {
-                spec.spot * (rq * t).exp() > strike
-            } else {
-                spec.spot * (rq * t).exp() < strike
-            };
-            (if itm { scale } else { 0.0 }, 0.0)
-        }
+    // Express the BEL martingale control in forward units. Its delta
+    // multiplier then needs neither a spot division nor an inverse discount.
+    let sd_bs = sig0 * t.sqrt();
+    let (bs_dig, alpha_cv) = if use_bel_vega && sd_bs > 0. {
+        let d2 = log_forward / sd_bs - 0.5 * sd_bs;
+        (
+            scale * norm_cdf(dir * d2),
+            0.5 * dir * scale * norm_pdf(d2) / sd_bs,
+        )
     } else {
         (0.0, 0.0)
     };
 
     #[derive(Clone, Copy)]
     struct WillardState {
-        mu_s: f64,
         v: f64,
-        iv: f64,
+        v_sum: f64,
+        shock: f64,
+        dv: f64,
+        dv_sum: f64,
+        dshock: f64,
+        bel: Option<BelVegaState>,
     }
-    impl WillardState {
-        #[inline]
-        fn new(ln_s0: f64, v0: f64) -> Self {
-            Self {
-                mu_s: ln_s0,
-                v: v0,
-                iv: 0.0,
-            }
+    let initial = WillardState {
+        v: spec.v0,
+        v_sum: 0.,
+        shock: 0.,
+        dv: 2. * sig0,
+        dv_sum: 0.,
+        dshock: 0.,
+        bel: use_bel_vega.then(|| BelVegaState::new(spec.v0)),
+    };
+    let step = |st: &mut WillardState, h: f64, dw_v: f64| {
+        let v = st.v.max(0.);
+        let root = v.sqrt();
+        if let Some(b) = &mut st.bel {
+            b.step_core(spec, rho_perp, h, st.v, dw_v, 0.);
+        } else if v > 0. {
+            // Differentiate the full-truncation step with respect to sqrt(v0).
+            // A central difference of two near-equal CDFs loses this signal.
+            let droot = 0.5 * st.dv / root;
+            st.dshock += spec.rho * droot * dw_v;
+            st.dv_sum += st.dv;
+            st.dv += spec.sigma_v * droot * dw_v - spec.kappa * st.dv * h;
         }
-        #[inline]
-        fn step(&mut self, rq: f64, spec: &HestonMlmcSpec<f64>, h: f64, dw_v: f64) {
-            let v_pos = self.v.max(0.0);
-            let sqrt_v = v_pos.sqrt();
-            self.mu_s += (rq - 0.5 * v_pos) * h + spec.rho * sqrt_v * dw_v;
-            self.iv += v_pos * h;
-            self.v += spec.kappa * (spec.theta - v_pos) * h + spec.sigma_v * sqrt_v * dw_v;
-        }
-    }
-
-    let eval_price = |st: &WillardState| -> f64 {
-        let sig_t = rho_perp * st.iv.sqrt();
-        if sig_t > 1e-15 {
-            scale * norm_cdf(dir * ((st.mu_s - ln_k) / sig_t))
-        } else {
-            let itm = if is_call {
-                st.mu_s > ln_k
-            } else {
-                st.mu_s < ln_k
-            };
-            if itm { scale } else { 0.0 }
-        }
+        st.shock += spec.rho * root * dw_v;
+        st.v_sum += v;
+        st.v += spec.kappa * (spec.theta - v) * h + spec.sigma_v * root * dw_v;
     };
 
-    let eval_all = |st: &WillardState,
-                    crn: Option<(&WillardState, &WillardState)>,
-                    bel: Option<&BelVegaState>|
-     -> (f64, f64, f64, f64, f64) {
-        let sig_t = rho_perp * st.iv.sqrt();
-        let (price, delta, gamma, dpay) = if sig_t > 1e-15 {
-            let d_t = (st.mu_s - ln_k) / sig_t;
-            let prob = norm_cdf(dir * d_t);
-            let pdf = norm_pdf(d_t);
-            let p = scale * prob;
-            let del = (dir * scale * pdf / sig_t) / spec.spot;
-            let gam =
-                (((-dir * scale * pdf * (d_t + sig_t) / sig_t) / sig_t) / spec.spot) / spec.spot;
-            let dp = if let Some(b) = bel {
-                dir * scale * pdf * (b.dmu_s / sig_t - d_t * (b.div_t / (2.0 * st.iv)))
-            } else {
-                0.0
-            };
-            (p, del, gam, dp)
+    let eval = |st: &WillardState, h: f64| {
+        let root_iv = st.v_sum.sqrt() * h.sqrt();
+        let sd = rho_perp * root_iv;
+        let m = log_forward + st.shock;
+        if sd == 0. {
+            let itm = dir * m > 0.;
+            return (if itm { scale } else { 0. }, 0., 0., 0., 0.);
+        }
+        let z = m / sd;
+        let d = z - 0.5 * root_iv / rho_perp;
+        let price = scale * norm_cdf(dir * d);
+        let density = dir * scale * norm_pdf(d);
+        let delta = (density / sd) / spec.spot;
+        let gamma = if density == 0. {
+            0.
         } else {
-            let itm = if is_call {
-                st.mu_s > ln_k
-            } else {
-                st.mu_s < ln_k
-            };
-            (if itm { scale } else { 0.0 }, 0.0, 0.0, 0.0)
+            -delta * ((d + sd) / sd) / spec.spot
         };
-        let (vega, p_adj) = if let Some((up, dn)) = crn {
-            ((eval_price(up) - eval_price(dn)) * inv_2d, 0.0)
-        } else if let Some(b) = bel {
-            let m_cond = df * (st.mu_s + 0.5 * rho_perp * rho_perp * st.iv).exp();
-            let dm_cond = m_cond * (b.dmu_s + 0.5 * rho_perp * rho_perp * b.div_t);
-            let cv_pay = bs_dig + alpha_cv * (m_cond - fwd_disc);
-            let cv_dpay = alpha_cv * dm_cond;
+        let (vega, p_adj) = if let Some(b) = st.bel {
+            let log_growth = st.shock - 0.5 * spec.rho * spec.rho * (st.v_sum * h);
+            let d_growth = b.dmu_s + 0.5 * rho_perp * rho_perp * b.div_t;
+            let cv_pay = bs_dig + alpha_cv * log_growth.exp_m1();
+            let cv_dpay = alpha_cv * log_growth.exp() * d_growth;
             let padj = price - cv_pay;
+            let dpay = if density == 0. {
+                0.
+            } else {
+                density * (b.dmu_s - d * rho_perp * (0.5 * b.div_t / root_iv)) / sd
+            };
             ((dpay - cv_dpay) + padj * b.w, padj)
+        } else if density == 0. {
+            (0., 0.)
         } else {
-            (0.0, 0.0)
+            let d_root_iv = 0.5 * st.dv_sum / st.v_sum.sqrt() * h.sqrt();
+            let d_z = (st.dshock - z * rho_perp * d_root_iv) / sd;
+            (density * (d_z - 0.5 * d_root_iv / rho_perp), 0.)
         };
         (price, delta, gamma, vega, p_adj)
     };
 
     let mut rng = PhiloxNormalCursor::new(path_key, 0);
     let mut out = CoupledSample::zeros(1);
-
+    let mut sf = initial;
     if level == 0 {
         let h0 = t / (m0 as f64);
         let sqrt_h0 = h0.sqrt();
-        let mut st = WillardState::new(ln_s0, spec.v0);
-        let mut crn = use_crn_vega.then(|| {
-            (
-                WillardState::new(ln_s0, v_up),
-                WillardState::new(ln_s0, v_dn),
-            )
-        });
-        let mut bel = use_bel_vega.then(|| BelVegaState::new(spec.v0));
         for _ in 0..m0 {
-            let dw_v = sqrt_h0 * sign * rng.next_normal();
-            if let Some(ref mut b) = bel {
-                b.step_core(spec, rho_perp, h0, st.v, dw_v, 0.0);
-            }
-            st.step(rq, spec, h0, dw_v);
-            if let Some((ref mut up, ref mut dn)) = crn {
-                up.step(rq, spec, h0, dw_v);
-                dn.step(rq, spec, h0, dw_v);
-            }
+            step(&mut sf, h0, sqrt_h0 * sign * rng.next_normal());
         }
-        let g = eval_all(&st, crn.as_ref().map(|(u, d)| (u, d)), bel.as_ref());
+        let g = eval(&sf, h0);
         out.set_1d((g.0, g.1, g.2, g.3), (0.0, 0.0, 0.0, 0.0), m0 as f64);
         return out;
     }
@@ -2896,87 +3222,24 @@ fn eval_heston_digital_vibrato(
         && ((h_f / BEL_C_BUDGET) * spec.sigma_v * spec.sigma_v * spec.v0
             / (0.75 * spec.v0).powi(2))
             >= 1.0;
-
-    let mut sf = WillardState::new(ln_s0, spec.v0);
-    let mut sfa = WillardState::new(ln_s0, spec.v0);
-    let mut sc = WillardState::new(ln_s0, spec.v0);
-    let mut crn = use_crn_vega.then(|| {
-        (
-            WillardState::new(ln_s0, v_up),
-            WillardState::new(ln_s0, v_up),
-            WillardState::new(ln_s0, v_up),
-            WillardState::new(ln_s0, v_dn),
-            WillardState::new(ln_s0, v_dn),
-            WillardState::new(ln_s0, v_dn),
-        )
-    });
-    let mut bel = use_bel_vega.then(|| {
-        (
-            BelVegaState::new(spec.v0),
-            BelVegaState::new(spec.v0),
-            BelVegaState::new(spec.v0),
-        )
-    });
+    let mut sfa = initial;
+    let mut sc = initial;
     let mut v0_orth = 0.0_f64;
-
     for k in 0..m_c {
         let dw_v1 = sqrt_hf * sign * rng.next_normal();
         let dw_v2 = sqrt_hf * sign * rng.next_normal();
         if k == 0 && use_v0_orth_cv {
             v0_orth = ((dw_v1 - dw_v2) / sqrt_hf) * FRAC_1_SQRT_2;
         }
-        if let Some((ref mut bf, ref mut bfa, ref mut bc)) = bel {
-            bf.step_core(spec, rho_perp, h_f, sf.v, dw_v1, 0.0);
-            sf.step(rq, spec, h_f, dw_v1);
-            bf.step_core(spec, rho_perp, h_f, sf.v, dw_v2, 0.0);
-            sf.step(rq, spec, h_f, dw_v2);
-
-            bfa.step_core(spec, rho_perp, h_f, sfa.v, dw_v2, 0.0);
-            sfa.step(rq, spec, h_f, dw_v2);
-            bfa.step_core(spec, rho_perp, h_f, sfa.v, dw_v1, 0.0);
-            sfa.step(rq, spec, h_f, dw_v1);
-
-            bc.step_core(spec, rho_perp, h_c, sc.v, dw_v1 + dw_v2, 0.0);
-            sc.step(rq, spec, h_c, dw_v1 + dw_v2);
-        } else {
-            sf.step(rq, spec, h_f, dw_v1);
-            sf.step(rq, spec, h_f, dw_v2);
-            sfa.step(rq, spec, h_f, dw_v2);
-            sfa.step(rq, spec, h_f, dw_v1);
-            sc.step(rq, spec, h_c, dw_v1 + dw_v2);
-        }
-        if let Some((ref mut uf, ref mut ufa, ref mut uc, ref mut df_st, ref mut dfa, ref mut dc)) =
-            crn
-        {
-            uf.step(rq, spec, h_f, dw_v1);
-            uf.step(rq, spec, h_f, dw_v2);
-            ufa.step(rq, spec, h_f, dw_v2);
-            ufa.step(rq, spec, h_f, dw_v1);
-            uc.step(rq, spec, h_c, dw_v1 + dw_v2);
-
-            df_st.step(rq, spec, h_f, dw_v1);
-            df_st.step(rq, spec, h_f, dw_v2);
-            dfa.step(rq, spec, h_f, dw_v2);
-            dfa.step(rq, spec, h_f, dw_v1);
-            dc.step(rq, spec, h_c, dw_v1 + dw_v2);
-        }
+        step(&mut sf, h_f, dw_v1);
+        step(&mut sf, h_f, dw_v2);
+        step(&mut sfa, h_f, dw_v2);
+        step(&mut sfa, h_f, dw_v1);
+        step(&mut sc, h_c, dw_v1 + dw_v2);
     }
-
-    let gf = eval_all(
-        &sf,
-        crn.as_ref().map(|c| (&c.0, &c.3)),
-        bel.as_ref().map(|b| &b.0),
-    );
-    let gfa = eval_all(
-        &sfa,
-        crn.as_ref().map(|c| (&c.1, &c.4)),
-        bel.as_ref().map(|b| &b.1),
-    );
-    let gc = eval_all(
-        &sc,
-        crn.as_ref().map(|c| (&c.2, &c.5)),
-        bel.as_ref().map(|b| &b.2),
-    );
+    let gf = eval(&sf, h_f);
+    let gfa = eval(&sfa, h_f);
+    let gc = eval(&sc, h_c);
     let gc_vega = if use_v0_orth_cv {
         gc.3 + gc.4 * (0.5 / sig0) * (v0_orth * v0_orth - 1.0)
     } else {
@@ -2984,10 +3247,10 @@ fn eval_heston_digital_vibrato(
     };
     out.set_1d(
         (
-            0.5 * (gf.0 + gfa.0),
-            0.5 * (gf.1 + gfa.1),
-            0.5 * (gf.2 + gfa.2),
-            0.5 * (gf.3 + gfa.3),
+            gf.0.midpoint(gfa.0),
+            gf.1.midpoint(gfa.1),
+            gf.2.midpoint(gfa.2),
+            gf.3.midpoint(gfa.3),
         ),
         (gc.0, gc.1, gc.2, gc_vega),
         (5 * m_c) as f64,
@@ -3003,28 +3266,12 @@ fn eval_heston_one_sign(
     path_key: u64,
     sign: f64,
 ) -> CoupledSample {
-    if matches!(
-        method,
-        MlmcDiscontinuousMethod::VibratoSplit | MlmcDiscontinuousMethod::VibratoAdaptiveBranch
-    ) {
-        match *payoff {
-            MlmcPayoff::DigitalCall { strike, payout } => {
-                return eval_heston_digital_vibrato(
-                    spec, strike, payout, true, level, path_key, sign,
-                );
-            }
-            MlmcPayoff::DigitalPut { strike, payout } => {
-                return eval_heston_digital_vibrato(
-                    spec, strike, payout, false, level, path_key, sign,
-                );
-            }
-            _ => {}
-        }
+    if let Some((strike, payout, dir)) = vibrato_digital(payoff, method) {
+        return eval_heston_digital_vibrato(spec, strike, payout, dir, level, path_key, sign);
     }
     let m0 = spec.base_steps;
     let t = spec.maturity;
     let df = (-spec.rate * t).exp();
-    let ln_s0 = spec.spot.ln();
     let rho_perp = (1.0 - spec.rho * spec.rho).sqrt();
 
     let is_digital = matches!(
@@ -3032,7 +3279,26 @@ fn eval_heston_one_sign(
         MlmcPayoff::DigitalCall { .. } | MlmcPayoff::DigitalPut { .. }
     );
     let use_bridge = method == MlmcDiscontinuousMethod::BrownianBridgeBarrier;
-    let barrier_cfg = barrier_params(payoff).map(|(b, is_down)| (b.ln(), is_down, use_bridge));
+    // Center at the initial spot near knock-out. Subtracting separately
+    // rounded logarithms can erase or multiply a one-ulp barrier gap.
+    let barrier = barrier_params(payoff);
+    let relative = barrier.is_some_and(|(b, _)| (spec.spot - b).abs() <= f64::EPSILON.sqrt() * b);
+    let ln_s0 = if relative { 0. } else { spec.spot.ln() };
+    let barrier_cfg = barrier.map(|(b, down)| {
+        let log_b = if relative {
+            log_ratio(b, spec.spot)
+        } else {
+            b.ln()
+        };
+        (log_b, down, use_bridge)
+    });
+    let terminal = |x: f64| {
+        if relative {
+            spot_from_log_return(spec.spot, x)
+        } else {
+            x.exp()
+        }
+    };
     let track_asian = matches!(payoff, MlmcPayoff::ArithmeticAsianCall { .. });
 
     let feller_safe = is_feller_safe(spec);
@@ -3063,7 +3329,7 @@ fn eval_heston_one_sign(
     } else {
         (spec.v0, spec.v0, 0.0)
     };
-    let fwd_disc = spec.spot * (-spec.dividend * t).exp();
+    let fwd_disc = spot_from_log_return(spec.spot, -spec.dividend * t);
 
     // Dimensionless Willard-conditioned first-macro-step log-spot LRM scores given W^v:
     // ln S_{h0} = ln S_0 + drift(W^v) + rho_perp * sqrt(I_0) * Z_perp, Z_perp = J_0 / sqrt(I_0).
@@ -3089,18 +3355,18 @@ fn eval_heston_one_sign(
                       m_steps: usize|
      -> (f64, f64, f64, f64, f64) {
         let crn_vega = if let Some((p_up, p_dn)) = crn {
-            let vp = eval_heston_primal_payoff(spec, payoff, df, p_up);
-            let vm = eval_heston_primal_payoff(spec, payoff, df, p_dn);
+            let vp = eval_heston_primal_payoff(spec, payoff, df, p_up, terminal(p_up.ln_s));
+            let vm = eval_heston_primal_payoff(spec, payoff, df, p_dn, terminal(p_dn.ln_s));
             (vp - vm) * inv_2d
         } else {
             0.0
         };
-        let s_t = st.ln_s.exp();
+        let s_t = terminal(st.ln_s);
         match *payoff {
             MlmcPayoff::EuropeanCall { strike } | MlmcPayoff::EuropeanPut { strike } => {
                 let is_call = matches!(payoff, MlmcPayoff::EuropeanCall { .. });
                 let (_, wg_log) = heston_lrm_log(st);
-                let fwd_s = spec.spot * ((spec.rate - spec.dividend) * t).exp();
+                let fwd_s = spot_from_log_return(spec.spot, (spec.rate - spec.dividend) * t);
                 let cv = df
                     * if is_call {
                         (fwd_s - strike).max(0.0)
@@ -3213,18 +3479,15 @@ fn eval_heston_one_sign(
                     c,
                 )
             }
-            MlmcPayoff::DownAndOutCall { strike, barrier }
-            | MlmcPayoff::UpAndOutCall { strike, barrier }
-            | MlmcPayoff::DownAndOutPut { strike, barrier }
-            | MlmcPayoff::UpAndOutPut { strike, barrier } => {
+            MlmcPayoff::DownAndOutCall { strike, .. }
+            | MlmcPayoff::UpAndOutCall { strike, .. }
+            | MlmcPayoff::DownAndOutPut { strike, .. }
+            | MlmcPayoff::UpAndOutPut { strike, .. } => {
                 let is_call = matches!(
                     payoff,
                     MlmcPayoff::DownAndOutCall { .. } | MlmcPayoff::UpAndOutCall { .. }
                 );
-                let is_down = matches!(
-                    payoff,
-                    MlmcPayoff::DownAndOutCall { .. } | MlmcPayoff::DownAndOutPut { .. }
-                );
+                let (ln_barrier, is_down, _) = barrier_cfg.expect("barrier payoff");
                 let dir_sign = if is_call { 1.0 } else { -1.0 };
                 let (g, itm) = if is_call {
                     if s_t > strike {
@@ -3252,7 +3515,7 @@ fn eval_heston_one_sign(
                     if r_payoff == 0.0 {
                         return (0.0, 0.0, 0.0, bel_vega, 0.0);
                     }
-                    let p0_jet = eval_macro0_bridge_jet(segs, st.i0, barrier.ln(), is_down);
+                    let p0_jet = eval_macro0_bridge_jet(segs, st.i0, ln_barrier, is_down);
                     let p0 = p0_jet.val;
                     if p0 == 0.0 {
                         return (0.0, 0.0, 0.0, bel_vega, 0.0);
@@ -3731,10 +3994,10 @@ fn eval_heston_one_sign(
     type Greek5 = (f64, f64, f64, f64, f64);
     let avg4 = |a: Greek5, b: Greek5| -> (f64, f64, f64, f64) {
         (
-            0.5 * (a.0 + b.0),
-            0.5 * (a.1 + b.1),
-            0.5 * (a.2 + b.2),
-            0.5 * (a.3 + b.3),
+            a.0.midpoint(b.0),
+            a.1.midpoint(b.1),
+            a.2.midpoint(b.2),
+            a.3.midpoint(b.3),
         )
     };
 
@@ -3797,7 +4060,7 @@ fn eval_heston_one_sign(
             ),
         );
         if use_v0_orth_cv {
-            let s_tc = st_c.ln_s.exp();
+            let s_tc = terminal(st_c.ln_s);
             let g_c = match *payoff {
                 MlmcPayoff::DownAndOutCall { strike, .. }
                 | MlmcPayoff::UpAndOutCall { strike, .. } => df * (s_tc - strike).max(0.0),
@@ -3835,81 +4098,27 @@ fn eval_heston_one_sign(
 // Accumulators and adaptive MLMC drivers
 // ---------------------------------------------------------------------------
 
-struct LevelTracker {
-    moments: MonteCarloMoments,
-    origin: f64,
-    work: f64,
-}
-
-impl Default for LevelTracker {
-    fn default() -> Self {
-        Self {
-            moments: MonteCarloMoments::default(),
-            origin: 0.0,
-            work: 0.0,
-        }
-    }
-}
-
-impl LevelTracker {
-    fn push(&mut self, y: f64, cost: f64) -> Result<(), MlmcGreeksError> {
-        if !y.is_finite() || !cost.is_finite() {
-            return Err(MlmcGreeksError::NonFinite("MLMC sample"));
-        }
-        if self.moments.count() == 0 {
-            self.origin = y;
-        }
-        self.moments
-            .push(y - self.origin)
-            .map_err(|_| MlmcGreeksError::Mlmc(MlmcError::SamplingFailed))?;
-        self.work += cost;
-        Ok(())
-    }
-
-    fn finish_level(&self, level: usize) -> Result<(MlmcLevelReport, f64), MlmcGreeksError> {
-        let samples = self.moments.count();
-        let (offset, se) = self
-            .moments
-            .estimate()
-            .map_err(|_| MlmcGreeksError::Mlmc(MlmcError::SamplingFailed))?;
-        let mean = self.origin + offset;
-        let sd = se * (samples as f64).sqrt();
-        let variance = sd * sd;
-        let cost = if samples > 0 {
-            self.work / (samples as f64)
-        } else {
-            0.0
-        };
-        Ok((
-            MlmcLevelReport {
-                level,
-                samples,
-                mean,
-                variance,
-                cost,
-            },
-            se,
-        ))
-    }
-}
-
 fn build_scalar_estimate(
     trackers: &[LevelTracker],
     tolerance: f64,
 ) -> Result<MlmcScalarEstimate, MlmcGreeksError> {
     let mut levels = Vec::new();
-    let mut estimate = 0.0_f64;
+    let mut total = OrderedSum::default();
     let mut se_total = 0.0_f64;
     let mut total_work = 0.0_f64;
     for (level, tr) in trackers.iter().enumerate() {
-        if tr.moments.count() == 0 {
+        if tr.count() == 0 {
             break;
         }
-        let (rep, se) = tr.finish_level(level)?;
-        estimate += rep.mean;
+        let (rep, se, _) = tr.finish_level(level)?;
+        total.add(rep.mean);
         se_total = se_total.hypot(se);
         total_work += tr.work;
         levels.push(rep);
+    }
+    let estimate = total.value();
+    if !estimate.is_finite() || !se_total.is_finite() || !total_work.is_finite() {
+        return Err(MlmcGreeksError::NonFinite("MLMC Greek estimate"));
     }
     let target = tolerance * std::f64::consts::FRAC_1_SQRT_2;
     let estimated_bias = if levels.len() > 1 {
@@ -3947,32 +4156,26 @@ fn adaptive_mlmc_scaled<F>(
 where
     F: FnMut(usize, u64) -> (f64, f64),
 {
-    let (scale, inv_scale) = if cfg.tolerance > 1e100 || cfg.tolerance < 1e-100 {
-        let exp = -(cfg.tolerance.log2().round() as i32);
-        (2.0_f64.powi(exp), 2.0_f64.powi(-exp))
-    } else {
-        (1.0, 1.0)
-    };
-    if scale == 1.0 {
+    if cfg.tolerance <= 1e100 {
         return Ok(adaptive_mlmc_with_cost(cfg, sample)?);
     }
+    // A very large cash tolerance can admit an unrepresentably large
+    // squared payoff. Rescale only the allocation statistics. Multiplying
+    // every draw by the same small factor could erase a quiet cash leg.
+    let scale = 2_f64.powi(-513);
     let scaled_cfg = MlmcConfig {
         tolerance: cfg.tolerance * scale,
         ..cfg.clone()
     };
-    let mut diag = adaptive_mlmc_with_cost(&scaled_cfg, |level, seed| {
+    let mut raw = vec![LevelTracker::default(); cfg.max_level + 1];
+    adaptive_mlmc_with_cost(&scaled_cfg, |level, seed| {
         let (y, w) = sample(level, seed);
+        if raw[level].push(y, w).is_err() {
+            return (f64::NAN, w);
+        }
         (y * scale, w)
     })?;
-    diag.report.estimate *= inv_scale;
-    diag.report.standard_error *= inv_scale;
-    diag.estimated_bias *= inv_scale;
-    for lvl in &mut diag.report.levels {
-        lvl.mean *= inv_scale;
-        let sd = lvl.variance.sqrt() * inv_scale;
-        lvl.variance = sd * sd;
-    }
-    Ok(diag)
+    Ok(build_scalar_estimate(&raw, cfg.tolerance)?.diagnostics)
 }
 
 fn run_coupled_adaptive<F>(
@@ -3984,38 +4187,35 @@ where
     F: FnMut(usize, u64) -> CoupledSample,
 {
     let n_levels = cfg.max_level + 1;
-    let mut delta_tr: Vec<Vec<LevelTracker>> = (0..dim)
-        .map(|_| (0..n_levels).map(|_| LevelTracker::default()).collect())
-        .collect();
-    let mut gamma_tr: Vec<Vec<LevelTracker>> = (0..dim)
-        .map(|_| (0..n_levels).map(|_| LevelTracker::default()).collect())
-        .collect();
-    let mut vega_tr: Vec<Vec<LevelTracker>> = (0..dim)
-        .map(|_| (0..n_levels).map(|_| LevelTracker::default()).collect())
-        .collect();
+    let mut delta_tr = vec![vec![LevelTracker::default(); n_levels]; dim];
+    let mut gamma_tr = delta_tr.clone();
+    let mut vega_tr = delta_tr.clone();
     let mut first_err: Option<MlmcGreeksError> = None;
 
     let price_diag = adaptive_mlmc_scaled(cfg, |level, sample_seed| {
         let s = sampler(level, sample_seed);
         let dp = s.fine_price - s.coarse_price;
         if first_err.is_none() {
-            for i in 0..dim {
-                if let Err(e) =
-                    delta_tr[i][level].push(s.fine_deltas[i] - s.coarse_deltas[i], s.work)
-                {
-                    first_err = Some(e);
-                    break;
-                }
-                if let Err(e) =
-                    gamma_tr[i][level].push(s.fine_gammas[i] - s.coarse_gammas[i], s.work)
-                {
-                    first_err = Some(e);
-                    break;
-                }
-                if let Err(e) = vega_tr[i][level].push(s.fine_vegas[i] - s.coarse_vegas[i], s.work)
-                {
-                    first_err = Some(e);
-                    break;
+            'assets: for i in 0..dim {
+                for (tracker, value) in [
+                    (
+                        &mut delta_tr[i][level],
+                        s.fine_deltas[i] - s.coarse_deltas[i],
+                    ),
+                    (
+                        &mut gamma_tr[i][level],
+                        s.fine_gammas[i] - s.coarse_gammas[i],
+                    ),
+                    (&mut vega_tr[i][level], s.fine_vegas[i] - s.coarse_vegas[i]),
+                ] {
+                    if !value.is_finite() || !s.work.is_finite() {
+                        first_err = Some(MlmcGreeksError::NonFinite("MLMC sample"));
+                        break 'assets;
+                    }
+                    if let Err(e) = tracker.push(value, s.work) {
+                        first_err = Some(e.into());
+                        break 'assets;
+                    }
                 }
             }
         }
@@ -4153,24 +4353,6 @@ fn validate_target(target: MlmcGreekTarget, dim: usize) -> Result<(), MlmcGreeks
 // Convergence rate & telescoping diagnostics
 // ---------------------------------------------------------------------------
 
-fn ols_slope(xs: &[f64], ys: &[f64]) -> f64 {
-    let n = xs.len();
-    if n < 2 {
-        return f64::NAN;
-    }
-    let nf = n as f64;
-    let mx = xs.iter().sum::<f64>() / nf;
-    let my = ys.iter().sum::<f64>() / nf;
-    let mut num = 0.0;
-    let mut den = 0.0;
-    for i in 0..n {
-        let dx = xs[i] - mx;
-        num += dx * (ys[i] - my);
-        den += dx * dx;
-    }
-    if den > 0.0 { num / den } else { f64::NAN }
-}
-
 fn estimate_rates_core<F>(
     max_level: usize,
     samples_per_level: usize,
@@ -4277,34 +4459,23 @@ where
         });
     }
 
-    let mut ax = Vec::new();
-    let mut ay = Vec::new();
-    let mut bx = Vec::new();
-    let mut by = Vec::new();
-    let mut gx = Vec::new();
-    let mut gy = Vec::new();
-
-    for st in &levels[1..] {
-        let lf = st.level as f64;
-        if st.mean.abs() > 0.0 {
-            ax.push(lf);
-            ay.push(st.mean.abs().log2());
-        }
-        if st.variance > 0.0 {
-            bx.push(lf);
-            by.push(st.variance.log2());
-        }
-        if st.cost > 0.0 {
-            gx.push(lf);
-            gy.push(st.cost.log2());
-        }
-    }
-
+    let slope = |value: fn(&MlmcLevelRateStats) -> f64| {
+        let points: Vec<_> = levels[1..]
+            .iter()
+            .filter_map(|s| {
+                let y = value(s);
+                (y > 0.).then(|| (s.level as f64, y.log2()))
+            })
+            .collect();
+        crate::mlqmc::ols_slope(&points).unwrap_or(f64::NAN)
+    };
     Ok(MlmcRateReport {
+        alpha: -slope(|l| l.mean.abs()),
+        // Sample counts are fixed across levels, so log variance and
+        // twice log standard error differ by the same constant throughout.
+        beta: -2. * slope(|l| l.mean_se),
+        gamma: slope(|l| l.cost),
         levels,
-        alpha: -ols_slope(&ax, &ay),
-        beta: -ols_slope(&bx, &by),
-        gamma: ols_slope(&gx, &gy),
     })
 }
 
@@ -4372,26 +4543,35 @@ pub fn try_price_gbm_mlmc_real<T: Real>(
             ));
         }
         let corr = validate_gbm_spec(spec, payoff, method, alloc.samples_per_level.len() - 1)?;
-        let mut total = T::zero();
+        if method != MlmcDiscontinuousMethod::NaiveIndicator
+            && let Some((law, _)) =
+                narrow_gbm_digital(spec, payoff, method, alloc.samples_per_level.len() - 1)
+        {
+            let price = law.price();
+            check_real_finite(price, "generic AD MLMC estimate")?;
+            return Ok(price);
+        }
+        let mut total = OrderedSum::default();
         for (level, &n_samples) in alloc.samples_per_level.iter().enumerate() {
-            let mut sum = T::zero();
+            let mut samples = AntitheticMean::new(false);
             for idx in 0..n_samples {
                 let key = derive_path_key(alloc.seed, level, idx, 0x1357_9BDF_2468_ACE0);
                 let sample = if level == 0 {
                     let pos = eval_gbm_price_real_sign(spec, &corr, payoff, method, 0, key, 1.0, 1);
                     let neg =
                         eval_gbm_price_real_sign(spec, &corr, payoff, method, 0, key, -1.0, 2);
-                    (pos + neg) * 0.5
+                    midpoint(pos, neg)
                 } else {
                     eval_gbm_price_real_sign(spec, &corr, payoff, method, level, key, 1.0, 1)
                 };
                 if !sample.all_lanes_finite() {
                     return Err(MlmcGreeksError::NonFinite("generic AD MLMC sample"));
                 }
-                sum += sample;
+                samples.push(sample);
             }
-            total += sum / (n_samples as f64);
+            total.add(samples.finish().map_err(|_| MlmcError::SamplingFailed)?);
         }
+        let total = total.value();
         if !total.all_lanes_finite() {
             return Err(MlmcGreeksError::NonFinite("generic AD MLMC estimate"));
         }
@@ -4478,7 +4658,7 @@ fn eval_gbm_price_real_sign<T: Real>(
         let pf = df * (int_f / t - strike).max_val(T::zero());
         let pfa = df * (int_fa / t - strike).max_val(T::zero());
         let pc = df * (int_c / t - strike).max_val(T::zero());
-        return (pf + pfa) * 0.5 - pc;
+        return midpoint(pf, pfa) - pc;
     }
 
     // NaiveIndicator Barrier monitors every fine grid point including inside [0, h0]
@@ -4555,9 +4735,41 @@ fn eval_gbm_price_real_sign<T: Real>(
                 alive_c = false;
             }
         }
-        return (eval_term(sf, alive_f) + eval_term(sfa, alive_fa)) * 0.5 - eval_term(sc, alive_c);
+        return midpoint(eval_term(sf, alive_f), eval_term(sfa, alive_fa)) - eval_term(sc, alive_c);
     }
 
+    let shifted = match *payoff {
+        MlmcPayoff::EuropeanCall { strike } | MlmcPayoff::EuropeanPut { strike } => {
+            shifted_strike(spec, strike, false)
+        }
+        MlmcPayoff::BasketCall { strike } | MlmcPayoff::BasketPut { strike } => {
+            shifted_strike(spec, strike, true)
+        }
+        MlmcPayoff::DigitalCall { strike, .. } | MlmcPayoff::DigitalPut { strike, .. }
+            if method == MlmcDiscontinuousMethod::NaiveIndicator =>
+        {
+            shifted_strike(spec, strike, false)
+        }
+        _ => None,
+    };
+    let origin = |i: usize| {
+        if shifted.is_some() {
+            spec.spots[i]
+        } else {
+            T::zero()
+        }
+    };
+    let step = |i, s, h, dw, scheme| {
+        terminal_step(
+            s,
+            origin(i),
+            spec.rate - spec.dividends[i],
+            spec.vols[i],
+            h,
+            dw,
+            scheme,
+        )
+    };
     // Macro-step 0: exact lognormal transition [0, h0].
     let mut z0 = vec![0.0_f64; d];
     for zi in &mut z0 {
@@ -4568,10 +4780,9 @@ fn eval_gbm_price_real_sign<T: Real>(
     let mut s_h0 = Vec::with_capacity(d);
     for i in 0..d {
         let dw0 = sqrt_h0 * corr_z0[i];
-        s_h0.push(gbm_step_real(
-            spec.spots[i],
-            spec.rate - spec.dividends[i],
-            spec.vols[i],
+        s_h0.push(step(
+            i,
+            spec.spots[i] - origin(i),
             h0,
             dw0,
             GbmScheme::ExactLogEuler,
@@ -4591,6 +4802,7 @@ fn eval_gbm_price_real_sign<T: Real>(
                 payoff,
                 MlmcPayoff::BasketCall { .. } | MlmcPayoff::BasketPut { .. }
             );
+            let strike = shifted.unwrap_or(strike);
             let eval_term = |s: &[T]| -> T {
                 let lv = if is_basket {
                     let mut acc = T::zero();
@@ -4614,14 +4826,7 @@ fn eval_gbm_price_real_sign<T: Real>(
                     }
                     corr.correlate_scaled(&z, 1.0, &mut cz);
                     for i in 0..d {
-                        s[i] = gbm_step_real(
-                            s[i],
-                            spec.rate - spec.dividends[i],
-                            spec.vols[i],
-                            h0,
-                            sqrt_h0 * cz[i],
-                            spec.scheme,
-                        );
+                        s[i] = step(i, s[i], h0, sqrt_h0 * cz[i], spec.scheme);
                     }
                 }
                 return eval_term(&s);
@@ -4647,23 +4852,22 @@ fn eval_gbm_price_real_sign<T: Real>(
                 corr.correlate_scaled(&z1, 1.0, &mut cz1);
                 corr.correlate_scaled(&z2, 1.0, &mut cz2);
                 for i in 0..d {
-                    let rq = spec.rate - spec.dividends[i];
-                    let sig = spec.vols[i];
                     let dw1 = sqrt_hf * cz1[i];
                     let dw2 = sqrt_hf * cz2[i];
-                    let sf1 = gbm_step_real(s_f[i], rq, sig, h_f, dw1, spec.scheme);
-                    s_f[i] = gbm_step_real(sf1, rq, sig, h_f, dw2, spec.scheme);
-                    let sfa1 = gbm_step_real(s_fa[i], rq, sig, h_f, dw2, spec.scheme);
-                    s_fa[i] = gbm_step_real(sfa1, rq, sig, h_f, dw1, spec.scheme);
-                    s_c[i] = gbm_step_real(s_c[i], rq, sig, h_c, dw1 + dw2, spec.scheme);
+                    let sf1 = step(i, s_f[i], h_f, dw1, spec.scheme);
+                    s_f[i] = step(i, sf1, h_f, dw2, spec.scheme);
+                    let sfa1 = step(i, s_fa[i], h_f, dw2, spec.scheme);
+                    s_fa[i] = step(i, sfa1, h_f, dw1, spec.scheme);
+                    s_c[i] = step(i, s_c[i], h_c, dw1 + dw2, spec.scheme);
                 }
             }
-            (eval_term(&s_f) + eval_term(&s_fa)) * 0.5 - eval_term(&s_c)
+            midpoint(eval_term(&s_f), eval_term(&s_fa)) - eval_term(&s_c)
         }
         MlmcPayoff::DigitalCall { strike, payout } | MlmcPayoff::DigitalPut { strike, payout } => {
             let is_call = matches!(payoff, MlmcPayoff::DigitalCall { .. });
             let dir = if is_call { 1.0 } else { -1.0 };
             let (rq, sig, scale) = (spec.rate - spec.dividends[0], spec.vols[0], payout * df);
+            let advance = |s, h, dw| step(0, s, h, dw, spec.scheme);
             let advance_1d_real =
                 |s_init: T, steps: usize, h_c: T, rng: &mut PhiloxNormalCursor| -> (T, T, T) {
                     let h_f = h_c * 0.5;
@@ -4672,27 +4876,14 @@ fn eval_gbm_price_real_sign<T: Real>(
                     for _ in 0..steps {
                         let dw1 = sqrt_hf * (sign * rng.next_normal());
                         let dw2 = sqrt_hf * (sign * rng.next_normal());
-                        sf = gbm_step_real(
-                            gbm_step_real(sf, rq, sig, h_f, dw1, spec.scheme),
-                            rq,
-                            sig,
-                            h_f,
-                            dw2,
-                            spec.scheme,
-                        );
-                        sfa = gbm_step_real(
-                            gbm_step_real(sfa, rq, sig, h_f, dw2, spec.scheme),
-                            rq,
-                            sig,
-                            h_f,
-                            dw1,
-                            spec.scheme,
-                        );
-                        sc = gbm_step_real(sc, rq, sig, h_c, dw1 + dw2, spec.scheme);
+                        sf = advance(advance(sf, h_f, dw1), h_f, dw2);
+                        sfa = advance(advance(sfa, h_f, dw2), h_f, dw1);
+                        sc = advance(sc, h_c, dw1 + dw2);
                     }
                     (sf, sfa, sc)
                 };
             if method == MlmcDiscontinuousMethod::NaiveIndicator {
+                let strike = shifted.unwrap_or(strike);
                 let ind = |s: T| -> T {
                     if if is_call {
                         s.val() > strike.val()
@@ -4707,21 +4898,14 @@ fn eval_gbm_price_real_sign<T: Real>(
                 if level == 0 {
                     let mut s = s_h0[0];
                     for _ in 1..m0 {
-                        s = gbm_step_real(
-                            s,
-                            rq,
-                            sig,
-                            h0,
-                            sqrt_h0 * (sign * rng.next_normal()),
-                            spec.scheme,
-                        );
+                        s = advance(s, h0, sqrt_h0 * (sign * rng.next_normal()));
                     }
                     return ind(s);
                 }
                 let h_c = t / ((m0 << (level - 1)) as f64);
                 let (sf, sfa, sc) =
                     advance_1d_real(s_h0[0], (m0 - 1) << (level - 1), h_c, &mut rng);
-                return (ind(sf) + ind(sfa)) * 0.5 - ind(sc);
+                return midpoint(ind(sf), ind(sfa)) - ind(sc);
             }
             if level == 0 {
                 let mut s = s_h0[0];
@@ -4803,7 +4987,7 @@ fn eval_gbm_price_real_sign<T: Real>(
                     }
                     scale * (base + res)
                 };
-                return (eval_gh(sf) + eval_gh(sfa)) * 0.5
+                return midpoint(eval_gh(sf), eval_gh(sfa))
                     - scale * digital_prob_real(sc, strike, rq, sig, h_c, dir);
             }
             let near = (sc.val() - strike.val()).abs()
@@ -4884,7 +5068,7 @@ fn eval_gbm_price_real_sign<T: Real>(
                 }
                 sc = sc1;
             }
-            let f_fine = (surv_f * intrinsic(sf) + surv_fa * intrinsic(sfa)) * 0.5;
+            let f_fine = midpoint(surv_f * intrinsic(sf), surv_fa * intrinsic(sfa));
             let f_coarse = (surv_cp + surv_cn) * 0.5 * intrinsic(sc);
             p0 * (f_fine - f_coarse)
         }

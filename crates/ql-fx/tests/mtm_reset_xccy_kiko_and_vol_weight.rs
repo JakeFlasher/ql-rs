@@ -230,17 +230,28 @@ fn mtm_reset_xccy_basis_zero_npv_decomposition_and_fair_spread_roundtrips() {
     ));
     let mut fx_hist = BTreeMap::new();
     fx_hist.insert(p0_fx_fix, 1.08);
+    // Both coupons are fixed spreads when both scalar gearings are zero.
+    // The domestic principal still depends on the historical FX observation.
+    let fixed = swap.clone().with_gearings(0., 0.).unwrap();
+    assert!(
+        matches!(fixed.price(&missing_mkt), Err(MtmResetXccyError::MissingFxFixing(d)) if d == p0_fx_fix)
+    );
+    let fixed_mkt = MtmResetXccyMarket {
+        fx_fixings: &fx_hist,
+        ..missing_mkt
+    };
+    let fixed_value = fixed.price(&fixed_mkt).unwrap();
     let mut dom_hist = BTreeMap::new();
     dom_hist.insert(p0_dom_r_fix, 0.044);
     let mut for_hist = BTreeMap::new();
     for_hist.insert(p0_for_r_fix, 0.026);
     let seasoned_mkt = MtmResetXccyMarket {
-        fx_fixings: &fx_hist,
         domestic_rate_fixings: &dom_hist,
         foreign_rate_fixings: &for_hist,
-        ..missing_mkt
+        ..fixed_mkt
     };
     let sv = swap.price(&seasoned_mkt).unwrap();
+    assert_eq!(fixed_value, fixed.price(&seasoned_mkt).unwrap());
     near(sv.reset_notionals[0], 5_000_000.0 * 1.08, 1e-10);
     let s_fair = sv.fair_foreign_spread.unwrap();
     near(
@@ -376,6 +387,222 @@ fn mtm_reset_xccy_fix_float_fair_fixed_rate_roundtrip_and_ad() {
         (eval_k(0.022 + h) - eval_k(0.022 - h)) / (2.0 * h),
         1e-9,
     );
+}
+
+#[test]
+fn mtm_reset_discount_origin_has_zero_time_when_spot_settles_later() {
+    let as_of = d(2025, 5, 19);
+    let dd = FlatForwardCurve::new(as_of, 0.042);
+    let fp = FlatForwardCurve::new(as_of, 0.029);
+    let empty = BTreeMap::new();
+    for (dc, t) in [(Dc::Act360IncludeLast, 3. / 360.), (Dc::OneDayCounter, 1.)] {
+        let market = MtmResetXccyMarket {
+            as_of,
+            spot_date: as_of.add_days(2),
+            spot_fx: 1.10,
+            domestic_discount: &dd,
+            domestic_discount_dc: dc.clone(),
+            domestic_projection: &dd,
+            domestic_projection_dc: dc.clone(),
+            foreign_xccy_discount: &fp,
+            foreign_xccy_discount_dc: dc.clone(),
+            foreign_projection: &fp,
+            foreign_projection_dc: dc,
+            fx_fixings: &empty,
+            domestic_rate_fixings: &empty,
+            foreign_rate_fixings: &empty,
+            today_fixing: TodayFixing::Forecast,
+            include_settlement_payments: true,
+        };
+        near(
+            market.forward_fx(as_of).unwrap(),
+            1.1 * ((0.029_f64 - 0.042) * t).exp(),
+            6e-16,
+        );
+    }
+}
+
+#[test]
+fn mtm_reset_bootstrap_is_independent_of_notional_and_requires_a_live_quoted_leg() {
+    type J = Dual2<2>;
+    let as_of = d(2025, 5, 19);
+    let cal = Arc::new(BitsetCalendar::target());
+    let live = make_sched(as_of, Period::Years(1), Period::Years(1), &cal);
+    let old = make_sched(d(2023, 5, 19), Period::Years(1), Period::Years(1), &cal);
+    let cfg = leg_cfg(&cal, Dc::Act365Fixed, 0);
+    let dd = FlatForwardCurve::new(as_of, J::from_value(0.042));
+    let fp = FlatForwardCurve::new(as_of, J::from_value(0.029));
+    let empty = BTreeMap::new();
+    let mkt = MtmResetXccyMarket {
+        as_of,
+        spot_date: as_of,
+        spot_fx: J::from_value(1.10),
+        domestic_discount: &dd,
+        domestic_discount_dc: Dc::Act365Fixed,
+        domestic_projection: &dd,
+        domestic_projection_dc: Dc::Act365Fixed,
+        foreign_xccy_discount: &fp,
+        foreign_xccy_discount_dc: Dc::Act365Fixed,
+        foreign_projection: &fp,
+        foreign_projection_dc: Dc::Act365Fixed,
+        fx_fixings: &empty,
+        domestic_rate_fixings: &empty,
+        foreign_rate_fixings: &empty,
+        today_fixing: TodayFixing::Forecast,
+        include_settlement_payments: true,
+    };
+    let quote = J::variable(-0.0018, 0);
+    let helper = |n, domestic_schedule: &ql_time::Schedule, side| {
+        let terms = MtmResetSwapScheduleSpec {
+            foreign_schedule: &live,
+            foreign_cfg: &cfg,
+            domestic_schedule,
+            domestic_cfg: &cfg,
+            fx_fixing_days: 0,
+            fx_fixing_calendar: &cal,
+        };
+        let swap = DatedMtmResetXccyBasisSwap::try_new(
+            MtmResetXccyDirection::PayForeignReceiveDomestic,
+            J::variable(n, 1),
+            J::zero(),
+            J::zero(),
+            &terms,
+        )
+        .unwrap();
+        MtmResetXccyBasisHelper::try_new(swap, side, quote).unwrap()
+    };
+    let expected = 1. / (0.029_f64.exp() + quote.val);
+    for n in [1., 1e-12, 1e-16, 1e16] {
+        let h = helper(n, &live, MtmResetXccyBasisQuoteSide::ForeignLeg);
+        let curve = MtmResetXccyBasisHelper::bootstrap_foreign_xccy_curve(&[h], &mkt).unwrap();
+        let df = curve.discounts[0];
+        near(df.val, expected, 3e-15);
+        near(df.d1[0], -expected.powi(2), 3e-15);
+        near(df.d2[0][0], 2. * expected.powi(3), 5e-15);
+        assert_eq!((df.d1[1], df.d2[0][1]), (0., 0.));
+    }
+    let expired = helper(1., &old, MtmResetXccyBasisQuoteSide::DomesticLeg);
+    assert_eq!(
+        expired.implied_quote(&mkt, &fp),
+        Err(MtmResetXccyError::NoEntitledAnnuity)
+    );
+    let mut invalid = expired.swap().clone();
+    invalid.foreign_notional = J::zero();
+    assert!(matches!(
+        invalid.price(&mkt),
+        Err(MtmResetXccyError::InvalidTerms(_))
+    ));
+    assert!(matches!(
+        MtmResetXccyBasisHelper::bootstrap_foreign_xccy_curve(&[expired], &mkt),
+        Err(MtmResetXccyError::NoEntitledAnnuity)
+    ));
+
+    // At zero basis, a single 50-year bullet recovers the projected
+    // discount even if its log is below the old fixed bracket of −18.
+    let high = FlatForwardCurve::new(as_of.add_days(-365), J::variable(0.4, 0));
+    let long_market = MtmResetXccyMarket {
+        foreign_projection: &high,
+        foreign_projection_dc: Dc::Act360,
+        ..mkt
+    };
+    let dates = make_sched(as_of, Period::Years(50), Period::Years(50), &cal);
+    let terms = MtmResetSwapScheduleSpec {
+        foreign_schedule: &dates,
+        foreign_cfg: &cfg,
+        domestic_schedule: &dates,
+        domestic_cfg: &cfg,
+        fx_fixing_days: 0,
+        fx_fixing_calendar: &cal,
+    };
+    let swap = DatedMtmResetXccyBasisSwap::try_new(
+        MtmResetXccyDirection::PayForeignReceiveDomestic,
+        J::one(),
+        J::zero(),
+        J::zero(),
+        &terms,
+    )
+    .unwrap();
+    let t = f64::from(swap.maturity_date() - as_of) / 360.;
+    let h =
+        MtmResetXccyBasisHelper::try_new(swap, MtmResetXccyBasisQuoteSide::ForeignLeg, J::zero())
+            .unwrap();
+    let curve = MtmResetXccyBasisHelper::bootstrap_foreign_xccy_curve(&[h], &long_market).unwrap();
+    let df = curve.discounts[0];
+    let expected = (-0.4 * t).exp();
+    near(df.val / expected, 1., 1e-14);
+    near(df.d1[0] / expected, -t, 1e-12);
+    near(df.d2[0][0] / expected, t * t, 1e-10);
+}
+
+#[test]
+fn mtm_reset_payment_convention_applies_at_zero_lag_and_preserves_accrual_dates() {
+    let cal = Arc::new(BitsetCalendar::target());
+    let schedule = make_sched(d(2025, 5, 19), Period::Years(1), Period::Years(1), &cal);
+    let end = d(2026, 5, 19);
+    let mut payment_calendar = (*cal).clone();
+    payment_calendar.add_holiday(end).unwrap();
+    let mut cfg = leg_cfg(&cal, Dc::Act365Fixed, 0);
+    cfg.payment_calendar = &payment_calendar;
+    let spec = MtmResetSwapScheduleSpec {
+        foreign_schedule: &schedule,
+        foreign_cfg: &cfg,
+        domestic_schedule: &schedule,
+        domestic_cfg: &cfg,
+        fx_fixing_days: 0,
+        fx_fixing_calendar: &cal,
+    };
+    let swap = DatedMtmResetXccyBasisSwap::try_new(
+        MtmResetXccyDirection::PayForeignReceiveDomestic,
+        1.,
+        0.,
+        0.,
+        &spec,
+    )
+    .unwrap();
+    assert_eq!(swap.maturity_date(), end);
+    assert_eq!(swap.last_payment_date(), end.add_days(1));
+    for period in [&swap.foreign_periods()[0], &swap.domestic_periods()[0]] {
+        assert_eq!(period.payment_date, end.add_days(1));
+        assert_eq!(period.accrual_end, end);
+    }
+}
+
+#[test]
+fn kiko_at_expiry_has_no_time_value_on_inclusive_clocks() {
+    let as_of = d(2025, 5, 19);
+    for day_counter in [Dc::Act360IncludeLast, Dc::OneDayCounter] {
+        let o = DatedFxKikoBarrierOption {
+            as_of,
+            expiry_date: as_of,
+            day_counter,
+            side: FxOptionSide::Call,
+            trigger_style: FxKikoTriggerStyle::IndependentKiAndKo,
+            spot: 1.1,
+            strike: 1.1,
+            knock_in_barrier: 0.98,
+            knock_out_barrier: 1.24,
+            domestic_df: 1.,
+            foreign_df: 1.,
+            volatility: 0.18,
+            notional_foreign: 1_000_000.,
+            already_knocked_in: true,
+            already_knocked_out: false,
+        }
+        .with_continuous_rates(0.045, 0.015)
+        .unwrap();
+        assert_eq!(o.time_to_expiry().unwrap(), 0.);
+        assert_eq!(o.price().unwrap().price, 0.);
+        let live = DatedFxKikoBarrierOption {
+            expiry_date: as_of.add_days(365),
+            ..o
+        };
+        for r in [-1000., 1000.] {
+            assert!(matches!(
+                live.clone().with_continuous_rates(r, 0.),
+                Err(FxKikoError::Numerical)
+            ));
+        }
+    }
 }
 
 #[test]
@@ -2230,5 +2457,597 @@ fn fx_vol_time_weighting_forward_variance_guard_scales_with_maturity() {
                 .interpolate_fx_black_vol(t, 0.2, 2. * t, flat_variance, t)
                 .is_ok()
         );
+    }
+}
+
+mod kiko_cashflows {
+    use super::*;
+    use FxKikoTriggerStyle::*;
+    fn option<T: Real>(
+        spot: T,
+        ki: T,
+        ko: T,
+        vol: T,
+        style: FxKikoTriggerStyle,
+    ) -> DatedFxKikoBarrierOption<T> {
+        DatedFxKikoBarrierOption {
+            as_of: d(2025, 1, 1),
+            expiry_date: d(2026, 1, 1),
+            day_counter: Dc::Act365Fixed,
+            side: FxOptionSide::Call,
+            trigger_style: style,
+            spot,
+            strike: T::one(),
+            knock_in_barrier: ki,
+            knock_out_barrier: ko,
+            domestic_df: T::one(),
+            foreign_df: T::one(),
+            volatility: vol,
+            notional_foreign: T::one(),
+            already_knocked_in: false,
+            already_knocked_out: false,
+        }
+    }
+
+    #[test]
+    fn same_direction_second_trigger_is_tested_at_activation() {
+        for (a, b, up) in [(1.3, 1.2, true), (0.8, 0.9, false)] {
+            let mut o = option(1., a, b, 0.2, SequentialKiThenKo);
+            if !up {
+                o.side = FxOptionSide::Put;
+            }
+            // On hitting the farther KI the KO is already breached.
+            assert_eq!(o.price().unwrap().price, 0.);
+            assert_eq!(o.price_with_barrier_directions(up, up).unwrap().price, 0.);
+            std::mem::swap(&mut o.knock_in_barrier, &mut o.knock_out_barrier);
+            o.trigger_style = SequentialKoThenKi;
+            let r = o.price().unwrap();
+            assert_eq!(r.price, r.vanilla_price);
+            assert_eq!(
+                o.price_with_barrier_directions(up, up).unwrap().price,
+                r.price
+            );
+        }
+        let at_ki = option(1., 1., 1.2, 0.2, SequentialKiThenKo)
+            .price()
+            .unwrap();
+        assert_eq!(at_ki.price, at_ki.single_knock_out_price);
+        let at_ko = option(1., 0.9, 1., 0.2, SequentialKoThenKi)
+            .price()
+            .unwrap();
+        assert_eq!(at_ko.price, at_ko.single_knock_in_price);
+    }
+
+    #[test]
+    fn sequential_crossing_converges_to_the_deterministic_forward() {
+        let mut o = option(1., 0.989, 1.2, 1e-14, SequentialKiThenKo);
+        o.strike = 0.9;
+        o.foreign_df = (-0.04_f64).exp();
+        // The path crosses KI from above and ends well inside KO.
+        let r = o.price().unwrap();
+        near(r.price, o.foreign_df - o.strike, 2e-15);
+        near(r.price, r.single_knock_in_price, 2e-15);
+    }
+
+    #[test]
+    fn tiny_width_preserves_the_atm_knock_out_and_its_gamma() {
+        type D = Dual2<1>;
+        let c = D::from_f64;
+        let vol = 1e-190;
+        let r = option(
+            D::variable(1., 0),
+            c(0.98),
+            c(1.05),
+            c(vol),
+            IndependentKiAndKo,
+        )
+        .price()
+        .unwrap();
+        let pdf = 1. / std::f64::consts::TAU.sqrt();
+        assert_eq!(r.price.val, 0.);
+        assert_eq!(r.single_knock_in_price.val, 0.);
+        near(r.single_knock_out_price.val / vol, pdf, 1e-15);
+        near(r.single_knock_out_price.d1[0], 0.5, 1e-15);
+        near(r.single_knock_out_price.d2[0][0] * vol, pdf, 1e-15);
+    }
+
+    #[test]
+    fn independent_kiko_keeps_both_the_hit_tail_and_the_exact_empty_payoff() {
+        // Truncated Gaussian image integrals evaluated at 105 and 495 digits.
+        let r = option(1., 0.4, 1.1, 0.1, IndependentKiAndKo)
+            .price()
+            .unwrap();
+        near(r.price / 1.3952605716586382e-77, 1., 1e-11);
+        let mut o = option(
+            1e190,
+            1.831563888873418e188,
+            1.3e190,
+            0.2,
+            IndependentKiAndKo,
+        );
+        o.strike = o.spot;
+        let r = o.price().unwrap();
+        near(r.price / 1.8165746869576805e-162, 1., 1e-11);
+        for style in [IndependentKiAndKo, SequentialKiThenKo] {
+            let mut o = option(1., 0.95, 1.1, 0.15, style)
+                .with_continuous_rates(0.03, 0.02)
+                .unwrap();
+            for k in [1.1, 1.1_f64.next_up()] {
+                o.strike = k;
+                assert_eq!(o.price().unwrap().price, 0.);
+            }
+            o.strike = 1.1_f64.next_down();
+            assert!(o.price().unwrap().price > 0.);
+        }
+    }
+
+    #[test]
+    fn adjacent_walls_can_leave_nonzero_cash_even_when_the_ko_prices_round_equal() {
+        for style in [IndependentKiAndKo, SequentialKiThenKo] {
+            let mut o = option(1., 0.8, 0.8_f64.next_down(), 0.2, style);
+            near(o.price().unwrap().price / 3.546165602620231e-18, 1., 2e-12);
+            o.knock_out_barrier = 0.8_f64.next_up();
+            assert_eq!(o.price().unwrap().price, 0.);
+        }
+    }
+}
+
+mod variance_clock {
+    use super::*;
+    fn uniform() -> FxVolTimeWeighting {
+        FxVolTimeWeighting::try_new(
+            d(2025, 1, 1),
+            Dc::Act365Fixed,
+            [1.; 7],
+            vec![],
+            BTreeMap::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_past_event_does_not_change_the_forward_interval() {
+        let origin = d(2025, 1, 1);
+        for weight in [1., f64::from_bits(1)] {
+            for early in [0., 1e20] {
+                let w = FxVolTimeWeighting::try_new(
+                    origin,
+                    Dc::Act365Fixed,
+                    [weight; 7],
+                    vec![],
+                    BTreeMap::from([
+                        (origin.add_days(1), early),
+                        (origin.add_days(4), 3. * weight),
+                    ]),
+                )
+                .unwrap();
+                // Four units accrue on day 4, then four over days 5 to 8.
+                let out = w
+                    .interpolate_fx_black_vol_by_date(
+                        origin.add_days(3),
+                        0.1,
+                        origin.add_days(8),
+                        0.2,
+                        origin.add_days(4),
+                    )
+                    .unwrap();
+                near(
+                    out,
+                    ((3. * 0.1_f64.powi(2) + 8. * 0.2_f64.powi(2)) / 8.).sqrt(),
+                    1e-15,
+                );
+            }
+        }
+        let w = FxVolTimeWeighting::try_new(
+            origin,
+            Dc::Act365Fixed,
+            [1e190; 7],
+            vec![
+                (BitsetCalendar::target(), 1e-190),
+                (BitsetCalendar::us_sofr(), 1e190),
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        near(w.daily_weight(d(2025, 7, 4)) / 1e-190, 1., 1e-14);
+    }
+
+    #[test]
+    fn tiny_volatility_retains_its_level_gradient_and_forward_variance_sign() {
+        let w = uniform();
+        let sigma = 1e-190;
+        let x = Dual2::<1>::variable(sigma, 0);
+        let y = Dual2::from_f64(sigma);
+        for (t, a) in [(1.4, 3. / 7.), (4., -0.5), (32., -30. / 32.)] {
+            let v = w.interpolate_fx_black_vol(1., x, 2., y, t).unwrap();
+            near(v.val / sigma, 1., 2e-15);
+            near(v.d1[0], a, 2e-15);
+            near(v.d2[0][0] * sigma, a * (1. - a), 2e-14);
+        }
+        assert!(matches!(
+            w.interpolate_fx_black_vol(1., sigma, 2., sigma * 0.5, 1.5),
+            Err(FxVolTimeWeightingError::InvalidVolatility(_))
+        ));
+        // The large volatility has finite total variance at this short tenor.
+        let v = w
+            .interpolate_fx_black_vol(1e-190, 1e190, 2e-190, 1.1e190, 1.5e-190)
+            .unwrap();
+        near(v / 1e190, ((1. + 2. * 1.1_f64.powi(2)) / 3.).sqrt(), 1e-14);
+    }
+
+    #[test]
+    fn adjacent_pillars_and_roundoff_limited_forward_variance() {
+        let w = uniform();
+        let t = 1.0_f64.next_up();
+        let x = Dual2::<1>::variable(0.2, 0);
+        let far = w.interpolate_fx_black_vol(1., x, t, x, 32.).unwrap();
+        near(far.val, 0.2, 1e-15);
+        near(far.d1[0], 1., 1e-13);
+        near(far.d2[0][0], 0., 1e-13);
+
+        let y = Dual2::<2>::variable(0.2_f64.next_down(), 1);
+        let x = Dual2::<2>::variable(0.2, 0);
+        let at = |q| w.interpolate_fx_black_vol(1., x, t, y, q).unwrap();
+        assert_eq!(at(1.).d1, [1., 0.]);
+        assert_eq!(at(t).d1, [0., 1.]);
+        let flat = at(32.);
+        near(flat.val, y.val * (t / 32.).sqrt(), 1e-15);
+        near(flat.d1[0], 0., 1e-15);
+        near(flat.d1[1], (t / 32.).sqrt(), 1e-15);
+        assert!(
+            w.interpolate_fx_black_vol(1., 0.2, t, 0.2 - 1e-13, 32.)
+                .is_err()
+        );
+    }
+}
+
+mod mtm_quote_units {
+    use super::*;
+    type D = Dual2<2>;
+    const PAYER: MtmResetXccyDirection = MtmResetXccyDirection::PayForeignReceiveDomestic;
+
+    fn swap<T: Real>(
+        dir: MtmResetXccyDirection,
+        n: T,
+        years: i32,
+    ) -> DatedMtmResetXccyBasisSwap<T> {
+        let cal = Arc::new(BitsetCalendar::target());
+        let s = make_sched(d(2025, 5, 19), Period::Years(years), Period::Years(1), &cal);
+        let cfg = leg_cfg(&cal, Dc::Act365Fixed, 0);
+        DatedMtmResetXccyBasisSwap::try_new(
+            dir,
+            n,
+            T::zero(),
+            T::zero(),
+            &MtmResetSwapScheduleSpec {
+                foreign_schedule: &s,
+                foreign_cfg: &cfg,
+                domestic_schedule: &s,
+                domestic_cfg: &cfg,
+                fx_fixing_days: 0,
+                fx_fixing_calendar: &cal,
+            },
+        )
+        .unwrap()
+    }
+
+    fn market<T: Real>(
+        spot: T,
+        discount: f64,
+        proj: f64,
+        known: Option<f64>,
+        test: impl FnOnce(&mut MtmResetXccyMarket<'_, T>),
+    ) {
+        let as_of = d(2025, 5, 19);
+        let dd = FlatForwardCurve::new(as_of, T::from_f64(discount));
+        let dp = FlatForwardCurve::new(as_of, T::from_f64(proj));
+        let fp = FlatForwardCurve::new(as_of, T::from_f64(0.029));
+        let empty = BTreeMap::new();
+        let fixes = known
+            .map(|v| BTreeMap::from([(as_of, v)]))
+            .unwrap_or_default();
+        test(&mut MtmResetXccyMarket {
+            as_of,
+            spot_date: as_of,
+            spot_fx: spot,
+            domestic_discount: &dd,
+            domestic_discount_dc: Dc::Act365Fixed,
+            domestic_projection: &dp,
+            domestic_projection_dc: Dc::Act365Fixed,
+            foreign_xccy_discount: &fp,
+            foreign_xccy_discount_dc: Dc::Act365Fixed,
+            foreign_projection: &fp,
+            foreign_projection_dc: Dc::Act365Fixed,
+            fx_fixings: &fixes,
+            domestic_rate_fixings: &empty,
+            foreign_rate_fixings: &empty,
+            today_fixing: TodayFixing::UseIfKnown,
+            include_settlement_payments: true,
+        });
+    }
+
+    fn bootstrap<T: Real>(
+        s: DatedMtmResetXccyBasisSwap<T>,
+        m: &MtmResetXccyMarket<'_, T>,
+        q: T,
+    ) -> T {
+        let h =
+            MtmResetXccyBasisHelper::try_new(s, MtmResetXccyBasisQuoteSide::ForeignLeg, q).unwrap();
+        let curve =
+            MtmResetXccyBasisHelper::bootstrap_foreign_xccy_curve(std::slice::from_ref(&h), m)
+                .unwrap();
+        near(h.implied_quote(m, &curve).unwrap().val(), q.val(), 1e-13);
+        curve.discounts[0]
+    }
+
+    #[test]
+    fn icma_stubs_use_the_nominal_quarter_for_both_roles() {
+        use MtmResetFixedLegRole::{ConstantForeign, ResettableDomestic};
+        use ql_time::{
+            DateGenerationRule::{Backward, Forward},
+            Frequency,
+        };
+
+        let cal = Arc::new(BitsetCalendar::weekends_only());
+        let cfg = leg_cfg(
+            &cal,
+            Dc::ActActIcma {
+                frequency: Frequency::Quarterly,
+            },
+            0,
+        );
+        market(D::from_f64(1.12), 0.029, 0.029, None, |m| {
+            // Both Mar 19–Jun 19 and Nov 19–Feb 19 have 92 days.
+            // The two short periods are 31 and 30 days.
+            for (rule, fractions) in [
+                (Backward, [31. / (4. * 92.), 0.25, 0.25]),
+                (Forward, [0.25, 0.25, 30. / (4. * 92.)]),
+            ] {
+                let schedule = ScheduleBuilder::from_tenor(
+                    m.as_of,
+                    Period::Months(7),
+                    Period::Months(3),
+                    cal.clone(),
+                )
+                .unwrap()
+                .rule(rule)
+                .convention(Bdc::Unadjusted)
+                .try_build()
+                .unwrap();
+                let spec = MtmResetSwapScheduleSpec {
+                    foreign_schedule: &schedule,
+                    foreign_cfg: &cfg,
+                    domestic_schedule: &schedule,
+                    domestic_cfg: &cfg,
+                    fx_fixing_days: 0,
+                    fx_fixing_calendar: &cal,
+                };
+                let face = D::from_f64(1e7);
+                let s =
+                    DatedMtmResetXccyBasisSwap::try_new(PAYER, face, D::zero(), D::zero(), &spec)
+                        .unwrap();
+                for periods in [s.foreign_periods(), s.domestic_periods()] {
+                    assert_eq!(
+                        periods
+                            .iter()
+                            .map(|p| p.accrual_fraction)
+                            .collect::<Vec<_>>(),
+                        fractions
+                    );
+                }
+                let annuity = schedule.dates()[1..]
+                    .iter()
+                    .zip(fractions)
+                    .map(|(&end, tau)| tau * (-0.029 * f64::from(end - m.as_of) / 365.).exp())
+                    .sum::<f64>()
+                    * 1.12e7;
+                let principal = ((-0.029 * f64::from(schedule.dates()[3] - m.as_of) / 365.).exp()
+                    - 1.)
+                    * 1.12e7;
+                for (role, sign) in [(ConstantForeign, -1.), (ResettableDomestic, 1.)] {
+                    let x = DatedMtmResetXccyFixFloatSwap::try_new(
+                        PAYER,
+                        role,
+                        face,
+                        D::variable(0.06, 0),
+                        D::zero(),
+                        &spec,
+                    )
+                    .unwrap();
+                    let pv = x.price(m).unwrap().npv_domestic;
+                    near(pv.val, sign * (principal + 0.06 * annuity), 1e-8);
+                    near(pv.d1[0], sign * annuity, 1e-8);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn nested_bootstrap_curvature_matches_one_period_discount_identity() {
+        use ql_ad::Jet1;
+        let q = -0.0018;
+        let d = 1. / (0.029_f64.exp() + q);
+        market(Jet1::<Dual<1>>::one(), 0.042, 0.042, None, |m| {
+            let quote = Jet1::variable(Dual::variable(q, 0));
+            let df = bootstrap(swap(PAYER, Jet1::one(), 1), m, quote);
+            near(df.v.val, d, 3e-15);
+            near(df.dv.val, -d * d, 3e-15);
+            near(df.dv.d[0], 2. * d.powi(3), 5e-15);
+        });
+        market(Jet1::<Dual2<1>>::one(), 0.042, 0.042, None, |m| {
+            let quote = Jet1::variable(Dual2::variable(q, 0));
+            let df = bootstrap(swap(PAYER, Jet1::one(), 1), m, quote);
+            near(df.dv.d2[0][0], -6. * d.powi(4), 2e-14);
+        });
+    }
+
+    #[test]
+    fn a_known_reset_before_spot_keeps_its_spot_discount_when_the_book_grows() {
+        let cal = Arc::new(BitsetCalendar::weekends_only());
+        let cfg = leg_cfg(&cal, Dc::Act365Fixed, 0);
+        market(D::from_f64(1.12), 0.042, 0.042, Some(1.12), |m| {
+            m.spot_date = m.as_of.add_days(2);
+            m.include_settlement_payments = false;
+            let helper = |days, quote, fx_fixing_days| {
+                let schedule = ScheduleBuilder::new(
+                    m.as_of,
+                    m.as_of.add_days(days),
+                    Period::Months(3),
+                    cal.clone(),
+                )
+                .convention(Bdc::Unadjusted)
+                .try_build()
+                .unwrap();
+                let spec = MtmResetSwapScheduleSpec {
+                    foreign_schedule: &schedule,
+                    foreign_cfg: &cfg,
+                    domestic_schedule: &schedule,
+                    domestic_cfg: &cfg,
+                    fx_fixing_days,
+                    fx_fixing_calendar: &cal,
+                };
+                let swap = DatedMtmResetXccyBasisSwap::try_new(
+                    PAYER,
+                    D::from_f64(1e8),
+                    D::zero(),
+                    D::zero(),
+                    &spec,
+                )
+                .unwrap();
+                MtmResetXccyBasisHelper::try_new(
+                    swap,
+                    MtmResetXccyBasisQuoteSide::ForeignLeg,
+                    quote,
+                )
+                .unwrap()
+            };
+            let q = D::variable(-0.003, 0);
+            // Today's record cannot stand in for Friday's missing fixing.
+            let missing = [helper(1, q, 1), helper(2, D::zero(), 1)];
+            assert!(matches!(
+                MtmResetXccyBasisHelper::bootstrap_foreign_xccy_curve(&missing, m),
+                Err(MtmResetXccyError::MissingFxFixing(date)) if date == d(2025, 5, 16)
+            ));
+            let book = [helper(1, q, 0), helper(30, D::variable(0.0015, 1), 0)];
+            let coincident = [book[0].clone(), helper(2, D::zero(), 0)];
+            let tau = 1. / 365.;
+            for policy in [TodayFixing::UseIfKnown, TodayFixing::Forecast] {
+                m.today_fixing = policy;
+                let c = MtmResetXccyBasisHelper::bootstrap_foreign_xccy_curve(&book, m).unwrap();
+                for h in &book {
+                    near(h.npv_residual(m, &c).unwrap().val, 0., 1e-7);
+                    near(h.implied_quote(m, &c).unwrap().val, h.quote().val, 1e-12);
+                }
+                // Before spot, Df(1d) = sqrt(Df(2d)) on the first log-linear
+                // segment. The common FX conversion cancels only for forecasts.
+                let accrual = q * tau + (0.029_f64 * tau).exp();
+                let expected = if policy == TodayFixing::Forecast {
+                    assert_eq!(c.times[0], tau);
+                    1. / accrual
+                } else {
+                    assert_eq!(c.times[0], 2. * tau);
+                    assert!(matches!(
+                        MtmResetXccyBasisHelper::bootstrap_foreign_xccy_curve(&coincident, m),
+                        Err(MtmResetXccyError::InvalidPillarSchedule)
+                    ));
+                    let root = accrual * (-0.042 * 2. * tau).exp();
+                    root * root
+                };
+                let df = c.discounts[0];
+                near(df.val, expected.val, 3e-15);
+                near(df.d1[0], expected.d1[0], 3e-15);
+                near(df.d2[0][0], expected.d2[0][0], 3e-15);
+                assert_eq!((df.d1[1], df.d2[0][1]), (0., 0.));
+            }
+        });
+    }
+
+    #[test]
+    fn forecast_only_pillar_has_no_spot_risk_across_quote_units() {
+        let q = D::variable(-0.0018, 0);
+        for spot in [1e-190, 1., 1e190] {
+            market(D::variable(spot, 1), 0.042, 0.042, None, |m| {
+                let df = bootstrap(swap(PAYER, D::one(), 1), m, q);
+                let want = 1. / (0.029_f64.exp() + q.val);
+                near(df.val, want, 3e-15);
+                near(df.d1[0], -want.powi(2), 3e-15);
+                near(df.d2[0][0], 2. * want.powi(3), 5e-15);
+                assert_eq!([df.d1[1], df.d2[0][1], df.d2[1][1]], [0.; 3]);
+            });
+        }
+    }
+
+    #[test]
+    fn fair_spread_is_independent_of_active_notional() {
+        let q = D::variable(-0.0018, 0);
+        market(D::from_f64(1.02), 0.042, 0.042, None, |m| {
+            for n in [1e-190, 1., 1e190] {
+                let s = swap(PAYER, D::variable(n, 1), 1)
+                    .with_spreads(q, D::zero())
+                    .unwrap();
+                let pv = s.price(m).unwrap();
+                let fair = pv.fair_domestic_spread.unwrap();
+                near(fair.val, q.val * 0.013_f64.exp(), 2e-15);
+                assert_eq!([fair.d1[1], fair.d2[0][1], fair.d2[1][1]], [0.; 3]);
+                near(
+                    pv.npv_domestic.d1[1],
+                    -q.val * 1.02 * (-0.029_f64).exp(),
+                    2e-15,
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn paired_principals_cancel_the_matching_small_floating_coupon() {
+        market(D::one(), 1e-16, 1e-16, None, |m| {
+            let p = swap(PAYER, D::one(), 1).price(m).unwrap();
+            let amount = 1. - (-1e-16_f64).exp();
+            near(p.resettable_coupon_leg_npv.val, amount, 1e-30);
+            near(p.resettable_notional_leg_npv.val, -amount, 1e-30);
+        });
+    }
+
+    #[test]
+    fn first_fixing_and_forecasted_second_reset_have_distinct_spot_risk() {
+        let q = D::variable(-0.0018, 0);
+        for scale in [1e-190, 1., 1e190] {
+            let sx = 1.05;
+            let fx0 = 1.17;
+            let spot = D::variable(sx, 1) * scale;
+            market(spot, 0.042, 0.046, Some(fx0 * scale), |m| {
+                for dir in [PAYER, MtmResetXccyDirection::ReceiveForeignPayDomestic] {
+                    let sign = if dir == PAYER { 1. } else { -1. };
+                    for settle in [true, false] {
+                        m.include_settlement_payments = settle;
+                        let initial = f64::from(settle);
+                        let x = 0.004_f64.exp() - initial;
+                        let denom = 0.029_f64.exp() + q.val;
+                        let value = bootstrap(swap(dir, D::one(), 1), m, q);
+                        let expected = (initial + x * fx0 / sx) / denom;
+                        near(value.val, expected, 4e-15);
+                        near(value.d1[1], -x * fx0 / (sx * sx * denom), 4e-15);
+                        near(value.d2[1][1], 2. * x * fx0 / (sx.powi(3) * denom), 1e-14);
+                        let p = swap(dir, D::one(), 2).price(m).unwrap();
+                        let (df1, df2) = ((-0.042_f64).exp(), (-0.084_f64).exp());
+                        let fwd = sx * 0.013_f64.exp();
+                        let principal = fx0 * (df1 - initial) + fwd * (df2 - df1);
+                        near(
+                            p.resettable_notional_leg_npv.val / scale,
+                            sign * principal,
+                            5e-15,
+                        );
+                        near(p.reset_notionals[0].val / scale, fx0, 1e-15);
+                        assert_eq!(p.reset_notionals[0].d1[1], 0.);
+                        near(p.reset_notionals[1].val / scale, fwd, 2e-15);
+                        near(p.reset_notionals[1].d1[1] / scale, 0.013_f64.exp(), 2e-15);
+                    }
+                }
+                m.today_fixing = TodayFixing::Forecast;
+                m.include_settlement_payments = true;
+                let value = bootstrap(swap(PAYER, D::one(), 1), m, q);
+                assert_eq!(value.d1[1], 0.);
+            });
+        }
     }
 }

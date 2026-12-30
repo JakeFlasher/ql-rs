@@ -1,6 +1,6 @@
 use super::{
     FactorLevyProcess2D, GL16_HALF_NODES, GL16_HALF_WEIGHTS, GaussianSingularGap, SpreadOptionSpec,
-    gaussian_spread, raw_unit_cumulants,
+    gaussian_spread, pricing_unit_cumulants,
 };
 use crate::{LevyModel, QlError};
 use ql_ad::Real;
@@ -10,19 +10,32 @@ use std::f64::consts::TAU;
 #[inline]
 pub(super) fn apply_spread_parity<T: Real>(
     call: T,
-    spec: &SpreadOptionSpec<T>,
-    rate: T,
-    div_yields: [T; 2],
-    expiry: T,
-) -> T {
-    if spec.option_type.is_call() {
-        call
+    kind: OptionType,
+    [f1, f2, strike]: [T; 3],
+) -> Result<T, QlError> {
+    let gap = if strike.val() < f2.val() {
+        (f1 - f2) - strike
     } else {
-        let f1_disc = spec.weight1 * spec.spot1 * (-div_yields[0] * expiry).exp();
-        let f2_disc = spec.weight2 * spec.spot2 * (-div_yields[1] * expiry).exp();
-        let k_disc = spec.strike * (-rate * expiry).exp();
-        call + (f2_disc + k_disc - f1_disc)
+        (f1 - strike) - f2
+    };
+    let floor = gap.max_val(T::zero());
+    let tolerance = 1e-7 * f1.val();
+    if ![call, f1, gap].iter().all(Real::all_lanes_finite)
+        || call.val() < floor.val() - tolerance
+        || call.val() > f1.val() + tolerance
+    {
+        return Err(QlError::InvalidArgument(
+            "Hurd-Zhou price violates spread no-arbitrage bounds",
+        ));
     }
+    let call = call.max_val(floor).min_val(f1);
+    let price = if kind.is_call() { call } else { call - gap };
+    if !price.all_lanes_finite() {
+        return Err(QlError::InvalidArgument(
+            "non-finite Hurd-Zhou spread price",
+        ));
+    }
+    Ok(price)
 }
 
 #[inline]
@@ -33,16 +46,6 @@ pub(super) fn spread_intrinsic<T: Real>(spec: &SpreadOptionSpec<T>) -> T {
     } else {
         (-spread).max_val(T::zero())
     }
-}
-
-/// Run a primal-only probe closure without leaving any recorded ops on an active `TapeScope`.
-pub(super) fn probe_without_tape<R>(f: impl FnOnce() -> R) -> R {
-    let mut out = None;
-    let _ = ql_ad::TapeScope::rollback_on_err::<(), (), _>(|| {
-        out = Some(f());
-        Err(())
-    });
-    out.expect("probe closure executed")
 }
 
 /// Expand a single panel `[a, b]` into 16-point Gauss–Legendre `(node, weight)` pairs,
@@ -115,7 +118,7 @@ pub(super) fn build_graded_edges(
 /// near-origin Gamma poles (`pole_dist`) and Fourier phase oscillations (`osc_freq`).
 /// Guarantees every panel width satisfies $\Delta u \le h_{\text{osc}} = 12 / \max(\omega, 0.25)$;
 /// returns `None` if doing so exceeds `hard_max_panels`.
-pub(super) fn build_halfline_gl16(
+pub(crate) fn build_halfline_gl16(
     u_max: f64,
     pole_dist: f64,
     osc_freq: f64,
@@ -157,16 +160,6 @@ fn sigmoid_log_ratio<T: Real>(a: T, b: T) -> T {
     } else {
         let e = (a - b).exp();
         e / (T::one() + e)
-    }
-}
-
-#[inline]
-pub(super) fn ln_ratio_near_one<T: Real>(a: T, b: T) -> T {
-    let rel = (a - b) / b;
-    if rel.val().abs() < 0.5 {
-        rel.ln_1p()
-    } else {
-        (a / b).ln()
     }
 }
 
@@ -359,7 +352,7 @@ fn find_left_neg_bracket(
 /// Cancellation-free 4-point Gauss–Legendre evaluation of $\Phi(m + \sigma/2) - \Phi(m - \sigma/2)$
 /// for small $\sigma > 0$, preserving full precision in primal, `Dual`, `Dual2`, and `TapeVar`.
 #[inline]
-fn norm_cdf_diff_small<T: Real>(m: T, sigma: T) -> T {
+pub(crate) fn norm_cdf_diff_small<T: Real>(m: T, sigma: T) -> T {
     const T1: f64 = 0.169_990_521_792_428_13;
     const T2: f64 = 0.430_568_155_797_026_3;
     const W1: f64 = 0.326_072_577_431_273_07;
@@ -611,17 +604,17 @@ pub(super) fn conditional_bs_spread_quad<T: Real>(
 pub(super) fn is_pure_gaussian<T: Real, Z: LevyModel<T>, Y: LevyModel<T>>(
     model: &FactorLevyProcess2D<T, Z, Y>,
 ) -> bool {
-    probe_without_tape(|| {
+    ql_ad::TapeScope::probe(|| {
         let is_zero_c4 = |c4: T| c4.val() == 0.0 && !c4.has_nonzero_derivative_lanes();
-        if !is_zero_c4(raw_unit_cumulants(&model.idiosyncratic[0]).2)
-            || !is_zero_c4(raw_unit_cumulants(&model.idiosyncratic[1]).2)
+        if !is_zero_c4(pricing_unit_cumulants(&model.idiosyncratic[0]).2)
+            || !is_zero_c4(pricing_unit_cumulants(&model.idiosyncratic[1]).2)
         {
             return false;
         }
         model
             .factors
             .iter()
-            .all(|z| is_zero_c4(raw_unit_cumulants(z).2))
+            .all(|z| is_zero_c4(pricing_unit_cumulants(z).2))
     })
 }
 
@@ -845,32 +838,19 @@ impl<T: Real> SingleFactorGaussianSpread<T> {
         }
     }
 
-    fn lift_root_k_pos(&self, z_star: f64, ln_k: T) -> Result<T, QlError> {
-        let z_t = T::from_f64(z_star);
-        let a1 = self.c1 + self.s1 * z_t;
-        let a2 = self.c2 + self.s2 * z_t;
-        let r_eval = a1 - log_add_exp(a2, ln_k);
-        let w2 = sigmoid_log_ratio(a2, ln_k);
-        let f_x = self.s1 - self.s2 * w2;
-        let w2_f = w2.val();
-        let s2_f = self.s2.val();
-        let f_xx = -s2_f * s2_f * w2_f * (1.0 - w2_f);
-        ql_ad::try_ift_lift_1d(z_star, |_| r_eval, f_x, f_xx).map_err(|_| {
-            QlError::InvalidArgument("singular IFT root in single-factor Gaussian spread pricer")
+    fn lift_root(&self, z: f64, log_strike: T, positive: bool) -> Result<T, QlError> {
+        // For a negative strike exchange the legs and reverse the equation.
+        let (a, u, b, v) = if positive {
+            (self.c1, self.s1, self.c2, self.s2)
+        } else {
+            (self.c2, self.s2, self.c1, self.s1)
+        };
+        let w = sigmoid_log_ratio(b.val() + v.val() * z, log_strike.val());
+        let slope = u.val() - v.val() * w;
+        ql_ad::try_ift_lift_1d_iterated(z, slope, |x| {
+            a + u * x - log_add_exp(b + v * x, log_strike)
         })
-    }
-
-    fn lift_root_k_neg(&self, z_star: f64, ln_m: T) -> Result<T, QlError> {
-        let z_t = T::from_f64(z_star);
-        let a1 = self.c1 + self.s1 * z_t;
-        let a2 = self.c2 + self.s2 * z_t;
-        let r_eval = log_add_exp(a1, ln_m) - a2;
-        let w1 = sigmoid_log_ratio(a1, ln_m);
-        let f_x = self.s1 * w1 - self.s2;
-        let w1_f = w1.val();
-        let s1_f = self.s1.val();
-        let f_xx = s1_f * s1_f * w1_f * (1.0 - w1_f);
-        ql_ad::try_ift_lift_1d(z_star, |_| r_eval, f_x, f_xx).map_err(|_| {
+        .map_err(|_| {
             QlError::InvalidArgument("singular IFT root in single-factor Gaussian spread pricer")
         })
     }
@@ -1082,7 +1062,7 @@ fn gaussian_single_factor_spread_price<T: Real>(
                 } else if z_bs <= z_lo_cut {
                     RootPos::BelowCut
                 } else {
-                    RootPos::Finite(ctx.lift_root_k_pos(z_bs, ln_k)?)
+                    RootPos::Finite(ctx.lift_root(z_bs, ln_k, true)?)
                 }
             };
             if need_price_taylor && let RootPos::Finite(z) = root {
@@ -1098,7 +1078,7 @@ fn gaussian_single_factor_spread_price<T: Real>(
                 RootPos::BelowCut
             } else {
                 let z_star = solve_monotone_root_f64(z_lo_cut, z_hi_cut, true, eval_r_pos);
-                RootPos::Finite(ctx.lift_root_k_pos(z_star, ln_k)?)
+                RootPos::Finite(ctx.lift_root(z_star, ln_k, true)?)
             };
             if need_price_taylor && let RootPos::Finite(z) = root {
                 roots[n_roots] = (z, sigmoid_log_ratio(c2 + s2 * z, ln_k));
@@ -1121,7 +1101,7 @@ fn gaussian_single_factor_spread_price<T: Real>(
                 z_hi_cut,
                 1e-14 * (s1_f + s2_f),
                 eval_r_pos,
-                |z| ctx.lift_root_k_pos(z, ln_k),
+                |z| ctx.lift_root(z, ln_k, true),
             )? {
                 None => ctx.combine_with_parity(T::zero(), true, df_r, spec.option_type),
                 Some((r1, r2, near_tangent)) => {
@@ -1213,7 +1193,7 @@ fn gaussian_single_factor_spread_price<T: Real>(
                 } else if z_bs <= z_lo_cut {
                     RootPos::BelowCut
                 } else {
-                    RootPos::Finite(ctx.lift_root_k_neg(z_bs, ln_m)?)
+                    RootPos::Finite(ctx.lift_root(z_bs, ln_m, false)?)
                 }
             };
             push_k_neg_root(root);
@@ -1226,7 +1206,7 @@ fn gaussian_single_factor_spread_price<T: Real>(
                 RootPos::BelowCut
             } else {
                 let z_star = solve_monotone_root_f64(z_lo_cut, z_hi_cut, true, eval_r_neg);
-                RootPos::Finite(ctx.lift_root_k_neg(z_star, ln_m)?)
+                RootPos::Finite(ctx.lift_root(z_star, ln_m, false)?)
             };
             push_k_neg_root(root);
             ctx.price_single_root(root, true, df_r, spec.option_type)
@@ -1238,7 +1218,7 @@ fn gaussian_single_factor_spread_price<T: Real>(
                 RootPos::AboveCut
             } else {
                 let z_star = solve_monotone_root_f64(z_lo_cut, z_hi_cut, false, eval_r_neg);
-                RootPos::Finite(ctx.lift_root_k_neg(z_star, ln_m)?)
+                RootPos::Finite(ctx.lift_root(z_star, ln_m, false)?)
             };
             push_k_neg_root(root);
             ctx.price_single_root(root, false, df_r, spec.option_type)
@@ -1255,7 +1235,7 @@ fn gaussian_single_factor_spread_price<T: Real>(
                 z_hi_cut,
                 1e-14 * (s1_f + s2_f),
                 eval_u_put,
-                |z| ctx.lift_root_k_neg(z, ln_m),
+                |z| ctx.lift_root(z, ln_m, false),
             )? {
                 None => ctx.combine_with_parity(T::zero(), false, df_r, spec.option_type),
                 Some((r1, r2, near_tangent)) => {
@@ -1333,7 +1313,7 @@ fn build_conditional_z1_nodes(
 ) -> Vec<(f64, f64)> {
     let (c1, c2) = (dom.ln_f1 - 0.5 * sd1 * sd1, dom.ln_f2 - 0.5 * beta2 * beta2);
     let ln_f1_over_k = if dom.k > 0.0 {
-        ln_ratio_near_one(dom.f1, dom.k)
+        ql_math::scaled_math::log_ratio(dom.f1, dom.k)
     } else {
         0.0
     };
@@ -1428,15 +1408,11 @@ fn gaussian_conditional_on_z1_spread_price<T: Real>(
     let z_hi = 0.0_f64.max(beta2.val()).max(sd1.val()) + 10.0;
 
     let (z_lo, z_k_opt, full_domain) = if k_val > 0.0 {
-        let z_k_f = (-ln_ratio_near_one(f1.val(), k_val) + 0.5 * s11.val()) / sd1.val();
+        let z_k_f =
+            (-ql_math::scaled_math::log_ratio(f1.val(), k_val) + 0.5 * s11.val()) / sd1.val();
         if z_k_f >= z_hi {
-            return Ok(apply_spread_parity(
-                T::zero(),
-                spec,
-                rates.rate,
-                rates.div_yields,
-                spec.expiry,
-            ));
+            let legs = spec.prepaid_legs(rates.rate, rates.div_yields, spec.expiry);
+            return apply_spread_parity(T::zero(), spec.option_type, legs);
         } else if z_k_f > z_lo_base {
             (z_k_f, Some(z_k_f), false)
         } else {
@@ -1475,7 +1451,7 @@ fn gaussian_conditional_on_z1_spread_price<T: Real>(
         T::zero()
     };
     let ln_f1_over_k = if k_val > 0.0 {
-        ln_ratio_near_one(f1, spec.strike)
+        ql_math::scaled_math::log_ratio(f1, spec.strike)
     } else {
         T::zero()
     };

@@ -31,8 +31,8 @@ fn inputs(x: &[f64]) -> Vec<V> {
 }
 
 impl MarketCouponBook<f64> {
-    /// Record the actual chosen evolution and reverse the total portfolio PV
-    /// once. Coupon terms, tenor, measure schedule and standard normals are
+    /// Record the chosen evolution once and reverse the total portfolio PV.
+    /// Coupon terms, tenor, measure schedule and standard normals are
     /// fixed. Bumping a calibrated *market quote* additionally requires the
     /// derivative of the supplied parameters/loadings with respect to that quote.
     pub fn path_adjoint(
@@ -123,11 +123,46 @@ impl MarketCouponBook<f64> {
                 book.path_values(&path, D::SwapRate(&evo, scheme), normals)?
             }
         };
-        let total = values.iter().copied().fold(V::zero(), |sum, x| sum + x);
-        let price = finite(total.val())?;
-        let adjoints = total
-            .has_nonzero_derivative_lanes()
-            .then(|| TapeScope::gradient_from(total));
+        let mut signs = 0;
+        let mut cash = 0.;
+        let mut peak = 0.0_f64;
+        for (&v, c) in values.iter().zip(&self.coupons) {
+            cash += v.val();
+            peak = peak.max(v.val().abs());
+            if c.face != 0. && v.has_nonzero_derivative_lanes() {
+                let floor = c.kind == super::ForwardCouponKind::Floorlet;
+                signs |= if (c.face < 0.) ^ floor { 1 } else { 2 };
+            }
+        }
+        let reverse = |sum: V| {
+            sum.has_nonzero_derivative_lanes()
+                .then(|| TapeScope::gradient_from(sum))
+        };
+        let wide = || {
+            let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+            let terms: Vec<_> = values.iter().map(|&x| (one, [x])).collect();
+            let total = ql_ad::sum_products(&terms);
+            (total.val(), reverse(total))
+        };
+        let (price, adjoints) =
+            if signs == 3 || !cash.is_finite() || (peak > 0. && cash.abs() <= 1e-8 * peak) {
+                wide()
+            } else {
+                let adjoints = reverse(values.iter().copied().fold(V::zero(), |sum, x| sum + x));
+                // Even same-sign coupons can offset through discounting. Retry if
+                // the net fixing risk is tiny beside a live contractual loading.
+                let cancelled = adjoints.as_ref().is_some_and(|a| {
+                    self.coupons.iter().zip(&values).any(|(c, v)| {
+                        (c.kind == super::ForwardCouponKind::Forward || v.val() != 0.)
+                            && super::curve::cancelled(
+                                a.gradient(forwards[c.fixing]),
+                                c.face.abs() * c.accrual,
+                            )
+                    })
+                });
+                if cancelled { wide() } else { (cash, adjoints) }
+            };
+        let price = finite(price)?;
         let grad = |x: V| finite(adjoints.as_ref().map_or(0., |a| a.gradient(x)));
         let collect = |vars: Vec<V>| vars.into_iter().map(grad).collect::<Result<Vec<_>>>();
         let steps = slabs

@@ -7,8 +7,9 @@ use ql_curves::{
     SwapValuationDates, YieldTermStructure,
 };
 use ql_instruments::{
-    BuiltOisSwap, DatedIborSwap, DatedIborSwapTerms, DatedOisTerms, IborCouponConvention,
-    IndexMarket, OisMaturity, OisSwapBuilder, OvernightConvention, OvernightMarket, SwapType,
+    BuiltOisSwap, DatedIborSwap, DatedIborSwapTerms, DatedOisSwap, DatedOisTerms,
+    IborCouponConvention, IndexMarket, OisMaturity, OisSwapBuilder, OvernightConvention,
+    OvernightMarket, SwapType,
 };
 use ql_portfolio::{
     CounterpartyAdjSwapEngine, CvaCreditLeg, CvaSwapEngineError, CvaSwapletConvention,
@@ -357,6 +358,21 @@ fn bilateral_symmetry_wwr_scaling_multicurve_ibor_and_ois_cva_invariants() {
     let leg_a = CvaCreditLeg::independent(&c_a, &dc, 0.40);
     let leg_b = CvaCreditLeg::independent(&c_b, &dc, 0.35);
 
+    let grid = |dates| {
+        CounterpartyAdjSwapEngine::new(CvaSwaptionletModel::bachelier(0.0065))
+            .with_exposure_dates(dates)
+            .price_ibor_swap_unilateral(
+                &payer, &mkt, &ois_disc, &dc, val_dates, 0.015, 1., 0., &leg_a,
+            )
+            .unwrap()
+    };
+    let final_pay = payer.fixed_leg().last().unwrap().payment_date;
+    let full = grid(vec![spot, final_pay]);
+    let beyond = grid(vec![spot, final_pay.add_days(365), final_pay.add_days(730)]);
+    assert!(full.cva > 0.);
+    assert_eq!(beyond, full);
+    assert!(grid(vec![spot, final_pay.add_days(-30)]).cva < full.cva);
+
     // Check exact bilateral anti-symmetry across ShiftedBlack, Bachelier, and multi-curve Gsr1F!
     let gsr = DatedGsrModel::new(
         spot,
@@ -539,6 +555,297 @@ fn bilateral_symmetry_wwr_scaling_multicurve_ibor_and_ois_cva_invariants() {
             res_exp.npv,
             1e-10,
             "OIS auto vs explicit fixed NPV",
+        );
+    }
+}
+
+#[test]
+fn resolved_ois_tails_preserve_distinct_tenors_cashflows_and_terminal_horizon() {
+    let cal = Arc::new(BitsetCalendar::target());
+    let today = Date::from_ymd(2025, 4, 15).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let curve = FlatForwardCurve::new(today, 0.028);
+    let credit = SurvivalProbabilityCurve::new(today, vec![10.], vec![0.025]);
+    let leg = CvaCreditLeg::independent(&credit, &dc, 0.4);
+    let index = estr_index();
+    let history = IndexFixings::empty(&index);
+    let market = OvernightMarket {
+        as_of: today,
+        history: &history,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &dc,
+    };
+    let payment = |lag| SwapPayment {
+        calendar: &cal,
+        convention: BusinessDayConvention::ModifiedFollowing,
+        lag_business_days: lag,
+    };
+    let build = |tenor, lag, compounding, daily_spread| {
+        OisSwapBuilder::new(
+            today,
+            *b"EUR",
+            OisMaturity::Tenor(Period::Years(5)),
+            cal.clone(),
+        )
+        .with_fixed_compounding(compounding)
+        .build(DatedOisTerms {
+            side: SwapType::Payer,
+            notional: 1_000_000.,
+            index: index.clone(),
+            fixed_tenor: Period::Years(1),
+            overnight_tenor: tenor,
+            fixed_clock: DayCounter::Act360,
+            overnight_clock: DayCounter::Act360,
+            fixed_payment: payment(2),
+            overnight_payment: payment(lag),
+            overnight_convention: OvernightConvention {
+                daily_spread,
+                ..Default::default()
+            },
+        })
+        .unwrap()
+    };
+    let dates = SwapValuationDates {
+        settlement: today,
+        npv_date: today,
+        include_settlement_payments: false,
+    };
+    use ql_curves::Compounding;
+    for (tenor, lag) in [(Period::Months(6), 2), (Period::Years(1), 0)] {
+        let built = build(tenor, lag, Compounding::Simple, false);
+        let swap = &built.swap;
+        let engine = CounterpartyAdjSwapEngine::new(CvaSwaptionletModel::bachelier(0.006));
+        let run = |fixed| {
+            engine.price_ois_swap(
+                swap,
+                fixed,
+                &market,
+                &curve,
+                &dc,
+                dates,
+                0.0285,
+                1.,
+                0.,
+                &leg,
+                Some(&leg),
+            )
+        };
+        let standard = run(None).unwrap();
+        assert_eq!(standard, run(Some(swap.fixed_leg())).unwrap());
+        let mut wrong_leg = swap.fixed_leg().to_vec();
+        wrong_leg[0].payment_date = wrong_leg[0].payment_date.add_days(1);
+        assert!(matches!(
+            run(Some(&wrong_leg)),
+            Err(CvaSwapEngineError::InvalidInput)
+        ));
+        let reversed = swap.fixed_leg().iter().cloned().rev().collect::<Vec<_>>();
+        assert!(matches!(
+            run(Some(&reversed)),
+            Err(CvaSwapEngineError::InvalidInput)
+        ));
+        assert_eq!(standard.buckets.len(), swap.fixed_leg().len());
+        let explicit_grid = swap
+            .fixed_leg()
+            .iter()
+            .skip(1)
+            .map(|p| p.accrual_start)
+            .chain([swap.fixed_leg().last().unwrap().payment_date])
+            .collect();
+        let explicit = engine
+            .clone()
+            .with_exposure_dates(explicit_grid)
+            .price_built_ois_swap(
+                &built,
+                &market,
+                &curve,
+                &dc,
+                dates,
+                0.0285,
+                1.,
+                0.,
+                &leg,
+                Some(&leg),
+            )
+            .unwrap();
+        assert_eq!(standard, explicit);
+        let grid = |grid| {
+            engine
+                .clone()
+                .with_exposure_dates(grid)
+                .price_built_ois_swap(
+                    &built,
+                    &market,
+                    &curve,
+                    &dc,
+                    dates,
+                    0.015,
+                    1.,
+                    0.,
+                    &leg,
+                    Some(&leg),
+                )
+        };
+        let spot = built.effective_date;
+        let end = swap.fixed_leg().last().unwrap().payment_date;
+        let full = grid(vec![spot, end]).unwrap();
+        assert!(full.cva > 0.);
+        assert_eq!(grid(vec![spot, end.add_days(365)]).unwrap(), full);
+        assert!(matches!(
+            grid(vec![spot, spot, end]),
+            Err(CvaSwapEngineError::InvalidInput)
+        ));
+    }
+    for (comp, daily) in [
+        (Compounding::Continuous, false),
+        (Compounding::Simple, true),
+        (
+            Compounding::SimpleThenCompounded(ql_time::Frequency::Semiannual),
+            true,
+        ),
+    ] {
+        let built = build(Period::Years(1), 2, comp, daily);
+        let swap = &built.swap;
+        for model in [
+            CvaSwaptionletModel::bachelier(0.),
+            CvaSwaptionletModel::hull_white(0.03, 0.),
+        ] {
+            let engine = CounterpartyAdjSwapEngine::new(model)
+                .with_exposure_dates(vec![built.effective_date, built.termination_date]);
+            let r = engine
+                .price_built_ois_swap(
+                    &built,
+                    &market,
+                    &curve,
+                    &dc,
+                    dates,
+                    0.015,
+                    2.,
+                    0.01,
+                    &leg,
+                    Some(&leg),
+                )
+                .unwrap();
+            // A full tail with deterministic rates satisfies payer/receiver parity.
+            let b = &r.buckets[1];
+            assert_close(
+                b.ctpty_swaptionlet_npv - b.investor_swaptionlet_npv,
+                r.base_swap_npv,
+                1e-8,
+                "deterministic full tail",
+            );
+            let fair = swap
+                .price(&market, &curve, &dc, dates, r.fair_rate, 2., 0.01)
+                .unwrap();
+            assert_close(
+                fair.npv,
+                r.bcva,
+                1e-6,
+                "fair fixed rate with frozen credit adjustment",
+            );
+        }
+    }
+}
+
+#[test]
+fn gaussian_ois_handles_rare_exercise_and_the_true_daily_spread() {
+    let today = Date::from_ymd(2021, 1, 6).unwrap();
+    let start = today.add_days(365);
+    let end = start.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let cal = Arc::new(BitsetCalendar::target());
+    let schedule = ScheduleBuilder::new(start, end, Period::Years(1), cal.clone())
+        .try_build()
+        .unwrap();
+    let index = estr_index();
+    let curve = FlatForwardCurve::new(today, 0.);
+    let history = IndexFixings::empty(&index);
+    let market = OvernightMarket {
+        as_of: today,
+        history: &history,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &dc,
+    };
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: BusinessDayConvention::Following,
+        lag_business_days: 0,
+    };
+    let credit = SurvivalProbabilityCurve::new(today, vec![5.], vec![0.02]);
+    let leg = CvaCreditLeg::independent(&credit, &dc, 0.4);
+    let price = |k, sigma, gearing, spread, daily_spread| {
+        let swap = DatedOisSwap::from_schedules(
+            &schedule,
+            &schedule,
+            DatedOisTerms {
+                side: SwapType::Payer,
+                notional: 1e6,
+                index: index.clone(),
+                fixed_tenor: Period::Years(1),
+                overnight_tenor: Period::Years(1),
+                fixed_clock: dc.clone(),
+                overnight_clock: DayCounter::Act360,
+                fixed_payment: pay,
+                overnight_payment: pay,
+                overnight_convention: OvernightConvention {
+                    daily_spread,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        CounterpartyAdjSwapEngine::new(CvaSwaptionletModel::hull_white(0., sigma))
+            .with_exposure_dates(vec![start, end])
+            .price_ois_swap(
+                &swap,
+                None,
+                &market,
+                &curve,
+                &dc,
+                SwapValuationDates::at(today),
+                k,
+                gearing,
+                spread,
+                &leg,
+                Some(&leg),
+            )
+            .unwrap()
+    };
+    // A one-coupon OIS at zero rates is a bond exchange. Independent 100-digit
+    // Black evaluations at ATM and at 13 standard deviations from the forward.
+    for (v, k, expected) in [
+        (1e-18, 0., 3.989422804014327e-13),
+        (0.01, 0.13882838332462183, 4.963726156246221e-36),
+    ] {
+        let got = price(k, v, 1., 0., false).buckets[1].ctpty_swaptionlet_npv;
+        assert_close(got / expected, 1., 2e-10, "Gaussian OIS tail");
+    }
+    // Independent integration of the product of daily deposit factors
+    // under the exercise-forward measure using the resolved ESTR dates.
+    let live = price(0.015, 0.01, 2., 0.01, true);
+    assert_close(
+        live.buckets[1].ctpty_swaptionlet_npv,
+        11023.661145482214,
+        3e-8,
+        "daily call",
+    );
+    assert_close(
+        live.buckets[1].investor_swaptionlet_npv,
+        5643.286561505983,
+        3e-8,
+        "daily put",
+    );
+    // At vanishing volatility, compounded spread belongs inside the daily
+    // factors and the gearing multiplies the whole compounded amount.
+    for gearing in [0., 2.] {
+        let result = price(0.015, 1e-8, gearing, 0.01, true);
+        let b = &result.buckets[1];
+        assert_close(
+            b.ctpty_swaptionlet_npv - b.investor_swaptionlet_npv,
+            result.base_swap_npv,
+            2e-8,
+            "Gaussian daily spread limit",
         );
     }
 }
@@ -1062,4 +1369,402 @@ fn red_team_cva_npv_date_scaling_seasoned_ois_notional_and_gsr_ref_date() {
     let mut stopped: ArenaTape<f64> = guard.stop().expect("tape");
     stopped.clear();
     drop(stopped);
+}
+fn single_schedules(
+    start: Date,
+    end: Date,
+    lag: u32,
+) -> (DatedOisSwap, DatedIborSwap, Arc<RateIndex>) {
+    let dc = DayCounter::Act365Fixed;
+    let cal = Arc::new(BitsetCalendar::target());
+    let index = Arc::new(
+        RateIndex::ibor(
+            "Year",
+            Period::Years(1),
+            cal.clone(),
+            2,
+            BusinessDayConvention::Following,
+            false,
+            dc.clone(),
+        )
+        .unwrap(),
+    );
+    let sched = ScheduleBuilder::new(start, end, Period::Years(1), cal.clone())
+        .try_build()
+        .unwrap();
+    let p = SwapPayment {
+        calendar: &cal,
+        convention: BusinessDayConvention::Following,
+        lag_business_days: lag,
+    };
+    let ois = DatedOisSwap::from_schedules(
+        &sched,
+        &sched,
+        DatedOisTerms {
+            side: SwapType::Payer,
+            notional: 1e18,
+            index: estr_index(),
+            fixed_tenor: Period::Years(1),
+            overnight_tenor: Period::Years(1),
+            fixed_clock: dc.clone(),
+            overnight_clock: dc.clone(),
+            fixed_payment: p,
+            overnight_payment: p,
+            overnight_convention: Default::default(),
+        },
+    )
+    .unwrap();
+    let ibor = DatedIborSwap::from_schedules(
+        &sched,
+        &sched,
+        DatedIborSwapTerms {
+            side: SwapType::Payer,
+            notional: 1e18,
+            index: index.clone(),
+            fixed_tenor: Period::Years(1),
+            float_tenor: Period::Years(1),
+            fixed_clock: dc.clone(),
+            float_clock: dc,
+            fixed_payment: p,
+            float_payment: p,
+            coupon_convention: IborCouponConvention::default(),
+        },
+    )
+    .unwrap();
+    (ois, ibor, index)
+}
+#[test]
+fn gaussian_ibor_and_ois_preserve_known_fixings_and_the_cash_after_netting() {
+    let today = Date::from_ymd(2021, 1, 4).unwrap();
+    let start = today.add_days(2);
+    let end = start.add_days(365);
+    let (ois, ibor, index) = single_schedules(start, end, 0);
+    let dc = DayCounter::Act365Fixed;
+    let credit = SurvivalProbabilityCurve::new(today, vec![4.], vec![0.02]);
+    let leg = CvaCreditLeg::independent(&credit, &dc, 0.4);
+    let dates = SwapValuationDates::at(today);
+    let history = IndexFixings::empty(&estr_index());
+    let empty = IndexFixings::empty(&index);
+    let known = IndexFixings::try_new(&index, vec![(today, 0.05)]).unwrap();
+    let discount = FlatForwardCurve::new(today, 0.);
+    for sigma in [0., 1e-16] {
+        let e = CounterpartyAdjSwapEngine::new(CvaSwaptionletModel::hull_white(0., sigma))
+            .with_exposure_dates(vec![start, end]);
+        for sign in [-1., 1.] {
+            let fwd = FlatForwardCurve::new(today, sign * 1e-18);
+            let market = IndexMarket {
+                as_of: today,
+                history: &history,
+                forward: &fwd,
+                curve_clock: &dc,
+                policy: FixingPolicy::default(),
+            };
+            let price = |hist, k, sp| {
+                e.price_ibor_swap(
+                    &ibor,
+                    &IndexMarket {
+                        history: hist,
+                        ..market
+                    },
+                    &discount,
+                    &dc,
+                    dates,
+                    k,
+                    1.,
+                    sp,
+                    &leg,
+                    Some(&leg),
+                )
+                .unwrap()
+            };
+            let fixed = price(&known, 0.03, 0.);
+            assert_close(
+                fixed.buckets[1].ctpty_swaptionlet_npv,
+                2e16,
+                4.,
+                "known deposit",
+            );
+            assert_eq!(fixed.buckets[1].investor_swaptionlet_npv, 0.);
+            // At this scale the principal exchange agrees with the normal
+            // limit to roundoff. OIS annualizes on 360, the coupon pays on 365.
+            let w = 1e18 * sigma * (2_f64 / 365.).sqrt();
+            let call = if sigma == 0. {
+                sign.max(0.)
+            } else {
+                sign * (sign / w).norm_cdf() + w * (sign / w).norm_pdf()
+            };
+            let ois_value = e
+                .price_ois_swap(
+                    &ois,
+                    None,
+                    &market,
+                    &discount,
+                    &dc,
+                    dates,
+                    0.125,
+                    1.,
+                    0.125,
+                    &leg,
+                    Some(&leg),
+                )
+                .unwrap();
+            for (price, scale) in [(price(&empty, 0.125, 0.125), 1.), (ois_value, 360. / 365.)] {
+                let b = price.buckets[1];
+                assert_close(b.ctpty_swaptionlet_npv, scale * call, 2e-12, "call");
+                assert_close(
+                    b.investor_swaptionlet_npv,
+                    scale * (call - sign),
+                    2e-12,
+                    "put",
+                );
+                assert_close(
+                    b.ctpty_swaptionlet_npv - b.investor_swaptionlet_npv,
+                    price.base_swap_npv,
+                    2e-12,
+                    "deterministic carry",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gaussian_delayed_ibor_covariance_extends_from_exercise_to_fixing() {
+    let today = Date::from_ymd(2021, 1, 4).unwrap();
+    let exercise = today.add_days(365);
+    let start = exercise.add_days(365);
+    let end = start.add_days(365);
+    let (_, swap, index) = single_schedules(start, end, 3);
+    let coupon = &swap.floating_leg()[0];
+    assert_eq!(coupon.fixing_date(), start.add_days(-2));
+    assert_eq!(coupon.payment_date(), end.add_days(5));
+    let dc = DayCounter::Act365Fixed;
+    let fwd = FlatForwardCurve::new(today, 0.04);
+    let discount = FlatForwardCurve::new(today, 0.);
+    let history = IndexFixings::empty(&index);
+    let market = IndexMarket {
+        as_of: today,
+        history: &history,
+        forward: &fwd,
+        curve_clock: &dc,
+        policy: FixingPolicy::default(),
+    };
+    let credit = SurvivalProbabilityCurve::new(today, vec![4.], vec![0.02]);
+    let leg = CvaCreditLeg::independent(&credit, &dc, 0.4);
+    let sigma = 0.2;
+    let r = CounterpartyAdjSwapEngine::new(CvaSwaptionletModel::hull_white(0., sigma))
+        .with_exposure_dates(vec![exercise, end])
+        .price_ibor_swap(
+            &swap,
+            &market,
+            &discount,
+            &dc,
+            SwapValuationDates::at(today),
+            0.03,
+            1.,
+            0.,
+            &leg,
+            Some(&leg),
+        )
+        .unwrap();
+    // In the payment measure a one-year deposit has a log-forward
+    // adjustment of minus its payment lag times variance at fixing.
+    let f = (0.04_f64 - 5. / 365. * sigma * sigma * (728. / 365.)).exp();
+    let d1 = (f / 1.03).ln() / sigma + 0.5 * sigma;
+    let call = f * d1.norm_cdf() - 1.03 * (d1 - sigma).norm_cdf();
+    let b = r.buckets[1];
+    assert_close(b.ctpty_swaptionlet_npv / 1e18, call, 2e-15, "lagged call");
+    assert_close(
+        b.investor_swaptionlet_npv / 1e18,
+        call - f + 1.03,
+        2e-15,
+        "lagged put",
+    );
+}
+fn one_day_daily_swap() -> (Date, Date, Date, DatedOisSwap) {
+    let today = Date::from_ymd(2021, 1, 6).unwrap();
+    let start = today.add_days(365);
+    let end = start.add_days(1);
+    let cal = Arc::new(BitsetCalendar::target());
+    let schedule = ScheduleBuilder::new(start, end, Period::Days(1), cal.clone())
+        .try_build()
+        .unwrap();
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: BusinessDayConvention::Following,
+        lag_business_days: 0,
+    };
+    let swap = DatedOisSwap::from_schedules(
+        &schedule,
+        &schedule,
+        DatedOisTerms {
+            side: SwapType::Payer,
+            notional: 1e6,
+            index: estr_index(),
+            fixed_tenor: Period::Days(1),
+            overnight_tenor: Period::Days(1),
+            fixed_clock: DayCounter::Act360,
+            overnight_clock: DayCounter::Act360,
+            fixed_payment: pay,
+            overnight_payment: pay,
+            overnight_convention: OvernightConvention {
+                daily_spread: true,
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    (today, start, end, swap)
+}
+fn daily_call<T: Real>(sigma: T, k: T) -> (T, T) {
+    let (today, start, end, swap) = one_day_daily_swap();
+    let dc = DayCounter::Act365Fixed;
+    let history = IndexFixings::empty(&estr_index());
+    let curve = FlatForwardCurve::new(today, T::zero());
+    let market = OvernightMarket {
+        as_of: today,
+        history: &history,
+        forward: &curve,
+        curve_clock: &dc,
+        policy: FixingPolicy::default(),
+    };
+    let credit = SurvivalProbabilityCurve::new(today, vec![4.], vec![T::from_f64(0.02)]);
+    let leg = CvaCreditLeg::independent(&credit, &dc, T::from_f64(0.4));
+    let r = CounterpartyAdjSwapEngine::new(CvaSwaptionletModel::hull_white(T::zero(), sigma))
+        .with_exposure_dates(vec![start, end])
+        .price_ois_swap(
+            &swap,
+            None,
+            &market,
+            &curve,
+            &dc,
+            SwapValuationDates::at(today),
+            k,
+            T::one(),
+            T::zero(),
+            &leg,
+            Some(&leg),
+        )
+        .unwrap();
+    (
+        r.buckets[1].ctpty_swaptionlet_npv,
+        r.buckets[1].investor_swaptionlet_npv,
+    )
+}
+
+#[test]
+fn daily_ois_crossings_on_and_either_side_of_a_panel_have_the_bond_gamma() {
+    // One ESTR fixing, flat zero curves, Ho-Lee and exercise at the
+    // deposit start. The payoff is N[1-(1+K/360)P(t,T)] positive part.
+    for sigma in [0.2, 0.01, 1e-8, 1e-12, 1e-16, 1e-180] {
+        let w = sigma * (366_f64 / 365. - 1.);
+        for crossing in [0., 1. / 256., -1. / 256.] {
+            let k = (w * (0.5 * w + crossing)).exp_m1() * 360.;
+            let (c, p) = daily_call(Dual2::<1>::from_value(sigma), Dual2::variable(k, 0));
+            let x = (k / 360.).ln_1p() / w + 0.5 * w;
+            let h = 1e6 / 360. / 360. * x.norm_pdf() / w / (1. + k / 360.);
+            let prob = (-x).norm_cdf();
+            let call = 1e6 * (ql_math::normal_cdf_increment(-x, w) - k / 360. * prob);
+            for (v, side) in [(c, 0.), (p, 1.)] {
+                assert_close(
+                    v.val / (call + side * k / 360. * 1e6),
+                    1.,
+                    2e-11,
+                    "daily price",
+                );
+                assert_close(v.d1[0], (side - prob) * 1e6 / 360., 2e-8, "daily delta");
+                assert_close(v.d2[0][0] / h, 1., 2e-11, "daily gamma");
+            }
+        }
+    }
+    let guard = TapeScope::guard_with_hessian();
+    let k = TapeScope::with_active(|t| t.input(0.));
+    let (c, _) = daily_call(TapeVar::from_f64(1e-16), k);
+    let (_, g, h) = guard.stop().unwrap().value_grad_and_hessian(&c, &[k]);
+    let w = 1e-16 * (366_f64 / 365. - 1.);
+    assert_close(g[0], -1e6 / 720., 2e-8, "daily reverse delta");
+    assert_close(
+        h[0][0] / (1e6 / 360. / 360. * 0_f64.norm_pdf() / w),
+        1.,
+        2e-11,
+        "daily reverse gamma",
+    );
+}
+#[test]
+fn gaussian_delayed_overnight_deposits_have_the_same_mean_at_each_exercise() {
+    let today = Date::from_ymd(2021, 1, 4).unwrap();
+    let exercise = today.add_days(365);
+    let start = exercise.add_days(365);
+    let end = start.add_days(365);
+    let (swap, _, _) = single_schedules(start, end, 3);
+    let coupon = &swap.overnight_leg()[0];
+    assert_eq!(coupon.payment_date(), end.add_days(5));
+    let dc = DayCounter::Act365Fixed;
+    let fwd = FlatForwardCurve::new(today, 0.04);
+    let discount = FlatForwardCurve::new(today, 0.);
+    let history = IndexFixings::empty(&estr_index());
+    let market = IndexMarket {
+        as_of: today,
+        history: &history,
+        forward: &fwd,
+        curve_clock: &dc,
+        policy: FixingPolicy::default(),
+    };
+    let credit = SurvivalProbabilityCurve::new(today, vec![4.], vec![0.02]);
+    let leg = CvaCreditLeg::independent(&credit, &dc, 0.4);
+    let sigma = 0.2;
+    let r = CounterpartyAdjSwapEngine::new(CvaSwaptionletModel::hull_white(0., sigma))
+        .with_exposure_dates(vec![exercise, start, end])
+        .with_include_exercise_today(true)
+        .price_ois_swap(
+            &swap,
+            None,
+            &market,
+            &discount,
+            &dc,
+            SwapValuationDates::at(today),
+            0.03,
+            1.,
+            0.,
+            &leg,
+            Some(&leg),
+        )
+        .unwrap();
+    // In Ho-Lee the log of a rolling deposit contains one Brownian
+    // level per reset, weighted by the length of the following interval.
+    // Covariance of that level with W(end) is the fixing time.
+    let lag = 5. / 365.;
+    let moment = coupon
+        .resets()
+        .iter()
+        .map(|r| {
+            let obs = r.observation;
+            f64::from(obs.fixing_date - today) * f64::from(obs.maturity_date - obs.value_date)
+                / 365_f64.powi(2)
+        })
+        .sum::<f64>();
+    let scale = 360. / 365.;
+    let f = (0.04_f64 - lag * sigma * sigma * moment).exp();
+    let k = 1. + 0.03 / scale;
+    for (i, b) in r.buckets.iter().enumerate() {
+        let w = sigma * (i as f64).sqrt();
+        let d1 = (f / k).ln() / w + 0.5 * w;
+        let call = if i == 0 {
+            (f - k).max(0.)
+        } else {
+            f * d1.norm_cdf() - k * (d1 - w).norm_cdf()
+        };
+        assert_close(
+            b.ctpty_swaptionlet_npv / 1e18,
+            scale * call,
+            3e-15,
+            "lagged overnight call",
+        );
+        assert_close(
+            (b.ctpty_swaptionlet_npv - b.investor_swaptionlet_npv) / 1e18,
+            scale * (f - k),
+            3e-15,
+            "lagged overnight mean",
+        );
+    }
 }

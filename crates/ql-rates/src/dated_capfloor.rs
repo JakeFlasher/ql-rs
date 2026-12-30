@@ -1,7 +1,7 @@
 //! Options on individual term-IBOR coupons. A collar is long the cap and
 //! short the floor; it is not a bounded floating coupon.
 use crate::{OptionletError, OptionletModel};
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff};
 use ql_curves::YieldTermStructure;
 use ql_instruments::{
     CashflowDiscount, DatedCashflowError, IborCoupon, IborCouponError, IborTiming, IndexMarket,
@@ -17,6 +17,28 @@ pub enum DatedCapFloorStrike<T: Real = f64> {
     Collar { cap: T, floor: T },
 }
 
+impl<T: Real> DatedCapFloorStrike<T> {
+    // A shared bound fixes a covered coupon. Equal levels with different
+    // strike risks still require both options.
+    pub(super) fn common_strike(self) -> Option<T> {
+        match self {
+            Self::Collar { cap, floor } if cap.same_value_and_risk(&floor) => Some(cap),
+            _ => None,
+        }
+    }
+
+    // A bounded coupon requires ordered strikes. A standalone cap minus
+    // floor can be traded at any two finite strikes.
+    pub(super) fn valid_bound(self) -> bool {
+        match self {
+            Self::Cap(k) | Self::Floor(k) => k.all_lanes_finite(),
+            Self::Collar { cap, floor } => {
+                cap.all_lanes_finite() && floor.all_lanes_finite() && floor.val() <= cap.val()
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DatedCapFloorlet<T: Real = f64> {
     pub coupon: IborCoupon,
@@ -27,6 +49,149 @@ pub struct DatedCapFloorlet<T: Real = f64> {
     pub strikes: DatedCapFloorStrike<T>,
     /// Optional adjustment to the *forward fixing*. Independent of payoff volatility.
     pub timing: Option<IborTiming<T>>,
+}
+
+impl<T: Real> DatedCapFloorlet<T> {
+    // Keep the gearing, payment adjustment and notional in one cash
+    // calculation. A rate or an index-equivalent gap alone can underflow.
+    pub(super) fn discounted_gap(&self, forward: T, shift: T, strike: T, discount: T) -> T {
+        let w = ScaledJetCoeff::from_f64(self.notional) * self.coupon.accrual_fraction();
+        T::sum_products(&[
+            (w, [discount, self.gearing, forward]),
+            (w, [discount, self.gearing, shift]),
+            (w, [discount, self.spread, T::one()]),
+            (-w, [discount, strike, T::one()]),
+        ])
+    }
+
+    pub(super) fn fixed_price(&self, forward: T, discount: T) -> T {
+        let gap = |k| self.discounted_gap(forward, T::zero(), k, discount);
+        let call = |k| gap(k).max_val(T::zero());
+        let put = |k| (-gap(k)).max_val(T::zero());
+        match self.strikes {
+            st if let Some(k) = st.common_strike() => gap(k),
+            DatedCapFloorStrike::Cap(k) => call(k),
+            DatedCapFloorStrike::Floor(k) => put(k),
+            DatedCapFloorStrike::Collar { cap, floor } => call(cap) - put(floor),
+        }
+    }
+
+    fn live_price(
+        &self,
+        model: OptionletModel<T>,
+        forward: T,
+        expiry: f64,
+        factor: T,
+        vol: &mut impl FnMut(Date, T) -> Result<T, OptionletError>,
+    ) -> Result<T, DatedCapFloorError> {
+        let (cash, remaining) = crate::capfloor::option_factors(
+            self.notional,
+            self.coupon.accrual_fraction(),
+            factor,
+            self.gearing.abs(),
+        );
+        let mut parity = T::zero();
+        let mut leg = |strike: T, is_cap: bool| -> Result<T, DatedCapFloorError> {
+            let k = (strike - self.spread) / self.gearing;
+            if !k.all_lanes_finite() {
+                return Err(DatedCapFloorError::InvalidTerms);
+            }
+            let sigma = vol(self.coupon.fixing_date(), k)?;
+            let gap = option_gap(self.gearing, forward, self.spread, strike, k);
+            // Match option sides before adding put-call parity. Keep
+            // both smile lookups and their independent risk lanes.
+            let pair = !is_cap
+                && matches!(
+                    self.strikes,
+                    DatedCapFloorStrike::Collar { cap, floor } if cap.val() == floor.val()
+                        && (sigma.val() > 0. || cap.same_value_and_risk(&floor))
+                );
+            let positive = self.gearing.val() > 0.;
+            if pair {
+                parity = self.discounted_gap(forward, T::zero(), strike, factor);
+            }
+            Ok(coupon_option_price(
+                model,
+                forward,
+                k,
+                self.gearing,
+                gap,
+                expiry,
+                sigma,
+                cash,
+                (is_cap || pair) == positive,
+            )?)
+        };
+        let option = match self.strikes {
+            DatedCapFloorStrike::Cap(k) => leg(k, true)?,
+            DatedCapFloorStrike::Floor(k) => leg(k, false)?,
+            DatedCapFloorStrike::Collar { cap, floor } => leg(cap, true)? - leg(floor, false)?,
+        };
+        Ok(option * remaining + parity)
+    }
+}
+
+// Keep the unrounded coupon gap when mapping the strike to the index.
+pub(super) fn coupon_gap<T: Real>(gearing: T, forward: T, spread: T, strike: T) -> T {
+    let w = ScaledJetCoeff::from_f64(1.);
+    T::sum_products(&[
+        (w, [gearing, forward]),
+        (w, [spread, T::one()]),
+        (-w, [strike, T::one()]),
+    ])
+}
+
+// A small spread can disappear when the index strike rounds to the forward.
+pub(super) fn option_gap<T: Real>(
+    gearing: T,
+    forward: T,
+    spread: T,
+    strike: T,
+    index_strike: T,
+) -> Option<T> {
+    ((forward.val() - index_strike.val()).abs()
+        <= (1e-6 * forward.val().abs()).max(f64::MIN_POSITIVE)
+        && (spread.val() != 0. || gearing.val().abs() != 1.))
+        .then(|| coupon_gap(gearing, forward, spread, strike))
+}
+
+// Keep the smile lookup in index units. If the paid coupon gap would lose
+// precision there, price in larger rate units and divide the annuity by them.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn coupon_option_price<T: Real>(
+    model: OptionletModel<T>,
+    forward: T,
+    strike: T,
+    gearing: T,
+    paid_gap: Option<T>,
+    time: f64,
+    vol: T,
+    cash: T,
+    call: bool,
+) -> Result<T, OptionletError> {
+    let scale = gearing.val().abs();
+    if let Some(gap) = paid_gap
+        && scale > 1.
+        && gap.val() != 0.
+        && (gap.val() / scale).abs() < f64::MIN_POSITIVE
+        && (cash.val() / scale).is_normal()
+        && (forward.val() * scale).is_finite()
+    {
+        let (model, vol) = match model {
+            OptionletModel::Normal => (model, vol * scale),
+            OptionletModel::ShiftedLognormal { shift } => (
+                OptionletModel::ShiftedLognormal {
+                    shift: shift * scale,
+                },
+                vol,
+            ),
+        };
+        let f = forward * scale;
+        let d = gap / (gearing / scale);
+        return model.discounted_price(f, f - d, Some(d), time, vol, cash / scale, call);
+    }
+    let gap = paid_gap.map(|d| d / gearing);
+    model.discounted_price(forward, strike, gap, time, vol, cash, call)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -117,12 +282,11 @@ impl<T: Real> DatedCapFloor<T> {
             }
             let mut discounting = None;
             let mut optionlets = Vec::with_capacity(self.lets.len());
-            let mut npv = T::zero();
+            let mut total = ql_math::sample_moments::OrderedRiskSum::default();
+            let mut signed = false;
             for row in &self.lets {
                 let c = &row.coupon;
-                if !dates.entitled(c.payment_date())
-                    || c.ex_coupon_date().is_some_and(|ex| ex <= dates.settlement)
-                {
+                if !dates.entitled_coupon(c.payment_date(), c.ex_coupon_date()) {
                     optionlets.push(DatedCapFloorletValue {
                         forward: None,
                         npv: T::zero(),
@@ -151,44 +315,28 @@ impl<T: Real> DatedCapFloor<T> {
                 } else {
                     0.
                 };
-                let mut leg = |strike: T, is_cap: bool| -> Result<T, DatedCapFloorError> {
-                    if expiry == 0. {
-                        // A fixed payment has no model support restriction.
-                        let rate = row.gearing.mul_add(forward, row.spread);
-                        return Ok(
-                            (if is_cap { rate - strike } else { strike - rate }).max_val(T::zero())
-                        );
-                    }
-                    let k = (strike - row.spread) / row.gearing;
-                    if !k.all_lanes_finite() {
-                        return Err(DatedCapFloorError::InvalidTerms);
-                    }
-                    let sigma = vol(fixing, k)?;
-                    Ok(row.gearing.abs()
-                        * model.unit_price(
-                            forward,
-                            k,
-                            expiry,
-                            sigma,
-                            is_cap == (row.gearing.val() > 0.),
-                        )?)
+                let pv = if expiry == 0. {
+                    row.fixed_price(forward, factor)
+                } else {
+                    row.live_price(model, forward, expiry, factor, &mut vol)?
                 };
-                let unit = match row.strikes {
-                    DatedCapFloorStrike::Cap(k) => leg(k, true)?,
-                    DatedCapFloorStrike::Floor(k) => leg(k, false)?,
-                    DatedCapFloorStrike::Collar { cap, floor } => {
-                        leg(cap, true)? - leg(floor, false)?
-                    }
-                };
-                let pv = unit * (c.accrual_fraction() * row.notional) * factor;
-                npv += pv;
-                if !pv.all_lanes_finite() || !npv.all_lanes_finite() {
+                if !pv.all_lanes_finite() {
                     return Err(DatedCapFloorError::InvalidValue);
                 }
+                signed |= pv.val() < 0.;
+                total.add(pv);
                 optionlets.push(DatedCapFloorletValue {
                     forward: Some(forward),
                     npv: pv,
                 });
+            }
+            let npv = if signed {
+                total.value()
+            } else {
+                total.uncompensated_value()
+            };
+            if !npv.all_lanes_finite() {
+                return Err(DatedCapFloorError::InvalidValue);
             }
             Ok(DatedCapFloorValue { npv, optionlets })
         })

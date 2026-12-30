@@ -5,53 +5,20 @@
 //! plus native, composite, and quanto cross-currency settlement modes).
 
 use super::jy_and_cirpp::{CrCirppComponent, InfJyComponent};
-use super::lgm1f::{
-    IrLgm1fParametrization, LgmSegment, eval_piecewise_at, merge_sorted_knots,
-    price_swaption_with_sqrt_zeta,
+use super::lgm1f::{IrLgm1fParametrization, merge_sorted_knots, price_swaption_with_sqrt_zeta};
+use super::{
+    CamResult, CrossAssetCurveProvider, CrossAssetError, CrossAssetModel, cfin, check_ccy,
+    checked_variance, cpos, cwin,
+    fx_eq_com::{avg_piecewise_vol_sq, piecewise_rms, piecewise_variance},
+    integrate_avg_clamped_1d, ir_rate_scale, req,
 };
-use super::{CrossAssetCurveProvider, CrossAssetError, CrossAssetModel};
-use ql_ad::{Real, TapeScope, try_ift_lift_1d};
+use crate::hull_white::{FixedSwaptionLeg, HwBondOptionError};
+use ql_ad::{Real, TapeScope, try_ift_lift_1d_iterated};
 use ql_curves::YieldTermStructure;
 use ql_math::brent_solve;
-use ql_math::ou_moments::decay_ratio;
-use ql_math::quadrature::gauss_legendre;
-use ql_time::Date;
-use ql_vol::{black76_undiscounted, implied_black_vol, implied_normal_vol};
+use ql_time::{Date, DayCounter};
+use ql_vol::{black76_undiscounted, implied_black_with_difference, implied_normal_vol};
 
-type CamResult<R> = Result<R, CrossAssetError>;
-
-#[inline]
-fn req(ok: bool, err: CrossAssetError) -> CamResult<()> {
-    if ok { Ok(()) } else { Err(err) }
-}
-#[inline]
-fn cfin<T: Real>(x: T, label: &'static str) -> CamResult<T> {
-    req(x.all_lanes_finite(), CrossAssetError::NonFiniteInput(label)).map(|()| x)
-}
-#[inline]
-fn cpos<T: Real>(x: T, label: &'static str) -> CamResult<T> {
-    req(
-        x.all_lanes_finite() && x.val() > 0.0,
-        CrossAssetError::NonFiniteInput(label),
-    )
-    .map(|()| x)
-}
-#[inline]
-fn cwin(t0: f64, t1: f64, strict: bool, msg: &'static str) -> CamResult<()> {
-    let ok =
-        t0.is_finite() && t1.is_finite() && t0 >= 0.0 && if strict { t1 > t0 } else { t1 >= t0 };
-    req(ok, CrossAssetError::InvalidTimeWindow(msg))
-}
-#[inline]
-fn check_ccy<T: Real>(m: &CrossAssetModel<T>, i: usize) -> CamResult<()> {
-    req(
-        i < m.num_currencies(),
-        CrossAssetError::InvalidCurrencyIndex {
-            index: i,
-            count: m.num_currencies(),
-        },
-    )
-}
 #[inline]
 fn check_fx<T: Real>(m: &CrossAssetModel<T>, j: usize) -> CamResult<()> {
     req(
@@ -71,159 +38,6 @@ fn check_eq<T: Real>(m: &CrossAssetModel<T>, k: usize) -> CamResult<()> {
             count: m.eq.len(),
         },
     )
-}
-
-fn checked_variance<T: Real>(v: T) -> CamResult<T> {
-    req(
-        v.all_lanes_finite() && v.val() > -1e-14,
-        CrossAssetError::NonFiniteInput("invalid forward variance"),
-    )?;
-    Ok(if v.val() < 0.0 { T::zero() } else { v })
-}
-
-/// Time-averaged square of a piecewise-constant volatility over `[t0, t1]` without
-/// cumulative-variance subtraction cancellation as `t1 -> t0+`.
-fn avg_piecewise_vol_sq<T: Real>(times: &[f64], vols: &[T], t0: f64, t1: f64) -> T {
-    let dt_tot = t1 - t0;
-    if dt_tot <= 0.0 {
-        let s = eval_piecewise_at(times, vols, t0.max(0.0));
-        return s * s;
-    }
-    let mut acc = T::zero();
-    let first = times.partition_point(|&t| t <= t0);
-    for m in first..=times.len() {
-        let a = t0.max(if m == 0 { 0.0 } else { times[m - 1] });
-        let b = t1.min(if m < times.len() {
-            times[m]
-        } else {
-            f64::INFINITY
-        });
-        if b > a {
-            let s = vols[m];
-            acc += s * s * ((b - a) / dt_tot);
-        }
-        if b == t1 {
-            break;
-        }
-    }
-    acc
-}
-
-/// Time-averaged 16-point Gauss-Legendre integral `(1/(t1 - t0)) * int_{t0}^{t1} f(u) du`
-/// split at `knots`, smoothly reducing to `f(t0)` when `t1 <= t0`.
-fn integrate_avg_1d<T: Real>(
-    t0: f64,
-    t1: f64,
-    knots: &[f64],
-    rate_scale: f64,
-    mut f: impl FnMut(f64) -> T,
-) -> T {
-    let dt_tot = t1 - t0;
-    if dt_tot <= 0.0 {
-        return f(t0);
-    }
-    let rule = gauss_legendre(16);
-    let rate = rate_scale.max(1.0);
-    let mut total = T::zero();
-    let first = knots.partition_point(|&k| k <= t0);
-    let mut start = t0;
-    for end in knots[first..]
-        .iter()
-        .copied()
-        .take_while(|&k| k < t1)
-        .chain([t1])
-    {
-        let span = end - start;
-        let n_sub = ((span * rate).ceil() as usize).clamp(1, 64);
-        let h = span / (n_sub as f64);
-        for s in 0..n_sub {
-            let sa = start + (s as f64) * h;
-            let sb = if s + 1 == n_sub { end } else { sa + h };
-            let (mid, half, mut sub) = (0.5 * (sa + sb), 0.5 * (sb - sa), T::zero());
-            for (&qx, &qw) in rule.nodes().iter().zip(rule.weights()) {
-                // Rounded nodes at a right-continuous volatility knot must stay on this panel.
-                let u = (mid + half * qx).clamp(start, end.next_down());
-                sub += f(u) * qw;
-            }
-            total += sub * (half / dt_tot);
-        }
-        start = end;
-    }
-    total
-}
-
-#[inline]
-fn seg_alpha_at<T: Real>(seg: &LgmSegment<T>, a: f64) -> T {
-    let tau = a - seg.start;
-    if tau == 0.0 || (seg.alpha_rate.val() == 0.0 && !seg.alpha_rate.has_nonzero_derivative_lanes())
-    {
-        seg.alpha_start
-    } else {
-        seg.alpha_start * (seg.alpha_rate * tau).exp()
-    }
-}
-
-/// Evaluates `int_{t0}^{t1} alpha(u)^2 du` directly segment-by-segment without subtraction loss.
-fn ir_delta_zeta<T: Real>(ir: &IrLgm1fParametrization<T>, t0: f64, t1: f64) -> T {
-    if t1 <= t0 {
-        return T::zero();
-    }
-    let mut acc = T::zero();
-    for seg in &ir.segments {
-        let (a, b) = (t0.max(seg.start), t1.min(seg.end));
-        if b > a {
-            let dt = b - a;
-            let aa = seg_alpha_at(seg, a);
-            acc += aa * aa * decay_ratio(-seg.alpha_rate * (2.0 * dt)) * dt;
-        }
-    }
-    acc
-}
-
-/// Evaluates `sqrt(Delta zeta(t0, t1))` while preserving right-hand tangent lanes at `alpha = 0`.
-fn ir_sqrt_delta_zeta<T: Real>(ir: &IrLgm1fParametrization<T>, t0: f64, t1: f64) -> T {
-    if t1 <= t0 {
-        return T::zero();
-    }
-    let dz = ir_delta_zeta(ir, t0, t1);
-    if dz.val() > 0.0 {
-        return dz.sqrt();
-    }
-    let mut active: Option<T> = None;
-    for seg in &ir.segments {
-        let (a, b) = (t0.max(seg.start), t1.min(seg.end));
-        if b > a && seg.alpha_start.has_nonzero_derivative_lanes() {
-            if active.is_some() {
-                return dz.sqrt();
-            }
-            let dt = b - a;
-            let unit_var = decay_ratio(-seg.alpha_rate * (2.0 * dt)) * dt;
-            active = Some(seg_alpha_at(seg, a) * unit_var.sqrt());
-        }
-    }
-    active.unwrap_or(T::zero())
-}
-
-fn ir_avg_alpha_sq<T: Real>(ir: &IrLgm1fParametrization<T>, t0: f64, t1: f64) -> T {
-    let dt = t1 - t0;
-    if dt <= 0.0 {
-        let a = ir.alpha(t0);
-        a * a
-    } else {
-        ir_delta_zeta(ir, t0, t1) / dt
-    }
-}
-
-fn ir_rate_scale<T: Real>(ir: &IrLgm1fParametrization<T>) -> f64 {
-    ir.segments.iter().fold(1.0_f64, |m, s| {
-        m.max(s.kappa.val().abs() * 2.0)
-            .max(s.alpha_rate.val().abs() * 2.0)
-    })
-}
-
-fn ir_zero_in_window<T: Real>(ir: &IrLgm1fParametrization<T>, t0: f64, t1: f64) -> bool {
-    let dz = ir_delta_zeta(ir, t0, t1);
-    dz.val() == 0.0 && !dz.has_nonzero_derivative_lanes()
 }
 
 fn validate_swap_schedule(t: f64, swap_start: f64, pay: &[f64], acc: &[f64]) -> CamResult<()> {
@@ -261,11 +75,15 @@ impl<T: Real, C: YieldTermStructure<T>> YieldTermStructure<T> for CondAbsCurve<'
         self.ir.discount_bond(self.curve, self.t, big_t, self.z)
     }
     fn zero_rate(&self, big_t: f64) -> T {
-        let dt = big_t - self.t;
-        if dt <= 1e-12 {
+        // This internal adapter uses absolute dates, so its quoted
+        // discount must satisfy D(T) = exp(-zero_rate(T) * T).
+        if big_t == 0. {
             self.ir.short_rate(self.curve, self.t, self.z)
         } else {
-            -self.discount_factor(big_t).ln() / dt
+            self.ir
+                .conditional_log_growth(self.curve, self.t, self.z, self.t, big_t)
+                .unwrap_or_else(|_| T::from_f64(f64::NAN))
+                / big_t
         }
     }
     fn instantaneous_forward(&self, big_t: f64) -> T {
@@ -298,6 +116,9 @@ pub enum CamImpliedSwaptionVolKind<T: Real = f64> {
 
 /// State-conditional LGM-1F yield curve at horizon `t >= 0` and state `z_i(t)`,
 /// implementing [`YieldTermStructure`] in relative tenor $\tau = T - t \ge 0$.
+/// Numeric discount factors use relative tenors. The market reference date
+/// remains the origin for actual dates. Dated forwards use the supplied
+/// day counter for model times and accrual, and return NaN before the horizon.
 #[derive(Clone, Copy, Debug)]
 pub struct CamImpliedYieldCurve<'a, T: Real, C: YieldTermStructure<T>> {
     ir: &'a IrLgm1fParametrization<T>,
@@ -361,14 +182,9 @@ impl<'a, T: Real, C: YieldTermStructure<T>> CamImpliedYieldCurve<'a, T, C> {
                 "P(0, t) > 0",
             )?;
             let p0_m = cpos(self.initial_curve.discount_factor(maturity), "P(0, T) > 0")?;
-            if maturity == self.horizon {
-                return Ok(T::one());
-            }
-            let (ht, hm) = (self.ir.h(self.horizon), self.ir.h(maturity));
-            let dh = hm - ht;
-            let h2 = dh * (hm + ht);
             cpos(
-                (p0_m / p0_t) * (-dh * self.state_z - h2 * self.ir.zeta(self.horizon) * 0.5).exp(),
+                self.ir
+                    .bond_from_discounts(self.horizon, maturity, self.state_z, p0_t, p0_m),
                 "conditional discount factor > 0",
             )
         })
@@ -388,7 +204,10 @@ impl<'a, T: Real, C: YieldTermStructure<T>> CamImpliedYieldCurve<'a, T, C> {
                 "f(0, T)",
             )?;
             let hp = self.ir.h_prime(maturity);
-            Ok(f0 + hp * self.state_z + self.ir.h(maturity) * hp * self.ir.zeta(self.horizon))
+            cfin(
+                f0 + hp * self.state_z + self.ir.h(maturity) * hp * self.ir.zeta(self.horizon),
+                "conditional instantaneous forward",
+            )
         })
     }
 
@@ -402,15 +221,30 @@ impl<'a, T: Real, C: YieldTermStructure<T>> CamImpliedYieldCurve<'a, T, C> {
                 tau.is_finite() && tau > 0.0,
                 CrossAssetError::NonFiniteInput("Ibor accrual must be > 0"),
             )?;
-            let p1 = cpos(self.initial_curve.discount_factor(t1), "P(0, T1) > 0")?;
-            let p2 = cpos(self.initial_curve.discount_factor(t2), "P(0, T2) > 0")?;
-            let (h1, h2) = (self.ir.h(t1), self.ir.h(t2));
-            let dh = h2 - h1;
-            let log_r = (p1 / p2).ln()
-                + dh * self.state_z
-                + dh * (h2 + h1) * self.ir.zeta(self.horizon) * 0.5;
-            Ok(log_r.exp_m1() / tau)
+            let log_r = self.ir.conditional_log_growth(
+                self.initial_curve,
+                self.horizon,
+                self.state_z,
+                t1,
+                t2,
+            )?;
+            cfin(log_r.exp_m1() / tau, "conditional Ibor rate")
         })
+    }
+
+    fn floating_leg(&self, t1: f64, t2: f64, p1: T, p2: T) -> CamResult<T> {
+        let gap = p1 - p2;
+        if gap.val().abs() > 1e-8 * p2.val() {
+            return Ok(gap);
+        }
+        let growth = self.ir.conditional_log_growth(
+            self.initial_curve,
+            self.horizon,
+            self.state_z,
+            t1,
+            t2,
+        )?;
+        cfin(p2 * growth.exp_m1(), "conditional floating leg")
     }
 
     /// Conditional par swap rate, annuity, and floating leg PV at `(t, z(t))`.
@@ -430,7 +264,12 @@ impl<'a, T: Real, C: YieldTermStructure<T>> CamImpliedYieldCurve<'a, T, C> {
                 p_end = df;
             }
             cpos(annuity, "conditional swap annuity > 0")?;
-            let flt = p_start - p_end;
+            let flt = self.floating_leg(
+                swap_start,
+                payment_times[payment_times.len() - 1],
+                p_start,
+                p_end,
+            )?;
             Ok(CamImpliedSwapQuote {
                 par_rate: flt / annuity,
                 annuity,
@@ -461,8 +300,46 @@ impl<T: Real, C: YieldTermStructure<T>> YieldTermStructure<T> for CamImpliedYiel
             self.ir
                 .short_rate(self.initial_curve, self.horizon, self.state_z)
         } else {
-            -self.discount_factor(tau).ln() / tau
+            let maturity = self.horizon + tau;
+            if maturity == self.horizon {
+                return self
+                    .ir
+                    .short_rate(self.initial_curve, self.horizon, self.state_z);
+            }
+            self.ir
+                .conditional_log_growth(
+                    self.initial_curve,
+                    self.horizon,
+                    self.state_z,
+                    self.horizon,
+                    maturity,
+                )
+                .unwrap_or_else(|_| T::from_f64(f64::NAN))
+                / (maturity - self.horizon)
         }
+    }
+    fn forward_rate(&self, d1: Date, d2: Date, dc: DayCounter) -> T {
+        let time = |date| ql_curves::curve_time(&dc, self.reference_date(), date);
+        let (t1, t2) = (time(d1), time(d2));
+        if !(t1.is_finite() && t2.is_finite() && t1 >= self.horizon && t2 >= self.horizon) {
+            return T::from_f64(f64::NAN);
+        }
+        let tau = dc.year_fraction(d1, d2, None, None);
+        let result = if d1 == d2 || tau.abs() < 1e-14 {
+            self.conditional_instantaneous_forward(t1)
+        } else {
+            TapeScope::rollback_on_err(|| {
+                let growth = self.ir.conditional_log_growth(
+                    self.initial_curve,
+                    self.horizon,
+                    self.state_z,
+                    t1,
+                    t2,
+                )?;
+                cfin(growth.exp_m1() / tau, "dated conditional forward")
+            })
+        };
+        result.unwrap_or_else(|_| T::from_f64(f64::NAN))
     }
     fn instantaneous_forward(&self, tau: f64) -> T {
         let big_t = self.horizon + tau.max(0.0);
@@ -588,7 +465,7 @@ impl<'a, T: Real, C: YieldTermStructure<T>> CamImpliedSwaptionVol<'a, T, C> {
                 accruals,
                 k,
                 is_payer,
-                ir_sqrt_delta_zeta(ir, self.horizon, expiry),
+                ir.sqrt_zeta_increment(self.horizon, expiry),
             )
         })
     }
@@ -612,7 +489,6 @@ impl<'a, T: Real, C: YieldTermStructure<T>> CamImpliedSwaptionVol<'a, T, C> {
         terms: &[(T, T)],
         last_accrual: f64,
         k_val: f64,
-        min_edge: Option<f64>,
     ) -> CamResult<T> {
         let sign = diff.val().signum();
         if sign < 0.0 && 1.0 + k_val * last_accrual <= 0.0 {
@@ -624,10 +500,8 @@ impl<'a, T: Real, C: YieldTermStructure<T>> CamImpliedSwaptionVol<'a, T, C> {
         let dh_min = terms[0].1.val();
         let dh_max = terms[terms.len() - 1].1.val();
         let f_primal = |x: f64| Self::eval_zero_var_primal(p0.val(), diff.val(), terms, dh_max, x);
-        let (mut prev, mut edge) = match min_edge {
-            Some(x0) => (x0, (x0 * 2.0).max(0.1 / dh_max.max(1e-6))),
-            None => (0.0, (0.1 / dh_max.max(1e-6)).clamp(1e-6, 1.0)),
-        };
+        let mut prev = 0.;
+        let mut edge = (0.1 / dh_max.max(1e-6)).clamp(1e-6, 1.);
         let bound = (700.0 / dh_min.max(1e-9)).max(edge * 4.0).max(1e6);
         while f_primal(edge * sign) * sign > 0.0 && edge < bound {
             prev = edge;
@@ -650,14 +524,9 @@ impl<'a, T: Real, C: YieldTermStructure<T>> CamImpliedSwaptionVol<'a, T, C> {
         })?;
 
         let sc = (-dh_max * root).max(0.0);
-        let x0_t = T::from_f64(root);
-        let mut slope = T::zero();
-        let mut curvature = 0.0_f64;
-        for &(wm, dhm) in terms {
-            let term = wm * (-dhm * x0_t - sc).exp();
-            slope -= term * dhm;
-            curvature += term.val() * dhm.val() * dhm.val();
-        }
+        let slope = terms.iter().fold(0., |s, &(w, h)| {
+            s - w.val() * (-h.val() * root - sc).exp() * h.val()
+        });
         let residual = |x: T| {
             if dh_max * root.abs() < 0.25 {
                 terms
@@ -670,7 +539,7 @@ impl<'a, T: Real, C: YieldTermStructure<T>> CamImpliedSwaptionVol<'a, T, C> {
                 })
             }
         };
-        try_ift_lift_1d(root, residual, slope, curvature).map_err(|_| {
+        try_ift_lift_1d_iterated(root, slope, residual).map_err(|_| {
             CrossAssetError::CalibrationFailed {
                 step: 0,
                 reason: "zero-variance Jamshidian IFT lift failed",
@@ -755,7 +624,7 @@ impl<'a, T: Real, C: YieldTermStructure<T>> CamImpliedSwaptionVol<'a, T, C> {
             let ir = &self.model.ir[self.ccy_idx];
             let yts =
                 CamImpliedYieldCurve::try_new(ir, self.initial_curve, self.horizon, self.state_z)?;
-            let (p0, h0) = (yts.discount_bond(swap_start)?, ir.h(swap_start));
+            let p0 = yts.discount_bond(swap_start)?;
             let n = payment_times.len();
             let mut legs = Vec::with_capacity(n);
             let (mut annuity, mut p_end) = (T::zero(), T::zero());
@@ -763,10 +632,10 @@ impl<'a, T: Real, C: YieldTermStructure<T>> CamImpliedSwaptionVol<'a, T, C> {
                 let pm = yts.discount_bond(tp)?;
                 annuity += pm * tau;
                 p_end = pm;
-                legs.push((pm, tau, ir.h(tp) - h0));
+                legs.push((pm, tau, ir.h_increment(swap_start, tp)));
             }
             cpos(annuity, "conditional swap annuity > 0")?;
-            let fwd = (p0 - p_end) / annuity;
+            let fwd = yts.floating_leg(swap_start, payment_times[n - 1], p0, p_end)? / annuity;
             let k = match strike {
                 Some(kv) => cfin(kv, "swaption strike")?,
                 None => fwd,
@@ -788,127 +657,129 @@ impl<'a, T: Real, C: YieldTermStructure<T>> CamImpliedSwaptionVol<'a, T, C> {
             }
 
             let dt = expiry - self.horizon;
-            let sqrt_dz = ir_sqrt_delta_zeta(ir, self.horizon, expiry);
+            let sqrt_dz = ir.sqrt_zeta_increment(self.horizon, expiry);
+            if dt > 0. && sqrt_dz.val() > 0. {
+                let is_payer = k.val() >= fwd.val();
+                let cond = CondAbsCurve {
+                    ir,
+                    curve: self.initial_curve,
+                    t: self.horizon,
+                    z: self.state_z,
+                };
+                let dt_t = T::from_f64(dt);
+                // Losing the low bits of a subnormal premium corrupts IV
+                // derivatives. Reprice the homogeneous payoff in larger units.
+                for scale in [1., 2_f64.powi(256)] {
+                    let priced: Result<T, Option<HwBondOptionError>> =
+                        TapeScope::rollback_on_err(|| {
+                            let leg = FixedSwaptionLeg::sample(
+                                &cond,
+                                swap_start,
+                                payment_times,
+                                accruals,
+                            )
+                            .map_err(Some)?;
+                            let mut b = leg
+                                .basket(k, is_payer, |a, b| ir.h_increment(a, b) * sqrt_dz)
+                                .map_err(Some)?;
+                            if scale != 1. {
+                                for t in &mut b.terms {
+                                    t.pv = t.pv * scale;
+                                }
+                            }
+                            let pv = ql_vol::gaussian_exposure::positive_basket_option(
+                                b.terms,
+                                b.strike * scale,
+                                b.diff * scale,
+                                b.is_call,
+                            )
+                            .map_err(Some)?;
+                            let amount = pv / annuity;
+                            if pv.val().abs() < f64::MIN_POSITIVE
+                                || amount.val().abs() < f64::MIN_POSITIVE
+                            {
+                                return Err(None);
+                            }
+                            Ok(amount)
+                        });
+                    let amount = match priced {
+                        Ok(p) => p,
+                        Err(None) => continue,
+                        Err(Some(err)) => return Err(err.into()),
+                    };
+                    return match shift_opt {
+                        None => implied_normal_vol(fwd * scale, k * scale, dt_t, amount, is_payer)
+                            .map(|v| v / scale)
+                            .map_err(|_| CrossAssetError::CalibrationFailed {
+                                step: 0,
+                                reason: "swaption normal vol inversion failed",
+                            }),
+                        Some(s) => implied_black_with_difference(
+                            (fwd + s) * scale,
+                            (k + s) * scale,
+                            (fwd - k) * scale,
+                            dt_t,
+                            amount,
+                            is_payer,
+                        )
+                        .map_err(|_| CrossAssetError::CalibrationFailed {
+                            step: 0,
+                            reason: "swaption shifted-lognormal vol inversion failed",
+                        }),
+                    };
+                }
+            }
+
+            // Only zero time, zero variance or true underflow needs the
+            // instantaneous limit.
             let alpha_bar = if dt <= 0.0 {
                 ir.alpha(self.horizon)
             } else {
-                let a2 = ir_avg_alpha_sq(ir, self.horizon, expiry);
-                if a2.val() > 0.0 {
-                    a2.sqrt()
-                } else {
-                    sqrt_dz / dt.sqrt()
-                }
+                sqrt_dz / dt.sqrt()
             };
 
+            if alpha_bar.val() == 0. && !alpha_bar.has_nonzero_derivative_lanes() {
+                return Ok(T::zero());
+            }
             let is_atm =
-                strike.is_none() || (k.val() - fwd.val()).abs() <= 1e-12 * fwd.val().abs().max(1.0);
+                strike.is_none() || (k.val() - fwd.val()).abs() <= 1e-12 * fwd.val().abs().max(1.);
             if is_atm {
-                if dt <= 1e-9 || sqrt_dz.val() <= 0.0 {
-                    if alpha_bar.val() == 0.0 && !alpha_bar.has_nonzero_derivative_lanes() {
-                        return Ok(T::zero());
-                    }
-                    let (mut a1, mut a2_dh) = (T::zero(), T::zero());
-                    for &(pm, tau, dhm) in &legs {
-                        let pt_dh = pm * tau * dhm;
-                        a1 += pt_dh;
-                        a2_dh += pt_dh * dhm;
-                    }
-                    let (pn, _, dhn) = legs[n - 1];
-                    let ds_dz = (pn * dhn + fwd * a1) / annuity;
-                    let dist_over_x = if strike.is_none() {
-                        ds_dz
-                    } else {
-                        let d2s_dz2 = (ds_dz * a1 * 2.0 - fwd * a2_dh - pn * dhn * dhn) / annuity;
-                        ds_dz + (d2s_dz2 / (ds_dz * 2.0)) * (k - fwd)
-                    };
-                    let sig_n = dist_over_x * alpha_bar;
-                    return Ok(match shift_opt {
-                        None => sig_n,
-                        Some(s) => sig_n / ((fwd + s + k + s) * 0.5),
-                    });
+                let (mut a1, mut a2_dh) = (T::zero(), T::zero());
+                for &(pm, tau, dhm) in &legs {
+                    let pt_dh = pm * tau * dhm;
+                    a1 += pt_dh;
+                    a2_dh += pt_dh * dhm;
                 }
-            } else {
-                let mut terms = Vec::with_capacity(n);
-                for (idx, &(pm, tau, dhm)) in legs.iter().enumerate() {
-                    let ci = if idx + 1 == n {
-                        k * tau + T::one()
-                    } else {
-                        k * tau
-                    };
-                    terms.push((ci * pm, dhm));
-                }
-                let diff = (k - fwd) * annuity;
-                let sign = diff.val().signum();
-                let dh_max = terms[n - 1].1.val();
-                let deep_tail = dt > 1e-9
-                    && sqrt_dz.val() > 0.0
-                    && Self::eval_zero_var_primal(
-                        p0.val(),
-                        diff.val(),
-                        &terms,
-                        dh_max,
-                        sign * 8.0 * sqrt_dz.val(),
-                    ) * sign
-                        > 0.0;
-                if dt <= 1e-9 || sqrt_dz.val() <= 0.0 || deep_tail {
-                    if alpha_bar.val() == 0.0 && !alpha_bar.has_nonzero_derivative_lanes() {
-                        return Ok(T::zero());
-                    }
-                    let min_edge = if deep_tail {
-                        Some(8.0 * sqrt_dz.val())
-                    } else {
-                        None
-                    };
-                    let x_star = Self::zero_var_jamshidian_root(
-                        p0,
-                        diff,
-                        &terms,
-                        accruals[n - 1],
-                        k.val(),
-                        min_edge,
-                    )?;
-                    return Ok(match shift_opt {
-                        None => ((k - fwd) / x_star) * alpha_bar,
-                        Some(s) => (((k - fwd) / (fwd + s)).ln_1p() / x_star) * alpha_bar,
-                    });
-                }
+                let (pn, _, dhn) = legs[n - 1];
+                let ds_dz = (pn * dhn + fwd * a1) / annuity;
+                let dist_over_x = if strike.is_none() {
+                    ds_dz
+                } else {
+                    let d2s_dz2 = (ds_dz * a1 * 2.0 - fwd * a2_dh - pn * dhn * dhn) / annuity;
+                    ds_dz + (d2s_dz2 / (ds_dz * 2.0)) * (k - fwd)
+                };
+                let sig_n = dist_over_x * alpha_bar;
+                return Ok(match shift_opt {
+                    None => sig_n,
+                    Some(s) => sig_n / ((fwd + s + k + s) * 0.5),
+                });
             }
-
-            let is_payer = k.val() >= fwd.val();
-            let cond = CondAbsCurve {
-                ir,
-                curve: self.initial_curve,
-                t: self.horizon,
-                z: self.state_z,
-            };
-            let pv = price_swaption_with_sqrt_zeta(
-                ir,
-                &cond,
-                swap_start,
-                payment_times,
-                accruals,
-                k,
-                is_payer,
-                sqrt_dz,
-            )?;
-            let undisc = pv / annuity;
-            let dt_t = T::from_f64(dt);
-            match shift_opt {
-                None => implied_normal_vol(fwd, k, dt_t, undisc, is_payer).map_err(|_| {
-                    CrossAssetError::CalibrationFailed {
-                        step: 0,
-                        reason: "swaption normal vol inversion failed",
-                    }
-                }),
-                Some(s) => {
-                    implied_black_vol(fwd + s, k + s, dt_t, undisc, is_payer).map_err(|_| {
-                        CrossAssetError::CalibrationFailed {
-                            step: 0,
-                            reason: "swaption shifted-lognormal vol inversion failed",
-                        }
-                    })
-                }
+            let mut terms = Vec::with_capacity(n);
+            for (idx, &(pm, tau, dhm)) in legs.iter().enumerate() {
+                let ci = if idx + 1 == n {
+                    k * tau + T::one()
+                } else {
+                    k * tau
+                };
+                terms.push((ci * pm, dhm));
             }
+            let diff = (k - fwd) * annuity;
+            let x_star =
+                Self::zero_var_jamshidian_root(p0, diff, &terms, accruals[n - 1], k.val())?;
+            Ok(match shift_opt {
+                None => ((k - fwd) / x_star) * alpha_bar,
+                Some(s) => (((k - fwd) / (fwd + s)).ln_1p() / x_star) * alpha_bar,
+            })
         })
     }
 }
@@ -957,6 +828,12 @@ impl<'a, T: Real> CamImpliedFxVol<'a, T> {
         self.model.fx[self.fx_idx].sigma(self.horizon)
     }
 
+    fn standalone(&self, maturity: f64) -> bool {
+        maturity == self.horizon
+            || (self.model.ir[0].is_passive_zero_on(self.horizon, maturity)
+                && self.model.ir[self.fx_idx + 1].is_passive_zero_on(self.horizon, maturity))
+    }
+
     /// Time-averaged coupled FX forward variance $V_{\mathrm{FX}}(t, T)/(T - t)$, smooth at $T = t$.
     pub fn average_variance(&self, maturity: f64) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
@@ -972,33 +849,40 @@ impl<'a, T: Real> CamImpliedFxVol<'a, T> {
                 &self.model.ir[ccy],
                 &self.model.fx[self.fx_idx],
             );
-            if maturity == self.horizon {
-                let s = fx.sigma(self.horizon);
-                return checked_variance(s * s);
+            if self.standalone(maturity) {
+                return checked_variance(avg_piecewise_vol_sq(
+                    fx.knot_times(),
+                    fx.vols(),
+                    self.horizon,
+                    maturity,
+                ));
             }
             let (f0, fi, fx_f) = (
                 self.model.ir_factor_idx(0),
                 self.model.ir_factor_idx(ccy),
                 self.model.fx_factor_idx(self.fx_idx),
             );
-            let (r0i, r0x, rix) = (
-                self.model.corr[f0][fi],
-                self.model.corr[f0][fx_f],
-                self.model.corr[fi][fx_f],
-            );
-            let knots = merge_sorted_knots(
-                &merge_sorted_knots(ir0.knot_times(), iri.knot_times()),
-                fx.knot_times(),
-            );
-            let rate = ir_rate_scale(ir0).max(ir_rate_scale(iri));
-            let (h0_t, hi_t) = (ir0.h(maturity), iri.h(maturity));
+            let engine = super::AnalyticCcLgmFxOptionEngine {
+                ir_dom: ir0,
+                ir_for: iri,
+                fx,
+                rho_dom_for: self.model.corr[f0][fi],
+                rho_dom_fx: self.model.corr[f0][fx_f],
+                rho_for_fx: self.model.corr[fi][fx_f],
+            };
+            if let Some(var) = super::hw_fx_variance(&engine, self.horizon, maturity) {
+                return checked_variance(var / (maturity - self.horizon));
+            }
+            let knots = super::calibration::collect_cc_lgm_fx_knots(ir0, iri, fx.knot_times());
+            let rate = super::calibration::max_pair_rate_scale(ir0, iri);
             let avg_fx = avg_piecewise_vol_sq(fx.knot_times(), fx.vols(), self.horizon, maturity);
-            let avg_ir = integrate_avg_1d(self.horizon, maturity, &knots, rate, |u| {
-                let g0 = (h0_t - ir0.h(u)) * ir0.alpha(u);
-                let gi = (hi_t - iri.h(u)) * iri.alpha(u);
-                let sx = fx.sigma(u);
-                g0 * g0 + gi * gi - r0i * g0 * gi * 2.0 + sx * (r0x * g0 - rix * gi) * 2.0
-            });
+            let avg_ir = integrate_avg_clamped_1d(
+                self.horizon,
+                maturity,
+                &knots,
+                rate,
+                engine.ir_adjustment(maturity),
+            );
             let tot = avg_fx + avg_ir;
             checked_variance(tot)
         })
@@ -1012,37 +896,32 @@ impl<'a, T: Real> CamImpliedFxVol<'a, T> {
                 false,
                 "FX variance requires 0 <= t <= T",
             )?;
-            let dt = maturity - self.horizon;
-            if dt <= 0.0 {
-                Ok(T::zero())
-            } else {
-                checked_variance(self.average_variance(maturity)? * dt)
+            if self.standalone(maturity) {
+                return checked_variance(
+                    self.model.fx[self.fx_idx].variance_between(self.horizon, maturity),
+                );
             }
+            checked_variance(self.average_variance(maturity)? * (maturity - self.horizon))
         })
     }
 
-    /// Conditional Black FX implied volatility with smooth $T \to t^+$ limit $\sigma_{x,j}(t)$.
+    /// Conditional Black FX implied volatility with the instantaneous limit at the horizon.
     pub fn implied_vol(&self, maturity: f64) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
             cwin(self.horizon, maturity, false, "FX vol requires 0 <= t <= T")?;
-            let (ccy, fx) = (self.fx_idx + 1, &self.model.fx[self.fx_idx]);
-            if maturity == self.horizon {
-                return Ok(fx.sigma(self.horizon));
+            if self.standalone(maturity) {
+                let fx = &self.model.fx[self.fx_idx];
+                return cfin(
+                    piecewise_rms(fx.knot_times(), fx.vols(), self.horizon, maturity),
+                    "FX implied volatility",
+                );
             }
             let avg = self.average_variance(maturity)?;
-            if avg.val() > 0.0 {
-                return Ok(avg.sqrt());
-            }
-            let kt = fx.knot_times();
-            let same =
-                kt.partition_point(|&k| k <= self.horizon) == kt.partition_point(|&k| k < maturity);
-            if same
-                && ir_zero_in_window(&self.model.ir[0], self.horizon, maturity)
-                && ir_zero_in_window(&self.model.ir[ccy], self.horizon, maturity)
-            {
-                return Ok(fx.sigma(self.horizon));
-            }
-            Ok(T::zero())
+            Ok(if avg.val() > 0. {
+                avg.sqrt()
+            } else {
+                T::zero()
+            })
         })
     }
 
@@ -1056,18 +935,16 @@ impl<'a, T: Real> CamImpliedFxVol<'a, T> {
         log_fx_spot: T,
     ) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
-            cfin(log_fx_spot, "FX log-spot state")?;
-            let pd =
-                CamImpliedYieldCurve::try_new(&self.model.ir[0], dom_curve, self.horizon, z_dom)?
-                    .discount_bond(maturity)?;
-            let pf = CamImpliedYieldCurve::try_new(
-                &self.model.ir[self.fx_idx + 1],
-                for_curve,
+            Ok(super::conditional_fx_forward(
+                (&self.model.ir[0], dom_curve, z_dom),
+                (&self.model.ir[self.fx_idx + 1], for_curve, z_for),
                 self.horizon,
-                z_for,
+                maturity,
+                self.model.fx[self.fx_idx].spot0(),
+                log_fx_spot,
             )?
-            .discount_bond(maturity)?;
-            cpos(log_fx_spot.exp() * pf / pd, "conditional FX forward > 0")
+            .0
+            .level)
         })
     }
 }
@@ -1116,6 +993,12 @@ impl<'a, T: Real> CamImpliedEqVol<'a, T> {
         self.model.eq[self.eq_idx].sigma(self.horizon)
     }
 
+    fn standalone(&self, maturity: f64) -> bool {
+        maturity == self.horizon
+            || self.model.ir[self.model.eq[self.eq_idx].currency_idx()]
+                .is_passive_zero_on(self.horizon, maturity)
+    }
+
     /// Time-averaged coupled equity forward variance $V_{S,k}(t, T)/(T - t)$, smooth at $T = t$.
     pub fn average_variance(&self, maturity: f64) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
@@ -1127,19 +1010,34 @@ impl<'a, T: Real> CamImpliedEqVol<'a, T> {
             )?;
             let eq = &self.model.eq[self.eq_idx];
             let (ccy, ir) = (eq.currency_idx(), &self.model.ir[eq.currency_idx()]);
-            if maturity == self.horizon {
-                let s = eq.sigma(self.horizon);
-                return checked_variance(s * s);
+            if self.standalone(maturity) {
+                return checked_variance(avg_piecewise_vol_sq(
+                    eq.knot_times(),
+                    eq.vols(),
+                    self.horizon,
+                    maturity,
+                ));
             }
             let rho = self.model.corr[self.model.ir_factor_idx(ccy)]
                 [self.model.eq_factor_idx(self.eq_idx)];
+            if let Some(var) = super::hw_asset_variance(
+                ir,
+                rho,
+                self.horizon,
+                maturity,
+                eq.knot_times(),
+                eq.sigma(self.horizon),
+            ) {
+                return checked_variance(var / (maturity - self.horizon));
+            }
             let knots = merge_sorted_knots(ir.knot_times(), eq.knot_times());
-            let hi_t = ir.h(maturity);
+            let loading = ir.bond_loading(maturity);
             let avg_eq = avg_piecewise_vol_sq(eq.knot_times(), eq.vols(), self.horizon, maturity);
-            let avg_ir = integrate_avg_1d(self.horizon, maturity, &knots, ir_rate_scale(ir), |u| {
-                let gi = (hi_t - ir.h(u)) * ir.alpha(u);
-                gi * gi + rho * gi * eq.sigma(u) * 2.0
-            });
+            let avg_ir =
+                integrate_avg_clamped_1d(self.horizon, maturity, &knots, ir_rate_scale(ir), |u| {
+                    let gi = loading(u);
+                    gi * gi + rho * gi * eq.sigma(u.time) * 2.0
+                });
             let tot = avg_eq + avg_ir;
             checked_variance(tot)
         })
@@ -1153,40 +1051,37 @@ impl<'a, T: Real> CamImpliedEqVol<'a, T> {
                 false,
                 "EQ variance requires 0 <= t <= T",
             )?;
-            let dt = maturity - self.horizon;
-            if dt <= 0.0 {
-                Ok(T::zero())
-            } else {
-                checked_variance(self.average_variance(maturity)? * dt)
+            if self.standalone(maturity) {
+                let eq = &self.model.eq[self.eq_idx];
+                return checked_variance(piecewise_variance(
+                    eq.knot_times(),
+                    eq.vols(),
+                    self.horizon,
+                    maturity,
+                ));
             }
+            checked_variance(self.average_variance(maturity)? * (maturity - self.horizon))
         })
     }
 
-    /// Conditional Black equity implied volatility with smooth $T \to t^+$ limit $\sigma_{S,k}(t)$.
+    /// Conditional Black equity implied volatility with the instantaneous limit at the horizon.
     pub fn implied_vol(&self, maturity: f64) -> CamResult<T> {
-        TapeScope::rollback_on_err(|| Ok(self.vol_and_average(maturity)?.0))
-    }
-
-    fn vol_and_average(&self, maturity: f64) -> CamResult<(T, T)> {
-        let eq = &self.model.eq[self.eq_idx];
-        let avg = self.average_variance(maturity)?;
-        if maturity == self.horizon {
-            return Ok((eq.sigma(self.horizon), avg));
-        }
-        if avg.val() > 0.0 {
-            return Ok((avg.sqrt(), avg));
-        }
-        let kt = eq.knot_times();
-        let same =
-            kt.partition_point(|&k| k <= self.horizon) == kt.partition_point(|&k| k < maturity);
-        let vol = if same
-            && ir_zero_in_window(&self.model.ir[eq.currency_idx()], self.horizon, maturity)
-        {
-            eq.sigma(self.horizon)
-        } else {
-            T::zero()
-        };
-        Ok((vol, avg))
+        TapeScope::rollback_on_err(|| {
+            cwin(self.horizon, maturity, false, "EQ vol requires 0 <= t <= T")?;
+            if self.standalone(maturity) {
+                let eq = &self.model.eq[self.eq_idx];
+                return cfin(
+                    piecewise_rms(eq.knot_times(), eq.vols(), self.horizon, maturity),
+                    "equity implied volatility",
+                );
+            }
+            let avg = self.average_variance(maturity)?;
+            Ok(if avg.val() > 0. {
+                avg.sqrt()
+            } else {
+                T::zero()
+            })
+        })
     }
 
     pub fn conditional_forward(
@@ -1197,21 +1092,28 @@ impl<'a, T: Real> CamImpliedEqVol<'a, T> {
         log_eq_spot: T,
     ) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
-            cfin(log_eq_spot, "equity log-spot state")?;
             let eq = &self.model.eq[self.eq_idx];
-            let p_i = CamImpliedYieldCurve::try_new(
-                &self.model.ir[eq.currency_idx()],
+            cwin(
+                self.horizon,
+                maturity,
+                false,
+                "conditional equity requires 0 <= t <= T",
+            )?;
+            cfin(z_eq_ccy, "equity currency IR state")?;
+            let spot = super::conditional_spot(eq.spot0().val(), log_eq_spot)?;
+            let growth = self.model.ir[eq.currency_idx()].conditional_log_growth(
                 eq_ccy_curve,
                 self.horizon,
                 z_eq_ccy,
+                self.horizon,
+                maturity,
+            )?;
+            cpos((-growth).exp(), "conditional equity discount > 0")?;
+            Ok(super::CamForward::new(
+                spot,
+                growth - eq.dividend_curve().log_growth(self.horizon, maturity)?,
             )?
-            .discount_bond(maturity)?;
-            let qt = cpos(eq.dividend_discount(self.horizon), "Q(0, t) > 0")?;
-            let qm = cpos(eq.dividend_discount(maturity), "Q(0, T) > 0")?;
-            cpos(
-                log_eq_spot.exp() * (qm / qt) / p_i,
-                "conditional equity forward > 0",
-            )
+            .level)
         })
     }
 }
@@ -1566,17 +1468,6 @@ impl<T: Real> AnalyticCrossAssetLgmEqEngine<T> {
         self.settlement_ccy_idx
     }
 
-    #[inline]
-    fn sparse_inner(&self, a: &[(usize, T)], b: &[(usize, T)]) -> T {
-        let mut acc = T::zero();
-        for &(fa, va) in a {
-            for &(fb, vb) in b {
-                acc += va * self.model.corr[fa][fb] * vb;
-            }
-        }
-        acc
-    }
-
     fn push_fx_spot_loadings(&self, u: f64, out: &mut [(usize, T); 4], len: &mut usize) {
         let (i, d) = (self.equity_ccy_idx(), self.settlement_ccy_idx);
         if i != d {
@@ -1597,7 +1488,7 @@ impl<T: Real> AnalyticCrossAssetLgmEqEngine<T> {
         }
     }
 
-    fn fx_forward_loadings(&self, u: f64, h_i_t: T, h_d_t: T) -> (usize, [(usize, T); 4]) {
+    fn fx_forward_loadings(&self, u: f64, g_i: T, g_d: T) -> (usize, [(usize, T); 4]) {
         let (i, d) = (self.equity_ccy_idx(), self.settlement_ccy_idx);
         let mut out = [(0usize, T::zero()); 4];
         if i == d {
@@ -1605,14 +1496,12 @@ impl<T: Real> AnalyticCrossAssetLgmEqEngine<T> {
         }
         let mut len = 0;
         self.push_fx_spot_loadings(u, &mut out, &mut len);
-        let g_d = (h_d_t - self.model.ir[d].h(u)) * self.model.ir[d].alpha(u);
-        let g_i = (h_i_t - self.model.ir[i].h(u)) * self.model.ir[i].alpha(u);
         out[len] = (self.model.ir_factor_idx(d), g_d);
         out[len + 1] = (self.model.ir_factor_idx(i), -g_i);
         (len + 2, out)
     }
 
-    fn composite_forward_loadings(&self, u: f64, h_d_t: T) -> (usize, [(usize, T); 4]) {
+    fn composite_forward_loadings(&self, u: f64, g_d: T) -> (usize, [(usize, T); 4]) {
         let d = self.settlement_ccy_idx;
         let mut out = [(0usize, T::zero()); 4];
         out[0] = (
@@ -1621,7 +1510,6 @@ impl<T: Real> AnalyticCrossAssetLgmEqEngine<T> {
         );
         let mut len = 1;
         self.push_fx_spot_loadings(u, &mut out, &mut len);
-        let g_d = (h_d_t - self.model.ir[d].h(u)) * self.model.ir[d].alpha(u);
         out[len] = (self.model.ir_factor_idx(d), g_d);
         (len + 1, out)
     }
@@ -1654,16 +1542,16 @@ impl<T: Real> AnalyticCrossAssetLgmEqEngine<T> {
             if self.equity_ccy_idx() == self.settlement_ccy_idx {
                 return self.average_equity_variance(t0, expiry);
             }
-            let h_d_t = self.model.ir[self.settlement_ccy_idx].h(expiry);
+            let loading = self.model.ir[self.settlement_ccy_idx].bond_loading(expiry);
             let v = if expiry == t0 {
-                let (len, load) = self.composite_forward_loadings(t0, h_d_t);
-                self.sparse_inner(&load[..len], &load[..len])
+                let (len, load) = self.composite_forward_loadings(t0, T::zero());
+                super::sparse_inner(&self.model.corr, &load[..len], &load[..len])
             } else {
                 let knots = self.model.collect_all_knots();
                 let rate = self.model.max_rate_scale();
-                integrate_avg_1d(t0, expiry, &knots, rate, |u| {
-                    let (len, load) = self.composite_forward_loadings(u, h_d_t);
-                    self.sparse_inner(&load[..len], &load[..len])
+                integrate_avg_clamped_1d(t0, expiry, &knots, rate, |u| {
+                    let (len, load) = self.composite_forward_loadings(u.time, loading(u));
+                    super::sparse_inner(&self.model.corr, &load[..len], &load[..len])
                 })
             };
             checked_variance(v)
@@ -1678,6 +1566,9 @@ impl<T: Real> AnalyticCrossAssetLgmEqEngine<T> {
                 false,
                 "composite variance requires 0 <= t0 <= T",
             )?;
+            if self.equity_ccy_idx() == self.settlement_ccy_idx {
+                return self.forward_equity_variance(t0, expiry);
+            }
             let dt = expiry - t0;
             if dt <= 0.0 {
                 Ok(T::zero())
@@ -1696,19 +1587,20 @@ impl<T: Real> AnalyticCrossAssetLgmEqEngine<T> {
                 return Ok(T::zero());
             }
             let (eq, ir_i) = (&self.model.eq[self.eq_idx], &self.model.ir[i]);
-            let (h_i_t, h_d_t) = (ir_i.h(expiry), self.model.ir[d].h(expiry));
+            let (gi, gd) = (
+                ir_i.bond_loading(expiry),
+                self.model.ir[d].bond_loading(expiry),
+            );
             let knots = self.model.collect_all_knots();
             let rate = self.model.max_rate_scale();
-            let avg = integrate_avg_1d(t0, expiry, &knots, rate, |u| {
+            let avg = integrate_avg_clamped_1d(t0, expiry, &knots, rate, |u| {
+                let g_i = gi(u);
                 let s_load = [
-                    (self.model.eq_factor_idx(self.eq_idx), eq.sigma(u)),
-                    (
-                        self.model.ir_factor_idx(i),
-                        (h_i_t - ir_i.h(u)) * ir_i.alpha(u),
-                    ),
+                    (self.model.eq_factor_idx(self.eq_idx), eq.sigma(u.time)),
+                    (self.model.ir_factor_idx(i), g_i),
                 ];
-                let (x_len, x_load) = self.fx_forward_loadings(u, h_i_t, h_d_t);
-                self.sparse_inner(&s_load, &x_load[..x_len])
+                let (x_len, x_load) = self.fx_forward_loadings(u.time, g_i, gd(u));
+                super::sparse_inner(&self.model.corr, &s_load, &x_load[..x_len])
             });
             Ok(avg * dt)
         })
@@ -1720,31 +1612,23 @@ impl<T: Real> AnalyticCrossAssetLgmEqEngine<T> {
         expiry: f64,
         mode: CrossAssetLgmEqPayoffMode<T>,
     ) -> CamResult<T> {
-        TapeScope::rollback_on_err(|| Ok(self.vol_and_average(t0, expiry, mode)?.0))
-    }
-
-    fn vol_and_average(
-        &self,
-        t0: f64,
-        expiry: f64,
-        mode: CrossAssetLgmEqPayoffMode<T>,
-    ) -> CamResult<(T, T)> {
-        if let CrossAssetLgmEqPayoffMode::Quanto { fx_conversion_rate } = mode {
-            cpos(fx_conversion_rate, "quanto fx_conversion_rate > 0")?;
-        }
-        if matches!(mode, CrossAssetLgmEqPayoffMode::Composite)
-            && self.equity_ccy_idx() != self.settlement_ccy_idx
-        {
-            let avg = self.average_composite_variance(t0, expiry)?;
-            let vol = if avg.val() > 0.0 {
-                avg.sqrt()
+        TapeScope::rollback_on_err(|| {
+            if let CrossAssetLgmEqPayoffMode::Quanto { fx_conversion_rate } = mode {
+                cpos(fx_conversion_rate, "quanto fx_conversion_rate > 0")?;
+            }
+            if matches!(mode, CrossAssetLgmEqPayoffMode::Composite)
+                && self.equity_ccy_idx() != self.settlement_ccy_idx
+            {
+                let avg = self.average_composite_variance(t0, expiry)?;
+                Ok(if avg.val() > 0. {
+                    avg.sqrt()
+                } else {
+                    T::zero()
+                })
             } else {
-                T::zero()
-            };
-            Ok((vol, avg))
-        } else {
-            self.equity_vol(t0).vol_and_average(expiry)
-        }
+                self.equity_vol(t0).implied_vol(expiry)
+            }
+        })
     }
 
     /// Closed-form option value on `[t0, expiry]` from explicit forward and discount factor
@@ -1775,24 +1659,6 @@ impl<T: Real> AnalyticCrossAssetLgmEqEngine<T> {
                 "equity option price",
             )
         })
-    }
-
-    fn fx_spot_i_to_d(&self, state: &[T]) -> CamResult<T> {
-        let (i, d) = (self.equity_ccy_idx(), self.settlement_ccy_idx);
-        if i == d {
-            return Ok(T::one());
-        }
-        let mut log_fx = T::zero();
-        if i > 0 {
-            log_fx += cfin(state[self.model.fx_state_idx(i - 1)], "equity-ccy log FX")?;
-        }
-        if d > 0 {
-            log_fx -= cfin(
-                state[self.model.fx_state_idx(d - 1)],
-                "settlement-ccy log FX",
-            )?;
-        }
-        cpos(log_fx.exp(), "FX spot > 0")
     }
 
     /// Full conditional European option valuation on `[t0, expiry]` given CAM `state` at `t0`.
@@ -1826,60 +1692,46 @@ impl<T: Real> AnalyticCrossAssetLgmEqEngine<T> {
 
             let eq = &self.model.eq[self.eq_idx];
             let (i, d, dt) = (eq.currency_idx(), self.settlement_ccy_idx, expiry - t0);
-            let spot_eq = cpos(
-                state[self.model.eq_state_idx(self.eq_idx)].exp(),
-                "equity spot > 0",
+            let spot_eq = super::conditional_spot(
+                eq.spot0().val(),
+                state[self.model.eq_state_idx(self.eq_idx)],
             )?;
             let z_i = cfin(state[self.model.ir_state_idx(i)], "eq-ccy IR state")?;
             let z_d = cfin(state[self.model.ir_state_idx(d)], "settle-ccy IR state")?;
-            let fx_spot = self.fx_spot_i_to_d(state)?;
+            let fx_spot = super::cross_fx_spot(i, d, |j| {
+                (self.model.fx[j].spot0(), state[self.model.fx_state_idx(j)])
+            })?;
 
-            let cond_df = |ccy: usize, zc: T| -> CamResult<T> {
-                let pt = cpos(curves.ir_discount_factor(ccy, t0), "P(0, t0) > 0")?;
-                let pm = cpos(curves.ir_discount_factor(ccy, expiry), "P(0, T) > 0")?;
-                if dt == 0.0 {
-                    return Ok(T::one());
-                }
-                let ir = &self.model.ir[ccy];
-                let (ht, hm) = (ir.h(t0), ir.h(expiry));
-                let dh = hm - ht;
-                cpos(
-                    (pm / pt) * (-dh * zc - dh * (hm + ht) * ir.zeta(t0) * 0.5).exp(),
-                    "conditional discount factor > 0",
-                )
+            let cond_df = |ccy: usize, zc: T| {
+                super::conditional_bond(&self.model.ir[ccy], curves, ccy, t0, expiry, zc)
             };
 
             let p_i = cond_df(i, z_i)?;
             let p_d = if d == i { p_i } else { cond_df(d, z_d)? };
-            let q_fwd = cpos(eq.dividend_discount(expiry), "Q(0, T) > 0")?
-                / cpos(eq.dividend_discount(t0), "Q(0, t0) > 0")?;
-
-            let (vol, avg) = self.vol_and_average(t0, expiry, mode)?;
-            let (eff_fwd, df, q_adj, scale) = match mode {
-                CrossAssetLgmEqPayoffMode::Native => {
-                    (spot_eq * q_fwd / p_i, p_i, T::one(), fx_spot)
-                }
-                CrossAssetLgmEqPayoffMode::Composite => {
-                    (fx_spot * spot_eq * q_fwd / p_d, p_d, T::one(), T::one())
-                }
-                CrossAssetLgmEqPayoffMode::Quanto { fx_conversion_rate } => {
-                    let q_adj = (-self.quanto_covariance(t0, expiry)?).exp();
-                    (
-                        (spot_eq * q_fwd / p_i) * q_adj,
-                        p_d,
-                        q_adj,
-                        fx_conversion_rate,
-                    )
-                }
+            let q = eq.dividend_curve().log_growth(t0, expiry)?;
+            let vol = self.implied_volatility(t0, expiry, mode)?;
+            let total_variance = if vol.val() > 0. {
+                let width = vol * dt.sqrt();
+                width * width
+            } else if matches!(mode, CrossAssetLgmEqPayoffMode::Composite) {
+                self.composite_variance(t0, expiry)?
+            } else {
+                // A zero volatility can still have a nonzero variance Hessian.
+                self.forward_equity_variance(t0, expiry)?
             };
-
-            cpos(eff_fwd, "effective equity forward > 0")?;
-            let undisc = black76_undiscounted(eff_fwd, strike, vol, T::from_f64(dt), is_call);
+            let quanto_log = if matches!(mode, CrossAssetLgmEqPayoffMode::Quanto { .. }) {
+                -self.quanto_covariance(t0, expiry)?
+            } else {
+                T::zero()
+            };
+            let (fwd, df, q_adj, scale) =
+                super::equity_forward(spot_eq, fx_spot, p_i, p_d, q, quanto_log, mode)?;
+            let price = fwd.black(strike, vol, T::from_f64(dt), scale * df, is_call);
             Ok(CrossAssetLgmEqValuation {
-                price: cfin(scale * df * undisc, "equity option price")?,
-                effective_forward: eff_fwd,
+                price: cfin(price, "equity option price")?,
+                effective_forward: fwd.level,
                 discount_factor: df,
-                total_variance: cfin(avg * dt, "equity total variance")?,
+                total_variance: cfin(total_variance, "equity total variance")?,
                 implied_vol: cfin(vol, "equity implied volatility")?,
                 quanto_adjustment: q_adj,
             })

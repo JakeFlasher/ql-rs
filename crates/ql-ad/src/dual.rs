@@ -14,33 +14,100 @@ pub(crate) fn pdf0(x: f64) -> f64 {
     (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
 }
 
-#[inline(always)]
-pub(crate) fn tanh_with_slope(x: f64) -> (f64, f64) {
-    let value = x.tanh();
-    // The primal can round to ±1 long before the slope underflows.
-    let slope = if x.abs() < 2.0 {
-        1.0 - value * value
-    } else {
-        x.cosh().recip().powi(2)
-    };
-    (value, slope)
+// The normal PDF is still a normal binary64 number at 37.5 and
+// becomes subnormal near 37.616. Switch before the first loss of bits.
+pub(crate) const GAUSSIAN_DIRECT_LIMIT: f64 = 37.5;
+
+// Keep the same elementary values in forward and reverse mode.
+// Tail coefficients must survive until multiplied by the actual seeds.
+#[derive(Clone, Copy)]
+pub(crate) enum DampedUnary {
+    Tanh,
+    Erf,
+    Erfc,
+    NormalCdf,
+    NormalPdf,
 }
 
-#[inline(always)]
-pub(crate) fn erf_partials(x: f64) -> (f64, f64) {
-    let first = 2.0 / std::f64::consts::PI.sqrt() * (-x * x).exp();
-    (first, -2.0 * (x * first))
-}
+impl DampedUnary {
+    #[inline(always)]
+    pub(crate) fn apply<T: Real>(self, input: T, unary: impl FnOnce(f64, f64, f64) -> T) -> T {
+        let x = input.val();
+        let limit = match self {
+            Self::Tanh => 300.,
+            Self::Erf | Self::Erfc => 24.,
+            Self::NormalCdf | Self::NormalPdf => GAUSSIAN_DIRECT_LIMIT,
+        };
+        if x.abs() > limit && x.is_finite() {
+            return self.tail(input, x);
+        }
+        let (g, d, h) = match self {
+            Self::Tanh => {
+                let v = x.tanh();
+                let slope = if x.abs() < 2. {
+                    1. - v * v
+                } else {
+                    x.cosh().recip().powi(2)
+                };
+                (v, slope, -2. * v * slope)
+            }
+            Self::Erf | Self::Erfc => {
+                let first = std::f64::consts::FRAC_2_SQRT_PI * (-x * x).exp();
+                let second = -2. * (x * first);
+                if matches!(self, Self::Erf) {
+                    (libm::erf(x), first, second)
+                } else {
+                    (libm::erfc(x), -first, -second)
+                }
+            }
+            Self::NormalCdf => {
+                let p = pdf0(x);
+                (cdf0(x), p, -x * p)
+            }
+            Self::NormalPdf => {
+                let p = pdf0(x);
+                (p, -x * p, (x * x - 1.) * p)
+            }
+        };
+        unary(g, d, h)
+    }
 
-#[inline(always)]
-pub(crate) fn normal_pdf_jet(x: f64) -> (f64, f64, f64) {
-    let p = pdf0(x);
-    let second = if p == 0.0 && x.is_finite() {
-        0.0
-    } else {
-        (x * x - 1.0) * p
-    };
-    (p, -x * p, second)
+    #[cold]
+    fn tail<T: Real>(self, input: T, x: f64) -> T {
+        let (v, d, h) = match self {
+            Self::Tanh => {
+                // In this range the denominator (1+exp(-2|x|))^2 rounds to 1.
+                let d = exp_coefficient(-2. * x.abs()) * 4.;
+                (x.tanh(), d, d * (-2. * x.signum()))
+            }
+            Self::Erf | Self::Erfc => {
+                let d = exp_coefficient(-x * x) * std::f64::consts::FRAC_2_SQRT_PI;
+                let h = d * x * (-2.);
+                if matches!(self, Self::Erf) {
+                    (libm::erf(x), d, h)
+                } else {
+                    (libm::erfc(x), -d, -h)
+                }
+            }
+            Self::NormalCdf | Self::NormalPdf => {
+                let p = exp_coefficient(-0.5 * x * x) / std::f64::consts::TAU.sqrt();
+                let dp = p * (-x);
+                if matches!(self, Self::NormalCdf) {
+                    (cdf0(x), p, dp)
+                } else {
+                    (pdf0(x), dp, -dp * x - p)
+                }
+            }
+        };
+        T::lift_jet2(
+            &[input],
+            v,
+            &Jet2Term {
+                grad: [d],
+                hess: [[h]],
+            },
+        )
+    }
 }
 
 #[inline]
@@ -58,8 +125,11 @@ fn mul_add_lanes<T: Real>(x: T, a: T, b: T) -> T {
     T::sum_products(&[(one, [x, a]), (one, [b, T::one()])])
 }
 
+/// Split a finite nonzero value into a signed fraction in magnitude [½, 1)
+/// and a binary exponent. Zero and nonfinite values return unchanged with exponent zero.
+#[doc(hidden)]
 #[inline(always)]
-pub(crate) fn frexp_bits(x: f64) -> (f64, i32) {
+pub fn frexp_bits(x: f64) -> (f64, i32) {
     let mut bits = x.to_bits();
     let mut ee = ((bits >> 52) & 0x7ff) as i32;
     if ee == 0 {
@@ -75,36 +145,15 @@ pub(crate) fn frexp_bits(x: f64) -> (f64, i32) {
     (m, ee - 1022)
 }
 
+/// Multiply by 2ⁿ. Inline normal scale factors and let libm stage wider shifts.
+#[doc(hidden)]
 #[inline(always)]
-pub(crate) fn scalbn_bits(mut x: f64, mut n: i32) -> f64 {
-    const EXP_MAX: i32 = 1023;
-    const EXP_MIN: i32 = -1022;
-    const F_EXP_MAX: f64 = f64::from_bits(0x7fe0_0000_0000_0000);
-    const F_SUBNORM_SCALE: f64 = f64::from_bits(0x0360_0000_0000_0000);
-    const SUBNORM_ADD: i32 = 969;
-
-    if n > EXP_MAX {
-        x *= F_EXP_MAX;
-        n -= EXP_MAX;
-        if n > EXP_MAX {
-            x *= F_EXP_MAX;
-            n -= EXP_MAX;
-            if n > EXP_MAX {
-                n = EXP_MAX;
-            }
-        }
-    } else if n < EXP_MIN {
-        x *= F_SUBNORM_SCALE;
-        n += SUBNORM_ADD;
-        if n < EXP_MIN {
-            x *= F_SUBNORM_SCALE;
-            n += SUBNORM_ADD;
-            if n < EXP_MIN {
-                n = EXP_MIN;
-            }
-        }
+pub fn scalbn_bits(x: f64, n: i32) -> f64 {
+    if (-1022..=1023).contains(&n) {
+        x * f64::from_bits(((1023 + n) as u64) << 52)
+    } else {
+        libm::scalbn(x, n)
     }
-    x * f64::from_bits(((1023 + n) as u64) << 52)
 }
 
 // Sum quotient-recurrence products in separate binary scales. In particular,
@@ -206,7 +255,7 @@ fn denominator_in_division_box(x: f64) -> bool {
 }
 
 #[inline(always)]
-fn lane_in_division_box(x: f64) -> bool {
+pub(crate) fn lane_in_division_box(x: f64) -> bool {
     let abs_bits = x.to_bits() & 0x7fff_ffff_ffff_ffff;
     (abs_bits == 0) | (abs_bits.wrapping_sub(DIVISION_LOWER_BITS) <= DIVISION_SPAN_BITS)
 }
@@ -396,7 +445,28 @@ fn simd_div_scalar_add_zero<const N: usize>(a: &[f64; N], u: f64) -> [f64; N] {
     out
 }
 
-#[inline]
+// A finite derivative can survive opposite overflowing products.
+// Recompute only those lanes, retaining the ordinary reduction elsewhere.
+#[cold]
+#[inline(never)]
+fn repair_products<const N: usize, const K: usize>(
+    mut out: [f64; N],
+    terms: impl Fn(usize) -> [[f64; 2]; K],
+) -> [f64; N] {
+    let unit = ScaledJetCoeff::from_f64(1.);
+    for (i, d) in out.iter_mut().enumerate().filter(|(_, x)| !x.is_finite()) {
+        let terms = terms(i);
+        if terms.iter().flatten().all(|v| v.is_finite()) {
+            let recovered = crate::sum_products(&terms.map(|p| (unit, p)));
+            if recovered.is_finite() {
+                *d = recovered;
+            }
+        }
+    }
+    out
+}
+
+#[inline(always)]
 fn simd_bilinear_finite<const N: usize>(dx: &[f64; N], a: f64, dy: &[f64; N], b: f64) -> [f64; N] {
     let mut out = [0.0; N];
     simd_map_lanes!(
@@ -406,6 +476,12 @@ fn simd_bilinear_finite<const N: usize>(dx: &[f64; N], a: f64, dy: &[f64; N], b:
         loads: [vdx = dx, vdy = dy],
         (vdx * va + vb * vdy) + z
     );
+    if !out.iter().all(|v| is_finite_fp(*v)) {
+        // Move operands on the exceptional branch so the usual vector
+        // calculation need not keep addressable copies of each operand.
+        let (dx, dy) = (*dx, *dy);
+        return repair_products(out, move |i| [[dx[i], a], [dy[i], b]]);
+    }
     out
 }
 
@@ -417,6 +493,15 @@ fn simd_div_fast<const N: usize>(
     bv: f64,
     inv_b: f64,
 ) -> [f64; N] {
+    let cutoff = bv.abs() * f64::EPSILON.sqrt();
+    let cancelled = simd_mask_reduce!(
+        any,
+        N,
+        splats: [vav = av, vbv = bv, c = cutoff],
+        loads: [vad = ad, vbd = bd],
+        simd: (vad * vbv - vav * vbd).abs().simd_lt(vad.abs() * c),
+        scalar: (vad * vbv - vav * vbd).abs() < vad.abs() * c
+    );
     let mut out = [0.0; N];
     simd_map_lanes!(
         N,
@@ -425,7 +510,24 @@ fn simd_div_fast<const N: usize>(
         loads: [vad = ad, vbd = bd],
         ((vad * vbv - vav * vbd) * vinv) * vinv
     );
+    if !cancelled {
+        return out;
+    }
+    for i in 0..N {
+        if (ad[i] * bv - av * bd[i]).abs() < ad[i].abs() * cutoff {
+            out[i] = compensated_quotient_delta(av, bv, ad[i], bd[i], inv_b);
+        }
+    }
     out
+}
+
+// Kahan's determinant for a'b − ab'. The division box keeps both FMA
+// residuals in range. Share it across first- and second-order seeds.
+#[inline]
+fn compensated_quotient_delta(a: f64, b: f64, da: f64, db: f64, inv: f64) -> f64 {
+    let p = a * db;
+    let n = da.mul_add(b, -p) + (-a).mul_add(db, p);
+    (n * inv) * inv
 }
 
 #[inline]
@@ -481,6 +583,16 @@ fn simd_dual2_mul_row_finite<const N: usize>(
         loads: [vsd2 = sd2_row, vod1 = od1, vsd1 = sd1, vod2 = od2_row],
         (((vsd2 * vov + vsd1_i * vod1) + vsd1 * vod1_i) + vsv * vod2) + z
     );
+    if !simd_all_finite(&out) {
+        return repair_products(out, |i| {
+            [
+                [sd2_row[i], ov],
+                [sd1_i, od1[i]],
+                [sd1[i], od1_i],
+                [sv, od2_row[i]],
+            ]
+        });
+    }
     out
 }
 
@@ -514,18 +626,25 @@ fn product_lost_scale(a: f64, b: f64) -> bool {
     }
 }
 
-// The displayed quotient is independent of derivative seeds. Keep the legacy
-// reciprocal product whenever it retains scale, including outside the fast box.
+// A subnormal intermediate can lose most of its bits before the next
+// factor brings the derivative back into the normal range.
+fn intermediate_lost_precision(a: f64, b: f64) -> bool {
+    a != 0. && b != 0. && !(a * b).is_normal()
+}
+
+// Rescue differences losing at least half the significand through cancellation.
 #[inline]
-fn quotient_primal_val(a: f64, b: f64) -> f64 {
-    if b == 0.0 || !b.is_finite() || !a.is_finite() {
-        return a * (1.0 / b);
-    }
-    let inv = 1.0 / b;
-    if inv.is_finite() && !product_lost_scale(a, inv) {
-        a * inv
+pub(crate) fn quotient_cancelled(residual: f64, term: f64) -> bool {
+    term != 0. && residual.abs() <= f64::EPSILON.sqrt() * term.abs()
+}
+
+fn scaled_quotient_gradient(q: f64, b: f64, da: f64, db: f64, numerator: ScaledJetCoeff) -> f64 {
+    if numerator.is_zero() {
+        0.0_f64.copysign(b)
+    } else if q.is_normal() && !quotient_cancelled(da - q * db, da) {
+        quotient_lane([(da, 1.), (-q, db)], b)
     } else {
-        quotient_lane([(a, 1.0)], b)
+        (numerator / (ScaledJetCoeff::from_f64(b) * b)).to_f64()
     }
 }
 
@@ -533,7 +652,7 @@ fn quotient_primal_val(a: f64, b: f64) -> f64 {
 // multiplying seeds. Extreme finite x outside this range cannot be rescued
 // by even two finite binary64 lanes.
 #[inline]
-fn exp_coefficient(x: f64) -> ScaledJetCoeff {
+pub(crate) fn exp_coefficient(x: f64) -> ScaledJetCoeff {
     if !x.is_finite() || x.abs() > 4096.0 {
         return ScaledJetCoeff::from_f64(x.exp());
     }
@@ -605,6 +724,11 @@ pub(crate) fn atan_jet2(x: f64) -> Jet2Term<1> {
 }
 
 #[inline]
+pub(crate) fn negative_integer_power(x: f64, q: f64) -> bool {
+    x < 0. && x.is_finite() && q.fract() == 0.
+}
+
+#[inline]
 pub(crate) fn pow_nonpositive_base_partials(x: f64, q: f64) -> (f64, f64, f64, [f64; 3]) {
     let g = x.powf(q);
     if x == 0.0 {
@@ -645,50 +769,84 @@ pub(crate) fn pow_nonpositive_base_partials(x: f64, q: f64) -> (f64, f64, f64, [
         };
         (g, fx, fp, [fxx, fxp, fpp])
     } else {
-        let fx = if q == 0.0 {
-            0.0
-        } else if q == 1.0 {
-            1.0
-        } else {
-            q * x.powf(q - 1.0)
-        };
-        let fxx = if q == 0.0 || q == 1.0 {
-            0.0
-        } else if q == 2.0 {
-            2.0
-        } else {
-            q * (q - 1.0) * x.powf(q - 2.0)
-        };
+        let fx = q * x.powf(q - 1.0);
+        let fxx = q * (q - 1.0) * x.powf(q - 2.0);
         (g, fx, f64::NAN, [fxx, f64::NAN, f64::NAN])
     }
 }
 
+// Allow room for the divisions and products in both orders of the jet.
 #[inline]
-fn pow_positive_base_partials(x: f64, q: f64) -> (f64, f64, f64, f64, f64) {
-    let g = if q == 1.0 {
-        x
-    } else if q == 0.0 {
-        1.0
-    } else {
-        x.powf(q)
-    };
-    let x_qm1 = if q == 1.0 {
-        1.0
-    } else if x >= f64::MIN_POSITIVE && is_finite_fp(g) && g >= f64::MIN_POSITIVE {
-        g / x
-    } else {
-        x.powf(q - 1.0)
-    };
-    let fx = if q == 0.0 {
-        0.0
-    } else if q == 1.0 {
-        1.0
-    } else {
-        q * x_qm1
-    };
+pub(crate) fn power_in_range(x: f64, q: f64, g: f64) -> bool {
+    denominator_in_division_box(x)
+        & lane_in_division_box(q)
+        & denominator_in_division_box(g)
+        // The shifted exponents in negative-base derivatives need exact parity.
+        & ((x > 0.) | (q.abs() < 1. / f64::EPSILON))
+}
+
+#[inline]
+pub(crate) fn pow_positive_base_partials(x: f64, q: f64, g: f64) -> (f64, f64, [f64; 3]) {
+    let x_qm1 = g / x;
     let ln_x = x.ln();
-    let fp = if g == 0.0 { 0.0 } else { g * ln_x };
-    (g, x_qm1, fx, ln_x, fp)
+    let fp = g * ln_x;
+    let fxx = if q == 2.0 {
+        2.0
+    } else {
+        q * (q - 1.0) * (x_qm1 / x)
+    };
+    (
+        q * x_qm1,
+        fp,
+        [fxx, x_qm1 * q.mul_add(ln_x, 1.0), fp * ln_x],
+    )
+}
+
+pub(crate) fn power_coefficient(x: f64, q: f64, value: f64) -> ScaledJetCoeff {
+    let sx = ScaledJetCoeff::from_f64(x);
+    if q == 2.0 {
+        sx * sx
+    } else if value.is_normal() || q == 1.0 {
+        ScaledJetCoeff::from_f64(value)
+    } else {
+        // Keep the ordinary primal. For derivatives, three scaled squarings
+        // cover even two inverse bases and two binary64 seeds.
+        // The primal carries integer parity even for signed zero and
+        // infinity. Subtracting one from a large exponent can lose it.
+        let root = ScaledJetCoeff::from_f64(x.abs().powf(q * 0.125));
+        let fourth = root * root;
+        let half = fourth * fourth;
+        if value.is_sign_negative() {
+            -(half * half)
+        } else {
+            half * half
+        }
+    }
+}
+
+// Dual callers add zero to canonicalize signed underflows, as on the ordinary path.
+#[cold]
+#[inline(never)]
+pub(crate) fn power_wide<T: Real>(x: T, p: T, value: f64) -> T {
+    let (jet, _) = power_jet(x.val(), p.val(), value);
+    T::lift_jet2(&[x, p], value, &jet)
+}
+
+pub(crate) fn power_jet(x: f64, q: f64, value: f64) -> (Jet2Term<2>, ScaledJetCoeff) {
+    let g = power_coefficient(x, q, value);
+    let ln_x = x.ln();
+    let x_qm1 = g / x;
+    let fx = x_qm1 * q;
+    let fp = g * ln_x;
+    let fxx = fx * (q - 1.0) / x;
+    let fxp = x_qm1 * (ScaledJetCoeff::from_f64(q) * ln_x + ScaledJetCoeff::from_f64(1.0));
+    (
+        Jet2Term {
+            grad: [fx, fp],
+            hess: [[fxx, fxp], [fxp, fp * ln_x]],
+        },
+        x_qm1,
+    )
 }
 
 #[cold]
@@ -774,7 +932,7 @@ fn dual2_exp_wide<const N: usize>(x: &Dual2<N>, primal: f64) -> Dual2<N> {
 #[cold]
 #[inline(never)]
 fn dual_division_slow<const N: usize>(a: Dual<N>, b: Dual<N>) -> Dual<N> {
-    let primal = quotient_primal_val(a.val, b.val);
+    let primal = a.val / b.val;
     // Preserve IEEE behaviour for zero/non-finite inputs.  The scaled
     // recurrence is only meaningful for a finite, non-zero denominator and
     // finite jets.
@@ -795,9 +953,10 @@ fn dual_division_slow<const N: usize>(a: Dual<N>, b: Dual<N>) -> Dual<N> {
     for i in 0..N {
         let lhs = if a.d[i] == 0.0 { 0.0 } else { a.d[i] * b.val };
         let rhs = if b.d[i] == 0.0 { 0.0 } else { a.val * b.d[i] };
-        needs_scaled |= product_lost_scale(a.d[i], b.val)
-            || product_lost_scale(a.val, b.d[i])
-            || product_lost_scale(lhs - rhs, inv)
+        needs_scaled |= quotient_cancelled(lhs - rhs, lhs)
+            || intermediate_lost_precision(a.d[i], b.val)
+            || intermediate_lost_precision(a.val, b.d[i])
+            || intermediate_lost_precision(lhs - rhs, inv)
             || product_lost_scale((lhs - rhs) * inv, inv);
         direct[i] = (lhs - rhs) * inv * inv;
     }
@@ -808,15 +967,18 @@ fn dual_division_slow<const N: usize>(a: Dual<N>, b: Dual<N>) -> Dual<N> {
         };
     }
 
-    let val = quotient_lane([(a.val, 1.0)], b.val);
-    let d = core::array::from_fn(|i| quotient_lane([(a.d[i], 1.0), (-val, b.d[i])], b.val));
+    let w = ScaledJetCoeff::from_f64;
+    let d = core::array::from_fn(|i| {
+        let n = w(a.d[i]) * b.val - w(b.d[i]) * a.val;
+        scaled_quotient_gradient(primal, b.val, a.d[i], b.d[i], n)
+    });
     Dual { val: primal, d }
 }
 
 #[cold]
 #[inline(never)]
 fn dual_scalar_division_slow<const N: usize>(a: Dual<N>, b: f64) -> Dual<N> {
-    let primal = quotient_primal_val(a.val, b);
+    let primal = a.val / b;
     if b == 0.0 || !b.is_finite() || !a.all_lanes_finite() {
         let mut out = a * (1.0 / b);
         out.val = primal;
@@ -827,7 +989,7 @@ fn dual_scalar_division_slow<const N: usize>(a: Dual<N>, b: f64) -> Dual<N> {
         || product_lost_scale(a.val, inv)
         || a.d.iter().copied().any(|x| product_lost_scale(x, inv));
     if !needs_scaled {
-        return a * inv;
+        return a.scale_finite(primal, inv);
     }
     Dual {
         val: primal,
@@ -938,6 +1100,9 @@ fn dual_mul_add_slow<const N: usize>(x: Dual<N>, a: Dual<N>, b: Dual<N>, val: f6
 #[cold]
 #[inline(never)]
 fn dual_pow_slow<const N: usize>(x: Dual<N>, p: Dual<N>) -> Dual<N> {
+    if negative_integer_power(x.val, p.val) {
+        return power_wide(x, p, x.val.powf(p.val));
+    }
     if x.val <= 0.0 && x.val.is_finite() {
         let (g, fx, fp, _) = pow_nonpositive_base_partials(x.val, p.val);
         let mut d = [0.0; N];
@@ -945,16 +1110,6 @@ fn dual_pow_slow<const N: usize>(x: Dual<N>, p: Dual<N>) -> Dual<N> {
             let tx = if x.d[i] == 0.0 { 0.0 } else { fx * x.d[i] };
             let tp = if p.d[i] == 0.0 { 0.0 } else { fp * p.d[i] };
             d[i] = (tx + tp) + 0.0;
-        }
-        return Dual { val: g, d };
-    }
-    if x.val > 0.0 && x.val.is_finite() && p.val.is_finite() {
-        let (g, _, fx, _, fp) = pow_positive_base_partials(x.val, p.val);
-        let mut d = [0.0; N];
-        for i in 0..N {
-            let tx = if x.d[i] == 0.0 { 0.0 } else { fx * x.d[i] };
-            let tp = if p.d[i] == 0.0 { 0.0 } else { fp * p.d[i] };
-            d[i] = tx + tp;
         }
         return Dual { val: g, d };
     }
@@ -991,6 +1146,12 @@ impl<const N: usize> Default for Dual<N> {
     }
 }
 impl<const N: usize> Dual<N> {
+    /// Returns the value and gradient. Compare these parts when equality
+    /// must include sensitivities. Scalar equality compares only the value.
+    pub const fn into_parts(self) -> (f64, [f64; N]) {
+        (self.val, self.d)
+    }
+
     /// Seed one derivative lane. An out-of-range index preserves the legacy
     /// constant result; use [`Self::try_variable`] when the index is dynamic.
     #[inline(always)]
@@ -1108,7 +1269,7 @@ impl<const N: usize> Div for Dual<N> {
         {
             let inv_b = 1.0 / bv;
             Self {
-                val: av * inv_b,
+                val: av / bv,
                 d: simd_div_fast(&self.d, av, &o.d, bv, inv_b),
             }
         } else {
@@ -1179,18 +1340,14 @@ impl<const N: usize> Div<f64> for Dual<N> {
         if (denominator_in_division_box(o) & lane_in_division_box(av))
             && dual_lanes_in_division_box(&self.d)
         {
-            let inv = 1.0 / o;
-            Self {
-                val: av * inv,
-                d: simd_scale_finite(&self.d, inv),
-            }
+            self.scale_finite(av / o, 1.0 / o)
         } else {
             dual_scalar_division_slow(self, o)
         }
     }
 }
 impl<const N: usize> Real for Dual<N> {
-    fn sum_products<const M: usize>(terms: &[(ScaledJetCoeff, [Self; M])]) -> Self {
+    fn sum_product_terms(terms: &[(ScaledJetCoeff, impl AsRef<[Self]>)]) -> Self {
         crate::products::first(terms)
     }
     #[inline]
@@ -1281,6 +1438,14 @@ impl<const N: usize> Real for Dual<N> {
     fn all_lanes_finite(&self) -> bool {
         is_finite_fp(self.val) & simd_all_finite(&self.d)
     }
+    #[inline]
+    fn same_value_and_risk(&self, other: &Self) -> bool {
+        self.val == other.val && self.d == other.d
+    }
+    #[inline(always)]
+    fn has_extreme_derivative_lanes(&self) -> bool {
+        !dual_lanes_in_division_box(&self.d)
+    }
     #[inline(always)]
     fn has_nonzero_derivative_lanes(&self) -> bool {
         simd_any_nonzero(&self.d)
@@ -1293,7 +1458,7 @@ impl<const N: usize> Real for Dual<N> {
                 mask |= 1u64 << i;
             }
         }
-        if mask == 0 && self.d.iter().skip(64).any(|&v| v != 0.0) {
+        if self.d.iter().skip(64).any(|&v| v != 0.0) {
             u64::MAX
         } else {
             mask
@@ -1408,8 +1573,7 @@ impl<const N: usize> Real for Dual<N> {
     }
     #[inline]
     fn tanh(self) -> Self {
-        let (g, slope) = tanh_with_slope(self.val);
-        self.unary(g, slope)
+        DampedUnary::Tanh.apply(self, |v, d, _| self.unary(v, d))
     }
     #[inline]
     fn powf(self, p: f64) -> Self {
@@ -1429,14 +1593,16 @@ impl<const N: usize> Real for Dual<N> {
             return Self::one() / self;
         }
         let g = self.val.powf(p);
-        let g1 = if self.val == 0.0 && p > 1.0 {
-            0.0
-        } else if self.val >= f64::MIN_POSITIVE
-            && g.is_finite()
-            && g >= f64::MIN_POSITIVE
-            && p.is_finite()
-        {
+        if negative_integer_power(self.val, p) && !power_in_range(self.val, p, g) {
+            return power_wide(self, Self::from_value(p), g);
+        }
+        let g1 = if self.val > 0.0 && self.val.is_finite() && p.is_finite() {
+            if !power_in_range(self.val, p, g) {
+                return power_wide(self, Self::from_value(p), g) + Self::zero();
+            }
             p * (g / self.val)
+        } else if self.val == 0.0 && p > 1.0 {
+            0.0
         } else {
             p * self.val.powf(p - 1.0)
         };
@@ -1451,13 +1617,15 @@ impl<const N: usize> Real for Dual<N> {
             return self.powf(p.val);
         }
         if self.val > 0.0 && is_finite_fp(self.val) && is_finite_fp(p.val) {
-            let (g, _, fx, _, fp) = pow_positive_base_partials(self.val, p.val);
-            if is_finite_fp(fx) & is_finite_fp(fp) {
-                return Self {
-                    val: g,
-                    d: simd_bilinear_finite(&self.d, fx, &p.d, fp),
-                };
+            let g = self.val.powf(p.val);
+            if !power_in_range(self.val, p.val, g) {
+                return power_wide(self, p, g) + Self::zero();
             }
+            let (fx, fp, _) = pow_positive_base_partials(self.val, p.val, g);
+            return Self {
+                val: g,
+                d: simd_bilinear_finite(&self.d, fx, &p.d, fp),
+            };
         }
         dual_pow_slow(self, p)
     }
@@ -1477,20 +1645,19 @@ impl<const N: usize> Real for Dual<N> {
     }
     #[inline]
     fn erf(self) -> Self {
-        self.unary(libm::erf(self.val), erf_partials(self.val).0)
+        DampedUnary::Erf.apply(self, |v, d, _| self.unary(v, d))
     }
     #[inline]
     fn erfc(self) -> Self {
-        self.unary(libm::erfc(self.val), -erf_partials(self.val).0)
+        DampedUnary::Erfc.apply(self, |v, d, _| self.unary(v, d))
     }
     #[inline]
     fn norm_cdf(self) -> Self {
-        self.unary(cdf0(self.val), pdf0(self.val))
+        DampedUnary::NormalCdf.apply(self, |v, d, _| self.unary(v, d))
     }
     #[inline]
     fn norm_pdf(self) -> Self {
-        let p = pdf0(self.val);
-        self.unary(p, -self.val * p)
+        DampedUnary::NormalPdf.apply(self, |v, d, _| self.unary(v, d))
     }
     #[inline(always)]
     fn min_val(self, o: Self) -> Self {
@@ -1618,6 +1785,12 @@ impl<const N: usize> Default for Dual2<N> {
     }
 }
 impl<const N: usize> Dual2<N> {
+    /// Returns the value, gradient and Hessian. Compare these parts when
+    /// equality must include sensitivities. Scalar equality compares only the value.
+    pub const fn into_parts(self) -> (f64, [f64; N], [[f64; N]; N]) {
+        (self.val, self.d1, self.d2)
+    }
+
     /// Seed one first-order derivative lane. Out-of-range indices preserve
     /// the legacy constant result; use [`Self::try_variable`] dynamically.
     #[inline]
@@ -1639,6 +1812,28 @@ impl<const N: usize> Dual2<N> {
             d1: [0.0; N],
             d2: [[0.0; N]; N],
         }
+    }
+    #[inline]
+    fn mul_finite(&self, o: &Self, val: f64) -> Self {
+        let d1 = simd_bilinear_finite(&self.d1, o.val, &o.d1, self.val);
+        let mut d2 = [[0.0; N]; N];
+        for i in 0..N {
+            d2[i] = simd_dual2_mul_row_finite(
+                &self.d2[i],
+                &o.d1,
+                &self.d1,
+                &o.d2[i],
+                [o.val, self.d1[i], o.d1[i], self.val],
+            );
+        }
+        Self { val, d1, d2 }
+    }
+    #[inline]
+    fn scaled_lanes(self, factor: f64) -> ([f64; N], [[f64; N]; N]) {
+        (
+            simd_scale_finite(&self.d1, factor),
+            core::array::from_fn(|i| simd_scale_finite(&self.d2[i], factor)),
+        )
     }
     #[inline]
     fn unary(self, g: f64, g1: f64, g2: f64) -> Self {
@@ -1714,29 +1909,52 @@ impl<const N: usize> Mul for Dual2<N> {
         {
             return dual2_mul_slow(&self, &o);
         }
-        let d1 = simd_bilinear_finite(&self.d1, o.val, &o.d1, self.val);
-        let mut d2 = [[0.0; N]; N];
-        for i in 0..N {
-            d2[i] = simd_dual2_mul_row_finite(
-                &self.d2[i],
-                &o.d1,
-                &self.d1,
-                &o.d2[i],
-                [o.val, self.d1[i], o.d1[i], self.val],
-            );
-        }
-        Self {
-            val: self.val * o.val,
-            d1,
-            d2,
+        self.mul_finite(&o, self.val * o.val)
+    }
+}
+
+// Within the division box all reciprocal products (including second
+// partials) are normal or zero. Preserve the established evaluation order,
+// repairing only the individual lanes that lose a large relative spread.
+#[inline]
+fn dual2_division_box<const N: usize>(a: &Dual2<N>, b: &Dual2<N>) -> Dual2<N> {
+    let inv = 1.0 / b.val;
+    let inv2 = inv * inv;
+    let second = 2. * inv2 * inv;
+    let u = b.d1.map(|d| d * -inv2 + 0.);
+    let cutoff = f64::EPSILON.sqrt();
+    let mut q = Dual2::from_value(a.val / b.val);
+    for i in 0..N {
+        let term = a.d1[i] * inv;
+        let delta = term + a.val * u[i] + 0.;
+        q.d1[i] = if delta.abs() < term.abs() * cutoff {
+            compensated_quotient_delta(a.val, b.val, a.d1[i], b.d1[i], inv)
+        } else {
+            delta
+        };
+        let row = second * b.d1[i];
+        for j in 0..N {
+            let x = a.d2[i][j] * inv;
+            let y = a.d1[i] * u[j];
+            let z = a.d1[j] * u[i];
+            let w = b.d2[i][j] * -inv2;
+            let h = x + y + z + a.val * (w + row * b.d1[j] + 0.) + 0.;
+            // The fifth term, 2 a b_i b_j / b³, can cancel only against these.
+            let scale = x.abs() + y.abs() + z.abs() + (a.val * w).abs();
+            q.d2[i][j] = if h.abs() < scale * cutoff {
+                quotient_hessian_lane(a, b, i, j)
+            } else {
+                h
+            };
         }
     }
+    q
 }
 
 #[cold]
 #[inline(never)]
 fn dual2_division_slow<const N: usize>(a: &Dual2<N>, b: &Dual2<N>) -> Dual2<N> {
-    let primal = quotient_primal_val(a.val, b.val);
+    let primal = a.val / b.val;
     if b.val == 0.0 || !b.val.is_finite() || !a.all_lanes_finite() || !b.all_lanes_finite() {
         let inv_b = 1.0 / b.val;
         let inv_b2 = inv_b * inv_b;
@@ -1747,52 +1965,51 @@ fn dual2_division_slow<const N: usize>(a: &Dual2<N>, b: &Dual2<N>) -> Dual2<N> {
 
     let inv_b = 1.0 / b.val;
     let inv_b2 = inv_b * inv_b;
-    let reciprocal = b.unary(inv_b, -inv_b2, 2.0 * inv_b2 * inv_b);
-    let mut needs_scaled = !inv_b.is_finite()
-        || product_lost_scale(inv_b, inv_b)
-        || product_lost_scale(inv_b2, inv_b)
-        || !reciprocal.all_lanes_finite();
+    let g2 = 2.0 * inv_b2 * inv_b;
+    let reciprocal = b.unary(inv_b, -inv_b2, g2);
+    let mut needs_scaled = !g2.is_normal() || !reciprocal.all_lanes_finite();
     for i in 0..N {
-        needs_scaled |= product_lost_scale(b.d1[i], -inv_b2);
+        needs_scaled |= intermediate_lost_precision(b.d1[i], -inv_b2)
+            || intermediate_lost_precision(g2, b.d1[i]);
         for j in 0..N {
-            needs_scaled |= product_lost_scale(b.d2[i][j], -inv_b2)
-                || product_lost_scale(inv_b2 * 2.0, inv_b)
+            needs_scaled |= intermediate_lost_precision(b.d2[i][j], -inv_b2)
+                || quotient_cancelled(reciprocal.d2[i][j], -inv_b2 * b.d2[i][j])
                 || product_lost_scale(b.d1[i], b.d1[j])
-                || product_lost_scale(2.0 * inv_b2 * inv_b, b.d1[i])
-                || product_lost_scale(2.0 * inv_b2 * inv_b * b.d1[i], b.d1[j]);
+                || intermediate_lost_precision(g2 * b.d1[i], b.d1[j]);
         }
     }
     let mut legacy = *a * reciprocal;
-    legacy.val = primal;
+    // Keep derivative fallback independent of rounding at the overflow boundary.
+    if !needs_scaled && !legacy.val.is_finite() {
+        legacy.val = quotient_lane([(a.val, 1.0)], b.val);
+    }
     for i in 0..N {
-        needs_scaled |= product_lost_scale(a.d1[i], reciprocal.val)
+        needs_scaled |= quotient_cancelled(legacy.d1[i], a.d1[i] * inv_b)
+            || product_lost_scale(a.d1[i], reciprocal.val)
             || product_lost_scale(a.val, reciprocal.d1[i]);
         for j in 0..N {
-            needs_scaled |= product_lost_scale(a.d2[i][j], reciprocal.val)
+            needs_scaled |= quotient_cancelled(legacy.d2[i][j], a.val * reciprocal.d2[i][j])
+                || quotient_cancelled(legacy.d2[i][j], a.d2[i][j] * inv_b)
+                || quotient_cancelled(legacy.d2[i][j], a.d1[i] * reciprocal.d1[j])
+                || product_lost_scale(a.d2[i][j], reciprocal.val)
                 || product_lost_scale(a.d1[i], reciprocal.d1[j])
                 || product_lost_scale(a.d1[j], reciprocal.d1[i])
                 || product_lost_scale(a.val, reciprocal.d2[i][j]);
         }
     }
     if !needs_scaled && legacy.all_lanes_finite() {
-        return legacy;
+        return Dual2 {
+            val: primal,
+            ..legacy
+        };
     }
 
-    let val = quotient_lane([(a.val, 1.0)], b.val);
-    let d1 = core::array::from_fn(|i| quotient_lane([(a.d1[i], 1.0), (-val, b.d1[i])], b.val));
-    let d2 = core::array::from_fn(|i| {
-        core::array::from_fn(|j| {
-            quotient_lane(
-                [
-                    (a.d2[i][j], 1.0),
-                    (-val, b.d2[i][j]),
-                    (-d1[i], b.d1[j]),
-                    (-d1[j], b.d1[i]),
-                ],
-                b.val,
-            )
-        })
+    let w = ScaledJetCoeff::from_f64;
+    let d1 = core::array::from_fn(|i| {
+        let n = w(a.d1[i]) * b.val - w(b.d1[i]) * a.val;
+        scaled_quotient_gradient(primal, b.val, a.d1[i], b.d1[i], n)
     });
+    let d2 = core::array::from_fn(|i| core::array::from_fn(|j| quotient_hessian_lane(a, b, i, j)));
     Dual2 {
         val: primal,
         d1,
@@ -1802,14 +2019,37 @@ fn dual2_division_slow<const N: usize>(a: &Dual2<N>, b: &Dual2<N>) -> Dual2<N> {
 
 #[cold]
 #[inline(never)]
-fn dual2_scalar_division_slow<const N: usize>(a: &Dual2<N>, b: f64) -> Dual2<N> {
-    let primal = quotient_primal_val(a.val, b);
-    if b == 0.0 || !b.is_finite() || !a.all_lanes_finite() {
-        let mut out = *a * (1.0 / b);
-        out.val = primal;
-        return out;
+fn quotient_hessian_lane<const N: usize>(a: &Dual2<N>, b: &Dual2<N>, i: usize, j: usize) -> f64 {
+    // Contract the numerator of q_ij before dividing by b³. A rounded
+    // gradient can be zero even when the mixed curvature is representable.
+    let w = ScaledJetCoeff::from_f64;
+    let b2 = w(b.val) * b.val;
+    let inv_b3 = w(1.) / (b2 * b.val);
+    let ab = w(a.val) * b.val;
+    let mut n = WideVal::default();
+    n.add_coeff_mul_f64(b2, a.d2[i][j]);
+    n.add_coeff_mul_f64(-ab, b.d2[i][j]);
+    n.add_coeff_mul_f64(w(-b.val) * a.d1[i], b.d1[j]);
+    n.add_coeff_mul_f64(w(-b.val) * a.d1[j], b.d1[i]);
+    n.add_coeff_mul_f64(w(a.val).scale_exp2(1) * b.d1[i], b.d1[j]);
+    if n.is_zero() {
+        0.0_f64.copysign(b.val)
+    } else {
+        n.mul_coeff(inv_b3).to_f64()
     }
+}
+
+#[cold]
+#[inline(never)]
+fn dual2_scalar_division_lanes_slow<const N: usize>(
+    a: Dual2<N>,
+    b: f64,
+) -> ([f64; N], [[f64; N]; N]) {
     let inv = 1.0 / b;
+    if b == 0.0 || !b.is_finite() || !a.all_lanes_finite() {
+        let out = a * inv;
+        return (out.d1, out.d2);
+    }
     let needs_scaled = !inv.is_finite()
         || product_lost_scale(a.val, inv)
         || a.d1.iter().copied().any(|x| product_lost_scale(x, inv))
@@ -1819,23 +2059,30 @@ fn dual2_scalar_division_slow<const N: usize>(a: &Dual2<N>, b: f64) -> Dual2<N> 
             .copied()
             .any(|x| product_lost_scale(x, inv));
     if !needs_scaled {
-        return *a * inv;
+        return a.scaled_lanes(inv);
     }
-    Dual2 {
-        val: primal,
-        d1: a.d1.map(|x| quotient_lane([(x, 1.0)], b)),
-        d2: a.d2.map(|row| row.map(|x| quotient_lane([(x, 1.0)], b))),
-    }
+    (
+        a.d1.map(|x| quotient_lane([(x, 1.0)], b)),
+        a.d2.map(|row| row.map(|x| quotient_lane([(x, 1.0)], b))),
+    )
 }
 
 impl<const N: usize> Div for Dual2<N> {
     type Output = Self;
     #[inline]
     fn div(self, o: Self) -> Self {
+        // A shared nonzero jet divides to the constant one. Forming a
+        // rounded reciprocal first leaves spurious first and second risk.
+        if self.val == o.val
+            && self.val != 0.
+            && self.d1 == o.d1
+            && self.d2 == o.d2
+            && self.all_lanes_finite()
+        {
+            return Self::from_value(1.);
+        }
         if dual2_division_in_fast_box(&self, &o) {
-            let inv_b = 1.0 / o.val;
-            let inv_b2 = inv_b * inv_b;
-            return self * o.unary(inv_b, -inv_b2, 2.0 * inv_b2 * inv_b);
+            return dual2_division_box(&self, &o);
         }
         dual2_division_slow(&self, &o)
     }
@@ -1882,13 +2129,10 @@ impl<const N: usize> Mul<f64> for Dual2<N> {
     #[inline]
     fn mul(self, o: f64) -> Self {
         if is_finite_fp(o) {
-            let mut d2 = [[0.0; N]; N];
-            for i in 0..N {
-                d2[i] = simd_scale_finite(&self.d2[i], o);
-            }
+            let (d1, d2) = self.scaled_lanes(o);
             Self {
                 val: self.val * o,
-                d1: simd_scale_finite(&self.d1, o),
+                d1,
                 d2,
             }
         } else {
@@ -1900,15 +2144,17 @@ impl<const N: usize> Div<f64> for Dual2<N> {
     type Output = Self;
     #[inline]
     fn div(self, o: f64) -> Self {
-        if dual2_scalar_division_in_fast_box(&self, o) {
-            self * (1.0 / o)
+        let val = self.val / o;
+        let (d1, d2) = if dual2_scalar_division_in_fast_box(&self, o) {
+            self.scaled_lanes(1.0 / o)
         } else {
-            dual2_scalar_division_slow(&self, o)
-        }
+            dual2_scalar_division_lanes_slow(self, o)
+        };
+        Self { val, d1, d2 }
     }
 }
 impl<const N: usize> Real for Dual2<N> {
-    fn sum_products<const M: usize>(terms: &[(ScaledJetCoeff, [Self; M])]) -> Self {
+    fn sum_product_terms(terms: &[(ScaledJetCoeff, impl AsRef<[Self]>)]) -> Self {
         crate::products::second(terms)
     }
     fn lift_jet2_fn(
@@ -2087,6 +2333,14 @@ impl<const N: usize> Real for Dual2<N> {
         ok
     }
     #[inline]
+    fn has_extreme_derivative_lanes(&self) -> bool {
+        !dual2_lanes_in_division_box(self)
+    }
+    #[inline]
+    fn same_value_and_risk(&self, other: &Self) -> bool {
+        self.val == other.val && self.d1 == other.d1 && self.d2 == other.d2
+    }
+    #[inline]
     fn has_nonzero_derivative_lanes(&self) -> bool {
         if simd_any_nonzero(&self.d1) {
             return true;
@@ -2101,19 +2355,18 @@ impl<const N: usize> Real for Dual2<N> {
     #[inline]
     fn nonzero_derivative_lane_mask(&self) -> u64 {
         let mut mask = 0u64;
-        for i in 0..N.min(64) {
+        for i in 0..N {
             if self.d1[i] != 0.0
                 || self.d2[i].iter().any(|&v| v != 0.0)
                 || (0..N).any(|j| self.d2[j][i] != 0.0)
             {
+                if i >= 64 {
+                    return u64::MAX;
+                }
                 mask |= 1u64 << i;
             }
         }
-        if mask == 0 && self.has_nonzero_derivative_lanes() {
-            u64::MAX
-        } else {
-            mask
-        }
+        mask
     }
     #[inline]
     fn abs(self) -> Self {
@@ -2206,8 +2459,7 @@ impl<const N: usize> Real for Dual2<N> {
     }
     #[inline]
     fn tanh(self) -> Self {
-        let (g, slope) = tanh_with_slope(self.val);
-        self.unary(g, slope, -2.0 * g * slope)
+        DampedUnary::Tanh.apply(self, |v, d, h| self.unary(v, d, h))
     }
     #[inline]
     fn powf(self, p: f64) -> Self {
@@ -2227,25 +2479,25 @@ impl<const N: usize> Real for Dual2<N> {
             return Self::one() / self;
         }
         let g = self.val.powf(p);
+        if negative_integer_power(self.val, p)
+            && (!power_in_range(self.val, p, g) || !dual2_lanes_in_division_box(&self))
+        {
+            return power_wide(self, Self::from_value(p), g);
+        }
+        if self.val > 0.0 && self.val.is_finite() && p.is_finite() {
+            if !power_in_range(self.val, p, g) || !dual2_lanes_in_division_box(&self) {
+                return power_wide(self, Self::from_value(p), g) + Self::zero();
+            }
+            let x_qm1 = g / self.val;
+            return self.unary(g, p * x_qm1, p * (p - 1.0) * x_qm1 / self.val);
+        }
         let g1 = if self.val == 0.0 && p > 1.0 {
             0.0
-        } else if self.val >= f64::MIN_POSITIVE
-            && g.is_finite()
-            && g >= f64::MIN_POSITIVE
-            && p.is_finite()
-        {
-            p * (g / self.val)
         } else {
             p * self.val.powf(p - 1.0)
         };
         let g2 = if self.val == 0.0 && p > 2.0 {
             0.0
-        } else if self.val >= f64::MIN_POSITIVE
-            && g.is_finite()
-            && g >= f64::MIN_POSITIVE
-            && p.is_finite()
-        {
-            p * (p - 1.0) * (g / self.val) / self.val
         } else {
             p * (p - 1.0) * self.val.powf(p - 2.0)
         };
@@ -2255,137 +2507,45 @@ impl<const N: usize> Real for Dual2<N> {
         if !p.has_nonzero_derivative_lanes() {
             return self.powf(p.val);
         }
-        if self.val <= 0.0 && self.val.is_finite() {
-            let (g, fx, fp, [fxx, fxp, fpp]) = pow_nonpositive_base_partials(self.val, p.val);
-            let mut d1 = [0.0; N];
-            let mut d2 = [[0.0; N]; N];
-            for i in 0..N {
-                let tx = if self.d1[i] == 0.0 {
-                    0.0
-                } else {
-                    fx * self.d1[i]
-                };
-                let tp = if p.d1[i] == 0.0 { 0.0 } else { fp * p.d1[i] };
-                d1[i] = (tx + tp) + 0.0;
-                for j in 0..N {
-                    let t_x2 = if self.d2[i][j] == 0.0 {
-                        0.0
-                    } else {
-                        fx * self.d2[i][j]
-                    };
-                    let t_p2 = if p.d2[i][j] == 0.0 {
-                        0.0
-                    } else {
-                        fp * p.d2[i][j]
-                    };
-                    let t_xx = if self.d1[i] == 0.0 || self.d1[j] == 0.0 {
-                        0.0
-                    } else {
-                        (fxx * self.d1[i]) * self.d1[j]
-                    };
-                    let t_xp1 = if self.d1[i] == 0.0 || p.d1[j] == 0.0 {
-                        0.0
-                    } else {
-                        (fxp * self.d1[i]) * p.d1[j]
-                    };
-                    let t_xp2 = if self.d1[j] == 0.0 || p.d1[i] == 0.0 {
-                        0.0
-                    } else {
-                        (fxp * self.d1[j]) * p.d1[i]
-                    };
-                    let t_pp = if p.d1[i] == 0.0 || p.d1[j] == 0.0 {
-                        0.0
-                    } else {
-                        (fpp * self.d1[i]) * p.d1[j]
-                    };
-                    d2[i][j] = (t_x2 + t_p2 + t_xx + t_xp1 + t_xp2 + t_pp) + 0.0;
-                }
-            }
-            return Self { val: g, d1, d2 };
+        if negative_integer_power(self.val, p.val) {
+            return power_wide(self, p, self.val.powf(p.val));
         }
-        if self.val > 0.0 && self.val.is_finite() && p.val.is_finite() {
-            let x = self.val;
-            let q = p.val;
-            let (g, x_qm1, fx, ln_x, fp) = pow_positive_base_partials(x, q);
-            let fxx = if q == 0.0 || q == 1.0 {
-                0.0
-            } else if q == 2.0 {
-                2.0
-            } else if x >= f64::MIN_POSITIVE && x_qm1.is_finite() && x_qm1 >= f64::MIN_POSITIVE {
-                q * (q - 1.0) * (x_qm1 / x)
-            } else {
-                q * (q - 1.0) * x.powf(q - 2.0)
-            };
-            let fxp = if x_qm1 == 0.0 {
+        let (g, fx, fp, [fxx, fxp, fpp]) = if self.val <= 0.0 && self.val.is_finite() {
+            pow_nonpositive_base_partials(self.val, p.val)
+        } else if self.val > 0.0 && self.val.is_finite() && p.val.is_finite() {
+            let g = self.val.powf(p.val);
+            if !power_in_range(self.val, p.val, g)
+                || !dual2_lanes_in_division_box(&self)
+                || !dual2_lanes_in_division_box(&p)
+            {
+                return power_wide(self, p, g) + Self::zero();
+            }
+            let (fx, fp, h) = pow_positive_base_partials(self.val, p.val, g);
+            (g, fx, fp, h)
+        } else {
+            return (p * self.ln()).exp();
+        };
+        let first = |w: f64, u: f64| if u == 0.0 { 0.0 } else { w * u };
+        let second = |w: f64, u: f64, v: f64| {
+            if u == 0.0 || v == 0.0 {
                 0.0
             } else {
-                x_qm1 * q.mul_add(ln_x, 1.0)
-            };
-            let fpp = if fp == 0.0 { 0.0 } else { fp * ln_x };
-            let mut d1 = [0.0; N];
-            let mut d2 = [[0.0; N]; N];
-            for i in 0..N {
-                let tx = if self.d1[i] == 0.0 {
-                    0.0
-                } else {
-                    fx * self.d1[i]
-                };
-                let tp = if p.d1[i] == 0.0 { 0.0 } else { fp * p.d1[i] };
-                d1[i] = (tx + tp) + 0.0;
-                for j in 0..N {
-                    let t_x2 = if self.d2[i][j] == 0.0 {
-                        0.0
-                    } else {
-                        fx * self.d2[i][j]
-                    };
-                    let t_p2 = if p.d2[i][j] == 0.0 {
-                        0.0
-                    } else {
-                        fp * p.d2[i][j]
-                    };
-                    let t_xx = if self.d1[i] == 0.0 || self.d1[j] == 0.0 {
-                        0.0
-                    } else {
-                        (fxx * self.d1[i]) * self.d1[j]
-                    };
-                    let t_xp1 = if self.d1[i] == 0.0 || p.d1[j] == 0.0 {
-                        0.0
-                    } else {
-                        (fxp * self.d1[i]) * p.d1[j]
-                    };
-                    let t_xp2 = if self.d1[j] == 0.0 || p.d1[i] == 0.0 {
-                        0.0
-                    } else {
-                        (fxp * self.d1[j]) * p.d1[i]
-                    };
-                    let t_pp = if p.d1[i] == 0.0 || p.d1[j] == 0.0 {
-                        0.0
-                    } else {
-                        (fpp * p.d1[i]) * p.d1[j]
-                    };
-                    d2[i][j] = (t_x2 + t_p2 + t_xx + t_xp1 + t_xp2 + t_pp) + 0.0;
-                }
+                (w * u) * v
             }
-            let mut out = Self { val: g, d1, d2 };
-            if !out.all_lanes_finite() {
-                let fallback = (p * self.ln()).exp();
-                if !out.val.is_finite() {
-                    out.val = fallback.val;
-                }
-                for i in 0..N {
-                    if !out.d1[i].is_finite() {
-                        out.d1[i] = fallback.d1[i];
-                    }
-                    for j in 0..N {
-                        if !out.d2[i][j].is_finite() {
-                            out.d2[i][j] = fallback.d2[i][j];
-                        }
-                    }
-                }
-            }
-            return out;
-        }
-        (p * self.ln()).exp()
+        };
+        let d1 = core::array::from_fn(|i| first(fx, self.d1[i]) + first(fp, p.d1[i]) + 0.0);
+        let d2 = core::array::from_fn(|i| {
+            core::array::from_fn(|j| {
+                first(fx, self.d2[i][j])
+                    + first(fp, p.d2[i][j])
+                    + second(fxx, self.d1[i], self.d1[j])
+                    + second(fxp, self.d1[i], p.d1[j])
+                    + second(fxp, self.d1[j], p.d1[i])
+                    + second(fpp, p.d1[i], p.d1[j])
+                    + 0.0
+            })
+        });
+        Self { val: g, d1, d2 }
     }
     #[inline]
     fn mul_add(self, a: Self, b: Self) -> Self {
@@ -2396,23 +2556,19 @@ impl<const N: usize> Real for Dual2<N> {
     }
     #[inline]
     fn erf(self) -> Self {
-        let (first, second) = erf_partials(self.val);
-        self.unary(libm::erf(self.val), first, second)
+        DampedUnary::Erf.apply(self, |v, d, h| self.unary(v, d, h))
     }
     #[inline]
     fn erfc(self) -> Self {
-        let (first, second) = erf_partials(self.val);
-        self.unary(libm::erfc(self.val), -first, -second)
+        DampedUnary::Erfc.apply(self, |v, d, h| self.unary(v, d, h))
     }
     #[inline]
     fn norm_cdf(self) -> Self {
-        let p = pdf0(self.val);
-        self.unary(cdf0(self.val), p, -self.val * p)
+        DampedUnary::NormalCdf.apply(self, |v, d, h| self.unary(v, d, h))
     }
     #[inline]
     fn norm_pdf(self) -> Self {
-        let (p, first, second) = normal_pdf_jet(self.val);
-        self.unary(p, first, second)
+        DampedUnary::NormalPdf.apply(self, |v, d, h| self.unary(v, d, h))
     }
     #[inline]
     fn min_val(self, o: Self) -> Self {
@@ -2715,6 +2871,7 @@ mod tests {
             f64::NEG_INFINITY,
             f64::NAN,
             -f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_1234),
         ];
         let negs: Vec<f64> = samples.iter().map(|&x| -x).collect();
         samples.extend(negs);
@@ -2761,17 +2918,17 @@ mod tests {
 
         for &x in &samples {
             let (m_got, e_got) = frexp_bits(x);
-            let (m_exp, e_exp) = libm::frexp(x);
-            assert_eq!(e_got, e_exp, "frexp exp mismatch for {x:e}");
-            if m_exp.is_nan() {
-                assert!(m_got.is_nan(), "frexp NaN mismatch for {x:e}");
+            let (m_exp, e_exp) = if x == 0. || !x.is_finite() {
+                (x, 0)
             } else {
-                assert_eq!(
-                    m_got.to_bits(),
-                    m_exp.to_bits(),
-                    "frexp mantissa mismatch for {x:e}"
-                );
-            }
+                libm::frexp(x)
+            };
+            assert_eq!(e_got, e_exp, "frexp exp mismatch for {x:e}");
+            assert_eq!(
+                m_got.to_bits(),
+                m_exp.to_bits(),
+                "frexp mantissa mismatch for {x:e}"
+            );
             for &n in &shifts {
                 let got = scalbn_bits(x, n);
                 let exp = libm::scalbn(x, n);

@@ -54,6 +54,60 @@ pub(super) fn finite(x: f64) -> Result<f64> {
         .ok_or(MarketModelError::Numerical.into())
 }
 
+pub(super) fn identity(n: usize) -> std::result::Result<Vec<f64>, MarketModelError> {
+    let mut m = vec![0.; n.checked_mul(n).ok_or(MarketModelError::Shape)?];
+    for j in 0..n {
+        m[j * n + j] = 1.;
+    }
+    Ok(m)
+}
+
+pub(super) fn check_roots(
+    roots: &[Vec<f64>],
+    n: usize,
+    k: usize,
+) -> std::result::Result<(), MarketModelError> {
+    if k == 0
+        || k > n
+        || roots.len() != n
+        || roots.iter().any(|r| n.checked_mul(k) != Some(r.len()))
+    {
+        return Err(MarketModelError::Shape);
+    }
+    for (h, r) in roots.iter().enumerate() {
+        if r.iter().any(|x| !x.is_finite()) || r[..h * k].iter().any(|&x| x != 0.) {
+            return Err(MarketModelError::Domain);
+        }
+    }
+    Ok(())
+}
+
+// Slabs through the first fixing, in the supplied signed factor order.
+pub(super) fn swap_sd(roots: &[Vec<f64>], i: usize, k: usize) -> f64 {
+    roots[..=i]
+        .iter()
+        .flat_map(|r| &r[i * k..(i + 1) * k])
+        .copied()
+        .fold(0., f64::hypot)
+}
+
+pub(super) fn frozen_vol(
+    roots: &[Vec<f64>],
+    weights: &[f64],
+    i: usize,
+    k: usize,
+    reset: f64,
+) -> std::result::Result<f64, MarketModelError> {
+    let mut sd = 0.0_f64;
+    for slab in &roots[..=i] {
+        for f in 0..k {
+            let v = (i..weights.len()).fold(0., |v, j| weights[j].mul_add(slab[j * k + f], v));
+            sd = sd.hypot(v);
+        }
+    }
+    super::finite(sd / reset.sqrt())
+}
+
 impl CoterminalCalibration {
     /// Slab h ends at reset h. Its row-major N×K root must have zero expired
     /// rows. The prior total marginal variances specify the swaption quotes;
@@ -222,27 +276,18 @@ impl<'a> FitMarket<'a> {
             return Err(MarketModelError::Shape.into());
         }
         let k = swap_roots[0].len() / n;
-        if k == 0 || k > n || swap_roots.iter().any(|r| r.len() != n * k) {
-            return Err(MarketModelError::Shape.into());
-        }
+        check_roots(swap_roots, n, k)?;
         if max_iterations == 0
             || !(vol_tolerance.is_finite() && vol_tolerance > 0.0)
             || !displacement.is_finite()
             || reset_times.iter().any(|t| !t.is_finite() || *t <= 0.0)
             || reset_times.windows(2).any(|p| p[0] >= p[1])
             || caplet_vols.iter().any(|v| !v.is_finite() || *v < 0.0)
-            || swap_roots.iter().enumerate().any(|(h, r)| {
-                r.iter().any(|v| !v.is_finite()) || r[..h * k].iter().any(|v| *v != 0.0)
-            })
         {
             return Err(MarketModelError::Domain.into());
         }
         let d = ForwardDynamics::DisplacedLognormal(vec![displacement; n]);
-        let mut identity = vec![0.0; n.checked_mul(n).ok_or(MarketModelError::Shape)?];
-        for i in 0..n {
-            identity[i * n + i] = 1.0;
-        }
-        let w = curve.forward_factor_root(0, n, &identity, &d, &d)?;
+        let w = curve.forward_factor_root(0, n, &identity(n)?, &d, &d)?;
         let mut totals = vec![0.0; n];
         let mut swap_targets = vec![0.0; n];
         for i in 0..n {
@@ -268,19 +313,8 @@ impl<'a> FitMarket<'a> {
         let mut caps = vec![0.0; n];
         let mut swaps = vec![0.0; n];
         for i in 0..n {
-            let (mut c, mut s) = (0.0_f64, 0.0_f64);
-            for r in &roots[..=i] {
-                for f in 0..k {
-                    let mut v = 0.0;
-                    for j in i..n {
-                        v = w[i * n + j].mul_add(r[j * k + f], v);
-                    }
-                    c = c.hypot(v);
-                    s = s.hypot(r[i * k + f]);
-                }
-            }
-            caps[i] = finite(c / reset_times[i].sqrt())?;
-            swaps[i] = finite(s / reset_times[i].sqrt())?;
+            caps[i] = frozen_vol(roots, &w[i * n..(i + 1) * n], i, k, reset_times[i])?;
+            swaps[i] = finite(swap_sd(roots, i, k) / reset_times[i].sqrt())?;
         }
         Ok((caps, swaps))
     }
@@ -341,6 +375,21 @@ pub(super) fn norm(v: &[f64]) -> f64 {
     v.iter().copied().fold(0.0, f64::hypot)
 }
 
+// sqrt(r²−q²) for nonnegative radii. Avoid losing a representable
+// root, especially at q=0 where a single ULP can erase a signed solution.
+pub(super) fn residual_radius(r: f64, q: f64) -> f64 {
+    if q >= r {
+        return 0.;
+    }
+    if q == 0. {
+        return r;
+    }
+    if r + q == f64::INFINITY {
+        return (r - q).sqrt() * r.sqrt() * (1. + q / r).sqrt();
+    }
+    (r - q).sqrt() * (r + q).sqrt()
+}
+
 // Solve ||m+x v||=target in standard-deviation units. Check each candidate
 // against the unsquared equation, including flat, boundary and repeated roots.
 pub(super) fn fraction_roots(
@@ -394,10 +443,14 @@ pub(super) fn fraction_roots(
     if perp - target > tol * (mnorm + target) {
         return ([None, None], miss);
     }
-    let gap = (target - perp).max(0.0).sqrt() * (target + perp).sqrt();
+    let gap = residual_radius(target, perp);
     let q = -along - gap.copysign(along);
     let candidates = if q == 0.0 {
         [-along / vnorm, -along / vnorm]
+    } else if mnorm == target {
+        // The small root is exactly zero. Do not form 0 * infinity
+        // when the second profile has subnormal magnitude.
+        [q / vnorm, 0.0_f64.copysign(q)]
     } else {
         [
             q / vnorm,

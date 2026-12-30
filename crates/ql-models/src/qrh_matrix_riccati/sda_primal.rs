@@ -375,17 +375,35 @@ pub(super) fn sda_doubling_count(
         + u_abs * primal.rho.abs() * sqa_val * le_abs * (w_l1 + primal.b.abs())
         + (2.0 * q_abs * primal.a).sqrt() * le_abs * w_l1
         + 1.0;
+    base_doublings(scale, expiry)
+}
+
+// Keep the same base-step target for characteristic and cumulant
+// solvers. 2^1023 is the largest finite binary64 scaling factor.
+pub(super) fn base_doublings(scale: f64, expiry: f64) -> u32 {
     let target_steps = (expiry * scale / 0.01).ceil().max(1.0);
-    (target_steps.log2().ceil().max(0.0) as u32).clamp(4, 56)
+    (target_steps.log2().ceil() as u32).clamp(4, 1023)
 }
 
 /// Storage abstraction unifying zero-allocation fixed-size arrays (`n <= 4`) and
 /// dynamic `Vec` buffers (`n >= 5`) for the primal and holomorphic-adjoint SDA solvers.
 pub(super) trait SdaShape: Copy {
-    type VecN: Clone + Index<usize, Output = Complex<f64>> + IndexMut<usize>;
+    type VecN: Clone
+        + Index<usize, Output = Complex<f64>>
+        + IndexMut<usize>
+        + AsRef<[Complex<f64>]>
+        + AsMut<[Complex<f64>]>;
     type VecNP1: Clone + Index<usize, Output = Complex<f64>> + IndexMut<usize>;
-    type MatN: Clone + Index<usize, Output = Complex<f64>> + IndexMut<usize>;
-    type MatNP1: Clone + Index<usize, Output = Complex<f64>> + IndexMut<usize>;
+    type MatN: Clone
+        + Index<usize, Output = Complex<f64>>
+        + IndexMut<usize>
+        + AsRef<[Complex<f64>]>
+        + AsMut<[Complex<f64>]>;
+    type MatNP1: Clone
+        + Index<usize, Output = Complex<f64>>
+        + IndexMut<usize>
+        + AsRef<[Complex<f64>]>
+        + AsMut<[Complex<f64>]>;
     type SliceN: ?Sized + Index<usize, Output = Complex<f64>>;
     type SliceMatN: ?Sized + Index<usize, Output = Complex<f64>>;
     type SliceMatNP1: ?Sized + Index<usize, Output = Complex<f64>>;
@@ -399,13 +417,6 @@ pub(super) trait SdaShape: Copy {
     fn vec_np1(self) -> Self::VecNP1;
     fn mat_n(self) -> Self::MatN;
     fn mat_np1(self) -> Self::MatNP1;
-
-    fn vec_n_slice(b: &Self::VecN) -> &[Complex<f64>];
-    fn vec_n_mut(b: &mut Self::VecN) -> &mut [Complex<f64>];
-    fn mat_n_slice(b: &Self::MatN) -> &[Complex<f64>];
-    fn mat_n_mut(b: &mut Self::MatN) -> &mut [Complex<f64>];
-    fn mat_np1_slice(b: &Self::MatNP1) -> &[Complex<f64>];
-    fn mat_np1_mut(b: &mut Self::MatNP1) -> &mut [Complex<f64>];
 
     fn view_vec_n(self, s: &[Complex<f64>]) -> &Self::SliceN;
     fn view_mat_n(self, s: &[Complex<f64>]) -> &Self::SliceMatN;
@@ -458,31 +469,6 @@ impl<const N: usize, const NP1: usize, const N2: usize, const NP1_2: usize> SdaS
     #[inline(always)]
     fn mat_np1(self) -> Self::MatNP1 {
         [Complex::zero(); NP1_2]
-    }
-
-    #[inline(always)]
-    fn vec_n_slice(b: &Self::VecN) -> &[Complex<f64>] {
-        b.as_slice()
-    }
-    #[inline(always)]
-    fn vec_n_mut(b: &mut Self::VecN) -> &mut [Complex<f64>] {
-        b.as_mut_slice()
-    }
-    #[inline(always)]
-    fn mat_n_slice(b: &Self::MatN) -> &[Complex<f64>] {
-        b.as_slice()
-    }
-    #[inline(always)]
-    fn mat_n_mut(b: &mut Self::MatN) -> &mut [Complex<f64>] {
-        b.as_mut_slice()
-    }
-    #[inline(always)]
-    fn mat_np1_slice(b: &Self::MatNP1) -> &[Complex<f64>] {
-        b.as_slice()
-    }
-    #[inline(always)]
-    fn mat_np1_mut(b: &mut Self::MatNP1) -> &mut [Complex<f64>] {
-        b.as_mut_slice()
     }
 
     #[inline(always)]
@@ -546,31 +532,6 @@ impl SdaShape for DynShape {
     #[inline]
     fn mat_np1(self) -> Self::MatNP1 {
         vec![Complex::zero(); self.np1_2()]
-    }
-
-    #[inline(always)]
-    fn vec_n_slice(b: &Self::VecN) -> &[Complex<f64>] {
-        b.as_slice()
-    }
-    #[inline(always)]
-    fn vec_n_mut(b: &mut Self::VecN) -> &mut [Complex<f64>] {
-        b.as_mut_slice()
-    }
-    #[inline(always)]
-    fn mat_n_slice(b: &Self::MatN) -> &[Complex<f64>] {
-        b.as_slice()
-    }
-    #[inline(always)]
-    fn mat_n_mut(b: &mut Self::MatN) -> &mut [Complex<f64>] {
-        b.as_mut_slice()
-    }
-    #[inline(always)]
-    fn mat_np1_slice(b: &Self::MatNP1) -> &[Complex<f64>] {
-        b.as_slice()
-    }
-    #[inline(always)]
-    fn mat_np1_mut(b: &mut Self::MatNP1) -> &mut [Complex<f64>] {
-        b.as_mut_slice()
     }
 
     #[inline(always)]
@@ -643,19 +604,19 @@ impl<S: SdaShape> SdaStateF64<S> {
 
     #[inline]
     pub(super) fn fill_zero(&mut self) {
-        S::mat_np1_mut(&mut self.m_hat).fill(Complex::zero());
-        S::mat_n_mut(&mut self.e_mat).fill(Complex::zero());
-        S::vec_n_mut(&mut self.e_vec).fill(Complex::zero());
-        S::mat_n_mut(&mut self.g_mat).fill(Complex::zero());
+        self.m_hat.as_mut().fill(Complex::zero());
+        self.e_mat.as_mut().fill(Complex::zero());
+        self.e_vec.as_mut().fill(Complex::zero());
+        self.g_mat.as_mut().fill(Complex::zero());
         self.alpha = Complex::zero();
     }
 
     #[inline]
     pub(super) fn copy_from(&mut self, src: &Self) {
-        S::mat_np1_mut(&mut self.m_hat).copy_from_slice(S::mat_np1_slice(&src.m_hat));
-        S::mat_n_mut(&mut self.e_mat).copy_from_slice(S::mat_n_slice(&src.e_mat));
-        S::vec_n_mut(&mut self.e_vec).copy_from_slice(S::vec_n_slice(&src.e_vec));
-        S::mat_n_mut(&mut self.g_mat).copy_from_slice(S::mat_n_slice(&src.g_mat));
+        self.m_hat.as_mut().copy_from_slice(src.m_hat.as_ref());
+        self.e_mat.as_mut().copy_from_slice(src.e_mat.as_ref());
+        self.e_vec.as_mut().copy_from_slice(src.e_vec.as_ref());
+        self.g_mat.as_mut().copy_from_slice(src.g_mat.as_ref());
         self.alpha = src.alpha;
     }
 
@@ -925,41 +886,28 @@ impl<S: SdaShape> SdaCoeffsF64<S> {
     }
 }
 
-fn solve_riccati_sda_complex_f64_impl<S: SdaShape>(
+// Borrowed pre-swap values and intermediate products for the reverse sweep.
+pub(super) struct DoublingFrame<'a> {
+    pub(super) m_hat: &'a [Complex<f64>],
+    pub(super) e_mat: &'a [Complex<f64>],
+    pub(super) e_vec: &'a [Complex<f64>],
+    pub(super) g_mat: &'a [Complex<f64>],
+    pub(super) w_inv: &'a [Complex<f64>],
+    pub(super) pe: &'a [Complex<f64>],
+    pub(super) rhs_v: &'a [Complex<f64>],
+    pub(super) pv: &'a [Complex<f64>],
+    pub(super) mp: &'a [Complex<f64>],
+    pub(super) wg: &'a [Complex<f64>],
+}
+
+pub(super) fn sda_doublings<S: SdaShape>(
     shape: S,
-    primal: &QrhPrimalParams,
-    u_cf: Complex<f64>,
-    q: Complex<f64>,
-    expiry: f64,
-) -> Result<Complex<f64>, ModelsError> {
+    state: &mut SdaStateF64<S>,
+    k_double: u32,
+    mut record: impl FnMut(usize, DoublingFrame<'_>),
+) -> Result<(), ModelsError> {
     let n = shape.n();
     let np1 = shape.np1();
-    let coeffs = SdaCoeffsF64::build(shape, primal, u_cf, q);
-    let k_double = sda_doubling_count(primal, u_cf, q, expiry);
-    let h_base = expiry * 2.0_f64.powi(-(k_double as i32));
-
-    let mut state = SdaStateF64::initial(shape);
-    let mut base_st = SdaStateF64::zero(shape);
-    let mut tmp_st = SdaStateF64::zero(shape);
-    let mut k1 = SdaStateF64::zero(shape);
-    let mut k2 = SdaStateF64::zero(shape);
-    let mut k3 = SdaStateF64::zero(shape);
-    let mut k4 = SdaStateF64::zero(shape);
-
-    let sub_dt = h_base * 0.5;
-    let w_rk = sub_dt / 6.0;
-    for _ in 0..2 {
-        base_st.copy_from(&state);
-        coeffs.rhs_into(&base_st, &mut k1);
-        base_st.add_scaled(shape, &k1, sub_dt * 0.5, &mut tmp_st);
-        coeffs.rhs_into(&tmp_st, &mut k2);
-        base_st.add_scaled(shape, &k2, sub_dt * 0.5, &mut tmp_st);
-        coeffs.rhs_into(&tmp_st, &mut k3);
-        base_st.add_scaled(shape, &k3, sub_dt, &mut tmp_st);
-        coeffs.rhs_into(&tmp_st, &mut k4);
-        state.rk4_update(shape, &base_st, &k1, &k2, &k3, &k4, w_rk);
-    }
-
     let mut b_mat = shape.mat_n();
     let mut i_minus_b = shape.mat_n();
     let mut w_inv = shape.mat_n();
@@ -974,7 +922,7 @@ fn solve_riccati_sda_complex_f64_impl<S: SdaShape>(
     let mut ewg = shape.mat_n();
     let mut g_new = shape.mat_n();
 
-    for _ in 0..k_double {
+    for step in 0..k_double as usize {
         for i in 0..n {
             for j in 0..n {
                 let mut s = Complex::zero();
@@ -990,9 +938,8 @@ fn solve_riccati_sda_complex_f64_impl<S: SdaShape>(
                 i_minus_b[i * n + j] = diag - s;
             }
         }
-        let det_ib =
-            complex_lu_invert_and_det_f64(S::mat_n_slice(&i_minus_b), n, S::mat_n_mut(&mut w_inv))?;
-        let ln_det = unwrapped_ln_det_i_minus_b_f64(S::mat_n_slice(&b_mat), n, det_ib)?;
+        let det_ib = complex_lu_invert_and_det_f64(i_minus_b.as_ref(), n, w_inv.as_mut())?;
+        let ln_det = unwrapped_ln_det_i_minus_b_f64(b_mat.as_ref(), n, det_ib)?;
         state.alpha = state.alpha * 2.0 - ln_det * 0.5;
 
         for i in 0..n {
@@ -1103,11 +1050,65 @@ fn solve_riccati_sda_complex_f64_impl<S: SdaShape>(
             }
         }
 
+        record(
+            step,
+            DoublingFrame {
+                m_hat: state.m_hat.as_ref(),
+                e_mat: state.e_mat.as_ref(),
+                e_vec: state.e_vec.as_ref(),
+                g_mat: state.g_mat.as_ref(),
+                w_inv: w_inv.as_ref(),
+                pe: pe.as_ref(),
+                rhs_v: rhs_v.as_ref(),
+                pv: pv.as_ref(),
+                mp: mp.as_ref(),
+                wg: wg.as_ref(),
+            },
+        );
         std::mem::swap(&mut state.m_hat, &mut m_new);
         std::mem::swap(&mut state.e_mat, &mut e_new);
         std::mem::swap(&mut state.e_vec, &mut ev_new);
         std::mem::swap(&mut state.g_mat, &mut g_new);
     }
+
+    Ok(())
+}
+
+fn solve_riccati_sda_complex_f64_impl<S: SdaShape>(
+    shape: S,
+    primal: &QrhPrimalParams,
+    u_cf: Complex<f64>,
+    q: Complex<f64>,
+    expiry: f64,
+) -> Result<Complex<f64>, ModelsError> {
+    let np1 = shape.np1();
+    let coeffs = SdaCoeffsF64::build(shape, primal, u_cf, q);
+    let k_double = sda_doubling_count(primal, u_cf, q, expiry);
+    let h_base = expiry * 2.0_f64.powi(-(k_double as i32));
+
+    let mut state = SdaStateF64::initial(shape);
+    let mut base_st = SdaStateF64::zero(shape);
+    let mut tmp_st = SdaStateF64::zero(shape);
+    let mut k1 = SdaStateF64::zero(shape);
+    let mut k2 = SdaStateF64::zero(shape);
+    let mut k3 = SdaStateF64::zero(shape);
+    let mut k4 = SdaStateF64::zero(shape);
+
+    let sub_dt = h_base * 0.5;
+    let w_rk = sub_dt / 6.0;
+    for _ in 0..2 {
+        base_st.copy_from(&state);
+        coeffs.rhs_into(&base_st, &mut k1);
+        base_st.add_scaled(shape, &k1, sub_dt * 0.5, &mut tmp_st);
+        coeffs.rhs_into(&tmp_st, &mut k2);
+        base_st.add_scaled(shape, &k2, sub_dt * 0.5, &mut tmp_st);
+        coeffs.rhs_into(&tmp_st, &mut k3);
+        base_st.add_scaled(shape, &k3, sub_dt, &mut tmp_st);
+        coeffs.rhs_into(&tmp_st, &mut k4);
+        state.rk4_update(shape, &base_st, &k1, &k2, &k3, &k4, w_rk);
+    }
+
+    sda_doublings(shape, &mut state, k_double, |_, _| {})?;
 
     let mut quad = Complex::zero();
     for i in 0..np1 {

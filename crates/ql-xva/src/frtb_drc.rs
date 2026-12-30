@@ -5,9 +5,10 @@
 
 use crate::frtb_sbm_qccp::{
     FrtbSbmQccpErrorV17, FrtbSbmReportV17, FrtbSbmSpecV17, QccpReportV17, QccpSpecV17,
-    exact_quotient, try_compute_frtb_sbm_v17, try_compute_qccp_v17,
+    try_compute_frtb_sbm_v17, try_compute_qccp_v17,
 };
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff};
+use ql_math::sample_moments::OrderedSum;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -143,8 +144,9 @@ pub enum FrtbDrcInstrumentKind<T: Real = f64> {
         market_value: T,
         quarter_year_horizon: bool,
     },
-    /// Convertible bond decomposed per `MAR22.11` / `MAR22.15` by stripping the embedded
-    /// equity conversion option value from bond mark-to-market P&L before computing debt JTD.
+    /// Stripped debt leg only. Under MAR22.14 FAQ 2 a complete convertible
+    /// position also includes the embedded equity option. Supply its default
+    /// loss separately with its own seniority and maturity weight.
     ConvertibleBond {
         is_long: bool,
         debt_seniority: FrtbDrcSeniority,
@@ -354,8 +356,8 @@ struct ObligorAccumulator<T: Real> {
     default_risk_weight: f64,
     gross_long: T,
     gross_abs_short: T,
-    long_by_rank: [T; 4],
-    short_by_rank: [T; 4],
+    long_by_rank: [OrderedSum<T>; 4],
+    short_by_rank: [OrderedSum<T>; 4],
 }
 
 #[inline(never)]
@@ -476,12 +478,18 @@ fn raw_jtd_boxed<T: Real>(
                     && embedded_conversion_option_value.val() >= 0.0,
                 "ConvertibleBond notional/market/option values must be non-negative",
             )?;
-            // MAR22.11: strip embedded equity conversion option value from dirty CB price
-            // so equity option MTM cannot distort debt Jump-to-Default.
-            let mut floor_pnl = Box::new(*dirty_market_value - *embedded_conversion_option_value);
-            *floor_pnl -= *face_notional;
-            let mut raw = Box::new(*face_notional * debt_seniority.lgd());
-            *raw += *floor_pnl;
+            // Combine the face terms before rounding the stripped price.
+            let raw = Box::new(T::sum_products(&[
+                (ScaledJetCoeff::from_f64(1.), [*dirty_market_value]),
+                (
+                    ScaledJetCoeff::from_f64(-1.),
+                    [*embedded_conversion_option_value],
+                ),
+                (
+                    ScaledJetCoeff::from_f64(debt_seniority.lgd() - 1.),
+                    [*face_notional],
+                ),
+            ]));
             Ok((*is_long, *debt_seniority, w_mat, raw))
         }
     }
@@ -575,8 +583,8 @@ fn accumulate_drc_position<T: Real>(
             default_risk_weight: rw,
             gross_long: T::zero(),
             gross_abs_short: T::zero(),
-            long_by_rank: std::array::from_fn(|_| T::zero()),
-            short_by_rank: std::array::from_fn(|_| T::zero()),
+            long_by_rank: [OrderedSum::default(); 4],
+            short_by_rank: [OrderedSum::default(); 4],
         })
     });
 
@@ -592,9 +600,118 @@ fn accumulate_drc_position<T: Real>(
     let r = usize::from(seniority.rank());
     acc.gross_long += *scaled_long;
     acc.gross_abs_short += *scaled_abs_short;
-    acc.long_by_rank[r] += *scaled_long;
-    acc.short_by_rank[r] += *scaled_abs_short;
+    acc.long_by_rank[r].add(*scaled_long);
+    acc.short_by_rank[r].add(*scaled_abs_short);
+    if !acc.gross_long.all_lanes_finite()
+        || !acc.gross_abs_short.all_lanes_finite()
+        || !acc.long_by_rank[r].value().all_lanes_finite()
+        || !acc.short_by_rank[r].value().all_lanes_finite()
+    {
+        return Err(FrtbDrcError::Numerical(format!(
+            "non-finite gross JTD for '{}'",
+            pos.obligor_id
+        )));
+    }
     Ok(())
+}
+
+// MAR22 HBR is bounded even when the sum of two finite JTDs overflows.
+pub(crate) fn hedge_benefit_ratio<T: Real>(long: T, short: T) -> T {
+    let total = long.val() + short.val();
+    if total == 0.0 {
+        T::zero()
+    } else if total.is_finite() {
+        long / (long + short)
+    } else {
+        let half = long * 0.5;
+        half / (half + short * 0.5)
+    }
+}
+
+// MAR22.25, .33 and .44 differ in which trades enter the hedge ratio.
+// Keep the two gross sums separately, including any rounding residuals.
+pub(crate) struct JtdTotals<T: Real> {
+    gross: [OrderedSum<T>; 2],
+    pub(crate) weighted: [T; 2],
+}
+
+impl<T: Real> Default for JtdTotals<T> {
+    fn default() -> Self {
+        Self {
+            gross: [OrderedSum::default(); 2],
+            weighted: [T::zero(); 2],
+        }
+    }
+}
+
+impl<T: Real> JtdTotals<T> {
+    pub(crate) fn add(&mut self, long: bool, jtd: T, weight: T) {
+        let i = usize::from(!long);
+        self.gross[i].add(jtd);
+        self.weighted[i] += weight * jtd;
+    }
+
+    pub(crate) fn amounts(&self) -> [T; 2] {
+        self.gross.map(|x| x.value())
+    }
+
+    pub(crate) fn net(
+        &self,
+        hbr: T,
+        portfolio: Option<&[OrderedSum<T>; 2]>,
+        legs: impl Iterator<Item = (bool, T, T)> + Clone,
+    ) -> T {
+        let gross = portfolio.unwrap_or(&self.gross);
+        let [l, s] = gross.map(|x| x.value());
+        // Retain the uniform-weight identity for a short-dominated local
+        // bucket. Independently active weights need their individual terms.
+        if portfolio.is_none() && s.val() > l.val() {
+            let mut rows = legs.clone();
+            if let Some((_, _, first)) = rows.next()
+                && !first.has_nonzero_derivative_lanes()
+                && rows
+                    .all(|(_, _, rw)| rw.val() == first.val() && !rw.has_nonzero_derivative_lanes())
+            {
+                return l * hbr * first;
+            }
+        }
+        let [wl, ws] = self.weighted;
+        let ordinary = wl - hbr * ws;
+        if !ordinary.all_lanes_finite()
+            || ordinary.val().abs() > f64::EPSILON.sqrt() * wl.val().abs()
+        {
+            return ordinary;
+        }
+        let peak = l.val().max(s.val());
+        if peak == 0. || !peak.is_finite() {
+            return ordinary;
+        }
+        // WL − HBR·WS = (WL·L + WL·S − WS·L)/(L+S). Replay only
+        // close offsets. Keep each product intact until it has cancelled.
+        let exp = ql_math::scaled_math::frexp(peak).1.max(-1020);
+        let unit = ScaledJetCoeff::from_f64(1.).scale_exp2(-i64::from(exp));
+        let parts = gross.map(|x| {
+            let (hi, lo) = x.split_value();
+            if hi.all_lanes_finite() && lo.all_lanes_finite() {
+                [hi, lo]
+            } else {
+                [x.value(), T::zero()]
+            }
+        });
+        let mut products = vec![];
+        for (long, jtd, rw) in legs {
+            if jtd.val() == 0. && !jtd.has_nonzero_derivative_lanes() {
+                continue;
+            }
+            for &amount in parts[..if long { 2 } else { 1 }].iter().flatten() {
+                if amount.val() != 0. || amount.has_nonzero_derivative_lanes() {
+                    products.push((if long { unit } else { -unit }, [jtd, rw, amount]));
+                }
+            }
+        }
+        let denominator = T::sum_products(&[(unit, [l]), (unit, [s])]);
+        T::sum_products(&products) / denominator
+    }
 }
 
 #[inline(never)]
@@ -607,11 +724,8 @@ fn finalize_drc_bucket<T: Real>(
     kinks: &mut Vec<FrtbDrcKink>,
     nondiff: &mut bool,
 ) -> Result<(), FrtbDrcError> {
-    let mut sum_long = Box::new(T::zero());
-    let mut sum_abs_short = Box::new(T::zero());
-    let mut weighted_long = Box::new(T::zero());
-    let mut weighted_short = Box::new(T::zero());
-
+    let mut totals = Box::new(JtdTotals::default());
+    let first = obligor_reports.len();
     for (obligor_id, mut acc) in obligor_map {
         // MAR22.20–MAR22.21 seniority-ordered netting:
         // A short at rank `s` may offset a long at rank `l` iff `s <= l`.
@@ -620,20 +734,21 @@ fn finalize_drc_bucket<T: Real>(
         // regulatory offset without consuming junior shorts needed by junior longs.
         for l in (0..4).rev() {
             for s in (0..=l).rev() {
-                let lv = acc.long_by_rank[l].val();
-                let sv = acc.short_by_rank[s].val();
-                if lv > 0.0 && sv > 0.0 {
-                    if lv > sv {
-                        let s_val = acc.short_by_rank[s];
-                        acc.long_by_rank[l] -= s_val;
-                        acc.short_by_rank[s] = T::zero();
-                    } else if sv > lv {
-                        let l_val = acc.long_by_rank[l];
-                        acc.short_by_rank[s] -= l_val;
-                        acc.long_by_rank[l] = T::zero();
-                    } else {
-                        acc.long_by_rank[l] = T::zero();
-                        acc.short_by_rank[s] = T::zero();
+                let long = &mut acc.long_by_rank[l];
+                let short = &mut acc.short_by_rank[s];
+                if long.value().val() > 0. && short.value().val() > 0. {
+                    let (hi, lo) = short.split_value();
+                    long.add(-hi);
+                    long.add(-lo);
+                    let net = long.value();
+                    *short = OrderedSum::default();
+                    if net.val() < 0. {
+                        let (hi, lo) = long.split_value();
+                        short.add(-hi);
+                        short.add(-lo);
+                        *long = OrderedSum::default();
+                    } else if net.val() == 0. {
+                        *long = OrderedSum::default();
                         *nondiff = true;
                         kinks.push(FrtbDrcKink {
                             bucket: Some(bucket),
@@ -649,8 +764,8 @@ fn finalize_drc_bucket<T: Real>(
         let mut net_long = Box::new(T::zero());
         let mut net_abs_short = Box::new(T::zero());
         for r in 0..4 {
-            *net_long += acc.long_by_rank[r];
-            *net_abs_short += acc.short_by_rank[r];
+            *net_long += acc.long_by_rank[r].value();
+            *net_abs_short += acc.short_by_rank[r].value();
         }
         if !net_long.all_lanes_finite() || !net_abs_short.all_lanes_finite() {
             return Err(FrtbDrcError::Numerical(format!(
@@ -658,10 +773,9 @@ fn finalize_drc_bucket<T: Real>(
             )));
         }
 
-        *sum_long += *net_long;
-        *sum_abs_short += *net_abs_short;
-        *weighted_long += *net_long * acc.default_risk_weight;
-        *weighted_short += *net_abs_short * acc.default_risk_weight;
+        let rw = T::from_f64(acc.default_risk_weight);
+        totals.add(true, *net_long, rw);
+        totals.add(false, *net_abs_short, rw);
 
         obligor_reports.push(FrtbDrcObligorReport {
             bucket,
@@ -676,17 +790,19 @@ fn finalize_drc_bucket<T: Real>(
         });
     }
 
-    let mut denom = Box::new(*sum_long);
-    *denom += *sum_abs_short;
-    let wts = if denom.val() == 0.0 {
-        Box::new(T::zero())
-    } else {
-        Box::new(exact_quotient(*sum_long, *denom))
-    };
-    let wts_short = Box::new(*wts * *weighted_short);
-    let raw_bucket_drc = Box::new(*weighted_long - *wts_short);
+    let [sum_long, sum_abs_short] = totals.amounts();
+    let [weighted_long, weighted_short] = totals.weighted;
+    let wts = hedge_benefit_ratio(sum_long, sum_abs_short);
+    let raw_bucket_drc = totals.net(
+        wts,
+        None,
+        obligor_reports[first..].iter().flat_map(|o| {
+            let rw = T::from_f64(o.default_risk_weight);
+            [(true, o.net_long_jtd, rw), (false, o.net_abs_short_jtd, rw)]
+        }),
+    );
     let bucket_drc = if raw_bucket_drc.val() > 0.0 {
-        Box::new(*raw_bucket_drc)
+        Box::new(raw_bucket_drc)
     } else {
         if raw_bucket_drc.val() == 0.0 {
             *nondiff = true;
@@ -716,12 +832,12 @@ fn finalize_drc_bucket<T: Real>(
     *total_drc += *bucket_drc;
     bucket_reports.push(FrtbDrcBucketReport {
         bucket,
-        sum_long_jtd: *sum_long,
-        sum_abs_short_jtd: *sum_abs_short,
-        hedge_benefit_ratio_wts: *wts,
-        weighted_long_jtd: *weighted_long,
-        weighted_short_jtd: *weighted_short,
-        raw_drc: *raw_bucket_drc,
+        sum_long_jtd: sum_long,
+        sum_abs_short_jtd: sum_abs_short,
+        hedge_benefit_ratio_wts: wts,
+        weighted_long_jtd: weighted_long,
+        weighted_short_jtd: weighted_short,
+        raw_drc: raw_bucket_drc,
         drc_charge: *bucket_drc,
     });
     Ok(())

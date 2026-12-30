@@ -327,6 +327,708 @@ fn black_scholes_european_call_and_put_greeks_oracle() {
 }
 
 #[test]
+fn narrow_gbm_terminal_prices_and_greeks_keep_the_exercise_branch() {
+    let cfg = MlmcConfig {
+        max_level: 1,
+        min_samples: 4096,
+        seed: 4,
+        tolerance: 1.,
+    };
+    let alloc = MlmcFixedAllocation {
+        samples_per_level: vec![256, 8],
+        seed: 4,
+    };
+    let spot = 100.;
+    for scheme in [
+        GbmScheme::ExactLogEuler,
+        GbmScheme::EulerMaruyama,
+        GbmScheme::AntitheticMilstein,
+    ] {
+        for vol in [1e-12, 1e-18] {
+            let spec = GbmBasketMlmcSpec::single_asset(spot, vol, 0., 0., 1., 4, scheme);
+            let method = MlmcDiscontinuousMethod::PathwiseAndFirstStepLrm;
+            let payoff = MlmcPayoff::EuropeanCall { strike: spot };
+            let r = try_price_and_greeks_gbm_mlmc(&spec, &payoff, method, &cfg).unwrap();
+            // The first variation at zero volatility is S0 * Z on all grids.
+            let density = norm_pdf(0.);
+            let check = |x: &ql_mc::MlmcScalarEstimate, expected: f64| {
+                assert!(
+                    (x.value - expected).abs() <= 5. * x.standard_error + 1e-9 * expected,
+                    "{scheme:?} {vol:e}: {} vs {expected}",
+                    x.value
+                );
+            };
+            check(&r.price, spot * vol * density);
+            check(&r.delta, 0.5);
+            check(&r.vega, spot * density);
+            check(&r.gamma, density / (spot * vol));
+            let c = Dual2::<2>::from_value;
+            let ad = GbmBasketMlmcSpec::single_asset(
+                Dual2::variable(spot, 0),
+                Dual2::variable(vol, 1),
+                c(0.),
+                c(0.),
+                c(1.),
+                4,
+                scheme,
+            );
+            let p = try_price_gbm_mlmc_real(
+                &ad,
+                &MlmcPayoff::EuropeanCall { strike: c(spot) },
+                method,
+                &alloc,
+            )
+            .unwrap();
+            assert!(p.val > 0.);
+            assert!((p.d1[0] - 0.5).abs() < 1e-9);
+            assert!((p.d1[1] * vol / p.val - 1.).abs() < 1e-9);
+        }
+    }
+}
+
+#[test]
+fn naive_digital_keeps_the_sign_of_sub_ulp_moves() {
+    let alloc = MlmcFixedAllocation {
+        samples_per_level: vec![256, 8],
+        seed: 4,
+    };
+    for scheme in [
+        GbmScheme::ExactLogEuler,
+        GbmScheme::EulerMaruyama,
+        GbmScheme::AntitheticMilstein,
+    ] {
+        let spec = GbmBasketMlmcSpec::single_asset(100., 1e-18, 0., 0., 1., 4, scheme);
+        for p in [
+            MlmcPayoff::DigitalCall {
+                strike: 100.,
+                payout: 2.,
+            },
+            MlmcPayoff::DigitalPut {
+                strike: 100.,
+                payout: 2.,
+            },
+        ] {
+            let method = MlmcDiscontinuousMethod::NaiveIndicator;
+            assert_eq!(
+                try_price_gbm_mlmc_real(&spec, &p, method, &alloc).unwrap(),
+                1.
+            );
+            let cfg = MlmcConfig {
+                max_level: 1,
+                min_samples: 4096,
+                seed: 4,
+                tolerance: 1.,
+            };
+            let report = try_price_and_greeks_gbm_mlmc(&spec, &p, method, &cfg).unwrap();
+            assert_eq!(report.price.value, 1.);
+            assert!(
+                (report.delta.value.abs() * 1e-16 - norm_pdf(0.) * 2.).abs()
+                    < 5. * report.delta.standard_error * 1e-16 + 1e-14
+            );
+        }
+    }
+}
+
+#[test]
+fn narrow_vibrato_conditions_the_requested_finite_grid() {
+    // At level zero the first and last steps are exact. Both interior
+    // multipliers have deterministic limit 1 + r h for Euler and Milstein.
+    let rate = 0.2_f64;
+    let strike = 122.;
+    let h = 0.25;
+    assert!(100. * (2. * rate * h).exp() * (1. + rate * h).powi(2) < strike);
+    assert!(strike < 100. * rate.exp());
+    let alloc = MlmcFixedAllocation {
+        samples_per_level: vec![8],
+        seed: 4,
+    };
+    let payoff = MlmcPayoff::DigitalCall { strike, payout: 1. };
+    for vol in [f64::EPSILON.sqrt().next_up(), f64::EPSILON.sqrt(), 1e-18] {
+        for scheme in [
+            GbmScheme::ExactLogEuler,
+            GbmScheme::EulerMaruyama,
+            GbmScheme::AntitheticMilstein,
+        ] {
+            let spec = GbmBasketMlmcSpec::single_asset(100., vol, 0., rate, 1., 4, scheme);
+            let expected = if scheme == GbmScheme::ExactLogEuler {
+                (-rate).exp()
+            } else {
+                0.
+            };
+            for method in [
+                MlmcDiscontinuousMethod::VibratoSplit,
+                MlmcDiscontinuousMethod::VibratoAdaptiveBranch,
+            ] {
+                let p = try_price_gbm_mlmc_real(&spec, &payoff, method, &alloc).unwrap();
+                assert!(
+                    (p - expected).abs() < 1e-14,
+                    "{vol} {scheme:?} {method:?} {p}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_digital_scores_match_the_first_finite_grid_correction() {
+    // Condition on a single discrete multiplier 1 + sigma sqrt(h) Z
+    // between exact lognormal steps. Integrating the conditional Gaussian
+    // density at the ATM boundary gives the limits below. Milstein adds
+    // sigma² h (Z² - 1) / 2 and cancels that Euler correction.
+    let vol = 1e-18;
+    let spot = 100.;
+    let density = norm_pdf(0.);
+    for scheme in [
+        GbmScheme::ExactLogEuler,
+        GbmScheme::AntitheticMilstein,
+        GbmScheme::EulerMaruyama,
+    ] {
+        let spec = GbmBasketMlmcSpec::single_asset(spot, vol, 0., 0., 1., 2, scheme);
+        for (method, level, h) in [
+            (MlmcDiscontinuousMethod::NaiveIndicator, 0, 0.5),
+            (MlmcDiscontinuousMethod::VibratoSplit, 1, 0.25),
+            (MlmcDiscontinuousMethod::VibratoAdaptiveBranch, 1, 0.25),
+        ] {
+            let euler_h2 = if scheme == GbmScheme::EulerMaruyama {
+                h * h
+            } else {
+                0.
+            };
+            let vega = -0.5 * (1. - euler_h2) * density;
+            let gamma = -0.5 * (1. + 3. * euler_h2) * density;
+            let p = MlmcPayoff::DigitalCall {
+                strike: spot,
+                payout: 1.,
+            };
+            let measure = |target| {
+                try_estimate_mlmc_rates(&spec, &p, method, target, 1, 64, 10)
+                    .unwrap()
+                    .levels[level]
+                    .fine_mean
+            };
+            let close = |x: f64, expected: f64| {
+                assert!(
+                    (x - expected).abs() < 5e-14,
+                    "{scheme:?} {method:?} {x} vs {expected}"
+                )
+            };
+            close(measure(MlmcGreekTarget::Delta(0)) * spot * vol, density);
+            close(
+                measure(MlmcGreekTarget::Gamma(0)) * spot * spot * vol,
+                gamma,
+            );
+            close(measure(MlmcGreekTarget::Vega(0)), vega);
+            if level == 1 {
+                let c = Dual2::<2>::from_value;
+                let spec = GbmBasketMlmcSpec::single_asset(
+                    Dual2::variable(spot, 0),
+                    Dual2::variable(vol, 1),
+                    c(0.),
+                    c(0.),
+                    c(1.),
+                    2,
+                    scheme,
+                );
+                let alloc = MlmcFixedAllocation {
+                    samples_per_level: vec![4, 4],
+                    seed: 10,
+                };
+                let p = MlmcPayoff::DigitalCall {
+                    strike: c(spot),
+                    payout: c(1.),
+                };
+                let jet = try_price_gbm_mlmc_real(&spec, &p, method, &alloc).unwrap();
+                close(jet.d2[0][0] * spot * spot * vol, gamma);
+                close(jet.d1[1], vega);
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_basket_displacements_retain_correlation_and_gamma() {
+    let spot = 100.;
+    let vol = 1e-18;
+    let spec = GbmBasketMlmcSpec {
+        spots: vec![spot; 2],
+        vols: vec![vol; 2],
+        dividends: vec![0.; 2],
+        weights: vec![0.5; 2],
+        corr: vec![1., 0.5, 0.5, 1.],
+        rate: 0.,
+        maturity: 1.,
+        base_steps: 4,
+        scheme: GbmScheme::ExactLogEuler,
+    };
+    let method = MlmcDiscontinuousMethod::PathwiseAndFirstStepLrm;
+    let cfg = MlmcConfig {
+        max_level: 1,
+        min_samples: 4096,
+        seed: 4,
+        tolerance: 1.,
+    };
+    let p = MlmcPayoff::BasketCall { strike: spot };
+    let out = try_price_and_greeks_gbm_mlmc(&spec, &p, method, &cfg).unwrap();
+    // Linearizing at zero volatility gives (Z1 + Z2)/2, variance 3/4.
+    let width = spot * vol * 0.75_f64.sqrt();
+    assert!((out.price.value - width * norm_pdf(0.)).abs() <= 5. * out.price.standard_error);
+    for i in 0..2 {
+        assert!((out.deltas[i] - 0.25).abs() < 1e-12);
+        assert!((out.gammas[i] - 0.25 * norm_pdf(0.) / width).abs() <= 5. * out.gamma_ses[i]);
+    }
+    let alloc = MlmcFixedAllocation {
+        samples_per_level: vec![256, 8],
+        seed: 4,
+    };
+    assert!(try_price_gbm_mlmc_real(&spec, &p, method, &alloc).unwrap() > 0.);
+}
+
+#[test]
+fn conditioning_the_narrow_first_step_removes_linear_payoff_gamma() {
+    let cfg = MlmcConfig {
+        max_level: 1,
+        min_samples: 16,
+        seed: 4,
+        tolerance: 1.,
+    };
+    for scheme in [
+        GbmScheme::ExactLogEuler,
+        GbmScheme::EulerMaruyama,
+        GbmScheme::AntitheticMilstein,
+    ] {
+        let spec = GbmBasketMlmcSpec::single_asset(100., 1e-18, 0., 0.2, 1., 4, scheme);
+        let out = try_price_and_greeks_gbm_mlmc(
+            &spec,
+            &MlmcPayoff::EuropeanCall { strike: 90. },
+            MlmcDiscontinuousMethod::PathwiseAndFirstStepLrm,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(out.gamma.value, 0.);
+        assert_eq!(out.gamma.standard_error, 0.);
+    }
+}
+
+#[test]
+fn tolerance_cannot_rescale_an_integrated_constant_out_of_range() {
+    let spec =
+        GbmBasketMlmcSpec::single_asset(100., 1e-15, 0., 0., 1., 4, GbmScheme::ExactLogEuler);
+    for (payout, tolerance) in [(1e150, 1e-300), (1e-150, 1e300), (1e-250, 1e300)] {
+        let cfg = MlmcConfig {
+            max_level: 1,
+            min_samples: 16,
+            seed: 4,
+            tolerance,
+        };
+        let report = try_adaptive_mlmc_greek_gbm(
+            &spec,
+            &MlmcPayoff::DigitalCall {
+                strike: 90.,
+                payout,
+            },
+            MlmcDiscontinuousMethod::VibratoSplit,
+            MlmcGreekTarget::Price,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(report.value, payout);
+        assert_eq!(report.standard_error, 0.);
+        assert_eq!(report.diagnostics.report.levels[0].mean, payout);
+    }
+}
+
+#[test]
+fn narrow_digitals_partition_discounted_cash_and_keep_density_greeks() {
+    let cfg = MlmcConfig {
+        max_level: 1,
+        min_samples: 8,
+        seed: 4,
+        tolerance: 1.,
+    };
+    let (spot, rate, maturity, payout) = (100., 0.03_f64, 4., 7.);
+    let cash = payout * (-rate * maturity).exp();
+    for vol in [5e-9, 5e-13, 1e-16] {
+        let sd = 2. * vol;
+        let density = cash * norm_pdf(sd / 2.);
+        // Differentiate the lognormal tail at the forward strike.
+        let delta = density / (spot * sd);
+        let gamma = -delta / (2. * spot);
+        let vega = -density;
+        let check = |x: f64, expected: f64| {
+            assert!(
+                (x / expected - 1.).abs() < 5e-13,
+                "{vol}: {x} vs {expected}"
+            );
+        };
+        let gbm = GbmBasketMlmcSpec::single_asset(
+            spot,
+            vol,
+            rate,
+            rate,
+            maturity,
+            2,
+            GbmScheme::ExactLogEuler,
+        );
+        let heston = HestonMlmcSpec {
+            spot,
+            rate,
+            dividend: rate,
+            maturity,
+            v0: vol * vol,
+            theta: vol * vol,
+            kappa: 0.,
+            sigma_v: 0.,
+            rho: -0.75,
+            base_steps: 2,
+        };
+        for method in [
+            MlmcDiscontinuousMethod::VibratoSplit,
+            MlmcDiscontinuousMethod::VibratoAdaptiveBranch,
+        ] {
+            let mut prices = [0.; 2];
+            for (p, dir) in [
+                (
+                    MlmcPayoff::DigitalCall {
+                        strike: spot,
+                        payout,
+                    },
+                    1.,
+                ),
+                (
+                    MlmcPayoff::DigitalPut {
+                        strike: spot,
+                        payout,
+                    },
+                    -1.,
+                ),
+            ] {
+                for (i, est) in [
+                    try_price_and_greeks_gbm_mlmc(&gbm, &p, method, &cfg).unwrap(),
+                    try_price_and_greeks_heston_mlmc(&heston, &p, method, &cfg).unwrap(),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    prices[i] += est.price.value;
+                    check(est.price.value, cash * norm_cdf(-dir * sd / 2.));
+                    check(est.delta.value, dir * delta);
+                    check(est.gamma.value, dir * gamma);
+                    check(est.vega.value, dir * vega);
+                    assert_eq!(est.price.standard_error, 0.);
+                    assert!(est.total_work > 0.);
+                }
+            }
+            for total in prices {
+                check(total, cash);
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_heston_vega_survives_equal_rounded_tail_probabilities() {
+    let cfg = MlmcConfig {
+        max_level: 1,
+        min_samples: 64,
+        seed: 4,
+        tolerance: 1.,
+    };
+    let p = MlmcPayoff::DigitalCall {
+        strike: 100.,
+        payout: 1.,
+    };
+    let mut spec = HestonMlmcSpec {
+        spot: 100.,
+        rate: 0.,
+        dividend: 0.,
+        maturity: 1.,
+        v0: 1e-32,
+        theta: 1e-32,
+        kappa: 0.,
+        sigma_v: 1e-28,
+        rho: 0.,
+        base_steps: 2,
+    };
+    let price = |s: &HestonMlmcSpec| {
+        try_price_and_greeks_heston_mlmc(s, &p, MlmcDiscontinuousMethod::VibratoSplit, &cfg)
+            .unwrap()
+    };
+    let est = price(&spec);
+    assert!((est.vega.value + 0.5 * norm_pdf(0.)).abs() < 1e-11);
+
+    // At fixed theta the four-step Euler sensitivity of integrated variance
+    // contains the geometric sum of (1 - kappa h)^j over j = 0, ..., 3.
+    spec.kappa = 2.;
+    spec.sigma_v = 0.;
+    let decay = (1. + 0.5 + 0.25 + 0.125) / 4.;
+    assert!((price(&spec).vega.value + 0.5 * norm_pdf(0.) * decay).abs() < 1e-12);
+
+    // Even the smallest positive v0 remains a positive diffusion when
+    // multiplying v0 by an individual half step would round to zero.
+    spec.v0 = f64::from_bits(1);
+    spec.theta = spec.v0;
+    spec.kappa = 0.;
+    let est = price(&spec);
+    assert_eq!(est.price.value, 0.5);
+    assert!((est.delta.value * spec.v0.sqrt() * spec.spot - norm_pdf(0.)).abs() < 1e-12);
+}
+
+#[test]
+fn narrow_digital_derivatives_match_dual_and_reverse_tape() {
+    let alloc = MlmcFixedAllocation {
+        samples_per_level: vec![8, 4],
+        seed: 2,
+    };
+    let method = MlmcDiscontinuousMethod::VibratoSplit;
+    let (spot, vol) = (100., 1e-16);
+    let delta = norm_pdf(0.) / (spot * vol);
+    let vega = -0.5 * norm_pdf(0.);
+    let c = Dual2::<2>::from_value;
+    let spec = GbmBasketMlmcSpec::single_asset(
+        Dual2::variable(spot, 0),
+        Dual2::variable(vol, 1),
+        c(0.),
+        c(0.),
+        c(1.),
+        4,
+        GbmScheme::AntitheticMilstein,
+    );
+    let payoff = MlmcPayoff::DigitalCall {
+        strike: c(spot),
+        payout: c(1.),
+    };
+    let jet = try_price_gbm_mlmc_real(&spec, &payoff, method, &alloc).unwrap();
+    assert!((jet.val - 0.5).abs() < 1e-15);
+    assert!((jet.d1[0] / delta - 1.).abs() < 1e-12);
+    assert!((jet.d2[0][0] / delta + 0.5 / spot).abs() < 1e-15);
+    assert!((jet.d1[1] - vega).abs() < 1e-12);
+
+    let guard = TapeScope::guard();
+    let (s, v) = TapeScope::with_active(|t| (t.input(spot), t.input(vol)));
+    let c = TapeVar::<f64>::from_f64;
+    let spec = GbmBasketMlmcSpec::single_asset(
+        s,
+        v,
+        c(0.),
+        c(0.),
+        c(1.),
+        4,
+        GbmScheme::AntitheticMilstein,
+    );
+    let payoff = MlmcPayoff::DigitalCall {
+        strike: c(spot),
+        payout: c(1.),
+    };
+    let price = try_price_gbm_mlmc_real(&spec, &payoff, method, &alloc).unwrap();
+    let grad = TapeScope::gradient_from(price);
+    assert!((grad.gradient(s) / delta - 1.).abs() < 1e-12);
+    assert!((grad.gradient(v) - vega).abs() < 1e-12);
+    let before = TapeScope::with_active(|t| (t.tape_id, t.len(), t.mark()));
+    let mut invalid = spec;
+    invalid.rate = c(-1000.);
+    invalid.dividends[0] = invalid.rate;
+    assert!(matches!(
+        try_price_gbm_mlmc_real(&invalid, &payoff, method, &alloc),
+        Err(MlmcGreeksError::NonFinite(_))
+    ));
+    assert_eq!(
+        before,
+        TapeScope::with_active(|t| (t.tape_id, t.len(), t.mark()))
+    );
+    let _ = guard.stop();
+}
+
+#[test]
+fn conditional_heston_digital_vega_matches_repricing_on_the_same_paths() {
+    let cfg = MlmcConfig {
+        tolerance: 2.,
+        max_level: 2,
+        min_samples: 256,
+        seed: 4,
+    };
+    let p = MlmcPayoff::DigitalCall {
+        strike: 99.,
+        payout: 1.,
+    };
+    for rho in [-0.7, 0., 0.9] {
+        let price = |sigma: f64| {
+            let h = HestonMlmcSpec {
+                spot: 100.,
+                rate: 0.03,
+                dividend: 0.01,
+                maturity: 1.,
+                v0: sigma * sigma,
+                kappa: 1.5,
+                theta: 0.04,
+                sigma_v: 0.17,
+                rho,
+                base_steps: 4,
+            };
+            try_price_and_greeks_heston_mlmc(&h, &p, MlmcDiscontinuousMethod::VibratoSplit, &cfg)
+                .unwrap()
+        };
+        let bump = 1e-6;
+        let fd = (price(0.2 + bump).price.value - price(0.2 - bump).price.value) / (2. * bump);
+        assert!((price(0.2).vega.value - fd).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn mlmc_variance_slope_is_invariant_to_digital_payout_units() {
+    let spec =
+        GbmBasketMlmcSpec::single_asset(100., 0.2, 0., 0.03, 1., 4, GbmScheme::AntitheticMilstein);
+    let beta = |payout| {
+        try_estimate_mlmc_rates(
+            &spec,
+            &MlmcPayoff::DigitalCall {
+                strike: 100.,
+                payout,
+            },
+            MlmcDiscontinuousMethod::VibratoSplit,
+            MlmcGreekTarget::Price,
+            3,
+            64,
+            123,
+        )
+        .unwrap()
+        .beta
+    };
+    assert!((beta(1.) - beta(1e-170)).abs() < 1e-11);
+}
+
+#[test]
+fn adaptive_mlmc_digital_accepts_representable_subnormal_cash_units() {
+    let spec =
+        GbmBasketMlmcSpec::single_asset(100., 0.2, 0., 0.03, 1., 4, GbmScheme::ExactLogEuler);
+    let estimate = |unit| {
+        let cfg = MlmcConfig {
+            tolerance: unit,
+            max_level: 1,
+            min_samples: 64,
+            seed: 33,
+        };
+        try_adaptive_mlmc_greek_gbm(
+            &spec,
+            &MlmcPayoff::DigitalCall {
+                strike: 100.,
+                payout: unit,
+            },
+            MlmcDiscontinuousMethod::VibratoSplit,
+            MlmcGreekTarget::Price,
+            &cfg,
+        )
+        .unwrap()
+    };
+    let expected = estimate(1.);
+    let unit = 1e-310;
+    let tiny = estimate(unit);
+    assert!((tiny.value / unit - expected.value).abs() < 1e-11);
+    assert!((tiny.standard_error / unit - expected.standard_error).abs() < 1e-11);
+}
+
+#[test]
+fn digital_and_monitored_barrier_vega_differentiate_the_finite_grid() {
+    // At level zero only the second half-step is approximate. Vibrato
+    // level one has one approximate quarter-step between exact Gaussians.
+    // Integrate over that single step and bump the conditional price.
+    let sigma = 0.65;
+    let bump = 1e-4;
+    for scheme in [GbmScheme::AntitheticMilstein, GbmScheme::EulerMaruyama] {
+        let price = |vol: f64, h: f64, barrier_put: bool| {
+            let sd = vol * (1. - h).sqrt();
+            let dz = 20. / 8192.;
+            (0..8192)
+                .map(|i| {
+                    let z = -10. + (i as f64 + 0.5) * dz;
+                    let x = vol * h.sqrt() * z;
+                    let mut m = 1. + x;
+                    if scheme == GbmScheme::AntitheticMilstein {
+                        m += 0.5 * (x * x - vol * vol * h);
+                    }
+                    m = m.max(1e-12);
+                    let cutoff = |strike: f64| (strike / 100.).ln() / sd + sd * 0.5;
+                    let pv = if barrier_put {
+                        // B < S1, B < S1*m < K.
+                        let lo = cutoff(80. / m.min(1.));
+                        let hi = cutoff(110. / m);
+                        if hi <= lo {
+                            0.
+                        } else {
+                            110. * (norm_cdf(hi) - norm_cdf(lo))
+                                - 100. * m * (norm_cdf(hi - sd) - norm_cdf(lo - sd))
+                        }
+                    } else {
+                        norm_cdf(-cutoff(80. / m))
+                    };
+                    pv * norm_pdf(z) * dz
+                })
+                .sum::<f64>()
+        };
+        let spec = GbmBasketMlmcSpec::single_asset(100., sigma, 0., 0., 1., 2, scheme);
+        for (method, barrier_put) in [
+            (MlmcDiscontinuousMethod::NaiveIndicator, true),
+            (MlmcDiscontinuousMethod::NaiveIndicator, false),
+            (MlmcDiscontinuousMethod::VibratoSplit, false),
+            (MlmcDiscontinuousMethod::VibratoAdaptiveBranch, false),
+        ] {
+            let naive = method == MlmcDiscontinuousMethod::NaiveIndicator;
+            let h = if naive { 0.5 } else { 0.25 };
+            let reference = (price(sigma + bump, h, barrier_put)
+                - price(sigma - bump, h, barrier_put))
+                / (2. * bump);
+            let run = |payoff| {
+                try_estimate_mlmc_rates(
+                    &spec,
+                    &payoff,
+                    method,
+                    MlmcGreekTarget::Vega(0),
+                    1,
+                    8192,
+                    2,
+                )
+                .unwrap()
+            };
+            let report = if barrier_put {
+                run(MlmcPayoff::DownAndOutPut {
+                    strike: 110.,
+                    barrier: 80.,
+                })
+            } else {
+                let call = run(MlmcPayoff::DigitalCall {
+                    strike: 80.,
+                    payout: 1.,
+                });
+                let unit = 2_f64.powi(200);
+                let put = run(MlmcPayoff::DigitalPut {
+                    strike: 80.,
+                    payout: unit,
+                });
+                for (a, b) in call.levels.iter().zip(&put.levels) {
+                    assert_eq!(a.mean, -b.mean / unit);
+                    assert_eq!(a.mean_se, b.mean_se / unit);
+                    assert_eq!(a.cost, b.cost);
+                }
+                call
+            };
+            let l0 = &report.levels[0];
+            let l1 = &report.levels[1];
+            assert_eq!(l0.cost, 4.);
+            let (estimate, se) = if naive {
+                assert_eq!(l1.cost, if barrier_put { 10. } else { 6. });
+                (l0.mean, l0.mean_se)
+            } else {
+                assert_eq!(l0.mean_se, 0.);
+                (l0.mean + l1.mean, l1.mean_se)
+            };
+            assert!(
+                (estimate - reference).abs() < 4. * se + 1e-7,
+                "{scheme:?} {method:?} barrier={barrier_put}: {estimate} +/- {se}, expected {reference}"
+            );
+        }
+    }
+}
+
+#[test]
 fn black_scholes_digital_call_and_put_vibrato_oracle() {
     let (s0, k, vol, t, r, q, payout) = (100.0, 98.0, 0.25, 1.0, 0.05, 0.01, 10.0);
     let spec = GbmBasketMlmcSpec::single_asset(s0, vol, q, r, t, 4, GbmScheme::AntitheticMilstein);
@@ -409,6 +1111,143 @@ fn black_scholes_digital_call_and_put_vibrato_oracle() {
 // ---------------------------------------------------------------------------
 // 2. Reiner-Rubinstein (1991) Continuous Knock-Out Barrier Oracles
 // ---------------------------------------------------------------------------
+
+#[test]
+fn adjacent_barrier_price_recovers_the_surviving_side_delta() {
+    let spot = 100_f64;
+    let barrier = spot.next_down();
+    let method = MlmcDiscontinuousMethod::BrownianBridgeBarrier;
+    let spec = GbmBasketMlmcSpec::single_asset(spot, 0.2, 0., 0., 1., 2, GbmScheme::ExactLogEuler);
+    let payoff = MlmcPayoff::DownAndOutCall {
+        strike: 80.,
+        barrier,
+    };
+    let cfg = MlmcConfig {
+        seed: 1,
+        max_level: 2,
+        min_samples: 64,
+        tolerance: 1.,
+    };
+    let report = try_price_and_greeks_gbm_mlmc(&spec, &payoff, method, &cfg).unwrap();
+    // At knock-out the value vanishes. Just inside, the first bridge
+    // probability is linear in the spot gap to first order on each path.
+    let check = |value: f64, delta: f64| {
+        assert!(delta > 0.);
+        assert!((value / ((spot - barrier) * delta) - 1.).abs() < 1e-12);
+    };
+    check(report.price.value, report.delta.value);
+    for sigma_v in [0., 0.17, 0.8] {
+        let heston = HestonMlmcSpec {
+            spot,
+            rate: 0.,
+            dividend: 0.,
+            maturity: 1.,
+            v0: 0.04,
+            theta: 0.04,
+            kappa: 1.,
+            sigma_v,
+            rho: -0.4,
+            base_steps: 2,
+        };
+        let report = try_price_and_greeks_heston_mlmc(&heston, &payoff, method, &cfg).unwrap();
+        check(report.price.value, report.delta.value);
+    }
+    let d = Dual::<1>::from_value;
+    let spec = GbmBasketMlmcSpec::single_asset(
+        Dual::variable(spot, 0),
+        d(0.2),
+        d(0.),
+        d(0.),
+        d(1.),
+        2,
+        spec.scheme,
+    );
+    let payoff = MlmcPayoff::DownAndOutCall {
+        strike: d(80.),
+        barrier: d(barrier),
+    };
+    let alloc = MlmcFixedAllocation {
+        samples_per_level: vec![16, 8],
+        seed: 1,
+    };
+    let pv = try_price_gbm_mlmc_real(&spec, &payoff, method, &alloc).unwrap();
+    check(pv.val, pv.d[0]);
+}
+
+#[test]
+fn mlmc_discounted_forward_controls_survive_overflowing_growth() {
+    let method = MlmcDiscontinuousMethod::PathwiseAndFirstStepLrm;
+    let cfg = MlmcConfig {
+        seed: 1,
+        max_level: 2,
+        min_samples: 64,
+        tolerance: 1.,
+    };
+    let gbm =
+        GbmBasketMlmcSpec::single_asset(0.01, 0.01, 0., 710., 1., 2, GbmScheme::ExactLogEuler);
+    let heston = HestonMlmcSpec {
+        spot: 0.01,
+        rate: 710.,
+        dividend: 0.,
+        maturity: 1.,
+        v0: 0.0001,
+        theta: 0.0001,
+        kappa: 1.,
+        sigma_v: 0.,
+        rho: -0.4,
+        base_steps: 2,
+    };
+    let payoff = MlmcPayoff::EuropeanCall { strike: 0.01 };
+    for estimate in [
+        try_price_and_greeks_gbm_mlmc(&gbm, &payoff, method, &cfg).unwrap(),
+        try_price_and_greeks_heston_mlmc(&heston, &payoff, method, &cfg).unwrap(),
+    ] {
+        // The discounted strike is subnormal. Each path is linear in spot.
+        assert!((estimate.price.value - heston.spot).abs() < 5. * estimate.price.standard_error);
+        assert!((estimate.price.value / heston.spot - estimate.delta.value).abs() < 1e-13);
+        assert!(estimate.gamma.value.is_finite() && estimate.vega.value.is_finite());
+    }
+}
+
+#[test]
+fn mlmc_fixed_allocation_averages_large_digital_payouts_before_overflow() {
+    let d = Dual::<1>::from_value;
+    let spec = GbmBasketMlmcSpec::single_asset(
+        d(100.),
+        d(0.02),
+        d(0.),
+        d(0.),
+        d(1.),
+        2,
+        GbmScheme::ExactLogEuler,
+    );
+    let alloc = MlmcFixedAllocation {
+        samples_per_level: vec![8, 8],
+        seed: 1,
+    };
+    for (payout, sensitivity) in [(1e308, 1.), (1., 1e308)] {
+        let cash = Dual {
+            val: payout,
+            d: [sensitivity],
+        };
+        let payoff = MlmcPayoff::DigitalCall {
+            strike: d(1.),
+            payout: cash,
+        };
+        for method in [
+            MlmcDiscontinuousMethod::NaiveIndicator,
+            MlmcDiscontinuousMethod::VibratoSplit,
+            MlmcDiscontinuousMethod::VibratoAdaptiveBranch,
+        ] {
+            assert_eq!(
+                try_price_gbm_mlmc_real(&spec, &payoff, method, &alloc)
+                    .unwrap()
+                    .into_parts(),
+                cash.into_parts()
+            );
+        }
+    }
+}
 
 #[test]
 fn reiner_rubinstein_continuous_barrier_greeks_oracle() {

@@ -3,7 +3,7 @@ use super::{
     CpiBondDates, CpiBondPrincipal, CpiBondQuote, DatedCpiBond, DatedCpiBondError,
     DatedCpiBondValue,
 };
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
 use ql_curves::{CashflowDiscount, DatedCashflowError, YieldTermStructure};
 use ql_inflation::{DatedCpiError, MonthlyCpiHistory};
 use ql_time::{Date, DayCounter};
@@ -134,7 +134,6 @@ impl DatedCpiBond {
         let obs = self.observations.last().ok_or(InvalidValue)?;
         let first = obs.first_month();
         let second = obs.second_month();
-        let w = second.map_or(0., |(_, w)| w);
         let index = &self.terms.index;
         let a = index.historical_level(first, as_of, h)?;
         let b = if let Some((d, _)) = second {
@@ -142,31 +141,29 @@ impl DatedCpiBond {
         } else {
             None
         };
-        if let Some(x) = a
-            && (second.is_none() || b.is_some())
-        {
-            let level = x + (b.unwrap_or(x) - x) * w;
-            let ratio = self.checked_ratio(level).ok_or(InvalidValue)?;
-            return Ok(T::from_f64((-real).mul_add(ratio, face).max(0.)));
-        }
-        // Only unresolved contributions enter the conditional basket.
-        let (known_part, weight, fst, snd) = match (a, b, second) {
-            (Some(x), None, Some((d, _))) => ((1. - w) * (x / base), w, (d, 1.), None),
-            (None, Some(y), _) => (w * (y / base), 1. - w, (first, 1.), None),
-            (None, None, _) => (0., 1., (first, 1. - w), second),
-            _ => return Err(InvalidValue),
-        };
-        if !known_part.is_finite() {
-            return Err(InvalidValue);
-        }
-        let shortfall = (-real).mul_add(known_part, face);
-        // Unobserved CPI levels are positive: known cash alone can eliminate the put.
-        if shortfall <= 0. {
+        let (left, right) = self.terminal_weights();
+        let n = left + right;
+        let w = Wide::from_f64;
+        let denominator = w(base) * n;
+        let observed = w(a.unwrap_or(0.)) * left + w(b.unwrap_or(0.)) * right;
+        let shortfall = denominator * face - observed * real;
+        // A known print alone can exhaust the protection. Remaining monthly
+        // observations are positive, so no additional law is needed then.
+        if shortfall.hi <= 0. {
             return Ok(T::zero());
         }
-        let scale = real * weight;
-        let strike = shortfall / scale;
-        if !strike.is_finite() || strike <= 0. {
+        let (remaining, fst, snd) = match (a, b, second) {
+            (Some(_), None, Some((month, _))) => (right, (month, 1.), None),
+            (None, Some(_), _) => (left, (first, 1.), None),
+            (None, None, _) => (n, (first, left / n), second),
+            _ => return Ok(T::from_f64((shortfall / denominator).to_f64())),
+        };
+        let known_part = (observed / denominator).to_f64();
+        let weight = remaining / n;
+        let scale = w(real) * remaining / n;
+        let basket_strike = shortfall / (w(real) * base * remaining);
+        let strike = basket_strike.to_f64();
+        if !known_part.is_finite() || !strike.is_finite() || strike <= 0. {
             return Err(InvalidValue);
         }
         let v = law(CpiFloorExposure {
@@ -182,9 +179,13 @@ impl DatedCpiBond {
         if !v.mean_ratio.all_lanes_finite() || v.mean_ratio.val() <= 0. {
             return Err(InvalidValue);
         }
-        let unit = v.model.unit_price(
+        // The basket strike can round to the mean despite a nonzero cash
+        // shortfall. Subtract the unrounded strike for both option models.
+        let gap = T::sum_products(&[(w(1.), [v.mean_ratio]), (-basket_strike, [T::one()])]);
+        let unit = v.model.unit_price_with_difference(
             v.mean_ratio,
             T::from_f64(strike),
+            gap,
             1.,
             v.total_std_dev,
             false,
@@ -192,7 +193,7 @@ impl DatedCpiBond {
         if unit.val() > strike {
             return Err(InvalidValue);
         } // inconsistent with positive CPI
-        let amount = unit * scale;
+        let amount = T::sum_products(&[(scale, [unit])]);
         if !amount.all_lanes_finite() {
             return Err(InvalidValue);
         }

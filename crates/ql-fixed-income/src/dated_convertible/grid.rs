@@ -1,11 +1,13 @@
 use super::{tree::Transition, *};
+use ql_ad::ScaledJetCoeff as Wide;
+use ql_math::scaled_math::scaled_exp;
 
 #[derive(Default, Copy, Clone)]
 pub(super) struct Mark {
     pub coupon: f64,
     pub detach: f64,
     pub put: Option<f64>,
-    pub start: Option<(Option<f64>, bool)>,
+    pub start: Option<f64>,
     pub end: Option<(f64, bool)>,
 }
 impl Mark {
@@ -102,15 +104,14 @@ impl Grid {
         // The fixed reserve grows at the same deterministic forward carry as the
         // residual stock, then drops by cash on ex-date (escrow model, not a spot-jump solver).
         let growth = |lo, hi| {
-            Ok::<_, E>(
-                eq.carry.relative_discount(lo, hi)? / eq.risk_free.relative_discount(lo, hi)?,
-            )
+            let carry = eq.carry.log_discount_change(lo, hi)?;
+            let rf = eq.risk_free.log_discount_change(lo, hi)?;
+            Ok::<_, E>(Wide::from_f64(carry) - Wide::from_f64(rf))
         };
         let mut reserve = vec![0.; ds.len()];
         for i in (1..ds.len()).rev() {
-            reserve[i - 1] = checked(
-                (reserve[i] + div.get(&ds[i]).copied().unwrap_or(0.)) / growth(ds[i - 1], ds[i])?,
-            )?;
+            let cash = reserve[i] + div.get(&ds[i]).copied().unwrap_or(0.);
+            reserve[i - 1] = checked((scaled_exp(-growth(ds[i - 1], ds[i])?) * cash).to_f64())?;
         }
         let s = m.spot
             - if m.spot_side == EquitySpotSide::Cum {
@@ -118,12 +119,12 @@ impl Grid {
             } else {
                 0.
             };
-        let mut base = s - reserve[0];
+        let base = s - reserve[0];
         if !base.is_finite() || base <= 0. {
             return Err(E::Terms("nonpositive spot net of the dividend reserve"));
         }
         let var = eq.variance.variance_increment(a, end)?;
-        let days = f64::from(end - a);
+        let days = f64::from(end.days()) - f64::from(a.days());
         let h = 2. * (0.5 * ((var / resolution as f64).exp_m1() * 3.).sqrt()).asinh();
         if !h.is_finite() || var > 0. && h == 0. {
             return Err(E::Numerical);
@@ -165,9 +166,12 @@ impl Grid {
         )];
         let mut edges = vec![];
         let mut width = 0;
+        // Apply cumulative log carry to the starting equity in one product.
+        // A growth factor can round to one before the stock gain rounds away.
+        let mut accumulated = Wide::ZERO;
         for (i, w) in ds.windows(2).enumerate() {
             let (lo, hi) = (w[0], w[1]);
-            let delta = f64::from(hi - lo);
+            let delta = f64::from(hi.days()) - f64::from(lo.days());
             let v = eq.variance.variance_increment(lo, hi)?;
             let portion = if var == 0. { 0. } else { v / var };
             let n = (resolution as f64 * (delta / days).max(portion))
@@ -196,9 +200,9 @@ impl Grid {
                 let trans = Transition::new(h, vv, r, c)?;
                 width += usize::from(trans.stochastic());
                 edges.push(trans);
-                let f = k as f64 * dt;
                 let finish = k == n;
-                let g = if finish { growth } else { growth.powf(f) };
+                let f = if finish { 1. } else { k as f64 * dt };
+                let g = growth * f;
                 layers.push(layer(
                     if finish {
                         f64::from(hi.days())
@@ -207,11 +211,11 @@ impl Grid {
                     },
                     finish.then_some(hi),
                     width,
-                    checked(base * g)?,
+                    checked((scaled_exp(accumulated + g) * base).to_f64())?,
                     if finish {
                         reserve[i + 1]
                     } else {
-                        checked(reserve[i] * g)?
+                        checked((scaled_exp(g) * reserve[i]).to_f64())?
                     },
                     (
                         checked(r0 * rf.powf(f))?,
@@ -220,7 +224,7 @@ impl Grid {
                     ),
                 ));
             }
-            base = checked(base * growth)?;
+            accumulated = accumulated + growth;
         }
         Ok(Self { layers, edges, h })
     }

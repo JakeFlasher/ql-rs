@@ -1,12 +1,10 @@
-//! Radix-2 FFT, damped Fourier–COS tranche pricer, and exact $k$-th-to-default.
+//! Radix-2 FFT, damped Fourier–COS tranche pricer, and $k$-th-to-default.
 
 use super::{
-    BaselineOps, CK_A21, CK_A31, CK_A32, CK_A41, CK_A42, CK_A43, CK_A51, CK_A52, CK_A53, CK_A54,
-    CK_A61, CK_A62, CK_A63, CK_A64, CK_A65, CK_B1, CK_B3, CK_B4, CK_B6, ComplexOps, HResult,
-    HawkesComplex, HawkesContagionError, HawkesContagionParams, HawkesJumpDistribution,
-    HawkesRiccatiConfig, HawkesScalar, JumpDistOps, ParamsOps, build_tau_grid,
-    compute_moments_inner, lincomb, linear_b0, linear_ib0, lookup_tau_idx,
-    solve_riccati_multi_horizon, zero_self_cumulants_multi,
+    BaselineOps, ComplexOps, HResult, HawkesComplex, HawkesContagionError, HawkesContagionParams,
+    HawkesJumpDistribution, HawkesRiccatiConfig, HawkesScalar, JumpDistOps, ParamsOps,
+    baseline_moments, baseline_transform, build_tau_grid, cash_karp_step, compute_moments_inner,
+    linear_b0, log_riccati_multi_horizon, lookup_tau_idx, zero_self_cumulants_multi,
 };
 use crate::ProtectionSide;
 use ql_ad::{Real, TapeScope};
@@ -63,7 +61,9 @@ fn radix2_fft<S: HawkesScalar>(buf: &mut [HawkesComplex<S>], inverse: bool) {
 /// Inversion method selector for synthetic CDO tranche expected loss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HawkesInversionMethod {
-    /// Exact lattice DFT for `Fixed` severities; damped Fourier–COS ($\alpha > 0$) for continuous/general severities.
+    /// Use counts for fixed severities, with damped Fourier–COS for oversized
+    /// count grids and other severities. When the first fixed loss exhausts
+    /// every requested layer, use the probability of at least one arrival.
     Auto,
     /// Forces damped Fourier–COS inversion of $\mathbb{E}[e^{(-\alpha + i\omega) L_t}]$ with $\alpha > 0$.
     DampedCos,
@@ -101,7 +101,20 @@ pub struct HawkesFourierConfig {
     /// stability bound $\alpha \cdot K_{\max} \le 16.0$.
     pub damping_alpha: Option<f64>,
     pub truncation_std_devs: f64,
+    /// Lower bound on the numerical count grid, rounded up to a power of two.
     pub min_fft_size: usize,
+}
+
+impl HawkesFourierConfig {
+    pub(super) fn validate(self) -> HResult<()> {
+        self.riccati.validate()?;
+        if !self.truncation_std_devs.is_finite() || self.truncation_std_devs < 0. {
+            return Err(HawkesContagionError::InvalidInput(
+                "invalid Fourier truncation".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for HawkesFourierConfig {
@@ -384,8 +397,8 @@ fn conditional_burst_scales(
     (n_branch, cluster_mult, m_burst)
 }
 
-/// Power-of-two FFT size sufficient to prevent unit-circle DFT wrap-around from both
-/// unconditional default counts and conditional self-/macro-excitation bursts.
+/// Initial power-of-two grid for unconditional counts and excitation bursts.
+/// The terminal first moment detects remaining wrap-around after inversion.
 /// Returns `None` if the required lattice size exceeds `MAX_COUNT_FFT_SIZE`.
 fn required_count_fft_size(
     p_primal: &HawkesContagionParams<f64>,
@@ -1351,8 +1364,10 @@ fn solve_zero_self_delta<S: HawkesScalar>(
     m_l: HawkesComplex<S>,
     cfg: HawkesRiccatiConfig,
 ) -> HResult<Vec<HawkesComplex<S>>> {
+    let clock = super::riccati_clock(p_primal.mean_reversion, *tau_grid.last().unwrap(), 0.);
+    let p = &*p.on_clock(clock);
     let kappa = p.mean_reversion;
-    let kappa_p = p_primal.mean_reversion;
+    let kappa_p = kappa.val();
     let m_m1 = m_l.c_sub(HawkesComplex::c_one());
     let b_lin_at = |tau: f64| -> HawkesComplex<S> { m_m1.c_scale(-linear_b0(kappa, tau)) };
     let b_lin_inf = if kappa_p > 0.0 {
@@ -1366,7 +1381,7 @@ fn solve_zero_self_delta<S: HawkesScalar>(
         f64::INFINITY
     };
 
-    let rhs = |tau: f64, st: [S; 4]| -> HResult<[S; 4]> {
+    let rhs = |tau: f64, st: [S; 2]| -> HResult<[S; 4]> {
         let db = HawkesComplex::c_new(st[0], st[1]);
         let b_tot = b_lin_at(tau).c_add(db);
         let ml_cur = p
@@ -1398,72 +1413,37 @@ fn solve_zero_self_delta<S: HawkesScalar>(
     idb_tab.push(HawkesComplex::c_zero());
 
     for w in tau_grid.windows(2) {
-        let (t_a, t_b) = (w[0], w[1]);
-        let eq_start = t_a.max(t_eq).min(t_b);
-        if eq_start > t_a {
-            let span = eq_start - t_a;
+        let t_a = w[0] * clock;
+        let duration = (w[1] - w[0]) * clock;
+        let span = (t_eq - t_a).max(0.).min(duration);
+        if span > 0. {
             let n_sub = ((span * kappa_p.max(0.25) / 0.06).ceil() as usize)
-                .clamp(cfg.min_steps_per_panel.max(4), 600);
+                .min(600)
+                .max(cfg.min_steps_per_panel.max(4));
+            if n_sub > cfg.max_steps_per_panel {
+                return Err(HawkesContagionError::ExplosionOrStripBreach(
+                    "COS perturbation exceeded max_steps_per_panel".into(),
+                ));
+            }
             let h = span / n_sub as f64;
             let mut tau = t_a;
             for _ in 0..n_sub {
-                let k1 = rhs(tau, st)?;
-                let k2 = rhs(tau + 0.2 * h, lincomb(st, &[(&k1, h * CK_A21)]))?;
-                let k3 = rhs(
-                    tau + 0.3 * h,
-                    lincomb(st, &[(&k1, h * CK_A31), (&k2, h * CK_A32)]),
-                )?;
-                let k4 = rhs(
-                    tau + 0.6 * h,
-                    lincomb(
-                        st,
-                        &[(&k1, h * CK_A41), (&k2, h * CK_A42), (&k3, h * CK_A43)],
-                    ),
-                )?;
-                let k5 = rhs(
-                    tau + h,
-                    lincomb(
-                        st,
-                        &[
-                            (&k1, h * CK_A51),
-                            (&k2, h * CK_A52),
-                            (&k3, h * CK_A53),
-                            (&k4, h * CK_A54),
-                        ],
-                    ),
-                )?;
-                let k6 = rhs(
-                    tau + 0.875 * h,
-                    lincomb(
-                        st,
-                        &[
-                            (&k1, h * CK_A61),
-                            (&k2, h * CK_A62),
-                            (&k3, h * CK_A63),
-                            (&k4, h * CK_A64),
-                            (&k5, h * CK_A65),
-                        ],
-                    ),
-                )?;
-                st = lincomb(
-                    st,
-                    &[
-                        (&k1, h * CK_B1),
-                        (&k3, h * CK_B3),
-                        (&k4, h * CK_B4),
-                        (&k6, h * CK_B6),
-                    ],
-                );
+                let k1 = rhs(tau, [st[0], st[1]])?;
+                st = cash_karp_step(st, k1, h, |c, state| rhs(tau + c * h, state))?[0];
                 tau += h;
             }
         }
-        if t_b > eq_start {
-            st = apply_eq(st, t_b - eq_start)?;
+        if duration > span {
+            st = apply_eq(st, duration - span)?;
         }
         db_tab.push(HawkesComplex::c_new(st[0], st[1]));
         idb_tab.push(HawkesComplex::c_new(st[2], st[3]));
+        if !p.baseline.is_flat() {
+            st[2..].fill(S::zero());
+        }
     }
 
+    let integral = baseline_transform(p, tau_grid, &db_tab, idb_tab, clock);
     let mut out = Vec::with_capacity(horizons.len());
     for &t in horizons {
         if t <= 0.0 {
@@ -1471,21 +1451,15 @@ fn solve_zero_self_delta<S: HawkesScalar>(
             continue;
         }
         let it = lookup_tau_idx(tau_grid, t);
-        let mut da_base = HawkesComplex::c_zero();
-        for (seg_a, seg_b, theta_r) in p.baseline.segments_up_to(t) {
-            let i_hi = lookup_tau_idx(tau_grid, t - seg_a);
-            let i_lo = lookup_tau_idx(tau_grid, t - seg_b);
-            da_base = da_base.c_add(idb_tab[i_hi].c_sub(idb_tab[i_lo]).c_scale(kappa * theta_r));
-        }
+        let da_base = integral(t);
         out.push(da_base.c_add(db_tab[it].c_scale(p.initial_intensity)));
     }
     Ok(out)
 }
 
-/// Shared loss-law / damped-COS table across horizons so multi-tranche pricing and
-/// calibration solve the Riccati ODEs only ONCE per frequency.
+/// Loss-law or damped-COS table shared across tranches and payment dates.
 pub(super) enum SharedLossCache<S: HawkesScalar> {
-    ExactFixedPmf {
+    FixedCounts {
         loss: S,
         pmf_by_date: Vec<Vec<S>>,
     },
@@ -1512,11 +1486,24 @@ impl<S: HawkesScalar> SharedLossCache<S> {
 
         if cfg.method == HawkesInversionMethod::Auto
             && let HawkesJumpDistribution::Fixed { loss } = p.loss_distribution
-            && let Some(n_fft) = required_count_fft_size(&p_primal, max_t, &mom, 0, cfg)
         {
-            let pmf_by_date =
-                compute_default_count_pmf_multi(p, &p_primal, horizons, n_fft, cfg.riccati)?;
-            return Ok(Self::ExactFixedPmf { loss, pmf_by_date });
+            let counts = if loss.val() >= max_strike {
+                // Every requested layer is exhausted on the first arrival.
+                // Only this payoff cache may group all positive counts.
+                let zero = zero_self_cumulants_multi(p, horizons, 0)?;
+                Some(
+                    zero.p0_by_date
+                        .into_iter()
+                        .zip(zero.log_p0_by_date)
+                        .map(|(p0, log)| vec![p0, -log.exp_m1()])
+                        .collect(),
+                )
+            } else {
+                resolved_count_grid(p, &p_primal, horizons, &mom, 0, cfg)?
+            };
+            if let Some(pmf_by_date) = counts {
+                return Ok(Self::FixedCounts { loss, pmf_by_date });
+            }
         }
 
         // Size a compact exponentially-damped COS domain b on [0, max_strike]:
@@ -1570,7 +1557,7 @@ impl<S: HawkesScalar> SharedLossCache<S> {
             ));
         }
 
-        let has_ext = p.ext_arrival_rate.val() > 0.0 || p.ext_excitation.val() > 0.0;
+        let has_ext = p.has_external_shocks();
         let gamma_params = match &p_primal.loss_distribution {
             HawkesJumpDistribution::Exponential { mean } => Some((1.0, *mean)),
             HawkesJumpDistribution::Gamma { shape, scale } => Some((*shape, *scale)),
@@ -1632,22 +1619,12 @@ impl<S: HawkesScalar> SharedLossCache<S> {
         let mut n_terms = cfg.cos_terms.max(min_bw_terms.clamp(64, auto_cap)).max(64);
 
         let max_ext_order = if has_ext {
-            let kap_p = p_primal.mean_reversion;
             let mut max_ord = 0usize;
             for &t in horizons {
                 if t <= 0.0 {
                     continue;
                 }
-                let a_b: f64 = p_primal
-                    .baseline
-                    .segments_up_to(t)
-                    .into_iter()
-                    .map(|(sa, sb, th)| {
-                        kap_p * th * (linear_ib0(kap_p, t - sa) - linear_ib0(kap_p, t - sb))
-                    })
-                    .sum();
-                let est = -(a_b + linear_b0(kap_p, t) * p_primal.initial_intensity)
-                    + p_primal.ext_arrival_rate * t;
+                let est = baseline_moments(&p_primal, t).1 + p_primal.ext_arrival_rate * t;
                 if est <= 275.0 {
                     max_ord = max_ord.max(poisson_upper_quantile(est, 1e-15).max(2));
                 }
@@ -1958,7 +1935,12 @@ impl<S: HawkesScalar> SharedLossCache<S> {
             _ => (Vec::new(), 0),
         };
         let tau_grid = build_tau_grid(horizons, &p.baseline.knot_times);
-        let mut re_tilde_phi = vec![Vec::with_capacity(n_terms); horizons.len()];
+        let mut re_tilde_phi = vec![Vec::new(); horizons.len()];
+        for row in &mut re_tilde_phi {
+            row.try_reserve_exact(n_terms).map_err(|_| {
+                HawkesContagionError::InvalidInput("unrepresentable COS expansion".into())
+            })?;
+        }
         let (d_omega, exp_v) = (PI / b, HawkesComplex::c_one());
         let pure_zero_self = p_primal.self_excitation == 0.0 && !has_ext;
         let mut m_pow = vec![HawkesComplex::c_one(); m_pow_max + 1];
@@ -2116,13 +2098,12 @@ impl<S: HawkesScalar> SharedLossCache<S> {
                     re_tilde_phi[d_idx].push(delta_re + cp_tail_re - eval_extra_cf(d_idx)?);
                 }
             } else {
-                let vals = solve_riccati_multi_horizon(
+                let vals = log_riccati_multi_horizon(
                     p,
                     &p_primal,
                     horizons,
                     &tau_grid,
-                    u,
-                    exp_v,
+                    super::MultiTransform::Fourier(u, exp_v),
                     cfg.riccati,
                 )?;
                 for (d_idx, (phi, dw)) in vals
@@ -2135,8 +2116,9 @@ impl<S: HawkesScalar> SharedLossCache<S> {
                         .iter()
                         .enumerate()
                         .fold(S::zero(), |a, (i, &wm)| a + wm * m_pow[dw.m_lo + i].re);
-                    re_tilde_phi[d_idx]
-                        .push(phi.re - cum.p0_by_date[d_idx] - cp_re - eval_extra_cf(d_idx)?);
+                    re_tilde_phi[d_idx].push(
+                        phi.c_exp().re - cum.p0_by_date[d_idx] - cp_re - eval_extra_cf(d_idx)?,
+                    );
                 }
             }
         }
@@ -2192,24 +2174,22 @@ impl<S: HawkesScalar> SharedLossCache<S> {
     pub(super) fn tranche_expected_loss(&self, date_idx: usize, ka: S, kd: S) -> S {
         let width = kd - ka;
         let raw = match self {
-            Self::ExactFixedPmf { loss, pmf_by_date } => {
-                let put = |strike: S| -> S {
-                    if strike.val() <= 0.0 {
-                        return S::zero();
+            Self::FixedCounts { loss, pmf_by_date } => {
+                let pmf = &pmf_by_date[date_idx];
+                let mut value = S::zero();
+                let mut below = S::zero();
+                for (m, &mass) in pmf.iter().enumerate() {
+                    let level = *loss * m as f64;
+                    if level.val() >= kd.val() {
+                        value += width * count_tail(pmf, m, below);
+                        break;
                     }
-                    let pmf = &pmf_by_date[date_idx];
-                    let limit = ((strike.val() / loss.val()).ceil() as usize)
-                        .min(pmf.len().saturating_sub(1));
-                    let mut acc = S::zero();
-                    for (m, &pm) in pmf.iter().enumerate().take(limit + 1) {
-                        let diff = strike - *loss * m as f64;
-                        if diff.val() > 0.0 {
-                            acc += diff * pm;
-                        }
+                    below += mass;
+                    if level.val() >= ka.val() {
+                        value += (level - ka) * mass;
                     }
-                    acc
-                };
-                width + put(ka) - put(kd)
+                }
+                value
             }
             Self::DampedCos { tail_control, .. } => {
                 let atom_payoff = |l: S| -> S {
@@ -2305,21 +2285,172 @@ impl<S: HawkesScalar> SharedLossCache<S> {
     }
 }
 
-/// Exact default-count PMF $\mathbb{P}(N_{t_k} = m)$ across all `horizons` via inverse FFT over
-/// $v_j = 2\pi i j / N_{\mathrm{fft}}$ ($u = 0$), exploiting Hermitian symmetry.
+// Avoid subtracting two almost equal survival probabilities for rare claims.
+fn count_tail<T: HawkesScalar>(pmf: &[T], k: usize, below: T) -> T {
+    if below.val() > 0.5 {
+        pmf[k..].iter().copied().fold(T::zero(), |s, p| s + p)
+    } else {
+        T::one() - below
+    }
+}
+
+// Fix roundoff only on an accepted full grid, before taking a prefix.
+// The zero atom is known without inversion. Balance small negative bins
+// against the largest positive-count bin, keeping the original AD lanes.
+fn finish_count_grid<S: HawkesScalar>(row: &mut [S], p0: S, log_p0: S, tol: f64) -> HResult<()> {
+    row[0] = p0;
+    let mut mode = 1;
+    let mut removed = 0.;
+    let mut sum = 0.;
+    for i in 1..row.len() {
+        let v = row[i].val();
+        if v < 0. {
+            removed -= v;
+            row[i] -= S::from_f64(v);
+        } else {
+            sum += v;
+            if v > row[mode].val() {
+                mode = i;
+            }
+        }
+    }
+    let balance = -log_p0.val().exp_m1() - sum;
+    if !balance.is_finite()
+        || removed > tol
+        || balance.abs() > tol
+        || row[mode].val() + balance < 0.
+    {
+        return Err(HawkesContagionError::ConvergenceFailure(
+            "unresolved count probability mass".into(),
+        ));
+    }
+    row[mode] += S::from_f64(balance);
+    Ok(())
+}
+
+// A unit-circle DFT returns C mod n for the true count C. The normalized
+// mean deficit equals E[floor(C/n)], which bounds P(C >= n). Counts only
+// increase, so the final date controls the entire schedule.
+fn resolved_count_grid<S: HawkesScalar>(
+    p: &HawkesContagionParams<S>,
+    primal: &HawkesContagionParams<f64>,
+    dates: &[f64],
+    moments: &[f64; 8],
+    minimum: usize,
+    cfg: HawkesFourierConfig,
+) -> HResult<Option<Vec<Vec<S>>>> {
+    let mean = moments[1];
+    if !mean.is_finite() || !moments[4].is_finite() {
+        return Err(HawkesContagionError::NonFiniteResult(
+            "non-finite count moments".into(),
+        ));
+    }
+    let Some(mut n) =
+        required_count_fft_size(primal, *dates.last().unwrap(), moments, minimum, cfg)
+    else {
+        return Ok(None);
+    };
+    // The affine exponent multiplies the Riccati coefficients by the
+    // intensity. Budget absolute state error in count-probability units
+    // before comparing the inverted mean with the analytical one.
+    let mass_tol = cfg.riccati.atol + cfg.riccati.rtol;
+    let mut ode = cfg.riccati;
+    ode.atol = ode.atol.min(mass_tol / mean.max(1.));
+    loop {
+        // A rejected grid is a trial. Keep only the accepted AD trace.
+        let trial = TapeScope::rollback_on_err(|| {
+            let zero = zero_self_cumulants_multi(p, dates, 0).map_err(Some)?;
+            let mut rows =
+                compute_default_count_pmf_multi(p, primal, dates, n, ode, &zero.log_p0_by_date)
+                    .map_err(Some)?;
+            if !p.deterministic_intensity() {
+                let observed = rows
+                    .last()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .fold(0., |s, (i, p)| s + i as f64 * p.val());
+                // Compare in probability units at the Riccati solver's
+                // absolute and relative tolerances plus FFT roundoff.
+                let tol =
+                    cfg.riccati.atol + cfg.riccati.rtol * (mean / n as f64) + 64. * f64::EPSILON;
+                if !observed.is_finite() {
+                    return Err(Some(HawkesContagionError::NonFiniteResult(
+                        "non-finite count inversion".into(),
+                    )));
+                }
+                if mean - observed > tol * n as f64 {
+                    return Err(None);
+                }
+                let budget = 8. * mass_tol + 64. * f64::EPSILON * (n as f64).sqrt();
+                for ((row, p0), log_p0) in rows
+                    .iter_mut()
+                    .zip(zero.p0_by_date)
+                    .zip(zero.log_p0_by_date)
+                {
+                    finish_count_grid(row, p0, log_p0, budget).map_err(Some)?;
+                }
+            }
+            Ok(rows)
+        });
+        match trial {
+            Ok(rows) => return Ok(Some(rows)),
+            Err(Some(e)) => return Err(e),
+            Err(None) if n < MAX_COUNT_FFT_SIZE => n *= 2,
+            Err(None) => return Ok(None),
+        }
+    }
+}
+
 fn compute_default_count_pmf_multi<S: HawkesScalar>(
     p: &HawkesContagionParams<S>,
     p_primal: &HawkesContagionParams<f64>,
     horizons: &[f64],
     n_fft: usize,
     cfg: HawkesRiccatiConfig,
+    log_p0_by_date: &[S],
 ) -> HResult<Vec<Vec<S>>> {
     debug_assert!(n_fft.is_power_of_two() && n_fft >= 4);
+    if p.deterministic_intensity() {
+        // Seed the mode when the zero atom is too small for forward
+        // recursion. The mode index is passive even at integer means.
+        return Ok(log_p0_by_date
+            .iter()
+            .copied()
+            .map(|log_q| {
+                let mean = -log_q;
+                let mode = if mean.val() > 700. {
+                    (mean.val() as usize).min(n_fft - 1)
+                } else {
+                    0
+                };
+                let mut pmf = vec![S::zero(); n_fft];
+                pmf[mode] = if mode == 0 {
+                    log_q.exp()
+                } else {
+                    ql_math::poisson_pmf(mode as u64, mean)
+                };
+                for i in (1..=mode).rev() {
+                    pmf[i - 1] = pmf[i] * i as f64 / mean;
+                }
+                for i in mode + 1..n_fft {
+                    pmf[i] = pmf[i - 1] * mean / i as f64;
+                }
+                pmf
+            })
+            .collect());
+    }
     let half = n_fft / 2;
     let tau_grid = build_tau_grid(horizons, &p.baseline.knot_times);
     let mut spectra = vec![vec![HawkesComplex::c_zero(); n_fft]; horizons.len()];
-    for spec in &mut spectra {
-        spec[0] = HawkesComplex::c_one();
+    let centered: Vec<_> = log_p0_by_date
+        .iter()
+        .map(|v| v.val() > -std::f64::consts::LN_2)
+        .collect();
+    for (spec, &center) in spectra.iter_mut().zip(&centered) {
+        if !center {
+            spec[0] = HawkesComplex::c_one();
+        }
     }
 
     let u_zero = HawkesComplex::c_zero();
@@ -2330,9 +2461,20 @@ fn compute_default_count_pmf_multi<S: HawkesScalar>(
         } else {
             HawkesComplex::c_new(S::from_f64(theta.cos()), S::from_f64(theta.sin()))
         };
-        let vals =
-            solve_riccati_multi_horizon(p, p_primal, horizons, &tau_grid, u_zero, exp_v, cfg)?;
-        for (d_idx, phi) in vals.into_iter().enumerate() {
+        let vals = log_riccati_multi_horizon(
+            p,
+            p_primal,
+            horizons,
+            &tau_grid,
+            super::MultiTransform::Fourier(u_zero, exp_v),
+            cfg,
+        )?;
+        for (d_idx, log) in vals.into_iter().enumerate() {
+            let phi = if centered[d_idx] {
+                log.c_expm1()
+            } else {
+                log.c_exp()
+            };
             spectra[d_idx][j] = phi;
             if j < half {
                 spectra[d_idx][n_fft - j] = phi.c_conj();
@@ -2341,8 +2483,12 @@ fn compute_default_count_pmf_multi<S: HawkesScalar>(
     }
     Ok(spectra
         .into_iter()
-        .map(|mut s| {
+        .zip(centered)
+        .map(|(mut s, center)| {
             radix2_fft(&mut s, true);
+            if center {
+                s[0].re += S::one();
+            }
             s.into_iter().map(|c| c.re).collect()
         })
         .collect())
@@ -2440,7 +2586,7 @@ pub(super) fn price_tranche_from_cache<S: HawkesScalar>(
         prev_frac = el_frac;
     }
 
-    if !rpv01_unit.all_lanes_finite() || rpv01_unit.val().abs() <= 1e-15 {
+    if !rpv01_unit.all_lanes_finite() || rpv01_unit.val() <= 0. {
         return Err(HawkesContagionError::NonFiniteResult(
             "tranche risky annuity is zero or non-finite".into(),
         ));
@@ -2478,6 +2624,7 @@ pub fn price_hawkes_cdo_tranche<T: Real>(
     cfg: HawkesFourierConfig,
 ) -> HResult<HawkesCdoTrancheReport<T>> {
     TapeScope::rollback_on_err(|| {
+        cfg.validate()?;
         params.validate_inner(cfg.riccati.enforce_subcritical)?;
         validate_schedule(&spec.payment_times, &spec.accrual_fractions)?;
         spec.discount.validate()?;
@@ -2568,6 +2715,7 @@ pub fn hawkes_expected_capped_portfolio_loss<T: Real>(
                 "horizon must be finite and >= 0".into(),
             ));
         }
+        cfg.validate()?;
         params.validate_inner(cfg.riccati.enforce_subcritical)?;
         validate_damping_alpha(cfg.damping_alpha, 1.0)?;
         if horizon == 0.0 {
@@ -2611,6 +2759,7 @@ pub fn hawkes_expected_tranche_losses_batch<T: Real>(
             }
             max_kd = max_kd.max(kd.val());
         }
+        cfg.validate()?;
         params.validate_inner(cfg.riccati.enforce_subcritical)?;
         validate_damping_alpha(cfg.damping_alpha, max_kd)?;
         if horizon == 0.0 {
@@ -2631,7 +2780,13 @@ pub fn hawkes_expected_tranche_losses_batch<T: Real>(
     })
 }
 
-/// Compute exact default-count PMF $\mathbb{P}(N_T = m)$ ($m = 0 \dots m_{\max}$) via FFT over $v_j = 2\pi i j / N_{\mathrm{fft}}$.
+/// Return count probabilities from zero through `max_count`, inclusive.
+/// A shorter prefix omits the upper tail and can sum to less than one.
+/// Deterministic intensity uses Poisson recursion. Stochastic intensity uses
+/// a Fourier grid checked against the analytical mean before truncation.
+/// The mean deficit divided by grid size estimates wrap-around at the
+/// configured Riccati tolerances. An unresolved grid at 65,536 points
+/// returns `InvalidInput`. Very small tails can have large relative errors.
 pub fn hawkes_default_count_pmf<T: Real>(
     params: &HawkesContagionParams<T>,
     horizon: f64,
@@ -2649,6 +2804,7 @@ pub fn hawkes_default_count_pmf<T: Real>(
                 "max_count ({max_count}) must be < {MAX_COUNT_FFT_SIZE}"
             )));
         }
+        cfg.validate()?;
         params.validate_inner(cfg.riccati.enforce_subcritical)?;
         if horizon == 0.0 {
             let mut v = vec![T::zero(); max_count + 1];
@@ -2657,16 +2813,14 @@ pub fn hawkes_default_count_pmf<T: Real>(
         }
         let p_primal = params.primal();
         let mom = compute_moments_inner(&p_primal, horizon, cfg.riccati.enforce_subcritical)?;
-        let n_fft = required_count_fft_size(&p_primal, horizon, &mom, max_count + 1, cfg)
+        let mut pmf = resolved_count_grid(params, &p_primal, &[horizon], &mom, max_count + 1, cfg)?
             .ok_or_else(|| {
                 HawkesContagionError::InvalidInput(format!(
                     "required default-count FFT size exceeds maximum {MAX_COUNT_FFT_SIZE}"
                 ))
-            })?;
-        let mut pmf =
-            compute_default_count_pmf_multi(params, &p_primal, &[horizon], n_fft, cfg.riccati)?
-                .pop()
-                .unwrap();
+            })?
+            .pop()
+            .unwrap();
         pmf.truncate(max_count + 1);
         if pmf.iter().any(|x| !x.all_lanes_finite()) {
             return Err(HawkesContagionError::NonFiniteResult(
@@ -2677,7 +2831,7 @@ pub fn hawkes_default_count_pmf<T: Real>(
     })
 }
 
-/// Specification for an exact $k$-th-to-default credit basket swap.
+/// Specification for a $k$-th-to-default credit basket swap.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HawkesKthToDefaultSpec<T: Real = f64> {
     pub side: ProtectionSide,
@@ -2700,16 +2854,18 @@ pub struct HawkesKthToDefaultReport<T: Real = f64> {
     pub npv: T,
     pub fair_spread: T,
     pub survival_curve: Vec<T>,
+    /// Full terminal count grid, indexed from zero. Its length can grow to resolve the tail.
     pub terminal_default_count_pmf: Vec<T>,
 }
 
-/// Price a $k$-th-to-default swap via exact DFT inversion of the default-count characteristic function.
+/// Price a $k$-th-to-default swap from the default-count distribution.
 pub fn price_hawkes_kth_to_default<T: Real>(
     params: &HawkesContagionParams<T>,
     spec: &HawkesKthToDefaultSpec<T>,
     cfg: HawkesFourierConfig,
 ) -> HResult<HawkesKthToDefaultReport<T>> {
     TapeScope::rollback_on_err(|| {
+        cfg.validate()?;
         params.validate_inner(cfg.riccati.enforce_subcritical)?;
         validate_schedule(&spec.payment_times, &spec.accrual_fractions)?;
         spec.discount.validate()?;
@@ -2728,23 +2884,17 @@ pub fn price_hawkes_kth_to_default<T: Real>(
         let p_primal = params.primal();
         let max_t = *spec.payment_times.last().unwrap();
         let mom = compute_moments_inner(&p_primal, max_t, cfg.riccati.enforce_subcritical)?;
-        let n_fft = required_count_fft_size(&p_primal, max_t, &mom, spec.default_order_k + 16, cfg)
-            .ok_or_else(|| {
-                HawkesContagionError::InvalidInput(format!(
-                    "required default-count FFT size for k-th-to-default exceeds maximum {MAX_COUNT_FFT_SIZE}"
-                ))
-            })?;
-        let pmf_by_date = compute_default_count_pmf_multi(
-            params,
-            &p_primal,
-            &spec.payment_times,
-            n_fft,
-            cfg.riccati,
-        )?;
+        let pmf_by_date = resolved_count_grid(
+            params, &p_primal, &spec.payment_times, &mom, spec.default_order_k + 16, cfg,
+        )?
+        .ok_or_else(|| HawkesContagionError::InvalidInput(format!(
+            "required default-count FFT size for k-th-to-default exceeds maximum {MAX_COUNT_FFT_SIZE}"
+        )))?;
 
         let mut survival_curve = Vec::with_capacity(spec.payment_times.len());
         let (mut prot_unit, mut rpv01_unit, mut prev_t, mut prev_q) =
             (T::zero(), T::zero(), 0.0, T::one());
+        let mut prev_hit = T::zero();
         let lgd = T::one() - spec.recovery_rate;
 
         for (j, (&t, pmf)) in spec
@@ -2758,14 +2908,22 @@ pub fn price_hawkes_kth_to_default<T: Real>(
                 .take(spec.default_order_k)
                 .copied()
                 .fold(T::zero(), |a, x| a + x);
+            let hit = count_tail(pmf, spec.default_order_k, q);
+            let q = if q.val() > 0.5 { T::one() - hit } else { q };
+            let increment = if prev_q.val() > hit.val() {
+                hit - prev_hit
+            } else {
+                prev_q - q
+            };
+            prev_hit = hit;
             survival_curve.push(q);
-            prot_unit += lgd * spec.discount.df(0.5 * (prev_t + t)) * (prev_q - q);
+            prot_unit += lgd * spec.discount.df(0.5 * (prev_t + t)) * increment;
             let alpha = spec.accrual_fractions.get(j).copied().unwrap_or(t - prev_t);
             rpv01_unit += spec.discount.df(t) * (prev_q + q) * 0.5 * alpha;
             prev_t = t;
             prev_q = q;
         }
-        if !rpv01_unit.all_lanes_finite() || rpv01_unit.val().abs() <= 1e-15 {
+        if !rpv01_unit.all_lanes_finite() || rpv01_unit.val() <= 0. {
             return Err(HawkesContagionError::NonFiniteResult(
                 "k-th-to-default risky annuity is zero".into(),
             ));
@@ -2783,6 +2941,7 @@ pub fn price_hawkes_kth_to_default<T: Real>(
         if [protection_leg_pv, fee_leg_pv, rpv01_unit, npv, fair_spread]
             .iter()
             .chain(&survival_curve)
+            .chain(&terminal_default_count_pmf)
             .any(|x| !x.all_lanes_finite())
         {
             return Err(HawkesContagionError::NonFiniteResult(

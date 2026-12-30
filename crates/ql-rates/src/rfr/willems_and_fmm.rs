@@ -1,8 +1,11 @@
 //! Backward-looking risk-free-rate (RFR) caplets, Lyashenko--Mercurio FMM,
 //! and Willems effective SABR.
 use ql_ad::Real;
-use ql_curves::YieldTermStructure;
-use ql_vol::black76_price;
+use ql_curves::{
+    YieldTermStructure, hull_white_compounded_log_convexity_per_year, log_discount_ratio,
+};
+use ql_math::ou_moments::{decay_ratio, integrated_decay_square};
+use ql_vol::{AdSabrSmile, bachelier_price, black76_price, black76_with_difference};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LyashenkoMercurioFmmSpec<T: Real = f64> {
@@ -51,77 +54,78 @@ pub fn price_lyashenko_mercurio_fmm_caplet_and_swaption<T: Real>(
     let f = s.forward_rates[0];
     let d = s.discount_factors[0];
     let sh = s.displacement_shift;
-    let vf = s.fmm_volatilities[0] * s.fmm_volatilities[0] * s.exercise_time_t0.max_val(T::zero());
-    let vb = s.fmm_volatilities[0]
-        * s.fmm_volatilities[0]
-        * (s.exercise_time_t0.max_val(T::zero()) + tau / T::from_f64(3.0));
-    let c1 = s.notional
-        * tau
-        * d
-        * black76_price(
-            f + sh,
+    let t0 = s.exercise_time_t0;
+    let expiry = t0.max_val(T::zero());
+    let backward_time =
+        rfr_effective_variance_time(t0, t0 + tau, T::one(), RfrRateType::BackwardLooking);
+    let sigma = s.fmm_volatilities[0].abs();
+    let unit = |forward: T, vol, time| {
+        black76_with_difference(
+            forward + sh,
             s.strike + sh,
-            vf.sqrt(),
-            T::one(),
-            T::one(),
+            forward - s.strike,
+            vol,
+            time,
             s.is_payer_or_caplet,
-        );
-    let c2 = s.notional
-        * tau
-        * d
-        * black76_price(
-            f + sh,
-            s.strike + sh,
-            vb.sqrt(),
-            T::one(),
-            T::one(),
-            s.is_payer_or_caplet,
-        );
-    let conv = f + tau * (f + sh) * (f + sh) / (T::one() + tau * f) * (vf.exp() - T::one());
-    let mut ann = T::zero();
-    let mut num = T::zero();
-    for i in 0..n {
-        ann += s.period_accruals[i] * s.discount_factors[i];
-        num += s.period_accruals[i] * s.discount_factors[i] * s.forward_rates[i];
-    }
-    let par = num / ann.max_val(T::from_f64(1e-14));
-    let mut t_vec = vec![T::zero(); n];
-    let mut t_running = s.exercise_time_t0;
-    for i in 0..n {
-        t_vec[i] = t_running;
-        t_running += s.period_accruals[i];
-    }
-    let ann_safe = ann.max_val(T::from_f64(1e-14));
-    let par_safe = (par + sh).max_val(T::from_f64(1e-12));
-    let w_vec: Vec<T> = (0..n)
-        .map(|i| {
-            s.period_accruals[i] * s.discount_factors[i] / ann_safe * (s.forward_rates[i] + sh)
-                / par_safe
-        })
-        .collect();
-    let mut var = T::zero();
-    let decay = s.inter_period_correlation_decay.abs();
-    let two = T::from_f64(2.0);
-    for i in 0..n {
-        let wi = w_vec[i];
-        let sig_i = s.fmm_volatilities[i];
-        var += wi * wi * sig_i * sig_i;
-        for j in (i + 1)..n {
-            let rho = (-decay * (t_vec[i] - t_vec[j]).abs()).exp();
-            var += two * wi * w_vec[j] * sig_i * s.fmm_volatilities[j] * rho;
+        )
+    };
+    let scale = s.notional * tau * d;
+    let c1 = scale * unit(f, sigma, expiry);
+    let c2 = scale * unit(f, sigma, backward_time);
+    let conv =
+        f + tau * (f + sh) * (f + sh) / (T::one() + tau * f) * (sigma * sigma * expiry).exp_m1();
+    // A one-period swaption is the forward-looking caplet, including the ATM right vega.
+    let (par, sv, sw) = if n == 1 {
+        (f, sigma, c1)
+    } else {
+        let mut ann = T::zero();
+        let mut num = T::zero();
+        for i in 0..n {
+            ann += s.period_accruals[i] * s.discount_factors[i];
+            num += s.period_accruals[i] * s.discount_factors[i] * s.forward_rates[i];
         }
-    }
-    let sv = var.max_val(T::zero()).sqrt();
-    let sw = s.notional
-        * ann
-        * black76_price(
-            par + sh,
-            s.strike + sh,
-            sv,
-            s.exercise_time_t0.max_val(T::zero()),
-            T::one(),
-            s.is_payer_or_caplet,
-        );
+        let par = if ann.val() == 0. {
+            T::zero()
+        } else {
+            num / ann
+        };
+        let mut t_vec = vec![T::zero(); n];
+        let mut t_running = s.exercise_time_t0;
+        for i in 0..n {
+            t_vec[i] = t_running;
+            t_running += s.period_accruals[i];
+        }
+        let shifted_par = par + sh;
+        let w_vec: Vec<T> = (0..n)
+            .map(|i| {
+                if ann.val() == 0. || shifted_par.val() == 0. {
+                    T::zero()
+                } else {
+                    s.period_accruals[i] * s.discount_factors[i] / ann * (s.forward_rates[i] + sh)
+                        / shifted_par
+                }
+            })
+            .collect();
+        let mut var = T::zero();
+        let decay = s.inter_period_correlation_decay.abs();
+        let two = T::from_f64(2.0);
+        for i in 0..n {
+            let wi = w_vec[i];
+            let sig_i = s.fmm_volatilities[i];
+            var += wi * wi * sig_i * sig_i;
+            for j in (i + 1)..n {
+                let rho = (-decay * (t_vec[i] - t_vec[j]).abs()).exp();
+                var += two * wi * w_vec[j] * sig_i * s.fmm_volatilities[j] * rho;
+            }
+        }
+        let sv = if var.val() <= 0. {
+            T::zero()
+        } else {
+            var.sqrt()
+        };
+        let sw = s.notional * ann * unit(par, sv, expiry);
+        (par, sv, sw)
+    };
     LyashenkoMercurioFmmReport {
         forward_looking_caplet_npv: c1,
         backward_looking_rfr_caplet_npv: c2,
@@ -165,6 +169,15 @@ pub struct TurfusWillemsRfrInArrearsSmileReport<T: Real = f64> {
 
 fn sabr_hagan_vol<T: Real>(f: T, k: T, t_exp: T, alpha: T, beta: T, rho: T, nu: T) -> T {
     if alpha.val() == 0.0 {
+        // At fixed ATM the Hagan z/chi factor is one. Keep the right alpha jet.
+        if f.val() == k.val() && f.val() > 0.0 {
+            let backbone = alpha / f.pow(T::one() - beta);
+            return backbone
+                * (T::one()
+                    + t_exp
+                        * (rho * beta * nu * backbone / 4.
+                            + (T::from_f64(2.) - rho * rho * 3.) * nu * nu / 24.));
+        }
         return T::zero();
     }
     let rho = if rho.val() >= 1.0 {
@@ -174,24 +187,15 @@ fn sabr_hagan_vol<T: Real>(f: T, k: T, t_exp: T, alpha: T, beta: T, rho: T, nu: 
     } else {
         rho
     };
-    let fk = (f * k).max_val(T::from_f64(1e-12));
-    let log_fk = (f / k).ln();
-    let one_minus_b = T::one() - beta;
-    let one_minus_b2 = one_minus_b * one_minus_b;
-    let log_fk2 = log_fk * log_fk;
-    let fk_pow = fk.pow(one_minus_b * T::from_f64(0.5));
-    let z = (nu / alpha.max_val(T::from_f64(1e-12))) * fk_pow * log_fk;
-    let z_over_chi = ql_vol::normal_sabr::sabr_z_over_chi(z, rho);
-    let denom = fk_pow
-        * (T::one()
-            + one_minus_b2 * log_fk2 / T::from_f64(24.0)
-            + (one_minus_b2 * one_minus_b2) * (log_fk2 * log_fk2) / T::from_f64(1920.0));
-    let corr = T::one()
-        + (one_minus_b2 * alpha * alpha / (T::from_f64(24.0) * fk_pow * fk_pow)
-            + T::from_f64(0.25) * rho * beta * nu * alpha / fk_pow
-            + (T::from_f64(2.0) - T::from_f64(3.0) * rho * rho) * nu * nu / T::from_f64(24.0))
-            * t_exp;
-    (alpha / denom) * z_over_chi * corr
+    AdSabrSmile {
+        forward: f,
+        expiry: t_exp,
+        alpha,
+        beta,
+        rho,
+        nu,
+    }
+    .vol(k)
 }
 
 pub fn evaluate_turfus_willems_rfr_in_arrears_caplet_smile<T: Real>(
@@ -199,12 +203,17 @@ pub fn evaluate_turfus_willems_rfr_in_arrears_caplet_smile<T: Real>(
 ) -> TurfusWillemsRfrInArrearsSmileReport<T> {
     let dt = (s.accrual_end_t2 - s.accrual_start_t1).max_val(T::from_f64(1e-10));
     let t1 = s.accrual_start_t1.max_val(T::zero());
-    let t2 = s.accrual_end_t2.max_val(t1 + T::from_f64(1e-10));
-    let teff = t1 + (t2 - t1) / T::from_f64(3.0);
+    let t2 = s.accrual_end_t2.max_val(t1);
+    let teff = rfr_effective_variance_time(
+        s.accrual_start_t1,
+        t2,
+        T::one(),
+        RfrRateType::BackwardLooking,
+    );
     // Exact Willems (2020) effective SABR parameters under linear volatility decay (q = 1)
     // across [t1, t2], giving nu_hat = sqrt(3/7) * nu at t1 = 0, rho = 0.
     let eff = willems_backward_sabr_params(
-        t1,
+        s.accrual_start_t1,
         t2,
         s.sabr_alpha,
         s.sabr_beta,
@@ -213,22 +222,10 @@ pub fn evaluate_turfus_willems_rfr_in_arrears_caplet_smile<T: Real>(
         T::one(),
     );
     let kappa_dt = s.hull_white_mean_reversion * dt;
-    let g2 = if kappa_dt.abs().val() < 1e-4 {
-        T::one() - kappa_dt / T::from_f64(3.0) + kappa_dt * kappa_dt / T::from_f64(12.0)
-    } else {
-        T::from_f64(2.0) * (kappa_dt - T::one() + (-kappa_dt).exp()) / (kappa_dt * kappa_dt)
-    };
+    let g2 = ql_math::ou_moments::decay_moment2(kappa_dt) * 2.0;
     let f = s.forward_rfr_rate.max_val(T::from_f64(1e-8));
     let k = s.strike_rate.max_val(T::from_f64(1e-8));
-    let fwd_vol = sabr_hagan_vol(
-        f,
-        k,
-        t1.max_val(T::from_f64(1e-6)),
-        s.sabr_alpha,
-        s.sabr_beta,
-        s.sabr_rho,
-        s.sabr_nu,
-    );
+    let fwd_vol = sabr_hagan_vol(f, k, t1, s.sabr_alpha, s.sabr_beta, s.sabr_rho, s.sabr_nu);
     let damping = g2.max_val(T::zero());
     let sqrt_damping = damping.sqrt();
     let alpha_arrears = eff.alpha_hat * sqrt_damping;
@@ -243,16 +240,14 @@ pub fn evaluate_turfus_willems_rfr_in_arrears_caplet_smile<T: Real>(
         rho_arrears,
         nu_arrears,
     )
-    .max_val(T::from_f64(1e-8));
+    .max_val(T::zero());
     // Leading-order Hagan SABR ATM strike skew d(sigma_Black)/dK|_{K=F},
     // incorporating Willems rho_hat/nu_hat shrinkage, Turfus damping, and CEV backbone.
     let cev_backbone = (T::one() - s.sabr_beta) * alpha_arrears / f.pow(T::one() - s.sabr_beta);
     let atm_skew = (rho_arrears * nu_arrears - cev_backbone) / (f * T::from_f64(2.0));
     let curvature = nu_arrears * nu_arrears * (T::one() - rho_arrears * rho_arrears);
-    let pv_fwd = s.notional
-        * dt
-        * s.discount_factor_t2
-        * black76_price(f, k, fwd_vol, t1.max_val(T::from_f64(1e-6)), T::one(), true);
+    let pv_fwd =
+        s.notional * dt * s.discount_factor_t2 * black76_price(f, k, fwd_vol, t1, T::one(), true);
     let pv_arrears =
         s.notional * dt * s.discount_factor_t2 * black76_price(f, k, in_vol, t2, T::one(), true);
     TurfusWillemsRfrInArrearsSmileReport {
@@ -325,21 +320,16 @@ pub fn rfr_effective_variance_time<T: Real>(
         return tau_0.max_val(T::zero());
     }
     let start = tau_0.max_val(T::zero());
-    let delta = (tau_1 - tau_0).max_val(T::from_f64(1e-14));
-    let q = q_decay.max_val(T::zero());
-    start
-        + (tau_1 - start).max_val(T::zero()).pow(q * 2.0 + 1.0)
-            / ((q * 2.0 + 1.0) * delta.pow(q * 2.0))
-}
-
-fn bachelier_unit<T: Real>(f: T, k: T, sigma: T, expiry: T, is_call: bool) -> T {
-    let st = sigma.abs() * expiry.max_val(T::zero()).sqrt();
-    let sign = if is_call { 1.0 } else { -1.0 };
-    if st.val() <= 1e-14 {
-        return (T::from_f64(sign) * (f - k)).max_val(T::zero());
-    }
-    let d = (f - k) / st;
-    T::from_f64(sign) * (f - k) * (T::from_f64(sign) * d).norm_cdf() + st * d.norm_pdf()
+    let remaining = (tau_1 - start).max_val(T::zero());
+    let power = q_decay.max_val(T::zero()) * 2.0;
+    // Integrate the squared decay as a power of the remaining fraction.
+    // Separate powers of two dates can both overflow or underflow.
+    let scale = if tau_0.val() < 0. && remaining.val() > 0. {
+        (remaining / (tau_1 - tau_0)).pow(power)
+    } else {
+        T::one()
+    };
+    start + remaining * scale / (power + 1.)
 }
 
 pub fn price_rfr_caplet_black<T: Real>(
@@ -349,14 +339,15 @@ pub fn price_rfr_caplet_black<T: Real>(
     q_decay: T,
 ) -> T {
     let te = rfr_effective_variance_time(spec.tau_0, spec.tau_1, q_decay, spec.rate_type);
-    let unit = black76_price(
-        spec.forward_rate + shift,
-        spec.strike + shift,
-        sigma,
-        te,
-        spec.discount_tau_1,
-        spec.is_caplet,
-    );
+    let unit = spec.discount_tau_1
+        * black76_with_difference(
+            spec.forward_rate + shift,
+            spec.strike + shift,
+            spec.forward_rate - spec.strike,
+            sigma,
+            te,
+            spec.is_caplet,
+        );
     spec.notional * spec.accrual_fraction * unit
 }
 
@@ -368,12 +359,12 @@ pub fn price_rfr_caplet_bachelier<T: Real>(
     let te = rfr_effective_variance_time(spec.tau_0, spec.tau_1, q_decay, spec.rate_type);
     spec.notional
         * spec.accrual_fraction
-        * spec.discount_tau_1
-        * bachelier_unit(
+        * bachelier_price(
             spec.forward_rate,
             spec.strike,
-            normal_sigma,
+            normal_sigma.abs(),
             te,
+            spec.discount_tau_1,
             spec.is_caplet,
         )
 }
@@ -396,10 +387,17 @@ pub fn willems_backward_sabr_params<T: Real>(
     nu: T,
     q: T,
 ) -> EffectiveSabrParams<T> {
+    if tau_1.val() <= 0. {
+        return EffectiveSabrParams {
+            alpha_hat: T::zero(),
+            beta,
+            rho_hat: rho,
+            nu_hat: T::zero(),
+            exercise_time: T::zero(),
+        };
+    }
     let q = q.max_val(T::zero());
-    // The two closed forms meet at the accrual boundary.  Treat an
-    // infinitesimal negative time as the boundary itself to avoid numerical
-    // branch noise when a date is represented by an AD perturbation.
+    // Willems (2020), Theorems 4.1 and 4.2, meet at the accrual boundary.
     if tau_0.val() >= 0.0 {
         let tau = q * tau_0 * 2.0 + tau_1;
         let gamma = tau
@@ -447,30 +445,56 @@ pub fn willems_backward_sabr_params<T: Real>(
     }
 }
 
-fn hagan_black_vol<T: Real>(f: T, k: T, expiry: T, alpha: T, beta: T, rho: T, nu: T) -> T {
-    if alpha.val() == 0.0 {
-        return T::zero();
+impl<T: Real> EffectiveSabrParams<T> {
+    fn implied_vol(self, forward: T, strike: T) -> T {
+        sabr_hagan_vol(
+            forward,
+            strike,
+            self.exercise_time,
+            self.alpha_hat,
+            self.beta,
+            self.rho_hat,
+            self.nu_hat,
+        )
     }
-    let rho = if rho.val() >= 1.0 {
-        T::from_f64(1.0 - 1e-14)
-    } else if rho.val() <= -1.0 {
-        T::from_f64(-1.0 + 1e-14)
-    } else {
-        rho
-    };
-    let one_minus = T::one() - beta;
-    let fk = f * k;
-    let log_fk = (f / k).ln();
-    let fk_pow_half = fk.pow(one_minus * 0.5);
-    let fk_pow = fk_pow_half * fk_pow_half;
-    let z = nu / alpha * fk_pow_half * log_fk;
-    let z_over_x = ql_vol::normal_sabr::sabr_z_over_chi(z, rho);
-    let corr = T::one()
-        + expiry
-            * (one_minus * one_minus * alpha * alpha / (fk_pow * 24.0)
-                + rho * beta * nu * alpha / (fk_pow_half * 4.0)
-                + (T::from_f64(2.0) - rho * rho * 3.0) * nu * nu / 24.0);
-    alpha * z_over_x * corr / fk_pow_half
+
+    fn price(self, spec: &RfrCapletSpec<T>, strike: T, scale: T) -> T {
+        // Zero-strike and fixed payoffs have no log-moneyness or smile lookup.
+        let vol = if self.exercise_time.val() <= 0.
+            || spec.forward_rate.val() <= 0.
+            || strike.val() <= 0.
+        {
+            T::zero()
+        } else {
+            self.implied_vol(spec.forward_rate, strike)
+        };
+        scale
+            * black76_price(
+                spec.forward_rate,
+                strike,
+                vol,
+                self.exercise_time,
+                spec.discount_tau_1,
+                spec.is_caplet,
+            )
+    }
+}
+
+impl<T: Real> RfrCapletSpec<T> {
+    fn sabr_params(&self, alpha: T, beta: T, rho: T, nu: T, q: T) -> EffectiveSabrParams<T> {
+        match self.rate_type {
+            RfrRateType::BackwardLooking => {
+                willems_backward_sabr_params(self.tau_0, self.tau_1, alpha, beta, rho, nu, q)
+            }
+            RfrRateType::ForwardLooking => EffectiveSabrParams {
+                alpha_hat: alpha,
+                beta,
+                rho_hat: rho,
+                nu_hat: nu,
+                exercise_time: self.tau_0.max_val(T::zero()),
+            },
+        }
+    }
 }
 
 #[expect(
@@ -488,16 +512,7 @@ pub fn willems_backward_sabr_implied_vol<T: Real>(
     nu: T,
     q: T,
 ) -> T {
-    let p = willems_backward_sabr_params(tau_0, tau_1, alpha, beta, rho, nu, q);
-    hagan_black_vol(
-        forward,
-        strike,
-        p.exercise_time,
-        p.alpha_hat,
-        p.beta,
-        p.rho_hat,
-        p.nu_hat,
-    )
+    willems_backward_sabr_params(tau_0, tau_1, alpha, beta, rho, nu, q).implied_vol(forward, strike)
 }
 
 pub fn willems_backward_sabr_caplet_price<T: Real>(
@@ -508,41 +523,11 @@ pub fn willems_backward_sabr_caplet_price<T: Real>(
     nu: T,
     q: T,
 ) -> T {
-    if spec.rate_type == RfrRateType::BackwardLooking {
-        let p = willems_backward_sabr_params(spec.tau_0, spec.tau_1, alpha, beta, rho, nu, q);
-        let vol = hagan_black_vol(
-            spec.forward_rate,
-            spec.strike,
-            p.exercise_time,
-            p.alpha_hat,
-            p.beta,
-            p.rho_hat,
-            p.nu_hat,
-        );
-        spec.notional
-            * spec.accrual_fraction
-            * black76_price(
-                spec.forward_rate,
-                spec.strike,
-                vol,
-                p.exercise_time,
-                spec.discount_tau_1,
-                spec.is_caplet,
-            )
-    } else {
-        let t0 = spec.tau_0.max_val(T::zero());
-        let vol = hagan_black_vol(spec.forward_rate, spec.strike, t0, alpha, beta, rho, nu);
-        spec.notional
-            * spec.accrual_fraction
-            * black76_price(
-                spec.forward_rate,
-                spec.strike,
-                vol,
-                t0,
-                spec.discount_tau_1,
-                spec.is_caplet,
-            )
-    }
+    spec.sabr_params(alpha, beta, rho, nu, q).price(
+        spec,
+        spec.strike,
+        spec.notional * spec.accrual_fraction,
+    )
 }
 
 pub fn willems_backward_sabr_caplet_strip<T: Real>(
@@ -554,52 +539,63 @@ pub fn willems_backward_sabr_caplet_strip<T: Real>(
     nu: T,
     q: T,
 ) -> Vec<T> {
-    let notional_accrual = spec.notional * spec.accrual_fraction;
-    if spec.rate_type == RfrRateType::BackwardLooking {
-        let p = willems_backward_sabr_params(spec.tau_0, spec.tau_1, alpha, beta, rho, nu, q);
-        strikes
-            .iter()
-            .map(|&k| {
-                let vol = hagan_black_vol(
-                    spec.forward_rate,
-                    k,
-                    p.exercise_time,
-                    p.alpha_hat,
-                    p.beta,
-                    p.rho_hat,
-                    p.nu_hat,
-                );
-                notional_accrual
-                    * black76_price(
-                        spec.forward_rate,
-                        k,
-                        vol,
-                        p.exercise_time,
-                        spec.discount_tau_1,
-                        spec.is_caplet,
-                    )
-            })
-            .collect()
+    let params = spec.sabr_params(alpha, beta, rho, nu, q);
+    let scale = spec.notional * spec.accrual_fraction;
+    strikes
+        .iter()
+        .map(|&k| params.price(spec, k, scale))
+        .collect()
+}
+
+// Standard deviation of the log accrual factor. Keep sigma outside
+// the square root to preserve tiny widths and the right vega at zero.
+pub(crate) fn hw_accrual_deviation<T: Real>(
+    a: T,
+    sigma: T,
+    start: f64,
+    span: f64,
+    rate_type: RfrRateType,
+) -> T {
+    let b = decay_ratio(a * span);
+    let mut time = b * b * decay_ratio(a * (2. * start)) * start;
+    if rate_type == RfrRateType::BackwardLooking {
+        time += integrated_decay_square(a * span) * span;
+    }
+    if time.val() <= 0. {
+        T::zero()
     } else {
-        let t0 = spec.tau_0.max_val(T::zero());
-        strikes
-            .iter()
-            .map(|&k| {
-                let vol = hagan_black_vol(spec.forward_rate, k, t0, alpha, beta, rho, nu);
-                notional_accrual
-                    * black76_price(
-                        spec.forward_rate,
-                        k,
-                        vol,
-                        t0,
-                        spec.discount_tau_1,
-                        spec.is_caplet,
-                    )
-            })
-            .collect()
+        sigma.abs() * span * time.sqrt()
     }
 }
 
+// Supply log(D0/D1) when a curve can recover carry below the precision of
+// the two discounts. A raw discount pair retains its own difference.
+pub(crate) fn hw_optionlet_pv<T: Real>(
+    p0: T,
+    p1: T,
+    accrual: T,
+    log_growth: Option<T>,
+    deviation: T,
+    notional: T,
+    cap: bool,
+) -> T {
+    let carry = match log_growth {
+        Some(g) if g.val().abs() <= f64::EPSILON.sqrt() => p1 * g.exp_m1(),
+        _ => p0 - p1,
+    };
+    ql_vol::black76_price_with_difference(
+        p0,
+        p1 * (T::one() + accrual),
+        carry - p1 * accrual,
+        deviation,
+        T::one(),
+        notional,
+        cap,
+    )
+}
+
+/// Hull–White 1F caplet or floorlet before fixing, with times in years
+/// satisfying 0 ≤ tau_0 < tau_1. This API has no realized-growth input.
 #[expect(
     clippy::too_many_arguments,
     reason = "Preserve the public pricing API."
@@ -620,38 +616,35 @@ pub fn hw1f_rfr_caplet_price<T: Real>(
         (HwRfrArg::Rate(r), HwRfrArg::Bool(b)) => (b, r),
         _ => (true, RfrRateType::BackwardLooking),
     };
-    let t0 = T::from_f64(tau_0.max(0.0));
-    let t1 = T::from_f64(tau_1);
-    let dt = t1 - T::from_f64(tau_0);
-    let b = dt * crate::g2::decay_ratio(a * dt);
-    let srr = sigma * sigma * t0 * crate::g2::decay_ratio(a * t0 * 2.0);
-    let szz = sigma * sigma * dt * dt * dt * crate::g2::integrated_decay_square(a * dt);
-    let variance = match rate_type {
-        RfrRateType::ForwardLooking => b * b * srr,
-        RfrRateType::BackwardLooking => b * b * srr + szz,
-    };
-    let p0 = curve.discount_factor(tau_0.max(0.0));
+    let start = tau_0.max(0.);
+    let span = tau_1 - tau_0;
+    let deviation = hw_accrual_deviation(a, sigma, start, span, rate_type);
+    let p0 = curve.discount_factor(start);
     let p1 = curve.discount_factor(tau_1);
-    let k_inv = T::one() + dt * strike;
-    let st = variance.max_val(T::zero()).sqrt();
-    if st.val() < 1e-14 {
-        return notional
-            * (if is_caplet {
-                (p0 - k_inv * p1).max_val(T::zero())
-            } else {
-                (k_inv * p1 - p0).max_val(T::zero())
-            });
-    }
-    let d1 = ((p0 / (k_inv * p1)).ln() + variance * 0.5) / st;
-    let d2 = d1 - st;
-    notional
-        * if is_caplet {
-            p0 * d1.norm_cdf() - k_inv * p1 * d2.norm_cdf()
-        } else {
-            k_inv * p1 * (-d2).norm_cdf() - p0 * (-d1).norm_cdf()
-        }
+    let growth = log_discount_ratio(curve, start, p0, tau_1, p1);
+    hw_optionlet_pv(
+        p0,
+        p1,
+        strike * span,
+        Some(growth),
+        deviation,
+        notional,
+        is_caplet,
+    )
 }
 
+pub(crate) fn hw_futures_bias<T: Real>(a: T, sigma: T, start: f64, span: f64, gross: T) -> T {
+    let log_rate = hull_white_compounded_log_convexity_per_year(
+        a,
+        sigma,
+        T::from_f64(start),
+        T::from_f64(span),
+    );
+    gross * log_rate * decay_ratio(-log_rate * span)
+}
+
+/// Annualized three-month SOFR futures rate under Hull–White for compounded
+/// accrual in arrears. Model and accrual times are in years, 0 ≤ tau_0 < tau_1.
 pub fn hw1f_sofr_futures_rate_3m<T: Real>(
     curve: &impl YieldTermStructure<T>,
     a: T,
@@ -659,16 +652,16 @@ pub fn hw1f_sofr_futures_rate_3m<T: Real>(
     tau_0: f64,
     tau_1: f64,
 ) -> T {
-    let t0 = T::from_f64(tau_0.max(0.0));
-    let dt = T::from_f64(tau_1 - tau_0);
-    let b = dt * crate::g2::decay_ratio(a * dt);
-    let srr = sigma * sigma * t0 * crate::g2::decay_ratio(a * t0 * 2.0);
-    let szz = sigma * sigma * dt * dt * dt * crate::g2::integrated_decay_square(a * dt);
-    let b0 = t0 * crate::g2::decay_ratio(a * t0);
-    let srz = sigma * sigma * b0 * b0 * 0.5;
-    let conv = b * srz + b * b * srr + szz;
-    ((curve.discount_factor(tau_0.max(0.0)) / curve.discount_factor(tau_1)) * conv.exp() - T::one())
-        / dt
+    let start = tau_0.max(0.);
+    let span = tau_1 - tau_0;
+    let p0 = curve.discount_factor(start);
+    let p1 = curve.discount_factor(tau_1);
+    let carry = if (p0.val() - p1.val()).abs() <= f64::EPSILON.sqrt() * p1.val() {
+        ql_curves::discount_growth(curve, start, p0, tau_1, p1)
+    } else {
+        (p0 - p1) / p1
+    };
+    carry / span + hw_futures_bias(a, sigma, start, span, p0 / p1)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -692,41 +685,31 @@ pub fn price_tenor_basis_swap<T: Real>(
     sh: &impl YieldTermStructure<T>,
     lo: &impl YieldTermStructure<T>,
 ) -> TenorBasisValuation<T> {
-    let mut sf = T::zero();
-    let mut bpv = T::zero();
-    let mut prev = 0.0;
-    for &t in &s.short_leg_times {
-        if t <= prev + 1e-8 {
-            continue;
+    let leg = |times: &[f64], projection: &dyn YieldTermStructure<T>, with_spread: bool| {
+        let (mut value, mut annuity) = (T::zero(), T::zero());
+        let (mut prev, mut p0) = (0., T::one());
+        for &t in times {
+            if t <= prev {
+                continue;
+            }
+            let p1 = projection.discount_factor(t);
+            let df = d.discount_factor(t);
+            value += s.notional * ((p0 - p1) / p1) * df;
+            if with_spread {
+                annuity += s.notional * df * (t - prev);
+            }
+            prev = t;
+            p0 = p1;
         }
-        let tau = t - prev;
-        let p0 = if prev <= 1e-12 {
-            T::one()
-        } else {
-            sh.discount_factor(prev)
-        };
-        let p1 = sh.discount_factor(t).max_val(T::from_f64(1e-12));
-        let df = d.discount_factor(t);
-        sf += s.notional * (p0 / p1 - T::one()) * df;
-        bpv += s.notional * df * tau;
-        prev = t;
-    }
-    let mut lp = T::zero();
-    prev = 0.0;
-    for &t in &s.long_leg_times {
-        if t <= prev + 1e-8 {
-            continue;
-        }
-        let p0 = if prev <= 1e-12 {
-            T::one()
-        } else {
-            lo.discount_factor(prev)
-        };
-        let p1 = lo.discount_factor(t).max_val(T::from_f64(1e-12));
-        lp += s.notional * (p0 / p1 - T::one()) * d.discount_factor(t);
-        prev = t;
-    }
-    let fair = (lp - sf) / bpv.max_val(T::from_f64(1e-12));
+        (value, annuity)
+    };
+    let (sf, bpv) = leg(&s.short_leg_times, sh, true);
+    let (lp, _) = leg(&s.long_leg_times, lo, false);
+    let fair = if bpv.val() == 0. {
+        T::zero()
+    } else {
+        (lp - sf) / bpv
+    };
     let st = sf + s.short_leg_basis_spread * bpv;
     let npv = if s.pay_short_leg { lp - st } else { st - lp };
     TenorBasisValuation {

@@ -30,6 +30,37 @@ fn positive_min_and_global_suffix_are_interior() {
 }
 
 #[test]
+fn global_caps_keep_their_units_at_very_different_variances() {
+    // At rho=0.8 the curvature cap is 2 sqrt(theta)/sqrt(1.8).
+    // Dividing the smallest positive theta by 1.8 first loses the skew.
+    let theta = f64::from_bits(1);
+    let spec = GlobalEssviSpec {
+        expiries: vec![1.],
+        theta: vec![theta],
+        rho: vec![0.8],
+        psi: vec![1.7 * theta.sqrt()],
+        smooth_order: 16.,
+    };
+    let fit = calibrate_global_essvi(&spec).unwrap();
+    let limit = 2. * theta.sqrt() / 1.8_f64.sqrt();
+    assert!((fit.suffix_bounds[0] / limit - 1.).abs() < 1e-14);
+    assert!(fit.slices[0].psi < limit);
+
+    // The ratio of ATM variances overflows, while theta2 phi1 is about 0.1.
+    let spec = GlobalEssviSpec {
+        expiries: vec![1., 2.],
+        theta: vec![1e-200, 1e109],
+        rho: vec![-0.4, -0.4],
+        psi: vec![1e-310, 0.4],
+        smooth_order: 16.,
+    };
+    let fit = calibrate_global_essvi(&spec).unwrap();
+    let limit = spec.psi[0] / spec.theta[0] * spec.theta[1];
+    assert!((fit.slices[1].psi / limit - (1. - 1e-10)).abs() < 1e-14);
+    assert!(fit.min_calendar > 0.);
+}
+
+#[test]
 fn tiny_atm_variance_and_extreme_wings_stay_finite() {
     let s = ql_vol::EssviSlice {
         expiry: 1.0,
@@ -189,4 +220,50 @@ fn global_essvi_rejects_nonfinite_ad_derivative_lanes() {
         smooth_order: 16.0,
     };
     assert!(calibrate_global_essvi(&s).is_err());
+}
+
+#[test]
+fn smooth_min_keeps_the_input_scale_for_small_orders() {
+    let x = 1e300;
+    // Equal inputs give x * 2^(-1/q). The dimensionless multiplier
+    // underflows here even though their product is representable.
+    let m = positive_smooth_min(x, x, 1. / 1100.).unwrap();
+    assert!((m / ((x * 2_f64.powi(-1000)) * 2_f64.powi(-100)) - 1.).abs() < 3e-13);
+    // (x/y)^q = 0.1 even though x/y underflows.
+    let m = positive_smooth_min(1e-250, 1e250, 1. / 500.).unwrap();
+    assert!((m / (1e-250 * 1.1_f64.powi(-500)) - 1.).abs() < 3e-13);
+}
+
+#[test]
+fn essvi_variance_survives_an_overflowing_wing_coordinate() {
+    let s = ql_vol::EssviSlice {
+        expiry: 1.,
+        theta: 4.,
+        rho: -0.25,
+        psi: 2.,
+    };
+    let k = 1e308;
+    // Both Gatheral–Jacquier bounds hold, with right slope psi*(1+rho)/2.
+    let w = evaluate_essvi_slice(&s, k);
+    assert!((w / k - 0.75).abs() < 1e-15, "{w}");
+}
+
+#[test]
+fn atm_hessian_preserves_linear_theta_and_curved_strike_at_extreme_variances() {
+    use ql_ad::{Dual2, Real};
+    let c = Dual2::<2>::from_f64;
+    for theta in [1e-300_f64, 1e-170, 0.04, 1e300] {
+        let psi = theta.sqrt().min(1.);
+        let slice = ql_vol::EssviSlice {
+            expiry: c(1.),
+            theta: Dual2::variable(theta, 0),
+            rho: c(0.5),
+            psi: c(psi),
+        };
+        let out = evaluate_essvi_slice(&slice, Dual2::variable(0., 1));
+        assert_eq!(out.val(), theta);
+        assert_eq!(out.d1, [1., psi * 0.5]);
+        assert_eq!(out.d2[0], [0., 0.]);
+        assert!((out.d2[1][1] / (0.375 * (psi / theta) * psi) - 1.).abs() < 1e-14);
+    }
 }

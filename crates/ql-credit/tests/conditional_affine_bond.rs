@@ -417,3 +417,69 @@ fn zero_printed_default_has_risk_on_the_cir_relaxation_clock() {
         );
     }
 }
+
+#[test]
+fn seasoned_one_day_bond_uses_the_same_default_clock_for_repayment_and_recovery() {
+    type J = Dual2<2>;
+    for n in [548, 7300, 36500] {
+        let start = date(n);
+        let b = zero(100., date(n + 1));
+        let h = J::variable(1., 0) * 365.;
+        let law = market(date(0), vec![(n + 1) as f64 / 365.], vec![h]);
+        let disc = IsdaDiscount::Flat(FlatForwardCurve::new(start, J::variable(0., 1)));
+        let v = price(&b, start, Alive, &disc, &law, J::one()).unwrap();
+        let survival = (-1_f64).exp();
+        close(v.promised_pv.val, 100. * survival, 2e-14);
+        close(v.recovery_pv.val, 100. * (1. - survival), 2e-14);
+        assert_eq!(
+            (v.dirty_cash.val, v.dirty_cash.d1[0], v.dirty_cash.d2[0][0]),
+            (100., 0., 0.)
+        );
+        close(v.dirty_cash.d1[1], -100. * (1. - survival) / 365., 3e-15);
+        close(
+            v.dirty_cash.d2[0][1],
+            100. * (1. - 2. * survival) / 365.,
+            3e-15,
+        );
+    }
+}
+
+#[test]
+fn almost_immediate_recovery_has_a_short_funding_duration() {
+    type J = Dual2<2>;
+    for n in [0, 7300] {
+        let start = date(n);
+        let b = zero(100., date(n + 365));
+        let (h, r) = (1e16, 0.03);
+        let g = h + r;
+        let law = market(date(0), vec![n as f64 / 365. + 1.], vec![J::variable(h, 0)]);
+        let disc = IsdaDiscount::Flat(FlatForwardCurve::new(start, J::variable(r, 1)));
+        let v = price(&b, start, Alive, &disc, &law, J::one())
+            .unwrap()
+            .dirty_cash;
+        // The surviving cash and all of its derivatives are negligible.
+        // Price and funding risk reduce to those of 100 h/(h+r).
+        close(v.val / (100. * h / g), 1., 1e-14);
+        close(v.d1[1] / (-100. * h / g / g), 1., 2e-12);
+        close(v.d2[1][1] / (200. * h / g / g / g), 1., 2e-12);
+        close(v.d2[0][1] / (100. * (h - r) / g / g / g), 1., 2e-12);
+    }
+}
+
+#[test]
+fn discounted_recovery_can_fit_even_when_its_undiscounted_reference_overflows() {
+    let b = zero(f64::MAX, date(730));
+    let disc = IsdaDiscount::LogLinear(DiscountCurve::new(
+        date(0),
+        vec![1., 2.],
+        vec![2., 2. * (-1f64).exp()],
+    ));
+    let law = market(date(0), vec![1., 2.], vec![0., 2.]);
+    let v = price(&b, date(0), Alive, &disc, &law, 0.65).unwrap();
+    let expected = 2. * ((-3f64).exp() + 0.65 * 2. / 3. * -(-3f64).exp_m1());
+    close(v.dirty_cash / f64::MAX, expected, 8e-15);
+    assert!(matches!(
+        price(&b, date(0), Alive, &disc, &law, 1.),
+        Err(ConditionalFrpError::Numerical)
+    ));
+}

@@ -71,7 +71,7 @@ fn prelude_and_tab_153_exports_and_tab_count() {
 }
 
 #[test]
-fn all_five_scenarios_evaluate_and_satisfy_financial_invariants() {
+fn all_scenarios_evaluate_and_satisfy_financial_invariants() {
     let mut desk = CamImpliedSimmMtmDesk::new();
     let scenarios = [
         ScenarioKind::Normal,
@@ -79,6 +79,7 @@ fn all_five_scenarios_evaluate_and_satisfy_financial_invariants() {
         ScenarioKind::EquityCrashMinus15Pct,
         ScenarioKind::CreditWideningPlus100Bp,
         ScenarioKind::StagflationPlus150Bp,
+        ScenarioKind::CurveInversion,
     ];
 
     let mut snaps = Vec::with_capacity(scenarios.len());
@@ -427,6 +428,7 @@ fn desk_workstation_tab_153_live_metric_reacts_smoothly_and_invalid_inputs_retur
         ScenarioKind::EquityCrashMinus15Pct,
         ScenarioKind::CreditWideningPlus100Bp,
         ScenarioKind::StagflationPlus150Bp,
+        ScenarioKind::CurveInversion,
     ];
     let mut values = Vec::with_capacity(scenarios.len());
     for scenario in scenarios {
@@ -498,5 +500,131 @@ fn high_index_levels_produce_live_metrics() {
             metric.is_finite() && metric > 0.0,
             "spot {spot} returned {metric}"
         );
+    }
+}
+
+#[test]
+fn dated_ibor_digital_smile_uses_the_same_period_as_the_forward() {
+    use ql_terminal::prelude::{
+        MultiCurvePortfolioDag, RateDigitalSmile, RateDigitalSmileModel, YieldTermStructure,
+    };
+    let mut desk = CamImpliedSimmMtmDesk::new();
+    let m = desk.scenario_market();
+    let mut dag = MultiCurvePortfolioDag::new();
+    dag.evaluate_portfolio(desk.trades(), &m).unwrap();
+    let proj = &dag.cached_curve_group(0).unwrap().system.curves[1];
+    // ACT/365 fixed, 2 February to 2 August 2027, 181 days.
+    let f = (proj.discount_factor(1.0) / proj.discount_factor(546. / 365.) - 1.0) * 365. / 181.;
+    let snap = desk.evaluate().unwrap();
+    let call = &snap.lgm_callable_ko_digital().rate_digital_ibor_call;
+    assert!((call.forward_rate - f).abs() < 1e-14);
+    let engine = RateDigitalCallSpreadEngine::new(
+        RateDigitalSmileModel::ShiftedLognormal { shift: 0.02 },
+        RateDigitalSmile::ShiftedSabr {
+            alpha: 0.24 * (f + 0.02).sqrt(),
+            beta: 0.5,
+            rho: -0.25,
+            nu: 0.42,
+        },
+        1e-4,
+    )
+    .unwrap();
+    let (vol, skew) = engine.smile_vol_and_skew(f, 0.046, 1.).unwrap();
+    assert!((call.implied_vol - vol).abs() < 1e-13);
+    assert!((call.vol_skew_dk - skew).abs() < 1e-10);
+}
+
+#[test]
+fn simm_rejects_an_unrepresentable_path_count() {
+    let desk = CamImpliedSimmMtmDesk::new().with_simm_paths(usize::MAX);
+    assert!(desk.render_frame().is_err());
+}
+
+#[test]
+fn cam_reprices_signed_currency_exposure_after_failed_and_joint_updates() {
+    let mut desk = CamImpliedSimmMtmDesk::new();
+    let base = desk.evaluate().unwrap();
+    let mut m = desk.scenario_market();
+    let mut bad = m.clone();
+    bad.curve_groups[0].quotes[0] += 0.003;
+    bad.correlations = vec![0.9, 0.9, -0.9];
+    assert!(desk.evaluate_market(&bad).is_err());
+    assert_eq!(desk.snapshot(), Some(&base));
+    assert_eq!(desk.evaluate().unwrap(), base);
+
+    m.fx_spots[0] *= 1.01;
+    let fx_bump = desk.evaluate_market(&m).unwrap();
+    let basket = |s: &CamImpliedSimmMtmSnapshot| s.lgm_callable_ko_digital().bond_basket.dirty_npv;
+    let usd = |s: &CamImpliedSimmMtmSnapshot| s.lgm_callable_ko_digital().plain_bond.dirty_npv;
+    assert!(basket(&fx_bump) > basket(&base));
+    assert_eq!(usd(&fx_bump), usd(&base));
+    m.eq_vols[0] *= 1.15;
+    m.ir_lgm_reversions[0] += 0.01;
+    m.curve_groups[1].quotes[1] += 0.001;
+    let warm = desk.evaluate_market(&m).unwrap();
+    let cold = CamImpliedSimmMtmDesk::new().evaluate_market(&m).unwrap();
+    assert_eq!(warm, cold);
+    assert_ne!(warm.composite_live_metric(), base.composite_live_metric());
+    assert_eq!(desk.snapshot(), Some(&base));
+}
+
+#[test]
+fn two_year_xccy_discount_matches_the_actual_fx_reset() {
+    use ql_terminal::prelude::{Date, MultiCurvePortfolioDag, YieldTermStructure};
+    let mut desk = CamImpliedSimmMtmDesk::new();
+    for (year, month, day, days) in [
+        (2026, 2, 2, 730),
+        (2024, 2, 2, 731),
+        // Modified following moves Saturday 29 Jan 2028 to Monday 31,
+        // but Saturday 30 Jan 2027 back to Friday 29 at month end.
+        (2026, 1, 29, 732),
+        (2025, 1, 30, 729),
+    ] {
+        let mut m = desk.scenario_market();
+        m.ref_date = Date::from_ymd(year, month, day).unwrap();
+        let mut dag = MultiCurvePortfolioDag::new();
+        dag.evaluate_portfolio(desk.trades(), &m).unwrap();
+        let usd = &dag.cached_curve_group(0).unwrap().system.curves[0];
+        let snap = desk.evaluate_market(&m).unwrap();
+        let fx = snap.mtm_xccy_kiko_vol();
+        // The three-year swap's ninth reset fixes 5M EUR in USD on the same date.
+        let fwd = fx.mtm_swap.reset_notionals[8] / 5e6;
+        let df = fwd * usd.discount_factor(days as f64 / 365.) / m.fx_spots[0];
+        assert!(
+            (df - fx.foreign_xccy_df_2y).abs() < 2e-14,
+            "as of {}",
+            m.ref_date
+        );
+    }
+}
+
+#[test]
+fn forward_vol_and_delta_hedge_use_the_reported_dates_and_signs() {
+    use ql_terminal::prelude::{MultiCurvePortfolioDag, YieldTermStructure, black76_undiscounted};
+    let mut desk = CamImpliedSimmMtmDesk::new();
+    let mut m = desk.scenario_market();
+    let mut dag = MultiCurvePortfolioDag::new();
+    dag.evaluate_portfolio(desk.trades(), &m).unwrap();
+    let usd = &dag.cached_curve_group(0).unwrap().system.curves[0];
+    let expiry_df = usd.discount_factor(1.);
+    let start = 180. / 365.;
+    let forward = 100. * (-0.015_f64).exp() / expiry_df;
+    for vol in [0.18, 0.2, 0.24] {
+        m.eq_vols[0] = vol;
+        let s = desk.evaluate_market(&m).unwrap();
+        let summary = s.worstof_reset_fva_hedge();
+        let (straddle, linear) = (&summary.fva_straddle, &summary.fva_vol_diff);
+        assert!((straddle.discount_factor - usd.discount_factor(start)).abs() < 1e-14);
+        assert!((linear.discount_factor - expiry_df).abs() < 1e-14);
+        let var = (vol * 1.04).powi(2) - start * (vol * 0.94).powi(2);
+        assert!((straddle.fair_forward_vol.powi(2) * (1. - start) - var).abs() < 1e-14);
+        assert!((linear.npv - 500e3 * expiry_df * (linear.fair_forward_vol - 0.21)).abs() < 1e-8);
+        let call = |v| black76_undiscounted(forward, 100., v, 1., true);
+        let expected = 100. * (call(vol) - call(0.20));
+        assert!((summary.auto_hedge_expected_pnl - expected).abs() < 1e-10);
+        let path = &summary.auto_hedge;
+        assert!(path.total_transaction_costs_terminal > 0.);
+        assert_eq!(path.expected_pnl_terminal, None);
+        assert!((path.discounted_pnl - path.terminal_pnl * expiry_df).abs() < 1e-10);
     }
 }

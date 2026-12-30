@@ -783,3 +783,364 @@ fn fd1d_hw_bermudan_engine_rejects_nonfinite_ad_lanes_and_returns_nan_not_zero()
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     let _ = guard.stop();
 }
+
+#[test]
+fn same_day_hw_exercise_has_no_remaining_optional_time_with_inclusive_clock() {
+    let now = d(2025, 1, 7);
+    let start = now.add_days(7);
+    let end = start.add_months(12, false);
+    let tenor = Period::Years(1);
+    let idx = Arc::new(
+        RateIndex::ibor(
+            "same-day",
+            tenor,
+            all_days(),
+            0,
+            Bdc::Unadjusted,
+            false,
+            Dc::Act365Fixed,
+        )
+        .unwrap(),
+    );
+    let swap = underlying(
+        &idx,
+        start,
+        end,
+        tenor,
+        tenor,
+        Dc::Act365Fixed,
+        Dc::Act365Fixed,
+        SwapType::Payer,
+        Bdc::Unadjusted,
+        0,
+    );
+    let opt = DatedHwSwaption::new(
+        swap,
+        vec![HwExerciseRight {
+            notice: now,
+            effective: start,
+        }],
+        0.,
+        1.,
+        0.,
+    )
+    .unwrap();
+    let curve = Curve {
+        origin: now,
+        r: 0.,
+        slope: 0.,
+    };
+    let market = IndexMarket {
+        as_of: now,
+        history: &IndexFixings::empty(&idx),
+        policy: Default::default(),
+        forward: &curve,
+        curve_clock: &Dc::Act365Fixed,
+    };
+    for clock in [Dc::Act365Fixed, Dc::Act360IncludeLast] {
+        let pv = opt
+            .price(
+                &HullWhite1F {
+                    a: 0.1,
+                    sigma: 0.03,
+                },
+                &market,
+                &curve,
+                &Dc::Act365Fixed,
+                &clock,
+                grid(101),
+            )
+            .unwrap();
+        assert!(pv.abs() < 1e-9, "{clock:?} {pv}");
+    }
+}
+
+#[test]
+fn the_terminal_numeraire_cancels_before_discounting_a_delivered_cashflow() {
+    use ql_curves::DiscountCurve;
+    let at = d(2025, 1, 1);
+    let s = at.add_days(365);
+    let end = s.add_days(730);
+    let dc = Dc::Act365Fixed;
+    let tenor = Period::Years(1);
+    let idx = Arc::new(
+        RateIndex::ibor(
+            "annual",
+            tenor,
+            all_days(),
+            0,
+            Bdc::Unadjusted,
+            false,
+            dc.clone(),
+        )
+        .unwrap(),
+    );
+    let swap = underlying(
+        &idx,
+        s,
+        end,
+        tenor,
+        tenor,
+        dc.clone(),
+        dc.clone(),
+        SwapType::Payer,
+        Bdc::Unadjusted,
+        0,
+    );
+    let option = DatedHwSwaption::new(swap, vec![right(s)], -0.1, 0., 0.).unwrap();
+    let f = DiscountCurve::new(at, vec![2., 3.], vec![0.9, 1e-312]);
+    let h = IndexFixings::empty(&idx);
+    let m = IndexMarket {
+        as_of: at,
+        policy: Default::default(),
+        history: &h,
+        forward: &f,
+        curve_clock: &dc,
+    };
+    let pv = option
+        .price(
+            &HullWhite1F { a: 0.03, sigma: 0. },
+            &m,
+            &f,
+            &dc,
+            &dc,
+            grid(21),
+        )
+        .unwrap();
+    near(pv, 90000., 1e-8);
+}
+
+fn midcurve(strike: f64, payer: bool) -> ql_rates::MidCurveSwaptionSpec {
+    ql_rates::MidCurveSwaptionSpec {
+        notional: -1_000.,
+        strike,
+        option_expiry: 1.,
+        forward_swap_times: vec![2.5, 4.],
+        is_payer: payer,
+    }
+}
+
+#[test]
+fn one_deposit_midcurve_exchanges_two_bonds_and_retains_mixed_risk() {
+    use ql_ad::Dual2;
+    use ql_rates::{G2PlusPlus, price_midcurve_swaption_g2pp, price_midcurve_swaption_hw1f};
+    type J = Dual2<2>;
+    let c = J::from_value;
+    let f = J::variable(0.03, 0);
+    let sigma = J::variable(0.012, 1);
+    let at = d(2025, 1, 1);
+    let ois = Curve::flat(at, c(0.02));
+    let forward = Curve::flat(at, f);
+    let hw = HullWhite1F { a: c(0.), sigma };
+    let g2 = G2PlusPlus {
+        a: c(0.),
+        sigma,
+        b: c(0.),
+        eta: c(0.015),
+        rho: c(-0.3),
+    };
+    for payer in [true, false] {
+        let s = midcurve(0.032, payer);
+        let expected = |vol| {
+            ql_vol::black76_price(
+                (f * 1.5).exp(),
+                c(1. + s.strike * 1.5),
+                vol * 1.5,
+                c(1.),
+                c((-0.08_f64).exp()),
+                payer,
+            ) * s.notional
+        };
+        let compare = |v: J, reference: J| {
+            near(v.val, reference.val, 1e-11);
+            for i in 0..2 {
+                near(v.d1[i], reference.d1[i], 2e-10);
+                for j in 0..2 {
+                    near(v.d2[i][j], reference.d2[i][j], 1e-8);
+                }
+            }
+        };
+        compare(
+            price_midcurve_swaption_hw1f(&hw, &ois, &forward, &s),
+            expected(sigma),
+        );
+        let effective = (sigma * sigma + g2.eta * g2.eta + g2.rho * g2.eta * sigma * 2.).sqrt();
+        compare(
+            price_midcurve_swaption_g2pp(&g2, &ois, &forward, &s, 32),
+            expected(effective),
+        );
+    }
+}
+
+#[test]
+fn midcurve_with_deferred_start_keeps_the_small_atm_volatility() {
+    let curve = Curve::flat(d(2025, 1, 1), 0.);
+    let s = midcurve(0., true);
+    for sigma in [1e-18, 1e-200] {
+        let model = HullWhite1F { a: 0., sigma };
+        let pv = ql_rates::price_midcurve_swaption_hw1f(&model, &curve, &curve, &s);
+        near(
+            pv / (s.notional * sigma),
+            1.5 / std::f64::consts::TAU.sqrt(),
+            1e-13,
+        );
+    }
+}
+
+#[test]
+fn deferred_g2_swaption_reduces_to_the_one_factor_basket() {
+    let at = d(2025, 1, 1);
+    let ois = Curve::flat(at, 0.02);
+    let forward = Curve::flat(at, 0.03);
+    let g2 = ql_rates::G2PlusPlus {
+        a: 0.03,
+        sigma: 0.01,
+        b: 0.03,
+        eta: 0.012,
+        rho: -0.4,
+    };
+    let hw = HullWhite1F {
+        a: 0.03,
+        sigma: (0.01_f64.powi(2) + 0.012_f64.powi(2) - 0.8 * 0.01 * 0.012).sqrt(),
+    };
+    for payer in [true, false] {
+        let s = ql_rates::MidCurveSwaptionSpec {
+            forward_swap_times: vec![2.5, 3., 4., 5., 6.],
+            ..midcurve(0.025, payer)
+        };
+        let one = ql_rates::price_midcurve_swaption_hw1f(&hw, &ois, &forward, &s);
+        let two = ql_rates::price_midcurve_swaption_g2pp(&g2, &ois, &forward, &s, 40);
+        assert!(one < 0. && two < 0.);
+        near(one, two, 1e-10);
+    }
+}
+
+#[test]
+fn signed_midcurve_coupons_can_have_two_exercise_regions() {
+    let at = d(2025, 1, 1);
+    let ois = Curve::flat(at, 0.);
+    let forward = Curve::flat(at, -2.);
+    let hw = HullWhite1F { a: 0., sigma: 0.8 };
+    for payer in [true, false] {
+        let s = ql_rates::MidCurveSwaptionSpec {
+            forward_swap_times: vec![2., 3., 5.],
+            notional: 1.,
+            ..midcurve(-0.55, payer)
+        };
+        let v = ql_rates::price_midcurve_swaption_hw1f(&hw, &ois, &forward, &s);
+        near(
+            v,
+            if payer {
+                0.03365924994323293
+            } else {
+                0.23000832781788605
+            },
+            1e-13,
+        );
+    }
+}
+
+#[test]
+fn tree_and_fd_resolve_small_market_widths_without_a_nominal_grid_floor() {
+    let c = Dual::<1>::from_value;
+    let curve = Curve::flat(d(2025, 1, 1), c(0.));
+    let tree = HullWhiteBermudanTreeEngine { steps: 128 };
+    let fd = Fd1dHullWhiteBermudanEngine {
+        time_steps: 128,
+        state_points: 201,
+    };
+    let s = BermudanSwaption {
+        notional: 1.,
+        strike: 0.,
+        exercise_times: vec![1.],
+        swap_times: vec![1., 2.],
+        is_payer: true,
+        settlement: SwaptionSettlement::Physical,
+    };
+    let unit = 1. / std::f64::consts::TAU.sqrt();
+    for sigma in [1e-12, 1e-200] {
+        let hw = HullWhite1F {
+            a: c(0.),
+            sigma: Dual::variable(sigma, 0),
+        };
+        for pv in [
+            tree.price_single_curve(&hw, &curve, &s),
+            fd.price_single_curve(&hw, &curve, &s),
+        ] {
+            near(pv.val / sigma, unit, 0.001);
+            near(pv.d[0], unit, 0.001);
+        }
+    }
+}
+
+#[test]
+fn immediate_tree_and_fd_exercise_keep_sub_ulp_interest_and_cash_annuity() {
+    let at = d(2025, 1, 1);
+    let tree = HullWhiteBermudanTreeEngine { steps: 8 };
+    let fd = Fd1dHullWhiteBermudanEngine {
+        time_steps: 8,
+        state_points: 51,
+    };
+    let model = HullWhite1F {
+        a: 0.03,
+        sigma: 0.01,
+    };
+    for (r, disc, strike) in [(1e-18, 0., 0.), (0.05, 10., 0.03)] {
+        let f = Curve::flat(at, r);
+        let d = Curve::flat(at, disc);
+        for settle in [
+            SwaptionSettlement::CashParYield,
+            SwaptionSettlement::Physical,
+        ] {
+            let swap = BermudanSwaption {
+                notional: 1.,
+                strike,
+                exercise_times: vec![0.],
+                swap_times: vec![2., 5.],
+                is_payer: true,
+                settlement: settle,
+            };
+            let gross = (3_f64 * r).exp();
+            let ann = if settle == SwaptionSettlement::Physical {
+                (-5_f64 * disc).exp()
+            } else {
+                (-2_f64 * disc).exp() / gross
+            };
+            let expected = ann * ((3_f64 * r).exp_m1() - strike * 3.);
+            for pv in [
+                tree.price(&model, &d, &f, &swap),
+                fd.price(&model, &d, &f, &swap),
+            ] {
+                near(pv / expected, 1., 2e-14);
+            }
+        }
+    }
+}
+
+#[test]
+fn fd_does_not_hide_an_invalid_forward_in_an_out_of_money_exercise() {
+    let curve = Curve::flat(d(2025, 1, 1), 0.);
+    let invalid = Curve::flat(d(2025, 1, 1), f64::NAN);
+    let fd = Fd1dHullWhiteBermudanEngine {
+        time_steps: 8,
+        state_points: 51,
+    };
+    let model = HullWhite1F {
+        a: 0.03,
+        sigma: 0.01,
+    };
+    for t in [0., 1.] {
+        let s = BermudanSwaption {
+            notional: 1.,
+            strike: 1.,
+            exercise_times: vec![t],
+            swap_times: vec![1., 2.],
+            is_payer: true,
+            settlement: SwaptionSettlement::Physical,
+        };
+        assert_eq!(
+            fd.try_price(&model, &curve, &invalid, &s),
+            Err(ql_rates::FdHwSwaptionError::NonFinite)
+        );
+    }
+}

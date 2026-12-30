@@ -56,6 +56,12 @@ impl<'a> ResolvedConvertiblePosition<'a> {
         }
     }
 
+    fn greeks_request(&self) -> ccb::CbPricingRequest {
+        let mut request = self.pricing_request;
+        request.risk.include_greeks = true;
+        request
+    }
+
     /// Compatibility constructor using the shorter request spelling.
     pub fn with_request(
         contract: &'a ccb::ResolvedConvertibleBond,
@@ -115,7 +121,7 @@ impl ResolvedConvertibleBookValuation {
         if denominator == 0.0 {
             0.0
         } else {
-            100.0 * (cash / denominator)
+            ql_math::scaled_math::mul_ratio(100., cash, denominator)
         }
     }
 
@@ -135,37 +141,168 @@ impl ResolvedConvertibleBookValuation {
     }
 }
 
-fn finite_product(a: f64, b: f64) -> bool {
-    a.is_finite() && b.is_finite() && (a * b).is_finite()
-}
-
-fn add_checked(total: &mut f64, value: f64) -> Result<(), ConvertibleBookError> {
-    let next = *total + value;
-    if !value.is_finite() || !next.is_finite() {
-        return Err(ConvertibleBookError::Numerical(
-            "aggregate component overflow",
-        ));
+fn cash_values(report: &ccb::ConvertibleBondReport, spot: f64, face: f64, signed: f64) -> [f64; 6] {
+    if signed == 0. {
+        return [0.; 6];
     }
-    *total = next;
-    Ok(())
+    let g = &report.greeks;
+    let scale = signed / face;
+    // Gamma P&L uses a 1% spot move. Vega uses a volatility point,
+    // rho and the hazard derivative each use one basis point.
+    let amount = [
+        report.model_price,
+        g.delta,
+        0.5 * g.gamma * (spot * 0.01).powi(2),
+        g.vega * 0.01,
+        g.rho * 1e-4,
+        g.cs01_per_bp(),
+    ];
+    if scale.is_normal()
+        && amount[2..]
+            .iter()
+            .zip([g.gamma, g.vega, g.rho, g.cs01])
+            .all(|(value, input)| value.is_normal() || (*value == 0. && input == 0.))
+    {
+        return amount.map(|x| x * scale);
+    }
+    // A unit count or a standalone bump cashflow may be out of range
+    // even when the final signed exposure fits.
+    let wide = ql_ad::ScaledJetCoeff::from_f64;
+    let scale = wide(signed) / face;
+    let shock = wide(spot) * 0.01;
+    [
+        scale * report.model_price,
+        scale * g.delta,
+        scale * g.gamma * 0.5 * shock * shock,
+        scale * g.vega * 0.01,
+        scale * g.rho * 1e-4,
+        scale * g.cs01 * 1e-4,
+    ]
+    .map(|x| x.to_f64())
 }
 
-/// Value an ordered set of resolved positions with CCB Greeks enabled.
+pub(crate) fn exact_cash_sum(amounts: impl Iterator<Item = f64>) -> f64 {
+    let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+    let terms = amounts.map(|x| (one, [x])).collect::<Vec<_>>();
+    ql_ad::sum_products(&terms)
+}
+
+// Financial identity is independent of how a pricer groups like claims.
+pub(crate) fn face_totals(faces: impl Iterator<Item = f64> + Clone) -> (f64, f64) {
+    let mut net = 0.;
+    let mut gross = 0.;
+    let mut long = false;
+    let mut short = false;
+    for face in faces.clone() {
+        net += face;
+        gross += face.abs();
+        long |= face > 0.;
+        short |= face < 0.;
+    }
+    if long && short && gross.is_finite() {
+        net = exact_cash_sum(faces.clone());
+        // A rounded gross sum must still dominate the corrected net face.
+        if net.abs() > gross {
+            gross = exact_cash_sum(faces.map(f64::abs));
+        }
+    }
+    (net, gross)
+}
+
+// Aggregate opposite lots of the same claim before applying the cash
+// scaling. The first occurrence retains the net and its caller-order slot.
+fn net_opposing_faces(positions: &[ResolvedConvertiblePosition<'_>]) -> Option<Vec<f64>> {
+    if !positions.iter().any(|p| p.signed_face_notional < 0.)
+        || !positions.iter().any(|p| p.signed_face_notional > 0.)
+    {
+        return None;
+    }
+    let mut groups = std::collections::BTreeMap::new();
+    for (i, p) in positions
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.signed_face_notional != 0.)
+    {
+        let peers = groups
+            .entry(&p.contract.spec.spec.id)
+            .or_insert_with(Vec::<Vec<usize>>::new);
+        if let Some(group) = peers.iter_mut().find(|group| {
+            let other = &positions[group[0]];
+            p.contract == other.contract
+                && p.market == other.market
+                && p.greeks_request() == other.greeks_request()
+        }) {
+            group.push(i);
+        } else {
+            peers.push(vec![i]);
+        }
+    }
+    let face = |i: usize| positions[i].signed_face_notional;
+    let mut net = None;
+    for group in groups.into_values().flatten() {
+        let first = group[0];
+        if group
+            .iter()
+            .all(|&i| face(i).signum() == face(first).signum())
+        {
+            continue;
+        }
+        let amounts = net.get_or_insert_with(|| (0..positions.len()).map(face).collect::<Vec<_>>());
+        amounts[first] = exact_cash_sum(group.iter().copied().map(face));
+        for &idx in &group[1..] {
+            amounts[idx] = 0.;
+        }
+    }
+    net
+}
+
+impl ResolvedConvertiblePositionValuation {
+    fn book_amounts(&self) -> [f64; 6] {
+        [
+            self.cash_pv,
+            self.cash_delta,
+            self.gamma_pnl_1pct,
+            self.vega_1vol_point,
+            self.parallel_rate_01,
+            self.parallel_hazard_01,
+        ]
+    }
+}
+
+/// Value every row with CCB Greeks enabled. For totals, opposite lots of
+/// identical contracts, markets and effective requests are combined at
+/// their first occurrence before scaling by face. Gross face uses all lots.
 pub fn evaluate_resolved_convertible_book(
     positions: &[ResolvedConvertiblePosition<'_>],
+) -> Result<ResolvedConvertibleBookValuation, ConvertibleBookError> {
+    price_book(positions, net_opposing_faces(positions).as_deref())
+}
+
+fn price_book(
+    positions: &[ResolvedConvertiblePosition<'_>],
+    net: Option<&[f64]>,
 ) -> Result<ResolvedConvertibleBookValuation, ConvertibleBookError> {
     let first = positions.first().ok_or(ConvertibleBookError::EmptyBook)?;
     let currency = first.contract.spec.spec.currency.clone();
     let valuation_date = first.contract.valuation_date;
     let mut reports = Vec::with_capacity(positions.len());
-    let mut total_cash_pv = 0.0;
-    let mut total_cash_delta = 0.0;
-    let mut total_gamma_pnl_1pct = 0.0;
-    let mut total_vega_1vol_point = 0.0;
-    let mut total_parallel_rate_01 = 0.0;
-    let mut total_parallel_hazard_01 = 0.0;
-    let mut signed_face_notional = 0.0;
-    let mut gross_face_notional = 0.0;
+    let mut totals = [0.; 6];
+    let mut peaks = [0_f64; 6];
+    let mut raw = [0.; 6];
+    let aggregate_amounts = |index: usize, row: &ResolvedConvertiblePositionValuation| {
+        if let Some(net) = net
+            && net[index] != row.signed_face_notional
+        {
+            cash_values(
+                &row.report,
+                positions[index].market.spot,
+                row.face_per_unit,
+                net[index],
+            )
+        } else {
+            row.book_amounts()
+        }
+    };
 
     for (index, position) in positions.iter().enumerate() {
         if position.contract.valuation_date != valuation_date
@@ -190,28 +327,23 @@ pub fn evaluate_resolved_convertible_book(
                 message: "signed_face_notional must be finite".into(),
             });
         }
-        let mut request = position.pricing_request;
-        request.risk.include_greeks = true;
+        let request = position.greeks_request();
         let report = ccb::try_price_cb(position.contract, position.market, &request)
             .map_err(|source| ConvertibleBookError::Pricing { index, source })?;
-        let scale = position.signed_face_notional / face;
         let spot = position.market.spot;
-        if !scale.is_finite() || !spot.is_finite() || !finite_product(scale, report.model_price) {
+        let [
+            cash_pv,
+            cash_delta,
+            gamma_pnl_1pct,
+            vega_1vol_point,
+            parallel_rate_01,
+            parallel_hazard_01,
+        ] = cash_values(&report, spot, face, position.signed_face_notional);
+        if !spot.is_finite() || !cash_pv.is_finite() {
             return Err(ConvertibleBookError::Numerical(
                 "position cash scaling overflow",
             ));
         }
-        let cash_pv = report.model_price * scale;
-        let cash_delta = report.greeks.delta * scale;
-        let gamma_pnl_1pct = 0.5 * report.greeks.gamma * (spot * 0.01).powi(2) * scale;
-        let vega_1vol_point = report.greeks.vega * 0.01 * scale;
-        // `rho` is the parallel rate derivative per unit rate; convert once
-        // to a one-basis-point parallel move.  Key-rate buckets remain
-        // available on the underlying CCB report and are not re-summed here.
-        let parallel_rate_01 = report.greeks.rho * 1e-4 * scale;
-        // `Greeks::cs01` is per unit hazard.  Convert exactly once to a 1bp
-        // hazard shift before applying the signed face scale.
-        let parallel_hazard_01 = report.greeks.cs01_per_bp() * scale;
         if [
             cash_pv,
             cash_delta,
@@ -225,18 +357,7 @@ pub fn evaluate_resolved_convertible_book(
         {
             return Err(ConvertibleBookError::Numerical("position risk overflow"));
         }
-        add_checked(&mut total_cash_pv, cash_pv)?;
-        add_checked(&mut total_cash_delta, cash_delta)?;
-        add_checked(&mut total_gamma_pnl_1pct, gamma_pnl_1pct)?;
-        add_checked(&mut total_vega_1vol_point, vega_1vol_point)?;
-        add_checked(&mut total_parallel_rate_01, parallel_rate_01)?;
-        add_checked(&mut total_parallel_hazard_01, parallel_hazard_01)?;
-        add_checked(&mut signed_face_notional, position.signed_face_notional)?;
-        add_checked(
-            &mut gross_face_notional,
-            position.signed_face_notional.abs(),
-        )?;
-        reports.push(ResolvedConvertiblePositionValuation {
+        let row = ResolvedConvertiblePositionValuation {
             report,
             face_per_unit: face,
             signed_face_notional: position.signed_face_notional,
@@ -246,8 +367,57 @@ pub fn evaluate_resolved_convertible_book(
             vega_1vol_point,
             parallel_rate_01,
             parallel_hazard_01,
-        });
+        };
+        // Validate the actual caller-order subtotals before consolidation.
+        // An artificial group can be larger than any original subtotal.
+        let amounts = aggregate_amounts(index, &row);
+        for (i, cash) in row.book_amounts().into_iter().enumerate() {
+            raw[i] += cash;
+            if !raw[i].is_finite() {
+                return Err(ConvertibleBookError::Numerical(
+                    "aggregate component overflow",
+                ));
+            }
+            totals[i] = if net.is_some() {
+                totals[i] + amounts[i]
+            } else {
+                raw[i]
+            };
+            peaks[i] = peaks[i].max(amounts[i].abs());
+        }
+        reports.push(row);
     }
+
+    for (i, value) in totals.iter_mut().enumerate() {
+        if !value.is_finite() {
+            *value = exact_cash_sum(reports.iter().map(|r| r.book_amounts()[i]));
+        } else if peaks[i] > 0. && value.abs() <= 1e-8 * peaks[i] {
+            *value = exact_cash_sum(
+                reports
+                    .iter()
+                    .enumerate()
+                    .map(|(index, r)| aggregate_amounts(index, r)[i]),
+            );
+        }
+    }
+    let (signed_face_notional, gross_face_notional) =
+        face_totals(positions.iter().map(|p| p.signed_face_notional));
+    if !signed_face_notional.is_finite()
+        || !gross_face_notional.is_finite()
+        || totals.iter().any(|v| !v.is_finite())
+    {
+        return Err(ConvertibleBookError::Numerical(
+            "aggregate component overflow",
+        ));
+    }
+    let [
+        total_cash_pv,
+        total_cash_delta,
+        total_gamma_pnl_1pct,
+        total_vega_1vol_point,
+        total_parallel_rate_01,
+        total_parallel_hazard_01,
+    ] = totals;
 
     Ok(ResolvedConvertibleBookValuation {
         currency,
@@ -367,7 +537,8 @@ pub struct ConvertiblePanelCalibrationValuation {
     /// Row identity and native quote units retain the caller's panel order.
     pub row_ids: Vec<ccb::InstrumentId>,
     pub quote_conventions: Vec<ccb::QuoteConvention>,
-    /// Cash derivative per native quote unit, NOT CDS-quote CS01.
+    /// Cash derivative per native quote unit. Two-sided risk requires an
+    /// interior calibration and interior shifts for all live net positions.
     pub native_quote_cash_sensitivities: Option<Vec<f64>>,
     pub quote_risk_status: &'static str,
 }
@@ -460,18 +631,7 @@ fn evaluate_frontier(
         ),
         S::GovernanceGame(config) => {
             state_mode = ConvertibleFrontierStateMode::ExactGovernanceState;
-            // The current game has no surviving-principal state for partial redemption.
-            let unsupported = contract.spec.spec.corporate_actions.iter().any(|a| {
-                matches!(a, ccb::CorporateAction::PartialRedemption { effective_date, .. }
-                    if *effective_date >= contract.valuation_date)
-            });
-            let result = if unsupported {
-                Err(ccb::CbPricingError::UnsupportedClause(
-                    "governance partial redemption".into(),
-                ))
-            } else {
-                ccb::solve_cb_governance_game(contract, market, config)
-            };
+            let result = ccb::solve_cb_governance_game(contract, market, config);
             (
                 "GovernanceGame",
                 result.map(|result| R::GovernanceGame {
@@ -530,14 +690,20 @@ fn evaluate_frontier(
         _ => None,
     };
     let comparison = prices.map(|(baseline, feature_unit_cash, baseline_unit_cash)| {
-        let units = position.signed_face_notional / contract.spec.spec.face_per_unit;
+        let cash = |basis| {
+            ql_math::scaled_math::mul_ratio(
+                basis,
+                position.signed_face_notional,
+                contract.spec.spec.face_per_unit,
+            )
+        };
         ConvertibleFrontierComparison {
             baseline,
             feature_unit_cash,
             baseline_unit_cash,
             canonical_unit_cash,
-            signed_cash_basis: units * (feature_unit_cash - baseline_unit_cash),
-            baseline_vs_canonical_cash_basis: units * (baseline_unit_cash - canonical_unit_cash),
+            signed_cash_basis: cash(feature_unit_cash - baseline_unit_cash),
+            baseline_vs_canonical_cash_basis: cash(baseline_unit_cash - canonical_unit_cash),
         }
     });
     if comparison.as_ref().is_some_and(|c| {
@@ -557,9 +723,53 @@ fn evaluate_frontier(
     })
 }
 
+// Use the same two parameter bounds as the CCB joint fit. Non-flat
+// smiles continue to follow the engine's own parallel-shift convention.
+fn shifted_levels(
+    m: &ccb::ConvertibleMarketSnapshot,
+    fit: &ccb::CbPanelCalibrationReport,
+) -> (f64, f64) {
+    let hazard = m.credit_curve.as_ref().map_or(0., |c| {
+        c.hazard_rates.iter().copied().fold(f64::INFINITY, f64::min)
+    });
+    let vol = m.equity_surface.as_ref().map_or(0., |s| s.flat_volatility);
+    (hazard + fit.oas_shift, vol + fit.volatility_shift)
+}
+
+fn native_quote_cash(
+    book: &ResolvedConvertibleBookValuation,
+    net: Option<&[f64]>,
+    h: f64,
+    v: f64,
+) -> f64 {
+    let hazard = book.total_parallel_hazard_01;
+    let vol = book.total_vega_1vol_point;
+    let risk = hazard / 1e-4 * h + vol / 0.01 * v;
+    if risk.is_finite() && (h == 0. || hazard.is_normal()) && (v == 0. || vol.is_normal()) {
+        return risk;
+    }
+    // A unit-rate exposure may overflow or a one-bp amount round away.
+    // Apply the native quote derivatives before reducing to book cash.
+    let terms = book
+        .positions
+        .iter()
+        .enumerate()
+        .flat_map(|(i, row)| {
+            let face = net.map_or(row.signed_face_notional, |faces| faces[i]);
+            let units = ql_ad::ScaledJetCoeff::from_f64(face) / row.face_per_unit;
+            let g = &row.report.greeks;
+            [(units, [g.cs01, h]), (units, [g.vega, v])]
+        })
+        .collect::<Vec<_>>();
+    ql_ad::sum_products(&terms)
+}
+
 /// Fit once, reprice the canonical book, then evaluate independent matched-baseline
 /// comparisons. Empty frontier_specs means no overlays; otherwise it is position-aligned.
-/// Every invocation fits the supplied panel anew. Frozen/scenario reuse is caller-owned.
+/// Every invocation fits the supplied panel anew. A live net position may
+/// reach a zero hazard or volatility level but may not cross below it.
+/// Closed claims and zero net lots retain individual reports on the CCB
+/// floor-clipped market. They contribute no book price or quote risk.
 pub fn evaluate_resolved_convertible_book_with_frontier(
     positions: &[ResolvedConvertiblePosition<'_>],
     frontier_specs: &[Option<ConvertiblePositionFrontierSpec<'_>>],
@@ -589,6 +799,8 @@ pub fn evaluate_resolved_convertible_book_with_frontier(
                 .map_err(ConvertibleBookError::Calibration)
         })
         .transpose()?;
+    let net = net_opposing_faces(positions);
+    let mut book_at_bound = false;
     let shifted = fit
         .as_ref()
         .map(|fit| {
@@ -596,17 +808,31 @@ pub fn evaluate_resolved_convertible_book_with_frontier(
                 .iter()
                 .enumerate()
                 .map(|(index, p)| {
-                    if p.market
-                        .credit_curve
-                        .as_ref()
-                        .map_or(fit.oas_shift < 0.0, |curve| {
-                            curve.hazard_rates.iter().any(|h| h + fit.oas_shift < 0.0)
-                        })
-                    {
-                        return Err(ConvertibleBookError::InvalidPosition {
+                    // Validate before shifting, since a hazard floor could hide
+                    // a bad original node even on a zero-weight row.
+                    p.market
+                        .validate()
+                        .map_err(|e| ConvertibleBookError::Pricing {
                             index,
-                            message: "panel shift would clip this position's hazard curve".into(),
-                        });
+                            source: e.into(),
+                        })?;
+                    let signed = net
+                        .as_ref()
+                        .map_or(p.signed_face_notional, |faces| faces[index]);
+                    if signed != 0. && !p.contract.closed_lifecycle() {
+                        let (hazard, vol) = shifted_levels(p.market, fit);
+                        if hazard < 0. || vol < 0. {
+                            return Err(ConvertibleBookError::InvalidPosition {
+                                index,
+                                message: if hazard < 0. {
+                                    "panel shift would clip this position's hazard curve"
+                                } else {
+                                    "panel shift would clip this position's volatility"
+                                }
+                                .into(),
+                            });
+                        }
+                        book_at_bound |= hazard == 0. || vol == 0.;
                     }
                     ccb::apply_oas_shift(p.market, fit.oas_shift, ccb::OasShiftMode::CreditOnly)
                         .with_parallel_vol_shift(fit.volatility_shift)
@@ -626,7 +852,7 @@ pub fn evaluate_resolved_convertible_book_with_frontier(
             ..*p
         })
         .collect();
-    let book = evaluate_resolved_convertible_book(&repricing_positions)?;
+    let book = price_book(&repricing_positions, net.as_deref())?;
     let frontier = repricing_positions
         .iter()
         .enumerate()
@@ -640,17 +866,11 @@ pub fn evaluate_resolved_convertible_book_with_frontier(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let calibration = fit.zip(panel).map(|(report, panel)| {
-        let at_bound = panel.rows.iter().any(|row| {
-            let hazard = row.market.credit_curve.as_ref().map_or(0.0, |c| {
-                c.hazard_rates.iter().copied().fold(f64::INFINITY, f64::min)
+        let at_bound = book_at_bound
+            || panel.rows.iter().any(|r| {
+                let (hazard, vol) = shifted_levels(r.market, &report);
+                hazard <= 0. || vol <= 0.
             });
-            let vol = row
-                .market
-                .equity_surface
-                .as_ref()
-                .map_or(0.0, |v| v.flat_volatility);
-            hazard + report.oas_shift <= 1e-10 || vol + report.volatility_shift <= 1e-10
-        });
         let quote_risk_status = if !report.converged {
             "unconverged"
         } else if report.data_jacobian_rank < 2 && panel.config.prior_weight == 0.0 {
@@ -668,10 +888,7 @@ pub fn evaluate_resolved_convertible_book_with_frontier(
                     .quote_sensitivities_doas_dy
                     .iter()
                     .zip(&report.quote_sensitivities_dvol_dy)
-                    .map(|(h, v)| {
-                        book.total_parallel_hazard_01 / 1e-4 * h
-                            + book.total_vega_1vol_point / 0.01 * v
-                    })
+                    .map(|(&h, &v)| native_quote_cash(&book, net.as_deref(), h, v))
                     .collect::<Vec<_>>()
             });
         ConvertiblePanelCalibrationValuation {

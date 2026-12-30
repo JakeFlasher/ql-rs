@@ -1,3 +1,5 @@
+mod common;
+
 use ccb::pide::*;
 use ccb::{
     CalendarVersion, ChinaExchangeCalendar, ConversionSettlementTerms, ConversionTerms,
@@ -2293,5 +2295,714 @@ fn limit_vwap_recovery_tangent_matches_central_fd_across_credit_support_modes() 
             (tangent - fd).abs() < 1e-8 && (tangent - analytic).abs() < 1e-8,
             "{label}: tangent={tangent}, fd={fd}, analytic={analytic}"
         );
+    }
+}
+
+fn w15_resolved_case(spot: f64, change: impl FnOnce(&mut ConvertibleBondSpec)) -> W15FixtureData {
+    let mut fixture = short_fixture(spot);
+    let mut terms = fixture.contract.spec.spec.clone();
+    terms.conversion.window_end = terms.maturity_date;
+    change(&mut terms);
+    fixture.contract = ccb::resolve_contract(
+        terms.validate().unwrap(),
+        &fixture.contract.calendar,
+        valuation(),
+        None,
+    )
+    .unwrap();
+    fixture
+}
+
+#[test]
+fn w15_scales_election_principal_once_for_cash_and_equity() {
+    let pay = valuation().add_days(1);
+    for (exercise, fraction, mandatory, expected, cash) in [
+        (valuation(), 0.5, false, 141., 1.),
+        (pay, 0.5, false, 121., 51.),
+        (pay, 0.5, true, 120., 50.),
+        // After 25 cash, 75 delivers seven shares, 5 in lieu and 1.5 accrued.
+        (pay, 0.25, false, 129.5, 31.5),
+    ] {
+        let fixture = w15_resolved_case(14., |s| {
+            s.conversion.window_start = exercise;
+            s.conversion.window_end = exercise;
+            s.conversion.mandatory_conversion_date = mandatory.then_some(exercise);
+            s.conversion.initial_price = 10.;
+            s.conversion.initial_ratio = 10.;
+            s.conversion_settlement.accrued_interest_on_conversion = true;
+            s.coupons.push(ccb::CouponPeriod {
+                start_date: s.issue_date,
+                end_date: s.maturity_date,
+                payment_date: s.maturity_date,
+                kind: ccb::CouponKind::Fixed { rate: 3.65 },
+                day_count: ccb::DayCountConvention::Act365Fixed,
+                ex_coupon_days: 0,
+                fixing_date: None,
+            });
+            s.corporate_actions
+                .push(CorporateAction::PartialRedemption {
+                    effective_date: pay,
+                    fraction,
+                    source_id: "amortization".into(),
+                });
+        });
+        let mut fixing = fixture.fixing(0.);
+        fixing.effective_date = pay;
+        let (price, _) = compact_price(&fixture.problem(&fixing), &[]);
+        if !mandatory {
+            let delivery = resolve_conversion_delivery(
+                &fixture.contract,
+                exercise,
+                1.,
+                14.,
+                &fixture.delivery,
+            )
+            .unwrap();
+            let principal_paid = if exercise == pay { 100. * fraction } else { 0. };
+            assert!((cash - principal_paid - delivery.fixed_cash).abs() < 1e-10);
+            assert!((expected - cash - 14. * delivery.shares).abs() < 1e-10);
+        }
+        assert!(
+            (price.dirty_value - expected).abs() < 1e-10,
+            "{}",
+            price.dirty_value
+        );
+        assert!((price.cash_component - cash).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn w15_exercise_quotes_apply_to_election_principal_after_a_historical_repayment() {
+    let exercise = valuation().add_days(1);
+    for (put, expected) in [(true, 60.), (false, 40.)] {
+        let mut fixture = short_fixture(5.);
+        let mut s = fixture.contract.spec.spec.clone();
+        s.conversion.window_end = s.maturity_date;
+        s.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date: s.issue_date,
+                fraction: 0.5,
+                source_id: "settled".into(),
+            });
+        if put {
+            s.holder_puts
+                .push(common::holder_put(exercise, exercise, 120., true, None));
+        } else {
+            s.issuer_calls
+                .push(common::issuer_call(exercise, exercise, 80., true, None));
+        }
+        fixture.contract = ccb::resolve_contract(
+            s.clone().validate().unwrap(),
+            &fixture.contract.calendar,
+            valuation(),
+            Some(&ccb::CbHistoricalState {
+                closes: &[],
+                corporate_actions: &s.corporate_actions,
+                observed_at: ccb::Timestamp("2024-01-03T15:00:00+08:00".into()),
+                missing_observation_policy: ccb::MissingObservationPolicy::Skip,
+            }),
+        )
+        .unwrap();
+        let mut fixing = fixture.fixing(0.);
+        fixing.effective_date = exercise;
+        let (price, _) = compact_price(&fixture.problem(&fixing), &[]);
+        assert!(
+            (price.dirty_value - expected).abs() < 1e-10,
+            "{}",
+            price.dirty_value
+        );
+        assert!((price.cash_component - expected).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn w15_scheduled_default_overrides_later_obstacles_and_matches_discount_risk() {
+    let mut fixture = w15_resolved_case(100.0, |s| {
+        s.default_terms.default_date = Some(valuation().add_days(1));
+        s.default_terms.recovery_rate = 0.4;
+    });
+    fixture.market = w15_market(100.0, 0.0, 0.2);
+    let mut fixing = fixture.fixing(0.0);
+    fixing.effective_date = valuation().add_days(1);
+    let (price, _) = compact_price(
+        &fixture.problem(&fixing),
+        &[CbVwapRollingResetRiskParameter::Rolling(
+            CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::ParallelRate),
+        )],
+    );
+    let expected = 40.0 * (-0.2_f64 / 365.0).exp();
+    assert!(
+        (price.dirty_value - expected).abs() < 2e-10,
+        "{} vs {expected}",
+        price.dirty_value
+    );
+    assert_eq!(price.dirty_value, price.cash_component);
+    assert!((price.sensitivities[0].dirty_value.unwrap() + expected / 365.0).abs() < 1e-10);
+}
+
+#[test]
+fn w15_mandatory_conversion_replaces_redemption_even_when_below_par() {
+    let fixture = w15_resolved_case(5.0, |s| {
+        s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    });
+    let mut fixing = fixture.fixing(0.0);
+    fixing.effective_date = valuation().add_days(1);
+    let (price, _) = compact_price(&fixture.problem(&fixing), &[]);
+    let (value, cash) = conversion_payoff(5.0, 10.37);
+    assert!(
+        (price.dirty_value - value).abs() < 2e-10,
+        "{} vs {value}",
+        price.dirty_value
+    );
+    assert!((price.cash_component - cash).abs() < 2e-10);
+}
+
+#[test]
+fn w15_maturity_coupon_remains_due_when_conversion_wins() {
+    for included in [false, true] {
+        let mut fixture = short_fixture(100.0);
+        let maturity = fixture.contract.spec.spec.maturity_date;
+        fixture
+            .contract
+            .spec
+            .spec
+            .final_coupon_included_in_redemption = included;
+        fixture.contract.coupons.push(ccb::ResolvedCoupon {
+            accrual_start: valuation(),
+            accrual_end: maturity,
+            payment_date: maturity,
+            accrual_fraction: 2.0 / 365.0,
+            rate: Some(0.03),
+            amount: Some(3.0),
+            ex_coupon_date: None,
+        });
+        let mut fixing = fixture.fixing(0.0);
+        fixing.effective_date = valuation().add_days(1);
+        let (price, _) = compact_price(&fixture.problem(&fixing), &[]);
+        let (value, cash) = conversion_payoff(100.0, 10.37);
+        assert!(
+            (price.dirty_value - value - 3.0).abs() < 2e-10,
+            "{} vs {}",
+            price.dirty_value,
+            value + 3.0
+        );
+        assert!((price.cash_component - cash - 3.0).abs() < 2e-10);
+    }
+}
+
+#[test]
+fn w15_rejects_stale_ownership_and_mismatched_fixing_tangents() {
+    let mut fixture = short_fixture(100.0);
+    fixture
+        .contract
+        .spec
+        .spec
+        .issuer_calls
+        .push(ccb::IssuerCallWindow {
+            start_date: valuation().add_days(1),
+            end_date: valuation().add_days(2),
+            price: 100.0,
+            notice_days: 0,
+            hard_protection_until: None,
+            trigger: Some(ccb::TriggerRule {
+                threshold: 1.0,
+                ..Default::default()
+            }),
+            clean_price: false,
+            call_waivers: vec![],
+        });
+    let mut fixing = fixture.fixing(0.0);
+    fixing.effective_date = valuation().add_days(1);
+    let p = fixture.problem(&fixing);
+    let prepared = w15_limit_vwap_prepare(&p, &config()).unwrap();
+    let mut changed = fixture.contract.clone();
+    changed.spec.spec.issuer_calls.clear();
+    let stale = CbVwapRollingResetProblem {
+        contract: &changed,
+        ..p
+    };
+    let request = CbVwapRollingResetTangentRequest { parameters: &[] };
+    assert!(price_w15_limit_vwap_with_tangents(&stale, &prepared, &request).is_err());
+    let future = CbVwapRollingResetRiskParameter::FutureVolumeScale {
+        fixing: 0,
+        session: 0,
+    };
+    assert!(
+        price_w15_limit_vwap_with_tangents(
+            &p,
+            &prepared,
+            &CbVwapRollingResetTangentRequest {
+                parameters: &[future]
+            }
+        )
+        .is_err()
+    );
+    let mut changed = fixture.contract.clone();
+    changed.spec.spec.issuer_calls[0]
+        .trigger
+        .as_mut()
+        .unwrap()
+        .threshold = 2.0;
+    let stale = CbVwapRollingResetProblem {
+        contract: &changed,
+        ..p
+    };
+    assert!(price_w15_limit_vwap_with_tangents(&stale, &prepared, &request).is_err());
+    let mut changed = fixing;
+    changed.effective_date = valuation().add_days(2);
+    assert!(
+        price_w15_limit_vwap_with_tangents(&fixture.problem(&changed), &prepared, &request)
+            .is_err()
+    );
+}
+
+#[test]
+fn w15_small_poisson_tail_remains_visible_and_discount_offsets_hazard() {
+    let jc = W15JumpJet::from_value;
+    let spots = [jc(100.0)];
+    let strikes = [jc(10.0)];
+    let rows = identity_rows();
+    let params = regime_params();
+    let mut slab = backward_slab(
+        W15LimitVwapSlabGrid {
+            accumulator_nodes: &[],
+            spot_nodes: &spots,
+            strike_nodes: &strikes,
+            history_states: 1,
+        },
+        &rows,
+        &params,
+    );
+    slab.jump_intensity = jc(1e-6 / slab.stock_dt);
+    let terminal = W15LimitVwapValue {
+        dirty: jc(17.0),
+        cash: jc(17.0),
+    };
+    let mut values = vec![terminal; 5];
+    let mut diag = W15LimitVwapSlabDiagnostics::default();
+    w15_limit_vwap_backward_slab(&mut values, &slab, &mut diag).unwrap();
+    // At mean 10^-6, power two absorbs the strictly positive probability of three or more marks.
+    let expected = 1.6666654166671665e-19;
+    assert!(
+        (diag.poisson_series_error_bound / expected - 1.0).abs() < 2e-14,
+        "{diag:?}"
+    );
+    slab.session_close = false;
+    slab.stock_dt = 0.0;
+    slab.dt = 1.0;
+    slab.rate = W15JumpJet::variable(-1000.0, 0);
+    slab.hazard = jc(1000.);
+    slab.recovery = jc(0.01);
+    let mut values = vec![terminal; 5];
+    w15_limit_vwap_backward_slab(
+        &mut values,
+        &slab,
+        &mut W15LimitVwapSlabDiagnostics::default(),
+    )
+    .unwrap();
+    for x in values {
+        assert_eq!(x.dirty.into_parts(), x.cash.into_parts());
+        assert!((x.dirty.val - 27.0).abs() < 1e-12);
+        assert!((x.dirty.d[0] + 22.0).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn w15_nontrading_maturity_uses_the_resolved_cash_payment_date() {
+    // Wednesday valuation, Saturday nominal maturity, Monday payment.
+    let mut fixture = w15_resolved_case(5.0, |s| {
+        s.maturity_date = valuation().add_days(3);
+        s.conversion.window_end = s.maturity_date;
+    });
+    fixture.market = w15_market(5.0, 0.0, 0.2);
+    let mut fixing = fixture.fixing(0.0);
+    fixing.effective_date = valuation().add_days(1);
+    let (price, _) = compact_price(&fixture.problem(&fixing), &[]);
+    let expected = 100.0 * (-0.2_f64 * 5.0 / 365.0).exp();
+    assert!(
+        (price.dirty_value - expected).abs() < 2e-10,
+        "{} vs {expected}",
+        price.dirty_value
+    );
+    assert_eq!(price.dirty_value, price.cash_component);
+}
+
+#[test]
+fn w15_same_day_partial_redemption_and_default_reconcile_once() {
+    let fixture = w15_resolved_case(100.0, |s| {
+        s.default_terms.default_date = Some(valuation().add_days(1));
+        s.default_terms.recovery_rate = 0.4;
+        s.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date: valuation().add_days(1),
+                fraction: 0.25,
+                source_id: "part".into(),
+            });
+    });
+    let mut fixing = fixture.fixing(0.0);
+    fixing.effective_date = valuation().add_days(1);
+    let (price, _) = compact_price(&fixture.problem(&fixing), &[]);
+    let expected = 25.0 + 0.4 * 75.0;
+    assert!(
+        (price.dirty_value - expected).abs() < 2e-10,
+        "{} vs {expected}",
+        price.dirty_value
+    );
+    assert_eq!(price.dirty_value, price.cash_component);
+}
+
+#[test]
+fn w15_resolved_coupon_uses_pre_redemption_principal_then_the_remaining_balance() {
+    for included in [false, true] {
+        let mut fixture = w15_resolved_case(5.0, |s| {
+            let first = valuation().add_days(1);
+            let coupon = |start_date, end_date| ccb::CouponPeriod {
+                start_date,
+                end_date,
+                payment_date: end_date,
+                kind: ccb::CouponKind::Fixed { rate: 0.365 },
+                day_count: ccb::DayCountConvention::Act365Fixed,
+                ex_coupon_days: 0,
+                fixing_date: None,
+            };
+            s.coupons = vec![coupon(s.issue_date, first), coupon(first, s.maturity_date)];
+            s.final_coupon_included_in_redemption = included;
+            s.corporate_actions
+                .push(CorporateAction::PartialRedemption {
+                    effective_date: first,
+                    fraction: 0.25,
+                    source_id: "amortization".into(),
+                });
+        });
+        fixture.market = w15_market(5.0, 0.0, 0.2);
+        let mut fixing = fixture.fixing(0.0);
+        fixing.effective_date = valuation().add_days(1);
+        let (price, _) = compact_price(
+            &fixture.problem(&fixing),
+            &[CbVwapRollingResetRiskParameter::Rolling(
+                CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::ParallelRate),
+            )],
+        );
+        // Two accrual days on 100 before amortization, then one day on 75.
+        let first = (25.0 + 0.2) * (-0.2f64 / 365.0).exp();
+        let last = (if included { 75.0 } else { 75.075 }) * (-0.4f64 / 365.0).exp();
+        assert!(
+            (price.dirty_value - first - last).abs() < 2e-10,
+            "{} vs {}",
+            price.dirty_value,
+            first + last
+        );
+        assert_eq!(price.dirty_value, price.cash_component);
+        assert!(
+            (price.sensitivities[0].dirty_value.unwrap() + (first + 2.0 * last) / 365.0).abs()
+                < 2e-10
+        );
+    }
+}
+
+fn w15_cash_bond(change: impl FnOnce(&mut ConvertibleBondSpec)) -> W15FixtureData {
+    w15_resolved_case(100., |s| {
+        s.conversion.window_start = valuation();
+        s.conversion.window_end = valuation();
+        s.conversion.initial_price = 10.;
+        s.conversion.initial_ratio = 10.;
+        s.transfer_restrictions.restricted = true;
+        s.maturity_date = valuation().add_days(6);
+        s.maturity_redemption_pct = 200.;
+        change(s);
+    })
+}
+
+fn w15_soft_rule(required_days: usize) -> ccb::TriggerRule {
+    ccb::TriggerRule {
+        threshold: 1.,
+        required_days,
+        window_days: 3,
+        missing_policy: ccb::MissingObservationPolicy::CountAsNonQualifying,
+        direction: ccb::TriggerDirection::AtLeast,
+    }
+}
+
+fn assert_w15_cash(fixture: &W15FixtureData, expected: f64) {
+    let mut fixing = fixture.fixing(0.);
+    fixing.effective_date = valuation().add_days(1);
+    let r = compact_price(&fixture.problem(&fixing), &[]).0;
+    for cash in [r.dirty_value, r.cash_component] {
+        assert!((cash - expected).abs() < 1e-10, "{cash} vs {expected}");
+    }
+}
+
+#[test]
+fn w15_only_counts_eligible_exchange_closes_for_each_right() {
+    // Thu, Fri, Sat, Sun, Mon. Every traded close clears the threshold.
+    let day = |offset| valuation().add_days(offset);
+    for (first, last, protection, waiver, longest_run) in [
+        (1, 2, None, None, 2),
+        (2, 2, None, None, 1),
+        (1, 2, Some(1), None, 1),
+        (1, 2, None, Some((1, 1)), 1),
+        (1, 5, None, Some((2, 4)), 1),
+        (2, 5, None, Some((3, 4)), 1),
+    ] {
+        for hits in 1..=3 {
+            let f = w15_cash_bond(|s| {
+                let mut call = common::issuer_call(
+                    day(first),
+                    day(last),
+                    120.,
+                    false,
+                    Some(w15_soft_rule(hits)),
+                );
+                call.hard_protection_until = protection.map(day);
+                if let Some((start, end)) = waiver {
+                    call.call_waivers.push(ccb::CallWaiverWindow {
+                        start_date: day(start),
+                        end_date: day(end),
+                        source_id: "waiver".into(),
+                    });
+                }
+                s.issuer_calls.push(call);
+            });
+            assert_w15_cash(&f, if hits <= longest_run { 120. } else { 200. });
+        }
+    }
+    for (start, expected) in [(1, 230.), (2, 200.)] {
+        let f = w15_cash_bond(|s| {
+            s.holder_puts.push(common::holder_put(
+                day(start),
+                day(2),
+                230.,
+                false,
+                Some(w15_soft_rule(2)),
+            ));
+        });
+        assert_w15_cash(&f, expected);
+    }
+    for call in [true, false] {
+        let f = w15_cash_bond(|s| {
+            if call {
+                s.issuer_calls
+                    .push(common::issuer_call(day(3), day(4), 120., false, None));
+            } else {
+                s.holder_puts
+                    .push(common::holder_put(day(3), day(4), 230., false, None));
+            }
+        });
+        assert!(f.contract.exercise_schedules.is_empty());
+        assert_w15_cash(&f, 200.);
+    }
+}
+
+#[test]
+fn w15_seeds_soft_calls_from_historical_closes_only() {
+    let yesterday = valuation().add_days(-1);
+    let tomorrow = valuation().add_days(1);
+    let mut fixture = w15_cash_bond(|s| {
+        s.listing_date = yesterday;
+        s.issuer_calls.push(common::issuer_call(
+            yesterday,
+            tomorrow,
+            120.,
+            false,
+            Some(ccb::TriggerRule {
+                threshold: 10.,
+                ..w15_soft_rule(2)
+            }),
+        ));
+    });
+    // Yesterday's VWAP exceeds 100. Only one future close can qualify.
+    assert_w15_cash(&fixture, 200.);
+    for (close, expected) in [(99., 200.), (102., 120.)] {
+        let observed_at = ccb::Timestamp("2024-01-03T15:00:00+08:00".into());
+        fixture.contract = ccb::resolve_contract(
+            fixture.contract.spec.clone(),
+            &fixture.contract.calendar,
+            valuation(),
+            Some(&ccb::CbHistoricalState {
+                closes: &[ccb::DailyClose {
+                    date: yesterday,
+                    close: Some(close),
+                    observed_at: observed_at.clone(),
+                    status: ccb::ObservationStatus::Traded,
+                    published_at: None,
+                    effective_at: None,
+                    revision_of: None,
+                }],
+                corporate_actions: &[],
+                observed_at,
+                missing_observation_policy: ccb::MissingObservationPolicy::Skip,
+            }),
+        )
+        .unwrap();
+        assert_w15_cash(&fixture, expected);
+    }
+}
+
+#[test]
+fn w15_missing_policy_and_threshold_risk_follow_the_current_owner() {
+    let d1 = valuation().add_days(1);
+    let d2 = valuation().add_days(2);
+    let f = w15_cash_bond(|s| {
+        let mut rule = w15_soft_rule(1);
+        rule.threshold = 10.;
+        rule.missing_policy = ccb::MissingObservationPolicy::Fail;
+        s.issuer_calls
+            .push(common::issuer_call(d2, d2, 120., false, Some(rule)));
+        // A missing first day is permitted only for this put.
+        let put = ccb::TriggerRule {
+            threshold: 20.,
+            missing_policy: ccb::MissingObservationPolicy::Skip,
+            ..w15_soft_rule(1)
+        };
+        s.holder_puts
+            .push(common::holder_put(d1, d2, 230., false, Some(put)));
+    });
+    let mut fixing = f.fixing(0.);
+    fixing.effective_date = d1;
+    let mut p = f.problem(&fixing);
+    let sessions = [
+        ccb::CbRollingObservationSession {
+            date: d1,
+            status: ccb::ObservationStatus::Missing,
+        },
+        ccb::CbRollingObservationSession {
+            date: d2,
+            status: ccb::ObservationStatus::Traded,
+        },
+    ];
+    p.future_sessions = &sessions;
+    let parameters = [0, 1].map(|i| {
+        CbVwapRollingResetRiskParameter::Rolling(
+            CbRollingDeliveryRiskParameter::OwnerThresholdMultiplier(i),
+        )
+    });
+    let r = compact_price(&p, &parameters).0;
+    assert!((r.dirty_value - 120.).abs() < 1e-10);
+    assert_eq!(
+        r.sensitivities[0].status,
+        DeliveryDerivativeStatus::InterpolationKnot
+    );
+    assert_eq!(r.sensitivities[0].dirty_value, None);
+    assert_eq!(r.sensitivities[1].dirty_value, Some(0.));
+    let prepared = w15_limit_vwap_prepare(&p, &config()).unwrap();
+    let mut earlier = f.contract.clone();
+    earlier.spec.spec.issuer_calls[0].start_date = d1;
+    let p = CbVwapRollingResetProblem {
+        contract: &earlier,
+        ..p
+    };
+    let request = CbVwapRollingResetTangentRequest { parameters: &[] };
+    assert!(
+        matches!(price_w15_limit_vwap_with_tangents(&p,&prepared,&request),Err(ccb::CbPricingError::InvalidInput(message)) if message.contains("prepared trigger history"))
+    );
+    let prepared = w15_limit_vwap_prepare(&p, &config()).unwrap();
+    assert!(
+        matches!(price_w15_limit_vwap_with_tangents(&p,&prepared,&request),Err(ccb::CbPricingError::InvalidInput(message)) if message.contains("missing W15 history"))
+    );
+}
+
+fn w15_opening_price(
+    f: &W15FixtureData,
+    approval: f64,
+    spots: &[f64],
+    parameters: &[CbVwapRollingResetRiskParameter],
+) -> CbVwapRollingResetReport {
+    let mut fixing = f.fixing(approval);
+    fixing.effective_date = f.contract.spec.spec.resets[0].effective_date;
+    let problem = f.problem(&fixing);
+    let mut prepared =
+        w15_limit_vwap_prepare_with_regime_rows(&problem, &config(), &identity_rows()).unwrap();
+    prepared.spot_nodes = spots.to_vec();
+    price_w15_limit_vwap_with_tangents(
+        &problem,
+        &prepared,
+        &CbVwapRollingResetTangentRequest { parameters },
+    )
+    .unwrap()
+}
+
+#[test]
+fn w15_current_exercise_compares_at_the_observed_quote() {
+    let today = valuation();
+    let spot_risk = CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::Spot);
+    for cash_call in [false, true] {
+        let boundary = if cash_call { 12_f64 } else { 10_f64 };
+        for s in [boundary.next_down(), boundary, boundary.next_up(), 14.] {
+            let mut f = w15_resolved_case(s, |terms| {
+                terms.conversion.window_start = today;
+                terms.conversion.window_end = today;
+                terms.conversion.initial_price = 10.;
+                terms.conversion.initial_ratio = 10.;
+                if cash_call {
+                    terms
+                        .issuer_calls
+                        .push(common::issuer_call(today, today, 120., false, None));
+                    terms
+                        .holder_puts
+                        .push(common::holder_put(today, today, 150., false, None));
+                }
+            });
+            for sigma in [0., 0.4] {
+                f.market = w15_market(s, sigma, 0.);
+                let result = w15_opening_price(&f, 0., &[8., 9.5, 17.], &[spot_risk]);
+                let floor = boundary * 10.;
+                let parity = s * 10.;
+                assert_eq!(result.dirty_value, parity.max(floor));
+                assert_eq!(
+                    result.cash_component,
+                    if parity > floor { 0. } else { floor }
+                );
+                let slope = (parity != floor).then_some(if parity > floor { 10. } else { 0. });
+                assert_eq!(result.sensitivities[0].dirty_value, slope);
+                if parity == floor {
+                    assert_eq!(
+                        result.sensitivities[0].status,
+                        DeliveryDerivativeStatus::ExerciseTie
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn w15_current_reset_compares_before_weighting_approval_and_preserves_cash_slopes() {
+    use CbVwapRollingResetRiskParameter::*;
+    let today = valuation();
+    let mut f = w15_resolved_case(10.5, |s| {
+        s.conversion.window_start = today;
+        s.conversion.window_end = today;
+        s.resets[0].effective_date = today;
+        s.maturity_redemption_pct = 106.;
+        s.issuer_calls
+            .push(common::issuer_call(today, today, 109., false, None));
+        s.holder_puts
+            .push(common::holder_put(today, today, 107., false, None));
+    });
+    for session in &mut f.fixing_sessions {
+        session.realized.as_mut().unwrap().turnover_amount = 82.;
+    }
+    let params = [
+        Rolling(CbRollingDeliveryRiskParameter::Spot),
+        InitialConversionPrice,
+        ApprovalProbability { fixing: 0 },
+        CandidateFraction { fixing: 0 },
+    ];
+    // A rejection pays the put. Approval lowers the strike to 9.4367,
+    // delivering ten shares and 5.633 residual cash.
+    let p = 0.37;
+    for nodes in [&[8., 10., 17.][..], &[8., 10.4, 11., 17.], &[8., 10.5, 17.]] {
+        let result = w15_opening_price(&f, p, nodes, &params);
+        assert!((result.dirty_value - (107. + p * 3.633)).abs() < 1e-11);
+        assert!((result.cash_component - (107. - p * 101.367)).abs() < 1e-11);
+        for (risk, (price, cash)) in result.sensitivities.iter().zip([
+            (10. * p, 0.),
+            (-9.1 * p, -9.1 * p),
+            (3.633, -101.367),
+            (-103.7 * p, -103.7 * p),
+        ]) {
+            assert!((risk.dirty_value.unwrap() - price).abs() < 1e-11);
+            assert!((risk.cash_component.unwrap() - cash).abs() < 1e-11);
+        }
     }
 }

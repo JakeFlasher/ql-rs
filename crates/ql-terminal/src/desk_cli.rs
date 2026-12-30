@@ -1,8 +1,9 @@
 //! Standalone specialized desk CLI selectors and headless frame renderers.
 
 use crate::prelude::*;
+use crate::workstation::scenario_workstation_market;
 use crate::{
-    CamImpliedSimmMtmDesk, CrossAssetDimTarfDesk, CrossAssetXvaWorkstation, DeskWorkstation,
+    CamImpliedSimmMtmDesk, CrossAssetDimTarfDesk, CrossAssetXvaWorkstation,
     FrtbCtpImaQuoteSnapshot, FrtbDrcQuoteSnapshot, FrtbQccpQuoteSnapshotV17, InstitutionalOreaDesk,
     SaCvaQuoteSnapshotV16, ScenarioKind, SotaCrossAssetDesk, Sprint5FrontierDesk,
 };
@@ -59,21 +60,17 @@ impl DeskKind {
 
     /// Parse a `--desk <name>` argument (case-insensitive).
     pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "orea" => Ok(Self::Orea),
-            "dim-tarf" => Ok(Self::DimTarf),
-            "cam-simm" => Ok(Self::CamSimm),
-            "sota-cross-asset" => Ok(Self::SotaCrossAsset),
-            "sprint5-frontier" => Ok(Self::Sprint5Frontier),
-            "xva-quote" => Ok(Self::XvaQuote),
-            "frtb-qccp" => Ok(Self::FrtbQccp),
-            "frtb-drc" => Ok(Self::FrtbDrc),
-            "frtb-ctp-ima" => Ok(Self::FrtbCtpIma),
-            "sa-cva" => Ok(Self::SaCva),
-            other => Err(format!(
-                "unknown --desk value `{other}` (expected one of: orea, dim-tarf, cam-simm, sota-cross-asset, sprint5-frontier, xva-quote, frtb-qccp, frtb-drc, frtb-ctp-ima, sa-cva)"
-            )),
-        }
+        let name = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|desk| desk.as_str().eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                format!(
+                    "unknown --desk value `{}` (expected one of: {})",
+                    name.to_ascii_lowercase(),
+                    Self::ALL.map(Self::as_str).join(", ")
+                )
+            })
     }
 }
 
@@ -155,12 +152,6 @@ fn scenario_sensitivity_scale(scenario: ScenarioKind) -> f64 {
         ScenarioKind::CreditWideningPlus100Bp => 1.25,
         ScenarioKind::StagflationPlus150Bp => 1.45,
     }
-}
-
-fn scenario_workstation_market(scenario: ScenarioKind) -> MarketSnapshot {
-    let mut ws = DeskWorkstation::new();
-    ws.set_scenario(scenario);
-    ws.scenario_market()
 }
 
 fn cli_qccp_spec(scale: f64) -> QccpSpec<f64> {
@@ -514,13 +505,8 @@ fn render_frtb_ctp_ima_desk(scenario: ScenarioKind, plain: bool) -> Result<Strin
             bucket_id: 1,
             pool_id: "CDX.NA.IG".into(),
             maturity_years: 1.0,
-            instrument: FrtbCtpInstrumentKind::UntranchedIndex {
-                is_long: false,
-                index_notional: 50.0,
-                mtm_pnl: 0.0,
-                lgd: 0.60,
-                default_risk_weight: 0.02,
-            },
+            instrument: FrtbCtpInstrumentKind::try_index_at_market_value(false, 50.0, 30.0, 0.02)
+                .map_err(|e| e.to_string())?,
         }],
         unit_sbm_deltas: vec![FrtbCtpBucketSensitivityDelta {
             bucket_id: 1,
@@ -649,7 +635,7 @@ fn render_sa_cva_desk(scenario: ScenarioKind, plain: bool) -> Result<String, Str
             quotes: ids
                 .iter()
                 .cloned()
-                .zip([market.eq_spot, market.eq_vol * scale])
+                .zip([market.eq_spot, market.eq_vol])
                 .map(|(id, raw_value)| SaCvaQuoteCoordinateV16 {
                     id,
                     raw_value,

@@ -24,6 +24,8 @@ pub enum DeliveryAmcClaim<'a> {
 pub enum DeliveryPendingEstimator {
     // GBM only; reuse private share/cash/recovery basis rollback and jets.
     PideBridge(JumpAfvPideConfig),
+    /// Estimate pending marks before exercise. A frozen election already
+    /// has fixed holdings and uses the independent evaluation paths directly.
     ConditionalRegression {
         training_paths: usize,
         seed: u64,
@@ -144,13 +146,6 @@ fn ds(x: f64, p: DeliveryAmcRiskParameter) -> DeliveryJet {
     x.d[p.lane()] = 1.0;
     x
 }
-fn delivery_annuity(x: DeliveryJet) -> DeliveryJet {
-    if x.val.abs() < 1e-5 {
-        dc(1.0) - x * 0.5 + x * x / 6.0 - x * x * x / 24.0 + x * x * x * x / 120.0
-    } else {
-        (dc(1.0) - (-x).exp()) / x
-    }
-}
 #[derive(Clone)]
 struct DeliveryAmcPoint {
     spot: DeliveryJet,
@@ -176,6 +171,8 @@ struct DeliveryAmcGrid {
     elections: std::collections::BTreeMap<usize, usize>,
     last: Date,
     maturity: usize,
+    default: Option<usize>,
+    notices: Vec<AmcNotice>,
 }
 fn amc_error(message: &str) -> CbPricingError {
     CbPricingError::InvalidRequest(message.into())
@@ -198,6 +195,7 @@ fn amc_grid(
     claim: DeliveryAmcClaim<'_>,
     clauses: &DeliveryClauseConfig,
     cfg: &CbDeliveryAmcConfig,
+    default_date: Option<Date>,
 ) -> Result<DeliveryAmcGrid, CbPricingError> {
     let frozen = match claim {
         DeliveryAmcClaim::LiveConvertible => None,
@@ -207,23 +205,19 @@ fn amc_grid(
         c.spec.spec.maturity_date,
         ql_time::BusinessDayConvention::Following,
     )?;
-    let mut deadlines = vec![];
-    if frozen.is_none() {
-        for e in &c.event_book.events {
-            let days = match e.kind {
-                EventKind::IssuerCall { notice_days, .. } => notice_days,
-                EventKind::HolderPut { .. } => put_notice_days_on(c, e.date),
-                _ => continue,
-            };
-            deadlines.push(crate::pide::notice_deadline(c, e, days, clauses)?);
-        }
-    }
-    let live_end = deadlines
+    let claims = if frozen.is_none() {
+        clauses.delivery_notices(c, default_date)?
+    } else {
+        Vec::new()
+    };
+    let live_end = claims
         .iter()
-        .copied()
-        .max()
-        .unwrap_or(maturity)
-        .max(maturity);
+        .fold(maturity, |end, (_, claim)| end.max(claim.end));
+    let deadlines: std::collections::BTreeSet<_> = claims
+        .iter()
+        .filter(|(_, claim)| !claim.put && clauses.conversion_at_call_deadline)
+        .map(|(_, claim)| claim.end)
+        .collect();
     let mut pairs = vec![];
     let mut last = frozen
         .map_or(maturity, |d| d.settlement_date)
@@ -240,6 +234,9 @@ fn amc_grid(
         }
         for day in 0..=days {
             let e = m.valuation_date.add_days(day);
+            if default_date.is_some_and(|d| d <= e) {
+                break;
+            }
             let exercise = c.conversion_is_available(e)
                 || deadlines.contains(&e)
                 || c.events_on(e)
@@ -318,6 +315,28 @@ fn amc_grid(
     } else {
         index(maturity)?
     };
+    let default = default_date
+        .filter(|d| *d >= m.valuation_date && *d <= last)
+        .map(index)
+        .transpose()?;
+    let mut notices = Vec::new();
+    for (source, claim) in claims {
+        if claim.end > claim.start {
+            notices.push(AmcNotice {
+                source,
+                start: index(claim.start)?,
+                end: index(claim.end)?,
+                price: claim.price,
+                put: claim.put,
+            });
+        }
+    }
+    notices.sort_by(|a, b| {
+        b.put
+            .cmp(&a.put)
+            .then(b.start.cmp(&a.start))
+            .then(a.source.cmp(&b.source))
+    });
     Ok(DeliveryAmcGrid {
         times,
         dates,
@@ -325,6 +344,8 @@ fn amc_grid(
         elections,
         last,
         maturity: end,
+        default,
+        notices,
     })
 }
 
@@ -346,10 +367,15 @@ fn amc_intervals(
     cfg: &CbDeliveryAmcConfig,
 ) -> Result<Vec<DeliveryAmcInterval>, CbPricingError> {
     use crate::hybrid_amc::{
-        factor_psd_covariance, hw_discount_shift, hw_gaussian_step, integrate_borrow,
-        integrate_hazard,
+        SMALL_PROBABILITY, bisect_hazard, factor_psd_covariance, fit_conditional_loss,
+        hw_discount_shift, hw_gaussian_step, integrate_borrow, integrate_hazard,
     };
-    let count = cfg.lsmc.num_paths.clamp(256, 4096);
+    let count = match model {
+        DeliveryAmcModel::HullWhiteHazard(m) if m.hazard_log_volatility > 0.0 => {
+            cfg.lsmc.num_paths.clamp(256, 4096)
+        }
+        _ => 0,
+    };
     let mut ys = vec![0.0; count];
     let mut weights = vec![dc(1.0); count];
     let mut intervals = vec![];
@@ -380,6 +406,14 @@ fn amc_intervals(
                 )?
                 .covariance,
             )?;
+            let target = (-integrate_hazard(m, 0.0, t[1])).exp();
+            if target < 1e-100 {
+                return Err(amc_error("hybrid delivery survival underflow"));
+            }
+            if model.hazard_log_volatility == 0.0 {
+                intervals.push(interval);
+                continue;
+            }
             let mut mass = vec![0.0; count];
             for i in 0..count {
                 let z = amc_normals(cfg.lsmc.seed, 1, i, k);
@@ -388,35 +422,25 @@ fn amc_intervals(
                 mass[i] = 0.5 * dt * (ys[i].exp() + next.exp());
                 ys[i] = next;
             }
-            let target = (-integrate_hazard(m, 0.0, t[1])).exp();
-            if target < 1e-100 {
-                return Err(amc_error("hybrid delivery survival underflow"));
+            if mass.iter().any(|m| !m.is_finite()) {
+                return Err(CbPricingError::NonFiniteResult);
             }
-            let f = |s: f64| {
-                weights
-                    .iter()
-                    .zip(&mass)
-                    .map(|(w, a)| w.val * (-s * a).exp())
-                    .sum::<f64>()
-                    / count as f64
+            let scale = if hazard == 0.0 {
+                0.0
+            } else if hazard < SMALL_PROBABILITY {
+                let w: Vec<_> = weights.iter().map(|w| w.val).collect();
+                fit_conditional_loss(&w, &mass, hazard)?
+            } else {
+                bisect_hazard((hazard / dt).max(1.0), |s| {
+                    weights
+                        .iter()
+                        .zip(&mass)
+                        .map(|(w, a)| w.val * (-s * a).exp())
+                        .sum::<f64>()
+                        / count as f64
+                        - target
+                })?
             };
-            let mut lo = 0.0;
-            let mut hi = (hazard / dt).max(1.0);
-            while f(hi) > target {
-                hi *= 2.0;
-                if !hi.is_finite() {
-                    return Err(CbPricingError::NonFiniteResult);
-                }
-            }
-            for _ in 0..90 {
-                let mid = (lo + hi) * 0.5;
-                if f(mid) > target {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            let scale = if hazard == 0.0 { 0.0 } else { (lo + hi) * 0.5 };
             let denominator = weights
                 .iter()
                 .zip(&mass)
@@ -508,7 +532,7 @@ fn amc_paths(
                 if c.calendar.is_business_day(date)? {
                     history = layers
                         .legal
-                        .observe(history, date, spot.val, strike, k == 0);
+                        .observe(c, history, date, spot.val, strike, k == 0);
                 }
                 for e in c.events_on(date) {
                     if let Some(bit) = layers.resets.iter().position(|id| *id == e.source_id)
@@ -670,7 +694,6 @@ impl AmcPending {
     }
 }
 fn amc_pending_sample(
-    c: &ResolvedConvertibleBond,
     grid: &DeliveryAmcGrid,
     path: &[DeliveryAmcPoint],
     e: usize,
@@ -698,12 +721,11 @@ fn amc_pending_sample(
         }
         _ => dc(0.0),
     };
-    let default = crate::pide::pending_default_date(c)?;
     for k in e + 1..=end {
         let dt = grid.times[k] - grid.times[k - 1];
         let point = &path[k];
         let kill = point.rate + point.hazard + z * dt;
-        recovery += discount * rp * point.hazard * delivery_annuity(kill);
+        recovery += discount * rp * point.hazard * crate::afv::recovery_annuity(kill, 1.0);
         discount *= (-kill).exp();
         share_discount *= (-(point.rate
             + point.hazard
@@ -714,7 +736,7 @@ fn amc_pending_sample(
             }))
         .exp();
         spot *= point.growth * (-borrow * dt).exp();
-        if grid.dates[k].is_some_and(|d| Some(d) == default) {
+        if grid.default == Some(k) {
             return Ok([dividends, dividends, dc(0.0), recovery + discount * rp]);
         }
         for action in &grid.maps[k] {
@@ -783,7 +805,6 @@ struct AmcProblem<'a> {
     spreads: DeliverySpreads,
     config: &'a CbDeliveryAmcConfig,
     hybrid: bool,
-    notices: &'a [AmcNotice],
     mode: DeliveryAmcDerivativeMode,
 }
 fn amc_group_fit(
@@ -879,14 +900,13 @@ fn amc_backward(
     let count = paths.len();
     let nt = problem.grid.times.len();
     let training = policy.is_none();
-    let nc = problem.notices.len() + 1;
+    let nc = problem.grid.notices.len() + 1;
     let mut output = Vec::<AmcContextValue>::new();
     let mut fits = Vec::new();
     let mut actions = vec![vec![vec![0; count]; nt]; nc];
     let mut boundary = [false; 9];
     let mut ranks = vec![];
     let mut rank_change = [false; 9];
-    let default = crate::pide::pending_default_date(problem.c)?;
     let base_recovery = ds(
         problem
             .m
@@ -906,20 +926,22 @@ fn amc_backward(
         DeliveryAmcRiskParameter::LiquidityOas,
     );
     for context in 0..nc {
-        let notice = problem.notices.get(context);
+        let notice = problem.grid.notices.get(context);
         let start = notice.map_or(0, |n| n.start);
         let end = notice.map_or(problem.grid.maturity, |n| n.end);
+        let end = problem.grid.default.map_or(end, |d| end.min(d));
         let adjusted = if let Some(n) = notice.filter(|_| !problem.clauses.resets_during_notice) {
             let mut adjusted = paths.to_vec();
             let start_date = problem.grid.dates[n.start].unwrap();
             for p in &mut adjusted {
                 let mask = p[n.start].legal / problem.layers.legal.count;
                 let mut history = p[n.start].legal % problem.layers.legal.count;
-                for k in n.start + 1..=n.end {
+                for k in n.start + 1..=end {
                     if let Some(date) = problem.grid.dates[k] {
                         let strike = problem.layers.notice_terms(mask, date, start_date, true).0;
                         if problem.c.calendar.is_business_day(date)? {
                             history = problem.layers.legal.observe(
+                                problem.c,
                                 history,
                                 date,
                                 p[k].spot.val,
@@ -941,8 +963,13 @@ fn amc_backward(
         let mut continuations = vec![std::collections::BTreeMap::new(); nt];
         for k in (start..=end).rev() {
             let date = problem.grid.dates[k];
-            let events = date.map_or(&[][..], |d| problem.c.events_on(d));
-            let common = if notice.is_some_and(|n| n.put || k == start) {
+            let events = date.map_or(&[][..], |d| problem.c.live_events_on(d));
+            let default_cash = date.filter(|_| problem.grid.default == Some(k)).map(|d| {
+                dc(problem
+                    .c
+                    .delivery_default_cash(d, notice.filter(|n| n.put).map(|n| n.price)))
+            });
+            let common = if default_cash.is_some() || notice.is_some_and(|n| n.put || k == start) {
                 0.0
             } else {
                 crate::resolve::common_due_cash(problem.c, events)
@@ -973,7 +1000,8 @@ fn amc_backward(
                         },
                         |n| n.price,
                     );
-                    let rec = recovery * principal * p.hazard * delivery_annuity(kill);
+                    let rec =
+                        recovery * principal * p.hazard * crate::afv::recovery_annuity(kill, 1.0);
                     total[i] = (-kill).exp() * total[i] + rec;
                     cash[i] = (-kill).exp() * cash[i] + rec;
                 }
@@ -1005,46 +1033,42 @@ fn amc_backward(
                 let mut actual_cash = cash[i];
                 let mut selected = 0usize;
                 let put_claim = notice.is_some_and(|n| n.put);
-                let mut winner = None;
-                for priority in &problem.c.event_book.conflict_policy.priority {
-                    for e in events {
-                        if exercise_priority(&e.kind) != Some(*priority) {
-                            continue;
-                        }
-                        if matches!(e.kind, EventKind::IssuerCall { .. }) && notice.is_some() {
-                            continue;
-                        }
-                        if matches!(e.kind, EventKind::HolderPut { .. })
-                            && (put_claim
-                                || notice.is_some() && !problem.clauses.puts_during_notice)
+                let mandatory = !put_claim
+                    && events
+                        .iter()
+                        .any(|e| matches!(e.kind, EventKind::MandatoryConversion));
+                let mut call = None;
+                let mut put = None;
+                for e in problem.c.rollback_events(events) {
+                    let target = match e.kind {
+                        EventKind::IssuerCall { .. } if notice.is_none() => &mut call,
+                        EventKind::HolderPut { .. }
+                            if !put_claim
+                                && notice.is_none_or(|n| {
+                                    n.start < k && problem.clauses.puts_during_notice
+                                }) =>
                         {
-                            continue;
+                            &mut put
                         }
-                        if problem.layers.active(
-                            problem.c,
-                            p.legal % problem.layers.legal.count,
-                            e,
-                            p.spot.val,
-                            amc_terms(problem, p, date.unwrap(), notice, false).0,
-                            crate::state::FutureTriggerMode::ExactDiscreteState,
-                        )? {
-                            winner = Some(*priority);
-                            break;
-                        }
-                    }
-                    if winner.is_some() {
-                        break;
+                        _ => continue,
+                    };
+                    if problem.layers.active(
+                        problem.c,
+                        p.legal % problem.layers.legal.count,
+                        e,
+                        p.spot.val,
+                        amc_terms(problem, p, e.date, notice, false).0,
+                        crate::state::FutureTriggerMode::ExactDiscreteState,
+                    )? {
+                        *target = Some(e);
                     }
                 }
-                let mandatory =
-                    winner == Some(ExerciseConflictPriority::MandatoryConversion) && !put_claim;
-                let immediate_call = events.iter().any(|e| {
-                    matches!(e.kind, EventKind::IssuerCall { .. })
-                        && !problem
-                            .notices
-                            .iter()
-                            .any(|n| n.source == e.source_id && n.end > k)
-                        && exercise_priority(&e.kind) == winner
+                let immediate_call = call.is_some_and(|e| {
+                    !problem
+                        .grid
+                        .notices
+                        .iter()
+                        .any(|n| n.source == e.source_id && n.end > k)
                 });
                 let forced = mandatory
                     || problem.clauses.conversion_at_call_deadline
@@ -1054,7 +1078,7 @@ fn amc_backward(
                 let election = if !put_claim
                     && (forced || voluntary)
                     && problem.pending.contains_key(&k)
-                    && default.is_none_or(|d| date.is_some_and(|e| e < d))
+                    && default_cash.is_none()
                 {
                     Some(amc_election(problem, p, k, notice)?)
                 } else {
@@ -1062,21 +1086,7 @@ fn amc_backward(
                 };
                 let mut candidates = std::collections::BTreeMap::new();
                 candidates.insert(0, (actual, actual_cash));
-                if let Some(e) = events.iter().find(|e| matches!(e.kind, EventKind::Default)) {
-                    let pay = dc(crate::resolve::default_settlement(
-                        problem.c,
-                        e.date,
-                        e.cash_amount,
-                    ));
-                    actual = pay;
-                    actual_cash = pay;
-                    selected = 2;
-                    candidates.insert(2, (pay, pay));
-                } else if date.is_some_and(|d| default == Some(d)) {
-                    let pay = recovery
-                        * problem
-                            .c
-                            .outstanding_principal_after_events_at(problem.grid.times[k]);
+                if let Some(pay) = default_cash {
                     actual = pay;
                     actual_cash = pay;
                     selected = 2;
@@ -1089,19 +1099,19 @@ fn amc_backward(
                     selected = 1;
                     candidates.insert(1, (v, b));
                 } else {
-                    for e in events {
-                        if exercise_priority(&e.kind) != winner {
-                            continue;
-                        }
+                    let rights = if problem.c.event_book.conflict_policy.put_precedes_call() {
+                        [call, put]
+                    } else {
+                        [put, call]
+                    };
+                    for e in rights.into_iter().flatten() {
                         let (price, is_put) = match e.kind {
                             EventKind::IssuerCall { price, .. } => (price, false),
                             EventKind::HolderPut { price, .. } => (price, true),
                             _ => continue,
                         };
-                        if put_claim || (!is_put && notice.is_some()) {
-                            continue;
-                        }
                         let pending = problem
+                            .grid
                             .notices
                             .iter()
                             .position(|n| n.source == e.source_id && n.end > k);
@@ -1134,7 +1144,13 @@ fn amc_backward(
                             }
                             (dirty_mark, output[n].total[i], output[n].cash[i], 3 + n)
                         } else {
-                            (dc(price), dc(price), dc(price), 2)
+                            // Keep distinct actions for frozen-policy replay of overlapping rights.
+                            let immediate = if is_put {
+                                3 + problem.grid.notices.len()
+                            } else {
+                                2
+                            };
+                            (dc(price), dc(price), dc(price), immediate)
                         };
                         if !is_put
                             && pending.is_none()
@@ -1184,13 +1200,6 @@ fn amc_backward(
                     actual_cash = b;
                 }
                 actions[context][k][i] = selected;
-                let common = if selected == 2
-                    && events.iter().any(|e| matches!(e.kind, EventKind::Default))
-                {
-                    0.0
-                } else {
-                    common
-                };
                 total[i] = actual + common;
                 cash[i] = actual_cash + common;
                 if !total[i].all_lanes_finite() || !cash[i].all_lanes_finite() {
@@ -1264,12 +1273,16 @@ fn delivery_amc_run(
 ) -> Result<DeliveryAmcRun, CbPricingError> {
     crate::pide::validate_delivery_market(c, m)?;
     crate::pide::validate_delivery_policy(c, delivery)?;
-    m.validate_for_pricing()?;
+    c.validate_settled_state()?;
     crate::resolve::validate_clause_owners(c)?;
+    cfg.lsmc.validate_path_controls()?;
     let frozen = match claim {
         DeliveryAmcClaim::LiveConvertible => None,
         DeliveryAmcClaim::FrozenDelivery(d) => Some(d),
     };
+    if frozen.is_none() && m.equity_surface.is_none() {
+        return Err(amc_error("missing AMC volatility"));
+    }
     if frozen.is_none() && c.valuation_date != m.valuation_date {
         return Err(amc_error("live delivery AMC anchor mismatch"));
     }
@@ -1286,8 +1299,6 @@ fn delivery_amc_run(
         || !spreads.pending_borrow_shift.is_finite()
         || cfg.lsmc.num_paths < 2
         || cfg.evaluation_paths < 2
-        || cfg.lsmc.steps_per_year == 0
-        || cfg.lsmc.basis_degree > 12
         || request.parameters.len() > 9
         || request
             .parameters
@@ -1310,7 +1321,7 @@ fn delivery_amc_run(
         || cfg.lsmc.daily_stock_price_limit_pct.is_some()
         || cfg.lsmc.daily_suspension_probability.is_some()
         || cfg.lsmc.sampling_method != LsmcSamplingMethod::PhiloxAntithetic
-        || c.spec.spec.make_whole.is_some()
+        || (frozen.is_none() && c.spec.spec.make_whole.is_some())
         || c.spec
             .spec
             .resets
@@ -1350,9 +1361,43 @@ fn delivery_amc_run(
     {
         return Err(amc_error("PIDE pending bridge is GBM-only"));
     }
-    let paid_default =
-        crate::pide::pending_default_date(c)?.is_some_and(|date| date <= m.valuation_date);
-    if let Some(d) = frozen.filter(|d| d.settlement_date <= m.valuation_date || paid_default) {
+    let pending_count = match cfg.pending_estimator {
+        DeliveryPendingEstimator::ConditionalRegression {
+            training_paths,
+            basis_degree,
+            ..
+        } => {
+            if training_paths < 2 || basis_degree > 12 {
+                return Err(amc_error("invalid pending regression dimensions"));
+            }
+            training_paths
+        }
+        DeliveryPendingEstimator::PideBridge(ref pide) => {
+            crate::pide::validate_delivery_grid(m, pide)?;
+            0
+        }
+    };
+    let total_paths = cfg
+        .lsmc
+        .num_paths
+        .checked_add(cfg.evaluation_paths)
+        .and_then(|v| v.checked_add(pending_count))
+        .filter(|v| (*v as u64) < 1_u64 << 56)
+        .ok_or_else(|| CbPricingError::ResourceLimit("delivery path count overflow".into()))?;
+    let default_date = crate::pide::pending_default_date(c)?;
+    // An election can survive settlement of the underlying bond. Test a
+    // frozen election against its own payment and default dates.
+    let settled = match frozen {
+        Some(d) => (d.settlement_date <= m.valuation_date
+            || default_date.is_some_and(|date| date <= m.valuation_date))
+        .then_some(d.settlement_date),
+        None if c.closed_lifecycle() => {
+            clauses.delivery_notices(c, default_date)?;
+            Some(m.valuation_date)
+        }
+        None => None,
+    };
+    if let Some(last_delivery_date) = settled {
         return Ok(DeliveryAmcRun {
             report: CbDeliveryAmcReport {
                 dirty_value: 0.0,
@@ -1366,7 +1411,7 @@ fn delivery_amc_run(
                         value: Some(0.0),
                         standard_error: Some(0.0),
                         cash_component_value: Some(0.0),
-                        crn_validation_value: None,
+                        crn_validation_value: request.validate_with_crn_bumps.then_some(0.0),
                         status: DeliveryAmcDerivativeStatus::Smooth,
                     })
                     .collect(),
@@ -1377,33 +1422,13 @@ fn delivery_amc_run(
                 regression_ranks: vec![],
                 pending_bridge_rollbacks: 0,
                 validation_rollbacks: 0,
-                last_delivery_date: d.settlement_date,
+                last_delivery_date,
             },
             policy: AmcPolicy { contexts: vec![] },
             actions: vec![],
         });
     }
-    let grid = amc_grid(c, m, claim, clauses, cfg)?;
-    let pending_count = match cfg.pending_estimator {
-        DeliveryPendingEstimator::ConditionalRegression {
-            training_paths,
-            basis_degree,
-            ..
-        } => {
-            if training_paths < 2 || basis_degree > 12 {
-                return Err(amc_error("invalid pending regression dimensions"));
-            }
-            training_paths
-        }
-        _ => 0,
-    };
-    let total_paths = cfg
-        .lsmc
-        .num_paths
-        .checked_add(cfg.evaluation_paths)
-        .and_then(|v| v.checked_add(pending_count))
-        .filter(|v| *v < (1_u64 << 56) as usize)
-        .ok_or_else(|| CbPricingError::ResourceLimit("delivery path count overflow".into()))?;
+    let grid = amc_grid(c, m, claim, clauses, cfg, default_date)?;
     amc_budget(
         &[total_paths, grid.times.len(), 9 * 5],
         cfg.max_working_cells,
@@ -1440,6 +1465,10 @@ fn delivery_amc_run(
             cfg.max_working_cells.saturating_sub(path_cells),
         )?;
     }
+    amc_budget(
+        &[grid.notices.len() + 1, grid.times.len(), total_paths],
+        cfg.max_working_cells,
+    )?;
     let layers =
         crate::lattice::LatticeResetLayers::new(c, cfg.max_working_cells.min(1_048_576), true)?;
     let intervals = amc_intervals(m, model, &grid, cfg)?;
@@ -1448,11 +1477,13 @@ fn delivery_amc_run(
     let mut bridges = 0;
     let mut bridge_work = 0;
     let mut pending = std::collections::BTreeMap::new();
-    let pending_paths = if let DeliveryPendingEstimator::ConditionalRegression {
-        training_paths,
-        seed,
-        ..
-    } = cfg.pending_estimator
+    let pending_paths = if frozen.is_none()
+        && !grid.elections.is_empty()
+        && let DeliveryPendingEstimator::ConditionalRegression {
+            training_paths,
+            seed,
+            ..
+        } = cfg.pending_estimator
     {
         Some(amc_paths(
             c,
@@ -1545,14 +1576,17 @@ fn delivery_amc_run(
                 AmcPending::Bridge { basis, lanes }
             }
             DeliveryPendingEstimator::ConditionalRegression { basis_degree, .. } => {
-                let paths = pending_paths.as_ref().unwrap();
+                let Some(paths) = &pending_paths else {
+                    // A fixed election has no remaining exercise obstacle.
+                    continue;
+                };
                 let b: Vec<_> = paths
                     .iter()
                     .map(|p| amc_features(&p[e], m.spot, *basis_degree, hybrid))
                     .collect();
                 let values = paths
                     .iter()
-                    .map(|p| amc_pending_sample(c, &grid, p, e, end, delivery, spreads))
+                    .map(|p| amc_pending_sample(&grid, p, e, end, delivery, spreads))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut fitted = Vec::with_capacity(4);
                 for j in 0..4 {
@@ -1566,11 +1600,9 @@ fn delivery_amc_run(
                     .try_into()
                     .map_err(|_| amc_error("pending basis dimension"))?;
                 ranks.extend(fits.iter().map(|f| f.rank));
-                if frozen.is_none() {
-                    for f in &fits {
-                        for j in 0..9 {
-                            rank_change[j] |= f.rank_change[j];
-                        }
+                for f in &fits {
+                    for j in 0..9 {
+                        rank_change[j] |= f.rank_change[j];
                     }
                 }
                 AmcPending::Regression(AmcPendingFit {
@@ -1581,44 +1613,6 @@ fn delivery_amc_run(
         };
         pending.insert(e, estimator);
     }
-    let mut notices = vec![];
-    if frozen.is_none() {
-        for e in &c.event_book.events {
-            let (days, price, put) = match e.kind {
-                EventKind::IssuerCall {
-                    notice_days, price, ..
-                } => (notice_days, price, false),
-                EventKind::HolderPut { price, .. } => (put_notice_days_on(c, e.date), price, true),
-                _ => continue,
-            };
-            let end = crate::pide::notice_deadline(c, e, days, clauses)?;
-            if end > e.date {
-                let index = |d| {
-                    grid.dates
-                        .iter()
-                        .position(|x| *x == Some(d))
-                        .ok_or_else(|| amc_error("notice date missing from delivery grid"))
-                };
-                notices.push(AmcNotice {
-                    source: e.source_id.clone(),
-                    start: index(e.date)?,
-                    end: index(end)?,
-                    price,
-                    put,
-                });
-            }
-        }
-        notices.sort_by(|a, b| {
-            b.put
-                .cmp(&a.put)
-                .then(b.start.cmp(&a.start))
-                .then(a.source.cmp(&b.source))
-        });
-    }
-    amc_budget(
-        &[notices.len() + 1, grid.times.len(), total_paths],
-        cfg.max_working_cells,
-    )?;
     let problem = AmcProblem {
         c,
         m,
@@ -1630,7 +1624,6 @@ fn delivery_amc_run(
         spreads,
         config: cfg,
         hybrid,
-        notices: &notices,
         mode: request.mode,
     };
     let (values, policy, actions, boundary) = if let Some(claim) = frozen {
@@ -1643,19 +1636,14 @@ fn delivery_amc_run(
                 shares *= crate::pide::pending_action_factor(action, delivery)?;
             }
         }
-        let dead = claim.settlement_date <= m.valuation_date
-            || crate::pide::pending_default_date(c)?.is_some_and(|d| d <= m.valuation_date);
         let mut total = vec![];
         let mut cash = vec![];
         for p in &eval {
-            let b = if dead {
-                [dc(0.0); 4]
-            } else if matches!(
+            let b = if matches!(
                 cfg.pending_estimator,
                 DeliveryPendingEstimator::ConditionalRegression { .. }
             ) {
                 amc_pending_sample(
-                    c,
                     &grid,
                     p,
                     0,
@@ -1700,7 +1688,7 @@ fn delivery_amc_run(
     };
     let (dirty_value, standard_error) =
         pair_mean_and_se(&values.total.iter().map(|v| v.val).collect::<Vec<_>>());
-    let cash_component = values.cash.iter().map(|v| v.val).sum::<f64>() / values.cash.len() as f64;
+    let cash_component = path_mean(values.cash.iter().map(|v| v.val));
     let mut dividend_kink = [false; 9];
     for p in &eval {
         for k in 1..p.len() {
@@ -1733,7 +1721,7 @@ fn delivery_amc_run(
         let lane = parameter.lane();
         let (value, se) =
             pair_mean_and_se(&values.total.iter().map(|v| v.d[lane]).collect::<Vec<_>>());
-        let cash = values.cash.iter().map(|v| v.d[lane]).sum::<f64>() / values.cash.len() as f64;
+        let cash = path_mean(values.cash.iter().map(|v| v.d[lane]));
         let unavailable = dividend_kink[lane]
             || rank_change[lane]
             || legal_discontinuity
@@ -1813,10 +1801,16 @@ pub fn price_cb_delivery_amc_with_tangents(
         c, m, model, claim, delivery, clauses, spreads, config, request, None,
     )?;
     if request.validate_with_crn_bumps {
-        for j in 0..request.parameters.len() {
-            let p = request.parameters[j];
+        for (j, &p) in request.parameters.iter().enumerate() {
+            // An extinguished claim has zero exposure under every market bump.
+            if result.report.sensitivities[j]
+                .crn_validation_value
+                .is_some()
+            {
+                continue;
+            }
             let h = if p == DeliveryAmcRiskParameter::Spot {
-                (m.spot * 1e-4).max(1e-5)
+                (m.spot * 1e-4).max(f64::from_bits(1))
             } else {
                 1e-5
             };
@@ -1825,11 +1819,20 @@ pub fn price_cb_delivery_amc_with_tangents(
                 let mut market = m.clone();
                 let mut policy = *delivery;
                 let mut spread = spreads;
-                let bump = sign * h;
+                let mut bump = sign * h;
                 match p {
-                    DeliveryAmcRiskParameter::Spot => market = lsmc_bump_spot(m, bump),
+                    DeliveryAmcRiskParameter::Spot => {
+                        market = lsmc_bump_spot(m, bump);
+                        if !market.spot.is_finite() || market.spot <= 0.0 {
+                            continue;
+                        }
+                        bump = market.spot - m.spot;
+                    }
                     DeliveryAmcRiskParameter::FlatVolatility => {
-                        let v = market.equity_surface.as_mut().unwrap();
+                        let v = market
+                            .equity_surface
+                            .as_mut()
+                            .ok_or_else(|| amc_error("missing AMC volatility"))?;
                         if v.flat_volatility + bump < 0.0 {
                             continue;
                         }
@@ -1903,13 +1906,17 @@ pub fn price_cb_delivery_amc_with_tangents(
                         .then_some(&result),
                 )?;
                 result.report.validation_rollbacks += 1;
-                values.push((sign, r.report.dirty_value));
+                values.push((bump, r.report.dirty_value));
             }
-            result.report.sensitivities[j].crn_validation_value = match values.as_slice() {
-                [(a, x), (b, y)] => Some((y - x) / ((b - a) * h)),
-                [(a, x)] => Some((x - result.report.dirty_value) / (a * h)),
+            let validation = match values.as_slice() {
+                [(a, x), (b, y)] => Some((y - x) / (b - a)),
+                [(a, x)] => Some((x - result.report.dirty_value) / a),
                 _ => None,
             };
+            if validation.is_some_and(|v| !v.is_finite()) {
+                return Err(CbPricingError::NonFiniteResult);
+            }
+            result.report.sensitivities[j].crn_validation_value = validation;
         }
     }
     Ok(result.report)

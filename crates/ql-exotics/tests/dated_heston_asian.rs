@@ -161,3 +161,60 @@ fn a_live_zero_diffusion_fixing_preserves_the_original_share_difference() {
         value.price
     );
 }
+
+#[test]
+fn observed_opposite_geometric_moves_keep_the_second_order_gap() {
+    let flat = curve([1.; 5]);
+    let m = HestonEquityMarket {
+        spot: f64::NAN,
+        params: params(),
+        funding: &flat,
+        dividends: &flat,
+        model_clock: &DayCounter::Act365Fixed,
+    };
+    let eps = f64::EPSILON;
+    let fix = EquityFixings::try_new(&index(), vec![(d(-1), 1. - eps), (d(0), 1. + eps)]).unwrap();
+    let deal = DatedGeometricHestonAsian::new(
+        index(),
+        vec![d(-1), d(0)],
+        d(120),
+        d(125),
+        1.,
+        1.,
+        OptionType::Put,
+    )
+    .unwrap();
+    let p = deal
+        .price(d(0), &m, &fix, true, ForwardStartIntegration::default())
+        .unwrap();
+    assert!((p.price / (eps * eps) - 0.5).abs() < 1e-13, "{p:?}");
+    assert_eq!(p.expected_average, Some(1.));
+}
+
+#[test]
+fn large_geometric_contract_needs_only_a_representable_premium() {
+    let flat = curve([1.; 5]);
+    let m = HestonEquityMarket {
+        spot: 100.,
+        params: params(),
+        funding: &flat,
+        dividends: &flat,
+        model_clock: &DayCounter::Act365Fixed,
+    };
+    let history = EquityFixings::empty(&index());
+    let deal = DatedGeometricHestonAsian::new(
+        index(),
+        vec![d(90)],
+        d(120),
+        d(125),
+        100.,
+        1e307,
+        OptionType::Call,
+    )
+    .unwrap();
+    let p = deal
+        .price(d(0), &m, &history, true, ForwardStartIntegration::default())
+        .unwrap();
+    let expected = ql_vol::black76_undiscounted(100., 100., 0.2, 90. / 365., true);
+    assert!((p.price / 1e307 - expected).abs() < 1e-12, "{p:?}");
+}

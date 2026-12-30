@@ -34,35 +34,17 @@ pub struct AlbaneseCrepeyMporBalanceSheetReport<T: Real = f64> {
     pub kva: T,
     pub shareholder_funds_transfer_price_ftp: T,
 }
+/// Right-endpoint balance-sheet proxy with 10% residual above the threshold.
+/// Under fairly priced risky funding, the funding debt adjustment equals the
+/// shareholder funding charge after applying the capital offset ([Albanese et
+/// al., Eq. 23](https://arxiv.org/pdf/2009.00368#page=12)). MVA is separate.
 pub fn compute_albanese_crepey_mpor_and_balance_sheet_xva<T: Real>(
     s: &AlbaneseCrepeyMporBalanceSheetSpec<T>,
 ) -> AlbaneseCrepeyMporBalanceSheetReport<T> {
     let n = s.exposure_times.len();
     let mut cls = Vec::with_capacity(n);
     let mut sty = Vec::with_capacity(n);
-    let sqrt_mpor = s.mpor_years.max_val(T::from_f64(1e-8)).sqrt();
-    for i in 0..n {
-        let sig = (s
-            .portfolio_vol_profile
-            .get(i)
-            .copied()
-            .unwrap_or(T::zero())
-            .abs()
-            * sqrt_mpor)
-            .max_val(T::from_f64(1e-8));
-        let mtm = s.clean_mtm_profile.get(i).copied().unwrap_or_else(T::zero);
-        let mu_c = s.csa_threshold + T::from_f64(0.1) * (mtm - s.csa_threshold);
-        let ec = crate::bachelier_pos_mean(mu_c, sig);
-        cls.push(ec);
-        let cf = s
-            .scheduled_cashflows_in_mpor
-            .get(i)
-            .copied()
-            .unwrap_or_else(T::zero);
-        let mu_s = mu_c + smooth_pos(cf);
-        let es = crate::bachelier_pos_mean(mu_s, sig);
-        sty.push(es);
-    }
+    let mpor = s.mpor_years.max_val(T::zero());
     let mut cva = T::zero();
     let mut scva = T::zero();
     let mut fca_unadj = T::zero();
@@ -70,40 +52,47 @@ pub fn compute_albanese_crepey_mpor_and_balance_sheet_xva<T: Real>(
     let mut kva = T::zero();
     let mut mva = T::zero();
     let sf = s.bank_lgd * s.bank_hazard_rate;
-    let sc = s.cpty_lgd * s.cpty_hazard_rate;
     let mut prev_t = T::zero();
-    for i in 0..n {
-        let ti = s.exposure_times[i];
-        let dt = (ti - prev_t).max_val(T::from_f64(1e-6));
+    let mut survival = T::one();
+    for (i, &ti) in s.exposure_times.iter().enumerate() {
+        let at = |xs: &[T]| xs.get(i).copied().unwrap_or(T::zero());
+        let mark = at(&s.clean_mtm_profile);
+        let retained = mark.min_val(s.csa_threshold);
+        let mean = retained + (mark - retained) * 0.1;
+        let coupon = at(&s.scheduled_cashflows_in_mpor).max_val(T::zero());
+        let vol = at(&s.portfolio_vol_profile).abs();
+        let exposure = |v| ql_vol::bachelier_price(v, T::zero(), vol, mpor, T::one(), true);
+        let classical = exposure(mean);
+        let sticky = exposure(mean + coupon);
+        cls.push(classical);
+        sty.push(sticky);
+
+        let dt = (ti - prev_t).max_val(T::zero());
+        let df = (-s.risk_free_rate * ti).exp();
+        let loss = s.cpty_lgd * df * default_mass(survival, s.cpty_hazard_rate * dt);
+        cva += loss * classical;
+        scva += loss * sticky;
+        survival = (-s.cpty_hazard_rate * ti).exp();
         prev_t = ti;
-        let df = (-s.risk_free_rate * ti).exp() * dt;
-        cva += sc * df * cls[i];
-        scva += sc * df * sty[i];
-        let cap = s
-            .economic_capital_profile
-            .get(i)
-            .copied()
-            .unwrap_or_else(T::zero);
-        let im = s
-            .initial_margin_profile
-            .get(i)
-            .copied()
-            .unwrap_or_else(T::zero);
-        fca_unadj += sf * df * sty[i];
-        fca_sh += sf * df * smooth_pos(sty[i] - cap);
-        kva += s.hurdle_rate * df * cap;
-        mva += s.im_funding_spread * df * im;
+
+        let cap = at(&s.economic_capital_profile);
+        let im = at(&s.initial_margin_profile);
+        let weight = df * dt;
+        fca_unadj += sf * weight * sticky;
+        fca_sh += sf * weight * (sticky - cap).max_val(T::zero());
+        kva += s.hurdle_rate * weight * cap;
+        mva += s.im_funding_spread * weight * im;
     }
-    let fda = (fca_unadj - fca_sh).max_val(T::zero());
     AlbaneseCrepeyMporBalanceSheetReport {
         classical_mpor_epe_profile: cls,
         sticky_mpor_epe_profile: sty,
         classical_mpor_cva: cva,
         sticky_mpor_cva: scva,
-        mpor_coupon_spike_cva_amplification: scva / cva.max_val(T::from_f64(1e-12)) - T::one(),
+        mpor_coupon_spike_cva_amplification: crate::csa_and_wwr::exposure_multiplier(cva, scva)
+            - T::one(),
         unadjusted_fca_without_capital_offset: fca_unadj,
         albanese_crepey_shareholder_fca: fca_sh,
-        creditor_fda_wealth_transfer: fda,
+        creditor_fda_wealth_transfer: fca_sh,
         mva,
         kva,
         shareholder_funds_transfer_price_ftp: scva + fca_sh + mva + kva,
@@ -142,116 +131,258 @@ pub struct BrigoPallaviciniCtdCollateralXvaReport<T: Real = f64> {
     pub closeout_contagion_spread_impact: T,
 }
 
-fn clark_max2<T: Real>(mu1: T, v1_sq: T, mu2: T, v2_sq: T, rho12: T) -> (T, T, T) {
-    let v1 = v1_sq.max_val(T::from_f64(1e-16)).sqrt();
-    let v2 = v2_sq.max_val(T::from_f64(1e-16)).sqrt();
-    let a_sq = (v1_sq + v2_sq - T::from_f64(2.0) * rho12 * v1 * v2).max_val(T::from_f64(1e-14));
+fn clark_max2<T: Real>(mu1: T, v1_sq: T, mu2: T, v2_sq: T, cov: T) -> (T, T, T) {
+    let a_sq = (v1_sq - cov) + (v2_sq - cov);
+    if a_sq.val() <= 0.0 {
+        return if mu1.val() >= mu2.val() {
+            (mu1, v1_sq, T::one())
+        } else {
+            (mu2, v2_sq, T::zero())
+        };
+    }
     let a = a_sq.sqrt();
     let d = (mu1 - mu2) / a;
     let p1 = d.norm_cdf();
     let p2 = T::one() - p1;
     let pdf = d.norm_pdf();
     let mu = mu1 * p1 + mu2 * p2 + a * pdf;
-    let second = (mu1 * mu1 + v1_sq) * p1 + (mu2 * mu2 + v2_sq) * p2 + (mu1 + mu2) * a * pdf;
-    ((mu), (second - mu * mu).max_val(T::from_f64(1e-14)), p1)
+    let (d1, d2) = (mu1 - mu, mu2 - mu);
+    let variance = (d1 * d1 + v1_sq) * p1 + (d2 * d2 + v2_sq) * p2 + (d1 + d2) * a * pdf;
+    (mu, variance.max_val(T::zero()), p1)
 }
+
+// Integrate each winning region of the three Gaussian spreads. Its probability
+// is a bivariate CDF of differences. Gaussian integration by parts adds one
+// density term per shared boundary, weighted by the chance of beating the third.
+fn collateral_max3<T: Real>(m: [T; 3], v: [T; 3], rho: T, g: T) -> T {
+    let best = m[0].max_val(m[1]).max_val(m[2]);
+    if g.val() == 0. {
+        return best;
+    }
+    let unit = g.sqrt();
+    let mut order = [0, 1, 2];
+    order.sort_by(|&i, &j| v[i].val().total_cmp(&v[j].val()));
+    let [lo, mid, hi] = order;
+    let scale = v[hi].val();
+    let second = v[mid].val();
+    let sd = |i: usize, j: usize| ql_math::correlated_difference_std_dev(v[i], v[j], rho);
+    if rho.val() == 1. || second == 0. {
+        // With one shock the middle line contributes only above the chord
+        // joining the two extreme loadings.
+        if v[lo].val() == scale {
+            return best;
+        }
+        let step = |i: usize, j: usize| crate::bachelier_pos_mean(m[j] - m[i], unit * sd(i, j));
+        let middle = (m[mid].val() - m[lo].val()) * (v[hi].val() - v[lo].val());
+        let chord = (m[hi].val() - m[lo].val()) * (v[mid].val() - v[lo].val());
+        return m[lo]
+            + if middle > chord {
+                step(lo, mid) + step(mid, hi)
+            } else {
+                step(lo, hi)
+            };
+    }
+
+    // The determinant is common to all three pairs of differences.
+    // Expand into nonnegative terms to retain the nearly common-shock limit.
+    let q = T::one() - rho;
+    let a = (v[hi] / scale) * (v[mid] / second);
+    let b = (v[hi] / scale) * (v[lo] / second);
+    let c = (v[mid] / scale) * (v[lo] / second);
+    let sq = |x: T| x * x;
+    let area = q * sq(a + b + c) + (T::one() + rho * 2.) * (sq(a - b) + sq(a - c) + sq(b - c));
+    let det = (q * area / 3.).sqrt();
+    let widths = [sd(0, 1), sd(1, 2), sd(2, 0)];
+    let mut result = best;
+    for (i, j, k) in [(0, 1, 2), (1, 2, 0), (2, 0, 1)] {
+        let (u, w) = (widths[i], widths[k]);
+        let x = (m[i] - m[j]) / (unit * u);
+        let y = (m[i] - m[k]) / (unit * w);
+        let r = q * (v[i] / u) * (v[i] / w) + rho * ((v[i] - v[j]) / u) * ((v[i] - v[k]) / w);
+        let (large, small) = if u.val() >= w.val() { (u, w) } else { (w, u) };
+        let s = det * (T::from_f64(scale) / large) * (T::from_f64(second) / small);
+        let r = if r.val().abs() > 0.5 {
+            ((T::one() - s) * (T::one() + s)).sqrt() * r.val().signum()
+        } else {
+            r
+        };
+        let p = if x.val().is_finite() && y.val().is_finite() {
+            ql_math::scaled_bivariate_normal_cdf(T::zero(), x, y, r, s.val())
+        } else {
+            ql_math::bivariate_normal_cdf(x, y, r)
+        };
+        result += (m[i] - best) * p;
+        if !x.val().is_finite() {
+            continue;
+        }
+        let z = if r.val().abs() > 0.5 {
+            let projected = x * r.val().signum();
+            (y - projected) / s + projected * s / (T::one() + r.abs())
+        } else {
+            (y - r * x) / s
+        };
+        result += unit * u * x.norm_pdf() * z.norm_cdf();
+    }
+    result
+}
+
+// For larger sets, Clark's moment recursion needs only the probability-
+// weighted volatility to carry each covariance to the remaining currencies.
+fn collateral_max<T: Real>(spreads: &[T], vols: &[T], rho: T, g: T) -> T {
+    let vol = |i| vols.get(i).copied().unwrap_or(T::zero());
+    if let &[a, b] = spreads {
+        let sd = ql_math::correlated_difference_std_dev(vol(0).abs(), vol(1).abs(), rho) * g.sqrt();
+        return if a.val() >= b.val() {
+            a + crate::bachelier_pos_mean(b - a, sd)
+        } else {
+            b + crate::bachelier_pos_mean(a - b, sd)
+        };
+    }
+    if let &[a, b, c] = spreads {
+        return collateral_max3([a, b, c], [0, 1, 2].map(|i| vol(i).abs()), rho, g);
+    }
+    // Applying a deterministic floor twice would approximate max(X,c) as a
+    // normal variate that could fall below c again. Keep the first highest floor.
+    let fixed = (0..spreads.len())
+        .filter(|&i| vol(i).val() == 0.)
+        .reduce(|i, j| {
+            if spreads[j].val() > spreads[i].val() {
+                j
+            } else {
+                i
+            }
+        });
+    let mut eligible = (0..spreads.len()).filter(|&i| Some(i) == fixed || vol(i).val() != 0.);
+    let Some(first) = eligible.next() else {
+        return T::zero();
+    };
+    let mut weighted_vol = vol(first).abs();
+    let mut mu = spreads[first];
+    let mut var = weighted_vol * weighted_vol * g;
+    for i in eligible {
+        let v = vol(i).abs();
+        let cov = weighted_vol * v * rho * g;
+        let (mean, variance, p) = clark_max2(mu, var, spreads[i], v * v * g, cov);
+        weighted_vol = weighted_vol * p + v * (T::one() - p);
+        mu = mean;
+        var = variance;
+    }
+    mu
+}
+
+// The signed normal loss at x equals slope(x) * x + intercept(x).
+fn loss_tangent<T: Real>(x: T, sigma: T, cp: T, own: T) -> (T, T) {
+    if sigma.val() == 0. {
+        return (if x.val() >= 0. { cp } else { own }, T::zero());
+    }
+    let z = x / sigma;
+    let cva = cp * z.norm_cdf();
+    let dva = own * (-z).norm_cdf();
+    let slope = cva + dva;
+    let (side, tail_dominates) = if x.val() > 0. {
+        (cp, cva.val() <= dva.val())
+    } else {
+        (own, dva.val() <= cva.val())
+    };
+    if tail_dominates && z.val().abs() >= 8. && z.val().is_finite() {
+        // The density and probability terms nearly cancel when the tail dominates.
+        // Use the scaled normal time value and subtract the same rounded slope.
+        let premium = ql_vol::bachelier_price(-x.abs(), T::zero(), sigma, T::one(), cp - own, true);
+        return (slope, premium + (side - slope) * x);
+    }
+    (slope, (cp - own) * sigma * z.norm_pdf())
+}
+
+// Solve theta = carried + loss(mark - theta). Each Newton step solves the
+// tangent exactly, including the deterministic piecewise-linear limit.
+fn replacement_loss<T: Real>(carried: T, mark: T, sigma: T, cp: T, own: T) -> T {
+    let mut theta = carried.val();
+    for _ in 0..64 {
+        let (w, b) = loss_tangent(mark.val() - theta, sigma.val(), cp.val(), own.val());
+        let next = (carried.val() + w * mark.val() + b) / (1. + w);
+        let scale = next.abs().max(theta.abs()).max(sigma.val());
+        if sigma.val() == 0. || (next - theta).abs() <= 16. * f64::EPSILON * scale {
+            // At the root the Newton map has zero derivative in theta.
+            // Each pass doubles the order of the remaining error.
+            let mut result = T::from_f64(next);
+            for _ in 0..T::newton_lift_steps().max(1) {
+                let (slope, intercept) = loss_tangent(mark - result, sigma, cp, own);
+                result = (carried + slope * mark + intercept) / (T::one() + slope);
+            }
+            return result;
+        }
+        theta = next;
+    }
+    T::from_f64(f64::NAN)
+}
+
 pub fn compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
     s: &BrigoPallaviciniCtdCollateralXvaSpec<T>,
 ) -> BrigoPallaviciniCtdCollateralXvaReport<T> {
+    ctd_closeout(s).expect("CTD discount grid is too large")
+}
+
+fn ctd_closeout<T: Real>(
+    s: &BrigoPallaviciniCtdCollateralXvaSpec<T>,
+) -> Result<BrigoPallaviciniCtdCollateralXvaReport<T>, crate::SaCvaErrorV16> {
     let n = s.num_steps.max(1);
     let dt = s.maturity / T::from_f64(n as f64);
-    let mut integ = T::zero();
     let maxs = s
         .csa_spread_ccy1
         .max_val(s.csa_spread_ccy2)
         .max_val(s.csa_spread_ccy3);
+    let d1 = (-(s.base_ois_rate + s.csa_spread_ccy1) * s.maturity).exp();
+    let intrinsic = (-(s.base_ois_rate + maxs) * s.maturity).exp();
     if s.maturity.val() == 0.0 {
-        let df = (-s.base_ois_rate * s.maturity).exp();
-        let csa_df = (-(s.base_ois_rate + maxs) * s.maturity).exp();
         let bcva = (s.cpty_hazard_rate * s.cpty_lgd * s.notional_mtm.max_val(T::zero())
             - s.own_hazard_rate * s.own_lgd * (-s.notional_mtm).max_val(T::zero()))
             * s.maturity;
-        return BrigoPallaviciniCtdCollateralXvaReport {
-            single_ccy1_discount_factor: df,
-            intrinsic_max_csa_discount_factor: csa_df,
-            ctd_stochastic_csa_discount_factor: csa_df,
+        return Ok(BrigoPallaviciniCtdCollateralXvaReport {
+            single_ccy1_discount_factor: d1,
+            intrinsic_max_csa_discount_factor: intrinsic,
+            ctd_stochastic_csa_discount_factor: intrinsic,
             ctd_collateral_switch_option_value: T::zero(),
             effective_ctd_spread_pickup_bps: T::zero(),
             risk_free_closeout_bcva: bcva,
             replacement_cost_closeout_bcva: bcva,
             closeout_contagion_spread_impact: T::zero(),
-        };
+        });
     }
-    let degenerate = s.csa_correlation.val() > 0.999
-        && (s.csa_spread_ccy1 - s.csa_spread_ccy2).abs().val() < 1e-12
-        && (s.csa_spread_ccy2 - s.csa_spread_ccy3).abs().val() < 1e-12
-        && (s.csa_vol_ccy1 - s.csa_vol_ccy2).abs().val() < 1e-12
-        && (s.csa_vol_ccy2 - s.csa_vol_ccy3).abs().val() < 1e-12;
-    let v1_sq = s.csa_vol_ccy1 * s.csa_vol_ccy1;
-    let v2_sq = s.csa_vol_ccy2 * s.csa_vol_ccy2;
-    let v3_sq = s.csa_vol_ccy3 * s.csa_vol_ccy3;
-    let mut mus = Vec::with_capacity(n);
+    let spreads = [s.csa_spread_ccy1, s.csa_spread_ccy2, s.csa_spread_ccy3];
+    let vols = [s.csa_vol_ccy1, s.csa_vol_ccy2, s.csa_vol_ccy3];
+    let mut excess = T::zero();
+    let mut half_discounts = Vec::new();
+    half_discounts
+        .try_reserve_exact(n)
+        .map_err(|_| crate::SaCvaErrorV16::InvalidDimension)?;
     for k in 0..n {
         let t = T::from_f64(k as f64 + 0.5) * dt;
-        if degenerate {
-            mus.push(maxs);
-            integ += maxs * dt;
-            continue;
-        }
         let g = crate::cube::hw_variance_factor(s.csa_mean_reversion, t);
-        let v1 = v1_sq * g;
-        let v2 = v2_sq * g;
-        let v3 = v3_sq * g;
-        let sqrt_g = g.sqrt();
-        let (mu12, v12, p1) = clark_max2(
-            s.csa_spread_ccy1,
-            v1,
-            s.csa_spread_ccy2,
-            v2,
-            s.csa_correlation,
-        );
-        let v12s = v12.max_val(T::from_f64(1e-16)).sqrt();
-        let rho123_num =
-            sqrt_g * s.csa_correlation * (s.csa_vol_ccy1 * p1 + s.csa_vol_ccy2 * (T::one() - p1));
-        let rho123 = (rho123_num / v12s)
-            .max_val(T::from_f64(-0.999))
-            .min_val(T::from_f64(0.999));
-        let (mu123_raw, _, _) = clark_max2(mu12, v12, s.csa_spread_ccy3, v3, rho123);
-        mus.push(mu123_raw);
-        integ += mu123_raw * dt;
+        let mu = collateral_max(&spreads, &vols, s.csa_correlation, g);
+        excess += (mu - maxs).max_val(T::zero());
+        let rate = s.base_ois_rate + mu + s.cpty_hazard_rate + s.own_hazard_rate;
+        half_discounts.push((-rate * (dt * 0.5)).exp());
     }
-    let d1 = (-s.base_ois_rate * s.maturity).exp();
-    let intrinsic = d1 * (-maxs * s.maturity).exp();
-    let stochastic = d1 * (-integ).exp();
-    let ctd = (intrinsic - stochastic).max_val(T::zero());
-    let pickup = (mus.iter().copied().fold(T::zero(), |a, x| a + x) / n as f64 - maxs) * 1e4;
+    let stochastic = intrinsic * (-excess * dt).exp();
+    let ctd = -intrinsic * (-excess * dt).exp_m1();
+    let pickup = excess / n as f64 * 1e4;
     let mut cva = T::zero();
     let mut rep = T::zero();
-    let step_decay = (-(s.base_ois_rate + s.cpty_hazard_rate + s.own_hazard_rate) * dt).exp();
     for kk in (0..n).rev() {
         let t = T::from_f64(kk as f64 + 0.5) * dt;
-        let mu123 = mus[kk];
-        let disc_surv =
-            (-(s.base_ois_rate + mu123 + s.cpty_hazard_rate + s.own_hazard_rate) * t).exp();
-        let sig = (s.exposure_volatility * t.sqrt()).max_val(T::from_f64(1e-6));
+        // Each midpoint loss sees half the current interval and every earlier one.
+        let half = half_discounts[kk];
+        let step_decay = half * half;
+        let sig = s.exposure_volatility * t.sqrt();
         let m = s.notional_mtm;
-        let ep = crate::bachelier_pos_mean(m, sig);
-        let en = ep - m;
-        cva += disc_surv
-            * (s.cpty_hazard_rate * s.cpty_lgd * ep - s.own_hazard_rate * s.own_lgd * en)
-            * dt;
-        let mut th = rep;
-        for _ in 0..6 {
-            let mm = s.notional_mtm - th;
-            let epp = crate::bachelier_pos_mean(mm, sig);
-            let enn = epp - mm;
-            th = rep * step_decay
-                + (s.cpty_hazard_rate * s.cpty_lgd * epp - s.own_hazard_rate * s.own_lgd * enn)
-                    * dt;
-        }
-        rep = th;
+        let scale = half * dt;
+        let cp = scale * s.cpty_hazard_rate * s.cpty_lgd;
+        let own = scale * s.own_hazard_rate * s.own_lgd;
+        let (slope, intercept) = loss_tangent(m, sig, cp, own);
+        cva = cva * step_decay + slope * m + intercept;
+        rep = replacement_loss(rep * step_decay, m, sig, cp, own);
     }
-    BrigoPallaviciniCtdCollateralXvaReport {
+    Ok(BrigoPallaviciniCtdCollateralXvaReport {
         single_ccy1_discount_factor: d1,
         intrinsic_max_csa_discount_factor: intrinsic,
         ctd_stochastic_csa_discount_factor: stochastic,
@@ -260,7 +391,7 @@ pub fn compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
         risk_free_closeout_bcva: cva,
         replacement_cost_closeout_bcva: rep,
         closeout_contagion_spread_impact: (rep - cva).abs(),
-    }
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -292,6 +423,10 @@ pub struct GregoryNettingSetAllocationReport<T: Real = f64> {
     pub euler_allocated_total_xva: Vec<T>,
     pub incremental_xva_by_trade: Vec<T>,
 }
+/// Gaussian mark allocation with right-endpoint time weights and
+/// [Pykhtin–Rosen](https://www.federalreserve.gov/pubs/feds/2010/201010/201010pap.pdf#page=19)
+/// Euler contributions. The collateralized fraction funds at the ColVA
+/// spread. A costless book with zero stand-alone costs has netting factor one.
 pub fn allocate_gregory_netting_set_xva<T: Real>(
     s: &GregoryNettingSetAllocationSpec<T>,
 ) -> GregoryNettingSetAllocationReport<T> {
@@ -313,96 +448,158 @@ pub fn allocate_gregory_netting_set_xva<T: Real>(
             incremental_xva_by_trade: Vec::new(),
         };
     }
-    let a = (T::one() - s.collateral_fraction).max_val(T::from_f64(1e-12));
-    let mut cva = T::zero();
-    let mut dva = T::zero();
-    let mut fva = T::zero();
-    let mut ac = vec![T::zero(); n];
-    let mut ad = vec![T::zero(); n];
-    let mut af = vec![T::zero(); n];
-    let mut cross = vec![T::zero(); n];
-    let (mu, raw_var) = gregory_moments(s, &s.trade_weights[..n], Some(&mut cross));
-    let base_sig = gregory_base_sig(a, raw_var);
+    use ql_math::sample_moments::OrderedSum;
+
+    // Every date scales both the Gaussian mean and its standard deviation
+    // by the same nonnegative profile. Integrate it once in date order.
     let steps = s.num_steps.max(1);
-    let step_factors: Vec<(T, T, T, T)> = (1..=steps)
-        .map(|k| {
-            let t = s.horizon * k as f64 / steps as f64;
-            let sk = T::from_f64((t * (1.0 - 0.5 * t / s.horizon.max(1e-8))).max(0.0).sqrt());
-            let wt = T::from_f64(s.horizon / steps as f64)
-                * (-(s.risk_free_rate + s.cpty_hazard_rate + s.own_hazard_rate) * T::from_f64(t))
-                    .exp();
-            let wc = wt * s.cpty_hazard_rate * s.cpty_lgd;
-            let wd = -wt * s.own_hazard_rate * s.own_lgd;
-            let wf = wt * s.funding_spread + wt * s.colva_spread * s.collateral_fraction / a;
-            (sk, wc, wd, wf)
-        })
+    let rate = s.risk_free_rate + s.cpty_hazard_rate + s.own_hazard_rate;
+    let mut profile = T::zero();
+    for k in 1..=steps {
+        let f = k as f64 / steps as f64;
+        let t = s.horizon * f;
+        let shape = (t * (1. - 0.5 * f)).max(0.).sqrt();
+        profile += (-rate * t).exp() * (s.horizon / steps as f64) * shape;
+    }
+    let covered = s.collateral_fraction.max_val(T::zero()).min_val(T::one());
+    let open = T::one() - covered;
+    let wc = profile * open * s.cpty_hazard_rate * s.cpty_lgd;
+    let wd = -profile * open * s.own_hazard_rate * s.own_lgd;
+    let wf = profile * (open * s.funding_spread + covered * s.colva_spread);
+
+    // Price the smaller tail directly and recover the other by parity.
+    // The FVA is linear in the signed mark even at full collateralization.
+    let total_charge = |mean: T, sd: T| {
+        let (minor, coeff) = if mean.val() >= 0. {
+            (-mean, wc)
+        } else {
+            (mean, -wd)
+        };
+        let premium = if sd.val() == 0. && mean.val() == 0. {
+            minor * 0.5
+        } else {
+            crate::bachelier_pos_mean(minor, sd)
+        };
+        (coeff + wf) * mean + (wc + wd) * premium
+    };
+
+    let marks: Vec<_> = (0..n)
+        .map(|i| s.trade_weights[i] * s.trade_expected_mtms[i])
         .collect();
-    for &(sk, wc, wd, wf) in &step_factors {
-        let m = a * mu * sk;
-        let sig = base_sig * sk;
-        let d = m / sig.max_val(T::from_f64(1e-10));
-        let cdf_pos = d.norm_cdf();
-        let cdf_neg = T::one() - cdf_pos;
-        let pdf_d = d.norm_pdf();
-        let risk_factor = a * a * sk * sk * pdf_d / sig.max_val(T::from_f64(1e-10));
-        let epe = m * cdf_pos + sig * pdf_d;
-        let ene = -m * cdf_neg + sig * pdf_d;
-        cva += wc * epe;
-        dva += wd * ene;
-        fva += wf * (epe - ene);
-        for i in 0..n {
-            let drift_term = s.trade_weights[i] * a * s.trade_expected_mtms[i] * sk;
-            let risk = s.trade_weights[i] * cross[i] * risk_factor;
-            let cva_i = drift_term * cdf_pos + risk;
-            let dva_i = -drift_term * cdf_neg + risk;
-            ac[i] += wc * cva_i;
-            ad[i] += wd * dva_i;
-            af[i] += wf * (cva_i - dva_i);
-        }
-    }
-    let total = cva + dva + fva;
-    let mut weights = vec![T::zero(); n];
-    let mut stand = T::zero();
-    for i in 0..n {
-        if s.trade_weights[i].val() == 0.0 && !s.trade_weights[i].has_nonzero_derivative_lanes() {
-            continue;
-        }
-        let mu_i = s.trade_weights[i] * s.trade_expected_mtms[i];
-        let corr_ii = s
-            .correlation_matrix
+    let vols: Vec<_> = (0..n)
+        .map(|i| s.trade_weights[i] * s.trade_exposure_vols[i])
+        .collect();
+    let corr = |i: usize, j: usize| {
+        s.correlation_matrix
             .get(i)
-            .and_then(|row| row.get(i))
+            .and_then(|row| row.get(j))
             .copied()
-            .unwrap_or(T::zero());
-        let var_i = s.trade_weights[i]
-            * s.trade_weights[i]
-            * corr_ii
-            * s.trade_exposure_vols[i]
-            * s.trade_exposure_vols[i];
-        stand += allocate_gregory_netting_set_xva_from_moments(a, mu_i, var_i, &step_factors);
+            .unwrap_or(T::zero())
+    };
+    let norm = |skip: usize| {
+        crate::sa_cva::quadratic_norm_v16(n, |i| if i == skip { T::zero() } else { vols[i] }, corr)
+            .unwrap_or_else(|_| T::from_f64(f64::NAN))
+    };
+    let mut sum = OrderedSum::default();
+    for &m in &marks {
+        sum.add(m);
     }
-    let alloc_total: Vec<T> = (0..n).map(|i| ac[i] + ad[i] + af[i]).collect();
+    let mu = sum.value();
+    let sd = norm(n);
+    let total = total_charge(mu, sd);
+    let mut standalone = OrderedSum::default();
+    let mut ac = Vec::with_capacity(n);
+    let mut ad = Vec::with_capacity(n);
+    let mut af = Vec::with_capacity(n);
+    let mut alloc_total = Vec::with_capacity(n);
     let mut inc = Vec::with_capacity(n);
-    for i in 0..n {
-        weights.copy_from_slice(&s.trade_weights[..n]);
-        weights[i] = T::zero();
-        let remainder = if weights
+
+    // Pykhtin–Rosen normal Euler allocations, Eqs. 47–53.
+    let long = mu.val() >= 0.;
+    let (unit, z, p, premium) = if sd.val() == 0. || mu.val().abs() >= 80. * sd.val() {
+        (
+            1.,
+            T::zero(),
+            T::from_f64(if mu.val() == 0. { 0.5 } else { 0. }),
+            T::zero(),
+        )
+    } else {
+        let z = if long { -mu / sd } else { mu / sd };
+        // Price z Φ(z) + φ(z) in cash units before the density underflows.
+        // Split each allocation into that premium and its residual mean.
+        let unit = marks
             .iter()
-            .all(|w| w.val() == 0.0 && !w.has_nonzero_derivative_lanes())
-        {
+            .chain(&vols)
+            .map(|x| x.val().abs())
+            .fold(1., f64::max);
+        let (premium, p, ..) =
+            ql_vol::bachelier_greeks(z, T::zero(), T::one(), T::one(), T::from_f64(unit), true);
+        (unit, z, p, premium)
+    };
+    for i in 0..n {
+        let mark = marks[i];
+        let vol = vols[i];
+        let diag = corr(i, i);
+        let unit_sd = if diag.val() > 0. {
+            vol.abs() * diag.sqrt()
+        } else {
+            T::zero()
+        };
+        standalone.add(total_charge(mark, unit_sd));
+
+        let mut row = T::zero();
+        let mut peak = 0_f64;
+        for (j, &other) in vols.iter().enumerate() {
+            let term = corr(i, j) * other;
+            peak = peak.max(term.val().abs());
+            row += term;
+        }
+        if !row.all_lanes_finite() || row.val().abs() < 1e-8 * peak {
+            let one = ql_ad::ScaledJetCoeff::from_f64(1.);
+            let terms: Vec<_> = (0..n).map(|j| (one, [corr(i, j), vols[j]])).collect();
+            row = T::sum_products(&terms);
+        }
+        let risk = if sd.val() == 0. {
             T::zero()
         } else {
-            let (mu_w, var_w) = gregory_moments(s, &weights, None);
-            allocate_gregory_netting_set_xva_from_moments(a, mu_w, var_w, &step_factors)
+            (vol / unit) * (row / sd)
         };
-        inc.push(total - remainder);
+        let signed = if long { -mark } else { mark };
+        let minor = (signed / unit - risk * z) * p + risk * premium;
+        let positive = if long { mark + minor } else { minor };
+        let negative = if long { minor } else { minor - mark };
+        ac.push(wc * positive);
+        ad.push(wd * negative);
+        af.push(wf * mark);
+        let coeff = if long { wc } else { -wd };
+        alloc_total.push((coeff + wf) * mark + (wc + wd) * minor);
+
+        // Delete the trade's covariance row and column in normalized units.
+        // Re-evaluate the residual norm if the subtraction nearly cancels.
+        let mut rest = sum;
+        rest.add(-mark);
+        let scale = sd.val().max(unit_sd.val());
+        let rest_sd = if n == 1 || scale == 0. {
+            T::zero()
+        } else {
+            let v = vol / scale;
+            let sigma = sd / scale;
+            let variance = sigma * sigma + v * (v * diag - (row / scale) * 2.);
+            if variance.val() > 1e-5 && variance.all_lanes_finite() {
+                variance.sqrt() * scale
+            } else {
+                norm(i)
+            }
+        };
+        inc.push(total - total_charge(rest.value(), rest_sd));
     }
+    let stand = standalone.value();
     GregoryNettingSetAllocationReport {
         netted_total_xva: total,
         standalone_total_xva: stand,
         netting_benefit: (stand - total).max_val(T::zero()),
-        netting_factor: if stand.val().abs() <= 1e-12 {
-            T::zero()
+        netting_factor: if stand.val() == 0. {
+            T::from_f64(f64::from(total.val() == 0.))
         } else {
             total / stand
         },
@@ -414,65 +611,6 @@ pub fn allocate_gregory_netting_set_xva<T: Real>(
     }
 }
 
-#[inline]
-fn gregory_base_sig<T: Real>(a: T, var: T) -> T {
-    (a * a * var.max_val(T::from_f64(1e-16)))
-        .max_val(T::from_f64(1e-14))
-        .sqrt()
-}
-
-fn gregory_moments<T: Real>(
-    s: &GregoryNettingSetAllocationSpec<T>,
-    weights: &[T],
-    mut cross_out: Option<&mut [T]>,
-) -> (T, T) {
-    let n = weights
-        .len()
-        .min(s.trade_expected_mtms.len())
-        .min(s.trade_exposure_vols.len());
-    let mut mu = T::zero();
-    let mut var = T::zero();
-    for i in 0..n {
-        mu += weights[i] * s.trade_expected_mtms[i];
-        let mut row_cov = T::zero();
-        for j in 0..n {
-            row_cov += weights[j]
-                * s.correlation_matrix
-                    .get(i)
-                    .and_then(|row| row.get(j))
-                    .copied()
-                    .unwrap_or(T::zero())
-                * s.trade_exposure_vols[i]
-                * s.trade_exposure_vols[j];
-        }
-        if let Some(cross) = cross_out.as_deref_mut() {
-            cross[i] = row_cov;
-        }
-        var += weights[i] * row_cov;
-    }
-    (mu, var)
-}
-
-fn allocate_gregory_netting_set_xva_from_moments<T: Real>(
-    a: T,
-    mu: T,
-    var: T,
-    step_factors: &[(T, T, T, T)],
-) -> T {
-    let base_sig = gregory_base_sig(a, var);
-    let mut x = T::zero();
-    for &(sk, wc, wd, wf) in step_factors {
-        let m = a * mu * sk;
-        let sig = base_sig * sk;
-        let d = m / sig.max_val(T::from_f64(1e-10));
-        let pdf_d = d.norm_pdf();
-        let cdf_pos = d.norm_cdf();
-        let e = m * cdf_pos + sig * pdf_d;
-        let en = -m * (T::one() - cdf_pos) + sig * pdf_d;
-        x += wc * e + wd * en + wf * (e - en);
-    }
-    x
-}
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CsaSpec {
     pub threshold_cpty: f64,
@@ -482,9 +620,8 @@ pub struct CsaSpec {
 impl CsaSpec {
     /// Remaining signed uncollateralized exposure for a netting set.
     ///
-    /// Variation margin is called only when the positive/negative exposure
-    /// exceeds the threshold plus the minimum transfer amount.  Once a call
-    /// is made the residual is the threshold (not the collateral call itself).
+    /// Once the excess over the applicable threshold reaches the minimum
+    /// transfer amount, the full excess is called and the threshold remains.
     pub fn collateralized_exposure<T: Real>(&self, x: T) -> T {
         if x.val() >= 0.0 {
             collateralized_exposure(x, self.threshold_cpty, self.mta)
@@ -498,14 +635,14 @@ impl CsaSpec {
 ///
 /// The branch is selected using the primal value while all arithmetic in the
 /// selected branch remains in `T`, preserving Dual/Dual2/TapeVar tangents.
-/// For a zero-threshold, zero-MTA CSA this is identically zero for positive
-/// mark-to-market values, as expected for continuous variation margin.
+/// A positive excess equal to the MTA triggers a call. At zero excess and
+/// zero MTA the mark stays active, as no transfer is due.
 pub fn collateralized_exposure<T: Real>(mtm: T, threshold_cpty: f64, mta: f64) -> T {
     let e = mtm.max_val(T::zero());
-    let threshold = T::from_f64(threshold_cpty.max(0.0));
-    let excess = e - threshold;
-    if excess.val() > mta.max(0.0) {
-        e.min_val(threshold)
+    let threshold = threshold_cpty.max(0.0);
+    let excess = e.val() - threshold;
+    if excess > 0.0 && excess >= mta.max(0.0) {
+        T::from_f64(threshold)
     } else {
         e
     }
@@ -596,12 +733,17 @@ impl<T: Real> ExposureSum<T> {
         self.value += (x * 0.5 - self.value * 0.5) * (2.0 / self.count as f64);
     }
 
-    fn mean(self) -> T {
+    pub(crate) fn mean(self) -> T {
         if self.averaging {
             self.value
         } else {
             self.value / T::from_f64(self.count.max(1) as f64)
         }
+    }
+
+    /// Average over all paths when zero contributions were skipped.
+    pub(crate) fn per_path_with_zeros(self, inv_paths: T) -> T {
+        self.per_path(inv_paths, T::from_f64(self.count as f64) * inv_paths)
     }
 
     /// Average over paths and sum over legal netting sets.
@@ -610,12 +752,66 @@ impl<T: Real> ExposureSum<T> {
     }
 }
 
+pub(crate) fn sum_three<T: Real>(a: T, b: T, c: T) -> T {
+    // Keep an unpaid cashflow even when the much larger marks cancel.
+    let one = ql_ad::ScaledJetCoeff::from_f64(1.0);
+    T::sum_products(&[(one, [a]), (one, [b]), (one, [c])])
+}
+
+pub(crate) fn valid_survival_step(time: f64, previous: f64, current: f64) -> bool {
+    (0.0..=previous).contains(&current) && (time > 0.0 || current == 1.0)
+}
+
+pub(crate) fn valid_survival_curve<T: Real>(times: &[f64], curve: &[T]) -> bool {
+    let mut previous = 1.;
+    times.len() == curve.len()
+        && times.iter().zip(curve).all(|(&time, s)| {
+            let valid = s.all_lanes_finite() && valid_survival_step(time, previous, s.val());
+            previous = s.val();
+            valid
+        })
+}
+
 pub(crate) fn exposure_mean<T: Real>(values: &[T]) -> T {
     let mut sum = ExposureSum::new();
     for &v in values {
         sum.push(v);
     }
     sum.mean()
+}
+
+/// Population standard deviation. Change units before squaring only when
+/// the marks could lose their scale in a sum of squares.
+pub(crate) fn path_std_dev<T: Real>(
+    n: usize,
+    mean: T,
+    peak: f64,
+    min_std: f64,
+    get: impl Fn(usize) -> T,
+) -> T {
+    let scale = if peak > 0.0 && !(1e-135..=1e135).contains(&peak) {
+        peak
+    } else {
+        1.0
+    };
+    let mut squares = ExposureSum::new();
+    for p in 0..n {
+        let value = get(p);
+        let centered = if scale == 1.0 {
+            value - mean
+        } else if (value.val() - mean.val()).is_finite() {
+            (value - mean) / scale
+        } else {
+            value / scale - mean / scale
+        };
+        squares.push(centered * centered);
+    }
+    let variance = squares.per_path(T::from_f64(1.0 / n as f64), T::one());
+    if variance.val() <= (min_std / scale).powi(2) {
+        T::zero()
+    } else {
+        variance.sqrt() * scale
+    }
 }
 
 fn trapezoidal_epe<T: Real>(times: &[f64], ee: &[T]) -> T {
@@ -729,7 +925,7 @@ pub fn compute_xva<T: Real>(
 }
 
 // Subtracting two rounded survival probabilities loses short-interval defaults.
-fn default_mass<T: Real>(survival: T, integrated_hazard: T) -> T {
+pub(crate) fn default_mass<T: Real>(survival: T, integrated_hazard: T) -> T {
     -survival * (-integrated_hazard).exp_m1()
 }
 
@@ -774,20 +970,35 @@ pub fn compute_correlated_first_to_default_bilateral_xva<T: Real>(
     let mut fva = T::zero();
     let inv_paths = T::from_f64(1.0 / cube.n_paths.max(1) as f64);
     let mut vals = Vec::with_capacity(cube.n_paths);
-    let rho_clamped = rho_cb
-        .max_val(T::from_f64(-0.999))
-        .min_val(T::from_f64(0.999));
-    let inverse_survival = |t: T| {
-        ql_math::inv_norm_cdf(
-            t.max_val(T::from_f64(1e-14))
-                .min_val(T::from_f64(1.0 - 1e-14)),
-        )
+    let rho = rho_cb.max_val(-T::one()).min_val(T::one());
+    let independent = rho.val() == 0. && !rho.has_nonzero_derivative_lanes();
+    let quantile = |hazard: T, survival: T| {
+        if survival.val() > 0.5 {
+            -ql_math::inv_norm_cdf(default_mass(T::one(), hazard))
+        } else {
+            ql_math::inv_norm_cdf(survival)
+        }
     };
-    let joint_from_normals = |xc: T, xb: T| ql_math::bivariate_normal_cdf(xc, xb, rho_clamped);
+    let joint = |x, y| ql_math::bivariate_normal_cdf(x, y, rho);
+    // P(lo < X ≤ hi, Y ≤ y). Reflect X when the difference of the
+    // survival CDFs loses precision in a high-quantile default tail.
+    let strip = |lo: T, hi: T, y: T, before: T, after: T, marginal: T| {
+        if y.val() == f64::INFINITY {
+            return marginal;
+        }
+        let direct = before - after;
+        if direct.val() < before.val() * 0.05 {
+            let upper = ql_math::bivariate_normal_cdf(-lo, y, -rho);
+            if upper.val() < before.val() {
+                return upper - ql_math::bivariate_normal_cdf(-hi, y, -rho);
+            }
+        }
+        direct
+    };
     let mut sc0 = T::one();
     let mut sb0 = T::one();
-    let mut xc0: Option<T> = None;
-    let mut xb0: Option<T> = None;
+    let mut xc0 = T::from_f64(f64::INFINITY);
+    let mut xb0 = xc0;
     let mut j00 = T::one();
     for k in 0..cube.times.len() {
         let t = cube.times[k];
@@ -807,38 +1018,31 @@ pub fn compute_correlated_first_to_default_bilateral_xva<T: Real>(
         ee.push(ep);
         ene.push(en);
         pfe.push(empirical_quantile(&mut vals, 0.95));
-        let sc1 = (-hc * T::from_f64(t)).exp();
-        let sb1 = (-hs * T::from_f64(t)).exp();
-        let xc1 = (sc1.val() > 0.0 && sc1.val() < 1.0).then(|| inverse_survival(sc1));
-        let xb1 = (sb1.val() > 0.0 && sb1.val() < 1.0).then(|| inverse_survival(sb1));
-        let pair = |tc: T, tb: T, xc: Option<T>, xb: Option<T>| {
-            if tc.val() <= 0.0 || tb.val() <= 0.0 {
-                T::zero()
-            } else if tc.val() >= 1.0 - 1e-14 {
-                tb
-            } else if tb.val() >= 1.0 - 1e-14 {
-                tc
-            } else {
-                joint_from_normals(
-                    xc.unwrap_or_else(|| inverse_survival(tc)),
-                    xb.unwrap_or_else(|| inverse_survival(tb)),
-                )
-            }
+        let sc1 = (-hc * t).exp();
+        let sb1 = (-hs * t).exp();
+        let dc = default_mass(sc0, hc * dt);
+        let db = default_mass(sb0, hs * dt);
+        let (c_inc, b_inc, j11) = if independent {
+            (dc * (sb0 + sb1), db * (sc0 + sc1), sc1 * sb1)
+        } else {
+            let xc1 = quantile(hc * t, sc1);
+            let xb1 = quantile(hs * t, sb1);
+            let j10 = joint(xc1, xb0);
+            let j01 = joint(xc0, xb1);
+            let j11 = joint(xc1, xb1);
+            let c = strip(xc1, xc0, xb0, j00, j10, dc) + strip(xc1, xc0, xb1, j01, j11, dc);
+            let b = strip(xb1, xb0, xc0, j00, j01, db) + strip(xb1, xb0, xc1, j10, j11, db);
+            xc0 = xc1;
+            xb0 = xb1;
+            j00 = j11;
+            (c, b, j11)
         };
-        let j10 = pair(sc1, sb0, xc1, xb0);
-        let j01 = pair(sc0, sb1, xc0, xb1);
-        let j11 = pair(sc1, sb1, xc1, xb1);
-        let c_inc = ((j00 - j10) + (j01 - j11)).max_val(T::zero()) * 0.5;
-        let b_inc = ((j00 - j01) + (j10 - j11)).max_val(T::zero()) * 0.5;
         let df = curve.discount_factor(t);
-        cva += lc * ep * df * c_inc;
-        dva -= ls * en * df * b_inc;
-        fva += fs * (ep + en) * df * j11 * T::from_f64(dt);
+        cva += lc * ep * df * (c_inc.max_val(T::zero()) * 0.5);
+        dva -= ls * en * df * (b_inc.max_val(T::zero()) * 0.5);
+        fva += fs * (ep + en) * df * j11 * dt;
         sc0 = sc1;
         sb0 = sb1;
-        xc0 = xc1;
-        xb0 = xb1;
-        j00 = j11;
     }
     let epe = trapezoidal_epe(&cube.times, &ee);
     XvaReport {
@@ -869,82 +1073,37 @@ pub struct MultiCurrencyColvaReport<T: Real> {
     pub effective_ctd_spread: T,
 }
 
+/// Right-endpoint COLVA using Gaussian spread maxima. The per-date mean is
+/// analytic for up to three currencies. Larger sets use Clark's sequential
+/// moment approximation in the supplied order.
 pub fn compute_multicurrency_ctd_colva<T: Real>(
     s: &MultiCurrencyCsaSpec<T>,
 ) -> MultiCurrencyColvaReport<T> {
-    let n = s.payment_times.len();
-    let m_ccy = s.eligible_currency_spreads.len();
-    if m_ccy == 0 || n == 0 {
+    let spreads = &s.eligible_currency_spreads;
+    let Some(mx) = spreads.iter().copied().reduce(T::max_val) else {
         return MultiCurrencyColvaReport {
             intrinsic_ctd_colva: T::zero(),
             switch_option_colva: T::zero(),
             total_ctd_colva: T::zero(),
             effective_ctd_spread: T::zero(),
         };
-    }
+    };
     let rho = s
         .cross_currency_corr
-        .max_val(T::from_f64(-1.0 / (m_ccy.max(2) as f64 - 1.0) + 1e-4))
-        .min_val(T::from_f64(0.999));
-    let mut mx = s.eligible_currency_spreads[0];
-    for &sp in &s.eligible_currency_spreads[1..] {
-        let diff = sp - mx;
-        mx = (mx + sp + (diff * diff + T::from_f64(1e-16)).sqrt()) * 0.5;
-    }
-
+        .max_val(T::from_f64(-1. / (spreads.len().max(2) - 1) as f64))
+        .min_val(T::one());
     let mut intr = T::zero();
     let mut sw = T::zero();
     let mut bal = T::zero();
     let mut prev_t = 0.0;
-    let vols: Vec<T> = s
-        .spread_vols
-        .iter()
-        .take(m_ccy)
-        .map(|&v| (v * v + T::from_f64(1e-16)).sqrt())
-        .chain(std::iter::repeat(T::zero()))
-        .take(m_ccy)
-        .collect();
-    let vol_sq: Vec<T> = vols.iter().map(|&v| v * v).collect();
-    let mut cov_y = vec![T::zero(); m_ccy];
-
-    for i in 0..n {
-        let t_f64 = s.payment_times[i].max(prev_t);
-        let dt = (t_f64 - prev_t).max(0.0);
-        prev_t = t_f64;
-        let t = T::from_f64(t_f64);
-
-        let mut mu_y = s.eligible_currency_spreads[0];
-        let mut var_y = vol_sq[0] * t;
-        cov_y[0] = var_y;
-        for k in 1..m_ccy {
-            cov_y[k] = rho * vols[0] * vols[k] * t;
+    for (i, &time) in s.payment_times.iter().enumerate() {
+        let t = time.max(prev_t);
+        let dt = t - prev_t;
+        prev_t = t;
+        if dt == 0. {
+            continue;
         }
-
-        for j in 1..m_ccy {
-            let mu_x = s.eligible_currency_spreads[j];
-            let var_x = vol_sq[j] * t;
-            let cov_yx = cov_y[j];
-            let a2 = (var_y + var_x - cov_yx * 2.0).max_val(T::zero());
-            let a = (a2 + T::from_f64(1e-16)).sqrt();
-            let alpha = (mu_y - mu_x) / a;
-            let p = alpha.norm_cdf();
-            let q = T::one() - p;
-            let phi = alpha.norm_pdf();
-
-            let mu_next = mu_y * p + mu_x * q + a * phi;
-            let ey2 =
-                (mu_y * mu_y + var_y) * p + (mu_x * mu_x + var_x) * q + (mu_y + mu_x) * a * phi;
-            let var_next = (ey2 - mu_next * mu_next).max_val(T::zero());
-
-            for k in (j + 1)..m_ccy {
-                let cov_xk = rho * vols[j] * vols[k] * t;
-                cov_y[k] = cov_y[k] * p + cov_xk * q;
-            }
-            mu_y = mu_next;
-            var_y = var_next;
-        }
-
-        let em = mu_y.max_val(mx);
+        let em = collateral_max(spreads, &s.spread_vols, rho, T::from_f64(t)).max_val(mx);
         let b = s
             .collateral_balance_profile
             .get(i)
@@ -955,7 +1114,11 @@ pub fn compute_multicurrency_ctd_colva<T: Real>(
         bal += b * dt;
     }
     let total = intr + sw;
-    let eff = total / bal.max_val(T::from_f64(1e-14));
+    let eff = if bal.val() == 0. {
+        T::zero()
+    } else {
+        total / bal
+    };
     MultiCurrencyColvaReport {
         intrinsic_ctd_colva: intr,
         switch_option_colva: sw,
@@ -969,11 +1132,14 @@ pub struct TurlakovWwrSpec<T: Real = f64> {
     pub times: Vec<f64>,
     pub base_epe: Vec<T>,
     pub stressed_epe: Vec<T>,
+    /// Signed, undiscounted marks from the bank's perspective.
     pub base_mtm: Vec<T>,
     pub stressed_mtm: Vec<T>,
     pub sovereign_hazard_rate: T,
     pub counterparty_hazard_rate: T,
     pub crisis_prob_threshold: T,
+    /// Ratio of conditional to unconditional sovereign default probability.
+    /// This can exceed one. The conditional probability is capped at one.
     pub coupling_lambda: T,
     pub lgd: T,
     pub base_funding_spread: T,
@@ -989,6 +1155,9 @@ pub struct TurlakovWwrReport<T: Real> {
     pub base_fva: T,
 }
 
+/// [Turlakov (2012), Eqs. 3–4](https://arxiv.org/pdf/1208.5382#page=4).
+/// The funding requirement is posted collateral (−MtM), so a liability
+/// incurs a positive charge. Both legs use right-endpoint discounting.
 pub fn compute_turlakov_wwr_cva_fva<T: Real>(s: &TurlakovWwrSpec<T>) -> TurlakovWwrReport<T> {
     let n = s.times.len().min(s.base_epe.len());
     let mut wc = T::zero();
@@ -996,17 +1165,22 @@ pub fn compute_turlakov_wwr_cva_fva<T: Real>(s: &TurlakovWwrSpec<T>) -> Turlakov
     let mut wf = T::zero();
     let mut bf = T::zero();
     let mut prev_t = 0.0;
-    let p_thresh = s.crisis_prob_threshold.max_val(T::from_f64(1e-12));
-    let lam_c = s.coupling_lambda.max_val(T::zero()).min_val(T::one());
+    let threshold = s.crisis_prob_threshold;
+    let lambda = s.coupling_lambda.max_val(T::zero());
     let mut surv_prev = T::one();
 
     for i in 0..n {
         let t = s.times[i].max(prev_t);
-        let dt = T::from_f64((t - prev_t).max(0.0));
-        let ps = T::one() - (-s.sovereign_hazard_rate * t).exp();
-        let w_normal = T::one() - (ps / p_thresh).tanh();
-        let w_crisis = T::one() - w_normal;
-        let w_stress = lam_c * w_crisis;
+        let dt = t - prev_t;
+        let ps = default_mass(T::one(), s.sovereign_hazard_rate * t).max_val(T::zero());
+        let conditional = (lambda * ps).min_val(T::one());
+        // 1 − tanh(P/P*) in the tail where tanh itself rounds to one.
+        let w_stress = if threshold.val() > 0. {
+            let tail = (-ps * 2. / threshold).exp();
+            conditional * tail * 2. / (T::one() + tail)
+        } else {
+            T::zero()
+        };
 
         let base_e = s.base_epe[i];
         let stress_e = s.stressed_epe.get(i).copied().unwrap_or(base_e);
@@ -1014,7 +1188,7 @@ pub fn compute_turlakov_wwr_cva_fva<T: Real>(s: &TurlakovWwrSpec<T>) -> Turlakov
 
         let df = (-s.discount_rate * t).exp();
         let surv_curr = (-s.counterparty_hazard_rate * t).exp();
-        let dpd = (surv_prev - surv_curr).max_val(T::zero());
+        let dpd = default_mass(surv_prev, s.counterparty_hazard_rate * dt).max_val(T::zero());
 
         bc += s.lgd * dpd * df * base_e;
         wc += s.lgd * dpd * df * eff_epe;
@@ -1025,8 +1199,8 @@ pub fn compute_turlakov_wwr_cva_fva<T: Real>(s: &TurlakovWwrSpec<T>) -> Turlakov
         let stress_fund = sm * s.stressed_funding_spread;
         let eff_fund = base_fund * (T::one() - w_stress) + stress_fund * w_stress;
 
-        bf += base_fund * df * dt;
-        wf += eff_fund * df * dt;
+        bf -= base_fund * df * dt;
+        wf -= eff_fund * df * dt;
         surv_prev = surv_curr;
         prev_t = t;
     }
@@ -1038,6 +1212,8 @@ pub fn compute_turlakov_wwr_cva_fva<T: Real>(s: &TurlakovWwrSpec<T>) -> Turlakov
     }
 }
 
+/// Right-endpoint KVA with an already computed counterparty risk weight.
+/// Required capital is EAD × risk weight × capital ratio.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_kva<T: Real>(
     cube: &NpvCube<T>,
@@ -1072,7 +1248,7 @@ pub fn compute_kva<T: Real>(
             .and_then(|x| x.get(k).copied())
             .unwrap_or(T::zero());
         let ead = T::from_f64(1.4) * (ee.mean() + addon);
-        let capital = T::from_f64(12.5) * cpty_risk_weight * capital_ratio * ead;
+        let capital = cpty_risk_weight * capital_ratio * ead;
         kva += hurdle_rate * curve.discount_factor(t) * (-(hc + hs) * t).exp() * capital * dt;
     }
     kva
@@ -1251,6 +1427,257 @@ pub struct BilateralXvaReport<T: Real> {
     pub total_xva: T,
     pub fixed_point_iterations: usize,
 }
+impl<T: Real> BilateralXvaReport<T> {
+    pub(crate) fn zero() -> Self {
+        Self {
+            cva: T::zero(),
+            dva: T::zero(),
+            fca: T::zero(),
+            fba: T::zero(),
+            colva: T::zero(),
+            total_xva: T::zero(),
+            fixed_point_iterations: 0,
+        }
+    }
+
+    pub(crate) fn accumulate(&mut self, step: &Self) {
+        self.cva += step.cva;
+        self.dva += step.dva;
+        self.fca += step.fca;
+        self.fba += step.fba;
+        self.colva += step.colva;
+        self.fixed_point_iterations += step.fixed_point_iterations;
+    }
+
+    pub(crate) fn finish(mut self) -> Self {
+        self.total_xva = self.cva - self.dva + self.fca - self.fba + self.colva;
+        self
+    }
+
+    pub(crate) fn finite(&self) -> bool {
+        [
+            self.cva,
+            self.dva,
+            self.fca,
+            self.fba,
+            self.colva,
+            self.total_xva,
+        ]
+        .iter()
+        .all(Real::all_lanes_finite)
+    }
+}
+
+/// Return both the unsecured exposure and settled collateral. Keep the
+/// threshold itself when V and C are too close to recover it by subtraction.
+pub(crate) fn split_csa<T: Real>(v: T, csa: Option<&CsaTerms<T>>) -> (T, T) {
+    let Some(&CsaTerms {
+        collateral,
+        threshold,
+    }) = csa
+    else {
+        return (v, T::zero());
+    };
+    let gap = v.val() - collateral.val();
+    let h = threshold.val();
+    if h < 0.0 || (gap == 0.0 && h == 0.0) {
+        // Preserve the two active max branches at the double tie.
+        let x = collateral + (v - collateral - threshold).max_val(T::zero())
+            - (-v + collateral - threshold).max_val(T::zero());
+        (v - x, x)
+    } else if gap >= h {
+        (threshold, v - threshold)
+    } else if gap <= -h {
+        (-threshold, v + threshold)
+    } else {
+        (v - collateral, collateral)
+    }
+}
+
+pub(crate) struct StepXvaWeights<T: Real> {
+    pub(crate) dt: f64,
+    df: T,
+    pub(crate) cva_mult: T,
+    pub(crate) dva_mult: T,
+    pub(crate) fca_mult: T,
+    pub(crate) fba_mult: T,
+    pub(crate) col_scale: T,
+}
+
+pub(crate) struct CloseoutStep<T: Real> {
+    pub(crate) report: BilateralXvaReport<T>,
+    pub(crate) epe: T,
+    pub(crate) ene: T,
+    pub(crate) shift: T,
+    pub(crate) converged: bool,
+}
+
+impl<T: Real> StepXvaWeights<T> {
+    pub(crate) fn new(
+        times: &[f64],
+        k: usize,
+        df: T,
+        cpty: &[T],
+        own: &[T],
+        spec: &BilateralFundingSpec<T>,
+    ) -> Self {
+        let dt = times[k] - if k == 0 { 0.0 } else { times[k - 1] };
+        let survival = |s: &[T]| {
+            let prev = k
+                .checked_sub(1)
+                .and_then(|i| s.get(i))
+                .copied()
+                .unwrap_or(T::one());
+            (prev, s.get(k).copied().unwrap_or(prev))
+        };
+        let (sc0, sc) = survival(cpty);
+        let (sb0, sb) = survival(own);
+        let col_scale = df * sc * sb * T::from_f64(dt.max(0.0));
+        Self {
+            dt,
+            df,
+            cva_mult: spec.lgd_counterparty * df * sb0 * (sc0 - sc),
+            dva_mult: spec.lgd_own * df * sc0 * (sb0 - sb),
+            fca_mult: spec.funding_borrow_spread * col_scale,
+            fba_mult: spec.funding_lend_spread * col_scale,
+            col_scale,
+        }
+    }
+
+    pub(crate) fn charges(&self, epe: T, ene: T, colva: T) -> BilateralXvaReport<T> {
+        if self.dt <= 0.0 {
+            return BilateralXvaReport::zero();
+        }
+        BilateralXvaReport {
+            cva: self.cva_mult * epe,
+            dva: self.dva_mult * ene,
+            fca: self.fca_mult * epe,
+            fba: self.fba_mult * ene,
+            colva,
+            total_xva: T::zero(),
+            fixed_point_iterations: 0,
+        }
+        .finish()
+    }
+
+    /// Semismooth Newton on u = (continuation + charges(V - C - u)) / DF.
+    /// Deflated CAM exposures already include the numeraire, so their DF is one.
+    pub(crate) fn solve(
+        &self,
+        paths: &[T],
+        continuation: T,
+        colva: T,
+        close_out: XvaCloseOutConvention,
+        mean: impl Fn(ExposureSum<T>) -> T,
+        active_zero: bool,
+    ) -> CloseoutStep<T> {
+        let replacement = close_out == XvaCloseOutConvention::Replacement && self.dt > 0.0;
+        // Only the unchecked compatibility API admits a nonpositive DF.
+        let df = if self.df.val() > 0.0 {
+            self.df
+        } else {
+            T::from_f64(1e-12)
+        };
+        let mut shift = if replacement {
+            continuation / df
+        } else {
+            T::zero()
+        };
+        let mut primal_converged = false;
+        let mut iterations = 0;
+        loop {
+            let mut positive = ExposureSum::new();
+            let mut negative = ExposureSum::new();
+            let (mut n_pos, mut n_neg) = (0, 0);
+            for &value in paths {
+                let exposure = value - shift;
+                if !exposure.all_lanes_finite() {
+                    // max_val can mask a NaN, including on an inactive side.
+                    positive.push(exposure);
+                    break;
+                }
+                if exposure.val() > 0.0 {
+                    n_pos += 1;
+                } else if exposure.val() < 0.0 {
+                    n_neg += 1;
+                }
+                // The allocation API assigns neither side at zero. The bilateral
+                // and CAM APIs retain both active max derivatives at the tie.
+                if !active_zero && exposure.val() == 0.0 {
+                    positive.push(T::zero());
+                    negative.push(T::zero());
+                } else {
+                    positive.push(exposure.max_val(T::zero()));
+                    negative.push((-exposure).max_val(T::zero()));
+                }
+            }
+            let epe = mean(positive);
+            let ene = mean(negative);
+            let mut report = self.charges(epe, ene, colva);
+            let mut converged = !replacement;
+            if replacement {
+                iterations += 1;
+                report.fixed_point_iterations = iterations;
+                let next = (continuation + report.total_xva) / df;
+                let count = paths.len() as f64;
+                let scale = T::from_f64(count) * df;
+                let mut slope = ((self.cva_mult + self.fca_mult) * T::from_f64(n_pos as f64)
+                    + (self.dva_mult + self.fba_mult) * T::from_f64(n_neg as f64))
+                    / scale;
+                if !scale.all_lanes_finite() || !slope.all_lanes_finite() {
+                    slope = (self.cva_mult / df + self.fca_mult / df) * (n_pos as f64 / count)
+                        + (self.dva_mult / df + self.fba_mult / df) * (n_neg as f64 / count);
+                }
+                let denom = T::one() + slope;
+                let newton = denom.val().is_finite() && denom.val().abs() > 1e-12;
+                let trial = if newton {
+                    shift - (shift - next) / denom
+                } else {
+                    next
+                };
+                let scale = shift.val().abs().max(next.val().abs());
+                let largest_leg = [
+                    continuation,
+                    report.cva,
+                    report.dva,
+                    report.fca,
+                    report.fba,
+                    colva,
+                ]
+                .iter()
+                .map(|x| x.val().abs())
+                .fold(0.0, f64::max);
+                let tol = scale * 1e-12 + (8.0 * f64::EPSILON * largest_leg) / df.val();
+                let done = newton
+                    && trial.all_lanes_finite()
+                    && next.all_lanes_finite()
+                    && (next.val() - shift.val()).abs() <= tol
+                    && (trial.val() - shift.val()).abs() <= tol;
+                // Re-evaluate the active branch after the Newton correction,
+                // even at a zero primal residual, for first and second derivatives.
+                converged = done
+                    && (primal_converged
+                        || !(shift.has_nonzero_derivative_lanes()
+                            || trial.has_nonzero_derivative_lanes()
+                            || next.has_nonzero_derivative_lanes()));
+                if !converged && iterations < 32 && trial.all_lanes_finite() {
+                    primal_converged = done;
+                    shift = trial;
+                    continue;
+                }
+            }
+            // Return the shift at which these exact charges were evaluated.
+            return CloseoutStep {
+                report,
+                epe,
+                ene,
+                shift,
+                converged,
+            };
+        }
+    }
+}
+
 pub fn compute_bilateral_xva<T: Real>(
     cube: &NpvCube<T>,
     csa: Option<&CsaTerms<T>>,
@@ -1259,208 +1686,59 @@ pub fn compute_bilateral_xva<T: Real>(
     own_survival: &[T],
     spec: &BilateralFundingSpec<T>,
 ) -> BilateralXvaReport<T> {
+    let mut total = BilateralXvaReport::zero();
     if cube.n_netting_sets == 0 || cube.n_paths == 0 || cube.times.is_empty() {
-        return BilateralXvaReport {
-            cva: T::zero(),
-            dva: T::zero(),
-            fca: T::zero(),
-            fba: T::zero(),
-            colva: T::zero(),
-            total_xva: T::zero(),
-            fixed_point_iterations: 0,
-        };
+        return total;
     }
-    let mut cva = T::zero();
-    let mut dva = T::zero();
-    let mut fca = T::zero();
-    let mut fba = T::zero();
-    let mut colva = T::zero();
-    let mut iterations = 0;
-    let den = T::from_f64(cube.n_paths as f64);
-    let max_iter = match spec.close_out {
-        XvaCloseOutConvention::RiskFree => 1,
-        XvaCloseOutConvention::Replacement => 32,
-    };
-    let is_replacement = matches!(spec.close_out, XvaCloseOutConvention::Replacement);
-    let mut step_params = Vec::with_capacity(cube.times.len());
-    for k in (0..cube.times.len()).rev() {
-        let t = cube.times[k];
-        let prev = if k == 0 { 0.0 } else { cube.times[k - 1] };
-        let dt = t - prev;
-        if dt <= 0.0 {
-            continue;
-        }
-        let df = ois_dfs.get(k).copied().unwrap_or(T::one());
-        let df_safe = if is_replacement {
-            df.max_val(T::from_f64(1e-12))
-        } else {
-            df
-        };
-        let sc0 = if k == 0 {
-            T::one()
-        } else {
-            cpty_survival.get(k - 1).copied().unwrap_or(T::one())
-        };
-        let sc = cpty_survival.get(k).copied().unwrap_or(sc0);
-        let sb0 = if k == 0 {
-            T::one()
-        } else {
-            own_survival.get(k - 1).copied().unwrap_or(T::one())
-        };
-        let sb = own_survival.get(k).copied().unwrap_or(sb0);
-        let dt_t = T::from_f64(dt);
-        let df_sc_sb_dt = df * sc * sb * dt_t;
-        let cva_mult = spec.lgd_counterparty * df * sb0 * (sc0 - sc);
-        let dva_mult = spec.lgd_own * df * sc0 * (sb0 - sb);
-        let fca_mult = spec.funding_borrow_spread * df_sc_sb_dt;
-        let fba_mult = spec.funding_lend_spread * df_sc_sb_dt;
-        step_params.push((
-            k,
-            df_safe,
-            df_sc_sb_dt,
-            cva_mult,
-            dva_mult,
-            fca_mult,
-            fba_mult,
-        ));
-    }
-    let mut collateral_x = vec![T::zero(); cube.n_paths];
-    // Solve each legally separate netting set independently so one netting
-    // set's replacement close-out value never contaminates another.
+    let weights: Vec<_> = (0..cube.times.len())
+        .rev()
+        .map(|k| {
+            let df = ois_dfs.get(k).copied().unwrap_or(T::one());
+            (
+                k,
+                StepXvaWeights::new(&cube.times, k, df, cpty_survival, own_survival, spec),
+            )
+        })
+        .collect();
+    let mut net = vec![T::zero(); cube.n_paths];
     for ns in 0..cube.n_netting_sets {
-        let mut cva_ns = T::zero();
-        let mut dva_ns = T::zero();
-        let mut fca_ns = T::zero();
-        let mut fba_ns = T::zero();
-        let mut colva_ns = T::zero();
-        let mut u_cont_ns = T::zero();
-        for &(k, df_safe, df_sc_sb_dt, cva_mult, dva_mult, fca_mult, fba_mult) in &step_params {
-            let slice = cube.time_slice(ns, k);
-            let mut collateral_pos = T::zero();
-            let mut collateral_neg = T::zero();
-            for p in 0..cube.n_paths {
-                let v = slice[p];
-                let x = if let Some(c) = csa {
-                    c.collateral + (v - c.collateral - c.threshold).max_val(T::zero())
-                        - (-v + c.collateral - c.threshold).max_val(T::zero())
-                } else {
-                    T::zero()
-                };
-                collateral_x[p] = x;
-                collateral_pos += x.max_val(T::zero());
-                collateral_neg += (-x).max_val(T::zero());
+        let mut report = BilateralXvaReport::zero();
+        let mut continuation = T::zero();
+        for (k, w) in &weights {
+            if w.dt <= 0.0 {
+                continue;
             }
-            collateral_pos /= den;
-            collateral_neg /= den;
-            let co = (spec.collateral_pay_spread * collateral_pos
-                + spec.collateral_rec_spread * collateral_neg)
-                * df_sc_sb_dt;
-            let mut u_k = if is_replacement {
-                u_cont_ns / df_safe
+            let values = cube.time_slice(ns, *k);
+            let mut col_pos = ExposureSum::new();
+            let mut col_neg = ExposureSum::new();
+            let paths = if csa.is_some() {
+                for (e, &v) in net.iter_mut().zip(values) {
+                    let (exposure, x) = split_csa(v, csa);
+                    *e = exposure;
+                    col_pos.push(x.max_val(T::zero()));
+                    col_neg.push((-x).max_val(T::zero()));
+                }
+                &net[..]
             } else {
-                T::zero()
+                values
             };
-            let mut cv = T::zero();
-            let mut dv = T::zero();
-            let mut fc = T::zero();
-            let mut fb = T::zero();
-            let mut primal_converged = false;
-            for _ in 0..max_iter {
-                let mut pos = T::zero();
-                let mut neg = T::zero();
-                let mut n_pos = 0usize;
-                let mut n_neg = 0usize;
-                for p in 0..cube.n_paths {
-                    let e = slice[p] - u_k - collateral_x[p];
-                    let e_val = e.val();
-                    if e_val > 0.0 {
-                        n_pos += 1;
-                    } else if e_val < 0.0 {
-                        n_neg += 1;
-                    }
-                    pos += e.max_val(T::zero());
-                    neg += (-e).max_val(T::zero());
-                }
-                pos /= den;
-                neg /= den;
-                cv = cva_mult * pos;
-                dv = dva_mult * neg;
-                fc = fca_mult * pos;
-                fb = fba_mult * neg;
-                if is_replacement {
-                    let step_xva = cv - dv + fc - fb + co;
-                    let next_u = (u_cont_ns + step_xva) / df_safe;
-                    let g_prime = -((cva_mult + fca_mult) * T::from_f64(n_pos as f64)
-                        + (dva_mult + fba_mult) * T::from_f64(n_neg as f64))
-                        / (den * df_safe);
-                    iterations += 1;
-                    let (u_new, done) =
-                        replacement_newton_step(u_k, next_u, g_prime, &mut primal_converged);
-                    u_k = u_new;
-                    if done {
-                        break;
-                    }
-                }
-            }
-            u_cont_ns += cv - dv + fc - fb + co;
-            cva_ns += cv;
-            dva_ns += dv;
-            fca_ns += fc;
-            fba_ns += fb;
-            colva_ns += co;
+            let co = (spec.collateral_pay_spread * col_pos.mean()
+                + spec.collateral_rec_spread * col_neg.mean())
+                * w.col_scale;
+            let step = w.solve(
+                paths,
+                continuation,
+                co,
+                spec.close_out,
+                ExposureSum::mean,
+                true,
+            );
+            continuation += step.report.total_xva;
+            report.accumulate(&step.report);
         }
-        cva += cva_ns;
-        dva += dva_ns;
-        fca += fca_ns;
-        fba += fba_ns;
-        colva += colva_ns;
+        total.accumulate(&report);
     }
-    let total = cva - dva + fca - fba + colva;
-    BilateralXvaReport {
-        cva,
-        dva,
-        fca,
-        fba,
-        colva,
-        total_xva: total,
-        fixed_point_iterations: iterations,
-    }
-}
-
-/// One 1D semismooth Newton step for the replacement close-out fixed point $u = g(u)$
-/// with Clarke generalized derivative `g_prime`. Falls back to Picard `next_u` if
-/// `1 - g_prime` is near-singular.
-#[inline]
-pub(crate) fn replacement_newton_step<T: Real>(
-    u_k: T,
-    next_u: T,
-    g_prime: T,
-    primal_converged: &mut bool,
-) -> (T, bool) {
-    let denom = T::one() - g_prime;
-    let used_newton = denom.val().abs() > 1e-12;
-    let u_new = if used_newton {
-        u_k - (u_k - next_u) / denom
-    } else {
-        next_u
-    };
-    let residual = next_u - u_k;
-    let step = u_new - u_k;
-    let tol = 1e-12 * (1.0 + u_k.abs().val().max(next_u.abs().val()));
-    if residual.abs().val() < tol && step.abs().val() < tol {
-        let ad_active = residual.has_nonzero_derivative_lanes()
-            || step.has_nonzero_derivative_lanes()
-            || u_new.has_nonzero_derivative_lanes();
-        if !ad_active || (used_newton && *primal_converged) {
-            return (u_new, true);
-        }
-        if used_newton {
-            *primal_converged = true;
-        }
-    } else {
-        *primal_converged = false;
-    }
-    (u_new, false)
+    total.finish()
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -1495,16 +1773,13 @@ pub fn compute_mpor_xva<T: Real>(
             .times
             .partition_point(|x| *x <= lag)
             .min(cube.times.len().saturating_sub(1));
-        let alpha0 = if cube.times[0] > 1e-12 {
-            (lag / cube.times[0]).clamp(0.0, 1.0)
+        let left = j.checked_sub(1);
+        let start = left.map_or(0.0, |i| cube.times[i]);
+        let width = cube.times[j] - start;
+        let alpha = if width > 0.0 {
+            ((lag - start) / width).clamp(0.0, 1.0)
         } else {
             1.0
-        };
-        let alpha = if j == 0 {
-            0.0
-        } else {
-            ((lag - cube.times[j - 1]) / (cube.times[j] - cube.times[j - 1]).max(1e-12))
-                .clamp(0.0, 1.0)
         };
         let cf = period_cashflows
             .and_then(|c| c.get(k))
@@ -1512,24 +1787,26 @@ pub fn compute_mpor_xva<T: Real>(
             .unwrap_or_else(T::zero)
             * s.unpaid_cashflow_weight;
         for ns in 0..cube.n_netting_sets {
-            let slice_k = cube.time_slice(ns, k);
-            if j == 0 {
-                let slice_0 = cube.time_slice(ns, 0);
-                for p in 0..cube.n_paths {
-                    let v = slice_k[p];
-                    let vl = slice_0[p] * alpha0;
-                    let held = vl - s.csa.collateralized_exposure(vl);
-                    adj.set(ns, k, p, v + cf - held);
-                }
-            } else {
-                let slice_jm1 = cube.time_slice(ns, j - 1);
-                let slice_j = cube.time_slice(ns, j);
-                for p in 0..cube.n_paths {
-                    let v = slice_k[p];
-                    let vl = slice_jm1[p] * (1.0 - alpha) + slice_j[p] * alpha;
-                    let held = vl - s.csa.collateralized_exposure(vl);
-                    adj.set(ns, k, p, v + cf - held);
-                }
+            let right = cube.time_slice(ns, j);
+            let before = left.map(|i| cube.time_slice(ns, i));
+            for (p, &v) in cube.time_slice(ns, k).iter().enumerate() {
+                let lagged = before.map_or_else(T::zero, |slice| slice[p] * (1.0 - alpha))
+                    + right[p] * alpha;
+                let residual = s.csa.collateralized_exposure(lagged);
+                let exposure = if s.mpor_years <= 0.0 {
+                    residual + cf
+                } else if lagged.val() == residual.val() {
+                    v + cf
+                } else {
+                    // Carry the unsecured threshold and unpaid coupon separately
+                    // so neither disappears against the two large marks.
+                    let mut sum = ql_math::sample_moments::OrderedSum::default();
+                    for cash in [v, cf, -lagged, residual] {
+                        sum.add(cash);
+                    }
+                    sum.value()
+                };
+                adj.set(ns, k, p, exposure);
             }
         }
     }
@@ -1706,49 +1983,10 @@ pub struct BrigoVrinsWwmCvaReport<T: Real = f64> {
     pub wwm_epe_profile: Vec<T>,
 }
 
-fn brigo_vrins_cir_survival<T: Real>(y0: T, kappa: T, theta: T, psi: T, t: f64, s2: T, h: T) -> T {
-    if t <= 1e-12 {
-        return T::one();
-    }
-    let e_ht = (h * t).exp();
-    let denom = h + (kappa + h) * (e_ht - T::one()) * 0.5;
-    let b_t = (e_ht - T::one()) / denom;
-    let log_a = (kappa * theta * 2.0 / s2)
-        * (h * ((kappa + h) * (0.5 * t)).exp() / denom)
-            .max_val(T::from_f64(1e-14))
-            .ln();
-    (log_a - b_t * y0 - psi * t).exp()
-}
-
-struct BrigoVrinsThetaArgs<T: Real> {
-    y0: T,
-    kappa: T,
-    theta: T,
-    kappa_theta: T,
-    psi: T,
-    rho_nu_sig: T,
-    s: f64,
-    t: f64,
-    h: T,
-}
-
-fn brigo_vrins_theta_drift<T: Real>(args: BrigoVrinsThetaArgs<T>) -> T {
-    let tau = (args.t - args.s).max(0.0);
-    let e_ht = (args.h * tau).exp();
-    let denom = args.h + (args.kappa + args.h) * (e_ht - T::one()) * 0.5;
-    let b_cir = (e_ht - T::one()) / denom;
-    let h_over_d = args.h / denom;
-    let bt_cir = e_ht * h_over_d * h_over_d;
-    let e_ks = (-args.kappa * args.s).exp();
-    let lam_bar =
-        (args.psi + args.y0 * e_ks + args.theta * (T::one() - e_ks)).max_val(T::from_f64(1e-8));
-    let denom_wwm = (bt_cir * lam_bar - args.psi + bt_cir * args.psi + args.kappa_theta * b_cir)
-        .max_val(T::from_f64(1e-12));
-    args.rho_nu_sig * lam_bar.sqrt() * (bt_cir / denom_wwm - b_cir)
-}
-
-/// Brigo & Vrins (2018) Wrong-Way Measure (`WWM`) CIR++ drift-adjusted analytical CVA
-/// without Monte Carlo (`papers/48_Brigo_Vrins_2018_Disentangling_Wrong_Way_Risk_CVA.pdf`, Eqs. 16-21).
+/// Brigo & Vrins (2018), [§§5.2–5.3 and 6.1](https://arxiv.org/pdf/1611.02877#page=10).
+/// Use the expected CIR state for the drift adjustment and four-point
+/// Gauss–Legendre quadrature. The swap proxy matures half a year after the
+/// last exposure date, with a minimum maturity of one year.
 pub fn compute_brigo_vrins_wwm_cva<T: Real>(
     spec: &BrigoVrinsWwmCvaSpec<T>,
 ) -> BrigoVrinsWwmCvaReport<T> {
@@ -1765,81 +2003,71 @@ pub fn compute_brigo_vrins_wwm_cva<T: Real>(
         0.347_854_845_137_453_8,
     ];
     let n = spec.times.len().min(spec.base_mtm_profile.len());
-    if n == 0 {
-        return BrigoVrinsWwmCvaReport {
-            wwm_cva: T::zero(),
-            independent_cva: T::zero(),
-            wwr_cva_surcharge: T::zero(),
-            survival_probabilities: Vec::new(),
-            wwm_drift_shifts: Vec::new(),
-            wwm_epe_profile: Vec::new(),
-        };
-    }
-    let t_max = (spec.times[n - 1] + 0.5).max(1.0);
+    let t_max = spec.times[..n].last().map_or(1., |&t| (t + 0.5).max(1.));
     let mut wwm_cva = T::zero();
     let mut ind_cva = T::zero();
     let mut surv_probs = Vec::with_capacity(n);
     let mut drift_shifts = Vec::with_capacity(n);
     let mut wwm_epe = Vec::with_capacity(n);
+    let mut prev_hazard = T::zero();
     let mut prev_g = T::one();
-    let s2 = (spec.cir_vol * spec.cir_vol).max_val(T::from_f64(1e-14));
-    let h = (spec.cir_kappa * spec.cir_kappa + s2 * 2.0).sqrt();
     let kappa_theta = spec.cir_kappa * spec.cir_theta;
     let rho_nu_sig = spec.wwr_correlation * spec.exposure_vol_nu * spec.cir_vol;
-
-    for k in 0..n {
-        let tk = spec.times[k].max(1e-4);
-        let g_k = brigo_vrins_cir_survival(
-            spec.y0,
-            spec.cir_kappa,
-            spec.cir_theta,
-            spec.intensity_shift_psi,
-            tk,
-            s2,
-            h,
-        );
-        let mid = 0.5 * tk;
-        let half = 0.5 * tk;
+    let coefficients = |tau| {
+        ql_math::cir_riccati(spec.cir_kappa, spec.cir_vol, T::from_f64(tau)).unwrap_or_else(|_| {
+            let nan = T::from_f64(f64::NAN);
+            ql_math::CirRiccati {
+                b: nan,
+                integral: nan,
+                b_prime: nan,
+            }
+        })
+    };
+    for (&time, &mu) in spec.times.iter().zip(&spec.base_mtm_profile) {
+        let t = time.max(0.);
+        let q = coefficients(t);
+        let hazard = spec.y0 * q.b + kappa_theta * q.integral + spec.intensity_shift_psi * t;
+        let dg = default_mass(prev_g, hazard - prev_hazard).max_val(T::zero());
+        prev_g = (-hazard).exp();
+        prev_hazard = hazard;
         let mut shift = T::zero();
-        for m in 0..4 {
-            let u = mid + half * GL4_X[m];
-            let th_u = brigo_vrins_theta_drift(BrigoVrinsThetaArgs {
-                y0: spec.y0,
-                kappa: spec.cir_kappa,
-                theta: spec.cir_theta,
-                kappa_theta,
-                psi: spec.intensity_shift_psi,
-                rho_nu_sig,
-                s: u,
-                t: tk,
-                h,
-            });
-            if spec.is_brownian_bridge_swap {
-                let bridge_factor = (t_max - tk) / (t_max - u).max(1e-6);
-                shift += th_u * (bridge_factor * half * GL4_W[m]);
-            } else {
-                shift += th_u * (half * GL4_W[m]);
+        if t > 0. && (rho_nu_sig.val() != 0. || rho_nu_sig.has_nonzero_derivative_lanes()) {
+            let half = 0.5 * t;
+            for (x, w) in GL4_X.into_iter().zip(GL4_W) {
+                let u = half + half * x;
+                let q = coefficients(t - u);
+                // Only the latent state diffuses. The deterministic shift enters
+                // the conditional forward intensity, i.e. −∂_t log P(u, t).
+                let ku = -spec.cir_kappa * u;
+                let y = spec.y0 * ku.exp() - spec.cir_theta * ku.exp_m1();
+                let forward = q.b_prime * y + kappa_theta * q.b + spec.intensity_shift_psi;
+                if y.val() == 0. || forward.val() == 0. {
+                    continue;
+                }
+                let drift = rho_nu_sig * y.sqrt() * (q.b_prime / forward - q.b);
+                let pull = if spec.is_brownian_bridge_swap {
+                    (t_max - t) / (t_max - u)
+                } else {
+                    1.
+                };
+                shift += drift * (pull * half * w);
             }
         }
-        let sig_v = if spec.is_brownian_bridge_swap {
-            (spec.exposure_vol_nu * (tk * (1.0 - tk / t_max).max(0.05)).sqrt())
-                .max_val(T::from_f64(1e-8))
+        let variance_time = if spec.is_brownian_bridge_swap {
+            t * ((t_max - t) / t_max)
         } else {
-            (spec.exposure_vol_nu * tk.sqrt()).max_val(T::from_f64(1e-8))
+            t
         };
-        let mu_ind = spec.base_mtm_profile[k];
-        let mu_wwm = mu_ind + shift;
-        let epe_ind = crate::bachelier_pos_mean(mu_ind, sig_v);
-        let epe_w = crate::bachelier_pos_mean(mu_wwm, sig_v);
-        let df = (-spec.discount_rate * tk).exp();
-        let dg = (prev_g - g_k).max_val(T::zero());
-        ind_cva += spec.lgd * df * epe_ind * dg;
-        wwm_cva += spec.lgd * df * epe_w * dg;
+        let width = spec.exposure_vol_nu * variance_time.sqrt();
+        let epe_ind = crate::bachelier_pos_mean(mu, width);
+        let epe_w = crate::bachelier_pos_mean(mu + shift, width);
+        let weight = spec.lgd * (-spec.discount_rate * t).exp() * dg;
+        ind_cva += weight * epe_ind;
+        wwm_cva += weight * epe_w;
 
-        surv_probs.push(g_k);
+        surv_probs.push(prev_g);
         drift_shifts.push(shift);
         wwm_epe.push(epe_w);
-        prev_g = g_k;
     }
 
     BrigoVrinsWwmCvaReport {
@@ -1887,21 +2115,19 @@ pub struct AsymmetricRateXvaBandReport<T: Real = f64> {
     pub no_arbitrage_satisfied: bool,
 }
 
-fn smooth_pos<T: Real>(x: T) -> T {
-    let eps = T::from_f64(1e-6);
-    (x + (x * x + eps * eps).sqrt()) * 0.5
-}
-
-/// Bichuch, Capponi & Sturm (2018) Arbitrage-Free Bilateral XVA Band $[V^-, V^+]$ & Risky-Bond
-/// Replication (`papers/56_Bichuch_Capponi_Sturm_2018_Arbitrage_Free_XVA_Funding.pdf`, Theorems 4.7, 4.10 & Prop. 5.3).
+/// Frozen-mark exponential-Euler proxy for [Bichuch, Capponi & Sturm,
+/// Thm. 4.10 and Prop. 5.3](https://arxiv.org/pdf/1608.02690#page=23).
+/// The stock adjustment differentiates Eq. 42 against the signed clean
+/// delta. On negative claims this gives a minus sign where Eq. 43 prints a
+/// plus. At a zero mark the two limiting slopes have equal weight.
 pub fn compute_bichuch_capponi_sturm_xva_band<T: Real>(
     s: &AsymmetricRateXvaBandSpec<T>,
 ) -> AsymmetricRateXvaBandReport<T> {
-    let t_mat = s.maturity.max(1e-4);
+    use crate::csa_and_wwr::annuity;
+    let t_mat = s.maturity.max(0.);
     let n_steps = s.num_steps.max(4);
-    let dt = t_mat / n_steps as f64;
+    let dt = T::from_f64(t_mat / n_steps as f64);
     let v_hat = s.clean_claim_value;
-    let z_hat = s.clean_delta_notional * s.asset_vol;
     let alpha = s.collateral_alpha.max_val(T::zero()).min_val(T::one());
     let one_m_alpha = T::one() - alpha;
 
@@ -1914,69 +2140,68 @@ pub fn compute_bichuch_capponi_sturm_xva_band<T: Real>(
     let mu_i = s.own_bond_yield_mu_i;
     let mu_c = s.cpty_bond_yield_mu_c;
 
-    let no_arbitrage_satisfied = rr_plus.val() <= rr_minus.val() + 1e-12
-        && rf_plus.val() <= rf_minus.val() + 1e-12
-        && rr_plus.val() <= rf_plus.val() + 1e-12
-        && rf_plus.val() <= rr_minus.val() + 1e-12
-        && rf_minus.val() <= mu_i.val().min(mu_c.val()) + 1e-12;
+    // Equations 34 and 35. A positive default intensity is a strict condition.
+    let yield_min = mu_i.val().min(mu_c.val());
+    let rates_valid = rr_plus.val() <= rf_plus.val()
+        && rf_plus.val() <= rr_minus.val()
+        && rf_plus.val() <= rf_minus.val()
+        && rf_plus.val().max(s.dividend_discount_rate.val()) < yield_min
+        && rc_plus.val().max(rc_minus.val()) <= rf_minus.val()
+        && rf_minus.val() <= yield_min;
 
-    // Proposition 5.3 Symmetric-Rate Closed-Form Benchmark & Replicating Portfolio
-    let rf_mid = (rf_plus + rf_minus) * 0.5;
-    let rr_mid = (rr_plus + rr_minus) * 0.5;
-    let rc_mid = (rc_plus + rc_minus) * 0.5;
-    let eta = mu_i + mu_c - rf_mid;
-    let rate_diff = (eta - rr_mid).max_val(T::from_f64(1e-8));
-    let a_factor = (T::one() - (-rate_diff * t_mat).exp()) / rate_diff;
-    let uncoll_pos = smooth_pos(one_m_alpha * v_hat);
-    let uncoll_neg = smooth_pos(-one_m_alpha * v_hat);
-    let sym_flow = ((rr_mid - rf_mid) + alpha * (rf_mid - rc_mid)) * v_hat
-        + (mu_c - rf_mid) * s.cpty_lgd * uncoll_neg
-        - (mu_i - rf_mid) * s.own_lgd * uncoll_pos;
+    let rf_mid = rf_plus * 0.5 + rf_minus * 0.5;
+    let rr_mid = rr_plus * 0.5 + rr_minus * 0.5;
+    let rc_mid = rc_plus * 0.5 + rc_minus * 0.5;
+    let rate_diff = (mu_i - rf_mid) + (mu_c - rr_mid);
+    let a_factor = annuity(rate_diff, T::from_f64(t_mat));
+    let unsecured = one_m_alpha * v_hat;
+    let (own, cpty) = if v_hat.val() > 0. {
+        (1., 0.)
+    } else if v_hat.val() < 0. {
+        (0., 1.)
+    } else {
+        (0.5, 0.5)
+    };
+    let own_loss = s.own_lgd * own;
+    let cpty_loss = s.cpty_lgd * cpty;
+    let slope = rr_mid - rf_mid + alpha * (rf_mid - rc_mid)
+        - one_m_alpha * ((mu_c - rf_mid) * cpty_loss + (mu_i - rf_mid) * own_loss);
+    let sym_flow = slope * v_hat;
     let sym_xva = a_factor * sym_flow;
+    let xi_stock = a_factor * slope * s.clean_delta_notional;
+    let xi_own_bond = (sym_xva + own_loss * unsecured) / (-mu_i * t_mat).exp();
+    let xi_cpty_bond = (sym_xva + cpty_loss * unsecured) / (-mu_c * t_mat).exp();
 
-    let ind_pos = smooth_pos(v_hat) / (v_hat.abs() + T::from_f64(1e-6));
-    let ind_neg = smooth_pos(-v_hat) / (v_hat.abs() + T::from_f64(1e-6));
-    let xi_stock = a_factor
-        * ((rr_mid - rf_mid)
-            + alpha * (rf_mid - rc_mid)
-            + (mu_c - rf_mid) * s.cpty_lgd * one_m_alpha * ind_neg
-            - (mu_i - rf_mid) * s.own_lgd * one_m_alpha * ind_pos)
-        * s.clean_delta_notional;
-    let xi_own_bond = (sym_xva + s.own_lgd * uncoll_pos) / (-mu_i * t_mat).exp();
-    let xi_cpty_bond = (sym_xva - s.cpty_lgd * uncoll_neg) / (-mu_c * t_mat).exp();
-
-    // Theorem 4.7 Reduced BSDE Drivers f^+(u) & f^-(u) integrated via exact exponential-Euler Picard recursion
-    let rf_spread_half = (rf_minus - rf_plus).max_val(T::zero()) * 0.5;
-    let rr_spread_half = (rr_minus - rr_plus).max_val(T::zero()) * 0.5;
-    let rc_spread_half = (rc_minus - rc_plus).max_val(T::zero()) * 0.5;
-    let theta_net = s.cpty_lgd * uncoll_neg - s.own_lgd * uncoll_pos;
-    let abs_delta = (z_hat / s.asset_vol.max_val(T::from_f64(1e-6))).abs();
-    let abs_coll = (alpha * v_hat).abs();
-    let base_asym = rr_spread_half * abs_delta + rc_spread_half * abs_coll;
-    let theta_plus_uncoll = theta_net + one_m_alpha * v_hat;
-    let step_decay = (-rate_diff * dt).exp();
-    let step_int = (T::one() - step_decay) / rate_diff;
-
+    let rf_gap = (rf_minus - rf_plus).max_val(T::zero()) * 0.5;
+    let rr_gap = (rr_minus - rr_plus).max_val(T::zero()) * 0.5;
+    let rc_gap = (rc_minus - rc_plus).max_val(T::zero()) * 0.5;
+    // The hedge is already a delta notional, including at zero asset vol.
+    let base_asym = rr_gap * s.clean_delta_notional.abs() + rc_gap * (alpha * v_hat).abs();
+    let theta = (T::one() - own_loss - cpty_loss) * unsecured;
+    let decay = (-rate_diff * dt).exp();
+    let step = annuity(rate_diff, dt);
+    let advance = |u: T, side: f64| {
+        let base = u * decay + (sym_flow + base_asym * side) * step;
+        let q = rf_gap * step * side;
+        // Solve x = base + q |theta − x|. Under contraction the sign of
+        // theta − base selects the branch, including its implicit risk.
+        if q.val().abs() < 1. {
+            let gap = theta - base;
+            let slope = if gap.val() >= 0. { q } else { -q };
+            base + gap * (slope / (T::one() + slope))
+        } else {
+            // Preserve the bounded legacy trial on a noncontractive step.
+            (0..6).fold(u, |trial, _| base + q * (theta - trial).abs())
+        }
+    };
     let mut u_plus = T::zero();
     let mut u_minus = T::zero();
     for _ in 0..n_steps {
-        let mut next_p = u_plus;
-        let mut next_m = u_minus;
-        for _ in 0..6 {
-            let gamma_p = theta_plus_uncoll - next_p;
-            let abs_gamma_p = smooth_pos(gamma_p) + smooth_pos(-gamma_p);
-            let asym_p = rf_spread_half * abs_gamma_p + base_asym;
-            next_p = u_plus * step_decay + (sym_flow + asym_p) * step_int;
-
-            let gamma_m = theta_plus_uncoll - next_m;
-            let abs_gamma_m = smooth_pos(gamma_m) + smooth_pos(-gamma_m);
-            let asym_m = rf_spread_half * abs_gamma_m + base_asym;
-            next_m = u_minus * step_decay + (sym_flow - asym_m) * step_int;
-        }
-        u_plus = next_p;
-        u_minus = next_m;
+        u_plus = advance(u_plus, 1.);
+        u_minus = advance(u_minus, -1.);
     }
 
+    let no_arbitrage_satisfied = rates_valid && u_minus.val() <= u_plus.val();
     let seller_super = u_plus.max_val(u_minus);
     let buyer_sub = u_minus.min_val(u_plus);
     let width = (seller_super - buyer_sub).max_val(T::zero());
@@ -2030,27 +2255,21 @@ pub fn compute_crepey_bielecki_marshall_olkin_bilateral_xva<T: Real>(
     let lb = s.lambda_institution_idio.max_val(T::zero());
     let lc = s.lambda_counterparty_idio.max_val(T::zero());
     let l12 = s.lambda_common_shock_12.max_val(T::zero());
-    let lt = (lb + lc + l12).max_val(T::from_f64(1e-12));
-    let li = (lb + l12 + lc + l12).max_val(T::from_f64(1e-12));
-    let lc_over_lt = lc / lt;
-    let l12_over_lt = l12 / lt;
-    let lb12_over_lt = (lb + l12) / lt;
-    let lc12_over_li = (lc + l12) / li;
-    let cva_idio_multiplier = (T::one() - s.recovery_counterparty) * lc_over_lt;
+    let lt = lb + lc + l12;
+    let li = lt + l12;
+    let cva_idio_multiplier = (T::one() - s.recovery_counterparty) * lc;
     let cva_common_multiplier = (T::one() - s.recovery_counterparty_simultaneous)
-        * l12_over_lt
+        * l12
         * (T::one() + s.gap_exposure_multiplier);
-    let dva_multiplier = (T::one() - s.recovery_institution) * lb12_over_lt;
-    let independent_cva_multiplier = (T::one() - s.recovery_counterparty) * lc12_over_li;
-    let tau = l12 / lt;
+    let dva_multiplier = (T::one() - s.recovery_institution) * (lb + l12);
+    let independent_cva_multiplier = (T::one() - s.recovery_counterparty) * (lc + l12);
+    let tau = if lt.val() == 0. { T::zero() } else { l12 / lt };
     let mut ci = T::zero();
     let mut cc = T::zero();
     let mut dva = T::zero();
     let mut fva = T::zero();
     let mut indep = T::zero();
     let mut prev = T::zero();
-    let mut sp = T::one();
-    let mut spi = T::one();
     let n = s
         .times
         .len()
@@ -2060,7 +2279,9 @@ pub fn compute_crepey_bielecki_marshall_olkin_bilateral_xva<T: Real>(
         let t = s.times[k];
         let dt = (t - prev).max_val(T::zero());
         let sk = (-lt * t).exp();
-        let dp = sp - sk;
+        // Integrate competing default densities without dividing by the total intensity.
+        let mass = |rate: T| (-rate * prev).exp() * crate::csa_and_wwr::annuity(rate, dt);
+        let dp = mass(lt);
         let d = (-s.risk_free_rate * t).exp();
         let e = s.expected_positive_exposure[k];
         let en = s.expected_negative_exposure[k];
@@ -2069,10 +2290,7 @@ pub fn compute_crepey_bielecki_marshall_olkin_bilateral_xva<T: Real>(
         cc += cva_common_multiplier * d_dp_e;
         dva += dva_multiplier * d * dp * en;
         fva += d * sk * dt * (s.funding_borrowing_spread * e - s.funding_lending_spread * en);
-        let si = (-li * t).exp();
-        indep += independent_cva_multiplier * d * (spi - si) * e;
-        sp = sk;
-        spi = si;
+        indep += independent_cva_multiplier * d * mass(li) * e;
         prev = t;
     }
     let ctot = ci + cc;
@@ -2081,7 +2299,7 @@ pub fn compute_crepey_bielecki_marshall_olkin_bilateral_xva<T: Real>(
     CrepeyBieleckiMarshallOlkinBilateralXvaReport {
         total_first_to_default_intensity: lt,
         kendall_tau_default_correlation: tau,
-        simultaneous_default_prob_to_maturity: (l12 / lt) * (T::one() - (-lt * maturity).exp()),
+        simultaneous_default_prob_to_maturity: l12 * crate::csa_and_wwr::annuity(lt, maturity),
         cva_idiosyncratic: ci,
         cva_common_shock_contagion: cc,
         bilateral_cva_total: ctot,
@@ -2144,7 +2362,7 @@ pub fn try_compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
         {
             return Err(E::InvalidParameter("CTD domain".into()));
         }
-        let report = compute_brigo_pallavicini_ctd_collateral_and_closeout_xva(s);
+        let report = ctd_closeout(s)?;
         let outputs = [
             report.single_ccy1_discount_factor,
             report.intrinsic_max_csa_discount_factor,

@@ -1,7 +1,110 @@
-use ql_ad::Real;
-use ql_math::{bivariate_normal_cdf, norm_cdf, norm_pdf};
+use crate::{
+    AnalyticHolderExtensibleOptionEngine, BarrierOptionSpec, BarrierType, DecisionVanilla,
+    EquityDecisionError, HolderExtensibleOptionSpec, MonitoringFrequency, OptionType,
+    QdAmericanSpec, QdFpEquation, QdFpScheme, price_barrier_option, price_qd_fp_american,
+};
+use ql_ad::{Real, TapeScope};
 use ql_vol::black_scholes_price;
 
+/// Value and moments of the automatic extension on strictly OTM paths.
+struct WriterExtension<T> {
+    probability: T,
+    prepaid_share: T,
+    value: T,
+}
+
+// For close expiries the two bivariate moments of a crossing can agree
+// to working precision. Integrate the conditional Black vega instead,
+// from zero residual deviation to the actual one.
+fn short_extension<T: Real>(v: DecisionVanilla<T>, s: T, z: T, gap: T) -> T {
+    let sign = if v.is_call { 1. } else { -1. };
+    let m = crate::equity_decision_law::log_ratio(v.forward, v.strike);
+    let rule = ql_math::quadrature::gauss_legendre(24);
+    let mut value = T::zero();
+    for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+        let x = 0.5 * (1. + node);
+        // At zero residual variance only the overlap of the two strike
+        // regions can pay. Its normal width is |gap| / s.
+        if sign * gap.val() > 0. {
+            let shock = z - gap * (1. - x) / s;
+            value += v.strike * (gap * x).exp_m1() * shock.norm_pdf() * (gap / s) * (0.5 * weight);
+        }
+        let y = v.stddev * (x * x);
+        let total = s * (T::one() + (y / s) * (y / s)).sqrt();
+        let d1 = m / total + total * 0.5;
+        // Conditional mass of the first shock at the second exercise boundary.
+        let cut = ((s / total) * (gap / y) + (z - s * 0.5) * (y / total)) * sign;
+        value += v.forward * d1.norm_pdf() * cut.norm_cdf() * (y / total) * v.stddev * (x * weight);
+    }
+    value * v.discount
+}
+
+fn writer_extension<T: Real>(
+    s: &HolderExtensibleOptionSpec<T>,
+) -> Result<WriterExtension<T>, EquityDecisionError> {
+    let (t1, t2) = (s.first_expiry, s.second_expiry);
+    let tau = t2 - t1;
+    let carry = s.rate - s.div_yield;
+    let f1 = s.spot * (carry * t1).exp();
+    let prepaid = s.spot * (-s.div_yield * t1).exp();
+    let k1 = s.first_strike;
+    if t1.val() == 0. || s.vol.val() == 0. {
+        let extend = if s.is_call {
+            f1.val() < k1.val()
+        } else {
+            f1.val() > k1.val()
+        };
+        return Ok(WriterExtension {
+            probability: T::from_f64(f64::from(extend)),
+            prepaid_share: if extend { prepaid } else { T::zero() },
+            value: if extend {
+                black_scholes_price(
+                    s.spot,
+                    s.second_strike,
+                    s.vol,
+                    t2,
+                    s.rate,
+                    s.div_yield,
+                    s.is_call,
+                )
+            } else {
+                T::zero()
+            },
+        });
+    }
+    let sd = s.vol * t1.sqrt();
+    let z = crate::equity_decision_law::log_ratio(k1, f1) / sd + sd * 0.5;
+    let direction = if s.is_call { 1. } else { -1. };
+    let extended = DecisionVanilla {
+        is_call: s.is_call,
+        forward: s.spot * (carry * t2).exp(),
+        strike: s.second_strike,
+        discount: (-s.rate * t2).exp(),
+        stddev: if tau.val() == 0. {
+            T::zero()
+        } else {
+            s.vol * tau.sqrt()
+        },
+    };
+    let value = if extended.stddev.val() > 0. && extended.stddev.val() < 1e-4 * sd.val() {
+        let gap = crate::equity_decision_law::log_ratio(k1, s.second_strike) + carry * tau;
+        if gap.val().abs() <= extended.stddev.val() {
+            short_extension(extended, sd, z, gap)
+        } else {
+            extended.restricted_payoff(sd, z, s.is_call, T::zero(), true)?
+        }
+    } else {
+        extended.restricted_payoff(sd, z, s.is_call, T::zero(), true)?
+    };
+    Ok(WriterExtension {
+        probability: (z * direction).norm_cdf(),
+        prepaid_share: prepaid * ((z - sd) * direction).norm_cdf(),
+        value,
+    })
+}
+
+/// Longstaff's writer extends only when the first option is strictly out
+/// of the money. Equality at a deterministic first expiry pays zero.
 pub struct WriterExtensibleOptionEngine;
 impl WriterExtensibleOptionEngine {
     #[allow(clippy::too_many_arguments)]
@@ -16,22 +119,26 @@ impl WriterExtensibleOptionEngine {
         t2: T,
         is_call: bool,
     ) -> T {
-        let st1 = vol * t1.sqrt();
-        let st2 = vol * t2.sqrt();
-        let d11 = ((spot / k1).ln() + (rate - div + vol * vol * 0.5) * t1) / st1;
-        let d21 = d11 - st1;
-        let d12 = ((spot / k2).ln() + (rate - div + vol * vol * 0.5) * t2) / st2;
-        let d22 = d12 - st2;
-        let rho = -(t1 / t2).sqrt();
-        if is_call {
-            black_scholes_price(spot, k1, vol, t1, rate, div, true)
-                + spot * (-div * t2).exp() * bivariate_normal_cdf(-d11, d12, rho)
-                - k2 * (-rate * t2).exp() * bivariate_normal_cdf(-d21, d22, rho)
-        } else {
-            black_scholes_price(spot, k1, vol, t1, rate, div, false)
-                + k2 * (-rate * t2).exp() * bivariate_normal_cdf(d21, -d22, rho)
-                - spot * (-div * t2).exp() * bivariate_normal_cdf(d11, -d12, rho)
-        }
+        TapeScope::rollback_on_err(|| {
+            let e = writer_extension(&HolderExtensibleOptionSpec {
+                spot,
+                first_strike: k1,
+                second_strike: k2,
+                extension_fee: T::zero(),
+                first_expiry: t1,
+                second_expiry: t2,
+                rate,
+                div_yield: div,
+                vol,
+                is_call,
+            })?;
+            let value = black_scholes_price(spot, k1, vol, t1, rate, div, is_call) + e.value;
+            value
+                .all_lanes_finite()
+                .then_some(value)
+                .ok_or(EquityDecisionError::Numerical)
+        })
+        .unwrap_or_else(|_| T::from_f64(f64::NAN))
     }
 }
 
@@ -62,16 +169,18 @@ pub struct HaugEsoVestingBarrierDilutionReport<T: Real = f64> {
     pub shareholder_dilution_discount_factor: T,
 }
 
+/// Effective-life approximation. The contractual Black reference and
+/// vesting survival use the specified contract and vesting periods.
 pub fn evaluate_haug_eso_vesting_barrier_dilution<T: Real>(
     spec: &HaugEsoVestingBarrierDilutionSpec<T>,
 ) -> HaugEsoVestingBarrierDilutionReport<T> {
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1e-4));
-    let k = spec.strike_price_k.max_val(T::from_f64(1e-4));
+    let s0 = spec.spot_price_s0;
+    let k = spec.strike_price_k;
     let r = spec.risk_free_rate_r;
     let q = spec.dividend_yield_q;
-    let v = spec.volatility_sigma.max_val(T::from_f64(1e-4));
-    let t = spec.contractual_maturity_t.max_val(T::from_f64(0.5));
-    let tv = spec.vesting_period_tv.max_val(T::from_f64(0.1)).min_val(t);
+    let v = spec.volatility_sigma;
+    let t = spec.contractual_maturity_t.max_val(T::zero());
+    let tv = spec.vesting_period_tv.max_val(T::zero()).min_val(t);
     let lam_f = spec.forfeiture_hazard_lambda_f.max_val(T::zero());
     let m_mult = spec
         .suboptimal_exercise_multiple_m
@@ -86,17 +195,8 @@ pub fn evaluate_haug_eso_vesting_barrier_dilution<T: Real>(
         .max_val(T::from_f64(0.05));
     let t_eff = tv + (t - tv) / (T::one() + T::from_f64(0.5) * log_m * barrier_speed);
 
-    // Plain Black-Scholes at contractual maturity T vs. ESO at effective life T_eff:
-    let std_t = v * t.sqrt();
-    let d1_t = ((s0 / k).ln() + (r - q + T::from_f64(0.5) * v * v) * t) / std_t;
-    let d2_t = d1_t - std_t;
-    let bs_full = s0 * (-q * t).exp() * norm_cdf(d1_t) - k * (-r * t).exp() * norm_cdf(d2_t);
-
-    let std_e = v * t_eff.sqrt();
-    let d1_e = ((s0 / k).ln() + (r - q + T::from_f64(0.5) * v * v) * t_eff) / std_e;
-    let d2_e = d1_e - std_e;
-    let bs_eff = s0 * (-q * t_eff).exp() * norm_cdf(d1_e) - k * (-r * t_eff).exp() * norm_cdf(d2_e);
-
+    let bs_full = black_scholes_price(s0, k, v, t, r, q, true);
+    let bs_eff = black_scholes_price(s0, k, v, t_eff, r, q, true);
     let eso_undiluted = surv_prob * bs_eff;
     let dil_factor = T::one() / (T::one() + spec.grant_to_shares_ratio_gamma.max_val(T::zero()));
     let eso_diluted = eso_undiluted * dil_factor;
@@ -113,12 +213,6 @@ pub fn evaluate_haug_eso_vesting_barrier_dilution<T: Real>(
 
 // Haug (2007, Ch. 4.9) & Longstaff (1990) Writer-Extendible & Holder-Extendible Option
 // Bivariate Normal Valuation Engine.
-
-#[inline]
-fn evaluate_longstaff_extendible_option_smax<T: Real>(a: T, b: T, eps: T) -> T {
-    let d = a - b;
-    T::from_f64(0.5) * (a + b + (d * d + eps * eps).sqrt())
-}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LongstaffExtendibleOptionSpec<T: Real = f64> {
@@ -143,103 +237,69 @@ pub struct LongstaffExtendibleOptionReport<T: Real = f64> {
     pub holder_over_writer_optionality_spread: T,
 }
 
-fn evaluate_longstaff_extendible_option_bvn_cdf_gl8<T: Real>(a: T, b: T, rho: T) -> T {
-    let r = rho.max_val(T::from_f64(-0.995)).min_val(T::from_f64(0.995));
-    ql_math::bivariate_normal_cdf(a, b, r)
-}
-
+/// The writer extends only when the first call is strictly out of the money.
+/// The holder chooses among exercise, lapse, and continuation net of the fee.
 pub fn evaluate_longstaff_extendible_option<T: Real>(
     spec: &LongstaffExtendibleOptionSpec<T>,
 ) -> LongstaffExtendibleOptionReport<T> {
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1e-4));
-    let k1 = spec.initial_strike_k1.max_val(T::from_f64(1e-4));
-    let k2 = spec.extended_strike_k2.max_val(T::from_f64(1e-4));
-    let t1 = spec.initial_maturity_t1.max_val(T::from_f64(0.05));
-    let t2 = spec.extended_maturity_t2.max_val(t1 + T::from_f64(0.10));
-    let fee_a = spec.holder_extension_fee_a.max_val(T::zero());
-    let r = spec.risk_free_rate_r;
-    let q = spec.dividend_yield_q;
-    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-4));
-
-    let sqrt_t1 = t1.sqrt();
-    let sqrt_t2 = t2.sqrt();
-    let rho = (t1 / t2).sqrt();
-
-    let z1 = ((s0 / k2).ln() + (r - q + T::from_f64(0.5) * sig * sig) * t2) / (sig * sqrt_t2);
-    let z2 = ((s0 / k1).ln() + (r - q + T::from_f64(0.5) * sig * sig) * t1) / (sig * sqrt_t1);
-
-    // Base vanilla call C(S0, K1, t1):
-    let base_call =
-        s0 * (-q * t1).exp() * norm_cdf(z2) - k1 * (-r * t1).exp() * norm_cdf(z2 - sig * sqrt_t1);
-
-    // Longstaff (1990) / Haug (2007, Sec. 4.9.1) Writer-Extendible Call:
-    // Extends to (K2, t2) automatically if S(t1) < K1 (out of the money at t1)
-    let p_ext_writer = norm_cdf(-(z2 - sig * sqrt_t1));
-    let writer_addon =
-        s0 * (-q * t2).exp() * evaluate_longstaff_extendible_option_bvn_cdf_gl8(z1, -z2, -rho)
-            - k2 * (-r * t2).exp()
-                * evaluate_longstaff_extendible_option_bvn_cdf_gl8(
-                    z1 - sig * sqrt_t2,
-                    -(z2 - sig * sqrt_t1),
-                    -rho,
-                );
-    let writer_ext_call = base_call + writer_addon;
-
-    // Longstaff (1990) / Haug (2007, Sec. 4.9.2) Holder-Extendible Call:
-    // At t1, holder chooses max(S(t1) - K1, C_BS(S(t1), K2, t2 - t1) - A, 0)
-    // Evaluated via 8-point Gauss-Legendre quadrature over standard normal z in [-4.5, 4.5]:
-    let gl_nodes = [
-        -0.960_289_856_497_536_3,
-        -0.796_666_477_413_626_7,
-        -0.525_532_409_916_329,
-        -0.183_434_642_495_649_8,
-        0.183_434_642_495_649_8,
-        0.525_532_409_916_329,
-        0.796_666_477_413_626_7,
-        0.960_289_856_497_536_3,
-    ];
-    let gl_weights = [
-        0.101_228_536_290_376_3,
-        0.222_381_034_453_374_5,
-        0.313_706_645_877_887_3,
-        0.362_683_783_378_362,
-        0.362_683_783_378_362,
-        0.313_706_645_877_887_3,
-        0.222_381_034_453_374_5,
-        0.101_228_536_290_376_3,
-    ];
-    let dt = t2 - t1;
-    let sqrt_dt = dt.sqrt();
-    let drift_dt = (r - q + T::from_f64(0.5) * sig * sig) * dt;
-    let std_dt = sig * sqrt_dt;
-    let df_q_dt = (-q * dt).exp();
-    let df_r_dt = (-r * dt).exp();
-    let half_span = T::from_f64(4.5);
-    let eps = T::from_f64(1e-4);
-    let drift_t1 = (r - q - T::from_f64(0.5) * sig * sig) * t1;
-    let mut holder_expectation = T::zero();
-    for (&node, &weight) in gl_nodes.iter().zip(gl_weights.iter()) {
-        let z = half_span * T::from_f64(node);
-        let s_t1 = s0 * (drift_t1 + sig * sqrt_t1 * z).exp();
-        let d1_rem = ((s_t1 / k2).ln() + drift_dt) / std_dt;
-        let d2_rem = d1_rem - std_dt;
-        let c_rem = s_t1 * df_q_dt * norm_cdf(d1_rem) - k2 * df_r_dt * norm_cdf(d2_rem);
-        let imm_ex = s_t1 - k1;
-        let ext_val = c_rem - fee_a;
-        let best_active = evaluate_longstaff_extendible_option_smax(imm_ex, ext_val, eps);
-        let payoff_t1 = evaluate_longstaff_extendible_option_smax(best_active, T::zero(), eps);
-        holder_expectation += T::from_f64(weight) * half_span * norm_pdf(z) * payoff_t1;
-    }
-    let holder_ext_call = (-r * t1).exp() * holder_expectation;
-    let holder_over_writer = holder_ext_call - writer_ext_call;
-
+    let LongstaffExtendibleOptionSpec {
+        spot_price_s0: spot,
+        initial_strike_k1: k1,
+        extended_strike_k2: k2,
+        initial_maturity_t1: t1,
+        extended_maturity_t2: t2,
+        holder_extension_fee_a: fee,
+        risk_free_rate_r: rate,
+        dividend_yield_q: div,
+        volatility_sigma: vol,
+    } = *spec;
+    let [base, probability, addon, writer, holder, spread] = TapeScope::rollback_on_err(|| {
+        let s = HolderExtensibleOptionSpec {
+            spot,
+            first_strike: k1,
+            second_strike: k2,
+            extension_fee: fee,
+            first_expiry: t1,
+            second_expiry: t2,
+            rate,
+            div_yield: div,
+            vol,
+            is_call: true,
+        };
+        let extension = writer_extension(&s)?;
+        let base = black_scholes_price(spot, k1, vol, t1, rate, div, true);
+        let writer = base + extension.value;
+        let holder = if t1.val() == 0. || vol.val() == 0. {
+            let extended = black_scholes_price(spot, k2, vol, t2, rate, div, true);
+            base.max_val(extended - fee * (-rate * t1).exp())
+        } else if t1.val() == t2.val() {
+            black_scholes_price(spot, k1.min_val(k2 + fee), vol, t1, rate, div, true)
+        } else {
+            AnalyticHolderExtensibleOptionEngine::price_details(&s)
+                .map_err(|_| EquityDecisionError::Numerical)?
+                .npv
+        };
+        let out = [
+            base,
+            extension.probability,
+            extension.value,
+            writer,
+            holder,
+            holder - writer,
+        ];
+        out.iter()
+            .all(Real::all_lanes_finite)
+            .then_some(out)
+            .ok_or(EquityDecisionError::Numerical)
+    })
+    .unwrap_or_else(|_| [T::from_f64(f64::NAN); 6]);
     LongstaffExtendibleOptionReport {
-        base_vanilla_call_t1: base_call,
-        writer_extension_probability: p_ext_writer,
-        writer_extension_value_addon: writer_addon,
-        writer_extendible_call_value: writer_ext_call,
-        holder_extendible_call_value: holder_ext_call,
-        holder_over_writer_optionality_spread: holder_over_writer,
+        base_vanilla_call_t1: base,
+        writer_extension_probability: probability,
+        writer_extension_value_addon: addon,
+        writer_extendible_call_value: writer,
+        holder_extendible_call_value: holder,
+        holder_over_writer_optionality_spread: spread,
     }
 }
 
@@ -276,14 +336,6 @@ pub struct CheukVorstShoutResetAnalytics<T: Real> {
     pub strike_reset_call_value: T,
 }
 
-#[inline]
-fn cheuk_vorst_shout_reset_mod_bs_call<T: Real>(s: T, k: T, r: T, q: T, sig: T, tau: T) -> T {
-    let std_dev = sig * tau.sqrt();
-    let d1 = ((s / k).ln() + (r - q + T::from_f64(0.5) * sig * sig) * tau) / std_dev;
-    let d2 = d1 - std_dev;
-    s * (-q * tau).exp() * norm_cdf(d1) - k * (-r * tau).exp() * norm_cdf(d2)
-}
-
 /// Evaluates a strike-reset call option (Cheuk & Vorst 1997; Haug 2007 §4.14) where at intermediate
 /// date $t_1 \in (0, T)$, if $S_{t_1} < K_0$, the strike resets downward to $S_{t_1}$ (giving
 /// continuation value $S_{t_1} c_{\text{ATM}}(T - t_1)$ by Merton homogeneity), while if $S_{t_1} \ge K_0$
@@ -299,56 +351,33 @@ pub fn evaluate_cheuk_vorst_haug_strike_reset_shout_call_option<T: Real>(
     let r = spec.risk_free_rate_r;
     let q = spec.dividend_yield_q;
     let sig = spec.volatility_sigma;
-    let half = T::from_f64(0.5);
-
-    let vanilla = cheuk_vorst_shout_reset_mod_bs_call(s0, k0, r, q, sig, t);
-
-    // Unit-spot ATM call factor at t1 over remaining maturity tau2 = T - t1
-    let c_atm_unit = cheuk_vorst_shout_reset_mod_bs_call(T::one(), T::one(), r, q, sig, tau2);
-
-    // Under Q at t1, ln(S_{t1}) ~ N(m1, v1^2) with m1 = ln(S0) + (r - q - 0.5*sig^2)*t1, v1 = sig*sqrt(t1)
-    // Reset occurs when S_{t1} < K0, i.e., z < z_k where z_k = (ln(K0/S0) - (r - q - 0.5*sig^2)*t1) / v1.
-    // In the reset region S_{t1} < K0, the holder receives C_BS(S_{t1}, S_{t1}, tau2) - C_BS(S_{t1}, K0, tau2).
-    // We integrate over z in (-4, z_k) via 4-point Gauss-Legendre quadrature.
-    let v1 = sig * t1.sqrt();
-    let m1 = s0.ln() + (r - q - half * sig * sig) * t1;
-    let z_k = (k0.ln() - m1) / v1;
-    let z_low = z_k - T::from_f64(4.0);
-    let std_tau2 = sig * tau2.sqrt();
-    let drift_tau2 = (r - q + half * sig * sig) * tau2;
-    let df_q_tau2 = (-q * tau2).exp();
-    let df_r_tau2 = (-r * tau2).exp();
-
-    let gl_nodes = [
-        0.069_431_844_202_973_71,
-        0.330_009_478_207_571_87,
-        0.669_990_521_792_428_1,
-        0.930_568_155_797_026_2,
-    ];
-    let gl_weights = [
-        0.173_927_422_568_726_92,
-        0.326_072_577_431_273_1,
-        0.326_072_577_431_273_1,
-        0.173_927_422_568_726_92,
-    ];
-
-    let span = z_k - z_low;
-    let inv_sqrt_2pi = T::from_f64(0.398_942_280_401_432_7);
-    let mut reset_gain_int = T::zero();
-    for idx in 0..4 {
-        let u = T::from_f64(gl_nodes[idx]);
-        let w = T::from_f64(gl_weights[idx]);
-        let z = z_low + u * span;
-        let pdf_z = inv_sqrt_2pi * (-half * z * z).exp();
-        let s_t1 = (m1 + v1 * z).exp();
-        let c_reset = s_t1 * c_atm_unit;
-        let d1_orig = ((s_t1 / k0).ln() + drift_tau2) / std_tau2;
-        let d2_orig = d1_orig - std_tau2;
-        let c_orig = s_t1 * df_q_tau2 * norm_cdf(d1_orig) - k0 * df_r_tau2 * norm_cdf(d2_orig);
-        reset_gain_int += w * pdf_z * (c_reset - c_orig);
-    }
-
-    let reset_premium = (-r * t1).exp() * span * reset_gain_int;
+    let vanilla = black_scholes_price(s0, k0, sig, t, r, q, true);
+    let c_atm_unit = black_scholes_price(T::one(), T::one(), sig, tau2, r, q, true);
+    // Replace the old call on the reset region with an ATM call on the
+    // prepaid share, using the same joint exercise law as the writer.
+    let reset_premium = if tau2.val() == 0. {
+        T::zero()
+    } else {
+        TapeScope::rollback_on_err(|| {
+            let old = writer_extension(&HolderExtensibleOptionSpec {
+                spot: s0,
+                first_strike: k0,
+                second_strike: k0,
+                extension_fee: T::zero(),
+                first_expiry: t1,
+                second_expiry: t,
+                rate: r,
+                div_yield: q,
+                vol: sig,
+                is_call: true,
+            })?;
+            let gain = old.prepaid_share * c_atm_unit - old.value;
+            gain.all_lanes_finite()
+                .then_some(gain)
+                .ok_or(EquityDecisionError::Numerical)
+        })
+        .unwrap_or_else(|_| T::from_f64(f64::NAN))
+    };
     let total_val = vanilla + reset_premium;
 
     CheukVorstShoutResetAnalytics {
@@ -392,58 +421,133 @@ pub struct BroadieDetempleAmericanCappedCallAnalytics<T: Real> {
     pub american_capped_call_value: T,
 }
 
-/// Evaluates the Broadie & Detemple (1995, Theorem 1, pp. 166–170) American capped call
-/// option by decomposing into:
-/// 1. The immediate exercise rebate $(L_{\text{cap}} - K)$ paid at the first hitting time $\tau_L \le T$ of the cap boundary, and
-/// 2. The down-and-out / up-and-out survival value of $(S_T - K)^+$ on $\{\tau_L > T\}$.
+// Detemple & Kitapbayev (2017), eq. (2.10). Before hitting the cap,
+// exercise below it earns q*S - r*K in the uncapped stopping region.
+fn capped_call_value<T: Real>(
+    option: &BarrierOptionSpec<T>,
+    automatic: T,
+) -> Result<T, crate::QdAmericanError> {
+    use crate::digital_american::exp_power_times_norm_cdf_diff;
+    use crate::equity_decision_law::log_ratio;
+    let (spot, k, cap) = (option.spot, option.strike, option.barrier);
+    let (r, q, vol, expiry) = (option.rate, option.div_yield, option.vol, option.expiry);
+    if spot.val() >= cap.val() || expiry.val() == 0. || q.val() * cap.val() <= r.val() * k.val() {
+        return Ok(automatic);
+    }
+    let vanilla = price_qd_fp_american(
+        &QdAmericanSpec {
+            option_type: OptionType::Call,
+            spot,
+            strike: k,
+            rate: r,
+            div_yield: q,
+            vol,
+            expiry,
+        },
+        QdFpScheme::Accurate,
+        QdFpEquation::Auto,
+    )?;
+    let boundary = |tau| vanilla.boundary.boundary_at_tau(tau);
+    let initial = boundary(expiry);
+    if spot.val() >= initial.val() {
+        return Ok(spot - k);
+    }
+    if vol.val() == 0. || initial.val() <= cap.val() {
+        return Ok(vanilla.price);
+    }
+    // Locate the remaining tenor for which B(tau) < L. The killed density
+    // vanishes at L, so neither the value nor its first derivative picks up
+    // an endpoint term when differentiating this integral twice.
+    let fraction = TapeScope::probe(|| {
+        ql_math::brent_solve(
+            |u| boundary(expiry * u).val() - cap.val(),
+            0.,
+            1.,
+            1e-14,
+            100,
+        )
+    })
+    .map_err(|_| crate::QdAmericanError::NumericalFailure("cap boundary intersection"))?;
+    let span = expiry * fraction;
+    let wall = log_ratio(cap, spot);
+    let variance = vol * vol;
+    let quad = ql_math::quadrature::gauss_legendre(32);
+    let mut premium = T::zero();
+    for (&node, &weight) in quad.nodes().iter().zip(quad.weights()) {
+        // Square-root time to expiry smooths the terminal exercise boundary.
+        let u = (1. + node) * 0.5;
+        let tau = span * (u * u);
+        let t = expiry - tau;
+        let sd = vol * t.sqrt();
+        let lower = log_ratio(boundary(tau), spot);
+        // Killed lognormal mass from the exercise boundary to the cap.
+        let mass = |drift: T| {
+            let hi = (wall - drift * t) / sd;
+            let lo = (lower - drift * t) / sd;
+            let shift = wall * 2. / sd;
+            exp_power_times_norm_cdf_diff(T::zero(), hi, lo)
+                - exp_power_times_norm_cdf_diff(
+                    wall * drift * 2. / variance,
+                    hi - shift,
+                    lo - shift,
+                )
+        };
+        let asset = spot * (-q * t).exp() * mass(r - q + variance * 0.5);
+        let cash = k * (-r * t).exp() * mass(r - q - variance * 0.5);
+        premium += (q * asset - r * cash) * (weight * u);
+    }
+    let price = automatic + span * premium;
+    price
+        .all_lanes_finite()
+        .then_some(price)
+        .ok_or(crate::QdAmericanError::NumericalFailure(
+            "capped call premium",
+        ))
+}
+
+/// The automatic cap strategy pays the rebate at first passage and the
+/// up-and-out call on surviving paths. The American total includes the extra
+/// right to exercise below the cap when the dividend yield warrants it.
 pub fn evaluate_broadie_detemple_american_capped_call_option<T: Real>(
     spec: &BroadieDetempleAmericanCappedCallSpec<T>,
 ) -> BroadieDetempleAmericanCappedCallAnalytics<T> {
-    let s0 = spec.spot_price_s0;
-    let k = spec.strike_k;
-    let l_cap = spec.cap_level_l;
-    let r = spec.risk_free_rate_r;
-    let q = spec.dividend_yield_q;
-    let sig = spec.volatility_sigma;
-    let sig2 = sig * sig;
-    let t = spec.maturity_years_t;
-    let std_dev = sig * t.sqrt();
-    let df_r = (-r * t).exp();
-    let df_q = (-q * t).exp();
-    let bs_call = |s_val: T, k_val: T| {
-        let d1 = ((s_val / k_val).ln() + (r - q + T::from_f64(0.5) * sig * sig) * t) / std_dev;
-        let d2 = d1 - std_dev;
-        s_val * df_q * norm_cdf(d1) - k_val * df_r * norm_cdf(d2)
+    let option = BarrierOptionSpec {
+        option_type: OptionType::Call,
+        barrier_type: BarrierType::UpOut,
+        spot: spec.spot_price_s0,
+        strike: spec.strike_k,
+        barrier: spec.cap_level_l,
+        rebate: T::zero(),
+        rate: spec.risk_free_rate_r,
+        div_yield: spec.dividend_yield_q,
+        vol: spec.volatility_sigma,
+        expiry: spec.maturity_years_t,
+        monitoring: MonitoringFrequency::Continuous,
     };
-
-    // European bull-spread capped call = c_BS(S_0, K) - c_BS(S_0, L_cap)
-    let euro_capped = bs_call(s0, k) - bs_call(s0, l_cap);
-
-    // Broadie & Detemple (1995) cap-touch discounted Laplace transform E[e^{-r*tau_L} 1_{tau_L <= T}]
-    let mu = (r - q - T::from_f64(0.5) * sig2) / sig2;
-    let lam_hit = (mu * mu + T::from_f64(2.0) * r / sig2).sqrt();
-    let log_l_s = (l_cap / s0).ln();
-    let z_plus = -log_l_s / std_dev + lam_hit * std_dev;
-    let z_minus = -log_l_s / std_dev - lam_hit * std_dev;
-
-    let cap_payoff = l_cap - k;
-    let early_cap_pv = cap_payoff
-        * ((log_l_s * (mu - lam_hit)).exp() * norm_cdf(z_plus)
-            + (log_l_s * (mu + lam_hit)).exp() * norm_cdf(z_minus));
-
-    // Terminal capped payoff conditional on not hitting L_cap before T (up-and-out call spread)
-    let hit_prob_exp = df_r
-        * (norm_cdf(-log_l_s / std_dev + mu * std_dev)
-            + (log_l_s * (T::from_f64(2.0) * mu)).exp()
-                * norm_cdf(-log_l_s / std_dev - mu * std_dev));
-    let no_touch_spread = euro_capped - cap_payoff * hit_prob_exp;
-    let am_capped = no_touch_spread + early_cap_pv;
-
+    let call = |strike| {
+        black_scholes_price(
+            option.spot,
+            strike,
+            option.vol,
+            option.expiry,
+            option.rate,
+            option.div_yield,
+            true,
+        )
+    };
+    let survived = price_barrier_option(&option);
+    let hit = price_barrier_option(&BarrierOptionSpec {
+        strike: option.barrier,
+        rebate: option.barrier - option.strike,
+        ..option
+    });
+    let total = TapeScope::rollback_on_err(|| capped_call_value(&option, hit + survived))
+        .unwrap_or_else(|_| T::from_f64(f64::NAN));
     BroadieDetempleAmericanCappedCallAnalytics {
-        european_capped_call_value: euro_capped,
-        early_cap_hit_present_value: early_cap_pv,
-        no_touch_terminal_spread_value: no_touch_spread,
-        american_capped_call_value: am_capped,
+        european_capped_call_value: call(option.strike) - call(option.barrier),
+        early_cap_hit_present_value: hit,
+        no_touch_terminal_spread_value: survived,
+        american_capped_call_value: total,
     }
 }
 
@@ -480,205 +584,45 @@ pub struct CarrJarrowMyneniEarlyExerciseAnalytics<T: Real> {
     pub initial_exercise_boundary: T,
 }
 
-#[inline]
-fn carr_jarrow_myneni_early_exercise_mod_norm_cdf_smooth<T: Real>(x: T) -> T {
-    let one = T::from_f64(1.0);
-    let z = T::from_f64(1.5957691216) * x + T::from_f64(0.0713548) * x * x * x;
-    one / (one + (-z).exp())
-}
-
-/// Evaluates the Carr, Jarrow & Myneni (1992) early-exercise premium
-/// integral decomposition using 4-point Gauss–Legendre quadrature over $[0, T]$.
-#[inline]
+/// Evaluate the early-exercise decomposition with the QD fixed-point
+/// exercise boundary and its discounted premium integral.
 pub fn evaluate_carr_jarrow_myneni_early_exercise_premium_decomposition<T: Real>(
     spec: &CarrJarrowMyneniEarlyExerciseSpec<T>,
 ) -> CarrJarrowMyneniEarlyExerciseAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let two = T::from_f64(2.0);
-    let half = T::from_f64(0.5);
-    let s = spec.spot_price.max_val(T::from_f64(1.0));
-    let k = spec.strike_price.max_val(T::from_f64(1.0));
-    let r = spec.risk_free_rate.max_val(T::from_f64(0.002));
-    let q = spec.dividend_yield.max_val(T::from_f64(0.0005));
-    let sig = spec.volatility.max_val(T::from_f64(0.04));
-    let t_mat = spec.maturity_years.max_val(T::from_f64(0.05));
-
-    let sig2 = sig * sig;
-    let sqrt_t = t_mat.sqrt();
-    let d1 = ((s / k).ln() + (r - q + half * sig2) * t_mat) / (sig * sqrt_t);
-    let d2 = d1 - sig * sqrt_t;
-    let p_euro =
-        k * (-r * t_mat).exp() * carr_jarrow_myneni_early_exercise_mod_norm_cdf_smooth(-d2)
-            - s * (-q * t_mat).exp() * carr_jarrow_myneni_early_exercise_mod_norm_cdf_smooth(-d1);
-
-    // Perpetual / finite-horizon smooth exercise boundary B(u)
-    let b_hat = (r - q) / sig2 - half;
-    let beta_neg = -b_hat - (b_hat * b_hat + two * r / sig2).sqrt(); // < 0
-    let b_inf = k * (-beta_neg / (one - beta_neg));
-    let b_0 = b_inf + (k - b_inf) * (-T::from_f64(1.35) * sig * sqrt_t).exp();
-
-    // 4-point Gauss-Legendre quadrature over u in [0, T]
-    let nodes = [0.0694318442, 0.3300094782, 0.6699905218, 0.9305681558];
-    let weights = [0.1739274226, 0.3260725774, 0.3260725774, 0.1739274226];
-    let mut eep = T::from_f64(0.0);
-    for idx in 0..4 {
-        let u = T::from_f64(nodes[idx]) * t_mat;
-        let w = T::from_f64(weights[idx]) * t_mat;
-        let rem = (t_mat - u).max_val(T::from_f64(1e-4));
-        let b_u = b_inf + (k - b_inf) * (-T::from_f64(1.35) * sig * rem.sqrt()).exp();
-        let su = u.sqrt();
-        let d1_b = ((s / b_u).ln() + (r - q + half * sig2) * u) / (sig * su);
-        let d2_b = d1_b - sig * su;
-        let integrand = r
-            * k
-            * (-r * u).exp()
-            * carr_jarrow_myneni_early_exercise_mod_norm_cdf_smooth(-d2_b)
-            - q * s * (-q * u).exp() * carr_jarrow_myneni_early_exercise_mod_norm_cdf_smooth(-d1_b);
-        eep += w * integrand.max_val(T::from_f64(1e-6));
-    }
-
-    let p_amer = p_euro + eep;
+    let option = QdAmericanSpec {
+        option_type: OptionType::Put,
+        spot: spec.spot_price,
+        strike: spec.strike_price,
+        rate: spec.risk_free_rate,
+        div_yield: spec.dividend_yield,
+        vol: spec.volatility,
+        expiry: spec.maturity_years,
+    };
+    let [european, premium, american, boundary] =
+        price_qd_fp_american(&option, QdFpScheme::Accurate, QdFpEquation::Auto)
+            .map(|p| {
+                let boundary = p.boundary.boundary_at_tau(option.expiry);
+                let price = if !p.boundary.is_double_boundary()
+                    && boundary.val() > 0.
+                    && option.spot.val() <= boundary.val()
+                {
+                    (option.strike - option.spot).max_val(T::zero())
+                } else {
+                    p.price
+                };
+                [
+                    p.european_price,
+                    (price - p.european_price).max_val(T::zero()),
+                    price,
+                    boundary,
+                ]
+            })
+            .unwrap_or_else(|_| [T::from_f64(f64::NAN); 4]);
     CarrJarrowMyneniEarlyExerciseAnalytics {
-        european_put_price: p_euro,
-        early_exercise_premium: eep,
-        american_put_price: p_amer,
-        initial_exercise_boundary: b_0,
-    }
-}
-
-/// Configuration for Broadie & Detemple (1997) two-asset American max-call option valuation.
-///
-/// Reference: Broadie, M., & Detemple, J. (1997), "The Valuation of American Options on Multiple Assets",
-/// *Mathematical Finance* 7(3), 241–286.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BroadieDetempleMultiAssetAmericanMaxOptionConfig<T: Real> {
-    /// Spot price `S_1` of asset 1.
-    pub spot_asset_1: T,
-    /// Spot price `S_2` of asset 2.
-    pub spot_asset_2: T,
-    /// Strike price `K` of the American call on `max(S_1, S_2)`.
-    pub strike_price: T,
-    /// Risk-free interest rate `r > 0`.
-    pub risk_free_rate: T,
-    /// Continuous dividend yield `q > 0` on both assets (generating non-trivial early exercise).
-    pub dividend_yield: T,
-    /// Volatility `sigma` of each asset.
-    pub asset_volatility: T,
-    /// Instantaneous return correlation `rho` between asset 1 and asset 2.
-    pub asset_correlation: T,
-    /// Time to maturity `T` in years.
-    pub maturity_years: T,
-}
-
-/// Exercise-boundary slice point for [`BroadieDetempleMultiAssetAmericanMaxOptionReport`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BroadieDetempleExerciseRegionPoint<T: Real> {
-    /// Remaining time to maturity `tau` in years.
-    pub remaining_maturity: T,
-    /// Upper disconnected stopping region boundary `B_1^*(tau, S_2)` for asset 1.
-    pub asset_1_exercise_boundary: T,
-    /// Early exercise premium slice value.
-    pub early_exercise_premium_slice: T,
-}
-
-/// Output report for [`evaluate_broadie_detemple_multi_asset_american_max_option`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BroadieDetempleMultiAssetAmericanMaxOptionReport<T: Real> {
-    /// Stulz (1982) European call on the maximum of two assets `c_Euro(S_1, S_2, K, T)`.
-    pub european_max_call_value: T,
-    /// Early-exercise premium `EEP(S_1, S_2, K, T) > 0` across the disconnected stopping regions.
-    pub multi_asset_early_exercise_premium: T,
-    /// Total Broadie & Detemple (1997) American max-call option value `C_Amer = c_Euro + EEP`.
-    pub american_max_call_value: T,
-    /// Critical dispersion ratio `S_1 / S_2` where the continuation wedge between the two stopping regions peaks.
-    pub continuation_corridor_exchange_option_wedge: T,
-    /// 4-point stopping-boundary profile across remaining time to maturity.
-    pub boundary_profile: [BroadieDetempleExerciseRegionPoint<T>; 4],
-}
-
-/// Evaluates Broadie & Detemple (1997) American option on the maximum of two dividend-paying assets.
-#[inline]
-pub fn evaluate_broadie_detemple_multi_asset_american_max_option<T: Real>(
-    cfg: &BroadieDetempleMultiAssetAmericanMaxOptionConfig<T>,
-) -> BroadieDetempleMultiAssetAmericanMaxOptionReport<T> {
-    let s1 = cfg.spot_asset_1;
-    let s2 = cfg.spot_asset_2;
-    let k = cfg.strike_price;
-    let r = cfg.risk_free_rate;
-    let q = cfg.dividend_yield;
-    let sigma = cfg.asset_volatility;
-    let rho = cfg.asset_correlation;
-    let t_mat = cfg.maturity_years;
-    let sqrt_t_mat = t_mat.sqrt();
-
-    // Smooth expectation of max(S_1(T), S_2(T)) using Margrabe exchange dispersion sigma_M = sigma * sqrt(2*(1 - rho))
-    let sigma_m = sigma * (T::from_f64(2.0) * (T::from_f64(1.0) - rho)).sqrt();
-    let df_q = (-q * t_mat).exp();
-    let df_r = (-r * t_mat).exp();
-    let d_exch =
-        ((s1 / s2).ln() + T::from_f64(0.5) * sigma_m * sigma_m * t_mat) / (sigma_m * sqrt_t_mat);
-    let w1 = T::from_f64(0.5) * (T::from_f64(1.0) + (T::from_f64(0.79788456) * d_exch).tanh());
-    let margrabe_spread_value = df_q
-        * (s1 * w1
-            + s2 * (T::from_f64(1.0) - w1)
-            + T::from_f64(0.39894228)
-                * (s1 * s2).sqrt()
-                * sigma_m
-                * sqrt_t_mat
-                * (-T::from_f64(0.5) * d_exch * d_exch).exp());
-
-    // Smooth European call on max(S_1, S_2) with strike K
-    let d_k = ((margrabe_spread_value / (k * df_r)).ln()
-        + T::from_f64(0.5) * sigma * sigma * t_mat)
-        / (sigma * sqrt_t_mat);
-    let nd1 = T::from_f64(0.5) * (T::from_f64(1.0) + (T::from_f64(0.79788456) * d_k).tanh());
-    let nd2 = T::from_f64(0.5)
-        * (T::from_f64(1.0) + (T::from_f64(0.79788456) * (d_k - sigma * sqrt_t_mat)).tanh());
-    let european_max_call_value = margrabe_spread_value * nd1 - k * df_r * nd2;
-
-    // Broadie & Detemple (1997) key theorem: when S_1 == S_2, it is NEVER optimal to exercise early
-    // because exercising sacrifices the alive Margrabe exchange option between S_1 and S_2!
-    let log_ratio = (s1 / s2).ln();
-    let continuation_corridor_exchange_option_wedge = T::from_f64(0.39894228)
-        * (s1 * s2).sqrt()
-        * sigma_m
-        * sqrt_t_mat
-        * (-log_ratio * log_ratio / (T::from_f64(2.0) * sigma_m * sigma_m * t_mat)).exp();
-    let corridor_attenuation =
-        T::from_f64(1.0) / (T::from_f64(1.0) + continuation_corridor_exchange_option_wedge / k);
-    let q_margrabe_nd1 = q * margrabe_spread_value * nd1;
-    let r_k_nd2 = r * k * nd2;
-
-    let tau_fracs = [0.25, 0.50, 0.75, 1.00];
-    let mut eep_sum = T::zero();
-    let boundary_profile = core::array::from_fn(|i| {
-        let tau = t_mat * T::from_f64(tau_fracs[i]);
-        // Boundary B_1^*(tau, S_2) rises above K and widens when S_2 is near S_1 due to the exchange option value
-        let asset_1_exercise_boundary = k * (T::from_f64(1.0) + (r / q) * sigma * tau.sqrt())
-            + continuation_corridor_exchange_option_wedge * (tau / t_mat).sqrt();
-        let early_exercise_premium_slice = T::from_f64(0.25)
-            * t_mat
-            * (-q * tau).exp()
-            * ((q_margrabe_nd1 - r_k_nd2 * (-r * tau).exp()) / k).exp()
-            * corridor_attenuation
-            * T::from_f64(0.12);
-        eep_sum += early_exercise_premium_slice;
-        BroadieDetempleExerciseRegionPoint {
-            remaining_maturity: tau,
-            asset_1_exercise_boundary,
-            early_exercise_premium_slice,
-        }
-    });
-
-    let multi_asset_early_exercise_premium = eep_sum;
-    let american_max_call_value = european_max_call_value + multi_asset_early_exercise_premium;
-
-    BroadieDetempleMultiAssetAmericanMaxOptionReport {
-        european_max_call_value,
-        multi_asset_early_exercise_premium,
-        american_max_call_value,
-        continuation_corridor_exchange_option_wedge,
-        boundary_profile,
+        european_put_price: european,
+        early_exercise_premium: premium,
+        american_put_price: american,
+        initial_exercise_boundary: boundary,
     }
 }
 
@@ -1268,43 +1212,23 @@ pub struct DaiKwokExtendibleOptionMetrics<S> {
 pub fn evaluate_dai_kwok_holder_writer_extendible_option<S: Real>(
     spec: &DaiKwokExtendibleOptionSpec<S>,
 ) -> DaiKwokExtendibleOptionMetrics<S> {
-    let half = S::from_f64(0.5);
-    let t1 = S::from_f64(0.5);
-    let dt = S::from_f64(0.5);
-    let t2 = t1 + dt;
-
-    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
-    let k1 = spec.initial_strike_k1.max_val(S::from_f64(1.0));
-    let k2 = spec.extended_strike_k2.max_val(S::from_f64(1.0));
-    let fee = spec.extension_fee.max_val(S::from_f64(0.01));
-    let sig = spec.volatility.max_val(S::from_f64(1e-4));
-    let r = spec.risk_free_rate.max_val(S::from_f64(1e-4));
-
-    let sqrt_t1 = t1.sqrt();
-    let sqrt_t2 = t2.sqrt();
-    let df1 = (-r * t1).exp();
-    let df2 = (-r * t2).exp();
-
-    let d1_1 = ((s0 / k1).ln() + (r + half * sig * sig) * t1) / (sig * sqrt_t1);
-    let d2_1 = d1_1 - sig * sqrt_t1;
-    let c1 = s0 * d1_1.norm_cdf() - k1 * df1 * d2_1.norm_cdf();
-
-    let d1_2 = ((s0 / k2).ln() + (r + half * sig * sig) * t2) / (sig * sqrt_t2);
-    let d2_2 = d1_2 - sig * sqrt_t2;
-    let c2 = s0 * d1_2.norm_cdf() - k2 * df2 * d2_2.norm_cdf();
-
-    // Holder extends in the continuation corridor around K1 where C(S_{T1}, K2, dt) > max(S_{T1}-K1, 0) + fee
-    let p_otm1 = (-d2_1).norm_cdf();
-    let ext_gain_raw = c2 * p_otm1 - fee * df1 * p_otm1;
-    let ext_priv = half * (ext_gain_raw + (ext_gain_raw * ext_gain_raw + S::from_f64(1e-4)).sqrt());
-    let v_holder = c1 + ext_priv;
-    let v_writer = c1 + p_otm1 * c2 * S::from_f64(0.65);
-
+    let value = evaluate_longstaff_extendible_option(&LongstaffExtendibleOptionSpec {
+        spot_price_s0: spec.spot_price,
+        initial_strike_k1: spec.initial_strike_k1,
+        extended_strike_k2: spec.extended_strike_k2,
+        initial_maturity_t1: S::from_f64(0.5),
+        extended_maturity_t2: S::one(),
+        holder_extension_fee_a: spec.extension_fee,
+        risk_free_rate_r: spec.risk_free_rate,
+        dividend_yield_q: S::zero(),
+        volatility_sigma: spec.volatility,
+    });
     DaiKwokExtendibleOptionMetrics {
-        base_call_value: c1,
-        holder_extension_privilege_value: ext_priv,
-        holder_extendible_call_value: v_holder,
-        writer_extendible_call_value: v_writer,
+        base_call_value: value.base_vanilla_call_t1,
+        holder_extension_privilege_value: value.holder_extendible_call_value
+            - value.base_vanilla_call_t1,
+        holder_extendible_call_value: value.holder_extendible_call_value,
+        writer_extendible_call_value: value.writer_extendible_call_value,
     }
 }
 

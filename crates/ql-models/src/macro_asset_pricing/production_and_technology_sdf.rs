@@ -1,7 +1,29 @@
 //! Production-based asset pricing, q-theory, investment-specific technology (IST),
 //! intangible/organization/brand capital, growth options, displacement risk, and labor/operating leverage SDFs.
+//!
+//! The cited papers motivate each mechanism. Unless a calibration is
+//! specified, loadings, portfolio weights and reference levels are illustrative.
+//! The evaluators assume finite inputs, positive substitution elasticities,
+//! nonnegative risk aversion and shock sizes, and shares in [0, 1].
+//! Enter returns as annual decimals unless a field indicates other units.
 
-use ql_ad::Real;
+use crate::{ModelsError, cross_asset_model::apply_log_growth, equity_valuation::positive_or};
+use ql_ad::{Real, ScaledJetCoeff};
+use ql_math::scaled_math::mul_ratio;
+
+fn nonnegative<T: Real>(x: T) -> bool {
+    x.val().is_finite() && x.val() >= 0.
+}
+
+// Differentiate the smaller share when the larger one rounds to unity.
+fn weighted_share<T: Real>(weight: T, value: T, other: T) -> T {
+    let total = value + other;
+    if value.val() > other.val() {
+        weight - mul_ratio(weight, other, total)
+    } else {
+        mul_ratio(weight, value, total)
+    }
+}
 
 /// Input specification for the Kogan & Papanikolaou (2014, *Journal of Finance*
 /// 69(2), 675–712, "Growth Opportunities, Technology Shocks, and Asset Prices")
@@ -35,14 +57,14 @@ pub struct KoganPapanikolaouIstShockSdfAnalytics<T: Real> {
     pub unconditional_capm_value_alpha: T,
 }
 
-/// Evaluates the Kogan & Papanikolaou (2014, *JF* 69(2)) two-shock production
-/// asset pricing model with Stochastic Discount Factor
-/// $-\frac{d\pi_t}{\pi_t} = r_f\,dt + \gamma_z\,dz_t - \gamma_x\,dx_t$ ($\gamma_z > 0, \gamma_x > 0$).
-/// Because Investment-Specific Technology (IST) shocks $dx_t$ benefit firms rich
-/// in growth opportunities ($f_i = \text{PVGO}_i / V_i$) while carries a negative
-/// price of risk $-\gamma_x$, value firms ($f_{\text{value}} < f_{\text{growth}}$)
-/// earn higher expected returns and positive unconditional CAPM alphas:
-/// $$\mathbb{E}[R_i^e] = \beta_{i,z}\gamma_z\sigma_z^2 - f_i\,\beta_{\text{PVGO},x}\gamma_x\sigma_x^2.$$
+/// Two independent state shocks as in [Kogan & Papanikolaou, Proposition 3](https://dimitris-papanikolaou.github.io/website/assets/papers/GrowthOpt.pdf#page=10).
+/// The API uses $z$ for disembodied productivity and $x$ for IST,
+/// reversing the paper's symbols. The inputs price state shocks, so
+/// Brownian prices are $\gamma_z\sigma_z$ and $-\gamma_x\sigma_x$.
+/// Both firms have unit disembodied exposure. The project parameter
+/// $\alpha=0.85$ gives IST elasticity $\alpha/(1-\alpha)$ for growth
+/// options. CAPM alpha uses the equally weighted pair as the market.
+/// When both shocks vanish all returns and alpha are zero.
 #[inline]
 pub fn evaluate_kogan_papanikolaou_investment_specific_technology_sdf<T: Real>(
     spec: &KoganPapanikolaouIstShockSdfSpec<T>,
@@ -51,30 +73,47 @@ pub fn evaluate_kogan_papanikolaou_investment_specific_technology_sdf<T: Real>(
 
     let gz = spec
         .disembodied_tfp_price_of_risk_gamma_z
-        .max_val(T::from_f64(0.05));
-    let gx = spec
-        .ist_negative_price_of_risk_gamma_x
-        .max_val(T::from_f64(0.05));
-    let sig_z = spec.tfp_shock_volatility_sigma_z.max_val(T::from_f64(0.01));
-    let sig_x = spec.ist_shock_volatility_sigma_x.max_val(T::from_f64(0.01));
+        .max_val(T::zero());
+    let gx = spec.ist_negative_price_of_risk_gamma_x.max_val(T::zero());
+    let sig_z = spec.tfp_shock_volatility_sigma_z.max_val(T::zero());
+    let sig_x = spec.ist_shock_volatility_sigma_x.max_val(T::zero());
     let fg = spec
         .growth_firm_pvgo_share_fg
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
+        .max_val(T::zero())
+        .min_val(one);
     let fv = spec
         .value_firm_pvgo_share_fv
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.90));
+        .max_val(T::zero())
+        .min_val(one);
 
     let rp_z = gz * sig_z * sig_z;
     let rp_x = gx * sig_x * sig_x;
 
-    // Growth options have higher IST loading and slightly higher TFP loading
-    let er_growth = rp_z * (one + T::from_f64(0.25) * fg) - T::from_f64(1.45) * fg * rp_x;
-    let er_value = rp_z * (one + T::from_f64(0.25) * fv) - T::from_f64(1.45) * fv * rp_x;
-    let vmg_prem = er_value - er_growth;
+    const ELASTICITY: f64 = 17. / 3.;
+    let growth = fg * ELASTICITY;
+    let value = fv * ELASTICITY;
+    let er_growth = (-growth).mul_add(rp_x, rp_z);
+    let er_value = (-value).mul_add(rp_x, rp_z);
+    let difference = (fg - fv) * ELASTICITY;
+    let vmg_prem = difference * rp_x;
 
-    let capm_alpha = vmg_prem + T::from_f64(0.40) * (fg - fv) * rp_z;
+    // Project HML onto the equal-weight return. Factor out the common
+    // volatility scale before forming the market variance.
+    let market = (growth + value) * 0.5;
+    let scale = sig_z.val().max(sig_x.val());
+    let capm_alpha = if scale == 0. {
+        T::zero()
+    } else {
+        let z = sig_z / scale;
+        let x = market * (sig_x / scale);
+        let variance = z * z + x * x;
+        if variance.val() == 0. {
+            vmg_prem
+        } else {
+            let common = sig_x * z;
+            difference * (gx + market * gz) * common * common / variance
+        }
+    };
 
     KoganPapanikolaouIstShockSdfAnalytics {
         growth_firm_expected_excess_return: er_growth,
@@ -116,10 +155,10 @@ pub struct GomesKoganZhangProductionCrossSectionAnalytics<T: Real> {
     pub unconditional_expected_stock_excess_return_bps: T,
 }
 
-/// Evaluates the Gomes, Kogan & Zhang (2003, *JPE* 111(4)) dynamic general
-/// equilibrium production asset pricing model in which firm size $M_i$ and
-/// book-to-market $B_i / M_i$ summarize firm-level conditional market beta
-/// $\beta_{i,t}$ across assets-in-place and growth options.
+/// Conditional CAPM with a log-linear beta centered at log size 6.5.
+/// For the unconditional illustration the inputs are the mean beta
+/// predictors and mean market premium. Add the supplied beta-premium
+/// covariance to their product once.
 #[inline]
 pub fn evaluate_gomes_kogan_zhang_production_equilibrium_size_bm_sdf<T: Real>(
     spec: &GomesKoganZhangProductionCrossSectionSpec<T>,
@@ -127,28 +166,22 @@ pub fn evaluate_gomes_kogan_zhang_production_equilibrium_size_bm_sdf<T: Real>(
     let one = T::one();
     let bps = T::from_f64(10_000.0);
 
-    let bm = spec.book_to_market_ratio_bm.max_val(T::from_f64(0.05));
-    let ln_sz = spec.log_market_equity_size.max_val(T::from_f64(1.0));
-    let psi_bm = spec
-        .assets_in_place_beta_slope_psi_bm
-        .max_val(T::from_f64(0.01));
-    let psi_sz = spec
-        .growth_option_size_slope_psi_size
-        .max_val(T::from_f64(0.01));
-    let lam_m = spec
-        .aggregate_productivity_risk_price_lambda_m
-        .max_val(T::from_f64(0.005));
+    let bm = positive_or(spec.book_to_market_ratio_bm, 0.05);
+    let ln_sz = spec.log_market_equity_size;
+    let psi_bm = spec.assets_in_place_beta_slope_psi_bm.max_val(T::zero());
+    let psi_sz = spec.growth_option_size_slope_psi_size.max_val(T::zero());
+    let lam_m = spec.aggregate_productivity_risk_price_lambda_m;
+
     let cov_bl = spec.cyclical_beta_premium_covariance_cov;
 
     let beta_i = one + psi_bm * bm.ln() - psi_sz * (ln_sz - T::from_f64(6.5));
     let cond_ret = beta_i * lam_m;
-    let alpha_unc = cov_bl * (one + T::from_f64(0.35) * bm);
-    let tot_ret = cond_ret + alpha_unc;
+    let tot_ret = cond_ret + cov_bl;
 
     GomesKoganZhangProductionCrossSectionAnalytics {
         endogenous_conditional_market_beta: beta_i,
         conditional_capm_expected_return_bps: bps * cond_ret,
-        unconditional_time_variation_alpha_bps: bps * alpha_unc,
+        unconditional_time_variation_alpha_bps: bps * cov_bl,
         unconditional_expected_stock_excess_return_bps: bps * tot_ret,
     }
 }
@@ -185,26 +218,31 @@ pub struct AiKikuGrowthToValueOptionExerciseAnalytics<T: Real> {
     pub value_minus_growth_spread_bps: T,
 }
 
-/// Evaluates the Ai & Kiku (2013) endogenous growth-option exercise model,
-/// showing how option exercise caps growth-firm long-run risk exposure and
-/// generates a positive value-minus-growth premium.
+/// Exercise illustration with a positive investment cost and nonnegative
+/// exercise sensitivity. Both firms price their signed beta at the same
+/// market premium. The value spread may have either sign.
 #[inline]
 pub fn evaluate_ai_kiku_growth_to_value_option_exercise_sdf<T: Real>(
     spec: &AiKikuGrowthToValueOptionExerciseSpec<T>,
 ) -> AiKikuGrowthToValueOptionExerciseAnalytics<T> {
     let one = T::from_f64(1.0);
     let x_state = spec.long_run_growth_state;
-    let beta_aip = spec.assets_in_place_beta.max_val(T::from_f64(0.1));
-    let eta_go = spec
-        .growth_option_leverage_multiplier
-        .max_val(T::from_f64(1.05));
-    let kappa_ex = spec
-        .exercise_attenuation_sensitivity
-        .max_val(T::from_f64(0.1));
-    let i_cost = spec.option_exercise_cost.max_val(T::from_f64(0.1));
-    let lam_m = spec.aggregate_risk_premium_bps.max_val(T::from_f64(50.0));
+    let beta_aip = spec.assets_in_place_beta;
+    let eta_go = spec.growth_option_leverage_multiplier.max_val(one);
+    let kappa_ex = spec.exercise_attenuation_sensitivity.max_val(T::zero());
+    let i_cost = positive_or(spec.option_exercise_cost, 0.1);
+    let lam_m = spec.aggregate_risk_premium_bps;
 
-    let damping = one / (one + (kappa_ex * x_state.exp()) / i_cost);
+    let damping = if x_state.val() > 0. {
+        let cost = i_cost * (-x_state).exp();
+        if cost.val() == 0. && kappa_ex.val() == 0. {
+            one
+        } else {
+            cost / (cost + kappa_ex)
+        }
+    } else {
+        i_cost / (i_cost + kappa_ex * x_state.exp())
+    };
     let beta_growth = beta_aip * (one + (eta_go - one) * damping) * T::from_f64(0.65);
     let beta_value =
         beta_aip * (one + T::from_f64(0.45) * i_cost * (T::from_f64(-0.5) * x_state).exp());
@@ -251,28 +289,24 @@ pub struct KaltenbrunnerLochstoerProductionLrrAnalytics<T: Real> {
     pub unlevered_equity_premium_bps: T,
 }
 
-/// Evaluates the Kaltenbrunner & Lochstoer (2010) production-economy
-/// long-run risk model where optimal investment smooths short-run
-/// consumption and induces persistent expected consumption growth.
+/// Single productivity shock with short-run and persistent consumption
+/// loadings. The Sharpe bound is unsigned. The premium uses the signed
+/// covariance. Capital persistence can range from zero to one.
 #[inline(always)]
 pub fn evaluate_kaltenbrunner_lochstoer_production_consumption_smoothing_lrr<T: Real>(
     spec: &KaltenbrunnerLochstoerProductionLrrSpec<T>,
 ) -> KaltenbrunnerLochstoerProductionLrrAnalytics<T> {
     let one = T::from_f64(1.0);
     let bps = T::from_f64(10_000.0);
-    let gamma = spec.risk_aversion_gamma.max_val(T::from_f64(1.5));
-    let psi = spec.eis_psi.max_val(T::from_f64(0.2));
-    let sig_z = spec.productivity_shock_vol.max_val(T::from_f64(0.002));
-    let xi_adj = spec.capital_adjustment_cost.max_val(T::from_f64(0.5));
-    let phi_k = spec
-        .capital_persistence_phi
-        .max_val(T::from_f64(0.1))
-        .min_val(T::from_f64(0.99));
+    let gamma = spec.risk_aversion_gamma.max_val(T::zero());
+    let psi = positive_or(spec.eis_psi, 0.2);
+    let sig_z = spec.productivity_shock_vol.max_val(T::zero());
+    let xi_adj = spec.capital_adjustment_cost.max_val(T::zero());
+    let phi_k = spec.capital_persistence_phi.max_val(T::zero()).min_val(one);
 
-    let smooth_frac = one / (one + T::from_f64(2.5) / xi_adj);
+    let smooth_frac = xi_adj / (xi_adj + 2.5);
     let c_sr_loading = T::from_f64(0.45) + T::from_f64(0.40) * smooth_frac;
-    let lrr_loading = ((one - c_sr_loading) * phi_k)
-        / (one - T::from_f64(0.98) * phi_k).max_val(T::from_f64(0.02));
+    let lrr_loading = (one - c_sr_loading) * phi_k / (one - phi_k * 0.98);
     let pref_wedge = gamma - one / psi;
     let sdf_sharpe = (gamma * c_sr_loading + pref_wedge * T::from_f64(0.18) * lrr_loading) * sig_z;
     let q_tobin_vol =
@@ -282,7 +316,7 @@ pub fn evaluate_kaltenbrunner_lochstoer_production_consumption_smoothing_lrr<T: 
     KaltenbrunnerLochstoerProductionLrrAnalytics {
         short_run_consumption_loading: c_sr_loading,
         long_run_consumption_loading: lrr_loading,
-        pricing_kernel_sharpe_ratio: sdf_sharpe,
+        pricing_kernel_sharpe_ratio: sdf_sharpe.abs(),
         unlevered_equity_premium_bps: eq_prem_bps,
     }
 }
@@ -312,6 +346,8 @@ pub struct CroceLongRunProductivityQTheoryAnalytics<T: Real> {
     /// Marginal Tobin's $q$ sensitivity to persistent productivity news.
     pub tobins_q_news_elasticity: T,
     /// Investment-to-consumption volatility ratio $\sigma(\Delta i) / \sigma(\Delta c)$.
+    /// Infinite if only persistent volatility is nonzero and undefined
+    /// (`NaN`) when both volatilities vanish.
     pub investment_to_consumption_vol_ratio: T,
     /// Implied levered production-based equity risk premium in basis points.
     pub production_equity_premium_bps: T,
@@ -324,22 +360,29 @@ pub fn evaluate_croce_long_run_productivity_rd_q_theory_sdf<T: Real>(
     spec: &CroceLongRunProductivityQTheorySpec<T>,
 ) -> CroceLongRunProductivityQTheoryAnalytics<T> {
     let one = T::from_f64(1.0);
-    let gamma = spec.risk_aversion_gamma.max_val(T::from_f64(1.1));
-    let psi = spec.eis_psi.max_val(T::from_f64(0.5));
-    let sig_x = spec.long_run_productivity_vol.max_val(T::from_f64(0.001));
-    let sig_z = spec.short_run_productivity_vol.max_val(T::from_f64(0.002));
-    let xi_adj = spec.capital_adjustment_curvature.max_val(T::from_f64(0.5));
+    let gamma = spec.risk_aversion_gamma.max_val(T::zero());
+    let psi = positive_or(spec.eis_psi, 0.5);
+    let sig_x = spec.long_run_productivity_vol.max_val(T::zero());
+    let sig_z = spec.short_run_productivity_vol.max_val(T::zero());
+    let xi_adj = spec.capital_adjustment_curvature.max_val(T::zero());
 
     let inv_psi = one / psi;
-    let ez_pref_gap = (gamma - inv_psi).max_val(T::from_f64(0.2));
+    let ez_pref_gap = gamma - inv_psi;
     // Persistent productivity shock multiplier (1 / (1 - beta * rho_x) ~ 16.5)
     let lrr_mult = T::from_f64(16.5) / (one + T::from_f64(0.06) * xi_adj);
     let lambda_x = ez_pref_gap * lrr_mult * sig_x;
 
     // Tobin's q rises with persistent news when EIS > 1 and adjustment costs are positive
     let q_elast = (one - inv_psi) * xi_adj / (one + T::from_f64(0.35) * xi_adj);
-    let inv_cons_ratio = (one + T::from_f64(2.4) * psi / (one + T::from_f64(0.18) * xi_adj))
-        * (one + T::from_f64(4.0) * (sig_x / sig_z));
+    let inv_cons_ratio = if sig_z.val() == 0. {
+        T::from_f64(if sig_x.val() == 0. {
+            f64::NAN
+        } else {
+            f64::INFINITY
+        })
+    } else {
+        (one + psi * 2.4 / (one + xi_adj * 0.18)) * (one + (sig_x / sig_z) * 4.)
+    };
 
     let unlev_rp = gamma * sig_z * sig_z * T::from_f64(0.55)
         + lambda_x * sig_x * (one + q_elast) * T::from_f64(10.5);
@@ -354,9 +397,7 @@ pub fn evaluate_croce_long_run_productivity_rd_q_theory_sdf<T: Real>(
 }
 
 /// Specification for the Gârleanu, Panageas & Yu (2012, *Journal of Finance*
-/// 67(4), 1265–1296) general-equilibrium embodied technological progress and
-/// creative-destruction displacement SDF model ("Technological Growth and
-/// Asset Pricing").
+/// 67(4), 1265–1292) technology epoch illustration.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GarleanuPanageasYuDisplacementSdfSpec<T: Real> {
     /// Embodied technological frontier innovation arrival intensity $\lambda_{\text{tech}}$ (e.g., `0.18`).
@@ -384,44 +425,46 @@ pub struct GarleanuPanageasYuDisplacementSdfAnalytics<T: Real> {
     pub displacement_value_spread_bps: T,
 }
 
-/// Evaluates the Gârleanu, Panageas & Yu (2012) embodied technological
-/// growth and creative-destruction displacement SDF and value spread.
+// A compensated Poisson shock has variance equal to its arrival rate.
+// Price its covariance directly to preserve the finite slope at zero.
+// The separate square-root quote has no finite right slope at zero.
+fn innovation_prices<T: Real>(rate: T, loss_loading: T) -> (T, T) {
+    let price = if rate.val() == 0. {
+        T::zero()
+    } else {
+        -loss_loading * rate.sqrt()
+    };
+    (price, loss_loading * rate)
+}
+
+/// [Poisson technology epochs](https://nbgarleanu.github.io/GPY.pdf#page=10)
+/// with an illustrative cohort exposure. Competing turnover and a 3%
+/// discount rate determine the exposed share. Installed assets lose
+/// 55% of the displacement amount per epoch and growth options gain
+/// 0.48. A common consumption variance of 0.00065 cancels in the spread.
+/// At zero intensity the price quote uses the inactive branch.
 #[inline]
 pub fn evaluate_garleanu_panageas_yu_embodied_technology_displacement_sdf<T: Real>(
     spec: &GarleanuPanageasYuDisplacementSdfSpec<T>,
 ) -> GarleanuPanageasYuDisplacementSdfAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let lam_tech = spec
-        .frontier_innovation_intensity
-        .max_val(T::from_f64(0.01));
-    let disp = spec.displacement_erosion_rate.max_val(T::from_f64(0.01));
-    let nu_coh = spec.cohort_turnover_rate.max_val(T::from_f64(0.005));
-    let gamma = spec.risk_aversion_gamma.max_val(T::from_f64(1.0));
-    let g_share = spec
+    let rate = spec.frontier_innovation_intensity.max_val(T::zero());
+    let loss = spec.displacement_erosion_rate.max_val(T::zero());
+    let turnover = spec.cohort_turnover_rate.max_val(T::zero());
+    let gamma = spec.risk_aversion_gamma.max_val(T::zero());
+    let share = spec
         .growth_option_firm_share
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
+        .max_val(T::zero())
+        .min_val(T::one());
 
-    // Embodied technological progress redistributes wealth to future cohorts, raising current marginal utility
-    let disp_risk_price =
-        -gamma * disp * (nu_coh / (nu_coh + T::from_f64(0.03))) * (one + lam_tech);
-
-    let base_cons_rp = gamma * T::from_f64(0.00065) * (one + T::from_f64(1.5) * lam_tech);
-    // Incumbent assets-in-place lose cashflow share when frontier advances (negative beta to tech shock * negative price = positive RP)
-    let val_disp_prem = (-disp_risk_price) * disp * T::from_f64(0.55);
-    // Growth firms hold options on the new technology frontier (positive beta to tech shock => lower required return)
-    let growth_hedge_disc = (-disp_risk_price) * g_share * lam_tech * T::from_f64(0.48);
-
-    let bps = T::from_f64(10_000.0);
-    let val_bps = (base_cons_rp + val_disp_prem) * bps;
-    let growth_bps = (base_cons_rp + val_disp_prem * (one - g_share) - growth_hedge_disc) * bps;
-    let vmg_bps = val_bps - growth_bps;
-
+    let exposed = turnover / (turnover + 0.03);
+    let (price, premium) = innovation_prices(rate, gamma * loss * exposed);
+    let value = gamma * 0.00065 + loss * 0.55 * premium;
+    let spread = share * (loss * 0.55 + 0.48) * premium;
     GarleanuPanageasYuDisplacementSdfAnalytics {
-        displacement_risk_price: disp_risk_price,
-        incumbent_value_firm_premium_bps: val_bps,
-        growth_option_firm_premium_bps: growth_bps,
-        displacement_value_spread_bps: vmg_bps,
+        displacement_risk_price: price,
+        incumbent_value_firm_premium_bps: value * 10_000.,
+        growth_option_firm_premium_bps: (value - spread) * 10_000.,
+        displacement_value_spread_bps: spread * 10_000.,
     }
 }
 
@@ -446,9 +489,9 @@ pub struct PapanikolaouTwoSectorIstSdfSpec<T: Real> {
 /// Analytics returned by [`evaluate_papanikolaou_two_sector_investment_specific_sdf`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PapanikolaouTwoSectorIstSdfAnalytics<T: Real> {
-    /// Negative market price of investment-specific technology risk $\lambda_z < 0$.
+    /// Signed price of IST risk, zero for time-separable preferences.
     pub ist_shock_risk_price: T,
-    /// Positive market price of neutral productivity risk $\lambda_a > 0$.
+    /// Price of neutral productivity risk.
     pub neutral_shock_risk_price: T,
     /// Investment-minus-consumption sector return spread (IMC portfolio) in bps.
     pub investment_minus_consumption_spread_bps: T,
@@ -456,39 +499,30 @@ pub struct PapanikolaouTwoSectorIstSdfAnalytics<T: Real> {
     pub value_minus_growth_ist_premium_bps: T,
 }
 
-/// Evaluates the Papanikolaou (2011) two-sector investment-specific
-/// technology (IST) SDF and IMC / value-minus-growth spreads.
+/// Two-sector illustration. The IST price is negative when substitution
+/// elasticity is below one and risk aversion exceeds inverse elasticity.
+/// IMC also carries neutral risk. HML isolates the IST factor.
 #[inline]
 pub fn evaluate_papanikolaou_two_sector_investment_specific_sdf<T: Real>(
     spec: &PapanikolaouTwoSectorIstSdfSpec<T>,
 ) -> PapanikolaouTwoSectorIstSdfAnalytics<T> {
     let one = T::from_f64(1.0);
-    let sig_z = spec.ist_shock_volatility.max_val(T::from_f64(0.005));
-    let sig_a = spec
-        .neutral_productivity_volatility
-        .max_val(T::from_f64(0.002));
-    let gamma = spec.risk_aversion_gamma.max_val(T::from_f64(1.5));
-    let psi = spec
-        .eis_psi
-        .max_val(T::from_f64(0.10))
-        .min_val(T::from_f64(0.90));
-    let beta_inv = spec
-        .investment_growth_option_beta
-        .max_val(T::from_f64(0.05));
+    let sig_z = spec.ist_shock_volatility.max_val(T::zero());
+    let sig_a = spec.neutral_productivity_volatility.max_val(T::zero());
+    let gamma = spec.risk_aversion_gamma.max_val(T::zero());
+    let psi = positive_or(spec.eis_psi, 0.1);
+    let beta_inv = spec.investment_growth_option_beta.max_val(T::zero());
 
-    // When EIS psi < 1 and gamma > 1/psi, households reallocate resources from C to I
-    // after a positive IST shock, temporarily lowering C and raising marginal utility => lambda_z < 0
     let inv_psi = one / psi;
-    let lambda_z =
-        -(gamma - inv_psi).max_val(T::from_f64(0.5)) * (one - psi) * sig_z * T::from_f64(1.8);
+    let lambda_z = -(gamma - inv_psi) * (one - psi) * sig_z * 1.8;
     let lambda_a = gamma * sig_a * T::from_f64(1.4);
 
     let bps = T::from_f64(10_000.0);
-    // Investment-sector firms load positively on IST shocks => earn negative IMC spread
+    // The IMC illustration also has a neutral productivity loading.
     let imc_bps = (lambda_z * sig_z * (one + beta_inv) * T::from_f64(3.2)
         + lambda_a * sig_a * T::from_f64(0.25))
         * bps;
-    // Value firms have low IST beta relative to growth firms => positive value-minus-growth premium
+    // The value-minus-growth portfolio isolates the IST factor.
     let vmg_bps = (-lambda_z) * sig_z * beta_inv * T::from_f64(4.5) * bps;
 
     PapanikolaouTwoSectorIstSdfAnalytics {
@@ -521,7 +555,7 @@ pub struct BerkGreenNaikGrowthOptionSdfSpec<T: Real> {
 pub struct BerkGreenNaikGrowthOptionSdfAnalytics<T: Real> {
     /// Expected annualized firm excess return in basis points (positively related to $B/M$).
     pub expected_firm_excess_return_bps: T,
-    /// Share of total firm value attributable to unexercised growth options $\in (0, 1)$.
+    /// Fraction of firm value attributable to unexercised growth options.
     pub growth_option_value_share: T,
     /// Interest-rate hedge sensitivity of growth options vs. assets-in-place.
     pub interest_rate_duration_wedge: T,
@@ -529,27 +563,24 @@ pub struct BerkGreenNaikGrowthOptionSdfAnalytics<T: Real> {
     pub book_to_market_value_spread_bps: T,
 }
 
-/// Evaluates the Berk, Green & Naik (1999) endogenous growth-option and
-/// book-to-market expected return decomposition.
+/// Project allocation illustration. Use positive book-to-market, a
+/// nonnegative hazard and $r+\delta>0$ for a finite duration. Rates and
+/// systematic betas are signed. The option weight vanishes for $r\ge 0.5$.
 #[inline]
 pub fn evaluate_berk_green_naik_endogenous_growth_option_sdf<T: Real>(
     spec: &BerkGreenNaikGrowthOptionSdfSpec<T>,
 ) -> BerkGreenNaikGrowthOptionSdfAnalytics<T> {
     let one = T::from_f64(1.0);
-    let bm = spec.book_to_market_ratio.max_val(T::from_f64(0.05));
-    let r = spec.interest_rate.max_val(T::from_f64(0.005));
-    let beta_aip = spec
-        .active_project_systematic_beta
-        .max_val(T::from_f64(0.10));
-    let delta_obs = spec.project_obsolescence_hazard.max_val(T::from_f64(0.01));
-    let sig_m = spec.pricing_kernel_volatility.max_val(T::from_f64(0.02));
+    let bm = spec.book_to_market_ratio.max_val(T::zero());
+    let r = spec.interest_rate;
+    let beta_aip = spec.active_project_systematic_beta;
+    let delta_obs = spec.project_obsolescence_hazard.max_val(T::zero());
+    let sig_m = spec.pricing_kernel_volatility.max_val(T::zero());
 
-    // Assets-in-place value V_AIP / P increases with B/M and decreases with interest rate r + delta_obs
     let disc_rate = r + delta_obs;
-    let aip_share = (bm
-        / (bm + T::from_f64(0.45) * (one - T::from_f64(2.0) * r).max_val(T::from_f64(0.2))))
-    .min_val(T::from_f64(0.95));
-    let growth_share = one - aip_share;
+    let option_weight = (one - r * 2.).max_val(T::zero()) * 0.45;
+    let growth_share = option_weight / (bm + option_weight);
+    let aip_share = bm / (bm + option_weight);
 
     // In Berk-Green-Naik, newly exercised low-draw projects raise B/M and carry higher systematic risk
     // while growth options have negative interest-rate beta that hedges discount-rate shocks
@@ -558,7 +589,7 @@ pub fn evaluate_berk_green_naik_endogenous_growth_option_sdf<T: Real>(
         + growth_share * (T::from_f64(0.55) * beta_aip - T::from_f64(1.2) * r);
     let bps = T::from_f64(10_000.0);
     let exp_ret_bps = eff_beta * mkt_rp * bps / (one + disc_rate);
-    let dur_wedge = (one / disc_rate) * (aip_share - T::from_f64(0.4) * growth_share);
+    let dur_wedge = (aip_share - growth_share * 0.4) / disc_rate;
     let hml_bps = T::from_f64(0.48) * bm * beta_aip * mkt_rp * bps;
 
     BerkGreenNaikGrowthOptionSdfAnalytics {
@@ -613,7 +644,9 @@ pub struct GarleanuKoganPanageasDisplacementRiskSdfReport<T: Real> {
     pub cohort_profile: [GarleanuKoganPanageasVintageCohortPoint<T>; 4],
 }
 
-/// Evaluates Gârleanu, Kogan & Panageas (2012) overlapping-generations displacement risk SDF and value premium.
+/// Cohort illustration. HML compares a fully mature firm with a new
+/// vintage (age zero). The same option exposure decays with age in
+/// the four intermediate vintages.
 #[inline]
 pub fn evaluate_garleanu_kogan_panageas_displacement_risk_sdf<T: Real>(
     cfg: &GarleanuKoganPanageasDisplacementRiskSdfConfig<T>,
@@ -624,19 +657,11 @@ pub fn evaluate_garleanu_kogan_panageas_displacement_risk_sdf<T: Real>(
     let sigma_x = cfg.neutral_productivity_volatility;
     let phi_g = cfg.growth_option_share;
 
-    // Standard neutral productivity shock carries positive market price of risk
     let neutral_productivity_market_price = gamma * sigma_x;
-
-    // Embodied frontier innovation u_t benefits newly arriving cohorts (rate nu), eroding the consumption share
-    // of existing agents -> existing agents assign HIGH marginal utility to high-innovation states -> lambda_u < 0!
-    let displacement_risk_negative_market_price = -gamma * nu * sigma_u * T::from_f64(1.8);
-
-    // Growth firms load positively on frontier innovation u_t (acting as a hedge against displacement risk),
-    // earning lower expected returns than mature value firms whose cash flows are displaced by new cohorts.
+    let displacement_risk_negative_market_price = -gamma * nu * sigma_u * 1.8;
     let growth_firm_displacement_hedge_discount =
         phi_g * sigma_u * displacement_risk_negative_market_price;
-    let displacement_value_minus_growth_spread =
-        -growth_firm_displacement_hedge_discount * (T::from_f64(1.0) + T::from_f64(0.5) * nu);
+    let displacement_value_minus_growth_spread = -growth_firm_displacement_hedge_discount;
     let base_neutral_rp = neutral_productivity_market_price * sigma_x;
 
     let ages = [1.0, 5.0, 10.0, 20.0];
@@ -669,9 +694,9 @@ pub fn evaluate_garleanu_kogan_panageas_displacement_risk_sdf<T: Real>(
 /// Predictability in the Cross Section", *Journal of Political Economy* 122(1), 129–177.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BeloLinBazdreschLaborHiringInvestmentSdfConfig<T: Real> {
-    /// Net labor hiring rate `HN_t = \Delta N_t / N_{t-1}`.
+    /// Monthly net hires divided by beginning employment.
     pub net_labor_hiring_rate: T,
-    /// Physical capital investment rate `IK_t = I_t / K_{t-1}`.
+    /// Monthly gross investment divided by beginning capital.
     pub capital_investment_rate: T,
     /// Convex labor adjustment cost curvature `c_N > 0`.
     pub labor_adjustment_convexity: T,
@@ -690,70 +715,67 @@ pub struct BeloLinBazdreschHiringPortfolioPoint<T: Real> {
     pub hiring_rate: T,
     /// Shadow value of marginal worker `q_N(hn_k)`.
     pub marginal_worker_shadow_q: T,
-    /// Implied expected stock return `E_t[R_{t+1}^S(hn_k)]`.
+    /// NaN without firm shock exposures.
     pub expected_stock_return: T,
 }
 
 /// Output report for [`evaluate_belo_lin_bazdresch_labor_hiring_investment_sdf`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BeloLinBazdreschLaborHiringInvestmentSdfReport<T: Real> {
-    /// Marginal shadow value of labor `q_N = 1 + c_N * HN_t`.
+    /// Convex marginal hiring cost in units of the labor numeraire.
     pub marginal_labor_tobin_q: T,
     /// Marginal shadow value of capital `q_K = 1 + c_K * IK_t`.
     pub marginal_capital_tobin_q: T,
-    /// Expected return on the firm's equity under Q-theory with quasi-fixed labor (`E_t[R_{t+1}^S]`).
+    /// NaN without firm shock exposures.
     pub expected_equity_return: T,
-    /// Low-hiring minus High-hiring cross-sectional return spread (`E[R_{\text{Low HN}} - R_{\text{High HN}}] > 0`).
+    /// NaN without portfolio shock exposures.
     pub low_minus_high_hiring_return_spread: T,
     /// 4-portfolio hiring-rate return profile (`hn_k in {-0.05, 0.02, 0.10, 0.22}`).
     pub hiring_profile: [BeloLinBazdreschHiringPortfolioPoint<T>; 4],
 }
 
-/// Evaluates Belo, Lin & Bazdresch (2014) labor hiring and investment Q-theory return predictability.
+/// [Belo, Lin & Bazdresch, equations (2)–(6) and Table 5](https://www.anderson.ucla.edu/documents/sites/about/clubs/asam/3-Labor-Hiring-Investment-and-Stock-Return-Predictability-in-the-Cross-Section.pdf#page=17).
+/// Evaluate the convex components at the mean cost shock. Gross hires
+/// include replacements for the monthly 1% quit rate. Disinvestment
+/// cannot exceed the stock after 1% monthly depreciation.
+/// Only capital includes a unit purchase cost.
+/// Fixed costs at inaction and the return exposures of equation (16)
+/// require additional inputs.
 #[inline]
 pub fn evaluate_belo_lin_bazdresch_labor_hiring_investment_sdf<T: Real>(
     cfg: &BeloLinBazdreschLaborHiringInvestmentSdfConfig<T>,
 ) -> BeloLinBazdreschLaborHiringInvestmentSdfReport<T> {
-    let hn = cfg.net_labor_hiring_rate;
-    let ik = cfg.capital_investment_rate;
-    let c_n = cfg.labor_adjustment_convexity;
-    let c_k = cfg.capital_adjustment_convexity;
-    let op_lev = cfg.labor_operating_leverage;
-    let lam_z = cfg.productivity_risk_price;
-
-    // Marginal Tobin's q for labor and capital increase with hiring rate HN and investment rate IK:
-    let marginal_labor_tobin_q = T::from_f64(1.0) + c_n * hn;
-    let marginal_capital_tobin_q = T::from_f64(1.0) + c_k * ik;
-    let weighted_qk = T::from_f64(0.45) * marginal_capital_tobin_q;
-    let levered_lam_z = lam_z * (T::from_f64(1.0) + op_lev);
-
-    // Under Q-theory, higher current hiring/investment implies a higher denominator (marginal cost 1 + c_N HN_t),
-    // compressing the required expected return (discount rate channel):
-    let composite_q = T::from_f64(0.55) * marginal_labor_tobin_q + weighted_qk;
-    let expected_equity_return = levered_lam_z / composite_q;
-
-    let hiring_grid = [-0.05, 0.02, 0.10, 0.22];
-    let hiring_profile = core::array::from_fn(|i| {
-        let hnk = T::from_f64(hiring_grid[i]);
-        let qn_k = T::from_f64(1.0) + c_n * hnk;
-        let q_comp_k = T::from_f64(0.55) * qn_k + weighted_qk;
-        let expected_stock_return = levered_lam_z / q_comp_k;
-        BeloLinBazdreschHiringPortfolioPoint {
-            hiring_rate: hnk,
-            marginal_worker_shadow_q: qn_k,
-            expected_stock_return,
+    let na = T::from_f64(f64::NAN);
+    let cn = cfg.labor_adjustment_convexity;
+    let ck = cfg.capital_adjustment_convexity;
+    let investment = cfg.capital_investment_rate;
+    let labor_q = |rate: T| {
+        if nonnegative(cn) && rate.val() >= -1. && rate.val().is_finite() {
+            cn * (rate + 0.01)
+        } else {
+            na
         }
-    });
-
-    let low_minus_high_hiring_return_spread =
-        hiring_profile[0].expected_stock_return - hiring_profile[3].expected_stock_return;
-
+    };
     BeloLinBazdreschLaborHiringInvestmentSdfReport {
-        marginal_labor_tobin_q,
-        marginal_capital_tobin_q,
-        expected_equity_return,
-        low_minus_high_hiring_return_spread,
-        hiring_profile,
+        marginal_labor_tobin_q: labor_q(cfg.net_labor_hiring_rate),
+        marginal_capital_tobin_q: if nonnegative(ck)
+            && investment.val().is_finite()
+            && investment.val() >= -0.99
+        {
+            ck.mul_add(investment, T::one())
+        } else {
+            na
+        },
+        expected_equity_return: na,
+        low_minus_high_hiring_return_spread: na,
+        hiring_profile: [-0.05, 0.02, 0.10, 0.22].map(|h| {
+            let hiring_rate = T::from_f64(h);
+            BeloLinBazdreschHiringPortfolioPoint {
+                hiring_rate,
+                marginal_worker_shadow_q: labor_q(hiring_rate),
+                expected_stock_return: na,
+            }
+        }),
     }
 }
 
@@ -809,10 +831,9 @@ pub struct AiCroceLiIntangibleCapitalSdfReport<T: Real> {
     pub intangible_quartile_expected_returns: [T; 4],
 }
 
-/// Evaluates the Ai, Croce & Li (2013) general equilibrium intangible capital
-/// model where intangible organizational growth options hedge positive long-run
-/// productivity shocks, generating a lower risk exposure for growth firms than
-/// tangible-intensive value firms.
+/// Quartile illustration with common short-run risk. Value and growth
+/// are the first and fourth intangible-intensity quartiles. Only the
+/// difference in their long-run exposures contributes to HML.
 #[inline]
 pub fn evaluate_ai_croce_li_intangible_capital_growth_option_sdf<T: Real>(
     cfg: &AiCroceLiIntangibleCapitalSdfConfig<T>,
@@ -834,23 +855,17 @@ pub fn evaluate_ai_croce_li_intangible_capital_growth_option_sdf<T: Real>(
     let rp_long_o = beta_o * lr_risk;
     let base_short = lam_a * T::from_f64(0.45);
 
-    let ret_val = base_short + T::from_f64(0.85) * rp_long_k + T::from_f64(0.15) * rp_long_o;
-    let ret_gro = base_short + T::from_f64(0.25) * rp_long_k + T::from_f64(0.75) * rp_long_o;
-    let hml = (ret_val - ret_gro) * (T::from_f64(0.7) + T::from_f64(0.5) * wk);
-
-    let shares_k = [0.85_f64, 0.65, 0.45, 0.25];
-    let wk_mult = T::from_f64(0.8) + T::from_f64(0.3) * wk;
-    let q_rets: [T; 4] = std::array::from_fn(|idx| {
-        let sk_t = T::from_f64(shares_k[idx]) * wk_mult;
-        let so_t = T::one() - sk_t;
-        base_short + sk_t * rp_long_k + so_t * rp_long_o
-    });
+    // Q1 and Q4 are the two legs of the reported long-short portfolio.
+    let share_scale = T::from_f64(0.8) + wk * 0.3;
+    let shares = [0.85, 0.65, 0.45, 0.25].map(|s| share_scale * s);
+    let q_rets = shares.map(|s| base_short + s * rp_long_k + (T::one() - s) * rp_long_o);
+    let hml = (shares[0] - shares[3]) * (beta_k - beta_o) * lr_risk;
 
     AiCroceLiIntangibleCapitalSdfReport {
         tangible_assets_in_place_beta: beta_k,
         intangible_growth_option_beta: beta_o,
-        value_firm_expected_excess_return: ret_val,
-        growth_firm_expected_excess_return: ret_gro,
+        value_firm_expected_excess_return: q_rets[0],
+        growth_firm_expected_excess_return: q_rets[3],
         value_minus_growth_risk_premium: hml,
         intangible_quartile_expected_returns: q_rets,
     }
@@ -869,9 +884,9 @@ pub struct EisfeldtPapanikolaouOrgCapitalSdfConfig<T: Real> {
     pub key_talent_outside_option_sensitivity: T,
     /// Frontier technology shock volatility $\sigma_z$.
     pub frontier_technology_shock_volatility: T,
-    /// Market price of frontier technology shock risk $\lambda_z > 0$.
+    /// Magnitude of the negative frontier risk price.
     pub frontier_shock_risk_price: T,
-    /// Aggregate disembodied productivity risk price $\lambda_a$.
+    /// Common premium for disembodied productivity exposure.
     pub aggregate_productivity_risk_price: T,
 }
 
@@ -898,50 +913,62 @@ pub struct EisfeldtPapanikolaouOrgCapitalSdfReport<T: Real> {
     pub low_org_capital_expected_return: T,
     /// Equilibrium Organization-Minus-Physical Capital return spread $OMK = \mathbb{E}[R_{Q5} - R_{Q1}] > 0$.
     pub omk_organization_capital_spread: T,
-    /// Implied executive/key-talent compensation share sensitivity to frontier shocks.
+    /// Local compensation response to a one-standard-deviation frontier shock.
     pub talent_compensation_rent_share: T,
-    /// Expected excess return across 4 organization-capital intensity quartiles `[Q1 (Low), Q2, Q3, Q4 (High)]`.
+    /// Expected returns at O/K of 0.2, 0.45, 0.75 and 1.15 under equal unit values.
     pub org_capital_quartile_returns: [T; 4],
 }
 
-/// Evaluates the Eisfeldt & Papanikolaou (2013) production-based asset pricing
-/// model where organization capital embodied in key talent exposes shareholders
-/// to frontier technology shocks via employees' outside options.
+/// [Eisfeldt & Papanikolaou, equations (14)–(15)](https://dimitris-papanikolaou.github.io/website/assets/papers/OrganizationCapital.pdf#page=15).
+/// Better outside options for key talent reduce shareholder value.
+/// Here the supplied sensitivity is per unit of organization value.
+/// For the firm and four scenarios use equal unit market values of
+/// physical and organization capital. For the two benchmark portfolios
+/// use the organization value shares in Table III, panel B.
 #[inline]
 pub fn evaluate_eisfeldt_papanikolaou_organization_capital_sdf<T: Real>(
     cfg: &EisfeldtPapanikolaouOrgCapitalSdfConfig<T>,
 ) -> EisfeldtPapanikolaouOrgCapitalSdfReport<T> {
-    let ok_rat = cfg.organization_to_physical_capital_ratio;
-    let theta_tal = cfg.key_talent_outside_option_sensitivity;
-    let sig_z = cfg.frontier_technology_shock_volatility;
-    let lam_z = cfg.frontier_shock_risk_price;
-    let lam_a = cfg.aggregate_productivity_risk_price;
-
-    let org_weight = ok_rat / (T::one() + ok_rat);
-    let beta_z = theta_tal * org_weight * (T::one() + T::from_f64(1.2) * sig_z);
-    let rent_share = theta_tal * org_weight * sig_z;
-
-    let frontier_unit_prem = lam_z * sig_z;
-    let frontier_prem = theta_tal * frontier_unit_prem;
-    let ret_low = lam_a + T::from_f64(0.15) * frontier_prem;
-    let ret_high = lam_a + (T::from_f64(0.15) + T::from_f64(1.35) * org_weight) * frontier_prem;
-    let omk = ret_high - ret_low;
-
-    let ok_grid = [0.20_f64, 0.45, 0.75, 1.15];
-    let ok_mult = T::from_f64(0.7) + T::from_f64(0.4) * ok_rat;
-    let q_rets: [T; 4] = std::array::from_fn(|idx| {
-        let ok_t = T::from_f64(ok_grid[idx]) * ok_mult;
-        let ow = ok_t / (T::one() + ok_t);
-        lam_a + (T::from_f64(0.15) + T::from_f64(1.35) * ow) * frontier_prem
-    });
-
+    let ratio = cfg.organization_to_physical_capital_ratio;
+    let theta = cfg.key_talent_outside_option_sensitivity;
+    let sigma = cfg.frontier_technology_shock_volatility;
+    let price = cfg.frontier_shock_risk_price;
+    let common = cfg.aggregate_productivity_risk_price;
+    let na = T::from_f64(f64::NAN);
+    let sensitivity = if nonnegative(theta) && nonnegative(ratio) {
+        weighted_share(theta, ratio, T::one())
+    } else {
+        na
+    };
+    let priced = [theta, sigma, price].into_iter().all(nonnegative);
+    let premium = |base, weight| {
+        if priced {
+            T::sum_products(&[
+                (ScaledJetCoeff::from_f64(1.), [base, T::one(), T::one()]),
+                (ScaledJetCoeff::from_f64(weight), [theta, sigma, price]),
+            ])
+        } else {
+            na
+        }
+    };
+    const LOW: f64 = 0.0403;
+    const HIGH: f64 = 0.373;
     EisfeldtPapanikolaouOrgCapitalSdfReport {
-        frontier_shock_exposure_beta: beta_z,
-        high_org_capital_expected_return: ret_high,
-        low_org_capital_expected_return: ret_low,
-        omk_organization_capital_spread: omk,
-        talent_compensation_rent_share: rent_share,
-        org_capital_quartile_returns: q_rets,
+        frontier_shock_exposure_beta: -sensitivity,
+        high_org_capital_expected_return: premium(common, HIGH),
+        low_org_capital_expected_return: premium(common, LOW),
+        omk_organization_capital_spread: premium(T::zero(), HIGH - LOW),
+        talent_compensation_rent_share: if nonnegative(sigma) && sensitivity.val().is_finite() {
+            if (theta.val() * sigma.val()).is_finite() {
+                weighted_share(theta * sigma, ratio, T::one())
+            } else {
+                sensitivity * sigma
+            }
+        } else {
+            na
+        },
+        org_capital_quartile_returns: [0.20, 0.45, 0.75, 1.15]
+            .map(|ok| premium(common, ok / (1. + ok))),
     }
 }
 
@@ -963,62 +990,59 @@ pub struct LinPalazzoYangOldCapitalAgeSdfConfig<T: Real> {
 /// Report for the Lin, Palazzo & Yang (2020) old-capital age & technology adoption SDF engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinPalazzoYangOldCapitalAgeSdfReport<T: Real> {
-    /// Technology replacement hazard rate $h_{\text{adopt}}(\text{Age}_i) \in (0, 1)$.
+    /// NaN. Age alone does not determine the adoption policy.
     pub technology_adoption_hazard: T,
-    /// Exposure beta to frontier embodied technology shocks $\beta_{i,\varepsilon} > 0$.
+    /// NaN without firm return covariances.
     pub frontier_obsolescence_beta: T,
-    /// Firm expected equity excess return $\mathbb{E}[R_i^e]$ (annualized).
+    /// NaN without firm return covariances.
     pub firm_expected_excess_return: T,
-    /// Old-Minus-Young ($OMY$) capital-age return spread $\mathbb{E}[R_{\text{Old}} - R_{\text{Young}}]$ (in bps).
+    /// Frontier contribution is zero when unpriced, otherwise NaN.
     pub old_minus_young_capital_spread_bps: T,
-    /// Expected excess return profile across capital-age quartiles `[3Y, 6Y, 10Y, 15Y]`.
+    /// NaN for the four portfolios without return covariances.
     pub capital_age_quartile_returns: [T; 4],
 }
 
-/// Evaluates the Lin, Palazzo & Yang (2020) vintage capital age and endogenous technology adoption SDF model.
-///
-/// Reference: Lin, X., Palazzo, D. & Yang, F. (2020), *"The Risks of Old Capital Age: Asset Pricing
-/// Implications of Technology Adoption"*, *Journal of Monetary Economics* 115, 145–161.
+impl<T: Real> LinPalazzoYangOldCapitalAgeSdfConfig<T> {
+    /// Capital relative to the technology frontier at this mean vintage
+    /// age. Invert [Lin, Palazzo & Yang, equation (13)](https://business.gwu.edu/sites/g/files/zaxdzs5326/files/Xiaoji%20Lin%20-%20GWSB%20Finance%20Department%202018%20Seminar%20Series%20paper.pdf#page=14)
+    /// with quarterly depreciation 2.8% and annual log frontier growth 2%.
+    pub fn try_vintage_capital_ratio(&self) -> Result<T, ModelsError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let age = self.firm_capital_age_years;
+            if !age.all_lanes_finite() || age.val() < 0. {
+                return Err(ModelsError::InvalidInput("invalid capital age"));
+            }
+            let decay = 4. * (-0.028_f64).ln_1p() - 0.02;
+            let ratio = (age * decay).exp();
+            if ratio.val() > 0. && ratio.all_lanes_finite() {
+                Ok(ratio)
+            } else {
+                Err(ModelsError::InvalidInput(
+                    "unrepresentable vintage capital ratio",
+                ))
+            }
+        })
+    }
+}
+
+/// Lin, Palazzo & Yang, equations (11)–(14). Adoption needs the
+/// optimal policy given productivity, installed capital and the frontier
+/// innovation. A return premium also requires exposure to each shock.
+/// For the identified age calculation use
+/// [`LinPalazzoYangOldCapitalAgeSdfConfig::try_vintage_capital_ratio`].
 #[inline]
 pub fn evaluate_lin_palazzo_yang_old_capital_mortality_sdf<T: Real>(
     cfg: &LinPalazzoYangOldCapitalAgeSdfConfig<T>,
 ) -> LinPalazzoYangOldCapitalAgeSdfReport<T> {
-    let age = cfg.firm_capital_age_years.max_val(T::from_f64(0.5));
-    let sig_eps = cfg.frontier_tech_volatility.max_val(T::from_f64(0.02));
-    let f_adopt = cfg.adoption_fixed_cost.max_val(T::from_f64(0.05));
-    let m_old = cfg.old_capital_operating_cost.max_val(T::from_f64(0.01));
-    let lam_eps = cfg.embodied_tech_risk_price.max_val(T::from_f64(0.05));
-    let base_scrap = (T::one() + T::from_f64(1.8) * m_old)
-        * (T::one() + T::from_f64(1.2) * sig_eps)
-        / (T::one() + T::from_f64(1.5) * f_adopt);
-    let q_num_base = T::from_f64(0.82) * (T::one() + T::from_f64(1.5) * m_old);
-
-    let eval_at_age = |a_yr: T| -> (T, T, T) {
-        let age_norm = a_yr / T::from_f64(10.0);
-        let adopt_drive = age_norm * base_scrap;
-        let hazard = T::one() - (-T::from_f64(0.32) * adopt_drive).exp();
-        let beta_obs = T::from_f64(0.45) + q_num_base * age_norm + T::from_f64(0.35) * hazard
-            - T::from_f64(0.15) * f_adopt;
-        let er = T::from_f64(0.042) + beta_obs * sig_eps * lam_eps;
-        (hazard, beta_obs, er)
-    };
-
-    let (technology_adoption_hazard, frontier_obsolescence_beta, firm_expected_excess_return) =
-        eval_at_age(age);
-
-    let age_grid = [3.0, 6.0, 10.0, 15.0];
-    let capital_age_quartile_returns: [T; 4] =
-        std::array::from_fn(|idx| eval_at_age(T::from_f64(age_grid[idx])).2);
-
-    let old_minus_young_capital_spread_bps =
-        T::from_f64(1e4) * (capital_age_quartile_returns[3] - capital_age_quartile_returns[0]);
-
+    let na = T::from_f64(f64::NAN);
+    let unpriced =
+        cfg.frontier_tech_volatility.val() == 0. || cfg.embodied_tech_risk_price.val() == 0.;
     LinPalazzoYangOldCapitalAgeSdfReport {
-        technology_adoption_hazard,
-        frontier_obsolescence_beta,
-        firm_expected_excess_return,
-        old_minus_young_capital_spread_bps,
-        capital_age_quartile_returns,
+        technology_adoption_hazard: na,
+        frontier_obsolescence_beta: na,
+        firm_expected_excess_return: na,
+        old_minus_young_capital_spread_bps: if unpriced { T::zero() } else { na },
+        capital_age_quartile_returns: [na; 4],
     }
 }
 
@@ -1029,9 +1053,9 @@ pub fn evaluate_lin_palazzo_yang_old_capital_mortality_sdf<T: Real>(
 /// Asset Pricing Model"*, *Journal of Finance* 72(5), 2131–2178.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KuehnSimutinWangLaborSearchCapmConfig<T> {
-    /// Aggregate vacancy-to-unemployment labor market tightness $\theta_t = V_t / U_t > 0$.
+    /// Nonnegative vacancy-to-unemployment ratio $\theta_t = V_t / U_t$.
     pub vacancy_to_unemployment_tightness: T,
-    /// Aggregate Diamond–Mortensen–Pissarides matching efficiency innovation $\Delta \ln \mu_t$.
+    /// Log matching efficiency relative to the zero-shock baseline.
     pub matching_efficiency_shock: T,
     /// Firm hiring replacement and search cost intensity $\eta_i > 0$.
     pub firm_hiring_replacement_intensity: T,
@@ -1044,50 +1068,54 @@ pub struct KuehnSimutinWangLaborSearchCapmConfig<T> {
 /// Output report for the Kuehn–Simutin–Wang (2017) Labor Search CAPM engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KuehnSimutinWangLaborSearchCapmReport<T> {
-    /// Equilibrium worker job-finding rate $f(\theta_t) = \mu_t \theta_t^{1/2}$.
+    /// Monthly worker job-finding rate from the calibrated matching function.
     pub job_finding_rate: T,
-    /// Firm return sensitivity (negative loading) to labor market tightness shocks $\beta_{i, \theta}$.
+    /// Labor tightness loading, unavailable without return exposures.
     pub labor_tightness_beta: T,
-    /// Risk premium component from aggregate matching efficiency shocks (bps).
+    /// Matching component (bp), unavailable without return exposures.
     pub matching_efficiency_risk_premium_bps: T,
-    /// Total Labor-CAPM expected equity excess return (bps).
+    /// NaN without the two factor prices and conditional betas.
     pub expected_equity_excess_return_bps: T,
 }
 
-/// Evaluates the Kuehn–Simutin–Wang (2017) labor search tightness SDF and Labor CAPM model.
-#[inline(always)]
+/// [Kuehn, Simutin & Wang, equations (13)–(14) and Table VIII](https://www.ecgi.global/sites/default/files/A%20Labor%20Capital%20Asset%20Pricing%20Model.pdf#page=16).
+/// The job-finding rate is matches per unemployed worker, θ times
+/// the vacancy filling rate. A current efficiency realization does
+/// not identify the loadings in equations (26)–(27). The isolated
+/// hiring channel is absent when there are no hires.
+#[inline]
 pub fn evaluate_kuehn_simutin_wang_labor_search_tightness_sdf<T: Real>(
     cfg: &KuehnSimutinWangLaborSearchCapmConfig<T>,
 ) -> KuehnSimutinWangLaborSearchCapmReport<T> {
-    let theta = cfg
-        .vacancy_to_unemployment_tightness
-        .max_val(T::from_f64(0.05));
-    let dm = cfg.matching_efficiency_shock;
-    let hire_int = cfg
-        .firm_hiring_replacement_intensity
-        .max_val(T::from_f64(0.05));
-    let beta_m = cfg.market_factor_beta;
-    let kappa_v = cfg.vacancy_posting_cost_ratio.max_val(T::from_f64(0.02));
-
-    let job_finding_rate = T::from_f64(0.45) * dm.exp() * theta.sqrt();
-    let vacancy_filling_rate = job_finding_rate / theta;
-    let marginal_hiring_cost = kappa_v / vacancy_filling_rate;
-    let labor_tightness_beta =
-        -hire_int * marginal_hiring_cost * (T::one() + T::from_f64(0.35) * theta);
-    let matching_efficiency_risk_premium_bps = T::from_f64(185.0)
-        * hire_int
-        * (T::one() - T::from_f64(2.2) * dm)
-        * (T::one() + T::from_f64(0.6) * kappa_v);
-    let tightness_factor_price_bps = T::from_f64(-240.0) * (T::one() + T::from_f64(0.25) * theta);
-    let expected_equity_excess_return_bps = T::from_f64(520.0) * beta_m
-        + labor_tightness_beta * tightness_factor_price_bps
-        + matching_efficiency_risk_premium_bps;
-
+    const XI: f64 = 1.27;
+    let theta = cfg.vacancy_to_unemployment_tightness;
+    let shock = cfg.matching_efficiency_shock;
+    let na = T::from_f64(f64::NAN);
+    let rate = if nonnegative(theta) && shock.val().is_finite() {
+        if theta.val() <= 1. {
+            // Taking log(theta) loses curvature as vacancies become scarce.
+            let log_fill = if theta.val() == 0. {
+                shock
+            } else {
+                shock - theta.powf(XI).ln_1p() / XI
+            };
+            apply_log_growth(theta, log_fill)
+        } else {
+            (shock - theta.powf(-XI).ln_1p() / XI).exp()
+        }
+    } else {
+        na
+    };
+    let loading = if cfg.firm_hiring_replacement_intensity.val() == 0. {
+        T::zero()
+    } else {
+        na
+    };
     KuehnSimutinWangLaborSearchCapmReport {
-        job_finding_rate,
-        labor_tightness_beta,
-        matching_efficiency_risk_premium_bps,
-        expected_equity_excess_return_bps,
+        job_finding_rate: rate,
+        labor_tightness_beta: loading,
+        matching_efficiency_risk_premium_bps: loading,
+        expected_equity_excess_return_bps: na,
     }
 }
 
@@ -1098,7 +1126,7 @@ pub fn evaluate_kuehn_simutin_wang_labor_search_tightness_sdf<T: Real>(
 /// Expected Stock Returns"*, *Journal of Political Economy* 117(5), 941–986.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GomesKoganYogoDurableGoodsOutputSdfConfig<T> {
-    /// Durable goods expenditure-to-stock ratio $E^d_t / D_t > 0$.
+    /// Current durable expenditure divided by end-of-period stock, strictly between zero and one.
     pub durable_expenditure_to_stock_ratio: T,
     /// Non-durable consumption growth rate $\Delta c_t$.
     pub nondurable_consumption_growth: T,
@@ -1123,35 +1151,36 @@ pub struct GomesKoganYogoDurableGoodsOutputSdfReport<T> {
     pub sector_expected_excess_return_bps: T,
 }
 
-/// Evaluates the Gomes–Kogan–Yogo (2009) durable-goods output cyclicality SDF model.
+/// [Gomes, Kogan & Yogo, equation (1)](https://web.mit.edu/lkogan2/www/Papers/GKY_2009.pdf#page=20)
+/// gives $D_t=(1-\delta)D_{t-1}+E_t$. Thus the expenditure multiplier
+/// is $D_{t-1}/E_t$. Both the end-of-period expenditure ratio and
+/// depreciation must lie strictly between zero and one. The illustrative
+/// substitution response affects the kernel loading separately.
 #[inline]
 pub fn evaluate_gomes_kogan_yogo_durable_output_cyclicality_sdf<T: Real>(
     cfg: &GomesKoganYogoDurableGoodsOutputSdfConfig<T>,
 ) -> GomesKoganYogoDurableGoodsOutputSdfReport<T> {
-    let exp_ratio = cfg
-        .durable_expenditure_to_stock_ratio
-        .max_val(T::from_f64(0.05));
+    let exp_ratio = positive_or(cfg.durable_expenditure_to_stock_ratio, 0.05);
     let dc = cfg.nondurable_consumption_growth;
     let delta_d = cfg
         .durable_depreciation_rate
-        .max_val(T::from_f64(0.02))
-        .min_val(T::from_f64(0.50));
+        .max_val(T::zero())
+        .min_val(T::one());
     let elast = cfg
         .durable_nondurable_substitution_elasticity
-        .max_val(T::from_f64(0.15));
+        .max_val(T::zero());
     let beta_dur = cfg.sector_output_durability_beta.max_val(T::zero());
 
     let durable_demand_amplification_multiplier =
-        (T::one() + T::from_f64(0.85) * elast) / (exp_ratio + T::from_f64(0.35) * delta_d);
-    let durable_sdf_kernel_volatility = T::from_f64(0.28)
-        * (T::one() + T::from_f64(0.14) * durable_demand_amplification_multiplier
-            - T::from_f64(3.2) * dc);
+        (T::one() - exp_ratio) / ((T::one() - delta_d) * exp_ratio);
+    let demand_loading = (T::one() + elast * 0.85) * durable_demand_amplification_multiplier;
+    let kernel_loading = (T::one() + demand_loading * 0.14 - dc * 3.2) * 0.28;
+    let durable_sdf_kernel_volatility = kernel_loading.abs();
     let durable_minus_nondurable_spread_bps = T::from_f64(68.0)
         * durable_demand_amplification_multiplier
-        * durable_sdf_kernel_volatility
+        * kernel_loading
         * (T::one() + T::from_f64(0.8) * delta_d);
-    let base_nondurable_premium_bps =
-        T::from_f64(410.0) * durable_sdf_kernel_volatility + T::from_f64(180.0);
+    let base_nondurable_premium_bps = T::from_f64(410.0) * kernel_loading + T::from_f64(180.0);
     let sector_expected_excess_return_bps =
         base_nondurable_premium_bps + beta_dur * durable_minus_nondurable_spread_bps;
 
@@ -1170,13 +1199,13 @@ pub fn evaluate_gomes_kogan_yogo_durable_output_cyclicality_sdf<T: Real>(
 /// *Review of Economic Dynamics* 17(1), 150–169.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BeloLinVitorinoBrandCapitalSdfConfig<T> {
-    /// Advertising-to-brand-capital investment rate $A_t / B_t > 0$.
+    /// Monthly advertising divided by beginning brand capital.
     pub advertising_to_brand_capital_rate: T,
     /// Brand capital to physical capital intensity ratio $B_t / K_t > 0$.
     pub brand_to_physical_capital_ratio: T,
-    /// Brand capital depreciation / obsolescence rate $\delta_B \in (0, 1)$.
+    /// Monthly depreciation, which affects the next stock.
     pub brand_depreciation_rate: T,
-    /// Convex brand adjustment cost parameter $\theta_B > 0$.
+    /// Nonnegative brand adjustment cost convexity.
     pub brand_adjustment_convexity: T,
     /// Aggregate productivity shock beta $\beta_z > 0$.
     pub aggregate_productivity_beta: T,
@@ -1187,54 +1216,58 @@ pub struct BeloLinVitorinoBrandCapitalSdfConfig<T> {
 pub struct BeloLinVitorinoBrandCapitalSdfReport<T> {
     /// Shadow value (marginal $q_B$) of installed brand capital.
     pub marginal_q_brand_capital: T,
-    /// Intangible brand share of total firm market value.
+    /// Brand share of the two installed stocks at marginal cost.
     pub brand_value_share_of_firm: T,
-    /// Brand capital operating leverage risk premium wedge (bps).
+    /// Zero without brand exposure, otherwise unavailable.
     pub brand_capital_risk_premium_bps: T,
-    /// Total expected equity excess return (bps).
+    /// NaN without an SDF covariance or a risk price.
     pub total_expected_equity_return_bps: T,
 }
 
-/// Evaluates the Belo–Lin–Vitorino (2014) brand capital accumulation and equity return SDF model.
-#[inline(always)]
+/// [Belo, Lin & Vitorino, equations (7)–(10)](https://www.maria-ana-vitorino.com/docs/BeloLinVitorino2014.pdf#page=10).
+/// Differentiate advertising plus its quadratic adjustment cost
+/// at fixed existing brand capital. For physical capital use gross
+/// replacement investment and Table 4's monthly parameters. Equation
+/// (22) additionally needs a return covariance to price equity.
+#[inline]
 pub fn evaluate_belo_lin_vitorino_brand_capital_intangible_sdf<T: Real>(
     cfg: &BeloLinVitorinoBrandCapitalSdfConfig<T>,
 ) -> BeloLinVitorinoBrandCapitalSdfReport<T> {
-    let adv_rate = cfg
-        .advertising_to_brand_capital_rate
-        .max_val(T::from_f64(0.02));
-    let bk_ratio = cfg
-        .brand_to_physical_capital_ratio
-        .max_val(T::from_f64(0.02));
-    let delta_b = cfg
-        .brand_depreciation_rate
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.65));
-    let theta_b = cfg.brand_adjustment_convexity.max_val(T::from_f64(0.20));
-    let beta_z = cfg.aggregate_productivity_beta.max_val(T::from_f64(0.10));
-
-    let marginal_q_brand_capital =
-        T::one() + theta_b * (adv_rate - T::from_f64(0.5) * delta_b).max_val(T::from_f64(0.01));
-    let brand_to_physical_value = marginal_q_brand_capital * bk_ratio;
-    let brand_value_share_of_firm =
-        brand_to_physical_value / (T::from_f64(1.15) + brand_to_physical_value);
-    let brand_capital_risk_premium_bps = T::from_f64(320.0)
-        * brand_value_share_of_firm
-        * (T::one() + T::from_f64(0.75) * delta_b + T::from_f64(0.35) * theta_b * adv_rate)
-        * beta_z;
-    let total_expected_equity_return_bps =
-        T::from_f64(480.0) * beta_z + brand_capital_risk_premium_bps;
-
+    let adv = cfg.advertising_to_brand_capital_rate;
+    let cost = cfg.brand_adjustment_convexity;
+    let bk = cfg.brand_to_physical_capital_ratio;
+    let na = T::from_f64(f64::NAN);
+    let q = if nonnegative(adv) && nonnegative(cost) {
+        cost.mul_add(adv, T::one())
+    } else {
+        na
+    };
+    let physical = T::from_f64(1. + 6. * 0.12 / 12.);
+    let share = if nonnegative(bk) && q.val() >= 1. {
+        if bk.val() > 1. {
+            weighted_share(T::one(), bk, physical / q)
+        } else {
+            // Marginal cost can overflow while the stock value remains finite.
+            let brand = if q.val().is_finite() {
+                bk * q
+            } else {
+                bk + T::sum_products(&[(ScaledJetCoeff::from_f64(1.), [bk, cost, adv])])
+            };
+            weighted_share(T::one(), brand, physical)
+        }
+    } else {
+        na
+    };
     BeloLinVitorinoBrandCapitalSdfReport {
-        marginal_q_brand_capital,
-        brand_value_share_of_firm,
-        brand_capital_risk_premium_bps,
-        total_expected_equity_return_bps,
+        marginal_q_brand_capital: q,
+        brand_value_share_of_firm: share,
+        brand_capital_risk_premium_bps: if bk.val() == 0. { T::zero() } else { na },
+        total_expected_equity_return_bps: na,
     }
 }
 
-/// Configuration for the Garlappi & Song (2017, *Review of Financial Studies*
-/// 30(4), 1192-1237) capital utilization, market power & investment shock SDF model.
+/// Configuration for the Garlappi & Song (2017, *Journal of Financial Economics*
+/// 126(3), 447–470) capital utilization and investment shock illustration.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GarlappiSongCapitalUtilizationSdfConfig<S> {
     /// Product market price-cost markup $\mu_p \ge 1$ (e.g. 1.25).
@@ -1258,27 +1291,29 @@ pub struct GarlappiSongCapitalUtilizationSdfReport<S> {
     pub ist_market_price_of_risk: S,
     /// Expected equity risk premium from utilization-adjusted IST exposure (in bps/yr).
     pub utilization_adjusted_equity_premium_bps: S,
-    /// Stochastic discount factor variance $\text{Var}(M_{t+1})$.
+    /// Variance of the single IST shock in the normalized discount factor.
     pub sdf_variance: S,
 }
 
-/// Evaluates the Garlappi & Song (2017) capital utilization & monopoly power IST SDF model.
+/// Single-factor illustration. The supplied signed beta sets the firm's
+/// own IST exposure. Utilization and the markup determine the price of
+/// that risk. A markup of one denotes perfect competition.
 #[inline]
 pub fn evaluate_garlappi_song_capital_utilization_monopoly_sdf<S: Real>(
     cfg: &GarlappiSongCapitalUtilizationSdfConfig<S>,
 ) -> GarlappiSongCapitalUtilizationSdfReport<S> {
-    let markup = cfg.monopoly_markup_ratio.max_val(S::from_f64(1.01));
-    let xi_u = cfg.utilization_elasticity_xi.max_val(S::from_f64(0.05));
-    let sig_z = cfg.ist_shock_volatility.max_val(S::from_f64(0.01));
+    let markup = cfg.monopoly_markup_ratio.max_val(S::one());
+    let xi_u = cfg.utilization_elasticity_xi.max_val(S::zero());
+    let sig_z = cfg.ist_shock_volatility.max_val(S::zero());
     let beta_i = cfg.firm_investment_beta;
-    let gamma = cfg.household_risk_aversion_gamma.max_val(S::from_f64(0.5));
+    let gamma = cfg.household_risk_aversion_gamma.max_val(S::zero());
 
     // With market power (markup > 1) and flexible utilization xi_u, positive IST shocks expand utilization & output
     let profit_share = (markup - S::one()) / markup;
     let out_elast = xi_u * (S::from_f64(0.45) + S::from_f64(1.2) * profit_share);
     let lambda_ist = gamma * sig_z * (out_elast - S::from_f64(0.18));
     let erp_bps = S::from_f64(10_000.0) * beta_i * sig_z * lambda_ist;
-    let sdf_var = lambda_ist * lambda_ist + S::from_f64(0.025) * gamma;
+    let sdf_var = lambda_ist * lambda_ist;
 
     GarlappiSongCapitalUtilizationSdfReport {
         output_ist_shock_elasticity: out_elast,
@@ -1296,59 +1331,60 @@ pub struct KoganPapanikolaouSeruStoffmanPatentSdfConfig<S> {
     pub own_patent_innovation_intensity: S,
     /// Competitor / industry-rival patent innovation intensity $\Xi_{-f,t}$ (e.g. 0.19).
     pub rival_patent_creative_destruction: S,
-    /// Creative-destruction profit erosion sensitivity $\theta_{\text{CD}} > 0$ (e.g. 0.58).
+    /// Magnitude of the negative rival slope. The one-year replication
+    /// estimate on economic patent values is 0.07279445672954349.
     pub creative_destruction_erosion_theta: S,
-    /// Aggregate technological innovation volatility $\sigma_\Xi$ (e.g. 0.12).
+    /// Aggregate innovation volatility. Does not identify firm exposure.
     pub aggregate_innovation_volatility: S,
-    /// Displacement risk price $\gamma_{\text{disp}} > 0$ (e.g. 2.8).
+    /// Displacement price. Does not identify unrelated risk premia.
     pub displacement_sdf_risk_price: S,
 }
 
 /// Output report for [`evaluate_kogan_papanikolaou_seru_stoffman_patent_innovation_sdf`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KoganPapanikolaouSeruStoffmanPatentSdfReport<S> {
-    /// Expected firm real output growth boost from own minus rival innovation (in bps/yr).
+    /// One-year log output growth contribution from patent activity (bp).
     pub net_creative_destruction_growth_bps: S,
-    /// Creative-destruction displacement beta $\beta_{\text{CD}}$.
+    /// NaN without a firm return loading. Zero for no patent exposure.
     pub creative_destruction_sdf_beta: S,
-    /// Innovation-adjusted expected equity risk premium (in bps/yr).
+    /// NaN. Output growth regressions cannot price equity.
     pub patent_innovation_equity_premium_bps: S,
-    /// Implied Tobin's $Q$ valuation ratio from patent monopoly rents.
+    /// Replacement value plus own patents per unit of book assets.
     pub patent_monopoly_tobin_q: S,
 }
 
-/// Evaluates the Kogan, Papanikolaou, Seru & Stoffman (2017) patent innovation & creative destruction SDF.
+/// KPSS (2017), equations (1), (10)–(12), Table 4(b). The own slope
+/// comes from the [replication code](https://github.com/KPSS2017/Technological-Innovation-Resource-Allocation-and-Growth-Replication-Kit/blob/fab66196e860e3cf98d2fcbd018b3fc98cb4007b/Code/FirmOutputRegressionSM.do#L9-L38).
+/// Regressing the one-year change in log output on lagged firm and rival
+/// innovation with the authors' controls gives 0.1623791654 and −0.1617654594
+/// on announcement values (148,818 observations, 1951–2010). Economic
+/// patent values include expected grants, so both slopes are multiplied
+/// by the kit's surprise share 1 − 0.55. The rival slope is user supplied.
+/// The separate Q calculation assumes other assets are worth book.
 #[inline]
 pub fn evaluate_kogan_papanikolaou_seru_stoffman_patent_innovation_sdf<S: Real>(
     cfg: &KoganPapanikolaouSeruStoffmanPatentSdfConfig<S>,
 ) -> KoganPapanikolaouSeruStoffmanPatentSdfReport<S> {
-    let xi_own = cfg
-        .own_patent_innovation_intensity
-        .max_val(S::from_f64(0.005));
-    let xi_riv = cfg
-        .rival_patent_creative_destruction
-        .max_val(S::from_f64(0.005));
-    let theta_cd = cfg
-        .creative_destruction_erosion_theta
-        .max_val(S::from_f64(0.05));
-    let sig_xi = cfg
-        .aggregate_innovation_volatility
-        .max_val(S::from_f64(0.01));
-    let gam_d = cfg.displacement_sdf_risk_price.max_val(S::from_f64(0.1));
-
-    // Own patents boost firm growth; rival patents displace incumbent market share
-    let net_growth_bps = S::from_f64(10_000.0) * (S::from_f64(0.62) * xi_own - theta_cd * xi_riv);
-    // Displacement risk loading: firms exposed to rival creative destruction have negative beta to aggregate innovation
-    let cd_beta = S::from_f64(0.85) * xi_own - S::from_f64(1.35) * theta_cd * xi_riv;
-    let erp_bps = S::from_f64(10_000.0)
-        * (S::from_f64(0.048) + gam_d * sig_xi * (S::from_f64(0.45) - S::from_f64(0.5) * cd_beta));
-    let tobin_q = S::one() + S::from_f64(2.4) * xi_own / (S::one() + theta_cd * xi_riv);
-
+    let own = cfg.own_patent_innovation_intensity;
+    let rival = cfg.rival_patent_creative_destruction;
+    let erosion = cfg.creative_destruction_erosion_theta;
+    let na = S::from_f64(f64::NAN);
+    let growth = if [own, rival, erosion].into_iter().all(nonnegative) {
+        let own_slope = S::from_f64(0.162_379_165_384_611_67 * 0.45);
+        let bps = ScaledJetCoeff::from_f64(10_000.);
+        S::sum_products(&[(bps, [own_slope, own]), (-bps, [erosion, rival])])
+    } else {
+        na
+    };
     KoganPapanikolaouSeruStoffmanPatentSdfReport {
-        net_creative_destruction_growth_bps: net_growth_bps,
-        creative_destruction_sdf_beta: cd_beta,
-        patent_innovation_equity_premium_bps: erp_bps,
-        patent_monopoly_tobin_q: tobin_q,
+        net_creative_destruction_growth_bps: growth,
+        creative_destruction_sdf_beta: if own.val() == 0. && rival.val() == 0. {
+            S::zero()
+        } else {
+            na
+        },
+        patent_innovation_equity_premium_bps: na,
+        patent_monopoly_tobin_q: if nonnegative(own) { S::one() + own } else { na },
     }
 }
 
@@ -1381,32 +1417,35 @@ pub struct KungSchmidEndogenousRdLrrSdfReport<S> {
     pub endogenous_rd_equity_risk_premium_bps: S,
 }
 
-/// Evaluates the Kung & Schmid (2015) endogenous R&D innovation & long-run risk SDF model.
+/// Variety-stock illustration based on [Kung & Schmid, equations (23)–(24)](https://conference.nber.org/confer/2012/APs12/Kung_Schmid.pdf#page=15).
+/// Normalize the current stock to output. New varieties contribute
+/// $0.28(S/Y)^\eta$ and existing varieties survive at $1-\phi$.
+/// The risk loadings are illustrative. Zero research uses the
+/// no-entry branch, where the fractional power has no finite right slope.
 #[inline]
 pub fn evaluate_kung_schmid_endogenous_rd_long_run_risk_sdf<S: Real>(
     cfg: &KungSchmidEndogenousRdLrrSdfConfig<S>,
 ) -> KungSchmidEndogenousRdLrrSdfReport<S> {
-    let s_y = cfg
-        .rd_investment_to_output_ratio
-        .max_val(S::from_f64(0.002));
+    let s_y = cfg.rd_investment_to_output_ratio;
     let eta = cfg
         .rd_innovation_elasticity_eta
-        .max_val(S::from_f64(0.10))
-        .min_val(S::from_f64(0.98));
-    let phi = cfg.patent_obsolescence_rate.max_val(S::from_f64(0.02));
-    let gamma = cfg.epstein_zin_risk_aversion.max_val(S::from_f64(1.1));
-    let ez_wedge = cfg
-        .early_resolution_preference_wedge
-        .max_val(S::from_f64(0.1));
-
-    // Endogenous variety accumulation growth: g_N = chi * (S/Y)^eta - phi
-    let gross_innov = S::from_f64(0.28) * s_y.pow(eta);
-    let net_growth_bps = S::from_f64(10_000.0) * (gross_innov - S::from_f64(0.12) * phi);
+        .max_val(S::zero())
+        .min_val(S::one());
+    let phi = cfg
+        .patent_obsolescence_rate
+        .max_val(S::zero())
+        .min_val(S::one());
+    let gamma = cfg.epstein_zin_risk_aversion.max_val(S::zero());
+    let ez_wedge = cfg.early_resolution_preference_wedge;
+    let gross_innov = if s_y.val() <= 0. {
+        S::zero()
+    } else {
+        s_y.pow(eta) * 0.28
+    };
+    let net_growth_bps = (gross_innov - phi) * 10_000.;
 
     // Lower obsolescence phi increases persistence of R&D-driven productivity growth (long-run risk channel)
     let lrr_exposure = gross_innov / (phi + S::from_f64(0.04));
-    // Calibrated long-run-risk price: the 7.5% scale is consistent with the
-    // observed innovation-premium magnitude at the reference calibration.
     let mpr_lrr =
         S::from_f64(0.075) * ez_wedge * lrr_exposure * (S::one() + S::from_f64(0.04) * gamma);
     let erp_bps = S::from_f64(10_000.0) * mpr_lrr * (S::from_f64(0.15) + lrr_exposure);
@@ -1424,13 +1463,13 @@ pub fn evaluate_kung_schmid_endogenous_rd_long_run_risk_sdf<S: Real>(
 /// overhang & real investment SDF model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GomesJermannSchmidStickyLeverageSdfConfig<S> {
-    /// Outstanding nominal corporate debt-to-output ratio $B_t / P_t Y_t$ (e.g. 0.46).
+    /// Debt divided by output valued at the expected price level (e.g. 0.46).
     pub nominal_debt_to_output_ratio: S,
-    /// Unanticipated disinflation / deflation shock $-\Delta \pi_t > 0$ (e.g. 0.018).
+    /// Signed shortfall of the price level relative to forecast, d < 1 (e.g. 0.018).
     pub unanticipated_deflation_shock: S,
     /// Debt maturity stickiness / non-retired fraction $1 - \lambda_{\text{ret}} \in (0, 1)$ (e.g. 0.82).
     pub debt_maturity_stickiness: S,
-    /// Corporate default & bankruptcy deadweight loss sensitivity $\xi_{\text{def}}$ (e.g. 0.38).
+    /// Local investment loss per extra unit of surviving real debt (e.g. 0.38).
     pub default_overhang_sensitivity: S,
     /// Stochastic discount factor real pricing kernel volatility $\sigma_M$ (e.g. 0.44).
     pub sdf_real_kernel_volatility: S,
@@ -1439,58 +1478,66 @@ pub struct GomesJermannSchmidStickyLeverageSdfConfig<S> {
 /// Output report for [`evaluate_gomes_jermann_schmid_sticky_nominal_debt_leverage_sdf`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GomesJermannSchmidStickyLeverageSdfReport<S> {
-    /// Fisher debt-deflation surge in real debt burden $\Delta(B_t / P_t)$ (in bps of output).
+    /// Change in the real burden of unretired debt (bp of output).
     pub real_debt_burden_surge_bps: S,
-    /// Sticky-leverage investment overhang wedge depressing corporate capital accumulation (in bps).
+    /// Local investment loss (bp of output), negative for a price increase.
     pub debt_overhang_investment_wedge_bps: S,
-    /// Endogenous default-spread amplification from nominal debt stickiness (in bps).
+    /// NaN. Default probabilities, recovery and debt prices are absent.
     pub sticky_debt_credit_spread_bps: S,
-    /// Equilibrium levered equity risk premium under sticky nominal debt (in bps/yr).
+    /// NaN without equity covariance. Zero for a deterministic positive SDF.
     pub sticky_leverage_equity_premium_bps: S,
 }
 
-/// Evaluates the Gomes, Jermann & Schmid (2016) sticky nominal corporate debt & debt-deflation SDF model.
+/// [Gomes, Jermann & Schmid, equation (5)](https://faculty.wharton.upenn.edu/wp-content/uploads/2016/09/GJS_2016_L.pdf#page=6).
+/// If the price level is 1 − d times forecast, surviving real debt
+/// increases by a fraction d/(1 − d). Multiply this change by the
+/// supplied marginal overhang sensitivity to get the local investment
+/// loss. A nonpositive realized price leaves both changes undefined.
 #[inline]
 pub fn evaluate_gomes_jermann_schmid_sticky_nominal_debt_leverage_sdf<S: Real>(
     cfg: &GomesJermannSchmidStickyLeverageSdfConfig<S>,
 ) -> GomesJermannSchmidStickyLeverageSdfReport<S> {
-    let b_y = cfg.nominal_debt_to_output_ratio.max_val(S::from_f64(0.05));
-    let defl = cfg.unanticipated_deflation_shock.max_val(S::from_f64(1e-4));
-    let sticky = cfg
-        .debt_maturity_stickiness
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.98));
-    let xi_def = cfg.default_overhang_sensitivity.max_val(S::from_f64(0.02));
-    let sig_m = cfg.sdf_real_kernel_volatility.max_val(S::from_f64(0.05));
-
-    // Gomes, Jermann & Schmid (2016): Unanticipated deflation increases the real burden of unretired long-term nominal debt
-    let real_surge = b_y * sticky * defl / (S::one() - S::from_f64(0.5) * defl);
-    let real_surge_bps = S::from_f64(10_000.0) * real_surge;
-
-    // Higher real debt burden distorts future investment downward (wealth transfer to bondholders at default)
-    let overhang_bps = real_surge_bps * xi_def * (S::one() + S::from_f64(0.8) * sticky);
-    let cred_spr_bps = S::from_f64(10_000.0)
-        * b_y
-        * xi_def
-        * (S::from_f64(0.025) + S::from_f64(1.4) * real_surge)
-        * (S::one() + S::from_f64(0.3) * sig_m);
-    let erp_bps = S::from_f64(10_000.0)
-        * sig_m
-        * (S::from_f64(0.11)
-            + S::from_f64(0.22) * b_y * (S::one() + sticky * defl * S::from_f64(8.0))
-            + S::from_f64(0.05) * xi_def);
-
+    let debt = cfg.nominal_debt_to_output_ratio;
+    let d = cfg.unanticipated_deflation_shock;
+    let sticky = cfg.debt_maturity_stickiness;
+    let sensitivity = cfg.default_overhang_sensitivity;
+    let na = S::from_f64(f64::NAN);
+    let change = if nonnegative(debt)
+        && (0.0..=1.0).contains(&sticky.val())
+        && d.val().is_finite()
+        && d.val() < 1.
+    {
+        let price = S::one() - d;
+        // The quotient keeps small surprises. The reciprocal keeps
+        // derivatives when a price increase overwhelms the unit term.
+        let shock = if d.val() < -1. {
+            S::one() / price - S::one()
+        } else {
+            d / price
+        };
+        S::sum_products(&[(ScaledJetCoeff::from_f64(10_000.), [debt, sticky, shock])])
+    } else {
+        na
+    };
     GomesJermannSchmidStickyLeverageSdfReport {
-        real_debt_burden_surge_bps: real_surge_bps,
-        debt_overhang_investment_wedge_bps: overhang_bps,
-        sticky_debt_credit_spread_bps: cred_spr_bps,
-        sticky_leverage_equity_premium_bps: erp_bps,
+        real_debt_burden_surge_bps: change,
+        debt_overhang_investment_wedge_bps: if change.val().is_finite() && nonnegative(sensitivity)
+        {
+            change * sensitivity
+        } else {
+            na
+        },
+        sticky_debt_credit_spread_bps: na,
+        sticky_leverage_equity_premium_bps: if cfg.sdf_real_kernel_volatility.val() == 0. {
+            S::zero()
+        } else {
+            na
+        },
     }
 }
 
-/// Configuration for the Favilukis & Lin (2016, *Journal of Political Economy*
-/// 124(3), 823-872) infrequent wage resetting, sticky labor cost operating leverage &
-/// cross-sectional equity premium SDF model.
+/// Favilukis & Lin (2016, *Review of Financial Studies* 29, 148–192),
+/// infrequent wage resetting and operating leverage.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FavilukisLinStickyWageSdfConfig<S> {
     /// Calvo wage stickiness / non-resetting fraction $\mu_{\text{wage}} \in (0, 1)$ (e.g. 0.72).
@@ -1499,7 +1546,7 @@ pub struct FavilukisLinStickyWageSdfConfig<S> {
     pub labor_cost_to_output_share: S,
     /// CES capital-labor elasticity of substitution complement $1 / \sigma_{\text{CES}}$ (e.g. 1.45).
     pub capital_labor_complementarity: S,
-    /// Aggregate productivity volatility $\sigma_Z > 0$ (e.g. 0.032).
+    /// Annual TFP volatility in output units at fixed inputs (e.g. 0.032).
     pub aggregate_tfp_volatility: S,
     /// Epstein-Zin pricing kernel market price of risk $\Lambda_M > 0$ (e.g. 0.48).
     pub sdf_market_price_of_risk: S,
@@ -1508,47 +1555,60 @@ pub struct FavilukisLinStickyWageSdfConfig<S> {
 /// Output report for [`evaluate_favilukis_lin_sticky_wage_operating_leverage_sdf`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FavilukisLinStickyWageSdfReport<S> {
-    /// Endogenous sticky-wage operating leverage multiplier $> 1$.
+    /// Local elasticity of operating profit to output.
     pub sticky_wage_operating_leverage_multiplier: S,
-    /// Procyclical profit volatility $\sigma_{\Pi}$ amplified by smooth wages.
+    /// Annual volatility of operating profit.
     pub amplified_profit_volatility: S,
-    /// Value-minus-growth labor operating leverage return spread (in bps/yr).
+    /// Sticky minus flexible wage claim, all else equal (bp per year).
     pub value_minus_growth_wage_spread_bps: S,
-    /// Equilibrium aggregate equity risk premium under sticky wages (in bps/yr).
+    /// Premium on a claim to operating profit (bp per year).
     pub sticky_wage_equity_premium_bps: S,
 }
 
-/// Evaluates the Favilukis & Lin (2016) sticky wage resetting & operating leverage SDF model.
+/// Local fixed-input experiment from [Favilukis & Lin, equations (4)–(5)
+/// and Section 3.3](https://conference.nber.org/confer/2012/APf12/Favilukis_Lin.pdf#page=9).
+/// Use constant returns and start at the competitive wage. For labor
+/// share s and inverse CES elasticity u the marginal product of labor
+/// has output elasticity (1 − u(1 − s))/s. Resetting a share
+/// 1 − μ of the wage bill gives profit elasticity (1 − μ)u + μ/(1 − s).
+/// The comparison values one-period profit claims at a common price
+/// of TFP risk. The growth comparator has fully flexible wages.
 #[inline]
 pub fn evaluate_favilukis_lin_sticky_wage_operating_leverage_sdf<S: Real>(
     cfg: &FavilukisLinStickyWageSdfConfig<S>,
 ) -> FavilukisLinStickyWageSdfReport<S> {
-    let mu_w = cfg
-        .wage_stickiness_fraction
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.98));
-    let s_lab = cfg
-        .labor_cost_to_output_share
-        .max_val(S::from_f64(0.10))
-        .min_val(S::from_f64(0.90));
-    let comp = cfg.capital_labor_complementarity.max_val(S::from_f64(0.20));
-    let sig_z = cfg.aggregate_tfp_volatility.max_val(S::from_f64(1e-3));
-    let lam_m = cfg.sdf_market_price_of_risk.max_val(S::from_f64(0.05));
-
-    // Favilukis & Lin (2016): Under frictionless spot wages, wages co-move 1-for-1 with output and hedge profits;
-    // when wages are sticky (mu_w > 0), committed wage bill acts like debt, creating operating leverage
-    let op_lev = S::one()
-        + (mu_w * s_lab / (S::one() - s_lab)) * (S::from_f64(0.6) + S::from_f64(0.4) * comp);
-    let prof_vol = sig_z * op_lev;
-    let vmg_bps = S::from_f64(10_000.0) * lam_m * sig_z * (op_lev - S::one()) * S::from_f64(1.4);
-    let erp_bps =
-        S::from_f64(10_000.0) * lam_m * prof_vol * (S::from_f64(1.2) + S::from_f64(0.25) * comp);
-
+    let mu = cfg.wage_stickiness_fraction;
+    let s = cfg.labor_cost_to_output_share;
+    let u = cfg.capital_labor_complementarity;
+    let sigma = cfg.aggregate_tfp_volatility;
+    let price = cfg.sdf_market_price_of_risk;
+    let na = S::from_f64(f64::NAN);
+    let (elasticity, wedge) =
+        if !(0.0..=1.0).contains(&mu.val()) || !(0.0..1.0).contains(&s.val()) || !nonnegative(u) {
+            (na, na)
+        } else if s.val() == 0. {
+            (S::one(), S::zero())
+        } else {
+            let one = S::one();
+            let profit = one - s;
+            let unit = ScaledJetCoeff::from_f64(1.);
+            let change =
+                S::sum_products(&[(unit, [one, one]), (-unit, [u, one]), (unit, [u, s])]) / profit;
+            ((S::one() - mu) * u + mu / profit, mu * change)
+        };
+    let valid_vol = nonnegative(sigma) && elasticity.val().is_finite();
+    let premium = |exposure| {
+        if valid_vol && price.val().is_finite() {
+            S::sum_products(&[(ScaledJetCoeff::from_f64(10_000.), [price, sigma, exposure])])
+        } else {
+            na
+        }
+    };
     FavilukisLinStickyWageSdfReport {
-        sticky_wage_operating_leverage_multiplier: op_lev,
-        amplified_profit_volatility: prof_vol,
-        value_minus_growth_wage_spread_bps: vmg_bps,
-        sticky_wage_equity_premium_bps: erp_bps,
+        sticky_wage_operating_leverage_multiplier: elasticity,
+        amplified_profit_volatility: if valid_vol { sigma * elasticity } else { na },
+        value_minus_growth_wage_spread_bps: premium(wedge),
+        sticky_wage_equity_premium_bps: premium(elasticity),
     }
 }
 
@@ -1557,13 +1617,13 @@ pub fn evaluate_favilukis_lin_sticky_wage_operating_leverage_sdf<S: Real>(
 /// adjustment costs SDF model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JermannHabitCapitalAdjustmentSdfConfig<S> {
-    /// Internal habit persistence parameter $b_{\text{habit}} \in (0, 1)$ (e.g. 0.82).
+    /// Internal habit persistence parameter $b_{\text{habit}} \in [0, 1]$ (e.g. 0.82).
     pub habit_persistence_parameter_b: S,
-    /// Inverse capital adjustment cost elasticity $1 / \xi_{\text{adj}} > 0$ (e.g. 4.35).
+    /// Inverse capital adjustment cost elasticity $1 / \xi_{\text{adj}} \ge 0$ (e.g. 4.35).
     pub capital_adjustment_curvature: S,
-    /// Aggregate productivity growth volatility $\sigma_z > 0$ (e.g. 0.018).
+    /// Annualized TFP innovation volatility $\sigma_z \ge 0$ (e.g. 0.018).
     pub productivity_shock_volatility: S,
-    /// Utility curvature parameter $\tau_{\text{util}} > 1$ (e.g. 5.0).
+    /// Utility curvature parameter $\tau_{\text{util}} > 0$ (e.g. 5.0).
     pub utility_curvature_tau: S,
     /// Financial leverage multiplier $\mathcal{L}_{\text{fin}} \ge 1$ (e.g. 1.65).
     pub financial_leverage_multiplier: S,
@@ -1572,45 +1632,123 @@ pub struct JermannHabitCapitalAdjustmentSdfConfig<S> {
 /// Output report for [`evaluate_jermann_habit_capital_adjustment_cost_sdf`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JermannHabitCapitalAdjustmentSdfReport<S> {
-    /// Marginal Tobin's $q$ volatility $\sigma_q = \sigma_I / \xi_{\text{adj}}$.
+    /// Annualized conditional log-volatility of marginal Tobin's $q$.
     pub marginal_tobins_q_volatility: S,
-    /// Stochastic discount factor volatility $\sigma_M$ amplified by habit + adjustment costs.
+    /// Annualized conditional log-volatility of the stochastic discount factor.
     pub habit_sdf_pricing_kernel_volatility: S,
-    /// Equilibrium low real risk-free rate $r_f$ (in bps/yr).
+    /// Annualized arithmetic mean real risk-free rate (bps).
     pub equilibrium_real_risk_free_rate_bps: S,
     /// Equilibrium levered production-economy equity risk premium (in bps/yr).
     pub production_habit_equity_premium_bps: S,
 }
 
-/// Evaluates the Jermann (1998) habit formation + capital adjustment cost production SDF model.
+/// Jermann (1998), linearized internal-habit economy. The quarterly
+/// calibration follows [Pfeifer's replication](https://github.com/JohannesPfeifer/DSGE_mod/blob/26c21f79e4c6a6b19b18e6330edc5b23489907a4/Jermann_1998/Jermann_1998.mod#L88-L138).
+/// Both reports use annualized innovation volatilities. Rates are four
+/// times the quarterly arithmetic mean. Equity is a leveraged claim on
+/// marginal capital, priced with a conditionally lognormal return.
+/// The paper simulates a separate stream of dividend strips.
 #[inline]
 pub fn evaluate_jermann_habit_capital_adjustment_cost_sdf<S: Real>(
     cfg: &JermannHabitCapitalAdjustmentSdfConfig<S>,
 ) -> JermannHabitCapitalAdjustmentSdfReport<S> {
-    let b_hab = cfg
+    let curvature = cfg.capital_adjustment_curvature.max_val(S::zero());
+    let habit = cfg
         .habit_persistence_parameter_b
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.95));
-    let xi_inv = cfg.capital_adjustment_curvature.max_val(S::from_f64(0.10));
-    let sig_z = cfg.productivity_shock_volatility.max_val(S::from_f64(1e-3));
-    let tau_u = cfg.utility_curvature_tau.max_val(S::from_f64(1.0));
-    let lev = cfg.financial_leverage_multiplier.max_val(S::from_f64(1.0));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let tau = positive_or(cfg.utility_curvature_tau, 1.);
+    let sigma = cfg.productivity_shock_volatility.max_val(S::zero());
+    let leverage = cfg.financial_leverage_multiplier.max_val(S::one());
 
-    // Jermann (1998): Without capital adjustment costs (xi_inv -> 0), agents smooth consumption via investment
-    // and equity returns have zero capital-gain volatility; both habit (b_hab) AND adjustment curvature (xi_inv)
-    // are jointly required to match the equity premium!
-    let adj_factor = xi_inv / (S::one() + S::from_f64(0.25) * xi_inv);
-    let sig_q = sig_z * S::from_f64(2.6) * adj_factor;
-    let hab_amp = S::one() / (S::one() - S::from_f64(0.75) * b_hab);
-    let sig_m = tau_u * sig_z * hab_amp * (S::from_f64(0.55) + S::from_f64(0.25) * adj_factor);
-    let rf_bps = S::from_f64(10_000.0) * (S::from_f64(0.032) - S::from_f64(0.045) * sig_m * sig_z);
-    let erp_bps = S::from_f64(10_000.0) * lev * sig_m * (sig_q + S::from_f64(0.8) * sig_z);
+    const G: f64 = 1.005; // gross trend growth
+    const R: f64 = 1.011138; // steady-state gross return
+    const BETA: f64 = G / R;
+    const RHO: f64 = 0.99; // log TFP persistence
+    const CAPITAL_SHARE: f64 = 0.36;
+    const DEPRECIATION: f64 = 0.025;
+    const INVESTMENT: f64 = G - 1. + DEPRECIATION;
+    const MPK: f64 = R - 1. + DEPRECIATION;
+    const OUTPUT: f64 = MPK / CAPITAL_SHARE;
+    const CONSUMPTION: f64 = OUTPUT - INVESTMENT;
+    const H: f64 = (1. - CAPITAL_SHARE) * MPK / R;
+    const V: f64 = MPK / R;
 
+    let one = S::one();
+    let lag = habit / G;
+    let lead = habit / R;
+    let marginal = tau / ((one - lag) * (one - lead));
+    let adj = curvature * (G / INVESTMENT);
+    let a = tau * (R / CONSUMPTION) + adj;
+    let b = marginal * lag * (R / CONSUMPTION);
+
+    // In x = (1-r)(1-βr)/r the homogeneous Euler equation is
+    // b x² - a x + H = 0. Factor it symmetrically to keep the two
+    // stable roots even at zero habit or a conjugate pair.
+    let d = 1. + BETA;
+    let e = (1. - BETA) * (1. - BETA);
+    let j = b * e + H;
+    let s = (j * j + a * (a * e + j * (2. * d)) + b * (16. * BETA * H)).sqrt();
+    let t = (a * a + b * 2. * (a * d + j + s - 2. * H)).sqrt();
+    let inv =
+        S::from_f64(4.) / (b * (4. * BETA) + (s + a * d + j) * (one + (b * (2. * d) + a) / t));
+    let product = b * inv;
+    let z = (one - product * BETA) * (1. - BETA);
+    let gap = inv * (2. * H) / (z + (z * z + inv * (4. * BETA * H)).sqrt());
+    let sum = one + product - gap;
+
+    // With u = sum and v = product, (1-u+v) is gap and
+    // (1-βu+β²v) is z+β*gap. These pin down consumption's
+    // loadings on capital and lagged consumption.
+    let cap = (z + gap * BETA) * (R / CONSUMPTION);
+    let past = product * BETA;
+    let delayed = past * (OUTPUT / G);
+    let annuity = gap * (1. - RHO);
+    let weight = marginal * (one + lead * (lag - past - RHO));
+    let a0 = weight * (OUTPUT / CONSUMPTION);
+    let a1 = weight * (G / CONSUMPTION) + marginal * lead * cap;
+    let b0 = delayed * H / annuity + V * RHO / (1. - RHO);
+    let b1 = adj * BETA + S::from_f64(H) / annuity;
+    // Equate marginal utility (a0-a1*capital) to the discounted
+    // capital payoff (b1*capital-b0) for a unit TFP innovation.
+    let capital = (a0 + b0) / (a1 + b1);
+    let sdf = (a0 * b1 - a1 * b0) / (a1 + b1);
+    let q = adj * capital;
+    let return_loading = q * BETA + V;
+
+    // Forecast changes in log marginal utility have AR polynomial
+    // (1-ρL)(1-sum L+product L²). The three moving average weights
+    // follow from E[Δ log λ] = log q - E[log gross capital payoff].
+    let q2 = adj * delayed;
+    let q1 = -q - q2;
+    let f1 = q1 - (q2 - q * (product + sum * RHO)) * BETA - delayed * H + sum * (V * RHO);
+    let f2 = q2 - q * product * (BETA * RHO) - product * (V * RHO);
+    // Use f(1) = sdf*annuity instead of differencing the three weights.
+    // Yule-Walker reflection coefficients give the stationary variance.
+    // Compute their complements directly for persistent productivity.
+    let k3 = product * RHO;
+    let s3 = (one - k3) * (one + k3);
+    let gap2 = (one - product) * ((one - k3) * (1. - RHO) + gap * RHO) / s3;
+    let plus2 = S::from_f64(2.) - gap2;
+    let gap1 = annuity / ((one - k3) * plus2);
+    let s1 = gap1 * (S::from_f64(2.) - gap1);
+    let weight0 = sdf * annuity - f1 * gap1 - f2 * s1 * plus2;
+    let weight1 = f1 + (one - gap1) * plus2 * f2;
+    let forecast_variance =
+        ((weight0 * weight0 / s1 + weight1 * weight1) / (gap2 * plus2) + f2 * f2) / s3;
+
+    let quarterly = sigma * 0.5;
+    let risk_free_adjustment = (forecast_variance - sdf * sdf) * quarterly * quarterly * 0.5;
+    let premium = (return_loading * quarterly * sdf * quarterly).exp_m1();
     JermannHabitCapitalAdjustmentSdfReport {
-        marginal_tobins_q_volatility: sig_q,
-        habit_sdf_pricing_kernel_volatility: sig_m,
-        equilibrium_real_risk_free_rate_bps: rf_bps,
-        production_habit_equity_premium_bps: erp_bps,
+        marginal_tobins_q_volatility: q * sigma,
+        habit_sdf_pricing_kernel_volatility: sdf.abs() * sigma,
+        equilibrium_real_risk_free_rate_bps: (risk_free_adjustment.exp_m1() * R + (R - 1.))
+            * 40_000.,
+        production_habit_equity_premium_bps: leverage
+            * premium
+            * risk_free_adjustment.exp()
+            * (40_000. * R),
     }
 }
 
@@ -1645,27 +1783,27 @@ pub struct KoganIrreversibleInvestmentSdfReport<S: Real> {
     pub conditional_equity_premium_bps: S,
 }
 
-/// Evaluates the Kogan (2004) irreversible real investment and conditional return volatility SDF.
+/// Two-trigger interpolation of [Kogan's bounded investment mechanism](https://web.mit.edu/lkogan2/www/Papers/FinalVersion_JFE2.pdf#page=16).
+/// The paper has a single switching point. Here the two specified
+/// triggers bound a logistic transition. Use $0<Q_{min}<1<Q_{max}$.
+/// The constrained branch applies at each boundary.
 #[inline]
 pub fn evaluate_kogan_real_investment_irreversibility_production_sdf<S: Real>(
     cfg: &KoganIrreversibleInvestmentSdfConfig<S>,
 ) -> KoganIrreversibleInvestmentSdfReport<S> {
-    let q_min = cfg
-        .lower_irreversibility_boundary_q
-        .max_val(S::from_f64(0.2));
-    let q_max = cfg
-        .upper_investment_trigger_q
-        .max_val(q_min + S::from_f64(0.2));
-    let width = q_max - q_min;
-
-    // Smooth logistic transition of optimal investment rate between irreversibility floor 0 and capacity cap i_max
-    let z_q =
-        (cfg.tobins_q_ratio - S::from_f64(0.5) * (q_min + q_max)) / (width * S::from_f64(0.25));
-    let inv_share = S::one() / (S::one() + (-z_q).exp());
+    let q = cfg.tobins_q_ratio;
+    let lower = cfg.lower_irreversibility_boundary_q;
+    let upper = cfg.upper_investment_trigger_q;
+    let inv_share = if q.val() <= lower.val() {
+        S::zero()
+    } else if q.val() >= upper.val() {
+        S::one()
+    } else {
+        let centered = ((q - lower) - (upper - q)) / (upper - lower);
+        centered.tanh() * (0.5 / 1_f64.tanh()) + 0.5
+    };
     let i_opt = cfg.max_investment_capacity_rate * inv_share;
 
-    // In Kogan (2004), stock return volatility is depressed inside the interior investment region
-    // and spikes near the irreversibility boundary Q_min and capacity boundary Q_max
     let interior_dampening = S::from_f64(4.0) * inv_share * (S::one() - inv_share);
     let vol_amp = S::one() + S::from_f64(0.65) * (S::one() - interior_dampening);
     let cond_vol = cfg.productivity_shock_volatility * vol_amp;
@@ -1713,28 +1851,22 @@ pub struct BoldrinChristianoFisherHabitReport<S> {
     pub production_equity_risk_premium_bps: S,
 }
 
-/// Evaluates the Boldrin, Christiano & Fisher (2001) two-sector habit-persistence
-/// production SDF, Tobin's $q$ volatility, and equity risk premium.
+/// Two-sector habit illustration with fixed leverage 1.65.
+/// Enter log consumption growth $g_c$ satisfying $b\exp(-g_c)<1$.
 #[inline]
 pub fn evaluate_boldrin_christiano_fisher_habit_multisector_production_sdf<S: Real>(
     cfg: &BoldrinChristianoFisherHabitConfig<S>,
 ) -> BoldrinChristianoFisherHabitReport<S> {
     let half = S::from_f64(0.5);
     let bps = S::from_f64(10000.0);
-    let b = cfg
-        .habit_persistence_b
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.92));
-    let xi = cfg.intersectoral_immobility.max_val(S::from_f64(0.05));
-    let sig_z = cfg.productivity_shock_volatility.max_val(S::from_f64(1e-4));
+    let b = cfg.habit_persistence_b.max_val(S::zero()).min_val(S::one());
+    let xi = cfg.intersectoral_immobility.max_val(S::zero());
+    let sig_z = cfg.productivity_shock_volatility.max_val(S::zero());
     let gc = cfg.consumption_growth_rate;
-    let beta = cfg
-        .time_discount_factor
-        .max_val(S::from_f64(0.90))
-        .min_val(S::from_f64(0.999));
+    let beta = positive_or(cfg.time_discount_factor, 0.90).min_val(S::one());
 
     let b_disc = b * (-gc).exp();
-    let surplus = (S::one() - b_disc).max_val(S::from_f64(0.04));
+    let surplus = (-b).mul_add((-gc).exp_m1(), S::one() - b);
     let gamma_eff = (S::one() + beta * b_disc * b_disc) / surplus;
 
     let sig_c = sig_z / (S::one() + half * xi);
@@ -1762,9 +1894,9 @@ pub fn evaluate_boldrin_christiano_fisher_habit_multisector_production_sdf<S: Re
 pub struct CarlsonFisherGiammarinoLeverageConfig<S: Real> {
     /// Unlevered underlying asset beta $\beta_A > 0$ (e.g., `0.85`).
     pub unlevered_asset_beta: S,
-    /// Present value of fixed operating costs relative to assets-in-place $F_{\text{op}} / V_{\text{AIP}} \in (0, 0.85)$ (e.g., `0.34`).
+    /// Present value of fixed operating costs relative to assets in place (e.g., `0.34`).
     pub operating_fixed_cost_ratio: S,
-    /// Present value of irreversible expansion growth options relative to firm value $V_{\text{GO}} / V_{\text{firm}} \in (0, 0.70)$ (e.g., `0.24`).
+    /// Value of expansion options relative to total firm value (e.g., `0.24`).
     pub growth_option_value_share: S,
     /// Expansion option elasticity $\eta_{\text{GO}} > 1$ to aggregate demand shocks (e.g., `1.85`).
     pub growth_option_elasticity: S,
@@ -1785,25 +1917,24 @@ pub struct CarlsonFisherGiammarinoLeverageReport<S: Real> {
     pub expected_equity_risk_premium: S,
 }
 
-/// Evaluates the Carlson, Fisher & Giammarino (2004) real-options asset pricing model,
-/// showing how irreversible capacity expansion converts high-elasticity growth options into
-/// fixed-cost assets-in-place, generating the empirical book-to-market value premium via
-/// endogenous operating leverage.
+/// Combine the operating-levered asset beta with the expansion option
+/// beta by value share. The fixed-cost ratio can range from zero to
+/// 0.85 and the option value share from zero to one.
 #[inline]
 pub fn evaluate_carlson_fisher_giammarino_operating_leverage_growth_option_sdf<S: Real>(
     cfg: &CarlsonFisherGiammarinoLeverageConfig<S>,
 ) -> CarlsonFisherGiammarinoLeverageReport<S> {
-    let beta_a = cfg.unlevered_asset_beta.max_val(S::from_f64(0.05));
+    let beta_a = cfg.unlevered_asset_beta;
     let f_ratio = cfg
         .operating_fixed_cost_ratio
-        .max_val(S::from_f64(0.01))
+        .max_val(S::zero())
         .min_val(S::from_f64(0.85));
     let go_share = cfg
         .growth_option_value_share
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.75));
-    let eta_go = cfg.growth_option_elasticity.max_val(S::from_f64(1.01));
-    let lam_m = cfg.aggregate_market_risk_premium.max_val(S::from_f64(1e-4));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let eta_go = cfg.growth_option_elasticity.max_val(S::one());
+    let lam_m = cfg.aggregate_market_risk_premium;
 
     let op_lev_mult = S::one() / (S::one() - f_ratio);
     let beta_aip = beta_a * op_lev_mult;
@@ -1828,11 +1959,11 @@ pub fn evaluate_carlson_fisher_giammarino_operating_leverage_growth_option_sdf<S
 /// *American Economic Review* 99(4), 1451–1483.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PastorVeronesiTechnologicalConfig<S: Real> {
-    /// Posterior mean productivity gain $\hat{\psi}_t > 0$ of the new technology (e.g., `0.032`).
+    /// Posterior mean log productivity gain of the new technology (e.g., `0.032`).
     pub posterior_productivity_mean: S,
     /// Posterior learning uncertainty variance $\hat{\sigma}_{\psi,t}^2 > 0$ about new-technology productivity (e.g., `0.018`).
     pub learning_uncertainty_variance: S,
-    /// Economy-wide adoption progress weight $\omega_{\text{adopt}} \in (0.05, 0.95)$ transitioning risk from idiosyncratic to systematic (e.g., `0.42`).
+    /// Adoption share between zero and one (e.g., `0.42`).
     pub economy_adoption_share: S,
     /// Representative agent relative risk aversion $\gamma > 1$ (e.g., `4.0`).
     pub risk_aversion_gamma: S,
@@ -1845,7 +1976,7 @@ pub struct PastorVeronesiTechnologicalConfig<S: Real> {
 pub struct PastorVeronesiTechnologicalReport<S: Real> {
     /// Convexity-driven valuation multiple $M/B$ of new-economy firms prior to full adoption.
     pub new_economy_market_to_book: S,
-    /// Systematic discount-rate beta $\beta_{\text{sys}}(\omega_{\text{adopt}})$ rising as adoption progresses.
+    /// Systematic beta relative to the old economy. Requires positive old-economy variance.
     pub adoption_systematic_beta: S,
     /// Total return volatility of new-technology stocks including Bayesian learning revisions.
     pub new_technology_return_volatility: S,
@@ -1853,54 +1984,54 @@ pub struct PastorVeronesiTechnologicalReport<S: Real> {
     pub adoption_equilibrium_risk_premium_bps: S,
 }
 
-/// Evaluates the Pástor & Veronesi (2009) technological revolution asset pricing model,
-/// explaining why new-economy stocks initially command high market-to-book multiples under
-/// idiosyncratic parameter uncertainty ($\hat{\sigma}_{\psi,t}^2$), followed by a surge in
-/// systematic beta and discount rates once large-scale adoption embeds the technology into the aggregate SDF.
+/// Discount-channel illustration of [Pástor & Veronesi, p. 1464](https://people.duke.edu/~rampini/PastorVeronesi2009.pdf#page=14).
+/// Beta regresses new returns on old. Both have the same fundamental
+/// shock and share discount news with loadings $\sqrt{14}w$ and $w$,
+/// respectively. Only the new firm bears independent private news with
+/// loading $\sqrt{14}$. Both news variances equal the supplied learning
+/// variance. The factor 14 is illustrative. For one-period log cash
+/// growth with mean $\hat\psi$, Gaussian pricing in risk-free units
+/// gives $\log(M/B)=\hat\psi+V_{new}/2-\gamma\,Cov(new,old)$.
+/// The premium is the corresponding annualized instantaneous drift.
 #[inline]
 pub fn evaluate_pastor_veronesi_technological_revolution_adoption_sdf<S: Real>(
     cfg: &PastorVeronesiTechnologicalConfig<S>,
 ) -> PastorVeronesiTechnologicalReport<S> {
-    let psi_m = cfg.posterior_productivity_mean.max_val(S::from_f64(1e-4));
-    let sig_psi2 = cfg.learning_uncertainty_variance.max_val(S::from_f64(1e-5));
-    let w_ad = cfg
+    let learning = cfg.learning_uncertainty_variance.max_val(S::zero());
+    let adoption = cfg
         .economy_adoption_share
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
-    let gam = cfg.risk_aversion_gamma.max_val(S::from_f64(0.50));
-    let sig_c = cfg.fundamental_volatility.max_val(S::from_f64(1e-3));
-
-    let sig_c2 = sig_c * sig_c;
-    let w_sig_psi2 = w_ad * sig_psi2;
-    let idio_convexity = S::from_f64(8.5) * (S::one() - w_ad) * sig_psi2;
-    let sys_discount_drag = S::from_f64(4.2) * gam * w_ad * sig_psi2;
-    let mb_ratio = S::from_f64(1.4) * (S::one() + S::from_f64(12.0) * psi_m + idio_convexity)
-        / (S::one() + sys_discount_drag);
-
-    let beta_sys = S::one() + S::from_f64(18.0) * w_sig_psi2 / sig_c2;
-    let ret_vol = (sig_c2 + S::from_f64(14.0) * sig_psi2 * (S::one() + w_ad * w_ad)).sqrt();
-    let erp_bps = S::from_f64(10_000.0) * gam * beta_sys * (sig_c2 + w_sig_psi2);
+        .max_val(S::zero())
+        .min_val(S::one());
+    let gamma = cfg.risk_aversion_gamma.max_val(S::zero());
+    let sigma = cfg.fundamental_volatility.max_val(S::zero());
+    let fundamental = sigma * sigma;
+    let shared = adoption * adoption * learning;
+    let old_variance = fundamental + shared;
+    let new_variance = fundamental + (learning + shared) * 14.;
+    let covariance = fundamental + shared * 14_f64.sqrt();
+    let premium = gamma * covariance;
+    let log_value = cfg.posterior_productivity_mean + new_variance * 0.5 - premium;
 
     PastorVeronesiTechnologicalReport {
-        new_economy_market_to_book: mb_ratio,
-        adoption_systematic_beta: beta_sys,
-        new_technology_return_volatility: ret_vol,
-        adoption_equilibrium_risk_premium_bps: erp_bps,
+        new_economy_market_to_book: log_value.exp(),
+        adoption_systematic_beta: covariance / old_variance,
+        new_technology_return_volatility: new_variance.sqrt(),
+        adoption_equilibrium_risk_premium_bps: premium * 10_000.,
     }
 }
 
 /// Input configuration for the Kogan, Papanikolaou & Stoffman (2020) technological
 /// innovation, creative destruction, and cohort consumption inequality SDF model (`evaluate_kogan_papanikolaou_stoffman_technological_innovation_inequality_sdf`).
 ///
-/// Reference: Kogan, L., Papanikolaou, D., & Stoffman, N. (2020), "Technological innovation,
-/// resource allocation, and growth," *Journal of Political Economy* 128(3), 855–906.
+/// Reference: Kogan, L., Papanikolaou, D., & Stoffman, N. (2020), "Left Behind: Creative
+/// Destruction, Inequality, and the Stock Market," *Journal of Political Economy* 128(3), 855–906.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KoganPapanikolaouStoffmanTechConfig<S: Real> {
     /// Embodied frontier innovation arrival intensity $\lambda_{\text{innov}} > 0$ (e.g., `0.18`).
     pub frontier_innovation_arrival_rate: S,
     /// Incumbent human-capital and asset displacement share $\delta_{\text{disp}} \in (0.05, 0.80)$ (e.g., `0.26`).
     pub incumbent_displacement_share: S,
-    /// Growth-option share of firm market value $V_{\text{growth}} / V_{\text{firm}} \in (0.05, 0.95)$ (e.g., `0.62`).
+    /// Growth-option share of firm value between zero and one (e.g., `0.62`).
     pub firm_growth_option_share: S,
     /// Representative stockholder relative risk aversion $\gamma > 1$ (e.g., `6.5`).
     pub stockholder_risk_aversion: S,
@@ -1921,41 +2052,44 @@ pub struct KoganPapanikolaouStoffmanTechReport<S: Real> {
     pub implied_sdf_volatility: S,
 }
 
-/// Evaluates the Kogan, Papanikolaou & Stoffman (2020) general equilibrium asset pricing model
-/// with embodied technological innovation and limited inter-cohort risk sharing, showing why
-/// frontier innovations redistribute wealth away from incumbent shareholders and command a
-/// negative price of risk ($\lambda_{\text{tech}} < 0$), generating a positive value premium.
+/// Two independent shocks illustrate [Kogan, Papanikolaou & Stoffman's
+/// displacement channel](https://dimitris-papanikolaou.github.io/website/assets/papers/KPS_GE.pdf#page=22).
+/// Firms have unit diffusive exposure. Per innovation, installed capital
+/// loses $0.38\delta$ and growth options gain 35% of this amount.
+/// The SDF loads on the household loss $\gamma\delta$. Return premia
+/// scale with Poisson intensity. The square-root price quote at zero
+/// intensity and zero total volatility use inactive tangents.
 #[inline]
 pub fn evaluate_kogan_papanikolaou_stoffman_technological_innovation_inequality_sdf<S: Real>(
     cfg: &KoganPapanikolaouStoffmanTechConfig<S>,
 ) -> KoganPapanikolaouStoffmanTechReport<S> {
-    let lam_in = cfg
-        .frontier_innovation_arrival_rate
-        .max_val(S::from_f64(1e-4));
-    let disp = cfg
+    let rate = cfg.frontier_innovation_arrival_rate.max_val(S::zero());
+    let loss = cfg
         .incumbent_displacement_share
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.95));
-    let g_share = cfg
+        .max_val(S::zero())
+        .min_val(S::one());
+    let share = cfg
         .firm_growth_option_share
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
-    let gam = cfg.stockholder_risk_aversion.max_val(S::from_f64(0.50));
-    let sig_y = cfg.aggregate_output_volatility.max_val(S::from_f64(1e-3));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let gamma = cfg.stockholder_risk_aversion.max_val(S::zero());
+    let sigma = cfg.aggregate_output_volatility.max_val(S::zero());
 
-    let neg_tech_price = -gam * disp * lam_in.sqrt();
-    let vmg_bps = S::from_f64(10_000.0) * (-neg_tech_price) * disp * S::from_f64(0.38);
-    let sig_y2 = sig_y * sig_y;
-    let base_erp_bps = S::from_f64(10_000.0) * gam * sig_y2 * S::from_f64(6.5);
-    let firm_erp_bps =
-        base_erp_bps + (S::one() - g_share) * vmg_bps - S::from_f64(0.35) * g_share * vmg_bps;
-    let sdf_vol = (gam * gam * sig_y2 + neg_tech_price * neg_tech_price).sqrt();
-
+    let (price, premium) = innovation_prices(rate, gamma * loss);
+    let installed = loss * 0.38 * premium;
+    let spread = installed * 1.35;
+    let firm = gamma * sigma * sigma + installed - share * spread;
+    let variance = sigma * sigma + loss * loss * rate;
+    let volatility = if variance.val() == 0. {
+        S::zero()
+    } else {
+        gamma * variance.sqrt()
+    };
     KoganPapanikolaouStoffmanTechReport {
-        negative_innovation_risk_price: neg_tech_price,
-        value_minus_growth_displacement_bps: vmg_bps,
-        firm_equilibrium_risk_premium_bps: firm_erp_bps,
-        implied_sdf_volatility: sdf_vol,
+        negative_innovation_risk_price: price,
+        value_minus_growth_displacement_bps: spread * 10_000.,
+        firm_equilibrium_risk_premium_bps: firm * 10_000.,
+        implied_sdf_volatility: volatility,
     }
 }
 
@@ -1970,9 +2104,9 @@ pub struct HallCapitalAccumulationIntangibleConfig<S: Real> {
     pub net_physical_investment_rate: S,
     /// Physical capital convex adjustment-cost parameter $\alpha_K > 0$ (e.g., `8.5`).
     pub physical_adjustment_cost_alpha: S,
-    /// Intangible organizational / e-capital rent share $E_{\text{int}} / K_t > 0$ (e.g., `0.58`).
+    /// Market value of intangibles per unit of physical capital at replacement cost (e.g., `0.58`).
     pub intangible_capital_ratio: S,
-    /// Intangible technological obsolescence hazard rate $\delta_{\text{int}} > 0$ (e.g., `0.15`).
+    /// Obsolescence affects future stocks. The supplied value is already current.
     pub intangible_obsolescence_rate: S,
     /// Aggregate stochastic discount factor volatility $\sigma_M > 0$ (e.g., `0.35`).
     pub sdf_pricing_kernel_volatility: S,
@@ -1983,44 +2117,55 @@ pub struct HallCapitalAccumulationIntangibleConfig<S: Real> {
 pub struct HallCapitalAccumulationIntangibleReport<S: Real> {
     /// Physical capital marginal Tobin's $q_{\text{phys}} = 1 + \alpha_K (I_t/K_t - \delta_K)$.
     pub physical_marginal_tobin_q: S,
-    /// Measured equity-to-physical-capital average $Q_{\text{measured}} > q_{\text{phys}}$ inflated by unmeasured intangibles.
+    /// Measured securities value divided by physical capital at replacement cost.
     pub intangible_augmented_average_q: S,
     /// Intangible capital valuation share of total corporate market value.
     pub intangible_market_value_share: S,
-    /// Equilibrium Hall investment- and intangible-weighted equity risk premium in bps.
+    /// NaN without return covariance. Zero for a deterministic positive SDF.
     pub hall_equilibrium_equity_premium_bps: S,
 }
 
-/// Evaluates the Hall (2001) production and intangible capital asset pricing model,
-/// reconciling high measured equity market Tobin's $Q$ with moderate physical investment rates
-/// via unmeasured organizational/intangible e-capital rents and adjustment-cost convexity.
+/// [Hall (2001), equations (5), (10) and (14)](https://web.stanford.edu/~rehall/SMCA-AER-Dec-2001.pdf#page=4).
+/// Physical q follows the specified adjustment cost on net investment.
+/// The market value of unmeasured capital enters once. The SDF's
+/// volatility cannot recover its covariance with securities returns.
 #[inline]
 pub fn evaluate_hall_capital_accumulation_intangible_tobin_q_sdf<S: Real>(
     cfg: &HallCapitalAccumulationIntangibleConfig<S>,
 ) -> HallCapitalAccumulationIntangibleReport<S> {
-    let g_k = cfg.net_physical_investment_rate;
-    let a_k = cfg
-        .physical_adjustment_cost_alpha
-        .max_val(S::from_f64(0.50));
-    let e_int = cfg.intangible_capital_ratio.max_val(S::from_f64(0.01));
-    let d_int = cfg.intangible_obsolescence_rate.max_val(S::from_f64(0.02));
-    let sig_m = cfg.sdf_pricing_kernel_volatility.max_val(S::from_f64(0.05));
-
-    let q_phys = S::one() + a_k * g_k;
-    let q_int = e_int / (d_int + S::from_f64(0.06) * sig_m);
-    let q_avg = q_phys + q_int;
-    let int_share = q_int / q_avg;
-
-    let erp_bps = S::from_f64(10_000.0)
-        * sig_m
-        * (S::from_f64(0.14) * (S::one() - int_share) * q_phys
-            + S::from_f64(0.26) * int_share * (S::one() + d_int));
-
+    let alpha = cfg.physical_adjustment_cost_alpha;
+    let growth = cfg.net_physical_investment_rate;
+    let e = cfg.intangible_capital_ratio;
+    let na = S::from_f64(f64::NAN);
+    let physical = if nonnegative(alpha) && growth.val().is_finite() {
+        alpha.mul_add(growth, S::one())
+    } else {
+        na
+    };
+    let total = if nonnegative(e) && physical.val().is_finite() {
+        physical + e
+    } else {
+        na
+    };
+    let share = if physical.val() >= 0. && total.val() > 0. {
+        if total.val().is_finite() {
+            e / total
+        } else {
+            // The individual values can be finite even if their sum overflows.
+            (e * 0.5) / (physical * 0.5 + e * 0.5)
+        }
+    } else {
+        na
+    };
     HallCapitalAccumulationIntangibleReport {
-        physical_marginal_tobin_q: q_phys,
-        intangible_augmented_average_q: q_avg,
-        intangible_market_value_share: int_share,
-        hall_equilibrium_equity_premium_bps: erp_bps,
+        physical_marginal_tobin_q: physical,
+        intangible_augmented_average_q: total,
+        intangible_market_value_share: share,
+        hall_equilibrium_equity_premium_bps: if cfg.sdf_pricing_kernel_volatility.val() == 0. {
+            S::zero()
+        } else {
+            na
+        },
     }
 }
 
@@ -2030,13 +2175,13 @@ pub fn evaluate_hall_capital_accumulation_intangible_tobin_q_sdf<S: Real>(
 /// *Journal of Monetary Economics*, 41(2), 257–275.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JermannProductionCapitalAdjustmentSdfSpec<S: Real> {
-    /// Capital adjustment cost curvature $1 / \xi_{\text{adj}} > 0$ (inverse elasticity of investment-to-capital).
+    /// Capital adjustment cost curvature $1 / \xi_{\text{adj}} \ge 0$ (inverse elasticity of investment-to-capital).
     pub capital_adjustment_curvature: S,
-    /// Internal habit persistence parameter $b_{\text{habit}} \in (0, 0.90)$.
+    /// Internal habit persistence parameter $b_{\text{habit}} \in [0, 1]$.
     pub habit_persistence_parameter: S,
     /// Utility curvature parameter $\tau_{\text{util}} > 0$.
     pub utility_curvature_tau: S,
-    /// Total factor productivity (`TFP`) shock volatility $\sigma_z > 0$.
+    /// Annualized TFP innovation volatility $\sigma_z \ge 0$.
     pub tfp_shock_volatility: S,
     /// Financial leverage multiplier $\lambda_{\text{lev}} \ge 1$.
     pub equity_leverage_multiplier: S,
@@ -2045,46 +2190,41 @@ pub struct JermannProductionCapitalAdjustmentSdfSpec<S: Real> {
 /// Output metrics for [`evaluate_jermann_production_capital_adjustment_habit_sdf`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JermannProductionCapitalAdjustmentSdfMetrics<S: Real> {
-    /// Endogenous Tobin's marginal $q$ volatility $\sigma_q$.
+    /// Annualized conditional log-volatility of marginal Tobin's $q$.
     pub marginal_tobin_q_volatility: S,
     /// Production-economy equilibrium equity risk premium (% annualized).
     pub production_equity_risk_premium_pct: S,
     /// Equilibrium real risk-free rate (% annualized).
     pub equilibrium_real_risk_free_rate_pct: S,
-    /// Consumption smoothing impediment index (joint product of habit and capital adjustment cost).
+    /// Product of habit persistence, adjustment curvature and utility curvature.
     pub joint_habit_adjustment_friction_index: S,
 }
 
-/// Evaluates Jermann's (1998) production-economy asset pricing model showing that both habit
-/// formation and convex capital adjustment costs are jointly required to match the equity premium
-/// when investment is endogenous.
+/// Same production economy as [`evaluate_jermann_habit_capital_adjustment_cost_sdf`].
+/// Returns are expressed in percentage points.
 #[inline]
 pub fn evaluate_jermann_production_capital_adjustment_habit_sdf<S: Real>(
     spec: &JermannProductionCapitalAdjustmentSdfSpec<S>,
 ) -> JermannProductionCapitalAdjustmentSdfMetrics<S> {
-    let inv_xi = spec.capital_adjustment_curvature.max_val(S::from_f64(0.10));
-    let b_hab = spec
+    let report = evaluate_jermann_habit_capital_adjustment_cost_sdf(
+        &JermannHabitCapitalAdjustmentSdfConfig {
+            habit_persistence_parameter_b: spec.habit_persistence_parameter,
+            capital_adjustment_curvature: spec.capital_adjustment_curvature,
+            productivity_shock_volatility: spec.tfp_shock_volatility,
+            utility_curvature_tau: spec.utility_curvature_tau,
+            financial_leverage_multiplier: spec.equity_leverage_multiplier,
+        },
+    );
+    let friction = spec
         .habit_persistence_parameter
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.90));
-    let tau = spec.utility_curvature_tau.max_val(S::from_f64(0.50));
-    let sig_z = spec.tfp_shock_volatility.max_val(S::from_f64(0.002));
-    let lev = spec.equity_leverage_multiplier.max_val(S::from_f64(1.0));
-
-    // Without capital adjustment costs (inv_xi -> 0), agents smooth consumption via investment and q is constant
-    let q_vol = sig_z * inv_xi / (S::one() + S::from_f64(0.25) * inv_xi)
-        * (S::one() + S::from_f64(0.40) * b_hab);
-    let sdf_vol =
-        tau * sig_z / (S::one() - S::from_f64(0.85) * b_hab) * (inv_xi / (S::one() + inv_xi));
-    let erp_pct = S::from_f64(100.0) * lev * sdf_vol * (q_vol + sig_z);
-    let rf_pct = S::from_f64(100.0)
-        * (S::from_f64(0.022) + S::from_f64(0.004) * tau - S::from_f64(0.35) * sdf_vol * sdf_vol);
-    let joint_idx = b_hab * inv_xi * tau;
-
+        .max_val(S::zero())
+        .min_val(S::one())
+        * spec.capital_adjustment_curvature.max_val(S::zero())
+        * positive_or(spec.utility_curvature_tau, 1.);
     JermannProductionCapitalAdjustmentSdfMetrics {
-        marginal_tobin_q_volatility: q_vol,
-        production_equity_risk_premium_pct: erp_pct,
-        equilibrium_real_risk_free_rate_pct: rf_pct,
-        joint_habit_adjustment_friction_index: joint_idx,
+        marginal_tobin_q_volatility: report.marginal_tobins_q_volatility,
+        production_equity_risk_premium_pct: report.production_habit_equity_premium_bps / 100.,
+        equilibrium_real_risk_free_rate_pct: report.equilibrium_real_risk_free_rate_bps / 100.,
+        joint_habit_adjustment_friction_index: friction,
     }
 }

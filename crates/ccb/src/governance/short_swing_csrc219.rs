@@ -737,6 +737,22 @@ fn subject(
         row.subject.clone()
     })
 }
+// Stock trades transfer at registration. A conversion has its own entitlement
+// clock. Until then an EB reserves existing shares and a CB has no voting owner.
+fn title_owner<'a>(
+    s: &'a W16K3aStateV16,
+    lot: &str,
+    buyer: &'a ShortSwingAccountIdV16,
+    registration: &InstitutionalInstant,
+    at: &InstitutionalInstant,
+) -> Option<&'a ShortSwingAccountIdV16> {
+    let entitled = s.entitlements.get(lot).map_or(registration, |(_, e)| e);
+    if entitled <= at {
+        Some(buyer)
+    } else {
+        s.transferors.get(lot)
+    }
+}
 fn entitled_units(
     s: &W16K3aStateV16,
     id: &ShortSwingAccountIdV16,
@@ -745,26 +761,14 @@ fn entitled_units(
 ) -> Result<u64, CbPricingError> {
     let mut total = 0u64;
     for lot in &s.snapshot.lots {
-        let entitled = s
-            .entitlements
-            .get(&lot.id)
-            .map_or(&lot.registered_at, |(_, e)| e);
-        let legal_owner = if at < &lot.registered_at {
-            s.transferors.get(&lot.id)
-        } else {
-            Some(&lot.account)
-        };
-        let vested =
-            entitled <= at || (at < &lot.registered_at && s.transferors.contains_key(&lot.id));
-        if legal_owner == Some(id) && &lot.security == sec && vested {
+        if &lot.security == sec
+            && title_owner(s, &lot.id, &lot.account, &lot.registered_at, at) == Some(id)
+        {
             total = total.checked_add(lot.units).ok_or_else(v11_numeric)?;
         }
     }
     for d in &s.snapshot.pending {
-        if &d.owner == id
-            && &d.security == sec
-            && s.entitlements.get(&d.id).is_some_and(|(_, e)| e <= at)
-        {
+        if &d.security == sec && title_owner(s, &d.id, &d.owner, &d.register_at, at) == Some(id) {
             total = total.checked_add(d.quantity).ok_or_else(v11_numeric)?;
         }
     }
@@ -781,133 +785,91 @@ fn same_variety_equivalent_units(
         .map_err(|_| unresolved("same-variety stock quantity is fractional"))
 }
 
-fn coverage_with_sold(
+// Opening history supplies the closing register. Undo subsequent registered
+// movements before testing the same dated identity and stake as a live trade.
+fn registered_coverage(
     c: &W16K3aConfigV16,
     s: &W16K3aStateV16,
-    who: &ShortSwingSubjectIdV16,
-    iss: &ActorIdV11,
-    at: &InstitutionalInstant,
-    sold: u64,
+    trade: &ShortSwingTradeV16,
+    opening_history: bool,
 ) -> Result<bool, CbPricingError> {
-    let rows: Vec<_> = c
-        .identities
-        .iter()
-        .filter(|r| {
-            &r.subject == who && &r.issuer == iss && &r.valid_from <= at && at <= &r.valid_through
-        })
-        .collect();
-    if rows.len() != 1 || rows[0].source.is_empty() {
-        return Err(unresolved("missing/ambiguous registered identity snapshot"));
-    }
-    if rows[0].insider {
+    let iss = &security(c, &trade.security)?.art44_issuer;
+    let at = &trade.registered_at;
+    let mut rows = c.identities.iter().filter(|r| {
+        r.subject == trade.subject
+            && &r.issuer == iss
+            && &r.valid_from <= at
+            && at <= &r.valid_through
+    });
+    let row = rows
+        .next()
+        .filter(|r| !r.source.is_empty() && rows.next().is_none())
+        .ok_or_else(|| unresolved("missing/ambiguous registered identity snapshot"))?;
+    if row.insider {
         return Ok(true);
     }
-    let mut shares = u128::from(rows[0].external_registered_shares)
-        .checked_add(u128::from(sold))
-        .ok_or_else(v11_numeric)?;
-    let mut issued = u128::from(issuer(c, iss)?.opening_issued_shares);
+    let register = if opening_history {
+        &s.snapshot.last_at
+    } else {
+        at
+    };
+    let mut total = i128::from(row.external_registered_shares);
+    let mut issued = i128::from(issuer(c, iss)?.opening_issued_shares);
     for sec in c
         .securities
         .iter()
         .filter(|sec| &sec.art44_issuer == iss && sec.variety == ShortSwingVarietyV16::Stock)
     {
         issued = issued
-            .checked_add(u128::from(
+            .checked_add(i128::from(
                 s.snapshot.issued.get(&sec.id).copied().unwrap_or(0),
             ))
             .ok_or_else(v11_numeric)?;
-        for a in &c.accounts {
-            if !a.nominee_only
-                && c.attribution.iter().any(|r| {
-                    r.account == a.id
-                        && &r.issuer == iss
-                        && r.valid_from <= *at
-                        && *at <= r.valid_through
-                })
-                && subject(c, &a.id, iss, at)? == *who
+        for d in &s.snapshot.pending {
+            if d.security == sec.id && title_owner(s, &d.id, &d.owner, &d.register_at, at).is_none()
             {
-                shares = shares
-                    .checked_add(u128::from(entitled_units(s, &a.id, &sec.id, at)?))
+                issued = issued
+                    .checked_sub(i128::from(d.quantity))
                     .ok_or_else(v11_numeric)?;
             }
         }
-    }
-    if issued == 0 || shares > issued {
-        return Err(bad(
-            "invalid domestic plus overseas issued-share denominator",
-        ));
-    }
-    Ok(shares.checked_mul(20).ok_or_else(v11_numeric)? >= issued)
-}
-// Reconstruct the registered stock balance at an opening historical leg from
-// the closing register and subsequent registered movements, not today's stake.
-fn historical_coverage(
-    c: &W16K3aConfigV16,
-    s: &W16K3aStateV16,
-    trade: &ShortSwingTradeV16,
-) -> Result<bool, CbPricingError> {
-    let iss = &security(c, &trade.security)?.art44_issuer;
-    let rows: Vec<_> = c
-        .identities
-        .iter()
-        .filter(|r| {
-            r.subject == trade.subject
-                && r.issuer == *iss
-                && r.valid_from <= trade.registered_at
-                && trade.registered_at <= r.valid_through
-        })
-        .collect();
-    if rows.len() != 1 || rows[0].source.is_empty() {
-        return Err(unresolved("historical identity evidence missing/ambiguous"));
-    }
-    if rows[0].insider {
-        return Ok(true);
-    }
-    let mut total = i128::from(rows[0].external_registered_shares);
-    for sec in c
-        .securities
-        .iter()
-        .filter(|sec| sec.art44_issuer == *iss && sec.variety == ShortSwingVarietyV16::Stock)
-    {
         for account in &c.accounts {
             if account.nominee_only
                 || !c.attribution.iter().any(|r| {
                     r.account == account.id
-                        && r.issuer == *iss
-                        && r.valid_from <= trade.registered_at
-                        && trade.registered_at <= r.valid_through
+                        && &r.issuer == iss
+                        && &r.valid_from <= at
+                        && at <= &r.valid_through
                 })
-                || subject(c, &account.id, iss, &trade.registered_at)? != trade.subject
+                || subject(c, &account.id, iss, at)? != trade.subject
             {
                 continue;
             }
-            let mut held = i128::from(entitled_units(
-                s,
-                &account.id,
-                &sec.id,
-                &s.snapshot.last_at,
-            )?);
-            for movement in s.snapshot.trades.iter().filter(|t| {
-                t.account == account.id
-                    && t.security == sec.id
-                    && t.registered_at > trade.registered_at
-                    && t.registered_at <= s.snapshot.last_at
-            }) {
-                let delta = i128::from(same_variety_equivalent_units(
-                    movement,
-                    movement.native_units,
-                )?);
-                held = if movement.side == ShortSwingSideV16::Buy {
-                    held.checked_sub(delta)
-                } else {
-                    held.checked_add(delta)
+            let mut held = i128::from(entitled_units(s, &account.id, &sec.id, register)?);
+            if opening_history {
+                for movement in s.snapshot.trades.iter().filter(|t| {
+                    t.account == account.id
+                        && t.security == sec.id
+                        && t.registered_at > *at
+                        && t.registered_at <= *register
+                }) {
+                    let delta = i128::from(same_variety_equivalent_units(
+                        movement,
+                        movement.native_units,
+                    )?);
+                    held = if movement.side == ShortSwingSideV16::Buy {
+                        held.checked_sub(delta)
+                    } else {
+                        held.checked_add(delta)
+                    }
+                    .ok_or_else(v11_numeric)?;
                 }
-                .ok_or_else(v11_numeric)?;
             }
+            // Test the seller immediately before delivery, the buyer after it.
             if trade.account == account.id
                 && trade.security == sec.id
                 && trade.side == ShortSwingSideV16::Sell
-                && subject(c, &trade.counterparty, iss, &trade.registered_at)? != trade.subject
+                && subject(c, &trade.counterparty, iss, at)? != trade.subject
             {
                 held = held
                     .checked_add(i128::from(same_variety_equivalent_units(
@@ -924,9 +886,10 @@ fn historical_coverage(
             total = total.checked_add(held).ok_or_else(v11_numeric)?;
         }
     }
-    let issued = i128::from(issuer(c, iss)?.opening_issued_shares);
-    if total > issued {
-        return Err(bad("historical holding exceeds issued denominator"));
+    if issued <= 0 || total > issued {
+        return Err(bad(
+            "invalid domestic plus overseas issued-share denominator",
+        ));
     }
     Ok(total.checked_mul(20).ok_or_else(v11_numeric)? >= issued)
 }
@@ -1283,7 +1246,7 @@ pub fn initialize_short_swing_v16(c: &W16K3aConfigV16) -> Result<W16K3aStateV16,
     s.snapshot.trades.sort_by(|a, b| a.id.cmp(&b.id));
     validate_short_swing_v16(c, &s)?;
     for t in &s.snapshot.trades {
-        if t.covered_at_registration != historical_coverage(c, &s, t)? {
+        if t.covered_at_registration != registered_coverage(c, &s, t, true)? {
             return Err(bad("historical identity self-certification mismatch"));
         }
     }
@@ -1504,12 +1467,9 @@ fn compatible(
             ));
         }
     }
-    let identity = if b.registered_at <= s.registered_at {
-        b.covered_at_registration || s.covered_at_registration
-    } else {
-        s.covered_at_registration
-    };
-    Ok(identity
+    // Announcement 4 Art. 4 includes investors covered on both legs and
+    // investors covered only on the sale. Purchase status alone is insufficient.
+    Ok(s.covered_at_registration
         && within_short_swing_window_v16(b.registered_at.date, s.registered_at.date, &c.window)?)
 }
 fn earnings(
@@ -2035,31 +1995,17 @@ fn register_trades(
     s: &mut W16K3aStateV16,
     at: &InstitutionalInstant,
 ) -> Result<(), CbPricingError> {
-    let pending: Vec<_> = s
-        .snapshot
-        .trades
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| {
-            t.registered_at <= *at
-                && !c.opening.history.iter().any(|h| h.id == t.id)
-                && !s.processed.contains(&tag("registered-trade", &[&t.id.0]))
-        })
-        .map(|(i, t)| (i, t.clone()))
-        .collect();
-    for (i, t) in pending {
-        let sec = security(c, &t.security)?;
-        let sold = if t.side == ShortSwingSideV16::Sell
-            && sec.variety == ShortSwingVarietyV16::Stock
-            && subject(c, &t.counterparty, &sec.art44_issuer, &t.registered_at)? != t.subject
-        {
-            same_variety_equivalent_units(&t, t.native_units)?
-        } else {
-            0
-        };
-        s.snapshot.trades[i].covered_at_registration =
-            coverage_with_sold(c, s, &t.subject, &sec.art44_issuer, &t.registered_at, sold)?;
-        s.processed.insert(tag("registered-trade", &[&t.id.0]));
+    for i in 0..s.snapshot.trades.len() {
+        let t = &s.snapshot.trades[i];
+        if t.registered_at > *at || c.opening.history.iter().any(|h| h.id == t.id) {
+            continue;
+        }
+        let key = tag("registered-trade", &[&t.id.0]);
+        if !s.processed.contains(&key) {
+            let covered = registered_coverage(c, s, t, false)?;
+            s.snapshot.trades[i].covered_at_registration = covered;
+            s.processed.insert(key);
+        }
     }
     Ok(())
 }
@@ -2334,16 +2280,12 @@ fn convert(
         .as_ref()
         .ok_or_else(|| bad("conversion underlying"))?;
     if sec.variety == ShortSwingVarietyV16::ExchangeableBond {
-        consume(
-            s,
-            t.exchange_source_account
-                .as_ref()
-                .ok_or_else(|| bad("EB source"))?,
-            underlying,
-            q,
-            &n.at,
-            false,
-        )?;
+        let source = t
+            .exchange_source_account
+            .as_ref()
+            .ok_or_else(|| bad("EB source"))?;
+        consume(s, source, underlying, q, &n.at, false)?;
+        s.transferors.insert(e.id.to_owned(), source.clone());
     } else {
         add_units(&mut s.snapshot.issued, underlying, q)?;
     }

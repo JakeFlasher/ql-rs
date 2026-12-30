@@ -4,20 +4,23 @@ version.workspace = true
 edition.workspace = true
 repository.workspace = true
 description = "Exposure cubes and XVA"
-keywords=["finance","xva"]
-categories=["finance"]
+keywords = ["finance", "xva"]
+categories = ["finance"]
+
 [dependencies]
 microlp.workspace = true
 ql-ad.workspace = true
 ql-curves.workspace = true
-ql-instruments = { workspace = true }
+ql-instruments.workspace = true
 ql-models.workspace = true
 ql-mc.workspace = true
-ql-scripting = { workspace = true }
+ql-scripting.workspace = true
 ql-time.workspace = true
+ql-vol.workspace = true
 ql-math.workspace = true
 thiserror.workspace = true
 
 [lib]
+bench = false
 test = false
 doctest = false

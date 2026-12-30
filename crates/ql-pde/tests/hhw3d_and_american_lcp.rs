@@ -10,6 +10,32 @@ use ql_time::Date;
 use ql_vol::black_scholes_price;
 
 #[test]
+fn sinh_3d_axes_are_strict_and_respect_the_hhw_grid_budget() {
+    use ql_pde::SinhGrid3D;
+    for spot in [100., 1e-12, 1e-250, 1e250] {
+        let grid = SinhGrid3D::new(27, 8, 6, spot, 0., -0.02).unwrap();
+        for axis in [&grid.s, &grid.v, &grid.r] {
+            assert!(axis.iter().all(|v| v.is_finite()));
+            assert!(axis.windows(2).all(|p| p[0] < p[1]), "{axis:?}");
+        }
+        assert!(grid.s[0] < spot && spot < grid.s[26]);
+        assert_eq!(grid.v[0], 0.);
+    }
+    for (s, v, r) in [(f64::MAX, 0., 0.), (1., f64::MAX, 0.), (1., 0., 1e20)] {
+        assert_eq!(
+            SinhGrid3D::new(7, 5, 5, s, v, r),
+            Err(PdeError::InvalidGrid)
+        );
+    }
+    for n in [200_000, usize::MAX] {
+        assert_eq!(
+            SinhGrid3D::new(n, 3, 3, 1., 0., 0.),
+            Err(PdeError::InvalidGrid)
+        );
+    }
+}
+
+#[test]
 fn hhw_validates_psd_correlation_and_terminal_payoff() {
     let mut p = Hhw3dAdiParams {
         expiry: 0.0,
@@ -373,6 +399,7 @@ fn hhw3d_phi1_continuity_american_grid_guards_and_trbdf2_atomic_rollback() {
     let u1 = TapeScope::with_active(|tape| tape.input(2.5));
     let dt = TapeScope::with_active(|tape| tape.input(1.0));
     let orig = [u0, u1];
+    let state = |values: [TapeVar<f64>; 2]| values.map(|v| (v.val, v.idx, v.tape_id));
     let mut u = orig;
 
     // Singular pivot at Stage 2: (1 - beta_dt * diag[0]) == 0 => division by zero -> non-finite output!
@@ -383,7 +410,7 @@ fn hhw3d_phi1_continuity_american_grid_guards_and_trbdf2_atomic_rollback() {
     let snap = TapeScope::with_active(|tape| tape.len());
     let err = stepper.step_1d(&mut u, dt, &singular_op).unwrap_err();
     assert!(matches!(err, PdeError::SolverFailed(_)));
-    assert_eq!(u, orig, "u must not be mutated on Err");
+    assert_eq!(state(u), state(orig), "a failed step changed the state");
     assert_eq!(TapeScope::with_active(|tape| tape.len()), snap);
 
     let err_with = stepper
@@ -393,7 +420,7 @@ fn hhw3d_phi1_continuity_american_grid_guards_and_trbdf2_atomic_rollback() {
         })
         .unwrap_err();
     assert!(matches!(err_with, PdeError::SolverFailed(_)));
-    assert_eq!(u, orig, "u must not be mutated on Err");
+    assert_eq!(state(u), state(orig), "a failed step changed the state");
     assert_eq!(TapeScope::with_active(|tape| tape.len()), snap);
 
     // Non-finite input state rejected before stepping.
@@ -1210,6 +1237,27 @@ fn hhw3d_adi_dual_dual2_tapevar_ad_greeks_and_convenience_report_parity() {
     assert!(rep_d2.price.d2[1][1].is_finite() && rep_d2.price.d2[1][1] != 0.0);
     assert!(rep_d2.price.d2[0][1].is_finite());
 
+    // Pure curvature in the variance, rate and carry coefficients must keep
+    // each directional solve active even when every first derivative is zero.
+    let small = Fd3dHestonHullWhiteEngine::new(13, 5, 5, 6).unwrap();
+    let gradient = small.price_european(&p_dual).unwrap().d;
+    let x = Dual2::<2>::variable(0., 0);
+    let y = Dual2::<2>::variable(0., 1);
+    let curvature = small
+        .price_european(&Hhw3dAdiParams {
+            spot: Dual2::from_value(p.spot),
+            v0: Dual2::from_value(p.v0),
+            sigma_v: p_d2.sigma_v + x * x,
+            r0: p_d2.r0 + y * y,
+            r_for: p_d2.r_for + x * y,
+            ..p_d2
+        })
+        .unwrap();
+    assert_eq!(curvature.d1, [0.; 2]);
+    assert!((curvature.d2[0][0] - 2. * gradient[2]).abs() < 1e-11);
+    assert!((curvature.d2[1][1] - 2. * gradient[3]).abs() < 1e-11);
+    assert!((curvature.d2[0][1] - gradient[4]).abs() < 1e-11);
+
     // Direct price_hhw_european with Dual2<1> on spot must match HhwFdValue::delta and ::gamma.
     let cfg_fd = HhwFdConfig {
         nx: p.nx,
@@ -1972,4 +2020,119 @@ fn hhw3d_adi_adversarial_edge_invariants_and_boundaries() {
     );
     assert!(ql_pde::SinhGrid3D::new(5, 5, 5, 100.0, f64::NAN, 0.02).is_err());
     assert!(ql_pde::SinhGrid3D::new(5, 5, 5, 100.0, -0.01, 0.02).is_err());
+}
+
+#[test]
+fn hhw_perfect_rate_variance_correlation_requires_matching_spot_loadings() {
+    let p = Hhw3dAdiParams {
+        rho_sv: 0.5,
+        rho_sr: 0.500_000_001,
+        rho_vr: 1.,
+        ..Default::default()
+    };
+    assert_eq!(p.validate(), Err(PdeError::NonPsdCorrelation));
+    let m = HhwDynamics {
+        spot: p.spot,
+        v0: p.v0,
+        theta: p.theta_v,
+        kappa: p.kappa_v,
+        vol_of_vol: p.sigma_v,
+        rate_reversion: p.a_r,
+        rate_vol: p.sigma_r,
+        rho_sv: p.rho_sv,
+        rho_sr: p.rho_sr,
+        rho_vr: p.rho_vr,
+    };
+    let flat = FlatForwardCurve::new(Date::EPOCH, 0.);
+    assert_eq!(
+        price_hhw_european(&m, &HhwFdConfig::default(), 100., 1., true, &flat, &flat),
+        Err(PdeError::NonPsdCorrelation)
+    );
+}
+
+#[test]
+fn hhw_passive_zero_variance_allows_the_deterministic_atm_price() {
+    let p = Hhw3dAdiParams {
+        v0: 0.,
+        theta_v: 0.,
+        r0: 0.,
+        r_for: 0.,
+        sigma_r: 0.,
+        ..Default::default()
+    };
+    let engine = Fd3dHestonHullWhiteEngine::new(21, 5, 5, 8).unwrap();
+    assert_eq!(engine.price_european(&p).unwrap(), 0.);
+    assert!(matches!(
+        engine.price_and_ad_greeks(&p),
+        Err(PdeError::InvalidParameters(_))
+    ));
+}
+
+#[test]
+fn hhw_expected_variance_keeps_small_initial_and_long_run_weights() {
+    let e = Fd3dHestonHullWhiteEngine::new(21, 5, 5, 8).unwrap();
+    for kappa in [0., 1e-16, 1e-12] {
+        let p = Hhw3dAdiParams {
+            v0: 1e-20,
+            theta_v: 0.04,
+            kappa_v: kappa,
+            eta_v: 0.,
+            sigma_v: 0.,
+            sigma_r: 0.,
+            r0: 0.,
+            ..Default::default()
+        };
+        let report = e.solve(&p).unwrap();
+        let expected = p.v0 + (p.theta_v - p.v0) * kappa * (0.5 - kappa / 6.);
+        assert!((report.integrated_variance / expected - 1.).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn terminal_hhw_diagnostics_do_not_square_unobserved_huge_volatility() {
+    let report = try_price_hhw3d_adi(&Hhw3dAdiParams {
+        sigma_r: 1e200,
+        expiry: 0.,
+        strike: 90.,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        (
+            report.price,
+            report.integrated_variance,
+            report.rate_variance
+        ),
+        (10., 0., 0.)
+    );
+}
+
+#[test]
+fn rising_deterministic_variance_at_zero_has_a_finite_correlated_rate_greek() {
+    // At v0=0 and kappa*theta>0, the 1/sqrt(v(t)) slope is integrable.
+    // Independent Gaussian integral with t=u² and 20,000 midpoint panels.
+    let p = Hhw3dAdiParams {
+        v0: 0.,
+        theta_v: 0.04,
+        kappa_v: 1.5,
+        eta_v: 0.,
+        sigma_v: 0.,
+        sigma_r: 0.05,
+        a_r: 0.1,
+        rho_sr: 0.5,
+        rho_sv: 0.,
+        rho_vr: 0.,
+        r0: 0.03,
+        nx: 81,
+        nv: 17,
+        nr: 17,
+        nt: 40,
+        ..Default::default()
+    };
+    let e = Fd3dHestonHullWhiteEngine::new(p.nx, p.nv, p.nr, p.nt).unwrap();
+    let r = e.price_and_ad_greeks(&p).unwrap();
+    assert!((r.price - 7.522_917_940_84).abs() < 0.01);
+    assert!((r.dv0 - 79.473_279_45).abs() < 0.25, "{}", r.dv0);
+    assert_eq!(r.vega, 0.);
+    assert_eq!(r.price, e.price_european(&p).unwrap());
 }

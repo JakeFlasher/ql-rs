@@ -1,21 +1,32 @@
 # Numerical methods, differentiation and model assumptions
 
 This guide describes mathematical patterns used in the workspace, with their
-limits. The [reference guide](06_LITERATURE_AND_REFERENCES.md) provides literature;
-individual APIs and tests define the implemented approximations and boundaries.
+limits. The [reference guide](06_LITERATURE_AND_REFERENCES.md) provides literature.
+Individual APIs and tests define the implemented approximations and boundaries.
 
 ## Forward and reverse AD
 
 For \(f:\mathbb R^N\to\mathbb R^M\), forward mode evaluates Jacobian-vector
 products and reverse mode evaluates vector-Jacobian products. Full derivatives
 usually need N forward seeds or M reverse seeds. Actual cost depends on active
-operations, storage and sparsity; there is no universal constant speedup.
+operations, storage and sparsity.
 `Dual<N>` stores tangents, `Dual2<N>` stores a gradient and dense Hessian, and
 `TapeVar` records reverse operations. Dense second-order storage is quadratic in
 lane count and is distinct from a two-direction hyper-dual representation.
 Arithmetic on tangent and Hessian rows runs in 8-, 4- and 2-wide portable-SIMD
 chunks. Non-finite operands and divisors outside a safe exponent range take the
 scalar path, and the parity tests require bit-identical results between the two.
+
+`Jet1` adds one tangent order. A `Jet1<Dual2<N>>` calculation can therefore
+request a third derivative. Use `Real::derivative_order()` when deciding how
+many orders to propagate. Equality and ordering of `Dual` and `Dual2` compare
+the primal value. Use `into_parts()` to test values and every derivative lane.
+Use `same_value_and_risk` before replacing two expressions with one. Two
+equal spot quotes can carry different tangents or refer to different tape
+variables. Conversely, opposite weights on the same recorded variable
+cancel before either can erase an earlier adjoint.
+See the [AD contracts](../docs/API_FAILURE_CONTRACTS.md#calendars-curves-and-core-services)
+for implicit solves, tape rollback and trial evaluations.
 
 [The tape implementation](../crates/ql-ad/src/tape.rs) uses indexed arena data
 and a thread-local active recording scope with guards, alongside an 8-lane
@@ -553,52 +564,65 @@ exposure-weighted recovery \(\bar R\) and signed CSA collateral \(C_0\)
 and computes migration P&L \(\Delta V_s=V_{\mathrm{net},s}-V_{\mathrm{net},s_0}\),
 expected migration adjustment, exact discrete migration VaR and Expected
 Shortfall (splitting VaR ties proportionally to state probabilities while
-conserving \(\sum_s w_s^{\mathrm{ES}}=1\) across AD lanes), and exact additive
-trade-level Euler attributions.
+conserving \(\sum_s w_s^{\mathrm{ES}}=1\) across AD lanes), and trade
+contributions that reconcile to portfolio ES. Fixed collateral terms can
+break the positive homogeneity needed for an Euler allocation.
 
 Regulatory market-risk and bilateral SIMM backtesting
 (`ql-portfolio::market_risk_backtest`) combines exact Binomial-CDF Basel
 traffic-light zones, Kupiec unconditional coverage \(LR_{\mathrm{uc}}\)
 (\(\chi^2_1\)), Christoffersen Markov conditional coverage
-\(LR_{\mathrm{cc}}=LR_{\mathrm{uc}}+LR_{\mathrm{ind}}\) (\(\chi^2_2\)), and
+\(LR_{\mathrm{cc}}=LR_{\mathrm{uc},2:n}+LR_{\mathrm{ind}}\) (\(\chi^2_2\)), and
 Acerbi–Szekely Expected Shortfall tests
 \(Z_1=1-\frac{1}{N_{\mathrm{exc}}}\sum_{I_t=1}L_t/\mathrm{ES}_t\) and
-\(Z_2=1-\frac{1}{N(1-c)}\sum_{t=1}^N L_t I_t/\mathrm{ES}_t\). Small-sample
+\(Z_2=1-\frac{1}{N(1-c)}\sum_{t=1}^N L_t I_t/\mathrm{ES}_t\).
+The standalone Kupiec test uses all \(n\) observations.
+[Christoffersen's conditional test](https://users.ssc.wisc.edu/~behansen/718/Christoffersen1998.pdf)
+conditions on the first observation, so both likelihood ratios use the
+remaining \(n-1\) outcomes. Small-sample
 exception counts limit statistical power and do not independently diagnose
 tail-shape misspecification beyond the tested confidence level.
 
 ## Additional model families
 
-- Multivariate probability, matrix exponential, and AAA rational approximation
-  (`ql-math::mvn_expm_aaa`): `mvn_rectangle_cdf` and `mvt_rectangle_cdf` use
-  exact univariate/bivariate kernels for $d \le 2$ and Genz (1992)
+- In `ql-math::mvn_expm_aaa`, `mvn_rectangle_cdf` and `mvt_rectangle_cdf` use
+  marginal formulas and bivariate quadrature for up to two constrained
+  coordinates. Higher dimensions use Genz (1992)
   separation-of-variables randomized Halton QMC for $d \ge 3$, switching to the
   complementary upper-tail form $\Phi(-a)-\Phi(-b)$ whenever $a > 0$ to avoid
-  $1-1$ cancellation and preserve tail AD derivatives; `AaaRationalApproximant::fit`
+  $1-1$ cancellation and preserve tail derivatives.
+- `AaaRationalApproximant::fit`
   runs greedy Loewner-SVD barycentric fitting bounded to `rem.len() >= m` and
   restricts full-node barycentric Lagrange fallback to small grids ($n \le 12$
-  or when no rational candidate exists) to prevent Runge blow-up; `expm_real`
-  evaluates scaling-and-squaring `[13/13]` Padé with primal-anchored linear
-  refinement generically over `<T: Real>` (alongside block-triangular
-  `expm_frechet1`/`expm_frechet2`). `bivariate_student_t_cdf` lifts the primal
-  value with an exact analytical jet: $\partial_h T_{2,\nu}$ is a Student-$t$
+  or when no rational candidate exists).
+- The [matrix exponential](../crates/ql-math/src/mvn_expm_aaa/matrix_exp.rs)
+  uses a `[13/13]` Padé approximant with scaling and squaring. Scaling uses
+  the balanced matrix 1-norm. The largest entry alone can underestimate
+  growth by the dimension of a dense matrix. `expm_frechet1` propagates
+  a direction with `Dual<1>` and `expm_frechet2` propagates mixed directions
+  with `Jet1<Dual<1>>` through the same kernel. The solve reuses its primal
+  inverse for each derivative correction.
+- The bivariate Student-$t$ CDF uses analytic partial derivatives.
+  $\partial_h T_{2,\nu}$ is a Student-$t$
   density times a conditional $t_{\nu+1}$ CDF, and the Plackett identity
   $\partial_\rho T_{2,\nu}=(2\pi\sqrt{1-\rho^2})^{-1}(1+Q/\nu)^{-\nu/2}$
   with $Q=(h^2-2\rho hk+k^2)/(1-\rho^2)$ gives the correlation derivative
-  without finite differences. For $\nu<0.5$
-  the primal value integrates the Plackett identity in $\rho$ instead of
-  tanh-sinh quadrature.
+  without finite differences. For finite $0 < \nu < 10^{50}$ the primal
+  kernel integrates this identity with tanh-sinh quadrature. Substituting
+  $\rho=-\cos\theta$ cancels the endpoint singularity. The exact centered
+  orthant uses the arcsine formula. Larger $\nu$ use the normal limit.
 - Survival-damped Vanna–Volga single-barrier jets (`ql-fx::vv_barrier`):
   propagates an exact truncated 2D Taylor quotient-ring jet `BarrierJet<T>`
   modulo $\langle ds^2, ds\,dv^2, dv^3 \rangle$ over `<T: Real>` to obtain exact
   $(\partial_S, \partial_\sigma, \partial_{S\sigma}, \partial_{\sigma\sigma})$
   sensitivities across `f64`, `Dual`, `Dual2`, and `TapeVar` without
   finite-difference bump noise.
-- JLT credit-migration matrix exponentials (`ql-credit`): evaluates
-  $\exp(Qt)$ via norm-adaptive scaling-and-squaring `[6/6]` Padé
-  (`pade66_expm_into`), choosing $s \ge 4$ so $\|Qt/2^s\|_\infty \le \tfrac{1}{2}$
-  to preserve machine precision and row-sum stochasticity across long horizons
-  and stiff generators.
+- The [JLT credit migration engine](../crates/ql-credit/src/structural_and_migration.rs)
+  removes the common default intensity, then evaluates a power series at
+  $\|Q\Delta t\|_\infty\le 1/4$ before repeated squaring. It tracks log survival,
+  conditional live ratings and default probability per year. An active transition
+  with zero current probability can make conditional derivatives overflow.
+  In that case the engine propagates joint probabilities with a common scale.
 - SLV particle calibration approximates
   \(L(t,S)=\sigma_{Dup}(t,S)/\sqrt{\mathbb E[V_t\mid S_t=S]}\).
   Kernel bandwidth, finite particles and martingale projection introduce
@@ -639,17 +663,17 @@ tail-shape misspecification beyond the tested confidence level.
   memory across `FrozenPolicyDanskin` and `FullRegressionVjp` ($C^2$ Hermite
   exercise smoothing + Stage-2b training pullback) and structured payoffs
   (`StepDownAutocall`, `PhoenixMemory`, `Snowball`, `Lizard`, `BermudanCallable`).
-- Globally convex path-signature optimal hedging and 8-lane SIMD deep hedging
-  (`ql-dml::deep_and_signature_hedging`): `SignatureHedgingEngine` minimizes
-  convex OCE risk measures (`Entropic`, `SmoothCvar` with exact vacuum-risk
-  normalization, `QuadraticMse`) over truncated Chen signatures or Lyndon
-  log-signatures under proportional/quadratic frictions and position limits
-  with 1-/2-pass centered SVD optimality IFT (`try_solve_signature_hedging_ift`),
-  while `DeepHedgingMlpEngine` trains semi-recurrent hedging policies via
-  prefix-checkpointed `ArenaTape<F64x8>` sweeps alongside BSM, Leland, and
-  Whalley–Wilmott benchmarks.
+- [Signature and deep hedging](../crates/ql-dml/src/deep_and_signature_hedging.rs)
+  share path features and risk measures. A strategy linear in fixed signature
+  features has convex path losses under convex trading costs. The monotone
+  `Entropic` and `SmoothCvar` objectives preserve convexity under that
+  composition. `QuadraticMse` includes a variance penalty. It is convex for
+  affine path losses but can lose convexity under nonlinear costs.
+  `try_solve_signature_hedging_ift` differentiates a local optimality system.
+  `DeepHedgingMlpEngine` trains a nonconvex policy using checkpointed
+  eight-lane reverse sweeps.
 - Displaced-skew Stochastic-Volatility Cheyette (`ql-rates::sv_cheyette_swaption_cms`):
-  combines Andersen–Piterbarg Piterbarg projection, branch-cut-free complex
+  combines Andersen–Piterbarg projection, branch-cut-free complex
   Riccati–Lewis European swaption pricing (with per-strike bucketed shifted
   contours and $C^2$ quintic smootherstep blending), `Jet1<T>` 1-/2-pass
   overdetermined smile IFT calibration, 2D $(x, V)$ HV-ADI PDE Bermudan / CMS /
@@ -1049,17 +1073,22 @@ tail-shape misspecification beyond the tested confidence level.
   coordinates. Correlated GBM and local-volatility baskets use antithetic
   Milstein coupling, Heston uses a $C^2$-blended QE step, and conditional
   pre-integration smooths basket, Asian, digital and barrier payoffs. Level
-  variances come from at least eight Owen-scrambled replicates, and samples are
-  doubled where variance per cost is largest. QMC rates depend on payoff
-  smoothness and effective dimension.
+  variances come from at least eight scrambled replicates, and samples are
+  doubled where variance per cost is largest. The allocation checks the
+  effective randomizations across levels. In QuantLib's Burley construction
+  two different integer seeds can yield the same first four scrambled
+  coordinates. Treating copies as independent understates uncertainty.
+  QMC rates depend on payoff smoothness and effective dimension.
 - Coupled nonlinear and doubly reflected FBSDEs (`ql-dml::nonlinear_fbsde`):
   Bergman borrowing/lending, endogenous initial-margin XVA, Knightian
   ambiguity and Cole–Hopf quadratic drivers act on correlated GBM or OU
   states in up to 30 dimensions, with optional lower and upper obstacles.
   Deep backward dynamic programming and Bender–Denk projection give primal
-  values; Fenchel–Legendre duals give non-nested upper and lower bounds whose
-  gap measures policy error. Stepwise IFT differentiates through each converged
-  slice, while 8-lane SIMD AAD holds the fitted policy fixed.
+  values. `try_evaluate_fbsde_primal_dual` evaluates out-of-sample estimates
+  with a shifted diffusion and implicit funding discount. The signed gap
+  includes sampling and time-discretization error and can be negative.
+  It cannot certify policy error. Stepwise IFT differentiates through each
+  converged slice. Eight-lane SIMD AAD holds the fitted policy fixed.
 - NIG, Sato and time-changed Lévy (`ql-levy::time_changed_and_sato`):
   self-decomposable Sato processes scale a base Lévy law as $T^\gamma$, and
   Carr–Wu time changes integrate a CIR activity clock with leverage. COS

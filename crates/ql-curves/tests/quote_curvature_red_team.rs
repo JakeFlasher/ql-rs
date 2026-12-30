@@ -680,3 +680,25 @@ fn rejects_multi_pillar_cubic_inflection_mutated_snapshots_bad_jet2_and_small_sc
     }
     assert!(bootstrap_piecewise_curve_helpers(ref_date, &[&TinyStepHelper]).is_err());
 }
+
+#[test]
+fn restored_discount_system_recovers_legacy_and_checked_risk() {
+    let mut system = build_financing_system([-0.012, 98.25], true, 1.);
+    let price = |x: &[TapeVar]| x[0] * x[1];
+    let expected = system.try_value_par_dv01_and_gamma(price).unwrap();
+    let original = system.quotes.clone();
+    system.quotes.clear();
+    assert!(system.try_value_par_dv01_and_gamma(price).is_err());
+    let (price_bad, gradient, gamma) = system.value_par_dv01_and_gamma(price);
+    assert_eq!(gradient.len(), 2);
+    assert_eq!(gamma.shape(), (2, 2));
+    assert!(price_bad.is_nan() && gradient.iter().chain(gamma.iter()).all(|v| v.is_nan()));
+    assert!(system.vjp(&[1., 2.]).iter().all(|v| v.is_nan()));
+    assert!(system.jvp(&[1., 2.]).iter().all(|v| v.is_nan()));
+    system.quotes = original;
+    assert_eq!(expected, system.value_par_dv01_and_gamma(price));
+    assert_eq!(
+        expected,
+        system.try_value_par_dv01_and_gamma(price).unwrap()
+    );
+}

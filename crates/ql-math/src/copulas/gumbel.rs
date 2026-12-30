@@ -3,8 +3,10 @@
 use super::{GumbelCopula, clamp_unit};
 use crate::{
     MathError,
-    copula_ev::{EvMargins, Mode, boundary, centered_log, decay, directional_geometry, loss},
-    copula_tangent::tangent_lift,
+    copula_ev::{
+        EvMargins, Family, Mode, boundary, centered_log, contact_ratio, decay,
+        directional_geometry, logistic_scores, loss, wide_log1p,
+    },
 };
 use ql_ad::{Real, ScaledJetCoeff as W};
 use std::f64::consts::LN_2;
@@ -138,8 +140,16 @@ impl Norm {
         let (pu, pv) = (args[0].val(), args[1].val());
         let iu = if upper { one + w(pu) / u } else { one / u };
         let iv = if upper { one + w(pv) / v } else { one / v };
-        let ku = iu / x;
-        let kv = iv / y;
+        let weak_edge = tau < 0.125 && x.min(y) < 0.125 && d.abs() > 0.125;
+        let mark = |p: f64, z: f64| {
+            if weak_edge && z < 0.125 {
+                -wide_log1p(w(if upper { -p } else { p - 1. }))
+            } else {
+                w(z)
+            }
+        };
+        let ku = iu / mark(pu, x);
+        let kv = iv / mark(pv, y);
         let c = if upper {
             (one - w(pu.max(pv))) * decay(delta)
         } else {
@@ -152,8 +162,14 @@ impl Norm {
         let xm = centered_log(x, u);
         let ym = centered_log(y, v);
         let lm = w(if d >= 0. { xm } else { ym }) + delta;
-        let ht = (lm * j) + wy * d;
-        let kt = (lm * j) - wx * d;
+        let radial = lm * j;
+        let mut ht = radial + wy * d;
+        let mut kt = radial - wx * d;
+        let small_score =
+            |score: W| score.is_zero() || score.exp2 + 12 < (ell * j).exp2.max(j.exp2);
+        if !j.is_zero() && (small_score(ht) || small_score(kt)) {
+            (ht, kt) = logistic_scores::<false>(pu, pv, upper, d, t);
+        }
         let au = loss(lx) * iu + wy * tau * ku;
         let bv = ay * iv + wy * tau * kv;
         let cuu = -hx * au;
@@ -224,9 +240,24 @@ impl Norm {
                     }
                 }
             }
+            // As u approaches one, 3*(x-1) loses x before the leading
+            // constants cancel at theta=2. Use ubar+ap=wy on this edge.
+            let score = if x < 0.125 && d < -0.125 {
+                let score = ubar * x * 3. + wy * (t - 2.) - wx * (w(t) + one);
+                if score.to_f64().abs() < 0.001 * x {
+                    // A second cancellation occurs when x is close to y².
+                    let odds = crate::scaled_math::scaled_exp(contact_ratio(pu, pv, false, d) * t);
+                    let x = -wide_log1p(w(u - 1.));
+                    ubar * x * 3. + (w(t - 2.) - odds * (w(t) + one)) / (one + odds)
+                } else {
+                    score
+                }
+            } else {
+                ubar * (3. * xm) + ti - ap * 3.
+            };
             g = [hx * sx, hx * sy, hx * ht];
             h = [
-                hx * iu * iu * (ubar * (one + ubar) + tzu / x * (ubar * (3. * xm) + ti - ap * 3.)),
+                hx * iu * iu * (ubar * (one + ubar) + tzu / x * score),
                 uv,
                 cross(sx, wx * xt, xt),
                 vv,
@@ -266,6 +297,7 @@ impl Norm {
                 // Center the tangent log-H slope around its independence
                 // value 1/v. Every remaining marginal curvature is O(theta−1).
                 let e = -ubar * iu - vbar * iv + wy * tau * dk;
+                tang[0] = hx * (iv + e);
                 let cf = w(tau) * (ax * wy * iu - ay * wx * iv - wz * t * dk);
                 let dn = wy * tau;
                 let (aa, bb) = (ubar * iu * iu, vbar * iv * iv);
@@ -335,6 +367,13 @@ impl Norm {
                 cpair(xt, zero, yt, yt, dk, -yt),
                 cl * (-lm * j * mu - wz * d * dk),
             ];
+            if weak_edge {
+                // In the weak-dependence corner the two angular terms
+                // can dwarf the actual curvature. Sum the marginal slopes.
+                tang[2] = cuu + cuv;
+                tang[3] = cuv + cvv;
+                tang[1] = tang[2] + tang[3];
+            }
             if t == 1. {
                 g[0] = w(pv);
                 g[1] = w(pu);
@@ -352,7 +391,7 @@ impl Norm {
                 tang[4] = -tang[4];
             }
         }
-        tangent_lift(args, value, g, h, 1., tang)
+        Family::Logistic.lift(args, value, mode, g, h, tang)
     }
 }
 
@@ -427,6 +466,9 @@ impl<T: Real> GumbelCopula<T> {
             return T::one() - T::one() / t;
         }
         let v = t.val();
+        if T::derivative_order() > 2 {
+            return super::at_value((v - 1.) / v, T::one() - T::one() / t);
+        }
         let j = w(1.) / v / v;
         T::lift_jet2_fn(&[t], (v - 1.) / v, |_| j, |_, _| j * (-2.) / v)
     }
@@ -435,6 +477,12 @@ impl<T: Real> GumbelCopula<T> {
         let v = t.val();
         if !v.is_finite() || v < 1. {
             return T::from_f64(2.) - T::from_f64(2.).pow(T::one() / t);
+        }
+        if T::derivative_order() > 2 {
+            return super::at_value(
+                -2. * (-LN_2 * ((v - 1.) / v)).exp_m1(),
+                -((T::one() / t - 1.) * LN_2).exp_m1() * 2.,
+            );
         }
         let l = LN_2 / v;
         let j = w(l.exp()) * LN_2 / v / v;

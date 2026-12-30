@@ -7,11 +7,11 @@
 
 use super::{
     BoundaryRepresentation, EngineCore, PutCoreOutput, QdAmericanError, QdPlusConfig,
-    QdQuadratureKind, ResolvedFpScheme, barycentric_eval, chebyshev_second_kind_nodes_and_weights,
-    close_enough_ql, d_pair, smooth_ddr, tanh_sinh_unit_interval,
+    QdPlusEquation, QdQuadratureKind, ResolvedFpScheme, barycentric_eval,
+    chebyshev_second_kind_nodes_and_weights, close_enough_ql, d_pair, tanh_sinh_unit_interval,
 };
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Real, TapeScope, try_ift_lift_1d};
+use ql_ad::{Dual, Real, TapeScope};
 use ql_math::quadrature::gauss_legendre;
 use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -100,35 +100,13 @@ impl<T: Real> DoubleBoundaryPutRepr<T> {
 /// `sign = -1.0` selects the upper boundary (`lambda_- < 0`), `+1.0` the lower (`lambda_+ > 0`).
 #[inline]
 fn qd_plus_db_residual<T: Real>(x: T, p: DbParams<T>, tau: T, sign: f64) -> T {
-    let sig2 = p.vol * p.vol;
-    let v = p.vol * tau.sqrt();
-    let (dr, dq, ddr) = ((-p.r * tau).exp(), (-p.q * tau).exp(), smooth_ddr(p.r, tau));
-    let om1 = (p.r - p.q) * 2.0 / sig2 - 1.0;
-    let disc = (om1 * om1 + ddr * 8.0 / sig2).sqrt();
-    let lam = (-om1 + disc * sign) * 0.5;
-    let lam_p = ddr * ddr * (-2.0 * sign) / (sig2 * disc);
-    let denom = lam * 2.0 + om1;
-    let alpha = dr * 2.0 / (sig2 * denom);
-    let beta = alpha * (ddr + lam_p / denom) - lam;
-    let (dp, dm) = d_pair(p.vol, p.r, p.q, tau, x);
-    let (pndp, pndm) = ((-dp).norm_cdf(), (-dm).norm_cdf());
-    let npv = dr * pndm - x * dq * pndp;
-    let theta = p.r * dr * pndm - p.q * x * dq * pndp - sig2 * x / (v * 2.0) * dq * dp.norm_pdf();
-    (T::one() - dq * pndp) * x - beta * (T::one() - x - npv) + alpha * theta / dr
+    QdPlusEquation::new(T::one(), p.r, p.q, p.vol, tau, sign)
+        .evaluate(x)
+        .0
 }
 
 fn any_ad<T: Real>(xs: &[T]) -> bool {
     xs.iter().any(|x| x.has_nonzero_derivative_lanes())
-}
-
-fn qd_plus_db_jet(x: f64, p: DbParams<f64>, tau: f64, sign: f64) -> (f64, f64) {
-    let r = qd_plus_db_residual(
-        Dual::<1>::new(x, 0),
-        p.dual::<1>(),
-        Dual::from_f64(tau),
-        sign,
-    );
-    (r.val, r.d[0])
 }
 
 fn qd_plus_2x2(b: f64, t: f64, p: DbParams<f64>) -> (Dual<2>, Dual<2>) {
@@ -162,59 +140,50 @@ fn find_qd_plus_db_root(p: DbParams<f64>, tau: f64, sign: f64, eps: f64) -> Opti
     if lo_b >= hi_b {
         return None;
     }
+    let equation = QdPlusEquation::new(1., p.r, p.q, p.vol, tau, sign);
     let mut steps = 48usize;
     if sign > 0.0
         && has_perpetual_open_band(p)
-        && qd_plus_db_residual(lo_b, p, tau, 1.0) > 0.0
+        && equation.evaluate(lo_b).0 > 0.0
         && qd_plus_db_residual(lo_b, p, tau, -1.0) < 0.0
     {
         lo_b = 0.25 * b0;
         steps = 64;
     }
     let (l_lo, l_hi) = (lo_b.ln(), hi_b.ln());
-    let (mut px, mut pf) = (lo_b, qd_plus_db_residual(lo_b, p, tau, sign));
+    let (mut px, mut pf) = (lo_b, equation.evaluate(lo_b).0);
     let mut bracket = None;
     for k in 1..=steps {
         let x = (l_lo + (l_hi - l_lo) * (k as f64) / (steps as f64)).exp();
-        let fx = qd_plus_db_residual(x, p, tau, sign);
+        let fx = equation.evaluate(x).0;
         if !fx.is_finite() || !pf.is_finite() {
             return None;
         }
         if fx == 0.0 {
             return Some(x);
         }
-        if pf * fx <= 0.0 {
-            bracket = Some((px, pf, x));
+        if pf == 0. || pf.is_sign_positive() != fx.is_sign_positive() {
+            bracket = Some((px, x));
             if sign > 0.0 {
                 break;
             }
         }
         (px, pf) = (x, fx);
     }
-    let (mut a, mut fa, mut b) = bracket?;
-    let (tol, mut x) = (eps.clamp(1e-13, 1e-6), 0.5 * (a + b));
-    for _ in 0..80 {
-        let (fx, dfx) = qd_plus_db_jet(x, p, tau, sign);
-        if !fx.is_finite() {
-            return None;
-        }
-        if fx.abs() <= 1e-14 || (b - a).abs() <= tol * x.max(1e-6) {
-            return Some(x);
-        }
-        if fa * fx <= 0.0 {
-            b = x;
-        } else {
-            (a, fa) = (x, fx);
-        }
-        let mid = 0.5 * (a + b);
-        let cand = if dfx.is_finite() && dfx.abs() > 1e-14 {
-            x - fx / dfx
-        } else {
-            mid
-        };
-        x = if cand > a && cand < b { cand } else { mid };
-    }
-    Some(x)
+    let (a, b) = bracket?;
+    let tol = eps.clamp(1e-13, 1e-6) * a.max(1e-6);
+    ql_math::newton_safe_solve_with_guess(
+        |x| {
+            let (residual, slope, _) = equation.evaluate(x);
+            (residual, slope)
+        },
+        a,
+        b,
+        a.midpoint(b),
+        tol,
+        80,
+    )
+    .ok()
 }
 
 fn qd_plus_db_pair(p: DbParams<f64>, tau: f64, eps: f64) -> Option<(f64, f64)> {
@@ -621,12 +590,11 @@ fn ift_lift_coupled_vector<T: Real>(
         }
         Ok(next)
     };
-    let y1 = lift_step(&y_star.iter().map(|&v| T::from_f64(v)).collect::<Vec<_>>())?;
-    if T::needs_second_order() {
-        lift_step(&y1)
-    } else {
-        Ok(y1)
+    let mut y: Vec<_> = y_star.iter().map(|&v| T::from_f64(v)).collect();
+    for _ in 0..T::derivative_order() {
+        y = lift_step(&y)?;
     }
+    Ok(y)
 }
 
 fn init_fixed_horizon_guess(
@@ -737,25 +705,7 @@ fn lift_qd_plus_db_root<T: Real>(root: f64, p: DbParams<T>, tau: T, sign: f64) -
     if !any_ad(&[p.r, p.q, p.vol, tau]) {
         return Ok(T::from_f64(root));
     }
-    let pf = p.f64();
-    // The lower root can be smaller than the absolute step floor near r = 0.
-    let eps = (1e-6 * root).max(1e-9).min(0.25 * root);
-    if eps <= 0.0 {
-        return Err(E::NumericalFailure("unrepresentable QD+ root perturbation"));
-    }
-    let (_, dfx) = qd_plus_db_jet(root, pf, tau.val(), sign);
-    let fxx = (qd_plus_db_jet(root + eps, pf, tau.val(), sign).1
-        - qd_plus_db_jet(root - eps, pf, tau.val(), sign).1)
-        / (2.0 * eps);
-    let fx_t = (qd_plus_db_residual(T::from_f64(root + eps), p, tau, sign)
-        - qd_plus_db_residual(T::from_f64(root - eps), p, tau, sign))
-        / (2.0 * eps);
-    if dfx.abs() > 1e-13 && fxx.is_finite() && fx_t.all_lanes_finite() {
-        try_ift_lift_1d(root, |x| qd_plus_db_residual(x, p, tau, sign), fx_t, fxx)
-            .map_err(|_| E::NumericalFailure("singular QD+ double-boundary IFT"))
-    } else {
-        Ok(T::from_f64(root))
-    }
+    QdPlusEquation::new(T::one(), p.r, p.q, p.vol, tau, sign).lift(root)
 }
 
 fn lift_qd_plus_intersection<T: Real>(b_star: f64, t_star: f64, p: DbParams<T>) -> Res<(T, T)> {
@@ -777,12 +727,11 @@ fn lift_qd_plus_intersection<T: Real>(b_star: f64, t_star: f64, p: DbParams<T>) 
             tt + (dt - T::from_f64(dt.val())),
         )
     };
-    let (b1, t1) = step(T::from_f64(b_star), T::from_f64(t_star));
-    let (bo, to) = if T::needs_second_order() {
-        step(b1, t1)
-    } else {
-        (b1, t1)
-    };
+    let mut bo = T::from_f64(b_star);
+    let mut to = T::from_f64(t_star);
+    for _ in 0..T::derivative_order() {
+        (bo, to) = step(bo, to);
+    }
     (bo.all_lanes_finite() && to.all_lanes_finite())
         .then_some((bo, to))
         .ok_or(E::NumericalFailure("non-finite QD+ intersection IFT lift"))
@@ -1036,7 +985,10 @@ pub(super) fn price_double_boundary_put_core<T: Real>(
         let (bl_t, bu_t) = repr.end_pair();
         let inside_band =
             repr.critical_horizon.is_none() && spot.val() > bl_t.val() && spot.val() < bu_t.val();
-        let price = if inside_band {
+        let price = if spot.val() == 0. {
+            // With negative rates, a zero spot put is held to maturity.
+            euro
+        } else if inside_band {
             intrinsic
         } else {
             let add_on =
@@ -1080,7 +1032,7 @@ pub(super) fn qd_plus_double_boundary_upper_at_tau(
     tau: f64,
     eps: f64,
 ) -> Res<(usize, f64)> {
-    if tau < f64::EPSILON || strike == 0.0 || vol == 0.0 {
+    if tau == 0.0 || strike == 0.0 || vol == 0.0 {
         return Ok((0, strike));
     }
     let bu = qd_plus_db_pair(DbParams::new(rate, div_yield, vol), tau, eps)

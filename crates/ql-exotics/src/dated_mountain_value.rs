@@ -178,30 +178,17 @@ impl MountainProjection<'_, '_> {
                 ..
             }
         );
-        let mut combined = Vec::new();
         for &(date, end) in &self.fixing_ends {
             let rows = &increments[self.assets * from..self.assets * end];
-            let step = if end - from == 1 {
-                rows
-            } else {
-                combined.resize(self.assets, 0.);
-                for (i, s) in combined.iter_mut().enumerate() {
-                    *s = rows
-                        .chunks_exact(self.assets)
-                        .fold(Wide::ZERO, |a, row| a + Wide::from_f64(row[i]))
-                        .to_f64();
-                }
-                &combined
-            };
             if let Some(s) = scenario {
                 let base = if prev { from } else { anchor };
                 let contrast = |i, j| {
                     s.log_contrast(base..end, i, j)
                         .expect("bound observation slots and asset indices")
                 };
-                st.observe_step(date, step, Some(&contrast))?;
+                st.observe_step(date, rows, Some(&contrast))?;
             } else {
-                st.observe_log_step(date, step)?;
+                st.observe_step(date, rows, None)?;
             }
             if date == st.contract().anchor_date() {
                 anchor = end;

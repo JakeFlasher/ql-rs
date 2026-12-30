@@ -584,17 +584,7 @@ impl PledgeTree<'_, '_> {
                 } else {
                     0.0
                 };
-            let accrued = if contract.spec.spec.conversion.accrued_interest
-                || contract
-                    .spec
-                    .spec
-                    .conversion_settlement
-                    .accrued_interest_on_conversion
-            {
-                claim - contract.outstanding_principal_after_events_at(point.time)
-            } else {
-                0.0
-            };
+            let accrued = contract.conversion_accrual(date);
             if contract.calendar.is_business_day(date)?
                 && contract.conversion_is_available(date)
                 && deliverable + 1e-12 >= ratio
@@ -893,17 +883,7 @@ impl NoticeTree<'_, '_> {
                 let parity = contract.state.conversion_ratio
                     * (contract.state.conversion_price / strike)
                     * spot;
-                let accrued = if contract.spec.spec.conversion.accrued_interest
-                    || contract
-                        .spec
-                        .spec
-                        .conversion_settlement
-                        .accrued_interest_on_conversion
-                {
-                    self.grid.accrued(point.time, false)
-                } else {
-                    0.0
-                };
+                let accrued = contract.conversion_accrual(date);
                 let converted = self.delivery(date, point.time, parity)? + accrued;
                 if converted > hold.price {
                     hold = NoticeValue {
@@ -921,7 +901,7 @@ impl NoticeTree<'_, '_> {
                     .iter()
                     .position(|p| *p == ExerciseConflictPriority::IssuerCall);
             if date <= self.last_conversion && put_over_call {
-                for event in contract.events_on(date) {
+                for event in contract.live_events_on(date) {
                     if let EventKind::HolderPut { price, .. } = event.kind
                         && price > hold.price
                     {
@@ -935,7 +915,7 @@ impl NoticeTree<'_, '_> {
             }
             if date <= self.last_conversion {
                 hold.price += contract
-                    .events_on(date)
+                    .live_events_on(date)
                     .iter()
                     .filter(|e| matches!(e.kind, EventKind::Coupon))
                     .map(|e| e.cash_amount)
@@ -992,7 +972,7 @@ pub(crate) fn notice_window_with_cash_rate(
         ));
     }
     let eligible = contract
-        .events_on(contract.valuation_date)
+        .live_events_on(contract.valuation_date)
         .iter()
         .find_map(|e| match e.kind {
             EventKind::IssuerCall { price, trigger, .. }
@@ -1080,17 +1060,20 @@ pub(crate) fn notice_window_with_cash_rate(
                 .into(),
         ));
     }
-    let root_strike = contract.events_on(contract.valuation_date).iter().fold(
-        contract.state.conversion_price,
-        |strike, event| match event.kind {
-            EventKind::Reset {
-                price,
-                trigger: None,
-                ..
-            } => strike.min(price),
-            _ => strike,
-        },
-    );
+    let root_strike = contract
+        .live_events_on(contract.valuation_date)
+        .iter()
+        .fold(
+            contract.state.conversion_price,
+            |strike, event| match event.kind {
+                EventKind::Reset {
+                    price,
+                    trigger: None,
+                    ..
+                } => strike.min(price),
+                _ => strike,
+            },
+        );
     let run = |lag, impact| {
         NoticeTree {
             grid: &grid,
@@ -1117,13 +1100,8 @@ pub(crate) fn notice_window_with_cash_rate(
         * market.spot
         * (-grid.borrow_integral(0.0, t)?).exp()
         * (grid.cash_discount(0.0, t, cash_rate)? / grid.discount(0.0, t)?);
-    let sd = grid.sigma * t.sqrt();
-    let option = if sd == 0.0 {
-        (prepaid - bond).max(0.0)
-    } else {
-        let d1 = (prepaid / bond).ln() / sd + sd / 2.0;
-        prepaid * norm_cdf(d1) - bond * norm_cdf(d1 - sd)
-    };
+    // Both legs already include the discount to their respective payment dates.
+    let option = ql_vol::black76_undiscounted(prepaid, bond, grid.sigma, t, true);
     let proxy = bond + option;
     finite(&[bond, prepaid, proxy])?;
     Ok(RedemptionNoticeWindowReport {

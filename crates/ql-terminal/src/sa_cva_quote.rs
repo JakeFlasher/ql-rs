@@ -70,6 +70,7 @@ impl SaCvaQuoteSnapshotV16 {
         market_binding: MarketSnapshot,
         scenario: ScenarioKind,
     ) -> Result<Self, &'static str> {
+        crate::frtb_quote_common::validate_market(&market_binding)?;
         report
             .validate()
             .map_err(|_| "invalid SA-CVA source report")?;

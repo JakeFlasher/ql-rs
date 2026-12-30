@@ -1,9 +1,9 @@
 //! Horizon rolldown, asset-swap and Z-spread, FRN discount margin, inflation-linked, repo, futures CTD, rating migration, make-whole, recovery waterfall, and ASCOT basis analytics.
 
+use super::core_bonds::{price_yield_payments, solve_yield_ift};
 use super::{InstrumentError, ResolvedFixedRateBond, brc_log_price_ratio, cont_annuity};
-use ql_ad::Real;
 use ql_curves::YieldTermStructure;
-use ql_math::{brent_solve, norm_cdf, norm_pdf};
+use ql_math::{norm_cdf, norm_pdf};
 use serde::{Deserialize, Serialize};
 
 /// Horizon assumptions for curve roll-down and parallel/twisted yield shocks.
@@ -43,19 +43,6 @@ pub struct BondStructureComparisonReport {
     pub barbell_outperformance_return: f64,
 }
 
-fn horizon_dirty_at_yield(bond: &ResolvedFixedRateBond, horizon: f64, yield_rate: f64) -> f64 {
-    let base = 1.0 + yield_rate / bond.freq();
-    if !base.is_finite() || base <= 0.0 {
-        return f64::NAN;
-    }
-    bond.payment_times
-        .iter()
-        .enumerate()
-        .filter(|(_, time)| **time > horizon)
-        .map(|(index, time)| bond.cashflow_at(index) / base.powf((*time - horizon) * bond.freq()))
-        .sum()
-}
-
 fn bond_horizon_breakdown(
     discount_curve: &impl YieldTermStructure<f64>,
     bond: &ResolvedFixedRateBond,
@@ -65,11 +52,10 @@ fn bond_horizon_breakdown(
 ) -> Result<BondHorizonReturnBreakdown, String> {
     let horizon = scenario.horizon_years;
     let initial_dirty_price = bond.dirty_price_from_curve(discount_curve);
-    let initial_dirty_price = initial_dirty_price.val();
     if !initial_dirty_price.is_finite() || initial_dirty_price <= 0.0 {
         return Err("bond initial dirty price must be finite and positive".into());
     }
-    let initial_yield_to_maturity = bond.yield_to_maturity(initial_dirty_price).val();
+    let initial_yield_to_maturity = bond.yield_to_maturity(initial_dirty_price);
     let initial_modified_duration = bond.modified_duration(initial_yield_to_maturity);
     let initial_convexity = bond.convexity(initial_yield_to_maturity);
     if !initial_yield_to_maturity.is_finite()
@@ -80,64 +66,69 @@ fn bond_horizon_breakdown(
     }
 
     let coupon_amount_at_horizon = bond
-        .payment_times
-        .iter()
-        .filter(|time| **time > 0.0 && **time <= horizon)
-        .map(|time| {
-            let coupon = bond.notional * bond.coupon_rate / bond.freq();
-            coupon * (scenario.reinvestment_rate * (horizon - *time)).exp()
+        .entitled_payments()
+        .filter(|(_, time)| *time <= horizon)
+        .map(|(index, time)| {
+            bond.cashflow_at(index) * (scenario.reinvestment_rate * (horizon - time)).exp()
         })
         .sum::<f64>();
     let coupon_and_reinvestment_return = coupon_amount_at_horizon / initial_dirty_price;
 
-    let unchanged_horizon_price = horizon_dirty_at_yield(bond, horizon, initial_yield_to_maturity);
+    let frequency = bond.freq();
+    let remaining = bond
+        .entitled_payments()
+        .filter(|(_, time)| *time > horizon)
+        .map(|(index, time)| (time - horizon, bond.cashflow_at(index)));
+    let unchanged_horizon_price =
+        price_yield_payments(remaining.clone(), frequency, initial_yield_to_maturity);
     if !unchanged_horizon_price.is_finite() {
         return Err("unchanged-yield horizon price is non-finite".into());
     }
     let pull_to_par_unchanged_yield_return =
         (unchanged_horizon_price - initial_dirty_price) / initial_dirty_price;
 
-    let rolled_price = bond
-        .payment_times
-        .iter()
-        .enumerate()
-        .filter(|(_, time)| **time > horizon)
-        .map(|(index, time)| {
-            bond.cashflow_at(index) * discount_curve.discount_factor(*time - horizon)
-        })
+    let rolled_price = remaining
+        .clone()
+        .map(|(t, cash)| cash * discount_curve.discount_factor(t))
         .sum::<f64>();
     if !rolled_price.is_finite() || rolled_price <= 0.0 {
         return Err("rolled-down price is non-finite or non-positive".into());
     }
     let curve_rolldown_return = (rolled_price - unchanged_horizon_price) / initial_dirty_price;
 
-    let remaining_cashflows = bond
-        .payment_times
-        .iter()
-        .enumerate()
-        .filter(|(_, time)| **time > horizon)
-        .count();
-    if remaining_cashflows == 0 {
-        return Err("bond has no cashflows after the horizon".into());
-    }
-    let frequency = bond.freq();
-    let root_function =
-        |yield_rate: f64| horizon_dirty_at_yield(bond, horizon, yield_rate) - rolled_price;
-    let lower = -frequency + 1e-10;
-    let upper = 5.0;
-    let rolled_yield = brent_solve(root_function, lower, upper, 1e-13, 200)
-        .map_err(|_| "rolled-down yield is not bracketed".to_string())?;
     let maturity = bond.payment_times.last().copied().unwrap_or(0.0);
     let denominator = (long_maturity - short_maturity).max(1e-6);
     let alpha = ((maturity - short_maturity) / denominator).clamp(0.0, 1.0);
     let scenario_yield_shift = scenario.parallel_yield_shift
         + (1.0 - alpha) * scenario.short_end_twist_shift
         + alpha * scenario.long_end_twist_shift;
-    let scenario_price = horizon_dirty_at_yield(bond, horizon, rolled_yield + scenario_yield_shift);
+    let change = if scenario_yield_shift == 0. {
+        0.
+    } else {
+        let y = solve_yield_ift(remaining.clone(), frequency, rolled_price);
+        if !y.is_finite() {
+            return Err("rolled-down yield is not bracketed".into());
+        }
+        let shifted = y + scenario_yield_shift;
+        if !shifted.is_finite() || shifted <= -frequency {
+            return Err("scenario horizon price is non-finite".into());
+        }
+        let relative = scenario_yield_shift / (frequency + y);
+        if relative.abs() < 0.5 && relative.abs() * frequency * (maturity - horizon) < 0.5 {
+            // Apply the discount change to each payment before rounding the
+            // two nearby scenario prices to the same value.
+            let shift = frequency * relative.ln_1p();
+            let changes = remaining.map(|(t, cash)| (t, cash * (-shift * t).exp_m1()));
+            price_yield_payments(changes, frequency, y)
+        } else {
+            price_yield_payments(remaining, frequency, shifted) - rolled_price
+        }
+    };
+    let scenario_price = rolled_price + change;
     if !scenario_price.is_finite() {
         return Err("scenario horizon price is non-finite".into());
     }
-    let scenario_shift_return = (scenario_price - rolled_price) / initial_dirty_price;
+    let scenario_shift_return = change / initial_dirty_price;
     let total_horizon_return = coupon_and_reinvestment_return
         + pull_to_par_unchanged_yield_return
         + curve_rolldown_return
@@ -191,21 +182,21 @@ pub fn evaluate_bond_rolldown_and_barbell_vs_bullet(
         return Err("each bond must have maturity beyond the horizon".into());
     }
 
-    let initial_metrics = |bond: &ResolvedFixedRateBond| -> Result<(f64, f64, f64), String> {
-        let price = bond.dirty_price_from_curve(discount_curve).val();
-        if !price.is_finite() || price <= 0.0 {
-            return Err("bond dirty price must be finite and positive".into());
-        }
-        let ytm = bond.yield_to_maturity(price).val();
-        let duration = bond.modified_duration(ytm);
-        if !ytm.is_finite() || !duration.is_finite() {
-            return Err("bond yield or duration is non-finite".into());
-        }
-        Ok((price, ytm, duration))
+    let breakdown = |bond| {
+        bond_horizon_breakdown(
+            discount_curve,
+            bond,
+            short_maturity,
+            long_maturity,
+            scenario,
+        )
     };
-    let (_, _, short_duration) = initial_metrics(short_wing)?;
-    let (_, _, bullet_duration) = initial_metrics(bullet)?;
-    let (_, _, long_duration) = initial_metrics(long_wing)?;
+    let short_breakdown = breakdown(short_wing)?;
+    let bullet_breakdown = breakdown(bullet)?;
+    let long_breakdown = breakdown(long_wing)?;
+    let short_duration = short_breakdown.initial_modified_duration;
+    let bullet_duration = bullet_breakdown.initial_modified_duration;
+    let long_duration = long_breakdown.initial_modified_duration;
     if !(short_duration < bullet_duration && bullet_duration < long_duration) {
         return Err("bond durations must be strictly ordered short < bullet < long".into());
     }
@@ -223,27 +214,6 @@ pub fn evaluate_bond_rolldown_and_barbell_vs_bullet(
         return Err("barbell weights are invalid".into());
     }
 
-    let bullet_breakdown = bond_horizon_breakdown(
-        discount_curve,
-        bullet,
-        short_maturity,
-        long_maturity,
-        scenario,
-    )?;
-    let short_breakdown = bond_horizon_breakdown(
-        discount_curve,
-        short_wing,
-        short_maturity,
-        long_maturity,
-        scenario,
-    )?;
-    let long_breakdown = bond_horizon_breakdown(
-        discount_curve,
-        long_wing,
-        short_maturity,
-        long_maturity,
-        scenario,
-    )?;
     let blend = |short_value: f64, long_value: f64| {
         short_wing_weight * short_value + long_wing_weight * long_value
     };
@@ -810,21 +780,18 @@ fn evaluate_single_horizon_bond(
 ) -> Result<HorizonBondReturnBreakdown, InstrumentError> {
     let frequency = bond.payment_frequency_per_year as f64;
     let dt = 1.0 / frequency;
-    let n_float = (bond.maturity_years * frequency).round();
-    if !n_float.is_finite() || n_float < 1.0 || n_float > usize::MAX as f64 {
-        return Err(InstrumentError::InvalidRequest(
-            "coupon schedule has an unsupported number of periods".into(),
+    let mut low = -0.10;
+    let mut high = 0.80;
+    // The redemption alone must be priceable at the lower yield before allocating the grid.
+    if !(100.0 * (-low * bond.maturity_years).exp()).is_finite() {
+        return Err(InstrumentError::Valuation(
+            "yield bracket valuation is non-finite".into(),
         ));
     }
-    let n = (n_float as usize).max(1);
+    let n = (bond.maturity_years * frequency).ceil() as usize;
     let mut cashflows = Vec::with_capacity(n);
     for j in 1..=n {
         let t = bond.maturity_years - (n - j) as f64 * dt;
-        if !t.is_finite() {
-            return Err(InstrumentError::Valuation(
-                "coupon time is non-finite".into(),
-            ));
-        }
         if t > 1e-9 {
             let cf = if j < n {
                 100.0 * bond.coupon_rate * dt
@@ -833,11 +800,6 @@ fn evaluate_single_horizon_bond(
             };
             cashflows.push((t, cf));
         }
-    }
-    if cashflows.is_empty() {
-        return Err(InstrumentError::Valuation(
-            "coupon schedule contains no positive payment times".into(),
-        ));
     }
 
     let mut initial_dirty_price = 0.0;
@@ -862,8 +824,6 @@ fn evaluate_single_horizon_bond(
             .map(|(time, cashflow)| *cashflow * (-yield_rate * *time).exp())
             .sum::<f64>()
     };
-    let mut low = -0.10;
-    let mut high = 0.80;
     let mut low_error = price_at_yield(low) - initial_dirty_price;
     let high_error = price_at_yield(high) - initial_dirty_price;
     if !low_error.is_finite() || !high_error.is_finite() {
@@ -1160,105 +1120,71 @@ pub fn evaluate_floating_rate_note_discount_margin_and_cap_floor_risk(
 ) -> Result<FloatingRateNoteRiskReport, InstrumentError> {
     validate_floating_rate_note_spec(spec)?;
 
-    let price_frn_under_shifts = |curve_rate_shift: f64,
-                                  dm_spread: f64|
-     -> Result<(f64, f64, f64, f64), InstrumentError> {
-        if !curve_rate_shift.is_finite() || !dm_spread.is_finite() {
-            return Err(InstrumentError::InvalidRequest(
-                "FRN shifts must be finite".into(),
-            ));
-        }
-        let mut naked_coupon_pv = 0.0;
-        let mut cap_pv = 0.0;
-        let mut floor_pv = 0.0;
-        let mut final_risky_discount = None;
-        for period in &spec.periods {
-            let tau = period.end_time - period.start_time;
-            if !tau.is_finite() || tau <= 0.0 {
-                return Err(InstrumentError::Valuation(
-                    "FRN accrual period is non-finite or non-positive".into(),
-                ));
-            }
-            let shift_start = (-curve_rate_shift * period.start_time).exp();
-            let shift_end = (-curve_rate_shift * period.end_time).exp();
-            let base_discount_start = curve.discount_factor(period.start_time);
-            let base_discount_end = curve.discount_factor(period.end_time);
-            if !shift_start.is_finite()
-                || !shift_end.is_finite()
-                || !base_discount_start.is_finite()
-                || !base_discount_end.is_finite()
-                || base_discount_start <= 0.0
-                || base_discount_end <= 0.0
+    struct Coupon {
+        end: f64,
+        discount: f64,
+        naked: f64,
+        cap: f64,
+        floor: f64,
+    }
+
+    // Only the two rate shocks affect forward coupons. Calibrating the
+    // discount margin reuses the same contractual amounts at every trial.
+    let coupons = |rate_shift: f64| -> Result<Vec<Coupon>, InstrumentError> {
+        let mut flows = Vec::with_capacity(spec.periods.len());
+        for p in &spec.periods {
+            let t = p.start_time;
+            let end = p.end_time;
+            let tau = end - t;
+            let d0 = curve.discount_factor(t);
+            let d1 = curve.discount_factor(end);
+            let discount = d1 * (-rate_shift * end).exp();
+            if ![d0, d1, discount]
+                .into_iter()
+                .all(|d| d.is_finite() && d > 0.)
             {
                 return Err(InstrumentError::Valuation(
-                    "FRN curve discount is non-finite or non-positive".into(),
+                    "invalid FRN curve discount".into(),
                 ));
             }
-            let shifted_start = base_discount_start * shift_start;
-            let shifted_end = base_discount_end * shift_end;
-            let dm_discount = (-dm_spread * period.end_time).exp();
-            let risky_discount = shifted_end * dm_discount;
-            if !shifted_start.is_finite()
-                || !shifted_end.is_finite()
-                || !dm_discount.is_finite()
-                || !risky_discount.is_finite()
-                || risky_discount <= 0.0
-            {
-                return Err(InstrumentError::Valuation(
-                    "FRN shifted discount is non-finite or non-positive".into(),
-                ));
+            let growth = ql_curves::log_discount_ratio(curve, t, d0, end, d1) + rate_shift * tau;
+            let forward = growth.exp_m1() / tau;
+            let raw = p.fixed_offset_rate
+                + p.reference_rate_leverage * forward
+                + p.quoted_margin_bps * 1e-4;
+            if !forward.is_finite() || !raw.is_finite() {
+                return Err(InstrumentError::Valuation("non-finite FRN coupon".into()));
             }
-            let forward_reference_rate =
-                (brc_log_price_ratio(base_discount_start, base_discount_end)
-                    + curve_rate_shift * tau)
-                    .exp_m1()
-                    / tau;
-            let c_raw = period.fixed_offset_rate
-                + period.reference_rate_leverage * forward_reference_rate
-                + period.quoted_margin_bps * 1e-4;
-            let sigma_c = period.reference_rate_leverage.abs()
-                * spec.forward_rate_normal_volatility
-                * period.start_time.sqrt();
-            if !forward_reference_rate.is_finite() || !c_raw.is_finite() || !sigma_c.is_finite() {
-                return Err(InstrumentError::Valuation(
-                    "FRN coupon rate is non-finite".into(),
-                ));
-            }
-            let caplet_rate = if let Some(cap_rate) = period.cap_rate {
-                if sigma_c <= 1e-12 {
-                    (c_raw - cap_rate).max(0.0)
-                } else {
-                    let d = (c_raw - cap_rate) / sigma_c;
-                    (c_raw - cap_rate) * ql_math::norm_cdf(d)
-                        + sigma_c * (-(0.5 * d * d)).exp() / (2.0 * std::f64::consts::PI).sqrt()
-                }
-            } else {
-                0.0
-            };
-            let floorlet_rate = if let Some(floor_rate) = period.floor_rate {
-                if sigma_c <= 1e-12 {
-                    (floor_rate - c_raw).max(0.0)
-                } else {
-                    let d = (floor_rate - c_raw) / sigma_c;
-                    (floor_rate - c_raw) * ql_math::norm_cdf(d)
-                        + sigma_c * (-(0.5 * d * d)).exp() / (2.0 * std::f64::consts::PI).sqrt()
-                }
-            } else {
-                0.0
-            };
-            if !caplet_rate.is_finite() || !floorlet_rate.is_finite() {
-                return Err(InstrumentError::Valuation(
-                    "FRN caplet/floorlet value is non-finite".into(),
-                ));
-            }
-            naked_coupon_pv += spec.face_value * tau * c_raw * risky_discount;
-            cap_pv += spec.face_value * tau * caplet_rate * risky_discount;
-            floor_pv += spec.face_value * tau * floorlet_rate * risky_discount;
-            final_risky_discount = Some(risky_discount);
+            let vol = p.reference_rate_leverage.abs() * spec.forward_rate_normal_volatility;
+            let scale = spec.face_value * tau;
+            let price = |strike, call| ql_vol::bachelier_price(raw, strike, vol, t, scale, call);
+            flows.push(Coupon {
+                end,
+                discount,
+                naked: scale * raw,
+                cap: p.cap_rate.map_or(0., |k| price(k, true)),
+                floor: p.floor_rate.map_or(0., |k| price(k, false)),
+            });
         }
-        let final_discount = final_risky_discount.ok_or_else(|| {
-            InstrumentError::Valuation("FRN maturity discount is unavailable".into())
-        })?;
+        Ok(flows)
+    };
+    let price = |flows: &[Coupon], dm: f64| -> Result<(f64, f64, f64, f64), InstrumentError> {
+        let mut naked_coupon_pv = 0.;
+        let mut cap_pv = 0.;
+        let mut floor_pv = 0.;
+        let mut final_discount = 0.;
+        for c in flows {
+            let df = c.discount * (-dm * c.end).exp();
+            if !df.is_finite() || df <= 0. {
+                return Err(InstrumentError::Valuation(
+                    "invalid FRN shifted discount".into(),
+                ));
+            }
+            naked_coupon_pv += c.naked * df;
+            cap_pv += c.cap * df;
+            floor_pv += c.floor * df;
+            final_discount = df;
+        }
         let naked_frn_dirty_price = naked_coupon_pv + spec.face_value * final_discount;
         let capped_floored_frn_dirty_price = naked_frn_dirty_price + floor_pv - cap_pv;
         if !naked_frn_dirty_price.is_finite()
@@ -1282,44 +1208,37 @@ pub fn evaluate_floating_rate_note_discount_margin_and_cap_floor_risk(
         ))
     };
 
+    let flows = coupons(0.)?;
     let (naked_frn_dirty_price, embedded_cap_value, embedded_floor_value, base_price) =
-        price_frn_under_shifts(0.0, 0.0)?;
-    let lower_dm = -0.20;
-    let upper_dm = 0.50;
-    let lower_price = price_frn_under_shifts(0.0, lower_dm)?.3;
-    let upper_price = price_frn_under_shifts(0.0, upper_dm)?.3;
-    let lower_bound = lower_price.min(upper_price);
-    let upper_bound = lower_price.max(upper_price);
-    if spec.market_dirty_price < lower_bound || spec.market_dirty_price > upper_bound {
+        price(&flows, 0.)?;
+    let dirty = |dm| price(&flows, dm).map(|p| p.3);
+    let (mut low, mut high) = (-0.2, 0.5);
+    let lower_price = dirty(low)?;
+    let upper_price = dirty(high)?;
+    let target = spec.market_dirty_price;
+    if !(lower_price.min(upper_price)..=lower_price.max(upper_price)).contains(&target) {
         return Err(InstrumentError::CalibrationBracket);
     }
-    let decreasing = lower_price >= upper_price;
-    let mut low = lower_dm;
-    let mut high = upper_dm;
-    for _ in 0..80 {
-        let mid = 0.5 * (low + high);
-        let mid_price = price_frn_under_shifts(0.0, mid)?.3;
-        if decreasing {
-            if mid_price > spec.market_dirty_price {
+    let dm_spread = if target == base_price {
+        0.
+    } else {
+        for _ in 0..80 {
+            let mid = low.midpoint(high);
+            let value = dirty(mid)?;
+            if (value > target) == (lower_price > upper_price) {
                 low = mid;
             } else {
                 high = mid;
             }
-        } else if mid_price < spec.market_dirty_price {
-            low = mid;
-        } else {
-            high = mid;
         }
-    }
-    let dm_spread = 0.5 * (low + high);
-    let zero_discount_margin_bps = dm_spread * 10_000.0;
+        low.midpoint(high)
+    };
+    let zero_discount_margin_bps = dm_spread * 10_000.;
     let bump = spec.rate_bump_bps * 1e-4;
-    let dm_minus = price_frn_under_shifts(0.0, -bump)?.3;
-    let dm_plus = price_frn_under_shifts(0.0, bump)?.3;
-    let discount_margin_duration = (dm_minus - dm_plus) / (2.0 * base_price * bump);
-    let rate_minus = price_frn_under_shifts(-bump, 0.0)?.3;
-    let rate_plus = price_frn_under_shifts(bump, 0.0)?.3;
-    let effective_rate_duration = (rate_minus - rate_plus) / (2.0 * base_price * bump);
+    let discount_margin_duration = (dirty(-bump)? - dirty(bump)?) / (2. * base_price * bump);
+    let rate_minus = price(&coupons(-bump)?, 0.)?.3;
+    let rate_plus = price(&coupons(bump)?, 0.)?.3;
+    let effective_rate_duration = (rate_minus - rate_plus) / (2. * base_price * bump);
     crate::checked_instrument_report!(
         FloatingRateNoteRiskReport {
             naked_frn_dirty_price,
@@ -1606,15 +1525,17 @@ pub fn evaluate_bond_repo_carry_and_specialness(
         repo_loan_principal * spec.specific_repo_rate_act360 * repo_year_fraction_act360;
     let gc_benchmark_interest_cost =
         repo_loan_principal * spec.general_collateral_repo_rate_act360 * repo_year_fraction_act360;
-    let repo_specialness_spread_bps =
-        10_000.0 * (spec.general_collateral_repo_rate_act360 - spec.specific_repo_rate_act360);
-    let specialness_financing_saving = gc_benchmark_interest_cost - repo_interest_cost;
+    let specialness = spec.general_collateral_repo_rate_act360 - spec.specific_repo_rate_act360;
+    let repo_specialness_spread_bps = 10_000.0 * specialness;
+    let specialness_financing_saving =
+        repo_loan_principal * specialness * repo_year_fraction_act360;
     let accrued_and_coupon_income =
-        spec.terminal_accrued_interest + spec.interim_coupon_paid - spec.initial_accrued_interest;
+        (spec.terminal_accrued_interest - spec.initial_accrued_interest) + spec.interim_coupon_paid;
     let net_financing_carry = accrued_and_coupon_income - repo_interest_cost;
     let breakeven_terminal_clean_price = spec.initial_clean_price - net_financing_carry;
     let breakeven_yield_widening_bps =
-        10_000.0 * net_financing_carry / (initial_dirty_price * spec.modified_duration);
+        ql_math::scaled_math::mul_ratio(net_financing_carry, 10_000., initial_dirty_price)
+            / spec.modified_duration;
     let total_expected_pnl =
         (spec.expected_terminal_clean_price - spec.initial_clean_price) + net_financing_carry;
     let expected_leveraged_holding_period_return = total_expected_pnl / haircut_equity_capital;
@@ -1661,6 +1582,7 @@ pub struct BondFuturesCtdBasketSpec {
     pub futures_quoted_price_100: f64,
     pub futures_notional_coupon_rate: f64,
     pub delivery_horizon_years: f64,
+    /// Simple market financing and reinvestment rate used for carry and net basis.
     pub financing_repo_rate: f64,
     pub candidates: Vec<DeliverableBondBasketCandidateSpec>,
 }
@@ -1673,6 +1595,7 @@ pub struct DeliverableBondCtdDiagnostic {
     pub gross_basis_100: f64,
     pub carry_100: f64,
     pub net_basis_100: f64,
+    /// Break-even simple rate financing the dirty spot and reinvesting the interim coupon.
     pub implied_repo_rate: f64,
 }
 
@@ -1683,7 +1606,9 @@ pub struct BondFuturesCtdBasketReport {
     pub ctd_conversion_factor: f64,
     pub ctd_implied_repo_rate: f64,
     pub ctd_net_basis_100: f64,
+    /// Futures DV01 normalized by the observed futures quote and one basis point.
     pub futures_ctd_implied_modified_duration: f64,
+    /// Full-price CTD DV01 per 100 face divided by its conversion factor.
     pub futures_dv01_per_100: f64,
 }
 
@@ -1773,21 +1698,23 @@ pub fn evaluate_bond_futures_ctd_and_basis(
             + candidate.accrued_interest_at_delivery_100;
         let dirty_spot_price_100 =
             candidate.clean_spot_price_100 + candidate.accrued_interest_spot_100;
-        let interim_coupon_fv_100 = candidate.interim_coupon_before_delivery_100
-            * (1.0
-                + spec.financing_repo_rate
-                    * (spec.delivery_horizon_years - candidate.interim_coupon_time_years).max(0.0));
+        let coupon = candidate.interim_coupon_before_delivery_100;
+        // P(1+rT) = invoice + C(1+r(T-t)). After t the coupon reduces the loan.
+        let exposure = (dirty_spot_price_100 - coupon) * spec.delivery_horizon_years
+            + coupon * candidate.interim_coupon_time_years;
+        if exposure <= 0.0 {
+            return Err(InstrumentError::InvalidRequest(
+                "bond futures implied repo requires positive net financing exposure".into(),
+            ));
+        }
         let gross_basis_100 =
             candidate.clean_spot_price_100 - spec.futures_quoted_price_100 * conversion_factor;
-        let coupon_income_100 = candidate.accrued_interest_at_delivery_100 + interim_coupon_fv_100
-            - candidate.accrued_interest_spot_100;
-        let financing_cost_100 =
-            dirty_spot_price_100 * spec.financing_repo_rate * spec.delivery_horizon_years;
-        let carry_100 = coupon_income_100 - financing_cost_100;
+        let coupon_income_100 = (candidate.accrued_interest_at_delivery_100
+            - candidate.accrued_interest_spot_100)
+            + coupon;
+        let carry_100 = coupon_income_100 - spec.financing_repo_rate * exposure;
         let net_basis_100 = gross_basis_100 - carry_100;
-        let implied_repo_rate = (futures_invoice_price_100 + interim_coupon_fv_100
-            - dirty_spot_price_100)
-            / (dirty_spot_price_100 * spec.delivery_horizon_years);
+        let implied_repo_rate = (coupon_income_100 - gross_basis_100) / exposure;
         let diagnostic = DeliverableBondCtdDiagnostic {
             bond_id: candidate.bond_id,
             conversion_factor,
@@ -1825,10 +1752,11 @@ pub fn evaluate_bond_futures_ctd_and_basis(
     }
     let ctd_spec = spec.candidates[ctd_index];
     let ctd_diag = candidate_diagnostics[ctd_index];
-    let futures_ctd_implied_modified_duration =
-        ctd_spec.spot_modified_duration / ctd_diag.conversion_factor;
+    let ctd_dirty = ctd_spec.clean_spot_price_100 + ctd_spec.accrued_interest_spot_100;
     let futures_dv01_per_100 =
-        spec.futures_quoted_price_100 * 1e-4 * futures_ctd_implied_modified_duration;
+        ctd_dirty * 1e-4 * ctd_spec.spot_modified_duration / ctd_diag.conversion_factor;
+    let futures_ctd_implied_modified_duration =
+        futures_dv01_per_100 / spec.futures_quoted_price_100 * 1e4;
     crate::checked_instrument_report!(
         BondFuturesCtdBasketReport {
             candidate_diagnostics => raw,
@@ -1839,16 +1767,6 @@ pub fn evaluate_bond_futures_ctd_and_basis(
             futures_ctd_implied_modified_duration,
             futures_dv01_per_100,
         },
-        reject_if: |r| r.candidate_diagnostics.iter().any(|diagnostic| {
-            !crate::all_finite(&[
-                diagnostic.conversion_factor,
-                diagnostic.futures_invoice_price_100,
-                diagnostic.gross_basis_100,
-                diagnostic.carry_100,
-                diagnostic.net_basis_100,
-                diagnostic.implied_repo_rate,
-            ])
-        }),
         err: InstrumentError::InvalidRequest(
             "bond futures result is non-finite".into(),
         ),

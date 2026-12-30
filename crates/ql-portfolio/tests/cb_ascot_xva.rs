@@ -284,6 +284,85 @@ fn issuer_jump_and_missed_conversion_grid_are_rejected_or_finite() {
 }
 
 #[test]
+fn single_date_conversion_cannot_fall_between_lattice_dates() {
+    let curve = curve(0.0);
+    let market = market(&curve);
+    let mut b = bond();
+    b.conversion_start = 0.1;
+    b.conversion_end = 0.1;
+    assert!(
+        evaluate_convertible_ascot_xva(&b, &market, &ascot_cfg(|c| c.lattice_steps = 1)).is_err()
+    );
+    assert!(
+        evaluate_convertible_ascot_xva(&b, &market, &ascot_cfg(|c| c.lattice_steps = 20)).is_ok()
+    );
+}
+
+#[test]
+fn ascot_uses_the_supplied_spot_for_an_exact_trigger_tie() {
+    let curve = curve(0.0);
+    let mut market = market(&curve);
+    market.spot = 100.0;
+    market.volatility = 0.0;
+    let b = ConvertibleAscotXvaSpec {
+        puts: &[AscotExerciseWindow {
+            start: 0.0,
+            end: 0.0,
+            dirty_price: 120.0,
+            trigger_spot: Some(100.0),
+        }],
+        ..bond()
+    };
+    let config = ascot_cfg(|c| c.lattice_steps = 2);
+    assert_eq!(
+        evaluate_convertible_ascot_xva(&b, &market, &config)
+            .unwrap()
+            .cb_dirty_value,
+        120.0
+    );
+    market.spot = market.spot.next_up();
+    assert!(
+        evaluate_convertible_ascot_xva(&b, &market, &config)
+            .unwrap()
+            .cb_dirty_value
+            < 110.0
+    );
+}
+
+#[test]
+fn ascot_retains_a_small_terminal_conversion_option() {
+    let curve = curve(0.0);
+    let mut market = market(&curve);
+    market.spot = 100.0;
+    market.issuer_hazard_rates = &[0.0, 0.0];
+    let b = ConvertibleAscotXvaSpec {
+        maturity: 1.0,
+        conversion_start: 1.0,
+        conversion_end: 1.0,
+        coupon_times: &[],
+        coupon_amounts: &[],
+        ..bond()
+    };
+    let config = ascot_cfg(|c| c.lattice_steps = 1);
+    for sigma in [1e-18_f64, 0.0, 1e-14, 1e-9] {
+        market.volatility = sigma;
+        for eta in [0.0, 0.5, 1.0] {
+            let options = AscotXvaOptions {
+                issuer_default_stock_jump_fraction: eta,
+                ..Default::default()
+            };
+            let report =
+                evaluate_convertible_ascot_xva_with_options(&b, &market, &config, &options)
+                    .unwrap();
+            // The one-step CRR call is S (exp(sigma)-1)/(exp(sigma)+1).
+            let expected = 100.0 * (sigma * 0.5).tanh();
+            close(report.ascot_option_value, expected, expected * 1e-12);
+            close(report.cb_dirty_value, 100.0 + expected, 3e-14);
+        }
+    }
+}
+
+#[test]
 fn frictionless_decomposition_and_zero_xva_with_equity_linked_issuer_credit() {
     let curve = curve(0.02);
     let config = ascot_cfg(|c| c.notional = 1_000_000.0);
@@ -2751,6 +2830,102 @@ fn w8_report_rejects_finite_identity_and_optional_channel_corruption() {
 }
 
 #[test]
+fn netted_face_cash_and_margin_match_the_surviving_claim() {
+    use ql_portfolio::*;
+    let (p, s) = w8_margin_fixture(250., 0.08, 0.02, true);
+    let big = 2.0_f64.powi(60);
+    let mixed = [
+        cb_trade("a", big, &p, &s),
+        cb_trade("b", 64., &p, &s),
+        cb_trade("c", 100., &p, &s),
+        cb_trade("d", -1., &p, &s),
+    ];
+    assert_eq!(
+        ConvertibleNettingSetTradeSpec::face_totals(&mixed).unwrap(),
+        (big.next_up(), big.next_up())
+    );
+    let times = [
+        0.,
+        p.times()[p.times().len() / 2],
+        *p.times().last().unwrap(),
+    ];
+    let factors = netting_factors(&[("i", "e")]);
+    let mut cfg = netting_config(&times, &factors);
+    cfg.domain_policy = HybridAscotDomainPolicy::Reject;
+    cfg.csa.vm_enabled = true;
+    cfg.csa.coverage_receive = 0.3;
+    cfg.csa.coverage_post = 0.4;
+    let model = w8_im_model(None);
+    let mapping = w9_mapping();
+    let margin = w8_margin_config(&model, &mapping, &times[..2], times[2]);
+    let risk = NettingXvaRiskConfig {
+        include_trade_marginals: true,
+        include_removals: true,
+        ..frozen_risk(vec![NettingXvaRiskFactor::LogSpot {
+            equity_id: "e".into(),
+        }])
+    };
+    let compare = |a: ConvertibleMarginRiskValues, b: ConvertibleMarginRiskValues| {
+        for (u, v) in a.components().into_iter().zip(b.components()) {
+            close(u, v, 2e-13 * v.abs().max(1.));
+        }
+    };
+    for (faces, expected) in [
+        (&[1e18, -1e18_f64.next_down()][..], 128.),
+        (&[1e20, 100., -1e20], 100.),
+        (&[-100., 1e20, -1e20], -100.),
+        (&[1e80, 1e50, 100., -1e80, -1e50], 100.),
+    ] {
+        let pieces: Vec<_> = ["a", "b", "c", "d", "f"]
+            .iter()
+            .zip(faces)
+            .map(|(id, &face)| cb_trade(id, face, &p, &s))
+            .collect();
+        let single = [cb_trade("residual", expected, &p, &s)];
+        let whole = prepare_convertible_netting_set_xva(&single, &cfg).unwrap();
+        let split = prepare_convertible_netting_set_xva(&pieces, &cfg).unwrap();
+        let reference = whole.evaluate_risk(cfg.mark_mode, &risk).unwrap();
+        let direct = split.evaluate_risk(cfg.mark_mode, &risk).unwrap();
+        direct.validate().unwrap();
+        assert_eq!(direct.base.net_face_notional, expected);
+        assert_eq!(
+            direct.base.gross_face_notional,
+            faces.iter().map(|f| f.abs()).sum::<f64>()
+        );
+        close(direct.clean_value, reference.clean_value, 2e-12);
+        close(direct.base.cva, reference.base.cva, 2e-13);
+        close(direct.base.dva, reference.base.dva, 2e-13);
+        for (u, v) in direct
+            .base
+            .expected_exposure
+            .iter()
+            .zip(&reference.base.expected_exposure)
+        {
+            close(*u, *v, 2e-12);
+        }
+        let full = whole.prepare_margin_cache(&margin, &risk).unwrap();
+        let expected = full.report();
+        let cache = split.prepare_margin_cache(&margin, &risk).unwrap();
+        let actual = cache.report();
+        actual.validate().unwrap();
+        compare(actual.values(), expected.values());
+        compare(
+            actual.sensitivities[0].derivative.unwrap(),
+            expected.sensitivities[0].derivative.unwrap(),
+        );
+        let (candidate, existing) = pieces.split_last().unwrap();
+        let book = prepare_convertible_netting_set_xva(existing, &cfg).unwrap();
+        for r in [&risk, &frozen_risk(vec![])] {
+            let before = book.prepare_margin_cache(&margin, r).unwrap();
+            let quote = book.evaluate_incremental_trade(&before, candidate).unwrap();
+            compare(quote.augmented, expected.values());
+            assert_eq!(quote.work.incumbent_queries, 0);
+            assert_eq!(quote.work.new_outer_paths, 0);
+        }
+    }
+}
+
+#[test]
 fn w8_dynamic_margin_full_incremental_replay_notional_and_spread_oracles() {
     use ql_portfolio::*;
     let (p, s) = w8_margin_fixture(100.0, 0.08, 0.02, true);
@@ -3924,6 +4099,164 @@ fn w9_shared_routing_offsets_novation_capacity_and_native_call_dates() {
         report.work.value_gradient_hessian_queries,
         prepared.preparation_work.value_gradient_hessian_queries
     );
+    // The contractual identity permits a new destination valuation. Closing
+    // the source must remove its own surface, even on the sequential path.
+    let (_, alternate) = w8_margin_fixture(100., 0., 0., true);
+    let alternate_candidate = ConvertibleAuctionCandidate {
+        candidate_id: "alternate",
+        rfq_group: "rfq",
+        spec: IncrementalConvertibleCandidateSpec {
+            trade: cb_trade("move", 100., &p, &alternate),
+            ascot_risk_patches: &[],
+            parameter_responses: &[],
+        },
+        routes: &routes[..1],
+    };
+    let addition =
+        prepare_incremental_convertible_trade(&caches[1], &alternate_candidate.spec).unwrap();
+    let destination =
+        evaluate_combined_incremental_convertible_xva(&caches[1], &[(&addition, 100.)], &[])
+            .unwrap();
+    assert!(destination.augmented.clean_value.abs() > 1.);
+    for solve in [
+        evaluate_batch_predeal_convertible_xva_and_novation,
+        evaluate_batch_predeal_convertible_xva_and_novation_sequential,
+    ] {
+        let report = solve(&cache, std::slice::from_ref(&alternate_candidate), &request).unwrap();
+        let sets = &report.rows[0].report.as_ref().unwrap().sets;
+        assert!(
+            sets[0]
+                .augmented
+                .components()
+                .iter()
+                .all(|x| x.abs() < 1e-10)
+        );
+        assert_eq!(sets[1].augmented, destination.augmented);
+        assert_eq!(sets[1].sensitivities, destination.sensitivities);
+    }
+
+    // A destination can deliberately use the state-FD oracle. Its candidate
+    // must use that oracle too, preserving the local offset and risk.
+    let fd = universe.sets()[1]
+        .prepare_margin_cache_with_state_fd(&mb, &risk, [0.04, 0.07, 0.3])
+        .unwrap();
+    let fd_nodes = [
+        prepare_convertible_xva_greek_cache(&margins[0], &req).unwrap(),
+        prepare_convertible_xva_greek_cache(&fd, &req).unwrap(),
+    ];
+    let fd_cache = PreparedConvertibleXvaRoutingCache::new(&universe, &fd_nodes).unwrap();
+    let original = ConvertibleAuctionCandidate {
+        spec: IncrementalConvertibleCandidateSpec {
+            trade: cb_trade("move", 100., &p, &s),
+            ascot_risk_patches: &[],
+            parameter_responses: &[],
+        },
+        ..alternate_candidate
+    };
+    let proposals = std::slice::from_ref(&original);
+    let fast = evaluate_batch_predeal_convertible_xva_and_novation(&fd_cache, proposals, &request)
+        .unwrap();
+    let reference = evaluate_batch_predeal_convertible_xva_and_novation_sequential(
+        &fd_cache, proposals, &request,
+    )
+    .unwrap();
+    let fast = fast.rows[0].report.as_ref().unwrap();
+    let reference = reference.rows[0].report.as_ref().unwrap();
+    assert_eq!(fast.sets[1].augmented, reference.sets[1].augmented);
+    assert_eq!(fast.sets[1].sensitivities, reference.sets[1].sensitivities);
+
+    // Explicit, identical responses can share a unit across distinct CSAs.
+    // Changing even one response requires the incumbent's original removal.
+    let response = |level| {
+        s.slices()[..2]
+            .iter()
+            .map(|slice| {
+                ccb::HybridCbCoefficientResponsePatch::from_analytic_response(
+                    &slice.value,
+                    |_, _, _| level,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let patches = response(1.);
+    let alternate = response(2.);
+    let bind = |id| {
+        patches
+            .iter()
+            .flat_map(|patch| {
+                risk.factors[1..4]
+                    .iter()
+                    .map(move |factor| ConvertibleParameterResponsePatch {
+                        trade_id: id,
+                        factor: factor.clone(),
+                        patch,
+                    })
+            })
+            .collect::<Vec<_>>()
+    };
+    let responsive_nodes = [0, 1].map(|i| {
+        prepare_convertible_xva_greek_cache(
+            &margins[i],
+            &ConvertibleGreekPreparation {
+                scope: ConvertibleGreekScope::ParameterResponsiveFrozenActions,
+                responses: &bind(["source", "destination"][i]),
+                ..req
+            },
+        )
+        .unwrap()
+    });
+    let responsive = PreparedConvertibleXvaRoutingCache::new(&universe, &responsive_nodes).unwrap();
+    for changed in [false, true] {
+        let mut responses = bind("move");
+        if changed {
+            responses[0].patch = &alternate[0];
+        }
+        let proposal = ConvertibleAuctionCandidate {
+            spec: IncrementalConvertibleCandidateSpec {
+                trade: cb_trade("move", 100., &p, &s),
+                ascot_risk_patches: &[],
+                parameter_responses: &responses,
+            },
+            routes: &routes[..1],
+            ..original
+        };
+        let proposals = std::slice::from_ref(&proposal);
+        let routed =
+            evaluate_batch_predeal_convertible_xva_and_novation(&responsive, proposals, &request)
+                .unwrap();
+        let sequential = evaluate_batch_predeal_convertible_xva_and_novation_sequential(
+            &responsive,
+            proposals,
+            &request,
+        )
+        .unwrap();
+        assert_eq!(routed.rows, sequential.rows);
+        assert_eq!(routed.work.incumbent_queries > 0, changed);
+        assert!(
+            routed.work.value_gradient_hessian_queries
+                < sequential.work.value_gradient_hessian_queries
+        );
+        let sets = &routed.rows[0].report.as_ref().unwrap().sets;
+        for (i, face) in [(0, -100.), (1, 100.)] {
+            let incumbent = IncrementalConvertibleCandidateSpec {
+                trade: ta.clone(),
+                parameter_responses: &[],
+                ascot_risk_patches: &[],
+            };
+            let node = &responsive_nodes[i];
+            let local = prepare_incremental_convertible_trade(
+                node,
+                if i == 0 { &incumbent } else { &proposal.spec },
+            )
+            .unwrap();
+            let fresh = evaluate_combined_incremental_convertible_xva(node, &[(&local, face)], &[])
+                .unwrap();
+            assert_eq!(sets[i].augmented, fresh.augmented);
+            assert_eq!(sets[i].sensitivities, fresh.sensitivities);
+        }
+    }
+
     // Two different RFQs cannot both consume the same original source position.
     let first = [route("first", Some((0, "source".into())), 1, 60.0)];
     let second = [route("second", Some((0, "source".into())), 1, 60.0)];
@@ -4588,6 +4921,73 @@ fn w10_credit_native_notice_shapley_compression_capacity_and_statuses() {
     let mut bad = solved.clone();
     bad.capacity_slack_by_leg[0] += 1.0;
     assert!(bad.validate().is_err());
+    // A sub-ulp second removal still settles in cash. It cannot coexist
+    // with an instruction consuming the entire original face.
+    for faces in [[100., 1e-16], [1e-16, 100.]] {
+        let overdraw = faces.map(|face| ConvertibleUnwindInstruction {
+            netting_set_id: "csa".into(),
+            trade_id: "long".into(),
+            signed_face_removed: face,
+            settlement_cash: face,
+        });
+        assert!(evaluate_convertible_credit_stress_attribution(&cache, &overdraw).is_err());
+    }
+    // Two rounded removals can leave a strictly positive balance. Rebuild
+    // the same book independently to compare values, limits and all risks.
+    for second in [50., 50.0_f64.next_down()] {
+        let residual = 50. - second;
+        let mut split = legs.clone();
+        split[1].face_per_lot = second;
+        for l in &mut split {
+            l.max_removed_lots = 1;
+            l.cash_price_per_face = 100.;
+        }
+        let solved = w11_compression_parity(
+            &cache,
+            &ConvertibleCompressionRequest {
+                legs: &split,
+                ..request
+            },
+        )
+        .unwrap();
+        assert_eq!(solved.selected_removed_lots, Some(vec![1, 1]));
+        assert_eq!(solved.capacity_slack_by_leg, vec![residual; 2]);
+        let warm = solved.selected_stress.unwrap();
+        let held = vec![cb_trade("long", residual, &p, &s)];
+        let fresh = prepare_convertible_credit_stress_universe(&[held], &scenes).unwrap();
+        let fresh = prepare_convertible_credit_stress_cache(&fresh, &requests).unwrap();
+        let cold = evaluate_convertible_credit_stress_attribution(&fresh, &[]).unwrap();
+        for (used, new) in warm.scenarios.iter().zip(&cold.scenarios) {
+            assert_eq!(used.proposed, new.proposed);
+            assert_eq!(used.proposed_profiles, new.proposed_profiles);
+            assert_eq!(used.proposed_spot_gammas, new.proposed_spot_gammas);
+            assert_eq!(used.proposed_sensitivities, new.proposed_sensitivities);
+        }
+    }
+    let mut repriced = legs.clone();
+    repriced[0].face_per_lot = 100.;
+    repriced[0].cash_price_per_face = 100.;
+    repriced[1].face_per_lot = 1e-16;
+    repriced.iter_mut().for_each(|l| l.max_removed_lots = 1);
+    for (price, expected) in [(1e19, vec![1, 0]), (1e21, vec![0, 1])] {
+        repriced[1].cash_price_per_face = price;
+        let mut r = w11_compression_parity(
+            &cache,
+            &ConvertibleCompressionRequest {
+                legs: &repriced,
+                ..request
+            },
+        )
+        .unwrap();
+        assert_eq!(r.feasible_points, 3);
+        assert_eq!(r.selected_removed_lots, Some(expected));
+        // A report cannot identify a winner beyond its evaluated prefix.
+        r.evaluated_points = 1;
+        r.feasible_points = 1;
+        r.max_evaluations = 1;
+        r.status = HedgeSearchStatus::BudgetLimitedBestFound;
+        assert!(r.validate().is_err());
+    }
     let impossible = [stress_limit(
         "impossible",
         "s0",
@@ -5006,7 +5406,7 @@ fn w11_spot_fixture(
     times: &[f64],
     dividend: f64,
 ) -> (ccb::PreparedHybridCbModel, ccb::HybridCbChebyshevSurface) {
-    w13_maturity_fixture(spot, anchor, coefficients, times, dividend, 365)
+    w13_maturity_fixture(spot, anchor, coefficients, times, dividend, 365, 0.)
 }
 
 #[test]
@@ -5447,20 +5847,26 @@ fn w11_dividend_spot_pullback_and_cached_remaining_book() {
         expected,
         1e-16,
     );
-    for face in [25.0, 100.0] {
+    for (first, second) in [
+        (25., 0.),
+        (100., 0.),
+        (50., 50.),
+        (50., 50.0_f64.next_down()),
+    ] {
+        let remaining = (100. - first) - second;
         let warm = evaluate_convertible_spot_block(
             &cache,
-            &[ConvertibleUnwindInstruction {
+            &[first, second].map(|face| ConvertibleUnwindInstruction {
                 netting_set_id: "csa".into(),
                 trade_id: "one".into(),
                 signed_face_removed: face,
                 settlement_cash: face,
-            }],
+            }),
         )
         .unwrap();
         let cold = prepare_convertible_netting_set_xva(
             &[ConvertibleNettingSetTradeSpec {
-                signed_face_notional: 100.0 - face,
+                signed_face_notional: remaining,
                 ..trade.clone()
             }],
             &cfg,
@@ -5476,24 +5882,7 @@ fn w11_dividend_spot_pullback_and_cached_remaining_book() {
         )
         .unwrap();
         let cold = evaluate_convertible_spot_block(&cold, &[]).unwrap();
-        for (a, b) in warm
-            .proposed
-            .values
-            .components()
-            .into_iter()
-            .zip(cold.proposed.values.components())
-        {
-            close(a, b, 1e-12);
-        }
-        for (a, b) in warm.proposed.gammas[0][0]
-            .derivative
-            .unwrap()
-            .components()
-            .into_iter()
-            .zip(cold.proposed.gammas[0][0].derivative.unwrap().components())
-        {
-            close(a, b, 1e-12);
-        }
+        assert_eq!(warm.proposed, cold.proposed);
     }
 }
 
@@ -5806,6 +6195,32 @@ fn w12_twelve_factor_streaming_and_exact_grid_error_parity() {
     };
     let (a, b) = solve(hedge.clone());
     assert!(a.unwrap().financial_bits_equal(&b.unwrap()));
+    let legs = [100., 1e-16].map(|face| ConvertibleCompressionLeg {
+        netting_set_id: "csa".into(),
+        trade_id: "e0".into(),
+        face_per_lot: face,
+        max_removed_lots: 1,
+        cash_price_per_face: 1.,
+        execution: Default::default(),
+    });
+    let grid = prepare_convertible_compression_and_hedge_grid(
+        &scenes,
+        &ConvertibleCompressionHedgeRequest {
+            compression: ConvertibleCompressionRequest {
+                legs: &legs,
+                groups: &[],
+                limits: &[],
+                scenario_weights: &weights,
+                max_evaluations: 4,
+            },
+            hedges: &[],
+        },
+    )
+    .unwrap();
+    let cold = solve_convertible_compression_and_hedge_exhaustive_reference(&grid).unwrap();
+    let reused = solve_convertible_compression_and_hedge_exact(&grid).unwrap();
+    assert!(cold.financial_bits_equal(&reused));
+    assert_eq!(cold.feasible_points, 3);
     let mut overflowing = hedge;
     overflowing.quantities = vec![0.0, 1e308];
     let (a, b) = solve(overflowing);
@@ -6002,6 +6417,18 @@ fn w12_box_quadratic_advisory_is_separate_and_exact() {
     assert_eq!(flat.objective, -2.0);
 }
 
+fn single_factor_im(id: &str) -> ccb::CheckedSensitivityImModel {
+    ccb::CheckedSensitivityImModel::new(
+        vec![ccb::SensitivityImFactor {
+            id: id.into(),
+            risk_weight: 0.1,
+            concentration_threshold: None,
+        }],
+        &[vec![1.]],
+    )
+    .unwrap()
+}
+
 fn w13_maturity_fixture(
     spot: f64,
     anchor: f64,
@@ -6009,16 +6436,22 @@ fn w13_maturity_fixture(
     times: &[f64],
     dividend: f64,
     maturity_days: i32,
+    hazard: f64,
 ) -> (ccb::PreparedHybridCbModel, ccb::HybridCbChebyshevSurface) {
-    let (base, _) = w8_margin_fixture(100.0, 0.0, 0.0, false);
+    let (base, _) = w8_margin_fixture(100.0, hazard, 0.0, false);
     let mut spec = base.contract().spec.spec.clone();
     spec.id = ccb::InstrumentId::new(format!("w11-{:x}", anchor.to_bits())).unwrap();
     spec.maturity_date = spec.issue_date.add_days(maturity_days);
     spec.conversion.window_start = spec.maturity_date;
     spec.conversion.window_end = spec.maturity_date;
+    let calendar = if maturity_days > 365 {
+        ccb::ChinaExchangeCalendar::sse_2005_2035().unwrap()
+    } else {
+        base.contract().calendar.clone()
+    };
     let c = ccb::resolve_contract(
         spec.validate().unwrap(),
-        &base.contract().calendar,
+        &calendar,
         base.contract().valuation_date,
         None,
     )
@@ -6047,17 +6480,20 @@ fn w13_maturity_fixture(
             horizons: times
                 .iter()
                 .copied()
-                .map(|t| ccb::HybridCbHorizonRequest {
-                    horizon_time: t,
-                    bounds: [
-                        (
-                            (spot - if t >= 0.2 { dividend } else { 0.0 }).ln(),
-                            (spot - if t >= 0.2 { dividend } else { 0.0 }).ln(),
-                        ),
-                        (0.0, 0.0),
-                        (0.0, 0.0),
-                    ],
-                    degrees: [0; 3],
+                .map(|t| {
+                    let x = (spot
+                        - if t >= 0.2 {
+                            dividend * (-0.2 * hazard).exp()
+                        } else {
+                            0.
+                        })
+                    .ln()
+                        + hazard * t;
+                    ccb::HybridCbHorizonRequest {
+                        horizon_time: t,
+                        bounds: [(x, x), (0., 0.), (0., 0.)],
+                        degrees: [0; 3],
+                    }
                 })
                 .collect(),
         },
@@ -6101,21 +6537,13 @@ fn w13_duplicate_equity_maturity_order() {
     use ql_portfolio::*;
     let end = 145. / 365.;
     let times = [0., 72. / 365., end, 219. / 365., 1.];
-    let (ps, ss) = w13_maturity_fixture(100., 100., [3., 2., 1.], &times[..3], 0., 145);
-    let (pl, sl) = w13_maturity_fixture(100., 100., [3., 2., 1.], &times, 0., 365);
+    let (ps, ss) = w13_maturity_fixture(100., 100., [3., 2., 1.], &times[..3], 0., 145, 0.);
+    let (pl, sl) = w13_maturity_fixture(100., 100., [3., 2., 1.], &times, 0., 365, 0.);
     let factors = netting_factors(&[("i", "e")]);
     let mut cfg = netting_config(&times, &factors);
     cfg.conditional_lsmc.steps_per_year = 10;
     cfg.domain_policy = HybridAscotDomainPolicy::Reject;
-    let model = ccb::CheckedSensitivityImModel::new(
-        vec![ccb::SensitivityImFactor {
-            id: "eq".into(),
-            risk_weight: 0.1,
-            concentration_threshold: None,
-        }],
-        &[vec![1.]],
-    )
-    .unwrap();
+    let model = single_factor_im("eq");
     let mapping = [ConvertibleImFactor::EquityLogSpot("e".into())];
     let im_mapping = [ConvertibleImFactorMapping::EquityLogSpot("e".into())];
     let make = |short: bool| {
@@ -6212,6 +6640,340 @@ fn w13_duplicate_equity_maturity_order() {
 }
 
 #[test]
+fn quote_desk_units_preserve_representable_extreme_hessians() {
+    for (unit, gamma, expected) in [(1e200, 1e-300, 1e100), (1e-200, 1e300, 1e-100)] {
+        let jet = ql_portfolio::ConvertibleQuoteJet {
+            value: 1.0,
+            gradient: vec![0.0],
+            hessian: vec![vec![gamma]],
+        };
+        let scaled = jet.desk_units(&[unit]).unwrap();
+        assert!((scaled.hessian[0][0] / expected - 1.0).abs() < 4e-16);
+    }
+}
+
+fn single_payment_hedge(
+    cache: &ql_portfolio::PreparedConvertibleCrossFactorCache<'_, 1>,
+    instrument: ql_portfolio::ConvertibleCrossFactorHedgeInstrument,
+    maturity: f64,
+    quantities: Vec<f64>,
+) -> Result<ql_portfolio::ConvertibleCompressionHedgeReport, ql_portfolio::AscotXvaError> {
+    use ql_portfolio::*;
+    let scenes = [ConvertibleCompressionHedgeScenario {
+        scenario_id: "base",
+        sets: std::slice::from_ref(cache),
+    }];
+    let grid = prepare_convertible_compression_and_hedge_grid(
+        &scenes,
+        &ConvertibleCompressionHedgeRequest {
+            compression: ConvertibleCompressionRequest {
+                legs: &[],
+                groups: &[],
+                limits: &[],
+                scenario_weights: &[("base".into(), 1.)],
+                max_evaluations: quantities.len(),
+            },
+            hedges: &[ConvertibleHedgeAxisSpec {
+                hedge: ConvertibleHedgeInstrumentSpec {
+                    id: "h".into(),
+                    netting_set_id: "csa".into(),
+                    instrument,
+                    purchase_cash_per_unit: 0.,
+                    execution: Default::default(),
+                    maturity,
+                    payments: vec![(maturity, 1.)],
+                },
+                quantities,
+            }],
+        },
+    )?;
+    let result = solve_convertible_compression_and_hedge_exact(&grid)?;
+    let reference = solve_convertible_compression_and_hedge_exhaustive_reference(&grid)?;
+    assert!(result.financial_bits_equal(&reference));
+    Ok(result)
+}
+
+#[test]
+fn hedge_scenarios_keep_claim_identities_while_credit_changes() {
+    use ql_portfolio::*;
+    let times = [0., 1.];
+    let (p, s) = w13_maturity_fixture(80., 80., [0.; 3], &times, 0., 365, 0.);
+    let (stressed, marks) = w13_maturity_fixture(80., 80., [0.; 3], &times, 0., 365, 0.01);
+    let model = single_factor_im("rates");
+    let entities = [("i", "e"), ("j", "e"), ("i", "f")];
+    let drivers = entities.map(|ids| netting_factors(&[ids]));
+    let cfgs = drivers.each_ref().map(|driver| {
+        let mut cfg = netting_config(&times, driver);
+        cfg.conditional_lsmc.steps_per_year = 10;
+        cfg.domain_policy = HybridAscotDomainPolicy::Reject;
+        cfg
+    });
+    let base =
+        prepare_convertible_netting_set_xva(&[cb_trade("claim", 100., &p, &s)], &cfgs[0]).unwrap();
+    let setup = ConvertibleCrossFactorPreparation {
+        factors: [ConvertibleCrossFactor::DomesticShortRate],
+        scope: ConvertibleCrossFactorScope::FrozenSurrogatePathLaw,
+        margin: w8_margin_config(
+            &model,
+            &[ConvertibleImFactor::DomesticRateState],
+            &times[..1],
+            1.,
+        ),
+        im_mapping: &[ConvertibleImFactorMapping::DomesticRateState],
+        settlement_cash: &[],
+    };
+    let base_cache = prepare_convertible_cross_factor_curvature(&base, &setup).unwrap();
+    for ((issuer, equity), cfg) in entities.into_iter().zip(&cfgs) {
+        let trade = cb_trade_ids("claim", issuer, equity, 100., &stressed, &marks);
+        let owner = prepare_convertible_netting_set_xva(&[trade], cfg).unwrap();
+        let cache = prepare_convertible_cross_factor_curvature(&owner, &setup).unwrap();
+        let scenes = [("base", &base_cache), ("stress", &cache)].map(|(scenario_id, set)| {
+            ConvertibleCompressionHedgeScenario {
+                scenario_id,
+                sets: std::slice::from_ref(set),
+            }
+        });
+        let result = prepare_convertible_compression_and_hedge_grid(
+            &scenes,
+            &ConvertibleCompressionHedgeRequest {
+                compression: ConvertibleCompressionRequest {
+                    legs: &[],
+                    groups: &[],
+                    limits: &[],
+                    scenario_weights: &[("base".into(), 0.5), ("stress".into(), 0.5)],
+                    max_evaluations: 1,
+                },
+                hedges: &[],
+            },
+        );
+        if (issuer, equity) == entities[0] {
+            result.unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(AscotXvaError::InvalidInput(
+                    "co-optimization scenario book mismatch"
+                ))
+            ));
+        }
+    }
+}
+
+#[test]
+fn hedge_level_risk_and_cash_follow_the_covered_entity() {
+    use ConvertibleCrossFactorHedgeInstrument::*;
+    use ql_portfolio::*;
+    let model = single_factor_im("factor");
+    let cds = IssuerHazardCdsProxy {
+        issuer_id: "i".into(),
+        strike_intensity: 0.01,
+        loss_given_default: 0.6,
+    };
+    let stock = EquitySpotUnit {
+        equity_id: "e".into(),
+    };
+    let rate = DomesticRateSwapProxy {
+        fixed_rate: 0.,
+        dv01_scale: 1.,
+    };
+    for (hazard, days, different_issuer) in [
+        (0., 365, false),
+        (0.01, 365, false),
+        (0.01, 365, true),
+        (0.01, 1840, false),
+    ] {
+        let expiry = days as f64 / 365.;
+        let times = [0., 145. / 365., expiry];
+        let (p, s) = w13_maturity_fixture(80., 80., [0.; 3], &times, 0., days, hazard);
+        let (short_p, short_s) =
+            w13_maturity_fixture(80., 81., [0.; 3], &times[..2], 0., 145, hazard);
+        let ids = [
+            ("i", "e"),
+            if different_issuer {
+                ("j", "f")
+            } else {
+                ("i", "e")
+            },
+        ];
+        let factors = netting_factors(&ids);
+        let mut cfg = netting_config(&times, &factors);
+        cfg.domain_policy = HybridAscotDomainPolicy::Reject;
+        cfg.conditional_lsmc.steps_per_year = 10;
+        cfg.csa.margin_period_of_risk_steps = 1;
+        cfg.exposure_horizon_count = 2;
+        let mut trades = [
+            cb_trade("short", 100., &short_p, &short_s),
+            cb_trade_ids("long", ids[1].0, ids[1].1, 100., &p, &s),
+        ];
+        for _ in 0..2 {
+            let owner = prepare_convertible_netting_set_xva(&trades, &cfg).unwrap();
+            let (mapping, im) = if hazard == 0. {
+                (
+                    ConvertibleImFactor::IssuerLogHazard("i".into()),
+                    ConvertibleImFactorMapping::IssuerHazardIntensity("i".into()),
+                )
+            } else {
+                (
+                    ConvertibleImFactor::EquityLogSpot("e".into()),
+                    ConvertibleImFactorMapping::EquitySpotDelta("e".into()),
+                )
+            };
+            let cache = prepare_convertible_cross_factor_curvature(
+                &owner,
+                &ConvertibleCrossFactorPreparation {
+                    factors: [ConvertibleCrossFactor::DomesticShortRate],
+                    scope: ConvertibleCrossFactorScope::FrozenSurrogatePathLaw,
+                    margin: w8_margin_config(&model, &[mapping], &times[..1], times[1]),
+                    im_mapping: &[im],
+                    settlement_cash: &[],
+                },
+            )
+            .unwrap();
+            let solve = |h, qs| single_payment_hedge(&cache, h, expiry, qs);
+            if different_issuer {
+                for h in [stock.clone(), cds.clone()] {
+                    assert!(matches!(
+                        solve(h, vec![1.]),
+                        Err(AscotXvaError::InvalidInput(
+                            "hedge exceeds prepared entity horizon"
+                        ))
+                    ));
+                }
+                solve(rate.clone(), vec![1.]).unwrap();
+            } else if hazard == 0. {
+                for h in [stock.clone(), rate.clone()] {
+                    solve(h, vec![0., 1., -1.]).unwrap();
+                }
+                for q in [0_f64, 1., -1.] {
+                    let result = solve(cds.clone(), vec![q]).unwrap();
+                    let winner = &result.winner[0];
+                    close(winner.expected_posted_im[0], 0.1 * 0.6 * q.abs(), 1e-12);
+                    close(winner.values[7], 200. - 0.01 * 0.6 * q, 1e-10);
+                }
+            } else {
+                // A constant intensity equal to the strike makes every
+                // mark and the final MPOR payment zero. The first lot wins.
+                let result = solve(cds.clone(), vec![0., 1., -1.]).unwrap();
+                assert_eq!(result.selected_hedge_quantities, [0.]);
+                for c in result.candidates {
+                    close(c.objective, result.objective.unwrap(), 1e-12);
+                }
+            }
+            trades.reverse();
+        }
+    }
+}
+
+#[test]
+fn quote_forward_after_full_equity_default_keeps_cash_and_zero_spot_delta() {
+    use ql_portfolio::*;
+    let (p, s) = w8_margin_fixture(100., 0.1, 0., false);
+    let expiry = *p.times().last().unwrap();
+    let times = [0., p.times()[p.times().len() / 2], expiry];
+    let drivers = netting_factors(&[("i", "e")]);
+    let mut cfg = netting_config(&times, &drivers);
+    cfg.evaluation_paths = 128;
+    cfg.domain_policy = HybridAscotDomainPolicy::Reject;
+    let owner =
+        prepare_convertible_netting_set_xva(&[cb_trade("claim", 100., &p, &s)], &cfg).unwrap();
+    let model = single_factor_im("eq");
+    let mapping = [ConvertibleImFactor::EquityLogSpot("e".into())];
+    let cache = prepare_convertible_cross_factor_curvature(
+        &owner,
+        &ConvertibleCrossFactorPreparation {
+            factors: [ConvertibleCrossFactor::EquitySpot {
+                equity_id: "e".into(),
+            }],
+            scope: ConvertibleCrossFactorScope::FrozenSurrogatePathLaw,
+            margin: w8_margin_config(&model, &mapping, &times[..2], expiry),
+            im_mapping: &[ConvertibleImFactorMapping::EquitySpotDelta("e".into())],
+            settlement_cash: &[],
+        },
+    )
+    .unwrap();
+    let spot = p.market().spot;
+    let maps = [implicit_convertible_quote_pullback::<2>(
+        &[spot],
+        &["eq".into()],
+        &[spot],
+        &[1.],
+        |k, q| Ok(vec![k[0] - q[0]]),
+        |k, _| Ok(k.to_vec()),
+    )
+    .unwrap()];
+    let hedge =
+        calibrate_convertible_at_par_quote_hedge(&cache, "h", "e", expiry, Default::default())
+            .unwrap();
+    let scenes = [ConvertibleCompressionHedgeScenario {
+        scenario_id: "base",
+        sets: std::slice::from_ref(&cache),
+    }];
+    for quantities in [vec![0.], vec![1.], vec![-1.], vec![0., 1., -1.]] {
+        let grid = prepare_convertible_quote_novation_grid(
+            &scenes,
+            &ConvertibleQuoteNovationRequest {
+                compression: ConvertibleCompressionRequest {
+                    legs: &[],
+                    groups: &[],
+                    limits: &[],
+                    scenario_weights: &[("base".into(), 1.)],
+                    max_evaluations: quantities.len(),
+                },
+                novations: &[],
+                hedges: &[ConvertibleAtParQuoteHedgeAxis {
+                    hedge: hedge.clone(),
+                    quantities: quantities.clone(),
+                }],
+                pullbacks: &maps,
+            },
+        )
+        .unwrap();
+        let report = solve_convertible_quote_novation_bnb(&grid).unwrap();
+        assert!(
+            report
+                .financial_bits_equal(&solve_convertible_quote_novation_exhaustive(&grid).unwrap())
+        );
+        report.validate_against_grid(&grid).unwrap();
+        let selected = report.winner.unwrap();
+        // With no carry, rates or dividends the independent single-payment
+        // hedge pays the surviving shares less the full cash strike.
+        let direct = single_payment_hedge(
+            &cache,
+            ConvertibleCrossFactorHedgeInstrument::EquityForwardProxy {
+                equity_id: "e".into(),
+                strike: spot.ln().exp(),
+            },
+            expiry,
+            quantities,
+        )
+        .unwrap();
+        assert_eq!(selected.hedge_quantities, direct.selected_hedge_quantities);
+        close(selected.objective, direct.objective.unwrap(), 1e-11);
+        let channels = &selected.sets[0].primitive;
+        for (im, expected) in channels
+            .expected_posted_im
+            .iter()
+            .zip(&direct.winner[0].expected_posted_im)
+        {
+            close(*im, *expected, 1e-12);
+        }
+        for k in 0..10 {
+            close(channels.values[k], direct.winner[0].values[k], 1e-11);
+            close(
+                channels.gradients[0][k],
+                direct.winner[0].gradients[0][k],
+                1e-11,
+            );
+            close(
+                channels.hessians[0][0][k],
+                direct.winner[0].hessians[0][0][k],
+                1e-11,
+            );
+        }
+    }
+}
+
+#[test]
 fn w13_quote_novation_prefix_capacity_duplicates_and_first_errors() {
     use ql_ad::Dual2;
     use ql_portfolio::*;
@@ -6234,15 +6996,7 @@ fn w13_quote_novation_prefix_capacity_duplicates_and_first_errors() {
         prepare_convertible_netting_set_xva(&[make(100.0)], &a).unwrap(),
         prepare_convertible_netting_set_xva(&[make(50.0)], &b).unwrap(),
     ];
-    let model = ccb::CheckedSensitivityImModel::new(
-        vec![ccb::SensitivityImFactor {
-            id: "eq".into(),
-            risk_weight: 0.1,
-            concentration_threshold: None,
-        }],
-        &[vec![1.0]],
-    )
-    .unwrap();
+    let model = single_factor_im("eq");
     let mapping = [ConvertibleImFactor::EquityLogSpot("e".into())];
     let im = [ConvertibleImFactorMapping::EquityLogSpot("e".into())];
     let caches = owners
@@ -6344,6 +7098,33 @@ fn w13_quote_novation_prefix_capacity_duplicates_and_first_errors() {
         };
         a
     };
+    let mut full = legs.clone();
+    full[0].face_per_lot = 100.;
+    full[0].max_removed_lots = 1;
+    let mut fractional = novations.clone();
+    fractional[0].face_quantities = vec![0., 1e-16];
+    let capacity = compare(&full, &fractional, &[], 4).unwrap();
+    assert_eq!(capacity.feasible_points, Some(3));
+    for second in [50., 50.0_f64.next_down()] {
+        let split = [50., second].map(|face| ConvertibleCompressionLeg {
+            face_per_lot: face,
+            cash_price_per_face: 100.,
+            ..full[0].clone()
+        });
+        let result = compare(&split, &[], &[], 4).unwrap();
+        let winner = result.winner.unwrap();
+        assert_eq!(winner.indices, [1, 1]);
+        assert_eq!(winner.sets[0].remaining_face, [50. - second]);
+    }
+    // The transfers total just over half an ulp above 33 in destination units.
+    let transfers = [1.0_f64.next_up(), 32.0_f64.next_up()].map(|q| ConvertibleNovationLeg {
+        face_quantities: vec![q],
+        ..novations[0].clone()
+    });
+    let result = compare(&[], &transfers, &[], 1).unwrap();
+    let sets = result.winner.unwrap().sets;
+    assert_eq!(sets[0].remaining_face, [67.0_f64.next_down()]);
+    assert_eq!(sets[1].remaining_face, [83.0_f64.next_up()]);
     for budget in [1, 2, 7, 13, 25, 35, 36] {
         let report = compare(&legs, &novations, &hedges, budget).unwrap();
         assert_eq!(report.canonical_points, budget);
@@ -6376,14 +7157,38 @@ fn w13_quote_novation_prefix_capacity_duplicates_and_first_errors() {
     let genuine = solve_convertible_quote_novation_exhaustive(&grid).unwrap();
     genuine.validate_against_grid(&grid).unwrap();
     for tamper in [
+        |w: &mut ConvertibleQuoteNovationWinner| w.objective += 1.0,
+        |w: &mut ConvertibleQuoteNovationWinner| w.sets[0].scene_id.push_str("stale"),
+        |w: &mut ConvertibleQuoteNovationWinner| {
+            w.sets[0].original_bindings[0].equity_id.push_str("stale")
+        },
+        |w: &mut ConvertibleQuoteNovationWinner| w.limits.push(1.0),
         |w: &mut ConvertibleQuoteNovationWinner| w.settlement_cash += 1.0,
         |w: &mut ConvertibleQuoteNovationWinner| w.execution_fees += 1.0,
         |w: &mut ConvertibleQuoteNovationWinner| w.sets[0].remaining_face[0] += 1.0,
+        |w: &mut ConvertibleQuoteNovationWinner| w.sets[0].primitive.expected_posted_im[0] += 1.,
     ] {
         let mut bad = genuine.clone();
         tamper(bad.winner.as_mut().unwrap());
         assert!(bad.validate_against_grid(&grid).is_err());
     }
+    // Alter both default channels so the net cost and both quote views
+    // still reconcile. The selected decision must reproduce the risk.
+    let mut bad = genuine.clone();
+    let set = &mut bad.winner.as_mut().unwrap().sets[0];
+    for channel in [0, 1] {
+        set.primitive.gradients[0][channel] += 1.;
+    }
+    set.quotes = maps[0].summary_channels(&set.primitive).unwrap();
+    set.desk_quotes = set.quotes.clone();
+    bad.validate().unwrap();
+    assert!(bad.validate_against_grid(&grid).is_err());
+    let mut bad = genuine.clone();
+    bad.legs[0].trade_id = "unbound".into();
+    assert!(bad.validate_against_grid(&grid).is_err());
+    let mut bad = genuine.clone();
+    bad.feasible_points = Some(0);
+    assert!(bad.validate().is_err());
     // Reachable local poison is surfaced only at its canonical scene/set/rank.
     let mut poison = hedges.clone();
     poison[0].quantities = vec![0.0, 1e308];
@@ -7162,7 +7967,34 @@ fn w14_k4b_staged_upfront_vega_curvature_and_stress_limit() {
             execution: ConvertibleHedgeExecutionCost::default(),
         })
         .collect::<Vec<_>>();
-    let tapes = price_upfront_hedge_unit_tapes_v14(&market, &hedges).unwrap();
+    assert!(matches!(
+        price_upfront_hedge_unit_tapes_v14(&market,&hedges[4..5]),
+        Err(ConvertibleCurveQuoteErrorV14::InvalidInput(message)) if message.contains("ASCOT recall")
+    ));
+    // The test claim pays 1.75 on exercise at year one, versus 1 on waiting.
+    let price_units = |market: &ConvertibleCurveQuotePullbackV14<7>,
+                       hedges: &[ConvertibleUpfrontHedgeAxisV14]| {
+        price_upfront_hedge_unit_tapes_with_recalls_v14(market, hedges, |id, dates, alt| {
+            assert_eq!((id, dates, alt), ("claim", [y1, y2].as_slice(), 0));
+            Ok(market.pillar_jets[0] * 1.75)
+        })
+    };
+    let tapes = price_units(&market, &hedges).unwrap();
+    let recall = &tapes[4].nodes[0];
+    assert!((recall.mark.val - 1.75 / 1.02).abs() < 1e-12);
+    assert!((recall.mark.d1[0] + 1.75 / 1.02_f64.powi(2)).abs() < 1e-12);
+    assert!((recall.mark.d2[0][0] - 3.5 / 1.02_f64.powi(3)).abs() < 1e-12);
+    assert_eq!(recall.delta_channels.len(), 1);
+    assert_eq!(
+        recall.delta_channels[0].into_parts(),
+        recall.mark.into_parts()
+    );
+    assert!(matches!(
+        price_upfront_hedge_unit_tapes_with_recalls_v14(&market, &hedges, |_, _, _| Err(
+            ConvertibleCurveQuoteErrorV14::NonDifferentiable
+        )),
+        Err(ConvertibleCurveQuoteErrorV14::NonDifferentiable)
+    ));
     assert!(tapes.iter().any(|t| !t.nodes[0].vega_channels.is_empty()));
     assert!(tapes.iter().any(|t| {
         t.nodes[0]
@@ -7465,7 +8297,7 @@ fn w14_k4b_staged_upfront_vega_curvature_and_stress_limit() {
         max_evaluations: 1,
         ..request
     };
-    let gamma_tapes = price_upfront_hedge_unit_tapes_v14(&market, &gamma_hedges).unwrap();
+    let gamma_tapes = price_units(&market, &gamma_hedges).unwrap();
     let gamma_grid =
         prepare_convertible_curve_quote_upfront_grid_v14(&gamma_request, |_| Ok(gamma_tapes))
             .unwrap();
@@ -7498,8 +8330,7 @@ fn w14_k4b_staged_upfront_vega_curvature_and_stress_limit() {
             &bootstrap_config,
         )
         .unwrap();
-        let bumped_tapes =
-            price_upfront_hedge_unit_tapes_v14(&bumped_market, &gamma_hedges).unwrap();
+        let bumped_tapes = price_units(&bumped_market, &gamma_hedges).unwrap();
         let bumped_request = ConvertibleCurveQuoteUpfrontRequestV14 {
             market: &bumped_market,
             limits: std::slice::from_ref(&cost_limit),
@@ -7539,7 +8370,7 @@ fn w14_k4b_staged_upfront_vega_curvature_and_stress_limit() {
         max_evaluations: 3,
         ..request
     };
-    let search_tapes = price_upfront_hedge_unit_tapes_v14(&market, &gamma_search_hedges).unwrap();
+    let search_tapes = price_units(&market, &gamma_search_hedges).unwrap();
     let search_grid =
         prepare_convertible_curve_quote_upfront_grid_v14(&search_request, |_| Ok(search_tapes))
             .unwrap();
@@ -7561,7 +8392,7 @@ fn w14_k4b_staged_upfront_vega_curvature_and_stress_limit() {
         ..search_request
     };
     let tight_grid = prepare_convertible_curve_quote_upfront_grid_v14(&tight_request, |_| {
-        price_upfront_hedge_unit_tapes_v14(&market, &gamma_search_hedges)
+        price_units(&market, &gamma_search_hedges)
     })
     .unwrap();
     let tight_exhaustive =
@@ -7634,6 +8465,8 @@ fn w14_k4b_asymmetric_execution_and_branching_decision_tree_bnb_parity() {
     source_config.csa.netting_set_id = "source_set";
     let mut destination_config = source_config.clone();
     destination_config.csa.netting_set_id = "dest_set";
+    destination_config.horizon_times = &[0.0, 0.5, 1.0];
+    destination_config.exposure_horizon_count = 3;
     let im_model = w8_im_model(None);
     let mapping = w9_mapping();
     let margin = w8_margin_config(&im_model, &mapping, &times, 1.0);
@@ -7870,6 +8703,38 @@ fn w14_k4b_asymmetric_execution_and_branching_decision_tree_bnb_parity() {
         bucketed_margin: &bucketed,
         max_evaluations: 128,
     };
+    for missing in [vec![], vec![node(1, 3.0)]] {
+        let mut bad = tapes.clone();
+        bad[1].nodes = missing;
+        assert!(
+            matches!(prepare_convertible_curve_quote_upfront_grid_v14(&request, |_| Ok(bad)),
+                Err(ConvertibleCurveQuoteSearchErrorV14::Input(ConvertibleCurveQuoteErrorV14::InvalidInput(message))) if message.contains("ASCOT recall")
+            )
+        );
+    }
+    for (claim, dates) in [
+        ("", vec![next]),
+        ("h", vec![]),
+        ("h", vec![next, next]),
+        ("h", vec![next, as_of]),
+    ] {
+        let mut invalid_axes = hedges.clone();
+        invalid_axes[0].instrument = ConvertibleUpfrontHedgeKindV14::AscotRecall {
+            claim_id: claim.into(),
+            recall_dates: dates,
+            alternative: 0,
+        };
+        let invalid = ConvertibleCurveQuoteUpfrontRequestV14 {
+            hedges: &invalid_axes,
+            ..request
+        };
+        assert!(
+            prepare_convertible_curve_quote_upfront_grid_v14(&invalid, |_| panic!(
+                "invalid claim reached pricer"
+            ))
+            .is_err()
+        );
+    }
     let grid =
         prepare_convertible_curve_quote_upfront_grid_v14(&request, |_| Ok(tapes.clone())).unwrap();
     let exhaustive =
@@ -7878,6 +8743,153 @@ fn w14_k4b_asymmetric_execution_and_branching_decision_tree_bnb_parity() {
     assert!(exhaustive.financial_bits_equal(&bnb));
     assert!(bnb.pruned_points > 0);
     assert!(verify_convertible_curve_quote_upfront_enclosures_v14(&grid).unwrap() > 0);
+    // The destination has an extra observation: time 1 is node 2 there,
+    // but node 1 in the source set. Both limits must see the same cash.
+    let mut dated = hedges[2..].to_vec();
+    dated[0].quantity_choices = vec![1];
+    let mut margin_tape = tapes[2].clone();
+    margin_tape.nodes[0].time_index = 2;
+    margin_tape.nodes[0].delta_channels = vec![Dual2::from_value(6.0)];
+    let posted = |id: &str, set: Option<&str>, time| {
+        stress_limit(
+            id,
+            "down",
+            set,
+            ConvertibleStressLimitMetric::PostedIm { time },
+            None,
+            Some(10.0),
+        )
+    };
+    let dated_limits = [
+        posted("all", None, 1.0),
+        posted("set", Some("dest_set"), 1.0),
+    ];
+    let dated_request = ConvertibleCurveQuoteUpfrontRequestV14 {
+        compression: &[],
+        novations: &[],
+        hedges: &dated,
+        limits: &dated_limits,
+        ..request
+    };
+    let dated_grid = prepare_convertible_curve_quote_upfront_grid_v14(&dated_request, |_| {
+        Ok(vec![margin_tape.clone()])
+    })
+    .unwrap();
+    let dated_report =
+        solve_convertible_curve_quote_upfront_hedge_and_novation_bnb(&dated_grid).unwrap();
+    assert_eq!(dated_report.winner.unwrap().limits, [6.0, 6.0]);
+    let missing = [posted("all", None, 0.5)];
+    let missing_date = ConvertibleCurveQuoteUpfrontRequestV14 {
+        limits: &missing,
+        ..dated_request
+    };
+    assert!(
+        prepare_convertible_curve_quote_upfront_grid_v14(&missing_date, |_| Ok(vec![
+            margin_tape.clone()
+        ]))
+        .is_err()
+    );
+    margin_tape.nodes[0]
+        .vega_channels
+        .push(BucketedVegaInputV14 {
+            factor_id: "unregistered".into(),
+            volatility: Dual2::from_value(0.2),
+            cash_vega_per_unit_vol: Dual2::from_value(1.0),
+        });
+    assert!(
+        prepare_convertible_curve_quote_upfront_grid_v14(&dated_request, |_| Ok(vec![margin_tape]))
+            .is_err()
+    );
+    // Tape order differs from path order. Grouping by path drops the small
+    // middle cash flow when added between the opposing large legs.
+    let mut single = hedges[..1].to_vec();
+    single[0].premium_cash_per_long_unit = 3.0;
+    single[0].execution = Default::default();
+    let mut cancel_tape = tapes[0].clone();
+    cancel_tape.nodes = [(0, 1e19), (2, -1e19), (1, 20.0)]
+        .into_iter()
+        .map(|(path, cash)| {
+            let mut x = node(0, cash);
+            x.path = path;
+            x
+        })
+        .collect();
+    let cancel_request = ConvertibleCurveQuoteUpfrontRequestV14 {
+        compression: &[],
+        novations: &[],
+        hedges: &single,
+        limits: &[],
+        ..request
+    };
+    let cancel_grid = prepare_convertible_curve_quote_upfront_grid_v14(&cancel_request, |_| {
+        Ok(vec![cancel_tape])
+    })
+    .unwrap();
+    let oracle =
+        solve_convertible_curve_quote_upfront_hedge_and_novation_exhaustive(&cancel_grid).unwrap();
+    let pruned =
+        solve_convertible_curve_quote_upfront_hedge_and_novation_bnb(&cancel_grid).unwrap();
+    assert_eq!(oracle.winner.as_ref().unwrap().rank, 1);
+    assert!(
+        oracle.financial_bits_equal(&pruned),
+        "oracle={oracle:?} pruned={pruned:?}"
+    );
+    verify_convertible_curve_quote_upfront_enclosures_v14(&cancel_grid).unwrap();
+
+    let mut bad = bnb.clone();
+    bad.winner.as_mut().unwrap().rank ^= 1;
+    assert!(bad.validate_against(&grid).is_err());
+    let mut bad = bnb.clone();
+    bad.priced_leaves = 0;
+    bad.pruned_points = bad.canonical_points;
+    assert!(bad.validate_against(&grid).is_err());
+
+    let mut malformed = compression.clone();
+    malformed[0].leg.face_per_lot = 100.0;
+    let invalid = ConvertibleCurveQuoteUpfrontRequestV14 {
+        compression: &malformed,
+        ..request
+    };
+    assert!(
+        prepare_convertible_curve_quote_upfront_grid_v14(&invalid, |_| Ok(tapes.clone())).is_err()
+    );
+    let mut mismatched = novations.clone();
+    mismatched[0].face_per_lot = 2.0;
+    let invalid = ConvertibleCurveQuoteUpfrontRequestV14 {
+        novations: &mismatched,
+        ..request
+    };
+    assert!(
+        prepare_convertible_curve_quote_upfront_grid_v14(&invalid, |_| Ok(tapes.clone())).is_err()
+    );
+    let mut duplicate = novations.clone();
+    duplicate[0].destination_set = duplicate[0].source_set.clone();
+    duplicate[0].destination_trade = duplicate[0].source_trade.clone();
+    let invalid = ConvertibleCurveQuoteUpfrontRequestV14 {
+        novations: &duplicate,
+        ..request
+    };
+    assert!(
+        prepare_convertible_curve_quote_upfront_grid_v14(&invalid, |_| Ok(tapes.clone())).is_err()
+    );
+    let mut large = compression[..1].to_vec();
+    large[0].leg.max_removed_lots = (usize::MAX / 2) as u64;
+    let prefix = ConvertibleCurveQuoteUpfrontRequestV14 {
+        compression: &large,
+        novations: &[],
+        hedges: &[],
+        limits: &[],
+        max_evaluations: 2,
+        ..request
+    };
+    let prefix_grid =
+        prepare_convertible_curve_quote_upfront_grid_v14(&prefix, |_| Ok(vec![])).unwrap();
+    let oracle =
+        solve_convertible_curve_quote_upfront_hedge_and_novation_exhaustive(&prefix_grid).unwrap();
+    let pruned =
+        solve_convertible_curve_quote_upfront_hedge_and_novation_bnb(&prefix_grid).unwrap();
+    assert!(oracle.financial_bits_equal(&pruned));
+    verify_convertible_curve_quote_upfront_enclosures_v14(&prefix_grid).unwrap();
     let winner = exhaustive.winner.as_ref().unwrap();
     // Each novation saves 0.8 execution cash but increases legal-set IM
     // from 1 to 3; the former zero-binding omission incorrectly selected it.
@@ -8063,6 +9075,38 @@ fn w16_upfront_zero_volatility_uses_atm_right_jet_and_positive_tiny_formula() {
         factor_id: "vol".into(),
         unit: BucketedVolQuoteUnitV14::DecimalLognormal,
     };
+    for sigma in [0.0, 1e-18, 1e-12] {
+        let market =
+            bootstrap_convertible_curve_quotes_v14(&spec, [0.0, sigma, 100.0], &config).unwrap();
+        let tape =
+            price_upfront_hedge_unit_tapes_v14(&market, std::slice::from_ref(&hedge)).unwrap();
+        let node = &tape[0].nodes[0];
+        let atm_vega = 100.0 / std::f64::consts::TAU.sqrt();
+        let expected = sigma * atm_vega;
+        close(node.mark.val, expected, expected * 2e-14);
+        close(node.mark.d1[1], atm_vega, 1e-13);
+        close(
+            node.vega_channels[0].cash_vega_per_unit_vol.val,
+            atm_vega,
+            1e-13,
+        );
+        close(
+            node.curvature_repricing[0].up_value.val,
+            1.15 * expected,
+            expected * 2e-14,
+        );
+        close(
+            node.curvature_repricing[0].down_value.val,
+            0.85 * expected,
+            expected * 2e-14,
+        );
+        if sigma == 0.0 {
+            // Preserve the deterministic intrinsic tie on the spot lane.
+            assert_eq!(node.mark.d1[2], 1.0);
+        } else {
+            close(node.mark.d2[1][2], 0.5 * atm_vega / 100.0, 2e-14);
+        }
+    }
     let mut market =
         bootstrap_convertible_curve_quotes_v14(&spec, [0.0, 0.0, 100.0], &config).unwrap();
     market.curves.external_quotes[2] = ql_ad::Dual2::from_value(-1.0);

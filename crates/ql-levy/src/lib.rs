@@ -1,5 +1,23 @@
 #![feature(min_specialization, portable_simd)]
 use ql_ad::Real;
+
+// Evaluate sigma² z²/2. Extreme units can make either square unrepresentable
+// even when the dimensionless loading sigma z is ordinary.
+#[inline]
+fn diffusion_exponent<T: Real>(
+    sigma: T,
+    z: time_changed_and_sato::Cx<T>,
+) -> time_changed_and_sato::Cx<T> {
+    let s = sigma.val();
+    let f = z.re.val().abs().max(z.im.val().abs());
+    if (s == 0. || (1e-150..=1e150).contains(&s)) && (f == 0. || (1e-150..=1e150).contains(&f)) {
+        z.mul(z).scale(sigma * sigma * 0.5)
+    } else {
+        let w = z.scale(sigma);
+        time_changed_and_sato::Cx::new((w.re - w.im) * (w.re * 0.5 + w.im * 0.5), w.re * w.im)
+    }
+}
+
 pub trait LevyModel<T: Real> {
     /// Certify a point strictly inside the exponential-moment strip.
     /// `None` means unknown, not unbounded; invalid process parameters are errors.
@@ -10,6 +28,43 @@ pub trait LevyModel<T: Real> {
     #[doc(hidden)]
     fn gaussian_diffusion_vol(&self) -> Option<T> {
         None
+    }
+    /// Exact conditional Gaussian law at a fixed jump count, when available.
+    #[doc(hidden)]
+    fn conditional_merton(&self) -> Option<MertonJumpDiffusion<T>> {
+        None
+    }
+    /// Optional terminal law for resolving narrow conditional distributions.
+    #[doc(hidden)]
+    fn conditional_component(&self) -> Option<LevyComponent<T>> {
+        self.conditional_merton().map(Into::into)
+    }
+    /// Real part of psi(beta + i u) - psi(beta) under an exponential tilt.
+    /// The optional direct form avoids subtracting two large stock moments.
+    #[doc(hidden)]
+    fn tilted_real_exponent(&self, u: T, _beta: T) -> Option<T> {
+        self.gaussian_diffusion_vol().map(|sigma| {
+            let v = sigma * u;
+            -v * v * 0.5
+        })
+    }
+    /// Optional pricing exponent with the linear jump mean subtracted.
+    /// The matching martingale compensator is computed from its stock moment.
+    #[doc(hidden)]
+    fn centered_exponent(&self, _u: T, _beta: T) -> Option<(T, T)> {
+        None
+    }
+    /// Optional centered Sato increment for nearby scales a <= b. With
+    /// z = eta + i*u and K(z) = log E[exp(z X_1)], return the real and
+    /// imaginary parts of K(b*z) - K(a*z) - step*z*K'(0). The caller
+    /// computes step = b - a before rounding the two scales separately.
+    /// Return None to use the difference of the marginal pricing exponents.
+    #[doc(hidden)]
+    fn centered_increment(&self, u: T, eta: T, a: T, b: T, step: T) -> Option<(T, T)> {
+        let sigma = self.gaussian_diffusion_vol()?;
+        let z = time_changed_and_sato::Cx::new(eta, u);
+        let diffusion = diffusion_exponent(sigma, z).scale(step * (a + b));
+        Some((diffusion.re, diffusion.im))
     }
     fn martingale_compensator(&self) -> T;
     fn char_exponent(&self, u: T) -> (T, T);

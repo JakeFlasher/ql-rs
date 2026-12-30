@@ -18,8 +18,97 @@ fn fnv1a_and_open_count(cal: &BitsetCalendar, start: Date, end: Date) -> (u32, u
     (open_count, hash)
 }
 
+// Check each change from the pinned C++ calendar before reconstructing
+// its exact bit mask. Rows are (year, additional closures, additional opens).
+fn check_market_dates(cal: &mut BitsetCalendar) {
+    #[rustfmt::skip]
+    let changes: &[(i32, &[u16], &[u16])] = match cal.name() {
+        "Russian settlement" => &[
+            (2012, &[309, 430, 507, 508, 611, 1231], &[]),
+            (2013, &[108, 502, 503, 510], &[225]),
+            (2014, &[106, 108, 502, 613, 1103], &[224]),
+            (2015, &[106, 108, 109, 504], &[]),
+            (2016, &[106, 108, 222, 307, 503], &[]),
+            (2017, &[106], &[109]),
+            (2019, &[108], &[225]),
+            (2020, &[106, 108, 624, 701], &[]),
+            (2021, &[106, 108, 222, 1105, 1231], &[]),
+            (2022, &[106, 307, 503, 510], &[]),
+            (2023, &[106, 224, 508], &[109]),
+            (2024, &[429, 430, 510, 1230, 1231], &[]),
+            (2025, &[106, 108, 502, 508, 613, 1103, 1231], &[224, 310]),
+            (2026, &[106, 108, 109, 1231], &[]),
+            (2027, &[106, 108, 222, 1105, 1231], &[]),
+        ],
+        "Moscow exchange" => &[
+            (2015, &[504], &[]),
+            (2016, &[], &[1230]),
+            (2021, &[101, 107, 503], &[220, 510]),
+            (2022, &[307, 502, 503, 510, 613], &[223]),
+            (2023, &[102], &[1106]),
+            (2024, &[101, 102], &[427, 1102, 1228]),
+            (2025, &[101, 102, 107], &[310, 1101]),
+            (2026, &[101, 102, 107], &[309, 511]),
+            (2027, &[101, 107], &[220, 510]),
+        ],
+        "Turkey" => &[
+            (2004, &[123, 1230, 1231], &[]),
+            (2005, &[], &[119, 1102]),
+            (2006, &[109], &[501]),
+            (2007, &[], &[501]),
+            (2008, &[], &[501]),
+            (2011, &[831, 901, 1107, 1108], &[1110, 1111]),
+            (2012, &[], &[1024]),
+            (2013, &[], &[807, 1014, 1028]),
+            (2015, &[924, 925], &[1026, 1027]),
+            (2023, &[208, 209, 210, 213, 214], &[]),
+            (2025, &[], &[402]),
+            (2026, &[], &[526]),
+            (2027, &[309], &[312]),
+        ],
+        "Uzbekistan Stock Exchange" => &[
+            (2021, &[1231], &[]),
+            (2022, &[103, 104, 322, 323, 502, 503, 504, 505, 711, 712, 902], &[108, 507, 716]),
+            (2023, &[102, 103, 320, 322, 421, 424, 628, 629, 630, 1002], &[107, 311, 325]),
+            (2024, &[102, 322, 410, 411, 412, 617, 618, 902, 903, 1209, 1230, 1231], &[106, 413, 1214]),
+            (2025, &[102, 310, 331, 606, 1231], &[104]),
+            (2026, &[102, 309, 323, 511, 528, 529, 831, 1231], &[1212]),
+        ],
+        "South Africa" => &[
+            (2006, &[301], &[]),
+            (2008, &[502], &[]),
+            (2011, &[518, 1227], &[]),
+            (2014, &[507], &[]),
+            (2016, &[1227], &[]),
+            (2019, &[508], &[]),
+        ],
+        "Botswana" => &[
+            (2021, &[1228], &[]),
+            (2022, &[104], &[]),
+            (2023, &[703], &[]),
+            (2024, &[1030, 1031, 1108], &[]),
+        ],
+        _ => &[],
+    };
+    for &(year, closed, open) in changes {
+        let date = |md: u16| d(year, (md / 100) as u8, (md % 100) as u8);
+        for &md in closed {
+            assert!(cal.is_holiday(date(md)), "{} {year}-{md:04}", cal.name());
+            cal.remove_holiday(date(md)).unwrap();
+        }
+        for &md in open {
+            assert!(
+                cal.is_business_day(date(md)),
+                "{} {year}-{md:04}",
+                cal.name()
+            );
+            cal.add_holiday(date(md)).unwrap();
+        }
+    }
+}
+
 #[test]
-fn nine_calendars_match_cpp_quantlib_2bcbddf_counts_and_bit_hashes() {
+fn market_dates_and_cpp_quantlib_2bcbddf_counts_and_bit_hashes() {
     let d1901 = d(1901, 1, 1);
     let d1901_jan22 = d(1901, 1, 22);
     let d2012 = d(2012, 1, 1);
@@ -140,9 +229,10 @@ fn nine_calendars_match_cpp_quantlib_2bcbddf_counts_and_bit_hashes() {
         ),
     ];
 
-    for (cal, name, start, exp_open, exp_hash, exp_wmask) in expected {
+    for (mut cal, name, start, exp_open, exp_hash, exp_wmask) in expected {
         assert_eq!(cal.name(), name);
         assert_eq!(cal.weekend_mask(), exp_wmask, "weekend_mask for {name}");
+        check_market_dates(&mut cal);
         let (open, hash) = fnv1a_and_open_count(&cal, start, d2155);
         assert_eq!(open, exp_open, "open count mismatch for {name}");
         assert_eq!(hash, exp_hash, "date-by-date hash mismatch for {name}");

@@ -1,5 +1,6 @@
+use crate::capfloor::option_pv;
 use ql_ad::{Dual2, Real};
-use ql_curves::YieldTermStructure;
+use ql_curves::{YieldTermStructure, discount_growth};
 use ql_math::solve_tridiagonal;
 
 fn normal_sabr_vol<T: Real>(f: T, k: T, expiry: f64, alpha: T, beta: f64, rho: T, nu: T) -> T {
@@ -36,7 +37,7 @@ impl EuropeanSwaption {
         &self,
         ois: &D,
         fwd: &F,
-    ) -> (T, T, T) {
+    ) -> (T, T) {
         assert!(
             self.notional.is_finite()
                 && self.strike.is_finite()
@@ -47,7 +48,7 @@ impl EuropeanSwaption {
             "swaption requires finite inputs and strictly increasing swap dates"
         );
         if self.swap_times.len() < 2 {
-            return (T::zero(), T::zero(), T::zero());
+            return (T::zero(), T::zero());
         }
         self.forward_annuity_core(ois, fwd)
             .expect("swaption requires finite forwards and a positive annuity")
@@ -65,39 +66,40 @@ impl EuropeanSwaption {
             normal_vol.all_lanes_finite(),
             "swaption volatility must be finite"
         );
-        let (s, a, _) = self.forward_annuity(ois, fwd);
-        let st = normal_vol * self.expiry.sqrt();
-        let om = if self.is_payer { 1.0 } else { -1.0 };
-        if normal_vol.val() == 0.0 || self.expiry == 0.0 {
-            let intrinsic = (T::from_f64(om) * (s - self.strike)).max_val(T::zero());
-            if normal_vol.val() == 0.0 && self.expiry > 0.0 && s.val() == self.strike {
-                // At a curve-seeded ATM point the forward max is a kink.  A
-                // zero-valued singular jet poisons only derivative lanes;
-                // its primal stays zero.  With no forward lanes, retain the
-                // right-volatility jet used by ql-vol's bachelier_greeks.
-                let kink = if s.has_nonzero_derivative_lanes() {
-                    (s - s.val()).powf(0.5) * T::zero()
-                } else {
-                    T::zero()
-                };
-                return T::from_f64(self.notional)
-                    * a
-                    * (intrinsic
-                        + kink
-                        + normal_vol
-                            * self.expiry.sqrt()
-                            * (2.0 * std::f64::consts::PI).sqrt().recip());
-            }
-            return T::from_f64(self.notional) * a * intrinsic;
-        }
-        // Keep strictly positive tiny volatilities on the smooth pricing
-        // expression rather than collapsing them to the intrinsic value.
-        let d = (s - self.strike) / st;
-        T::from_f64(self.notional)
-            * a
-            * (T::from_f64(om) * (s - self.strike) * (T::from_f64(om) * d).norm_cdf()
-                + st * d.norm_pdf())
+        let (s, a) = self.forward_annuity(ois, fwd);
+        self.normal_value(s, a, normal_vol)
     }
+
+    fn normal_value<T: Real>(&self, s: T, a: T, vol: T) -> T {
+        if vol.val() == 0. || self.expiry == 0. {
+            return self.intrinsic(s, a, vol, T::one());
+        }
+        option_pv(self.notional, a, |cash| {
+            ql_vol::bachelier_price(
+                s,
+                T::from_f64(self.strike),
+                vol,
+                T::from_f64(self.expiry),
+                cash,
+                self.is_payer,
+            )
+        })
+    }
+
+    fn intrinsic<T: Real>(&self, s: T, a: T, vol: T, scale: T) -> T {
+        let gap = s - self.strike;
+        let mut unit = (if self.is_payer { gap } else { -gap }).max_val(T::zero());
+        if vol.val() == 0. && self.expiry > 0. && gap.val() == 0. {
+            // Preserve fixed-ATM right vega and the legacy singular jet for a
+            // moving forward at the deterministic exercise kink.
+            if gap.has_nonzero_derivative_lanes() {
+                unit += gap.powf(0.5) * T::zero();
+            }
+            unit += vol * scale * self.expiry.sqrt() / std::f64::consts::TAU.sqrt();
+        }
+        T::sum_products(&[(ql_ad::ScaledJetCoeff::from_f64(self.notional), [a, unit])])
+    }
+
     pub fn price_shifted_black76<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
         &self,
         ois: &D,
@@ -112,26 +114,13 @@ impl EuropeanSwaption {
             vol.all_lanes_finite() && shift.is_finite(),
             "swaption volatility and shift must be finite"
         );
-        let (s, a, _) = self.forward_annuity(ois, fwd);
-        let st = vol * self.expiry.sqrt();
+        let (s, a) = self.forward_annuity(ois, fwd);
         let f = s + shift;
         let k = T::from_f64(self.strike + shift);
         if f.val() <= 0.0 || k.val() <= 0.0 || vol.val() == 0.0 || self.expiry == 0.0 {
-            let om = if self.is_payer { 1.0 } else { -1.0 };
-            let intrinsic = (T::from_f64(om) * (s - self.strike)).max_val(T::zero());
-            if vol.val() == 0.0 && self.expiry > 0.0 && s.val() == self.strike {
-                let kink = if s.has_nonzero_derivative_lanes() {
-                    (s - s.val()).powf(0.5) * T::zero()
-                } else {
-                    T::zero()
-                };
-                let right_vega =
-                    f * self.expiry.sqrt() * (2.0 * std::f64::consts::PI).sqrt().recip();
-                return T::from_f64(self.notional) * a * (intrinsic + kink + vol * right_vega);
-            }
-            return T::from_f64(self.notional) * a * intrinsic;
+            return self.intrinsic(s, a, vol, f);
         }
-        self.shifted_black76_from_forward_annuity(s, a, f, k, st)
+        self.shifted_black76_from_forward_annuity(s, a, f, k, vol)
     }
     pub fn price_sabr_bachelier<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
         &self,
@@ -142,7 +131,7 @@ impl EuropeanSwaption {
         rho: T,
         nu: T,
     ) -> T {
-        let (s, _, _) = self.forward_annuity(ois, fwd);
+        let (s, a) = self.forward_annuity(ois, fwd);
         let vol = normal_sabr_vol(
             s,
             T::from_f64(self.strike),
@@ -152,16 +141,21 @@ impl EuropeanSwaption {
             rho,
             nu,
         );
-        self.price_bachelier(ois, fwd, vol)
+        if vol.val().is_nan() || vol.val() < 0. {
+            return T::from_f64(f64::NAN);
+        }
+        assert!(vol.all_lanes_finite(), "swaption volatility must be finite");
+        self.normal_value(s, a, vol)
     }
 
     fn forward_annuity_core<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
         &self,
         ois: &D,
         fwd: &F,
-    ) -> Result<(T, T, T), EuropeanSwaptionError> {
+    ) -> Result<(T, T), EuropeanSwaptionError> {
         let mut a = T::zero();
         let mut num = T::zero();
+        let mut single = T::zero();
         for w in self.swap_times.windows(2) {
             let tau = w[1] - w[0];
             let df_f0 = fwd.discount_factor(w[0]);
@@ -175,9 +169,13 @@ impl EuropeanSwaption {
                     "discount and forward curve discount factors must be positive",
                 ));
             }
-            let ff = (df_f0 / df_f1 - T::one()) / tau;
-            a += T::from_f64(tau) * df_ois;
-            num += T::from_f64(tau) * ff * df_ois;
+            let interest = discount_growth(fwd, w[0], df_f0, w[1], df_f1);
+            a += df_ois * tau;
+            if self.swap_times.len() == 2 {
+                single = interest / tau;
+            } else {
+                num += interest * df_ois;
+            }
         }
         if !a.all_lanes_finite() || !num.all_lanes_finite() {
             return Err(EuropeanSwaptionError::NonFinite);
@@ -187,7 +185,11 @@ impl EuropeanSwaption {
                 "swaption annuity must be positive",
             ));
         }
-        let s = num / a;
+        let s = if self.swap_times.len() == 2 {
+            single
+        } else {
+            num / a
+        };
         if !s.all_lanes_finite() {
             return Err(EuropeanSwaptionError::NonFinite);
         }
@@ -206,7 +208,7 @@ impl EuropeanSwaption {
                 let mut x = T::zero();
                 for w in self.swap_times.windows(2) {
                     let tau = w[1] - w[0];
-                    let denominator = T::one() + s * tau;
+                    let denominator = crate::market_model::accrual_factor(s, tau);
                     if !denominator.all_lanes_finite() {
                         return Err(EuropeanSwaptionError::NonFinite);
                     }
@@ -229,14 +231,14 @@ impl EuropeanSwaption {
                 x
             }
         };
-        Ok((s, ann, num))
+        Ok((s, ann))
     }
 
     fn try_forward_annuity<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
         &self,
         ois: &D,
         fwd: &F,
-    ) -> Result<(T, T, T), EuropeanSwaptionError> {
+    ) -> Result<(T, T), EuropeanSwaptionError> {
         if !self.notional.is_finite() || !self.strike.is_finite() {
             return Err(EuropeanSwaptionError::InvalidContract(
                 "notional and strike must be finite",
@@ -259,28 +261,18 @@ impl EuropeanSwaption {
         self.forward_annuity_core(ois, fwd)
     }
 
-    fn shifted_black76_from_forward_annuity<T: Real>(&self, s: T, a: T, f: T, k: T, st: T) -> T {
-        let om = if self.is_payer { 1.0 } else { -1.0 };
-        if s.val() == self.strike && st.val() <= 1e-12 {
-            let delta = s - self.strike;
-            let inv_sqrt_2pi = (2.0 * std::f64::consts::PI).sqrt().recip();
-            let st2 = st * st;
-            let erf_series = T::one() - st2 / 24.0;
-            let v0 = k * st * inv_sqrt_2pi * erf_series;
-            let d_v = T::from_f64(0.5 * om) + st * (0.5 * inv_sqrt_2pi) * erf_series;
-            let gamma_term = delta
-                * (delta / (k * st))
-                * ((-T::from_f64(0.125) * st2).exp() * (0.5 * inv_sqrt_2pi));
-            T::from_f64(self.notional) * a * (v0 + delta * d_v + gamma_term)
-        } else {
-            let d1 = ((f / k).ln() + T::from_f64(0.5) * st * st) / st;
-            let d2 = d1 - st;
-            T::from_f64(self.notional)
-                * a
-                * (T::from_f64(om)
-                    * (f * (T::from_f64(om) * d1).norm_cdf()
-                        - k * (T::from_f64(om) * d2).norm_cdf()))
-        }
+    fn shifted_black76_from_forward_annuity<T: Real>(&self, s: T, a: T, f: T, k: T, vol: T) -> T {
+        option_pv(self.notional, a, |cash| {
+            ql_vol::black76_price_with_difference(
+                f,
+                k,
+                s - self.strike,
+                vol,
+                T::from_f64(self.expiry),
+                cash,
+                self.is_payer,
+            )
+        })
     }
 
     fn bachelier_from_forward_annuity<T: Real>(
@@ -306,12 +298,7 @@ impl EuropeanSwaption {
                 "volatility times sqrt(expiry) must be positive",
             ));
         }
-        let om = if self.is_payer { 1.0 } else { -1.0 };
-        let d = (s - self.strike) / st;
-        let price = T::from_f64(self.notional)
-            * a
-            * (T::from_f64(om) * (s - self.strike) * (T::from_f64(om) * d).norm_cdf()
-                + st * d.norm_pdf());
+        let price = self.normal_value(s, a, normal_vol);
         if !price.all_lanes_finite() {
             return Err(EuropeanSwaptionError::NonFinite);
         }
@@ -334,7 +321,7 @@ impl EuropeanSwaption {
                     "normal volatility must be positive",
                 ));
             }
-            let (s, a, _) = self.try_forward_annuity(ois, fwd)?;
+            let (s, a) = self.try_forward_annuity(ois, fwd)?;
             self.bachelier_from_forward_annuity(s, a, normal_vol)
         })
     }
@@ -360,7 +347,7 @@ impl EuropeanSwaption {
                     "shifted Black-76 volatility must be positive",
                 ));
             }
-            let (s, a, _) = self.try_forward_annuity(ois, fwd)?;
+            let (s, a) = self.try_forward_annuity(ois, fwd)?;
             let f = s + shift;
             let k = T::from_f64(self.strike + shift);
             if !f.all_lanes_finite() || !k.all_lanes_finite() {
@@ -380,7 +367,7 @@ impl EuropeanSwaption {
                     "volatility times sqrt(expiry) must be positive",
                 ));
             }
-            let price = self.shifted_black76_from_forward_annuity(s, a, f, k, st);
+            let price = self.shifted_black76_from_forward_annuity(s, a, f, k, vol);
             if !price.all_lanes_finite() {
                 return Err(EuropeanSwaptionError::NonFinite);
             }
@@ -406,7 +393,7 @@ impl EuropeanSwaption {
             {
                 return Err(EuropeanSwaptionError::NonFinite);
             }
-            let (s, a, _) = self.try_forward_annuity(ois, fwd)?;
+            let (s, a) = self.try_forward_annuity(ois, fwd)?;
             let vol = ql_vol::sabr::try_normal_sabr_vol(
                 s,
                 T::from_f64(self.strike),
@@ -565,24 +552,33 @@ impl<T: Real> SwaptionSabrCube<T> {
         let w = |a: usize, b: usize| {
             T::from_f64(if a == 0 { 1.0 - we } else { we } * if b == 0 { 1.0 - ws } else { ws })
         };
-        let alpha = self.nodes[i0][j0].alpha * w(0, 0)
-            + self.nodes[i0][j1].alpha * w(0, 1)
-            + self.nodes[i1][j0].alpha * w(1, 0)
-            + self.nodes[i1][j1].alpha * w(1, 1);
-        let rho = (self.nodes[i0][j0].rho * w(0, 0)
-            + self.nodes[i0][j1].rho * w(0, 1)
-            + self.nodes[i1][j0].rho * w(1, 0)
-            + self.nodes[i1][j1].rho * w(1, 1))
-        .max_val(T::from_f64(-0.999))
-        .min_val(T::from_f64(0.999));
-        let nu = self.nodes[i0][j0].nu * w(0, 0)
-            + self.nodes[i0][j1].nu * w(0, 1)
-            + self.nodes[i1][j0].nu * w(1, 0)
-            + self.nodes[i1][j1].nu * w(1, 1);
+        let interpolate = |f: fn(&SwaptionSabrNode<T>) -> T| {
+            f(&self.nodes[i0][j0]) * w(0, 0)
+                + f(&self.nodes[i0][j1]) * w(0, 1)
+                + f(&self.nodes[i1][j0]) * w(1, 0)
+                + f(&self.nodes[i1][j1]) * w(1, 1)
+        };
+        let alpha = interpolate(|p| p.alpha);
+        let rho = interpolate(|p| p.rho);
+        let nu = interpolate(|p| p.nu);
+        // Keep valid supplied smiles, including a zero vol of vol. The
+        // smile fitter's narrower bounds apply only inside the optimizer.
         (
-            alpha.max_val(T::from_f64(1e-8)),
-            rho,
-            nu.max_val(T::from_f64(1e-8)),
+            if alpha.val() > 0. {
+                alpha
+            } else {
+                T::from_f64(1e-8)
+            },
+            if rho.val().abs() < 1. {
+                rho
+            } else {
+                rho.max_val(T::from_f64(-0.999)).min_val(T::from_f64(0.999))
+            },
+            if nu.val() >= 0. {
+                nu
+            } else {
+                T::from_f64(1e-8)
+            },
         )
     }
     fn eval_sabr<U: Real>(
@@ -620,49 +616,47 @@ impl<T: Real> SwaptionSabrCube<T> {
         nu: T,
         normal: bool,
     ) -> T {
+        if let Ok(alpha) = crate::solve_sabr_alpha_from_atm(
+            normal,
+            forward,
+            expiry,
+            atm,
+            T::from_f64(beta),
+            nu,
+            rho,
+        ) {
+            return alpha;
+        }
+        // Keep the legacy best-effort Newton fallback outside the checked domain.
         let a = if normal {
             atm * forward.max_val(T::from_f64(1e-6)).powf(-beta)
         } else {
             atm * forward.max_val(T::from_f64(1e-6)).powf(1.0 - beta)
         }
         .max_val(T::from_f64(1e-8));
-        let mut ar = a.val();
-        for _ in 0..8 {
-            let ad = Dual2::<1>::variable(ar, 0);
-            let v = Self::eval_sabr(
-                (
-                    Dual2::from_value(forward.val()),
-                    Dual2::from_value(forward.val()),
-                ),
+        let at = |ar| {
+            let f = Dual2::<1>::from_value(forward.val());
+            Self::eval_sabr(
+                (f, f),
                 expiry,
                 (
-                    ad,
+                    Dual2::variable(ar, 0),
                     beta,
                     Dual2::from_value(rho.val()),
                     Dual2::from_value(nu.val()),
                 ),
                 normal,
-            );
+            )
+        };
+        let mut ar = a.val();
+        for _ in 0..8 {
+            let v = at(ar);
             if v.d1[0].abs() <= 1e-14 {
                 break;
             }
             ar = (ar - (v.val - atm.val()) / v.d1[0]).max(1e-8);
         }
-        let ad = Dual2::<1>::variable(ar, 0);
-        let vad = Self::eval_sabr(
-            (
-                Dual2::from_value(forward.val()),
-                Dual2::from_value(forward.val()),
-            ),
-            expiry,
-            (
-                ad,
-                beta,
-                Dual2::from_value(rho.val()),
-                Dual2::from_value(nu.val()),
-            ),
-            normal,
-        );
+        let vad = at(ar);
         let fx0 = vad.d1[0];
         if !fx0.is_finite() || fx0.abs() <= 1e-14 {
             return T::from_f64(ar);
@@ -694,22 +688,29 @@ impl CalibratedSwaptionSabrCube {
         initial: (f64, f64, f64),
         quotes: &[Vec<(f64, Vec<ql_vol::SmileStrikeQuote>)>],
     ) -> Result<Self, ql_math::MathError> {
-        let mut nodes = Vec::new();
-        let mut cal = Vec::new();
-        for (i, &e) in expiries.iter().enumerate() {
-            let mut nr = Vec::new();
-            let mut nc = Vec::new();
-            for (j, &tenor) in tenors.iter().enumerate() {
-                let (f, q) = quotes
-                    .get(i)
-                    .and_then(|r| r.get(j))
-                    .cloned()
-                    .ok_or(ql_math::MathError::NotBracketed)?;
-                let c = ql_vol::CalibratedSabrSmile::calibrate(f, e, beta, initial, &q)?;
+        let valid = |axis: &[f64]| {
+            !axis.is_empty()
+                && axis.iter().all(|v| v.is_finite() && *v > 0.)
+                && axis.windows(2).all(|w| w[0] < w[1])
+        };
+        if !valid(&expiries)
+            || !valid(&tenors)
+            || quotes.len() != expiries.len()
+            || quotes.iter().any(|r| r.len() != tenors.len())
+        {
+            return Err(ql_math::MathError::NotBracketed);
+        }
+        let mut nodes = Vec::with_capacity(expiries.len());
+        let mut cal = Vec::with_capacity(expiries.len());
+        for (&e, row) in expiries.iter().zip(quotes) {
+            let mut nr = Vec::with_capacity(tenors.len());
+            let mut nc = Vec::with_capacity(tenors.len());
+            for (&tenor, (f, q)) in tenors.iter().zip(row) {
+                let c = ql_vol::CalibratedSabrSmile::calibrate(*f, e, beta, initial, q)?;
                 nr.push(SwaptionSabrNode {
                     expiry: e,
                     swap_tenor: tenor,
-                    forward: f,
+                    forward: *f,
                     alpha: c.smile.alpha,
                     beta,
                     rho: c.smile.rho,
@@ -799,110 +800,113 @@ pub struct MidCurveSwaptionSpec {
     pub forward_swap_times: Vec<f64>,
     pub is_payer: bool,
 }
+impl MidCurveSwaptionSpec {
+    fn live(&self) -> bool {
+        self.option_expiry > 0.
+            && self.forward_swap_times.len() >= 2
+            && self.forward_swap_times[0] >= self.option_expiry - 1e-12
+    }
+}
+
+// Under the start-bond measure the receiver owns the signed coupon
+// portfolio less the initial exchange. Keep its exact interest gap.
+pub(crate) fn coupon_swaption<T: Real>(
+    mut terms: Vec<ql_vol::gaussian_exposure::GaussianTerm<T>>,
+    initial: T,
+    gap: T,
+    payer: bool,
+) -> Result<T, ql_models::HwBondOptionError> {
+    use ql_vol::gaussian_exposure::{
+        GaussianTerm, gaussian_exposure_pair, net_value, positive_basket_option,
+    };
+    terms.retain(|t| t.pv.val() != 0. || t.pv.has_nonzero_derivative_lanes());
+    if terms.iter().all(|p| p.pv.val() >= 0.) {
+        return positive_basket_option(terms, initial, gap, !payer);
+    }
+    // A negative fixed rate makes the terminal bond the natural numeraire.
+    if let Some((last, prior)) = terms.split_last()
+        && prior.iter().all(|p| p.pv.val() <= 0.)
+    {
+        let terminal = *last;
+        terms.pop();
+        for p in &mut terms {
+            p.pv = -p.pv;
+            p.vol = terminal.vol - p.vol;
+        }
+        terms.push(GaussianTerm {
+            pv: initial,
+            vol: terminal.vol,
+        });
+        return positive_basket_option(terms, terminal.pv, -gap, payer);
+    }
+    // A varying projection basis can create several exercise regions.
+    terms.push(GaussianTerm {
+        pv: -initial,
+        vol: T::zero(),
+    });
+    let correction = gap - net_value(&terms);
+    terms.push(GaussianTerm {
+        pv: correction,
+        vol: T::zero(),
+    });
+    let (receive, pay) = gaussian_exposure_pair(&terms)?;
+    Ok(if payer { pay } else { receive })
+}
+
+/// Physical midcurve swaption under the swap-start bond measure. The
+/// floating basis is deterministic for each projected deposit.
 pub fn price_midcurve_swaption_hw1f<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
     model: &ql_models::HullWhite1F<T>,
     ois: &D,
     fwd: &F,
     s: &MidCurveSwaptionSpec,
 ) -> T {
-    if s.option_expiry <= 0.0
-        || s.forward_swap_times.len() < 2
-        || s.forward_swap_times[0] < s.option_expiry - 1e-12
-    {
+    use ql_vol::gaussian_exposure::{CashSum, GaussianTerm};
+    if !s.live() {
         return T::zero();
     }
-    let te = s.option_expiry;
-    let t0 = s.forward_swap_times[0];
-    let m = s.forward_swap_times.len() - 1;
-    let vx = model.sigma.abs() * hw_var(model, T::from_f64(te)).max_val(T::zero()).sqrt();
-    let sig_t0 = model.b_factor(te, t0) * vx;
-    let p_ois_t0 = ois.discount_factor(t0);
-    let mut betas = Vec::with_capacity(m);
-    for j in 0..m {
-        let ta = s.forward_swap_times[j];
-        let tb = s.forward_swap_times[j + 1];
-        let f_ratio = fwd.discount_factor(ta) / fwd.discount_factor(tb);
-        let d_ratio = ois.discount_factor(ta) / ois.discount_factor(tb);
-        betas.push(f_ratio / d_ratio);
-    }
-    let mut coeffs = Vec::with_capacity(m);
-    let mut p_ois = Vec::with_capacity(m);
-    let mut sig_tj = Vec::with_capacity(m);
-    for j in 0..m {
-        let tj = s.forward_swap_times[j + 1];
-        let tau = tj - s.forward_swap_times[j];
-        let c = if j + 1 < m {
-            T::one() + T::from_f64(s.strike * tau) - betas[j + 1]
-        } else {
-            T::one() + T::from_f64(s.strike * tau)
-        };
-        coeffs.push(c);
-        p_ois.push(ois.discount_factor(tj));
-        sig_tj.push(model.b_factor(te, tj) * vx);
-    }
-    let omega = T::from_f64(if s.is_payer { 1.0 } else { -1.0 });
-    if vx.val() <= 1e-12 {
-        let mut pv = betas[0] * p_ois_t0;
-        for j in 0..m {
-            pv -= coeffs[j] * p_ois[j];
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let expiry = s.option_expiry;
+        let start = s.forward_swap_times[0];
+        let width = model.sigma.abs()
+            * hw_var(model, T::from_f64(expiry)).sqrt()
+            * (-model.a * (start - expiry)).exp();
+
+        // Each reset exchanges two bonds. Adjacent coupons share a date.
+        // Keep the net interest separately from the principal for small rates.
+        let mut terms = Vec::<GaussianTerm<T>>::with_capacity(s.forward_swap_times.len());
+        let mut initial = T::zero();
+        let mut gap = CashSum::new(T::zero());
+        let mut f0 = fwd.discount_factor(start);
+        for w in s.forward_swap_times.windows(2) {
+            let f1 = fwd.discount_factor(w[1]);
+            let df = ois.discount_factor(w[1]);
+            let growth = discount_growth(fwd, w[0], f0, w[1], f1);
+            let reset = if growth.val() < -0.5 {
+                ql_math::scaled_math::mul_ratio(df, f0, f1)
+            } else {
+                growth.mul_add(df, df)
+            };
+            if let Some(last) = terms.last_mut() {
+                last.pv -= reset;
+            } else {
+                initial = reset;
+            }
+            let fixed = s.strike * (w[1] - w[0]);
+            gap.add((T::from_f64(fixed) - growth) * df);
+            terms.push(GaussianTerm {
+                pv: T::from_f64(fixed).mul_add(df, df),
+                vol: width * model.b_factor(start, w[1]),
+            });
+            f0 = f1;
         }
-        return T::from_f64(s.notional) * (omega * pv).max_val(T::zero());
-    }
-    let dsig_vec: Vec<T> = sig_tj.iter().map(|&sig| sig - sig_t0).collect();
-    let base_term_vec: Vec<T> = (0..m)
-        .map(|j| {
-            let dvar = sig_tj[j] * sig_tj[j] - sig_t0 * sig_t0;
-            coeffs[j] * (p_ois[j] / p_ois_t0) * (-dvar * 0.5).exp()
-        })
-        .collect();
-    let eval_g = |z: T| -> (T, T) {
-        let mut g = betas[0];
-        let mut dg = T::zero();
-        for j in 0..m {
-            let dsig = dsig_vec[j];
-            let term = base_term_vec[j] * (-dsig * z).exp();
-            g -= term;
-            dg += term * dsig;
-        }
-        (g, dg)
-    };
-    let eval_g_val = |z: f64| -> f64 {
-        let mut g = betas[0].val();
-        for j in 0..m {
-            g -= base_term_vec[j].val() * (-dsig_vec[j].val() * z).exp();
-        }
-        g
-    };
-    let mut lo = -15.0_f64;
-    let mut hi = 15.0_f64;
-    while eval_g_val(lo) < 0.0 && lo > -120.0 {
-        lo *= 2.0;
-    }
-    while eval_g_val(hi) > 0.0 && hi < 120.0 {
-        hi *= 2.0;
-    }
-    for _ in 0..60 {
-        let mid = 0.5 * (lo + hi);
-        if eval_g_val(mid) > 0.0 {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let mut z_star = T::from_f64(0.5 * (lo + hi));
-    for _ in 0..3 {
-        let (g, dg) = eval_g(z_star);
-        if dg.val().abs() > 1e-14 {
-            z_star -= g / dg;
-        }
-    }
-    let mut price = betas[0] * p_ois_t0 * (-omega * (z_star + sig_t0)).norm_cdf();
-    for j in 0..m {
-        price -= coeffs[j] * p_ois[j] * (-omega * (z_star + sig_tj[j])).norm_cdf();
-    }
-    T::from_f64(s.notional) * omega * price
+        let pv = coupon_swaption(terms, initial, gap.value(), s.is_payer)?;
+        Ok::<_, ql_vol::gaussian_exposure::GaussianExposureError>(pv * s.notional)
+    })
+    .unwrap_or_else(|_| T::from_f64(f64::NAN))
 }
 
+/// A midcurve contract is a physical European option with deferred swap start.
 pub fn price_midcurve_swaption_g2pp<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
     model: &crate::G2PlusPlus<T>,
     ois: &D,
@@ -910,226 +914,99 @@ pub fn price_midcurve_swaption_g2pp<T: Real, D: YieldTermStructure<T>, F: YieldT
     s: &MidCurveSwaptionSpec,
     n_quad: usize,
 ) -> T {
-    if s.option_expiry <= 0.0
-        || s.forward_swap_times.len() < 2
-        || s.forward_swap_times[0] < s.option_expiry - 1e-12
-    {
+    if !s.live() {
         return T::zero();
     }
-    let te = s.option_expiry;
-    let t0 = s.forward_swap_times[0];
-    let m = s.forward_swap_times.len() - 1;
-    let mut betas = Vec::with_capacity(m);
-    for j in 0..m {
-        let ta = s.forward_swap_times[j];
-        let tb = s.forward_swap_times[j + 1];
-        betas.push(
-            (fwd.discount_factor(ta) / fwd.discount_factor(tb))
-                / (ois.discount_factor(ta) / ois.discount_factor(tb)),
-        );
-    }
-    let mut coeffs = Vec::with_capacity(m);
-    for j in 0..m {
-        let tau = s.forward_swap_times[j + 1] - s.forward_swap_times[j];
-        let c = if j + 1 < m {
-            T::one() + T::from_f64(s.strike * tau) - betas[j + 1]
-        } else {
-            T::one() + T::from_f64(s.strike * tau)
-        };
-        coeffs.push(c);
-    }
-    let var_x = model.sigma * model.sigma * crate::G2PlusPlus::b_fn(model.a * 2.0, te);
-    let var_y = model.eta * model.eta * crate::G2PlusPlus::b_fn(model.b * 2.0, te);
-    let sigmax = var_x.max_val(T::zero()).sqrt();
-    let sigmay = var_y.max_val(T::zero()).sqrt();
-    let sign = if s.is_payer { 1.0 } else { -1.0 };
-    if sigmay.val().abs() <= 1e-14 {
-        return price_midcurve_swaption_hw1f(
-            &ql_models::HullWhite1F {
-                a: model.a,
-                sigma: model.sigma,
-            },
-            ois,
-            fwd,
-            s,
-        );
-    }
-    if sigmax.val().abs() <= 1e-14 {
-        return price_midcurve_swaption_hw1f(
-            &ql_models::HullWhite1F {
-                a: model.b,
-                sigma: model.eta,
-            },
-            ois,
-            fwd,
-            s,
-        );
-    }
-    if sigmax.val().abs() <= 1e-14 && sigmay.val().abs() <= 1e-14 {
-        let mut pv = betas[0] * ois.discount_factor(t0);
-        for j in 0..m {
-            pv -= coeffs[j] * ois.discount_factor(s.forward_swap_times[j + 1]);
-        }
-        return T::from_f64(s.notional) * (T::from_f64(sign) * pv).max_val(T::zero());
-    }
-    let cov_xy =
-        model.rho * model.sigma * model.eta * crate::G2PlusPlus::b_fn(model.a + model.b, te);
-    let rhoxy = if sigmax.val().abs() > 1e-14 && sigmay.val().abs() > 1e-14 {
-        (cov_xy / (sigmax * sigmay))
-            .max_val(T::from_f64(-0.999_999))
-            .min_val(T::from_f64(0.999_999))
-    } else {
-        T::zero()
+    let swaption = EuropeanSwaption {
+        notional: s.notional,
+        strike: s.strike,
+        expiry: s.option_expiry,
+        swap_times: s.forward_swap_times.clone(),
+        is_payer: s.is_payer,
+        settlement: SwaptionSettlement::Physical,
     };
-    let txy = (T::one() - rhoxy * rhoxy)
-        .max_val(T::from_f64(1e-12))
-        .sqrt();
-    let bdiff = |z: T, other: T| crate::G2PlusPlus::b_difference(z, other, te);
-    let ba_te = crate::G2PlusPlus::b_fn(model.a, te);
-    let bb_te = crate::G2PlusPlus::b_fn(model.b, te);
-    let mux = -(model.sigma * model.sigma * ba_te * ba_te * 0.5
-        + model.rho * model.sigma * model.eta * bdiff(model.a, model.b));
-    let muy = -(model.eta * model.eta * bb_te * bb_te * 0.5
-        + model.rho * model.sigma * model.eta * bdiff(model.b, model.a));
-    let a0 = model.a_factor(ois, te, t0);
-    let ba0 = crate::G2PlusPlus::b_fn(model.a, t0 - te);
-    let bb0 = crate::G2PlusPlus::b_fn(model.b, t0 - te);
-    let mut a_vec = Vec::with_capacity(m);
-    let mut ba_vec = Vec::with_capacity(m);
-    let mut bb_vec = Vec::with_capacity(m);
-    for j in 0..m {
-        let tj = s.forward_swap_times[j + 1];
-        a_vec.push(model.a_factor(ois, te, tj));
-        ba_vec.push(crate::G2PlusPlus::b_fn(model.a, tj - te));
-        bb_vec.push(crate::G2PlusPlus::b_fn(model.b, tj - te));
-    }
-    let rule = crate::quadrature::gauss_legendre(n_quad.max(8));
-    let nodes = rule.nodes();
-    let weights = rule.weights();
-    let n = nodes.len();
-    let inv_sqrt_2pi = 1.0 / std::f64::consts::TAU.sqrt();
-    let sigmay_txy = sigmay * txy;
-    let mut lambda = vec![T::zero(); m];
-    let mut integral = T::zero();
-    for q in 0..n {
-        let z = 6.0 * nodes[q];
-        let x = mux + sigmax * z;
-        let lam0 = betas[0] * a0 * (-ba0 * x).exp();
-        for j in 0..m {
-            lambda[j] = coeffs[j] * a_vec[j] * (-ba_vec[j] * x).exp();
-        }
-        let f_scalar = |yv: f64| -> f64 {
-            let mut r = lam0.val() * (-bb0.val() * yv).exp();
-            for j in 0..m {
-                r -= lambda[j].val() * (-bb_vec[j].val() * yv).exp();
-            }
-            r
-        };
-        let mut lo = -10.0 * sigmay.val().max(0.2);
-        let mut hi = 10.0 * sigmay.val().max(0.2);
-        while f_scalar(lo) < 0.0 && lo > -100.0 {
-            lo *= 2.0;
-        }
-        while f_scalar(hi) > 0.0 && hi < 100.0 {
-            hi *= 2.0;
-        }
-        for _ in 0..60 {
-            let mid = 0.5 * (lo + hi);
-            if f_scalar(mid) > 0.0 {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        let mut yb = T::from_f64(0.5 * (lo + hi));
-        for _ in 0..3 {
-            let mut g = lam0 * (-bb0 * yb).exp();
-            let mut dg = -lam0 * bb0 * (-bb0 * yb).exp();
-            for j in 0..m {
-                let term = lambda[j] * (-bb_vec[j] * yb).exp();
-                g -= term;
-                dg += term * bb_vec[j];
-            }
-            if dg.val().abs() > 1e-14 {
-                yb -= g / dg;
-            }
-        }
-        let h1 = (yb - muy) / (sigmay_txy) - rhoxy * z / txy;
-        let h0 = h1 + bb0 * sigmay_txy;
-        let kap0 = -bb0 * (muy - txy * txy * sigmay * sigmay * bb0 * 0.5 + rhoxy * sigmay * z);
-        let mut val = lam0 * kap0.exp() * (-h0 * sign).norm_cdf();
-        for j in 0..m {
-            let h2 = h1 + bb_vec[j] * sigmay_txy;
-            let kap = -bb_vec[j]
-                * (muy - txy * txy * sigmay * sigmay * bb_vec[j] * 0.5 + rhoxy * sigmay * z);
-            val -= lambda[j] * kap.exp() * (-h2 * sign).norm_cdf();
-        }
-        integral += val * T::from_f64(6.0 * weights[q] * (-0.5 * z * z).exp() * inv_sqrt_2pi);
-    }
-    ois.discount_factor(te) * T::from_f64(s.notional * sign) * integral
+    model.swaption_price_dual_curve(ois, fwd, &swaption, n_quad)
 }
 
 fn hw_var<T: Real>(model: &ql_models::HullWhite1F<T>, t: T) -> T {
     t * crate::g2::decay_ratio(model.a * t * 2.0)
 }
+// Resolve the deterministic curve factors and OU loadings once at each
+// decision date. The short-rate grid is expressed in units of sigma.
 fn bermudan_payoff<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
     model: &ql_models::HullWhite1F<T>,
     ois: &D,
     fwd: &F,
     s: &BermudanSwaption,
     t: f64,
-    x: T,
-) -> T {
+) -> impl Fn(T) -> T {
     let remaining = s.remaining_swap_times(t);
-    if remaining.len() < 2 {
-        return T::zero();
-    }
-    let ois_df_t = ois.discount_factor(t);
-    let fwd_df_t = fwd.discount_factor(t);
-    let vr = hw_var(model, T::from_f64(t));
-    // Rollback's x is risk-neutral OU; x + phi(t) - f(0,t) is centered
-    // under the t-forward measure used in the conditional discount bond.
+    let variance = model.sigma * model.sigma * hw_var(model, T::from_f64(t));
     let sb = model.sigma * model.b_factor(0., t);
-    let centered = x + sb * sb * 0.5;
-    let cond_bonds = |t_pay: f64| -> (T, T) {
-        if t_pay <= t {
-            (T::one(), T::one())
-        } else {
-            let b = model.b_factor(t, t_pay);
-            let stochastic =
-                (-T::from_f64(0.5) * model.sigma * model.sigma * b * b * vr - b * centered).exp();
-            (
-                ois.discount_factor(t_pay) / ois_df_t * stochastic,
-                fwd.discount_factor(t_pay) / fwd_df_t * stochastic,
-            )
+    let shift = sb * sb * 0.5;
+    let discount = ois.discount_factor(t);
+    let bond = |pay: f64| {
+        if pay <= t {
+            return (T::one(), T::zero());
         }
+        let b = model.b_factor(t, pay);
+        let level = ois.discount_factor(pay) / discount * (-b * (shift + b * variance * 0.5)).exp();
+        (level, b)
     };
-    let (p_start, mut p_fwd_prev) = cond_bonds(remaining[0]);
-    let mut ann = T::zero();
-    let mut float = T::zero();
+    let start = remaining.first().copied().unwrap_or(t);
+    let (p_start, b_start) = bond(start);
+    let mut b_prev = b_start;
+    let mut f_prev = fwd.discount_factor(start);
+    let mut periods = Vec::with_capacity(remaining.len().saturating_sub(1));
     for w in remaining.windows(2) {
-        let (p_end, p_fwd) = cond_bonds(w[1]);
-        let tau = T::from_f64(w[1] - w[0]);
-        ann += tau * p_end;
-        float += (p_fwd_prev / p_fwd - T::one()) * p_end;
-        p_fwd_prev = p_fwd;
+        let (df, b) = bond(w[1]);
+        let next = fwd.discount_factor(w[1]);
+        let load = if w[0] > t {
+            (-model.a * (w[0] - t)).exp() * model.b_factor(w[0], w[1])
+        } else {
+            b
+        };
+        let log = ql_curves::log_discount_ratio(fwd, w[0], f_prev, w[1], next)
+            + load * (shift + (b_prev + b) * variance * 0.5);
+        periods.push((w[1] - w[0], df, b, log, load));
+        f_prev = next;
+        b_prev = b;
     }
-    let sign = T::from_f64(if s.is_payer { 1.0 } else { -1.0 });
-    let intrinsic = match s.settlement {
-        SwaptionSettlement::Physical => float - T::from_f64(s.strike) * ann,
-        SwaptionSettlement::CashParYield => {
-            let rate = float / ann.max_val(T::from_f64(1e-14));
-            let mut cash_ann = T::zero();
-            let mut df_par = T::one();
-            for w in remaining.windows(2) {
-                let tau = T::from_f64(w[1] - w[0]);
-                df_par /= (T::one() + tau * rate).max_val(T::from_f64(1e-12));
-                cash_ann += p_start * tau * df_par;
-            }
-            cash_ann * (rate - T::from_f64(s.strike))
+    move |state: T| {
+        if periods.is_empty() {
+            return T::zero();
         }
-    };
-    T::from_f64(s.notional.abs()) * (sign * intrinsic).max_val(T::zero())
+        let x = model.sigma * state;
+        let mut ann = T::zero();
+        let mut float = T::zero();
+        for &(tau, df, b, log, load) in &periods {
+            let end = df * (-b * x).exp();
+            ann += end * tau;
+            float += (log + load * x).exp_m1() * end;
+        }
+        let intrinsic = match s.settlement {
+            SwaptionSettlement::Physical => float - ann * s.strike,
+            SwaptionSettlement::CashParYield => {
+                let rate = float / ann;
+                let mut cash_ann = T::zero();
+                let mut df_par = p_start * (-b_start * x).exp();
+                for &(tau, ..) in &periods {
+                    let denominator = crate::market_model::accrual_factor(rate, tau);
+                    if denominator.val() <= 0. {
+                        return T::from_f64(f64::NAN);
+                    }
+                    df_par /= denominator;
+                    cash_ann += df_par * tau;
+                }
+                cash_ann * (rate - s.strike)
+            }
+        };
+        if !intrinsic.all_lanes_finite() {
+            return T::from_f64(f64::NAN);
+        }
+        T::from_f64(s.notional.abs())
+            * (if s.is_payer { intrinsic } else { -intrinsic }).max_val(T::zero())
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -1208,14 +1085,13 @@ impl HullWhiteBermudanTreeEngine {
         }
         let msteps = grid.len() - 1;
         if msteps == 0 {
-            return s.signed_value(bermudan_payoff(model, ois, fwd, s, 0., T::zero()));
+            return s.signed_value(bermudan_payoff(model, ois, fwd, s, 0.)(T::zero()));
         }
         let max_dt = grid
             .windows(2)
             .map(|w| w[1].time - w[0].time)
             .fold(0.0, f64::max);
-        let v_max = model.sigma * model.sigma * hw_var(model, T::from_f64(max_dt));
-        let dx = (v_max * 3.0).max_val(T::from_f64(1e-16)).sqrt();
+        let dx = (hw_var(model, T::from_f64(max_dt)) * 3.).sqrt();
         let jmax = if model.a.val() * max_dt > 1e-4 {
             ((0.184 / (model.a.val() * max_dt)).ceil() as isize).max(1)
         } else {
@@ -1224,12 +1100,7 @@ impl HullWhiteBermudanTreeEngine {
         let bound = |m: usize| (m as isize).min(jmax);
         let state = |m: usize, idx: usize| dx * T::from_f64((idx as isize - bound(m)) as f64);
         let step = |dt: T, limit| {
-            ql_math::ou_moments::trinomial_step(
-                dx,
-                (-model.a * dt).exp(),
-                model.sigma * model.sigma * hw_var(model, dt),
-                limit,
-            )
+            ql_math::ou_moments::trinomial_step(dx, (-model.a * dt).exp(), hw_var(model, dt), limit)
         };
 
         // Calibration and rollback each need only two adjacent tree levels.
@@ -1241,7 +1112,7 @@ impl HullWhiteBermudanTreeEngine {
             let limit = bound(m + 1);
             let transition = step(dt, limit);
             let sum = current.iter().enumerate().fold(T::zero(), |acc, (i, &q)| {
-                acc + q * (-state(m, i) * dt).exp()
+                acc + q * (-model.sigma * state(m, i) * dt).exp()
             });
             let shift = (sum / ois.discount_factor(grid[m + 1].time)).ln() / dt;
             alpha.push(shift);
@@ -1250,27 +1121,31 @@ impl HullWhiteBermudanTreeEngine {
             for (i, &q) in current.iter().enumerate() {
                 let x = state(m, i);
                 let (start, weights) = transition(x);
-                let disc = (-(shift + x) * dt).exp() * q;
+                let disc = (-(shift + model.sigma * x) * dt).exp() * q;
                 for (target, p) in next[start..start + 3].iter_mut().zip(weights) {
                     *target += disc * p;
                 }
             }
             std::mem::swap(&mut current, &mut next);
         }
+        let terminal = bermudan_payoff(model, ois, fwd, s, last.time);
         for (i, value) in current.iter_mut().enumerate() {
-            *value = bermudan_payoff(model, ois, fwd, s, last.time, state(msteps, i));
+            *value = terminal(state(msteps, i));
         }
         for m in (0..msteps).rev() {
             let dt = T::from_f64(grid[m + 1].time - grid[m].time);
             let transition = step(dt, bound(m + 1));
+            let exercise = grid[m]
+                .exercise
+                .then(|| bermudan_payoff(model, ois, fwd, s, grid[m].time));
             next.resize((2 * bound(m) + 1) as usize, T::zero());
             for (i, value) in next.iter_mut().enumerate() {
                 let x = state(m, i);
                 let (k, [pd, pm, pu]) = transition(x);
-                *value = (-(alpha[m] + x) * dt).exp()
+                *value = (-(alpha[m] + model.sigma * x) * dt).exp()
                     * (pd * current[k] + pm * current[k + 1] + pu * current[k + 2]);
-                if grid[m].exercise {
-                    *value = value.max_val(bermudan_payoff(model, ois, fwd, s, grid[m].time, x));
+                if let Some(payoff) = &exercise {
+                    *value = value.max_val(payoff(x));
                 }
             }
             std::mem::swap(&mut current, &mut next);
@@ -1323,7 +1198,7 @@ impl Fd1dHullWhiteBermudanEngine {
             };
             let last_t = last.time;
             if last_t == 0. {
-                let value = bermudan_payoff(model, ois, fwd, s, 0., T::zero());
+                let value = bermudan_payoff(model, ois, fwd, s, 0.)(T::zero());
                 return value
                     .all_lanes_finite()
                     .then(|| s.signed_value(value))
@@ -1331,22 +1206,18 @@ impl Fd1dHullWhiteBermudanEngine {
             }
             let nx = self.state_points.max(51) | 1;
             std::alloc::Layout::array::<T>(nx).map_err(|_| FdHwSwaptionError::NonFinite)?;
-            let xmax = (model.sigma * hw_var(model, T::from_f64(last_t)).sqrt() * 5.5)
-                .max_val(T::from_f64(1e-4));
+            let xmax = hw_var(model, T::from_f64(last_t)).sqrt() * 5.5;
             let dx = xmax * 2.0 / T::from_f64((nx - 1) as f64);
             let xgrid = (0..nx)
                 .map(|i| -xmax + dx * T::from_f64(i as f64))
                 .collect::<Vec<_>>();
             let msteps = grid.len() - 1;
             let dx2 = dx * dx;
-            let sig2 = model.sigma * model.sigma;
-            let half_sig2_dx2 = sig2 / (dx2 * 2.0);
-            let sig2_dx2 = sig2 / dx2;
+            let sig2_dx2 = T::one() / dx2;
+            let half_sig2_dx2 = sig2_dx2 * 0.5;
             let a_over_2dx = model.a / (dx * 2.0);
-            let mut values = vec![T::zero(); nx];
-            for (i, x) in xgrid.iter().enumerate() {
-                values[i] = bermudan_payoff(model, ois, fwd, s, last_t, *x);
-            }
+            let terminal = bermudan_payoff(model, ois, fwd, s, last_t);
+            let mut values: Vec<_> = xgrid.iter().copied().map(terminal).collect();
             if !values.iter().all(Real::all_lanes_finite) {
                 return Err(FdHwSwaptionError::NonFinite);
             }
@@ -1374,14 +1245,15 @@ impl Fd1dHullWhiteBermudanEngine {
                 let b_curr_sq = b_curr * b_curr;
                 let phi = -((df_next / df_curr).ln()) / dt
                     + model.sigma * model.sigma * (b_curr_sq + b_next_sq) * 0.25;
-                let bc_low = bermudan_payoff(model, ois, fwd, s, grid[m].time, xgrid[0]);
-                let bc_high = bermudan_payoff(model, ois, fwd, s, grid[m].time, xgrid[nx - 1]);
+                let payoff = bermudan_payoff(model, ois, fwd, s, grid[m].time);
+                let bc_low = payoff(xgrid[0]);
+                let bc_high = payoff(xgrid[nx - 1]);
                 new_values[0] = bc_low;
                 new_values[nx - 1] = bc_high;
                 for i in 1..nx - 1 {
                     let ell = half_sig2_dx2 + a_over_2dx * xgrid[i];
                     let upp = half_sig2_dx2 - a_over_2dx * xgrid[i];
-                    let c = -sig2_dx2 - (xgrid[i] + phi);
+                    let c = -sig2_dx2 - (model.sigma * xgrid[i] + phi);
                     let ii = i - 1;
                     let a_left = -theta * dt * ell;
                     let a_right = -theta * dt * upp;
@@ -1407,14 +1279,11 @@ impl Fd1dHullWhiteBermudanEngine {
                 new_values[1..nx - 1].copy_from_slice(&out);
                 if grid[m].exercise {
                     for i in 1..nx - 1 {
-                        new_values[i] = new_values[i].max_val(bermudan_payoff(
-                            model,
-                            ois,
-                            fwd,
-                            s,
-                            grid[m].time,
-                            xgrid[i],
-                        ));
+                        let exercise = payoff(xgrid[i]);
+                        if !exercise.all_lanes_finite() || !new_values[i].all_lanes_finite() {
+                            return Err(FdHwSwaptionError::NonFinite);
+                        }
+                        new_values[i] = new_values[i].max_val(exercise);
                     }
                 }
                 std::mem::swap(&mut values, &mut new_values);

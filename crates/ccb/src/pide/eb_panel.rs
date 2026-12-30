@@ -116,7 +116,8 @@ pub enum EbTwoNameAnchor {
     },
 }
 
-/// Invocation-local physical grid and a box-wide dominating generator rate.
+/// Invocation-local physical grid and a lower bound on the uniformization rate.
+/// Calibrations freeze a box-wide rate. A zero bound uses the local generator.
 pub(crate) struct EbPanelGeometry {
     pub spots: Vec<f64>,
     pub uniformization_rate: f64,
@@ -180,14 +181,10 @@ pub(crate) fn anchor_price(
         return Err(limit("EB anchor calendar horizon"));
     }
     let curve = &model.intensities;
-    let len = curve.end_times.len();
-    if !nonnegative(time) || risk.parameters.len() > 32 || len == 0
-        || curve.end_times.iter().any(|t| !positive(*t))
-        || curve.end_times.windows(2).any(|w| w[0] >= w[1])
-        || [&curve.issuer_only, &curve.underlying_only, &curve.common].iter().any(|v| v.len() != len || v.iter().any(|x| !nonnegative(*x)))
-        || risk.parameters.iter().enumerate().any(|(i,p)| risk.parameters[..i].contains(p))
-        || risk.parameters.iter().any(|p| matches!(p, EbTwoNameRiskParameter::IssuerIntensityPillar(k) | EbTwoNameRiskParameter::UnderlyingIntensityPillar(k) | EbTwoNameRiskParameter::CommonIntensityPillar(k) if *k >= len))
-    { return Err(invalid("invalid EB anchor horizon, curves, or tangent lanes")); }
+    if !nonnegative(time) {
+        return Err(invalid("invalid EB anchor horizon"));
+    }
+    curve.validate_directions(risk.parameters)?;
     if let EbTwoNameAnchor::CreditZeroCoupon { recovery, .. } = anchor
         && (!recovery.is_finite() || !(0.0..=1.0).contains(&recovery))
     {
@@ -203,10 +200,6 @@ pub(crate) fn anchor_price(
             "EB anchors require the explicit marked credit law and flat single-currency market",
         ));
     }
-    let seed = |val, p| JumpJet {
-        val,
-        d: std::array::from_fn(|j| f64::from(risk.parameters.get(j) == Some(&p))),
-    };
     if matches!(
         anchor,
         EbTwoNameAnchor::EquityCall { .. } | EbTwoNameAnchor::EquityForward { .. }
@@ -220,55 +213,79 @@ pub(crate) fn anchor_price(
     times.dedup();
     let mut value = jc(1.0);
     for w in times.windows(2).rev() {
-        let k = curve
-            .end_times
-            .partition_point(|t| *t < (w[0] + w[1]) * 0.5)
-            .min(len - 1);
-        let i = seed(
-            curve.issuer_only[k],
-            EbTwoNameRiskParameter::IssuerIntensityPillar(k),
-        );
-        let e = seed(
-            curve.underlying_only[k],
-            EbTwoNameRiskParameter::UnderlyingIntensityPillar(k),
-        );
-        let c = seed(
-            curve.common[k],
-            EbTwoNameRiskParameter::CommonIntensityPillar(k),
-        );
-        let h = match anchor {
-            EbTwoNameAnchor::JointSurvival { .. } => i + e + c,
+        let [mut i, mut e, c] = curve.at_end(w[1], risk.parameters);
+        match anchor {
+            EbTwoNameAnchor::JointSurvival { .. } => {}
             EbTwoNameAnchor::Survival { name, .. }
             | EbTwoNameAnchor::CreditZeroCoupon { name, .. } => {
                 if name == EbCreditName::Issuer {
-                    i + c
+                    e = jc(0.0)
                 } else {
-                    e + c
+                    i = jc(0.0)
                 }
             }
             _ => unreachable!(),
-        };
-        let dt = w[1] - w[0];
-        if let EbTwoNameAnchor::CreditZeroCoupon { recovery, .. } = anchor {
-            let rate = seed(
-                market.instantaneous_rate(w[0], w[1]),
-                EbTwoNameRiskParameter::ParallelRate,
-            );
-            let a = rate + h;
-            value = value * (-a * dt).exp() + h * recovery * annuity(a, dt);
-        } else {
-            value *= (-h * dt).exp();
         }
+        let (rate, recovery) = if let EbTwoNameAnchor::CreditZeroCoupon { recovery, .. } = anchor {
+            (
+                super::eb_two_name::eb_seed(
+                    market.instantaneous_rate(w[0], w[1]),
+                    EbTwoNameRiskParameter::ParallelRate,
+                    risk.parameters,
+                ),
+                recovery,
+            )
+        } else {
+            (jc(0.0), 0.0)
+        };
+        value = credit_step(value, [i, e, c], rate, recovery, w[1] - w[0]);
     }
+    super::eb_two_name::checked_eb_value(value)?;
     Ok(empty_report(value, value, risk.parameters))
 }
-pub(super) fn annuity(rate: JumpJet, dt: f64) -> JumpJet {
-    if (rate.val * dt).abs() < 1e-6 {
-        let x = rate * dt;
-        jc(dt) * (jc(1.0) - x * 0.5 + x * x / 6.0 - x * x * x / 24.0 + x * x * x * x / 120.0)
+pub(super) use crate::afv::recovery_annuity as annuity;
+
+/// One exact credit interval. Marginal claims zero out the unrelated mark.
+pub(super) fn credit_step(
+    value: JumpJet,
+    hazards: [JumpJet; 3],
+    rate: JumpJet,
+    recovery: f64,
+    dt: f64,
+) -> JumpJet {
+    let [i, e, c] = hazards;
+    // Change time units before adding hazards that can overflow, or make
+    // the annual recovery-annuity derivative smaller than a subnormal.
+    let largest = i.val.max(e.val).max(c.val).max(rate.val.abs());
+    let unit = if largest > f64::MAX.sqrt() / 4.0 {
+        largest
     } else {
-        (jc(1.0) - (-rate * dt).exp()) / rate
-    }
+        1.0
+    };
+    let h = i / unit + e / unit + c / unit;
+    let rate = rate / unit;
+    let dt = dt * unit;
+    let a = rate + h;
+    let survival = if a.val * dt > 746.0 {
+        jc(0.0)
+    } else {
+        (-a * dt).exp()
+    };
+    let recovered = if recovery == 0.0 {
+        jc(0.0)
+    } else if unit > 1.0 && a.val * dt > 1.0 {
+        // Divide the smaller component directly, retaining both a tiny
+        // recovery probability and a tiny effect of discounting near par.
+        let share = if rate.val.abs() > h.val {
+            h / a
+        } else {
+            jc(1.0) - rate / a
+        };
+        share * (jc(1.0) - survival) * recovery
+    } else {
+        h * recovery * annuity(a, dt)
+    };
+    value * survival + recovered
 }
 
 fn equity_anchor(
@@ -279,16 +296,12 @@ fn equity_anchor(
     risk: &EbTwoNameTangentRequest<'_>,
     geometry: Option<&EbPanelGeometry>,
 ) -> Result<EbTwoNameDeliveryReport, CbPricingError> {
-    use crate::contract::*;
     let (time, strike) = match anchor {
         EbTwoNameAnchor::EquityCall { time, strike } => (time, strike),
         EbTwoNameAnchor::EquityForward { time } => (time, 0.0),
         _ => unreachable!(),
     };
     if !nonnegative(strike)
-        || n.spot_nodes < 3
-        || !positive(n.log_half_width)
-        || n.time_steps_per_year == 0
         || !nonnegative(model.issuer_only_stock_loss)
         || model.issuer_only_stock_loss > 1.0
         || m.credit_curve.is_some()
@@ -297,11 +310,7 @@ fn equity_anchor(
     {
         return Err(invalid("invalid equity anchor inputs"));
     }
-    n.spot_nodes
-        .checked_add(1)
-        .and_then(|size| size.checked_mul(4 * 33 * 48))
-        .filter(|size| *size <= n.max_working_cells)
-        .ok_or_else(|| limit("EB anchor grid budget"))?;
+    n.validate_grid()?;
     let vol = m
         .equity_surface
         .ok_or_else(|| invalid("delivery volatility missing"))?
@@ -309,56 +318,31 @@ fn equity_anchor(
     if !nonnegative(vol) {
         return Err(invalid("invalid anchor volatility"));
     }
-    let end = m
-        .valuation_date
-        .add_days((time * 365.0).ceil().max(1.0) as i32);
-    let spec = ConvertibleBondSpec {
-        schema_version: CbSchemaVersion::default(),
-        id: InstrumentId::new("eb-anchor")?,
-        venue: m.venue,
-        currency: m.currency.clone(),
-        instrument_class: InstrumentClass::PublicOffering,
-        credit_support: CreditSupport::default(),
-        transfer_restrictions: Default::default(),
-        conversion_settlement: ConversionSettlementTerms::default(),
-        face_per_unit: 100.0,
-        issue_date: m.valuation_date.add_days(-1),
-        accrual_start_date: None,
-        listing_date: m.valuation_date,
-        maturity_date: end,
-        coupons: vec![],
-        conversion: ConversionTerms {
-            exchangeable_dividend_rule: Default::default(),
-            window_start: end,
-            window_end: end,
-            initial_ratio: 1.0,
-            initial_price: 100.0,
-            minimum_units: 1.0,
-            fractional_cash_in_lieu: true,
-            settlement_lag_days: 0,
-            accrued_interest: false,
-            mandatory_conversion_date: None,
-            suspension_windows: vec![],
-        },
-        issuer_calls: vec![],
-        holder_puts: vec![],
-        resets: vec![],
-        make_whole: None,
-        corporate_actions: vec![],
-        default_terms: DefaultTerms::default(),
-        maturity_redemption_pct: 100.0,
-        final_coupon_included_in_redemption: false,
+    let cfg = JumpAfvPideConfig {
+        jump_nodes: n.jump_nodes,
+        jump_tail_tolerance: n.jump_tail_tolerance,
+        max_jump_work: n.max_transport_work,
+        ..Default::default()
     };
-    let calendar = crate::ChinaExchangeCalendar::from_version(crate::CalendarVersion {
-        id: "eb-anchor".into(),
-        venue: m.venue,
-        valid_from: m.valuation_date.add_days(-10),
-        valid_to: end.add_days(10),
-        release_date: m.valuation_date,
-        revision: 1,
-        source: "model".into(),
-    })?;
-    let c = crate::resolve_contract(spec.validate()?, &calendar, m.valuation_date, None)?;
+    let law = model.jump_law(&cfg, m, risk.parameters, geometry)?;
+    if time == 0.0 {
+        let intrinsic = (m.spot - strike).max(0.0);
+        let mut report = empty_report(jc(intrinsic), jc(0.0), risk.parameters);
+        if let Some(s) = report
+            .sensitivities
+            .iter_mut()
+            .find(|s| s.parameter == EbTwoNameRiskParameter::Spot)
+        {
+            if m.spot == strike {
+                s.price = None;
+                s.cash_component = None;
+                s.status = DeliveryDerivativeStatus::InterpolationKnot;
+            } else {
+                s.price = Some(f64::from(m.spot > strike));
+            }
+        }
+        return Ok(report);
+    }
     let policy = EbTwoNameDeliveryPolicy {
         issuer_default: EbPendingIssuerDefault::SegregatedShares {
             fixed_cash_recovery: 0.0,
@@ -366,68 +350,17 @@ fn equity_anchor(
         dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
         adjust_elected_shares_for_corporate_actions: true,
     };
-    let cfg = JumpAfvPideConfig {
-        jump_nodes: n.jump_nodes,
-        jump_tail_tolerance: n.jump_tail_tolerance,
-        max_jump_work: n.max_transport_work,
-        ..Default::default()
-    };
-    let jump = model.nondefault_jumps.unwrap_or(CcbJumpModel::Merton {
-        lambda: 0.0,
-        mu_j: 0.0,
-        sigma_j: 0.0,
-    });
-    let mut law = JumpLaw::new(jump, &cfg)?;
-    law.geometry = geometry.map(|g| g.jumps.clone());
-    let dirs: Vec<_> = risk
-        .parameters
-        .iter()
-        .enumerate()
-        .filter_map(|(i, p)| {
-            Some((
-                i,
-                match p {
-                    EbTwoNameRiskParameter::JumpIntensity => JumpRiskParameter::JumpIntensity,
-                    EbTwoNameRiskParameter::MertonMean => JumpRiskParameter::MertonMean,
-                    EbTwoNameRiskParameter::MertonStdDev => JumpRiskParameter::MertonStdDev,
-                    EbTwoNameRiskParameter::KouUpProbability => JumpRiskParameter::KouUpProbability,
-                    EbTwoNameRiskParameter::KouUpDecay => JumpRiskParameter::KouUpDecay,
-                    EbTwoNameRiskParameter::KouDownDecay => JumpRiskParameter::KouDownDecay,
-                    _ => return None,
-                },
-            ))
-        })
-        .collect();
-    law.prepare_tangents(
-        jump,
-        &cfg,
-        m,
-        &dirs.iter().map(|(_, p)| *p).collect::<Vec<_>>(),
-    )?;
-    for (x, p) in &mut law.tangent_bins {
-        for v in [x, p] {
-            let d = v.d;
-            v.d = [0.0; 32];
-            for (j, (lane, _)) in dirs.iter().enumerate() {
-                v.d[*lane] = d[j];
-            }
-        }
-    }
-    let root = JumpJet {
-        val: m.spot.max(1e-10),
-        d: std::array::from_fn(|j| {
-            f64::from(
-                m.spot > 1e-10 && risk.parameters.get(j) == Some(&EbTwoNameRiskParameter::Spot),
-            )
-        }),
-    };
+    let root = super::eb_two_name::eb_seed(m.spot, EbTwoNameRiskParameter::Spot, risk.parameters);
+    // The width depends only on moneyness, including sub-unit cash strikes.
     let a = n.log_half_width;
-    let b = ((4.0 * strike.max(1.0)).ln() - root.ln()).val;
-    let shift = a.max(b).max(4.0_f64.ln());
-    let width = jc(shift)
-        + (jc((a - shift).exp() + (4.0_f64.ln() - shift).exp())
-            + (jc((4.0 * strike.max(1.0)).ln() - shift) - root.ln()).exp())
-        .ln();
+    let b = 4.0_f64.ln();
+    let d = if strike > 0.0 {
+        jc(strike.ln() + b) - root.ln()
+    } else {
+        jc(f64::NEG_INFINITY)
+    };
+    let shift = a.max(b).max(d.val);
+    let width = jc(shift) + (jc((a - shift).exp() + (b - shift).exp()) + (d - shift).exp()).ln();
     let coordinates = geometry.map_or_else(
         || {
             std::iter::once(jc(0.0))
@@ -438,8 +371,13 @@ fn equity_anchor(
         },
         |g| g.spots.iter().map(|s| jc(*s)).collect(),
     );
+    if coordinates.iter().any(|x| !x.val.is_finite())
+        || coordinates.windows(2).any(|w| w[1].val <= w[0].val)
+    {
+        return Err(invalid("EB stock grid overflow"));
+    }
     let context = EbContext {
-        contract: &c,
+        contract: None,
         market: m,
         model,
         policy: &policy,
@@ -473,14 +411,9 @@ fn equity_anchor(
         cohorts: Default::default(),
     };
     context.reserve(1, 0)?;
-    let mut times = vec![0.0, time];
+    let mut times = n.clock(0.0, time)?;
     times.extend(m.curve_knot_times(time));
     context.append_times(m.valuation_date, time, &mut times);
-    let steps = (time * n.time_steps_per_year as f64).ceil().max(1.0) as usize;
-    if steps > n.max_transport_work {
-        return Err(limit("equity anchor clock"));
-    }
-    times.extend((1..steps).map(|j| time * j as f64 / steps as f64));
     let dividends: Vec<_> = m
         .dividends
         .iter()
@@ -500,13 +433,18 @@ fn equity_anchor(
                     jc(0.0)
                 };
                 let diff = s - strike;
-                if diff.val.abs() <= 1e-12 && diff.d.iter().any(|d| *d != 0.0) {
+                let mut intrinsic = diff.max_val(jc(0.0));
+                // At positive time the grid regards adjacent binary64 strikes
+                // as one knot. Only the shadow slope changes, never the payoff.
+                if s.val.to_bits().abs_diff(strike.to_bits()) <= 1
+                    && diff.d.iter().any(|d| *d != 0.0)
+                {
                     context.mark(diff);
                     if context.left.get() {
-                        return diff;
+                        intrinsic.d = if diff.val < 0.0 { diff.d } else { [0.0; 32] };
                     }
                 }
-                diff.max_val(jc(0.0))
+                intrinsic
             })
             .collect();
         for w in times.windows(2).rev() {
@@ -538,9 +476,7 @@ fn equity_anchor(
         context.affine.borrow_mut().clear();
         let other = run()?;
         for (j, s) in report.sensitivities.iter_mut().enumerate() {
-            if (value.d[j] - other.d[j]).abs()
-                > 1e-10 * (1.0 + value.val.abs() + value.d[j].abs().max(other.d[j].abs()))
-            {
+            if context.slope_changed(&value, &other, j, m.spot) {
                 s.price = None;
                 s.cash_component = None;
                 s.status = DeliveryDerivativeStatus::InterpolationKnot;

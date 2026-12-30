@@ -18,7 +18,7 @@ use nalgebra::{DMatrix, DVector};
 use ql_ad::{Real, TapeScope};
 use ql_math::PhiloxRng;
 
-fn sigma_t_mul(sigma0: &[Vec<f64>], v: &[f64]) -> Vec<f64> {
+pub(super) fn sigma_t_mul(sigma0: &[Vec<f64>], v: &[f64]) -> Vec<f64> {
     let d = v.len();
     (0..d)
         .map(|j| (j..d).map(|i| sigma0[i][j] * v[i]).sum())
@@ -113,17 +113,62 @@ pub struct DbdpSlicePolicy {
     pub newton_iters: usize,
 }
 
+fn validate_sigma(sigma0: &[Vec<f64>], d: usize) -> Result<(), NonlinearFbsdeError> {
+    if sigma0.len() != d {
+        return Err(fbsde_dim_err(d, sigma0.len(), "DbdpSolution.sigma0"));
+    }
+    if let Some(row) = sigma0.iter().find(|r| r.len() != d) {
+        return Err(fbsde_dim_err(d, row.len(), "DbdpSolution.sigma0 row"));
+    }
+    if sigma0.iter().flatten().any(|v| !v.is_finite()) {
+        return Err(NonlinearFbsdeError::NonFinite("DbdpSolution.sigma0"));
+    }
+    Ok(())
+}
+
 impl DbdpSlicePolicy {
+    fn validate_parameters(&self, d: usize) -> Result<(), NonlinearFbsdeError> {
+        if self.basis.dim != d {
+            return Err(fbsde_dim_err(
+                d,
+                self.basis.dim,
+                "DbdpSlicePolicy.basis.dim",
+            ));
+        }
+        if self.theta.len() != self.basis.len() {
+            return Err(fbsde_dim_err(
+                self.basis.len(),
+                self.theta.len(),
+                "DbdpSlicePolicy.theta",
+            ));
+        }
+        if self.theta.iter().any(|v| !v.is_finite()) {
+            return Err(NonlinearFbsdeError::NonFinite("DbdpSlicePolicy.theta"));
+        }
+        Ok(())
+    }
+
     pub fn eval_u_and_z(
         &self,
         coords: &[f64],
         sigma0: &[Vec<f64>],
     ) -> Result<(f64, Vec<f64>), NonlinearFbsdeError> {
-        if let Some(tt) = &self.tensor_train {
-            let rep = tt.eval_value_delta_gamma(coords)?;
-            return Ok((rep.value, sigma_t_mul(sigma0, &rep.delta)));
+        let d = coords.len();
+        self.validate_parameters(d)?;
+        validate_sigma(sigma0, d)?;
+        if coords.iter().any(|v| !v.is_finite()) {
+            return Err(NonlinearFbsdeError::NonFinite("slice coordinates"));
         }
-        Ok(eval_parametric_slice_u_and_z(self, coords, sigma0))
+        let (u, z) = if let Some(tt) = &self.tensor_train {
+            let rep = tt.eval_value_delta_gamma(coords)?;
+            (rep.value, sigma_t_mul(sigma0, &rep.delta))
+        } else {
+            eval_parametric_slice_u_and_z(self, coords, sigma0)
+        };
+        if !u.is_finite() || z.iter().any(|v| !v.is_finite()) {
+            return Err(NonlinearFbsdeError::NonFinite("slice evaluation"));
+        }
+        Ok((u, z))
     }
 
     pub(crate) fn eval_u_z_hess_brownian(
@@ -200,12 +245,16 @@ impl DbdpSolution {
         if !self.y0.is_finite() || !self.continuation_y0.is_finite() {
             return Err(NonlinearFbsdeError::NonFinite("DbdpSolution.y0"));
         }
+        if !self.max_stationarity_residual.is_finite() || self.max_stationarity_residual < 0. {
+            return Err(fbsde_invalid("invalid DbdpSolution stationarity residual"));
+        }
         if self.z0.len() != d {
             return Err(fbsde_dim_err(d, self.z0.len(), "DbdpSolution.z0"));
         }
         if self.z0.iter().any(|v| !v.is_finite()) {
             return Err(NonlinearFbsdeError::NonFinite("DbdpSolution.z0"));
         }
+        let dt = super::validate_time_grid(problem.maturity, n_steps, d)?;
         if self.times.len() != n_steps + 1 {
             return Err(fbsde_dim_err(
                 n_steps + 1,
@@ -215,6 +264,18 @@ impl DbdpSolution {
         }
         if self.times.iter().any(|v| !v.is_finite()) {
             return Err(NonlinearFbsdeError::NonFinite("DbdpSolution.times"));
+        }
+        if self.times.iter().enumerate().any(|(i, &t)| {
+            let target = if i == n_steps {
+                problem.maturity
+            } else {
+                i as f64 * dt
+            };
+            (t - target).abs() > 4.0 * f64::EPSILON * target
+        }) {
+            return Err(fbsde_invalid(
+                "DbdpSolution.times must match the problem grid",
+            ));
         }
         if self.anchor.len() != d {
             return Err(fbsde_dim_err(d, self.anchor.len(), "DbdpSolution.anchor"));
@@ -228,14 +289,14 @@ impl DbdpSolution {
                 "DbdpSolution.anchor must be finite (and > 0 for GBM)",
             ));
         }
-        if self.sigma0.len() != d {
-            return Err(fbsde_dim_err(d, self.sigma0.len(), "DbdpSolution.sigma0"));
-        }
-        if let Some(row) = self.sigma0.iter().find(|r| r.len() != d) {
-            return Err(fbsde_dim_err(d, row.len(), "DbdpSolution.sigma0 row"));
-        }
-        if self.sigma0.iter().flatten().any(|v| !v.is_finite()) {
-            return Err(NonlinearFbsdeError::NonFinite("DbdpSolution.sigma0"));
+        validate_sigma(&self.sigma0, d)?;
+        if self
+            .sigma0
+            .iter()
+            .enumerate()
+            .any(|(i, row)| row[i] <= 0. || row[i + 1..].iter().any(|&v| v != 0.))
+        {
+            return Err(fbsde_invalid("invalid DbdpSolution diffusion factor"));
         }
         if self.inv_sigma0_ones.len() != d {
             return Err(fbsde_dim_err(
@@ -258,54 +319,15 @@ impl DbdpSolution {
             ));
         }
         for sl in &self.slices {
-            if sl.basis.dim != d {
-                return Err(fbsde_dim_err(d, sl.basis.dim, "DbdpSlicePolicy.basis.dim"));
-            }
-            if sl.theta.len() != sl.basis.len() {
-                return Err(fbsde_dim_err(
-                    sl.basis.len(),
-                    sl.theta.len(),
-                    "DbdpSlicePolicy.theta",
+            sl.validate_parameters(d)?;
+            if !sl.stationarity_residual.is_finite() || sl.stationarity_residual < 0. {
+                return Err(fbsde_invalid(
+                    "invalid DbdpSlicePolicy stationarity residual",
                 ));
             }
-            if sl.theta.iter().any(|v| !v.is_finite()) {
-                return Err(NonlinearFbsdeError::NonFinite("DbdpSlicePolicy.theta"));
-            }
             if let Some(tt) = &sl.tensor_train {
-                let n = tt
-                    .degree
-                    .checked_add(1)
-                    .ok_or_else(|| fbsde_invalid("tensor-train degree overflow"))?;
-                if tt.lower.len() != d
-                    || tt.upper.len() != d
-                    || tt.cores.len() != d
-                    || tt.ranks.len() != d + 1
-                    || tt.ranks[0] != 1
-                    || tt.ranks[d] != 1
-                    || tt.ranks.contains(&0)
-                {
-                    return Err(fbsde_invalid("DbdpSlicePolicy.tensor_train shape mismatch"));
-                }
-                for ax in 0..d {
-                    let exp_core = tt.ranks[ax]
-                        .checked_mul(n)
-                        .and_then(|v| v.checked_mul(tt.ranks[ax + 1]))
-                        .ok_or_else(|| fbsde_invalid("tensor-train core size overflow"))?;
-                    let mid = 0.5 * tt.lower[ax] + 0.5 * tt.upper[ax];
-                    let half = 0.5 * tt.upper[ax] - 0.5 * tt.lower[ax];
-                    if !tt.lower[ax].is_finite()
-                        || !tt.upper[ax].is_finite()
-                        || tt.lower[ax] >= tt.upper[ax]
-                        || !mid.is_finite()
-                        || !half.is_finite()
-                        || half <= 0.0
-                        || !(1.0 / half).is_finite()
-                        || tt.cores[ax].len() != exp_core
-                        || tt.cores[ax].iter().any(|c| !c.is_finite())
-                    {
-                        return Err(fbsde_invalid("DbdpSlicePolicy.tensor_train invalid core"));
-                    }
-                }
+                tt.validate_structure_and_inputs(&self.anchor)
+                    .map_err(|_| fbsde_invalid("DbdpSlicePolicy.tensor_train invalid"))?;
             }
         }
         Ok(())
@@ -316,7 +338,18 @@ impl DbdpSolution {
         step: usize,
         coords: &[f64],
     ) -> Result<(f64, Vec<f64>), NonlinearFbsdeError> {
+        if coords.len() != self.dim {
+            return Err(fbsde_dim_err(self.dim, coords.len(), "slice coordinates"));
+        }
         if step == 0 {
+            if self.z0.len() != self.dim {
+                return Err(fbsde_dim_err(self.dim, self.z0.len(), "DbdpSolution.z0"));
+            }
+            if !self.continuation_y0.is_finite()
+                || coords.iter().chain(&self.z0).any(|v| !v.is_finite())
+            {
+                return Err(NonlinearFbsdeError::NonFinite("initial slice evaluation"));
+            }
             Ok((self.continuation_y0, self.z0.clone()))
         } else if step <= self.slices.len() {
             self.slices[step - 1].eval_u_and_z(coords, &self.sigma0)
@@ -895,7 +928,7 @@ fn solve_scalar_implicit_euler_f64(
             return Ok((u, fv, res.abs()));
         }
         let denom = 1.0 - df_dy * dt;
-        if !denom.is_finite() || denom.abs() <= 1e-12 {
+        if !denom.is_finite() || denom <= 1e-12 {
             return Err(NonlinearFbsdeError::ConvergenceFailure(
                 "implicit Euler".into(),
             ));
@@ -1327,7 +1360,7 @@ fn try_solve_dbdp_ift_inner<T: Real>(
             for i in 0..d {
                 let diff = (0..=i).fold(T::zero(), |a, j| a + sigma0_t[i][j] * dw_t[k][p][j]);
                 coords_t[k + 1][p][i] = coords_t[k][p][i] + drift_dt[i] + diff;
-                states_t[k + 1][p][i] = spec.spots[i] * coords_t[k + 1][p][i].exp();
+                states_t[k + 1][p][i] = super::gbm_level(spec.spots[i], coords_t[k + 1][p][i]);
             }
         }
     }
@@ -1344,7 +1377,7 @@ fn try_solve_dbdp_ift_inner<T: Real>(
         inv_w: &inv_w_t,
         dt: dt_t,
         d,
-        passes: if T::needs_second_order() { 3 } else { 1 },
+        passes: T::derivative_order().max(if T::needs_second_order() { 3 } else { 1 }),
         ridge: spec.ridge_lambda,
     };
     let (mut z_p_t, mut df_dz_t) = (vec![T::zero(); d], vec![T::zero(); d]);

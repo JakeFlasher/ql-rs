@@ -810,6 +810,13 @@ fn dated_cms_linear_tsr_and_hagan_roll_back_tape_on_err() {
     let coupon =
         DatedCmsCoupon::<TapeVar>::new(&idx, terms(1.0, end(), false, CmsPayoff::Plain)).unwrap();
     let before = TapeScope::with_active(|t| t.len());
+    let legacy = LinearTsrCmsPricer {
+        mean_reversion: mr_tv,
+    };
+    let failed =
+        legacy.cms_swaplet_rate(&c, 1., 1.5, &[1., 2., 3.], |_| TapeVar::from_f64(f64::NAN));
+    assert!(failed.val().is_nan());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
     let tsr_cfg = CmsLinearTsr {
         vol_reference: asof,
         vol_clock: &Dc::Act360,
@@ -855,5 +862,457 @@ fn dated_cms_linear_tsr_and_hagan_roll_back_tape_on_err() {
             .is_err()
     );
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let swap = idx
+        .underlying_swap(coupon.fixing_date(), idx.tenor())
+        .unwrap();
+    let invalid = TapeScope::with_active(|t| t.input(-2.));
+    for shape in [HaganYieldCurve::Standard, HaganYieldCurve::ExactYield] {
+        let map = HaganRateMapping::resolve(&swap, end(), &m, shape).unwrap();
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(map.value_derivatives(invalid).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    }
     drop(guard.stop());
+}
+
+#[test]
+fn short_and_long_narrow_smiles_retain_the_integrated_variance_and_its_risk() {
+    type J = ql_ad::Dual2<1>;
+    let (index, idx) = index(true, vec![]);
+    let history = IndexFixings::empty(&idx);
+    let clock = Dc::Act365Fixed;
+    let c = DatedCmsCoupon::new(&index, terms(1., end(), false, CmsPayoff::<J>::Plain)).unwrap();
+    let fixing = c.fixing_date();
+    let swap = index.underlying_swap(fixing, index.tenor()).unwrap();
+    let yf = |a, b| clock.year_fraction(a, b, None, None);
+    let linear = swap
+        .fixed_unit_leg()
+        .map(|p| p.amount * yf(end(), p.payment_date))
+        .sum::<f64>()
+        / yf(fixing, swap.fixed_unit_leg().last().unwrap().payment_date);
+    // Seven regular annual payments have G'(0)/G(0) = (7 + 1)/2 - delta.
+    let first = swap.fixed_leg()[0];
+    let hagan = 4. - yf(first.accrual_start, end()) / yf(first.accrual_start, first.accrual_end);
+    for days in [5, 12 * 365] {
+        let as_of = fixing.add_days(-days);
+        let curve = FlatForwardCurve::new(as_of, J::zero());
+        let m = DatedSwapIndexMarket {
+            index: &index,
+            ibor: IndexMarket {
+                as_of,
+                history: &history,
+                forward: &curve,
+                policy: Default::default(),
+                curve_clock: &clock,
+            },
+            discount: &curve,
+            discount_clock: &clock,
+            today: TodayFixing::Forecast,
+        };
+        let positive = FlatForwardCurve::new(as_of, J::from_value(0.04));
+        let black_market = DatedSwapIndexMarket {
+            ibor: IndexMarket {
+                forward: &positive,
+                ..m.ibor
+            },
+            discount: &positive,
+            ..m
+        };
+        let hagan_cfg = CmsHagan {
+            vol_reference: as_of,
+            vol_clock: &clock,
+            yield_curve: HaganYieldCurve::Standard,
+            replication: HaganReplication::Normalized {
+                range: HaganRange::StdDevs {
+                    count: 4.,
+                    hard_upper: 0.3,
+                },
+                order: 64,
+            },
+        };
+        let k = J::from_value(0.025);
+        for sigma in [0., 1e-5] {
+            let price = |payoff| {
+                let coupon = DatedCmsCoupon::new(&index, terms(1., end(), false, payoff)).unwrap();
+                coupon
+                    .cash_hagan(&black_market, hagan_cfg, |_| {
+                        Ok(SwaptionVolQuote {
+                            volatility: J::variable(sigma, 0),
+                            model: OptionletModel::ShiftedLognormal { shift: J::zero() },
+                        })
+                    })
+                    .unwrap()
+                    .rate
+            };
+            let plain = price(CmsPayoff::Plain);
+            let cap = price(CmsPayoff::Naked(DatedCapFloorStrike::Cap(k)));
+            let floor = price(CmsPayoff::Naked(DatedCapFloorStrike::Floor(k)));
+            let parity = plain - k - cap + floor;
+            near(parity.val, 0., 1e-14);
+            near(parity.d1[0], 0., 1e-14);
+            near(parity.d2[0][0], 0., 1e-14);
+        }
+        let cfg = CmsLinearTsr {
+            vol_reference: as_of,
+            vol_clock: &clock,
+            mean_reversion: J::zero(),
+            smile_forward: None,
+            bounds: CmsRateBounds {
+                lower: -0.1,
+                upper: 0.3,
+                outside: CmsWingPolicy::Reject,
+            },
+            quadrature_order: 64,
+        };
+        let flat = |_| {
+            Ok(SwaptionVolQuote {
+                volatility: J::from_value(1e-4),
+                model: OptionletModel::Normal,
+            })
+        };
+        let k = J::variable(0., 0);
+        let sd = 1e-4 * yf(as_of, fixing).sqrt();
+        for (strike, sign) in [
+            (DatedCapFloorStrike::Cap(k), 1.),
+            (DatedCapFloorStrike::Floor(k), -1.),
+        ] {
+            let mut t = terms(1., end(), false, CmsPayoff::Naked(strike));
+            t.spread = J::zero();
+            let option = DatedCmsCoupon::new(&index, t)
+                .unwrap()
+                .cash(&m, cfg, flat)
+                .unwrap()
+                .rate;
+            near(
+                option.d1[0],
+                -0.5 * sign - linear * sd * 0_f64.norm_pdf(),
+                2e-13,
+            );
+            near(option.d2[0][0] * sd, 0_f64.norm_pdf(), 2e-13);
+        }
+        // The extra second moment from a distinct smile forward is the
+        // square of its distance from the contractual swap fixing.
+        for basis in [0., 0.005] {
+            let alt = CmsLinearTsr {
+                smile_forward: Some(J::variable(basis, 0)),
+                ..cfg
+            };
+            let v = c.cash(&m, alt, flat).unwrap().adjusted_fixing.unwrap();
+            near(v.d1[0], linear * 2. * basis, 2e-12);
+            near(v.d2[0][0], linear * 2., 2e-12);
+        }
+        for sigma in [1e-7, 1e-20, 0.] {
+            let vol = J::variable(sigma, 0);
+            let get = |_| {
+                Ok(SwaptionVolQuote {
+                    volatility: vol,
+                    model: OptionletModel::Normal,
+                })
+            };
+            let check = |v: J, slope: f64| {
+                let scale = slope * yf(as_of, fixing);
+                // The price is exactly linear in variance for linear TSR.
+                // For Hagan the next term is of order variance squared.
+                if sigma > 0. {
+                    near(v.val / (scale * sigma * sigma), 1., 2e-11);
+                    near(v.d1[0] / (2. * scale * sigma), 1., 2e-11);
+                } else {
+                    assert_eq!((v.val, v.d1[0]), (0., 0.));
+                }
+                near(v.d2[0][0] / (2. * scale), 1., 2e-11);
+            };
+            check(
+                c.cash(&m, cfg, get).unwrap().adjusted_fixing.unwrap(),
+                linear,
+            );
+            let delta = 0.005;
+            let alt = CmsLinearTsr {
+                smile_forward: Some(J::from_value(delta)),
+                ..cfg
+            };
+            let v = c.cash(&m, alt, get).unwrap().adjusted_fixing.unwrap();
+            let expected = (vol * vol * yf(as_of, fixing) + delta * delta) * linear;
+            near(v.val / expected.val, 1., 2e-13);
+            near(v.d2[0][0] / expected.d2[0][0], 1., 2e-13);
+            if sigma > 0. {
+                near(v.d1[0] / expected.d1[0], 1., 2e-13);
+            }
+            let range = HaganRange::Rates {
+                lower: -0.1,
+                upper: 0.3,
+            };
+            let moving = HaganRange::StdDevs {
+                count: 4.,
+                hard_upper: 0.3,
+            };
+            // For a four-sigma cutoff, integrate Bachelier time value
+            // directly, or use E[Z clamp(Z,-4,4)] for normalized G.
+            let tail = (-4_f64).norm_cdf();
+            for (replication, fraction) in [
+                (HaganReplication::Numerical { range, order: 64 }, 1.),
+                (HaganReplication::Normalized { range, order: 64 }, 1.),
+                (
+                    HaganReplication::Numerical {
+                        range: moving,
+                        order: 64,
+                    },
+                    1. - 2. * (17. * tail - 4. * 4_f64.norm_pdf()),
+                ),
+                (
+                    HaganReplication::Normalized {
+                        range: moving,
+                        order: 64,
+                    },
+                    1. - 2. * tail,
+                ),
+            ] {
+                let cfg = CmsHagan {
+                    vol_reference: as_of,
+                    vol_clock: &clock,
+                    yield_curve: HaganYieldCurve::Standard,
+                    replication,
+                };
+                check(
+                    c.cash_hagan(&m, cfg, get).unwrap().adjusted_fixing.unwrap(),
+                    hagan * fraction,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn linear_cms_preserves_late_reversion_and_applies_parity_only_inside_the_bounds() {
+    type J = ql_ad::Dual2<1>;
+    let (idx, i) = index(true, vec![]);
+    let history = IndexFixings::empty(&i);
+    let dc = Dc::Act365Fixed;
+    let c = J::from_value;
+    let e = eval();
+    let mut t = terms(1., end(), false, CmsPayoff::Plain);
+    t.spread = J::zero();
+    t.notional = 1e18;
+    let fixing = DatedCmsCoupon::new(&idx, t.clone()).unwrap().fixing_date();
+    let market = |fwd| FlatForwardCurve::new(e, c(fwd));
+    let swap = idx.underlying_swap(fixing, idx.tenor()).unwrap();
+    let yf = |day| dc.year_fraction(fixing, day, None, None);
+    let variance = 1e-4 * dc.year_fraction(e, fixing, None, None);
+    for (forward, k) in [(0., 170.), (0.03, 0.)] {
+        let f = market(forward);
+        let disc = market(0.);
+        let m = DatedSwapIndexMarket {
+            index: &idx,
+            ibor: IndexMarket {
+                as_of: e,
+                history: &history,
+                forward: &f,
+                policy: Default::default(),
+                curve_clock: &dc,
+            },
+            discount: &disc,
+            discount_clock: &dc,
+            today: TodayFixing::Forecast,
+        };
+        let mr = J::variable(k, 0);
+        let cfg = CmsLinearTsr {
+            vol_reference: e,
+            vol_clock: &dc,
+            mean_reversion: mr,
+            smile_forward: None,
+            bounds: CmsRateBounds {
+                lower: -0.1,
+                upper: 0.25,
+                outside: CmsWingPolicy::QuantLibRateBound,
+            },
+            quadrature_order: 64,
+        };
+        let quote = |sigma| {
+            move |_| {
+                Ok(SwaptionVolQuote {
+                    model: OptionletModel::Normal,
+                    volatility: c(sigma),
+                })
+            }
+        };
+        if forward == 0. {
+            let got = DatedCmsCoupon::new(&idx, t.clone())
+                .unwrap()
+                .cash(&m, cfg, quote(0.01))
+                .unwrap()
+                .rate;
+            let unit = |day| (-mr * yf(day)).exp();
+            let num = swap.fixed_unit_leg().fold(J::zero(), |sum, p| {
+                sum + (unit(end()) - unit(p.payment_date)) * p.amount
+            });
+            let expected = num
+                / (J::one() - unit(swap.fixed_unit_leg().last().unwrap().payment_date))
+                * variance;
+            assert!((got.val / expected.val - 1.).abs() < 1e-12);
+            assert!((got.d1[0] / expected.d1[0] - 1.).abs() < 1e-12);
+            assert!((got.d2[0][0] / expected.d2[0][0] - 1.).abs() < 1e-12);
+            continue;
+        }
+        for g in [-1., 1.] {
+            let strike = |k: J| {
+                if g > 0. {
+                    DatedCapFloorStrike::Cap(k)
+                } else {
+                    DatedCapFloorStrike::Floor(k)
+                }
+            };
+            t.gearing = c(g);
+            t.payoff = CmsPayoff::Covered(strike(J::variable(g * 1e-19, 0)));
+            let coupon = DatedCmsCoupon::new(&idx, t.clone()).unwrap();
+            let v = coupon.cash(&m, cfg, quote(1e-6)).unwrap();
+            let leg = StrippedCappedFlooredCouponLeg::from_cms(
+                vec![coupon],
+                StrippedOptionSign::QuantLib,
+            )
+            .unwrap();
+            let s = leg
+                .price_cms_linear_tsr(&m, &disc, &dc, SwapValuationDates::at(e), cfg, quote(1e-6))
+                .unwrap();
+            let scale = t.notional * dc.year_fraction(t.start, t.end, None, None);
+            assert_eq!(v.rate.val, g * 1e-19);
+            assert_eq!(v.rate.d1[0], 1.);
+            assert!((s.capped_floored_leg_npv.val / (g * scale * 1e-19) - 1.).abs() < 1e-13);
+            assert_eq!(s.capped_floored_leg_npv.d1[0], scale);
+            // The wing cutoff for one strike leaves the other strike's parity intact.
+            let collar = if g > 0. {
+                DatedCapFloorStrike::Collar {
+                    cap: J::variable(1e-19, 0),
+                    floor: c(-0.1),
+                }
+            } else {
+                DatedCapFloorStrike::Collar {
+                    floor: J::variable(-1e-19, 0),
+                    cap: c(0.1),
+                }
+            };
+            let mixed = DatedCmsCoupon::new(
+                &idx,
+                DatedCmsTerms {
+                    payoff: CmsPayoff::Covered(collar),
+                    ..t.clone()
+                },
+            )
+            .unwrap()
+            .cash(&m, cfg, quote(1e-6))
+            .unwrap();
+            assert_eq!(mixed.rate.val, g * 1e-19);
+            assert_eq!(mixed.rate.d1[0], 1.);
+            // QuantLib assigns zero to a put at or below its lower cutoff.
+            // A call there still uses its own boundary and integral.
+            for k in [0.02, 0.015] {
+                let mut cfg = cfg;
+                cfg.bounds.lower = 0.02;
+                t.payoff = CmsPayoff::Covered(strike(c(g * k)));
+                let get = |payoff| {
+                    DatedCmsCoupon::new(
+                        &idx,
+                        DatedCmsTerms {
+                            payoff,
+                            ..t.clone()
+                        },
+                    )
+                    .unwrap()
+                    .cash(&m, cfg, quote(0.01))
+                    .unwrap()
+                    .rate
+                };
+                let bound = get(t.payoff);
+                let plain = get(CmsPayoff::Plain);
+                let option = get(CmsPayoff::Naked(strike(c(g * k))));
+                let expected = plain - option * g;
+                near(bound.val, expected.val, 1e-15);
+                assert!((bound.val - g * k).abs() > 1e-7);
+                let covered = DatedCmsCoupon::new(&idx, t.clone()).unwrap();
+                let leg = StrippedCappedFlooredCouponLeg::from_cms(
+                    vec![covered],
+                    StrippedOptionSign::QuantLib,
+                )
+                .unwrap();
+                let v = leg
+                    .price_cms_linear_tsr(
+                        &m,
+                        &disc,
+                        &dc,
+                        SwapValuationDates::at(e),
+                        cfg,
+                        quote(0.01),
+                    )
+                    .unwrap();
+                near(v.capped_floored_leg_npv.val / scale, expected.val, 1e-15);
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_cms_bounds_use_collar_parity_at_expiry_and_zero_width() {
+    type J = Dual<2>;
+    let (index, i) = index(false, vec![]);
+    let curve = FlatForwardCurve::new(eval(), J::zero());
+    let history = IndexFixings::empty(&i);
+    let fixing = d(2025, 5, 15);
+    let strike = J::variable(0.002, 0);
+    let strikes = DatedCapFloorStrike::Collar {
+        cap: strike,
+        floor: strike,
+    };
+    let coupon = |g, payoff| {
+        let mut t = terms(g, end(), false, payoff);
+        t.spread = J::variable(strike.val, 1);
+        DatedCmsCoupon::new(&index, t).unwrap()
+    };
+    for (as_of, reference) in [
+        (eval(), eval()),
+        (eval(), fixing),
+        (fixing, eval()),
+        (end(), eval()),
+    ] {
+        let m = DatedSwapIndexMarket {
+            index: &index,
+            ibor: IndexMarket {
+                as_of,
+                history: &history,
+                policy: Default::default(),
+                forward: &curve,
+                curve_clock: &Dc::Act365Fixed,
+            },
+            discount: &curve,
+            discount_clock: &Dc::Act365Fixed,
+            today: TodayFixing::Forecast,
+        };
+        let cfg = CmsHagan {
+            vol_reference: reference,
+            vol_clock: &Dc::Act360IncludeLast,
+            yield_curve: HaganYieldCurve::ExactYield,
+            replication: HaganReplication::Analytic,
+        };
+        for g in [-1.4, 1.4] {
+            let fixed = coupon(g, CmsPayoff::Covered(strikes))
+                .cash_hagan(&m, cfg, |_| panic!("constant payout"))
+                .unwrap();
+            assert!(fixed.index_fixing.is_none());
+            assert_eq!(fixed.rate.d, [1., 0.]);
+            let floating = coupon(g, CmsPayoff::Naked(strikes)).cash_hagan(&m, cfg, |_| {
+                assert!(as_of < fixing && reference < fixing);
+                Ok(SwaptionVolQuote {
+                    model: OptionletModel::Normal,
+                    volatility: J::zero(),
+                })
+            });
+            if as_of > fixing {
+                assert!(matches!(
+                    floating,
+                    Err(CmsError::Index(SwapIndexError::MissingFixing { .. }))
+                ));
+            } else {
+                let v = floating.unwrap();
+                assert_eq!(v.rate.val, 0.);
+                assert_eq!(v.rate.d, [-1., 1.]);
+            }
+        }
+    }
 }

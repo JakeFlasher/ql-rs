@@ -974,11 +974,9 @@ fn explicit_bruteforce_spatial_loo_1d(
         }
     }
 
-    let mean_s2 = score_col.iter().map(|s| s * s).sum::<f64>() / (m as f64);
-    let reg = 1e-4 * mean_s2 * (r as f64);
-
     let mut out = Vec::with_capacity(m);
     for omit in 0..m {
+        let mut sum_s2 = 0.;
         let mut a = vec![vec![0.0; r]; r];
         let mut b = vec![0.0; r];
         for k in 0..m {
@@ -986,6 +984,7 @@ fn explicit_bruteforce_spatial_loo_1d(
                 continue;
             }
             let w = score_col[k] * score_col[k];
+            sum_s2 += w;
             let wg = w * payoffs[k];
             for p in 0..r {
                 b[p] += wg * psi[k][p];
@@ -995,6 +994,7 @@ fn explicit_bruteforce_spatial_loo_1d(
                 }
             }
         }
+        let reg = 1e-4 * (sum_s2 / (m - 1) as f64) * r as f64;
         for p in 0..r {
             a[p][p] += reg;
             for q in 0..p {

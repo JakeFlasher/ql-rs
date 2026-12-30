@@ -165,31 +165,61 @@ pub(crate) struct JumpLaw {
     pub(super) transport_steps: std::cell::Cell<usize>,
     pub(super) work_used: std::cell::Cell<usize>,
 }
-fn normal_bins(mu: f64, sigma: f64, n: usize, tail: f64) -> Vec<(f64, f64)> {
-    if sigma == 0.0 {
-        return vec![(mu.exp(), 1.0)];
+fn normal_interval<T: Real>(lo: f64, hi: f64, shift: T) -> T {
+    if lo == f64::NEG_INFINITY {
+        (T::from_f64(hi) - shift).norm_cdf()
+    } else if hi == f64::INFINITY {
+        (shift - T::from_f64(lo)).norm_cdf()
+    } else {
+        ql_math::normal_cdf_increment(T::from_f64(lo) - shift, T::from_f64(hi - lo))
+    }
+}
+
+fn normal_bins<T: Real>(mu: T, sigma: T, n: usize, tail: f64) -> Vec<(T, T)> {
+    if sigma.val() == 0.0 {
+        return vec![(mu.exp(), T::one())];
     }
     let width = ql_math::inv_norm_cdf(1.0 - tail * 0.5).max(4.0);
-    let cdf = |x: f64| ql_math::norm_cdf(x);
+    let mean = (mu + sigma * sigma * 0.5).exp();
+    let edge = |i| -width + 2.0 * width * i as f64 / (n - 2) as f64;
     (0..n)
-        .map(|i| {
+        .filter_map(|i| {
             let lo = if i == 0 {
                 f64::NEG_INFINITY
             } else {
-                -width + 2.0 * width * (i - 1) as f64 / (n - 2) as f64
+                edge(i - 1)
             };
-            let hi = if i + 1 == n {
-                f64::INFINITY
-            } else {
-                -width + 2.0 * width * i as f64 / (n - 2) as f64
-            };
-            let p = cdf(hi) - cdf(lo);
-            let moment = (mu + 0.5 * sigma * sigma).exp() * (cdf(hi - sigma) - cdf(lo - sigma));
-            (if p > 0.0 { moment / p } else { 1.0 }, p)
+            let hi = if i + 1 == n { f64::INFINITY } else { edge(i) };
+            let mass = normal_interval(lo, hi, 0.0);
+            (mass > 0.0).then(|| {
+                (
+                    mean * normal_interval(lo, hi, sigma) / mass,
+                    T::from_f64(mass),
+                )
+            })
         })
-        .filter(|(_, p)| *p > 0.0)
         .collect()
 }
+
+// The conditional stock moment is already on the scale of the jump mean.
+// Form the dimensionless correction first, avoiding the square of that scale.
+fn normalized_bins<T: Real>(mut bins: Vec<(T, T)>, mean: T) -> Result<Vec<(T, T)>, CbPricingError> {
+    let mass = bins.iter().fold(T::zero(), |a, x| a + x.1);
+    if !mass.all_lanes_finite() || mass.val() <= 0.0 {
+        return Err(invalid("jump law has no positive probability mass"));
+    }
+    let moment = bins.iter().fold(T::zero(), |a, x| a + x.0 * x.1 / mass);
+    let scale = mean / moment;
+    for (x, p) in &mut bins {
+        *x *= scale;
+        *p /= mass;
+        if !x.all_lanes_finite() || x.val() <= 0.0 || !p.all_lanes_finite() || p.val() < 0.0 {
+            return Err(invalid("jump law has no finite representable stock moment"));
+        }
+    }
+    Ok(bins)
+}
+
 impl JumpLaw {
     pub(super) fn new(
         model: CcbJumpModel,
@@ -275,22 +305,7 @@ impl JumpLaw {
                 )
             }
         };
-        if !lambda.is_finite()
-            || lambda < 0.0
-            || !mean.is_finite()
-            || mean <= 0.0
-            || bins
-                .iter()
-                .any(|(x, p)| !x.is_finite() || *x <= 0.0 || !p.is_finite())
-        {
-            return Err(invalid("jump law has no finite representable stock moment"));
-        }
-        let mass: f64 = bins.iter().map(|x| x.1).sum();
-        let moment: f64 = bins.iter().map(|x| x.0 * x.1 / mass).sum();
-        let bins = bins
-            .into_iter()
-            .map(|(x, p)| (x * mean / moment, p / mass))
-            .collect();
+        let bins = normalized_bins(bins, mean)?;
         Ok(Self {
             lambda,
             grid_intensity: lambda,
@@ -334,8 +349,12 @@ impl JumpLaw {
             }
             let n = raw.ceil().max(1.0);
             if !n.is_finite()
-                || n > max_cells as f64
-                || (refined.len().saturating_add(n as usize)).saturating_mul(nodes) > max_cells
+                || refined
+                    .len()
+                    .checked_add(n as usize)
+                    .and_then(|len| len.checked_mul(nodes))
+                    .is_none_or(|cells| cells > max_cells)
+                || refined.try_reserve(n as usize).is_err()
             {
                 return Err(limit("jump time refinement exceeds max_working_cells"));
             }
@@ -462,21 +481,30 @@ pub(super) fn jump_diffusion_row<T: Real>(
     sigma: T,
     dt: f64,
     dx: f64,
+    kink: &std::cell::Cell<bool>,
 ) -> Result<Vec<(T, T)>, CbPricingError> {
-    validate_diffusion_inputs(forward, sigma, dt, dx)?;
     if sigma.val() == 0.0 {
+        kink.set(true);
         return Ok(vec![(forward, T::one())]);
     }
-    let width = ((sigma.val() * (3.0 * dt).sqrt()).max(forward.val().ln().abs() * 1.1) / dx)
-        .ceil()
-        .max(1.0)
-        * dx;
+    let raw = (sigma.val() * (3.0 * dt).sqrt()).max(forward.val().ln().abs() * 1.1) / dx;
+    if (raw - raw.round()).abs() <= 32.0 * f64::EPSILON.sqrt() * raw.abs().max(1.0) {
+        kink.set(true);
+    }
+    let width = raw.ceil().max(1.0) * dx;
     let up = width.exp_m1();
     let down = (-width).exp_m1();
     let mean = forward - T::one();
-    let second = forward * forward * (sigma * sigma * dt).exp() - T::one() - mean * 2.0;
-    let pu = (second - mean * down) / (up * (up - down));
-    let pd = (second - mean * up) / (down * (down - up));
+    // E[(X-1)^2] = Var(X) + (E[X]-1)^2, including sub-ulp variance.
+    let variance = (sigma * sigma * dt).exp_m1();
+    let second = forward * forward * variance + mean * mean;
+    let (pd, pu) = crate::lattice::trinomial_edge_weights(mean, second, up, down);
+    if [pu.val(), pd.val(), 1.0 - pu.val() - pd.val()]
+        .iter()
+        .any(|p| p.abs() < 32.0 * f64::EPSILON.sqrt())
+    {
+        kink.set(true);
+    }
     if pu.val() >= 0.0 && pd.val() >= 0.0 && pu.val() + pd.val() <= 1.0 {
         return Ok(vec![
             (T::from_f64(1.0 + down), pd),
@@ -487,9 +515,8 @@ pub(super) fn jump_diffusion_row<T: Real>(
     let width = width.max(((sigma.val().powi(2) * dt + std::f64::consts::LN_2) / dx).ceil() * dx);
     let up = width.exp_m1();
     let down = (-width).exp_m1();
-    let second = (sigma * sigma * dt).exp() - T::one();
-    let pu = second / (up * (up - down));
-    let pd = second / (down * (down - up));
+    let pu = variance / (up * (up - down));
+    let pd = variance / (down * (down - up));
     if ![pu.val(), pd.val(), up, down].iter().all(|p| p.is_finite())
         || pu.val() < 0.0
         || pd.val() < 0.0
@@ -506,19 +533,14 @@ pub(super) fn jump_diffusion_row<T: Real>(
     ])
 }
 
-pub(super) fn annuity(rate: f64, dt: f64) -> f64 {
-    if (rate * dt).abs() < 1e-8 {
-        dt * (1.0 - 0.5 * rate * dt + (rate * dt).powi(2) / 6.0)
-    } else {
-        -(-rate * dt).exp_m1() / rate
-    }
-}
-fn linear_value(spots: &[f64], values: &[f64], zero: f64, target: f64) -> f64 {
-    if target < spots[0] {
-        return zero + target.max(0.0) / spots[0] * (values[0] - zero);
+pub(super) use crate::afv::recovery_annuity as annuity;
+
+fn linear_value<T: Real>(spots: &[f64], values: &[T], zero: T, target: T) -> T {
+    if target.val() < spots[0] {
+        return zero + target.max_val(T::zero()) / spots[0] * (values[0] - zero);
     }
     let hi = spots
-        .partition_point(|s| *s < target)
+        .partition_point(|s| *s < target.val())
         .clamp(1, spots.len() - 1);
     let lo = hi - 1;
     values[lo] + (target - spots[lo]) / (spots[hi] - spots[lo]) * (values[hi] - values[lo])
@@ -553,7 +575,7 @@ fn price_jump_with_law(
             afv.mandatory_terms = None;
         }
         let mut r = price_afv_with_jumps(c, m, &afv, d, law)?;
-        {
+        if !c.closed_lifecycle() {
             r.diagnostics.capability.status = CapabilityStatus::Approximation;
             r.diagnostics.capability.mode = "resolved AFV jump PIDE".into();
             r.diagnostics.capability.details.push("spot-linear bin quadrature, moment-normalized first-order jump transport; cash-component zero-stock boundary".into());
@@ -572,7 +594,7 @@ fn price_jump_with_law(
     let clause_attribution = clause_attribution_with(contract, market, &|c, m, straight| {
         price(c, m, &config.diagnostics, straight).map(|p| p.0)
     })?;
-    let control = if law.identity() {
+    let control = if contract.closed_lifecycle() || law.identity() {
         valuation.model_price
     } else {
         let no_jumps = JumpLaw {
@@ -624,14 +646,7 @@ pub(super) fn validate_jump_contract(
     market: &ConvertibleMarketSnapshot,
     config: &JumpAfvPideConfig,
 ) -> Result<(), CbPricingError> {
-    if contract.valuation_date != market.valuation_date
-        || contract.spec.spec.currency != market.currency
-        || contract.spec.spec.venue != market.venue
-    {
-        return Err(invalid(
-            "jump market identity must match the resolved contract",
-        ));
-    }
+    contract.validate_market_identity(market)?;
     crate::resolve::validate_clause_owners(contract)?;
     // The 1D bridge retains AFV's explicitly selected trigger approximation;
     // persistent path-dependent strike/notice states are not a spot dimension.
@@ -901,35 +916,8 @@ impl JumpLaw {
                             ));
                         }
                     }
-                } else if sigma_j == 0.0 {
-                    bins.push((mu.exp(), jc(1.0)));
                 } else {
-                    let n = config.jump_nodes;
-                    let width =
-                        ql_math::inv_norm_cdf(1.0 - config.jump_tail_tolerance * 0.5).max(4.0);
-                    for i in 0..n {
-                        let lo = if i == 0 {
-                            f64::NEG_INFINITY
-                        } else {
-                            -width + 2.0 * width * (i - 1) as f64 / (n - 2) as f64
-                        };
-                        let hi = if i + 1 == n {
-                            f64::INFINITY
-                        } else {
-                            -width + 2.0 * width * i as f64 / (n - 2) as f64
-                        };
-                        let p = ql_math::norm_cdf(hi) - ql_math::norm_cdf(lo);
-                        let cdf = |x: f64| {
-                            if x.is_infinite() {
-                                jc(if x > 0.0 { 1.0 } else { 0.0 })
-                            } else {
-                                (jc(x) - sigma).norm_cdf()
-                            }
-                        };
-                        if p > 0.0 {
-                            bins.push((mean * (cdf(hi) - cdf(lo)) / p, jc(p)));
-                        }
-                    }
+                    bins = normal_bins(mu, sigma, config.jump_nodes, config.jump_tail_tolerance);
                 }
             }
             CcbJumpModel::Kou {
@@ -974,12 +962,7 @@ impl JumpLaw {
                 }
             }
         }
-        let mass = bins.iter().fold(jc(0.0), |a, x| a + x.1);
-        let moment = bins.iter().fold(jc(0.0), |a, x| a + x.0 * x.1 / mass);
-        self.tangent_bins = bins
-            .into_iter()
-            .map(|(x, p)| (x * mean / moment, p / mass))
-            .collect();
+        self.tangent_bins = normalized_bins(bins, mean)?;
         // Use identical primal representatives for the differentiated operator.
         self.bins = self
             .tangent_bins
@@ -1078,6 +1061,8 @@ impl JumpLaw {
         });
     }
 
+    /// Live claims carry a recovery amount. Pending shares roll the stock
+    /// and dividend legs separately, with recovery handled by their own basis.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn transport_jets(
         &self,
@@ -1089,35 +1074,7 @@ impl JumpLaw {
         q: JumpJet,
         h: JumpJet,
         sigma: JumpJet,
-        recovery: JumpJet,
-    ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
-        self.transport_jets_discount(
-            spots,
-            values,
-            bonds,
-            dt,
-            r,
-            q,
-            h,
-            sigma,
-            recovery,
-            self.liquidity_oas,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn transport_jets_discount(
-        &self,
-        spots: &[f64],
-        values: &[JumpJet],
-        bonds: &[JumpJet],
-        dt: f64,
-        r: JumpJet,
-        q: JumpJet,
-        h: JumpJet,
-        sigma: JumpJet,
-        recovery: JumpJet,
-        z: JumpJet,
+        live_recovery: Option<JumpJet>,
     ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
         self.record_transport(spots.len(), true)?;
         let probability = self.seed(self.lambda, JumpRiskParameter::JumpIntensity) * dt;
@@ -1136,15 +1093,29 @@ impl JumpLaw {
         let start = usize::from(spots[0] == 0.0);
         let dx = (spots[start + 1] / spots[start]).ln();
         let diffusion = self.diffusion_row(forward, sigma, dt, dx)?;
-        let discount = (-(r + h + z) * dt).exp();
-        let source = h * recovery * jet_annuity(r + h + z, dt);
+        let cash_rate = r + h + self.liquidity_oas;
+        let cash_discount = (-cash_rate * dt).exp();
+        let (origin, discount, source) = if let Some(recovery) = live_recovery {
+            (
+                bonds[0],
+                cash_discount,
+                h * recovery * jet_annuity(cash_rate, dt),
+            )
+        } else {
+            let stock_discount = if self.include_pending_share_oas {
+                cash_discount
+            } else {
+                (-(r + h) * dt).exp()
+            };
+            (jc(0.0), stock_discount, jc(0.0))
+        };
         let mut out = vec![jc(0.0); spots.len()];
         let mut cash = out.clone();
         for (i, &s) in spots.iter().enumerate() {
             for &(d, p) in &diffusion {
                 let target = d * s;
                 out[i] +=
-                    p * (jc(1.0) - probability) * self.interpolate(spots, values, bonds[0], target);
+                    p * (jc(1.0) - probability) * self.interpolate(spots, values, origin, target);
                 cash[i] +=
                     p * (jc(1.0) - probability) * self.interpolate(spots, bonds, bonds[0], target);
                 // Keep zero-intensity and zero-side-mass derivatives alive.
@@ -1152,7 +1123,7 @@ impl JumpLaw {
                     out[i] += p
                         * probability
                         * mass
-                        * self.interpolate(spots, values, bonds[0], target * jump);
+                        * self.interpolate(spots, values, origin, target * jump);
                     cash[i] += p
                         * probability
                         * mass
@@ -1160,26 +1131,16 @@ impl JumpLaw {
                 }
             }
             out[i] = discount * out[i] + source;
-            cash[i] = discount * cash[i] + source;
+            cash[i] = cash_discount * cash[i] + source;
         }
-        if out
-            .iter()
-            .chain(&cash)
-            .any(|v| !v.val.is_finite() || v.d.iter().any(|d| !d.is_finite()))
-        {
+        if out.iter().chain(&cash).any(|v| !v.all_lanes_finite()) {
             return Err(CbPricingError::NonFiniteResult);
         }
         Ok((out, cash))
     }
 }
 
-pub(super) fn jet_annuity(rate: JumpJet, dt: f64) -> JumpJet {
-    let (value, derivative) = crate::afv::recovery_annuity(rate.val, dt);
-    JumpJet {
-        val: value,
-        d: rate.d.map(|d| d * derivative),
-    }
-}
+pub(super) use crate::afv::recovery_annuity as jet_annuity;
 
 pub(crate) fn jet_linear<const N: usize>(
     spots: &[f64],
@@ -1187,25 +1148,39 @@ pub(crate) fn jet_linear<const N: usize>(
     zero: Jet<N>,
     target: Jet<N>,
 ) -> Jet<N> {
-    if target.val < spots[0] {
-        return zero + target.max_val(Jet::from_value(0.0)) / spots[0] * (values[0] - zero);
-    }
-    let hi = spots
-        .partition_point(|s| *s < target.val)
-        .clamp(1, spots.len() - 1);
-    let lo = hi - 1;
-    values[lo] + (target - spots[lo]) / (spots[hi] - spots[lo]) * (values[hi] - values[lo])
+    linear_value(spots, values, zero, target)
 }
-pub(super) fn stock_reconstruction(spots: &[f64], values: &[f64], mid: usize) -> (f64, f64) {
+pub(super) fn stock_reconstruction(
+    spots: &[f64],
+    mid: usize,
+    enabled: bool,
+    value: impl Fn(usize) -> f64,
+    volatility_lane: Option<usize>,
+    tangent: impl Fn(usize, usize) -> f64,
+) -> Result<(f64, f64, Option<f64>), CbPricingError> {
+    if !enabled {
+        return Ok((0.0, 0.0, None));
+    }
     let a = spots[mid] - spots[mid - 1];
     let b = spots[mid + 1] - spots[mid];
-    let delta = -b * values[mid - 1] / (a * (a + b))
-        + (b - a) * values[mid] / (a * b)
-        + a * values[mid + 1] / (b * (a + b));
-    let gamma = 2.0
-        * (values[mid - 1] / (a * (a + b)) - values[mid] / (a * b)
-            + values[mid + 1] / (b * (a + b)));
-    (delta, gamma)
+    if !positive(a) || !positive(b) {
+        return Err(invalid(
+            "stock reconstruction needs distinct increasing spots",
+        ));
+    }
+    // Divided differences cancel the cash level before scaling by spot units.
+    let slopes = |left: f64, center: f64, right: f64| {
+        let l = (center - left) / a;
+        let r = (right - center) / b;
+        (l + (r - l) * (a / (a + b)), (r - l) / (a + b) * 2.0)
+    };
+    let (delta, gamma) = slopes(value(mid - 1), value(mid), value(mid + 1));
+    let vanna = volatility_lane
+        .map(|j| slopes(tangent(mid - 1, j), tangent(mid, j), tangent(mid + 1, j)).0);
+    if !delta.is_finite() || !gamma.is_finite() || vanna.is_some_and(|v| !v.is_finite()) {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    Ok((delta, gamma, vanna))
 }
 
 pub fn price_jump_diffusion_afv_pide_with_tangents(
@@ -1226,28 +1201,34 @@ pub fn price_jump_diffusion_afv_pide_with_tangents(
     let mut cfg = *config;
     cfg.risk.include_greeks = false;
     let (mut valuation, grid) = price_jump_with_law(contract, market, &cfg, &law)?;
+    if contract.closed_lifecycle() {
+        return Ok(JumpAfvTangentReport {
+            valuation,
+            price_tangents: vec![0.0; risk.parameters.len()],
+            cash_component_tangents: vec![0.0; risk.parameters.len()],
+            spatial_delta: 0.0,
+            spatial_gamma: 0.0,
+            spatial_vanna: (risk.include_spatial_greeks
+                && risk.parameters.contains(&JumpRiskParameter::FlatVolatility))
+            .then_some(0.0),
+            active_set_kink: false,
+            primal_rollbacks: 0,
+        });
+    }
     let grid = grid.ok_or_else(|| invalid("missing jump tangent grid"))?;
     let mid = grid.spots.len() / 2;
     let price_tangents = grid.derivatives[mid][..risk.parameters.len()].to_vec();
     let cash_component_tangents = grid.cash_derivatives[mid][..risk.parameters.len()].to_vec();
-    let (spatial_delta, spatial_gamma) = if risk.include_spatial_greeks {
-        stock_reconstruction(&grid.spots, &grid.values, mid)
-    } else {
-        (0.0, 0.0)
-    };
-    let spatial_vanna = risk
-        .parameters
-        .iter()
-        .position(|p| *p == JumpRiskParameter::FlatVolatility)
-        .filter(|_| risk.include_spatial_greeks)
-        .map(|lane| {
-            stock_reconstruction(
-                &grid.spots,
-                &grid.derivatives.iter().map(|d| d[lane]).collect::<Vec<_>>(),
-                mid,
-            )
-            .0
-        });
+    let (spatial_delta, spatial_gamma, spatial_vanna) = stock_reconstruction(
+        &grid.spots,
+        mid,
+        risk.include_spatial_greeks,
+        |i| grid.values[i],
+        risk.parameters
+            .iter()
+            .position(|p| *p == JumpRiskParameter::FlatVolatility),
+        |i, j| grid.derivatives[i][j],
+    )?;
     let greeks = &mut valuation.valuation.greeks;
     greeks.delta = spatial_delta;
     greeks.gamma = spatial_gamma;

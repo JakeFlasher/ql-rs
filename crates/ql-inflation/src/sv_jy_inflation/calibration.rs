@@ -2,10 +2,12 @@
 //! and equilibrated Levenberg–Marquardt + SVD-guarded [`IftSystemSensitivity`] smile calibration.
 
 use super::{
-    SvJyFourierConfig, SvJyInflationError, SvJyModel, SvJyResult, SvJyRiccatiConfig, all_finite,
-    ensure, pos_finite, price_ratio_option_fourier_inner,
+    RatioGap, SvJyFourierConfig, SvJyInflationError, SvJyModel, SvJyResult, SvJyRiccatiConfig,
+    all_finite, ensure, pos_finite, price_ratio_option_fourier_inner,
+    price_ratio_option_with_difference,
 };
 use crate::cpi_vol_surface::{CpiVolSurfaceError, project_cpi_month_with_seasonality};
+use crate::dated_zciis::{CpiGrowth, CpiProjection};
 use crate::{
     CpiCouponBase, CpiObservation, DatedCpiCouponError, DatedCpiError, DatedFlooredInflationBond,
     DatedFlooredInflationBondValue, DatedMultiplicativeSeasonality, DatedYoyCapFloor,
@@ -14,7 +16,7 @@ use crate::{
     MonthlyZeroCurve, YoyHistory, cpi_month_offset, cpi_month_start, observation_is_fixed,
 };
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real, TapeScope};
+use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real, ScaledJetCoeff, TapeScope};
 use ql_curves::{CashflowDiscount, YieldTermStructure};
 use ql_time::Date;
 
@@ -27,11 +29,25 @@ pub(crate) fn project_cpi_svjy<T: Real>(
     seas: Option<&DatedMultiplicativeSeasonality>,
     month: Date,
 ) -> SvJyResult<T> {
-    project_cpi_month_with_seasonality(zc, seas, month).map_err(|e| match e {
+    project_cpi_month_with_seasonality(zc, seas, month).map_err(projection_error)
+}
+
+fn projection_error(e: CpiVolSurfaceError) -> SvJyInflationError {
+    match e {
         CpiVolSurfaceError::ZeroCurve(z) => SvJyInflationError::ZeroCurve(z),
         CpiVolSurfaceError::Seasonality(s) => SvJyInflationError::Seasonality(s),
         _ => SvJyInflationError::InvalidParameters("CPI projection failed"),
-    })
+    }
+}
+
+pub(super) fn projected_level<T: Real, D: YieldTermStructure<T> + ?Sized>(
+    market: &Jy3fMarket<'_, T, D>,
+    month: Date,
+) -> SvJyResult<CpiProjection<T>> {
+    market
+        .zero_curve
+        .projection_with_seasonality(month, market.seasonality)
+        .map_err(projection_error)
 }
 
 impl<T: Real> SvJyModel<T> {
@@ -46,24 +62,18 @@ impl<T: Real> SvJyModel<T> {
         lag: i32,
         pay_d: Date,
         cfg: SvJyRiccatiConfig,
-    ) -> SvJyResult<T> {
+    ) -> SvJyResult<CpiProjection<T>> {
         let t_pay = self.yf(pay_d);
         ensure(
             t_pay.is_finite() && t_pay >= 0.0,
             SvJyInflationError::InvalidDates,
         )?;
-        let eval_m = |m: Date| -> SvJyResult<T> {
-            if let Some(h) = idx.historical_level(m, market.as_of, history)? {
-                return Ok(T::from_f64(h));
-            }
-            let i0 = project_cpi_svjy(market.zero_curve, market.seasonality, m)?;
+        CpiProjection::observe(obs, idx, market.as_of, history, |m| {
+            let raw = projected_level(market, m)?;
             let tm = self.month_sim_time(m, idx, market.as_of, history, lag, pay_d)?;
-            self.adjusted_forward_ratio(0.0, tm, t_pay.max(tm), i0, cfg)
-        };
-        let a = eval_m(obs.first_month())?;
-        Ok(match obs.second_month() {
-            None => a,
-            Some((m2, w)) => (eval_m(m2)? - a).mul_add(T::from_f64(w), a),
+            let (level, log) =
+                self.adjusted_ratio_and_log(0., tm, t_pay.max(tm), raw.level, cfg)?;
+            Ok(raw.adjusted(level, log))
         })
     }
 
@@ -199,7 +209,7 @@ impl<T: Real> SvJyModel<T> {
             let pay_d = swap.inflation_payment();
             let t_pay = self.yf(pay_d);
             ensure(t_pay.is_finite(), SvJyInflationError::InvalidDates)?;
-            let forecast = |m: Date| project_cpi_svjy(market.zero_curve, market.seasonality, m);
+            let forecast = |m| projected_level(market, m);
 
             swap.price_with_inflation_ratio(
                 market.as_of,
@@ -233,15 +243,17 @@ impl<T: Real> SvJyModel<T> {
                         market.as_of,
                         history,
                     )? {
-                        end_cpi / start_cpi
+                        start_cpi.growth_to(end_cpi)
                     } else {
-                        let s_raw = swap.start_observation().level(
+                        let s_raw = CpiProjection::observe(
+                            swap.start_observation(),
                             swap.index(),
                             market.as_of,
                             history,
                             &forecast,
                         )?;
-                        let e_raw = swap.end_observation().level(
+                        let e_raw = CpiProjection::observe(
+                            swap.end_observation(),
                             swap.index(),
                             market.as_of,
                             history,
@@ -263,15 +275,16 @@ impl<T: Real> SvJyModel<T> {
                             lag,
                             pay_d,
                         )?;
-                        self.adjusted_forward_ratio(
+                        let (gross, log) = self.adjusted_ratio_and_log(
                             ts.min(te),
                             te,
                             t_pay.max(te),
-                            e_raw / s_raw,
+                            e_raw.level / s_raw.level,
                             cfg,
-                        )?
+                        )?;
+                        s_raw.growth_to(e_raw).adjusted(gross, log)
                     };
-                    Ok((start_cpi, end_cpi, ratio))
+                    Ok((start_cpi.level, end_cpi.level, ratio))
                 },
             )
         })
@@ -309,7 +322,7 @@ impl<T: Real> SvJyModel<T> {
             };
             let idx = history.index();
             let mut optionlet_vals = Vec::with_capacity(capfloor.optionlets().len());
-            let (mut yoy_annuity, mut weighted_fwd) = (T::zero(), T::zero());
+            let mut rates = crate::dated_yoy_capfloor::YoyRateSum::new();
 
             for opt in capfloor.optionlets() {
                 if !market.dates.entitled(opt.payment_date) {
@@ -327,59 +340,84 @@ impl<T: Real> SvJyModel<T> {
                     t_pay.is_finite() && t_pay >= 0.0,
                     SvJyInflationError::InvalidDates,
                 )?;
-                let resolve_m = |m: Date| -> SvJyResult<(T, f64)> {
+                let resolve_m = |m: Date| -> SvJyResult<(CpiProjection<T>, f64)> {
                     if let Some(h) = cpi_h
                         && let Some(v) = idx.historical_level(m, market.as_of, h)?
                     {
-                        return Ok((T::from_f64(v), 0.0));
+                        return Ok((CpiProjection::exact(T::from_f64(v)), 0.0));
                     }
                     let tm = self
                         .yf(cpi_month_offset(m, lag)?.min(opt.payment_date))
                         .max(0.0)
                         .min(t_pay);
                     ensure(tm.is_finite(), SvJyInflationError::InvalidDates)?;
-                    let lvl = project_cpi_svjy(market.zero_curve, market.seasonality, m)?;
+                    let lvl = projected_level(market, m)?;
                     Ok((lvl, tm))
                 };
-                let month_yoy_svjy = |m_curr: Date| -> SvJyResult<(T, T, f64, f64, bool)> {
-                    let m_curr = cpi_month_start(m_curr)?;
-                    let m_prev = cpi_month_offset(m_curr, -12)?;
-                    if cpi_h.is_none() && m_prev < market.zero_curve.terms().base_month {
-                        return Err(DatedYoyError::MissingCpiProjection(m_prev).into());
-                    }
-                    let ((i1, t1), (i2, t2)) = (resolve_m(m_prev)?, resolve_m(m_curr)?);
-                    let raw = i2 / i1;
-                    if t2 <= 0.0 {
-                        Ok((raw, raw, 0.0, 0.0, true))
-                    } else {
-                        let t1_e = t1.min(t2);
-                        let adj =
-                            self.adjusted_forward_ratio(t1_e, t2, t_pay.max(t2), raw, cfg.riccati)?;
-                        Ok((raw, adj, t1_e, t2, false))
-                    }
-                };
-                let resolve_yoy_month = |m_curr: Date| -> SvJyResult<(T, T, f64, f64, bool)> {
-                    match history {
-                        YoyHistory::Quoted(qh) => {
-                            if let Some(r) = qh.historical_rate(m_curr, market.as_of)? {
-                                let ratio = T::one() + r;
-                                return Ok((ratio, ratio, 0.0, 0.0, true));
-                            }
-                            month_yoy_svjy(m_curr)
+                let month_yoy_svjy =
+                    |m_curr: Date| -> SvJyResult<(T, CpiGrowth<T>, f64, f64, bool)> {
+                        let m_curr = cpi_month_start(m_curr)?;
+                        let m_prev = cpi_month_offset(m_curr, -12)?;
+                        if cpi_h.is_none() && m_prev < market.zero_curve.terms().base_month {
+                            return Err(DatedYoyError::MissingCpiProjection(m_prev).into());
                         }
-                        YoyHistory::Ratio(ch) => {
-                            if let Some(a) = idx.historical_level(m_curr, market.as_of, ch)? {
-                                let prior = cpi_month_offset(m_curr, -12)?;
-                                let b = idx.historical_level(prior, market.as_of, ch)?.ok_or(
-                                    DatedYoyError::Cpi(DatedCpiError::MissingFixing(prior)),
-                                )?;
-                                let ratio = T::from_f64(a / b);
-                                return Ok((ratio, ratio, 0.0, 0.0, true));
-                            }
-                            month_yoy_svjy(m_curr)
+                        let ((i1, t1), (i2, t2)) = (resolve_m(m_prev)?, resolve_m(m_curr)?);
+                        let raw = i1.growth_to(i2);
+                        if t2 <= 0.0 {
+                            Ok((raw.gross, raw, 0.0, 0.0, true))
+                        } else {
+                            let t1_e = t1.min(t2);
+                            let (gross, log) = self.adjusted_ratio_and_log(
+                                t1_e,
+                                t2,
+                                t_pay.max(t2),
+                                raw.gross,
+                                cfg.riccati,
+                            )?;
+                            Ok((raw.gross, raw.adjusted(gross, log), t1_e, t2, false))
                         }
-                    }
-                };
+                    };
+                let resolve_yoy_month =
+                    |m_curr: Date| -> SvJyResult<(T, CpiGrowth<T>, f64, f64, bool)> {
+                        match history {
+                            YoyHistory::Quoted(qh) => {
+                                if let Some(r) = qh.historical_rate(m_curr, market.as_of)? {
+                                    let ratio = T::one() + r;
+                                    return Ok((
+                                        ratio,
+                                        CpiGrowth {
+                                            gross: ratio,
+                                            net: T::from_f64(r),
+                                        },
+                                        0.0,
+                                        0.0,
+                                        true,
+                                    ));
+                                }
+                                month_yoy_svjy(m_curr)
+                            }
+                            YoyHistory::Ratio(ch) => {
+                                if let Some(a) = idx.historical_level(m_curr, market.as_of, ch)? {
+                                    let prior = cpi_month_offset(m_curr, -12)?;
+                                    let b = idx.historical_level(prior, market.as_of, ch)?.ok_or(
+                                        DatedYoyError::Cpi(DatedCpiError::MissingFixing(prior)),
+                                    )?;
+                                    let ratio = T::from_f64(a / b);
+                                    return Ok((
+                                        ratio,
+                                        CpiGrowth {
+                                            gross: ratio,
+                                            net: T::from_f64((a - b) / b),
+                                        },
+                                        0.0,
+                                        0.0,
+                                        true,
+                                    ));
+                                }
+                                month_yoy_svjy(m_curr)
+                            }
+                        }
+                    };
 
                 let used_forecast = std::cell::Cell::new(false);
                 let used_cpi_level_interp = std::cell::Cell::new(false);
@@ -388,7 +426,7 @@ impl<T: Real> SvJyModel<T> {
                     history,
                     |m| {
                         used_forecast.set(true);
-                        Ok::<T, SvJyInflationError>(month_yoy_svjy(m)?.1 - T::one())
+                        Ok::<T, SvJyInflationError>(month_yoy_svjy(m)?.1.net)
                     },
                     |m| {
                         used_forecast.set(true);
@@ -464,11 +502,11 @@ impl<T: Real> SvJyModel<T> {
                                     let prev_days = ql_time::days_in_month(y_c - 1, mo_c);
                                     let w_prev = f64::from(day_c.min(prev_days).saturating_sub(1))
                                         / f64::from(prev_days);
-                                    let b1 = resolve_m(cpi_month_offset(m1, -12)?)?.0;
-                                    let b2 = resolve_m(cpi_month_offset(m2, -12)?)?.0;
+                                    let b1 = resolve_m(cpi_month_offset(m1, -12)?)?.0.level;
+                                    let b2 = resolve_m(cpi_month_offset(m2, -12)?)?.0.level;
                                     let b_lvl = (b2 - b1).mul_add(T::from_f64(w_prev), b1);
-                                    let (i1_c, _) = resolve_m(m1)?;
-                                    let (i2_c, _) = resolve_m(m2)?;
+                                    let i1_c = resolve_m(m1)?.0.level;
+                                    let i2_c = resolve_m(m2)?.0.level;
                                     let (fixed_part, ref_ratio, stoch_weight, t_act) = if fix1 {
                                         (i1_c * (1.0 - w) / b_lvl, i2_c / b_lvl, w, t2b)
                                     } else {
@@ -491,7 +529,7 @@ impl<T: Real> SvJyModel<T> {
                                             t1: t2a,
                                             t2: t2b,
                                             ref_ratio: raw2,
-                                            fixed_part: adj1 * (1.0 - w),
+                                            fixed_part: adj1.gross * (1.0 - w),
                                             stoch_weight: w,
                                         },
                                     )
@@ -502,7 +540,7 @@ impl<T: Real> SvJyModel<T> {
                                             t1: t1a,
                                             t2: t1b,
                                             ref_ratio: raw1,
-                                            fixed_part: adj2 * w,
+                                            fixed_part: adj2.gross * w,
                                             stoch_weight: 1.0 - w,
                                         },
                                     )
@@ -533,8 +571,7 @@ impl<T: Real> SvJyModel<T> {
                 };
 
                 let ann_i = df * (opt.notional * opt.accrual_fraction);
-                yoy_annuity += ann_i;
-                weighted_fwd += ann_i * fwd_rate;
+                rates.add(ann_i, fwd_rate);
                 let price_side = |strike: T, is_cap: bool| -> SvJyResult<T> {
                     match spec {
                         YoyPricingSpec::Intrinsic => {
@@ -552,7 +589,8 @@ impl<T: Real> SvJyModel<T> {
                             let k_eff = (strike - opt.spread) / opt.gearing;
                             let is_call = is_cap == (opt.gearing.val() > 0.0);
                             let k_shift = ((T::one() + k_eff) - fixed_part) / stoch_weight;
-                            let (_, undisc) = price_ratio_option_fourier_inner(
+                            let gap = RatioGap::Adjusted((fwd_rate - k_eff) / stoch_weight);
+                            let (_, undisc) = price_ratio_option_with_difference(
                                 self,
                                 t2,
                                 t1,
@@ -560,6 +598,7 @@ impl<T: Real> SvJyModel<T> {
                                 t_pay.max(t2),
                                 ref_ratio,
                                 k_shift,
+                                gap,
                                 is_call,
                                 cfg,
                             )?;
@@ -582,7 +621,14 @@ impl<T: Real> SvJyModel<T> {
                 });
             }
             let npv = optionlet_vals.iter().fold(T::zero(), |acc, v| acc + v.npv);
-            let atm_yoy_swap_rate = (yoy_annuity.val() > 0.0).then(|| weighted_fwd / yoy_annuity);
+            let (yoy_annuity, atm_yoy_swap_rate) = (rates.annuity, rates.par);
+            ensure(
+                npv.all_lanes_finite()
+                    && yoy_annuity.all_lanes_finite()
+                    && atm_yoy_swap_rate.is_none_or(|x| x.all_lanes_finite())
+                    && optionlet_vals.iter().all(|v| v.npv.all_lanes_finite()),
+                SvJyInflationError::NumericalFailure("non-finite YoY valuation"),
+            )?;
             Ok(DatedYoyCapFloorValue {
                 npv,
                 yoy_annuity,
@@ -647,7 +693,7 @@ impl<T: Real> SvJyModel<T> {
                     };
                     let end_cpi =
                         self.eval_obs_pay(end_obs, idx, history, market, lag, pay, cfg.riccati)?;
-                    return Ok(end_cpi / base_cpi);
+                    return Ok(end_cpi.level / base_cpi);
                 }
                 let so = start_obs.unwrap();
                 let t_pay = self.yf(pay);
@@ -1067,6 +1113,7 @@ impl<T: Real> SvJyCalibrationInstrument<T> {
 pub struct SvJyCalibrationQuote<T: Real = f64> {
     pub instrument: SvJyCalibrationInstrument<T>,
     pub market_price: T,
+    /// Multiplier on the price residual before squaring.
     pub weight: f64,
 }
 
@@ -1103,6 +1150,7 @@ impl Default for SvJyCalibrationConfig {
 #[derive(Clone, Debug)]
 pub struct SvJyCalibrationResult<T: Real = f64> {
     pub model: SvJyModel<T>,
+    /// Root mean square in the original weighted price units.
     pub rmse: f64,
     pub max_abs_error: f64,
     pub residuals: Vec<T>,
@@ -1148,11 +1196,11 @@ impl CalibLayout {
         let mid = 0.5 * (lo + hi);
         let half = 0.5 * (hi - lo);
         // Smooth tanh map strictly inside (lo, hi).
-        let e2 = (u * 2.0).exp();
         let th = if u.val() >= 0.0 {
             let em2 = (-u * 2.0).exp();
             (U::one() - em2) / (U::one() + em2)
         } else {
+            let e2 = (u * 2.0).exp();
             (e2 - U::one()) / (e2 + U::one())
         };
         th.mul_add(U::from_f64(half), U::from_f64(mid))
@@ -1332,13 +1380,7 @@ fn eval_hessian_opt(
         fourier,
     )?;
     let mut h_opt = jac.transpose() * &jac;
-    let mkt_norm = prices0
-        .iter()
-        .zip(weights)
-        .map(|(p, w)| (w * p).powi(2))
-        .sum::<f64>()
-        .sqrt()
-        .max(1e-12);
+    let mkt_norm = weighted_market_norm(prices0, weights);
     if res.norm() <= 1e-10 * mkt_norm {
         return Ok((res, jac, h_opt));
     }
@@ -1363,21 +1405,20 @@ fn eval_hessian_opt(
             }
             let model_d2 = layout.apply_theta(base_d2, &theta_d2)?;
             for i in 0..m_q {
-                let wr = weights[i] * res[i];
-                if wr.abs() <= 1e-24 {
+                if res[i] == 0. {
                     continue;
                 }
                 let px = insts_d2[i].price(&model_d2, fourier)?;
                 if b1 == b0 {
                     for a in 0..len0 {
                         for b in 0..len0 {
-                            h_opt[(b0 + a, b0 + b)] += wr * px.d2[a][b];
+                            h_opt[(b0 + a, b0 + b)] += res[i] * (weights[i] * px.d2[a][b]);
                         }
                     }
                 } else {
                     for a in 0..len0 {
                         for b in 0..len1 {
-                            let v = wr * px.d2[a][len0 + b];
+                            let v = res[i] * (weights[i] * px.d2[a][len0 + b]);
                             h_opt[(b0 + a, b1 + b)] += v;
                             h_opt[(b1 + b, b0 + a)] += v;
                         }
@@ -1389,6 +1430,47 @@ fn eval_hessian_opt(
         b0 += len0;
     }
     Ok((res, jac, h_opt))
+}
+
+fn weighted_market_norm(prices: &[f64], weights: &[f64]) -> f64 {
+    prices
+        .iter()
+        .zip(weights)
+        .fold(0_f64, |norm, (&price, &weight)| norm.hypot(price * weight))
+        .max(1e-12)
+}
+
+// A common change of price or weight units leaves the optimizer and IFT
+// unchanged. Scale before squaring, without forming potentially huge cash.
+fn calibration_weights<T: Real>(quotes: &[SvJyCalibrationQuote<T>]) -> Vec<f64> {
+    let exponent = quotes
+        .iter()
+        .map(|q| {
+            let (n, d, a) = match q.instrument {
+                SvJyCalibrationInstrument::ZcCpiOption {
+                    notional,
+                    discount_factor,
+                    ..
+                } => (notional, discount_factor, 1.),
+                SvJyCalibrationInstrument::YoyOptionlet {
+                    notional,
+                    discount_factor,
+                    accrual_fraction,
+                    ..
+                } => (notional, discount_factor, accrual_fraction),
+            };
+            (ScaledJetCoeff::from_f64(q.weight) * n.val() * d.val() * a).exp2
+        })
+        .max()
+        .unwrap_or(0);
+    quotes
+        .iter()
+        .map(|q| {
+            ScaledJetCoeff::from_f64(q.weight)
+                .scale_exp2(-exponent)
+                .to_f64()
+        })
+        .collect()
 }
 
 /// Equilibrated Levenberg–Marquardt + SVD-guarded [`IftSystemSensitivity`] joint calibration
@@ -1479,7 +1561,11 @@ pub fn calibrate_sv_jy_smile<T: Real>(
             .map(|q| q.instrument.map_scalars(|x| Dual::<8>::from_value(x.val())))
             .collect();
         let prices0: Vec<f64> = quotes.iter().map(|q| q.market_price.val()).collect();
-        let weights: Vec<f64> = quotes.iter().map(|q| q.weight).collect();
+        let weights = calibration_weights(quotes);
+        ensure(
+            weights.iter().all(|w| w.is_finite() && *w > 0.),
+            SvJyInflationError::NumericalFailure("unrepresentable normalized quote weight"),
+        )?;
 
         // 1. Column-equilibrated damped Levenberg–Marquardt in unconstrained tanh coordinates.
         let init_phys = layout.extract(&base0);
@@ -1497,6 +1583,10 @@ pub fn calibrate_sv_jy_smile<T: Real>(
             cfg.fourier,
         )?;
         let mut cost = 0.5 * res.norm_squared();
+        ensure(
+            cost.is_finite(),
+            SvJyInflationError::NumericalFailure("non-finite calibration cost"),
+        )?;
         let mut lambda = 1e-3_f64;
         let mut iterations = 0usize;
 
@@ -1662,13 +1752,7 @@ pub fn calibrate_sv_jy_smile<T: Real>(
             cfg.fourier,
         )?;
         let g_opt = j_opt.transpose() * &r_opt;
-        let mkt_norm = prices0
-            .iter()
-            .zip(&weights)
-            .map(|(p, w)| (w * p).powi(2))
-            .sum::<f64>()
-            .sqrt()
-            .max(1e-12);
+        let mkt_norm = weighted_market_norm(&prices0, &weights);
         let grad_tol = cfg.tol.sqrt().max(cfg.tol);
         ensure(
             g_opt.norm() <= grad_tol * (mkt_norm + r_opt.norm()).max(1e-12),
@@ -1676,6 +1760,10 @@ pub fn calibrate_sv_jy_smile<T: Real>(
         )?;
 
         let (inv_h, cond_h) = svd_guarded_inverse(&h_opt, cfg.max_condition_number)?;
+        ensure(
+            h_opt.clone().cholesky().is_some(),
+            SvJyInflationError::CalibrationFailed("indefinite optimality Hessian"),
+        )?;
         // J_q = d(g)/d(q_mkt) = -J^T W (since r_i = w_i (P_i - q_i) and g = J^T r).
         let mut j_q = DMatrix::<f64>::zeros(p_dim, m_q);
         for a in 0..p_dim {
@@ -1695,6 +1783,10 @@ pub fn calibrate_sv_jy_smile<T: Real>(
                 jq_eq[(a, i)] /= s;
             }
         }
+        ensure(
+            h_eq.iter().chain(jq_eq.iter()).all(|v| v.is_finite()),
+            SvJyInflationError::SingularJacobian,
+        )?;
         let sensitivity = IftSystemSensitivity::new(h_eq, jq_eq);
 
         // 4. Lift calibrated parameters into generic <T: Real> (Dual, Dual2, TapeVar) via IFT.
@@ -1710,17 +1802,26 @@ pub fn calibrate_sv_jy_smile<T: Real>(
         )?;
         let model = layout.apply_theta(initial_model, &theta_t)?;
         let mut residuals = Vec::with_capacity(m_q);
-        for (i, q) in quotes.iter().enumerate() {
+        let mut max_abs_error = 0_f64;
+        for q in quotes {
             let px = q.instrument.price(&model, cfg.fourier)?;
-            let r = (px - q.market_price) * weights[i];
+            let r = (px - q.market_price) * q.weight;
+            max_abs_error = max_abs_error.max(r.val().abs());
             ensure(
                 r.all_lanes_finite(),
                 SvJyInflationError::NumericalFailure("non-finite residual after IFT lift"),
             )?;
             residuals.push(r);
         }
-        let rmse = (r_opt.norm_squared() / (m_q as f64)).sqrt();
-        let max_abs_error = r_opt.amax();
+        let rmse = if max_abs_error == 0. {
+            0.
+        } else {
+            let squares = residuals
+                .iter()
+                .map(|x| (x.val() / max_abs_error).powi(2))
+                .sum::<f64>();
+            max_abs_error * (squares / m_q as f64).sqrt()
+        };
         Ok(SvJyCalibrationResult {
             model,
             rmse,
@@ -1785,17 +1886,20 @@ fn lift_sv_jy_ift<T: Real>(
                 }
             }
         }
+        ensure(
+            all_finite(&theta_t),
+            SvJyInflationError::NumericalFailure("non-finite IFT-lifted parameters"),
+        )?;
         return Ok(theta_t);
     }
 
-    // General 1-pass (first-order) / 2-pass (second-order) implicit Newton lift over <T: Real>.
-    let passes = if T::needs_second_order() { 2 } else { 1 };
     let base_j = init.map_scalars(Jet1::constant);
     let insts_j: Vec<_> = quotes
         .iter()
         .map(|q| q.instrument.map_scalars(Jet1::constant))
         .collect();
-    for _ in 0..passes {
+    // Each correction of the stationarity condition uses the same inverse Hessian.
+    for _ in 0..T::derivative_order() {
         let mut g_t = Vec::with_capacity(p_dim);
         for a in 0..p_dim {
             let th_j: Vec<Jet1<T>> = theta_t
@@ -1834,376 +1938,4 @@ fn lift_sv_jy_ift<T: Real>(
     Ok(theta_t)
 }
 
-/// Minimal 1D tangent-over-`T` scalar used exclusively for exact nested-AD IFT lifts (`Dual2` / `TapeVar`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Jet1<T: Real> {
-    v: T,
-    dv: T,
-}
-
-impl<T: Real> PartialOrd for Jet1<T> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.v.partial_cmp(&other.v)
-    }
-}
-
-impl<T: Real> std::fmt::Display for Jet1<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.v)
-    }
-}
-
-impl<T: Real> Jet1<T> {
-    #[inline]
-    fn constant(v: T) -> Self {
-        Self { v, dv: T::zero() }
-    }
-    #[inline]
-    fn variable(v: T) -> Self {
-        Self { v, dv: T::one() }
-    }
-}
-
-impl<T: Real> std::ops::Add for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn add(self, r: Self) -> Self {
-        Self {
-            v: self.v + r.v,
-            dv: self.dv + r.dv,
-        }
-    }
-}
-impl<T: Real> std::ops::Add<f64> for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn add(self, r: f64) -> Self {
-        Self {
-            v: self.v + r,
-            dv: self.dv,
-        }
-    }
-}
-impl<T: Real> std::ops::Sub for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn sub(self, r: Self) -> Self {
-        Self {
-            v: self.v - r.v,
-            dv: self.dv - r.dv,
-        }
-    }
-}
-impl<T: Real> std::ops::Sub<f64> for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn sub(self, r: f64) -> Self {
-        Self {
-            v: self.v - r,
-            dv: self.dv,
-        }
-    }
-}
-impl<T: Real> std::ops::Mul for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn mul(self, r: Self) -> Self {
-        Self {
-            v: self.v * r.v,
-            dv: self.dv * r.v + self.v * r.dv,
-        }
-    }
-}
-impl<T: Real> std::ops::Mul<f64> for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn mul(self, r: f64) -> Self {
-        Self {
-            v: self.v * r,
-            dv: self.dv * r,
-        }
-    }
-}
-impl<T: Real> std::ops::Div for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn div(self, r: Self) -> Self {
-        let q = self.v / r.v;
-        Self {
-            v: q,
-            dv: (self.dv - q * r.dv) / r.v,
-        }
-    }
-}
-impl<T: Real> std::ops::Div<f64> for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn div(self, r: f64) -> Self {
-        Self {
-            v: self.v / r,
-            dv: self.dv / r,
-        }
-    }
-}
-impl<T: Real> std::ops::Neg for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn neg(self) -> Self {
-        Self {
-            v: -self.v,
-            dv: -self.dv,
-        }
-    }
-}
-impl<T: Real> std::ops::AddAssign for Jet1<T> {
-    #[inline]
-    fn add_assign(&mut self, r: Self) {
-        self.v += r.v;
-        self.dv += r.dv;
-    }
-}
-impl<T: Real> std::ops::SubAssign for Jet1<T> {
-    #[inline]
-    fn sub_assign(&mut self, r: Self) {
-        self.v -= r.v;
-        self.dv -= r.dv;
-    }
-}
-impl<T: Real> std::ops::MulAssign for Jet1<T> {
-    #[inline]
-    fn mul_assign(&mut self, r: Self) {
-        *self = *self * r;
-    }
-}
-impl<T: Real> std::ops::DivAssign for Jet1<T> {
-    #[inline]
-    fn div_assign(&mut self, r: Self) {
-        *self = *self / r;
-    }
-}
-impl<T: Real> std::ops::AddAssign<f64> for Jet1<T> {
-    #[inline]
-    fn add_assign(&mut self, r: f64) {
-        self.v = self.v + r;
-    }
-}
-impl<T: Real> std::ops::SubAssign<f64> for Jet1<T> {
-    #[inline]
-    fn sub_assign(&mut self, r: f64) {
-        self.v = self.v - r;
-    }
-}
-impl<T: Real> std::ops::MulAssign<f64> for Jet1<T> {
-    #[inline]
-    fn mul_assign(&mut self, r: f64) {
-        self.v = self.v * r;
-        self.dv = self.dv * r;
-    }
-}
-impl<T: Real> std::ops::DivAssign<f64> for Jet1<T> {
-    #[inline]
-    fn div_assign(&mut self, r: f64) {
-        self.v = self.v / r;
-        self.dv = self.dv / r;
-    }
-}
-
-impl<T: Real> Real for Jet1<T> {
-    #[inline]
-    fn from_f64(v: f64) -> Self {
-        Self::constant(T::from_f64(v))
-    }
-    #[inline]
-    fn val(self) -> f64 {
-        self.v.val()
-    }
-    #[inline]
-    fn zero() -> Self {
-        Self::constant(T::zero())
-    }
-    #[inline]
-    fn one() -> Self {
-        Self::constant(T::one())
-    }
-    #[inline]
-    fn abs(self) -> Self {
-        if self.v.val() < 0.0 { -self } else { self }
-    }
-    #[inline]
-    fn exp(self) -> Self {
-        let e = self.v.exp();
-        Self {
-            v: e,
-            dv: e * self.dv,
-        }
-    }
-    #[inline]
-    fn exp_m1(self) -> Self {
-        Self {
-            v: self.v.exp_m1(),
-            dv: self.v.exp() * self.dv,
-        }
-    }
-    #[inline]
-    fn ln(self) -> Self {
-        Self {
-            v: self.v.ln(),
-            dv: self.dv / self.v,
-        }
-    }
-    #[inline]
-    fn ln_1p(self) -> Self {
-        Self {
-            v: self.v.ln_1p(),
-            dv: self.dv / (T::one() + self.v),
-        }
-    }
-    #[inline]
-    fn sqrt(self) -> Self {
-        let s = self.v.sqrt();
-        Self {
-            v: s,
-            dv: self.dv / (s * 2.0),
-        }
-    }
-    #[inline]
-    fn sin(self) -> Self {
-        Self {
-            v: self.v.sin(),
-            dv: self.v.cos() * self.dv,
-        }
-    }
-    #[inline]
-    fn cos(self) -> Self {
-        Self {
-            v: self.v.cos(),
-            dv: -self.v.sin() * self.dv,
-        }
-    }
-    #[inline]
-    fn tan(self) -> Self {
-        let t = self.v.tan();
-        Self {
-            v: t,
-            dv: (T::one() + t * t) * self.dv,
-        }
-    }
-    #[inline]
-    fn atan(self) -> Self {
-        Self {
-            v: self.v.atan(),
-            dv: self.dv / (T::one() + self.v * self.v),
-        }
-    }
-    #[inline]
-    fn sinh(self) -> Self {
-        Self {
-            v: self.v.sinh(),
-            dv: self.v.cosh() * self.dv,
-        }
-    }
-    #[inline]
-    fn cosh(self) -> Self {
-        Self {
-            v: self.v.cosh(),
-            dv: self.v.sinh() * self.dv,
-        }
-    }
-    #[inline]
-    fn tanh(self) -> Self {
-        let t = self.v.tanh();
-        Self {
-            v: t,
-            dv: (T::one() - t * t) * self.dv,
-        }
-    }
-    #[inline]
-    fn mul_add(self, a: Self, b: Self) -> Self {
-        Self {
-            v: self.v.mul_add(a.v, b.v),
-            dv: self.dv * a.v + self.v * a.dv + b.dv,
-        }
-    }
-    #[inline]
-    fn powf(self, n: f64) -> Self {
-        Self {
-            v: self.v.powf(n),
-            dv: self.v.powf(n - 1.0) * n * self.dv,
-        }
-    }
-    #[inline]
-    fn pow(self, y: Self) -> Self {
-        let p = self.v.pow(y.v);
-        Self {
-            v: p,
-            dv: p * (y.dv * self.v.ln() + y.v * self.dv / self.v),
-        }
-    }
-    #[inline]
-    fn max_val(self, o: Self) -> Self {
-        if self.v.val() >= o.v.val() { self } else { o }
-    }
-    #[inline]
-    fn min_val(self, o: Self) -> Self {
-        if self.v.val() <= o.v.val() { self } else { o }
-    }
-    #[inline]
-    fn erf(self) -> Self {
-        let c = 2.0 / std::f64::consts::PI.sqrt();
-        Self {
-            v: self.v.erf(),
-            dv: (-self.v * self.v).exp() * c * self.dv,
-        }
-    }
-    #[inline]
-    fn erfc(self) -> Self {
-        let c = -2.0 / std::f64::consts::PI.sqrt();
-        Self {
-            v: self.v.erfc(),
-            dv: (-self.v * self.v).exp() * c * self.dv,
-        }
-    }
-    #[inline]
-    fn norm_cdf(self) -> Self {
-        Self {
-            v: self.v.norm_cdf(),
-            dv: self.v.norm_pdf() * self.dv,
-        }
-    }
-    #[inline]
-    fn norm_pdf(self) -> Self {
-        let p = self.v.norm_pdf();
-        Self {
-            v: p,
-            dv: -self.v * p * self.dv,
-        }
-    }
-    #[inline]
-    fn all_lanes_finite(&self) -> bool {
-        self.v.all_lanes_finite() && self.dv.all_lanes_finite()
-    }
-    #[inline]
-    fn has_nonzero_derivative_lanes(&self) -> bool {
-        self.v.has_nonzero_derivative_lanes()
-            || self.dv.val() != 0.0
-            || self.dv.has_nonzero_derivative_lanes()
-    }
-    #[inline]
-    fn needs_second_order() -> bool {
-        T::needs_second_order()
-    }
-    fn lift_jet2<const K: usize>(inputs: &[Self; K], value: f64, jet: &ql_ad::Jet2Term<K>) -> Self {
-        let vals: [T; K] = std::array::from_fn(|i| inputs[i].v);
-        let v = T::lift_jet2(&vals, value, jet);
-        let mut dv = T::zero();
-        for i in 0..K {
-            let mut gi = T::from_f64(jet.grad[i].to_f64());
-            for j in 0..K {
-                gi += (vals[j] - vals[j].val()) * jet.hess[i][j].to_f64();
-            }
-            dv += gi * inputs[i].dv;
-        }
-        Self { v, dv }
-    }
-}
+type Jet1<T> = ql_ad::Jet1<T>;

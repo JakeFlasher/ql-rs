@@ -32,6 +32,65 @@ impl std::error::Error for CubeError {}
 pub(crate) fn hw_variance_factor<T: Real>(a: T, t: T) -> T {
     t * ql_math::ou_moments::decay_ratio(a * (t * 2.0))
 }
+// Exact opposite positions cancel on every path. Keep the trade slots for
+// validation, event times, Euler allocation and gross capital add-ons. Their
+// separate reverse sweeps can otherwise swamp another trade's market risk.
+pub(crate) struct OffsetPairs(Vec<bool>);
+impl OffsetPairs {
+    pub(crate) fn find<C: PartialEq>(
+        trades: &[C],
+        describe: impl Fn(&C) -> Option<(C, f64, f64, bool)>,
+    ) -> Self {
+        let mut matched = vec![false; trades.len()];
+        if trades.len() < 2 {
+            return Self(matched);
+        }
+        let mut pending = std::collections::HashMap::<_, Vec<(usize, C)>>::new();
+        for (i, t) in trades.iter().enumerate() {
+            // The lookup only narrows candidates. Full contract equality
+            // after stripping direction is required, including both legs.
+            let Some((terms, size, tag, sign)) = describe(t) else {
+                continue;
+            };
+            let bits = |x: f64| if x == 0. { 0 } else { x.to_bits() };
+            let key = |sign| (bits(size), bits(tag), sign);
+            if let Some(group) = pending.get_mut(&key(!sign))
+                && let Some(j) = group.iter().rposition(|(_, other)| *other == terms)
+            {
+                matched[group.swap_remove(j).0] = true;
+                matched[i] = true;
+            } else {
+                pending.entry(key(sign)).or_default().push((i, terms));
+            }
+        }
+        Self(matched)
+    }
+    pub(crate) fn swaps(trades: &[NettingSetSwap]) -> Self {
+        Self::find(trades, |s| {
+            let mut terms = s.clone();
+            let sign = s.is_payer ^ (s.notional < 0.);
+            terms.is_payer = false;
+            terms.notional = s.notional.abs();
+            Some((terms, s.notional.abs(), s.fixed_rate, sign))
+        })
+    }
+    #[inline]
+    pub(crate) fn keep(&self, i: usize) -> bool {
+        !self.0[i]
+    }
+    #[inline]
+    pub(crate) fn net<T: Real>(&self, i: usize, x: T) -> T {
+        if self.keep(i) || !x.all_lanes_finite() {
+            x
+        } else {
+            T::zero()
+        }
+    }
+}
+
+/// Legacy Hull–White swap proxy. Each horizon starts with a par
+/// floating leg, including between coupon dates. Use the CAM cube
+/// for valuations that retain the last reset on simulated paths.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NettingSetSwap {
     pub notional: f64,
@@ -51,16 +110,55 @@ struct AffineCoupon<T: Real> {
 
 #[derive(Clone, Debug)]
 struct AffineSwap<T: Real> {
+    end: f64,
     notional: T,
     fixed_payer: bool,
     coupons: Vec<AffineCoupon<T>>,
+}
+
+// Switch below one tenth of a basis point of accrued interest.
+pub(crate) const SMALL_INTEREST: f64 = 1e-5;
+// A rounded affine bond can be 1 even when its interest is material.
+fn floating_value<T: Real>(
+    model: &HullWhite1F<T>,
+    curve: &impl YieldTermStructure<T>,
+    t: f64,
+    end: f64,
+    discount: T,
+    rate: impl FnOnce() -> T,
+) -> T {
+    if (1. - discount.val()).abs() > SMALL_INTEREST || !discount.all_lanes_finite() {
+        return T::one() - discount;
+    }
+    let carry = if let Some(r) = curve.flat_zero_rate() {
+        r * (end - t)
+    } else {
+        ql_curves::log_discount_ratio(
+            curve,
+            t,
+            curve.discount_factor(t),
+            end,
+            curve.discount_factor(end),
+        )
+    };
+    let b = model.b_factor(t, end);
+    let variance = hw_variance_factor(model.a, T::from_f64(t)) * model.sigma * model.sigma;
+    let growth = carry + b * (rate() - curve.instantaneous_forward(t) + variance * b * 0.5);
+    -(-growth).exp_m1()
 }
 
 /// Evaluate the two antithetic affine states while sharing the deterministic
 /// exponential factor for each coupon.  The reciprocal is the exact AD
 /// counterpart of the second antithetic exponential and avoids a second
 /// `exp` call in the path hot loop.
-fn affine_swap_npv_antithetic<T: Real>(swap: &AffineSwap<T>, alpha: T, x: T) -> (T, T) {
+fn affine_swap_npv_antithetic<T: Real>(
+    swap: &AffineSwap<T>,
+    alpha: T,
+    x: T,
+    model: &HullWhite1F<T>,
+    curve: &impl YieldTermStructure<T>,
+    t: f64,
+) -> (T, T) {
     if swap.coupons.is_empty() {
         return (T::zero(), T::zero());
     }
@@ -78,8 +176,8 @@ fn affine_swap_npv_antithetic<T: Real>(swap: &AffineSwap<T>, alpha: T, x: T) -> 
         last_plus = z_plus;
         last_minus = z_minus;
     }
-    let floating_plus = T::one() - last_plus;
-    let floating_minus = T::one() - last_minus;
+    let floating_plus = floating_value(model, curve, t, swap.end, last_plus, || alpha + x);
+    let floating_minus = floating_value(model, curve, t, swap.end, last_minus, || alpha - x);
     if swap.fixed_payer {
         (
             swap.notional * (floating_plus - fixed_plus),
@@ -107,13 +205,13 @@ impl NettingSetSwap {
                 let zcb = model.zcb_price(curve, t, tm, r_t);
                 fixed += T::from_f64(self.fixed_rate * self.accruals.get(i).copied().unwrap_or(1.))
                     * zcb;
-                last_zcb = Some(zcb);
+                last_zcb = Some((tm, zcb));
             }
         }
-        let Some(last) = last_zcb else {
+        let Some((end, last)) = last_zcb else {
             return T::zero();
         };
-        let floating = T::one() - last;
+        let floating = floating_value(model, curve, t, end, last, || r_t);
         let v = if self.is_payer {
             floating - fixed
         } else {
@@ -296,18 +394,11 @@ pub fn try_simulate_hw1f_exposure_cube<T: Real>(
     )
 }
 
-/// Simulate one or more legally distinct netting sets.  Each `AsRef` item is
-/// netted independently and occupies one cube slice.
-fn simulate_hw1f_netting_sets_cube<T: Real, S: AsRef<[NettingSetSwap]>>(
+pub(crate) fn hw_step_terms<T: Real>(
     model: &HullWhite1F<T>,
     curve: &impl YieldTermStructure<T>,
-    netting_sets: &[S],
-    mut c: NpvCube<T>,
-    seed: u64,
-) -> NpvCube<T> {
-    let times = &c.times;
-    let n_paths = c.n_paths;
-    let rng = ql_mc::PhiloxRng::new(seed);
+    times: &[f64],
+) -> Vec<(T, T, T)> {
     let mut step_terms = Vec::with_capacity(times.len());
     let mut prev = 0.0;
     for &tm in times {
@@ -321,6 +412,27 @@ fn simulate_hw1f_netting_sets_cube<T: Real, S: AsRef<[NettingSetSwap]>>(
         step_terms.push((e, sigma_std, alpha));
         prev = tm;
     }
+
+    step_terms
+}
+
+/// Simulate one or more legally distinct netting sets.  Each `AsRef` item is
+/// netted independently and occupies one cube slice.
+fn simulate_hw1f_netting_sets_cube<T: Real, S: AsRef<[NettingSetSwap]>>(
+    model: &HullWhite1F<T>,
+    curve: &impl YieldTermStructure<T>,
+    netting_sets: &[S],
+    mut c: NpvCube<T>,
+    seed: u64,
+) -> NpvCube<T> {
+    let times = &c.times;
+    let n_paths = c.n_paths;
+    let rng = ql_mc::PhiloxRng::new(seed);
+    let step_terms = hw_step_terms(model, curve, times);
+    let pairs: Vec<_> = netting_sets
+        .iter()
+        .map(|ns| OffsetPairs::swaps(ns.as_ref()))
+        .collect();
 
     // All terms depending only on the time step, netting set, and swap are
     // built once.  Path simulation only evaluates the affine state factor.
@@ -354,6 +466,7 @@ fn simulate_hw1f_netting_sets_cube<T: Real, S: AsRef<[NettingSetSwap]>>(
                                 })
                                 .collect();
                             AffineSwap {
+                                end: swap.payment_times.last().copied().unwrap_or(t),
                                 notional: T::from_f64(swap.notional),
                                 fixed_payer: swap.is_payer,
                                 coupons,
@@ -375,10 +488,11 @@ fn simulate_hw1f_netting_sets_cube<T: Real, S: AsRef<[NettingSetSwap]>>(
             for (ns, swaps) in affine_swaps.iter().enumerate() {
                 let mut net_plus = T::zero();
                 let mut net_minus = T::zero();
-                for swap in &swaps[k] {
-                    let (plus, minus) = affine_swap_npv_antithetic(swap, *alpha, x);
-                    net_plus += plus;
-                    net_minus += minus;
+                for (i, swap) in swaps[k].iter().enumerate() {
+                    let (plus, minus) =
+                        affine_swap_npv_antithetic(swap, *alpha, x, model, curve, c.times[k]);
+                    net_plus += pairs[ns].net(i, plus);
+                    net_minus += pairs[ns].net(i, minus);
                 }
                 let slice = c.time_slice_mut(ns, k);
                 if plus_path < n_paths {

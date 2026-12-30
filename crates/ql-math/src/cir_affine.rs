@@ -111,6 +111,87 @@ impl Coordinates {
             long(a, v, self.w)
         }
     }
+
+    fn nested<T: Real>(&self, k: T, s: T, tau: T) -> [T; 3] {
+        // Hold the normalization and the evaluation time fixed for parameter
+        // risk, including at the short/long and max(kappa, sigma) boundaries.
+        let a = T::sum_products(&[(self.l, [k - k.val()])]) + self.a;
+        let v = T::sum_products(&[(self.l * self.l * 0.5, [s, s])]);
+        let [b, i, log_d] = self.evaluate(a, (v - v.val()) + self.v);
+        let b = T::sum_products(&[(self.l, [b])]);
+        let i = T::sum_products(&[(self.l * tau.val(), [i])]);
+        if !tau.has_nonzero_derivative_lanes() {
+            return [b, i, log_d.exp()];
+        }
+
+        let h = tau - tau.val();
+        let d = Wide::from_log_product(1., log_d.val());
+        if d.is_zero() {
+            return [b, i + b * h, T::zero()];
+        }
+
+        // D = B' = exp(−k t − s² I). Separate the two exponent increments
+        // so a small volatility correction survives the contact k t = 1.
+        let unit = Wide::from_f64(1.);
+        let w = T::sum_products(&[(unit, [s, s, i])]);
+        let drift = (-(k - k.val()) * tau.val()).exp();
+        let vol = (-(w - w.val())).exp();
+
+        // D' = −g D, g = k + s² B, g' = s² D. Generate the Taylor
+        // coefficients of D(t+h)/D(t) in normalized time. The factored
+        // quadratic preserves the inflection at k=s and t close to zero.
+        // For pure maturity risk keep even tiny speeds in the external
+        // coefficient. Dividing a live parameter by that small scale can
+        // overflow its higher derivatives before contraction.
+        let floor = if k.has_nonzero_derivative_lanes() || s.has_nonzero_derivative_lanes() {
+            1.
+        } else {
+            f64::MIN_POSITIVE
+        };
+        let rate = k.val().max(s.val()).max(floor);
+        let (a, v) = (k / rate, s / rate);
+        let x = v * (s * b);
+        let g = a + x;
+        let hess = (a - v) * (a + v) + x * (a * 3. + x * 1.5);
+        let gp = v * v * log_d.exp();
+        let mut coeff = vec![T::one(), -g, hess * 0.5];
+        for n in 3..=T::derivative_order() {
+            let square = (1..n).fold(T::zero(), |sum, j| {
+                sum + coeff[j - 1] * coeff[n - 1 - j] / j as f64
+            });
+            coeff.push(-(g * coeff[n - 1] + gp * square) / n as f64);
+        }
+
+        // Integrate zero, one or two times for D, B and I. Contract the
+        // powers of h against D before rounding, even when D underflows.
+        let increment = |integrations: usize| {
+            let one = T::one();
+            let mut powers = [one; 4];
+            powers[..integrations].fill(h);
+            let mut scale = d;
+            let mut terms = Vec::new();
+            for (n, &c) in coeff.iter().enumerate().take(coeff.len() - integrations) {
+                let mut weight = if n == 1 { -d } else { scale };
+                for j in n + 1..=n + integrations {
+                    weight = weight / j as f64;
+                }
+                let [h1, h2, h3, h4] = powers;
+                let mut add = |a, b, c| {
+                    terms.push((weight, [drift, vol, a, b, c, h1, h2, h3, h4]));
+                };
+                if n == 1 {
+                    add(k, one, one);
+                    add(s, s, b);
+                } else {
+                    add(c, one, one);
+                }
+                scale = scale * rate;
+                powers[(n + integrations) % powers.len()] *= h;
+            }
+            T::sum_products(&terms)
+        };
+        [b + increment(1), i + b * h + increment(2), increment(0)]
+    }
 }
 
 /// Solve the CIR Riccati equation with time and both parameters live. Boundary
@@ -132,6 +213,8 @@ pub fn cir_riccati<T: Real>(kappa: T, sigma: T, tau: T) -> Result<CirRiccati<T>,
         let [b, integral, b_prime] = if !inputs.iter().any(Real::has_nonzero_derivative_lanes) {
             let [b, i, ld] = c.evaluate(c.a, c.v);
             [(scales[0] * b).to_f64(), (scales[1] * i).to_f64(), ld.exp()].map(T::from_f64)
+        } else if T::derivative_order() > 2 {
+            c.nested(kappa, sigma, tau)
         } else {
             let f = c.evaluate(Dual2::<2>::variable(c.a, 0), Dual2::variable(c.v, 1));
             let val = [

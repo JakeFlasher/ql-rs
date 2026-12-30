@@ -9,8 +9,7 @@
 
 use crate::bespoke_copula::{ConditionalScenario, build_non_mo_scenarios};
 use crate::{CreditError, FactorCopulaFamily, InhomogeneousIssuerSpec};
-use ql_ad::{Real, try_ift_lift_1d};
-use ql_math::brent_solve;
+use ql_ad::{Real, try_ift_lift_1d_iterated};
 
 /// 8-point Gauss–Legendre nodes and weights on `[-1, 1]` (exact to degree 15).
 const GL8_X: [f64; 8] = [
@@ -95,10 +94,10 @@ struct PreparedPool<T: Real> {
     groups: Vec<WeightedGroup<T>>,
     w_min_det: T,
     w_max_att: T,
-    min_step: f64,
+    min_step: T,
     log_p_survive: T,
     log_p_default: T,
-    any_random: bool,
+    max_step: f64,
     c0: [T; 6],
 }
 
@@ -112,10 +111,10 @@ fn prepare_pool<T: Real>(
     let mut groups: Vec<WeightedGroup<T>> = Vec::new();
     let mut w_min_det = T::zero();
     let mut w_max_att = T::zero();
-    let mut min_step = f64::INFINITY;
+    let mut min_step = T::zero();
     let mut log_p_survive = T::zero();
     let mut log_p_default = T::zero();
-    let mut any_random = false;
+    let mut max_step = 0.0_f64;
     let mut c0 = [T::zero(); 6];
 
     for (&p, &w) in cond_probs.iter().zip(lgd_weights) {
@@ -138,8 +137,10 @@ fn prepare_pool<T: Real>(
             c0[0] += w;
             continue;
         }
-        any_random = true;
-        min_step = min_step.min(wv);
+        max_step = max_step.max(wv);
+        if min_step.val() == 0.0 || wv < min_step.val() {
+            min_step = w;
+        }
         log_p_survive += (-p).ln_1p();
         log_p_default += p.ln();
 
@@ -175,6 +176,10 @@ fn prepare_pool<T: Real>(
         }
     }
 
+    if !w_max_att.all_lanes_finite() {
+        return Err(CreditError::InvalidInput);
+    }
+
     Ok(PreparedPool {
         groups,
         w_min_det,
@@ -182,9 +187,28 @@ fn prepare_pool<T: Real>(
         min_step,
         log_p_survive,
         log_p_default,
-        any_random,
+        max_step,
         c0,
     })
+}
+
+// Compute both tails of the tilted Bernoulli law directly. Neither
+// expm1(u) + 1 nor 1 - q retains the small tail under extreme tilts.
+fn tilted_pair<T: Real>(p: T, u: T) -> (T, T) {
+    let (a, b) = if u.val().abs() > 700.0 {
+        let log_odds = p.ln() - (-p).ln_1p() + u;
+        if log_odds.val() < 0.0 {
+            (log_odds.exp(), T::one())
+        } else {
+            (T::one(), (-log_odds).exp())
+        }
+    } else if u.val() < 0.0 {
+        (p * u.exp(), T::one() - p)
+    } else {
+        (p, (T::one() - p) * (-u).exp())
+    };
+    let sum = a + b;
+    (a / sum, b / sum)
 }
 
 fn cgf_jet_iter<T: Real>(
@@ -199,18 +223,16 @@ fn cgf_jet_iter<T: Real>(
     let mut k4 = T::zero();
     for (p, w, m) in groups {
         let u = s * w;
-        let q = if u.val() <= 1.0 {
-            let em1 = u.exp_m1();
-            k0 += (p * em1).ln_1p() * m;
-            let pe = p * (em1 + T::one());
-            pe / (T::one() - p + pe)
+        let (q, r) = tilted_pair(p, u);
+        let log_mgf = if u.val().abs() <= 1.0 {
+            (p * u.exp_m1()).ln_1p()
+        } else if q.val() < 0.5 {
+            (-p).ln_1p() - (-q).ln_1p()
         } else {
-            let em = (-u).exp();
-            let denom = p + (T::one() - p) * em;
-            k0 += (u + denom.ln()) * m;
-            p / denom
+            u + p.ln() - q.ln()
         };
-        let v = q * (T::one() - q);
+        k0 += log_mgf * m;
+        let v = q * r;
         let w2 = w * w;
         let w3 = w2 * w;
         let w4 = w2 * w2;
@@ -230,20 +252,34 @@ fn cgf_jet_prepared<T: Real>(pool: &PreparedPool<T>, s: T) -> CumulantJet<T> {
     )
 }
 
-fn cgf_f64_grouped(pool: &PreparedPool<impl Real>, s: f64) -> CumulantJet<f64> {
-    cgf_jet_iter(
-        pool.w_min_det.val(),
-        pool.groups
-            .iter()
-            .map(|g| (g.prob.val(), g.weight.val(), g.mult)),
-        s,
-    )
+// Work relative to the closer endpoint. Near full loss the equation
+// in survival probabilities avoids subtracting two almost equal totals.
+fn saddle_equation<T: Real>(
+    groups: impl Iterator<Item = (T, T, f64)>,
+    upper: bool,
+    distance: T,
+    s: T,
+) -> (T, T) {
+    let mut moment = T::zero();
+    let mut slope = T::zero();
+    for (p, w, m) in groups {
+        let (q, r) = tilted_pair(p, w * s);
+        moment += w * (if upper { r } else { q }) * m;
+        slope += w * w * (q * r) * m;
+    }
+    let f = if upper {
+        distance - moment
+    } else {
+        moment - distance
+    };
+    (f, slope)
 }
 
 /// Evaluate `K(s | Z) = \sum_i \ln(1 - p_i + p_i e^{s w_i})` and its first four
 /// derivatives in log-sum-exp stabilized form without `exp(+s w_i)` overflow.
 pub fn conditional_cgf_jet<T: Real>(cond_probs: &[T], lgd_weights: &[T], s: T) -> CumulantJet<T> {
-    let Ok(pool) = prepare_pool(cond_probs, lgd_weights) else {
+    let Ok(pool) = ql_ad::TapeScope::rollback_on_err(|| prepare_pool(cond_probs, lgd_weights))
+    else {
         let nan = T::from_f64(f64::NAN);
         return CumulantJet {
             k0: nan,
@@ -264,86 +300,124 @@ fn find_saddlepoint_prepared<T: Real>(
     let x0 = target_loss.val();
     let w_min = pool.w_min_det.val();
     let w_max = pool.w_max_att.val();
-    if !(x0 > w_min && x0 < w_max) || !pool.any_random {
+    if !(x0 > w_min && x0 < w_max) || pool.groups.is_empty() {
         return Err(CreditError::InvalidInput);
     }
-    let mu0 = pool.c0[0].val();
-    let k2_0 = pool.c0[1].val();
-    if k2_0 <= 0.0 {
-        return Err(CreditError::InvalidInput);
+    let upper = w_max - x0 < x0 - w_min;
+    let distance = if upper {
+        pool.w_max_att - target_loss
+    } else {
+        target_loss - pool.w_min_det
+    };
+    let evaluate = |s| {
+        saddle_equation(
+            pool.groups
+                .iter()
+                .map(|g| (g.prob.val(), g.weight.val(), g.mult)),
+            upper,
+            distance.val(),
+            s,
+        )
+    };
+    let (f0, slope0) = evaluate(0.0);
+    let tol = (16.0 * f64::EPSILON) * distance.val();
+    let failure = || CreditError::Solver("saddlepoint equation did not converge".into());
+    if !f0.is_finite() {
+        return Err(failure());
     }
-
-    let s_star = if (x0 - mu0).abs() <= 4.0 * f64::EPSILON * (1.0 + mu0) {
+    let s_star = if f0.abs() <= tol {
         0.0
     } else {
-        let dir = (x0 - mu0).signum();
-        let guess0 = (x0 - mu0) / k2_0;
-        let mut step = guess0
-            .abs()
-            .clamp(1e-4 / pool.min_step, 4.0 / pool.min_step);
-        let (mut lo, mut hi) = if dir > 0.0 {
-            let mut a = 0.0;
-            let mut b = step;
-            for _ in 0..64 {
-                if cgf_f64_grouped(pool, b).k1 >= x0 {
-                    break;
-                }
-                a = b;
-                step *= 2.0;
-                b += step;
+        let dir = -f0.signum();
+        let initial = (f0 / slope0).abs();
+        let mut lo = 0.0;
+        let mut hi = initial
+            .clamp(1e-4 / pool.max_step, 4.0 / pool.max_step)
+            .min(f64::MAX);
+        while evaluate(dir * hi).0 * dir < 0.0 {
+            if hi == f64::MAX {
+                return Err(failure());
             }
-            (a, b)
-        } else {
-            let mut b = 0.0;
-            let mut a = -step;
-            for _ in 0..64 {
-                if cgf_f64_grouped(pool, a).k1 <= x0 {
-                    break;
-                }
-                b = a;
-                step *= 2.0;
-                a -= step;
+            lo = hi;
+            hi = (hi * 2.0).min(f64::MAX);
+        }
+        let mut s = initial.clamp(lo, hi);
+        let mut iterations = 0;
+        loop {
+            let (f, slope) = evaluate(dir * s);
+            if !f.is_finite() || iterations >= 128 {
+                return Err(failure());
             }
-            (a, b)
-        };
-        let mut s = guess0.clamp(lo + 0.1 * (hi - lo), hi - 0.1 * (hi - lo));
-        for _ in 0..64 {
-            let jet = cgf_f64_grouped(pool, s);
-            let f = jet.k1 - x0;
-            if f.abs() <= 1e-14 * (1.0 + x0) || (hi - lo) <= 4.0 * f64::EPSILON * (1.0 + s.abs()) {
-                break;
+            if f.abs() <= tol {
+                break dir * s;
             }
-            if f < 0.0 {
+            if f * dir < 0.0 {
                 lo = s;
             } else {
                 hi = s;
             }
-            let cand = if jet.k2 > 0.0 {
-                s - f / jet.k2
+            let mid = lo.midpoint(hi);
+            if mid == lo || mid == hi {
+                // Both adjacent representable endpoints bracket the root.
+                break dir
+                    * if evaluate(dir * lo).0.abs() <= evaluate(dir * hi).0.abs() {
+                        lo
+                    } else {
+                        hi
+                    };
+            }
+            let newton = s - f * dir / slope;
+            s = if newton > lo
+                && newton < hi
+                && (iterations < 8 || (newton - mid).abs() < 0.4 * (hi - lo))
+            {
+                newton
             } else {
-                f64::NAN
+                mid
             };
-            s = if cand > lo && cand < hi {
-                cand
-            } else {
-                0.5 * (lo + hi)
-            };
+            iterations += 1;
         }
-        s
     };
 
     if !need_ad && !target_loss.has_nonzero_derivative_lanes() {
         return Ok(T::from_f64(s_star));
     }
-    let k3_star = cgf_f64_grouped(pool, s_star).k3;
-    let jet_at_star = cgf_jet_prepared(pool, T::from_f64(s_star));
-    try_ift_lift_1d(
-        s_star,
-        |s_t| cgf_jet_prepared(pool, s_t).k1 - target_loss,
-        jet_at_star.k2,
-        k3_star,
-    )
+    let slope = evaluate(s_star).1;
+    try_ift_lift_1d_iterated(s_star, slope, |s| {
+        let f = saddle_equation(
+            pool.groups.iter().map(|g| (g.prob, g.weight, g.mult)),
+            upper,
+            distance,
+            s,
+        )
+        .0;
+        f - f.val()
+    })
     .map_err(|_| CreditError::Solver("singular saddlepoint IFT".into()))
+}
+
+fn conditional_evaluation<T: Real>(
+    cond_probs: &[T],
+    lgd_weights: &[T],
+    value: T,
+    evaluate: impl FnOnce(&PreparedPool<T>, T, bool) -> Result<T, CreditError>,
+) -> Result<T, CreditError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !value.all_lanes_finite() {
+            return Err(CreditError::InvalidInput);
+        }
+        let pool = prepare_pool(cond_probs, lgd_weights)?;
+        let need_ad = value.has_nonzero_derivative_lanes()
+            || cond_probs
+                .iter()
+                .chain(lgd_weights)
+                .any(|x| x.has_nonzero_derivative_lanes());
+        let result = evaluate(&pool, value, need_ad)?;
+        if !result.all_lanes_finite() {
+            return Err(CreditError::Solver("nonfinite saddlepoint result".into()));
+        }
+        Ok(result)
+    })
 }
 
 /// Solve `K'(\hat{s} | Z) = target_loss` via safeguarded Newton–Raphson and lift
@@ -353,16 +427,49 @@ pub fn find_saddlepoint<T: Real>(
     lgd_weights: &[T],
     target_loss: T,
 ) -> Result<T, CreditError> {
-    ql_ad::TapeScope::rollback_on_err(|| {
-        if !target_loss.all_lanes_finite() {
-            return Err(CreditError::InvalidInput);
+    conditional_evaluation(
+        cond_probs,
+        lgd_weights,
+        target_loss,
+        find_saddlepoint_prepared,
+    )
+}
+
+// There is no need to approximate a law with at most four atoms.
+fn small_loss_payoff<T: Real>(pool: &PreparedPool<T>, f: impl Fn(T) -> T) -> Option<T> {
+    let base = pool.w_min_det;
+    let (a, b) = match pool.groups.as_slice() {
+        [a] if a.mult == 1.0 => {
+            return Some((T::one() - a.prob) * f(base) + a.prob * f(base + a.weight));
         }
-        let pool = prepare_pool(cond_probs, lgd_weights)?;
-        let need_ad = T::needs_second_order()
-            || cond_probs.iter().any(|x| x.has_nonzero_derivative_lanes())
-            || lgd_weights.iter().any(|x| x.has_nonzero_derivative_lanes());
-        find_saddlepoint_prepared(&pool, target_loss, need_ad)
-    })
+        [a] if a.mult == 2.0 => (a, a),
+        [a, b] if a.mult == 1.0 && b.mult == 1.0 => (a, b),
+        _ => return None,
+    };
+    let sa = T::one() - a.prob;
+    let sb = T::one() - b.prob;
+    Some(
+        sa * sb * f(base)
+            + a.prob * sb * f(base + a.weight)
+            + sa * b.prob * f(base + b.weight)
+            + a.prob * b.prob * f(pool.w_max_att),
+    )
+}
+
+fn bounded<T: Real>(value: T, upper: T) -> Result<T, CreditError> {
+    let tol = (64.0 * f64::EPSILON) * upper.val();
+    if !value.all_lanes_finite() || value.val() < -tol || value.val() > upper.val() + tol {
+        return Err(CreditError::Solver(
+            "saddlepoint approximation outside payoff bounds".into(),
+        ));
+    }
+    if value.val() < 0.0 {
+        Ok(T::zero())
+    } else if value.val() > upper.val() {
+        Ok(upper)
+    } else {
+        Ok(value)
+    }
 }
 
 fn tail_prepared<T: Real>(
@@ -376,13 +483,18 @@ fn tail_prepared<T: Real>(
     if x0 < w_min {
         return Ok(T::one());
     }
-    if x0 >= w_max || !pool.any_random {
+    if x0 >= w_max || pool.groups.is_empty() {
         return Ok(T::zero());
     }
-    if x0 <= w_min + 0.5 * pool.min_step {
+    if let Some(value) =
+        small_loss_payoff(pool, |l| if l.val() > x0 { T::one() } else { T::zero() })
+    {
+        return Ok(value);
+    }
+    if x0 < w_min + pool.min_step.val() {
         return Ok(-pool.log_p_survive.exp_m1());
     }
-    if x0 >= w_max - 0.5 * pool.min_step {
+    if x0 >= w_max - pool.min_step.val() {
         return Ok(pool.log_p_default.exp());
     }
 
@@ -391,7 +503,7 @@ fn tail_prepared<T: Real>(
     let sigma = c0[1].sqrt();
     let t = s_hat * sigma;
 
-    if t.val().abs() < 1e-3 {
+    let tail = if t.val().abs() < 1e-3 && s_hat.val().abs() * pool.max_step < 0.01 {
         let s2 = c0[1];
         let s3 = s2 * sigma;
         let s4 = s2 * s2;
@@ -416,7 +528,7 @@ fn tail_prepared<T: Real>(
         let h = h_sq.sqrt();
         let w_hat = t * g;
         let correction = diff_over_t / (g * h * (g + h));
-        Ok((-w_hat).norm_cdf() + w_hat.norm_pdf() * correction)
+        (-w_hat).norm_cdf() + w_hat.norm_pdf() * correction
     } else {
         let jet = cgf_jet_prepared(pool, s_hat);
         let two_psi = (s_hat * loss - jet.k0) * 2.0;
@@ -428,27 +540,21 @@ fn tail_prepared<T: Real>(
         let sign = if s_hat.val() >= 0.0 { 1.0 } else { -1.0 };
         let w_hat = two_psi.sqrt() * sign;
         let u_hat = s_hat * jet.k2.sqrt();
-        Ok((-w_hat).norm_cdf() + w_hat.norm_pdf() * (T::one() / u_hat - T::one() / w_hat))
-    }
+        (-w_hat).norm_cdf() + w_hat.norm_pdf() * (T::one() / u_hat - T::one() / w_hat)
+    };
+    bounded(tail, T::one())
 }
 
 /// Conditional Lugannani–Rice tail probability `P(L > loss | Z)` with smooth
 /// removable-singularity series around `loss = E[L | Z]` and exact boundary atoms.
+/// Pools with one or two random losses use the exact discrete law. A materially
+/// negative or above-one skew correction returns a solver error.
 pub fn conditional_lugannani_rice_tail<T: Real>(
     cond_probs: &[T],
     lgd_weights: &[T],
     loss: T,
 ) -> Result<T, CreditError> {
-    ql_ad::TapeScope::rollback_on_err(|| {
-        if !loss.all_lanes_finite() {
-            return Err(CreditError::InvalidInput);
-        }
-        let pool = prepare_pool(cond_probs, lgd_weights)?;
-        let need_ad = T::needs_second_order()
-            || cond_probs.iter().any(|x| x.has_nonzero_derivative_lanes())
-            || lgd_weights.iter().any(|x| x.has_nonzero_derivative_lanes());
-        tail_prepared(&pool, loss, need_ad)
-    })
+    conditional_evaluation(cond_probs, lgd_weights, loss, tail_prepared)
 }
 
 fn integrate_gl8<T: Real>(
@@ -460,7 +566,7 @@ fn integrate_gl8<T: Real>(
         return Ok(T::zero());
     }
     let half = (b - a) * 0.5;
-    let mid = (a + b) * 0.5;
+    let mid = a + half;
     let mut sum = T::zero();
     for (&x, &w) in GL8_X.iter().zip(&GL8_W) {
         let node = mid + half * x;
@@ -480,40 +586,21 @@ fn integrate_tail_on<T: Real>(
     if b0 <= a0 {
         return Ok(T::zero());
     }
-    let mu0 = pool.c0[0].val();
-    let sd0 = pool.c0[1].val().sqrt().max(pool.min_step);
-    // Collect constant primal interior split landmarks in `(a0, b0)` so steep regions near `mu0`
-    // are resolved accurately without introducing parameter-dependent kinks.
-    let mut knots = Vec::with_capacity(8);
-    for cand in [
-        mu0 - 5.0 * sd0,
-        mu0 - 2.0 * sd0,
-        mu0,
-        mu0 + 2.0 * sd0,
-        mu0 + 5.0 * sd0,
-        mu0 + 12.0 * sd0,
-        mu0 + 25.0 * sd0,
-    ] {
-        if cand > a0 + 1e-12 && cand < b0 - 1e-12 {
-            knots.push(cand);
-        }
-    }
-    knots.sort_by(f64::total_cmp);
-    knots.dedup_by(|x, y| (*x - *y).abs() <= 1e-10);
-
+    let mu = pool.c0[0];
+    let sd = pool.c0[1].sqrt().max_val(pool.min_step);
+    // Keep both the loss step and interior quadrature splits active on
+    // smooth branches, including when a single exposure changes.
     let mut total = T::zero();
     let mut cur = lo;
-    for &k in &knots {
-        if cur.val() > mu0 && tail_prepared(pool, cur, false)?.val() <= 1e-15 {
-            return Ok(total);
+    for z in [-5.0, -2.0, 0.0, 2.0, 5.0, 12.0, 25.0] {
+        let next = mu + sd * z;
+        if next.val() <= cur.val() || next.val() >= b0 {
+            continue;
         }
-        let next = T::from_f64(k);
         total += integrate_gl8(cur, next, |x| tail_prepared(pool, x, need_ad))?;
         cur = next;
     }
-    if !(cur.val() > mu0 && tail_prepared(pool, cur, false)?.val() <= 1e-15) {
-        total += integrate_gl8(cur, hi, |x| tail_prepared(pool, x, need_ad))?;
-    }
+    total += integrate_gl8(cur, hi, |x| tail_prepared(pool, x, need_ad))?;
     Ok(total)
 }
 
@@ -527,34 +614,36 @@ fn stop_loss_prepared<T: Real>(
     if k0 <= pool.w_min_det.val() {
         return Ok(mu - strike);
     }
-    if k0 >= pool.w_max_att.val() || !pool.any_random {
+    if k0 >= pool.w_max_att.val() || pool.groups.is_empty() {
         return Ok(T::zero());
     }
 
-    let lo_atom = pool.w_min_det.val() + 0.5 * pool.min_step;
-    let hi_atom = pool.w_max_att.val() - 0.5 * pool.min_step;
-    if hi_atom <= lo_atom {
-        let p_jump = -pool.log_p_survive.exp_m1();
-        return Ok((pool.w_max_att - strike) * p_jump);
+    if let Some(value) = small_loss_payoff(pool, |l| (l - strike).max_val(T::zero())) {
+        return Ok(value);
+    }
+    let step = pool.min_step;
+    let (lo, hi) = (pool.w_min_det + step, pool.w_max_att - step);
+    let p_any = -pool.log_p_survive.exp_m1();
+    let p_all = pool.log_p_default.exp();
+    // Below the smallest possible jump only the zero-loss atom matters.
+    // The top strip is paid exclusively by the joint-default atom.
+    let first = |k: T| (mu - pool.w_min_det) - p_any * (k - pool.w_min_det);
+    let last = |k: T| p_all * (pool.w_max_att - k);
+    if k0 <= lo.val() {
+        return Ok(first(strike).max_val(T::zero()));
+    }
+    if k0 >= hi.val() {
+        return Ok(last(strike));
     }
 
-    let top_cap = pool.w_max_att - pool.min_step * 0.5;
-    if k0 >= hi_atom {
-        return Ok((pool.w_max_att - strike) * pool.log_p_default.exp());
-    }
-    if k0 >= lo_atom {
-        let tail_int = integrate_tail_on(pool, strike, top_cap, need_ad)?;
-        return Ok(tail_int + pool.log_p_default.exp() * (pool.min_step * 0.5));
-    }
-
-    // Linearly bridge `[w_min_det, w_min_det + 0.5 * min_step]` from exact `C(w_min_det) = mu - w_min_det`
-    // to `C(lo_bound)` since no discrete support points lie strictly inside that first half-step.
-    let lo_bound = pool.w_min_det + pool.min_step * 0.5;
-    let c_lo = integrate_tail_on(pool, lo_bound, top_cap, need_ad)?
-        + pool.log_p_default.exp() * (pool.min_step * 0.5);
-    let c_start = mu - pool.w_min_det;
-    let frac = (strike - pool.w_min_det) / (0.5 * pool.min_step);
-    Ok(c_start + frac * (c_lo - c_start))
+    // The exact endpoint calls and their one-sided slopes bound every
+    // convex call curve between them. Enforce those bounds on the integral
+    // so attaching immediately above an exact strip cannot increase the call.
+    let (left, right) = (first(lo), last(hi));
+    let lower = first(strike).max_val(last(strike));
+    let upper = right + (left - right) * ((hi - strike) / (hi - lo));
+    let value = integrate_tail_on(pool, strike, hi, need_ad)? + right;
+    Ok(value.min_val(upper).max_val(lower))
 }
 
 /// Conditional call expectation `C(K | Z) = E[\max(L - K, 0) | Z]`.
@@ -563,30 +652,54 @@ pub fn conditional_stop_loss<T: Real>(
     lgd_weights: &[T],
     strike: T,
 ) -> Result<T, CreditError> {
-    ql_ad::TapeScope::rollback_on_err(|| {
-        if !strike.all_lanes_finite() {
-            return Err(CreditError::InvalidInput);
-        }
-        let pool = prepare_pool(cond_probs, lgd_weights)?;
-        let need_ad = T::needs_second_order()
-            || cond_probs.iter().any(|x| x.has_nonzero_derivative_lanes())
-            || lgd_weights.iter().any(|x| x.has_nonzero_derivative_lanes());
-        stop_loss_prepared(&pool, strike, need_ad)
+    conditional_evaluation(cond_probs, lgd_weights, strike, |pool, strike, need_ad| {
+        let loss = stop_loss_prepared(pool, strike, need_ad)?;
+        let upper = (pool.w_max_att - strike).max_val(T::zero());
+        bounded(loss, upper)
     })
 }
 
 fn tranche_loss_prepared<T: Real>(
     pool: &PreparedPool<T>,
-    attachment: T,
-    detachment: T,
+    a: T,
+    d: T,
     need_ad: bool,
+    fraction: bool,
 ) -> Result<T, CreditError> {
-    if detachment.val() <= attachment.val() {
+    let width = d - a;
+    let normalize = |x: T| if fraction { x / width } else { x };
+    let full = if fraction { T::one() } else { width };
+    if a.val() >= pool.w_max_att.val() {
         return Ok(T::zero());
     }
-    let c1 = stop_loss_prepared(pool, attachment, need_ad)?;
-    let c2 = stop_loss_prepared(pool, detachment, need_ad)?;
-    Ok(c1 - c2)
+    if d.val() <= pool.w_min_det.val() {
+        return Ok(full);
+    }
+    if let Some(value) = small_loss_payoff(pool, |l| {
+        normalize((l - a).max_val(T::zero()).min_val(width))
+    }) {
+        return Ok(value);
+    }
+    let lo = pool.w_min_det + pool.min_step;
+    let hi = pool.w_max_att - pool.min_step;
+    if d.val() <= lo.val() {
+        let sure = normalize((pool.w_min_det - a).max_val(T::zero()));
+        return Ok((-pool.log_p_survive.exp_m1()).mul_add(full - sure, sure));
+    }
+    if a.val() >= hi.val() {
+        return Ok(pool.log_p_default.exp() * normalize(d.min_val(pool.w_max_att) - a));
+    }
+    // Integrate a narrow interior strip in its own coordinates. Two
+    // independently rounded calls can carry no common significant digits.
+    if width.val() <= f64::EPSILON.sqrt() * pool.min_step.val() {
+        let mean = integrate_gl8(T::zero(), T::one(), |u| {
+            tail_prepared(pool, width.mul_add(u, a), need_ad)
+        })?;
+        return Ok(full * mean);
+    }
+    let c1 = stop_loss_prepared(pool, a, need_ad)?;
+    let c2 = stop_loss_prepared(pool, d, need_ad)?;
+    Ok(normalize(c1 - c2))
 }
 
 /// Saddlepoint portfolio credit loss model under conditional-independent factor copulas.
@@ -661,8 +774,15 @@ impl<T: Real> SaddlePointLossModel<T> {
             let mut has_ad_inputs = T::needs_second_order()
                 || lgd_weights.iter().any(|w| w.has_nonzero_derivative_lanes());
             let mut scenarios = Vec::with_capacity(raw_scenarios.len());
+            // Scale negligible-node pruning to the smallest issuer tail.
+            let min_tail = default_probs
+                .iter()
+                .map(|p| p.val().min(1.0 - p.val()))
+                .filter(|&p| p > 0.0)
+                .fold(1.0, f64::min);
             for sc in raw_scenarios {
-                if sc.weight.val() < 1e-16 && !sc.weight.has_nonzero_derivative_lanes() {
+                if sc.weight.val() <= 1e-16 * min_tail && !sc.weight.has_nonzero_derivative_lanes()
+                {
                     continue;
                 }
                 if sc.weight.has_nonzero_derivative_lanes()
@@ -700,13 +820,9 @@ impl<T: Real> SaddlePointLossModel<T> {
             let sp_copula = SaddlePointCopula::from_factor_family(copula)?;
             let mut sp_issuers = Vec::with_capacity(issuers.len());
             for iss in issuers {
-                let q = if let Some(curve) = &iss.survival_curve {
-                    T::one() - curve.survival_probability(horizon)
-                } else if let Some(&p) = iss.horizon_default_probs.first() {
-                    p
-                } else {
-                    return Err(CreditError::InvalidInput);
-                };
+                let q = iss
+                    .default_prob_at(0, horizon)
+                    .map_err(|_| CreditError::InvalidInput)?;
                 sp_issuers.push(SaddlePointIssuer {
                     notional_weight: iss.notional_weight,
                     recovery_rate: iss.recovery_rate,
@@ -733,8 +849,9 @@ impl<T: Real> SaddlePointLossModel<T> {
     pub fn max_loss(&self) -> T {
         self.lgd_weights
             .iter()
-            .copied()
-            .fold(T::zero(), |a, b| a + b)
+            .zip(&self.default_probs)
+            .filter(|&(_, p)| p.val() > 0.0)
+            .fold(T::zero(), |a, (&w, _)| a + w)
     }
 
     /// Unconditional portfolio exceedance probability `P(L > loss_fraction)`.
@@ -755,13 +872,17 @@ impl<T: Real> SaddlePointLossModel<T> {
                 let p_cond = tail_prepared(pool, loss_fraction, need_ad)?;
                 acc += *weight * p_cond;
             }
-            Ok(acc)
+            bounded(acc, T::one())
         })
     }
 
     /// Expected tranche loss `E[\min(\max(L - attachment, 0), detachment - attachment)]`
     /// expressed as a fraction of total portfolio notional (`0 <= attachment <= detachment <= 1`).
     pub fn expected_tranche_loss(&self, attachment: T, detachment: T) -> Result<T, CreditError> {
+        self.layer(attachment, detachment, false)
+    }
+
+    fn layer(&self, attachment: T, detachment: T, fraction: bool) -> Result<T, CreditError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             if !attachment.all_lanes_finite()
                 || !detachment.all_lanes_finite()
@@ -772,17 +893,28 @@ impl<T: Real> SaddlePointLossModel<T> {
                 return Err(CreditError::InvalidInput);
             }
             if (detachment - attachment).val() == 0.0 {
-                return Ok(T::zero());
+                return if fraction {
+                    Err(CreditError::InvalidInput)
+                } else {
+                    Ok(T::zero())
+                };
             }
             let need_ad = self.has_ad_inputs
                 || attachment.has_nonzero_derivative_lanes()
                 || detachment.has_nonzero_derivative_lanes();
             let mut acc = T::zero();
             for (weight, pool) in &self.scenarios {
-                let etl = tranche_loss_prepared(pool, attachment, detachment, need_ad)?;
+                let etl = tranche_loss_prepared(pool, attachment, detachment, need_ad, fraction)?;
                 acc += *weight * etl;
             }
-            Ok(acc)
+            bounded(
+                acc,
+                if fraction {
+                    T::one()
+                } else {
+                    detachment - attachment
+                },
+            )
         })
     }
 
@@ -792,47 +924,40 @@ impl<T: Real> SaddlePointLossModel<T> {
         attachment: T,
         detachment: T,
     ) -> Result<T, CreditError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            let width = detachment - attachment;
-            if !width.all_lanes_finite() || width.val() <= 0.0 {
-                return Err(CreditError::InvalidInput);
-            }
-            Ok(self.expected_tranche_loss(attachment, detachment)? / width)
-        })
+        self.layer(attachment, detachment, true)
     }
 }
 
 impl SaddlePointLossModel<f64> {
-    /// Portfolio loss fraction `q_\alpha` at confidence `\alpha \in (0, 1)` solving `P(L > q_\alpha) = 1 - \alpha`.
+    /// Least portfolio loss with cumulative probability at least `confidence`.
     pub fn var(&self, confidence: f64) -> Result<f64, CreditError> {
         if !confidence.is_finite() || !(0.0..1.0).contains(&confidence) {
             return Err(CreditError::InvalidInput);
         }
-        let target_tail = 1.0 - confidence;
-        let p_gt_zero = self.tail_probability(0.0)?;
-        if p_gt_zero <= target_tail {
+        let target = 1.0 - confidence;
+        if self.tail_probability(0.0)? <= target {
             return Ok(0.0);
         }
-        let max_l = self.max_loss();
-        let hi = max_l * (1.0 - 1e-12);
-        let p_hi = self.tail_probability(hi)?;
-        if p_hi >= target_tail {
-            return Ok(max_l);
+        let (mut lo, mut hi) = (0.0_f64, self.max_loss());
+        // The inverse of a discrete CDF is a lower bound search. Requiring
+        // equality to a target tail probability misses atoms and flat spans.
+        loop {
+            let mid = lo.midpoint(hi);
+            if mid == hi || mid == lo {
+                return Ok(hi);
+            }
+            if self.tail_probability(mid)? <= target {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
         }
-        brent_solve(
-            |x| self.tail_probability(x).unwrap_or(f64::NAN) - target_tail,
-            0.0,
-            hi,
-            1e-12,
-            200,
-        )
-        .map_err(|e| CreditError::Solver(e.to_string()))
     }
 
     /// Portfolio Expected Shortfall `ES_\alpha = q_\alpha + E[\max(L - q_\alpha, 0)] / (1 - \alpha)`.
     pub fn expected_shortfall(&self, confidence: f64) -> Result<f64, CreditError> {
         let q = self.var(confidence)?;
         let excess = self.expected_tranche_loss(q, 1.0)?;
-        Ok(q + excess / (1.0 - confidence))
+        bounded(q + excess / (1.0 - confidence), self.max_loss())
     }
 }

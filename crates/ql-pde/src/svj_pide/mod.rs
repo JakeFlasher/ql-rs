@@ -19,6 +19,7 @@
 pub mod american_and_barriers;
 pub mod cliquet_napoleon;
 pub mod jump_operator;
+mod rollback;
 
 pub use american_and_barriers::*;
 pub use cliquet_napoleon::*;
@@ -26,7 +27,7 @@ pub use jump_operator::*;
 
 use crate::{AdiScheme, SinhGrid1D};
 use ql_ad::Real;
-use ql_math::ou_moments::decay_ratio;
+use ql_math::ou_moments::{decay_moment2, decay_ratio};
 use ql_math::{Interpolator1D, NaturalCubicSpline};
 use ql_models::{BatesDoubleExpModel, BatesParams};
 use std::fmt;
@@ -336,8 +337,15 @@ impl<T: Real> SvjJumpIntensity<T> {
                 kappa_lambda,
                 theta_lambda,
             } => {
-                let t_clamped = if t.val() <= 0.0 { T::zero() } else { t };
-                *theta_lambda + (*lambda0 - *theta_lambda) * (-(*kappa_lambda) * t_clamped).exp()
+                if t.val() <= 0.0 {
+                    return *lambda0;
+                }
+                let x = *kappa_lambda * t;
+                if x.val() <= 0.5 {
+                    *lambda0 + (*lambda0 - *theta_lambda) * (-x).exp_m1()
+                } else {
+                    *theta_lambda + (*lambda0 - *theta_lambda) * (-x).exp()
+                }
             }
         }
     }
@@ -348,79 +356,88 @@ impl<T: Real> SvjJumpIntensity<T> {
             return T::zero();
         }
         match self {
-            Self::Constant(lam) => *lam * t,
+            Self::PiecewiseConstant {
+                knot_times,
+                intensities,
+            } => piecewise_integral(knot_times, intensities, T::zero(), t, None),
+            _ => self.step_average(T::zero(), t) * t,
+        }
+    }
+
+    /// Exact step-averaged intensity for physical times `0 <= t0 < t1`.
+    pub fn step_average(&self, t0: T, t1: T) -> T {
+        let dt = t1 - t0;
+        if dt.val() <= 0. {
+            return self.at(t0);
+        }
+        match self {
+            Self::Constant(l) => *l,
+            Self::PiecewiseConstant {
+                knot_times,
+                intensities,
+            } => piecewise_integral(knot_times, intensities, t0, t1, Some(dt)),
+            Self::MeanReverting {
+                kappa_lambda,
+                theta_lambda,
+                ..
+            } => {
+                let x = *kappa_lambda * dt;
+                let start = self.at(t0);
+                if x.val() <= 0.5 {
+                    start + (*theta_lambda - start) * x * decay_moment2(x)
+                } else {
+                    *theta_lambda + (start - *theta_lambda) * decay_ratio(x)
+                }
+            }
+        }
+    }
+
+    /// Largest intensity encountered before expiry, used for grid sizing.
+    pub fn max_primal(&self, expiry: f64) -> f64 {
+        match self {
+            Self::Constant(l) => l.val(),
             Self::PiecewiseConstant {
                 knot_times,
                 intensities,
             } => {
-                let tv = t.val();
-                let mut acc = T::zero();
-                let mut start = T::zero();
-                let mut start_f = 0.0;
-                for (i, &kt) in knot_times.iter().enumerate() {
-                    if kt <= start_f {
-                        continue;
-                    }
-                    let lam = intensities[i.min(intensities.len() - 1)];
-                    if tv <= kt {
-                        acc += lam * (t - start);
-                        return acc;
-                    }
-                    let end_t = T::from_f64(kt);
-                    acc += lam * (end_t - start);
-                    start = end_t;
-                    start_f = kt;
-                }
-                let lam_last = *intensities.last().unwrap();
-                acc + lam_last * (t - start)
+                let active = 1 + knot_times.partition_point(|&t| t < expiry);
+                intensities
+                    .iter()
+                    .take(active)
+                    .map(|l| l.val())
+                    .fold(0., f64::max)
             }
             Self::MeanReverting {
                 lambda0,
-                kappa_lambda,
                 theta_lambda,
-            } => t * (*theta_lambda + (*lambda0 - *theta_lambda) * decay_ratio(*kappa_lambda * t)),
-        }
-    }
-
-    /// Exact step-averaged intensity $\frac{1}{t_1 - t_0}\int_{t_0}^{t_1} \lambda(s)\,ds$
-    /// for physical interval $[t_0, t_1]$ with $0 \le t_0 < t_1$.
-    pub fn step_average(&self, t0: T, t1: T) -> T {
-        let dt = t1 - t0;
-        if dt.val() <= 0.0 {
-            return self.at(t0);
-        }
-        match self {
-            Self::Constant(lam) => *lam,
-            Self::PiecewiseConstant { .. } => {
-                (self.integrated_from_zero(t1) - self.integrated_from_zero(t0)) / dt
-            }
-            Self::MeanReverting {
-                lambda0,
                 kappa_lambda,
-                theta_lambda,
             } => {
-                let lam_t0 =
-                    *theta_lambda + (*lambda0 - *theta_lambda) * (-(*kappa_lambda) * t0).exp();
-                *theta_lambda + (lam_t0 - *theta_lambda) * decay_ratio(*kappa_lambda * dt)
+                let start = lambda0.val();
+                let rise = (theta_lambda.val() - start).max(0.);
+                start - rise * (-kappa_lambda.val() * expiry.max(0.)).exp_m1()
             }
         }
     }
+}
 
-    pub fn max_primal(&self, expiry: f64) -> f64 {
-        match self {
-            Self::Constant(l) => l.val(),
-            Self::PiecewiseConstant { intensities, .. } => {
-                intensities.iter().map(|l| l.val()).fold(0.0_f64, f64::max)
-            }
-            Self::MeanReverting {
-                lambda0,
-                theta_lambda,
-                ..
-            } => {
-                let _ = expiry;
-                lambda0.val().max(theta_lambda.val())
-            }
-        }
+// Integrate only the requested cells. Differencing two cumulative values
+// can erase a low-intensity interval after a much larger earlier jump rate.
+fn piecewise_integral<T: Real>(knots: &[f64], rates: &[T], t0: T, t1: T, span: Option<T>) -> T {
+    let mut i = knots.partition_point(|&t| t < t0.val());
+    let mut start = t0;
+    let mut total = T::zero();
+    loop {
+        let end = knots
+            .get(i)
+            .copied()
+            .filter(|&t| t < t1.val())
+            .map(T::from_f64);
+        let width = end.unwrap_or(t1) - start;
+        let weight = span.map_or(width, |dt| width / dt);
+        total += rates[i.min(rates.len() - 1)] * weight;
+        let Some(next) = end else { return total };
+        i += 1;
+        start = next;
     }
 }
 
@@ -441,6 +458,47 @@ pub struct SvjPideParams<T: Real = f64> {
 }
 
 impl<T: Real> SvjPideParams<T> {
+    // At a passive point mass J = 0 the jump integral and its reaction
+    // cancel exactly. Remove both before scheduling and operator splitting.
+    fn for_rollback(&self) -> Result<std::borrow::Cow<'_, Self>, SvjPideError> {
+        self.validate()?;
+        if let SvjJumpLaw::Merton { mu_j, sigma_j } = self.jump_law
+            && [mu_j, sigma_j]
+                .iter()
+                .all(|x| x.val() == 0. && !x.has_nonzero_derivative_lanes())
+        {
+            return Ok(std::borrow::Cow::Owned(Self {
+                intensity: SvjJumpIntensity::Constant(T::zero()),
+                ..*self
+            }));
+        }
+        Ok(std::borrow::Cow::Borrowed(self))
+    }
+
+    // Preserve the subnormal mesh guard without treating a positive
+    // horizon with finite integrated carry as immediate exercise.
+    fn at_expiry(&self, expiry: T) -> bool {
+        expiry.val() == 0. || (expiry.val().is_subnormal() && !self.deterministic())
+    }
+
+    // An active zero needs the regular solver for its one-sided sensitivities.
+    fn deterministic(&self) -> bool {
+        let zero = |x: T| x.val() == 0. && !x.has_nonzero_derivative_lanes();
+        zero(self.v0)
+            && (zero(self.kappa) || zero(self.theta))
+            && match &self.intensity {
+                SvjJumpIntensity::Constant(l) => zero(*l),
+                SvjJumpIntensity::PiecewiseConstant { intensities, .. } => {
+                    intensities.iter().copied().all(zero)
+                }
+                SvjJumpIntensity::MeanReverting {
+                    lambda0,
+                    kappa_lambda,
+                    theta_lambda,
+                } => zero(*lambda0) && (zero(*kappa_lambda) || zero(*theta_lambda)),
+            }
+    }
+
     /// Construct a Bates (Heston + Merton Gaussian jump) SVJ specification with constant intensity.
     #[allow(clippy::too_many_arguments)]
     pub fn bates(
@@ -600,8 +658,8 @@ pub enum MertonQuadratureMode {
     /// even on tight barrier corridors.
     #[default]
     AdaptiveCell,
-    /// Probabilists' Gauss–Hermite quadrature of given order mapped onto `SinhGrid1D`
-    /// with exact analytical wing tails.
+    /// Compatibility name for Gaussian-weighted quadrature on the interior
+    /// using mapped Gauss–Legendre nodes and analytical wing tails.
     GaussHermite(usize),
 }
 

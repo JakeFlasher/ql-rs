@@ -801,29 +801,45 @@ fn jy3f_floored_inflation_bond_and_cpi_coupon_pricer() {
         ModifiedFollowing,
     );
 
-    let bond = DatedFlooredInflationBond::from_schedule(
-        &sched,
-        DatedCpiLegTerms {
-            index: fx.idx.clone(),
-            tenor: Period::Months(6),
-            day_counter: fx.dc.clone(),
-            payment: pay,
-            ex_coupon: None,
-            observation_lag_months: 3,
-            interpolation: CpiInterpolation::Linear,
-            base: CpiCouponBase::ContractBaseDate(d(2025, 4, 15)),
-            notionals: vec![1_000.0],
-            real_rates: vec![0.0125],
-            gearings: vec![1.0],
-            spreads: vec![0.0],
-            caps: vec![None],
-            floors: vec![None],
-            strike_mode: CpiCouponStrikeMode::IndexRatio,
-            redemption: CpiLegRedemption::Full,
-        },
-        1.0,
-    )
-    .unwrap();
+    let make_bond = |base, notional| {
+        DatedFlooredInflationBond::from_schedule(
+            &sched,
+            DatedCpiLegTerms {
+                index: fx.idx.clone(),
+                tenor: Period::Months(6),
+                day_counter: fx.dc.clone(),
+                payment: pay,
+                ex_coupon: None,
+                observation_lag_months: 3,
+                interpolation: CpiInterpolation::Linear,
+                base,
+                notionals: vec![notional],
+                real_rates: vec![0.0125],
+                gearings: vec![1.0],
+                spreads: vec![0.0],
+                caps: vec![None],
+                floors: vec![None],
+                strike_mode: CpiCouponStrikeMode::IndexRatio,
+                redemption: CpiLegRedemption::Full,
+            },
+            1.0,
+        )
+        .unwrap()
+    };
+    let bond = make_bond(CpiCouponBase::ContractBaseDate(as_of), 1_000.);
+    // Rescaling the contract cannot turn a mismatched floor into a valid hedge.
+    let tiny = make_bond(CpiCouponBase::FixedBase(1e-18), 1e-20);
+    for (base, notional) in [(2e-18, 1e-20), (1e-18, 2e-20)] {
+        let floor = Jy3fPrincipalFloorSpec {
+            base: CpiCouponBase::FixedBase(base),
+            notional,
+            ..tiny.principal_floor().clone()
+        };
+        assert!(matches!(
+            DatedFlooredInflationBond::from_leg_and_floor(tiny.leg().clone(), floor),
+            Err(Jy3fError::InvalidParameters)
+        ));
+    }
     let val = eng
         .price_floored_inflation_bond(&bond, &fx.history, &mkt)
         .unwrap();
@@ -1691,6 +1707,18 @@ fn jy3f_validation_and_tape_rollback_on_err() {
         Jy3fFactorVol::constant(x),
     ));
     assert!(matches!(err_rho, Err(Jy3fError::NonPsdCorrelation)));
+    assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), snap);
+
+    // A perfectly correlated pair cannot differ in its exposure to CPI.
+    let impossible = DatedJy3fModel::new(mk_params(
+        x,
+        TapeVar::from_f64(0.008),
+        TapeVar::one(),
+        TapeVar::zero(),
+        TapeVar::from_f64(1e-8),
+        Jy3fFactorVol::constant(x),
+    ));
+    assert!(matches!(impossible, Err(Jy3fError::NonPsdCorrelation)));
     assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), snap);
 
     // 8b. NaN param, negative vol, non-monotonic step dates.
@@ -2685,4 +2713,79 @@ fn jy3f_adversarial_edge_regressions() {
         100_000.0 * df_i * (want_rat - 1.0),
         1e-10,
     );
+}
+
+#[test]
+fn exact_jy_transitions_use_the_volatility_on_the_left_of_the_end_date() {
+    let a = d(2025, 1, 1);
+    let m = DatedJy3fModel::new(Jy3fParams {
+        reference_date: a,
+        clock: DayCounter::Act365Fixed,
+        a_nom: 0.,
+        a_real: 0.,
+        sigma_nom: Jy3fFactorVol::constant(0.),
+        sigma_real: Jy3fFactorVol::constant(0.),
+        sigma_cpi: Jy3fFactorVol::piecewise(vec![d(2026, 1, 1)], vec![0.1, 0.2]),
+        rho_nom_real: 0.,
+        rho_nom_cpi: 0.,
+        rho_real_cpi: 0.,
+    })
+    .unwrap();
+    let (b, c) = (1_f64.next_down(), 1_f64.next_up());
+    for (x, y, v) in [(b, 1., 0.01), (1., c, 0.04)] {
+        let q = m.step_transition(x, y).unwrap();
+        assert!((q.cov_3x3[2][2] / (y - x) - v).abs() < 2e-16);
+        assert!((q.mean_3[2] / (y - x) + 0.5 * v).abs() < 2e-16);
+    }
+    let curve = FlatForwardCurve::new(a, 0.);
+    let bond = m.nominal_discount_bond(1., c, &curve, 1e15).unwrap();
+    let rn = m.terminal_measure_rn_weight(1., c, 1e15).unwrap();
+    assert!((bond - (-1e15 * f64::EPSILON).exp()).abs() < 1e-14);
+    assert!((bond * rn - 1.).abs() < 1e-14);
+    for cash in [
+        m.cpi_payment_lag_log_drift(0., 0., -1e-15),
+        m.terminal_measure_rn_weight(0., -1e-15, 0.),
+        m.yoy_payment_lag_log_adjustment(0., 0., -1e-15),
+    ] {
+        assert!(matches!(cash, Err(Jy3fError::InvalidDates)));
+    }
+    assert!(matches!(
+        m.forward_measure_step_transition(0., 0., -1e-15),
+        Err(Jy3fError::InvalidDates)
+    ));
+}
+
+#[test]
+fn common_rate_shocks_cancel_without_erasing_cpi_covariance_or_risk() {
+    let c = Dual2::<1>::from_value;
+    let v = Dual2::variable(1e-12, 0);
+    let m = DatedJy3fModel::new(Jy3fParams {
+        reference_date: d(2025, 1, 1),
+        clock: DayCounter::Act365Fixed,
+        a_nom: c(0.),
+        a_real: c(0.),
+        sigma_nom: Jy3fFactorVol::constant(c(0.02)),
+        sigma_real: Jy3fFactorVol::constant(c(0.02)),
+        sigma_cpi: Jy3fFactorVol::constant(v),
+        rho_nom_real: c(1.),
+        rho_nom_cpi: c(0.),
+        rho_real_cpi: c(0.),
+    })
+    .unwrap();
+    for var in [
+        m.cpi_log_variance(0., 1.).unwrap(),
+        m.yoy_variance(1., 2.).unwrap(),
+    ] {
+        assert!((var.val / 1e-24 - 1.).abs() < 1e-13);
+        assert!((var.d1[0] / 2e-12 - 1.).abs() < 1e-13);
+        assert!((var.d2[0][0] - 2.).abs() < 1e-13);
+    }
+    let l = m.step_transition(0., 1.).unwrap().chol_3x3;
+    assert!((l[2][2].val / 1e-12 - 1.).abs() < 1e-13);
+    for (s, t) in [(1e-20, 2e-20), (1e-20, 1.), (1., 2.)] {
+        let corr = m.cpi_log_correlation(s, t).unwrap();
+        let cov = m.cpi_log_covariance(s, t).unwrap();
+        assert!((corr.val / (s / t).sqrt() - 1.).abs() < 2e-13);
+        assert!((cov.val / (s * 1e-24) - 1.).abs() < 2e-13);
+    }
 }

@@ -1,11 +1,12 @@
 //! Single-notice, single-delivery quality selection in a common one-factor Gaussian rate model.
+use crate::dated_treasury_physical::forward_points;
 use crate::{DatedGsrError, DatedGsrModel};
 use ql_ad::ScaledJetCoeff as Wide;
 use ql_curves::{CashflowDiscount, DatedCashflowError, YieldTermStructure};
 use ql_instruments::{DatedFixedBondError, DatedTreasuryFuture};
 use ql_math::gaussian_envelope::{
     GaussianEnvelopeError, GaussianEnvelopeOptions, GaussianEnvelopeResult,
-    GaussianExponentialProfile, gaussian_lower_envelope,
+    GaussianExponentialProfile,
 };
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
@@ -46,7 +47,17 @@ pub struct TreasuryQualityPrice {
     pub bond_ids: Vec<u32>,
     /// All amounts are adjusted clean price points per 100; the selection
     /// discount compares to the cheapest single-issue mean under this measure.
+    /// Bounds include cash conversion and integration for the supplied market
+    /// discounts, accrued interest and computed model loadings and convexities.
     pub envelope: GaussianEnvelopeResult,
+}
+
+// Preserve each nominal mean through face conversion and discounting.
+// Public profiles keep their original one-term-per-payment layout.
+#[derive(Debug, Default)]
+pub(crate) struct NominalCash {
+    pub(crate) means: Vec<Wide>,
+    pub(crate) radius: Wide,
 }
 
 /// Adjusted clean issue prices in one shared standard-normal state at notice.
@@ -63,6 +74,7 @@ pub struct PreparedTreasuryQuality {
     conversion_factors: Vec<f64>,
     profiles: Vec<GaussianExponentialProfile>,
     nominal_profiles: Vec<GaussianExponentialProfile>,
+    pub(crate) cash: Vec<NominalCash>,
 }
 
 impl PreparedTreasuryQuality {
@@ -115,6 +127,7 @@ impl PreparedTreasuryQuality {
             conversion_factors: vec![],
             profiles: vec![],
             nominal_profiles: vec![],
+            cash: vec![],
         };
         for issue in eligible() {
             let face = issue.bond.outstanding_face(delivery)?;
@@ -126,6 +139,7 @@ impl PreparedTreasuryQuality {
             }
             let mut terms = Vec::new();
             let mut nominal_terms = Vec::new();
+            let mut precise = NominalCash::default();
             for cash in issue.bond.entitled_cashflows(delivery)? {
                 if cash.amount < 0. {
                     return Err(TreasuryQualityError::InvalidCash);
@@ -150,8 +164,9 @@ impl PreparedTreasuryQuality {
                 };
                 let loading = (h * sd).to_f64();
                 let exponent = -(h * shift).to_f64();
-                let nominal = Wide::from_f64(cash.amount) / face * 100. * p / p_d
-                    * Wide::from_log_product(1., exponent);
+                let (nominal, loss) = forward_points(cash.amount, face, p, p_d, exponent);
+                precise.means.push(nominal);
+                precise.radius = precise.radius + loss;
                 let mean = (nominal / cf).to_f64();
                 let nominal_mean = nominal.to_f64();
                 if !loading.is_finite()
@@ -174,6 +189,7 @@ impl PreparedTreasuryQuality {
                 constant: nominal_constant,
                 terms: nominal_terms,
             });
+            book.cash.push(precise);
             book.ids.push(issue.bond_id);
             book.conversion_factors.push(cf);
             book.profiles
@@ -223,9 +239,53 @@ impl PreparedTreasuryQuality {
         Ok(TreasuryQualityPrice {
             measure: self.measure,
             bond_ids: self.ids.clone(),
-            envelope: gaussian_lower_envelope(&self.profiles, options)?,
+            envelope: self.adjusted_envelope(options)?,
         })
     }
+}
+
+// A common multiplier cancels from the standardized state. Restrict it
+// to the active segments so a later volatility cannot erase an early shock.
+fn scaled_interval(
+    model: &DatedGsrModel,
+    from: f64,
+    to: f64,
+) -> Result<Option<(DatedGsrModel, f64)>, TreasuryQualityError> {
+    let steps = model.step_times().partition_point(|&t| t <= from)
+        ..=model.step_times().partition_point(|&t| t < to);
+    let mut sigmas = model.volatilities().to_vec();
+    let scale = sigmas[steps.clone()].iter().copied().fold(0., f64::max);
+    if scale == 0. {
+        return Ok(None);
+    }
+    for (i, s) in sigmas.iter_mut().enumerate() {
+        *s = if steps.contains(&i) { *s / scale } else { 0. };
+    }
+    Ok(Some((model.with_volatilities(sigmas)?, scale)))
+}
+
+pub(crate) fn interval_width(
+    model: &DatedGsrModel,
+    from: f64,
+    to: f64,
+) -> Result<Wide, TreasuryQualityError> {
+    if to <= from {
+        return Ok(Wide::ZERO);
+    }
+    let sd = model.deviation(from, to);
+    if sd.is_normal() {
+        return Ok(Wide::from_f64(sd));
+    }
+    // Even the unsquared deviation can round to zero before a large
+    // G-factor restores a representable loading.
+    let Some((unit, scale)) = scaled_interval(model, from, to)? else {
+        return Ok(Wide::ZERO);
+    };
+    let sd = unit.deviation(from, to);
+    if !sd.is_normal() {
+        return Err(TreasuryQualityError::Numerical);
+    }
+    Ok(Wide::from_f64(sd) * scale)
 }
 
 // For h=G(θ,t)−G(θ,D), loading=h√V and the cash-measure mean has
@@ -236,46 +296,23 @@ fn notice_moments(
     d: f64,
     measure: TreasuryQualityMeasure,
 ) -> Result<(Wide, Wide), TreasuryQualityError> {
-    let starts = std::iter::once(0.).chain(model.step_times().iter().copied());
-    let max_sigma = starts
-        .clone()
-        .zip(model.volatilities())
-        .take_while(|(t, _)| *t < th)
-        .map(|(_, x)| *x)
-        .fold(0., f64::max);
-    if max_sigma == 0. {
-        return Ok((Wide::ZERO, Wide::ZERO));
+    if th <= 0. || measure == TreasuryQualityMeasure::DeliveryForward {
+        return Ok((interval_width(model, 0., th)?, Wide::ZERO));
     }
     let mut v = model.state_variance(th);
-    let cash = measure == TreasuryQualityMeasure::CashAccount;
-    let mu = |m: &DatedGsrModel| {
-        if cash {
-            m.expectation_rn(0., 0., th)
-        } else {
-            0.
-        }
-    };
-    let mut drift = mu(model);
+    let mut drift = model.expectation_rn(0., 0., th);
     let mut scale = 1.;
     if !v.is_normal() || !drift.is_finite() {
-        // V can underflow even when its standard deviation is representable.
-        // Reuse the model integrals at unit volatility, not a second rate model.
-        scale = max_sigma;
-        let sigmas = starts
-            .zip(model.volatilities())
-            .map(|(start, s)| if start < th { s / scale } else { 0. })
-            .collect();
-        let m = model.with_volatilities(sigmas)?;
-        v = m.state_variance(th);
-        drift = mu(&m);
+        let Some((unit, s)) = scaled_interval(model, 0., th)? else {
+            return Ok((Wide::ZERO, Wide::ZERO));
+        };
+        v = unit.state_variance(th);
+        drift = unit.expectation_rn(0., 0., th);
+        scale = s;
     }
     if v <= 0. || !v.is_finite() || drift < 0. || !drift.is_finite() {
         return Err(TreasuryQualityError::Numerical);
     }
-    let shift = if cash {
-        (Wide::from_f64(drift) + Wide::from_f64(v) * model.g_factor(th, d)) * scale * scale
-    } else {
-        Wide::ZERO
-    };
+    let shift = (Wide::from_f64(drift) + Wide::from_f64(v) * model.g_factor(th, d)) * scale * scale;
     Ok((Wide::from_f64(v.sqrt()) * scale, shift))
 }

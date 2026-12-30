@@ -13,11 +13,48 @@ fn d(y: i32, m: u8, day: u8) -> Date {
 }
 
 #[test]
+fn aonia_resets_on_rba_cash_market_days_including_local_sydney_holidays() {
+    let aonia = RateIndex::aonia();
+    let sydney = Cal::australia_settlement();
+    for monday in [
+        d(1999, 4, 26),
+        d(2004, 4, 26),
+        d(2025, 8, 4),
+        d(2025, 10, 6),
+        d(2026, 4, 27),
+        d(2026, 8, 3),
+        d(2026, 10, 5),
+        d(2027, 4, 26),
+    ] {
+        assert!(!sydney.is_business_day(monday));
+        let friday = aonia.resolve(monday.add_days(-3)).unwrap();
+        assert_eq!(
+            (friday.maturity_date, friday.publication_date),
+            (monday, monday)
+        );
+        assert_eq!(friday.year_fraction, 3. / 365.);
+        let fix = aonia.resolve(monday).unwrap();
+        assert_eq!(fix.value_date, monday);
+        assert_eq!(fix.maturity_date, monday.add_days(1));
+        assert_eq!(fix.publication_date, fix.maturity_date);
+        assert_eq!(fix.year_fraction, 1. / 365.);
+    }
+    for day in [
+        d(2007, 9, 7),
+        d(2010, 4, 26),
+        d(2011, 4, 26),
+        d(2022, 9, 22),
+    ] {
+        assert!(matches!(aonia.resolve(day),Err(E::InvalidFixingDate(x)) if x == day));
+    }
+}
+
+#[test]
 fn cpp_quantlib_global_overnight_rfr_catalog() {
     let curve_2024 = FlatForwardCurve::new(d(2024, 1, 2), 0.041);
 
     for (idx, fix, mat, pub_day, yf, want) in [
-        // AONIA across Australia Day observed Monday 2024-01-26
+        // AONIA across Australia Day on Friday 2024-01-26
         (
             RateIndex::aonia(),
             d(2024, 1, 25),
@@ -345,10 +382,11 @@ fn cpp_quantlib_global_ibor_and_libor_catalog() {
     assert!(klibor.resolve(d(2024, 9, 16)).is_err()); // Malaysia Day
 
     let bubor = RateIndex::bubor(Period::Months(3)).unwrap();
-    let b_obs = bubor.resolve(d(2024, 8, 16)).unwrap(); // Aug 20 St. Stephen's Day skipped in T+2
+    // The MNB VIBER calendar closes both the August 19 bridge day and August 20.
+    let b_obs = bubor.resolve(d(2024, 8, 16)).unwrap();
     assert_eq!(
         (b_obs.value_date, b_obs.maturity_date),
-        (d(2024, 8, 21), d(2024, 11, 21))
+        (d(2024, 8, 22), d(2024, 11, 22))
     );
 
     let cibor = RateIndex::cibor(Period::Months(3)).unwrap();

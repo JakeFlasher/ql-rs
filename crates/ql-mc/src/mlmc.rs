@@ -1,5 +1,5 @@
 //! Multilevel and single-term estimators on a finite dyadic hierarchy.
-use crate::MonteCarloMoments;
+use crate::{MonteCarloMoments, sample_moments::OrderedSum};
 use ql_ad::ScaledJetCoeff as Wide;
 use std::fmt;
 
@@ -148,17 +148,29 @@ where
         .ok_or(MlmcError::InvalidInput("MLMC sample count overflow"))?
         .max(1 << 24);
     let base = splitmix(cfg.seed);
-    let mut moments = vec![(MonteCarloMoments::default(), 0., 0.); cfg.max_level + 1];
+    let mut moments = vec![LevelTracker::default(); cfg.max_level + 1];
     let mut counts = vec![cfg.min_samples.max(8); cfg.max_level.min(2) + 1];
     loop {
         check_counts(&counts, limit)?;
-        let (report, scale) =
-            sample_levels(&mut moments, &counts, base, Some(target), &mut sample)?;
+        let mut deviations = [0.; 64];
+        let report = sample_levels(
+            &mut moments,
+            &counts,
+            base,
+            Some(&mut deviations),
+            &mut sample,
+        )?;
         if report.standard_error > target {
-            // N_l ∝ sqrt(V_l/C_l). Reuse every observation when topping up.
+            // N_l ∝ sqrt(V_l/C_l). Use standard deviations directly, since
+            // a finite sampling error can have an unrepresentably small square.
+            let scale: f64 = report
+                .levels
+                .iter()
+                .map(|l| deviations[l.level] / target * l.cost.sqrt())
+                .sum();
             let mut grew = false;
             for (count, level) in counts.iter_mut().zip(&report.levels) {
-                let n = (level.variance.sqrt() / target / level.cost.sqrt() * scale).ceil();
+                let n = (deviations[level.level] / target / level.cost.sqrt() * scale).ceil();
                 if !n.is_finite() || n > MAX_COUNT as f64 || n > limit as f64 {
                     return Err(SAMPLE_LIMIT);
                 }
@@ -169,10 +181,9 @@ where
             }
             if !grew {
                 // Roundoff at a target exactly on an integer sample count.
-                let i = report
-                    .levels
+                let i = deviations
                     .iter()
-                    .position(|l| l.variance > 0.)
+                    .position(|&s| s > 0.)
                     .ok_or(MlmcError::SamplingFailed)?;
                 if counts[i] as u64 >= MAX_COUNT {
                     return Err(SAMPLE_LIMIT);
@@ -201,73 +212,126 @@ where
     }
 }
 
+// Keep the centered Welford recurrence for cash offsets. The unshifted
+// total recovers small signed legs rounded away by subtracting the origin.
+#[derive(Clone, Copy, Default)]
+pub(super) struct LevelTracker {
+    centered: MonteCarloMoments,
+    total: OrderedSum<f64>,
+    origin: f64,
+    scale: f64,
+    peak: f64,
+    pub(super) work: f64,
+}
+
+impl LevelTracker {
+    pub(super) fn count(&self) -> usize {
+        self.centered.count()
+    }
+
+    pub(super) fn push(&mut self, value: f64, cost: f64) -> Result<(), MlmcError> {
+        self.work += cost;
+        if cost <= 0. || !self.work.is_finite() || !value.is_finite() {
+            return Err(MlmcError::SamplingFailed);
+        }
+        if self.count() == 0 {
+            self.origin = value;
+            // Keep the offset finite even if a later draw has the opposite
+            // sign and maximal magnitude.
+            self.scale = if (value.abs() + f64::MAX).is_finite() {
+                1.
+            } else {
+                0.5
+            };
+        }
+        self.peak = self.peak.max(value.abs());
+        self.total.add(value);
+        self.centered
+            .push(value * self.scale - self.origin * self.scale)
+            .map_err(|_| MlmcError::SamplingFailed)
+    }
+
+    fn estimate(&self) -> Result<(f64, f64), MlmcError> {
+        let (offset, se) = self
+            .centered
+            .estimate()
+            .map_err(|_| MlmcError::SamplingFailed)?;
+        let mut mean = offset.mul_add(self.scale.recip(), self.origin);
+        if mean.abs() <= 1e-8 * self.peak {
+            let total = self.total.value();
+            if total.is_finite() {
+                mean = total / self.count() as f64;
+            }
+        }
+        let se = se / self.scale;
+        if !mean.is_finite() || !se.is_finite() {
+            return Err(MlmcError::SamplingFailed);
+        }
+        Ok((mean, se))
+    }
+
+    pub(super) fn finish_level(
+        &self,
+        level: usize,
+    ) -> Result<(MlmcLevelReport, f64, f64), MlmcError> {
+        let samples = self.count();
+        let (mean, se) = self.estimate()?;
+        let sd = se * (samples as f64).sqrt();
+        let report = MlmcLevelReport {
+            level,
+            samples,
+            mean,
+            variance: sd * sd,
+            cost: self.work / samples as f64,
+        };
+        Ok((report, se, sd))
+    }
+}
+
 fn sample_levels(
-    moments: &mut [(MonteCarloMoments, f64, f64)],
+    moments: &mut [LevelTracker],
     counts: &[usize],
     base: u64,
-    target: Option<f64>,
+    mut deviations: Option<&mut [f64]>,
     sample: &mut impl FnMut(usize, u64) -> (f64, f64),
-) -> Result<(MlmcReport, f64), MlmcError> {
-    let mut report = MlmcReport {
+) -> Result<MlmcReport, MlmcError> {
+    let mut report: MlmcReport = MlmcReport {
         estimate: 0.0,
         standard_error: 0.0,
         levels: Vec::with_capacity(counts.len()),
         work: 0.0,
     };
-    let mut scale = 0.0;
-    for (level, (&samples, (m, origin, work))) in counts.iter().zip(moments).enumerate() {
-        for i in m.count()..samples {
+    for (level, (&samples, tracker)) in counts.iter().zip(moments).enumerate() {
+        for i in tracker.count()..samples {
             let key = base.wrapping_add(((i as u64) << 6) | level as u64);
             let (y, cost) = sample(level, splitmix(key));
-            *work += cost;
-            if cost <= 0. || !work.is_finite() {
-                return Err(MlmcError::SamplingFailed);
-            }
-            // Keep small mean updates representable on large cash offsets.
-            if i == 0 {
-                *origin = y;
-            }
-            m.push(y - *origin).map_err(|_| MlmcError::SamplingFailed)?;
+            tracker.push(y, cost)?;
         }
-        let (offset, se) = m.estimate().map_err(|_| MlmcError::SamplingFailed)?;
-        let mean = *origin + offset;
-        let sd = se * (samples as f64).sqrt();
-        let variance = sd * sd;
-        if !sd.is_finite()
-            || !variance.is_finite()
-            || (se > 0.0 && variance == 0.0 && !target.is_some_and(|t| se <= t))
+        let (stats, se, sd) = tracker.finish_level(level)?;
+        // The fixed-work pilot still needs a representable variance for
+        // allocation and for the subsequent confidence calculation.
+        if !stats.variance.is_finite() || (se > 0. && stats.variance == 0. && deviations.is_none())
         {
             return Err(MlmcError::SamplingFailed);
         }
-        let cost = *work / samples as f64;
-        if let Some(target) = target {
-            scale += (sd / target) * cost.sqrt();
-            report.estimate += mean;
+        if let Some(out) = deviations.as_deref_mut() {
+            out[level] = sd;
         }
         report.standard_error = report.standard_error.hypot(se);
-        report.work += *work;
-        report.levels.push(MlmcLevelReport {
-            level,
-            samples,
-            mean,
-            variance,
-            cost,
-        });
+        report.work += tracker.work;
+        report.levels.push(stats);
     }
-    if target.is_none() {
-        // Preserve the adaptive estimator's summation order. Fixed-level
-        // corrections can cancel across widely separated payoff scales.
-        let terms: Vec<_> = report
-            .levels
-            .iter()
-            .map(|l| (Wide::from_f64(1.), [l.mean]))
-            .collect();
-        report.estimate = ql_ad::sum_products(&terms);
-    }
+    // Level corrections can cancel across widely separated payoff scales.
+    let terms: Vec<_> = report
+        .levels
+        .iter()
+        .map(|l| (Wide::from_f64(1.), [l.mean]))
+        .collect();
+    report.estimate = ql_ad::sum_products(&terms);
     if !report.estimate.is_finite() || !report.work.is_finite() {
         return Err(MlmcError::SamplingFailed);
     }
-    Ok((report, scale))
+    Ok(report)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -453,8 +517,8 @@ fn run_pilot(
     let base = splitmix(seed);
     let mut counts = vec![pilot_samples; max_level + 1];
     let mut draw = |counts: &[usize], base| {
-        let mut moments = vec![(MonteCarloMoments::default(), 0., 0.); counts.len()];
-        sample_levels(&mut moments, counts, base, None, &mut sample).map(|(report, _)| report)
+        let mut moments = vec![LevelTracker::default(); counts.len()];
+        sample_levels(&mut moments, counts, base, None, &mut sample)
     };
     let pilot = draw(&counts, base)?;
     let planned_work = plan(&pilot, &mut counts)?;
@@ -599,9 +663,7 @@ where
 {
     validate(cfg)?;
     let base = splitmix(cfg.seed) ^ (1 << 63);
-    let mut moments = MonteCarloMoments::default();
-    let mut origin = 0.;
-    let mut work = 0.0;
+    let mut tracker = LevelTracker::default();
     for i in 0..cfg.min_samples.max(16) {
         // Separate counter streams for the geometric draw and path seed.
         let key = base.wrapping_add(2 * i as u64);
@@ -610,24 +672,13 @@ where
         let cost = (1_u64 << l) as f64;
         // The entire geometric tail is assigned to the cap.
         let inv_p = if l == cfg.max_level { cost } else { 2. * cost };
-        let draw = delta * inv_p;
-        if i == 0 {
-            origin = draw;
-        }
-        moments
-            .push(draw - origin)
-            .map_err(|_| MlmcError::SamplingFailed)?;
-        work += cost;
+        tracker.push(delta * inv_p, cost)?;
     }
-    let (offset, standard_error) = moments.estimate().map_err(|_| MlmcError::SamplingFailed)?;
-    let estimate = origin + offset;
-    if !estimate.is_finite() {
-        return Err(MlmcError::SamplingFailed);
-    }
+    let (estimate, standard_error) = tracker.estimate()?;
     Ok(MlmcReport {
         estimate,
         standard_error,
         levels: Vec::new(),
-        work,
+        work: tracker.work,
     })
 }

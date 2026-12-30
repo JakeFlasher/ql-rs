@@ -526,3 +526,41 @@ fn physical_consideration_does_not_round_trip_through_an_adjusted_quote() {
     assert_eq!(principal, 123.45);
     assert_ne!(p.profiles()[0].terms[0].0 * 0.8929, principal);
 }
+
+#[test]
+fn fractional_price_bound_includes_face_conversion_before_selection() {
+    let contract = DatedTreasuryFuture::new(
+        on(0),
+        100.,
+        vec![issue(1, cash_bond(3., &[(730, 1.)]), 1., on(365))],
+    )
+    .unwrap();
+    for sigma in [0., 0.015] {
+        let p = PreparedTreasuryQuality::new(
+            &contract,
+            &model(sigma),
+            &FlatForwardCurve::new(on(0), 0.),
+            &DC,
+            on(365),
+            on(365),
+            DeliveryForward,
+        )
+        .unwrap();
+        assert_eq!(p.profiles()[0].terms.len(), 1);
+        let q = p.price(options()).unwrap().envelope;
+        assert_eq!(q.value, 100. / 3.);
+        let error = q.value.mul_add(3., -100.).abs() / 3.;
+        assert!(error > 0. && error <= q.error_bound);
+        let tight = GaussianEnvelopeOptions {
+            abs_tolerance: error * 0.1,
+            ..options()
+        };
+        assert!(matches!(
+            p.price(tight),
+            Err(TreasuryQualityError::Envelope(
+                ql_math::GaussianEnvelopeError::Numerical
+            ))
+        ));
+        assert!(p.fair_physical_forward(tight).is_err());
+    }
+}

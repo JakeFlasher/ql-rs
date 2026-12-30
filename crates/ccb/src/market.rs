@@ -1,4 +1,5 @@
 use crate::calendar::ChinaExchangeCalendar;
+use crate::cashflows::rate_at;
 use crate::contract::{Currency, Venue};
 use crate::errors::CbMarketError;
 use ql_credit::SurvivalProbabilityCurve;
@@ -27,7 +28,6 @@ impl EquityVolSmileSource {
             Self::Flat(v) => v.is_finite() && *v >= 0.0,
             Self::Svi(s) => {
                 AdSviSmile::try_new(s.forward, s.expiry, s.a, s.b, s.rho, s.m, s.sigma).is_ok()
-                    && s.a + s.b * s.sigma * (1.0 - s.rho * s.rho).sqrt() >= 0.0
             }
             Self::Sabr(s) => {
                 AdSabrSmile::try_new(s.forward, s.expiry, s.alpha, s.beta, s.rho, s.nu).is_ok()
@@ -73,41 +73,7 @@ impl EquityVolSmileSource {
                 "volatility query time must be finite and non-negative".into(),
             ));
         }
-        match self {
-            Self::Sabr(smile) => {
-                let mut smile = *smile;
-                smile.expiry = time;
-                // Hagan's time correction has a genuine t=0 limit.
-                let vol = smile.vol(strike);
-                if vol.is_finite() && vol >= 0.0 {
-                    Ok(vol)
-                } else {
-                    Err(CbMarketError::InvalidMarketInput(
-                        "invalid SABR query".into(),
-                    ))
-                }
-            }
-            Self::Essvi { surface, .. } => {
-                self.validate()?;
-                let expiry = time.clamp(
-                    surface.slices[0].expiry,
-                    surface.slices[surface.slices.len() - 1].expiry,
-                );
-                if !strike.is_finite() || strike <= 0.0 {
-                    return Err(CbMarketError::InvalidMarketInput(
-                        "volatility strike must be finite and positive".into(),
-                    ));
-                }
-                let vol = surface.implied_vol(expiry, strike);
-                if !vol.is_finite() || vol < 0.0 {
-                    return Err(CbMarketError::InvalidMarketInput(
-                        "implied volatility must be finite and non-negative".into(),
-                    ));
-                }
-                Ok(vol)
-            }
-            _ => self.implied_vol_at_strike(strike),
-        }
+        self.vol_at_validated_strike(strike, Some(time))
     }
 
     pub fn implied_vol_at_strike(&self, strike: f64) -> Result<f64, CbMarketError> {
@@ -117,16 +83,40 @@ impl EquityVolSmileSource {
                 "volatility strike must be finite and positive".into(),
             ));
         }
+        self.vol_at_validated_strike(strike, None)
+    }
+
+    fn vol_at_validated_strike(
+        &self,
+        strike: f64,
+        time: Option<f64>,
+    ) -> Result<f64, CbMarketError> {
         let volatility = match self {
             Self::Flat(volatility) => *volatility,
             Self::Svi(smile) => smile.vol(strike),
-            Self::Sabr(smile) => smile.vol(strike),
-            Self::Essvi { surface, expiry } => surface.implied_vol(*expiry, strike),
+            Self::Sabr(smile) => {
+                let mut smile = *smile;
+                // Hagan's time correction has a genuine t=0 limit.
+                smile.expiry = time.unwrap_or(smile.expiry);
+                smile.vol(strike)
+            }
+            Self::Essvi { surface, expiry } => {
+                let expiry = time.map_or(*expiry, |t| {
+                    t.clamp(
+                        surface.slices[0].expiry,
+                        surface.slices[surface.slices.len() - 1].expiry,
+                    )
+                });
+                surface.implied_vol(expiry, strike)
+            }
         };
         if !volatility.is_finite() || volatility < 0.0 {
-            return Err(CbMarketError::InvalidMarketInput(
-                "implied volatility must be finite and non-negative".into(),
-            ));
+            let reason = if time.is_some() && matches!(self, Self::Sabr(_)) {
+                "invalid SABR query"
+            } else {
+                "implied volatility must be finite and non-negative"
+            };
+            return Err(CbMarketError::InvalidMarketInput(reason.into()));
         }
         Ok(volatility)
     }
@@ -227,7 +217,9 @@ pub struct StructuralCreditBridgeReport {
     pub implied_asset_volatility: f64,
     pub merton_distance_to_default: f64,
     pub merton_default_probability: f64,
+    /// One when the initial asset value has already reached the barrier.
     pub black_cox_first_passage_default_probability: f64,
+    /// Annualized cumulative hazard with a minimum survival of 1e-12.
     pub implied_hazard_rate: f64,
     pub implied_credit_spread: f64,
     pub implied_jdcev_credit_elasticity: f64,
@@ -295,24 +287,48 @@ impl CrossCurrencyTerms {
 
     #[inline]
     pub fn effective_volatility(&self, equity_vol: f64) -> f64 {
-        if self.floating_fx_parity {
-            (equity_vol * equity_vol
-                + self.fx_volatility * self.fx_volatility
-                + 2.0 * self.fx_equity_correlation * equity_vol * self.fx_volatility)
-                .max(0.0)
-                .sqrt()
-        } else {
-            equity_vol.max(0.0)
+        self.parity_volatility(equity_vol)
+    }
+
+    pub(crate) fn parity_volatility<T: ql_ad::Real>(&self, equity_vol: T) -> T {
+        if !self.floating_fx_parity {
+            return equity_vol.max_val(T::zero());
         }
+        let rho = self.fx_equity_correlation;
+        let fx = self.fx_volatility;
+        if rho == -1. && equity_vol.val() != fx {
+            return (equity_vol - fx).abs();
+        }
+        // Normalize only where squaring risks range loss. For negative
+        // correlation use (x−y)² + 2(1+ρ)xy to retain a nearly exact hedge.
+        let size = equity_vol.val().abs().max(fx);
+        let scale = if size > 0. && !(1e-150..=1e150).contains(&size) {
+            size
+        } else {
+            1.
+        };
+        let x = equity_vol / scale;
+        let y = fx / scale;
+        let variance = if rho < 0. {
+            let diff = x - y;
+            diff * diff + x * (2. * (1. + rho)) * y
+        } else {
+            x * x + y * y + x * (2. * rho) * y
+        };
+        variance.max_val(T::zero()).sqrt() * scale
     }
 
     #[inline]
     pub fn effective_carry_adjustment(&self, domestic_rate: f64, equity_vol: f64) -> f64 {
+        self.quanto_carry(domestic_rate, equity_vol)
+    }
+
+    pub(crate) fn quanto_carry<T: ql_ad::Real>(&self, domestic_rate: T, equity_vol: T) -> T {
         if self.floating_fx_parity {
-            0.0
+            T::zero()
         } else {
             (domestic_rate - self.foreign_interest_rate)
-                + self.fx_equity_correlation * equity_vol * self.fx_volatility
+                + equity_vol * self.fx_equity_correlation * self.fx_volatility
         }
     }
 }
@@ -364,17 +380,68 @@ impl JdcevParams {
 
     #[inline]
     pub fn local_volatility(&self, spot: f64, base_sigma: f64) -> f64 {
-        let s0 = self.reference_spot.max(1e-12);
-        let ratio = (spot.max(1e-12) / s0).clamp(1e-4, 1e4);
-        (base_sigma.max(0.0) * ratio.powf(self.cev_exponent)).clamp(0.0, self.max_local_volatility)
+        self.local_power(
+            spot,
+            base_sigma,
+            self.cev_exponent,
+            self.max_local_volatility,
+        )
     }
 
     #[inline]
     pub fn local_hazard(&self, spot: f64, base_hazard: f64) -> f64 {
-        let s0 = self.reference_spot.max(1e-12);
-        let ratio = (spot.max(1e-12) / s0).clamp(1e-4, 1e4);
-        (base_hazard.max(0.0) * ratio.powf(self.hazard_equity_elasticity))
-            .clamp(0.0, self.max_local_hazard)
+        self.local_power(
+            spot,
+            base_hazard,
+            self.hazard_equity_elasticity,
+            self.max_local_hazard,
+        )
+    }
+
+    pub(crate) fn local_power<T: ql_ad::Real>(
+        &self,
+        spot: T,
+        base: T,
+        exponent: f64,
+        cap: f64,
+    ) -> T {
+        use ql_ad::{Jet2Term, ScaledJetCoeff};
+        if !cap.is_finite() || cap <= 0.0 || !exponent.is_finite() {
+            return T::from_f64(f64::NAN);
+        }
+        let base = base.max_val(T::zero());
+        let limit = T::from_f64(cap);
+        if exponent == 0.0 {
+            return base.min_val(limit);
+        }
+        let ratio = (spot.max_val(T::from_f64(1e-12)) / self.reference_spot.max(1e-12))
+            .max_val(T::from_f64(1e-4))
+            .min_val(T::from_f64(1e4));
+        let factor = ratio.powf(exponent);
+        if factor.val().is_normal() {
+            return (base * factor).min_val(limit);
+        }
+        // Keep the sensitivity to the base at zero. The power can overflow
+        // or underflow before either the price or a seeded derivative does.
+        let log = exponent * ratio.val().ln();
+        let value = ScaledJetCoeff::from_log_product(base.val(), log);
+        if value.to_f64() > cap {
+            return limit;
+        }
+        let slope = ScaledJetCoeff::from_log_product(1.0, log);
+        let cross = slope * exponent / ratio.val();
+        let delta = value * exponent / ratio.val();
+        T::lift_jet2(
+            &[base, ratio],
+            value.to_f64(),
+            &Jet2Term {
+                grad: [slope, delta],
+                hess: [
+                    [ScaledJetCoeff::ZERO, cross],
+                    [cross, delta * (exponent - 1.0) / ratio.val()],
+                ],
+            },
+        )
     }
 }
 
@@ -414,6 +481,112 @@ pub struct ConvertibleMarketSnapshot {
     pub cross_currency: Option<CrossCurrencyTerms>,
 }
 
+fn valid_nodes(times: &[f64], values: &[f64]) -> bool {
+    !times.is_empty()
+        && times.len() == values.len()
+        && times.iter().all(|t| t.is_finite() && *t >= 0.0)
+        && times.windows(2).all(|pair| pair[0] < pair[1])
+        && values.iter().all(|v| v.is_finite())
+}
+
+fn valid_discount_nodes(times: &[f64], discounts: &[f64]) -> bool {
+    valid_nodes(times, discounts) && times[0] > 0.0 && discounts.iter().all(|d| *d > 0.0)
+}
+
+fn valid_credit_nodes(times: &[f64], rates: &[f64]) -> bool {
+    valid_nodes(times, rates) && times[0] > 0.0 && rates.iter().all(|h| *h >= 0.0)
+}
+
+impl CurveSnapshot {
+    pub(crate) fn validate_nodes(&self) -> Result<(), CbMarketError> {
+        if !valid_nodes(&self.times, &self.values) {
+            return Err(CbMarketError::InvalidMarketInput(
+                "borrow curve nodes must be finite and ordered".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_domain(&self, start: f64, end: f64) -> Result<(), CbMarketError> {
+        self.validate_nodes()?;
+        if self.extrapolation == CurveExtrapolation::Reject
+            && (start < self.times[0] - 1e-12 || end > self.times[self.times.len() - 1] + 1e-12)
+        {
+            return Err(CbMarketError::InvalidMarketInput(
+                "borrow curve extrapolation rejected".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn average_borrow_rate(&self, t_left: f64, t_right: f64) -> f64 {
+        if !t_left.is_finite() || !t_right.is_finite() || t_left < 0.0 || t_right < t_left {
+            return f64::NAN;
+        }
+        if self.check_domain(t_left, t_right).is_err() {
+            return f64::NAN;
+        }
+        let query = |time| rate_at(&self.times, &self.values, time);
+        if t_right == t_left {
+            return query(t_left);
+        }
+        let midpoint_rate = |left: f64, right: f64| {
+            let mid = 0.5 * (left + right);
+            if mid > left && mid < right {
+                query(mid)
+            } else {
+                query(left).midpoint(query(right))
+            }
+        };
+        let mut left = t_left;
+        let mut integral = 0.0;
+        for right in interval_ends(&self.times, t_left, t_right) {
+            integral += (right - left) * midpoint_rate(left, right);
+            left = right;
+        }
+        interval_average(
+            t_left,
+            t_right,
+            integral,
+            &self.times,
+            &self.values,
+            midpoint_rate,
+        )
+    }
+}
+
+fn interval_ends(times: &[f64], start: f64, end: f64) -> impl Iterator<Item = f64> {
+    times
+        .iter()
+        .copied()
+        .filter(move |t| *t > start && *t < end)
+        .chain(std::iter::once(end))
+}
+
+// The mean can fit even when its unnormalized integral does not.
+fn interval_average(
+    start: f64,
+    end: f64,
+    integral: f64,
+    times: &[f64],
+    rates: &[f64],
+    mean: impl Fn(f64, f64) -> f64,
+) -> f64 {
+    let span = end - start;
+    if integral.is_normal() || (integral == 0.0 && (span >= 1.0 || rates.iter().all(|r| *r == 0.0)))
+    {
+        return integral / span;
+    }
+    let wide = ql_ad::ScaledJetCoeff::from_f64;
+    let mut total = wide(0.0);
+    let mut left = start;
+    for right in interval_ends(times, start, end) {
+        total = total + wide(mean(left, right)) * (right - left);
+        left = right;
+    }
+    (total / span).to_f64()
+}
+
 /// Immutable, zero-copy view over a discount curve.  The view owns only the
 /// query policy; curve nodes remain borrowed from the market snapshot.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -427,6 +600,11 @@ pub struct DiscountCurveView<'a> {
 
 impl DiscountCurveView<'_> {
     fn validate_time(&self, time: f64) -> Result<(), CbMarketError> {
+        if !valid_discount_nodes(&self.curve.times, &self.curve.discounts) {
+            return Err(CbMarketError::InvalidMarketInput(
+                "invalid discount nodes".into(),
+            ));
+        }
         if !time.is_finite() || time < 0.0 {
             return Err(CbMarketError::InvalidMarketInput(
                 "discount query time must be finite and non-negative".into(),
@@ -463,23 +641,14 @@ impl DiscountCurveView<'_> {
     fn average_log_slope(&self, left: f64, right: f64) -> Result<f64, CbMarketError> {
         let times = &self.curve.times;
         let discounts = &self.curve.discounts;
-        if times.is_empty()
-            || times.len() != discounts.len()
-            || times.iter().any(|t| !t.is_finite() || *t <= 0.0)
-            || times.windows(2).any(|w| w[0] >= w[1])
-            || discounts.iter().any(|d| !d.is_finite() || *d <= 0.0)
-        {
-            return Err(CbMarketError::InvalidMarketInput(
-                "invalid discount nodes".into(),
-            ));
-        }
         let slope = |t| {
             let k = times.partition_point(|x| *x <= t);
             if k == 0 || times.len() == 1 {
                 -discounts[0].ln() / times[0]
             } else {
                 let k = k.min(times.len() - 1);
-                (discounts[k - 1].ln() - discounts[k].ln()) / (times[k] - times[k - 1])
+                ql_math::scaled_math::log_ratio(discounts[k - 1], discounts[k])
+                    / (times[k] - times[k - 1])
             }
         };
         let rate = if right == left {
@@ -548,6 +717,14 @@ pub struct CreditCurveView<'a> {
 
 impl CreditCurveView<'_> {
     fn validate_time(&self, time: f64) -> Result<(), CbMarketError> {
+        if self
+            .curve
+            .is_some_and(|curve| !valid_credit_nodes(&curve.pillar_times, &curve.hazard_rates))
+        {
+            return Err(CbMarketError::InvalidMarketInput(
+                "invalid credit nodes".into(),
+            ));
+        }
         if !time.is_finite() || time < 0.0 {
             return Err(CbMarketError::InvalidMarketInput(
                 "credit query time must be finite and non-negative".into(),
@@ -649,11 +826,6 @@ pub struct BorrowCurveView<'a> {
 
 impl BorrowCurveView<'_> {
     pub fn borrow_rate(&self, time: f64) -> Result<f64, CbMarketError> {
-        if !time.is_finite() || time < 0.0 {
-            return Err(CbMarketError::InvalidMarketInput(
-                "borrow query time must be finite and non-negative".into(),
-            ));
-        }
         self.market.borrow_rate(time)
     }
 
@@ -672,10 +844,16 @@ impl BorrowCurveView<'_> {
         if let Some(terms) = self.market.cross_currency {
             terms.validate()?;
         }
-        Ok(carry
+        let drain = carry
             + self.market.cross_currency.map_or(0.0, |terms| {
                 terms.effective_carry_adjustment(domestic_rate, base_vol)
-            }))
+            });
+        if !drain.is_finite() {
+            return Err(CbMarketError::InvalidMarketInput(
+                "nonfinite effective carry".into(),
+            ));
+        }
+        Ok(drain)
     }
 }
 
@@ -687,6 +865,19 @@ pub struct DividendScheduleView<'a> {
 }
 
 impl DividendScheduleView<'_> {
+    fn validate(&self) -> Result<(), CbMarketError> {
+        if self
+            .dividends
+            .iter()
+            .any(|d| !d.amount.is_finite() || d.amount < 0.0 || d.date <= self.reference_date)
+        {
+            return Err(CbMarketError::InvalidMarketInput(
+                "dividends must be future-dated, finite and non-negative".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn dividends_in_window(
         &self,
         start_date: Date,
@@ -697,6 +888,7 @@ impl DividendScheduleView<'_> {
                 "dividend window end precedes start".into(),
             ));
         }
+        self.validate()?;
         Ok(self
             .dividends
             .iter()
@@ -714,10 +906,16 @@ impl DividendScheduleView<'_> {
                 "dividend and discount reference dates must match".into(),
             ));
         }
+        self.validate()?;
         let mut value = 0.0;
         for dividend in self.dividends {
-            let time = (dividend.date - discount_view.reference_date) as f64 / 365.0;
-            value += dividend.amount * discount_view.discount_factor(time)?;
+            let days = i64::from(dividend.date.days()) - i64::from(self.reference_date.days());
+            value += dividend.amount * discount_view.discount_factor(days as f64 / 365.0)?;
+        }
+        if !value.is_finite() {
+            return Err(CbMarketError::InvalidMarketInput(
+                "nonfinite dividend value".into(),
+            ));
         }
         Ok(value)
     }
@@ -747,17 +945,9 @@ impl TradingCalendarView<'_> {
                 "trading-day range end precedes start".into(),
             ));
         }
-        let _ = self.is_trading_day(start_date)?;
-        let _ = self.is_trading_day(end_date)?;
-        let mut count = 0usize;
-        let mut date = start_date;
-        while date < end_date {
-            if self.is_trading_day(date)? {
-                count += 1;
-            }
-            date = date.add_days(1);
-        }
-        Ok(count)
+        self.calendar
+            .business_days_between(start_date, end_date)
+            .map_err(|error| CbMarketError::InvalidMarketInput(error.to_string()))
     }
 }
 
@@ -779,25 +969,28 @@ impl StockLoanPriceLimitView {
         daily_suspension_probability: f64,
         max_borrow_rate: f64,
     ) -> Result<Self, CbMarketError> {
-        if !daily_stock_price_limit_pct.is_finite()
-            || daily_stock_price_limit_pct <= 0.0
-            || daily_stock_price_limit_pct > 1.0
-            || !daily_suspension_probability.is_finite()
-            || !(0.0..=1.0).contains(&daily_suspension_probability)
-            || !max_borrow_rate.is_finite()
-            || max_borrow_rate < 0.0
-        {
-            return Err(CbMarketError::InvalidMarketInput(
-                "stock-loan and price-limit parameters are outside their domain".into(),
-            ));
-        }
-        Ok(Self {
+        let view = Self {
             reference_date,
             venue,
             daily_stock_price_limit_pct,
             daily_suspension_probability,
             max_borrow_rate,
-        })
+        };
+        view.validate()?;
+        Ok(view)
+    }
+
+    fn validate(&self) -> Result<(), CbMarketError> {
+        if !(self.daily_stock_price_limit_pct > 0.0 && self.daily_stock_price_limit_pct <= 1.0)
+            || !(0.0..=1.0).contains(&self.daily_suspension_probability)
+            || !self.max_borrow_rate.is_finite()
+            || self.max_borrow_rate < 0.0
+        {
+            return Err(CbMarketError::InvalidMarketInput(
+                "stock-loan and price-limit parameters are outside their domain".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn clamp_daily_close(
@@ -805,6 +998,7 @@ impl StockLoanPriceLimitView {
         reference_close: f64,
         candidate_close: f64,
     ) -> Result<f64, CbMarketError> {
+        self.validate()?;
         if !reference_close.is_finite()
             || reference_close <= 0.0
             || !candidate_close.is_finite()
@@ -816,7 +1010,7 @@ impl StockLoanPriceLimitView {
         }
         let lower = reference_close * (1.0 - self.daily_stock_price_limit_pct);
         let upper = reference_close * (1.0 + self.daily_stock_price_limit_pct);
-        Ok(candidate_close.clamp(lower.max(1e-12), upper))
+        Ok(candidate_close.clamp(lower, upper))
     }
 }
 
@@ -832,18 +1026,7 @@ pub struct CbKernelMarketView<'a> {
 
 impl DiscountCurveSnapshot {
     pub fn validate(&self) -> Result<DiscountCurve<f64>, CbMarketError> {
-        if self.times.len() != self.discounts.len()
-            || self.times.is_empty()
-            || self
-                .times
-                .iter()
-                .any(|time| !time.is_finite() || *time <= 0.0)
-            || self.times.windows(2).any(|window| window[1] <= window[0])
-            || self
-                .discounts
-                .iter()
-                .any(|discount| !discount.is_finite() || *discount <= 0.0)
-        {
+        if !valid_discount_nodes(&self.times, &self.discounts) {
             return Err(CbMarketError::InvalidMarketInput(
                 "discount curve nodes must be finite, ordered, and positive".into(),
             ));
@@ -859,205 +1042,157 @@ impl DiscountCurveSnapshot {
 
 impl CreditCurveSnapshot {
     pub fn validate(&self) -> Result<SurvivalProbabilityCurve<f64>, CbMarketError> {
-        if self.pillar_times.len() != self.hazard_rates.len()
-            || self.pillar_times.is_empty()
-            || self
-                .pillar_times
-                .iter()
-                .any(|time| !time.is_finite() || *time <= 0.0)
-            || self
-                .pillar_times
-                .windows(2)
-                .any(|window| window[1] <= window[0])
-            || self
-                .hazard_rates
-                .iter()
-                .any(|rate| !rate.is_finite() || *rate < 0.0)
-            || !self.recovery_rate.is_finite()
+        if !valid_credit_nodes(&self.pillar_times, &self.hazard_rates)
             || !(0.0..=1.0).contains(&self.recovery_rate)
         {
             return Err(CbMarketError::InvalidMarketInput(
                 "credit curve nodes must be finite, ordered, non-negative, and bounded".into(),
             ));
         }
-        Ok(SurvivalProbabilityCurve::new(
+        SurvivalProbabilityCurve::try_new(
             self.reference_date,
             self.pillar_times.clone(),
             self.hazard_rates.clone(),
-        ))
+        )
+        .map_err(|error| CbMarketError::InvalidMarketInput(error.to_string()))
     }
 }
 
-fn merton_asset_value_for_sigma(
-    equity_value: f64,
-    debt_face_value: f64,
-    maturity: f64,
-    risk_free_rate: f64,
-    sigma_v: f64,
+struct MertonBalanceSheet {
+    asset_value: f64,
+    asset_volatility: f64,
+    log_moneyness: f64,
+}
+
+impl MertonBalanceSheet {
+    /// First-passage probability and the capped cumulative hazard.
+    fn first_passage(&self, time: f64) -> (f64, f64) {
+        const MIN_SURVIVAL: f64 = 1e-12;
+        if self.log_moneyness <= 0. {
+            return (1., -MIN_SURVIVAL.ln());
+        }
+        let width = self.asset_volatility * time.sqrt();
+        let distance = self.log_moneyness / width;
+        let d2 = distance - 0.5 * width;
+        let d1 = distance + 0.5 * width;
+        let density = ql_math::norm_pdf(d2);
+        // The reflection term exp(x) Φ(-d1) equals φ(d2) Φ(-d1) / φ(d1).
+        let hit = norm_cdf(-d2) + density * ql_math::normal_mills_ratio(d1);
+        if hit <= 0.5 {
+            return (hit, -(-hit).ln_1p());
+        }
+        // Compute small survival directly from the difference of Mills
+        // ratios at |d2| and d1. Their spacing is known before rounding.
+        let (base, gap) = if d2 > 0. {
+            (ql_math::erf(d2 * std::f64::consts::FRAC_1_SQRT_2), width)
+        } else {
+            (0., 2. * distance)
+        };
+        let diff = ql_math::scaled_normal_mills_drop(d2.abs(), gap);
+        let survival = base + (diff * density).to_f64();
+        (1. - survival, -survival.max(MIN_SURVIVAL).ln())
+    }
+}
+
+fn merton_root(
+    residual: impl Fn(f64) -> f64,
+    lower: f64,
+    upper: f64,
+    tolerance: f64,
 ) -> Option<f64> {
-    if !sigma_v.is_finite() || sigma_v <= 0.0 {
-        return None;
-    }
-    let discounted_debt = debt_face_value * (-risk_free_rate * maturity).exp();
-    let lower = (equity_value * (1.0 + 1e-12)).max(1e-12);
-    let upper =
-        equity_value + debt_face_value * (risk_free_rate.abs() * maturity).exp() + debt_face_value;
-    if !discounted_debt.is_finite() || !upper.is_finite() || upper <= lower {
-        return None;
-    }
-    let residual = |asset_value: f64| {
-        if !asset_value.is_finite() || asset_value <= 0.0 {
-            return f64::NAN;
+    // At a theoretical bound a rounded premium can put the root just outside.
+    let f = |x| {
+        let y = residual(x);
+        if y.is_finite() && ((x == lower && y > 0.) || (x == upper && y < 0.)) {
+            0.
+        } else {
+            y
         }
-        let root_t = maturity.sqrt();
-        let d1 = ((asset_value / debt_face_value).ln()
-            + (risk_free_rate + 0.5 * sigma_v * sigma_v) * maturity)
-            / (sigma_v * root_t);
-        let d2 = d1 - sigma_v * root_t;
-        asset_value * norm_cdf(d1) - discounted_debt * norm_cdf(d2) - equity_value
     };
-    let mut hi = upper;
-    let lo = lower;
-    let f_lo = residual(lo);
-    let mut f_hi = residual(hi);
-    if !f_lo.is_finite() || !f_hi.is_finite() {
-        return None;
-    }
-    if f_lo * f_hi > 0.0 {
-        // Expand only when an extreme negative rate makes the prescribed
-        // upper bound too close to the equity root.
-        for _ in 0..8 {
-            hi *= 2.0;
-            f_hi = residual(hi);
-            if f_hi.is_finite() && f_lo * f_hi <= 0.0 {
-                break;
-            }
-        }
-    }
-    if !f_hi.is_finite() || f_lo * f_hi > 0.0 {
-        return None;
-    }
-    brent_solve(residual, lo, hi, 1e-13, 300).ok()
+    brent_solve(f, lower, upper, tolerance, 300).ok()
 }
 
 fn solve_merton_balance_sheet(
-    spot: f64,
-    common_shares_outstanding: f64,
+    equity: f64,
+    discounted_debt: f64,
     equity_volatility: f64,
-    debt_face_value: f64,
     maturity: f64,
-    risk_free_rate: f64,
-) -> Result<(f64, f64), CbMarketError> {
-    let equity_value = spot * common_shares_outstanding;
-    let equity_vol_target = equity_volatility * equity_value;
-    if !equity_value.is_finite() || !equity_vol_target.is_finite() {
+) -> Result<MertonBalanceSheet, CbMarketError> {
+    use ql_ad::Dual;
+    use ql_vol::black76_with_difference;
+
+    // Normalize E and discounted debt K. The larger value is now one.
+    let scale = equity.max(discounted_debt);
+    let e = equity / scale;
+    let k = discounted_debt / scale;
+    if !(e > 0. && k > 0.) {
         return Err(CbMarketError::InvalidMarketInput(
-            "Merton market equity inputs must be finite".into(),
+            "Merton market values must be finite and positive".into(),
         ));
     }
-    let asset_value = |sigma_v: f64| {
-        merton_asset_value_for_sigma(
-            equity_value,
-            debt_face_value,
-            maturity,
-            risk_free_rate,
-            sigma_v,
-        )
+    let log_e = e.ln();
+    let log_k = k.ln();
+    let log_sum = e.min(k).ln_1p();
+
+    // E <= A <= E + K. Solve in x = log(A/K) so very small equity
+    // remains identifiable even if A and K round to the same value.
+    let levels = |x: f64| {
+        if x.abs() < 0.5 {
+            let gap = k * x.exp_m1();
+            (k + gap, gap)
+        } else {
+            let asset = (log_k + x).exp();
+            (asset, asset - k)
+        }
     };
-    let residual = |sigma_v: f64| {
-        let Some(v0) = asset_value(sigma_v) else {
+    let log_moneyness = |vol: f64| {
+        // When A <= K, E/K <= Φ(d1). The Gaussian tail bound tightens
+        // the lower endpoint at high leverage and small volatility.
+        let width = vol * maturity.sqrt();
+        let lower = (log_e - log_k).max(-width * ((-2. * log_e).sqrt() + 0.5 * width));
+        let residual = |x| {
+            let (asset, gap) = levels(x);
+            black76_with_difference(asset, k, gap, vol, maturity, true) - e
+        };
+        merton_root(residual, lower, log_sum - log_k, f64::EPSILON * e)
+    };
+    // A delta = E + K Φ(d2), hence E/(E + K) <= sigma_A/sigma_E <= 1.
+    let vol_residual = |log_ratio: f64| {
+        let ratio = log_ratio.exp();
+        let vol = ratio * equity_volatility;
+        let Some(x) = log_moneyness(vol) else {
             return f64::NAN;
         };
-        let d1 = ((v0 / debt_face_value).ln()
-            + (risk_free_rate + 0.5 * sigma_v * sigma_v) * maturity)
-            / (sigma_v * maturity.sqrt());
-        sigma_v * v0 * norm_cdf(d1) - equity_vol_target
+        let (asset, gap) = levels(x);
+        let price = black76_with_difference(
+            Dual::<1>::variable(asset, 0),
+            Dual::from_value(k),
+            Dual::variable(gap, 0),
+            Dual::from_value(vol),
+            Dual::from_value(maturity),
+            true,
+        );
+        ratio * asset * price.d[0] - e
     };
-    let lower = (1e-6 * equity_volatility).max(f64::MIN_POSITIVE);
-    let upper = 2.0 * equity_volatility;
-    if !upper.is_finite() || upper <= lower {
-        return Err(CbMarketError::InvalidMarketInput(
-            "Merton asset-volatility bracket is outside its domain".into(),
-        ));
-    }
-    let mut bracket = (lower, upper);
-    let mut f_low = residual(bracket.0);
-    let mut f_high = residual(bracket.1);
-    if !f_low.is_finite() || !f_high.is_finite() || f_low * f_high > 0.0 {
-        // A coarse logarithmic scan makes the bridge deterministic even for
-        // unusually high leverage where the nominal 2x bracket is narrow.
-        let log_lo = lower.ln();
-        let log_hi = upper.ln();
-        let mut previous_sigma = lower;
-        let mut previous = f_low;
-        for index in 1..=128 {
-            let weight = index as f64 / 128.0;
-            let sigma = (log_lo + weight * (log_hi - log_lo)).exp();
-            let value = residual(sigma);
-            if previous.is_finite() && value.is_finite() && previous * value <= 0.0 {
-                bracket = (previous_sigma, sigma);
-                f_low = previous;
-                f_high = value;
-                break;
-            }
-            previous_sigma = sigma;
-            previous = value;
-        }
-    }
-    if !f_low.is_finite() || !f_high.is_finite() || f_low * f_high > 0.0 {
-        let mut expanded_high = bracket.1.max(upper);
-        let mut expanded_value = f_high;
-        for _ in 0..8 {
-            expanded_high *= 2.0;
-            expanded_value = residual(expanded_high);
-            if expanded_value.is_finite() && f_low.is_finite() && f_low * expanded_value <= 0.0 {
-                bracket.1 = expanded_high;
-                f_high = expanded_value;
-                break;
-            }
-        }
-        if !f_high.is_finite() && expanded_value.is_finite() {
-            f_high = expanded_value;
-        }
-    }
-    if !f_low.is_finite() || !f_high.is_finite() || f_low * f_high > 0.0 {
-        return Err(CbMarketError::InvalidMarketInput(
-            "Merton asset-volatility equations are not bracketed".into(),
-        ));
-    }
-    let sigma_v = brent_solve(residual, bracket.0, bracket.1, 1e-13, 300).map_err(|_| {
-        CbMarketError::InvalidMarketInput("Merton asset-volatility solve failed".into())
-    })?;
-    let v0 = asset_value(sigma_v).ok_or_else(|| {
+    let log_ratio =
+        merton_root(vol_residual, log_e - log_sum, 0., f64::EPSILON).ok_or_else(|| {
+            CbMarketError::InvalidMarketInput("Merton asset-volatility solve failed".into())
+        })?;
+    let asset_volatility = log_ratio.exp() * equity_volatility;
+    let x = log_moneyness(asset_volatility).ok_or_else(|| {
         CbMarketError::InvalidMarketInput("Merton asset-value solve failed".into())
     })?;
-    Ok((v0, sigma_v))
-}
-
-fn black_cox_default_probability(time: f64, initial_log_distance: f64, sigma_v: f64) -> f64 {
-    if !time.is_finite() || time <= 0.0 || !sigma_v.is_finite() || sigma_v <= 0.0 {
-        return 0.0;
+    let asset_value = levels(x).0 * scale;
+    if !asset_value.is_finite() || asset_value <= 0. || asset_volatility <= 0. {
+        return Err(CbMarketError::InvalidMarketInput(
+            "Merton balance sheet is outside the representable range".into(),
+        ));
     }
-    let drift = -0.5 * sigma_v * sigma_v;
-    let denominator = sigma_v * time.sqrt();
-    let first = (-initial_log_distance - drift * time) / denominator;
-    let second = (-initial_log_distance + drift * time) / denominator;
-    let reflection = (-2.0 * drift * initial_log_distance / (sigma_v * sigma_v)).exp();
-    (norm_cdf(first) + reflection * norm_cdf(second)).clamp(0.0, 1.0 - 1e-12)
-}
-
-fn structural_hazard_at_maturity(
-    v0: f64,
-    sigma_v: f64,
-    debt: f64,
-    maturity: f64,
-    rate: f64,
-) -> f64 {
-    let barrier = debt * (-rate * maturity).exp();
-    let x0 = (v0 / barrier).ln().max(1e-12);
-    let probability = black_cox_default_probability(maturity, x0, sigma_v);
-    let survival = (1.0 - probability).clamp(1e-12, 1.0);
-    (-survival.ln() / maturity).max(0.0)
+    Ok(MertonBalanceSheet {
+        asset_value,
+        asset_volatility,
+        log_moneyness: x,
+    })
 }
 
 /// Calibrate a structural Merton balance sheet, map its Black--Cox
@@ -1095,48 +1230,42 @@ pub fn calibrate_structural_credit_bridge(
     }
 
     let market_equity_value = spec.spot * spec.common_shares_outstanding;
-    if !market_equity_value.is_finite() || market_equity_value <= 0.0 {
+    let discounted_debt = spec.debt_face_value * (-spec.risk_free_rate * spec.maturity_years).exp();
+    let calibrate = |equity| {
+        solve_merton_balance_sheet(
+            equity,
+            discounted_debt,
+            spec.equity_volatility,
+            spec.maturity_years,
+        )
+    };
+    let sheet = calibrate(market_equity_value)?;
+    let width = sheet.asset_volatility * spec.maturity_years.sqrt();
+    let merton_distance_to_default = sheet.log_moneyness / width - 0.5 * width;
+    if !merton_distance_to_default.is_finite() {
         return Err(CbMarketError::InvalidMarketInput(
-            "market equity value must be finite and positive".into(),
+            "Merton distance to default is outside the representable range".into(),
         ));
     }
-    let (implied_asset_value, implied_asset_volatility) = solve_merton_balance_sheet(
-        spec.spot,
-        spec.common_shares_outstanding,
-        spec.equity_volatility,
-        spec.debt_face_value,
-        spec.maturity_years,
-        spec.risk_free_rate,
-    )?;
-    let sqrt_t = spec.maturity_years.sqrt();
-    let d1 = ((implied_asset_value / spec.debt_face_value).ln()
-        + (spec.risk_free_rate + 0.5 * implied_asset_volatility.powi(2)) * spec.maturity_years)
-        / (implied_asset_volatility * sqrt_t);
-    let merton_distance_to_default = d1 - implied_asset_volatility * sqrt_t;
-    let merton_default_probability = norm_cdf(-merton_distance_to_default).clamp(0.0, 1.0);
-    let barrier = spec.debt_face_value * (-spec.risk_free_rate * spec.maturity_years).exp();
-    let initial_log_distance = (implied_asset_value / barrier).ln().max(1e-12);
-    let black_cox_first_passage_default_probability = black_cox_default_probability(
-        spec.maturity_years,
-        initial_log_distance,
-        implied_asset_volatility,
-    );
-    let maturity_survival = (1.0 - black_cox_first_passage_default_probability).clamp(1e-12, 1.0);
-    let implied_hazard_rate = (-maturity_survival.ln() / spec.maturity_years).max(0.0);
+    let merton_default_probability = norm_cdf(-merton_distance_to_default).clamp(0., 1.);
+    let (black_cox_first_passage_default_probability, cumulative_hazard) =
+        sheet.first_passage(spec.maturity_years);
+    let implied_hazard_rate = cumulative_hazard / spec.maturity_years;
+    if !implied_hazard_rate.is_finite() {
+        return Err(CbMarketError::InvalidMarketInput(
+            "annualized structural hazard is outside the representable range".into(),
+        ));
+    }
     let implied_credit_spread = (1.0 - spec.recovery_rate) * implied_hazard_rate;
 
     let mut hazard_rates = Vec::with_capacity(spec.tenor_grid.len());
     let mut previous_time = 0.0;
-    let mut previous_survival = 1.0;
+    let mut previous_hazard = 0.0;
     for &tenor in &spec.tenor_grid {
-        let probability =
-            black_cox_default_probability(tenor, initial_log_distance, implied_asset_volatility);
-        let survival = (1.0 - probability).clamp(1e-12, 1.0);
-        let dt = tenor - previous_time;
-        let forward_hazard = (-(survival / previous_survival).ln() / dt).max(0.0);
-        hazard_rates.push(forward_hazard);
+        let (_, hazard) = sheet.first_passage(tenor);
+        hazard_rates.push(((hazard - previous_hazard) / (tenor - previous_time)).max(0.));
         previous_time = tenor;
-        previous_survival = survival;
+        previous_hazard = hazard;
     }
     let credit_curve = CreditCurveSnapshot {
         reference_date: spec.reference_date,
@@ -1147,29 +1276,16 @@ pub fn calibrate_structural_credit_bridge(
     };
     credit_curve.validate()?;
 
-    let calibrate_lambda = |spot: f64| -> Result<f64, CbMarketError> {
-        let (asset, sigma) = solve_merton_balance_sheet(
-            spot,
-            spec.common_shares_outstanding,
-            spec.equity_volatility,
-            spec.debt_face_value,
-            spec.maturity_years,
-            spec.risk_free_rate,
-        )?;
-        Ok(structural_hazard_at_maturity(
-            asset,
-            sigma,
-            spec.debt_face_value,
-            spec.maturity_years,
-            spec.risk_free_rate,
-        ))
+    // The common annualization cancels in the ratio. Express the annual
+    // floor on the same log-cumulative scale to avoid overflow on a bump.
+    let log_floor = 1e-300_f64.ln() + spec.maturity_years.ln();
+    let log_cumulative = |factor| -> Result<f64, CbMarketError> {
+        let bumped = calibrate(market_equity_value * factor)?;
+        let (_, cumulative) = bumped.first_passage(spec.maturity_years);
+        Ok(cumulative.ln().max(log_floor))
     };
-    let spot_down = spec.spot * 0.99;
-    let spot_up = spec.spot * 1.01;
-    let lambda_down = calibrate_lambda(spot_down)?.max(1e-300);
-    let lambda_up = calibrate_lambda(spot_up)?.max(1e-300);
     let implied_jdcev_credit_elasticity =
-        (lambda_up.ln() - lambda_down.ln()) / (spot_up.ln() - spot_down.ln());
+        (log_cumulative(1.01)? - log_cumulative(0.99)?) / (1.01_f64.ln() - 0.99_f64.ln());
     let jdcev_params = JdcevParams {
         cev_exponent: 0.0,
         hazard_equity_elasticity: implied_jdcev_credit_elasticity.clamp(-8.0, 0.0),
@@ -1182,8 +1298,8 @@ pub fn calibrate_structural_credit_bridge(
     jdcev_params.validate()?;
     Ok(StructuralCreditBridgeReport {
         market_equity_value,
-        implied_asset_value,
-        implied_asset_volatility,
+        implied_asset_value: sheet.asset_value,
+        implied_asset_volatility: sheet.asset_volatility,
         merton_distance_to_default,
         merton_default_probability,
         black_cox_first_passage_default_probability,
@@ -1212,6 +1328,31 @@ impl EquityVolSnapshot {
         }
         Ok(())
     }
+}
+
+/// Flat reduced-form spread approximation. At full recovery, only a zero
+/// spread can be represented and the bridge uses the risk-free curve.
+pub(crate) fn hazard_from_spread(spread: f64, recovery: f64) -> Result<f64, CbMarketError> {
+    if !spread.is_finite() || spread < 0. {
+        return Err(CbMarketError::InvalidMarketInput(
+            "credit spread must be finite and non-negative".into(),
+        ));
+    }
+    if spread == 0. {
+        return Ok(0.);
+    }
+    if !(0.0..1.0).contains(&recovery) {
+        return Err(CbMarketError::InvalidMarketInput(
+            "positive spread requires recovery in [0, 1)".into(),
+        ));
+    }
+    let hazard = spread / (1. - recovery);
+    if !hazard.is_finite() {
+        return Err(CbMarketError::InvalidMarketInput(
+            "nonfinite implied hazard".into(),
+        ));
+    }
+    Ok(hazard)
 }
 
 impl ConvertibleMarketSnapshot {
@@ -1247,23 +1388,14 @@ impl ConvertibleMarketSnapshot {
                 extrapolation: CurveExtrapolation::FlatForward,
             })
         } else if let Some(spread) = ctx.credit_spread(asset_name) {
-            if !spread.is_finite() {
-                return Err(CbMarketError::InvalidMarketInput(
-                    "credit spread must be finite".into(),
-                ));
-            }
-            if spread > 0.0 {
-                let hazard = spread / (1.0 - recovery_rate.clamp(0.0, 0.99)).max(1e-6);
-                Some(CreditCurveSnapshot {
-                    reference_date: ctx.reference_date,
-                    pillar_times: vec![1.0, 30.0],
-                    hazard_rates: vec![hazard; 2],
-                    recovery_rate,
-                    extrapolation: CurveExtrapolation::FlatForward,
-                })
-            } else {
-                None
-            }
+            let hazard = hazard_from_spread(spread, recovery_rate)?;
+            (hazard > 0.).then(|| CreditCurveSnapshot {
+                reference_date: ctx.reference_date,
+                pillar_times: vec![1.0, 30.0],
+                hazard_rates: vec![hazard; 2],
+                recovery_rate,
+                extrapolation: CurveExtrapolation::FlatForward,
+            })
         } else {
             None
         };
@@ -1302,12 +1434,19 @@ impl ConvertibleMarketSnapshot {
     /// Keeping this on the immutable market snapshot avoids subtly diverging
     /// copies in the numerical engines.
     pub(crate) fn instantaneous_rate(&self, left: f64, right: f64) -> f64 {
+        if right <= left {
+            return 0.;
+        }
         let p0 = self.discount_factor(left.max(0.0));
         let p1 = self.discount_factor(right.max(left));
-        if p0 > 0.0 && p1 > 0.0 && right > left {
-            -(p1 / p0).ln() / (right - left)
+        let ratio = p1 / p0;
+        if p0.is_normal() && p1.is_normal() && ratio.is_normal() {
+            -ratio.ln() / (right - left)
         } else {
-            0.0
+            // Extrapolated discounts can underflow while the log slope remains finite.
+            self.forward_view(CurveExtrapolation::FlatForward)
+                .instantaneous_forward(left, right)
+                .unwrap_or(f64::NAN)
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -1366,18 +1505,9 @@ impl ConvertibleMarketSnapshot {
         if !self.spot.is_finite() || self.spot <= 0.0 {
             return Err(invalid("spot must be finite and positive"));
         }
-        let valid_nodes = |times: &[f64], values: &[f64]| {
-            !times.is_empty()
-                && times.len() == values.len()
-                && times.iter().all(|t| t.is_finite() && *t >= 0.0)
-                && times.windows(2).all(|w| w[0] < w[1])
-                && values.iter().all(|v| v.is_finite())
-        };
         let discount = &self.discount_curve;
         if (check_reference_dates && discount.reference_date != self.valuation_date)
-            || !valid_nodes(&discount.times, &discount.discounts)
-            || discount.times.first().is_some_and(|t| *t <= 0.0)
-            || discount.discounts.iter().any(|v| *v <= 0.0)
+            || !valid_discount_nodes(&discount.times, &discount.discounts)
         {
             return Err(invalid(
                 "discount curve dates/nodes must be consistent, ordered and positive",
@@ -1385,9 +1515,7 @@ impl ConvertibleMarketSnapshot {
         }
         if let Some(curve) = &self.credit_curve
             && ((check_reference_dates && curve.reference_date != self.valuation_date)
-                || !valid_nodes(&curve.pillar_times, &curve.hazard_rates)
-                || curve.pillar_times.first().is_some_and(|t| *t <= 0.0)
-                || curve.hazard_rates.iter().any(|v| *v < 0.0))
+                || !valid_credit_nodes(&curve.pillar_times, &curve.hazard_rates))
         {
             return Err(invalid(
                 "credit curve dates/nodes must be consistent, ordered and non-negative",
@@ -1408,23 +1536,12 @@ impl ConvertibleMarketSnapshot {
             }
         }
         if let Some(smile) = &self.equity_smile {
-            smile.validate()?;
             smile.implied_vol_at_strike(self.spot)?;
         }
-        if let Some(curve) = &self.borrow_curve
-            && !valid_nodes(&curve.times, &curve.values)
-        {
-            return Err(invalid("borrow curve nodes must be finite and ordered"));
+        if let Some(curve) = &self.borrow_curve {
+            curve.validate_nodes()?;
         }
-        if self
-            .dividends
-            .iter()
-            .any(|d| !d.amount.is_finite() || d.amount < 0.0 || d.date <= self.valuation_date)
-        {
-            return Err(invalid(
-                "dividends must be future-dated, finite and non-negative",
-            ));
-        }
+        self.dividend_view().validate()?;
         if let Some(liquidity) = &self.liquidity
             && (liquidity
                 .bid
@@ -1619,7 +1736,13 @@ impl ConvertibleMarketSnapshot {
                                 "dividend ex-time is outside the supported date range".into(),
                             )));
                         }
-                        let date = valuation_date.add_days(days.round() as i32);
+                        let Some(day) = valuation_date.days().checked_add(days.round() as i32)
+                        else {
+                            return Some(Err(CbMarketError::InvalidMarketInput(
+                                "dividend ex-time is outside the supported date range".into(),
+                            )));
+                        };
+                        let date = Date::from_days(day);
                         if date <= valuation_date {
                             return None;
                         }
@@ -1692,58 +1815,56 @@ impl ConvertibleMarketSnapshot {
 
     /// Exact right-pillar hazard overlap, including the flat tail.
     pub fn average_hazard_rate(&self, t_left: f64, t_right: f64) -> f64 {
-        if !t_left.is_finite() || !t_right.is_finite() {
+        if !t_left.is_finite() || !t_right.is_finite() || t_left < 0.0 || t_right < t_left {
             return f64::NAN;
-        }
-        if t_right <= t_left + 1e-12 {
-            return self.hazard_rate(0.5 * (t_left + t_right));
         }
         let Some(curve) = &self.credit_curve else {
             return 0.0;
         };
-        let mut left = t_left;
-        let mut integral = 0.0;
-        for (&right, &hazard) in curve.pillar_times.iter().zip(&curve.hazard_rates) {
-            let end = right.min(t_right);
-            if end > left {
-                integral += (end - left) * hazard;
-                left = end;
-            }
-            if left >= t_right {
-                break;
-            }
+        if !valid_credit_nodes(&curve.pillar_times, &curve.hazard_rates) {
+            return f64::NAN;
         }
-        integral += (t_right - left) * curve.hazard_rates.last().copied().unwrap_or(0.0);
-        integral / (t_right - t_left)
+        if t_right == t_left {
+            return curve.hazard_rate(t_left);
+        }
+        let integral = curve.integrated_hazard(t_left, t_right);
+        interval_average(
+            t_left,
+            t_right,
+            integral,
+            &curve.pillar_times,
+            &curve.hazard_rates,
+            |_, end| curve.hazard_rate(end),
+        )
     }
 
     /// Exact piecewise-linear borrow integral. Invalid/extrapolated queries
     /// remain nonfinite rather than silently substituting zero carry.
     pub fn average_borrow_rate(&self, t_left: f64, t_right: f64) -> f64 {
-        if !t_left.is_finite() || !t_right.is_finite() {
-            return f64::NAN;
+        match &self.borrow_curve {
+            Some(curve) => curve.average_borrow_rate(t_left, t_right),
+            None if t_left >= 0. && t_right >= t_left && t_right.is_finite() => 0.,
+            None => f64::NAN,
         }
-        if t_right <= t_left + 1e-12 {
-            return self
-                .borrow_rate(0.5 * (t_left + t_right))
-                .unwrap_or(f64::NAN);
+    }
+
+    /// Scalar carry drain reproducing the forward across all borrow-curve knots.
+    pub(crate) fn average_carry_drain<T: ql_ad::Real>(
+        &self,
+        maturity: f64,
+        rate: T,
+        sigma: T,
+    ) -> Result<T, CbMarketError> {
+        let carry = T::from_f64(self.average_borrow_rate(0.0, maturity))
+            + self
+                .cross_currency
+                .map_or(T::zero(), |fx| fx.quanto_carry(rate, sigma));
+        if !carry.all_lanes_finite() {
+            return Err(CbMarketError::InvalidMarketInput(
+                "invalid interval borrow carry".into(),
+            ));
         }
-        let Some(curve) = &self.borrow_curve else {
-            return 0.0;
-        };
-        let mut left = t_left;
-        let mut integral = 0.0;
-        for right in curve
-            .times
-            .iter()
-            .copied()
-            .filter(|&t| t > t_left && t < t_right)
-            .chain(std::iter::once(t_right))
-        {
-            integral += (right - left) * self.borrow_rate(0.5 * (left + right)).unwrap_or(f64::NAN);
-            left = right;
-        }
-        integral / (t_right - t_left)
+        Ok(carry)
     }
 
     /// Numerical coefficient knots, never additional legal/session dates.
@@ -1764,67 +1885,16 @@ impl ConvertibleMarketSnapshot {
     /// Borrow carry for equity drift.  A missing borrow curve is explicitly
     /// equivalent to zero carry so legacy pricing fixtures remain unchanged.
     pub fn borrow_rate(&self, time: f64) -> Result<f64, CbMarketError> {
+        if !time.is_finite() || time < 0.0 {
+            return Err(CbMarketError::InvalidMarketInput(
+                "borrow query time must be finite and non-negative".into(),
+            ));
+        }
         let Some(curve) = &self.borrow_curve else {
             return Ok(0.0);
         };
-        if curve.times.is_empty()
-            || curve.times.len() != curve.values.len()
-            || curve.times.windows(2).any(|window| window[1] <= window[0])
-            || curve
-                .times
-                .iter()
-                .chain(curve.values.iter())
-                .any(|value| !value.is_finite())
-        {
-            return Err(CbMarketError::InvalidMarketInput(
-                "borrow curve nodes must be finite and ordered".into(),
-            ));
-        }
-        if !time.is_finite() {
-            return Err(CbMarketError::InvalidMarketInput(
-                "borrow query time must be finite".into(),
-            ));
-        }
-        let first = curve.times[0];
-        let last = *curve.times.last().unwrap_or(&first);
-        match curve.extrapolation {
-            CurveExtrapolation::FlatForward => {
-                if time <= first {
-                    return Ok(curve.values[0]);
-                }
-                if time >= last {
-                    return Ok(*curve.values.last().unwrap_or(&curve.values[0]));
-                }
-            }
-            CurveExtrapolation::Reject => {
-                if time < first - 1e-12 || time > last + 1e-12 {
-                    return Err(CbMarketError::InvalidMarketInput(
-                        "borrow curve extrapolation rejected".into(),
-                    ));
-                }
-                if time <= first + 1e-12 {
-                    return Ok(curve.values[0]);
-                }
-                if time >= last - 1e-12 {
-                    return Ok(*curve.values.last().unwrap_or(&curve.values[0]));
-                }
-            }
-        }
-        let upper = curve.times.partition_point(|node| *node < time);
-        if upper == 0 {
-            return Ok(curve.values[0]);
-        }
-        if upper >= curve.times.len() {
-            return Ok(*curve.values.last().unwrap_or(&curve.values[0]));
-        }
-        let lower = upper - 1;
-        let span = curve.times[upper] - curve.times[lower];
-        let weight = if span > 0.0 {
-            (time - curve.times[lower]) / span
-        } else {
-            0.0
-        };
-        Ok(curve.values[lower] + weight * (curve.values[upper] - curve.values[lower]))
+        curve.check_domain(time, time)?;
+        Ok(rate_at(&curve.times, &curve.values, time))
     }
 
     pub fn survival_probability(&self, time: f64) -> f64 {
@@ -1885,6 +1955,7 @@ impl ConvertibleMarketSnapshot {
             .equity_surface
             .as_ref()
             .ok_or_else(|| CbMarketError::MissingMarketInput("equity volatility".into()))?;
+        surface.validate()?;
         if let Some(terms) = self.cross_currency {
             terms.validate()?;
         }

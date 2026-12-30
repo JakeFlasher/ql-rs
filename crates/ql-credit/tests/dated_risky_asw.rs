@@ -78,6 +78,147 @@ fn near(a: f64, b: f64, tol: f64) {
 }
 
 #[test]
+fn weekend_break_stops_accrual_before_following_payment() {
+    let friday = Date::from_ymd(2025, 1, 3).unwrap();
+    let schedule = build_sched(friday, friday.add_days(365), 3);
+    let (end, leg) = resolve_asw_floating_leg(
+        &schedule,
+        ibor_3m(),
+        Period::Months(3),
+        DayCounter::Act360,
+        IborCouponConvention::default(),
+        Some(friday.add_days(1)),
+    )
+    .unwrap();
+    assert_eq!(end, friday.add_days(3));
+    assert_eq!(leg.len(), 1);
+    assert_eq!(leg[0].payment_date(), end);
+    near(leg[0].accrual_fraction(), 1.0 / 360.0, 1e-14);
+}
+
+#[test]
+fn par_struck_and_issued_swaps_share_the_float_end_and_stub() {
+    let start = Date::from_ymd(2025, 1, 3).unwrap();
+    let ix = ibor_3m();
+    let hist = IndexFixings::empty(&ix);
+    let fwd = FlatForwardCurve::new(start, 0.05);
+    let market = IndexMarket {
+        as_of: start,
+        history: &hist,
+        policy: Default::default(),
+        forward: &fwd,
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+    let discount = IsdaDiscount::Flat(fwd.clone());
+    let credit = SurvivalProbabilityCurve::new(start, vec![3.0], vec![0.02]);
+    let fixed = build_sched(start, Date::from_ymd(2027, 1, 4).unwrap(), 12);
+    let float = build_sched(start, Date::from_ymd(2026, 1, 5).unwrap(), 3);
+    let terms = DatedAswTerms {
+        index: ix,
+        float_tenor: Period::Months(3),
+        float_clock: DayCounter::Act360,
+        coupon_convention: IborCouponConvention::default(),
+        side: DatedAswSide::PayBond,
+        basis: DatedAswBasis::Par,
+        income: DatedAswIncome::BondHolder,
+        break_date: None,
+    };
+    let dates = SwapValuationDates {
+        settlement: start,
+        npv_date: start,
+        include_settlement_payments: true,
+    };
+    let price = |underlier| {
+        price_dated_risky_asw(
+            underlier, &float, &terms, &market, &discount, &credit, dates, 1e6, 0.0, 0.4,
+        )
+        .unwrap()
+    };
+    let underlier =
+        DatedAswUnderlier::par_struck(fixed.clone(), DayCounter::Act365Fixed, Bdc::Following);
+    let struck = price(&underlier);
+    let issued = price(
+        &build_fixed_bond(&fixed, struck.par_coupon.unwrap(), DayCounter::Act365Fixed).into(),
+    );
+    near(struck.npv, issued.npv, 1e-8);
+    let benchmark = DatedAswBenchmark {
+        underlier,
+        float_schedule: float,
+        terms,
+        dates,
+        spread: issued.fair_spread.unwrap(),
+        hazard_bracket: (0.0, 0.5),
+    };
+    let calibrated = bootstrap_dated_asw(&market, &discount, 0.4, &[benchmark]).unwrap();
+    near(calibrated.curve.hazard_rates[0], 0.02, 1e-12);
+}
+
+#[test]
+fn par_struck_icma_coupon_uses_the_nominal_quarter_for_a_final_stub() {
+    let today = Date::from_ymd(2026, 1, 7).unwrap();
+    let ix = ibor_3m();
+    let dc = DayCounter::Act365Fixed;
+    let fwd = FlatForwardCurve::new(today, 0.045);
+    let market = IndexMarket {
+        as_of: today,
+        history: &IndexFixings::empty(&ix),
+        policy: Default::default(),
+        forward: &fwd,
+        curve_clock: &dc,
+    };
+    let disc = IsdaDiscount::Flat(fwd.clone());
+    let credit = SurvivalProbabilityCurve::new(today, vec![2.], vec![0.015]);
+    let quote = DatedAswBenchmark::par_helper(
+        today,
+        2,
+        Period::Months(7),
+        cal(),
+        Period::Months(3),
+        Bdc::Following,
+        DayCounter::ActActIcma {
+            frequency: ql_time::Frequency::Quarterly,
+        },
+        Period::Months(3),
+        Bdc::Following,
+        DayCounter::Act360,
+        ix.clone(),
+        0.012,
+        (0., 1.),
+    )
+    .unwrap();
+    let priced = price_dated_risky_asw(
+        &quote.underlier,
+        &quote.float_schedule,
+        &quote.terms,
+        &market,
+        &disc,
+        &credit,
+        quote.dates,
+        1e7,
+        0.012,
+        0.4,
+    )
+    .unwrap();
+    // Start Jan 9, first two quarterly payments Apr 9 and Jul 9.
+    // The Aug 9 stub pays Aug 10, 32 days into a 92-day nominal quarter.
+    let df = |d: f64| (-0.045 * d / 365.).exp();
+    let ann = (df(92.) + df(183.) + df(215.) * (32. / 92.)) / 4.;
+    near(priced.par_coupon.unwrap(), (df(2.) - df(215.)) / ann, 1e-13);
+    near(priced.bond_leg_npv, -1e7 * df(2.), 1e-8);
+    let fit = bootstrap_dated_asw(
+        &market,
+        &disc,
+        0.4,
+        &[DatedAswBenchmark {
+            spread: priced.fair_spread.unwrap(),
+            ..quote
+        }],
+    )
+    .unwrap();
+    near(fit.curve.hazard_rates[0], 0.015, 1e-13);
+}
+
+#[test]
 fn spot_asw_vs_cds_and_multicurve_forwarding_separation() {
     let refd = ref_date();
     let end_unadj = refd.add_period(Period::Months(41), false);
@@ -379,47 +520,70 @@ fn pre_delivery_hazard_invariance_and_settled_upfront_guard() {
     );
 }
 
+fn fit_ladder<T: Real>(quotes: [T; 3], r: T) -> DatedAswCalibration<T> {
+    let refd = ref_date();
+    let c = cal();
+    let ix = ibor_3m();
+    let hist = IndexFixings::empty(&ix);
+    let disc = IsdaDiscount::Flat(FlatForwardCurve::new(refd, r));
+    let fwd = FlatForwardCurve::new(refd, r);
+    let mkt = IndexMarket {
+        as_of: refd,
+        history: &hist,
+        policy: Default::default(),
+        forward: &fwd,
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+    let bms: Vec<_> = [1, 3, 5]
+        .into_iter()
+        .zip(quotes)
+        .map(|(yrs, q)| {
+            DatedAswBenchmark::par_helper(
+                refd,
+                2,
+                Period::Years(yrs),
+                c.clone(),
+                Period::Years(1),
+                Bdc::Following,
+                DayCounter::Act365Fixed,
+                Period::Months(3),
+                Bdc::Following,
+                DayCounter::Act360,
+                ix.clone(),
+                q,
+                (0.0, 1.0),
+            )
+            .unwrap()
+        })
+        .collect();
+    bootstrap_dated_asw(&mkt, &disc, T::from_f64(0.4), &bms).unwrap()
+}
+
+#[test]
+fn asw_pillar_repricing_includes_coupon_and_quote_curvature() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let quotes = [
+        J::variable(Dual2::variable(0.008, 0)),
+        J::from_f64(0.016),
+        J::from_f64(0.022),
+    ];
+    for r in [J::from_f64(0.045), J::variable(Dual2::variable(0.045, 0))] {
+        let fit = fit_ladder(quotes, r);
+        for (fitted, quote) in fit.implied_spreads.iter().zip(quotes) {
+            let err = *fitted - quote;
+            near(err.dv.val, 0., 1e-12);
+            near(err.dv.d1[0], 0., 1e-11);
+            near(err.dv.d2[0][0], 0., 1e-10);
+        }
+    }
+}
+
 #[test]
 fn three_pillar_par_asw_bootstrap_shocks_relink_and_dual2_hessian() {
     let refd = ref_date();
     let c = cal();
     let ix = ibor_3m();
     let hist = IndexFixings::empty(&ix);
-
-    let fit_ladder = |quotes: [f64; 3], r: f64| {
-        let disc = IsdaDiscount::Flat(FlatForwardCurve::new(refd, r));
-        let fwd = FlatForwardCurve::new(refd, r);
-        let mkt = IndexMarket {
-            as_of: refd,
-            history: &hist,
-            policy: Default::default(),
-            forward: &fwd,
-            curve_clock: &DayCounter::Act365Fixed,
-        };
-        let bms: Vec<_> = [1, 3, 5]
-            .into_iter()
-            .zip(quotes)
-            .map(|(yrs, q)| {
-                DatedAswBenchmark::par_helper(
-                    refd,
-                    2,
-                    Period::Years(yrs),
-                    c.clone(),
-                    Period::Years(1),
-                    Bdc::Following,
-                    DayCounter::Act365Fixed,
-                    Period::Months(3),
-                    Bdc::Following,
-                    DayCounter::Act360,
-                    ix.clone(),
-                    q,
-                    (0.0, 1.0),
-                )
-                .unwrap()
-            })
-            .collect();
-        bootstrap_dated_asw(&mkt, &disc, 0.4, &bms).unwrap()
-    };
 
     let base = fit_ladder([0.008, 0.016, 0.022], 0.045);
     assert_eq!(
@@ -471,46 +635,15 @@ fn three_pillar_par_asw_bootstrap_shocks_relink_and_dual2_hessian() {
     type D2 = Dual2<2>;
     let q0_d = D2::variable(0.008, 0);
     let r_d = D2::variable(0.045, 1);
-    let disc_d = IsdaDiscount::Flat(FlatForwardCurve::new(refd, r_d));
-    let fwd_d = FlatForwardCurve::new(refd, r_d);
-    let mkt_d = IndexMarket {
-        as_of: refd,
-        history: &hist,
-        policy: Default::default(),
-        forward: &fwd_d,
-        curve_clock: &DayCounter::Act365Fixed,
-    };
-    let bms_d = [
-        (1, q0_d),
-        (3, D2::from_value(0.016)),
-        (5, D2::from_value(0.022)),
-    ]
-    .map(|(yrs, q)| {
-        DatedAswBenchmark::par_helper(
-            refd,
-            2,
-            Period::Years(yrs),
-            c.clone(),
-            Period::Years(1),
-            Bdc::Following,
-            DayCounter::Act365Fixed,
-            Period::Months(3),
-            Bdc::Following,
-            DayCounter::Act360,
-            ix.clone(),
-            q,
-            (0.0, 1.0),
-        )
-        .unwrap()
-    });
-    let cal_d = bootstrap_dated_asw(&mkt_d, &disc_d, D2::from_value(0.4), &bms_d).unwrap();
+    let quotes = [q0_d, D2::from_value(0.016), D2::from_value(0.022)];
+    let cal_d = fit_ladder(quotes, r_d);
     for i in 0..3 {
         near(
             cal_d.implied_spreads[i].val,
             [0.008, 0.016, 0.022][i],
             1e-13,
         );
-        let gap = cal_d.implied_spreads[i] - bms_d[i].spread;
+        let gap = cal_d.implied_spreads[i] - quotes[i];
         near(gap.d1[0], 0.0, 2e-13);
         near(gap.d1[1], 0.0, 2e-13);
         for row in gap.d2 {
@@ -844,4 +977,94 @@ fn annuity_measure_asw_spread_option_controls_and_zero_vol_intrinsic() {
     );
     assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before);
     let _ = guard.stop();
+}
+
+#[test]
+fn normal_spread_option_tail_survives_in_currency_with_its_delta_and_gamma() {
+    let d = ref_date();
+    let expiry = d.add_days(365);
+    let (_, leg) = resolve_asw_floating_leg(
+        &build_sched(expiry, expiry.add_days(365), 3),
+        ibor_3m(),
+        Period::Months(3),
+        DayCounter::Act360,
+        IborCouponConvention::default(),
+        None,
+    )
+    .unwrap();
+    type J = Dual2<1>;
+    let z = J::from_value;
+    let disc = FlatForwardCurve::new(d, z(0.));
+    for payer in [true, false] {
+        let v = price_dated_asw_spread_option(
+            &leg,
+            &disc,
+            &DayCounter::Act365Fixed,
+            &DatedAswSpreadOption {
+                expiry,
+                notional: 1e300,
+                fixed_payer: payer,
+                market_spread: J::variable(0., 0),
+                strike_spread: z(if payer { 0.04 } else { -0.04 }),
+                spread_volatility: z(0.001),
+                remaining_only: true,
+            },
+        )
+        .unwrap();
+        // 100-digit Bachelier values at 40 standard deviations.
+        let p = v.npv / v.unit_annuity;
+        near(p.val / 9.128344722912973e-55, 1., 2e-13);
+        near(
+            p.d1[0] / 3.65589354091503e-50,
+            if payer { 1. } else { -1. },
+            2e-13,
+        );
+        near(p.d2[0][0] / 1.4632702508383032e-45, 1., 2e-13);
+    }
+}
+
+#[test]
+fn fixed_atm_asw_spread_has_right_vega_on_the_reverse_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let d = ref_date();
+    let expiry = d.add_days(365);
+    let (_, leg) = resolve_asw_floating_leg(
+        &build_sched(expiry, expiry.add_days(365), 3),
+        ibor_3m(),
+        Period::Months(3),
+        DayCounter::Act360,
+        IborCouponConvention::default(),
+        None,
+    )
+    .unwrap();
+    let guard = TapeScope::guard();
+    let [f, k, v] = TapeScope::with_active(|t| [t.input(0.02), t.input(0.02), t.input(0.)]);
+    let disc = FlatForwardCurve::new(d, TapeVar::zero());
+    let price = |strike| {
+        price_dated_asw_spread_option(
+            &leg,
+            &disc,
+            &DayCounter::Act365Fixed,
+            &DatedAswSpreadOption {
+                expiry,
+                notional: 1.,
+                fixed_payer: true,
+                market_spread: f,
+                strike_spread: strike,
+                spread_volatility: v,
+                remaining_only: true,
+            },
+        )
+        .unwrap()
+    };
+    let (fixed, independent) = (price(f), price(k));
+    let tape = guard.stop().unwrap();
+    let moving = tape.gradient_from(independent.npv);
+    assert_eq!(moving.gradient(v), 0.);
+    assert_eq!(moving.gradient(f), fixed.annuity.val());
+    near(
+        tape.gradient_from(fixed.npv).gradient(v),
+        fixed.annuity.val() / std::f64::consts::TAU.sqrt(),
+        1e-13,
+    );
 }

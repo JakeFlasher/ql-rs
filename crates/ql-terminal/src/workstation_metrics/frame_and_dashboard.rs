@@ -4,7 +4,7 @@ use super::helpers::*;
 use crate::canvas::{BrailleCanvas, pad_visible, visible_width};
 use crate::live_metrics::{range2, range3};
 use crate::prelude::*;
-use crate::workstation::{AUTOCALL_ID, CONVERTIBLE_TRADE_ID, HESTON_CALL_ID, SWAP_5Y_ID};
+use crate::scenario::{BARRIER_ROW, COMMODITY_ROW, EQUITY_ES_ROW, IRS_ROW, LEVY_ROW, TF_BOND_ROW};
 use crate::{
     ChartMode, DeskWorkstation, MarketSnapshot, ScenarioKind, TabId, WorkstationFrameData,
     render_sparkline,
@@ -12,6 +12,46 @@ use crate::{
 use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Instant;
+
+fn portfolio_volatility(weights: &[f64], covariance: &[Vec<f64>]) -> f64 {
+    weights
+        .iter()
+        .enumerate()
+        .map(|(i, &wi)| {
+            weights
+                .iter()
+                .enumerate()
+                .map(|(j, &wj)| wi * covariance[i][j] * wj)
+                .sum::<f64>()
+        })
+        .sum::<f64>()
+        .sqrt()
+}
+
+// Shared 1Y strip for the blotter and chart. The wider COS grid resolves
+// strikes outside the central part of the distribution under spot stress.
+fn rough_heston_calls(market: &MarketSnapshot, rate: f64, strikes: &[f64]) -> Vec<f64> {
+    let spot = market.eq_spot;
+    let params = LiftedHestonParams {
+        v0: market.heston_params.v0,
+        lambda: market.heston_params.kappa,
+        theta: market.heston_params.theta,
+        nu: market.heston_params.sigma_v,
+        rho: market.heston_params.rho,
+        hurst: 0.1,
+        n_factors: 8,
+        r_n: 2.5,
+    };
+    let mut prices =
+        lifted_heston_cos_price_strip(spot, strikes, 1., rate, 0., &params, 256, 12., 64, true);
+    let discount = (-rate).exp();
+    for (&strike, price) in strikes.iter().zip(&mut prices) {
+        if !(*price > (spot - strike * discount).max(0.) && *price < spot) {
+            *price = f64::NAN;
+        }
+    }
+    prices
+}
 
 impl DeskWorkstation {
     fn record_npv(&mut self, npv: f64) -> (f64, String) {
@@ -21,13 +61,22 @@ impl DeskWorkstation {
     }
 
     pub fn step_tick(&mut self) -> WorkstationFrameData {
+        let start = Instant::now();
         self.tick += 1;
         let (market, adjusted) = self.scenario_market_with_status();
         let convertible_desk_snapshot = self.active_convertible_desk_snapshot(&market);
-        let start = Instant::now();
-        let (summary, fallback) = self.evaluate_scenario_portfolio(&market);
-        let base_warning = fallback.or(adjusted.then_some("Market inputs adjusted"));
-        let elapsed = start.elapsed().as_secs_f64() * 1e6;
+        let (fallback, dag_recomputed_trades, dag_curves_rebuilt) =
+            self.evaluate_scenario_portfolio(&market);
+        // A stress cache entry must not retain optional reports after they are cleared.
+        let finish = |mut frame: WorkstationFrameData| {
+            frame.portfolio_warning = frame
+                .portfolio_warning
+                .or(adjusted.then_some("Market inputs adjusted"));
+            frame.convertible_desk_snapshot = convertible_desk_snapshot.clone();
+            frame.convertible_snapshot = convertible_desk_snapshot;
+            frame.eval_micros = start.elapsed().as_secs_f64() * 1e6;
+            frame
+        };
         // Normal simulations use the tick as their seed even when spot repeats.
         // A fallback mark can depend on the previous tick, even under stress.
         let is_stress = self.scenario != ScenarioKind::Normal;
@@ -42,29 +91,24 @@ impl DeskWorkstation {
                 self.scenario_frame_cache[idx].chart = self.capture_chart(&market);
             }
             let mut frame = self.scenario_frame_cache[idx].clone();
-            frame.portfolio_warning = base_warning.or(frame.portfolio_warning);
             frame.tick = self.tick;
             frame.chart_mode = self.chart_mode;
-            frame.eval_micros = elapsed;
             (frame.intraday_pnl, frame.npv_sparkline) = self.record_npv(frame.total_npv);
-            frame.dag_recomputed_trades = summary.last_trade_recomputes;
-            frame.dag_curves_rebuilt = summary.last_curve_recomputes > 0;
-            frame.convertible_desk_snapshot = convertible_desk_snapshot.clone();
-            frame.convertible_snapshot = convertible_desk_snapshot;
-            self.last_summary = summary;
-            return frame;
+            frame.dag_recomputed_trades = dag_recomputed_trades;
+            frame.dag_curves_rebuilt = dag_curves_rebuilt;
+            return finish(frame);
         }
-        let (credit_raw, jtd, _, cds_npv, credit_fallback) =
-            self.credit_metrics_with_status(&market, self.scenario);
+        let summary = &self.last_book.risk;
+        let (credit_raw, jtd, cds_npv, credit_fallback) =
+            self.credit_metrics(&market, self.scenario);
         let (cva, dva, fva) = self.xva_metrics(&market, self.scenario);
         let mva = self.mva_metric(&market);
-        let (inflation, inflation_npv, inflation_fallback) =
-            self.inflation_metrics_with_status(&market, self.scenario);
+        let (inflation_pv01, inflation_npv, inflation_fallback) =
+            self.inflation_metrics(&market, self.scenario);
         let (active_curves, curve_fallback) = self.active_curve_system_with_status(&market);
         let fallback_quotes_used = credit_fallback || inflation_fallback || curve_fallback;
-        let portfolio_warning = fallback
-            .or(fallback_quotes_used.then_some("Fallback market quotes used"))
-            .or(adjusted.then_some("Market inputs adjusted"));
+        let quote_warning = fallback_quotes_used.then_some("Fallback market quotes used");
+        let portfolio_warning = fallback.or(quote_warning);
         let curve = FlatForwardCurve::new(market.ref_date, market.ois_quotes[0]);
         let credit_bump = self.scenario_credit_bump();
         // Live telemetry evaluates representative engines on the
@@ -185,7 +229,7 @@ impl DeskWorkstation {
                 smoothing_eps: 1e-3,
             },
         )
-        .map_or(0.0, |r| r.oas_spread.val());
+        .map_or(f64::NAN, |r| r.oas_spread.val());
         let surv = ql_credit::SurvivalProbabilityCurve::new(
             market.ref_date,
             vec![1.0, 2.0, 3.0, 4.0, 5.0],
@@ -330,10 +374,8 @@ impl DeskWorkstation {
         let fx_delta =
             garman_kohlhagen_spot_delta(market.eq_spot, fx.k3, fx.sigma3, 1.0, 0.03, 0.01, true)
                 .val();
-        // Assemble the actual cross-asset SIMM buckets from the current
-        // sensitivities, rather than applying one arbitrary scalar weight to
-        // the whole IR ladder.  All values are expressed in the same dollar
-        // sensitivity units before the risk weights are applied.
+        // Illustrative bucket weights use cash per bp for rates and credit
+        // and spot times delta for equities and FX.
         let buckets = [
             SimmBucket {
                 sensitivities: summary.total_par_dv01.iter().map(|x| *x * 1e-4).collect(),
@@ -345,7 +387,7 @@ impl DeskWorkstation {
                 ],
             },
             SimmBucket {
-                sensitivities: vec![inflation],
+                sensitivities: vec![inflation_pv01],
                 risk_weights: vec![50.0],
                 concentration_threshold: 1e6,
                 intra_corr: vec![vec![1.0]],
@@ -384,27 +426,7 @@ impl DeskWorkstation {
         let simm = compute_isda_simm_6_risk_classes(&class_margins);
         let adjusted_total_npv = summary.total_npv + cds_npv + inflation_npv;
         let rate = active_curves.curves[0].zero_rate(1.0).val();
-        let eq_vega = {
-            let params = HestonParams {
-                v0: ql_ad::Dual::<1>::variable(market.eq_vol * market.eq_vol, 0),
-                kappa: ql_ad::Dual::from_value(market.heston_params.kappa),
-                theta: ql_ad::Dual::from_value(market.heston_params.theta),
-                sigma_v: ql_ad::Dual::from_value(market.heston_params.sigma_v),
-                rho: ql_ad::Dual::from_value(market.heston_params.rho),
-            };
-            let v = ql_models::heston_cos_price(
-                ql_ad::Dual::from_value(market.eq_spot),
-                ql_ad::Dual::from_value(100.0),
-                ql_ad::Dual::from_value(1.0),
-                ql_ad::Dual::from_value(rate),
-                ql_ad::Dual::from_value(0.0),
-                &params,
-                128,
-                10.0,
-                true,
-            );
-            v.d[0] * 2.0 * market.eq_vol
-        };
+        let eq_vega = self.last_book.eq_vega;
         let ir_buckets: Vec<(String, f64)> = summary
             .total_par_dv01
             .iter()
@@ -421,16 +443,10 @@ impl DeskWorkstation {
             .iter()
             .map(|(label, value)| (label.clone(), *value * 1e-4))
             .collect();
-        // A fallback frame must use the same marks as the book summary.
-        let mark = |id| {
-            self.dag
-                .cached_trade_valuation(id)
-                .map_or(f64::NAN, |v| v.npv)
-        };
-        let irs_npv = mark(SWAP_5Y_ID);
-        let heston_npv = mark(HESTON_CALL_ID);
-        let script_npv = mark(AUTOCALL_ID);
-        let convertible_npv = mark(CONVERTIBLE_TRADE_ID);
+        let irs_npv = self.last_book.irs_npv;
+        let heston_npv = self.last_book.heston_npv;
+        let script_npv = self.last_book.script_npv;
+        let convertible_npv = self.last_book.convertible_npv;
         let (_, inflation_curve) = self.inflation_calibration(&market, self.scenario);
         let zciis = ZeroCouponInflationSwap {
             notional: 1_000_000.0,
@@ -521,34 +537,11 @@ impl DeskWorkstation {
                 &active_curves.curves[1],
             )
             .val();
-        let es = gaussian_expected_shortfall(
-            summary.total_npv,
-            summary.total_eq_delta.abs().max(1.0),
-            0.975,
-        );
-        let rough_params = LiftedHestonParams {
-            v0: market.heston_params.v0,
-            lambda: market.heston_params.kappa,
-            theta: market.heston_params.theta,
-            nu: market.heston_params.sigma_v,
-            rho: market.heston_params.rho,
-            hurst: 0.1,
-            n_factors: 8,
-            r_n: 2.5,
-        };
-        let rough_npv = lifted_heston_cos_price(
-            market.eq_spot,
-            100.0,
-            1.0,
-            rate,
-            0.0,
-            &rough_params,
-            64,
-            8.0,
-            16,
-            true,
-        )
-        .val();
+        // One session of zero-mean equity P&L under the book's spot delta.
+        let equity_std =
+            summary.total_eq_delta.abs() * market.eq_spot * market.eq_vol / 252_f64.sqrt();
+        let equity_es = gaussian_expected_shortfall(0., equity_std, 0.975);
+        let rough_npv = rough_heston_calls(&market, rate, &[100.])[0];
         let barrier_spec = BarrierOptionSpec {
             option_type: ql_instruments::OptionType::Call,
             barrier_type: ExoticBarrierType::DownOut,
@@ -707,12 +700,10 @@ impl DeskWorkstation {
                         &sabr_quotes,
                     )
                 })
-                .ok()
-                .map(|sabr_live| {
+                .map_or(f64::NAN, |sabr_live| {
                     let (sabr_atm, sabr_vega) = sabr_live.vol_and_quote_vega(sabr_forward);
                     sabr_atm + sabr_vega.iter().sum::<f64>()
-                })
-                .unwrap_or(0.20);
+                });
         // A stressed market has the same draws on its first visit and after cache eviction.
         let seed = if is_stress { 1 } else { self.tick as u64 };
         let rough_metric = rbergomi_hybrid_mc_price(
@@ -756,7 +747,7 @@ impl DeskWorkstation {
                 32,
                 seed + 17,
             )
-            .unwrap_or(0.0);
+            .unwrap_or(f64::NAN);
         let execution_metric = obizhaeva_wang_execution(&ObizhaevaWangSpec {
             initial_inventory: 1_000_000.0,
             trade_times: (0..=8).map(|i| i as f64 / 8.0).collect(),
@@ -768,7 +759,7 @@ impl DeskWorkstation {
         })
         .mean_variance_utility
         .val()
-            + compute_frtb_sa(&ql_xva::FrtbSaSpec {
+            + ql_xva::try_compute_frtb_sa(&ql_xva::FrtbSaSpec {
                 buckets: vec![ql_xva::FrtbSensitivityBucket {
                     risk_class: ql_xva::FrtbRiskClass::Girr,
                     bucket_id: 0,
@@ -786,7 +777,7 @@ impl DeskWorkstation {
                 exotic_residual_notionals: vec![],
                 other_residual_notionals: vec![],
             })
-            .sbm_med
+            .map_or(f64::NAN, |capital| capital.sbm_med)
                 * 1e-3
             + sabr_metric * 1e-3;
         // Tab 23 telemetry must be sourced from the four engines named
@@ -993,19 +984,20 @@ impl DeskWorkstation {
                 ]
             })
             .collect::<Vec<_>>();
-        let gerber = gerber_covariance_matrix(&returns, 0.5, 1e-3).unwrap_or_default();
-        let nco =
-            nested_clustered_optimization_weights(&ql_portfolio::NestedClusteredOptimizationSpec {
-                covariance: gerber,
-                expected_returns: None,
-                risk_aversion: 1.0,
-                num_clusters: 2,
-            });
-        let jy_tba_bergomi_nco_metric = jy_value
-            + tba.net_roll_advantage.val()
-            + pool.pv.val() * 1e-3
-            + bg
-            + nco.iter().sum::<f64>();
+        let nco_vol = gerber_covariance_matrix(&returns, 0.5, 1e-3)
+            .and_then(|covariance| {
+                let spec = NestedClusteredOptimizationSpec {
+                    covariance,
+                    expected_returns: None,
+                    risk_aversion: 1.0,
+                    num_clusters: 2,
+                };
+                let weights = try_nested_clustered_optimization_weights(&spec)?;
+                Ok(portfolio_volatility(&weights, &spec.covariance))
+            })
+            .unwrap_or(f64::NAN);
+        let jy_tba_bergomi_nco_metric =
+            jy_value + tba.net_roll_advantage.val() + pool.pv.val() * 1e-3 + bg + nco_vol;
         let cheyette = price_cheyette_swaption_markov_projection(
             &CheyetteSwaptionSpec {
                 notional: 100.0,
@@ -1118,34 +1110,31 @@ impl DeskWorkstation {
             .collect::<Vec<_>>();
         let evar_cdar = conditional_drawdown_at_risk(&dd_returns, 0.75).cdar
             + entropic_value_at_risk(&dd_returns, 0.90);
-        let base_quotes = vec![
+        // Mortensen Table 2, DJ CDX five-year mids on our annual grid.
+        let base_quotes = [
             BaseCorrelationTrancheQuote {
                 attachment: 0.0,
                 detachment: 0.03,
-                running_spread: 0.015 + rate,
-                upfront: 0.0,
+                running_spread: 0.05,
+                upfront: 0.40,
             },
             BaseCorrelationTrancheQuote {
                 attachment: 0.03,
                 detachment: 0.07,
-                running_spread: 0.02 + rate,
+                running_spread: 0.03125,
                 upfront: 0.0,
             },
         ];
-        let base_corr = bootstrap_base_correlation_curve(
+        let base_fair = ql_credit::try_bootstrap_base_correlation_curve(
             &base_quotes,
-            0.02 + rate * 0.1,
+            0.02 + credit_bump,
             0.4,
             rate,
             &[1.0, 2.0, 3.0, 4.0, 5.0],
-        );
-        let (_, base_fair, _) = ql_credit::price_mezzanine_tranche_base_correlation(
-            &base_corr,
-            0.02,
-            0.05,
-            0.02 + rate,
-            100.0,
-        );
+        )
+        .map_or(f64::NAN, |curve| {
+            ql_credit::price_mezzanine_tranche_base_correlation(&curve, 0.02, 0.05, 0.02, 100.0).1
+        });
         let cheyette_cmo_qrh_evar_metric = cheyette.npv.val()
             + cmo.total_structure_pv.val()
             + qrh.val()
@@ -1153,7 +1142,7 @@ impl DeskWorkstation {
             + prdc
             + evar_cdar
             + factor_attr
-            + base_fair.val();
+            + base_fair;
         let asw_discount_curve = FlatForwardCurve::new(market.ref_date, rate);
         let asw = analyze_bond_asset_swap_and_z_spread(
             &BondAssetSwapSpec {
@@ -1300,7 +1289,7 @@ impl DeskWorkstation {
             0.30 + market.eq_vol,
             rate + credit_bump,
         );
-        let bl = idzorek_black_litterman_posterior(&IdzorekBlackLittermanSpec {
+        let bl_spec = IdzorekBlackLittermanSpec {
             covariance: vec![vec![0.04, 0.01], vec![0.01, 0.09]],
             market_weights: vec![0.6, 0.4],
             risk_aversion: 2.5,
@@ -1308,7 +1297,9 @@ impl DeskWorkstation {
             view_matrix: vec![vec![1.0, -1.0]],
             view_returns: vec![0.03 + rate * 0.1],
             view_confidences: vec![0.65 + market.eq_vol * 0.1],
-        });
+        };
+        let active_weight = try_idzorek_black_litterman_posterior(&bl_spec)
+            .map_or(f64::NAN, |p| p.weights[0] - bl_spec.market_weights[0]);
         let kelly = kelly_fractional_allocation(&KellyAllocationSpec {
             expected_returns: vec![0.05 + rate, 0.07 + market.eq_vol],
             covariance: vec![vec![0.04, 0.01], vec![0.01, 0.09]],
@@ -1335,21 +1326,21 @@ impl DeskWorkstation {
             + black_cox.black_cox_cds_spread.val()
             + ah_call.val()
             + bess.total_npv.val()
-            + bl.weights.iter().map(|x| x.val()).sum::<f64>()
+            + active_weight
             + kelly.effective_kelly_fraction.val()
             + kelly.expected_log_growth_rate.val()
             + dark_lit.expected_total_cost.val()
             + fx_accumulator.val()
             + atlas.val()
-            + take_or_pay.npv.val()
-            + market.eq_spot * 1e-6;
+            + take_or_pay.npv.val();
+        let inflation = market.inflation_quotes[0].1;
         let mtm_foreign_curve =
             FlatForwardCurve::new(market.ref_date, rate * 0.85 + inflation * 0.2);
         let mtm_csa_curve = FlatForwardCurve::new(market.ref_date, rate * 0.90 + credit_bump * 0.3);
         let mtm_xccs = price_mtm_resetting_xccs(
             &MtmResettingXccs {
                 for_notional: 100.0,
-                spot_fx: market.eq_spot + (market.eq_spot - 100.0) * 0.001,
+                spot_fx: xccs.spot_fx,
                 payment_times: vec![0.5, 1.0, 1.5, 2.0],
                 accrual_fractions: vec![0.5; 4],
                 for_basis_spread: -0.0015 - credit_bump * 0.2,
@@ -1372,7 +1363,7 @@ impl DeskWorkstation {
             &mtm_foreign_curve,
             &mtm_csa_curve,
         );
-        let callable_oas = analyze_callable_bond_oas_ad(&CallableBondOasSpec {
+        let callable_oas = try_analyze_callable_bond_oas_ad(&CallableBondOasSpec {
             market_dirty_price: 100.0 - credit_bump * 50.0,
             face_amount: 100.0,
             coupon_rate: 0.04 + inflation * 0.2,
@@ -1383,7 +1374,8 @@ impl DeskWorkstation {
             short_rate_vol: 0.012 + market.eq_vol * 0.02,
             tree_steps: 8,
             smoothing_eps: 1e-3,
-        });
+        })
+        .map_or(f64::NAN, |r| r.oas);
         let ctd_colva = compute_multicurrency_ctd_colva(&MultiCurrencyCsaSpec {
             eligible_currency_spreads: vec![
                 0.008 + rate * 0.1,
@@ -1535,10 +1527,10 @@ impl DeskWorkstation {
             view_targets: vec![(0.03 + rate * 0.2).clamp(-0.035, 0.075)],
             risk_aversion: 2.5,
         })
-        .map_or(0.0, |r| r.weights[0]);
+        .map_or(f64::NAN, |r| r.weights[0]);
         let mtmxccs_colva_zabr_weather_enb_metric = mtm_xccs.npv
             + tenor_basis.npv
-            + callable_oas.oas * 100.0
+            + callable_oas * 100.0
             + ctd_colva.total_ctd_colva
             + turlakov_wwr.wwr_cva
             + zabr_q.call_price
@@ -1803,7 +1795,7 @@ impl DeskWorkstation {
         let krd_lpi_coco_bergomi2f_cgmy_gueant_meucci_metric =
             Self::krd_lpi_coco_bergomi2f_cgmy_gueant_meucci_live_metric(&market, credit_bump);
         let mut blotter_rows = vec![
-            ("IRS 5Y PayFix".to_string(), irs_npv, "IFT".to_string()),
+            (IRS_ROW.to_string(), irs_npv, "IFT".to_string()),
             (
                 "Heston Call 1Y".to_string(),
                 heston_npv,
@@ -1817,7 +1809,7 @@ impl DeskWorkstation {
             (
                 "Autocall Note".to_string(),
                 script_npv,
-                "Dual<2>".to_string(),
+                "Dual<1>".to_string(),
             ),
             ("CDS 5Y BuyProt".to_string(), cds_npv, "IFT".to_string()),
             (
@@ -1828,23 +1820,23 @@ impl DeskWorkstation {
             (
                 "FX 25D VV Call".to_string(),
                 fx.price_vanna_volga(fx.k3, true).val(),
-                "Dual3".to_string(),
+                "Vanna Volga".to_string(),
             ),
             (
-                "EXOT-BAR-DN-OUT-1Y".to_string(),
+                BARRIER_ROW.to_string(),
                 barrier_npv,
-                "Dual5 BGK".to_string(),
+                "Discrete BGK".to_string(),
             ),
             (
-                "CMDTY-WTI-SS2F-1Y".to_string(),
+                COMMODITY_ROW.to_string(),
                 commodity_option + crack,
                 "SS2F/Kirk".to_string(),
             ),
             ("G2++ Swaption".to_string(), g2_npv, "G2 Quad".to_string()),
-            ("LEVY-VG-COS-1Y".to_string(), levy_npv, "COS VG".to_string()),
+            (LEVY_ROW.to_string(), levy_npv, "COS VG".to_string()),
         ];
         if let Ok((price, _)) = tf_price {
-            blotter_rows.push(("CONV-TF-BOND-3Y".into(), price, "TF + ASB".into()));
+            blotter_rows.push((TF_BOND_ROW.into(), price, "TF tree".into()));
         }
         blotter_rows.extend([
             (
@@ -1855,25 +1847,25 @@ impl DeskWorkstation {
             (
                 "EURUSD XCCS 5Y".to_string(),
                 xccs_npv,
-                "IFT Basis".to_string(),
+                "Fixed notionals".to_string(),
             ),
-            ("Portfolio ES 97.5%".to_string(), es, "Acerbi".to_string()),
+            (EQUITY_ES_ROW.to_string(), equity_es, "Gaussian".to_string()),
             (
                 "Bermudan HW 3Y".to_string(),
                 bermudan_value,
-                "Tree IFT".to_string(),
+                "HW tree".to_string(),
             ),
-            (
-                "SA-CCR EAD".to_string(),
-                sa_report.ead,
-                "BCBS279".to_string(),
-            ),
+            ("SA-CCR EAD".to_string(), sa_report.ead, "CRE52".to_string()),
             (
                 "Commodity Swing".to_string(),
                 swing_value,
                 "OU DP".to_string(),
             ),
-            ("Box Markowitz".to_string(), qp_value, "KKT IFT".to_string()),
+            (
+                "Markowitz weight 1".to_string(),
+                qp_value,
+                "Box QP".to_string(),
+            ),
             (
                 "Gas Storage DP".to_string(),
                 storage_value,
@@ -1882,24 +1874,14 @@ impl DeskWorkstation {
             (
                 "CONV-5Y-SHOUT".to_string(),
                 convertible_npv,
-                "Dual<2> + curve IFT".to_string(),
+                "Dual<1> + curve IFT".to_string(),
             ),
         ]);
         blotter_rows.retain(|(_, price, _)| price.is_finite());
         // Cache presentation-independent tab metrics in the frame snapshot.
         // Rendering must not rerun pricing or portfolio optimization engines.
-        let mut telemetry_market = market.clone();
-        for q in &mut telemetry_market.ois_quotes {
-            *q = q.clamp(1e-4, 0.20);
-        }
-        for q in &mut telemetry_market.fwd_quotes {
-            *q = q.clamp(1e-4, 0.20);
-        }
-        telemetry_market.eq_vol = telemetry_market.eq_vol.clamp(1e-4, 2.5);
-        let vol_scale = (market.heston_params.v0 / self.base_market.heston_params.v0.max(1e-6))
-            .max(1e-4)
-            .sqrt();
-        let american_vol = (telemetry_market.eq_vol * vol_scale).clamp(1e-4, 2.5);
+        let telemetry_market = telemetry_market(market.clone());
+        let american_vol = telemetry_market.eq_vol;
         let hybrid_rate = (rate + credit_bump).clamp(1e-4, 0.50);
         let american_hybrid_metric = BaroneAdesiWhaleyEngine::price(
             market.eq_spot,
@@ -1910,25 +1892,14 @@ impl DeskWorkstation {
             1.0,
             true,
         );
-        let eq_var = (american_vol * american_vol).max(1e-6);
+        let eq_var = american_vol * american_vol;
         let rate_stress = (rate - 0.02).abs();
         let credit_rate_vol = (0.30 + 2.0 * rate_stress + 5.0 * credit_bump.abs()).clamp(0.05, 2.5);
         let fi_var = credit_rate_vol * credit_rate_vol;
         let cov_12 = 0.25 * american_vol * credit_rate_vol;
         let risk_parity_cov = [vec![eq_var, cov_12], vec![cov_12, fi_var]];
         let bl_risk_parity_weights = equal_risk_contribution_weights(&risk_parity_cov);
-        let bl_risk_parity_var = bl_risk_parity_weights
-            .iter()
-            .enumerate()
-            .map(|(i, &wi)| {
-                bl_risk_parity_weights
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &wj)| wi * risk_parity_cov[i][j] * wj)
-                    .sum::<f64>()
-            })
-            .sum::<f64>();
-        let bl_risk_parity_metric = bl_risk_parity_var.max(0.0).sqrt();
+        let bl_risk_parity_metric = portfolio_volatility(&bl_risk_parity_weights, &risk_parity_cov);
         let eval = |f: fn(&MarketSnapshot, f64) -> f64| f(&telemetry_market, credit_bump);
         macro_rules! build_workstation_frame {
             (
@@ -1943,6 +1914,7 @@ impl DeskWorkstation {
                 }
             };
         }
+        let eq_delta = summary.total_eq_delta;
         let (intraday_pnl, npv_sparkline) = self.record_npv(adjusted_total_npv);
         let frame = crate::tabs::for_each_tab!(
             build_workstation_frame,
@@ -1954,17 +1926,17 @@ impl DeskWorkstation {
                 chart: self.capture_chart(&market),
                 portfolio_warning,
                 market,
-                eval_micros: elapsed,
-                dag_recomputed_trades: summary.last_trade_recomputes,
+                eval_micros: 0.,
+                dag_recomputed_trades,
                 dag_total_trades: self.trades.len(),
-                dag_curves_rebuilt: summary.last_curve_recomputes > 0,
+                dag_curves_rebuilt,
                 total_npv: adjusted_total_npv,
                 intraday_pnl,
                 npv_sparkline,
-                eq_delta: summary.total_eq_delta,
+                eq_delta,
                 eq_vega,
                 fx_spot_delta: fx_delta,
-                inflation_par_delta_sum: inflation,
+                inflation_par_delta_sum: inflation_pv01,
                 cva,
                 dva,
                 fva,
@@ -1994,18 +1966,17 @@ impl DeskWorkstation {
                     Self::bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_live_metric_from_market_with_bump,
                 ),
                 blotter_rows,
-                convertible_desk_snapshot: convertible_desk_snapshot.clone(),
-                convertible_snapshot: convertible_desk_snapshot,
+                convertible_desk_snapshot: None,
+                convertible_snapshot: None,
             }
         );
-        self.last_summary = summary;
         if cacheable {
             if self.scenario_frame_cache.len() >= 16 {
                 self.scenario_frame_cache.remove(0);
             }
             self.scenario_frame_cache.push(frame.clone());
         }
-        frame
+        finish(frame)
     }
 
     fn chart_for_market(
@@ -2031,12 +2002,11 @@ impl DeskWorkstation {
                 let cpi: Vec<f64> = x32
                     .iter()
                     .map(|&t| {
-                        let month = (((t * 12.0).round() as i32 - 1).rem_euclid(12) + 1) as u8;
                         ZeroCouponInflationSwap {
                             notional: 1.0,
                             fixed_rate: 0.0,
                             maturity_years: t,
-                            target_month: Some(month),
+                            target_month: None,
                             pay_fixed: true,
                         }
                         .fair_rate(&inflation.curve)
@@ -2054,37 +2024,16 @@ impl DeskWorkstation {
                 let rate = curves.curves[0].zero_rate(expiry).val();
                 let discount = (-rate * expiry).exp();
                 let forward = market.eq_spot * (rate * expiry).exp();
-                let rough = LiftedHestonParams {
-                    v0: market.heston_params.v0,
-                    lambda: market.heston_params.kappa,
-                    theta: market.heston_params.theta,
-                    nu: market.heston_params.sigma_v,
-                    rho: market.heston_params.rho,
-                    hurst: 0.1,
-                    n_factors: 8,
-                    r_n: 2.5,
-                };
-                let prices = lifted_heston_cos_price_strip(
-                    market.eq_spot,
-                    &strikes,
-                    expiry,
-                    rate,
-                    0.0,
-                    &rough,
-                    64,
-                    8.0,
-                    16,
-                    true,
-                );
-                let heston: Vec<f64> = strikes
+                let prices = rough_heston_calls(market, rate, &strikes);
+                // Only draw a complete smile. Missing prices have no implied volatility.
+                let heston = strikes
                     .iter()
                     .zip(prices)
                     .map(|(&k, price)| {
-                        implied_black_vol(forward, k, expiry, price.val() / discount, true)
-                            .map(|v| v.val())
-                            .unwrap_or(0.0)
+                        implied_black_vol(forward, k, expiry, price / discount, true)
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap_or_default();
                 let fx = FxVannaVolgaSmile::new(
                     100.0,
                     0.03,
@@ -2098,7 +2047,9 @@ impl DeskWorkstation {
                 );
                 let fx_vol: Vec<f64> = strikes.iter().map(|&k| fx.implied_vol(k).val()).collect();
                 let (lo, hi) = range2(&heston, &fx_vol);
-                canvas.plot_series(&strikes, &heston, lo, hi, [0, 220, 255]);
+                if !heston.is_empty() {
+                    canvas.plot_series(&strikes, &heston, lo, hi, [0, 220, 255]);
+                }
                 canvas.plot_series(&strikes, &fx_vol, lo, hi, [255, 200, 60]);
             }
             ChartMode::XvaExposureProfile => {
@@ -2145,24 +2096,39 @@ impl DeskWorkstation {
         let mut left_top = Vec::with_capacity(10);
         left_top.push("1. BOOK SUMMARY, XVA & ISDA SIMM".to_string());
         left_top.push(format!(
-            "Total NPV: {:>14.2} {}",
-            frame.total_npv, frame.npv_sparkline
-        ));
-        left_top.push(format!("Intraday PnL: {:>11.2}", frame.intraday_pnl));
-        left_top.push(format!(
-            "Eq Delta: {:>12.2}  Eq Vega: {:>10.2}",
-            frame.eq_delta, frame.eq_vega
+            "Total NPV: {:>14} {}",
+            format_metric(frame.total_npv, 2),
+            frame.npv_sparkline
         ));
         left_top.push(format!(
-            "FX Delta: {:>12.5}  CPI Δ01: {:>10.2}",
-            frame.fx_spot_delta, frame.inflation_par_delta_sum
+            "Intraday PnL: {:>11}",
+            format_metric(frame.intraday_pnl, 2)
         ));
         left_top.push(format!(
-            "XVA CVA/DVA/FVA: {:>7.2}/{:>7.2}/{:>7.2}  MVA:{:>7.2}",
-            frame.cva, frame.dva, frame.fva, frame.mva
+            "Eq Delta: {:>12}  Heston 1Y Vega: {:>11}",
+            format_metric(frame.eq_delta, 2),
+            format_metric(frame.eq_vega, 2)
         ));
-        left_top.push(format!("ISDA SIMM IM: {:>14.2}", frame.simm_initial_margin));
-        left_top.push(format!("Jump-to-default: {:>12.2}", frame.jump_to_default));
+        left_top.push(format!(
+            "FX 25D Delta: {:>12}  CPI Δ01: {:>10}",
+            format_metric(frame.fx_spot_delta, 5),
+            format_metric(frame.inflation_par_delta_sum, 2)
+        ));
+        left_top.push(format!(
+            "XVA CVA/DVA/FVA: {:>7}/{:>7}/{:>7}  MVA:{:>7}",
+            format_metric(frame.cva, 2),
+            format_metric(frame.dva, 2),
+            format_metric(frame.fva, 2),
+            format_metric(frame.mva, 2)
+        ));
+        left_top.push(format!(
+            "ISDA SIMM IM proxy: {:>14}",
+            format_metric(frame.simm_initial_margin, 2)
+        ));
+        left_top.push(format!(
+            "Jump-to-default: {:>12}",
+            format_metric(frame.jump_to_default, 2)
+        ));
         if let Some(warning) = frame.portfolio_warning {
             left_top.push(format!("Warning: {warning}"));
         } else {
@@ -2175,39 +2141,41 @@ impl DeskWorkstation {
             ));
         }
         left_top.push(format!(
-            "Eval: {:>8.0} µs  Mode: {}",
-            frame.eval_micros,
+            "Frame eval: {:>8} µs  Mode: {}",
+            format_metric(frame.eval_micros, 0),
             frame.scenario.label()
         ));
         let right_top = chart_lines;
 
-        let max_ir = max_abs_bucket(&frame.ir_dv01_buckets);
-        let max_cs = max_abs_bucket(&frame.credit_cs01_buckets);
         let mut left_bottom =
             Vec::with_capacity(frame.ir_dv01_buckets.len() + frame.credit_cs01_buckets.len());
-        for (label, value) in &frame.ir_dv01_buckets {
-            left_bottom.push(format_ladder_row(
-                "IRS DV01", label, *value, max_ir, ansi_color,
-            ));
+        for (prefix, buckets) in [
+            ("DAG DV01", &frame.ir_dv01_buckets),
+            ("CDS CS01", &frame.credit_cs01_buckets),
+        ] {
+            let max_abs = max_abs_bucket(buckets);
+            for (label, value) in buckets {
+                left_bottom.push(format_ladder_row(
+                    prefix, label, *value, max_abs, ansi_color,
+                ));
+            }
         }
-        for (label, value) in &frame.credit_cs01_buckets {
-            left_bottom.push(format_ladder_row(
-                "CDS CS01", label, *value, max_cs, ansi_color,
-            ));
-        }
-        if let Some(snapshot) = frame.convertible_desk_snapshot() {
+        if let Some(snapshot) = frame
+            .convertible_desk_snapshot()
+            .filter(|s| s.valid_display_labels())
+        {
             left_bottom.push(format!(
-                "CB {} ({}) clean/dirty: {:>8.4}/{:>8.4} AI:{:>7.4} per-100",
+                "CB {} ({}) clean/dirty: {:>8}/{:>8} AI:{:>7} per-100",
                 snapshot.model,
                 snapshot.risk_method,
-                snapshot.clean_price_per_100,
-                snapshot.dirty_price_per_100,
-                snapshot.accrued_interest_per_100
+                format_metric(snapshot.clean_price_per_100, 4),
+                format_metric(snapshot.dirty_price_per_100, 4),
+                format_metric(snapshot.accrued_interest_per_100, 4)
             ));
             left_bottom.push(format!(
-                "CB Hazard CS01/1bp: {:>10.4}  CDS Quote CS01/1bp: {:>10}",
-                snapshot.hazard_cs01_per_bp,
-                format_optional_metric(snapshot.cds_quote_cs01_per_bp, 4)
+                "CB Hazard CS01/1bp: {:>10}  CDS Quote CS01/1bp: {:>10}",
+                format_metric(snapshot.hazard_cs01_per_bp, 4),
+                format_metric(snapshot.cds_quote_cs01_per_bp, 4)
             ));
             let calibration = match (snapshot.calibration_rank, snapshot.calibration_converged) {
                 (Some(rank), Some(converged)) => format!("rank={rank} converged={converged}"),
@@ -2228,14 +2196,18 @@ impl DeskWorkstation {
             ));
             left_bottom.push(format!(
                 "CB LSMC SE: {}",
-                format_optional_metric(snapshot.lsmc_standard_error, 6)
+                format_metric(snapshot.lsmc_standard_error, 6)
             ));
+        } else if frame.convertible_desk_snapshot().is_some() {
+            left_bottom.push("CB panel unavailable".to_string());
         }
 
         let right_bottom: Vec<_> = frame
             .blotter_rows
             .iter()
-            .map(|(name, value, tag)| format!("{name:<20} {:>12.2} {tag:<10}", value))
+            .map(|(name, value, tag)| {
+                format!("{name:<20} {:>12} {tag:<10}", format_metric(*value, 2))
+            })
             .collect();
         let bottom_rows = left_bottom.len().max(right_bottom.len());
 
@@ -2289,6 +2261,10 @@ impl DeskWorkstation {
             "─".repeat(right_width)
         );
         for tab in TabId::ALL {
+            if tab == TabId::BermudanVolIft {
+                let heading = "Multi-model telemetry combines demo outputs in mixed units.";
+                let _ = writeln!(out, "│{}│", pad_visible(heading, width));
+            }
             let value = frame
                 .tab_live_metric(tab)
                 .map(|value| format!("{value:.4}"))

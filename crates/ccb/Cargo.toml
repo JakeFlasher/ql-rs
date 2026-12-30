@@ -8,6 +8,8 @@ keywords = ["finance", "convertible-bond", "fixed-income"]
 categories = ["finance"]
 
 [dependencies]
+num-rational.workspace = true
+num-traits.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 ql-ad.workspace = true
@@ -22,8 +24,9 @@ ql-models.workspace = true
 ql-xva.workspace = true
 
 [lib]
+bench = false
 test = false
 doctest = false
 
 [dev-dependencies]
-serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+serde_json.workspace = true

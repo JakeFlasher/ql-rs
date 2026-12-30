@@ -159,6 +159,37 @@ fn unattainable_market_is_not_returned_as_a_fit() {
     }
 }
 #[test]
+fn locked_sphere_with_tiny_offset_has_an_ordered_projection_interval() {
+    let c = [
+        4.448699331009721e-21,
+        3.272721683268892e-21,
+        7.0193511893665e-21,
+        1.1606819844074156e-21,
+    ];
+    // Both endpoints round to one, since the center lies less than half
+    // an ULP from zero in units of the sphere radius.
+    assert_eq!(
+        ql_rates::profile_cylinder_range(&c, 1., false),
+        Ok((1., 1.))
+    );
+    let curve = TenorCurve::from_forwards(&[0.5; 5], &[0.; 5]).unwrap();
+    let t = [1., 2., 3., 4., 5.];
+    let mut prior = vec![vec![0.; 5]; 5];
+    for (row, x) in prior.iter_mut().zip(c) {
+        row[3] = 0.5 * x;
+        row[4] = 0.5;
+    }
+    let (mut caps, _) = reprice(&curve, &t, &prior);
+    caps[3] = 0.1;
+    let p = cfg()
+        .project(&curve, &t, &prior, &caps, HomogeneityPriority::Swaptions)
+        .unwrap();
+    assert_eq!(p.swap_roots, prior);
+    assert_eq!(p.caplet_vols[3], 0.5);
+    assert_eq!(p.max_caplet_error, 0.4);
+}
+
+#[test]
 fn nonflat_full_forward_market_needs_outer_iterations() {
     // C++ original quote book; the legacy constructor's repeated-index logged
     // deformation is not an independent objective or a pass criterion.
@@ -389,5 +420,21 @@ fn intermediate_priority_blends_admissible_profiles_before_solving_the_next_row(
                 )
                 .is_err()
         );
+    }
+}
+
+#[test]
+fn the_smallest_caplet_on_opposed_loadings_uses_no_early_variance() {
+    let curve = TenorCurve::from_forwards(&[0.5; 2], &[0.; 2]).unwrap();
+    let t = [1_f64, 2.];
+    for target in [0.2, 0.3, 0.42, 0.5] {
+        let prior = [vec![target / 2., -0.3], vec![0., 0.4]];
+        // With shifted-log Jacobian [2, -1], any nonzero negative
+        // early loading would raise caplet zero above its target.
+        let caps = [target, 0.5 / t[1].sqrt()];
+        let got = cfg().fit(&curve, &t, &prior, &caps).unwrap();
+        assert_eq!(got.fit.swap_roots[0], [target / 2., 0.]);
+        assert_eq!(got.fit.swap_roots[1], [0., 0.5]);
+        assert_eq!(got.fit.caplet_vols, caps);
     }
 }

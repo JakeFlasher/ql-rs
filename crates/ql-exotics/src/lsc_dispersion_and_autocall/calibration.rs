@@ -16,11 +16,13 @@ use super::{
 };
 use nalgebra::DMatrix;
 use ql_ad::{IftSystemSensitivity, Real, TapeScope, TapeVar, try_ift_lift_1d};
-use ql_math::{PhiloxRng, brent_solve};
+use ql_math::{PhiloxRng, brent_solve, scaled_math::log_ratio};
 use ql_vol::implied_black_vol;
 
 const QUANTILE_Z_ABS_MAX: f64 = 6.2;
-const LANGNAU_DELTA_FLOOR: f64 = 1e-18;
+/// Maximum dense IFT matrix storage across the returned model and calibration report.
+/// Disable `compute_ift_sensitivity` to fit larger grids without building these matrices.
+pub const MAX_LSC_IFT_BYTES: usize = 256 * 1024 * 1024;
 
 /// Configuration for [`LangnauQuantileLcCalibrator`].
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +36,7 @@ pub struct LangnauCalibrationConfig {
     /// Maximum Brent iterations per 1D quantile inversion (default `128`).
     pub max_iter: usize,
     /// Whether to assemble exact [`IftSystemSensitivity`] quote pullbacks (default `true`).
+    /// The dense Jacobians and LU factors are subject to [`MAX_LSC_IFT_BYTES`].
     pub compute_ift_sensitivity: bool,
 }
 
@@ -65,6 +68,12 @@ impl LangnauCalibrationConfig {
                 "log_moneyness nodes must be finite and strictly increasing".into(),
             ));
         }
+        if expiries.len() > MAX_LSC_STEPS || log_moneyness.len() > MAX_LSC_STRIKES {
+            return Err(LscExoticError::WorkLimitExceeded(
+                "Langnau grid exceeds time or strike limit".into(),
+            ));
+        }
+        TapeScope::probe(|| market.validate().map(drop))?;
         let market_f64 = market.to_f64();
         let mut strike_grid = Vec::with_capacity(expiries.len());
         for &t in &expiries {
@@ -76,13 +85,15 @@ impl LangnauCalibrationConfig {
             }
             strike_grid.push(log_moneyness.iter().map(|&y| fwd * y.exp()).collect());
         }
-        Ok(Self {
+        let config = Self {
             expiries,
             strike_grid,
             root_tol: 1e-13,
             max_iter: 128,
             compute_ift_sensitivity: true,
-        })
+        };
+        config.validate()?;
+        Ok(config)
     }
 
     fn validate(&self) -> Result<(), LscExoticError> {
@@ -176,21 +187,91 @@ impl<T: Real> LangnauCalibrationResult<T> {
                 "IFT sensitivity was not enabled in LangnauCalibrationConfig".into(),
             )
         })?;
-        check_dim(
-            ift.j_theta.nrows(),
-            flat_lambda_adjoints.len(),
-            "flat_lambda_adjoints",
-        )?;
-        let raw = ift.vjp(flat_lambda_adjoints);
-        split_quote_pullback(&raw, &self.quote_layout)
+        self.quote_layout.validate(&self.model, Some(ift))?;
+        pullback_lambda(ift, &self.quote_layout, flat_lambda_adjoints)
     }
 }
 
-pub(crate) fn split_quote_pullback(
-    raw: &[f64],
+impl LscCalibrationQuoteLayout {
+    pub(super) fn validate<T: Real>(
+        &self,
+        model: &LscCalibratedModel<T>,
+        ift: Option<&IftSystemSensitivity>,
+    ) -> Result<(), LscExoticError> {
+        let market = &model.market;
+        let d = market.num_assets();
+        check_dim(
+            d,
+            self.constituent_quote_counts.len(),
+            "IFT constituent count",
+        )?;
+        check_dim(d, market.constituent_surfaces.len(), "IFT smile count")?;
+        check_dim(
+            d * d.saturating_sub(1) / 2,
+            self.base_corr_pair_count,
+            "IFT correlation pairs",
+        )?;
+        for (s, &n) in market
+            .constituent_surfaces
+            .iter()
+            .zip(&self.constituent_quote_counts)
+        {
+            check_dim(s.num_quotes(), n, "IFT constituent quotes")?;
+        }
+        let total = self
+            .constituent_quote_counts
+            .iter()
+            .copied()
+            .chain([self.base_corr_pair_count])
+            .try_fold(self.index_quote_count, usize::checked_add);
+        if self.index_quote_count == 0 || total != Some(self.total_quotes) {
+            return Err(LscExoticError::InvalidInput(
+                "invalid IFT quote layout".into(),
+            ));
+        }
+        if let Some(ift) = ift {
+            let n = model.local_correlation.total_nodes();
+            if ift.j_theta.shape() != (n, n)
+                || ift.j_q.shape() != (n, self.total_quotes)
+                || ift.lu.lu_internal().shape() != (n, n)
+                || ift.lu_t.lu_internal().shape() != (n, n)
+            {
+                return Err(LscExoticError::InvalidInput(
+                    "inconsistent IFT dimensions".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn pullback_lambda(
+    ift: &IftSystemSensitivity,
     layout: &LscCalibrationQuoteLayout,
+    adjoints: &[f64],
 ) -> Result<LscQuotePullback, LscExoticError> {
-    check_dim(layout.total_quotes, raw.len(), "IFT quote pullback")?;
+    check_dim(ift.j_theta.nrows(), adjoints.len(), "flat_lambda_adjoints")?;
+    if adjoints.iter().any(|v| !v.is_finite()) {
+        return Err(LscExoticError::InvalidInput(
+            "non-finite lambda adjoints".into(),
+        ));
+    }
+    if ift
+        .j_theta
+        .iter()
+        .chain(ift.j_q.iter())
+        .chain(ift.lu.lu_internal().iter())
+        .chain(ift.lu_t.lu_internal().iter())
+        .any(|x| !x.is_finite())
+    {
+        return Err(LscExoticError::Numerical("non-finite IFT system".into()));
+    }
+    let raw = ift.vjp(adjoints);
+    if raw.iter().any(|v| !v.is_finite()) {
+        return Err(LscExoticError::Numerical(
+            "non-finite quote pullback".into(),
+        ));
+    }
     let mut off = 0;
     let index_quote_adjoints = raw[off..off + layout.index_quote_count].to_vec();
     off += layout.index_quote_count;
@@ -221,12 +302,27 @@ impl LangnauQuantileLcCalibrator {
         config: &LangnauCalibrationConfig,
     ) -> Result<LangnauCalibrationResult<T>, LscExoticError> {
         TapeScope::rollback_on_err(|| {
-            market.validate()?;
+            TapeScope::probe(|| market.validate().map(drop))?;
             index_surface.validate()?;
             config.validate()?;
 
+            let quote_layout = build_quote_layout(market, index_surface);
+            if config.compute_ift_sensitivity {
+                // Both public result fields own J_theta, two LU factors and J_q.
+                let n: usize = config.strike_grid.iter().map(Vec::len).sum();
+                let bytes = (3 * n + quote_layout.total_quotes)
+                    .checked_mul(n)
+                    .and_then(|v| v.checked_mul(2 * size_of::<f64>()));
+                if bytes.is_none_or(|b| b > MAX_LSC_IFT_BYTES) {
+                    return Err(LscExoticError::WorkLimitExceeded(format!(
+                        "Langnau dense IFT matrices exceed {MAX_LSC_IFT_BYTES} bytes"
+                    )));
+                }
+            }
+
             let d = market.num_assets();
             let m_len = config.expiries.len();
+            let m_f64 = market.to_f64();
             let mut z_grid = Vec::with_capacity(m_len);
             let mut spot_grid = Vec::with_capacity(m_len);
             let mut raw_lambda_grid = Vec::with_capacity(m_len);
@@ -247,6 +343,7 @@ impl LangnauQuantileLcCalibrator {
                 for &k_val in ks {
                     let (z_k, s_star) = solve_comonotonic_quantile(
                         market,
+                        &m_f64,
                         &fwds,
                         t,
                         k_val,
@@ -262,13 +359,18 @@ impl LangnauQuantileLcCalibrator {
                         k_val,
                         &s_star,
                     )?;
-                    if !delta_star.all_lanes_finite() || delta_star.val() <= LANGNAU_DELTA_FLOOR {
+                    if !delta_star.all_lanes_finite() || delta_star.val() <= 0. {
                         return Err(LscExoticError::CalibrationFailed(format!(
                             "degenerate correlation spread B* - A* = {} at t={t}, K={k_val}",
                             delta_star.val()
                         )));
                     }
                     let raw_lam = (target_var - a_star) / delta_star;
+                    if !raw_lam.all_lanes_finite() {
+                        return Err(LscExoticError::Numerical(
+                            "non-finite calibrated Langnau lambda".into(),
+                        ));
+                    }
                     let lam = if raw_lam.val() <= 0.0 {
                         clamped_nodes += 1;
                         T::zero()
@@ -278,11 +380,6 @@ impl LangnauQuantileLcCalibrator {
                     } else {
                         raw_lam
                     };
-                    if !lam.all_lanes_finite() {
-                        return Err(LscExoticError::Numerical(
-                            "non-finite calibrated Langnau lambda".into(),
-                        ));
-                    }
                     z_row.push(z_k);
                     spot_row.push(s_star);
                     raw_row.push(raw_lam);
@@ -294,9 +391,7 @@ impl LangnauQuantileLcCalibrator {
                 lambda_grid.push(lam_row);
             }
 
-            let quote_layout = build_quote_layout(market, index_surface);
             let ift_sensitivity = if config.compute_ift_sensitivity {
-                let m_f64 = market.to_f64();
                 let idx_f64 = index_surface.to_f64();
                 let lam_f64: Vec<Vec<f64>> = lambda_grid
                     .iter()
@@ -369,7 +464,7 @@ fn build_quote_layout<T: Real>(
 /// Evaluates constituent marginal quantile $S_i^*(z)$ solving $F_{S_i(t)}(S_i^*) = \Phi(z)$
 /// and returns `(S_i^*, dS_i^*/dz, d2S_i^*/dz2)` with full AD lift via [`try_ift_lift_1d`].
 fn constituent_quantile_spot_and_derivs<T: Real>(
-    surf: &LscSmileSurface<T>,
+    (surf, surf_f64): (&LscSmileSurface<T>, &LscSmileSurface<f64>),
     fwd: T,
     t: f64,
     z: T,
@@ -391,7 +486,6 @@ fn constituent_quantile_spot_and_derivs<T: Real>(
         }
         LscSmileSurface::ParametricSmile { .. } | LscSmileSurface::QuotedGrid { .. } => {
             let zv = z.val();
-            let surf_f64 = surf.to_f64();
             let sig_atm = surf_f64.implied_vol_at_log_moneyness(t, 0.0)?;
             let st_atm = sig_atm * t.sqrt();
             let y_guess = -0.5 * sig_atm * sig_atm * t + st_atm * zv;
@@ -410,7 +504,7 @@ fn constituent_quantile_spot_and_derivs<T: Real>(
                         surf_f64
                             .total_variance_jet(t, y)
                             .unwrap_or((f64::NAN, 0.0, 0.0, 0.0));
-                    let sw = w.max(1e-12).sqrt();
+                    let sw = w.sqrt();
                     (y / sw + 0.5 * sw) - zv
                 }
             };
@@ -474,25 +568,17 @@ fn constituent_quantile_spot_and_derivs<T: Real>(
             // Keep fy_t / d_probit_dy at detached primal y_star for the inner IFT lift, then
             // re-evaluate at y_t when forming dy_dz so d/dq(ds/dz) includes f_YY(y*) * dy*/dq.
             let (y_lifted, dy_dz, d2y_dz2) = if use_exact_cdf {
-                let (_, fy_t) = surf.marginal_cdf_and_density_y(t, T::from_f64(y_star))?;
+                let (cdf, fy_t) = surf.marginal_cdf_and_density_y(t, T::from_f64(y_star))?;
                 let h = 1e-5;
                 let (_, fy_p) = surf_f64.marginal_cdf_and_density_y(t, y_star + h)?;
                 let (_, fy_m) = surf_f64.marginal_cdf_and_density_y(t, y_star - h)?;
                 let fyy = (fy_p - fy_m) / (2.0 * h);
-                let y_t = try_ift_lift_1d(
-                    y_star,
-                    |y| {
-                        let (cdf, _) = surf
-                            .marginal_cdf_and_density_y(t, y)
-                            .expect("validated surface");
-                        cdf - z.norm_cdf()
-                    },
-                    fy_t,
-                    fyy,
-                )
-                .map_err(|e| {
-                    LscExoticError::CalibrationFailed(format!("constituent quantile IFT lift: {e}"))
-                })?;
+                let y_t =
+                    try_ift_lift_1d(y_star, |_| cdf - z.norm_cdf(), fy_t, fyy).map_err(|e| {
+                        LscExoticError::CalibrationFailed(format!(
+                            "constituent quantile IFT lift: {e}"
+                        ))
+                    })?;
                 if !need_derivs {
                     (y_t, T::zero(), 0.0)
                 } else {
@@ -506,35 +592,23 @@ fn constituent_quantile_spot_and_derivs<T: Real>(
                 }
             } else {
                 let (w_t, _, wy_t, _) = surf.total_variance_jet(t, T::from_f64(y_star))?;
-                let w_safe = w_t.max_val(T::from_f64(1e-12));
-                let sw = w_safe.sqrt();
+                let sw = w_t.sqrt();
                 let d_probit_dy =
-                    (T::one() - (T::from_f64(y_star) * wy_t) / (w_safe * 2.0) + wy_t * 0.25) / sw;
+                    (T::one() - (T::from_f64(y_star) * wy_t) / (w_t * 2.0) + wy_t * 0.25) / sw;
                 let h = 1e-5;
                 let dp = (primal_res(y_star + h) - 2.0 * primal_res(y_star)
                     + primal_res(y_star - h))
                     / (h * h);
-                let y_t = try_ift_lift_1d(
-                    y_star,
-                    |y| {
-                        let (w, _, _, _) =
-                            surf.total_variance_jet(t, y).expect("validated surface");
-                        let s = w.max_val(T::from_f64(1e-12)).sqrt();
-                        (y / s + s * 0.5) - z
-                    },
-                    d_probit_dy,
-                    dp,
-                )
-                .map_err(|e| {
-                    LscExoticError::CalibrationFailed(format!("tail quantile IFT lift: {e}"))
-                })?;
+                let y_t = try_ift_lift_1d(y_star, |y| (y / sw + sw * 0.5) - z, d_probit_dy, dp)
+                    .map_err(|e| {
+                        LscExoticError::CalibrationFailed(format!("tail quantile IFT lift: {e}"))
+                    })?;
                 if !need_derivs {
                     (y_t, T::zero(), 0.0)
                 } else {
                     let (w_lifted, _, wy_lifted, _) = surf.total_variance_jet(t, y_t)?;
-                    let w_lifted_safe = w_lifted.max_val(T::from_f64(1e-12));
-                    let sw_lifted = w_lifted_safe.sqrt();
-                    let d_probit_dy_lifted = (T::one() - (y_t * wy_lifted) / (w_lifted_safe * 2.0)
+                    let sw_lifted = w_lifted.sqrt();
+                    let d_probit_dy_lifted = (T::one() - (y_t * wy_lifted) / (w_lifted * 2.0)
                         + wy_lifted * 0.25)
                         / sw_lifted;
                     let dy_dz = T::one() / d_probit_dy_lifted;
@@ -559,6 +633,7 @@ fn constituent_quantile_spot_and_derivs<T: Real>(
 /// via safeguarded Brent + Newton and lifts $z_K$ into `<T: Real>` via [`try_ift_lift_1d`].
 fn solve_comonotonic_quantile<T: Real>(
     market: &LscMarketSpec<T>,
+    market_f64: &LscMarketSpec<f64>,
     fwds: &[T],
     t: f64,
     strike_k: f64,
@@ -566,15 +641,15 @@ fn solve_comonotonic_quantile<T: Real>(
     max_iter: usize,
 ) -> Result<(T, Vec<T>), LscExoticError> {
     let d = market.num_assets();
-    let market_f64 = market.to_f64();
-    let fwds_f64: Vec<f64> = fwds.iter().map(|f| f.val()).collect();
-
     let eval_sum_f64 = |z: f64| -> Result<(f64, f64, f64), LscExoticError> {
         let (mut sum, mut d1, mut d2) = (0.0, 0.0, 0.0);
         for i in 0..d {
             let (s, ds, d2s) = constituent_quantile_spot_and_derivs(
-                &market_f64.constituent_surfaces[i],
-                fwds_f64[i],
+                (
+                    &market_f64.constituent_surfaces[i],
+                    &market_f64.constituent_surfaces[i],
+                ),
+                fwds[i].val(),
                 t,
                 z,
                 tol,
@@ -586,19 +661,22 @@ fn solve_comonotonic_quantile<T: Real>(
             d1 += w * ds;
             d2 += w * d2s;
         }
-        Ok((sum - strike_k, d1, d2))
+        Ok(((sum - strike_k) / strike_k, d1 / strike_k, d2 / strike_k))
     };
 
     let fwd_i = market_f64.index_forward(t);
-    let atm_avg_vol: f64 = (0..d)
-        .map(|i| {
-            market_f64.constituent_surfaces[i]
-                .implied_vol_at_log_moneyness(t, 0.0)
-                .unwrap_or(0.2)
-        })
-        .sum::<f64>()
+    if !fwd_i.is_finite() || fwd_i <= 0. {
+        return Err(LscExoticError::Numerical(
+            "invalid Langnau index forward".into(),
+        ));
+    }
+    let atm_avg_vol = market_f64
+        .constituent_surfaces
+        .iter()
+        .map(|surf| surf.implied_vol_at_log_moneyness(t, 0.))
+        .sum::<Result<f64, _>>()?
         / d as f64;
-    let z0 = ((strike_k / fwd_i).ln() / (atm_avg_vol * t.sqrt()).max(1e-4)).clamp(-5.0, 5.0);
+    let z0 = (log_ratio(strike_k, fwd_i) / (atm_avg_vol * t.sqrt()).max(1e-4)).clamp(-5.0, 5.0);
 
     let mut lo = z0 - 1.5;
     let mut hi = z0 + 1.5;
@@ -653,7 +731,10 @@ fn solve_comonotonic_quantile<T: Real>(
     let (mut sum_s, mut g_z, mut g_zz) = (T::zero(), T::zero(), 0.0);
     for i in 0..d {
         let (s, ds, d2s) = constituent_quantile_spot_and_derivs(
-            &market.constituent_surfaces[i],
+            (
+                &market.constituent_surfaces[i],
+                &market_f64.constituent_surfaces[i],
+            ),
             fwds[i],
             t,
             T::from_f64(z_star),
@@ -666,14 +747,22 @@ fn solve_comonotonic_quantile<T: Real>(
         g_zz += market.index_weights[i].val() * d2s;
     }
 
-    let z_lifted = try_ift_lift_1d(z_star, |_| sum_s - T::from_f64(strike_k), g_z, g_zz)
-        .map_err(|e| LscExoticError::CalibrationFailed(format!("Langnau outer IFT lift: {e}")))?;
+    let z_lifted = try_ift_lift_1d(
+        z_star,
+        |_| (sum_s - T::from_f64(strike_k)) / strike_k,
+        g_z / strike_k,
+        g_zz / strike_k,
+    )
+    .map_err(|e| LscExoticError::CalibrationFailed(format!("Langnau outer IFT lift: {e}")))?;
 
     // Re-evaluate matched spots S_i*(z_lifted) so every S_i* carries full joint AD sensitivities.
     let mut s_star = Vec::with_capacity(d);
     for i in 0..d {
         let (s, _, _) = constituent_quantile_spot_and_derivs(
-            &market.constituent_surfaces[i],
+            (
+                &market.constituent_surfaces[i],
+                &market_f64.constituent_surfaces[i],
+            ),
             fwds[i],
             t,
             z_lifted,
@@ -686,7 +775,8 @@ fn solve_comonotonic_quantile<T: Real>(
     Ok((z_lifted, s_star))
 }
 
-/// Computes `(A*, B* - A*, K^2 * sigma_{LV, I}^2(t, K))` at comonotonic spots `s_star`.
+/// Divide Langnau's variance equation by K² before forming any products.
+/// The residual and its IFT derivatives are invariant to a change in cash units.
 fn eval_langnau_variance_components<T: Real>(
     market: &LscMarketSpec<T>,
     index_surface: &LscSmileSurface<T>,
@@ -701,7 +791,7 @@ fn eval_langnau_variance_components<T: Real>(
     let mut sum_v = T::zero();
     for i in 0..d {
         let lv_i = market.constituent_surfaces[i].dupire_local_vol(t, s_star[i], fwds[i])?;
-        let vi = market.index_weights[i] * s_star[i] * lv_i;
+        let vi = market.index_weights[i] * s_star[i] / strike_k * lv_i;
         sum_v += vi;
         v.push(vi);
     }
@@ -716,7 +806,7 @@ fn eval_langnau_variance_components<T: Real>(
     let b_star = sum_v * sum_v;
     let delta_star = b_star - a_star;
     let lv_idx = index_surface.dupire_local_vol(t, T::from_f64(strike_k), fwd_i)?;
-    let target_var = (lv_idx * strike_k) * (lv_idx * strike_k);
+    let target_var = lv_idx * lv_idx;
     Ok((a_star, delta_star, target_var))
 }
 
@@ -768,7 +858,9 @@ fn assemble_langnau_ift_system(
         for i in 0..d {
             corr_tv[i][i] = TapeVar::from_f64(1.0);
             for j in 0..i {
-                let tv = TapeScope::with_active(|t| t.input(market.base_correlation[i][j]));
+                let tv = TapeScope::with_active(|t| {
+                    t.input((market.base_correlation[i][j] + market.base_correlation[j][i]) * 0.5)
+                });
                 q_vars.push(tv);
                 corr_tv[i][j] = tv;
                 corr_tv[j][i] = tv;
@@ -830,6 +922,7 @@ fn assemble_langnau_ift_system(
                 } else {
                     let (_, s_star) = solve_comonotonic_quantile(
                         &market_tv,
+                        market,
                         &fwds_tv,
                         t,
                         k_val,
@@ -988,6 +1081,8 @@ pub struct GuyonCalibrationResult {
     /// Target market index implied volatilities at `diagnostic_strikes`.
     pub target_index_vols: Vec<f64>,
     /// Reconstructed LSC particle implied volatilities at `diagnostic_strikes`.
+    /// An exactly zero sampled OTM premium is reported as zero volatility.
+    /// Prices outside Black bounds and failed inversions return a typed error.
     pub calibrated_index_vols: Vec<f64>,
     /// Fraction of `(t_k, K_g)` calibration nodes that hit the `[0, lambda_max]` boundary.
     pub clamped_fraction: f64,
@@ -1106,6 +1201,9 @@ impl GuyonParticleLscCalibrator {
                     s_slice[i] = s_next;
                     next_idx += market.index_weights[i] * s_next;
                 }
+                if !next_idx.is_finite() || next_idx <= 0. {
+                    return Err(LscExoticError::Numerical("invalid particle index".into()));
+                }
                 index_vals[p] = next_idx;
 
                 if stoch_active {
@@ -1130,7 +1228,7 @@ impl GuyonParticleLscCalibrator {
                 for p in 0..p_count {
                     let s_slice = &spots[p * d..(p + 1) * d];
                     let inv_idx = 1.0 / index_vals[p];
-                    let xp = index_vals[p].ln();
+                    let xp = log_ratio(index_vals[p], fwd_i_t1);
                     log_idx[p] = xp;
                     sum_x += xp;
                     sum_x2 += xp * xp;
@@ -1154,7 +1252,7 @@ impl GuyonParticleLscCalibrator {
                     }
                     let bt = sum_vt * sum_vt;
                     a_tilde[p] = at;
-                    delta_tilde[p] = (bt - at).max(1e-16);
+                    delta_tilde[p] = (bt - at).max(0.);
                 }
 
                 // Sort particles by log-index for exact O(log P) compact-kernel windowing.
@@ -1173,7 +1271,7 @@ impl GuyonParticleLscCalibrator {
                 let min_nb = config.min_kernel_neighbors.min(p_count / 2).max(4);
 
                 let atm_iv = index_surface.implied_vol_at_log_moneyness(t1, 0.0)?;
-                let half_span = (config.strike_std_devs * atm_iv * t1.sqrt()).max(0.04);
+                let half_span = config.strike_std_devs * atm_iv * t1.sqrt();
                 let mut slice_strikes = Vec::with_capacity(g_count);
                 let mut slice_lambdas = Vec::with_capacity(g_count);
                 for g in 0..g_count {
@@ -1182,10 +1280,12 @@ impl GuyonParticleLscCalibrator {
                     let k_g = fwd_i_t1 * y_g.exp();
                     let lv_idx = index_surface.dupire_local_vol_at_log_moneyness(t1, y_g)?;
                     let target_v = lv_idx * lv_idx;
-                    let x_q = k_g.ln();
+                    if !k_g.is_finite() || k_g <= 0. {
+                        return Err(LscExoticError::Numerical("invalid Guyon strike".into()));
+                    }
 
                     let (ell_g, hit_clamp) = nadaraya_watson_biweight_leverage(
-                        x_q,
+                        y_g,
                         target_v,
                         h_base,
                         min_nb,
@@ -1222,8 +1322,16 @@ impl GuyonParticleLscCalibrator {
         // with exact zero-mean forward control variate (E[I_T] == F_I(T)).
         let maturity = config.maturity;
         let fwd_t = market.index_forward(maturity);
-        let mean_idx = index_vals.iter().sum::<f64>() / p_count as f64;
-        let fwd_err = mean_idx - fwd_t;
+        if !fwd_t.is_finite() || fwd_t <= 0. {
+            return Err(LscExoticError::Numerical(
+                "invalid diagnostic forward".into(),
+            ));
+        }
+        // Keep the control variate and Black inversion in forward units.
+        for value in &mut index_vals {
+            *value /= fwd_t;
+        }
+        let fwd_err = index_vals.iter().sum::<f64>() / p_count as f64 - 1.;
         let moneyness = [0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15];
         let mut diagnostic_strikes = Vec::with_capacity(moneyness.len());
         let mut target_index_vols = Vec::with_capacity(moneyness.len());
@@ -1232,30 +1340,40 @@ impl GuyonParticleLscCalibrator {
 
         for &m_ratio in &moneyness {
             let k = fwd_t * m_ratio;
-            let is_call = k >= fwd_t;
+            let is_call = m_ratio >= 1.;
             let sum_payoff: f64 = index_vals
                 .iter()
                 .map(|&idx| {
                     if is_call {
-                        (idx - k).max(0.0)
+                        (idx - m_ratio).max(0.0)
                     } else {
-                        (k - idx).max(0.0)
+                        (m_ratio - idx).max(0.0)
                     }
                 })
                 .sum();
             let raw_undisc = sum_payoff / p_count as f64;
             let target_iv = index_surface.implied_vol(maturity, k, fwd_t)?;
             let st = target_iv * maturity.sqrt();
-            let d1 = ((fwd_t / k).ln() + 0.5 * st * st) / st;
+            let d1 = (-m_ratio.ln() + 0.5 * st * st) / st;
             let bs_delta = if is_call {
                 d1.norm_cdf()
             } else {
                 d1.norm_cdf() - 1.0
             };
-            let undiscounted = (raw_undisc - bs_delta * fwd_err).max(1e-14);
-            let cal_iv =
-                implied_black_vol(fwd_t, k, maturity, undiscounted, is_call).unwrap_or(target_iv);
+            let undiscounted = raw_undisc - bs_delta * fwd_err;
+            let cal_iv = if undiscounted == 0. {
+                0.
+            } else {
+                implied_black_vol(1., m_ratio, maturity, undiscounted, is_call).map_err(|e| {
+                    LscExoticError::CalibrationFailed(format!("Guyon smile diagnostic K={k}: {e}"))
+                })?
+            };
             let err_bps = (cal_iv - target_iv).abs() * 10_000.0;
+            if !err_bps.is_finite() {
+                return Err(LscExoticError::Numerical(
+                    "invalid Guyon smile error".into(),
+                ));
+            }
             max_err_bps = max_err_bps.max(err_bps);
             diagnostic_strikes.push(k);
             target_index_vols.push(target_iv);
@@ -1285,12 +1403,20 @@ impl GuyonParticleLscCalibrator {
 
 fn build_calibration_time_grid(config: &GuyonParticleConfig) -> Result<Vec<f64>, LscExoticError> {
     let mut times = Vec::with_capacity(config.n_time_steps + config.mandatory_times.len() + 1);
-    for k in 0..=config.n_time_steps {
-        times.push(config.maturity * (k as f64) / (config.n_time_steps as f64));
+    times.push(0.);
+    for k in 1..config.n_time_steps {
+        let t = config.maturity * (k as f64 / config.n_time_steps as f64);
+        if t <= times[k - 1] || t >= config.maturity {
+            return Err(LscExoticError::Numerical(
+                "unrepresentable Guyon time step".into(),
+            ));
+        }
+        times.push(t);
     }
+    times.push(config.maturity);
     times.extend_from_slice(&config.mandatory_times);
     times.sort_by(f64::total_cmp);
-    times.dedup_by(|a, b| (*a - *b).abs() <= 1e-10 * config.maturity.max(1.0));
+    times.dedup();
     if times.len() - 1 > MAX_LSC_STEPS {
         return Err(LscExoticError::WorkLimitExceeded(
             "merged Guyon time grid exceeds MAX_LSC_STEPS".into(),
@@ -1323,7 +1449,12 @@ fn compute_t0_leverage(
         a0 += acc * acc;
     }
     let b0 = sum_vt * sum_vt;
-    let delta0 = (b0 - a0).max(1e-16);
+    let delta0 = b0 - a0;
+    if !delta0.is_finite() || delta0 <= 0. {
+        return Err(LscExoticError::CalibrationFailed(
+            "degenerate initial variance spread".into(),
+        ));
+    }
     let lv_idx0 = index_surface.dupire_local_vol_at_log_moneyness(0.0, 0.0)?;
     let target_lam = ((lv_idx0 * lv_idx0 - a0) / delta0).clamp(0.0, market.lambda_max);
     Ok(target_lam - market.jacobi.coupling_scale * market.jacobi.alpha_0)
@@ -1469,10 +1600,10 @@ fn langnau_fallback_lambda(
     t: f64,
     k_g: f64,
 ) -> Result<f64, LscExoticError> {
-    let (_, s_star) = solve_comonotonic_quantile(market, fwds_t, t, k_g, 1e-10, 64)?;
+    let (_, s_star) = solve_comonotonic_quantile(market, market, fwds_t, t, k_g, 1e-10, 64)?;
     let (a_star, delta_star, target_var) =
         eval_langnau_variance_components(market, index_surface, fwds_t, fwd_i_t, t, k_g, &s_star)?;
-    if delta_star <= LANGNAU_DELTA_FLOOR {
+    if delta_star <= 0. {
         return Ok(0.0);
     }
     Ok(((target_var - a_star) / delta_star).clamp(0.0, market.lambda_max))

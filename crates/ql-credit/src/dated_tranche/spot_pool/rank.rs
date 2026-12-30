@@ -42,6 +42,9 @@ pub struct DatedSpotRankPanel {
     path_count: usize,
     pub(super) paths: Vec<Vec<SpotDefaultEvent>>,
     pub(super) weights: Vec<f64>,
+    // Sparse weighted residuals when the reported severity rounds to one.
+    // None marks an observed name, Some(p) an additional default on path p.
+    pub(super) adjustments: BTreeMap<(Option<usize>, usize), f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -425,6 +428,16 @@ impl DatedSpotLossPool<'_> {
             observed: self.observed.clone(),
             paths: Vec::new(),
             weights: self.state.original_weights().to_vec(),
+            adjustments: self
+                .observed
+                .iter()
+                .filter_map(|e| {
+                    self.history()
+                        .adjustments
+                        .get(&(e.event, e.order))
+                        .map(|&low| ((None, e.issuer), low))
+                })
+                .collect(),
         };
         if n == 0 || horizon == as_of {
             return Ok(panel);
@@ -446,7 +459,11 @@ impl DatedSpotLossPool<'_> {
             for (p, row) in rows.iter_mut().enumerate() {
                 let mark = &self.marks[p * n + j];
                 if reached(mark, end) {
-                    row.push(clock.hit(mark, self.survivor_indices()[j])?);
+                    let issuer = self.survivor_indices()[j];
+                    if mark.lgd == 1. && mark.recovered != 0. {
+                        panel.adjustments.insert((Some(p), issuer), -mark.recovered);
+                    }
+                    row.push(clock.hit(mark, issuer)?);
                 }
             }
         }

@@ -8,7 +8,8 @@ use crate::{
 use ql_ad::{Real, try_ift_lift_1d};
 use ql_curves::{
     CashflowDiscount, Compounding, DatedCashflowError, InterestRate, InterestRateError,
-    SwapValuationDates, YieldAdapterError, YieldTermStructure, ZeroSpreadedCurve,
+    SwapValuationDates, YieldAdapterError, YieldTermStructure, ZeroSpreadedCurve, curve_time,
+    periodic_spread_factor,
 };
 use ql_math::solve_monotone_spread_with_bracket;
 use ql_time::{Date, DayCounter};
@@ -114,13 +115,18 @@ pub fn cashflows_npv_with_z_spread<T: Real, C: YieldTermStructure<T> + ?Sized>(
 }
 
 #[inline]
-fn periodic_factor<T: Real, C: YieldTermStructure<T> + ?Sized>(base: &C, t: f64, m: f64) -> T {
-    let rate = if t < 1e-14 {
+fn periodic_factor<T: Real, C: YieldTermStructure<T> + ?Sized>(
+    base: &C,
+    t: f64,
+    s: T,
+    m: f64,
+) -> T {
+    let rate = if t == 0. {
         base.instantaneous_forward(0.)
     } else {
         base.zero_rate(t)
     };
-    (rate / m).exp()
+    periodic_spread_factor(rate, s, m)
 }
 
 #[inline]
@@ -140,7 +146,7 @@ fn log_spread_df_derivs<T: Real, C: YieldTermStructure<T> + ?Sized>(
         Compounding::Continuous => Ok((T::from_f64(-t), 0.0)),
         Compounding::Compounded(freq) => {
             let m = freq.periods_per_year() as f64;
-            let u = periodic_factor(base, t, m) + s / m;
+            let u = periodic_factor(base, t, s, m);
             if !u.all_lanes_finite() || u.val() <= 0.0 {
                 return Err(CashflowAnalyticsError::NoZSpread);
             }
@@ -179,7 +185,22 @@ pub(crate) fn solve_cashflow_rate<E>(
 ) -> Result<(f64, (f64, f64)), E> {
     let trial = 0.0625_f64.copysign(if decreasing { at_zero } else { -at_zero });
     let (mut root, (lo, hi)) =
-        solve_monotone_spread_with_bracket(at_zero, trial, 160, no_root, |r| Ok(residual(r).ok()))?;
+        solve_monotone_spread_with_bracket(at_zero, trial, 160, no_root, |r| {
+            let Ok(err) = residual(r) else {
+                return Ok(None);
+            };
+            // A rounded quote can miss a sign change at the very first
+            // admissible rate. Require the caller's full repricing accuracy.
+            if r < 0.
+                && err != 0.
+                && err.is_sign_positive() == at_zero.is_sign_positive()
+                && price_tol.is_some_and(|tol| err.abs() <= tol)
+                && residual(r.next_down()).is_err()
+            {
+                return Ok(Some(0.));
+            }
+            Ok(Some(err))
+        })?;
     // Near a pole even one ULP can move the price materially. Walk toward
     // the crossing within Brent's final rate tolerance if repricing failed.
     if let Some(tol) = price_tol.filter(|_| root < 0.) {
@@ -206,20 +227,159 @@ pub(crate) fn solve_cashflow_rate<E>(
     Ok((root, (lo, hi)))
 }
 
-// For payments on both sides of the reporting date, use the limiting PV at
-// each end of the admissible spread interval. Even a nonpaying knot can
-// truncate the interval by imposing a positive compounding base.
-fn mixed_spread_decreasing(
+/// Differentiate a solved yield or spread using the price residual, its
+/// active slope and its scalar curvature. Only orders above two need to
+/// reprice the cashflows. The replay must use the same residual and units.
+/// Center the initial residual to preserve a separately certified root.
+pub fn try_lift_cashflow_rate<T: Real, E>(
+    root: f64,
+    at_root: impl FnOnce() -> T,
+    slope: T,
+    curvature: f64,
+    mut reprice: impl FnMut(T) -> Result<T, E>,
+    map_error: impl Fn(ql_ad::AdError) -> E,
+) -> Result<T, E> {
+    if T::derivative_order() <= 2 {
+        return try_ift_lift_1d(root, |_| at_root(), slope, curvature).map_err(map_error);
+    }
+    let mut initial = Some(at_root);
+    ql_ad::try_ift_lift_1d_fallible(
+        root,
+        slope.val(),
+        |r| match initial.take() {
+            Some(f) => Ok(f()),
+            None => reprice(r),
+        },
+        map_error,
+    )
+}
+
+// With x = exp(r_n/m) + z/m, a periodic payment has PV c x^a / (x + d)^b,
+// where a = m t_n, b = m t_pay and d is the difference of base factors.
+struct PeriodicPayment {
+    cash: f64,
+    b: f64,
+    shift: f64,
+}
+
+impl PeriodicPayment {
+    fn value(&self, x: f64, a: f64) -> f64 {
+        if self.b == a {
+            return self.cash;
+        }
+        let log_ratio = if self.shift == 0. || self.b == 0. || x.is_infinite() {
+            (a - self.b) * x.ln()
+        } else {
+            a * x.ln() - self.b * (x + self.shift).ln()
+        };
+        (self.cash.ln() + log_ratio).exp()
+    }
+
+    // d log(PV) / d log(x) is monotone, even if the payment PV turns.
+    fn elasticity(&self, x: f64, a: f64) -> f64 {
+        if self.shift == 0. || self.b == 0. || x.is_infinite() {
+            a - self.b
+        } else {
+            a - self.b * (x / (x + self.shift))
+        }
+    }
+}
+
+// Certify the same crossing direction everywhere the total price can equal
+// the target. An individual cashflow's maximum need not be the leg's maximum.
+fn periodic_spread_decreasing(
+    payments: &[PeriodicPayment],
+    a: f64,
+    lower: f64,
+    initial: f64,
+    target: f64,
+) -> Result<bool, CashflowAnalyticsError> {
+    use CashflowAnalyticsError::NoZSpread;
+    if payments.iter().all(|p| p.b >= a && p.shift <= 0.) {
+        return Ok(true);
+    }
+    if payments.iter().all(|p| p.b <= a && p.shift >= 0.) {
+        return Ok(false);
+    }
+    let total = |x| payments.iter().map(|p| p.value(x, a)).sum::<f64>();
+    let left = total(lower);
+    let right = total(f64::INFINITY);
+    let decreasing = right < target;
+    let sign = if decreasing { -1. } else { 1. };
+    if right == target || sign * (left - target) > 0. {
+        return Err(NoZSpread);
+    }
+
+    let mut pending = vec![(lower, f64::INFINITY)];
+    // Stop conservatively if near-tangencies prevent resolving the sign.
+    for _ in 0..4096 {
+        let Some((lo, hi)) = pending.pop() else {
+            return Ok(decreasing);
+        };
+        let (mut min_pv, mut max_pv) = (0., 0.);
+        let (mut min_slope, mut max_slope) = (0., 0.);
+        let (mut pv_lo, mut pv_hi) = (0., 0.);
+        for p in payments {
+            let (v0, v1) = (p.value(lo, a), p.value(hi, a));
+            pv_lo += v0;
+            pv_hi += v1;
+            let (mut min, mut max) = (v0.min(v1), v0.max(v1));
+            if p.b != a {
+                let turn = a * p.shift / (p.b - a);
+                if lo < turn && turn < hi {
+                    let v = p.value(turn, a);
+                    min = min.min(v);
+                    max = max.max(v);
+                }
+            }
+            min_pv += min;
+            max_pv += max;
+            let h0 = sign * p.elasticity(lo, a);
+            let h1 = sign * p.elasticity(hi, a);
+            let (low, high) = (h0.min(h1), h0.max(h1));
+            min_slope += low * if low < 0. { max } else { min };
+            max_slope += high * if high > 0. { max } else { min };
+        }
+        if min_pv > target || max_pv < target || min_slope >= 0. {
+            continue;
+        }
+        // A monotone interval with the opposite slope can only invalidate a
+        // quote between its endpoint prices. The domain excludes the pole.
+        if max_slope <= 0. {
+            if sign * (pv_lo - target) < 0.
+                || sign * (pv_hi - target) > 0.
+                || (lo == lower && pv_lo == target)
+            {
+                continue;
+            }
+            return Err(NoZSpread);
+        }
+        let mid = if hi.is_infinite() {
+            initial.max(2. * lo)
+        } else {
+            lo.midpoint(hi)
+        };
+        if !(lo < mid && mid < hi) {
+            return Err(NoZSpread);
+        }
+        pending.push((mid, hi));
+        pending.push((lo, mid));
+    }
+    Err(NoZSpread)
+}
+
+// A shifted discount ratio can turn even for a payment after the reporting
+// date. Nonpaying knots also constrain the admissible compounding bases.
+fn spread_decreasing(
     flows: &[YieldCashflow],
     base: &impl YieldTermStructure,
     clock: &DayCounter,
     tn: f64,
     compounding: Compounding,
     target: f64,
-    at_zero: f64,
 ) -> Result<bool, CashflowAnalyticsError> {
     use CashflowAnalyticsError::NoZSpread;
-    let time = |date| clock.year_fraction(base.reference_date(), date, None, None);
+    let time = |date| curve_time(clock, base.reference_date(), date);
     let times = flows.iter().map(|f| (time(f.payment_date), f.amount));
     let domain = base
         .integration_knots()
@@ -262,37 +422,18 @@ fn mixed_spread_decreasing(
             Ok(left > target)
         }
         Compounding::Compounded(freq) => {
-            // Every earlier payment diverges as z increases without bound.
             let m = freq.periods_per_year() as f64;
-            let factor = |t| periodic_factor(base, t, m);
+            let factor = |t| periodic_factor(base, t, 0., m);
             let bound = domain.map(factor).fold(f64::INFINITY, f64::min);
             let initial = factor(tn);
-            let num = initial - bound;
-            let mut left = 0.;
-            for (t, cash) in payments {
-                let den = if t == 0. { 1. } else { factor(t) - bound };
-                let pv = |x: f64, y: f64| (cash.ln() + m * (tn * x.ln() - t * y.ln())).exp();
-                if t == tn {
-                    left += cash;
-                } else if den == 0. {
-                    if num > 0. || t > tn {
-                        return Err(NoZSpread);
-                    }
-                } else if num > 0. {
-                    left += pv(num, den);
-                }
-                // A late payment x^(m tn)/(x + shift)^(m t) can peak at a
-                // negative spread. If it alone exceeds the target there,
-                // a quote below target at zero implies another crossing.
-                if t > tn && at_zero <= 0. {
-                    let shift = den - num;
-                    let peak = tn * shift / (t - tn);
-                    if peak > num && peak < initial && pv(peak, peak + shift) > target {
-                        return Err(NoZSpread);
-                    }
-                }
-            }
-            (left <= target).then_some(false).ok_or(NoZSpread)
+            let terms: Vec<_> = payments
+                .map(|(t, cash)| PeriodicPayment {
+                    cash,
+                    b: m * t,
+                    shift: factor(t) - initial,
+                })
+                .collect();
+            periodic_spread_decreasing(&terms, m * tn, initial - bound, initial, target)
         }
         _ => Err(NoZSpread),
     }
@@ -301,8 +442,8 @@ fn mixed_spread_decreasing(
 /// Solve for the constant zero spread `z` over `base_curve` (under `compounding`)
 /// matching `target_npv` on `dates.npv_date`, lifting sensitivities to `T` via exact IFT.
 /// For continuous spreads, nonzero payments must lie on one side of the
-/// reporting time. Mixed payments under other conventions are checked
-/// against the limiting prices of the admissible spread interval.
+/// reporting time. Other conventions check uniqueness over the admissible
+/// spread interval and reject unresolved crossing directions.
 pub fn solve_z_spread<T: Real, C: YieldTermStructure<T> + ?Sized>(
     flows: &[YieldCashflow<T>],
     target_npv: T,
@@ -327,7 +468,7 @@ pub fn solve_z_spread<T: Real, C: YieldTermStructure<T> + ?Sized>(
     let primal_curve = PrimalCurve::<T, C>(base_curve, std::marker::PhantomData);
     ql_ad::TapeScope::probe(|| ZeroSpreadedCurve::try_new(&primal_curve, 0.0, compounding))?;
 
-    let t_npv = curve_clock.year_fraction(ref_date, dates.npv_date, None, None);
+    let t_npv = curve_time(curve_clock, ref_date, dates.npv_date);
     if !t_npv.is_finite() || t_npv < 0.0 {
         return Err(InvalidDates);
     }
@@ -339,7 +480,7 @@ pub fn solve_z_spread<T: Real, C: YieldTermStructure<T> + ?Sized>(
             if flow.amount.val() < 0.0 {
                 return Err(InvalidTarget);
             }
-            let t_pay = curve_clock.year_fraction(ref_date, flow.payment_date, None, None);
+            let t_pay = curve_time(curve_clock, ref_date, flow.payment_date);
             if flow.payment_date < ref_date || !t_pay.is_finite() || t_pay < 0.0 {
                 return Err(InvalidDates);
             }
@@ -377,26 +518,22 @@ pub fn solve_z_spread<T: Real, C: YieldTermStructure<T> + ?Sized>(
         let target = target_npv.val();
         let base_pv = scalar_pv(0.0)?;
         let at_zero = base_pv - target;
-        let decreasing = if before && after {
+        let decreasing = if continuous || t_npv == 0. {
+            after
+        } else {
             ql_ad::TapeScope::probe(|| {
-                mixed_spread_decreasing(
+                spread_decreasing(
                     &primal_flows,
                     &primal_curve,
                     curve_clock,
                     t_npv,
                     compounding,
                     target,
-                    at_zero,
                 )
             })?
-        } else if continuous || at_zero == 0.0 {
-            after
-        } else {
-            // Subtracting a large target can erase the change in the price.
-            scalar_pv(1e-6).map_or(true, |v| v < base_pv)
         };
         let residual = |z| scalar_pv(z).map(|pv| pv - target);
-        let repricing_tol = 1e-10 * target.max(1.0);
+        let repricing_tol = 1e-10 * target;
         let (root, _) = solve_cashflow_rate(
             at_zero,
             decreasing,
@@ -415,15 +552,16 @@ pub fn solve_z_spread<T: Real, C: YieldTermStructure<T> + ?Sized>(
         let mut pv_zz = 0.0;
         for flow in flows {
             if is_entitled(flow, dates) {
-                let t_pay = curve_clock.year_fraction(ref_date, flow.payment_date, None, None);
+                let t_pay = curve_time(curve_clock, ref_date, flow.payment_date);
                 let rel_df = disc.at(flow.payment_date)?;
                 let (lz_pay, lzz_pay) = log_spread_df_derivs(base_curve, t_pay, z_t, compounding)?;
                 let g1 = lz_pay - lz_npv;
                 let g2 = lzz_pay - lzz_npv;
                 let term = flow.amount * rel_df;
                 pv += term;
-                pv_z += term * g1;
-                pv_zz += term.val() * (g1.val() * g1.val() + g2);
+                let relative = term / target;
+                pv_z += relative * g1;
+                pv_zz += relative.val() * (g1.val() * g1.val() + g2);
             }
         }
         if !pv.all_lanes_finite() || !pv_z.all_lanes_finite() || !pv_zz.is_finite() {
@@ -431,23 +569,32 @@ pub fn solve_z_spread<T: Real, C: YieldTermStructure<T> + ?Sized>(
         }
         let slope = pv_z.val().abs();
         if slope == 0.0
-            || (before && after && (pv_z.val() < 0.) != decreasing)
+            || (pv_z.val() < 0.) != decreasing
             || (pv.val() - target).abs() > repricing_tol
         {
             return Err(NoZSpread);
         }
-        let first = if slope < 1e-150 {
-            1e150
-        } else if slope > 1e150 {
-            1e-150
-        } else {
-            1.0
-        };
-        let second = 1.0 / (slope * first);
-        let fx = (pv_z * first) * second;
-        let fxx = (pv_zz * first) * second;
-        let res_eval = ((pv - target_npv) * first) * second;
-        try_ift_lift_1d(root, |_| res_eval, fx, fxx).map_err(|_| NoZSpread)
+        // Keep the certified rate when a one-ULP shift would move the
+        // quote materially. The market lanes still use the full residual.
+        let residual = pv - target_npv;
+        try_lift_cashflow_rate(
+            root,
+            || (residual - residual.val()) / target,
+            pv_z,
+            pv_zz,
+            |z| {
+                let price = cashflows_npv_with_z_spread(
+                    flows,
+                    base_curve,
+                    curve_clock,
+                    z,
+                    compounding,
+                    dates,
+                )?;
+                Ok((price - target_npv) / target)
+            },
+            |_| NoZSpread,
+        )
     })
 }
 
@@ -473,7 +620,7 @@ fn step_discount_and_log_derivs<T: Real>(
         }
         Compounding::Compounded(freq) => {
             let m = freq.periods_per_year() as f64;
-            let base = T::one() + y / m;
+            let base = periodic_spread_factor(T::zero(), y, m);
             let e1 = T::from_f64(-dt) / base;
             let e2 = T::from_f64(dt * (dt + 1.0 / m)) / (base * base);
             (e1, e2)
@@ -483,13 +630,25 @@ fn step_discount_and_log_derivs<T: Real>(
     Ok((d, eta1, eta2))
 }
 
-fn yield_npv_and_derivs<T: Real>(
+fn yield_derivatives<T: Real>(
     flows: &[YieldCashflow<T>],
     yield_rate: &InterestRate<T>,
     settlement: Date,
     npv_date: Date,
     include_settlement_flows: bool,
-) -> Result<(T, T, T), CashflowAnalyticsError> {
+) -> Result<(f64, T, T), CashflowAnalyticsError> {
+    // Scale large payments down without amplifying a unit sensitivity
+    // on a subnormal cash amount.
+    let scale = flows
+        .iter()
+        .filter(|f| {
+            f.payment_date != npv_date
+                && (f.payment_date > settlement
+                    || (include_settlement_flows && f.payment_date == settlement))
+                && !f.is_ex_coupon(settlement)
+        })
+        .map(|f| f.amount.val().abs())
+        .fold(1., f64::max);
     let mut df = T::one();
     let mut df_y = T::zero();
     let mut df_yy = T::zero();
@@ -518,6 +677,7 @@ fn yield_npv_and_derivs<T: Real>(
             }
             if let Some(amount) = amount {
                 npv += amount * df;
+                let amount = amount / scale;
                 d1 += amount * df_y;
                 d2 += amount * df_yy;
             }
@@ -525,8 +685,8 @@ fn yield_npv_and_derivs<T: Real>(
         },
     )
     .map_err(yield_step_error)?;
-    if [npv, d1, d2].iter().all(|v| v.all_lanes_finite()) {
-        Ok((npv, d1, d2))
+    if npv.all_lanes_finite() && d1.all_lanes_finite() && d2.all_lanes_finite() {
+        Ok((scale, d1, d2))
     } else {
         Err(CashflowAnalyticsError::NonFinite)
     }
@@ -545,14 +705,14 @@ pub fn basis_point_value<T: Real>(
         if flows.is_empty() {
             return Ok(T::zero());
         }
-        let (_, d1, d2) = yield_npv_and_derivs(
+        let (scale, d1, d2) = yield_derivatives(
             flows,
             yield_rate,
             settlement,
             npv_date,
             include_settlement_flows,
         )?;
-        let bpv = d1 * 1e-4 + d2 * (0.5 * 1e-8);
+        let bpv = (d1 * 1e-4 + d2 * (0.5 * 1e-8)) * scale;
         bpv.all_lanes_finite()
             .then_some(bpv)
             .ok_or(CashflowAnalyticsError::NonFinite)
@@ -572,7 +732,7 @@ pub fn yield_value_basis_point<T: Real>(
         if flows.is_empty() {
             return Ok(T::zero());
         }
-        let (_, d1, _) = yield_npv_and_derivs(
+        let (scale, d1, _) = yield_derivatives(
             flows,
             yield_rate,
             settlement,
@@ -582,7 +742,7 @@ pub fn yield_value_basis_point<T: Real>(
         if d1.val() == 0.0 {
             return Err(CashflowAnalyticsError::ZeroSlope);
         }
-        let yvbp = T::from_f64(0.01) / d1;
+        let yvbp = T::from_f64(0.01) / d1 / scale;
         yvbp.all_lanes_finite()
             .then_some(yvbp)
             .ok_or(CashflowAnalyticsError::NonFinite)
@@ -590,20 +750,6 @@ pub fn yield_value_basis_point<T: Real>(
 }
 
 impl DatedFixedBond {
-    fn flows_as<T: Real>(&self, settlement: Date) -> Vec<YieldCashflow<T>> {
-        let start = self
-            .cashflows()
-            .partition_point(|f| f.payment_date <= settlement);
-        self.cashflows()[start..]
-            .iter()
-            .map(|f| YieldCashflow {
-                payment_date: f.payment_date,
-                amount: T::from_f64(f.amount),
-                coupon: f.coupon,
-            })
-            .collect()
-    }
-
     /// Dirty price per 100 remaining face on `settlement` under a zero-spreaded curve,
     /// matching `QuantLib::BondFunctions::dirtyPrice(..., zSpread, ...)`.
     pub fn dirty_price_with_z_spread<T: Real, C: YieldTermStructure<T> + ?Sized>(
@@ -616,20 +762,15 @@ impl DatedFixedBond {
     ) -> Result<T, CashflowAnalyticsError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             let face = self.outstanding_face(settlement)?;
-            let flows = self.flows_as::<T>(settlement);
-            let pv = cashflows_npv_with_z_spread(
+            let flows = self.remaining_flows(settlement, Some(face));
+            cashflows_npv_with_z_spread(
                 &flows,
                 discount,
                 discount_clock,
                 z_spread,
                 compounding,
                 SwapValuationDates::at(settlement),
-            )?;
-            let dirty = pv * (100.0 / face);
-            dirty
-                .all_lanes_finite()
-                .then_some(dirty)
-                .ok_or(CashflowAnalyticsError::NonFinite)
+            )
         })
     }
 
@@ -678,14 +819,13 @@ impl DatedFixedBond {
             if !dirty.all_lanes_finite() {
                 return Err(CashflowAnalyticsError::NonFinite);
             }
-            if dirty.val() <= 0.0 {
+            if dirty.val() <= 0.0 || self.entitled_cashflows(settlement)?.any(|p| p.amount < 0.) {
                 return Err(CashflowAnalyticsError::InvalidTarget);
             }
-            let target_npv = dirty * (face / 100.0);
-            let flows = self.flows_as::<T>(settlement);
+            let flows = self.remaining_flows(settlement, Some(face));
             solve_z_spread(
                 &flows,
-                target_npv,
+                dirty,
                 discount,
                 discount_clock,
                 compounding,
@@ -703,7 +843,7 @@ impl DatedFixedBond {
     ) -> Result<T, CashflowAnalyticsError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             let _ = self.outstanding_face(settlement)?;
-            let flows = self.flows_as::<T>(settlement);
+            let flows = self.remaining_flows(settlement, None);
             basis_point_value(&flows, rate, settlement, settlement, false)
         })
     }
@@ -717,7 +857,7 @@ impl DatedFixedBond {
     ) -> Result<T, CashflowAnalyticsError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             let _ = self.outstanding_face(settlement)?;
-            let flows = self.flows_as::<T>(settlement);
+            let flows = self.remaining_flows(settlement, None);
             yield_value_basis_point(&flows, rate, settlement, settlement, false)
         })
     }

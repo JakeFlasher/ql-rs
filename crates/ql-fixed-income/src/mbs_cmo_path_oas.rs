@@ -1,5 +1,6 @@
-//! Path-dependent agency CMO valuation with smooth Stanton-style burnout.
-use ql_ad::{Real, TapeScope, try_ift_lift_1d};
+//! Single deterministic rate ramp with an illustrative burnout rule.
+//! Use `try_price_stochastic_cmo_waterfall` for stochastic rates and tranche prices.
+use ql_ad::{Real, TapeScope};
 use ql_math::solve_monotone_spread_brent;
 use std::fmt;
 
@@ -45,7 +46,9 @@ pub struct MbsPathOasReport<T: Real = f64> {
     pub oas: T,
     pub cashflows: Vec<T>,
     pub tranche_principal: Vec<T>,
+    /// Fixed-cashflow discount sensitivities for parallel 1, 100 and 500 bp bumps.
     pub key_rate_durations: Vec<T>,
+    /// Symmetric convexities in the same order as `key_rate_durations`.
     pub key_rate_convexities: Vec<T>,
     pub principal_conservation_error: T,
 }
@@ -87,6 +90,8 @@ fn project<T: Real>(s: &MbsPathOasSpec<T>) -> Result<(Vec<T>, T), MbsPathOasErro
         || s.periods == 0
         || s.dt.val() <= 0.0
         || s.coupon.val() < 0.0
+        || s.volatility.val() < 0.
+        || s.burnout.val() < 0.
         || s.tranche_targets.len() != s.classes.len()
         || s.tranche_targets
             .iter()
@@ -107,7 +112,7 @@ fn project<T: Real>(s: &MbsPathOasSpec<T>) -> Result<(Vec<T>, T), MbsPathOasErro
             let t = s.dt * (k as f64 + 1.0);
             let rate =
                 s.base_rate + s.volatility * (2.0 * (k as f64 + 0.5) / s.periods as f64 - 1.0);
-            let burnout = (-(s.burnout.max_val(T::zero()) * rate.abs() * t)).exp();
+            let burnout = (-(s.burnout * rate.abs() * t)).exp();
             let smm = (T::from_f64(0.01)
                 + T::from_f64(0.08) * (-(rate - s.base_rate)).exp() * burnout)
                 .min_val(T::from_f64(0.95));
@@ -145,49 +150,86 @@ fn allocate<T: Real>(s: &MbsPathOasSpec<T>, mut paid: T) -> Result<Vec<T>, MbsPa
     Ok(tranches)
 }
 
-fn discounted<T: Real>(cashflows: impl Iterator<Item = T>, dt: T, rate: T) -> T {
-    cashflows.enumerate().fold(T::zero(), |pv, (k, cash)| {
-        pv + cash * (-rate * (dt * (k as f64 + 1.0))).exp()
-    })
+// Exact symmetric discount bumps. Factor exp(±ht) before subtracting
+// nearly equal prices so even short payments contribute their convexity.
+pub(crate) fn discount_bump<T: Real>(t: T, h: f64) -> (T, T) {
+    let x = t * h;
+    let half = (x * 0.5).sinh() * (2. / h);
+    (x.sinh() / h, half * half)
 }
 
-fn fitted_oas<T: Real>(
-    s: &MbsPathOasSpec<T>,
+pub(crate) fn fitted_spread<T: Real>(
     flows: &[T],
+    time_units: impl Fn(usize) -> f64,
+    unit: T,
+    base_rate: T,
+    initial: T,
     target: T,
-) -> Result<T, MbsPathOasError> {
-    use MbsPathOasError::SolverFailed;
-    if s.principal.val() == 0.0 {
-        return Err(SolverFailed);
+) -> Option<T> {
+    let payments = flows
+        .iter()
+        .enumerate()
+        .map(|(i, &cash)| (time_units(i), cash));
+    fit_timed_spread(payments, unit, base_rate, initial, target)
+}
+
+// Cash is independent of the continuous spread. Use primal-only clocks in
+// trial valuations, then differentiate with the contractual time unit in AD.
+pub(crate) fn fit_timed_spread<T: Real>(
+    flows: impl Iterator<Item = (f64, T)> + Clone,
+    unit: T,
+    base_rate: T,
+    initial: T,
+    target: T,
+) -> Option<T> {
+    if !target.all_lanes_finite() || target.val() <= 0. || !flows.clone().any(|(_, c)| c.val() > 0.)
+    {
+        return None;
     }
-    // Positive cash makes PV strictly decreasing in the total discount rate.
     let scale = target.val();
-    let residual = |rate| {
-        let pv = discounted(flows.iter().map(|cash| cash.val()), s.dt.val(), rate);
+    let residual = |rate: f64| {
+        let pv = flows.clone().fold(0., |v, (time, cash)| {
+            v + cash.val() * (-rate * (unit.val() * time)).exp()
+        });
         pv.is_finite().then_some((pv - scale) / pv.max(scale))
     };
-    let spread = if residual(s.base_rate.val() + s.oas.val()) == Some(0.0) {
-        s.oas.val()
+    let spread = if residual(base_rate.val() + initial.val()) == Some(0.) {
+        initial.val()
     } else {
-        let at_zero = residual(0.0).ok_or(SolverFailed)?;
-        solve_monotone_spread_brent(at_zero, at_zero.signum(), 200, SolverFailed, |rate| {
+        let at_zero = residual(0.)?;
+        solve_monotone_spread_brent(at_zero, at_zero.signum(), 200, (), |rate| {
             Ok(residual(rate))
-        })? - s.base_rate.val()
+        })
+        .ok()?
+            - base_rate.val()
     };
-
-    // The first derivative retains mixed quote sensitivities. The second needs
-    // only the discounted time-squared moment at the calibrated spread.
     let mut pv = T::zero();
     let mut slope = T::zero();
-    let mut curvature = 0.0;
-    for (k, &cash) in flows.iter().enumerate() {
-        let t = s.dt * (k as f64 + 1.0);
-        let value = cash * (-(s.base_rate + spread) * t).exp();
+    let mut curvature = 0.;
+    for (time, cash) in flows.clone() {
+        let t = unit * time;
+        let value = cash * (-(base_rate + spread) * t).exp();
         pv += value;
         slope -= (value / scale) * t;
         curvature += (value.val() / scale) * t.val() * t.val();
     }
-    try_ift_lift_1d(spread, |_| (pv - target) / scale, slope, curvature).map_err(|_| SolverFailed)
+    if !pv.all_lanes_finite() || (pv.val() - scale).abs() / scale > 1e-12 {
+        return None;
+    }
+    ql_instruments::try_lift_cashflow_rate(
+        spread,
+        || (pv - target) / scale,
+        slope,
+        curvature,
+        |z| {
+            let price = flows.clone().fold(T::zero(), |p, (time, cash)| {
+                p + cash * (-(base_rate + z) * (unit * time)).exp()
+            });
+            Ok((price - target) / scale)
+        },
+        |_| (),
+    )
+    .ok()
 }
 
 fn value<T: Real>(
@@ -203,38 +245,50 @@ fn value<T: Real>(
             .fold(T::zero(), |a, b| a + b))
     .abs();
     let oas = match target {
-        Some(price) => fitted_oas(s, &cashflows, price)?,
+        Some(price) => fitted_spread(
+            &cashflows,
+            |i| i as f64 + 1.,
+            s.dt,
+            s.base_rate,
+            s.oas,
+            price,
+        )
+        .ok_or(MbsPathOasError::SolverFailed)?,
         None => s.oas,
     };
-    let pv = |rate| discounted(cashflows.iter().copied(), s.dt, rate);
     let rate = s.base_rate + oas;
-    let price = pv(rate);
+    let discounted = || {
+        cashflows.iter().enumerate().map(|(i, &cash)| {
+            let t = s.dt * (i as f64 + 1.);
+            (t, cash * (-rate * t).exp())
+        })
+    };
+    let price = discounted().fold(T::zero(), |pv, (_, cash)| pv + cash);
     if !price.all_lanes_finite()
         || (s.principal.val() > 0.0 && price.val() <= 0.0)
-        || target.is_some_and(|p| (price.val() - p.val()).abs() / p.val() > 1e-12)
         || !principal_conservation_error.all_lanes_finite()
         || tranche_principal.iter().any(|x| !x.all_lanes_finite())
     {
         return Err(MbsPathOasError::SolverFailed);
     }
-    let mut key_rate_durations = Vec::with_capacity(3);
-    let mut key_rate_convexities = Vec::with_capacity(3);
-    for bump in [0.0001, 0.01, 0.05] {
-        let (duration, convexity) = if price.val() == 0.0 {
-            (T::zero(), T::zero())
-        } else {
-            let up = pv(rate + bump);
-            let down = pv(rate - bump);
-            (
-                (down - up) / price / (2.0 * bump),
-                ((up - price) + (down - price)) / price / (bump * bump),
-            )
-        };
-        if !duration.all_lanes_finite() || !convexity.all_lanes_finite() {
-            return Err(MbsPathOasError::SolverFailed);
+    let mut key_rate_durations = vec![T::zero(); 3];
+    let mut key_rate_convexities = vec![T::zero(); 3];
+    if price.val() > 0. {
+        for (t, cash) in discounted() {
+            let weight = cash / price;
+            for (i, h) in [0.0001, 0.01, 0.05].into_iter().enumerate() {
+                let (d, g) = discount_bump(t, h);
+                key_rate_durations[i] += weight * d;
+                key_rate_convexities[i] += weight * g;
+            }
         }
-        key_rate_durations.push(duration);
-        key_rate_convexities.push(convexity);
+    }
+    if key_rate_durations
+        .iter()
+        .chain(&key_rate_convexities)
+        .any(|x| !x.all_lanes_finite())
+    {
+        return Err(MbsPathOasError::SolverFailed);
     }
     Ok(MbsPathOasReport {
         price,

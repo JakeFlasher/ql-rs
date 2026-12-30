@@ -12,6 +12,28 @@ fn near(a: f64, b: f64, tol: f64) {
 }
 
 #[test]
+fn flat_density_hazard_and_conditional_pd_preserve_denominator_risk() {
+    use ql_ad::Jet1;
+    let p = Jet1::<Dual2<1>>::variable(Dual2::variable(0.02, 0));
+    for interpolation in [
+        DefaultDensityInterpolation::BackwardFlat,
+        DefaultDensityInterpolation::Linear,
+    ] {
+        let curve =
+            InterpolatedDefaultDensityCurve::try_new(origin(), vec![4.], vec![p], interpolation)
+                .unwrap();
+        let t = 3.;
+        let third = 6. * t * t / (1. - t * p.val()).powi(4);
+        near(curve.hazard_rate(t).dv.d2[0][0], third, 5e-14);
+        near(
+            curve.conditional_default_probability(t, t + 0.5).dv.d2[0][0],
+            0.5 * third,
+            3e-14,
+        );
+    }
+}
+
+#[test]
 fn spreaded_and_factor_spreaded_hazard_curves_identities_and_guards() {
     let d = origin();
     let base = SurvivalProbabilityCurve::new(d, vec![1.0, 3.0, 5.0], vec![0.02, 0.035, 0.05]);
@@ -177,13 +199,16 @@ fn small_default_masses_survive_large_earlier_losses() {
         let p = curve.default_probability(2.25, 4.0);
         near(p.val, area * tiny.val, 1e-35);
         near(p.d1[0], area, 1e-15);
-        assert_eq!(curve.default_probability(4.0, 2.25), -p);
+        assert_eq!(
+            curve.default_probability(4.0, 2.25).into_parts(),
+            (-p).into_parts()
+        );
         near(
             curve.conditional_default_probability(2.25, 4.0).val,
             p.val / survival,
             1e-35,
         );
-        assert_eq!(curve.default_density(2.0), tiny);
+        assert_eq!(curve.default_density(2.0).into_parts(), tiny.into_parts());
     }
 }
 
@@ -347,4 +372,379 @@ fn interpolated_default_density_curve_backward_flat_and_linear() {
     let h_ad = lin_ad.hazard_rate(1.0);
     near(h_ad.val, 0.02 / 0.985, 1e-15);
     assert!(h_ad.all_lanes_finite());
+}
+
+#[test]
+fn explicit_cds_periods_separate_exposure_and_payment_times() {
+    type D = Dual2<2>;
+    let (r, h): (f64, f64) = (0.03, 0.02);
+    let g = r + h;
+    let discount = FlatForwardCurve::new(origin(), D::variable(r, 0));
+    // Include a knot inside the premium period on each side of step-in.
+    let credit =
+        SurvivalProbabilityCurve::new(origin(), vec![0.3, 0.75, 2.0], vec![D::variable(h, 1); 3]);
+    let mut cds = CreditDefaultSwap {
+        side: ProtectionSide::Buyer,
+        notional: 100.0,
+        running_spread: 0.01,
+        recovery_rate: 0.4,
+        payment_times: vec![1.25],
+        accrual_fractions: vec![],
+    };
+    let t = 0.5;
+    let value =
+        IsdaCdsEngine::try_price_with_accruals(&cds, &discount, &credit, t, &[(0.0, 1.0)]).unwrap();
+    // Discounted density h exp(-(r+h)s) and its first moment on [t,1].
+    let mass = ((-g * t).exp() - (-g).exp()) * h / g;
+    let accrued = ((t + 1.0 / g) * (-g * t).exp() - (1.0 + 1.0 / g) * (-g).exp()) * h / g;
+    let scheduled = (-1.25 * r - h).exp();
+    near(value.protection_leg_npv.val, 60.0 * mass, 2e-14);
+    near(value.accrual_on_default_npv.val, accrued, 2e-14);
+    near(
+        value.fair_spread.val,
+        0.6 * mass / (scheduled + accrued),
+        2e-15,
+    );
+    let premium = value.premium_leg_npv;
+    near(premium.val, scheduled, 2e-15);
+    near(premium.d1[0], -1.25 * scheduled, 2e-15);
+    near(premium.d1[1], -scheduled, 2e-15);
+    near(premium.d2[0][1], 1.25 * scheduled, 2e-15);
+
+    cds.payment_times = vec![1.0];
+    let price = |t, start| {
+        IsdaCdsEngine::try_price_with_accruals(&cds, &discount, &credit, t, &[(start, 1.0)])
+            .unwrap()
+    };
+    let [period, plain] = [
+        price(0.0, 0.0),
+        IsdaCdsEngine::try_price(&cds, &discount, &credit).unwrap(),
+    ]
+    .map(|p| {
+        [
+            p.protection_leg_npv,
+            p.premium_leg_npv,
+            p.accrual_on_default_npv,
+            p.risky_annuity,
+            p.npv,
+            p.fair_spread,
+        ]
+        .map(D::into_parts)
+    });
+    assert_eq!(period, plain);
+    // Protection may precede the first coupon without any premium due yet.
+    let forward_coupon = price(0.0, 0.5);
+    near(
+        forward_coupon.protection_leg_npv.val,
+        60.0 * (1.0 - (-g).exp()) * h / g,
+        2e-14,
+    );
+    near(forward_coupon.premium_leg_npv.val, 0.5 * (-g).exp(), 2e-15);
+    near(
+        forward_coupon.accrual_on_default_npv.val,
+        accrued - t * mass,
+        2e-14,
+    );
+}
+
+#[test]
+fn explicit_cds_periods_reject_invalid_timing_and_restore_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let cds = CreditDefaultSwap {
+        side: ProtectionSide::Buyer,
+        notional: 1.0,
+        running_spread: 0.01,
+        recovery_rate: 0.4,
+        payment_times: vec![1.0, 2.0],
+        accrual_fractions: vec![],
+    };
+    TapeScope::start_recording();
+    let hazard = TapeScope::with_active(|t| t.input(0.02));
+    let credit = SurvivalProbabilityCurve::new(origin(), vec![2.0], vec![hazard]);
+    let price = |date, t, periods: &[(f64, f64)]| {
+        let discount = FlatForwardCurve::new(date, TapeVar::from_f64(0.03));
+        IsdaCdsEngine::try_price_with_accruals(&cds, &discount, &credit, t, periods)
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    let periods = &[(0.0, 1.0), (1.0, 2.0)][..];
+    for (date, step_in, invalid) in [
+        (origin().add_days(1), 0.0, periods),
+        (origin(), -0.1, periods),
+        (origin(), f64::NAN, periods),
+        (origin(), 2.0, periods),
+        (origin(), 0.0, &periods[..1]),
+        (origin(), 0.0, &[(0.0, 1.0), (0.5, 2.0)]),
+        (origin(), 0.0, &[(0.0, 1.0), (1.0, 2.1)]),
+        (origin(), 0.0, &[(0.0, 1.0), (1.0, f64::NAN)]),
+    ] {
+        assert_eq!(
+            price(date, step_in, invalid).unwrap_err(),
+            CreditError::InvalidInput
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    }
+    let val = price(origin(), 1.0, periods).unwrap();
+    near(val.premium_leg_npv.val(), 0.01 * (-0.1_f64).exp(), 1e-16);
+    near(
+        TapeScope::gradient_from(val.premium_leg_npv).gradient(hazard),
+        -2.0 * val.premium_leg_npv.val(),
+        1e-16,
+    );
+    TapeScope::stop_recording();
+}
+
+#[test]
+fn quarterly_cds_schedule_ends_exactly_at_maturity_and_respects_the_grid_limit() {
+    let edge = 0.25 * ql_time::MAX_SCHEDULE_PERIODS as f64;
+    for t in [f64::NAN, f64::INFINITY, -1., 0., edge.next_up()] {
+        assert_eq!(
+            quarterly_cds_payment_times(t),
+            Err(CreditError::InvalidInput)
+        );
+    }
+    for t in [
+        f64::from_bits(1),
+        0.5_f64.next_down(),
+        0.5,
+        0.5_f64.next_up(),
+        edge,
+    ] {
+        let grid = quarterly_cds_payment_times(t).unwrap();
+        assert_eq!(grid.len(), (t * 4.).ceil() as usize);
+        assert_eq!(grid.last(), Some(&t));
+        assert!(grid.windows(2).all(|p| p[0] < p[1]));
+    }
+}
+
+#[test]
+fn density_integrals_keep_product_residuals_and_subnormal_widths() {
+    type D = Dual2<1>;
+    for scheme in [
+        DefaultDensityInterpolation::BackwardFlat,
+        DefaultDensityInterpolation::Linear,
+    ] {
+        let curve =
+            |t, p| InterpolatedDefaultDensityCurve::try_new(origin(), vec![t], vec![p], scheme);
+        // Binary 1/3 is just below one third, even though its rounded triple is 1.
+        let p = D::variable(1. / 3., 0);
+        let valid = curve(3., p).unwrap();
+        let survival = valid.try_survival_probability(3.).unwrap();
+        assert_eq!(survival.val, (-p.val).mul_add(3., 1.));
+        assert_eq!(survival.d1[0], -3.);
+        assert!(curve(3., D::from_value(p.val.next_up())).is_err());
+        assert!(curve(4., D::from_value(0.25)).is_err());
+
+        let dt = f64::from_bits(1);
+        let p = D::variable(1., 0) * 1e307;
+        let small = curve(dt, p).unwrap().default_probability(0., dt);
+        assert_eq!(small.val, dt * p.val);
+        assert_eq!(small.d1[0], dt * p.val);
+    }
+}
+
+#[test]
+fn large_hazard_can_have_a_finite_density_after_survival_underflows() {
+    type D = Dual2<1>;
+    let t = 7.5e-306;
+    let h = D::variable(1., 0) * 1e308;
+    let base = SurvivalProbabilityCurve::new(origin(), vec![1.], vec![h]);
+    let additive = SpreadedHazardRateCurve::try_new_constant(base.clone(), D::zero()).unwrap();
+    let factor = FactorSpreadedHazardRateCurve::try_new_constant(base.clone(), D::one()).unwrap();
+    let through_trait = |curve: &dyn DefaultProbabilityTermStructure<D>| curve.default_density(t);
+    let z = h.val * t;
+    let expected = (h.val.ln() - z).exp();
+    assert_eq!(base.survival_probability(t).val, 0.);
+    for got in [
+        base.default_density(t),
+        additive.default_density(t),
+        factor.default_density(t),
+        through_trait(&additive),
+        through_trait(&factor),
+    ] {
+        near(got.val / expected, 1., 1e-13);
+        near(got.d1[0] / (expected * (1. - z)), 1., 1e-13);
+        near(got.d2[0][0] / (expected * z * (z - 2.)), 1., 1e-13);
+    }
+}
+
+#[test]
+fn tiny_density_is_conditioned_before_rounding_on_both_curve_clocks() {
+    use ql_ad::{TapeScope, TapeVar};
+    let d = origin();
+    let tiny = f64::from_bits(1);
+    let first = 1. - f64::EPSILON / 2.;
+    let expected = tiny / (1. - first);
+    for scheme in [
+        DefaultDensityInterpolation::BackwardFlat,
+        DefaultDensityInterpolation::Linear,
+    ] {
+        let (target, knots, head, start) = match scheme {
+            DefaultDensityInterpolation::BackwardFlat => (
+                DefaultCurveTarget::BackwardFlatDefaultDensity,
+                vec![1., 2.],
+                vec![first],
+                1.,
+            ),
+            DefaultDensityInterpolation::Linear => (
+                DefaultCurveTarget::LinearDefaultDensity,
+                vec![1., 3., 4.],
+                vec![0.5 * first, 0.],
+                3.,
+            ),
+        };
+        let mut densities = head.clone();
+        densities.push(tiny);
+        let strict =
+            InterpolatedDefaultDensityCurve::try_new(d, knots.clone(), densities.clone(), scheme)
+                .unwrap();
+        let dated = PiecewiseDefaultCurve::try_new(
+            d,
+            DayCounter::Act365Fixed,
+            target,
+            knots
+                .iter()
+                .map(|t| d.add_days((365. * t) as i32))
+                .collect(),
+            densities,
+        )
+        .unwrap();
+        let linear = scheme == DefaultDensityInterpolation::Linear;
+        let area = |dt: f64| {
+            if linear {
+                if dt < 1. { 0.5 * dt * dt } else { dt - 0.5 }
+            } else {
+                dt
+            }
+        };
+        for curve in [&strict as &dyn DefaultProbabilityTermStructure, &dated] {
+            let mut last = 0.;
+            for dt in [0.125, 0.5, 0.75, 1., 1.5] {
+                let t = start + dt;
+                let p = curve.conditional_default_probability(start, t);
+                assert_eq!(p, expected * area(dt));
+                assert_eq!(
+                    curve.hazard_rate(t),
+                    expected * if linear { dt.min(1.) } else { 1. }
+                );
+                assert!(p > last);
+                last = p;
+            }
+        }
+        let mut ds: Vec<_> = head.iter().copied().map(Dual2::<1>::from_value).collect();
+        ds.push(Dual2::variable(1., 0) * tiny);
+        let forward =
+            InterpolatedDefaultDensityCurve::try_new(d, knots.clone(), ds, scheme).unwrap();
+        let result = forward.conditional_default_probability(start, start + 0.5);
+        assert_eq!(result, Dual2::variable(1., 0) * (expected * area(0.5)));
+        let _guard = TapeScope::guard_with_hessian();
+        let scale = TapeScope::with_active(|t| t.input(1.));
+        let mut ds: Vec<_> = head.into_iter().map(TapeVar::from_f64).collect();
+        ds.push(scale * tiny);
+        let reverse = InterpolatedDefaultDensityCurve::try_new(d, knots, ds, scheme).unwrap();
+        let p = reverse.conditional_default_probability(start, start + 0.5);
+        let (v, g, h) = TapeScope::with_active(|t| t.value_grad_and_hessian(&p, &[scale]));
+        assert_eq!(
+            (v, g[0], h[0][0]),
+            (result.val, result.d1[0], result.d2[0][0])
+        );
+    }
+}
+
+#[test]
+fn conditional_mass_saturates_only_on_the_clamped_curve() {
+    let d = origin();
+    let strict = InterpolatedDefaultDensityCurve::try_new(
+        d,
+        vec![1.],
+        vec![0.25],
+        DefaultDensityInterpolation::BackwardFlat,
+    )
+    .unwrap();
+    let dated = PiecewiseDefaultCurve::try_new(
+        d,
+        DayCounter::Act365Fixed,
+        DefaultCurveTarget::BackwardFlatDefaultDensity,
+        vec![d.add_days(365)],
+        vec![0.25],
+    )
+    .unwrap();
+    let mut previous = 0.;
+    for t in [3., 3.5, 4f64.next_down(), 4., 4f64.next_up(), 5.] {
+        let got = dated.conditional_default_probability(3., t);
+        assert_eq!(got, (t - 3.).min(1.));
+        assert!(got >= previous);
+        previous = got;
+        let p = strict.conditional_default_probability(3., t);
+        if t < 4. {
+            assert_eq!(p, got);
+        } else {
+            assert!(p.is_nan());
+        }
+    }
+    assert!(dated.conditional_default_probability(4., 5.).is_nan());
+    assert_eq!(dated.default_density(4.), 0.25);
+    assert_eq!(dated.default_density(4f64.next_up()), 0.);
+
+    use ql_ad::TapeScope;
+    let _guard = TapeScope::guard_with_hessian();
+    let density = TapeScope::with_active(|a| a.input(0.25));
+    for target in [
+        DefaultCurveTarget::BackwardFlatDefaultDensity,
+        DefaultCurveTarget::LinearDefaultDensity,
+    ] {
+        let curve = PiecewiseDefaultCurve::try_new(
+            d,
+            DayCounter::Act365Fixed,
+            target,
+            vec![d.add_days(365)],
+            vec![density],
+        )
+        .unwrap();
+        let before = TapeScope::with_active(|a| a.len());
+        for t in [4., 5.] {
+            assert!(curve.hazard_rate(t).val().is_nan());
+            assert!(
+                curve
+                    .conditional_default_probability(t, t + 1.)
+                    .val()
+                    .is_nan()
+            );
+            assert_eq!(TapeScope::with_active(|a| a.len()), before);
+        }
+        let h = curve.hazard_rate(3.);
+        assert_eq!(h.val(), 1.);
+        assert_eq!(TapeScope::gradient_from(h).gradient(density), 16.);
+    }
+}
+
+#[test]
+fn density_conditioning_retains_finite_high_rates_and_large_survival_seeds() {
+    use ql_ad::Dual;
+    for scheme in [
+        DefaultDensityInterpolation::BackwardFlat,
+        DefaultDensityInterpolation::Linear,
+    ] {
+        let c =
+            InterpolatedDefaultDensityCurve::try_new(origin(), vec![4e-309], vec![1e308], scheme)
+                .unwrap();
+        for t in [1e-309, 2e-309, 4e-309] {
+            near(
+                c.hazard_rate(t) / 1e308,
+                1. / c.survival_probability(t),
+                5e-16,
+            );
+        }
+    }
+    let mut first = Dual::<1>::from_value(0.75);
+    first.d[0] = 1e308;
+    let c = InterpolatedDefaultDensityCurve::try_new(
+        origin(),
+        vec![1., 2.],
+        vec![first, Dual::from_value(1e-310)],
+        DefaultDensityInterpolation::BackwardFlat,
+    )
+    .unwrap();
+    let p = c.conditional_default_probability(1., 1.5);
+    assert_eq!(p.val, 2. * 1e-310);
+    near(p.d[0], 8. * (1e308 * 1e-310), 1e-15);
 }

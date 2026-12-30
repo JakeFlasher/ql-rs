@@ -69,6 +69,97 @@ fn independent_time_and_parameter_jets_including_zero_volatility() {
 }
 
 #[test]
+fn nested_time_tangent_obeys_the_riccati_ode_in_every_curvature_lane() {
+    use ql_ad::Jet1;
+    for (k, s, t) in [
+        (0., 0., 0.),
+        (0., 0., 3.),
+        (0.65, 0.24, 0.05),
+        (0.65, 0.24, 1.),
+        (0.65, 0., 3.),
+        (0.65, 0.24, 3.),
+        (0.65, 0.24, 80.),
+    ] {
+        let k = Jet::<3>::variable(k, 0);
+        let s = Jet::variable(s, 1);
+        let t = Jet::variable(t, 2);
+        let at = cir_riccati(k, s, t).unwrap();
+        let q = cir_riccati(
+            Jet1::<Jet<3>>::constant(k),
+            Jet1::constant(s),
+            Jet1::variable(t),
+        )
+        .unwrap();
+        for (lhs, rhs) in [
+            (q.integral.dv, at.b),
+            (q.b.dv, at.b_prime),
+            (q.b_prime.dv, -(k + s * s * at.b) * at.b_prime),
+        ] {
+            near(lhs.val, rhs.val, 3e-14);
+            for i in 0..3 {
+                near(lhs.d1[i], rhs.d1[i], 4e-13);
+                for j in 0..3 {
+                    near(lhs.d2[i][j], rhs.d2[i][j], 4e-12);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_riccati_retains_small_curvature_and_underflowed_density_risk() {
+    use ql_ad::{Jet1, Real};
+    type J = Jet1<Jet<2>>;
+    for (k, s, t) in [(1., 1e-50, 1.), (0.5, 0.5, 1e-30)] {
+        let k = Jet::variable(k, 0);
+        let t = Jet::variable(t, 1);
+        let q = cir_riccati(k, Jet::from_value(s), t).unwrap();
+        let nested = cir_riccati(J::constant(k), J::from_f64(s), J::variable(t)).unwrap();
+        for i in 0..2 {
+            near(nested.b_prime.dv.d1[i], q.b_prime.d2[i][1], 5e-14);
+            near(nested.b.dv.d2[i][1], q.b_prime.d2[i][1], 5e-14);
+        }
+    }
+
+    let mut time = J::from_f64(2.);
+    time.dv.val = 1e105;
+    time.v.d1[0] = 1e105;
+    let q = cir_riccati(J::from_f64(400.), J::zero(), time).unwrap();
+    assert_eq!(q.b_prime.val(), 0.);
+    // d³B/dt³ = k² exp(−kt). Distribute the exponential across all seeds.
+    let step = (-800.0_f64 / 3.).exp() * 1e105;
+    near(q.b.dv.d2[0][0], 400. * 400. * step.powi(3), 9e-14);
+
+    // At the other extreme the power of the speed can underflow before
+    // meeting a duration seed, even with no appreciable discounting.
+    let mut time = J::from_f64(1.);
+    time.dv.val = 1e130;
+    time.v.d1[0] = 1e130;
+    let q = cir_riccati(J::from_f64(1e-190), J::zero(), time).unwrap();
+    near(q.b.dv.d2[0][0], 1e10, 2e-15);
+    near(q.b_prime.dv.d2[0][0], -1e-180, 2e-15);
+}
+
+#[test]
+fn nested_riccati_parameter_risk_matches_the_deterministic_transform() {
+    use ql_ad::{Jet1, Real};
+    type J = Jet1<Jet<1>>;
+    for t in [0.2, 1., 3., 80.] {
+        let k = J::variable(Jet::variable(0.65, 0));
+        let q = cir_riccati(k, J::zero(), J::from_f64(t)).unwrap();
+        let d = (-k * t).exp();
+        let b = (J::one() - d) / k;
+        let i = (J::from_f64(t) - b) / k;
+        for (got, expected) in [(q.b, b), (q.integral, i), (q.b_prime, d)] {
+            assert!(
+                (got.dv.d2[0][0] - expected.dv.d2[0][0]).abs()
+                    < 5e-12 * (1. + expected.dv.d2[0][0].abs())
+            );
+        }
+    }
+}
+
+#[test]
 fn log_transform_and_scaled_risk_survive_the_near_and_remote_limits() {
     let tiny = cir_riccati(0.65, 0.24, 1e-9).unwrap();
     near(0.65 * 0.06 * tiny.integral, 1.9499999995775e-20, 5e-16);

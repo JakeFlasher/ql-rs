@@ -565,3 +565,475 @@ fn exact_chi2_vix_preserves_unit_mass_for_small_positive_feller_alpha_and_smooth
     );
     assert!((r_tiny.vix_future - r_zero.vix_future).abs() < 1e-5);
 }
+
+#[test]
+fn cir_changes_at_zero_initial_variance_match_conditional_gamma_integrals() {
+    // At zero initial variance the first two derivatives are differences of
+    // Gamma(alpha+n, 1) expectations, n=0..2, times the Poisson intensity slope.
+    let w = 30. / 365.;
+    type D = Dual2<1>;
+    let c = D::from_value;
+    for (sig, future_d, future_dd, call_d, call_dd) in [
+        (
+            0.2,
+            2.582704532725755,
+            -43.85171869166255,
+            0.4757796041833144,
+            51.66910911947503,
+        ),
+        (
+            0.4,
+            2.2568804453409024,
+            -21.86970439610773,
+            0.91058992930998,
+            13.682207530757758,
+        ),
+        (
+            0.7,
+            1.765832443397592,
+            -8.082538808483978,
+            1.0140198511472414,
+            0.5142427494818681,
+        ),
+    ] {
+        let evaluate = |v0| {
+            let p = BatesParams {
+                heston: HestonParams {
+                    v0: D::variable(v0, 0),
+                    kappa: c(1.5),
+                    theta: c(0.04),
+                    sigma_v: c(sig),
+                    rho: c(0.),
+                },
+                lambda: c(0.),
+                mu_j: c(0.),
+                sigma_j: c(0.),
+            };
+            let (mean, _, _) = try_heston_bates_cir_vix_exact_moments(&p, c(0.25), w).unwrap();
+            assert!((mean.d1[0] - (-0.375_f64).exp()).abs() < 1e-14);
+            assert_eq!(mean.d2[0][0], 0.);
+            try_price_heston_bates_vix_exact_chi2(&p, c(0.25), w, c(0.15), c(1.)).unwrap()
+        };
+        let central = evaluate(0.);
+        let small = evaluate(1e-10);
+        for (z, almost, g, h) in [
+            (central.vix_future, small.vix_future, future_d, future_dd),
+            (central.call_price, small.call_price, call_d, call_dd),
+        ] {
+            assert!((z.d1[0] - g).abs() < 1e-10);
+            assert!((z.d2[0][0] - h).abs() < 1e-8);
+            assert!((almost.d1[0] - g - h * 1e-10).abs() < 1e-10);
+            assert!((almost.d2[0][0] - h).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn cir_zero_volatility_and_concentrated_transitions_retain_the_atm_slope() {
+    let w = 30. / 365.;
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let vega = 0.095498601431323;
+    let gamma = -0.2865127120202874;
+    for sigma in [0., 1e-5, 1e-9, 1e-11] {
+        let p = BatesParams {
+            heston: HestonParams {
+                v0: c(0.04),
+                kappa: c(1.5),
+                theta: c(0.04),
+                sigma_v: D::variable(sigma, 0),
+                rho: c(0.),
+            },
+            lambda: c(0.),
+            mu_j: c(0.),
+            sigma_j: c(0.),
+        };
+        let (_, var, _) = try_heston_bates_cir_vix_exact_moments(&p, c(0.5), w).unwrap();
+        assert!((var.d2[0][0] - 2. * 0.01035826453135427).abs() < 1e-15);
+        let x = try_price_heston_bates_vix_exact_chi2(&p, c(0.5), w, c(0.2), c(1.)).unwrap();
+        assert!((x.vix_future.d2[0][0] - gamma).abs() < 1e-8);
+        assert!((x.call_price.d1[0] - vega).abs() < 2e-5);
+        assert!((x.call_price.val - vega * sigma).abs() < 2e-11);
+        assert!((x.call_price.val - x.put_price.val - (x.vix_future.val - 0.2)).abs() < 1e-15);
+        assert!(
+            (x.call_price.d2[0][0] - x.put_price.d2[0][0] - x.vix_future.d2[0][0]).abs() < 1e-12
+        );
+    }
+}
+
+#[test]
+fn vix_zero_shape_retains_the_derivative_of_the_absorbing_mass() {
+    // The strictly positive jump floor makes this expectation smooth as
+    // kappa or theta reaches zero, even though CIR acquires an atom there.
+    fn price<T: Real>(v0: f64, kappa: T, theta: T) -> T {
+        let c = T::from_f64;
+        let p = BatesParams {
+            heston: HestonParams {
+                v0: c(v0),
+                kappa,
+                theta,
+                sigma_v: c(0.4),
+                rho: c(0.),
+            },
+            lambda: c(0.5),
+            mu_j: c(-0.1),
+            sigma_j: c(0.15),
+        };
+        try_price_heston_bates_vix_exact_chi2(&p, c(0.25), 30. / 365., c(0.15), c(1.))
+            .unwrap()
+            .vix_future
+    }
+    let c = Dual::<1>::from_value;
+    for v0 in [0., 0.04] {
+        for (k, theta, dk, dt) in [(0., 0.04, 1., 0.), (1.5, 0., 0., 1.)] {
+            let x = Dual::<1>::variable(0., 0);
+            let ad = price(v0, c(k) + x * dk, c(theta) + x * dt);
+            let f = |bump| price(v0, k + bump * dk, theta + bump * dt);
+            let h = 1e-5;
+            let fd = (-3. * f(0.) + 4. * f(h) - f(2. * h)) / (2. * h);
+            assert!(
+                (ad.d[0] - fd).abs() < 1e-7,
+                "{v0} {k} {theta}: {ad:?} vs {fd}"
+            );
+        }
+    }
+}
+
+#[test]
+fn vix_window_prices_and_moments_respect_small_jumps_and_deterministic_limits() {
+    let w = 30. / 365.;
+    let mut p = BatesParams {
+        heston: HestonParams {
+            v0: 0.,
+            kappa: 0.,
+            theta: 0.,
+            sigma_v: 0.,
+            rho: 0.,
+        },
+        lambda: 1e28,
+        mu_j: 1e-15,
+        sigma_j: 0.,
+    };
+    let (_, _, vix2) = try_heston_bates_cir_vix_exact_moments(&p, 1., w).unwrap();
+    assert!((vix2 - 0.01).abs() < 1e-16);
+    for value in [
+        try_price_heston_bates_vix_exact_chi2(&p, 1., w, 0.1, 1.).unwrap(),
+        heston_bates_vix_future_and_option_price(&p, 1., w, 0.1, 1.),
+    ] {
+        assert!((value.vix_future - 0.1).abs() < 1e-15);
+        assert!(value.call_price.abs() + value.put_price.abs() < 1e-15);
+    }
+    p.mu_j = 1000.;
+    assert!(try_heston_bates_cir_vix_exact_moments(&p, 1., w).is_err());
+    p.lambda = 0.;
+    p.heston.kappa = 1e-16;
+    p.heston.theta = 1.;
+    let (mean, _, vix2) = try_heston_bates_cir_vix_exact_moments(&p, 1., w).unwrap();
+    assert!((mean - 1e-16).abs() < 1e-30);
+    assert!((vix2 - (1. + 0.5 * w) * 1e-16).abs() < 1e-30);
+    p.heston.v0 = 0.04;
+    p.heston.theta = 0.04;
+    p.heston.kappa = 1.5;
+    p.heston.sigma_v = 0.7;
+    let legacy = heston_bates_vix_future_and_option_price(&p, 0., w, 0.2, 1.);
+    assert_eq!(legacy.vix_future, 0.2);
+    assert_eq!(legacy.put_price, 0.);
+}
+
+#[test]
+fn cboe_variance_strip_preserves_strike_scale_and_first_duplicate() {
+    for s in [1., 1e-15, 1e-170, 1e170] {
+        let v = ql_models::replicate_cboe_vix_index(
+            0.25,
+            0.03,
+            100. * s,
+            &[
+                (100. * s, 4. * s),
+                (90. * s, 0.75 * s),
+                (100. * s, 7. * s),
+                (110. * s, s),
+            ],
+        );
+        assert!((v - 21.53263047407082).abs() < 1e-12);
+    }
+}
+
+fn mixed_vix<T: Real>(
+    hurst: T,
+    nu1: T,
+    nu2: T,
+    t: T,
+    k: T,
+) -> ql_models::MixedRoughBergomiVixReport<T> {
+    ql_models::evaluate_mixed_rough_bergomi_vix(&ql_models::MixedRoughBergomiVixSpec {
+        xi0: T::from_f64(0.04),
+        hurst,
+        nu1,
+        nu2,
+        mixing_weight_lambda: T::from_f64(0.55),
+        expiry: t,
+        vix_window: 1. / 12.,
+        strike: k,
+        discount_factor: T::from_f64(0.992),
+    })
+}
+
+#[test]
+fn mixed_vix_reduces_to_black_or_intrinsic_for_a_constant_kernel_or_zero_variance() {
+    // At H=1/2 the kernel is constant across the VIX window and all
+    // expansion corrections vanish. Equal nu gives a lognormal VIX.
+    let f = 20. * (-0.25_f64 / 8.).exp();
+    for k in [10., 15., 20., 25., 30.] {
+        let v = mixed_vix(0.5, 1., 1., 0.25, k);
+        let c = ql_vol::black76_undiscounted(f, k, 0.5, 0.25, true);
+        assert!((v.vix_future - f).abs() < 2e-12);
+        assert!((v.vix_call_price - 0.992 * c).abs() < 2e-12);
+        assert!((v.vix_implied_vol - 0.5).abs() < 1e-10);
+        for r in [
+            mixed_vix(0.12, 0.9, 2.1, 0., k),
+            mixed_vix(0.12, 0., 0., 0.25, k),
+        ] {
+            assert_eq!(r.vix_future, 20.);
+            assert_eq!(r.vix_call_price, 0.992 * (20. - k).max(0.));
+            assert_eq!(r.vix_put_price, 0.992 * (k - 20.).max(0.));
+            assert_eq!(r.proxy_sigma1, 0.);
+            assert_eq!(r.proxy_sigma2, 0.);
+            assert_eq!(r.vix_implied_vol, 0.);
+            assert_eq!(r.vix_atm_skew_proxy, 0.);
+        }
+    }
+}
+
+#[test]
+fn mixed_vix_matches_strike_split_reference_and_boundary_greeks() {
+    // Theorem 3.1 integrated independently by adaptive quadrature, with
+    // 128-point Legendre integration in both kernel variables.
+    for (k, call, iv) in [
+        (15., 4.51425372834085, 0.69724497061590),
+        (20., 2.1594663790389834, 0.7369024948891886),
+        (25., 1.0285054159000773, 0.7673344231736319),
+    ] {
+        let v = mixed_vix(0.12, 0.9, 2.1, 0.25, k);
+        assert!((v.vix_future - 18.60409516529881).abs() < 1e-8);
+        assert!((v.vix_call_price - call).abs() < 1e-8);
+        assert!((v.vix_implied_vol - iv).abs() < 1e-8);
+        assert!((v.vix_call_price - v.vix_put_price - 0.992 * (v.vix_future - k)).abs() < 1e-13);
+    }
+    let c = Dual2::<2>::from_value;
+    let ad = mixed_vix(
+        c(0.12),
+        c(0.9),
+        Dual2::variable(2.1, 0),
+        c(0.25),
+        Dual2::variable(20., 1),
+    )
+    .vix_call_price;
+    let f = |x, y| mixed_vix(0.12, 0.9, x, 0.25, y).vix_call_price;
+    let h = 1e-4;
+    let fd0 = (f(2.1 + h, 20.) - f(2.1 - h, 20.)) / (2. * h);
+    let fd1 = (f(2.1, 20. + h) - f(2.1, 20. - h)) / (2. * h);
+    let mixed =
+        (f(2.1 + h, 20. + h) + f(2.1 - h, 20. - h) - f(2.1 + h, 20. - h) - f(2.1 - h, 20. + h))
+            / (4. * h * h);
+    assert!((ad.d1[0] - fd0).abs() < 1e-7);
+    assert!((ad.d1[1] - fd1).abs() < 1e-7);
+    assert!((ad.d2[0][1] - mixed).abs() < 2e-6);
+}
+
+#[test]
+fn quintic_ou_skew_uses_the_continuous_zero_decay_limit() {
+    let c = Dual::<1>::from_value;
+    let p = ql_models::QuinticOuParams {
+        xi0: c(0.042),
+        kappa: Dual::variable(0., 0),
+        nu: c(0.8),
+        rho: c(-0.7),
+        alpha0: c(1.),
+        alpha1: c(0.30),
+        alpha3: c(0.10),
+        alpha5: c(0.02),
+    };
+    let v = ql_models::evaluate_quintic_ou_spx_vix(&p, c(0.5), 1. / 12., c(20.), c(0.985));
+    let norm2 = 1.
+        + 0.3 * 0.3
+        + 6. * 0.3 * 0.1
+        + 15. * (0.1 * 0.1 + 2. * 0.3 * 0.02)
+        + 210. * 0.1 * 0.02
+        + 945. * 0.02 * 0.02;
+    let skew = -0.7 * 0.8 * 0.9 / f64::sqrt(norm2);
+    assert!((v.spx_atm_skew.val - skew).abs() < 1e-13);
+    assert!((v.spx_atm_skew.d[0] + 0.25 * skew).abs() < 1e-13);
+}
+
+#[test]
+fn quintic_ou_vix_has_deterministic_limits_and_repriceable_index_quotes() {
+    use ql_models::{QuinticOuParams, evaluate_quintic_ou_spx_vix};
+    let df = 0.985;
+    for (alpha1, expiry) in [(0., 0.25), (0.35, 0.), (0.35, 0.25)] {
+        let p = QuinticOuParams {
+            xi0: 0.04,
+            kappa: 1.2,
+            nu: 0.8,
+            rho: -0.5,
+            alpha0: 1.,
+            alpha1,
+            alpha3: 0.,
+            alpha5: 0.,
+        };
+        let quote = |k| evaluate_quintic_ou_spx_vix(&p, expiry, 1. / 12., k, df);
+        let f = quote(20.).vix_future;
+        for k in [1e-14, 14., f, 24., 200.] {
+            let r = quote(k);
+            if alpha1 * expiry == 0. {
+                assert!((f - 20.).abs() < 1e-13);
+                assert_eq!(r.vix_call_price, df * (f - k).max(0.));
+                assert_eq!(r.vix_put_price, df * (k - f).max(0.));
+                assert_eq!(r.vix_implied_vol, 0.);
+            }
+            assert!(r.vix_put_price >= 0. && r.vix_put_price <= df * k, "{r:?}");
+            assert!(
+                r.vix_call_price >= 0. && r.vix_call_price <= df * f,
+                "{r:?}"
+            );
+            assert!((r.vix_call_price - r.vix_put_price - df * (f - k)).abs() < 1e-13);
+            let call = k >= f;
+            let otm = if call {
+                r.vix_call_price
+            } else {
+                r.vix_put_price
+            };
+            let black = df * ql_vol::black76_undiscounted(f, k, r.vix_implied_vol, expiry, call);
+            assert!(
+                (black - otm).abs() < 1e-11 * otm.max(1e-150),
+                "{r:?} vs {black}"
+            );
+        }
+    }
+}
+
+#[test]
+fn quintic_ou_standardization_preserves_units_and_removes_spurious_skew() {
+    use ql_ad::{Dual, Real};
+    use ql_models::{QuinticOuParams, evaluate_quintic_ou_spx_vix};
+    type D = Dual<2>;
+    let quote = |nu, scale: D| {
+        let c = D::from_value;
+        let p = QuinticOuParams {
+            xi0: c(0.04),
+            kappa: c(0.7),
+            nu,
+            rho: c(-0.5),
+            alpha0: scale,
+            alpha1: scale * 0.3,
+            alpha3: scale * 0.01,
+            alpha5: scale * 0.002,
+        };
+        evaluate_quintic_ou_spx_vix(&p, c(0.75), 1. / 12., c(20.), c(0.98))
+    };
+    let base = quote(D::one(), D::one());
+    for (nu, scale) in [(1e-8, 1.), (1., 1e-8), (1e-8, 1e-8), (2., 1e100)] {
+        let got = quote(D::variable(nu, 0), D::variable(scale, 1));
+        for (x, y) in [
+            (got.vix_future, base.vix_future),
+            (got.vix_implied_vol, base.vix_implied_vol),
+            (got.vix_call_price, base.vix_call_price),
+        ] {
+            assert!((x.val - y.val).abs() < 1e-12, "{x:?} vs {y:?}");
+            assert!(x.d[0].abs() * nu < 1e-12 && x.d[1].abs() * scale < 1e-12);
+        }
+        assert!((got.spx_atm_skew.val / nu - base.spx_atm_skew.val).abs() < 1e-12);
+    }
+    let flat = quote(D::zero(), D::one());
+    assert_eq!(flat.spx_atm_skew.val, 0.);
+    assert_eq!(flat.vix_implied_vol.val, 0.);
+}
+
+#[test]
+fn mixed_vix_single_lognormal_prices_its_wings_beyond_quadrature_cutoff() {
+    use ql_models::{MixedRoughBergomiVixSpec, evaluate_mixed_rough_bergomi_vix};
+    for (h, window, lam, n2) in [(0.5, 1. / 12., 0.4, 1.), (0.25, 0., 1., 3.)] {
+        let t = 0.25_f64;
+        let s = t.powf(h);
+        let f = 20. * (-s * s / 8.).exp();
+        let sigma = s * 0.5 / t.sqrt();
+        for k in [0.01, 10000.] {
+            let r = evaluate_mixed_rough_bergomi_vix(&MixedRoughBergomiVixSpec {
+                xi0: 0.04,
+                hurst: h,
+                mixing_weight_lambda: lam,
+                nu1: 1.,
+                nu2: n2,
+                expiry: t,
+                vix_window: window,
+                strike: k,
+                discount_factor: 1.,
+            });
+            let expected = ql_vol::black76_undiscounted(f, k, sigma, t, k >= f);
+            let got = if k >= f {
+                r.vix_call_price
+            } else {
+                r.vix_put_price
+            };
+            assert!(
+                expected > 0. && (got / expected - 1.).abs() < 1e-11,
+                "{r:?} vs {expected}"
+            );
+            assert!((r.vix_implied_vol - sigma).abs() < 1e-13);
+        }
+    }
+}
+
+#[test]
+fn quintic_vix_smoothed_puts_are_convex_at_the_origin() {
+    use ql_models::{QuinticOuParams, evaluate_quintic_ou_spx_vix};
+    let p = QuinticOuParams {
+        xi0: 0.04,
+        kappa: 1.2,
+        nu: 0.8,
+        rho: -0.5,
+        alpha0: 1.,
+        alpha1: 0.35,
+        alpha3: 0.,
+        alpha5: 0.,
+    };
+    let put = |k| evaluate_quintic_ou_spx_vix(&p, 0.25, 1. / 12., k, 1.).vix_put_price;
+    let [l, m, r] = [5e-5, 1e-4, 1.5e-4].map(put);
+    assert_eq!(put(0.), 0.);
+    assert!(l > 0. && m > l && r > m);
+    assert!(l + r >= 2. * m * (1. - 1e-14), "{l} {m} {r}");
+}
+
+#[test]
+fn cir_vix_zero_expiry_risk_matches_two_generator_applications() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let (v, k, s, w) = (0.04_f64, 2_f64, 0.35_f64, 30_f64 / 365.);
+    let p = BatesParams {
+        heston: HestonParams {
+            v0: c(v),
+            kappa: c(k),
+            theta: c(v),
+            sigma_v: c(s),
+            rho: c(0.),
+        },
+        lambda: c(0.),
+        mu_j: c(0.),
+        sigma_j: c(0.),
+    };
+    let r =
+        try_price_heston_bates_vix_exact_chi2(&p, D::variable(0., 0), w, c(0.1), c(1.)).unwrap();
+    // At v=theta, apply L = k(theta-v) d/dv + sigma² v/2 d²/dv²
+    // twice to sqrt(a v + (1-a) theta).
+    let a = -(-k * w).exp_m1() / (k * w);
+    let first = -a * a * s * s / (8. * v.sqrt());
+    let second = s
+        * s
+        * v
+        * 0.5
+        * (k * a * a / (2. * v.powf(1.5))
+            + s * s * (3. * a.powi(3) / 8. - 15. * a.powi(4) / 32.) / v.powf(2.5));
+    assert!((r.vix_future.d1[0] - first).abs() < 1e-14);
+    assert!((r.vix_future.d2[0][0] - second).abs() < 1e-13);
+    assert_eq!(r.call_price.d1, r.vix_future.d1);
+    assert_eq!(r.put_price.d1, [0.]);
+}

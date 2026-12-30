@@ -102,6 +102,241 @@ fn build_clean_swap(
 }
 
 #[test]
+fn kahale_skipped_knots_and_fitted_pieces_stay_aligned() {
+    let origin = ymd(2023, 1, 1);
+    let curve = FlatForwardCurve::new(origin, 0.03);
+    let settings = MfModelSettings::default()
+        .with_y_grid_points(5)
+        .with_gauss_hermite_points(8)
+        .with_smile_pretreatment(MfSmilePretreatment::Kahale {
+            interpolate_interior: true,
+            exponential_extrapolation: false,
+            delete_arbitrage_points: false,
+            moneyness_checkpoints: vec![0.75, 1., 1.01, 1.1],
+        });
+    let model = DatedMarkovFunctional::from_caplet_smiles(
+        &curve,
+        DayCounter::Act365Fixed,
+        0.02,
+        vec![],
+        vec![0.01],
+        &[(
+            origin.add_days(365),
+            MfSmileSource::flat_shifted_black(0.02, 0.01),
+        )],
+        &clean_ibor_6m(),
+        settings,
+    )
+    .unwrap();
+    assert!(model.martingale_residual(0).unwrap().abs() < 1e-12);
+    assert!(
+        model.discrete_numeraire_surface()[1]
+            .windows(2)
+            .all(|p| p[0] >= p[1])
+    );
+}
+
+#[test]
+fn narrow_normal_smile_inversion_differentiates_the_actual_call_spread() {
+    let origin = ymd(2023, 1, 1);
+    let expiry = origin.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let yf = dc.year_fraction(expiry, expiry.add_months(6, false), None, None);
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let curve = FlatForwardCurve::new(origin, c(0.03));
+    let settings = MfModelSettings::default()
+        .with_y_grid_points(4)
+        .with_y_std_devs(4.)
+        .with_gauss_hermite_points(12)
+        .with_adjust_yts(false)
+        .with_digital_gap(1e-7)
+        .with_market_rate_accuracy(1e-15)
+        .with_smile_pretreatment(MfSmilePretreatment::None);
+    let sigma = J::variable(Dual2::variable(1e-7, 0));
+    let model = DatedMarkovFunctional::from_caplet_smiles(
+        &curve,
+        dc,
+        c(0.02),
+        vec![],
+        vec![c(0.01)],
+        &[(expiry, MfSmileSource::flat_normal(sigma))],
+        &clean_ibor_6m(),
+        settings,
+    )
+    .unwrap();
+
+    // At y = 1 solve [C(K-g/2) - C(K+g/2)] / g = Phi(-1).
+    // Implicit derivatives from Gaussian CDFs and densities at the two
+    // strikes, holding the absolute gap fixed, evaluated at 85 digits.
+    let num = model.discrete_numeraire_surface()[1][5];
+    let rate = (c((0.03 * yf).exp()) / num - 1.) / yf;
+    let atm = model.slice_diagnostics().unwrap()[0].atm_rate;
+    near(
+        (rate.val() - atm.val()) / sigma.val(),
+        1.04147637349329,
+        2e-8,
+    );
+    near(rate.v.d1[0], 0.9589358156086232, 2e-10);
+    near(rate.v.d2[0][0] * sigma.val(), 0.08077238319931867, 2e-10);
+    near(
+        rate.dv.d2[0][0] * sigma.val().powi(2),
+        -0.23633768508369023,
+        2e-10,
+    );
+}
+
+#[test]
+fn normal_sabr_clamps_the_quote_but_prices_the_actual_digital_strikes() {
+    let origin = ymd(2023, 1, 1);
+    let expiry = origin.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let yf = dc.year_fraction(expiry, expiry.add_months(6, false), None, None);
+    let ibor = clean_ibor_6m();
+    let vanilla = DatedMarkovFunctional::from_caplet_smiles(
+        &FlatForwardCurve::new(origin, 0.03),
+        dc.clone(),
+        0.02,
+        vec![],
+        vec![0.01],
+        &[(
+            expiry,
+            MfSmileSource::Sabr {
+                alpha: 0.02,
+                beta: 0.5,
+                nu: 0.4,
+                rho: -0.25,
+                shift: 0.,
+                normal: true,
+            },
+        )],
+        &ibor,
+        MfModelSettings::default().with_y_grid_points(8),
+    )
+    .unwrap();
+    assert!(vanilla.martingale_residual(0).unwrap().abs() < 1e-12);
+
+    // At y = -1 both sides of the put spread are below -shift.
+    // Hagan's normal quote at shifted K=1e-5 has a closed form for beta=1, nu=0.
+    let f = 2e-6_f64;
+    let k = 1e-5_f64;
+    let alpha = Dual2::<1>::variable(0.5, 0);
+    let c = Dual2::<1>::from_value;
+    let d = (f / k).ln().powi(2);
+    let fixed_vol =
+        alpha * (f * k).sqrt() * (1. + d / 24. + d * d / 1920.) * (c(1.) - alpha * alpha / 24.);
+    for shift in [0., 0.01] {
+        let r = ((f - shift) * yf).ln_1p() / yf;
+        let curve = FlatForwardCurve::new(origin, c(r));
+        let state_rate = |source| {
+            let model = DatedMarkovFunctional::from_caplet_smiles(
+                &curve,
+                dc.clone(),
+                c(0.02),
+                vec![],
+                vec![c(0.01)],
+                &[(expiry, source)],
+                &ibor,
+                MfModelSettings::default()
+                    .with_smile_pretreatment(MfSmilePretreatment::None)
+                    .with_y_grid_points(4)
+                    .with_y_std_devs(4.)
+                    .with_rate_bounds(-0.02, 0.05)
+                    .with_adjust_yts(false)
+                    .with_digital_gap(1e-7)
+                    .with_market_rate_accuracy(1e-15),
+            )
+            .unwrap();
+            (c((r * yf).exp()) / model.discrete_numeraire_surface()[1][3] - 1.) / yf
+        };
+        let observed = state_rate(MfSmileSource::Sabr {
+            alpha,
+            beta: 1.,
+            rho: c(0.),
+            nu: c(0.),
+            shift,
+            normal: true,
+        });
+        let expected = state_rate(MfSmileSource::flat_normal(fixed_vol));
+        assert!(expected.val + 5e-8 < -shift);
+        near(observed.val, expected.val, 3e-15);
+        near(observed.d1[0], expected.d1[0], 2e-14);
+        near(observed.d2[0][0], expected.d2[0][0], 2e-13);
+    }
+}
+
+#[test]
+fn narrow_market_rate_bounds_do_not_reverse_the_digital_bracket() {
+    let origin = ymd(2023, 1, 1);
+    let expiry = origin.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let yf = dc.year_fraction(expiry, expiry.add_months(6, false), None, None);
+    let curve = FlatForwardCurve::new(origin, (0.03 * yf).ln_1p() / yf);
+    let model = DatedMarkovFunctional::from_caplet_smiles(
+        &curve,
+        dc,
+        0.02,
+        vec![],
+        vec![0.01],
+        &[(expiry, MfSmileSource::flat_normal(0.01))],
+        &clean_ibor_6m(),
+        MfModelSettings::default()
+            .with_smile_pretreatment(MfSmilePretreatment::None)
+            .with_rate_bounds(0.0299996, 0.0300004)
+            .with_y_grid_points(8),
+    )
+    .unwrap();
+    assert!(model.martingale_residual(0).unwrap().abs() < 1e-12);
+}
+
+#[test]
+fn tiny_flat_rates_keep_their_sign_in_the_calibration_forwards() {
+    let origin = ymd(2023, 1, 1);
+    let expiry = origin.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let ibor = clean_ibor_6m();
+    let swap = clean_swap_index_1y(ibor.clone());
+    for r in [-1e-18, 1e-18] {
+        let c = FlatForwardCurve::new(origin, Dual::<1>::variable(r, 0));
+        let settings = MfModelSettings::default()
+            .with_smile_pretreatment(MfSmilePretreatment::None)
+            .with_rate_bounds(-0.2, 0.2)
+            .with_y_grid_points(8);
+        let v = Dual::<1>::from_value;
+        let source = MfSmileSource::flat_normal(v(0.01));
+        let cap = DatedMarkovFunctional::from_caplet_smiles(
+            &c,
+            dc.clone(),
+            v(0.02),
+            vec![],
+            vec![v(0.01)],
+            &[(expiry, source.clone())],
+            &ibor,
+            settings.clone(),
+        )
+        .unwrap();
+        let swpt = DatedMarkovFunctional::from_swaption_smiles(
+            &c,
+            dc.clone(),
+            v(0.02),
+            vec![],
+            vec![v(0.01)],
+            &[(expiry, Period::Years(1), source)],
+            &swap,
+            settings,
+        )
+        .unwrap();
+        for model in [cap, swpt] {
+            let diag = &model.slice_diagnostics().unwrap()[0];
+            for g in [diag.atm_rate, diag.market_zero_rate] {
+                near(g.val / r, 1., 1e-14);
+                near(g.d[0], 1., 1e-14);
+            }
+        }
+    }
+}
+
+#[test]
 fn mf_state_process_matches_cpp_quantlib_156c70ecb_oracle() {
     let proc = MfStateProcess::new(0.03_f64, vec![1.0, 3.0], vec![0.008, 0.012, 0.015]).unwrap();
     near(proc.expectation(0.5, 0.01, 4.0), 0.01, 1e-16);
@@ -111,6 +346,41 @@ fn mf_state_process_matches_cpp_quantlib_156c70ecb_oracle() {
     let proc0 = MfStateProcess::new(0.0_f64, vec![1.0, 3.0], vec![0.008, 0.012, 0.015]).unwrap();
     near(proc0.std_deviation(0.5, 4.0), 0.02564176280991617, 1e-16);
     near(proc0.variance(0.5, 4.0), 0.0006575000000000001, 1e-17);
+}
+
+#[test]
+fn markov_functional_boundary_slopes_interpolate_the_four_end_knots() {
+    let ref_date = ymd(2024, 6, 14);
+    let expiry = ymd(2025, 6, 14);
+    let curve = FlatForwardCurve::new(ref_date, 0.03);
+    let model = DatedMarkovFunctional::from_swaption_smiles(
+        &curve,
+        DayCounter::Act365Fixed,
+        0.02,
+        vec![],
+        vec![0.01],
+        &[(expiry, Period::Years(3), MfSmileSource::flat_black(0.20))],
+        &clean_swap_index_1y(clean_ibor_6m()),
+        MfModelSettings {
+            monotonic_spline: false,
+            ..MfModelSettings::default()
+                .with_y_grid_points(8)
+                .with_y_std_devs(4.)
+                .with_smile_pretreatment(MfSmilePretreatment::None)
+        },
+    )
+    .unwrap();
+    let t = model.time_from_reference(expiry).unwrap();
+    let z = model.y_grid_standard();
+    for (x, h) in [(z[0], z[1] - z[0]), (-z[0], z[0] - z[1])] {
+        // The same endpoint derivative from four samples of the first
+        // cubic piece and from the four knots used by the boundary rule.
+        let slope = |step: f64| {
+            let [a, b, c, d] = [0., 1., 2., 3.].map(|i| model.numeraire(t, x + i * step));
+            (18. * (b - a) - 9. * (c - a) + 2. * (d - a)) / (6. * step)
+        };
+        near(slope(h * 0.25), slope(h), 2e-13);
+    }
 }
 
 #[test]
@@ -177,7 +447,7 @@ fn markov_functional_rejects_nonfinite_strike_lanes_and_payoffs() {
 }
 
 #[test]
-fn markov_functional_spot_overnight_rate_honors_past_resets_and_lockout() {
+fn gaussian_spot_overnight_rates_honor_past_resets_and_lockout() {
     type D = Dual<1>;
     let today = ymd(2024, 7, 8);
     let dc = DayCounter::Act365Fixed;
@@ -196,6 +466,14 @@ fn markov_functional_spot_overnight_rate_honors_past_resets_and_lockout() {
         MfModelSettings::default()
             .with_y_grid_points(8)
             .with_smile_pretreatment(MfSmilePretreatment::None),
+    )
+    .unwrap();
+    let gsr = ql_rates::DatedGsrModel::constant(
+        today,
+        dc.clone(),
+        D::from_value(0.02),
+        D::from_value(0.01),
+        10.,
     )
     .unwrap();
     let index = Arc::new(RateIndex::sofr());
@@ -233,12 +511,41 @@ fn markov_functional_spot_overnight_rate_honors_past_resets_and_lockout() {
             .value(&market, 1.0, D::one(), D::zero())
             .unwrap()
             .effective_index_rate;
-        let rate = mf
-            .overnight_compounded_rate(&coupon, &market, today, D::zero())
-            .unwrap();
-        assert_eq!(rate.val, expected.val);
-        assert_eq!(rate.d, expected.d);
-        assert!(rate.d[0] > 0.0);
+        for rate in [
+            mf.overnight_compounded_rate(&coupon, &market, today, D::zero())
+                .unwrap(),
+            gsr.overnight_compounded_rate(&coupon, &market, today, D::zero())
+                .unwrap(),
+        ] {
+            assert_eq!(rate.val, expected.val);
+            assert_eq!(rate.d, expected.d);
+            assert!(rate.d[0] > 0.0);
+        }
+        if lockout_days == 2 {
+            // As of July 9 only the July 9 deposit is reprojected. Its rate applies
+            // on July 9, 10 and 11. Earlier resets keep their spot growth.
+            let obs = ymd(2024, 7, 9);
+            let maturity = ymd(2024, 7, 10);
+            let z = D::from_value(0.7);
+            let growth = curve.discount_factor(1. / 365.) / curve.discount_factor(2. / 365.);
+            let tau = coupon.compounding_fraction().unwrap();
+            let check = |rate: D, bond: D| {
+                let target = ((D::one() + expected * tau) / (growth * bond).powf(3.) - 1.) / tau;
+                near(rate.val, target.val, 1e-12);
+                near(rate.d[0], target.d[0], 1e-11);
+            };
+            check(
+                mf.overnight_compounded_rate(&coupon, &market, obs, z)
+                    .unwrap(),
+                mf.zerobond_at_dates(&curve, &dc, obs, maturity, z).unwrap(),
+            );
+            check(
+                gsr.overnight_compounded_rate(&coupon, &market, obs, z)
+                    .unwrap(),
+                gsr.zerobond_at_dates(&curve, &dc, obs, maturity, z)
+                    .unwrap(),
+            );
+        }
     }
 }
 
@@ -2445,5 +2752,265 @@ fn markov_functional_par_yield_swap_rate_day_counters_and_mid_swap_rejection() {
                 "expected InvalidInstrument for mid-swap exercise {ex} ({cm:?}), got {err:?}"
             );
         }
+    }
+}
+
+fn stub_model() -> DatedMarkovFunctional {
+    let at = ymd(2025, 1, 1);
+    let curve = FlatForwardCurve::new(at, 0.07);
+    DatedMarkovFunctional::from_caplet_smiles(
+        &curve,
+        DayCounter::Act365Fixed,
+        0.02,
+        vec![at.add_days(365)],
+        vec![0.01, 0.01],
+        &[
+            (at.add_days(365), MfSmileSource::flat_normal(0.015)),
+            (at.add_days(730), MfSmileSource::flat_normal(0.015)),
+        ],
+        &clean_ibor_6m(),
+        MfModelSettings::default()
+            .with_y_grid_points(16)
+            .with_y_std_devs(7.)
+            .with_gauss_hermite_points(16)
+            .with_smile_pretreatment(MfSmilePretreatment::None),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_short_at_par_stub_uses_the_resolved_deposit_for_both_settlements() {
+    let m = stub_model();
+    let at = m.reference_date();
+    let s = at.add_days(365);
+    let e = s.add_months(3, false);
+    let dc = DayCounter::Act365Fixed;
+    let f = FlatForwardCurve::new(at, 0.07);
+    let price = |tenor, settlement| {
+        let index = Arc::new(
+            RateIndex::ibor(
+                "stub",
+                tenor,
+                Arc::new(BitsetCalendar::null_calendar()),
+                0,
+                BusinessDayConvention::Unadjusted,
+                false,
+                dc.clone(),
+            )
+            .unwrap(),
+        );
+        let swap = build_clean_swap(s, e, 1., index.clone(), SwapType::Payer);
+        assert_eq!(swap.floating_leg()[0].fixing_end_date(), e);
+        let history = IndexFixings::empty(&index);
+        let market = IndexMarket {
+            as_of: at,
+            history: &history,
+            forward: &f,
+            policy: Default::default(),
+            curve_clock: &dc,
+        };
+        m.price_european_swaption(&swap, s, 0.07, 0., settlement, &market, &f, &dc, 16, 7.)
+            .unwrap()
+    };
+    for settle in [
+        DatedSwaptionSettlement::Physical,
+        DatedSwaptionSettlement::ParYield(CashAnnuityModel::DiscountCurve),
+        DatedSwaptionSettlement::ParYield(CashAnnuityModel::SwapRate),
+    ] {
+        near(
+            price(Period::Months(6), settle),
+            price(Period::Months(3), settle),
+            1e-14,
+        );
+    }
+    let gross = 1. + 0.07 * dc.year_fraction(s, e, None, None);
+    let put = m
+        .zerobond_option(s, s, e, 1. / gross, false, Some((&f, &dc)))
+        .unwrap();
+    near(
+        price(Period::Months(6), DatedSwaptionSettlement::Physical),
+        gross * put,
+        5e-14,
+    );
+}
+
+#[test]
+fn tiny_market_carry_is_preserved_in_forecasts_and_an_already_reset_caplet() {
+    let m = stub_model();
+    let at = m.reference_date();
+    let dc = DayCounter::Act365Fixed;
+    let ibor = clean_ibor_6m();
+    let history = IndexFixings::empty(&ibor);
+    let index = clean_swap_index_1y(ibor.clone());
+    for r in [-1e-18, 1e-18] {
+        let f = FlatForwardCurve::new(at, r);
+        let market = IndexMarket {
+            as_of: at,
+            history: &history,
+            forward: &f,
+            policy: Default::default(),
+            curve_clock: &dc,
+        };
+        let reset = at.add_days(365);
+        near(
+            m.ibor_forward_rate(&ibor, &market, reset, at, 0.).unwrap() / r,
+            1.,
+            2e-14,
+        );
+        let pv = m
+            .price_caplet(at, &ibor, 0., r > 0., &market, &f, &dc, 8, 7.)
+            .unwrap();
+        near(
+            pv / r.abs(),
+            dc.year_fraction(at, at.add_months(6, false), None, None),
+            2e-14,
+        );
+        let swap_market = ql_rates::DatedSwapIndexMarket {
+            index: &index,
+            ibor: IndexMarket {
+                as_of: at,
+                history: &history,
+                forward: &f,
+                policy: Default::default(),
+                curve_clock: &dc,
+            },
+            discount: &f,
+            discount_clock: &dc,
+            today: ql_curves::TodayFixing::Forecast,
+        };
+        near(
+            m.cms_swap_rate(&swap_market, reset, Period::Years(1), at, 0.)
+                .unwrap()
+                / r,
+            1.,
+            2e-14,
+        );
+    }
+}
+
+#[test]
+fn mf_standardized_transitions_are_invariant_to_common_volatility_scale() {
+    let state = |s| MfStateProcess::new(0.02, vec![1.], vec![s, 2. * s]).unwrap();
+    let base = state(1.);
+    for s in [1e-200, 1e200] {
+        let m = state(s);
+        near(
+            m.std_deviation(0., 2.) / s,
+            base.std_deviation(0., 2.),
+            2e-14,
+        );
+        for (u, v) in m
+            .y_grid(8., 8, 2., 0.75, -1.25)
+            .iter()
+            .zip(base.y_grid(8., 8, 2., 0.75, -1.25))
+        {
+            near(*u, v, 2e-14);
+        }
+    }
+}
+
+#[test]
+fn secondary_calibration_respects_the_fixed_initial_volatility_scale() {
+    let m = stub_model();
+    let at = m.reference_date();
+    let dc = DayCounter::Act365Fixed;
+    let ibor = clean_ibor_6m();
+    let history = IndexFixings::empty(&ibor);
+    let f = FlatForwardCurve::new(at, 0.07);
+    let market = IndexMarket {
+        as_of: at,
+        history: &history,
+        forward: &f,
+        policy: Default::default(),
+        curve_clock: &dc,
+    };
+    let fix = at.add_days(550);
+    let end = ibor.maturity_date(fix).unwrap();
+    let t = dc.year_fraction(at, fix, None, None);
+    let ann = dc.year_fraction(fix, end, None, None)
+        * f.discount_factor(dc.year_fraction(at, end, None, None));
+    let k = m.ibor_forward_rate(&ibor, &market, fix, at, 0.).unwrap();
+    let target = m
+        .with_volatilities(vec![0.01, 0.017])
+        .unwrap()
+        .price_caplet(fix, &ibor, k, true, &market, &f, &dc, 16, 7.)
+        .unwrap();
+    let quote = ql_vol::implied_normal_vol(k, k, t, target / ann, true).unwrap();
+    let mut fitted = None;
+    // One unlagged floating coupon is a caplet on the same deposit.
+    for (n, scale) in [
+        (1., 0.01),
+        (1., 1e-12),
+        (1., 1e4),
+        (1e-14, 0.01),
+        (1e160, 0.01),
+    ] {
+        let basket = [if n == 1. {
+            MfCalibrationInstrument::Caplet {
+                fixing_date: fix,
+                index: (*ibor).clone(),
+                strike: Some(k),
+                quote_model: OptionletModel::Normal,
+                volatility: quote,
+            }
+        } else {
+            MfCalibrationInstrument::Swaption {
+                expiry: fix,
+                swap: build_clean_swap(fix, end, n, ibor.clone(), SwapType::Payer),
+                strike: Some(k),
+                quote_model: OptionletModel::Normal,
+                volatility: quote,
+            }
+        }];
+        let initial = m.with_volatilities(vec![scale, scale]).unwrap();
+        let fit = initial
+            .calibrate_step_volatilities(
+                &basket,
+                &market,
+                &f,
+                &dc,
+                &dc,
+                None,
+                16,
+                7.,
+                100,
+                n * 1e-10,
+            )
+            .unwrap();
+        near(fit.rows[0].market_value / n, target, 1e-14);
+        near(fit.rows[0].model_value / n, target, 1e-10);
+        near(fit.rmse / n, fit.rows[0].residual.abs() / n, 1e-14);
+        let ratio = fit.calibrated_volatilities[1] / scale;
+        near(ratio, *fitted.get_or_insert(ratio), 1e-5);
+    }
+}
+
+#[test]
+fn mf_variance_retains_positive_intervals_shorter_than_a_clock_ulp() {
+    let model = MfStateProcess::new(0., vec![1.], vec![2., 3.]).unwrap();
+    let dt = 2_f64.powi(-60);
+    near(model.variance(0., dt) / dt, 4., 1e-14);
+    near(model.variance(2., dt) / dt, 9., 1e-14);
+}
+
+#[test]
+fn unchanged_markov_volatilities_do_not_move_off_grid_coupon_discounts() {
+    let model = stub_model();
+    let repeated = model
+        .with_volatilities(model.volatilities().to_vec())
+        .unwrap();
+    let changed = model.with_volatilities(vec![0.01, 0.017]).unwrap();
+    let restored = changed
+        .with_volatilities(model.volatilities().to_vec())
+        .unwrap();
+    for rebuilt in [repeated, restored] {
+        let deviation = model
+            .discrete_numeraire_surface()
+            .iter()
+            .flatten()
+            .zip(rebuilt.discrete_numeraire_surface().iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0., f64::max);
+        near(deviation, 0., 1e-14);
     }
 }

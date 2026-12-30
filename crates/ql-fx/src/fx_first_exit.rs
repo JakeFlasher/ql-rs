@@ -87,12 +87,12 @@ impl<T: Real> FxFirstExit<T> {
             if let Some(wall) = self.previous_hit {
                 return Ok(known(Some(wall), T::zero()));
             }
-            for (wall, crossed, gap) in [
-                (FxExitSide::Lower, s.val() <= l.val(), s - l),
-                (FxExitSide::Upper, s.val() >= h.val(), h - s),
+            for (wall, crossed, level) in [
+                (FxExitSide::Lower, s.val() <= l.val(), l),
+                (FxExitSide::Upper, s.val() >= h.val(), h),
             ] {
                 if crossed {
-                    if gap.val() == 0. && gap.has_nonzero_derivative_lanes() {
+                    if s.val() == level.val() && !s.same_value_and_risk(&level) {
                         return Err(E::Numerical);
                     }
                     return Ok(known(Some(wall), T::one()));
@@ -108,19 +108,23 @@ impl<T: Real> FxFirstExit<T> {
                 if self.volatility.has_nonzero_derivative_lanes() {
                     return Err(E::Numerical);
                 }
-                let (wall, dist, v) = if carry.val() < 0. {
-                    (FxExitSide::Lower, a, -carry)
+                let f = crate::fx_forward_rate(s.val(), dd.val(), df.val());
+                let (wall, level, dist, v) = if f <= l.val() {
+                    (FxExitSide::Lower, l, a, -carry)
+                } else if f >= h.val() {
+                    (FxExitSide::Upper, h, b, carry)
                 } else {
-                    (FxExitSide::Upper, b, carry)
+                    return Ok(known(None, T::zero()));
                 };
-                if v.val() == dist.val() && (dist - v).has_nonzero_derivative_lanes() {
-                    return Err(E::Numerical);
+                // Match the deterministic double-barrier convention even when
+                // the two independently rounded log distances differ by an ulp.
+                if f == level.val() {
+                    if (crate::fx_forward_rate(s, dd, df) - level).has_nonzero_derivative_lanes() {
+                        return Err(E::Numerical);
+                    }
+                    return Ok(known(Some(wall), dd));
                 }
-                return Ok(if v.val() >= dist.val() {
-                    known(Some(wall), finite((dd.ln() * (dist / v)).exp())?)
-                } else {
-                    known(None, T::zero())
-                });
+                return Ok(known(Some(wall), finite((dd.ln() * (dist / v)).exp())?));
             }
             let sd = finite(self.volatility * self.time.sqrt())?;
             if sd.val() <= 0. {
@@ -205,8 +209,7 @@ pub(super) fn flux<T: Real>(a: T, b: Option<T>, mu: T, ld: T, end: T) -> Result<
             }
         }
         return panels(&cuts, |q| {
-            let v = q / scale;
-            let rr = finite(scale * (T::one() + v * v).sqrt())?;
+            let rr = finite(ql_math::scaled_math::hypot(scale, q))?;
             let u = finite((a / (rr + q)) * 2.)?;
             let g = image(u)?;
             let weight = ((T::one() + q / rr) * g).ln() - 0.5 * (2. * PI).ln() - q * q * 0.5;

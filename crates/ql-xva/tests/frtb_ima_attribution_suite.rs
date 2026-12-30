@@ -16,7 +16,8 @@ use ql_xva::{
     compute_empirical_es_acerbi_tasche, compute_imcc_90_blocks, compute_nmrf_ses,
     compute_spearman_rank_correlation, compute_two_sample_ks_statistic,
     enclose_es_selective_interval, evaluate_frtb_ima_acr_from_dag_book, evaluate_rfet_eligibility,
-    filter_realizable_clarke_es_vertices, solve_lp_two_phase_bland, try_compute_basel_frtb_ima,
+    evaluate_rfet_eligibility_as_of, filter_realizable_clarke_es_vertices,
+    solve_lp_two_phase_bland, try_compute_basel_frtb_ima, try_compute_basel_frtb_ima_with_joint_sa,
     try_compute_nmrf_ses,
 };
 
@@ -60,7 +61,7 @@ fn make_250d_desk(desk_id: &str, sa_cap: f64, mode: &str) -> ImaDeskBacktestPlat
     ImaDeskBacktestPlatInput {
         desk_id: desk_id.to_owned(),
         standalone_sa_capital: sa_cap,
-        apl_250d: None,
+        apl_250d: Some(hpl.clone()),
         hpl_250d: hpl,
         rtpl_250d: rtpl,
         var_99_250d: var_99,
@@ -208,6 +209,464 @@ fn build_dag_book(
 }
 
 #[test]
+fn empirical_shortfall_preserves_positive_tail_mass_and_finite_extreme_losses() {
+    let losses: Vec<_> = (0..20).map(|i| i as f64).collect();
+    let alpha = 1.0_f64.next_down();
+    let es = compute_empirical_es_acerbi_tasche(&losses, alpha).unwrap();
+    assert_eq!(es.es, 19.);
+    assert!(es.tail_fractional_weight > 0.0);
+    for level in [1e308, -1e308, f64::MAX, -f64::MAX, f64::from_bits(1)] {
+        let losses = [level; 200];
+        assert_eq!(compute_empirical_es_975(&losses).unwrap(), level);
+        let enclosure =
+            enclose_es_selective_interval(&[(level, level); 200], DEFAULT_IMA_CONFIDENCE).unwrap();
+        assert!(enclosure.es_lo.is_finite() && enclosure.es_hi.is_finite());
+        assert!(enclosure.es_lo <= level && level <= enclosure.es_hi);
+        assert_eq!(
+            enclosure
+                .reprice_exact_es_selectively(|s| losses[s])
+                .unwrap(),
+            level
+        );
+        assert!(matches!(
+            enclosure.reprice_exact_es_selectively(|_| f64::NAN),
+            Err(BaselFrtbImaError::NonFiniteInput(_))
+        ));
+    }
+}
+
+#[test]
+fn signed_tail_and_zero_confidence_are_consistent_between_es_paths() {
+    let mut x = vec![-1e26; 20];
+    x[0] = 1e26;
+    x[1] = 1.;
+    let es = compute_empirical_es_acerbi_tasche(&x, 0.85).unwrap();
+    assert_eq!(es.es, 1. / 3.);
+    let intervals: Vec<_> = x.iter().map(|&v| (v, v)).collect();
+    let box_es = enclose_es_selective_interval(&intervals, 0.85).unwrap();
+    assert_eq!(
+        box_es.reprice_exact_es_selectively(|i| x[i]).unwrap(),
+        es.es
+    );
+    assert!(box_es.es_lo <= es.es && es.es <= box_es.es_hi);
+    let mut ties = [-1.; 40];
+    ties[0] = -0.;
+    ties[1] = 0.;
+    let es = compute_empirical_es_acerbi_tasche(&ties, 0.975).unwrap();
+    assert_eq!(&es.sorted_scenario_indices[..2], &[0, 1]);
+    for alpha in [0., 1., -0., f64::NAN] {
+        assert!(compute_empirical_es_acerbi_tasche(&x, alpha).is_err());
+        assert!(enclose_es_selective_interval(&intervals, alpha).is_err());
+    }
+}
+
+#[test]
+fn nmrf_hessian_vanishes_for_parallel_stresses_and_keeps_transverse_curvature() {
+    use ql_ad::{Dual2, TapeScope, TapeVar};
+    let n = 2_f64.powi(-640);
+    let scale = Dual2::<2>::variable(n, 0);
+    let shift = Dual2::variable(0., 1);
+    let buckets = [
+        NmrfStressBucket::IdiosyncraticCsr(scale * 3. + shift),
+        NmrfStressBucket::IdiosyncraticCsr(scale * 4.),
+    ];
+    let x = try_compute_nmrf_ses(&buckets, 0.6).unwrap().total_ses;
+    assert_eq!(x.val / n, 5.);
+    assert_eq!(x.d1, [5., 0.6]);
+    assert_eq!(x.d2[0], [0., 0.]);
+    assert!((x.d2[1][1] * n - 16. / 125.).abs() < 1e-14);
+
+    let guard = TapeScope::guard_with_hessian();
+    let k: TapeVar<f64> = TapeScope::with_active(|t| t.input(n));
+    let sys = [
+        NmrfStressBucket::NonIdiosyncratic(k * 2.),
+        NmrfStressBucket::NonIdiosyncratic(k * 3.),
+        NmrfStressBucket::NonIdiosyncratic(k * 4.),
+    ];
+    let value = try_compute_nmrf_ses(&sys, 0.6).unwrap().total_ses;
+    let (_, g, h) = guard.stop().unwrap().value_grad_and_hessian(&value, &[k]);
+    let expected = (0.36_f64 * 81. + 0.64 * 29.).sqrt();
+    assert!((g[0] - expected).abs() < 1e-14);
+    assert_eq!(h[0][0], 0.);
+}
+
+#[test]
+fn liquidity_cascade_and_dag_are_homogeneous_across_market_units() {
+    for size in [1.0, 1e160, 1e-170] {
+        let losses = |p: ImaPeriodSet| {
+            if p == ImaPeriodSet::ReducedCurrent {
+                0.8 * size
+            } else {
+                size
+            }
+        };
+        let scenarios = Ima90BlockScenarioSet::from_fn(|scope, _, p| {
+            let mult = if scope == ImaScope::All { 5.0 } else { 1.0 };
+            vec![mult * losses(p); 40]
+        });
+        let result = compute_imcc_90_blocks(&scenarios, DEFAULT_IMA_CONFIDENCE, 0.5, true).unwrap();
+        let expected = 5. * 12.0_f64.sqrt() * 1.25;
+        assert!((result.imcc_total / size - expected).abs() < 1e-12);
+        assert!((result.reduced_set_coverage_ratio - 0.8).abs() < 1e-14);
+        assert!(
+            result
+                .stress_ratios
+                .iter()
+                .all(|r| (r - 1.25).abs() < 1e-14)
+        );
+
+        let mut book = build_dag_book(ImaRollingHistoryMode::StationaryCurrentDay, false, false);
+        book.num_trades = 1;
+        book.bank_wide_var_99_exceptions = 0;
+        book.trade_desk_sa = vec![vec![0.]];
+        book.trade_drc_ima = vec![0.];
+        book.nmrf_buckets = vec![TradeNmrfContribution::IdiosyncraticCsr(vec![size])];
+        book.risk_class_blocks = std::array::from_fn(|_| {
+            std::array::from_fn(|_| {
+                std::array::from_fn(|p| vec![vec![losses(ImaPeriodSet::ALL[p])]; 40])
+            })
+        });
+        let attr = attribute_frtb_ima_acr_dag(&book).unwrap();
+        assert!((attr.imcc_current / size - expected).abs() < 1e-12);
+        assert!((attr.trade_acr_attributions[0] / size - (1.5 * expected + 1.)).abs() < 1e-12);
+        assert!((attr.euler_conservation_residual / size).abs() < 1e-12);
+        assert!(
+            attr.scope_ratio_cancellation_residuals
+                .iter()
+                .all(|v| v / size < 1e-12)
+        );
+        assert!(
+            attr.scenario_date_adjoints
+                .iter()
+                .flatten()
+                .flatten()
+                .flatten()
+                .all(|v| v.is_finite())
+        );
+    }
+    let huge = Ima90BlockScenarioSet::from_fn(|_, _, _| vec![f64::MAX; 40]);
+    assert!(matches!(
+        compute_imcc_90_blocks(&huge, DEFAULT_IMA_CONFIDENCE, 0.5, true),
+        Err(BaselFrtbImaError::NonFiniteInput(_))
+    ));
+}
+
+#[test]
+fn aggregate_systematic_nmrf_gradients_are_scale_invariant() {
+    let mut book = build_dag_book(ImaRollingHistoryMode::StationaryCurrentDay, false, false);
+    book.num_trades = 1;
+    book.bank_wide_var_99_exceptions = 0;
+    book.trade_desk_sa = vec![vec![0.]];
+    book.trade_drc_ima = vec![0.];
+    book.risk_class_blocks = std::array::from_fn(|_| {
+        std::array::from_fn(|_| std::array::from_fn(|_| vec![vec![0.]; 40]))
+    });
+    let size = 1e308;
+    book.nmrf_buckets = vec![TradeNmrfContribution::NonIdiosyncratic(vec![size]); 2];
+    let expected = (2. + 2. * book.rho_ses * book.rho_ses).sqrt();
+    let r = attribute_frtb_ima_acr_dag(&book).unwrap();
+    assert!((r.acr_total / size - expected).abs() < 2e-14);
+    assert!((r.trade_acr_attributions[0] / size - expected).abs() < 2e-14);
+}
+
+#[test]
+fn historical_means_preserve_extreme_but_finite_charges() {
+    let size = 4e306;
+    let prior = vec![(size, size); 59];
+    let mut book = build_dag_book(
+        ImaRollingHistoryMode::FrozenPrior59Days(prior.clone()),
+        false,
+        false,
+    );
+    book.bank_wide_var_99_exceptions = 7;
+    book.trade_drc_ima.fill(0.);
+    let spec = BaselFrtbImaSpec {
+        imcc_scenarios: make_synthetic_90_blocks(1., 1.),
+        nmrf_buckets: vec![],
+        desks: vec![make_250d_desk("g", 10., "green")],
+        joint_eligible_sa_override: None,
+        drc_ima: 0.,
+        bank_wide_var_99_exceptions: 7,
+        prior_59_days_imcc_ses: Some(prior),
+        confidence: DEFAULT_IMA_CONFIDENCE,
+        rho_imcc: DEFAULT_RHO_IMCC,
+        rho_ses: DEFAULT_RHO_SES,
+        enforce_75pct_gate: true,
+    };
+    let expected = (59. / 60.) * (1.83 + 1.);
+    let scalar = try_compute_basel_frtb_ima(&spec).unwrap();
+    let dag = attribute_frtb_ima_acr_dag(&book).unwrap();
+    assert!((scalar.acr_total / size - expected).abs() < 2e-14);
+    assert!((dag.acr_total / size - expected).abs() < 2e-14);
+    assert!(dag.euler_conservation_residual / size < 2e-14);
+}
+
+#[test]
+fn mar32_18_uses_the_worse_series_and_counts_unavailable_actuals() {
+    let mut desk = make_250d_desk("rates", 100., "green");
+    // Disjoint outliers count separately in each series. The larger
+    // count is the regulatory result, even if the outlier days differ.
+    desk.apl_250d.as_mut().unwrap()[..12].fill(-3.);
+    desk.hpl_250d[12..17].fill(-3.);
+    desk.rtpl_250d[12..17].fill(-3.);
+    let r = assess_desk_backtest_and_plat(&desk).unwrap();
+    assert_eq!((r.var_99_exceptions, r.var_975_exceptions), (12, 12));
+    assert_eq!(r.zone, PlatZone::Green);
+    desk.apl_250d.as_mut().unwrap()[12] = -3.;
+    assert_eq!(
+        assess_desk_backtest_and_plat(&desk).unwrap().zone,
+        PlatZone::BacktestDisqualified
+    );
+    desk.apl_250d = None;
+    let r = assess_desk_backtest_and_plat(&desk).unwrap();
+    assert_eq!((r.var_99_exceptions, r.var_975_exceptions), (250, 250));
+    assert_eq!(r.zone, PlatZone::BacktestDisqualified);
+    assert!(!r.ima_eligible);
+
+    let spec = BaselFrtbImaSpec {
+        imcc_scenarios: make_synthetic_90_blocks(1., 1.),
+        nmrf_buckets: vec![],
+        desks: vec![desk],
+        joint_eligible_sa_override: None,
+        drc_ima: 5.,
+        bank_wide_var_99_exceptions: 7,
+        prior_59_days_imcc_ses: None,
+        confidence: DEFAULT_IMA_CONFIDENCE,
+        rho_imcc: DEFAULT_RHO_IMCC,
+        rho_ses: DEFAULT_RHO_SES,
+        enforce_75pct_gate: true,
+    };
+    let report = try_compute_basel_frtb_ima(&spec).unwrap();
+    assert_eq!(report.sa_fallback, 100.);
+    assert_eq!(report.acr_total, 100.);
+}
+
+#[test]
+fn mar33_joint_sa_matches_each_single_desk_group() {
+    let mut missing = make_250d_desk("missing", 80., "green");
+    missing.apl_250d = None;
+    let mut spec = BaselFrtbImaSpec {
+        imcc_scenarios: Ima90BlockScenarioSet::from_fn(|_, _, _| vec![0.; 250]),
+        nmrf_buckets: vec![],
+        desks: vec![missing.clone()],
+        joint_eligible_sa_override: None,
+        drc_ima: 0.,
+        bank_wide_var_99_exceptions: 7,
+        prior_59_days_imcc_ses: None,
+        confidence: DEFAULT_IMA_CONFIDENCE,
+        rho_imcc: DEFAULT_RHO_IMCC,
+        rho_ses: DEFAULT_RHO_SES,
+        enforce_75pct_gate: true,
+    };
+    let joint = try_compute_basel_frtb_ima_with_joint_sa;
+    assert_eq!(joint(&spec, 80., 80.).unwrap().acr_total, 80.);
+    assert!(matches!(
+        joint(&spec, 0., 0.),
+        Err(BaselFrtbImaError::InvalidParameter(_))
+    ));
+
+    spec.desks[0] = make_250d_desk("amber", 120., "amber");
+    assert_eq!(joint(&spec, 0., 120.).unwrap().acr_total, 60.);
+    spec.joint_eligible_sa_override = Some(0.);
+    assert!(matches!(
+        joint(&spec, 0., 0.),
+        Err(BaselFrtbImaError::InvalidParameter(_))
+    ));
+
+    // Each group still has one desk, while all-desk SA can diversify.
+    spec.desks.push(missing);
+    spec.joint_eligible_sa_override = Some(120.);
+    assert_eq!(joint(&spec, 80., 125.).unwrap().acr_total, 125.);
+    assert!(joint(&spec, 80_f64.next_down(), 125.).is_err());
+    spec.joint_eligible_sa_override = Some(120_f64.next_up());
+    assert!(joint(&spec, 80., 125.).is_err());
+}
+
+#[test]
+fn mar32_constant_rank_series_cannot_qualify_for_ima() {
+    let variable = [1., 2., 2.];
+    let flat = [0., -0., 0.];
+    for (a, b) in [(flat, flat), (flat, variable), (variable, flat)] {
+        assert!(matches!(
+            compute_spearman_rank_correlation(&a, &b),
+            Err(BaselFrtbImaError::InvalidParameter(_))
+        ));
+    }
+
+    let mut desk = make_250d_desk("flat", 1e6, "green");
+    desk.hpl_250d.fill(0.);
+    desk.rtpl_250d.fill(0.);
+    assert!(matches!(
+        assess_desk_backtest_and_plat(&desk),
+        Err(BaselFrtbImaError::InvalidParameter(_))
+    ));
+    // Tied observations with positive rank variance remain valid.
+    desk.hpl_250d[0] = 1.;
+    desk.rtpl_250d[0] = 1.;
+    assert_eq!(
+        assess_desk_backtest_and_plat(&desk).unwrap().zone,
+        PlatZone::Green
+    );
+}
+
+#[test]
+fn mar32_bank_wide_exceptions_are_bounded_by_trading_days() {
+    let mut spec = BaselFrtbImaSpec {
+        imcc_scenarios: make_synthetic_90_blocks(1., 1.),
+        nmrf_buckets: vec![],
+        desks: vec![make_250d_desk("g", 10., "green")],
+        joint_eligible_sa_override: None,
+        drc_ima: 0.,
+        bank_wide_var_99_exceptions: 250,
+        prior_59_days_imcc_ses: None,
+        confidence: DEFAULT_IMA_CONFIDENCE,
+        rho_imcc: DEFAULT_RHO_IMCC,
+        rho_ses: DEFAULT_RHO_SES,
+        enforce_75pct_gate: true,
+    };
+    assert_eq!(try_compute_basel_frtb_ima(&spec).unwrap().m_c, 2.);
+    let mut book = build_dag_book(ImaRollingHistoryMode::StationaryCurrentDay, false, false);
+    for count in [251, usize::MAX] {
+        spec.bank_wide_var_99_exceptions = count;
+        book.bank_wide_var_99_exceptions = count;
+        assert!(matches!(
+            try_compute_basel_frtb_ima(&spec),
+            Err(BaselFrtbImaError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            evaluate_frtb_ima_acr_from_dag_book(&book),
+            Err(BaselFrtbImaError::InvalidParameter(_))
+        ));
+    }
+}
+
+#[test]
+fn mar32_42_exact_ks_boundary_keeps_the_desk_eligible() {
+    let mut desk = make_250d_desk("boundary", 70.0, "green");
+    desk.hpl_250d = (0..250).map(f64::from).collect();
+    for (shift, zone) in [
+        (22, PlatZone::Green),
+        (23, PlatZone::Amber),
+        (29, PlatZone::Amber),
+        (30, PlatZone::Amber),
+        (31, PlatZone::Red),
+    ] {
+        desk.rtpl_250d = desk.hpl_250d.iter().map(|x| x + f64::from(shift)).collect();
+        let assessed = assess_desk_backtest_and_plat(&desk).unwrap();
+        assert_eq!(assessed.ks_statistic, f64::from(shift) / 250.);
+        assert_eq!(assessed.zone, zone);
+        assert_eq!(assessed.ima_eligible, zone != PlatZone::Red);
+    }
+    assert_eq!(
+        compute_two_sample_ks_statistic(&[1., 2., 3.], &[1., 1., 3., 3.]).unwrap(),
+        1. / 6.
+    );
+}
+
+#[test]
+fn rfet_counts_distinct_days_across_every_ninety_day_window() {
+    let repeated = evaluate_rfet_eligibility(&[100; 100]);
+    assert_eq!(
+        (
+            repeated.observation_count_in_window,
+            repeated.distinct_day_count
+        ),
+        (100, 1)
+    );
+    assert!(!repeated.is_modellable);
+    let recent: Vec<u32> = (0..24).collect();
+    assert!(!evaluate_rfet_eligibility(&recent).passes_standard_24_rule);
+
+    // Every 90-day window contains at least four prices despite the 40-day gap.
+    let spread: Vec<u32> = (0..=360)
+        .step_by(10)
+        .filter(|x| !(161..200).contains(x))
+        .collect();
+    let r = evaluate_rfet_eligibility(&spread);
+    assert_eq!(r.max_consecutive_gap_days, 40);
+    assert!(r.passes_standard_24_rule);
+    let mut at_boundary: Vec<_> = (0..99).map(|d| u32::MAX - d).collect();
+    at_boundary.push(u32::MAX - 365);
+    let outside = evaluate_rfet_eligibility(&at_boundary);
+    assert_eq!(outside.observation_count_in_window, 99);
+    assert!(!outside.passes_seasonal_100_rule);
+    at_boundary.push(u32::MAX - 364);
+    assert!(evaluate_rfet_eligibility(&at_boundary).passes_seasonal_100_rule);
+}
+
+#[test]
+fn rfet_as_of_matches_direct_enumeration_of_all_windows() {
+    use std::collections::BTreeSet;
+    let mut seed = 0x1435_3491_u32;
+    for n in 0..512 {
+        let as_of = [0, 90, 364, 366, 500, u32::MAX][n % 6];
+        let days: Vec<_> = (0..n % 170)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                as_of.saturating_sub(390).saturating_add(seed % 450)
+            })
+            .collect();
+        let start = as_of as i64 - 364;
+        let in_window: Vec<_> = days
+            .iter()
+            .map(|&d| d as i64)
+            .filter(|d| (start..=as_of as i64).contains(d))
+            .collect();
+        let dates: BTreeSet<_> = in_window.iter().copied().collect();
+        let gap = if in_window.len() < 2 {
+            365
+        } else {
+            dates
+                .iter()
+                .zip(dates.iter().skip(1))
+                .map(|(a, b)| b - a)
+                .max()
+                .unwrap_or(0) as u32
+        };
+        let all_windows = (start..=start + 275).all(|d| dates.range(d..d + 90).count() >= 4);
+        let got = evaluate_rfet_eligibility_as_of(&days, as_of);
+        assert_eq!(got.observation_count_in_window, in_window.len());
+        assert_eq!(got.distinct_day_count, dates.len());
+        assert_eq!(got.max_consecutive_gap_days, gap);
+        assert_eq!(
+            got.passes_standard_24_rule,
+            dates.len() >= 24 && all_windows
+        );
+        assert_eq!(got.passes_seasonal_100_rule, dates.len() >= 100);
+    }
+    let regular: Vec<_> = (0..24).map(|i| i * 15).collect();
+    assert!(evaluate_rfet_eligibility(&regular).is_modellable);
+    assert!(!evaluate_rfet_eligibility_as_of(&regular, 435).is_modellable);
+}
+
+#[test]
+fn amber_surcharge_subtracts_drc_in_each_shapley_coalition() {
+    let make = |name: &str, zone, sa, drc| ImaDeskCoalitionSlice {
+        desk_id: name.to_owned(),
+        zone,
+        standalone_sa_capital: sa,
+        drc_ima_contribution: drc,
+        imcc_scenarios: Ima90BlockScenarioSet::from_fn(|_, _, _| vec![0.; 40]),
+        nmrf_buckets: vec![],
+    };
+    let book = ImaMultiDeskBook {
+        desks: vec![
+            make("g", PlatZone::Green, 60., 10.),
+            make("a", PlatZone::Amber, 40., 20.),
+        ],
+        bank_wide_var_99_exceptions: 7,
+        confidence: DEFAULT_IMA_CONFIDENCE,
+        rho_imcc: DEFAULT_RHO_IMCC,
+        rho_ses: DEFAULT_RHO_SES,
+    };
+    let exact =
+        allocate_frtb_ima_shapley_stratified(&book, ShapleyAllocationMode::ExactBitmask).unwrap();
+    // Singleton charges 10 and 30. Joint charge 30 + 0.5 * 0.4 * (100 - 30).
+    assert_eq!(exact.grand_coalition_acr, 44.);
+    assert_eq!(exact.shapley_allocations, vec![12., 32.]);
+}
+
+#[test]
 fn basel_mar30_mar33_full_capital_engine_rfet_plat_and_rolling_acr() {
     assert_eq!(ImaRiskClass::ALL.len(), 5);
     let expected_w_sq = [1.0, 1.0, 2.0, 2.0, 6.0];
@@ -235,7 +694,7 @@ fn basel_mar30_mar33_full_capital_engine_rfet_plat_and_rolling_acr() {
     assert_eq!(es_res.sorted_scenario_indices[6], 70);
     assert_eq!(es_res.sorted_scenario_indices[7], 80);
 
-    // 2. MAR31.12 RFET eligibility checks
+    // 2. MAR31.13 RFET eligibility checks
     let obs_24_valid: Vec<u32> = (0..24).map(|k| k * 15).collect();
     let rfet_ok = evaluate_rfet_eligibility(&obs_24_valid);
     assert!(rfet_ok.is_modellable);
@@ -311,9 +770,9 @@ fn basel_mar30_mar33_full_capital_engine_rfet_plat_and_rolling_acr() {
         (4, 1.50),
         (5, 1.70),
         (6, 1.76),
-        (7, 1.81),
-        (8, 1.85),
-        (9, 1.89),
+        (7, 1.83),
+        (8, 1.88),
+        (9, 1.92),
         (10, 2.00),
         (15, 2.00),
     ];
@@ -321,7 +780,7 @@ fn basel_mar30_mar33_full_capital_engine_rfet_plat_and_rolling_acr() {
         let mc = basel_backtesting_multiplier(exc);
         let k_bt = basel_backtesting_plus_factor(exc);
         assert!((mc - mc_ref).abs() < 1e-15);
-        assert!((1.5 * (1.0 + k_bt) - mc_ref).abs() < 1e-15);
+        assert!((1.5 + k_bt - mc_ref).abs() < 1e-15);
     }
 
     let d_green = make_250d_desk("desk_green", 180.0, "green");
@@ -355,7 +814,7 @@ fn basel_mar30_mar33_full_capital_engine_rfet_plat_and_rolling_acr() {
         desks: vec![d_green, d_amber, d_red, d_disq],
         joint_eligible_sa_override: None,
         drc_ima: 24.0,
-        bank_wide_var_99_exceptions: 7, // m_c = 1.81
+        bank_wide_var_99_exceptions: 7, // m_c = 1.83
         prior_59_days_imcc_ses: Some(prior_59),
         confidence: DEFAULT_IMA_CONFIDENCE,
         rho_imcc: DEFAULT_RHO_IMCC,
@@ -364,14 +823,109 @@ fn basel_mar30_mar33_full_capital_engine_rfet_plat_and_rolling_acr() {
     };
     let report = try_compute_basel_frtb_ima(&spec).unwrap();
     assert_eq!(report, compute_basel_frtb_ima(&spec));
-    assert!((report.m_c - 1.81).abs() < 1e-15);
+    assert_eq!(report.k_bt, 0.33);
+    assert!((report.m_c - 1.83).abs() < 1e-15);
     assert!(report.rolling_branch_active);
     assert!((report.sa_fallback - (75.0 + 55.0)).abs() < 1e-13);
     assert!((report.x_amber - (120.0 / 300.0)).abs() < 1e-14);
     assert!(report.amber_plat_surcharge_h > 0.0);
-    let expected_h = 0.5 * 0.4 * (300.0 - report.c_a);
+    let expected_h = 0.5 * 0.4 * (300.0 - (report.c_a + 24.0));
     assert!((report.amber_plat_surcharge_h - expected_h).abs() < 1e-12);
     assert!((report.acr_total - (report.c_a + expected_h + 24.0 + 130.0)).abs() < 1e-12);
+
+    // Joint SA can diversify within each group and across all desks.
+    assert!(try_compute_basel_frtb_ima_with_joint_sa(&spec, 95., 162.).is_err());
+    let mut capped = spec.clone();
+    capped.joint_eligible_sa_override = Some(275.);
+    let cap = try_compute_basel_frtb_ima_with_joint_sa(&capped, 95., 162.).unwrap();
+    let ima = report.c_a + 24.;
+    assert_eq!(cap.sa_fallback, 95.);
+    assert_eq!(cap.x_amber, 0.4);
+    assert!((cap.amber_plat_surcharge_h - 0.2 * (275. - ima)).abs() < 1e-12);
+    assert_eq!(cap.acr_total, 162.);
+    // The excess of IMA over joint eligible SA is added outside the cap.
+    capped.joint_eligible_sa_override = Some(ima - 12.);
+    let correction = try_compute_basel_frtb_ima_with_joint_sa(&capped, 95., 162.).unwrap();
+    assert_eq!(correction.amber_plat_surcharge_h, 0.);
+    assert!((correction.acr_total - 174.).abs() < 1e-12);
+    for (ineligible, all) in [(f64::NAN, 0.), (0., f64::INFINITY), (-1., 0.), (0., -1.)] {
+        assert!(try_compute_basel_frtb_ima_with_joint_sa(&capped, ineligible, all).is_err());
+    }
+}
+
+fn signed_dag_book(row: [f64; 3]) -> ImaDagScenarioBook {
+    let empty = || vec![vec![0.; 3]; 40];
+    ImaDagScenarioBook {
+        num_trades: 3,
+        trade_weights: None,
+        desks: vec![ImaDeskClassification {
+            desk_id: "X".into(),
+            zone: PlatZone::Green,
+        }],
+        trade_desk_sa: vec![vec![0.]; 3],
+        trade_drc_ima: vec![0.; 3],
+        risk_class_blocks: std::array::from_fn(|_| {
+            std::array::from_fn(|_| std::array::from_fn(|_| empty()))
+        }),
+        all_scope_blocks: Some(std::array::from_fn(|j| {
+            std::array::from_fn(|_| {
+                if j == 0 {
+                    vec![row.to_vec(); 40]
+                } else {
+                    empty()
+                }
+            })
+        })),
+        nmrf_buckets: vec![],
+        rolling_history: ImaRollingHistoryMode::StationaryCurrentDay,
+        bank_wide_var_99_exceptions: 0,
+        confidence: 0.975,
+        rho_imcc: 1.,
+        rho_ses: 0.6,
+        enforce_75pct_gate: true,
+    }
+}
+
+#[test]
+fn dag_keeps_small_residuals_and_a_finite_price_when_only_the_derivative_overflows() {
+    for (outer, middle) in [(1e26, 1.), (1e308, 1e308)] {
+        let book = signed_dag_book([outer, middle, -outer]);
+        let r = attribute_frtb_ima_acr_dag(&book).unwrap();
+        assert_eq!(r.imcc_current, middle);
+        assert_eq!(r.acr_total / middle, 1.5);
+        assert_eq!(r.euler_conservation_residual, 0.);
+        assert_eq!(
+            evaluate_frtb_ima_acr_from_dag_book(&book).unwrap(),
+            r.acr_total
+        );
+    }
+    let book = signed_dag_book([1.5e308, -1.5e308, 1.]);
+    assert_eq!(evaluate_frtb_ima_acr_from_dag_book(&book).unwrap(), 1.5);
+    assert!(matches!(
+        attribute_frtb_ima_acr_dag(&book),
+        Err(BaselFrtbImaError::NonFiniteInput(_))
+    ));
+}
+
+#[test]
+fn dag_rejects_negative_totals_in_all_units_and_invalid_shapes_before_allocating() {
+    for n in [1., 1e-22] {
+        let mut book = signed_dag_book([1., 0., 0.]);
+        book.trade_drc_ima = vec![0., -n, 0.];
+        assert!(evaluate_frtb_ima_acr_from_dag_book(&book).is_err());
+        book.trade_drc_ima.fill(0.);
+        book.trade_desk_sa[0][0] = -n;
+        assert!(evaluate_frtb_ima_acr_from_dag_book(&book).is_err());
+        book.trade_desk_sa[0][0] = 0.;
+        book.nmrf_buckets = vec![TradeNmrfContribution::NonIdiosyncratic(vec![0., -n, 0.])];
+        assert!(evaluate_frtb_ima_acr_from_dag_book(&book).is_err());
+    }
+    let mut book = signed_dag_book([1., 0., 0.]);
+    book.num_trades = usize::MAX;
+    assert!(matches!(
+        attribute_frtb_ima_acr_dag(&book),
+        Err(BaselFrtbImaError::InvalidDimension(_))
+    ));
 }
 
 #[test]
@@ -385,6 +939,23 @@ fn single_reverse_pass_dag_acr_euler_ratio_cancellation_and_finite_differences()
     let rep_curr = attribute_frtb_ima_acr_dag(&book_current_dom).unwrap();
     assert!(!rep_curr.rolling_branch_active);
     assert!(rep_curr.amber_plat_surcharge_h > 0.0);
+    let green: f64 = book_current_dom
+        .trade_desk_sa
+        .iter()
+        .map(|row| row[0])
+        .sum();
+    let amber: f64 = book_current_dom
+        .trade_desk_sa
+        .iter()
+        .map(|row| row[1])
+        .sum();
+    let half_share = 0.5 * amber / (green + amber);
+    let h = half_share * (green + amber - rep_curr.c_a - rep_curr.drc_ima);
+    assert!((rep_curr.amber_plat_surcharge_h - h).abs() < 1e-12);
+    let mut bump = book_current_dom.clone();
+    bump.trade_drc_ima[0] += 1.0;
+    let bumped = attribute_frtb_ima_acr_dag(&bump).unwrap();
+    assert!((bumped.acr_total - rep_curr.acr_total - (1.0 - half_share)).abs() < 1e-12);
     assert_eq!(rep_curr.frozen_prior_history_acr, 0.0);
     assert!(
         rep_curr.euler_conservation_residual < 1e-12,
@@ -476,6 +1047,109 @@ fn single_reverse_pass_dag_acr_euler_ratio_cancellation_and_finite_differences()
             );
         }
     }
+}
+
+#[test]
+fn selective_tail_validates_indices_before_repricing() {
+    let mut enc = enclose_es_selective_interval(&[(1., 1.); 40], 0.975).unwrap();
+    let mut calls = 0;
+    for forged in [40, 1] {
+        enc.straddling_scenario_indices[0] = forged;
+        assert!(
+            enc.reprice_exact_es_selectively(|_| {
+                calls += 1;
+                0.
+            })
+            .is_err()
+        );
+    }
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn clarke_vertices_ignore_remote_bulk_and_preserve_finite_large_normals() {
+    for bulk in [-10., -1e26, -1e308] {
+        let mat = [vec![1., 0.], vec![0., 1.], vec![bulk, 0.]];
+        let x = analyze_es_clarke_subdifferential(&mat, &[1., 1.], 2. / 3., 0.).unwrap();
+        assert_eq!(x.realizable_vertices, [vec![1., 0.], vec![0., 1.]]);
+        assert_eq!(x.directional_derivative(&[0., 1.]).unwrap(), 1.);
+        assert_eq!(
+            filter_realizable_clarke_es_vertices(&mat, &[1., 1.], 2. / 3., 0.)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    let mat = [vec![1e308], vec![1e308], vec![0.], vec![0.]];
+    let x = analyze_es_clarke_subdifferential(&mat, &[1.], 0.5, 0.).unwrap();
+    assert_eq!(x.es_value, 1e308);
+    assert_eq!(x.realizable_vertices, [vec![1e308]]);
+    assert!(x.directional_derivative(&[2.]).is_err());
+    assert!(analyze_es_clarke_subdifferential(&mat, &[2.], 0.5, 0.).is_err());
+}
+
+#[test]
+fn bland_simplex_status_is_invariant_to_constraint_and_cost_units() {
+    for unit in [1., 1e-14, 1e-150, 1e150] {
+        for cost in [unit, 1.] {
+            let r = solve_lp_two_phase_bland(&[vec![unit]], &[unit], &[cost], 100).unwrap();
+            assert_eq!(r.status, BlandSimplexStatus::Optimal);
+            assert_eq!(r.primal, [1.]);
+            assert_eq!(r.objective, cost);
+        }
+        let infeasible = solve_lp_two_phase_bland(&[vec![unit]], &[-unit], &[0.], 100).unwrap();
+        assert_eq!(infeasible.status, BlandSimplexStatus::Infeasible);
+        let unbounded = solve_lp_two_phase_bland(&[], &[], &[unit], 100).unwrap();
+        assert_eq!(unbounded.status, BlandSimplexStatus::Unbounded);
+    }
+}
+
+#[test]
+fn shapley_and_public_coalition_evaluation_validate_masks_and_keep_large_means() {
+    use ql_xva::evaluate_desk_coalition_acr;
+    let desk = |name: &str, sa| ImaDeskCoalitionSlice {
+        desk_id: name.to_owned(),
+        zone: PlatZone::Red,
+        standalone_sa_capital: sa,
+        drc_ima_contribution: 0.,
+        imcc_scenarios: Ima90BlockScenarioSet::from_fn(|_, _, _| vec![]),
+        nmrf_buckets: vec![],
+    };
+    let mut book = ImaMultiDeskBook {
+        desks: vec![desk("d", 1e308), desk("e", 1e307)],
+        bank_wide_var_99_exceptions: 7,
+        confidence: 0.975,
+        rho_imcc: 0.5,
+        rho_ses: 0.6,
+    };
+    for mode in [
+        ShapleyAllocationMode::ExactBitmask,
+        ShapleyAllocationMode::StratifiedAntithetic {
+            strata_samples_per_size: 10,
+            seed: 42,
+        },
+        ShapleyAllocationMode::NaivePermutationMc {
+            num_permutations: 10,
+            seed: 42,
+        },
+    ] {
+        let a = allocate_frtb_ima_shapley_stratified(&book, mode).unwrap();
+        for (x, y) in a.shapley_allocations.iter().zip([1e308, 1e307]) {
+            assert!((*x / y - 1.).abs() < 1e-14, "{a:?}");
+        }
+        assert!(a.efficiency_residual.is_finite());
+    }
+    assert!(evaluate_desk_coalition_acr(&book, 4).is_err());
+    book.bank_wide_var_99_exceptions = 251;
+    assert!(matches!(
+        evaluate_desk_coalition_acr(&book, 1),
+        Err(BaselFrtbImaError::InvalidParameter(_))
+    ));
+    book.bank_wide_var_99_exceptions = 7;
+    book.desks[0].standalone_sa_capital = -1.;
+    assert!(evaluate_desk_coalition_acr(&book, 1).is_err());
+    book.desks = (0..65).map(|d| desk(&d.to_string(), 1.)).collect();
+    assert!(evaluate_desk_coalition_acr(&book, 1).is_err());
 }
 
 #[test]
@@ -1243,4 +1917,153 @@ fn nmrf_ses_scaling_overflow_guard_and_tape_rollback() {
     );
     assert!(matches!(err, Err(BaselFrtbImaError::NonFiniteInput(_))));
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn weighted_hedges_preserve_exact_tail_ties_and_source_order_adjoints() {
+    // The hedge and direct loss both leave 32 before a non-unit loading.
+    for hedge_first in [true, false] {
+        let mut b = signed_dag_book([0.; 3]);
+        b.trade_weights = Some(vec![1.1; 3]);
+        for rows in &mut b.all_scope_blocks.as_mut().unwrap()[0] {
+            rows[usize::from(!hedge_first)] = vec![1e17, 0., -1e17 + 32.];
+            rows[usize::from(hedge_first)] = vec![0., 32., 0.];
+        }
+        let report = attribute_frtb_ima_acr_dag(&b).unwrap();
+        assert_eq!(report.imcc_current, 32. * 1.1);
+        assert_eq!(
+            evaluate_frtb_ima_acr_from_dag_book(&b).unwrap(),
+            report.acr_total
+        );
+        let stressed = &report.scenario_date_adjoints[0][0][ImaPeriodSet::ReducedStressed.index()];
+        assert!((stressed[0] - 1.5).abs() < 1e-14);
+        assert_eq!(stressed[1], 0.);
+    }
+}
+
+#[test]
+fn bland_column_units_preserve_bounds_costs_and_infeasibility() {
+    for shift in [-420, -64, 0, 64, 420] {
+        let scale = 2_f64.powi(shift);
+        // x + y / scale <= 1. The unique optimum is (0, scale).
+        let bounded =
+            solve_lp_two_phase_bland(&[vec![1., 1. / scale]], &[1.], &[0., 1.], 100).unwrap();
+        assert_eq!(bounded.status, BlandSimplexStatus::Optimal);
+        assert_eq!(bounded.primal, [0., scale]);
+        // Both caps bind. The economic contribution of the second column is 100.
+        let both = solve_lp_two_phase_bland(
+            &[vec![1., 0.], vec![0., 1.]],
+            &[1., scale],
+            &[1., 100. / scale],
+            100,
+        )
+        .unwrap();
+        assert_eq!(both.primal, [1., scale]);
+        assert_eq!(both.objective, 101.);
+        // y's units cannot turn 2 <= x <= 1 into a feasible system.
+        let bad = solve_lp_two_phase_bland(
+            &[vec![-1., 0.], vec![1., 0.], vec![0., 1.]],
+            &[-2., 1., scale],
+            &[0., 1.],
+            100,
+        )
+        .unwrap();
+        assert_eq!(bad.status, BlandSimplexStatus::Infeasible);
+    }
+}
+
+#[test]
+fn zero_weight_trade_keeps_both_clarke_directions_beside_a_large_position() {
+    for unit in [1., 1e-100, 1e100] {
+        let rows = [vec![1e24, unit], vec![1e24, -unit]];
+        let r = analyze_es_clarke_subdifferential(&rows, &[1., 0.], 0.5, 0.).unwrap();
+        assert!(!r.is_differentiable);
+        for sign in [1., -1.] {
+            assert_eq!(r.directional_derivative(&[0., sign]).unwrap(), unit);
+        }
+    }
+}
+
+#[test]
+fn fallback_and_default_charges_are_additive_in_every_shapley_sampler() {
+    let desk = |id: &str, zone, amount| ImaDeskCoalitionSlice {
+        desk_id: id.into(),
+        zone,
+        standalone_sa_capital: amount,
+        drc_ima_contribution: amount,
+        imcc_scenarios: Ima90BlockScenarioSet::from_fn(|_, _, _| vec![0.; 40]),
+        nmrf_buckets: vec![],
+    };
+    for small in [1., 1e-100] {
+        for zone in [PlatZone::Green, PlatZone::Red] {
+            let b = ImaMultiDeskBook {
+                desks: vec![desk("large", zone, 1e16), desk("small", zone, small)],
+                bank_wide_var_99_exceptions: 0,
+                confidence: 0.975,
+                rho_imcc: 0.5,
+                rho_ses: 0.6,
+            };
+            for mode in [
+                ShapleyAllocationMode::ExactBitmask,
+                ShapleyAllocationMode::StratifiedAntithetic {
+                    strata_samples_per_size: 1,
+                    seed: 42,
+                },
+                ShapleyAllocationMode::NaivePermutationMc {
+                    num_permutations: 8,
+                    seed: 42,
+                },
+            ] {
+                let r = allocate_frtb_ima_shapley_stratified(&b, mode).unwrap();
+                assert_eq!(r.shapley_allocations, [1e16, small]);
+                assert_eq!(r.raw_unbridged_allocations, r.shapley_allocations);
+            }
+        }
+    }
+}
+
+#[test]
+fn desk_and_synthesized_scope_contract_weighted_offsets_before_rounding() {
+    let mut b = signed_dag_book([0.; 3]);
+    b.desks[0].zone = PlatZone::Red;
+    b.trade_weights = Some(vec![1.1; 3]);
+    b.trade_desk_sa = vec![vec![1e17], vec![0.], vec![-1e17 + 32.]];
+    assert_eq!(evaluate_frtb_ima_acr_from_dag_book(&b).unwrap(), 1.1 * 32.);
+
+    let mut b = signed_dag_book([0.; 3]);
+    b.all_scope_blocks = None;
+    for p in 0..3 {
+        b.risk_class_blocks[0][0][p][0] = vec![1e17, 0., -1e17];
+        b.risk_class_blocks[1][0][p][0] = vec![1., 0., 0.];
+    }
+    let r = attribute_frtb_ima_acr_dag(&b).unwrap();
+    assert_eq!(r.acr_total, 1.5);
+    assert_eq!(r.scenario_date_adjoints[0][0][2][0], 1.5);
+    assert_eq!(evaluate_frtb_ima_acr_from_dag_book(&b).unwrap(), 1.5);
+
+    let mut b = signed_dag_book([0.; 3]);
+    b.trade_weights = Some(vec![0.5, 0.5, 1.]);
+    b.trade_drc_ima = vec![f64::from_bits(1), f64::from_bits(1), 0.];
+    assert_eq!(
+        evaluate_frtb_ima_acr_from_dag_book(&b).unwrap(),
+        f64::from_bits(1)
+    );
+}
+
+#[test]
+fn euler_uses_signed_drc_at_zero_and_combines_offsetting_branches_once() {
+    let mut b = signed_dag_book([1e17, -1e17, 1.]);
+    b.trade_drc_ima = vec![-1.5e17, 1.5e17, 0.];
+    let r = attribute_frtb_ima_acr_dag(&b).unwrap();
+    assert_eq!(r.trade_acr_attributions, [0., 0., 1.5]);
+
+    let mut b = signed_dag_book([2., 0., 0.]);
+    b.trade_drc_ima = vec![1e17, -1e17, 1.];
+    b.nmrf_buckets = vec![TradeNmrfContribution::IdiosyncraticCsr(vec![
+        -1e17, 1e17, 1.,
+    ])];
+    let r = attribute_frtb_ima_acr_dag(&b).unwrap();
+    assert_eq!(r.acr_total, 5.);
+    assert_eq!(r.trade_acr_attributions, [3., 0., 2.]);
+    assert_eq!(r.euler_conservation_residual, 0.);
 }

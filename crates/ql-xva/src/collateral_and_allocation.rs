@@ -2,9 +2,14 @@
 //! and netting-set XVA allocation engine (`orea/aggregation/exposureallocator.hpp`
 //! and `nettedexposurecalculator.cpp`).
 
-use crate::cube::{CubeError, NpvCube};
-use crate::metrics::{BilateralFundingSpec, BilateralXvaReport, XvaCloseOutConvention};
-use ql_ad::Real;
+use crate::cube::{CubeError, NpvCube, valid_exposure_times};
+use crate::metrics::{
+    BilateralFundingSpec, BilateralXvaReport, ExposureSum, StepXvaWeights, sum_three,
+    valid_survival_curve,
+};
+use ql_ad::{Real, ScaledJetCoeff};
+use ql_math::sample_moments::OrderedSum;
+use std::collections::VecDeque;
 use thiserror::Error;
 
 /// Errors returned by CSA collateral simulation and netting-set XVA allocation.
@@ -149,19 +154,11 @@ fn validate_cube<T: Real>(cube: &NpvCube<T>, label: &str) -> Result<(), Collater
     if cube.n_netting_sets == 0 || cube.n_paths == 0 {
         return Err(CollateralAllocationError::Cube(CubeError::InvalidPathCount));
     }
-    if cube.times.is_empty()
-        || cube.times.iter().any(|t| !t.is_finite() || *t < 0.0)
-        || cube.times.windows(2).any(|w| w[1] <= w[0])
-    {
+    if !valid_exposure_times(&cube.times) {
         return Err(CollateralAllocationError::Cube(CubeError::InvalidTimeGrid));
     }
-    let expected = cube
-        .n_netting_sets
-        .checked_mul(cube.times.len())
-        .and_then(|x| x.checked_mul(cube.n_paths))
-        .ok_or(CollateralAllocationError::Cube(
-            CubeError::DimensionOverflow,
-        ))?;
+    let expected = NpvCube::<T>::data_len(cube.n_netting_sets, cube.times.len(), cube.n_paths)
+        .ok_or(CubeError::DimensionOverflow)?;
     if cube.data.len() != expected {
         return Err(CollateralAllocationError::InvalidAllocationInput(format!(
             "{label} data length {} does not match shape ({}, {}, {})",
@@ -221,25 +218,125 @@ fn validate_collateral_config<T: Real>(
     Ok(())
 }
 
-/// Computes target Credit Support Amount (ORE `CollateralExposureHelper::creditSupportAmount`).
-#[inline]
-fn credit_support_amount<T: Real>(mtm: T, cfg: &CollateralAccountConfig<T>) -> T {
-    let x = mtm + cfg.independent_amount;
-    if x.val() >= 0.0 {
-        let excess = x - cfg.threshold_call;
-        if excess.val() > 0.0 {
-            excess
-        } else {
-            T::zero()
-        }
-    } else {
-        let excess = x + cfg.threshold_post;
-        if excess.val() < 0.0 {
-            excess
-        } else {
-            T::zero()
+// A small threshold or a new target can be lost when a much larger
+// balance is offset. Carry the rounding remainder through settlement.
+#[derive(Clone, Copy)]
+struct Cash<T> {
+    amount: T,
+    remainder: T,
+}
+
+impl<T: Real> Cash<T> {
+    fn new(amount: T) -> Self {
+        Self {
+            amount,
+            remainder: T::zero(),
         }
     }
+
+    fn sum(parts: impl IntoIterator<Item = T>) -> Result<Self, CollateralAllocationError> {
+        let mut sum = OrderedSum::default();
+        for part in parts {
+            if part.val() != 0. || part.has_nonzero_derivative_lanes() {
+                sum.add(part);
+            }
+        }
+        let (amount, remainder) = sum.split_value();
+        if !amount.all_lanes_finite() || !remainder.all_lanes_finite() {
+            return Err(CollateralAllocationError::NonFiniteValue(
+                "margin balance or transfer".into(),
+            ));
+        }
+        Ok(Self { amount, remainder })
+    }
+
+    fn value(self) -> T {
+        self.amount + self.remainder
+    }
+
+    fn accrued(self, rate: T, dt: f64) -> Result<Self, CollateralAllocationError> {
+        if (rate.val() * dt).abs() < 1e-8 {
+            let interest = (rate * dt).exp_m1();
+            return Self::sum([
+                self.amount,
+                self.remainder,
+                self.amount * interest,
+                self.remainder * interest,
+            ]);
+        }
+        Self::sum([
+            accrue(self.amount, rate, dt),
+            accrue(self.remainder, rate, dt),
+        ])
+    }
+}
+
+/// Computes target Credit Support Amount (ORE `CollateralExposureHelper::creditSupportAmount`).
+fn credit_support_amount<T: Real>(
+    mtm: T,
+    cfg: &CollateralAccountConfig<T>,
+) -> Result<Cash<T>, CollateralAllocationError> {
+    let call = mtm.val() + cfg.independent_amount.val() >= 0.0;
+    let threshold = if call {
+        -cfg.threshold_call
+    } else {
+        cfg.threshold_post
+    };
+    let excess = Cash::sum([mtm, cfg.independent_amount, threshold])?;
+    let v = excess.value().val();
+    if (call && v > 0.0) || (!call && v < 0.0) {
+        Ok(excess)
+    } else {
+        Ok(Cash::new(T::zero()))
+    }
+}
+
+fn accrue<T: Real>(balance: T, rate: T, dt: f64) -> T {
+    if balance.val() == 0.0 && !balance.has_nonzero_derivative_lanes() {
+        return balance;
+    }
+    let log = rate.val() * dt;
+    if log.abs() < 700.0 {
+        return balance * (rate * T::from_f64(dt)).exp();
+    }
+    // The growth factor can overflow or underflow while the balance and
+    // its rate sensitivities remain representable.
+    let mut factor = ScaledJetCoeff::from_log_product(1.0, log);
+    let h = rate - rate.val();
+    let mut terms = vec![(factor, vec![balance])];
+    for i in 1..=T::derivative_order() {
+        factor = factor * dt / i as f64;
+        let mut powers = vec![h; i + 1];
+        powers[0] = balance;
+        terms.push((factor, powers));
+    }
+    T::sum_product_terms(&terms)
+}
+
+// A regular grid can round i * dt or i / basis differently from
+// request + lag. Recognize an exact tick using only the observed prefix.
+// The first possible payment index is the lag in grid ticks.
+fn regular_payments(times: &[f64], lag: f64) -> std::ops::Range<usize> {
+    let origin = usize::from(times[0] == 0.);
+    if lag == 0. || origin == times.len() {
+        return 0..0;
+    }
+    let step = times[origin];
+    let delay = (lag / step).round();
+    let basis = step.recip().round();
+    let mut multiple = delay * step == lag;
+    let mut fraction = 1. / basis == step && delay / basis == lag;
+    let mut payments = delay as usize..times.len();
+    for (k, &t) in times.iter().enumerate().skip(origin) {
+        let tick = (k + 1 - origin) as f64;
+        multiple &= tick * step == t;
+        fraction &= tick / basis == t;
+        if !multiple && !fraction {
+            payments.end = k;
+            break;
+        }
+    }
+    payments
 }
 
 /// Simulates the pathwise CSA collateral balance ledger $C(t_k, \omega)$ and
@@ -273,113 +370,129 @@ pub fn simulate_collateral_account_cube<T: Real>(
         let mut expected_epe = vec![vec![T::zero(); nt]; n_ns];
         let mut expected_ene = vec![vec![T::zero(); nt]; n_ns];
 
-        let mut pending: Vec<MarginCall<T>> = Vec::new();
-        let lag = match config.lag_mode {
-            CollateralLagMode::NoLag => 0.0,
-            _ => config.settlement_lag_years,
-        };
+        let mut pending = VecDeque::<(MarginCall<T>, T)>::new();
+        let lag = config.settlement_lag_years;
+        let regular = regular_payments(&cube.times, lag);
 
         for ns in 0..n_ns {
+            let mut profiles = vec![[ExposureSum::new(); 3]; nt];
             for p in 0..np {
-                let mut balance = config.initial_balance;
+                let mut balance = Cash::new(config.initial_balance);
                 let mut cur_t = 0.0_f64;
                 pending.clear();
 
                 for (k, &t_k) in cube.times.iter().enumerate() {
-                    let tol = 1e-12 * (1.0 + t_k.abs());
-
-                    // 1. Settle all pending margin calls whose pay_time <= t_k.
-                    let mut settled_count = 0usize;
-                    while settled_count < pending.len()
-                        && pending[settled_count].pay_time <= t_k + tol
+                    let on_tick = |mc: &MarginCall<T>| {
+                        regular.contains(&k) && cube.times[k - regular.start] == mc.request_time
+                    };
+                    while let Some((mc, tail)) =
+                        pending.pop_front_if(|(mc, _)| mc.pay_time <= t_k || on_tick(mc))
                     {
-                        let mc = pending[settled_count];
-                        let pay_t = mc.pay_time.max(cur_t);
+                        let pay_t = if on_tick(&mc) {
+                            t_k
+                        } else {
+                            mc.pay_time.max(cur_t)
+                        };
                         if apply_accrual && pay_t > cur_t {
-                            balance *= (config.accrual_rate * T::from_f64(pay_t - cur_t)).exp();
+                            balance = balance.accrued(config.accrual_rate, pay_t - cur_t)?;
                         }
-                        balance += mc.amount;
+                        balance = Cash::sum([balance.amount, mc.amount, balance.remainder, tail])?;
                         cur_t = pay_t;
-                        settled_count += 1;
-                    }
-                    if settled_count > 0 {
-                        pending.drain(..settled_count);
                     }
 
                     // 2. Accrue settled balance up to t_k.
                     if apply_accrual && t_k > cur_t {
-                        balance *= (config.accrual_rate * T::from_f64(t_k - cur_t)).exp();
+                        balance = balance.accrued(config.accrual_rate, t_k - cur_t)?;
                     }
                     cur_t = t_k;
 
                     // 3. Evaluate new margin call on eligible call steps.
                     let v = cube.time_slice(ns, k)[p];
                     if k % config.margin_call_step_stride == 0 {
-                        let csa_target = credit_support_amount(v, config);
-                        let open_sum = pending.iter().fold(T::zero(), |acc, mc| acc + mc.amount);
-                        let shortfall = csa_target - balance - open_sum;
+                        let target = credit_support_amount(v, config)?;
+                        let open =
+                            Cash::sum(pending.iter().flat_map(|(mc, tail)| [mc.amount, *tail]))?;
+                        let transfer = Cash::sum([
+                            target.amount,
+                            -balance.amount,
+                            -open.amount,
+                            target.remainder,
+                            -balance.remainder,
+                            -open.remainder,
+                        ])?;
+                        let shortfall = transfer.value();
+                        if !shortfall.all_lanes_finite() {
+                            return Err(CollateralAllocationError::NonFiniteValue(
+                                "margin transfer".into(),
+                            ));
+                        }
                         let mta = if shortfall.val() >= 0.0 {
                             config.mta_call
                         } else {
                             config.mta_post
                         };
-                        let abs_sf = abs_ad(shortfall);
-                        let triggers = abs_sf.val() >= mta.val()
-                            && (abs_sf.val() > 0.0
+                        let abs_sf = shortfall.val().abs();
+                        let triggers = abs_sf >= mta.val()
+                            && (abs_sf > 0.0
                                 || (mta.val() == 0.0 && shortfall.has_nonzero_derivative_lanes()));
                         if triggers {
-                            let call_lag = match config.lag_mode {
-                                CollateralLagMode::NoLag => 0.0,
-                                CollateralLagMode::Symmetric => lag,
-                                CollateralLagMode::AsymmetricCva => {
-                                    if shortfall.val() > 0.0 {
-                                        lag
-                                    } else {
-                                        0.0
-                                    }
-                                }
-                                CollateralLagMode::AsymmetricDva => {
-                                    if shortfall.val() < 0.0 {
-                                        lag
-                                    } else {
-                                        0.0
-                                    }
-                                }
-                            };
-                            let pay_time = t_k + call_lag;
-                            if pay_time <= t_k + tol {
-                                balance += shortfall;
+                            let delayed = lag > 0.
+                                && match config.lag_mode {
+                                    CollateralLagMode::NoLag => false,
+                                    CollateralLagMode::Symmetric => true,
+                                    CollateralLagMode::AsymmetricCva => shortfall.val() > 0.,
+                                    CollateralLagMode::AsymmetricDva => shortfall.val() < 0.,
+                                };
+                            if !delayed {
+                                balance = Cash::sum([
+                                    target.amount,
+                                    -open.amount,
+                                    target.remainder,
+                                    -open.remainder,
+                                ])?;
                             } else {
-                                let pos = pending.partition_point(|mc| mc.pay_time <= pay_time);
-                                pending.insert(
-                                    pos,
+                                let pay_time = t_k + lag;
+                                if !pay_time.is_finite() {
+                                    return Err(CollateralAllocationError::NonFiniteValue(
+                                        "margin settlement time".into(),
+                                    ));
+                                }
+                                // All delayed calls share one lag, hence FIFO.
+                                pending.push_back((
                                     MarginCall {
-                                        amount: shortfall,
+                                        amount: transfer.amount,
                                         request_time: t_k,
                                         pay_time,
                                     },
-                                );
+                                    transfer.remainder,
+                                ));
                             }
                         }
                     }
 
                     // 4. Record settled collateral balance and collateralized exposure.
-                    let exp = v - balance;
-                    collateral_cube.set(ns, k, p, balance);
+                    let exp = sum_three(v, -balance.amount, -balance.remainder);
+                    let settled = balance.value();
+                    collateral_cube.set(ns, k, p, settled);
                     exposure_cube.set(ns, k, p, exp);
-                    expected_collateral[ns][k] += balance;
-                    if exp.val() > 0.0 {
-                        expected_epe[ns][k] += exp;
-                    } else if exp.val() < 0.0 {
-                        expected_ene[ns][k] -= exp;
-                    }
+                    profiles[k][0].push(settled);
+                    profiles[k][1].push(if exp.val() > 0.0 { exp } else { T::zero() });
+                    profiles[k][2].push(if exp.val() < 0.0 { -exp } else { T::zero() });
                 }
             }
 
-            for k in 0..nt {
-                expected_collateral[ns][k] *= inv_np;
-                expected_epe[ns][k] *= inv_np;
-                expected_ene[ns][k] *= inv_np;
+            for (k, sums) in profiles.into_iter().enumerate() {
+                let means = sums.map(|sum| sum.per_path(inv_np, T::one()));
+                if !means.iter().all(Real::all_lanes_finite) {
+                    return Err(CollateralAllocationError::NonFiniteValue(
+                        "collateral profile".into(),
+                    ));
+                }
+                [
+                    expected_collateral[ns][k],
+                    expected_epe[ns][k],
+                    expected_ene[ns][k],
+                ] = means;
             }
         }
 
@@ -408,13 +521,14 @@ pub fn simulate_collateral_account_from_trade_cubes<T: Real>(
     config: &CollateralAccountConfig<T>,
 ) -> Result<CollateralAccountSimulation<T>, CollateralAllocationError> {
     ql_ad::TapeScope::rollback_on_err(|| {
-        let netted = net_trade_cubes(trade_cubes)?;
+        let netted = net_trade_cubes(trade_cubes, None)?;
         simulate_collateral_account_cube(&netted, config)
     })
 }
 
 fn net_trade_cubes<T: Real>(
     trade_cubes: &[NpvCube<T>],
+    mut totals: Option<&mut Vec<OrderedSum<T>>>,
 ) -> Result<NpvCube<T>, CollateralAllocationError> {
     if trade_cubes.is_empty() {
         return Err(CollateralAllocationError::InvalidAllocationInput(
@@ -438,9 +552,22 @@ fn net_trade_cubes<T: Real>(
         }
     }
     let mut netted = NpvCube::<T>::try_new(1, times.clone(), np)?;
-    for tc in trade_cubes {
-        for (dst, &src) in netted.data.iter_mut().zip(&tc.data) {
-            *dst += src;
+    if let Some(totals) = &mut totals {
+        totals.reserve(netted.data.len());
+    }
+    for (i, dst) in netted.data.iter_mut().enumerate() {
+        let mut net = OrderedSum::default();
+        for trade in trade_cubes {
+            net.add(trade.data[i]);
+        }
+        if let Some(totals) = &mut totals {
+            totals.push(net);
+        }
+        *dst = net.value();
+        if !dst.all_lanes_finite() {
+            return Err(CollateralAllocationError::NonFiniteValue(
+                "netted trade value".into(),
+            ));
         }
     }
     Ok(netted)
@@ -496,190 +623,118 @@ pub struct NettingSetXvaAllocationReport<T: Real = f64> {
     pub trade_allocations: Vec<TradeXvaAllocation<T>>,
 }
 
-struct StepXvaWeights<T: Real> {
-    dt: f64,
-    df: T,
-    cva_mult: T,
-    dva_mult: T,
-    fca_mult: T,
-    fba_mult: T,
-    col_scale: T,
-}
-
-fn build_step_weights<T: Real>(
-    times: &[f64],
-    discount_factors: &[T],
-    cpty_survival: &[T],
-    own_survival: &[T],
-    lgd_cpty: T,
-    lgd_own: T,
-    funding_spec: &BilateralFundingSpec<T>,
-) -> Vec<StepXvaWeights<T>> {
-    let nt = times.len();
-    let mut out = Vec::with_capacity(nt);
-    for k in 0..nt {
-        let t = times[k];
-        let prev = if k == 0 { 0.0 } else { times[k - 1] };
-        let dt = t - prev;
-        let df = discount_factors[k];
-        let sc0 = if k == 0 {
-            T::one()
-        } else {
-            cpty_survival[k - 1]
-        };
-        let sc = cpty_survival[k];
-        let sb0 = if k == 0 {
-            T::one()
-        } else {
-            own_survival[k - 1]
-        };
-        let sb = own_survival[k];
-        let dt_t = T::from_f64(dt.max(0.0));
-        let df_sc_sb_dt = df * sc * sb * dt_t;
-        out.push(StepXvaWeights {
-            dt,
-            df,
-            cva_mult: lgd_cpty * df * sb0 * (sc0 - sc),
-            dva_mult: lgd_own * df * sc0 * (sb0 - sb),
-            fca_mult: funding_spec.funding_borrow_spread * df_sc_sb_dt,
-            fba_mult: funding_spec.funding_lend_spread * df_sc_sb_dt,
-            col_scale: df_sc_sb_dt,
-        });
-    }
-    out
-}
-
-/// Evaluates bilateral XVA and close-out adjustments $u_{\text{NS}, k}$ for a single netting-set
-/// value array (and optional collateral cube), returning `(report, epe, ene, u_by_step)`.
 fn evaluate_single_ns_xva<T: Real>(
     ns_values: &NpvCube<T>,
     collateral_cube: Option<&NpvCube<T>>,
     weights: &[StepXvaWeights<T>],
-    funding_spec: &BilateralFundingSpec<T>,
-) -> (BilateralXvaReport<T>, Vec<T>, Vec<T>, Vec<T>) {
-    let nt = ns_values.times.len();
-    let np = ns_values.n_paths;
-    let inv_np = T::from_f64(1.0 / np as f64);
-
-    let mut epe = vec![T::zero(); nt];
-    let mut ene = vec![T::zero(); nt];
-    let mut u_by_step = vec![T::zero(); nt];
-
-    let mut cva = T::zero();
-    let mut dva = T::zero();
-    let mut fca = T::zero();
-    let mut fba = T::zero();
-    let mut colva = T::zero();
-    let mut u_cont = T::zero();
-    let mut iterations = 0usize;
-
-    for k in (0..nt).rev() {
-        let w = &weights[k];
-        let v_slice = ns_values.time_slice(0, k);
-        let c_slice = collateral_cube.map(|c| c.time_slice(0, k));
-
-        let mut col_pos = T::zero();
-        let mut col_neg = T::zero();
-        if let Some(cs) = c_slice {
-            for &c in cs {
-                if c.val() > 0.0 {
-                    col_pos += c;
-                } else if c.val() < 0.0 {
-                    col_neg -= c;
-                }
-            }
-            col_pos *= inv_np;
-            col_neg *= inv_np;
-        }
-        let co = if w.dt > 0.0 {
-            (funding_spec.collateral_pay_spread * col_pos
-                + funding_spec.collateral_rec_spread * col_neg)
-                * w.col_scale
+    spec: &BilateralFundingSpec<T>,
+    mut record: impl FnMut(usize, T, T, T),
+) -> Result<BilateralXvaReport<T>, CollateralAllocationError> {
+    let inv_np = T::from_f64(1.0 / ns_values.n_paths as f64);
+    let mean = |sum: ExposureSum<T>| sum.per_path(inv_np, T::one());
+    let mut report = BilateralXvaReport::zero();
+    let mut continuation = T::zero();
+    let mut residuals = vec![
+        T::zero();
+        if collateral_cube.is_some() {
+            ns_values.n_paths
         } else {
-            T::zero()
-        };
-
-        let max_iter = match funding_spec.close_out {
-            XvaCloseOutConvention::RiskFree => 1,
-            XvaCloseOutConvention::Replacement => 8,
-        };
-        let mut u_k = match funding_spec.close_out {
-            XvaCloseOutConvention::RiskFree => T::zero(),
-            XvaCloseOutConvention::Replacement => {
-                if w.dt > 0.0 {
-                    u_cont / w.df.max_val(T::from_f64(1e-12))
-                } else {
-                    T::zero()
-                }
-            }
-        };
-
-        let mut pos_avg = T::zero();
-        let mut neg_avg = T::zero();
-        let mut cv = T::zero();
-        let mut dv = T::zero();
-        let mut fc = T::zero();
-        let mut fb = T::zero();
-
-        for _ in 0..max_iter {
-            let mut pos = T::zero();
-            let mut neg = T::zero();
-            for p in 0..np {
-                let c = c_slice.map_or_else(T::zero, |cs| cs[p]);
-                let e = v_slice[p] - u_k - c;
-                if e.val() > 0.0 {
-                    pos += e;
-                } else if e.val() < 0.0 {
-                    neg -= e;
-                }
-            }
-            pos_avg = pos * inv_np;
-            neg_avg = neg * inv_np;
-            if w.dt > 0.0 {
-                cv = w.cva_mult * pos_avg;
-                dv = w.dva_mult * neg_avg;
-                fc = w.fca_mult * pos_avg;
-                fb = w.fba_mult * neg_avg;
-            }
-            if matches!(funding_spec.close_out, XvaCloseOutConvention::Replacement) && w.dt > 0.0 {
-                let step_xva = cv - dv + fc - fb + co;
-                let next_u = (u_cont + step_xva) / w.df.max_val(T::from_f64(1e-12));
-                iterations += 1;
-                let diff = (next_u - u_k).abs().val();
-                u_k = next_u;
-                if diff < 1e-12 {
-                    break;
-                }
-            }
+            0
         }
-
-        epe[k] = pos_avg;
-        ene[k] = neg_avg;
-        u_by_step[k] = u_k;
-        if w.dt > 0.0 {
-            u_cont += cv - dv + fc - fb + co;
-            cva += cv;
-            dva += dv;
-            fca += fc;
-            fba += fb;
-            colva += co;
+    ];
+    for (k, w) in weights.iter().enumerate().rev() {
+        let values = ns_values.time_slice(0, k);
+        let mut col_pos = ExposureSum::new();
+        let mut col_neg = ExposureSum::new();
+        let paths = if let Some(cc) = collateral_cube {
+            for ((e, &v), &c) in residuals.iter_mut().zip(values).zip(cc.time_slice(0, k)) {
+                *e = v - c;
+                if c.val() > 0.0 {
+                    col_pos.push(c);
+                } else if c.val() < 0.0 {
+                    col_neg.push(-c);
+                }
+            }
+            &residuals[..]
+        } else {
+            values
+        };
+        let co = (spec.collateral_pay_spread * col_pos.per_path_with_zeros(inv_np)
+            + spec.collateral_rec_spread * col_neg.per_path_with_zeros(inv_np))
+            * w.col_scale;
+        let step = w.solve(paths, continuation, co, spec.close_out, mean, false);
+        if !step.report.finite()
+            || ![step.epe, step.ene, step.shift]
+                .iter()
+                .all(Real::all_lanes_finite)
+        {
+            return Err(CollateralAllocationError::NonFiniteValue(
+                "netting set close-out".into(),
+            ));
         }
+        if !step.converged {
+            return Err(CollateralAllocationError::InvalidAllocationInput(
+                "replacement close-out failed to converge".into(),
+            ));
+        }
+        record(k, step.epe, step.ene, step.shift);
+        continuation += step.report.total_xva;
+        report.accumulate(&step.report);
     }
+    let report = report.finish();
+    if !report.finite() {
+        return Err(CollateralAllocationError::NonFiniteValue(
+            "netting set XVA".into(),
+        ));
+    }
+    Ok(report)
+}
 
-    let report = BilateralXvaReport {
-        cva,
-        dva,
-        fca,
-        fba,
-        colva,
-        total_xva: cva - dva + fca - fba + colva,
-        fixed_point_iterations: iterations,
-    };
-    (report, epe, ene, u_by_step)
+/// Split one signed path contribution, retaining the equal-share rule for
+/// negligible denominators and the ordinary path order for normal amounts.
+fn allocate_weighted<T: Real>(
+    values: &[T],
+    amount: T,
+    net: Option<T>,
+    inv_m: T,
+    weight: impl Fn(T) -> T,
+    mut assign: impl FnMut(usize, T),
+) {
+    let mut denominator =
+        net.unwrap_or_else(|| values.iter().fold(T::zero(), |sum, &v| sum + weight(v)));
+    let mut numerator = amount;
+    if !denominator.all_lanes_finite() && net.is_none() {
+        let mut sum = ExposureSum::new();
+        for &v in values {
+            sum.push(weight(v));
+        }
+        denominator = sum.mean();
+        numerator *= inv_m;
+    }
+    if denominator.val().abs() <= 1e-12 {
+        let share = amount * inv_m;
+        for i in 0..values.len() {
+            assign(i, share);
+        }
+        return;
+    }
+    let ratio = numerator / denominator;
+    let scaled = !ratio.all_lanes_finite()
+        || (numerator.val() != 0.0 && ratio.val().abs() < f64::MIN_POSITIVE);
+    for (i, &v) in values.iter().enumerate() {
+        let w = weight(v);
+        let share = if scaled {
+            ql_math::scaled_math::mul_ratio(w, numerator, denominator)
+        } else {
+            ratio * w
+        };
+        assign(i, share);
+    }
 }
 
 /// Computes netting-set [`BilateralXvaReport`] and allocates EPE, ENE, CVA, DVA, FCA, FBA,
 /// and COLVA across the individual trades in `trade_cubes`.
+/// Both survival curves start at one at time zero and must be nonincreasing.
 ///
 /// For [`XvaAllocationMethod::MarginalPykhtinRosen`], [`XvaAllocationMethod::RelativeFairValueNet`],
 /// and [`XvaAllocationMethod::RelativeFairValueGross`], exact pathwise additive conservation
@@ -700,7 +755,10 @@ pub fn try_allocate_netting_set_xva<T: Real>(
     method: XvaAllocationMethod,
 ) -> Result<NettingSetXvaAllocationReport<T>, CollateralAllocationError> {
     ql_ad::TapeScope::rollback_on_err(|| {
-        let netted = net_trade_cubes(trade_cubes)?;
+        let mut totals = Vec::new();
+        let leave_one_out =
+            method == XvaAllocationMethod::IncrementalStandalone && trade_cubes.len() > 1;
+        let netted = net_trade_cubes(trade_cubes, leave_one_out.then_some(&mut totals))?;
         let nt = netted.times.len();
         let np = netted.n_paths;
         let m_trades = trade_cubes.len();
@@ -713,35 +771,22 @@ pub fn try_allocate_netting_set_xva<T: Real>(
                 ));
             }
         }
-        if discount_factors.len() != nt || cpty_survival.len() != nt || own_survival.len() != nt {
-            return Err(CollateralAllocationError::InvalidAllocationInput(
-                "discount_factors, cpty_survival, and own_survival must match cube.times.len()"
-                    .into(),
-            ));
-        }
-        if discount_factors
-            .iter()
-            .any(|d| !d.all_lanes_finite() || d.val() <= 0.0)
+        if discount_factors.len() != nt
+            || discount_factors
+                .iter()
+                .any(|d| !d.all_lanes_finite() || d.val() <= 0.0)
         {
             return Err(CollateralAllocationError::InvalidAllocationInput(
-                "discount_factors must be finite and strictly positive".into(),
+                "discount_factors must match the grid and be finite and strictly positive".into(),
             ));
         }
         for (slice, name) in [
             (cpty_survival, "cpty_survival"),
             (own_survival, "own_survival"),
         ] {
-            if slice
-                .iter()
-                .any(|s| !s.all_lanes_finite() || s.val() < 0.0 || s.val() > 1.0)
-            {
+            if !valid_survival_curve(&netted.times, slice) {
                 return Err(CollateralAllocationError::InvalidAllocationInput(format!(
-                    "{name} must be finite and lie in [0, 1]"
-                )));
-            }
-            if slice.windows(2).any(|w| w[1].val() > w[0].val() + 1e-12) {
-                return Err(CollateralAllocationError::InvalidAllocationInput(format!(
-                    "{name} must be non-increasing over time"
+                    "{name} must match the grid and be finite, nonnegative and nonincreasing from one at time zero"
                 )));
             }
         }
@@ -787,29 +832,40 @@ pub fn try_allocate_netting_set_xva<T: Real>(
             T::one() - own_recovery
         };
 
-        let weights = build_step_weights(
-            &netted.times,
-            discount_factors,
-            cpty_survival,
-            own_survival,
-            lgd_cpty,
+        let spec = BilateralFundingSpec {
+            lgd_counterparty: lgd_cpty,
             lgd_own,
+            ..*funding_spec
+        };
+        let weights: Vec<_> = (0..nt)
+            .map(|k| {
+                StepXvaWeights::new(
+                    &netted.times,
+                    k,
+                    discount_factors[k],
+                    cpty_survival,
+                    own_survival,
+                    &spec,
+                )
+            })
+            .collect();
+        let mut ns_epe = vec![T::zero(); nt];
+        let mut ns_ene = vec![T::zero(); nt];
+        let mut u_by_step = vec![T::zero(); nt];
+        let ns_report = evaluate_single_ns_xva(
+            &netted,
+            collateral_cube,
+            &weights,
             funding_spec,
-        );
-
-        let (ns_report, ns_epe, ns_ene, u_by_step) =
-            evaluate_single_ns_xva(&netted, collateral_cube, &weights, funding_spec);
-
-        // Standalone XVA per trade (uncollateralized standalone benchmark).
-        let mut standalone_reports = Vec::with_capacity(m_trades);
-        for tc in trade_cubes {
-            let (st_rep, _, _, _) = evaluate_single_ns_xva(tc, None, &weights, funding_spec);
-            standalone_reports.push(st_rep);
-        }
+            |k, epe, ene, shift| {
+                ns_epe[k] = epe;
+                ns_ene[k] = ene;
+                u_by_step[k] = shift;
+            },
+        )?;
 
         let inv_np = T::from_f64(1.0 / np as f64);
         let inv_m = T::from_f64(1.0 / m_trades as f64);
-        let zero_tol = 1e-12_f64;
 
         let mut alloc_epe = vec![vec![T::zero(); nt]; m_trades];
         let mut alloc_ene = vec![vec![T::zero(); nt]; m_trades];
@@ -833,23 +889,24 @@ pub fn try_allocate_netting_set_xva<T: Real>(
                     let mut loo_cube = NpvCube::<T>::try_new(1, netted.times.clone(), np)?;
                     for i in 0..m_trades {
                         let ti_data = &trade_cubes[i].data;
-                        for (dst, (&ns_v, &tr_v)) in loo_cube
-                            .data
-                            .iter_mut()
-                            .zip(netted.data.iter().zip(ti_data))
+                        // Keep the low part until the removed trade cancels.
+                        for ((dst, &net), &tr_v) in
+                            loo_cube.data.iter_mut().zip(&totals).zip(ti_data)
                         {
-                            *dst = ns_v - tr_v;
+                            let mut remaining = net;
+                            remaining.add(-tr_v);
+                            *dst = remaining.value();
                         }
-                        let (loo_rep, loo_epe, loo_ene, _) = evaluate_single_ns_xva(
+                        let loo_rep = evaluate_single_ns_xva(
                             &loo_cube,
                             collateral_cube,
                             &weights,
                             funding_spec,
-                        );
-                        for k in 0..nt {
-                            alloc_epe[i][k] = ns_epe[k] - loo_epe[k];
-                            alloc_ene[i][k] = ns_ene[k] - loo_ene[k];
-                        }
+                            |k, epe, ene, _| {
+                                alloc_epe[i][k] = ns_epe[k] - epe;
+                                alloc_ene[i][k] = ns_ene[k] - ene;
+                            },
+                        )?;
                         alloc_cva[i] = ns_report.cva - loo_rep.cva;
                         alloc_dva[i] = ns_report.dva - loo_rep.dva;
                         alloc_fca[i] = ns_report.fca - loo_rep.fca;
@@ -861,169 +918,90 @@ pub fn try_allocate_netting_set_xva<T: Real>(
             XvaAllocationMethod::MarginalPykhtinRosen
             | XvaAllocationMethod::RelativeFairValueNet
             | XvaAllocationMethod::RelativeFairValueGross => {
-                let mut v_i_buf = vec![T::zero(); m_trades];
-                for k in 0..nt {
-                    let w = &weights[k];
+                let mut values = vec![T::zero(); m_trades];
+                let mut positive = vec![ExposureSum::new(); m_trades];
+                let mut negative = vec![ExposureSum::new(); m_trades];
+                for (k, w) in weights.iter().enumerate() {
                     let v_ns_slice = netted.time_slice(0, k);
                     let c_slice = collateral_cube.map(|c| c.time_slice(0, k));
-                    let u_k = u_by_step[k];
-
-                    for p in 0..np {
-                        for i in 0..m_trades {
-                            v_i_buf[i] = trade_cubes[i].time_slice(0, k)[p];
-                        }
-                        let v_ns = v_ns_slice[p];
+                    let u = u_by_step[k];
+                    positive.fill(ExposureSum::new());
+                    negative.fill(ExposureSum::new());
+                    for (p, &net) in v_ns_slice.iter().enumerate() {
                         let c = c_slice.map_or_else(T::zero, |cs| cs[p]);
-                        let e_ns = v_ns - u_k - c;
-                        let e_pos = if e_ns.val() > 0.0 { e_ns } else { T::zero() };
-                        let e_neg = if e_ns.val() < 0.0 { -e_ns } else { T::zero() };
-
-                        match method {
-                            XvaAllocationMethod::MarginalPykhtinRosen => {
-                                let no_shift = c.val() == 0.0
-                                    && !c.has_nonzero_derivative_lanes()
-                                    && u_k.val() == 0.0
-                                    && !u_k.has_nonzero_derivative_lanes();
-                                if e_ns.val() > 0.0 {
-                                    if no_shift {
-                                        for i in 0..m_trades {
-                                            alloc_epe[i][k] += v_i_buf[i];
-                                        }
-                                    } else if v_ns.val().abs() <= zero_tol {
-                                        let share = e_pos * inv_m;
-                                        for row in &mut alloc_epe {
-                                            row[k] += share;
-                                        }
-                                    } else {
-                                        let ratio = e_pos / v_ns;
-                                        for i in 0..m_trades {
-                                            alloc_epe[i][k] += ratio * v_i_buf[i];
-                                        }
-                                    }
-                                } else if e_ns.val() < 0.0 {
-                                    if no_shift {
-                                        for i in 0..m_trades {
-                                            alloc_ene[i][k] -= v_i_buf[i];
-                                        }
-                                    } else if v_ns.val().abs() <= zero_tol {
-                                        let share = e_neg * inv_m;
-                                        for row in &mut alloc_ene {
-                                            row[k] += share;
-                                        }
-                                    } else {
-                                        let ratio = e_neg / v_ns;
-                                        for i in 0..m_trades {
-                                            alloc_ene[i][k] += ratio * v_i_buf[i];
-                                        }
-                                    }
-                                }
-                            }
-                            XvaAllocationMethod::RelativeFairValueNet => {
-                                if e_ns.val() > 0.0 {
-                                    let mut pos_sum = T::zero();
-                                    for &vi in &v_i_buf {
-                                        if vi.val() > 0.0 {
-                                            pos_sum += vi;
-                                        }
-                                    }
-                                    if pos_sum.val() > zero_tol {
-                                        let scale = e_pos / pos_sum;
-                                        for i in 0..m_trades {
-                                            if v_i_buf[i].val() > 0.0 {
-                                                alloc_epe[i][k] += scale * v_i_buf[i];
-                                            }
-                                        }
-                                    } else {
-                                        let share = e_pos * inv_m;
-                                        for row in &mut alloc_epe {
-                                            row[k] += share;
-                                        }
-                                    }
-                                } else if e_ns.val() < 0.0 {
-                                    let mut neg_sum = T::zero();
-                                    for &vi in &v_i_buf {
-                                        if vi.val() < 0.0 {
-                                            neg_sum -= vi;
-                                        }
-                                    }
-                                    if neg_sum.val() > zero_tol {
-                                        let scale = e_neg / neg_sum;
-                                        for i in 0..m_trades {
-                                            if v_i_buf[i].val() < 0.0 {
-                                                alloc_ene[i][k] -= scale * v_i_buf[i];
-                                            }
-                                        }
-                                    } else {
-                                        let share = e_neg * inv_m;
-                                        for row in &mut alloc_ene {
-                                            row[k] += share;
-                                        }
-                                    }
-                                }
-                            }
-                            XvaAllocationMethod::RelativeFairValueGross => {
-                                if e_ns.val() != 0.0 {
-                                    let mut gross_sum = T::zero();
-                                    for &vi in &v_i_buf {
-                                        gross_sum += abs_ad(vi);
-                                    }
-                                    if gross_sum.val() > zero_tol {
-                                        if e_ns.val() > 0.0 {
-                                            let scale = e_pos / gross_sum;
-                                            for i in 0..m_trades {
-                                                alloc_epe[i][k] += scale * abs_ad(v_i_buf[i]);
-                                            }
-                                        } else {
-                                            let scale = e_neg / gross_sum;
-                                            for i in 0..m_trades {
-                                                alloc_ene[i][k] += scale * abs_ad(v_i_buf[i]);
-                                            }
-                                        }
-                                    } else if e_ns.val() > 0.0 {
-                                        let share = e_pos * inv_m;
-                                        for row in &mut alloc_epe {
-                                            row[k] += share;
-                                        }
-                                    } else {
-                                        let share = e_neg * inv_m;
-                                        for row in &mut alloc_ene {
-                                            row[k] += share;
-                                        }
-                                    }
-                                }
-                            }
-                            XvaAllocationMethod::IncrementalStandalone => unreachable!(),
+                        let exposure = (net - c) - u;
+                        let allocate_colva = w.dt > 0.0 && c.val() != 0.0;
+                        if exposure.val() == 0.0 && !allocate_colva {
+                            continue;
+                        }
+                        for (value, trade) in values.iter_mut().zip(trade_cubes) {
+                            *value = trade.time_slice(0, k)[p];
                         }
 
-                        // Allocate pathwise COLVA contribution using exact additive weights.
-                        if w.dt > 0.0 && c.val() != 0.0 {
-                            let col_cost = if c.val() > 0.0 {
+                        if exposure.val() != 0.0 {
+                            let long = exposure.val() > 0.0;
+                            let sums = if long { &mut positive } else { &mut negative };
+                            let magnitude = abs_ad(exposure);
+                            let mut assign = |i: usize, share| sums[i].push(share);
+                            match method {
+                                XvaAllocationMethod::MarginalPykhtinRosen => {
+                                    let unshifted = c.val() == 0.0
+                                        && !c.has_nonzero_derivative_lanes()
+                                        && u.val() == 0.0
+                                        && !u.has_nonzero_derivative_lanes();
+                                    if unshifted {
+                                        for (i, &v) in values.iter().enumerate() {
+                                            assign(i, if long { v } else { -v });
+                                        }
+                                    } else {
+                                        allocate_weighted(
+                                            &values,
+                                            magnitude,
+                                            Some(net),
+                                            inv_m,
+                                            |v| v,
+                                            assign,
+                                        );
+                                    }
+                                }
+                                XvaAllocationMethod::RelativeFairValueNet => {
+                                    let directional = |v: T| {
+                                        let v = if long { v } else { -v };
+                                        if v.val() > 0.0 { v } else { T::zero() }
+                                    };
+                                    allocate_weighted(
+                                        &values,
+                                        magnitude,
+                                        None,
+                                        inv_m,
+                                        directional,
+                                        assign,
+                                    );
+                                }
+                                XvaAllocationMethod::RelativeFairValueGross => {
+                                    allocate_weighted(
+                                        &values, magnitude, None, inv_m, abs_ad, assign,
+                                    );
+                                }
+                                XvaAllocationMethod::IncrementalStandalone => unreachable!(),
+                            }
+                        }
+                        if allocate_colva {
+                            let cost = if c.val() > 0.0 {
                                 funding_spec.collateral_pay_spread * c
                             } else {
                                 funding_spec.collateral_rec_spread * (-c)
                             } * w.col_scale
                                 * inv_np;
-                            let mut gross_sum = T::zero();
-                            for &vi in &v_i_buf {
-                                gross_sum += abs_ad(vi);
-                            }
-                            if gross_sum.val() > zero_tol {
-                                let scale = col_cost / gross_sum;
-                                for i in 0..m_trades {
-                                    alloc_colva[i] += scale * abs_ad(v_i_buf[i]);
-                                }
-                            } else {
-                                let share = col_cost * inv_m;
-                                for slot in &mut alloc_colva {
-                                    *slot += share;
-                                }
-                            }
+                            allocate_weighted(&values, cost, None, inv_m, abs_ad, |i, share| {
+                                alloc_colva[i] += share;
+                            });
                         }
                     }
 
                     for i in 0..m_trades {
-                        alloc_epe[i][k] *= inv_np;
-                        alloc_ene[i][k] *= inv_np;
+                        alloc_epe[i][k] = positive[i].per_path_with_zeros(inv_np);
+                        alloc_ene[i][k] = negative[i].per_path_with_zeros(inv_np);
                         if w.dt > 0.0 {
                             alloc_cva[i] += w.cva_mult * alloc_epe[i][k];
                             alloc_dva[i] += w.dva_mult * alloc_ene[i][k];
@@ -1039,11 +1017,27 @@ pub fn try_allocate_netting_set_xva<T: Real>(
         for i in 0..m_trades {
             let total_xva =
                 alloc_cva[i] - alloc_dva[i] + alloc_fca[i] - alloc_fba[i] + alloc_colva[i];
-            if !total_xva.all_lanes_finite() {
+            if !total_xva.all_lanes_finite()
+                || alloc_epe[i]
+                    .iter()
+                    .chain(&alloc_ene[i])
+                    .any(|x| !x.all_lanes_finite())
+            {
                 return Err(CollateralAllocationError::NonFiniteValue(format!(
-                    "allocated total XVA for trade {i}"
+                    "allocated XVA or exposure for trade {i}"
                 )));
             }
+            let standalone = if m_trades == 1 && collateral_cube.is_none() {
+                ns_report
+            } else {
+                evaluate_single_ns_xva(
+                    &trade_cubes[i],
+                    None,
+                    &weights,
+                    funding_spec,
+                    |_, _, _, _| {},
+                )?
+            };
             trade_allocations.push(TradeXvaAllocation {
                 trade_index: i,
                 allocated_epe: std::mem::take(&mut alloc_epe[i]),
@@ -1054,10 +1048,10 @@ pub fn try_allocate_netting_set_xva<T: Real>(
                 fba: alloc_fba[i],
                 colva: alloc_colva[i],
                 total_xva,
-                standalone_cva: standalone_reports[i].cva,
-                standalone_dva: standalone_reports[i].dva,
-                standalone_fca: standalone_reports[i].fca,
-                standalone_fba: standalone_reports[i].fba,
+                standalone_cva: standalone.cva,
+                standalone_dva: standalone.dva,
+                standalone_fca: standalone.fca,
+                standalone_fba: standalone.fba,
             });
         }
 

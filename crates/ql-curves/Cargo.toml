@@ -6,13 +6,16 @@ repository.workspace = true
 description = "Multi-curve OIS/IBOR discount and forward curve bootstrapping with IFT sensitivities"
 keywords = ["finance", "quantitative"]
 categories = ["finance", "mathematics"]
+
 [dependencies]
 thiserror.workspace = true
 nalgebra.workspace = true
 ql-ad.workspace = true
 ql-time.workspace = true
 ql-math.workspace = true
+ql-vol.workspace = true
 
 [lib]
+bench = false
 test = false
 doctest = false

@@ -71,6 +71,52 @@ fn coterminal_bootstrap_recovers_sub_epsilon_forwards_and_quote_risk() {
 }
 
 #[test]
+fn nested_par_risk_survives_cancellation_in_the_floating_leg() {
+    use ql_ad::{Jet1, Real};
+    use ql_rates::ForwardDynamics;
+    type J = Jet1<Jet1<Dual2<1>>>;
+    let c = J::from_f64;
+    for x in [0.99, 1., 1.000001] {
+        let z = J::variable(Jet1::variable(Dual2::variable(x, 0)));
+        let curve = TenorCurve::from_forwards(&[1.; 2], &[c(-0.5), z]).unwrap();
+        // S = (x−1)/(2(x+2)), including when both legs have zero PV.
+        let den = x + 2.;
+        let third = 9. / den.powi(4);
+        let fourth = -36. / den.powi(5);
+        for price in [
+            curve.swap_rate(0, 2).unwrap(),
+            curve.coterminal_swap_rates(0).unwrap()[0],
+        ] {
+            near(price.dv.v.d2[0][0], third, 2e-15);
+            near(price.dv.dv.d2[0][0], fourth, 2e-15);
+        }
+        let mapped = curve
+            .swap_factor_root(0, 2, 1, &[c(0.), c(1.)], &ForwardDynamics::Normal, None)
+            .unwrap();
+        for g in [curve.swap_forward_gradient(0, 2).unwrap()[1], mapped[0]] {
+            near(g.dv.v.d2[0][0], fourth, 2e-15);
+            near(g.dv.dv.d2[0][0], 180. / den.powi(6), 2e-15);
+        }
+    }
+}
+
+#[test]
+fn nested_par_jacobian_preserves_the_small_coupon_in_disparate_units() {
+    use ql_ad::{Jet1, Real};
+    type J = Jet1<Dual2<1>>;
+    let z = J::variable(Dual2::variable(0., 0));
+    let (a, b) = (2_f64.powi(500), 2_f64.powi(920));
+    let x = (z + 3.) / a;
+    let y = (z - 0.75) / b;
+    let curve = TenorCurve::from_forwards(&[a, b], &[x, y]).unwrap();
+    let g = curve.swap_forward_gradient(0, 2).unwrap()[1];
+    // dS/dy = (4 + z + a/b) / (1 + (0.25 + z)a/b)^2.
+    let ratio = a / b;
+    near(g.dv.d2[0][0] / (ratio * ratio), 18., 1e-13);
+    assert_eq!(g.val(), 4.);
+}
+
+#[test]
 fn swap_jacobian_and_mixed_hessian_match_repricing() {
     type D = Dual2<4>;
     let f: [_; 4] = std::array::from_fn(|i| D::variable(F[i], i));

@@ -119,9 +119,7 @@ impl<T: Real> DatedEnergySwap<T> {
     {
         TapeScope::rollback_on_err(|| {
             let mut terms = Vec::new();
-            let swap = self.price_with_pv_terms::<true>(m, dates, &mut fx, |q, x, d, r, k| {
-                terms.push((k, [q, x, d, r]));
-            })?;
+            let swap = self.price_with_pv_terms(m, dates, &mut fx, &mut terms)?;
             let first_fee = terms.len();
             let mut reports = Vec::new();
             for (fee_index, fee) in fees.iter().enumerate() {
@@ -221,11 +219,16 @@ impl<T: Real> DatedEnergySwap<T> {
                 });
                 terms.push(row);
             }
+            let npv = if first_fee == terms.len() {
+                swap.npv
+            } else {
+                total(&terms)?
+            };
             Ok(CostedEnergySwapValue {
                 swap,
                 fees: reports,
                 fee_pv: total(&terms[first_fee..])?,
-                npv: total(&terms)?,
+                npv,
             })
         })
     }

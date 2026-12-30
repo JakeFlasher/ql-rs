@@ -21,7 +21,7 @@
 //!   $z_{t, i} = r_{t, i} / \sigma_{t, i}$, and scales by the effective forecast
 //!   volatility $\sigma_{\mathrm{eff}, T, i} = \max(\sigma_{T, i}, \sigma_{\mathrm{floor}})$
 //!   to form $\tilde{r}_{t, i} = z_{t, i} \sigma_{\mathrm{eff}, T, i}$,
-//!   preserving the full empirical cross-factor copula and tail dependence, and
+//!   preserving the same-day pairing of standardized shocks, and
 //!   evaluates portfolio losses $\tilde{L}_t(\Delta) = -\sum_i \Delta_i \tilde{r}_{t, i}$.
 //! - **Portfolio-level FHS** ([`FhsScalingMode::PortfolioLevel`]): normalizes
 //!   exposures to the unit direction $\hat{\Delta} = \Delta / \|\Delta\|_2$,
@@ -33,9 +33,9 @@
 //!   guaranteeing exact degree-1 positive homogeneity, unit consistency with
 //!   `FactorLevel` `vol_floor`/`omega`, and exact Euler additivity.
 //!
-//! Variance recursions are normalized by a constant primal scale $S$ so neither
-//! tiny ($10^{-150}$) nor huge ($10^{150}$) return/position magnitudes overflow
-//! or underflow while preserving exact automatic derivatives.
+//! Each historical volatility uses the stipulated initialization sample and
+//! the shocks strictly before that date. Local scaling keeps a later large
+//! observation from erasing an earlier small variance.
 //!
 //! ## Smooth L-Estimators & Canonical Tie Symmetry
 //!
@@ -50,15 +50,20 @@
 //!   incomplete beta weights $W_k(\alpha) = I_{k/N}(a, b) - I_{(k-1)/N}(a, b)$
 //!   with $a = (N+1)\alpha, b = (N+1)(1-\alpha)$ for VaR, and spectral integrated
 //!   weights $\widetilde{W}_k(\alpha) = \frac{1}{1-\alpha} \int_\alpha^1 W_k(u)\,du$
-//!   evaluated via adaptive composite Gauss–Legendre quadrature with monotone
-//!   isotonic projection (PAVA) for ES, guaranteeing strict coherence,
+//!   evaluated by composite Gauss–Legendre quadrature. Isotonic projection
+//!   makes the ES weights non-decreasing, ensuring coherence,
 //!   $\mathrm{ES} \ge \mathrm{VaR}$, and positive homogeneity of degree 1.
 //!
 //! Exact primal ties in sorted losses average their order-statistic weights
 //! across each tie group so permutation symmetry holds identically across all
-//! AD derivative lanes.
+//! AD derivative lanes. Coherence here applies to ES on a fixed sample of
+//! losses. Portfolio-dependent filtering and APC overlays can change those
+//! properties.
 //!
 //! ## EMIR RTS 153/2013 Article 28 APC Tools
+//!
+//! These are configurable scenarios for linear exposures. See [`ApcTool`]
+//! for minimum weights and data requirements.
 //!
 //! - [`ApcTool::None`]: raw FHS margin without APC overlay.
 //! - [`ApcTool::MarginBuffer`] (Art. 28(1)(a)): applies
@@ -77,12 +82,16 @@
 //!   $h_\varepsilon(A, B) = \frac{1}{2}(A + B + \sqrt{(A - B)^2 + 4\varepsilon^2 A_+ B_+})$
 //!   ($A_+ = \max(A, 0)$) for `floor_smoothing_eps` $\varepsilon \in (0, 1)$,
 //!   preserving $h_\varepsilon(A, B) \ge \max(A, B)$ on all of $\mathbb{R}^2$,
-//!   exact positive homogeneity, coherence, Euler additivity, and smooth `Dual2`
+//!   exact positive homogeneity, Euler additivity, and smooth `Dual2`
 //!   Hessians across the positive-orthant floor kink.
 
-use ql_ad::{Real, TapeScope};
-use ql_math::quadrature::gauss_legendre;
-use ql_math::{lgamma_f64, try_incomplete_beta_f64};
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
+use ql_math::{
+    quadrature::gauss_legendre,
+    sample_moments::{AntitheticMean, OrderedRiskSum},
+    scaled_math::{mul_ratio, scaled_mul_ratio, scaled_sqrt},
+    try_incomplete_beta_f64,
+};
 use thiserror::Error;
 
 /// Default RiskMetrics daily EWMA decay factor ($\lambda = 0.94$).
@@ -187,7 +196,8 @@ pub enum GarchInitMode {
 pub enum FhsScalingMode {
     /// Filter each risk factor $i$'s volatility $\sigma_{t, i}$ independently and
     /// form rescaled factor returns $\tilde{r}_{t, i} = (r_{t, i} / \sigma_{t, i}) \sigma_{\mathrm{eff}, T, i}$,
-    /// preserving historical cross-factor copula and tail dependence.
+    /// preserving the joint ranks of standardized residuals. The ranks of
+    /// the original returns can change during standardization.
     #[default]
     FactorLevel,
     /// Filter the unit-direction portfolio loss series $\ell_t(\hat{\Delta}) = -\sum_i \hat{\Delta}_i r_{t, i}$
@@ -210,10 +220,11 @@ pub enum MarginMeasure {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum QuantileMethod {
     /// Linear-interpolated empirical order statistic (Type 7) for VaR and exact
-    /// Acerbi–Tasche empirical tail average for Expected Shortfall.
+    /// Acerbi–Tasche empirical tail average for Expected Shortfall. Both
+    /// retain fractional ranks for the supplied binary64 confidence.
     Empirical,
     /// Harrell–Davis (1982) smooth regularized-incomplete-beta L-estimator for VaR
-    /// and composite Gauss–Legendre integrated spectral L-estimator for ES.
+    /// and an integrated, monotonically projected L-estimator for ES.
     #[default]
     HarrellDavis,
 }
@@ -243,7 +254,12 @@ impl Default for MarginBufferDynamics {
     }
 }
 
-/// EMIR RTS 153/2013 Article 28 Anti-Procyclicality (APC) overlay tool.
+/// Configurable anti-procyclicality scenarios. Article 28(1) of EU 153/2013
+/// prescribes a buffer of at least 25%, stressed observations with at least
+/// 25% weight, or a ten-year lookback floor. Callers supply any applicable
+/// minimums and history. The stressed scenario blends two margins without
+/// reweighting individual observations. The model accepts illustrative inputs
+/// and cannot verify the length of an undated history.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum ApcTool<T: Real = f64> {
     /// No APC overlay ($\mathrm{IM}_{\mathrm{APC}} = \mathrm{IM}_{\mathrm{FHS}}$).
@@ -452,7 +468,8 @@ pub struct FhsMarginReport<T: Real = f64> {
     pub raw_initial_margin: T,
     /// Post-APC initial margin $\mathrm{IM}_{\mathrm{APC}}$ (equals `raw_initial_margin` when `ApcTool::None`).
     pub apc_initial_margin: T,
-    /// Incremental APC add-on $\mathrm{IM}_{\mathrm{APC}} - \mathrm{IM}_{\mathrm{FHS}}$.
+    /// Incremental APC add-on evaluated before rounding the two margin levels.
+    /// $\mathrm{IM}_{\mathrm{APC}} - \mathrm{IM}_{\mathrm{FHS}}$.
     pub apc_addon: T,
     /// Auxiliary stressed margin (`StressedWeight`) or lookback floor margin (`LookbackFloor`), if any.
     pub stressed_or_floor_margin: Option<T>,
@@ -464,7 +481,9 @@ pub struct FhsMarginReport<T: Real = f64> {
     pub raw_euler_allocations: Vec<T>,
     /// Effective forecast volatilities (`n_factors` entries in `FactorLevel`, `1` entry in `PortfolioLevel`).
     pub forecast_volatilities: Vec<T>,
-    /// Final scenario L-estimator weights $w_t$ (in original chronological order, summing to `1.0`).
+    /// Live, pre-overlay scenario weights in chronological order. Displayed
+    /// probabilities are rounded to binary64. Signed tail cash and risk can
+    /// retain more precision than a dot product of these rounded values.
     pub scenario_weights: Vec<f64>,
     /// Applied horizon scaling factor $\sqrt{\mathrm{mpor\_days}}$.
     pub mpor_scale: f64,
@@ -473,7 +492,7 @@ pub struct FhsMarginReport<T: Real = f64> {
 /// Procyclicality and backtesting summary metrics for a rolling margin time series.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProcyclicalityMetrics {
-    /// Ratio $\max_t \mathrm{IM}_t / \min_t \mathrm{IM}_t$ (`1.0` if identically zero, `inf` if min $\le 0 <$ max).
+    /// Ratio $\max_t \mathrm{IM}_t / \min_t \mathrm{IM}_t$ (`1.0` on a flat path, `inf` for a varying path with minimum $\le 0$).
     pub peak_to_trough_ratio: f64,
     /// Minimum margin over the rolling path.
     pub min_margin: f64,
@@ -566,7 +585,7 @@ pub fn smooth_homogeneous_max<T: Real>(a: T, b: T, eps: f64) -> Result<T, FhsMar
                 reason: format!("smoothing eps must be finite and in [0, 1), got {eps}"),
             });
         }
-        let val = smooth_max_with_partials(a, b, eps).0;
+        let val = smooth_max_with_partials(a, b, eps).value;
         ensure_finite(val, "smooth_homogeneous_max")?;
         Ok(val)
     })
@@ -594,56 +613,107 @@ fn ensure_slice_finite<T: Real>(xs: &[T], context: &str) -> Result<(), FhsMargin
     Ok(())
 }
 
-/// Computes `(h_eps(a, b), dh/da, dh/db)` in scale-safe `<T: Real>` arithmetic.
-#[inline]
-fn smooth_max_with_partials<T: Real>(a: T, b: T, eps: f64) -> (T, T, T) {
-    let av = a.val();
-    let bv = b.val();
-    if eps == 0.0 || av <= 0.0 || bv <= 0.0 {
-        return if av > bv {
-            (a, T::one(), T::zero())
-        } else if bv > av {
-            (b, T::zero(), T::one())
+struct Floor<T> {
+    value: T,
+    addon: T,
+    live_weight: T,
+    floor_weight: T,
+}
+
+// For positive a,b, the larger root h satisfies (h-a)(h-b) = eps² a b.
+// Compute each gap directly. h can round to a or b while the gap remains payable.
+fn smooth_max_with_partials<T: Real>(a: T, b: T, eps: f64) -> Floor<T> {
+    let (x, y) = (a.val(), b.val());
+    if eps == 0.0 || x <= 0.0 || y <= 0.0 {
+        let (value, live_weight) = if x > y {
+            (a, T::one())
+        } else if x < y {
+            (b, T::zero())
         } else {
-            let half = T::from_f64(0.5);
-            let midpoint = if av.abs() > f64::MAX * 0.5 {
-                a * 0.5 + b * 0.5
-            } else {
-                (a + b) * 0.5
-            };
-            (midpoint, half, half)
+            let half = ScaledJetCoeff::from_f64(0.5);
+            (
+                T::sum_products(&[(half, [a]), (half, [b])]),
+                T::from_f64(0.5),
+            )
+        };
+        return Floor {
+            value,
+            addon: value - a,
+            live_weight,
+            floor_weight: T::one() - live_weight,
         };
     }
-
-    let scale = av.max(bv);
-    let ua = a / scale;
-    let ub = b / scale;
-    let diff = ua - ub;
-    let sum = ua + ub;
-    let e2 = eps * eps;
-    let one_minus_e2 = 1.0 - e2;
-    if av == bv {
-        // The root and both partials need only their quadratic terms at an exact tie.
-        // This avoids squaring tiny eps and differentiating its reciprocal.
-        let base = sum * eps;
-        let correction = (diff * diff * (0.5 * one_minus_e2)) / base;
-        let r = base + correction;
-        let slope = (diff * one_minus_e2) / base;
-        let common = T::from_f64(1.0 + eps) - correction / sum;
-        return (
-            (sum + r) * 0.5 * scale,
-            (common + slope) * 0.5,
-            (common - slope) * 0.5,
-        );
+    let of = ScaledJetCoeff::from_f64;
+    let [x, y] = [x, y].map(of);
+    let z = of(eps) * eps;
+    let d = x - y;
+    let r = scaled_sqrt(d * d + z * x * y * 4.);
+    let (u, v) = if a.val() >= b.val() {
+        let gap = z * x * y * 2. / (r + d);
+        (gap, gap + d)
+    } else {
+        let gap = z * x * y * 2. / (r - d);
+        (gap - d, gap)
+    };
+    let gx = (v + z * y) / r;
+    let gy = (u + z * x) / r;
+    let complement = of(1. - eps) * (1. + eps);
+    let h = x + u;
+    let mut floor = Floor {
+        value: T::from_f64(h.to_f64()),
+        addon: T::from_f64(u.to_f64()),
+        live_weight: T::from_f64(gx.to_f64()),
+        floor_weight: T::from_f64(gy.to_f64()),
+    };
+    if T::derivative_order() == 0 {
+        return floor;
     }
-    // On (0, inf)^2, (1 - eps^2)(a - b)^2 + eps^2(a + b)^2 == (a - b)^2 + 4 eps^2 a b > 0.
-    let q = diff * diff * one_minus_e2 + sum * sum * e2;
-    let r = q.sqrt();
-    let val = (sum + r) * 0.5 * scale;
-    let inv_r = T::one() / r;
-    let da = (T::one() + (diff * one_minus_e2 + sum * e2) * inv_r) * 0.5;
-    let db = (T::one() + (sum * e2 - diff * one_minus_e2) * inv_r) * 0.5;
-    (val, da, db)
+
+    // Write the root at the perturbed point as r + L + 2c, where L is
+    // its linear part. Then c = k * transverse² - (L + c) c / r.
+    // The correction starts at degree two. Each substitution gives one
+    // more Taylor order and its differentiated form gives the allocations.
+    let [da, db] = [a - a.val(), b - b.val()];
+    let project = |p, q| T::sum_products(&[(p, [da]), (q, [db])]);
+    let inv = of(1.) / r;
+    let [lx, ly] = [(d + z * y * 2.) * inv * inv, (z * x * 2. - d) * inv * inv];
+    let m = of(a.val().max(b.val()));
+    let [tx, ty] = [-y / m, x / m];
+    let transverse = project(tx, ty);
+    let k = z * complement * m * m * inv * inv * inv;
+    let mut c = T::zero();
+    for _ in 1..T::derivative_order() {
+        c = T::sum_products(&[
+            (k, [transverse, transverse]),
+            (-lx, [da, c]),
+            (-ly, [db, c]),
+            (-inv, [c, c]),
+        ]);
+    }
+    let slope = |t: ScaledJetCoeff, l: ScaledJetCoeff| {
+        let mut dc = T::zero();
+        for _ in 0..T::derivative_order() {
+            dc = T::sum_products(&[
+                (k * t * 2., [transverse, T::one()]),
+                (-l, [c, T::one()]),
+                (-lx, [da, dc]),
+                (-ly, [db, dc]),
+                (-inv * 2., [c, dc]),
+            ]);
+        }
+        dc
+    };
+    floor.value += project(gx, gy) + c;
+    floor.addon += project(-u * complement * y / h / r, gy) + c;
+    floor.live_weight += slope(tx, lx);
+    floor.floor_weight += slope(ty, ly);
+    floor
+}
+
+// Use the same signed blend for pricing, allocations and rolling paths.
+fn blend<T: Real>(a: T, b: T, w: T) -> T {
+    let one = ScaledJetCoeff::from_f64(1.);
+    T::sum_products(&[(one, [a, T::one()]), (-one, [a, w]), (one, [b, w])])
 }
 
 // ---------------------------------------------------------------------------
@@ -674,12 +744,9 @@ fn weight_buffer(n: usize, confidence: f64) -> Result<Vec<f64>, FhsMarginError> 
 /// for Type-7 linear-interpolated empirical VaR at confidence level `confidence`.
 pub fn empirical_var_weights(n: usize, confidence: f64) -> Result<Vec<f64>, FhsMarginError> {
     let mut w = weight_buffer(n, confidence)?;
-    let p = confidence * ((n - 1) as f64);
-    let k0 = (p.floor() as usize).min(n - 2);
-    let k1 = k0 + 1;
-    let gamma = (p - (k0 as f64)).clamp(0.0, 1.0);
-    w[k0] = 1.0 - gamma;
-    w[k1] = gamma;
+    let (k, left, right) = order_cutoff(n - 1, confidence);
+    w[k] = left;
+    w[k + 1] = right;
     Ok(w)
 }
 
@@ -693,120 +760,82 @@ pub fn empirical_var_weights(n: usize, confidence: f64) -> Result<Vec<f64>, FhsM
 /// $n \ge 2$ and $\alpha \in (0, 1)$, and define a coherent (subadditive) risk measure.
 pub fn empirical_es_weights(n: usize, confidence: f64) -> Result<Vec<f64>, FhsMarginError> {
     let mut w = weight_buffer(n, confidence)?;
-    let nf = n as f64;
-    let tail_mass = nf * (1.0 - confidence);
-    let na = nf * confidence;
-    let m = (na.floor() as usize).min(n - 1);
-    let frac = ((m as f64) + 1.0 - na).clamp(0.0, 1.0);
-    let inv_tail = 1.0 / tail_mass;
-
-    w[m] = frac * inv_tail;
-    for wk in &mut w[(m + 1)..n] {
-        *wk = inv_tail;
-    }
-    let sum: f64 = w.iter().sum();
-    if sum > 0.0 {
-        for wk in &mut w {
-            *wk /= sum;
-        }
+    let (k, frac, _) = order_cutoff(n, confidence);
+    if k == n - 1 {
+        w[k] = 1.;
+    } else {
+        let nf = n as f64;
+        let mass = (-nf).mul_add(confidence, nf);
+        w[k] = frac / mass;
+        w[k + 1..].fill(mass.recip());
     }
     Ok(w)
 }
 
-/// Evaluates regularized incomplete beta $I_x(a, b)$ using `ql_math::try_incomplete_beta_f64`,
-/// short-circuiting far-tail underflow (`log_bt < -745.0`) to exact `0.0` or `1.0` without
-/// invoking the continued fraction.
-#[inline]
-fn reg_inc_beta_fast(a: f64, b: f64, x: f64, log_beta_norm: f64) -> Result<f64, FhsMarginError> {
-    if x <= 0.0 {
-        return Ok(0.0);
+// The supplied binary64 confidence determines a fractional order statistic.
+// Compute both distances independently even if n*p rounds to an integer.
+fn order_cutoff(n: usize, p: f64) -> (usize, f64, f64) {
+    let m = n as f64;
+    let mut k = ((p * m).floor() as usize).min(n - 1);
+    if m.mul_add(p, -(k as f64)) < 0. {
+        k -= 1;
     }
-    if x >= 1.0 {
-        return Ok(1.0);
-    }
-    let log_bt = log_beta_norm + a * x.ln() + b * (-x).ln_1p();
-    if log_bt < -745.0 {
-        return Ok(if x < (a + 1.0) / (a + b + 2.0) {
-            0.0
-        } else {
-            1.0
-        });
-    }
-    try_incomplete_beta_f64(a, b, x).map_err(|e| FhsMarginError::NumericalFailure {
-        context: format!("incomplete beta I_{x:.6}({a:.4}, {b:.4}): {e}"),
-    })
+    (
+        k,
+        (-m).mul_add(p, (k + 1) as f64),
+        m.mul_add(p, -(k as f64)),
+    )
 }
 
-/// Accumulates `scale * W_k(u)` into `out[0..n]` where $W_k(u)$ are exact Harrell–Davis
-/// weights at quantile level `u` with upper-tail complement `q = 1 - u`, expanding outward
-/// from $k_0 = \lfloor n u \rfloor$ and using $I_{1-x}(b, a)$ for full 53-bit precision near `1.0`.
+// Walk from the central rank toward each endpoint. The upper side uses
+// the reflected beta distribution to keep the small tail probability.
+fn accumulate_beta_tail<'a>(
+    bins: impl ExactSizeIterator<Item = &'a mut f64>,
+    a: f64,
+    b: f64,
+    n: f64,
+    scale: f64,
+) -> Result<f64, FhsMarginError> {
+    let cdf = |i: usize| {
+        let x = i as f64 / n;
+        try_incomplete_beta_f64(a, b, x).map_err(|e| FhsMarginError::NumericalFailure {
+            context: format!("incomplete beta I_{x:.6}({a:.4}, {b:.4}): {e}"),
+        })
+    };
+    let mass = cdf(bins.len())?;
+    let mut remaining = mass;
+    for (i, slot) in (0..bins.len()).rev().zip(bins) {
+        if remaining == 0. {
+            break;
+        }
+        let next = cdf(i)?;
+        *slot += scale * (remaining - next).max(0.);
+        remaining = next;
+    }
+    Ok(mass)
+}
+
 fn accumulate_harrell_davis_weights(
-    n: usize,
     u: f64,
     q: f64,
     scale: f64,
     out: &mut [f64],
 ) -> Result<(), FhsMarginError> {
-    debug_assert_eq!(out.len(), n);
-    let nf = n as f64;
-    let np1 = (n + 1) as f64;
-    let a = np1 * u;
-    let b = np1 * q;
-    let log_beta_norm = lgamma_f64(a + b) - lgamma_f64(a) - lgamma_f64(b);
-
-    let k0 = ((nf * u).floor() as usize).min(n - 1);
-    let c_right = if k0 > 0 {
-        reg_inc_beta_fast(a, b, (k0 as f64) / nf, log_beta_norm)?
-    } else {
-        0.0
-    };
-    let s_left = if k0 + 1 < n {
-        reg_inc_beta_fast(b, a, ((n - 1 - k0) as f64) / nf, log_beta_norm)?
-    } else {
-        0.0
-    };
-    out[k0] += scale * (1.0 - c_right - s_left).max(0.0);
-
-    let mut cur_c = c_right;
-    for k in (0..k0).rev() {
-        if cur_c == 0.0 {
-            break;
-        }
-        let prev_c = if k > 0 {
-            reg_inc_beta_fast(a, b, (k as f64) / nf, log_beta_norm)?
-        } else {
-            0.0
-        };
-        out[k] += scale * (cur_c - prev_c).max(0.0);
-        cur_c = prev_c;
-    }
-
-    let mut cur_s = s_left;
-    for (k, slot) in out.iter_mut().enumerate().skip(k0 + 1) {
-        if cur_s == 0.0 {
-            break;
-        }
-        let next_s = if k + 1 < n {
-            reg_inc_beta_fast(b, a, ((n - 1 - k) as f64) / nf, log_beta_norm)?
-        } else {
-            0.0
-        };
-        *slot += scale * (cur_s - next_s).max(0.0);
-        cur_s = next_s;
-    }
+    let n = out.len();
+    let a = (n + 1) as f64 * u;
+    let b = (n + 1) as f64 * q;
+    let k = ((n as f64 * u) as usize).min(n - 1);
+    let left = accumulate_beta_tail(out[..k].iter_mut().rev(), a, b, n as f64, scale)?;
+    let right = accumulate_beta_tail(out[k + 1..].iter_mut(), b, a, n as f64, scale)?;
+    out[k] += scale * (1. - left - right).max(0.);
     Ok(())
 }
 
-/// Computes exact Harrell–Davis (1982, Biometrika) quantile L-estimator weights
-/// $W_k = I_{k/n}((n+1)\alpha, (n+1)(1-\alpha)) - I_{(k-1)/n}((n+1)\alpha, (n+1)(1-\alpha))$
-/// on ascending order statistics $L_{(1)} \le \dots \le L_{(n)}$.
-pub fn harrell_davis_var_weights(n: usize, confidence: f64) -> Result<Vec<f64>, FhsMarginError> {
-    let mut w = weight_buffer(n, confidence)?;
-    accumulate_harrell_davis_weights(n, confidence, 1.0 - confidence, 1.0, &mut w)?;
+fn normalized_hd_weights(mut w: Vec<f64>) -> Result<Vec<f64>, FhsMarginError> {
     let sum: f64 = w.iter().sum();
-    if !sum.is_finite() || sum <= 0.0 {
+    if !sum.is_finite() || sum <= 0. {
         return Err(FhsMarginError::NumericalFailure {
-            context: format!("Harrell-Davis VaR weights sum non-positive ({sum})"),
+            context: format!("Harrell-Davis weights sum non-positive ({sum})"),
         });
     }
     for wk in &mut w {
@@ -815,9 +844,19 @@ pub fn harrell_davis_var_weights(n: usize, confidence: f64) -> Result<Vec<f64>, 
     Ok(w)
 }
 
+/// Computes exact Harrell–Davis (1982, Biometrika) quantile L-estimator weights
+/// $W_k = I_{k/n}((n+1)\alpha, (n+1)(1-\alpha)) - I_{(k-1)/n}((n+1)\alpha, (n+1)(1-\alpha))$
+/// on ascending order statistics $L_{(1)} \le \dots \le L_{(n)}$.
+pub fn harrell_davis_var_weights(n: usize, confidence: f64) -> Result<Vec<f64>, FhsMarginError> {
+    let mut w = weight_buffer(n, confidence)?;
+    accumulate_harrell_davis_weights(confidence, 1. - confidence, 1., &mut w)?;
+    normalized_hd_weights(w)
+}
+
 /// Projects `w` onto the non-decreasing cone $0 \le w_0 \le \dots \le w_{n-1}$ via
-/// Pool Adjacent Violators (PAVA), preserving $\sum_k w_k$ identically while eliminating
-/// floating-point jitter on flat spectral plateaus so subadditivity holds bit-for-bit.
+/// Pool Adjacent Violators (PAVA). The integrated weights may decrease
+/// across some ranks, especially at low confidence. Pooling adjacent
+/// violations keeps the resulting loss spectrum non-decreasing.
 fn pava_non_decreasing(w: &mut [f64]) {
     let n = w.len();
     if n <= 1 {
@@ -850,13 +889,13 @@ fn pava_non_decreasing(w: &mut [f64]) {
     }
 }
 
-/// Computes smooth coherent Harrell–Davis Expected Shortfall weights on ascending order
-/// statistics $L_{(1)} \le \dots \le L_{(n)}$:
+/// Computes normalized isotonic projections of integrated Harrell–Davis
+/// weights on ascending losses. Before projection these are
 ///
 /// $$\widetilde{W}_k(\alpha) = \frac{1}{1-\alpha}\int_\alpha^1 W_k(u)\,du,$$
 ///
-/// integrated via adaptive composite Gauss–Legendre quadrature (`ql_math::quadrature::gauss_legendre(24)`)
-/// with boundary-layer grading near $u = 1$, followed by isotonic PAVA projection and normalization.
+/// evaluated by 24-point composite Gauss–Legendre quadrature with finer
+/// intervals near $u = 1$.
 ///
 /// Guaranteed properties for all $n \ge 2$ and $\alpha \in (0, 1)$:
 /// - $0 \le \widetilde{W}_0 \le \widetilde{W}_1 \le \dots \le \widetilde{W}_{n-1}$ (strict coherence / subadditivity),
@@ -900,21 +939,23 @@ pub fn harrell_davis_es_weights(n: usize, confidence: f64) -> Result<Vec<f64>, F
                 continue;
             }
             let u = 1.0 - q;
-            accumulate_harrell_davis_weights(n, u, q, half_q * gw * inv_d, &mut w)?;
+            accumulate_harrell_davis_weights(u, q, half_q * gw * inv_d, &mut w)?;
         }
     }
 
     pava_non_decreasing(&mut w);
-    let sum: f64 = w.iter().sum();
-    if !sum.is_finite() || sum <= 0.0 {
-        return Err(FhsMarginError::NumericalFailure {
-            context: format!("Harrell-Davis ES weights sum non-positive ({sum})"),
-        });
-    }
-    for wk in &mut w {
-        *wk /= sum;
-    }
-    Ok(w)
+    normalized_hd_weights(w)
+}
+
+struct OrderWeights {
+    probabilities: Vec<f64>,
+    empirical_tail: Option<(usize, f64)>,
+}
+
+struct ScenarioWeights {
+    probabilities: Vec<f64>,
+    unit: ScaledJetCoeff,
+    parts: Vec<(usize, f64)>,
 }
 
 fn compute_order_weights(
@@ -922,10 +963,12 @@ fn compute_order_weights(
     confidence: f64,
     measure: MarginMeasure,
     method: QuantileMethod,
-) -> Result<Vec<f64>, FhsMarginError> {
-    match (measure, method) {
+) -> Result<OrderWeights, FhsMarginError> {
+    let mut empirical_tail = None;
+    let probabilities = match (measure, method) {
         (MarginMeasure::Var, QuantileMethod::Empirical) => empirical_var_weights(n, confidence),
         (MarginMeasure::ExpectedShortfall, QuantileMethod::Empirical) => {
+            empirical_tail = Some((order_cutoff(n, confidence).0, confidence));
             empirical_es_weights(n, confidence)
         }
         (MarginMeasure::Var, QuantileMethod::HarrellDavis) => {
@@ -934,38 +977,103 @@ fn compute_order_weights(
         (MarginMeasure::ExpectedShortfall, QuantileMethod::HarrellDavis) => {
             harrell_davis_es_weights(n, confidence)
         }
+    }?;
+    Ok(OrderWeights {
+        probabilities,
+        empirical_tail,
+    })
+}
+
+// Keep ordinary cash in caller order. Near full offset or for active risk,
+// contract products before rounding. The portfolio norm divides the net,
+// so normalizing individual positions cannot erase a residual loss.
+fn net_products<T: Real>(
+    cash: f64,
+    peak: f64,
+    active: bool,
+    norm: T,
+    unit: ScaledJetCoeff,
+    terms: impl Iterator<Item = (T, T)>,
+) -> T {
+    let recover = !cash.is_finite() || (peak > 0. && cash.abs() <= f64::EPSILON.sqrt() * peak);
+    if !recover && !active {
+        return T::from_f64(cash);
+    }
+    let w = unit / norm.val();
+    let terms: Vec<_> = terms.map(|(x, y)| (w, [x, y])).collect();
+    let mut net = T::sum_products(&terms);
+    if norm.has_nonzero_derivative_lanes() {
+        net /= norm / norm.val();
+    }
+    if recover {
+        net
+    } else {
+        T::from_f64(cash) + (net - net.val())
     }
 }
 
 /// Chronological weighted average of the scenarios carrying nonzero mass.
-fn scenario_average<T: Real>(weights: &[f64], sample: impl Fn(usize) -> T) -> T {
+fn scenario_average<T: Real>(weights: &ScenarioWeights, sample: impl Fn(usize) -> T) -> T {
     let active = weights
+        .probabilities
         .iter()
         .copied()
         .enumerate()
-        .filter(|&(_, w)| w != 0.0);
-    let (lo, hi) = active
-        .clone()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (i, _)| {
-            let x = sample(i).val();
-            (lo.min(x), hi.max(x))
-        });
-    if lo == hi {
-        // Centering pins an exact tie to its primal while retaining all AD lanes.
-        return active.fold(T::from_f64(lo), |sum, (i, w)| sum + (sample(i) - lo) * w);
+        .filter(|&(_, w)| w != 0.);
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut risk = false;
+    for (i, _) in active.clone() {
+        let x = sample(i);
+        lo = lo.min(x.val());
+        hi = hi.max(x.val());
+        risk |= x.has_nonzero_derivative_lanes();
     }
     let scale = lo.abs().max(hi.abs());
-    if scale > f64::MAX * 0.5 {
+    let cash = if lo == hi {
+        // Pin an exact tie to its primal while retaining all AD lanes.
+        lo
+    } else if scale > f64::MAX * 0.5 {
         // Rounded weights can sum slightly above one. Normalize before rescaling.
-        let mut sum = T::zero();
-        let mut mass = 0.0;
-        for (i, w) in active {
-            sum += (sample(i) / scale) * w;
+        let (mut sum, mut mass) = (0., 0.);
+        for (i, w) in active.clone() {
+            sum += (sample(i).val() / scale) * w;
             mass += w;
         }
-        return sum / mass * scale;
+        sum / mass * scale
+    } else {
+        active
+            .clone()
+            .fold(0., |sum, (i, w)| sum + sample(i).val() * w)
+    };
+    let peak = if lo != hi && scale.is_subnormal() {
+        f64::INFINITY
+    } else if lo < 0. && hi > 0. {
+        scale
+    } else {
+        0.
+    };
+    let pair = |(i, w)| {
+        let x = sample(i);
+        // An uncentered, rounded weight sum can overflow at a finite tie.
+        let y = if peak == 0. && scale > f64::MAX * 0.5 {
+            x - x.val()
+        } else {
+            x
+        };
+        (y, T::from_f64(w))
+    };
+    if weights.parts.is_empty() {
+        net_products(cash, peak, risk, T::one(), weights.unit, active.map(pair))
+    } else {
+        net_products(
+            cash,
+            peak,
+            risk,
+            T::one(),
+            weights.unit,
+            weights.parts.iter().copied().map(pair),
+        )
     }
-    active.fold(T::zero(), |sum, (i, w)| sum + sample(i) * w)
 }
 
 /// Evaluates the L-estimator $\sum_{t=0}^{n-1} w_t L_t$ in `<T: Real>` by sorting
@@ -973,10 +1081,10 @@ fn scenario_average<T: Real>(weights: &[f64], sample: impl Fn(usize) -> T) -> T 
 /// primal tie groups so permutation symmetry holds for all AD derivative lanes.
 fn evaluate_l_estimator_with_tie_symmetry<T: Real>(
     losses: &[T],
-    order_weights: &[f64],
-) -> Result<(T, Vec<f64>), FhsMarginError> {
+    order_weights: &OrderWeights,
+) -> Result<(T, ScenarioWeights), FhsMarginError> {
     let n = losses.len();
-    debug_assert_eq!(n, order_weights.len());
+    debug_assert_eq!(n, order_weights.probabilities.len());
     for (t, loss) in losses.iter().enumerate() {
         if !loss.all_lanes_finite() {
             return Err(FhsMarginError::NumericalFailure {
@@ -993,7 +1101,11 @@ fn evaluate_l_estimator_with_tie_symmetry<T: Real>(
             .then_with(|| a.cmp(&b))
     });
 
-    let mut scenario_weights = vec![0.0_f64; n];
+    let mut weights = ScenarioWeights {
+        probabilities: vec![0.; n],
+        unit: ScaledJetCoeff::from_f64(1.),
+        parts: Vec::new(),
+    };
     let mut start = 0;
     while start < n {
         let v = losses[order[start]].val();
@@ -1001,48 +1113,64 @@ fn evaluate_l_estimator_with_tie_symmetry<T: Real>(
         while end < n && losses[order[end]].val() == v {
             end += 1;
         }
-        let group_len = (end - start) as f64;
-        let avg_w = order_weights[start..end].iter().sum::<f64>() / group_len;
+        let mut group = OrderedRiskSum::default();
+        for &w in &order_weights.probabilities[start..end] {
+            group.add(w);
+        }
+        let avg_w = group.value() / ((end - start) as f64);
         for &orig_idx in &order[start..end] {
-            scenario_weights[orig_idx] = avg_w;
+            weights.probabilities[orig_idx] = avg_w;
+        }
+        if let Some((cut, p)) = order_weights.empirical_tail
+            && (start..end).contains(&cut)
+        {
+            // Preserve a common denominator for the whole tail. For a tied
+            // cutoff of width m, each date contributes end - n*p units and
+            // each strictly worse date contributes m. Split the former if
+            // needed so neither a tiny atom nor a signed offset is rounded away.
+            let of = ScaledJetCoeff::from_f64;
+            let width = (end - start) as f64;
+            let n = of(n as f64);
+            let boundary = of(end as f64) - n * p;
+            let high = boundary.to_f64();
+            let low = (boundary - of(high)).to_f64();
+            weights.unit = of(1.) / (n - n * p) / width;
+            weights.parts.reserve(order.len() - start);
+            for (i, &loss) in losses.iter().enumerate() {
+                if loss.val() > v {
+                    weights.parts.push((i, width));
+                } else if loss.val() == v {
+                    weights.parts.push((i, high));
+                    if low != 0. {
+                        weights.parts.push((i, low));
+                    }
+                }
+            }
         }
         start = end;
     }
 
-    let value = scenario_average(&scenario_weights, |i| losses[i]);
+    let value = scenario_average(&weights, |i| losses[i]);
     ensure_finite(value, "L-estimator value")?;
-    Ok((value, scenario_weights))
+    Ok((value, weights))
 }
 
 // ---------------------------------------------------------------------------
 // Scale-Safe Variance Filtering & Exact Reverse-Mode Sensitivity Sweep
 // ---------------------------------------------------------------------------
 
-/// Internal representation retaining scaled recursion intermediates for exact $O(N)$
-/// reverse-mode marginal IM differentiation in `PortfolioLevel` mode.
+// Only the volatility path and recursion coefficients are needed for the
+// O(N) reverse sweep in portfolio mode.
 struct DetailedFilteredSeries<T: Real> {
-    pub scaled_series: Vec<T>,
-    pub standardized_residuals: Vec<T>,
-    pub historical_vols: Vec<T>,
-    pub forecast_vol: T,
-    /// Return-scale normalized series $u_t = x_t / r_{\text{scale}}$ (empty for `Unfiltered` / all-zero).
-    pub u_series: Vec<T>,
-    /// Return normalization scale $r_{\text{scale}} = \max_t |x_t|$.
-    pub r_scale: f64,
-    /// Variance recursion std-dev scale $S_v$ ($\hat{\sigma}_k = \sigma_k / S_v$).
-    pub var_scale: f64,
-    /// Normalized raw volatilities $\hat{\sigma}_k = \sigma_k / S_v$ for $k = 0 \dots N$ (empty if unfiltered).
-    pub sigma_hat: Vec<T>,
-    /// Derivative $\partial \sigma_{\mathrm{eff}, T} / \partial \sigma_T$ through the forecast `vol_floor`.
-    pub forecast_floor_partial: T,
-    /// Scaling ratios $s_t = \sigma_{\mathrm{eff}, T} / \sigma_t$ ($t = 0 \dots N-1$).
-    pub ratios: Vec<T>,
-    /// Effective initialization window $m$ if $v_0 = \frac{1}{m}\sum_{j=0}^{m-1} x_j^2$, else `None`.
-    pub sample_init_window: Option<usize>,
-    /// Scaled recursion coefficient $\hat{\alpha} = \alpha_{\mathrm{rec}} (r_{\text{scale}} / S_v)^2$.
-    pub alpha_hat: T,
-    /// Recursion coefficient $\beta_{\mathrm{rec}}$ multiplying $\hat{v}_{t-1}$.
-    pub beta_rec: T,
+    scaled_series: Vec<T>,
+    standardized_residuals: Vec<T>,
+    historical_vols: Vec<T>,
+    forecast_vol: T,
+    raw_forecast_vol: T,
+    forecast_floor_partial: T,
+    sample_init_window: Option<usize>,
+    alpha: T,
+    beta: T,
 }
 
 fn validate_filter_spec<T: Real>(
@@ -1169,6 +1297,58 @@ pub fn filter_variance_series<T: Real>(
     })
 }
 
+// Carry standard deviations between dates so the variance need not fit in
+// binary64. Only the current shock may change the next date's scale.
+fn next_volatility<T: Real>(omega: T, alpha: T, x: T, beta: T, prev: T) -> T {
+    if omega.val() == 0. && beta.val() == 1. && !beta.has_nonzero_derivative_lanes() {
+        return prev;
+    }
+    let ordinary = |v: f64| v == 0. || (1e-40..=1e40).contains(&v.abs());
+    if ordinary(x.val()) && ordinary(prev.val()) && ordinary(omega.val()) && ordinary(beta.val()) {
+        return (omega + alpha * (x * x) + beta * (prev * prev)).sqrt();
+    }
+
+    let [o, a, u, b, s] = [omega, alpha, x, beta, prev].map(|v| ScaledJetCoeff::from_f64(v.val()));
+    let vol = scaled_sqrt(o + a * u * u + b * s * s);
+    if vol.is_zero() {
+        return T::zero();
+    }
+    if T::derivative_order() > 2 {
+        let q = ScaledJetCoeff::from_f64(1.) / vol / vol;
+        let one = T::one();
+        return T::sum_products(&[
+            (q, [omega, one, one]),
+            (q, [alpha, x, x]),
+            (q, [beta, prev, prev]),
+        ])
+        .sqrt()
+            * vol.to_f64();
+    }
+    // For sigma = sqrt(V), sigma_ij = (V_ij/2 - sigma_i sigma_j)/sigma.
+    let g = [
+        ScaledJetCoeff::from_f64(0.5) / vol,
+        u * u * 0.5 / vol,
+        a * u / vol,
+        s * s * 0.5 / vol,
+        b * s / vol,
+    ];
+    T::lift_jet2_fn(
+        &[omega, alpha, x, beta, prev],
+        vol.to_f64(),
+        |i| g[i],
+        |i, j| {
+            let half = match (i, j) {
+                (1, 2) | (2, 1) => u,
+                (3, 4) | (4, 3) => s,
+                (2, 2) => return a * (o + b * s * s) / vol / vol / vol,
+                (4, 4) => return b * (o + a * u * u) / vol / vol / vol,
+                _ => ScaledJetCoeff::ZERO,
+            };
+            (half - g[i] * g[j]) / vol
+        },
+    )
+}
+
 fn filter_variance_series_detailed<T: Real>(
     series: &[T],
     filter: &VolFilterSpec<T>,
@@ -1179,395 +1359,209 @@ fn filter_variance_series_detailed<T: Real>(
     compute_residuals: bool,
 ) -> Result<DetailedFilteredSeries<T>, FhsMarginError> {
     let n = series.len();
-    debug_assert!(n >= 2);
-
-    if matches!(filter, VolFilterSpec::Unfiltered) {
-        return Ok(DetailedFilteredSeries {
+    let floor = vol_floor.filter(|v| v.val() > 0.);
+    let constant_vol = |sigma: T| {
+        let standardized_residuals = if compute_residuals {
+            series.iter().map(|&x| x / sigma).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        ensure_slice_finite(
+            &standardized_residuals,
+            &format!("{context_label}.standardized_residuals"),
+        )?;
+        Ok(DetailedFilteredSeries {
             scaled_series: series.to_vec(),
-            standardized_residuals: if compute_residuals {
-                series.to_vec()
-            } else {
-                Vec::new()
-            },
-            historical_vols: vec![T::one(); n],
-            forecast_vol: T::one(),
-            u_series: Vec::new(),
-            r_scale: 1.0,
-            var_scale: 1.0,
-            sigma_hat: Vec::new(),
+            standardized_residuals,
+            historical_vols: vec![sigma; n],
+            forecast_vol: sigma,
+            raw_forecast_vol: sigma,
             forecast_floor_partial: T::zero(),
-            ratios: vec![T::one(); n],
             sample_init_window: None,
-            alpha_hat: T::zero(),
-            beta_rec: T::zero(),
-        });
-    }
-
-    let r_scale = series.iter().fold(0.0_f64, |acc, x| acc.max(x.val().abs()));
-    let vf_val = vol_floor.map_or(0.0, |vf| vf.val());
-    let has_positive_floor = vf_val > 0.0;
-
-    // Identically zero primal return series.
-    if r_scale == 0.0 {
-        if let VolFilterSpec::Garch11 { omega, alpha, beta } = *filter
-            && garch_init_mode == GarchInitMode::UnconditionalVariance
-        {
-            let denom = T::one() - alpha - beta;
-            let s_omega = omega.val().sqrt() / denom.val().sqrt();
-            if !s_omega.is_finite() || s_omega <= 0.0 {
-                return Err(FhsMarginError::NumericalFailure {
-                    context: format!("{context_label}: degenerate GARCH unconditional scale"),
-                });
-            }
-            let sigma_raw = (((omega / s_omega) / s_omega) / denom).sqrt() * s_omega;
-            let forecast_vol = if let (true, Some(vf)) = (has_positive_floor, vol_floor) {
-                smooth_max_with_partials(sigma_raw, vf, vol_floor_smoothing_eps).0
-            } else {
-                sigma_raw
-            };
-            let ratio = forecast_vol / sigma_raw;
-            let scaled_series: Vec<T> = series.iter().map(|&x| x * ratio).collect();
-            let standardized_residuals = if compute_residuals {
-                series.iter().map(|&x| x / sigma_raw).collect()
-            } else {
-                Vec::new()
-            };
-            ensure_finite(forecast_vol, &format!("{context_label}.forecast_vol"))?;
-            ensure_slice_finite(&scaled_series, &format!("{context_label}.scaled_series"))?;
-            ensure_slice_finite(
-                &standardized_residuals,
-                &format!("{context_label}.standardized_residuals"),
-            )?;
-            return Ok(DetailedFilteredSeries {
-                scaled_series,
-                standardized_residuals,
-                historical_vols: vec![sigma_raw; n],
-                forecast_vol,
-                u_series: Vec::new(),
-                r_scale: 0.0,
-                var_scale: s_omega,
-                sigma_hat: Vec::new(),
-                forecast_floor_partial: T::zero(),
-                ratios: vec![ratio; n],
-                sample_init_window: None,
-                alpha_hat: T::zero(),
-                beta_rec: T::zero(),
-            });
-        }
-        if let (true, Some(vf)) = (has_positive_floor, vol_floor) {
-            let standardized_residuals = if compute_residuals {
-                series.iter().map(|&x| x / vf).collect()
-            } else {
-                Vec::new()
-            };
-            ensure_slice_finite(
-                &standardized_residuals,
-                &format!("{context_label}.standardized_residuals"),
-            )?;
-            return Ok(DetailedFilteredSeries {
-                scaled_series: series.to_vec(),
-                standardized_residuals,
-                historical_vols: vec![vf; n],
-                forecast_vol: vf,
-                u_series: Vec::new(),
-                r_scale: 0.0,
-                var_scale: vf_val,
-                sigma_hat: Vec::new(),
-                forecast_floor_partial: T::zero(),
-                ratios: vec![T::one(); n],
-                sample_init_window: None,
-                alpha_hat: T::zero(),
-                beta_rec: T::zero(),
-            });
-        }
-        return Err(FhsMarginError::ZeroFilteredVolatility {
-            context: format!("{context_label}: identically zero observations"),
-        });
-    }
-
-    // Decouple return normalization strictly from vol_floor and GARCH intercept.
-    let u_series: Vec<T> = series.iter().map(|&x| x / r_scale).collect();
-    let mut v_hat = Vec::with_capacity(n + 1);
-
-    let (var_scale, sample_init_window, alpha_hat, beta_rec) = match *filter {
+            alpha: T::zero(),
+            beta: T::zero(),
+        })
+    };
+    let (omega, alpha, beta, sample_init_window) = match *filter {
+        VolFilterSpec::Unfiltered => return constant_vol(T::one()),
         VolFilterSpec::Ewma {
             lambda,
             init_window,
-        } => {
-            let m = init_window.min(n);
-            let inv_m = 1.0 / (m as f64);
-            let mut v0 = T::zero();
-            for &u in &u_series[..m] {
-                v0 += u * u;
-            }
-            v0 = v0 * inv_m;
-            v_hat.push(v0);
-            let one_minus_lambda = T::one() - lambda;
-            let mut prev = v0;
-            for &u in &u_series {
-                let next = lambda * prev + one_minus_lambda * (u * u);
-                v_hat.push(next);
-                prev = next;
-            }
-            (r_scale, Some(m), one_minus_lambda, lambda)
-        }
+        } => (
+            T::zero(),
+            T::one() - lambda,
+            lambda,
+            Some(init_window.min(n)),
+        ),
         VolFilterSpec::Garch11 { omega, alpha, beta } => {
-            let denom_val = 1.0 - alpha.val() - beta.val();
-            let s_omega = omega.val().sqrt() / denom_val.sqrt();
-            let s_alpha = alpha.val().sqrt() * r_scale;
-            let s_init = match garch_init_mode {
-                GarchInitMode::UnconditionalVariance => 0.0,
-                GarchInitMode::SampleVariance { init_window } => {
-                    let m = init_window.min(n);
-                    series[..m]
-                        .iter()
-                        .fold(0.0_f64, |acc, x| acc.max(x.val().abs()))
-                }
+            let m = match garch_init_mode {
+                GarchInitMode::SampleVariance { init_window } => Some(init_window.min(n)),
+                GarchInitMode::UnconditionalVariance => None,
             };
-            let sv = s_omega.max(s_alpha).max(s_init);
-            if !sv.is_finite() || sv <= 0.0 {
-                return Err(FhsMarginError::NumericalFailure {
-                    context: format!("{context_label}: degenerate GARCH variance scale"),
-                });
-            }
-            // Sequential division avoids squaring `sv` near 1e150 / 1e-150.
-            let omega_hat = (omega / sv) / sv;
-            let alpha_hat = if alpha.val() > 0.0 {
-                let a0 = alpha.val();
-                let c = (a0.sqrt() * r_scale) / sv;
-                (alpha / a0) * (c * c)
-            } else {
-                let k = r_scale / sv;
-                if k.is_finite() {
-                    (alpha * k) * k
-                } else if alpha.has_nonzero_derivative_lanes() {
-                    alpha * f64::INFINITY
-                } else {
-                    T::zero()
-                }
-            };
-
-            let (v0, init_w) = match garch_init_mode {
-                GarchInitMode::UnconditionalVariance => {
-                    let denom = T::one() - alpha - beta;
-                    (omega_hat / denom, None)
-                }
-                GarchInitMode::SampleVariance { init_window } => {
-                    let m = init_window.min(n);
-                    let inv_m = 1.0 / (m as f64);
-                    let mut acc = T::zero();
-                    for &x in &series[..m] {
-                        let y = x / sv;
-                        acc += y * y;
-                    }
-                    (acc * inv_m, Some(m))
-                }
-            };
-            v_hat.push(v0);
-            let mut prev = v0;
-            for &u in &u_series {
-                let next = omega_hat + alpha_hat * (u * u) + beta * prev;
-                v_hat.push(next);
-                prev = next;
-            }
-            (sv, init_w, alpha_hat, beta)
+            (omega, alpha, beta, m)
         }
-        VolFilterSpec::Unfiltered => unreachable!(),
     };
-
-    let mut sigma_hat = Vec::with_capacity(n + 1);
-    for (t, &vt) in v_hat[..n].iter().enumerate() {
-        if !vt.all_lanes_finite() {
-            return Err(FhsMarginError::NumericalFailure {
-                context: format!("{context_label}: non-finite filtered variance at step {t}"),
-            });
-        }
-        if vt.val() <= 0.0 {
+    let mut sigma = if let Some(m) = sample_init_window {
+        let sample = &series[..m];
+        let scale = sample.iter().fold(0.0_f64, |acc, x| acc.max(x.val().abs()));
+        if scale == 0. {
+            if let Some(v) = floor
+                && series[m..].iter().all(|x| x.val() == 0.)
+            {
+                return constant_vol(v);
+            }
             return Err(FhsMarginError::ZeroFilteredVolatility {
-                context: format!("{context_label}: non-positive variance at step {t}"),
+                context: format!("{context_label}: zero initial sample variance"),
             });
         }
-        sigma_hat.push(vt.sqrt());
-    }
-
-    let vn = v_hat[n];
-    if !vn.all_lanes_finite() {
-        return Err(FhsMarginError::NumericalFailure {
-            context: format!("{context_label}: non-finite forecast variance at step {n}"),
-        });
-    }
-    if vn.val() <= 0.0 {
-        return Err(FhsMarginError::ZeroFilteredVolatility {
-            context: format!("{context_label}: non-positive forecast variance"),
-        });
-    }
-    let sigma_hat_n = vn.sqrt();
-    sigma_hat.push(sigma_hat_n);
-
-    // Effective forecast volatility sigma_{eff, T} = max(sigma_T, vol_floor) in volatility space.
-    let sigma_t_raw = sigma_hat_n * var_scale;
-    let (forecast_vol, forecast_floor_partial) =
-        if let (true, Some(vf)) = (has_positive_floor, vol_floor) {
-            let (mval, da, _) = smooth_max_with_partials(sigma_t_raw, vf, vol_floor_smoothing_eps);
-            (mval, da)
+        if m == 1 {
+            sample[0].abs()
         } else {
-            (sigma_t_raw, T::one())
+            let sum = sample.iter().fold(T::zero(), |sum, &x| {
+                let u = x / scale;
+                sum + u * u
+            });
+            (sum / (m as f64)).sqrt() * scale
+        }
+    } else {
+        omega.sqrt() / (T::one() - alpha - beta).sqrt()
+    };
+    let mut historical_vols = Vec::with_capacity(n);
+    for (t, &x) in series.iter().enumerate() {
+        if !sigma.all_lanes_finite() {
+            return Err(FhsMarginError::NumericalFailure {
+                context: format!("{context_label}: non-finite volatility at step {t}"),
+            });
+        }
+        if sigma.val() <= 0. {
+            return Err(FhsMarginError::ZeroFilteredVolatility {
+                context: format!("{context_label}: non-positive volatility at step {t}"),
+            });
+        }
+        historical_vols.push(sigma);
+        let next = next_volatility(omega, alpha, x, beta, sigma);
+        // Keep the EWMA fixed point and the stationary zero-ARCH case
+        // exact. Even a one-ulp drift can split a tied group of scenarios.
+        let fixed = if omega.val() == 0. {
+            beta.val() == 1. || x.val().abs() == sigma.val()
+        } else {
+            sample_init_window.is_none() && alpha.val() == 0.
         };
-    ensure_finite(forecast_vol, &format!("{context_label}.forecast_vol"))?;
-    if forecast_vol.val() <= 0.0 {
+        sigma = if fixed && next.val() != sigma.val() {
+            T::from_f64(sigma.val()) + (next - next.val())
+        } else {
+            next
+        };
+    }
+    ensure_finite(sigma, &format!("{context_label}.raw_forecast_vol"))?;
+    if sigma.val() <= 0. {
         return Err(FhsMarginError::ZeroFilteredVolatility {
             context: format!("{context_label}: non-positive forecast volatility"),
         });
     }
+    let (forecast_vol, forecast_floor_partial) = if let Some(f) = floor {
+        let result = smooth_max_with_partials(sigma, f, vol_floor_smoothing_eps);
+        (result.value, result.live_weight)
+    } else {
+        (sigma, T::one())
+    };
+    ensure_finite(forecast_vol, &format!("{context_label}.forecast_vol"))?;
 
-    let same_scale = (var_scale - r_scale).abs() == 0.0;
-    let forecast_over_sv = forecast_vol / var_scale;
-    let ratio_scale_finite = forecast_over_sv.all_lanes_finite();
-
-    let mut ratios = Vec::with_capacity(n);
     let mut scaled_series = Vec::with_capacity(n);
     let mut standardized_residuals = Vec::with_capacity(if compute_residuals { n } else { 0 });
-    let mut historical_vols = Vec::with_capacity(n);
-
-    for t in 0..n {
-        let sh = sigma_hat[t];
-        let hist_vol = sh * var_scale;
-        ensure_finite(hist_vol, &format!("{context_label}.historical_vols[{t}]"))?;
-
-        let scaled = if same_scale {
-            let z = u_series[t] / sh;
-            if compute_residuals {
-                ensure_finite(z, &format!("{context_label}.standardized_residuals[{t}]"))?;
-                standardized_residuals.push(z);
-            }
-            z * forecast_vol
-        } else {
-            if compute_residuals {
-                let z = (series[t] / var_scale) / sh;
-                ensure_finite(z, &format!("{context_label}.standardized_residuals[{t}]"))?;
-                standardized_residuals.push(z);
-            }
-            if ratio_scale_finite {
-                series[t] * (forecast_over_sv / sh)
-            } else {
-                ((series[t] / var_scale) / sh) * forecast_vol
-            }
-        };
-        ensure_finite(scaled, &format!("{context_label}.scaled_series[{t}]"))?;
-
-        ratios.push(forecast_over_sv / sh);
-        scaled_series.push(scaled);
-        historical_vols.push(hist_vol);
+    for (&x, &hist) in series.iter().zip(&historical_vols) {
+        scaled_series.push(mul_ratio(x, forecast_vol, hist));
+        if compute_residuals {
+            standardized_residuals.push(x / hist);
+        }
     }
-
+    ensure_slice_finite(
+        &standardized_residuals,
+        &format!("{context_label}.standardized_residuals"),
+    )?;
+    ensure_slice_finite(&scaled_series, &format!("{context_label}.scaled_series"))?;
     Ok(DetailedFilteredSeries {
         scaled_series,
         standardized_residuals,
         historical_vols,
         forecast_vol,
-        u_series,
-        r_scale,
-        var_scale,
-        sigma_hat,
+        raw_forecast_vol: sigma,
         forecast_floor_partial,
-        ratios,
         sample_init_window,
-        alpha_hat,
-        beta_rec,
+        alpha,
+        beta,
     })
 }
 
-/// Exact $O(N + Nd)$ reverse-mode sensitivity $\partial \mathrm{IM}_{\mathrm{raw}} / \partial \Delta_i$
-/// for unit-normalized `PortfolioLevel` FHS, fully generic in `<T: Real>` and scale-safe across all magnitudes.
-fn compute_portfolio_level_marginal_im<T: Real>(
+// Reverse sensitivities in log volatility coordinates. The carry between
+// dates is beta * (sigma[t] / sigma[t+1])^2, which stays in [0,1].
+fn portfolio_unit_gradient<T: Real>(
     returns: &[Vec<f64>],
-    unit_pos: &[T],
     unit_losses: &[T],
-    unit_im_1d: T,
-    detailed: &DetailedFilteredSeries<T>,
-    scenario_weights: &[f64],
-    mpor_scale: f64,
-) -> Result<Vec<T>, FhsMarginError> {
-    let n = returns.len();
-    let n_factors = unit_pos.len();
-    let mut unit_grad = vec![T::zero(); n_factors];
-    if detailed.u_series.is_empty() {
-        for (i, gi) in unit_grad.iter_mut().enumerate() {
-            *gi = T::from_f64(-scenario_average(scenario_weights, |t| returns[t][i]));
-        }
+    d: &DetailedFilteredSeries<T>,
+    scenario_weights: &ScenarioWeights,
+    unit_im: T,
+) -> Vec<T> {
+    let mut next = d.raw_forecast_vol;
+    let mut adj = mul_ratio(unit_im, next, d.forecast_vol) * d.forecast_floor_partial;
+    // Express each loss adjoint in that day's units before contracting
+    // with returns. The unscaled derivative alone can overflow on a calm day.
+    let scale: Vec<_> = returns
+        .iter()
+        .map(|row| {
+            let s = row.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            if s == 0. || (1e-40..=1e40).contains(&s) {
+                1.
+            } else {
+                s
+            }
+        })
+        .collect();
+    let mut l_bar = vec![T::zero(); returns.len()];
+    // When the volatility is constant, project the signed returns before
+    // scaling. Only a floor can leave sensitivity to the initial sample.
+    let constant = d.alpha.val() == 0.
+        && !d.alpha.has_nonzero_derivative_lanes()
+        && (d.beta.val() == 1. || d.sample_init_window.is_none());
+    if constant {
+        adj -= unit_im;
     } else {
-        // Direct term: d(w_t * l_t * s_t) / d(l_t) = w_t * s_t.
-        let mut l_bar = vec![T::zero(); n];
-        for t in 0..n {
-            if scenario_weights[t] != 0.0 {
-                l_bar[t] = detailed.ratios[t] * scenario_weights[t];
-            }
-        }
-
-        // Indirect term through volatility ratios s_t = sigma_{eff, T} / sigma_t.
-        let r_scale = detailed.r_scale;
-        let var_scale = detailed.var_scale;
-        let mut q_obj = T::zero();
-        let mut v_bar = vec![T::zero(); n + 1];
-        for t in 0..n {
-            let wt = scenario_weights[t];
-            if wt != 0.0 {
-                let q_t = detailed.scaled_series[t] / r_scale;
-                let term = q_t * wt;
-                q_obj += term;
-                let sigma_t = detailed.sigma_hat[t];
-                v_bar[t] = -term / (sigma_t * sigma_t * 2.0);
-            }
-        }
-        let sigma_n = detailed.sigma_hat[n];
-        let sv_over_fvol = T::from_f64(var_scale) / detailed.forecast_vol;
-        v_bar[n] = (q_obj * sv_over_fvol * detailed.forecast_floor_partial) / (sigma_n * 2.0);
-
-        let two_alpha_hat = detailed.alpha_hat * 2.0;
-        let beta = detailed.beta_rec;
-        let mut acc = v_bar[n];
-        for k in (0..n).rev() {
-            l_bar[k] += two_alpha_hat * detailed.u_series[k] * acc;
-            acc = v_bar[k] + beta * acc;
-        }
-        if let Some(m) = detailed.sample_init_window {
-            let coeff = 2.0 / (m as f64);
-            let r_over_sv = r_scale / var_scale;
-            for ((lb, &ell), &u) in l_bar[..m]
-                .iter_mut()
-                .zip(unit_losses[..m].iter())
-                .zip(detailed.u_series[..m].iter())
-            {
-                if (var_scale - r_scale).abs() == 0.0 {
-                    *lb += u * acc * coeff;
-                } else {
-                    *lb += ((ell / var_scale) * acc) * r_over_sv * coeff;
-                }
-            }
-        }
-
-        // Unit-direction gradient dg / d(unit_pos_i) = -sum_t l_bar[t] * r_{t, i}.
-        for (lb, row) in l_bar.iter().zip(returns.iter()) {
-            for (gi, &r) in unit_grad.iter_mut().zip(row.iter()) {
-                *gi -= *lb * r;
-            }
+        for t in (0..returns.len()).rev() {
+            let sigma = d.historical_vols[t];
+            let w = scenario_weights.probabilities[t];
+            let z = T::from_f64(scale[t]);
+            let indirect = mul_ratio(mul_ratio(d.alpha, unit_losses[t], next), z, next) * adj;
+            l_bar[t] = if w == 0. {
+                indirect
+            } else {
+                indirect + scaled_mul_ratio(z, d.forecast_vol, sigma, ScaledJetCoeff::from_f64(w))
+            };
+            let carry = mul_ratio(mul_ratio(d.beta, sigma, next), sigma, next);
+            adj = carry * adj - d.scaled_series[t] * w;
+            next = sigma;
         }
     }
-
-    // Project through unit_pos = pos / ||pos||_2 and ||pos||_2 scaling:
-    // d(||pos||_2 * g(unit_pos)) / d(pos_i) = unit_grad_i + unit_pos_i * (g - sum_j unit_pos_j * unit_grad_j).
-    let mut dot = T::zero();
-    for (&up, &gi) in unit_pos.iter().zip(unit_grad.iter()) {
-        dot += up * gi;
+    if let Some(m) = d.sample_init_window {
+        let wt = T::from_f64(1. / (m as f64));
+        for t in 0..m {
+            l_bar[t] += mul_ratio(
+                mul_ratio(wt, unit_losses[t], next),
+                T::from_f64(scale[t]),
+                next,
+            ) * adj;
+        }
     }
-    let radial = unit_im_1d - dot;
-
-    let mut marginal = Vec::with_capacity(n_factors);
-    for (&up, &gi) in unit_pos.iter().zip(unit_grad.iter()) {
-        marginal.push((gi + up * radial) * mpor_scale);
-    }
-    ensure_slice_finite(&marginal, "PortfolioLevel.marginal_im")?;
-    Ok(marginal)
+    (0..returns[0].len())
+        .map(|i| {
+            let g = scenario_loss(&l_bar, |t| T::from_f64(returns[t][i] / scale[t]), None);
+            if constant {
+                let mean = scenario_average(scenario_weights, |t| returns[t][i]);
+                g - mul_ratio(T::from_f64(mean), d.forecast_vol, d.raw_forecast_vol)
+            } else {
+                g
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1582,6 +1576,39 @@ struct RawMarginEval<T: Real> {
     scenario_weights: Vec<f64>,
 }
 
+fn scenario_loss<T: Real>(
+    positions: &[T],
+    observation: impl Fn(usize) -> T,
+    unit: Option<(&[T], T)>,
+) -> T {
+    let (scaled, norm) = unit.unwrap_or((positions, T::one()));
+    let mut peak = 0_f64;
+    let mut cash = 0.;
+    let mut risk = norm.has_nonzero_derivative_lanes();
+    for (i, &p) in scaled.iter().enumerate() {
+        let r = observation(i);
+        let term = p.val() * r.val();
+        if term.abs() < f64::MIN_POSITIVE && positions[i].val() != 0. && r.val() != 0. {
+            peak = f64::INFINITY;
+        } else {
+            peak = peak.max(term.abs());
+        }
+        cash -= term;
+        risk |= positions[i].has_nonzero_derivative_lanes() || r.has_nonzero_derivative_lanes();
+    }
+    net_products(
+        cash,
+        peak,
+        risk,
+        norm,
+        ScaledJetCoeff::from_f64(1.),
+        positions
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| (-p, observation(i))),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_raw_fhs_slice<T: Real>(
     returns: &[Vec<f64>],
@@ -1592,11 +1619,26 @@ fn evaluate_raw_fhs_slice<T: Real>(
     scaling_mode: FhsScalingMode,
     vol_floor: Option<T>,
     vol_floor_smoothing_eps: f64,
-    order_weights: &[f64],
+    order_weights: &OrderWeights,
     mpor_scale: f64,
     compute_allocations: bool,
 ) -> Result<RawMarginEval<T>, FhsMarginError> {
     let n = returns.len();
+    if matches!(filter, VolFilterSpec::Unfiltered) {
+        let mut raw = evaluate_unfiltered(
+            returns,
+            positions,
+            order_weights,
+            mpor_scale,
+            compute_allocations,
+        )?;
+        let forecasts = match scaling_mode {
+            FhsScalingMode::FactorLevel => n_factors,
+            FhsScalingMode::PortfolioLevel => 1,
+        };
+        raw.forecast_volatilities.resize(forecasts, T::one());
+        return Ok(raw);
+    }
     match scaling_mode {
         FhsScalingMode::FactorLevel => {
             let mut scaled_by_factor: Vec<Vec<T>> = Vec::with_capacity(n_factors);
@@ -1621,12 +1663,9 @@ fn evaluate_raw_fhs_slice<T: Real>(
                 forecast_vols.push(detailed.forecast_vol);
             }
 
-            let mut losses = vec![T::zero(); n];
-            for (&pos, col) in positions.iter().zip(scaled_by_factor.iter()) {
-                for (loss, &r) in losses.iter_mut().zip(col.iter()) {
-                    *loss -= pos * r;
-                }
-            }
+            let losses: Vec<_> = (0..n)
+                .map(|t| scenario_loss(positions, |i| scaled_by_factor[i][t], None))
+                .collect();
 
             let (im_1d, scenario_weights) =
                 evaluate_l_estimator_with_tie_symmetry(&losses, order_weights)?;
@@ -1658,7 +1697,7 @@ fn evaluate_raw_fhs_slice<T: Real>(
                 marginal_im,
                 euler_allocations,
                 forecast_volatilities: forecast_vols,
-                scenario_weights,
+                scenario_weights: scenario_weights.probabilities,
             })
         }
         FhsScalingMode::PortfolioLevel => {
@@ -1674,11 +1713,7 @@ fn evaluate_raw_fhs_slice<T: Real>(
                     mpor_scale,
                     compute_allocations,
                 )?;
-                let forecast = if matches!(filter, VolFilterSpec::Unfiltered) {
-                    T::one()
-                } else {
-                    vol_floor.unwrap_or_else(T::zero)
-                };
+                let forecast = vol_floor.unwrap_or_else(T::zero);
                 raw.forecast_volatilities.push(forecast);
                 Ok(raw)
             };
@@ -1695,7 +1730,15 @@ fn evaluate_raw_fhs_slice<T: Real>(
                 sum_sq += u * u;
                 scaled_pos.push(u);
             }
-            let unit_norm = sum_sq.sqrt();
+            // An EWMA volatility ratio cancels the position norm. Work in a
+            // fixed unit N₀ and scale a floor F to F · ||p|| / N₀ instead.
+            let ewma = matches!(filter, VolFilterSpec::Ewma { .. });
+            let active_norm = sum_sq.sqrt();
+            let unit_norm = if ewma {
+                T::from_f64(active_norm.val())
+            } else {
+                active_norm
+            };
             let norm = unit_norm * pos_scale;
             ensure_finite(norm, "PortfolioLevel.position_norm")?;
             let unit_pos: Vec<T> = scaled_pos.iter().map(|&u| u / unit_norm).collect();
@@ -1704,22 +1747,29 @@ fn evaluate_raw_fhs_slice<T: Real>(
             let mut unit_losses = Vec::with_capacity(n);
             let mut max_abs_loss = 0.0_f64;
             for row in returns {
-                let mut loss = T::zero();
-                for (&up, &r) in unit_pos.iter().zip(row.iter()) {
-                    loss -= up * r;
-                }
+                let loss =
+                    scenario_loss(positions, |i| T::from_f64(row[i]), Some((&unit_pos, norm)));
                 max_abs_loss = max_abs_loss.max(loss.val().abs());
                 unit_losses.push(loss);
             }
-            if max_abs_loss == 0.0 {
+            if max_abs_loss == 0.0
+                && !(matches!(filter, VolFilterSpec::Garch11 { .. })
+                    && garch_init_mode == GarchInitMode::UnconditionalVariance)
+            {
                 return zero_portfolio_eval();
             }
 
+            let floor = vol_floor.filter(|v| v.val() > 0.);
+            let effective_floor = if ewma {
+                floor.map(|v| v * (active_norm / unit_norm))
+            } else {
+                floor
+            };
             let detailed = filter_variance_series_detailed(
                 &unit_losses,
                 filter,
                 garch_init_mode,
-                vol_floor,
+                effective_floor,
                 vol_floor_smoothing_eps,
                 "portfolio_losses",
                 false,
@@ -1729,16 +1779,49 @@ fn evaluate_raw_fhs_slice<T: Real>(
             let initial_margin = norm * unit_im_1d * mpor_scale;
             ensure_finite(initial_margin, "PortfolioLevel.initial_margin")?;
 
+            // Report the volatility and floor partial in true unit-position
+            // coordinates, preserving ties and binding-floor risk exactly.
+            let (forecast, floor_slope) = if ewma {
+                let sigma = detailed.raw_forecast_vol * (unit_norm / active_norm);
+                if let Some(f) = floor {
+                    let result = smooth_max_with_partials(sigma, f, vol_floor_smoothing_eps);
+                    (result.value, result.floor_weight)
+                } else {
+                    (sigma, T::zero())
+                }
+            } else {
+                (detailed.forecast_vol, T::zero())
+            };
+            ensure_finite(forecast, "PortfolioLevel.forecast_vol")?;
+
             let (marginal_im, euler_allocations) = if compute_allocations {
-                let marginal = compute_portfolio_level_marginal_im(
+                let mut marginal = portfolio_unit_gradient(
                     returns,
-                    &unit_pos,
                     &unit_losses,
-                    unit_im_1d,
                     &detailed,
                     &scenario_weights,
-                    mpor_scale,
-                )?;
+                    unit_im_1d,
+                );
+                let radial = if ewma {
+                    // d(F · ||p|| / N₀)/dp_i = F · p_i / (N₀ · ||p||).
+                    floor.map_or_else(T::zero, |f| {
+                        unit_im_1d
+                            * (f / detailed.forecast_vol)
+                            * floor_slope
+                            * (unit_norm / active_norm)
+                    })
+                } else {
+                    // GARCH keeps the full derivative of ||p|| · g(p / ||p||).
+                    let mut dot = OrderedRiskSum::default();
+                    for (&up, &gi) in unit_pos.iter().zip(&marginal) {
+                        dot.add(up * gi);
+                    }
+                    unit_im_1d - dot.value()
+                };
+                for (&up, gi) in unit_pos.iter().zip(&mut marginal) {
+                    *gi = (*gi + up * radial) * mpor_scale;
+                }
+                ensure_slice_finite(&marginal, "PortfolioLevel.marginal_im")?;
                 let allocs: Vec<T> = positions
                     .iter()
                     .zip(marginal.iter())
@@ -1754,8 +1837,8 @@ fn evaluate_raw_fhs_slice<T: Real>(
                 initial_margin,
                 marginal_im,
                 euler_allocations,
-                forecast_volatilities: vec![detailed.forecast_vol],
-                scenario_weights,
+                forecast_volatilities: vec![forecast],
+                scenario_weights: scenario_weights.probabilities,
             })
         }
     }
@@ -1765,18 +1848,14 @@ fn evaluate_raw_fhs_slice<T: Real>(
 fn evaluate_unfiltered<T: Real>(
     returns: &[Vec<f64>],
     positions: &[T],
-    order_weights: &[f64],
+    order_weights: &OrderWeights,
     mpor_scale: f64,
     compute_allocations: bool,
 ) -> Result<RawMarginEval<T>, FhsMarginError> {
-    let mut losses = Vec::with_capacity(returns.len());
-    for row in returns {
-        let mut loss = T::zero();
-        for (&pos, &r) in positions.iter().zip(row) {
-            loss -= pos * r;
-        }
-        losses.push(loss);
-    }
+    let losses: Vec<_> = returns
+        .iter()
+        .map(|row| scenario_loss(positions, |i| T::from_f64(row[i]), None))
+        .collect();
     let (im_1d, scenario_weights) = evaluate_l_estimator_with_tie_symmetry(&losses, order_weights)?;
     let initial_margin = im_1d * mpor_scale;
     ensure_finite(initial_margin, "unfiltered.initial_margin")?;
@@ -1798,7 +1877,7 @@ fn evaluate_unfiltered<T: Real>(
         marginal_im,
         euler_allocations,
         forecast_volatilities: Vec::new(),
-        scenario_weights,
+        scenario_weights: scenario_weights.probabilities,
     })
 }
 
@@ -1990,6 +2069,8 @@ fn validate_positions<T: Real>(positions: &[T], n_factors: usize) -> Result<(), 
 /// Computes the maximum `n`-day relative margin increase
 /// $\max_{0 \le t < K - n} (\mathrm{IM}_{t+n} - \mathrm{IM}_t) / \mathrm{IM}_t$.
 ///
+/// From a non-positive baseline a flat margin has zero increase and a
+/// nonzero change has the infinity of its sign.
 /// Returns `None` if `n == 0` or `margins.len() <= n`.
 pub fn max_n_day_relative_increase(margins: &[f64], n: usize) -> Option<f64> {
     if n == 0 || margins.len() <= n {
@@ -2006,7 +2087,7 @@ pub fn max_n_day_relative_increase(margins: &[f64], n: usize) -> Option<f64> {
             } else {
                 m1 / m0 - 1.0
             }
-        } else if m0 == 0.0 && m1 == 0.0 {
+        } else if m0 == m1 {
             0.0
         } else if m1 > m0 {
             f64::INFINITY
@@ -2058,7 +2139,7 @@ pub fn procyclicality_metrics(
 
     let mut min_margin = f64::INFINITY;
     let mut max_margin = f64::NEG_INFINITY;
-    let mut sum_margin = 0.0_f64;
+    let mut mean = AntitheticMean::new(false);
     for &m in margins {
         if m < min_margin {
             min_margin = m;
@@ -2066,18 +2147,16 @@ pub fn procyclicality_metrics(
         if m > max_margin {
             max_margin = m;
         }
-        sum_margin += m;
+        mean.push(m);
     }
-    let count = margins.len() as f64;
-    let average_margin = if sum_margin.is_finite() {
-        sum_margin / count
-    } else {
-        let scale = min_margin.abs().max(max_margin.abs());
-        (margins.iter().map(|m| m / scale).sum::<f64>() / count) * scale
-    };
+    let average_margin = mean
+        .finish()
+        .map_err(|e| FhsMarginError::NumericalFailure {
+            context: format!("mean margin: {e}"),
+        })?;
     let peak_to_trough_ratio = if min_margin > 0.0 {
         max_margin / min_margin
-    } else if min_margin == 0.0 && max_margin == 0.0 {
+    } else if min_margin == max_margin {
         1.0
     } else {
         f64::INFINITY
@@ -2117,55 +2196,30 @@ fn compute_realized_mpor_losses<T: Real>(
     window: usize,
     mpor_days: f64,
 ) -> Vec<T> {
-    let n_obs = returns.len();
-    if !mpor_days.is_finite() || mpor_days <= 0.0 || mpor_days >= (n_obs as f64) {
+    let future = &returns[window..];
+    if !mpor_days.is_finite() || mpor_days <= 0.0 || mpor_days > future.len() as f64 {
         return Vec::new();
     }
-    let full_days = mpor_days.floor() as usize;
-    let frac = mpor_days - (full_days as f64);
-    let has_frac = frac > 1e-12;
-    let Some(span_days) = (if has_frac {
-        full_days.checked_add(1)
-    } else {
-        Some(full_days.max(1))
-    }) else {
-        return Vec::new();
-    };
-    let Some(min_obs) = window.checked_add(span_days) else {
-        return Vec::new();
-    };
-    if min_obs > n_obs {
-        return Vec::new();
-    }
-
-    // Precompute daily portfolio losses L_t = -sum_i Delta_i r_{t, i}.
-    let daily_losses: Vec<T> = returns
+    let full = mpor_days.floor() as usize;
+    let fraction = mpor_days - full as f64;
+    let span = mpor_days.ceil() as usize;
+    let daily: Vec<_> = future
         .iter()
-        .map(|row| {
-            let mut loss = T::zero();
-            for (&pos, &r) in positions.iter().zip(row.iter()) {
-                loss -= pos * r;
-            }
-            loss
-        })
+        .map(|row| scenario_loss(positions, |i| T::from_f64(row[i]), None))
         .collect();
-
-    let n_backtest = n_obs - min_obs + 1;
-    let mut realized = Vec::with_capacity(n_backtest);
-    for k in 0..n_backtest {
-        let start = k + window;
-        let mut cum = T::zero();
-        for &dl in &daily_losses[start..(start + full_days)] {
-            cum += dl;
-        }
-        if has_frac {
-            cum += daily_losses[start + full_days] * frac;
-        } else if full_days == 0 {
-            cum = daily_losses[start] * mpor_days;
-        }
-        realized.push(cum);
-    }
-    realized
+    daily
+        .windows(span)
+        .map(|days| {
+            let mut total = OrderedRiskSum::default();
+            for &x in &days[..full] {
+                total.add(x);
+            }
+            if fraction > 0. {
+                total.add(days[full] * fraction);
+            }
+            total.value()
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2309,12 +2363,13 @@ impl<T: Real> FhsCcpMarginModel<T> {
                 true,
             )?;
 
-            let (apc_im, stressed_or_floor, marginal_im, euler_allocations) = match &self
+            let (apc_im, apc_addon, stressed_or_floor, marginal_im, euler_allocations) = match &self
                 .config
                 .apc_tool
             {
                 ApcTool::None => (
                     raw.initial_margin,
+                    T::zero(),
                     None,
                     raw.marginal_im,
                     raw.euler_allocations.clone(),
@@ -2322,7 +2377,8 @@ impl<T: Real> FhsCcpMarginModel<T> {
                 ApcTool::MarginBuffer { buffer_fraction } => {
                     let b = *buffer_fraction;
                     let pos_raw = raw.initial_margin.max_val(T::zero());
-                    let apc = raw.initial_margin + b * pos_raw;
+                    let addon = b * pos_raw;
+                    let apc = raw.initial_margin + addon;
                     let mult = if raw.initial_margin.val() >= 0.0 {
                         T::one() + b
                     } else {
@@ -2330,7 +2386,7 @@ impl<T: Real> FhsCcpMarginModel<T> {
                     };
                     let marginal: Vec<T> = raw.marginal_im.iter().map(|&m| m * mult).collect();
                     let allocs: Vec<T> = raw.euler_allocations.iter().map(|&a| a * mult).collect();
-                    (apc, None, marginal, allocs)
+                    (apc, addon, None, marginal, allocs)
                 }
                 ApcTool::StressedWeight {
                     stressed_weight,
@@ -2340,21 +2396,23 @@ impl<T: Real> FhsCcpMarginModel<T> {
                         self.evaluate_auxiliary(stressed_returns, positions, mpor_scale, true)?;
                     let im_s = aux.initial_margin;
                     let ws = *stressed_weight;
-                    let one_minus_ws = T::one() - ws;
-                    let apc = one_minus_ws * raw.initial_margin + ws * im_s;
+                    let apc = blend(raw.initial_margin, im_s, ws);
+                    let one = ScaledJetCoeff::from_f64(1.);
+                    let addon =
+                        T::sum_products(&[(one, [ws, im_s]), (-one, [ws, raw.initial_margin])]);
                     let marginal: Vec<T> = raw
                         .marginal_im
                         .iter()
                         .zip(aux.marginal_im.iter())
-                        .map(|(&ml, &ms)| one_minus_ws * ml + ws * ms)
+                        .map(|(&ml, &ms)| blend(ml, ms, ws))
                         .collect();
                     let allocs: Vec<T> = raw
                         .euler_allocations
                         .iter()
                         .zip(aux.euler_allocations.iter())
-                        .map(|(&al, &as_)| one_minus_ws * al + ws * as_)
+                        .map(|(&al, &as_)| blend(al, as_, ws))
                         .collect();
-                    (apc, Some(im_s), marginal, allocs)
+                    (apc, addon, Some(im_s), marginal, allocs)
                 }
                 ApcTool::LookbackFloor {
                     lookback_returns,
@@ -2363,25 +2421,24 @@ impl<T: Real> FhsCcpMarginModel<T> {
                     let aux =
                         self.evaluate_auxiliary(lookback_returns, positions, mpor_scale, true)?;
                     let im_10y = aux.initial_margin;
-                    let (apc, alpha_live, alpha_floor) =
+                    let floor =
                         smooth_max_with_partials(raw.initial_margin, im_10y, *floor_smoothing_eps);
                     let marginal: Vec<T> = raw
                         .marginal_im
                         .iter()
                         .zip(aux.marginal_im.iter())
-                        .map(|(&ml, &mf)| alpha_live * ml + alpha_floor * mf)
+                        .map(|(&ml, &mf)| floor.live_weight * ml + floor.floor_weight * mf)
                         .collect();
                     let allocs: Vec<T> = raw
                         .euler_allocations
                         .iter()
                         .zip(aux.euler_allocations.iter())
-                        .map(|(&al, &af)| alpha_live * al + alpha_floor * af)
+                        .map(|(&al, &af)| floor.live_weight * al + floor.floor_weight * af)
                         .collect();
-                    (apc, Some(im_10y), marginal, allocs)
+                    (floor.value, floor.addon, Some(im_10y), marginal, allocs)
                 }
             };
 
-            let apc_addon = apc_im - raw.initial_margin;
             ensure_finite(raw.initial_margin, "evaluate.raw_initial_margin")?;
             ensure_finite(apc_im, "evaluate.apc_initial_margin")?;
             ensure_finite(apc_addon, "evaluate.apc_addon")?;
@@ -2412,6 +2469,8 @@ impl<T: Real> FhsCcpMarginModel<T> {
     /// `returns[k .. k + window]` ($k = 0, \dots, N - \mathrm{window}$), including
     /// dynamic Art. 28(1)(a) buffer exhaustion/rebuilding, forward MPOR backtesting,
     /// and procyclicality metrics for both post-APC and raw FHS trajectories.
+    /// The caller supplies one fixed stress or lookback sample as of the first
+    /// margin date. The model cannot infer publication dates for that sample.
     pub fn margin_path(
         &self,
         positions: &[T],
@@ -2460,9 +2519,9 @@ impl<T: Real> FhsCcpMarginModel<T> {
             let dyn_cfg = self.config.buffer_dynamics;
             let mut cur_buf = T::zero();
             let mut buf_fill = 1.0_f64;
-            let mut prev_raw = T::zero();
+            let mut prev_raw = 0.;
             let mut prev_posted = T::zero();
-            let mut ema_raw = T::zero();
+            let mut ema_raw = 0.;
 
             for k in 0..n_dates {
                 let slice = &self.returns[k..(k + window)];
@@ -2488,27 +2547,13 @@ impl<T: Real> FhsCcpMarginModel<T> {
                     ApcTool::None => (m, T::zero()),
                     ApcTool::MarginBuffer { buffer_fraction } => {
                         let b = *buffer_fraction;
-                        if k == 0 {
+                        if k == 0 || m.val() <= 0. {
                             cur_buf = b;
-                            buf_fill = 1.0;
-                            let posted = m + cur_buf * m.max_val(T::zero());
-                            prev_raw = m;
-                            prev_posted = posted;
-                            ema_raw = m;
-                            (posted, cur_buf)
-                        } else if m.val() <= 0.0 {
-                            cur_buf = b;
-                            buf_fill = 1.0;
-                            let posted = m + cur_buf * m.max_val(T::zero());
-                            ema_raw = ema_raw * dyn_cfg.baseline_ema_decay
-                                + m * (1.0 - dyn_cfg.baseline_ema_decay);
-                            prev_raw = m;
-                            prev_posted = posted;
-                            (posted, cur_buf)
+                            buf_fill = 1.;
                         } else {
                             let above_baseline =
-                                m.val() > ema_raw.val() * (1.0 + dyn_cfg.exhaustion_trigger);
-                            if above_baseline && m.val() > prev_raw.val() {
+                                m.val() > ema_raw * (1.0 + dyn_cfg.exhaustion_trigger);
+                            if above_baseline && m.val() > prev_raw {
                                 // Exhaust buffer to absorb margin surge down to raw FHS floor.
                                 if b.val() == 0.0 {
                                     cur_buf = T::zero();
@@ -2525,7 +2570,7 @@ impl<T: Real> FhsCcpMarginModel<T> {
                                     cur_buf = b * buf_fill;
                                 } else {
                                     let target = b.min_val(cur_buf + b * dyn_cfg.rebuild_rate);
-                                    if m.val() < prev_raw.val() {
+                                    if m.val() < prev_raw {
                                         let cap = cur_buf.max_val(prev_posted / m - T::one());
                                         cur_buf = target.min_val(cap).max_val(T::zero());
                                     } else {
@@ -2533,29 +2578,33 @@ impl<T: Real> FhsCcpMarginModel<T> {
                                     }
                                 }
                             }
-                            let posted = m + cur_buf * m.max_val(T::zero());
-                            ema_raw = ema_raw * dyn_cfg.baseline_ema_decay
-                                + m * (1.0 - dyn_cfg.baseline_ema_decay);
-                            prev_raw = m;
-                            prev_posted = posted;
-                            (posted, cur_buf)
                         }
+                        // The trailing baseline and previous raw margin only
+                        // choose a branch. Keep their history off the AD tape.
+                        let decay = dyn_cfg.baseline_ema_decay;
+                        ema_raw = if k == 0 {
+                            m.val()
+                        } else {
+                            ema_raw * decay + m.val() * (1. - decay)
+                        };
+                        prev_raw = m.val();
+                        prev_posted = m + cur_buf * m.max_val(T::zero());
+                        (prev_posted, cur_buf)
                     }
                     ApcTool::StressedWeight {
                         stressed_weight, ..
                     } => {
                         let im_s = static_aux_im.unwrap();
                         let ws = *stressed_weight;
-                        ((T::one() - ws) * m + ws * im_s, T::zero())
+                        (blend(m, im_s, ws), T::zero())
                     }
                     ApcTool::LookbackFloor {
                         floor_smoothing_eps,
                         ..
                     } => {
                         let im_10y = static_aux_im.unwrap();
-                        let (floored, _, _) =
-                            smooth_max_with_partials(m, im_10y, *floor_smoothing_eps);
-                        (floored, T::zero())
+                        let floored = smooth_max_with_partials(m, im_10y, *floor_smoothing_eps);
+                        (floored.value, T::zero())
                     }
                 };
 

@@ -14,9 +14,12 @@
 use ql_ad::Real;
 use ql_math::sample_moments::AntitheticStats;
 use ql_mc::PhiloxRng;
-use std::f64::consts::{LN_2, PI, SQRT_2, TAU};
+use std::f64::consts::{LN_2, PI, TAU};
 use std::sync::LazyLock;
 use thiserror::Error;
+
+// Limit the variable-sized work buffers to 33,554,432 f64 cells or their AD equivalent.
+const MAX_BUFFER_BYTES: usize = 256 << 20;
 
 /// Domain and numerical validation errors for index-linked `CocoCat` pricing.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -139,36 +142,27 @@ impl<T: Real> CatIntensitySchedule<T> {
                 }
                 let b = base.val();
                 let m = trend.val();
-                let a = amplitude.val();
-                let phi = phase.val();
-                let w = frequency.val();
-                let eval_f64 = |u: f64| b + m * u + a * (w * u + phi).sin();
-
-                let cycles = (w.abs() * t_end / TAU).ceil().max(1.0) as usize;
-                let n_grid = (64 * cycles).clamp(256, 16384);
-                let mut min_rate = eval_f64(0.0).min(eval_f64(t_end));
-                let mut max_rate = eval_f64(0.0).max(eval_f64(t_end));
-                for k in 1..n_grid {
-                    let u = t_end * (k as f64) / (n_grid as f64);
-                    let r = eval_f64(u);
-                    min_rate = min_rate.min(r);
-                    max_rate = max_rate.max(r);
-                }
-                // Check exact interior stationary points where m + a * w * cos(w * t + phi) = 0.
-                let aw = a * w;
-                if aw.abs() > 1e-15 {
-                    let ratio = -m / aw;
+                let w = frequency.val().abs();
+                let a = amplitude.val() * frequency.val().signum();
+                let phi = phase.val() * frequency.val().signum();
+                let end = w * t_end + phi;
+                let start_rate = b + a * phi.sin();
+                let end_rate = b + m * t_end + a * end.sin();
+                let mut min_rate = start_rate.min(end_rate);
+                let mut max_rate = start_rate.max(end_rate);
+                // At a stationary phase the sine is fixed, so the first and last
+                // occurrence bound every intermediate cycle, even with a trend.
+                if w > 0.0 && a != 0.0 {
+                    let ratio = if m == 0.0 { 0.0 } else { -m / (a * w) };
                     if ratio.abs() <= 1.0 {
-                        let acos_val = ratio.acos();
-                        let w_abs = w.abs();
-                        let k_lo = ((-w_abs * t_end - phi.abs()) / TAU).floor() as i64 - 2;
-                        let k_hi = ((w_abs * t_end + phi.abs()) / TAU).ceil() as i64 + 2;
-                        for k in k_lo..=k_hi {
-                            for sign in [-1.0_f64, 1.0_f64] {
-                                let angle = sign * acos_val + (k as f64) * TAU;
-                                let u = (angle - phi) / w;
-                                if u >= 0.0 && u <= t_end {
-                                    let r = eval_f64(u);
+                        let angle = ratio.acos();
+                        for phase in [-angle, angle] {
+                            let first = (phase - phi.sin().atan2(phi.cos())).rem_euclid(TAU) / w;
+                            let last =
+                                t_end - (end.sin().atan2(end.cos()) - phase).rem_euclid(TAU) / w;
+                            for u in [first, last] {
+                                if (0.0..=t_end).contains(&u) {
+                                    let r = b + m * u + a * phase.sin();
                                     min_rate = min_rate.min(r);
                                     max_rate = max_rate.max(r);
                                 }
@@ -176,7 +170,11 @@ impl<T: Real> CatIntensitySchedule<T> {
                         }
                     }
                 }
-                if !min_rate.is_finite() || min_rate <= 0.0 {
+                if !start_rate.is_finite()
+                    || !end_rate.is_finite()
+                    || !max_rate.is_finite()
+                    || min_rate <= 0.0
+                {
                     return Err(CocoCatError::InvalidCatastropheParameter(
                         "seasonal-trend catastrophe intensity must remain strictly positive on [0, T]",
                     ));
@@ -307,7 +305,7 @@ pub struct IlCocoCatSpec<T: Real = f64> {
     pub conversion_rule: ConversionPriceRule<T>,
     /// Severity convolution evaluation strategy.
     pub convolution_method: SeverityConvolutionMethod,
-    /// Number of Gauss-Legendre quadrature nodes on `[0, T]` for continuous integrals (defaults to 64 if >= 8).
+    /// Positive Gauss-Legendre node count on `[0, T]`, rounded up to a multiple of 16.
     pub time_quadrature_nodes: usize,
 }
 
@@ -454,8 +452,6 @@ static TANH_SINH_01: LazyLock<Vec<TanhSinhNode>> = LazyLock::new(|| {
     nodes
 });
 
-use crate::cat_bond::log_factorial;
-
 /// Closed-form zero-coupon bond price `P(r_0, tau, theta_r, sigma_r)` in the Longstaff (1989)
 /// Double-Square-Root (`DSR`) short-rate model (Burnecki et al. 2018, Eq. 15):
 ///
@@ -487,7 +483,7 @@ pub fn longstaff_dsr_zcb<T: Real>(
                 "DSR volatility parameter sigma_r must be finite and strictly positive",
             ));
         }
-        let price = scaled_dsr_zcb(r0, T::one(), tau, theta_r, sigma_r);
+        let price = scaled_dsr_log_discount(r0, T::one(), tau, theta_r, sigma_r).exp();
         if !price.all_lanes_finite() {
             return Err(CocoCatError::NonFiniteOutput);
         }
@@ -495,11 +491,17 @@ pub fn longstaff_dsr_zcb<T: Real>(
     })
 }
 
-/// Evaluates `E[exp(-nu * \int_0^s r_u du)] = P_DSR(nu * r0, s, sqrt(nu) * theta_star, sqrt(nu) * sigma_r)`
+/// Evaluates the log of `E[exp(-nu * \int_0^s r_u du)] = P_DSR(nu * r0, s, sqrt(nu) * theta_star, sqrt(nu) * sigma_r)`
 /// using an algebraically factored representation free of `sqrt(nu)` or `1 / sigma_r^3` singularities
 /// across all `nu >= 0` and `s >= 0`.
 #[inline]
-fn scaled_dsr_zcb<T: Real>(r0: T, nu: T, s: T, theta_star: T, sigma_r: T) -> T {
+fn scaled_dsr_log_discount<T: Real>(r0: T, nu: T, s: T, theta_star: T, sigma_r: T) -> T {
+    let z = if r0.val() == 0. { T::zero() } else { r0.sqrt() };
+    dsr_log_discount(r0, z, nu, s, theta_star, sigma_r)
+}
+
+// The Gaussian root z is signed on a simulated path, with r = z^2.
+fn dsr_log_discount<T: Real>(r0: T, z: T, nu: T, s: T, theta_star: T, sigma_r: T) -> T {
     let u2 = nu * sigma_r * sigma_r * s * s * 0.5;
     let (tanh_over_u, ln_cosh_term, c_kernel, a_cubic_kernel) = if u2.val().abs() < 1e-6 {
         let u4 = u2 * u2;
@@ -525,117 +527,14 @@ fn scaled_dsr_zcb<T: Real>(r0: T, nu: T, s: T, theta_star: T, sigma_r: T) -> T {
     };
 
     let b_term = -nu * r0 * s * tanh_over_u;
-    let sqrt_r0 = if r0.val() == 0.0 {
-        T::zero()
-    } else {
-        r0.sqrt()
-    };
-    let c_term = nu * theta_star * sqrt_r0 * s * s * c_kernel;
+    let c_term = nu * theta_star * z * s * s * c_kernel;
     let ln_a = ln_cosh_term + nu * theta_star * theta_star * s * s * s * a_cubic_kernel;
-    (ln_a + b_term + c_term).exp()
+    ln_a + b_term + c_term
 }
 
-/// Evaluates `A_DSR(s) * exp(B_DSR(s) * z^2 + C_DSR(s) * z)` for signed Gaussian root `z` in MC paths.
-#[inline]
-fn dsr_zcb_from_signed_root_f64(z: f64, s: f64, theta_r: f64, sigma_r: f64) -> f64 {
-    let u = sigma_r * s / SQRT_2;
-    let u2 = u * u;
-    let (toh, lnc, ck, ak) = if u < 1e-3 {
-        let u4 = u2 * u2;
-        let u6 = u4 * u2;
-        (
-            1.0 - u2 / 3.0 + u4 * (2.0 / 15.0) - u6 * (17.0 / 315.0),
-            -0.5 * (0.5 * u2 - u4 / 12.0 + u6 / 45.0),
-            0.5 * (1.0 - u2 * (5.0 / 12.0) + u4 * (61.0 / 360.0)),
-            -1.0 / 12.0 + u2 / 30.0 - u4 * (17.0 / 1260.0),
-        )
-    } else {
-        let e2 = (-2.0 * u).exp();
-        let denom = 1.0 + e2;
-        let t = -(-2.0 * u).exp_m1() / (u * denom);
-        let l = -0.5 * (u + e2.ln_1p() - LN_2);
-        let em = (-u).exp_m1() / u;
-        (t, l, em * em / denom, (t - 1.0) / (4.0 * u2))
-    };
-    let ln_a = lnc + theta_r * theta_r * s * s * s * ak;
-    let b = -s * toh;
-    let c = theta_r * s * s * ck;
-    (ln_a + b * z * z + c * z).exp()
-}
-
-/// Lanczos approximation to `ln Gamma(a)` for `a > 0` in generic `T: Real` to `< 2e-16`.
-fn ln_gamma_real<T: Real>(a: T) -> T {
-    const COEFFS: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    let (z, shift_ln) = if a.val() < 0.5 {
-        (a + T::one(), a.ln())
-    } else {
-        (a, T::zero())
-    };
-    let mut acc = T::from_f64(COEFFS[0]);
-    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
-        acc += T::from_f64(c) / (z + T::from_f64((i - 1) as f64));
-    }
-    let t = z + T::from_f64(6.5);
-    T::from_f64(0.5 * TAU.ln()) + (z - T::from_f64(0.5)) * t.ln() - t + acc.ln() - shift_ln
-}
-
-/// Regularized lower incomplete gamma `P(a, x) = \gamma(a, x) / \Gamma(a)` for `a > 0, x >= 0`.
+/// Regularized lower incomplete gamma `P(a, x)` for `a > 0, x >= 0`.
 pub fn regularized_lower_incomplete_gamma<T: Real>(a: T, x: T) -> T {
-    if x.val() <= 0.0 {
-        return T::zero();
-    }
-    let log_prefactor = a * x.ln() - x - ln_gamma_real(a);
-    if x.val() < a.val() + 1.0 {
-        let mut ap = a;
-        let mut term = T::one() / a;
-        let mut sum = term;
-        for _ in 0..512 {
-            ap += T::one();
-            term *= x / ap;
-            sum += term;
-            if term.val().abs() <= sum.val().abs() * 1e-16 {
-                break;
-            }
-        }
-        sum * log_prefactor.exp()
-    } else {
-        // Modified Lentz continued fraction for Q(a, x) = 1 - P(a, x).
-        let tiny = 1e-300_f64;
-        let mut b = x + T::one() - a;
-        let mut c = T::from_f64(1.0 / tiny);
-        let mut d = T::one() / b;
-        let mut h = d;
-        for i in 1..=512 {
-            let i_f = i as f64;
-            let an = -T::from_f64(i_f) * (T::from_f64(i_f) - a);
-            b += T::from_f64(2.0);
-            d = an * d + b;
-            if d.val().abs() < tiny {
-                d = T::from_f64(tiny);
-            }
-            c = b + an / c;
-            if c.val().abs() < tiny {
-                c = T::from_f64(tiny);
-            }
-            d = T::one() / d;
-            let delta = d * c;
-            h *= delta;
-            if (delta.val() - 1.0).abs() <= 1e-16 {
-                break;
-            }
-        }
-        T::one() - h * log_prefactor.exp()
-    }
+    ql_math::incomplete_gamma_p(a, x)
 }
 
 /// Returns `(L f_X)(u)` and `1 - (L f_X)(u)` without catastrophic cancellation for small `u`.
@@ -717,11 +616,7 @@ fn severity_laplace_and_deficit<T: Real>(
 #[inline]
 fn unnormalized_tilted_pdf<T: Real>(severity: &CatSeverityLaw<T>, u: T, x: T) -> T {
     match *severity {
-        CatSeverityLaw::Gamma { shape, rate } => {
-            let log_pdf = shape * rate.ln() - ln_gamma_real(shape) + (shape - T::one()) * x.ln()
-                - (rate + u) * x;
-            log_pdf.exp()
-        }
+        CatSeverityLaw::Gamma { .. } => unreachable!("Gamma has a closed-form tilted CDF"),
         CatSeverityLaw::BurrTypeXii { alpha, c, scale } => {
             let y = x / scale;
             let yc = y.pow(c);
@@ -959,10 +854,10 @@ impl<T: Real> DampedFftLevel<T> {
         (surv_acc * inv_m, deriv_acc * inv_m)
     }
 
-    fn n_fold_convolutions(&self, max_n: usize) -> Vec<T> {
+    fn n_fold_convolutions(&self, max_n: usize) -> Result<Vec<T>, CocoCatError> {
         let half = self.m_len >> 1;
         let mut powers = vec![(T::one(), T::zero()); half + 1];
-        let mut out = Vec::with_capacity(max_n + 1);
+        let mut out = convolution_buffer(max_n)?;
         out.push(T::one());
         for _ in 1..=max_n {
             for (pw, &ph) in powers.iter_mut().zip(&self.p_hat) {
@@ -972,13 +867,41 @@ impl<T: Real> DampedFftLevel<T> {
             }
             out.push(self.parseval_readout(&powers));
         }
-        out
+        Ok(out)
     }
+}
+
+fn convolution_buffer<T>(max_n: usize) -> Result<Vec<T>, CocoCatError> {
+    let count = max_n
+        .checked_add(1)
+        .filter(|&n| n <= MAX_BUFFER_BYTES / size_of::<T>())
+        .ok_or(CocoCatError::InvalidNumericalConfig(
+            "convolution table exceeds 256 MiB",
+        ))?;
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(count).map_err(|_| {
+        CocoCatError::InvalidNumericalConfig("unable to allocate convolution table")
+    })?;
+    Ok(buffer)
+}
+
+enum RenewalRequest {
+    Convolutions(usize),
+    Compound(f64),
+}
+
+#[derive(Copy, Clone)]
+enum RenewalQuantity {
+    Survival,
+    Trigger,
+    Density,
 }
 
 enum TiltedRenewalOracle<T: Real> {
     PoissonSeries {
         convs: Vec<T>,
+        // Gamma CDFs near one are stored as upper tails to retain rare triggers.
+        upper_terms: usize,
     },
     LargeIntensityFft {
         fine: DampedFftLevel<T>,
@@ -1000,7 +923,7 @@ impl<T: Real> TiltedRenewalOracle<T> {
         untilt: bool,
         laplace_u: T,
         threshold_d: T,
-        max_lambda: f64,
+        request: RenewalRequest,
         method: SeverityConvolutionMethod,
     ) -> Result<Self, CocoCatError> {
         let resolved = match method {
@@ -1013,20 +936,51 @@ impl<T: Real> TiltedRenewalOracle<T> {
             other => other,
         };
 
-        let poisson_cutoff = (max_lambda + 12.0 * (max_lambda + 1.0).sqrt() + 42.0).ceil() as usize;
-        let max_n = poisson_cutoff.max(48);
-
+        let max_n = match request {
+            RenewalRequest::Convolutions(n) => Some(n),
+            RenewalRequest::Compound(mean) => {
+                if !mean.is_finite() || mean < 0.0 {
+                    return Err(CocoCatError::InvalidNumericalConfig(
+                        "invalid integrated intensity",
+                    ));
+                }
+                if matches!(resolved, SeverityConvolutionMethod::DampedFft { .. }) && mean > 120.0 {
+                    None
+                } else {
+                    // One additional convolution for the density's forward difference.
+                    Some((mean + 12.0 * (mean + 1.0).sqrt() + 43.0).ceil() as usize)
+                }
+            }
+        };
         match resolved {
             SeverityConvolutionMethod::ClosedFormGamma => match *severity {
                 CatSeverityLaw::Gamma { shape, rate } => {
-                    let beta_u = if untilt { rate } else { rate + u };
-                    let z = beta_u * threshold_d;
-                    let mut convs = Vec::with_capacity(max_n + 2);
-                    convs.push(T::one());
-                    for n in 1..=(max_n + 1) {
-                        convs.push(regularized_lower_incomplete_gamma(shape * (n as f64), z));
+                    let z = (rate + u) * threshold_d;
+                    let max_n = max_n.expect("Gamma uses a finite renewal table");
+                    let mut convs = convolution_buffer(max_n)?;
+                    let upper_terms = if matches!(request, RenewalRequest::Compound(_)) {
+                        ((z.val() / shape.val()) as usize).min(max_n) + 1
+                    } else {
+                        0
+                    };
+                    convs.push(if upper_terms == 0 {
+                        T::one()
+                    } else {
+                        T::zero()
+                    });
+                    for n in 1..=max_n {
+                        let a = shape * (n as f64);
+                        let v = if n < upper_terms {
+                            ql_math::incomplete_gamma_q(a, z)
+                        } else {
+                            regularized_lower_incomplete_gamma(a, z)
+                        };
+                        if !v.all_lanes_finite() {
+                            return Err(CocoCatError::NonFiniteOutput);
+                        }
+                        convs.push(v);
                     }
-                    Ok(Self::PoissonSeries { convs })
+                    Ok(Self::PoissonSeries { convs, upper_terms })
                 }
                 _ => Err(CocoCatError::InvalidNumericalConfig(
                     "ClosedFormGamma convolution is only valid for CatSeverityLaw::Gamma",
@@ -1039,6 +993,11 @@ impl<T: Real> TiltedRenewalOracle<T> {
                     ));
                 }
                 let m_fine = 1_usize << grid_power;
+                if max_n.is_some_and(|n| n.checked_mul(m_fine).is_none()) {
+                    return Err(CocoCatError::InvalidNumericalConfig(
+                        "excessive FFT convolution work",
+                    ));
+                }
                 let j_fine = 3 * (m_fine >> 3);
                 let h_fine = threshold_d * (1.0 / (j_fine as f64));
                 let cdf_fine =
@@ -1052,42 +1011,28 @@ impl<T: Real> TiltedRenewalOracle<T> {
                     DampedFftLevel::from_cdf_stride(&cdf_fine, 4, m_fine >> 2, j_fine >> 2)
                 });
 
-                if max_lambda <= 120.0 {
-                    let c_fine = fine.n_fold_convolutions(max_n + 1);
-                    let convs = if let Some(ref cr2) = coarsest {
-                        let c_coarse = coarse.n_fold_convolutions(max_n + 1);
-                        let c_coarsest = cr2.n_fold_convolutions(max_n + 1);
-                        c_fine
-                            .into_iter()
-                            .zip(c_coarse)
-                            .zip(c_coarsest)
-                            .enumerate()
-                            .map(|(n, ((cf, cc), cc2))| {
-                                if n == 0 {
-                                    T::one()
-                                } else {
-                                    romberg3(cf, cc, cc2)
-                                }
-                            })
-                            .collect()
-                    } else if use_richardson {
-                        let c_coarse = coarse.n_fold_convolutions(max_n + 1);
-                        c_fine
-                            .into_iter()
-                            .zip(c_coarse)
-                            .enumerate()
-                            .map(|(n, (cf, cc))| {
-                                if n == 0 {
-                                    T::one()
-                                } else {
-                                    (cf * 4.0 - cc) * (1.0 / 3.0)
-                                }
-                            })
-                            .collect()
-                    } else {
-                        c_fine
-                    };
-                    Ok(Self::PoissonSeries { convs })
+                if let Some(max_n) = max_n {
+                    let mut convs = fine.n_fold_convolutions(max_n)?;
+                    if use_richardson {
+                        let lower = coarse.n_fold_convolutions(max_n)?;
+                        if let Some(cr2) = coarsest {
+                            let lowest = cr2.n_fold_convolutions(max_n)?;
+                            for n in 1..=max_n {
+                                convs[n] = romberg3(convs[n], lower[n], lowest[n]);
+                            }
+                        } else {
+                            for n in 1..=max_n {
+                                convs[n] = (convs[n] * 4.0 - lower[n]) * (1.0 / 3.0);
+                            }
+                        }
+                    }
+                    if !convs.iter().all(|v| v.all_lanes_finite()) {
+                        return Err(CocoCatError::NonFiniteOutput);
+                    }
+                    Ok(Self::PoissonSeries {
+                        convs,
+                        upper_terms: 0,
+                    })
                 } else {
                     Ok(Self::LargeIntensityFft {
                         fine,
@@ -1101,88 +1046,87 @@ impl<T: Real> TiltedRenewalOracle<T> {
         }
     }
 
-    fn survival(&self, lambda_int: T) -> T {
+    fn evaluate(&self, lambda_int: T, quantity: RenewalQuantity) -> T {
         match self {
-            Self::PoissonSeries { convs } => poisson_series_eval(lambda_int, convs, false),
+            Self::PoissonSeries { convs, upper_terms } => {
+                poisson_series_eval(lambda_int, convs, *upper_terms, quantity)
+            }
             Self::LargeIntensityFft {
                 fine,
                 coarse,
                 coarsest,
                 use_richardson,
             } => {
-                let (sf, _) = fine.survival_and_neg_deriv(lambda_int);
-                if let Some(cr2) = coarsest {
-                    let (sc, _) = coarse.survival_and_neg_deriv(lambda_int);
-                    let (sc2, _) = cr2.survival_and_neg_deriv(lambda_int);
-                    romberg3(sf, sc, sc2)
+                let evaluate = |level: &DampedFftLevel<T>| {
+                    let (survival, density) = level.survival_and_neg_deriv(lambda_int);
+                    if matches!(quantity, RenewalQuantity::Density) {
+                        density
+                    } else {
+                        survival
+                    }
+                };
+                let f = evaluate(fine);
+                let value = if let Some(cr2) = coarsest {
+                    romberg3(f, evaluate(coarse), evaluate(cr2))
                 } else if *use_richardson {
-                    let (sc, _) = coarse.survival_and_neg_deriv(lambda_int);
-                    (sf * 4.0 - sc) * (1.0 / 3.0)
+                    (f * 4.0 - evaluate(coarse)) * (1.0 / 3.0)
                 } else {
-                    sf
+                    f
+                };
+                if matches!(quantity, RenewalQuantity::Trigger) {
+                    T::one() - value
+                } else {
+                    value
                 }
             }
         }
     }
 
+    fn survival(&self, lambda_int: T) -> T {
+        self.evaluate(lambda_int, RenewalQuantity::Survival)
+    }
+
+    fn trigger_probability(&self, lambda_int: T) -> T {
+        self.evaluate(lambda_int, RenewalQuantity::Trigger)
+    }
+
     fn trigger_density(&self, lambda_rate: T, lambda_int: T) -> T {
-        match self {
-            Self::PoissonSeries { convs } => {
-                lambda_rate * poisson_series_eval(lambda_int, convs, true)
-            }
-            Self::LargeIntensityFft {
-                fine,
-                coarse,
-                coarsest,
-                use_richardson,
-            } => {
-                let (_, df) = fine.survival_and_neg_deriv(lambda_int);
-                let d = if let Some(cr2) = coarsest {
-                    let (_, dc) = coarse.survival_and_neg_deriv(lambda_int);
-                    let (_, dc2) = cr2.survival_and_neg_deriv(lambda_int);
-                    romberg3(df, dc, dc2)
-                } else if *use_richardson {
-                    let (_, dc) = coarse.survival_and_neg_deriv(lambda_int);
-                    (df * 4.0 - dc) * (1.0 / 3.0)
-                } else {
-                    df
-                };
-                lambda_rate * d
-            }
-        }
+        lambda_rate * self.evaluate(lambda_int, RenewalQuantity::Density)
     }
 }
 
-fn poisson_series_eval<T: Real>(lambda_int: T, convs: &[T], differences: bool) -> T {
-    let n_terms = convs.len().saturating_sub(usize::from(differences));
-    let use_log = lambda_int.val() > 500.0;
-    let ln_lam = if use_log { lambda_int.ln() } else { T::zero() };
-    let mut weight = if use_log {
-        T::zero()
-    } else {
-        (-lambda_int).exp()
+fn poisson_series_eval<T: Real>(
+    lambda_int: T,
+    convs: &[T],
+    upper_terms: usize,
+    quantity: RenewalQuantity,
+) -> T {
+    let n_terms = convs.len() - usize::from(matches!(quantity, RenewalQuantity::Density));
+    let coefficient = |n: usize, upper: bool| {
+        if (n < upper_terms) == upper {
+            convs[n]
+        } else {
+            T::one() - convs[n]
+        }
     };
     let mut sum = T::zero();
     for n in 0..n_terms {
-        let w = if use_log {
-            (ln_lam * (n as f64) - lambda_int - log_factorial(n)).exp()
-        } else {
-            weight
-        };
-        let coeff = if differences {
-            convs[n] - convs[n + 1]
-        } else {
-            convs[n]
+        let w = ql_math::poisson_pmf(n as u64, lambda_int);
+        let coeff = match quantity {
+            RenewalQuantity::Survival => coefficient(n, false),
+            RenewalQuantity::Trigger => coefficient(n, true),
+            RenewalQuantity::Density if n < upper_terms => {
+                coefficient(n + 1, true) - coefficient(n, true)
+            }
+            RenewalQuantity::Density => coefficient(n, false) - coefficient(n + 1, false),
         };
         sum += w * coeff;
-        if !use_log && n + 1 < n_terms {
-            weight *= lambda_int * (1.0 / ((n + 1) as f64));
-        }
     }
     sum
 }
 
 /// Evaluates `(F_X^(nu))^(n*)(D)` for `n = 0..=max_n` under exponential tilt `u >= 0`.
+/// Each output table is limited to 256 MiB.
 pub fn evaluate_tilted_severity_convolutions<T: Real>(
     severity: &CatSeverityLaw<T>,
     tilt_u: T,
@@ -1198,83 +1142,19 @@ pub fn evaluate_tilted_severity_convolutions<T: Real>(
             ));
         }
         let (laplace_u, _) = severity_laplace_and_deficit(severity, tilt_u)?;
-        let resolved = match method {
-            SeverityConvolutionMethod::Auto => match severity {
-                CatSeverityLaw::Gamma { .. } => SeverityConvolutionMethod::ClosedFormGamma,
-                CatSeverityLaw::BurrTypeXii { .. } | CatSeverityLaw::Pareto { .. } => {
-                    SeverityConvolutionMethod::DampedFft { grid_power: 12 }
-                }
-            },
-            other => other,
-        };
-        match resolved {
-            SeverityConvolutionMethod::ClosedFormGamma => match *severity {
-                CatSeverityLaw::Gamma { shape, rate } => {
-                    let z = (rate + tilt_u) * threshold_d;
-                    let mut out = Vec::with_capacity(max_n + 1);
-                    out.push(T::one());
-                    for n in 1..=max_n {
-                        out.push(regularized_lower_incomplete_gamma(shape * (n as f64), z));
-                    }
-                    Ok(out)
-                }
-                _ => Err(CocoCatError::InvalidNumericalConfig(
-                    "ClosedFormGamma convolution is only valid for CatSeverityLaw::Gamma",
-                )),
-            },
-            SeverityConvolutionMethod::DampedFft { grid_power } => {
-                if !(6..=16).contains(&grid_power) {
-                    return Err(CocoCatError::InvalidNumericalConfig(
-                        "DampedFft grid_power must lie in 6..=16",
-                    ));
-                }
-                let m_fine = 1_usize << grid_power;
-                let j_fine = 3 * (m_fine >> 3);
-                let h_fine = threshold_d * (1.0 / (j_fine as f64));
-                let cdf_fine =
-                    tabulate_tilted_cdf(severity, tilt_u, false, laplace_u, h_fine, j_fine + 12);
-                let fine = DampedFftLevel::from_cdf_stride(&cdf_fine, 1, m_fine, j_fine);
-                let c_fine = fine.n_fold_convolutions(max_n);
-                if matches!(severity, CatSeverityLaw::Pareto { .. }) {
-                    Ok(c_fine)
-                } else {
-                    let coarse =
-                        DampedFftLevel::from_cdf_stride(&cdf_fine, 2, m_fine >> 1, j_fine >> 1);
-                    let c_coarse = coarse.n_fold_convolutions(max_n);
-                    if grid_power >= 8 {
-                        let coarsest =
-                            DampedFftLevel::from_cdf_stride(&cdf_fine, 4, m_fine >> 2, j_fine >> 2);
-                        let c_coarsest = coarsest.n_fold_convolutions(max_n);
-                        Ok(c_fine
-                            .into_iter()
-                            .zip(c_coarse)
-                            .zip(c_coarsest)
-                            .enumerate()
-                            .map(|(n, ((cf, cc), cc2))| {
-                                if n == 0 {
-                                    T::one()
-                                } else {
-                                    romberg3(cf, cc, cc2)
-                                }
-                            })
-                            .collect())
-                    } else {
-                        Ok(c_fine
-                            .into_iter()
-                            .zip(c_coarse)
-                            .enumerate()
-                            .map(|(n, (cf, cc))| {
-                                if n == 0 {
-                                    T::one()
-                                } else {
-                                    (cf * 4.0 - cc) * (1.0 / 3.0)
-                                }
-                            })
-                            .collect())
-                    }
-                }
+        match TiltedRenewalOracle::build(
+            severity,
+            tilt_u,
+            false,
+            laplace_u,
+            threshold_d,
+            RenewalRequest::Convolutions(max_n),
+            method,
+        )? {
+            TiltedRenewalOracle::PoissonSeries { convs, .. } => Ok(convs),
+            TiltedRenewalOracle::LargeIntensityFft { .. } => {
+                unreachable!("explicit convolution count")
             }
-            SeverityConvolutionMethod::Auto => unreachable!(),
         }
     })
 }
@@ -1430,9 +1310,14 @@ impl<T: Real> IlCocoCatSpec<T> {
                 self.alpha_dilution * (T::one() - nu_eff),
             )?;
 
-            if self.time_quadrature_nodes == 0 {
+            if self.time_quadrature_nodes == 0
+                || self
+                    .time_quadrature_nodes
+                    .checked_next_multiple_of(16)
+                    .is_none()
+            {
                 return Err(CocoCatError::InvalidNumericalConfig(
-                    "time_quadrature_nodes must be positive",
+                    "time_quadrature_nodes must specify a representable positive panel count",
                 ));
             }
             if let SeverityConvolutionMethod::DampedFft { grid_power } = self.convolution_method
@@ -1500,7 +1385,7 @@ fn validate_payment_times(times: &[f64], maturity: f64) -> Result<(), CocoCatErr
     if times.is_empty()
         || times.iter().any(|&t| !t.is_finite() || t <= 0.0)
         || times.windows(2).any(|w| w[1] <= w[0])
-        || *times.last().unwrap_or(&0.0) > maturity + 1e-12
+        || *times.last().unwrap_or(&0.0) > maturity
     {
         return Err(CocoCatError::InvalidContract(
             "coupon payment_times must be non-empty, strictly increasing, positive, and <= maturity",
@@ -1530,7 +1415,7 @@ fn integrate_composite_gl16<T: Real>(
 }
 
 /// Analytical valuation of an index-linked `CocoCat` bond via Burnecki, Giuricich & Palmowski
-/// (2018, Theorems 4 & 5).
+/// (2018, Theorems 4 & 5). The gamma renewal table is limited to 256 MiB.
 pub fn price_il_cococat_bond<T: Real>(
     spec: &IlCocoCatSpec<T>,
 ) -> Result<IlCocoCatReport<T>, CocoCatError> {
@@ -1543,13 +1428,14 @@ pub fn price_il_cococat_bond<T: Real>(
             true,
             T::one(),
             spec.trigger_threshold,
-            lambda_mat.val(),
+            RenewalRequest::Compound(lambda_mat.val()),
             spec.convolution_method,
         )?;
 
         let surv_mat = rn_oracle.survival(lambda_mat);
-        let rn_trig_prob = T::one() - surv_mat;
-        let zcb_mat = scaled_dsr_zcb(spec.r0, T::one(), spec.maturity, spec.theta_r, spec.sigma_r);
+        let rn_trig_prob = rn_oracle.trigger_probability(lambda_mat);
+        let log_df = |t| scaled_dsr_log_discount(spec.r0, T::one(), t, spec.theta_r, spec.sigma_r);
+        let zcb_mat = log_df(spec.maturity).exp();
 
         let redemption_survival_pv = spec.face_value
             * zcb_mat
@@ -1564,53 +1450,46 @@ pub fn price_il_cococat_bond<T: Real>(
                     * integrate_composite_gl16(spec.maturity, spec.time_quadrature_nodes, |s| {
                         let lam_s = spec.intensity.integrated_rate(s);
                         let surv_s = rn_oracle.survival(lam_s);
-                        let df_s = scaled_dsr_zcb(spec.r0, T::one(), s, spec.theta_r, spec.sigma_r);
-                        df_s * surv_s
+                        log_df(s).exp() * surv_s
                     })
             }
             CocoCatCouponSchedule::DiscreteFixed {
-                coupon_rate,
+                coupon_rate: rate,
                 payment_times,
-            } => {
-                let mut pv = T::zero();
-                let mut prev_t = 0.0_f64;
-                for &ti in payment_times {
-                    let dt = ti - prev_t;
-                    let ti_t = T::from_f64(ti);
-                    let surv_i = rn_oracle.survival(spec.intensity.integrated_rate(ti_t));
-                    let df_i = scaled_dsr_zcb(spec.r0, T::one(), ti_t, spec.theta_r, spec.sigma_r);
-                    pv += spec.face_value * *coupon_rate * dt * df_i * surv_i;
-                    prev_t = ti;
-                }
-                pv
             }
-            CocoCatCouponSchedule::DiscreteFloatingSpread {
-                spread,
+            | CocoCatCouponSchedule::DiscreteFloatingSpread {
+                spread: rate,
                 payment_times,
             } => {
-                let mut pv = T::zero();
-                let mut prev_t = 0.0_f64;
-                let mut df_prev = T::one();
+                let floating = matches!(
+                    spec.coupons,
+                    CocoCatCouponSchedule::DiscreteFloatingSpread { .. }
+                );
+                let (mut pv, mut prev, mut prev_log) = (T::zero(), 0., T::zero());
                 for &ti in payment_times {
-                    let dt = ti - prev_t;
-                    let ti_t = T::from_f64(ti);
-                    let surv_i = rn_oracle.survival(spec.intensity.integrated_rate(ti_t));
-                    let df_i = scaled_dsr_zcb(spec.r0, T::one(), ti_t, spec.theta_r, spec.sigma_r);
-                    pv += spec.face_value * surv_i * (df_prev - df_i + *spread * dt * df_i);
-                    prev_t = ti;
-                    df_prev = df_i;
+                    let t = T::from_f64(ti);
+                    let survival = rn_oracle.survival(spec.intensity.integrated_rate(t));
+                    let log = log_df(t);
+                    // The discounted reset is P(0, prev) - P(0, t).
+                    let reset = if floating {
+                        -prev_log.exp() * (log - prev_log).exp_m1()
+                    } else {
+                        T::zero()
+                    };
+                    pv += spec.face_value * survival * (reset + *rate * (ti - prev) * log.exp());
+                    prev = ti;
+                    prev_log = log;
                 }
                 pv
             }
         };
 
-        let (_, deficit_alpha) = severity_laplace_and_deficit(&spec.severity, spec.alpha_dilution)?;
+        let (laplace_alpha, deficit_alpha) =
+            severity_laplace_and_deficit(&spec.severity, spec.alpha_dilution)?;
 
         let (conversion_equity_pv, tilted_trigger_prob) = match spec.conversion_rule {
             ConversionPriceRule::FixedStrike(strike) => {
                 // Theorem 5: rate-independent exact reduction under u = alpha.
-                let (laplace_alpha, _) =
-                    severity_laplace_and_deficit(&spec.severity, spec.alpha_dilution)?;
                 let lambda_mat_0 = laplace_alpha * lambda_mat;
                 let tilted_oracle = TiltedRenewalOracle::build(
                     &spec.severity,
@@ -1618,10 +1497,10 @@ pub fn price_il_cococat_bond<T: Real>(
                     false,
                     laplace_alpha,
                     spec.trigger_threshold,
-                    lambda_mat_0.val(),
+                    RenewalRequest::Compound(lambda_mat_0.val()),
                     spec.convolution_method,
                 )?;
-                let p0_trig = T::one() - tilted_oracle.survival(lambda_mat_0);
+                let p0_trig = tilted_oracle.trigger_probability(lambda_mat_0);
                 let conv_pv =
                     spec.face_value * spec.conversion_fraction * (spec.spot / strike) * p0_trig;
                 (conv_pv, p0_trig)
@@ -1638,22 +1517,28 @@ pub fn price_il_cococat_bond<T: Real>(
                     false,
                     laplace_u,
                     spec.trigger_threshold,
-                    lambda_mat_nu.val(),
+                    RenewalRequest::Compound(lambda_mat_nu.val()),
                     spec.convolution_method,
                 )?;
-                let p_nu_trig = T::one() - tilted_oracle.survival(lambda_mat_nu);
+                let p_nu_trig = tilted_oracle.trigger_probability(lambda_mat_nu);
                 let spot_factor = spec.spot.pow(one_minus_nu) / strike_coeff;
                 let half_sig2_nu = spec.sigma_s * spec.sigma_s * nu * one_minus_nu * 0.5;
                 let phi_coeff = one_minus_nu * deficit_alpha - deficit_u;
-                let integral =
-                    integrate_composite_gl16(spec.maturity, spec.time_quadrature_nodes, |s| {
+                let log_weight = |s, lam| {
+                    let log_zcb = scaled_dsr_log_discount(spec.r0, nu, s, theta_star, spec.sigma_r);
+                    log_zcb - half_sig2_nu * s + phi_coeff * lam
+                };
+                // Near the fixed-strike limit integrate only the variation of
+                // the payoff. The renewal law gives the constant term exactly.
+                let centered = log_weight(spec.maturity, lambda_mat).val().abs() < LN_2;
+                let base = if centered { p_nu_trig } else { T::zero() };
+                let integral = base
+                    + integrate_composite_gl16(spec.maturity, spec.time_quadrature_nodes, |s| {
                         let lam_s = spec.intensity.integrated_rate(s);
                         let rate_s = spec.intensity.rate_at(s);
-                        let g_s = (-half_sig2_nu * s + phi_coeff * lam_s).exp();
-                        let p_circ = scaled_dsr_zcb(spec.r0, nu, s, theta_star, spec.sigma_r);
-                        let f_tau =
-                            tilted_oracle.trigger_density(laplace_u * rate_s, laplace_u * lam_s);
-                        g_s * p_circ * f_tau
+                        let w = log_weight(s, lam_s);
+                        let value = if centered { w.exp_m1() } else { w.exp() };
+                        value * tilted_oracle.trigger_density(laplace_u * rate_s, laplace_u * lam_s)
                     });
                 let conv_pv = spec.face_value * spec.conversion_fraction * spot_factor * integral;
                 (conv_pv, p_nu_trig)
@@ -1806,13 +1691,19 @@ fn sample_cat_trigger_event(
     stream: &mut PhiloxStream,
     spec: &IlCocoCatSpec<f64>,
     max_lambda: f64,
-) -> Option<(f64, f64)> {
+) -> Result<Option<(f64, f64)>, CocoCatError> {
     let mut t = 0.0_f64;
     let mut loss = 0.0_f64;
     loop {
-        t += stream.next_exponential(max_lambda);
+        let next = t + stream.next_exponential(max_lambda);
+        if next <= t {
+            return Err(CocoCatError::InvalidNumericalConfig(
+                "arrival clock cannot advance",
+            ));
+        }
+        t = next;
         if t > spec.maturity {
-            return None;
+            return Ok(None);
         }
         let accept = match spec.intensity {
             CatIntensitySchedule::Constant(_) => true,
@@ -1823,7 +1714,7 @@ fn sample_cat_trigger_event(
         if accept {
             loss += sample_severity_f64(stream, &spec.severity);
             if loss >= spec.trigger_threshold {
-                return Some((t, loss));
+                return Ok(Some((t, loss)));
             }
         }
     }
@@ -1833,12 +1724,18 @@ fn sample_cat_trigger_event(
 ///
 /// Uses exact Lewis-Shedler catastrophe arrival thinning, exact Marsaglia-Tsang / inverse-CDF
 /// severity draws, and the exact Beaglehole-Tenney Gaussian representation `r_t = z_t^2` with
-/// Brownian-bridge Simpson integration of `\int r_u du`.
+/// Brownian-bridge Simpson integration of `\int r_u du`. The two time grids together
+/// are limited to 256 MiB. The thinning envelope must fit the Philox counter.
 pub fn simulate_il_cococat_mc(
     spec: &IlCocoCatSpec<f64>,
     config: &CocoCatMcConfig,
 ) -> Result<CocoCatMcReport, CocoCatError> {
     let (max_lambda, _) = spec.validate()?;
+    if max_lambda * spec.maturity > u32::MAX as f64 {
+        return Err(CocoCatError::InvalidNumericalConfig(
+            "arrival envelope exceeds Philox counter",
+        ));
+    }
     if config.num_paths == 0 || config.steps_per_year == 0 {
         return Err(CocoCatError::InvalidNumericalConfig(
             "Monte Carlo num_paths and steps_per_year must be strictly positive",
@@ -1863,11 +1760,9 @@ pub fn simulate_il_cococat_mc(
         .checked_add(coupon_times.len())
         .and_then(|n| n.checked_add(2)) // time zero and a possible trigger
         .ok_or_else(grid_error)?;
-    // Two Philox path IDs per unit and three normals per segment, four per u32 step.
-    if n_units as u64 > u64::MAX / 2 + 1 || (capacity - 1) as u64 > (u32::MAX as u64 + 1) * 4 / 3 {
-        return Err(CocoCatError::InvalidNumericalConfig(
-            "Monte Carlo Philox counter overflow",
-        ));
+    // Two Philox paths per unit, three normals per segment.
+    if n_units as u64 > u64::MAX / 2 + 1 || capacity > MAX_BUFFER_BYTES / (2 * size_of::<f64>()) {
+        return Err(grid_error());
     }
 
     let mut base_times = Vec::new();
@@ -1877,15 +1772,13 @@ pub fn simulate_il_cococat_mc(
         .and_then(|_| path_times.try_reserve_exact(capacity))
         .map_err(|_| grid_error())?;
     base_times.push(0.0_f64);
-    for k in 1..=n_base_steps {
+    for k in 1..n_base_steps {
         base_times.push(spec.maturity * (k as f64) / (n_base_steps as f64));
     }
+    base_times.push(spec.maturity);
     base_times.extend_from_slice(coupon_times);
     base_times.sort_unstable_by(f64::total_cmp);
-    base_times.dedup_by(|a, b| (*a - *b).abs() <= 1e-13);
-    if let Some(last) = base_times.last_mut() {
-        *last = spec.maturity;
-    }
+    base_times.dedup();
 
     let corr_orth = (1.0 - spec.rho * spec.rho).sqrt();
     let z0 = spec.r0.sqrt();
@@ -1908,7 +1801,7 @@ pub fn simulate_il_cococat_mc(
                 invert,
             );
 
-            let trigger = sample_cat_trigger_event(&mut cat_stream, spec, max_lambda);
+            let trigger = sample_cat_trigger_event(&mut cat_stream, spec, max_lambda)?;
             let (triggered, tau, l_tau) = match trigger {
                 Some((tau, loss)) => (true, tau, loss),
                 None => (false, spec.maturity + 1.0, 0.0),
@@ -1916,11 +1809,9 @@ pub fn simulate_il_cococat_mc(
 
             path_times.clear();
             path_times.extend_from_slice(&base_times);
-            if triggered && tau > 1e-13 && tau < spec.maturity - 1e-13 {
+            if triggered {
                 let pos = path_times.partition_point(|&t| t < tau);
-                if (path_times[pos] - tau).abs() > 1e-13
-                    && (path_times[pos.saturating_sub(1)] - tau).abs() > 1e-13
-                {
+                if path_times[pos] != tau {
                     path_times.insert(pos, tau);
                 }
             }
@@ -1931,16 +1822,10 @@ pub fn simulate_il_cococat_mc(
             let mut w2 = 0.0_f64;
             let mut coup_pv = 0.0_f64;
             let mut conv_pv = 0.0_f64;
-            let mut conv_recorded = false;
 
             let mut c_idx = 0_usize;
             let mut prev_coupon_t = 0.0_f64;
             let mut z_at_coupon_start = z0;
-
-            if triggered && tau <= 1e-13 {
-                conv_pv = conversion_payoff_mc(spec, 0.0, l_tau, 0.0, 0.0, deficit_alpha);
-                conv_recorded = true;
-            }
 
             for seg in 0..n_seg {
                 let t0 = path_times[seg];
@@ -1958,7 +1843,7 @@ pub fn simulate_il_cococat_mc(
                 let d_int_r = (dt / 6.0) * (z * z + 4.0 * z_mid * z_mid + z_next * z_next);
 
                 if let CocoCatCouponSchedule::Continuous { coupon_rate } = spec.coupons
-                    && (!triggered || t1 <= tau + 1e-13)
+                    && (!triggered || t1 <= tau)
                 {
                     let df0 = (-int_r).exp();
                     let df1 = (-(int_r + d_int_r)).exp();
@@ -1973,12 +1858,11 @@ pub fn simulate_il_cococat_mc(
                 w2 += dw2;
                 z = z_next;
 
-                if triggered && !conv_recorded && (t1 - tau).abs() <= 1e-12 {
+                if triggered && t1 == tau {
                     conv_pv = conversion_payoff_mc(spec, tau, l_tau, int_r, w2, deficit_alpha);
-                    conv_recorded = true;
                 }
 
-                while c_idx < coupon_times.len() && (coupon_times[c_idx] - t1).abs() <= 1e-12 {
+                while c_idx < coupon_times.len() && coupon_times[c_idx] == t1 {
                     let ct = coupon_times[c_idx];
                     let accrual = ct - prev_coupon_t;
                     if !triggered || tau > ct {
@@ -1988,14 +1872,21 @@ pub fn simulate_il_cococat_mc(
                                 coup_pv += spec.face_value * *coupon_rate * accrual * df;
                             }
                             CocoCatCouponSchedule::DiscreteFloatingSpread { spread, .. } => {
-                                let p_fwd = dsr_zcb_from_signed_root_f64(
-                                    z_at_coupon_start,
+                                let z = z_at_coupon_start;
+                                let log_fwd = dsr_log_discount(
+                                    z * z,
+                                    z,
+                                    1.,
                                     accrual,
                                     spec.theta_r,
                                     spec.sigma_r,
                                 );
-                                let libor = (1.0 / p_fwd - 1.0) / accrual;
-                                coup_pv += spec.face_value * (libor + *spread) * accrual * df;
+                                let reset = if log_fwd < -LN_2 {
+                                    (-int_r - log_fwd).exp() - df
+                                } else {
+                                    (-log_fwd).exp_m1() * df
+                                };
+                                coup_pv += spec.face_value * (reset + *spread * accrual * df);
                             }
                             _ => {}
                         }
@@ -2071,15 +1962,19 @@ fn conversion_payoff_mc(
     if spec.conversion_fraction == 0.0 {
         return 0.0;
     }
-    let lam_tau = spec.intensity.integrated_rate(tau);
-    let log_s_tau =
-        spec.spot.ln() - spec.alpha_dilution * l_tau + deficit_alpha * lam_tau + int_r_tau
+    // Eq. (46): combine the strike and stock powers, cancelling the rate
+    // integral before exponentiation. At nu=1 the stock path vanishes.
+    let (strike, nu) = match spec.conversion_rule {
+        ConversionPriceRule::FixedStrike(k) => (k, 0.0),
+        ConversionPriceRule::SpotPower { strike_coeff, nu } => (strike_coeff, nu),
+    };
+    let mut exponent = -nu * int_r_tau;
+    if nu != 1.0 {
+        let log_equity = spec.spot.ln() - spec.alpha_dilution * l_tau
+            + deficit_alpha * spec.intensity.integrated_rate(tau)
             - 0.5 * spec.sigma_s * spec.sigma_s * tau
             + spec.sigma_s * w2_tau;
-    let s_tau = log_s_tau.exp();
-    let kp = match spec.conversion_rule {
-        ConversionPriceRule::FixedStrike(k) => k,
-        ConversionPriceRule::SpotPower { strike_coeff, nu } => strike_coeff * s_tau.powf(nu),
-    };
-    spec.face_value * spec.conversion_fraction * (s_tau / kp) * (-int_r_tau).exp()
+        exponent += (1.0 - nu) * log_equity;
+    }
+    (spec.face_value.ln() + spec.conversion_fraction.ln() - strike.ln() + exponent).exp()
 }

@@ -43,6 +43,46 @@ fn close(x: f64, y: f64, tol: f64) {
     assert!((x - y).abs() <= tol, "{x:.17e} vs {y:.17e} ({tol:.2e})");
 }
 #[test]
+fn nested_clock_and_speed_invert_constant_and_decaying_base_hazards() {
+    use ql_ad::Jet1;
+    type J = Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let active = |v| J::variable(Dual2::variable(v, 0));
+    for (x0, k, h) in [(active(0.05), 0., c(0.02)), (c(0.05), 0.1, active(0.02))] {
+        let model = law(
+            CirIntensity {
+                x0,
+                kappa: c(k),
+                theta: c(0.),
+                sigma: c(0.),
+            },
+            vec![5.],
+            vec![h],
+            AffineTail::Reject,
+        )
+        .unwrap();
+        let u = |t: f64| {
+            if k == 0. {
+                h / x0 * t
+            } else {
+                -(-h * (t * k) / x0).ln_1p() / k
+            }
+        };
+        for (got, exact) in [
+            (model.operational_time(3.).unwrap(), u(3.)),
+            (model.operational_span(1., 3.).unwrap(), u(3.) - u(1.)),
+            (
+                model.clock_speed(3., Left).unwrap(),
+                h / (x0 - h * (3. * k)),
+            ),
+        ] {
+            close(got.val(), exact.val(), 1e-14);
+            close(got.dv.d2[0][0] / exact.dv.d2[0][0], 1., 2e-13);
+        }
+    }
+}
+
+#[test]
 fn positive_clock_is_a_distinct_model_and_retains_the_original_state() {
     let a = origin();
     let curve = SurvivalProbabilityCurve::new(a, vec![5.], vec![0.0354]);
@@ -276,7 +316,10 @@ fn frozen_market_clock_singular_start_and_finite_base_range() {
     )
     .unwrap();
     assert_eq!(onset.operational_time(0.5), Err(E::SingularClock));
-    assert_eq!(onset.operational_span(0.5, 0.5), Ok(J::from_value(0.)));
+    assert_eq!(
+        onset.operational_span(0.5, 0.5).unwrap().into_parts(),
+        J::from_value(0.).into_parts()
+    );
     assert_eq!(
         onset.at_times(0., 0.5, Alive).unwrap().log_survival.d1[0],
         -0.5
@@ -510,4 +553,39 @@ fn finite_cash_risk_at_a_singular_clock_onset_after_a_frozen_year() {
     close(v.val, 0.03958292462960079, 2e-13);
     close(v.d1[0], 11.893126241421923, 4e-11);
     close(v.d2[0][0], -3.550907125533224, 3e-11);
+}
+
+#[test]
+fn failed_operational_queries_preserve_the_callers_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(0.));
+    let c = TapeVar::from_f64;
+    let p = CirIntensity {
+        x0: c(0.),
+        kappa: c(0.5),
+        theta: c(0.04),
+        sigma: c(0.25),
+    };
+    let m = law(p, vec![1., 2.], vec![c(0.), c(0.001)], AffineTail::Reject).unwrap();
+    TapeScope::set_mark();
+    let state = || TapeScope::with_active(|t| (t.len(), t.mark()));
+    let before = state();
+    assert!(matches!(
+        m.at_times(1., 1., State(x)),
+        Err(E::SingularClock)
+    ));
+    assert_eq!(state(), before);
+    let live = law(p, vec![1., 2.], vec![x, c(0.001)], AffineTail::Reject).unwrap();
+    let before = state();
+    for err in [
+        live.operational_time(0.5),
+        live.operational_span(0., 1.),
+        live.clock_speed(0.5, Right),
+    ] {
+        assert!(matches!(err, Err(E::SingularClock)));
+    }
+    assert_eq!(state(), before);
+    let mark = live.at_times(0., 1., Alive).unwrap().default_probability;
+    assert_eq!(TapeScope::gradient_from(mark).gradient(x), 1.);
 }

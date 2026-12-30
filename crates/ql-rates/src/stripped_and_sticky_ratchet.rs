@@ -3,13 +3,14 @@
 //! single/double sticky & ratchet floating coupon schedules (`DoubleStickyRatchetPayoff`,
 //! `DatedStickyRatchetLeg`, `ql/instruments/stickyratchet.{hpp,cpp}`).
 
-use crate::dated_hw_swaption::expectation;
+use crate::dated_capfloor::coupon_gap;
+use crate::dated_hw_swaption::{LinearWeights, expectation};
+use crate::gaussian1d_capfloor::{bond_loading, payment_shift};
 use crate::{
     CmsError, CmsLinearTsr, CmsPayoff, DatedCapFloor, DatedCapFloorError, DatedCapFloorStrike,
     DatedCapFloorlet, DatedCmsCoupon, DatedGsrError, DatedGsrModel, DatedSwapIndexMarket,
-    Gaussian1dCapFloorEngine, Gaussian1dCapFloorError, Gaussian1dIntegrationRule,
-    Gaussian1dRateModel, HwSwaptionGrid, OptionletError, OptionletModel, SwaptionVolQuery,
-    SwaptionVolQuote,
+    Gaussian1dCapFloorEngine, Gaussian1dCapFloorError, Gaussian1dRateModel, HwSwaptionGrid,
+    OptionletError, OptionletModel, SwaptionVolQuery, SwaptionVolQuote,
 };
 use nalgebra::{DMatrix, DVector};
 use ql_ad::Real;
@@ -17,9 +18,11 @@ use ql_curves::{
     CashflowDiscount, DatedCashflowError, RateIndexError, SwapValuationDates, YieldTermStructure,
 };
 use ql_instruments::{IborCoupon, IborCouponError, IborTiming, IndexMarket};
-use ql_math::{PhiloxRng, probabilist_gauss_hermite, sample_moments::AntitheticStats};
+use ql_math::{
+    PhiloxRng,
+    sample_moments::{AntitheticMean, AntitheticStats, OrderedRiskSum, OrderedSum},
+};
 use ql_time::{Date, DayCounter};
-use std::borrow::Cow;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -28,7 +31,7 @@ pub enum StrippedStickyError {
     InvalidTerms,
     #[error("invalid valuation, settlement, fixing, or payment dates")]
     InvalidDates,
-    #[error("invalid Monte Carlo path count, LSMC basis, or auxiliary tree grid")]
+    #[error("invalid Monte Carlo path count, LSMC basis, tree grid or GSR transition")]
     InvalidSimulation,
     #[error("non-finite coupon rate, option cashflow, or leg NPV")]
     Numerical,
@@ -115,43 +118,123 @@ pub enum StrippedCappedFlooredCouponLeg<T: Real = f64> {
     },
 }
 
+impl<T: Real> StrippedCappedFlooredLegValue<T> {
+    fn from_coupons(coupons: Vec<StrippedCouponRowValue<T>>) -> Result<Self, StrippedStickyError> {
+        let mut totals = [
+            OrderedRiskSum::default(),
+            OrderedRiskSum::default(),
+            OrderedRiskSum::default(),
+        ];
+        for row in &coupons {
+            totals[0].add(row.naked_npv);
+            totals[1].add(row.capped_floored_npv);
+            totals[2].add(row.stripped_npv);
+        }
+        let values = totals.map(|s| s.value());
+        if !values.iter().all(Real::all_lanes_finite) {
+            return Err(StrippedStickyError::Numerical);
+        }
+        let [naked_leg_npv, capped_floored_leg_npv, stripped_npv] = values;
+        Ok(Self {
+            naked_leg_npv,
+            capped_floored_leg_npv,
+            stripped_npv,
+            coupons,
+        })
+    }
+
+    fn expired(count: usize) -> Self {
+        Self {
+            naked_leg_npv: T::zero(),
+            capped_floored_leg_npv: T::zero(),
+            stripped_npv: T::zero(),
+            coupons: vec![StrippedCouponRowValue::expired(); count],
+        }
+    }
+}
+
+impl<T: Real> StrippedCouponRowValue<T> {
+    fn expired() -> Self {
+        Self {
+            naked_npv: T::zero(),
+            capped_floored_npv: T::zero(),
+            caplet_npv: T::zero(),
+            floorlet_npv: T::zero(),
+            stripped_rate: None,
+            stripped_npv: T::zero(),
+        }
+    }
+}
+
+impl<T: Real> StrippedCappedFlooredIborItem<T> {
+    fn entitled(&self, dates: SwapValuationDates) -> bool {
+        dates.entitled_coupon(self.coupon.payment_date(), self.coupon.ex_coupon_date())
+    }
+
+    fn option(
+        &self,
+        strikes: DatedCapFloorStrike<T>,
+    ) -> Result<DatedCapFloor<T>, DatedCapFloorError> {
+        DatedCapFloor::new(vec![DatedCapFloorlet {
+            coupon: self.coupon.clone(),
+            notional: self.notional,
+            gearing: self.gearing,
+            spread: self.spread,
+            strikes,
+            timing: self.timing,
+        }])
+    }
+}
+
+fn stripped_options<T: Real>(
+    bounds: Option<DatedCapFloorStrike<T>>,
+    mut price: impl FnMut(T, bool) -> Result<T, StrippedStickyError>,
+) -> Result<(T, T), StrippedStickyError> {
+    use DatedCapFloorStrike::{Cap, Collar, Floor};
+    Ok(match bounds {
+        None => (T::zero(), T::zero()),
+        Some(Cap(k)) => (price(k, true)?, T::zero()),
+        Some(Floor(k)) => (T::zero(), price(k, false)?),
+        Some(Collar { cap, floor }) => (price(cap, true)?, price(floor, false)?),
+    })
+}
+
+fn single_strike<T: Real>(k: T, is_cap: bool) -> DatedCapFloorStrike<T> {
+    if is_cap {
+        DatedCapFloorStrike::Cap(k)
+    } else {
+        DatedCapFloorStrike::Floor(k)
+    }
+}
+
 impl<T: Real> StrippedCappedFlooredCouponLeg<T> {
     pub fn from_ibor(
         items: Vec<StrippedCappedFlooredIborItem<T>>,
         sign: StrippedOptionSign,
     ) -> Result<Self, StrippedStickyError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            if items.is_empty() {
+        Self::validate_ibor(&items)?;
+        Ok(Self::Ibor { items, sign })
+    }
+
+    fn validate_ibor(
+        items: &[StrippedCappedFlooredIborItem<T>],
+    ) -> Result<(), StrippedStickyError> {
+        if items.is_empty() {
+            return Err(StrippedStickyError::InvalidTerms);
+        }
+        for row in items {
+            if row.coupon.index() != items[0].coupon.index()
+                || !row.notional.is_finite()
+                || row.notional <= 0.0
+                || !row.gearing.all_lanes_finite()
+                || row.gearing.val() == 0.0
+                || !row.spread.all_lanes_finite()
+                || row.bounds.is_some_and(|b| !b.valid_bound())
+            {
                 return Err(StrippedStickyError::InvalidTerms);
             }
-            for row in &items {
-                if row.coupon.index() != items[0].coupon.index()
-                    || !row.notional.is_finite()
-                    || row.notional <= 0.0
-                    || !row.gearing.all_lanes_finite()
-                    || row.gearing.val() == 0.0
-                    || !row.spread.all_lanes_finite()
-                {
-                    return Err(StrippedStickyError::InvalidTerms);
-                }
-                if let Some(st) = row.bounds {
-                    let ok = match st {
-                        DatedCapFloorStrike::Cap(k) | DatedCapFloorStrike::Floor(k) => {
-                            k.all_lanes_finite()
-                        }
-                        DatedCapFloorStrike::Collar { cap, floor } => {
-                            cap.all_lanes_finite()
-                                && floor.all_lanes_finite()
-                                && floor.val() <= cap.val()
-                        }
-                    };
-                    if !ok {
-                        return Err(StrippedStickyError::InvalidTerms);
-                    }
-                }
-            }
-            Ok(Self::Ibor { items, sign })
-        })
+        }
+        Ok(())
     }
 
     pub fn from_cap_floor(
@@ -210,28 +293,20 @@ impl<T: Real> StrippedCappedFlooredCouponLeg<T> {
             let Self::Ibor { items, sign } = self else {
                 return Err(StrippedStickyError::InvalidTerms);
             };
+            Self::validate_ibor(items)?;
             if !dates.valid(market.as_of, discount.reference_date()) {
                 return Err(StrippedStickyError::InvalidDates);
             }
+            if !items.iter().any(|item| item.entitled(dates)) {
+                return Ok(StrippedCappedFlooredLegValue::expired(items.len()));
+            }
             let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
-            let mut rows = Vec::with_capacity(items.len());
-            let mut naked_sum = T::zero();
-            let mut cf_sum = T::zero();
-            let mut strip_sum = T::zero();
+            let mut out = Vec::with_capacity(items.len());
 
             for item in items {
                 let c = &item.coupon;
-                if !dates.entitled(c.payment_date())
-                    || c.ex_coupon_date().is_some_and(|ex| ex <= dates.settlement)
-                {
-                    rows.push(StrippedCouponRowValue {
-                        naked_npv: T::zero(),
-                        capped_floored_npv: T::zero(),
-                        caplet_npv: T::zero(),
-                        floorlet_npv: T::zero(),
-                        stripped_rate: None,
-                        stripped_npv: T::zero(),
-                    });
+                if !item.entitled(dates) {
+                    out.push(StrippedCouponRowValue::expired());
                     continue;
                 }
                 let df = disc.at(c.payment_date())?;
@@ -245,111 +320,36 @@ impl<T: Real> StrippedCappedFlooredCouponLeg<T> {
                 let naked_npv = val_plain.amount * df;
                 let denom = df * (item.notional * c.accrual_fraction());
 
-                let (caplet_npv, floorlet_npv) = match item.bounds {
-                    None => (T::zero(), T::zero()),
-                    Some(DatedCapFloorStrike::Cap(k)) => {
-                        let cf = DatedCapFloor::new(vec![DatedCapFloorlet {
-                            coupon: c.clone(),
-                            notional: item.notional,
-                            gearing: item.gearing,
-                            spread: item.spread,
-                            strikes: DatedCapFloorStrike::Cap(k),
-                            timing: item.timing,
-                        }])?;
-                        let v = cf.price(
-                            market,
-                            discount,
-                            discount_clock,
-                            dates,
-                            model,
-                            vol_reference,
-                            vol_clock,
-                            &mut vol,
-                        )?;
-                        (v.npv, T::zero())
-                    }
-                    Some(DatedCapFloorStrike::Floor(k)) => {
-                        let cf = DatedCapFloor::new(vec![DatedCapFloorlet {
-                            coupon: c.clone(),
-                            notional: item.notional,
-                            gearing: item.gearing,
-                            spread: item.spread,
-                            strikes: DatedCapFloorStrike::Floor(k),
-                            timing: item.timing,
-                        }])?;
-                        let v = cf.price(
-                            market,
-                            discount,
-                            discount_clock,
-                            dates,
-                            model,
-                            vol_reference,
-                            vol_clock,
-                            &mut vol,
-                        )?;
-                        (T::zero(), v.npv)
-                    }
-                    Some(DatedCapFloorStrike::Collar { cap, floor }) => {
-                        let cf_cap = DatedCapFloor::new(vec![DatedCapFloorlet {
-                            coupon: c.clone(),
-                            notional: item.notional,
-                            gearing: item.gearing,
-                            spread: item.spread,
-                            strikes: DatedCapFloorStrike::Cap(cap),
-                            timing: item.timing,
-                        }])?;
-                        let cf_flr = DatedCapFloor::new(vec![DatedCapFloorlet {
-                            coupon: c.clone(),
-                            notional: item.notional,
-                            gearing: item.gearing,
-                            spread: item.spread,
-                            strikes: DatedCapFloorStrike::Floor(floor),
-                            timing: item.timing,
-                        }])?;
-                        let vc = cf_cap.price(
-                            market,
-                            discount,
-                            discount_clock,
-                            dates,
-                            model,
-                            vol_reference,
-                            vol_clock,
-                            &mut vol,
-                        )?;
-                        let vf = cf_flr.price(
-                            market,
-                            discount,
-                            discount_clock,
-                            dates,
-                            model,
-                            vol_reference,
-                            vol_clock,
-                            &mut vol,
-                        )?;
-                        (vc.npv, vf.npv)
-                    }
-                };
-
                 let row = assemble_stripped_row(
                     naked_npv,
-                    caplet_npv,
-                    floorlet_npv,
                     denom,
                     item.bounds,
                     *sign,
+                    |k| {
+                        Some(
+                            coupon_gap(item.gearing, val_plain.adjusted_fixing, item.spread, k)
+                                * denom,
+                        )
+                    },
+                    |k, cap| {
+                        Ok(item
+                            .option(single_strike(k, cap))?
+                            .price(
+                                market,
+                                discount,
+                                discount_clock,
+                                dates,
+                                model,
+                                vol_reference,
+                                vol_clock,
+                                &mut vol,
+                            )?
+                            .npv)
+                    },
                 )?;
-                naked_sum += row.naked_npv;
-                cf_sum += row.capped_floored_npv;
-                strip_sum += row.stripped_npv;
-                rows.push(row);
+                out.push(row);
             }
-
-            Ok(StrippedCappedFlooredLegValue {
-                naked_leg_npv: naked_sum,
-                capped_floored_leg_npv: cf_sum,
-                stripped_npv: strip_sum,
-                coupons: rows,
-            })
+            StrippedCappedFlooredLegValue::from_coupons(out)
         })
     }
 
@@ -372,197 +372,88 @@ impl<T: Real> StrippedCappedFlooredCouponLeg<T> {
             let Self::Ibor { items, sign } = self else {
                 return Err(StrippedStickyError::InvalidTerms);
             };
+            Self::validate_ibor(items)?;
             let origin = model.reference_date();
             if discount.reference_date() != origin || !dates.valid(market.as_of, origin) {
                 return Err(StrippedStickyError::InvalidDates);
             }
-            let (gh_opt, z_grid) = match engine.rule {
-                Gaussian1dIntegrationRule::CubicSplineGrid {
-                    integration_points,
-                    std_devs,
-                    ..
-                } => {
-                    if integration_points < 2 || !std_devs.is_finite() || std_devs <= 0.0 {
-                        return Err(Gaussian1dCapFloorError::InvalidTerms.into());
-                    }
-                    (
-                        None,
-                        crate::MfStateProcess::<T>::standard_y_grid(std_devs, integration_points),
-                    )
-                }
-                Gaussian1dIntegrationRule::GaussHermite { order } => {
-                    if order < 2 {
-                        return Err(Gaussian1dCapFloorError::InvalidTerms.into());
-                    }
-                    (
-                        Some(
-                            probabilist_gauss_hermite(order)
-                                .map_err(Gaussian1dCapFloorError::from)?,
-                        ),
-                        Vec::new(),
-                    )
-                }
-            };
+            if !items.iter().any(|item| item.entitled(dates)) {
+                return Ok(StrippedCappedFlooredLegValue::expired(items.len()));
+            }
+            let grid = engine.rule.prepare::<T>()?;
             let disc_npv = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
             let disc_origin = CashflowDiscount::new(discount, discount_clock, origin)?;
             let npv_scale = T::one() / disc_origin.at(dates.npv_date)?;
             let num0 = model.numeraire_on_curve(discount, discount_clock, origin, T::zero())?;
 
-            let mut rows = Vec::with_capacity(items.len());
-            let mut naked_sum = T::zero();
-            let mut cf_sum = T::zero();
-            let mut strip_sum = T::zero();
+            let mut out = Vec::with_capacity(items.len());
 
             for item in items {
                 let c = &item.coupon;
-                if !dates.entitled(c.payment_date())
-                    || c.ex_coupon_date().is_some_and(|ex| ex <= dates.settlement)
-                {
-                    rows.push(StrippedCouponRowValue {
-                        naked_npv: T::zero(),
-                        capped_floored_npv: T::zero(),
-                        caplet_npv: T::zero(),
-                        floorlet_npv: T::zero(),
-                        stripped_rate: None,
-                        stripped_npv: T::zero(),
-                    });
+                if !item.entitled(dates) {
+                    out.push(StrippedCouponRowValue::expired());
                     continue;
                 }
                 let df = disc_npv.at(c.payment_date())?;
                 let denom = df * (item.notional * c.accrual_fraction());
-                // Compute exact model-consistent naked coupon NPV under the Gaussian1d model
-                // (so in-arrears / payment-lag convexity matches caplet - floorlet identically!).
+                // GSR has an exact payment-measure expectation. Other
+                // models use the same grid as their embedded options.
                 let fixing = c.fixing_date();
-                let payment = c.payment_date();
-                let naked_npv = if fixing <= market.as_of || fixing <= origin {
-                    let vp = c.value_with_timing(
-                        market,
-                        item.notional,
-                        item.gearing,
-                        item.spread,
-                        item.timing,
-                    )?;
-                    vp.amount * df
+                let projection = if fixing <= market.as_of || fixing <= origin {
+                    let vp = c.value_with_timing(market, 1., T::one(), T::zero(), item.timing)?;
+                    Some((vp.adjusted_fixing, T::zero()))
+                } else if let Some(gsr) = model.as_gsr() {
+                    let f = c
+                        .value_with_timing(market, 1., T::one(), T::zero(), item.timing)?
+                        .fixing;
+                    Some((f, payment_shift(gsr, c, f)?))
                 } else {
-                    let pv_origin = match engine.rule {
-                        Gaussian1dIntegrationRule::CubicSplineGrid { extrapolation, .. } => {
-                            let mut p = Vec::with_capacity(z_grid.len());
-                            for &zj in &z_grid {
-                                let zt = T::from_f64(zj);
-                                let fwd_z = model.ibor_forward_rate(
-                                    c.index(),
-                                    market,
-                                    fixing,
-                                    fixing,
-                                    zt,
-                                )?;
-                                let df_pay = model.zerobond_on_curve(
-                                    discount,
-                                    discount_clock,
-                                    fixing,
-                                    payment,
-                                    zt,
-                                )?;
-                                let num_z = model.numeraire_on_curve(
-                                    discount,
-                                    discount_clock,
-                                    fixing,
-                                    zt,
-                                )?;
-                                let cash = (item.gearing * fwd_z + item.spread)
-                                    * (item.notional * c.accrual_fraction())
-                                    * df_pay;
-                                p.push(cash / num_z);
-                            }
-                            let sp = crate::dated_markov_functional::QlMonotonicCubicSpline::new(
-                                &z_grid, &p, true,
-                            );
-                            sp.integrate_gaussian(extrapolation, None) * num0
-                        }
-                        Gaussian1dIntegrationRule::GaussHermite { .. } => {
-                            let gh = gh_opt.as_ref().unwrap();
-                            let mut sum = T::zero();
-                            for (&xh, &wh) in gh.nodes().iter().zip(gh.weights()) {
-                                let zt = T::from_f64(xh);
-                                let fwd_z = model.ibor_forward_rate(
-                                    c.index(),
-                                    market,
-                                    fixing,
-                                    fixing,
-                                    zt,
-                                )?;
-                                let df_pay = model.zerobond_on_curve(
-                                    discount,
-                                    discount_clock,
-                                    fixing,
-                                    payment,
-                                    zt,
-                                )?;
-                                let num_z = model.numeraire_on_curve(
-                                    discount,
-                                    discount_clock,
-                                    fixing,
-                                    zt,
-                                )?;
-                                let cash = (item.gearing * fwd_z + item.spread)
-                                    * (item.notional * c.accrual_fraction())
-                                    * df_pay;
-                                sum += (cash / num_z) * wh;
-                            }
-                            sum * num0
-                        }
-                    };
+                    None
+                };
+                let gap = |f, shift, k| {
+                    item.gearing
+                        .mul_add(shift, coupon_gap(item.gearing, f, item.spread, k))
+                        * denom
+                };
+                let naked_npv = if let Some((f, shift)) = projection {
+                    gap(f, shift, T::zero())
+                } else {
+                    let pv_origin = grid.integrate(
+                        model,
+                        market,
+                        (discount, discount_clock),
+                        c,
+                        None,
+                        |fwd, df| {
+                            (item.gearing * fwd + item.spread)
+                                * (item.notional * c.accrual_fraction())
+                                * df
+                        },
+                    )? * num0;
                     pv_origin * npv_scale
-                };
-
-                let one_leg = |st: DatedCapFloorStrike<T>| -> Result<T, StrippedStickyError> {
-                    let cf = DatedCapFloor::new(vec![DatedCapFloorlet {
-                        coupon: c.clone(),
-                        notional: item.notional,
-                        gearing: item.gearing,
-                        spread: item.spread,
-                        strikes: st,
-                        timing: item.timing,
-                    }])?;
-                    Ok(engine
-                        .price(&cf, model, market, discount, discount_clock, dates)?
-                        .npv)
-                };
-
-                let (caplet_npv, floorlet_npv) = match item.bounds {
-                    None => (T::zero(), T::zero()),
-                    Some(DatedCapFloorStrike::Cap(k)) => {
-                        (one_leg(DatedCapFloorStrike::Cap(k))?, T::zero())
-                    }
-                    Some(DatedCapFloorStrike::Floor(k)) => {
-                        (T::zero(), one_leg(DatedCapFloorStrike::Floor(k))?)
-                    }
-                    Some(DatedCapFloorStrike::Collar { cap, floor }) => (
-                        one_leg(DatedCapFloorStrike::Cap(cap))?,
-                        one_leg(DatedCapFloorStrike::Floor(floor))?,
-                    ),
                 };
 
                 let row = assemble_stripped_row(
                     naked_npv,
-                    caplet_npv,
-                    floorlet_npv,
                     denom,
                     item.bounds,
                     *sign,
+                    |k| {
+                        Some(match projection {
+                            Some((f, shift)) => gap(f, shift, k),
+                            None => (-k).mul_add(denom, naked_npv),
+                        })
+                    },
+                    |k, cap| {
+                        let cf = item.option(single_strike(k, cap))?;
+                        Ok(engine
+                            .price(&cf, model, market, discount, discount_clock, dates)?
+                            .npv)
+                    },
                 )?;
-                naked_sum += row.naked_npv;
-                cf_sum += row.capped_floored_npv;
-                strip_sum += row.stripped_npv;
-                rows.push(row);
+                out.push(row);
             }
-
-            Ok(StrippedCappedFlooredLegValue {
-                naked_leg_npv: naked_sum,
-                capped_floored_leg_npv: cf_sum,
-                stripped_npv: strip_sum,
-                coupons: rows,
-            })
+            StrippedCappedFlooredLegValue::from_coupons(out)
         })
     }
 
@@ -580,125 +471,122 @@ impl<T: Real> StrippedCappedFlooredCouponLeg<T> {
             let Self::Cms { coupons, sign } = self else {
                 return Err(StrippedStickyError::InvalidTerms);
             };
+            if coupons.is_empty() {
+                return Err(StrippedStickyError::InvalidTerms);
+            }
             if !dates.valid(market.ibor.as_of, discount.reference_date()) {
                 return Err(StrippedStickyError::InvalidDates);
             }
+            if !coupons
+                .iter()
+                .any(|c| dates.entitled_coupon(c.payment_date(), c.ex_coupon_date()))
+            {
+                return Ok(StrippedCappedFlooredLegValue::expired(coupons.len()));
+            }
             let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
-            let mut rows = Vec::with_capacity(coupons.len());
-            let mut naked_sum = T::zero();
-            let mut cf_sum = T::zero();
-            let mut strip_sum = T::zero();
+            let mut out = Vec::with_capacity(coupons.len());
 
             for c in coupons {
-                if !dates.entitled(c.payment_date())
-                    || c.ex_coupon_date().is_some_and(|ex| ex <= dates.settlement)
-                {
-                    rows.push(StrippedCouponRowValue {
-                        naked_npv: T::zero(),
-                        capped_floored_npv: T::zero(),
-                        caplet_npv: T::zero(),
-                        floorlet_npv: T::zero(),
-                        stripped_rate: None,
-                        stripped_npv: T::zero(),
-                    });
+                if !dates.entitled_coupon(c.payment_date(), c.ex_coupon_date()) {
+                    out.push(StrippedCouponRowValue::expired());
                     continue;
                 }
                 let df = disc.at(c.payment_date())?;
                 let denom = df * (c.notional() * c.accrual_fraction());
-                let plain_val = c.with_payoff(CmsPayoff::Plain).price(
-                    market,
-                    discount,
-                    discount_clock,
-                    dates,
-                    cfg,
-                    &mut lookup,
-                )?;
+                let (plain, weight) =
+                    c.with_payoff(CmsPayoff::Plain)
+                        .cash_and_weight(market, cfg, &mut lookup)?;
+                let bounds = weight.map(|w| w.bounds);
+                let fixing = plain.adjusted_fixing.unwrap_or_else(T::zero);
                 let bounds_opt = match c.payoff() {
                     CmsPayoff::Plain => None,
                     CmsPayoff::Covered(st) | CmsPayoff::Naked(st) => Some(st),
                 };
-                let (caplet_npv, floorlet_npv) = match bounds_opt {
-                    None => (T::zero(), T::zero()),
-                    Some(DatedCapFloorStrike::Cap(k)) => {
-                        let vc = c
-                            .with_payoff(CmsPayoff::Naked(DatedCapFloorStrike::Cap(k)))
-                            .price(market, discount, discount_clock, dates, cfg, &mut lookup)?;
-                        (vc.npv, T::zero())
-                    }
-                    Some(DatedCapFloorStrike::Floor(k)) => {
-                        let vf = c
-                            .with_payoff(CmsPayoff::Naked(DatedCapFloorStrike::Floor(k)))
-                            .price(market, discount, discount_clock, dates, cfg, &mut lookup)?;
-                        (T::zero(), vf.npv)
-                    }
-                    Some(DatedCapFloorStrike::Collar { cap, floor }) => {
-                        let vc = c
-                            .with_payoff(CmsPayoff::Naked(DatedCapFloorStrike::Cap(cap)))
-                            .price(market, discount, discount_clock, dates, cfg, &mut lookup)?;
-                        let vf = c
-                            .with_payoff(CmsPayoff::Naked(DatedCapFloorStrike::Floor(floor)))
-                            .price(market, discount, discount_clock, dates, cfg, &mut lookup)?;
-                        (vc.npv, vf.npv)
-                    }
-                };
-
                 let row = assemble_stripped_row(
-                    plain_val.npv,
-                    caplet_npv,
-                    floorlet_npv,
+                    plain.amount * df,
                     denom,
                     bounds_opt,
                     *sign,
+                    |k| {
+                        (bounds.is_none() || c.inside_parity_bounds(k, bounds))
+                            .then(|| coupon_gap(c.gearing(), fixing, c.spread(), k) * denom)
+                    },
+                    |k, cap| {
+                        Ok(c.with_payoff(CmsPayoff::Naked(single_strike(k, cap)))
+                            .cash(market, cfg, &mut lookup)?
+                            .amount
+                            * df)
+                    },
                 )?;
-                naked_sum += row.naked_npv;
-                cf_sum += row.capped_floored_npv;
-                strip_sum += row.stripped_npv;
-                rows.push(row);
+                out.push(row);
             }
-
-            Ok(StrippedCappedFlooredLegValue {
-                naked_leg_npv: naked_sum,
-                capped_floored_leg_npv: cf_sum,
-                stripped_npv: strip_sum,
-                coupons: rows,
-            })
+            StrippedCappedFlooredLegValue::from_coupons(out)
         })
     }
 }
 
+// Price each strike once. Use the complementary option for a binding
+// bound when the model gives cap−floor = naked−strike PV.
 fn assemble_stripped_row<T: Real>(
     naked_npv: T,
-    caplet_npv: T,
-    floorlet_npv: T,
     denom: T,
     bounds: Option<DatedCapFloorStrike<T>>,
     sign: StrippedOptionSign,
+    gap: impl Fn(T) -> Option<T>,
+    mut price: impl FnMut(T, bool) -> Result<T, StrippedStickyError>,
 ) -> Result<StrippedCouponRowValue<T>, StrippedStickyError> {
-    let capped_floored_npv = naked_npv - caplet_npv + floorlet_npv;
+    let mut base = naked_npv;
+    let mut correction = T::zero();
+    let mut binding_gap = T::zero();
+    let common = bounds
+        .and_then(DatedCapFloorStrike::common_strike)
+        .is_some();
+    let (caplet_npv, floorlet_npv) = stripped_options(bounds, |k, cap| {
+        let intrinsic = gap(k).map(|d| if cap { d } else { -d });
+        // Use the same option side when common bounds meet at the kink.
+        let binding = intrinsic.filter(|v| v.val() > 0. || common && !cap && v.val() == 0.);
+        let value = price(k, cap != binding.is_some())?;
+        correction += if cap { -value } else { value };
+        if let Some(itm) = binding {
+            base = k * denom;
+            binding_gap = if cap { itm } else { -itm };
+            Ok(itm + value)
+        } else {
+            Ok(value)
+        }
+    })?;
+    let capped_floored_npv = base + correction;
+    // For a common strike the two time values can dwarf the net cash.
+    // Difference them first, retaining both independent quote sensitivities.
+    let net = if matches!(bounds, Some(DatedCapFloorStrike::Collar { cap, floor }) if cap.val() == floor.val())
+    {
+        binding_gap - correction
+    } else {
+        caplet_npv - floorlet_npv
+    };
     let stripped_npv = match (sign, bounds) {
         (StrippedOptionSign::QuantLib, None) => naked_npv,
         (StrippedOptionSign::QuantLib, Some(DatedCapFloorStrike::Cap(_))) => caplet_npv,
         (StrippedOptionSign::QuantLib, Some(DatedCapFloorStrike::Floor(_))) => floorlet_npv,
-        (StrippedOptionSign::QuantLib, Some(DatedCapFloorStrike::Collar { .. })) => {
-            floorlet_npv - caplet_npv
-        }
-        (StrippedOptionSign::NakedMinusCappedFloored, _) => caplet_npv - floorlet_npv,
-        (StrippedOptionSign::CappedFlooredMinusNaked, _) => floorlet_npv - caplet_npv,
+        (StrippedOptionSign::NakedMinusCappedFloored, _) => net,
+        (StrippedOptionSign::QuantLib, Some(DatedCapFloorStrike::Collar { .. }))
+        | (StrippedOptionSign::CappedFlooredMinusNaked, _) => -net,
     };
     let stripped_rate = if denom.val().abs() > 0.0 {
         Some(stripped_npv / denom)
     } else {
         None
     };
-    if ![
-        naked_npv,
-        capped_floored_npv,
-        caplet_npv,
-        floorlet_npv,
-        stripped_npv,
-    ]
-    .iter()
-    .all(Real::all_lanes_finite)
+    if stripped_rate.is_some_and(|x| !x.all_lanes_finite())
+        || ![
+            naked_npv,
+            capped_floored_npv,
+            caplet_npv,
+            floorlet_npv,
+            stripped_npv,
+        ]
+        .iter()
+        .all(Real::all_lanes_finite)
     {
         return Err(StrippedStickyError::Numerical);
     }
@@ -747,15 +635,7 @@ impl<T: Real> DoubleStickyRatchetPayoff<T> {
         spread2: T,
         spread3: T,
     ) -> Result<Self, StrippedStickyError> {
-        if !matches!(type1, -1..=1)
-            || !matches!(type2, -1..=1)
-            || ![gearing1, gearing2, gearing3, spread1, spread2, spread3]
-                .iter()
-                .all(Real::all_lanes_finite)
-        {
-            return Err(StrippedStickyError::InvalidTerms);
-        }
-        Ok(Self {
+        let result = Self {
             type1,
             type2,
             gearing1,
@@ -764,7 +644,26 @@ impl<T: Real> DoubleStickyRatchetPayoff<T> {
             spread1,
             spread2,
             spread3,
-        })
+        };
+        if !result.valid() {
+            return Err(StrippedStickyError::InvalidTerms);
+        }
+        Ok(result)
+    }
+
+    fn valid(&self) -> bool {
+        matches!(self.type1, -1..=1)
+            && matches!(self.type2, -1..=1)
+            && [
+                self.gearing1,
+                self.gearing2,
+                self.gearing3,
+                self.spread1,
+                self.spread2,
+                self.spread3,
+            ]
+            .iter()
+            .all(Real::all_lanes_finite)
     }
 
     /// Single `RatchetPayoff`: $\max(g_2 F + s_2,\; g_1 I_1 + s_1)$.
@@ -864,13 +763,20 @@ impl<T: Real> DoubleStickyRatchetPayoff<T> {
     /// Coupon rate before multiplying by `accrual_factor`.
     #[inline]
     pub fn coupon_rate(&self, forward: T, initial_value_1: T, initial_value_2: T) -> T {
-        let t1 = self.type1 as f64;
-        let t2 = self.type2 as f64;
         let swaplet = self.gearing3.mul_add(forward, self.spread3);
-        let eff_strike_1 = self.gearing1.mul_add(initial_value_1, self.spread1);
-        let eff_strike_2 = self.gearing2.mul_add(initial_value_2, self.spread2);
-        let eff_strike_3 = ((swaplet - eff_strike_2) * t2).max_val(T::zero()) * (t1 * t2);
-        swaplet - ((swaplet - eff_strike_1) * t1).max_val(eff_strike_3) * t1
+        if self.type1 == 0 {
+            return swaplet;
+        }
+        // Apply the inner bound first. At equality the original maximum
+        // selects the corresponding strike, including its derivative.
+        let bound = |kind: i8, strike: T, value: T| match kind {
+            1 => strike.min_val(value),
+            -1 => strike.max_val(value),
+            _ => value,
+        };
+        let first = self.gearing1.mul_add(initial_value_1, self.spread1);
+        let second = self.gearing2.mul_add(initial_value_2, self.spread2);
+        bound(self.type1, first, bound(self.type2, second, swaplet))
     }
 
     /// Exact `QuantLib::DoubleStickyRatchetPayoff::operator()(forward)` (`accrual_factor * coupon_rate`).
@@ -934,7 +840,10 @@ pub struct DatedStickyRatchetValue<T: Real = f64> {
 /// Multi-period path-dependent single/double sticky & ratchet floating coupon leg,
 /// supporting deterministic forward-curve intrinsic valuation, 1F `DatedGsrModel`
 /// antithetic Monte Carlo, LSMC Bermudan callable valuation, and 2D `(state, coupon_rate)`
-/// lattice rollback.
+/// lattice rollback. The stochastic engines use the right limit for active
+/// zero volatility over a single segment. A singular transition involving
+/// multiple active zero-volatility segments returns
+/// [`StrippedStickyError::InvalidSimulation`].
 #[derive(Clone, Debug)]
 pub struct DatedStickyRatchetLeg<T: Real = f64> {
     periods: Vec<DatedStickyRatchetPeriod<T>>,
@@ -944,11 +853,20 @@ pub struct DatedStickyRatchetLeg<T: Real = f64> {
 
 impl<T: Real> DatedStickyRatchetPeriod<T> {
     fn entitled(&self, dates: SwapValuationDates) -> bool {
-        dates.entitled(self.coupon.payment_date())
-            && self
-                .coupon
-                .ex_coupon_date()
-                .is_none_or(|ex| ex > dates.settlement)
+        dates.entitled_coupon(self.coupon.payment_date(), self.coupon.ex_coupon_date())
+    }
+
+    fn payment(&self, rate: T, df: T) -> T {
+        let tau = self.coupon.accrual_fraction();
+        let scale = self.notional * tau;
+        if scale.is_normal() && (df.val() * scale).is_normal() {
+            rate * (df * scale)
+        } else {
+            T::sum_products(&[(
+                ql_ad::ScaledJetCoeff::from_f64(self.notional) * tau,
+                [rate, df],
+            )])
+        }
     }
 }
 
@@ -958,30 +876,47 @@ fn path_shocks(rng: PhiloxRng, path: usize, n: usize) -> impl Iterator<Item = f6
         .take(n)
 }
 
-struct RatchetSimulation<'a, T: Real, D: ?Sized> {
-    gsr: Cow<'a, DatedGsrModel<T>>,
-    disc_origin: CashflowDiscount<'a, T, D>,
-    npv_scale: T,
-    p0_t_star: T,
+struct RatchetSimulation<'a, T: Real> {
     initial: (T, T),
     det_npv: T,
     live: &'a [DatedStickyRatchetPeriod<T>],
+    steps: Vec<RatchetStep<T>>,
 }
 
-impl<T: Real, D: ?Sized> RatchetSimulation<'_, T, D> {
-    fn transitions(&self) -> Result<Vec<(f64, T, T)>, StrippedStickyError> {
-        let mut steps = Vec::with_capacity(self.live.len());
-        let mut prev_t = 0.0;
-        for p in self.live {
-            let t = self.gsr.time_from_reference(p.coupon.fixing_date())?;
-            let (rho, sd) = self
-                .gsr
-                .standardized_transition(prev_t, t)
-                .ok_or(StrippedStickyError::InvalidDates)?;
-            steps.push((t, rho, sd));
-            prev_t = t;
-        }
-        Ok(steps)
+impl<T: Real> RatchetSimulation<'_, T> {
+    fn fixed_resets(&self) -> bool {
+        let zero = |x: T| x.val() == 0. && !x.has_nonzero_derivative_lanes();
+        self.live
+            .iter()
+            .zip(&self.steps)
+            .all(|(p, step)| zero(p.payoff.gearing3) || zero(step.loading))
+    }
+}
+
+// One affine log-deposit and two payment factors per fixing, shared by
+// every draw and lattice state. Each factor is in reporting-date units.
+struct RatchetStep<T> {
+    rho: T,
+    sd: T,
+    log_growth: T,
+    drift: T,
+    loading: T,
+    tau: f64,
+    payment: (T, T),
+    fee: (T, T),
+}
+impl<T: Real> RatchetStep<T> {
+    fn forward(&self, z: T) -> Result<T, StrippedStickyError> {
+        let f = (self.log_growth + self.loading * z + self.drift).exp_m1() / self.tau;
+        f.all_lanes_finite()
+            .then_some(f)
+            .ok_or(StrippedStickyError::Numerical)
+    }
+    fn value((pv, load): (T, T), z: T) -> T {
+        pv * (load * (z - load * 0.5)).exp()
+    }
+    fn deflator(&self, z: T) -> T {
+        Self::value(self.payment, z)
     }
 }
 
@@ -999,6 +934,7 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
                 if !p.notional.is_finite()
                     || p.notional <= 0.0
                     || p.coupon.index() != periods[0].coupon.index()
+                    || !p.payoff.valid()
                 {
                     return Err(StrippedStickyError::InvalidTerms);
                 }
@@ -1098,13 +1034,13 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
             let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
             let (mut s1, mut s2) = self.resolve_initial_states(market)?;
             let mut coupons = Vec::with_capacity(self.periods.len());
-            let mut total_npv = T::zero();
+            let mut total = OrderedRiskSum::default();
 
             for p in &self.periods {
                 let c = &p.coupon;
                 let fwd = c.value(market, 1.0, T::one(), T::zero())?.adjusted_fixing;
                 let rate = p.payoff.coupon_rate(fwd, s1, s2);
-                let amount = rate * (p.notional * c.accrual_fraction());
+                let amount = crate::rfr::overnight_amount(rate, c.accrual_fraction(), p.notional);
                 (s1, s2) = self.advance_states(s1, s2, rate);
 
                 let npv = if p.entitled(dates) {
@@ -1112,10 +1048,11 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
                 } else {
                     T::zero()
                 };
-                if !rate.all_lanes_finite() || !npv.all_lanes_finite() {
+                total.add(npv);
+                if !rate.all_lanes_finite() || !amount.all_lanes_finite() || !npv.all_lanes_finite()
+                {
                     return Err(StrippedStickyError::Numerical);
                 }
-                total_npv += npv;
                 coupons.push(StickyRatchetCouponValue {
                     forward: fwd,
                     coupon_rate: rate,
@@ -1124,73 +1061,194 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
                 });
             }
 
-            Ok(DatedStickyRatchetValue {
-                npv: total_npv,
-                coupons,
-            })
+            let npv = total.value();
+            if !npv.all_lanes_finite() {
+                return Err(StrippedStickyError::Numerical);
+            }
+            Ok(DatedStickyRatchetValue { npv, coupons })
         })
     }
 
     fn prepare_gsr<'a, F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
         &'a self,
-        model: &'a DatedGsrModel<T>,
+        model: &DatedGsrModel<T>,
         market: &IndexMarket<'_, F>,
-        discount: &'a D,
-        discount_clock: &'a DayCounter,
+        discount: &D,
+        discount_clock: &DayCounter,
         dates: SwapValuationDates,
-    ) -> Result<RatchetSimulation<'a, T, D>, StrippedStickyError> {
+        fee: f64,
+    ) -> Result<RatchetSimulation<'a, T>, StrippedStickyError> {
         let origin = model.reference_date();
         if discount.reference_date() != origin || !dates.valid(market.as_of, origin) {
             return Err(StrippedStickyError::InvalidSimulation);
         }
-        let last_pay = self.periods.last().unwrap().coupon.payment_date();
-        let t_last = model.time_from_reference(last_pay.max(origin))?;
-        let gsr = if t_last > model.forward_measure_time() {
-            Cow::Owned(model.with_forward_measure_time(t_last)?)
-        } else {
-            Cow::Borrowed(model)
+        let Some(last) = self.periods.iter().rposition(|p| p.entitled(dates)) else {
+            return Ok(RatchetSimulation {
+                initial: (T::zero(), T::zero()),
+                det_npv: T::zero(),
+                live: &[],
+                steps: Vec::new(),
+            });
         };
-
-        let disc_npv = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
-        let disc_origin = CashflowDiscount::new(discount, discount_clock, origin)?;
-        let npv_scale = T::one() / disc_origin.at(dates.npv_date)?;
-        let p0_t_star = discount.discount_factor(gsr.forward_measure_time());
-
-        // Past resets always update the state, including coupons no longer owned.
+        let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
+        // Past resets still determine later coupons even if their cash has settled.
         let (mut s1, mut s2) = self.resolve_initial_states(market)?;
-        let mut det_npv = T::zero();
-        let mut live = self.periods.as_slice();
+        let mut settled = OrderedRiskSum::default();
+        let mut live = &self.periods[..=last];
         while let Some((p, rest)) = live.split_first() {
             if p.coupon.fixing_date() > market.as_of.max(origin) {
                 break;
             }
             let fwd = p
                 .coupon
-                .value(market, 1.0, T::one(), T::zero())?
+                .value(market, 1., T::one(), T::zero())?
                 .adjusted_fixing;
             let rate = p.payoff.coupon_rate(fwd, s1, s2);
             (s1, s2) = self.advance_states(s1, s2, rate);
             if p.entitled(dates) {
-                det_npv += rate
-                    * (p.notional * p.coupon.accrual_fraction())
-                    * disc_npv.at(p.coupon.payment_date())?;
+                settled.add(p.payment(rate, disc.at(p.coupon.payment_date())?));
+            }
+            if !rate.all_lanes_finite() {
+                return Err(StrippedStickyError::Numerical);
             }
             live = rest;
         }
+        let det_npv = settled.value();
+        if !det_npv.all_lanes_finite() {
+            return Err(StrippedStickyError::Numerical);
+        }
+        let last_pay = live
+            .iter()
+            .map(|p| p.coupon.payment_date())
+            .max()
+            .unwrap_or(origin);
+        let horizon = model
+            .forward_measure_time()
+            .max(model.time_from_reference(last_pay)?);
+        // Constant volatility cancels from the standardized OU transition.
+        // At active σ = 0 retain its limiting draw, with the original σ
+        // still in the deposit and discount-factor loadings below.
+        let active_zero = model.has_zero_vol_with_nonzero_derivatives()
+            && live.iter().any(|p| {
+                p.payoff.gearing3.val() != 0. || p.payoff.gearing3.has_nonzero_derivative_lanes()
+            });
+        let single_piece = model
+            .step_dates()
+            .first()
+            .is_none_or(|&d| live.last().is_some_and(|p| p.coupon.fixing_date() <= d));
+        let unit = (active_zero && single_piece)
+            .then(|| model.with_volatilities(vec![T::one(); model.volatilities().len()]))
+            .transpose()?;
+        let mut prev_t = 0.;
+        let mut steps = Vec::with_capacity(live.len());
+        for p in live {
+            let c = &p.coupon;
+            if c.index() != market.history.index() {
+                return Err(RateIndexError::WrongHistory.into());
+            }
+            let fix = c.fixing_date();
+            let tf = model.time_from_reference(fix)?;
+            // A business clock can put distinct resets at one model time.
+            // Their state is unchanged and each still consumes its path draw.
+            let (rho, sd) = if tf == prev_t {
+                (T::one(), T::zero())
+            } else {
+                unit.as_ref()
+                    .unwrap_or(model)
+                    .standardized_transition(prev_t, tf)
+                    .ok_or(StrippedStickyError::InvalidDates)?
+            };
+            if active_zero
+                && sd.val() == 0.
+                && model.deviation(prev_t, tf).has_nonzero_derivative_lanes()
+            {
+                // Independent zero widths have no unique standardized direction.
+                return Err(StrippedStickyError::InvalidSimulation);
+            }
+            prev_t = tf;
+            let start = c.fixing_value_date();
+            let end = c.fixing_end_date();
+            let tau = c
+                .index()
+                .day_counter()
+                .year_fraction(start, end, None, None);
+            let log_growth =
+                ql_curves::forecast_log_growth(start, end, market.forward, market.curve_clock)?;
+            let dev = model.deviation(0., tf);
+            let loading_to = |a, b| bond_loading(model, tf, dev, a, b);
+            let ts = model.time_from_reference(start)?;
+            let te = model.time_from_reference(end)?;
+            let loading = loading_to(ts, te);
+            let drift = -loading * (loading * 0.5 + loading_to(te, horizon));
+            // P(0,T*) / N(t,z) times P(t,pay,z) reduces to a single
+            // exponential tilt. The remote terminal discount cancels.
+            let payment = if p.entitled(dates) {
+                let pay = c.payment_date();
+                if pay < fix {
+                    return Err(StrippedStickyError::InvalidDates);
+                }
+                (
+                    disc.at(pay)?,
+                    loading_to(model.time_from_reference(pay)?, horizon),
+                )
+            } else {
+                (T::zero(), T::zero())
+            };
+            let fee = if fee == 0. {
+                (T::zero(), T::zero())
+            } else {
+                (disc.at(fix)? * fee, model.g_factor(tf, horizon) * dev)
+            };
+            steps.push(RatchetStep {
+                rho,
+                sd,
+                log_growth,
+                drift,
+                loading,
+                tau,
+                payment,
+                fee,
+            });
+        }
         Ok(RatchetSimulation {
-            gsr,
-            disc_origin,
-            npv_scale,
-            p0_t_star,
             initial: (s1, s2),
             det_npv,
             live,
+            steps,
         })
+    }
+
+    // A known coupon is discounted once at the initial curve. Sampling
+    // different conditional bond values for two offsetting fixed payments
+    // would inject noise into a deterministic sum.
+    fn known_prefix(
+        &self,
+        sim: &RatchetSimulation<'_, T>,
+        n: usize,
+    ) -> Result<((T, T), T), StrippedStickyError> {
+        let mut initial = sim.initial;
+        let mut known = OrderedRiskSum::default();
+        known.add(sim.det_npv);
+        for (p, step) in sim.live.iter().zip(&sim.steps).take(n) {
+            let rate = p
+                .payoff
+                .coupon_rate(step.forward(T::zero())?, initial.0, initial.1);
+            if !rate.all_lanes_finite() {
+                return Err(StrippedStickyError::Numerical);
+            }
+            initial = self.advance_states(initial.0, initial.1, rate);
+            known.add(p.payment(rate, step.payment.0));
+        }
+        let pv = known.value();
+        pv.all_lanes_finite()
+            .then_some((initial, pv))
+            .ok_or(StrippedStickyError::Numerical)
     }
 
     /// Path-dependent Monte Carlo valuation under 1-factor [`DatedGsrModel`] using exact
     /// $T^*$-forward OU transitions. Each of the `num_paths` draws has equal weight.
     /// The standard error accounts for antithetic pairs and an optional final singleton.
+    /// A fixed coupon schedule is discounted directly, with zero sampling error.
     #[allow(clippy::too_many_arguments)]
     pub fn price_gsr_mc<F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
         &self,
@@ -1206,22 +1264,20 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
             if num_paths < 2 {
                 return Err(StrippedStickyError::InvalidSimulation);
             }
-            let sim = self.prepare_gsr(model, market, discount, discount_clock, dates)?;
-            if sim.live.is_empty() {
-                return Ok((sim.det_npv, 0.0));
+            let sim = self.prepare_gsr(model, market, discount, discount_clock, dates, 0.)?;
+            if sim.fixed_resets() {
+                let (_, pv) = self.known_prefix(&sim, sim.live.len())?;
+                return Ok((pv, 0.));
             }
-            let gsr = sim.gsr.as_ref();
-            let transitions = sim.transitions()?;
             let pairs = num_paths.div_ceil(2);
             let rng = PhiloxRng::new(seed);
             let mut stats = AntitheticStats::new(true);
-            let mut sum_pv = T::zero();
+            let mut mean = AntitheticMean::new(true);
             let mut shocks = Vec::with_capacity(sim.live.len());
             for pair_i in 0..pairs {
                 shocks.clear();
                 shocks.extend(path_shocks(rng, pair_i, sim.live.len()));
 
-                let mut pair_sum = T::zero();
                 let signs: &[f64] = if 2 * pair_i + 1 < num_paths {
                     &[1.0, -1.0]
                 } else {
@@ -1230,37 +1286,22 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
                 for &sgn in signs {
                     let mut z_curr = T::zero();
                     let (mut s1, mut s2) = sim.initial;
-                    let mut path_deflated = T::zero();
-                    for (step, p) in sim.live.iter().enumerate() {
-                        let (tf, rho, sd) = transitions[step];
-                        z_curr = rho * z_curr + sd * (sgn * shocks[step]);
-                        let fix = p.coupon.fixing_date();
-                        let pay = p.coupon.payment_date();
-                        let fwd =
-                            gsr.ibor_forward_rate(p.coupon.index(), market, fix, fix, z_curr)?;
-                        let rate = p.payoff.coupon_rate(fwd, s1, s2);
+                    let mut path = OrderedRiskSum::default();
+                    for ((p, step), &eps) in sim.live.iter().zip(&sim.steps).zip(&shocks) {
+                        z_curr = step.rho * z_curr + step.sd * (sgn * eps);
+                        let rate = p.payoff.coupon_rate(step.forward(z_curr)?, s1, s2);
                         (s1, s2) = self.advance_states(s1, s2, rate);
-
-                        if p.entitled(dates) {
-                            let zb_pay =
-                                gsr.zerobond_at_dates(discount, discount_clock, fix, pay, z_curr)?;
-                            let p0_fix = sim.disc_origin.at(fix)?;
-                            let num_fix = gsr.numeraire(p0_fix, sim.p0_t_star, tf, z_curr);
-                            let cash = rate * (p.notional * p.coupon.accrual_fraction());
-                            path_deflated += cash * zb_pay / num_fix;
-                        }
+                        path.add(p.payment(rate, step.deflator(z_curr)));
                     }
-                    let path_pv = path_deflated * sim.p0_t_star * sim.npv_scale;
+                    let path_pv = path.value();
                     stats
                         .push(path_pv.val())
                         .map_err(|_| StrippedStickyError::Numerical)?;
-                    pair_sum += path_pv;
+                    mean.push(path_pv);
                 }
-                // Accumulate in pair units to preserve the even-path summation order.
-                sum_pv += pair_sum / 2.0;
             }
 
-            let mc_live = sum_pv / (0.5 * num_paths as f64);
+            let mc_live = mean.finish().map_err(|_| StrippedStickyError::Numerical)?;
             let (_, std_err) = stats.finish().map_err(|_| StrippedStickyError::Numerical)?;
             let total = sim.det_npv + mc_live;
             total
@@ -1291,9 +1332,10 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
             if matches!(self.second_state, StickyRatchetSecondState::TwoPeriodLag(_)) {
                 return Err(StrippedStickyError::InvalidTerms);
             }
-            if z_grid.points < 3
-                || !z_grid.std_devs.is_finite()
-                || z_grid.std_devs <= 0.0
+            if !crate::GsrSwaptionGrid::from_hw_grid(z_grid).valid_for::<T>()
+                || !rate_points
+                    .checked_mul(z_grid.points)
+                    .is_some_and(|n| std::alloc::Layout::array::<T>(n).is_ok())
                 || rate_points < 2
                 || !min_coupon_rate.is_finite()
                 || !max_coupon_rate.is_finite()
@@ -1301,13 +1343,10 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
             {
                 return Err(StrippedStickyError::InvalidSimulation);
             }
-            let sim = self.prepare_gsr(model, market, discount, discount_clock, dates)?;
+            let sim = self.prepare_gsr(model, market, discount, discount_clock, dates, 0.)?;
             if sim.live.is_empty() {
                 return Ok(sim.det_npv);
             }
-            let gsr = sim.gsr.as_ref();
-            let s1_0 = sim.initial.0;
-
             let nz = z_grid.points;
             let z_step = 2.0 * z_grid.std_devs / (nz - 1) as f64;
             let interp_z = |row: &[T], z_target: T| -> T {
@@ -1323,64 +1362,72 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
                 }
             };
             let r_step = (max_coupon_rate - min_coupon_rate) / (rate_points - 1) as f64;
+            if !r_step.is_finite()
+                || min_coupon_rate + r_step <= min_coupon_rate
+                || max_coupon_rate - r_step >= max_coupon_rate
+            {
+                return Err(StrippedStickyError::InvalidSimulation);
+            }
+            // The incoming reset is known through the first stochastic
+            // fixing. Interpolation there can smooth a contractual bound.
+            let first = if sim.fixed_resets() {
+                sim.steps.len()
+            } else {
+                sim.steps.iter().take_while(|s| s.sd.val() == 0.).count()
+            };
+            let (initial, known) = self.known_prefix(&sim, first)?;
+            if first == sim.steps.len() {
+                return Ok(known);
+            }
             let r_nodes: Vec<f64> = (0..rate_points)
                 .map(|m| min_coupon_rate + (m as f64) * r_step)
                 .collect();
 
-            // `next_surface[m][j]` = T*-deflated continuation value just BEFORE observing fixing `k + 1`
-            // at state `z_j` (at fixing `k + 1`) and incoming prior coupon rate `r_nodes[m]`.
-            let mut next_surface: Option<(f64, Vec<Vec<T>>)> = None;
-
-            for p in sim.live.iter().rev() {
-                let fix = p.coupon.fixing_date();
-                let pay = p.coupon.payment_date();
-                let tf = gsr.time_from_reference(fix)?;
-                let p0_fix = sim.disc_origin.at(fix)?;
-                let entitled = p.entitled(dates);
-
-                // First roll `next_surface` from `t_{next}` back to `(z_j at tf)` for each `r_nodes[m]`:
-                let cont_at_tf: Vec<Vec<T>> = if let Some((t_next, ref surf_next)) = next_surface {
-                    let (rho, sd) = gsr
-                        .standardized_transition(tf, t_next)
-                        .ok_or(StrippedStickyError::InvalidDates)?;
-                    let mut rolled = Vec::with_capacity(rate_points);
-                    for row_m in surf_next {
-                        let mut z_row = Vec::with_capacity(nz);
-                        for j in 0..nz {
-                            let zj = z_step.mul_add(j as f64, -z_grid.std_devs);
-                            let val = if sd.val() <= 0.0 {
-                                interp_z(row_m, rho * zj)
-                            } else {
-                                expectation(row_m, z_grid, z_step, rho * zj, sd)
-                            };
-                            z_row.push(val);
+            // Roll future cash back on the (incoming coupon, standardized state) grid.
+            let mut next_surface: Option<Vec<Vec<T>>> = None;
+            let mut weights = LinearWeights::for_grid(z_grid, z_step)
+                .ok_or(StrippedStickyError::InvalidSimulation)?;
+            for k in (first..sim.steps.len()).rev() {
+                let (p, step) = (&sim.live[k], &sim.steps[k]);
+                let cont_at_tf = if let Some(surf_next) = next_surface.take() {
+                    let next = &sim.steps[k + 1];
+                    let (rho, sd) = (next.rho, next.sd);
+                    let mut rolled = vec![vec![T::zero(); nz]; rate_points];
+                    for j in 0..nz {
+                        let mean = rho * z_step.mul_add(j as f64, -z_grid.std_devs);
+                        if sd.val() > 0. {
+                            weights.set(mean, sd);
                         }
-                        rolled.push(z_row);
+                        for (out, row) in rolled.iter_mut().zip(&surf_next) {
+                            out[j] = if sd.val() <= 0. {
+                                interp_z(row, mean)
+                            } else {
+                                weights.expectation(row)
+                            };
+                        }
                     }
-                    rolled
+                    Some(rolled)
                 } else {
-                    vec![vec![T::zero(); nz]; rate_points]
+                    None
                 };
 
-                // Precompute forward rate and payment discount/numeraire across `z_j` at `tf`:
+                // The deposit and payment factors are common to all incoming rates.
                 let mut fwds = Vec::with_capacity(nz);
                 let mut pay_deflators = Vec::with_capacity(nz);
                 for j in 0..nz {
                     let zj = T::from_f64(z_step.mul_add(j as f64, -z_grid.std_devs));
-                    fwds.push(gsr.ibor_forward_rate(p.coupon.index(), market, fix, fix, zj)?);
-                    if entitled {
-                        let zb = gsr.zerobond_at_dates(discount, discount_clock, fix, pay, zj)?;
-                        let num = gsr.numeraire(p0_fix, sim.p0_t_star, tf, zj);
-                        pay_deflators.push(zb / num * (p.notional * p.coupon.accrual_fraction()));
-                    } else {
-                        pay_deflators.push(T::zero());
-                    }
+                    fwds.push(step.forward(zj)?);
+                    pay_deflators.push(step.deflator(zj));
                 }
 
-                // Evaluate `curr_surface[m][j]` for incoming prior coupon rate `r_nodes[m]`:
-                let mut curr_surface = vec![vec![T::zero(); nz]; rate_points];
-                for (m, &rm) in r_nodes.iter().enumerate() {
-                    let in_s1 = T::from_f64(rm);
+                let count = if k == first { 1 } else { rate_points };
+                let mut curr_surface = vec![vec![T::zero(); nz]; count];
+                for m in 0..count {
+                    let in_s1 = if k == first {
+                        initial.0
+                    } else {
+                        T::from_f64(r_nodes[m])
+                    };
                     let in_s2 = match self.second_state {
                         StickyRatchetSecondState::SameAsFirst => in_s1,
                         StickyRatchetSecondState::Constant(c) => c,
@@ -1388,9 +1435,8 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
                     };
                     for j in 0..nz {
                         let rk = p.payoff.coupon_rate(fwds[j], in_s1, in_s2);
-                        let immediate = rk * pay_deflators[j];
-                        // Interpolate continuation `cont_at_tf[cdot][j]` at `rk`:
-                        let cont = if next_surface.is_some() {
+                        let immediate = p.payment(rk, pay_deflators[j]);
+                        let cont = if let Some(cont_at_tf) = &cont_at_tf {
                             if rk.val() <= r_nodes[0] {
                                 cont_at_tf[0][j]
                             } else if rk.val() >= r_nodes[rate_points - 1] {
@@ -1409,35 +1455,12 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
                         curr_surface[m][j] = immediate + cont;
                     }
                 }
-                next_surface = Some((tf, curr_surface));
+                next_surface = Some(curr_surface);
             }
 
-            // Roll back from first live fixing `t_0` to `t = 0` at actual initial state `s1_0`:
-            let (t_first, surf_first) = next_surface.unwrap();
-            let (_rho0, sd0) = gsr
-                .standardized_transition(0.0, t_first)
-                .ok_or(StrippedStickyError::InvalidDates)?;
-            let eval_at_m = |m: usize| -> T {
-                if sd0.val() <= 0.0 {
-                    interp_z(&surf_first[m], T::zero())
-                } else {
-                    expectation(&surf_first[m], z_grid, z_step, T::zero(), sd0)
-                }
-            };
-            let deflated0 = if s1_0.val() <= r_nodes[0] {
-                eval_at_m(0)
-            } else if s1_0.val() >= r_nodes[rate_points - 1] {
-                eval_at_m(rate_points - 1)
-            } else {
-                let idx = r_nodes
-                    .partition_point(|&rv| rv <= s1_0.val())
-                    .saturating_sub(1)
-                    .min(rate_points - 2);
-                let w = (s1_0 - r_nodes[idx]) / r_step;
-                eval_at_m(idx) * (T::one() - w) + eval_at_m(idx + 1) * w
-            };
-
-            let total = sim.det_npv + deflated0 * sim.p0_t_star * sim.npv_scale;
+            let surface = next_surface.ok_or(StrippedStickyError::InvalidSimulation)?;
+            let total =
+                known + expectation(&surface[0], z_grid, z_step, T::zero(), sim.steps[first].sd);
             total
                 .all_lanes_finite()
                 .then_some(total)
@@ -1447,10 +1470,9 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
 }
 
 impl DatedStickyRatchetLeg<f64> {
-    /// Longstaff–Schwartz (LSMC) Bermudan cancellable sticky/ratchet leg option valuation
-    /// under [`DatedGsrModel<f64>`], giving the holder the right at each live fixing date $k \ge 1$
-    /// to enter/cancel the remaining sticky/ratchet leg against `redemption_fee` (`0.0` for zero-cost
-    /// cancellation option: $\max(\text{continuation}, \text{remaining\_leg} - \text{fee})$).
+    /// Longstaff–Schwartz value of the cancellable leg under [`DatedGsrModel<f64>`].
+    /// At each live fixing the holder may forgo the current and all later
+    /// coupons and pay `cancellation_fee` at the fixing date. Ties continue.
     #[allow(clippy::too_many_arguments)]
     pub fn price_cancellable_gsr_lsmc<
         F: YieldTermStructure<f64> + ?Sized,
@@ -1469,15 +1491,72 @@ impl DatedStickyRatchetLeg<f64> {
         if num_paths < 16 || !cancellation_fee.is_finite() {
             return Err(StrippedStickyError::InvalidSimulation);
         }
-        let sim = self.prepare_gsr(model, market, discount, discount_clock, dates)?;
+        let sim = self.prepare_gsr(
+            model,
+            market,
+            discount,
+            discount_clock,
+            dates,
+            cancellation_fee,
+        )?;
         if sim.live.is_empty() {
             return Ok(sim.det_npv);
         }
         let n_steps = sim.live.len();
-        let gsr = sim.gsr.as_ref();
-        let transitions = sim.transitions()?;
+        if !num_paths
+            .checked_mul(n_steps.max(10))
+            .is_some_and(|n| std::alloc::Layout::array::<f64>(n).is_ok())
+        {
+            return Err(StrippedStickyError::InvalidSimulation);
+        }
 
-        // Forward pass: simulate paths storing `(z_{p, k}, s1_{p, k}, s2_{p, k}, coupon_deflated_{p, k}, fee_deflated_{p, k})`
+        // A common bond factor cancels from a zero-fee decision on a
+        // fixed schedule. A positive fee is irrelevant when every suffix
+        // is nonnegative. Other stochastic fee decisions still need LSM.
+        let deterministic = sim.steps.iter().all(|s| s.sd == 0.);
+        let common_payment = cancellation_fee >= 0.
+            && sim.fixed_resets()
+            && sim
+                .live
+                .iter()
+                .all(|p| p.coupon.payment_date() == sim.live[0].coupon.payment_date());
+        if deterministic || common_payment {
+            let (mut s1, mut s2) = sim.initial;
+            let mut payments = Vec::with_capacity(n_steps);
+            for (p, step) in sim.live.iter().zip(&sim.steps) {
+                let rate = p.payoff.coupon_rate(step.forward(0.)?, s1, s2);
+                (s1, s2) = self.advance_states(s1, s2, rate);
+                let cash = p.payment(rate, step.payment.0);
+                let cancel = -step.fee.0;
+                if !cash.is_finite() || !cancel.is_finite() {
+                    return Err(StrippedStickyError::Numerical);
+                }
+                payments.push((cash, cancel));
+            }
+            let mut value = OrderedSum::default();
+            let mut exact = true;
+            for (cash, cancel) in payments.into_iter().rev() {
+                value.add(cash);
+                if !deterministic && cancellation_fee > 0. && value.value() < 0. {
+                    exact = false;
+                    break;
+                }
+                if cancel > value.value() {
+                    value = OrderedSum::default();
+                    value.add(cancel);
+                }
+            }
+            if exact {
+                value.add(sim.det_npv);
+                let pv = value.value();
+                return pv
+                    .is_finite()
+                    .then_some(pv)
+                    .ok_or(StrippedStickyError::Numerical);
+            }
+        }
+
+        // Keep the conditioning states and both cash alternatives on each path.
         let is_two_lag = matches!(self.second_state, StickyRatchetSecondState::TwoPeriodLag(_));
         let rng = PhiloxRng::new(seed ^ 0x9E37_79B9_7F4A_7C15);
         let mut z_mat = vec![vec![0.0_f64; num_paths]; n_steps];
@@ -1494,29 +1573,21 @@ impl DatedStickyRatchetLeg<f64> {
             let mut z_curr = 0.0;
             let (mut s1, mut s2) = sim.initial;
             for (step, eps) in path_shocks(rng, path, n_steps).enumerate() {
-                let (tf, rho, sd) = transitions[step];
-                z_curr = rho * z_curr + sd * eps;
+                let kernel = &sim.steps[step];
+                z_curr = kernel.rho * z_curr + kernel.sd * eps;
                 let p = &sim.live[step];
-                let fix = p.coupon.fixing_date();
-                let pay = p.coupon.payment_date();
                 z_mat[step][path] = z_curr;
                 s1_mat[step][path] = s1;
                 if is_two_lag {
                     s2_mat[step][path] = s2;
                 }
 
-                let fwd = gsr.ibor_forward_rate(p.coupon.index(), market, fix, fix, z_curr)?;
-                let rate = p.payoff.coupon_rate(fwd, s1, s2);
+                let rate = p.payoff.coupon_rate(kernel.forward(z_curr)?, s1, s2);
                 (s1, s2) = self.advance_states(s1, s2, rate);
-
-                let p0_fix = sim.disc_origin.at(fix)?;
-                let num_fix = gsr.numeraire(p0_fix, sim.p0_t_star, tf, z_curr);
-                fee_deflated[step][path] = cancellation_fee / num_fix;
-                if p.entitled(dates) {
-                    let zb_pay =
-                        gsr.zerobond_at_dates(discount, discount_clock, fix, pay, z_curr)?;
-                    cf_deflated[step][path] =
-                        rate * (p.notional * p.coupon.accrual_fraction()) * zb_pay / num_fix;
+                fee_deflated[step][path] = RatchetStep::value(kernel.fee, z_curr);
+                cf_deflated[step][path] = p.payment(rate, kernel.deflator(z_curr));
+                if !cf_deflated[step][path].is_finite() || !fee_deflated[step][path].is_finite() {
+                    return Err(StrippedStickyError::Numerical);
                 }
             }
         }
@@ -1526,6 +1597,9 @@ impl DatedStickyRatchetLeg<f64> {
         // `(rem_after, opt_val)` (`= 0` on the last step) on the quadratic basis in `(z, s1[, s2])`.
         let mut rem_after = vec![0.0_f64; num_paths];
         let mut opt_val = vec![0.0_f64; num_paths];
+        // Retain the selected signed cash separately from the two regression
+        // targets. Adding an offsetting option to a large leg can erase the fee.
+        let mut value = vec![0.0_f64; num_paths];
 
         for step in (0..n_steps).rev() {
             if step == n_steps - 1 {
@@ -1533,6 +1607,9 @@ impl DatedStickyRatchetLeg<f64> {
                     let ex_payoff = -fee_deflated[step][path] - cf_deflated[step][path];
                     if ex_payoff > 0.0 {
                         opt_val[path] = ex_payoff;
+                        value[path] = -fee_deflated[step][path];
+                    } else {
+                        value[path] = cf_deflated[step][path];
                     }
                     rem_after[path] += cf_deflated[step][path];
                 }
@@ -1562,35 +1639,39 @@ impl DatedStickyRatchetLeg<f64> {
                 y_rem[path] = rem_after[path];
                 y_opt[path] = opt_val[path];
             }
-            let xtx = x_mat.transpose() * &x_mat + DMatrix::identity(n_basis, n_basis) * 1e-10;
+            let xt = x_mat.transpose();
+            let xtx = &xt * &x_mat + DMatrix::identity(n_basis, n_basis) * 1e-10;
             let lu = xtx.lu();
-            let beta_rem = lu
-                .solve(&(x_mat.transpose() * &y_rem))
-                .unwrap_or_else(|| DVector::zeros(n_basis));
-            let beta_opt = lu
-                .solve(&(x_mat.transpose() * &y_opt))
-                .unwrap_or_else(|| DVector::zeros(n_basis));
+            let fit = |y: &DVector<f64>| {
+                lu.solve(&(&xt * y))
+                    .map(|beta| beta.transpose())
+                    .ok_or(StrippedStickyError::Numerical)
+            };
+            let beta_rem = fit(&y_rem)?;
+            let beta_opt = fit(&y_opt)?;
 
             for path in 0..num_paths {
                 let row = x_mat.row(path);
-                let est_rem_after = row.dot(&beta_rem.transpose());
-                let est_cont_opt = row.dot(&beta_opt.transpose()).max(0.0);
+                let est_rem_after = row.dot(&beta_rem);
+                let est_cont_opt = row.dot(&beta_opt).max(0.0);
                 if -fee_deflated[step][path] - cf_deflated[step][path] - est_rem_after
                     > est_cont_opt
                 {
                     opt_val[path] =
                         -fee_deflated[step][path] - cf_deflated[step][path] - rem_after[path];
+                    value[path] = -fee_deflated[step][path];
+                } else {
+                    value[path] += cf_deflated[step][path];
                 }
                 rem_after[path] += cf_deflated[step][path];
             }
         }
 
-        // Value of cancellable leg = E[rem_leg + opt_val] * P(0, T*) * sim.npv_scale
-        let mean_deflated: f64 = (0..num_paths)
-            .map(|p| rem_after[p] + opt_val[p])
-            .sum::<f64>()
-            / (num_paths as f64);
-        let pv = sim.det_npv + mean_deflated * sim.p0_t_star * sim.npv_scale;
+        let mut mean = AntitheticMean::new(false);
+        for amount in value {
+            mean.push(amount);
+        }
+        let pv = sim.det_npv + mean.finish().map_err(|_| StrippedStickyError::Numerical)?;
         pv.is_finite()
             .then_some(pv)
             .ok_or(StrippedStickyError::Numerical)

@@ -2,8 +2,9 @@
 //! certified forward-centered COS pricing, and Kalicanin Dimitrov Double-Heston
 //! almost-exact simulation (`AES`).
 
-use crate::cos::{gaussian_payoff, log_moneyness, passive_zero, zero_variance};
-use crate::{BatesParams, Complex, DoubleHestonParams, HestonParams};
+use crate::cev_gjr_clv::{ln1p_minus_delta, log_gamma_pdf_real};
+use crate::cos::{CosMarket, gaussian_payoff, log_moneyness, passive_zero, zero_variance};
+use crate::{BatesParams, Complex, DoubleHestonParams, HestonParams, HestonQeMoments};
 use ql_ad::Real;
 use ql_math::sample_moments::{AntitheticStats, MonteCarloMoments};
 use ql_math::{MathError, PhiloxRng};
@@ -151,7 +152,7 @@ impl<T: Real, const D: usize> TaylorPoly<T, D> {
     }
 
     #[inline]
-    fn inv(self) -> Self {
+    pub(super) fn inv(self) -> Self {
         let inv0 = T::one() / self.0[0];
         let mut out = [T::zero(); D];
         out[0] = inv0;
@@ -172,7 +173,7 @@ impl<T: Real, const D: usize> TaylorPoly<T, D> {
 
     /// Positive constant term square root `sqrt(P(w))` when `P[0] > 0`.
     #[inline]
-    fn sqrt_pos(self) -> Self {
+    pub(super) fn sqrt_pos(self) -> Self {
         let s0 = self.0[0].sqrt();
         let inv_2s0 = T::from_f64(0.5) / s0;
         let mut out = [T::zero(); D];
@@ -189,7 +190,7 @@ impl<T: Real, const D: usize> TaylorPoly<T, D> {
 
     /// Exact exponential `exp(P(w))` when `P[0] == 0` via the complete Bell recurrence.
     #[inline]
-    fn exp_zero(self) -> Self {
+    pub(super) fn exp_zero(self) -> Self {
         let mut out = [T::zero(); D];
         out[0] = T::one();
         for m in 1..D {
@@ -204,7 +205,7 @@ impl<T: Real, const D: usize> TaylorPoly<T, D> {
 
     /// Exact logarithm `ln(1 + P(w))` when `P[0] == 0`.
     #[inline]
-    fn ln_one_plus_zero(self) -> Self {
+    pub(super) fn ln_one_plus_zero(self) -> Self {
         let mut out = [T::zero(); D];
         for m in 1..D {
             let mut acc = T::zero();
@@ -693,12 +694,8 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for BatesParams<T> {
     }
 
     fn ln_char_func_unit_forward(&self, z: Complex<T>, expiry: T) -> Complex<T> {
-        let i = Complex::i();
-        let half_sig_j2 = self.sigma_j * self.sigma_j * 0.5;
-        let jump_exp = (i * z * self.mu_j - Complex::from_real(half_sig_j2) * z * z).exp();
-        let comp = (self.mu_j + half_sig_j2).exp() - 1.0;
         self.heston.ln_char_func_unit_forward(z, expiry)
-            + Complex::from_real(self.lambda * expiry) * (jump_exp - Complex::one() - i * z * comp)
+            + crate::heston::merton_jump_ln_cf(self.mu_j, self.sigma_j, self.lambda * expiry, z)
     }
 
     fn primal_ln_char_func_unit_forward(&self, z: Complex<f64>, expiry: f64) -> Complex<f64> {
@@ -718,15 +715,10 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for BatesParams<T> {
     }
 
     fn log_return_cumulants_8(&self, expiry: T) -> [T; 8] {
-        let h_poly = heston_mgf_log_poly9(&self.heston, expiry);
-        let w = TaylorPoly9::<T>::variable();
-        let w2 = w.mul(w);
-        let half_sig_j2 = self.sigma_j * self.sigma_j * 0.5;
-        let exponent = w.scale(self.mu_j).add(w2.scale(half_sig_j2));
-        let jump_mgf_m1 = exponent.exp_zero().sub(TaylorPoly9::constant(T::one()));
-        let comp = (self.mu_j + half_sig_j2).exp() - 1.0;
-        let j_poly = jump_mgf_m1.sub(w.scale(comp)).scale(self.lambda * expiry);
-        poly9_to_cumulants8(h_poly.add(j_poly))
+        let base = poly9_to_cumulants8(heston_mgf_log_poly9(&self.heston, expiry));
+        let jumps: [T; 8] =
+            crate::heston::merton_jump_cumulants(self.mu_j, self.sigma_j, self.lambda * expiry);
+        std::array::from_fn(|i| base[i] + jumps[i])
     }
 
     fn primal_log_return_cumulants_8(&self, expiry: f64) -> [f64; 8] {
@@ -746,7 +738,7 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for BatesParams<T> {
     }
 
     fn control_variate_variance(&self, expiry: T) -> T {
-        let jump_var = self.lambda * (self.mu_j * self.mu_j + self.sigma_j * self.sigma_j);
+        let jump_var = crate::heston::merton_jump_variance(self.mu_j, self.sigma_j, self.lambda);
         (self.heston.control_variate_variance(expiry) + jump_var).max_val(T::from_f64(1e-8))
     }
 
@@ -1127,6 +1119,24 @@ impl Default for CertifiedCosConfig {
     }
 }
 
+impl CertifiedCosConfig {
+    pub(crate) fn validate(&self) -> Result<(), ModelsError> {
+        if !matches!(self.moment_order, 4 | 6 | 8)
+            || !self.eps_trunc.is_finite()
+            || self.eps_trunc <= 0.0
+            || !self.eps_series.is_finite()
+            || self.eps_series <= 0.0
+            || !(1..=(i32::MAX - 3) as usize).contains(&self.smoothness_order_s)
+            || self.max_terms < 2
+        {
+            return Err(ModelsError::InvalidInput(
+                "invalid certified COS configuration",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Certified truncation and series error diagnostics returned by [`try_certified_cos_price_strip`].
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CertifiedCosDiagnostics {
@@ -1216,7 +1226,9 @@ fn forward_cos_exp_rem<T: Real>(delta: T) -> T {
 /// inequality and `N` from `B_{s+1} = (1/pi) \int_0^\infty u^{s+1} |\phi(u)| du`, returning
 /// [`ModelsError::CertifiedBoundExceeded`] if `N > config.max_terms`. Holds primal `(a, b, N)`
 /// fixed during AD, shares cosine density coefficients `A_k` across all strikes, and prices
-/// via forward-centered puts plus put-call parity.
+/// via forward-centered puts plus put-call parity. The series estimate assumes a smooth
+/// density and uses numerical quadrature for the spectral integral. The reported
+/// truncation bounds exclude floating-point roundoff.
 #[allow(clippy::too_many_arguments)]
 pub fn try_certified_cos_price_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
     model: &M,
@@ -1228,19 +1240,33 @@ pub fn try_certified_cos_price_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
     is_call: bool,
     config: &CertifiedCosConfig,
 ) -> Result<(Vec<T>, CertifiedCosDiagnostics), ModelsError> {
+    try_certified_cos_by_side(
+        model,
+        spot,
+        strikes,
+        rate,
+        div,
+        expiry,
+        &|_| is_call,
+        config,
+    )
+}
+
+// Allow calibration and implied smiles to use the OTM side of each
+// strike while keeping one density grid in the caller's original order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_certified_cos_by_side<T: Real, M: ComplexUnitLogCharFunc<T>>(
+    model: &M,
+    spot: T,
+    strikes: &[T],
+    rate: T,
+    div: T,
+    expiry: T,
+    side: &dyn Fn(usize) -> bool,
+    config: &CertifiedCosConfig,
+) -> Result<(Vec<T>, CertifiedCosDiagnostics), ModelsError> {
     ql_ad::TapeScope::rollback_on_err(|| {
-        if !matches!(config.moment_order, 4 | 6 | 8)
-            || !config.eps_trunc.is_finite()
-            || config.eps_trunc <= 0.0
-            || !config.eps_series.is_finite()
-            || config.eps_series <= 0.0
-            || !(1..=(i32::MAX - 3) as usize).contains(&config.smoothness_order_s)
-            || config.max_terms < 2
-        {
-            return Err(ModelsError::InvalidInput(
-                "invalid certified COS configuration",
-            ));
-        }
+        config.validate()?;
 
         let (fwd, df_r) = strip_forward_and_discount(model, spot, strikes, rate, div, expiry)?;
         let expiry_0 = expiry.val();
@@ -1347,15 +1373,18 @@ pub fn try_certified_cos_price_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
 
         let two_inv_width = 2.0 * inv_width_0;
         let mut prices = Vec::with_capacity(strikes.len());
-        for &strike in strikes {
-            let z = log_moneyness(strike, fwd);
+        let mut markets = [None, None];
+        let hi = T::from_f64(b_0);
+        for (i, &strike) in strikes.iter().enumerate() {
+            let is_call = side(i);
+            let market = *markets[usize::from(is_call)]
+                .get_or_insert_with(|| CosMarket::new(spot, rate, div, expiry, is_call));
+            let x = market.log_fk(strike);
+            let z = -x;
             let put = if z.val() <= a_0 {
                 T::zero()
-            } else if z.val() >= b_0 {
-                df_r * (strike - fwd)
             } else {
-                let delta = z - a_0;
-                let fwd_ez = fwd * z.exp();
+                let delta = z.min_val(hi) - a_0;
                 let exp_rem = forward_cos_exp_rem(delta);
                 let mut sum = a_coeffs[0] * exp_rem * 0.5;
                 let d_theta = delta * d_eta;
@@ -1387,16 +1416,23 @@ pub fn try_certified_cos_price_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
                     };
                     sum += ak * bracket / (1.0 + eta_k * eta_k);
                 }
-                df_r * fwd_ez * sum * two_inv_width
+                sum * two_inv_width
             };
-            let price = if is_call {
-                put + df_r * (fwd - strike)
-            } else {
-                put
-            };
+            let price = market.price(strike, x, hi, put);
             if !price.all_lanes_finite() {
                 return Err(ModelsError::InvalidInput(
                     "non-finite certified COS price or sensitivity",
+                ));
+            }
+            let (upper, lower) = if is_call {
+                (fwd_0, fwd_0 - strike.val())
+            } else {
+                (strike.val(), strike.val() - fwd_0)
+            };
+            let error = cert_trunc_err + cert_series_err;
+            if price.val() - df_0 * upper > error || df_0 * lower.max(0.) - price.val() > error {
+                return Err(ModelsError::InvalidInput(
+                    "certified COS price violates payoff bounds",
                 ));
             }
             prices.push(price);
@@ -1474,7 +1510,11 @@ impl PhiloxStream {
             return g * u.powf(1.0 / alpha);
         }
         let d = alpha - 1.0 / 3.0;
-        let c = 1.0 / (9.0 * d).sqrt();
+        let c = if d > f64::MAX / 9. {
+            (1. / 3.) / d.sqrt()
+        } else {
+            1. / (9. * d).sqrt()
+        };
         loop {
             let z = self.next_normal();
             let v_root = 1.0 + c * z;
@@ -1486,23 +1526,23 @@ impl PhiloxStream {
             if u < 1.0 - 0.0331 * (z * z) * (z * z) {
                 return d * v;
             }
-            if u.ln() < 0.5 * z * z + d * (1.0 - v + v.ln()) {
+            if u.ln() < 0.5 * z * z + d * ln1p_minus_delta(v - 1.0) {
                 return d * v;
             }
         }
     }
 
     /// Exact Poisson(mu) variate (Knuth product for `mu <= 30`, Hormann PTRS for `mu > 30`).
-    fn sample_poisson(&mut self, mu: f64) -> u64 {
+    fn sample_poisson(&mut self, mu: f64) -> f64 {
         if mu <= 0.0 {
-            return 0;
+            return 0.;
         }
         if mu <= 30.0 {
             let limit = (-mu).exp();
-            let mut k = 0_u64;
+            let mut k = 0.;
             let mut prod = self.next_uniform();
             while prod > limit {
-                k += 1;
+                k += 1.;
                 prod *= self.next_uniform();
             }
             return k;
@@ -1522,16 +1562,16 @@ impl PhiloxStream {
                 continue;
             }
             if us >= 0.07 && v <= vr {
-                return k_f as u64;
+                return k_f;
             }
             if us < 0.013 && v > us {
                 continue;
             }
-            let k = k_f as u64;
-            let ln_fact = libm::lgamma(k_f + 1.0);
+            // P(N=k) is the Gamma(k+1, 1) density at mu. Keep the candidate
+            // in floating point since the noncentrality can exceed u64::MAX.
             let lhs = (v * inv_alpha / (a / (us * us) + b)).ln();
-            if lhs <= -mu + k_f * mu.ln() - ln_fact {
-                return k;
+            if lhs <= log_gamma_pdf_real(k_f + 1., mu) {
+                return k_f;
             }
         }
     }
@@ -1546,7 +1586,7 @@ impl PhiloxStream {
             s * s + 2.0 * g
         } else {
             let n = self.sample_poisson(0.5 * lam);
-            let shape = 0.5 * df + n as f64;
+            let shape = 0.5 * df + n;
             if shape <= 0.0 {
                 0.0
             } else {
@@ -1556,83 +1596,101 @@ impl PhiloxStream {
     }
 }
 
-#[derive(Copy, Clone)]
-struct CirAesFactorPrecomp {
-    v0: f64,
-    kappa: f64,
-    theta: f64,
-    sigma_v: f64,
-    rho: f64,
-    c_bar: f64,
-    exp_kdt: f64,
-    df: f64,
-    a_slope: f64,
-    use_exact_mgf_drift: bool,
+enum CirAesFactor {
+    Deterministic {
+        moments: HestonQeMoments<f64>,
+        theta: f64,
+    },
+    Stochastic {
+        decay: f64,
+        c: f64,
+        df: f64,
+        slope: f64,
+        central_correction: f64,
+        initial_correction: f64,
+        variance_weight: f64,
+    },
 }
 
-impl CirAesFactorPrecomp {
-    fn new(p: &HestonParams<f64>, dt: f64) -> Self {
-        let k = p.kappa;
-        // A deterministic variance path reveals no stock innovation. Its entire
-        // spot variance remains in the independent Gaussian draw.
-        let sig = if p.sigma_v <= 1e-12 { 0.0 } else { p.sigma_v };
-        let sig2 = sig * sig;
-        let exp_kdt = (-k * dt).exp();
-        let c_bar = if sig == 0.0 {
-            0.0
-        } else {
-            0.25 * sig2 * dt * crate::short_rate::decay_integral_ratio(k * dt)
-        };
-        let df = if sig == 0.0 {
-            0.0
-        } else {
-            4.0 * k * p.theta / sig2
-        };
-        let a_slope = if sig == 0.0 {
-            0.0
-        } else {
-            (p.rho / sig) * (1.0 + 0.5 * k * dt) - 0.25 * p.rho * p.rho * dt
-        };
-        let use_exact_mgf_drift = sig > 0.0 && 2.0 * a_slope * c_bar < 0.95;
-        Self {
-            v0: p.v0,
-            kappa: k,
-            theta: p.theta,
-            sigma_v: sig,
-            rho: if sig == 0.0 { 0.0 } else { p.rho },
-            c_bar,
-            exp_kdt,
-            df,
-            a_slope,
-            use_exact_mgf_drift,
+impl CirAesFactor {
+    fn new(p: &HestonParams<f64>, dt: f64) -> Result<Self, ModelsError> {
+        let HestonParams {
+            kappa,
+            theta,
+            sigma_v,
+            rho,
+            v0,
+        } = *p;
+        // A deterministic (or absorbed) factor reveals no stock innovation.
+        if sigma_v <= 1e-12 || (v0 == 0. && (theta == 0. || kappa == 0.)) {
+            return Ok(Self::Deterministic {
+                moments: HestonQeMoments::new(kappa, dt),
+                theta,
+            });
         }
+        let kdt = kappa * dt;
+        let c = 0.25 * sigma_v * sigma_v * dt * crate::short_rate::decay_integral_ratio(kdt);
+        let df = 4. * kappa * theta / (sigma_v * sigma_v);
+        let slope = (rho / sigma_v) * (1. + 0.5 * kdt) - 0.25 * rho * rho * dt;
+        let x = 2. * slope * c;
+        if x >= 1. || !x.is_finite() || c <= 0. || !df.is_finite() {
+            return Err(ModelsError::InvalidInput(
+                "Double-Heston AES requires a finite conditional spot moment, refine the grid",
+            ));
+        }
+        // Center the noncentral chi-square log-MGF before dividing by small
+        // vol-of-vol. Its two terms depend on df and the decayed variance.
+        Ok(Self::Stochastic {
+            decay: (-kdt).exp(),
+            c,
+            df,
+            slope,
+            central_correction: -0.5 * df * ln1p_minus_delta(-x),
+            initial_correction: slope * x / (1. - x),
+            variance_weight: 0.5 * (1. - rho * rho) * dt,
+        })
     }
 
+    /// Next variance, conditional log return drift and orthogonal stock variance.
     #[inline]
-    fn step_variance(&self, v_cur: f64, dt: f64, stream: &mut PhiloxStream) -> (f64, f64) {
-        if self.sigma_v == 0.0 {
-            let v_next = self.theta + (v_cur - self.theta) * self.exp_kdt;
-            let drift_part = -0.25 * (v_cur + v_next) * dt;
-            return (v_next, drift_part);
+    fn step(&self, v: f64, stream: &mut PhiloxStream) -> Result<(f64, f64, f64), ModelsError> {
+        match *self {
+            Self::Deterministic { moments, theta } => {
+                let (next, _, iv) = moments.evaluate(v, theta);
+                Ok((next, -0.5 * iv, iv))
+            }
+            Self::Stochastic {
+                decay,
+                c,
+                df,
+                slope,
+                central_correction,
+                initial_correction,
+                variance_weight,
+            } => {
+                let initial = v * decay;
+                let nonc = initial / c;
+                if !nonc.is_finite() {
+                    return Err(ModelsError::InvalidInput(
+                        "non-finite Double-Heston AES noncentrality",
+                    ));
+                }
+                let next = c * stream.sample_noncentral_chi_square(df, nonc);
+                let iv = variance_weight * (v + next);
+                let correction = central_correction + initial * initial_correction;
+                let drift = slope * (next - (df * c + initial)) - correction - 0.5 * iv;
+                Ok((next, drift, iv))
+            }
         }
-        let nonc = (v_cur * self.exp_kdt / self.c_bar.max(1e-30)).max(0.0);
-        let v_next = self.c_bar * stream.sample_noncentral_chi_square(self.df, nonc);
-        let cond_var = 0.5 * (1.0 - self.rho * self.rho).max(0.0) * (v_cur + v_next) * dt;
-        let drift_plus_v = if self.use_exact_mgf_drift {
-            let denom = 1.0 - 2.0 * self.a_slope * self.c_bar;
-            let k0_star = 0.5 * self.df * denom.ln() - (self.a_slope * self.c_bar * nonc) / denom;
-            k0_star + self.a_slope * v_next - 0.5 * cond_var
-        } else {
-            (self.rho / self.sigma_v) * (v_next - v_cur - self.kappa * self.theta * dt)
-                + (self.rho * self.kappa / self.sigma_v - 0.5) * 0.5 * (v_cur + v_next) * dt
-        };
-        (v_next, drift_plus_v)
     }
 }
 
 /// Checked Kalicanin Dimitrov et al. (`arXiv:2601.00815v1`) Double-Heston Almost-Exact
 /// Simulation (`AES`) European option strip pricer using exact noncentral `\chi'^2` CIR
-/// variance transitions and conditional mean/variance-matched log-spot steps.
+/// variance transitions. Stochastic factors use trapezoidal integrated variance
+/// and a conditional martingale correction. A step without a finite exponential
+/// moment returns [`ModelsError::InvalidInput`]. Deterministic factors (vol-of-vol
+/// at most `1e-12`) use their exact integrated variance.
 /// Each of the `n_paths` draws has equal weight. An odd count ends with a single
 /// positive-sign innovation after the complete antithetic pairs.
 #[allow(clippy::too_many_arguments)]
@@ -1680,10 +1738,8 @@ pub fn try_simulate_double_heston_aes(
     }
 
     let dt = expiry / n_steps as f64;
-    let f1 = CirAesFactorPrecomp::new(&params.factor1, dt);
-    let f2 = CirAesFactorPrecomp::new(&params.factor2, dt);
-    let omr1 = (1.0 - f1.rho * f1.rho).max(0.0);
-    let omr2 = (1.0 - f2.rho * f2.rho).max(0.0);
+    let f1 = CirAesFactor::new(&params.factor1, dt)?;
+    let f2 = CirAesFactor::new(&params.factor2, dt)?;
     let log_s0 = spot.ln();
     let carry_dt = (rate - div) * dt;
     // Pair antithetic orthogonal spot innovations on each exact CIR variance trajectory.
@@ -1695,17 +1751,15 @@ pub fn try_simulate_double_heston_aes(
     for pair_idx in 0..n_pairs {
         let paired = pair_idx < n_paths / 2;
         let mut stream = PhiloxStream::new(seed, pair_idx as u64);
-        let mut v1 = f1.v0;
-        let mut v2 = f2.v0;
+        let mut v1 = params.factor1.v0;
+        let mut v2 = params.factor2.v0;
         let mut log_s_pos = log_s0;
         let mut log_s_neg = log_s0;
 
         for _ in 0..n_steps {
-            let (v1_next, drift1) = f1.step_variance(v1, dt, &mut stream);
-            let (v2_next, drift2) = f2.step_variance(v2, dt, &mut stream);
-            let cond_std = (0.5 * dt * (omr1 * (v1 + v1_next) + omr2 * (v2 + v2_next)))
-                .max(0.0)
-                .sqrt();
+            let (v1_next, drift1, iv1) = f1.step(v1, &mut stream)?;
+            let (v2_next, drift2, iv2) = f2.step(v2, &mut stream)?;
+            let cond_std = (iv1 + iv2).sqrt();
             let z_spot = stream.next_normal();
             let base = carry_dt + drift1 + drift2;
             log_s_pos += base + cond_std * z_spot;

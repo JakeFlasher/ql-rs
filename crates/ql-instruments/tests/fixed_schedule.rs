@@ -206,3 +206,35 @@ fn entitled_zero_clock_cash_is_not_a_yield_pillar() {
     assert!(b.yield_to_maturity(103.).is_nan());
     assert!(b.z_spread(&curve, 103.).is_nan());
 }
+
+#[test]
+fn payment_lag_and_ex_date_keep_representable_principal() {
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let tenor = Period::Months(6);
+    let schedule = ScheduleBuilder::new(d(2024, 1, 1), d(2024, 7, 1), tenor, cal.clone())
+        .convention(Unadjusted)
+        .try_build()
+        .unwrap();
+    let face = 1e308;
+    let quote = f64::from_bits(1);
+    let bond = DatedFixedBond::from_schedule(
+        &schedule,
+        tenor,
+        InterestRate::try_new(0.05, DayCounter::Act365Fixed, Compounding::Simple).unwrap(),
+        face,
+        FixedBondPayments {
+            calendar: &cal,
+            convention: Unadjusted,
+            payment_lag_days: 3,
+            ex_coupon_days: Some((&cal, 1)),
+            redemption_per_100: quote,
+        },
+    )
+    .unwrap();
+    assert_eq!(bond.entitled_cashflows(d(2024, 7, 2)).unwrap().count(), 2);
+    let mut ex = bond.entitled_cashflows(d(2024, 7, 3)).unwrap();
+    let principal = ex.next().unwrap();
+    assert_eq!(principal.payment_date, d(2024, 7, 4));
+    assert!(principal.coupon.is_none() && ex.next().is_none());
+    assert_eq!(principal.amount, face * quote / 100.);
+}

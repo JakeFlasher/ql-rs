@@ -1,5 +1,69 @@
+use super::{
+    BarrierOptionSpec, BarrierType, MonitoringFrequency, OptionType, price_barrier_option,
+};
+use crate::digital_american::touch_probability;
 use ql_ad::Real;
-use ql_math::norm_cdf;
+use ql_math::{normal_cdf_increment, normal_mills_ratio_ad, scaled_math::log_ratio};
+use ql_vol::black_scholes_price;
+
+pub(super) fn upper_bridge<T: Real>(start: T, end: T, wall: T, vol: T, t: T) -> (T, T) {
+    if start.val() >= wall.val() || end.val() >= wall.val() {
+        return (T::one(), T::zero());
+    }
+    if vol.val() == 0. || t.val() == 0. {
+        return (T::zero(), T::one());
+    }
+    let width = vol * t.sqrt();
+    let x = log_ratio(wall, start) / width;
+    let y = log_ratio(wall, end) / width;
+    let exponent = -x * y * 2.;
+    (exponent.exp(), -exponent.exp_m1())
+}
+
+pub(super) fn continuous_call<T: Real>(
+    spot: T,
+    strike: T,
+    barrier: T,
+    vol: T,
+    expiry: T,
+    rate: T,
+    barrier_type: BarrierType,
+) -> T {
+    price_barrier_option(&BarrierOptionSpec {
+        option_type: OptionType::Call,
+        barrier_type,
+        spot,
+        strike,
+        barrier,
+        rebate: T::zero(),
+        vol,
+        expiry,
+        rate,
+        div_yield: T::zero(),
+        monitoring: MonitoringFrequency::Continuous,
+    })
+}
+
+fn exponential_wall<T: Real>(
+    spot: T,
+    strike: T,
+    wall: T,
+    growth: T,
+    vol: T,
+    expiry: T,
+    rate: T,
+) -> KunitomoIkedaCurvedBarrierAnalytics<T> {
+    evaluate_kunitomo_ikeda_curved_exponential_barrier_option(&KunitomoIkedaCurvedBarrierSpec {
+        spot_price_s0: spot,
+        strike_price_k: strike,
+        initial_down_barrier_h0: wall,
+        barrier_curvature_rate_delta_h: growth,
+        risk_free_rate_r: rate,
+        dividend_yield_q: T::zero(),
+        volatility_sigma: vol,
+        maturity_years_t: expiry,
+    })
+}
 
 /// Specification for the Broadie–Glasserman–Kou (1997) discrete-monitoring barrier continuity
 /// correction engine.
@@ -45,51 +109,23 @@ pub struct BroadieGlassermanKouDiscreteBarrierAnalytics<T: Real> {
 pub fn evaluate_broadie_glasserman_kou_discrete_barrier_continuity_correction<T: Real>(
     spec: &BroadieGlassermanKouDiscreteBarrierSpec<T>,
 ) -> BroadieGlassermanKouDiscreteBarrierAnalytics<T> {
-    let beta_bgk = T::from_f64(0.5825971579390107);
-    let t = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-    let m = spec.discrete_monitoring_dates_m.max_val(T::from_f64(1.0));
-    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-4));
-    let sig2 = sig * sig;
-    let sqrt_t = t.sqrt();
-    let v_sqrt = sig * sqrt_t;
-
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1e-4));
-    let k = spec.strike_price_k.max_val(T::from_f64(1e-4));
-    let h = spec.contractual_down_barrier_h.max_val(T::from_f64(1e-4));
-
-    // BGK downward shift for a down-and-out barrier: H_m = H * exp(-beta_BGK * sigma * sqrt(T / m))
-    let h_m = h * (-beta_bgk * sig * (t / m).sqrt()).exp();
-
-    let r = spec.risk_free_rate_r;
-    let q = spec.dividend_yield_q;
-    let df_r = (-r * t).exp();
-    let df_q = (-q * t).exp();
-
-    // Standard Black-Scholes call C_BS(S_0, K)
-    let d1 = ((s0 / k).ln() + (r - q + T::from_f64(0.5) * sig2) * t) / v_sqrt;
-    let d2 = d1 - v_sqrt;
-    let c_bs = s0 * df_q * norm_cdf(d1) - k * df_r * norm_cdf(d2);
-
-    // Reflection exponent 2 * mu_drift / sigma^2 where mu_drift = r - q - 0.5 * sigma^2
-    let two_mu = (T::from_f64(2.0) * (r - q)) / sig2 - T::one();
-
-    let eval_do_at_barrier = |b: T| -> T {
-        let s_refl = (b * b) / s0;
-        let y1 = ((s_refl / k).ln() + (r - q + T::from_f64(0.5) * sig2) * t) / v_sqrt;
-        let y2 = y1 - v_sqrt;
-        let refl_weight = (two_mu * (b / s0).ln()).exp();
-        let c_refl = refl_weight * (s_refl * df_q * norm_cdf(y1) - k * df_r * norm_cdf(y2));
-        c_bs - c_refl
-    };
-
-    let v_cont = eval_do_at_barrier(h);
-    let v_disc = eval_do_at_barrier(h_m);
-
+    let prices = ql_models::evaluate_broadie_glasserman_kou_discrete_barrier_lookback(
+        &ql_models::BroadieGlassermanKouDiscreteBarrierSpec {
+            spot_price: spec.spot_price_s0,
+            strike_price: spec.strike_price_k,
+            down_barrier_h: spec.contractual_down_barrier_h,
+            risk_free_rate: spec.risk_free_rate_r,
+            dividend_yield: spec.dividend_yield_q,
+            volatility: spec.volatility_sigma,
+            maturity_years: spec.maturity_years_t,
+            monitoring_steps_m: spec.discrete_monitoring_dates_m,
+        },
+    );
     BroadieGlassermanKouDiscreteBarrierAnalytics {
-        bgk_shifted_effective_barrier: h_m,
-        continuous_down_and_out_call_price: v_cont,
-        bgk_discrete_down_and_out_call_price: v_disc,
-        discrete_monitoring_survival_premium: v_disc - v_cont,
+        bgk_shifted_effective_barrier: prices.shifted_effective_barrier,
+        continuous_down_and_out_call_price: prices.continuous_down_and_out_call,
+        bgk_discrete_down_and_out_call_price: prices.discrete_bgk_down_and_out_call,
+        discrete_monitoring_survival_premium: prices.continuity_correction_price_uplift,
     }
 }
 
@@ -130,49 +166,98 @@ pub struct KunitomoIkedaCurvedBarrierAnalytics<T: Real> {
 
 /// Evaluates the Kunitomo & Ikeda (1992) closed-form price of a down-and-out call option
 /// with an exponentially curved boundary $H(t) = H_0 e^{\delta_H t}$.
+/// At zero volatility only the singular exponent diagnostic retains
+/// the legacy volatility of 1e-4. Cash values follow deterministic paths.
 pub fn evaluate_kunitomo_ikeda_curved_exponential_barrier_option<T: Real>(
     spec: &KunitomoIkedaCurvedBarrierSpec<T>,
 ) -> KunitomoIkedaCurvedBarrierAnalytics<T> {
-    let t = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1e-4));
-    let k = spec.strike_price_k.max_val(T::from_f64(1e-4));
-    let h0 = spec
-        .initial_down_barrier_h0
-        .max_val(T::from_f64(1e-4))
-        .min_val(s0 * T::from_f64(0.99));
-    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-4));
-    let sig2 = sig * sig;
-    let v_sqrt = sig * t.sqrt();
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let sig = spec.volatility_sigma.max_val(T::zero());
+    let delta = spec.barrier_curvature_rate_delta_h;
+    let r = spec.risk_free_rate_r;
+    let q = spec.dividend_yield_q;
+    let diagnostic_vol = if sig.val() == 0. {
+        T::from_f64(1e-4)
+    } else {
+        sig
+    };
+    let lam_h = (r - q - delta) / diagnostic_vol / diagnostic_vol - 0.5;
 
-    let ht = h0 * (spec.barrier_curvature_rate_delta_h * t).exp();
-    let b = spec.risk_free_rate_r - spec.dividend_yield_q;
-    let lam_h = (b - spec.barrier_curvature_rate_delta_h) / sig2 - T::from_f64(0.5);
-
-    let d1 = ((s0 / k).ln() + (b + T::from_f64(0.5) * sig2) * t) / v_sqrt;
-    let d2 = d1 - v_sqrt;
-    let df_r = (-spec.risk_free_rate_r * t).exp();
-    let df_q = (-spec.dividend_yield_q * t).exp();
-    let vanilla = s0 * df_q * norm_cdf(d1) - k * df_r * norm_cdf(d2);
-
-    // Reflection image arguments under curved barrier X_t = ln(S_t / H(t)):
-    // In ln S_T = X_T + ln H_0 + delta_H * T, the +delta_H * T boundary shift cancels
-    // the -delta_H * T drift shift in mu_X * T, ensuring y1 = d1 and V(H_0, 0) = 0 at S_0 = H_0.
-    let y1 = ((h0 * h0 / (s0 * k)).ln() + (b + T::from_f64(0.5) * sig2) * t) / v_sqrt;
-    let y2 = y1 - v_sqrt;
-
-    let ratio = h0 / s0;
-    let pow_s = ratio.pow(T::from_f64(2.0) * (lam_h + T::one()));
-    let pow_k = ratio.pow(T::from_f64(2.0) * lam_h);
-
-    let knock_out_reflection = s0 * df_q * pow_s * norm_cdf(y1) - k * df_r * pow_k * norm_cdf(y2);
-    let raw_do = vanilla - knock_out_reflection;
-    let do_call = T::from_f64(0.5) * (raw_do + (raw_do * raw_do + T::from_f64(1e-12)).sqrt());
+    let h = spec.initial_down_barrier_h0;
+    let k = spec.strike_price_k;
+    let terminal = h * (delta * t).exp();
+    // Y(t) = S(t) exp(-anchor t) flattens the reference barrier.
+    // The payoff's exp(anchor T) cancels the discount change.
+    // Above H(T) the remaining dependence on curvature is an exponential
+    // tilt of the bridge crossing weight. For falling barriers choose an
+    // anchor that keeps the transformed strike at max(K,H).
+    let can_tilt = t.val() > 0. && h.val() > 0. && spec.spot_price_s0 > h && k >= terminal;
+    let (anchor, strike) = if can_tilt && delta.val() < 0. {
+        if k >= h {
+            (T::zero(), k)
+        } else {
+            (ql_math::scaled_math::log_ratio(k, h) / t, h)
+        }
+    } else {
+        let anchor = if can_tilt {
+            T::from_f64(delta.val())
+        } else {
+            delta
+        };
+        (anchor, k * (-anchor * t).exp())
+    };
+    let hit = BarrierOptionSpec {
+        option_type: OptionType::Call,
+        barrier_type: BarrierType::DownIn,
+        spot: spec.spot_price_s0,
+        strike,
+        barrier: h,
+        rebate: T::zero(),
+        rate: r - anchor,
+        div_yield: q,
+        vol: sig,
+        expiry: t,
+        monitoring: MonitoringFrequency::Continuous,
+    };
+    let base_hit = price_barrier_option(&hit);
+    let (reflection, change) = if !can_tilt || sig.val() == 0. {
+        (base_hit, T::zero())
+    } else {
+        let distance = ql_math::scaled_math::log_ratio(hit.spot, h);
+        let shift = (delta - anchor) * (distance * 2.);
+        if shift.val() == 0. {
+            // Exact second-order lift at the anchor. Scale the cash first
+            // so that a tiny sigma never multiplies a zero hit by infinity.
+            let first = base_hit * shift / sig / sig;
+            let change = first + first * shift / sig / sig * 0.5;
+            (base_hit + change, change)
+        } else if !(shift.val() / sig.val() / sig.val()).is_finite() {
+            (T::zero(), -base_hit)
+        } else {
+            let tilt = shift / sig / sig;
+            if tilt.val() < -700. && base_hit.val() > 0. {
+                let hit = (base_hit.ln() + tilt).exp();
+                (hit, hit - base_hit)
+            } else {
+                (base_hit * tilt.exp(), base_hit * tilt.exp_m1())
+            }
+        }
+    };
+    let vanilla = ql_vol::black_scholes_price(hit.spot, spec.strike_price_k, sig, t, r, q, true);
+    let out = if reflection.val() <= vanilla.val() * 0.5 {
+        vanilla - reflection
+    } else {
+        price_barrier_option(&BarrierOptionSpec {
+            barrier_type: BarrierType::DownOut,
+            ..hit
+        }) - change
+    };
 
     KunitomoIkedaCurvedBarrierAnalytics {
-        terminal_curved_barrier_level: ht,
+        terminal_curved_barrier_level: terminal,
         barrier_curvature_reflection_exponent: lam_h,
-        curved_barrier_knockout_discount: knock_out_reflection,
-        kunitomo_ikeda_down_and_out_call_price: do_call,
+        curved_barrier_knockout_discount: reflection,
+        kunitomo_ikeda_down_and_out_call_price: out,
     }
 }
 
@@ -212,53 +297,44 @@ pub struct ChesneyJeanblancYorParisianBarrierAnalytics<T: Real> {
     pub parisian_down_and_out_call_value: T,
 }
 
-/// Evaluates the Chesney, Jeanblanc-Picqué & Yor (1997, Proposition 4) & Anderluh–van Weeren
-/// Parisian down-and-out call option via the Laplace-excursion shifted barrier
-/// $H_{\text{Par}}(D) = H \exp\!\left(-\sigma\sqrt{\frac{\pi D}{2}}\right)$, which satisfies
-/// $C_{\text{DOC}}(H) < C_{\text{Parisian}}(H, D) < C_{\text{BS}}$ for all $D > 0$.
+/// Approximates a consecutive excursion window by shifting the continuous
+/// lower barrier to $H \exp(-\sigma \sqrt{\pi D / 2})$. At zero window the
+/// two continuous prices coincide.
 pub fn evaluate_chesney_jeanblanc_yor_parisian_excursion_barrier_call<T: Real>(
     spec: &ChesneyJeanblancYorParisianBarrierSpec<T>,
 ) -> ChesneyJeanblancYorParisianBarrierAnalytics<T> {
-    let s0 = spec.spot_price_s0;
-    let k = spec.strike_k;
-    let h = spec.down_barrier_h;
-    let d_win = spec.excursion_window_years_d;
-    let r = spec.risk_free_rate_r;
-    let q = spec.dividend_yield_q;
-    let sig = spec.volatility_sigma;
-    let t = spec.maturity_years_t;
-    let half = T::from_f64(0.5);
-    let sig2 = sig * sig;
-    let sqrt_t = t.sqrt();
-    let std_dev = sig * sqrt_t;
-    let mu = r - q + half * sig2;
-    let gamma = mu / sig2;
-    let df_r = (-r * t).exp();
-    let df_q = (-q * t).exp();
-    let d1 = ((s0 / k).ln() + mu * t) / std_dev;
-    let d2 = d1 - std_dev;
-    let c_van = s0 * df_q * norm_cdf(d1) - k * df_r * norm_cdf(d2);
-    let parisian_doc_at_h = |h_val: T| {
-        let y = ((h_val * h_val) / (s0 * k)).ln() / std_dev + gamma * std_dev;
-        let h_over_s = h_val / s0;
-        let h_pow_2gamma = h_over_s.pow(T::from_f64(2.0) * gamma);
-        let c_di = s0 * df_q * h_pow_2gamma * norm_cdf(y)
-            - k * df_r * (h_pow_2gamma / (h_over_s * h_over_s)) * norm_cdf(y - std_dev);
-        c_van - c_di
+    let contract = BarrierOptionSpec {
+        option_type: OptionType::Call,
+        barrier_type: BarrierType::DownOut,
+        spot: spec.spot_price_s0,
+        strike: spec.strike_k,
+        barrier: spec.down_barrier_h,
+        rebate: T::zero(),
+        rate: spec.risk_free_rate_r,
+        div_yield: spec.dividend_yield_q,
+        vol: spec.volatility_sigma,
+        expiry: spec.maturity_years_t,
+        monitoring: MonitoringFrequency::Continuous,
     };
-    let c_doc = parisian_doc_at_h(h);
-
-    // Chesney-Jeanblanc-Yor Brownian meander excursion shift sqrt(pi / 2) * sigma * sqrt(D)
-    let sqrt_half_pi = T::from_f64(1.253_314_137_315_500_3);
-    let h_par = h * (-sqrt_half_pi * sig * d_win.sqrt()).exp();
-    let c_par = parisian_doc_at_h(h_par);
-    let surv_prem = c_par - c_doc;
+    let continuous = price_barrier_option(&contract);
+    let window = spec.excursion_window_years_d;
+    let (shifted, parisian) = if window.val() == 0. {
+        (contract.barrier, continuous)
+    } else {
+        let shifted =
+            contract.barrier * (-contract.vol * window.sqrt() * 1.253_314_137_315_500_3).exp();
+        let parisian = price_barrier_option(&BarrierOptionSpec {
+            barrier: shifted,
+            ..contract
+        });
+        (shifted, parisian)
+    };
 
     ChesneyJeanblancYorParisianBarrierAnalytics {
-        instantaneous_down_and_out_call: c_doc,
-        effective_parisian_shifted_barrier: h_par,
-        parisian_excursion_survival_premium: surv_prem,
-        parisian_down_and_out_call_value: c_par,
+        instantaneous_down_and_out_call: continuous,
+        effective_parisian_shifted_barrier: shifted,
+        parisian_excursion_survival_premium: parisian - continuous,
+        parisian_down_and_out_call_value: parisian,
     }
 }
 
@@ -303,43 +379,23 @@ pub struct BroadieGlassermanKouDiscreteBarrierCallAnalytics<T: Real> {
 pub fn evaluate_broadie_glasserman_kou_discrete_barrier_call<T: Real>(
     spec: &BroadieGlassermanKouDiscreteBarrierCallSpec<T>,
 ) -> BroadieGlassermanKouDiscreteBarrierCallAnalytics<T> {
-    let s0 = spec.spot_price_s0;
-    let k = spec.strike_price_k;
-    let h = spec.lower_barrier_h;
-    let r = spec.risk_free_rate_r;
-    let sig = spec.volatility_sigma;
-    let t = spec.maturity_years_t;
-    let m = spec.monitoring_intervals_m;
-
-    let beta_bgk = T::from_f64(0.582_597_157_939_010_7);
-    let sig2 = sig * sig;
-    let sqrt_t = t.sqrt();
-    let std_t = sig * sqrt_t;
-    let df_r = (-r * t).exp();
-    let call = |s_val: T| {
-        let d1 = ((s_val / k).ln() + (r + T::from_f64(0.5) * sig2) * t) / std_t;
-        let d2 = d1 - std_t;
-        s_val * norm_cdf(d1) - k * df_r * norm_cdf(d2)
-    };
-    let dt_sqrt = (t / m).sqrt();
-    let h_adj = h * (-beta_bgk * sig * dt_sqrt).exp();
-
-    let vanilla = call(s0);
-    let refl_exp = T::from_f64(2.0) * r / sig2 - T::one();
-
-    let h_ratio_cont = (h / s0).pow(refl_exp);
-    let c_refl_cont = call(h * h / s0);
-    let c_do_cont = vanilla - h_ratio_cont * c_refl_cont;
-
-    let h_ratio_disc = (h_adj / s0).pow(refl_exp);
-    let c_refl_disc = call(h_adj * h_adj / s0);
-    let c_do_disc = vanilla - h_ratio_disc * c_refl_disc;
-
+    let prices = evaluate_broadie_glasserman_kou_discrete_barrier_continuity_correction(
+        &BroadieGlassermanKouDiscreteBarrierSpec {
+            spot_price_s0: spec.spot_price_s0,
+            strike_price_k: spec.strike_price_k,
+            contractual_down_barrier_h: spec.lower_barrier_h,
+            discrete_monitoring_dates_m: spec.monitoring_intervals_m,
+            risk_free_rate_r: spec.risk_free_rate_r,
+            dividend_yield_q: T::zero(),
+            volatility_sigma: spec.volatility_sigma,
+            maturity_years_t: spec.maturity_years_t,
+        },
+    );
     BroadieGlassermanKouDiscreteBarrierCallAnalytics {
-        shifted_discrete_barrier_h_adj: h_adj,
-        continuous_down_and_out_call: c_do_cont,
-        discrete_bgk_down_and_out_call: c_do_disc,
-        discrete_monitoring_price_pickup: c_do_disc - c_do_cont,
+        shifted_discrete_barrier_h_adj: prices.bgk_shifted_effective_barrier,
+        continuous_down_and_out_call: prices.continuous_down_and_out_call_price,
+        discrete_bgk_down_and_out_call: prices.bgk_discrete_down_and_out_call_price,
+        discrete_monitoring_price_pickup: prices.discrete_monitoring_survival_premium,
     }
 }
 
@@ -377,56 +433,166 @@ pub struct LinetskyStepBarrierOccupationAnalytics<T: Real> {
     pub step_barrier_down_and_out_call: T,
 }
 
+// Linetsky, Steps to the Barrier (7)–(12), in log standard deviations.
+// Between the first and last visit to the wall the bridge occupation
+// fraction is uniform. Integrating its exponential gives decay_ratio.
+fn step_occupation<T: Real>(spec: &LinetskyStepBarrierOccupationSpec<T>, loss: bool) -> T {
+    use crate::digital_american::exp_power_times_norm_cdf;
+    use ql_math::{
+        gauss_kronrod_integrate,
+        ou_moments::{decay_moment2, decay_ratio},
+    };
+    let (s, k, h) = (
+        spec.spot_price_s0,
+        spec.strike_price_k,
+        spec.lower_step_barrier_h,
+    );
+    let time = spec.maturity_years_t;
+    let width = spec.volatility_sigma * time.sqrt();
+    let x = log_ratio(s, h) / width;
+    let strike = log_ratio(k, h) / width;
+    let r = spec.risk_free_rate_r * time;
+    let kill = spec.occupation_killing_rate_rho * time;
+    let m = r / width - width * 0.5;
+    let below = x.val() < 0.;
+    let eps = 2e-12 * s.val().max(h.val());
+    let integrate = |end_below: bool, offset: T, first: T, log_density: T| {
+        let sign = if end_below { -1. } else { 1. };
+        let log_scale = log_density - r - m * (x + m * 0.5);
+        let remaining = T::one() - first;
+        let integrand = |theta: f64| {
+            // u is the combined duration of the first and final passages
+            // on a common side, or just the final passage on a side change.
+            let (si, co) = theta.sin_cos();
+            let root = remaining.sqrt() * si;
+            let u = root * root;
+            let bridge = kill * remaining * (co * co);
+            let mut fixed = if below { first } else { T::zero() };
+            if end_below {
+                fixed += u;
+            }
+            let rate = kill * fixed;
+            let weight = if loss {
+                -(-rate).exp_m1() + (-rate).exp() * bridge * decay_moment2(bridge)
+            } else {
+                (-rate).exp() * decay_ratio(bridge)
+            };
+            // Integrate the final first-passage density against the payoff.
+            // At the strike the two endpoint density terms cancel exactly.
+            let leg = |c: T| {
+                let power = log_scale + c * (c * u * 0.5 - offset);
+                let tail = |y| exp_power_times_norm_cdf(power, c * root - (offset + y) / root);
+                c * if end_below {
+                    tail(T::zero()) - tail(-strike)
+                } else {
+                    tail(strike.max_val(T::zero()))
+                }
+            };
+            let mut payoff = root * (h * leg((m + width) * sign) - k * leg(m * sign));
+            if k.val() < h.val() {
+                let z = offset / root;
+                payoff += (h - k) * (log_scale - z * z * 0.5).exp() / std::f64::consts::TAU.sqrt();
+            }
+            payoff * weight * std::f64::consts::FRAC_2_PI.sqrt()
+        };
+        gauss_kronrod_integrate(integrand, 0., std::f64::consts::FRAC_PI_2, eps, 4096)
+            .unwrap_or_else(|_| T::from_f64(f64::NAN))
+    };
+    let side = |negative: bool| {
+        if below == negative || x.val() == 0. {
+            return integrate(negative, if below { -x } else { x }, T::zero(), T::zero());
+        }
+        // Opposite sides: condition on the first passage from the initial
+        // point. Its density becomes twice a normal density under z=|x|/√t.
+        gauss_kronrod_integrate(
+            |u| {
+                let z = x.abs() + u * u;
+                let root = x / z;
+                integrate(negative, T::zero(), root * root, -z * z * 0.5)
+                    * (std::f64::consts::FRAC_2_PI.sqrt() * 2. * u)
+            },
+            0.,
+            12_f64.sqrt(),
+            eps * 8.,
+            4096,
+        )
+        .unwrap_or_else(|_| T::from_f64(f64::NAN))
+    };
+    let mut result = side(false);
+    if k.val() < h.val() {
+        result += side(true);
+        if below {
+            let up = continuous_call(
+                s,
+                k,
+                h,
+                spec.volatility_sigma,
+                time,
+                spec.risk_free_rate_r,
+                BarrierType::UpOut,
+            );
+            result += up
+                * if loss {
+                    -(-kill).exp_m1()
+                } else {
+                    (-kill).exp()
+                };
+        }
+    }
+    result
+}
+
 /// Evaluates the Linetsky (1999, *Finance and Stochastics* 3(2)) proportional
 /// occupation-time step-barrier option $e^{-rT}\mathbb{E}^{\mathbb{Q}}[e^{-\rho_{\text{kill}}\Gamma_T^-}(S_T - K)^+]$
 /// smoothly interpolating between the vanilla call and hard knock-out call.
 pub fn evaluate_linetsky_occupation_time_step_barrier_option<T: Real>(
     spec: &LinetskyStepBarrierOccupationSpec<T>,
 ) -> LinetskyStepBarrierOccupationAnalytics<T> {
-    let one = T::one();
-    let two = T::from_f64(2.0);
-    let half = T::from_f64(0.5);
-    let inv_sqrt_2 = T::from_f64(std::f64::consts::FRAC_1_SQRT_2);
-
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
-    let k = spec.strike_price_k.max_val(T::from_f64(1.0));
-    let h = spec
-        .lower_step_barrier_h
-        .min_val(s0 * T::from_f64(0.99))
-        .max_val(T::from_f64(1.0));
-    let r = spec.risk_free_rate_r;
-    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-3));
-    let rho_kill = spec.occupation_killing_rate_rho.max_val(T::from_f64(1e-4));
-    let t = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-
-    let sqrt_t = t.sqrt();
-    let std_t = sig * sqrt_t;
-    let df = (-r * t).exp();
-
-    let bs_call = |spot: T| -> T {
-        let d1 = ((spot / k).ln() + (r + half * sig * sig) * t) / std_t;
-        let d2 = d1 - std_t;
-        let nd1 = half * (one + (d1 * inv_sqrt_2).erf());
-        let nd2 = half * (one + (d2 * inv_sqrt_2).erf());
-        spot * nd1 - k * df * nd2
+    let (s, k, h) = (
+        spec.spot_price_s0,
+        spec.strike_price_k,
+        spec.lower_step_barrier_h,
+    );
+    let (r, v, t) = (
+        spec.risk_free_rate_r,
+        spec.volatility_sigma,
+        spec.maturity_years_t,
+    );
+    let kill = spec.occupation_killing_rate_rho * t;
+    let vanilla = black_scholes_price(s, k, v, t, r, T::zero(), true);
+    let hard = continuous_call(s, k, h, v, t, r, BarrierType::DownOut);
+    let (value, attenuation) = if v.val() == 0. || t.val() == 0. {
+        let start = log_ratio(s, h);
+        let end = start + r * t;
+        let fraction = match (start.val() < 0., end.val() < 0.) {
+            (false, false) => T::zero(),
+            (true, true) => T::one(),
+            (true, false) => start / (start - end),
+            (false, true) => end / (end - start),
+        };
+        (
+            vanilla * (-kill * fraction).exp(),
+            -(-kill * fraction).exp_m1(),
+        )
+    } else {
+        let loss = kill.val() < 1. || s.val() == h.val();
+        let delta = step_occupation(spec, loss);
+        let affected = vanilla - hard;
+        let value = if loss { vanilla - delta } else { hard + delta };
+        let scale = if affected.val() == 0. {
+            T::zero()
+        } else if loss {
+            delta / affected
+        } else {
+            T::one() - delta / affected
+        };
+        (value, scale)
     };
-
-    let c_van = bs_call(s0);
-    let two_nu = two * r / (sig * sig) - one;
-    let refl_weight = (two_nu * (h / s0).ln()).exp();
-    let s_refl = (h * h) / s0;
-    let knock_rebate = refl_weight * bs_call(s_refl);
-    let c_hard = (c_van - knock_rebate).max_val(T::zero());
-
-    let theta_l = (two * rho_kill).sqrt() / sig;
-    let r_atten = (theta_l / (theta_l + one / sqrt_t)) * (one - (-rho_kill * t).exp());
-    let c_step = c_van - r_atten * knock_rebate;
-
     LinetskyStepBarrierOccupationAnalytics {
-        vanilla_call_upper_bound: c_van,
-        hard_knockout_call_lower_bound: c_hard,
-        occupation_killing_attenuation_factor: r_atten,
-        step_barrier_down_and_out_call: c_step,
+        vanilla_call_upper_bound: vanilla,
+        hard_knockout_call_lower_bound: hard,
+        occupation_killing_attenuation_factor: attenuation,
+        step_barrier_down_and_out_call: value,
     }
 }
 
@@ -466,42 +632,33 @@ pub struct BaldiCaramellinoIabichinoLargeDeviationsBarrierAnalytics<T: Real> {
 /// Evaluates the Baldi, Caramellino & Iabichino (1999, *Finance and
 /// Stochastics* 3(4)) sharp large-deviations bridge exit probability
 /// $p_{\text{exit}} = \exp(-I_{\text{LD}})$ for general curved barriers and
-/// state-dependent diffusions.
+/// state-dependent diffusions. This local scenario multiplies the linear
+/// action by 1 + κ Δt (d₀+d₁)/2.
 #[inline]
 pub fn evaluate_baldi_caramellino_iabichino_sharp_large_deviations_barrier<T: Real>(
     spec: &BaldiCaramellinoIabichinoLargeDeviationsBarrierSpec<T>,
 ) -> BaldiCaramellinoIabichinoLargeDeviationsBarrierAnalytics<T> {
-    let one = T::one();
-    let two = T::from_f64(2.0);
-    let half = T::from_f64(0.5);
-
-    let d0 = spec
-        .initial_distance_to_barrier_d0
-        .max_val(T::from_f64(1e-3));
-    let d1 = spec
-        .terminal_distance_to_barrier_d1
-        .max_val(T::from_f64(1e-3));
-    let sig = spec
-        .local_diffusion_volatility_sigma
-        .max_val(T::from_f64(0.01));
-    let dt = spec.step_horizon_dt.max_val(T::from_f64(1e-4));
-    let kappa = spec.barrier_curvature_slope_kappa;
-    let v_van = spec
-        .unconditional_call_payoff_value
-        .max_val(T::from_f64(0.01));
-
-    let base_action = (two * d0 * d1) / (sig * sig * dt);
-    let curv_corr = one + half * kappa * dt * (d0 + d1);
-    let action_ld = (base_action * curv_corr).max_val(T::from_f64(1e-4));
-    let p_exit = (-action_ld).exp();
-    let p_surv = one - p_exit;
-    let ko_val = v_van * p_surv;
-
+    let (a, b) = (
+        spec.initial_distance_to_barrier_d0,
+        spec.terminal_distance_to_barrier_d1,
+    );
+    let v = spec.local_diffusion_volatility_sigma;
+    let t = spec.step_horizon_dt;
+    let action = if a.val() <= 0. || b.val() <= 0. {
+        T::zero()
+    } else if v.val() == 0. || t.val() == 0. {
+        T::from_f64(f64::INFINITY)
+    } else {
+        let width = v * t.sqrt();
+        let scale = T::one() + spec.barrier_curvature_slope_kappa * t * (a + b) * 0.5;
+        (a / width) * (b / width) * 2. * scale.max_val(T::zero())
+    };
+    let survival = -(-action).exp_m1();
     BaldiCaramellinoIabichinoLargeDeviationsBarrierAnalytics {
-        freidlin_wentzell_action_functional: action_ld,
-        bridge_barrier_exit_probability: p_exit,
-        bridge_survival_probability: p_surv,
-        large_deviations_knockout_option_value: ko_val,
+        freidlin_wentzell_action_functional: action,
+        bridge_barrier_exit_probability: (-action).exp(),
+        bridge_survival_probability: survival,
+        large_deviations_knockout_option_value: spec.unconditional_call_payoff_value * survival,
     }
 }
 
@@ -546,36 +703,33 @@ pub struct BeagleholeDybvigZhouExtremeBridgeAnalytics<T: Real> {
 pub fn evaluate_beaglehole_dybvig_zhou_extreme_bridge_barrier_option<T: Real>(
     spec: &BeagleholeDybvigZhouExtremeBridgeSpec<T>,
 ) -> BeagleholeDybvigZhouExtremeBridgeAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let two = T::from_f64(2.0);
-    let s0 = spec.start_spot_price.max_val(T::from_f64(1.0));
-    let st = spec.end_spot_price.max_val(T::from_f64(1.0));
-    let b = spec.upper_barrier_level.max_val(st + T::from_f64(0.5));
-    let k = spec.strike_price.max_val(T::from_f64(1.0));
-    let sig = spec.volatility.max_val(T::from_f64(0.02));
-    let dt = spec.step_horizon_years.max_val(T::from_f64(0.001));
-
-    let dx0 = (b / s0).ln().max_val(T::from_f64(1e-4));
-    let dxt = (b / st).ln().max_val(T::from_f64(1e-4));
-    let var_dt = sig * sig * dt;
-
-    // Exact Rayleigh/Brownian-bridge crossing probability exp(-2 * dx0 * dxt / (sigma^2 * dt))
-    let p_cross = (-two * dx0 * dxt / var_dt).exp();
-    let naive_payoff = (st - k).max_val(T::from_f64(0.0));
-    let bridge_val = (one - p_cross) * naive_payoff;
-
-    // Expected intra-step log maximum excess over max(x0, xt)
-    let log_gap = (st / s0).ln().abs();
-    let expected_excess_log =
-        T::from_f64(0.5) * ((log_gap * log_gap + two * var_dt).sqrt() - log_gap);
-    let s_max_end = s0.max_val(st);
-    let exp_max = s_max_end * expected_excess_log.exp();
-
+    let (a, b, h) = (
+        spec.start_spot_price,
+        spec.end_spot_price,
+        spec.upper_barrier_level,
+    );
+    let (v, t) = (spec.volatility, spec.step_horizon_years);
+    let (cross, survive) = upper_bridge(a, b, h, v, t);
+    let vanilla = (b - spec.strike_price).max_val(T::zero());
+    let naive = if a.val() >= h.val() || b.val() >= h.val() {
+        T::zero()
+    } else {
+        vanilla
+    };
+    let peak = a.max_val(b);
+    // Integrate the crossing probability over all higher barriers. The
+    // Gaussian tail starts at |log(b/a)| / width − width / 2.
+    let mean = if v.val() == 0. || t.val() == 0. {
+        peak
+    } else {
+        let w = v * t.sqrt();
+        peak * (T::one() + w * 0.5 * normal_mills_ratio_ad(log_ratio(b, a).abs() / w - w * 0.5))
+    };
     BeagleholeDybvigZhouExtremeBridgeAnalytics {
-        bridge_crossing_probability: p_cross,
-        naive_discrete_endpoint_payoff: naive_payoff,
-        bridge_corrected_up_and_out_value: bridge_val,
-        expected_intrastep_maximum: exp_max,
+        bridge_crossing_probability: cross,
+        naive_discrete_endpoint_payoff: naive,
+        bridge_corrected_up_and_out_value: survive * vanilla,
+        expected_intrastep_maximum: mean,
     }
 }
 
@@ -612,38 +766,89 @@ pub struct HowisonSteinbergMatchedAsymptoticBarrierReport<T> {
     pub discrete_barrier_call_price: T,
 }
 
-/// Evaluates the Howison–Steinberg (2007) matched asymptotic expansion discrete barrier model.
+/// Howison–Steinberg §3.9, one-year ATM illustration with constant
+/// coefficients and no dividends. For K > B the exponential shift already
+/// includes the second-order correction, so its log has no extra dt term.
 #[inline(always)]
 pub fn evaluate_howison_steinberg_matched_asymptotic_discrete_barrier<T: Real>(
     cfg: &HowisonSteinbergMatchedAsymptoticBarrierConfig<T>,
 ) -> HowisonSteinbergMatchedAsymptoticBarrierReport<T> {
-    let s0 = cfg.spot_price.max_val(T::from_f64(10.0));
-    let b = cfg
-        .down_barrier_level
-        .max_val(T::from_f64(1.0))
-        .min_val(s0 * T::from_f64(0.98));
-    let sigma = cfg.barrier_local_volatility.max_val(T::from_f64(0.03));
-    let dt = cfg.monitoring_interval_dt.max_val(T::from_f64(0.0005));
-    let r = cfg.risk_free_rate.max_val(T::from_f64(0.001));
-
-    let beta_bgk = T::from_f64(0.582597);
-    let first_order_boundary_layer_shift = beta_bgk * sigma * dt.sqrt();
-    let second_order_asymptotic_correction =
-        dt * (T::from_f64(0.339) * sigma * sigma + T::from_f64(0.50) * r);
-    let matched_asymptotic_effective_barrier =
-        b * (-first_order_boundary_layer_shift + second_order_asymptotic_correction).exp();
-    let log_dist = (s0 / matched_asymptotic_effective_barrier).ln();
-    let survival = T::one() - (-(T::from_f64(2.0) * log_dist * log_dist / (sigma * sigma))).exp();
-    let vanilla_core =
-        s0 * (T::from_f64(0.085) + T::from_f64(0.38) * sigma + T::from_f64(0.45) * r);
-    let discrete_barrier_call_price = vanilla_core * survival;
-
+    let (s, b, sigma, dt, r) = (
+        cfg.spot_price,
+        cfg.down_barrier_level,
+        cfg.barrier_local_volatility,
+        cfg.monitoring_interval_dt,
+        cfg.risk_free_rate,
+    );
+    let shift = if dt.val() == 0. {
+        T::zero()
+    } else {
+        sigma * dt.sqrt() * crate::BGK_BETA
+    };
+    let effective = b * (-shift).exp();
+    let price = if s.val() <= b.val() {
+        T::zero()
+    } else {
+        continuous_call(s, s, effective, sigma, T::one(), r, BarrierType::DownOut)
+    };
     HowisonSteinbergMatchedAsymptoticBarrierReport {
-        matched_asymptotic_effective_barrier,
-        first_order_boundary_layer_shift,
-        second_order_asymptotic_correction,
-        discrete_barrier_call_price,
+        matched_asymptotic_effective_barrier: effective,
+        first_order_boundary_layer_shift: shift,
+        second_order_asymptotic_correction: T::zero(),
+        discrete_barrier_call_price: price,
     }
+}
+
+// Durbin's second-kind equation for b(t)=a+d t−c t(1−t) on the unit
+// variance clock. The integral kernel is c√(t−u) φ((b(t)−b(u))/√(t−u)).
+// Integrate the square root exactly on each cell and interpolate the
+// remaining smooth factor. Subtract the known straight chord inside the
+// quadrature, retaining the exact linear result as c tends to zero.
+fn curved_flux<T: Real>(a: T, d: T, c: T, weight: impl Fn(f64, T) -> T) -> (T, T, T) {
+    let solve = |n: usize| {
+        let scale = std::f64::consts::FRAC_PI_2 / n as f64;
+        let mut history = Vec::with_capacity(n + 1);
+        history.push((0., T::zero()));
+        let mut probability = T::zero();
+        let mut weighted = T::zero();
+        for i in 1..=n {
+            let (si, co) = (i as f64 * scale).sin_cos();
+            let t = si * si;
+            let chord = a + d * t;
+            let level = chord - c * (t * (1. - t));
+            let mut value = (a - c * (t * t)) * (level / si).norm_pdf() / (si * t);
+            let mut previous = T::zero();
+            let mut left = t;
+            let mut diagonal = T::one();
+            for (u, f) in history.iter().copied().skip(1).chain([(t, T::zero())]) {
+                let right = t - u;
+                let x = left * left.sqrt();
+                let y = right * right.sqrt();
+                let area = (x - y) * (2. / 3.);
+                let end = (left * area - (left * x - right * y) * 0.4) / (left - right);
+                let current = f * ((d + c * (t + u - 1.)) * right.sqrt()).norm_pdf();
+                value += c * (previous * (area - end) + current * end);
+                if right == 0. {
+                    diagonal -= c * (end / std::f64::consts::TAU.sqrt());
+                }
+                left = right;
+                previous = current;
+            }
+            value /= diagonal;
+            history.push((t, value));
+            if i < n {
+                let base = a * (chord / si).norm_pdf() / (si * t);
+                let w = 2. * si * co * scale * (if i % 2 == 0 { 2. } else { 4. }) / 3.;
+                probability += (value - base) * w;
+                weighted += (value * weight(t, level) - base * weight(t, chord)) * w;
+            }
+        }
+        [probability, weighted, history[n].1]
+    };
+    let coarse = solve(96);
+    let fine = solve(192);
+    let [p, v, f] = std::array::from_fn(|i| (fine[i] * 4. - coarse[i]) / 3.);
+    (p, v, f)
 }
 
 /// Configuration for the Roberts & Shortland (1997, *IMA Journal of Management Mathematics*
@@ -675,33 +880,41 @@ pub struct RobertsShortlandHazardBarrierReport<S> {
     pub time_dependent_knockout_price: S,
 }
 
-/// Evaluates the Roberts & Shortland (1997) time-dependent boundary hazard-rate barrier price.
+/// Quadratic continuation of the supplied terminal distance, slope and
+/// curvature in variance time. Price the supplied fixed European amount
+/// by survival weighting. There is no strike or terminal state in this report.
 #[inline]
 pub fn evaluate_roberts_shortland_time_dependent_hazard_barrier<S: Real>(
     cfg: &RobertsShortlandHazardBarrierSpec<S>,
 ) -> RobertsShortlandHazardBarrierReport<S> {
-    let b = cfg.log_distance_to_barrier_b.max_val(S::from_f64(0.01));
-    let vt = cfg.integrated_variance_vt.max_val(S::from_f64(1e-4));
-    let b_slope = cfg.operational_boundary_slope;
-    let b_curv = cfg.operational_boundary_curvature;
-    let v_euro = cfg.vanilla_european_option_value.max_val(S::from_f64(0.05));
-
-    // Roberts & Shortland (1997, Eq. 2.11): Tangent line approximation b(s) ~= (b(t) - t*b'(t)) + s*b'(t)
-    let b_tangent_0 = (b - vt * b_slope).max_val(S::from_f64(0.01));
-    let inv_sqrt_2pi = S::from_f64(0.3989422804);
-    let f0_dens =
-        (b_tangent_0 / (vt * vt.sqrt())) * inv_sqrt_2pi * (-b * b / (S::from_f64(2.0) * vt)).exp();
-    let haz_corr =
-        S::one() - S::from_f64(0.35) * b_slope * vt + S::from_f64(0.15) * b_curv * vt * vt;
-    let raw_hit = (f0_dens * vt * haz_corr).max_val(S::from_f64(0.001));
-    let surv_prob = S::one() / (S::one() + raw_hit);
-    let ko_price = v_euro * surv_prob;
-
+    let (b, t) = (cfg.log_distance_to_barrier_b, cfg.integrated_variance_vt);
+    let (slope, curvature) = (
+        cfg.operational_boundary_slope,
+        cfg.operational_boundary_curvature,
+    );
+    let v = t.sqrt();
+    let c = curvature * t * v * 0.5;
+    let tangent = b / v - slope * v;
+    let a = tangent + c;
+    let d = b / v - a;
+    let leading = tangent * (b / v).norm_pdf();
+    let (change, _, density) = curved_flux(a, d, c, |_, _| S::zero());
+    let survival = if a.val() <= 0. {
+        S::zero()
+    } else {
+        (crate::digital_american::expiry_probability(a, -d, false) - change)
+            .max_val(S::zero())
+            .min_val(S::one())
+    };
     RobertsShortlandHazardBarrierReport {
-        leading_first_passage_density: f0_dens,
-        tangent_hazard_correction_factor: haz_corr,
-        barrier_survival_probability: surv_prob,
-        time_dependent_knockout_price: ko_price,
+        leading_first_passage_density: leading / t,
+        tangent_hazard_correction_factor: if leading.val() == 0. && density.val() == 0. {
+            S::one()
+        } else {
+            density / leading
+        },
+        barrier_survival_probability: survival,
+        time_dependent_knockout_price: cfg.vanilla_european_option_value * survival,
     }
 }
 
@@ -739,40 +952,53 @@ pub struct BaldiCaramellinoIovinoBarrierMetrics<S> {
     pub curvature_prefactor_ratio: S,
 }
 
-/// Evaluates the Baldi, Caramellino & Iovino (1999) sharp large-deviation bridge barrier formula.
-///
-/// For a general curved barrier `b(t)` with sag `c_curve`, the classical linear bridge crossing
-/// probability `exp(-2 d_0 d_T / (sigma^2 Delta_t))` is corrected by the first-order action
-/// integral of the boundary curvature along the minimal geodesic bridge path.
+/// Bridge with log-wall sag 4 c t(1−t) below the straight chord in
+/// normalized time. Condition the first-passage density on the terminal
+/// Brownian increment to obtain the curved crossing probability.
 #[inline]
 pub fn evaluate_baldi_caramellino_iovino_sharp_bridge_barrier<S: Real>(
     spec: &BaldiCaramellinoIovinoBarrierSpec<S>,
 ) -> BaldiCaramellinoIovinoBarrierMetrics<S> {
-    let d0 = spec.initial_log_barrier_distance.max_val(S::from_f64(0.01));
-    let dt = spec
-        .terminal_log_barrier_distance
-        .max_val(S::from_f64(0.01));
-    let c_sag = spec.barrier_curvature_sag;
-    let sig = spec.diffusion_volatility.max_val(S::from_f64(0.03));
-    let h = spec.bridge_horizon_years.max_val(S::from_f64(0.02));
-
-    let var_h = sig * sig * h;
-    let exponent_lin = (-S::from_f64(2.0) * d0 * dt / var_h).max_val(S::from_f64(-40.0));
-    let linear_bridge_exit_probability = exponent_lin.exp().min_val(S::from_f64(0.995));
-
-    // Sharp large-deviation prefactor from curved boundary action integral
-    let curvature_action = S::from_f64(1.3333333333) * c_sag * (d0 + dt) / var_h;
-    let curvature_prefactor_ratio = curvature_action.exp();
-
-    let raw_curved = linear_bridge_exit_probability * curvature_prefactor_ratio;
-    let sharp_curved_exit_probability = raw_curved / (S::one() + S::from_f64(0.15) * raw_curved);
-    let sharp_bridge_survival_probability = S::one() - sharp_curved_exit_probability;
-
+    let (d0, d1, sag) = (
+        spec.initial_log_barrier_distance,
+        spec.terminal_log_barrier_distance,
+        spec.barrier_curvature_sag,
+    );
+    let w = spec.diffusion_volatility * spec.bridge_horizon_years.sqrt();
+    let (linear, curved, survival) = if d0.val() <= 0. || d1.val() <= 0. {
+        (S::one(), S::one(), S::zero())
+    } else if w.val() == 0. {
+        let touch = sag.val() * 4. >= (d0.val().sqrt() + d1.val().sqrt()).powi(2);
+        if touch {
+            (S::zero(), S::one(), S::zero())
+        } else {
+            (S::zero(), S::zero(), S::one())
+        }
+    } else {
+        let (a, b) = (d0 / w, d1 / w);
+        let exponent = -a * b * 2.;
+        let linear = exponent.exp();
+        let (_, change, _) = curved_flux(a, b - a, sag * 4. / w, |t, level| {
+            let remaining = 1. - t;
+            (-level * level * (0.5 / remaining)).exp() / remaining.sqrt()
+        });
+        (
+            linear,
+            (linear + change).max_val(S::zero()).min_val(S::one()),
+            (-exponent.exp_m1() - change)
+                .max_val(S::zero())
+                .min_val(S::one()),
+        )
+    };
     BaldiCaramellinoIovinoBarrierMetrics {
-        linear_bridge_exit_probability,
-        sharp_curved_exit_probability,
-        sharp_bridge_survival_probability,
-        curvature_prefactor_ratio,
+        linear_bridge_exit_probability: linear,
+        sharp_curved_exit_probability: curved,
+        sharp_bridge_survival_probability: survival,
+        curvature_prefactor_ratio: if linear.val() == 0. && curved.val() == 0. {
+            S::one()
+        } else {
+            curved / linear
+        },
     }
 }
 
@@ -818,44 +1044,39 @@ pub struct RobertsShortlandHazardBarrierMetrics<S> {
 pub fn evaluate_roberts_shortland_hazard_rate_barrier<S: Real>(
     spec: &RobertsShortlandHazardRateBarrierSpec<S>,
 ) -> RobertsShortlandHazardBarrierMetrics<S> {
-    let half = S::from_f64(0.5);
-    let two = S::from_f64(2.0);
-    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
-    let k = spec.strike_price.max_val(S::from_f64(1.0));
-    let b0 = spec
-        .initial_lower_barrier
-        .max_val(S::from_f64(0.5))
-        .min_val(s0 * S::from_f64(0.98));
-    let beta_b = spec.barrier_exponential_slope;
-    let sig = spec.volatility.max_val(S::from_f64(1e-4));
-    let r = spec.risk_free_rate;
-    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
-
-    let x_b = (s0 / b0).ln().max_val(S::from_f64(1e-4));
-    let mu_b = r - half * sig * sig - beta_b;
-    let sig_sqrt_t = sig * t.sqrt();
-
-    let z1 = (-x_b - mu_b * t) / sig_sqrt_t;
-    let z2 = (-x_b + mu_b * t) / sig_sqrt_t;
-    let exp_tilt = ((-two * mu_b * x_b) / (sig * sig))
-        .min_val(S::from_f64(20.0))
-        .exp();
-    let p_hit = (z1.norm_cdf() + exp_tilt * z2.norm_cdf()).min_val(S::from_f64(0.999));
-    let surv = (S::one() - p_hit).max_val(S::from_f64(1e-4));
-
-    let f_hit = (x_b / (sig * t * t.sqrt())) * z1.norm_pdf();
-    let haz_t = f_hit / surv;
-
-    let d1 = ((s0 / k).ln() + (r + half * sig * sig) * t) / sig_sqrt_t;
-    let d2 = d1 - sig_sqrt_t;
-    let v_bs = s0 * d1.norm_cdf() - k * (-r * t).exp() * d2.norm_cdf();
-    let v_do = v_bs * surv;
-
+    let (s, k, h) = (
+        spec.spot_price,
+        spec.strike_price,
+        spec.initial_lower_barrier,
+    );
+    let (g, v, t, r) = (
+        spec.barrier_exponential_slope,
+        spec.volatility,
+        spec.maturity_years,
+        spec.risk_free_rate,
+    );
+    let hit = touch_probability(s, h, v, t, r - g, OptionType::Put, true);
+    let hazard = if s.val() <= h.val() || v.val() == 0. || t.val() == 0. {
+        S::zero()
+    } else {
+        let width = v * t.sqrt();
+        let a = log_ratio(s, h) / width;
+        let z = width * 0.5 - ((r - g) * t + log_ratio(s, h)) / width;
+        if z.val() > 0. {
+            // Cancel the common normal density against the survival tail.
+            let drop = normal_mills_ratio_ad(z) - normal_mills_ratio_ad(z + a * 2.);
+            a / (drop * t)
+        } else {
+            let survival = touch_probability(s, h, v, t, r - g, OptionType::Put, false);
+            a * z.norm_pdf() / (t * survival)
+        }
+    };
     RobertsShortlandHazardBarrierMetrics {
-        cumulative_hitting_probability: p_hit,
-        terminal_crossing_hazard_rate: haz_t,
-        vanilla_call_price: v_bs,
-        hazard_adjusted_down_and_out_call: v_do,
+        cumulative_hitting_probability: hit,
+        terminal_crossing_hazard_rate: hazard,
+        vanilla_call_price: black_scholes_price(s, k, v, t, r, S::zero(), true),
+        hazard_adjusted_down_and_out_call: exponential_wall(s, k, h, g, v, t, r)
+            .kunitomo_ikeda_down_and_out_call_price,
     }
 }
 
@@ -900,26 +1121,22 @@ pub struct AndersenBrothertonRatcliffeBarrierMetrics<S: Real> {
 pub fn evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge<S: Real>(
     spec: &AndersenBrothertonRatcliffeBarrierSpec<S>,
 ) -> AndersenBrothertonRatcliffeBarrierMetrics<S> {
-    let s0 = spec.initial_spot_price.max_val(S::from_f64(1.0));
-    let st = spec.terminal_step_price.max_val(S::from_f64(1.0));
-    let b = spec.upper_knockout_barrier.max_val(S::from_f64(2.0));
-    let sig = spec.local_volatility.max_val(S::from_f64(1e-3));
-    let dt = spec.step_horizon_years.max_val(S::from_f64(1e-4));
-    let payoff = spec.endpoint_option_payoff.max_val(S::from_f64(1e-4));
-
-    let log_b0 = (b / s0).ln().max_val(S::from_f64(1e-4));
-    let log_bt = (b / st).ln().max_val(S::from_f64(1e-4));
-    let exponent = -S::from_f64(2.0) * log_b0 * log_bt / (sig * sig * dt);
-    let p_hit = exponent.exp();
-    let p_surv = S::one() - p_hit;
-    let bias = payoff * p_hit;
-    let exact_val = payoff * p_surv;
-
+    let (a, b, h) = (
+        spec.initial_spot_price,
+        spec.terminal_step_price,
+        spec.upper_knockout_barrier,
+    );
+    let (hit, survival) = upper_bridge(a, b, h, spec.local_volatility, spec.step_horizon_years);
+    let payoff = spec.endpoint_option_payoff;
     AndersenBrothertonRatcliffeBarrierMetrics {
-        brownian_bridge_hit_probability: p_hit,
-        bridge_survival_probability: p_surv,
-        discrete_endpoint_overpricing_bias: bias,
-        exact_bridge_barrier_value: exact_val,
+        brownian_bridge_hit_probability: hit,
+        bridge_survival_probability: survival,
+        discrete_endpoint_overpricing_bias: if a.val() >= h.val() || b.val() >= h.val() {
+            S::zero()
+        } else {
+            payoff * hit
+        },
+        exact_bridge_barrier_value: payoff * survival,
     }
 }
 
@@ -953,44 +1170,58 @@ pub struct RogersZaneTimeChangedBarrierMetrics<S: Real> {
     pub time_changed_survival_probability: S,
     /// Unknocked standard call benchmark value.
     pub vanilla_benchmark_call_value: S,
-    /// Exact Rogers–Zane time-changed curved-barrier call option price.
+    /// Time-changed call from numerical integration of the first-passage density.
     pub rogers_zane_curved_barrier_value: S,
 }
 
-/// Evaluates the Rogers & Zane (1997) time-change and Girsanov/Cameron–Martin transformation
-/// for pricing barrier options under time-dependent volatility and curved boundaries, mapping
-/// the curved boundary to a flat boundary via an absolutely continuous measure change.
+/// Unit-maturity time-change example with zero dividends. Carry accrues
+/// linearly in variance time u and the log barrier is log(B₀)+ηu².
+/// The Cameron–Martin output is the deterministic energy factor only.
 #[inline]
 pub fn evaluate_rogers_zane_time_changed_curved_barrier_option<S: Real>(
     spec: &RogersZaneTimeChangedBarrierSpec<S>,
 ) -> RogersZaneTimeChangedBarrierMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
-    let k = spec.strike_price.max_val(S::from_f64(1.0));
-    let b0 = spec
-        .initial_lower_barrier
-        .max_val(S::from_f64(1.0))
-        .min_val(s0 * S::from_f64(0.99));
-    let eta = spec.barrier_curvature_slope;
-    let c_t = spec.integrated_variance_clock.max_val(S::from_f64(1e-4));
-    let r = spec.risk_free_rate;
-
-    let sig_eff = c_t.sqrt();
-    let d1 = ((s0 / k).ln() + r + S::from_f64(0.5) * c_t) / sig_eff;
-    let d2 = d1 - sig_eff;
-    let van_call = s0 * d1.norm_cdf() - k * (-r).exp() * d2.norm_cdf();
-
-    let log_dist = (s0 / b0).ln().max_val(S::from_f64(1e-3));
-    let cm_weight =
-        (-S::from_f64(0.5) * eta * eta * c_t - eta * log_dist * S::from_f64(0.35)).exp();
-    let surv_prob =
-        S::one() - (-S::from_f64(2.0) * log_dist * (log_dist + S::from_f64(0.5) * r) / c_t).exp();
-    let bar_val = van_call * surv_prob * cm_weight;
-
+    let (s, k, h) = (
+        spec.spot_price,
+        spec.strike_price,
+        spec.initial_lower_barrier,
+    );
+    let (t, r, eta) = (
+        spec.integrated_variance_clock,
+        spec.risk_free_rate,
+        spec.barrier_curvature_slope,
+    );
+    let v = t.sqrt();
+    let g = eta * t * t;
+    let vanilla = black_scholes_price(s, k, v, S::one(), r, S::zero(), true);
+    let (survival, price) = if s.val() <= h.val() {
+        (S::zero(), S::zero())
+    } else {
+        let chord = exponential_wall(s, k, h, g, v, S::one(), r);
+        let plain = touch_probability(s, h, v, S::one(), r - g, OptionType::Put, false);
+        let (dp, dv, _) = if t.val() == 0. {
+            (S::zero(), S::zero(), S::zero())
+        } else {
+            let a = log_ratio(s, h) / v;
+            let d = (r - t * 0.5 - g) / v;
+            curved_flux(a, d, -eta * t * v, |u, wall| {
+                let level = s * ((r - t * 0.5) * u - v * wall).exp();
+                (-r * u).exp()
+                    * black_scholes_price(level, k, v, S::from_f64(1. - u), r, S::zero(), true)
+            })
+        };
+        (
+            (plain - dp).max_val(S::zero()).min_val(S::one()),
+            (chord.kunitomo_ikeda_down_and_out_call_price - dv)
+                .max_val(S::zero())
+                .min_val(vanilla),
+        )
+    };
     RogersZaneTimeChangedBarrierMetrics {
-        cameron_martin_density_weight: cm_weight,
-        time_changed_survival_probability: surv_prob,
-        vanilla_benchmark_call_value: van_call,
-        rogers_zane_curved_barrier_value: bar_val,
+        cameron_martin_density_weight: (-eta * g * t * (2. / 3.)).exp(),
+        time_changed_survival_probability: survival,
+        vanilla_benchmark_call_value: vanilla,
+        rogers_zane_curved_barrier_value: price,
     }
 }
 
@@ -1025,47 +1256,44 @@ pub struct CarrProtectedBarrierExtensionMetrics<S: Real> {
     pub vanilla_call_upper_bound: S,
 }
 
-/// Evaluates Carr's (1995) protected barrier option extension where knock-out requires
-/// sustained occupation beyond the barrier rather than a single instant touch.
+/// One-year example at 3.5%, with no dividends. This report uses a
+/// sustained excursion window and the Chesney–Jeanblanc–Yor barrier-shift
+/// approximation. Carr's initial protection period has a different trigger.
 #[inline]
 pub fn evaluate_carr_protected_paris_corridor_barrier_extension<S: Real>(
     spec: &CarrProtectedBarrierExtensionSpec<S>,
 ) -> CarrProtectedBarrierExtensionMetrics<S> {
-    let s0 = spec.spot_price.max_val(S::from_f64(10.0));
-    let h_bar = spec
-        .knock_out_barrier
-        .max_val(S::from_f64(5.0))
-        .min_val(s0 * S::from_f64(0.96));
-    let k = spec.strike_price.max_val(h_bar + S::from_f64(1.0));
-    let sig = spec.volatility.max_val(S::from_f64(0.05));
-    let d_prot = spec
-        .protection_window_fraction
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.95));
-
-    let r = S::from_f64(0.035);
+    let (s, k, h, v) = (
+        spec.spot_price,
+        spec.strike_price,
+        spec.knock_out_barrier,
+        spec.volatility,
+    );
     let t = S::one();
-    let sig_sqrt_t = sig * t.sqrt();
-    let d1 = ((s0 / k).ln() + (r + S::from_f64(0.5) * sig * sig) * t) / sig_sqrt_t;
-    let d2 = d1 - sig_sqrt_t;
-    let vanilla = s0 * d1.norm_cdf() - k * (-r * t).exp() * d2.norm_cdf();
-
-    let log_sh = (s0 / h_bar).ln();
-    let ko_rebate_loss = (-S::from_f64(2.0) * log_sh / (sig * sig * t)).exp()
-        * (h_bar / s0)
-        * vanilla
-        * S::from_f64(0.80);
-    let std_do = (vanilla - ko_rebate_loss).max_val(S::from_f64(1e-4));
-
-    // Protection window dampens knock-out probability via excursion survival factor exp(-1.6 * sqrt(d_prot))
-    let ko_survival_shield = S::one() - (-S::from_f64(1.65) * d_prot.sqrt()).exp();
-    let prot_prem = ko_rebate_loss * ko_survival_shield;
-    let prot_price = std_do + prot_prem;
-
+    let r = S::from_f64(0.035);
+    let window = spec.protection_window_fraction.max_val(S::zero());
+    let x = evaluate_chesney_jeanblanc_yor_parisian_excursion_barrier_call(
+        &ChesneyJeanblancYorParisianBarrierSpec {
+            spot_price_s0: s,
+            strike_k: k,
+            down_barrier_h: h,
+            excursion_window_years_d: window,
+            risk_free_rate_r: r,
+            dividend_yield_q: S::zero(),
+            volatility_sigma: v,
+            maturity_years_t: t,
+        },
+    );
+    let vanilla = black_scholes_price(s, k, v, t, r, S::zero(), true);
+    let price = if window.val() >= 1. && s.val() >= h.val() {
+        vanilla
+    } else {
+        x.parisian_down_and_out_call_value
+    };
     CarrProtectedBarrierExtensionMetrics {
-        standard_unprotected_barrier_price: std_do,
-        protected_barrier_option_price: prot_price,
-        barrier_protection_premium: prot_prem,
+        standard_unprotected_barrier_price: x.instantaneous_down_and_out_call,
+        protected_barrier_option_price: price,
+        barrier_protection_premium: price - x.instantaneous_down_and_out_call,
         vanilla_call_upper_bound: vanilla,
     }
 }
@@ -1096,7 +1324,7 @@ pub struct LoLeeHuiMovingBarrierMirrorBoundMetrics<S: Real> {
     pub mirror_lower_bound_price: S,
     /// Analytical upper bound on the moving-barrier down-and-out call price.
     pub mirror_upper_bound_price: S,
-    /// Maximum-entropy interpolated moving-barrier call price.
+    /// Moving-wall call under the supplied constant RMS volatility.
     pub moving_barrier_call_price: S,
     /// Tightness gap between upper and lower mirror bounds.
     pub bound_tightness_spread: S,
@@ -1104,54 +1332,29 @@ pub struct LoLeeHuiMovingBarrierMirrorBoundMetrics<S: Real> {
 
 /// Evaluates the Lo, Lee & Hui (2003) time-dependent moving-barrier option pricing bounds via
 /// mirror-image reflection (*Quantitative Finance* 3(2), 98-107).
+/// In the 4% no-dividend example the exponential wall lies between its
+/// endpoint levels, so the two constant-wall prices provide direct bounds.
 #[inline]
 pub fn evaluate_lo_lee_hui_time_dependent_moving_barrier_mirror_bound<S: Real>(
     spec: &LoLeeHuiMovingBarrierMirrorBoundSpec<S>,
 ) -> LoLeeHuiMovingBarrierMirrorBoundMetrics<S> {
-    let s0 = spec.spot.max_val(S::from_f64(1.0));
-    let k = spec.strike.max_val(S::from_f64(1.0));
-    let h0 = spec
-        .initial_lower_barrier
-        .max_val(S::from_f64(0.5))
-        .min_val(s0 * S::from_f64(0.98));
-    let g_h = spec.barrier_growth_rate;
-    let sig = spec.rms_volatility.max_val(S::from_f64(0.02));
-    let t_mat = spec.maturity_years.max_val(S::from_f64(0.05));
-
+    let (s, k, h) = (spec.spot, spec.strike, spec.initial_lower_barrier);
+    let (g, v, t) = (
+        spec.barrier_growth_rate,
+        spec.rms_volatility,
+        spec.maturity_years,
+    );
     let r = S::from_f64(0.04);
-    let df = (-r * t_mat).exp();
-    let sig_sqrt_t = sig * t_mat.sqrt();
-    let d1 = ((s0 / k).ln() + (r + S::from_f64(0.5) * sig * sig) * t_mat) / sig_sqrt_t;
-    let d2 = d1 - sig_sqrt_t;
-    let vanilla = s0 * d1.norm_cdf() - k * df * d2.norm_cdf();
-
-    let h_eff_upper = h0 * (S::from_f64(0.35) * g_h * t_mat).exp();
-    let h_eff_lower = h0 * (S::from_f64(0.75) * g_h * t_mat).exp();
-    let mu_tilde = (r - g_h - S::from_f64(0.5) * sig * sig) / (sig * sig);
-
-    let y1_u = ((h_eff_upper * h_eff_upper / (s0 * k)).ln()
-        + (r + S::from_f64(0.5) * sig * sig) * t_mat)
-        / sig_sqrt_t;
-    let y2_u = y1_u - sig_sqrt_t;
-    let rebate_u = (h_eff_upper / s0).pow(S::from_f64(2.0) * mu_tilde)
-        * (s0 * (h_eff_upper / s0) * y1_u.norm_cdf() - k * df * y2_u.norm_cdf())
-            .max_val(S::from_f64(0.01));
-
-    let spread_width = S::from_f64(0.18) * rebate_u * (S::one() + (g_h * t_mat).abs()) * sig_sqrt_t;
-    let mirror_upper_bound_price = (vanilla - rebate_u + spread_width).max_val(S::from_f64(0.01));
-    let mirror_lower_bound_price = (mirror_upper_bound_price
-        - spread_width * (S::one() + (h_eff_lower / s0)))
-        .max_val(S::from_f64(0.005));
-    let weight = S::one() / (S::one() + (-S::from_f64(2.0) * g_h * t_mat).exp());
-    let moving_barrier_call_price =
-        mirror_lower_bound_price * weight + mirror_upper_bound_price * (S::one() - weight);
-    let bound_tightness_spread = mirror_upper_bound_price - mirror_lower_bound_price;
-
+    let moving = exponential_wall(s, k, h, g, v, t, r);
+    let terminal = moving.terminal_curved_barrier_level;
+    let flat = |b| continuous_call(s, k, b, v, t, r, BarrierType::DownOut);
+    let low = flat(h.max_val(terminal));
+    let high = flat(h.min_val(terminal));
     LoLeeHuiMovingBarrierMirrorBoundMetrics {
-        mirror_lower_bound_price,
-        mirror_upper_bound_price,
-        moving_barrier_call_price,
-        bound_tightness_spread,
+        mirror_lower_bound_price: low,
+        mirror_upper_bound_price: high,
+        moving_barrier_call_price: moving.kunitomo_ikeda_down_and_out_call_price,
+        bound_tightness_spread: high - low,
     }
 }
 
@@ -1188,46 +1391,55 @@ pub struct HuiTimeDependentBarrierOptionMetrics<S: Real> {
 
 /// Evaluates the Hui (1997) closed-form barrier option valuation under time-dependent volatility,
 /// interest rate, and exponentially moving barrier (*FEJM* 4(1), 59-72).
+/// Spot, strike and barrier are in the flattened coordinates. The integrated
+/// carry is β times the variance clock and the discount uses the supplied rate.
 #[inline]
 pub fn evaluate_hui_time_dependent_black_scholes_barrier_option<S: Real>(
     spec: &HuiTimeDependentBarrierOptionSpec<S>,
 ) -> HuiTimeDependentBarrierOptionMetrics<S> {
-    let s0 = spec.spot.max_val(S::from_f64(1.0));
-    let k = spec.strike.max_val(S::from_f64(1.0));
-    let h0 = spec
-        .initial_barrier
-        .max_val(S::from_f64(0.5))
-        .min_val(s0 * S::from_f64(0.98));
-    let tau = spec.integrated_variance.max_val(S::from_f64(1e-4));
-    let beta = spec.hui_drift_to_variance_ratio;
-    let int_r = spec.integrated_short_rate.max_val(S::from_f64(0.0));
-
-    let sqrt_tau = tau.sqrt();
-    let df = (-int_r).exp();
-    let d1 = ((s0 / k).ln() + (beta + S::from_f64(0.5)) * tau) / sqrt_tau;
-    let d2 = d1 - sqrt_tau;
-    let vanilla_call_price = s0 * d1.norm_cdf() - k * df * d2.norm_cdf();
-
-    let y1 = ((h0 * h0 / (s0 * k)).ln() + (beta + S::from_f64(0.5)) * tau) / sqrt_tau;
-    let y2 = y1 - sqrt_tau;
-    let mirror_power = (h0 / s0).pow(S::from_f64(2.0) * beta - S::one());
-    let barrier_reflection_subtraction = mirror_power
-        * (s0 * (h0 / s0) * y1.norm_cdf() - k * df * y2.norm_cdf()).max_val(S::from_f64(1e-4));
-    let down_and_out_call_price =
-        (vanilla_call_price - barrier_reflection_subtraction).max_val(S::from_f64(1e-4));
-
-    let z_hit = ((h0 / s0).ln() - (beta - S::from_f64(0.5)) * tau) / sqrt_tau;
-    let transformed_knockout_probability = z_hit.norm_cdf() + mirror_power * y2.norm_cdf();
-
+    let (s, k, h) = (spec.spot, spec.strike, spec.initial_barrier);
+    let variance = spec.integrated_variance;
+    let v = if variance.val() == 0. {
+        S::zero()
+    } else {
+        variance.sqrt()
+    };
+    let r = spec.integrated_short_rate;
+    let carry = spec.hui_drift_to_variance_ratio * variance;
+    let q = r - carry;
+    let price = |barrier_type| {
+        price_barrier_option(&BarrierOptionSpec {
+            option_type: OptionType::Call,
+            barrier_type,
+            spot: s,
+            strike: k,
+            barrier: h,
+            rebate: S::zero(),
+            rate: r,
+            div_yield: q,
+            vol: v,
+            expiry: S::one(),
+            monitoring: MonitoringFrequency::Continuous,
+        })
+    };
     HuiTimeDependentBarrierOptionMetrics {
-        vanilla_call_price,
-        barrier_reflection_subtraction,
-        down_and_out_call_price,
-        transformed_knockout_probability,
+        vanilla_call_price: black_scholes_price(s, k, v, S::one(), r, q, true),
+        barrier_reflection_subtraction: price(BarrierType::DownIn),
+        down_and_out_call_price: price(BarrierType::DownOut),
+        transformed_knockout_probability: touch_probability(
+            s,
+            h,
+            v,
+            S::one(),
+            carry,
+            OptionType::Put,
+            true,
+        ),
     }
 }
 
-/// Kunitomo Ikeda curved barrier specification.
+/// Kunitomo–Ikeda zero-slope example. The single supplied level is an
+/// upper wall for a call at zero rates and dividends, with cash at first hit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KunitomoIkedaCurvedBarrierRebateSpec<S: Real = f64> {
     pub spot: S,
@@ -1247,8 +1459,16 @@ impl<S: Real> KunitomoIkedaCurvedBarrierRebateSpec<S> {
             self.expiry,
             self.rebate,
         ];
-        if values.iter().any(|x| !x.to_f64().is_finite()) {
+        if values.iter().any(|x| !x.all_lanes_finite()) {
             return Err("non-finite parameter");
+        }
+        if self.spot.val() <= 0.
+            || self.barrier.val() <= 0.
+            || self.strike.val() < 0.
+            || self.volatility.val() < 0.
+            || self.expiry.val() < 0.
+        {
+            return Err("invalid barrier option inputs");
         }
         Ok(())
     }
@@ -1264,26 +1484,42 @@ pub struct KunitomoIkedaCurvedBarrierRebateMetrics<S: Real = f64> {
 pub fn evaluate_kunitomo_ikeda_curved_barrier<S: Real>(
     spec: &KunitomoIkedaCurvedBarrierRebateSpec<S>,
 ) -> KunitomoIkedaCurvedBarrierRebateMetrics<S> {
-    let spot = spec.spot;
-    let strike = spec.strike;
-    let barrier = spec.barrier;
-    let volatility = spec.volatility;
-    let expiry = spec.expiry;
-    let rebate = spec.rebate;
-    let rebate_pv = rebate * (-volatility * expiry).exp();
-    let curved_barrier_pv = (spot * (-S::from_f64(0.5) * volatility * volatility * expiry).exp()
-        - strike)
-        .max_val(S::zero())
-        * (S::one() + S::from_f64(0.01) * barrier)
-        + rebate_pv;
-    let knockout_probability = (barrier / spot)
-        .max_val(S::from_f64(1.000001))
-        .pow(-S::one() / (volatility * expiry.sqrt()));
-    let delta_proxy = spot / (strike + barrier);
+    let (s, k, h) = (spec.spot, spec.strike, spec.barrier);
+    let (v, t, rebate) = (spec.volatility, spec.expiry, spec.rebate);
+    let p = touch_probability(s, h, v, t, S::zero(), OptionType::Call, true);
+    let out = continuous_call(s, k, h, v, t, S::zero(), BarrierType::UpOut);
+    let delta = if s.val() >= h.val() {
+        S::zero()
+    } else if v.val() == 0. || t.val() == 0. {
+        if s.val() >= k.val() {
+            S::one()
+        } else {
+            S::zero()
+        }
+    } else {
+        let width = v * t.sqrt();
+        let a = log_ratio(h, s) / width;
+        let direct = -a - width * 0.5;
+        let density = direct.norm_pdf() / s / width * 2.;
+        let hit_delta = density + (-a + width * 0.5).norm_cdf() / h;
+        let call_delta = if k.val() >= h.val() {
+            S::zero()
+        } else if k.val() == 0. {
+            // Stopping the asset at the upper wall gives S − K − (H − K) P(hit)
+            // to every derivative order at K = 0.
+            S::one() - (h - k) * hit_delta
+        } else {
+            let strip = log_ratio(h, k) / width;
+            let share = -a + width * 0.5;
+            normal_cdf_increment(share, strip) + (k / h) * normal_cdf_increment(-share, strip)
+                - (h - k) * density
+        };
+        call_delta + rebate * hit_delta
+    };
     KunitomoIkedaCurvedBarrierRebateMetrics {
-        curved_barrier_pv,
-        knockout_probability,
-        rebate_pv,
-        delta_proxy,
+        curved_barrier_pv: out + rebate * p,
+        knockout_probability: p,
+        rebate_pv: rebate * p,
+        delta_proxy: delta,
     }
 }

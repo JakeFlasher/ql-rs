@@ -1,10 +1,12 @@
-use super::macros_and_helpers::{config, date, def_dual4_benchmark};
-use crate::harness::{ComparisonRow, run_comparison};
+use super::macros_and_helpers::{config, date, def_dual4_benchmark, dual4_variables};
+use crate::harness::{
+    ComparisonRow, max_abs_diff, patch_row_parity, run_comparison, run_components_ordered,
+};
 use ql_ad::{Dual, Dual2, Real, TapeVar};
 use ql_credit::{
     BaseCorrelationTrancheQuote, CalibratedCreditCurve, CdsQuote, CreditDefaultSwap, IsdaCdsEngine,
     ProtectionSide, SurvivalProbabilityCurve, asb_recursive_expected_tranche_loss,
-    bootstrap_base_correlation_curve, price_mezzanine_tranche_base_correlation,
+    price_mezzanine_tranche_base_correlation, try_bootstrap_base_correlation_curve,
 };
 use ql_curves::{
     CalibratedCurveSystem, DiscountCurve, FlatForwardCurve, MonotoneConvexZeroCurve,
@@ -62,30 +64,31 @@ pub(super) fn benchmark_calendar(scale: usize) -> ComparisonRow {
             (start, end)
         })
         .collect::<Vec<_>>();
-    let baseline_ranges = ranges.clone();
-    let sota_ranges = ranges;
-    let baseline_cal = cal.clone();
-    let sota_cal = cal.clone();
-    run_comparison(
+    run_components_ordered(
         "01_calendar_popcnt",
         "day-by-day holidays vs. packed POPCNT calendar",
         config(scale),
         0.0,
-        move || {
+        false,
+        |marks| {
             let mut total = 0i64;
-            for &(a, b) in &baseline_ranges {
+            for &(a, b) in &ranges {
+                let mut count = 0;
                 for serial in a.days()..b.days() {
-                    if baseline_cal.is_business_day(Date::from_days(serial)) {
-                        total += 1;
+                    if cal.is_business_day(Date::from_days(serial)) {
+                        count += 1;
                     }
                 }
+                marks.push(count as f64);
+                total += count;
             }
             total as f64
         },
-        move || {
-            sota_ranges
+        |marks| {
+            ranges
                 .iter()
-                .map(|&(a, b)| sota_cal.business_days_between(a, b) as i64)
+                .map(|&(a, b)| cal.business_days_between(a, b) as i64)
+                .inspect(|&count| marks.push(count as f64))
                 .sum::<i64>() as f64
         },
     )
@@ -116,6 +119,7 @@ fn make_fixed_leg() -> ResolvedCouponLeg {
     for i in 0..200 {
         let start = ref_date.add_days(i * 91);
         let end = ref_date.add_days((i + 1) * 91);
+        // The kernel compares synthetic quarter-year cash flows on both paths.
         let yf = 0.25;
         let t = (i + 1) as f64 * 0.25;
         leg.payment_times.push(t);
@@ -148,31 +152,29 @@ pub(super) fn benchmark_leg_simd(scale: usize) -> ComparisonRow {
     let rates = (0..64)
         .map(|i| 0.02 + 0.0001 * (i % 11) as f64)
         .collect::<Vec<_>>();
-    let baseline_boxed = boxed;
-    let baseline_rates = rates.clone();
-    let sota_rates = rates;
     let sota_leg = FixedRateLeg::from_resolved(&leg);
-    run_comparison(
+    run_components_ordered(
         "02_leg_simd_soa",
         "boxed AoS virtual dispatch vs. contiguous SIMD SoA",
         config(scale),
         1e-6,
-        move || {
-            baseline_rates
+        false,
+        |marks| {
+            rates
                 .iter()
                 .map(|&r| {
-                    baseline_boxed
+                    boxed
                         .iter()
                         .map(|x| std::hint::black_box(x.as_ref()).pv(r))
                         .sum::<f64>()
                 })
+                .inspect(|&pv| marks.push(pv))
                 .sum::<f64>()
         },
-        move || {
-            sota_leg
-                .npv_simd_flat_batch(&sota_rates)
-                .into_iter()
-                .sum::<f64>()
+        |marks| {
+            let values = sota_leg.npv_simd_flat_batch(&rates);
+            marks.extend_from_slice(&values);
+            values.into_iter().sum::<f64>()
         },
     )
 }
@@ -266,12 +268,13 @@ pub(super) fn benchmark_multicurve(scale: usize) -> ComparisonRow {
     let system = Arc::new(make_curve_system(reference_date, ois_quotes, fwd_quotes));
     let h = 1e-5;
     let sota_system = system.clone();
-    run_comparison(
+    run_components_ordered(
         "03_multicurve_ift_dv01",
         "12 bump-and-rebootstrap valuations vs. cached IFT VJP",
         config(scale),
         5e-2,
-        move || {
+        false,
+        move |marks| {
             let mut out = 0.0;
             for j in 0..6 {
                 let mut up_o = ois_quotes;
@@ -287,13 +290,17 @@ pub(super) fn benchmark_multicurve(scale: usize) -> ComparisonRow {
                 }
                 let up = make_curve_system(reference_date, up_o, up_f);
                 let dn = make_curve_system(reference_date, dn_o, dn_f);
-                out += (swap_book_value_f64(&up, 10) - swap_book_value_f64(&dn, 10)) / (2.0 * h);
+                let delta =
+                    (swap_book_value_f64(&up, 10) - swap_book_value_f64(&dn, 10)) / (2.0 * h);
+                marks.push(delta);
+                out += delta;
             }
             out
         },
-        move || {
+        move |marks| {
             let (_, dv) = sota_system
                 .value_and_par_dv01(|params| swap_book_value_ad(params, &sota_system, 10));
+            marks.extend_from_slice(&dv);
             dv.into_iter().sum()
         },
     )
@@ -315,14 +322,15 @@ fn implied_quotes() -> Vec<(f64, f64, f64, f64, bool)> {
 
 pub(super) fn benchmark_implied_vol(scale: usize) -> ComparisonRow {
     let quotes = implied_quotes();
-    run_comparison(
+    run_components_ordered(
         "04_implied_vol_ift_dual2",
         "nine Jäckel finite-difference solves vs. one Dual2 IFT solve",
         config(scale),
         1e-3,
+        false,
         {
             let quotes = quotes.clone();
-            move || {
+            move |marks| {
                 quotes
                     .iter()
                     .map(|&(f, k, t, p, call)| {
@@ -348,6 +356,9 @@ pub(super) fn benchmark_implied_vol(scale: usize) -> ComparisonRow {
                             (tp - 2.0 * base + tm) / (h * h),
                             (pp - 2.0 * base + pm) / (h * h),
                         ];
+                        marks.push(base);
+                        marks.extend(d);
+                        marks.extend(d2);
                         base + d.into_iter().sum::<f64>() + d2.into_iter().sum::<f64>()
                     })
                     .sum::<f64>()
@@ -355,7 +366,7 @@ pub(super) fn benchmark_implied_vol(scale: usize) -> ComparisonRow {
         },
         {
             let quotes = quotes.clone();
-            move || {
+            move |marks| {
                 quotes
                     .iter()
                     .map(|&(f, k, t, p, call)| {
@@ -367,6 +378,9 @@ pub(super) fn benchmark_implied_vol(scale: usize) -> ComparisonRow {
                             call,
                         )
                         .expect("implied vol dual");
+                        marks.push(x.val);
+                        marks.extend(x.d1);
+                        marks.extend((0..4).map(|i| x.d2[i][i]));
                         x.val + x.d1.iter().sum::<f64>() + (0..4).map(|i| x.d2[i][i]).sum::<f64>()
                     })
                     .sum::<f64>()
@@ -388,14 +402,15 @@ pub(super) fn benchmark_heston(scale: usize) -> ComparisonRow {
     let rate = 0.03;
     let div = 0.0;
     let expiry = 1.0;
-    run_comparison(
+    run_components_ordered(
         "05_heston_cos_dual5",
         "ten central COS valuations vs. one Dual5 COS valuation",
         config(scale),
         1e-3,
+        false,
         {
             let strikes = strikes.clone();
-            move || {
+            move |marks| {
                 strikes
                     .iter()
                     .map(|&k| {
@@ -423,7 +438,9 @@ pub(super) fn benchmark_heston(scale: usize) -> ComparisonRow {
                                 heston_cos_price(spot, k, expiry, rate, div, &up, 128, 10.0, true);
                             let vm =
                                 heston_cos_price(spot, k, expiry, rate, div, &dn, 128, 10.0, true);
-                            sum += (vp - vm) / (2.0 * h);
+                            let d = (vp - vm) / (2. * h);
+                            marks.push(d);
+                            sum += d;
                         }
                         sum
                     })
@@ -432,7 +449,7 @@ pub(super) fn benchmark_heston(scale: usize) -> ComparisonRow {
         },
         {
             let strikes = strikes.clone();
-            move || {
+            move |marks| {
                 let mut sum = 0.0;
                 for &k in &strikes {
                     let p = HestonParams {
@@ -453,6 +470,7 @@ pub(super) fn benchmark_heston(scale: usize) -> ComparisonRow {
                         10.0,
                         true,
                     );
+                    marks.extend(v.d);
                     sum += v.d.iter().sum::<f64>();
                 }
                 sum
@@ -543,17 +561,18 @@ pub(super) fn benchmark_scripted(scale: usize) -> ComparisonRow {
         seed: 19,
     };
     let base = [100.0, 0.2, 0.03, 0.0];
-    run_comparison(
+    run_components_ordered(
         "07_scripted_autocall_fuzzy_aad",
-        "nine bumped scripted MC runs vs. one four-input fuzzy-AAD run",
+        "nine scalar scripted MC valuations vs. one fuzzy-payoff Dual4 valuation",
         config(scale),
         1e-2,
+        false,
         {
             let program = program.clone();
-            move || {
+            move |marks| {
                 let h = 1e-4;
                 let base_value = engine.price_gbm(&program, base[0], base[1], base[2], base[3]);
-                std::hint::black_box(base_value);
+                marks.push(std::hint::black_box(base_value));
                 let mut sum = 0.0;
                 for j in 0..4 {
                     let mut up = base;
@@ -562,14 +581,16 @@ pub(super) fn benchmark_scripted(scale: usize) -> ComparisonRow {
                     dn[j] -= h;
                     let vp = engine.price_gbm(&program, up[0], up[1], up[2], up[3]);
                     let vm = engine.price_gbm(&program, dn[0], dn[1], dn[2], dn[3]);
-                    sum += (vp - vm) / (2.0 * h);
+                    let d = (vp - vm) / (2. * h);
+                    marks.push(d);
+                    sum += d;
                 }
                 sum
             }
         },
         {
             let program = program.clone();
-            move || {
+            move |marks| {
                 let x = engine.price_gbm(
                     &program,
                     Dual::<4>::variable(base[0], 0),
@@ -577,6 +598,8 @@ pub(super) fn benchmark_scripted(scale: usize) -> ComparisonRow {
                     Dual::<4>::variable(base[2], 2),
                     Dual::<4>::variable(base[3], 3),
                 );
+                marks.push(x.val);
+                marks.extend(x.d);
                 x.d.iter().sum()
             }
         },
@@ -635,29 +658,39 @@ pub(super) fn benchmark_portfolio(scale: usize) -> ComparisonRow {
     let mut sota_tick = ticked;
     let mut baseline_index = 0usize;
     let mut sota_index = 0usize;
-    run_comparison(
+    // Every tick changes the equity spot. Compare each book and its actual risk
+    // buckets, including warmup, independently of the final timed checksum.
+    let (mut full, mut incremental) = (Vec::new(), Vec::new());
+    let mut row = run_comparison(
         "08_portfolio_dag_incremental",
         "full bootstrap/revaluation vs. content-addressed incremental DAG",
         config(scale),
         1e-9,
-        move || {
+        || {
             let mut snapshot = baseline_tick.clone();
             snapshot.eq_spot = 101.5 + baseline_index as f64 * 1e-7;
             baseline_index += 1;
             let mut dag = PortfolioDag::new();
             let result = dag.evaluate_portfolio(&snapshot, &baseline_trades);
+            full.extend([result.total_npv, result.total_eq_delta]);
+            full.extend_from_slice(&result.total_par_dv01);
             result.total_npv + result.total_eq_delta
         },
-        move || {
+        || {
             // A fresh equity snapshot each iteration forces the four equity trades
             // through the dirty subgraph while retaining the cached curves and
             // 240 fixed-income valuations.
             sota_tick.eq_spot = 101.5 + sota_index as f64 * 1e-7;
             sota_index += 1;
             let result = warmed.evaluate_portfolio(&sota_tick, &trades);
+            incremental.extend([result.total_npv, result.total_eq_delta]);
+            incremental.extend_from_slice(&result.total_par_dv01);
             result.total_npv + result.total_eq_delta
         },
-    )
+    );
+    let diff = max_abs_diff(row.id, &full, &incremental);
+    patch_row_parity(&mut row, diff);
+    row
 }
 
 pub(super) fn benchmark_credit(scale: usize) -> ComparisonRow {
@@ -705,14 +738,15 @@ pub(super) fn benchmark_credit(scale: usize) -> ComparisonRow {
             .map(|cds| IsdaCdsEngine::price(cds, &flat, curve).npv)
             .sum::<f64>()
     };
-    run_comparison(
+    run_components_ordered(
         "09_credit_cds_ift_cs01",
         "ten bump-and-rebootstrap CDS strips vs. cached hazard IFT CS01",
         config(scale),
         1e-2,
+        false,
         {
             let discount = discount.clone();
-            move || {
+            move |marks| {
                 let h = 1e-6;
                 let mut sum = 0.0;
                 for j in 0..quotes.len() {
@@ -734,7 +768,9 @@ pub(super) fn benchmark_credit(scale: usize) -> ComparisonRow {
                         &down,
                     )
                     .unwrap();
-                    sum += (portfolio_value(&cp) - portfolio_value(&cm)) / (2.0 * h);
+                    let d = (portfolio_value(&cp) - portfolio_value(&cm)) / (2. * h);
+                    marks.push(d / 1_000_000.);
+                    sum += d;
                 }
                 sum / 1_000_000.0
             }
@@ -742,9 +778,10 @@ pub(super) fn benchmark_credit(scale: usize) -> ComparisonRow {
         {
             let base = base.clone();
             let portfolio = portfolio_sota.clone();
-            move || {
+            move |marks| {
                 let flat = FlatForwardCurve::new(ref_date, 0.02);
                 let (_, cs01) = base.value_and_par_cs01_portfolio(&portfolio, &flat);
+                marks.extend(cs01.iter().map(|x| *x / 1_000_000.));
                 cs01.into_iter().sum::<f64>() / 1_000_000.0
             }
         },
@@ -758,21 +795,26 @@ pub(super) fn benchmark_fx(scale: usize) -> ComparisonRow {
         rr_25d: 0.01,
         bf_25d: 0.005,
     };
-    run_comparison(
+    run_components_ordered(
         "10_fx_vanna_volga_dual3",
         "seven scalar FX smile quote bumps vs. one Dual3 smile pass",
         config(scale),
         1e-3,
+        false,
         {
             let strikes = strikes.clone();
-            move || {
+            move |marks| {
                 let h = 1e-6;
                 strikes
                     .iter()
                     .map(|&k| {
                         let base_smile = FxVannaVolgaSmile::new(100.0, 0.03, 0.01, 1.0, base);
-                        let mut total =
-                            base_smile.implied_vol(k) + base_smile.price_vanna_volga(k, true);
+                        let prices = |smile: &FxVannaVolgaSmile<f64>| {
+                            [smile.implied_vol(k), smile.price_vanna_volga(k, true)]
+                        };
+                        let [iv, pv] = prices(&base_smile);
+                        marks.extend([iv, pv]);
+                        let mut total = iv + pv;
                         for j in 0..3 {
                             let mut up = base;
                             let mut down = base;
@@ -790,9 +832,10 @@ pub(super) fn benchmark_fx(scale: usize) -> ComparisonRow {
                             }
                             let vp_smile = FxVannaVolgaSmile::new(100.0, 0.03, 0.01, 1.0, up);
                             let vm_smile = FxVannaVolgaSmile::new(100.0, 0.03, 0.01, 1.0, down);
-                            let vp = vp_smile.implied_vol(k) + vp_smile.price_vanna_volga(k, true);
-                            let vm = vm_smile.implied_vol(k) + vm_smile.price_vanna_volga(k, true);
-                            total += (vp - vm) / (2.0 * h);
+                            let [ivp, pvp] = prices(&vp_smile);
+                            let [ivm, pvm] = prices(&vm_smile);
+                            marks.extend([(ivp - ivm) / (2. * h), (pvp - pvm) / (2. * h)]);
+                            total += ((ivp + pvp) - (ivm + pvm)) / (2.0 * h);
                         }
                         total
                     })
@@ -801,7 +844,7 @@ pub(super) fn benchmark_fx(scale: usize) -> ComparisonRow {
         },
         {
             let strikes = strikes.clone();
-            move || {
+            move |marks| {
                 strikes
                     .iter()
                     .map(|&k| {
@@ -819,6 +862,10 @@ pub(super) fn benchmark_fx(scale: usize) -> ComparisonRow {
                         );
                         let iv = smile.implied_vol(Dual::from_f64(k));
                         let pv = smile.price_vanna_volga(Dual::from_f64(k), true);
+                        marks.extend([iv.val, pv.val]);
+                        for j in 0..3 {
+                            marks.extend([iv.d[j], pv.d[j]])
+                        }
                         iv.val + iv.d.iter().sum::<f64>() + pv.val + pv.d.iter().sum::<f64>()
                     })
                     .sum()
@@ -864,12 +911,13 @@ pub(super) fn benchmark_cholesky_corr(scale: usize) -> ComparisonRow {
     let scalar_up = scalar_price.clone();
     let scalar_down = scalar_price.clone();
     let upper_pairs_baseline = upper_pairs.clone();
-    run_comparison(
+    run_components_ordered(
         "11_capriotti_giles_cholesky_corr_aad",
-        "66 correlation bumps vs. one adjoint Cholesky pass",
+        "66 central correlation differences vs. one adjoint Cholesky pass",
         config(scale),
         1e-4,
-        move || {
+        false,
+        move |marks| {
             let mut total = 0.;
             for &(i, j) in &upper_pairs_baseline {
                 let mut up = baseline_corr.clone();
@@ -880,18 +928,22 @@ pub(super) fn benchmark_cholesky_corr(scale: usize) -> ComparisonRow {
                 dn[j][i] -= 1e-4;
                 let p = scalar_up(&up);
                 let m = scalar_down(&dn);
-                total += (p - m) / (2e-4);
+                let d = (p - m) / 2e-4;
+                marks.push(d);
+                total += d;
             }
             total
         },
-        move || {
+        move |marks| {
             let r = price_correlated_basket_call_aad(
                 &spots_s, &vols_s, &weights_s, &sota_corr, 0.02, 1., 100., 256, 4, 1e-8, 31,
             )
             .unwrap();
             let mut sum = 0.0;
             for &(i, j) in &upper_pairs {
-                sum += r.corr_sensitivities[i][j];
+                let d = r.corr_sensitivities[i][j];
+                marks.push(d);
+                sum += d;
             }
             sum
         },
@@ -914,21 +966,32 @@ pub(super) fn benchmark_dim_mva(scale: usize) -> ComparisonRow {
         })
         .collect::<Vec<_>>();
     let times = (1..=12).map(|i| i as f64 * 5. / 12.).collect::<Vec<_>>();
-    let b = swaps.clone();
-    let s = swaps.clone();
-    let curve_b = curve.clone();
-    let curve_s = curve.clone();
-    let times_b = times.clone();
-    let times_s = times.clone();
-    run_comparison(
+    let record = |marks: &mut Vec<f64>, report: ql_xva::DimMvaReport| {
+        assert_eq!(report.times, times);
+        assert_eq!(report.eim_profile.len(), times.len());
+        assert_eq!(report.pfe_im_95.len(), times.len());
+        marks.extend_from_slice(&report.eim_profile);
+        marks.extend_from_slice(&report.pfe_im_95);
+        report.mva
+    };
+    run_components_ordered(
         "12_chebyshev_dynamic_simm_mva",
         "brute-force dynamic margin vs. Chebyshev model-space margin",
         config(scale),
         1e-3,
-        move || {
-            compute_bruteforce_dim_and_mva(&model, &curve_b, &b, &times_b, 128, 6, 0.01, 13).mva
+        false,
+        |marks| {
+            record(
+                marks,
+                compute_bruteforce_dim_and_mva(&model, &curve, &swaps, &times, 128, 6, 0.01, 13),
+            )
         },
-        move || compute_chebyshev_dim_and_mva(&model, &curve_s, &s, &times_s, 128, 6, 0.01, 13).mva,
+        |marks| {
+            record(
+                marks,
+                compute_chebyshev_dim_and_mva(&model, &curve, &swaps, &times, 128, 6, 0.01, 13),
+            )
+        },
     )
 }
 
@@ -969,14 +1032,15 @@ fn barrier_benchmark_specs() -> Vec<BarrierOptionSpec<f64>> {
 
 pub(super) fn benchmark_barrier_dual5(scale: usize) -> ComparisonRow {
     let specs = barrier_benchmark_specs();
-    run_comparison(
+    run_components_ordered(
         "13_reiner_rubinstein_barrier_dual5",
-        "six finite-difference barrier bumps vs. one Dual5 analytical pass",
+        "ten bumped barrier valuations vs. one Dual5 analytical pass",
         config(scale),
         1e-6,
+        false,
         {
             let specs = specs.clone();
-            move || {
+            move |marks| {
                 let h = 7e-6;
                 let mut total = 0.0;
                 for s in &specs {
@@ -1005,8 +1069,10 @@ pub(super) fn benchmark_barrier_dual5(scale: usize) -> ComparisonRow {
                                 down.expiry -= h;
                             }
                         }
-                        total +=
+                        let d =
                             (price_barrier_option(&up) - price_barrier_option(&down)) / (2.0 * h);
+                        marks.push(d);
+                        total += d;
                     }
                 }
                 total
@@ -1014,7 +1080,7 @@ pub(super) fn benchmark_barrier_dual5(scale: usize) -> ComparisonRow {
         },
         {
             let specs = specs.clone();
-            move || {
+            move |marks| {
                 let mut total = 0.0;
                 for s in &specs {
                     let d = BarrierOptionSpec {
@@ -1031,6 +1097,7 @@ pub(super) fn benchmark_barrier_dual5(scale: usize) -> ComparisonRow {
                         monitoring: s.monitoring,
                     };
                     let x = price_barrier_option(&d);
+                    marks.extend(x.d);
                     total += x.d.iter().sum::<f64>();
                 }
                 total
@@ -1079,7 +1146,7 @@ pub(super) fn benchmark_rqmc(scale: usize) -> ComparisonRow {
     };
     run_comparison(
         "14_burley_owen_rqmc_variance_reduction",
-        "pseudo-random Asian paths vs. Burley--Owen Sobol Brownian-bridge RQMC",
+        "Asian option with 16,384 Philox paths vs. 1,024 Burley–Owen Sobol antithetic pairs and Brownian bridge",
         config(scale),
         1.5e-2,
         baseline,
@@ -1095,14 +1162,15 @@ pub(super) fn benchmark_levy_cos(scale: usize) -> ComparisonRow {
         nu: 0.20,
         theta: -0.10,
     };
-    run_comparison(
+    run_components_ordered(
         "15_levy_cos_vg_dual5",
         "finite-difference VG COS strip Greeks vs. one Dual5 COS pass",
         config(scale),
         1e-4,
+        false,
         {
             let strikes = strikes.clone();
-            move || {
+            move |marks| {
                 let h = 1e-5;
                 let mut total = 0.0;
                 let params = [100.0, base.sigma, base.nu, base.theta, 0.03];
@@ -1116,6 +1184,7 @@ pub(super) fn benchmark_levy_cos(scale: usize) -> ComparisonRow {
                     OptionType::Call,
                     128,
                 );
+                marks.extend_from_slice(&base_prices);
                 total += base_prices.iter().sum::<f64>();
                 for j in 0..5 {
                     let mut up = params;
@@ -1152,15 +1221,19 @@ pub(super) fn benchmark_levy_cos(scale: usize) -> ComparisonRow {
                         OptionType::Call,
                         128,
                     );
+                    assert_eq!(vp.len(), strikes.len());
+                    assert_eq!(vm.len(), strikes.len());
                     for (p, m) in vp.iter().zip(vm.iter()) {
-                        total += (p - m) / (2.0 * h);
+                        let d = (p - m) / (2. * h);
+                        marks.push(d);
+                        total += d;
                     }
                 }
                 total
             }
         },
         {
-            move || {
+            move |marks| {
                 let p = VarianceGamma {
                     sigma: Dual::<5>::variable(base.sigma, 1),
                     nu: Dual::<5>::variable(base.nu, 2),
@@ -1176,6 +1249,10 @@ pub(super) fn benchmark_levy_cos(scale: usize) -> ComparisonRow {
                     OptionType::Call,
                     128,
                 );
+                marks.extend(prices.iter().map(|x| x.val));
+                for j in 0..5 {
+                    marks.extend(prices.iter().map(|x| x.d[j]));
+                }
                 prices
                     .iter()
                     .map(|x| x.val() + x.d.iter().sum::<f64>())
@@ -1191,15 +1268,16 @@ pub(super) fn benchmark_cdo_recursion(scale: usize) -> ComparisonRow {
         .collect::<Vec<_>>();
     let units = vec![1usize; probs.len()];
     let base_corr = 0.25;
-    run_comparison(
+    run_components_ordered(
         "16_asb_cdo_tranche_recursion_dual",
         "eleven ASB loss recursions vs. one Dual5 tranche pass",
         config(scale),
         1e-6,
+        false,
         {
             let probs = probs.clone();
             let units = units.clone();
-            move || {
+            move |marks| {
                 let h = 1e-5;
                 let mut out = asb_recursive_expected_tranche_loss(
                     &probs,
@@ -1209,6 +1287,7 @@ pub(super) fn benchmark_cdo_recursion(scale: usize) -> ComparisonRow {
                     0.03,
                     0.07,
                 );
+                marks.push(out);
                 for j in 0..5 {
                     let mut up = probs.clone();
                     let mut down = probs.clone();
@@ -1237,7 +1316,9 @@ pub(super) fn benchmark_cdo_recursion(scale: usize) -> ComparisonRow {
                         0.03,
                         0.07,
                     );
-                    out += (cp - cm) / (2.0 * h);
+                    let d = (cp - cm) / (2. * h);
+                    marks.push(d);
+                    out += d;
                 }
                 out
             }
@@ -1245,7 +1326,7 @@ pub(super) fn benchmark_cdo_recursion(scale: usize) -> ComparisonRow {
         {
             let probs = probs.clone();
             let units = units.clone();
-            move || {
+            move |marks| {
                 let mut p = Vec::with_capacity(probs.len());
                 for (i, &q) in probs.iter().enumerate() {
                     p.push(if i < 4 {
@@ -1262,121 +1343,79 @@ pub(super) fn benchmark_cdo_recursion(scale: usize) -> ComparisonRow {
                     Dual::<5>::from_f64(0.03),
                     Dual::<5>::from_f64(0.07),
                 );
+                marks.push(x.val);
+                marks.extend(x.d);
                 x.val + x.d.iter().sum::<f64>()
             }
         },
     )
 }
 
+// Keep the scalar order of values followed by one complete strip per input.
+fn record_dual_rows<const N: usize>(marks: &mut Vec<f64>, rows: &[Dual<N>]) {
+    marks.extend(rows.iter().map(|x| x.val));
+    for lane in 0..N {
+        marks.extend(rows.iter().map(|x| x.d[lane]));
+    }
+}
+
 pub(super) fn benchmark_rfr_sabr(scale: usize) -> ComparisonRow {
-    let strikes: Vec<f64> = (0..32).map(|i| 0.02 + 0.06 * i as f64 / 31.0).collect();
-    let strikes_dual: Vec<Dual<4>> = strikes.iter().map(|&k| Dual::<4>::from_f64(k)).collect();
-    let base = RfrCapletSpec {
-        notional: 1.0,
-        forward_rate: 0.045,
-        strike: 0.04,
-        tau_0: 0.5,
-        tau_1: 1.0,
-        accrual_fraction: 0.5,
-        discount_tau_1: 0.98,
-        is_caplet: true,
-        rate_type: RfrRateType::BackwardLooking,
+    fn caplet<T: Real>(forward_rate: T, strike: T) -> RfrCapletSpec<T> {
+        RfrCapletSpec {
+            notional: T::one(),
+            forward_rate,
+            strike,
+            tau_0: T::from_f64(0.5),
+            tau_1: T::one(),
+            accrual_fraction: T::from_f64(0.5),
+            discount_tau_1: T::from_f64(0.98),
+            is_caplet: true,
+            rate_type: RfrRateType::BackwardLooking,
+        }
+    }
+    let strikes: [f64; 32] = std::array::from_fn(|i| 0.02 + 0.06 * i as f64 / 31.);
+    let strikes_dual = strikes.map(Dual::<4>::from_value);
+    let params = [0.045, 0.08, -0.35, 0.45];
+    let price = |[forward, alpha, rho, nu]: [f64; 4]| {
+        strikes.map(|k| {
+            willems_backward_sabr_caplet_price(&caplet(forward, k), alpha, 0.5, rho, nu, 1.)
+        })
     };
-    run_comparison(
+    run_components_ordered(
         "17_rfr_sabr_caplet_strip_dual4",
         "scalar RFR SABR strip bumps vs Dual4 effective-SABR strip",
         config(scale),
         1e-4,
-        {
-            let strikes = strikes.clone();
-            move || {
-                let h = 1e-5;
-                let p = [0.045, 0.08, -0.35, 0.45];
-                let mut out = 0.;
-                for k in &strikes {
-                    out += willems_backward_sabr_caplet_price(
-                        &RfrCapletSpec {
-                            forward_rate: p[0],
-                            strike: *k,
-                            ..base
-                        },
-                        p[1],
-                        0.5,
-                        p[2],
-                        p[3],
-                        1.0,
-                    );
-                }
-                for j in 0..4 {
-                    let mut u = p;
-                    let mut d = p;
-                    u[j] += h;
-                    d[j] -= h;
-                    let up: f64 = strikes
-                        .iter()
-                        .map(|k| {
-                            willems_backward_sabr_caplet_price(
-                                &RfrCapletSpec {
-                                    forward_rate: u[0],
-                                    strike: *k,
-                                    ..base
-                                },
-                                u[1],
-                                0.5,
-                                u[2],
-                                u[3],
-                                1.0,
-                            )
-                        })
-                        .sum();
-                    let dn: f64 = strikes
-                        .iter()
-                        .map(|k| {
-                            willems_backward_sabr_caplet_price(
-                                &RfrCapletSpec {
-                                    forward_rate: d[0],
-                                    strike: *k,
-                                    ..base
-                                },
-                                d[1],
-                                0.5,
-                                d[2],
-                                d[3],
-                                1.0,
-                            )
-                        })
-                        .sum();
-                    out += (up - dn) / (2. * h);
-                }
-                out
+        false,
+        |marks| {
+            let h = 1e-5;
+            let base = price(params);
+            marks.extend_from_slice(&base);
+            let mut out = base.iter().sum::<f64>();
+            for j in 0..4 {
+                let mut up = params;
+                let mut dn = params;
+                up[j] += h;
+                dn[j] -= h;
+                let (u, d) = (price(up), price(dn));
+                marks.extend(u.iter().zip(&d).map(|(p, m)| (p - m) / (2. * h)));
+                out += (u.iter().sum::<f64>() - d.iter().sum::<f64>()) / (2. * h);
             }
+            out
         },
-        {
-            move || {
-                let spec = RfrCapletSpec {
-                    notional: Dual::<4>::from_f64(1.),
-                    forward_rate: Dual::<4>::variable(0.045, 0),
-                    strike: Dual::<4>::from_f64(0.04),
-                    tau_0: Dual::<4>::from_f64(0.5),
-                    tau_1: Dual::<4>::from_f64(1.),
-                    accrual_fraction: Dual::<4>::from_f64(0.5),
-                    discount_tau_1: Dual::<4>::from_f64(0.98),
-                    is_caplet: true,
-                    rate_type: RfrRateType::BackwardLooking,
-                };
-                willems_backward_sabr_caplet_strip(
-                    &spec,
-                    &strikes_dual,
-                    Dual::<4>::variable(0.08, 1),
-                    Dual::from_f64(0.5),
-                    Dual::<4>::variable(-0.35, 2),
-                    Dual::<4>::variable(0.45, 3),
-                    Dual::from_f64(1.0),
-                )
-                .iter()
-                .map(|x| x.val() + x.d.iter().sum::<f64>())
-                .sum::<f64>()
-            }
+        |marks| {
+            let [forward, alpha, rho, nu] = std::array::from_fn(|i| Dual::variable(params[i], i));
+            let prices = willems_backward_sabr_caplet_strip(
+                &caplet(forward, Dual::from_value(0.04)),
+                &strikes_dual,
+                alpha,
+                Dual::from_value(0.5),
+                rho,
+                nu,
+                Dual::one(),
+            );
+            record_dual_rows(marks, &prices);
+            prices.iter().map(|x| x.val + x.d.iter().sum::<f64>()).sum()
         },
     )
 }
@@ -1415,14 +1454,15 @@ pub(super) fn benchmark_xccs(scale: usize) -> ComparisonRow {
         })
         .collect();
     let portfolio_sota = portfolio.clone();
-    run_comparison(
+    run_components_ordered(
         "18_xccs_multicurrency_ift_dv01",
         "XCCS bump/bootstrap versus cached IFT basis risk",
         config(scale),
         1e-4,
+        false,
         {
             let quotes = quotes.clone();
-            move || {
+            move |marks| {
                 let h = 1e-5;
                 let mut z = 0.;
                 for j in 0..quotes.len() {
@@ -1434,16 +1474,20 @@ pub(super) fn benchmark_xccs(scale: usize) -> ComparisonRow {
                         .unwrap();
                     let cv = CalibratedXccsCurve::bootstrap(d, 1.1, dom.clone(), frc.clone(), &v)
                         .unwrap();
+                    let mut bucket = 0.;
                     for trade in &portfolio {
                         let vp = trade.npv(&cu.dom_ois, &cu.for_ois, &cu.for_csa_curve);
                         let vm = trade.npv(&cv.dom_ois, &cv.for_ois, &cv.for_csa_curve);
-                        z += (vp - vm) / (2. * h);
+                        let d = (vp - vm) / (2. * h);
+                        z += d;
+                        bucket += d;
                     }
+                    marks.push(bucket / 1_000_000.);
                 }
                 z / 1_000_000.0
             }
         },
-        move || {
+        move |marks| {
             let (_, z) = cal.value_and_par_basis_dv01(|curve| {
                 let dom_ad = cal.dom_ois.to_ad_curve(
                     &cal.dom_ois
@@ -1465,6 +1509,7 @@ pub(super) fn benchmark_xccs(scale: usize) -> ComparisonRow {
                 }
                 value
             });
+            marks.extend(z.iter().map(|d| *d / 1_000_000.));
             z.into_iter().sum::<f64>() / 1_000_000.0
         },
     )
@@ -1472,38 +1517,42 @@ pub(super) fn benchmark_xccs(scale: usize) -> ComparisonRow {
 
 pub(super) fn benchmark_american_baw(scale: usize) -> ComparisonRow {
     let strikes: Vec<f64> = (0..32).map(|i| 80.0 + i as f64 * 1.25).collect();
-    run_comparison(
+    run_components_ordered(
         "19_american_baw_ju_ift_dual5",
         "Ju/BAW scalar bumps versus one IFT Dual5 American pass",
         config(scale),
         1e-7,
+        false,
         {
             let strikes = strikes.clone();
-            move || {
+            move |marks| {
                 strikes
                     .iter()
                     .map(|&k| {
                         let mut total = ql_instruments::JuQuadraticEngine::price(
                             100.0, k, 0.03, 0.01, 0.2, 1.0, true,
                         );
+                        marks.push(total);
                         let h = 1e-6;
                         for j in 0..5 {
                             let mut up = [100.0, k, 0.03, 0.01, 0.2];
                             let mut dn = up;
-                            up[j.min(4)] += h;
-                            dn[j.min(4)] -= h;
-                            total += (ql_instruments::JuQuadraticEngine::price(
+                            up[j] += h;
+                            dn[j] -= h;
+                            let d = (ql_instruments::JuQuadraticEngine::price(
                                 up[0], up[1], up[2], up[3], up[4], 1.0, true,
                             ) - ql_instruments::JuQuadraticEngine::price(
                                 dn[0], dn[1], dn[2], dn[3], dn[4], 1.0, true,
                             )) / (2.0 * h);
+                            marks.push(d);
+                            total += d;
                         }
                         total
                     })
                     .sum::<f64>()
             }
         },
-        move || {
+        move |marks| {
             strikes
                 .iter()
                 .map(|&k| {
@@ -1521,6 +1570,8 @@ pub(super) fn benchmark_american_baw(scale: usize) -> ComparisonRow {
                         Dual::from_f64(1.0),
                         true,
                     );
+                    marks.push(x.val);
+                    marks.extend(x.d);
                     x.val + x.d.iter().sum::<f64>()
                 })
                 .sum::<f64>()
@@ -1544,15 +1595,16 @@ pub(super) fn benchmark_risk_parity(scale: usize) -> ComparisonRow {
         })
         .collect::<Vec<_>>();
     let budgets = vec![1.0 / n as f64; n];
-    run_comparison(
+    run_components_ordered(
         "20_risk_parity_ift_allocation_aad",
-        "ninety covariance/budget bumps versus one IFT risk-parity solve",
+        "ninety central covariance/budget differences versus one IFT risk-parity solve",
         config(scale),
         1e-5,
+        false,
         {
             let cov = cov.clone();
             let budgets = budgets.clone();
-            move || {
+            move |marks| {
                 let h = 1e-6;
                 let weighted = |w: &[f64]| {
                     w.iter()
@@ -1561,43 +1613,43 @@ pub(super) fn benchmark_risk_parity(scale: usize) -> ComparisonRow {
                         .sum::<f64>()
                 };
                 let base = risk_budgeting_weights(&cov, &budgets);
+                marks.extend_from_slice(&base);
                 let mut checksum = weighted(&base);
+                let mut record = |up: Vec<f64>, down: Vec<f64>| {
+                    assert_eq!((up.len(), down.len()), (n, n));
+                    marks.extend(up.iter().zip(&down).map(|(p, m)| (p - m) / (2. * h)));
+                    (weighted(&up) - weighted(&down)) / (2. * h)
+                };
                 // 12 budget bumps followed by the 78 unique symmetric
                 // covariance bumps: exactly the 90-input Jacobian workload.
                 for i in 0..n {
-                    let derivative = |hh: f64| {
-                        let mut up = budgets.clone();
-                        let mut dn = budgets.clone();
-                        up[i] += hh;
-                        dn[i] -= hh;
-                        (weighted(&risk_budgeting_weights(&cov, &up))
-                            - weighted(&risk_budgeting_weights(&cov, &dn)))
-                            / (2.0 * hh)
-                    };
-                    checksum += derivative(h);
+                    let mut up = budgets.clone();
+                    let mut down = budgets.clone();
+                    up[i] += h;
+                    down[i] -= h;
+                    checksum += record(
+                        risk_budgeting_weights(&cov, &up),
+                        risk_budgeting_weights(&cov, &down),
+                    );
                 }
                 for i in 0..n {
                     for j in i..n {
-                        let derivative = |hh: f64| {
-                            let mut up = cov.clone();
-                            let mut dn = cov.clone();
-                            up[i][j] += hh;
-                            dn[i][j] -= hh;
-                            if i != j {
-                                up[j][i] += hh;
-                                dn[j][i] -= hh;
-                            }
-                            (weighted(&risk_budgeting_weights(&up, &budgets))
-                                - weighted(&risk_budgeting_weights(&dn, &budgets)))
-                                / (2.0 * hh)
-                        };
-                        checksum += derivative(h);
+                        let mut up = cov.clone();
+                        let mut down = cov.clone();
+                        up[i][j] += h;
+                        down[i][j] -= h;
+                        up[j][i] = up[i][j];
+                        down[j][i] = down[i][j];
+                        checksum += record(
+                            risk_budgeting_weights(&up, &budgets),
+                            risk_budgeting_weights(&down, &budgets),
+                        );
                     }
                 }
                 std::hint::black_box(checksum)
             }
         },
-        move || {
+        move |marks| {
             use ql_ad::Dual;
             const LANES: usize = 90;
             let mut cov_ad = vec![vec![Dual::<LANES>::from_value(0.0); n]; n];
@@ -1614,6 +1666,11 @@ pub(super) fn benchmark_risk_parity(scale: usize) -> ComparisonRow {
                 .map(|i| Dual::<LANES>::variable(budgets[i], 78 + i))
                 .collect::<Vec<_>>();
             let w = risk_budgeting_weights(&cov_ad, &bud_ad);
+            marks.extend(w.iter().map(|x| x.val));
+            // FD visits budgets first. Leave the timed AD reduction in lane order.
+            for k in (78..LANES).chain(0..78) {
+                marks.extend(w.iter().map(|x| x.d[k]));
+            }
             let mut checksum = w
                 .iter()
                 .enumerate()
@@ -1646,14 +1703,15 @@ pub(super) fn benchmark_bermudan_hw(scale: usize) -> ComparisonRow {
         settlement: ql_rates::SwaptionSettlement::Physical,
     };
     let eng = ql_rates::HullWhiteBermudanTreeEngine { steps: 40 };
-    run_comparison(
+    run_components_ordered(
         "21_bermudan_hw1f_tree_ift_dv01",
         "Bermudan Hull--White tree quote and parameter finite differences versus AD",
         config(scale),
         1e-3,
+        false,
         {
             let s = sw.clone();
-            move || {
+            move |marks| {
                 let h = 1e-5;
                 let base = eng.price_single_curve(&model, &curve, &s) / s.notional;
                 let dr = {
@@ -1689,12 +1747,13 @@ pub(super) fn benchmark_bermudan_hw(scale: usize) -> ComparisonRow {
                         - eng.price_single_curve(&dn, &curve, &s))
                         / (2.0 * h * s.notional)
                 };
+                marks.extend([base, dr, da, ds]);
                 base + dr + da + ds
             }
         },
         {
             let s = sw.clone();
-            move || {
+            move |marks| {
                 let rate = Dual::<3>::variable(0.02, 0);
                 let c = ql_curves::FlatForwardCurve::new(ql_time::Date(0), rate);
                 let m = ql_models::HullWhite1F {
@@ -1702,10 +1761,47 @@ pub(super) fn benchmark_bermudan_hw(scale: usize) -> ComparisonRow {
                     sigma: Dual::<3>::variable(model.sigma, 2),
                 };
                 let x = eng.price_single_curve(&m, &c, &s) / s.notional;
+                marks.push(x.val);
+                marks.extend(x.d);
                 x.val + x.d.iter().sum::<f64>()
             }
         },
     )
+}
+
+// A parallel shift to all expected returns leaves fully invested weights
+// unchanged. The checksum alone cannot see a missing return Jacobian.
+fn weight_bumps<const N: usize>(
+    marks: &mut Vec<f64>,
+    mut checksum: f64,
+    returns: [f64; N],
+    upper: [f64; N],
+    weights: impl Fn([f64; N], [f64; N]) -> Vec<f64>,
+) -> f64 {
+    let h = 1e-5;
+    let weighted = |w: &[f64]| {
+        assert_eq!(w.len(), N);
+        w.iter()
+            .enumerate()
+            .map(|(i, x)| (i + 1) as f64 * x)
+            .sum::<f64>()
+    };
+    let base = weights(returns, upper);
+    checksum += weighted(&base);
+    marks.extend_from_slice(&base);
+    for input in 0..2 {
+        for i in 0..N {
+            let mut up = [returns, upper];
+            let mut dn = [returns, upper];
+            up[input][i] += h;
+            dn[input][i] -= h;
+            let plus = weights(up[0], up[1]);
+            let minus = weights(dn[0], dn[1]);
+            checksum += (weighted(&plus) - weighted(&minus)) / (2. * h);
+            marks.extend(plus.iter().zip(&minus).map(|(p, m)| (p - m) / (2. * h)));
+        }
+    }
+    checksum
 }
 
 pub(super) fn benchmark_sabr_qp(scale: usize) -> ComparisonRow {
@@ -1723,16 +1819,7 @@ pub(super) fn benchmark_sabr_qp(scale: usize) -> ComparisonRow {
             }
         })
         .collect::<Vec<_>>();
-    let cov = (0..8)
-        .map(|i| {
-            (0..8)
-                .map(|j| if i == j { 0.04 } else { 0.002 })
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    let mu = (0..8).map(|i| 0.02 + 0.012 * i as f64).collect::<Vec<_>>();
-    let lower = vec![0.02; 8];
-    let upper = vec![0.22; 8];
+    let strike = quotes[3].strike;
     let base_sabr =
         CalibratedSabrSmile::calibrate(forward, expiry, beta, (0.011, -0.2, 0.4), &quotes)
             .expect("SABR calibration");
@@ -1741,148 +1828,84 @@ pub(super) fn benchmark_sabr_qp(scale: usize) -> ComparisonRow {
         base_sabr.smile.rho,
         base_sabr.smile.nu,
     );
-    let base_sabr_fd = base_sabr.clone();
-    let base_sabr_ad = base_sabr.clone();
-    let cov_base = cov.clone();
-    let mu_base = mu.clone();
-    let lower_base = lower.clone();
-    let upper_base = upper.clone();
-    let cov_ad_base = cov.clone();
-    let mu_ad_base = mu.clone();
-    let lower_ad_base = lower.clone();
-    let upper_ad_base = upper.clone();
-    let weighted = |w: &[f64]| {
-        w.iter()
-            .enumerate()
-            .map(|(i, x)| (i + 1) as f64 * x)
-            .sum::<f64>()
+    let implied = |quotes: &[SmileStrikeQuote]| {
+        CalibratedSabrSmile::calibrate(forward, expiry, beta, sabr_params, quotes)
+            .expect("bumped SABR calibration")
+            .smile
+            .vol(strike)
     };
-    run_comparison(
+    let cov: Vec<Vec<f64>> = (0..8)
+        .map(|i| (0..8).map(|j| if i == j { 0.04 } else { 0.002 }).collect())
+        .collect();
+    let mu = std::array::from_fn(|i| 0.02 + 0.012 * i as f64);
+    let upper = [0.22; 8];
+    run_components_ordered(
         "22_sabr_svi_ift_and_qp_kkt_aad",
         "SABR quote recalibration and constrained Markowitz finite differences versus IFT/KKT AD",
         config(scale),
         1e-5,
-        {
-            let quotes = quotes.clone();
-            let base_sabr_fd = base_sabr_fd.clone();
-            let cov = cov_ad_base.clone();
-            let mu = mu_ad_base.clone();
-            let lower = lower_ad_base.clone();
-            let upper = upper_ad_base.clone();
-            move || {
-                let mut sum = base_sabr_fd.smile.vol(quotes[3].strike);
-                let h = 1e-5;
-                for i in 0..quotes.len() {
-                    let mut up = quotes.clone();
-                    let mut dn = quotes.clone();
-                    up[i].market_vol += h;
-                    dn[i].market_vol -= h;
-                    let vu =
-                        CalibratedSabrSmile::calibrate(forward, expiry, beta, sabr_params, &up)
-                            .expect("SABR up")
-                            .smile
-                            .vol(quotes[3].strike);
-                    let vd =
-                        CalibratedSabrSmile::calibrate(forward, expiry, beta, sabr_params, &dn)
-                            .expect("SABR down")
-                            .smile
-                            .vol(quotes[3].strike);
-                    sum += (vu - vd) / (2.0 * h);
-                }
-                let base_w = box_constrained_markowitz_weights(&BoxConstrainedMarkowitzSpec {
-                    covariance: cov.clone(),
-                    expected_returns: mu.clone(),
-                    risk_aversion: 3.0,
-                    lower_bounds: lower.clone(),
-                    upper_bounds: upper.clone(),
-                });
-                let mut checksum = sum + weighted(&base_w);
-                for i in 0..8 {
-                    let mut up = mu.clone();
-                    let mut dn = mu.clone();
-                    up[i] += h;
-                    dn[i] -= h;
-                    checksum += (weighted(&box_constrained_markowitz_weights(
-                        &BoxConstrainedMarkowitzSpec {
-                            covariance: cov.clone(),
-                            expected_returns: up,
-                            risk_aversion: 3.0,
-                            lower_bounds: lower.clone(),
-                            upper_bounds: upper.clone(),
-                        },
-                    )) - weighted(&box_constrained_markowitz_weights(
-                        &BoxConstrainedMarkowitzSpec {
-                            covariance: cov.clone(),
-                            expected_returns: dn,
-                            risk_aversion: 3.0,
-                            lower_bounds: lower.clone(),
-                            upper_bounds: upper.clone(),
-                        },
-                    ))) / (2.0 * h);
-                }
-                for i in 0..8 {
-                    let mut up = upper.clone();
-                    let mut dn = upper.clone();
-                    up[i] += h;
-                    dn[i] -= h;
-                    let mk = |bounds: Vec<f64>| {
-                        box_constrained_markowitz_weights(&BoxConstrainedMarkowitzSpec {
-                            covariance: cov.clone(),
-                            expected_returns: mu.clone(),
-                            risk_aversion: 3.0,
-                            lower_bounds: lower.clone(),
-                            upper_bounds: bounds,
-                        })
-                    };
-                    checksum += (weighted(&mk(up)) - weighted(&mk(dn))) / (2.0 * h);
-                }
-                checksum
+        false,
+        |marks| {
+            let mut sum = base_sabr.smile.vol(strike);
+            marks.push(sum);
+            let h = 1e-5;
+            for i in 0..quotes.len() {
+                let mut up = quotes.clone();
+                let mut dn = quotes.clone();
+                up[i].market_vol += h;
+                dn[i].market_vol -= h;
+                let vega = (implied(&up) - implied(&dn)) / (2. * h);
+                marks.push(vega);
+                sum += vega;
             }
+            weight_bumps(marks, sum, mu, upper, |returns, bounds| {
+                box_constrained_markowitz_weights(&BoxConstrainedMarkowitzSpec {
+                    covariance: cov.clone(),
+                    expected_returns: returns.to_vec(),
+                    risk_aversion: 3.,
+                    lower_bounds: vec![0.02; 8],
+                    upper_bounds: bounds.to_vec(),
+                })
+            })
         },
-        {
-            let quotes = quotes.clone();
-            let base_sabr_ad = base_sabr_ad.clone();
-            let cov = cov_base.clone();
-            let mu = mu_base.clone();
-            let lower = lower_base.clone();
-            let upper = upper_base.clone();
-            move || {
-                let (_, vegas) = base_sabr_ad.vol_and_quote_vega(quotes[3].strike);
-                let mut sum = base_sabr_ad.smile.vol(quotes[3].strike) + vegas.iter().sum::<f64>();
-                let mu_ad = mu
+        |marks| {
+            type D = Dual<16>;
+            let (vol, vegas) = base_sabr.vol_and_quote_vega(strike);
+            marks.push(vol);
+            marks.extend_from_slice(&vegas);
+            let mut sum = vol + vegas.iter().sum::<f64>();
+            let w = box_constrained_markowitz_weights(&BoxConstrainedMarkowitzSpec {
+                covariance: cov
+                    .iter()
+                    .map(|r| r.iter().copied().map(D::from_value).collect())
+                    .collect(),
+                expected_returns: mu
                     .iter()
                     .enumerate()
-                    .map(|(i, x)| Dual::<16>::variable(*x, i))
-                    .collect::<Vec<_>>();
-                let up_ad = upper
+                    .map(|(i, &x)| D::variable(x, i))
+                    .collect(),
+                risk_aversion: D::from_value(3.),
+                lower_bounds: vec![D::from_value(0.02); 8],
+                upper_bounds: upper
                     .iter()
                     .enumerate()
-                    .map(|(i, x)| Dual::<16>::variable(*x, 8 + i))
-                    .collect::<Vec<_>>();
-                let w = box_constrained_markowitz_weights(&BoxConstrainedMarkowitzSpec {
-                    covariance: cov
-                        .iter()
-                        .map(|r| r.iter().map(|x| Dual::<16>::from_value(*x)).collect())
-                        .collect(),
-                    expected_returns: mu_ad,
-                    risk_aversion: Dual::from_value(3.0),
-                    lower_bounds: lower.iter().map(|x| Dual::from_value(*x)).collect(),
-                    upper_bounds: up_ad,
-                });
+                    .map(|(i, &x)| D::variable(x, 8 + i))
+                    .collect(),
+            });
+            record_dual_rows(marks, &w);
+            sum += w
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (i + 1) as f64 * x.val)
+                .sum::<f64>();
+            for lane in 0..16 {
                 sum += w
                     .iter()
                     .enumerate()
-                    .map(|(i, x)| (i + 1) as f64 * x.val)
+                    .map(|(i, x)| (i + 1) as f64 * x.d[lane])
                     .sum::<f64>();
-                for lane in 0..16 {
-                    sum += w
-                        .iter()
-                        .enumerate()
-                        .map(|(i, x)| (i + 1) as f64 * x.d[lane])
-                        .sum::<f64>();
-                }
-                sum
             }
+            sum
         },
     )
 }
@@ -1912,25 +1935,32 @@ pub(super) fn benchmark_slv_autocall(scale: usize) -> ComparisonRow {
         smoothing_half_width: 0.01,
         smooth_min_temp: 0.001,
     };
-    run_comparison(
+    run_components_ordered(
         "23_slv_rbergomi_and_autocallable_cega_aad",
-        "SLV/rBergomi and worst-of autocallable sensitivities",
+        "rBergomi and worst-of autocallable sensitivities",
         config(scale),
         1e-4,
+        false,
         {
             let s = spec.clone();
-            move || {
+            move |marks| {
                 let h = 1e-5;
                 let p0 = ql_exotics::price_worst_of_autocallable(&s, 64, 7).unwrap();
+                marks.push(p0);
                 let mut m = p0;
                 for i in 0..s.spots.len() {
                     let mut u = s.clone();
                     let mut d = s.clone();
                     u.spots[i] += h;
                     d.spots[i] -= h;
-                    let dv = (ql_exotics::price_worst_of_autocallable(&u, 64, 7).unwrap()
-                        - ql_exotics::price_worst_of_autocallable(&d, 64, 7).unwrap())
-                        / (2.0 * h);
+                    let reprice = |x| {
+                        ql_exotics::try_price_worst_of_autocallable_with_reference(
+                            x, &s.spots, 64, 7,
+                        )
+                        .unwrap()
+                    };
+                    let dv = (reprice(&u) - reprice(&d)) / (2.0 * h);
+                    marks.push(dv);
                     m += dv;
                 }
                 for i in 0..s.vols.len() {
@@ -1941,6 +1971,7 @@ pub(super) fn benchmark_slv_autocall(scale: usize) -> ComparisonRow {
                     let dv = (ql_exotics::price_worst_of_autocallable(&u, 64, 7).unwrap()
                         - ql_exotics::price_worst_of_autocallable(&d, 64, 7).unwrap())
                         / (2.0 * h);
+                    marks.push(dv);
                     m += dv;
                 }
                 {
@@ -1951,6 +1982,7 @@ pub(super) fn benchmark_slv_autocall(scale: usize) -> ComparisonRow {
                     let dv = (ql_exotics::price_worst_of_autocallable(&u, 64, 7).unwrap()
                         - ql_exotics::price_worst_of_autocallable(&d, 64, 7).unwrap())
                         / (2.0 * h);
+                    marks.push(dv);
                     m += dv;
                 }
                 for i in 0..4 {
@@ -1964,6 +1996,7 @@ pub(super) fn benchmark_slv_autocall(scale: usize) -> ComparisonRow {
                         let dv = (ql_exotics::price_worst_of_autocallable(&u, 64, 7).unwrap()
                             - ql_exotics::price_worst_of_autocallable(&d, 64, 7).unwrap())
                             / (2.0 * h);
+                        marks.push(dv);
                         m += dv;
                     }
                 }
@@ -1987,6 +2020,7 @@ pub(super) fn benchmark_slv_autocall(scale: usize) -> ComparisonRow {
                     )
                 };
                 let rb0 = rb(100.0, 0.04, 1.2);
+                marks.push(rb0);
                 m += rb0;
                 for (spot, xi0, eta) in [
                     (100.0 + h, 0.04, 1.2),
@@ -2001,14 +2035,16 @@ pub(super) fn benchmark_slv_autocall(scale: usize) -> ComparisonRow {
                     } else {
                         rb(100.0, 0.04, 1.2 - h)
                     };
-                    m += (up - dn) / (2.0 * h);
+                    let d = (up - dn) / (2. * h);
+                    marks.push(d);
+                    m += d;
                 }
                 m
             }
         },
         {
             let s = spec.clone();
-            move || {
+            move |marks| {
                 let r = ql_exotics::price_worst_of_autocallable_aad(&s, 64, 4, 7).unwrap();
                 let rb = ql_models::rough::rbergomi_hybrid_mc_price(
                     Dual::<3>::variable(100.0, 0),
@@ -2027,6 +2063,15 @@ pub(super) fn benchmark_slv_autocall(scale: usize) -> ComparisonRow {
                     true,
                     7,
                 );
+                marks.push(r.price);
+                marks.extend_from_slice(&r.spot_deltas);
+                marks.extend_from_slice(&r.vegas);
+                marks.push(r.rate_rho);
+                for (i, row) in r.corr_cega.iter().enumerate() {
+                    marks.extend_from_slice(&row[..i]);
+                }
+                marks.push(rb.val);
+                marks.extend(rb.d);
                 r.price
                     + r.spot_deltas.iter().sum::<f64>()
                     + r.vegas.iter().sum::<f64>()
@@ -2064,640 +2109,430 @@ fn benchmark_frtb_spec<T: Real>(d1: T, d2: T, v1: T, v2: T) -> ql_xva::FrtbSaSpe
 }
 
 pub(super) fn benchmark_frtb_cvar_execution(scale: usize) -> ComparisonRow {
-    let spec = ql_portfolio::AlmgrenChrissSpec {
-        initial_inventory: 100.0,
-        horizon: 1.0,
-        num_steps: 16,
-        volatility: 0.2,
-        temporary_impact: 0.01,
-        permanent_impact: 0.001,
-        risk_aversion: 0.1,
-    };
-    run_comparison(
+    let execution = [0.2, 0.01, 0.001, 0.1];
+    let girr = [120_000., -80_000., 45_000., 30_000.];
+    fn utility<T: Real>(
+        [
+            volatility,
+            temporary_impact,
+            permanent_impact,
+            risk_aversion,
+        ]: [T; 4],
+    ) -> T {
+        ql_portfolio::almgren_chriss_execution(&ql_portfolio::AlmgrenChrissSpec {
+            initial_inventory: T::from_f64(100.),
+            horizon: T::one(),
+            num_steps: 16,
+            volatility,
+            temporary_impact,
+            permanent_impact,
+            risk_aversion,
+        })
+        .mean_variance_utility
+    }
+    fn margin<T: Real>([d1, d2, v1, v2]: [T; 4]) -> T {
+        ql_xva::compute_frtb_sa(&benchmark_frtb_spec(d1, d2, v1, v2)).sbm_med * T::from_f64(1e-4)
+    }
+    run_components_ordered(
         "24_frtb_sbm_ima_and_cvar_execution_aad",
-        "FRTB/CVaR and optimal execution KKT sensitivities",
+        "FRTB GIRR medium-scenario and Almgren–Chriss execution sensitivities",
         config(scale),
         1e-5,
-        {
-            let s = spec;
-            move || {
-                let h = 1e-6;
-                let base = ql_portfolio::almgren_chriss_execution(&s).mean_variance_utility;
-                let mut v_up = s;
-                let mut v_dn = s;
-                v_up.volatility += h;
-                v_dn.volatility -= h;
-                let mut t_up = s;
-                let mut t_dn = s;
-                t_up.temporary_impact += h;
-                t_dn.temporary_impact -= h;
-                let mut p_up = s;
-                let mut p_dn = s;
-                p_up.permanent_impact += h;
-                p_dn.permanent_impact -= h;
-                let mut r_up = s;
-                let mut r_dn = s;
-                r_up.risk_aversion += h;
-                r_dn.risk_aversion -= h;
-                let frtb = |d1: f64, d2: f64, v1: f64, v2: f64| {
-                    ql_xva::compute_frtb_sa(&benchmark_frtb_spec(d1, d2, v1, v2)).sbm_med * 1e-4
-                };
-                let frtb_base = frtb(120_000.0, -80_000.0, 45_000.0, 30_000.0);
-                let frtb_fd = (frtb(120_000.0 + 1e-3, -80_000.0, 45_000.0, 30_000.0)
-                    - frtb(120_000.0 - 1e-3, -80_000.0, 45_000.0, 30_000.0)
-                    + frtb(120_000.0, -80_000.0 + 1e-3, 45_000.0, 30_000.0)
-                    - frtb(120_000.0, -80_000.0 - 1e-3, 45_000.0, 30_000.0)
-                    + frtb(120_000.0, -80_000.0, 45_000.0 + 1e-3, 30_000.0)
-                    - frtb(120_000.0, -80_000.0, 45_000.0 - 1e-3, 30_000.0)
-                    + frtb(120_000.0, -80_000.0, 45_000.0, 30_000.0 + 1e-3)
-                    - frtb(120_000.0, -80_000.0, 45_000.0, 30_000.0 - 1e-3))
-                    / (2e-3);
-                base + frtb_base
-                    + frtb_fd
-                    + (ql_portfolio::almgren_chriss_execution(&v_up).mean_variance_utility
-                        - ql_portfolio::almgren_chriss_execution(&v_dn).mean_variance_utility
-                        + ql_portfolio::almgren_chriss_execution(&t_up).mean_variance_utility
-                        - ql_portfolio::almgren_chriss_execution(&t_dn).mean_variance_utility
-                        + ql_portfolio::almgren_chriss_execution(&p_up).mean_variance_utility
-                        - ql_portfolio::almgren_chriss_execution(&p_dn).mean_variance_utility
-                        + ql_portfolio::almgren_chriss_execution(&r_up).mean_variance_utility
-                        - ql_portfolio::almgren_chriss_execution(&r_dn).mean_variance_utility)
-                        / (2.0 * h)
-            }
+        false,
+        |marks| {
+            let base = utility(execution);
+            let charge = margin(girr);
+            marks.extend([base, charge]);
+            let mut derivatives = |point: [f64; 4], h: f64, eval: fn([f64; 4]) -> f64| {
+                let mut sum = 0.;
+                for i in 0..4 {
+                    let mut up = point;
+                    let mut down = point;
+                    up[i] += h;
+                    down[i] -= h;
+                    let p = eval(up);
+                    let m = eval(down);
+                    marks.push((p - m) / (2. * h));
+                    sum += p;
+                    sum -= m;
+                }
+                sum / (2. * h)
+            };
+            base + charge + derivatives(girr, 1e-3, margin) + derivatives(execution, 1e-6, utility)
         },
-        {
-            let s = spec;
-            move || {
-                type D = Dual<4>;
-                let sd = ql_portfolio::AlmgrenChrissSpec {
-                    initial_inventory: D::from_value(s.initial_inventory),
-                    horizon: D::from_value(s.horizon),
-                    num_steps: s.num_steps,
-                    volatility: D {
-                        val: s.volatility,
-                        d: [1.0, 0.0, 0.0, 0.0],
-                    },
-                    temporary_impact: D {
-                        val: s.temporary_impact,
-                        d: [0.0, 1.0, 0.0, 0.0],
-                    },
-                    permanent_impact: D {
-                        val: s.permanent_impact,
-                        d: [0.0, 0.0, 1.0, 0.0],
-                    },
-                    risk_aversion: D {
-                        val: s.risk_aversion,
-                        d: [0.0, 0.0, 0.0, 1.0],
-                    },
-                };
-                let u = ql_portfolio::almgren_chriss_execution(&sd).mean_variance_utility;
-                type F = Dual<4>;
-                let pos = benchmark_frtb_spec(
-                    F {
-                        val: 120_000.0,
-                        d: [1.0, 0.0, 0.0, 0.0],
-                    },
-                    F {
-                        val: -80_000.0,
-                        d: [0.0, 1.0, 0.0, 0.0],
-                    },
-                    F {
-                        val: 45_000.0,
-                        d: [0.0, 0.0, 1.0, 0.0],
-                    },
-                    F {
-                        val: 30_000.0,
-                        d: [0.0, 0.0, 0.0, 1.0],
-                    },
-                );
-                let frtb = ql_xva::compute_frtb_sa(&pos).sbm_med * F::from_value(1e-4);
-                u.val + u.d.iter().sum::<f64>() + frtb.val + frtb.d.iter().sum::<f64>()
-            }
+        |marks| {
+            let active =
+                |point: [f64; 4]| std::array::from_fn(|i| Dual::<4>::variable(point[i], i));
+            let u = utility(active(execution));
+            let charge = margin(active(girr));
+            marks.extend([u.val, charge.val]);
+            marks.extend(charge.d);
+            marks.extend(u.d);
+            u.val + u.d.iter().sum::<f64>() + charge.val + charge.d.iter().sum::<f64>()
         },
     )
 }
 
 pub(super) fn benchmark_vix_parisian_robust(scale: usize) -> ComparisonRow {
-    // Both closures exercise every API named in the comparison, including
-    // the Parisian and monotone-convex paths.
-    let vix_params = |v0: f64, kappa: f64, theta: f64, sigma: f64| ql_models::BatesParams {
-        heston: HestonParams {
-            v0,
-            kappa,
-            theta,
-            sigma_v: sigma,
-            rho: -0.6,
-        },
-        lambda: 0.1,
-        mu_j: -0.05,
-        sigma_j: 0.2,
-    };
-    let mono_times = vec![1.0, 2.0, 5.0];
-    let mono_rates = vec![0.02, 0.023, 0.028];
-    let cov = vec![vec![0.04, 0.01], vec![0.01, 0.09]];
-    let omega = vec![vec![0.01, 0.0], vec![0.0, 0.02]];
-    let mu = [0.06, 0.04];
-    let upper = [0.8, 0.8];
-    let cov_for_eval = cov.clone();
-    let omega_for_eval = omega.clone();
-    let robust_eval = move |returns: [f64; 2], bounds: [f64; 2]| {
-        let w = ql_portfolio::robust_markowitz_weights(&ql_portfolio::RobustMarkowitzSpec {
-            covariance: cov_for_eval.clone(),
-            return_uncertainty_cov: omega_for_eval.clone(),
+    fn vix<T: Real>([v0, kappa, theta, sigma_v]: [T; 4]) -> [T; 3] {
+        let p = ql_models::BatesParams {
+            heston: HestonParams {
+                v0,
+                kappa,
+                theta,
+                sigma_v,
+                rho: T::from_f64(-0.6),
+            },
+            lambda: T::from_f64(0.1),
+            mu_j: T::from_f64(-0.05),
+            sigma_j: T::from_f64(0.2),
+        };
+        let v = ql_models::heston_bates_vix_future_and_option_price(
+            &p,
+            T::one(),
+            30. / 365.,
+            T::from_f64(0.2),
+            T::from_f64(0.98),
+        );
+        assert!(v.vix_future.val() > 0., "missing VIX future");
+        [v.vix_future, v.call_price, v.put_price]
+    }
+    fn parisian<T: Real>([spot, vol, rate, window_duration]: [T; 4]) -> T {
+        price_parisian_option_mc_ad(
+            &ParisianBarrierOptionSpec {
+                option_type: OptionType::Call,
+                barrier_type: BarrierType::DownOut,
+                clock_kind: ExcursionClockKind::ParisianConsecutive,
+                spot,
+                strike: T::from_f64(100.),
+                barrier: T::from_f64(90.),
+                rebate: T::zero(),
+                window_duration,
+                rate,
+                div_yield: T::zero(),
+                vol,
+                expiry: T::one(),
+            },
+            64,
+            16,
+            0.01,
+            23,
+        )
+    }
+    fn robust<T: Real>(returns: [T; 2], bounds: [T; 2]) -> Vec<T> {
+        let c = T::from_f64;
+        ql_portfolio::robust_markowitz_weights(&ql_portfolio::RobustMarkowitzSpec {
+            covariance: vec![vec![c(0.04), c(0.01)], vec![c(0.01), c(0.09)]],
+            return_uncertainty_cov: vec![vec![c(0.01), c(0.)], vec![c(0.), c(0.02)]],
             expected_returns: returns.to_vec(),
-            risk_aversion: 3.0,
-            uncertainty_radius: 0.1,
-            lower_bounds: vec![0.0, 0.0],
+            risk_aversion: c(3.),
+            uncertainty_radius: c(0.1),
+            lower_bounds: vec![c(0.); 2],
             upper_bounds: bounds.to_vec(),
-        });
-        w.iter()
-            .enumerate()
-            .map(|(i, x)| (i + 1) as f64 * x)
+        })
+    }
+    let mono = |marks: &mut Vec<f64>| {
+        let curve = MonotoneConvexZeroCurve::new(
+            date(2024, 1, 1),
+            vec![1., 2., 5.],
+            vec![0.02, 0.023, 0.028],
+        );
+        [0.5, 1.5, 3.]
+            .iter()
+            .map(|&t| curve.zero_rate(t))
+            .inspect(|&z| marks.push(z))
             .sum::<f64>()
     };
-    let parisian = ParisianBarrierOptionSpec {
-        option_type: OptionType::Call,
-        barrier_type: BarrierType::DownOut,
-        clock_kind: ExcursionClockKind::ParisianConsecutive,
-        spot: 100.0,
-        strike: 100.0,
-        barrier: 90.0,
-        rebate: 0.0,
-        window_duration: 0.20,
-        rate: 0.02,
-        div_yield: 0.0,
-        vol: 0.20,
-        expiry: 1.0,
-    };
-    let parisian_paths = 64;
-    let parisian_steps = 16;
-    run_comparison(
+    let vix_inputs = [0.04, 1.5, 0.04, 0.3];
+    let parisian_inputs = [100., 0.20, 0.02, 0.20];
+    let mu = [0.06, 0.04];
+    let upper = [0.8, 0.8];
+    run_components_ordered(
         "25_monotone_convex_vix_parisian_robust_aad",
         "monotone-convex curve plus VIX/Parisian and robust Markowitz AD",
         config(scale),
         1e-4,
-        {
-            let mono_times = mono_times.clone();
-            let mono_rates = mono_rates.clone();
-            move || {
-                let mono = MonotoneConvexZeroCurve::new(
-                    date(2024, 1, 1),
-                    mono_times.clone(),
-                    mono_rates.clone(),
-                );
-                let mono_score = [0.5, 1.5, 3.0]
-                    .iter()
-                    .map(|&t| mono.zero_rate(t).val())
-                    .sum::<f64>();
-                let p = vix_params(0.04, 1.5, 0.04, 0.3);
-                let h = 1e-5;
-                let base = ql_models::heston_bates_vix_future_and_option_price(
-                    &p,
-                    1.0,
-                    30.0 / 365.0,
-                    0.2,
-                    0.98,
-                );
-                let mut sum = mono_score + base.vix_future + base.call_price + base.put_price;
-                for (j, bump) in [(0, h), (1, h), (2, h), (3, h)] {
-                    let mut up = [0.04, 1.5, 0.04, 0.3];
-                    let mut dn = up;
-                    up[j] += bump;
-                    dn[j] -= bump;
-                    let a = ql_models::heston_bates_vix_future_and_option_price(
-                        &vix_params(up[0], up[1], up[2], up[3]),
-                        1.0,
-                        30.0 / 365.0,
-                        0.2,
-                        0.98,
-                    );
-                    let b = ql_models::heston_bates_vix_future_and_option_price(
-                        &vix_params(dn[0], dn[1], dn[2], dn[3]),
-                        1.0,
-                        30.0 / 365.0,
-                        0.2,
-                        0.98,
-                    );
-                    let fd = (a.vix_future + a.call_price + a.put_price
-                        - b.vix_future
-                        - b.call_price
-                        - b.put_price)
-                        / (2.0 * bump);
-                    sum += fd;
-                }
-                for j in 0..4 {
-                    let mut up = parisian;
-                    let mut dn = parisian;
-                    match j {
-                        0 => {
-                            up.spot += h;
-                            dn.spot -= h;
-                        }
-                        1 => {
-                            up.vol += h;
-                            dn.vol -= h;
-                        }
-                        2 => {
-                            up.rate += h;
-                            dn.rate -= h;
-                        }
-                        _ => {
-                            up.window_duration += h;
-                            dn.window_duration -= h;
-                        }
-                    }
-                    let vp =
-                        price_parisian_option_mc_ad(&up, parisian_paths, parisian_steps, 0.01, 23);
-                    let vm =
-                        price_parisian_option_mc_ad(&dn, parisian_paths, parisian_steps, 0.01, 23);
-                    let fd = (vp - vm).val() / (2.0 * h);
-                    sum += fd;
-                }
-                let p0 = price_parisian_option_mc_ad(
-                    &parisian,
-                    parisian_paths,
-                    parisian_steps,
-                    0.01,
-                    23,
-                );
-                sum += p0.val();
-                let h = 1e-5;
-                let mut robust = robust_eval(mu, upper);
-                for j in 0..2 {
-                    let mut up = mu;
-                    let mut dn = mu;
-                    up[j] += h;
-                    dn[j] -= h;
-                    robust += (robust_eval(up, upper) - robust_eval(dn, upper)) / (2.0 * h);
-                }
-                for j in 0..2 {
-                    let mut up = upper;
-                    let mut dn = upper;
-                    up[j] += h;
-                    dn[j] -= h;
-                    robust += (robust_eval(mu, up) - robust_eval(mu, dn)) / (2.0 * h);
-                }
-                sum + robust
+        false,
+        |marks| {
+            let mono_score = mono(marks);
+            let base = vix(vix_inputs);
+            marks.extend_from_slice(&base);
+            let mut sum = mono_score + base[0] + base[1] + base[2];
+            let h = 1e-5;
+            for j in 0..4 {
+                let mut up = vix_inputs;
+                let mut dn = vix_inputs;
+                up[j] += h;
+                dn[j] -= h;
+                let (a, b) = (vix(up), vix(dn));
+                marks.extend(a.iter().zip(&b).map(|(p, m)| (p - m) / (2. * h)));
+                sum += (a[0] + a[1] + a[2] - b[0] - b[1] - b[2]) / (2. * h);
             }
+            for j in 0..4 {
+                let mut up = parisian_inputs;
+                let mut dn = parisian_inputs;
+                up[j] += h;
+                dn[j] -= h;
+                let fd = (parisian(up) - parisian(dn)) / (2. * h);
+                marks.push(fd);
+                sum += fd;
+            }
+            let p = parisian(parisian_inputs);
+            marks.push(p);
+            sum += p;
+            sum + weight_bumps(marks, 0., mu, upper, robust)
         },
-        {
-            let mono_times = mono_times.clone();
-            let mono_rates = mono_rates.clone();
-            move || {
-                type D = Dual<4>;
-                let mono = MonotoneConvexZeroCurve::new(
-                    date(2024, 1, 1),
-                    mono_times.clone(),
-                    mono_rates.clone(),
-                );
-                let mono_score = [0.5, 1.5, 3.0]
-                    .iter()
-                    .map(|&t| mono.zero_rate(t).val())
-                    .sum::<f64>();
-                let p = ql_models::BatesParams {
-                    heston: HestonParams {
-                        v0: D::variable(0.04, 0),
-                        kappa: D::variable(1.5, 1),
-                        theta: D::variable(0.04, 2),
-                        sigma_v: D::variable(0.3, 3),
-                        rho: D::from_value(-0.6),
-                    },
-                    lambda: D::from_value(0.1),
-                    mu_j: D::from_value(-0.05),
-                    sigma_j: D::from_value(0.2),
-                };
-                let v = ql_models::heston_bates_vix_future_and_option_price(
-                    &p,
-                    D::from_value(1.0),
-                    30.0 / 365.0,
-                    D::from_value(0.2),
-                    D::from_value(0.98),
-                );
-                let parisian = ParisianBarrierOptionSpec {
-                    option_type: OptionType::Call,
-                    barrier_type: BarrierType::DownOut,
-                    clock_kind: ExcursionClockKind::ParisianConsecutive,
-                    spot: D::variable(100.0, 0),
-                    strike: D::from_value(100.0),
-                    barrier: D::from_value(90.0),
-                    rebate: D::from_value(0.0),
-                    window_duration: D::variable(0.20, 1),
-                    rate: D::variable(0.02, 2),
-                    div_yield: D::from_value(0.0),
-                    vol: D::variable(0.20, 3),
-                    expiry: D::from_value(1.0),
-                };
-                let px = price_parisian_option_mc_ad(
-                    &parisian,
-                    parisian_paths,
-                    parisian_steps,
-                    0.01,
-                    23,
-                );
-                let returns = mu
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &x)| D::variable(x, i))
-                    .collect::<Vec<_>>();
-                let bounds = upper
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &x)| D::variable(x, 2 + i))
-                    .collect::<Vec<_>>();
-                let w =
-                    ql_portfolio::robust_markowitz_weights(&ql_portfolio::RobustMarkowitzSpec {
-                        covariance: cov
-                            .iter()
-                            .map(|row| row.iter().map(|&x| D::from_value(x)).collect())
-                            .collect(),
-                        return_uncertainty_cov: omega
-                            .iter()
-                            .map(|row| row.iter().map(|&x| D::from_value(x)).collect())
-                            .collect(),
-                        expected_returns: returns,
-                        risk_aversion: D::from_value(3.0),
-                        uncertainty_radius: D::from_value(0.1),
-                        lower_bounds: vec![D::from_value(0.0); 2],
-                        upper_bounds: bounds,
-                    });
-                let robust = w
-                    .iter()
-                    .enumerate()
-                    .map(|(i, x)| (i + 1) as f64 * (x.val + x.d.iter().sum::<f64>()))
-                    .sum::<f64>();
-                mono_score
-                    + v.vix_future.val
-                    + v.call_price.val
-                    + v.put_price.val
-                    + v.vix_future.d.iter().sum::<f64>()
-                    + v.call_price.d.iter().sum::<f64>()
-                    + v.put_price.d.iter().sum::<f64>()
-                    + px.val
-                    + px.d.iter().sum::<f64>()
-                    + robust
+        |marks| {
+            type D = Dual<4>;
+            let mono_score = mono(marks);
+            let values = vix(std::array::from_fn(|i| D::variable(vix_inputs[i], i)));
+            record_dual_rows(marks, &values);
+            let [future, call, put] = values;
+            // Keep the historical AD sum in spot/window/rate/vol order,
+            // but compare each partial in the FD order spot/vol/rate/window.
+            let p = parisian(std::array::from_fn(|i| D::variable(parisian_inputs[i], i)));
+            marks.extend(p.d);
+            marks.push(p.val);
+            let w = robust(
+                std::array::from_fn(|i| D::variable(mu[i], i)),
+                std::array::from_fn(|i| D::variable(upper[i], i + 2)),
+            );
+            record_dual_rows(marks, &w);
+            let robust_score = w
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (i + 1) as f64 * (x.val + x.d.iter().sum::<f64>()))
+                .sum::<f64>();
+            mono_score
+                + future.val
+                + call.val
+                + put.val
+                + future.d.iter().sum::<f64>()
+                + call.d.iter().sum::<f64>()
+                + put.d.iter().sum::<f64>()
+                + p.val
+                + [p.d[0], p.d[3], p.d[2], p.d[1]].iter().sum::<f64>()
+                + robust_score
+        },
+    )
+}
+
+// Each group has four independent inputs. Retain its unweighted prices and
+// partials while leaving the original sequence of up/down calls and sums intact.
+type ScalarGroup = fn([f64; 4], &mut Vec<f64>) -> f64;
+
+fn compare_four_factor_groups(
+    label: (&'static str, &'static str),
+    scale: usize,
+    points: [[f64; 4]; 4],
+    steps: [[f64; 4]; 4],
+    groups: [ScalarGroup; 4],
+    dual: impl Fn([[Dual<4>; 4]; 4], &mut Vec<Dual<4>>) -> f64,
+) -> ComparisonRow {
+    let (mut plus, mut minus, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+    run_components_ordered(
+        label.0,
+        label.1,
+        config(scale),
+        1e-4,
+        false,
+        |marks| {
+            let mut checksum = groups[0](points[0], marks);
+            for k in 1..4 {
+                checksum += groups[k](points[k], marks);
             }
+            let n = marks.len();
+            for lane in 0..4 {
+                for k in 0..4 {
+                    let h = steps[k][lane];
+                    let mut up = points[k];
+                    let mut dn = points[k];
+                    up[lane] += h;
+                    dn[lane] -= h;
+                    plus.clear();
+                    minus.clear();
+                    let p = groups[k](up, &mut plus);
+                    let m = groups[k](dn, &mut minus);
+                    assert_eq!(plus.len(), minus.len());
+                    marks.extend(plus.iter().zip(&minus).map(|(a, b)| (a - b) / (2. * h)));
+                    checksum += (p - m) / (2. * h);
+                }
+                assert_eq!(marks.len(), n * (lane + 2));
+            }
+            checksum
+        },
+        |marks| {
+            rows.clear();
+            let checksum = dual(points.map(dual4_variables), &mut rows);
+            record_dual_rows(marks, &rows);
+            checksum
         },
     )
 }
 
 pub(super) fn benchmark_double_heston_tarf_coco_hrp(scale: usize) -> ComparisonRow {
-    let cfg = config(scale);
-    let h = 1e-5;
-    let tarf_paths = 64;
-    let eval_dh = |x: [f64; 4]| {
+    fn double_heston<T: Real>(x: [T; 4], marks: &mut Vec<T>) -> T {
+        let c = T::from_f64;
         let p = ql_models::DoubleHestonParams {
             factor1: HestonParams {
                 v0: x[0],
-                kappa: 1.4,
+                kappa: c(1.4),
                 theta: x[1],
-                sigma_v: 0.3,
-                rho: -0.7,
+                sigma_v: c(0.3),
+                rho: c(-0.7),
             },
             factor2: HestonParams {
                 v0: x[2],
-                kappa: 2.0,
-                theta: 0.01,
+                kappa: c(2.0),
+                theta: c(0.01),
                 sigma_v: x[3],
-                rho: -0.3,
+                rho: c(-0.3),
             },
         };
-        ql_models::double_heston_cos_price(100.0, 100.0, 1.0, 0.03, 0.0, &p, 64, 10.0, true)
-    };
-    let eval_tarf = |x: [f64; 4]| {
-        ql_fx::price_fx_tarf_mc_ad(
+        let pv = ql_models::double_heston_cos_price(
+            c(100.),
+            c(100.),
+            c(1.),
+            c(0.03),
+            c(0.),
+            &p,
+            64,
+            10.,
+            true,
+        );
+        marks.push(pv);
+        pv
+    }
+    fn tarf<T: Real>(x: [T; 4], marks: &mut Vec<T>) -> T {
+        let c = T::from_f64;
+        let pv = ql_fx::price_fx_tarf_mc_ad(
             &ql_fx::FxTarfSpec {
-                notional: 1.0,
+                notional: T::one(),
                 spot: x[0],
-                strike: 1.0,
+                strike: T::one(),
                 r_dom: x[1],
-                r_for: 0.01,
+                r_for: c(0.01),
                 vol: x[2],
                 fixing_times: vec![0.25, 0.5, 0.75, 1.0, 1.25, 1.5],
                 target_profit: x[3],
-                downside_leverage: 1.5,
+                downside_leverage: c(1.5),
                 is_exporter_call: true,
                 cap_convention: ql_fx::FxTarfCapConvention::ExactCap,
                 smoothing_eps: 1e-3,
             },
-            tarf_paths,
+            64,
             7,
         )
-        .npv
-    };
-    let eval_coco = |x: [f64; 4]| {
-        ql_fixed_income::price_coco_bond_ds(&ql_fixed_income::CocoBondSpec {
-            face_value: 100.0,
-            coupon_rate: 0.05,
+        .npv;
+        marks.push(pv);
+        pv
+    }
+    fn coco<T: Real>(x: [T; 4], marks: &mut Vec<T>) -> T {
+        let c = T::from_f64;
+        let pv = ql_fixed_income::price_coco_bond_ds(&ql_fixed_income::CocoBondSpec {
+            face_value: c(100.),
+            coupon_rate: c(0.05),
             coupon_times: vec![0.5, 1.0, 1.5, 2.0],
-            maturity: 2.0,
+            maturity: 2.,
             rate: x[0],
             credit_spread: x[1],
             spot: x[2],
-            trigger_barrier: 60.0,
-            div_yield: 0.01,
+            trigger_barrier: c(60.),
+            div_yield: c(0.01),
             eq_vol: x[3],
             trigger_payoff: ql_fixed_income::CocoTriggerPayoff::WriteDown {
-                recovery_fraction: 0.4,
+                recovery_fraction: c(0.4),
             },
         })
-        .dirty_price
-    };
-    let eval_port = |x: [f64; 4]| {
+        .dirty_price;
+        marks.push(pv);
+        pv
+    }
+    fn portfolio<T: Real>(x: [T; 4], marks: &mut Vec<T>) -> T {
+        let c = T::from_f64;
         let cov = vec![vec![x[0], x[1]], vec![x[1], x[2]]];
         let w = ql_portfolio::hierarchical_risk_parity_weights(&cov);
         let exec = ql_portfolio::multi_asset_almgren_chriss_execution(
             &ql_portfolio::MultiAssetAlmgrenChrissSpec {
-                initial_inventory: vec![1000.0, 600.0],
-                horizon: 1.0,
+                initial_inventory: vec![c(1000.), c(600.)],
+                horizon: T::one(),
                 num_steps: 6,
                 covariance: cov,
-                temporary_impact: vec![vec![1e-4, 2e-5], vec![2e-5, 1.5e-4]],
-                permanent_impact: vec![vec![5e-5, 0.0], vec![0.0, 5e-5]],
+                temporary_impact: vec![vec![c(1e-4), c(2e-5)], vec![c(2e-5), c(1.5e-4)]],
+                permanent_impact: vec![vec![c(5e-5), c(0.)], vec![c(0.), c(5e-5)]],
                 risk_aversion: x[3],
             },
         );
-        w[0] + 2.0 * w[1] + 1e-4 * exec.mean_variance_utility
-    };
-    let dh0 = [0.04, 0.04, 0.01, 0.20];
-    let tarf0 = [1.05, 0.02, 0.12, 0.15];
-    let coco0 = [0.03, 0.015, 100.0, 0.25];
-    let port0 = [0.04, 0.01, 0.09, 1e-5];
-    let baseline = || {
-        let bdh0 = eval_dh(dh0);
-        let bt0 = eval_tarf(tarf0);
-        let bc0 = eval_coco(coco0);
-        let bp0 = eval_port(port0);
-        let mut total = bdh0 + bt0 + bc0 + bp0;
-        for i in 0..4 {
-            let mut up = dh0;
-            let mut dn = dh0;
-            up[i] += h;
-            dn[i] -= h;
-            let ddh = (eval_dh(up) - eval_dh(dn)) / (2.0 * h);
-            total += ddh;
+        marks.extend([w[0], w[1], exec.mean_variance_utility]);
+        w[0] + w[1] * 2. + exec.mean_variance_utility * 1e-4
+    }
 
-            let mut up = tarf0;
-            let mut dn = tarf0;
-            up[i] += h;
-            dn[i] -= h;
-            let dt = (eval_tarf(up) - eval_tarf(dn)) / (2.0 * h);
-            total += dt;
-
-            let mut up = coco0;
-            let mut dn = coco0;
-            up[i] += h;
-            dn[i] -= h;
-            let dc = (eval_coco(up) - eval_coco(dn)) / (2.0 * h);
-            total += dc;
-
-            let mut up = port0;
-            let mut dn = port0;
-            up[i] += h;
-            dn[i] -= h;
-            let dp = (eval_port(up) - eval_port(dn)) / (2.0 * h);
-            total += dp;
-        }
-        total
-    };
-    let sota = || {
-        type D = Dual<4>;
-        let p = ql_models::DoubleHestonParams {
-            factor1: HestonParams {
-                v0: D::variable(dh0[0], 0),
-                kappa: D::from_value(1.4),
-                theta: D::variable(dh0[1], 1),
-                sigma_v: D::from_value(0.3),
-                rho: D::from_value(-0.7),
-            },
-            factor2: HestonParams {
-                v0: D::variable(dh0[2], 2),
-                kappa: D::from_value(2.0),
-                theta: D::from_value(0.01),
-                sigma_v: D::variable(dh0[3], 3),
-                rho: D::from_value(-0.3),
-            },
-        };
-        let dh = ql_models::double_heston_cos_price(
-            D::from_value(100.0),
-            D::from_value(100.0),
-            D::from_value(1.0),
-            D::from_value(0.03),
-            D::from_value(0.0),
-            &p,
-            64,
-            10.0,
-            true,
-        );
-        let tarf = ql_fx::price_fx_tarf_mc_ad(
-            &ql_fx::FxTarfSpec {
-                notional: D::from_value(1.0),
-                spot: D::variable(tarf0[0], 0),
-                strike: D::from_value(1.0),
-                r_dom: D::variable(tarf0[1], 1),
-                r_for: D::from_value(0.01),
-                vol: D::variable(tarf0[2], 2),
-                fixing_times: vec![0.25, 0.5, 0.75, 1.0, 1.25, 1.5],
-                target_profit: D::variable(tarf0[3], 3),
-                downside_leverage: D::from_value(1.5),
-                is_exporter_call: true,
-                cap_convention: ql_fx::FxTarfCapConvention::ExactCap,
-                smoothing_eps: 1e-3,
-            },
-            tarf_paths,
-            7,
-        )
-        .npv;
-        let coco = ql_fixed_income::price_coco_bond_ds(&ql_fixed_income::CocoBondSpec {
-            face_value: D::from_value(100.0),
-            coupon_rate: D::from_value(0.05),
-            coupon_times: vec![0.5, 1.0, 1.5, 2.0],
-            maturity: 2.0,
-            rate: D::variable(coco0[0], 0),
-            credit_spread: D::variable(coco0[1], 1),
-            spot: D::variable(coco0[2], 2),
-            trigger_barrier: D::from_value(60.0),
-            div_yield: D::from_value(0.01),
-            eq_vol: D::variable(coco0[3], 3),
-            trigger_payoff: ql_fixed_income::CocoTriggerPayoff::WriteDown {
-                recovery_fraction: D::from_value(0.4),
-            },
-        })
-        .dirty_price;
-        let cov = vec![
-            vec![D::variable(port0[0], 0), D::variable(port0[1], 1)],
-            vec![D::variable(port0[1], 1), D::variable(port0[2], 2)],
-        ];
-        let w = ql_portfolio::hierarchical_risk_parity_weights(&cov);
-        let exec = ql_portfolio::multi_asset_almgren_chriss_execution(
-            &ql_portfolio::MultiAssetAlmgrenChrissSpec {
-                initial_inventory: vec![D::from_value(1000.0), D::from_value(600.0)],
-                horizon: D::from_value(1.0),
-                num_steps: 6,
-                covariance: cov,
-                temporary_impact: vec![
-                    vec![D::from_value(1e-4), D::from_value(2e-5)],
-                    vec![D::from_value(2e-5), D::from_value(1.5e-4)],
-                ],
-                permanent_impact: vec![
-                    vec![D::from_value(5e-5), D::from_value(0.0)],
-                    vec![D::from_value(0.0), D::from_value(5e-5)],
-                ],
-                risk_aversion: D::variable(port0[3], 3),
-            },
-        );
-        let port = w[0] + w[1] * 2.0 + exec.mean_variance_utility * 1e-4;
-        let sdh = dh.val + dh.d.iter().sum::<f64>();
-        let st = tarf.val + tarf.d.iter().sum::<f64>();
-        let sc = coco.val + coco.d.iter().sum::<f64>();
-        let sp = port.val + port.d.iter().sum::<f64>();
-        sdh + st + sc + sp
-    };
-    run_comparison(
-        "26_double_heston_tarf_coco_hrp_aad",
-        "Double Heston/TARF/CoCo/HRP single-pass AD",
-        cfg,
-        1e-4,
-        baseline,
-        sota,
+    let points = [
+        [0.04, 0.04, 0.01, 0.20],
+        [1.05, 0.02, 0.12, 0.15],
+        [0.03, 0.015, 100., 0.25],
+        [0.04, 0.01, 0.09, 1e-5],
+    ];
+    let mut steps = [[1e-5; 4]; 4];
+    // Resolve the TARF smoothing transition of width 1e-3.
+    steps[1] = [1e-6; 4];
+    // Bump risk aversion by 1% of its level for the unscaled utility derivative.
+    steps[3][3] = 1e-7;
+    compare_four_factor_groups(
+        (
+            "26_double_heston_tarf_coco_hrp_aad",
+            "Double Heston/TARF/CoCo/HRP single-pass AD",
+        ),
+        scale,
+        points,
+        steps,
+        [double_heston, tarf, coco, portfolio],
+        |x, marks| {
+            let score = |v: Dual<4>| v.val + v.d.iter().sum::<f64>();
+            score(double_heston(x[0], marks))
+                + score(tarf(x[1], marks))
+                + score(coco(x[2], marks))
+                + score(portfolio(x[3], marks))
+        },
     )
 }
 
 pub fn benchmark_jy_tba_bergomi_nco(scale: usize) -> ComparisonRow {
-    let cfg = config(scale);
-    let d = date(2024, 1, 1);
-    let eval_jy = |x: [f64; 4]| {
-        let dc = FlatForwardCurve::new(d, 0.025);
-        let ic = ZeroInflationCurve::new(d, 100.0, vec![1.0, 2.0, 5.0, 10.0], vec![0.02; 4], None);
-        let ins = YoYInflationCapFloor {
-            notional: 1.0,
+    fn inflation<T: Real>(x: [T; 4], marks: &mut Vec<T>) -> T {
+        let c = T::from_f64;
+        let d = date(2024, 1, 1);
+        let dc = FlatForwardCurve::new(d, c(0.025));
+        let ic = ZeroInflationCurve::new(d, 100., vec![1., 2., 5., 10.], vec![c(0.02); 4], None);
+        let cap = YoYInflationCapFloor {
+            notional: T::one(),
             maturity_years: 10,
-            cap_rate: Some(0.025),
+            cap_rate: Some(c(0.025)),
             floor_rate: None,
-            gearing: 1.0,
-            spread: 0.0,
+            gearing: T::one(),
+            spread: T::zero(),
             cap_floor_type: YoYInflationCapFloorType::Cap,
         };
-        let p = JarrowYildirimParams {
-            a_nom: 0.1,
+        let params = JarrowYildirimParams {
+            a_nom: c(0.1),
             sigma_nom: x[0],
-            a_real: 0.08,
+            a_real: c(0.08),
             sigma_real: x[1],
             sigma_cpi: x[2],
-            rho_nom_real: 0.2,
-            rho_nom_cpi: 0.1,
+            rho_nom_real: c(0.2),
+            rho_nom_cpi: c(0.1),
             rho_real_cpi: x[3],
         };
-        price_yoy_capfloor_jarrow_yildirim(&ins, &dc, &ic, &p)
-            .0
-            .val()
-    };
-    let eval_mbs = |x: [f64; 4]| {
-        let c = FlatForwardCurve::new(d, 0.03);
-        let roll = ql_fixed_income::analyze_tba_dollar_roll(&ql_fixed_income::TbaDollarRollSpec {
+        let pv = price_yoy_capfloor_jarrow_yildirim(&cap, &dc, &ic, &params).0;
+        marks.push(pv);
+        pv
+    }
+    fn mortgages<T: Real>(x: [T; 4], marks: &mut Vec<T>) -> [T; 2] {
+        let c = T::from_f64;
+        let roll = analyze_tba_dollar_roll(&TbaDollarRollSpec {
             front_clean_price: x[0],
             back_clean_price: x[1],
-            wac: 0.04,
-            pass_through_rate: 0.035,
+            wac: c(0.04),
+            pass_through_rate: c(0.035),
             remaining_months: 120,
             front_accrued_fraction: 0.5,
             back_accrued_fraction: 0.5,
@@ -2705,273 +2540,125 @@ pub fn benchmark_jy_tba_bergomi_nco(scale: usize) -> ComparisonRow {
             assumed_cpr: x[2],
             repo_rate: x[3],
         });
-        let m = ql_fixed_income::SpecifiedPoolMbsSpec {
-            original_balance: 100.0,
-            wac: 0.04,
-            pass_through_rate: 0.035,
-            term_months: 120,
-            seasoning_months: 30,
-            cpr_min: 0.02,
-            cpr_max: x[2],
-            refi_slope: 2.0,
-            refi_inflection: 0.0,
-            primary_secondary_spread: 0.01,
-            cdr: 0.002,
-            loss_severity: 0.4,
-        };
-        roll.net_roll_advantage.val()
-            + ql_fixed_income::price_specified_pool_mbs(&m, &c, x[3])
-                .pv
-                .val()
-                * 1e-3
-    };
-    let eval_bg_fx = |x: [f64; 4]| {
-        let p = ql_models::Bergomi2FParams {
-            xi0: x[0],
-            omega: x[1],
-            theta: 0.5,
-            k1: 1.0,
-            k2: 2.0,
-            rho12: 0.25,
-            rho_s1: x[2],
-            rho_s2: -0.3,
-        };
-        let mut z = 0.0;
-        for i in 0..16 {
-            z += ql_models::bergomi_2f_implied_vol_bg(
-                &p,
-                100.0,
-                100.0 * (0.7 + 0.04 * i as f64),
-                1.0,
-            )
-            .val();
-        }
-        let fx = FxVannaVolgaSmile::new(
-            100.0,
-            0.02,
-            0.01,
-            1.0,
-            FxSmileQuote {
-                atm_vol: x[3],
-                rr_25d: 0.0,
-                bf_25d: 0.0,
-            },
-        );
-        z + fx.price_double_no_touch(90.0, 110.0).val()
-            + fx.price_digital_cash_dom(100.0, true).val()
-    };
-    let eval_nco = |x: [f64; 4]| {
-        let ret = (0..16)
-            .map(|i| {
-                vec![
-                    0.01 * ((i % 4) as f64 + 1.0) * x[3],
-                    0.02 * ((i % 3) as f64 - 1.0),
-                    0.01 * ((i % 5) as f64 - 2.0),
-                    0.03 * ((i % 2) as f64 - 0.5),
-                ]
-            })
-            .collect::<Vec<_>>();
-        let g = ql_portfolio::gerber_covariance_matrix(&ret, 0.5, 1e-3).unwrap();
-        let c = vec![
-            vec![x[0], x[1], 0.0, 0.0],
-            vec![x[1], 0.09, 0.0, 0.0],
-            vec![0.0, 0.0, x[2], 0.01],
-            vec![0.0, 0.0, 0.01, 0.16],
-        ];
-        let w = ql_portfolio::nested_clustered_optimization_weights(
-            &ql_portfolio::NestedClusteredOptimizationSpec {
-                covariance: c,
-                expected_returns: None,
-                risk_aversion: 1.0,
-                num_clusters: 2,
-            },
-        );
-        w[0] + w[1] * 2.0 + w[2] * 3.0 + w[3] * 4.0 + g[0][0] + g[0][1]
-    };
-    let x0 = [
-        [0.01, 0.015, 0.012, -0.2],
-        [99.0, 98.5, 0.06, 0.02],
-        [0.04, 0.4, -0.5, 0.2],
-        [0.04, 0.01, 0.09, 0.01],
-    ];
-    let checksum = || {
-        let h = 1e-5;
-        let mut total = eval_jy(x0[0]) + eval_mbs(x0[1]) + eval_bg_fx(x0[2]) + eval_nco(x0[3]);
-        for i in 0..4 {
-            let mut up = x0[0];
-            let mut dn = x0[0];
-            up[i] += h;
-            dn[i] -= h;
-            total += (eval_jy(up) - eval_jy(dn)) / (2.0 * h);
-            let mut up = x0[1];
-            let mut dn = x0[1];
-            up[i] += h;
-            dn[i] -= h;
-            total += (eval_mbs(up) - eval_mbs(dn)) / (2.0 * h);
-            let mut up = x0[2];
-            let mut dn = x0[2];
-            up[i] += h;
-            dn[i] -= h;
-            total += (eval_bg_fx(up) - eval_bg_fx(dn)) / (2.0 * h);
-            let mut up = x0[3];
-            let mut dn = x0[3];
-            up[i] += h;
-            dn[i] -= h;
-            total += (eval_nco(up) - eval_nco(dn)) / (2.0 * h);
-        }
-        total
-    };
-    let sota = || {
-        type D = Dual<4>;
-        let dc = FlatForwardCurve::new(d, D::from_value(0.025));
-        let ic = ZeroInflationCurve::new(
-            d,
-            100.0,
-            vec![1.0, 2.0, 5.0, 10.0],
-            vec![D::from_value(0.02); 4],
-            None,
-        );
-        let ins = YoYInflationCapFloor {
-            notional: D::from_value(1.0),
-            maturity_years: 10,
-            cap_rate: Some(D::from_value(0.025)),
-            floor_rate: None,
-            gearing: D::one(),
-            spread: D::zero(),
-            cap_floor_type: YoYInflationCapFloorType::Cap,
-        };
-        let jy = price_yoy_capfloor_jarrow_yildirim(
-            &ins,
-            &dc,
-            &ic,
-            &JarrowYildirimParams {
-                a_nom: D::from_value(0.1),
-                sigma_nom: D::variable(x0[0][0], 0),
-                a_real: D::from_value(0.08),
-                sigma_real: D::variable(x0[0][1], 1),
-                sigma_cpi: D::variable(x0[0][2], 2),
-                rho_nom_real: D::from_value(0.2),
-                rho_nom_cpi: D::from_value(0.1),
-                rho_real_cpi: D::variable(x0[0][3], 3),
-            },
-        )
-        .0;
-        let mb = analyze_tba_dollar_roll(&TbaDollarRollSpec::<D> {
-            front_clean_price: D::variable(x0[1][0], 0),
-            back_clean_price: D::variable(x0[1][1], 1),
-            wac: D::from_value(0.04),
-            pass_through_rate: D::from_value(0.035),
-            remaining_months: 120,
-            front_accrued_fraction: 0.5,
-            back_accrued_fraction: 0.5,
-            roll_period_years: 1.0,
-            assumed_cpr: D::variable(x0[1][2], 2),
-            repo_rate: D::variable(x0[1][3], 3),
-        });
         let pool = price_specified_pool_mbs(
-            &SpecifiedPoolMbsSpec::<D> {
-                original_balance: D::from_value(100.0),
-                wac: D::from_value(0.04),
-                pass_through_rate: D::from_value(0.035),
+            &SpecifiedPoolMbsSpec {
+                original_balance: c(100.),
+                wac: c(0.04),
+                pass_through_rate: c(0.035),
                 term_months: 120,
                 seasoning_months: 30,
-                cpr_min: D::from_value(0.02),
-                cpr_max: D::variable(x0[1][2], 2),
-                refi_slope: D::from_value(2.0),
-                refi_inflection: D::zero(),
-                primary_secondary_spread: D::from_value(0.01),
-                cdr: D::from_value(0.002),
-                loss_severity: D::from_value(0.4),
+                cpr_min: c(0.02),
+                cpr_max: x[2],
+                refi_slope: c(2.),
+                refi_inflection: T::zero(),
+                primary_secondary_spread: c(0.01),
+                cdr: c(0.002),
+                loss_severity: c(0.4),
             },
-            &FlatForwardCurve::new(d, D::from_value(0.03)),
-            D::variable(x0[1][3], 3),
+            &FlatForwardCurve::new(date(2024, 1, 1), c(0.03)),
+            x[3],
         );
-        let mut bg = D::zero();
-        let bp = Bergomi2FParams {
-            xi0: D::variable(x0[2][0], 0),
-            omega: D::variable(x0[2][1], 1),
-            theta: D::from_value(0.5),
-            k1: D::from_value(1.0),
-            k2: D::from_value(2.0),
-            rho12: D::from_value(0.25),
-            rho_s1: D::variable(x0[2][2], 2),
-            rho_s2: D::from_value(-0.3),
+        let values = [roll.net_roll_advantage, pool.pv];
+        marks.extend(values);
+        values
+    }
+    fn bergomi_fx<T: Real>(x: [T; 4], marks: &mut Vec<T>) -> [T; 3] {
+        let c = T::from_f64;
+        let params = Bergomi2FParams {
+            xi0: x[0],
+            omega: x[1],
+            theta: c(0.5),
+            k1: c(1.),
+            k2: c(2.),
+            rho12: c(0.25),
+            rho_s1: x[2],
+            rho_s2: c(-0.3),
         };
+        let mut strip = T::zero();
         for i in 0..16 {
-            bg += bergomi_2f_implied_vol_bg(
-                &bp,
-                D::from_value(100.0),
-                D::from_value(100.0 * (0.7 + 0.04 * i as f64)),
-                D::from_value(1.0),
-            );
+            let k = c(100. * (0.7 + 0.04 * i as f64));
+            let vol = bergomi_2f_implied_vol_bg(&params, c(100.), k, T::one());
+            marks.push(vol);
+            strip += vol;
         }
         let fx = FxVannaVolgaSmile::new(
-            D::from_value(100.0),
-            D::from_value(0.02),
-            D::from_value(0.01),
-            D::from_value(1.0),
+            c(100.),
+            c(0.02),
+            c(0.01),
+            T::one(),
             FxSmileQuote {
-                atm_vol: D::variable(x0[2][3], 3),
-                rr_25d: D::zero(),
-                bf_25d: D::zero(),
+                atm_vol: x[3],
+                rr_25d: T::zero(),
+                bf_25d: T::zero(),
             },
         );
-        bg += fx.price_double_no_touch(D::from_value(90.0), D::from_value(110.0))
-            + fx.price_digital_cash_dom(D::from_value(100.0), true);
+        let dnt = fx.price_double_no_touch(c(90.), c(110.));
+        let digital = fx.price_digital_cash_dom(c(100.), true);
+        marks.extend([dnt, digital]);
+        [strip, dnt, digital]
+    }
+    fn allocation<T: Real>(x: [T; 4], marks: &mut Vec<T>) -> T {
+        let c = T::from_f64;
         let ret = (0..16)
             .map(|i| {
                 vec![
-                    D::from_value(0.01 * ((i % 4) as f64 + 1.0)) * D::variable(x0[3][3], 3),
-                    D::from_value(0.02 * ((i % 3) as f64 - 1.0)),
-                    D::from_value(0.01 * ((i % 5) as f64 - 2.0)),
-                    D::from_value(0.03 * ((i % 2) as f64 - 0.5)),
+                    c(0.01 * ((i % 4) as f64 + 1.)) * x[3],
+                    c(0.02 * ((i % 3) as f64 - 1.)),
+                    c(0.01 * ((i % 5) as f64 - 2.)),
+                    c(0.03 * ((i % 2) as f64 - 0.5)),
                 ]
             })
             .collect::<Vec<_>>();
-        let gc = gerber_covariance_matrix(&ret, 0.5, 1e-3).unwrap();
-        let c_d = vec![
-            vec![
-                D::variable(x0[3][0], 0),
-                D::variable(x0[3][1], 1),
-                D::zero(),
-                D::zero(),
+        let g = gerber_covariance_matrix(&ret, 0.5, 1e-3).unwrap();
+        let w = nested_clustered_optimization_weights(&NestedClusteredOptimizationSpec {
+            covariance: vec![
+                vec![x[0], x[1], c(0.), c(0.)],
+                vec![x[1], c(0.09), c(0.), c(0.)],
+                vec![c(0.), c(0.), x[2], c(0.01)],
+                vec![c(0.), c(0.), c(0.01), c(0.16)],
             ],
-            vec![
-                D::variable(x0[3][1], 1),
-                D::from_value(0.09),
-                D::zero(),
-                D::zero(),
-            ],
-            vec![
-                D::zero(),
-                D::zero(),
-                D::variable(x0[3][2], 2),
-                D::from_value(0.01),
-            ],
-            vec![
-                D::zero(),
-                D::zero(),
-                D::from_value(0.01),
-                D::from_value(0.16),
-            ],
-        ];
-        let nc = nested_clustered_optimization_weights(&NestedClusteredOptimizationSpec {
-            covariance: c_d,
             expected_returns: None,
-            risk_aversion: D::one(),
+            risk_aversion: T::one(),
             num_clusters: 2,
         });
-        let nco = nc[0] + nc[1] * 2.0 + nc[2] * 3.0 + nc[3] * 4.0 + gc[0][0] + gc[0][1];
-        let out = jy + mb.net_roll_advantage + pool.pv * 1e-3 + bg + nco;
-        out.val + out.d.iter().sum::<f64>()
-    };
-    run_comparison(
-        "27_jy_inflation_tba_bergomi_nco_aad",
-        "JY-Inflation/TBA-Roll/Bergomi2F/NCO single-pass AD",
-        cfg,
-        1e-4,
-        checksum,
-        sota,
+        marks.extend([w[0], w[1], w[2], w[3], g[0][0], g[0][1]]);
+        w[0] + w[1] * 2. + w[2] * 3. + w[3] * 4. + g[0][0] + g[0][1]
+    }
+
+    compare_four_factor_groups(
+        (
+            "27_jy_inflation_tba_bergomi_nco_aad",
+            "JY-Inflation/TBA-Roll/Bergomi2F/NCO single-pass AD",
+        ),
+        scale,
+        [
+            [0.01, 0.015, 0.012, -0.2],
+            [99.0, 98.5, 0.06, 0.02],
+            [0.04, 0.4, -0.5, 0.2],
+            [0.04, 0.01, 0.09, 0.01],
+        ],
+        [[1e-5; 4]; 4],
+        [
+            inflation,
+            |x, marks| {
+                let [roll, pool] = mortgages(x, marks);
+                roll + pool * 1e-3
+            },
+            |x, marks| {
+                let [strip, dnt, digital] = bergomi_fx(x, marks);
+                strip + dnt + digital
+            },
+            allocation,
+        ],
+        |x, marks| {
+            let jy = inflation(x[0], marks);
+            let [roll, pool] = mortgages(x[1], marks);
+            let [strip, dnt, digital] = bergomi_fx(x[2], marks);
+            let bg = strip + (dnt + digital);
+            let nco = allocation(x[3], marks);
+            let out = jy + roll + pool * 1e-3 + bg + nco;
+            out.val + out.d.iter().sum::<f64>()
+        },
     )
 }
 
@@ -3083,30 +2770,32 @@ fn cheyette_cmo_qrh_basecorr_cdar_workloads<T: Real>(x: [T; 4]) -> [T; 4] {
     })
     .npv;
     let times = [1.0, 2.0, 3.0, 4.0, 5.0];
+    // Mortensen Table 2, DJ CDX five-year mids on our annual grid.
     let q1 = BaseCorrelationTrancheQuote {
         attachment: 0.0,
         detachment: 0.03,
-        running_spread: T::from_f64(0.015) + x[0] * 0.0001,
-        upfront: T::zero(),
+        running_spread: T::from_f64(0.05) + x[0] * 0.0001,
+        upfront: T::from_f64(0.40),
     };
     let q2 = BaseCorrelationTrancheQuote {
         attachment: 0.03,
         detachment: 0.07,
-        running_spread: T::from_f64(0.02) + x[1] * 0.0001,
+        running_spread: T::from_f64(0.03125) + x[1] * 0.0001,
         upfront: T::zero(),
     };
-    let bc = bootstrap_base_correlation_curve(
+    let bc = try_bootstrap_base_correlation_curve(
         &[q1, q2],
         T::from_f64(0.02) + x[2] * 0.0001,
         T::from_f64(0.4),
         T::from_f64(0.03) + x[3] * 0.0001,
         &times,
-    );
+    )
+    .expect("five-year DJ CDX scenario must reprice");
     let (_, fair, _) = price_mezzanine_tranche_base_correlation(
         &bc,
         0.02,
         0.05,
-        T::from_f64(0.02) + x[1] * 0.0001,
+        T::from_f64(0.02),
         T::from_f64(100.0),
     );
     let rets = (0..16)

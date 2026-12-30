@@ -1,10 +1,9 @@
 //! Queue-Reactive Limit Order Book (LOB) Continuous-Time Markov Chain engine.
 //!
-//! Implements Huang, Lehalle & Rosenbaum (2015) Models I/II/III and Bodor & Carlier (2024)
-//! coupled queue-reactive LOB dynamics with:
-//! - Exact banded-LU CTMC linear solves with 2-pass implicit-function-theorem (IFT)
-//!   first- and second-order `<T: Real>` automatic differentiation (`f64`, `Dual`, `Dual2`,
-//!   `TapeVar`) without recording LU factorization on the reverse tape.
+//! Implements unit-lot queue-reactive dynamics with state-dependent bid and ask
+//! intensities, following Huang, Lehalle & Rosenbaum (2015).
+//! - Banded CTMC solves with implicit differentiation through the requested
+//!   derivative order. The LU factorization stays off the reverse tape.
 //! - Mid-price move probabilities and expected hitting times on `{1..=Q_max}^2`.
 //! - FIFO queue-position fill times, finite-horizon uniformization fill probabilities,
 //!   competing-risk fill-before-price-move probabilities in 2D `(a, q_opp)` and exact 3D
@@ -18,8 +17,10 @@
 //! # References
 //! - Huang, W., Lehalle, C.-A. & Rosenbaum, M. (2015). *Simulating and analysing order book
 //!   data: the queue-reactive model*. JASA 110(509), 107–122.
-//! - Bodor, H. & Carlier, L. (2024). *Queue-reactive models for limit order books with
-//!   coupled bid-ask dynamics*.
+//! - Bodor, H. & Carlier, L. (2024). *A Novel Approach to Queue-Reactive Models:
+//!   The Importance of Order Sizes*, §2, baseline likelihood.
+//! - Nguyen, G. T. & Poloni, F. (2014). *Componentwise accurate fluid queue
+//!   computations using doubling algorithms*, Algorithm 1.
 
 use std::collections::VecDeque;
 
@@ -383,7 +384,7 @@ impl<T: Real> ImbalanceTiltSpec<T> {
     }
 }
 
-/// General coupled 2D queue-reactive LOB model (HLR 2015 Model II/III & Bodor–Carlier 2024)
+/// General coupled 2D queue-reactive LOB model (HLR 2015 Model II/III)
 /// on `(q_b, q_a) in {0..=Q_max}^2`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueueReactiveModel2D<T: Real = f64> {
@@ -647,9 +648,17 @@ struct SparseMatrixT<T: Real> {
     row_ptr: Vec<usize>,
     col_idx: Vec<usize>,
     vals: Vec<T>,
+    /// Direct transient solves know (-G) 1 without subtracting large rates.
+    exits: Option<Vec<T>>,
 }
 
 impl<T: Real> SparseMatrixT<T> {
+    fn transient(rows: Vec<Vec<(usize, T)>>, exits: Vec<T>) -> Result<Self> {
+        let mut a = Self::from_rows(exits.len(), rows)?;
+        a.exits = Some(exits);
+        Ok(a)
+    }
+
     fn from_rows(n: usize, rows: Vec<Vec<(usize, T)>>) -> Result<Self> {
         if n == 0 || rows.len() != n {
             return Err(QueueReactiveLobError::DimensionMismatch);
@@ -685,6 +694,7 @@ impl<T: Real> SparseMatrixT<T> {
             row_ptr,
             col_idx,
             vals,
+            exits: None,
         })
     }
 
@@ -720,6 +730,7 @@ impl<T: Real> SparseMatrixT<T> {
             row_ptr,
             col_idx,
             vals,
+            exits: None,
         }
     }
 
@@ -733,18 +744,39 @@ impl<T: Real> SparseMatrixT<T> {
             .fold(0.0_f64, f64::max)
     }
 
+    // Keep the exit tangent separate even when adding it to a much larger
+    // transition rate would round it away in the diagonal.
+    fn row_term<S: Real>(&self, i: usize, k: usize, x: &[S], gaps: &[S]) -> (T, S) {
+        let j = self.col_idx[k];
+        match &self.exits {
+            Some(rates) if j == i => (rates[i], x[i]),
+            Some(_) if !gaps.is_empty() => (
+                self.vals[k],
+                band_difference(gaps, self.kl.max(self.ku), j, i),
+            ),
+            Some(_) => (self.vals[k], x[j] - x[i]),
+            None => (self.vals[k], x[j]),
+        }
+    }
+
     fn matvec_f64(&self, x: &[f64]) -> Vec<f64> {
         (0..self.n)
             .map(|i| {
                 (self.row_ptr[i]..self.row_ptr[i + 1])
-                    .map(|idx| self.vals[idx].val() * x[self.col_idx[idx]])
+                    .map(|idx| {
+                        let (a, v) = self.row_term(i, idx, x, &[]);
+                        a.val() * v
+                    })
                     .sum()
             })
             .collect()
     }
 
     fn has_any_ad(&self) -> bool {
-        self.vals.iter().any(|v| v.has_nonzero_derivative_lanes())
+        self.vals
+            .iter()
+            .chain(self.exits.iter().flatten())
+            .any(|v| v.has_nonzero_derivative_lanes())
     }
 }
 
@@ -761,9 +793,8 @@ fn clamp_primal_prob<T: Real>(x: T) -> T {
     }
 }
 
-/// Banded LU factorization `P (D_r^{-1} A D_c^{-1}) = LU` with partial pivoting and automatic
-/// row/column equilibration in `f64` (`O(N * kl * (kl + ku))` time, `O(N * (2*kl + ku + 1))`
-/// memory) using LAPACK `dgbtrf`-style column storage.
+/// Equilibrated banded LU in LAPACK `dgbtrf`-style column storage. Transient
+/// generators use known row sums, other matrices use partial pivoting.
 struct BandedLu {
     n: usize,
     kl: usize,
@@ -776,6 +807,16 @@ struct BandedLu {
     col_scale: Vec<f64>,
     use_col_scale: bool,
     ipiv: Vec<usize>,
+    exits: Option<Vec<f64>>,
+}
+
+// Upper band stores x[i] - x[j] for i < j.
+fn band_difference<S: Real>(gaps: &[S], width: usize, i: usize, j: usize) -> S {
+    if i < j {
+        gaps[i * width + (j - i) - 1]
+    } else {
+        -gaps[j * width + (i - j) - 1]
+    }
 }
 
 impl BandedLu {
@@ -826,7 +867,7 @@ impl BandedLu {
         // Row-dominant matrices (`-G`) equilibrate directly by row norms; column-dominant
         // matrices (`-G^T`, anchored stationary systems) equilibrate columns first then rows
         // so multi-scale states with huge exit-rate ratios preserve unit equilibrated rows.
-        let use_col_scale = min_col_diag > min_row_diag;
+        let use_col_scale = a.exits.is_none() && min_col_diag > min_row_diag;
         let mut col_scale = vec![1.0_f64; n];
         let mut inv_col_scale = vec![1.0_f64; n];
         let mut inv_row_scale = vec![0.0_f64; n];
@@ -887,23 +928,44 @@ impl BandedLu {
             }
         }
 
-        // Every equilibrated row has unit l1-norm (||D_r^{-1} A D_c^{-1}||_inf == 1.0).
-        let pivot_tol = 1e-14;
+        // A cancellation-free pivot can be tiny relative to the transition
+        // rates. Keep the relative conditioning guard for ordinary LU.
+        let pivot_tol = if a.exits.is_some() { 0. } else { 1e-14 };
         let mut ipiv = vec![0usize; n];
         let mut inv_diag = vec![0.0_f64; n];
+        let mut exits = a.exits.as_ref().map(|rates| {
+            rates
+                .iter()
+                .zip(&inv_row_scale)
+                .map(|(r, s)| r.val() * s)
+                .collect::<Vec<_>>()
+        });
 
         for j in 0..n {
             let i_max = (j + kl).min(n - 1);
             let mut piv_row = j;
-            let mut piv_abs = ab[j * ld + diag_row].abs();
-            for i in (j + 1)..=i_max {
-                let v_abs = ab[j * ld + diag_row + (i - j)].abs();
-                if v_abs > piv_abs {
-                    piv_abs = v_abs;
-                    piv_row = i;
+            let pivot = if let Some(w) = &exits {
+                // GTH-like elimination (arXiv:1406.7301, Algorithm 1) with
+                // v = 1. Each pivot adds the surviving exit and transition
+                // rates, avoiding cancellation when fills are rare.
+                let mut d = w[j];
+                for c in (j + 1)..=(j + ku).min(n - 1) {
+                    d -= ab[c * ld + diag_row + j - c];
                 }
-            }
-            if !piv_abs.is_finite() || piv_abs <= pivot_tol {
+                ab[j * ld + diag_row] = d;
+                d
+            } else {
+                let mut largest = ab[j * ld + diag_row].abs();
+                for i in (j + 1)..=i_max {
+                    let v_abs = ab[j * ld + diag_row + (i - j)].abs();
+                    if v_abs > largest {
+                        largest = v_abs;
+                        piv_row = i;
+                    }
+                }
+                largest
+            };
+            if !pivot.is_finite() || pivot <= pivot_tol {
                 return Err(QueueReactiveLobError::SingularGenerator(
                     "zero or near-singular pivot in banded LU",
                 ));
@@ -930,6 +992,9 @@ impl BandedLu {
             let j_base = j * ld + diag_row - j;
             for i in (j + 1)..=i_max {
                 ab[j_base + i] *= inv_p;
+                if let Some(w) = &mut exits {
+                    w[i] -= ab[j_base + i] * w[j];
+                }
             }
             for c in (j + 1)..=c_max {
                 let u_jc = ab[c * ld + (diag_row + j) - c];
@@ -956,12 +1021,13 @@ impl BandedLu {
             col_scale,
             use_col_scale,
             ipiv,
+            exits,
         })
     }
 
     /// Applies `A_0^{-1} = D_c^{-1} A_eq^{-1} D_r^{-1}` to a vector of `<S: Real>`
     /// (`f64`, `Dual`, `Dual2`, `TapeVar`) using only linear `f64` multiplier operations.
-    fn solve<S: Real>(&self, rhs: &[S]) -> Vec<S> {
+    fn solve<S: Real>(&self, rhs: &[S], recover: bool) -> (Vec<S>, Vec<S>) {
         let (n, ld, diag_row) = (self.n, self.ld, self.kl + self.ku);
         let mut x: Vec<S> = rhs
             .iter()
@@ -993,7 +1059,28 @@ impl BandedLu {
             }
         }
 
+        let width = self.kl.max(self.ku);
+        let mut gaps = if recover {
+            vec![S::zero(); n * width]
+        } else {
+            Vec::new()
+        };
         for j in (0..n).rev() {
+            // Recover adjacent differences before rounding x[j]. Subtract
+            // x[i] times the reduced row sum from U x = y, then backsolve
+            // for x[j] - x[i] from already computed differences x[c] - x[i].
+            if recover && let Some(w) = &self.exits {
+                for i in j + 1..=(j + width).min(n - 1) {
+                    let mut gap = x[j] - x[i] * w[j];
+                    for c in j + 1..=(j + self.ku).min(n - 1) {
+                        let u = self.ab[c * ld + (diag_row + j) - c];
+                        if c != i && u != 0. {
+                            gap -= band_difference(&gaps, width, c, i) * u;
+                        }
+                    }
+                    gaps[j * width + (i - j) - 1] = gap * self.inv_diag[j];
+                }
+            }
             let c_max = (j + self.kl + self.ku).min(n - 1);
             let mut acc = x[j];
             for c in (j + 1)..=c_max {
@@ -1019,18 +1106,14 @@ impl BandedLu {
                 }
             }
         }
-        x
+        (x, gaps)
     }
 }
 
-/// Solves `A(p) u(p) = B(p)` for one or more `(rhs, clamp_prob)` columns using a single `f64`
-/// equilibrated banded LU factorization plus exact 1-pass (1st-order AD) or 2-pass (2nd-order AD)
-/// IFT lifting:
-/// - Pass 1: `delta_1 = A_0^{-1} (b(p) - A(p) u^*)` (zero-primal residual).
-/// - Pass 2: `delta_2 = A_0^{-1} (-(A(p) - A_0) delta_1)` (exact 2nd-order cross term).
-///
-/// When `clamp_prob` is `true`, the primal solution `u0[i]` is clamped to `[0.0, 1.0]` while
-/// keeping the IFT derivative lanes `delta_1 + delta_2` unclamped.
+/// Solve `A(p) u(p) = b(p)` for all columns with one equilibrated banded LU.
+/// Starting from the centered residual at the primal solution, apply
+/// `δₖ₊₁ = −A₀⁻¹(A − A₀)δₖ` until the next term exceeds the derivative order.
+/// For probability columns only the primal is clamped.
 fn solve_sparse_banded_ift<T: Real>(
     a: &SparseMatrixT<T>,
     rhs_cols: &[(&[T], bool)],
@@ -1050,15 +1133,22 @@ fn solve_sparse_banded_ift<T: Real>(
 
     let lu = BandedLu::factorize_sparse(a)?;
     let a_has_ad = a.has_any_ad();
+    let passes = if a_has_ad { T::derivative_order() } else { 1 };
+    let recover = a_has_ad
+        && a.exits.is_some()
+        && lu
+            .inv_diag
+            .iter()
+            .any(|d| d.abs() * f64::EPSILON.sqrt() > 1.);
     let mut solutions = Vec::with_capacity(rhs_cols.len());
 
     for &(b, clamp_prob) in rhs_cols {
         let b0: Vec<f64> = b.iter().map(|v| v.val()).collect();
         let b_inf = b0.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-        let mut u0 = if b_inf == 0.0 {
-            vec![0.0_f64; n]
+        let (mut u0, gaps0) = if b_inf == 0.0 {
+            (vec![0.0_f64; n], Vec::new())
         } else {
-            let sol = lu.solve(&b0);
+            let (sol, gaps) = lu.solve(&b0, recover);
             if sol.iter().any(|v| !v.is_finite()) {
                 return Err(QueueReactiveLobError::NonFinite(
                     "banded LU primal solution",
@@ -1090,7 +1180,7 @@ fn solve_sparse_banded_ift<T: Real>(
                     "banded LU residual too large",
                 ));
             }
-            sol
+            (sol, gaps)
         };
 
         if clamp_prob {
@@ -1104,59 +1194,49 @@ fn solve_sparse_banded_ift<T: Real>(
             continue;
         }
 
-        let mut r0 = vec![T::zero(); n];
+        let mut rhs = vec![T::zero(); n];
         for i in 0..n {
             let mut acc = b[i];
             for idx in a.row_ptr[i]..a.row_ptr[i + 1] {
-                let u0_j = u0[a.col_idx[idx]];
+                let (a_ij, u0_j) = a.row_term(i, idx, &u0, &gaps0);
                 if u0_j != 0.0 {
-                    acc -= a.vals[idx] * u0_j;
+                    acc -= a_ij * u0_j;
                 }
             }
-            r0[i] = acc - acc.val();
+            rhs[i] = acc - acc.val();
         }
-        let delta1 = lu.solve(&r0);
-
-        let delta2 = if T::needs_second_order() && a_has_ad {
-            let mut r1 = vec![T::zero(); n];
-            for i in 0..n {
+        let mut out: Vec<_> = u0.into_iter().map(T::from_f64).collect();
+        for pass in 1..=passes {
+            let (delta, gaps) = lu.solve(&rhs, recover && pass < passes);
+            for (u, &du) in out.iter_mut().zip(&delta) {
+                *u += du;
+            }
+            if pass == passes {
+                break;
+            }
+            for (i, r) in rhs.iter_mut().enumerate() {
                 let mut acc = T::zero();
                 for idx in a.row_ptr[i]..a.row_ptr[i + 1] {
-                    let a_ij = a.vals[idx];
-                    if a_ij.has_nonzero_derivative_lanes() {
-                        let d1_j = delta1[a.col_idx[idx]];
-                        if d1_j.has_nonzero_derivative_lanes() {
-                            acc -= (a_ij - a_ij.val()) * d1_j;
-                        }
+                    let (a_ij, d_j) = a.row_term(i, idx, &delta, &gaps);
+                    if a_ij.has_nonzero_derivative_lanes() && d_j.has_nonzero_derivative_lanes() {
+                        acc -= (a_ij - a_ij.val()) * d_j;
                     }
                 }
-                r1[i] = acc;
+                *r = acc;
             }
-            Some(lu.solve(&r1))
-        } else {
-            None
-        };
-
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            let ui = match &delta2 {
-                Some(d2) => T::from_f64(u0[i]) + delta1[i] + d2[i],
-                None => T::from_f64(u0[i]) + delta1[i],
-            };
-            if !ui.all_lanes_finite() {
-                return Err(QueueReactiveLobError::NonFinite("IFT derivative lift"));
-            }
-            out.push(ui);
+        }
+        if out.iter().any(|v| !v.all_lanes_finite()) {
+            return Err(QueueReactiveLobError::NonFinite("IFT derivative lift"));
         }
         solutions.push(out);
     }
     Ok(solutions)
 }
 
-fn verify_absorbing_reachability(
+fn verify_absorbing_reachability<T: Real>(
     n: usize,
     forward_edges: &[Vec<usize>],
-    exit_rates: &[f64],
+    exit_rates: &[T],
     label: &'static str,
 ) -> Result<()> {
     let mut rev = vec![Vec::new(); n];
@@ -1168,7 +1248,7 @@ fn verify_absorbing_reachability(
     let mut visited = vec![false; n];
     let mut q = VecDeque::new();
     for (i, &er) in exit_rates.iter().enumerate() {
-        if er > 0.0 {
+        if er.val() > 0.0 {
             visited[i] = true;
             q.push_back(i);
         }
@@ -1277,7 +1357,7 @@ fn build_interior_2d_system<T: Real>(
     let mut b_up = vec![T::zero(); n];
     let mut b_down = vec![T::zero(); n];
     let mut edges = vec![Vec::with_capacity(4); n];
-    let mut exits = vec![0.0_f64; n];
+    let mut exits = vec![T::zero(); n];
 
     for qb in 1..=q_max {
         for qa in 1..=q_max {
@@ -1308,7 +1388,7 @@ fn build_interior_2d_system<T: Real>(
                 );
             } else {
                 b_down[i] = d_b;
-                exits[i] += d_b.val();
+                exits[i] += d_b;
             }
             if qa < q_max {
                 push_ctmc_edge(&mut row, &mut edges[i], (qb - 1) * q_max + qa, lam_a, true);
@@ -1323,7 +1403,7 @@ fn build_interior_2d_system<T: Real>(
                 );
             } else {
                 b_up[i] = d_a;
-                exits[i] += d_a.val();
+                exits[i] += d_a;
             }
             rows.push(row);
         }
@@ -1335,11 +1415,11 @@ fn build_interior_2d_system<T: Real>(
         &exits,
         "non-absorbing or reducible 2D LOB generator (zero boundary depletion)",
     )?;
-    Ok((SparseMatrixT::from_rows(n, rows)?, b_up, b_down))
+    Ok((SparseMatrixT::transient(rows, exits)?, b_up, b_down))
 }
 
 /// Computes exact full-grid mid-price up-move probabilities and expected times to move
-/// on `{1..=Q_max}^2` via banded LU + 2-pass IFT `<T: Real>` differentiation.
+/// on `{1..=Q_max}^2` via banded LU with implicit differentiation.
 pub fn try_mid_price_move_analytics<T: Real>(
     model: &QueueReactiveModel2D<T>,
 ) -> Result<MidPriceMoveAnalytics<T>> {
@@ -1381,7 +1461,8 @@ pub struct BirthDeathHittingAnalytics<T: Real = f64> {
     pub hit_max_before_zero_probabilities: Vec<T>,
     /// `E_q[min(tau_0, tau_{Q_max})]` for `q in 0..=Q_max` (`[0] = 0`, `[Q_max] = 0`).
     pub expected_exit_times: Vec<T>,
-    /// `E_q[tau_0]` under reflecting upper boundary at `Q_max` (`[0] = 0`), when reachable.
+    /// `E_q[tau_0]` under reflecting upper boundary at `Q_max` (`[0] = 0`).
+    /// Absent if any state cannot reach zero or a duration or derivative overflows.
     pub expected_depletion_times_reflecting: Option<Vec<T>>,
 }
 
@@ -1397,34 +1478,55 @@ fn compute_birth_death_reflecting_times<T: Real>(
     if !(1..=q_max).all(|q| levels[q].cancel.val() + levels[q].market_order.val() > 0.0) {
         return None;
     }
-    TapeScope::rollback_on_err(|| -> std::result::Result<Vec<T>, ()> {
-        let mut delta = vec![T::zero(); q_max + 1];
-        let last = T::one() / levels[q_max].total_depletion();
-        if !last.all_lanes_finite() {
-            return Err(());
-        }
-        delta[q_max] = last;
-        for k in (1..q_max).rev() {
-            let step =
-                (T::one() + levels[k].limit_arrival * delta[k + 1]) / levels[k].total_depletion();
-            if !step.all_lanes_finite() {
+    let solve = |scale: bool| {
+        TapeScope::rollback_on_err(|| -> std::result::Result<Vec<T>, ()> {
+            let mut delta = vec![T::zero(); q_max + 1];
+            // The cap is outside the absorbing generator. Its two live rates
+            // can each be finite even when their sum overflows.
+            let cap = levels[q_max];
+            let last = if !scale && (cap.cancel.val() + cap.market_order.val()).is_finite() {
+                T::one() / cap.total_depletion()
+            } else {
+                T::from_f64(0.5) / (cap.cancel * 0.5 + cap.market_order * 0.5)
+            };
+            if !last.all_lanes_finite() {
                 return Err(());
             }
-            delta[k] = step;
-        }
-        let mut full = Vec::with_capacity(q_max + 1);
-        full.push(T::zero());
-        let mut acc = T::zero();
-        for &dk in &delta[1..=q_max] {
-            acc += dk;
-            if !acc.all_lanes_finite() {
-                return Err(());
+            delta[q_max] = last;
+            for k in (1..q_max).rev() {
+                let arrival = levels[k].limit_arrival;
+                let wait = delta[k + 1];
+                let depletion = levels[k].total_depletion();
+                let step = if scale {
+                    T::one() / depletion
+                        + ql_math::scaled_math::scaled_mul_ratio(
+                            arrival,
+                            wait,
+                            depletion,
+                            ql_ad::ScaledJetCoeff::from_f64(1.),
+                        )
+                } else {
+                    (T::one() + arrival * wait) / depletion
+                };
+                if !step.all_lanes_finite() {
+                    return Err(());
+                }
+                delta[k] = step;
             }
-            full.push(acc);
-        }
-        Ok(full)
-    })
-    .ok()
+            let mut acc = T::zero();
+            for dk in &mut delta[1..] {
+                acc += *dk;
+                if !acc.all_lanes_finite() {
+                    return Err(());
+                }
+                *dk = acc;
+            }
+            Ok(delta)
+        })
+    };
+    // Preserve ordinary rounding. If a rate sum or λ * delta overflows
+    // a lane before division, repeat the recurrence in scaled units.
+    solve(false).or_else(|_| solve(true)).ok()
 }
 
 /// Computes normalized 1D product-form weights `w[k] = rho[k] / rho[max_idx]` where
@@ -1539,7 +1641,7 @@ fn compute_product_form_weights<T: Real>(step_num: &[T], step_den: &[T]) -> Resu
 }
 
 /// Computes exact 1D birth–death gambler's ruin hitting probabilities (`0` vs `Q_max`) and
-/// expected hitting times with full `<T: Real>` first- and second-order AD.
+/// expected hitting times with implicit differentiation.
 pub fn try_birth_death_hitting<T: Real>(
     levels: &[QueueLevelIntensities<T>],
 ) -> Result<BirthDeathHittingAnalytics<T>> {
@@ -1562,7 +1664,7 @@ pub fn try_birth_death_hitting<T: Real>(
         let mut rows = Vec::with_capacity(m);
         let mut b_zero = vec![T::zero(); m];
         let mut edges = vec![Vec::with_capacity(2); m];
-        let mut exits = vec![0.0_f64; m];
+        let mut exits = vec![T::zero(); m];
 
         for (i, lvl) in levels[1..q_max].iter().enumerate() {
             let q = i + 1;
@@ -1580,18 +1682,18 @@ pub fn try_birth_death_hitting<T: Real>(
                 push_ctmc_edge(&mut row, &mut edges[i], i - 1, d, true);
             } else {
                 b_zero[i] = d;
-                exits[i] += d.val();
+                exits[i] += d;
             }
             if q < q_max - 1 {
                 push_ctmc_edge(&mut row, &mut edges[i], i + 1, lam, true);
             } else {
-                exits[i] += lam.val();
+                exits[i] += lam;
             }
             rows.push(row);
         }
 
         verify_absorbing_reachability(m, &edges, &exits, "1D birth-death cannot reach {0, Q_max}")?;
-        let neg_g = SparseMatrixT::from_rows(m, rows)?;
+        let neg_g = SparseMatrixT::transient(rows, exits)?;
         let ones = vec![T::one(); m];
 
         let closed_form = if all_pos {
@@ -1804,9 +1906,8 @@ pub fn try_fifo_fill_analytics<T: Real>(
 
         let m = fifo_tri_count(q_max)?;
         let mut rows = Vec::with_capacity(m);
-        let mut b_fill = vec![T::zero(); m];
         let mut edges = vec![Vec::with_capacity(3); m];
-        let mut exits = vec![0.0_f64; m];
+        let mut exits = vec![T::zero(); m];
         let mut max_diag = 0.0_f64;
 
         for a in 0..q_max {
@@ -1842,8 +1943,7 @@ pub fn try_fifo_fill_analytics<T: Real>(
                         true,
                     );
                 } else {
-                    b_fill[i] = mu;
-                    exits[i] = mu.val();
+                    exits[i] = mu;
                 }
                 if b > 0 {
                     push_ctmc_edge(
@@ -1873,17 +1973,14 @@ pub fn try_fifo_fill_analytics<T: Real>(
             &exits,
             "FIFO fill absorption unreachable (market_order intensity is zero on reachable front states)",
         )?;
-        let neg_g = SparseMatrixT::from_rows(m, rows)?;
+        let neg_g = SparseMatrixT::transient(rows, exits)?;
         let ones = vec![T::one(); m];
         let expected_fill_times = solve_sparse_banded_ift(&neg_g, &[(&ones, false)])?
             .pop()
             .expect("FIFO expected fill time");
-        let fill_probabilities_within_horizon = match horizon {
-            Some(t) => Some(compute_uniformized_absorption_prob(
-                &neg_g, &b_fill, max_diag, t,
-            )?),
-            None => None,
-        };
+        let fill_probabilities_within_horizon = horizon
+            .map(|t| compute_uniformized_absorption_prob(&neg_g, max_diag, t))
+            .transpose()?;
         Ok(FifoFillAnalytics {
             max_queue_size: q_max,
             expected_fill_times,
@@ -1899,7 +1996,6 @@ pub fn try_fifo_fill_analytics<T: Real>(
 /// stepping for larger grids, preserving exact `<T: Real>` 1st- and 2nd-order derivatives.
 fn compute_uniformized_absorption_prob<T: Real>(
     neg_g: &SparseMatrixT<T>,
-    b_abs: &[T],
     max_diag: f64,
     horizon: T,
 ) -> Result<Vec<T>> {
@@ -1911,10 +2007,15 @@ fn compute_uniformized_absorption_prob<T: Real>(
     const MAX_SPARSE_AD_OPS: usize = 4_000_000;
 
     let m = neg_g.n;
+    let b_abs = neg_g
+        .exits
+        .as_deref()
+        .ok_or(QueueReactiveLobError::DimensionMismatch)?;
     if horizon.val() == 0.0 && !horizon.has_nonzero_derivative_lanes() {
         return Ok(vec![T::zero(); m]);
     }
-    let gamma = (1.05 * max_diag).max(1e-12);
+    // Scale the Poisson clock with the generator even when the time unit changes.
+    let gamma = (1.05 * max_diag).clamp(f64::MIN_POSITIVE, f64::MAX);
     let total_gt = gamma * horizon.val();
     if !total_gt.is_finite() {
         return Err(QueueReactiveLobError::NonFinite(
@@ -2012,9 +2113,7 @@ fn compute_uniformized_absorption_prob<T: Real>(
         }
 
         let k_full = k_full_f64 as usize;
-        let has_ad = neg_g.has_any_ad()
-            || b_abs.iter().any(|v| v.has_nonzero_derivative_lanes())
-            || horizon.has_nonzero_derivative_lanes();
+        let has_ad = neg_g.has_any_ad() || horizon.has_nonzero_derivative_lanes();
         if has_ad {
             let est_ops_per_step = (k_fixed + 1).saturating_mul(2 * neg_g.vals.len() + 2 * m);
             let est_total_ad_ops = (k_full + 2).saturating_mul(est_ops_per_step);
@@ -2218,6 +2317,23 @@ fn compute_uniformized_absorption_prob<T: Real>(
 
                 let mut next_f = vec![T::zero(); m];
                 for step in 0..l {
+                    // A tiny survival-row rounding error doubles on each squaring.
+                    // Restore S*1 + f = 1 via the largest surviving component,
+                    // retaining small fill and transition probabilities and jets.
+                    for (row, &filled) in s_mat.chunks_exact_mut(m).zip(&f) {
+                        if filled.val() >= 0.5 {
+                            continue;
+                        }
+                        let peak =
+                            (1..m).fold(0, |p, j| if row[j].val() > row[p].val() { j } else { p });
+                        let mut rest = filled;
+                        for (j, &v) in row.iter().enumerate() {
+                            if j != peak && (v.val() != 0. || v.has_nonzero_derivative_lanes()) {
+                                rest += v;
+                            }
+                        }
+                        row[peak] = T::one() - rest;
+                    }
                     for i in 0..m {
                         let row_off = i * m;
                         let mut acc = f[i];
@@ -2379,7 +2495,7 @@ pub fn try_fifo_fill_before_move_front_2d<T: Real>(
         let mut rows = Vec::with_capacity(n);
         let mut b_fill = vec![T::zero(); n];
         let mut edges = vec![Vec::with_capacity(3); n];
-        let mut exits = vec![0.0_f64; n];
+        let mut exits = vec![T::zero(); n];
 
         for a in 0..q_max {
             for (opp_idx, opp_lvl) in opp_levels[1..=q_max].iter().enumerate() {
@@ -2417,7 +2533,7 @@ pub fn try_fifo_fill_before_move_front_2d<T: Real>(
                     );
                 } else {
                     b_fill[i] = mu;
-                    exits[i] += mu.val();
+                    exits[i] += mu;
                 }
                 if q_opp < q_max {
                     push_ctmc_edge(&mut row, &mut edges[i], a * q_max + q_opp, opp_lam, true);
@@ -2431,7 +2547,7 @@ pub fn try_fifo_fill_before_move_front_2d<T: Real>(
                         true,
                     );
                 } else {
-                    exits[i] += opp_dep.val();
+                    exits[i] += opp_dep;
                 }
                 rows.push(row);
             }
@@ -2443,7 +2559,7 @@ pub fn try_fifo_fill_before_move_front_2d<T: Real>(
             &exits,
             "2D competing-risk CTMC cannot reach fill or opposing-queue depletion",
         )?;
-        let neg_g = SparseMatrixT::from_rows(n, rows)?;
+        let neg_g = SparseMatrixT::transient(rows, exits)?;
         let ones = vec![T::one(); n];
         let mut sols = solve_sparse_banded_ift(&neg_g, &[(&b_fill, true), (&ones, false)])?;
         let expected_stopping_times = sols.pop().expect("2D stopping time");
@@ -2529,7 +2645,7 @@ impl<T: Real> FifoCompetingRisk3DAnalytics<T> {
 
 /// Computes exact 3D `(a, b, q_opp)` competing-risk fill-before-price-move probabilities and
 /// expected stopping times for a general coupled [`QueueReactiveModel2D`] (`Q_max <= 14`) via
-/// banded LU (`kl = ku = Q_max*(Q_max+1)/2`) + 2-pass IFT `<T: Real>` differentiation.
+/// banded LU (`kl = ku = Q_max*(Q_max+1)/2`) with implicit differentiation.
 pub fn try_fifo_fill_before_move_3d<T: Real>(
     model: &QueueReactiveModel2D<T>,
     side: OrderSide,
@@ -2541,7 +2657,7 @@ pub fn try_fifo_fill_before_move_3d<T: Real>(
         let mut rows = Vec::with_capacity(n);
         let mut b_fill = vec![T::zero(); n];
         let mut edges = vec![Vec::with_capacity(5); n];
-        let mut exits = vec![0.0_f64; n];
+        let mut exits = vec![T::zero(); n];
 
         for q_opp in 1..=q_max {
             let opp_off = (q_opp - 1) * tri;
@@ -2593,7 +2709,7 @@ pub fn try_fifo_fill_before_move_3d<T: Real>(
                         );
                     } else {
                         b_fill[i] = mu_own;
-                        exits[i] += mu_own.val();
+                        exits[i] += mu_own;
                     }
                     if b > 0 {
                         push_ctmc_edge(
@@ -2631,7 +2747,7 @@ pub fn try_fifo_fill_before_move_3d<T: Real>(
                             true,
                         );
                     } else {
-                        exits[i] += dep_opp.val();
+                        exits[i] += dep_opp;
                     }
                     rows.push(row);
                 }
@@ -2644,7 +2760,7 @@ pub fn try_fifo_fill_before_move_3d<T: Real>(
             &exits,
             "3D competing-risk CTMC cannot reach fill or opposing-queue depletion",
         )?;
-        let neg_g = SparseMatrixT::from_rows(n, rows)?;
+        let neg_g = SparseMatrixT::transient(rows, exits)?;
         let ones = vec![T::one(); n];
         let mut sols = solve_sparse_banded_ift(&neg_g, &[(&b_fill, true), (&ones, false)])?;
         let expected_stopping_times = sols.pop().expect("3D stopping time");
@@ -2694,7 +2810,7 @@ impl<T: Real> StationaryDistribution1D<T> {
 
 /// Computes the exact log-space HLR (2015) Proposition 1 product-form stationary distribution
 /// `pi(q) proportional to prod_{j=1}^q lambda(j - 1) / d(j)` on `{0..=Q_max}` with reflecting
-/// boundaries at `0` and `Q_max` and exact `<T: Real>` first- and second-order AD.
+/// boundaries at `0` and `Q_max`.
 pub fn try_stationary_distribution_1d<T: Real>(
     levels: &[QueueLevelIntensities<T>],
 ) -> Result<StationaryDistribution1D<T>> {
@@ -2783,7 +2899,7 @@ impl<T: Real> StationaryDistributionModelI<T> {
 }
 
 /// Computes the exact HLR (2015) Proposition 1 product-form stationary distribution for
-/// [`QueueReactiveModelI`] with `<T: Real>` first- and second-order AD.
+/// [`QueueReactiveModelI`].
 pub fn try_stationary_distribution_model_i<T: Real>(
     model: &QueueReactiveModelI<T>,
 ) -> Result<StationaryDistributionModelI<T>> {
@@ -3056,7 +3172,7 @@ fn pick_reflecting_anchor<T: Real>(
         let Ok(lu) = BandedLu::factorize_sparse(&mat) else {
             return Ok(None);
         };
-        let sol = lu.solve(&rhs_f);
+        let sol = lu.solve(&rhs_f, false).0;
         if !sol.iter().all(|v| v.is_finite()) {
             return Ok(None);
         }
@@ -3115,8 +3231,8 @@ fn pick_reflecting_anchor<T: Real>(
 
 /// Computes the exact stationary distribution of a general 2D queue-reactive LOB CTMC
 /// (`G^T pi = 0`, `sum pi = 1`) under either reflecting boundaries (`{0..=Q_max}^2`) or
-/// HLR (2015) §2.2 depletion regeneration (`{1..=Q_max}^2`), with exact banded LU + 2-pass
-/// IFT `<T: Real>` first- and second-order differentiation.
+/// HLR (2015) §2.2 depletion regeneration (`{1..=Q_max}^2`), with a banded
+/// linear solve and implicit differentiation.
 pub fn try_stationary_distribution_2d<T: Real>(
     model: &QueueReactiveModel2D<T>,
     regeneration: &RegenerationKernel<T>,
@@ -3194,7 +3310,24 @@ pub fn try_stationary_distribution_2d<T: Real>(
             let r_down: Vec<T> = on_bid_depletion.iter().map(|&x| x / sum_down).collect();
 
             // Renewal-reward identity: (-G_int^T) v_k = r_k, then balance 2-state boundary chain.
-            let neg_g_int_t = neg_g_int.transpose();
+            let mut neg_g_int_t = neg_g_int.transpose();
+            // Choose time units before solving for the occupation measures.
+            // Even a rare reset must survive division by the holding rate.
+            let peak = neg_g_int_t
+                .vals
+                .iter()
+                .map(|x| x.val().abs())
+                .fold(0., f64::max);
+            let unit = if (1e-60..=1e60).contains(&peak) {
+                1.
+            } else {
+                peak
+            };
+            if unit != 1. {
+                for x in &mut neg_g_int_t.vals {
+                    *x = *x / unit;
+                }
+            }
             let mut sols =
                 solve_sparse_banded_ift(&neg_g_int_t, &[(&r_up, false), (&r_down, false)])?;
             let v_down = sols.pop().expect("v_down");
@@ -3203,15 +3336,22 @@ pub fn try_stationary_distribution_2d<T: Real>(
             let (mut p_ud, mut p_du, mut t_up, mut t_down) =
                 (T::zero(), T::zero(), T::zero(), T::zero());
             for i in 0..n {
-                p_ud += b_down[i] * v_up[i];
-                p_du += b_up[i] * v_down[i];
+                p_ud += (b_down[i] / unit) * v_up[i];
+                p_du += (b_up[i] / unit) * v_down[i];
                 t_up += v_up[i];
                 t_down += v_down[i];
             }
-            if p_ud.val() + p_du.val() <= 1e-14 {
+            let cross = p_ud.val().max(p_du.val());
+            if cross <= 0. {
                 return Err(QueueReactiveLobError::SingularGenerator(
                     "reducible depletion-regeneration chain",
                 ));
+            }
+            // The invariant law of the two-state boundary chain depends
+            // only on the ratio of the two cross-transition probabilities.
+            if cross < 1e-8 {
+                p_ud = p_ud / cross;
+                p_du = p_du / cross;
             }
             let denom = p_ud * t_down + p_du * t_up;
             if !denom.all_lanes_finite() || denom.val() <= 0.0 {
@@ -3249,12 +3389,18 @@ pub fn try_stationary_distribution_2d<T: Real>(
                     "2D regeneration balance check failed",
                 ));
             }
+            let (up, down) = (alpha_up * unit, alpha_down * unit);
+            if !up.all_lanes_finite() || !down.all_lanes_finite() {
+                return Err(QueueReactiveLobError::NonFinite(
+                    "stationary move intensity",
+                ));
+            }
             Ok(StationaryDistribution2D {
                 max_queue_size: model.max_queue_size,
                 includes_zero_state: false,
                 probabilities,
-                up_move_intensity: Some(alpha_up),
-                down_move_intensity: Some(alpha_down),
+                up_move_intensity: Some(up),
+                down_move_intensity: Some(down),
             })
         }
     })
@@ -3612,7 +3758,9 @@ pub struct QueueReactiveMcConfig {
     pub num_paths: usize,
     /// Deterministic Philox4x32-10 RNG seed.
     pub seed: u64,
-    /// Per-path event guard against non-terminating/slow trajectories (`>= 1`).
+    /// Per-path event guard against slow trajectories (`>= 1`). A truncated
+    /// path contributes its observed elapsed time and no up-move or fill.
+    /// Check `truncated_paths` before using a report as an uncensored estimate.
     pub max_events_per_path: usize,
 }
 
@@ -3681,8 +3829,14 @@ pub struct FifoCompetingRiskMcReport {
     pub truncated_paths: usize,
 }
 
+// Exact power-of-two units preserve the path-order Welford reduction.
+fn clock_unit(x: f64) -> f64 {
+    f64::from_bits(x.to_bits() & f64::INFINITY.to_bits()).max(f64::MIN_POSITIVE)
+}
+
 #[derive(Default)]
 struct WelfordStats {
+    unit: f64,
     n: usize,
     mean: f64,
     m2: f64,
@@ -3691,10 +3845,22 @@ struct WelfordStats {
 impl WelfordStats {
     #[inline]
     fn push(&mut self, x: f64) {
+        let unit = clock_unit(x);
+        if unit > self.unit {
+            let ratio = self.unit / unit;
+            self.mean *= ratio;
+            self.m2 = (self.m2 * ratio) * ratio;
+            self.unit = unit;
+        }
+        let x = x / self.unit;
         self.n += 1;
         let d1 = x - self.mean;
         self.mean += d1 / (self.n as f64);
         self.m2 += d1 * (x - self.mean);
+    }
+
+    fn mean(&self) -> f64 {
+        self.mean * self.unit
     }
 
     #[inline]
@@ -3702,7 +3868,7 @@ impl WelfordStats {
         if self.n <= 1 {
             0.0
         } else {
-            (self.m2 / ((self.n - 1) as f64 * self.n as f64)).sqrt()
+            self.unit * (self.m2 / ((self.n - 1) as f64 * self.n as f64)).sqrt()
         }
     }
 }
@@ -3738,6 +3904,107 @@ impl PathUniformStream {
         self.pos += 2;
         pair
     }
+
+    fn advance<const N: usize>(
+        &mut self,
+        elapsed: &mut f64,
+        unit: f64,
+        rates: [f64; N],
+    ) -> Result<usize> {
+        let total: f64 = rates.iter().sum();
+        if total <= 0. {
+            return Err(QueueReactiveLobError::SingularGenerator(
+                "zero intensity during Gillespie simulation",
+            ));
+        }
+        let (u_t, u_e) = self.next_pair();
+        *elapsed += -u_t.ln() / total / unit;
+        if !elapsed.is_finite() {
+            return Err(QueueReactiveLobError::NonFinite("Gillespie elapsed time"));
+        }
+        race_event(rates, u_e * total)
+    }
+}
+
+// Use the same half-open intervals in full paths and censored logs.
+fn race_event<const N: usize>(rates: [f64; N], draw: f64) -> Result<usize> {
+    let mut cumulative = 0.;
+    for (i, rate) in rates.into_iter().enumerate() {
+        cumulative += rate;
+        if draw < cumulative {
+            return Ok(i);
+        }
+    }
+    Err(QueueReactiveLobError::NonFinite(
+        "Gillespie event selection",
+    ))
+}
+
+// Normalize before summing rates or splitting cancellations by priority.
+// Subnormal total rates can round a uniform draw up to the total.
+fn race_rates<const N: usize>(rates: [f64; N]) -> ([f64; N], f64) {
+    let peak = rates.into_iter().fold(0., f64::max);
+    let small = f64::MIN_POSITIVE * MAX_QUEUE_SIZE_1D as f64;
+    if peak > 0. && !(small..=f64::MAX / 8.).contains(&peak) {
+        let unit = clock_unit(peak);
+        (rates.map(|r| r / unit), unit)
+    } else {
+        (rates, 1.)
+    }
+}
+
+// Return true for a fill, false for depletion of the opposing queue,
+// or None when the path exhausts its event budget.
+fn fifo_path(
+    mut stream: PathUniformStream,
+    (mut a, mut b, mut other): (usize, usize, usize),
+    capacity: usize,
+    max_events: usize,
+    levels: impl Fn(usize, usize) -> (QueueLevelIntensities, QueueLevelIntensities),
+) -> Result<(f64, Option<bool>)> {
+    let mut elapsed = 0.;
+    for _ in 0..max_events {
+        let q = a + 1 + b;
+        let (own, opp) = levels(q, other);
+        let (events, unit) = race_rates([
+            own.market_order,
+            if q > 1 { own.cancel } else { 0. },
+            if q < capacity { own.limit_arrival } else { 0. },
+            if other < capacity {
+                opp.limit_arrival
+            } else {
+                0.
+            },
+            opp.cancel,
+            opp.market_order,
+        ]);
+        let [
+            market,
+            cancel,
+            arrival,
+            other_arrival,
+            other_cancel,
+            other_market,
+        ] = events;
+        let rates = [
+            market,
+            cancel * (a as f64 / q as f64),
+            cancel * (b as f64 / q as f64),
+            arrival,
+            other_arrival,
+            other_cancel + other_market,
+        ];
+        match stream.advance(&mut elapsed, unit, rates)? {
+            0 if a == 0 => return Ok((elapsed, Some(true))),
+            0 | 1 => a -= 1,
+            2 => b -= 1,
+            3 => b += 1,
+            4 => other += 1,
+            _ if other == 1 => return Ok((elapsed, Some(false))),
+            _ => other -= 1,
+        }
+    }
+    Ok((elapsed, None))
 }
 
 /// Deterministic `PhiloxRng` Gillespie CTMC simulator for 2D `(q_b, q_a)` mid-price moves.
@@ -3798,36 +4065,28 @@ pub fn simulate_queue_reactive_mc(
             (q_b, q_a, 0.0_f64, false, 0.0_f64);
         for _ in 0..cfg.max_events_per_path {
             let st = &model.states[model.state_index(qb, qa)];
-            let r_bl = if qb < q_max { st.bid_limit } else { 0.0 };
-            let r_bd = st.bid_depletion();
-            let r_al = if qa < q_max { st.ask_limit } else { 0.0 };
-            let r_ad = st.ask_depletion();
-            let r_tot = r_bl + r_bd + r_al + r_ad;
-            if r_tot <= 0.0 {
-                return Err(QueueReactiveLobError::SingularGenerator(
-                    "zero intensity during Gillespie simulation",
-                ));
-            }
-            let (u_t, u_e) = stream.next_pair();
-            elapsed += -u_t.ln() / r_tot;
-            let draw = u_e * r_tot;
-            if draw < r_bl {
-                qb += 1;
-            } else if draw < r_bl + r_bd {
-                qb -= 1;
-                if qb == 0 {
+            let ([bl, bc, bm, al, ac, am], unit) = race_rates([
+                if qb < q_max { st.bid_limit } else { 0. },
+                st.bid_cancel,
+                st.bid_mo,
+                if qa < q_max { st.ask_limit } else { 0. },
+                st.ask_cancel,
+                st.ask_mo,
+            ]);
+            match stream.advance(&mut elapsed, unit, [bl, bc + bm, al, ac + am])? {
+                0 => qb += 1,
+                1 if qb == 1 => {
                     absorbed = true;
                     break;
                 }
-            } else if draw < r_bl + r_bd + r_al {
-                qa += 1;
-            } else {
-                qa -= 1;
-                if qa == 0 {
-                    up = 1.0;
+                1 => qb -= 1,
+                2 => qa += 1,
+                _ if qa == 1 => {
+                    up = 1.;
                     absorbed = true;
                     break;
                 }
+                _ => qa -= 1,
             }
         }
         if !absorbed {
@@ -3838,9 +4097,9 @@ pub fn simulate_queue_reactive_mc(
     }
 
     Ok(MidPriceMoveMcReport {
-        up_move_probability: up_stats.mean,
+        up_move_probability: up_stats.mean(),
         up_move_probability_se: up_stats.se(),
-        expected_time_to_move: time_stats.mean,
+        expected_time_to_move: time_stats.mean(),
         expected_time_to_move_se: time_stats.se(),
         truncated_paths,
     })
@@ -3871,16 +4130,14 @@ pub fn simulate_fifo_fill_time_mc(
             let q = a + 1 + b;
             let lvl = &levels[q];
             let r_mo = lvl.market_order;
-            let r_ca = lvl.cancel * (a as f64 / q as f64);
-            let r_cb = lvl.cancel * (b as f64 / q as f64);
             if a > 0 {
-                if r_mo + r_ca > 0.0 {
+                if r_mo > 0. || lvl.cancel > 0. {
                     edges[i].push(fifo_tri_index(q_max, a - 1, b));
                 }
             } else {
                 exits[i] = r_mo;
             }
-            if b > 0 && r_cb > 0.0 {
+            if b > 0 && lvl.cancel > 0. {
                 edges[i].push(fifo_tri_index(q_max, a, b - 1));
             }
             if q < q_max && lvl.limit_arrival > 0.0 {
@@ -3900,38 +4157,14 @@ pub fn simulate_fifo_fill_time_mc(
         (WelfordStats::default(), WelfordStats::default(), 0usize);
 
     for path_idx in 0..cfg.num_paths {
-        let mut stream = PathUniformStream::new(rng, path_idx as u64);
-        let (mut a, mut b, mut elapsed, mut filled) = (a0, b0, 0.0_f64, false);
-        for _ in 0..cfg.max_events_per_path {
-            let q = a + 1 + b;
-            let lvl = &levels[q];
-            let r_mo = lvl.market_order;
-            let r_ca = lvl.cancel * (a as f64 / q as f64);
-            let r_cb = lvl.cancel * (b as f64 / q as f64);
-            let r_lam = if q < q_max { lvl.limit_arrival } else { 0.0 };
-            let r_tot = r_mo + r_ca + r_cb + r_lam;
-            if r_tot <= 0.0 {
-                return Err(QueueReactiveLobError::SingularGenerator(
-                    "zero intensity during FIFO MC",
-                ));
-            }
-            let (u_t, u_e) = stream.next_pair();
-            elapsed += -u_t.ln() / r_tot;
-            let draw = u_e * r_tot;
-            if draw < r_mo {
-                if a == 0 {
-                    filled = true;
-                    break;
-                }
-                a -= 1;
-            } else if draw < r_mo + r_ca {
-                a -= 1;
-            } else if draw < r_mo + r_ca + r_cb {
-                b -= 1;
-            } else {
-                b += 1;
-            }
-        }
+        let (elapsed, outcome) = fifo_path(
+            PathUniformStream::new(rng, path_idx as u64),
+            (a0, b0, 0),
+            q_max,
+            cfg.max_events_per_path,
+            |q, _| (levels[q], QueueLevelIntensities::new(0., 0., 0.)),
+        )?;
+        let filled = outcome == Some(true);
         if !filled {
             truncated_paths += 1;
         }
@@ -3942,9 +4175,9 @@ pub fn simulate_fifo_fill_time_mc(
     }
 
     Ok(FifoFillMcReport {
-        expected_fill_time: time_stats.mean,
+        expected_fill_time: time_stats.mean(),
         expected_fill_time_se: time_stats.se(),
-        fill_probability_within_horizon: horizon.map(|_| hit_stats.mean),
+        fill_probability_within_horizon: horizon.map(|_| hit_stats.mean()),
         fill_probability_within_horizon_se: horizon.map(|_| hit_stats.se()),
         truncated_paths,
     })
@@ -3969,6 +4202,16 @@ pub fn simulate_fifo_competing_risk_mc(
         ));
     }
 
+    let levels = |own, opp| match side {
+        OrderSide::Bid => {
+            let st = &model.states[model.state_index(own, opp)];
+            (st.bid_level(), st.ask_level())
+        }
+        OrderSide::Ask => {
+            let st = &model.states[model.state_index(opp, own)];
+            (st.ask_level(), st.bid_level())
+        }
+    };
     let tri = fifo_tri_count(q_max)?;
     let n = q_max * tri;
     let mut edges = vec![Vec::new(); n];
@@ -3980,27 +4223,17 @@ pub fn simulate_fifo_competing_risk_mc(
                 let ab_idx = fifo_tri_index(q_max, a, b);
                 let i = opp_off + ab_idx;
                 let q_own = a + 1 + b;
-                let (qb, qa) = match side {
-                    OrderSide::Bid => (q_own, q_opp),
-                    OrderSide::Ask => (q_opp, q_own),
-                };
-                let st = &model.states[model.state_index(qb, qa)];
-                let (own, opp) = match side {
-                    OrderSide::Bid => (st.bid_level(), st.ask_level()),
-                    OrderSide::Ask => (st.ask_level(), st.bid_level()),
-                };
+                let (own, opp) = levels(q_own, q_opp);
                 let r_mo = own.market_order;
-                let r_ca = own.cancel * (a as f64 / q_own as f64);
-                let r_cb = own.cancel * (b as f64 / q_own as f64);
                 let r_pd = opp.total_depletion();
                 if a > 0 {
-                    if r_mo + r_ca > 0.0 {
+                    if r_mo > 0. || own.cancel > 0. {
                         edges[i].push(opp_off + fifo_tri_index(q_max, a - 1, b));
                     }
                 } else {
                     exits[i] += r_mo;
                 }
-                if b > 0 && r_cb > 0.0 {
+                if b > 0 && own.cancel > 0. {
                     edges[i].push(opp_off + fifo_tri_index(q_max, a, b - 1));
                 }
                 if q_own < q_max && own.limit_arrival > 0.0 {
@@ -4031,86 +4264,33 @@ pub fn simulate_fifo_competing_risk_mc(
         (WelfordStats::default(), WelfordStats::default(), 0usize);
 
     for path_idx in 0..cfg.num_paths {
-        let mut stream = PathUniformStream::new(rng, path_idx as u64);
-        let (mut a, mut b, mut q_opp) = (a0, b0, opp_queue_size);
-        let (mut elapsed, mut absorbed, mut filled) = (0.0_f64, false, 0.0_f64);
-        for _ in 0..cfg.max_events_per_path {
-            let q_own = a + 1 + b;
-            let (qb, qa) = match side {
-                OrderSide::Bid => (q_own, q_opp),
-                OrderSide::Ask => (q_opp, q_own),
-            };
-            let st = &model.states[model.state_index(qb, qa)];
-            let (own, opp) = match side {
-                OrderSide::Bid => (st.bid_level(), st.ask_level()),
-                OrderSide::Ask => (st.ask_level(), st.bid_level()),
-            };
-            let r_mo = own.market_order;
-            let r_ca = own.cancel * (a as f64 / q_own as f64);
-            let r_cb = own.cancel * (b as f64 / q_own as f64);
-            let r_ol = if q_own < q_max {
-                own.limit_arrival
-            } else {
-                0.0
-            };
-            let r_pl = if q_opp < q_max {
-                opp.limit_arrival
-            } else {
-                0.0
-            };
-            let r_pd = opp.total_depletion();
-            let r_tot = r_mo + r_ca + r_cb + r_ol + r_pl + r_pd;
-            if r_tot <= 0.0 {
-                return Err(QueueReactiveLobError::SingularGenerator(
-                    "zero intensity during competing-risk MC",
-                ));
-            }
-            let (u_t, u_e) = stream.next_pair();
-            elapsed += -u_t.ln() / r_tot;
-            let draw = u_e * r_tot;
-
-            if draw < r_mo {
-                if a == 0 {
-                    filled = 1.0;
-                    absorbed = true;
-                    break;
-                }
-                a -= 1;
-            } else if draw < r_mo + r_ca {
-                a -= 1;
-            } else if draw < r_mo + r_ca + r_cb {
-                b -= 1;
-            } else if draw < r_mo + r_ca + r_cb + r_ol {
-                b += 1;
-            } else if draw < r_mo + r_ca + r_cb + r_ol + r_pl {
-                q_opp += 1;
-            } else {
-                q_opp -= 1;
-                if q_opp == 0 {
-                    absorbed = true;
-                    break;
-                }
-            }
-        }
-        if !absorbed {
+        let (elapsed, outcome) = fifo_path(
+            PathUniformStream::new(rng, path_idx as u64),
+            (a0, b0, opp_queue_size),
+            q_max,
+            cfg.max_events_per_path,
+            levels,
+        )?;
+        if outcome.is_none() {
             truncated_paths += 1;
         }
-        fill_stats.push(filled);
+        fill_stats.push(if outcome == Some(true) { 1. } else { 0. });
         time_stats.push(elapsed);
     }
 
     Ok(FifoCompetingRiskMcReport {
-        fill_probability: fill_stats.mean,
+        fill_probability: fill_stats.mean(),
         fill_probability_se: fill_stats.se(),
-        expected_stopping_time: time_stats.mean,
+        expected_stopping_time: time_stats.mean(),
         expected_stopping_time_se: time_stats.se(),
         truncated_paths,
     })
 }
 
 /// Simulates a 1D reflecting queue-reactive LOB event log over `[0, total_horizon]` using
-/// `PhiloxRng` (recording a final right-censored [`LobEventKind::SojournOnly`] sojourn at
-/// `total_horizon` so exact CTMC Poisson MLE has zero stopping-time bias).
+/// `PhiloxRng`. The final censored [`LobEventKind::SojournOnly`] interval does not
+/// count against `max_events`. Returns an error if another transition before the
+/// horizon would exceed that budget, so a successful log spans the whole window.
 pub fn simulate_lob_event_log_1d(
     levels: &[QueueLevelIntensities<f64>],
     initial_queue_size: usize,
@@ -4137,38 +4317,41 @@ pub fn simulate_lob_event_log_1d(
     let (mut q, mut t) = (initial_queue_size, 0.0_f64);
     let mut log = Vec::new();
 
-    for _ in 0..max_events {
+    loop {
         let lvl = &levels[q];
         let r_lam = if q < q_max { lvl.limit_arrival } else { 0.0 };
         let r_can = if q > 0 { lvl.cancel } else { 0.0 };
         let r_mo = if q > 0 { lvl.market_order } else { 0.0 };
-        let r_tot = r_lam + r_can + r_mo;
-        if r_tot <= 0.0 {
-            return Err(QueueReactiveLobError::SingularGenerator(
-                "zero intensity in event-log simulation",
+        // Check the physical exit rate after reflecting at the boundaries.
+        let total = r_lam + r_can + r_mo;
+        if !total.is_finite() {
+            return Err(QueueReactiveLobError::NonFinite(
+                "event-log total intensity",
             ));
         }
-        let (u_t, u_e) = stream.next_pair();
-        let dt = -u_t.ln() / r_tot;
-        if t + dt >= total_horizon {
-            let rem = (total_horizon - t).max(0.0);
-            if rem > 0.0 {
-                log.push(LobQueueEvent {
-                    sojourn_time: rem,
-                    queue_size: q,
-                    kind: LobEventKind::SojournOnly,
-                });
-            }
+        if total == 0.0 {
             break;
         }
+        let (rates, unit) = race_rates([r_lam, r_can, r_mo]);
+        let r_tot = total / unit;
+        let (u_t, u_e) = stream.next_pair();
+        let dt = (-u_t.ln() / r_tot) / unit;
+        if t + dt >= total_horizon {
+            break;
+        }
+        if !dt.is_finite() || dt == 0.0 || t + dt == t {
+            return Err(QueueReactiveLobError::NonFinite("event-log clock stall"));
+        }
+        if log.len() == max_events {
+            return Err(QueueReactiveLobError::InvalidInput(
+                "event-log transition budget exceeded",
+            ));
+        }
         t += dt;
-        let draw = u_e * r_tot;
-        let (kind, next_q) = if draw < r_lam {
-            (LobEventKind::LimitArrival, q + 1)
-        } else if draw < r_lam + r_can {
-            (LobEventKind::Cancel, q - 1)
-        } else {
-            (LobEventKind::MarketOrder, q - 1)
+        let (kind, next_q) = match race_event(rates, u_e * r_tot)? {
+            0 => (LobEventKind::LimitArrival, q + 1),
+            1 => (LobEventKind::Cancel, q - 1),
+            _ => (LobEventKind::MarketOrder, q - 1),
         };
         log.push(LobQueueEvent {
             sojourn_time: dt,
@@ -4177,5 +4360,10 @@ pub fn simulate_lob_event_log_1d(
         });
         q = next_q;
     }
+    log.push(LobQueueEvent {
+        sojourn_time: total_horizon - t,
+        queue_size: q,
+        kind: LobEventKind::SojournOnly,
+    });
     Ok(log)
 }

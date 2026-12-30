@@ -2,8 +2,8 @@
 //! with two-stage out-of-sample valuation and pathwise frozen-policy `Dual` AD sensitivities,
 //! plus multi-asset roofed/floored Asian portfolio performance (`MCPagodaEngine`).
 
-use crate::paths::PayoffSum;
-use crate::sample_moments::{AntitheticStats, MonteCarloMoments};
+use crate::paths::{PayoffSum, gbm_drift, gbm_step, grid_discount, small_gbm_moves};
+use crate::sample_moments::{AntitheticStats, MonteCarloMoments, OrderedSum};
 use crate::{
     BridgeOrdering, BridgeUnits, BrownianSequence, Mt19937UniformRng, PhiloxRng,
     SobolBrownianGenerator, SobolFamily,
@@ -71,6 +71,8 @@ pub(crate) fn check_dimension(
 }
 
 /// Matrix square-root factorization for correlating independent Brownian increments.
+/// Checked basket pricers may change basis near rank loss to preserve small
+/// relative-return variances and exactly proportional asset loadings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CorrelationRootKind {
     /// Lower-triangular Cholesky root $L L^\top = \Sigma$ when strictly positive definite,
@@ -359,58 +361,61 @@ pub(crate) fn correlation_factor_matrix(
     spectral_pseudo_sqrt(corr)
 }
 
-#[inline]
-fn eval_1d_poly(kind: LsmPolynomialKind, deg: usize, x: f64) -> f64 {
-    if deg == 0 {
-        return 1.0;
+// Pricing requires a consistent market even when the requested spectral
+// factorization by itself would salvage a small negative eigenvalue.
+fn pricing_correlation_root(
+    corr: &[Vec<f64>],
+    kind: CorrelationRootKind,
+) -> Result<Vec<Vec<f64>>, MultiAssetMcError> {
+    validate_correlation_shape(corr)?;
+    if !ql_math::consistent_correlation_loadings(corr.len(), |i, j| corr[i][j]) {
+        return Err(MultiAssetMcError::InvalidCorrelation(
+            "inconsistent correlation loadings".into(),
+        ));
     }
+    if corr
+        .iter()
+        .enumerate()
+        .any(|(i, row)| row[i] != 1. || (0..i).any(|j| row[j] != corr[j][i]))
+    {
+        // Retain the legacy diagonal and symmetry tolerances.
+        return correlation_factor_matrix(corr, kind);
+    }
+    crate::dated_path_root::factor(corr, kind)
+        .map_err(|e| MultiAssetMcError::InvalidCorrelation(e.to_string()))
+}
+
+fn fill_polynomials(kind: LsmPolynomialKind, x: f64, row: &mut [f64]) {
+    row[0] = 1.;
+    if row.len() == 1 {
+        return;
+    }
+    row[1] = x;
     match kind {
         LsmPolynomialKind::Monomial => {
-            let mut p = 1.0;
-            for _ in 0..deg {
-                p *= x;
+            for i in 2..row.len() {
+                row[i] = row[i - 1] * x;
             }
-            p
         }
         LsmPolynomialKind::Laguerre => {
-            let mut l0 = 1.0;
-            let mut l1 = 1.0 - x;
-            if deg == 1 {
-                return (-0.5 * x.max(0.0)).exp() * l1;
+            let weight = (-0.5 * x.max(0.)).exp();
+            let (mut prev, mut cur) = (1., 1. - x);
+            row[1] = weight * cur;
+            for (i, y) in row.iter_mut().enumerate().skip(2) {
+                let k = i as f64;
+                (prev, cur) = (cur, ((2. * k - 1. - x) * cur - (k - 1.) * prev) / k);
+                *y = weight * cur;
             }
-            for k in 2..=deg {
-                let kf = k as f64;
-                let l2 = ((2.0 * kf - 1.0 - x) * l1 - (kf - 1.0) * l0) / kf;
-                l0 = l1;
-                l1 = l2;
-            }
-            (-0.5 * x.max(0.0)).exp() * l1
         }
         LsmPolynomialKind::Hermite => {
-            let mut h0 = 1.0;
-            let mut h1 = x;
-            if deg == 1 {
-                return h1;
+            for i in 2..row.len() {
+                row[i] = x * row[i - 1] - (i - 1) as f64 * row[i - 2];
             }
-            for k in 2..=deg {
-                let h2 = x * h1 - ((k - 1) as f64) * h0;
-                h0 = h1;
-                h1 = h2;
-            }
-            h1
         }
         LsmPolynomialKind::Chebyshev => {
-            let mut t0 = 1.0;
-            let mut t1 = x;
-            if deg == 1 {
-                return t1;
+            for i in 2..row.len() {
+                row[i] = 2. * x * row[i - 1] - row[i - 2];
             }
-            for _ in 2..=deg {
-                let t2 = 2.0 * x * t1 - t0;
-                t0 = t1;
-                t1 = t2;
-            }
-            t1
         }
     }
 }
@@ -468,9 +473,9 @@ fn validate_basket_payoff(
 fn basket_aggregate_ad<T: Real>(kind: &BasketPayoffKind, spots: &[T]) -> T {
     match kind {
         BasketPayoffKind::Weighted(w) => {
-            let mut acc = T::zero();
+            let mut acc = OrderedSum::default();
             for (&s, &wi) in spots.iter().zip(w) {
-                if !(acc.val() + s.val() * wi).is_finite() {
+                if !(s.val() * wi).is_finite() {
                     // Opposing legs can cancel even if a single leg overflows.
                     let terms: Vec<_> = spots
                         .iter()
@@ -479,9 +484,9 @@ fn basket_aggregate_ad<T: Real>(kind: &BasketPayoffKind, spots: &[T]) -> T {
                         .collect();
                     return ql_ad::sum_products(&terms);
                 }
-                acc += s * wi;
+                acc.add(s * wi);
             }
-            acc
+            acc.value()
         }
         BasketPayoffKind::EqualWeight => {
             let mut acc = PayoffSum::new();
@@ -602,6 +607,95 @@ pub(crate) fn validate_coefficients(
     Ok(())
 }
 
+// Use the same state and correlation reduction for training, valuation and risk.
+struct BasketDynamics<T: Real> {
+    initial: Vec<T>,
+    origins: Vec<T>,
+    increments: Vec<(T, T)>,
+    strike: T,
+}
+
+impl<T: Real> BasketDynamics<T> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        spots: &[T],
+        vols: &[T],
+        divs: &[T],
+        rate: T,
+        dt: T,
+        steps: usize,
+        kind: &BasketPayoffKind,
+        strike: T,
+    ) -> Self {
+        let sqrt_dt = dt.sqrt();
+        let increments: Vec<_> = vols
+            .iter()
+            .zip(divs)
+            .map(|(&v, &q)| (gbm_drift(rate, q, v, dt), v * sqrt_dt))
+            .collect();
+        let mut path = Self {
+            initial: spots.to_vec(),
+            origins: vec![T::zero(); spots.len()],
+            increments,
+            strike,
+        };
+        if !path
+            .increments
+            .iter()
+            .all(|&(d, w)| small_gbm_moves(d.val(), w.val(), steps))
+            || path
+                .increments
+                .iter()
+                .all(|&(d, w)| d.val() == 0. && w.val() == 0.)
+        {
+            return path;
+        }
+
+        // Min and max commute with a common shift. Linear baskets allow
+        // each asset to carry its own change from the starting spot.
+        if matches!(kind, BasketPayoffKind::MinOf | BasketPayoffKind::MaxOf) {
+            if spots
+                .iter()
+                .all(|s| (s.val() - strike.val()).abs() <= 1e-8 * s.val())
+            {
+                path.origins.fill(strike);
+                for x in &mut path.initial {
+                    *x -= strike;
+                }
+                path.strike = T::zero();
+            }
+        } else {
+            let at_zero = basket_aggregate_ad(kind, spots);
+            let scale = spots.iter().map(|x| x.val()).fold(0., f64::max);
+            if (at_zero.val() - strike.val()).abs() <= 1e-8 * scale {
+                path.origins.copy_from_slice(spots);
+                path.initial.fill(T::zero());
+                path.strike -= at_zero;
+            }
+        }
+        path
+    }
+
+    fn advance(
+        &self,
+        state: &mut [T],
+        root: &[Vec<f64>],
+        z: &[f64],
+    ) -> Result<(), MultiAssetMcError> {
+        for (i, s) in state.iter_mut().enumerate() {
+            let mut dz = 0.;
+            for (&loading, &shock) in root[i].iter().zip(z) {
+                dz += loading * shock;
+            }
+            let (drift, width) = self.increments[i];
+            *s = gbm_step(*s, drift + width * dz, self.origins[i]);
+            check_path_value(*s)?;
+            check_path_value(s.val() + self.origins[i].val())?;
+        }
+        Ok(())
+    }
+}
+
 /// Calibrated Longstaff–Schwartz exercise boundary policy for a multi-asset American/Bermudan option.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AmericanBasketPolicy {
@@ -615,8 +709,8 @@ pub struct AmericanBasketPolicy {
     pub polynomial_kind: LsmPolynomialKind,
     /// Whether the intrinsic payoff $g(S_t)$ is appended as an additional basis function.
     pub include_payoff_basis: bool,
-    /// State scaling factor (`1 / strike` when `|strike| > 1e-12`, else `1 / max(spots)`),
-    /// matching QuantLib `AmericanBasketPathPricer::scalingValue_`.
+    /// Reciprocal absolute strike, or reciprocal maximum spot at zero strike.
+    /// The scale is capped at the largest finite positive value.
     pub state_scale: f64,
     /// Multi-index tuples of total degree $\le p$.
     pub multi_indices: Vec<Vec<usize>>,
@@ -651,48 +745,60 @@ impl AmericanBasketPolicy {
         Ok(())
     }
 
-    fn eval_basis(&self, spots: &[f64], intrinsic_val: f64, out: &mut [f64]) {
-        // Compute 1D polynomial powers per coordinate once (`d * (p + 1)`), then assemble tuples!
-        let d = self.n_assets;
-        let p = self.basis_degree;
-        let mut uni = vec![1.0; d * (p + 1)];
-        for i in 0..d {
-            let xi = spots[i] * self.state_scale;
-            for deg in 1..=p {
-                uni[i * (p + 1) + deg] = eval_1d_poly(self.polynomial_kind, deg, xi);
-            }
-        }
-        for (b_idx, tuple) in self.multi_indices.iter().enumerate() {
-            let mut prod = 1.0;
-            for (coord, &deg) in tuple.iter().enumerate() {
-                prod *= uni[coord * (p + 1) + deg];
-            }
-            out[b_idx] = prod;
-        }
-        if self.include_payoff_basis {
-            out[self.multi_indices.len()] = intrinsic_val * self.state_scale;
-        }
+    fn workspace(&self) -> Vec<f64> {
+        vec![0.; self.basis_len() + self.n_assets * (self.basis_degree + 1)]
     }
 
-    #[inline]
-    fn continuation_value(
+    fn eval_basis<'a, T: Real>(
+        &self,
+        spots: &[T],
+        origins: &[T],
+        intrinsic: f64,
+        scratch: &'a mut [f64],
+    ) -> Result<&'a [f64], MultiAssetMcError> {
+        let (terms, uni) = scratch.split_at_mut(self.basis_len());
+        let stride = self.basis_degree + 1;
+        for ((spot, origin), row) in spots.iter().zip(origins).zip(uni.chunks_exact_mut(stride)) {
+            fill_polynomials(
+                self.polynomial_kind,
+                (spot.val() + origin.val()) * self.state_scale,
+                row,
+            );
+        }
+        for (term, tuple) in terms.iter_mut().zip(&self.multi_indices) {
+            *term = tuple
+                .iter()
+                .enumerate()
+                .map(|(i, &deg)| uni[i * stride + deg])
+                .product();
+        }
+        if self.include_payoff_basis {
+            terms[self.multi_indices.len()] = intrinsic * self.state_scale;
+        }
+        if terms.iter().any(|v| !v.is_finite()) {
+            return Err(MultiAssetMcError::InvalidInput(
+                "non-finite basket basis".into(),
+            ));
+        }
+        Ok(terms)
+    }
+
+    fn exercise<T: Real>(
         &self,
         step: usize,
-        spots: &[f64],
-        intrinsic_val: f64,
+        spots: &[T],
+        origins: &[T],
+        intrinsic: f64,
         scratch: &mut [f64],
-    ) -> Option<f64> {
-        let beta = self.coeffs.get(step)?.as_slice();
-        if beta.is_empty() {
-            return None;
+    ) -> Result<bool, MultiAssetMcError> {
+        let beta = &self.coeffs[step];
+        if beta.is_empty() || intrinsic <= 0. {
+            return Ok(false);
         }
-        self.eval_basis(spots, intrinsic_val, scratch);
-        Some(
-            beta.iter()
-                .zip(scratch.iter())
-                .map(|(w, phi)| w * phi)
-                .sum(),
-        )
+        let terms = self.eval_basis(spots, origins, intrinsic, scratch)?;
+        let continuation: f64 = beta.iter().zip(terms).map(|(w, phi)| w * phi).sum();
+        check_path_value(continuation)?;
+        Ok(intrinsic > continuation)
     }
 }
 
@@ -740,6 +846,30 @@ pub struct McAmericanBasketSpec {
 }
 
 impl McAmericanBasketSpec {
+    // At a given date a deterministic asset adds no state. Perfectly
+    // duplicated GBMs add no polynomial directions either. Products of
+    // weighted Laguerre functions can introduce extra exponential factors.
+    fn regression_dimensions(&self) -> usize {
+        let mut dims = 0;
+        for i in 0..self.vols.len() {
+            if self.vols[i] == 0. {
+                continue;
+            }
+            if self.polynomial_kind != LsmPolynomialKind::Laguerre
+                && (0..i).any(|j| {
+                    self.correlation[i][j] == 1.
+                        && self.spots[i] == self.spots[j]
+                        && self.vols[i] == self.vols[j]
+                        && self.divs[i] == self.divs[j]
+                })
+            {
+                continue;
+            }
+            dims += 1;
+        }
+        dims
+    }
+
     fn validate(&self) -> Result<(), MultiAssetMcError> {
         let d = self.spots.len();
         if d == 0 {
@@ -808,7 +938,9 @@ pub struct McAmericanBasketAdSpec<T: Real> {
 pub struct McAmericanBasketResult {
     /// Out-of-sample Longstaff–Schwartz lower-bound option value.
     pub price: f64,
-    /// Standard error of the out-of-sample valuation estimator (accounting for antithetic pairs).
+    /// Standard error accounting for antithetic pairs. On a single Sobol net
+    /// this measures path dispersion only. Independent scrambles are required
+    /// to estimate the integration error.
     pub std_error: f64,
     /// Stage-1 in-sample regression value (diagnostic).
     pub in_sample_price: f64,
@@ -900,7 +1032,14 @@ impl NormalPathSource {
     ) -> Result<Self, MultiAssetMcError> {
         driver.path_dimension(factors, steps)?;
         let times = (1..=steps)
-            .map(|k| expiry * (k as f64) / (steps as f64))
+            .map(|k| {
+                let numerator = expiry * k as f64;
+                if numerator.is_finite() {
+                    numerator / steps as f64
+                } else {
+                    expiry * (k as f64 / steps as f64)
+                }
+            })
             .collect();
         Self::try_new(driver, factors, times, seed, qmc_skip_paths)
     }
@@ -984,6 +1123,19 @@ impl NormalPathSource {
         self.cached_base.is_some()
     }
 
+    pub(crate) fn reseed_burley(&mut self, seed: u32, skip: u32) -> Result<(), MultiAssetMcError> {
+        let NormalGenerator::QmcBridge(generator) = &mut self.generator else {
+            return Err(MultiAssetMcError::InvalidInput(
+                "expected Burley bridge".into(),
+            ));
+        };
+        generator
+            .reseed_burley(seed.max(1), skip)
+            .map_err(|e| MultiAssetMcError::SequenceError(e.to_string()))?;
+        self.path_idx = 0;
+        Ok(())
+    }
+
     pub(crate) fn next_standard_normals(
         &mut self,
         out: &mut [f64],
@@ -1042,7 +1194,6 @@ pub fn calibrate_mc_american_basket_policy(
     let n_steps = spec.n_steps;
     let n_cal = spec.n_calibration_paths;
     let dt = spec.expiry / (n_steps as f64);
-    let sqrt_dt = dt.sqrt();
     let df_step = (-spec.rate * dt).exp();
 
     spec.driver
@@ -1054,14 +1205,20 @@ pub fn calibrate_mc_american_basket_policy(
         usize::from(spec.include_payoff_basis),
         isize::MAX as usize / size_of::<Vec<usize>>(),
     )?;
-    let corr_root = correlation_factor_matrix(&spec.correlation, spec.correlation_root)?;
+    let corr_root = pricing_correlation_root(&spec.correlation, spec.correlation_root)?;
     let mut source =
         NormalPathSource::on_uniform_grid(spec.driver, d, n_steps, spec.expiry, spec.seed, 0)?;
 
-    let drifts: Vec<f64> = (0..d)
-        .map(|i| (spec.rate - spec.divs[i] - 0.5 * spec.vols[i] * spec.vols[i]) * dt)
-        .collect();
-    let vol_sqrt_dts: Vec<f64> = (0..d).map(|i| spec.vols[i] * sqrt_dt).collect();
+    let dynamics = BasketDynamics::new(
+        &spec.spots,
+        &spec.vols,
+        &spec.divs,
+        spec.rate,
+        dt,
+        n_steps,
+        &spec.payoff_kind,
+        spec.strike,
+    );
 
     // Store calibration states at steps 1..=n_steps: `states[(p * n_steps + (j - 1)) * d .. + d]`
     let mut states = vec![0.0; states_len];
@@ -1070,28 +1227,21 @@ pub fn calibrate_mc_american_basket_policy(
 
     for p in 0..n_cal {
         source.next_standard_normals(&mut z_buf)?;
-        cur_s.copy_from_slice(&spec.spots);
+        cur_s.copy_from_slice(&dynamics.initial);
         for j in 0..n_steps {
             let z_step = &z_buf[j * d..(j + 1) * d];
             let dst = &mut states[(p * n_steps + j) * d..(p * n_steps + j + 1) * d];
-            for i in 0..d {
-                let mut dz = 0.0;
-                for (col, &lij) in corr_root[i].iter().enumerate() {
-                    dz += lij * z_step[col];
-                }
-                cur_s[i] *= (drifts[i] + vol_sqrt_dts[i] * dz).exp();
-                check_path_value(cur_s[i])?;
-                dst[i] = cur_s[i];
-            }
+            dynamics.advance(&mut cur_s, &corr_root, z_step)?;
+            dst.copy_from_slice(&cur_s);
         }
     }
 
-    let state_scale = if spec.strike.abs() > 1e-12 {
-        1.0 / spec.strike.abs()
+    let reference = if spec.strike == 0. {
+        spec.spots.iter().copied().fold(0., f64::max)
     } else {
-        let max_spot = spec.spots.iter().copied().fold(1.0_f64, f64::max);
-        1.0 / max_spot
+        spec.strike.abs()
     };
+    let state_scale = reference.recip().min(f64::MAX);
     let multi_indices = enumerate_multi_indices(d, spec.basis_degree);
     let mut policy = AmericanBasketPolicy {
         n_assets: d,
@@ -1107,11 +1257,23 @@ pub fn calibrate_mc_american_basket_policy(
     };
 
     let n_basis = policy.basis_len();
-    let mut basis_scratch = vec![0.0; n_basis];
+    let dimensions = spec.regression_dimensions();
+    let min_rows = if dimensions == d {
+        n_basis
+    } else {
+        // Count the reduced basis while retaining the complete policy layout.
+        policy
+            .multi_indices
+            .iter()
+            .filter(|m| m[dimensions..].iter().all(|&e| e == 0))
+            .count()
+            + usize::from(policy.include_payoff_basis)
+    };
+    let mut basis_scratch = policy.workspace();
     let mut cashflows: Vec<f64> = (0..n_cal)
         .map(|p| {
             let s_term = &states[(p * n_steps + (n_steps - 1)) * d..(p * n_steps + n_steps) * d];
-            basket_intrinsic_ad(&spec.payoff_kind, s_term, spec.strike, spec.is_call)
+            basket_intrinsic_ad(&spec.payoff_kind, s_term, dynamics.strike, spec.is_call)
         })
         .collect::<Result<_, _>>()?;
 
@@ -1123,33 +1285,37 @@ pub fn calibrate_mc_american_basket_policy(
         itm_paths.clear();
         for p in 0..n_cal {
             let s_j = &states[(p * n_steps + (j - 1)) * d..(p * n_steps + j) * d];
-            let ex = basket_intrinsic_ad(&spec.payoff_kind, s_j, spec.strike, spec.is_call)?;
+            let ex = basket_intrinsic_ad(&spec.payoff_kind, s_j, dynamics.strike, spec.is_call)?;
             if ex > 0.0 {
                 itm_paths.push((p, ex));
             }
         }
 
-        if itm_paths.len() >= n_basis {
+        if dimensions == 0 && !itm_paths.is_empty() {
+            let mut beta = vec![0.; n_basis];
+            beta[0] = cashflows[0];
+            policy.coeffs[j] = beta;
+            if itm_paths[0].1 > cashflows[0] {
+                cashflows.fill(itm_paths[0].1);
+            }
+        } else if itm_paths.len() >= min_rows {
             let m = itm_paths.len();
             let mut design = DMatrix::<f64>::zeros(m, n_basis);
             let mut rhs = DVector::<f64>::zeros(m);
             for (row_idx, &(p, ex)) in itm_paths.iter().enumerate() {
                 let s_j = &states[(p * n_steps + (j - 1)) * d..(p * n_steps + j) * d];
-                policy.eval_basis(s_j, ex, &mut basis_scratch);
-                for (col_idx, &phi) in basis_scratch.iter().enumerate() {
+                let terms = policy.eval_basis(s_j, &dynamics.origins, ex, &mut basis_scratch)?;
+                for (col_idx, &phi) in terms.iter().enumerate() {
                     design[(row_idx, col_idx)] = phi;
                 }
                 rhs[row_idx] = cashflows[p];
             }
-            if let Ok(beta) = design.clone().svd(true, true).solve(&rhs, 1e-10)
-                && beta.iter().all(|w| w.is_finite())
-            {
-                let fitted = &design * &beta;
-                policy.coeffs[j] = beta.iter().copied().collect();
-                for (row_idx, &(p, ex)) in itm_paths.iter().enumerate() {
-                    if ex > fitted[row_idx] {
-                        cashflows[p] = ex;
-                    }
+            let (beta, fitted) = crate::amc::fit_continuation(design, rhs)
+                .map_err(|e| MultiAssetMcError::InvalidInput(e.into()))?;
+            policy.coeffs[j] = beta;
+            for (&(p, ex), &cont) in itm_paths.iter().zip(&fitted) {
+                if ex > cont {
+                    cashflows[p] = ex;
                 }
             }
         }
@@ -1186,8 +1352,7 @@ pub fn price_mc_american_basket_with_policy(
         .checked_qmc_skip(spec.n_calibration_paths, spec.n_valuation_paths)?;
 
     let dt = spec.expiry / (n_steps as f64);
-    let sqrt_dt = dt.sqrt();
-    let corr_root = correlation_factor_matrix(&spec.correlation, spec.correlation_root)?;
+    let corr_root = pricing_correlation_root(&spec.correlation, spec.correlation_root)?;
 
     let immediate = basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call)?;
     if immediate > 0.0 && immediate >= policy.in_sample_continuation {
@@ -1218,50 +1383,44 @@ pub fn price_mc_american_basket_with_policy(
     )?;
     let antithetic = source.is_antithetic();
 
-    let drifts: Vec<f64> = (0..d)
-        .map(|i| (spec.rate - spec.divs[i] - 0.5 * spec.vols[i] * spec.vols[i]) * dt)
-        .collect();
-    let vol_sqrt_dts: Vec<f64> = (0..d).map(|i| spec.vols[i] * sqrt_dt).collect();
+    let dynamics = BasketDynamics::new(
+        &spec.spots,
+        &spec.vols,
+        &spec.divs,
+        spec.rate,
+        dt,
+        n_steps,
+        &spec.payoff_kind,
+        spec.strike,
+    );
     let dfs: Vec<f64> = (0..=n_steps)
-        .map(|j| (-spec.rate * (j as f64) * dt).exp())
+        .map(|j| grid_discount(spec.rate, dt, j))
         .collect();
 
     let n_val = spec.n_valuation_paths;
     let mut z_buf = vec![0.0; n_steps * d];
     let mut cur_s = vec![0.0; d];
-    let mut basis_scratch = vec![0.0; policy.basis_len()];
+    let mut basis_scratch = policy.workspace();
 
     let mut acc = AntitheticStats::new(antithetic);
     let mut exercised_count = 0usize;
 
     for _ in 0..n_val {
         source.next_standard_normals(&mut z_buf)?;
-        cur_s.copy_from_slice(&spec.spots);
+        cur_s.copy_from_slice(&dynamics.initial);
         let mut path_pv = 0.0;
         let mut exercised = false;
 
         for j in 1..=n_steps {
             let z_step = &z_buf[(j - 1) * d..j * d];
-            for i in 0..d {
-                let mut dz = 0.0;
-                for (col, &lij) in corr_root[i].iter().enumerate() {
-                    dz += lij * z_step[col];
-                }
-                cur_s[i] *= (drifts[i] + vol_sqrt_dts[i] * dz).exp();
-                check_path_value(cur_s[i])?;
-            }
-            let ex = basket_intrinsic_ad(&spec.payoff_kind, &cur_s, spec.strike, spec.is_call)?;
-            if j < n_steps && ex > 0.0 {
-                if let Some(cont) = policy.continuation_value(j, &cur_s, ex, &mut basis_scratch)
-                    && ex > cont
-                {
-                    path_pv = ex * dfs[j];
-                    exercised = true;
-                    break;
-                }
-            } else if j == n_steps {
-                path_pv = ex * dfs[n_steps];
-                exercised = ex > 0.0;
+            dynamics.advance(&mut cur_s, &corr_root, z_step)?;
+            let ex = basket_intrinsic_ad(&spec.payoff_kind, &cur_s, dynamics.strike, spec.is_call)?;
+            if j == n_steps
+                || policy.exercise(j, &cur_s, &dynamics.origins, ex, &mut basis_scratch)?
+            {
+                path_pv = ex * dfs[j];
+                exercised = ex > 0.;
+                break;
             }
         }
 
@@ -1335,7 +1494,7 @@ pub fn price_mc_american_basket_ad<T: Real>(
             ));
         }
         validate_basket_payoff(&spec.payoff_kind, d)?;
-        let corr_root = correlation_factor_matrix(&spec.correlation, spec.correlation_root)?;
+        let corr_root = pricing_correlation_root(&spec.correlation, spec.correlation_root)?;
         let n_steps = spec.n_steps;
         let expiry_val = spec.expiry.val();
         if expiry_val <= 0.0 || spec.n_valuation_paths == 0 {
@@ -1360,52 +1519,48 @@ pub fn price_mc_american_basket_ad<T: Real>(
         )?;
 
         let dt = spec.expiry / (n_steps as f64);
-        let sqrt_dt = dt.sqrt();
-        let drifts: Vec<T> = (0..d)
-            .map(|i| (spec.rate - spec.divs[i] - spec.vols[i] * spec.vols[i] * 0.5) * dt)
-            .collect();
-        let vol_sqrt_dts: Vec<T> = (0..d).map(|i| spec.vols[i] * sqrt_dt).collect();
+        let dynamics = BasketDynamics::new(
+            &spec.spots,
+            &spec.vols,
+            &spec.divs,
+            spec.rate,
+            dt,
+            n_steps,
+            &spec.payoff_kind,
+            spec.strike,
+        );
         let dfs: Vec<T> = (0..=n_steps)
-            .map(|j| (-spec.rate * dt * (j as f64)).exp())
+            .map(|j| grid_discount(spec.rate, dt, j))
             .collect();
 
         let mut z_buf = vec![0.0; n_steps * d];
         let mut cur_s = vec![T::zero(); d];
-        let mut cur_primal = vec![0.0; d];
-        let mut basis_scratch = vec![0.0; policy.basis_len()];
+        let mut basis_scratch = policy.workspace();
         let mut total = T::zero();
         let count = spec.n_valuation_paths as f64;
         let mut averaging = false;
 
         for path in 0..spec.n_valuation_paths {
             source.next_standard_normals(&mut z_buf)?;
-            cur_s.copy_from_slice(&spec.spots);
+            cur_s.copy_from_slice(&dynamics.initial);
             let mut path_pv = T::zero();
 
             for j in 1..=n_steps {
                 let z_step = &z_buf[(j - 1) * d..j * d];
-                for i in 0..d {
-                    let mut dz = 0.0;
-                    for (col, &lij) in corr_root[i].iter().enumerate() {
-                        dz += lij * z_step[col];
-                    }
-                    cur_s[i] *= (drifts[i] + vol_sqrt_dts[i] * dz).exp();
-                    check_path_value(cur_s[i])?;
-                    cur_primal[i] = cur_s[i].val();
-                }
+                dynamics.advance(&mut cur_s, &corr_root, z_step)?;
                 let ex_ad =
-                    basket_intrinsic_ad(&spec.payoff_kind, &cur_s, spec.strike, spec.is_call)?;
-                let ex_val = ex_ad.val();
-                if j < n_steps && ex_val > 0.0 {
-                    if let Some(cont) =
-                        policy.continuation_value(j, &cur_primal, ex_val, &mut basis_scratch)
-                        && ex_val > cont
-                    {
-                        path_pv = ex_ad * dfs[j];
-                        break;
-                    }
-                } else if j == n_steps {
-                    path_pv = ex_ad * dfs[n_steps];
+                    basket_intrinsic_ad(&spec.payoff_kind, &cur_s, dynamics.strike, spec.is_call)?;
+                if j == n_steps
+                    || policy.exercise(
+                        j,
+                        &cur_s,
+                        &dynamics.origins,
+                        ex_ad.val(),
+                        &mut basis_scratch,
+                    )?
+                {
+                    path_pv = ex_ad * dfs[j];
+                    break;
                 }
             }
 
@@ -1700,7 +1855,8 @@ impl PagodaOptionSpec {
 pub struct PagodaOptionResult {
     /// Discounted Pagoda option NPV.
     pub price: f64,
-    /// Monte Carlo standard error.
+    /// Monte Carlo standard error. On a single Sobol net this is a
+    /// path-dispersion diagnostic as in [`McAmericanBasketResult::std_error`].
     pub std_error: f64,
 }
 
@@ -1712,7 +1868,7 @@ pub fn price_mc_pagoda_option(
     let d = spec.spots.len();
     let m = spec.fixing_times.len();
     spec.driver.checked_qmc_skip(0, spec.n_paths)?;
-    let corr_root = correlation_factor_matrix(&spec.correlation, spec.correlation_root)?;
+    let corr_root = pricing_correlation_root(&spec.correlation, spec.correlation_root)?;
     let mut source =
         NormalPathSource::try_new(spec.driver, d, spec.fixing_times.clone(), spec.seed, 0)?;
     let antithetic = source.is_antithetic();
@@ -1741,8 +1897,7 @@ pub fn price_mc_pagoda_option(
     for (step, &dt) in dts.iter().enumerate() {
         let sqrt_dt = dt.sqrt();
         for i in 0..d {
-            step_drifts[step][i] =
-                (spec.rate - spec.divs[i] - 0.5 * spec.vols[i] * spec.vols[i]) * dt;
+            step_drifts[step][i] = gbm_drift(spec.rate, spec.divs[i], spec.vols[i], dt);
             step_vols[step][i] = spec.vols[i] * sqrt_dt;
         }
     }
@@ -1752,7 +1907,7 @@ pub fn price_mc_pagoda_option(
 
     for _ in 0..spec.n_paths {
         source.next_standard_normals(&mut z_buf)?;
-        let mut perf = 0.0;
+        let mut perf = OrderedSum::default();
         for step in 0..m {
             let z_step = &z_buf[step * d..(step + 1) * d];
             for i in 0..d {
@@ -1769,9 +1924,10 @@ pub fn price_mc_pagoda_option(
                 } else {
                     log_return.exp() - 1.0
                 };
-                perf += weights[i] * ret;
+                perf.add(weights[i] * ret);
             }
         }
+        let perf = perf.value();
         if !perf.is_finite() {
             return Err(MultiAssetMcError::InvalidInput(
                 "non-finite Pagoda performance".into(),

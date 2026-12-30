@@ -1,4 +1,6 @@
+use crate::market_model::accrual_factor;
 use ql_ad::Real;
+use ql_math::sample_moments::OrderedSum;
 use ql_mc::PhiloxRng;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +24,7 @@ pub struct TarnSpec<T: Real> {
     pub gearing: T,
     pub coupon_floor: T,
     pub coupon_cap: T,
+    /// Target transition half-width in accrued coupon units. Zero selects exact redemption.
     pub smoothing_eps: f64,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +34,7 @@ pub struct CallableRangeAccrualSpec<T: Real> {
     pub lower_bound: T,
     pub upper_bound: T,
     pub call_period_indices: Vec<usize>,
+    /// Rate transition half-width. Zero selects the exact range [lower, upper).
     pub smoothing_eps: f64,
 }
 impl<T: Real> ForwardMarketModel<T> {
@@ -41,7 +45,7 @@ impl<T: Real> ForwardMarketModel<T> {
         let mut df = self.initial_df_t0;
         for j in 0..i {
             let tau = self.tenor_times[j + 1] - self.tenor_times[j];
-            df /= T::one() + self.initial_forwards[j] * tau;
+            df /= accrual_factor(self.initial_forwards[j], tau);
         }
         df
     }
@@ -51,7 +55,7 @@ impl<T: Real> ForwardMarketModel<T> {
             .initial_forwards
             .len()
             .min(self.tenor_times.len().saturating_sub(1));
-        let floor = self.corr_floor.clamp(0.0, 0.999);
+        let floor = self.corr_floor.clamp(0.0, 1.0);
         let decay = self.corr_decay.max(0.0);
         let mut l = vec![0.0; m * m];
         for i in 0..m {
@@ -68,9 +72,11 @@ impl<T: Real> ForwardMarketModel<T> {
                     s -= l[i * m + k] * l[j * m + k];
                 }
                 l[i * m + j] = if i == j {
-                    s.max(1e-12).sqrt()
+                    s.max(0.0).sqrt()
+                } else if l[j * m + j] == 0. {
+                    0.
                 } else {
-                    s / l[j * m + j].max(1e-12)
+                    s / l[j * m + j]
                 };
             }
         }
@@ -108,8 +114,18 @@ impl<T: Real> ForwardMarketModel<T> {
                     .filter(|v| v.val() != 0.0 || v.has_nonzero_derivative_lanes())
             })
             .collect();
-        let loading = |i: usize, rate: T, vol: T| {
-            (rate + disps[i]) * vol / (T::one() + rate * taus[i]).max_val(T::from_f64(1e-6))
+        let gross = |i: usize, rate: T| {
+            let g = accrual_factor(rate, taus[i]);
+            if g.val() <= 0. { T::from_f64(1e-6) } else { g }
+        };
+        let loading = |i: usize, rate: T, vol: T| (rate + disps[i]) * vol / gross(i, rate);
+        let advance = |i: usize, rate: T, inc: T| {
+            let shifted = rate + disps[i];
+            if shifted.val() >= 0. && inc.val().abs() <= 0.5 {
+                rate + shifted * inc.exp_m1()
+            } else {
+                shifted.max_val(T::zero()) * inc.exp() - disps[i]
+            }
         };
         let mut tau_rho = vec![0.0; m * m];
         for i in 0..m {
@@ -138,7 +154,7 @@ impl<T: Real> ForwardMarketModel<T> {
                 let t = time.max(prev_t);
                 let dt = t - prev_t;
                 prev_t = t;
-                if dt <= 1e-12 {
+                if dt <= 0. {
                     continue;
                 }
                 let sqrt_dt = dt.sqrt();
@@ -172,17 +188,16 @@ impl<T: Real> ForwardMarketModel<T> {
                     drift0[i] = mu * vi;
                     // Only later forwards enter the terminal-measure drift.
                     if i > first {
-                        let si = disps[i];
-                        let fi_s = (f[i] + si).max_val(T::zero());
-                        let predicted = fi_s
-                            * ((drift0[i] - vi * vi * 0.5) * dt + vi * (sqrt_dt * z[i])).exp()
-                            - si;
+                        let predicted = advance(
+                            i,
+                            f[i],
+                            (drift0[i] - vi * vi * 0.5) * dt + vi * (sqrt_dt * z[i]),
+                        );
                         g_corr[i] = loading(i, predicted, vi);
                     }
                 }
                 for i in first..m {
                     let Some(vi) = vols[i] else { continue };
-                    let si = disps[i];
                     let mut mu1 = T::zero();
                     for j in (i + 1)..m {
                         mu1 -= g_corr[j] * tau_rho[i * m + j];
@@ -200,14 +215,13 @@ impl<T: Real> ForwardMarketModel<T> {
                     } else {
                         (drift - vi * vi * 0.5, z[i])
                     };
-                    let fi_s = (f[i] + si).max_val(T::zero());
-                    f[i] = fi_s * (log_drift * dt + vi * (sqrt_dt * shock)).exp() - si;
+                    f[i] = advance(i, f[i], log_drift * dt + vi * (sqrt_dt * shock));
                 }
             }
             let mut acc = df_terminal;
             for i in (0..m).rev() {
                 numeraire_dfs[i] = acc;
-                acc *= (T::one() + f[i] * taus[i]).max_val(T::from_f64(1e-6));
+                acc *= gross(i, f[i]);
             }
             visit(&f, &numeraire_dfs, &taus);
         }
@@ -234,23 +248,29 @@ impl<T: Real> ForwardMarketModel<T> {
         if m == 0 {
             return T::zero();
         }
-        let eps = spec.smoothing_eps.max(1e-6);
+        let eps = spec.smoothing_eps.max(0.);
         let mut total = T::zero();
         let mut count = 0usize;
         self.for_each_terminal_path(n_paths, seed, |f, dfs, taus| {
-            let mut accrued = T::zero();
+            let mut accrued = OrderedSum::<T>::default();
             let mut pv = T::zero();
             for i in 0..m {
+                // Subtract the balance before folding in the low part. A
+                // rounded balance can equal the target just before a hit.
+                let (balance, residual) = accrued.split_value();
+                let remaining = (spec.target_coupon - balance) - residual;
+                if remaining.val() <= 0. {
+                    break;
+                }
                 let tau = taus[i];
                 let c = (spec.fixed_rate - spec.gearing * f[i])
                     .max_val(spec.coupon_floor)
                     .min_val(spec.coupon_cap);
-                let gate = spec.target_coupon.smooth_heaviside_c2(accrued, eps);
-                let remaining = (spec.target_coupon - accrued).max_val(T::zero());
+                let gate = remaining.smooth_heaviside_c2(T::zero(), eps);
                 let period_cpn = c * tau;
                 let paid = period_cpn.min_val(remaining) * gate;
                 pv += paid * dfs[i];
-                accrued += period_cpn;
+                accrued.add(period_cpn);
             }
             total += pv * spec.notional;
             count += 1;
@@ -272,7 +292,7 @@ impl<T: Real> ForwardMarketModel<T> {
             return T::zero();
         }
         let np = n_paths.max(1);
-        let eps = spec.smoothing_eps.max(1e-6);
+        let eps = spec.smoothing_eps.max(0.);
         let mut cf = vec![T::zero(); np * m];
         let mut f_vals = vec![0.0; np * m];
         let mut path = 0usize;

@@ -3,7 +3,7 @@
 use super::{TenorVolError, check_divisible_months, month_tenor, to_normal_annual_vol};
 use crate::{DatedCapFloor, DatedCapFloorValue, SwaptionVolQuote};
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Real};
+use ql_ad::{Dual, Real, TapeScope};
 use ql_curves::{RateIndex, SwapValuationDates, YieldTermStructure};
 use ql_instruments::IndexMarket;
 use ql_math::{
@@ -47,7 +47,7 @@ impl<T: Real> TenorOptionletCorrelation<T> {
             Self::ExponentialDecay { rho_inf, beta } => {
                 if !rho_inf.all_lanes_finite()
                     || !beta.all_lanes_finite()
-                    || rho_inf.val().abs() > 1. + CORR_TOL
+                    || rho_inf.val().abs() > 1.
                     || beta.val() < 0.
                 {
                     return Err(TenorVolError::InvalidCorrelation);
@@ -84,34 +84,8 @@ pub fn validate_correlation_psd<T: Real>(mat: &[Vec<T>]) -> Result<f64, TenorVol
     if n == 0 || mat.iter().any(|r| r.len() != n) {
         return Err(TenorVolError::InvalidCorrelation);
     }
-    let mut sym = DMatrix::<f64>::zeros(n, n);
-    for i in 0..n {
-        let d = mat[i][i];
-        if !d.all_lanes_finite() || (d.val() - 1.).abs() > CORR_TOL {
-            return Err(TenorVolError::InvalidCorrelation);
-        }
-        sym[(i, i)] = 1.;
-        for j in (i + 1)..n {
-            let a = mat[i][j];
-            let b = mat[j][i];
-            if !a.all_lanes_finite()
-                || !b.all_lanes_finite()
-                || (a.val() - b.val()).abs() > CORR_TOL
-                || a.val().abs() > 1. + CORR_TOL
-            {
-                return Err(TenorVolError::InvalidCorrelation);
-            }
-            let avg = 0.5 * (a.val() + b.val());
-            sym[(i, j)] = avg;
-            sym[(j, i)] = avg;
-        }
-    }
-    let eigs = sym.symmetric_eigenvalues();
-    let min_eig = eigs.min();
-    if !min_eig.is_finite() || min_eig < -CORR_TOL {
-        return Err(TenorVolError::InvalidCorrelation);
-    }
-    Ok(min_eig)
+    crate::market_model::correlation_min_eigenvalue(n, CORR_TOL, |i, j| mat[i][j])
+        .map_err(|_| TenorVolError::InvalidCorrelation)
 }
 
 /// Resolved short-tenor IBOR component inside a target long-tenor optionlet period.
@@ -162,6 +136,56 @@ pub struct TenorOptionletSection<T: Real = f64> {
     min_correlation_eigenvalue: f64,
 }
 
+// The weights carry annual normal vols. Factor out their common scale
+// before squaring when a representable volatility has an extreme variance.
+fn transported_vol<T: Real>(
+    weighted: &[T],
+    corr: impl Fn(usize, usize) -> T,
+) -> Result<T, TenorVolError> {
+    let finite = |v: T| {
+        v.all_lanes_finite()
+            .then_some(v)
+            .ok_or(TenorVolError::InvalidVolatility)
+    };
+    if let [a, b] = weighted {
+        let v = ql_math::correlated_difference_std_dev(*a, -*b, corr(0, 1));
+        if v.val() != 0. {
+            return finite(v);
+        }
+    }
+    let largest = weighted.iter().map(|w| w.val().abs()).fold(0., f64::max);
+    let scale = if largest > 0. && !(1e-100..=1e100).contains(&largest) {
+        largest
+    } else {
+        1.
+    };
+    let (mut var, mut diag_sum) = (T::zero(), 0.);
+    for (i, &w) in weighted.iter().enumerate() {
+        let wi = w / scale;
+        let diag = wi * wi;
+        diag_sum += diag.val();
+        var += diag;
+        for (j, &other) in weighted.iter().enumerate().skip(i + 1) {
+            var += corr(i, j) * wi * (other / scale) * 2.;
+        }
+    }
+    finite(var)?;
+    if var.val() < -CORR_TOL * diag_sum {
+        return Err(TenorVolError::InvalidCorrelation);
+    }
+    let refined =
+        if weighted.len() > 2 && diag_sum > 0. && var.val() < f64::EPSILON.sqrt() * diag_sum {
+            crate::market_model::hedge_deviation(weighted.len(), |i| weighted[i] / scale, corr)
+        } else {
+            None
+        };
+    let sd = refined.unwrap_or_else(|| var.max_val(T::zero()).sqrt());
+    if sd.val() == 0. && var.has_nonzero_derivative_lanes() {
+        return Err(OptionletError::NotIdentified.into());
+    }
+    finite(sd * scale)
+}
+
 impl<T: Real> TenorOptionletSection<T> {
     pub fn min_correlation_eigenvalue(&self) -> f64 {
         self.min_correlation_eigenvalue
@@ -173,18 +197,37 @@ impl<T: Real> TenorOptionletSection<T> {
 
     /// Affine strike decomposition $k_i = f_i + \frac{K - F}{\sum_j v_j}$.
     pub fn component_strikes(&self, strike: T) -> Result<Vec<T>, TenorVolError> {
-        if !strike.all_lanes_finite() {
-            return Err(TenorVolError::InvalidVolatility);
-        }
-        let mut sum_v = T::zero();
-        for c in &self.components {
-            sum_v += c.weight;
-        }
-        if !sum_v.all_lanes_finite() || sum_v.val() <= 0. {
-            return Err(TenorVolError::InvalidAccrual);
-        }
-        let shift = (strike - self.target_forward) / sum_v;
-        Ok(self.components.iter().map(|c| c.forward + shift).collect())
+        TapeScope::rollback_on_err(|| {
+            if !strike.all_lanes_finite() || !self.target_forward.all_lanes_finite() {
+                return Err(TenorVolError::InvalidVolatility);
+            }
+            if self.components.len() != self.correlation.len() {
+                return Err(TenorVolError::InvalidCorrelation);
+            }
+            let mut sum_v = T::zero();
+            for c in &self.components {
+                if !c.forward.all_lanes_finite()
+                    || !c.weight.all_lanes_finite()
+                    || c.weight.val() <= 0.
+                {
+                    return Err(TenorVolError::InvalidAccrual);
+                }
+                sum_v += c.weight;
+            }
+            if !sum_v.all_lanes_finite() || sum_v.val() <= 0. {
+                return Err(TenorVolError::InvalidAccrual);
+            }
+            let shift = (strike - self.target_forward) / sum_v;
+            self.components
+                .iter()
+                .map(|c| {
+                    let k = c.forward + shift;
+                    k.all_lanes_finite()
+                        .then_some(k)
+                        .ok_or(TenorVolError::InvalidVolatility)
+                })
+                .collect()
+        })
     }
 
     /// Transport base smile quotes `(fixing_date, strike) -> SwaptionVolQuote<T>` into
@@ -194,50 +237,25 @@ impl<T: Real> TenorOptionletSection<T> {
         strike: T,
         mut base_smile: impl FnMut(Date, T) -> Result<SwaptionVolQuote<T>, TenorVolError>,
     ) -> Result<TenorOptionletQuoteDetails<T>, TenorVolError> {
-        let comp_strikes = self.component_strikes(strike)?;
-        let n = self.components.len();
-        let mut comp_vols = Vec::with_capacity(n);
-        let mut weighted = Vec::with_capacity(n);
-        for (c, &k_i) in self.components.iter().zip(&comp_strikes) {
-            let q = base_smile(c.fixing_date, k_i)?;
-            let sigma_n = to_normal_annual_vol(c.forward, k_i, c.fixing_time, q)?;
-            comp_vols.push(sigma_n);
-            weighted.push(c.weight * sigma_n);
-        }
-        let mut var = T::zero();
-        let mut diag_sum = 0.;
-        for i in 0..n {
-            let diag = weighted[i] * weighted[i];
-            diag_sum += diag.val();
-            var += diag;
-            for j in (i + 1)..n {
-                var += self.correlation[i][j] * weighted[i] * weighted[j] * 2.;
+        TapeScope::rollback_on_err(|| {
+            let comp_strikes = self.component_strikes(strike)?;
+            let n = self.components.len();
+            let mut comp_vols = Vec::with_capacity(n);
+            let mut weighted = Vec::with_capacity(n);
+            for (c, &k_i) in self.components.iter().zip(&comp_strikes) {
+                let q = base_smile(c.fixing_date, k_i)?;
+                let sigma_n = to_normal_annual_vol(c.forward, k_i, c.fixing_time, q)?;
+                comp_vols.push(sigma_n);
+                weighted.push(c.weight * sigma_n);
             }
-        }
-        if !var.all_lanes_finite() {
-            return Err(TenorVolError::InvalidVolatility);
-        }
-        let tol = CORR_TOL * diag_sum.max(1.);
-        if var.val() < -tol {
-            return Err(TenorVolError::InvalidCorrelation);
-        }
-        let annual_normal_vol = if var.val() <= 0. {
-            if var.has_nonzero_derivative_lanes() {
-                return Err(OptionletError::NotIdentified.into());
-            }
-            T::zero()
-        } else {
-            var.sqrt()
-        };
-        if !annual_normal_vol.all_lanes_finite() {
-            return Err(TenorVolError::InvalidVolatility);
-        }
-        Ok(TenorOptionletQuoteDetails {
-            strike,
-            annual_normal_vol,
-            component_strikes: comp_strikes,
-            component_normal_vols: comp_vols,
-            min_correlation_eigenvalue: self.min_correlation_eigenvalue,
+            let annual_normal_vol = transported_vol(&weighted, |i, j| self.correlation[i][j])?;
+            Ok(TenorOptionletQuoteDetails {
+                strike,
+                annual_normal_vol,
+                component_strikes: comp_strikes,
+                component_normal_vols: comp_vols,
+                min_correlation_eigenvalue: self.min_correlation_eigenvalue,
+            })
         })
     }
 
@@ -318,143 +336,152 @@ impl TenorOptionletTransport {
         target_market: &IndexMarket<'_, Ft>,
         correlation: &TenorOptionletCorrelation<T>,
     ) -> Result<TenorOptionletSection<T>, TenorVolError> {
-        if fixing_date <= base_market.as_of
-            || fixing_date <= target_market.as_of
-            || fixing_date <= self.vol_reference
-        {
-            return Err(TenorVolError::NonFutureFixing(fixing_date));
-        }
-        let target_expiry_time =
-            self.vol_clock
-                .year_fraction(self.vol_reference, fixing_date, None, None);
-        if !target_expiry_time.is_finite() || target_expiry_time <= 0. {
-            return Err(TenorVolError::NonFutureFixing(fixing_date));
-        }
-
-        let target_obs = self.target_index.resolve(fixing_date)?;
-        let target_forward = self.target_index.fixing(
-            fixing_date,
-            target_market.as_of,
-            target_market.policy,
-            target_market.history,
-            target_market.forward,
-            target_market.curve_clock,
-        )?;
-
-        let base_cal = Arc::new(self.base_index.fixing_calendar().clone());
-        let base_fix0 = base_cal.try_adjust(fixing_date, BusinessDayConvention::Following)?;
-        let schedule_start_date = self.base_index.value_date(base_fix0)?;
-        let schedule_end_date = schedule_start_date.add_months(self.target_months, false);
-        let schedule_accrual = self.target_index.day_counter().year_fraction(
-            schedule_start_date,
-            schedule_end_date,
-            None,
-            None,
-        );
-        let gross_target = T::one() + target_forward * schedule_accrual;
-        if !schedule_accrual.is_finite()
-            || schedule_accrual <= 0.
-            || !gross_target.all_lanes_finite()
-            || gross_target.val() <= 0.
-        {
-            return Err(TenorVolError::InvalidAccrual);
-        }
-
-        let schedule = ScheduleBuilder::new(
-            schedule_start_date,
-            schedule_end_date,
-            self.base_index.tenor(),
-            base_cal,
-        )
-        .convention(BusinessDayConvention::ModifiedFollowing)
-        .termination_convention(BusinessDayConvention::Unadjusted)
-        .rule(DateGenerationRule::Backward)
-        .end_of_month(false)
-        .try_build()?;
-
-        let expected_n = self.subperiod_count();
-        if schedule.len() != expected_n + 1 {
-            return Err(TenorVolError::InvalidAccrual);
-        }
-
-        let mut components = Vec::with_capacity(expected_n);
-        let mut start_times = Vec::with_capacity(expected_n);
-        let mut prod_gross = T::one();
-        for w in schedule.dates().windows(2) {
-            let (accrual_start, accrual_end) = (w[0], w[1]);
-            let comp_fixing = self.base_index.fixing_date(accrual_start)?;
-            if comp_fixing <= self.vol_reference {
-                return Err(TenorVolError::NonFutureFixing(comp_fixing));
+        TapeScope::rollback_on_err(|| {
+            if fixing_date <= base_market.as_of
+                || fixing_date <= target_market.as_of
+                || fixing_date <= self.vol_reference
+            {
+                return Err(TenorVolError::NonFutureFixing(fixing_date));
             }
-            let obs = self.base_index.resolve(comp_fixing)?;
-            let fixing_time =
+            let target_expiry_time =
                 self.vol_clock
-                    .year_fraction(self.vol_reference, comp_fixing, None, None);
-            let start_time =
-                self.vol_clock
-                    .year_fraction(self.vol_reference, accrual_start, None, None);
-            let accrual =
-                self.base_index
-                    .day_counter()
-                    .year_fraction(accrual_start, accrual_end, None, None);
-            if !fixing_time.is_finite()
-                || fixing_time <= 0.
-                || !start_time.is_finite()
-                || !accrual.is_finite()
-                || accrual <= 0.
+                    .year_fraction(self.vol_reference, fixing_date, None, None);
+            if !target_expiry_time.is_finite() || target_expiry_time <= 0. {
+                return Err(TenorVolError::NonFutureFixing(fixing_date));
+            }
+
+            let target_obs = self.target_index.resolve(fixing_date)?;
+            let target_forward = self.target_index.fixing(
+                fixing_date,
+                target_market.as_of,
+                target_market.policy,
+                target_market.history,
+                target_market.forward,
+                target_market.curve_clock,
+            )?;
+
+            let base_cal = Arc::new(self.base_index.fixing_calendar().clone());
+            let base_fix0 = base_cal.try_adjust(fixing_date, BusinessDayConvention::Following)?;
+            let schedule_start_date = self.base_index.value_date(base_fix0)?;
+            let schedule_end_date = base_cal.try_advance(
+                schedule_start_date,
+                self.target_index.tenor(),
+                BusinessDayConvention::Unadjusted,
+                false,
+            )?;
+            let schedule_accrual = self.target_index.day_counter().year_fraction(
+                schedule_start_date,
+                schedule_end_date,
+                None,
+                None,
+            );
+            let gross_target = T::one() + target_forward * schedule_accrual;
+            if !schedule_accrual.is_finite()
+                || schedule_accrual <= 0.
+                || !gross_target.all_lanes_finite()
+                || gross_target.val() <= 0.
             {
                 return Err(TenorVolError::InvalidAccrual);
             }
-            let forward = self.base_index.fixing(
-                comp_fixing,
-                base_market.as_of,
-                base_market.policy,
-                base_market.history,
-                base_market.forward,
-                base_market.curve_clock,
-            )?;
-            let gross_i = T::one() + forward * accrual;
-            if !gross_i.all_lanes_finite() || gross_i.val() <= 0. {
-                return Err(TenorVolError::InvalidAccrual);
-            }
-            prod_gross *= gross_i;
-            let weight = gross_target * (accrual / schedule_accrual) / gross_i;
-            if !weight.all_lanes_finite() || weight.val() <= 0. {
-                return Err(TenorVolError::InvalidAccrual);
-            }
-            start_times.push(start_time);
-            components.push(TenorOptionletComponent {
-                accrual_start,
-                accrual_end,
-                fixing_date: comp_fixing,
-                value_date: obs.value_date,
-                maturity_date: obs.maturity_date,
-                fixing_time,
-                start_time,
-                accrual,
-                forward,
-                weight,
-            });
-        }
-        let frozen_basis_factor = gross_target / prod_gross;
-        if !frozen_basis_factor.all_lanes_finite() || frozen_basis_factor.val() <= 0. {
-            return Err(TenorVolError::InvalidAccrual);
-        }
-        let (corr_mat, min_eig) = correlation.materialize(&start_times)?;
 
-        Ok(TenorOptionletSection {
-            fixing_date,
-            target_value_date: target_obs.value_date,
-            target_maturity_date: target_obs.maturity_date,
-            schedule_start_date,
-            schedule_end_date,
-            target_expiry_time,
-            schedule_accrual,
-            target_forward,
-            frozen_basis_factor,
-            components,
-            correlation: corr_mat,
-            min_correlation_eigenvalue: min_eig,
+            let schedule = ScheduleBuilder::new(
+                schedule_start_date,
+                schedule_end_date,
+                self.base_index.tenor(),
+                base_cal,
+            )
+            .convention(BusinessDayConvention::ModifiedFollowing)
+            .termination_convention(BusinessDayConvention::Unadjusted)
+            .rule(DateGenerationRule::Backward)
+            .end_of_month(false)
+            .try_build()?;
+
+            let expected_n = self.subperiod_count();
+            if schedule.len() != expected_n + 1 {
+                return Err(TenorVolError::InvalidAccrual);
+            }
+
+            let mut components = Vec::with_capacity(expected_n);
+            let mut start_times = Vec::with_capacity(expected_n);
+            let mut prod_gross = T::one();
+            for w in schedule.dates().windows(2) {
+                let (accrual_start, accrual_end) = (w[0], w[1]);
+                let comp_fixing = self.base_index.fixing_date(accrual_start)?;
+                if comp_fixing <= self.vol_reference {
+                    return Err(TenorVolError::NonFutureFixing(comp_fixing));
+                }
+                let obs = self.base_index.resolve(comp_fixing)?;
+                let fixing_time =
+                    self.vol_clock
+                        .year_fraction(self.vol_reference, comp_fixing, None, None);
+                let start_time =
+                    self.vol_clock
+                        .year_fraction(self.vol_reference, accrual_start, None, None);
+                let accrual = self.base_index.day_counter().year_fraction(
+                    accrual_start,
+                    accrual_end,
+                    None,
+                    None,
+                );
+                if !fixing_time.is_finite()
+                    || fixing_time <= 0.
+                    || !start_time.is_finite()
+                    || !accrual.is_finite()
+                    || accrual <= 0.
+                {
+                    return Err(TenorVolError::InvalidAccrual);
+                }
+                let forward = self.base_index.fixing(
+                    comp_fixing,
+                    base_market.as_of,
+                    base_market.policy,
+                    base_market.history,
+                    base_market.forward,
+                    base_market.curve_clock,
+                )?;
+                let gross_i = T::one() + forward * accrual;
+                if !gross_i.all_lanes_finite() || gross_i.val() <= 0. {
+                    return Err(TenorVolError::InvalidAccrual);
+                }
+                prod_gross *= gross_i;
+                let weight = gross_target * (accrual / schedule_accrual) / gross_i;
+                if !weight.all_lanes_finite() || weight.val() <= 0. {
+                    return Err(TenorVolError::InvalidAccrual);
+                }
+                start_times.push(start_time);
+                components.push(TenorOptionletComponent {
+                    accrual_start,
+                    accrual_end,
+                    fixing_date: comp_fixing,
+                    value_date: obs.value_date,
+                    maturity_date: obs.maturity_date,
+                    fixing_time,
+                    start_time,
+                    accrual,
+                    forward,
+                    weight,
+                });
+            }
+            let frozen_basis_factor = gross_target / prod_gross;
+            if !frozen_basis_factor.all_lanes_finite() || frozen_basis_factor.val() <= 0. {
+                return Err(TenorVolError::InvalidAccrual);
+            }
+            let (corr_mat, min_eig) = correlation.materialize(&start_times)?;
+
+            Ok(TenorOptionletSection {
+                fixing_date,
+                target_value_date: target_obs.value_date,
+                target_maturity_date: target_obs.maturity_date,
+                schedule_start_date,
+                schedule_end_date,
+                target_expiry_time,
+                schedule_accrual,
+                target_forward,
+                frozen_basis_factor,
+                components,
+                correlation: corr_mat,
+                min_correlation_eigenvalue: min_eig,
+            })
         })
     }
 
@@ -578,20 +605,17 @@ struct PrecomputedTarget {
 }
 
 impl PrecomputedTarget {
-    fn eval<T: Real>(&self, rho_inf: T, beta: T) -> T {
-        let n = self.weighted_vols.len();
+    fn eval<T: Real>(&self, rho_inf: T, beta: T) -> Result<T, TenorVolError> {
+        let ws = self
+            .weighted_vols
+            .iter()
+            .map(|&v| T::from_f64(v))
+            .collect::<Vec<_>>();
         let one_minus_rho = T::one() - rho_inf;
-        let mut var = T::zero();
-        for i in 0..n {
-            let wi = self.weighted_vols[i];
-            var += T::from_f64(wi * wi);
-            for j in (i + 1)..n {
-                let dt = (self.start_times[i] - self.start_times[j]).abs();
-                let r = rho_inf + one_minus_rho * (-beta * dt).exp();
-                var += r * (2. * wi * self.weighted_vols[j]);
-            }
-        }
-        var.sqrt()
+        transported_vol(&ws, |i, j| {
+            let dt = (self.start_times[i] - self.start_times[j]).abs();
+            rho_inf + one_minus_rho * (-beta * dt).exp()
+        })
     }
 }
 
@@ -615,6 +639,11 @@ pub fn calibrate_tenor_optionlet_correlation<
         return Err(TenorVolError::RankDeficient);
     }
     if cfg.initial_guesses.is_empty()
+        || cfg
+            .initial_guesses
+            .iter()
+            .chain([&cfg.rho_bounds, &cfg.beta_bounds])
+            .any(|(a, b)| !a.is_finite() || !b.is_finite())
         || cfg.max_iterations == 0
         || !cfg.optimizer_tolerance.is_finite()
         || cfg.optimizer_tolerance <= 0.
@@ -675,7 +704,10 @@ pub fn calibrate_tenor_optionlet_correlation<
         });
     }
 
-    let scale = 1e4;
+    // Scale all rows together so the least-squares objective and its
+    // Jacobian have the same size regardless of the volatility units.
+    let unit = rows.iter().map(|row| row.observed).fold(0., f64::max);
+    let scale = 1e2;
     let (rho_lo, rho_hi) = cfg.rho_bounds;
     let (beta_lo, beta_hi) = cfg.beta_bounds;
     let box_cfg = LbfgsbConfig {
@@ -693,13 +725,16 @@ pub fn calibrate_tenor_optionlet_correlation<
         let mut res = DVector::zeros(rows.len());
         let mut jac = DMatrix::zeros(rows.len(), 2);
         for (i, row) in rows.iter().enumerate() {
-            let v = row.eval(r_ad, b_ad);
-            if !v.all_lanes_finite() || v.val <= 0. {
+            let v = row.eval(r_ad, b_ad).ok()?;
+            if v.val <= 0. {
                 return None;
             }
-            res[i] = v.val - row.observed;
-            jac[(i, 0)] = v.d[0];
-            jac[(i, 1)] = v.d[1];
+            res[i] = (v.val - row.observed) / unit;
+            jac[(i, 0)] = v.d[0] / unit;
+            jac[(i, 1)] = v.d[1] / unit;
+            if !res[i].is_finite() || !jac[(i, 0)].is_finite() || !jac[(i, 1)].is_finite() {
+                return None;
+            }
         }
         Some((res, jac))
     };
@@ -785,23 +820,26 @@ pub fn calibrate_tenor_optionlet_correlation<
         min_eig = min_eig.min(eig);
     }
 
-    let max_abs_error = res.amax();
-    let rms_error = (res.dot(&res) / rows.len() as f64).sqrt();
-    if !max_abs_error.is_finite() || max_abs_error > cfg.max_quote_error {
+    let max_abs_error = res.amax() * unit;
+    let rms_error = (res.dot(&res) / rows.len() as f64).sqrt() * unit;
+    if !max_abs_error.is_finite() || !rms_error.is_finite() || max_abs_error > cfg.max_quote_error {
         return Err(TenorVolError::NoConvergence);
     }
 
     let sv = jac.svd(false, false).singular_values;
     let (s_max, s_min) = (sv[0], sv[1]);
+    let singular_values = [s_max * unit, s_min * unit];
     if !s_max.is_finite()
         || !s_min.is_finite()
         || s_max <= 0.
         || s_min <= cfg.rank_tolerance * s_max
+        || !singular_values[0].is_finite()
+        || singular_values[1] <= 0.
     {
         return Err(TenorVolError::RankDeficient);
     }
 
-    let residuals = res.iter().copied().collect::<Vec<_>>();
+    let residuals = res.iter().map(|e| e * unit).collect::<Vec<_>>();
     let model_vols = rows
         .iter()
         .zip(&residuals)
@@ -815,7 +853,7 @@ pub fn calibrate_tenor_optionlet_correlation<
         residuals,
         max_abs_error,
         rms_error,
-        singular_values: [s_max, s_min],
+        singular_values,
         condition_number: s_max / s_min,
         min_correlation_eigenvalue: min_eig,
     })
@@ -828,7 +866,6 @@ pub fn calibrate_tenor_optionlet_correlation<
 pub struct LagrangeCubicOptionletSmile {
     reference: Date,
     clock: DayCounter,
-    times: Vec<f64>,
     strikes: Vec<f64>,
     strike_columns: Vec<LinearInterpolator<f64>>,
     model: OptionletModel<f64>,
@@ -843,6 +880,10 @@ impl LagrangeCubicOptionletSmile {
         rows: Vec<Vec<f64>>,
         model: OptionletModel<f64>,
     ) -> Result<Self, TenorVolError> {
+        if matches!(model,OptionletModel::ShiftedLognormal{shift} if !shift.is_finite() || shift<0.)
+        {
+            return Err(OptionletError::InvalidInput.into());
+        }
         if fixing_dates.len() < 2
             || strikes.len() < 2
             || rows.len() != fixing_dates.len()
@@ -860,7 +901,10 @@ impl LagrangeCubicOptionletSmile {
             .iter()
             .map(|&d| clock.year_fraction(reference, d, None, None))
             .collect();
-        if times[0] <= 0. || times.windows(2).any(|w| w[0] >= w[1]) {
+        if times[0] <= 0.
+            || times.iter().any(|t| !t.is_finite())
+            || times.windows(2).any(|w| w[0] >= w[1])
+        {
             return Err(TenorVolError::InvalidVolatility);
         }
         let mut strike_columns = Vec::with_capacity(strikes.len());
@@ -873,7 +917,6 @@ impl LagrangeCubicOptionletSmile {
         Ok(Self {
             reference,
             clock,
-            times,
             strikes,
             strike_columns,
             model,
@@ -909,30 +952,31 @@ impl LagrangeCubicOptionletSmile {
         fixing_date: Date,
         strike: T,
     ) -> Result<SwaptionVolQuote<T>, TenorVolError> {
-        if fixing_date <= self.reference || !strike.all_lanes_finite() {
-            return Err(TenorVolError::NonFutureFixing(fixing_date));
-        }
-        let t = self
-            .clock
-            .year_fraction(self.reference, fixing_date, None, None);
-        if !t.is_finite() || t <= 0. {
-            return Err(TenorVolError::NonFutureFixing(fixing_date));
-        }
-        let _ = &self.times;
-        let vols_at_t: Vec<f64> = self.strike_columns.iter().map(|c| c.eval(t)).collect();
-        let vol = eval_lagrange_cubic_spline(&self.strikes, &vols_at_t, strike)?;
-        if !vol.all_lanes_finite() || vol.val() < 0. {
-            return Err(TenorVolError::InvalidVolatility);
-        }
-        let model = match self.model {
-            OptionletModel::Normal => OptionletModel::Normal,
-            OptionletModel::ShiftedLognormal { shift } => OptionletModel::ShiftedLognormal {
-                shift: T::from_f64(shift),
-            },
-        };
-        Ok(SwaptionVolQuote {
-            model,
-            volatility: vol,
+        TapeScope::rollback_on_err(|| {
+            if fixing_date <= self.reference || !strike.all_lanes_finite() {
+                return Err(TenorVolError::NonFutureFixing(fixing_date));
+            }
+            let t = self
+                .clock
+                .year_fraction(self.reference, fixing_date, None, None);
+            if !t.is_finite() || t <= 0. {
+                return Err(TenorVolError::NonFutureFixing(fixing_date));
+            }
+            let vols_at_t: Vec<f64> = self.strike_columns.iter().map(|c| c.eval(t)).collect();
+            let vol = eval_lagrange_cubic_spline(&self.strikes, &vols_at_t, strike)?;
+            if !vol.all_lanes_finite() || vol.val() < 0. {
+                return Err(TenorVolError::InvalidVolatility);
+            }
+            let model = match self.model {
+                OptionletModel::Normal => OptionletModel::Normal,
+                OptionletModel::ShiftedLognormal { shift } => OptionletModel::ShiftedLognormal {
+                    shift: T::from_f64(shift),
+                },
+            };
+            Ok(SwaptionVolQuote {
+                model,
+                volatility: vol,
+            })
         })
     }
 }

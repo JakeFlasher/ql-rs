@@ -195,3 +195,34 @@ fn invalid_prior_or_schedule_does_not_produce_a_fit() {
     r[1][0] = 1e-20;
     assert!(config().fit(&c, &t, &r, &cap, &[0., 0.]).is_err());
 }
+
+#[test]
+fn an_exact_zero_early_loading_survives_a_subnormal_second_profile() {
+    use ql_rates::{AlphaBounds, AlphaForm, AlphaFormCalibration, AlphaPolicy};
+    let c = TenorCurve::from_forwards(&[0.5; 2], &[0.; 2]).unwrap();
+    let t = [1., 2.];
+    let x = 1e-310;
+    let prior = [vec![0.1, x], vec![0., x]];
+    let caps = [0.2, x];
+    let shape = AlphaFormCalibration {
+        displacement: 0.04,
+        form: AlphaForm::InverseLinear,
+        policy: AlphaPolicy::NearestFeasible,
+        max_iterations: 2,
+        vol_tolerance: 1e-12,
+        search_steps: 2,
+        alpha_tolerance: 1e-12,
+    };
+    let bounds = [AlphaBounds {
+        min: 0.,
+        initial: 0.,
+        max: 0.,
+    }; 2];
+    let basic = config().fit(&c, &t, &prior, &caps, &[0.; 2]).unwrap();
+    let alpha = shape.fit(&c, &t, &prior, &caps, &bounds).unwrap();
+    for fit in [basic, alpha.fit] {
+        assert_eq!(fit.swap_roots[0], [0.1, 0.]);
+        assert_eq!(fit.swap_roots[1][1], x.hypot(x));
+        assert_eq!(fit.caplet_vols, caps);
+    }
+}

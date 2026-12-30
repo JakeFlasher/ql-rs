@@ -92,8 +92,10 @@ fn matrix_orientation_single_quote_risk_and_invalid_rolled_axes() {
     };
     let s = j.surface(today).unwrap();
     assert_eq!(
-        s.correlation_flat(s.reference_date(), 0.99).unwrap(),
-        j.correlations[0][0]
+        s.correlation_flat(s.reference_date(), 0.99)
+            .unwrap()
+            .into_parts(),
+        j.correlations[0][0].into_parts()
     );
     assert!(s.correlation(s.reference_date(), 0.12).is_err());
     j.tenors.push(Period::Years(7));
@@ -264,4 +266,40 @@ fn averaging_perfect_correlation_does_not_create_spurious_factor_noise() {
             }
         }
     }
+}
+
+#[test]
+fn inadmissible_interpolation_and_loss_surface_restore_the_active_tape() {
+    use ql_ad::TapeScope;
+    use ql_credit::SurvivalProbabilityCurve;
+    let _guard = TapeScope::guard();
+    let input = |x| TapeScope::with_active(|t| t.input(x));
+    let date = day(2025, 1, 2);
+    let market = BaseCorrelationMarket {
+        settlement_days: 0,
+        calendar: BitsetCalendar::null_calendar(),
+        convention: Following,
+        clock: DayCounter::Act365Fixed,
+        tenors: vec![Period::Years(1)],
+        detachments: vec![0.02, 0.06, 0.12, 0.3, 0.6],
+        correlations: [0.2, 0.91, 0.98, 0.15, 0.12]
+            .map(|x| vec![input(x)])
+            .to_vec(),
+        interpolation: NaturalBicubic,
+    };
+    let surface = market.surface(date).unwrap();
+    let curve = SurvivalProbabilityCurve::try_new(date, vec![1.], vec![input(0.5)]).unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        surface.correlation(surface.max_date(), 0.09),
+        Err(TrancheError::Domain)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert_eq!(
+        surface
+            .gaussian_etl_surface(&curve, &market.clock, 0.4, &[])
+            .unwrap_err(),
+        TrancheError::InconsistentLoss
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
 }

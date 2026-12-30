@@ -1,7 +1,7 @@
 //! Laplace inversion of a put on remaining variation and of the square-root
 //! payoff. The observation resolver supplies the *same* partially known return.
-use super::{E, Result, VarianceTransformOptions, checked, w};
-use ql_ad::{Real, ScaledJetCoeff as Wide, sum_products};
+use super::{E, Result, Term, VarianceTransformOptions, checked, term, w};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope, sum_products};
 use ql_math::quadrature_ode::gauss_kronrod_integrate_report_with_relative_tol as integrate;
 use ql_math::scaled_math::scaled_exp;
 use ql_models::{
@@ -94,6 +94,49 @@ fn clamp_nonnegative<T: Real>(ans: T, tol: f64) -> Result<T> {
         Err(E::Numerical)
     }
 }
+
+// For X ~ N(m,v), integrate (h−gX²)+ on X = sqrt(h/g) u. The two
+// endpoint terms of the usual formula are O(sqrt(h)), the floor O(h^1.5).
+// Integrate (1−u²) times the even Hermite terms of the density instead.
+fn small_gaussian_floor<T: Real>(m: T, v: T, h: T, g: f64) -> Result<Term<T>> {
+    let s = v.sqrt();
+    let a = m / s;
+    let r2 = h / v / g;
+    let mut previous = T::zero();
+    let mut even = T::one();
+    let mut sum = T::from_f64(1. / 3.);
+    let order = if a.val().abs() * r2.val().sqrt() > 1. {
+        24
+    } else {
+        12
+    };
+    for j in 1..=order {
+        let n = 2. * j as f64;
+        // even = He_n(a) r^n / n!, with r² = h/(gv).
+        let next = ((a * a - (2. * n - 3.)) * even - r2 * previous) * r2 / (n * (n - 1.));
+        (previous, even) = (even, next);
+        sum += even / ((n + 1.) * (n + 3.));
+    }
+    // Factor h sqrt(h) through second order as (h₀ + p dh)(√h₀ + q dh/√h₀).
+    // With p+q=3/2 and 2pq=3/4 both slopes fit even for subnormal h₀.
+    let (x, y) = if T::has_nested_derivatives() {
+        (h, h.sqrt())
+    } else {
+        let d = h - h.val();
+        let root = h.val().sqrt();
+        let p = (3. + 3_f64.sqrt()) * 0.25;
+        let q = 1.5 - p;
+        (d * p + h.val(), d * (q / root) + root)
+    };
+    let z = a.val();
+    let density = ((a - z) * (a + z) * -0.5).exp();
+    let unit = scaled_exp(w(-0.5 * z * z)) / g.sqrt();
+    Ok((
+        unit,
+        [x, checked(y / s * density * sum * (4. / (2. * PI).sqrt()))?],
+    ))
+}
+
 pub(super) struct Inversion<'a, T: Real> {
     law: &'a FutureLaw<T>,
     g: f64,
@@ -162,9 +205,20 @@ impl<'a, T: Real> Inversion<'a, T> {
             }
         })
     }
-    pub fn volatility(&mut self, m: T, known: T) -> Result<(T, T)> {
+    pub fn volatility(&mut self, m: T, known: T, full: &[super::Term<T>]) -> Result<(T, T)> {
         if m.val() < 0. {
             return Err(E::Numerical);
+        }
+        if m.val() < f64::MIN_POSITIVE
+            && self.sd == 0.
+            && !self.birth
+            && !self.var.has_nonzero_derivative_lanes()
+        {
+            // A deterministic annual variance may underflow before its square root.
+            let scaled = super::scaled_rate(full, 1022)?;
+            if scaled.val() > 0. {
+                return Ok((checked(scaled.sqrt() * 2f64.powi(-511))?, T::zero()));
+            }
         }
         if m.val() == 0. {
             if m.has_nonzero_derivative_lanes() || self.birth {
@@ -211,7 +265,18 @@ impl<'a, T: Real> Inversion<'a, T> {
         )?;
         Ok((root, delta))
     }
-    pub fn time_value(&mut self, gap: T, h: T) -> Result<(Wide, T)> {
+    pub fn time_value(&mut self, gap: T, h: T) -> Result<Term<T>> {
+        if let FutureLaw::Gaussian(v) = self.law
+            && let [(m, v)] = v.as_slice()
+            && h.val() > 0.
+            && v.val() > 0.
+        {
+            let s = v.val().sqrt();
+            let r = h.val().sqrt() / self.g.sqrt() / s;
+            if r <= 0.5 && r * (m.val() / s).abs() <= 8. {
+                return small_gaussian_floor(*m, *v, h, self.g);
+            }
+        }
         let sd = self.sd * self.g;
         if sd > 0.
             && gap.val() < -2.5 * sd
@@ -221,32 +286,41 @@ impl<'a, T: Real> Inversion<'a, T> {
             // Wide, skewed laws can retain substantial right-wing premiums.
             // There parity is well conditioned and avoids a slow tilted tail.
             if sd > 0.15 * (h.val() + gap.val()) {
-                match self.ordinary_time_value(gap, h) {
-                    Ok(v) if v.val() > 1e-6 * h.val().max(sd) => return Ok((w(1.), v)),
-                    Ok(_) | Err(E::Numerical) => (),
+                let ordinary = TapeScope::rollback_on_err(|| {
+                    let v = self.ordinary_time_value(gap, h)?;
+                    (v.val() > 1e-6 * h.val().max(sd))
+                        .then_some(v)
+                        .ok_or(E::Numerical)
+                });
+                match ordinary {
+                    Ok(v) => return Ok(term(v, 1.)),
+                    Err(E::Numerical) => (),
                     Err(e) => return Err(e),
                 }
             }
             return self.tilted_call(gap, h);
         }
-        Ok((w(1.), self.ordinary_time_value(gap, h)?))
+        Ok(term(self.ordinary_time_value(gap, h)?, 1.))
     }
     // A wing call is not a put minus two almost identical large amounts.
     // Invert its bilateral Laplace transform directly on the admissible
     // positive-moment contour: E[(X-H)+]=∫ e^(-sH) M_X(s)/s² dy /π.
-    fn tilted_call(&mut self, gap: T, h: T) -> Result<(Wide, T)> {
+    fn tilted_call(&mut self, gap: T, h: T) -> Result<Term<T>> {
         let shifted = |s: &mut Self, z: Complex<T>| -> Result<Complex<T>> {
             let u = z / h;
             Ok(s.at(u * T::from_f64(s.g), true)? - u * gap)
         };
+        let log_mod = |s: &mut Self, a: f64, t: f64| {
+            TapeScope::probe(|| shifted(s, Complex::from_f64(-a, t)).map(|x| x.re.val()))
+        };
         let mut best = (0., 0.);
         let mut probe = |s: &mut Self, a: f64| -> Result<f64> {
-            match shifted(s, Complex::from_f64(-a, 0.)) {
+            match log_mod(s, a, 0.) {
                 Ok(x) => {
-                    if x.re.val() < best.1 {
-                        best = (a, x.re.val())
+                    if x < best.1 {
+                        best = (a, x)
                     }
-                    Ok(x.re.val())
+                    Ok(x)
                 }
                 Err(E::Transform(VarianceWindowTransformError::MomentExplosion)) => {
                     Ok(f64::INFINITY)
@@ -302,9 +376,7 @@ impl<'a, T: Real> Inversion<'a, T> {
         if a == 0. {
             return Err(E::Numerical);
         }
-        let log_mod = |s: &mut Self, t: f64| -> Result<f64> {
-            Ok(shifted(s, Complex::from_f64(-a, t))?.re.val() - base)
-        };
+        let log_mod = |s: &mut Self, t: f64| -> Result<f64> { Ok(log_mod(s, a, t)? - base) };
         let mut b = a;
         let z = log_mod(self, b)?;
         if z < -2. {
@@ -355,7 +427,7 @@ impl<'a, T: Real> Inversion<'a, T> {
             )?
         }
         let sum = clamp_nonnegative(sum, tol)?;
-        Ok((fac, checked(sum * h)?))
+        Ok((fac, [checked(sum * h)?, T::one()]))
     }
     fn ordinary_time_value(&mut self, gap: T, h: T) -> Result<T> {
         if h.val() < 0. || (h.val() == 0. && !h.has_nonzero_derivative_lanes()) {
@@ -417,11 +489,8 @@ impl<'a, T: Real> Inversion<'a, T> {
             let mut a = 12.;
             let mut last = f64::INFINITY;
             loop {
-                let b = self
-                    .at(Complex::from_f64(a * self.g / h.val(), 0.), false)?
-                    .re
-                    .val()
-                    + a;
+                let u = Complex::from_f64(a * self.g / h.val(), 0.);
+                let b = TapeScope::probe(|| self.at(u, false).map(|x| x.re.val()))? + a;
                 if b >= last {
                     a *= 0.5;
                     break;
@@ -508,8 +577,9 @@ impl<'a, T: Real> Inversion<'a, T> {
         let mut u = 8.;
         let tol = self.opt.absolute_tolerance + self.opt.relative_tolerance * sd;
         loop {
-            let c = self.at(Complex::from_f64(0., u / self.sd), true)?;
-            if sd * (c.re.val().exp() + (-0.5 * u * u).exp()) / (PI * u) <= tol * 0.2 {
+            let z = Complex::from_f64(0., u / self.sd);
+            let c = TapeScope::probe(|| self.at(z, true).map(|x| x.re.val()))?;
+            if sd * (c.exp() + (-0.5 * u * u).exp()) / (PI * u) <= tol * 0.2 {
                 break;
             }
             u *= 2.;

@@ -189,8 +189,8 @@ fn todays_swap_print_policy_does_not_change_ibor_fixing_policy() {
     };
     for policy in [TodayFixing::Require, TodayFixing::UseIfKnown] {
         assert_eq!(
-            run(&no_history, policy, today, y).unwrap(),
-            Dual::from_value(0.0722)
+            run(&no_history, policy, today, y).unwrap().into_parts(),
+            Dual::from_value(0.0722).into_parts()
         );
     }
     near(
@@ -239,4 +239,35 @@ fn month_tenor_aliases_cannot_hold_conflicting_fixings() {
         ),
         Err(SwapIndexError::InvalidFixingDate(_))
     ));
+}
+
+#[test]
+fn an_unidentified_swap_index_does_not_leave_discount_nodes_on_the_tape() {
+    use ql_ad::TapeScope;
+    use ql_curves::FlatForwardCurve;
+    let _guard = TapeScope::guard();
+    let rate = TapeScope::with_active(|t| t.input(0.02));
+    let (index, ibor) = family(false, vec![]);
+    let history = IndexFixings::empty(&ibor);
+    let f = FlatForwardCurve::new(eval(), rate);
+    let expired = FlatForwardCurve::new(d(2027, 1, 1), rate);
+    let market = DatedSwapIndexMarket {
+        index: &index,
+        ibor: IndexMarket {
+            as_of: eval(),
+            history: &history,
+            forward: &f,
+            policy: Default::default(),
+            curve_clock: &Dc::Act360,
+        },
+        discount: &expired,
+        discount_clock: &Dc::Act365Fixed,
+        today: TodayFixing::Forecast,
+    };
+    let before = TapeScope::with_active(|t| (t.len(), t.mark()));
+    assert_eq!(
+        market.rate(d(2024, 5, 24), Period::Years(1)),
+        Err(SwapIndexError::NoParRate)
+    );
+    assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), before);
 }

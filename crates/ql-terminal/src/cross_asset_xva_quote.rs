@@ -8,14 +8,15 @@
 
 use crate::ScenarioKind;
 use crate::canvas::{BrailleCanvas, pad_visible, render_diverging_bar};
+use crate::cross_asset_dim_tarf_desk::{DeskShocks, build_default_market};
+use crate::desk_frame::DEFAULT_REF_DATE;
 use crate::live_metrics::range3;
-use ql_curves::{GlobalBootstrapOptions, YieldTermStructure};
+use ql_curves::YieldTermStructure;
 use ql_instruments::SwapType;
 use ql_models::{CrossAssetModel, FxBsComponent, IrLgm1fParametrization};
 use ql_portfolio::{
-    DslScenarioSpec, MultiCurveGroupSpec, MultiCurveInstrument, MultiCurveMarketSnapshot,
-    MultiCurvePortfolioDag, MultiCurveTrade, RiskFactorLayout, XccyLegKind as PortfolioXccyLegKind,
-    XccyLegSpec,
+    DslScenarioSpec, MultiCurveInstrument, MultiCurveMarketSnapshot, MultiCurvePortfolioDag,
+    MultiCurveTrade, RiskFactorLayout, XccyLegKind as PortfolioXccyLegKind, XccyLegSpec,
 };
 use ql_scripting::{HistoricalFixings, compile_dsl_fuzzy, parse_script_dsl};
 use ql_time::{Date, DayCounter, Frequency, Period};
@@ -268,7 +269,10 @@ impl CrossAssetXvaQuoteSnapshot {
         if self.n_paths == 0 {
             return Err("cross-asset snapshot n_paths must be positive".into());
         }
-        if !self.cam_t0_netting_set_value.is_finite() || !self.all_in_value().is_finite() {
+        if !self.cam_t0_netting_set_value.is_finite()
+            || !self.all_in_value().is_finite()
+            || !self.cam_all_in_value().is_finite()
+        {
             return Err("cross-asset snapshot CAM t0 or all-in value is non-finite".into());
         }
         Ok(())
@@ -286,6 +290,8 @@ impl CrossAssetXvaQuoteSnapshot {
         &self.factor_labels
     }
 
+    /// Positive quote increments used by both ladders. Rates use the quote
+    /// magnitude of one basis point and FX spot uses 1% of the evaluated spot.
     pub fn factor_scales(&self) -> &[f64] {
         &self.factor_scales
     }
@@ -378,8 +384,16 @@ impl CrossAssetXvaQuoteSnapshot {
         self.bilateral_xva.total_xva
     }
 
+    /// Compatibility illustration combining the six-trade DAG's clean NPV and
+    /// the distinct five-trade CAM book's deterministic-discount XVA.
+    /// Use [`Self::cam_all_in_value`] for a single netting set.
     pub fn all_in_value(&self) -> f64 {
         self.value() - self.bilateral_xva.total_xva
+    }
+
+    /// The simulated netting set's own time-zero value less its numeraire-discounted XVA.
+    pub fn cam_all_in_value(&self) -> f64 {
+        self.cam_t0_netting_set_value - self.numeraire_xva.total_xva
     }
 
     pub fn cam_t0_netting_set_value(&self) -> f64 {
@@ -431,12 +445,15 @@ impl CrossAssetXvaQuoteSnapshot {
                 self.scenario.label(),
                 self.ref_date
             ),
-            format!("Portfolio Clean NPV (USD): {:>16.2}", self.value()),
-            format!("All-In Value (NPV - XVA):  {:>16.2}", self.all_in_value()),
-            format!("CVA: {:>11.2}   DVA: {:>11.2}", self.cva(), self.dva()),
+            format!("DAG Clean NPV (USD):       {:>16.2}", self.value()),
+            format!(
+                "CAM All-In (t0 - Q^N0 XVA):{:>16.2}",
+                self.cam_all_in_value()
+            ),
+            format!("CAM CVA: {:>11.2}   DVA: {:>11.2}", self.cva(), self.dva()),
             format!("FCA: {:>11.2}   FBA: {:>11.2}", self.fca(), self.fba()),
             format!(
-                "ColVA: {:>9.2}   Total XVA: {:>11.2}",
+                "ColVA: {:>9.2}   OIS XVA: {:>11.2}",
                 self.colva(),
                 self.total_xva()
             ),
@@ -560,7 +577,6 @@ pub struct CrossAssetXvaWorkstation {
     base_market: MultiCurveMarketSnapshot,
     expected_layout: RiskFactorLayout,
     factor_labels: Arc<[String]>,
-    factor_scales: Vec<f64>,
     trades: Vec<MultiCurveTrade>,
     scenario: ScenarioKind,
     cube_config: CamAmcCubeConfig,
@@ -581,16 +597,16 @@ impl Default for CrossAssetXvaWorkstation {
 impl CrossAssetXvaWorkstation {
     /// Construct the default 2-currency (USD/EUR) cross-asset multi-curve + AMC XVA workstation.
     pub fn new() -> Self {
-        let as_of = Date::from_ymd(2026, 2, 2).expect("valid reference date");
-        let (base_market, factor_labels, factor_scales) = build_default_usd_eur_market(as_of);
+        let as_of = DEFAULT_REF_DATE;
+        let base_market = build_default_usd_eur_market(as_of);
+        let factor_labels = market_factor_labels(&base_market);
         let expected_layout = base_market.risk_factor_layout();
         let trades = build_default_usd_eur_portfolio(as_of);
         Self {
             dag: MultiCurvePortfolioDag::new(),
             base_market,
             expected_layout,
-            factor_labels: factor_labels.into(),
-            factor_scales,
+            factor_labels,
             trades,
             scenario: ScenarioKind::Normal,
             cube_config: CamAmcCubeConfig::default()
@@ -661,6 +677,8 @@ impl CrossAssetXvaWorkstation {
         &self.trades
     }
 
+    /// Labels in the initial desk layout. Each evaluated snapshot carries
+    /// labels in the supplied market's actual instrument order.
     pub fn factor_labels(&self) -> &[String] {
         &self.factor_labels
     }
@@ -671,81 +689,7 @@ impl CrossAssetXvaWorkstation {
 
     /// Build the shocked [`MultiCurveMarketSnapshot`] corresponding to the active [`ScenarioKind`].
     pub fn scenario_market(&self) -> MultiCurveMarketSnapshot {
-        let mut m = self.base_market.clone();
-        match self.scenario {
-            ScenarioKind::Normal => {}
-            ScenarioKind::RatesPlus50Bp => {
-                shift_curve_quotes(&mut m, 0.0050, 0.0);
-            }
-            ScenarioKind::CurveInversion => {
-                let as_of = m.ref_date;
-                for g in &mut m.curve_groups {
-                    for (inst, q) in g.instruments.iter().zip(g.quotes.iter_mut()) {
-                        let shift = |end: Date| {
-                            let yrs = (end - as_of) as f64 / 365.0;
-                            if yrs <= 1.25 {
-                                0.0100
-                            } else if yrs <= 2.5 {
-                                0.0040
-                            } else {
-                                -0.0025
-                            }
-                        };
-                        match inst {
-                            MultiCurveInstrument::Deposit { end, .. }
-                            | MultiCurveInstrument::Fra {
-                                fixing_end: end, ..
-                            }
-                            | MultiCurveInstrument::OisSwap { end, .. }
-                            | MultiCurveInstrument::DiscountedIrs { end, .. } => *q += shift(*end),
-                            MultiCurveInstrument::OvernightFuture { .. } => *q -= 1.0,
-                            MultiCurveInstrument::XccyBasisFloat { .. }
-                            | MultiCurveInstrument::TenorBasis { .. }
-                            | MultiCurveInstrument::Custom { .. } => {}
-                        }
-                    }
-                }
-            }
-            ScenarioKind::EquityCrashMinus15Pct => {
-                for s in &mut m.eq_spots {
-                    *s *= 0.85;
-                }
-                for v in &mut m.eq_vols {
-                    *v *= 1.35;
-                }
-                for fx in &mut m.fx_spots {
-                    *fx *= 0.97;
-                }
-                for v in &mut m.fx_vols {
-                    *v *= 1.20;
-                }
-                for a in &mut m.ir_lgm_alphas {
-                    *a *= 1.15;
-                }
-            }
-            ScenarioKind::CreditWideningPlus100Bp => {
-                shift_curve_quotes(&mut m, 0.0, -0.0010);
-                for v in &mut m.fx_vols {
-                    *v += 0.015;
-                }
-            }
-            ScenarioKind::StagflationPlus150Bp => {
-                shift_curve_quotes(&mut m, 0.0100, -0.0008);
-                for s in &mut m.eq_spots {
-                    *s *= 0.92;
-                }
-                for v in &mut m.eq_vols {
-                    *v *= 1.25;
-                }
-                for v in &mut m.fx_vols {
-                    *v *= 1.15;
-                }
-                for a in &mut m.ir_lgm_alphas {
-                    *a *= 1.20;
-                }
-            }
-        }
-        m
+        DeskShocks::OreaXva.apply(&self.base_market, self.scenario)
     }
 
     /// Evaluate the active scenario's 2-currency portfolio quote-Hessian and CAM AMC XVA cube,
@@ -770,8 +714,6 @@ impl CrossAssetXvaWorkstation {
             &self.expected_layout,
             &self.trades,
             self.scenario,
-            Arc::clone(&self.factor_labels),
-            &self.factor_scales,
             &self.cube_config,
             &self.exposure_times,
             self.csa,
@@ -798,8 +740,6 @@ impl CrossAssetXvaWorkstation {
             &self.expected_layout,
             &self.trades,
             self.scenario,
-            Arc::clone(&self.factor_labels),
-            &self.factor_scales,
             &self.cube_config,
             &self.exposure_times,
             self.csa,
@@ -835,8 +775,6 @@ fn evaluate_with_dag(
     expected_layout: &RiskFactorLayout,
     trades: &[MultiCurveTrade],
     scenario: ScenarioKind,
-    factor_labels: Arc<[String]>,
-    factor_scales: &[f64],
     cube_config: &CamAmcCubeConfig,
     exposure_times: &[f64],
     csa: Option<CsaTerms<f64>>,
@@ -844,15 +782,17 @@ fn evaluate_with_dag(
     own_hazard: f64,
     funding_spec: BilateralFundingSpec<f64>,
 ) -> Result<CrossAssetXvaQuoteSnapshot, CrossAssetXvaQuoteError> {
+    if market.risk_factor_layout() != *expected_layout {
+        return Err("market block layout mismatch with RiskFactorLayout".into());
+    }
     let summary = dag
         .evaluate_with_quote_hessian(trades, market)
         .map_err(|e| {
             CrossAssetXvaQuoteError::new(format!("multi-curve DAG evaluation failed: {e}"))
         })?;
     let n = summary.layout.total_factors;
-    if summary.layout != *expected_layout || factor_labels.len() != n || factor_scales.len() != n {
-        return Err("factor labels/scales or block layout mismatch with RiskFactorLayout".into());
-    }
+    let factor_labels = market_factor_labels(market);
+    let factor_scales = market_factor_scales(market, &summary.layout);
     let hessian: Vec<Vec<f64>> = (0..n)
         .map(|i| (0..n).map(|j| summary.quote_hessian[(i, j)]).collect())
         .collect();
@@ -959,14 +899,6 @@ fn evaluate_with_dag(
         }
     };
 
-    let bilateral_xva = compute_bilateral_xva(
-        undisc_cube,
-        csa.as_ref(),
-        &ois_dfs,
-        &cpty_surv,
-        &own_surv,
-        &funding_spec,
-    );
     let numeraire_report = compute_cam_numeraire_xva(
         &cube_out,
         csa.as_ref(),
@@ -976,19 +908,36 @@ fn evaluate_with_dag(
     )
     .map_err(|e| CrossAssetXvaQuoteError::new(format!("numeraire XVA failed: {e}")))?;
 
-    let gross_epe = expected_positive_exposure(undisc_cube);
-    let gross_ene = expected_negative_exposure(undisc_cube);
+    let bilateral_xva = compute_bilateral_xva(
+        undisc_cube,
+        csa.as_ref(),
+        &ois_dfs,
+        &cpty_surv,
+        &own_surv,
+        &funding_spec,
+    );
+    let (gross_epe, gross_ene) = if csa.is_none() {
+        (
+            numeraire_report.undiscounted_epe_profile.clone(),
+            numeraire_report.undiscounted_ene_profile.clone(),
+        )
+    } else {
+        (
+            expected_positive_exposure(undisc_cube),
+            expected_negative_exposure(undisc_cube),
+        )
+    };
     let cam_t0_netting_set_value = cube_out
         .t0_netting_set_values
         .first()
         .copied()
-        .unwrap_or(0.0);
+        .ok_or("missing CAM netting set value")?;
 
     let snapshot = CrossAssetXvaQuoteSnapshot {
         ref_date: market.ref_date,
         scenario,
         factor_labels,
-        factor_scales: factor_scales.to_vec(),
+        factor_scales,
         layout: summary.layout,
         outputs: vec![portfolio_jet],
         exposure_times: exposure_times.to_vec(),
@@ -1028,204 +977,111 @@ fn expected_negative_exposure(cube: &ql_xva::NpvCube<f64>) -> Vec<f64> {
     profile
 }
 
-fn shift_curve_quotes(market: &mut MultiCurveMarketSnapshot, rate_shift: f64, basis_shift: f64) {
-    for group in &mut market.curve_groups {
-        for (inst, quote) in group.instruments.iter().zip(group.quotes.iter_mut()) {
-            match inst {
-                MultiCurveInstrument::Deposit { .. }
-                | MultiCurveInstrument::Fra { .. }
-                | MultiCurveInstrument::OisSwap { .. }
-                | MultiCurveInstrument::DiscountedIrs { .. } => {
-                    *quote += rate_shift;
-                }
-                MultiCurveInstrument::OvernightFuture { .. } => {
-                    *quote -= rate_shift * 100.0;
-                }
-                MultiCurveInstrument::XccyBasisFloat { .. }
-                | MultiCurveInstrument::TenorBasis { .. } => {
-                    *quote += basis_shift;
-                }
-                MultiCurveInstrument::Custom { .. } => {}
-            }
-        }
+fn build_default_usd_eur_market(as_of: Date) -> MultiCurveMarketSnapshot {
+    let mut market = build_default_market(as_of);
+    let eur = &mut market.curve_groups[1];
+    eur.name = "EUR_ESTR_6M_XCCY".into();
+    eur.num_curves = 3;
+    let dc = DayCounter::Act365Fixed;
+    for (years, quote) in [(1, 0.0315), (2, 0.0305)] {
+        eur.instruments.push(MultiCurveInstrument::DiscountedIrs {
+            proj_idx: 1,
+            disc_idx: 0,
+            pillar_curve_idx: 1,
+            start: as_of,
+            end: as_of.add_period(Period::Years(years), false),
+            fixed_frequency: Frequency::Annual,
+            fixed_day_counter: dc.clone(),
+            float_frequency: Some(Frequency::Semiannual),
+            float_day_counter: Some(dc.clone()),
+            curve_day_counter: Some(dc.clone()),
+        });
+        eur.quotes.push(quote);
     }
+    for (years, quote) in [(1, -0.0022), (2, -0.0028)] {
+        eur.instruments.push(MultiCurveInstrument::XccyBasisFloat {
+            pillar_curve_idx: 2,
+            proj_curve_idx: 1,
+            start: as_of,
+            end: as_of.add_period(Period::Years(years), false),
+            frequency: Frequency::Semiannual,
+            accrual_dc: dc.clone(),
+            curve_dc: dc.clone(),
+        });
+        eur.quotes.push(quote);
+    }
+    market
 }
 
-fn build_default_usd_eur_market(as_of: Date) -> (MultiCurveMarketSnapshot, Vec<String>, Vec<f64>) {
-    let dc = DayCounter::Act365Fixed;
-    let opts = GlobalBootstrapOptions {
-        accuracy: 1e-13,
-        ..GlobalBootstrapOptions::default()
-    };
+fn market_factor_labels(market: &MultiCurveMarketSnapshot) -> Arc<[String]> {
+    use MultiCurveInstrument as I;
+    let mut labels = Vec::new();
+    for (g, group) in market.curve_groups.iter().enumerate() {
+        let ccy = if g == 0 { "USD" } else { "EUR" };
+        for (i, inst) in group.instruments.iter().enumerate() {
+            // Only the standard instruments have desk mnemonics. Keep any
+            // replacement quote identifiable by currency and caller index.
+            let quote_label = || format!("{ccy} quote {}", i + 1);
+            let (prefix, start, end) = match inst {
+                I::OisSwap { start, end, .. } => {
+                    (if g == 0 { "USD OIS" } else { "EUR OIS" }, start, end)
+                }
+                I::DiscountedIrs {
+                    start,
+                    end,
+                    float_frequency: Some(Frequency::Quarterly),
+                    ..
+                } if g == 0 => ("USD 3M IRS", start, end),
+                I::DiscountedIrs {
+                    start,
+                    end,
+                    float_frequency: Some(Frequency::Semiannual),
+                    ..
+                } if g == 1 => ("EUR 6M IRS", start, end),
+                I::XccyBasisFloat { start, end, .. } if g == 1 => ("EUR/USD XCCY", start, end),
+                _ => {
+                    labels.push(quote_label());
+                    continue;
+                }
+            };
+            let years = (1..=2).find(|&y| start.add_period(Period::Years(y), false) == *end);
+            labels.push(match years {
+                Some(years) if *start == market.ref_date => format!("{prefix} {years}Y"),
+                _ => quote_label(),
+            });
+        }
+    }
+    labels.extend(
+        [
+            "EUR/USD FX Spot",
+            "USD Eq Spot",
+            "USD LGM Alpha",
+            "EUR LGM Alpha",
+            "EUR/USD FX Vol",
+            "USD Eq Vol",
+            "Corr USD-EUR",
+            "Corr USD-FX",
+            "Corr EUR-FX",
+        ]
+        .map(str::to_owned),
+    );
+    labels.into()
+}
 
-    let usd_group = MultiCurveGroupSpec::new("USD_SOFR_3M", 2)
-        .with_options(opts.clone())
-        .with_instrument(
-            MultiCurveInstrument::OisSwap {
-                curve_idx: 0,
-                start: as_of,
-                end: as_of.add_period(Period::Years(1), false),
-                frequency: Frequency::Annual,
-                day_counter: dc.clone(),
-            },
-            0.0445,
-        )
-        .with_instrument(
-            MultiCurveInstrument::OisSwap {
-                curve_idx: 0,
-                start: as_of,
-                end: as_of.add_period(Period::Years(2), false),
-                frequency: Frequency::Annual,
-                day_counter: dc.clone(),
-            },
-            0.0430,
-        )
-        .with_instrument(
-            MultiCurveInstrument::DiscountedIrs {
-                proj_idx: 1,
-                disc_idx: 0,
-                pillar_curve_idx: 1,
-                start: as_of,
-                end: as_of.add_period(Period::Years(1), false),
-                fixed_frequency: Frequency::Annual,
-                fixed_day_counter: dc.clone(),
-                float_frequency: Some(Frequency::Quarterly),
-                float_day_counter: Some(dc.clone()),
-                curve_day_counter: Some(dc.clone()),
-            },
-            0.0470,
-        )
-        .with_instrument(
-            MultiCurveInstrument::DiscountedIrs {
-                proj_idx: 1,
-                disc_idx: 0,
-                pillar_curve_idx: 1,
-                start: as_of,
-                end: as_of.add_period(Period::Years(2), false),
-                fixed_frequency: Frequency::Annual,
-                fixed_day_counter: dc.clone(),
-                float_frequency: Some(Frequency::Quarterly),
-                float_day_counter: Some(dc.clone()),
-                curve_day_counter: Some(dc.clone()),
-            },
-            0.0455,
-        );
-
-    let eur_group = MultiCurveGroupSpec::new("EUR_ESTR_6M_XCCY", 3)
-        .with_options(opts)
-        .with_instrument(
-            MultiCurveInstrument::OisSwap {
-                curve_idx: 0,
-                start: as_of,
-                end: as_of.add_period(Period::Years(1), false),
-                frequency: Frequency::Annual,
-                day_counter: dc.clone(),
-            },
-            0.0285,
-        )
-        .with_instrument(
-            MultiCurveInstrument::OisSwap {
-                curve_idx: 0,
-                start: as_of,
-                end: as_of.add_period(Period::Years(2), false),
-                frequency: Frequency::Annual,
-                day_counter: dc.clone(),
-            },
-            0.0275,
-        )
-        .with_instrument(
-            MultiCurveInstrument::DiscountedIrs {
-                proj_idx: 1,
-                disc_idx: 0,
-                pillar_curve_idx: 1,
-                start: as_of,
-                end: as_of.add_period(Period::Years(1), false),
-                fixed_frequency: Frequency::Annual,
-                fixed_day_counter: dc.clone(),
-                float_frequency: Some(Frequency::Semiannual),
-                float_day_counter: Some(dc.clone()),
-                curve_day_counter: Some(dc.clone()),
-            },
-            0.0315,
-        )
-        .with_instrument(
-            MultiCurveInstrument::DiscountedIrs {
-                proj_idx: 1,
-                disc_idx: 0,
-                pillar_curve_idx: 1,
-                start: as_of,
-                end: as_of.add_period(Period::Years(2), false),
-                fixed_frequency: Frequency::Annual,
-                fixed_day_counter: dc.clone(),
-                float_frequency: Some(Frequency::Semiannual),
-                float_day_counter: Some(dc.clone()),
-                curve_day_counter: Some(dc.clone()),
-            },
-            0.0305,
-        )
-        .with_instrument(
-            MultiCurveInstrument::XccyBasisFloat {
-                pillar_curve_idx: 2,
-                proj_curve_idx: 1,
-                start: as_of,
-                end: as_of.add_period(Period::Years(1), false),
-                frequency: Frequency::Semiannual,
-                accrual_dc: dc.clone(),
-                curve_dc: dc.clone(),
-            },
-            -0.0022,
-        )
-        .with_instrument(
-            MultiCurveInstrument::XccyBasisFloat {
-                pillar_curve_idx: 2,
-                proj_curve_idx: 1,
-                start: as_of,
-                end: as_of.add_period(Period::Years(2), false),
-                frequency: Frequency::Semiannual,
-                accrual_dc: dc.clone(),
-                curve_dc: dc,
-            },
-            -0.0028,
-        );
-
-    let market = MultiCurveMarketSnapshot {
-        ref_date: as_of,
-        curve_groups: vec![usd_group, eur_group],
-        fx_spots: vec![1.085],
-        ir_lgm_alphas: vec![0.0085, 0.0075],
-        ir_lgm_reversions: vec![0.03, 0.025],
-        fx_vols: vec![0.105],
-        correlations: vec![0.35, -0.18, 0.22],
-        eq_spots: vec![100.0],
-        eq_vols: vec![0.20],
-    };
-
-    let labels = vec![
-        "USD OIS 1Y".to_string(),
-        "USD OIS 2Y".to_string(),
-        "USD 3M IRS 1Y".to_string(),
-        "USD 3M IRS 2Y".to_string(),
-        "EUR OIS 1Y".to_string(),
-        "EUR OIS 2Y".to_string(),
-        "EUR 6M IRS 1Y".to_string(),
-        "EUR 6M IRS 2Y".to_string(),
-        "EUR/USD XCCY 1Y".to_string(),
-        "EUR/USD XCCY 2Y".to_string(),
-        "EUR/USD FX Spot".to_string(),
-        "USD Eq Spot".to_string(),
-        "USD LGM Alpha".to_string(),
-        "EUR LGM Alpha".to_string(),
-        "EUR/USD FX Vol".to_string(),
-        "USD Eq Vol".to_string(),
-        "Corr USD-EUR".to_string(),
-        "Corr USD-FX".to_string(),
-        "Corr EUR-FX".to_string(),
-    ];
-    let scales = vec![
-        1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 0.01, 1.0, 1e-4, 1e-4, 0.01,
-        0.01, 0.01, 0.01, 0.01,
-    ];
-    (market, labels, scales)
+fn market_factor_scales(market: &MultiCurveMarketSnapshot, layout: &RiskFactorLayout) -> Vec<f64> {
+    let mut scales = vec![0.01; layout.total_factors];
+    for (i, inst) in market
+        .curve_groups
+        .iter()
+        .flat_map(|g| &g.instruments)
+        .enumerate()
+    {
+        scales[i] = inst.quote_transform().0.abs() * 1e-4;
+    }
+    scales[layout.fx_spot_index(0)] = 0.01 * market.fx_spots[0];
+    scales[layout.eq_spot_index(0)] = 1.0;
+    scales[layout.ir_lgm_alpha_offset..layout.fx_vol_offset].fill(1e-4);
+    scales
 }
 
 fn build_default_usd_eur_portfolio(as_of: Date) -> Vec<MultiCurveTrade> {

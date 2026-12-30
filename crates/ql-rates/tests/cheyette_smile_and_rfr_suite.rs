@@ -116,10 +116,12 @@ fn cheyette_1f_and_2f_exact_local_variance_invariants_and_dual2_ad() {
     let d2w_dk2 = 0.45_f64;
     let exact_3rd =
         explicit_cheyette_1f_local_variance_exact(mu, k, w, dw_dt, dw_dk, d2w_dk2).unwrap();
-    let alpha = 1.0 - k * dw_dk / (2.0 * w);
-    let den = alpha * alpha + 0.5 * (d2w_dk2 - dw_dk * dw_dk / (2.0 * w));
-    let expected = (dw_dt + (2.0 * mu + dw_dk) * w * alpha) / den + dw_dk.powi(3);
+    // Eq. 12 evaluated with rational inputs before rounding.
+    let expected = 65_097_527. / 391_144_000_000.;
+    let legacy =
+        ql_rates::Cheyette1F::explicit_local_variance_third_order(mu, k, w, dw_dt, dw_dk, d2w_dk2);
     assert!((exact_3rd - expected).abs() < 1e-16);
+    assert!((legacy - expected).abs() < 1e-16);
 
     // 3. 2F Cheyette invariants:
     //    (a) Equal mean reversions mu1 == mu2 == mu => mu_eff(T) == mu for any (sigma1, sigma2, rho).
@@ -200,6 +202,82 @@ fn cheyette_1f_and_2f_exact_local_variance_invariants_and_dual2_ad() {
         |p| eval_2f(p, t, k, dw_dt, d2w_dk2),
         |p| eval_2f(p, t, k, dw_dt, d2w_dk2),
     );
+}
+
+#[test]
+fn projected_reversion_is_invariant_to_common_volatility_units() {
+    let m = |size| Cheyette2FLocalVol {
+        mu1: 0.03,
+        mu2: 0.28,
+        sigma1: 0.011 * size,
+        sigma2: 0.014 * size,
+        rho: -0.55,
+    };
+    let reference = m(1.).effective_mean_reversion(2.).unwrap();
+    for scale in [1e-200, 1e-16, 1e180] {
+        assert!((m(scale).effective_mean_reversion(2.).unwrap() - reference).abs() < 1e-14);
+    }
+    let rho = (-1_f64).next_up();
+    let equal = Cheyette2FLocalVol {
+        mu1: 0.03,
+        mu2: 0.03,
+        sigma1: 0.01,
+        sigma2: 0.01,
+        rho,
+    };
+    let expected = 2. * (1. + rho) * 0.01_f64.powi(2) * (-0.12_f64).exp_m1() / -0.06;
+    assert!((equal.baseline_total_variance(2.).unwrap() / expected - 1.).abs() < 1e-13);
+    assert!((equal.effective_mean_reversion(2.).unwrap() - 0.03).abs() < 1e-14);
+    let big = Cheyette2FLocalVol::from_1f(0.05, 1e160);
+    assert!((big.baseline_total_variance(1e-100).unwrap() / 1e220 - 1.).abs() < 1e-13);
+    assert!(big.baseline_total_variance(1.).is_err());
+}
+
+#[test]
+fn normal_smile_prices_and_densities_keep_their_cash_units_and_check_inputs() {
+    let m = CheyetteBachelierSabrSmile {
+        alpha: 0.01,
+        rho: 0.,
+        nu: 0.,
+    };
+    let expected = 9.128344722912466e-54;
+    let p = m.swaption_price(0., 0.4, 1., 1., 1e300, true).unwrap();
+    assert!((p / expected - 1.).abs() < 2e-12);
+    assert!(m.swaption_price(0., 0., 1., 1., f64::NAN, true).is_err());
+    assert!(m.swaption_price(0., 0., 1., -1., 100., true).is_err());
+    let tiny = CheyetteBachelierSabrSmile { alpha: 1e-16, ..m };
+    let density = tiny.breeden_litzenberger_density(0., 0., 1.).unwrap();
+    assert!((density * tiny.alpha - 0_f64.norm_pdf()).abs() < 1e-14);
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let make = |end| {
+        RhwCoterminalSmileQuote::from_bachelier_vol(
+            &curve,
+            1e300,
+            1.,
+            vec![1., end],
+            0.4,
+            0.01,
+            true,
+        )
+    };
+    assert!((make(2.).unwrap().market_price / expected - 1.).abs() < 2e-12);
+    assert!(make(f64::NAN).is_err());
+}
+
+#[test]
+fn cheyette_normal_smile_keeps_the_left_wing_and_strike_greeks_near_minus_one() {
+    let smile = CheyetteBachelierSabrSmile {
+        alpha: 0.01,
+        rho: -0.999_999_999_999,
+        nu: 0.5,
+    };
+    let (vol, slope, curvature) = smile
+        .normal_vol_and_strike_derivatives(0.03, -0.2, 2.)
+        .unwrap();
+    // Independent 92-digit log formula with central strike bumps of 1e-19.
+    assert!((vol - 0.044_582_844_210_290_1).abs() < 1e-15);
+    assert!((slope + 0.123_232_540_120_087_04).abs() < 1e-14);
+    assert!((curvature + 0.107_903_441_729_633_15).abs() < 1e-13);
 }
 
 #[test]
@@ -304,7 +382,7 @@ fn cheyette_short_rate_density_normalization_repricing_and_ift_ad() {
     let base = [0.04, 0.0085, -0.35, 0.45, 0.0];
     let h1 = std::array::from_fn(|i| if matches!(i, 1 | 4) { 1e-5 } else { 1e-4 });
     let h2 = std::array::from_fn(|i| if matches!(i, 1 | 4) { 1.5e-5 } else { 3e-4 });
-    check_dual2_vs_fd4(
+    let jets = check_dual2_vs_fd4(
         "cheyette_density",
         base,
         h1,
@@ -315,11 +393,103 @@ fn cheyette_short_rate_density_normalization_repricing_and_ift_ad() {
         |p| eval_density(p, expiry, &swap_times, k_probe),
         |p| eval_density(p, expiry, &swap_times, k_probe),
     );
+    // 102-digit Bachelier price differences in strike, nu and curve shift.
+    assert!((jets[1].d2[4][3] - 366.377_504_710_268_8).abs() < 1e-8);
 }
 
 // ---------------------------------------------------------------------------
 // 2. Randomized Hull-White (`rHW`) Collapse, Fokker-Planck MC, Dual2 & IFT Calibration
 // ---------------------------------------------------------------------------
+
+#[test]
+fn rhw_atm_right_vega_and_delayed_negative_rate_bond_exchange() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let sd = ((-0.1_f64).exp_m1() / -0.1).sqrt() * ((-0.05_f64).exp_m1() / -0.05);
+    for v in [0., 1e-200, 1e-16, 1e-12] {
+        let model = RandomizedHullWhite::new(c(0.05), c(0.), vec![(1., D::variable(v, 0))], 1);
+        let strip = SwaptionSmileStripSpec {
+            notional: c(1.),
+            expiry: 1.,
+            swap_times: vec![1., 2.],
+            strikes: vec![c(0.)],
+            is_payer: true,
+        };
+        let q = price_rhw_swaption_strip(&model, &curve, &strip).unwrap()[0];
+        let vega = 0_f64.norm_pdf() * sd;
+        if v > 0. {
+            assert!((q.val / v - vega).abs() < 1e-13);
+            // Differentiate 2 Phi(sd*v/2) - 1 before squaring the tiny width.
+            assert!((q.d2[0][0] / v + 0.25 * sd * sd * vega).abs() < 1e-13);
+        }
+        assert!((q.d1[0] - vega).abs() < 1e-13);
+    }
+    let curve = FlatForwardCurve::new(Date::EPOCH, -0.015);
+    let model = RandomizedHullWhite::new(0.05, 0., vec![(1., 0.01)], 1);
+    let p0 = curve.discount_factor(2.);
+    let f = p0 / curve.discount_factor(3.) - 1.;
+    assert!(f < 0.);
+    // At a one-year delay the bond-ratio loading gains exp(-a).
+    let std_dev = 0.01 * sd * (-0.05_f64).exp();
+    let expected = p0 * (2. * (0.5 * std_dev).norm_cdf() - 1.);
+    for is_payer in [true, false] {
+        let strip = SwaptionSmileStripSpec {
+            notional: 1.,
+            expiry: 1.,
+            swap_times: vec![2., 3.],
+            strikes: vec![f, 0., 0.03],
+            is_payer,
+        };
+        let p = price_rhw_swaption_strip(&model, &curve, &strip).unwrap();
+        assert!((p[0] - expected).abs() < 2e-15);
+        for (&strike, &value) in strip.strikes.iter().zip(&p) {
+            let bond = ql_vol::black76_price(
+                curve.discount_factor(3.) / p0,
+                1. / (1. + strike),
+                std_dev,
+                1.,
+                p0 * (1. + strike),
+                !is_payer,
+            );
+            assert!((value - bond).abs() < 2e-15);
+        }
+    }
+}
+
+#[test]
+fn rhw_rejects_an_unidentified_quadrature_spread() {
+    // A one-node quadrature never sees b_hat.
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let model = RandomizedHullWhite::new(0.05, 0.02, vec![(1., 0.01)], 1);
+    let strip = SwaptionSmileStripSpec {
+        notional: 100.,
+        expiry: 1.,
+        swap_times: vec![1., 2., 3.],
+        strikes: vec![-0.005, 0., 0.005],
+        is_payer: true,
+    };
+    let prices = price_rhw_swaption_strip(&model, &curve, &strip).unwrap();
+    let quotes: Vec<_> = strip
+        .strikes
+        .iter()
+        .zip(prices)
+        .map(|(&strike, market_price)| RhwCoterminalSmileQuote {
+            notional: 100.,
+            expiry: 1.,
+            swap_times: strip.swap_times.clone(),
+            strike,
+            market_price,
+            weight: 1.,
+            is_payer: true,
+        })
+        .collect();
+    let cfg = RhwCalibrationConfig {
+        n_quad: 1,
+        ..Default::default()
+    };
+    assert!(calibrate_rhw_coterminal_smiles(&curve, &[1.], &quotes, &cfg).is_err());
+}
 
 #[test]
 fn rhw_collapses_to_hw1f_and_matches_dual2_jamshidian_greeks() {
@@ -488,7 +658,7 @@ fn rhw_mc_zero_volatility_reduces_to_discounted_intrinsic() {
     assert!((mc.expiry_zcb_price.val - df).abs() < 1e-14);
     assert!((mc.swaption_prices[0].val - (df - terminal)).abs() < 1e-14);
     assert!((mc.swaption_prices[0].d[0] - (2. * terminal - df)).abs() < 1e-14);
-    assert_eq!(mc.swaption_prices[1], c(0.));
+    assert_eq!(mc.swaption_prices[1].into_parts(), c(0.).into_parts());
     assert_eq!(mc.expiry_zcb_std_error, 0.);
     assert_eq!(mc.swaption_std_errors, [0.; 2]);
     assert!(price(f64::MAX, 0.035).is_err());
@@ -612,6 +782,22 @@ fn rhw_coterminal_smile_calibration_and_ift_sensitivity() {
     };
     let pillar_times = [1.0, 2.0];
     let cal = calibrate_rhw_coterminal_smiles(&curve, &pillar_times, &quotes, &cfg).unwrap();
+    for scale in [1e-90, 1e170] {
+        let mut scaled = quotes.clone();
+        for q in &mut scaled {
+            q.weight *= scale;
+        }
+        let fit = calibrate_rhw_coterminal_smiles(&curve, &pillar_times, &scaled, &cfg).unwrap();
+        assert!((fit.model.a_hat - cal.model.a_hat).abs() < 1e-10);
+        assert!((fit.model.b_hat - cal.model.b_hat).abs() < 1e-10);
+        assert!((fit.rmse / scale - cal.rmse).abs() < 1e-12);
+    }
+    let mut invalid = quotes.clone();
+    invalid[1].market_price = -1.;
+    assert!(calibrate_rhw_coterminal_smiles(&curve, &pillar_times, &invalid, &cfg).is_err());
+    let mut short = cfg.clone();
+    short.max_iter = 1;
+    assert!(calibrate_rhw_coterminal_smiles(&curve, &pillar_times, &quotes, &short).is_err());
 
     assert!(cal.rmse < 1e-9, "calibration rmse={}", cal.rmse);
     assert!((cal.model.a_hat - true_model.a_hat).abs() < 1e-6);
@@ -1076,7 +1262,7 @@ fn cheyette_rhw_and_rfr_tape_rollback_on_err_leaves_zero_leaked_ops() {
     );
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
 
-    // 2. calibrate_cheyette_short_rate_density fails on 2nd strike below -1/tau_max after 1st strike records ops.
+    // 2. calibrate_cheyette_short_rate_density fails on 2nd strike below the terminal accrual bound after 1st strike records ops.
     let swap_times = [1.0, 2.0, 3.0, 4.0, 5.0];
     let k_ok = TapeScope::with_active(|t| t.input(0.032));
     let k_bad = TapeScope::with_active(|t| t.input(-1.5));
@@ -1173,4 +1359,203 @@ fn cheyette_rhw_and_rfr_tape_rollback_on_err_leaves_zero_leaked_ops() {
     if let Some(mut tape) = guard.stop() {
         tape.clear();
     }
+}
+
+#[test]
+fn rhw_posterior_respects_rate_units_and_extreme_state_limits() {
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let posterior = |sigma: f64, spread, x| {
+        let model = RandomizedHullWhite::new(0.06, spread, vec![(1., sigma)], 5);
+        let (drift, weights) = rhw_fokker_planck_drift(&model, &curve, 1., x, 0.).unwrap();
+        assert!(drift.is_finite() && weights.iter().all(|w| w.is_finite() && *w >= 0.));
+        assert!((weights.iter().sum::<f64>() - 1.).abs() < 1e-14);
+        (drift, weights, model.quadrature_branches().unwrap())
+    };
+    let (_, reference, _) = posterior(0.01, 0.02, 0.01);
+    for sigma in [0.01, 1e-14, 1e-200] {
+        let (_, weights, _) = posterior(sigma, 0.02, sigma);
+        for (w, expected) in weights.iter().zip(&reference) {
+            assert!((w - expected).abs() < 5e-14);
+        }
+        let (drift, weights, branches) = posterior(sigma, 0.02, 1e200);
+        let (i, &(_, slow)) = branches
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.1.total_cmp(&b.1.1))
+            .unwrap();
+        assert_eq!(weights[i], 1.);
+        assert!((drift / 1e200 + slow).abs() < 1e-15);
+        let (_, tied, priors) = posterior(sigma, 0., -1e200);
+        for (weight, (prior, _)) in tied.into_iter().zip(priors) {
+            assert!((weight - prior).abs() < 5e-14);
+        }
+    }
+}
+
+#[test]
+fn legacy_affine_bond_keeps_representable_price_and_state_risk() {
+    type D = Dual2<1>;
+    let m = Cheyette1F { mu: D::zero() };
+    let curve = FlatForwardCurve::new(Date::EPOCH, D::from_value(200. * 10_f64.ln()));
+    let price = m.discount_bond(&curve, 0., 1., D::variable(-720., 0), D::zero());
+    let expected = (720. - 200. * 10_f64.ln()).exp();
+    for x in [price.val, -price.d1[0], price.d2[0][0]] {
+        assert!((x / expected - 1.).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn short_rate_density_uses_the_terminal_accrual_limit_and_keeps_strike_risk() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let smile = CheyetteBachelierSabrSmile {
+        alpha: c(0.6),
+        rho: c(0.),
+        nu: c(0.),
+    };
+    let invert = |mu, times: &[f64], k| {
+        let model = Cheyette2FLocalVol::from_1f(c(mu), c(0.01));
+        calibrate_cheyette_short_rate_density(
+            &model,
+            &curve,
+            1.,
+            times,
+            &smile,
+            &[D::variable(k, 0)],
+            Some(c(0.)),
+        )
+    };
+    // Two coupons, 2y then 6m. The lower asymptote is -2.
+    let x = -2_f64;
+    let k = (2.5 * x).exp_m1() / (2. * (0.5 * x).exp() + 0.5);
+    let irregular = invert(0., &[1., 3., 3.5], k).unwrap().nodes[0];
+    assert!((irregular.state_x.val - x).abs() < 1e-13);
+    assert!(invert(0., &[1., 3., 3.5], -2.).is_err());
+
+    for scale in [1e-200, 1., 1e200] {
+        let scaled = DiscountCurve::new(Date::EPOCH, vec![1., 2.], vec![c(scale); 2]);
+        let model = Cheyette2FLocalVol::from_1f(c(0.), c(0.01));
+        let n = calibrate_cheyette_short_rate_density(
+            &model,
+            &scaled,
+            1.,
+            &[1., 2.],
+            &smile,
+            &[c(0.01)],
+            Some(c(0.)),
+        )
+        .unwrap()
+        .nodes[0];
+        let expected = 1.01_f64.powi(2) * (0.01_f64 / 0.6).norm_pdf() / 0.6;
+        assert!((n.short_rate_density.val / expected - 1.).abs() < 1e-13);
+        assert!((n.deflated_annuity.val / scale * 1.01 - 1.).abs() < 1e-13);
+    }
+    for k in [1e-20, -1e-20] {
+        let n = invert(0., &[1., 2.], k).unwrap().nodes[0];
+        assert!((n.state_x.val / k - 1.).abs() < 1e-13);
+        assert!((n.state_x.d2[0][0] + 1.).abs() < 1e-13);
+    }
+    // A one-coupon swap has S(x) = exp(G x) - 1. This root is below -100.
+    let k = -1. + 1e-9;
+    let g = -(-5_f64).exp_m1() / 5.;
+    let n = invert(5., &[1., 2.], k).unwrap().nodes[0];
+    assert!((n.state_x.val * g - k.ln_1p()).abs() < 1e-13);
+    assert!((n.state_x.d1[0] * g * (1. + k) - 1.).abs() < 1e-13);
+    assert!((n.state_x.d2[0][0] * g * (1. + k).powi(2) + 1.).abs() < 1e-13);
+    assert!((n.swap_rate_slope.val / (g * (1. + k)) - 1.).abs() < 1e-13);
+}
+
+#[test]
+fn gaussian_affine_rfr_atm_retains_the_exact_small_width_and_right_vega() {
+    use AffineRfrOptionKind::*;
+    type D = Dual<1>;
+    let c = D::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    for v in [0., 1e-200, 1e-12, 1e-8] {
+        let model = GaussianHullWhiteProcess::new(c(0.), D::variable(v, 0));
+        for (kind, time) in [
+            (ForwardLookingCaplet, 1_f64),
+            (ForwardLookingFloorlet, 1.),
+            (BackwardLookingCaplet, 4. / 3.),
+            (BackwardLookingFloorlet, 4. / 3.),
+            (TermBasisCaplet, 1. / 3.),
+        ] {
+            let p = price_affine_rfr_caplet_strip(&model, &curve, kind, 0., 1., 2., &[c(0.)], None)
+                .unwrap()[0];
+            let vega = time.sqrt() * 0_f64.norm_pdf();
+            assert!((p.d[0] - vega).abs() < 1e-14, "{kind:?}, sigma={v}, {p:?}");
+            if v > 0. {
+                assert!((p.val / v - vega).abs() < 1e-14);
+            }
+        }
+    }
+}
+
+#[test]
+fn affine_optionlets_use_the_observed_fixing_and_remaining_clock() {
+    use AffineRfrOptionKind::*;
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let flat = GaussianHullWhiteProcess::new(0., 0.);
+    for kind in [ForwardLookingFloorlet, BackwardLookingFloorlet] {
+        let option =
+            |t, acc| price_affine_rfr_caplet_strip(&flat, &curve, kind, t, 1., 2., &[1e-20], acc);
+        assert!(option(1_f64.next_up(), None).is_err());
+        assert!(option(2_f64.next_up(), Some(1.)).is_err());
+        assert_eq!(option(1.5, Some(1.)).unwrap()[0], 1e-20);
+        assert_eq!(option(2., Some(1.)).unwrap()[0], 1e-20);
+    }
+
+    let tiny = FlatForwardCurve::new(Date::EPOCH, 1e-20);
+    let price =
+        price_affine_rfr_caplet_strip(&flat, &tiny, ForwardLookingCaplet, 0., 1., 2., &[0.], None)
+            .unwrap()[0];
+    assert!((price / 1e-20 - 1.).abs() < 1e-14);
+
+    let observed = GaussianHullWhiteProcess::with_state(0., 0., 1e-20);
+    for (t, remaining) in [(0.5, 1.), (1., 1.), (1.5, 0.5)] {
+        let p = price_affine_rfr_caplet_strip(
+            &observed,
+            &tiny,
+            BackwardLookingCaplet,
+            t,
+            1.,
+            2.,
+            &[0.],
+            Some(1.),
+        )
+        .unwrap()[0];
+        assert!((p / 2e-20 - remaining).abs() < 1e-14);
+    }
+
+    // At a=0, P(t,u) follows directly from Var(int_0^u W_s ds)=u^3/3.
+    let sigma = 0.012_f64;
+    let x = 0.02;
+    let model = GaussianHullWhiteProcess::with_state(0., sigma, x);
+    let bond = |t: f64, u: f64| {
+        let dt = u - t;
+        (-x * dt + sigma * sigma * (dt.powi(3) - u.powi(3) + t.powi(3)) / 6.).exp()
+    };
+    for (t, p0, time, acc) in [
+        (0.25, bond(0.25, 1.), 0.75 + 1. / 3., None),
+        (1.5, 1.012, 0.5_f64.powi(3) / 3., Some(1.012)),
+    ] {
+        let k = p0 / bond(t, 2.) - 1.;
+        let expected = p0 * (2. * (0.5 * sigma * time.sqrt()).norm_cdf() - 1.);
+        let price = price_affine_rfr_caplet_strip(
+            &model,
+            &curve,
+            BackwardLookingCaplet,
+            t,
+            1.,
+            2.,
+            &[k],
+            acc,
+        )
+        .unwrap()[0];
+        assert!((price - expected).abs() < 1e-14);
+    }
+    let short = FlatForwardCurve::new(Date::EPOCH, 1e15);
+    let p = flat.zero_coupon_bond(&short, 0., 1e-16).unwrap();
+    assert!((p - (-0.1_f64).exp()).abs() < 1e-14);
 }

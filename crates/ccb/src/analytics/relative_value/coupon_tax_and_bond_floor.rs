@@ -3,7 +3,7 @@
 use super::{
     CbAnalyticsContext, CbInvestorTaxRegime, evaluate_cb_unified_contract_analytics_bridge,
 };
-use crate::analytics::common::all_finite;
+use crate::analytics::common::{all_finite, cash_products};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -139,63 +139,32 @@ pub fn evaluate_cb_bond_floor_and_credit_spread_cushion(
 
     let s_credit = spec.rating_credit_spread_bps * 1e-4;
     let s_liq = spec.liquidity_illiquidity_discount_spread_bps * 1e-4;
-    let risk_free_treasury_floor_100 = spec
-        .schedule
-        .iter()
-        .map(|row| {
-            row.cashflow_per_100
-                * (-row.benchmark_risk_free_zero_rate * row.payment_time_years).exp()
-        })
-        .sum::<f64>();
-    let rating_adjusted_pure_bond_floor_100 = spec
-        .schedule
-        .iter()
-        .map(|row| {
-            row.cashflow_per_100
-                * (-(row.benchmark_risk_free_zero_rate + s_credit) * row.payment_time_years).exp()
-        })
-        .sum::<f64>();
-    let liquidity_adjusted_conservative_bond_floor_100 = spec
-        .schedule
-        .iter()
-        .map(|row| {
-            row.cashflow_per_100
-                * (-(row.benchmark_risk_free_zero_rate + s_credit + s_liq) * row.payment_time_years)
-                    .exp()
-        })
-        .sum::<f64>();
-    let credit_spread_valuation_haircut_100 =
-        risk_free_treasury_floor_100 - rating_adjusted_pure_bond_floor_100;
+    let mut risk_free_treasury_floor_100 = 0.;
+    let mut rating_adjusted_pure_bond_floor_100 = 0.;
+    let mut liquidity_adjusted_conservative_bond_floor_100 = 0.;
+    let mut credit_spread_valuation_haircut_100 = 0.;
+    let mut bond_floor_50bps_spread_widening_loss_100 = 0.;
+    let mut time_weighted_pv = 0.;
+    for row in &spec.schedule {
+        let t = row.payment_time_years;
+        let rate = row.benchmark_risk_free_zero_rate;
+        let risk_free = row.cashflow_per_100 * (-rate * t).exp();
+        let rating = row.cashflow_per_100 * (-(rate + s_credit) * t).exp();
+        risk_free_treasury_floor_100 += risk_free;
+        rating_adjusted_pure_bond_floor_100 += rating;
+        liquidity_adjusted_conservative_bond_floor_100 +=
+            row.cashflow_per_100 * (-(rate + s_credit + s_liq) * t).exp();
+        // Direct losses survive even when two discounted prices round to equality.
+        credit_spread_valuation_haircut_100 -= risk_free * (-s_credit * t).exp_m1();
+        bond_floor_50bps_spread_widening_loss_100 -= rating * (-0.005 * t).exp_m1();
+        time_weighted_pv += t * rating;
+    }
     let pure_bond_premium_100 =
         spec.cb_market_dirty_price_100 - rating_adjusted_pure_bond_floor_100;
-    let pure_bond_premium_ratio =
-        spec.cb_market_dirty_price_100 / rating_adjusted_pure_bond_floor_100 - 1.0;
-    let max_downside_to_pure_bond_floor_ratio = ((spec.cb_market_dirty_price_100
-        - rating_adjusted_pure_bond_floor_100)
-        / spec.cb_market_dirty_price_100)
-        .max(0.0);
-    let bond_floor_modified_duration = spec
-        .schedule
-        .iter()
-        .map(|row| {
-            row.payment_time_years
-                * row.cashflow_per_100
-                * (-(row.benchmark_risk_free_zero_rate + s_credit) * row.payment_time_years).exp()
-        })
-        .sum::<f64>()
-        / rating_adjusted_pure_bond_floor_100;
-    let floor_plus_50bps = spec
-        .schedule
-        .iter()
-        .map(|row| {
-            row.cashflow_per_100
-                * (-(row.benchmark_risk_free_zero_rate + s_credit + 0.0050)
-                    * row.payment_time_years)
-                    .exp()
-        })
-        .sum::<f64>();
-    let bond_floor_50bps_spread_widening_loss_100 =
-        rating_adjusted_pure_bond_floor_100 - floor_plus_50bps;
+    let pure_bond_premium_ratio = pure_bond_premium_100 / rating_adjusted_pure_bond_floor_100;
+    let max_downside_to_pure_bond_floor_ratio =
+        (pure_bond_premium_100 / spec.cb_market_dirty_price_100).max(0.0);
+    let bond_floor_modified_duration = time_weighted_pv / rating_adjusted_pure_bond_floor_100;
 
     let report = CbBondFloorCreditSpreadDecompositionReport {
         risk_free_treasury_floor_100,
@@ -297,101 +266,74 @@ pub fn evaluate_cb_pure_debt_substitute_after_tax_carry_and_floor_value(
         ));
     }
 
-    let n = spec.remaining_coupon_cashflows_100.len();
-    let pre_tax_cashflows = spec
+    let annualized_expected_credit_loss = cash_products([
+        [spec.annualized_hazard_rate, 1.],
+        [-spec.annualized_hazard_rate, spec.recovery_rate_on_par],
+    ]);
+    let discount_yield = cash_products([
+        [spec.comparable_corporate_bond_after_tax_ytm, 1.],
+        [spec.annualized_hazard_rate, 1.],
+        [-spec.annualized_hazard_rate, spec.recovery_rate_on_par],
+    ]);
+    let redemption = spec.maturity_principal_redemption_ex_last_coupon_100;
+    let premium = cash_products([[redemption], [-100.]]);
+    let net_premium = cash_products([[premium, 1.], [-premium, spec.redemption_premium_tax_rate]]);
+    let coupons = spec
         .remaining_coupon_cashflows_100
         .iter()
-        .enumerate()
-        .map(|(index, (time, coupon))| {
-            if index + 1 == n {
-                (
-                    *time,
-                    *coupon + spec.maturity_principal_redemption_ex_last_coupon_100,
-                )
-            } else {
-                (*time, *coupon)
-            }
+        .map(|&(t, c)| {
+            let rate = |tax_rate| cash_products([[c, 0.01, 1.], [-c, 0.01, tax_rate]]);
+            (t, [rate(0.), rate(spec.coupon_income_tax_rate)])
         })
         .collect::<Vec<_>>();
-    let after_tax_cashflows = spec
-        .remaining_coupon_cashflows_100
-        .iter()
-        .enumerate()
-        .map(|(index, (time, coupon))| {
-            if index + 1 == n {
-                (
-                    *time,
-                    *coupon * (1.0 - spec.coupon_income_tax_rate)
-                        + 100.0
-                        + (spec.maturity_principal_redemption_ex_last_coupon_100 - 100.0)
-                            * (1.0 - spec.redemption_premium_tax_rate),
-                )
+    // Subtract a par floater period by period. At a par yield every
+    // level annual coupon exactly offsets that period's interest.
+    let pv_above_par = |yield_rate: f64, after_tax: bool| {
+        let log_rate = yield_rate.ln_1p();
+        let mut previous = 0.;
+        let mut discount = 1.;
+        let mut margin = 0.;
+        for &(t, amounts) in &coupons {
+            let dt = t - previous;
+            let growth = if dt == 1. {
+                yield_rate
             } else {
-                (*time, *coupon * (1.0 - spec.coupon_income_tax_rate))
-            }
-        })
-        .collect::<Vec<_>>();
-    let solve_ytm = |cashflows: &[(f64, f64)]| {
-        let present_value = |yield_rate: f64| {
-            cashflows
-                .iter()
-                .map(|(time, cashflow)| *cashflow * (1.0 + yield_rate).powf(-*time))
-                .sum::<f64>()
-        };
-        let lower = -0.50;
-        let upper = 1.00;
-        let lower_pv = present_value(lower);
-        let upper_pv = present_value(upper);
-        if !lower_pv.is_finite()
-            || !upper_pv.is_finite()
-            || spec.cb_dirty_price_100 < upper_pv
-            || spec.cb_dirty_price_100 > lower_pv
-        {
-            return Err(crate::errors::CcbError::InvalidMarketData(
-                "dirty price is outside the deterministic YTM bisection bracket".into(),
-            ));
+                (log_rate * dt).exp_m1()
+            };
+            discount = (-log_rate * t).exp();
+            margin += 100. * (amounts[usize::from(after_tax)] - growth) * discount;
+            previous = t;
         }
-        let mut low = lower;
-        let mut high = upper;
-        for _ in 0..96 {
-            let mid = 0.5 * (low + high);
-            let mid_pv = present_value(mid);
-            if !mid_pv.is_finite() {
-                return Err(crate::errors::CcbError::InvalidMarketData(
-                    "YTM bisection valuation is non-finite".into(),
-                ));
-            }
-            if mid_pv > spec.cb_dirty_price_100 {
-                low = mid;
-            } else {
-                high = mid;
-            }
-        }
-        Ok(0.5 * (low + high))
+        margin + discount * if after_tax { net_premium } else { premium }
     };
-    let pre_tax_ytm = solve_ytm(&pre_tax_cashflows)?;
-    let after_tax_ytm = solve_ytm(&after_tax_cashflows)?;
-    let tax_drag_bps = 10_000.0 * (pre_tax_ytm - after_tax_ytm);
-    let annualized_expected_credit_loss =
-        spec.annualized_hazard_rate * (1.0 - spec.recovery_rate_on_par);
+    let price_above_par = spec.cb_dirty_price_100 - 100.;
+    let solve_ytm = |after_tax: bool| {
+        let residual = |y| pv_above_par(y, after_tax) - price_above_par;
+        for rate in [0., discount_yield] {
+            if residual(rate) == 0. {
+                return Ok(rate);
+            }
+        }
+        ql_math::brent_solve(residual, -0.5, 1.0, f64::EPSILON, 96).map_err(|_| {
+            crate::errors::CcbError::InvalidMarketData(
+                "dirty price is outside the deterministic YTM bracket".into(),
+            )
+        })
+    };
+    let pre_tax_ytm = solve_ytm(false)?;
+    let after_tax_ytm = if spec.coupon_income_tax_rate == 0. && premium == net_premium {
+        pre_tax_ytm
+    } else {
+        solve_ytm(true)?
+    };
+    let tax_drag_bps = 10_000. * (pre_tax_ytm - after_tax_ytm);
     let credit_adjusted_after_tax_ytm = after_tax_ytm - annualized_expected_credit_loss;
-    let pure_debt_pick_up_over_corporate_bond_bps =
-        10_000.0 * (credit_adjusted_after_tax_ytm - spec.comparable_corporate_bond_after_tax_ytm);
-    let discount_yield =
-        spec.comparable_corporate_bond_after_tax_ytm + annualized_expected_credit_loss;
-    if !discount_yield.is_finite() || 1.0 + discount_yield <= 0.05 {
-        return Err(crate::errors::CcbError::InvalidMarketData(
-            "corporate-bond discount yield is outside the floor domain".into(),
-        ));
-    }
-    let after_tax_pure_bond_floor_100 = after_tax_cashflows
-        .iter()
-        .map(|(time, cashflow)| *cashflow * (1.0 + discount_yield).powf(-*time))
-        .sum::<f64>();
-    let effective_cost_paid_for_embedded_call_100 =
-        (spec.cb_dirty_price_100 - after_tax_pure_bond_floor_100).max(0.0);
-    let free_option_surplus_value_100 = spec.embedded_out_of_the_money_call_value_100
-        - (spec.cb_dirty_price_100 - after_tax_pure_bond_floor_100);
+    let pure_debt_pick_up_over_corporate_bond_bps = 10_000. * (after_tax_ytm - discount_yield);
+    let margin = pv_above_par(discount_yield, true);
+    let after_tax_pure_bond_floor_100 = 100. + margin;
+    let edge = margin - price_above_par;
+    let effective_cost_paid_for_embedded_call_100 = (-edge).max(0.);
+    let free_option_surplus_value_100 = spec.embedded_out_of_the_money_call_value_100 + edge;
     let report = CbPureDebtSubstituteAllocationReport {
         pre_tax_ytm,
         after_tax_ytm,
@@ -402,10 +344,9 @@ pub fn evaluate_cb_pure_debt_substitute_after_tax_carry_and_floor_value(
         after_tax_pure_bond_floor_100,
         effective_cost_paid_for_embedded_call_100,
         free_option_surplus_value_100,
-        qualifies_as_positive_carry_pure_debt_substitute: credit_adjusted_after_tax_ytm
-            >= spec.comparable_corporate_bond_after_tax_ytm
-            && spec.cb_dirty_price_100
-                <= after_tax_pure_bond_floor_100 + spec.embedded_out_of_the_money_call_value_100,
+        // PV decreases with yield. Carry covers the hurdle exactly when
+        // this floor covers the price. The embedded call is nonnegative.
+        qualifies_as_positive_carry_pure_debt_substitute: edge >= 0.,
     };
     if [
         report.pre_tax_ytm,
@@ -495,17 +436,26 @@ pub fn evaluate_cb_coupon_record_date_tax_avoidance_and_ex_interest_gap(
         theoretical_ex_interest_open_price_100 + retail_after_tax_coupon_cash_100;
     let retail_sell_before_record_net_proceeds_100 =
         spec.pre_record_dirty_market_price_100 - 0.5 * spec.round_trip_transaction_cost_100;
-    let retail_tax_avoidance_sell_then_rebuy_net_gain_100 =
-        retail_full_year_withholding_tax_100 - spec.round_trip_transaction_cost_100;
+    let retail_tax_avoidance_sell_then_rebuy_net_gain_100 = cash_products([
+        [
+            spec.current_year_annual_coupon_per_100_par,
+            spec.retail_withholding_tax_rate,
+        ],
+        [-spec.round_trip_transaction_cost_100, 1.],
+    ]);
     let retail_annualized_tax_penalty_rate_if_short_held = (retail_full_year_withholding_tax_100
         / spec.pre_record_dirty_market_price_100)
         * (365.0 / spec.holding_days_before_record_date as f64);
     let institutional_capture_entry_price_100 = spec.pre_record_dirty_market_price_100
         - spec.retail_holder_selling_pressure_price_concession_100;
-    let institutional_hold_through_record_net_pnl_100 = (theoretical_ex_interest_open_price_100
-        + institutional_after_tax_coupon_cash_100)
-        - institutional_capture_entry_price_100
-        - spec.round_trip_transaction_cost_100;
+    let institutional_hold_through_record_net_pnl_100 = cash_products([
+        [spec.retail_holder_selling_pressure_price_concession_100, 1.],
+        [
+            -spec.current_year_annual_coupon_per_100_par,
+            spec.institutional_effective_coupon_tax_rate,
+        ],
+        [-spec.round_trip_transaction_cost_100, 1.],
+    ]);
     let is_retail_tax_avoidance_exit_optimal =
         retail_tax_avoidance_sell_then_rebuy_net_gain_100 > 0.0;
     let is_institutional_record_date_capture_profitable =
@@ -680,7 +630,6 @@ impl CbCouponForfeitureConversionTimingSpec {
         funding_and_hedge_carry_rate_annual: f64,
         underlying_stock_annual_volatility: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
         evaluate_cb_unified_contract_analytics_bridge(ctx)?;
         let spec = Self {
             current_stock_price_yuan: ctx.market.spot,
@@ -823,7 +772,6 @@ impl CbExCouponTaxShieldAndCleanPriceGapSpec {
         expected_ex_date_mean_reversion_capture_ratio: f64,
         round_trip_trading_cost_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
         let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
         let candidate = Self {
             holder_cb_par_yuan,
@@ -980,7 +928,6 @@ impl CbStepUpCouponBackEndLoadingAndOptionThetaDecaySpec {
         cas22_effective_interest_rate_annual: f64,
         option_theta_moneyness_weight: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
         let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
         let candidate = Self {
             current_pure_bond_floor_per_100: bridge.engine_bond_floor_per_100.clamp(50.0, 130.0),
@@ -1139,7 +1086,6 @@ impl CbFloatingLprLinkedCouponResetAndExCouponDirtySettlementSpec {
         withholding_tax_rate_on_coupon: f64,
         round_trip_tax_arbitrage_cost_100: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
         let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
         let spec = Self {
             pre_ex_cb_dirty_price_100: bridge.effective_dirty_price_per_100,

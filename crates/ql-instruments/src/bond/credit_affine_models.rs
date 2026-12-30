@@ -46,83 +46,118 @@ pub struct CdsBondBasisReport {
     pub implied_negative_basis_arbitrage_carry_bps: f64,
 }
 
-fn cds_survival_probability(time: f64, pillar_maturities: &[f64], hazard_rates: &[f64]) -> f64 {
-    if time <= 0.0 {
-        return 1.0;
+// With half-period default accrual the flat-hazard ratio of default to
+// premium mass in every coupon is 2 tanh(λ Δ/2)/Δ. Protection either
+// settles on the payment date or has a constant midpoint discount uplift.
+fn flat_cds_hazard(spread: f64, lgd: f64, dt: f64, midpoint_rate: f64) -> f64 {
+    let rate = spread / lgd * (-0.5 * midpoint_rate * dt).exp();
+    let x = 0.5 * rate * dt;
+    if x == 0. {
+        rate
+    } else {
+        rate * (x.atanh() / x)
     }
-    if pillar_maturities.is_empty() || hazard_rates.is_empty() {
-        return 1.0;
-    }
-    let mut cumulative_hazard = 0.0;
-    let mut interval_start = 0.0;
-    let mut index = 0;
-    while index < pillar_maturities.len() && index < hazard_rates.len() {
-        let interval_end = pillar_maturities[index];
-        let upper = time.min(interval_end);
-        if upper > interval_start {
-            cumulative_hazard += hazard_rates[index] * (upper - interval_start);
-        }
-        if time <= interval_end {
-            break;
-        }
-        interval_start = interval_end;
-        index += 1;
-    }
-    if time > interval_start && index >= pillar_maturities.len() {
-        let last_hazard = *hazard_rates.last().unwrap_or(&0.0);
-        cumulative_hazard += last_hazard * (time - interval_start);
-    }
-    (-cumulative_hazard).exp()
 }
 
-fn cds_valuation_on_grid(
-    curve: &impl YieldTermStructure<f64>,
-    recovery_rate: f64,
-    coupon_frequency_per_year: usize,
+struct CdsGrid {
     maturity: f64,
-    pillar_maturities: &[f64],
-    hazard_rates: &[f64],
-) -> Result<(f64, f64, f64), InstrumentError> {
-    let dt_base = 1.0 / coupon_frequency_per_year as f64;
-    let n_steps = ((maturity / dt_base).ceil() as usize).max(1);
-    let dt = maturity / n_steps as f64;
-    let mut risky_pv01 = 0.0;
-    let mut protection_leg_pv = 0.0;
-    let mut previous_survival = 1.0;
-    for step in 1..=n_steps {
-        let time = step as f64 * dt;
-        let discount = curve.discount_factor(time);
-        if !discount.is_finite() || discount <= 0.0 {
+    dt: f64,
+    discounts: Vec<f64>,
+}
+
+impl CdsGrid {
+    fn new(
+        curve: &impl YieldTermStructure<f64>,
+        frequency: usize,
+        maturity: f64,
+    ) -> Result<Self, InstrumentError> {
+        let count = (maturity / (1. / frequency as f64)).ceil();
+        if count > ql_time::MAX_SCHEDULE_PERIODS as f64 {
             return Err(InstrumentError::Valuation(
-                "discount factor must be finite and positive".into(),
+                "CDS grid exceeds 1,000,000 payments".into(),
             ));
         }
-        let survival = cds_survival_probability(time, pillar_maturities, hazard_rates);
-        if !survival.is_finite() || !(0.0..=1.0).contains(&survival) {
+        let n = count as usize;
+        let dt = maturity / count;
+        let mut discounts = Vec::with_capacity(n);
+        for k in 1..=n {
+            let time = if k == n { maturity } else { k as f64 * dt };
+            let discount = curve.discount_factor(time);
+            if !discount.is_finite() || discount <= 0. {
+                return Err(InstrumentError::Valuation(
+                    "discount factor must be finite and positive".into(),
+                ));
+            }
+            discounts.push(discount);
+        }
+        Ok(Self {
+            maturity,
+            dt,
+            discounts,
+        })
+    }
+
+    fn legs(
+        &self,
+        lgd: f64,
+        mut known: &[BootstrappedCdsPillarNode],
+        candidate: f64,
+    ) -> (f64, f64, f64) {
+        let mut premium = 0.;
+        let mut protection = 0.;
+        let mut previous = 1.;
+        let mut start = 0.;
+        let mut cumulative = 0.;
+        for (i, &discount) in self.discounts.iter().enumerate() {
+            let end = if i + 1 == self.discounts.len() {
+                self.maturity
+            } else {
+                (i + 1) as f64 * self.dt
+            };
+            // Integrate each coupon independently. Subtracting two rounded
+            // survival probabilities loses the entire default leg at small λΔ.
+            let mut increment = 0.;
+            while start < end {
+                let (until, rate) = if let Some((node, rest)) = known.split_first() {
+                    if node.maturity_time <= end {
+                        known = rest;
+                    }
+                    (end.min(node.maturity_time), node.piecewise_hazard_rate)
+                } else {
+                    (end, candidate)
+                };
+                increment += rate * (until - start);
+                start = until;
+            }
+            cumulative += increment;
+            let survival = (-cumulative).exp();
+            premium += self.dt * discount * 0.5 * (previous + survival);
+            protection += lgd * discount * (previous * -(-increment).exp_m1());
+            previous = survival;
+        }
+        (premium, protection, previous)
+    }
+
+    fn priced_legs(
+        &self,
+        lgd: f64,
+        nodes: &[BootstrappedCdsPillarNode],
+        hazard: f64,
+    ) -> Result<(f64, f64, f64), InstrumentError> {
+        let (premium, protection, survival) = self.legs(lgd, nodes, hazard);
+        if !crate::all_normal_positive(&[premium, survival]) || !protection.is_finite() {
             return Err(InstrumentError::Valuation(
-                "survival probability is non-finite or outside [0, 1]".into(),
+                "CDS valuation is non-finite or premium/survival is not normal-positive".into(),
             ));
         }
-        risky_pv01 += dt * discount * 0.5 * (previous_survival + survival);
-        protection_leg_pv += (1.0 - recovery_rate) * discount * (previous_survival - survival);
-        previous_survival = survival;
+        Ok((premium, protection, survival))
     }
-    let terminal_survival = cds_survival_probability(maturity, pillar_maturities, hazard_rates);
-    if !risky_pv01.is_finite()
-        || !protection_leg_pv.is_finite()
-        || !terminal_survival.is_finite()
-        || risky_pv01 < f64::MIN_POSITIVE
-        || terminal_survival < f64::MIN_POSITIVE
-    {
-        return Err(InstrumentError::Valuation(
-            "CDS valuation is non-finite or premium/survival is not normal-positive".into(),
-        ));
-    }
-    Ok((risky_pv01, protection_leg_pv, terminal_survival))
 }
 
 /// Bootstrap a piecewise-constant CDS hazard curve and evaluate its basis to a
-/// risky corporate or convertible bond spread.
+/// risky corporate or convertible bond spread. Each generated grid has at
+/// most 1,000,000 equally spaced payment dates. Protection settles on the
+/// payment date and default accrual is half of that period's coupon.
 pub fn bootstrap_cds_survival_curve_and_evaluate_basis(
     curve: &impl YieldTermStructure<f64>,
     spec: &CdsBondBasisSpec,
@@ -175,65 +210,30 @@ pub fn bootstrap_cds_survival_curve_and_evaluate_basis(
         ));
     }
 
-    let pillar_maturities: Vec<f64> = spec
-        .pillars
-        .iter()
-        .map(|pillar| pillar.maturity_time)
-        .collect();
-    let mut hazard_rates = vec![0.0; spec.pillars.len()];
+    let lgd = 1. - spec.recovery_rate;
     let mut nodes = Vec::with_capacity(spec.pillars.len());
-
-    for (index, pillar) in spec.pillars.iter().enumerate() {
+    for pillar in &spec.pillars {
+        let grid = CdsGrid::new(curve, spec.coupon_frequency_per_year, pillar.maturity_time)?;
         let par_rate = pillar.par_cds_spread_bps * 1e-4;
-        let residual = |candidate: f64, rates: &mut [f64]| {
-            rates[index] = candidate;
-            cds_valuation_on_grid(
-                curve,
-                spec.recovery_rate,
-                spec.coupon_frequency_per_year,
-                pillar.maturity_time,
-                &pillar_maturities,
-                rates,
-            )
-            .map(|(risky_pv01, protection_leg_pv, _)| protection_leg_pv - par_rate * risky_pv01)
+        let bracket_error =
+            || InstrumentError::Valuation("CDS hazard root is not bracketed on [0, 5]".into());
+        let root = if nodes.is_empty() {
+            let first = flat_cds_hazard(par_rate, lgd, grid.dt, 0.);
+            if !(0. ..=5.).contains(&first) {
+                return Err(bracket_error());
+            }
+            first
+        } else {
+            // A trial endpoint may have vanishing terminal survival even
+            // when the market-implied survival is well within range.
+            let residual = |hazard| {
+                let (premium, protection, _) = grid.legs(lgd, &nodes, hazard);
+                protection / premium - par_rate
+            };
+            ql_math::brent_solve(residual, 0., 5., 0., 128).map_err(|_| bracket_error())?
         };
-
-        let lower = residual(0.0, &mut hazard_rates)?;
-        let upper = residual(5.0, &mut hazard_rates)?;
-        if !lower.is_finite() || !upper.is_finite() || lower > 0.0 || upper < 0.0 {
-            return Err(InstrumentError::Valuation(
-                "CDS hazard root is not bracketed on [0, 5]".into(),
-            ));
-        }
-        let mut left = 0.0;
-        let mut right = 5.0;
-        let mut root = 0.5 * (left + right);
-        for _ in 0..80 {
-            root = 0.5 * (left + right);
-            let value = residual(root, &mut hazard_rates)?;
-            if !value.is_finite() {
-                return Err(InstrumentError::Valuation(
-                    "CDS hazard residual is non-finite".into(),
-                ));
-            }
-            if value.abs() < 1e-13 || (right - left).abs() < 1e-13 {
-                break;
-            }
-            if value > 0.0 {
-                right = root;
-            } else {
-                left = root;
-            }
-        }
-        hazard_rates[index] = root;
-        let (risky_pv01, protection_leg_pv, survival_probability) = cds_valuation_on_grid(
-            curve,
-            spec.recovery_rate,
-            spec.coupon_frequency_per_year,
-            pillar.maturity_time,
-            &pillar_maturities,
-            &hazard_rates,
-        )?;
+        let (risky_pv01, protection_leg_pv, survival_probability) =
+            grid.priced_legs(lgd, &nodes, root)?;
         let upfront_charge_fraction =
             protection_leg_pv - pillar.standard_running_coupon_bps * 1e-4 * risky_pv01;
         nodes.push(BootstrappedCdsPillarNode {
@@ -247,15 +247,24 @@ pub fn bootstrap_cds_survival_curve_and_evaluate_basis(
     }
 
     let (target_risky_pv01, target_protection_leg_pv, bond_survival_probability) =
-        cds_valuation_on_grid(
-            curve,
-            spec.recovery_rate,
-            spec.coupon_frequency_per_year,
-            spec.target_bond_maturity,
-            &pillar_maturities,
-            &hazard_rates,
-        )?;
-    let interpolated_cds_par_spread_bps = 1e4 * target_protection_leg_pv / target_risky_pv01;
+        if let Some(node) = nodes
+            .iter()
+            .find(|node| node.maturity_time == spec.target_bond_maturity)
+        {
+            (
+                node.risky_pv01,
+                node.protection_leg_pv,
+                node.survival_probability,
+            )
+        } else {
+            CdsGrid::new(
+                curve,
+                spec.coupon_frequency_per_year,
+                spec.target_bond_maturity,
+            )?
+            .priced_legs(lgd, &nodes, 0.)?
+        };
+    let interpolated_cds_par_spread_bps = target_protection_leg_pv / target_risky_pv01 * 1e4;
     let raw_cds_bond_basis_bps = interpolated_cds_par_spread_bps - spec.bond_z_spread_bps;
     let funding_adjusted_net_basis_bps =
         interpolated_cds_par_spread_bps - (spec.bond_z_spread_bps - spec.repo_financing_spread_bps);
@@ -367,39 +376,19 @@ pub fn evaluate_single_name_cds_upfront_rpv01_and_credit_triangle(
             })
             .sum::<f64>()
     };
-    let implied_par_spread = |lambda: f64| {
-        let rpv01 = risky_pv01(lambda);
-        let protection = protection_leg(lambda);
-        if !rpv01.is_finite() || rpv01 <= 0.0 || !protection.is_finite() {
-            f64::NAN
-        } else {
-            protection / rpv01
-        }
-    };
-    let calibrate_hazard = |target_spread: f64| -> Result<f64, InstrumentError> {
-        let mut low = 0.0;
-        let mut high = 20.0;
-        let high_spread = implied_par_spread(high);
-        if !high_spread.is_finite() || high_spread < target_spread {
+    let calibrate_hazard = |spread| {
+        let hazard = flat_cds_hazard(
+            spread,
+            1. - spec.recovery_rate,
+            delta_t,
+            spec.risk_free_rate,
+        );
+        if !(0. ..=20.).contains(&hazard) {
             return Err(InstrumentError::InvalidRequest(
                 "par CDS spread is outside the hazard calibration bracket".into(),
             ));
         }
-        for _ in 0..96 {
-            let mid = 0.5 * (low + high);
-            let mid_spread = implied_par_spread(mid);
-            if !mid_spread.is_finite() {
-                return Err(InstrumentError::InvalidRequest(
-                    "CDS hazard calibration produced a non-finite spread".into(),
-                ));
-            }
-            if mid_spread < target_spread {
-                low = mid;
-            } else {
-                high = mid;
-            }
-        }
-        Ok(0.5 * (low + high))
+        Ok(hazard)
     };
 
     let s_par = spec.par_cds_spread_bps * 1e-4;
@@ -474,6 +463,41 @@ pub struct JamshidianCouponBondOptionReport {
     pub put_call_parity_residual: f64,
 }
 
+// P(0,t) = exp(log A - B r0). Use OU moments throughout, including
+// the small mean-reversion limit.
+fn vasicek_loadings(t: f64, kappa: f64, theta: f64, sigma: f64) -> (f64, f64) {
+    use ql_math::ou_moments::{integrated_decay_square, mean_reverting_weights};
+    let x = kappa * t;
+    let (initial, drift) = mean_reverting_weights(x);
+    let variance = (sigma * t).powi(2) * integrated_decay_square(x);
+    (t * (0.5 * variance - theta * drift), t * initial)
+}
+
+fn vasicek_zcb_and_b(t: f64, r0: f64, kappa: f64, theta: f64, sigma: f64) -> (f64, f64) {
+    let (log_a, b) = vasicek_loadings(t, kappa, theta, sigma);
+    ((log_a - b * r0).exp(), b)
+}
+
+// Mean and standard deviation of the expiry short rate under its forward measure.
+fn vasicek_at_expiry(t: f64, r0: f64, kappa: f64, theta: f64, sigma: f64) -> (f64, f64) {
+    use ql_math::ou_moments::decay_ratio;
+    let x = kappa * t;
+    let b = t * decay_ratio(x);
+    let mean = r0 - (theta - r0) * (-x).exp_m1() - 0.5 * (sigma * b).powi(2);
+    (mean, sigma * (t * decay_ratio(2. * x)).sqrt())
+}
+
+fn vasicek_option_pair(p: f64, k: f64, log_moneyness: f64, width: f64, amount: f64) -> (f64, f64) {
+    // At short tenors the discount factors alone can round to the same value.
+    let gap = if log_moneyness.abs() < 0.5 {
+        k * log_moneyness.exp_m1()
+    } else {
+        p - k
+    };
+    let option = |call| ql_vol::black76_price_with_difference(p, k, gap, width, 1., amount, call);
+    (option(true), option(false))
+}
+
 /// Evaluate a European option on a coupon-bearing bond with Jamshidian's exact
 /// one-factor Vasicek decomposition into zero-coupon bond options.
 pub fn evaluate_jamshidian_one_factor_coupon_bond_option(
@@ -519,230 +543,53 @@ pub fn evaluate_jamshidian_one_factor_coupon_bond_option(
     let t_exp = spec.option_expiry;
     let strike = spec.strike_clean_or_dirty_price;
 
-    let b_fn = |tau: f64| {
-        let a_tau = a * tau;
-        if a_tau.abs() < 1e-3 {
-            let a_tau_2 = a_tau * a_tau;
-            let a_tau_3 = a_tau_2 * a_tau;
-            let a_tau_4 = a_tau_3 * a_tau;
-            let a_tau_5 = a_tau_4 * a_tau;
-            tau * (1.0 - 0.5 * a_tau + a_tau_2 / 6.0 - a_tau_3 / 24.0 + a_tau_4 / 120.0
-                - a_tau_5 / 720.0)
-        } else {
-            -(-a_tau).exp_m1() / a
-        }
-    };
-    let a_fn = |tau: f64| {
-        let b = b_fn(tau);
-        let a_tau = a * tau;
-        let b_minus_tau = if a_tau.abs() < 1e-3 {
-            let a_tau_2 = a_tau * a_tau;
-            let a_tau_3 = a_tau_2 * a_tau;
-            let a_tau_4 = a_tau_3 * a_tau;
-            let a_tau_5 = a_tau_4 * a_tau;
-            tau * (-0.5 * a_tau + a_tau_2 / 6.0 - a_tau_3 / 24.0 + a_tau_4 / 120.0
-                - a_tau_5 / 720.0)
-        } else {
-            b - tau
-        };
-        let exponent = if a_tau.abs() < 1e-3 {
-            let q_over_x_squared = 2.0 / 3.0 - a_tau / 2.0 + 7.0 * a_tau * a_tau / 30.0
-                - a_tau * a_tau * a_tau / 12.0
-                + 31.0 * a_tau.powi(4) / 1260.0
-                - a_tau.powi(5) / 160.0;
-            theta * b_minus_tau + sigma * sigma * tau.powi(3) / 4.0 * q_over_x_squared
-        } else {
-            (theta - sigma * sigma / (2.0 * a * a)) * b_minus_tau
-                - sigma * sigma / (4.0 * a) * b * b
-        };
-        exponent.exp()
-    };
-    let p_fn = |t: f64, maturity: f64, rate: f64| {
-        let tau = maturity - t;
-        let b = b_fn(tau);
-        a_fn(tau) * (-b * rate).exp()
-    };
-
-    let expiry_zcb_price = p_fn(0.0, t_exp, spec.initial_short_rate);
-    let mut initial_zcb_prices = Vec::with_capacity(spec.cashflow_times.len());
-    for &time in &spec.cashflow_times {
-        initial_zcb_prices.push(p_fn(0.0, time, spec.initial_short_rate));
-    }
-    let forward_dirty_bond_price_pv: f64 = initial_zcb_prices
-        .iter()
-        .zip(spec.cashflow_amounts.iter())
-        .map(|(discount, amount)| discount * amount)
-        .sum();
-    if !expiry_zcb_price.is_finite()
-        || !initial_zcb_prices.iter().all(|value| value.is_finite())
-        || !forward_dirty_bond_price_pv.is_finite()
-    {
-        return Err(InstrumentError::Valuation(
-            "Jamshidian zero-coupon bond valuation is non-finite".into(),
-        ));
-    }
-
-    let bond_value_at_expiry_rate = |rate: f64| -> f64 {
-        spec.cashflow_times
-            .iter()
-            .zip(spec.cashflow_amounts.iter())
-            .map(|(&maturity, &amount)| amount * p_fn(t_exp, maturity, rate))
-            .sum::<f64>()
-            - strike
-    };
-
-    let first_tau = spec.cashflow_times[0] - t_exp;
-    let last_tau = spec.cashflow_times[spec.cashflow_times.len() - 1] - t_exp;
-    let s_0 = spec
-        .cashflow_times
-        .iter()
-        .zip(spec.cashflow_amounts.iter())
-        .map(|(&maturity, &amount)| amount * a_fn(maturity - t_exp))
-        .sum::<f64>();
-    let b_min = b_fn(first_tau);
-    let b_max = b_fn(last_tau);
-    if !s_0.is_finite()
-        || s_0 <= 0.0
-        || !b_min.is_finite()
-        || !b_max.is_finite()
-        || b_min <= 0.0
-        || b_max <= 0.0
-    {
-        return Err(InstrumentError::Valuation(
-            "Jamshidian analytical root bounds are non-finite".into(),
-        ));
-    }
-    let log_s0_over_strike = (s_0 / strike).ln();
-    let r_1 = log_s0_over_strike / b_max;
-    let r_2 = log_s0_over_strike / b_min;
-    if !r_1.is_finite() || !r_2.is_finite() {
-        return Err(InstrumentError::Valuation(
-            "Jamshidian analytical root bounds are non-finite".into(),
-        ));
-    }
-    let mut low = r_1.min(r_2) - 1e-4;
-    let mut high = r_1.max(r_2) + 1e-4;
-    let mut g_low = bond_value_at_expiry_rate(low);
-    let mut g_high = bond_value_at_expiry_rate(high);
-    if !g_low.is_finite() || !g_high.is_finite() {
-        return Err(InstrumentError::Valuation(
-            "Jamshidian root function is non-finite".into(),
-        ));
-    }
-    let mut bracketed = g_low > 0.0 && g_high < 0.0;
-    for _ in 0..100 {
-        if bracketed {
-            break;
-        }
-        if g_low <= 0.0 {
-            low = if low.abs() < 1.0 {
-                low - 1.0
-            } else {
-                low * 2.0
-            };
-            g_low = bond_value_at_expiry_rate(low);
-        }
-        if g_high >= 0.0 {
-            high = if high.abs() < 1.0 {
-                high + 1.0
-            } else {
-                high * 2.0
-            };
-            g_high = bond_value_at_expiry_rate(high);
-        }
-        if !g_low.is_finite() || !g_high.is_finite() {
+    let discount = |t| vasicek_zcb_and_b(t, spec.initial_short_rate, a, theta, sigma).0;
+    let expiry_zcb_price = discount(t_exp);
+    let mut terms = Vec::with_capacity(spec.cashflow_times.len());
+    let mut forward_dirty_bond_price_pv = 0.;
+    for (&t, &amount) in spec.cashflow_times.iter().zip(&spec.cashflow_amounts) {
+        let (log_a, b) = vasicek_loadings(t - t_exp, a, theta, sigma);
+        let p = discount(t);
+        let weight = ql_math::scaled_math::log_ratio(amount, strike) + log_a;
+        if !log_a.is_finite() || !(b > 0. && b.is_finite()) || !weight.is_finite() {
             return Err(InstrumentError::Valuation(
-                "Jamshidian root bracket is non-finite".into(),
+                "invalid Jamshidian cashflow loading".into(),
             ));
         }
-        bracketed = g_low > 0.0 && g_high < 0.0;
-    }
-    if !bracketed {
-        return Err(InstrumentError::Valuation(
-            "failed to bracket Jamshidian critical short rate".into(),
-        ));
+        terms.push((log_a, b, weight, p, amount));
+        forward_dirty_bond_price_pv += p * amount;
     }
 
-    let mut root = 0.5 * (low + high);
-    let mut root_residual = bond_value_at_expiry_rate(root);
-    if !root_residual.is_finite() {
-        return Err(InstrumentError::Valuation(
-            "Jamshidian root iteration is non-finite".into(),
-        ));
-    }
-    let tol = 1e-12 * spec.strike_clean_or_dirty_price.max(1.0);
-    let residual_tol = tol.min(1e-12);
-    let mut converged = false;
-    for _ in 0..100 {
-        if (root_residual.is_finite() && root_residual.abs() <= residual_tol)
-            || (high - low).abs() <= 1e-14 * (1.0 + root.abs())
-        {
-            converged = true;
-            break;
-        }
-        if root_residual > 0.0 {
-            low = root;
-        } else {
-            high = root;
-        }
-        root = 0.5 * (low + high);
-        root_residual = bond_value_at_expiry_rate(root);
-        if !root_residual.is_finite() {
-            return Err(InstrumentError::Valuation(
-                "Jamshidian root iteration is non-finite".into(),
-            ));
-        }
-    }
-    if !converged {
-        return Err(InstrumentError::Valuation(
-            "Jamshidian critical short-rate solve did not converge".into(),
-        ));
-    }
-
-    let mut decomposed_zcb_strikes = Vec::with_capacity(spec.cashflow_times.len());
-    let mut call_option_price = 0.0;
-    let mut put_option_price = 0.0;
-    let a_t_exp = a * t_exp;
-    let variance_factor = if a_t_exp.abs() < 1e-3 {
-        let a_t_exp_2 = a_t_exp * a_t_exp;
-        let a_t_exp_3 = a_t_exp_2 * a_t_exp;
-        let a_t_exp_4 = a_t_exp_3 * a_t_exp;
-        let a_t_exp_5 = a_t_exp_4 * a_t_exp;
-        (t_exp
-            * (1.0 - a_t_exp + (2.0 / 3.0) * a_t_exp_2 - a_t_exp_3 / 3.0
-                + (2.0 / 15.0) * a_t_exp_4
-                - (2.0 / 45.0) * a_t_exp_5))
-            .max(0.0)
-            .sqrt()
-    } else {
-        (-(-2.0 * a_t_exp).exp_m1() / (2.0 * a)).sqrt()
+    // Solve log(bond price / strike) = 0. Center the exponentials on the
+    // largest cashflow weight, so intermediate trials have no currency scale.
+    let residual = |r: f64| {
+        let logs = terms.iter().map(|&(_, b, w, _, _)| w - b * r);
+        let anchor = logs.clone().fold(f64::NEG_INFINITY, f64::max);
+        anchor + logs.map(|v| (v - anchor).exp()).sum::<f64>().ln()
     };
-    for (index, &maturity) in spec.cashflow_times.iter().enumerate() {
-        let zcb_strike = p_fn(t_exp, maturity, root);
-        let b = b_fn(maturity - t_exp);
-        let sigma_p = sigma * variance_factor * b;
-        if !zcb_strike.is_finite() || !sigma_p.is_finite() {
-            return Err(InstrumentError::Valuation(
-                "Jamshidian decomposed option parameters are non-finite".into(),
-            ));
-        }
-        decomposed_zcb_strikes.push(zcb_strike);
-        let forward_difference = initial_zcb_prices[index] - zcb_strike * expiry_zcb_price;
-        let (c_i, p_i) = if sigma_p <= 1e-14 {
-            (forward_difference.max(0.0), (-forward_difference).max(0.0))
-        } else {
-            let log_ratio =
-                brc_log_price_ratio(initial_zcb_prices[index], expiry_zcb_price * zcb_strike);
-            let h = log_ratio / sigma_p + 0.5 * sigma_p;
-            let c_i = initial_zcb_prices[index] * ql_math::norm_cdf(h)
-                - zcb_strike * expiry_zcb_price * ql_math::norm_cdf(h - sigma_p);
-            let p_i = zcb_strike * expiry_zcb_price * ql_math::norm_cdf(-h + sigma_p)
-                - initial_zcb_prices[index] * ql_math::norm_cdf(-h);
-            (c_i, p_i)
-        };
-        let amount = spec.cashflow_amounts[index];
-        call_option_price += amount * c_i;
-        put_option_price += amount * p_i;
+    let f0 = residual(0.);
+    let root = ql_math::solve_monotone_spread_brent(
+        f0,
+        f0.signum(),
+        128,
+        InstrumentError::Valuation("Jamshidian critical short-rate solve failed".into()),
+        |r| {
+            let v = residual(r);
+            Ok(v.is_finite().then_some(v))
+        },
+    )?;
+
+    let (mean, sd) = vasicek_at_expiry(t_exp, spec.initial_short_rate, a, theta, sigma);
+    let mut decomposed_zcb_strikes = Vec::with_capacity(terms.len());
+    let (mut call_option_price, mut put_option_price) = (0., 0.);
+    for (log_a, b, _, p, amount) in terms {
+        let k = (log_a - b * root).exp();
+        let width = b * sd;
+        let moneyness = b * (root - mean) + 0.5 * width * width;
+        let (call, put) = vasicek_option_pair(p, expiry_zcb_price * k, moneyness, width, amount);
+        decomposed_zcb_strikes.push(k);
+        call_option_price += call;
+        put_option_price += put;
     }
     let parity_residual = (call_option_price - put_option_price)
         - (forward_dirty_bond_price_pv - strike * expiry_zcb_price);
@@ -770,12 +617,27 @@ pub fn evaluate_jamshidian_coupon_bond_option_decomposition(
     evaluate_jamshidian_one_factor_coupon_bond_option(spec)
 }
 
+// Recovery is a fraction of face settled at maturity. A default can
+// carry a spread even when survival rounds to one and a
+// surviving principal can carry value even when default rounds to one.
+fn credit_payoff_and_spread(default: f64, survival: f64, recovery: f64, t: f64) -> (f64, f64) {
+    let loss = (1. - recovery) * default;
+    let (payoff, log_payoff) = if loss < 0.5 {
+        (1. - loss, (-loss).ln_1p())
+    } else {
+        let payoff = survival + recovery * default;
+        (payoff, payoff.ln())
+    };
+    (payoff, -log_payoff / t * 10_000.)
+}
+
 /// Inputs for a Duffie--Lando imperfect-accounting-information structural
 /// credit model.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DuffieLandoImperfectInformationCreditSpec {
     pub initial_asset_value: f64,
     pub default_barrier_value: f64,
+    /// Log distance reported with zero-mean additive Gaussian noise.
     pub noisy_reported_log_distance_y: f64,
     pub asset_volatility: f64,
     pub accounting_noise_std_a: f64,
@@ -801,8 +663,111 @@ pub struct DuffieLandoImperfectInformationCreditReport {
     pub implied_credit_spread_bps: f64,
 }
 
-/// Evaluate the endogenous default intensity induced by noisy periodic
-/// accounting reports in the Duffie--Lando structural model.
+/// Duffie–Lando (15–20, 26). A Gaussian distance with standard deviation
+/// beta, weighted on x>0 by bridge survival 1-exp(-k x). Returns the boundary
+/// density factor, mean distance, survival and default. Future drift and
+/// width are totals over the remaining horizon.
+#[doc(hidden)]
+pub fn duffie_lando_posterior<T: ql_ad::Real>(
+    mean: T,
+    beta: T,
+    k: T,
+    drift: T,
+    width: T,
+) -> (T, T, T, T) {
+    // Multiplication by exp(-k u) shifts a Gaussian to z-k. Integrate
+    // the two terms in the reflection principle as bivariate normals.
+    let z = mean / beta;
+    let h = k * beta;
+    let central = (-1.0..8.).contains(&z.val()) && (0.25..12.).contains(&h.val());
+    if central
+        && (0.5..6.).contains(&(width.val() / beta.val()))
+        && drift.val().abs() < 1.5 * width.val()
+    {
+        let scale = ql_math::scaled_math::hypot(beta, width);
+        let rho = -beta / scale;
+        let reflected = drift * 2. / width * (beta / width);
+        let shift = |v: T| v * (v * 0.5 - z);
+        let term = |v: T, d: T| {
+            ql_math::scaled_bivariate_normal_cdf(
+                shift(v),
+                z - v,
+                (d - beta * (z - v)) / scale,
+                rho,
+                width.val() / scale.val(),
+            )
+        };
+        let image = shift(h).exp() * (z - h).norm_cdf();
+        let mass = z.norm_cdf() - image;
+        let default = (term(T::zero(), -drift) - term(h, -drift) + term(reflected, drift)
+            - term(h + reflected, drift))
+            / mass;
+        return (
+            z.norm_pdf() / mass,
+            beta * (z + h * image / mass),
+            T::one() - default,
+            default,
+        );
+    }
+
+    // Subtractions of adjacent CDFs can lose either tail. Integrate
+    // the positive density scaled at its mode on the surviving half-line.
+    let center = if z.val() > 0. { z } else { T::zero() };
+    let mut lo = if center.val() < 39. {
+        -center
+    } else {
+        T::from_f64(-39.)
+    };
+    let mut x_lo = if center.val() < 39. {
+        T::zero()
+    } else {
+        mean + beta * lo
+    };
+    let mut step = 2.0_f64.min(1. / h.val().max(-z.val()));
+    if width.val() > 0. && center.val() < 39. {
+        step = step.min(width.val() / beta.val());
+    }
+    step = step.max(f64::MIN_POSITIVE);
+    let rule = ql_math::quadrature::gauss_legendre(32);
+    let mut mass = T::zero();
+    let mut moment = T::zero();
+    let mut survival = T::zero();
+    let mut default = T::zero();
+    while lo.val() < 39. {
+        let span = if lo.val() + step < 39. {
+            T::from_f64(step)
+        } else {
+            T::from_f64(39.) - lo
+        };
+        for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+            let delta = span * (0.5 * (1. + node));
+            let u = lo + delta;
+            let x = x_lo + delta * beta;
+            let w = span * (weight * 0.5) * ((z - center - u * 0.5) * u).exp() * -(-k * x).exp_m1();
+            mass += w;
+            moment += w * x;
+            if width.val() > 0. {
+                let (p, s, ..) =
+                    crate::single_barrier_probabilities(x, drift, width, T::zero(), false);
+                default += w * p;
+                survival += w * s;
+            }
+        }
+        lo += span;
+        x_lo += span * beta;
+        step = (step * 2.).min(2.);
+    }
+    if width.val() == 0. {
+        survival = T::one();
+    }
+    let boundary = (-center * 0.5 * center).exp() / mass;
+    let total = survival + default;
+    (boundary, moment / mass, survival / total, default / total)
+}
+
+/// Duffie--Lando intensity and survival from a single noisy observation.
+/// The bond integrates future default over the conditional distribution
+/// of the current firm value. Recovery is paid at maturity.
 pub fn evaluate_duffie_lando_imperfect_information_credit(
     spec: &DuffieLandoImperfectInformationCreditSpec,
 ) -> Result<DuffieLandoImperfectInformationCreditReport, InstrumentError> {
@@ -846,77 +811,29 @@ pub fn evaluate_duffie_lando_imperfect_information_credit(
     let y = spec.noisy_reported_log_distance_y;
     let beta_squared = beta * beta;
     let posterior_mean_plus = beta_squared * (y / a_squared + (x0 + mu_x * t0) / sigma_0_squared);
-    let posterior_mean_minus = beta_squared * (y / a_squared + (-x0 + mu_x * t0) / sigma_0_squared);
-    let delta_e = -2.0 * x0 * y / a_squared
-        - 2.0 * x0 * x0 / sigma_0_squared * a_squared / (a_squared + sigma_0_squared);
-    let z_plus = posterior_mean_plus / beta;
-    let z_minus = posterior_mean_minus / beta;
-    // Preserve the established moderate-input arithmetic. Its reflection
-    // exponent differs from the Gaussian density-ratio identity, so replacing
-    // it globally would change existing valid-input valuations.
-    let direct_moments = if delta_e <= f64::MAX.ln() {
-        let w_plus = ql_math::norm_cdf(posterior_mean_plus / beta);
-        let exp_delta_e = delta_e.exp();
-        let w_minus = exp_delta_e * ql_math::norm_cdf(z_minus);
-        let denominator = (w_plus - w_minus).max(1e-300);
-        let hazard_numerator = sigma_v * sigma_v * x0
-            / ((2.0 * std::f64::consts::PI).sqrt() * sigma_0_squared * beta)
-            * (-0.5 * z_plus * z_plus).exp();
-        let hazard_raw = hazard_numerator / denominator;
-        let m_plus = posterior_mean_plus * w_plus + beta * ql_math::norm_pdf(z_plus);
-        let m_minus = exp_delta_e
-            * (posterior_mean_minus * ql_math::norm_cdf(z_minus)
-                + beta * ql_math::norm_pdf(z_minus));
-        let conditional_numerator = (m_plus - m_minus).max(0.0);
-        if w_plus > w_minus
-            && m_plus > m_minus
-            && hazard_raw.is_finite()
-            && m_plus.is_finite()
-            && m_minus.is_finite()
-        {
-            Some((
-                hazard_raw.clamp(f64::MIN_POSITIVE, 1.0e300),
-                (conditional_numerator / denominator).min(1.0e300),
-            ))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let (duffie_lando_hazard, conditional_expected_distance_to_default) = direct_moments
-        .unwrap_or_else(|| {
-            // In unstable tails use the normalized Gaussian posterior: the
-            // reflected density cancels without an exponential weight.
-            let mills_ratio = |z: f64| {
-                if z >= -6.0 {
-                    ql_math::norm_cdf(z) / ql_math::norm_pdf(z).max(f64::MIN_POSITIVE)
-                } else {
-                    let t = -z;
-                    1.0 / (t + 1.0 / (t + 2.0 / (t + 3.0 / (t + 4.0 / (t + 5.0 / t)))))
-                }
-            };
-            let m_ratio_plus = mills_ratio(z_plus);
-            let m_ratio_minus = mills_ratio(z_minus);
-            let mills_diff = (m_ratio_plus - m_ratio_minus).max(1e-300);
-            let hazard = (sigma_v * sigma_v * x0 / (sigma_0_squared * beta * mills_diff))
-                .clamp(f64::MIN_POSITIVE, 1.0e300);
-            let distance = ((posterior_mean_plus * m_ratio_plus
-                - posterior_mean_minus * m_ratio_minus)
-                / mills_diff)
-                .clamp(0.0, 1.0e300);
-            (hazard, distance)
-        });
+    let k = 2. * x0 / sigma_0_squared;
     let maturity = spec.bond_maturity_years;
-    let survival_probability_to_maturity = (-duffie_lando_hazard * maturity).exp();
-    let recovery_adjusted_survival_factor = (survival_probability_to_maturity
-        + (1.0 - survival_probability_to_maturity) * spec.recovery_rate)
-        .max(1e-300);
-    let risky_zero_coupon_bond_price =
-        (-spec.risk_free_rate * maturity).exp() * recovery_adjusted_survival_factor;
-    let lgd_default_prob =
-        (1.0 - spec.recovery_rate) * (-(-duffie_lando_hazard * maturity).exp_m1());
-    let implied_credit_spread_bps = -10_000.0 / maturity * (-lgd_default_prob).ln_1p();
+    let (
+        boundary,
+        conditional_expected_distance_to_default,
+        survival_probability_to_maturity,
+        default,
+    ) = duffie_lando_posterior(
+        posterior_mean_plus,
+        beta,
+        k,
+        mu_x * maturity,
+        sigma_v * maturity.sqrt(),
+    );
+    // Equation 28 takes half the local variance times the boundary slope.
+    let duffie_lando_hazard = (x0 / (t0 * beta) * boundary).max(f64::MIN_POSITIVE);
+    let (payoff, implied_credit_spread_bps) = credit_payoff_and_spread(
+        default,
+        survival_probability_to_maturity,
+        spec.recovery_rate,
+        maturity,
+    );
+    let risky_zero_coupon_bond_price = (-spec.risk_free_rate * maturity).exp() * payoff;
     crate::checked_instrument_report!(
         DuffieLandoImperfectInformationCreditReport {
             prior_log_distance_to_default_x0: x0 => pos,
@@ -1035,22 +952,17 @@ pub fn evaluate_single_name_cds_payer_receiver_option_with_front_end_protection(
         ));
     }
 
-    let v = spec.spread_volatility * t_e.sqrt();
-    let d1 = (brc_log_price_ratio(s_f, k_s) + 0.5 * v.powi(2)) / v;
-    let d2 = d1 - v;
-    let knockout_payer_cds_option_pv = spec.notional
-        * forward_risky_pv01_per_unit_notional
-        * (s_f * ql_math::norm_cdf(d1) - k_s * ql_math::norm_cdf(d2)).max(0.0);
-    let knockout_receiver_cds_option_pv = spec.notional
-        * forward_risky_pv01_per_unit_notional
-        * (k_s * ql_math::norm_cdf(-d2) - s_f * ql_math::norm_cdf(-d1)).max(0.0);
+    let annuity = spec.notional * forward_risky_pv01_per_unit_notional;
+    let knockout =
+        |payer| ql_vol::black76_price(s_f, k_s, spec.spread_volatility, t_e, annuity, payer);
+    let knockout_payer_cds_option_pv = knockout(true);
+    let knockout_receiver_cds_option_pv = knockout(false);
     let front_end_protection_pv = spec.notional
         * (1.0 - spec.recovery_rate)
         * (-spec.risk_free_rate * t_e).exp()
         * -(-spec.spot_hazard_rate_to_expiry * t_e).exp_m1();
     let payer_cds_option_with_fep_pv = knockout_payer_cds_option_pv + front_end_protection_pv;
-    let knockout_cds_option_put_call_parity_rhs =
-        spec.notional * forward_risky_pv01_per_unit_notional * (s_f - k_s);
+    let knockout_cds_option_put_call_parity_rhs = annuity * (s_f - k_s);
     let knockout_cds_option_put_call_parity_residual = ((knockout_payer_cds_option_pv
         - knockout_receiver_cds_option_pv)
         - knockout_cds_option_put_call_parity_rhs)
@@ -1106,11 +1018,6 @@ pub fn evaluate_jarrow_lando_turnbull_markov_credit_spread_term_structure(
         .all(|row| (row.iter().sum::<f64>() - 1.0).abs() <= 1e-6);
     let default_row_absorbing =
         (spec.one_year_empirical_transition_matrix[3][3] - 1.0).abs() <= 1e-9;
-    let non_default_hazard_rows_valid = (0..3).all(|row_index| {
-        let off_diagonal_sum =
-            1.0 - spec.one_year_empirical_transition_matrix[row_index][row_index];
-        off_diagonal_sum * spec.risk_neutral_hazard_multiplier < 1.0
-    });
     let valid = spec.initial_rating_state_index < 3
         && (1..=30).contains(&spec.horizon_years)
         && spec.risk_free_rate.is_finite()
@@ -1121,74 +1028,58 @@ pub fn evaluate_jarrow_lando_turnbull_markov_credit_spread_term_structure(
         && (0.5..=5.0).contains(&spec.risk_neutral_hazard_multiplier)
         && matrix_entries_valid
         && matrix_rows_valid
-        && default_row_absorbing
-        && non_default_hazard_rows_valid;
+        && default_row_absorbing;
     if !valid {
         return Err(InstrumentError::InvalidRequest(
             "Jarrow--Lando--Turnbull rating transition input is invalid".into(),
         ));
     }
 
-    let mut q_mat = [[0.0_f64; 4]; 4];
-    let mut row = 0;
-    while row < 3 {
-        let mut off_diagonal_sum = 0.0;
-        let mut column = 0;
-        while column < 4 {
-            if column != row {
-                q_mat[row][column] = spec.one_year_empirical_transition_matrix[row][column]
-                    * spec.risk_neutral_hazard_multiplier;
-                off_diagonal_sum += q_mat[row][column];
+    let mut transition = spec.one_year_empirical_transition_matrix;
+    for (state, row) in transition[..3].iter_mut().enumerate() {
+        let mut leaving = 0.;
+        for (j, probability) in row.iter_mut().enumerate() {
+            if state != j {
+                *probability *= spec.risk_neutral_hazard_multiplier;
+                leaving += *probability;
             }
-            column += 1;
         }
-        q_mat[row][row] = 1.0 - off_diagonal_sum;
-        row += 1;
+        // Rows are only normalized to within a quote tolerance. Validate
+        // the mass actually used to form the diagonal.
+        if leaving >= 1. {
+            return Err(InstrumentError::InvalidRequest(
+                "Jarrow--Lando--Turnbull rating transition input is invalid".into(),
+            ));
+        }
+        row[state] = 1. - leaving;
     }
-    q_mat[3] = [0.0, 0.0, 0.0, 1.0];
-
-    let mut q_t = [[0.0_f64; 4]; 4];
-    let mut diagonal = 0;
-    while diagonal < 4 {
-        q_t[diagonal][diagonal] = 1.0;
-        diagonal += 1;
-    }
-    let mut step = 0;
-    while step < spec.horizon_years {
-        let mut next = [[0.0_f64; 4]; 4];
-        let mut i = 0;
-        while i < 4 {
-            let mut j = 0;
-            while j < 4 {
-                let mut k = 0;
-                while k < 4 {
-                    next[i][j] += q_t[i][k] * q_mat[k][j];
-                    k += 1;
-                }
-                j += 1;
+    transition[3] = [0., 0., 0., 1.];
+    let mut horizon_state_distribution = transition[spec.initial_rating_state_index];
+    for _ in 1..spec.horizon_years {
+        let mut next = [0.; 4];
+        for (p, row) in horizon_state_distribution.into_iter().zip(transition) {
+            for (dst, q) in next.iter_mut().zip(row) {
+                *dst += p * q;
             }
-            i += 1;
         }
-        q_t = next;
-        step += 1;
+        horizon_state_distribution = next;
     }
 
-    let horizon_state_distribution = q_t[spec.initial_rating_state_index];
-    let cumulative_default_probability = horizon_state_distribution[3].clamp(0.0, 1.0);
-    let survival_probability_to_horizon = (1.0 - cumulative_default_probability).clamp(0.0, 1.0);
+    let cumulative_default_probability = horizon_state_distribution[3].min(1.);
+    let survival_probability_to_horizon =
+        horizon_state_distribution[..3].iter().sum::<f64>().min(1.);
     let cumulative_downgrade_or_default_probability = ((spec.initial_rating_state_index + 1)..4)
         .map(|column| horizon_state_distribution[column])
         .sum::<f64>()
         .clamp(0.0, 1.0);
     let t_f64 = spec.horizon_years as f64;
-    let expected_payoff_factor = (survival_probability_to_horizon
-        + spec.recovery_rate * cumulative_default_probability)
-        .max(1e-12);
-    let risky_zero_coupon_bond_price_per_unit =
-        (-spec.risk_free_rate * t_f64).exp() * expected_payoff_factor;
-    let jlt_zero_coupon_credit_spread_bps =
-        (-(-cumulative_default_probability * (1.0 - spec.recovery_rate)).ln_1p() / t_f64)
-            * 10_000.0;
+    let (payoff, jlt_zero_coupon_credit_spread_bps) = credit_payoff_and_spread(
+        cumulative_default_probability,
+        survival_probability_to_horizon,
+        spec.recovery_rate,
+        t_f64,
+    );
+    let risky_zero_coupon_bond_price_per_unit = (-spec.risk_free_rate * t_f64).exp() * payoff;
 
     crate::checked_instrument_report!(
         JarrowLandoTurnbullRatingTransitionReport {
@@ -1199,7 +1090,7 @@ pub fn evaluate_jarrow_lando_turnbull_markov_credit_spread_term_structure(
             risky_zero_coupon_bond_price_per_unit => pos,
             jlt_zero_coupon_credit_spread_bps,
         },
-        reject_if: |r| !crate::all_finite(&[r.horizon_state_distribution[0], r.horizon_state_distribution[1], r.horizon_state_distribution[2], r.horizon_state_distribution[3]]),
+        reject_if: |r| !crate::all_finite(&r.horizon_state_distribution),
         err: InstrumentError::Valuation(
             "Jarrow--Lando--Turnbull rating transition result is non-finite".into(),
         ),
@@ -1460,27 +1351,15 @@ pub struct CoxIngersollRossBondAndOptionReport {
     pub cir_zcb_put_price: f64,
 }
 
-fn ncx2_sankaran_cdf(x: f64, df: f64, nonc: f64) -> f64 {
-    if nonc <= 1000.0 {
-        noncentral_chi_square_cdf(x, df, nonc)
-    } else {
-        ql_math::noncentral_chi_square_sankaran_cdf(x, df, nonc)
-    }
-}
-
-fn cir_riccati_ln_a_and_b(kappa: f64, theta: f64, sigma2: f64, tau: f64) -> (f64, f64) {
-    let gamma = (kappa * kappa + 2.0 * sigma2).sqrt();
-    let exp_g_minus_one = (gamma * tau).exp_m1();
-    let denom = (gamma + kappa) * exp_g_minus_one + 2.0 * gamma;
-    let b_tau = 2.0 * exp_g_minus_one / denom;
-    let ln_a_tau =
-        (2.0 * kappa * theta / sigma2) * ((2.0 * gamma / denom).ln() + 0.5 * (kappa + gamma) * tau);
-    (ln_a_tau, b_tau)
-}
-
-fn cir_riccati_a_and_b(kappa: f64, theta: f64, sigma2: f64, tau: f64) -> (f64, f64) {
-    let (ln_a, b) = cir_riccati_ln_a_and_b(kappa, theta, sigma2, tau);
-    (ln_a.exp(), b)
+fn cir_log_a_and_b(
+    kappa: f64,
+    theta: f64,
+    sigma: f64,
+    tau: f64,
+) -> Result<(f64, f64), InstrumentError> {
+    let curve = ql_math::cir_riccati(kappa, sigma, tau)
+        .map_err(|error| InstrumentError::Valuation(error.to_string()))?;
+    Ok((-kappa * theta * curve.integral, curve.b))
 }
 
 pub fn evaluate_cox_ingersoll_ross_affine_bond_and_option(
@@ -1507,47 +1386,30 @@ pub fn evaluate_cox_ingersoll_ross_affine_bond_and_option(
         ));
     }
 
-    let kappa = spec.mean_reversion_speed_kappa;
-    let theta = spec.long_run_mean_rate_theta;
-    let sigma = spec.sqrt_volatility_sigma;
-    let sigma2 = sigma * sigma;
-    let gamma = (kappa * kappa + 2.0 * sigma2).sqrt();
-    let (ln_a_t0, b_t0) = cir_riccati_ln_a_and_b(kappa, theta, sigma2, spec.option_expiry_years_t0);
-    let (ln_a_t1, b_t1) = cir_riccati_ln_a_and_b(kappa, theta, sigma2, spec.bond_maturity_years_t1);
-    let tau_rem = spec.bond_maturity_years_t1 - spec.option_expiry_years_t0;
-    let (ln_a_rem, b_rem) = cir_riccati_ln_a_and_b(kappa, theta, sigma2, tau_rem);
-    if spec.strike_price_k.ln() >= ln_a_rem {
+    let report = cir_option(&CirSquareRootBondAndOptionSpec {
+        is_call: true,
+        mean_reversion_speed_kappa: spec.mean_reversion_speed_kappa,
+        long_run_mean_theta: spec.long_run_mean_rate_theta,
+        short_rate_volatility_sigma: spec.sqrt_volatility_sigma,
+        initial_short_rate_r0: spec.initial_short_rate_r0,
+        option_expiry_t1: spec.option_expiry_years_t0,
+        bond_maturity_t2: spec.bond_maturity_years_t1,
+        strike_price: spec.strike_price_k,
+    })?;
+    if report.critical_short_rate_r_star <= 0. {
         return Err(InstrumentError::InvalidRequest(
             "CIR strike price exceeds maximum attainable bond price A(T1-T0)".into(),
         ));
     }
-
-    let zcb_price_to_option_expiry_p0_t0 = (ln_a_t0 - b_t0 * spec.initial_short_rate_r0).exp();
-    let zcb_price_to_bond_maturity_p0_t1 = (ln_a_t1 - b_t1 * spec.initial_short_rate_r0).exp();
-    let spot_yield_to_maturity_t1 =
-        -zcb_price_to_bond_maturity_p0_t1.ln() / spec.bond_maturity_years_t1;
-    let forward_bond_price_at_t0 =
-        zcb_price_to_bond_maturity_p0_t1 / zcb_price_to_option_expiry_p0_t0;
-    let critical_short_rate_r_star = (ln_a_rem - spec.strike_price_k.ln()) / b_rem;
-    let feller_ratio_2kappa_theta_over_sigma2 = 2.0 * kappa * theta / sigma2;
-    let is_feller_strictly_positive_satisfied = feller_ratio_2kappa_theta_over_sigma2 >= 1.0;
-
-    let exp_gt0 = (gamma * spec.option_expiry_years_t0).exp();
-    let rho = 2.0 * gamma / (sigma2 * (gamma * spec.option_expiry_years_t0).exp_m1());
-    let psi = (kappa + gamma) / sigma2;
-    let df_nu = 4.0 * kappa * theta / sigma2;
-    let x1 = 2.0 * critical_short_rate_r_star * (rho + psi + b_rem);
-    let nonc1 = 2.0 * rho * rho * spec.initial_short_rate_r0 * exp_gt0 / (rho + psi + b_rem);
-    let x2 = 2.0 * critical_short_rate_r_star * (rho + psi);
-    let nonc2 = 2.0 * rho * rho * spec.initial_short_rate_r0 * exp_gt0 / (rho + psi);
-    let chi1 = ncx2_sankaran_cdf(x1, df_nu, nonc1);
-    let chi2 = ncx2_sankaran_cdf(x2, df_nu, nonc2);
-    let forward_intrinsic =
-        zcb_price_to_bond_maturity_p0_t1 - spec.strike_price_k * zcb_price_to_option_expiry_p0_t0;
-    let cir_zcb_call_price = (zcb_price_to_bond_maturity_p0_t1 * chi1
-        - spec.strike_price_k * zcb_price_to_option_expiry_p0_t0 * chi2)
-        .max(forward_intrinsic.max(0.0));
-    let cir_zcb_put_price = (cir_zcb_call_price - forward_intrinsic).max(0.0);
+    let feller_ratio_2kappa_theta_over_sigma2 = report.feller_ratio;
+    let is_feller_strictly_positive_satisfied = report.is_feller_condition_satisfied;
+    let zcb_price_to_option_expiry_p0_t0 = report.zcb_price_t1;
+    let zcb_price_to_bond_maturity_p0_t1 = report.zcb_price_t2;
+    let spot_yield_to_maturity_t1 = -report.zcb_price_t2.ln() / spec.bond_maturity_years_t1;
+    let forward_bond_price_at_t0 = report.forward_bond_price;
+    let critical_short_rate_r_star = report.critical_short_rate_r_star;
+    let cir_zcb_call_price = report.bond_option_price;
+    let cir_zcb_put_price = report.opposite_parity_option_price;
     crate::checked_instrument_report!(
         CoxIngersollRossBondAndOptionReport {
             feller_ratio_2kappa_theta_over_sigma2 => pos,
@@ -1633,21 +1495,22 @@ pub fn evaluate_longstaff_schwartz_two_factor_stochastic_vol_yield_curve(
         ));
     }
 
-    let (a1, factor1_loading_b1) = cir_riccati_a_and_b(
+    let (log_a1, factor1_loading_b1) = cir_log_a_and_b(
         spec.factor1_kappa,
         spec.factor1_theta,
-        s1_sq,
+        spec.factor1_sigma,
         spec.maturity_years,
-    );
-    let (a2, factor2_loading_b2) = cir_riccati_a_and_b(
+    )?;
+    let (log_a2, factor2_loading_b2) = cir_log_a_and_b(
         spec.factor2_kappa,
         spec.factor2_theta,
-        s2_sq,
+        spec.factor2_sigma,
         spec.maturity_years,
-    );
-    let zero_coupon_bond_price = a1
-        * a2
-        * (-factor1_loading_b1 * implied_state_x0 - factor2_loading_b2 * implied_state_y0).exp();
+    )?;
+    let zero_coupon_bond_price = (log_a1 + log_a2
+        - factor1_loading_b1 * implied_state_x0
+        - factor2_loading_b2 * implied_state_y0)
+        .exp();
     if !zero_coupon_bond_price.is_finite() || zero_coupon_bond_price < f64::MIN_POSITIVE {
         return Err(InstrumentError::Valuation(
             "Longstaff-Schwartz two-factor curve result is non-finite".into(),
@@ -1835,32 +1698,22 @@ pub fn evaluate_vasicek_gaussian_affine_bond_and_option(
         ));
     }
 
-    let b_fn = |tau: f64| {
-        -(-spec.mean_reversion_speed_kappa * tau).exp_m1() / spec.mean_reversion_speed_kappa
-    };
-    let y_inf = spec.long_run_mean_rate_theta
-        - spec.short_rate_volatility_sigma.powi(2)
-            / (2.0 * spec.mean_reversion_speed_kappa.powi(2));
-    let a_fn = |tau: f64| {
-        (y_inf * (b_fn(tau) - tau)
-            - (spec.short_rate_volatility_sigma.powi(2) / (4.0 * spec.mean_reversion_speed_kappa))
-                * b_fn(tau).powi(2))
-        .exp()
-    };
-    let p_fn = |tau: f64| a_fn(tau) * (-b_fn(tau) * spec.initial_short_rate).exp();
-
-    let affine_b_bond_maturity = b_fn(spec.bond_maturity_years);
-    let affine_a_bond_maturity = a_fn(spec.bond_maturity_years);
-    let zcb_price_to_option_expiry = p_fn(spec.option_expiry_years);
-    let zcb_price_to_bond_maturity = p_fn(spec.bond_maturity_years);
-    let continuously_compounded_spot_yield =
-        -zcb_price_to_bond_maturity.ln() / spec.bond_maturity_years;
-    let asymptotic_infinite_maturity_yield = y_inf;
-    let forward_bond_price_volatility_sigma_p = spec.short_rate_volatility_sigma
-        * (-(-2.0 * spec.mean_reversion_speed_kappa * spec.option_expiry_years).exp_m1()
-            / (2.0 * spec.mean_reversion_speed_kappa))
-            .sqrt()
-        * b_fn(spec.bond_maturity_years - spec.option_expiry_years);
+    let kappa = spec.mean_reversion_speed_kappa;
+    let theta = spec.long_run_mean_rate_theta;
+    let sigma = spec.short_rate_volatility_sigma;
+    let r0 = spec.initial_short_rate;
+    let expiry = spec.option_expiry_years;
+    let maturity = spec.bond_maturity_years;
+    let (log_a, affine_b_bond_maturity) = vasicek_loadings(maturity, kappa, theta, sigma);
+    let affine_a_bond_maturity = log_a.exp();
+    let zcb_price_to_option_expiry = vasicek_zcb_and_b(expiry, r0, kappa, theta, sigma).0;
+    let log_p = log_a - affine_b_bond_maturity * r0;
+    let zcb_price_to_bond_maturity = log_p.exp();
+    let continuously_compounded_spot_yield = -log_p / maturity;
+    let asymptotic_infinite_maturity_yield = theta - 0.5 * (sigma / kappa).powi(2);
+    let (mean, sd) = vasicek_at_expiry(expiry, r0, kappa, theta, sigma);
+    let (fwd_log_a, b) = vasicek_loadings(maturity - expiry, kappa, theta, sigma);
+    let forward_bond_price_volatility_sigma_p = b * sd;
     // Preserve rejection when no representable time separates expiry and maturity.
     if spec.bond_maturity_years <= spec.option_expiry_years.next_up()
         || !forward_bond_price_volatility_sigma_p.is_finite()
@@ -1870,21 +1723,15 @@ pub fn evaluate_vasicek_gaussian_affine_bond_and_option(
             "Vasicek Gaussian affine bond and option result is non-finite".into(),
         ));
     }
-    let h = brc_log_price_ratio(
+    let moneyness = fwd_log_a - b * mean + 0.5 * forward_bond_price_volatility_sigma_p.powi(2)
+        - spec.strike_bond_price.ln();
+    let (jamshidian_zcb_call_option_price, jamshidian_zcb_put_option_price) = vasicek_option_pair(
         zcb_price_to_bond_maturity,
         zcb_price_to_option_expiry * spec.strike_bond_price,
-    ) / forward_bond_price_volatility_sigma_p
-        + 0.5 * forward_bond_price_volatility_sigma_p;
-    let jamshidian_zcb_call_option_price = (zcb_price_to_bond_maturity * ql_math::norm_cdf(h)
-        - spec.strike_bond_price
-            * zcb_price_to_option_expiry
-            * ql_math::norm_cdf(h - forward_bond_price_volatility_sigma_p))
-    .max(0.0);
-    let jamshidian_zcb_put_option_price = (spec.strike_bond_price
-        * zcb_price_to_option_expiry
-        * ql_math::norm_cdf(-h + forward_bond_price_volatility_sigma_p)
-        - zcb_price_to_bond_maturity * ql_math::norm_cdf(-h))
-    .max(0.0);
+        moneyness,
+        forward_bond_price_volatility_sigma_p,
+        1.,
+    );
     crate::checked_instrument_report!(
         VasicekGaussianBondAndOptionReport {
             affine_b_bond_maturity,
@@ -1903,6 +1750,31 @@ pub fn evaluate_vasicek_gaussian_affine_bond_and_option(
     )
 }
 
+// A default is either a maturity shortfall or a prior barrier breach
+// with sufficient assets at maturity. These events are disjoint.
+fn black_cox_masses(
+    initial_distance: f64,
+    log_face_to_barrier: f64,
+    relative_drift: f64,
+    width: f64,
+    terminal_default: f64,
+) -> (f64, f64, f64) {
+    let (_, _, early_only, survival) = crate::single_barrier_probabilities(
+        initial_distance,
+        relative_drift,
+        width,
+        log_face_to_barrier,
+        true,
+    );
+    (
+        (terminal_default + early_only).min(1.),
+        survival,
+        early_only,
+    )
+}
+
+/// Default occurs on a covenant breach or terminal insolvency. Recovery
+/// is a fraction of the terminal covenant barrier paid at maturity.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BlackCoxFirstPassageStructuralCreditSpec {
     pub firm_asset_value: f64,
@@ -1965,33 +1837,35 @@ fn evaluate_black_cox_first_passage_legacy(
         (spec.firm_asset_value / initial_covenant_barrier_level).ln();
     let vt = spec.asset_volatility * spec.maturity_years.sqrt();
     let sigma2 = spec.asset_volatility.powi(2);
-    let mu_hat = spec.risk_free_rate
-        - spec.firm_payout_yield
-        - spec.barrier_exponential_growth_rate_gamma
-        - 0.5 * sigma2;
-    let z1 = (log_distance_to_initial_barrier + mu_hat * spec.maturity_years) / vt;
-    let z2 = (-log_distance_to_initial_barrier + mu_hat * spec.maturity_years) / vt;
-    let exponent = (-2.0 * mu_hat * log_distance_to_initial_barrier / sigma2).clamp(-50.0, 50.0);
-    let first_passage_survival_probability =
-        (ql_math::norm_cdf(z1) - exponent.exp() * ql_math::norm_cdf(z2)).clamp(1e-8, 1.0);
-    let first_passage_cumulative_default_probability =
-        (1.0 - first_passage_survival_probability).clamp(0.0, 1.0);
+    let mu = spec.risk_free_rate - spec.firm_payout_yield - 0.5 * sigma2;
     let d2_merton = ((spec.firm_asset_value / spec.debt_face_value_at_maturity).ln()
-        + (spec.risk_free_rate - spec.firm_payout_yield - 0.5 * sigma2) * spec.maturity_years)
+        + mu * spec.maturity_years)
         / vt;
-    let merton_terminal_only_default_probability = ql_math::norm_cdf(-d2_merton);
-    let early_covenant_default_probability_increment =
-        (first_passage_cumulative_default_probability - merton_terminal_only_default_probability)
-            .max(0.0);
+    let merton_terminal_only_default_probability = norm_cdf(-d2_merton);
+    let (
+        first_passage_cumulative_default_probability,
+        first_passage_survival_probability,
+        early_covenant_default_probability_increment,
+    ) = black_cox_masses(
+        log_distance_to_initial_barrier,
+        ql_math::scaled_math::log_ratio(
+            spec.debt_face_value_at_maturity,
+            spec.terminal_covenant_barrier_at_maturity,
+        ),
+        (mu - spec.barrier_exponential_growth_rate_gamma) * spec.maturity_years,
+        vt,
+        merton_terminal_only_default_probability,
+    );
     let df = (-spec.risk_free_rate * spec.maturity_years).exp();
     let expected_recovery_at_maturity =
         spec.recovery_fraction_of_barrier * spec.terminal_covenant_barrier_at_maturity;
-    let risky_zero_coupon_debt_value = df
-        * (spec.debt_face_value_at_maturity * first_passage_survival_probability
-            + expected_recovery_at_maturity * first_passage_cumulative_default_probability);
-    let risky_yield = -(risky_zero_coupon_debt_value / spec.debt_face_value_at_maturity).ln()
-        / spec.maturity_years;
-    let black_cox_credit_spread_bps = 10_000.0 * (risky_yield - spec.risk_free_rate).max(0.0);
+    let (payoff, black_cox_credit_spread_bps) = credit_payoff_and_spread(
+        first_passage_cumulative_default_probability,
+        first_passage_survival_probability,
+        expected_recovery_at_maturity / spec.debt_face_value_at_maturity,
+        spec.maturity_years,
+    );
+    let risky_zero_coupon_debt_value = df * spec.debt_face_value_at_maturity * payoff;
     crate::checked_instrument_report!(
         BlackCoxFirstPassageStructuralCreditReport {
             initial_covenant_barrier_level,
@@ -2033,17 +1907,6 @@ pub struct CirSquareRootBondAndOptionReport {
     pub opposite_parity_option_price: f64,
 }
 
-fn noncentral_chi_square_cdf(x: f64, degrees_of_freedom: f64, noncentrality_lambda: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    match ql_math::try_noncentral_chi_square_cdf_f64(x, degrees_of_freedom, noncentrality_lambda) {
-        Ok(cdf) if cdf.is_finite() => cdf.clamp(0.0, 1.0),
-        Ok(cdf) => cdf,
-        Err(_) => f64::NAN,
-    }
-}
-
 pub fn evaluate_cir_square_root_affine_bond_and_option(
     spec: &CirSquareRootBondAndOptionSpec,
 ) -> Result<CirSquareRootBondAndOptionReport, InstrumentError> {
@@ -2069,43 +1932,52 @@ pub fn evaluate_cir_square_root_affine_bond_and_option(
         ));
     }
 
+    cir_option(spec)
+}
+
+// Both public reports use the same CIR law but have different input domains.
+// The square-root report also admits strikes above the support of the bond.
+fn cir_option(
+    spec: &CirSquareRootBondAndOptionSpec,
+) -> Result<CirSquareRootBondAndOptionReport, InstrumentError> {
     let kappa = spec.mean_reversion_speed_kappa;
     let theta = spec.long_run_mean_theta;
     let sigma = spec.short_rate_volatility_sigma;
     let r0 = spec.initial_short_rate_r0;
     let t1 = spec.option_expiry_t1;
     let t2 = spec.bond_maturity_t2;
-    let tau = t2 - t1;
     let sigma2 = sigma * sigma;
-    let gamma = (kappa * kappa + 2.0 * sigma2).sqrt();
-    let (a_t1, b_t1) = cir_riccati_a_and_b(kappa, theta, sigma2, t1);
-    let zcb_price_t1 = a_t1 * (-b_t1 * r0).exp();
-    let (a_t2, b_t2) = cir_riccati_a_and_b(kappa, theta, sigma2, t2);
-    let zcb_price_t2 = a_t2 * (-b_t2 * r0).exp();
-    let (a_tau, b_tau) = cir_riccati_a_and_b(kappa, theta, sigma2, tau);
+    let curve = |tau| cir_log_a_and_b(kappa, theta, sigma, tau);
+    let (log_a1, b1) = curve(t1)?;
+    let (log_a2, b2) = curve(t2)?;
+    let (log_a, b) = curve(t2 - t1)?;
+    let zcb_price_t1 = (log_a1 - b1 * r0).exp();
+    let zcb_price_t2 = (log_a2 - b2 * r0).exp();
     let forward_bond_price = zcb_price_t2 / zcb_price_t1;
-    let feller_ratio = (2.0 * kappa * theta) / (sigma * sigma);
-    let is_feller_condition_satisfied = feller_ratio >= 1.0;
-    let critical_short_rate_r_star = brc_log_price_ratio(a_tau, spec.strike_price) / b_tau;
-
-    let call_price = if critical_short_rate_r_star <= 0.0 {
-        0.0
+    let feller_ratio = 2. * kappa * theta / sigma2;
+    let is_feller_condition_satisfied = feller_ratio >= 1.;
+    let critical_short_rate_r_star = (log_a - spec.strike_price.ln()) / b;
+    let strike_pv = spec.strike_price * zcb_price_t1;
+    let intrinsic = zcb_price_t2 - strike_pv;
+    let call_price = if critical_short_rate_r_star <= 0. {
+        0.
     } else {
-        let degrees_of_freedom = (4.0 * kappa * theta) / (sigma * sigma);
-        let phi = 2.0 * gamma / (sigma * sigma * (gamma * t1).exp_m1());
-        let psi = (kappa + gamma) / (sigma * sigma);
-        let x1 = 2.0 * critical_short_rate_r_star * (phi + psi + b_tau);
-        let lambda1 = 2.0 * phi * phi * r0 * (gamma * t1).exp() / (phi + psi + b_tau);
-        let x2 = 2.0 * critical_short_rate_r_star * (phi + psi);
-        let lambda2 = 2.0 * phi * phi * r0 * (gamma * t1).exp() / (phi + psi);
-        (zcb_price_t2 * noncentral_chi_square_cdf(x1, degrees_of_freedom, lambda1)
-            - spec.strike_price
-                * zcb_price_t1
-                * noncentral_chi_square_cdf(x2, degrees_of_freedom, lambda2))
-        .max(0.0)
-    }
-    .max((zcb_price_t2 - spec.strike_price * zcb_price_t1).max(0.0));
-    let put_price = (call_price - zcb_price_t2 + spec.strike_price * zcb_price_t1).max(0.0);
+        let gamma = (kappa * kappa + 2. * sigma2).sqrt();
+        let phi = 2. * gamma / (sigma2 * (gamma * t1).exp_m1());
+        let rate = phi + (kappa + gamma) / sigma2;
+        let numerator = 2. * phi * phi * r0 * (gamma * t1).exp();
+        let probability = |d| {
+            ql_math::try_noncentral_chi_square_cdf_f64(
+                2. * critical_short_rate_r_star * d,
+                2. * feller_ratio,
+                numerator / d,
+            )
+            .map_err(|error| InstrumentError::Valuation(error.to_string()))
+        };
+        (zcb_price_t2 * probability(rate + b)? - strike_pv * probability(rate)?)
+            .max(intrinsic.max(0.))
+    };
+    let put_price = (call_price - intrinsic).max(0.);
     let (bond_option_price, opposite_parity_option_price) = if spec.is_call {
         (call_price, put_price)
     } else {
@@ -2255,7 +2127,8 @@ pub fn evaluate_andersen_sidenius_basu_recursive_tranche_loss(
     )
 }
 
-/// Inputs for the Black--Cox first-passage structural credit engine.
+/// Default occurs on a covenant breach or terminal insolvency. Recovery
+/// is a fraction of face paid at maturity.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BlackCoxFirstPassageCreditSpec {
     pub firm_asset_value_v0: f64,
@@ -2351,43 +2224,34 @@ impl BlackCoxFirstPassageCreditInput for BlackCoxFirstPassageCreditSpec {
             / sigma_sqrt_t;
         let merton_terminal_default_probability = ql_math::norm_cdf(-d2_merton);
 
-        let relative_drift = self.risk_free_rate_r
-            - self.asset_payout_rate_q
-            - self.barrier_growth_rate_gamma
-            - 0.5 * self.asset_volatility_sigma * self.asset_volatility_sigma;
         let x0 = brc_log_price_ratio(self.firm_asset_value_v0, initial_barrier_level_b0);
-        let x_f = brc_log_price_ratio(self.debt_face_value_f, self.terminal_barrier_k);
-        let h1 = (x_f - x0 - relative_drift * self.maturity_years_t) / sigma_sqrt_t;
-        let h2 = (x_f + x0 - relative_drift * self.maturity_years_t) / sigma_sqrt_t;
-        let lambda =
-            2.0 * relative_drift / (self.asset_volatility_sigma * self.asset_volatility_sigma);
-        let reflection_term = if -h2 > -30.0 && (-lambda * x0) < 500.0 {
-            ((-lambda * x0) + ql_math::norm_cdf(-h2).max(1e-300).ln()).exp()
-        } else if h2 > 0.0 {
-            let combined_exponent = -0.5 * h1 * h1 - 2.0 * x0 * x_f / (sigma_sqrt_t * sigma_sqrt_t);
-            let inv_sqrt_2pi = 0.3989422804014327;
-            let mills_ratio = inv_sqrt_2pi / (h2 + 1.0 / (h2 + 2.0 / (h2 + 3.0 / h2)));
-            combined_exponent.exp() * mills_ratio
-        } else {
-            0.0
-        };
-        let early_covenant_breach_probability_increment =
-            reflection_term.clamp(0.0, 1.0 - merton_terminal_default_probability);
-        let black_cox_first_passage_default_probability = (merton_terminal_default_probability
-            + early_covenant_breach_probability_increment)
-            .clamp(merton_terminal_default_probability, 1.0);
+        let x_f = ql_math::scaled_math::log_ratio(self.debt_face_value_f, self.terminal_barrier_k);
+        let (
+            black_cox_first_passage_default_probability,
+            survival,
+            early_covenant_breach_probability_increment,
+        ) = black_cox_masses(
+            x0,
+            x_f,
+            (mu - self.barrier_growth_rate_gamma) * self.maturity_years_t,
+            sigma_sqrt_t,
+            merton_terminal_default_probability,
+        );
         let risk_free_zcb_price =
             self.debt_face_value_f * (-self.risk_free_rate_r * self.maturity_years_t).exp();
-        let loss_given_default = 1.0 - self.recovery_rate_on_face;
-        let risky_debt_present_value = risk_free_zcb_price
-            * (1.0 - loss_given_default * black_cox_first_passage_default_probability).max(1e-6);
-        let merton_loss =
-            (loss_given_default * merton_terminal_default_probability).min(1.0 - 1e-6);
-        let black_cox_loss =
-            (loss_given_default * black_cox_first_passage_default_probability).min(1.0 - 1e-6);
-        let merton_credit_spread_bps = -(-merton_loss).ln_1p() / self.maturity_years_t * 10_000.0;
-        let black_cox_credit_spread_bps =
-            -(-black_cox_loss).ln_1p() / self.maturity_years_t * 10_000.0;
+        let (_, merton_credit_spread_bps) = credit_payoff_and_spread(
+            merton_terminal_default_probability,
+            norm_cdf(d2_merton),
+            self.recovery_rate_on_face,
+            self.maturity_years_t,
+        );
+        let (payoff, black_cox_credit_spread_bps) = credit_payoff_and_spread(
+            black_cox_first_passage_default_probability,
+            survival,
+            self.recovery_rate_on_face,
+            self.maturity_years_t,
+        );
+        let risky_debt_present_value = risk_free_zcb_price * payoff;
 
         crate::checked_instrument_report!(
             BlackCoxFirstPassageCreditReport {
@@ -3087,14 +2951,6 @@ pub struct BrennanSchwartzTwoFactorConvertibleReport {
     pub effective_duration_compression_ratio: f64,
 }
 
-fn vasicek_zcb_and_b(tau: f64, r0: f64, kappa: f64, theta: f64, sigma_r: f64) -> (f64, f64) {
-    let b_tau = cont_annuity(kappa, tau);
-    let r_inf = theta - 0.5 * sigma_r * sigma_r / (kappa * kappa);
-    let log_a = r_inf * (b_tau - tau) - (sigma_r * sigma_r / (4.0 * kappa)) * b_tau * b_tau;
-    let p_tau = (log_a - b_tau * r0).exp();
-    (p_tau, b_tau)
-}
-
 /// Evaluate the prescribed two-factor integrated-variance approximation using
 /// equally spaced coupons and an analytical initial-short-rate floor derivative.
 pub fn evaluate_brennan_schwartz_two_factor_convertible(
@@ -3730,11 +3586,7 @@ pub fn evaluate_exchangeable_bond_bivariate_credit_correlation(
     let r_risky = spec.risk_free_rate_r
         + spec.issuer_hazard_rate_lambda_i * (1.0 - spec.issuer_recovery_rate_r_i);
     let x = r_risky * spec.maturity_years;
-    let annuity = if x.abs() < 1e-3 {
-        spec.maturity_years * (1.0 - 0.5 * x + x * x / 6.0 - x.powi(3) / 24.0)
-    } else {
-        -(-x).exp_m1() / r_risky
-    };
+    let annuity = cont_annuity(r_risky, spec.maturity_years);
     let risky_straight_bond_floor =
         spec.nominal * (-x).exp() + spec.nominal * spec.annual_coupon_rate * annuity;
     let v = spec.underlying_volatility_sigma_s * spec.maturity_years.sqrt();
@@ -3882,17 +3734,14 @@ pub fn evaluate_convertible_credit_equity_cross_gamma_and_shadow_delta(
     let y = spec.risk_free_rate + spec.initial_credit_spread;
     let x = y * t;
     let exp_neg_x = (-x).exp();
-    let (a_0, a_s, a_ss) = if x.abs() < 1e-3 {
-        let a0 = t * (1.0 - 0.5 * x + x * x / 6.0 - x.powi(3) / 24.0 + x.powi(4) / 120.0);
-        let a1 = -t * t * (0.5 - x / 3.0 + x * x / 8.0 - x.powi(3) / 30.0 + x.powi(4) / 144.0);
-        let a2 = t.powi(3)
-            * (1.0 / 3.0 - 0.25 * x + 0.10 * x * x - x.powi(3) / 36.0 + x.powi(4) / 168.0);
-        (a0, a1, a2)
+    let a_0 = cont_annuity(y, t);
+    let (a_s, a_ss) = if x.abs() < 0.1 {
+        // Near zero the two divisions by yield erase the second derivative.
+        let annuity = ql_math::ou_moments::decay_ratio(ql_ad::Dual2::<1>::variable(y, 0) * t) * t;
+        (annuity.d1[0], annuity.d2[0][0])
     } else {
-        let a0 = -(-x).exp_m1() / y;
-        let a1 = (t * exp_neg_x - a0) / y;
-        let a2 = (-t * t * exp_neg_x - 2.0 * a1) / y;
-        (a0, a1, a2)
+        let a_s = (t * exp_neg_x - a_0) / y;
+        (a_s, (-t * t * exp_neg_x - 2. * a_s) / y)
     };
     let risky_straight_bond_floor =
         spec.par_value * spec.annual_coupon_rate * a_0 + spec.par_value * exp_neg_x;
@@ -4084,11 +3933,7 @@ pub fn evaluate_jump_to_default_eta_collapse_convertible(
     let price_given_hazard_and_eta = |lambda_loc: f64, eta: f64| {
         let y_risky = spec.risk_free_rate + lambda_loc;
         let x = y_risky * t;
-        let annuity = if x.abs() < 1e-4 {
-            t * (1.0 - 0.5 * x + x * x / 6.0 - x.powi(3) / 24.0 + x.powi(4) / 120.0)
-        } else {
-            (1.0 - (-x).exp()) / y_risky
-        };
+        let annuity = cont_annuity(y_risky, t);
         let df_risky = (-x).exp();
         let bond_recovery_claim = spec.bond_recovery_rate_of_par * spec.par_principal;
         let risky_straight_bond_floor = spec.par_principal * df_risky
@@ -4249,12 +4094,7 @@ pub fn evaluate_merton_jump_diffusion_convertible_smile(
     }
     let t = spec.maturity_years;
     let y = spec.risk_free_rate + spec.credit_spread;
-    let x = y * t;
-    let annuity = if x.abs() < 1e-4 {
-        t * (1.0 - x / 2.0 + x * x / 6.0 - x.powi(3) / 24.0 + x.powi(4) / 120.0)
-    } else {
-        -(-x).exp_m1() / y
-    };
+    let annuity = cont_annuity(y, t);
     let straight_bond_floor = spec.par_principal * (-y * t).exp()
         + spec.annual_coupon_rate * spec.par_principal * annuity;
     let effective_conversion_strike =
@@ -4450,22 +4290,15 @@ pub fn evaluate_convertible_recovery_convention_wedge(
     let h = spec.hazard_intensity;
     let recovery = spec.bond_recovery_rate;
     let eta = 1.0 - spec.default_jump_equity_survival_fraction;
-    let annuity = |y: f64, tau: f64| {
-        let x = y * tau;
-        if x.abs() < 1e-4 {
-            tau * (1.0 - x / 2.0 + x * x / 6.0 - x.powi(3) / 24.0 + x.powi(4) / 120.0)
-        } else {
-            -(-x).exp_m1() / y
-        }
-    };
     let survival_probability_to_maturity = (-h * t).exp();
     let cumulative_default_probability = -(-h * t).exp_m1();
     let y_rmv = r + h * (1.0 - recovery);
     let y_full = r + h;
-    let duffie_singleton_rmv_bond_floor =
-        spec.par_principal * ((-y_rmv * t).exp() + spec.annual_coupon_rate * annuity(y_rmv, t));
+    let duffie_singleton_rmv_bond_floor = spec.par_principal
+        * ((-y_rmv * t).exp() + spec.annual_coupon_rate * cont_annuity(y_rmv, t));
     let recovery_of_par_rfv_bond_floor = spec.par_principal
-        * ((-y_full * t).exp() + (spec.annual_coupon_rate + h * recovery) * annuity(y_full, t));
+        * ((-y_full * t).exp()
+            + (spec.annual_coupon_rate + h * recovery) * cont_annuity(y_full, t));
     if !crate::all_normal_positive(&[
         duffie_singleton_rmv_bond_floor,
         recovery_of_par_rfv_bond_floor,
@@ -4510,7 +4343,7 @@ pub fn evaluate_convertible_recovery_convention_wedge(
     let afv_default_floor_uplift_pv =
         (afv_max_recovery_or_conversion_default_claim - recovery * spec.par_principal).max(0.0)
             * h
-            * annuity(y_full, t);
+            * cont_annuity(y_full, t);
     let (extinction_call, extinction_d1) = call(k_afv, y_full, q - h)?;
     let afv_total_extinction_option = spec.conversion_ratio * extinction_call;
     let afv_total_extinction_convertible_value =
@@ -4620,11 +4453,7 @@ pub fn evaluate_convertible_put_call_credit_parity_and_implied_spread_bridge(
     let risky_bond = |spread: f64| {
         let y = spec.risk_free_rate + spread;
         let x = y * t;
-        let annuity = if x.abs() < 1e-8 {
-            t * (1.0 - 0.5 * x + x * x / 6.0 - x * x * x / 24.0)
-        } else {
-            -(-x).exp_m1() / y
-        };
+        let annuity = cont_annuity(y, t);
         spec.par_value * (-x).exp() + spec.coupon_rate * spec.par_value * annuity
     };
     let components = |spread: f64| -> Result<(f64, f64, f64), InstrumentError> {

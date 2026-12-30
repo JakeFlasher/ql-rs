@@ -77,35 +77,37 @@ impl<T: Real, F: YieldTermStructure<T> + ?Sized> BondIncomeSource<T> for Floatin
                 coupon_bps: T::zero(),
             });
         };
-        let (amount, coupon_bps) = match &c.coupon {
-            FloatingBondCouponKind::Overnight(o) if o.convention().daily_spread => {
-                if !c.notional.is_finite()
-                    || c.notional < 0.0
-                    || !c.gearing.is_finite()
-                    || !c.spread.is_finite()
-                {
-                    return Err(OvernightCouponError::InvalidValue.into());
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let (amount, coupon_bps) = match &c.coupon {
+                FloatingBondCouponKind::Overnight(o) if o.convention().daily_spread => {
+                    if !c.notional.is_finite()
+                        || c.notional < 0.0
+                        || !c.gearing.is_finite()
+                        || !c.spread.is_finite()
+                    {
+                        return Err(OvernightCouponError::InvalidValue.into());
+                    }
+                    if c.gearing == 0. {
+                        (c.amount(self.market)?, T::zero())
+                    } else {
+                        let acc = o.daily_spread_accrual(self.market)?;
+                        let spread = T::from_f64(c.spread);
+                        (
+                            (acc.cash_jet(spread)?.0 * c.gearing) * c.notional,
+                            (acc.cash_change(spread, 0.0001)? * c.gearing) * c.notional,
+                        )
+                    }
                 }
-                if c.gearing == 0. {
-                    (c.amount(self.market)?, T::zero())
-                } else {
-                    let acc = o.daily_spread_accrual(self.market)?;
-                    let spread = T::from_f64(c.spread);
-                    (
-                        (acc.cash_jet(spread)?.0 * c.gearing) * c.notional,
-                        (acc.cash_change(spread, 0.0001)? * c.gearing) * c.notional,
-                    )
-                }
+                _ => (
+                    c.amount(self.market)?,
+                    T::from_f64(c.coupon.accrual_fraction() * (c.notional * 0.0001)),
+                ),
+            };
+            if !amount.all_lanes_finite() || !coupon_bps.all_lanes_finite() {
+                return Err(DatedFloatingBondError::NonFinite);
             }
-            _ => (
-                c.amount(self.market)?,
-                T::from_f64(c.coupon.accrual_fraction() * (c.notional * 0.0001)),
-            ),
-        };
-        if !amount.all_lanes_finite() || !coupon_bps.all_lanes_finite() {
-            return Err(DatedFloatingBondError::NonFinite);
-        }
-        Ok(BondIncomeMark { amount, coupon_bps })
+            Ok(BondIncomeMark { amount, coupon_bps })
+        })
     }
     fn valuation_date(&self) -> Option<Date> {
         Some(self.market.as_of)

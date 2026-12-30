@@ -114,6 +114,7 @@ pub struct PreparedW15LimitVwap {
     pub history_direction: u8,
     pub history_window: usize,
     history: W15History,
+    schedule: Vec<(BoundResetFixing, Vec<Date>)>,
     fixing_axes: Vec<[Vec<f64>; 4]>,
     regime_params: Vec<W15RegimeParams>,
     reset_floor: f64,
@@ -559,33 +560,107 @@ fn validate_fixings(
     Ok(())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct HistoryOwner {
     owner: ClauseOwner,
     rule: TriggerRule,
+    end: Date,
+    slot: usize,
+    mask: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CloseClock {
+    Idle,
+    First,
+    Next,
+}
+
+// One (clear prior history, optional new observation) pair per owner.
+type HistorySymbol = Vec<(bool, Option<bool>)>;
+
+impl CloseClock {
+    fn step(self, bit: Option<bool>) -> (bool, Option<bool>) {
+        match self {
+            Self::Idle => (true, None),
+            Self::First => (true, bit),
+            Self::Next => (false, bit),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 struct W15History {
     owners: Vec<HistoryOwner>,
-    symbols: Vec<Vec<Option<bool>>>,
+    clocks: BTreeMap<Date, Vec<CloseClock>>,
+    symbols: Vec<HistorySymbol>,
     next: Vec<Vec<usize>>,
     active: Vec<Vec<bool>>,
 }
 
 impl W15History {
-    fn new(problem: &CbVwapRollingResetProblem<'_>, max: usize) -> Result<Self, CbPricingError> {
+    fn start(contract: &ResolvedConvertibleBond, owner: ClauseOwner, date: Date) -> Option<Date> {
+        let terms = &contract.spec.spec;
+        match owner {
+            ClauseOwner::Call(i) => Some(terms.issuer_calls[i].observation_start(date)),
+            ClauseOwner::Put(i) => Some(terms.holder_puts[i].start_date),
+            ClauseOwner::Reset(_) => None,
+        }
+    }
+
+    fn clocks(
+        contract: &ResolvedConvertibleBond,
+        owners: &[HistoryOwner],
+    ) -> BTreeMap<Date, Vec<CloseClock>> {
+        let mut clocks = BTreeMap::new();
+        let mut previous = contract.valuation_date;
+        let last = owners.iter().map(|o| o.end).max().unwrap_or(previous);
+        for &date in &contract.future_exchange_dates {
+            if date > last {
+                break;
+            }
+            let day = owners
+                .iter()
+                .map(|o| {
+                    let start = Self::start(contract, o.owner, date);
+                    if date > o.end || start.is_some_and(|s| date < s) {
+                        CloseClock::Idle
+                    } else if start.is_some_and(|s| previous < s) {
+                        CloseClock::First
+                    } else {
+                        CloseClock::Next
+                    }
+                })
+                .collect::<Vec<_>>();
+            if day.iter().any(|c| *c != CloseClock::Idle) {
+                clocks.insert(date, day);
+            }
+            previous = date;
+        }
+        clocks
+    }
+
+    fn owners(
+        problem: &CbVwapRollingResetProblem<'_>,
+    ) -> Result<Vec<HistoryOwner>, CbPricingError> {
         let spec = &problem.contract.spec.spec;
         let mut owners = Vec::new();
-        let mut dfas = Vec::new();
         let clauses =
             spec.issuer_calls
                 .iter()
                 .enumerate()
                 .filter_map(|(i, c)| c.trigger.map(|r| (ClauseOwner::Call(i), r, c.end_date)))
                 .chain(spec.resets.iter().enumerate().filter_map(|(i, r)| {
-                    r.trigger
-                        .map(|t| (ClauseOwner::Reset(i), t, r.effective_date))
+                    r.trigger.map(|t| {
+                        let end = problem
+                            .fixings
+                            .iter()
+                            .filter(|f| f.reset_index == i)
+                            .map(|f| f.effective_date)
+                            .max()
+                            .unwrap_or(r.effective_date);
+                        (ClauseOwner::Reset(i), t, end)
+                    })
                 }))
                 .chain(
                     spec.holder_puts.iter().enumerate().filter_map(|(i, p)| {
@@ -602,32 +677,30 @@ impl W15History {
                     "W15 history window exceeds twenty trading sessions",
                 ));
             }
-            let mut dfa = HistoryDfa::new(rule, counter, max)?;
-            if counter.is_none() {
-                let mut past = problem
-                    .fixings
-                    .iter()
-                    .flat_map(|f| f.sessions)
-                    .filter(|s| s.date <= problem.market.valuation_date)
-                    .collect::<Vec<_>>();
-                past.sort_by_key(|s| s.date);
-                for session in past {
-                    let close = session
-                        .realized
-                        .filter(|r| r.traded_volume > 0.0)
-                        .map(|r| r.turnover_amount / r.traded_volume);
-                    dfa.initial = dfa.observation(
-                        dfa.initial,
-                        close.is_some_and(|s| {
-                            rule.qualifies(s, problem.contract.state.conversion_price)
-                        }),
-                        observation_status(problem, session.date),
-                        rule.missing_policy,
-                    )?;
-                }
+            if counter.is_some_and(|c| {
+                c.rule != rule || c.window_observations != c.window_qualifying_mask.len()
+            }) {
+                return Err(invalid("W15 trigger history provenance mismatch"));
             }
-            owners.push(HistoryOwner { owner, rule });
-            dfas.push(dfa);
+            owners.push(HistoryOwner {
+                owner,
+                rule,
+                end,
+                slot,
+                mask: counter.map(|c| c.window_qualifying_mask.clone()),
+            });
+        }
+        Ok(owners)
+    }
+
+    fn new(problem: &CbVwapRollingResetProblem<'_>, max: usize) -> Result<Self, CbPricingError> {
+        let owners = Self::owners(problem)?;
+        let mut dfas = Vec::with_capacity(owners.len());
+        for owner in &owners {
+            let counter = crate::resolve::owning_counter(problem.contract, owner.slot)?;
+            // The fixing ledger contains turnover and volume. Only resolved
+            // closing prices can seed a historical exercise counter.
+            dfas.push(HistoryDfa::new(owner.rule, counter, max)?);
         }
         let mut thresholds = owners.iter().map(|o| o.rule.threshold).collect::<Vec<_>>();
         thresholds.sort_by(f64::total_cmp);
@@ -642,7 +715,7 @@ impl W15History {
                         .map_or(threshold, |next| (next - threshold) * 0.5),
             );
         }
-        let mut symbols = probes
+        let mut hits = probes
             .into_iter()
             .map(|ratio| {
                 owners
@@ -661,20 +734,37 @@ impl W15History {
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
-        symbols.push(vec![Some(false); owners.len()]);
-        if owners
-            .iter()
-            .all(|o| o.rule.missing_policy != MissingObservationPolicy::Fail)
-        {
-            symbols.push(
-                owners
-                    .iter()
-                    .map(|o| match o.rule.missing_policy {
-                        MissingObservationPolicy::Skip => None,
-                        _ => Some(false),
-                    })
-                    .collect(),
-            );
+        hits.push(vec![Some(false); owners.len()]);
+        let clocks = Self::clocks(problem.contract, &owners);
+        // An undated one-step kernel advances all owners. Dated valuation
+        // needs only the distinct combinations of legal observation windows.
+        let undated = vec![CloseClock::Next; owners.len()];
+        let patterns = clocks.values().chain([&undated]).collect::<BTreeSet<_>>();
+        let mut symbols = Vec::new();
+        for day in patterns {
+            for bits in &hits {
+                symbols.push(
+                    day.iter()
+                        .zip(bits)
+                        .map(|(c, b)| c.step(*b))
+                        .collect::<HistorySymbol>(),
+                );
+            }
+            if day.iter().zip(&owners).all(|(c, o)| {
+                *c == CloseClock::Idle || o.rule.missing_policy != MissingObservationPolicy::Fail
+            }) {
+                symbols.push(
+                    day.iter()
+                        .zip(&owners)
+                        .map(|(c, o)| {
+                            c.step(
+                                (o.rule.missing_policy != MissingObservationPolicy::Skip)
+                                    .then_some(false),
+                            )
+                        })
+                        .collect(),
+                );
+            }
         }
         symbols.sort();
         symbols.dedup();
@@ -699,7 +789,11 @@ impl W15History {
                     state
                         .iter()
                         .enumerate()
-                        .map(|(i, h)| bits[i].map_or(*h, |b| dfas[i].next[*h][usize::from(b)]))
+                        .map(|(i, h)| {
+                            let (clear, bit) = bits[i];
+                            let previous = if clear { 0 } else { *h };
+                            bit.map_or(previous, |b| dfas[i].next[previous][usize::from(b)])
+                        })
                         .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>();
@@ -747,6 +841,7 @@ impl W15History {
         }
         Ok(Self {
             owners,
+            clocks,
             symbols,
             next: canonical_next,
             active: canonical_active,
@@ -760,32 +855,42 @@ impl W15History {
         strike: f64,
         status: ObservationStatus,
     ) -> Result<usize, CbPricingError> {
-        let bits = self
-            .owners
-            .iter()
-            .map(|o| match status {
-                ObservationStatus::Traded | ObservationStatus::LimitHit => {
-                    Ok(Some(o.rule.qualifies(spot, strike)))
-                }
-                ObservationStatus::Suspended | ObservationStatus::NoTrade => Ok(Some(false)),
-                ObservationStatus::Missing => match o.rule.missing_policy {
-                    MissingObservationPolicy::Skip => Ok(None),
-                    MissingObservationPolicy::CountAsNonQualifying => Ok(Some(false)),
-                    MissingObservationPolicy::Fail => {
-                        Err(invalid("missing W15 history observation"))
-                    }
-                },
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let symbol = self
-            .symbols
-            .iter()
-            .position(|s| *s == bits)
-            .ok_or_else(|| invalid("unreachable W15 history symbol"))?;
+        let symbol = self.symbol(spot, strike, status, None)?;
         self.next
             .get(history)
             .map(|row| row[symbol])
             .ok_or_else(|| invalid("W15 history state out of range"))
+    }
+
+    fn symbol(
+        &self,
+        spot: f64,
+        strike: f64,
+        status: ObservationStatus,
+        clocks: Option<&[CloseClock]>,
+    ) -> Result<usize, CbPricingError> {
+        let mut steps = Vec::with_capacity(self.owners.len());
+        for (i, owner) in self.owners.iter().enumerate() {
+            let clock = clocks.map_or(CloseClock::Next, |day| day[i]);
+            let bit = match status {
+                _ if clock == CloseClock::Idle => None,
+                ObservationStatus::Traded | ObservationStatus::LimitHit => {
+                    Some(owner.rule.qualifies(spot, strike))
+                }
+                ObservationStatus::Suspended | ObservationStatus::NoTrade => Some(false),
+                ObservationStatus::Missing => match owner.rule.missing_policy {
+                    MissingObservationPolicy::Skip => None,
+                    MissingObservationPolicy::CountAsNonQualifying => Some(false),
+                    MissingObservationPolicy::Fail => {
+                        return Err(invalid("missing W15 history observation"));
+                    }
+                },
+            };
+            steps.push(clock.step(bit));
+        }
+        self.symbols
+            .binary_search(&steps)
+            .map_err(|_| invalid("unreachable W15 history symbol"))
     }
 
     fn enabled(&self, history: usize, owner: ClauseOwner) -> bool {
@@ -954,6 +1059,7 @@ fn prepare_with_regimes(
     rows: &[Vec<f64>],
     params: &[W15RegimeParams],
 ) -> Result<PreparedW15LimitVwap, CbPricingError> {
+    problem.market.validate_for_pricing()?;
     let band = band_for_board(cfg.board);
     validate_band(band)?;
     validate_fixings(problem, band)?;
@@ -1036,7 +1142,7 @@ fn prepare_with_regimes(
                 history
                     .symbols
                     .iter()
-                    .position(|s| s[0] == Some(bit))
+                    .position(|s| s[0] == (false, Some(bit)))
                     .unwrap()
             });
             history_transitions.push(indices.map(|i| history.next[h][i]));
@@ -1070,6 +1176,16 @@ fn prepare_with_regimes(
         history_direction,
         history_window,
         history,
+        schedule: problem
+            .fixings
+            .iter()
+            .map(|f| {
+                (
+                    BoundResetFixing::new(f),
+                    f.sessions.iter().map(|s| s.date).collect(),
+                )
+            })
+            .collect(),
         fixing_axes,
         regime_params: params.to_vec(),
         reset_floor: cfg
@@ -1175,30 +1291,28 @@ fn poisson_weights(mean: W15JumpJet) -> Result<(Vec<W15JumpJet>, f64), CbPricing
     }
     let mut term = (-mean).exp();
     let mut weights = vec![term];
-    let mut total = term;
-    // Retaining the next term even at zero intensity preserves its tangent.
+    // Keep at least two powers so the zero-intensity derivative survives.
     for n in 1..64 {
         term = term * mean / n as f64;
         weights.push(term);
-        total += term;
-        let tail = (1.0 - total.val).max(0.0);
-        if n > 1 && tail <= 2e-15 {
-            // Put the bounded residual on the last power of the Markov kernel.
-            // This keeps the finite slab stochastic rather than discarding mass.
-            let last = weights.len() - 1;
-            weights[last] += W15JumpJet::from_value(1.0) - total;
-            if weights[last].val < 0.0 {
-                let normalizer = weights
+        if n > 1 && n as f64 >= mean.val && term.val * mean.val / (n + 1) as f64 <= 2e-15 {
+            let tail = ql_math::try_incomplete_gamma_pq_f64((n + 1) as f64, mean.val)
+                .map_err(|e| CbPricingError::Solver(format!("W15 Poisson tail: {e}")))?
+                .0;
+            if tail <= 2e-15 {
+                // dP[N≥n]/dmean = P[N=n−1]. Avoid subtracting the whole body from one.
+                weights[n].val += tail;
+                weights[n].d = mean.d.map(|d| d * weights[n - 1].val);
+                let mass = weights
                     .iter()
-                    .take(last)
                     .copied()
-                    .fold(W15JumpJet::from_value(0.0), |a, b| a + b);
-                weights.pop();
-                for p in &mut weights {
-                    *p /= normalizer;
+                    .fold(W15JumpJet::from_value(0.0), |s, x| s + x);
+                weights[mean.val.floor() as usize] += W15JumpJet::from_value(1.0) - mass;
+                if weights.iter().any(|w| !jet_finite(*w) || w.val < 0.0) {
+                    return Err(CbPricingError::NonFiniteResult);
                 }
+                return Ok((weights, tail));
             }
-            return Ok((weights, tail));
         }
     }
     Err(CbPricingError::ResourceLimit(
@@ -1262,6 +1376,31 @@ impl ValuePair {
     #[must_use]
     pub fn zero() -> Self {
         Self::cash(W15JumpJet::from_value(0.0))
+    }
+
+    fn same_mark(&self, other: &Self) -> bool {
+        self.dirty.val == other.dirty.val && self.cash.val == other.cash.val
+    }
+
+    fn interpolate(self, other: Self, p: W15JumpJet, active: usize) -> Self {
+        if self.same_mark(&other) {
+            // Moving weights cancel exactly on a flat interval, including
+            // when the two endpoint sensitivities differ.
+            let mut out = self;
+            for lane in 0..active {
+                if self.dirty.d[lane] != other.dirty.d[lane] {
+                    out.dirty.d[lane] =
+                        (1. - p.val) * self.dirty.d[lane] + p.val * other.dirty.d[lane];
+                }
+                if self.cash.d[lane] != other.cash.d[lane] {
+                    out.cash.d[lane] =
+                        (1. - p.val) * self.cash.d[lane] + p.val * other.cash.d[lane];
+                }
+            }
+            return out;
+        }
+        self.mul_active(1.0 - p, active)
+            .add_active(other.mul_active(p, active), active)
     }
 
     fn add_active(self, rhs: Self, active_lanes: usize) -> Self {
@@ -1460,8 +1599,9 @@ pub fn w15_limit_vwap_step(
     Ok(w15_limit_vwap_step_report(ctx, state, dt)?.state)
 }
 
-/// Continuous fields are probability-weighted moments; discrete fields select
-/// the modal destination (lowest index on ties), not a sampled trajectory.
+/// Continuous fields are probability-weighted moments. Discrete fields select
+/// the modal destination (lowest index on ties). This undated step advances
+/// every owner. Dated pricing applies each observation window separately.
 pub fn w15_limit_vwap_step_report(
     ctx: &W15KernelContext<'_>,
     state: &W15LimitVwapState,
@@ -1666,12 +1806,11 @@ impl TensorGrid<'_> {
         strike: usize,
     ) -> ValuePair {
         let (lo, hi, p) = jet_bracket(self.spots, spot);
-        values[self.index(state, accumulator, lo, strike)]
-            .mul_active(1.0 - p, self.active_lanes)
-            .add_active(
-                values[self.index(state, accumulator, hi, strike)].mul_active(p, self.active_lanes),
-                self.active_lanes,
-            )
+        values[self.index(state, accumulator, lo, strike)].interpolate(
+            values[self.index(state, accumulator, hi, strike)],
+            p,
+            self.active_lanes,
+        )
     }
 
     fn value(
@@ -1684,10 +1823,9 @@ impl TensorGrid<'_> {
     ) -> ValuePair {
         let (lo, hi, p) = jet_bracket(self.strikes, strike);
         self.spot_value(values, state, accumulator, spot, lo)
-            .mul_active(1.0 - p, self.active_lanes)
-            .add_active(
-                self.spot_value(values, state, accumulator, spot, hi)
-                    .mul_active(p, self.active_lanes),
+            .interpolate(
+                self.spot_value(values, state, accumulator, spot, hi),
+                p,
                 self.active_lanes,
             )
     }
@@ -1764,13 +1902,12 @@ fn pull_accumulators(
 fn pull_history(
     values: &mut Vec<ValuePair>,
     grid: TensorGrid<'_>,
-    prepared: &PreparedW15LimitVwap,
+    history: &W15History,
+    clocks: &[CloseClock],
+    thresholds: &[W15JumpJet],
     status: Option<ObservationStatus>,
     diag: &mut W15SolverDiagnostics,
 ) -> Result<(), CbPricingError> {
-    if prepared.history.owners.is_empty() {
-        return Ok(());
-    }
     let mut out = vec![ValuePair::zero(); values.len()];
     for regime in 0..5 {
         let observation = status.unwrap_or(if regime < 3 {
@@ -1778,22 +1915,24 @@ fn pull_history(
         } else {
             ObservationStatus::Suspended
         });
-        for h in 0..grid.nh {
-            for (si, spot) in grid.spots.iter().copied().enumerate() {
-                for (k, strike) in grid.strikes.iter().copied().enumerate() {
-                    let next = prepared
-                        .history
-                        .transition(h, spot.val, strike.val, observation)?;
-                    if is_traded(observation) {
-                        for owner in &prepared.history.owners {
-                            let distance = spot - strike * owner.rule.threshold;
-                            if distance.val.abs() <= 64.0 * f64::EPSILON * (1.0 + spot.val.abs()) {
-                                for lane in 0..32 {
-                                    diag.interpolation_knot[lane] |= distance.d[lane] != 0.0;
-                                }
+        for (si, spot) in grid.spots.iter().copied().enumerate() {
+            for (k, strike) in grid.strikes.iter().copied().enumerate() {
+                let symbol = history.symbol(spot.val, strike.val, observation, Some(clocks))?;
+                if is_traded(observation) {
+                    for (clock, threshold) in clocks.iter().zip(thresholds) {
+                        if *clock == CloseClock::Idle {
+                            continue;
+                        }
+                        let distance = spot - strike * *threshold;
+                        if distance.val.abs() <= 64.0 * f64::EPSILON * (1.0 + spot.val.abs()) {
+                            for lane in 0..grid.active_lanes {
+                                diag.interpolation_knot[lane] |= distance.d[lane] != 0.0;
                             }
                         }
                     }
+                }
+                for h in 0..grid.nh {
+                    let next = history.next[h][symbol];
                     for a in 0..grid.na {
                         out[grid.index(regime * grid.nh + h, a, si, k)] =
                             values[grid.index(regime * grid.nh + next, a, si, k)];
@@ -2133,14 +2272,12 @@ fn stock_transport(
     diag: &mut W15SolverDiagnostics,
     stock_carry: Option<(W15JumpJet, W15JumpJet)>,
 ) -> Result<(), CbPricingError> {
-    let constant = values.first().is_some_and(|first| {
-        values.iter().all(|v| {
-            v.dirty.val == first.dirty.val
-                && v.dirty.d == first.dirty.d
-                && v.cash.val == first.cash.val
-                && v.cash.d == first.cash.d
-        })
-    });
+    let first = values[0];
+    let flat = values.iter().all(|v| first.same_mark(v));
+    let constant = flat
+        && values
+            .iter()
+            .all(|v| v.dirty.d == first.dirty.d && v.cash.d == first.cash.d);
     let incoming_knots = diag.interpolation_knot;
     let law = SessionLaw {
         band: slab.band,
@@ -2151,22 +2288,18 @@ fn stock_transport(
         borrow: stock_carry.map_or(slab.borrow, |x| x.1),
         jump_intensity: slab.jump_intensity,
     };
-    let survival = (-slab.hazard * slab.dt).exp();
-    let discount = (-(slab.rate + slab.oas) * slab.dt).exp();
     let kill = slab.rate + slab.oas + slab.hazard;
-    let annuity = if (kill.val * slab.dt).abs() < 0.01 {
-        let mut sum = W15JumpJet::from_value(1.0);
-        let mut term = sum;
-        for n in 1..=12 {
-            term = term * (-kill * slab.dt) / (n + 1) as f64;
-            sum += term;
-        }
-        sum * slab.dt
+    let discount = (-kill * slab.dt).exp();
+    let default_cash = ValuePair::cash(slab.recovery * (slab.hazard * jet_annuity(kill, slab.dt)));
+    let mut out = if constant {
+        Vec::new()
     } else {
-        (1.0 - (-kill * slab.dt).exp()) / kill
+        vec![ValuePair::zero(); values.len()]
     };
-    let default_cash = ValuePair::cash(slab.recovery * slab.hazard * annuity);
-    let mut out = vec![ValuePair::zero(); values.len()];
+    diag.transport_work = diag
+        .transport_work
+        .checked_add(values.len())
+        .ok_or_else(|| invalid("W15 work counter overflow"))?;
     for (si, spot) in grid.spots.iter().copied().enumerate() {
         let [lower, upper] = limit_endpoints(spot, slab.band)?;
         if slab.session_close && rows.iter().any(|row| row[..3].iter().any(|p| *p > 0.0)) {
@@ -2228,6 +2361,9 @@ fn stock_transport(
             diag.max_mass_residual = diag
                 .max_mass_residual
                 .max((row.iter().sum::<f64>() - 1.0).abs());
+            if constant {
+                continue;
+            }
             for h in 0..grid.nh {
                 for a in 0..grid.na {
                     for k in 0..grid.strikes.len() {
@@ -2243,21 +2379,29 @@ fn stock_transport(
                                 );
                             }
                         }
+                        if flat {
+                            result.dirty.val = first.dirty.val;
+                            result.cash.val = first.cash.val;
+                        }
                         out[grid.index(regime * grid.nh + h, a, si, k)] = result
-                            .mul_active(survival * discount, grid.active_lanes)
+                            .mul_active(discount, grid.active_lanes)
                             .add_active(default_cash, grid.active_lanes);
-                        diag.transport_work = diag
-                            .transport_work
-                            .checked_add(1)
-                            .ok_or_else(|| invalid("W15 work counter overflow"))?;
                     }
                 }
             }
         }
     }
-    *values = out;
     if constant {
+        // Preserve a constant claim through the stochastic kernel. A one-ulp
+        // mass residual can otherwise switch ownership at an exercise tie.
+        values.fill(
+            first
+                .mul_active(discount, grid.active_lanes)
+                .add_active(default_cash, grid.active_lanes),
+        );
         diag.interpolation_knot = incoming_knots;
+    } else {
+        *values = out;
     }
     diag.peak_active_cells = diag.peak_active_cells.max(values.len());
     constrain_slice(values, diag)
@@ -2402,23 +2546,6 @@ fn reset_strike_jet(
         };
     }
     Ok(out)
-}
-
-fn status_for_parameter(
-    parameter: CbVwapRollingResetRiskParameter,
-    initial_spot_knot: bool,
-    delivery_knot: bool,
-    obstacle_tie: bool,
-    reset_tie: bool,
-) -> DeliveryDerivativeStatus {
-    let _ = parameter;
-    if obstacle_tie {
-        DeliveryDerivativeStatus::ExerciseTie
-    } else if delivery_knot || initial_spot_knot || reset_tie {
-        DeliveryDerivativeStatus::InterpolationKnot
-    } else {
-        DeliveryDerivativeStatus::SmoothBranch
-    }
 }
 
 struct ContractMaps<'a> {
@@ -2642,14 +2769,12 @@ fn apply_corporate_action_lattice(
     constrain_slice(values, diag)
 }
 
-fn apply_fixing(
-    values: &mut Vec<ValuePair>,
-    grid: TensorGrid<'_>,
-    maps: &ContractMaps<'_>,
+fn fixing_inputs<'a>(
+    maps: &ContractMaps<'a>,
     fi: usize,
+    current: W15JumpJet,
     data: &FixingData,
-    diag: &mut W15SolverDiagnostics,
-) -> Result<(), CbPricingError> {
+) -> (W15JumpJet, ResetFixingInputs<'a>) {
     let fixing = &maps.problem.fixings[fi];
     let approval = match fixing.approval {
         CbVwapRollingResetApproval::Deterministic { approved } => {
@@ -2676,13 +2801,40 @@ fn apply_fixing(
             |p| matches!(p, CbVwapRollingResetRiskParameter::CandidateFraction { fixing } if fixing == fi),
         ),
     };
+    let [u19, u1, q20, q1] = data.coordinates();
+    (
+        approval,
+        ResetFixingInputs {
+            fixing,
+            problem: maps.problem,
+            current,
+            u19,
+            q20,
+            u1,
+            q1,
+            audited,
+            contractual,
+            fraction,
+        },
+    )
+}
+
+fn apply_fixing(
+    values: &mut Vec<ValuePair>,
+    grid: TensorGrid<'_>,
+    maps: &ContractMaps<'_>,
+    fi: usize,
+    data: &FixingData,
+    diag: &mut W15SolverDiagnostics,
+) -> Result<(), CbPricingError> {
+    let (approval, mut inputs) = fixing_inputs(maps, fi, grid.strikes[0], data);
     let mut out = values.clone();
+    let coordinates = data.coordinates();
     for a in 0..grid.na {
-        let q20 = W15JumpJet::from_value(grid.coordinate(a, 4 * fi + 2))
-            + data.historical_volume[0]
-            - data.historical_volume[0].val;
-        let q1 = W15JumpJet::from_value(grid.coordinate(a, 4 * fi + 3)) + data.historical_volume[1]
-            - data.historical_volume[1].val;
+        let [u19, u1, q20, q1] = std::array::from_fn(|axis| W15JumpJet {
+            val: grid.coordinate(a, 4 * fi + axis),
+            ..coordinates[axis]
+        });
         // A path with no traded observation cannot enact a VWAP reset.
         if q20.val <= 0.0 || q1.val <= 0.0 {
             for lane in 0..32 {
@@ -2690,41 +2842,27 @@ fn apply_fixing(
             }
             continue;
         }
+        inputs.u19 = u19;
+        inputs.u1 = u1;
+        inputs.q20 = q20;
+        inputs.q1 = q1;
         for (k, strike) in grid.strikes.iter().copied().enumerate() {
-            let next_strike = reset_strike_jet(
-                &ResetFixingInputs {
-                    fixing,
-                    problem: maps.problem,
-                    current: strike,
-                    u19: W15JumpJet::from_value(grid.coordinate(a, 4 * fi)) + data.historical[0]
-                        - data.historical[0].val,
-                    q20,
-                    u1: W15JumpJet::from_value(grid.coordinate(a, 4 * fi + 1)) + data.historical[1]
-                        - data.historical[1].val,
-                    q1,
-                    audited,
-                    contractual,
-                    fraction,
-                },
-                diag,
-            )?;
+            inputs.current = strike;
+            let next_strike = reset_strike_jet(&inputs, diag)?;
             for state in 0..5 * grid.nh {
-                if !maps
-                    .prepared
-                    .history
-                    .enabled(state % grid.nh, ClauseOwner::Reset(fixing.reset_index))
-                {
+                if !maps.prepared.history.enabled(
+                    state % grid.nh,
+                    ClauseOwner::Reset(inputs.fixing.reset_index),
+                ) {
                     continue;
                 }
                 for (si, spot) in grid.spots.iter().copied().enumerate() {
                     let index = grid.index(state, a, si, k);
-                    out[index] = grid
-                        .value(values, state, a, spot, next_strike)
-                        .mul_active(approval, grid.active_lanes)
-                        .add_active(
-                            values[index].mul_active(1.0 - approval, grid.active_lanes),
-                            grid.active_lanes,
-                        );
+                    out[index] = values[index].interpolate(
+                        grid.value(values, state, a, spot, next_strike),
+                        approval,
+                        grid.active_lanes,
+                    );
                 }
             }
         }
@@ -2761,93 +2899,115 @@ fn apply_exercise_obstacles(
 ) -> Result<(), CbPricingError> {
     let contract = maps.problem.contract;
     let spec = &contract.spec.spec;
-    let accrued =
-        crate::cashflows::exercise_accrued_amount(&contract.coupons, date, spec.face_per_unit);
     let eligible = contract.conversion_is_available(date);
-    // The enclosing corporate-action pullback applies remaining-principal scaling once.
+    let exchange_day = contract.calendar.is_business_day(date)?
+        && (date == contract.valuation_date
+            || contract.future_exchange_dates.binary_search(&date).is_ok());
+    let mandatory = contract
+        .live_events_on(date)
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::MandatoryConversion));
+    if date > spec.maturity_date && !mandatory {
+        return Ok(());
+    }
+    // Settle one live bond before normalizing for the enclosing repayment pullback.
     let principal = contract.state.outstanding_principal;
-    let multiplier = contract.state.conversion_ratio_multiplier();
-    for state in 0..5 * grid.nh {
+    let live = contract
+        .outstanding_principal_after_events_at((date - contract.valuation_date) as f64 / 365.);
+    if live == 0. {
+        return Ok(());
+    }
+    let remaining = live / principal;
+    let accrued = contract.accrued_on_principal(date, live) / remaining;
+    let interest = if contract.pays_conversion_accrual(date) {
+        accrued
+    } else {
+        0.
+    };
+    let exercise_cash = |quote: f64, clean: bool| {
+        ValuePair::cash(W15JumpJet::from_value(
+            quote * (principal / spec.face_per_unit) + if clean { accrued } else { 0. },
+        ))
+    };
+    let mut deliveries = Vec::with_capacity(grid.strikes.len());
+    for strike in grid.strikes {
+        let (whole, residual) = if eligible || mandatory {
+            crate::resolve::conversion_entitlement(contract, date, 1., strike.val)?
+        } else {
+            (0., 0.)
+        };
+        // Future strike layers are fixed. At the observed strike the whole
+        // share count is locally constant and the residual moves by -n dK.
+        let cash = if spec.conversion.fractional_cash_in_lieu {
+            W15JumpJet {
+                val: residual / remaining,
+                d: strike.d.map(|dk| -whole * dk / remaining),
+            }
+        } else {
+            W15JumpJet::from_value(0.)
+        };
+        deliveries.push((whole / remaining, cash));
+    }
+    let width = grid.na * grid.spots.len() * grid.strikes.len();
+    for (state, row) in values.chunks_exact_mut(width).enumerate() {
         let history = state % grid.nh;
-        let call = spec.issuer_calls.iter().enumerate().find(|(i, c)| {
-            date >= c.start_date
-                && date <= c.end_date
-                && c.hard_protection_until.is_none_or(|end| date > end)
-                && !c
-                    .call_waivers
-                    .iter()
-                    .any(|w| date >= w.start_date && date <= w.end_date)
-                && maps
-                    .prepared
-                    .history
-                    .enabled(history, ClauseOwner::Call(*i))
-        });
-        let put = spec.holder_puts.iter().enumerate().find(|(i, p)| {
-            date >= p.start_date
-                && date <= p.end_date
-                && maps.prepared.history.enabled(history, ClauseOwner::Put(*i))
-        });
+        let call = spec
+            .issuer_calls
+            .iter()
+            .enumerate()
+            .find(|(i, c)| {
+                exchange_day
+                    && date >= c.observation_start(date)
+                    && date <= c.end_date
+                    && maps
+                        .prepared
+                        .history
+                        .enabled(history, ClauseOwner::Call(*i))
+            })
+            .map(|(_, c)| exercise_cash(c.price, c.clean_price));
+        let put = spec
+            .holder_puts
+            .iter()
+            .enumerate()
+            .find(|(i, p)| {
+                exchange_day
+                    && date >= p.start_date
+                    && date <= p.end_date
+                    && maps.prepared.history.enabled(history, ClauseOwner::Put(*i))
+            })
+            .map(|(_, p)| exercise_cash(p.price, p.clean_price));
         for a in 0..grid.na {
             for (si, spot) in grid.spots.iter().copied().enumerate() {
-                for (k, strike) in grid.strikes.iter().copied().enumerate() {
-                    let index = grid.index(state, a, si, k);
-                    let mut v = values[index];
-                    let shares = W15JumpJet::from_value(principal * multiplier) / strike;
-                    let whole = shares.val.floor();
-                    let fraction = if spec.conversion.fractional_cash_in_lieu {
-                        (shares - whole) * strike
-                    } else {
-                        W15JumpJet::from_value(0.0)
-                    };
-                    let interest = if spec.conversion.accrued_interest
-                        || spec.conversion_settlement.accrued_interest_on_conversion
-                    {
-                        accrued
-                    } else {
-                        0.0
-                    };
+                for (k, (whole, fraction)) in deliveries.iter().copied().enumerate() {
+                    let cell = &mut row[grid.index(0, a, si, k)];
+                    let mut v = *cell;
                     let conversion = ValuePair {
                         dirty: spot * whole + fraction + interest,
                         cash: fraction + interest,
                     };
-                    let priority = contract
-                        .event_book
-                        .conflict_policy
-                        .priority
-                        .iter()
-                        .find(|p| match p {
-                            crate::events::ExerciseConflictPriority::IssuerCall => call.is_some(),
-                            crate::events::ExerciseConflictPriority::HolderPut => put.is_some(),
-                            _ => false,
-                        });
-                    match priority {
-                        Some(crate::events::ExerciseConflictPriority::IssuerCall) => {
-                            let c = call.expect("active call").1;
-                            let mut ceiling = ValuePair::cash(W15JumpJet::from_value(
-                                c.price + if c.clean_price { accrued } else { 0.0 },
-                            ));
-                            if eligible {
-                                ceiling = select_obstacle(ceiling, conversion, true, diag);
+                    if mandatory {
+                        *cell = conversion;
+                        continue;
+                    }
+                    use crate::events::ExerciseConflictPriority::{HolderPut, IssuerCall};
+                    for priority in contract.event_book.conflict_policy.priority.iter().rev() {
+                        match (priority, call, put) {
+                            (IssuerCall, Some(mut ceiling), _) => {
+                                if eligible {
+                                    ceiling = select_obstacle(ceiling, conversion, true, diag);
+                                }
+                                v = select_obstacle(v, ceiling, false, diag);
                             }
-                            v = select_obstacle(v, ceiling, false, diag);
+                            (HolderPut, _, Some(floor)) => {
+                                v = select_obstacle(v, floor, true, diag);
+                            }
+                            _ => {}
                         }
-                        Some(crate::events::ExerciseConflictPriority::HolderPut) => {
-                            let p = put.expect("active put").1;
-                            v = select_obstacle(
-                                v,
-                                ValuePair::cash(W15JumpJet::from_value(
-                                    p.price + if p.clean_price { accrued } else { 0.0 },
-                                )),
-                                true,
-                                diag,
-                            );
-                        }
-                        _ => {}
                     }
                     if eligible {
                         v = select_obstacle(v, conversion, true, diag);
                     }
-                    values[index] = v;
+                    *cell = v;
                 }
             }
         }
@@ -2878,6 +3038,64 @@ fn initial_pair(
         sum + grid.value(values, 0, a, spot, strike) * p
     })
 }
+
+// Today the quote and closing history are observed. Interpolate each
+// continuation before exercise, separately for both outcomes of a reset.
+fn opening_exercise(
+    values: &[ValuePair],
+    grid: TensorGrid<'_>,
+    maps: &ContractMaps<'_>,
+    data: &[FixingData],
+    spot: W15JumpJet,
+    strike: W15JumpJet,
+    diag: &mut W15SolverDiagnostics,
+) -> Result<ValuePair, CbPricingError> {
+    let today = maps.problem.market.valuation_date;
+    let at =
+        |k: W15JumpJet, diag: &mut W15SolverDiagnostics| -> Result<ValuePair, CbPricingError> {
+            let continuation = initial_pair(values, grid, data, spot, k);
+            let mut quote = [continuation];
+            let opening = TensorGrid {
+                spots: &[spot],
+                strikes: &[k],
+                na: 1,
+                nh: 1,
+                ..grid
+            };
+            apply_exercise_obstacles(&mut quote, opening, maps, today, diag)?;
+            if quote[0].dirty.val == continuation.dirty.val
+                && grid.spots.iter().any(|s| {
+                    (spot.val - s.val).abs() <= 64.0 * f64::EPSILON * (1.0 + spot.val.abs())
+                })
+            {
+                for lane in 0..grid.active_lanes {
+                    diag.interpolation_knot[lane] |= spot.d[lane] != 0.0;
+                }
+            }
+            Ok(quote[0])
+        };
+    let Some(fi) = maps.problem.fixings.iter().position(|f| {
+        f.effective_date == today
+            && maps
+                .prepared
+                .history
+                .enabled(0, ClauseOwner::Reset(f.reset_index))
+    }) else {
+        return at(strike, diag);
+    };
+    let (approval, inputs) = fixing_inputs(maps, fi, strike, &data[fi]);
+    let fixed = approval.d.iter().all(|d| *d == 0.);
+    if fixed && approval.val == 0. {
+        return at(strike, diag);
+    }
+    let next = reset_strike_jet(&inputs, diag)?;
+    let approved = at(next, diag)?;
+    if fixed && approval.val == 1. {
+        return Ok(approved);
+    }
+    Ok(at(strike, diag)?.interpolate(approved, approval, grid.active_lanes))
+}
+
 pub fn price_w15_limit_vwap_with_tangents(
     problem: &CbVwapRollingResetProblem<'_>,
     prepared: &PreparedW15LimitVwap,
@@ -2901,11 +3119,26 @@ pub fn price_w15_limit_vwap_with_diagnostics(
     {
         return Err(invalid("invalid W15 tangent request"));
     }
-    for parameter in request.parameters {
+    let mut thresholds = prepared
+        .history
+        .owners
+        .iter()
+        .map(|o| W15JumpJet::from_value(o.rule.threshold))
+        .collect::<Vec<_>>();
+    for (lane, parameter) in request.parameters.iter().enumerate() {
         match *parameter {
             CbVwapRollingResetRiskParameter::Rolling(
                 CbRollingDeliveryRiskParameter::OwnerThresholdMultiplier(i),
-            ) if i >= prepared.history.owners.len() => return Err(invalid("W15 owner selector")),
+            ) => {
+                let owner = crate::resolve::clause_owner_for_trigger_slot(problem.contract, i)?;
+                let position = prepared
+                    .history
+                    .owners
+                    .iter()
+                    .position(|o| o.owner == owner)
+                    .ok_or_else(|| invalid("W15 owner selector"))?;
+                thresholds[position].d[lane] = 1.0;
+            }
             CbVwapRollingResetRiskParameter::AuditedBps { fixing }
             | CbVwapRollingResetRiskParameter::ContractualPriceFloor { fixing }
             | CbVwapRollingResetRiskParameter::CandidateFraction { fixing }
@@ -2916,13 +3149,21 @@ pub fn price_w15_limit_vwap_with_diagnostics(
             }
             CbVwapRollingResetRiskParameter::RealizedTurnover { fixing, session }
             | CbVwapRollingResetRiskParameter::RealizedVolume { fixing, session }
-            | CbVwapRollingResetRiskParameter::FutureVolumeScale { fixing, session }
-                if problem
+            | CbVwapRollingResetRiskParameter::FutureVolumeScale { fixing, session } => {
+                let observation = problem
                     .fixings
                     .get(fixing)
-                    .is_none_or(|f| session >= f.sessions.len()) =>
-            {
-                return Err(invalid("W15 session selector"));
+                    .and_then(|f| f.sessions.get(session))
+                    .ok_or_else(|| invalid("W15 session selector"))?;
+                let future = matches!(
+                    parameter,
+                    CbVwapRollingResetRiskParameter::FutureVolumeScale { .. }
+                );
+                if future == observation.realized.is_some() {
+                    return Err(invalid(
+                        "W15 tangent does not match the session fixing status",
+                    ));
+                }
             }
             CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::Market(
                 JumpRiskParameter::MertonMean
@@ -2955,13 +3196,37 @@ pub fn price_w15_limit_vwap_with_diagnostics(
             .issuer_calls
             .iter()
             .any(|c| c.notice_days != 0)
+        || problem
+            .contract
+            .spec
+            .spec
+            .holder_puts
+            .iter()
+            .any(|p| p.notice_days != 0)
     {
         return Err(CbPricingError::UnsupportedClause(
             "W15 scalar obstacle does not resolve pending/notice claims".into(),
         ));
     }
+    problem.market.validate_for_pricing()?;
     validate_band(prepared.band)?;
     validate_fixings(problem, prepared.band)?;
+    if prepared.history.owners != W15History::owners(problem)?
+        || prepared.history.clocks != W15History::clocks(problem.contract, &prepared.history.owners)
+        || prepared.schedule.len() != problem.fixings.len()
+        || prepared
+            .schedule
+            .iter()
+            .zip(problem.fixings)
+            .any(|((bound, dates), f)| {
+                !bound.same_schedule(f)
+                    || dates.iter().copied().ne(f.sessions.iter().map(|s| s.date))
+            })
+    {
+        return Err(invalid(
+            "W15 prepared trigger history or fixing schedule changed",
+        ));
+    }
     w15_validate_regime_matrix(&prepared.regime_rows)?;
     validate_jump_bins(&prepared.jump_bins)?;
     if prepared.spot_nodes.len() < 2
@@ -3154,244 +3419,171 @@ pub fn price_w15_limit_vwap_with_diagnostics(
         return Err(invalid("invalid W15 pricing coefficients"));
     }
     let as_of = problem.market.valuation_date;
-    let maturity = problem.contract.spec.spec.maturity_date;
-    if maturity < as_of {
-        return Err(invalid("W15 contract already matured"));
+    let contract = problem.contract;
+    let spec = &contract.spec.spec;
+    let maturity = contract.calendar.adjust(
+        spec.maturity_date,
+        ql_time::BusinessDayConvention::Following,
+    )?;
+    let default_date = pending_default_date(contract)?;
+    if default_date.is_some() && !spec.default_terms.policy.deterministic_supported() {
+        return Err(CbPricingError::UnsupportedClause(
+            "W15 requires a supported scheduled default cash settlement".into(),
+        ));
     }
-    let remaining_fraction = |date: Date| {
-        problem
-            .contract
-            .spec
-            .spec
-            .corporate_actions
-            .iter()
-            .filter(|a| a.date() > as_of && a.date() <= date)
-            .filter_map(|a| {
-                if let CorporateAction::PartialRedemption { fraction, .. } = a {
-                    Some(1.0 - fraction)
-                } else {
-                    None
-                }
-            })
-            .product::<f64>()
+    let end = contract
+        .event_book
+        .events
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::MandatoryConversion))
+        .map(|e| e.date)
+        .chain(default_date)
+        .fold(maturity, Date::min);
+    if end < as_of {
+        return Err(invalid("W15 contract already terminated"));
+    }
+    let mut coupons_by_date = BTreeMap::<Date, f64>::new();
+    for coupon in &contract.coupons {
+        if (as_of..=end).contains(&coupon.payment_date) {
+            let amount = coupon
+                .amount
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| invalid("missing or nonfinite W15 coupon amount"))?;
+            *coupons_by_date.entry(coupon.payment_date).or_default() += amount;
+        }
+    }
+    let mut actions_by_date: BTreeMap<Date, Vec<&CorporateAction>> = BTreeMap::new();
+    for action in &spec.corporate_actions {
+        let date = if matches!(action, CorporateAction::PartialRedemption { .. }) {
+            contract
+                .calendar
+                .adjust(action.date(), ql_time::BusinessDayConvention::Following)?
+        } else {
+            action.date()
+        };
+        if date > as_of && date <= end {
+            actions_by_date.entry(date).or_default().push(action);
+        }
+    }
+    for actions in actions_by_date.values_mut() {
+        actions.sort_by_key(|a| (a.canonical_rank(), a.source_id()));
+    }
+    // The grid carries a claim per unit of outstanding principal. A partial
+    // redemption scales later cash only, never the coupon paid at this close.
+    let remaining_after = |date: Date| {
+        contract.outstanding_principal_after_events_at((date - as_of) as f64 / 365.0) / principal
     };
-    let coupon_on = |date: Date| {
-        let amount = problem
-            .contract
-            .coupons
-            .iter()
-            .filter(|c| c.payment_date == date)
-            .filter_map(|c| c.amount)
-            .sum::<f64>();
-        let remaining = remaining_fraction(date);
+    let normalized = |amount: f64, remaining: f64| {
         if remaining > 0.0 {
             amount / remaining
         } else {
             0.0
         }
     };
-    let terminal_cash = principal * problem.contract.spec.spec.maturity_redemption_pct / 100.0
-        + if problem
-            .contract
-            .spec
-            .spec
-            .final_coupon_included_in_redemption
-        {
-            0.0
-        } else {
-            coupon_on(maturity)
-        };
-    let accrued = crate::cashflows::exercise_accrued_amount(
-        &problem.contract.coupons,
-        maturity,
-        problem.contract.spec.spec.face_per_unit,
-    );
-    let mut values = vec![ValuePair::zero(); cells];
-    for (si, spot) in spots.iter().copied().enumerate() {
-        for (k, strike) in strikes.iter().copied().enumerate() {
-            let shares = W15JumpJet::from_value(principal * ratio_multiplier) / strike;
-            let whole = shares.val.floor().max(0.0);
-            let remainder = if problem
-                .contract
-                .spec
-                .spec
-                .conversion
-                .fractional_cash_in_lieu
-            {
-                (shares - whole) * strike
-            } else {
-                W15JumpJet::from_value(0.0)
-            };
-            let interest = if problem.contract.spec.spec.conversion.accrued_interest
-                || problem
-                    .contract
-                    .spec
-                    .spec
-                    .conversion_settlement
-                    .accrued_interest_on_conversion
-            {
-                accrued
-            } else {
-                0.0
-            };
-            let conversion = spot * whole + remainder + interest;
-            let bond_cash = W15JumpJet::from_value(terminal_cash);
-            let pair = if problem.contract.conversion_is_available(maturity)
-                && conversion.val > bond_cash.val
-            {
-                ValuePair {
-                    dirty: conversion,
-                    cash: remainder + interest,
-                }
-            } else {
-                ValuePair::cash(bond_cash)
-            };
-            if problem.contract.conversion_is_available(maturity)
-                && (conversion.val - bond_cash.val).abs()
-                    <= 64.0 * f64::EPSILON * (1.0 + bond_cash.val.abs())
-            {
-                for lane in 0..32 {
-                    diag.obstacle_ties[lane] |= conversion.d[lane] != bond_cash.d[lane];
-                }
-            }
-            for state in 0..5 * grid.nh {
-                for a in 0..grid.na {
-                    values[grid.index(state, a, si, k)] = pair;
-                }
-            }
-        }
-    }
-    constrain_slice(&mut values, &mut diag)?;
-    let mut dates = BTreeSet::from([as_of, maturity]);
-    dates.extend(problem.fixings.iter().map(|f| f.effective_date));
-    dates.extend(
-        problem
-            .fixings
-            .iter()
-            .flat_map(|f| f.sessions.iter().map(|s| s.date)),
-    );
-    dates.extend(problem.future_sessions.iter().map(|s| s.date));
-    dates.extend(problem.contract.coupons.iter().map(|c| c.payment_date));
-    dates.extend(
-        problem
-            .contract
-            .spec
-            .spec
-            .corporate_actions
-            .iter()
-            .map(CorporateAction::date),
-    );
-    dates.extend(
-        problem
-            .contract
-            .spec
-            .spec
-            .issuer_calls
-            .iter()
-            .flat_map(|c| [c.start_date, c.end_date]),
-    );
-    dates.extend(
-        problem
-            .contract
-            .spec
-            .spec
-            .holder_puts
-            .iter()
-            .flat_map(|p| [p.start_date, p.end_date]),
-    );
-    let last_observation = prepared
-        .history
-        .owners
-        .iter()
-        .map(|o| match o.owner {
-            ClauseOwner::Call(i) => problem.contract.spec.spec.issuer_calls[i].end_date,
-            ClauseOwner::Reset(i) => problem.contract.spec.spec.resets[i].effective_date,
-            ClauseOwner::Put(i) => problem.contract.spec.spec.holder_puts[i].end_date,
+    let remaining = remaining_after(maturity);
+    let terminal_cash = if end == maturity {
+        crate::resolve::maturity_redemption_cash(spec, &contract.coupons, principal, |_| {
+            normalized(1.0, remaining)
         })
-        .max()
-        .unwrap_or(as_of);
-    let mut observations = problem
-        .contract
+    } else {
+        0.0
+    };
+    let mut values = vec![ValuePair::cash(W15JumpJet::from_value(terminal_cash)); cells];
+    constrain_slice(&mut values, &mut diag)?;
+    // Settlement may roll to a later exchange date. No additional equity
+    // observation or voluntary exercise belongs to the payment lag.
+    let mut dates = BTreeSet::from([as_of, spec.maturity_date, end]);
+    dates.extend(problem.fixings.iter().map(|f| f.effective_date));
+    dates.extend(coupons_by_date.keys().copied());
+    dates.extend(actions_by_date.keys().copied());
+    let sessions = contract
         .future_exchange_dates
         .iter()
         .copied()
-        .filter(|d| *d <= last_observation)
-        .collect::<BTreeSet<_>>();
-    observations.extend(
-        problem
-            .fixings
-            .iter()
-            .flat_map(|f| f.sessions.iter().filter(|s| s.date > as_of).map(|s| s.date)),
-    );
-    observations.extend(
-        problem
-            .future_sessions
-            .iter()
-            .filter(|s| s.date > as_of)
-            .map(|s| s.date),
-    );
-    let sessions = problem
-        .contract
-        .future_exchange_dates
-        .iter()
-        .chain(&observations)
-        .copied()
-        .filter(|d| *d > as_of && *d <= maturity)
+        .chain(
+            problem
+                .fixings
+                .iter()
+                .flat_map(|f| f.sessions.iter().map(|s| s.date)),
+        )
+        .chain(problem.future_sessions.iter().map(|s| s.date))
+        .filter(|d| *d > as_of && *d <= end && *d <= spec.maturity_date)
         .collect::<BTreeSet<_>>();
     dates.extend(&sessions);
-    if !prepared.history.owners.is_empty() {
-        dates.extend(&observations);
-    }
     let dates = dates
         .into_iter()
-        .filter(|d| *d >= as_of && *d <= maturity)
+        .filter(|d| *d >= as_of && *d <= end)
         .collect::<Vec<_>>();
+    let default_cash = |right: Date, before: f64| {
+        let due = contract
+            .live_events_on(right)
+            .iter()
+            .find(|e| matches!(e.kind, EventKind::Default))
+            .map_or_else(
+                || {
+                    contract.outstanding_principal_after_events_at((right - as_of) as f64 / 365.0)
+                        * spec.default_terms.recovery_rate
+                },
+                |e| e.cash_amount,
+            );
+        let paid = crate::resolve::default_settlement(contract, right, due);
+        ValuePair::cash(W15JumpJet::from_value(normalized(paid, before)))
+    };
     for window in dates.windows(2).rev() {
         let left = window[0];
         let right = window[1];
-        if right != maturity {
-            let coupon = ValuePair::cash(W15JumpJet::from_value(coupon_on(right)));
-            for value in &mut values {
-                *value = *value + coupon;
+        let actions = actions_by_date.get(&right).map_or(&[][..], Vec::as_slice);
+        // Every amortization date is a grid boundary. The left balance
+        // therefore also backs the coupon paid before the next redemption.
+        let before = remaining_after(left);
+        if default_date == Some(right) {
+            values.fill(default_cash(right, before));
+        } else {
+            apply_exercise_obstacles(&mut values, grid, &maps, right, &mut diag)?;
+            for (fi, _) in problem
+                .fixings
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.effective_date == right)
+            {
+                apply_fixing(&mut values, grid, &maps, fi, &data[fi], &mut diag)?;
             }
-            constrain_slice(&mut values, &mut diag)?;
+            if let Some(clocks) = prepared.history.clocks.get(&right) {
+                pull_history(
+                    &mut values,
+                    grid,
+                    &prepared.history,
+                    clocks,
+                    &thresholds,
+                    status_override(problem, right),
+                    &mut diag,
+                )?;
+            }
+            // Redemption cash is paid at the close. Equity/strike ex-maps precede
+            // that session's transport, so the band uses the ex-reference close.
+            for action in actions
+                .iter()
+                .rev()
+                .filter(|a| matches!(a, CorporateAction::PartialRedemption { .. }))
+            {
+                apply_corporate_action_lattice(
+                    &mut values,
+                    action,
+                    grid,
+                    &maps,
+                    principal,
+                    &mut diag,
+                )?;
+            }
+            let coupon = coupons_by_date.get(&right).copied().unwrap_or(0.0);
+            if coupon != 0.0 {
+                let due = ValuePair::cash(W15JumpJet::from_value(normalized(coupon, before)));
+                for v in &mut values {
+                    *v = *v + due;
+                }
+            }
         }
-        apply_exercise_obstacles(&mut values, grid, &maps, right, &mut diag)?;
-        for (fi, _) in problem
-            .fixings
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.effective_date == right)
-        {
-            apply_fixing(&mut values, grid, &maps, fi, &data[fi], &mut diag)?;
-        }
-        if observations.contains(&right) {
-            pull_history(
-                &mut values,
-                grid,
-                prepared,
-                status_override(problem, right),
-                &mut diag,
-            )?;
-        }
-        let mut actions = problem
-            .contract
-            .spec
-            .spec
-            .corporate_actions
-            .iter()
-            .filter(|a| a.date() == right)
-            .collect::<Vec<_>>();
-        actions.sort_by_key(|a| (a.canonical_rank(), a.source_id()));
-        // Redemption cash is paid at the close. Equity/strike ex-maps precede
-        // that session's transport, so the band uses the ex-reference close.
-        for action in actions
-            .iter()
-            .rev()
-            .filter(|a| matches!(a, CorporateAction::PartialRedemption { .. }))
-        {
-            apply_corporate_action_lattice(&mut values, action, grid, &maps, principal, &mut diag)?;
-        }
+        constrain_slice(&mut values, &mut diag)?;
         let session_close = sessions.contains(&right);
         let stock_dt = if session_close {
             let previous_close = sessions
@@ -3473,33 +3665,29 @@ pub fn price_w15_limit_vwap_with_diagnostics(
             grid.active_lanes,
         )?;
         for action in actions
-            .into_iter()
+            .iter()
             .rev()
             .filter(|a| !matches!(a, CorporateAction::PartialRedemption { .. }))
         {
             apply_corporate_action_lattice(&mut values, action, grid, &maps, principal, &mut diag)?;
         }
     }
-    for (fi, _) in problem
-        .fixings
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.effective_date == as_of)
-    {
-        apply_fixing(&mut values, grid, &maps, fi, &data[fi], &mut diag)?;
-    }
-    if maturity != as_of {
-        let coupon = ValuePair::cash(W15JumpJet::from_value(coupon_on(as_of)));
-        for value in &mut values {
-            *value = *value + coupon;
-        }
-    }
-    apply_exercise_obstacles(&mut values, grid, &maps, as_of, &mut diag)?;
-    let mut value0 = initial_pair(&values, grid, &data, spot0, initial_strike);
+    let mut value0 = if default_date == Some(as_of) {
+        default_cash(as_of, remaining_after(as_of))
+    } else {
+        let opening = opening_exercise(
+            &values,
+            grid,
+            &maps,
+            &data,
+            spot0,
+            initial_strike,
+            &mut diag,
+        )?;
+        let coupon = coupons_by_date.get(&as_of).copied().unwrap_or(0.);
+        opening + ValuePair::cash(W15JumpJet::from_value(coupon))
+    };
     constrain_pair(&mut value0, &mut diag)?;
-    let initial_spot_knot = prepared.spot_nodes.iter().any(|s| {
-        (problem.market.spot - s).abs() <= 64.0 * f64::EPSILON * (1.0 + problem.market.spot.abs())
-    });
     let share_fraction = (principal * ratio_multiplier / initial_strike.val).fract();
     let delivery_knot = share_fraction.min(1.0 - share_fraction) <= 64.0 * f64::EPSILON;
     let sensitivities = request
@@ -3512,19 +3700,15 @@ pub fn price_w15_limit_vwap_with_diagnostics(
                 DeliveryDerivativeStatus::NumericalDomainBoundary
             } else if diag.obstacle_ties[lane] {
                 DeliveryDerivativeStatus::ExerciseTie
-            } else if diag.reset_ties[lane] {
+            } else if diag.reset_ties[lane]
+                || diag.interpolation_knot[lane]
+                || (delivery_knot
+                    && initial_strike.d[lane] != 0.0
+                    && value0.dirty.val > value0.cash.val)
+            {
                 DeliveryDerivativeStatus::InterpolationKnot
             } else {
-                status_for_parameter(
-                    parameter,
-                    initial_spot_knot && spot0.d[lane] != 0.0,
-                    delivery_knot
-                        && initial_strike.d[lane] != 0.0
-                        && value0.dirty.val > value0.cash.val
-                        || diag.interpolation_knot[lane],
-                    false,
-                    false,
-                )
+                DeliveryDerivativeStatus::SmoothBranch
             };
             CbVwapRollingResetSensitivity {
                 parameter,

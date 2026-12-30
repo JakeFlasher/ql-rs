@@ -1,6 +1,7 @@
 //! Dated term-IBOR coupons. Forecast deposits and contractual accruals have
 //! separate dates and clocks. A historical fixing is never shortened for a stub.
 use crate::OvernightMarket;
+use crate::overnight_coupon::scaled_cash;
 use ql_ad::{Real, TapeScope};
 use ql_curves::{RateIndex, RateIndexError, YieldTermStructure, forecast_log_growth};
 use ql_time::{BusinessDayConvention, Date, DayCounter, Period, TimeError};
@@ -365,7 +366,7 @@ impl IborCoupon {
             self.validate(market, notional, gearing, spread)?;
             let (fixing, adjusted_fixing) = self.fixings(market, || timing)?;
             let rate = gearing.mul_add(adjusted_fixing, spread);
-            let amount = rate * self.accrual * notional;
+            let amount = scaled_cash(rate, self.accrual, notional);
             if !rate.all_lanes_finite() || !amount.all_lanes_finite() {
                 return Err(IborCouponError::InvalidValue);
             }
@@ -380,7 +381,7 @@ impl IborCoupon {
 
     /// Signed accrued coupon fraction, including ex-coupon treatment, without fixing lookup.
     pub fn signed_accrual_fraction(&self, date: Date) -> Result<Option<f64>, IborCouponError> {
-        crate::dated_swap_helper::ex_coupon_accrual_fraction(
+        ql_curves::ex_coupon_accrual_fraction(
             date,
             self.start,
             self.end,
@@ -389,7 +390,7 @@ impl IborCoupon {
             &self.coupon_dc,
             self.reference,
         )
-        .map_err(|()| IborCouponError::InvalidPeriod)
+        .map_err(|_| IborCouponError::InvalidPeriod)
     }
 
     pub fn accrued_amount<T: Real, C: YieldTermStructure<T> + ?Sized>(
@@ -417,7 +418,7 @@ impl IborCoupon {
                 return Ok(T::zero());
             };
             let (_, adjusted) = self.fixings(market, || timing)?;
-            let amount = gearing.mul_add(adjusted, spread) * fraction * notional;
+            let amount = scaled_cash(gearing.mul_add(adjusted, spread), fraction, notional);
             if !amount.all_lanes_finite() {
                 return Err(IborCouponError::InvalidValue);
             }

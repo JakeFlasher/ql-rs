@@ -17,20 +17,21 @@ use super::qccp_clearing_frtb_bnb::{
     book_scale_and_cost, build_qccp_spec, build_quote_pullback, build_sbm_spec, canonical_f64_bits,
     checked_product, compare_endpoints, compare_jet, compare_qccp, compare_sbm,
     compile_qccp_member_groups, compression_cost, compression_scale, dedup_accounts, dedup_books,
-    dedup_funds, dedup_hedges, dedup_lots, dedup_routes, define_outward_bound,
-    evaluate_problem_leaf_outcome, invalid, iv_fill_u_hull_and_hedge_quad, iv_qccp_k_cm_spec,
-    iv_sbm_charge, map_xva_leaf_err, map_xva_prepare_err, non_finite, precompile_quote_hedges,
-    qccp_report_all_lanes_finite, run_full_grid_bnb_search, run_prefix_search,
+    dedup_funds, dedup_hedges, dedup_lots, dedup_routes, define_outward_bound, eval_qccp_boxed,
+    eval_sbm_boxed, evaluate_problem_leaf_outcome, invalid, iv_fill_u_hull_and_hedge_quad,
+    iv_qccp_k_cm_spec, iv_sbm_charge, map_xva_leaf_err, map_xva_prepare_err, non_finite,
+    precompile_quote_hedges, qccp_cap_status, run_full_grid_bnb_search, run_prefix_search,
     sbm_report_all_lanes_finite, symmetrize_jet, symmetrize_qccp_report, symmetrize_sbm_report,
-    validate_bnb_report_accounting, validate_capital_cap, validate_context_and_hedges,
-    validate_parity_headers, validate_qccp_route_axes,
+    valid_qccp_route, validate_bnb_report_accounting, validate_capital_cap,
+    validate_context_and_hedges, validate_parity_headers, validate_qccp_route_axes,
+    weighted_square,
 };
 use ql_ad::{Dual2, Real};
 use ql_xva::{
     FrtbDrcBucket, FrtbDrcCreditQuality, FrtbDrcError, FrtbDrcInstrumentKind, FrtbDrcPosition,
     FrtbDrcRegulatoryProfile, FrtbDrcReport, FrtbDrcSeniority, FrtbDrcSpec, FrtbSaCompleteError,
     FrtbSbmReport, FrtbSbmSpec, QccpReport, QccpSpec, effective_drc_risk_weight,
-    try_compute_frtb_drc, try_compute_frtb_sa_complete, try_compute_frtb_sbm, try_compute_qccp,
+    try_compute_frtb_drc, try_compute_frtb_sa_complete, try_compute_frtb_sbm,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -813,7 +814,8 @@ fn map_base_drc_position<T: Real, const Q: usize>(
             quarter_year_horizon,
         } => {
             let uk = u[p_idx % Q];
-            let mv = T::from_f64(market_value * pos_scale) * (T::one() + (uk * uk) * 1.0e-6);
+            let mv =
+                T::from_f64(market_value * pos_scale) * (T::one() + weighted_square(uk, 1.0e-6));
             FrtbDrcInstrumentKind::CashEquity {
                 is_long: *is_long,
                 market_value: mv,
@@ -830,10 +832,10 @@ fn map_base_drc_position<T: Real, const Q: usize>(
             let uk0 = u[p_idx % Q];
             let uk1 = u[(p_idx + 1) % Q];
             let face = T::from_f64(face_notional * pos_scale);
-            let dirty =
-                T::from_f64(dirty_market_value * pos_scale) * (T::one() + (uk0 * uk0) * 1.0e-6);
+            let dirty = T::from_f64(dirty_market_value * pos_scale)
+                * (T::one() + weighted_square(uk0, 1.0e-6));
             let opt = T::from_f64(embedded_conversion_option_value * pos_scale)
-                * (T::one() + (uk1 * uk1) * 1.0e-6);
+                * (T::one() + weighted_square(uk1, 1.0e-6));
             FrtbDrcInstrumentKind::ConvertibleBond {
                 is_long: *is_long,
                 debt_seniority: *debt_seniority,
@@ -883,30 +885,12 @@ fn build_drc_spec<T: Real, const Q: usize>(
 }
 
 #[inline(never)]
-fn eval_sbm_boxed<T: Real>(
-    sbm_spec: &FrtbSbmSpec<T>,
-) -> Result<Box<FrtbSbmReport<T>>, FrtbDrcClearingBnbError> {
-    try_compute_frtb_sbm(sbm_spec)
-        .map(Box::new)
-        .map_err(map_xva_leaf_err)
-}
-
-#[inline(never)]
 fn eval_drc_boxed<T: Real>(
     drc_spec: &FrtbDrcSpec<T>,
 ) -> Result<Box<FrtbDrcReport<T>>, FrtbDrcClearingBnbError> {
     try_compute_frtb_drc(drc_spec)
         .map(Box::new)
         .map_err(|e| map_sa_leaf_err(FrtbSaCompleteError::Drc(e)))
-}
-
-#[inline(never)]
-fn eval_qccp_boxed<T: Real>(
-    qccp_spec: &QccpSpec<T>,
-) -> Result<Box<QccpReport<T>>, FrtbDrcClearingBnbError> {
-    try_compute_qccp(qccp_spec)
-        .map(Box::new)
-        .map_err(map_xva_leaf_err)
 }
 
 #[inline(never)]
@@ -934,21 +918,10 @@ fn build_leaf_jets_boxed<T: Real>(
 
     let (qccp_capital, route_capital, cap_status) = if let Some(q_rep) = qccp_box {
         let total_cap = add_boxed::<T>(market_risk_capital.as_ref(), &q_rep.total_k_cm);
-        let status = if q_rep.cap_applied {
-            QccpClearingFrtbCapStatus::CapApplied
-        } else {
-            QccpClearingFrtbCapStatus::NotCapped
-        };
+        let status = qccp_cap_status(q_rep.cap_applied);
         let q_opt = Some(*total_cap);
         (q_opt, total_cap, status)
     } else {
-        let zero = T::zero();
-        let total_cap = add_boxed::<T>(market_risk_capital.as_ref(), &zero);
-        if !total_cap.all_lanes_finite() {
-            return Err(FrtbDrcClearingBnbError::Financial(
-                "non-finite unified FRTB-SA capital".into(),
-            ));
-        }
         (
             None,
             Box::new(*market_risk_capital),
@@ -1116,7 +1089,7 @@ fn check_leaf_scalar<const Q: usize>(
     };
     if let Some(cap) = p.capital_cap {
         let route_bound = outward(route_capital)?;
-        if route_bound.lo() > cap {
+        if route_capital > cap {
             return Ok(ClearingScalarLeaf::Infeasible {
                 route_lo: route_bound.lo(),
             });
@@ -1342,6 +1315,8 @@ fn iv_drc_charge<const Q: usize>(
         let mut weighted_short = Iv::point(0.0);
 
         for obligor in &bucket.obligors {
+            let mut gross_long = Iv::point(0.0);
+            let mut gross_short = Iv::point(0.0);
             let mut rem_long = [Iv::point(0.0); 4];
             let mut rem_short = [Iv::point(0.0); 4];
 
@@ -1362,7 +1337,7 @@ fn iv_drc_charge<const Q: usize>(
                     }
                     PrecompiledBaseDrcKind::CashEquity { market_value } => {
                         let uk = u_hull[bp.quote_idx_0];
-                        let factor = Iv::point(1.0).add(uk.square().mul(Iv::point(1.0e-6)));
+                        let factor = Iv::point(1.0).add(uk.weighted_square(1.0e-6));
                         Iv::point(market_value).mul(pos_scale_iv).mul(factor)
                     }
                     PrecompiledBaseDrcKind::ConvertibleBond {
@@ -1375,13 +1350,13 @@ fn iv_drc_charge<const Q: usize>(
                         let face_iv = Iv::point(face_notional).mul(pos_scale_iv);
                         let dirty_iv = Iv::point(dirty_market_value)
                             .mul(pos_scale_iv)
-                            .mul(Iv::point(1.0).add(uk0.square().mul(Iv::point(1.0e-6))));
+                            .mul(Iv::point(1.0).add(uk0.weighted_square(1.0e-6)));
                         let opt_iv = Iv::point(embedded_conversion_option_value)
                             .mul(pos_scale_iv)
-                            .mul(Iv::point(1.0).add(uk1.square().mul(Iv::point(1.0e-6))));
-                        let bond_floor_iv = dirty_iv.sub(opt_iv);
-                        let bond_mtm_iv = bond_floor_iv.sub(face_iv);
-                        face_iv.mul(Iv::point(bp.lgd)).add(bond_mtm_iv)
+                            .mul(Iv::point(1.0).add(uk1.weighted_square(1.0e-6)));
+                        dirty_iv
+                            .sub(opt_iv)
+                            .add(face_iv.mul(Iv::point(bp.lgd - 1.)))
                     }
                 };
                 let clamped = iv_certify_max_zero(raw_iv);
@@ -1390,8 +1365,10 @@ fn iv_drc_charge<const Q: usize>(
                 }
                 let scaled = clamped.mul(Iv::point(bp.w_mat));
                 if bp.is_long {
+                    gross_long = gross_long.add(scaled);
                     rem_long[bp.seniority_rank] = rem_long[bp.seniority_rank].add(scaled);
                 } else {
+                    gross_short = gross_short.add(scaled);
                     rem_short[bp.seniority_rank] = rem_short[bp.seniority_rank].add(scaled);
                 }
             }
@@ -1409,9 +1386,14 @@ fn iv_drc_charge<const Q: usize>(
                     return Iv::Uncertified;
                 }
                 let scaled = clamped.mul(Iv::point(leg.w_mat));
+                gross_short = gross_short.add(scaled);
                 rem_short[leg.seniority_rank] = rem_short[leg.seniority_rank].add(scaled);
             }
 
+            // Gross JTD is itself a checked output, even for fully netted positions.
+            if matches!(gross_long, Iv::Uncertified) || matches!(gross_short, Iv::Uncertified) {
+                return Iv::Uncertified;
+            }
             for l in (0..4).rev() {
                 for s in (0..=l).rev() {
                     let (Iv::Finite { lo: l_lo, hi: l_hi }, Iv::Finite { lo: s_lo, hi: s_hi }) =
@@ -1458,16 +1440,32 @@ fn iv_drc_charge<const Q: usize>(
             weighted_short = weighted_short.add(net_abs_short.mul(rw_iv));
         }
 
-        let denom = sum_long.add(sum_abs_short);
+        let (numerator, denom) = match sum_long.add(sum_abs_short) {
+            Iv::Uncertified => {
+                let half = Iv::point(0.5);
+                let l = sum_long.mul(half);
+                (l, l.add(sum_abs_short.mul(half)))
+            }
+            total => (sum_long, total),
+        };
         let wts = match denom {
             Iv::Finite { lo: 0.0, hi: 0.0 } => Iv::point(0.0),
-            Iv::Finite { lo, .. } if lo > 0.0 => match sum_long.div(denom) {
+            Iv::Finite { lo, .. } if lo > 0.0 => match numerator.div(denom) {
                 Iv::Finite { lo: wlo, hi: whi } => Iv::raw(wlo.max(0.0), whi.min(1.0)),
                 Iv::Uncertified => return Iv::Uncertified,
             },
             _ => return Iv::Uncertified,
         };
-        let raw_bucket = weighted_long.sub(wts.mul(weighted_short));
+        let uniform_rw = bucket
+            .obligors
+            .first()
+            .map(|o| o.default_risk_weight)
+            .filter(|&rw| bucket.obligors.iter().all(|o| o.default_risk_weight == rw));
+        let raw_bucket = if let Some(rw) = uniform_rw {
+            sum_long.mul(wts).mul(Iv::point(rw))
+        } else {
+            weighted_long.sub(wts.mul(weighted_short))
+        };
         let bucket_drc = iv_certify_max_zero(raw_bucket);
         if matches!(bucket_drc, Iv::Uncertified) {
             return Iv::Uncertified;
@@ -1475,6 +1473,9 @@ fn iv_drc_charge<const Q: usize>(
         total_drc = total_drc.add(bucket_drc);
     }
 
+    if matches!(total_drc.mul(Iv::point(12.5)), Iv::Uncertified) {
+        return Iv::Uncertified;
+    }
     total_drc
 }
 
@@ -1724,10 +1725,29 @@ fn validate_report<const Q: usize>(
         r.pruned_leaves,
         r.uncertified_nodes,
         r.status,
-        r.winner.is_some(),
+        r.winner.as_ref().map(|w| w.decision.rank),
+        r.incumbent_enclosure.is_some(),
         r.search_domain_lower_bound,
     )?;
     if let Some(w) = &r.winner {
+        validate_context_and_hedges::<Q>(
+            &r.context,
+            std::slice::from_ref(&w.decision.quote_hedge_coordinates),
+            false,
+            true,
+        )?;
+        let gross_long = w
+            .drc
+            .obligors
+            .iter()
+            .map(|o| o.gross_long_jtd.val)
+            .sum::<f64>();
+        let gross_short = w
+            .drc
+            .obligors
+            .iter()
+            .map(|o| o.gross_abs_short_jtd.val)
+            .sum::<f64>();
         let drc_finite = w.drc.total_drc.all_lanes_finite()
             && w.drc.total_rwa.all_lanes_finite()
             && w.drc.positions.iter().all(|p| {
@@ -1761,36 +1781,22 @@ fn validate_report<const Q: usize>(
                 .market_risk_enclosure
                 .contains(w.market_risk_capital.val())
             || !w.drc_enclosure.contains(w.drc.total_drc.val())
-            || w.qccp
-                .as_ref()
-                .is_some_and(|q| !qccp_report_all_lanes_finite(q))
+            || w.decision.overlay_id.trim().is_empty()
+            || w.drc_gross_long_jtd.val != gross_long
+            || w.drc_gross_abs_short_jtd.val != gross_short
+            || w.market_risk_capital.val
+                != w.sbm.charge.val + w.sbm.rrao.total.val + w.drc.total_drc.val
+            || !w.financial_bits_equal
+            || !valid_qccp_route(
+                w.decision.route,
+                w.cap_status,
+                w.market_risk_capital.val,
+                w.qccp.as_ref(),
+                w.qccp_capital.as_ref(),
+                w.qccp_enclosure.map(|e| e.endpoints()),
+            )
         {
             return invalid("winner financial identity or enclosure failed");
-        }
-        if !w.financial_bits_equal {
-            return invalid("winner scalar/AD financial parity failed");
-        }
-        match w.decision.route {
-            QccpClearingFrtbRoute::Bilateral => {
-                if w.qccp.is_some()
-                    || w.qccp_capital.is_some()
-                    || w.qccp_enclosure.is_some()
-                    || w.cap_status != QccpClearingFrtbCapStatus::NotApplicable
-                {
-                    return invalid("bilateral winner carries unexpected QCCP state");
-                }
-            }
-            QccpClearingFrtbRoute::Qccp => {
-                let Some(ref q) = w.qccp_capital else {
-                    return invalid("QCCP winner missing qccp_capital");
-                };
-                if w.qccp.is_none()
-                    || !q.all_lanes_finite()
-                    || w.qccp_enclosure.is_none_or(|e| !e.contains(q.val()))
-                {
-                    return invalid("QCCP capital enclosure failed");
-                }
-            }
         }
         if r.incumbent_enclosure
             .is_none_or(|e| !e.contains(w.objective.val()))

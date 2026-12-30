@@ -136,3 +136,114 @@ fn zero_reset_discount_is_not_an_independent_tape_input_and_nested_error_restore
     let val = input * input + TapeVar::one();
     assert_eq!(g.stop().unwrap().gradient_from(val).gradient(input), 4.);
 }
+
+#[test]
+fn signed_coupon_exposure_is_retained_with_zero_or_nonzero_net_cash() {
+    type J = ql_ad::Dual<1>;
+    let t = [0., 0.5, 1.];
+    let tau = [0.5; 2];
+    let grid = TenorEvolutionGrid::new(&t, &[0.5]).unwrap();
+    let m = grid
+        .clone()
+        .bind(vec![
+            ForwardStep::new(&tau, ForwardDynamics::Normal, 1, &[0.; 2], 1, 2).unwrap(),
+        ])
+        .unwrap();
+    let active = grid
+        .bind(vec![
+            ForwardStep::new(&tau, ForwardDynamics::Normal, 1, &[J::zero(); 2], 1, 2).unwrap(),
+        ])
+        .unwrap();
+    fn book<T: Real>(tiny: f64, last: f64) -> MarketCouponBook<T> {
+        MarketCouponBook::new(
+            [(1., 0.), (tiny, 0.), (-1., last)]
+                .map(|(face, strike)| ForwardCoupon {
+                    fixing: 0,
+                    payment: TenorPayment::AtNotice,
+                    face: T::from_f64(face),
+                    accrual: 1.,
+                    strike: T::from_f64(strike),
+                    kind: ForwardCouponKind::Forward,
+                })
+                .to_vec(),
+        )
+        .unwrap()
+    }
+    let tiny = 2f64.powi(-60);
+    for (forward, last, price) in [(0., 0., 0.), (0.125, 0., 0.125 * tiny), (0.125, 0.25, 0.25)] {
+        // F + tiny*F - (F-last) has the same slope for all three choices.
+        let path = MarketModelPath::new(&t, &tau, &[forward, 0.], 1.).unwrap();
+        let adj = book(tiny, last)
+            .path_adjoint(
+                &path,
+                MarketModelDriver::Forward(&m, ForwardScheme::Euler),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(adj.price, price);
+        assert_eq!(adj.forwards, [tiny, 0.]);
+        let path = MarketModelPath::new(&t, &tau, &[J::variable(forward, 0), J::zero()], J::one())
+            .unwrap();
+        let result = book(tiny, last)
+            .price_with_risk(
+                &path,
+                MarketModelDriver::Forward(&active, ForwardScheme::Euler),
+                2,
+                7,
+            )
+            .unwrap()
+            .total;
+        assert_eq!(result.price.mean, price);
+        assert_eq!(result.directions[0].mean, tiny);
+        assert_eq!(result.directions[0].standard_error, 0.);
+    }
+}
+
+#[test]
+fn positive_coupon_faces_can_offset_through_discounting() {
+    let t = [0., 1., 2.];
+    let tau = [1.; 2];
+    let grid = TenorEvolutionGrid::new(&t, &[1.]).unwrap();
+    let m = grid
+        .bind(vec![
+            ForwardStep::new(&tau, ForwardDynamics::Normal, 1, &[0.; 2], 1, 2).unwrap(),
+        ])
+        .unwrap();
+    // At F=0 the derivative of F + tiny*F + (F+2)/(1+F) is tiny.
+    // Test a small face, a short accrual and a distant payment separately.
+    let tiny = 2f64.powi(-60);
+    use TenorPayment::{AtNotice, Bond};
+    for (face, accrual, payment, next) in [
+        (tiny, 1., AtNotice, 0.),
+        (1., tiny, AtNotice, 0.),
+        (1., 1., Bond(2), 1. / tiny),
+    ] {
+        let initial = MarketModelPath::new(&t, &tau, &[0., next], 1.).unwrap();
+        let mut coupons = [
+            (1., 1., 0., AtNotice),
+            (face, accrual, 0., payment),
+            (1., 1., -2., Bond(1)),
+        ]
+        .map(|(face, accrual, strike, payment)| ForwardCoupon {
+            fixing: 0,
+            payment,
+            face,
+            strike,
+            accrual,
+            kind: ForwardCouponKind::Forward,
+        });
+        for _ in 0..3 {
+            let risk = MarketCouponBook::new(coupons.to_vec())
+                .unwrap()
+                .path_adjoint(
+                    &initial,
+                    MarketModelDriver::Forward(&m, ForwardScheme::Euler),
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(risk.price, 2.);
+            assert_eq!(risk.forwards, [tiny, 0.]);
+            coupons.rotate_left(1);
+        }
+    }
+}

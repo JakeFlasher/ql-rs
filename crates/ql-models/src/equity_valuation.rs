@@ -1,4 +1,8 @@
 use ql_ad::Real;
+use ql_math::{
+    ou_moments::decay_ratio,
+    scaled_math::{log_ratio, mul_ratio},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PenmanReoiOhlsonJuettnerSpec<T: Real = f64> {
@@ -30,41 +34,80 @@ pub struct PenmanReoiOhlsonJuettnerReport<T: Real = f64> {
     pub ohlson_juettner_implied_cost_of_equity: T,
 }
 
+struct PenmanReturns<T> {
+    rnoa: T,
+    nbc: T,
+    flev: T,
+    spread: T,
+    roe: T,
+    error: T,
+}
+
+// Preserve the compatibility fallback only outside the positive denominator domain.
+pub(crate) fn positive_or<T: Real>(x: T, fallback: f64) -> T {
+    if x.val() <= 0. {
+        T::from_f64(fallback)
+    } else {
+        x
+    }
+}
+
+fn penman_returns<T: Real>(noa: T, nfo: T, income: T, expense: T) -> PenmanReturns<T> {
+    let common_equity = positive_or(noa - nfo, 1e-12);
+    let rnoa = income / noa;
+    // Net financial assets make both leverage and net financing expense negative.
+    // Use zero borrowing cost at zero debt and compute ROE directly even there.
+    let nbc = if nfo.val() == 0. {
+        T::zero()
+    } else {
+        expense / nfo
+    };
+    let flev = nfo / common_equity;
+    let spread = rnoa - nbc;
+    let roe = (income - expense) / common_equity;
+    let error = (roe - (rnoa + flev * spread)).abs();
+    PenmanReturns {
+        rnoa,
+        nbc,
+        flev,
+        spread,
+        roe,
+        error,
+    }
+}
+
 pub fn evaluate_penman_reoi_and_ohlson_juettner_aeg_valuation<T: Real>(
     s: &PenmanReoiOhlsonJuettnerSpec<T>,
 ) -> PenmanReoiOhlsonJuettnerReport<T> {
-    let noa = s.net_operating_assets_0.max_val(T::from_f64(1e-12));
+    let noa = positive_or(s.net_operating_assets_0, 1e-12);
     let nfo = s.net_financial_obligations_0;
-    let cse = (noa - nfo).max_val(T::from_f64(1e-12));
-    let rnoa = s.operating_income_after_tax_1 / noa;
-    let nbc = s.net_financial_expense_after_tax_1 / nfo.abs().max_val(T::from_f64(1e-12));
-    let flev = nfo / cse;
-    let spread = rnoa - nbc;
-    let roe = rnoa + flev * spread;
-    let roe_direct = (s.operating_income_after_tax_1 - s.net_financial_expense_after_tax_1) / cse;
+    let returns = penman_returns(
+        noa,
+        nfo,
+        s.operating_income_after_tax_1,
+        s.net_financial_expense_after_tax_1,
+    );
     let reoi1 = s.operating_income_after_tax_1 - s.wacc * noa;
     let noa1 = noa * (T::one() + s.terminal_reoi_growth);
     let reoi2 = s.operating_income_after_tax_2 - s.wacc * noa1;
-    let rw = s.wacc.max_val(T::from_f64(1e-8));
+    let rw = positive_or(s.wacc, 1e-8);
     let one_plus_rw = T::one() + rw;
     let ev = noa
         + reoi1 / one_plus_rw
-        + reoi2 / (one_plus_rw * (rw - s.terminal_reoi_growth).max_val(T::from_f64(1e-8)));
+        + reoi2 / (one_plus_rw * positive_or(rw - s.terminal_reoi_growth, 1e-8));
     let g = s.perpetual_aeg_growth;
-    let p0_safe = s.current_share_price.max_val(T::from_f64(1e-12));
-    let a = (g + s.forward_dps_1 / p0_safe) / T::from_f64(2.0);
-    let growth_component =
-        (s.forward_eps_2 - s.forward_eps_1) / s.forward_eps_1.max_val(T::from_f64(1e-12)) - g;
-    let disc = (a * a + s.forward_eps_1 / p0_safe * growth_component)
-        .max_val(T::zero())
-        .sqrt();
+    let p0 = positive_or(s.current_share_price, 1e-12);
+    let a = (g + s.forward_dps_1 / p0) * 0.5;
+    // Cancel EPS1 before evaluating the abnormal earnings growth term.
+    let growth = s.forward_eps_2 - s.forward_eps_1 - g * s.forward_eps_1;
+    let disc = (a * a + growth / p0).max_val(T::zero()).sqrt();
     PenmanReoiOhlsonJuettnerReport {
-        return_on_net_operating_assets_rnoa: rnoa,
-        net_borrowing_cost_nbc: nbc,
-        financial_leverage_flev: flev,
-        operating_spread: spread,
-        penman_roe: roe,
-        dupont_identity_conservation_error: (roe_direct - roe).abs(),
+        return_on_net_operating_assets_rnoa: returns.rnoa,
+        net_borrowing_cost_nbc: returns.nbc,
+        financial_leverage_flev: returns.flev,
+        operating_spread: returns.spread,
+        penman_roe: returns.roe,
+        dupont_identity_conservation_error: returns.error,
         residual_operating_income_1: reoi1,
         reoi_enterprise_value: ev,
         reoi_intrinsic_equity_value: ev - nfo,
@@ -77,6 +120,8 @@ pub struct DamodaranRdCapitalizationRealOptionSpec<T: Real = f64> {
     pub reported_invested_capital: T,
     pub effective_tax_rate: T,
     pub current_rd_expense: T,
+    /// Prior annual expenses, newest first. The number of years sets
+    /// the amortization life, excluding the current expense.
     pub historical_rd_expenses: Vec<T>,
     pub patent_project_pv: T,
     pub patent_development_cost: T,
@@ -98,6 +143,13 @@ pub struct DamodaranRdCapitalizationRealOptionReport<T: Real = f64> {
     pub abandonment_put_option_value: T,
     pub total_strategic_expanded_npv: T,
 }
+/// Damodaran’s immediate tax-expensing convention (Investment Valuation,
+/// Illustration 10.3). Book capitalization leaves cash tax unchanged, so the
+/// full expense less amortization adjusts after-tax earnings. Deferred tax
+/// deductions would require a separate tax schedule.
+///
+/// The delay and abandonment rights are priced as separate European options
+/// on the project with a cost of delay of 1 / patent life.
 pub fn evaluate_damodaran_rd_capitalization_and_patent_real_option<T: Real>(
     s: &DamodaranRdCapitalizationRealOptionSpec<T>,
 ) -> DamodaranRdCapitalizationRealOptionReport<T> {
@@ -112,33 +164,36 @@ pub fn evaluate_damodaran_rd_capitalization_and_patent_real_option<T: Real>(
         .copied()
         .fold(T::zero(), |x, y| x + y)
         / (l as f64);
-    let e = s.reported_ebit + s.current_rd_expense - amort;
+    let adjustment = s.current_rd_expense - amort;
+    let e = s.reported_ebit + adjustment;
     let ic = s.reported_invested_capital + a;
-    let rat = T::one() - s.effective_tax_rate;
-    let q = T::one() / s.patent_life_years;
-    let v = s.patent_project_pv;
-    let k = s.patent_development_cost;
+    let nopat = (T::one() - s.effective_tax_rate) * s.reported_ebit;
     let t = s.patent_life_years;
-    let vol = s.project_volatility;
-    let sqrt_t = t.sqrt();
-    let vol_sqrt_t = vol * sqrt_t;
-    let df_q = (-q * t).exp();
-    let df_r = (-s.risk_free_rate * t).exp();
-    let drift_t = (s.risk_free_rate - q + T::from_f64(0.5) * vol * vol) * t;
-    let d1 = ((v / k).ln() + drift_t) / vol_sqrt_t;
-    let d2 = d1 - vol_sqrt_t;
-    let call = v * df_q * d1.norm_cdf() - k * df_r * d2.norm_cdf();
-    let lq = s.abandonment_salvage_value.max_val(T::from_f64(1e-8));
-    let pd1 = ((v / lq).ln() + drift_t) / vol_sqrt_t;
-    let pd2 = pd1 - vol_sqrt_t;
-    let put = lq * df_r * (-pd2).norm_cdf() - v * df_q * (-pd1).norm_cdf();
+    let q = T::one() / t;
+    let option = |strike, is_call| {
+        ql_vol::black_scholes_price(
+            s.patent_project_pv,
+            strike,
+            s.project_volatility,
+            t,
+            s.risk_free_rate,
+            q,
+            is_call,
+        )
+    };
+    let call = option(s.patent_development_cost, true);
+    let put = if s.abandonment_salvage_value.val() <= 0. {
+        T::zero()
+    } else {
+        option(s.abandonment_salvage_value, false)
+    };
     DamodaranRdCapitalizationRealOptionReport {
         unamortized_research_asset: a,
         current_rd_amortization: amort,
         adjusted_operating_ebit: e,
         adjusted_invested_capital: ic,
-        reported_after_tax_roic: rat * s.reported_ebit / s.reported_invested_capital,
-        rd_adjusted_after_tax_roic: rat * e / ic,
+        reported_after_tax_roic: nopat / s.reported_invested_capital,
+        rd_adjusted_after_tax_roic: (nopat + adjustment) / ic,
         delay_cost_dividend_yield: q,
         patent_commercialization_option_value: call,
         abandonment_put_option_value: put,
@@ -169,10 +224,12 @@ pub struct MasColellCochraneArrowDebreuSdfReport<T: Real = f64> {
 pub fn evaluate_mascolell_cochrane_arrow_debreu_sdf<T: Real>(
     s: &MasColellCochraneArrowDebreuSdfSpec<T>,
 ) -> MasColellCochraneArrowDebreuSdfReport<T> {
-    let m: [T; 3] = std::array::from_fn(|i| {
-        s.subjective_discount_beta * s.consumption_growth_ratios[i].pow(-s.crra_risk_aversion_gamma)
+    let gamma = s.crra_risk_aversion_gamma;
+    let growth = s.consumption_growth_ratios;
+    let utility = growth.map(|x| x.pow(-gamma));
+    let psi: [T; 3] = std::array::from_fn(|i| {
+        s.state_probabilities[i] * (s.subjective_discount_beta * utility[i])
     });
-    let psi: [T; 3] = std::array::from_fn(|i| s.state_probabilities[i] * m[i]);
     let p = psi.iter().copied().fold(T::zero(), |a, x| a + x);
     let rf = T::one() / p;
     let q: [T; 3] = std::array::from_fn(|i| psi[i] / p);
@@ -182,30 +239,49 @@ pub fn evaluate_mascolell_cochrane_arrow_debreu_sdf<T: Real>(
         ep_raw += s.state_probabilities[i] * s.equity_payoff_states[i];
         ep += psi[i] * s.equity_payoff_states[i];
     }
-    let ep_safe = ep.max_val(T::from_f64(1e-12));
+    let ep_safe = positive_or(ep, 1e-12);
     let er = ep_raw / ep_safe;
-    let cov = T::one() - p * er;
-    let prem = -rf * cov;
-    let vm = s
-        .state_probabilities
+
+    // The common discount cancels in M/E[M], and a common payoff unit
+    // cancels in Sharpe. Remove both before squaring differences. The
+    // decay ratio divides the utility difference by γ analytically.
+    let utility_mean = (0..3).fold(T::zero(), |a, i| a + s.state_probabilities[i] * utility[i]);
+    let cash_scale = s
+        .equity_payoff_states
         .iter()
-        .enumerate()
-        .map(|(i, pr)| *pr * (m[i] - p) * (m[i] - p))
-        .fold(T::zero(), |a, x| a + x)
-        .sqrt();
-    let vr = s
-        .state_probabilities
-        .iter()
-        .enumerate()
-        .map(|(i, pr)| {
-            let ri = s.equity_payoff_states[i] / ep_safe;
-            *pr * (ri - er) * (ri - er)
-        })
-        .fold(T::zero(), |a, x| a + x)
-        .sqrt()
-        .max_val(T::from_f64(1e-12));
-    let sharpe = ((er - rf) * (er - rf) + T::from_f64(1e-30)).sqrt() / vr;
-    let vm_over_p = vm / p;
+        .map(|x| x.val().abs())
+        .fold(0., f64::max);
+    let cash_scale = if cash_scale == 0. { 1. } else { cash_scale };
+    let mut vm = T::zero();
+    let mut vr = T::zero();
+    let mut cov = T::zero();
+    for i in 0..3 {
+        for j in i + 1..3 {
+            let weight = s.state_probabilities[i] * s.state_probabilities[j];
+            let d = log_ratio(growth[j], growth[i]);
+            let gap = gamma * d;
+            let dm = if gap.val() > 0. {
+                d * decay_ratio(gap) * (utility[i] / utility_mean)
+            } else {
+                d * decay_ratio(-gap) * (utility[j] / utility_mean)
+            };
+            let dr = (s.equity_payoff_states[i] - s.equity_payoff_states[j]) / cash_scale;
+            vm += weight * dm * dm;
+            vr += weight * dr * dr;
+            cov += weight * dm * dr;
+        }
+    }
+    let prem = -cov * gamma * (T::from_f64(cash_scale) / ep_safe);
+    let sharpe = if vr.val() == 0. {
+        T::zero()
+    } else {
+        (-cov * gamma).abs() / vr.sqrt()
+    };
+    let vm_over_p = if vm.val() == 0. || gamma.val() == 0. {
+        T::zero()
+    } else {
+        vm.sqrt() * gamma.abs()
+    };
     MasColellCochraneArrowDebreuSdfReport {
         arrow_debreu_state_prices: psi,
         risk_neutral_probabilities_q: q,
@@ -252,13 +328,24 @@ pub fn evaluate_koller_mckinsey_kvd_dcf_and_eva_valuation<T: Real>(
 ) -> KollerMckinseyKvdEvaValuationReport<T> {
     let roic1 = s.noplat_1 / s.invested_capital_0;
     let ir = s.perpetual_growth_g / s.ronic;
-    let fcf1 = s.noplat_1 * (T::one() - ir);
-    let spread = (s.wacc - s.perpetual_growth_g).max_val(T::from_f64(1e-8));
-    let v_dcf = fcf1 / spread;
-    let eva1 = s.invested_capital_0 * (roic1 - s.wacc);
-    let v_eva = s.invested_capital_0
-        + eva1 / s.wacc
-        + (s.noplat_1 * ir * (s.ronic - s.wacc)) / (s.wacc * spread);
+    let g = s.perpetual_growth_g;
+    let gap = s.ronic - g;
+    let fcf1 = mul_ratio(s.noplat_1, gap, s.ronic);
+    let spread = positive_or(s.wacc - g, 1e-8);
+    let eva1 = (-s.wacc).mul_add(s.invested_capital_0, s.noplat_1);
+    // Capital + PV(EVA) has a removable singularity at WACC = 0.
+    // (WACC − g) + IR·(RONIC − WACC) = WACC·(1 − IR).
+    let v_eva = if ir.val().is_finite() {
+        mul_ratio(s.noplat_1, gap / s.ronic, spread)
+    } else {
+        mul_ratio(s.noplat_1, gap / spread, s.ronic)
+    };
+    // Discount before rounding when the first cash flow is subnormal.
+    let v_dcf = if fcf1.val().is_normal() {
+        fcf1 / spread
+    } else {
+        v_eva
+    };
     let diff = v_dcf - v_eva;
     KollerMckinseyKvdEvaValuationReport {
         existing_roic_1: roic1,
@@ -267,21 +354,10 @@ pub fn evaluate_koller_mckinsey_kvd_dcf_and_eva_valuation<T: Real>(
         economic_profit_eva_1: eva1,
         kvd_dcf_enterprise_value: v_dcf,
         economic_profit_eva_enterprise_value: v_eva,
-        dcf_eva_equivalence_error: (diff * diff + T::from_f64(1e-30)).sqrt(),
+        dcf_eva_equivalence_error: diff.abs(),
         ev_to_invested_capital_multiple: v_dcf / s.invested_capital_0,
         intrinsic_share_price: (v_dcf - s.net_debt) / s.diluted_shares,
     }
-}
-
-#[inline]
-fn evaluate_penman_nissim_dupont_and_reoi_valuation_smax<T: Real>(a: T, b: T) -> T {
-    let d = a - b;
-    T::from_f64(0.5) * (a + b + (d * d + T::from_f64(1e-16)).sqrt())
-}
-
-#[inline]
-fn evaluate_penman_nissim_dupont_and_reoi_valuation_smooth_ind<T: Real>(z: T) -> T {
-    T::one() / (T::one() + (-z).exp())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -315,46 +391,35 @@ pub struct PenmanNissimDuPontReoiValuationReport<T: Real = f64> {
 pub fn evaluate_penman_nissim_dupont_and_reoi_valuation<T: Real>(
     spec: &PenmanNissimDuPontReoiValuationSpec<T>,
 ) -> PenmanNissimDuPontReoiValuationReport<T> {
-    let noa0 = spec.net_operating_assets_0.max_val(T::from_f64(1e-6));
-    let nfo0 = spec.net_financial_obligations_0.max_val(T::from_f64(1e-6));
-    let cse0 = (noa0 - nfo0).max_val(T::from_f64(1e-6));
-    let sales1 = spec.sales_revenue_1.max_val(T::from_f64(1e-6));
+    let noa0 = positive_or(spec.net_operating_assets_0, 1e-6);
+    let nfo0 = spec.net_financial_obligations_0;
+    let sales1 = positive_or(spec.sales_revenue_1, 1e-6);
     let oi1 = spec.after_tax_operating_income_1;
-    let nfe1 = spec.after_tax_net_financial_expense_1;
+    let returns = penman_returns(noa0, nfo0, oi1, spec.after_tax_net_financial_expense_1);
 
-    let pm = oi1 / sales1;
-    let ato = sales1 / noa0;
-    let rnoa = pm * ato;
-    let nbc = nfe1 / nfo0;
-    let flev = nfo0 / cse0;
-    let spread = rnoa - nbc;
-    let roe_direct = (oi1 - nfe1) / cse0;
-    let roe_np = rnoa + flev * spread;
-    let d_roe = roe_direct - roe_np;
-    let roe_err = (d_roe * d_roe + T::from_f64(1e-30)).sqrt();
-
-    let denom =
-        (spec.required_return_operations_rho - spec.perpetual_growth_g).max_val(T::from_f64(1e-6));
+    let denom = positive_or(
+        spec.required_return_operations_rho - spec.perpetual_growth_g,
+        1e-6,
+    );
     let reoi1 = oi1 - spec.required_return_operations_rho * noa0;
     let v_reoi = noa0 + reoi1 / denom;
     let fcf1 = oi1 - spec.perpetual_growth_g * noa0;
     let v_fcf = fcf1 / denom;
     let d_val = v_reoi - v_fcf;
-    let val_err = (d_val * d_val + T::from_f64(1e-30)).sqrt();
 
     PenmanNissimDuPontReoiValuationReport {
-        operating_profit_margin_pm: pm,
-        asset_turnover_ato: ato,
-        return_on_net_operating_assets_rnoa: rnoa,
-        net_borrowing_cost_nbc: nbc,
-        financial_leverage_flev: flev,
-        operating_spread: spread,
-        return_on_common_equity_roe: roe_direct,
-        dupont_roe_conservation_error: roe_err,
+        operating_profit_margin_pm: oi1 / sales1,
+        asset_turnover_ato: sales1 / noa0,
+        return_on_net_operating_assets_rnoa: returns.rnoa,
+        net_borrowing_cost_nbc: returns.nbc,
+        financial_leverage_flev: returns.flev,
+        operating_spread: returns.spread,
+        return_on_common_equity_roe: returns.roe,
+        dupont_roe_conservation_error: returns.error,
         residual_operating_income_1: reoi1,
         reoi_enterprise_value: v_reoi,
         fcf_enterprise_value: v_fcf,
-        reoi_fcf_equivalence_error: val_err,
+        reoi_fcf_equivalence_error: d_val.abs(),
         intrinsic_common_equity_value: v_reoi - nfo0,
     }
 }
@@ -373,64 +438,64 @@ pub struct LjungqvistSargentMccallSearchReport<T: Real = f64> {
     pub bellman_lifetime_value: T,
     pub option_value_of_waiting: T,
     pub acceptance_probability_per_period: T,
+    /// Reciprocal acceptance probability, with the historical one-million fallback at zero.
     pub expected_stopping_duration_periods: T,
     pub bellman_reservation_residual: T,
 }
 
+/// Solve the four-state Bellman equation for a discount factor below one.
+/// A tied offer receives half its probability, matching the previous smooth indicator at zero.
 pub fn evaluate_ljungqvist_sargent_mccall_bellman_search<T: Real>(
     spec: &LjungqvistSargentMccallSearchSpec<T>,
 ) -> LjungqvistSargentMccallSearchReport<T> {
-    let p_sum = (spec.offer_probabilities[0]
-        + spec.offer_probabilities[1]
-        + spec.offer_probabilities[2]
-        + spec.offer_probabilities[3])
-        .max_val(T::from_f64(1e-8));
-    let p = spec.offer_probabilities.map(|prob| prob / p_sum);
-    let beta = spec.discount_factor_beta.min_val(T::from_f64(0.999));
-    let one_m_b = (T::one() - beta).max_val(T::from_f64(1e-6));
-    let mut w_bar = p[0] * spec.offer_states[0]
-        + p[1] * spec.offer_states[1]
-        + p[2] * spec.offer_states[2]
-        + p[3] * spec.offer_states[3];
+    let p_sum = spec
+        .offer_probabilities
+        .into_iter()
+        .fold(T::zero(), |a, b| a + b);
+    let p = spec
+        .offer_probabilities
+        .map(|prob| prob / positive_or(p_sum, 1e-8));
+    let beta = if spec.discount_factor_beta.val() < 1. {
+        spec.discount_factor_beta
+    } else {
+        T::from_f64(0.999)
+    };
+    let one_m_b = T::one() - beta;
+    let c = spec.waiting_compensation_c;
+    let mut w_bar = c;
 
-    for _ in 0..80 {
-        let mut exp_max = T::zero();
-        for i in 0..4 {
-            exp_max += p[i]
-                * evaluate_penman_nissim_dupont_and_reoi_valuation_smax(
-                    spec.offer_states[i],
-                    w_bar,
-                );
+    // Solve the linear equation on the current acceptance set. Starting at c,
+    // each step either reaches the solution or excludes at least one more offer.
+    for _ in 0..p.len() {
+        let mut mass = T::zero();
+        let mut surplus = T::zero();
+        for (prob, offer) in p.into_iter().zip(spec.offer_states) {
+            if offer > w_bar {
+                mass += prob;
+                surplus += prob * (offer - c);
+            }
         }
-        w_bar = one_m_b * spec.waiting_compensation_c + beta * exp_max;
+        w_bar = c + beta * surplus / (one_m_b + beta * mass);
     }
 
-    let mut exp_max_final = T::zero();
-    let mut exp_excess = T::zero();
     let mut acc_prob = T::zero();
-    for i in 0..4 {
-        let surplus = evaluate_penman_nissim_dupont_and_reoi_valuation_smax(
-            spec.offer_states[i] - w_bar,
-            T::zero(),
-        );
-        exp_max_final += p[i] * (w_bar + surplus);
-        exp_excess += p[i] * surplus;
-        acc_prob += p[i]
-            * evaluate_penman_nissim_dupont_and_reoi_valuation_smooth_ind(
-                T::from_f64(30.0) * (spec.offer_states[i] - w_bar),
-            );
+    let mut excess = T::zero();
+    for (prob, offer) in p.into_iter().zip(spec.offer_states) {
+        if offer > w_bar {
+            acc_prob += prob;
+            excess += prob * (offer - w_bar);
+        } else if offer.val() == w_bar.val() {
+            acc_prob += prob * 0.5;
+        }
     }
-    let rhs = one_m_b * spec.waiting_compensation_c + beta * exp_max_final;
-    let d_res = w_bar - rhs;
-    let res_err = (d_res * d_res + T::from_f64(1e-30)).sqrt();
-
+    let value = w_bar - c;
     LjungqvistSargentMccallSearchReport {
         reservation_threshold_w_bar: w_bar,
         bellman_lifetime_value: w_bar / one_m_b,
-        option_value_of_waiting: (beta / one_m_b) * exp_excess,
+        option_value_of_waiting: value,
         acceptance_probability_per_period: acc_prob,
-        expected_stopping_duration_periods: T::one() / acc_prob.max_val(T::from_f64(1e-6)),
-        bellman_reservation_residual: res_err,
+        expected_stopping_duration_periods: T::one() / positive_or(acc_prob, 1e-6),
+        bellman_reservation_residual: (one_m_b * value - beta * excess).abs(),
     }
 }
 

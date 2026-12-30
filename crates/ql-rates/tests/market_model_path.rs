@@ -240,15 +240,21 @@ fn failing_market_model_entry_points_rollback_active_arena_tape_and_preserve_sta
     )
     .unwrap();
     let after_init = checkpoint();
+    let assert_unchanged = |path: &MarketModelPath<TapeVar>| {
+        assert_eq!(path.time(), 0.0);
+        assert_eq!(path.forwards().len(), 2);
+        for (now, original) in path.forwards().iter().zip([f0, f1]) {
+            assert!(now.shares_recorded_node(&original));
+        }
+        assert_eq!(checkpoint(), after_init);
+    };
 
     // MarketModelPath::advance / advance_terminal / advance_balland / advance_coterminal rollback.
     assert!(
         path.advance(0.5, &bad_fwd, &[-1.0], PredictorCorrector)
             .is_err()
     );
-    assert_eq!(path.time(), 0.0);
-    assert_eq!(path.forwards(), &[f0, f1]);
-    assert_eq!(checkpoint(), after_init);
+    assert_unchanged(&path);
 
     assert!(
         path.advance_terminal(
@@ -259,16 +265,16 @@ fn failing_market_model_entry_points_rollback_active_arena_tape_and_preserve_sta
         )
         .is_err()
     );
-    assert_eq!(checkpoint(), after_init);
+    assert_unchanged(&path);
 
     assert!(path.advance_balland(0.5, &bad_ln, &[1.0]).is_err());
-    assert_eq!(checkpoint(), after_init);
+    assert_unchanged(&path);
 
     assert!(
         path.advance_coterminal(0.5, &bad_swap, &[1.0], PredictorCorrector)
             .is_err()
     );
-    assert_eq!(checkpoint(), after_init);
+    assert_unchanged(&path);
 
     // TenorCurve::frozen_swaption undefined risk at zero loading across ATM strike.
     let curve = TenorCurve::from_forwards(&tau, &[f0, f1]).unwrap();

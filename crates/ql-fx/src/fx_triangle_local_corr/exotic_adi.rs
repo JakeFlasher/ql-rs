@@ -6,12 +6,16 @@
 use super::calibration::{CalibratedFxTriangleLocalCorr, validate_calibrated_surface};
 use super::{
     AdiOps2D, AdiWorkspace2D, FX_TRIANGLE_HV_THETA, FxTriangleError, FxTriangleMarket,
-    MAX_TRIANGLE_GRID_CELLS, MAX_TRIANGLE_TIME_STEPS, TridiagOp1D, asymmetric_sinh_grid,
-    build_time_knots, central_first_deriv_weights, checked_grid_cells, exp_fitted_backward_stencil,
-    martingale_backward_stencil, symmetric_sinh_grid,
+    MAX_TRIANGLE_GRID_CELLS, MAX_TRIANGLE_TIME_STEPS, TerminalLeg, TridiagOp1D,
+    asymmetric_sinh_grid, build_time_knots, cash_product, central_first_deriv_weights,
+    checked_grid_cells, exp_fitted_backward_stencil, intrinsic, martingale_backward_stencil,
+    symmetric_sinh_grid,
 };
+use crate::fx_slv_tarf_adi::quadratic_stencil;
 use ql_ad::{Real, TapeScope};
-use ql_math::bivariate_normal_cdf;
+use ql_math::scaled_math::log_ratio;
+use ql_math::{bivariate_lognormal_rectangle_cdf, correlated_difference_std_dev};
+use ql_vol::two_asset::rainbow::{RainbowKind as StulzKind, StulzRainbowEngine};
 
 /// Rainbow extremum selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,7 +210,7 @@ impl<T: Real> FxTrianglePayoff<T> {
                     && (times.is_empty()
                         || times
                             .iter()
-                            .any(|&t| !t.is_finite() || t <= 0.0 || t > expiry + 1e-12)
+                            .any(|&t| !t.is_finite() || t <= 0.0 || t > expiry + 1e-12 * expiry)
                         || !times.windows(2).all(|w| w[1] > w[0]))
                 {
                     return Err(FxTriangleError::InvalidInput(
@@ -238,37 +242,91 @@ impl<T: Real> FxTrianglePayoff<T> {
         Ok(())
     }
 
+    // A very narrow volatility mesh is useful at a kink. On a smooth,
+    // nonzero payoff, shrinking past the strike distance magnifies roundoff
+    // in the spatial Greeks. Leave caller-fixed mesh widths intact.
+    fn pricing_span(&self, fx: f64, fy: f64, fz: f64, y0: f64) -> f64 {
+        let gap = |f: f64, k: f64| {
+            if k > 0. && f > 0. {
+                log_ratio(f, k).abs().min(super::MIN_FIXED_HALF_WIDTH)
+            } else {
+                super::MIN_FIXED_HALF_WIDTH
+            }
+        };
+        match *self {
+            Self::LegXVanilla { strike, .. } => gap(fx, strike.val()),
+            Self::LegYVanilla { strike, .. } => gap(fy, strike.val()),
+            Self::CrossPairVanilla { strike_z, .. } | Self::CrossPairKnockOut { strike_z, .. } => {
+                gap(fz, strike_z.val())
+            }
+            Self::MargrabeExchange { weight_x, weight_y } => {
+                gap(weight_x.val() * fx, weight_y.val() * fy)
+            }
+            Self::CompositeFxBasket {
+                weight_x,
+                weight_y,
+                strike,
+                ..
+            } => gap(weight_x.val() * fx + weight_y.val() * fy, strike.val()),
+            Self::QuantoCrossBasket {
+                weight_z,
+                weight_y,
+                strike,
+                ..
+            } => gap(
+                weight_z.val() * fz + weight_y.val() * (fy / y0),
+                strike.val(),
+            ),
+            Self::DualCurrencyRainbow {
+                scale_x,
+                scale_y,
+                strike,
+                ..
+            } => {
+                let (a, b) = (scale_x.val() * fx, scale_y.val() * fy);
+                gap(a, strike.val())
+                    .min(gap(b, strike.val()))
+                    .min(gap(a, b))
+            }
+            Self::DualCurrencyCorridorDigital {
+                lower_x,
+                upper_x,
+                lower_y,
+                upper_y,
+                ..
+            } => gap(fx, lower_x.val())
+                .min(gap(fx, upper_x.val()))
+                .min(gap(fy, lower_y.val()))
+                .min(gap(fy, upper_y.val())),
+        }
+    }
+
     /// Evaluate pointwise terminal cashflow in domestic currency $C_0$ at $(X_T, Y_T, Z_T)$
     /// (excluding barrier status for knock-outs, handled separately).
     #[inline]
-    pub(crate) fn terminal_cashflow_c0(&self, x_spot: T, y_spot: T, z_spot: T, y0: T) -> T {
-        let zero = T::zero();
-        match self {
-            Self::LegXVanilla { strike, is_call } => {
-                if *is_call {
-                    (x_spot - *strike).max_val(zero)
-                } else {
-                    (*strike - x_spot).max_val(zero)
-                }
-            }
-            Self::LegYVanilla { strike, is_call } => {
-                if *is_call {
-                    (y_spot - *strike).max_val(zero)
-                } else {
-                    (*strike - y_spot).max_val(zero)
-                }
-            }
+    pub(super) fn terminal_cashflow_c0(
+        &self,
+        x: TerminalLeg<T>,
+        y: TerminalLeg<T>,
+        fwd_z: T,
+        y0: T,
+    ) -> T {
+        let (zero, one) = (T::zero(), T::one());
+        let cross = |k: T, call| intrinsic(x.weighted(one, y, -k, zero), call);
+        match *self {
+            Self::LegXVanilla { strike, is_call } => intrinsic(x.gap(strike), is_call),
+            Self::LegYVanilla { strike, is_call } => intrinsic(y.gap(strike), is_call),
             Self::CrossPairVanilla {
                 strike_z, is_call, ..
-            } => {
-                if *is_call {
-                    (x_spot - *strike_z * y_spot).max_val(zero)
-                } else {
-                    (*strike_z * y_spot - x_spot).max_val(zero)
-                }
-            }
+            } => cross(strike_z, is_call),
+            Self::CrossPairKnockOut {
+                strike_z,
+                is_call,
+                notional,
+                ..
+            } => notional * cross(strike_z, is_call),
             Self::MargrabeExchange { weight_x, weight_y } => {
-                (*weight_x * x_spot - *weight_y * y_spot).max_val(zero)
+                x.weighted(weight_x, y, -weight_y, zero).max_val(zero)
             }
             Self::DualCurrencyRainbow {
                 kind,
@@ -278,18 +336,21 @@ impl<T: Real> FxTrianglePayoff<T> {
                 strike,
                 notional,
             } => {
-                let a = *scale_x * x_spot;
-                let b = *scale_y * y_spot;
-                let ext = match kind {
-                    RainbowKind::BestOf => a.max_val(b),
-                    RainbowKind::WorstOf => a.min_val(b),
-                };
-                let intr = if *is_call {
-                    (ext - *strike).max_val(zero)
+                let xa = scale_x * x.value;
+                let yb = scale_y * y.value;
+                let a = x.scaled_gap(scale_x, strike);
+                let b = y.scaled_gap(scale_y, strike);
+                let gap = if xa.val() == yb.val() {
+                    match kind {
+                        RainbowKind::BestOf => a.max_val(b),
+                        RainbowKind::WorstOf => a.min_val(b),
+                    }
+                } else if (xa.val() > yb.val()) == matches!(kind, RainbowKind::BestOf) {
+                    a
                 } else {
-                    (*strike - ext).max_val(zero)
+                    b
                 };
-                *notional * intr
+                notional * intrinsic(gap, is_call)
             }
             Self::CompositeFxBasket {
                 weight_x,
@@ -297,15 +358,7 @@ impl<T: Real> FxTrianglePayoff<T> {
                 strike,
                 is_call,
                 notional,
-            } => {
-                let b = *weight_x * x_spot + *weight_y * y_spot;
-                let intr = if *is_call {
-                    (b - *strike).max_val(zero)
-                } else {
-                    (*strike - b).max_val(zero)
-                };
-                *notional * intr
-            }
+            } => notional * intrinsic(x.weighted(weight_x, y, weight_y, strike), is_call),
             Self::QuantoCrossBasket {
                 weight_z,
                 weight_y,
@@ -314,26 +367,17 @@ impl<T: Real> FxTrianglePayoff<T> {
                 quanto_fx_rate,
                 notional,
             } => {
-                let b = *weight_z * z_spot + *weight_y * (y_spot / y0);
-                let intr = if *is_call {
-                    (b - *strike).max_val(zero)
-                } else {
-                    (*strike - b).max_val(zero)
+                let z = TerminalLeg::new(fwd_z, x.log_move - y.log_move);
+                if !z.value.all_lanes_finite() {
+                    return z.value;
+                }
+                let ratio = TerminalLeg {
+                    base: y.base / y0,
+                    value: y.value / y0,
+                    log_move: y.log_move,
                 };
-                *notional * *quanto_fx_rate * intr
-            }
-            Self::CrossPairKnockOut {
-                strike_z,
-                is_call,
-                notional,
-                ..
-            } => {
-                let intr = if *is_call {
-                    (x_spot - *strike_z * y_spot).max_val(zero)
-                } else {
-                    (*strike_z * y_spot - x_spot).max_val(zero)
-                };
-                *notional * intr
+                let gap = z.weighted(weight_z, ratio, weight_y, strike);
+                cash_product(notional, quanto_fx_rate, intrinsic(gap, is_call))
             }
             Self::DualCurrencyCorridorDigital {
                 lower_x,
@@ -342,12 +386,12 @@ impl<T: Real> FxTrianglePayoff<T> {
                 upper_y,
                 notional,
             } => {
-                if x_spot.val() >= lower_x.val()
-                    && x_spot.val() <= upper_x.val()
-                    && y_spot.val() >= lower_y.val()
-                    && y_spot.val() <= upper_y.val()
+                if x.gap(lower_x).val() >= 0.
+                    && x.gap(upper_x).val() <= 0.
+                    && y.gap(lower_y).val() >= 0.
+                    && y.gap(upper_y).val() <= 0.
                 {
-                    *notional
+                    notional
                 } else {
                     zero
                 }
@@ -522,38 +566,6 @@ pub struct FxTriangleAdiReport<T: Real = f64> {
 // 2D Quadratic Lagrange Interpolation & Spatial Derivatives
 // =============================================================================
 
-#[inline]
-fn nearest_interior_index(nodes: &[f64], x: f64) -> usize {
-    let n = nodes.len();
-    let p = nodes.partition_point(|&nd| nd < x);
-    let idx = if p == 0 {
-        1
-    } else if p >= n {
-        n - 2
-    } else if (x - nodes[p - 1]) <= (nodes[p] - x) {
-        p - 1
-    } else {
-        p
-    };
-    idx.clamp(1, n - 2)
-}
-
-#[inline]
-fn lagrange_quad_weights<T: Real>(nodes: &[f64], ix: usize, x: T) -> ([T; 3], [T; 3], [f64; 3]) {
-    let (xm, x0, xp) = (nodes[ix - 1], nodes[ix], nodes[ix + 1]);
-    let (dm, d0, dp) = (
-        (xm - x0) * (xm - xp),
-        (x0 - xm) * (x0 - xp),
-        (xp - xm) * (xp - x0),
-    );
-    let (dxm, dx0, dxp) = (x - xm, x - x0, x - xp);
-    (
-        [(dx0 * dxp) / dm, (dxm * dxp) / d0, (dxm * dx0) / dp],
-        [(dx0 + dxp) / dm, (dxm + dxp) / d0, (dxm + dx0) / dp],
-        [2.0 / dm, 2.0 / d0, 2.0 / dp],
-    )
-}
-
 /// Evaluate $(u, u_x, u_y, u_{xx}, u_{yy}, u_{xy})$ via 2D biquadratic Lagrange interpolation.
 fn interp_2d_with_hessian<T: Real>(
     x_nodes: &[f64],
@@ -563,10 +575,16 @@ fn interp_2d_with_hessian<T: Real>(
     y: T,
 ) -> (T, T, T, T, T, T) {
     let ny = y_nodes.len();
-    let ix = nearest_interior_index(x_nodes, x.val());
-    let jy = nearest_interior_index(y_nodes, y.val());
-    let (lx, dlx, d2lx) = lagrange_quad_weights(x_nodes, ix, x);
-    let (ly, dly, d2ly) = lagrange_quad_weights(y_nodes, jy, y);
+    let stencil = |nodes: &[f64], x: T, unit: f64| {
+        if unit == 1. {
+            return quadratic_stencil(nodes, x);
+        }
+        let relative: Vec<_> = nodes.iter().map(|n| n / unit).collect();
+        quadratic_stencil(&relative, x / unit)
+    };
+    let (hx, hy) = (super::axis_unit(x_nodes), super::axis_unit(y_nodes));
+    let (ix, lx, dlx, d2lx) = stencil(x_nodes, x, hx);
+    let (jy, ly, dly, d2ly) = stencil(y_nodes, y, hy);
 
     let (mut val, mut ux, mut uy, mut uxx, mut uyy, mut uxy) = (
         T::zero(),
@@ -581,14 +599,23 @@ fn interp_2d_with_hessian<T: Real>(
         for b in 0..3 {
             let v = u[row + jy + b - 1];
             val += v * lx[a] * ly[b];
-            ux += v * dlx[a] * ly[b];
-            uy += v * lx[a] * dly[b];
-            uxx += v * d2lx[a] * ly[b];
-            uyy += v * lx[a] * d2ly[b];
-            uxy += v * dlx[a] * dly[b];
+            let vx = v - u[ix * ny + jy + b - 1];
+            let vy = v - u[row + jy];
+            ux += vx * dlx[a] * ly[b];
+            uy += vy * lx[a] * dly[b];
+            uxx += vx * d2lx[a] * ly[b];
+            uyy += vy * lx[a] * d2ly[b];
+            uxy += (vx - (u[row + jy] - u[ix * ny + jy])) * dlx[a] * dly[b];
         }
     }
-    (val, ux, uy, uxx, uyy, uxy)
+    (
+        val,
+        ux / hx,
+        uy / hy,
+        uxx / hx / hx,
+        uyy / hy / hy,
+        uxy / hx / hy,
+    )
 }
 
 /// Exact 1D dual-cell overlap fraction with interval `[lo, hi]` for kink-free digital / barrier initialization.
@@ -614,7 +641,18 @@ fn cell_overlap_fraction<T: Real>(nodes: &[f64], i: usize, lo: T, hi: T) -> T {
 // 2D Backward HV-ADI Operators (Centered Log-Forward & Barrier-Shifted)
 // =============================================================================
 
+// A zero Dirichlet value inside a cell determines the ghost node by
+// linear interpolation. Use the same extension in both Y derivatives.
+#[derive(Clone, Copy)]
+struct AbsorbingEdge<T> {
+    inner: usize,
+    outer: usize,
+    weight: T,
+}
+
 struct BwdTriangleStepOps<'a, T: Real> {
+    live: std::ops::Range<usize>,
+    edge: Option<AbsorbingEdge<T>>,
     x_grid: &'a [f64],
     y_grid: &'a [f64],
     dx_w: &'a [[f64; 3]],
@@ -645,7 +683,7 @@ fn build_bwd_op_x<T: Real>(nodes: &[f64], sig: &[T], op: &mut TridiagOp1D<T>) {
     for i in 1..n - 1 {
         let hm = nodes[i] - nodes[i - 1];
         let hp = nodes[i + 1] - nodes[i];
-        let (cm, cp) = martingale_backward_stencil(hm, hp, sig[i] * sig[i]);
+        let (cm, cp) = martingale_backward_stencil(hm, hp, sig[i]);
         op.lower[i] = cm;
         op.diag[i] = -(cm + cp);
         op.upper[i] = cp;
@@ -653,6 +691,8 @@ fn build_bwd_op_x<T: Real>(nodes: &[f64], sig: &[T], op: &mut TridiagOp1D<T>) {
 }
 
 fn build_bwd_op_y<T: Real>(
+    live: &std::ops::Range<usize>,
+    edge: Option<AbsorbingEdge<T>>,
     nodes: &[f64],
     sig: &[T],
     mu_y: T,
@@ -661,19 +701,28 @@ fn build_bwd_op_y<T: Real>(
 ) {
     let n = nodes.len();
     op.clear();
-    for j in 1..n - 1 {
+    for j in live.start.max(1)..live.end.min(n - 1) {
         let km = nodes[j] - nodes[j - 1];
         let kp = nodes[j + 1] - nodes[j];
-        let diff = sig[j] * sig[j];
         let (cm, cp) = if is_martingale_y {
-            martingale_backward_stencil(km, kp, diff)
+            martingale_backward_stencil(km, kp, sig[j])
         } else {
+            let diff = sig[j] * sig[j];
             let drift = mu_y - diff * 0.5;
             exp_fitted_backward_stencil(km, kp, drift, diff)
         };
         op.lower[j] = cm;
         op.diag[j] = -(cm + cp);
         op.upper[j] = cp;
+    }
+    if let Some(e) = edge {
+        let j = e.inner;
+        let rate = if e.outer < j {
+            op.lower[j]
+        } else {
+            op.upper[j]
+        };
+        op.diag[j] -= rate * e.weight;
     }
 }
 
@@ -690,7 +739,10 @@ impl<T: Real> AdiOps2D<T> for BwdTriangleStepOps<'_, T> {
         a2.fill(T::zero());
 
         build_bwd_op_x(self.x_grid, sig_x, self.op_x);
-        for j in 1..ny - 1 {
+        // Only a continuous barrier prescribes both Y boundaries. The
+        // unconstrained X direction continues to evolve at the Y edges.
+        let pad = usize::from(!self.is_martingale_y);
+        for j in pad..ny - pad {
             for i in 0..nx {
                 self.col_in[i] = u[i * ny + j];
             }
@@ -702,6 +754,8 @@ impl<T: Real> AdiOps2D<T> for BwdTriangleStepOps<'_, T> {
         }
 
         build_bwd_op_y(
+            &self.live,
+            self.edge,
             self.y_grid,
             sig_y,
             self.mu_y,
@@ -715,11 +769,19 @@ impl<T: Real> AdiOps2D<T> for BwdTriangleStepOps<'_, T> {
         }
 
         // Mixed derivative L_{xy} u on interior nodes (1..nx-1, 1..ny-1).
+        let hx = super::axis_unit(self.x_grid);
+        let hy = super::axis_unit(self.y_grid);
         for i in 1..nx - 1 {
             let ax = self.dx_w[i];
-            let sx = sig_x[i];
-            for j in 1..ny - 1 {
+            let sx = sig_x[i] / hx;
+            for j in self.live.start.max(1)..self.live.end.min(ny - 1) {
                 let ay = self.dy_w[j];
+                let mut center = T::from_f64(ay[1]);
+                if let Some(e) = self.edge
+                    && e.inner == j
+                {
+                    center -= e.weight * ay[e.outer + 1 - j];
+                }
                 let mut dxy = T::zero();
                 for (pi, &axi) in ax.iter().enumerate() {
                     if axi == 0.0 {
@@ -727,13 +789,13 @@ impl<T: Real> AdiOps2D<T> for BwdTriangleStepOps<'_, T> {
                     }
                     let row = (i + pi - 1) * ny;
                     let mut dy_val = u[row + j - 1] * ay[0] + u[row + j + 1] * ay[2];
-                    if ay[1] != 0.0 {
-                        dy_val += u[row + j] * ay[1];
+                    if ay[1] != 0.0 || self.edge.is_some() {
+                        dy_val += u[row + j] * center;
                     }
                     dxy += dy_val * axi;
                 }
                 let idx = i * ny + j;
-                a0[idx] = rho[idx] * sx * sig_y[j] * dxy;
+                a0[idx] = rho[idx] * sx * (sig_y[j] / hy) * dxy;
             }
         }
     }
@@ -741,11 +803,14 @@ impl<T: Real> AdiOps2D<T> for BwdTriangleStepOps<'_, T> {
     fn sweep_1(&mut self, rhs: &[T], out: &mut [T], s: f64) {
         let (nx, ny) = (self.x_grid.len(), self.y_grid.len());
         build_bwd_op_x(self.x_grid, self.sig_x_1, self.op_x);
-        for i in 0..nx {
-            out[i * ny] = rhs[i * ny];
-            out[i * ny + ny - 1] = rhs[i * ny + ny - 1];
+        let pad = usize::from(!self.is_martingale_y);
+        if pad != 0 {
+            for i in 0..nx {
+                out[i * ny] = rhs[i * ny];
+                out[i * ny + ny - 1] = rhs[i * ny + ny - 1];
+            }
         }
-        for j in 1..ny - 1 {
+        for j in pad..ny - pad {
             for i in 0..nx {
                 self.col_in[i] = rhs[i * ny + j];
             }
@@ -762,29 +827,22 @@ impl<T: Real> AdiOps2D<T> for BwdTriangleStepOps<'_, T> {
     }
 
     fn sweep_2(&mut self, rhs: &[T], out: &mut [T], s: f64) {
-        let (nx, ny) = (self.x_grid.len(), self.y_grid.len());
         build_bwd_op_y(
+            &self.live,
+            self.edge,
             self.y_grid,
             self.sig_y_1,
             self.mu_y,
             self.is_martingale_y,
             self.op_y,
         );
-        for i in 0..nx {
-            let row = i * ny;
-            self.op_y.solve_implicit(
-                &rhs[row..row + ny],
-                s,
-                &mut out[row..row + ny],
-                &mut self.c_sc[..ny],
-            );
-        }
+        self.op_y.solve_implicit(rhs, s, out, self.c_sc);
     }
 }
 
 /// Backward stepping schedule returned by [`build_backward_schedule`].
 struct BackwardSchedule {
-    /// `(t_from, t_to, is_rannacher, hit_discrete_obs_at_t_to)` for interior discrete observations.
+    /// `(t_from, t_to, is_rannacher, reset_barrier_at_t_to)` in backward order.
     steps: Vec<(f64, f64, bool, bool)>,
     /// True iff a discrete observation falls on (or merged into) `t = 0.0`.
     obs_at_zero: bool,
@@ -795,13 +853,10 @@ struct BackwardSchedule {
 /// Build the backward time schedule (sorted increasing in physical time `[0, ..., expiry]`)
 /// incorporating any discrete barrier observation times and Rannacher damping half-steps.
 fn build_backward_schedule(
-    expiry: f64,
-    nt: usize,
+    knots: &[(f64, bool)],
     rannacher_steps: usize,
-    discrete_times: &[f64],
     max_time_steps: usize,
 ) -> Result<BackwardSchedule, FxTriangleError> {
-    let knots = build_time_knots(expiry, nt, discrete_times);
     let obs_at_zero = knots.first().is_some_and(|k| k.1);
     let obs_at_expiry = knots.last().is_some_and(|k| k.1);
 
@@ -811,8 +866,8 @@ fn build_backward_schedule(
         let t_hi = knots[seg].0;
         let t_lo = knots[seg - 1].0;
         let hit_obs_at_lo = seg > 1 && knots[seg - 1].1;
-        if rann_remaining > 0 {
-            let t_mid = 0.5 * (t_hi + t_lo);
+        let t_mid = t_hi.midpoint(t_lo);
+        if rann_remaining > 0 && t_mid > t_lo && t_mid < t_hi {
             steps.push((t_hi, t_mid, true, false));
             steps.push((t_mid, t_lo, true, hit_obs_at_lo));
             rann_remaining -= 1;
@@ -835,8 +890,102 @@ fn build_backward_schedule(
     })
 }
 
+impl BackwardSchedule {
+    // Allocate one diffusion step per crossed grid line on each linear
+    // segment of log(H/F). Project at each original knot, including extrema.
+    fn track_wall(
+        &mut self,
+        grid: &[f64],
+        mark: impl Fn(f64) -> f64,
+        cap: usize,
+    ) -> Result<(), FxTriangleError> {
+        let index = |t| {
+            let b = mark(t);
+            grid.partition_point(|&y| y < b)
+        };
+        let mut split = Vec::with_capacity(self.steps.len());
+        for &(from, to, rann, _) in &self.steps {
+            let n = index(from).abs_diff(index(to)).max(1);
+            if n > cap - split.len() {
+                return Err(FxTriangleError::InvalidInput(
+                    "moving barrier exceeds max_time_steps",
+                ));
+            }
+            let mut start = from;
+            for i in 1..=n {
+                let end = if i == n {
+                    to
+                } else {
+                    from - (from - to) * (i as f64 / n as f64)
+                };
+                if start <= end {
+                    return Err(FxTriangleError::InvalidInput(
+                        "time grid cannot resolve moving barrier",
+                    ));
+                }
+                split.push((start, end, rann, i == n && to > 0.));
+                start = end;
+            }
+        }
+        self.steps = split;
+        self.obs_at_expiry = true;
+        Ok(())
+    }
+}
+
+// Under the pivot measure the ratio is a martingale in forward units.
+// Convexity bounds the time value by Black with an upper bound w on the
+// total width. At u ≤ w the Black vega per unit width is
+// sqrt(A B) φ(log(A/B)/u) exp(−u²/8). Omitting the last factor and
+// integrating bounds time value by sqrt(A B) w [φ(z) − z Φ(−z)],
+// z = |log(A/B)|/w. Use the fourth Mills convergent for a conservative
+// guard that avoids cancellation in the tails.
+fn exchange_time_value_cap<T: Real>(
+    cal: &CalibratedFxTriangleLocalCorr<T>,
+    fx: f64,
+    fy: f64,
+    wx: f64,
+    wy: f64,
+) -> f64 {
+    use ql_ad::ScaledJetCoeff;
+    use ql_math::scaled_math::{scaled_ln, scaled_sqrt};
+    let range = |s: &[Vec<T>]| {
+        s.iter()
+            .flatten()
+            .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], x| {
+                [lo.min(x.val()), hi.max(x.val())]
+            })
+    };
+    // The squared difference volatility is convex in the two leg vols
+    // and decreases in rho, so the four corners bound every interpolation.
+    let rho = range(&cal.rho_loc_slices)[0];
+    let (xs, ys) = (range(&cal.sig_x_slices), range(&cal.sig_y_slices));
+    let mut width = 0.0_f64;
+    let root_t = cal.expiry.sqrt();
+    for x in xs {
+        for y in ys {
+            width = width.max(correlated_difference_std_dev(x * root_t, y * root_t, rho));
+        }
+    }
+    let a = ScaledJetCoeff::from_f64(wx) * fx;
+    let b = ScaledJetCoeff::from_f64(wy) * fy;
+    let cap = a.to_f64().min(b.to_f64());
+    if !width.is_finite() || width <= 0. {
+        return cap;
+    }
+    let z = scaled_ln(a / b).to_f64() / width;
+    let q = z * z;
+    // E[(N-z)₊⁴] ≥ 0 implies φ(z) − z Φ(−z) ≤ φ(z)(q+3)/(q²+6q+3).
+    let factor = ql_math::norm_pdf(0.) / (1. + q * (1. + 2. / (q + 3.)));
+    let upper = ScaledJetCoeff::from_log_product(factor, -0.5 * q);
+    cap.min((scaled_sqrt(a * b) * width * upper).to_f64())
+}
+
 /// Price a dual-currency / 3-currency FX triangle exotic via 2D backward Hundsdorfer–Verwer ADI PDE
 /// with Rannacher damping, exact cell/step caps, and full `<T: Real>` AD support.
+/// Continuous barriers include carry knots and may require additional steps
+/// to resolve fast moves. A negative price, a material violation of a convex
+/// payoff's forward floor or excess exchange time value returns a calibration error.
 pub fn try_price_fx_triangle_exotic_adi<T: Real>(
     cal: &CalibratedFxTriangleLocalCorr<T>,
     payoff: &FxTrianglePayoff<T>,
@@ -863,20 +1012,9 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
         let n2 = checked_grid_cells::<T>(nx, ny, cfg.max_cells)?;
 
         let expiry = cal.expiry;
-        let discrete_times: &[f64] = match payoff {
-            FxTrianglePayoff::CrossPairKnockOut {
-                monitoring: TriangleBarrierMonitoring::Discrete { times },
-                ..
-            } => times.as_slice(),
-            _ => &[],
-        };
-        let schedule = build_backward_schedule(
-            expiry,
-            cfg.nt,
-            cfg.rannacher_steps,
-            discrete_times,
-            cfg.max_time_steps,
-        )?;
+        let knots = build_time_knots(&cal.market, expiry, cfg.nt, payoff, cfg.max_time_steps)?;
+        let mut schedule =
+            build_backward_schedule(&knots, cfg.rannacher_steps, cfg.max_time_steps)?;
 
         // Check immediate t = 0 barrier breach for continuous knock-out or discrete observation merged into t = 0.
         if let FxTrianglePayoff::CrossPairKnockOut {
@@ -911,52 +1049,91 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
         let fwd_x_t = cal.market.forward_x(expiry);
         let fwd_y_t = cal.market.forward_y(expiry);
         let fwd_z_t = cal.market.forward_z(expiry);
+        if ![df_c0, fwd_x_t, fwd_y_t]
+            .iter()
+            .all(|v| v.all_lanes_finite() && v.val() > 0.)
+        {
+            return Err(FxTriangleError::NonFiniteOutput);
+        }
         let y0 = cal.market.spot_y;
 
         let half_x = (-cal.x_grid[0]).max(*cal.x_grid.last().unwrap());
-        let half_y = (-cal.y_grid[0]).max(*cal.y_grid.last().unwrap());
-        let x_grid = if nx == cal.nx() {
+        let calibrated_half_y = (-cal.y_grid[0]).max(*cal.y_grid.last().unwrap());
+        let span = payoff.pricing_span(fwd_x_t.val(), fwd_y_t.val(), fwd_z_t.val(), y0.val());
+        let x_grid = if nx == cal.nx() && half_x >= span {
             cal.x_grid.clone()
         } else {
-            symmetric_sinh_grid(nx, half_x, 0.12 * half_x)
+            symmetric_sinh_grid(nx, half_x.max(span), 0.12 * half_x.max(span))
         };
 
-        // Determine coordinate mode: continuous barrier uses barrier-shifted u_y = ln(Y_t / H_Y).
-        let cont_barrier = match payoff {
-            FxTrianglePayoff::CrossPairKnockOut {
-                barrier_y,
-                barrier_dir,
-                monitoring: TriangleBarrierMonitoring::Continuous,
-                ..
-            } => Some((*barrier_y, *barrier_dir)),
-            _ => None,
-        };
-
-        let (y_grid, is_martingale_y, eval_y) = if let Some((barrier_y, dir)) = cont_barrier {
-            let u_y0 = (y0 / barrier_y).ln();
-            let u_y0_v = u_y0.val();
-            let span_y = half_y.max(1e-3);
-            let grid = match dir {
-                FxTriangleKnockOutDirection::UpAndOut => {
-                    let u_min = (u_y0_v - span_y).min(-span_y).min(-1e-3);
-                    let focus = (0.5 * u_y0_v).clamp(u_min + 1e-4, -1e-4);
-                    asymmetric_sinh_grid(ny, u_min, 0.0, focus, (0.25 * (-u_min)).max(0.08))
+        let half_y = calibrated_half_y.max(span);
+        let mut fixed_wall = None;
+        let mut moving_wall = None;
+        let mut eval_y = T::zero();
+        let y_grid = if let FxTrianglePayoff::CrossPairKnockOut {
+            barrier_y,
+            barrier_dir,
+            monitoring: TriangleBarrierMonitoring::Continuous,
+            ..
+        } = payoff
+        {
+            let wall = (*barrier_y, *barrier_dir);
+            let max_vol = cal
+                .sig_y_slices
+                .iter()
+                .flatten()
+                .map(|s| s.val())
+                .fold(0., f64::max);
+            let width = max_vol * expiry.sqrt();
+            let span = half_y.min(8. * width);
+            let market = cal.market.to_primal();
+            let mark = |t| log_ratio(barrier_y.val(), market.forward_y(t));
+            let mut closest = f64::INFINITY;
+            let mut moving = false;
+            for &(from, to, _, _) in &schedule.steps {
+                let (a, b) = (mark(from), mark(to));
+                if !a.is_finite() || !b.is_finite() {
+                    return Err(FxTriangleError::NonFiniteOutput);
                 }
-                FxTriangleKnockOutDirection::DownAndOut => {
-                    let u_max = (u_y0_v + span_y).max(span_y).max(1e-3);
-                    let focus = (0.5 * u_y0_v).clamp(1e-4, u_max - 1e-4);
-                    asymmetric_sinh_grid(ny, 0.0, u_max, focus, (0.25 * u_max).max(0.08))
-                }
-            };
-            (grid, false, u_y0)
-        } else {
-            let grid = if ny == cal.ny() {
-                cal.y_grid.clone()
+                let distance = match barrier_dir {
+                    FxTriangleKnockOutDirection::UpAndOut => a.min(b),
+                    FxTriangleKnockOutDirection::DownAndOut => -a.max(b),
+                };
+                closest = closest.min(distance);
+                moving |= (a - b).abs() > max_vol * (from - to).sqrt();
+            }
+            if moving {
+                // In convection-dominated intervals use y = ln(Y/F), with
+                // the absorbing wall at ln(H/F). Keep the closest approach
+                // and the surviving side of a crossed barrier on the mesh.
+                moving_wall = Some(wall);
+                let half = span.max(width - closest).max(half_y.min(closest.abs()));
+                let scale = if half > 8. * width {
+                    0.12 * half
+                } else {
+                    0.2 * width
+                };
+                let grid = symmetric_sinh_grid(ny, half, scale);
+                schedule.track_wall(&grid, mark, cfg.max_time_steps)?;
+                grid
             } else {
-                symmetric_sinh_grid(ny, half_y, 0.12 * half_y)
-            };
-            (grid, true, T::zero())
+                // In ln(Y/H) the wall stays at zero. Size the near-wall
+                // transition layer from the diffusion, even for tiny widths.
+                fixed_wall = Some(wall);
+                eval_y = log_ratio(y0, *barrier_y);
+                let radius = eval_y.val().abs() + half_y.min(span.max(eval_y.val().abs()));
+                let (lo, hi) = match barrier_dir {
+                    FxTriangleKnockOutDirection::UpAndOut => (-radius, 0.),
+                    FxTriangleKnockOutDirection::DownAndOut => (0., radius),
+                };
+                asymmetric_sinh_grid(ny, lo, hi, 0.5 * eval_y.val(), 0.25 * radius)
+            }
+        } else if ny == cal.ny() && calibrated_half_y >= span {
+            cal.y_grid.clone()
+        } else {
+            symmetric_sinh_grid(ny, half_y, 0.12 * half_y)
         };
+        let is_martingale_y = fixed_wall.is_none();
 
         let dx_w = central_first_deriv_weights(&x_grid);
         let dy_w = central_first_deriv_weights(&y_grid);
@@ -971,10 +1148,10 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
                 upper_y,
                 notional,
             } => {
-                let lx = (*lower_x / fwd_x_t).ln();
-                let ux = (*upper_x / fwd_x_t).ln();
-                let ly = (*lower_y / fwd_y_t).ln();
-                let uy = (*upper_y / fwd_y_t).ln();
+                let lx = log_ratio(*lower_x, fwd_x_t);
+                let ux = log_ratio(*upper_x, fwd_x_t);
+                let ly = log_ratio(*lower_y, fwd_y_t);
+                let uy = log_ratio(*upper_y, fwd_y_t);
                 let fx: Vec<T> = (0..nx)
                     .map(|i| cell_overlap_fraction(&x_grid, i, lx, ux))
                     .collect();
@@ -989,37 +1166,16 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
                 }
             }
             _ => {
-                let is_quanto = matches!(payoff, FxTrianglePayoff::QuantoCrossBasket { .. });
+                let base_y = fixed_wall.map_or(fwd_y_t, |(barrier, _)| barrier);
                 for (i, &xi) in x_grid.iter().enumerate() {
-                    let x_spot = fwd_x_t * xi.exp();
+                    let x = TerminalLeg::new(fwd_x_t, xi);
                     let row = i * ny;
                     for (j, &yj) in y_grid.iter().enumerate() {
-                        let (y_spot, z_spot) = if let Some((barrier_y, _)) = cont_barrier {
-                            (
-                                barrier_y * yj.exp(),
-                                if is_quanto {
-                                    (fwd_x_t / barrier_y) * (xi - yj).exp()
-                                } else {
-                                    T::zero()
-                                },
-                            )
-                        } else {
-                            (
-                                fwd_y_t * yj.exp(),
-                                if is_quanto {
-                                    fwd_z_t * (xi - yj).exp()
-                                } else {
-                                    T::zero()
-                                },
-                            )
-                        };
-                        if !x_spot.all_lanes_finite()
-                            || !y_spot.all_lanes_finite()
-                            || (is_quanto && !z_spot.all_lanes_finite())
-                        {
+                        let y = TerminalLeg::new(base_y, yj);
+                        if !x.value.all_lanes_finite() || !y.value.all_lanes_finite() {
                             return Err(FxTriangleError::NonFiniteOutput);
                         }
-                        let val = payoff.terminal_cashflow_c0(x_spot, y_spot, z_spot, y0);
+                        let val = payoff.terminal_cashflow_c0(x, y, fwd_z_t, y0);
                         if !val.all_lanes_finite() {
                             return Err(FxTriangleError::NonFiniteOutput);
                         }
@@ -1030,7 +1186,7 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
         }
 
         // Enforce continuous barrier boundary condition (Dirichlet = 0) at terminal time.
-        if let Some((_, dir)) = cont_barrier {
+        if let Some((_, dir)) = fixed_wall {
             let j_bar = match dir {
                 FxTriangleKnockOutDirection::UpAndOut => ny - 1,
                 FxTriangleKnockOutDirection::DownAndOut => 0,
@@ -1040,15 +1196,15 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
             }
         }
 
-        // Helper to apply a discrete barrier reset at physical time `t_obs`.
-        let apply_discrete_barrier = |u_plane: &mut [T], t_obs: f64| {
+        // Project a barrier at an observation or a moving-wall knot.
+        let apply_barrier = |u_plane: &mut [T], t_obs: f64| {
             if let FxTrianglePayoff::CrossPairKnockOut {
                 barrier_y,
                 barrier_dir,
                 ..
             } = payoff
             {
-                let y_bar = (*barrier_y / cal.market.forward_y(t_obs)).ln();
+                let y_bar = log_ratio(*barrier_y, cal.market.forward_y(t_obs));
                 let far_lo = T::from_f64(y_grid[0] - 10.0);
                 let far_hi = T::from_f64(y_grid[ny - 1] + 10.0);
                 let surv_y: Vec<T> = (0..ny)
@@ -1070,9 +1226,8 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
             }
         };
 
-        // Apply terminal discrete barrier check iff the expiry knot carries an observation tag.
         if schedule.obs_at_expiry {
-            apply_discrete_barrier(&mut u, expiry);
+            apply_barrier(&mut u, expiry);
         }
         let steps = schedule.steps;
 
@@ -1088,15 +1243,23 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
         let (mut sig_y_0, mut sig_y_1) = (vec![T::zero(); ny], vec![T::zero(); ny]);
         let (mut rho_0, mut rho_1) = (vec![T::zero(); n2], vec![T::zero(); n2]);
 
+        // Match the forward solver’s normalized time and widths.
+        let sqrt_t = expiry.sqrt();
         let fill_coeffs = |t_val: f64, sx_out: &mut [T], sy_out: &mut [T], rho_out: &mut [T]| {
-            for (i, &xi) in x_grid.iter().enumerate() {
-                sx_out[i] = cal.local_vol_x(t_val, xi);
+            // The orthogonal generator vanishes on a single-leg payoff.
+            if !matches!(payoff, FxTrianglePayoff::LegYVanilla { .. }) {
+                for (i, &xi) in x_grid.iter().enumerate() {
+                    sx_out[i] = cal.local_vol_x(t_val, xi) * sqrt_t;
+                }
             }
-            if let Some((barrier_y, _)) = cont_barrier {
-                let shift_y = (barrier_y / cal.market.forward_y(t_val)).ln();
+            if matches!(payoff, FxTrianglePayoff::LegXVanilla { .. }) {
+                return;
+            }
+            if let Some((barrier_y, _)) = fixed_wall {
+                let shift_y = log_ratio(barrier_y, cal.market.forward_y(t_val));
                 for (j, &uj) in y_grid.iter().enumerate() {
                     let y_log_fwd = shift_y + uj;
-                    sy_out[j] = cal.local_vol_y_real(t_val, y_log_fwd);
+                    sy_out[j] = cal.local_vol_y_real(t_val, y_log_fwd) * sqrt_t;
                 }
                 for (i, &xi) in x_grid.iter().enumerate() {
                     let row = i * ny;
@@ -1107,7 +1270,10 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
                 }
             } else {
                 for (j, &yj) in y_grid.iter().enumerate() {
-                    sy_out[j] = cal.local_vol_y(t_val, yj);
+                    sy_out[j] = cal.local_vol_y(t_val, yj) * sqrt_t;
+                }
+                if matches!(payoff, FxTrianglePayoff::LegYVanilla { .. }) {
+                    return;
                 }
                 for (i, &xi) in x_grid.iter().enumerate() {
                     let row = i * ny;
@@ -1118,17 +1284,56 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
             }
         };
 
-        for &(t_from, t_to, is_rann, hit_discrete_obs) in &steps {
-            let h = t_from - t_to;
+        for &(t_from, t_to, is_rann, reset_barrier) in &steps {
+            let h = (t_from - t_to) / expiry;
+            if h <= 0. {
+                return Err(FxTriangleError::InvalidInput(
+                    "time grid cannot resolve step",
+                ));
+            }
             fill_coeffs(t_from, &mut sig_x_0, &mut sig_y_0, &mut rho_0);
             fill_coeffs(t_to, &mut sig_x_1, &mut sig_y_1, &mut rho_1);
             let mu_y = if is_martingale_y {
                 T::zero()
             } else {
-                (cal.market.forward_y(t_from) / cal.market.forward_y(t_to)).ln() / h
+                log_ratio(cal.market.forward_y(t_from), cal.market.forward_y(t_to)) / h
             };
 
+            let mut live = 0..ny;
+            let mut edge = None;
+            if let Some((barrier_y, dir)) = moving_wall {
+                let mark = log_ratio(barrier_y, cal.market.forward_y(t_to.midpoint(t_from)));
+                let b = mark.val();
+                match dir {
+                    FxTriangleKnockOutDirection::UpAndOut => {
+                        live.end = y_grid.partition_point(|&y| y < b)
+                    }
+                    FxTriangleKnockOutDirection::DownAndOut => {
+                        live.start = y_grid.partition_point(|&y| y <= b)
+                    }
+                }
+                if !mark.all_lanes_finite() {
+                    return Err(FxTriangleError::NonFiniteOutput);
+                }
+                let make_edge = |inner: usize, outer: usize| AbsorbingEdge {
+                    inner,
+                    outer,
+                    weight: (T::from_f64(y_grid[outer]) - mark) / (mark - y_grid[inner]),
+                };
+                if live.start > 0 && live.start < ny - 1 {
+                    edge = Some(make_edge(live.start, live.start - 1));
+                } else if live.end > 1 && live.end < ny {
+                    edge = Some(make_edge(live.end - 1, live.end));
+                }
+                for row in u.chunks_exact_mut(ny) {
+                    row[..live.start].fill(T::zero());
+                    row[live.end..].fill(T::zero());
+                }
+            }
+
             let mut ops = BwdTriangleStepOps {
+                live,
+                edge,
                 x_grid: &x_grid,
                 y_grid: &y_grid,
                 dx_w: &dx_w,
@@ -1150,19 +1355,19 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
             adi.step_in_place_with_theta(&mut u, h, FX_TRIANGLE_HV_THETA, is_rann, &mut ops);
 
             // Re-enforce exact continuous barrier boundary & far-field forward carry on j_bar and j_far.
-            if let Some((barrier_y, dir)) = cont_barrier {
+            if let Some((barrier_y, dir)) = fixed_wall {
                 let fwd_ratio_y = fwd_y_t / cal.market.forward_y(t_to);
                 let (j_bar, j_far) = match dir {
                     FxTriangleKnockOutDirection::UpAndOut => (ny - 1, 0),
                     FxTriangleKnockOutDirection::DownAndOut => (0, ny - 1),
                 };
+                let y = TerminalLeg::new(barrier_y * fwd_ratio_y, y_grid[j_far]);
                 for (i, &xi) in x_grid.iter().enumerate() {
-                    let x_spot = fwd_x_t * xi.exp();
-                    let y_far = barrier_y * fwd_ratio_y * y_grid[j_far].exp();
-                    if !x_spot.all_lanes_finite() || !y_far.all_lanes_finite() {
+                    let x = TerminalLeg::new(fwd_x_t, xi);
+                    if !x.value.all_lanes_finite() || !y.value.all_lanes_finite() {
                         return Err(FxTriangleError::NonFiniteOutput);
                     }
-                    let far_val = payoff.terminal_cashflow_c0(x_spot, y_far, T::zero(), y0);
+                    let far_val = payoff.terminal_cashflow_c0(x, y, fwd_z_t, y0);
                     if !far_val.all_lanes_finite() {
                         return Err(FxTriangleError::NonFiniteOutput);
                     }
@@ -1171,8 +1376,8 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
                 }
             }
 
-            if hit_discrete_obs {
-                apply_discrete_barrier(&mut u, t_to);
+            if reset_barrier {
+                apply_barrier(&mut u, t_to);
             }
         }
 
@@ -1182,9 +1387,9 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
         let price_c0 = df_c0 * u0;
         let dx_c0 = (df_c0 * ux) / x0;
         let dy_c0 = (df_c0 * uy) / y0;
-        let gxx_c0 = (df_c0 * (uxx - ux)) / (x0 * x0);
-        let gyy_c0 = (df_c0 * (uyy - uy)) / (y0 * y0);
-        let gxy_c0 = (df_c0 * uxy) / (x0 * y0);
+        let gxx_c0 = df_c0 * (uxx - ux) / x0 / x0;
+        let gyy_c0 = df_c0 * (uyy - uy) / y0 / y0;
+        let gxy_c0 = df_c0 * uxy / x0 / y0;
 
         let (price, delta_x, delta_y, gamma_xx, gamma_yy, cross_gamma_xy) =
             if payoff.settles_in_pivot_c2() {
@@ -1205,6 +1410,52 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
             return Err(FxTriangleError::NonFiniteOutput);
         }
 
+        // Jensen catches negative calls and corresponding puts below
+        // intrinsic. Allow 32 eps per step relative to each primal bound.
+        // Leave prices and derivative lanes untouched.
+        let lower = match payoff {
+            FxTrianglePayoff::LegXVanilla { .. }
+            | FxTrianglePayoff::LegYVanilla { .. }
+            | FxTrianglePayoff::CrossPairVanilla { .. }
+            | FxTrianglePayoff::MargrabeExchange { .. }
+            | FxTrianglePayoff::CompositeFxBasket { .. }
+            | FxTrianglePayoff::DualCurrencyRainbow {
+                kind: RainbowKind::BestOf,
+                is_call: true,
+                ..
+            }
+            | FxTrianglePayoff::DualCurrencyRainbow {
+                kind: RainbowKind::WorstOf,
+                is_call: false,
+                ..
+            } => {
+                let x = TerminalLeg::new(fwd_x_t.val(), 0.);
+                let y = TerminalLeg::new(fwd_y_t.val(), 0.);
+                payoff
+                    .to_primal()
+                    .terminal_cashflow_c0(x, y, fwd_z_t.val(), y0.val())
+            }
+            _ => 0.,
+        };
+        let cap = |wx, wy| exchange_time_value_cap(cal, fwd_x_t.val(), fwd_y_t.val(), wx, wy);
+        let max_time_value = match payoff {
+            FxTrianglePayoff::CrossPairVanilla { strike_z, .. } => cap(1., strike_z.val()),
+            FxTrianglePayoff::MargrabeExchange { weight_x, weight_y } => {
+                cap(weight_x.val(), weight_y.val())
+            }
+            _ => f64::INFINITY,
+        };
+        let eps = 32. * f64::EPSILON * (steps.len() + 1) as f64;
+        let time_value = u0.val() - lower;
+        if !lower.is_finite()
+            || u0.val() < 0.
+            || time_value < -eps * lower
+            || time_value - max_time_value > eps * lower.max(max_time_value)
+        {
+            return Err(FxTriangleError::CalibrationFailed(
+                "ADI price violates payoff bounds on this grid",
+            ));
+        }
         Ok(FxTriangleAdiReport {
             price,
             delta_x,
@@ -1250,16 +1501,42 @@ pub fn try_price_margrabe_closed_form<T: Real>(
                 "invalid inputs for Margrabe closed-form pricer",
             ));
         }
-        let df_c0 = market.df_c0(expiry);
-        let fa = weight_x * market.forward_x(expiry);
-        let fb = weight_y * market.forward_y(expiry);
-        let sig_z = (sigma_x * sigma_x + sigma_y * sigma_y - rho * sigma_x * sigma_y * 2.0)
-            .max_val(T::from_f64(1e-18))
-            .sqrt();
-        let st = sig_z * expiry.sqrt();
-        let d1 = (fa / fb).ln() / st + st * 0.5;
-        let d2 = d1 - st;
-        let px = df_c0 * (fa * d1.norm_cdf() - fb * d2.norm_cdf());
+        // Price the exchange of prepaid legs. The domestic discount factor
+        // cancels exactly, and separate weights retain sub-tick intrinsic value.
+        let prepaid = |spot: T, weight: T, curve: &super::FxTriangleDiscountCurve<T>| {
+            if let super::FxTriangleDiscountCurve::FlatRate(r) = curve
+                && r.val().abs() * expiry > 700.
+            {
+                // Both prepaid factors stay in range even when DF alone
+                // would underflow or overflow before multiplication.
+                let root = ((spot.ln() + weight.ln() - *r * expiry) * 0.5).exp();
+                return (root, root);
+            }
+            let df = curve.discount_factor(expiry);
+            if (weight.val() * df.val()).is_normal() {
+                (spot, weight * df)
+            } else if (spot.val() * df.val()).is_normal() {
+                (spot * df, weight)
+            } else {
+                (spot * weight, df)
+            }
+        };
+        let (x, wx) = prepaid(market.spot_x, weight_x, &market.curve_c1_base);
+        let (y, wy) = prepaid(market.spot_y, weight_y, &market.curve_c2_pivot);
+        let px = ql_vol::TwoAssetLaw {
+            means: [x, y],
+            weights: [wx, -wy],
+            annual_vols: [sigma_x, sigma_y],
+            spread: T::zero(),
+            expiry,
+            correlation: rho,
+            model: ql_vol::TwoAssetModel::ShiftedLognormal {
+                shifts: [T::zero(); 2],
+            },
+        }
+        .price(T::zero(), true, false, Default::default())
+        .map_err(|_| FxTriangleError::NonFiniteOutput)?
+        .option_rate;
         if !px.all_lanes_finite() {
             return Err(FxTriangleError::NonFiniteOutput);
         }
@@ -1302,51 +1579,27 @@ pub fn try_price_stulz_rainbow_closed_form<T: Real>(
                 "invalid inputs for Stulz rainbow closed-form pricer",
             ));
         }
-        let sqrt_t = expiry.sqrt();
-        let df0 = market.df_c0(expiry);
-        let fa = scale_x * market.forward_x(expiry);
-        let fb = scale_y * market.forward_y(expiry);
-        let sig_z = (sigma_x * sigma_x + sigma_y * sigma_y - rho * sigma_x * sigma_y * 2.0)
-            .max_val(T::from_f64(1e-18))
-            .sqrt();
-        let sa_st = sigma_x * sqrt_t;
-        let sb_st = sigma_y * sqrt_t;
-        let sz_st = sig_z * sqrt_t;
-
-        let delta1 = (fa / fb).ln() / sz_st + sz_st * 0.5;
-        let delta2 = sz_st - delta1;
-        let e_min = df0 * (fa * (-delta1).norm_cdf() + fb * (-delta2).norm_cdf());
-        let e_max = df0 * (fa + fb) - e_min;
-
-        let px = if strike.val() == 0.0 {
-            match (kind, is_call) {
-                (RainbowKind::WorstOf, true) => e_min - df0 * strike,
-                (RainbowKind::BestOf, true) => e_max - df0 * strike,
-                (_, false) => T::zero(),
-            }
-        } else {
-            let gamma1 = (fa / strike).ln() / sa_st + sa_st * 0.5;
-            let gamma2 = (fb / strike).ln() / sb_st + sb_st * 0.5;
-            let rho1 = (rho * sigma_y - sigma_x) / sig_z;
-            let rho2 = (rho * sigma_x - sigma_y) / sig_z;
-
-            let c_min = df0
-                * (fa * bivariate_normal_cdf(gamma1, -delta1, rho1)
-                    + fb * bivariate_normal_cdf(gamma2, -delta2, rho2)
-                    - strike * bivariate_normal_cdf(gamma1 - sa_st, gamma2 - sb_st, rho));
-
-            let c_a = ql_vol::black76_price(fa, strike, sigma_x, T::from_f64(expiry), df0, true);
-            let c_b = ql_vol::black76_price(fb, strike, sigma_y, T::from_f64(expiry), df0, true);
-            let c_max = c_a + c_b - c_min;
-
-            match (kind, is_call) {
-                (RainbowKind::WorstOf, true) => c_min,
-                (RainbowKind::BestOf, true) => c_max,
-                (RainbowKind::WorstOf, false) => c_min + df0 * strike - e_min,
-                (RainbowKind::BestOf, false) => c_max + df0 * strike - e_max,
-            }
+        let side = match (kind, is_call) {
+            (RainbowKind::WorstOf, true) => StulzKind::CallOnMin,
+            (RainbowKind::BestOf, true) => StulzKind::CallOnMax,
+            (RainbowKind::WorstOf, false) => StulzKind::PutOnMin,
+            (RainbowKind::BestOf, false) => StulzKind::PutOnMax,
         };
-        let res = notional * px;
+        // In forward units both carries and the pricing rate are zero.
+        let px = StulzRainbowEngine::price(
+            scale_x * market.forward_x(expiry),
+            scale_y * market.forward_y(expiry),
+            strike,
+            T::zero(),
+            T::zero(),
+            T::zero(),
+            sigma_x,
+            sigma_y,
+            rho,
+            T::from_f64(expiry),
+            side,
+        );
+        let res = cash_product(market.df_c0(expiry), px, notional);
         if !res.all_lanes_finite() {
             return Err(FxTriangleError::NonFiniteOutput);
         }
@@ -1387,22 +1640,23 @@ pub fn try_price_quanto_cross_vanilla_closed_form<T: Real>(
             ));
         }
         let df0 = market.df_c0(expiry);
-        let sig_z = (sigma_x * sigma_x + sigma_y * sigma_y - rho * sigma_x * sigma_y * 2.0)
-            .max_val(T::from_f64(1e-18))
-            .sqrt();
-        // Quanto drift adjustment under Q_0: -Cov(d ln Z, d ln Y)/dt = sigma_Y^2 - rho * sigma_X * sigma_Y.
-        let quanto_adj = (sigma_y * sigma_y - rho * sigma_x * sigma_y) * expiry;
+        let sig_z = correlated_difference_std_dev(sigma_x, sigma_y, rho);
+        // Under Q₀ the quanto drift is −Cov(d ln Z, d ln Y)/dt.
+        let sqrt_t = expiry.sqrt();
+        let quanto_adj = ((-rho).mul_add(sigma_x, sigma_y) * sqrt_t) * (sigma_y * sqrt_t);
         let f_z_quanto = market.forward_z(expiry) * quanto_adj.exp();
-        let px = notional
-            * quanto_fx_rate
-            * ql_vol::black76_price(
+        let px = cash_product(
+            notional,
+            quanto_fx_rate,
+            ql_vol::black76_price(
                 f_z_quanto,
                 strike_z,
                 sig_z,
                 T::from_f64(expiry),
                 df0,
                 is_call,
-            );
+            ),
+        );
         if !px.all_lanes_finite() {
             return Err(FxTriangleError::NonFiniteOutput);
         }
@@ -1448,19 +1702,15 @@ pub fn try_price_corridor_digital_closed_form<T: Real>(
             ));
         }
         let sqrt_t = expiry.sqrt();
-        let fx = market.forward_x(expiry);
-        let fy = market.forward_y(expiry);
-        let sx_st = sigma_x * sqrt_t;
-        let sy_st = sigma_y * sqrt_t;
-        let ax_lo = ((lower_x / fx).ln() + sx_st * sx_st * 0.5) / sx_st;
-        let ax_hi = ((upper_x / fx).ln() + sx_st * sx_st * 0.5) / sx_st;
-        let ay_lo = ((lower_y / fy).ln() + sy_st * sy_st * 0.5) / sy_st;
-        let ay_hi = ((upper_y / fy).ln() + sy_st * sy_st * 0.5) / sy_st;
-        let prob = bivariate_normal_cdf(ax_hi, ay_hi, rho)
-            - bivariate_normal_cdf(ax_lo, ay_hi, rho)
-            - bivariate_normal_cdf(ax_hi, ay_lo, rho)
-            + bivariate_normal_cdf(ax_lo, ay_lo, rho);
-        let px = market.df_c0(expiry) * notional * prob;
+        let prob = bivariate_lognormal_rectangle_cdf(
+            [lower_x, lower_y],
+            [upper_x, upper_y],
+            [market.forward_x(expiry), market.forward_y(expiry)],
+            [sigma_x * sqrt_t, sigma_y * sqrt_t],
+            rho,
+        )
+        .map_err(|_| FxTriangleError::NonFiniteOutput)?;
+        let px = cash_product(market.df_c0(expiry), notional, prob);
         if !px.all_lanes_finite() {
             return Err(FxTriangleError::NonFiniteOutput);
         }

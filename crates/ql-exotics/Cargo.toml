@@ -6,6 +6,7 @@ repository.workspace = true
 description = "Analytical exotic equity derivatives"
 keywords = ["finance", "derivatives"]
 categories = ["finance"]
+
 [dependencies]
 nalgebra.workspace = true
 microlp.workspace = true
@@ -22,5 +23,6 @@ ql-vol.workspace = true
 ql-mc.workspace = true
 
 [lib]
+bench = false
 test = false
 doctest = false

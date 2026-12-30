@@ -64,6 +64,8 @@ pub struct RatesInflationSvSummary {
     pub swpn_parity_err: f64,
     pub cms_spread_caplet_pv: f64,
     pub infl_zc_cap_pv: f64,
+    /// PV change for a one basis point increase in the annual CPI quote,
+    /// holding the volatility parameters and the discount curve fixed.
     pub infl_cap_ie01: f64,
     pub infl_parity_err: f64,
     pub zciis_swpn_pv: f64,
@@ -73,17 +75,20 @@ pub struct RatesInflationSvSummary {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LscFxTriangleSummary {
     pub autocall_pv: f64,
+    /// Change per point of the common equity quote. Initial fixings stay fixed.
     pub autocall_delta: f64,
+    /// Parallel shift of the three off-diagonal correlations, each pair counted once.
     pub autocall_corr_cega: f64,
     pub autocall_prob: f64,
     pub dispersion_swap_pv: f64,
     pub dispersion_parity_err: f64,
-    /// Knock-out cross-pair option PV (notional = 100).
+    /// EUR/USD knock-out PV in USD for 100 EUR.
     pub fx_cross_ko_pv: f64,
-    /// Vanilla cross-pair option PV (notional = 100).
+    /// Matching vanilla PV in USD for 100 EUR.
     pub fx_cross_vanilla_pv: f64,
     /// ADI vanilla minus Margrabe closed-form error (notional = 100).
     pub fx_margrabe_err: f64,
+    /// USD PV change per unit of EUR/JPY with USD/JPY fixed.
     pub fx_ko_delta_x: f64,
     pub fx_local_corr_atm: f64,
     pub fx_cosine_law_err: f64,
@@ -121,10 +126,12 @@ pub struct DynamicCapitalKvaSummary {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MlqmcLevySummary {
     pub mlqmc_basket_call: f64,
+    /// Partial spot delta of the equity leg with the rebased FX leg held fixed.
     pub mlqmc_eq_delta: f64,
     pub mlqmc_std_err: f64,
     pub mlqmc_bs_abs_err: f64,
     pub tclp_heston_call: f64,
+    /// Spot delta at the original ATM strike.
     pub tclp_heston_delta: f64,
     pub sato_nig_put: f64,
     pub cos_parity_err: f64,
@@ -136,6 +143,7 @@ pub struct NonlinearFbsdeSummary {
     pub dynkin_y0: f64,
     pub dynkin_basket_delta: f64,
     pub xva_call_y0: f64,
+    /// Signed difference of out-of-sample estimates on the selected time grid.
     pub dynkin_duality_gap: f64,
     pub max_stationarity_residual: f64,
 }
@@ -151,6 +159,7 @@ pub struct Sprint5FrontierSnapshot {
     pub dynamic_capital_kva: DynamicCapitalKvaSummary,
     pub mlqmc_levy: MlqmcLevySummary,
     pub nonlinear_fbsde: NonlinearFbsdeSummary,
+    /// Score at evaluation. The method recomputes it after edits to the public components.
     pub composite_live_metric: f64,
 }
 
@@ -215,37 +224,53 @@ impl Sprint5FrontierSnapshot {
             p6.dynkin_duality_gap,
             p6.max_stationarity_residual,
             self.composite_live_metric,
+            self.composite_live_metric(),
         ];
         ensure(vals.iter().all(|v| v.is_finite()), "non-finite desk metric")?;
+        ensure(
+            p1.swpn_payer_pv >= 0.0
+                && p1.cms_spread_caplet_pv >= 0.0
+                && p1.infl_zc_cap_pv >= 0.0
+                && p1.zciis_swpn_pv >= 0.0,
+            "negative rates or inflation option price",
+        )?;
         ensure(
             p1.swpn_parity_err.abs() < 1e-6 && p1.infl_parity_err.abs() < 1e-6,
             "rates/inflation put-call parity violated",
         )?;
         ensure(
-            (0.0..=1.0).contains(&p2.autocall_prob),
-            "LSC autocall probability outside [0, 1]",
+            p2.autocall_pv >= 0.0 && (0.0..=1.0).contains(&p2.autocall_prob),
+            "invalid LSC autocall price or probability",
         )?;
         ensure(
-            p2.dispersion_parity_err >= 0.0
-                && p2.dispersion_parity_err < 1e-10
-                && p2.fx_cosine_law_err >= 0.0
-                && p2.fx_cosine_law_err < 1e-10,
+            (0.0..1e-10).contains(&p2.dispersion_parity_err)
+                && (0.0..1e-10).contains(&p2.fx_cosine_law_err)
+                && (-1.0..=1.0).contains(&p2.fx_local_corr_atm),
             "LSC dispersion parity or FX triangle cosine law violated",
         )?;
         ensure(
             0.0 <= p2.fx_cross_ko_pv
+                && 0.0 <= p2.fx_cross_vanilla_pv
                 && p2.fx_cross_ko_pv <= p2.fx_cross_vanilla_pv + 1e-4
                 && p2.fx_margrabe_err.abs() < 0.5,
             "FX triangle knock-out/vanilla bound or Margrabe parity violated",
         )?;
         ensure(
-            p3.fp_mass_error >= 0.0
-                && p3.fp_mass_error < 1e-10
-                && p3.flow_residual >= 0.0
-                && p3.flow_residual < 1e-9
-                && p3.default_count >= 0.0
+            (0.0..1e-10).contains(&p3.fp_mass_error)
+                && (0.0..1e-9).contains(&p3.flow_residual)
+                && p3.index_fair_spread_bp >= 0.0
+                && p3.mezz_fair_spread_bp >= 0.0
+                && (0.0..=SYSTEMIC_BUFFERS.len() as f64).contains(&p3.default_count)
+                && p3.default_count.fract() == 0.0
+                && p3.fire_sale_loss >= 0.0
+                && p3.systemic_loss + 1e-9 >= p3.fire_sale_loss
+                && (100.0 * p3.equity_upfront).is_finite()
                 && p3.multiplicity_gap >= 0.0,
             "Markov FP mass, default count, or systemic clearing conservation violated",
+        )?;
+        ensure(
+            p4.ead_t0 >= 0.0 && p4.sa_cva_capital_t0 >= 0.0 && p4.cva >= 0.0 && p4.kva >= 0.0,
+            "negative exposure at default, SA-CVA capital, CVA or KVA",
         )?;
         ensure(
             p4.euler_kva_residual >= 0.0 && p4.euler_kva_residual <= 1e-9 * (1.0 + p4.kva.abs()),
@@ -254,12 +279,13 @@ impl Sprint5FrontierSnapshot {
         ensure(
             p5.mlqmc_std_err >= 0.0
                 && p5.mlqmc_bs_abs_err >= 0.0
-                && p5.cos_parity_err >= 0.0
-                && p5.cos_parity_err < 1e-8,
-            "MLQMC error or TCLP/Sato certified COS put-call parity violated",
+                && p5.tclp_heston_call >= 0.0
+                && p5.sato_nig_put >= 0.0
+                && (0.0..1e-8).contains(&p5.cos_parity_err),
+            "invalid MLQMC error, TCLP/Sato option price or COS parity residual",
         )?;
         ensure(
-            p6.max_stationarity_residual >= 0.0 && p6.max_stationarity_residual < 1e-6,
+            (0.0..1e-6).contains(&p6.max_stationarity_residual),
             "nonlinear FBSDE DBDP stationarity residual exceeded tolerance",
         )?;
         Ok(())
@@ -268,7 +294,17 @@ impl Sprint5FrontierSnapshot {
     /// Composite scenario-sensitive live metric surfaced on Workstation Tab `#155`.
     #[inline]
     pub fn composite_live_metric(&self) -> f64 {
-        self.composite_live_metric
+        0.1 * self.rates_inflation_sv.swpn_payer_pv
+            + 0.05 * self.rates_inflation_sv.infl_zc_cap_pv
+            + 0.25 * self.lsc_fx_triangle.autocall_pv
+            + self.lsc_fx_triangle.fx_cross_ko_pv
+            + 0.05 * self.credit_systemic.index_fair_spread_bp
+            + 0.1 * self.credit_systemic.systemic_loss
+            + 1e-3 * self.dynamic_capital_kva.kva
+            + self.mlqmc_levy.mlqmc_basket_call
+            + self.mlqmc_levy.tclp_heston_call
+            + self.nonlinear_fbsde.dynkin_y0
+            + self.nonlinear_fbsde.xva_call_y0
     }
 
     /// Render a deterministic, box-aligned, strictly plain-ASCII institutional desk frame.
@@ -286,10 +322,10 @@ impl Sprint5FrontierSnapshot {
 
         frame.sep('=');
         r!("FRONTIER DESK: 2F-SV / SV-JY / LSC-FX-TRI / BSLP-SYS / DYN-KVA / MLQMC-FBSDE | {:04}-{:02}-{:02}"; y; m; d);
-        r!("SCENARIO: {:<22} |  TAB #155 LIVE METRIC: {:>+12.4}"; self.scenario.label(); self.composite_live_metric);
+        frame.metric(self.scenario, 155, self.composite_live_metric());
         frame.sep('=');
         r!("[1] 2F-SV-CHEYETTE (RICCATI-LEWIS) & SV-JY INFLATION (CF4 RICCATI-COS)");
-        r!("  2F-SV & SV-JY   | Swp2x10:{:>6.2} Vega1%:{:>5.2} CMS:{:>5.2} | ZcCap:{:>6.1} ZciisSwp:{:>6.1}";
+        r!("  2F-SV & SV-JY   | Swp2x10:{:>6.2} Vega1%rel:{:>5.2} CMS:{:>5.2} | ZcCap:{:>6.1} ZciisSwp:{:>6.1}";
             p1.swpn_payer_pv; p1.swpn_vega_1pct; p1.cms_spread_caplet_pv; p1.infl_zc_cap_pv; p1.zciis_swpn_pv);
         frame.sep('-');
         r!(
@@ -311,7 +347,7 @@ impl Sprint5FrontierSnapshot {
             p5.mlqmc_basket_call; p5.mlqmc_eq_delta; p5.mlqmc_std_err; p5.tclp_heston_call; p5.sato_nig_put; p5.cos_parity_err);
         frame.sep('-');
         r!("[6] HIGH-DIMENSIONAL COUPLED NONLINEAR & DOUBLY-REFLECTED FBSDE (DBDP + PRIMAL-DUAL)");
-        r!("  Nonlinear FBSDE | DynkinY0:{:>6.3} Del:{:>+6.3} XvaCall:{:>6.3} | Gap:{:>5.3} Res:{:>7.1e}";
+        r!("  Nonlinear FBSDE | DynkinY0:{:>6.3} Del:{:>+6.3} XvaCall:{:>6.3} | EstGap:{:>+6.3} Res:{:>7.1e}";
             p6.dynkin_y0; p6.dynkin_basket_delta; p6.xva_call_y0; p6.dynkin_duality_gap; p6.max_stationarity_residual);
         frame.sep('=');
         frame.finish()
@@ -366,20 +402,16 @@ impl Sprint5FrontierDesk {
     }
 
     /// Evaluate an explicit live [`MarketSnapshot`] and parallel credit bump through all six
-    /// desk pipelines without skipping diagnostic outputs.
+    /// desk pipelines. The demo bounds finite quotes to its model ranges and
+    /// retains the explicit reference date.
     pub fn evaluate_market(
         &self,
         market: &MarketSnapshot,
         credit_bump: f64,
     ) -> DeskResult<Sprint5FrontierSnapshot> {
-        let inp = CrossAssetDeskInputs::from_live_market(
-            market,
-            credit_bump,
-            [0.042, 0.045, 0.048, 0.046],
-            true,
-            false,
-        );
-        eval_frontier_desk(self.scenario, &inp)
+        crate::frtb_quote_common::validate_market(market)?;
+        ensure(credit_bump.is_finite(), "non-finite credit bump")?;
+        eval_frontier_market(self.scenario, market, credit_bump, false)
     }
 
     pub fn render_frame(&self) -> DeskResult<String> {
@@ -537,7 +569,7 @@ fn eval_pipeline_1(inp: &CrossAssetDeskInputs) -> DeskResult<RatesInflationSvSum
     let cfg = SvJyFourierConfig::cos(96, 10.0);
     let t_m = 5.0;
     let df5: f64 = YieldTermStructure::<f64>::discount_factor(&ois, t_m);
-    let fwd_ratio = (inp.infl_rate * t_m).exp();
+    let fwd_ratio = (1.0 + inp.infl_rate).powf(t_m);
     let k_cap = 1.02_f64.powf(t_m);
     let (cap_pv, ie01, infl_parity, zciis_swpn_pv) = if inp.fast_mode {
         let cap = jy
@@ -564,7 +596,7 @@ fn eval_pipeline_1(inp: &CrossAssetDeskInputs) -> DeskResult<RatesInflationSvSum
         let cap_pv = cap_d.npv.val;
         let infl_parity =
             cap_pv - floor.npv - NOTIONAL * df5 * (cap_d.adjusted_forward_ratio.val - k_cap);
-        let ie01 = cap_d.npv.d[0] * t_m * fwd_ratio * 1e-4;
+        let ie01 = cap_d.npv.d[0] * t_m * fwd_ratio / (1.0 + inp.infl_rate) * 1e-4;
         let zciis = jy
             .price_european_zciis_swaption(
                 NOTIONAL,
@@ -679,7 +711,12 @@ fn eval_pipeline_2(inp: &CrossAssetDeskInputs) -> DeskResult<LscFxTriangleSummar
             let swap = px(LscPayoffPosition::Swap)?;
             (
                 ac.price,
-                ac.greeks.spot_deltas.iter().sum(),
+                ac.greeks
+                    .spot_deltas
+                    .iter()
+                    .zip(fixings)
+                    .map(|(delta, fixing)| delta * (fixing / 100.0))
+                    .sum(),
                 corr_cega,
                 ac.diagnostics.autocall_probability.unwrap_or(f64::NAN),
                 swap,
@@ -739,27 +776,20 @@ fn eval_pipeline_2(inp: &CrossAssetDeskInputs) -> DeskResult<LscFxTriangleSummar
         &adi_cfg,
     )
     .map_err(|e| e.to_string())?;
-    let (fx_cross_vanilla_pv, fx_margrabe_err) = if inp.fast_mode {
-        (ko.price, 0.0)
-    } else {
-        let van = try_price_fx_triangle_exotic_adi(
-            &cal,
-            &FxTrianglePayoff::CrossPairVanilla {
-                strike_z,
-                is_call: true,
-                settle_in_pivot_c2: true,
-            },
-            &adi_cfg,
-        )
-        .map_err(|e| e.to_string())?;
-        let margrabe =
-            try_price_margrabe_closed_form(&tri_mkt, expiry, sig_x, sig_y, rho_xy, 1.0, strike_z)
-                .map_err(|e| e.to_string())?;
-        (
-            FX_NOTIONAL * van.price,
-            FX_NOTIONAL * (van.price - margrabe / spot_y),
-        )
-    };
+    // Both paths check the knock-out against a vanilla in the same currency.
+    let van = try_price_fx_triangle_exotic_adi(
+        &cal,
+        &FxTrianglePayoff::CrossPairVanilla {
+            strike_z,
+            is_call: true,
+            settle_in_pivot_c2: true,
+        },
+        &adi_cfg,
+    )
+    .map_err(|e| e.to_string())?;
+    let margrabe =
+        try_price_margrabe_closed_form(&tri_mkt, expiry, sig_x, sig_y, rho_xy, 1.0, strike_z)
+            .map_err(|e| e.to_string())?;
 
     Ok(LscFxTriangleSummary {
         autocall_pv,
@@ -769,8 +799,8 @@ fn eval_pipeline_2(inp: &CrossAssetDeskInputs) -> DeskResult<LscFxTriangleSummar
         dispersion_swap_pv: swap,
         dispersion_parity_err: disp_parity_err,
         fx_cross_ko_pv: ko.price,
-        fx_cross_vanilla_pv,
-        fx_margrabe_err,
+        fx_cross_vanilla_pv: FX_NOTIONAL * van.price,
+        fx_margrabe_err: FX_NOTIONAL * (van.price - margrabe / spot_y),
         fx_ko_delta_x: ko.delta_x,
         fx_local_corr_atm: cal.local_corr(0.5 * expiry, 0.0),
         fx_cosine_law_err: cosine_law_err,
@@ -828,6 +858,8 @@ fn build_markov_discount<T: Real>(
     }
 }
 
+const SYSTEMIC_BUFFERS: [f64; 5] = [10.0, 30.0, 42.0, 25.0, 140.0];
+
 fn build_systemic_spec<T: Real>(
     inp: &CrossAssetDeskInputs,
     buffer_shift: T,
@@ -841,7 +873,7 @@ fn build_systemic_spec<T: Real>(
     let impact = (0.025 * (1.0 + inp.corr) / 1.35).max(1e-4);
     let ccp_scale = (inp.eq_vol / 0.20).max(0.2);
     SystemicClearingSpec {
-        liquid_buffers: [10.0, 30.0, 42.0, 25.0, 140.0]
+        liquid_buffers: SYSTEMIC_BUFFERS
             .iter()
             .map(|e| c(e * drain) + buffer_shift)
             .collect(),
@@ -891,6 +923,18 @@ fn build_systemic_spec<T: Real>(
 fn eval_pipeline_3(inp: &CrossAssetDeskInputs) -> DeskResult<CreditSystemicSummary> {
     const POOL: usize = 50;
     const MATURITY: f64 = 3.0;
+    fn index<T: Real>(pay: Vec<f64>, acc: Vec<f64>) -> MarkovIndexCdsSpec<T> {
+        MarkovIndexCdsSpec {
+            side: ProtectionSide::Buyer,
+            notional: T::one(),
+            start_time: 0.0,
+            payment_times: pay,
+            accrual_fractions: acc,
+            running_spread: T::from_f64(0.01),
+            settles_accrual: true,
+        }
+    }
+
     let cfg = MarkovLossSolverConfig {
         x_grid_points: 9,
         time_steps_per_year: 12,
@@ -899,37 +943,18 @@ fn eval_pipeline_3(inp: &CrossAssetDeskInputs) -> DeskResult<CreditSystemicSumma
     let n_q = (MATURITY * 4.0).round() as usize;
     let pay: Vec<f64> = (1..=n_q).map(|k| 0.25 * k as f64).collect();
     let acc = vec![0.25; n_q];
+    let model = build_markov_model(inp, POOL, MATURITY, 0.0_f64);
+    let discount = build_markov_discount::<f64>(inp, MATURITY);
 
     let (index_fair_spread_bp, equity_upfront, mezz_fair_spread_bp, index_cs01, fp_mass_error) =
         if inp.fast_mode {
-            let model = build_markov_model(inp, POOL, MATURITY, 0.0_f64);
-            let discount = build_markov_discount::<f64>(inp, MATURITY);
-            let index_spec = MarkovIndexCdsSpec {
-                side: ProtectionSide::Buyer,
-                notional: 1.0,
-                start_time: 0.0,
-                payment_times: pay,
-                accrual_fractions: acc,
-                running_spread: 0.01,
-                settles_accrual: true,
-            };
-            let idx = price_markov_index_cds(&model, &index_spec, &discount, &cfg)
+            let idx = price_markov_index_cds(&model, &index(pay, acc), &discount, &cfg)
                 .map_err(|e| e.to_string())?;
             (idx.fair_spread * 1e4, 0.0, 0.0, 0.0, 0.0)
         } else {
-            let model = build_markov_model(inp, POOL, MATURITY, 0.0_f64);
-            let discount = build_markov_discount::<f64>(inp, MATURITY);
             let model_d = build_markov_model(inp, POOL, MATURITY, Dual::<1>::variable(0.0, 0));
             let discount_d = build_markov_discount::<Dual<1>>(inp, MATURITY);
-            let index_spec_d = MarkovIndexCdsSpec {
-                side: ProtectionSide::Buyer,
-                notional: Dual::<1>::one(),
-                start_time: 0.0,
-                payment_times: pay.clone(),
-                accrual_fractions: acc.clone(),
-                running_spread: Dual::from_value(0.01),
-                settles_accrual: true,
-            };
+            let index_spec_d = index(pay.clone(), acc.clone());
             let tranche = |a: f64, d: f64, running: f64| MarkovCdoTrancheSpec {
                 side: ProtectionSide::Buyer,
                 notional: 1.0,
@@ -961,44 +986,18 @@ fn eval_pipeline_3(inp: &CrossAssetDeskInputs) -> DeskResult<CreditSystemicSumma
         };
 
     let sys_cfg = SystemicClearingConfig::default();
-    let (
-        systemic_loss,
-        fire_sale_loss,
-        default_count,
-        dloss_dbuffer,
-        multiplicity_gap,
-        flow_residual,
-    ) = if inp.fast_mode {
-        let spec = build_systemic_spec(inp, 0.0_f64);
+    let spec = build_systemic_spec(inp, 0.0_f64);
+    let (eq_sys, dloss_dbuffer, multiplicity_gap) = if inp.fast_mode {
         let eq_sys = try_solve_systemic_clearing_branch(
             &spec,
             ClearingEquilibriumBranch::Greatest,
             &sys_cfg,
         )
         .map_err(|e| e.to_string())?;
-        let defaults = eq_sys
-            .regimes
-            .iter()
-            .filter(|r| **r == NodeRegime::Defaulting)
-            .count() as f64;
-        (
-            eq_sys.total_systemic_loss,
-            eq_sys.fire_sale_mtm_loss,
-            defaults,
-            0.0,
-            0.0,
-            eq_sys.flow_of_funds_residual.abs(),
-        )
+        (eq_sys, 0.0, 0.0)
     } else {
-        let spec = build_systemic_spec(inp, 0.0_f64);
         let rep =
             try_solve_systemic_clearing_firesale(&spec, &sys_cfg).map_err(|e| e.to_string())?;
-        let eq_sys = &rep.greatest;
-        let defaults = eq_sys
-            .regimes
-            .iter()
-            .filter(|r| **r == NodeRegime::Defaulting)
-            .count() as f64;
         let spec_d = build_systemic_spec(inp, Dual::<1>::variable(0.0, 0));
         let dloss = match try_solve_systemic_clearing_branch(
             &spec_d,
@@ -1008,32 +1007,20 @@ fn eval_pipeline_3(inp: &CrossAssetDeskInputs) -> DeskResult<CreditSystemicSumma
             Ok(eq_d) => eq_d.total_systemic_loss.d[0],
             Err(SystemicClearingError::DegenerateRegimeBoundary { .. }) => {
                 let h = 1e-3;
-                let up = try_solve_systemic_clearing_branch(
-                    &build_systemic_spec(inp, h),
-                    ClearingEquilibriumBranch::Greatest,
-                    &sys_cfg,
-                )
-                .map_err(|e| e.to_string())?
-                .total_systemic_loss;
-                let dn = try_solve_systemic_clearing_branch(
-                    &build_systemic_spec(inp, -h),
-                    ClearingEquilibriumBranch::Greatest,
-                    &sys_cfg,
-                )
-                .map_err(|e| e.to_string())?
-                .total_systemic_loss;
-                (up - dn) / (2.0 * h)
+                let loss = |shift| {
+                    try_solve_systemic_clearing_branch(
+                        &build_systemic_spec(inp, shift),
+                        ClearingEquilibriumBranch::Greatest,
+                        &sys_cfg,
+                    )
+                    .map(|s| s.total_systemic_loss)
+                    .map_err(|e| e.to_string())
+                };
+                (loss(h)? - loss(-h)?) / (2.0 * h)
             }
             Err(e) => return Err(e.to_string().into()),
         };
-        (
-            eq_sys.total_systemic_loss,
-            eq_sys.fire_sale_mtm_loss,
-            defaults,
-            dloss,
-            rep.multiplicity_gap_l1.abs(),
-            eq_sys.flow_of_funds_residual.abs(),
-        )
+        (rep.greatest, dloss, rep.multiplicity_gap_l1.abs())
     };
 
     Ok(CreditSystemicSummary {
@@ -1042,12 +1029,16 @@ fn eval_pipeline_3(inp: &CrossAssetDeskInputs) -> DeskResult<CreditSystemicSumma
         mezz_fair_spread_bp,
         index_cs01,
         fp_mass_error,
-        systemic_loss,
-        fire_sale_loss,
-        default_count,
+        systemic_loss: eq_sys.total_systemic_loss,
+        fire_sale_loss: eq_sys.fire_sale_mtm_loss,
+        default_count: eq_sys
+            .regimes
+            .iter()
+            .filter(|r| **r == NodeRegime::Defaulting)
+            .count() as f64,
         dloss_dbuffer,
         multiplicity_gap,
-        flow_residual,
+        flow_residual: eq_sys.flow_of_funds_residual.abs(),
     })
 }
 
@@ -1335,7 +1326,7 @@ fn eval_pipeline_6(inp: &CrossAssetDeskInputs) -> DeskResult<NonlinearFbsdeSumma
     let (delta, dynkin_duality_gap) = if inp.fast_mode {
         (0.0, 0.0)
     } else {
-        let pd = try_certify_fbsde_primal_dual(
+        let pd = try_evaluate_fbsde_primal_dual(
             &dynkin,
             &sol,
             &FbsdePrimalDualConfig {
@@ -1419,19 +1410,7 @@ fn eval_frontier_desk(
     let p5 = eval_pipeline_5(inp)?;
     let p6 = eval_pipeline_6(inp)?;
 
-    let composite_live_metric = 0.1 * p1.swpn_payer_pv
-        + 0.05 * p1.infl_zc_cap_pv
-        + 0.25 * p2.autocall_pv
-        + p2.fx_cross_ko_pv
-        + 0.05 * p3.index_fair_spread_bp
-        + 0.1 * p3.systemic_loss
-        + 1e-3 * p4.kva
-        + p5.mlqmc_basket_call
-        + p5.tclp_heston_call
-        + p6.dynkin_y0
-        + p6.xva_call_y0;
-
-    let snap = Sprint5FrontierSnapshot {
+    let mut snap = Sprint5FrontierSnapshot {
         ref_date: inp.ref_date,
         scenario,
         rates_inflation_sv: p1,
@@ -1440,20 +1419,33 @@ fn eval_frontier_desk(
         dynamic_capital_kva: p4,
         mlqmc_levy: p5,
         nonlinear_fbsde: p6,
-        composite_live_metric,
+        composite_live_metric: 0.,
     };
+    snap.composite_live_metric = snap.composite_live_metric();
     snap.validate()?;
     Ok(snap)
 }
 
-/// Fast, deterministic live-metric evaluator for Workstation Tab `#155`.
-pub fn sprint5_frontier_desk_live_metric(market: &MarketSnapshot, credit_bump: f64) -> f64 {
+fn eval_frontier_market(
+    scenario: ScenarioKind,
+    market: &MarketSnapshot,
+    credit_bump: f64,
+    fast_mode: bool,
+) -> DeskResult<Sprint5FrontierSnapshot> {
     let inp = CrossAssetDeskInputs::from_live_market(
         market,
         credit_bump,
         [0.042, 0.045, 0.048, 0.046],
         true,
-        true,
+        fast_mode,
     );
-    eval_frontier_desk(ScenarioKind::Normal, &inp).map_or(0.0, |s| s.composite_live_metric)
+    eval_frontier_desk(scenario, &inp)
+}
+
+/// Fast, deterministic live-metric evaluator for Workstation Tab `#155`.
+/// Uses bounded demo inputs and skips diagnostics outside the composite.
+/// A pricing or validation failure returns NaN for an unavailable mark.
+pub fn sprint5_frontier_desk_live_metric(market: &MarketSnapshot, credit_bump: f64) -> f64 {
+    eval_frontier_market(ScenarioKind::Normal, market, credit_bump, true)
+        .map_or(f64::NAN, |s| s.composite_live_metric)
 }

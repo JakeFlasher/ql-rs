@@ -7,6 +7,7 @@ use crate::{
 use num_rational::BigRational as Q;
 use num_traits::{ToPrimitive, Zero};
 use ql_ad::ScaledJetCoeff as Wide;
+use ql_math::scaled_math::scaled_sqrt;
 
 type Matrix = Vec<Vec<f64>>;
 type Result<T> = std::result::Result<T, E>;
@@ -55,18 +56,18 @@ pub(super) fn factor_covariance(m: &[Vec<f64>], kind: CorrelationRootKind) -> Re
             owner[i] = Some(i);
         }
     }
-    reps.sort_unstable();
     if reps.is_empty() {
         return Ok(vec![vec![0.; n]; n]);
     }
+    if reps.len() == n {
+        return unique(m, kind);
+    }
+    reps.sort_unstable();
     let block: Matrix = reps
         .iter()
         .map(|&i| reps.iter().map(|&j| m[i][j]).collect())
         .collect();
     let core = unique(&block, kind)?;
-    if reps.len() == n {
-        return Ok(core);
-    }
     let mut root = vec![vec![0.; n]; n];
     for (i, rep) in owner.into_iter().enumerate() {
         let Some(j) = rep else { continue };
@@ -250,15 +251,6 @@ fn resolved(b: &[Vec<f64>], m: &[Vec<f64>], c: &[Vec<f64>]) -> bool {
     }
     true
 }
-fn sqrt_wide(v: Wide) -> f64 {
-    if v.is_zero() {
-        return 0.;
-    }
-    let e = v.exp2.div_euclid(2);
-    Wide::from_f64(v.scale_exp2(-2 * e).to_f64().sqrt())
-        .scale_exp2(e)
-        .to_f64()
-}
 // Closed LDL for the common constant-off-diagonal case, including a zero
 // final pivot at the negative correlation boundary.
 fn equicorrelated(n: usize, v: f64, k: f64) -> Result<Matrix> {
@@ -275,7 +267,7 @@ fn equicorrelated(n: usize, v: f64, k: f64) -> Result<Matrix> {
         let d = if j == 0 {
             v.sqrt()
         } else {
-            sqrt_wide((a - r) * end / (a + r * ((j - 1) as f64)))
+            scaled_sqrt((a - r) * end / (a + r * ((j - 1) as f64))).to_f64()
         };
         if !d.is_finite() || d <= 0. {
             return Err(E::Numerical);

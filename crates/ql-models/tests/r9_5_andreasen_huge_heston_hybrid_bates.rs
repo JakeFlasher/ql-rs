@@ -13,6 +13,615 @@ fn add_months_quantlib_borovkova(d: Date, months: i32) -> Date {
 }
 
 #[test]
+fn dated_heston_and_bates_retain_small_mean_reversion() {
+    let heston = HestonParams {
+        v0: 0.,
+        theta: 0.5,
+        kappa: 1e-18,
+        sigma_v: 0.,
+        rho: 0.,
+    };
+    let hh = DatedAnalyticHestonHullWhite::new_uncorrelated(
+        Date(0),
+        DayCounter::Act365Fixed,
+        heston,
+        0.03,
+        0.,
+    );
+    let curve = FlatForwardCurve::new(Date(0), 0.);
+    let price = hh
+        .try_price_at_time(100., 100., 1., &curve, &curve, true)
+        .unwrap();
+    let expected = 100. * 5e-10 / std::f64::consts::TAU.sqrt();
+    assert!((price - expected).abs() < 1e-16, "{price} vs {expected}");
+    let law = DeterministicJumpIntensity::MeanReverting {
+        lambda0: 0.,
+        kappa_lambda: 1e-18,
+        theta_lambda: 0.5,
+    };
+    assert!((law.integrated_intensity(1.) / 2.5e-19 - 1.).abs() < 1e-14);
+}
+
+#[test]
+fn analytic_heston_density_distinguishes_atoms_and_narrow_gaussians() {
+    let engine = AnalyticPdfHestonEngine::default();
+    let p = HestonParams {
+        v0: 0.,
+        theta: 0.,
+        kappa: 1.5,
+        sigma_v: 0.3,
+        rho: -0.5,
+    };
+    for (strike, expected) in [(99., 0.), (100., 1.), (101., 1.)] {
+        assert_eq!(
+            engine.try_cdf(&p, 100., 0., 0., 1., strike).unwrap(),
+            expected
+        );
+    }
+    assert!(
+        engine
+            .try_log_spot_pdf(&p, 100., 0., 0., 1., 100_f64.ln())
+            .is_err()
+    );
+    let p = HestonParams {
+        v0: 1e-18,
+        theta: 1e-18,
+        sigma_v: 0.,
+        ..p
+    };
+    let pdf = engine.try_log_spot_pdf(&p, 1., 0., 0., 1., 0.).unwrap();
+    assert!((pdf * 1e-9 * std::f64::consts::TAU.sqrt() - 1.).abs() < 1e-14);
+}
+
+#[test]
+fn small_sigma_routing_uses_duration_and_preserves_a_bounded_characteristic_function() {
+    let p = HestonParams {
+        v0: 1e-10,
+        kappa: 0.,
+        theta: 0.,
+        sigma_v: 1e-6,
+        rho: 0.,
+    };
+    let ptd = PiecewiseTimeDependentHestonModel::from_constant(&p, vec![0., 500.]);
+    let u = Complex::from_real(1e4);
+    let forcing = u * u + Complex::i() * u;
+    let d = forcing.sqrt() * p.sigma_v;
+    for t in [50., 500.] {
+        // With kappa = rho = 0 the Riccati solution reduces to tanh(d T/2) / d.
+        let decay = (-d * t).exp();
+        let expected =
+            (-forcing * p.v0 * (Complex::one() - decay) / (Complex::one() + decay) / d).exp();
+        for value in [
+            p.char_func_unit_forward(u, t),
+            ptd.char_func_zero_rate(u, t),
+        ] {
+            assert!(
+                (value - expected).abs() < 1e-12,
+                "{t} {value:?} vs {expected:?}"
+            );
+        }
+    }
+    let (b, a) =
+        try_heston_small_sigma_step(1e104, 0.04, 0., 0., 1., Complex::one(), Complex::zero())
+            .unwrap();
+    assert!((a.re + 0.02).abs() < 1e-16 && (b.re / 1e-104 + 0.5).abs() < 1e-15);
+    assert!(
+        try_heston_small_sigma_step(1e104, 0.04, 0.1, 0., 1., Complex::one(), Complex::zero())
+            .is_err()
+    );
+}
+
+#[test]
+fn heston_tiny_variance_pricing_and_cdf_keep_their_scale_with_active_vol_of_vol() {
+    let p = HestonParams {
+        v0: 1e-18,
+        kappa: 1.5,
+        theta: 1e-18,
+        sigma_v: 0.,
+        rho: -0.6,
+    };
+    let c = Dual::<1>::from_value;
+    let ad = HestonParams {
+        v0: c(p.v0),
+        kappa: c(p.kappa),
+        theta: c(p.theta),
+        sigma_v: Dual::variable(0., 0),
+        rho: c(p.rho),
+    };
+    let engine = AnalyticHestonEngine::default();
+    let pdf = AnalyticPdfHestonEngine::default();
+    let strike = 1e-9_f64.exp();
+    let ref_cdf = pdf.try_cdf(&p, 1., 0., 0., 1., strike).unwrap();
+    let ad_cdf = pdf
+        .try_cdf(&ad, c(1.), c(0.), c(0.), c(1.), c(strike))
+        .unwrap();
+    assert!((ad_cdf.val - ref_cdf).abs() < 1e-11, "{ad_cdf:?}");
+    let price = engine
+        .try_price(&ad, c(100.), c(100.), c(0.), c(0.), c(1.), true)
+        .unwrap();
+    assert!(
+        (price.val * std::f64::consts::TAU.sqrt() / 1e-7 - 1.).abs() < 1e-7,
+        "{price:?}"
+    );
+    let stochastic = HestonParams {
+        v0: 0.04,
+        theta: 0.04,
+        sigma_v: 0.4,
+        ..p
+    };
+    let bates = BatesDetJumpModel::new(
+        BatesParams {
+            heston: stochastic,
+            lambda: 0.5,
+            mu_j: -0.03,
+            sigma_j: 0.1,
+        },
+        1.,
+        0.5,
+    );
+    let t = 1e-14;
+    let expected = 100. * (0.04 * t / std::f64::consts::TAU).sqrt();
+    for value in [
+        engine
+            .try_price(&stochastic, 100., 100., 0., 0., t, true)
+            .unwrap(),
+        bates
+            .try_price_fourier(100., 100., 0., 0., t, 144, true)
+            .unwrap(),
+    ] {
+        assert!((value - expected).abs() < 1e-12, "{value} vs {expected}");
+    }
+}
+
+#[test]
+fn sparse_gaussian_jumps_match_the_conditional_poisson_series() {
+    // Independent high-precision Poisson sums, conditional on the number of jumps.
+    for (v, mu, sigma, expected) in [
+        (0.0001, -0.3, 0.1, 5.449_285_150_938_6e-7),
+        (0., -0.3, 0.1, 4.824_712_579_594e-7),
+        (0., -0.1, 0., 0.),
+    ] {
+        let p = BatesParams {
+            heston: HestonParams {
+                v0: v,
+                theta: v,
+                kappa: 1.5,
+                sigma_v: 0.,
+                rho: 0.,
+            },
+            lambda: 0.2,
+            mu_j: mu,
+            sigma_j: sigma,
+        };
+        let det = BatesDetJumpModel::new(p, 1., 0.2);
+        let engine = CosHestonEngine::default();
+        for price in [
+            engine.price_bates(&p, 100., 125., 0., 0., 1., true),
+            engine.price_bates_strikes(&p, 100., 0., 0., 1., &[95., 125.], true)[1],
+            det.price_cos(100., 125., 0., 0., 1., true),
+            det.price_fourier(100., 125., 0., 0., 1., 144, true),
+        ] {
+            assert!(
+                (price - expected).abs() < 1e-14,
+                "{v} {price} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bates_intensity_risk_matches_conditional_poisson_derivatives() {
+    let c = Dual2::<1>::from_value;
+    // Independent 75-digit Poisson sums and derivatives at K=105 and K=125.
+    let sparse = [
+        1.040_806_381_744_384_2e-7,
+        7.230_399_144_832_745e-4,
+        0.014_638_654_640_485_313,
+    ];
+    let lattice = [
+        16.201_624_402_025_826,
+        0.100_126_687_110_142_99,
+        -0.580_370_533_987_226_6,
+    ];
+    // A downward-only jump leaves just the zero-count ATM call in the money.
+    let slope = -100. * (-0.1_f64).exp_m1();
+    let atom = [slope * 1e-60, slope, 100. * (-0.2_f64).exp_m1()];
+    for (v, lambda, mu, sigma, k, [pv, d1, d2]) in [
+        (0.0001, 0., -0.3, 0.1, 105., sparse),
+        (0.0001, 1e-100, -0.3, 0.1, 105., sparse),
+        (0., 1e-60, -0.1, 0., 100., atom),
+        (0., 40., -0.1, 0., 125., lattice),
+    ] {
+        let p = BatesParams {
+            heston: HestonParams {
+                v0: c(v),
+                theta: c(v),
+                kappa: c(1.5),
+                sigma_v: c(0.),
+                rho: c(0.),
+            },
+            lambda: Dual2::variable(lambda, 0),
+            mu_j: c(mu),
+            sigma_j: c(sigma),
+        };
+        let det = BatesDetJumpModel::new(p, c(1.), p.lambda);
+        for price in [
+            CosHestonEngine::default().price_bates(&p, c(100.), c(k), c(0.), c(0.), c(1.), true),
+            det.try_price_fourier(c(100.), c(k), c(0.), c(0.), c(1.), 144, true)
+                .unwrap(),
+        ] {
+            assert!((price.val / pv - 1.).abs() < 1e-11, "{price:?}");
+            assert!((price.d1[0] - d1).abs() < 1e-12, "{price:?}");
+            assert!((price.d2[0][0] - d2).abs() < 1e-12, "{price:?}");
+        }
+    }
+}
+
+#[test]
+fn sparse_jump_risk_at_zero_vol_of_vol_matches_fourier_derivatives() {
+    let c = Dual2::<1>::from_value;
+    let p = BatesParams {
+        heston: HestonParams {
+            v0: c(0.0001),
+            kappa: c(1.5),
+            theta: c(0.0001),
+            sigma_v: Dual2::variable(0., 0),
+            rho: c(-0.4),
+        },
+        lambda: c(0.2),
+        mu_j: c(-0.3),
+        sigma_j: c(0.1),
+    };
+    let det = BatesDetJumpModel::new(p, c(1.), p.lambda);
+    for price in [
+        CosHestonEngine::default().price_bates(&p, c(100.), c(125.), c(0.), c(0.), c(1.), true),
+        det.price_fourier(c(100.), c(125.), c(0.), c(0.), c(1.), 144, true),
+    ] {
+        // Independent 50-digit integration of the first two Riccati derivatives.
+        assert!(
+            (price.val - 5.449_285_150_938_6e-7).abs() < 1e-14,
+            "{price:?}"
+        );
+        assert!(
+            (price.d1[0] + 3.947_781_484_379_862e-7).abs() < 1e-14,
+            "{price:?}"
+        );
+        assert!(
+            (price.d2[0][0] - 1.219_581_860_417_982e-5).abs() < 1e-13,
+            "{price:?}"
+        );
+    }
+}
+
+#[test]
+fn zero_jump_extended_bates_has_the_same_deterministic_payoff_as_heston() {
+    let h = HestonParams {
+        v0: 0.,
+        theta: 0.,
+        kappa: 1.,
+        sigma_v: 0.3,
+        rho: -0.5,
+    };
+    let kou = BatesDoubleExpModel::new(h, 0., 0.5, 10., 8.);
+    let det = BatesDetJumpModel::new(
+        BatesParams {
+            heston: h,
+            lambda: 0.,
+            mu_j: 0.1,
+            sigma_j: 0.2,
+        },
+        1.,
+        0.,
+    );
+    for price in [
+        kou.price_cos(100., 100., 0., 0., 1., true),
+        kou.price_fourier(100., 100., 0., 0., 1., 96, false),
+        det.price_cos(100., 100., 0., 0., 1., false),
+        det.price_fourier(100., 100., 0., 0., 1., 96, true),
+    ] {
+        assert_eq!(price, 0.);
+    }
+}
+
+#[test]
+fn bates_small_jumps_retain_diffusion_limit() {
+    let heston = HestonParams {
+        v0: 0.01,
+        theta: 0.01,
+        kappa: 1.5,
+        sigma_v: 0.,
+        rho: 0.,
+    };
+    let m = BatesParams {
+        heston,
+        lambda: 1e14,
+        mu_j: 0.,
+        sigma_j: 1e-8,
+    };
+    let one_sided = BatesParams {
+        lambda: 1e28,
+        mu_j: 1e-15,
+        sigma_j: 0.,
+        ..m
+    };
+    let det = BatesDetJumpModel::new(m, 1., m.lambda);
+    let kou = BatesDoubleExpModel::new(heston, 5e13, 0.5, 1e8, 1e8);
+    let u = Complex::from_real(1.);
+    let expected = Complex::new(-0.01, -0.01).exp();
+    for phi in [
+        one_sided.char_func_unit_forward(u, 1.),
+        m.char_func_unit_spot(u, 0., 0., 1.),
+        m.char_func_unit_forward(u, 1.),
+        det.char_func_unit_spot(u, 0., 0., 1.),
+        kou.char_func_unit_spot(u, 0., 0., 1.),
+    ] {
+        assert!((phi - expected).abs() < 1e-15, "{phi:?} vs {expected:?}");
+    }
+    assert!((m.log_return_cumulants_8(1.)[0] + 0.01).abs() < 1e-15);
+    assert!((one_sided.log_return_cumulants_8(1.)[0] + 0.01).abs() < 1e-15);
+    let bs = ql_vol::black_scholes_price(100., 100., 0.02_f64.sqrt(), 1., 0., 0., true);
+    for price in [
+        CosHestonEngine::default().price_bates(&m, 100., 100., 0., 0., 1., true),
+        det.price_cos(100., 100., 0., 0., 1., true),
+        kou.price_cos(100., 100., 0., 0., 1., true),
+        det.price_fourier(100., 100., 0., 0., 1., 144, true),
+        kou.price_fourier(100., 100., 0., 0., 1., 144, true),
+    ] {
+        assert!((price - bs).abs() < 1e-10, "{price} vs {bs}");
+    }
+}
+
+#[test]
+fn heston_lewis_prices_scale_without_squaring_cash() {
+    let p = HestonParams {
+        v0: 0.04,
+        theta: 0.04,
+        kappa: 1.5,
+        sigma_v: 0.3,
+        rho: -0.7,
+    };
+    let kou = BatesDoubleExpModel::new(p, 0.8, 0.5, 10., 8.);
+    let ptd = PiecewiseTimeDependentHestonModel::from_constant(&p, vec![0., 1.]);
+    let curve = FlatForwardCurve::new(Date(0), 0.01);
+    let hybrid = DatedAnalyticHestonHullWhite::new_uncorrelated(
+        Date(0),
+        DayCounter::Act365Fixed,
+        p,
+        0.03,
+        0.01,
+    );
+    let prices = |s| {
+        [
+            kou.try_price_fourier(s, s, 0.01, 0.01, 1., 128, false)
+                .unwrap(),
+            price_ptd_heston_lewis(&ptd, s, s, 1., 0.01, 0.01, 128, false),
+            hybrid
+                .try_price_at_time(s, s, 1., &curve, &curve, false)
+                .unwrap(),
+        ]
+    };
+    let base = prices(1.);
+    for scale in [1e-200, 1e200] {
+        for (price, expected) in prices(scale).into_iter().zip(base) {
+            assert!(
+                (price / scale - expected).abs() < 1e-13,
+                "{price} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bates_checked_prices_reject_bad_expiry_inputs_and_nonfinite_results() {
+    let p = HestonParams {
+        v0: 0.04,
+        theta: 0.04,
+        kappa: 1.5,
+        sigma_v: 0.3,
+        rho: -0.7,
+    };
+    let kou = BatesDoubleExpModel::new(p, 0.8, 0.5, 10., 8.);
+    let today = Date(0);
+    let curve = FlatForwardCurve::new(today, 0.01);
+    let hybrid = DatedAnalyticHestonHullWhite::new_uncorrelated(
+        today,
+        DayCounter::Act365Fixed,
+        p,
+        0.03,
+        1e200,
+    );
+    assert!(hybrid.try_hybrid_variance_addon(1.).is_err());
+    assert!(
+        kou.try_price_dated(
+            -1.,
+            100.,
+            today,
+            today,
+            DayCounter::Act365Fixed,
+            &curve,
+            &curve,
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        kou.try_price_fourier(100., 100., -1e3, 0., 1., 64, true)
+            .is_err()
+    );
+    assert!(
+        kou.try_price_cos(100., 100., -1e3, 0., 1., CosHestonEngine::default(), true)
+            .is_err()
+    );
+    assert!(
+        kou.try_price_fourier(100., 100., 0., 0., 1., usize::MAX, true)
+            .is_err()
+    );
+}
+
+fn flat_ah_surface(
+    quotes: &[AndreasenHugeQuote],
+    spot: f64,
+    rate: f64,
+    dividend: f64,
+    calibration_type: AndreasenHugeCalibrationType,
+) -> Result<AndreasenHugeCalibration, ModelsError> {
+    AndreasenHugeCalibration::calibrate_with_curves(
+        quotes,
+        spot,
+        &FlatForwardCurve::new(Date(0), rate),
+        &FlatForwardCurve::new(Date(0), dividend),
+        DayCounter::Act365Fixed,
+        AndreasenHugeConfig {
+            n_grid_points: 100,
+            calibration_type,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn andreasen_huge_both_wings_have_positive_convex_prices_and_parity() {
+    use AndreasenHugeCalibrationType::{Call, CallPut, Put};
+    let quotes = [80., 100., 120.].map(|k| AndreasenHugeQuote::from_timed_vol(1., k, 0.2));
+    for mode in [Call, Put, CallPut] {
+        let surface = flat_ah_surface(&quotes, 100., 0., 0., mode).unwrap();
+        let mut previous = (100., 0.);
+        for k in [
+            1., 10., 12., 15., 20., 30., 40., 80., 100., 120., 200., 300., 500., 700., 900., 960.,
+            2000.,
+        ] {
+            let strike = Dual2::<1>::variable(k, 0);
+            let c = surface.try_option_price_ad(1., strike, true).unwrap();
+            let p = surface.try_option_price_ad(1., strike, false).unwrap();
+            assert!(
+                (0. ..=100.).contains(&c.val) && (0. ..=k).contains(&p.val),
+                "{mode:?} K={k} C={} P={}",
+                c.val,
+                p.val
+            );
+            assert!(c.val <= previous.0 && p.val >= previous.1);
+            previous = (c.val, p.val);
+            assert!((c.val - p.val - (100. - k)).abs() < 1e-12);
+            assert!((c.d1[0] - p.d1[0] + 1.).abs() < 1e-12);
+            assert!((-1. ..=0.).contains(&c.d1[0]) && (0. ..=1.).contains(&p.d1[0]));
+            assert!(c.d2[0][0] >= -1e-14 && p.d2[0][0] >= -1e-14);
+            let iv = surface.implied_vol(1., k).unwrap();
+            let otm = ql_vol::black76_price(100., k, iv, 1., 1., k >= 100.);
+            assert!((otm - c.val.min(p.val)).abs() < 2e-10, "{mode:?} K={k}");
+        }
+    }
+}
+
+#[test]
+fn andreasen_huge_calendar_and_boundaries_at_fixed_forward_moneyness() {
+    use AndreasenHugeCalibrationType::{Call, CallPut, Put};
+    let quotes = [80., 100., 120.].map(|k| AndreasenHugeQuote::from_timed_vol(1., k, 0.2));
+    for mode in [Call, Put, CallPut] {
+        let surface = flat_ah_surface(&quotes, 100., 0.04, 0.02, mode).unwrap();
+        for m in [0.09, 0.11, 0.4, 0.8, 1., 1.2, 3.78, 5., 9., 10.] {
+            let mut last = 0.;
+            for t in [0.01, 0.1, 0.5, 1., 1.35, 1.46, 2., 5.] {
+                let fwd = surface.forward(t);
+                let price = surface.option_price(t, m * fwd, m >= 1.).unwrap();
+                let premium = price / (surface.discount_factor(t) * fwd);
+                assert!(
+                    premium >= last - 1e-14,
+                    "{mode:?} m={m} t={t}: {premium} < {last}"
+                );
+                if m < 0.1 || m > 9.6 {
+                    assert_eq!(price, 0.);
+                }
+                last = premium;
+            }
+        }
+        // The extrapolated discount factors have both underflowed at this expiry.
+        assert!(surface.option_price(1e5, 100., true).is_err());
+        assert!(surface.local_vol(1e5, 100.).is_err());
+    }
+}
+
+#[test]
+fn andreasen_huge_rejects_unrepresentable_grid_storage() {
+    let curve = FlatForwardCurve::new(Date(0), 0.);
+    let fit = AndreasenHugeCalibration::calibrate_with_curves(
+        &[AndreasenHugeQuote::from_timed_vol(1., 100., 0.2)],
+        100.,
+        &curve,
+        &curve,
+        DayCounter::Act365Fixed,
+        AndreasenHugeConfig {
+            n_grid_points: usize::MAX,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(fit, Err(ModelsError::InvalidInput(_))));
+}
+
+#[test]
+fn andreasen_huge_rejects_impossible_prices_before_parity_conversion() {
+    use AndreasenHugeCalibrationType::{Call, Put};
+    for mode in [Call, Put] {
+        for (k, price, call) in [
+            (100., 101., true),
+            (100., 99., false),
+            (80., 2., true),
+            (120., 2., false),
+        ] {
+            let quote = AndreasenHugeQuote::from_timed_price(1., k, price, call);
+            let fit = flat_ah_surface(&[quote], 100., 0.04, 0.02, mode);
+            assert!(
+                matches!(fit, Err(ModelsError::InvalidInput(_))),
+                "{mode:?} K={k} call={call} price={price}"
+            );
+        }
+    }
+}
+
+#[test]
+fn andreasen_huge_currency_units_preserve_quotes_and_volatility_jets() {
+    let fwd = 100. * 0.02_f64.exp();
+    for as_price in [true, false] {
+        let query = |unit: f64| {
+            let quotes = [80., 100., 120.].map(|k| {
+                if as_price {
+                    let price = ql_vol::black76_price(fwd, k, 0.2, 1., (-0.04_f64).exp(), k >= fwd);
+                    AndreasenHugeQuote::from_timed_price(1., k * unit, price * unit, k >= fwd)
+                } else {
+                    AndreasenHugeQuote::from_timed_vol(1., k * unit, 0.2)
+                }
+            });
+            let surface = flat_ah_surface(
+                &quotes,
+                100. * unit,
+                0.04,
+                0.02,
+                AndreasenHugeCalibrationType::CallPut,
+            )
+            .unwrap();
+            assert_eq!(surface.strikes().len(), 3);
+            let k = Dual2::<1>::variable(102., 0) * unit;
+            let iv = surface.try_implied_vol_ad(1., k, 1e-12).unwrap();
+            [
+                surface.option_price(1., k.val, true).unwrap() / unit,
+                surface.local_vol(1., k.val).unwrap(),
+                iv.val,
+                iv.d1[0],
+                iv.d2[0][0],
+            ]
+        };
+        let base = query(1.);
+        for unit in [1e-15, 1e-20, 1e-100, 1e100] {
+            for (i, (a, b)) in query(unit).into_iter().zip(base).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-7 * b.abs(),
+                    "unit={unit} entry={i} actual={a} expected={b}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn andreasen_huge_borovkova_matches_cpp_quantlib_156c70ecb_all_modes() {
     let dc = DayCounter::Act365Fixed;
     let today = Date::from_ymd(2018, 1, 4).unwrap();
@@ -657,6 +1266,20 @@ fn dated_analytic_heston_hull_white_and_bates_extensions_match_cpp_quantlib_156c
             .is_err()
     );
     assert_eq!(TapeScope::with_active(|t| t.len()), mark_len);
+    assert!(
+        kou_tv
+            .try_price_cos(
+                s_tv,
+                s_tv,
+                TapeVar::from_f64(-1e3),
+                TapeVar::zero(),
+                TapeVar::one(),
+                CosHestonEngine::default(),
+                true
+            )
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), mark_len);
     let out_tv = kou_tv
         .try_price_fourier(
             s_tv,
@@ -806,4 +1429,736 @@ fn dated_analytic_heston_hull_white_and_bates_extensions_match_cpp_quantlib_156c
         )
         .is_err()
     );
+}
+
+#[test]
+fn h1hw_gaussian_limit_preserves_variance_and_rate_risk_under_negative_correlation() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let cos = CosHestonHullWhiteEngine::default();
+    let curve = FlatForwardCurve::new(Date(0), c(0.));
+    // Integrate (σ + ρ η B)^2 + (1−ρ²)η² B², price the Gaussian and
+    // differentiate in η. Some offsets alone are negative.
+    for (vol, kr, eta, rho, t, pv, slope, gamma) in [
+        (
+            0.1,
+            0.2,
+            0.02,
+            -0.95,
+            30.,
+            8.903155776463632,
+            -109.64713338127457,
+            98456.17887704034,
+        ),
+        (
+            0.01,
+            2.,
+            0.02,
+            -1.,
+            8.,
+            0.19947093241847217,
+            -9.973523597974103,
+            13962.933512030007,
+        ),
+        (
+            0.0001,
+            0.05,
+            0.00001,
+            -0.5,
+            10.,
+            0.011331998461898436,
+            27.96513826092205,
+            32651403.87753732,
+        ),
+    ] {
+        let p = HestonHullWhiteParams {
+            v0: c(vol * vol),
+            theta_v: c(vol * vol),
+            kappa_v: c(1.5),
+            xi_v: c(0.),
+            kappa_r: c(kr),
+            eta_r: D::variable(eta, 0),
+            rho_sv: c(0.),
+            rho_sr: c(rho),
+        };
+        let dated = DatedAnalyticHestonHullWhite::new_h1hw(
+            Date(0),
+            DayCounter::Act365Fixed,
+            HestonParams {
+                v0: p.v0,
+                theta: p.theta_v,
+                kappa: p.kappa_v,
+                sigma_v: p.xi_v,
+                rho: p.rho_sv,
+            },
+            p.kappa_r,
+            p.eta_r,
+            p.rho_sr,
+        );
+        let strikes = [c(110.), c(100.), c(90.)];
+        for is_call in [true, false] {
+            for price in [
+                cos.price(&p, c(100.), c(100.), c(0.), c(0.), c(t), is_call),
+                cos.price_strip(&p, c(100.), &strikes, c(0.), c(0.), c(t), is_call)[1],
+                dated
+                    .try_price_at_time(c(100.), c(100.), t, &curve, &curve, is_call)
+                    .unwrap(),
+                AnalyticBsmHullWhiteEngine::price(
+                    c(100.),
+                    c(100.),
+                    c(0.),
+                    c(0.),
+                    c(vol),
+                    p.kappa_r,
+                    p.eta_r,
+                    p.rho_sr,
+                    c(t),
+                    is_call,
+                ),
+            ] {
+                assert!((price.val - pv).abs() < 5e-13, "{price:?} vs {pv}");
+                assert!((price.d1[0] - slope).abs() < 5e-9, "{price:?} vs {slope}");
+                assert!(
+                    (price.d2[0][0] / gamma - 1.).abs() < 5e-10,
+                    "{price:?} vs {gamma}"
+                );
+            }
+        }
+        let (re, im) = h1_hw_char_func_unit_spot(100., c(t), c(0.), c(0.), &p);
+        let reference = dated
+            .try_char_func_unit_forward(Complex::from_real(c(100.)), t)
+            .unwrap();
+        assert!(
+            (re.val - reference.re.val).abs() < 1e-12 && (im.val - reference.im.val).abs() < 1e-12
+        );
+    }
+}
+
+#[test]
+fn h1hw_short_expiry_absorbing_variance_and_put_tails() {
+    for t in [1e-14, 1e-20, 1e-220] {
+        let pv = AnalyticBsmHullWhiteEngine::price(100., 100., 0., 0., 0.2, 0.1, 0., 0., t, true);
+        assert!((pv / t.sqrt() - 20. / std::f64::consts::TAU.sqrt()).abs() < 1e-13);
+    }
+    let p = HestonHullWhiteParams {
+        v0: 0.,
+        theta_v: 0.,
+        kappa_v: 1.5,
+        xi_v: 0.3,
+        kappa_r: 0.1,
+        eta_r: 0.,
+        rho_sv: -0.6,
+        rho_sr: 0.,
+    };
+    assert_eq!(
+        CosHestonHullWhiteEngine::default().price(&p, 100., 100., 0., 0., 1., true),
+        0.
+    );
+    let h = HestonParams {
+        v0: 0.04,
+        theta: 0.04,
+        kappa: 1.,
+        sigma_v: 0.,
+        rho: -0.3,
+    };
+    let d = DatedAnalyticHestonHullWhite::new_uncorrelated(
+        Date(0),
+        DayCounter::Act365Fixed,
+        h,
+        0.03,
+        0.,
+    );
+    let curve = FlatForwardCurve::new(Date(0), 0.);
+    // The small put is lost if computed by subtracting intrinsic from the call.
+    let pv = d
+        .try_price_at_time(100., 15., 1., &curve, &curve, false)
+        .unwrap();
+    let exact = ql_vol::black_scholes_price(100., 15., 0.2, 1., 0., 0., false);
+    assert!(
+        exact > 0. && (pv / exact - 1.).abs() < 1e-12,
+        "{pv} vs {exact}"
+    );
+}
+
+#[test]
+fn dated_h1hw_active_zero_vol_of_vol_and_iv_in_cash_units() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let curve = FlatForwardCurve::new(Date(0), c(0.));
+    let h = HestonParams {
+        v0: c(0.04),
+        theta: c(0.04),
+        kappa: c(1.),
+        sigma_v: D::variable(0., 0),
+        rho: c(-0.3),
+    };
+    let d = DatedAnalyticHestonHullWhite::new_h1hw(
+        Date(0),
+        DayCounter::Act365Fixed,
+        h,
+        c(0.03),
+        c(0.01),
+        c(-0.4),
+    );
+    let pv = d
+        .try_price_at_time(c(100.), c(100.), 1., &curve, &curve, true)
+        .unwrap();
+    let strip = d
+        .try_price_strip_dated(c(100.), &[c(80.), c(100.)], Date(365), &curve, &curve, true)
+        .unwrap();
+    // At κ=T=1, v0=θ and ATM, ∂ξ C = ρ v0 F exp(−1) φ(s/2)/(4s)
+    // for total deviation s including the rate and correlation terms.
+    for value in [pv, strip[1]] {
+        assert!((value.val - 7.889834688641231).abs() < 2e-13);
+        assert!((value.d1[0] + 0.22117658101094867).abs() < 2e-12);
+    }
+    let u = Complex::from_real(c(500.));
+    assert!(
+        d.try_char_func_unit_forward(u, 1.)
+            .unwrap()
+            .re
+            .all_lanes_finite()
+    );
+    let v = D::variable(0.04, 0);
+    let flat = HestonParams {
+        v0: v,
+        theta: v,
+        sigma_v: c(0.),
+        ..h
+    };
+    let d = DatedAnalyticHestonHullWhite::new_uncorrelated(
+        Date(0),
+        DayCounter::Act365Fixed,
+        flat,
+        c(0.03),
+        c(0.),
+    );
+    for level in [1e-200, 1., 1e200] {
+        let iv = d
+            .try_implied_vol_dated(c(level), c(level), Date(365), &curve, &curve, true)
+            .unwrap();
+        assert!(
+            (iv.val - 0.2).abs() < 1e-13
+                && (iv.d1[0] - 2.5).abs() < 1e-10
+                && (iv.d2[0][0] + 31.25).abs() < 1e-9,
+            "{iv:?}"
+        );
+    }
+}
+
+#[test]
+fn dated_h1hw_checks_expiry_date_before_counting_days() {
+    let curve = FlatForwardCurve::new(Date(1), 0.);
+    let h = HestonParams {
+        v0: 0.04,
+        theta: 0.04,
+        kappa: 1.,
+        sigma_v: 0.,
+        rho: 0.,
+    };
+    let d = DatedAnalyticHestonHullWhite::new_uncorrelated(
+        Date(1),
+        DayCounter::Act360IncludeLast,
+        h,
+        0.03,
+        0.,
+    );
+    assert!(
+        d.try_price_dated(100., 90., Date(0), &curve, &curve, true)
+            .is_err()
+    );
+    assert!(
+        d.try_price_strip_dated(100., &[90.], Date(0), &curve, &curve, true)
+            .is_err()
+    );
+}
+
+#[test]
+fn h1hw_noncentral_sqrt_moment_tracks_both_sigma_derivatives() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    // The t=1 CIR half moment was evaluated independently as a Kummer
+    // function at 72 decimal digits, then integrated against B(0,1-s).
+    for (theta, sigma, v, d, d2) in [
+        (
+            0.,
+            0.005,
+            0.0008855435355013135,
+            -0.000014033536215209175,
+            -0.0028093673376024993,
+        ),
+        (
+            0.,
+            0.02,
+            0.0008850153891404608,
+            -0.00005653907311538769,
+            -0.002870791731033827,
+        ),
+        (
+            1e-6,
+            0.005,
+            0.0008854998125049669,
+            -0.000005987713958481808,
+            -0.005122323407611398,
+        ),
+        (
+            1e-6,
+            0.03,
+            0.0008843016324218733,
+            -0.00008534928102819556,
+            -0.00297738238342165,
+        ),
+        (
+            0.04,
+            0.6,
+            0.0008365508123453627,
+            -0.0004332746966753688,
+            0.0003613109503507618,
+        ),
+    ] {
+        let h = HestonParams {
+            v0: c(0.04),
+            theta: c(theta),
+            kappa: c(1.),
+            sigma_v: D::variable(sigma, 0),
+            rho: c(0.),
+        };
+        let m = DatedAnalyticHestonHullWhite::new_h1hw(
+            Date(0),
+            DayCounter::Act365Fixed,
+            h,
+            c(0.),
+            c(0.01),
+            c(0.5),
+        );
+        let got = m.try_hybrid_variance_addon(1.).unwrap();
+        assert!(
+            (got.val - v).abs() < 2e-16
+                && (got.d1[0] - d).abs() < 2e-12
+                && (got.d2[0][0] - d2).abs() < 5e-10,
+            "{got:?}"
+        );
+    }
+}
+
+#[test]
+fn h1hw_fixed_decay_uses_stationary_sqrt_variance_loading() {
+    let p = HestonHullWhiteParams {
+        v0: 0.04,
+        theta_v: 0.04,
+        kappa_v: 1.,
+        xi_v: 0.4,
+        kappa_r: 0.,
+        eta_r: 0.01,
+        rho_sv: 0.,
+        rho_sr: 0.5,
+    };
+    let (re, im) = h1_hw_char_func_unit_spot(1., 1., 0., 0., &p);
+    let phi = HestonParams {
+        v0: p.v0,
+        theta: p.theta_v,
+        kappa: p.kappa_v,
+        sigma_v: p.xi_v,
+        rho: p.rho_sv,
+    }
+    .char_func_unit_spot(Complex::one(), 0., 0., 1.);
+    let addon = -2. * (Complex::new(re, im) / phi).ln().re;
+    let a = (p.theta_v - p.xi_v.powi(2) / (8. * p.kappa_v)).sqrt();
+    let expected = p.eta_r.powi(2) / 3. + p.eta_r * (a * 0.5 + (p.v0.sqrt() - a) * (-1_f64).exp());
+    assert!((addon - expected).abs() < 1e-14, "{addon} vs {expected}");
+}
+
+#[test]
+fn h1hw_flat_variance_has_distinct_initial_variance_and_vol_of_vol_limits() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let v = 0.04_f64;
+    let eta = 0.01;
+    // At v0=θ and κ=1, Λ(t)=√v−σv²(1−exp(−2t))/(16√v)+O(σv⁴).
+    // For σv=0 instead, dΛ/dv0 = exp(−t)/(2√v).
+    let expected = eta / (8. * v.sqrt()) * ((1. + (-2_f64).exp()) / 4. - 0.5);
+    for sigma in [0., 1e-8, 1e-7, 1e-6] {
+        let h = HestonParams {
+            v0: D::variable(v, 0),
+            theta: c(v),
+            kappa: c(1.),
+            sigma_v: D::variable(sigma, 1),
+            rho: c(0.),
+        };
+        let m = DatedAnalyticHestonHullWhite::new_h1hw(
+            Date(0),
+            DayCounter::Act365Fixed,
+            h,
+            c(0.),
+            c(eta),
+            c(0.5),
+        );
+        let got = m.try_hybrid_variance_addon(1.).unwrap();
+        assert!((got.d2[1][1] - expected).abs() < 2e-12, "{got:?}");
+        if sigma == 0. {
+            assert!((got.d1[0] - eta * (-1_f64).exp() / (2. * v.sqrt())).abs() < 1e-14);
+        }
+    }
+}
+
+fn h1hw_cross<T: Real>(v0: T, sigma: T, t: f64) -> T {
+    let c = T::from_f64;
+    let h = HestonParams {
+        v0,
+        kappa: c(1.5),
+        theta: c(0.04),
+        sigma_v: sigma,
+        rho: c(-0.6),
+    };
+    let addon = |rho| {
+        DatedAnalyticHestonHullWhite::new_h1hw(
+            Date(0),
+            DayCounter::Act365Fixed,
+            h,
+            c(0.03),
+            c(0.01),
+            c(rho),
+        )
+        .try_hybrid_variance_addon(t)
+        .unwrap()
+    };
+    addon(0.6) - addon(0.)
+}
+
+#[test]
+fn h1hw_growing_moment_fit_recovers_the_cir_half_moment() {
+    // Independent 55-digit quadrature of 2 rho eta B(t,T) E[sqrt(V_t)].
+    // The expectation uses Kummer's 1F1(-1/2, d/2, -lambda/2)
+    // for the scaled noncentral chi-square with d degrees of freedom.
+    for (v0, sigma, t, expected) in [
+        (0.032, 0.3, 0.01, 1.0726240313576007e-7),
+        (0.032, 0.3, 1., 0.0010465126708706326),
+        (0.032, 0.3, 10., 0.09848066338317947),
+        (0.032, 0.3, 30., 0.7438065180026981),
+        (0.03249999, 0.3, 5., 0.025_692_900_921_632_71),
+        (0.014, 0.55, 0.25, 0.00004205524789545457),
+        (0.014, 0.55, 30., 0.613761972328506),
+        (0.017882373034097628, 0.7, 0.0001, 8.022823334364853e-12),
+        (0.017882373034097628, 0.7, 30., 0.5441829670753429),
+        (0.003444092185781858, 2., 0.0001, 3.504895433648505e-12),
+        (0.003444092185781858, 2., 30., 0.2362049541797129),
+    ] {
+        let got = h1hw_cross(v0, sigma, t);
+        assert!(
+            (got / expected - 1.).abs() < 1e-10,
+            "T={t}: {got} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn h1hw_fallback_is_smooth_across_the_zero_transient() {
+    // b vanishes at v0 = theta - sigma²/(8 kappa).
+    let sigma = 0.3;
+    let price = |v| h1hw_cross(v, sigma, 5.);
+    for v in [0.03249999, 0.0325, 0.03250001] {
+        let y = h1hw_cross(Dual2::<1>::variable(v, 0), Dual2::from_value(sigma), 5.);
+        let h = 1e-5;
+        let (lo, mid, hi) = (price(v - h), price(v), price(v + h));
+        assert!((y.val - mid).abs() < 1e-14);
+        assert!((y.d1[0] - (hi - lo) / (2. * h)).abs() < 1e-8, "{y:?}");
+        assert!(
+            (y.d2[0][0] - (hi - 2. * mid + lo) / (h * h)).abs() < 1e-5,
+            "{y:?}"
+        );
+    }
+}
+
+#[test]
+fn h1hw_rate_and_sign_transitions_retain_local_sensitivities() {
+    // Both sides of the growing-rate join and the nonreal fit region.
+    let jet = |v| h1hw_cross(Dual2::<1>::variable(v, 0), Dual2::from_value(0.3), 5.);
+    for v in [
+        0.0311, 0.03115, 0.03145, 0.0319, 0.037, 0.0375, 0.038, 0.0382,
+    ] {
+        let h = 1e-8;
+        let (lo, y, hi) = (jet(v - h), jet(v), jet(v + h));
+        let d = (hi.val - lo.val) / (2. * h);
+        let d2 = (hi.d1[0] - lo.d1[0]) / (2. * h);
+        assert!(
+            (y.d1[0] - d).abs() < 1e-6 * d.abs().max(1.),
+            "{v}: {y:?} vs {d}"
+        );
+        assert!(
+            (y.d2[0][0] - d2).abs() < 1e-5 * d2.abs().max(1.),
+            "{v}: {y:?} vs {d2}"
+        );
+    }
+}
+
+#[test]
+fn h1hw_perfect_equity_correlation_requires_zero_remaining_loading() {
+    for (rho, xr, valid) in [
+        (1., 1e-7, false),
+        (-1e-7, 1., false),
+        (1., 0., true),
+        (0., -1., true),
+        (-0.8, 0.6, true),
+    ] {
+        let h = HestonParams {
+            v0: 0.04,
+            kappa: 1.5,
+            theta: 0.04,
+            sigma_v: 0.3,
+            rho,
+        };
+        let m = DatedAnalyticHestonHullWhite::new_h1hw(
+            Date(0),
+            DayCounter::Act365Fixed,
+            h,
+            0.03,
+            0.01,
+            xr,
+        );
+        assert_eq!(m.validate().is_ok(), valid, "rho={rho}, xr={xr}");
+    }
+}
+
+#[test]
+fn andreasen_huge_resolves_the_lower_premium_below_one_ulp_of_intrinsic() {
+    let quotes = [80., 100., 120.].map(|k| AndreasenHugeQuote::from_timed_vol(1., k, 0.2));
+    let surface =
+        flat_ah_surface(&quotes, 100., 0., 0., AndreasenHugeCalibrationType::CallPut).unwrap();
+    // Strict positivity follows from the irreducible implicit Dupire step.
+    for (t, k) in [(0.01, 40.), (0.001, 70.), (0.001, 80.)] {
+        let put = surface
+            .try_option_price_ad(t, Dual2::<1>::variable(k, 0), false)
+            .unwrap();
+        assert!(
+            put.val > 0. && put.val < 1e-14 && put.d1[0] > 0. && put.d2[0][0] >= 0.,
+            "{k} {put:?}"
+        );
+        let v = surface.implied_vol(t, k).unwrap();
+        let pv = ql_vol::black76_price(100., k, v, t, 1., false);
+        assert!((pv / put.val - 1.).abs() < 1e-9, "{v} {pv} {put:?}");
+        let h = 1e-4;
+        let f = |x| surface.option_price(t, x, false).unwrap();
+        assert!(((f(k + h) - f(k - h)) / (2. * h * put.d1[0]) - 1.).abs() < 2e-6);
+    }
+}
+
+#[test]
+fn bates_integrated_jump_law_keeps_right_time_jets_and_exact_stock_moment() {
+    let c = Dual2::<1>::from_value;
+    let t = Dual2::variable(0., 0);
+    for (intensity, second) in [
+        (
+            DeterministicJumpIntensity::MeanReverting {
+                lambda0: c(0.5),
+                theta_lambda: c(0.25),
+                kappa_lambda: c(0.75),
+            },
+            -0.1875,
+        ),
+        (
+            DeterministicJumpIntensity::PiecewiseConstant {
+                knot_times: vec![0.5],
+                intensities: vec![c(0.5), c(0.75)],
+            },
+            0.,
+        ),
+    ] {
+        let q = intensity.integrated_intensity(t);
+        assert_eq!((q.val, q.d1[0], q.d2[0][0]), (0., 0.5, second));
+        let h = HestonParams {
+            v0: c(0.),
+            theta: c(0.),
+            kappa: c(0.),
+            sigma_v: c(0.),
+            rho: c(0.),
+        };
+        let kou = BatesDoubleExpDetJumpModel {
+            base: BatesDoubleExpModel::new(h, c(0.5), c(1.), c(3.), c(1.)),
+            intensity,
+        };
+        let z = Complex::from_f64(0., -0.5);
+        let y = kou.char_func_unit_spot(z, c(0.), c(0.), t).re;
+        // g=1/2, M_J(g)−1−g(M_J(1)−1) = −1/20.
+        assert!((y.d1[0] + 0.025).abs() < 2e-15, "{y:?}");
+        assert!((y.d2[0][0] - (0.025 * 0.025 - second * 0.05)).abs() < 2e-15);
+        for b in [0., 1.] {
+            let phi = kou.char_func_unit_spot(Complex::from_f64(0., -b), c(0.), c(0.), t);
+            assert_eq!(phi.re.into_parts(), c(1.).into_parts());
+            assert_eq!(phi.im.into_parts(), c(0.).into_parts());
+        }
+    }
+}
+
+#[test]
+fn bates_compensation_keeps_aggregate_variance_below_unit_jump_range() {
+    // At intensity 1e308, standardized cumulants of order >=3 are
+    // O(1e−154) or smaller. Compare with the Gaussian diffusion limit.
+    let h = HestonParams {
+        v0: 0.,
+        theta: 0.,
+        kappa: 0.,
+        sigma_v: 0.,
+        rho: 0.,
+    };
+    let engine = CosHestonEngine::default();
+    for x in [1e-160, 1e-170, 1e-200] {
+        let size: f64 = x;
+        let intensity = 1e308;
+        let sd = 1e154 * size;
+        let var = sd * sd;
+        let expected = ql_vol::black76_with_difference(1., 1., 0., sd, 1., true);
+        let frequency = Complex::from_real(1.);
+        let log_psi = Complex::new(-var * 0.5, -var * 0.5);
+        let check = |v: f64, reference: f64| {
+            assert!(
+                (v / reference - 1.).abs() < 5e-12,
+                "{x:e}: {v:e} vs {reference:e}"
+            )
+        };
+        let eta = std::f64::consts::SQRT_2 / size;
+        let kou = BatesDoubleExpModel::new(h, intensity, 0.5, eta, eta);
+        check(
+            kou.char_func_unit_spot(frequency, 0., 0., 1.).im,
+            log_psi.exp().im,
+        );
+        check(kou.price_cos(1., 1., 0., 0., 1., true), expected);
+        check(kou.price_fourier(1., 1., 0., 0., 1., 96, true), expected);
+        for (mu_j, sigma_j) in [(0., size), (size, 0.)] {
+            let b = BatesParams {
+                heston: h,
+                lambda: intensity,
+                mu_j,
+                sigma_j,
+            };
+            let det = BatesDetJumpModel::new(b, 1., intensity);
+            let cumulants = b.log_return_cumulants_8(1.);
+            check(cumulants[0], -var * 0.5);
+            check(cumulants[1], var);
+            check(b.ln_char_func_unit_forward(frequency, 1.).re, log_psi.re);
+            check(
+                b.char_func_unit_spot(frequency, 0., 0., 1.).im,
+                log_psi.exp().im,
+            );
+            check(
+                det.char_func_unit_spot(frequency, 0., 0., 1.).im,
+                log_psi.exp().im,
+            );
+            check(engine.price_bates(&b, 1., 1., 0., 0., 1., true), expected);
+            check(
+                engine.price_bates_strikes(&b, 1., 0., 0., 1., &[1.], true)[0],
+                expected,
+            );
+            check(det.price_cos(1., 1., 0., 0., 1., true), expected);
+            check(det.price_fourier(1., 1., 0., 0., 1., 96, true), expected);
+            check(
+                heston_bates_vix_future_and_option_price(&b, 1., 0.1, 1., 1.).vix_future,
+                sd,
+            );
+        }
+    }
+}
+
+#[test]
+fn bates_stock_root_and_frequency_jets_include_the_tilted_jump_rate() {
+    // M(g) = exp(g μ + g² σ²/2). Evaluate the compensated logarithm
+    // and its derivatives at and near g=1 with 90-digit arithmetic.
+    let c = Dual2::<1>::from_value;
+    let h = HestonParams {
+        v0: c(0.),
+        theta: c(0.),
+        kappa: c(0.),
+        sigma_v: c(0.),
+        rho: c(0.),
+    };
+    for (mu, sigma, count, drift, first, second, near, half) in [
+        (
+            0.001,
+            0.002,
+            1e15,
+            -2502169710.6774197,
+            2504342467.7121005,
+            5013036546.905946,
+            -0.002504287067346435,
+            -625813831.8279951,
+        ),
+        (
+            720.,
+            0.,
+            1e-310,
+            -492.07009302638005,
+            353798.3968859673,
+            255089136.22487542,
+            -3.5379057012931297e-7,
+            -246.03504651319003,
+        ),
+        (
+            0.01,
+            0.2,
+            1.,
+            -0.020454533953516856,
+            0.02106819274415899,
+            0.04379431769302447,
+            -2.1067726679473742e-14,
+            -0.005177099892590371,
+        ),
+    ] {
+        let b = BatesParams {
+            heston: h,
+            lambda: c(count),
+            mu_j: c(mu),
+            sigma_j: c(sigma),
+        };
+        let log = |g: Dual2<1>| {
+            b.ln_char_func_unit_forward(Complex::new(c(0.), -g), c(1.))
+                .re
+        };
+        let root = log(Dual2::variable(1., 0));
+        assert_eq!(root.val, 0.);
+        for (u, r) in [
+            (root.d1[0], first),
+            (root.d2[0][0], second),
+            (log(c(0.999999999999)).val, near),
+            (log(c(0.5)).val, half),
+            (b.log_return_cumulants_8(c(1.))[0].val, drift),
+        ] {
+            assert!((u / r - 1.).abs() < 3e-13, "{mu} {u} vs {r}");
+        }
+    }
+}
+
+#[test]
+fn bates_scaled_jump_size_and_count_retain_mixed_price_and_vix_risk() {
+    let c = Dual2::<2>::from_value;
+    let a = Dual2::variable(1., 0);
+    let b = Dual2::variable(1., 1);
+    let h = HestonParams {
+        v0: c(0.),
+        theta: c(0.),
+        kappa: c(0.),
+        sigma_v: c(0.),
+        rho: c(0.),
+    };
+    let p = BatesParams {
+        heston: h,
+        lambda: b * 1e308,
+        mu_j: c(0.),
+        sigma_j: a * 1e-170,
+    };
+    let eta = c(std::f64::consts::SQRT_2 * 1e170) / a;
+    let kou = BatesDoubleExpModel::new(h, p.lambda, c(0.5), eta, eta);
+    let scale = 1e-16 / std::f64::consts::TAU.sqrt();
+    for x in [
+        CosHestonEngine::default().price_bates(&p, c(1.), c(1.), c(0.), c(0.), c(1.), true) / scale,
+        kou.price_fourier(c(1.), c(1.), c(0.), c(0.), c(1.), 96, true) / scale,
+        heston_bates_vix_future_and_option_price(&p, c(1.), 0.1, c(1.), c(1.)).vix_future / 1e-16,
+    ] {
+        let expected = a * b.sqrt();
+        assert!((x.val - expected.val).abs() < 2e-13);
+        for i in 0..2 {
+            assert!((x.d1[i] - expected.d1[i]).abs() < 2e-13);
+            for j in 0..2 {
+                assert!((x.d2[i][j] - expected.d2[i][j]).abs() < 2e-13, "{x:?}");
+            }
+        }
+    }
 }

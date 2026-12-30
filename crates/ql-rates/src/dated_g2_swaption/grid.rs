@@ -1,6 +1,6 @@
 //! Successor grid shear diagonalizes the *conditional innovation* covariance.
 //! Integrating its bilinear interpolant then needs just two normal integrations.
-use super::{DatedG2SwaptionError as Err, G2PlusPlus, G2SwaptionGrid, unit_cov};
+use super::{DatedG2SwaptionError as Err, G2PlusPlus, G2SwaptionGrid, decay_gap, unit_cov};
 use ql_ad::Real;
 #[derive(Clone, Copy)]
 pub(super) struct Axis {
@@ -104,29 +104,19 @@ impl Plane {
         }
         let d = unit_cov(m, t - prior.time);
         let c = unit_cov(m, t);
-        let shear = d[1] / d[0];
-        // Conditional residual variance and the current-time marginal variance
-        // in that same shear are not interchangeable when the reversions differ.
-        let residual = |cov: [f64; 3], k: f64| {
-            let v = (-k).mul_add(cov[1], cov[2]);
-            if !v.is_finite() || v < -64. * f64::EPSILON * cov[2] {
-                Err(Err::InvalidValue)
-            } else {
-                Ok(v.max(0.))
-            }
-        };
-        let conditional = residual(d, shear)?;
-        let kt = c[1] / c[0];
-        let marginal = (kt - shear).powi(2).mul_add(c[0], residual(c, kt)?);
-        if !shear.is_finite() || !marginal.is_finite() {
+        // A marginal plane uses the shear of the innovation since the
+        // previous event. The two regression slopes generally differ.
+        let shear = d.shift;
+        let marginal = c.x.hypot((c.shift - shear) * c.y);
+        if !shear.is_finite() || !marginal.is_finite() || !d.x.is_finite() || !d.y.is_finite() {
             return Err(Err::InvalidValue);
         }
         Ok(Self {
-            x: Axis::new(g.x_points, g.std_devs * c[0].sqrt())?,
-            v: Axis::new(g.y_points, g.std_devs * marginal.sqrt())?,
+            x: Axis::new(g.x_points, g.std_devs * c.y)?,
+            v: Axis::new(g.y_points, g.std_devs * marginal)?,
             shear,
             time: t,
-            innovation: [d[0].sqrt(), conditional.sqrt()],
+            innovation: [d.y, d.x],
         })
     }
     pub fn zeros(self) -> Result<Vec<f64>, Err> {
@@ -148,6 +138,10 @@ impl Plane {
         let dt = end.time - self.time;
         let ax = (-m.a * dt).exp();
         let by = (-m.b * dt).exp();
+        let coupling = m.rho.mul_add(
+            decay_gap(m, dt, ax, by),
+            by.mul_add(self.shear, -end.shear * ax),
+        );
         let mut out = self.zeros()?;
         let mut slice = vec![0.; end.v.n];
         for (i, row) in out.chunks_exact_mut(self.v.n).enumerate() {
@@ -165,7 +159,7 @@ impl Plane {
                 }
             });
             for (j, value) in row.iter_mut().enumerate() {
-                let my = (by.mul_add(self.shear, -end.shear * ax)).mul_add(x, by * self.v.at(j));
+                let my = coupling.mul_add(x, by * self.v.at(j));
                 end.v.weights(my, end.innovation[1], |iv, w| {
                     *value = w.mul_add(slice[iv], *value)
                 });

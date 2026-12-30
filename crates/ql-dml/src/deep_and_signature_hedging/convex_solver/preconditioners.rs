@@ -1,10 +1,18 @@
 use super::objectives::{ConvexSignatureProblem, MatrixFreeEval, OceHessOp, PathLossEval};
-use super::{MAX_BLOCK_TRIDIAG_DIM, MAX_WOODBURY_RANK, add_sym_mat_outer, dot_slice, inf_norm};
+use super::{
+    MAX_BLOCK_TRIDIAG_DIM, MAX_WOODBURY_RANK, add_sym_mat_outer_lower, dot_slice, inf_norm,
+    mirror_lower_to_upper,
+};
 use crate::deep_and_signature_hedging::{
     DeepHedgingError, OceRiskMeasure, SignaturePolicyMode, block_off_len,
-    evaluate_oce_risk_and_weights, softplus_val_d1_d2,
+    evaluate_oce_risk_and_weights, soft_exceedance_curvature,
 };
-use nalgebra::{DMatrix, DVector, DVectorView};
+use nalgebra::{DMatrix, DVector, DVectorView, SVector};
+use std::ops::{Div, Mul, SubAssign};
+
+const SCHUR_PANEL: usize = 32;
+const PANEL_WIDTH: usize = 8;
+type PanelRow = SVector<f64, PANEL_WIDTH>;
 
 fn factor_spd_block(
     mat: &mut DMatrix<f64>,
@@ -76,15 +84,27 @@ fn factor_spd_block(
     (l, true)
 }
 
+// Wide bases use one contiguous diagonal instead of one 1×1 matrix per coordinate.
+enum Factors<B> {
+    Diagonal(Vec<f64>),
+    Blocks(Vec<B>),
+}
+
 pub(super) struct BlockPreconditioner {
-    blocks: Vec<(usize, usize, DMatrix<f64>)>,
+    factors: Factors<(usize, usize, DMatrix<f64>)>,
     pub(super) min_grad_scale: f64,
 }
 
 impl BlockPreconditioner {
     pub(super) fn x_to_y(&self, x: &[f64]) -> Vec<f64> {
+        let blocks = match &self.factors {
+            Factors::Diagonal(diag) => {
+                return diag.iter().zip(x).map(|(&s, &v)| 0.0 + s * v).collect();
+            }
+            Factors::Blocks(blocks) => blocks,
+        };
         let mut y = vec![0.0_f64; x.len()];
-        for (off, len, l) in &self.blocks {
+        for (off, len, l) in blocks {
             for r in 0..*len {
                 let mut acc = 0.0;
                 for c in r..*len {
@@ -97,7 +117,11 @@ impl BlockPreconditioner {
     }
 
     pub(super) fn y_to_x(&self, y: &[f64], x: &mut [f64]) {
-        for (off, len, l) in &self.blocks {
+        let blocks = match &self.factors {
+            Factors::Diagonal(diag) => return divide_by_diagonal(y, diag, x),
+            Factors::Blocks(blocks) => blocks,
+        };
+        for (off, len, l) in blocks {
             for r in (0..*len).rev() {
                 let mut acc = y[off + r];
                 for c in (r + 1)..*len {
@@ -109,7 +133,11 @@ impl BlockPreconditioner {
     }
 
     pub(super) fn gx_to_gy(&self, gx: &[f64], gy: &mut [f64]) {
-        for (off, len, l) in &self.blocks {
+        let blocks = match &self.factors {
+            Factors::Diagonal(diag) => return divide_by_diagonal(gx, diag, gy),
+            Factors::Blocks(blocks) => blocks,
+        };
+        for (off, len, l) in blocks {
             for r in 0..*len {
                 let mut acc = gx[off + r];
                 for c in 0..r {
@@ -121,6 +149,12 @@ impl BlockPreconditioner {
     }
 }
 
+fn divide_by_diagonal(rhs: &[f64], diag: &[f64], out: &mut [f64]) {
+    for ((x, &s), &v) in out.iter_mut().zip(diag).zip(rhs) {
+        *x = v / s;
+    }
+}
+
 struct BlockTridiagChain {
     blocks: Vec<(usize, usize)>,
     diag_l: Vec<DMatrix<f64>>,
@@ -128,19 +162,44 @@ struct BlockTridiagChain {
 }
 
 struct BlockTridiagPreconditioner {
-    chains: Vec<BlockTridiagChain>,
+    factors: Factors<BlockTridiagChain>,
     is_exact_pathwise: bool,
 }
 
+struct WoodburySchur {
+    v_mat: DMatrix<f64>,
+    diag: Vec<f64>,
+    chol: nalgebra::Cholesky<f64, nalgebra::Dyn>,
+    max_diag: f64,
+}
+
 impl BlockTridiagPreconditioner {
-    pub(super) fn solve_l(&self, rhs: &[f64], out: &mut [f64]) {
-        for chain in &self.chains {
+    fn chains_or_solve_diagonal<T: Copy + Div<f64, Output = T>>(
+        &self,
+        out: &mut [T],
+    ) -> &[BlockTridiagChain] {
+        match &self.factors {
+            Factors::Blocks(chains) => chains,
+            Factors::Diagonal(diag) => {
+                for (x, &s) in out.iter_mut().zip(diag) {
+                    *x = *x / s;
+                }
+                &[]
+            }
+        }
+    }
+
+    fn solve_l_in_place<T: Copy + SubAssign + Div<f64, Output = T>>(&self, out: &mut [T])
+    where
+        f64: Mul<T, Output = T>,
+    {
+        for chain in self.chains_or_solve_diagonal(out) {
             let n_b = chain.blocks.len();
             for k in 0..n_b {
                 let (off, len) = chain.blocks[k];
                 let l_k = &chain.diag_l[k];
                 for r in 0..len {
-                    let mut acc = rhs[off + r];
+                    let mut acc = out[off + r];
                     if k > 0 {
                         let (prev_off, prev_len) = chain.blocks[k - 1];
                         let e_k = &chain.sub_e[k - 1];
@@ -157,8 +216,11 @@ impl BlockTridiagPreconditioner {
         }
     }
 
-    pub(super) fn solve_lt_in_place(&self, out: &mut [f64]) {
-        for chain in &self.chains {
+    fn solve_lt_in_place<T: Copy + SubAssign + Div<f64, Output = T>>(&self, out: &mut [T])
+    where
+        f64: Mul<T, Output = T>,
+    {
+        for chain in self.chains_or_solve_diagonal(out) {
             let n_b = chain.blocks.len();
             for k in (0..n_b).rev() {
                 let (off, len) = chain.blocks[k];
@@ -181,9 +243,76 @@ impl BlockTridiagPreconditioner {
         }
     }
 
-    pub(super) fn solve(&self, rhs: &[f64], out: &mut [f64]) {
+    fn solve_l(&self, rhs: &[f64], out: &mut [f64]) {
+        out.copy_from_slice(rhs);
+        self.solve_l_in_place(out);
+    }
+
+    fn solve(&self, rhs: &[f64], out: &mut [f64]) {
         self.solve_l(rhs, out);
         self.solve_lt_in_place(out);
+    }
+
+    // Pack independent right-hand sides across lanes, preserving the scalar recurrence.
+    fn solve_panel(&self, cols: &mut [f64], rows: &mut [PanelRow], backsolve: bool) {
+        let n = rows.len();
+        for (i, col) in cols.chunks_exact(n).enumerate() {
+            for (row, &v) in rows.iter_mut().zip(col) {
+                row[i] = v;
+            }
+        }
+        self.solve_l_in_place(rows);
+        if backsolve {
+            self.solve_lt_in_place(rows);
+        }
+        for (i, col) in cols.chunks_exact_mut(n).enumerate() {
+            for (row, v) in rows.iter().zip(col) {
+                *v = row[i];
+            }
+        }
+    }
+
+    // Factor I + Uᵀ M₀⁻¹ U. Reject oversized diagonals before committing to the Gram product.
+    fn woodbury_schur(&self, u_mat: &DMatrix<f64>) -> Option<WoodburySchur> {
+        let (p_dim, k) = u_mat.shape();
+        let mut v_mat = u_mat.clone();
+        let mut max_diag = 1.0_f64;
+        let mut rows = vec![PanelRow::zeros(); p_dim];
+        let mut u_cols = u_mat.column_iter();
+        for cols in v_mat.as_mut_slice().chunks_mut(p_dim * PANEL_WIDTH) {
+            self.solve_panel(cols, &mut rows, true);
+            for (v, u) in cols.chunks_exact(p_dim).zip(u_cols.by_ref()) {
+                let diag = 1.0 + dot_slice(u.as_slice(), v);
+                if !diag.is_finite() || diag > 1e12 {
+                    return None;
+                }
+                max_diag = max_diag.max(diag);
+            }
+        }
+
+        // Reuse a panel of V in cache without changing nalgebra's dot order.
+        let mut schur = DMatrix::zeros(k, k);
+        for j in (0..k).step_by(SCHUR_PANEL) {
+            let n = (k - j).min(SCHUR_PANEL);
+            u_mat.tr_mul_to(&v_mat.columns(j, n), &mut schur.columns_mut(j, n));
+        }
+        let diag: Vec<_> = (0..k)
+            .map(|i| (schur[(i, i)] + 1.0).abs().max(1e-12).sqrt())
+            .collect();
+        // Cholesky reads only the lower triangle. Retain the original symmetric average.
+        for i in 0..k {
+            schur[(i, i)] = ((schur[(i, i)] + 1.0) / diag[i]) / diag[i];
+            for j in i + 1..k {
+                let sym = 0.5 * (schur[(i, j)] + schur[(j, i)]);
+                schur[(j, i)] = (sym / diag[i]) / diag[j];
+            }
+        }
+        Some(WoodburySchur {
+            v_mat,
+            diag,
+            chol: schur.cholesky()?,
+            max_diag,
+        })
     }
 }
 
@@ -214,58 +343,28 @@ impl WhitenedLowRankFactor {
         u_cols: &[Vec<f64>],
         mut solve_l: impl FnMut(&[f64], &mut [f64]),
     ) -> Option<Self> {
-        let k = u_cols.len();
-        if k == 0 {
-            return Some(Self {
-                basis: WhitenedBasis::None,
-            });
+        let mut u_tilde = DMatrix::<f64>::zeros(p_dim, u_cols.len());
+        for (u, mut col) in u_cols.iter().zip(u_tilde.column_iter_mut()) {
+            solve_l(u, col.as_mut_slice());
         }
-        let mut u_tilde = DMatrix::<f64>::zeros(p_dim, k);
-        let mut col_buf = vec![0.0_f64; p_dim];
-        let mut max_abs = 0.0_f64;
-        for (col_idx, u_col) in u_cols.iter().enumerate() {
-            solve_l(u_col, &mut col_buf);
-            for (r, &val) in col_buf.iter().enumerate() {
-                if !val.is_finite() {
-                    return None;
-                }
-                max_abs = max_abs.max(val.abs());
-                u_tilde[(r, col_idx)] = val;
-            }
-        }
-        Self::from_whitened_matrix(u_tilde, max_abs)
+        Self::from_whitened_matrix(u_tilde)
     }
 
-    pub(super) fn build_from_mat(
-        u_mat: &DMatrix<f64>,
-        mut solve_l: impl FnMut(&[f64], &mut [f64]),
-    ) -> Option<Self> {
-        let (p_dim, k) = u_mat.shape();
-        if k == 0 {
-            return Some(Self {
-                basis: WhitenedBasis::None,
-            });
+    fn build_from_mat(mut u_tilde: DMatrix<f64>, m0: &BlockTridiagPreconditioner) -> Option<Self> {
+        let p_dim = u_tilde.nrows();
+        let mut rows = vec![PanelRow::zeros(); p_dim];
+        for cols in u_tilde.as_mut_slice().chunks_mut(p_dim * PANEL_WIDTH) {
+            m0.solve_panel(cols, &mut rows, false);
         }
-        let mut u_tilde = DMatrix::<f64>::zeros(p_dim, k);
-        let mut col_buf = vec![0.0_f64; p_dim];
-        let mut max_abs = 0.0_f64;
-        let data = u_mat.as_slice();
-        for col_idx in 0..k {
-            let u_col = &data[col_idx * p_dim..(col_idx + 1) * p_dim];
-            solve_l(u_col, &mut col_buf);
-            for (r, &val) in col_buf.iter().enumerate() {
-                if !val.is_finite() {
-                    return None;
-                }
-                max_abs = max_abs.max(val.abs());
-                u_tilde[(r, col_idx)] = val;
-            }
-        }
-        Self::from_whitened_matrix(u_tilde, max_abs)
+        Self::from_whitened_matrix(u_tilde)
     }
 
-    pub(super) fn from_whitened_matrix(mut u_tilde: DMatrix<f64>, max_abs: f64) -> Option<Self> {
+    fn from_whitened_matrix(mut u_tilde: DMatrix<f64>) -> Option<Self> {
         let (p_dim, k) = u_tilde.shape();
+        if !u_tilde.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let max_abs = inf_norm(u_tilde.as_slice());
         if max_abs == 0.0 {
             return Some(Self {
                 basis: WhitenedBasis::None,
@@ -286,14 +385,16 @@ impl WhitenedLowRankFactor {
                 })
                 .collect()
         };
+        // Repeated paths can stall implicit-shift SVD. Keep its default precision and
+        // let the caller use the existing fallback if the iteration budget runs out.
+        let svd_iters = k.saturating_mul(64);
         if k > 96 && p_dim >= 2 * k {
             let qr = u_tilde.qr();
             let q0 = qr.q();
             let mut r0 = qr.r();
-            // For high-rank tall matrices with moderate singular values (<= 1e11), double thin QR
-            // solves (I + R_0 R_0^T) via R_B^T R_B = [R_0^T; I]^T [R_0^T; I] without squaring
-            // sigma or paying O(k^3) iterative SVD shifts.
-            if k > 192 && max_abs <= 1e11 {
+            // The augmented QR retains the identity on rank-deficient updates.
+            // R_B^T R_B = [R_0^T; I]^T [R_0^T; I] = I + R_0 R_0^T.
+            if max_abs <= 1e11 {
                 let mut aug = DMatrix::<f64>::zeros(2 * k, k);
                 for r in 0..k {
                     for c in r..k {
@@ -309,7 +410,7 @@ impl WhitenedLowRankFactor {
                 }
             }
             r0 /= max_abs;
-            let svd = r0.svd(true, false);
+            let svd = r0.try_svd(true, false, 5.0 * f64::EPSILON, svd_iters)?;
             let u_r = svd.u?;
             let inv_1p_s2 = inv_from_sv(&svd.singular_values);
             Some(Self {
@@ -317,7 +418,7 @@ impl WhitenedLowRankFactor {
             })
         } else {
             u_tilde /= max_abs;
-            let svd = u_tilde.svd(true, false);
+            let svd = u_tilde.try_svd(true, false, 5.0 * f64::EPSILON, svd_iters)?;
             let q_mat = svd.u?;
             let inv_1p_s2 = inv_from_sv(&svd.singular_values);
             Some(Self {
@@ -444,6 +545,23 @@ fn solve_whitened_low_rank_spd(
     Some((out, exact_dec_sq))
 }
 
+// A rank-deficient update can leave a poor SVD solve even if H₀ needed no jitter.
+// Check the original Newton equation, scaling both norms to avoid overflow.
+fn reliable_dense_step(grad: &[f64], step: &[f64], h_step: &[f64]) -> bool {
+    let dd = dot_slice(grad, step);
+    if !dd.is_finite() || dd >= 0.0 {
+        return false;
+    }
+    let scale = inf_norm(grad);
+    let mut norm_sq = 0.0;
+    let mut residual_sq = 0.0;
+    for (&g, &hs) in grad.iter().zip(h_step) {
+        norm_sq += (g / scale).powi(2);
+        residual_sq += ((hs + g) / scale).powi(2);
+    }
+    residual_sq.sqrt() <= 1e-2 * norm_sq.sqrt()
+}
+
 fn solve_dense_h0_whitened_low_rank(
     h0: &DMatrix<f64>,
     rhs_grad: &[f64],
@@ -525,16 +643,15 @@ impl ConvexSignatureProblem<'_> {
         let use_full = self.feature_dim <= MAX_BLOCK_TRIDIAG_DIM;
         let reg = self.config.ridge_lambda;
 
-        let mut factors = Vec::new();
         let mut min_grad_scale = f64::INFINITY;
-        if !use_full {
-            let diag = self.eval_spd_hess_diag(&mf.eval, &mf.a_w, Some(&mf.oce_op));
-            for (j, &dj) in diag.iter().enumerate() {
-                let s = dj.max(1e-12).sqrt();
+        let factors = if !use_full {
+            let diag = self.diagonal_factor(&mf.eval, &mf.a_w, Some(&mf.oce_op));
+            for &s in &diag {
                 min_grad_scale = min_grad_scale.min(1.0 / s);
-                factors.push((j, 1, DMatrix::from_element(1, 1, s)));
             }
+            Factors::Diagonal(diag)
         } else {
+            let mut blocks = Vec::new();
             let chain_blocks = self.build_chain_layout(false);
             let mut diag_mats: Vec<Vec<DMatrix<f64>>> = chain_blocks
                 .iter()
@@ -551,7 +668,7 @@ impl ConvexSignatureProblem<'_> {
                 for gp in &mf.eval.g_paths {
                     for (c_idx, blks) in chain_blocks.iter().enumerate() {
                         for (k, &(off, len)) in blks.iter().enumerate() {
-                            add_sym_mat_outer(
+                            add_sym_mat_outer_lower(
                                 &mut diag_mats[c_idx][k],
                                 0,
                                 0,
@@ -564,6 +681,7 @@ impl ConvexSignatureProblem<'_> {
             }
             for (c_idx, blks) in chain_blocks.iter().enumerate() {
                 for (k, &(off, len)) in blks.iter().enumerate() {
+                    mirror_lower_to_upper(&mut diag_mats[c_idx][k], len);
                     let (l_factor, _) = factor_spd_block(&mut diag_mats[c_idx][k], len > 1, 1e-10);
                     let l_inf = (0..len)
                         .map(|r| (0..=r).map(|c| l_factor[(r, c)].abs()).sum::<f64>())
@@ -571,12 +689,13 @@ impl ConvexSignatureProblem<'_> {
                     if l_inf.is_finite() && l_inf > 0.0 {
                         min_grad_scale = min_grad_scale.min(1.0 / l_inf);
                     }
-                    factors.push((off, len, l_factor));
+                    blocks.push((off, len, l_factor));
                 }
             }
-        }
+            Factors::Blocks(blocks)
+        };
         Ok(BlockPreconditioner {
-            blocks: factors,
+            factors,
             min_grad_scale: if min_grad_scale.is_finite() && min_grad_scale > 0.0 {
                 min_grad_scale
             } else {
@@ -585,7 +704,7 @@ impl ConvexSignatureProblem<'_> {
         })
     }
 
-    pub(super) fn eval_spd_hess_diag(
+    fn diagonal_factor(
         &self,
         eval: &PathLossEval,
         a_w: &[f64],
@@ -694,6 +813,9 @@ impl ConvexSignatureProblem<'_> {
                 _ => {}
             }
         }
+        for s in &mut diag {
+            *s = s.max(1e-12).sqrt();
+        }
         diag
     }
 
@@ -711,18 +833,8 @@ impl ConvexSignatureProblem<'_> {
         let per_asset_blocks = !couple_assets && f_dim <= MAX_BLOCK_TRIDIAG_DIM;
 
         if !couple_assets && !per_asset_blocks {
-            let diag = self.eval_spd_hess_diag(eval, a_w, oce_op);
-            let chains = diag
-                .into_iter()
-                .enumerate()
-                .map(|(j, dj)| BlockTridiagChain {
-                    blocks: vec![(j, 1)],
-                    diag_l: vec![DMatrix::from_element(1, 1, dj.max(1e-12).sqrt())],
-                    sub_e: Vec::new(),
-                })
-                .collect();
             return BlockTridiagPreconditioner {
-                chains,
+                factors: Factors::Diagonal(self.diagonal_factor(eval, a_w, oce_op)),
                 is_exact_pathwise: false,
             };
         }
@@ -768,6 +880,10 @@ impl ConvexSignatureProblem<'_> {
             let mut sub_e = Vec::with_capacity(n_b.saturating_sub(1));
             let mut chain_unstable = false;
 
+            for block in &mut d_mats {
+                let n = block.nrows();
+                mirror_lower_to_upper(block, n);
+            }
             let (l0, j0) = factor_spd_block(&mut d_mats[0], blks[0].1 > 1, 1e-14);
             had_jitter |= j0;
             diag_l.push(l0);
@@ -834,7 +950,7 @@ impl ConvexSignatureProblem<'_> {
         }
 
         BlockTridiagPreconditioner {
-            chains,
+            factors: Factors::Blocks(chains),
             is_exact_pathwise: exact_layout && oce_op.is_none() && !had_neg_weight && !had_jitter,
         }
     }
@@ -875,27 +991,10 @@ impl ConvexSignatureProblem<'_> {
                 (0..p_dim).map(|j| sb * (gp[j] - g_bar[j])).collect()
             })
             .collect();
-        let (s, dec_sq, had_jitter) = solve_dense_h0_whitened_low_rank(&h0, rhs_grad, &u_cols)?;
-        let dd = dot_slice(rhs_grad, &s);
-        if !dd.is_finite() || dd >= 0.0 {
-            return None;
-        }
-        if had_jitter {
-            let g_norm = dot_slice(rhs_grad, rhs_grad).sqrt();
-            if g_norm > 0.0 {
-                let mut hv = vec![0.0_f64; p_dim];
-                self.apply_hess_vec(&mf.eval, &mf.a_w, &mf.oce_op, &s, &mut hv);
-                let rel_r = (0..p_dim)
-                    .map(|j| (hv[j] + rhs_grad[j]).powi(2))
-                    .sum::<f64>()
-                    .sqrt()
-                    / g_norm;
-                if !rel_r.is_finite() || rel_r > 1e-2 {
-                    return None;
-                }
-            }
-        }
-        Some((s, dec_sq))
+        let (s, dec_sq, _) = solve_dense_h0_whitened_low_rank(&h0, rhs_grad, &u_cols)?;
+        let mut hv = vec![0.0; p_dim];
+        self.apply_hess_vec(&mf.eval, &mf.a_w, &mf.oce_op, &s, &mut hv);
+        reliable_dense_step(rhs_grad, &s, &hv).then_some((s, dec_sq))
     }
 
     pub(super) fn solve_dense_cvar_joint_whitened(
@@ -921,7 +1020,7 @@ impl ConvexSignatureProblem<'_> {
         let mut active_paths = Vec::new();
         let mut h_ww = 0.0_f64;
         for (p, &lp) in eval.losses.iter().enumerate() {
-            let b_p = scale * softplus_val_d1_d2(lp - w, eta).2;
+            let b_p = scale * soft_exceedance_curvature(lp, w, eta);
             if b_p > 0.0 {
                 h_ww += b_p;
                 active_paths.push((p, b_p));
@@ -961,25 +1060,9 @@ impl ConvexSignatureProblem<'_> {
         s_joint.extend_from_slice(&s_theta);
         s_joint.push(s_w);
         if let Some(hess) = hess_check {
-            let dd = dot_slice(grad, &s_joint);
-            if !dd.is_finite() || dd >= 0.0 {
+            let hs = hess * DVectorView::from_slice(&s_joint, s_joint.len());
+            if !reliable_dense_step(grad, &s_joint, hs.as_slice()) {
                 return None;
-            }
-            if had_jitter {
-                let dim = grad.len();
-                let g_norm = dot_slice(grad, grad).sqrt();
-                if g_norm > 0.0 {
-                    let s_dv = DVector::from_column_slice(&s_joint);
-                    let hs = hess * &s_dv;
-                    let rel_r = (0..dim)
-                        .map(|j| (hs[j] + grad[j]).powi(2))
-                        .sum::<f64>()
-                        .sqrt()
-                        / g_norm;
-                    if !rel_r.is_finite() || rel_r > 1e-2 {
-                        return None;
-                    }
-                }
             }
         } else if had_jitter {
             return None;
@@ -1066,9 +1149,7 @@ enum MfPreconditioner {
     WoodburyCholesky {
         m0: BlockTridiagPreconditioner,
         u_mat: DMatrix<f64>,
-        v_mat: DMatrix<f64>,
-        schur_diag: Vec<f64>,
-        schur_chol: nalgebra::Cholesky<f64, nalgebra::Dyn>,
+        schur: WoodburySchur,
     },
     WoodburyWhitened {
         m0: BlockTridiagPreconditioner,
@@ -1086,26 +1167,20 @@ impl MfPreconditioner {
                     .all(|v| v.is_finite())
                     .then(|| dot_slice(rhs, out))
             }
-            Self::WoodburyCholesky {
-                m0,
-                u_mat,
-                v_mat,
-                schur_diag,
-                schur_chol,
-            } => {
+            Self::WoodburyCholesky { m0, u_mat, schur } => {
                 m0.solve(rhs, out);
                 let mut q = u_mat.tr_mul(&DVectorView::from_slice(out, out.len()));
-                for (qi, &sd) in q.iter_mut().zip(schur_diag.iter()) {
+                for (qi, &sd) in q.iter_mut().zip(&schur.diag) {
                     *qi /= sd;
                 }
-                schur_chol.solve_mut(&mut q);
-                for (qi, &sd) in q.iter_mut().zip(schur_diag.iter()) {
+                schur.chol.solve_mut(&mut q);
+                for (qi, &sd) in q.iter_mut().zip(&schur.diag) {
                     *qi /= sd;
                     if !qi.is_finite() {
                         return None;
                     }
                 }
-                let corr = v_mat * &q;
+                let corr = &schur.v_mat * &q;
                 for (dst, &ci) in out.iter_mut().zip(corr.iter()) {
                     *dst -= ci;
                 }
@@ -1229,79 +1304,32 @@ pub(super) fn solve_matrix_free_newton_step(
                         }
                     }
 
-                    // Try fast Cholesky Woodbury when I + U^T M_0^{-1} U is well-conditioned.
-                    let mut v_mat = DMatrix::<f64>::zeros(p_dim, k);
-                    let mut max_diag = 1.0_f64;
-                    let mut chol_viable = true;
-                    for col_idx in 0..k {
-                        let u_col = &u_mat.as_slice()[col_idx * p_dim..(col_idx + 1) * p_dim];
-                        let v_col =
-                            &mut v_mat.as_mut_slice()[col_idx * p_dim..(col_idx + 1) * p_dim];
-                        m0.solve(u_col, v_col);
-                        let diag_i = 1.0 + dot_slice(u_col, v_col);
-                        if !diag_i.is_finite() || diag_i > 1e12 {
-                            chol_viable = false;
-                            break;
+                    let mut whiten = None;
+                    if let Some(schur) = m0.woodbury_schur(&u_mat) {
+                        let max_diag = schur.max_diag;
+                        let op = MfPreconditioner::WoodburyCholesky { m0, u_mat, schur };
+                        let mut chol_ok = false;
+                        if let Some((s, r_norm, rel_r, dd)) = solve_refined(&op, &mut hv_buf) {
+                            if dd < 0.0 && rel_r <= direct_tol {
+                                return (DVector::from_vec(s), dd, rel_r, false);
+                            }
+                            if dd < 0.0 && rel_r < 1.0 {
+                                warm_s = Some((s, r_norm, dd));
+                                chol_ok = rel_r <= 1e-2;
+                            }
                         }
-                        max_diag = max_diag.max(diag_i);
+                        if max_diag <= 1e6 || (max_diag <= 1e10 && chol_ok) {
+                            custom_precond = Some(op);
+                        } else if let MfPreconditioner::WoodburyCholesky { m0, u_mat, .. } = op {
+                            whiten = Some((m0, u_mat));
+                        }
+                    } else {
+                        whiten = Some((m0, u_mat));
                     }
 
-                    let mut m0_opt = Some(m0);
-                    let mut u_mat_opt = Some(u_mat);
-                    if chol_viable {
-                        let u_ref = u_mat_opt.as_ref().unwrap();
-                        let mut schur = u_ref.tr_mul(&v_mat);
-                        for i in 0..k {
-                            schur[(i, i)] += 1.0;
-                            for j in (i + 1)..k {
-                                let sym = 0.5 * (schur[(i, j)] + schur[(j, i)]);
-                                schur[(i, j)] = sym;
-                                schur[(j, i)] = sym;
-                            }
-                        }
-                        let schur_diag: Vec<f64> = (0..k)
-                            .map(|i| schur[(i, i)].abs().max(1e-12).sqrt())
-                            .collect();
-                        for i in 0..k {
-                            for j in i..k {
-                                let v = (schur[(i, j)] / schur_diag[i]) / schur_diag[j];
-                                schur[(i, j)] = v;
-                                schur[(j, i)] = v;
-                            }
-                        }
-                        if let Some(schur_chol) = schur.cholesky() {
-                            let op = MfPreconditioner::WoodburyCholesky {
-                                m0: m0_opt.take().unwrap(),
-                                u_mat: u_mat_opt.take().unwrap(),
-                                v_mat,
-                                schur_diag,
-                                schur_chol,
-                            };
-                            let mut chol_ok = false;
-                            if let Some((s, r_norm, rel_r, dd)) = solve_refined(&op, &mut hv_buf) {
-                                if dd < 0.0 && rel_r <= direct_tol {
-                                    return (DVector::from_vec(s), dd, rel_r, false);
-                                }
-                                if dd < 0.0 && rel_r < 1.0 {
-                                    warm_s = Some((s, r_norm, dd));
-                                    chol_ok = rel_r <= 1e-2;
-                                }
-                            }
-                            if max_diag <= 1e6 || (max_diag <= 1e10 && chol_ok) {
-                                custom_precond = Some(op);
-                            } else if let MfPreconditioner::WoodburyCholesky { m0, u_mat, .. } = op
-                            {
-                                m0_opt = Some(m0);
-                                u_mat_opt = Some(u_mat);
-                            }
-                        }
-                    }
-
-                    // Backward-stable whitened SVD operator for ill-conditioned / huge O(1/eta) subspaces.
-                    if custom_precond.is_none()
-                        && let (Some(m0), Some(u_mat)) = (m0_opt, u_mat_opt)
-                        && let Some(factor) =
-                            WhitenedLowRankFactor::build_from_mat(&u_mat, |r, o| m0.solve_l(r, o))
+                    // Use the whitened QR/SVD operator when the Schur system is ill-conditioned.
+                    if let Some((m0, u_mat)) = whiten
+                        && let Some(factor) = WhitenedLowRankFactor::build_from_mat(u_mat, &m0)
                     {
                         let op = MfPreconditioner::WoodburyWhitened { m0, factor };
                         if let Some((s, r_norm, rel_r, dd)) = solve_refined(&op, &mut hv_buf) {

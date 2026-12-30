@@ -3,23 +3,25 @@
 //! with exact multivariate IFT sensitivity lifting.
 
 use crate::cpi_vol_surface::project_cpi_month_with_seasonality;
+use crate::dated_zciis::CpiProjection;
 use crate::{
-    CpiForwardBase, CpiInterpolation, CpiObservation, CpiOptionProjection, CpiRatioStrike,
-    DatedCpiError, DatedCpiOption, DatedCpiOptionError, DatedCpiOptionValue,
-    DatedForwardCpiCapFloor, DatedForwardCpiCapFloorValue, DatedMultiplicativeSeasonality,
-    DatedSeasonalityError, DatedYoyCapFloor, DatedYoyCapFloorError, DatedYoyCapFloorValue,
-    DatedYoyError, DatedYoyOptionletValue, DatedYoyStrike, DatedYoySwap, DatedYoySwapError,
-    DatedYoySwapValue, ForwardCpiCapFloorError, ForwardCpiLifecycleRegime, ForwardCpiProjection,
-    MonthlyCpiHistory, MonthlyCpiIndex, MonthlyZeroCurve, MonthlyZeroError, PrimalYieldCurve,
-    YoyHistory, YoyObservation, cpi_month_offset, cpi_month_start, lift_multivariate_ift_knots,
+    CpiForwardBase, CpiInterpolation, CpiObservation, CpiOptionProjection, DatedCpiError,
+    DatedCpiOption, DatedCpiOptionError, DatedCpiOptionValue, DatedForwardCpiCapFloor,
+    DatedForwardCpiCapFloorValue, DatedMultiplicativeSeasonality, DatedSeasonalityError,
+    DatedYoyCapFloor, DatedYoyCapFloorError, DatedYoyCapFloorValue, DatedYoyError,
+    DatedYoyOptionletValue, DatedYoyStrike, DatedYoySwap, DatedYoySwapError, DatedYoySwapValue,
+    ForwardCpiCapFloorError, ForwardCpiLifecycleRegime, ForwardCpiProjection, MonthlyCpiHistory,
+    MonthlyCpiIndex, MonthlyZeroCurve, MonthlyZeroError, PrimalYieldCurve, YoyHistory,
+    YoyObservation, cpi_month_offset, cpi_month_start, lift_multivariate_ift_knots,
     observation_is_fixed,
 };
 use ql_ad::{Dual, Real, TapeScope};
 use ql_curves::{
     CashflowDiscount, DatedCashflowError, FrozenDiscount, SwapValuationDates, YieldTermStructure,
+    curve_time,
 };
-use ql_math::brent_solve;
 use ql_math::ou_moments::{decay_moment2, decay_ratio, exponential_b, integrated_b_product};
+use ql_math::try_brent_solve;
 use ql_time::{Date, DayCounter};
 use ql_vol::{OptionletError, OptionletModel, black::black76_with_difference};
 use std::collections::VecDeque;
@@ -158,6 +160,93 @@ enum CompiledNominal<T: Real> {
     },
 }
 
+fn projection_error(e: crate::CpiVolSurfaceError) -> DkError {
+    match e {
+        crate::CpiVolSurfaceError::ZeroCurve(z) => DkError::ZeroCurve(z),
+        crate::CpiVolSurfaceError::Seasonality(s) => DkError::Seasonality(s),
+        _ => DkError::InvalidParameters,
+    }
+}
+
+fn valid_times(t: f64, obs: f64, pay: f64) -> bool {
+    t.is_finite()
+        && obs.is_finite()
+        && pay.is_finite()
+        && t >= 0.
+        && obs >= t
+        && pay >= 0.
+        && pay + 1e-12 >= obs
+}
+
+fn finite<T: Real>(value: T) -> Result<T, DkError> {
+    value
+        .all_lanes_finite()
+        .then_some(value)
+        .ok_or(DkError::InvalidParameters)
+}
+
+// Integrals of H(b)-H(u) and its square over [a,b]. For fast positive
+// reversion, scale from the left so large growing exponentials never occur.
+fn h_moment1<T: Real>(k: T, a: f64, b: f64) -> T {
+    let dt = b - a;
+    if k.val() * dt > 0.5 {
+        (-k * a).exp() * exponential_b(k, T::zero(), dt)
+    } else {
+        (-k * b).exp() * decay_moment2(-k * dt) * (dt * dt)
+    }
+}
+
+fn h_moment2<T: Real>(k: T, a: f64, b: f64) -> T {
+    let dt = b - a;
+    let x = k * dt;
+    if x.val() > 0.5 {
+        let decay = (-x).exp();
+        let norm = decay_ratio(x * 2.) - decay * (decay_ratio(x) * 2. - decay);
+        (-k * (2. * a)).exp() * norm * dt / k / k
+    } else {
+        let scale = (-k * b).exp();
+        scale * scale * integrated_b_product(-k, -k, dt)
+    }
+}
+
+fn variance_term<T: Real>(alpha: T, weight: T) -> T {
+    if (alpha.val() * alpha.val()).is_normal() || alpha.val() == 0. {
+        alpha * alpha * weight
+    } else {
+        T::sum_products(&[(ql_ad::ScaledJetCoeff::from_f64(1.), [alpha, alpha, weight])])
+    }
+}
+
+fn piecewise_zeta<T: Real>(times: &[f64], alphas: &[T], t: f64) -> T {
+    let mut sum = T::zero();
+    let mut a = 0.;
+    for (i, &alpha) in alphas.iter().enumerate() {
+        let b = times.get(i).copied().unwrap_or(t).min(t);
+        if b > a {
+            sum += variance_term(alpha, T::from_f64(b - a));
+        }
+        if b >= t {
+            break;
+        }
+        a = b;
+    }
+    sum
+}
+
+fn inactive_zero<T: Real>(x: T) -> bool {
+    x.val() == 0. && !x.has_nonzero_derivative_lanes()
+}
+
+// Interpolate the original H and cumulative variance knots. Annualized
+// segment alphas can overflow when squared on a short step.
+fn grid_value<T: Real>(times: &[f64], values: &[T], t: f64) -> T {
+    if times.len() == 1 || t <= times[0] {
+        ql_math::scaled_math::mul_ratio(values[0], T::from_f64(t), T::from_f64(times[0]))
+    } else {
+        ql_math::LinearInterpolator::eval_with(times, T::from_f64(t), |i| values[i])
+    }
+}
+
 fn validate_step_dates(
     reference_date: Date,
     clock: &DayCounter,
@@ -249,16 +338,16 @@ impl<T: Real> CompiledNominal<T> {
                     }
                     let dt = step_times[i] - prev_t;
                     let dz = z - prev_z;
-                    if dz.val() < -64.0 * f64::EPSILON {
+                    if dz.val() < 0. {
                         return Err(DkError::InvalidParameters);
                     }
-                    let alpha = if dz.val() <= 0.0 {
+                    let alpha = if dz.val() == 0.0 {
                         if dz.has_nonzero_derivative_lanes() {
                             return Err(DkError::InvalidParameters);
                         }
                         T::zero()
                     } else {
-                        (dz / dt).sqrt()
+                        dz.sqrt() / dt.sqrt()
                     };
                     let dh = (h - prev_h) / dt;
                     if !alpha.all_lanes_finite() || !dh.all_lanes_finite() || dh.val() < 0.0 {
@@ -300,19 +389,8 @@ impl<T: Real> CompiledNominal<T> {
             Self::LgmGrid {
                 step_times,
                 h_knots,
-                seg_h_slopes,
                 ..
-            } => {
-                let idx = step_times.partition_point(|&ts| ts < t);
-                if idx == 0 {
-                    seg_h_slopes[0] * t
-                } else if idx < step_times.len() {
-                    h_knots[idx - 1] + seg_h_slopes[idx] * (t - step_times[idx - 1])
-                } else {
-                    let last = step_times.len() - 1;
-                    h_knots[last] + seg_h_slopes[last] * (t - step_times[last])
-                }
-            }
+            } => grid_value(step_times, h_knots, t),
         }
     }
 
@@ -325,11 +403,46 @@ impl<T: Real> CompiledNominal<T> {
                 let dt = t2 - t1;
                 (-*kappa * t1).exp() * decay_ratio(*kappa * dt) * dt
             }
-            Self::LgmGrid { .. } => self.h(t2) - self.h(t1),
+            Self::LgmGrid {
+                step_times,
+                seg_h_slopes,
+                ..
+            } => {
+                let mut a = t1;
+                let mut change = T::zero();
+                for b in step_times
+                    .iter()
+                    .copied()
+                    .skip_while(|&t| t <= t1)
+                    .take_while(|&t| t < t2)
+                    .chain([t2])
+                {
+                    change += seg_h_slopes[self.segment_index(a)] * (b - a);
+                    a = b;
+                }
+                change
+            }
+        }
+    }
+
+    // For positive Hull-White decay use exp(-k*start) z_n as the
+    // state, and the reciprocal scaling on H(end)-H(start).
+    fn forward_loading(&self, start: f64, end: f64) -> (f64, T) {
+        if let Self::HullWhite { kappa, .. } = self
+            && kappa.val() >= 0.
+        {
+            let dt = end - start;
+            (start, decay_ratio(*kappa * dt) * dt)
+        } else {
+            (0., self.h_diff(start, end))
         }
     }
 
     fn zeta(&self, t: f64) -> T {
+        self.scaled_zeta(t, 0.)
+    }
+
+    fn scaled_zeta(&self, t: f64, anchor: f64) -> T {
         if t <= 0.0 {
             return T::zero();
         }
@@ -343,14 +456,15 @@ impl<T: Real> CompiledNominal<T> {
                 let mut a = 0.0;
                 for (idx, &sig) in sigmas.iter().enumerate() {
                     let b = step_times.get(idx).copied().unwrap_or(t).min(t);
-                    if b > a {
+                    if b > a && !inactive_zero(sig) {
                         let dt = b - a;
-                        let term = sig
-                            * sig
-                            * (*kappa * (2.0 * a)).exp()
-                            * decay_ratio(-*kappa * (2.0 * dt))
-                            * dt;
-                        sum += term;
+                        let (edge, k) = if kappa.val() >= 0. {
+                            (b, *kappa)
+                        } else {
+                            (a, -*kappa)
+                        };
+                        let vol = sig * (*kappa * (edge - anchor)).exp();
+                        sum += variance_term(vol, decay_ratio(k * (2. * dt)) * dt);
                     }
                     a = b;
                     if a >= t {
@@ -361,62 +475,37 @@ impl<T: Real> CompiledNominal<T> {
             }
             Self::LgmAlpha {
                 step_times, alphas, ..
-            } => {
-                let mut sum = T::zero();
-                let mut a = 0.0;
-                for (idx, &al) in alphas.iter().enumerate() {
-                    let b = step_times.get(idx).copied().unwrap_or(t).min(t);
-                    if b > a {
-                        sum += al * al * (b - a);
-                    }
-                    a = b;
-                    if a >= t {
-                        break;
-                    }
-                }
-                sum
-            }
+            } => piecewise_zeta(step_times, alphas, t),
             Self::LgmGrid {
                 step_times,
                 zeta_knots,
-                seg_alphas,
                 ..
-            } => {
-                let idx = step_times.partition_point(|&ts| ts < t);
-                if idx == 0 {
-                    seg_alphas[0] * seg_alphas[0] * t
-                } else if idx < step_times.len() {
-                    zeta_knots[idx - 1]
-                        + seg_alphas[idx] * seg_alphas[idx] * (t - step_times[idx - 1])
-                } else {
-                    let last = step_times.len() - 1;
-                    zeta_knots[last] + seg_alphas[last] * seg_alphas[last] * (t - step_times[last])
-                }
-            }
+            } => grid_value(step_times, zeta_knots, t),
         }
     }
 
-    fn segment_index(&self, mid: f64) -> usize {
+    fn segment_index(&self, at: f64) -> usize {
         match self {
             Self::HullWhite { step_times, .. } | Self::LgmAlpha { step_times, .. } => {
-                step_times.partition_point(|&ts| ts <= mid)
+                step_times.partition_point(|&ts| ts <= at)
             }
             Self::LgmGrid { step_times, .. } => step_times
-                .partition_point(|&ts| ts <= mid)
+                .partition_point(|&ts| ts <= at)
                 .min(step_times.len() - 1),
         }
     }
 
     /// Exact $\int_a^b \alpha_n(u) \, du$ on $[a, b]$ lying inside a single nominal step segment.
-    fn int_alpha_n_subinterval(&self, a: f64, b: f64) -> T {
+    fn int_alpha_n_subinterval(&self, a: f64, b: f64, anchor: f64) -> T {
         let dt = b - a;
         if dt <= 0.0 {
             return T::zero();
         }
-        let seg = self.segment_index(0.5 * (a + b));
+        let seg = self.segment_index(a);
         match self {
+            Self::HullWhite { sigmas, .. } if inactive_zero(sigmas[seg]) => T::zero(),
             Self::HullWhite { sigmas, kappa, .. } => {
-                sigmas[seg] * (*kappa * b).exp() * decay_ratio(*kappa * dt) * dt
+                sigmas[seg] * (*kappa * (b - anchor)).exp() * decay_ratio(*kappa * dt) * dt
             }
             Self::LgmAlpha { alphas, .. } => alphas[seg] * dt,
             Self::LgmGrid { seg_alphas, .. } => seg_alphas[seg] * dt,
@@ -425,32 +514,41 @@ impl<T: Real> CompiledNominal<T> {
 
     /// Exact $\int_a^b (H_I(T_{\text{target}}) - H_I(u)) \alpha_n(u) \, du$ on $[a, b]$
     /// inside a single nominal step segment ($b \le T_{\text{target}}$).
-    fn int_hi_diff_alpha_n_subinterval(&self, a: f64, b: f64, t_target: f64, kappa_i: T) -> T {
+    fn int_hi_diff_alpha_n_subinterval(
+        &self,
+        a: f64,
+        b: f64,
+        t_target: f64,
+        kappa_i: T,
+        anchor: f64,
+    ) -> T {
         let dt = b - a;
         if dt <= 0.0 {
             return T::zero();
         }
-        let seg = self.segment_index(0.5 * (a + b));
-        let exp_neg_ki_b = (-kappa_i * b).exp();
+        let seg = self.segment_index(a);
         let rem = t_target - b;
-        let d_b = exp_neg_ki_b * decay_ratio(kappa_i * rem) * rem;
+        let remaining = decay_ratio(kappa_i * rem) * rem;
         match self {
+            Self::HullWhite { sigmas, .. } if inactive_zero(sigmas[seg]) => T::zero(),
             Self::HullWhite { sigmas, kappa, .. } => {
-                let scale = sigmas[seg] * (*kappa * b).exp();
-                let term1 = d_b * decay_ratio(*kappa * dt) * dt;
-                let term2 = exp_neg_ki_b * exponential_b(*kappa, -kappa_i, dt);
-                scale * (term1 + term2)
+                // Fubini gives either endpoint as the common exponential
+                // scale. Choose the form with decaying relative loadings.
+                let gap = *kappa - kappa_i;
+                let scale = |u: f64| (*kappa * (u - anchor) - kappa_i * u).exp();
+                let right = scale(b);
+                let first = right * remaining * decay_ratio(*kappa * dt) * dt;
+                let second = if gap.val() <= 0. {
+                    scale(a) * exponential_b(-gap, *kappa, dt)
+                } else {
+                    right * exponential_b(*kappa, -kappa_i, dt)
+                };
+                sigmas[seg] * (first + second)
             }
-            Self::LgmAlpha { alphas, .. } => {
-                let term1 = d_b * dt;
-                let term2 = exp_neg_ki_b * decay_moment2(-kappa_i * dt) * (dt * dt);
-                alphas[seg] * (term1 + term2)
-            }
-            Self::LgmGrid { seg_alphas, .. } => {
-                let term1 = d_b * dt;
-                let term2 = exp_neg_ki_b * decay_moment2(-kappa_i * dt) * (dt * dt);
-                seg_alphas[seg] * (term1 + term2)
-            }
+            Self::LgmAlpha { alphas, .. }
+            | Self::LgmGrid {
+                seg_alphas: alphas, ..
+            } => alphas[seg] * ((-kappa_i * b).exp() * remaining * dt + h_moment1(kappa_i, a, b)),
         }
     }
 }
@@ -489,6 +587,59 @@ pub enum DkCpiMarketQuote<T = f64> {
 pub struct DkCpiCalibrationInstrument<T: Real = f64> {
     pub option: DatedCpiOption<T>,
     pub quote: DkCpiMarketQuote<T>,
+}
+
+impl<T: Real> DkCpiCalibrationInstrument<T> {
+    fn map_values<U: Real>(&self, f: impl Fn(T) -> U) -> DkCpiCalibrationInstrument<U> {
+        DkCpiCalibrationInstrument {
+            option: self.option.map_values(&f),
+            quote: match self.quote {
+                DkCpiMarketQuote::Premium(x) => DkCpiMarketQuote::Premium(f(x)),
+                DkCpiMarketQuote::TotalVariance(x) => DkCpiMarketQuote::TotalVariance(f(x)),
+            },
+        }
+    }
+
+    fn quote_scale(&self) -> f64 {
+        match self.quote {
+            DkCpiMarketQuote::Premium(q) if q.val() == 0. => self.option.notional().val(),
+            DkCpiMarketQuote::Premium(q) | DkCpiMarketQuote::TotalVariance(q) => q.val(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn residual<D: YieldTermStructure<T> + ?Sized>(
+        &self,
+        model: &DodgsonKainthModel<T>,
+        variance_time: f64,
+        history: &MonthlyCpiHistory,
+        zero_curve: &MonthlyZeroCurve<T>,
+        seasonality: Option<&DatedMultiplicativeSeasonality>,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
+    ) -> Result<T, DkError> {
+        match self.quote {
+            DkCpiMarketQuote::Premium(target) => {
+                let pv = AnalyticDkCpiCapFloorEngine::new(model)
+                    .price_cpi_option(
+                        &self.option,
+                        model.reference_date,
+                        history,
+                        zero_curve,
+                        seasonality,
+                        discount,
+                        discount_clock,
+                        dates,
+                    )?
+                    .npv;
+                Ok(pv - target)
+            }
+            DkCpiMarketQuote::TotalVariance(target) => {
+                Ok(model.cpi_variance(0., variance_time, variance_time)? - target)
+            }
+        }
+    }
 }
 
 /// 1-Factor Dodgson-Kainth (`DK`) Inflation Model matching ORE `QuantExt::InfDkParametrization`
@@ -531,7 +682,7 @@ impl<T: Real> DodgsonKainthModel<T> {
             merged.extend_from_slice(&step_times);
             merged.extend_from_slice(nominal.step_times());
             merged.sort_by(f64::total_cmp);
-            merged.dedup_by(|a, b| (*a - *b).abs() <= 1e-15);
+            merged.dedup();
 
             Ok(Self {
                 reference_date: params.reference_date,
@@ -578,7 +729,7 @@ impl<T: Real> DodgsonKainthModel<T> {
             if !t.is_finite() || t < 0.0 {
                 return Err(DkError::InvalidDates);
             }
-            Ok(self.nominal.h(t))
+            finite(self.nominal.h(t))
         })
     }
 
@@ -587,7 +738,7 @@ impl<T: Real> DodgsonKainthModel<T> {
             if !t.is_finite() || t < 0.0 {
                 return Err(DkError::InvalidDates);
             }
-            Ok(self.nominal.zeta(t))
+            finite(self.nominal.zeta(t))
         })
     }
 
@@ -596,7 +747,7 @@ impl<T: Real> DodgsonKainthModel<T> {
             if !t.is_finite() || t < 0.0 {
                 return Err(DkError::InvalidDates);
             }
-            Ok(self.h_i_unchecked(t))
+            finite(self.h_i_unchecked(t))
         })
     }
 
@@ -605,7 +756,7 @@ impl<T: Real> DodgsonKainthModel<T> {
             if !t.is_finite() || t < 0.0 {
                 return Err(DkError::InvalidDates);
             }
-            Ok(self.zeta_i_unchecked(t))
+            finite(self.zeta_i_unchecked(t))
         })
     }
 
@@ -629,27 +780,7 @@ impl<T: Real> DodgsonKainthModel<T> {
     }
 
     fn zeta_i_unchecked(&self, t: f64) -> T {
-        if t <= 0.0 {
-            return T::zero();
-        }
-        let mut sum = T::zero();
-        let mut a = 0.0;
-        for (idx, &al) in self.alphas_i.iter().enumerate() {
-            let b = self.step_times.get(idx).copied().unwrap_or(t).min(t);
-            if b > a {
-                sum += al * al * (b - a);
-            }
-            a = b;
-            if a >= t {
-                break;
-            }
-        }
-        sum
-    }
-
-    #[inline]
-    fn inf_segment_index(&self, mid: f64) -> usize {
-        self.step_times.partition_point(|&ts| ts <= mid)
+        piecewise_zeta(&self.step_times, &self.alphas_i, t)
     }
 
     fn for_each_subinterval(&self, t_start: f64, t_end: f64, mut f: impl FnMut(f64, f64, T)) {
@@ -657,118 +788,61 @@ impl<T: Real> DodgsonKainthModel<T> {
             return;
         }
         let mut a = t_start;
-        for &bp in &self.merged_breakpoints {
-            if bp <= a {
-                continue;
-            }
-            if bp >= t_end {
-                break;
-            }
-            let al_i = self.alphas_i[self.inf_segment_index(0.5 * (a + bp))];
-            f(a, bp, al_i);
-            a = bp;
-        }
-        if t_end > a {
-            let al_i = self.alphas_i[self.inf_segment_index(0.5 * (a + t_end))];
-            f(a, t_end, al_i);
+        for b in self
+            .merged_breakpoints
+            .iter()
+            .copied()
+            .skip_while(|&t| t <= t_start)
+            .take_while(|&t| t < t_end)
+            .chain([t_end])
+        {
+            let al_i = self.alphas_i[self.step_times.partition_point(|&t| t <= a)];
+            f(a, b, al_i);
+            a = b;
         }
     }
 
     /// Exact $\int_{t_1}^{t_2} (H_I(T_{\text{target}}) - H_I(u))^2 \alpha_I(u)^2 \, du$
     /// for $0 \le t_1 \le t_2 \le T_{\text{target}}$.
     fn int_hi_diff_sq_alpha_i_sq(&self, t1: f64, t2: f64, t_target: f64) -> T {
-        if t2 <= t1 {
-            return T::zero();
-        }
         let mut sum = T::zero();
-        let mut a = t1;
-        for (idx, &al) in self.alphas_i.iter().enumerate() {
-            let seg_end = self.step_times.get(idx).copied().unwrap_or(t2);
-            if seg_end <= a {
-                continue;
-            }
-            let b = seg_end.min(t2);
-            if b > a {
-                let dt = b - a;
-                let exp_neg_ki_b = (-self.kappa_i * b).exp();
-                let rem = t_target - b;
-                let d_b = exp_neg_ki_b * decay_ratio(self.kappa_i * rem) * rem;
-                let i_kernel = d_b * d_b * dt
-                    + d_b * exp_neg_ki_b * decay_moment2(-self.kappa_i * dt) * (2.0 * dt * dt)
-                    + exp_neg_ki_b
-                        * exp_neg_ki_b
-                        * integrated_b_product(-self.kappa_i, -self.kappa_i, dt);
-                sum += al * al * i_kernel;
-            }
-            a = b;
-            if a >= t2 {
-                break;
-            }
-        }
+        self.for_each_subinterval(t1, t2, |a, b, alpha| {
+            let d = self.h_i_diff(b, t_target);
+            let weight = h_moment2(self.kappa_i, a, b)
+                + d * (h_moment1(self.kappa_i, a, b) * 2. + d * (b - a));
+            sum += variance_term(alpha, weight);
+        });
         sum
     }
 
-    /// Exact $\int_{t_1}^{t_2} (H_I(T_{\text{target}}) - H_I(u)) \alpha_I(u)^2 \, du$
-    /// for $0 \le t_1 \le t_2 \le T_{\text{target}}$.
     fn int_hi_diff_alpha_i_sq(&self, t1: f64, t2: f64, t_target: f64) -> T {
-        if t2 <= t1 {
-            return T::zero();
-        }
         let mut sum = T::zero();
-        let mut a = t1;
-        for (idx, &al) in self.alphas_i.iter().enumerate() {
-            let seg_end = self.step_times.get(idx).copied().unwrap_or(t2);
-            if seg_end <= a {
-                continue;
-            }
-            let b = seg_end.min(t2);
-            if b > a {
-                let dt = b - a;
-                let exp_neg_ki_b = (-self.kappa_i * b).exp();
-                let rem = t_target - b;
-                let d_b = exp_neg_ki_b * decay_ratio(self.kappa_i * rem) * rem;
-                let i_kernel =
-                    d_b * dt + exp_neg_ki_b * decay_moment2(-self.kappa_i * dt) * (dt * dt);
-                sum += al * al * i_kernel;
-            }
-            a = b;
-            if a >= t2 {
-                break;
-            }
-        }
+        self.for_each_subinterval(t1, t2, |a, b, alpha| {
+            let weight = h_moment1(self.kappa_i, a, b) + self.h_i_diff(b, t_target) * (b - a);
+            sum += variance_term(alpha, weight);
+        });
         sum
     }
 
     /// Exact $C_{n,I}(t_1, t_2; T_{\text{target}}) = \int_{t_1}^{t_2} (H_I(T_{\text{target}}) - H_I(u)) \alpha_n(u) \alpha_I(u) \, du$.
-    fn int_hi_diff_alpha_n_alpha_i(&self, t1: f64, t2: f64, t_target: f64) -> T {
+    fn int_hi_diff_alpha_n_alpha_i(&self, t1: f64, t2: f64, t_target: f64, anchor: f64) -> T {
         let mut sum = T::zero();
         self.for_each_subinterval(t1, t2, |a, b, al_i| {
-            let piece = self
-                .nominal
-                .int_hi_diff_alpha_n_subinterval(a, b, t_target, self.kappa_i);
+            let piece =
+                self.nominal
+                    .int_hi_diff_alpha_n_subinterval(a, b, t_target, self.kappa_i, anchor);
             sum += al_i * piece;
         });
         sum
     }
 
     /// Exact $\int_{t_1}^{t_2} \alpha_n(u) \alpha_I(u) \, du$.
-    fn int_alpha_n_alpha_i(&self, t1: f64, t2: f64) -> T {
+    fn int_alpha_n_alpha_i(&self, t1: f64, t2: f64, anchor: f64) -> T {
         let mut sum = T::zero();
         self.for_each_subinterval(t1, t2, |a, b, al_i| {
-            sum += al_i * self.nominal.int_alpha_n_subinterval(a, b);
+            sum += al_i * self.nominal.int_alpha_n_subinterval(a, b, anchor);
         });
         sum
-    }
-
-    /// ORE `infV(t, T)` drift term:
-    /// $V(t, T) = \frac{1}{2}\Sigma_I^2(t, T) - \rho_{n,I} H_n(T) C_{n,I}(t, T)$.
-    fn inf_v(&self, t: f64, t_obs: f64) -> T {
-        if t_obs <= t {
-            return T::zero();
-        }
-        let var = self.int_hi_diff_sq_alpha_i_sq(t, t_obs, t_obs);
-        let cross = self.int_hi_diff_alpha_n_alpha_i(t, t_obs, t_obs);
-        var * 0.5 - self.rho_ni * self.nominal.h(t_obs) * cross
     }
 
     fn safe_std_dev_single_time(&self, t_start: f64, t_obs: f64) -> (T, T) {
@@ -781,11 +855,7 @@ impl<T: Real> DodgsonKainthModel<T> {
         }
         // Preserve right-hand derivative wrt a single active alpha_I at alpha_I = 0.
         if self.alphas_i.len() == 1 {
-            let unit_model_w = {
-                let dt = t_obs - t_start;
-                let exp_neg_ki_b = (-self.kappa_i * t_obs).exp();
-                exp_neg_ki_b * exp_neg_ki_b * integrated_b_product(-self.kappa_i, -self.kappa_i, dt)
-            };
+            let unit_model_w = h_moment2(self.kappa_i, t_start, t_obs);
             if unit_model_w.val() > 0.0 {
                 return (self.alphas_i[0] * unit_model_w.sqrt(), var);
             }
@@ -804,11 +874,7 @@ impl<T: Real> DodgsonKainthModel<T> {
         // forward-starting log-ratio variance `var = alpha_I^2 * (dh_I^2 * t_start + unit_post)`.
         if self.alphas_i.len() == 1 {
             let dh_i = self.h_i_diff(t_start, t_end);
-            let dt = t_end - t_start;
-            let exp_neg_ki_b = (-self.kappa_i * t_end).exp();
-            let unit_post = exp_neg_ki_b
-                * exp_neg_ki_b
-                * integrated_b_product(-self.kappa_i, -self.kappa_i, dt);
+            let unit_post = h_moment2(self.kappa_i, t_start, t_end);
             let unit_model_w = dh_i * dh_i * t_start + unit_post;
             if unit_model_w.val() > 0.0 {
                 return self.alphas_i[0] * unit_model_w.sqrt();
@@ -834,7 +900,7 @@ impl<T: Real> DodgsonKainthModel<T> {
             {
                 return Err(DkError::InvalidDates);
             }
-            if (t_pay - t).abs() <= 1e-15 {
+            if t_pay == t {
                 return Ok(T::one());
             }
             let p0_t = discount.discount_factor(t);
@@ -885,16 +951,10 @@ impl<T: Real> DodgsonKainthModel<T> {
     /// conditional on $\mathcal{F}_t$ under the $T_{\text{pay}}$-forward nominal measure ($0 \le t \le T_{\text{obs}} \le T_{\text{pay}}$).
     pub fn cpi_variance(&self, t: f64, t_obs: f64, t_pay: f64) -> Result<T, DkError> {
         TapeScope::rollback_on_err(|| {
-            if !t.is_finite()
-                || !t_obs.is_finite()
-                || !t_pay.is_finite()
-                || t < 0.0
-                || t_obs < t
-                || t_pay + 1e-12 < t_obs
-            {
+            if !valid_times(t, t_obs, t_pay) {
                 return Err(DkError::InvalidDates);
             }
-            Ok(self.int_hi_diff_sq_alpha_i_sq(t, t_obs, t_obs))
+            finite(self.int_hi_diff_sq_alpha_i_sq(t, t_obs, t_obs))
         })
     }
 
@@ -907,21 +967,15 @@ impl<T: Real> DodgsonKainthModel<T> {
         t_pay: f64,
     ) -> Result<T, DkError> {
         TapeScope::rollback_on_err(|| {
-            if !t.is_finite()
-                || !t_obs.is_finite()
-                || !t_pay.is_finite()
-                || t < 0.0
-                || t_obs < t
-                || t_pay + 1e-12 < t_obs
-            {
+            if !valid_times(t, t_obs, t_pay) {
                 return Err(DkError::InvalidDates);
             }
             if t_pay <= t_obs || t_obs <= t {
                 return Ok(T::zero());
             }
-            let dh_n = self.nominal.h_diff(t_obs, t_pay);
-            let c_ni = self.int_hi_diff_alpha_n_alpha_i(t, t_obs, t_obs);
-            Ok(-self.rho_ni * dh_n * c_ni)
+            let (anchor, dh_n) = self.nominal.forward_loading(t_obs, t_pay);
+            let c_ni = self.int_hi_diff_alpha_n_alpha_i(t, t_obs, t_obs, anchor);
+            finite(-self.rho_ni * dh_n * c_ni)
         })
     }
 
@@ -956,12 +1010,7 @@ impl<T: Real> DodgsonKainthModel<T> {
         state: DkState<T>,
     ) -> Result<T, DkError> {
         TapeScope::rollback_on_err(|| {
-            if !t.is_finite()
-                || !t_obs.is_finite()
-                || !t_pay.is_finite()
-                || t < 0.0
-                || t_obs < t
-                || t_pay + 1e-12 < t_obs
+            if !valid_times(t, t_obs, t_pay)
                 || !i0_obs.all_lanes_finite()
                 || i0_obs.val() <= 0.0
                 || !state.z_i.all_lanes_finite()
@@ -972,10 +1021,10 @@ impl<T: Real> DodgsonKainthModel<T> {
             }
             let hi_obs = self.h_i_unchecked(t_obs);
             let x_i = hi_obs * state.z_i - state.y_i;
-            let v_t = self.inf_v(t, t_obs);
-            let v_0 = self.inf_v(0.0, t_obs);
-            let lag_adj = self.cpi_payment_lag_log_adjustment(t, t_obs, t_pay.max(t_obs))?;
-            let fwd = i0_obs * (x_i + v_t - v_0 + lag_adj).exp();
+            let variance = self.int_hi_diff_sq_alpha_i_sq(0., t, t_obs);
+            let cov = self.rho_ni * self.int_hi_diff_alpha_n_alpha_i(0., t, t_obs, 0.);
+            let lag_adj = self.cpi_payment_lag_log_adjustment(t, t_obs, t_pay)?;
+            let fwd = i0_obs * (x_i - variance * 0.5 + self.nominal.h(t_obs) * cov + lag_adj).exp();
             (fwd.all_lanes_finite() && fwd.val() > 0.0)
                 .then_some(fwd)
                 .ok_or(DkError::InvalidParameters)
@@ -997,12 +1046,7 @@ impl<T: Real> DodgsonKainthModel<T> {
         xi_n: T,
     ) -> Result<(T, T), DkError> {
         TapeScope::rollback_on_err(|| {
-            if !t.is_finite()
-                || !t_obs.is_finite()
-                || !t_pay.is_finite()
-                || t < 0.0
-                || t_obs < t
-                || t_pay + 1e-12 < t_obs
+            if !valid_times(t, t_obs, t_pay)
                 || !i0_obs.all_lanes_finite()
                 || i0_obs.val() <= 0.0
                 || !xi_i.all_lanes_finite()
@@ -1015,19 +1059,21 @@ impl<T: Real> DodgsonKainthModel<T> {
             // and z_n(t) = \int_0^t alpha_n(u) dW_n^LGM(u).
             let v_ii = self.int_hi_diff_sq_alpha_i_sq(0.0, t, t_obs);
             let v_nn = self.nominal.zeta(t);
-            let c_in = self.rho_ni * self.int_hi_diff_alpha_n_alpha_i(0.0, t, t_obs);
+            let c_in = self.rho_ni * self.int_hi_diff_alpha_n_alpha_i(0., t, t_obs, 0.);
 
             let (x_i, z_n_state) = cholesky_2d_sample(v_ii, v_nn, c_in, xi_i, xi_n);
 
-            let v_t = self.inf_v(t, t_obs);
-            let v_0 = self.inf_v(0.0, t_obs);
             let lag_rem = self.cpi_payment_lag_log_adjustment(t, t_obs, eff_pay)?;
-            let cond_cpi = i0_obs * (x_i + v_t - v_0 + lag_rem).exp();
-
+            let cond_cpi =
+                i0_obs * (x_i - v_ii * 0.5 + self.nominal.h(t_obs) * c_in + lag_rem).exp();
             let h_pay = self.nominal.h(eff_pay);
             let rn_density = (-h_pay * z_n_state - h_pay * h_pay * v_nn * 0.5).exp();
 
-            if !cond_cpi.all_lanes_finite() || !rn_density.all_lanes_finite() {
+            if !cond_cpi.all_lanes_finite()
+                || cond_cpi.val() <= 0.
+                || !rn_density.all_lanes_finite()
+                || rn_density.val() <= 0.
+            {
                 return Err(DkError::InvalidParameters);
             }
             Ok((cond_cpi, rn_density))
@@ -1046,12 +1092,7 @@ impl<T: Real> DodgsonKainthModel<T> {
         z_n: T,
     ) -> Result<T, DkError> {
         TapeScope::rollback_on_err(|| {
-            if !t.is_finite()
-                || !t_obs.is_finite()
-                || !t_pay.is_finite()
-                || t < 0.0
-                || t_obs < t
-                || t_pay + 1e-12 < t_obs
+            if !valid_times(t, t_obs, t_pay)
                 || !i0_obs.all_lanes_finite()
                 || i0_obs.val() <= 0.0
                 || !z_i.all_lanes_finite()
@@ -1061,16 +1102,15 @@ impl<T: Real> DodgsonKainthModel<T> {
             }
             let eff_pay = t_pay.max(t_obs);
             let v_ii = self.int_hi_diff_sq_alpha_i_sq(0.0, t, t_obs);
-            let v_nn = self.nominal.zeta(t);
-            let c_in = self.rho_ni * self.int_hi_diff_alpha_n_alpha_i(0.0, t, t_obs);
+            let (anchor, _) = self.nominal.forward_loading(t, t_obs);
+            let v_nn = self.nominal.scaled_zeta(t, anchor);
+            let c_in = self.rho_ni * self.int_hi_diff_alpha_n_alpha_i(0., t, t_obs, anchor);
             let (x_i_zero_mean, _) = cholesky_2d_sample(v_ii, v_nn, c_in, z_i, z_n);
 
-            let h_pay = self.nominal.h(eff_pay);
-            let x_i_tpay = x_i_zero_mean - h_pay * c_in;
-            let v_t = self.inf_v(t, t_obs);
-            let v_0 = self.inf_v(0.0, t_obs);
-            let lag_rem = self.cpi_payment_lag_log_adjustment(t, t_obs, eff_pay)?;
-            let cond_cpi = i0_obs * (x_i_tpay + v_t - v_0 + lag_rem).exp();
+            // Under the payment measure the elapsed log innovation has
+            // drift -V/2. Computing V directly avoids differencing two tails.
+            let lag = self.cpi_payment_lag_log_adjustment(0., t_obs, eff_pay)?;
+            let cond_cpi = i0_obs * (x_i_zero_mean - v_ii * 0.5 + lag).exp();
             (cond_cpi.all_lanes_finite() && cond_cpi.val() > 0.0)
                 .then_some(cond_cpi)
                 .ok_or(DkError::InvalidParameters)
@@ -1088,12 +1128,7 @@ impl<T: Real> DodgsonKainthModel<T> {
         i0_end: T,
     ) -> Result<(T, T, T), DkError> {
         TapeScope::rollback_on_err(|| {
-            if !t_start.is_finite()
-                || !t_end.is_finite()
-                || !t_pay.is_finite()
-                || t_start < 0.0
-                || t_end < t_start
-                || t_pay + 1e-12 < t_end
+            if !valid_times(t_start, t_end, t_pay)
                 || !i0_start.all_lanes_finite()
                 || i0_start.val() <= 0.0
                 || !i0_end.all_lanes_finite()
@@ -1102,8 +1137,10 @@ impl<T: Real> DodgsonKainthModel<T> {
                 return Err(DkError::InvalidDates);
             }
             let raw_ratio = i0_end / i0_start;
-            if (t_end - t_start).abs() <= 1e-15 {
-                return Ok((raw_ratio, T::zero(), T::zero()));
+            if t_end == t_start {
+                return (raw_ratio.all_lanes_finite() && raw_ratio.val() > 0.)
+                    .then_some((raw_ratio, T::zero(), T::zero()))
+                    .ok_or(DkError::InvalidParameters);
             }
             let eff_pay = t_pay.max(t_end);
             let dh_i = self.h_i_diff(t_start, t_end);
@@ -1120,21 +1157,23 @@ impl<T: Real> DodgsonKainthModel<T> {
 
             // 2. Nominal-inflation measure change from T_1 to T_2 on [0, T_1].
             let conv_ir_12 = if t_start > 0.0 {
-                let dh_n_12 = self.nominal.h_diff(t_start, t_end);
-                self.rho_ni * dh_n_12 * self.int_hi_diff_alpha_n_alpha_i(0.0, t_start, t_start)
+                let (anchor, dh_n_12) = self.nominal.forward_loading(t_start, t_end);
+                self.rho_ni
+                    * dh_n_12
+                    * self.int_hi_diff_alpha_n_alpha_i(0., t_start, t_start, anchor)
             } else {
                 T::zero()
             };
 
             // 3. Payment-lag measure change from T_2 to T_pay on [0, T_2].
             let conv_pay_lag = if eff_pay > t_end {
-                let dh_n_pay = self.nominal.h_diff(t_end, eff_pay);
+                let (anchor, dh_n_pay) = self.nominal.forward_loading(t_end, eff_pay);
                 let c_pre = if t_start > 0.0 {
-                    dh_i * self.int_alpha_n_alpha_i(0.0, t_start)
+                    dh_i * self.int_alpha_n_alpha_i(0., t_start, anchor)
                 } else {
                     T::zero()
                 };
-                let c_post = self.int_hi_diff_alpha_n_alpha_i(t_start, t_end, t_end);
+                let c_post = self.int_hi_diff_alpha_n_alpha_i(t_start, t_end, t_end, anchor);
                 -self.rho_ni * dh_n_pay * (c_pre + c_post)
             } else {
                 T::zero()
@@ -1142,9 +1181,10 @@ impl<T: Real> DodgsonKainthModel<T> {
 
             let log_conv = conv_inf + conv_ir_12 + conv_pay_lag;
             let adj_ratio = raw_ratio * log_conv.exp();
-            if ![adj_ratio, total_var, log_conv]
-                .iter()
-                .all(|x| x.all_lanes_finite())
+            if adj_ratio.val() <= 0.
+                || ![adj_ratio, total_var, log_conv]
+                    .iter()
+                    .all(|x| x.all_lanes_finite())
             {
                 return Err(DkError::InvalidParameters);
             }
@@ -1166,38 +1206,32 @@ impl<T: Real> DodgsonKainthModel<T> {
         xi_n: T,
     ) -> Result<(T, T), DkError> {
         TapeScope::rollback_on_err(|| {
-            if !t_start.is_finite()
-                || !t_end.is_finite()
-                || !t_pay.is_finite()
-                || t_start < 0.0
-                || t_end < t_start
-                || t_pay + 1e-12 < t_end
-                || !i0_start.all_lanes_finite()
-                || i0_start.val() <= 0.0
-                || !i0_end.all_lanes_finite()
-                || i0_end.val() <= 0.0
-            {
+            if !xi_i.all_lanes_finite() || !xi_n.all_lanes_finite() {
                 return Err(DkError::InvalidDates);
             }
+            let (adjusted, v_ii, _) =
+                self.forward_ratio_moments(t_start, t_end, t_pay, i0_start, i0_end)?;
             let eff_pay = t_pay.max(t_end);
             let dh_i = self.h_i_diff(t_start, t_end);
-            let v_ii = dh_i * dh_i * self.zeta_i_unchecked(t_start)
-                + self.int_hi_diff_sq_alpha_i_sq(t_start, t_end, t_end);
             let v_nn = self.nominal.zeta(t_end);
             let c_in = self.rho_ni
                 * ((if t_start > 0.0 {
-                    dh_i * self.int_alpha_n_alpha_i(0.0, t_start)
+                    dh_i * self.int_alpha_n_alpha_i(0., t_start, 0.)
                 } else {
                     T::zero()
-                }) + self.int_hi_diff_alpha_n_alpha_i(t_start, t_end, t_end));
+                }) + self.int_hi_diff_alpha_n_alpha_i(t_start, t_end, t_end, 0.));
 
             let (g_i, z_n_end) = cholesky_2d_sample(v_ii, v_nn, c_in, xi_i, xi_n);
-            let v0_end = self.inf_v(0.0, t_end);
-            let v0_start = self.inf_v(0.0, t_start);
-            let ratio = (i0_end / i0_start) * (g_i - v0_end + v0_start).exp();
-
             let h_pay = self.nominal.h(eff_pay);
+            let ratio = adjusted * (g_i - v_ii * 0.5 + h_pay * c_in).exp();
             let rn_density = (-h_pay * z_n_end - h_pay * h_pay * v_nn * 0.5).exp();
+            if !ratio.all_lanes_finite()
+                || ratio.val() <= 0.
+                || !rn_density.all_lanes_finite()
+                || rn_density.val() <= 0.
+            {
+                return Err(DkError::InvalidParameters);
+            }
             Ok((ratio, rn_density))
         })
     }
@@ -1211,6 +1245,19 @@ impl<T: Real> DodgsonKainthModel<T> {
         let diff = (i64::from(ref_m.year()) - i64::from(base_m.year())) * 12
             + (i64::from(ref_m.month()) - i64::from(base_m.month()));
         i32::try_from(diff).map_err(|_| DkError::InvalidDates)
+    }
+
+    // Entitlement is checked by date. Today's payment, or a later one at
+    // the same model time, has no remaining variance.
+    fn model_time(&self, date: Date) -> Result<f64, DkError> {
+        let t = curve_time(&self.clock, self.reference_date, date);
+        (date >= self.reference_date && t.is_finite() && t >= 0.)
+            .then_some(t)
+            .ok_or(DkError::InvalidDates)
+    }
+
+    fn simulation_time(&self, date: Date, t_pay: f64) -> Result<f64, DkError> {
+        Ok(self.model_time(date.max(self.reference_date))?.min(t_pay))
     }
 
     pub(crate) fn observation_model_time(
@@ -1230,14 +1277,7 @@ impl<T: Real> DodgsonKainthModel<T> {
                 return Ok(0.0);
             }
             let sim_d = cpi_month_offset(m, curve_lag_months)?;
-            let raw = self
-                .clock
-                .year_fraction(self.reference_date, sim_d, None, None)
-                .max(0.0);
-            if !raw.is_finite() {
-                return Err(DkError::InvalidDates);
-            }
-            Ok(raw.min(t_pay))
+            self.simulation_time(sim_d, t_pay)
         };
         let t1 = month_time(obs.first_month())?;
         match obs.second_month() {
@@ -1250,7 +1290,7 @@ impl<T: Real> DodgsonKainthModel<T> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn observation_forward_under_pay_measure(
+    fn observation_forward_under_pay_measure(
         &self,
         obs: CpiObservation,
         index: &MonthlyCpiIndex,
@@ -1260,35 +1300,22 @@ impl<T: Real> DodgsonKainthModel<T> {
         seasonality: Option<&DatedMultiplicativeSeasonality>,
         curve_lag_months: i32,
         t_pay: f64,
-    ) -> Result<T, DkError> {
-        let eval_month = |m: Date| -> Result<T, DkError> {
-            if let Some(hist) = index.historical_level(m, as_of, history)? {
-                return Ok(T::from_f64(hist));
-            }
-            let i0 = project_cpi_month_with_seasonality(zero_curve, seasonality, m)
-                .map_err(|_| DkError::InvalidParameters)?;
-            let sim_d = cpi_month_offset(m, curve_lag_months)?;
-            let t_m = self
-                .clock
-                .year_fraction(self.reference_date, sim_d, None, None)
-                .max(0.0)
-                .min(t_pay);
-            self.cpi_forward_under_payment_measure(t_m, t_pay, i0)
-        };
-        let a = eval_month(obs.first_month())?;
-        match obs.second_month() {
-            None => Ok(a),
-            Some((m2, w)) => {
-                let b = eval_month(m2)?;
-                Ok((b - a).mul_add(T::from_f64(w), a))
-            }
-        }
+    ) -> Result<CpiProjection<T>, DkError> {
+        CpiProjection::observe(obs, index, as_of, history, |m| {
+            let p = zero_curve
+                .projection_with_seasonality(m, seasonality)
+                .map_err(projection_error)?;
+            let tm = self.simulation_time(cpi_month_offset(m, curve_lag_months)?, t_pay)?;
+            let lag = self.cpi_payment_lag_log_adjustment(0., tm, t_pay)?;
+            Ok(p.adjusted(p.level * lag.exp(), lag))
+        })
     }
 
     /// Sequential bootstrap of piecewise-constant $\alpha_{I,k}$ across increasing CPI
     /// cap/floor maturities, detecting calendar arbitrage and lifting `Dual`, `Dual2`,
     /// and `TapeVar` sensitivities wrt quotes, curves, and $(\kappa_I, \kappa_n, \sigma_n, \rho_{n,I})$
-    /// via exact multivariate IFT.
+    /// via exact multivariate IFT. If the lag adjustment for a linearly interpolated
+    /// CPI level reaches beyond its pillar, correct the coupled quotes jointly.
     #[allow(clippy::too_many_arguments)]
     pub fn calibrate_cpi_capfloors<D: YieldTermStructure<T> + ?Sized>(
         reference_date: Date,
@@ -1346,7 +1373,7 @@ impl<T: Real> DodgsonKainthModel<T> {
                         }
                     }
                 }
-                let t_pay = clock.year_fraction(reference_date, inst.option.payment(), None, None);
+                let t_pay = curve_time(&clock, reference_date, inst.option.payment());
                 if !t_pay.is_finite() || t_pay <= 0.0 {
                     return Err(DkError::InvalidDates);
                 }
@@ -1392,11 +1419,7 @@ impl<T: Real> DodgsonKainthModel<T> {
                 pillar_straddling.push(is_straddling);
             }
 
-            let step_dates: Vec<Date> = if m_count > 1 {
-                pillar_sim_dates[..m_count - 1].to_vec()
-            } else {
-                Vec::new()
-            };
+            let step_dates = pillar_sim_dates[..m_count - 1].to_vec();
 
             // Primal curves & instruments for fast f64 sequential root-finding.
             let primal_zero = MonthlyZeroCurve::new_with_seasonality(
@@ -1406,62 +1429,46 @@ impl<T: Real> DodgsonKainthModel<T> {
                 zero_curve.dated_seasonality().cloned(),
             )?;
             let primal_disc = PrimalYieldCurve::new(discount);
-            let primal_nominal = nominal.map_scalars(|x| x.val());
-            let primal_options: Vec<DatedCpiOption<f64>> = instruments
+            let mut primal = DodgsonKainthModel::new(DodgsonKainthParams {
+                reference_date,
+                clock: clock.clone(),
+                nominal: nominal.map_scalars(|x| x.val()),
+                step_dates: step_dates.clone(),
+                alphas_i: vec![0.; m_count],
+                kappa_i: kappa_i.val(),
+                rho_nominal_inflation: rho_nominal_inflation.val(),
+            })?;
+            let primal_quotes: Vec<_> = instruments
                 .iter()
-                .map(|inst| inst.option.map_values(|x| x.val()))
+                .map(|inst| inst.map_values(|x| x.val()))
                 .collect();
-
-            let eval_primal_residual = |alphas: &[f64], k: usize| -> Result<f64, DkError> {
-                let model = DodgsonKainthModel::new(DodgsonKainthParams {
-                    reference_date,
-                    clock: clock.clone(),
-                    nominal: primal_nominal.clone(),
-                    step_dates: step_dates.clone(),
-                    alphas_i: alphas.to_vec(),
-                    kappa_i: kappa_i.val(),
-                    rho_nominal_inflation: rho_nominal_inflation.val(),
-                })?;
-                match instruments[k].quote {
-                    DkCpiMarketQuote::Premium(target) => {
-                        let eng = AnalyticDkCpiCapFloorEngine::new(&model);
-                        let pv = eng
-                            .price_cpi_option(
-                                &primal_options[k],
-                                reference_date,
-                                history,
-                                &primal_zero,
-                                seasonality,
-                                &primal_disc,
-                                discount_clock,
-                                dates,
-                            )?
-                            .npv;
-                        Ok(pv - target.val())
-                    }
-                    DkCpiMarketQuote::TotalVariance(target_v) => {
-                        let t_pay = clock.year_fraction(
-                            reference_date,
-                            primal_options[k].payment(),
-                            None,
-                            None,
-                        );
-                        let t_obs = if pillar_straddling[k] {
-                            pillar_obs_times[k].min(t_pay)
-                        } else {
-                            model.observation_model_time(
-                                primal_options[k].observation(),
-                                primal_options[k].index(),
-                                reference_date,
-                                history,
-                                curve_lag_months,
-                                t_pay,
-                            )?
-                        };
-                        let v = model.cpi_variance(0.0, t_obs, t_pay)?;
-                        Ok(v - target_v.val())
-                    }
+            // The stochastic part of a straddling observation has the full second-month
+            // horizon. For two unpublished prints the clock interpolates the two times.
+            let mut variance_times = pillar_obs_times;
+            for (k, inst) in primal_quotes.iter().enumerate() {
+                if matches!(inst.quote, DkCpiMarketQuote::TotalVariance(_)) && !pillar_straddling[k]
+                {
+                    variance_times[k] = primal.observation_model_time(
+                        inst.option.observation(),
+                        inst.option.index(),
+                        reference_date,
+                        history,
+                        curve_lag_months,
+                        primal.model_time(inst.option.payment())?,
+                    )?;
                 }
+            }
+            let eval = |model: &DodgsonKainthModel, k: usize| {
+                primal_quotes[k].residual(
+                    model,
+                    variance_times[k],
+                    history,
+                    &primal_zero,
+                    seasonality,
+                    &primal_disc,
+                    discount_clock,
+                    dates,
+                )
             };
 
             let dual_zero = MonthlyZeroCurve::new_with_seasonality(
@@ -1475,215 +1482,182 @@ impl<T: Real> DodgsonKainthModel<T> {
                 zero_curve.dated_seasonality().cloned(),
             )?;
             let dual_disc = FrozenDiscount(&primal_disc);
-            let dual_nominal = nominal.map_scalars(|x| Dual::<1>::from_value(x.val()));
-            let dual_options: Vec<DatedCpiOption<Dual<1>>> = instruments
+            let freeze = |x: T| Dual::<1>::from_value(x.val());
+            let mut dual = DodgsonKainthModel::new(DodgsonKainthParams {
+                reference_date,
+                clock: clock.clone(),
+                nominal: nominal.map_scalars(freeze),
+                step_dates: step_dates.clone(),
+                alphas_i: vec![Dual::zero(); m_count],
+                kappa_i: freeze(kappa_i),
+                rho_nominal_inflation: freeze(rho_nominal_inflation),
+            })?;
+            let dual_quotes: Vec<_> = instruments
                 .iter()
-                .map(|inst| inst.option.map_values(|x| Dual::<1>::from_value(x.val())))
+                .map(|inst| inst.map_values(freeze))
                 .collect();
-
-            let eval_dual_residual = |alphas: &[Dual<1>], k: usize| -> Result<Dual<1>, DkError> {
-                let model = DodgsonKainthModel::new(DodgsonKainthParams {
-                    reference_date,
-                    clock: clock.clone(),
-                    nominal: dual_nominal.clone(),
-                    step_dates: step_dates.clone(),
-                    alphas_i: alphas.to_vec(),
-                    kappa_i: Dual::from_value(kappa_i.val()),
-                    rho_nominal_inflation: Dual::from_value(rho_nominal_inflation.val()),
-                })?;
-                match instruments[k].quote {
-                    DkCpiMarketQuote::Premium(target) => {
-                        let eng = AnalyticDkCpiCapFloorEngine::new(&model);
-                        let pv = eng
-                            .price_cpi_option(
-                                &dual_options[k],
-                                reference_date,
-                                history,
-                                &dual_zero,
-                                seasonality,
-                                &dual_disc,
-                                discount_clock,
-                                dates,
-                            )?
-                            .npv;
-                        Ok(pv - Dual::from_value(target.val()))
-                    }
-                    DkCpiMarketQuote::TotalVariance(target_v) => {
-                        let t_pay = clock.year_fraction(
-                            reference_date,
-                            dual_options[k].payment(),
-                            None,
-                            None,
-                        );
-                        let t_obs = if pillar_straddling[k] {
-                            pillar_obs_times[k].min(t_pay)
-                        } else {
-                            model.observation_model_time(
-                                dual_options[k].observation(),
-                                dual_options[k].index(),
-                                reference_date,
-                                history,
-                                curve_lag_months,
-                                t_pay,
-                            )?
-                        };
-                        let v = model.cpi_variance(0.0, t_obs, t_pay)?;
-                        Ok(v - Dual::from_value(target_v.val()))
-                    }
-                }
+            let eval_dual = |model: &DodgsonKainthModel<Dual<1>>, k: usize| {
+                dual_quotes[k].residual(
+                    model,
+                    variance_times[k],
+                    history,
+                    &dual_zero,
+                    seasonality,
+                    &dual_disc,
+                    discount_clock,
+                    dates,
+                )
             };
 
-            let mut primal_alphas = vec![0.0_f64; m_count];
-
-            for k in 0..m_count {
-                let mat_label = pillar_sim_dates[k];
-                let scale = match instruments[k].quote {
-                    DkCpiMarketQuote::Premium(q) => {
-                        q.val().abs().max(primal_options[k].notional()).max(1e-6)
-                    }
-                    DkCpiMarketQuote::TotalVariance(v) => v.val().abs().max(1e-6),
-                };
-                let arb_tol = 256.0 * f64::EPSILON * scale;
-
-                primal_alphas[k] = 0.0;
-                let r0 = eval_primal_residual(&primal_alphas, k)?;
-
+            let failed = |k| DkError::CalibrationFailed {
+                pillar_index: k,
+                maturity: pillar_sim_dates[k],
+            };
+            for (k, inst) in primal_quotes.iter().enumerate() {
+                let arb_tol = 256. * f64::EPSILON * inst.quote_scale();
+                let r0 = eval(&primal, k)?;
+                if r0.abs() <= arb_tol {
+                    return Err(failed(k));
+                }
                 let mut lo = 0.0_f64;
-                if r0 > arb_tol {
-                    // Check whether payment-lag drift causes a small dip before variance dominates;
-                    // if residual stays strictly positive, prior step variance violates calendar monotonicity.
-                    let mut found_neg = None;
-                    for probe in [1e-5, 1e-4, 1e-3, 5e-3] {
-                        primal_alphas[k] = probe;
-                        let rp = eval_primal_residual(&primal_alphas, k)?;
-                        if rp <= 0.0 {
-                            found_neg = Some(probe);
+                if r0 > 0. {
+                    // Payment-lag drift can initially drive a premium down.
+                    if matches!(inst.quote, DkCpiMarketQuote::Premium(_)) {
+                        for probe in [1e-5, 1e-4, 1e-3, 5e-3] {
+                            primal.alphas_i[k] = probe;
+                            if eval(&primal, k)? <= 0. {
+                                lo = probe;
+                                break;
+                            }
+                        }
+                    }
+                    if lo == 0. {
+                        return Err(DkError::CalendarArbitrage {
+                            pillar_index: k,
+                            maturity: pillar_sim_dates[k],
+                        });
+                    }
+                }
+
+                let root = if let DkCpiMarketQuote::TotalVariance(_) = inst.quote {
+                    // A step contributes alpha_k² times its unit variance loading.
+                    let t = variance_times[k];
+                    let start = if k == 0 { 0. } else { primal.step_times[k - 1] };
+                    let end = primal.step_times.get(k).copied().unwrap_or(t).min(t);
+                    primal.alphas_i[k] = 1.;
+                    let weight = primal.int_hi_diff_sq_alpha_i_sq(start, end, t);
+                    (-r0).sqrt() / weight.sqrt()
+                } else {
+                    let mut hi = 0.02;
+                    loop {
+                        primal.alphas_i[k] = hi;
+                        if eval(&primal, k)? >= 0. {
+                            break;
+                        }
+                        if hi == 64. {
+                            return Err(failed(k));
+                        }
+                        lo = hi;
+                        hi = (hi * 2.).min(64.);
+                    }
+                    try_brent_solve(
+                        |a| {
+                            primal.alphas_i[k] = a;
+                            eval(&primal, k)
+                        },
+                        lo,
+                        hi,
+                        0.,
+                        200,
+                        |_| failed(k),
+                    )?
+                };
+                if !root.is_finite() || root <= 0. || root > 64. {
+                    return Err(failed(k));
+                }
+                primal.alphas_i[k] = root;
+            }
+
+            // A delayed payment after the second simulated month can expose an
+            // earlier premium to a later step. Include every step up to payment.
+            // Normalize each row to remove the units of the premium or variance.
+            let singular = || DkError::SingularJacobian;
+            let mut row_scale = vec![0.; m_count];
+            let mut residual = nalgebra::DVector::zeros(m_count);
+            let mut remaining = 12;
+            let inv_j = loop {
+                let mut j = nalgebra::DMatrix::zeros(m_count, m_count);
+                for (seed, &alpha) in dual.alphas_i.iter_mut().zip(&primal.alphas_i) {
+                    *seed = Dual::from_value(alpha);
+                }
+                for col in 0..m_count {
+                    dual.alphas_i[col].d[0] = 1.;
+                    for (row, inst) in primal_quotes.iter().enumerate() {
+                        if col != 0 && step_dates[col - 1] >= inst.option.payment() {
+                            continue;
+                        }
+                        let jet = eval_dual(&dual, row)?;
+                        if !jet.all_lanes_finite() {
+                            return Err(singular());
+                        }
+                        j[(row, col)] = jet.d[0];
+                        if col == 0 {
+                            residual[row] = jet.val;
+                        }
+                    }
+                    dual.alphas_i[col].d[0] = 0.;
+                }
+                let mut error = 0.0_f64;
+                for (row, inst) in primal_quotes.iter().enumerate() {
+                    let scale = j.row(row).amax();
+                    if scale == 0. {
+                        return Err(singular());
+                    }
+                    row_scale[row] = scale;
+                    error = error.max(residual[row].abs() / inst.quote_scale());
+                    residual[row] /= scale;
+                    for col in 0..m_count {
+                        j[(row, col)] /= scale;
+                    }
+                }
+                let lu = crate::quote_lu(j).ok_or_else(singular)?;
+                if error <= 1e-12 {
+                    break lu.try_inverse().ok_or_else(singular)?;
+                }
+                if remaining == 0 {
+                    return Err(singular());
+                }
+                remaining -= 1;
+                let step = lu.solve(&residual).ok_or_else(singular)?;
+                let saved = primal.alphas_i.clone();
+                let mut gain = 1.;
+                let mut improved = false;
+                for _ in 0..16 {
+                    for k in 0..m_count {
+                        primal.alphas_i[k] = saved[k] - step[k] * gain;
+                    }
+                    if primal.alphas_i.iter().all(|&a| a > 0. && a <= 64.) {
+                        let mut next_error = 0.0_f64;
+                        for (row, inst) in primal_quotes.iter().enumerate() {
+                            next_error =
+                                next_error.max(eval(&primal, row)?.abs() / inst.quote_scale());
+                        }
+                        if next_error < error {
+                            improved = true;
                             break;
                         }
                     }
-                    if let Some(p) = found_neg {
-                        lo = p;
-                    } else {
-                        return Err(DkError::CalendarArbitrage {
-                            pillar_index: k,
-                            maturity: mat_label,
-                        });
-                    }
-                } else if r0.abs() <= arb_tol {
-                    return Err(DkError::CalibrationFailed {
-                        pillar_index: k,
-                        maturity: mat_label,
-                    });
+                    gain *= 0.5;
                 }
-
-                let mut hi = lo.max(0.02);
-                loop {
-                    primal_alphas[k] = hi;
-                    let rh = eval_primal_residual(&primal_alphas, k)?;
-                    if rh >= 0.0 {
-                        break;
-                    }
-                    lo = hi;
-                    hi *= 2.0;
-                    if hi > 64.0 || !hi.is_finite() {
-                        return Err(DkError::CalibrationFailed {
-                            pillar_index: k,
-                            maturity: mat_label,
-                        });
-                    }
+                if !improved {
+                    return Err(singular());
                 }
-
-                let mut root = brent_solve(
-                    |a| {
-                        let mut trial = primal_alphas.clone();
-                        trial[k] = a;
-                        eval_primal_residual(&trial, k).unwrap_or(f64::NAN)
-                    },
-                    lo,
-                    hi,
-                    1e-15,
-                    200,
-                )
-                .map_err(|_| DkError::CalibrationFailed {
-                    pillar_index: k,
-                    maturity: mat_label,
-                })?;
-
-                let mut dual_trial: Vec<Dual<1>> = primal_alphas
-                    .iter()
-                    .copied()
-                    .map(Dual::from_value)
-                    .collect();
-                for _ in 0..4 {
-                    dual_trial[k] = Dual::variable(root, 0);
-                    let jet = eval_dual_residual(&dual_trial, k)?;
-                    if !jet.all_lanes_finite() || jet.val == 0.0 || jet.d[0].abs() <= 1e-24 {
-                        break;
-                    }
-                    let cand = root - jet.val / jet.d[0];
-                    if !cand.is_finite() || cand <= lo || cand >= hi || cand == root {
-                        break;
-                    }
-                    primal_alphas[k] = cand;
-                    let cand_err = eval_primal_residual(&primal_alphas, k)?;
-                    if cand_err.is_finite() && cand_err.abs() < jet.val.abs() {
-                        root = cand;
-                    } else {
-                        break;
-                    }
-                }
-
-                if root <= 0.0 || !root.is_finite() {
-                    return Err(DkError::CalibrationFailed {
-                        pillar_index: k,
-                        maturity: mat_label,
-                    });
-                }
-                primal_alphas[k] = root;
-            }
-
-            // Assemble exact lower-triangular primal Jacobian J_theta (m_count x m_count)
-            // and invert via forward substitution for multivariate IFT lifting.
-            let mut j_theta = nalgebra::DMatrix::<f64>::zeros(m_count, m_count);
-            let base_dual_alphas: Vec<Dual<1>> = primal_alphas
-                .iter()
-                .copied()
-                .map(Dual::from_value)
-                .collect();
-            for col in 0..m_count {
-                let mut seeded = base_dual_alphas.clone();
-                seeded[col] = Dual::variable(primal_alphas[col], 0);
-                for row in col..m_count {
-                    let jet = eval_dual_residual(&seeded, row)?;
-                    if !jet.all_lanes_finite() {
-                        return Err(DkError::SingularJacobian);
-                    }
-                    j_theta[(row, col)] = jet.d[0];
-                }
-            }
-
-            let mut inv_j = nalgebra::DMatrix::<f64>::zeros(m_count, m_count);
-            for col in 0..m_count {
-                for row in col..m_count {
-                    let diag = j_theta[(row, row)];
-                    if !diag.is_finite() || diag.abs() <= 1e-18 {
-                        return Err(DkError::SingularJacobian);
-                    }
-                    let mut rhs = if row == col { 1.0 } else { 0.0 };
-                    for p in col..row {
-                        rhs -= j_theta[(row, p)] * inv_j[(p, col)];
-                    }
-                    inv_j[(row, col)] = rhs / diag;
-                }
-            }
-            if inv_j.iter().any(|x| !x.is_finite()) {
-                return Err(DkError::SingularJacobian);
-            }
+            };
 
             lift_multivariate_ift_knots(
-                &primal_alphas,
+                &primal.alphas_i,
                 &inv_j,
-                || DkError::SingularJacobian,
+                singular,
                 |alphas_t| {
                     DodgsonKainthModel::new(DodgsonKainthParams {
                         reference_date,
@@ -1696,55 +1670,20 @@ impl<T: Real> DodgsonKainthModel<T> {
                     })
                 },
                 |model_t, k| {
-                    let scale = match instruments[k].quote {
-                        DkCpiMarketQuote::Premium(q) => q
-                            .val()
-                            .abs()
-                            .max(instruments[k].option.notional().val())
-                            .max(1e-6),
-                        DkCpiMarketQuote::TotalVariance(v) => v.val().abs().max(1e-6),
-                    };
-                    let tol = 1e-11 * (1.0 + scale);
-                    let res = match instruments[k].quote {
-                        DkCpiMarketQuote::Premium(target_pv) => {
-                            let eng = AnalyticDkCpiCapFloorEngine::new(model_t);
-                            let pv = eng
-                                .price_cpi_option(
-                                    &instruments[k].option,
-                                    reference_date,
-                                    history,
-                                    zero_curve,
-                                    seasonality,
-                                    discount,
-                                    discount_clock,
-                                    dates,
-                                )?
-                                .npv;
-                            pv - target_pv
-                        }
-                        DkCpiMarketQuote::TotalVariance(target_v) => {
-                            let t_pay = clock.year_fraction(
-                                reference_date,
-                                instruments[k].option.payment(),
-                                None,
-                                None,
-                            );
-                            let t_obs = if pillar_straddling[k] {
-                                pillar_obs_times[k].min(t_pay)
-                            } else {
-                                model_t.observation_model_time(
-                                    instruments[k].option.observation(),
-                                    instruments[k].option.index(),
-                                    reference_date,
-                                    history,
-                                    curve_lag_months,
-                                    t_pay,
-                                )?
-                            };
-                            model_t.cpi_variance(0.0, t_obs, t_pay)? - target_v
-                        }
-                    };
-                    Ok((res, tol))
+                    let res = instruments[k].residual(
+                        model_t,
+                        variance_times[k],
+                        history,
+                        zero_curve,
+                        seasonality,
+                        discount,
+                        discount_clock,
+                        dates,
+                    )?;
+                    Ok((
+                        res / row_scale[k],
+                        1e-11 * instruments[k].quote_scale() / row_scale[k],
+                    ))
                 },
             )
         })
@@ -1801,46 +1740,39 @@ impl<'a, T: Real> AnalyticDkCpiCapFloorEngine<'a, T> {
         seasonality: Option<&DatedMultiplicativeSeasonality>,
         curve_lag: i32,
         t_pay: f64,
-        base: T,
+        base: CpiProjection<T>,
         gross_strike: T,
+        net_strike: T,
         is_cap: bool,
     ) -> Result<(T, T, T, T), DkError> {
-        if let Some((m2, w)) = end_obs.second_month()
-            && w > 0.0
-            && w < 1.0
+        if let Some((m2, days)) = end_obs.weighted_month()
             && let Some(hist_m1) = index.historical_level(end_obs.first_month(), as_of, history)?
             && index.historical_level(m2, as_of, history)?.is_none()
         {
             // Straddling Linear observation: (1 - w) * I_hist(m1) is deterministic
             // while w * I(m2) is lognormal with full variance cpi_variance(0, t2, t_pay).
-            let i0_m2 = project_cpi_month_with_seasonality(zero_curve, seasonality, m2)
-                .map_err(|_| DkError::InvalidParameters)?;
-            let sim_d2 = cpi_month_offset(m2, curve_lag)?;
+            let raw = zero_curve
+                .projection_with_seasonality(m2, seasonality)
+                .map_err(projection_error)?;
             let t2 = self
                 .model
-                .clock()
-                .year_fraction(self.model.reference_date(), sim_d2, None, None)
-                .max(0.0)
-                .min(t_pay);
-            if !t2.is_finite() {
-                return Err(DkError::InvalidDates);
-            }
-            let fwd_m2 = self
-                .model
-                .cpi_forward_under_payment_measure(t2, t_pay, i0_m2)?;
-            let fwd_end = T::from_f64((1.0 - w) * hist_m1) + fwd_m2 * w;
-            let fixed_part = T::from_f64((1.0 - w) * hist_m1) / base;
-            let stochastic_fwd = (fwd_m2 * w) / base;
-            let f_ratio = fixed_part + stochastic_fwd;
-            let diff = f_ratio - gross_strike;
-            let k_eff = gross_strike - fixed_part;
+                .simulation_time(cpi_month_offset(m2, curve_lag)?, t_pay)?;
+            let lag = self.model.cpi_payment_lag_log_adjustment(0., t2, t_pay)?;
+            let forecast = raw.adjusted(raw.level * lag.exp(), lag);
+            let known = CpiProjection::exact(T::from_f64(hist_m1));
+            let end = known.interpolate(forecast, days);
+            let w = f64::from(days.0) / f64::from(days.1);
+            let growth = base.growth_to(end);
+            let stochastic_fwd = forecast.level * w / base.level;
+            let diff = growth.strike_gap(gross_strike, net_strike);
+            let k_eff = gross_strike - known.level * (1. - w) / base.level;
             let (std_dev, var) = self.model.safe_std_dev_single_time(0.0, t2);
             let opt = if k_eff.val() <= 0.0 {
                 if is_cap { diff } else { T::zero() }
             } else {
                 black76_with_difference(stochastic_fwd, k_eff, diff, std_dev, T::one(), is_cap)
             };
-            return Ok((f_ratio, var, opt, fwd_end));
+            return Ok((growth.gross, var, opt, end.level));
         }
         let fwd_end = self.model.observation_forward_under_pay_measure(
             end_obs,
@@ -1856,10 +1788,11 @@ impl<'a, T: Real> AnalyticDkCpiCapFloorEngine<'a, T> {
             .model
             .observation_model_time(end_obs, index, as_of, history, curve_lag, t_pay)?;
         let (std_dev, var) = self.model.safe_std_dev_single_time(0.0, t_obs);
-        let f_ratio = fwd_end / base;
-        let diff = f_ratio - gross_strike;
-        let opt = black76_with_difference(f_ratio, gross_strike, diff, std_dev, T::one(), is_cap);
-        Ok((f_ratio, var, opt, fwd_end))
+        let growth = base.growth_to(fwd_end);
+        let diff = growth.strike_gap(gross_strike, net_strike);
+        let opt =
+            black76_with_difference(growth.gross, gross_strike, diff, std_dev, T::one(), is_cap);
+        Ok((growth.gross, var, opt, fwd_end.level))
     }
 
     /// Closed-form Black76 pricing of a spot-base [`DatedCpiOption`] under $\mathbb{Q}^{T_{\text{pay}}}$.
@@ -1889,32 +1822,29 @@ impl<'a, T: Real> AnalyticDkCpiCapFloorEngine<'a, T> {
                 });
             }
 
-            let base = option.known_base(as_of, history)?;
+            let start = option.base_projection(as_of, history)?;
+            let base = start.level;
             let log_k = option.annual_strike().ln_1p() * option.years();
             let gross_strike = log_k.exp();
             if !gross_strike.all_lanes_finite() || gross_strike.val() <= 0.0 {
                 return Err(DkError::InvalidParameters);
             }
 
-            let t_pay = self
-                .model
-                .clock()
-                .year_fraction(as_of, option.payment(), None, None);
-            if !t_pay.is_finite() || t_pay <= 0.0 {
-                return Err(DkError::InvalidDates);
-            }
+            let t_pay = self.model.model_time(option.payment())?;
 
             let curve_lag = self.model.curve_lag_months(zero_curve)?;
             let end_obs = option.observation();
             let is_fixed = observation_is_fixed(end_obs, option.index(), as_of, history)?;
 
             let (forward_cpi, option_rate) = if is_fixed {
-                let fwd: T = end_obs.level(option.index(), as_of, history, |_| {
+                let end = CpiProjection::observe(end_obs, option.index(), as_of, history, |_| {
                     Err(DkError::InvalidDates)
                 })?;
-                let diff = fwd / base - gross_strike;
+                let diff = start
+                    .growth_to(end)
+                    .strike_gap(gross_strike, log_k.exp_m1());
                 let opt = (if option.is_cap() { diff } else { -diff }).max_val(T::zero());
-                (fwd, opt)
+                (end.level, opt)
             } else {
                 let (_, _, opt, fwd) = self.price_spot_base_observation_option(
                     end_obs,
@@ -1925,8 +1855,9 @@ impl<'a, T: Real> AnalyticDkCpiCapFloorEngine<'a, T> {
                     seasonality,
                     curve_lag,
                     t_pay,
-                    base,
+                    start,
                     gross_strike,
+                    log_k.exp_m1(),
                     option.is_cap(),
                 )?;
                 (fwd, opt)
@@ -1977,8 +1908,17 @@ impl<'a, T: Real> AnalyticDkCpiCapFloorEngine<'a, T> {
             {
                 return Err(DkError::InvalidDates);
             }
-            let regime = option.regime(as_of, history)?;
-            if !dates.entitled(option.payment()) {
+            let entitled = dates.entitled(option.payment());
+            let regime = crate::cpi_ratio_regime(
+                option.start_observation(),
+                option.end_observation(),
+                option.index(),
+                as_of,
+                history,
+                entitled,
+            )
+            .map_err(ForwardCpiCapFloorError::from)?;
+            if !entitled {
                 return Ok(DatedForwardCpiCapFloorValue {
                     regime,
                     projection: None,
@@ -1986,44 +1926,31 @@ impl<'a, T: Real> AnalyticDkCpiCapFloorEngine<'a, T> {
                 });
             }
 
-            let gross_strike = match option.strike() {
-                CpiRatioStrike::AnnualRate(r) => (r.ln_1p() * option.years()).exp(),
-                CpiRatioStrike::DirectRatio(g) => g,
-            };
-            if !gross_strike.all_lanes_finite() || gross_strike.val() <= 0.0 {
-                return Err(DkError::InvalidParameters);
-            }
-
-            let t_pay = self
-                .model
-                .clock()
-                .year_fraction(as_of, option.payment(), None, None);
-            if !t_pay.is_finite() || t_pay <= 0.0 {
-                return Err(DkError::InvalidDates);
-            }
-
+            let (_, gross_strike, net_strike) = option.strike_coordinates()?;
+            let t_pay = self.model.model_time(option.payment())?;
             let curve_lag = self.model.curve_lag_months(zero_curve)?;
-            let forecast = |m: Date| -> Result<T, DkError> {
-                project_cpi_month_with_seasonality(zero_curve, seasonality, m)
-                    .map_err(|_| DkError::InvalidParameters)
+            let observe = |obs| {
+                CpiProjection::observe(obs, option.index(), as_of, history, |m| {
+                    zero_curve
+                        .projection_with_seasonality(m, seasonality)
+                        .map_err(projection_error)
+                })
             };
-
-            let start_cpi = match (option.base(), option.start_observation()) {
-                (CpiForwardBase::ExplicitBase(b), _) => b,
-                (CpiForwardBase::ObservedStart, Some(obs)) => {
-                    obs.level(option.index(), as_of, history, &forecast)?
-                }
+            let start = match (option.base(), option.start_observation()) {
+                (CpiForwardBase::ExplicitBase(b), _) => CpiProjection::exact(b),
+                (CpiForwardBase::ObservedStart, Some(obs)) => observe(obs)?,
                 _ => unreachable!(),
             };
+            let start_cpi = start.level;
             let end_obs = option.end_observation();
-            let end_cpi_raw = end_obs.level(option.index(), as_of, history, &forecast)?;
 
             let (forward_ratio, total_variance, option_rate, end_cpi_reported) = match regime {
                 ForwardCpiLifecycleRegime::Historical => {
-                    let r = end_cpi_raw / start_cpi;
-                    let diff = r - gross_strike;
+                    let end = observe(end_obs)?;
+                    let growth = start.growth_to(end);
+                    let diff = growth.strike_gap(gross_strike, net_strike);
                     let opt = (if option.is_cap() { diff } else { -diff }).max_val(T::zero());
-                    (r, T::zero(), opt, end_cpi_raw)
+                    (growth.gross, T::zero(), opt, end.level)
                 }
                 ForwardCpiLifecycleRegime::SpotBase => self.price_spot_base_observation_option(
                     end_obs,
@@ -2034,8 +1961,9 @@ impl<'a, T: Real> AnalyticDkCpiCapFloorEngine<'a, T> {
                     seasonality,
                     curve_lag,
                     t_pay,
-                    start_cpi,
+                    start,
                     gross_strike,
+                    net_strike,
                     option.is_cap(),
                 )?,
                 ForwardCpiLifecycleRegime::ForwardStarting => {
@@ -2056,14 +1984,19 @@ impl<'a, T: Real> AnalyticDkCpiCapFloorEngine<'a, T> {
                         curve_lag,
                         t_pay,
                     )?;
-                    let (adj_ratio, var, _) = self.model.forward_ratio_moments(
+                    let end = observe(end_obs)?;
+                    let end_cpi_raw = end.level;
+                    let (adj_ratio, var, log) = self.model.forward_ratio_moments(
                         t_start,
                         t_end,
                         t_pay,
                         start_cpi,
                         end_cpi_raw,
                     )?;
-                    let diff = adj_ratio - gross_strike;
+                    let diff = start
+                        .growth_to(end)
+                        .adjusted(adj_ratio, log)
+                        .strike_gap(gross_strike, net_strike);
                     let std_dev = self.model.safe_std_dev_forward_ratio(t_start, t_end, var);
                     let opt = black76_with_difference(
                         adj_ratio,
@@ -2147,33 +2080,30 @@ impl<'a, T: Real> AnalyticDkYoyCapFloorEngine<'a, T> {
         let m_curr = cpi_month_start(month)?;
         let m_prev = cpi_month_offset(m_curr, -12)?;
 
-        let resolve_level_and_time = |m: Date| -> Result<(T, f64), DkError> {
+        let resolve_level_and_time = |m: Date| -> Result<(CpiProjection<T>, f64), DkError> {
             if let Some(h) = cpi_history
                 && let Some(val) = index.historical_level(m, as_of, h)?
             {
-                return Ok((T::from_f64(val), 0.0));
+                return Ok((CpiProjection::exact(T::from_f64(val)), 0.0));
             }
-            let i0 = project_cpi_month_with_seasonality(zero_curve, seasonality, m)
-                .map_err(|_| DkError::InvalidParameters)?;
+            let i0 = zero_curve
+                .projection_with_seasonality(m, seasonality)
+                .map_err(projection_error)?;
             let sim_d = cpi_month_offset(m, curve_lag)?;
-            let t_m = self
-                .model
-                .clock()
-                .year_fraction(as_of, sim_d, None, None)
-                .max(0.0)
-                .min(t_pay);
+            let t_m = self.model.simulation_time(sim_d, t_pay)?;
             Ok((i0, t_m))
         };
 
         let (i0_prev, t1) = resolve_level_and_time(m_prev)?;
         let (i0_curr, t2) = resolve_level_and_time(m_curr)?;
+        let growth = i0_prev.growth_to(i0_curr);
         if t2 == 0.0 {
-            return Ok(((i0_curr - i0_prev) / i0_prev, T::zero(), 0.0));
+            return Ok((growth.net, T::zero(), 0.0));
         }
-        let (adj_ratio, var, _) = self
-            .model
-            .forward_ratio_moments(t1, t2, t_pay, i0_prev, i0_curr)?;
-        Ok((adj_ratio - T::one(), var, t2))
+        let (adj_ratio, var, log) =
+            self.model
+                .forward_ratio_moments(t1, t2, t_pay, i0_prev.level, i0_curr.level)?;
+        Ok((growth.adjusted(adj_ratio, log).net, var, t2))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2187,13 +2117,7 @@ impl<'a, T: Real> AnalyticDkYoyCapFloorEngine<'a, T> {
         seasonality: Option<&DatedMultiplicativeSeasonality>,
         curve_lag: i32,
     ) -> Result<(T, T, f64, bool), DkError> {
-        let t_pay = self
-            .model
-            .clock()
-            .year_fraction(as_of, payment_date, None, None);
-        if !t_pay.is_finite() || t_pay <= 0.0 {
-            return Err(DkError::InvalidDates);
-        }
+        let t_pay = self.model.model_time(payment_date)?;
         let cpi_hist = match history {
             YoyHistory::Ratio(h) => Some(h),
             YoyHistory::Quoted(_) => None,
@@ -2222,16 +2146,19 @@ impl<'a, T: Real> AnalyticDkYoyCapFloorEngine<'a, T> {
                 used_forecast.set(true);
                 let obs_m = CpiObservation::resolve(m, 0, CpiInterpolation::Flat)?;
                 match cpi_hist {
-                    Some(h) => self.model.observation_forward_under_pay_measure(
-                        obs_m,
-                        idx,
-                        as_of,
-                        h,
-                        zero_curve,
-                        seasonality,
-                        curve_lag,
-                        t_pay,
-                    ),
+                    Some(h) => self
+                        .model
+                        .observation_forward_under_pay_measure(
+                            obs_m,
+                            idx,
+                            as_of,
+                            h,
+                            zero_curve,
+                            seasonality,
+                            curve_lag,
+                            t_pay,
+                        )
+                        .map(|p| p.level),
                     None => project_cpi_month_with_seasonality(zero_curve, seasonality, m)
                         .map_err(|_| DkError::InvalidParameters),
                 }
@@ -2346,8 +2273,7 @@ impl<'a, T: Real> AnalyticDkYoyCapFloorEngine<'a, T> {
             let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
 
             let mut npv = T::zero();
-            let mut ya = T::zero();
-            let mut projected = T::zero();
+            let mut rates = crate::dated_yoy_capfloor::YoyRateSum::new();
             let mut out = Vec::with_capacity(capfloor.optionlets().len());
 
             for row in capfloor.optionlets() {
@@ -2371,8 +2297,7 @@ impl<'a, T: Real> AnalyticDkYoyCapFloorEngine<'a, T> {
                     seasonality,
                     curve_lag,
                 )?;
-                ya += scale;
-                projected = fwd.mul_add(scale, projected);
+                rates.add(scale, fwd);
 
                 let unit = match row.strikes {
                     DatedYoyStrike::Cap(k) => Self::price_unit_yoy_optionlet(
@@ -2428,7 +2353,7 @@ impl<'a, T: Real> AnalyticDkYoyCapFloorEngine<'a, T> {
                 });
             }
 
-            let atm = (ya.val() > 0.0).then(|| projected / ya);
+            let (ya, atm) = (rates.annuity, rates.par);
             if !ya.all_lanes_finite() || atm.is_some_and(|v| !v.all_lanes_finite()) {
                 return Err(DkError::InvalidParameters);
             }
@@ -2479,13 +2404,7 @@ impl<'a, T: Real> AnalyticDkYoyCapFloorEngine<'a, T> {
                 if !dates.entitled(cpn.payment_date) {
                     continue;
                 }
-                let t_pay = self
-                    .model
-                    .clock()
-                    .year_fraction(as_of, cpn.payment_date, None, None);
-                if !t_pay.is_finite() || t_pay <= 0.0 {
-                    return Err(DkError::InvalidDates);
-                }
+                let t_pay = self.model.model_time(cpn.payment_date)?;
                 let _ = cpn.observation.rate_with_cpi_forecast(
                     as_of,
                     history,
@@ -2507,16 +2426,18 @@ impl<'a, T: Real> AnalyticDkYoyCapFloorEngine<'a, T> {
                         let lvl = match cpi_hist {
                             Some(h) => {
                                 let obs_m = CpiObservation::resolve(m, 0, CpiInterpolation::Flat)?;
-                                self.model.observation_forward_under_pay_measure(
-                                    obs_m,
-                                    idx,
-                                    as_of,
-                                    h,
-                                    zero_curve,
-                                    seasonality,
-                                    curve_lag,
-                                    t_pay,
-                                )?
+                                self.model
+                                    .observation_forward_under_pay_measure(
+                                        obs_m,
+                                        idx,
+                                        as_of,
+                                        h,
+                                        zero_curve,
+                                        seasonality,
+                                        curve_lag,
+                                        t_pay,
+                                    )?
+                                    .level
                             }
                             None => project_cpi_month_with_seasonality(zero_curve, seasonality, m)
                                 .map_err(|_| DkError::InvalidParameters)?,

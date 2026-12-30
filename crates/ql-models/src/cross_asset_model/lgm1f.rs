@@ -1,7 +1,7 @@
 //! Hagan 1-factor Linear Gaussian Markov (`LGM1F`) interest-rate parameterization
 //! and closed-form bond option / Jamshidian swaption pricing.
 
-use super::CrossAssetError;
+use super::{CrossAssetError, IntegrationNode};
 use crate::HwBondCashflow;
 use crate::hull_white::{
     forward_bond_option::price_gaussian_coupon_bond_option_core, zcb_option_from_factors,
@@ -52,7 +52,7 @@ pub(crate) fn merge_sorted_knots(a: &[f64], b: &[f64]) -> Vec<f64> {
     while ia < a.len() || ib < b.len() {
         let next = match (a.get(ia), b.get(ib)) {
             (Some(&ta), Some(&tb)) => {
-                if (ta - tb).abs() <= 1e-13 * (1.0 + ta.abs().max(tb.abs())) {
+                if ta == tb {
                     ia += 1;
                     ib += 1;
                     ta
@@ -74,12 +74,7 @@ pub(crate) fn merge_sorted_knots(a: &[f64], b: &[f64]) -> Vec<f64> {
             }
             (None, None) => unreachable!(),
         };
-        if merged
-            .last()
-            .is_none_or(|&prev: &f64| next - prev > 1e-13 * (1.0 + prev.abs().max(next.abs())))
-        {
-            merged.push(next);
-        }
+        merged.push(next);
     }
     merged
 }
@@ -100,6 +95,43 @@ pub(crate) struct LgmSegment<T: Real = f64> {
     pub(crate) alpha_start: T,
     pub(crate) alpha_rate: T,
     pub(crate) zeta_start: T,
+}
+
+impl<T: Real> LgmSegment<T> {
+    fn interval_moment(&self, start: f64, end: f64, standard_deviation: bool) -> T {
+        let (alpha, k, dt) = (self.alpha_start, self.alpha_rate, end - start);
+        if dt <= 0. || (alpha.val() == 0. && !alpha.has_nonzero_derivative_lanes()) {
+            return T::zero();
+        }
+        let offset = start - self.start;
+        if !standard_deviation
+            && (1e-100..=1e100).contains(&alpha.val().abs())
+            && (end - self.start) * k.val().abs() < 100.
+        {
+            let at_start = if offset == 0. || (k.val() == 0. && !k.has_nonzero_derivative_lanes()) {
+                alpha
+            } else {
+                alpha * (k * offset).exp()
+            };
+            return at_start * at_start * decay_ratio(-k * dt * 2.) * dt;
+        }
+
+        // Scale at the larger endpoint, keeping exp(k t) in its own
+        // exponent until it multiplies the volatility and the clock.
+        let (growth, decay) = if k.val() > 0. {
+            (k * (end - self.start), k)
+        } else {
+            (k * offset, -k)
+        };
+        let ratio = decay_ratio(decay * dt * 2.);
+        let weight = ql_ad::ScaledJetCoeff::from_log_product(1., growth.val());
+        let local = (growth - growth.val()).exp();
+        if standard_deviation {
+            T::sum_products(&[(weight * dt.sqrt(), [alpha, local, ratio.sqrt()])])
+        } else {
+            T::sum_products(&[(weight * weight * dt, [alpha, alpha, local, local, ratio])])
+        }
+    }
 }
 
 /// Piecewise 1-factor Linear Gaussian Markov (`LGM1F`) interest-rate parameterization.
@@ -139,73 +171,7 @@ impl<T: Real> IrLgm1fParametrization<T> {
         sigma_times: &[f64],
         hw_sigmas: Vec<T>,
     ) -> Result<Self, CrossAssetError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            validate_knot_times(reversion_times)?;
-            validate_knot_times(sigma_times)?;
-            let reversions =
-                normalize_piecewise_values(reversion_times, reversions, "LGM1F reversions")?;
-            let hw_sigmas =
-                normalize_piecewise_values(sigma_times, hw_sigmas, "LGM1F Hull-White sigmas")?;
-            if hw_sigmas.iter().any(|s| s.val() < 0.0) {
-                return Err(CrossAssetError::NegativeVolatility(
-                    "Hull-White sigma must be non-negative",
-                ));
-            }
-            let times = merge_sorted_knots(reversion_times, sigma_times);
-            let n_seg = times.len() + 1;
-            let mut segments = Vec::with_capacity(n_seg);
-            let mut h_curr = T::zero();
-            let mut hprime_curr = T::one();
-            let mut zeta_curr = T::zero();
-
-            for m in 0..n_seg {
-                let start = if m == 0 { 0.0 } else { times[m - 1] };
-                let end = if m < times.len() {
-                    times[m]
-                } else {
-                    f64::INFINITY
-                };
-                let probe = if end.is_finite() {
-                    0.5 * (start + end)
-                } else {
-                    start + 1.0
-                };
-                let kappa = eval_piecewise_at(reversion_times, &reversions, probe);
-                let sigma = eval_piecewise_at(sigma_times, &hw_sigmas, probe);
-                let alpha_start = sigma / hprime_curr;
-                if !alpha_start.all_lanes_finite()
-                    || !h_curr.all_lanes_finite()
-                    || !zeta_curr.all_lanes_finite()
-                {
-                    return Err(CrossAssetError::NonFiniteInput(
-                        "non-finite LGM1F Hull-White conversion",
-                    ));
-                }
-                segments.push(LgmSegment {
-                    start,
-                    end,
-                    h_start: h_curr,
-                    hprime_start: hprime_curr,
-                    kappa,
-                    alpha_start,
-                    alpha_rate: kappa,
-                    zeta_start: zeta_curr,
-                });
-                if end.is_finite() {
-                    let dt = end - start;
-                    h_curr += hprime_curr * decay_ratio(kappa * dt) * dt;
-                    zeta_curr += alpha_start * alpha_start * decay_ratio(-kappa * (2.0 * dt)) * dt;
-                    hprime_curr *= (-kappa * dt).exp();
-                    if !hprime_curr.all_lanes_finite() || hprime_curr.val() <= 0.0 {
-                        return Err(CrossAssetError::NonIncreasingH(
-                            "H'(t) underflowed or overflowed in Hull-White conversion",
-                        ));
-                    }
-                }
-            }
-
-            Ok(Self { times, segments })
-        })
+        Self::from_grids(reversion_times, reversions, sigma_times, hw_sigmas, true)
     }
 
     /// Constant-parameter LGM1F model with constant reversion $\kappa$ and constant $\alpha$.
@@ -229,58 +195,76 @@ impl<T: Real> IrLgm1fParametrization<T> {
         alpha_times: &[f64],
         alphas: Vec<T>,
     ) -> Result<Self, CrossAssetError> {
+        Self::from_grids(reversion_times, reversions, alpha_times, alphas, false)
+    }
+
+    fn from_grids(
+        reversion_times: &[f64],
+        reversions: Vec<T>,
+        vol_times: &[f64],
+        vols: Vec<T>,
+        hull_white: bool,
+    ) -> Result<Self, CrossAssetError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             validate_knot_times(reversion_times)?;
-            validate_knot_times(alpha_times)?;
+            validate_knot_times(vol_times)?;
             let reversions =
                 normalize_piecewise_values(reversion_times, reversions, "LGM1F reversions")?;
-            let alphas = normalize_piecewise_values(alpha_times, alphas, "LGM1F alphas")?;
-            if alphas.iter().any(|a| a.val() < 0.0) {
-                return Err(CrossAssetError::NegativeVolatility(
-                    "LGM1F alpha must be non-negative",
-                ));
+            let label = if hull_white {
+                "LGM1F Hull-White sigmas"
+            } else {
+                "LGM1F alphas"
+            };
+            let vols = normalize_piecewise_values(vol_times, vols, label)?;
+            if vols.iter().any(|a| a.val() < 0.0) {
+                return Err(CrossAssetError::NegativeVolatility(if hull_white {
+                    "Hull-White sigma must be non-negative"
+                } else {
+                    "LGM1F alpha must be non-negative"
+                }));
             }
-            let times = merge_sorted_knots(reversion_times, alpha_times);
-            let n_seg = times.len() + 1;
-            let mut segments = Vec::with_capacity(n_seg);
-            let mut h_curr = T::zero();
-            let mut hprime_curr = T::one();
-            let mut zeta_curr = T::zero();
-
-            for m in 0..n_seg {
-                let start = if m == 0 { 0.0 } else { times[m - 1] };
-                let end = if m < times.len() {
-                    times[m]
+            let times = merge_sorted_knots(reversion_times, vol_times);
+            let mut segments = Vec::with_capacity(times.len() + 1);
+            let (mut h_start, mut hprime_start, mut zeta_start) = (T::zero(), T::one(), T::zero());
+            let mut start = 0.0;
+            for end in times.iter().copied().chain([f64::INFINITY]) {
+                // Both inputs are right-continuous. Adjacent floating-point times
+                // have no representable midpoint.
+                let kappa = eval_piecewise_at(reversion_times, &reversions, start);
+                let vol = eval_piecewise_at(vol_times, &vols, start);
+                let (alpha_start, alpha_rate) = if hull_white {
+                    (vol / hprime_start, kappa)
                 } else {
-                    f64::INFINITY
+                    (vol, T::zero())
                 };
-                let probe = if end.is_finite() {
-                    0.5 * (start + end)
-                } else {
-                    start + 1.0
-                };
-                let kappa = eval_piecewise_at(reversion_times, &reversions, probe);
-                let alpha = eval_piecewise_at(alpha_times, &alphas, probe);
-                segments.push(LgmSegment {
+                if !alpha_start.all_lanes_finite()
+                    || !h_start.all_lanes_finite()
+                    || !zeta_start.all_lanes_finite()
+                {
+                    return Err(CrossAssetError::NonFiniteInput("non-finite LGM1F segment"));
+                }
+                let seg = LgmSegment {
                     start,
                     end,
-                    h_start: h_curr,
-                    hprime_start: hprime_curr,
+                    h_start,
+                    hprime_start,
                     kappa,
-                    alpha_start: alpha,
-                    alpha_rate: T::zero(),
-                    zeta_start: zeta_curr,
-                });
+                    alpha_start,
+                    alpha_rate,
+                    zeta_start,
+                };
+                segments.push(seg);
                 if end.is_finite() {
                     let dt = end - start;
-                    h_curr += hprime_curr * decay_ratio(kappa * dt) * dt;
-                    zeta_curr += alpha * alpha * dt;
-                    hprime_curr *= (-kappa * dt).exp();
-                    if !hprime_curr.all_lanes_finite() || hprime_curr.val() <= 0.0 {
+                    h_start += hprime_start * decay_ratio(kappa * dt) * dt;
+                    zeta_start += seg.interval_moment(start, end, false);
+                    hprime_start *= (-kappa * dt).exp();
+                    if !hprime_start.all_lanes_finite() || hprime_start.val() <= 0.0 {
                         return Err(CrossAssetError::NonIncreasingH(
                             "H'(t) underflowed or overflowed in LGM1F grid construction",
                         ));
                     }
+                    start = end;
                 }
             }
 
@@ -336,6 +320,11 @@ impl<T: Real> IrLgm1fParametrization<T> {
                 let dt = end - start;
                 let h_start = if m == 0 { T::zero() } else { h_knots[m - 1] };
                 let slope = (h_knots[m] - h_start) / dt;
+                if !slope.all_lanes_finite() || slope.val() <= 0.0 {
+                    return Err(CrossAssetError::NonIncreasingH(
+                        "invalid LGM1F segment slope",
+                    ));
+                }
                 let alpha = alphas[m];
                 segments.push(LgmSegment {
                     start,
@@ -347,7 +336,10 @@ impl<T: Real> IrLgm1fParametrization<T> {
                     alpha_rate: T::zero(),
                     zeta_start: zeta_curr,
                 });
-                zeta_curr += alpha * alpha * dt;
+                zeta_curr += segments[m].interval_moment(start, end, false);
+                if !zeta_curr.all_lanes_finite() {
+                    return Err(CrossAssetError::NonFiniteInput("non-finite LGM1F variance"));
+                }
                 last_slope = slope;
             }
 
@@ -393,6 +385,68 @@ impl<T: Real> IrLgm1fParametrization<T> {
         }
     }
 
+    /// H(end) − H(start). Integrate H′ directly if subtracting the
+    /// accumulated loadings would lose short tenors or late reversion.
+    #[inline]
+    pub fn h_increment(&self, start: f64, end: f64) -> T {
+        if start > end {
+            return -self.h_increment(end, start);
+        }
+        self.h_difference(start, end, self.h(start), self.h(end))
+    }
+
+    #[inline]
+    pub(crate) fn h_difference(&self, start: f64, end: f64, h0: T, h1: T) -> T {
+        self.node_difference(IntegrationNode::exact(start), end, h0, h1)
+    }
+
+    #[inline]
+    pub(super) fn node_difference(&self, node: IntegrationNode, end: f64, h0: T, h1: T) -> T {
+        if node.time <= 0. && node.offset == 0.
+            || end <= node.time
+            || (h1.val() - h0.val()).abs() >= 0.01 * h1.val().abs() && node.offset == 0.
+        {
+            return h1 - h0;
+        }
+        let mut sum = T::zero();
+        let first = self.times.partition_point(|&knot| knot <= node.time);
+        let mut from = node;
+        for seg in &self.segments[first..] {
+            let dt = from.until(end.min(seg.end));
+            let slope = seg.hprime_start * (-seg.kappa * from.since(seg.start)).exp();
+            sum += slope * (decay_ratio(seg.kappa * dt) * dt);
+            if end <= seg.end {
+                break;
+            }
+            from = IntegrationNode::exact(seg.end);
+        }
+        sum
+    }
+
+    /// Cache H(T) for repeated evaluations of (H(T) - H(u)) alpha(u).
+    pub(super) fn bond_loading(&self, maturity: f64) -> impl Fn(IntegrationNode) -> T + '_ {
+        let ht = self.h(maturity);
+        move |node| {
+            let seg = self.segment_at(node.time);
+            if maturity <= seg.end {
+                // Cancel the opposite exponential factors for Hull–White
+                // before either can grow large at a late valuation horizon.
+                let rate = seg.alpha_rate - seg.kappa;
+                let scale = if rate.val() == 0. && !rate.has_nonzero_derivative_lanes() {
+                    T::one()
+                } else {
+                    (rate * node.since(seg.start)).exp()
+                };
+                let dt = node.until(maturity);
+                return seg.hprime_start
+                    * seg.alpha_start
+                    * scale
+                    * (decay_ratio(seg.kappa * dt) * dt);
+            }
+            self.node_difference(node, maturity, self.h(node.time), ht) * self.alpha(node.time)
+        }
+    }
+
     /// Evaluates $H'(t) > 0$ for $t \ge 0$.
     #[inline]
     pub fn h_prime(&self, t: f64) -> T {
@@ -421,6 +475,16 @@ impl<T: Real> IrLgm1fParametrization<T> {
         }
     }
 
+    /// Exponential growth rate of the volatility level [`Self::alpha`] within
+    /// the segment containing model time `t` in years. Until the next knot,
+    /// `alpha(t + dt) = alpha(t) * exp(alpha_rate(t) * dt)`, even at zero
+    /// level. Right-continuous at knots, with negative times clamped to zero.
+    /// This rate equals kappa for Hull–White inputs and zero for LGM inputs.
+    #[inline]
+    pub fn alpha_rate(&self, t: f64) -> T {
+        self.segment_at(t.max(0.0)).alpha_rate
+    }
+
     /// Equivalent Hull-White short-rate volatility $\sigma_{\mathrm{HW}}(t) = H'(t)\alpha(t)$.
     #[inline]
     pub fn hull_white_sigma(&self, t: f64) -> T {
@@ -440,45 +504,68 @@ impl<T: Real> IrLgm1fParametrization<T> {
             return T::zero();
         }
         let seg = self.segment_at(t);
-        let tau = t - seg.start;
-        if tau == 0.0 {
-            seg.zeta_start
-        } else {
-            seg.zeta_start
-                + seg.alpha_start
-                    * seg.alpha_start
-                    * decay_ratio(-seg.alpha_rate * (2.0 * tau))
-                    * tau
+        seg.zeta_start + seg.interval_moment(seg.start, t, false)
+    }
+
+    /// Integrate only the requested interval, even when the variance accrued
+    /// before the reset dominates the variance of the remaining option.
+    #[doc(hidden)]
+    pub fn zeta_increment(&self, start: f64, end: f64) -> T {
+        if end <= start {
+            return T::zero();
         }
+        if start == 0. {
+            return self.zeta(end);
+        }
+        let first = self.times.partition_point(|&t| t <= start);
+        let mut total = T::zero();
+        for seg in &self.segments[first..] {
+            total += seg.interval_moment(start.max(seg.start), end.min(seg.end), false);
+            if end <= seg.end {
+                break;
+            }
+        }
+        total
     }
 
     /// Evaluates $\sqrt{\zeta(t)}$ while preserving right-hand volatility tangent lanes at $\alpha = 0$.
     #[inline]
     pub fn sqrt_zeta(&self, t: f64) -> T {
-        if t <= 0.0 {
+        self.sqrt_zeta_increment(0., t)
+    }
+
+    /// Integrated LGM standard deviation on [start, end], including
+    /// intervals where the squared volatility itself rounds to zero.
+    #[doc(hidden)]
+    pub fn sqrt_zeta_increment(&self, start: f64, end: f64) -> T {
+        if end <= start {
             return T::zero();
         }
-        let z = self.zeta(t);
-        if z.val() > 0.0 {
+        let z = self.zeta_increment(start, end);
+        if (1e-140..=1e140).contains(&z.val()) && z.all_lanes_finite() {
             return z.sqrt();
         }
-        let end_idx = self.times.partition_point(|&knot| knot < t);
-        let mut active_term: Option<T> = None;
-        for seg in self
-            .segments
-            .iter()
-            .take(end_idx.min(self.segments.len() - 1) + 1)
-        {
-            let dt = t.min(seg.end) - seg.start;
-            if dt > 0.0 && seg.alpha_start.has_nonzero_derivative_lanes() {
-                if active_term.is_some() {
-                    return z.sqrt();
-                }
-                let unit_var = decay_ratio(-seg.alpha_rate * (2.0 * dt)) * dt;
-                active_term = Some(seg.alpha_start * unit_var.sqrt());
+        let first = self.times.partition_point(|&t| t <= start);
+        let mut norm = T::zero();
+        let mut active = None;
+        let mut multiple = false;
+        for seg in &self.segments[first..] {
+            let sd = seg.interval_moment(start.max(seg.start), end.min(seg.end), true);
+            norm = ql_math::correlated_difference_std_dev(norm, sd, T::zero());
+            if seg.alpha_start.has_nonzero_derivative_lanes() {
+                multiple |= active.replace(sd).is_some();
+            }
+            if end <= seg.end {
+                break;
             }
         }
-        active_term.unwrap_or_else(|| z.sqrt())
+        if norm.val() != 0. {
+            norm
+        } else if multiple {
+            z.sqrt()
+        } else {
+            active.unwrap_or(T::zero())
+        }
     }
 
     /// Domestic LGM numeraire $N(t, z_t) = \frac{1}{P(0, t)}\exp\bigl(H(t)z_t + \tfrac{1}{2}H(t)^2\zeta(t)\bigr)$.
@@ -508,7 +595,7 @@ impl<T: Real> IrLgm1fParametrization<T> {
             if !z_t.all_lanes_finite() {
                 return Err(CrossAssetError::NonFiniteInput("LGM1F state z_t"));
             }
-            Ok(self.numeraire(curve, t, z_t))
+            super::cpos(self.numeraire(curve, t, z_t), "LGM1F numeraire")
         })
     }
 
@@ -522,16 +609,55 @@ impl<T: Real> IrLgm1fParametrization<T> {
         big_t: f64,
         z_t: T,
     ) -> T {
-        if (big_t - t).abs() <= 1e-15 {
+        if big_t == t {
+            return T::one();
+        }
+        self.bond_from_discounts(
+            t,
+            big_t,
+            z_t,
+            curve.discount_factor(t),
+            curve.discount_factor(big_t),
+        )
+    }
+
+    pub(super) fn bond_from_discounts(&self, t: f64, big_t: f64, z_t: T, pt: T, pm: T) -> T {
+        if t == big_t {
             return T::one();
         }
         let ht = self.h(t);
         let h_big_t = self.h(big_t);
-        let dh = h_big_t - ht;
+        let dh = self.h_difference(t, big_t, ht, h_big_t);
         let h2_diff = dh * (h_big_t + ht);
         let zt = self.zeta(t);
-        (curve.discount_factor(big_t) / curve.discount_factor(t))
-            * (-dh * z_t - T::from_f64(0.5) * h2_diff * zt).exp()
+        (pm / pt) * (-dh * z_t - T::from_f64(0.5) * h2_diff * zt).exp()
+    }
+
+    /// ln(P(t,T1)/P(t,T2)) without first rounding the conditional bonds.
+    pub(super) fn conditional_log_growth(
+        &self,
+        curve: &impl YieldTermStructure<T>,
+        t: f64,
+        state: T,
+        t1: f64,
+        t2: f64,
+    ) -> super::CamResult<T> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let p1 = super::cpos(curve.discount_factor(t1), "P(0, T1) > 0")?;
+            let p2 = super::cpos(curve.discount_factor(t2), "P(0, T2) > 0")?;
+            let (h1, h2) = (self.h(t1), self.h(t2));
+            let dh = if t1 <= t2 {
+                self.h_difference(t1, t2, h1, h2)
+            } else {
+                -self.h_difference(t2, t1, h2, h1)
+            };
+            super::cfin(
+                ql_curves::log_discount_ratio(curve, t1, p1, t2, p2)
+                    + dh * state
+                    + dh * (h2 + h1) * self.zeta(t) * 0.5,
+                "conditional log growth",
+            )
+        })
     }
 
     /// Checked conditional zero-coupon bond price requiring $0 \le t \le T$.
@@ -551,7 +677,10 @@ impl<T: Real> IrLgm1fParametrization<T> {
             if !z_t.all_lanes_finite() {
                 return Err(CrossAssetError::NonFiniteInput("LGM1F state z_t"));
             }
-            Ok(self.discount_bond(curve, t, big_t, z_t))
+            super::cpos(
+                self.discount_bond(curve, t, big_t, z_t),
+                "LGM1F discount bond",
+            )
         })
     }
 
@@ -684,8 +813,11 @@ pub fn price_lgm1f_forward_zcb_option<T: Real>(
                 "ZCB option discount factors",
             ));
         }
-        let sigma_p = (model.h(bond_maturity) - model.h(bond_start)) * model.sqrt_zeta(expiry);
-        Ok(zcb_option_from_factors(ps, pm, strike, sigma_p, is_call))
+        let sigma_p = model.h_increment(bond_start, bond_maturity) * model.sqrt_zeta(expiry);
+        super::cnneg(
+            zcb_option_from_factors(ps, pm, strike, sigma_p, is_call),
+            "LGM1F bond option",
+        )
     })
 }
 
@@ -731,14 +863,13 @@ pub fn price_lgm1f_coupon_bond_option<T: Real>(
             });
         }
         let sqrt_zeta = model.sqrt_zeta(expiry);
-        let h_settle = model.h(settlement);
         Ok(price_gaussian_coupon_bond_option_core(
             settlement,
             start_discount,
             &flows,
             strike,
             is_call,
-            |payment_time| (model.h(payment_time) - h_settle) * sqrt_zeta,
+            |payment_time| model.h_increment(settlement, payment_time) * sqrt_zeta,
         )?)
     })
 }
@@ -815,170 +946,13 @@ pub(crate) fn price_swaption_with_sqrt_zeta<T: Real>(
     is_payer: bool,
     sqrt_zeta: T,
 ) -> Result<T, CrossAssetError> {
-    let start_discount = curve.discount_factor(swap_start);
-    let h_start = model.h(swap_start);
-    let n = payment_times.len();
-
-    if fixed_rate.val() >= 0.0 {
-        let mut flows = Vec::with_capacity(n);
-        for i in 0..n {
-            let tau = accruals[i];
-            let amount = if i + 1 == n {
-                fixed_rate * tau + T::one()
-            } else {
-                fixed_rate * tau
-            };
-            flows.push(HwBondCashflow {
-                payment_time: payment_times[i],
-                discount: curve.discount_factor(payment_times[i]),
-                amount,
-            });
-        }
-        return Ok(price_gaussian_coupon_bond_option_core(
-            swap_start,
-            start_discount,
-            &flows,
-            T::one(),
-            !is_payer,
-            |payment_time| (model.h(payment_time) - h_start) * sqrt_zeta,
-        )?);
-    }
-
-    // Negative fixed-rate Jamshidian fallback (valid whenever the coupon bond remains monotone).
-    let mut diff = -start_discount;
-    let mut terms: Vec<(T, T)> = Vec::with_capacity(n);
-    for i in 0..n {
-        let tm = payment_times[i];
-        let tau = accruals[i];
-        let ci = if i + 1 == n {
-            fixed_rate * tau + T::one()
-        } else {
-            fixed_rate * tau
-        };
-        let pm = curve.discount_factor(tm);
-        let pv = ci * pm;
-        let vol = (model.h(tm) - h_start) * sqrt_zeta;
-        diff += pv;
-        terms.push((pv, vol));
-    }
-
-    let intrinsic = || {
-        if is_payer {
-            (-diff).max_val(T::zero())
-        } else {
-            diff.max_val(T::zero())
-        }
-    };
-    if sqrt_zeta.val() <= 0.0
-        || terms
-            .iter()
-            .all(|&(pv, vol)| vol.val() == 0.0 || pv.val() == 0.0)
-    {
-        return Ok(intrinsic());
-    }
-
-    let scale = |z: f64| -> f64 {
-        terms
-            .iter()
-            .filter(|&&(pv, _)| pv.val() != 0.0)
-            .map(|&(_, vol)| {
-                let v = vol.val();
-                -v * (z + 0.5 * v)
-            })
-            .fold(0.0_f64, f64::max)
-    };
-    let f_primal = |z: f64| -> f64 {
-        let sc = scale(z);
-        if sc < 0.25 {
-            terms.iter().fold(diff.val(), |acc, &(pv, vol)| {
-                let v = vol.val();
-                pv.val().mul_add((-v * (z + 0.5 * v)).exp_m1(), acc)
-            }) * (-sc).exp()
-        } else {
-            let mut sum = -start_discount.val() * (-sc).exp();
-            for &(pv, vol) in &terms {
-                let p = pv.val();
-                if p != 0.0 {
-                    let v = vol.val();
-                    sum += p * (-v * (z + 0.5 * v) - sc).exp();
-                }
-            }
-            sum
-        }
-    };
-
-    let v_max = terms
-        .iter()
-        .map(|&(_, vol)| vol.val().abs())
-        .fold(0.0_f64, f64::max);
-    let bound = (56.0 + 2.0 * v_max).max(128.0);
-    let f0 = f_primal(0.0);
-    let root = if f0 == 0.0 {
-        0.0
-    } else {
-        let sign = f0.signum();
-        let mut prev = 0.0_f64;
-        let mut edge = 1.0_f64.min(bound);
-        while f_primal(edge * sign) * sign > 0.0 && edge < bound {
-            prev = edge;
-            edge = (edge * 2.0).min(bound);
-        }
-        if f_primal(edge * sign) * sign > 0.0 {
-            return Ok(intrinsic());
-        }
-        let a = (prev * sign).min(edge * sign);
-        let b = (prev * sign).max(edge * sign);
-        ql_math::brent_solve(f_primal, a, b, 1e-14, 200)?
-    };
-
-    let sc = scale(root);
-    let z0_t = T::from_f64(root);
-    let mut slope = T::zero();
-    let mut curvature = 0.0_f64;
-    for &(pv, vol) in &terms {
-        let w = pv * (-vol * (z0_t + vol * 0.5) - sc).exp();
-        slope -= w * vol;
-        curvature += w.val() * vol.val() * vol.val();
-    }
-    let residual = |z: T| {
-        if sc < 0.25 {
-            terms.iter().fold(diff, |acc, &(pv, vol)| {
-                pv.mul_add((-vol * (z + vol * 0.5)).exp_m1(), acc)
-            }) * (-sc).exp()
-        } else {
-            terms
-                .iter()
-                .fold(-start_discount * (-sc).exp(), |acc, &(pv, vol)| {
-                    acc + pv * (-vol * (z + vol * 0.5) - sc).exp()
-                })
-        }
-    };
-    let z_star = ql_ad::try_ift_lift_1d(root, residual, slope, curvature)
-        .map_err(|_| CrossAssetError::Math(ql_math::MathError::Singular))?;
-
-    let time_value = terms.iter().fold(T::zero(), |acc, &(pv, vol)| {
-        pv.mul_add(gaussian_interval(z_star, vol), acc)
-    });
-    let total = if is_payer {
-        (-diff).mul_add((-z_star).norm_cdf(), time_value)
-    } else {
-        diff.mul_add(z_star.norm_cdf(), time_value)
-    };
-    Ok(total)
-}
-
-#[inline]
-fn gaussian_interval<T: Real>(z: T, v: T) -> T {
-    let mid = z + v * 0.5;
-    if mid.val().abs() < 37.0 && v.val().abs() * (1.0 + mid.val().abs()) < 0.01 {
-        let h = v * v;
-        let x = mid * mid;
-        mid.norm_pdf()
-            * v
-            * (T::one() + h * ((x - 1.0) / 24.0 + h * (x * x - x * 6.0 + 3.0) / 1920.0))
-    } else if z.val() > 0.0 {
-        (-z).norm_cdf() - (-(z + v)).norm_cdf()
-    } else {
-        (z + v).norm_cdf() - z.norm_cdf()
-    }
+    Ok(crate::hull_white::price_fixed_swaption(
+        curve,
+        swap_start,
+        payment_times,
+        accruals,
+        fixed_rate,
+        is_payer,
+        |start, end| model.h_increment(start, end) * sqrt_zeta,
+    )?)
 }

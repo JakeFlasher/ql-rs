@@ -8,11 +8,10 @@ use ql_time::{Date, DayCounter};
 
 use crate::CommodityError;
 use crate::fd_ext_ou_jump::{
-    FdExerciseStyle, FdSchemeConfig, build_exp_jump_1d_mesher, build_ou_1d_mesher,
-    eval_shape_schedule, interpolate_3d_cubic, rollback_slices,
+    Discount, FdExerciseStyle, FdSchemeConfig, PowerGrid, check_fd_grid, check_spot_moment,
+    eval_shape_schedule, extract_maturity, rollback_slices, validate_shape,
 };
-use crate::power_spike_processes::KlugeExtOuParams;
-use crate::vpp_engine::KlugeExtOu3dOp;
+use crate::power_spike_processes::{KlugeExtOuParams, SpikeLaw, finite};
 
 /// Contract and grid specification for [`FdKlugeExtOuSpreadEngine`].
 ///
@@ -104,7 +103,7 @@ impl FdKlugeExtOuSpreadSpec {
     }
 }
 
-/// Valuation result and finite-difference state sensitivities at `(x0, y0, u0)` from [`FdKlugeExtOuSpreadEngine`].
+/// Valuation result and initial-state sensitivities at `(x0, y0, u0)` from [`FdKlugeExtOuSpreadEngine`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FdKlugeExtOuSpreadResult {
     pub npv: f64,
@@ -118,7 +117,15 @@ pub struct FdKlugeExtOuSpreadResult {
     pub d_du0: f64,
 }
 
-/// 3D Hundsdorfer–Verwer ADI PIDE spark-spread pricing engine (`QuantLib::FdKlugeExtOUSpreadEngine`).
+/// Spark-spread pricing engine (`QuantLib::FdKlugeExtOUSpreadEngine`).
+///
+/// European exercise integrates the conditional two-asset lognormal law
+/// against the exact compound-Poisson shot-noise density (or directly when
+/// `jump_intensity == 0`). Bermudan and American exercise use a
+/// Hundsdorfer–Verwer ADI PIDE with exact rank-1 reduction when `|rho| == 1`
+/// and equal OU reversion speeds. State sensitivities follow the selected
+/// exercise branch with shapes fixed. An exercise tie retains continuation,
+/// including zero at expiry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FdKlugeExtOuSpreadEngine;
 
@@ -132,7 +139,7 @@ impl FdKlugeExtOuSpreadEngine {
         process: &KlugeExtOuParams,
         spec: &FdKlugeExtOuSpreadSpec,
     ) -> Result<FdKlugeExtOuSpreadResult, CommodityError> {
-        price_kluge_spread_impl(process, spec, None)
+        price_kluge_spread_impl(process, spec, None, true)
     }
 
     pub fn price_with_curve<Y: YieldTermStructure<f64> + ?Sized>(
@@ -168,7 +175,7 @@ impl FdKlugeExtOuSpreadEngine {
             }
         }
         let cr = CurveRef(discount_curve);
-        price_kluge_spread_impl(process, spec, Some(&cr))
+        price_kluge_spread_impl(process, spec, Some(&cr), true)
     }
 
     /// Dated convenience entry point mapping calendar exercise dates onto `r_clock` year fractions
@@ -205,7 +212,7 @@ impl FdKlugeExtOuSpreadEngine {
                     "exercise date precedes discount curve reference_date".into(),
                 ));
             }
-            let t = r_clock.year_fraction(ref_date, d, None, None);
+            let t = ql_curves::curve_time(r_clock, ref_date, d);
             if !t.is_finite() || t < 0.0 {
                 return Err(CommodityError::InvalidInput(
                     "invalid day-counter year fraction on exercise date".into(),
@@ -260,7 +267,7 @@ pub fn price_fd_kluge_ext_ou_spread(
     process: &KlugeExtOuParams,
     spec: &FdKlugeExtOuSpreadSpec,
 ) -> Result<f64, CommodityError> {
-    Ok(FdKlugeExtOuSpreadEngine::new().price(process, spec)?.npv)
+    Ok(price_kluge_spread_impl(process, spec, None, false)?.npv)
 }
 
 #[inline]
@@ -279,61 +286,11 @@ fn spread_payoff(
     }
 }
 
-fn extract_maturity(exercise: &FdExerciseStyle) -> Result<f64, CommodityError> {
-    match exercise {
-        FdExerciseStyle::European { maturity } => {
-            if !maturity.is_finite() || *maturity < 0.0 {
-                return Err(CommodityError::InvalidInput(
-                    "European maturity must be >= 0 and finite".into(),
-                ));
-            }
-            Ok(*maturity)
-        }
-        FdExerciseStyle::Bermudan { exercise_times } => {
-            if exercise_times.is_empty()
-                || exercise_times.iter().any(|t| !t.is_finite() || *t < 0.0)
-                || exercise_times.windows(2).any(|w| w[1] < w[0])
-            {
-                return Err(CommodityError::InvalidInput(
-                    "Bermudan exercise_times must be non-empty, finite, and sorted >= 0".into(),
-                ));
-            }
-            Ok(*exercise_times.last().unwrap_or(&0.0))
-        }
-        FdExerciseStyle::American {
-            start_time,
-            maturity,
-        } => {
-            if !start_time.is_finite()
-                || !maturity.is_finite()
-                || *start_time < 0.0
-                || *maturity < *start_time
-            {
-                return Err(CommodityError::InvalidInput(
-                    "American requires 0 <= start_time <= maturity".into(),
-                ));
-            }
-            Ok(*maturity)
-        }
-    }
-}
-
-fn validate_shape(shape: Option<&[(f64, f64)]>, name: &str) -> Result<(), CommodityError> {
-    if let Some(sh) = shape
-        && (sh.iter().any(|(t, v)| !t.is_finite() || !v.is_finite())
-            || sh.windows(2).any(|w| w[1].0 < w[0].0))
-    {
-        return Err(CommodityError::InvalidInput(format!(
-            "{name} schedule must have sorted finite times and values"
-        )));
-    }
-    Ok(())
-}
-
 fn price_kluge_spread_impl(
     process: &KlugeExtOuParams,
     spec: &FdKlugeExtOuSpreadSpec,
     yield_curve: Option<&dyn YieldTermStructure<f64>>,
+    risk: bool,
 ) -> Result<FdKlugeExtOuSpreadResult, CommodityError> {
     process.validate()?;
     if !spec.power_weight.is_finite()
@@ -351,18 +308,26 @@ fn price_kluge_spread_impl(
             "FdKlugeExtOuSpreadSpec requires finite power_weight > 0, heat_rate >= 0, strike, discount_rate, t_grid >= 1, and spatial grids >= 2".into(),
         ));
     }
+    check_fd_grid(
+        spec.t_grid,
+        spec.x_grid,
+        spec.y_grid,
+        spec.u_grid,
+        if risk { 4 } else { 1 },
+        spec.scheme,
+    )?;
     validate_shape(spec.power_shape.as_deref(), "power_shape")?;
     validate_shape(spec.gas_shape.as_deref(), "gas_shape")?;
 
     let maturity = extract_maturity(&spec.exercise)?;
-    let (bermudan_stops, american_start): (Vec<f64>, Option<f64>) = match &spec.exercise {
-        FdExerciseStyle::European { .. } => (Vec::new(), None),
-        FdExerciseStyle::Bermudan { exercise_times } => (exercise_times.clone(), None),
+    let (bermudan_stops, american_start): (&[f64], Option<f64>) = match &spec.exercise {
+        FdExerciseStyle::European { .. } => (&[], None),
+        FdExerciseStyle::Bermudan { exercise_times } => (exercise_times, None),
         FdExerciseStyle::American { start_time, .. } => (
             if *start_time > 0.0 {
-                vec![*start_time]
+                std::slice::from_ref(start_time)
             } else {
-                Vec::new()
+                &[]
             },
             Some(*start_time),
         ),
@@ -370,8 +335,12 @@ fn price_kluge_spread_impl(
 
     let fp0 = eval_shape_schedule(spec.power_shape.as_deref(), 0.0);
     let fg0 = eval_shape_schedule(spec.gas_shape.as_deref(), 0.0);
-    let sp0 = (fp0 + process.power.x0 + process.power.y0).exp();
-    let sg0 = (fg0 + process.gas.u0).exp();
+    let sp0 = finite((fp0 + process.power.x0 + process.power.y0).exp())?;
+    let sg0 = if spec.heat_rate == 0. {
+        0.
+    } else {
+        finite((fg0 + process.gas.u0).exp())?
+    };
     let immediate_intrinsic = spread_payoff(
         spec.option_type,
         spec.power_weight,
@@ -381,131 +350,320 @@ fn price_kluge_spread_impl(
         sg0,
     );
 
+    finite(immediate_intrinsic)?;
     if maturity == 0.0 {
         let sign = match spec.option_type {
             OptionType::Call => 1.0,
             OptionType::Put => -1.0,
         };
         let in_money = if immediate_intrinsic > 0.0 { 1.0 } else { 0.0 };
+        let power_delta = finite(in_money * sign * spec.power_weight * sp0)?;
         return Ok(FdKlugeExtOuSpreadResult {
             npv: immediate_intrinsic,
             immediate_intrinsic,
-            d_dx0: in_money * sign * spec.power_weight * sp0,
-            d_dy0: in_money * sign * spec.power_weight * sp0,
-            d_du0: -in_money * sign * spec.heat_rate * sg0,
+            d_dx0: power_delta,
+            d_dy0: power_delta,
+            d_du0: finite(-in_money * sign * spec.heat_rate * sg0)?,
         });
     }
 
-    let ou_x = process.power.ou_params();
-    let x_loc = build_ou_1d_mesher(spec.x_grid, &ou_x, maturity);
-    let y_loc = build_exp_jump_1d_mesher(
-        spec.y_grid,
-        process.power.beta,
-        process.power.jump_intensity,
-        process.power.eta,
-        process.power.y0,
-        1e-3,
+    let discount = Discount {
+        rate: spec.discount_rate,
+        curve: yield_curve,
+    };
+    if spec.option_type == OptionType::Call {
+        check_spot_moment(&process.power, maturity)?;
+    }
+    let linear = spec.heat_rate == 0. && spec.strike <= 0.;
+    if linear && spec.option_type == OptionType::Put {
+        return Ok(FdKlugeExtOuSpreadResult {
+            npv: 0.,
+            immediate_intrinsic,
+            d_dx0: 0.,
+            d_dy0: 0.,
+            d_du0: 0.,
+        });
+    }
+    if spec.exercise.terminal_only(maturity) {
+        let df = discount.df(maturity)?;
+        if process.power.jump_intensity == 0. || linear {
+            return terminal_spread(process, spec, maturity, df, immediate_intrinsic, risk);
+        }
+        return shot_spread(process, spec, maturity, df, immediate_intrinsic, risk);
+    }
+
+    let (mesh, mut op) = PowerGrid::coupled_with_tail_clamp(
+        process,
+        [spec.x_grid, spec.y_grid, spec.u_grid],
+        maturity,
+        discount,
+        spec.option_type == OptionType::Put,
     );
-    let u_loc = build_ou_1d_mesher(spec.u_grid, &process.gas, maturity);
-
-    let nx = x_loc.len();
-    let ny = y_loc.len();
-    let nu = u_loc.len();
-    let slab = nx * ny;
-
-    // Precompute exp(x_loc), exp(y_loc), exp(u_loc) so inner-value evaluation across the 3D mesh
-    // uses pure multiplications instead of nx * ny * nu `exp()` calls per step!
-    let exp_x: Vec<f64> = x_loc.iter().map(|&x| x.exp()).collect();
-    let exp_y: Vec<f64> = y_loc.iter().map(|&y| y.exp()).collect();
-    let exp_u: Vec<f64> = u_loc.iter().map(|&u| u.exp()).collect();
-
-    let eval_mesh_payoff = |t: f64, buf: &mut [f64], take_max: bool| {
-        let scale_p = eval_shape_schedule(spec.power_shape.as_deref(), t).exp();
-        let scale_g = eval_shape_schedule(spec.gas_shape.as_deref(), t).exp();
-        for (iu, &eu) in exp_u.iter().enumerate() {
-            let g_term = spec.heat_rate * (scale_g * eu);
-            let u_off = iu * slab;
-            for (iy, &ey) in exp_y.iter().enumerate() {
-                let py_scale = spec.power_weight * scale_p * ey;
-                let row_off = u_off + iy * nx;
-                for (ix, &ex) in exp_x.iter().enumerate() {
-                    let basket = py_scale * ex - g_term;
-                    let pay = match spec.option_type {
-                        OptionType::Call => (basket - spec.strike).max(0.0),
-                        OptionType::Put => (spec.strike - basket).max(0.0),
-                    };
-                    if take_max {
-                        if pay > buf[row_off + ix] {
-                            buf[row_off + ix] = pay;
-                        }
-                    } else {
-                        buf[row_off + ix] = pay;
-                    }
+    let mut slices = vec![vec![0.; mesh.len()]; if risk { 4 } else { 1 }];
+    // In centered coordinates the transition kernel is independent of
+    // initial levels. Their tangents obey the same rollback as the price.
+    let exercise = |sl: &mut [Vec<f64>], t: f64| -> Result<(), CommodityError> {
+        let p_shape = eval_shape_schedule(spec.power_shape.as_deref(), t);
+        let g_shape = eval_shape_schedule(spec.gas_shape.as_deref(), t);
+        let df = mesh.df(t)?;
+        let sign = if spec.option_type == OptionType::Call {
+            1.
+        } else {
+            -1.
+        };
+        let dx = sign * df * (-process.power.alpha * t).exp();
+        let dy = sign * df * (-process.power.beta * t).exp();
+        let du = -sign * df * (-process.gas.kappa * t).exp();
+        mesh.spots(t, p_shape, g_shape, |i, p, g| {
+            let power = spec.power_weight * p;
+            let gas = if spec.heat_rate == 0. {
+                0.
+            } else {
+                spec.heat_rate * g
+            };
+            let cash = sign * (power - gas - spec.strike);
+            let take = if cash < 0. { 0. } else { df * cash };
+            if take > sl[0][i] || !take.is_finite() {
+                sl[0][i] = take;
+                if risk {
+                    sl[1][i] = if cash > 0. { dx * power } else { 0. };
+                    sl[2][i] = if cash > 0. { dy * power } else { 0. };
+                    sl[3][i] = if cash > 0. { du * gas } else { 0. };
                 }
             }
-        }
+        });
+        Ok(())
     };
-
-    let mut values = vec![0.0; slab * nu];
-    eval_mesh_payoff(maturity, &mut values, false);
-
-    let mut op = KlugeExtOu3dOp::with_curve(
-        x_loc.clone(),
-        &y_loc,
-        u_loc.clone(),
-        process,
-        spec.discount_rate,
-        yield_curve,
-    );
-    let mut slices = vec![values];
-
+    exercise(&mut slices, maturity)?;
     rollback_slices(
         &mut op,
         &mut slices,
         maturity,
-        0.0,
+        0.,
         spec.t_grid,
-        &bermudan_stops,
+        bermudan_stops,
         spec.scheme,
-        |sl, t, is_stop| {
-            let apply_early = match american_start {
-                Some(t_start) => t >= t_start - 1e-12,
-                None => is_stop && !bermudan_stops.is_empty(),
-            };
-            if apply_early {
-                eval_mesh_payoff(t, &mut sl[0], true);
+        |sl, t, stop| {
+            if american_start.map_or(stop, |start| t >= start) {
+                exercise(sl, t)?;
             }
+            Ok(())
         },
-    );
-
-    let x0 = process.power.x0;
-    let y0 = process.power.y0;
-    let u0 = process.gas.u0;
-    let grid = &slices[0];
-    let npv = interpolate_3d_cubic(&x_loc, &y_loc, &u_loc, grid, x0, y0, u0);
-
-    let hx = 1e-4_f64;
-    let d_dx0 = (interpolate_3d_cubic(&x_loc, &y_loc, &u_loc, grid, x0 + hx, y0, u0)
-        - interpolate_3d_cubic(&x_loc, &y_loc, &u_loc, grid, x0 - hx, y0, u0))
-        / (2.0 * hx);
-    let dy_lo = (y0 - hx).max(y_loc[0]);
-    let dy_hi = (y0 + hx).min(y_loc[ny - 1]);
-    let d_dy0 = if dy_hi > dy_lo + 1e-12 {
-        (interpolate_3d_cubic(&x_loc, &y_loc, &u_loc, grid, x0, dy_hi, u0)
-            - interpolate_3d_cubic(&x_loc, &y_loc, &u_loc, grid, x0, dy_lo, u0))
-            / (dy_hi - dy_lo)
-    } else {
-        0.0
+    )?;
+    let value = |k: usize| {
+        if let Some(v) = slices.get(k) {
+            mesh.value(v)
+        } else {
+            Ok(0.)
+        }
     };
-    let d_du0 = (interpolate_3d_cubic(&x_loc, &y_loc, &u_loc, grid, x0, y0, u0 + hx)
-        - interpolate_3d_cubic(&x_loc, &y_loc, &u_loc, grid, x0, y0, u0 - hx))
-        / (2.0 * hx);
-
     Ok(FdKlugeExtOuSpreadResult {
-        npv,
+        npv: value(0)?,
         immediate_intrinsic,
-        d_dx0,
-        d_dy0,
-        d_du0,
+        d_dx0: value(1)?,
+        d_dy0: value(2)?,
+        d_du0: value(3)?,
+    })
+}
+
+fn terminal_spread(
+    process: &KlugeExtOuParams,
+    spec: &FdKlugeExtOuSpreadSpec,
+    t: f64,
+    df: f64,
+    immediate_intrinsic: f64,
+    risk: bool,
+) -> Result<FdKlugeExtOuSpreadResult, CommodityError> {
+    type D = ql_ad::Dual<2>;
+    let c = D::from_value;
+    let fp = process
+        .power
+        .forward_price(t, eval_shape_schedule(spec.power_shape.as_deref(), t))?;
+    let fg = if spec.heat_rate == 0. {
+        1.
+    } else {
+        process
+            .gas
+            .forward_price(t, eval_shape_schedule(spec.gas_shape.as_deref(), t))?
+    };
+    let sx = process.power.ou_params().std_deviation(t);
+    let sg = if spec.heat_rate == 0. {
+        0.
+    } else {
+        process.gas.std_deviation(t)
+    };
+    let rho = process.effective_step_correlation(t);
+    let tied = (sx == 0.
+        && (sg == 0. || spec.heat_rate == 0.)
+        && spec.power_weight * fp - spec.heat_rate * fg == spec.strike)
+        || (rho == 1.
+            && sx == sg
+            && spec.strike == 0.
+            && spec.power_weight * fp == spec.heat_rate * fg);
+    let means = if risk && !tied {
+        [D::variable(fp, 0), D::variable(fg, 1)]
+    } else {
+        [c(fp), c(fg)]
+    };
+    let law = ql_vol::TwoAssetLaw {
+        means,
+        annual_vols: [c(sx), c(sg)],
+        weights: [c(spec.power_weight), c(-spec.heat_rate)],
+        spread: c(0.),
+        expiry: 1.,
+        correlation: c(rho),
+        model: ql_vol::TwoAssetModel::ShiftedLognormal { shifts: [c(0.); 2] },
+    };
+    let value = law
+        .price(
+            c(spec.strike),
+            spec.option_type == OptionType::Call,
+            false,
+            Default::default(),
+        )
+        .map_err(|why| CommodityError::InvalidInput(why.to_string()))?
+        .option_rate
+        * df;
+    let power = value.d[0] * fp;
+    Ok(FdKlugeExtOuSpreadResult {
+        npv: finite(value.val)?,
+        immediate_intrinsic,
+        d_dx0: finite(power * (-process.power.alpha * t).exp())?,
+        d_dy0: finite(power * (-process.power.beta * t).exp())?,
+        d_du0: finite(value.d[1] * fg * (-process.gas.kappa * t).exp())?,
+    })
+}
+
+fn shot_spread(
+    process: &KlugeExtOuParams,
+    spec: &FdKlugeExtOuSpreadSpec,
+    t: f64,
+    df: f64,
+    immediate_intrinsic: f64,
+    risk: bool,
+) -> Result<FdKlugeExtOuSpreadResult, CommodityError> {
+    type D = ql_ad::Dual<2>;
+    let c = D::from_value;
+    let p = process.power;
+    let mut base = p;
+    base.jump_intensity = 0.;
+    let fp = finite(
+        base.forward_price(t, eval_shape_schedule(spec.power_shape.as_deref(), t))?
+            * spec.power_weight,
+    )?;
+    let fg = if spec.heat_rate == 0. {
+        0.
+    } else {
+        finite(
+            process
+                .gas
+                .forward_price(t, eval_shape_schedule(spec.gas_shape.as_deref(), t))?
+                * spec.heat_rate,
+        )?
+    };
+    let k = spec.strike;
+    let sx = p.ou_params().std_deviation(t);
+    let sg = if fg == 0. {
+        0.
+    } else {
+        process.gas.std_deviation(t)
+    };
+    let rho = process.effective_step_correlation(t);
+    let want = spec.option_type == OptionType::Call;
+    let ell = if p.eta > 1. {
+        p.spike_laplace_log(1., t)?
+    } else {
+        f64::INFINITY
+    };
+    let f = if ell > 700. {
+        (fp.ln() + ell).exp()
+    } else {
+        fp * ell.exp()
+    };
+    let call = f.is_finite() && ell < 700. && f < fg + k;
+    let price = |y: f64| -> Result<D, CommodityError> {
+        let scale = if call { (ell - y).exp() } else { 1. };
+        let cash = if call {
+            f
+        } else if y > 700. {
+            (fp.ln() + y).exp()
+        } else {
+            fp * y.exp()
+        };
+        if !cash.is_finite() && !call {
+            return Ok(c(0.));
+        }
+        let gas = fg * scale;
+        let strike = k * scale;
+        // A zero conditional forward is deterministic. The two-asset law
+        // handles these marginals, signed strikes and rank-one exercise ties.
+        let law = ql_vol::TwoAssetLaw {
+            means: [cash, gas],
+            annual_vols: [
+                if cash == 0. { 0. } else { sx },
+                if gas == 0. { 0. } else { sg },
+            ],
+            weights: [1., -1.],
+            spread: 0.,
+            expiry: 1.,
+            correlation: rho,
+            model: ql_vol::TwoAssetModel::ShiftedLognormal { shifts: [0.; 2] },
+        };
+        if !risk {
+            return law
+                .price(strike, call, false, Default::default())
+                .map(|p| c(p.option_rate))
+                .map_err(|why| CommodityError::InvalidInput(why.to_string()));
+        }
+        let sign = if call { 1. } else { -1. };
+        let (payoff, masses) = law
+            .price_with_tilted_probabilities(strike, call, false, Default::default())
+            .map_err(|why| CommodityError::InvalidInput(why.to_string()))?;
+        Ok(D {
+            val: payoff.option_rate,
+            d: [cash * sign * masses[0], -gas * sign * masses[1]],
+        })
+    };
+
+    let mut shot = SpikeLaw::new(&p, t);
+    if call {
+        // Exponentially tilt the shot law by power so the integrand is bounded.
+        shot.tilt_by_power(ell);
+    }
+    let center = if fg + k > 0. {
+        ql_math::scaled_math::log_ratio(fg + k, fp).max(0.)
+    } else {
+        0.
+    };
+    let scale_fg = (fg + k).max(fp);
+    let rel = if scale_fg > 0. {
+        (fg / scale_fg) * sg
+    } else {
+        sg
+    };
+    let width = (sx - rho * rel).hypot(rel * ((1. - rho) * (1. + rho)).max(0.).sqrt());
+    let mut v = shot.average(price, center, width)?;
+
+    if call != want {
+        let sign = if want { 1. } else { -1. };
+        v += (D::variable(1., 0) * f - D::variable(1., 1) * fg - c(k)) * sign;
+        // On a deterministic tie at the zero-jump atom (P == G + K), both
+        // one-sided branches retain continuation (zero derivative), whereas
+        // parity adds sign * atom * [fp, -fg].
+        let tied_zero = (sx == 0. && (sg == 0. || fg == 0.) && fp == fg + k)
+            || (rho == 1. && sx == sg && k == 0. && fp == fg);
+        if tied_zero {
+            let atom = (-p.jump_intensity * t).exp();
+            v.d[0] -= sign * atom * fp;
+            v.d[1] += sign * atom * fg;
+        }
+    }
+    v = v * df;
+    Ok(FdKlugeExtOuSpreadResult {
+        npv: finite(v.val)?,
+        immediate_intrinsic,
+        d_dx0: finite(v.d[0] * (-p.alpha * t).exp())?,
+        d_dy0: finite(v.d[0] * (-p.beta * t).exp())?,
+        d_du0: finite(v.d[1] * (-process.gas.kappa * t).exp())?,
     })
 }

@@ -1,10 +1,34 @@
-//! HAR, HAR-CJ, HARQ, HARST, ARFIMA realized volatility forecasting, semivariance, and vol-of-vol models.
+//! Forecasts from observed daily summaries. Fixed coefficients are illustrative
+//! calibrations. Variance inputs are daily unless explicitly annualized.
+//! Invalid inputs and unidentified statistics give NaN in the affected fields.
 
-use ql_ad::Real;
+use super::time_series_and_forecasting::affine_forecast;
+use ql_ad::{Dual2, Real, ScaledJetCoeff};
+use ql_math::scaled_math::mul_ratio;
 
-// Barndorff-Nielsen & Shephard (BNS, 2004 / 2006, J. Financial Econometrics) &
-// Andersen, Bollerslev & Diebold (HAR-CJ, 2007, Econometrica) Realized Bipower Variation (BV),
-// Jump Detection Z-Test & Continuous-Jump HAR-CJ Volatility Forecast Engine.
+fn finite<T: Real>(x: T) -> T {
+    admissible(x, true)
+}
+
+fn admissible<T: Real>(x: T, valid: bool) -> T {
+    if valid && x.all_lanes_finite() {
+        x
+    } else {
+        T::from_f64(f64::NAN)
+    }
+}
+
+fn nonnegative<T: Real>(x: T) -> T {
+    admissible(x, x.val() >= 0.)
+}
+
+fn positive_part<T: Real>(x: T) -> T {
+    if x.val() < 0. { T::zero() } else { x }
+}
+
+fn annualized_vol<T: Real>(variance: T) -> T {
+    nonnegative(variance).sqrt() * 252_f64.sqrt()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarndorffNielsenShephardHarCjSpec<T: Real = f64> {
@@ -26,43 +50,47 @@ pub struct BarndorffNielsenShephardHarCjReport<T: Real = f64> {
     pub har_cj_annualized_volatility_forecast: T,
 }
 
+/// Use the signed BNS ratio for inference. For the HAR decomposition use
+/// positive jump variation without a significance cutoff (Andersen, Bollerslev
+/// & Diebold, 2007). The test requires nonzero RV and BV.
 pub fn evaluate_barndorff_nielsen_shephard_bipower_jump_har_cj<T: Real>(
     spec: &BarndorffNielsenShephardHarCjSpec<T>,
 ) -> BarndorffNielsenShephardHarCjReport<T> {
-    let rv = spec.daily_realized_variance_rv.max_val(T::from_f64(1e-6));
-    let bv = spec
-        .daily_bipower_variation_bv
-        .max_val(T::from_f64(1e-6))
-        .min_val(rv);
-    let tq = spec.daily_tripower_quarticity_tq.max_val(bv * bv);
-    let bv_w = spec.weekly_continuous_bv_w.max_val(T::from_f64(1e-6));
-    let bv_m = spec.monthly_continuous_bv_m.max_val(T::from_f64(1e-6));
-    let m_obs = spec
-        .intraday_sampling_frequency_m
-        .max_val(T::from_f64(12.0));
+    let rv = nonnegative(spec.daily_realized_variance_rv);
+    let bv = nonnegative(spec.daily_bipower_variation_bv);
+    let tq = nonnegative(spec.daily_tripower_quarticity_tq);
+    let bv_w = nonnegative(spec.weekly_continuous_bv_w);
+    let bv_m = nonnegative(spec.monthly_continuous_bv_m);
+    let m = spec.intraday_sampling_frequency_m;
+    let jump_qv = positive_part(rv - bv);
+    let continuous = if rv.val() < bv.val() || !rv.val().is_finite() {
+        rv
+    } else {
+        bv
+    };
+    let rj = (rv - bv) / admissible(rv, rv.val() > 0.);
+    let theta = std::f64::consts::FRAC_PI_2.powi(2) + std::f64::consts::PI - 5.;
+    // Rearrange 1/sqrt(max(1, TQ/BV²)) to avoid squaring small BV.
+    let z_bns = if bv.val() > 0. && m.val() >= 3. && m.all_lanes_finite() && tq.all_lanes_finite() {
+        let scale = if tq.val().sqrt() > bv.val() {
+            bv / tq.sqrt()
+        } else {
+            T::one()
+        };
+        rj * (m / theta).sqrt() * scale
+    } else {
+        T::from_f64(f64::NAN)
+    };
 
-    let raw_jump = rv - bv;
-    let eps = T::from_f64(1e-6);
-    let jump_qv = T::from_f64(0.5) * (raw_jump + (raw_jump * raw_jump + eps * eps).sqrt());
-    let rj = (rv - bv) / rv;
-
-    // Barndorff-Nielsen & Shephard (2006) relative jump test variance constant:
-    // theta_BNS = (pi / 2)^2 + pi - 5 = 0.60906898
-    let theta_bns = T::from_f64(0.609_068_98);
-    let quart_ratio = (tq / (bv * bv)).max_val(T::one());
-    let z_bns = rj / ((theta_bns / m_obs) * quart_ratio).sqrt();
-
-    // Andersen, Bollerslev & Diebold (2007) HAR-CJ forecast:
-    // E_t[RV_{t+1}] = beta_0 + beta_d * C_d + beta_w * C_w + beta_m * C_m + beta_j * J_d
     let har_cj_var = T::from_f64(0.000015)
-        + T::from_f64(0.38) * bv
+        + T::from_f64(0.38) * continuous
         + T::from_f64(0.34) * bv_w
         + T::from_f64(0.20) * bv_m
         + T::from_f64(0.08) * jump_qv;
-    let har_cj_ann_vol = (har_cj_var * T::from_f64(252.0)).sqrt();
+    let har_cj_ann_vol = annualized_vol(har_cj_var);
 
     BarndorffNielsenShephardHarCjReport {
-        continuous_integrated_variance_est: bv,
+        continuous_integrated_variance_est: continuous,
         realized_jump_quadratic_variation: jump_qv,
         relative_jump_contribution_rj: rj,
         bns_asymptotic_jump_z_statistic: z_bns,
@@ -70,10 +98,6 @@ pub fn evaluate_barndorff_nielsen_shephard_bipower_jump_har_cj<T: Real>(
         har_cj_annualized_volatility_forecast: har_cj_ann_vol,
     }
 }
-
-// Corsi (2009, Journal of Financial Econometrics 7(2), "A Simple Approximate Long-Memory
-// Model of Realized Volatility") & Andersen, Bollerslev, Diebold & Labys (2003, Econometrica 71(2))
-// 3-Cascade HAR-RV Multi-Horizon Term Structure & Realized Quarticity Band Engine.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CorsiHarRealizedVolatilitySpec<T: Real = f64> {
@@ -98,33 +122,40 @@ pub struct CorsiHarRealizedVolatilityReport<T: Real = f64> {
     pub bns_asymptotic_rv_standard_error: T,
 }
 
+/// Corsi (2009, Eq. 8) gives the one-day forecast from the three observed
+/// averages. Later days use the combined-persistence approximation
+/// `rv_j = c + phi * rv_(j−1)` because individual daily lags are unavailable.
 pub fn evaluate_corsi_har_realized_volatility_multi_horizon_forecast<T: Real>(
     spec: &CorsiHarRealizedVolatilitySpec<T>,
 ) -> CorsiHarRealizedVolatilityReport<T> {
-    let c = spec.har_intercept_c.max_val(T::from_f64(1e-6));
-    let bd = spec.daily_rv_weight_beta_d.max_val(T::from_f64(0.01));
-    let bw = spec.weekly_rv_weight_beta_w.max_val(T::from_f64(0.01));
-    let bm = spec.monthly_rv_weight_beta_m.max_val(T::from_f64(0.01));
-    let rv_d = spec.current_daily_rv.max_val(T::from_f64(1e-6));
-    let rv_w = spec.current_weekly_rv.max_val(T::from_f64(1e-6));
-    let rv_m = spec.current_monthly_rv.max_val(T::from_f64(1e-6));
-    let rq = spec.realized_quarticity_rq.max_val(T::from_f64(1e-8));
-    let h = spec.forecast_horizon_days_h.max_val(T::one());
+    let c = finite(spec.har_intercept_c);
+    let bd = finite(spec.daily_rv_weight_beta_d);
+    let bw = finite(spec.weekly_rv_weight_beta_w);
+    let bm = finite(spec.monthly_rv_weight_beta_m);
+    let phi = bd + bw + bm;
+    let rv_inf = if !phi.all_lanes_finite() {
+        T::from_f64(f64::NAN)
+    } else if phi.val().abs() < 1. {
+        c / (T::one() - phi)
+    } else {
+        T::from_f64(f64::INFINITY)
+    };
+    let rv_1 = c
+        + bd * nonnegative(spec.current_daily_rv)
+        + bw * nonnegative(spec.current_weekly_rv)
+        + bm * nonnegative(spec.current_monthly_rv);
+    let h = spec.forecast_horizon_days_h;
+    let (rv_h, rv_avg) = if h.val() >= 1.
+        && h.all_lanes_finite()
+        && (phi.val() > 0. || (h.val().fract() == 0. && !h.has_nonzero_derivative_lanes()))
+    {
+        affine_forecast(rv_1, c, phi, h)
+    } else {
+        (T::from_f64(f64::NAN), T::from_f64(f64::NAN))
+    };
 
-    let phi = (bd + bw + bm).min_val(T::from_f64(0.995));
-    let one_minus_phi = (T::one() - phi).max_val(T::from_f64(0.005));
-    let rv_inf = c / one_minus_phi;
-
-    let rv_1 = c + bd * rv_d + bw * rv_w + bm * rv_m;
-    let ln_phi = phi.ln();
-    let phi_hm1 = ((h - T::one()) * ln_phi).exp();
-    let phi_h = (h * ln_phi).exp();
-
-    let rv_h = rv_inf + phi_hm1 * (rv_1 - rv_inf);
-    let rv_avg = rv_inf + (rv_1 - rv_inf) * ((T::one() - phi_h) / (h * one_minus_phi));
-
-    // Barndorff-Nielsen & Shephard (2002) asymptotic standard error of RV with M = 78 (5-min) intraday returns:
-    let se_rv = (T::from_f64(2.0 / 78.0) * rq).sqrt();
+    // A 390-minute session with five-minute intraday returns.
+    let se_rv = nonnegative(spec.realized_quarticity_rq).sqrt() * (2.0_f64 / 78.0).sqrt();
 
     CorsiHarRealizedVolatilityReport {
         har_total_persistence_phi: phi,
@@ -136,7 +167,7 @@ pub fn evaluate_corsi_har_realized_volatility_multi_horizon_forecast<T: Real>(
     }
 }
 
-/// Specification for the Hansen & Lunde (2005, JBES 23(4)) / Andersen, Bollerslev, Diebold & Labys (2003)
+/// Specification for the Hansen & Lunde (2005, Journal of Financial Econometrics 3(4)) / Andersen, Bollerslev, Diebold & Labys (2003)
 /// optimal minimum-MSE combination of overnight squared return and intraday realized variance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HansenLundeOvernightRvSpec<T: Real> {
@@ -173,55 +204,57 @@ pub struct HansenLundeOvernightRvAnalytics<T: Real> {
 
 /// Evaluates the Hansen & Lunde (2005, Theorem 1) minimum-MSE linear combination of
 /// overnight squared return and noisy intraday realized variance.
+/// Weights may have either sign. Identical standardized estimators leave
+/// the optimum unidentified, and a negative combined variance has no real volatility.
 pub fn evaluate_hansen_lunde_overnight_intraday_realized_variance_combination<T: Real>(
     spec: &HansenLundeOvernightRvSpec<T>,
 ) -> HansenLundeOvernightRvAnalytics<T> {
-    let mu1 = spec
-        .unconditional_overnight_mean_mu1
-        .max_val(T::from_f64(1e-8));
-    let mu2 = spec
-        .unconditional_intraday_mean_mu2
-        .max_val(T::from_f64(1e-8));
-    let mu0 = spec
-        .unconditional_full_day_iv_mu0
-        .max_val(T::from_f64(1e-8));
-    let v1 = spec
-        .overnight_estimator_variance_eta1_sq
-        .max_val(T::from_f64(1e-12));
-    let v2 = spec
-        .intraday_estimator_variance_eta2_sq
-        .max_val(T::from_f64(1e-12));
-    let c12 = spec.estimator_covariance_eta12;
-
-    // Hansen & Lunde (2005, Eq. 6): relative importance parameter phi*
-    // phi* = (mu2^2 * v1 - mu1 * mu2 * c12) / (mu2^2 * v1 + mu1^2 * v2 - 2 * mu1 * mu2 * c12)
-    let mu2_2_v1 = mu2 * mu2 * v1;
-    let cross_c12 = mu1 * mu2 * c12;
-    let num_phi = mu2_2_v1 - cross_c12;
-    let den_phi = (mu2_2_v1 + mu1 * mu1 * v2 - T::from_f64(2.0) * cross_c12)
-        // The variance inputs are naturally on the 1e-8 scale, so the
-        // quadratic denominator is around 1e-15 for realistic quotes.
-        // Keep the numerical guard below that scale to preserve the
-        // estimator-variance sensitivities in the AD domain.
-        .max_val(T::from_f64(1e-18));
-    let phi_star = (num_phi / den_phi)
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.99));
-
-    // Optimal weights w1* = (1 - phi*) * (mu0 / mu1), w2* = phi* * (mu0 / mu2)
-    // satisfying the unbiasedness constraint w1* * mu1 + w2* * mu2 = mu0
-    let w1 = (T::one() - phi_star) * (mu0 / mu1);
-    let w2 = phi_star * (mu0 / mu2);
-
-    let rv_comb = (w1 * spec.realized_overnight_sq_return_rv1
-        + w2 * spec.realized_intraday_variance_rv2)
-        .max_val(T::from_f64(1e-10));
+    let mu1 = spec.unconditional_overnight_mean_mu1;
+    let mu2 = spec.unconditional_intraday_mean_mu2;
+    let mu0 = spec.unconditional_full_day_iv_mu0;
+    let v1 = nonnegative(spec.overnight_estimator_variance_eta1_sq);
+    let v2 = nonnegative(spec.intraday_estimator_variance_eta2_sq);
+    let cross = spec.estimator_covariance_eta12;
+    let valid = [mu0, mu1, mu2]
+        .iter()
+        .all(|x| x.val() > 0. && x.all_lanes_finite())
+        && cross.all_lanes_finite()
+        && cross.val().abs() <= v1.val().sqrt() * v2.val().sqrt() * (1. + 2. * f64::EPSILON);
+    if !valid {
+        let nan = T::from_f64(f64::NAN);
+        return HansenLundeOvernightRvAnalytics {
+            optimal_overnight_weight_w1: nan,
+            optimal_intraday_weight_w2: nan,
+            optimal_relative_importance_phi: nan,
+            hansen_lunde_combined_realized_volatility: nan,
+        };
+    }
+    // Adjugate of the covariance matrix times the mean vector. Use one
+    // scale for both numerators to avoid squaring extreme means.
+    let one = ScaledJetCoeff::from_f64(1.);
+    let magnitude = [one * v1.val() * mu2.val(), one * v2.val() * mu1.val()]
+        .into_iter()
+        .filter(|x| !x.is_zero())
+        .map(|x| x.exp2)
+        .max()
+        .unwrap_or(0);
+    let scale = one.scale_exp2(-magnitude);
+    let a = T::sum_products(&[(scale, [v2, mu1]), (-scale, [cross, mu2])]);
+    let b = T::sum_products(&[(scale, [v1, mu2]), (-scale, [cross, mu1])]);
+    let denom = T::sum_products(&[(one, [mu1, a]), (one, [mu2, b])]);
+    let denom = admissible(denom, denom.val() > 0.);
+    let phi_star = mul_ratio(b, mu2, denom);
+    let w1 = mul_ratio(a, mu0, denom);
+    let w2 = mul_ratio(b, mu0, denom);
+    let rv1 = nonnegative(spec.realized_overnight_sq_return_rv1);
+    let rv2 = nonnegative(spec.realized_intraday_variance_rv2);
+    let rv_comb = T::sum_products(&[(one, [w1, rv1]), (one, [w2, rv2])]);
 
     HansenLundeOvernightRvAnalytics {
         optimal_overnight_weight_w1: w1,
         optimal_intraday_weight_w2: w2,
         optimal_relative_importance_phi: phi_star,
-        hansen_lunde_combined_realized_volatility: rv_comb.sqrt(),
+        hansen_lunde_combined_realized_volatility: nonnegative(rv_comb).sqrt(),
     }
 }
 
@@ -247,7 +280,7 @@ pub struct CorsiBollerslevPattonQuaedvliegHarqSpec<T: Real> {
     pub weekly_realized_variance_rv_w: T,
     /// Current monthly average realized variance $RV_{m,t} > 0$ (e.g., $0.000_15$).
     pub monthly_realized_variance_rv_m: T,
-    /// Standardized excess square-root realized quarticity $\Delta\sqrt{RQ_t} > 0$ (e.g., $0.65$).
+    /// Signed standardized excess square-root realized quarticity $\Delta\sqrt{RQ_t}$ (e.g., $0.65$).
     pub realized_quarticity_excess_rq: T,
 }
 
@@ -267,24 +300,25 @@ pub struct CorsiBollerslevPattonQuaedvliegHarqAnalytics<T: Real> {
 /// Evaluates the Corsi (2009) and Bollerslev, Patton & Quaedvlieg (2016, Eqs. 6–10) HARQ
 /// model, attenuating daily autoregressive weight $\beta_{d,t}^{\text{HARQ}} = \beta_d + \beta_Q\Delta\sqrt{RQ_t}$
 /// when high realized quarticity signals noisy intraday jump/estimation error.
+/// A negative linear prediction is reported as fitted, with NaN volatility.
 pub fn evaluate_corsi_bollerslev_patton_quaedvlieg_harq_volatility<T: Real>(
     spec: &CorsiBollerslevPattonQuaedvliegHarqSpec<T>,
 ) -> CorsiBollerslevPattonQuaedvliegHarqAnalytics<T> {
-    let b0 = spec.intercept_beta0;
-    let bd = spec.daily_persistence_beta_d;
-    let bw = spec.weekly_persistence_beta_w;
-    let bm = spec.monthly_persistence_beta_m;
-    let bq = spec.quarticity_attenuation_beta_q;
-    let rvd = spec.daily_realized_variance_rv_d;
-    let rvw = spec.weekly_realized_variance_rv_w;
-    let rvm = spec.monthly_realized_variance_rv_m;
-    let drq = spec.realized_quarticity_excess_rq;
+    let b0 = finite(spec.intercept_beta0);
+    let bd = finite(spec.daily_persistence_beta_d);
+    let bw = finite(spec.weekly_persistence_beta_w);
+    let bm = finite(spec.monthly_persistence_beta_m);
+    let bq = finite(spec.quarticity_attenuation_beta_q);
+    let rvd = nonnegative(spec.daily_realized_variance_rv_d);
+    let rvw = nonnegative(spec.weekly_realized_variance_rv_w);
+    let rvm = nonnegative(spec.monthly_realized_variance_rv_m);
+    let drq = finite(spec.realized_quarticity_excess_rq);
 
     let b_dt = bd + bq * drq;
     let base_har = b0 + bw * rvw + bm * rvm;
     let har_rv = base_har + bd * rvd;
-    let harq_rv = (base_har + b_dt * rvd).max_val(T::from_f64(1e-8));
-    let ann_vol = (T::from_f64(252.0) * harq_rv).sqrt();
+    let harq_rv = base_har + b_dt * rvd;
+    let ann_vol = annualized_vol(harq_rv);
 
     CorsiBollerslevPattonQuaedvliegHarqAnalytics {
         effective_daily_persistence_beta_dt: b_dt,
@@ -306,13 +340,13 @@ pub struct AndersenBollerslevDieboldLabysArfimaRvSpec<T: Real> {
     pub lag1_realized_variance_rv1: T,
     /// Unconditional mean of log realized variance $\mu_{\ln RV}$.
     pub long_run_mean_log_rv_mu: T,
-    /// Fractional integration long-memory parameter $d_{\text{LM}} \in (0, 0.5)$.
+    /// Fractional integration long-memory parameter $d_{\text{LM}} \in [0, 0.5)$.
     pub fractional_differencing_d: T,
     /// Short-run AR(1) persistence parameter $\phi_1 \in (-1, 1)$.
     pub short_run_ar1_phi: T,
-    /// Innovation standard deviation of log realized variance $\sigma_u > 0$.
+    /// Innovation standard deviation of log realized variance $\sigma_u \ge 0$.
     pub log_rv_innovation_std_sigma_u: T,
-    /// Multi-step forecast horizon in days $h \ge 1$.
+    /// Positive integer day count matching the range of `Period::Days(i32)`.
     pub forecast_horizon_days_h: T,
 }
 
@@ -325,50 +359,96 @@ pub struct AndersenBollerslevDieboldLabysArfimaRvAnalytics<T: Real> {
     pub horizon_log_rv_forecast_variance: T,
     /// Lognormal Jensen convexity-corrected realized variance forecast $\widehat{RV}_{t+h|t}$.
     pub convexity_adjusted_rv_level_forecast: T,
-    /// AnnualizedARFIMA realized volatility forecast $\sqrt{252 \cdot \widehat{RV}_{t+h|t}}$.
+    /// Annualized ARFIMA realized volatility forecast $\sqrt{252 \cdot \widehat{RV}_{t+h|t}}$.
     pub annualized_arfima_volatility_forecast: T,
+}
+
+// c_j are coefficients of (1−L)^(-d). Convolve with the AR response
+// to get ψ_j = c_j + φ ψ_(j−1), then accumulate innovation variance.
+fn fractional_response<T: Real>(d: T, phi: T, h: i32) -> [T; 3] {
+    let (mut c, mut psi, mut sum) = (T::one(), T::one(), T::zero());
+    for j in 1..=h {
+        sum += psi * psi;
+        c *= (d + f64::from(j - 1)) / f64::from(j);
+        psi = phi * psi + c;
+    }
+    let h = f64::from(h);
+    let next_c = c * ((d + h) / (h + 1.));
+    [psi, next_c - d * psi, sum]
+}
+
+fn arfima_weights<T: Real>(d: T, phi: T, h: i32) -> [T; 3] {
+    if d.val() == 0. && !d.has_nonzero_derivative_lanes() {
+        let n = f64::from(h);
+        let (_, average) = affine_forecast(T::one(), T::zero(), phi * phi, T::from_f64(n));
+        return [phi.powf(n), T::zero(), average * n];
+    }
+    if !d.has_nonzero_derivative_lanes() && !phi.has_nonzero_derivative_lanes() {
+        return fractional_response(d.val(), phi.val(), h).map(T::from_f64);
+    }
+    // Long forecasts need only three tape outputs. Lift the two local
+    // parameter sensitivities when they span the requested order.
+    if h > 252 && T::derivative_order() <= 2 {
+        let local = fractional_response(
+            Dual2::<2>::variable(d.val(), 0),
+            Dual2::variable(phi.val(), 1),
+            h,
+        );
+        return local.map(|x| {
+            T::lift_jet2_fn(
+                &[d, phi],
+                x.val,
+                |i| ScaledJetCoeff::from_f64(x.d1[i]),
+                |i, j| ScaledJetCoeff::from_f64(x.d2[i][j]),
+            )
+        });
+    }
+    fractional_response(d, phi, h)
 }
 
 /// Evaluates the Andersen, Bollerslev, Diebold & Labys (2003, *Econometrica*
 /// 71(2)) fractionally integrated $\text{ARFIMA}(1, d_{\text{LM}}, 0)$ model for
-/// log realized variance with exact lognormal Jensen convexity correction.
+/// log realized variance with Gaussian innovations. Observations before
+/// the supplied pair are set to the log mean. The impulse response runs
+/// one step per day without storing the lag history. A fixed d = 0 reduces
+/// to the AR(1) geometric sum.
 pub fn evaluate_andersen_bollerslev_diebold_labys_fractional_rv<T: Real>(
     spec: &AndersenBollerslevDieboldLabysArfimaRvSpec<T>,
 ) -> AndersenBollerslevDieboldLabysArfimaRvAnalytics<T> {
-    let one = T::one();
-    let half = T::from_f64(0.5);
+    let rv0 = spec.current_realized_variance_rv0;
+    let rv1 = spec.lag1_realized_variance_rv1;
+    let mu = finite(spec.long_run_mean_log_rv_mu);
+    let d = spec.fractional_differencing_d;
+    let phi = spec.short_run_ar1_phi;
+    let sigma = spec.log_rv_innovation_std_sigma_u;
+    let h = spec.forecast_horizon_days_h;
+    let nan = T::from_f64(f64::NAN);
+    if !(0.0..0.5).contains(&d.val())
+        || phi.val().abs() >= 1.
+        || !d.all_lanes_finite()
+        || !phi.all_lanes_finite()
+        || !(1.0..=f64::from(i32::MAX)).contains(&h.val())
+        || h.val().fract() != 0.
+        || h.has_nonzero_derivative_lanes()
+        || !h.all_lanes_finite()
+    {
+        return AndersenBollerslevDieboldLabysArfimaRvAnalytics {
+            conditional_log_rv_forecast: nan,
+            horizon_log_rv_forecast_variance: nan,
+            convexity_adjusted_rv_level_forecast: nan,
+            annualized_arfima_volatility_forecast: nan,
+        };
+    }
 
-    let rv0 = spec
-        .current_realized_variance_rv0
-        .max_val(T::from_f64(1e-7));
-    let rv1 = spec.lag1_realized_variance_rv1.max_val(T::from_f64(1e-7));
-    let mu = spec.long_run_mean_log_rv_mu;
-    let d = spec
-        .fractional_differencing_d
-        .min_val(T::from_f64(0.49))
-        .max_val(T::from_f64(0.01));
-    let phi1 = spec
-        .short_run_ar1_phi
-        .min_val(T::from_f64(0.95))
-        .max_val(T::from_f64(-0.95));
-    let sig_u = spec
-        .log_rv_innovation_std_sigma_u
-        .max_val(T::from_f64(1e-4));
-    let h = spec.forecast_horizon_days_h.max_val(one);
-
-    let y0 = rv0.ln() - mu;
-    let y1 = rv1.ln() - mu;
-
-    let pi1 = d;
-    let pi2 = half * d * (one - d);
-    let h_decay = ((d - one) * h.ln()).exp();
-
-    let y_hat = h_decay * ((pi1 + phi1) * y0 + (pi2 + phi1 * pi1) * y1);
-    let log_rv_hat = mu + y_hat;
-
-    let sig_u_h2 = sig_u * sig_u * (one + d * d * (one + T::from_f64(0.1) * h));
-    let rv_hat = (log_rv_hat + half * sig_u_h2).exp();
-    let ann_vol = (T::from_f64(252.0) * rv_hat).sqrt();
+    let [psi, lag, sum] = arfima_weights(d, phi, h.val() as i32);
+    let y0 = admissible(rv0, rv0.val() > 0.).ln() - mu;
+    let y1 = admissible(rv1, rv1.val() > 0.).ln() - mu;
+    // The two available innovations are y₁ and y₀ − (φ+d)y₁.
+    let log_rv_hat = mu + psi * y0 + lag * y1;
+    let sig_u_h2 = nonnegative(sigma) * (sigma * sum);
+    let log_level = log_rv_hat + sig_u_h2 * 0.5;
+    let rv_hat = log_level.exp();
+    let ann_vol = (log_level * 0.5).exp() * 252_f64.sqrt();
 
     AndersenBollerslevDieboldLabysArfimaRvAnalytics {
         conditional_log_rv_forecast: log_rv_hat,
@@ -423,20 +503,12 @@ pub fn evaluate_patton_sheppard_good_bad_realized_semivariance<T: Real>(
 ) -> PattonSheppardRealizedSemivarianceAnalytics<T> {
     let half = T::from_f64(0.5);
 
-    let rs_p = spec
-        .upside_realized_semivariance_rs_plus
-        .max_val(T::from_f64(1e-7));
-    let rs_m = spec
-        .downside_realized_semivariance_rs_minus
-        .max_val(T::from_f64(1e-7));
-    let rv_w = spec
-        .weekly_realized_variance_rv_w
-        .max_val(T::from_f64(1e-7));
-    let rv_m = spec
-        .monthly_realized_variance_rv_m
-        .max_val(T::from_f64(1e-7));
-    let b_plus = spec.upside_semivariance_loading_beta_plus;
-    let b_minus = spec.downside_semivariance_loading_beta_minus;
+    let rs_p = nonnegative(spec.upside_realized_semivariance_rs_plus);
+    let rs_m = nonnegative(spec.downside_realized_semivariance_rs_minus);
+    let rv_w = nonnegative(spec.weekly_realized_variance_rv_w);
+    let rv_m = nonnegative(spec.monthly_realized_variance_rv_m);
+    let b_plus = finite(spec.upside_semivariance_loading_beta_plus);
+    let b_minus = finite(spec.downside_semivariance_loading_beta_minus);
 
     let rv_tot = rs_p + rs_m;
     let signed_jump = rs_p - rs_m;
@@ -497,25 +569,17 @@ pub fn evaluate_corsi_pirino_reno_threshold_bipower_har_jump_forecast<T: Real>(
     let beta_w = T::from_f64(0.34);
     let beta_m = T::from_f64(0.22);
 
-    let tc_d = spec.daily_threshold_bipower_tc_d.max_val(T::from_f64(1e-7));
-    let tc_w = spec
-        .weekly_threshold_bipower_tc_w
-        .max_val(T::from_f64(1e-7));
-    let tc_m = spec
-        .monthly_threshold_bipower_tc_m
-        .max_val(T::from_f64(1e-7));
-    let tj = spec.threshold_jump_variation_tj.max_val(T::from_f64(1e-8));
-    let beta_d = spec
-        .daily_continuous_persistence_beta_d
-        .max_val(T::from_f64(0.05));
-    let beta_j = spec
-        .threshold_jump_forecast_slope_beta_j
-        .max_val(T::from_f64(0.01));
+    let tc_d = nonnegative(spec.daily_threshold_bipower_tc_d);
+    let tc_w = nonnegative(spec.weekly_threshold_bipower_tc_w);
+    let tc_m = nonnegative(spec.monthly_threshold_bipower_tc_m);
+    let tj = nonnegative(spec.threshold_jump_variation_tj);
+    let beta_d = nonnegative(spec.daily_continuous_persistence_beta_d);
+    let beta_j = nonnegative(spec.threshold_jump_forecast_slope_beta_j);
 
     let cont_fc = beta0 + beta_d * tc_d + beta_w * tc_w + beta_m * tc_m;
     let jump_inc = beta_j * tj;
     let rv_fc = cont_fc + jump_inc;
-    let ann_vol = (T::from_f64(252.0) * rv_fc).sqrt();
+    let ann_vol = annualized_vol(rv_fc);
 
     CorsiPirinoRenoThresholdBipowerHarAnalytics {
         continuous_har_cascade_forecast: cont_fc,
@@ -533,7 +597,7 @@ pub fn evaluate_corsi_pirino_reno_threshold_bipower_har_jump_forecast<T: Real>(
 /// Data and Realized Volatilities", *Econometrica* 73(1), 279–296.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AndersenBollerslevMeddahiRvForecastConfig<T: Real> {
-    /// Raw Mincer–Zarnowitz regression $R_{\text{raw}}^2 \in (0, 1)$ against noisy realized variance.
+    /// Raw Mincer–Zarnowitz regression $R_{\text{raw}}^2 \in \[0, 1\]$ against noisy realized variance.
     pub raw_mincer_zarnowitz_r_squared: T,
     /// Unconditional variance of ex-post realized variance $\text{Var}(RV_{t+1})$.
     pub realized_variance_sample_variance: T,
@@ -541,7 +605,8 @@ pub struct AndersenBollerslevMeddahiRvForecastConfig<T: Real> {
     pub mean_integrated_quarticity: T,
     /// Intraday high-frequency sampling interval $\Delta = 1 / M$ (e.g., $1/78 \approx 0.01282$).
     pub sampling_interval_delta: T,
-    /// Forecast bias-attenuation slope $\beta_{\text{MZ}}$ in the Mincer–Zarnowitz regression.
+    /// Mincer–Zarnowitz slope retained for compatibility. The variance
+    /// correction is independent of the fitted slope.
     pub mincer_zarnowitz_slope: T,
 }
 
@@ -562,13 +627,13 @@ impl Default for AndersenBollerslevMeddahiRvForecastConfig<f64> {
 pub struct AndersenBollerslevMeddahiRvForecastReport<T: Real> {
     /// Asymptotic measurement-error variance $\text{Var}(u_{t+1}) = 2 \Delta \mathbb{E}[IQ_{t+1}]$.
     pub measurement_error_variance: T,
-    /// Implied true latent integrated-variance variance $\text{Var}(IV_{t+1}) = \text{Var}(RV_{t+1}) - \text{Var}(u_{t+1})$.
+    /// Signed estimate of latent integrated-variance dispersion $\text{Var}(IV_{t+1}) = \text{Var}(RV_{t+1}) - \text{Var}(u_{t+1})$.
     pub latent_integrated_variance_dispersion: T,
     /// Noise-to-signal attenuation factor $\text{Var}(RV) / \text{Var}(IV) > 1$.
     pub attenuation_multiplier: T,
     /// Upward-corrected true Mincer–Zarnowitz $R_{\text{ABM}}^2$ for latent integrated volatility.
     pub corrected_latent_iv_r_squared: T,
-    /// Forecast efficiency loss relative to the theoretical population upper bound.
+    /// Signed gap to perfect fit, $1 - R_{\text{ABM}}^2$.
     pub forecast_efficiency_gap: T,
     /// Implied raw $R^2$ across 4 intraday sampling intervals `[1-min, 5-min, 15-min, 30-min]`.
     pub sampling_frequency_raw_r_squared: [T; 4],
@@ -576,33 +641,28 @@ pub struct AndersenBollerslevMeddahiRvForecastReport<T: Real> {
 
 /// Evaluates the Andersen, Bollerslev & Meddahi (2005) quarticity-based
 /// measurement-error correction for Mincer–Zarnowitz volatility forecast $R^2$
-/// regressions.
+/// regressions (Eq. 9). A latent signal indistinguishable from zero at
+/// input precision leaves corrected statistics unidentified. For positive
+/// signal the sample correction may exceed one.
 #[inline]
 pub fn evaluate_andersen_bollerslev_meddahi_rv_forecast_error_correction<T: Real>(
     cfg: &AndersenBollerslevMeddahiRvForecastConfig<T>,
 ) -> AndersenBollerslevMeddahiRvForecastReport<T> {
-    let r2_raw = cfg.raw_mincer_zarnowitz_r_squared;
-    let var_rv = cfg.realized_variance_sample_variance;
-    let iq = cfg.mean_integrated_quarticity;
+    let raw = cfg.raw_mincer_zarnowitz_r_squared;
+    let r2_raw = admissible(raw, (0.0..=1.).contains(&raw.val()));
+    let var_rv = nonnegative(cfg.realized_variance_sample_variance);
+    let iq = nonnegative(cfg.mean_integrated_quarticity);
     let delta = cfg.sampling_interval_delta;
-    let beta_mz = cfg.mincer_zarnowitz_slope;
-
-    let var_u = T::from_f64(2.0) * delta * iq;
-    let var_iv = (var_rv - var_u)
-        .max_val(var_rv * T::from_f64(0.05))
-        .max_val(T::from_f64(1e-10));
-    let mult = var_rv / var_iv;
+    let var_u = admissible(delta, (0.0..=1.).contains(&delta.val())) * 2. * iq;
+    let var_iv = var_rv - var_u;
+    let signal = admissible(var_iv, var_iv.val() > f64::EPSILON * var_rv.val());
+    let mult = var_rv / signal;
     let r2_corr = r2_raw * mult;
+    let eff_gap = T::one() - r2_corr;
 
-    let slope_dev = beta_mz - T::one();
-    let eff_gap = (T::one() - r2_corr) + T::from_f64(0.5) * slope_dev * slope_dev;
-
-    let deltas = [1.0_f64 / 390.0, 1.0 / 78.0, 1.0 / 26.0, 1.0 / 13.0];
-    let freq_r2: [T; 4] = std::array::from_fn(|idx| {
-        let d_freq = deltas[idx];
-        let vu_f = T::from_f64(2.0 * d_freq) * iq;
-        r2_corr * (var_iv / (var_iv + vu_f))
-    });
+    // Hold the explained variation fixed across a 390-minute session.
+    let freq_r2 = [1., 5., 15., 30.]
+        .map(|minutes| mul_ratio(r2_raw, var_rv, signal + iq * (2. * minutes / 390.)));
 
     AndersenBollerslevMeddahiRvForecastReport {
         measurement_error_variance: var_u,
@@ -636,50 +696,45 @@ pub struct AitSahaliaManciniTsrvForecastConfig<T> {
 /// Output report for the Aït-Sahalia–Mancini (2008) TSRV quadratic variation forecast engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AitSahaliaManciniTsrvForecastReport<T> {
-    /// Bias-corrected daily Two-Scales Realized Volatility estimate $\widehat{\text{TSRV}}_t$.
+    /// Signed bias-corrected daily Two-Scales Realized Volatility estimate $\widehat{\text{TSRV}}_t$.
     pub bias_corrected_daily_tsrv: T,
-    /// Estimated microstructure noise variance $\hat{\omega}^2$.
+    /// NaN. Estimation of per-tick noise variance requires the tick count.
     pub microstructure_noise_variance: T,
     /// Out-of-sample $h$-day ahead quadratic variation forecast $\widehat{QV}_{t, t+h}$.
     pub out_of_sample_qv_forecast: T,
-    /// Relative Mincer–Zarnowitz forecast efficiency gain over standard RV.
+    /// NaN. Comparative forecast efficiency requires out-of-sample observations.
     pub forecast_efficiency_gain_ratio: T,
 }
 
-/// Evaluates the Aït-Sahalia–Mancini (2008) TSRV out-of-sample quadratic variation forecast.
+/// Use the finite-sample corrected two-scales estimator. Retain its signed
+/// value and use its positive part for forecasting. Hold the supplied
+/// weekly/monthly signal fixed and sum the daily HAR forecasts. Fractional
+/// days interpolate the geometric sum, with a pro-rated first day.
 #[inline]
 pub fn evaluate_ait_sahalia_mancini_tsrv_quadratic_variation_forecast<T: Real>(
     cfg: &AitSahaliaManciniTsrvForecastConfig<T>,
 ) -> AitSahaliaManciniTsrvForecastReport<T> {
-    let rv_slow = cfg.subsampled_slow_scale_rv.max_val(T::from_f64(1e-6));
-    let rv_fast = cfg.fast_all_tick_rv.max_val(rv_slow + T::from_f64(1e-6));
-    let ratio = cfg
-        .subgrid_scale_ratio
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.50));
-    let har_pers = cfg
-        .multi_horizon_tsrv_persistence
-        .max_val(T::from_f64(1e-6));
-    let horizon = cfg.forecast_horizon_days.max_val(T::from_f64(0.5));
-
-    let raw_tsrv = rv_slow - ratio * rv_fast;
-    let bias_corrected_daily_tsrv = (raw_tsrv / (T::one() - ratio)).max_val(T::from_f64(1e-6));
-    let microstructure_noise_variance =
-        T::from_f64(0.5) * (rv_fast - bias_corrected_daily_tsrv) * ratio;
-    let daily_forecast = T::from_f64(0.000015)
-        + T::from_f64(0.48) * bias_corrected_daily_tsrv
-        + T::from_f64(0.42) * har_pers;
-    let out_of_sample_qv_forecast =
-        horizon * daily_forecast * (T::one() - T::from_f64(0.025) * (horizon - T::one()));
-    let noise_to_signal = microstructure_noise_variance / bias_corrected_daily_tsrv;
-    let forecast_efficiency_gain_ratio = T::one()
-        - T::one() / (T::one() + T::from_f64(6.5) * noise_to_signal + T::from_f64(0.15) * horizon);
+    let slow = nonnegative(cfg.subsampled_slow_scale_rv);
+    let fast = nonnegative(cfg.fast_all_tick_rv);
+    let ratio = cfg.subgrid_scale_ratio;
+    let ratio = admissible(ratio, ratio.val() > 0. && ratio.val() < 1.);
+    let bias_corrected_daily_tsrv = (-ratio).mul_add(fast, slow) / (T::one() - ratio);
+    let intercept = T::from_f64(0.000015) + nonnegative(cfg.multi_horizon_tsrv_persistence) * 0.42;
+    let phi = T::from_f64(0.48);
+    let first = intercept + phi * positive_part(bias_corrected_daily_tsrv);
+    let h = cfg.forecast_horizon_days;
+    let horizon = admissible(h, h.val() > 0.);
+    let out_of_sample_qv_forecast = if horizon.val() < 1. {
+        horizon * first
+    } else {
+        horizon * affine_forecast(first, intercept, phi, horizon).1
+    };
 
     AitSahaliaManciniTsrvForecastReport {
         bias_corrected_daily_tsrv,
-        microstructure_noise_variance,
+        microstructure_noise_variance: T::from_f64(f64::NAN),
         out_of_sample_qv_forecast,
-        forecast_efficiency_gain_ratio,
+        forecast_efficiency_gain_ratio: T::from_f64(f64::NAN),
     }
 }
 
@@ -695,7 +750,7 @@ pub struct CorsiRenoPersistentLeverageHarConfig<T> {
     pub daily_continuous_variation: T,
     /// Weekly/monthly persistent continuous variation $C^{(w,m)}_t > 0$.
     pub multi_horizon_continuous_variation: T,
-    /// Daily and weekly cumulative negative return leverage $r^-_t \le 0$.
+    /// Aggregate signed return. Only its negative part contributes to leverage.
     pub negative_return_shock: T,
     /// Statistically significant jump variation component $J_t \ge 0$.
     pub realized_jump_variation: T,
@@ -716,27 +771,24 @@ pub struct CorsiRenoPersistentLeverageHarReport<T> {
     pub jump_and_leverage_variance_share: T,
 }
 
-/// Evaluates the Corsi–Renò (2012) LHAR-CJ persistent leverage and jump volatility forecast.
+/// Level-form LHAR-CJ forecast with one aggregate signed return and a
+/// state-dependent leverage loading. Only negative returns contribute.
 #[inline(always)]
 pub fn evaluate_corsi_reno_persistent_leverage_har_cj_forecast<T: Real>(
     cfg: &CorsiRenoPersistentLeverageHarConfig<T>,
 ) -> CorsiRenoPersistentLeverageHarReport<T> {
-    let c_d = cfg.daily_continuous_variation.max_val(T::from_f64(1e-6));
-    let c_wm = cfg
-        .multi_horizon_continuous_variation
-        .max_val(T::from_f64(1e-6));
-    let r_neg = cfg.negative_return_shock;
-    let j_var = cfg.realized_jump_variation.max_val(T::from_f64(1e-7));
-    let gamma_l = cfg.leverage_persistence_gamma.max_val(T::from_f64(0.05));
-
-    let smooth_downside = T::from_f64(0.5) * ((r_neg * r_neg + T::from_f64(1e-5)).sqrt() - r_neg);
+    let c_d = nonnegative(cfg.daily_continuous_variation);
+    let c_wm = nonnegative(cfg.multi_horizon_continuous_variation);
+    let j_var = nonnegative(cfg.realized_jump_variation);
+    let gamma_l = nonnegative(cfg.leverage_persistence_gamma);
+    let downside = positive_part(-finite(cfg.negative_return_shock));
     let persistent_leverage_variance_wedge =
-        gamma_l * smooth_downside * (T::from_f64(0.012) + T::from_f64(18.0) * c_wm);
+        gamma_l * downside * (T::from_f64(0.012) + T::from_f64(18.0) * c_wm);
     let diffusive_core = T::from_f64(0.000012) + T::from_f64(0.38) * c_d + T::from_f64(0.49) * c_wm;
     let jump_contribution = T::from_f64(0.14) * j_var;
     let lhar_cj_variance_forecast =
         diffusive_core + jump_contribution + persistent_leverage_variance_wedge;
-    let annualized_forecasted_volatility = (T::from_f64(252.0) * lhar_cj_variance_forecast).sqrt();
+    let annualized_forecasted_volatility = annualized_vol(lhar_cj_variance_forecast);
     let jump_and_leverage_variance_share =
         (jump_contribution + persistent_leverage_variance_wedge) / lhar_cj_variance_forecast;
 
@@ -753,7 +805,7 @@ pub fn evaluate_corsi_reno_persistent_leverage_har_cj_forecast<T: Real>(
 /// realized volatility & jump intensity persistence model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AndersenBollerslevHuangHarCjSpec<S> {
-    /// Daily bipower continuous realized variation $C_t > 0$ (in annualized variance units, e.g. 0.032).
+    /// Daily bipower continuous realized variation $C_t \ge 0$ (in annualized variance units, e.g. 0.032).
     pub daily_continuous_variation_ct: S,
     /// Weekly average continuous realized variation $C_{t-5:t}$ (e.g. 0.036).
     pub weekly_continuous_variation_cw: S,
@@ -761,7 +813,7 @@ pub struct AndersenBollerslevHuangHarCjSpec<S> {
     pub monthly_continuous_variation_cm: S,
     /// Significant daily realized jump variation $J_t \ge 0$ (e.g. 0.0085).
     pub daily_realized_jump_variation_jt: S,
-    /// Self-exciting jump arrival hazard persistence $\theta_J > 0$ (e.g. 0.28).
+    /// Base loading on lagged jumps $\theta_J \ge 0$ (e.g. 0.28).
     pub jump_hazard_persistence_theta: S,
 }
 
@@ -774,38 +826,32 @@ pub struct AndersenBollerslevHuangHarCjReport<S> {
     pub forecasted_jump_variation: S,
     /// Total HAR-CJ annualized volatility forecast (in percent, e.g. 19.4).
     pub forecasted_annualized_vol_pct: S,
-    /// Jump predictability attenuation ratio relative to diffusive persistence $\in (0, 1)$.
+    /// Conditional own-lag jump slope divided by total continuous HAR persistence.
     pub jump_to_continuous_persistence_ratio: S,
 }
 
-/// Evaluates the Andersen, Bollerslev & Huang (2011) reduced-form HAR-CJ volatility forecast model.
+/// Reduced-form two-component forecast in annualized variance units.
+/// The jump slope depends on daily continuous variation. Jump durations
+/// and sizes for a separate hazard model are unavailable.
 #[inline]
 pub fn evaluate_andersen_bollerslev_huang_continuous_jump_har<S: Real>(
     cfg: &AndersenBollerslevHuangHarCjSpec<S>,
 ) -> AndersenBollerslevHuangHarCjReport<S> {
-    let c_d = cfg.daily_continuous_variation_ct.max_val(S::from_f64(1e-4));
-    let c_w = cfg
-        .weekly_continuous_variation_cw
-        .max_val(S::from_f64(1e-4));
-    let c_m = cfg
-        .monthly_continuous_variation_cm
-        .max_val(S::from_f64(1e-4));
-    let j_d = cfg
-        .daily_realized_jump_variation_jt
-        .max_val(S::from_f64(1e-5));
-    let th_j = cfg.jump_hazard_persistence_theta.max_val(S::from_f64(0.01));
-
-    // ABH (2011): Diffusive variation C_t has strong HAR persistence (0.38 daily + 0.34 weekly + 0.22 monthly),
-    // whereas jump variation J_t has much lower persistence but non-zero ACH/Hawkes clustering via theta_J
+    let c_d = nonnegative(cfg.daily_continuous_variation_ct);
+    let c_w = nonnegative(cfg.weekly_continuous_variation_cw);
+    let c_m = nonnegative(cfg.monthly_continuous_variation_cm);
+    let j_d = nonnegative(cfg.daily_realized_jump_variation_jt);
+    let th_j = nonnegative(cfg.jump_hazard_persistence_theta);
     let f_cont = S::from_f64(0.002)
         + S::from_f64(0.38) * c_d
         + S::from_f64(0.34) * c_w
         + S::from_f64(0.22) * c_m
         + S::from_f64(0.06) * j_d;
-    let f_jump = S::from_f64(0.001) + th_j * j_d * (S::one() + S::from_f64(2.5) * c_d);
+    let jump_slope = th_j * (S::one() + S::from_f64(2.5) * c_d);
+    let f_jump = S::from_f64(0.001) + jump_slope * j_d;
     let tot_var = f_cont + f_jump;
     let vol_pct = S::from_f64(100.0) * tot_var.sqrt();
-    let j_ratio = f_jump / tot_var;
+    let j_ratio = jump_slope / (0.38 + 0.34 + 0.22);
 
     AndersenBollerslevHuangHarCjReport {
         forecasted_continuous_variance: f_cont,
@@ -830,7 +876,7 @@ pub struct CorsiAudrinoRenoHarCascadeSpec<S: Real> {
     pub monthly_realized_vol: S,
     /// Asymmetric negative return leverage shock $r_t^- \ge 0$ (e.g., `0.018`).
     pub negative_return_leverage_shock: S,
-    /// Total HAR persistence sum $\beta_d + \beta_w + \beta_m \in (0.5, 0.995)$ (e.g., `0.94`).
+    /// Total HAR persistence sum $\beta_d + \beta_w + \beta_m \in [0, 1)$ (e.g., `0.94`).
     pub cascade_persistence_sum: S,
 }
 
@@ -839,7 +885,7 @@ pub struct CorsiAudrinoRenoHarCascadeSpec<S: Real> {
 pub struct CorsiAudrinoRenoHarCascadeMetrics<S: Real> {
     /// One-step-ahead HAR-L realized volatility forecast $\widehat{RV}_{t+1}^{(d)}$.
     pub one_day_har_vol_forecast: S,
-    /// Multi-period (22-day) iterated cascade volatility forecast $\widehat{RV}_{t+1:t+22}^{(m)}$.
+    /// Average of 22 iterated daily volatility forecasts $\widehat{RV}_{t+1:t+22}^{(m)}$.
     pub monthly_cascade_vol_forecast: S,
     /// Unconditional long-run volatility anchor $\overline{RV}_\infty$.
     pub unconditional_volatility_anchor: S,
@@ -849,35 +895,34 @@ pub struct CorsiAudrinoRenoHarCascadeMetrics<S: Real> {
 
 /// Evaluates the Corsi, Audrino & Renò (2012) Heterogeneous Autoregressive with Leverage (HAR-L)
 /// volatility cascade, combining high-frequency daily traders, medium-frequency weekly rebalancing,
-/// and low-frequency monthly institutional horizons into a parsimonious long-memory forecast.
+/// and low-frequency monthly institutional horizons. Leverage is a one-day
+/// shock. Subsequent forecasts use the combined-persistence approximation
+/// and the monthly output averages all 22 daily forecasts.
 #[inline]
 pub fn evaluate_corsi_audrino_reno_har_realized_volatility_cascade<S: Real>(
     spec: &CorsiAudrinoRenoHarCascadeSpec<S>,
 ) -> CorsiAudrinoRenoHarCascadeMetrics<S> {
-    let rv_d = spec.daily_realized_vol.max_val(S::from_f64(1e-3));
-    let rv_w = spec.weekly_realized_vol.max_val(S::from_f64(1e-3));
-    let rv_m = spec.monthly_realized_vol.max_val(S::from_f64(1e-3));
-    let r_neg = spec
-        .negative_return_leverage_shock
-        .max_val(S::from_f64(0.0));
-    let rho_sum = spec
-        .cascade_persistence_sum
-        .max_val(S::from_f64(0.20))
-        .min_val(S::from_f64(0.992));
+    let rv_d = nonnegative(spec.daily_realized_vol);
+    let rv_w = nonnegative(spec.weekly_realized_vol);
+    let rv_m = nonnegative(spec.monthly_realized_vol);
+    let r_neg = nonnegative(spec.negative_return_leverage_shock);
+    let rho = spec.cascade_persistence_sum;
+    let rho_sum = admissible(rho, (0.0..1.).contains(&rho.val()));
 
     let b_d = S::from_f64(0.38) * rho_sum;
     let b_w = S::from_f64(0.35) * rho_sum;
     let b_m = S::from_f64(0.27) * rho_sum;
-    let c0 = S::from_f64(0.16) * (S::one() - rho_sum);
+    let rv_inf = S::from_f64(0.16);
+    let c0 = rv_inf * (S::one() - rho_sum);
     let lev_kick = S::from_f64(0.85) * r_neg;
 
     let f_1d = c0 + b_d * rv_d + b_w * rv_w + b_m * rv_m + lev_kick;
-    let one_m_rho = S::one() - rho_sum;
-    let denom_rho = one_m_rho.max_val(S::from_f64(1e-3));
-    let rv_inf = (c0 + S::from_f64(0.25) * lev_kick) / denom_rho;
-    let decay_22 = (rho_sum.ln() * S::from_f64(10.0)).exp();
-    let f_22d = decay_22 * f_1d + (S::one() - decay_22) * rv_inf;
-    let half_life = S::from_f64(std::f64::consts::LN_2) / denom_rho;
+    let f_22d = affine_forecast(f_1d, c0, rho_sum, S::from_f64(22.)).1;
+    let half_life = if rho_sum.val() == 0. {
+        S::zero()
+    } else {
+        S::from_f64(-std::f64::consts::LN_2) / rho_sum.ln()
+    };
 
     CorsiAudrinoRenoHarCascadeMetrics {
         one_day_har_vol_forecast: f_1d,
@@ -896,11 +941,11 @@ pub fn evaluate_corsi_audrino_reno_har_realized_volatility_cascade<S: Real>(
 pub struct BarndorffNielsenVeraartVolOfVolSpec<S: Real> {
     /// Local block realized variance estimate $\hat{\sigma}_t^2 > 0$ (e.g., `0.038`).
     pub local_spot_variance: S,
-    /// Realized quadratic variation of local variance increments $\sum (\Delta \hat{\sigma}_{j}^2)^2 > 0$ (e.g., `0.0042`).
+    /// Squared spot-variance change against a known baseline (e.g., `0.0042`).
     pub realized_variance_of_variance: S,
-    /// Pre-averaging block size $K_{\text{block}} \ge 10$ for local spot variance estimation (e.g., `24.0`).
+    /// Effective block size $K_{\text{block}} \ge 10$ for local spot variance estimation (e.g., `24.0`).
     pub local_window_block_size: S,
-    /// Volatility-of-volatility leverage correlation $-\rho_{\sigma,\omega} > 0$ (e.g., `0.52`).
+    /// Retained for compatibility. Correlation does not determine tail moments.
     pub vol_of_vol_leverage_correlation: S,
 }
 
@@ -909,44 +954,34 @@ pub struct BarndorffNielsenVeraartVolOfVolSpec<S: Real> {
 pub struct BarndorffNielsenVeraartVolOfVolMetrics<S: Real> {
     /// Finite-sample estimation-error bias correction $\frac{2}{K_{\text{block}}} \hat{\sigma}_t^4$.
     pub spot_variance_estimation_bias: S,
-    /// Bias-corrected integrated volatility-of-volatility $[\sigma^2]_T > 0$.
+    /// Signed bias-corrected quadratic variation contribution for this block.
     pub bias_corrected_integrated_vol_of_vol: S,
-    /// Annualized spot volatility-of-volatility parameter $\omega_t = \sqrt{[\sigma^2]_T} / \hat{\sigma}_t$.
+    /// Block scale $\sqrt{[\sigma^2]_T} / \hat{\sigma}_t$, NaN if the estimate is negative.
     pub relative_vol_of_vol_parameter: S,
-    /// Fourth-moment tail-heaviness index driven by stochastic vol-of-vol.
+    /// NaN. A fourth moment is unavailable from a single quadratic variation.
     pub stochastic_vol_of_vol_tail_index: S,
 }
 
-/// Evaluates the Barndorff-Nielsen & Veraart (2013) continuous-time stochastic volatility
-/// of volatility (SVV) estimator, recovering the quadratic variation of spot variance $[\sigma^2]_T$
-/// from overlapping/non-overlapping local realized variance blocks after subtracting the
-/// asymptotic $2\sigma_t^4 / K_{\text{block}}$ finite-sample estimation bias.
+/// Subtract the Gaussian estimation variance of one noisy spot-variance
+/// estimate. A full multi-block correction requires the local quarticities
+/// and overlap structure (Vetter, 2015, Eq. 2.5).
 #[inline]
 pub fn evaluate_barndorff_nielsen_veraart_stochastic_vol_of_vol<S: Real>(
     spec: &BarndorffNielsenVeraartVolOfVolSpec<S>,
 ) -> BarndorffNielsenVeraartVolOfVolMetrics<S> {
-    let v_loc = spec.local_spot_variance.max_val(S::from_f64(1e-4));
-    let rvv = spec
-        .realized_variance_of_variance
-        .max_val(S::from_f64(1e-6));
-    let k_blk = spec.local_window_block_size.max_val(S::from_f64(4.0));
-    let rho_vw = spec
-        .vol_of_vol_leverage_correlation
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
-
-    let bias = S::from_f64(2.0) * v_loc * v_loc / k_blk;
-    let diff = rvv - bias;
-    let qv_vol = S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(1e-8)).sqrt());
-    let rel_vov = qv_vol.sqrt() / v_loc.sqrt();
-    let tail_idx = S::from_f64(3.0)
-        * (S::one() + S::from_f64(0.85) * rel_vov * (S::one() + S::from_f64(0.4) * rho_vw));
+    let v_loc = nonnegative(spec.local_spot_variance);
+    let rvv = nonnegative(spec.realized_variance_of_variance);
+    let k = spec.local_window_block_size;
+    let k = admissible(k, k.val() >= 10.);
+    let bias = mul_ratio(v_loc, v_loc, k * 0.5);
+    let qv_vol = rvv - bias;
+    let rel_vov = nonnegative(qv_vol).sqrt() / admissible(v_loc, v_loc.val() > 0.).sqrt();
 
     BarndorffNielsenVeraartVolOfVolMetrics {
         spot_variance_estimation_bias: bias,
         bias_corrected_integrated_vol_of_vol: qv_vol,
         relative_vol_of_vol_parameter: rel_vov,
-        stochastic_vol_of_vol_tail_index: tail_idx,
+        stochastic_vol_of_vol_tail_index: S::from_f64(f64::NAN),
     }
 }
 
@@ -959,9 +994,9 @@ pub fn evaluate_barndorff_nielsen_veraart_stochastic_vol_of_vol<S: Real>(
 pub struct CorsiMittnikPigorschVoVSpec<S: Real> {
     /// Expected HAR log-realized volatility forecast $\hat{\mu}_{\ln \text{RV}}$ (e.g., `-1.65`).
     pub har_log_rv_forecast: S,
-    /// Lagged squared HAR residual innovation $u_{t-1}^2 > 0$ driving GARCH VoV (e.g., `0.085`).
+    /// Lagged squared HAR residual innovation $u_{t-1}^2 \ge 0$ driving GARCH VoV (e.g., `0.085`).
     pub lagged_har_residual_sq: S,
-    /// Lagged conditional variance of log-RV $h_{t-1}^{\text{VoV}} > 0$ (e.g., `0.068`).
+    /// Lagged conditional variance of log-RV $h_{t-1}^{\text{VoV}} \ge 0$ (e.g., `0.068`).
     pub lagged_vov_variance: S,
     /// Normal-Inverse Gaussian (NIG) tail-steepness parameter $\alpha_{\text{NIG}} > 1$ (e.g., `2.45`).
     pub nig_tail_steepness_alpha: S,
@@ -980,28 +1015,77 @@ pub struct CorsiMittnikPigorschVoVMetrics<S: Real> {
     pub nig_upper_95_rv_bound: S,
 }
 
-/// Evaluates the Corsi et al. (2008) HAR-GARCH-NIG model for the volatility of realized
-/// volatility, capturing strong clustering in the residuals of HAR realized volatility
-/// regressions and non-Gaussian Normal-Inverse Gaussian (NIG) heavy tails.
+// For standardized symmetric NIG let Y|V ~ N(0,V), V ~ IG(1,α²).
+// The change z=α(√V−1/√V) gives density 2φ(z)/(1+V). Pairing ±z
+// maps the whole mixture to a half-normal integral with reciprocal scales.
+fn nig_tail_density<T: Real>(q: T, alpha: T) -> (T, T) {
+    let (mut tail, mut density) = (T::zero(), T::zero());
+    for (u, w) in ql_math::quadrature::gauss_legendre(32).unit_interval() {
+        let z = 10. * u;
+        let x = T::from_f64(z * 0.5) / alpha;
+        let s = x + (x * x + 1.).sqrt();
+        let v = s * s;
+        let weight = T::from_f64(20. * w * z.norm_pdf()) / (v + 1.);
+        let a = -q / s;
+        let b = -q * s;
+        tail += weight * (a.norm_cdf() + v * b.norm_cdf());
+        density += weight * (a.norm_pdf() / s + v * s * b.norm_pdf());
+    }
+    (tail, density)
+}
+
+fn nig_quantile_95<T: Real>(alpha: T) -> T {
+    // At large α, opposite mixture nodes cancel the shape sensitivities.
+    // Invert the expansion of log M(t) = t²/2 + t⁴/(8α²) + t⁶/(16α⁴) + …
+    // once the omitted O(α⁻⁶) term is negligible even in the derivatives.
+    if alpha.val() >= 32768. {
+        let q = 1.6448536269514726;
+        let z = q * q;
+        let u = T::one() / alpha;
+        let c = u * u;
+        return T::from_f64(q) + c * (c * (q * (33. - 8. * z - z * z) / 128.) + q * (z - 3.) / 8.);
+    }
+    // Solve off tape, then lift only the implicit quantile sensitivities.
+    let mut q = 1.6;
+    for _ in 0..5 {
+        let (tail, pdf) = nig_tail_density(q, alpha.val());
+        q += (tail - 0.05) / pdf;
+    }
+    let mut root = T::from_f64(q);
+    if alpha.has_nonzero_derivative_lanes() {
+        for _ in 0..T::newton_lift_steps() {
+            let (tail, pdf) = nig_tail_density(root, alpha);
+            root += (tail - tail.val()) / pdf;
+        }
+    }
+    root
+}
+
+/// HAR-GARCH with standardized symmetric NIG innovations (Corsi et al.,
+/// CFS Working Paper 2005/33, Eq. 24 with zero skew, δ = α). RV denotes realized volatility.
+/// The exponential moment diverges for a conditional scale above α.
 #[inline]
 pub fn evaluate_corsi_mittnik_pigorsch_volatility_of_realized_volatility<S: Real>(
     spec: &CorsiMittnikPigorschVoVSpec<S>,
 ) -> CorsiMittnikPigorschVoVMetrics<S> {
-    let mu_lrv = spec.har_log_rv_forecast;
-    let u2 = spec.lagged_har_residual_sq.max_val(S::from_f64(1e-5));
-    let h_lag = spec.lagged_vov_variance.max_val(S::from_f64(1e-5));
-    let alpha_nig = spec.nig_tail_steepness_alpha.max_val(S::from_f64(1.05));
-
-    let omega = S::from_f64(0.004);
-    let alpha_g = S::from_f64(0.14);
-    let beta_g = S::from_f64(0.80);
-    let h_vov = omega + alpha_g * u2 + beta_g * h_lag;
+    let mu_lrv = finite(spec.har_log_rv_forecast);
+    let u2 = nonnegative(spec.lagged_har_residual_sq);
+    let h_lag = nonnegative(spec.lagged_vov_variance);
+    let alpha = spec.nig_tail_steepness_alpha;
+    let h_vov = S::from_f64(0.004) + u2 * 0.14 + h_lag * 0.80;
     let sig_vov = h_vov.sqrt();
-
-    let nig_kurt_adj = S::one() + S::from_f64(3.0) / (alpha_nig * alpha_nig);
-    let rv_level = (mu_lrv + S::from_f64(0.5) * h_vov * nig_kurt_adj).exp();
-    let q95_mult = S::from_f64(1.645) * (S::one() + S::from_f64(0.35) / alpha_nig);
-    let rv_upper95 = (mu_lrv + q95_mult * sig_vov).exp();
+    let (rv_level, rv_upper95) = if alpha.val() > 1. && alpha.all_lanes_finite() {
+        let level = if sig_vov.val() > alpha.val() {
+            S::from_f64(f64::INFINITY)
+        } else {
+            // Rationalize α²(1−sqrt(1−h/α²)) in the Gaussian limit.
+            let r = sig_vov / alpha;
+            (mu_lrv + h_vov / ((S::one() - r * r).sqrt() + 1.)).exp()
+        };
+        (level, (mu_lrv + nig_quantile_95(alpha) * sig_vov).exp())
+    } else {
+        (S::from_f64(f64::NAN), S::from_f64(f64::NAN))
+    };
 
     CorsiMittnikPigorschVoVMetrics {
         conditional_vov_variance: h_vov,
@@ -1024,7 +1108,7 @@ pub struct McAleerMedeirosHarstSpec<S: Real> {
     pub weekly_realized_vol: S,
     /// Monthly average realized volatility $RV_{t}^{(m)} > 0$ (annualized decimal, e.g., `0.155`).
     pub monthly_realized_vol: S,
-    /// Standardized return transition variable $z_{t} = r_t / \sqrt{RV_t}$ (negative in crash regime, e.g., `-1.45`).
+    /// Standardized daily return $z_t = r_t / \sigma_{t,\mathrm{daily}}$ (negative in crash regime, e.g., `-1.45`).
     pub return_transition_z: S,
     /// Logistic smooth-transition slope $\gamma_{\text{ST}} > 0$ (e.g., `2.20`).
     pub smooth_transition_slope: S,
@@ -1050,11 +1134,11 @@ pub struct McAleerMedeirosHarstMetrics<S: Real> {
 pub fn evaluate_mcaleer_medeiros_multiple_regime_smooth_transition_har<S: Real>(
     spec: &McAleerMedeirosHarstSpec<S>,
 ) -> McAleerMedeirosHarstMetrics<S> {
-    let rv_d = spec.daily_realized_vol.max_val(S::from_f64(1e-3));
-    let rv_w = spec.weekly_realized_vol.max_val(S::from_f64(1e-3));
-    let rv_m = spec.monthly_realized_vol.max_val(S::from_f64(1e-3));
-    let z_ret = spec.return_transition_z;
-    let gam_st = spec.smooth_transition_slope.max_val(S::from_f64(0.10));
+    let rv_d = nonnegative(spec.daily_realized_vol);
+    let rv_w = nonnegative(spec.weekly_realized_vol);
+    let rv_m = nonnegative(spec.monthly_realized_vol);
+    let z_ret = finite(spec.return_transition_z);
+    let gam_st = nonnegative(spec.smooth_transition_slope);
 
     let lin_har = S::from_f64(0.015)
         + S::from_f64(0.38) * rv_d
@@ -1062,7 +1146,13 @@ pub fn evaluate_mcaleer_medeiros_multiple_regime_smooth_transition_har<S: Real>(
         + S::from_f64(0.22) * rv_m;
 
     let c_thresh = S::from_f64(-0.50);
-    let g_weight = S::one() / (S::one() + (gam_st * (z_ret - c_thresh)).exp());
+    let x = gam_st * (z_ret - c_thresh);
+    let g_weight = if x.val() > 0. {
+        let e = (-x).exp();
+        e / (S::one() + e)
+    } else {
+        S::one() / (S::one() + x.exp())
+    };
     let asym_surch = g_weight * (S::from_f64(0.24) * rv_d + S::from_f64(0.14) * rv_w);
     let harst_fcst = lin_har + asym_surch;
 

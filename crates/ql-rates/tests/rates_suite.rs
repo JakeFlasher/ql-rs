@@ -232,6 +232,64 @@ mod rates_suite {
     }
 
     #[test]
+    fn lmm_positive_reset_and_small_displaced_increments_use_the_same_draws() {
+        let rng = ql_mc::PhiloxRng::new(17);
+        for (start, vol) in [(1e-14, 0.2), (1., 1e-20)] {
+            let model = ForwardMarketModel {
+                tenor_times: vec![start, start + 0.5],
+                initial_forwards: vec![1e-20],
+                initial_df_t0: 1.,
+                displacements: vec![1.],
+                volatilities: vec![vol],
+                corr_decay: 0.,
+                corr_floor: 0.,
+                backward_looking_rfr: false,
+            };
+            let f = model.initial_forwards[0];
+            let tau = model.tenor_times[1] - start;
+            let sd = vol * start.sqrt();
+            let expected = (0..16)
+                .map(|p| {
+                    let z = rng.normal4(p, 0)[0];
+                    ((f + 1.) * (sd * z - 0.5 * sd * sd).exp_m1()).max(0.)
+                        * tau
+                        * model.discount_factor_0(1)
+                })
+                .sum::<f64>()
+                / 16.;
+            let price = model.price_caplet_mc(0, f, 16, 17);
+            assert!(
+                (price / expected - 1.).abs() < 1e-13,
+                "{price} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn lmm_perfect_correlation_and_small_positive_deposit_factors() {
+        let mut model = ForwardMarketModel {
+            tenor_times: vec![1., 2., 3.],
+            initial_forwards: vec![0.03, 0.04],
+            initial_df_t0: 1.,
+            displacements: vec![],
+            volatilities: vec![0., 0.2],
+            corr_decay: 0.,
+            corr_floor: 0.,
+            backward_looking_rfr: false,
+        };
+        let rng = ql_mc::PhiloxRng::new(17);
+        let z = rng.normal4(0, 0)[0] + rng.normal4(0, 2)[0];
+        let exact = 0.04 * (0.2 * z - 0.04).exp() * model.discount_factor_0(2);
+        let p = model.price_caplet_mc(1, 0., 1, 17);
+        assert!((p / exact - 1.).abs() < 1e-14, "{p} vs {exact}");
+        // The last reset cancels out of the first payment under the terminal measure.
+        model.volatilities[1] = 0.;
+        model.initial_forwards[1] = -1. + 1e-9;
+        let p = model.price_caplet_mc(0, 0., 1, 17);
+        assert!((p - 0.03 / 1.03).abs() < 1e-15);
+    }
+
+    #[test]
     fn lmm_rfr_caplets_match_forward_and_in_arrears_variances() {
         let (forward, shift, vol, tau) = (0.03, 0.01, 0.25, 0.5);
         for start in [0.0, 1.0] {
@@ -336,6 +394,89 @@ mod rates_suite {
                 let vega = 0.5 * df * rate * 0.5_f64.sqrt() * z;
                 assert!((price.d[0] - vega).abs() < 1e-14 * vega.abs());
             }
+        }
+    }
+
+    #[test]
+    fn lmm_tarn_redeems_once_on_the_first_hit_and_honors_the_width() {
+        let mut m = ForwardMarketModel {
+            tenor_times: vec![0., 1., 2., 3.],
+            initial_forwards: vec![0., 0.625, 0.],
+            initial_df_t0: 1.,
+            displacements: vec![],
+            volatilities: vec![],
+            corr_decay: 0.,
+            corr_floor: 0.,
+            backward_looking_rfr: false,
+        };
+        let mut spec = TarnSpec {
+            notional: 1.,
+            target_coupon: 0.25,
+            fixed_rate: 0.375,
+            gearing: 1.,
+            coupon_floor: -1.,
+            coupon_cap: 1.,
+            smoothing_eps: 0.,
+        };
+        // At the first date the coupon either overshoots or meets the target.
+        // A later negative coupon cannot reactivate the note.
+        for first in [0., 0.125] {
+            m.initial_forwards[0] = first;
+            let pv = price_tarn_lmm(&m, &spec, 1, 17);
+            assert!((pv - 0.25 / (1. + first)).abs() < 1e-15, "{pv}");
+        }
+        m.initial_forwards.fill(0.);
+        spec.target_coupon = 1e-8;
+        for width in [0., 1e-9] {
+            spec.smoothing_eps = width;
+            assert_eq!(price_tarn_lmm(&m, &spec, 1, 17), spec.target_coupon);
+        }
+        // A tiny prior loss leaves the target unmet after a half-unit
+        // coupon. The final loss is still owed even if the balance rounds up.
+        spec.fixed_rate = 0.;
+        spec.target_coupon = 0.5;
+        spec.smoothing_eps = 0.;
+        m.initial_forwards = vec![2f64.powi(-60), -0.5, 0.25];
+        assert!((price_tarn_lmm(&m, &spec, 1, 17) - 0.6).abs() < 1e-15);
+        // Ten decimal coupons reach the target before the first loss.
+        m.tenor_times = (0..=11).map(f64::from).collect();
+        m.initial_forwards = vec![0.; 11];
+        m.initial_forwards[10] = 0.2;
+        spec.fixed_rate = 0.1;
+        spec.target_coupon = 1.;
+        assert!((price_tarn_lmm(&m, &spec, 1, 17) - 1.).abs() < 1e-15);
+    }
+
+    #[test]
+    fn lmm_unsmoothed_range_includes_only_its_lower_endpoint() {
+        let mut m = ForwardMarketModel {
+            tenor_times: vec![0., 1.],
+            initial_forwards: vec![0.],
+            initial_df_t0: 1.,
+            displacements: vec![],
+            volatilities: vec![],
+            corr_decay: 0.,
+            corr_floor: 0.,
+            backward_looking_rfr: false,
+        };
+        let mut spec = CallableRangeAccrualSpec {
+            notional: 1.,
+            coupon_rate: 1.,
+            lower_bound: 0.,
+            upper_bound: 1e-8,
+            call_period_indices: vec![],
+            smoothing_eps: 0.,
+        };
+        for (rate, width, earned) in [
+            (0., 0., 1.),
+            (1e-8, 0., 0.),
+            (5e-9, 1e-9, 1.),
+            (0., 1e-9, 0.5),
+        ] {
+            m.initial_forwards[0] = rate;
+            spec.smoothing_eps = width;
+            let pv = price_callable_range_accrual_lmm(&m, &spec, 1, 17);
+            assert_eq!(pv, earned / (1. + rate));
         }
     }
 
@@ -504,6 +645,51 @@ mod rates_suite {
             let quotes = [(first, 0.01), (next, 0.01)];
             let strip = CalibratedCapletVolCurve::try_bootstrap_bachelier(&c, &c, &quotes).unwrap();
             assert!(strip.caplet_vols.iter().all(|v| (v - 0.01).abs() < 1e-12));
+        }
+    }
+
+    #[test]
+    fn caplet_strip_respects_small_accruals_and_nearly_equal_term_quotes() {
+        let c = DiscountCurve::new(Date::EPOCH, vec![1.], vec![1.]);
+        let fit = |quotes: &[_]| CalibratedCapletVolCurve::try_bootstrap_bachelier(&c, &c, quotes);
+        let short = IborCapFloor::from_schedule(1., 0., &[1., 1_f64.next_up()], true);
+        assert_eq!(short.caplets[0].accrual, f64::EPSILON);
+        let pv = short.price_bachelier(&c, &c, &[1.]);
+        assert_eq!(pv, f64::EPSILON * 0_f64.norm_pdf());
+        let disc = DiscountCurve::new(Date::EPOCH, vec![1.], vec![(-600_f64).exp()]);
+        let mut tiny = IborCapFloor::from_schedule(1e300, 0., &[0.5, 1.], true);
+        tiny.caplets[0].accrual = 1e-200;
+        let expected = 1e100 * 0.01 * (-600_f64).exp() * 0.5_f64.sqrt() * 0_f64.norm_pdf();
+        let pv = tiny.price_bachelier(&disc, &c, &[0.01]);
+        assert!((pv / expected - 1.).abs() < 5e-14);
+        let fit_tiny =
+            CalibratedCapletVolCurve::try_bootstrap_bachelier(&disc, &c, &[(tiny, 0.01)]).unwrap();
+        assert_eq!(fit_tiny.caplet_vols, [0.01]);
+        for vol in [1.3e-12, 2e-12, 1e-10, 0.01] {
+            let first = IborCapFloor::from_schedule(1., vol, &[1., 2.], true);
+            let fit = fit(&[(first, vol)]).unwrap();
+            assert_eq!(fit.caplet_vols, [vol]);
+            assert_eq!(fit.ift_jacobian, [[1.]]);
+        }
+        let q = 0.01_f64;
+        for weight in [1e15, 1e300] {
+            let first = IborCapFloor::from_schedule(weight, 0., &[1., 2.], false);
+            let mut last = IborCapFloor::from_schedule(weight, 0., &[1., 2., 3.], false);
+            last.caplets[1].notional = 1.;
+            for r in [q.next_down(), q.next_up(), 0.01001] {
+                let result = fit(&[(first.clone(), q), (last.clone(), r)]);
+                // ATM normal prices are linear in volatility with slope Nδ√T φ(0).
+                let ratio = weight / 2_f64.sqrt();
+                let expected = r + ratio * (r - q);
+                if expected < 0. {
+                    assert!(result.is_err());
+                } else {
+                    let result = result.unwrap();
+                    assert!((result.caplet_vols[1] / expected - 1.).abs() < 5e-14);
+                    assert!((result.ift_jacobian[1][0] / ratio + 1.).abs() < 5e-15);
+                    assert!((result.ift_jacobian[1][1] / (1. + ratio) - 1.).abs() < 5e-15);
+                }
+            }
         }
     }
 
@@ -848,10 +1034,233 @@ mod rates_suite {
 }
 
 mod rfr_suite {
-    use ql_ad::{Dual, Real};
+    use ql_ad::{Dual, Dual2, Real};
     use ql_curves::FlatForwardCurve;
     use ql_rates::*;
     use ql_time::Date;
+
+    #[test]
+    fn gaussian_caplets_keep_tiny_diffusions_zero_vol_vega_and_negative_strikes() {
+        let c = Dual::<1>::from_value;
+        let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+        let dt = 0.25_f64;
+        let unit = (dt.powi(3) / 3.).sqrt() / std::f64::consts::TAU.sqrt();
+        for sigma in [0., 1e-16, 1e-200] {
+            for cap in [true, false] {
+                let pv = hw1f_rfr_caplet_price(
+                    &curve,
+                    c(0.),
+                    Dual::variable(sigma, 0),
+                    0.,
+                    dt,
+                    c(0.),
+                    c(1.),
+                    cap,
+                    RfrRateType::BackwardLooking,
+                );
+                assert!((pv.val - unit * sigma).abs() <= 1e-14 * unit * sigma);
+                assert!((pv.d[0] - unit).abs() < 2e-15);
+            }
+        }
+        let price = |strike: f64, cap| {
+            hw1f_rfr_caplet_price(
+                &curve,
+                c(0.1),
+                c(0.01),
+                0.,
+                dt,
+                c(strike),
+                c(1.),
+                cap,
+                RfrRateType::BackwardLooking,
+            )
+            .val
+        };
+        // A nonpositive gross strike is always exercised. Tiny additive strikes
+        // also survive conversion to the corresponding gross compounded return.
+        assert_eq!(price(-5., true), 1.25);
+        assert_eq!(price(-5., false), 0.);
+        let deterministic = hw1f_rfr_caplet_price(
+            &curve,
+            c(0.),
+            c(0.),
+            0.,
+            dt,
+            c(-1e-18),
+            c(1e18),
+            true,
+            RfrRateType::ForwardLooking,
+        );
+        assert_eq!(deterministic.val, 0.25);
+    }
+
+    #[test]
+    fn compounded_sofr_keeps_sub_ulp_covariance_on_a_flat_zero_curve() {
+        let c = Dual2::<1>::from_value;
+        let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+        let sigma = Dual2::variable(1e-10, 0);
+        let price = hw1f_sofr_futures_rate_3m(&curve, c(0.), sigma, 0., 0.25);
+        let coefficient = 0.25_f64.powi(2) / 3.;
+        assert!((price.val / 1e-20 - coefficient).abs() < 1e-16);
+        assert!((price.d1[0] / 1e-10 - 2. * coefficient).abs() < 1e-16);
+        assert!((price.d2[0][0] - 2. * coefficient).abs() < 1e-16);
+    }
+
+    #[test]
+    fn time_basis_reprices_in_any_cash_units_and_telescopes_discounted_forwards() {
+        let discount = FlatForwardCurve::new(Date::EPOCH, 0.03);
+        let short = FlatForwardCurve::new(Date::EPOCH, -0.01);
+        let long = FlatForwardCurve::new(Date::EPOCH, 0.04);
+        let mut spec = TenorBasisSwapSpec {
+            notional: 1.,
+            short_leg_times: vec![0.25, 0.5, 0.75, 1.],
+            long_leg_times: vec![0.5, 1.],
+            short_leg_basis_spread: 0.,
+            pay_short_leg: true,
+        };
+        let r = price_tenor_basis_swap(&spec, &discount, &short, &long);
+        spec.short_leg_basis_spread = r.fair_short_basis_spread;
+        for n in [1., 1e-17] {
+            spec.notional = n;
+            let fit = price_tenor_basis_swap(&spec, &discount, &short, &long);
+            assert!((fit.fair_short_basis_spread - r.fair_short_basis_spread).abs() < 2e-16);
+            assert!(fit.npv.abs() < 2e-16 * n);
+        }
+        spec.notional = 1.;
+        spec.short_leg_times = vec![5e-9];
+        spec.long_leg_times = vec![5e-9];
+        let tiny = price_tenor_basis_swap(&spec, &discount, &discount, &discount);
+        assert!((tiny.long_leg_pv - 1.5e-10).abs() < 1e-16);
+        spec.short_leg_times = vec![40., 80.];
+        spec.long_leg_times = vec![80.];
+        let high = FlatForwardCurve::new(Date::EPOCH, 0.4);
+        let longdated = price_tenor_basis_swap(&spec, &high, &high, &high);
+        assert!((longdated.long_leg_pv - (1. - (-32_f64).exp())).abs() < 3e-16);
+        assert!(longdated.fair_short_basis_spread.abs() < 1e-10);
+    }
+
+    #[test]
+    fn fmm_rebonato_is_invariant_to_positive_discount_scaling() {
+        let calc = |df| {
+            price_lyashenko_mercurio_fmm_caplet_and_swaption(&LyashenkoMercurioFmmSpec {
+                notional: 1. / df,
+                exercise_time_t0: 1.,
+                period_accruals: vec![0.5; 2],
+                forward_rates: vec![-0.005; 2],
+                discount_factors: vec![df; 2],
+                fmm_volatilities: vec![0.2; 2],
+                displacement_shift: 0.03,
+                inter_period_correlation_decay: 0.,
+                strike: -0.005,
+                is_payer_or_caplet: true,
+            })
+        };
+        let r = calc(1.);
+        for df in [1., 2_f64.powi(-64)] {
+            let fit = calc(df);
+            assert_eq!(fit.fmm_par_swap_rate, -0.005);
+            assert!((fit.fmm_swaption_effective_black_vol - 0.2).abs() < 1e-15);
+            assert_eq!(fit.fmm_rfr_swaption_npv, r.fmm_rfr_swaption_npv);
+        }
+    }
+
+    #[test]
+    fn fmm_preserves_small_shifted_convexity_and_fixed_sabr_limits() {
+        let report = price_lyashenko_mercurio_fmm_caplet_and_swaption(&LyashenkoMercurioFmmSpec {
+            notional: 1.0,
+            exercise_time_t0: 0.5,
+            period_accruals: vec![0.25],
+            forward_rates: vec![0.0],
+            discount_factors: vec![1.0],
+            fmm_volatilities: vec![1e-10],
+            displacement_shift: 1.0,
+            inter_period_correlation_decay: 0.1,
+            strike: 0.0,
+            is_payer_or_caplet: true,
+        });
+        assert!((report.in_arrears_convexity_adjusted_forward / 1e-20 - 0.125).abs() < 1e-15);
+        let smile = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(
+            &TurfusWillemsRfrInArrearsSmileSpec {
+                accrual_start_t1: -0.25,
+                accrual_end_t2: 0.0,
+                forward_rfr_rate: 0.04,
+                strike_rate: 0.04,
+                discount_factor_t2: 1.,
+                sabr_alpha: 0.2,
+                sabr_beta: 1.,
+                sabr_rho: 0.,
+                sabr_nu: 0.4,
+                hull_white_mean_reversion: 0.03,
+                notional: 1e6,
+            },
+        );
+        assert_eq!(smile.willems_effective_maturity, 0.0);
+        assert_eq!(smile.in_arrears_caplet_pv, 0.0);
+    }
+
+    #[test]
+    fn fmm_caplet_integrates_only_the_remaining_accrual_variance() {
+        let mut spec = LyashenkoMercurioFmmSpec {
+            notional: 1.0,
+            exercise_time_t0: -0.125,
+            period_accruals: vec![0.25],
+            forward_rates: vec![0.04],
+            discount_factors: vec![0.99],
+            fmm_volatilities: vec![0.25],
+            displacement_shift: 0.01,
+            inter_period_correlation_decay: 0.1,
+            strike: 0.04,
+            is_payer_or_caplet: true,
+        };
+        // Integrate ((0.125-t)/0.25)^2 over the remaining 1/8 year.
+        let price = price_lyashenko_mercurio_fmm_caplet_and_swaption(&spec);
+        let expected = 0.25 * ql_vol::black76_price(0.05, 0.05, 0.25, 1. / 96., 0.99, true);
+        assert!((price.backward_looking_rfr_caplet_npv - expected).abs() < 1e-16);
+        assert_eq!(price.forward_looking_caplet_npv, 0.0);
+        spec.exercise_time_t0 = -0.25;
+        let fixed = price_lyashenko_mercurio_fmm_caplet_and_swaption(&spec);
+        assert_eq!(fixed.backward_looking_rfr_caplet_npv, 0.0);
+    }
+
+    #[test]
+    fn fmm_and_willems_retain_the_atm_right_vega_at_zero_volatility() {
+        let c = Dual::<1>::from_value;
+        let vol = Dual::variable(0.0, 0);
+        let fmm = price_lyashenko_mercurio_fmm_caplet_and_swaption(&LyashenkoMercurioFmmSpec {
+            notional: c(1.0),
+            exercise_time_t0: c(1.0),
+            period_accruals: vec![c(0.25)],
+            forward_rates: vec![c(0.04)],
+            discount_factors: vec![c(0.99)],
+            fmm_volatilities: vec![vol],
+            displacement_shift: c(0.0),
+            inter_period_correlation_decay: c(0.1),
+            strike: c(0.04),
+            is_payer_or_caplet: true,
+        });
+        let spec = RfrCapletSpec {
+            notional: c(1.0),
+            forward_rate: c(0.04),
+            strike: c(0.04),
+            tau_0: c(1.0),
+            tau_1: c(1.25),
+            accrual_fraction: c(0.25),
+            discount_tau_1: c(0.99),
+            is_caplet: true,
+            rate_type: RfrRateType::BackwardLooking,
+        };
+        let sabr = willems_backward_sabr_caplet_price(&spec, vol, c(1.), c(0.), c(0.), c(1.));
+        let vega = 0.04 * 0.25 * 0.99 / std::f64::consts::TAU.sqrt();
+        for p in [fmm.forward_looking_caplet_npv, fmm.fmm_rfr_swaption_npv] {
+            assert!((p.d[0] - vega).abs() < 1e-15, "{p:?}");
+        }
+        for p in [sabr, fmm.backward_looking_rfr_caplet_npv] {
+            assert!(
+                (p.d[0] - vega * (1.0 + 0.25_f64 / 3.).sqrt()).abs() < 1e-15,
+                "{p:?}"
+            );
+        }
+    }
 
     #[test]
     fn willems_effective_params_and_limits() {
@@ -864,6 +1273,190 @@ mod rfr_suite {
         assert!((left.alpha_hat - right.alpha_hat).abs() < 1e-11);
         assert!((left.rho_hat - right.rho_hat).abs() < 1e-11);
         assert!((left.nu_hat - right.nu_hat).abs() < 1e-11);
+    }
+
+    #[test]
+    fn willems_in_accrual_smile_matches_hagan_wings_and_fixed_forward() {
+        // Willems (2020), Theorem 4.1 and Appendix B. Strike derivatives from
+        // central differences of the published formula at 80-digit precision.
+        let c = Dual2::<1>::from_value;
+        let vol = willems_backward_sabr_implied_vol(
+            c(0.04),
+            Dual2::variable(0.01, 0),
+            c(-0.15),
+            c(0.10),
+            c(0.07),
+            c(0.5),
+            c(-0.35),
+            c(0.45),
+            c(1.0),
+        );
+        assert!((vol.val - 0.22844706752577756).abs() < 1e-14, "{vol:?}");
+        assert!((vol.d1[0] + 10.468230496541944).abs() < 1e-11);
+        assert!((vol.d2[0][0] - 973.1475274726349).abs() < 1e-9);
+
+        let smile = TurfusWillemsRfrInArrearsSmileSpec {
+            accrual_start_t1: -0.15,
+            accrual_end_t2: 0.10,
+            forward_rfr_rate: 0.04,
+            strike_rate: 0.01,
+            discount_factor_t2: 0.99,
+            sabr_alpha: 0.07,
+            sabr_beta: 0.5,
+            sabr_rho: -0.35,
+            sabr_nu: 0.45,
+            hull_white_mean_reversion: 0.0,
+            notional: 1_000_000.0,
+        };
+        let report = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(&smile);
+        assert!((report.in_arrears_implied_vol - vol.val).abs() < 1e-14);
+        assert!((report.willems_effective_maturity - 0.1 * 0.4_f64.powi(2) / 3.).abs() < 1e-15);
+        let atm = TurfusWillemsRfrInArrearsSmileSpec {
+            strike_rate: 0.04,
+            ..smile
+        };
+        let report = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(&atm);
+        assert_eq!(report.forward_looking_caplet_pv, 0.0);
+        assert!(report.in_arrears_caplet_pv > 0.0);
+        let deterministic = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(
+            &TurfusWillemsRfrInArrearsSmileSpec {
+                sabr_alpha: 0.0,
+                ..atm
+            },
+        );
+        assert_eq!(deterministic.in_arrears_caplet_pv, 0.0);
+    }
+
+    #[test]
+    fn rfr_decay_and_option_values_keep_small_positive_variance() {
+        let backward = RfrRateType::BackwardLooking;
+        for dt in [0.25, 2.0] {
+            let t = rfr_effective_variance_time(0.5, 0.5 + dt, 100_000.0, backward);
+            assert!((t - (0.5 + dt / 200_001.0)).abs() < 1e-15, "{t}");
+        }
+        let spec = RfrCapletSpec {
+            notional: 1.0,
+            forward_rate: 0.04,
+            strike: 0.04,
+            tau_0: 0.75,
+            tau_1: 1.5,
+            accrual_fraction: 0.75,
+            discount_tau_1: 0.99,
+            is_caplet: true,
+            rate_type: backward,
+        };
+        let normal = price_rfr_caplet_bachelier(&spec, 1e-16, 1.0);
+        assert!((normal / 1e-16 - 0.75 * 0.99 / std::f64::consts::TAU.sqrt()).abs() < 1e-15);
+        for rate_type in [backward, RfrRateType::ForwardLooking] {
+            let spec = RfrCapletSpec { rate_type, ..spec };
+            let strikes = [0.0, 0.035, 0.05];
+            let strip =
+                willems_backward_sabr_caplet_strip(&spec, &strikes, 0.07, 0.5, -0.35, 0.45, 1.);
+            assert!((strip[0] - 0.75 * 0.99 * 0.04).abs() < 1e-15);
+            for (&strike, &value) in strikes.iter().zip(&strip) {
+                let direct = willems_backward_sabr_caplet_price(
+                    &RfrCapletSpec { strike, ..spec },
+                    0.07,
+                    0.5,
+                    -0.35,
+                    0.45,
+                    1.,
+                );
+                assert_eq!(value, direct);
+            }
+        }
+    }
+
+    #[test]
+    fn cirpp_deterministic_convexity_is_zero_and_positive_moments_can_explode() {
+        let curve = FlatForwardCurve::new(Date::EPOCH, 0.03);
+        let spec = CirppSofrFuturesSpec {
+            start_time: 30.,
+            end_time: 30.25,
+            x0: 0.02,
+            b_drift: 0.005,
+            beta_mean_reversion: 0.25,
+            sigma: 0.,
+        };
+        let zero = price_cirpp_sofr_futures(&spec, &curve);
+        assert_eq!(zero.convexity_adjustment_1m, 0.);
+        assert_eq!(zero.convexity_adjustment_3m, 0.);
+        assert_eq!(zero.futures_rate_3m_compounded, zero.ois_forward_rate);
+        // The positive Riccati flow has crossed its first pole by year four.
+        let exploded = price_cirpp_sofr_futures(
+            &CirppSofrFuturesSpec {
+                start_time: 0.,
+                end_time: 4.,
+                sigma: 1.,
+                ..spec
+            },
+            &curve,
+        );
+        assert!(!exploded.futures_rate_3m_compounded.is_finite());
+        assert!(exploded.futures_rate_1m_arithmetic.is_finite());
+    }
+
+    #[test]
+    fn cirpp_sofr_futures_preserve_shift_and_volatility_jets() {
+        // Independent Riccati power-series integration of B' = v - beta B
+        // + sigma^2 B^2/2, A' = b B (Fontana, 2023, sections 5–6).
+        let c = Dual2::<1>::from_value;
+        let curve = FlatForwardCurve::new(Date::EPOCH, c(0.03));
+        for (sigma, shift, f1, f3, delta, gamma) in [
+            (
+                0.,
+                0.0025,
+                0.03,
+                0.030112781778135755,
+                0.,
+                0.009305210123002398,
+            ),
+            (
+                1e-8,
+                0.0025,
+                0.03,
+                0.030112781778135755,
+                9.305210123002398e-11,
+                0.009305210123002398,
+            ),
+            (
+                0.25 / 2_f64.sqrt(),
+                0.0025262988746117604,
+                0.030105195498447042,
+                0.030257836188840582,
+                0.001637281085248595,
+                0.009175796054244843,
+            ),
+            (
+                0.5,
+                0.002704685684994672,
+                0.03081874273997869,
+                0.031254933018423366,
+                0.004487868270105815,
+                0.008355382610341711,
+            ),
+        ] {
+            let v = price_cirpp_sofr_futures(
+                &CirppSofrFuturesSpec {
+                    start_time: 0.5,
+                    end_time: 0.75,
+                    x0: c(0.02),
+                    b_drift: c(0.005),
+                    beta_mean_reversion: c(0.25),
+                    sigma: Dual2::variable(sigma, 0),
+                },
+                &curve,
+            );
+            assert!(
+                (v.shift_integral_l.val - shift).abs() < 2e-15,
+                "{sigma}: {v:?}"
+            );
+            assert!((v.futures_rate_1m_arithmetic.val - f1).abs() < 5e-15);
+            let price = v.futures_rate_3m_compounded;
+            assert!((price.val - f3).abs() < 5e-15);
+            assert!((price.d1[0] - delta).abs() < 1e-13, "{sigma}: {price:?}");
+            assert!((price.d2[0][0] - gamma).abs() < 1e-12, "{sigma}: {price:?}");
+        }
     }
 
     #[test]
@@ -1486,13 +2079,12 @@ fn swaption_atm_tiny_black76_curve_rate_second_order_jets() {
     let rate = 0.03_f64;
     let df0 = (-rate).exp();
     let df1 = (-2.0 * rate).exp();
-    // Forward-dual division uses a reciprocal multiply; use the same rounded
-    // primal when pinning the strike exactly at ATM.
-    let forward = df0 * (1.0 / df1) - 1.0;
+    let s1 = df0 / df1;
+    let forward = s1 - 1.0;
+    let scalar_curve = FlatForwardCurve::new(date, rate);
     let shift = 1.0;
     let notional = 1e6;
     let c = (2.0 * std::f64::consts::PI).sqrt().recip();
-    let s1 = df0 / df1;
     let s2 = s1;
     let a = df1;
     let a1 = -2.0 * a;
@@ -1522,6 +2114,10 @@ fn swaption_atm_tiny_black76_curve_rate_second_order_jets() {
             let vol_ad = Dual2::<2>::variable(vol, 1);
             let curve = FlatForwardCurve::new(date, rate_ad);
             let got = swaption.price_shifted_black76(&curve, &curve, vol_ad, shift);
+            assert_eq!(
+                got.val,
+                swaption.price_shifted_black76(&scalar_curve, &scalar_curve, vol, shift)
+            );
 
             let st2 = vol * vol;
             let erf_series = 1.0 - st2 / 24.0;
@@ -1556,6 +2152,35 @@ fn swaption_atm_tiny_black76_curve_rate_second_order_jets() {
             );
         }
     }
+}
+
+#[test]
+fn shifted_one_period_swaption_preserves_the_unshifted_rate_gap() {
+    use ql_curves::FlatForwardCurve;
+    use ql_rates::{EuropeanSwaption, IborCapFloor, SwaptionSettlement};
+    use ql_time::Date;
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let shift = 1e16;
+    let vol = 0.01 / shift;
+    let price = |is_payer| {
+        let s = EuropeanSwaption {
+            notional: 1.,
+            strike: 0.01,
+            expiry: 1.,
+            swap_times: vec![1., 2.],
+            is_payer,
+            settlement: SwaptionSettlement::Physical,
+        };
+        let p = s
+            .try_price_shifted_black76(&curve, &curve, vol, shift)
+            .unwrap();
+        let cap = IborCapFloor::from_schedule(1., s.strike, &s.swap_times, is_payer);
+        assert!(p > 0.);
+        assert_eq!(p, cap.price_shifted_black76(&curve, &curve, &[vol], shift));
+        assert_eq!(p, s.price_shifted_black76(&curve, &curve, vol, shift));
+        p
+    };
+    assert!((price(true) - price(false) + 0.01).abs() < 1e-16);
 }
 
 #[test]
@@ -1608,6 +2233,36 @@ mod checked_rates {
             smoothing_eps: 1e-4,
             kind,
         }
+    }
+
+    #[test]
+    fn ratchet_deflator_uses_the_full_variance_of_the_short_rate_integral() {
+        // With inactive bounds, the coupon's spread derivative is fixed cash.
+        // Isolate the last coupon on the same antithetic paths. Their geometric
+        // mean removes the centered Gaussian shocks exactly.
+        let c = Dual::<1>::from_value;
+        let curve = FlatForwardCurve::new(Date::EPOCH, c(0.03));
+        let sigma = 0.08;
+        let model = HullWhite1F {
+            a: c(0.),
+            sigma: c(sigma),
+        };
+        let mut spec = ratchet_spec(PathDependentCapFloorKind::Ratchet);
+        spec.notional = c(1.);
+        spec.period_times = vec![1., 2., 3.];
+        spec.spread = Dual::variable(0., 0);
+        spec.max_step_down = c(10.);
+        spec.max_step_up = c(10.);
+        let paths = |spec: &StickyRatchetCapFloorSpec<Dual<1>>| {
+            price_sticky_ratchet_capfloor_hw1f(spec, &model, &curve, &curve, 2, 19).1
+        };
+        let full = paths(&spec);
+        spec.period_times.pop();
+        let prefix = paths(&spec);
+        let last = |i: usize| full[i].d[0] - prefix[i].d[0];
+        // At a=0, Var[int_0^2 sigma*(3-u) dW_u] = sigma² * (3³ - 1³) / 3.
+        let expected = (-0.09 - sigma * sigma * 26. / 6.).exp();
+        assert!(((last(0) * last(1)).sqrt() - expected).abs() < 1e-13);
     }
 
     #[test]
@@ -1740,8 +2395,8 @@ mod checked_rates {
         let mut residual = -T::one();
         let mut previous = t0;
         for (i, ti) in s.swap_payment_times.iter().enumerate() {
-            let tau = (ti.val() - t0).max(1e-6);
-            let coupon = s.fixed_strike * (ti.val() - previous).max(1e-6)
+            let tau = ti.val() - t0;
+            let coupon = s.fixed_strike * (ti.val() - previous)
                 + if i + 1 == s.swap_payment_times.len() {
                     T::one()
                 } else {
@@ -1776,16 +2431,18 @@ mod checked_rates {
             assert!(report.critical_y_star_at_mean.abs() > 1e6);
             assert!(critical_residual(&s, report.critical_y_star_at_mean).abs() <= 1e-11);
         }
-        let s = twist_spec(Dual2::<1>::variable(0.03, 0), &[2.0, 3.0, 4.0]);
-        let root = try_price_brigo_mercurio_g2_twist_and_swaption(&s)
-            .unwrap()
-            .critical_y_star_at_mean;
-        let residual = critical_residual(&s, root);
-        assert!(root.all_lanes_finite() && residual.all_lanes_finite());
-        assert!(root.d1[0].abs() > 1.0);
-        assert!(residual.val.abs() <= 1e-11);
-        assert!(residual.d1[0].abs() < 1e-10);
-        assert!(residual.d2[0][0].abs() < 1e-9);
+        for k in [-0.01, 0.03] {
+            let s = twist_spec(Dual2::<1>::variable(k, 0), &[2.0, 3.0, 4.0]);
+            let root = try_price_brigo_mercurio_g2_twist_and_swaption(&s)
+                .unwrap()
+                .critical_y_star_at_mean;
+            let residual = critical_residual(&s, root);
+            assert!(root.all_lanes_finite() && residual.all_lanes_finite());
+            assert!(root.d1[0].abs() > 1.0);
+            assert!(residual.val.abs() <= 1e-11);
+            assert!(residual.d1[0].abs() < 1e-10);
+            assert!(residual.d2[0][0].abs() < 1e-9);
+        }
         for s in [
             twist_spec(0.02, &[]),
             twist_spec(-2.0, &[2.0]),
@@ -1794,6 +2451,120 @@ mod checked_rates {
         ] {
             assert!(try_price_brigo_mercurio_g2_twist_and_swaption(&s).is_err());
         }
+    }
+    #[test]
+    fn g2_twist_preserves_physical_dates_and_the_terminal_signed_coupon() {
+        for strike in [-0.01, 0.03] {
+            let mut s = twist_spec(strike, &[1., 2., 3., 4., 5.]);
+            s.sigma = 0.15;
+            s.eta = 0.12;
+            s.flat_zero_rate = strike;
+            let with_marker = price_brigo_mercurio_g2_twist_and_swaption(&s);
+            assert!(critical_residual(&s, with_marker.critical_y_star_at_mean).abs() < 1e-12);
+            s.swap_payment_times.remove(0);
+            let live = try_price_brigo_mercurio_g2_twist_and_swaption(&s).unwrap();
+            let underlying = (-strike).exp()
+                - (-5. * strike).exp()
+                - strike * (2..=5).map(|t| (-strike * t as f64).exp()).sum::<f64>();
+            assert!((live.underlying_swap_pv - underlying).abs() < 2e-15);
+            assert!(
+                (live.payer_swaption_pv - live.receiver_swaption_pv - underlying).abs() < 2e-14
+            );
+            assert!(live.payer_swaption_pv > 0. && live.receiver_swaption_pv > 0.);
+            assert_eq!(live.payer_swaption_pv, with_marker.payer_swaption_pv);
+            assert_eq!(live.receiver_swaption_pv, with_marker.receiver_swaption_pv);
+            assert_eq!(
+                live.critical_y_star_at_mean,
+                with_marker.critical_y_star_at_mean
+            );
+            assert_eq!(
+                live.zero_rate_2y_10y_correlation,
+                with_marker.zero_rate_2y_10y_correlation
+            );
+        }
+        let mut s = twist_spec(0.03, &[1.]);
+        assert!(try_price_brigo_mercurio_g2_twist_and_swaption(&s).is_err());
+        s.swap_payment_times = vec![2.];
+        for rho in [1.01, -1.01] {
+            s.rho = rho;
+            assert!(try_price_brigo_mercurio_g2_twist_and_swaption(&s).is_err());
+        }
+    }
+
+    #[test]
+    fn g2_twist_zero_and_correlated_limits_follow_exact_bond_options() {
+        use ql_ad::Real;
+        let mut s = twist_spec(0., &[2.]);
+        s.flat_zero_rate = 0.;
+        s.a = 0.;
+        s.b = 0.;
+        for (t, sigma, eta, rho) in [
+            (0., 0.01, 0.015, -0.4),
+            (1., 0., 0., -0.4),
+            (1., 0.01, 0.01, -1.),
+            (1., 0.01, 0.015, -0.999999),
+            (1., 0.01, 0.015, 0.999999),
+            (1., 0., 0.01, 1.),
+            (1., 1e-200, 1e-200, 1.),
+            (1e-14, 0.01, 0., 0.),
+        ] {
+            s.option_expiry = t;
+            s.swap_payment_times = vec![1. + t];
+            s.sigma = sigma;
+            s.eta = eta;
+            s.rho = rho;
+            let q = try_price_brigo_mercurio_g2_twist_and_swaption(&s).unwrap();
+            let width =
+                t.sqrt() * (eta + rho * sigma).hypot(sigma * ((1. - rho) * (1. + rho)).sqrt());
+            let expected = if width < 1e-7 {
+                width * 0_f64.norm_pdf()
+            } else {
+                2. * (width * 0.5).norm_cdf() - 1.
+            };
+            for pv in [q.payer_swaption_pv, q.receiver_swaption_pv] {
+                if width == 0. {
+                    assert_eq!(pv, 0.);
+                } else {
+                    assert!(
+                        (pv / expected - 1.).abs() < 1e-12,
+                        "{t} {sigma} {eta} {rho}: {pv} vs {expected}"
+                    );
+                }
+            }
+            assert_eq!(q.sigma_x_expiry, sigma * t.sqrt());
+            assert_eq!(q.sigma_y_expiry, eta * t.sqrt());
+            assert_eq!(
+                q.corr_xy_expiry,
+                if t == 0. || sigma == 0. || eta == 0. {
+                    0.
+                } else {
+                    rho
+                }
+            );
+            assert_eq!(q.yield_twist_correlation, if width == 0. { 0. } else { 1. });
+        }
+    }
+
+    #[test]
+    fn g2_twist_reports_fixed_and_schedule_tenor_correlations_separately() {
+        let s = twist_spec(0.03, &[2., 3.]);
+        let r = try_price_brigo_mercurio_g2_twist_and_swaption(&s).unwrap();
+        let b = |k: f64, t: f64| -(-k * t).exp_m1() / k;
+        let cov = |u: f64, v: f64| {
+            let (x, y) = (s.sigma * b(s.a, u), s.eta * b(s.b, u));
+            let (z, w) = (s.sigma * b(s.a, v), s.eta * b(s.b, v));
+            x * z * b(2. * s.a, 1.)
+                + y * w * b(2. * s.b, 1.)
+                + s.rho * (x * w + y * z) * b(s.a + s.b, 1.)
+        };
+        let corr = |u, v| cov(u, v) / (cov(u, u) * cov(v, v)).sqrt();
+        assert!((r.zero_rate_2y_10y_correlation - corr(2., 10.)).abs() < 2e-15);
+        assert!((r.yield_twist_correlation - corr(2., 3.)).abs() < 2e-15);
+        let mut tiny = s;
+        tiny.sigma *= 1e-150;
+        tiny.eta *= 1e-150;
+        let q = try_price_brigo_mercurio_g2_twist_and_swaption(&tiny).unwrap();
+        assert!((r.zero_rate_2y_10y_correlation - q.zero_rate_2y_10y_correlation).abs() < 2e-15);
     }
 }
 
@@ -5166,14 +5937,14 @@ fn g2_extreme_seed_v_fn_and_twist_swaption_hessian_and_primal_parity() {
 }
 
 #[test]
-fn g2_twist_swaption_rolls_back_tape_on_negative_strike_error() {
+fn g2_twist_swaption_rolls_back_tape_on_nonpositive_redemption() {
     use ql_ad::{Real, TapeScope, TapeVar};
     use ql_rates::{
         BrigoMercurioG2TwistSwaptionSpec, try_price_brigo_mercurio_g2_twist_and_swaption,
     };
 
     let guard = TapeScope::guard();
-    let k_tv = TapeScope::with_active(|t| t.input(-0.01));
+    let k_tv = TapeScope::with_active(|t| t.input(-1.01));
     let before = TapeScope::with_active(|t| t.len());
     let c = TapeVar::from_f64;
     let res = try_price_brigo_mercurio_g2_twist_and_swaption(&BrigoMercurioG2TwistSwaptionSpec {
@@ -5557,4 +6328,816 @@ fn linear_tsr_cms_dual_curve_single_curve_reduction_basis_and_ad() {
     ));
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard_err.stop());
+}
+
+#[test]
+fn zero_shifted_forwards_give_a_deterministic_multi_period_swaption() {
+    let report = ql_rates::price_lyashenko_mercurio_fmm_caplet_and_swaption(
+        &ql_rates::LyashenkoMercurioFmmSpec {
+            notional: 100.,
+            exercise_time_t0: 1.,
+            period_accruals: vec![0.5; 2],
+            forward_rates: vec![-0.01; 2],
+            discount_factors: vec![1.; 2],
+            fmm_volatilities: vec![0.2; 2],
+            displacement_shift: 0.01,
+            inter_period_correlation_decay: 0.,
+            strike: 0.,
+            is_payer_or_caplet: false,
+        },
+    );
+    assert_eq!(report.fmm_par_swap_rate, -0.01);
+    assert_eq!(report.fmm_swaption_effective_black_vol, 0.);
+    assert_eq!(report.fmm_rfr_swaption_npv, 1.);
+}
+
+mod cheyette_projection_limits {
+    use ql_ad::{Dual2, Real, TapeScope};
+    use ql_curves::FlatForwardCurve;
+    use ql_rates::{
+        Cheyette1F, CheyetteSwaptionSpec, EuropeanSwaption,
+        PiterbargQuasiGaussianAmortizingSwaptionSpec as Spec, SwaptionSettlement,
+        calibrate_cheyette_coterminal_ad_typed, price_cheyette_swaption_markov_projection,
+        price_piterbarg_quasi_gaussian_amortizing_swaption as price,
+    };
+    use ql_time::Date;
+
+    fn two_date<T: Real>(strike: T, n: T, sigma: T) -> Spec<T> {
+        Spec {
+            option_expiry: 1.,
+            second_exercise_time: Some(2.),
+            swap_times: vec![1., 2., 3.],
+            period_notionals: vec![n, n],
+            strike,
+            mean_reversion: T::zero(),
+            sigma0: sigma,
+            local_vol_skew_b: T::from_f64(-1.),
+            cms_pay_delay: 0.,
+            is_payer: true,
+        }
+    }
+
+    #[test]
+    fn one_coupon_slope_and_curvature_match_the_gross_forward() {
+        type D = Dual2<1>;
+        for r in [-0.04, 0.05, 1e-20] {
+            let rate = D::variable(r, 0);
+            let disc = FlatForwardCurve::new(Date::EPOCH, D::from_value(-0.02));
+            let fwd = FlatForwardCurve::new(Date::EPOCH, rate);
+            let strike = rate.exp_m1();
+            let mut s = two_date(strike, D::one(), D::from_value(0.01));
+            s.period_notionals.pop();
+            s.swap_times.pop();
+            s.second_exercise_time = None;
+            let v = price(&s, &disc, &fwd);
+            let m = price_cheyette_swaption_markov_projection(
+                &CheyetteSwaptionSpec {
+                    notional: D::one(),
+                    strike,
+                    option_expiry: 1.,
+                    payment_times: vec![2.],
+                    mean_reversion: D::zero(),
+                    sigma0: s.sigma0,
+                    skew_b: D::zero(),
+                    is_payer: true,
+                },
+                &fwd,
+            );
+            // S(x) = exp(r+x) - 1, so S'' / (S')² = exp(-r).
+            assert!((m.effective_skew.val - (-r).exp()).abs() < 2e-14);
+            assert!((v.amortizing_forward_swap_rate.val / strike.val - 1.).abs() < 1e-14);
+            for vol in [v.effective_normal_vol, m.effective_normal_vol] {
+                for x in [vol.val, vol.d1[0], vol.d2[0][0]] {
+                    assert!((x - 0.01 * r.exp()).abs() < 2e-15, "{vol:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_normal_exercise_matches_split_gaussian_integration_and_risk() {
+        type D = Dual2<1>;
+        let curve = FlatForwardCurve::new(Date::EPOCH, D::zero());
+        // Direct 72-digit integration of max(2(sigma z-K)+, E[(sigma(z+U)-K)+ | z]).
+        // The local skew cancels the unit bond curvature on this two-year swap.
+        for n in [1e-18, 1., 1e12] {
+            for (strike, expected) in [
+                (-0.005, 0.023330978349550894),
+                (0., 0.018041257830935026),
+                (0.007, 0.012128595619883109),
+            ] {
+                let spec = two_date(
+                    D::variable(strike, 0),
+                    D::from_value(n),
+                    D::from_value(0.02),
+                );
+                let b = price(&spec, &curve, &curve).bermudan_amortizing_npv / n;
+                assert!((b.val - expected).abs() < 2e-14, "{b:?}");
+                if strike == 0. {
+                    assert!((b.d1[0] + 0.9678057931802781).abs() < 2e-12);
+                    assert!((b.d2[0][0] - 35.908734497372).abs() < 2e-10);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deterministic_swaptions_and_zero_state_diffusion_have_no_phantom_variance() {
+        let c = FlatForwardCurve::new(Date::EPOCH, 0.);
+        for strike in [-0.01, 0., 0.01] {
+            let s = two_date(strike, 1., 0.);
+            let v = price(&s, &c, &c);
+            assert_eq!(v.effective_normal_vol, 0.);
+            assert_eq!(v.european_amortizing_npv, 2. * (-strike).max(0.));
+            assert_eq!(v.bermudan_amortizing_npv, v.european_amortizing_npv);
+            let m = price_cheyette_swaption_markov_projection(
+                &CheyetteSwaptionSpec {
+                    notional: 1.,
+                    strike,
+                    option_expiry: 0.,
+                    payment_times: vec![1., 2.],
+                    mean_reversion: 0.,
+                    sigma0: 0.,
+                    skew_b: 0.,
+                    is_payer: true,
+                },
+                &c,
+            );
+            assert_eq!(m.npv, v.european_amortizing_npv);
+        }
+        let m = Cheyette1F { mu: 0.03 };
+        assert_eq!(
+            m.simulate_short_rate_call(1., 0., 32, 10, 42, |_, _| (0., 0., 0., 0.)),
+            0.
+        );
+    }
+
+    #[test]
+    fn checked_cascade_rejects_impossible_variance_and_keeps_small_quotes_live() {
+        let swap = |expiry| EuropeanSwaption {
+            expiry,
+            swap_times: vec![expiry, 3.],
+            notional: 1.,
+            strike: 0.,
+            is_payer: true,
+            settlement: SwaptionSettlement::Physical,
+        };
+        type D = Dual2<1>;
+        let c = FlatForwardCurve::new(Date::EPOCH, D::zero());
+        for v in [0., 1e-200, 1e-20] {
+            let fit = calibrate_cheyette_coterminal_ad_typed(
+                &c,
+                D::zero(),
+                &[swap(1.)],
+                &[D::variable(v, 0)],
+            )
+            .unwrap();
+            assert_eq!(fit.piecewise_sigmas[0].val, v);
+            assert_eq!(fit.piecewise_sigmas[0].d1, [1.]);
+        }
+        let _guard = TapeScope::guard_with_hessian();
+        let c = FlatForwardCurve::new(Date::EPOCH, TapeScope::with_active(|t| t.input(0.)));
+        let v = TapeScope::with_active(|t| t.input(0.02));
+        let z = ql_ad::TapeVar::zero();
+        TapeScope::set_mark();
+        let stamp = || TapeScope::with_active(|t| (t.len(), t.mark()));
+        let before = stamp();
+        assert!(
+            calibrate_cheyette_coterminal_ad_typed(&c, z, &[swap(1.), swap(2.)], &[v, z]).is_err()
+        );
+        assert_eq!(stamp(), before);
+    }
+    #[test]
+    fn atm_zero_vol_bermudan_keeps_the_fixed_strike_right_vega() {
+        type D = Dual2<1>;
+        let c = FlatForwardCurve::new(Date::EPOCH, D::zero());
+        let s = two_date(D::zero(), D::one(), D::variable(0., 0));
+        let v = price(&s, &c, &c);
+        assert_eq!(v.bermudan_amortizing_npv.val, 0.);
+        assert!(
+            (v.bermudan_amortizing_npv.d1[0] - 0.018041257830935026 / 0.02).abs() < 2e-13,
+            "{v:?}"
+        );
+    }
+    #[test]
+    fn local_variance_is_continuous_on_the_flat_gaussian_limit() {
+        type D = Dual2<1>;
+        let w = D::variable(0., 0);
+        let x = Cheyette1F::explicit_local_variance_first_order(
+            D::from_value(0.03),
+            D::zero(),
+            w,
+            D::from_value(0.04),
+            D::zero(),
+            D::zero(),
+        );
+        assert_eq!(x.val, 0.04);
+        assert_eq!(x.d1, [0.06]);
+        let m = Cheyette1F {
+            mu: D::from_value(0.02),
+        };
+        let c = FlatForwardCurve::new(Date::EPOCH, D::variable(900., 0));
+        let b = m.discount_bond(&c, 1., 1., w, w);
+        assert_eq!((b.val, b.d1, b.d2), (1., [0.], [[0.]]));
+    }
+    #[test]
+    fn third_order_cheyette_correction_equals_the_cube_of_total_variance_slope() {
+        let (mu, k, w, dt, dk, dkk) = (0.07, 0.008, 4.2e-4, 1.9e-4, -0.025, 0.45);
+        let first = Cheyette1F::explicit_local_variance_first_order(mu, k, w, dt, dk, dkk);
+        let third = Cheyette1F::explicit_local_variance_third_order(mu, k, w, dt, dk, dkk);
+        assert!(
+            (third - first - dk * dk * dk).abs() < 1e-18,
+            "{first} vs {third}"
+        );
+    }
+    #[test]
+    fn full_range_recovers_discounted_cash_for_any_state_volatility() {
+        use ql_models::HullWhite1F;
+        use ql_rates::{CallableRangeAccrualSpec, price_callable_range_accrual_hw1f};
+        type D = Dual2<1>;
+        let c = FlatForwardCurve::new(Date::EPOCH, D::from_value(-0.02));
+        let s = CallableRangeAccrualSpec {
+            notional: D::from_value(2.),
+            coupon_rate: D::from_value(0.04),
+            lower_bound: D::from_value(-10.),
+            upper_bound: D::from_value(10.),
+            call_period_indices: vec![1],
+            smoothing_eps: 1e-4,
+        };
+        for sigma in [0., 0.02, 0.25, 1.] {
+            let model = HullWhite1F {
+                a: D::zero(),
+                sigma: D::variable(sigma, 0),
+            };
+            let (_, non, _) = price_callable_range_accrual_hw1f(&model, &c, &c, &s, 2);
+            assert!((non.val - 0.08 * 0.04_f64.exp()).abs() < 2e-15, "{non:?}");
+            assert!(
+                non.d1[0].abs() < 2e-15 && non.d2[0][0].abs() < 2e-15,
+                "{non:?}"
+            );
+        }
+    }
+}
+
+mod forward_coupon_limits {
+    use ql_ad::{Dual2, Real};
+    use ql_curves::{DiscountCurve, FlatForwardCurve};
+    use ql_models::HullWhite1F;
+    use ql_rates::{
+        CalibratedCapletVolCurve, EuropeanSwaption, IborCapFloor, PathDependentCapFloorKind,
+        RangeAccrualSpec, StickyRatchetCapFloorSpec, SwaptionSettlement,
+        price_range_accrual_coupon, price_sticky_ratchet_capfloor_hw1f,
+    };
+    use ql_time::Date;
+
+    fn one_coupon(n: f64, strike: f64, pay: bool) -> EuropeanSwaption {
+        EuropeanSwaption {
+            notional: n,
+            strike,
+            expiry: 1.,
+            swap_times: vec![1., 2.],
+            is_payer: pay,
+            settlement: SwaptionSettlement::Physical,
+        }
+    }
+    #[test]
+    fn one_coupon_parity_recovers_sub_ulp_interest_in_price_and_gamma() {
+        type D = Dual2<1>;
+        for r in [-1e-20, 1e-20] {
+            let rate = D::variable(r, 0);
+            let d = FlatForwardCurve::new(Date::EPOCH, D::from_value(-0.02));
+            let f = FlatForwardCurve::new(Date::EPOCH, rate);
+            let normal = D::from_value(1e-20);
+            let price = |pay| {
+                let s = one_coupon(1., 0., pay);
+                let c = IborCapFloor::from_schedule(1., 0., &s.swap_times, pay);
+                let p = s.try_price_bachelier(&d, &f, normal).unwrap();
+                let q = c.price_bachelier(&d, &f, &[normal]);
+                for v in [p, q] {
+                    let z = if pay { r.signum() } else { -r.signum() };
+                    assert!(
+                        (v.val / normal.val - 0.04_f64.exp() * (z * z.norm_cdf() + z.norm_pdf()))
+                            .abs()
+                            < 3e-15,
+                        "{v:?}"
+                    );
+                    assert!(
+                        (v.d2[0][0] * normal.val - 0.04_f64.exp() * z.norm_pdf()).abs() < 2e-15
+                    );
+                }
+                (p, q)
+            };
+            let (pc, cc) = price(true);
+            let (pp, cp) = price(false);
+            for spread in [pc - pp, cc - cp] {
+                assert!((spread.val / r - 0.04_f64.exp()).abs() < 3e-15);
+                assert!((spread.d1[0] - 0.04_f64.exp()).abs() < 3e-15);
+            }
+        }
+    }
+    #[test]
+    fn annuity_scales_gaussian_and_black_tails_before_underflow() {
+        type D = Dual2<1>;
+        let c = FlatForwardCurve::new(Date::EPOCH, D::zero());
+        // Direct high-precision normal integrals at d=-40 and Black log-moneyness -40 sigma.
+        for n in [-1e300, 1e300] {
+            for (strike, vol, oracle, black) in [
+                (
+                    40.,
+                    1.,
+                    [
+                        9.128344722912972e-52,
+                        1.463270250838303e-48,
+                        2.341232401341285e-45,
+                    ],
+                    false,
+                ),
+                (
+                    1.,
+                    std::f64::consts::LN_2 / 40.,
+                    [
+                        2.2369497009003123e-53,
+                        2.0692989607478057e-48,
+                        1.9106350135784827e-43,
+                    ],
+                    true,
+                ),
+            ] {
+                let s = one_coupon(n, strike, true);
+                let cap = IborCapFloor::from_schedule(n, strike, &s.swap_times, true);
+                let v = D::variable(vol, 0);
+                let quotes = if black {
+                    [
+                        s.try_price_shifted_black76(&c, &c, v, 1.).unwrap(),
+                        s.price_shifted_black76(&c, &c, v, 1.),
+                        cap.price_shifted_black76(&c, &c, &[v], 1.),
+                    ]
+                } else {
+                    [
+                        s.try_price_bachelier(&c, &c, v).unwrap(),
+                        s.price_bachelier(&c, &c, v),
+                        cap.price_bachelier(&c, &c, &[v]),
+                    ]
+                };
+                for p in quotes {
+                    for (a, b) in [p.val, p.d1[0], p.d2[0][0]].into_iter().zip(oracle) {
+                        assert!((a / b - n.signum()).abs() < 2e-12, "{p:?}");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn individually_finite_large_weights_preserve_atm_prices() {
+        let c = FlatForwardCurve::new(Date::EPOCH, 0.);
+        let mut s = one_coupon(1e308, 0., true);
+        s.swap_times[1] = 5.;
+        let cap = IborCapFloor::from_schedule(s.notional, 0., &s.swap_times, true);
+        let unit = 0.01 * 4. / std::f64::consts::TAU.sqrt();
+        for v in [
+            s.price_bachelier(&c, &c, 0.01),
+            cap.price_bachelier(&c, &c, &[0.01]),
+        ] {
+            assert!((v / s.notional - unit).abs() < 2e-16, "{v}");
+        }
+        assert!((s.try_price_bachelier(&c, &c, 0.01).unwrap() / s.notional - unit).abs() < 2e-16);
+    }
+    #[test]
+    fn positive_scaled_tail_vega_identifies_a_caplet_quote() {
+        let c = DiscountCurve::new(Date::EPOCH, vec![1., 2.], vec![1., 1.]);
+        let cap = IborCapFloor::from_schedule(1e300, 40., &[1., 2.], true);
+        let fit = CalibratedCapletVolCurve::try_bootstrap_bachelier(&c, &c, &[(cap, 1.)]).unwrap();
+        assert_eq!(fit.caplet_vols, [1.]);
+        assert_eq!(fit.ift_jacobian, [vec![1.]]);
+    }
+    #[test]
+    fn range_accrual_has_no_positive_vol_or_expiry_floor() {
+        let c = FlatForwardCurve::new(Date::EPOCH, 0.);
+        let mut s = RangeAccrualSpec {
+            notional: 1.,
+            coupon_rate: 1.,
+            accrual_fraction: 1.,
+            pay_time: 2.,
+            fixing_times: vec![1.],
+            rate_tenor: 1.,
+            lower_bound: -13.,
+            upper_bound: -12.,
+            atm_normal_vol: 1.,
+            smile_skew: 0.,
+            timing_correlation: 0.,
+        };
+        let p = price_range_accrual_coupon(&s, &c, &c);
+        assert!((p / 1.7764759949132794e-33 - 1.).abs() < 1e-13, "{p}");
+        s.lower_bound = -0.5e-20;
+        s.upper_bound = 0.5e-20;
+        assert!((price_range_accrual_coupon(&s, &c, &c) / 1e-20 - 0_f64.norm_pdf()).abs() < 2e-15);
+        for (tm, vol, expected) in [(0., 1., 1.), (1., 0., 1.), (1., 1e-20, 0.3829249225480262)] {
+            s.fixing_times[0] = tm;
+            s.atm_normal_vol = vol;
+            let v = price_range_accrual_coupon(&s, &c, &c);
+            assert!((v - expected).abs() < 2e-15, "{v}");
+        }
+    }
+    #[test]
+    fn deterministic_ratcheted_coupon_pays_the_signed_forward() {
+        let d = FlatForwardCurve::new(Date::EPOCH, -0.01);
+        let hw = HullWhite1F { a: 0., sigma: 0. };
+        let s = StickyRatchetCapFloorSpec {
+            notional: 1.,
+            period_times: vec![1., 2.],
+            initial_coupon: 0.,
+            spread: 0.,
+            max_step_up: 1.,
+            max_step_down: 1.,
+            smoothing_eps: 1e-4,
+            kind: PathDependentCapFloorKind::Ratchet,
+        };
+        for r in [-1e-20, 1e-20] {
+            let f = FlatForwardCurve::new(Date::EPOCH, r);
+            let (_, paths) = price_sticky_ratchet_capfloor_hw1f(&s, &hw, &d, &f, 2, 42);
+            for v in paths {
+                assert!((v / r - 0.02_f64.exp()).abs() < 1e-14, "{v}");
+            }
+        }
+    }
+}
+
+mod cms_normal_limits {
+    use ql_ad::{Dual2, Real};
+    use ql_curves::FlatForwardCurve;
+    use ql_rates::{LinearTsrCmsPricer, MarkovFunctionalSwaptionSpec, price_markov_functional_1f};
+    use ql_time::Date;
+    #[test]
+    fn tsr_normal_payoffs_match_stein_price_delta_and_density_at_and_around_atm() {
+        type D = Dual2<1>;
+        let c = FlatForwardCurve::new(Date::EPOCH, D::zero());
+        let p = LinearTsrCmsPricer {
+            mean_reversion: D::zero(),
+        };
+        let t = [1., 2., 3.];
+        let vol = 0.01;
+        let slope = 1.5;
+        let smile = |_: D| D::from_value(vol);
+        for k in [-0.015, -0.002, 0., 0.006, 0.02] {
+            let strike = D::variable(k, 0);
+            let d = -k / vol;
+            let cap = p.cms_caplet_price(&c, 1., 1., &t, strike, smile);
+            let floor = p.cms_floorlet_price(&c, 1., 1., &t, strike, smile);
+            for (sign, v) in [(1., cap), (-1., floor)] {
+                let tail = (sign * d).norm_cdf();
+                let price = vol * d.norm_pdf() + sign * (-k + slope * vol * vol) * tail;
+                let delta = -sign * tail - slope * vol * d.norm_pdf();
+                let gamma = (1. + slope * k) * d.norm_pdf() / vol;
+                assert!((v.val - price).abs() < 2e-14, "{v:?} vs {price}");
+                assert!((v.d1[0] - delta).abs() < 2e-13, "{v:?} vs {delta}");
+                assert!((v.d2[0][0] - gamma).abs() < 2e-11, "{v:?} vs {gamma}");
+            }
+            let rate = p.cms_swaplet_rate(&c, 1., 1., &t, smile);
+            assert!((cap.val - floor.val + k - rate.val).abs() < 2e-17);
+        }
+    }
+    #[test]
+    fn zero_rate_tsr_does_not_subtract_two_vanillas_to_get_tiny_convexity() {
+        type D = Dual2<1>;
+        let c = FlatForwardCurve::new(Date::EPOCH, D::zero());
+        let p = LinearTsrCmsPricer {
+            mean_reversion: D::zero(),
+        };
+        // The six-sigma interval omits 2[(1+6²) Φ(−6) − 6 φ(6)] of the variance.
+        let fraction = 0.9999999999031085;
+        for sigma in [0., 1e-20, 0.01] {
+            let v = D::variable(sigma, 0);
+            let r = p
+                .try_convexity_adjusted_rate_dual_curve(&c, &c, 1., 1., &[1., 2.], |_| v)
+                .unwrap();
+            assert!(
+                (r.val - sigma * sigma * fraction).abs() <= 1e-13 * sigma * sigma,
+                "{r:?}"
+            );
+            assert!(
+                (r.d1[0] - 2. * sigma * fraction).abs() <= 1e-13 * sigma,
+                "{r:?}"
+            );
+            assert!((r.d2[0][0] - 2. * fraction).abs() < 2e-13, "{r:?}");
+        }
+        let p = LinearTsrCmsPricer {
+            mean_reversion: 0.03,
+        };
+        for r in [-1e-20, 1e-20] {
+            let c = FlatForwardCurve::new(Date::EPOCH, r);
+            let s = p.cms_swaplet_rate(&c, 1., 2., &[1., 2.], |_| 0.);
+            let checked = p
+                .try_convexity_adjusted_rate_dual_curve(&c, &c, 1., 2., &[1., 2.], |_| 0.)
+                .unwrap();
+            assert_eq!(s, r);
+            assert_eq!(checked, r);
+        }
+    }
+    fn european<T: Real>(k: T, vol: T) -> MarkovFunctionalSwaptionSpec<T> {
+        MarkovFunctionalSwaptionSpec {
+            expiry: 1.,
+            payment_times: vec![2.],
+            mean_reversion: T::zero(),
+            atm_normal_vol: vol,
+            sabr_rho: T::zero(),
+            sabr_nu: T::zero(),
+            strike: k,
+            notional: T::one(),
+            is_payer: true,
+        }
+    }
+    #[test]
+    fn hermite_rate_projection_integrates_digital_and_payoff_over_all_exercise_regions() {
+        // 72-digit direct terminal-measure integration with exponential bond tilts.
+        // The nu=2 cubic has three distinct roots and two disjoint payer regions.
+        type D = Dual2<1>;
+        let c = FlatForwardCurve::new(Date::EPOCH, D::zero());
+        for (rho, nu, strike, payments, oracle) in [
+            (
+                0.,
+                0.,
+                0.,
+                vec![2.],
+                [0.003989422804014327, 0.5, 39.89422804014327, 1e-4],
+            ),
+            (
+                -0.35,
+                0.3,
+                0.004,
+                vec![2., 3., 4.],
+                [
+                    0.006536919818368406,
+                    1.0654516915385797,
+                    121.21683458373586,
+                    0.0001996186,
+                ],
+            ),
+            (
+                0.,
+                2.,
+                0.,
+                vec![2.],
+                [
+                    0.003695445458284932,
+                    0.5,
+                    58.73892701372967,
+                    0.00010000666666666667,
+                ],
+            ),
+            (
+                0.,
+                0.,
+                -0.01,
+                vec![2.],
+                [
+                    0.010833154705876863,
+                    0.8413447460685429,
+                    24.197072451914335,
+                    1e-4,
+                ],
+            ),
+        ] {
+            let mut s = european(D::variable(strike, 0), D::from_value(0.01));
+            s.payment_times = payments;
+            s.sabr_rho = D::from_value(rho);
+            s.sabr_nu = D::from_value(nu);
+            for n in [8, 12, 32] {
+                s.is_payer = true;
+                let q = price_markov_functional_1f(&s, &c, n);
+                let [price, digital, gamma, cms] = oracle;
+                assert!((q.swaption_npv.val - price).abs() < 1e-14, "{q:?}");
+                assert!((q.digital_call_pv.val - digital).abs() < 1e-13);
+                assert!((q.swaption_npv.d1[0] + digital).abs() < 1e-13);
+                assert!((q.swaption_npv.d2[0][0] - gamma).abs() < 2e-10);
+                assert!((q.digital_call_pv.d1[0] + gamma).abs() < 2e-10);
+                assert!((q.cms_swaplet_rate.val - cms).abs() < 1e-16);
+                s.is_payer = false;
+                let put = price_markov_functional_1f(&s, &c, n);
+                assert!((price - put.swaption_npv.val + strike * q.annuity.val).abs() < 2e-14);
+                assert_eq!(
+                    q.digital_call_pv.into_parts(),
+                    put.digital_call_pv.into_parts()
+                );
+            }
+        }
+    }
+    #[test]
+    fn zero_time_or_zero_volatility_markov_functional_has_no_smoothing_premium() {
+        for rate in [-1e-20, 0., 1e-20] {
+            let c = FlatForwardCurve::new(Date::EPOCH, rate);
+            for (expiry, vol) in [(0., 0.01), (1., 0.)] {
+                let mut s = european(0., vol);
+                s.expiry = expiry;
+                s.payment_times = vec![expiry + 1.];
+                let v = price_markov_functional_1f(&s, &c, 16);
+                assert_eq!(v.swaption_npv, rate.max(0.));
+                assert_eq!(
+                    v.digital_call_pv,
+                    if rate > 0. {
+                        1.
+                    } else if rate < 0. {
+                        0.
+                    } else {
+                        0.5
+                    }
+                );
+                assert_eq!(v.cms_swaplet_rate, rate);
+            }
+        }
+    }
+    #[test]
+    fn hermite_projection_respects_integral_limits_at_tangencies_and_remote_strikes() {
+        // For nu=3, rho=-1/3, K=-2*sigma the normalized payer payoff
+        // is the positive part of (z-1)^2 (3z+5) / 2. Thus the unit digital
+        // is Phi(5/3) and its strike derivative is singular.
+        type D = Dual2<1>;
+        let c = FlatForwardCurve::new(Date::EPOCH, D::zero());
+        let mut s = european(D::variable(-0.02, 0), D::from_value(0.01));
+        s.sabr_rho = D::from_value(-1. / 3.);
+        s.sabr_nu = D::from_value(3.);
+        let q = price_markov_functional_1f(&s, &c, 12);
+        let digital = (5_f64 / 3.).norm_cdf();
+        assert!((q.digital_call_pv.val - digital).abs() < 2e-15, "{q:?}");
+        assert!((q.swaption_npv.d1[0] + digital).abs() < 2e-13, "{q:?}");
+        assert!(!q.digital_call_pv.d1[0].is_finite());
+        assert!(!q.swaption_npv.d2[0][0].is_finite());
+        let c = FlatForwardCurve::new(Date::EPOCH, 0.);
+        for (k, v) in [(-0.64, 0.01), (-1., 1e-320), (0.64, 0.01), (1., 1e-320)] {
+            let mut s = european(k, v);
+            s.is_payer = k < 0.;
+            let q = price_markov_functional_1f(&s, &c, 12);
+            assert_eq!(q.swaption_npv, k.abs(), "{q:?}");
+            assert_eq!(q.digital_call_pv, if k < 0. { 1. } else { 0. });
+        }
+    }
+}
+
+mod affine_short_rate_and_markov {
+    use ql_ad::{Dual2, Real};
+    use ql_rates::{
+        FongVasicekStochVolShortRateSpec as Bond, HuntKennedyMarkovFunctionalSpec as Range,
+        evaluate_hunt_kennedy_markov_functional_range_accrual as accrual,
+        price_fong_vasicek_stochastic_vol_bond as price,
+    };
+    fn fong<T: Real>(v: T) -> Bond<T> {
+        let c = T::from_f64;
+        Bond {
+            initial_short_rate_r0: c(0.03),
+            initial_variance_v0: v,
+            rate_mean_reversion_alpha: c(0.5),
+            long_run_rate_r_bar: c(0.025),
+            vol_mean_reversion_gamma: c(1.),
+            long_run_variance_v_bar: c(0.04),
+            vol_of_vol_xi: c(0.2),
+            correlation_rho: c(-0.3),
+            maturity_tau: c(2.),
+        }
+    }
+    #[test]
+    fn fong_vasicek_integrated_gaussian_limit_and_variance_risk() {
+        let c = Dual2::<1>::from_value;
+        let mut s = fong(Dual2::variable(0.055, 0));
+        s.vol_of_vol_xi = c(0.);
+        s.vol_mean_reversion_gamma = c(0.);
+        for a in [0_f64, 0.5] {
+            s.rate_mean_reversion_alpha = c(a);
+            let b = |k: f64| if k == 0. { 2. } else { -(-2. * k).exp_m1() / k };
+            let variance = if a == 0. {
+                8. / 3.
+            } else {
+                (2. - 2. * b(a) + b(2. * a)) / (a * a)
+            };
+            let expected = (-0.03 * b(a) + 0.025 * (b(a) - 2.) + 0.5 * variance * 0.055).exp();
+            let q = price(&s);
+            let p = q.zero_coupon_bond_price;
+            assert!((p.val - expected).abs() < 2e-14, "{q:?}");
+            assert!((p.d1[0] - 0.5 * variance * expected).abs() < 2e-14);
+            assert!((p.d2[0][0] - 0.25 * variance * variance * expected).abs() < 2e-14);
+            assert!((q.volatility_duration_dv.val + variance * 0.5).abs() < 2e-14);
+        }
+        let mut s = fong(0.055);
+        s.vol_of_vol_xi = 0.;
+        s.rate_mean_reversion_alpha = 0.;
+        for g in [1., 1e8] {
+            s.vol_mean_reversion_gamma = g;
+            let q = price(&s);
+            let c = 2. / g - 2. / (g * g) - (-2. * g).exp_m1() / (g * g * g);
+            let premium = 0.015 * c;
+            assert!(
+                (q.riccati_variance_loading_c / c - 1.).abs() < 1e-12,
+                "{q:?}"
+            );
+            assert!(
+                (q.stochastic_vol_convexity_premium_bps / (5000. * premium) - 1.).abs() < 1e-12
+            );
+        }
+    }
+
+    #[test]
+    fn fong_vasicek_correlated_riccati_and_short_yield() {
+        let mut s = fong(0.055);
+        // Direct 4096-step integration of the three coupled Riccati equations.
+        for (rho, p, c) in [
+            (-0.3, 0.9779025531487307, 0.42321784528517364),
+            (0., 0.9770631581517508, 0.41131280319408886),
+            (0.3, 0.9762583642043565, 0.3999191077235267),
+        ] {
+            s.correlation_rho = rho;
+            let q = price(&s);
+            assert!((q.zero_coupon_bond_price - p).abs() < 2e-10, "{q:?}");
+            assert!((q.riccati_variance_loading_c - c).abs() < 2e-9);
+        }
+        for t in [0., 1e-20] {
+            s.maturity_tau = t;
+            let q = price(&s);
+            assert!((q.continuously_compounded_yield - 0.03).abs() < 1e-15);
+            assert!((q.stochastic_vol_convexity_premium_bps).abs() < 1e-30);
+        }
+    }
+
+    fn range<T: Real>(rate: T) -> Range<T> {
+        let c = T::from_f64;
+        Range {
+            fixing_times: vec![c(0.25)],
+            initial_forwards: vec![rate],
+            market_caplet_vols: vec![c(0.3)],
+            smile_curvature_eta: c(0.1),
+            mean_reversion: c(0.5),
+            range_lower: c(-0.01),
+            range_upper: c(0.03),
+            accrual_coupon_rate: c(0.05),
+            call_strike_spread: c(0.),
+        }
+    }
+    #[test]
+    fn markov_range_preserves_zero_forwards_and_final_coupon() {
+        let q = accrual(&range(Dual2::<1>::variable(0., 0)));
+        let p = q.non_callable_range_accrual_npv;
+        let logistic = |x: f64| 1. / (1. + (-x).exp());
+        let expected = 0.0125 * logistic(0.8) * logistic(2.4);
+        assert!(
+            p.all_lanes_finite() && (p.val - expected).abs() < 1e-16,
+            "{p:?}"
+        );
+        let delta = expected * (80. * (logistic(2.4) - logistic(0.8)) - 0.25);
+        assert!((p.d1[0] - delta).abs() < 2e-14);
+        assert_eq!(q.callable_range_accrual_npv.into_parts(), p.into_parts());
+        for f in [0.02, -1.25] {
+            let q = accrual(&range(f));
+            assert_eq!(q.terminal_bond_discount_factor, 1. / (1. + 0.25 * f));
+            assert_eq!(q.embedded_bermudan_call_value, 0.);
+        }
+        let mut huge = range(0.02);
+        huge.smile_curvature_eta = 100.;
+        let q = accrual(&huge);
+        assert!(
+            q.numeraire_calibration_max_error < 1e-14
+                && q.non_callable_range_accrual_npv.is_finite()
+        );
+    }
+
+    #[test]
+    fn fong_vasicek_covariance_loading_has_the_right_vol_of_vol_jet() {
+        // At zero reversions C_0(t) = t^3/6. Differentiate C' at xi=0
+        // and integrate the resulting monomials through second order.
+        let c = Dual2::<1>::from_value;
+        let mut s = fong(c(0.055));
+        s.vol_of_vol_xi = Dual2::variable(0., 0);
+        s.vol_mean_reversion_gamma = c(0.);
+        s.rate_mean_reversion_alpha = c(0.);
+        for rho in [-0.5, 0., 0.5] {
+            s.correlation_rho = c(rho);
+            let loading = price(&s).riccati_variance_loading_c;
+            assert!(
+                (loading.d1[0] + rho * 32. / 30.).abs() < 1e-7,
+                "{loading:?}"
+            );
+            let second = 128. * (rho * rho / 105. + 1. / 252.);
+            assert!((loading.d2[0][0] - second).abs() < 2e-6, "{loading:?}");
+        }
+    }
+
+    #[test]
+    fn markov_range_uses_time_to_next_call_on_an_irregular_grid() {
+        // Hold the final coupon distribution, strike and transition law
+        // fixed while moving the preceding date and its accrued coupon.
+        let continuation = |first: f64| {
+            let mut s = range(0.);
+            let dt = 1. - first;
+            let rate = 0.04;
+            let kappa = 0.5 / dt;
+            s.fixing_times.push(1.);
+            s.fixing_times[0] = first;
+            s.initial_forwards.push(rate);
+            s.market_caplet_vols.push(0.4 * kappa.exp());
+            s.mean_reversion = kappa;
+            s.accrual_coupon_rate = (1. + dt * rate) / dt;
+            s.call_strike_spread = 0.37 / first;
+            let q = accrual(&s);
+            assert!(q.embedded_bermudan_call_value > 0.);
+            q.callable_range_accrual_npv
+                - first * s.accrual_coupon_rate * q.range_accrual_expected_fractions[0]
+        };
+        assert!((continuation(0.2) - continuation(0.8)).abs() < 1e-13);
+    }
 }

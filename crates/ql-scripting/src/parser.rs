@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::rc::Rc;
 use thiserror::Error;
 
 /// 1-indexed line and column location in DSL source text.
@@ -199,112 +200,155 @@ impl ScriptDslProgram {
     /// (at least 1 so SoA evaluators always know the path batch length).
     /// Unrepresentable counts in hand-built programs saturate at `usize::MAX`.
     pub fn num_assets(&self) -> usize {
-        let mut max_asset = 0usize;
-        for ev in &self.events {
-            for st in &ev.statements {
-                max_asset = max_asset.max(stmt_max_asset_plus_one(st));
-            }
-        }
-        max_asset.max(1)
+        self.requirements().assets
     }
 
     /// Required currency slots (`max(currency_index) + 1`, at least 1), saturating
     /// at `usize::MAX` for invalid hand-built programs.
     pub fn num_currencies(&self) -> usize {
-        let mut max_ccy = 0usize;
+        self.requirements().currencies
+    }
+
+    /// Whether an exercise decision or conditional expectation needs paths
+    /// for a regression, including in an inactive branch.
+    pub fn requires_batch_regression(&self) -> bool {
+        self.requirements().batch
+    }
+
+    pub(crate) fn requirements(&self) -> ScriptRequirements<'static> {
+        self.requirements_for(usize::MAX, None)
+    }
+
+    pub(crate) fn requirements_for<'a>(
+        &self,
+        domain_count: usize,
+        historical: Option<&'a crate::HistoricalFixings>,
+    ) -> ScriptRequirements<'a> {
+        let mut req = ScriptRequirements {
+            assets: 1,
+            currencies: 1,
+            batch: false,
+            domain_count,
+            historical,
+            missing_domain: None,
+        };
         for ev in &self.events {
-            for st in &ev.statements {
-                max_ccy = max_ccy.max(stmt_max_ccy_plus_one(st));
+            req.block(&ev.statements);
+        }
+        req
+    }
+}
+
+pub(crate) struct ScriptRequirements<'a> {
+    pub assets: usize,
+    pub currencies: usize,
+    pub batch: bool,
+    domain_count: usize,
+    historical: Option<&'a crate::HistoricalFixings>,
+    pub missing_domain: Option<usize>,
+}
+
+impl ScriptRequirements<'_> {
+    fn block(&mut self, statements: &[DslStmt]) {
+        for stmt in statements {
+            match stmt {
+                DslStmt::Assign { expr, .. } => self.expr(expr),
+                DslStmt::Pay {
+                    amount,
+                    currency_index,
+                    ..
+                } => {
+                    self.currencies = self.currencies.max(currency_index.saturating_add(1));
+                    self.expr(amount);
+                }
+                DslStmt::Exercise {
+                    payoff,
+                    currency_index,
+                    basis,
+                    ..
+                } => {
+                    self.currencies = self.currencies.max(currency_index.saturating_add(1));
+                    self.regression(payoff, basis);
+                }
+                DslStmt::Autocall {
+                    spot_expr,
+                    redemption,
+                    ..
+                } => {
+                    self.expr(spot_expr);
+                    self.expr(redemption);
+                }
+                DslStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    self.cond(cond);
+                    self.block(then_body);
+                    self.block(else_body);
+                }
             }
         }
-        max_ccy.max(1)
     }
-}
 
-fn expr_max_asset_plus_one(expr: &DslExpr) -> usize {
-    match expr {
-        DslExpr::Const(_) | DslExpr::Var(_) => 0,
-        DslExpr::Spot(a) | DslExpr::Fixing { asset: a, .. } | DslExpr::Hist { asset: a, .. } => {
-            a.saturating_add(1)
+    fn regression(&mut self, target: &DslExpr, basis: &[DslExpr]) {
+        self.batch = true;
+        self.expr(target);
+        for b in basis {
+            self.expr(b);
         }
-        DslExpr::Neg(x)
-        | DslExpr::Ln(x)
-        | DslExpr::Exp(x)
-        | DslExpr::Sqrt(x)
-        | DslExpr::Abs(x)
-        | DslExpr::Barrier { x, .. } => expr_max_asset_plus_one(x),
-        DslExpr::Add(a, b)
-        | DslExpr::Sub(a, b)
-        | DslExpr::Mul(a, b)
-        | DslExpr::Div(a, b)
-        | DslExpr::Min(a, b)
-        | DslExpr::Max(a, b)
-        | DslExpr::SmoothStep {
-            x: a, threshold: b, ..
-        } => expr_max_asset_plus_one(a).max(expr_max_asset_plus_one(b)),
-        DslExpr::CondExp { expr, basis } => basis
-            .iter()
-            .map(expr_max_asset_plus_one)
-            .fold(expr_max_asset_plus_one(expr), usize::max),
     }
-}
 
-fn cond_max_asset_plus_one(cond: &DslCond) -> usize {
-    match cond {
-        DslCond::Compare { lhs, rhs, .. } => {
-            expr_max_asset_plus_one(lhs).max(expr_max_asset_plus_one(rhs))
-        }
-        DslCond::And(a, b) | DslCond::Or(a, b) => {
-            cond_max_asset_plus_one(a).max(cond_max_asset_plus_one(b))
-        }
-        DslCond::Not(c) => cond_max_asset_plus_one(c),
-    }
-}
-
-fn stmt_max_asset_plus_one(stmt: &DslStmt) -> usize {
-    match stmt {
-        DslStmt::Assign { expr, .. } | DslStmt::Pay { amount: expr, .. } => {
-            expr_max_asset_plus_one(expr)
-        }
-        DslStmt::Autocall {
-            spot_expr,
-            redemption,
-            ..
-        } => expr_max_asset_plus_one(spot_expr).max(expr_max_asset_plus_one(redemption)),
-        DslStmt::Exercise { payoff, basis, .. } => basis
-            .iter()
-            .map(expr_max_asset_plus_one)
-            .fold(expr_max_asset_plus_one(payoff), usize::max),
-        DslStmt::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            let mut m = cond_max_asset_plus_one(cond);
-            for s in then_body.iter().chain(else_body.iter()) {
-                m = m.max(stmt_max_asset_plus_one(s));
+    fn cond(&mut self, cond: &DslCond) {
+        match cond {
+            DslCond::Compare { lhs, rhs, .. } => {
+                self.expr(lhs);
+                self.expr(rhs);
             }
-            m
+            DslCond::And(a, b) | DslCond::Or(a, b) => {
+                self.cond(a);
+                self.cond(b);
+            }
+            DslCond::Not(c) => self.cond(c),
         }
     }
-}
 
-fn stmt_max_ccy_plus_one(stmt: &DslStmt) -> usize {
-    match stmt {
-        DslStmt::Pay { currency_index, .. } | DslStmt::Exercise { currency_index, .. } => {
-            currency_index.saturating_add(1)
+    fn expr(&mut self, expr: &DslExpr) {
+        match expr {
+            DslExpr::Const(_) | DslExpr::Var(_) => {}
+            DslExpr::Spot(a)
+            | DslExpr::Fixing { asset: a, .. }
+            | DslExpr::Hist { asset: a, .. } => {
+                self.assets = self.assets.max(a.saturating_add(1));
+                // Known observations keep their slot but require no live domain.
+                if *a >= self.domain_count
+                    && !matches!(expr, DslExpr::Hist { time, .. } if *time <= 0.)
+                    && !matches!(expr, DslExpr::Fixing { fixing, .. }
+                        if self.historical.and_then(|h| h.get(*a, *fixing)).is_some())
+                {
+                    self.missing_domain.get_or_insert(*a);
+                }
+            }
+            DslExpr::Neg(x)
+            | DslExpr::Ln(x)
+            | DslExpr::Exp(x)
+            | DslExpr::Sqrt(x)
+            | DslExpr::Abs(x)
+            | DslExpr::Barrier { x, .. } => self.expr(x),
+            DslExpr::Add(a, b)
+            | DslExpr::Sub(a, b)
+            | DslExpr::Mul(a, b)
+            | DslExpr::Div(a, b)
+            | DslExpr::Min(a, b)
+            | DslExpr::Max(a, b)
+            | DslExpr::SmoothStep {
+                x: a, threshold: b, ..
+            } => {
+                self.expr(a);
+                self.expr(b);
+            }
+            DslExpr::CondExp { expr, basis } => self.regression(expr, basis),
         }
-        DslStmt::If {
-            then_body,
-            else_body,
-            ..
-        } => then_body
-            .iter()
-            .chain(else_body.iter())
-            .map(stmt_max_ccy_plus_one)
-            .max()
-            .unwrap_or(0),
-        DslStmt::Assign { .. } | DslStmt::Autocall { .. } => 1,
     }
 }
 
@@ -375,7 +419,7 @@ struct Token {
     span: ScriptSpan,
 }
 
-fn lex(src: &str) -> Result<Vec<Token>, ScriptParseError> {
+fn lex(src: &str) -> Result<(Vec<Token>, ScriptSpan), ScriptParseError> {
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut line = 1usize;
@@ -408,6 +452,7 @@ fn lex(src: &str) -> Result<Vec<Token>, ScriptParseError> {
             while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
                 i += ch_len;
+                col += 1;
             }
             continue;
         }
@@ -537,11 +582,11 @@ fn lex(src: &str) -> Result<Vec<Token>, ScriptParseError> {
         tokens.push(Token { kind, span });
     }
 
-    Ok(tokens)
+    Ok((tokens, ScriptSpan { line, column: col }))
 }
 
 #[inline]
-fn normalize_zero(x: f64) -> f64 {
+pub(crate) fn normalize_zero(x: f64) -> f64 {
     if x == 0.0 { 0.0 } else { x }
 }
 
@@ -576,27 +621,17 @@ struct Parser<'a> {
     pos: usize,
     end: usize,
     eof_span: ScriptSpan,
-    var_indices: HashMap<String, usize>,
+    var_indices: Rc<HashMap<String, usize>>,
 }
 
 impl<'a> Parser<'a> {
-    fn new(tokens: &'a [Token], src: &str) -> Self {
-        let mut line = 1usize;
-        let mut col = 1usize;
-        for ch in src.chars() {
-            if ch == '\n' {
-                line += 1;
-                col = 1;
-            } else if ch != '\r' {
-                col += 1;
-            }
-        }
+    fn new(tokens: &'a [Token], eof_span: ScriptSpan) -> Self {
         Self {
             tokens,
             pos: 0,
             end: tokens.len(),
-            eof_span: ScriptSpan { line, column: col },
-            var_indices: HashMap::new(),
+            eof_span,
+            var_indices: Rc::default(),
         }
     }
 
@@ -669,7 +704,7 @@ impl<'a> Parser<'a> {
                 return Err(self.unexpected("`event`"));
             }
             self.pos += 1;
-            let (time, time_span) = self.parse_signed_number_with_event_validation()?;
+            let (time, time_span) = self.parse_signed_number("event time literal")?;
             if !time.is_finite() || time < 0.0 {
                 return Err(ScriptParseError::InvalidEventOrder {
                     span: time_span,
@@ -721,84 +756,45 @@ impl<'a> Parser<'a> {
         }
         let initial_value = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Assign)) {
             self.pos += 1;
-            let (val, _) = self.parse_signed_f64_token()?;
+            let (val, _) = self.parse_signed_number("numeric literal")?;
             val
         } else {
             0.0
         };
         self.expect_semicolon()?;
         let idx = self.var_indices.len();
-        self.var_indices.insert(name.clone(), idx);
+        Rc::make_mut(&mut self.var_indices).insert(name.clone(), idx);
         Ok(ScriptVarDecl {
             name,
             initial_value,
         })
     }
 
-    fn parse_signed_number_with_event_validation(
+    fn parse_signed_number(
         &mut self,
+        expected: &str,
     ) -> Result<(f64, ScriptSpan), ScriptParseError> {
-        let sign_span = self.current_span();
-        let neg = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Minus)) {
+        let span = self.current_span();
+        let negative = matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Minus));
+        if negative || matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Plus)) {
             self.pos += 1;
-            true
-        } else if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Plus)) {
-            self.pos += 1;
-            false
-        } else {
-            false
+        }
+        let Some(Token {
+            kind: TokenKind::Number { value, .. },
+            ..
+        }) = self.peek()
+        else {
+            return Err(self.unexpected(expected));
         };
-        match self.peek() {
-            Some(Token {
-                kind: TokenKind::Number { value, .. },
-                span,
-            }) => {
-                let s = if neg { sign_span } else { *span };
-                let v = if neg { -*value } else { *value };
-                self.pos += 1;
-                Ok((normalize_zero(v), s))
-            }
-            _ => Err(self.unexpected("event time literal")),
-        }
-    }
-
-    fn parse_signed_f64_token(&mut self) -> Result<(f64, ScriptSpan), ScriptParseError> {
-        let sign_span = self.current_span();
-        let mut sign = 1.0_f64;
-        let mut saw_sign = false;
-        if let Some(tok) = self.peek() {
-            if tok.kind == TokenKind::Minus {
-                sign = -1.0;
-                saw_sign = true;
-                self.pos += 1;
-            } else if tok.kind == TokenKind::Plus {
-                saw_sign = true;
-                self.pos += 1;
-            }
-        }
-        match self.peek() {
-            Some(Token {
-                kind: TokenKind::Number { value, raw },
-                span,
-            }) => {
-                let v = sign * *value;
-                if !v.is_finite() {
-                    let full_raw = if sign < 0.0 {
-                        format!("-{raw}")
-                    } else {
-                        raw.clone()
-                    };
-                    return Err(ScriptParseError::InvalidNumber {
-                        span: if saw_sign { sign_span } else { *span },
-                        raw: full_raw,
-                    });
-                }
-                let out_span = if saw_sign { sign_span } else { *span };
-                self.pos += 1;
-                Ok((normalize_zero(v), out_span))
-            }
-            _ => Err(self.unexpected("numeric literal")),
-        }
+        self.pos += 1;
+        Ok((
+            if negative {
+                normalize_zero(-*value)
+            } else {
+                *value
+            },
+            span,
+        ))
     }
 
     fn parse_brace_block(&mut self) -> Result<Vec<DslStmt>, ScriptParseError> {
@@ -835,25 +831,28 @@ impl<'a> Parser<'a> {
         let tok = self.peek().ok_or_else(|| self.unexpected("statement"))?;
         match &tok.kind {
             TokenKind::If => self.parse_if_stmt(),
-            TokenKind::Ident(name) if name == "pay" => self.parse_pay_stmt(false),
-            TokenKind::Ident(name) if name == "pay_ccy" => self.parse_pay_stmt(true),
+            TokenKind::Ident(name)
+                if matches!(
+                    name.as_str(),
+                    "pay" | "pay_ccy" | "exercise" | "exercise_ccy"
+                ) =>
+            {
+                self.parse_cash_stmt(name)
+            }
             TokenKind::Ident(name) if name == "autocall" => self.parse_autocall_stmt(),
-            TokenKind::Ident(name) if name == "exercise" => self.parse_exercise_stmt(false),
-            TokenKind::Ident(name) if name == "exercise_ccy" => self.parse_exercise_stmt(true),
             TokenKind::Ident(name) => {
                 let name_span = tok.span;
-                let name_owned = name.clone();
                 self.pos += 1;
                 if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
                     return Err(ScriptParseError::UnknownIdentifier {
                         span: name_span,
-                        name: name_owned,
+                        name: name.clone(),
                     });
                 }
-                let Some(&var_idx) = self.var_indices.get(&name_owned) else {
+                let Some(&var_idx) = self.var_indices.get(name) else {
                     return Err(ScriptParseError::UnknownIdentifier {
                         span: name_span,
-                        name: name_owned,
+                        name: name.clone(),
                     });
                 };
                 if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Assign)) {
@@ -892,84 +891,55 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn collect_call_arg_slices(&mut self) -> Result<Vec<(usize, usize)>, ScriptParseError> {
-        let lparen_span = match self.peek() {
-            Some(tok) if tok.kind == TokenKind::LParen => {
-                let sp = tok.span;
-                self.pos += 1;
-                sp
-            }
-            _ => return Err(self.unexpected("`(`")),
-        };
+    fn collect_call_arg_slices(&mut self) -> Result<Vec<TokenRange>, ScriptParseError> {
+        Ok(self.collect_call_arguments(false)?.0)
+    }
 
-        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RParen)) {
-            self.pos += 1;
-            return Ok(Vec::new());
+    fn collect_call_arguments(
+        &mut self,
+        allow_pipe: bool,
+    ) -> Result<PipeArgRanges, ScriptParseError> {
+        let span = self.current_span();
+        if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
+            return Err(self.unexpected("`(`"));
         }
-
+        self.pos += 1;
         let mut args = Vec::new();
-        let mut arg_start = self.pos;
-        let mut paren_depth = 0usize;
-        let mut brace_depth = 0usize;
-
-        while self.pos < self.end {
-            let tok = &self.tokens[self.pos];
+        let mut basis = None;
+        let mut start = self.pos;
+        let mut depth = 0usize;
+        while let Some(tok) = self.peek() {
             match tok.kind {
-                TokenKind::LParen => {
-                    paren_depth += 1;
-                    self.pos += 1;
-                }
-                TokenKind::LBrace => {
-                    brace_depth += 1;
-                    self.pos += 1;
-                }
-                TokenKind::RBrace => {
-                    if brace_depth == 0 {
-                        return Err(ScriptParseError::UnexpectedToken {
-                            span: tok.span,
-                            found: "}".into(),
-                            expected: "`)`".into(),
-                        });
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen if depth > 0 => depth -= 1,
+                TokenKind::LBrace => return Err(self.unexpected("argument expression")),
+                TokenKind::RBrace => return Err(self.unexpected("`)`")),
+                TokenKind::Comma | TokenKind::Pipe | TokenKind::RParen if depth == 0 => {
+                    let close = tok.kind == TokenKind::RParen;
+                    let pipe = tok.kind == TokenKind::Pipe;
+                    if pipe && (!allow_pipe || basis.is_some()) {
+                        return Err(self.unexpected("`,` or `)`"));
                     }
-                    brace_depth -= 1;
-                    self.pos += 1;
-                }
-                TokenKind::RParen => {
-                    if paren_depth == 0 && brace_depth == 0 {
-                        if self.pos == arg_start {
-                            return Err(ScriptParseError::UnexpectedToken {
-                                span: tok.span,
-                                found: ")".into(),
-                                expected: "argument expression".into(),
-                            });
-                        }
-                        args.push((arg_start, self.pos));
+                    if self.pos != start {
+                        basis.as_mut().unwrap_or(&mut args).push((start, self.pos));
+                    } else if !close || !args.is_empty() {
+                        return Err(self.unexpected("argument expression"));
+                    }
+                    if close {
                         self.pos += 1;
-                        return Ok(args);
+                        return Ok((args, basis));
                     }
-                    paren_depth -= 1;
-                    self.pos += 1;
-                }
-                TokenKind::Comma if paren_depth == 0 && brace_depth == 0 => {
-                    if self.pos == arg_start {
-                        return Err(ScriptParseError::UnexpectedToken {
-                            span: tok.span,
-                            found: ",".into(),
-                            expected: "argument expression".into(),
-                        });
+                    if pipe {
+                        basis = Some(Vec::new());
                     }
-                    args.push((arg_start, self.pos));
-                    self.pos += 1;
-                    arg_start = self.pos;
+                    start = self.pos + 1;
                 }
-                _ => {
-                    self.pos += 1;
-                }
+                _ => {}
             }
+            self.pos += 1;
         }
-
         Err(ScriptParseError::UnterminatedBlock {
-            span: lparen_span,
+            span,
             delimiter: '(',
         })
     }
@@ -1025,7 +995,7 @@ impl<'a> Parser<'a> {
         non_negative: bool,
     ) -> Result<f64, ScriptParseError> {
         let mut sub = self.sub_parser(range.0, range.1);
-        let (val, span) = sub.parse_signed_f64_token()?;
+        let (val, span) = sub.parse_signed_number("numeric literal")?;
         if sub.peek().is_some() {
             return Err(sub.unexpected("constant numeric literal"));
         }
@@ -1038,206 +1008,58 @@ impl<'a> Parser<'a> {
         Ok(val)
     }
 
-    fn parse_pay_stmt(&mut self, with_currency: bool) -> Result<DslStmt, ScriptParseError> {
-        let callee_span = self.current_span();
-        let callee = if with_currency { "pay_ccy" } else { "pay" };
-        self.pos += 1; // consume `pay` / `pay_ccy`
-        let args = self.collect_call_arg_slices()?;
-        let expected_len = if with_currency { 3 } else { 2 };
-        if args.len() != expected_len {
+    fn parse_cash_stmt(&mut self, callee: &str) -> Result<DslStmt, ScriptParseError> {
+        let span = self.current_span();
+        self.pos += 1;
+        let exercise = matches!(callee, "exercise" | "exercise_ccy");
+        let with_currency = matches!(callee, "pay_ccy" | "exercise_ccy");
+        let (args, basis) = self.collect_call_arguments(exercise)?;
+        let required = if with_currency { 3 } else { 2 };
+        if args.len() != required && !(exercise && args.len() == required + 1) {
             return Err(ScriptParseError::ArityMismatch {
-                span: callee_span,
+                span,
                 callee: callee.into(),
-                expected: if with_currency { "3" } else { "2" },
+                expected: match (exercise, with_currency) {
+                    (false, false) => "2",
+                    (false, true) => "3",
+                    (true, false) => "2 or 3 before `|`",
+                    (true, true) => "3 or 4 before `|`",
+                },
                 found: args.len(),
             });
         }
         let amount = self.parse_slice_expr(args[0])?;
-        let (currency_index, discount_time) = if with_currency {
-            let ccy = self.parse_slice_usize(args[1])?;
-            let dt = self.parse_slice_const_f64(args[2], true)?;
-            (ccy, dt)
+        let currency_index = if with_currency {
+            self.parse_slice_usize(args[1])?
         } else {
-            (0, self.parse_slice_const_f64(args[1], true)?)
+            0
+        };
+        let discount_time = self.parse_slice_const_f64(args[required - 1], true)?;
+        let stmt = if exercise {
+            let half_width = args
+                .get(required)
+                .map_or(Ok(0.), |&arg| self.parse_slice_const_f64(arg, true))?;
+            let basis = basis
+                .unwrap_or_default()
+                .into_iter()
+                .map(|arg| self.parse_slice_expr(arg))
+                .collect::<Result<_, _>>()?;
+            DslStmt::Exercise {
+                payoff: amount,
+                currency_index,
+                discount_time,
+                half_width,
+                basis,
+            }
+        } else {
+            DslStmt::Pay {
+                amount,
+                currency_index,
+                discount_time,
+            }
         };
         self.expect_semicolon()?;
-        Ok(DslStmt::Pay {
-            amount,
-            currency_index,
-            discount_time,
-        })
-    }
-
-    fn collect_call_arg_slices_with_pipe(&mut self) -> Result<PipeArgRanges, ScriptParseError> {
-        let lparen_span = match self.peek() {
-            Some(tok) if tok.kind == TokenKind::LParen => {
-                let sp = tok.span;
-                self.pos += 1;
-                sp
-            }
-            _ => return Err(self.unexpected("`(`")),
-        };
-
-        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RParen)) {
-            self.pos += 1;
-            return Ok((Vec::new(), None));
-        }
-
-        let mut left_args = Vec::new();
-        let mut right_args: Option<Vec<(usize, usize)>> = None;
-        let mut arg_start = self.pos;
-        let mut paren_depth = 0usize;
-        let mut brace_depth = 0usize;
-
-        while self.pos < self.end {
-            let tok = &self.tokens[self.pos];
-            match tok.kind {
-                TokenKind::LParen => {
-                    paren_depth += 1;
-                    self.pos += 1;
-                }
-                TokenKind::LBrace => {
-                    brace_depth += 1;
-                    self.pos += 1;
-                }
-                TokenKind::RBrace => {
-                    if brace_depth == 0 {
-                        return Err(ScriptParseError::UnexpectedToken {
-                            span: tok.span,
-                            found: "}".into(),
-                            expected: "`)`".into(),
-                        });
-                    }
-                    brace_depth -= 1;
-                    self.pos += 1;
-                }
-                TokenKind::Pipe if paren_depth == 0 && brace_depth == 0 => {
-                    if right_args.is_some() {
-                        return Err(ScriptParseError::UnexpectedToken {
-                            span: tok.span,
-                            found: "|".into(),
-                            expected: "`,` or `)`".into(),
-                        });
-                    }
-                    if self.pos == arg_start {
-                        return Err(ScriptParseError::UnexpectedToken {
-                            span: tok.span,
-                            found: "|".into(),
-                            expected: "argument expression".into(),
-                        });
-                    }
-                    left_args.push((arg_start, self.pos));
-                    right_args = Some(Vec::new());
-                    self.pos += 1;
-                    arg_start = self.pos;
-                }
-                TokenKind::RParen => {
-                    if paren_depth == 0 && brace_depth == 0 {
-                        if self.pos == arg_start {
-                            return Err(ScriptParseError::UnexpectedToken {
-                                span: tok.span,
-                                found: ")".into(),
-                                expected: "argument expression".into(),
-                            });
-                        }
-                        if let Some(ref mut rhs) = right_args {
-                            rhs.push((arg_start, self.pos));
-                        } else {
-                            left_args.push((arg_start, self.pos));
-                        }
-                        self.pos += 1;
-                        return Ok((left_args, right_args));
-                    }
-                    paren_depth -= 1;
-                    self.pos += 1;
-                }
-                TokenKind::Comma if paren_depth == 0 && brace_depth == 0 => {
-                    if self.pos == arg_start {
-                        return Err(ScriptParseError::UnexpectedToken {
-                            span: tok.span,
-                            found: ",".into(),
-                            expected: "argument expression".into(),
-                        });
-                    }
-                    if let Some(ref mut rhs) = right_args {
-                        rhs.push((arg_start, self.pos));
-                    } else {
-                        left_args.push((arg_start, self.pos));
-                    }
-                    self.pos += 1;
-                    arg_start = self.pos;
-                }
-                _ => {
-                    self.pos += 1;
-                }
-            }
-        }
-
-        Err(ScriptParseError::UnterminatedBlock {
-            span: lparen_span,
-            delimiter: '(',
-        })
-    }
-
-    fn parse_exercise_stmt(&mut self, with_currency: bool) -> Result<DslStmt, ScriptParseError> {
-        let callee_span = self.current_span();
-        let callee = if with_currency {
-            "exercise_ccy"
-        } else {
-            "exercise"
-        };
-        self.pos += 1; // consume `exercise` / `exercise_ccy`
-        let (left, right) = self.collect_call_arg_slices_with_pipe()?;
-        let (payoff, currency_index, discount_time, half_width) = if with_currency {
-            if left.len() != 3 && left.len() != 4 {
-                return Err(ScriptParseError::ArityMismatch {
-                    span: callee_span,
-                    callee: callee.into(),
-                    expected: "3 or 4 before `|`",
-                    found: left.len(),
-                });
-            }
-            let payoff = self.parse_slice_expr(left[0])?;
-            let ccy = self.parse_slice_usize(left[1])?;
-            let dt = self.parse_slice_const_f64(left[2], true)?;
-            let hw = if left.len() == 4 {
-                self.parse_slice_const_f64(left[3], true)?
-            } else {
-                0.0
-            };
-            (payoff, ccy, dt, hw)
-        } else {
-            if left.len() != 2 && left.len() != 3 {
-                return Err(ScriptParseError::ArityMismatch {
-                    span: callee_span,
-                    callee: callee.into(),
-                    expected: "2 or 3 before `|`",
-                    found: left.len(),
-                });
-            }
-            let payoff = self.parse_slice_expr(left[0])?;
-            let dt = self.parse_slice_const_f64(left[1], true)?;
-            let hw = if left.len() == 3 {
-                self.parse_slice_const_f64(left[2], true)?
-            } else {
-                0.0
-            };
-            (payoff, 0, dt, hw)
-        };
-        let mut basis = Vec::new();
-        if let Some(basis_slices) = right {
-            for sl in basis_slices {
-                basis.push(self.parse_slice_expr(sl)?);
-            }
-        }
-        self.expect_semicolon()?;
-        Ok(DslStmt::Exercise {
-            payoff,
-            currency_index,
-            discount_time,
-            half_width,
-            basis,
-        })
+        Ok(stmt)
     }
 
     fn parse_autocall_stmt(&mut self) -> Result<DslStmt, ScriptParseError> {
@@ -1445,16 +1267,15 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(name) => {
                 let ident_span = tok.span;
-                let ident = name.clone();
                 self.pos += 1;
                 if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
-                    self.parse_builtin_call(&ident, ident_span)
-                } else if let Some(&var_idx) = self.var_indices.get(&ident) {
+                    self.parse_builtin_call(name, ident_span)
+                } else if let Some(&var_idx) = self.var_indices.get(name) {
                     Ok(DslExpr::Var(var_idx))
                 } else {
                     Err(ScriptParseError::UnknownIdentifier {
                         span: ident_span,
-                        name: ident,
+                        name: name.clone(),
                     })
                 }
             }
@@ -1468,7 +1289,7 @@ impl<'a> Parser<'a> {
         callee_span: ScriptSpan,
     ) -> Result<DslExpr, ScriptParseError> {
         if callee == "E" {
-            let (left, right) = self.collect_call_arg_slices_with_pipe()?;
+            let (left, right) = self.collect_call_arguments(true)?;
             let Some(basis_slices) = right else {
                 return Err(ScriptParseError::UnexpectedToken {
                     span: callee_span,
@@ -1503,134 +1324,95 @@ impl<'a> Parser<'a> {
             });
         }
         let args = self.collect_call_arg_slices()?;
-        match callee {
+        let arity = |expected| ScriptParseError::ArityMismatch {
+            span: callee_span,
+            callee: callee.into(),
+            expected,
+            found: args.len(),
+        };
+        let expr = |arg| self.parse_slice_expr(arg).map(Box::new);
+        Ok(match callee {
             "ln" | "exp" | "sqrt" | "abs" => {
-                if args.len() != 1 {
-                    return Err(ScriptParseError::ArityMismatch {
-                        span: callee_span,
-                        callee: callee.into(),
-                        expected: "1",
-                        found: args.len(),
-                    });
+                let [x] = args[..] else {
+                    return Err(arity("1"));
+                };
+                let x = expr(x)?;
+                match callee {
+                    "ln" => DslExpr::Ln(x),
+                    "exp" => DslExpr::Exp(x),
+                    "sqrt" => DslExpr::Sqrt(x),
+                    _ => DslExpr::Abs(x),
                 }
-                let inner = Box::new(self.parse_slice_expr(args[0])?);
-                Ok(match callee {
-                    "ln" => DslExpr::Ln(inner),
-                    "exp" => DslExpr::Exp(inner),
-                    "sqrt" => DslExpr::Sqrt(inner),
-                    "abs" => DslExpr::Abs(inner),
-                    _ => unreachable!(),
-                })
             }
-            "spot" => match args.len() {
-                0 => Ok(DslExpr::Spot(0)),
-                1 => Ok(DslExpr::Spot(self.parse_slice_usize(args[0])?)),
-                n => Err(ScriptParseError::ArityMismatch {
-                    span: callee_span,
-                    callee: "spot".into(),
-                    expected: "0 or 1",
-                    found: n,
-                }),
+            "spot" => match args[..] {
+                [] => DslExpr::Spot(0),
+                [asset] => DslExpr::Spot(self.parse_slice_usize(asset)?),
+                _ => return Err(arity("0 or 1")),
             },
             "fixing" => {
-                if args.len() != 2 {
-                    return Err(ScriptParseError::ArityMismatch {
-                        span: callee_span,
-                        callee: "fixing".into(),
-                        expected: "2",
-                        found: args.len(),
-                    });
+                let [asset, fixing] = args[..] else {
+                    return Err(arity("2"));
+                };
+                DslExpr::Fixing {
+                    asset: self.parse_slice_usize(asset)?,
+                    fixing: self.parse_slice_usize(fixing)?,
                 }
-                Ok(DslExpr::Fixing {
-                    asset: self.parse_slice_usize(args[0])?,
-                    fixing: self.parse_slice_usize(args[1])?,
-                })
             }
             "hist" => {
-                if args.len() != 3 {
-                    return Err(ScriptParseError::ArityMismatch {
-                        span: callee_span,
-                        callee: "hist".into(),
-                        expected: "3",
-                        found: args.len(),
-                    });
+                let [asset, time, value] = args[..] else {
+                    return Err(arity("3"));
+                };
+                DslExpr::Hist {
+                    asset: self.parse_slice_usize(asset)?,
+                    time: self.parse_slice_const_f64(time, false)?,
+                    value: self.parse_slice_const_f64(value, false)?,
                 }
-                Ok(DslExpr::Hist {
-                    asset: self.parse_slice_usize(args[0])?,
-                    time: self.parse_slice_const_f64(args[1], false)?,
-                    value: self.parse_slice_const_f64(args[2], false)?,
-                })
             }
-            "min" => {
-                if args.len() != 2 {
-                    return Err(ScriptParseError::ArityMismatch {
-                        span: callee_span,
-                        callee: "min".into(),
-                        expected: "2",
-                        found: args.len(),
-                    });
-                }
-                Ok(DslExpr::Min(
-                    Box::new(self.parse_slice_expr(args[0])?),
-                    Box::new(self.parse_slice_expr(args[1])?),
-                ))
-            }
-            "max" => {
-                if args.len() != 2 {
-                    return Err(ScriptParseError::ArityMismatch {
-                        span: callee_span,
-                        callee: "max".into(),
-                        expected: "2",
-                        found: args.len(),
-                    });
-                }
-                Ok(DslExpr::Max(
-                    Box::new(self.parse_slice_expr(args[0])?),
-                    Box::new(self.parse_slice_expr(args[1])?),
-                ))
+            "min" | "max" => {
+                let [a, b] = args[..] else {
+                    return Err(arity("2"));
+                };
+                let op = if callee == "min" {
+                    DslExpr::Min
+                } else {
+                    DslExpr::Max
+                };
+                op(expr(a)?, expr(b)?)
             }
             "smooth_step" => {
-                if args.len() != 3 {
-                    return Err(ScriptParseError::ArityMismatch {
-                        span: callee_span,
-                        callee: "smooth_step".into(),
-                        expected: "3",
-                        found: args.len(),
-                    });
+                let [x, threshold, width] = args[..] else {
+                    return Err(arity("3"));
+                };
+                DslExpr::SmoothStep {
+                    x: expr(x)?,
+                    threshold: expr(threshold)?,
+                    half_width: self.parse_slice_const_f64(width, true)?,
                 }
-                Ok(DslExpr::SmoothStep {
-                    x: Box::new(self.parse_slice_expr(args[0])?),
-                    threshold: Box::new(self.parse_slice_expr(args[1])?),
-                    half_width: self.parse_slice_const_f64(args[2], true)?,
-                })
             }
             "barrier" => {
-                if args.len() != 3 {
-                    return Err(ScriptParseError::ArityMismatch {
-                        span: callee_span,
-                        callee: "barrier".into(),
-                        expected: "3",
-                        found: args.len(),
-                    });
+                let [x, threshold, width] = args[..] else {
+                    return Err(arity("3"));
+                };
+                DslExpr::Barrier {
+                    x: expr(x)?,
+                    threshold: self.parse_slice_const_f64(threshold, false)?,
+                    half_width: self.parse_slice_const_f64(width, true)?,
                 }
-                Ok(DslExpr::Barrier {
-                    x: Box::new(self.parse_slice_expr(args[0])?),
-                    threshold: self.parse_slice_const_f64(args[1], false)?,
-                    half_width: self.parse_slice_const_f64(args[2], true)?,
-                })
             }
-            _ => Err(ScriptParseError::UnknownIdentifier {
-                span: callee_span,
-                name: callee.into(),
-            }),
-        }
+            _ => {
+                return Err(ScriptParseError::UnknownIdentifier {
+                    span: callee_span,
+                    name: callee.into(),
+                });
+            }
+        })
     }
 }
 
 /// Parse a Savine-style payoff DSL script into a validated [`ScriptDslProgram`].
 pub fn parse_script_dsl(src: &str) -> Result<ScriptDslProgram, ScriptParseError> {
-    let tokens = lex(src)?;
-    let mut parser = Parser::new(&tokens, src);
+    let (tokens, eof_span) = lex(src)?;
+    let mut parser = Parser::new(&tokens, eof_span);
     parser.parse_program()
 }
 

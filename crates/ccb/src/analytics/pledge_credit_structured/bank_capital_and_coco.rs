@@ -1,9 +1,12 @@
 //! Contingent-convertible (CoCo) valuation, bank CET1 capital replenishment, P/B floor traps, and Tier-1 capital holding analytics.
 
-use super::super::common::all_finite;
+use super::super::common::{all_finite, barrier_probabilities};
 use super::super::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
-use ql_ad::{Dual, Real};
-use ql_math::brent_solve;
+use ql_ad::{Dual, ScaledJetCoeff};
+use ql_math::{
+    brent_solve,
+    scaled_math::{log_ratio, mul_ratio},
+};
 use serde::{Deserialize, Serialize};
 
 /// Loss-absorption mechanism used by a contingent convertible bond.
@@ -40,109 +43,8 @@ pub struct CocoValuationReport {
     pub delta: f64,
 }
 
-fn coco_hit_probability<T: Real>(
-    spot: T,
-    trigger_spot: T,
-    volatility: T,
-    maturity_years: f64,
-    lambda: f64,
-) -> T {
-    let sqrt_t = maturity_years.sqrt();
-    let sigma_sqrt_t = volatility * sqrt_t;
-    let x1 = (spot / trigger_spot).ln() / sigma_sqrt_t + T::from_f64(1.0 + lambda) * sigma_sqrt_t;
-    let y1 = (trigger_spot / spot).ln() / sigma_sqrt_t + T::from_f64(1.0 + lambda) * sigma_sqrt_t;
-    let ratio = trigger_spot / spot;
-    (-x1 + sigma_sqrt_t).norm_cdf() + ratio.powf(2.0 * lambda) * (y1 - sigma_sqrt_t).norm_cdf()
-}
-
-fn coco_di_cash<T: Real>(
-    spot: T,
-    trigger_spot: T,
-    volatility: T,
-    risk_free_rate: T,
-    maturity_years: f64,
-    lambda: f64,
-) -> T {
-    (-(risk_free_rate * maturity_years)).exp()
-        * coco_hit_probability(spot, trigger_spot, volatility, maturity_years, lambda)
-}
-
-fn coco_di_asset<T: Real>(
-    spot: T,
-    trigger_spot: T,
-    volatility: T,
-    dividend_yield: T,
-    maturity_years: f64,
-    lambda: f64,
-) -> T {
-    let sqrt_t = maturity_years.sqrt();
-    let sigma_sqrt_t = volatility * sqrt_t;
-    let x1 = (spot / trigger_spot).ln() / sigma_sqrt_t + T::from_f64(1.0 + lambda) * sigma_sqrt_t;
-    let y1 = (trigger_spot / spot).ln() / sigma_sqrt_t + T::from_f64(1.0 + lambda) * sigma_sqrt_t;
-    let ratio = trigger_spot / spot;
-    spot * (-(dividend_yield * maturity_years)).exp()
-        * ((-x1).norm_cdf() + ratio.powf(2.0 * lambda + 2.0) * y1.norm_cdf())
-}
-
-fn coco_total_price<T: Real>(spec: &CocoBondSpec, spot: T) -> T {
-    let rate = T::from_f64(spec.risk_free_rate);
-    let dividend = T::from_f64(spec.dividend_yield);
-    let volatility = T::from_f64(spec.volatility);
-    let lambda =
-        (spec.risk_free_rate - spec.dividend_yield - 0.5 * spec.volatility * spec.volatility)
-            / (spec.volatility * spec.volatility);
-    let straight_bond = T::from_f64(spec.par_amount) * (-(rate * spec.maturity_years)).exp()
-        + spec
-            .coupon_schedule
-            .iter()
-            .copied()
-            .fold(T::zero(), |sum, (time, amount)| {
-                sum + T::from_f64(amount) * (-(rate * time)).exp()
-            });
-    let cancelled_coupons =
-        spec.coupon_schedule
-            .iter()
-            .copied()
-            .fold(T::zero(), |sum, (time, amount)| {
-                sum + T::from_f64(amount)
-                    * coco_di_cash(
-                        spot,
-                        T::from_f64(spec.trigger_spot),
-                        volatility,
-                        rate,
-                        time,
-                        lambda,
-                    )
-            });
-    let maturity_cash = coco_di_cash(
-        spot,
-        T::from_f64(spec.trigger_spot),
-        volatility,
-        rate,
-        spec.maturity_years,
-        lambda,
-    );
-    let adjustment = match spec.mechanism {
-        CocoLossAbsorptionMechanism::EquityConversion { conversion_price } => {
-            T::from_f64(spec.par_amount / conversion_price)
-                * coco_di_asset(
-                    spot,
-                    T::from_f64(spec.trigger_spot),
-                    volatility,
-                    dividend,
-                    spec.maturity_years,
-                    lambda,
-                )
-                - T::from_f64(spec.par_amount) * maturity_cash
-        }
-        CocoLossAbsorptionMechanism::PrincipalWriteDown {
-            write_down_fraction,
-        } => -T::from_f64(write_down_fraction * spec.par_amount) * maturity_cash,
-    };
-    straight_bond + adjustment - cancelled_coupons
-}
-
-/// Price a De Spiegeleer--Schoutens contingent convertible bond.
+/// De Spiegeleer–Schoutens pre-trigger value. Conversion uses a terminal
+/// knock-in forward and coupons are lost on a hit by their own payment date.
 pub fn price_coco_de_spiegeleer_schoutens(
     spec: &CocoBondSpec,
 ) -> Result<CocoValuationReport, crate::errors::CbPricingError> {
@@ -196,68 +98,63 @@ pub fn price_coco_de_spiegeleer_schoutens(
         _ => {}
     }
 
-    let lambda =
-        (spec.risk_free_rate - spec.dividend_yield - 0.5 * spec.volatility * spec.volatility)
-            / (spec.volatility * spec.volatility);
+    let spot = Dual::<1>::variable(spec.spot, 0);
+    let distance = log_ratio(spot, Dual::from_value(spec.trigger_spot));
     let rate = spec.risk_free_rate;
-    let straight_bond_pv = spec.par_amount * (-rate * spec.maturity_years).exp()
-        + spec
-            .coupon_schedule
-            .iter()
-            .copied()
-            .map(|(time, amount)| amount * (-rate * time).exp())
-            .sum::<f64>();
-    let cancelled_coupons_pv = spec
-        .coupon_schedule
-        .iter()
-        .copied()
-        .map(|(time, amount)| {
-            amount
-                * coco_di_cash::<f64>(
-                    spec.spot,
-                    spec.trigger_spot,
-                    spec.volatility,
-                    spec.risk_free_rate,
-                    time,
-                    lambda,
-                )
-        })
-        .sum::<f64>();
-    let maturity_cash = coco_di_cash::<f64>(
-        spec.spot,
-        spec.trigger_spot,
-        spec.volatility,
-        spec.risk_free_rate,
-        spec.maturity_years,
-        lambda,
-    );
-    let down_and_in_conversion_or_writedown_pv = match spec.mechanism {
+    let carry = rate - spec.dividend_yield;
+    let half_variance = 0.5 * spec.volatility * spec.volatility;
+    let cash_hit =
+        |time| barrier_probabilities(distance, carry - half_variance, spec.volatility, time);
+    let maturity = spec.maturity_years;
+    let discount = (-rate * maturity).exp();
+    let (_, hit, survival) = cash_hit(maturity)?;
+    let mut coupons = 0.;
+    let mut cancelled = Dual::from_value(0.);
+    let mut retained = Dual::from_value(0.);
+    for &(time, amount) in &spec.coupon_schedule {
+        let pv = amount * (-rate * time).exp();
+        let (touched, live) = if time == maturity {
+            (hit, survival)
+        } else {
+            let (_, touched, live) = cash_hit(time)?;
+            (touched, live)
+        };
+        coupons += pv;
+        cancelled += touched * pv;
+        retained += live * pv;
+    }
+    let principal = spec.par_amount * discount;
+    let straight_bond_pv = principal + coupons;
+    // Value surviving payments directly. Subtracting two nearly equal
+    // legs can erase the entire terminal payment after a near-certain hit.
+    let (adjustment, redemption) = match spec.mechanism {
         CocoLossAbsorptionMechanism::EquityConversion { conversion_price } => {
-            (spec.par_amount / conversion_price)
-                * coco_di_asset::<f64>(
-                    spec.spot,
-                    spec.trigger_spot,
-                    spec.volatility,
-                    spec.dividend_yield,
-                    spec.maturity_years,
-                    lambda,
-                )
-                - spec.par_amount * maturity_cash
+            // The share numeraire shifts the log drift by one variance.
+            let (_, stock_hit, _) =
+                barrier_probabilities(distance, carry + half_variance, spec.volatility, maturity)?;
+            let equity = spot * (-spec.dividend_yield * maturity).exp() * stock_hit;
+            let conversion = mul_ratio(
+                equity,
+                Dual::from_value(spec.par_amount),
+                Dual::from_value(conversion_price),
+            );
+            (
+                conversion - hit * principal,
+                conversion + survival * principal,
+            )
         }
         CocoLossAbsorptionMechanism::PrincipalWriteDown {
-            write_down_fraction,
-        } => -write_down_fraction * spec.par_amount * maturity_cash,
+            write_down_fraction: w,
+        } => (
+            hit * (-w * principal),
+            (survival * w + (1. - w)) * principal,
+        ),
     };
-    let total_price =
-        straight_bond_pv + down_and_in_conversion_or_writedown_pv - cancelled_coupons_pv;
-    let trigger_probability = coco_hit_probability::<f64>(
-        spec.spot,
-        spec.trigger_spot,
-        spec.volatility,
-        spec.maturity_years,
-        lambda,
-    )
-    .clamp(0.0, 1.0);
+    let value = redemption + retained;
+    let total_price = value.val;
+    let cancelled_coupons_pv = cancelled.val;
+    let down_and_in_conversion_or_writedown_pv = adjustment.val;
+    let trigger_probability = hit.val;
     let mut objective = |yield_rate: f64| {
         spec.par_amount * (-yield_rate * spec.maturity_years).exp()
             + spec
@@ -270,8 +167,6 @@ pub fn price_coco_de_spiegeleer_schoutens(
     };
     let implied_coco_yield = brent_solve(&mut objective, -0.5, 5.0, 1e-13, 300)
         .map_err(|error| crate::errors::CbPricingError::Solver(error.to_string()))?;
-    let spot_ad = Dual::<1>::variable(spec.spot, 0);
-    let value_spot = coco_total_price(spec, spot_ad);
     if !total_price.is_finite()
         || !straight_bond_pv.is_finite()
         || !down_and_in_conversion_or_writedown_pv.is_finite()
@@ -279,7 +174,7 @@ pub fn price_coco_de_spiegeleer_schoutens(
         || !(implied_coco_yield - spec.risk_free_rate).is_finite()
         || !trigger_probability.is_finite()
         || !implied_coco_yield.is_finite()
-        || !value_spot.d[0].is_finite()
+        || !value.d[0].is_finite()
     {
         return Err(crate::errors::CbPricingError::NonFiniteResult);
     }
@@ -291,7 +186,7 @@ pub fn price_coco_de_spiegeleer_schoutens(
         risk_neutral_trigger_probability: trigger_probability,
         implied_coco_yield,
         implied_coco_spread: implied_coco_yield - spec.risk_free_rate,
-        delta: value_spot.d[0],
+        delta: value.d[0],
     })
 }
 
@@ -416,27 +311,27 @@ pub fn evaluate_bank_cb_cet1_capital_conversion(
         spec.current_conversion_price * spec.soft_call_trigger_ratio;
     let post_dividend_soft_call_trigger_stock_price =
         post_dividend_passive_conversion_price * spec.soft_call_trigger_ratio;
-    let required_stock_appreciation_for_soft_call =
-        (post_dividend_soft_call_trigger_stock_price / spec.current_spot_price - 1.0).max(0.0);
+    let required_stock_appreciation_for_soft_call = ((post_dividend_soft_call_trigger_stock_price
+        - spec.current_spot_price)
+        / spec.current_spot_price)
+        .max(0.0);
 
-    let current_cet1_ratio =
-        spec.current_cet1_capital_billion_cny / spec.risk_weighted_assets_billion_cny;
-    let full_conversion_cet1_ratio = (spec.current_cet1_capital_billion_cny
-        + spec.outstanding_cb_par_billion_cny)
-        / spec.risk_weighted_assets_billion_cny;
-    let full_conversion_cet1_uplift_bps =
-        (full_conversion_cet1_ratio - current_cet1_ratio) * 10_000.0;
-    let strategic_conversion_cet1_ratio = (spec.current_cet1_capital_billion_cny
-        + spec.strategic_shareholder_commitment_fraction * spec.outstanding_cb_par_billion_cny)
-        / spec.risk_weighted_assets_billion_cny;
+    let wide = ScaledJetCoeff::from_f64;
+    let capital = wide(spec.current_cet1_capital_billion_cny);
+    let issued = wide(spec.outstanding_cb_par_billion_cny);
+    let rwa = spec.risk_weighted_assets_billion_cny;
+    let current_cet1_ratio = (capital / rwa).to_f64();
+    let full_conversion_cet1_ratio = ((capital + issued) / rwa).to_f64();
+    let full_conversion_cet1_uplift_bps = (issued * 10_000. / rwa).to_f64();
+    let strategic_conversion_cet1_ratio =
+        ((capital + issued * spec.strategic_shareholder_commitment_fraction) / rwa).to_f64();
     let required_converted_par_for_cet1_target_billion_cny = (spec.regulatory_cet1_target_ratio
         * spec.risk_weighted_assets_billion_cny
         - spec.current_cet1_capital_billion_cny)
         .clamp(0.0, spec.outstanding_cb_par_billion_cny);
-    let new_shares_billion =
-        spec.outstanding_cb_par_billion_cny / post_dividend_passive_conversion_price;
+    let old_shares = wide(spec.total_shares_outstanding_billion);
     let full_conversion_eps_dilution_rate =
-        new_shares_billion / (spec.total_shares_outstanding_billion + new_shares_billion);
+        (issued / (issued + old_shares * post_dividend_passive_conversion_price)).to_f64();
 
     let report = BankCbCapitalConversionReport {
         current_pb_ratio,
@@ -823,6 +718,10 @@ impl CbCommercialBankCapitalWeightAndTier1HoldingAllocationSpec {
     }
 }
 
+/// Use the 75% qualifying investment-grade and 100% general corporate
+/// weights of NFRA capital rules art. 67 as a scenario base. The trading
+/// sensitivities and parity overlay are allocation proxies. Actual charges
+/// depend on book, issuer, instrument and eligibility.
 pub fn evaluate_cb_commercial_bank_capital_weight_and_tier1_holding_allocation(
     spec: &CbCommercialBankCapitalWeightAndTier1HoldingAllocationSpec,
 ) -> Result<CbCommercialBankCapitalWeightAndTier1HoldingAllocationReport, crate::errors::CcbError> {
@@ -985,6 +884,10 @@ pub struct CbCommercialBankTier1CapitalReplenishmentForcedConversionEndgameRepor
 /// Evaluate the supplied capital-target and conversion proxies. The dirty quote
 /// is validated context; target ratios and bailout capacity are scenario inputs,
 /// not a regulatory capital recognition or legal conversion determination.
+/// Hold risk-weighted assets fixed and credit par converted to CET1.
+/// Bailout loss is measured against par. The supplied dirty quote is
+/// validated separately. A required conversion fraction of one can
+/// still leave a shortfall, indicated by the achieved ratio and flag.
 pub fn evaluate_cb_commercial_bank_tier1_capital_replenishment_forced_conversion_endgame(
     spec: &CbCommercialBankTier1CapitalReplenishmentForcedConversionEndgameSpec,
 ) -> Result<

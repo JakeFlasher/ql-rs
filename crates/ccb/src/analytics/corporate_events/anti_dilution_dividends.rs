@@ -1,8 +1,20 @@
 //! Corporate-action anti-dilution adjustments, cash and stock dividends, bonus shares, rounding drift, BPS floor-lock dividend bypasses, and equity-incentive vesting analytics.
 
-use crate::analytics::common::all_finite;
+use super::{action_price, cash_products, price_difference, share_change_price};
+use crate::analytics::common::{all_finite, validated_bridge};
 use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use ql_math::scaled_math::mul_ratio;
 use serde::{Deserialize, Serialize};
+
+fn dividend_price(price: f64, dividends: &[f64], bonus: f64) -> (f64, f64) {
+    action_price(price, dividends, bonus, 0.0, 1.0, 0.0)
+}
+
+// Split factors cancel. Subtracting separately rounded parities can change
+// the sign for a small cash distribution.
+fn cash_parity_change(spot: f64, price: f64, cash: f64) -> f64 {
+    mul_ratio(mul_ratio(100.0, spot - price, price), cash, price - cash)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CbAntiDilutionClauseEventSpec {
@@ -20,8 +32,7 @@ impl CbAntiDilutionClauseEventSpec {
     /// A 10% bonus issue, no dividend or paid issuance, and a one-yuan par floor
     /// are illustrative event assumptions, not inferred corporate actions.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let spec = Self {
             cum_rights_spot_price: ctx.market.spot,
             initial_conversion_price: ctx
@@ -88,32 +99,48 @@ pub fn evaluate_cb_corporate_action_conversion_price_adjustment(
         ));
     }
 
-    let denominator = 1.0 + spec.bonus_or_split_share_rate + spec.new_share_issuance_rate;
-    let cum_rights_parity_100 = 100.0 * spec.cum_rights_spot_price / spec.initial_conversion_price;
-    let theoretical_ex_rights_spot_price = (spec.cum_rights_spot_price
-        - spec.cash_dividend_per_share
-        + spec.new_share_issue_price * spec.new_share_issuance_rate)
-        / denominator;
-    let raw_adjusted_conversion_price = (spec.initial_conversion_price
-        - spec.cash_dividend_per_share
-        + spec.new_share_issue_price * spec.new_share_issuance_rate)
-        / denominator;
-    let unrounded_adjusted_conversion_price =
-        raw_adjusted_conversion_price.max(spec.stock_par_floor_price);
-    let rounded_adjusted_conversion_price = ((unrounded_adjusted_conversion_price * 100.0).round()
-        / 100.0)
-        .max(spec.stock_par_floor_price);
-    let ex_rights_parity_unrounded_100 =
-        100.0 * theoretical_ex_rights_spot_price / unrounded_adjusted_conversion_price;
-    let ex_rights_parity_rounded_100 =
-        100.0 * theoretical_ex_rights_spot_price / rounded_adjusted_conversion_price;
+    let spot = spec.cum_rights_spot_price;
+    let price = spec.initial_conversion_price;
+    let cash = spec.cash_dividend_per_share;
+    let adjust = |level| {
+        action_price(
+            level,
+            &[cash],
+            spec.bonus_or_split_share_rate,
+            spec.new_share_issuance_rate,
+            1.0,
+            spec.new_share_issue_price,
+        )
+    };
+    let cum_rights_parity_100 = mul_ratio(100.0, spot, price);
+    let theoretical_ex_rights_spot_price = adjust(spot).0;
+    let (raw, rounded) = adjust(price);
+    let unrounded_adjusted_conversion_price = raw.max(spec.stock_par_floor_price);
+    let rounded_adjusted_conversion_price = rounded.max(spec.stock_par_floor_price);
+    let ex_rights_parity_unrounded_100 = mul_ratio(
+        100.0,
+        theoretical_ex_rights_spot_price,
+        unrounded_adjusted_conversion_price,
+    );
+    let ex_rights_parity_rounded_100 = mul_ratio(
+        100.0,
+        theoretical_ex_rights_spot_price,
+        rounded_adjusted_conversion_price,
+    );
     let structural_dividend_parity_jump_100 =
-        ex_rights_parity_unrounded_100 - cum_rights_parity_100;
-    let two_decimal_rounding_parity_gain_100 =
-        ex_rights_parity_rounded_100 - ex_rights_parity_unrounded_100;
+        if spec.new_share_issuance_rate == 0.0 && raw >= spec.stock_par_floor_price {
+            cash_parity_change(spot, price, cash)
+        } else {
+            ex_rights_parity_unrounded_100 - cum_rights_parity_100
+        };
     let total_ex_rights_parity_gain_100 = ex_rights_parity_rounded_100 - cum_rights_parity_100;
-    let total_ex_rights_parity_jump_bps =
-        10_000.0 * total_ex_rights_parity_gain_100 / cum_rights_parity_100;
+    let two_decimal_rounding_parity_gain_100 =
+        total_ex_rights_parity_gain_100 - structural_dividend_parity_jump_100;
+    let total_ex_rights_parity_jump_bps = mul_ratio(
+        10_000.0,
+        total_ex_rights_parity_gain_100,
+        cum_rights_parity_100,
+    );
 
     let report = CbAntiDilutionClauseEventReport {
         cum_rights_parity_100,
@@ -172,8 +199,7 @@ impl CbBpsFloorLockAndDividendBypassSpec {
         upcoming_cash_dividend_per_share: f64,
         requires_strict_bps_floor_on_active_reset: bool,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let current_conversion_price = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date);
@@ -265,7 +291,7 @@ pub fn evaluate_cb_bps_floor_lock_and_dividend_passive_reset_bypass(
         market_average_reset_floor.max(spec.par_value_per_share)
     };
     let is_active_reset_locked_by_bps_floor =
-        spec.current_conversion_price <= active_reset_legal_floor + 1e-12;
+        spec.current_conversion_price <= active_reset_legal_floor;
     let max_active_reset_conversion_price_reduction =
         (spec.current_conversion_price - active_reset_legal_floor).max(0.0);
     let post_active_reset_effective_conversion_price =
@@ -277,13 +303,18 @@ pub fn evaluate_cb_bps_floor_lock_and_dividend_passive_reset_bypass(
         - post_dividend_passive_reset_conversion_price)
         .max(0.0);
     let pre_event_conversion_parity_100 =
-        100.0 * spec.stock_spot_price / spec.current_conversion_price;
-    let post_active_reset_conversion_parity_100 =
-        100.0 * spec.stock_spot_price / post_active_reset_effective_conversion_price;
-    let ex_dividend_spot_price =
-        (spec.stock_spot_price - spec.upcoming_cash_dividend_per_share).max(1e-6);
-    let post_dividend_passive_reset_conversion_parity_100 =
-        100.0 * ex_dividend_spot_price / post_dividend_passive_reset_conversion_price;
+        mul_ratio(100.0, spec.stock_spot_price, spec.current_conversion_price);
+    let post_active_reset_conversion_parity_100 = mul_ratio(
+        100.0,
+        spec.stock_spot_price,
+        post_active_reset_effective_conversion_price,
+    );
+    let ex_dividend_spot_price = spec.stock_spot_price - spec.upcoming_cash_dividend_per_share;
+    let post_dividend_passive_reset_conversion_parity_100 = mul_ratio(
+        100.0,
+        ex_dividend_spot_price,
+        post_dividend_passive_reset_conversion_price,
+    );
     let passive_vs_pre_event_parity_change_100 =
         post_dividend_passive_reset_conversion_parity_100 - pre_event_conversion_parity_100;
 
@@ -392,9 +423,12 @@ pub fn evaluate_cb_cash_dividend_vs_bonus_split_parity_and_trigger_asymmetry(
         (spec.pre_ex_stock_price_yuan - spec.cash_dividend_per_share_yuan) / split_factor;
     let post_adjustment_conversion_price_yuan =
         (spec.pre_ex_conversion_price_yuan - spec.cash_dividend_per_share_yuan) / split_factor;
-    let post_ex_parity_100 =
-        100.0 * ex_right_stock_price_yuan / post_adjustment_conversion_price_yuan;
-    let parity_passive_shift_100 = post_ex_parity_100 - pre_ex_parity_100;
+    let parity_passive_shift_100 = cash_parity_change(
+        spec.pre_ex_stock_price_yuan,
+        spec.pre_ex_conversion_price_yuan,
+        spec.cash_dividend_per_share_yuan,
+    );
+    let post_ex_parity_100 = pre_ex_parity_100 + parity_passive_shift_100;
     let post_ex_audited_bps_yuan =
         (spec.pre_ex_audited_bps_yuan - spec.cash_dividend_per_share_yuan) / split_factor;
     let effective_reset_floor_yuan = post_ex_audited_bps_yuan.max(1.0);
@@ -410,7 +444,8 @@ pub fn evaluate_cb_cash_dividend_vs_bonus_split_parity_and_trigger_asymmetry(
         spec.soft_call_trigger_ratio * post_adjustment_conversion_price_yuan;
     let post_ex_conditional_put_trigger_price_yuan =
         spec.conditional_put_trigger_ratio * post_adjustment_conversion_price_yuan;
-    let does_cash_dividend_boost_itm_parity = parity_passive_shift_100 > 1e-9;
+    let does_cash_dividend_boost_itm_parity = spec.cash_dividend_per_share_yuan > 0.0
+        && spec.pre_ex_stock_price_yuan > spec.pre_ex_conversion_price_yuan;
 
     let report = CbDividendVsBonusSplitAsymmetryReport {
         pre_ex_parity_100,
@@ -462,8 +497,7 @@ pub struct CbEquityIncentiveCatalystAlignmentSpec {
 impl CbEquityIncentiveCatalystAlignmentSpec {
     /// Construct and validate an incentive-alignment scenario from core analytics.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let cb_conversion_price_yuan = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date)
@@ -591,8 +625,7 @@ impl CbEquityIncentiveUnlockAndAntiDilutionSpec {
         pre_amortization_net_profit_million_yuan: f64,
         prospectus_min_adjustment_threshold_yuan: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let spec = Self {
             pre_grant_conversion_price_yuan: ctx
                 .contract
@@ -670,13 +703,18 @@ pub fn evaluate_cb_equity_incentive_unlock_and_anti_dilution(
     }
     let share_expansion_rate_k =
         spec.incentive_new_shares_granted_million / spec.pre_grant_total_shares_million;
-    let theoretical_unrounded_conversion_price_yuan = (spec.pre_grant_conversion_price_yuan
-        + spec.incentive_grant_price_yuan * share_expansion_rate_k)
-        / (1.0 + share_expansion_rate_k);
-    let theoretical_rounded_conversion_price_yuan =
-        ((theoretical_unrounded_conversion_price_yuan * 100.0).round() / 100.0).max(0.01);
-    let theoretical_conversion_price_drop_yuan =
-        (spec.pre_grant_conversion_price_yuan - theoretical_rounded_conversion_price_yuan).max(0.0);
+    let (theoretical_unrounded_conversion_price_yuan, rounded) = share_change_price(
+        spec.pre_grant_conversion_price_yuan,
+        spec.incentive_new_shares_granted_million,
+        spec.pre_grant_total_shares_million,
+        spec.incentive_grant_price_yuan,
+    );
+    let theoretical_rounded_conversion_price_yuan = rounded.max(0.01);
+    let theoretical_conversion_price_drop_yuan = price_difference(
+        spec.pre_grant_conversion_price_yuan,
+        theoretical_rounded_conversion_price_yuan,
+    )
+    .max(0.0);
     let is_adjustment_deferred_by_threshold =
         theoretical_conversion_price_drop_yuan < spec.prospectus_min_adjustment_threshold_yuan;
     let effective_applied_conversion_price_yuan = if is_adjustment_deferred_by_threshold {
@@ -759,8 +797,7 @@ impl CbCashDividendVsBonusShareAntiDilutionDivergenceSpec {
         short_term_equity_dividend_tax_rate: f64,
         round_trip_cb_execution_cost_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let pre_action_conversion_price_yuan = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date);
@@ -842,10 +879,12 @@ pub fn evaluate_cb_cash_dividend_vs_bonus_share_anti_dilution_divergence(
     let share_factor = 1.0 + spec.bonus_and_transfer_shares_per_share;
     let theoretical_ex_action_stock_price_yuan =
         (spec.pre_action_stock_price_yuan - spec.cash_dividend_per_share_yuan) / share_factor;
-    let unrounded_formula_conversion_price_yuan =
-        (spec.pre_action_conversion_price_yuan - spec.cash_dividend_per_share_yuan) / share_factor;
-    let rounded_formula_conversion_price_yuan =
-        ((unrounded_formula_conversion_price_yuan * 100.0).round() / 100.0).max(0.01);
+    let (unrounded_formula_conversion_price_yuan, rounded_formula_conversion_price_yuan) =
+        dividend_price(
+            spec.pre_action_conversion_price_yuan,
+            &[spec.cash_dividend_per_share_yuan],
+            spec.bonus_and_transfer_shares_per_share,
+        );
     let effective_post_action_conversion_price_yuan =
         rounded_formula_conversion_price_yuan.max(spec.statutory_conversion_price_floor_yuan);
     let parity_neutral_theoretical_conversion_price_yuan = spec.pre_action_conversion_price_yuan
@@ -937,8 +976,7 @@ impl CbInterimDividendFrequencyIncreaseAndCumulativeResetVelocitySpec {
         ex_dividend_timing_fractions_of_year: Vec<f64>,
         conversion_price_floor: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let candidate = Self {
             face_value: ctx.contract.spec.spec.face_per_unit,
             stock_price: ctx.market.spot,
@@ -1022,11 +1060,16 @@ pub fn evaluate_cb_interim_dividend_frequency_increase_and_cumulative_reset_velo
     if !valid {
         return Err(invalid());
     }
-    let round_2dp = |x: f64| -> f64 { ((x + 1e-9) * 100.0).round() / 100.0 };
     let total_annual_dividend_per_share: f64 = spec.scheduled_sub_dividends_per_share.iter().sum();
-    let single_annual_lump_sum_conversion_price =
-        round_2dp(spec.initial_conversion_price - total_annual_dividend_per_share)
-            .max(spec.conversion_price_floor);
+    let reset = |price, cash: &[f64]| {
+        dividend_price(price, cash, 0.0)
+            .1
+            .max(spec.conversion_price_floor)
+    };
+    let single_annual_lump_sum_conversion_price = reset(
+        spec.initial_conversion_price,
+        &spec.scheduled_sub_dividends_per_share,
+    );
     let mut p_curr = spec.initial_conversion_price;
     let mut t_prev = 0.0;
     let mut tw_conv_price_acc = 0.0;
@@ -1039,7 +1082,7 @@ pub fn evaluate_cb_interim_dividend_frequency_increase_and_cumulative_reset_velo
         let dt = t_k - t_prev;
         tw_conv_price_acc += p_curr * dt;
         tw_parity_acc += (spec.face_value / p_curr) * spec.stock_price * dt;
-        p_curr = round_2dp(p_curr - d_k).max(spec.conversion_price_floor);
+        p_curr = reset(p_curr, &[d_k]);
         t_prev = t_k;
     }
     let dt_rem = 1.0 - t_prev;
@@ -1192,37 +1235,50 @@ pub fn evaluate_cb_anti_dilution_rounding_cumulative_drift_and_carryover(
             "invalid cb anti dilution rounding cumulative drift and carryover inputs".into(),
         ));
     }
-    let f_share = 1.0 + spec.bonus_and_transfer_shares_per_share;
-    let exact_unrounded_conversion_price_yuan =
-        ((spec.initial_conversion_price_yuan - d_eff) / f_share).max(0.01);
-    let relative_unrounded_adjustment_fraction =
-        (spec.initial_conversion_price_yuan - exact_unrounded_conversion_price_yuan).abs()
-            / spec.initial_conversion_price_yuan;
-    let adjustment_deferred_by_threshold =
-        relative_unrounded_adjustment_fraction < spec.minimum_adjustment_threshold_fraction;
-    let round_cent = |x: f64| ((x * 100.0 + 0.5000000001).floor()) / 100.0;
+    let bonus = spec.bonus_and_transfer_shares_per_share;
+    let price = spec.initial_conversion_price_yuan;
+    let (exact_unrounded_conversion_price_yuan, rounded) = dividend_price(
+        price,
+        &[
+            spec.cash_dividend_per_share_yuan,
+            spec.prior_carried_over_unadjusted_deduction_yuan,
+        ],
+        bonus,
+    );
+    let reduction = (d_eff + bonus * price) / (1.0 + bonus);
+    let relative_unrounded_adjustment_fraction = reduction / price;
+    let threshold = spec.minimum_adjustment_threshold_fraction;
+    // Compare D + n P with threshold * P * (1+n) before either division.
+    let adjustment_deferred_by_threshold = cash_products([
+        [spec.cash_dividend_per_share_yuan, 1.0, 1.0],
+        [spec.prior_carried_over_unadjusted_deduction_yuan, 1.0, 1.0],
+        [bonus, price, 1.0],
+        [-threshold, price, 1.0],
+        [-threshold, price, bonus],
+    ]) < 0.0;
     let (
         effective_rounded_conversion_price_yuan,
         newly_carried_over_deduction_yuan,
         single_cycle_rounding_error_yuan,
     ) = if adjustment_deferred_by_threshold {
-        (
-            spec.initial_conversion_price_yuan,
-            spec.initial_conversion_price_yuan - exact_unrounded_conversion_price_yuan,
-            0.0,
-        )
+        (spec.initial_conversion_price_yuan, reduction, 0.0)
     } else {
-        let r = round_cent(exact_unrounded_conversion_price_yuan).max(0.01);
-        (r, 0.0, r - exact_unrounded_conversion_price_yuan)
+        (
+            rounded,
+            0.0,
+            rounded - exact_unrounded_conversion_price_yuan,
+        )
     };
     let cumulative_multi_year_rounding_drift_yuan =
         single_cycle_rounding_error_yuan * spec.remaining_dividend_cycles_to_maturity as f64;
     let pre_ex_date_conversion_ratio = 100.0 / spec.initial_conversion_price_yuan;
     let post_ex_date_conversion_ratio = 100.0 / effective_rounded_conversion_price_yuan;
-    let ex_dividend_stock_reference_price_yuan = round_cent(
-        (spec.pre_ex_date_stock_price_yuan - spec.cash_dividend_per_share_yuan) / f_share,
+    let ex_dividend_stock_reference_price_yuan = dividend_price(
+        spec.pre_ex_date_stock_price_yuan,
+        &[spec.cash_dividend_per_share_yuan],
+        bonus,
     )
-    .max(0.01);
+    .1;
     let pre_ex_date_parity_yuan = pre_ex_date_conversion_ratio * spec.pre_ex_date_stock_price_yuan;
     let post_ex_date_parity_yuan =
         post_ex_date_conversion_ratio * ex_dividend_stock_reference_price_yuan;
@@ -1399,12 +1455,13 @@ pub fn evaluate_cb_special_cash_dividend_and_cumulative_distributable_profit_cla
             - spec.prior_two_year_cumulative_cash_dividends_million_yuan)
             .max(0.0)
             / spec.total_common_shares_million;
-    let theoretical_unrounded_ex_dividend_conversion_price_yuan =
-        (spec.pre_dividend_conversion_price_yuan - spec.proposed_cash_dividend_per_share_yuan)
-            .max(1.0);
-    let cent_rounded_ex_dividend_conversion_price_yuan =
-        ((theoretical_unrounded_ex_dividend_conversion_price_yuan * 100.0).round() / 100.0)
-            .max(1.0);
+    let (raw, rounded) = dividend_price(
+        spec.pre_dividend_conversion_price_yuan,
+        &[spec.proposed_cash_dividend_per_share_yuan],
+        0.0,
+    );
+    let theoretical_unrounded_ex_dividend_conversion_price_yuan = raw.max(1.0);
+    let cent_rounded_ex_dividend_conversion_price_yuan = rounded.max(1.0);
     let effective_ex_dividend_conversion_price_yuan =
         if spec.enforce_bps_floor_on_dividend_adjustment {
             cent_rounded_ex_dividend_conversion_price_yuan
@@ -1551,22 +1608,19 @@ pub fn evaluate_cb_stock_dividend_bonus_share_and_capital_reserve_transfer_round
         ));
     }
     let n_bonus = spec.bonus_shares_per_ten_shares / 10.0;
-    let n_trans = spec.capital_reserve_transfer_shares_per_ten_shares / 10.0;
-    let total_expansion_factor_one_plus_n = 1.0 + n_bonus + n_trans;
-    let exact_unrounded_post_ex_conversion_price_yuan = (spec.pre_ex_conversion_price_yuan
-        - spec.cash_dividend_per_share_yuan)
-        / total_expansion_factor_one_plus_n;
-    let prospectus_rounded_post_ex_conversion_price_yuan =
-        ((exact_unrounded_post_ex_conversion_price_yuan * 100.0 + 0.5 + 1e-9).floor() / 100.0)
-            .max(1.0);
+    let bonus = (spec.bonus_shares_per_ten_shares
+        + spec.capital_reserve_transfer_shares_per_ten_shares)
+        / 10.0;
+    let total_expansion_factor_one_plus_n = 1.0 + bonus;
+    let adjust = |level| dividend_price(level, &[spec.cash_dividend_per_share_yuan], bonus);
+    let (exact_unrounded_post_ex_conversion_price_yuan, rounded) =
+        adjust(spec.pre_ex_conversion_price_yuan);
+    let prospectus_rounded_post_ex_conversion_price_yuan = rounded.max(1.0);
     let conversion_price_rounding_error_fen = 100.0
         * (prospectus_rounded_post_ex_conversion_price_yuan
             - exact_unrounded_post_ex_conversion_price_yuan);
-    let exact_ex_stock = (spec.cum_rights_stock_close_price_yuan
-        - spec.cash_dividend_per_share_yuan)
-        / total_expansion_factor_one_plus_n;
     let quoted_ex_rights_stock_reference_price_yuan =
-        ((exact_ex_stock * 100.0 + 0.5 + 1e-9).floor() / 100.0).max(0.01);
+        adjust(spec.cum_rights_stock_close_price_yuan).1;
     let pre_ex_conversion_parity_per_100 =
         (100.0 / spec.pre_ex_conversion_price_yuan) * spec.cum_rights_stock_close_price_yuan;
     let post_ex_rounded_conversion_parity_per_100 = (100.0
@@ -1647,8 +1701,7 @@ impl CbEquityIncentiveVestingAntiDilutionAndResetTimingConflictSpec {
         forecast_annual_net_profit_million_yuan: f64,
         management_kpi_min_diluted_eps_yuan: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let spec = Self {
             current_conversion_price_yuan: ctx
                 .contract
@@ -1686,9 +1739,8 @@ pub struct CbEquityIncentiveVestingAntiDilutionAndResetTimingConflictReport {
 }
 
 /// Apply the supplied cent-rounded carryover convention and the capped KPI
-/// conversion-price floor. The reset block is an incentive diagnostic, not a
-/// legal prohibition; diluted EPS is an if-converted scenario without interest
-/// add-back or an estimate of management's actual reset decision.
+/// conversion-price floor. The KPI diagnostic allows a 1e-9 yuan tolerance.
+/// Diluted EPS assumes conversion without an interest add-back.
 pub fn evaluate_cb_equity_incentive_vesting_anti_dilution_and_reset_timing_conflict(
     spec: &CbEquityIncentiveVestingAntiDilutionAndResetTimingConflictSpec,
 ) -> Result<CbEquityIncentiveVestingAntiDilutionAndResetTimingConflictReport, crate::errors::CcbError>
@@ -1739,17 +1791,22 @@ pub fn evaluate_cb_equity_incentive_vesting_anti_dilution_and_reset_timing_confl
         + spec.prior_carried_forward_unadjusted_shares_million;
     let cumulative_share_expansion_rate_k =
         total_event_shares / spec.pre_vesting_total_shares_million;
-    let unrounded_adjusted_conversion_price_yuan = ((spec.current_conversion_price_yuan
-        + spec.incentive_grant_or_exercise_price_yuan * cumulative_share_expansion_rate_k)
-        / (1.0 + cumulative_share_expansion_rate_k))
-        .min(spec.current_conversion_price_yuan);
+    let (raw, rounded) = share_change_price(
+        spec.current_conversion_price_yuan,
+        total_event_shares,
+        spec.pre_vesting_total_shares_million,
+        spec.incentive_grant_or_exercise_price_yuan,
+    );
+    let unrounded_adjusted_conversion_price_yuan = raw.min(spec.current_conversion_price_yuan);
     let raw_conversion_price_reduction_yuan =
-        (spec.current_conversion_price_yuan - unrounded_adjusted_conversion_price_yuan).max(0.0);
-    let rounded_candidate = (unrounded_adjusted_conversion_price_yuan * 100.0).round() / 100.0;
+        (spec.current_conversion_price_yuan - spec.incentive_grant_or_exercise_price_yuan).max(0.0)
+            * cumulative_share_expansion_rate_k
+            / (1.0 + cumulative_share_expansion_rate_k);
+    let candidate = rounded.max(1.0);
     let triggers_immediate_one_cent_adjustment =
-        (spec.current_conversion_price_yuan - rounded_candidate) >= 0.01 - 1e-9;
+        price_difference(spec.current_conversion_price_yuan, candidate) >= 0.01;
     let effective_post_event_conversion_price_yuan = if triggers_immediate_one_cent_adjustment {
-        rounded_candidate.max(1.0)
+        candidate
     } else {
         spec.current_conversion_price_yuan
     };

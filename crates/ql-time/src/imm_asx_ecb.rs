@@ -1,6 +1,6 @@
 //! IMM, ASX, and ECB date and futures-code cycle utilities (`ql/time/{imm,asx,ecb}`).
 
-use crate::{Date, TimeError, Weekday, nth_weekday_of_month};
+use crate::{Date, Period, TimeError, Weekday, nth_weekday_of_month};
 
 const ALL_CYCLE_CODES: &[u8; 12] = b"FGHJKMNQUVXZ";
 const MAIN_CYCLE_CODES: &[u8; 4] = b"HMUZ";
@@ -43,25 +43,33 @@ fn format_two_char_cycle_code(date: Date) -> String {
     out
 }
 
+// Choose the first eligible month before constructing a date. An expired
+// contract in the reference month or decade may predate the serial range.
+fn cycle_on_or_after(
+    date: Date,
+    target_weekday: Weekday,
+    nth: u8,
+    anchor_month: i64,
+    interval: i64,
+) -> Result<Date, TimeError> {
+    let until = (target_weekday as i32 - date.weekday() as i32).rem_euclid(7);
+    let passed = i32::from(date.day()) + until > 7 * i32::from(nth);
+    let first = date.month_index() + i64::from(passed);
+    let index = first + (anchor_month - first).rem_euclid(interval);
+    let year = i32::try_from(index.div_euclid(12)).map_err(|_| TimeError::OutOfRange)?;
+    let month = (index.rem_euclid(12) + 1) as u8;
+    nth_weekday_of_month(year, month, target_weekday, nth)
+}
+
 fn next_cycle_date(
     date: Date,
     main_cycle: bool,
     target_weekday: Weekday,
     nth: u8,
 ) -> Result<Date, TimeError> {
-    let (y, mut m, _) = date.ymd();
-    if main_cycle {
-        m = ((m - 1) / 3 + 1) * 3;
-    }
-    let candidate = nth_weekday_of_month(y, m, target_weekday, nth)?;
-    if candidate > date {
-        return Ok(candidate);
-    }
-    let step: i64 = if main_cycle { 3 } else { 1 };
-    let next_idx = i64::from(y) * 12 + i64::from(m) - 1 + step;
-    let ny = i32::try_from(next_idx.div_euclid(12)).map_err(|_| TimeError::OutOfRange)?;
-    let nm = (next_idx.rem_euclid(12) + 1) as u8;
-    nth_weekday_of_month(ny, nm, target_weekday, nth)
+    let after = date.try_add_period(Period::Days(1), false)?;
+    let interval = if main_cycle { 3 } else { 1 };
+    cycle_on_or_after(after, target_weekday, nth, interval - 1, interval)
 }
 
 fn resolve_decade_cycle_date(
@@ -72,23 +80,11 @@ fn resolve_decade_cycle_date(
     err_msg: &'static str,
 ) -> Result<Date, TimeError> {
     let (month, digit) = parse_two_char_cycle_code(code, err_msg)?;
-    let ref_year = reference_date.year();
-    let decade_base = ref_year
-        .checked_sub(ref_year.rem_euclid(10))
-        .ok_or(TimeError::OutOfRange)?;
-    let year = decade_base
-        .checked_add(digit)
-        .ok_or(TimeError::OutOfRange)?;
-    let candidate = nth_weekday_of_month(year, month, target_weekday, nth)?;
-    if candidate >= reference_date {
-        Ok(candidate)
-    } else {
-        let next_decade_year = year.checked_add(10).ok_or(TimeError::OutOfRange)?;
-        nth_weekday_of_month(next_decade_year, month, target_weekday, nth)
-    }
+    let anchor = 12 * i64::from(digit) + i64::from(month) - 1;
+    cycle_on_or_after(reference_date, target_weekday, nth, anchor, 120)
 }
 
-/// International Money Market (IMM) 3rd-Wednesday dates and futures codes.
+/// International Monetary Market (IMM) 3rd-Wednesday dates and futures codes.
 pub mod imm {
     use super::{
         Date, TimeError, Weekday, format_two_char_cycle_code, is_two_char_cycle_code,
@@ -149,7 +145,7 @@ pub mod imm {
     }
 }
 
-/// Australian Securities Exchange (ASX) 2nd-Friday dates and futures codes.
+/// Australian Securities Exchange (ASX) unadjusted 2nd-Friday dates and futures codes.
 pub mod asx {
     use super::{
         Date, TimeError, Weekday, format_two_char_cycle_code, is_two_char_cycle_code,
@@ -216,7 +212,9 @@ pub mod ecb {
         "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
     ];
 
-    // QuantLib serial numbers use the 1899-12-30 Excel/Lotus epoch (1970-01-01 == 25_569).
+    // ECB reserve maintenance calendars, expressed in QuantLib serial days.
+    // https://www.ecb.europa.eu/press/calendars/reserve/html/index.en.html
+    // The 1899-12-30 Excel/Lotus epoch gives 1970-01-01 == 25_569.
     const fn ql(serial: i32) -> Date {
         Date::from_days(serial - 25_569)
     }
@@ -263,8 +261,8 @@ pub mod ecb {
         ql(42760), ql(42809), ql(42858), ql(42900), ql(42942), ql(42991),
         ql(43040), ql(43089),
         // 2018
-        ql(43131), ql(43167), ql(43216), ql(43265), ql(43307), ql(43356),
-        ql(43398), ql(43447),
+        ql(43131), ql(43173), ql(43223), ql(43271), ql(43313), ql(43362),
+        ql(43404), ql(43453),
         // 2019
         ql(43495), ql(43537), ql(43572), ql(43628), ql(43677), ql(43726),
         ql(43768), ql(43817),
@@ -347,11 +345,14 @@ pub mod ecb {
         slice_next_dates(&KNOWN_DATES, date)
     }
 
+    /// First published maintenance start in the requested month or a later month.
     pub fn ecb_date_ym(year: i32, month: u8) -> Result<Date, TimeError> {
         let first = Date::from_ymd(year, month, 1)?;
         next_ecb_date(first.add_days(-1))
     }
 
+    /// Resolve the code in the reference century, then find the first published
+    /// maintenance start on or after the first day of that month.
     pub fn ecb_date(code: &str, reference_date: Date) -> Result<Date, TimeError> {
         let (month, yy) = parse_ecb_code_parts(code)?;
         let ref_year = reference_date.year();
@@ -359,6 +360,9 @@ pub mod ecb {
             .checked_sub(ref_year.rem_euclid(100))
             .ok_or(TimeError::OutOfRange)?;
         let year = century.checked_add(yy).ok_or(TimeError::OutOfRange)?;
+        if year < KNOWN_DATES[0].year() {
+            return Ok(KNOWN_DATES[0]);
+        }
         ecb_date_ym(year, month)
     }
 
@@ -384,6 +388,7 @@ pub mod ecb {
         ecb_code(next_ecb_date(date)?)
     }
 
+    /// Advance the calendar month even when it contains no maintenance start.
     pub fn next_ecb_code_from_code(code: &str) -> Result<String, TimeError> {
         let (month, yy) = parse_ecb_code_parts(code)?;
         let (next_m, next_yy) = if month == 12 {

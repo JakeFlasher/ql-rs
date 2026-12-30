@@ -11,6 +11,50 @@ use ql_levy::{
 use ql_vol::{TwoAssetIntegration, TwoAssetLaw, TwoAssetModel};
 use std::f64::consts::{PI, TAU};
 
+#[test]
+fn small_jumps_preserve_signed_factor_loadings_and_raw_drift() {
+    let m = MertonJumpDiffusion {
+        sigma: 0.1,
+        lambda_j: 1e28,
+        mu_j: 1e-15,
+        delta_j: 0.,
+    };
+    let factor = KouJumpDiffusion {
+        sigma: 0.1,
+        lambda_j: 5e27,
+        p_up: 1.,
+        eta1: 1e15,
+        eta2: 1e15,
+    };
+    let model = MultiAssetFactorLevy::new(
+        vec![factor],
+        vec![vec![1.], vec![-0.5]],
+        vec![m, m],
+        0.03,
+        vec![0.01, 0.015],
+    )
+    .unwrap();
+    let pair = model.pair_view(0, 1).unwrap();
+    let raw = 0.03 - 0.01 + m.martingale_compensator() - factor.char_exponent_shifted(0., 1.).0;
+    assert_eq!(model.risk_neutral_drift(0).unwrap(), raw);
+    assert_eq!(pair.risk_neutral_drifts().unwrap()[0], raw);
+    // Independent variances are 0.02 and the common factor adds 0.02 a_i².
+    for (i, c) in pair.marginal_cumulants(1.).unwrap().iter().enumerate() {
+        let expected = [0., 0.0025][i];
+        assert!((c.c1 - expected).abs() < 1e-14, "{c:?}");
+        assert!((model.marginal_cumulants(i, 1.).unwrap().c1 - expected).abs() < 1e-14);
+    }
+    for (re, im) in [
+        model
+            .joint_char_exponent(&[0.6, -1.2], &[0., 0.], 1.)
+            .unwrap(),
+        pair.joint_char_exponent(0.6, -1.2, 0., 0., 1.).unwrap(),
+    ] {
+        assert!((re + 0.0324).abs() < 1e-14);
+        assert!((im + 0.003).abs() < 1e-14, "{im}");
+    }
+}
+
 /// Deterministic SplitMix64 PRNG for reproducible Monte Carlo benchmarks.
 struct SplitMix64(u64);
 
@@ -5682,5 +5726,458 @@ fn single_factor_gaussian_all_strike_signs_and_tangency_exact() {
     assert_eq!(TapeScope::with_active(|tp| tp.len()), snap);
     if let Some(mut tape) = guard.stop() {
         tape.clear();
+    }
+}
+
+#[test]
+fn hurd_zhou_rejects_out_of_bounds_grid_prices_in_any_units() {
+    let model = FactorLevyProcess2D::bivariate_black_scholes(0.2, 0.24, 0.5, 0., [0., 0.]).unwrap();
+    let grid = price_spread_hurd_zhou_fft_grid(
+        &model,
+        1.,
+        &HurdZhouFftConfig {
+            fft_power_of_two: 6,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let spot1 = (grid.x1_min + 60. * grid.dx).exp();
+    let spot2 = (grid.x2_min + grid.dx).exp();
+    for scale in [1., 1e-20, 1e150] {
+        for option_type in [OptionType::Call, OptionType::Put] {
+            let spec = SpreadOptionSpec {
+                spot1: spot1 * scale,
+                spot2: spot2 * scale,
+                weight1: 1.,
+                weight2: 1.,
+                expiry: 1.,
+                strike: scale,
+                option_type,
+            };
+            for method in [GridInterpolation::Bilinear, GridInterpolation::Bicubic] {
+                assert!(grid.price_spread(&spec, method).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn spread_fourier_and_exchange_prices_scale_with_prepaid_legs() {
+    let normalized = |spot: f64, rate: f64, kind: OptionType| {
+        let model =
+            FactorLevyProcess2D::bivariate_black_scholes(0.2, 0.24, 0.5, rate, [rate; 2]).unwrap();
+        let spec = SpreadOptionSpec {
+            spot1: spot,
+            spot2: spot,
+            weight1: 1.,
+            weight2: 1.,
+            strike: 0.1 * spot,
+            expiry: 1.,
+            option_type: kind,
+        };
+        let grid = price_spread_hurd_zhou_fft_grid(
+            &model,
+            1.,
+            &HurdZhouFftConfig {
+                fft_power_of_two: 7,
+                u_max: 30.,
+                center_x: [10.0_f64.ln(); 2],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let scale = (spot.ln() - rate).exp();
+        [
+            price_spread_hurd_zhou(&model, &spec, &Default::default()).unwrap(),
+            grid.price_spread(&spec, GridInterpolation::Bicubic)
+                .unwrap(),
+            margrabe_black_scholes_price(spot, spot, 1., 1., 0.2, 0.24, 0.5, rate, rate, 1., kind)
+                .unwrap(),
+            price_exchange_levy_margrabe(&model, spot, spot, 1., 1., 1., kind).unwrap(),
+            kirk_spread_approximation(&spec, 0.2, 0.24, 0.5, rate, rate, rate).unwrap(),
+        ]
+        .map(|p| p / scale)
+    };
+    for kind in [OptionType::Call, OptionType::Put] {
+        let expected = normalized(1., 0., kind);
+        // Condition on Z2 and integrate the remaining Black price against
+        // its Gaussian density. The put includes the 0.1 strike by parity.
+        let call = 0.046_392_513_517_387_35;
+        let reference = if kind.is_call() { call } else { call + 0.1 };
+        assert!((expected[0] - reference).abs() < 5e-12);
+        assert!((expected[1] - reference).abs() < 2e-6);
+        for (s, r) in [(1e150, 800.), (1e-150, -800.)] {
+            for (p, want) in normalized(s, r, kind).into_iter().zip(expected) {
+                assert!((p - want).abs() < 5e-12, "price={p} ref={want}");
+            }
+        }
+    }
+}
+
+#[test]
+fn one_stochastic_leg_keeps_the_gaussian_atm_time_value() {
+    for sigma in [1e-8_f64, 1e-16, 1e-150, 1e-200] {
+        for (s1, s2) in [(sigma, 0.), (0., sigma)] {
+            let model =
+                FactorLevyProcess2D::bivariate_black_scholes(s1, s2, 0., 0., [0., 0.]).unwrap();
+            for kind in [OptionType::Call, OptionType::Put] {
+                let spec = SpreadOptionSpec {
+                    spot1: 1.,
+                    spot2: 0.5,
+                    weight1: 1.,
+                    weight2: 1.,
+                    strike: 0.5,
+                    expiry: 1.,
+                    option_type: kind,
+                };
+                let active = if s1 > 0. { 1. } else { 0.5 };
+                let values = [
+                    price_spread_hurd_zhou(&model, &spec, &Default::default()).unwrap() / active,
+                    kirk_spread_approximation(&spec, s1, s2, 0., 0., 0., 0.).unwrap() / active,
+                    margrabe_black_scholes_price(1., 1., 1., 1., s1, s2, 0., 0., 0., 1., kind)
+                        .unwrap(),
+                    price_exchange_levy_margrabe(&model, 1., 1., 1., 1., 1., kind).unwrap(),
+                ];
+                for price in values {
+                    assert!(
+                        (price / sigma - 1. / TAU.sqrt()).abs() < 2e-13,
+                        "s1={s1} s2={s2} {kind:?} values={values:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn unit_spread<T: Real>(strike: T) -> SpreadOptionSpec<T> {
+    SpreadOptionSpec {
+        spot1: T::one(),
+        spot2: T::one(),
+        weight1: T::one(),
+        weight2: T::one(),
+        expiry: T::one(),
+        strike,
+        option_type: OptionType::Call,
+    }
+}
+
+#[test]
+fn exchange_with_one_jump_clock_preserves_small_conditional_claims() {
+    let g = LevyComponent::from(BlackScholesLevy { sigma: 0. });
+    for (lambda_j, mu_j, delta_j, expected) in [
+        (1., 0., 1e-13, 30_845.92415256029),
+        (1., 0., 1e-9, 308_459_241.61756355),
+        (1e-14, 0.1, 0.2, 1_632.2113422719955),
+    ] {
+        // Independent 65-digit cash-measure sum over n=0..45.
+        let m = LevyComponent::from(MertonJumpDiffusion {
+            sigma: 0.,
+            lambda_j,
+            mu_j,
+            delta_j,
+        });
+        for idio in [[m, g], [g, m]] {
+            let pair = FactorLevyProcess2D::single_factor(
+                BlackScholesLevy { sigma: 0.25 },
+                [0.5, 0.5],
+                idio,
+                0.02,
+                [0.; 2],
+            )
+            .unwrap();
+            for kind in [OptionType::Call, OptionType::Put] {
+                let p = price_exchange_levy_margrabe(&pair, 1e18, 1e18, 1., 1., 1., kind).unwrap();
+                assert!((p / expected - 1.).abs() < 1e-12, "{p} vs {expected}");
+            }
+        }
+    }
+}
+
+#[test]
+fn exchange_conditions_on_independent_counts_and_tilts_shared_jumps() {
+    // A martingale-normalized jump is unchanged by swapping numerator
+    // and denominator under the other leg's numeraire. The counts add.
+    for delta_j in [1e-13, 1e-9, 0.2] {
+        let m = MertonJumpDiffusion {
+            sigma: 0.,
+            lambda_j: 1.,
+            mu_j: -0.5 * delta_j * delta_j,
+            delta_j,
+        };
+        let model =
+            FactorLevyProcess2D::new(Vec::<BlackScholesLevy>::new(), vec![], [m, m], 0., [0.; 2])
+                .unwrap();
+        let expected = MertonJumpDiffusion { lambda_j: 2., ..m }
+            .try_merton_series_price(1., 1., 0., 0., 1., OptionType::Call, 512)
+            .unwrap();
+        let p = price_exchange_levy_margrabe(&model, 1., 1., 1., 1., 1., OptionType::Call).unwrap();
+        assert!((p / expected - 1.).abs() < 1e-12, "{p} vs {expected}");
+    }
+    // Independent 65-digit cash-measure sum. For loading a and count n
+    // each leg is multiplied by exp(n h - lambda expm1(h)),
+    // h = a mu + a² delta² / 2. Condition on n before differentiating.
+    let c = Dual2::<2>::from_value;
+    for (lambda, p, d1, d2, diffusion_gamma) in [
+        (0., 0.08, 0.07386851757196101, -0.05300323808570889, 0.),
+        (
+            1e-14,
+            0.08000000000000074,
+            0.07386851757196049,
+            -0.05300323808570825,
+            1.8146751046413023e-14,
+        ),
+        (
+            0.7,
+            0.12167479733397196,
+            0.04857962474144602,
+            -0.023652548341842168,
+            0.8175470473410003,
+        ),
+    ] {
+        let m = MertonJumpDiffusion {
+            sigma: Dual2::variable(0., 1),
+            lambda_j: Dual2::variable(lambda, 0),
+            mu_j: c(-0.08),
+            delta_j: c(0.22),
+        };
+        let model = FactorLevyProcess2D::single_factor(
+            m,
+            [c(1.25), c(0.25)],
+            [BlackScholesLevy { sigma: c(0.) }; 2],
+            c(0.),
+            [c(0.); 2],
+        )
+        .unwrap();
+        let price = price_exchange_levy_margrabe(
+            &model,
+            c(1.1),
+            c(1.02),
+            c(1.),
+            c(1.),
+            c(1.),
+            OptionType::Call,
+        )
+        .unwrap();
+        for (actual, expected) in [
+            (price.val, p),
+            (price.d1[0], d1),
+            (price.d2[0][0], d2),
+            (price.d2[1][1], diffusion_gamma),
+        ] {
+            assert!((actual - expected).abs() < 2e-13, "{price:?}");
+        }
+    }
+}
+
+#[test]
+fn sub_ulp_carry_changes_the_exchange_and_deterministic_spread() {
+    let spot = 1e18;
+    let q = 1e-18;
+    let model = FactorLevyProcess2D::bivariate_black_scholes(0., 0., 1., 0., [0., q]).unwrap();
+    let sp = SpreadOptionSpec {
+        spot1: spot,
+        spot2: spot,
+        ..unit_spread(0.25)
+    };
+    let call = OptionType::Call;
+    for value in [
+        margrabe_black_scholes_price(spot, spot, 1., 1., 0.2, 0.2, 1., 0., q, 1., call).unwrap(),
+        price_exchange_levy_margrabe(&model, spot, spot, 1., 1., 1., call).unwrap(),
+        price_spread_hurd_zhou(&model, &sp, &Default::default()).unwrap() + sp.strike,
+        kirk_spread_approximation(&sp, 0., 0., 1., 0., 0., q).unwrap() + sp.strike,
+    ] {
+        assert!((value + spot * (-q).exp_m1()).abs() < 1e-14, "{value}");
+    }
+}
+
+#[test]
+fn implied_spread_roots_cover_the_open_domain_and_reject_unidentified_endpoints() {
+    let cfg = HurdZhouQuadConfig::default();
+    let sp = unit_spread(0.);
+    for (s, rho) in [(0.0001, 0.5), (5., 0.5), (0.25, 0.9999), (0.25, -0.9999)] {
+        let target = Real::erf(s * (1_f64 - rho).sqrt() * 0.5);
+        let vol = try_implied_spread_vol(target, &sp, rho, 0., 0., 0., &cfg).unwrap();
+        let corr = try_implied_correlation_spread(target, &sp, s, s, 0., 0., 0., &cfg).unwrap();
+        assert!(
+            (vol - s).abs() < 1e-11 * s && (corr - rho).abs() < 1e-11,
+            "{s} {rho} -> {vol} {corr}"
+        );
+    }
+    for (s, rho, k) in [
+        (0.0001, 0.5, 0.00001),
+        (5., 0.2, 0.05),
+        (0.25, 0.9999, 0.0001),
+    ] {
+        let sp = unit_spread(k);
+        let target = exact_gaussian_spread_conditional_bs(&sp, s, s, rho, 0., 0., 0.);
+        let vol = try_implied_spread_vol(target, &sp, rho, 0., 0., 0., &cfg).unwrap();
+        let corr = try_implied_correlation_spread(target, &sp, s, s, 0., 0., 0., &cfg).unwrap();
+        assert!(
+            (vol - s).abs() < 1e-9 * s && (corr - rho).abs() < 1e-9,
+            "{s} {rho} -> {vol} {corr}"
+        );
+    }
+    // Conditioning on the second normal gives this ATM premium at
+    // sigma = 1. A polishing step may round above the doubling bracket.
+    let at_one = SpreadOptionSpec {
+        spot1: 1.05,
+        ..unit_spread(0.05)
+    };
+    let vol = try_implied_spread_vol(0.13103877808690131, &at_one, 0.95, 0., 0., 0., &cfg).unwrap();
+    assert!((vol - 1.).abs() < 1e-12);
+    for p in [0., 1.] {
+        assert!(try_implied_spread_vol(p, &sp, 0., 0., 0., 0., &cfg).is_err());
+    }
+    for (a, b, rho) in [
+        (0.2, 0.25, -1.),
+        (0.2, 0.25, 1.),
+        (1. / 31., 3. / 38., -1.),
+        (1. / 31., 1. / 38., 1.),
+    ] {
+        let p =
+            margrabe_black_scholes_price(1., 1., 1., 1., a, b, rho, 0., 0., 1., OptionType::Call)
+                .unwrap();
+        assert!(try_implied_correlation_spread(p, &sp, a, b, 0., 0., 0., &cfg).is_err());
+    }
+}
+
+#[test]
+fn one_factor_spread_boundary_preserves_high_order_strike_risk() {
+    use ql_ad::Jet1;
+    type D = Jet1<Jet1<Jet1<Jet1<Dual2<1>>>>>;
+    let k = D::variable(Jet1::variable(Jet1::variable(Jet1::variable(
+        Dual2::variable(0.1, 0),
+    ))));
+    let z = D::zero();
+    let m = FactorLevyProcess2D::bivariate_black_scholes(
+        D::from_f64(0.5),
+        D::from_f64(0.25),
+        D::one(),
+        z,
+        [z; 2],
+    )
+    .unwrap();
+    // Differentiate the closed form whose exercise point solves
+    // exp(-1/8) y² - exp(-1/32) y - K = 0 for y=exp(Z/4).
+    let p = price_spread_hurd_zhou(&m, &unit_spread(k), &HurdZhouQuadConfig::default()).unwrap();
+    assert!((p.dv.dv.dv.dv.d2[0][0] - 187.75296428713657).abs() < 2e-8);
+}
+
+#[test]
+fn nested_spread_inversions_recover_the_input_to_fourth_order() {
+    use ql_ad::Jet1;
+    type D = Jet1<Jet1<Dual2<1>>>;
+    let cfg = HurdZhouQuadConfig::default();
+    let zero = D::zero();
+    let z = D::variable(Jet1::variable(Dual2::variable(0., 0)));
+    let s = z + 0.25;
+    let rho = z + 0.5;
+    let sd = s * ((D::one() - rho) * 2.).sqrt();
+    let atm = (sd / (2. * 2_f64.sqrt())).erf();
+    // With equal forwards and volatilities, S1-S2 = 2 G sinh(sd Z/2).
+    // G is independent of Z. Its inverse moments give f(0) and f''(0).
+    let log_variance = s * s * (D::one() + rho) * 0.5;
+    let density = ((s * s + log_variance) * 0.5).exp() / sd / TAU.sqrt();
+    let second = -((s * s * 3. + log_variance * 9.) * 0.5).exp() / sd / TAU.sqrt()
+        * (D::one() / (sd * sd) + 0.25);
+    let at_zero = atm - z * 0.5 + density * z * z * 0.5 + second * z * z * z * z / 24.;
+    let spec = unit_spread(D::from_f64(0.05));
+    let model = FactorLevyProcess2D::bivariate_black_scholes(s, s, rho, zero, [zero; 2]).unwrap();
+    let positive = price_spread_hurd_zhou(&model, &spec, &cfg).unwrap();
+    for (sp, target) in [
+        (unit_spread(zero), atm),
+        (unit_spread(z), at_zero),
+        (spec, positive),
+    ] {
+        let vol = try_implied_spread_vol(target, &sp, rho, zero, zero, zero, &cfg).unwrap();
+        let corr =
+            try_implied_correlation_spread(target, &sp, s, s, zero, zero, zero, &cfg).unwrap();
+        for err in [vol - s, corr - rho] {
+            for v in [
+                err.val(),
+                err.dv.val(),
+                err.dv.dv.val(),
+                err.dv.v.d2[0][0],
+                err.dv.dv.d2[0][0],
+            ] {
+                assert!(v.abs() < 2e-8, "K={} error={v}", sp.strike.val());
+            }
+        }
+    }
+}
+
+#[test]
+fn implied_spread_roots_do_not_depend_on_the_cash_unit() {
+    let (sigma, rho) = (0.37, -0.42);
+    let cfg = HurdZhouQuadConfig::default();
+    let model =
+        FactorLevyProcess2D::bivariate_black_scholes(sigma, sigma, rho, 0., [0., 0.]).unwrap();
+    let spec = |s, k| SpreadOptionSpec {
+        spot1: s,
+        spot2: s,
+        weight1: 1.,
+        weight2: 1.,
+        strike: k * s,
+        expiry: 1.,
+        option_type: OptionType::Call,
+    };
+    for strike in [0., 0.1] {
+        let target = if strike == 0. {
+            margrabe_black_scholes_price(
+                1.,
+                1.,
+                1.,
+                1.,
+                sigma,
+                sigma,
+                rho,
+                0.,
+                0.,
+                1.,
+                OptionType::Call,
+            )
+            .unwrap()
+        } else {
+            price_spread_hurd_zhou(&model, &spec(1., strike), &cfg).unwrap()
+        };
+        for s in [1e-200, 1e-30, 1., 1e200] {
+            let input = spec(s, strike);
+            let corr =
+                try_implied_correlation_spread(s * target, &input, sigma, sigma, 0., 0., 0., &cfg)
+                    .unwrap();
+            let vol = try_implied_spread_vol(s * target, &input, rho, 0., 0., 0., &cfg).unwrap();
+            assert!(
+                (corr - rho).abs() < 2e-11 && (vol - sigma).abs() < 2e-11,
+                "s={s} strike={strike} corr={corr} vol={vol}"
+            );
+        }
+    }
+}
+
+#[test]
+fn jump_exchange_normalizes_each_leg_before_the_lewis_integral() {
+    let base = MertonJumpDiffusion {
+        sigma: 0.19,
+        mu_j: -0.2,
+        delta_j: 0.3,
+        lambda_j: 0.5,
+    };
+    let price = |s: f64, r: f64| {
+        let model =
+            FactorLevyProcess2D::new(Vec::<BlackScholesLevy>::new(), vec![], [base; 2], r, [r; 2])
+                .unwrap();
+        let value =
+            price_exchange_levy_margrabe(&model, s, s, 1., 1., 1., OptionType::Call).unwrap();
+        value / (s.ln() - r).exp()
+    };
+    // Independent Black mixture over both Poisson jump counts 0..=35.
+    let reference = 0.159_431_753_427_467_06;
+    assert!((price(1., 0.) - reference).abs() < 2e-12);
+    for (s, r) in [(1e-200, 0.), (1e200, 0.), (1e-150, -800.), (1e150, 800.)] {
+        let p = price(s, r);
+        assert!(
+            (p - reference).abs() < 2e-12,
+            "s={s} r={r} p={p} ref={reference}"
+        );
     }
 }

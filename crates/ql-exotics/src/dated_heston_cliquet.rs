@@ -1,7 +1,10 @@
 //! Locally clipped equity returns accumulated in cash at a common payment date.
-use crate::dated_heston_forward_start::{log_ratio, per_unit};
+use crate::dated_heston_forward_start::per_unit;
 use crate::{DatedForwardStartError, HestonEquityMarket};
+use ql_ad::ScaledJetCoeff as Wide;
 use ql_instruments::{DatedEquityIndex, EquityFixings, EquityReturnType, OptionType};
+use ql_math::sample_moments::OrderedSum;
+use ql_math::scaled_math::log_ratio;
 use ql_mc::{HestonQeError, HestonQeStep, PhiloxRng};
 use ql_models::{ForwardStartIntegration, ForwardStartPrice, ForwardStartUnits};
 use ql_time::Date;
@@ -145,18 +148,64 @@ impl DatedHestonCliquet {
         if fix.index() != &self.index {
             return Err(HestonCliquetError::Invalid);
         }
-        let known = self.resets.partition_point(|d| *d <= t);
+        let mut known = self.resets.partition_point(|d| *d <= t);
+        if self.local.0 == self.local.1 && self.units == ForwardStartUnits::Currency {
+            // The final fixed multiple uses only the last reset anchor.
+            known = known.min(self.resets.len() - 1);
+        }
         let mut prev = None;
-        let mut sum = 0.;
+        let mut sum = OrderedSum::default();
         for &d in &self.resets[..known] {
             let x = market.observation(t, d, fix)?;
             if let Some(y) = prev {
-                sum += self.coupon((x - y) / y, y);
+                let ret = (x - y) / y;
+                let signed = self.sign() * ret;
+                if self.units == ForwardStartUnits::Currency
+                    && self.local.0 < self.local.1
+                    && (self.local.0..=self.local.1).contains(&signed)
+                {
+                    // An unclipped coupon is the difference of the two prints.
+                    sum.add_pair(self.sign() * x, -self.sign() * y);
+                } else {
+                    sum.add(self.coupon(ret, y));
+                }
             }
             prev = Some(x);
         }
-        Ok((known, prev, finite(sum)?))
+        Ok((known, prev, finite(sum.value())?))
     }
+
+    fn remaining_bounds(&self, known: usize, prev: Option<f64>, sum: f64) -> (f64, f64) {
+        let count = self.resets.len() - known.max(1);
+        let factor = if self.units == ForwardStartUnits::Ratio {
+            count as f64
+        } else if count == 0 {
+            0.
+        } else if count == 1
+            && let Some(anchor) = prev
+        {
+            anchor
+        } else {
+            // Future reset levels are positive but not bounded above.
+            return (
+                if self.local.0 >= 0. {
+                    sum
+                } else {
+                    f64::NEG_INFINITY
+                },
+                if self.local.1 <= 0. {
+                    sum
+                } else {
+                    f64::INFINITY
+                },
+            );
+        };
+        (
+            factor.mul_add(self.local.0, sum),
+            factor.mul_add(self.local.1, sum),
+        )
+    }
+
     fn discount(&self, t: Date, m: &HestonEquityMarket<'_>) -> Result<f64> {
         if self.payment == t {
             return Ok(1.);
@@ -188,36 +237,21 @@ impl DatedHestonCliquet {
             return Err(HestonCliquetError::Invalid);
         }
         if let Some(cash) = self.known_cash() {
-            out.price = finite(self.notional * (self.discount(t, m)? * cash))?;
+            out.price =
+                finite((Wide::from_f64(self.notional) * self.discount(t, m)? * cash).to_f64())?;
             return Ok(out);
         }
         let (known, prev, sum) = self.history(t, m, fix)?;
-        let discount = self.discount(t, m)? * self.notional;
-        if known == self.resets.len() {
-            out.price = finite(discount * self.finish(sum))?;
+        let discount = Wide::from_f64(self.notional) * self.discount(t, m)?;
+        let (low, high) = self.remaining_bounds(known, prev, sum);
+        if self.finish(low) == self.finish(high) {
+            out.price = finite((discount * self.finish(low)).to_f64())?;
             return Ok(out);
         }
-        if let Some((l, u)) = self.global {
-            // Remaining ratio coupons each lie between the two local bounds.
-            let count = (self.resets.len() - known.max(1)) as f64;
-            let (low, high) = if self.units == ForwardStartUnits::Ratio {
-                (
-                    count.mul_add(self.local.0, sum),
-                    count.mul_add(self.local.1, sum),
-                )
-            } else if count == 1. && prev.is_some() {
-                let w = prev.unwrap_or_default();
-                (w.mul_add(self.local.0, sum), w.mul_add(self.local.1, sum))
-            } else {
-                (f64::NEG_INFINITY, f64::INFINITY)
-            };
-            if l == u || high <= l || low >= u {
-                out.price = finite(discount * if l == u || high <= l { l } else { u })?;
-                return Ok(out);
-            }
-            if l > low || u < high {
-                return Err(HestonCliquetError::GlobalClip);
-            }
+        if let Some((l, u)) = self.global
+            && (l > low || u < high)
+        {
+            return Err(HestonCliquetError::GlobalClip);
         }
         if !(m.spot > 0. && m.spot.is_finite()) {
             return Err(HestonCliquetError::Invalid);
@@ -236,11 +270,11 @@ impl DatedHestonCliquet {
         let mut abs = num.abs_tolerance;
         let mut rel = num.rel_tolerance;
         for _ in 0..2 {
-            out.price = discount * sum;
+            let mut pv = discount * sum;
             out.estimated_error = 0.;
             for pair in open.windows(2) {
                 let (start, end) = (pair[0], pair[1]);
-                let scale = self.notional
+                let scale = Wide::from_f64(self.notional)
                     * m.funding
                         .relative_discount(end, self.payment)
                         .map_err(DatedForwardStartError::from)?;
@@ -259,25 +293,26 @@ impl DatedHestonCliquet {
                     },
                     scale,
                 )?;
-                let leg = m.live_interval(t, start, end, 1.)?;
+                let (leg, growth) = m.live_interval(t, start, end, 1.)?;
                 let anchor = if start <= t { prev } else { None };
                 let v = leg
-                    .price_clipped_return(
+                    .price_clipped_return_with_log_carry(
                         &m.params,
                         self.units,
                         self.side.is_call(),
                         anchor,
                         self.local,
+                        Some(growth),
                         cfg,
                     )
                     .map_err(DatedForwardStartError::from)?;
-                out.price = (v.price).mul_add(scale, out.price);
-                out.estimated_error += scale * v.estimated_error;
+                pv = pv + scale * v.price;
+                out.estimated_error += (scale * v.estimated_error).to_f64();
                 used = used
                     .checked_add(v.evaluations)
                     .ok_or(HestonCliquetError::Numerical)?;
             }
-            finite(out.price)?;
+            out.price = finite(pv.to_f64())?;
             finite(out.estimated_error)?;
             let target = num
                 .rel_tolerance
@@ -324,12 +359,13 @@ impl DatedHestonCliquet {
             return Err(HestonCliquetError::Invalid);
         }
         if let Some(cash) = self.known_cash() {
-            return fixed(self.notional * (self.discount(t, m)? * cash));
+            return fixed((Wide::from_f64(self.notional) * self.discount(t, m)? * cash).to_f64());
         }
         let (known, prev, sum) = self.history(t, m, fix)?;
-        let scale = self.notional * self.discount(t, m)?;
-        if known == self.resets.len() {
-            return fixed(self.finish(sum) * scale);
+        let scale = Wide::from_f64(self.notional) * self.discount(t, m)?;
+        let (low, high) = self.remaining_bounds(known, prev, sum);
+        if self.finish(low) == self.finish(high) {
+            return fixed((scale * self.finish(low)).to_f64());
         }
         let end_dates = &self.resets[known..];
         if pairs < 2
@@ -346,18 +382,11 @@ impl DatedHestonCliquet {
         let (mut from, mut time) = (t, 0.);
         for &end in end_dates {
             let to = m.model_clock.year_fraction(t, end, None, None);
-            let df = m
-                .funding
-                .relative_discount(from, end)
-                .map_err(DatedForwardStartError::from)?;
-            let dq = m
-                .dividends
-                .relative_discount(from, end)
-                .map_err(DatedForwardStartError::from)?;
+            let (_, _, growth) = m.carry(from, end)?;
             steps.push(HestonQeStep::new(
                 &m.params,
                 (to - time) / steps_per_interval as f64,
-                log_ratio(dq, df) / steps_per_interval as f64,
+                growth / steps_per_interval as f64,
             )?);
             from = end;
             time = to;
@@ -368,7 +397,9 @@ impl DatedHestonCliquet {
         for p in 0..pairs {
             let mut s = [prev.unwrap_or(m.spot); 2];
             let mut v = [m.params.v0; 2];
-            let mut cash = [sum; 2];
+            let mut initial = OrderedSum::default();
+            initial.add(sum);
+            let mut cash = [initial; 2];
             let mut counter = 0;
             for (h, step) in steps.iter().enumerate() {
                 let mut log_return = [if h == 0 { first_gap } else { 0. }; 2];
@@ -383,7 +414,7 @@ impl DatedHestonCliquet {
                 }
                 for j in 0..2 {
                     if known > 0 || h > 0 {
-                        cash[j] += self.coupon(log_return[j].exp_m1(), s[j]);
+                        cash[j].add(self.coupon(log_return[j].exp_m1(), s[j]));
                     }
                     if self.units == ForwardStartUnits::Currency && h + 1 < steps.len() {
                         let inc = log_return[j];
@@ -398,10 +429,15 @@ impl DatedHestonCliquet {
                     }
                 }
             }
-            let pv = finite((0.5 * self.finish(cash[0]) + 0.5 * self.finish(cash[1])) * scale)?;
-            moments
-                .push(pv)
-                .map_err(|_| HestonCliquetError::Numerical)?;
+            let [a, b] = cash.map(|x| self.finish(x.value()));
+            let df = scale.to_f64();
+            if df.is_normal() {
+                moments.push_discounted_pair(a, b, df)
+            } else {
+                let pair = Wide::from_f64(a) + Wide::from_f64(b);
+                moments.push((pair * scale * 0.5).to_f64())
+            }
+            .map_err(|_| HestonCliquetError::Numerical)?;
         }
         let (price, standard_error) = moments
             .estimate()

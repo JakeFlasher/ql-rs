@@ -1,4 +1,5 @@
 use super::*;
+use super::netting_set::{CashRemainders, CashSweep};
 
 // Dynamic margin uses the same frozen actions, legal cash and aggregate CSA for
 // base and candidate. Static close-out buffers above retain their legacy meaning.
@@ -274,31 +275,76 @@ impl<T: SensitivityImScalar> LedgerNode<T> {
             kink: false,
         }
     }
-    pub(super) fn add_scaled(&mut self, other: &Self, weight: T) {
-        self.kink |=
-            other.kink && (weight.val() != 0.0 || (0..T::LANES).any(|i| weight.first(i) != 0.0));
+    fn amounts<'a>(&'a mut self, other: &'a Self) -> impl Iterator<Item = (&'a mut T, &'a T)> {
+        [(&mut self.value, &other.value), (&mut self.paid, &other.paid)]
+            .into_iter()
+            .chain(self.factors.iter_mut().zip(&other.factors))
+    }
+
+    fn seconds<'a>(&'a mut self, other: &'a Self) -> impl Iterator<Item = (&'a mut f64, &'a f64)> {
         if self.cash_second.len() < other.cash_second.len() {
             self.cash_second.resize(other.cash_second.len(), [0.0; 2]);
-        }
-        for (a, b) in self.cash_second.iter_mut().zip(&other.cash_second) {
-            for i in 0..2 {
-                a[i] += b[i] * weight.val();
-            }
         }
         if self.factor_second.len() < other.factor_second.len() {
             self.factor_second
                 .resize(other.factor_second.len(), vec![0.0; self.factors.len()]);
         }
-        for (a, b) in self.factor_second.iter_mut().zip(&other.factor_second) {
-            for (a, b) in a.iter_mut().zip(b) {
-                *a += b * weight.val();
-            }
+        self.cash_second
+            .iter_mut()
+            .flatten()
+            .zip(other.cash_second.iter().flatten())
+            .chain(self.factor_second.iter_mut().flatten().zip(other.factor_second.iter().flatten()))
+    }
+
+    pub(super) fn add_scaled(&mut self, other: &Self, weight: T) {
+        self.kink |=
+            other.kink && (weight.val() != 0.0 || (0..T::LANES).any(|i| weight.first(i) != 0.0));
+        for (a, b) in self.seconds(other) {
+            *a += b * weight.val();
         }
-        self.value += other.value * weight;
-        self.paid += other.paid * weight;
-        for (a, b) in self.factors.iter_mut().zip(&other.factors) {
+        for (a, b) in self.amounts(other) {
             *a += *b * weight;
         }
+    }
+}
+
+impl CashSweep<'_> {
+    pub(super) fn add_margin_path<const N: usize>(
+        &mut self,
+        path: &mut [MarginNode<N>],
+        units: &[MarginNode<N>],
+        risk_lanes: usize,
+        allocation: Option<(usize, f64)>,
+    ) {
+        for (node, unit) in path.iter_mut().zip(units) {
+            node.kink |= unit.kink && (self.active() || allocation.is_some());
+            for (a, b) in node.amounts(unit) {
+                self.add(&mut a.val, b.val);
+                for d in 0..risk_lanes {
+                    self.add(&mut a.d[d], b.d[d]);
+                }
+                // Each allocation lane belongs to one trade only.
+                if let Some((lane, scale)) = allocation {
+                    a.d[lane] += b.val * scale;
+                }
+            }
+            for (a,b) in node.seconds(unit) {
+                self.add(a, *b);
+            }
+        }
+    }
+
+    pub(super) fn add_margin_tape<const N: usize>(
+        mut self,
+        tape: &mut [Vec<MarginNode<N>>],
+        units: &[Vec<MarginNode<N>>],
+        risk_lanes: usize,
+        allocation: Option<(usize, f64)>,
+    ) -> CashRemainders {
+        for (path, unit) in tape.iter_mut().zip(units) {
+            self.add_margin_path(path, unit, risk_lanes, allocation);
+        }
+        self.finish()
     }
 }
 #[derive(Clone)]
@@ -1453,6 +1499,7 @@ pub(super) struct MarginCache<const N: usize> {
     pub(super) slots: Vec<Option<usize>>,
     pub(super) supported: Vec<bool>,
     pub(super) tape: Vec<Vec<MarginNode<N>>>,
+    pub(super) remainders: CashRemainders,
     pub(super) path_results: Vec<[MarginDual<N>; 10]>,
     pub(super) report: std::sync::Arc<ConvertibleNettingSetMarginRiskReport>,
 }
@@ -1674,15 +1721,10 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
             self.paths.len()
         ];
         let mut retained = Vec::new();
+        let mut remainders = CashRemainders::default();
         let mut standalone = 0.0;
         for (i, t) in self.trades.iter().enumerate() {
-            let mut weight = MarginDual::<N>::from_value(
-                t.signed_face_notional / t.prepared.contract().spec.spec.face_per_unit,
-            );
-            if allocations {
-                weight.d[risk.factors.len() + i] =
-                    1.0 / t.prepared.contract().spec.spec.face_per_unit;
-            }
+            let par = t.prepared.contract().spec.spec.face_per_unit;
             let units = (0..self.paths.len())
                 .map(|p| {
                     self.margin_unit_path(
@@ -1699,12 +1741,10 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            standalone += self.unsecured_margin_cost(&units, weight.val);
-            for (path, unit) in tape.iter_mut().zip(&units) {
-                for (node, u) in path.iter_mut().zip(unit) {
-                    node.add_scaled(u, weight);
-                }
-            }
+            standalone += self.unsecured_margin_cost(&units, t.signed_face_notional / par);
+            remainders = remainders.sweep(t.signed_face_notional, par, true)
+                .add_margin_tape(&mut tape, &units, slots.len(),
+                    allocations.then(|| (slots.len() + i, 1. / par)));
             if risk.include_removals {
                 retained.push(units);
             }
@@ -1734,14 +1774,9 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
             let marginal = run.derivative(risk.factors.len() + i);
             let removal = if risk.include_removals {
                 let mut removed = tape.clone();
-                let weight = MarginDual::<N>::from_value(
-                    -t.signed_face_notional / t.prepared.contract().spec.spec.face_per_unit,
-                );
-                for (path, unit) in removed.iter_mut().zip(&retained[i]) {
-                    for (node, u) in path.iter_mut().zip(unit) {
-                        node.add_scaled(u, weight);
-                    }
-                }
+                let par = t.prepared.contract().spec.spec.face_per_unit;
+                remainders.sweep(-t.signed_face_notional, par, false)
+                    .add_margin_tape(&mut removed, &retained[i], slots.len(), None);
                 let r = self.run_margin(&removed, &cfg, risk, &laws, &slots, false)?;
                 work.ledger_sweeps += 1;
                 Some(mean.difference(r.mean()))
@@ -1813,18 +1848,15 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
             .collect::<Vec<_>>();
         let x = mean.xva;
         let unsecured = self.unsecured_margin_cost(&tape, 1.0);
+        let (net_face_notional, gross_face_notional) = ConvertibleNettingSetTradeSpec::face_totals(&self.trades)?;
         let base = ConvertibleNettingSetXvaReport {
             as_of: self.trades[0].prepared.contract().valuation_date,
             currency: self.config.csa.currency.clone(),
             netting_set_id: self.config.csa.netting_set_id.into(),
             counterparty_id: self.config.csa.counterparty_id.into(),
             own_entity_id: self.config.csa.own_entity_id.into(),
-            net_face_notional: self.trades.iter().map(|t| t.signed_face_notional).sum(),
-            gross_face_notional: self
-                .trades
-                .iter()
-                .map(|t| t.signed_face_notional.abs())
-                .sum(),
+            net_face_notional,
+            gross_face_notional,
             horizon_times: self.config.horizon_times[..self.config.exposure_horizon_count].to_vec(),
             expected_exposure: run.profiles[3].clone(),
             expected_negative_exposure: run.profiles[4].clone(),
@@ -1845,13 +1877,17 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
             out_of_domain_count: 0,
             cva_standard_error: run.se(None).map(|x| x[0]),
         };
-        let euler_residual = (allocations && homogeneous).then(|| {
-            rows.iter()
-                .fold(NettingXvaComponents::default(), |a, b| {
-                    a.combine(b.euler.unwrap().xva, |x, y| x + y)
-                })
-                .combine(x, |a, b| a - b)
-        });
+        let xva_allocations: Vec<_> = rows
+            .iter()
+            .map(|a| ConvertibleTradeXvaAllocation {
+                trade_id: a.trade_id.clone(),
+                signed_face_notional: a.signed_face_notional,
+                marginal_per_face: a.marginal_per_face.xva,
+                euler: a.euler.map(|e| e.xva),
+                removal: a.removal.map(|r| r.xva),
+                status: a.status,
+            })
+            .collect();
         let xva_risk = ConvertibleNettingSetXvaRiskReport {
             base,
             scope: risk.scope,
@@ -1867,18 +1903,9 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
                     status: s.status,
                 })
                 .collect(),
-            allocations: rows
-                .iter()
-                .map(|a| ConvertibleTradeXvaAllocation {
-                    trade_id: a.trade_id.clone(),
-                    signed_face_notional: a.signed_face_notional,
-                    marginal_per_face: a.marginal_per_face.xva,
-                    euler: a.euler.map(|e| e.xva),
-                    removal: a.removal.map(|r| r.xva),
-                    status: a.status,
-                })
-                .collect(),
-            euler_residual,
+            euler_residual: (allocations && homogeneous)
+                .then(|| super::netting_set::euler_residual(&xva_allocations, x)),
+            allocations: xva_allocations,
             clean_value: mean.clean_value,
             bilateral_xva: x.cva - x.dva,
             total_xva: x.cva - x.dva + x.fva,
@@ -1888,20 +1915,7 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
                 ledger_sweeps: work.ledger_sweeps,
                 ..Default::default()
             },
-            trade_bindings: self
-                .trades
-                .iter()
-                .map(|t| ConvertibleNettingTradeBinding {
-                    trade_id: t.trade_id.into(),
-                    issuer_id: t.issuer_id.into(),
-                    equity_id: t.equity_id.into(),
-                    signed_face_notional: t.signed_face_notional,
-                    contract: t.prepared.contract().clone(),
-                    market: t.prepared.market().clone(),
-                    model: *t.prepared.model(),
-                    payoff: t.payoff.clone(),
-                })
-                .collect(),
+            trade_bindings: self.trades.iter().map(Into::into).collect(),
         };
         let report = ConvertibleNettingSetMarginRiskReport {
             xva_risk,
@@ -1925,6 +1939,7 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
             slots,
             supported,
             tape,
+            remainders,
             path_results: run.paths,
             report: std::sync::Arc::new(report),
         })
@@ -2086,14 +2101,9 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
         let (unit, mut work) =
             self.prepare_incremental_tape(cache, candidate, patches, &cache.config)?;
         let mut tape = cache.tape.clone();
-        let weight = MarginDual::<N>::from_value(
-            candidate.signed_face_notional / candidate.prepared.contract().spec.spec.face_per_unit,
-        );
-        for (aggregate, unit) in tape.iter_mut().zip(&unit) {
-            for (node, unit) in aggregate.iter_mut().zip(unit) {
-                node.add_scaled(unit, weight);
-            }
-        }
+        let par = candidate.prepared.contract().spec.spec.face_per_unit;
+        cache.remainders.sweep(candidate.signed_face_notional, par, false)
+            .add_margin_tape(&mut tape, &unit, cache.slots.len(), None);
         let run = self.run_margin(
             &tape,
             &cache.config,
@@ -2110,6 +2120,19 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
             candidate.signed_face_notional,
             work,
         )
+    }
+
+    pub(super) fn matching_incumbent(
+        &self,
+        candidate: &ConvertibleNettingSetTradeSpec<'_>,
+    ) -> Option<usize> {
+        self.trades.iter().position(|t| {
+            t.issuer_id == candidate.issuer_id
+                && t.equity_id == candidate.equity_id
+                && t.prepared.contract() == candidate.prepared.contract()
+                && t.payoff == candidate.payoff
+                && std::ptr::eq(t.surface, candidate.surface)
+        })
     }
 
     pub(super) fn prepare_incremental_tape<const N: usize>(
@@ -2270,13 +2293,7 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
             risk_patch_id: candidate.trade_id,
         };
         let mut work = ConvertibleMarginWork::default();
-        let same = self.trades.iter().position(|t| {
-            t.issuer_id == candidate.issuer_id
-                && t.equity_id == candidate.equity_id
-                && t.prepared.contract() == p.contract()
-                && t.payoff == candidate.payoff
-                && std::ptr::eq(t.surface, candidate.surface)
-        });
+        let same = self.matching_incumbent(candidate);
         let (policy, identified) = if let Some(i) = same {
             (self.policy[i].clone(), self.policy_identified[i].clone())
         } else if matches!(candidate.payoff, ConvertibleExposurePayoff::Ascot { .. }) {

@@ -4,11 +4,12 @@
 
 use super::{
     SvJyComplex, SvJyFourierConfig, SvJyInflationError, SvJyModel, SvJyResult, SvJyRiccatiConfig,
-    all_finite, ensure, integrate_sv_jy_riccati_window, nonneg_finite, pos_finite,
+    all_finite, ensure, integrate_sv_jy_riccati_window, locate_time_index, nonneg_finite,
+    pos_finite, time_anchors,
 };
 use ql_ad::{Real, TapeScope, try_ift_lift_1d};
 use ql_math::ou_moments::decay_ratio;
-use ql_math::{brent_solve, solve_tridiagonal};
+use ql_math::{solve_tridiagonal, try_brent_solve};
 
 pub use super::mc_lsmc::*;
 
@@ -17,6 +18,7 @@ const MAX_3D_NODES: usize = 250_000;
 const MAX_TIME_STEPS: usize = 4_000;
 
 /// Configuration for 2D / 3D Hundsdorfer–Verwer ADI PDE pricing with Rannacher damping.
+/// The grid can use at most 4,000 steps including damping substeps.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SvJyAdiConfig {
     /// Nominal-rate grid nodes (3D PDEs; odd recommended so $x_n = 0$ is exact).
@@ -125,54 +127,6 @@ fn smax<T: Real>(a: T, b: T, eps: f64) -> T {
     } else {
         let d = a - b;
         (a + b + (d * d + eps * eps).sqrt()) * 0.5
-    }
-}
-
-#[inline]
-fn smin<T: Real>(a: T, b: T, eps: f64) -> T {
-    if eps <= 0.0 {
-        a.min_val(b)
-    } else {
-        let d = a - b;
-        (a + b - (d * d + eps * eps).sqrt()) * 0.5
-    }
-}
-
-/// Smooth-min value and `(w_a, d2_w)` weights for exact 1st & 2nd OAS jets:
-/// `min_eps(a, b)` has `d/ds = w_a a' + (1-w_a) b'` and `d^2/ds^2 = w_a a'' + (1-w_a) b'' - cur * (a'-b')^2`.
-#[inline]
-fn smin_with_weights<T: Real>(a: T, b: T, eps: f64) -> (T, T, T) {
-    if eps <= 0.0 {
-        if a.val() <= b.val() {
-            (a, T::one(), T::zero())
-        } else {
-            (b, T::zero(), T::zero())
-        }
-    } else {
-        let d = a - b;
-        let r = (d * d + eps * eps).sqrt();
-        let val = (a + b - r) * 0.5;
-        let w_a = (T::one() - d / r) * 0.5;
-        let cur = T::from_f64(0.5 * eps * eps) / (r * r * r);
-        (val, w_a, cur)
-    }
-}
-
-#[inline]
-fn smax_with_weights<T: Real>(a: T, b: T, eps: f64) -> (T, T, T) {
-    if eps <= 0.0 {
-        if a.val() >= b.val() {
-            (a, T::one(), T::zero())
-        } else {
-            (b, T::zero(), T::zero())
-        }
-    } else {
-        let d = a - b;
-        let r = (d * d + eps * eps).sqrt();
-        let val = (a + b + r) * 0.5;
-        let w_a = (T::one() + d / r) * 0.5;
-        let cur = T::from_f64(0.5 * eps * eps) / (r * r * r);
-        (val, w_a, cur)
     }
 }
 
@@ -327,35 +281,30 @@ fn build_time_grid(
     steps_per_year: usize,
     rannacher_steps: usize,
 ) -> SvJyResult<(Vec<f64>, Vec<bool>)> {
-    let mut anchors = vec![0.0, t_max];
-    for &t in event_times {
-        if t > 1e-11 && t < t_max - 1e-11 {
-            anchors.push(t);
-        }
-    }
-    for &bp in breakpoints {
-        if bp > 1e-11 && bp < t_max - 1e-11 {
-            anchors.push(bp);
-        }
-    }
-    anchors.sort_by(f64::total_cmp);
-    anchors.dedup_by(|a, b| (*a - *b).abs() <= 1e-11);
-
-    let is_event = |t: f64| {
-        (t - t_max).abs() <= 1e-11 || event_times.iter().any(|&et| (et - t).abs() <= 1e-11)
-    };
+    let anchors = time_anchors(t_max, event_times, breakpoints);
+    ensure(
+        anchors.len() <= MAX_TIME_STEPS + 1,
+        SvJyInflationError::InvalidGridConfig("too many event times"),
+    )?;
+    let is_event = |t: f64| t == t_max || event_times.contains(&t);
 
     let mut times = vec![0.0];
     let mut ran_flags = Vec::new();
     for seg in anchors.windows(2) {
         let (ta, tb) = (seg[0], seg[1]);
         let dt_seg = tb - ta;
-        if dt_seg <= 1e-11 {
-            continue;
-        }
         let n_sub = ((dt_seg * steps_per_year as f64).ceil() as usize).max(1);
         let h = dt_seg / (n_sub as f64);
         let do_ran = rannacher_steps > 0 && is_event(tb);
+        let final_steps = if do_ran { rannacher_steps.max(2) } else { 1 };
+        ensure(
+            ran_flags
+                .len()
+                .saturating_add(n_sub - 1)
+                .saturating_add(final_steps)
+                <= MAX_TIME_STEPS,
+            SvJyInflationError::InvalidGridConfig("time step count exceeded MAX_TIME_STEPS"),
+        )?;
         // Sub-steps forward from ta to tb; the last step before tb is split into 2 half-steps if do_ran.
         for k in 1..n_sub {
             times.push(ta + (k as f64) * h);
@@ -363,20 +312,20 @@ fn build_time_grid(
         }
         if do_ran {
             let t_prev = ta + ((n_sub - 1) as f64) * h;
-            let n_ran = rannacher_steps.max(2);
-            for r in 1..=n_ran {
-                times.push(t_prev + h * (r as f64) / (n_ran as f64));
-                ran_flags.push(true);
+            for r in 1..final_steps {
+                let t = t_prev + h * (r as f64) / (final_steps as f64);
+                if t > *times.last().unwrap() && t < tb {
+                    times.push(t);
+                    ran_flags.push(true);
+                }
             }
+            times.push(tb);
+            ran_flags.push(true);
         } else {
             times.push(tb);
             ran_flags.push(false);
         }
     }
-    ensure(
-        times.len() <= MAX_TIME_STEPS + 1,
-        SvJyInflationError::InvalidGridConfig("time step count exceeded MAX_TIME_STEPS"),
-    )?;
     Ok((times, ran_flags))
 }
 
@@ -483,6 +432,11 @@ pub fn price_bermudan_zciis_swaption_adi<T: Real>(
             cfg.rannacher_steps,
         )?;
 
+        let exercise_steps: Vec<_> = swaption
+            .exercise_times
+            .iter()
+            .map(|&t| locate_time_index(&times, t))
+            .collect();
         let exercise_payoff = |iy: usize| -> T {
             let fwd = swaption.forward_cpi_ratio_tm * T::from_f64(z_nodes[iy]).exp();
             let raw = if swaption.is_payer {
@@ -595,7 +549,7 @@ pub fn price_bermudan_zciis_swaption_adi<T: Real>(
 
         for step in (0..times.len() - 1).rev() {
             let dt = times[step + 1] - times[step];
-            let t_mid = 0.5 * (times[step] + times[step + 1]);
+            let t_mid = (0.5 * (times[step] + times[step + 1])).min(times[step + 1].next_down());
             let is_ran = ran_flags[step];
             let th = if is_ran { 1.0 } else { cfg.theta };
             let th_dt = th * dt;
@@ -748,13 +702,7 @@ pub fn price_bermudan_zciis_swaption_adi<T: Real>(
             }
 
             // Apply earlier Bermudan exercise if times[step] is an exercise date.
-            let t_now = times[step];
-            if step > 0
-                && swaption
-                    .exercise_times
-                    .iter()
-                    .any(|&et| (et - t_now).abs() <= 1e-11)
-            {
+            if exercise_steps.binary_search(&step).is_ok() {
                 for iv in 0..nv {
                     for iy in 0..ny {
                         let k = idx(iy, iv);
@@ -1244,40 +1192,35 @@ impl<T: Real> SvJyBermudanYyiisSwaption<T> {
 /// Precomputed affine convexity coefficients $(\psi_0^{(j)}(T_k), \psi_V^{(j)}(T_k))$ for
 /// $P_n(T_k, T_{j+1})\mathbb{E}_{T_k}^{\mathbb{Q}_n^{T_{j+1}}}[I(T_{j+1})/I(T_j)]
 /// = P_n(T_k, T_j)\frac{P_r(T_k, T_{j+1})}{P_r(T_k, T_j)} e^{\psi_0^{(j)}(T_k) + \psi_V^{(j)}(T_k) V(T_k)}$
-/// across all exercise dates $T_k$.
-pub(crate) fn precompute_yyiis_convexity<T: Real>(
+/// for an exercise at $T_k$.
+pub(super) fn yyiis_convexity_row<T: Real>(
     model: &SvJyModel<T>,
     swaption: &SvJyBermudanYyiisSwaption<T>,
-    riccati_cfg: SvJyRiccatiConfig,
-) -> SvJyResult<Vec<Vec<(T, T)>>> {
-    let m = swaption.period_times.len() - 1;
-    let mut table = Vec::with_capacity(swaption.exercise_period_indices.len());
-    for &k in &swaption.exercise_period_indices {
-        let tk = swaption.period_times[k];
-        let mut row = Vec::with_capacity(m - k);
-        for j in k..m {
-            let tj = swaption.period_times[j];
-            let tj1 = swaption.period_times[j + 1];
-            if j == k {
-                row.push((T::zero(), T::zero()));
-            } else {
-                // Backward from T_j to T_k under Q_n^{T_{j+1}} (t1 = T_j, t2 = T_{j+1}, t_pay = T_{j+1}, w = 1).
-                let res = integrate_sv_jy_riccati_window(
-                    model,
-                    tk,
-                    tj,
-                    tj,
-                    tj1,
-                    tj1,
-                    SvJyComplex::one(),
-                    riccati_cfg,
-                )?;
-                row.push((res.psi_0.re, res.psi_v.re));
-            }
-        }
-        table.push(row);
+    k: usize,
+) -> SvJyResult<Vec<(T, T)>> {
+    let periods = swaption.period_times.len() - 1;
+    let tk = swaption.period_times[k];
+    let mut row = Vec::new();
+    row.try_reserve_exact(periods - k).map_err(|_| {
+        SvJyInflationError::InvalidGridConfig("cannot allocate YYIIS convexity row")
+    })?;
+    row.push((T::zero(), T::zero()));
+    for j in k + 1..periods {
+        let tj = swaption.period_times[j];
+        let tj1 = swaption.period_times[j + 1];
+        let res = integrate_sv_jy_riccati_window(
+            model,
+            tk,
+            tj,
+            tj,
+            tj1,
+            tj1,
+            SvJyComplex::one(),
+            SvJyRiccatiConfig::default(),
+        )?;
+        row.push((res.psi_0.re, res.psi_v.re));
     }
-    Ok(table)
+    Ok(row)
 }
 
 /// Exact affine time-$T_k$ YYIIS swap value at state $(x_n, y_n, x_r, y_r, V)$.
@@ -1338,7 +1281,6 @@ pub fn price_bermudan_yyiis_swaption_adi<T: Real>(
             .iter()
             .map(|&k| swaption.period_times[k])
             .collect();
-        let conv_table = precompute_yyiis_convexity(model, swaption, SvJyRiccatiConfig::default())?;
 
         let (x_hw, xr_hw, v_max) = if let Some((xh, yh, vm)) = cfg.fixed_domain {
             ensure(
@@ -1390,8 +1332,13 @@ pub fn price_bermudan_yyiis_swaption_adi<T: Real>(
             cfg.rannacher_steps,
         )?;
 
+        let exercise_steps: Vec<_> = ex_times
+            .iter()
+            .map(|&t| locate_time_index(&times, t))
+            .collect();
         let eval_ex_grid = |ex_pos: usize, dst: &mut [T], merge_max: bool| -> SvJyResult<()> {
             let k_idx = swaption.exercise_period_indices[ex_pos];
+            let conv_row = yyiis_convexity_row(model, swaption, k_idx)?;
             let tk = swaption.period_times[k_idx];
             let p0_k = swaption.nominal_discounts[k_idx];
             let yn_bar = model.mean_cheyette_y(true, tk);
@@ -1403,15 +1350,7 @@ pub fn price_bermudan_yyiis_swaption_adi<T: Real>(
                     for ix in 0..axes.x.len() {
                         let xn = T::from_f64(axes.x[ix]);
                         let swap_val = yyiis_swap_value_at(
-                            model,
-                            swaption,
-                            k_idx,
-                            &conv_table[ex_pos],
-                            xn,
-                            yn_bar,
-                            xr,
-                            yr_bar,
-                            vv,
+                            model, swaption, k_idx, &conv_row, xn, yn_bar, xr, yr_bar, vv,
                         )?;
                         let deflated = p0_k * smax(swap_val, T::zero(), cfg.smooth_exercise_eps);
                         let id = axes.idx(ix, iy, iv);
@@ -1432,7 +1371,7 @@ pub fn price_bermudan_yyiis_swaption_adi<T: Real>(
 
         for step in (0..times.len() - 1).rev() {
             let dt = times[step + 1] - times[step];
-            let t_mid = 0.5 * (times[step] + times[step + 1]);
+            let t_mid = (0.5 * (times[step] + times[step + 1])).min(times[step + 1].next_down());
             let sn = p.sigma_n.at(t_mid);
             let sr = p.sigma_r.at(t_mid);
             let si = p.sigma_i.at(t_mid);
@@ -1461,10 +1400,7 @@ pub fn price_bermudan_yyiis_swaption_adi<T: Real>(
                 &mut u,
                 &mut scr,
             );
-            let t_now = times[step];
-            if step > 0
-                && let Some(pos) = ex_times.iter().position(|&et| (et - t_now).abs() <= 1e-11)
-            {
+            if let Ok(pos) = exercise_steps.binary_search(&step) {
                 eval_ex_grid(pos, &mut u, true)?;
             }
         }
@@ -1530,10 +1466,21 @@ pub struct SvJyCallableFlooredLinker<T: Real = f64> {
     pub deflation_floor_ratio: T,
     pub accrued_at_valuation: T,
     pub coupons: Vec<SvJyLinkerCoupon<T>>,
+    /// Calls and puts within 1e-11 years of one another share an exercise time.
+    /// They must use the same discount factor and both strikes must be nominal
+    /// or both real with the same forward CPI ratio. Different exercise times
+    /// may use different strike types.
     pub events: Vec<SvJyLinkerExerciseEvent<T>>,
 }
 
 impl<T: Real> SvJyCallableFlooredLinker<T> {
+    pub(super) fn exercise_times(&self) -> Vec<f64> {
+        let mut times: Vec<_> = self.events.iter().map(|e| e.time).collect();
+        times.sort_by(f64::total_cmp);
+        times.dedup_by(|a, b| (*a - *b).abs() <= 1e-11);
+        times
+    }
+
     pub fn validate(&self) -> SvJyResult<()> {
         ensure(
             pos_finite(self.notional)
@@ -1573,30 +1520,47 @@ impl<T: Real> SvJyCallableFlooredLinker<T> {
                 SvJyInflationError::InvalidParameters("invalid linker call/put event"),
             )?;
         }
-        for i in 0..self.events.len() {
-            let ei = &self.events[i];
-            for ej in &self.events[(i + 1)..] {
-                if (ei.time - ej.time).abs() <= 1e-11 {
-                    ensure(
-                        ei.is_call != ej.is_call,
-                        SvJyInflationError::InvalidParameters(
-                            "duplicate linker call/put event at the same exercise time",
-                        ),
-                    )?;
-                    let (call_ev, put_ev) = if ei.is_call { (ei, ej) } else { (ej, ei) };
-                    if call_ev.strike_type == put_ev.strike_type {
-                        let call_dirty =
-                            call_ev.strike_price.val() + call_ev.accrued_interest.val();
-                        let put_dirty = put_ev.strike_price.val() + put_ev.accrued_interest.val();
-                        ensure(
-                            put_ev.strike_price.val() <= call_ev.strike_price.val()
-                                && put_dirty <= call_dirty,
-                            SvJyInflationError::InvalidParameters(
-                                "simultaneous linker put_strike must be <= call_strike",
-                            ),
-                        )?;
-                    }
+        let mut ordered: Vec<_> = self.events.iter().collect();
+        ordered.sort_by(|a, b| a.time.total_cmp(&b.time));
+        for (i, &ei) in ordered.iter().enumerate() {
+            for &ej in &ordered[i + 1..] {
+                if ej.time - ei.time > 1e-11 {
+                    break;
                 }
+                ensure(
+                    ei.is_call != ej.is_call,
+                    SvJyInflationError::InvalidParameters(
+                        "duplicate linker call/put event at the same exercise time",
+                    ),
+                )?;
+                ensure(
+                    ei.strike_type == ej.strike_type,
+                    SvJyInflationError::InvalidParameters(
+                        "simultaneous linker call and put must both be nominal or both be real",
+                    ),
+                )?;
+                ensure(
+                    ei.discount_factor.val() == ej.discount_factor.val(),
+                    SvJyInflationError::InvalidParameters(
+                        "simultaneous linker events need the same discount",
+                    ),
+                )?;
+                ensure(
+                    ei.strike_type == SvJyLinkerStrikeType::Nominal
+                        || ei.forward_cpi_ratio.val() == ej.forward_cpi_ratio.val(),
+                    SvJyInflationError::InvalidParameters(
+                        "simultaneous real linker strikes need the same forward CPI ratio",
+                    ),
+                )?;
+                let (call, put) = if ei.is_call { (ei, ej) } else { (ej, ei) };
+                let call_dirty = call.strike_price.val() + call.accrued_interest.val();
+                let put_dirty = put.strike_price.val() + put.accrued_interest.val();
+                ensure(
+                    put.strike_price.val() <= call.strike_price.val() && put_dirty <= call_dirty,
+                    SvJyInflationError::InvalidParameters(
+                        "simultaneous linker put_strike must be <= call_strike",
+                    ),
+                )?;
             }
         }
         Ok(())
@@ -1704,7 +1668,7 @@ impl<T: Real> ZrConditionalProjection<T> {
     /// Build the grid-regularized $\mathbb{Q}_n^t$ conditional Gaussian projection of $Z_r(t)$
     /// given $(x_n(t), \tilde{y}_I(t), V(t))$ by composite 8-point Gauss-Legendre integration.
     fn build(model: &SvJyModel<T>, axes: &Adi3dAxes, t: f64, t_mat: f64) -> Self {
-        if t <= 1e-12 || t >= t_mat - 1e-12 {
+        if t <= 0. || t >= t_mat {
             return Self::zero();
         }
         const GL8_U: [f64; 8] = [
@@ -1735,13 +1699,7 @@ impl<T: Real> ZrConditionalProjection<T> {
         let c_mat = p.corr.matrix();
         let kv_th = p.kappa_v * p.theta_v;
 
-        let mut knots = vec![0.0];
-        for &bp in model.merged_breakpoints() {
-            if bp > 1e-12 && bp < t - 1e-12 {
-                knots.push(bp);
-            }
-        }
-        knots.push(t);
+        let knots = time_anchors(t, &[], model.merged_breakpoints());
 
         let step_v_bar = |v_cur: &mut T, k_cur: &mut T, s_from: f64, s_to: f64, sn: T| {
             let delta = s_to - s_from;
@@ -1764,13 +1722,9 @@ impl<T: Real> ZrConditionalProjection<T> {
         for seg in knots.windows(2) {
             let (ta, tb) = (seg[0], seg[1]);
             let seg_len = tb - ta;
-            if seg_len <= 1e-14 {
-                continue;
-            }
-            let t_seg_mid = 0.5 * (ta + tb);
-            let sn = p.sigma_n.at(t_seg_mid);
-            let sr = p.sigma_r.at(t_seg_mid);
-            let si = p.sigma_i.at(t_seg_mid);
+            let sn = p.sigma_n.at(ta);
+            let sr = p.sigma_r.at(ta);
+            let si = p.sigma_i.at(ta);
             let n_sub = ((seg_len * 2.0).ceil() as usize).max(1);
             let h = seg_len / (n_sub as f64);
             for sub in 0..n_sub {
@@ -1916,120 +1870,101 @@ impl<T: Real> ZrConditionalProjection<T> {
     }
 }
 
-/// Exact Black-Scholes conditional expectation of the embedded option term for a `Real` strike
-/// $K_{\mathrm{eff}} = F_K \exp(-\frac{1}{2}\sigma^2 + \sigma Z)$ ($Z \sim \mathcal{N}(0, 1)$):
-/// - Call (`is_call = true`):  $\Delta_c = \mathbb{E}[(U - K_{\mathrm{eff}})_+] = U\Phi(-d_-) - F_K\Phi(-d_+)$
-/// - Put  (`is_call = false`): $\Delta_p = \mathbb{E}[(K_{\mathrm{eff}} - U)_+] = F_K\Phi(d_+) - U\Phi(d_-)$
-///
-/// Returns `(delta, d_delta/ds, d^2_delta/ds^2)`.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn lognormal_embedded_option_jets<T: Real>(
-    u: T,
-    du: T,
-    d2u: T,
-    fk: T,
-    dfk: T,
-    d2fk: T,
-    sigma: T,
-    is_call: bool,
-    compute_jets: bool,
-) -> (T, T, T) {
-    if fk.val() <= 0.0 {
-        let active = if is_call {
-            u.val() > fk.val()
-        } else {
-            fk.val() > u.val()
-        };
-        return if !active {
-            (T::zero(), T::zero(), T::zero())
-        } else if is_call {
-            if compute_jets {
-                (u - fk, du - dfk, d2u - d2fk)
-            } else {
-                (u - fk, T::zero(), T::zero())
-            }
-        } else if compute_jets {
-            (fk - u, dfk - du, d2fk - d2u)
-        } else {
-            (fk - u, T::zero(), T::zero())
-        };
-    }
-    if u.val() <= 0.0 {
-        return if is_call {
-            (T::zero(), T::zero(), T::zero())
-        } else if compute_jets {
-            (fk - u, dfk - du, d2fk - d2u)
-        } else {
-            (fk - u, T::zero(), T::zero())
-        };
-    }
-    let ln_ratio = (fk / u).ln();
-    let d_plus = (ln_ratio + sigma * sigma * 0.5) / sigma;
-    let d_minus = d_plus - sigma;
-    if is_call {
-        let wu = (-d_minus).norm_cdf();
-        let wk = (-d_plus).norm_cdf();
-        let val = u * wu - fk * wk;
-        if !compute_jets {
-            return (val, T::zero(), T::zero());
-        }
-        let d1 = wu * du - wk * dfk;
-        let rel = du / u - dfk / fk;
-        let cur = u * d_minus.norm_pdf() / sigma;
-        let d2 = wu * d2u - wk * d2fk + cur * rel * rel;
-        (val, d1, d2)
-    } else {
-        let wk = d_plus.norm_cdf();
-        let wu = d_minus.norm_cdf();
-        let val = fk * wk - u * wu;
-        if !compute_jets {
-            return (val, T::zero(), T::zero());
-        }
-        let d1 = wk * dfk - wu * du;
-        let rel = du / u - dfk / fk;
-        let cur = u * d_minus.norm_pdf() / sigma;
-        let d2 = wk * d2fk - wu * d2u + cur * rel * rel;
-        (val, d1, d2)
-    }
-}
-
-/// Apply a deterministic point call/put obstacle (`min`/`max` or `smin`/`smax`) with optional OAS jets.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn apply_point_obstacle_jets<T: Real>(
-    u: T,
-    du: T,
-    d2u: T,
-    k_val: T,
-    dk: T,
-    d2k: T,
-    is_call: bool,
+/// Price both options on the same ex-coupon continuation, including its OAS jets.
+fn apply_linker_obstacles<T: Real>(
+    (u, du, d2u): (T, T, T),
+    call: Option<T>,
+    put: Option<T>,
+    time: f64,
+    sigma: Option<T>,
     eps: f64,
     compute_jets: bool,
 ) -> (T, T, T) {
-    if compute_jets {
-        let (nv, wa, cur) = if is_call {
-            smin_with_weights(u, k_val, eps)
+    let strike = |k: T| {
+        if compute_jets {
+            (k, -k * time, k * (time * time))
         } else {
-            smax_with_weights(u, k_val, eps)
-        };
-        let wb = T::one() - wa;
-        let diff_d = du - dk;
-        let ndu = wa * du + wb * dk;
-        let nd2u = if is_call {
-            wa * d2u + wb * d2k - cur * diff_d * diff_d
+            (k, T::zero(), T::zero())
+        }
+    };
+    let project = |k: T, is_call: bool| {
+        let sign = if is_call { -1. } else { 1. };
+        let active = (k.val() - u.val()) * sign > 0.;
+        let base = if active { strike(k) } else { (u, du, d2u) };
+        if let Some(sigma) = sigma {
+            if k.val() <= 0. || u.val() <= 0. {
+                return base;
+            }
+            // Conditional min/max against a lognormal strike. Weight the
+            // payments directly so a deep call retains its full strike.
+            let z = ql_math::scaled_math::log_ratio(k, u) / sigma;
+            let dm = z - sigma * 0.5;
+            let dp = z + sigma * 0.5;
+            let wu = (dm * -sign).norm_cdf();
+            let wk = (dp * sign).norm_cdf();
+            let v = u * wu + k * wk;
+            if !compute_jets {
+                return (v, T::zero(), T::zero());
+            }
+            let (_, dk, d2k) = strike(k);
+            let rel = du / u + time;
+            let cur = u * dm.norm_pdf() / sigma;
+            return (
+                v,
+                wu * du + wk * dk,
+                wu * d2u + wk * d2k + cur * rel * rel * sign,
+            );
+        }
+        if eps == 0. {
+            return base;
+        }
+        let gap = if active {
+            (u - k) * sign
         } else {
-            wa * d2u + wb * d2k + cur * diff_d * diff_d
+            (k - u) * sign
         };
-        (nv, ndu, nd2u)
-    } else {
-        let nv = if is_call {
-            smin(u, k_val, eps)
+        let (tail, w) = ql_ad::smooth_positive_part(gap, eps);
+        let v = base.0 + tail * sign;
+        if !compute_jets {
+            return (v, T::zero(), T::zero());
+        }
+        let (_, dk, d2k) = strike(k);
+        let (wu, wk) = if active {
+            (w, T::one() - w)
         } else {
-            smax(u, k_val, eps)
+            (T::one() - w, w)
         };
-        (nv, T::zero(), T::zero())
+        // 2 w(1-w) / hypot(gap, eps) avoids cubing the smoothing radius.
+        let curvature = wu * wk * 2. / (tail * 2. - gap);
+        let delta = du - dk;
+        (
+            v,
+            wu * du + wk * dk,
+            wu * d2u + wk * d2k + curvature * delta * delta * sign,
+        )
+    };
+    match (call, put) {
+        (Some(c), Some(p)) if sigma.is_some() || eps > 0. => {
+            // A common payment needs no smoothing. Independently quoted
+            // strikes can coincide in value but still have distinct risk.
+            if c.same_value_and_risk(&p) {
+                return strike(c);
+            }
+            // p + min(u,c) - min(u,p) = c + max(u,p) - max(u,c).
+            // Use the nearer strike as the base to avoid cancellation.
+            let low = u.val() <= 0.5 * p.val() + 0.5 * c.val();
+            let (base, a, b) = if low { (p, c, p) } else { (c, p, c) };
+            let (v, d, d2) = strike(base);
+            let va = project(a, low);
+            let vb = project(b, low);
+            (v + (va.0 - vb.0), d + (va.1 - vb.1), d2 + (va.2 - vb.2))
+        }
+        // Coincident hard strikes fix the payment time even at the boundary.
+        (Some(c), Some(p)) if c.val() == p.val() && u.val() == c.val() => strike(c),
+        (Some(c), Some(_)) if u.val() > c.val() => strike(c),
+        (_, Some(p)) => project(p, false),
+        (Some(c), None) => project(c, true),
+        (None, None) => (u, du, d2u),
     }
 }
 
@@ -2094,7 +2029,8 @@ fn solve_linker_3d_adi_jets<T: Real>(
         build_variance_sinh_grid(cfg.n_v, v_max, cfg.stretch_v),
     );
     let mut special_times: Vec<f64> = linker.coupons.iter().map(|c| c.payment_time).collect();
-    special_times.extend(linker.events.iter().map(|e| e.time));
+    let ex_times = linker.exercise_times();
+    special_times.extend_from_slice(&ex_times);
     let (times, ran_flags) = build_time_grid(
         t_mat,
         &special_times,
@@ -2102,6 +2038,17 @@ fn solve_linker_3d_adi_jets<T: Real>(
         cfg.steps_per_year,
         cfg.rannacher_steps,
     )?;
+
+    let mut coupons = vec![Vec::new(); times.len()];
+    let mut events = vec![Vec::new(); times.len()];
+    for c in &linker.coupons {
+        coupons[locate_time_index(&times, c.payment_time)].push(c);
+    }
+    for ev in &linker.events {
+        let pos = ex_times.partition_point(|&t| ev.time - t > 1e-11);
+        events[locate_time_index(&times, ex_times[pos])].push(ev);
+    }
+    let first_exercise = events.iter().position(|v| !v.is_empty());
 
     let n_tot = axes.n_tot();
     let mut u = vec![T::zero(); n_tot];
@@ -2129,14 +2076,12 @@ fn solve_linker_3d_adi_jets<T: Real>(
             linker.notional * ratio
         };
         let mut cash = df_m * princ;
-        for c in &linker.coupons {
-            if (c.payment_time - t_mat).abs() <= 1e-11 {
-                cash += (c.discount_factor * exp_s_m)
-                    * linker.notional
-                    * c.real_coupon_rate
-                    * c.accrual_fraction
-                    * (c.forward_cpi_ratio * ey);
-            }
+        for c in &coupons[times.len() - 1] {
+            cash += (c.discount_factor * exp_s_m)
+                * linker.notional
+                * c.real_coupon_rate
+                * c.accrual_fraction
+                * (c.forward_cpi_ratio * ey);
         }
         let d_cash = -cash * t_mat;
         let d2_cash = cash * (t_mat * t_mat);
@@ -2155,7 +2100,7 @@ fn solve_linker_3d_adi_jets<T: Real>(
     let mut scr = Adi3dScratch::new(&axes);
     for step in (0..times.len() - 1).rev() {
         let dt = times[step + 1] - times[step];
-        let t_mid = 0.5 * (times[step] + times[step + 1]);
+        let t_mid = (0.5 * (times[step] + times[step + 1])).min(times[step + 1].next_down());
         let sn = p.sigma_n.at(t_mid);
         let sr = p.sigma_r.at(t_mid);
         let si = p.sigma_i.at(t_mid);
@@ -2219,19 +2164,16 @@ fn solve_linker_3d_adi_jets<T: Real>(
         }
 
         let t_now = times[step];
-        if step == 0 {
+        let events_now = &events[step];
+        let coupons_now = &coupons[step];
+        if events_now.is_empty() && coupons_now.is_empty() {
             continue;
         }
-
-        // Compute Q_n^{t_now} conditional Gaussian projection of Z_r(t_now) once per date when needed.
-        let has_real_event = linker.events.iter().any(|ev| {
-            (ev.time - t_now).abs() <= 1e-11 && ev.strike_type == SvJyLinkerStrikeType::Real
-        });
-        let has_coupon_now = linker
-            .coupons
+        let has_real_event = events_now
             .iter()
-            .any(|c| (c.payment_time - t_now).abs() <= 1e-11);
-        let has_prior_exercise = linker.events.iter().any(|ev| ev.time < t_now - 1e-11);
+            .any(|ev| ev.strike_type == SvJyLinkerStrikeType::Real);
+        let has_coupon_now = !coupons_now.is_empty();
+        let has_prior_exercise = first_exercise.is_some_and(|first| first < step);
         let zr_proj = if has_real_vol && (has_real_event || (has_coupon_now && has_prior_exercise))
         {
             Some(ZrConditionalProjection::build(model, &axes, t_now, t_mat))
@@ -2242,196 +2184,61 @@ fn solve_linker_3d_adi_jets<T: Real>(
         // Apply Bermudan call/put exercise at t_now (ex-coupon, before adding coupon at t_now).
         // Nominal events are exact in (x_n, y_tilde_I, V); Real events integrate out Z_r | (x_n, y_tilde_I, V).
         let exp_s_now = (-oas * t_now).exp();
-        for ev in &linker.events {
-            if (ev.time - t_now).abs() > 1e-11 || ev.strike_type != SvJyLinkerStrikeType::Nominal {
-                continue;
-            }
-            let k_val = (ev.discount_factor * exp_s_now) * (ev.strike_price + ev.accrued_interest);
-            let dk = -k_val * t_now;
-            let d2k = k_val * (t_now * t_now);
-            for iv in 0..axes.v.len() {
-                for iy in 0..axes.y.len() {
-                    for ix in 0..axes.x.len() {
+        if !events_now.is_empty() {
+            let price = |is_call| {
+                events_now
+                    .iter()
+                    .find(|ev| ev.is_call == is_call)
+                    .map(|ev| {
+                        let k = (ev.discount_factor * exp_s_now)
+                            * (ev.strike_price + ev.accrued_interest);
+                        if has_real_event {
+                            k * ev.forward_cpi_ratio
+                        } else {
+                            k
+                        }
+                    })
+            };
+            let call = price(true);
+            let put = price(false);
+            let projection = zr_proj.as_ref().filter(|_| has_real_event);
+            let sigma = projection
+                .map(|pr| pr.sigma_cond)
+                .filter(|s| s.val() > 1e-12);
+            for (iy, &y) in axes.y.iter().enumerate() {
+                let plain = if has_real_event && projection.is_none() {
+                    let growth = T::from_f64(y).exp();
+                    (call.map(|k| k * growth), put.map(|k| k * growth))
+                } else {
+                    (call, put)
+                };
+                for (iv, &v) in axes.v.iter().enumerate() {
+                    for (ix, &x) in axes.x.iter().enumerate() {
                         let id = axes.idx(ix, iy, iv);
-                        let (nv, ndu, nd2u) = apply_point_obstacle_jets(
-                            u[id],
-                            if compute_jets { du[id] } else { T::zero() },
-                            if compute_jets { d2u[id] } else { T::zero() },
-                            k_val,
-                            dk,
-                            d2k,
-                            ev.is_call,
+                        let (call, put) = if let Some(pr) = projection {
+                            let growth = (pr.log_fwd_shift(x, y, v) + y).exp();
+                            (call.map(|k| k * growth), put.map(|k| k * growth))
+                        } else {
+                            plain
+                        };
+                        let current = if compute_jets {
+                            (u[id], du[id], d2u[id])
+                        } else {
+                            (u[id], T::zero(), T::zero())
+                        };
+                        let (nv, nd, nd2) = apply_linker_obstacles(
+                            current,
+                            call,
+                            put,
+                            t_now,
+                            sigma,
                             eps,
                             compute_jets,
                         );
                         u[id] = nv;
                         if compute_jets {
-                            du[id] = ndu;
-                            d2u[id] = nd2u;
-                        }
-                    }
-                }
-            }
-        }
-
-        if has_real_event {
-            let mut real_call: Option<&SvJyLinkerExerciseEvent<T>> = None;
-            let mut real_put: Option<&SvJyLinkerExerciseEvent<T>> = None;
-            for ev in &linker.events {
-                if (ev.time - t_now).abs() <= 1e-11 && ev.strike_type == SvJyLinkerStrikeType::Real
-                {
-                    if ev.is_call {
-                        real_call = Some(ev);
-                    } else {
-                        real_put = Some(ev);
-                    }
-                }
-            }
-            match zr_proj.as_ref() {
-                None => {
-                    for ev in [real_call, real_put].into_iter().flatten() {
-                        let base_k = (ev.discount_factor * exp_s_now)
-                            * (ev.strike_price + ev.accrued_interest)
-                            * ev.forward_cpi_ratio;
-                        for iy in 0..axes.y.len() {
-                            let k_val = base_k * T::from_f64(axes.y[iy]).exp();
-                            let dk = -k_val * t_now;
-                            let d2k = k_val * (t_now * t_now);
-                            for iv in 0..axes.v.len() {
-                                for ix in 0..axes.x.len() {
-                                    let id = axes.idx(ix, iy, iv);
-                                    let (nv, ndu, nd2u) = apply_point_obstacle_jets(
-                                        u[id],
-                                        if compute_jets { du[id] } else { T::zero() },
-                                        if compute_jets { d2u[id] } else { T::zero() },
-                                        k_val,
-                                        dk,
-                                        d2k,
-                                        ev.is_call,
-                                        eps,
-                                        compute_jets,
-                                    );
-                                    u[id] = nv;
-                                    if compute_jets {
-                                        du[id] = ndu;
-                                        d2u[id] = nd2u;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(pr) => {
-                    let call_base = real_call.map(|ev| {
-                        (ev.discount_factor * exp_s_now)
-                            * (ev.strike_price + ev.accrued_interest)
-                            * ev.forward_cpi_ratio
-                    });
-                    let put_base = real_put.map(|ev| {
-                        (ev.discount_factor * exp_s_now)
-                            * (ev.strike_price + ev.accrued_interest)
-                            * ev.forward_cpi_ratio
-                    });
-                    let use_black = pr.sigma_cond.val() > 1e-12;
-                    for iv in 0..axes.v.len() {
-                        let vv = axes.v[iv];
-                        for iy in 0..axes.y.len() {
-                            let yv = axes.y[iy];
-                            for ix in 0..axes.x.len() {
-                                let xv = axes.x[ix];
-                                let id = axes.idx(ix, iy, iv);
-                                let exp_y_eff = (pr.log_fwd_shift(xv, yv, vv) + yv).exp();
-                                let cur_u = u[id];
-                                let cur_du = if compute_jets { du[id] } else { T::zero() };
-                                let cur_d2u = if compute_jets { d2u[id] } else { T::zero() };
-                                if use_black {
-                                    let mut nv = cur_u;
-                                    let mut ndu = cur_du;
-                                    let mut nd2u = cur_d2u;
-                                    if let Some(cb) = call_base {
-                                        let fk = cb * exp_y_eff;
-                                        let dfk = -fk * t_now;
-                                        let d2fk = fk * (t_now * t_now);
-                                        let (dc, ddc, d2dc) = lognormal_embedded_option_jets(
-                                            cur_u,
-                                            cur_du,
-                                            cur_d2u,
-                                            fk,
-                                            dfk,
-                                            d2fk,
-                                            pr.sigma_cond,
-                                            true,
-                                            compute_jets,
-                                        );
-                                        nv -= dc;
-                                        if compute_jets {
-                                            ndu -= ddc;
-                                            nd2u -= d2dc;
-                                        }
-                                    }
-                                    if let Some(pb) = put_base {
-                                        let fk = pb * exp_y_eff;
-                                        let dfk = -fk * t_now;
-                                        let d2fk = fk * (t_now * t_now);
-                                        let (dp, ddp, d2dp) = lognormal_embedded_option_jets(
-                                            cur_u,
-                                            cur_du,
-                                            cur_d2u,
-                                            fk,
-                                            dfk,
-                                            d2fk,
-                                            pr.sigma_cond,
-                                            false,
-                                            compute_jets,
-                                        );
-                                        nv += dp;
-                                        if compute_jets {
-                                            ndu += ddp;
-                                            nd2u += d2dp;
-                                        }
-                                    }
-                                    u[id] = nv;
-                                    if compute_jets {
-                                        du[id] = ndu;
-                                        d2u[id] = nd2u;
-                                    }
-                                } else {
-                                    let (mut nv, mut ndu, mut nd2u) = (cur_u, cur_du, cur_d2u);
-                                    if let Some(cb) = call_base {
-                                        let fk = cb * exp_y_eff;
-                                        (nv, ndu, nd2u) = apply_point_obstacle_jets(
-                                            nv,
-                                            ndu,
-                                            nd2u,
-                                            fk,
-                                            -fk * t_now,
-                                            fk * (t_now * t_now),
-                                            true,
-                                            eps,
-                                            compute_jets,
-                                        );
-                                    }
-                                    if let Some(pb) = put_base {
-                                        let fk = pb * exp_y_eff;
-                                        (nv, ndu, nd2u) = apply_point_obstacle_jets(
-                                            nv,
-                                            ndu,
-                                            nd2u,
-                                            fk,
-                                            -fk * t_now,
-                                            fk * (t_now * t_now),
-                                            false,
-                                            eps,
-                                            compute_jets,
-                                        );
-                                    }
-                                    u[id] = nv;
-                                    if compute_jets {
-                                        du[id] = ndu;
-                                        d2u[id] = nd2u;
-                                    }
-                                }
-                            }
+                            du[id] = nd;
+                            d2u[id] = nd2;
                         }
                     }
                 }
@@ -2439,48 +2246,43 @@ fn solve_linker_3d_adi_jets<T: Real>(
         }
 
         // Add any intermediate real coupon paid at t_now (projecting E^{Q_n^{t_now}}[e^{Z_r} | x_n, y_tilde_I, V] when sigma_r > 0).
-        if has_coupon_now {
-            for c in &linker.coupons {
-                if (c.payment_time - t_now).abs() > 1e-11 {
-                    continue;
-                }
-                let cf_base = (c.discount_factor * exp_s_now)
-                    * linker.notional
-                    * c.real_coupon_rate
-                    * c.accrual_fraction
-                    * c.forward_cpi_ratio;
-                match zr_proj.as_ref() {
-                    None => {
-                        for iy in 0..axes.y.len() {
-                            let cf = cf_base * T::from_f64(axes.y[iy]).exp();
-                            let dcf = -cf * t_now;
-                            let d2cf = cf * (t_now * t_now);
-                            for iv in 0..axes.v.len() {
-                                for ix in 0..axes.x.len() {
-                                    let id = axes.idx(ix, iy, iv);
-                                    u[id] += cf;
-                                    if compute_jets {
-                                        du[id] += dcf;
-                                        d2u[id] += d2cf;
-                                    }
+        for c in coupons_now {
+            let cf_base = (c.discount_factor * exp_s_now)
+                * linker.notional
+                * c.real_coupon_rate
+                * c.accrual_fraction
+                * c.forward_cpi_ratio;
+            match zr_proj.as_ref() {
+                None => {
+                    for iy in 0..axes.y.len() {
+                        let cf = cf_base * T::from_f64(axes.y[iy]).exp();
+                        let dcf = -cf * t_now;
+                        let d2cf = cf * (t_now * t_now);
+                        for iv in 0..axes.v.len() {
+                            for ix in 0..axes.x.len() {
+                                let id = axes.idx(ix, iy, iv);
+                                u[id] += cf;
+                                if compute_jets {
+                                    du[id] += dcf;
+                                    d2u[id] += d2cf;
                                 }
                             }
                         }
                     }
-                    Some(pr) => {
-                        for iv in 0..axes.v.len() {
-                            let vv = axes.v[iv];
-                            for iy in 0..axes.y.len() {
-                                let yv = axes.y[iy];
-                                for ix in 0..axes.x.len() {
-                                    let xv = axes.x[ix];
-                                    let cf = cf_base * (pr.log_fwd_shift(xv, yv, vv) + yv).exp();
-                                    let id = axes.idx(ix, iy, iv);
-                                    u[id] += cf;
-                                    if compute_jets {
-                                        du[id] += -cf * t_now;
-                                        d2u[id] += cf * (t_now * t_now);
-                                    }
+                }
+                Some(pr) => {
+                    for iv in 0..axes.v.len() {
+                        let vv = axes.v[iv];
+                        for iy in 0..axes.y.len() {
+                            let yv = axes.y[iy];
+                            for ix in 0..axes.x.len() {
+                                let xv = axes.x[ix];
+                                let cf = cf_base * (pr.log_fwd_shift(xv, yv, vv) + yv).exp();
+                                let id = axes.idx(ix, iy, iv);
+                                u[id] += cf;
+                                if compute_jets {
+                                    du[id] += -cf * t_now;
+                                    d2u[id] += cf * (t_now * t_now);
                                 }
                             }
                         }
@@ -2539,11 +2341,17 @@ pub fn price_callable_floored_linker_adi<T: Real>(
         } else {
             T::zero()
         };
+        let clean_npv = dirty_npv - linker.accrued_at_valuation;
+        let embedded_option_value = dirty_npv - bullet_dirty_npv;
+        ensure(
+            all_finite(&[clean_npv, embedded_option_value, deflation_floor_npv]),
+            SvJyInflationError::NumericalFailure("non-finite linker valuation breakdown"),
+        )?;
         Ok(SvJyLinkerValuation {
             dirty_npv,
-            clean_npv: dirty_npv - linker.accrued_at_valuation,
+            clean_npv,
             bullet_dirty_npv,
-            embedded_option_value: dirty_npv - bullet_dirty_npv,
+            embedded_option_value,
             deflation_floor_npv,
         })
     })
@@ -2568,30 +2376,31 @@ pub fn solve_callable_floored_linker_oas<T: Real>(
         let l0 = linker.map_scalars(Real::val);
         let tgt0 = target_dirty_price.val();
 
-        let eval_f64 = |s: f64| -> f64 {
-            solve_linker_3d_adi_jets(&m0, &l0, s, cfg, false)
-                .map(|(v, _, _)| v - tgt0)
-                .unwrap_or(f64::NAN)
+        let eval_f64 =
+            |s: f64| solve_linker_3d_adi_jets(&m0, &l0, s, cfg, false).map(|(v, _, _)| v - tgt0);
+        let bracketed = |a: f64, b: f64| {
+            a.is_finite()
+                && b.is_finite()
+                && (a == 0. || b == 0. || a.is_sign_positive() != b.is_sign_positive())
         };
         let (mut lo, mut hi) = (-0.15_f64, 0.15_f64);
-        let mut flo = eval_f64(lo);
-        let mut fhi = eval_f64(hi);
-        for _ in 0..8 {
-            if flo.is_finite() && fhi.is_finite() && flo * fhi <= 0.0 {
-                break;
+        let mut flo = eval_f64(lo)?;
+        let mut fhi = eval_f64(hi)?;
+        while !bracketed(flo, fhi) && (lo > -1. || hi < 2.) {
+            if lo > -1. {
+                lo = (lo * 2.).max(-1.);
+                flo = eval_f64(lo)?;
             }
-            lo = (lo * 2.0).max(-1.0);
-            hi = (hi * 2.0).min(2.0);
-            flo = eval_f64(lo);
-            fhi = eval_f64(hi);
+            if hi < 2. {
+                hi = (hi * 2.).min(2.);
+                fhi = eval_f64(hi)?;
+            }
         }
-        ensure(
-            flo.is_finite() && fhi.is_finite() && flo * fhi <= 0.0,
-            SvJyInflationError::OasSolveFailed,
-        )?;
-        let mut s_star = brent_solve(eval_f64, lo, hi, 1e-13, 120)
-            .map_err(|_| SvJyInflationError::OasSolveFailed)?;
-        // One Newton polish on primal using exact PDE dV/ds.
+        ensure(bracketed(flo, fhi), SvJyInflationError::OasSolveFailed)?;
+        let mut s_star = try_brent_solve(eval_f64, lo, hi, 1e-13, 120, |_| {
+            SvJyInflationError::OasSolveFailed
+        })?;
+        // Polish the scalar root using the exact PDE dV/ds.
         for _ in 0..3 {
             let (v, dv, _) = solve_linker_3d_adi_jets(&m0, &l0, s_star, cfg, true)?;
             let r = v - tgt0;
@@ -2609,19 +2418,27 @@ pub fn solve_callable_floored_linker_oas<T: Real>(
         // Single live <T: Real> pass at s_star gives residual, live slope f_x: T, and exact primal f_xx.
         let (v_star, dv_star, d2v_star) =
             solve_linker_3d_adi_jets(model, linker, T::from_f64(s_star), cfg, true)?;
-        let oas = try_ift_lift_1d(
+        let mut oas = try_ift_lift_1d(
             s_star,
             |_| v_star - target_dirty_price,
             dv_star,
             d2v_star.val(),
         )?;
+        // The PDE jets supply the first two orders in one solve. Replay only
+        // the price for each additional order, preserving the polished spread.
+        for _ in 2..T::derivative_order() {
+            let r =
+                solve_linker_3d_adi_jets(model, linker, oas, cfg, false)?.0 - target_dirty_price;
+            oas -= (r - r.val()) / dv_star.val();
+        }
 
         // Evaluate final live (dirty, dV/ds, d^2V/ds^2) at lifted oas: T.
         let (dirty_npv, dv_ds, d2v_ds2) = solve_linker_3d_adi_jets(model, linker, oas, cfg, true)?;
+        let clean_npv = dirty_npv - linker.accrued_at_valuation;
         let oad = -dv_ds / dirty_npv;
         let oac = d2v_ds2 / dirty_npv;
         ensure(
-            all_finite(&[oas, oad, oac, dirty_npv, dv_ds, d2v_ds2]),
+            all_finite(&[oas, oad, oac, dirty_npv, clean_npv, dv_ds, d2v_ds2]),
             SvJyInflationError::NumericalFailure("non-finite 1D-IFT OAS/OAD/OAC"),
         )?;
         Ok(SvJyLinkerOasReport {
@@ -2629,7 +2446,7 @@ pub fn solve_callable_floored_linker_oas<T: Real>(
             oad,
             oac,
             dirty_npv,
-            clean_npv: dirty_npv - linker.accrued_at_valuation,
+            clean_npv,
             dv_ds,
             d2v_ds2,
         })

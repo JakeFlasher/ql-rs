@@ -85,8 +85,7 @@ impl<T: Real> TenorCurve<T> {
                 // The norm at the origin and intrinsic value across its strike
                 // have no unique joint risk; a primal zero is not a constant jet.
                 if loadings.iter().any(Real::has_nonzero_derivative_lanes)
-                    || (swap_rate.val() == strike.val()
-                        && (swap_rate - strike).has_nonzero_derivative_lanes())
+                    || (swap_rate.val() == strike.val() && !swap_rate.same_value_and_risk(&strike))
                 {
                     return Err(UndefinedRisk);
                 }

@@ -1847,6 +1847,42 @@ fn unbounded_policy_degree_tiny_eps_and_zero_weight_geometric_underflow() {
 }
 
 #[test]
+fn tiny_nonzero_strike_keeps_the_contract_scale_in_simd_regression() {
+    let mut market = sample_3d_term_market();
+    let mut spec = SimdBasketBermudanSpec {
+        payoff: SimdBasketPayoff::WorstOfPut { strike: 98. },
+        n_training_paths: 256,
+        n_eval_paths: 513,
+        basis_kind: SimdLsmcBasisKind::Laguerre,
+        basis_degree: 2,
+        include_payoff_basis: true,
+        ridge_lambda: 1e-4,
+        use_itm_weighting: true,
+        exercise_smoothing_eps: 0.,
+        ad_mode: LsmcAdMode::FrozenPolicyDanskin,
+        generator: SimdPathGenerator::PhiloxAntithetic { seed: 404 },
+        basis_scale: None,
+    };
+    let expected = try_price_simd_aad_basket_bermudan(&market, &spec).unwrap();
+    let unit = 2_f64.powi(-70);
+    market.spots.iter_mut().for_each(|s| *s *= unit);
+    spec.payoff = SimdBasketPayoff::WorstOfPut { strike: 98. * unit };
+    for result in [
+        try_price_simd_aad_basket_bermudan(&market, &spec).unwrap(),
+        try_price_scalar_aad_basket_bermudan(&market, &spec).unwrap(),
+    ] {
+        assert!((result.price / unit - expected.price).abs() < 1e-11);
+        assert_eq!(
+            result.policy.state_scale * unit,
+            expected.policy.state_scale
+        );
+        for (&d, &reference) in result.greeks.deltas.iter().zip(&expected.greeks.deltas) {
+            assert!((d - reference).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
 fn odd_n_antithetic_se_and_tiny_scale_spd_cholesky_regression() {
     use ql_mc::{
         BasketPayoffKind, CorrelationRootKind, LsmPolynomialKind, McAmericanBasketSpec,
@@ -2084,5 +2120,267 @@ fn odd_n_antithetic_se_and_tiny_scale_spd_cholesky_regression() {
         assert_eq!(simd_tiny.price, 0.0);
         assert_eq!(scalar_tiny.price, 0.0);
         assert!(simd_tiny.std_error.is_finite());
+    }
+}
+
+#[test]
+fn weighted_legs_retain_cancelled_cash_and_its_risks() {
+    let m = SimdMultiAssetMarket::flat(
+        vec![1.; 3],
+        vec![1e-40; 3],
+        vec![0.; 3],
+        0.,
+        vec![vec![1., 0., 0.], vec![0., 1., 0.], vec![0., 0., 1.]],
+        vec![1.],
+    );
+    let weights = vec![1e20, 1., -1e20];
+    let b = SimdBasketBermudanSpec {
+        payoff: SimdBasketPayoff::WeightedCall {
+            weights: weights.clone(),
+            strike: 0.5,
+        },
+        n_training_paths: 9,
+        n_eval_paths: 11,
+        basis_kind: SimdLsmcBasisKind::Chebyshev,
+        basis_degree: 1,
+        include_payoff_basis: false,
+        ridge_lambda: 1e-4,
+        use_itm_weighting: false,
+        exercise_smoothing_eps: 0.,
+        ad_mode: LsmcAdMode::FrozenPolicyDanskin,
+        generator: SimdPathGenerator::PhiloxAntithetic { seed: 777 },
+        basis_scale: None,
+    };
+    for price in [
+        try_price_simd_aad_basket_bermudan,
+        try_price_scalar_aad_basket_bermudan,
+    ] {
+        for (payoff, sign, rho) in [
+            (b.payoff.clone(), 1., 0.5),
+            (
+                SimdBasketPayoff::SpreadPut {
+                    weights: weights.clone(),
+                    strike: 1.5,
+                },
+                -1.,
+                -1.5,
+            ),
+        ] {
+            let result = price(
+                &m,
+                &SimdBasketBermudanSpec {
+                    payoff,
+                    ..b.clone()
+                },
+            )
+            .unwrap();
+            assert_eq!(result.price, 0.5);
+            assert_eq!(result.std_error, 0.);
+            for (&d, &w) in result.greeks.deltas.iter().zip(&weights) {
+                assert!((d / w - sign).abs() < 1e-14);
+            }
+            assert!(
+                (result.greeks.total_rho - rho).abs() < 1e-14,
+                "{:?}",
+                result.greeks
+            );
+        }
+        let market = SimdMultiAssetMarket::flat(
+            vec![1e300],
+            vec![1e-40],
+            vec![750.],
+            0.,
+            vec![vec![1.]],
+            vec![1.],
+        );
+        let spec = SimdBasketBermudanSpec {
+            payoff: SimdBasketPayoff::WeightedCall {
+                weights: vec![1.],
+                strike: 0.,
+            },
+            ..b.clone()
+        };
+        let forward = price(&market, &spec).unwrap();
+        let half = (-375_f64).exp();
+        let expected = 1e300 * half * half;
+        assert!((forward.price / expected - 1.).abs() < 1e-14);
+        assert!((forward.greeks.dividend_sensitivities[0] / expected + 1.).abs() < 1e-14);
+        assert!((forward.greeks.total_rho / expected).abs() < 1e-14);
+    }
+
+    let spec = SimdAutocallableSpec {
+        notional: 1.,
+        initial_fixings: vec![1.; 3],
+        underlying: AutocallUnderlyingKind::Weighted(weights.clone()),
+        payoff: AutocallPayoffKind::StepDownAutocall {
+            autocall_barriers: vec![1.],
+            call_coupons: vec![0.2],
+            maturity_coupon: 0.,
+        },
+        knock_in: None,
+        barrier_smoothing_eps: 0.5,
+        n_paths: b.n_eval_paths,
+        generator: b.generator,
+    };
+    for price in [
+        try_price_simd_aad_autocallable,
+        try_price_scalar_aad_autocallable,
+    ] {
+        let v = price(&m, &spec).unwrap();
+        assert!((v.price - 1.1).abs() < 1e-14);
+        assert_eq!(v.autocall_probability, 0.5);
+        for (&d, &w) in v.greeks.deltas.iter().zip(&weights) {
+            assert!((d / w - 0.375).abs() < 1e-14);
+        }
+        assert!((v.greeks.total_rho + 0.725).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn tiny_hermite_tails_preserve_redemption_and_its_spot_sensitivity() {
+    for price in [
+        try_price_simd_aad_autocallable,
+        try_price_scalar_aad_autocallable,
+    ] {
+        for k in [16, 20, 26, 34] {
+            let h = 2_f64.powi(-k);
+            let tail = h.powi(3) * (10. - 15. * h + 6. * h * h);
+            let slope = 30. * h * h * (1. - h).powi(2);
+            for sign in [-1., 1.] {
+                // Near each endpoint of [0.5, 1.5], isolate the smaller leg.
+                let s = 1. + sign * (0.5 - h);
+                let market = SimdMultiAssetMarket::flat(
+                    vec![s],
+                    vec![1e-40],
+                    vec![0.],
+                    0.,
+                    vec![vec![1.]],
+                    vec![1.],
+                );
+                let spec = SimdAutocallableSpec {
+                    notional: 1.,
+                    initial_fixings: vec![1.],
+                    underlying: AutocallUnderlyingKind::WorstOf,
+                    payoff: AutocallPayoffKind::StepDownAutocall {
+                        autocall_barriers: vec![1.],
+                        call_coupons: vec![if sign > 0. { -1. } else { 0. }],
+                        maturity_coupon: if sign > 0. { 0. } else { -1. },
+                    },
+                    knock_in: None,
+                    barrier_smoothing_eps: 0.5,
+                    n_paths: 11,
+                    generator: SimdPathGenerator::PhiloxAntithetic { seed: 777 },
+                };
+                let v = price(&market, &spec).unwrap();
+                assert!((v.price / tail - 1.).abs() < 1e-13, "{k} {sign} {v:?}");
+                assert!((v.greeks.deltas[0] / slope + sign).abs() < 1e-13);
+                assert!((0. ..=1.).contains(&v.autocall_probability));
+                if sign < 0. {
+                    assert!((v.autocall_probability / tail - 1.).abs() < 1e-13);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn same_observation_autocall_triggers_partition_one_performance() {
+    let market = SimdMultiAssetMarket::flat(
+        vec![100.5],
+        vec![0.01],
+        vec![0.],
+        0.,
+        vec![vec![1.]],
+        vec![0.25, 0.5],
+    );
+    let inf = f64::INFINITY;
+    for price in [
+        try_price_simd_aad_autocallable,
+        try_price_scalar_aad_autocallable,
+    ] {
+        let eval = |payoff, knock_in| {
+            price(
+                &market,
+                &SimdAutocallableSpec {
+                    notional: 100.,
+                    initial_fixings: vec![100.],
+                    underlying: AutocallUnderlyingKind::WorstOf,
+                    payoff,
+                    knock_in,
+                    barrier_smoothing_eps: 0.03,
+                    n_paths: 43,
+                    generator: SimdPathGenerator::PhiloxAntithetic { seed: 42 },
+                },
+            )
+            .unwrap()
+        };
+        let plain = |level, early, maturity| {
+            eval(
+                AutocallPayoffKind::StepDownAutocall {
+                    autocall_barriers: vec![level, inf],
+                    call_coupons: vec![early, 0.],
+                    maturity_coupon: maturity,
+                },
+                None,
+            )
+        };
+        // A locked-out date cannot generate a cash amount.
+        assert_eq!(plain(inf, f64::MAX, 0.).price, 100.);
+        // Equal levels leave no lizard-only interval. With the same coupon,
+        // two terminating levels reduce to a single call at the lower level.
+        for (level, terminates) in [(1., false), (1., true), (0.99, true)] {
+            let liz = eval(
+                AutocallPayoffKind::Lizard {
+                    autocall_barriers: vec![1., inf],
+                    call_coupons: vec![0.1, 0.],
+                    lizard_barrier: level,
+                    lizard_coupon: 0.1,
+                    lizard_end_index: 0,
+                    lizard_terminates: terminates,
+                },
+                None,
+            );
+            let one = plain(level, 0.1, 0.);
+            assert!(
+                (liz.price - one.price).abs() < 1e-12,
+                "{} vs {}",
+                liz.price,
+                one.price
+            );
+            assert!((liz.autocall_probability - one.autocall_probability).abs() < 1e-12);
+            assert!((liz.greeks.deltas[0] - one.greeks.deltas[0]).abs() < 1e-12);
+        }
+        // Every survivor missed the first coupon and collects both at maturity.
+        let phoenix = eval(
+            AutocallPayoffKind::PhoenixMemory {
+                autocall_barriers: vec![1., inf],
+                coupon_barriers: vec![1., -inf],
+                coupon_rate: 0.04,
+            },
+            None,
+        );
+        let one = plain(1., 0.04, 0.08);
+        assert!((phoenix.price - one.price).abs() < 1e-12);
+        assert!((phoenix.greeks.deltas[0] - one.greeks.deltas[0]).abs() < 1e-12);
+
+        // A terminal call or knock-in is certain. No maturity bonus is possible.
+        for monitor_all_dates in [true, false] {
+            let v = eval(
+                AutocallPayoffKind::StepDownAutocall {
+                    autocall_barriers: vec![inf, 1.],
+                    call_coupons: vec![0.; 2],
+                    maturity_coupon: 0.10,
+                },
+                Some(KnockInPutSpec {
+                    barrier: 1.,
+                    put_strike: 0.,
+                    floor: 0.,
+                    monitor_all_dates,
+                }),
+            );
+            assert!((v.autocall_probability + v.knock_in_probability - 1.).abs() < 1e-12);
+            assert!((v.price - 100.).abs() < 1e-12);
+            assert!(v.greeks.deltas[0].abs() < 1e-12);
+        }
     }
 }

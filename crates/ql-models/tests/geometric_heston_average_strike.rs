@@ -320,3 +320,31 @@ fn diffusion_only_mean_adjustment_retains_what_a_rounded_price_level_cannot() {
         3e-14,
     );
 }
+
+#[test]
+fn today_fixing_retains_small_and_large_mean_reversion_limits() {
+    let contract = GeometricHestonAverageStrike {
+        spot: 100.,
+        terminal_log_carry: 0.,
+        expiry_time: 1.,
+        payment_time: 1.,
+        discount_payment: 1.,
+        discount_expiry: 1.,
+        ..base(&[0.], &[0.])
+    };
+    // A single fixing today is a vanilla call. Integrated variance is
+    // 2(1 + expm1(-kappa) / kappa), including the fast reversion limit.
+    for (kappa, expected) in [(1e-4, 0.39893396930408326), (1e308, 52.04998778130465)] {
+        let h = HestonParams {
+            v0: 0.,
+            kappa,
+            theta: 2.,
+            sigma_v: 0.,
+            rho: 0.,
+        };
+        let r = contract
+            .price(&h, true, ForwardStartIntegration::default())
+            .unwrap();
+        close(r.price, expected, 3e-14);
+    }
+}

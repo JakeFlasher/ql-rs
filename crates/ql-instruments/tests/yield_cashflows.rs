@@ -95,6 +95,15 @@ fn ex_coupon_and_settlement_ties_keep_positional_discount_steps() {
     let npv = d(2023, 4, 29);
     let flows = sample(false);
     let first = flows[0].payment_date;
+    assert!(!flows[0].is_ex_coupon(first.add_days(-3)));
+    assert!(flows[0].is_ex_coupon(first.add_days(-2)));
+    assert!(!flows[3].is_ex_coupon(first));
+    for flow in &flows {
+        assert_eq!(
+            flow.step_time(&DayCounter::Act360IncludeLast, flow.payment_date, npv),
+            0.
+        );
+    }
     let y = InterestRate::try_new(
         0.127,
         DayCounter::Thirty360(Thirty360Convention::Us),
@@ -223,6 +232,31 @@ fn hybrid_yield_checks_periodic_compounding_only_on_periodic_steps() {
 }
 
 #[test]
+fn z_spread_price_risk_uses_the_discount_curves_origin() {
+    use ql_curves::{FlatForwardCurve, SwapValuationDates};
+    let a = Date::EPOCH;
+    let curve = FlatForwardCurve::new(a, Dual2::<1>::from_value(0.));
+    let flows = [YieldCashflow {
+        payment_date: a.add_days(29),
+        amount: Dual2::from_value(100.),
+        coupon: None,
+    }];
+    let z = ql_instruments::solve_z_spread(
+        &flows,
+        Dual2::variable(100., 0),
+        &curve,
+        &DayCounter::Act360IncludeLast,
+        Continuous,
+        SwapValuationDates::at(a),
+    )
+    .unwrap();
+    // z(P) = -ln(P/100) / (30/360)
+    close(z.val, 0.);
+    close(z.d1[0], -0.12);
+    close(z.d2[0][0], 0.0012);
+}
+
+#[test]
 fn z_spread_requires_a_unique_root_at_the_reporting_date() {
     use ql_curves::{DiscountCurve, FlatForwardCurve, SwapValuationDates};
     use ql_instruments::{cashflows_npv_with_z_spread, solve_z_spread};
@@ -275,15 +309,118 @@ fn z_spread_requires_a_unique_root_at_the_reporting_date() {
         );
     }
 
-    // With x = 1 + z/2, PV is 100 (x + x²/(x+0.01)³). The late payment
-    // peaks at x = 0.02 and creates two extra crossings for a quote of 300.
+    // With x = 1 + z/2, PV is 100 (x + x²/(x+0.01)³). The sum peaks
+    // slightly after x = 0.02 where the late cashflow alone peaks.
     let rising = DiscountCurve::new(Date::EPOCH, vec![1., 1.5], vec![1., 1.01_f64.powi(-3)]);
     let comp = Compounded(Semiannual);
     let pv = |z| cashflows_npv_with_z_spread(&flows, &rising, dc, z, comp, dates).unwrap();
-    let solve = |quote| solve_z_spread(&flows, quote, &rising, dc, comp, dates);
-    assert!(pv(-1.99998) < 300. && pv(-1.96) > 300. && pv(0.) < 300. && pv(8.) > 300.);
-    assert_eq!(solve(300.), Err(CashflowAnalyticsError::NoZSpread));
-    close(solve(pv(30.)).unwrap(), 30.);
+    assert!(pv(-1.96) < 1483.482 && pv(-1.95996) > 1483.482);
+    let mut split = vec![flows[0]];
+    split.extend(
+        [YieldCashflow {
+            amount: 20.,
+            ..flows[1]
+        }; 5],
+    );
+    for leg in [&flows[..], &split] {
+        let solve = |quote| solve_z_spread(leg, quote, &rising, dc, comp, dates);
+        for quote in [300., 1482., 1483.482] {
+            assert!(
+                pv(-1.99998) < quote && pv(-1.95996) > quote && pv(0.) < quote && pv(30.) > quote
+            );
+            assert_eq!(solve(quote), Err(CashflowAnalyticsError::NoZSpread));
+        }
+        // Just above the local maximum at x = 0.0200406373182153,
+        // only the increasing branch can attain this price.
+        let quote = pv(2. * (0.0200406373182153 - 1.)) + 1e-8;
+        let rate = solve(quote).unwrap();
+        assert!(rate > 0.);
+        close(pv(rate), quote);
+        close(solve(pv(30.)).unwrap(), 30.);
+    }
+}
+
+#[test]
+fn simple_spread_can_have_two_roots_for_two_late_payments() {
+    use ql_curves::{FlatForwardCurve, SwapValuationDates};
+    use ql_instruments::{cashflows_npv_with_z_spread, solve_z_spread};
+    let dc = &DayCounter::Act360;
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.06);
+    let dates = SwapValuationDates {
+        npv_date: Date::from_days(3600),
+        ..SwapValuationDates::at(Date::EPOCH)
+    };
+    let flows = [(15, 100.), (40, 150.)].map(|(years, amount)| YieldCashflow {
+        payment_date: Date::from_days(360 * years),
+        amount,
+        coupon: None,
+    });
+    // t D(t) at 15y and 40y lies on opposite sides of its 10y value.
+    let pv = |z| cashflows_npv_with_z_spread(&flows, &curve, dc, z, Simple, dates).unwrap();
+    let other = -0.007532504321564682;
+    close(pv(other), pv(0.));
+    assert!(pv(0.5 * other) < pv(0.));
+    assert_eq!(
+        solve_z_spread(&flows, pv(0.), &curve, dc, Simple, dates),
+        Err(CashflowAnalyticsError::NoZSpread)
+    );
+    // The later cashflow alone increases with spread and remains invertible.
+    let single = &flows[1..];
+    let quote = cashflows_npv_with_z_spread(single, &curve, dc, 0.1, Simple, dates).unwrap();
+    close(
+        solve_z_spread(single, quote, &curve, dc, Simple, dates).unwrap(),
+        0.1,
+    );
+}
+
+#[test]
+fn periodic_spread_can_have_two_roots_even_for_one_payment() {
+    use ql_curves::{DiscountCurve, SwapValuationDates};
+    use ql_instruments::{cashflows_npv_with_z_spread, solve_z_spread};
+    let curve = DiscountCurve::new(Date::EPOCH, vec![1., 2.], vec![1., 1.03_f64.powi(-2)]);
+    let dc = &DayCounter::Act360;
+    let comp = Compounded(ql_time::Frequency::Annual);
+    for (pay, report) in [(720, 360), (360, 720)] {
+        let dates = SwapValuationDates {
+            npv_date: Date::from_days(report),
+            ..SwapValuationDates::at(Date::EPOCH)
+        };
+        let flows = [YieldCashflow {
+            payment_date: Date::from_days(pay),
+            amount: 100.,
+            coupon: None,
+        }];
+        // The shifted discount ratio (1+z)/(1.03+z)^2 or its reciprocal
+        // has the same value at z=0 and z=0.03^2-1.
+        let pv = |z| cashflows_npv_with_z_spread(&flows, &curve, dc, z, comp, dates).unwrap();
+        close(pv(0.03_f64.powi(2) - 1.), pv(0.));
+        assert_eq!(
+            solve_z_spread(&flows, pv(0.), &curve, dc, comp, dates),
+            Err(CashflowAnalyticsError::NoZSpread)
+        );
+    }
+
+    // The third knot excludes the second solution z=-0.75 exactly.
+    // The remaining payment ratio is (1+z)/(1.5+z)^2.
+    let bounded = DiscountCurve::new(
+        Date::EPOCH,
+        vec![1., 2., 3.],
+        vec![1., 1.5_f64.powi(-2), 0.75_f64.powi(-3)],
+    );
+    let flow = [YieldCashflow {
+        payment_date: Date::from_days(720),
+        amount: 1.,
+        coupon: None,
+    }];
+    let dates = SwapValuationDates {
+        npv_date: Date::from_days(360),
+        ..SwapValuationDates::at(Date::EPOCH)
+    };
+    assert!(cashflows_npv_with_z_spread(&flow, &bounded, dc, -0.75, comp, dates).is_err());
+    close(
+        solve_z_spread(&flow, 4. / 9., &bounded, dc, comp, dates).unwrap(),
+        0.,
+    );
 }
 
 #[test]
@@ -416,4 +553,100 @@ fn tape_rolls_back_on_out_of_order_yield_cashflow_error() {
     );
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     let _ = guard.stop();
+}
+
+#[test]
+fn tiny_cash_still_requires_an_attainable_z_spread_price_near_a_pole() {
+    use ql_curves::{FlatForwardCurve, SwapValuationDates};
+    use ql_instruments::solve_z_spread;
+    let a = Date::EPOCH;
+    let curve = FlatForwardCurve::new(a, 0.);
+    let dates = SwapValuationDates::at(a);
+    for cash in [1e-200, 1., 1e200] {
+        let leg = [YieldCashflow {
+            payment_date: a.add_days(365),
+            amount: cash,
+            coupon: None,
+        }];
+        let solve = |units| {
+            solve_z_spread(
+                &leg,
+                cash * 2_f64.powi(53) / units,
+                &curve,
+                &DayCounter::Act365Fixed,
+                Simple,
+                dates,
+            )
+        };
+        // 1 + z is exactly six ULPs above the pole. Halfway between
+        // adjacent floating-point rates no quoted z can reprice the cash.
+        assert_eq!(solve(6.), Ok(-1. + 6. * 2_f64.powi(-53)));
+        assert_eq!(solve(1.5), Err(CashflowAnalyticsError::NoZSpread));
+    }
+}
+
+#[test]
+fn yield_risk_uses_the_same_periodic_base_as_the_quoted_price() {
+    use ql_time::Frequency::*;
+    let a = Date::EPOCH;
+    let leg = [YieldCashflow {
+        payment_date: a.add_days(1),
+        amount: 100.,
+        coupon: None,
+    }];
+    for freq in [EveryFourthMonth, Bimonthly, Monthly, Weekly, Daily] {
+        let m = freq.periods_per_year() as f64;
+        let y = (-m).next_up();
+        let rate = InterestRate::try_new(y, DayCounter::Act360, Compounded(freq)).unwrap();
+        let pv = price(&leg, &rate, a, a, false).unwrap();
+        let slope = -pv * (m / 360.) / (m + y);
+        let curvature = -slope * (1. + m / 360.) / (m + y);
+        let bpv = basis_point_value(&leg, &rate, a, a, false).unwrap();
+        let unit = yield_value_basis_point(&leg, &rate, a, a, false).unwrap();
+        close(bpv / (1e-4 * slope + 0.5e-8 * curvature), 1.);
+        close(unit * slope, 0.01);
+    }
+}
+
+#[test]
+fn a_large_payment_on_the_npv_date_cannot_erase_the_future_yield_slope() {
+    let a = Date::EPOCH;
+    let leg = [
+        YieldCashflow {
+            payment_date: a,
+            amount: 1e308,
+            coupon: None,
+        },
+        YieldCashflow {
+            payment_date: a.add_days(365),
+            amount: 1e-18,
+            coupon: None,
+        },
+    ];
+    let rate = InterestRate::try_new(0., DayCounter::Act365Fixed, Continuous).unwrap();
+    close(
+        basis_point_value(&leg, &rate, a, a, true).unwrap() / 1e-18,
+        -1e-4 + 0.5e-8,
+    );
+    close(
+        yield_value_basis_point(&leg, &rate, a, a, true).unwrap() / 1e16,
+        -1.,
+    );
+}
+
+#[test]
+fn tiny_entitled_cash_keeps_its_unit_bump_sensitivity() {
+    let a = Date::EPOCH;
+    let leg = [YieldCashflow {
+        payment_date: a.add_days(365),
+        amount: Dual2::<1>::variable(1e-310, 0),
+        coupon: None,
+    }];
+    let rate = InterestRate::try_new(Dual2::from_value(0.03), DayCounter::Act365Fixed, Continuous)
+        .unwrap();
+    let bpv = basis_point_value(&leg, &rate, a, a, false).unwrap();
+    let unit = (-1e-4 + 0.5e-8) * (-0.03_f64).exp();
+    close(bpv.val / 1e-310, unit);
+    close(bpv.d1[0], unit);
+    close(bpv.d2[0][0], 0.);
 }

@@ -3,6 +3,7 @@ use crate::contract::{CouponKind, DayCountConvention, ValidatedContractSpec};
 use crate::errors::CbContractError;
 use ql_time::{BusinessDayConvention, Date, DayCounter, Frequency};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedCoupon {
@@ -27,6 +28,32 @@ pub struct AccruedInterest {
 pub struct ForwardRateCurve {
     pub times: Vec<f64>,
     pub rates: Vec<f64>,
+}
+
+pub(crate) fn rate_at(times: &[f64], rates: &[f64], time: f64) -> f64 {
+    if times.is_empty() || times.len() != rates.len() {
+        return 0.0;
+    }
+    let index = times.partition_point(|pillar| *pillar <= time);
+    if index == 0 {
+        return rates[0];
+    }
+    if index >= rates.len() {
+        return *rates.last().unwrap_or(&0.0);
+    }
+    let left = index - 1;
+    let weight = (time - times[left]) / (times[index] - times[left]);
+    interpolate_rate(rates[left], rates[index], weight)
+}
+
+fn interpolate_rate(left: f64, right: f64, weight: f64) -> f64 {
+    let spread = right - left;
+    if spread.is_finite() {
+        left + weight * spread
+    } else {
+        // Opposite signs can overflow the difference while the blend is finite.
+        (1.0 - weight) * left + weight * right
+    }
 }
 
 impl ForwardRateCurve {
@@ -55,19 +82,7 @@ impl ForwardRateCurve {
     }
 
     pub fn rate_at(&self, time: f64) -> f64 {
-        if self.times.is_empty() || self.times.len() != self.rates.len() {
-            return 0.0;
-        }
-        let index = self.times.partition_point(|pillar| *pillar <= time);
-        if index == 0 {
-            return self.rates[0];
-        }
-        if index >= self.rates.len() {
-            return *self.rates.last().unwrap_or(&0.0);
-        }
-        let left = index - 1;
-        let weight = (time - self.times[left]) / (self.times[index] - self.times[left]);
-        self.rates[left] + weight * (self.rates[index] - self.rates[left])
+        rate_at(&self.times, &self.rates, time)
     }
 
     pub fn bumped(&self, shift: f64) -> Result<Self, CbContractError> {
@@ -106,7 +121,12 @@ impl HistoricalFixingTable {
     }
 
     pub fn validate(&self) -> Result<(), CbContractError> {
-        for (i, entry) in self.fixings.iter().enumerate() {
+        self.checked_rates().map(drop)
+    }
+
+    fn checked_rates(&self) -> Result<BTreeMap<(&str, Date), f64>, CbContractError> {
+        let mut rates = BTreeMap::new();
+        for entry in &self.fixings {
             if entry.index.trim().is_empty() {
                 return Err(CbContractError::InvalidNumber {
                     field: "historical fixing index".into(),
@@ -119,19 +139,17 @@ impl HistoricalFixingTable {
                     rule: "finite".into(),
                 });
             }
-            for later in &self.fixings[(i + 1)..] {
-                if entry.index == later.index
-                    && entry.fixing_date == later.fixing_date
-                    && (entry.rate - later.rate).abs() > 0.0
-                {
-                    return Err(CbContractError::InvalidNumber {
-                        field: "historical fixing table".into(),
-                        rule: "consistent rate for duplicate (index, fixing_date)".into(),
-                    });
-                }
+            let rate = rates
+                .entry((entry.index.as_str(), entry.fixing_date))
+                .or_insert(entry.rate);
+            if *rate != entry.rate {
+                return Err(CbContractError::InvalidNumber {
+                    field: "historical fixing table".into(),
+                    rule: "consistent rate for duplicate (index, fixing_date)".into(),
+                });
             }
         }
-        Ok(())
+        Ok(rates)
     }
 
     pub fn rate_for(&self, index: &str, fixing_date: Date) -> Option<f64> {
@@ -211,9 +229,10 @@ fn resolve_coupons_inner(
     if let Some(curve) = forward_curve {
         curve.validate()?;
     }
-    if let Some(fixings) = historical_fixings {
-        fixings.validate()?;
-    }
+    let rates = historical_fixings
+        .map(HistoricalFixingTable::checked_rates)
+        .transpose()?;
+    let accrual_start_date = spec.spec.accrual_start_date.unwrap_or(spec.spec.issue_date);
     let mut coupons = Vec::with_capacity(spec.spec.coupons.len());
     for period in &spec.spec.coupons {
         let payment_date =
@@ -225,7 +244,7 @@ fn resolve_coupons_inner(
             Some(period.start_date),
             Some(period.end_date),
         );
-        let (rate, amount) = match &period.kind {
+        let rate = match &period.kind {
             CouponKind::Fixed { rate } => {
                 if !rate.is_finite() {
                     return Err(CbContractError::InvalidNumber {
@@ -233,10 +252,7 @@ fn resolve_coupons_inner(
                         rule: "finite".into(),
                     });
                 }
-                (
-                    Some(*rate),
-                    Some(spec.spec.face_per_unit * *rate * accrual_fraction),
-                )
+                *rate
             }
             CouponKind::Floating { index, spread } => {
                 if index.trim().is_empty() {
@@ -252,63 +268,41 @@ fn resolve_coupons_inner(
                     });
                 }
                 let fixing_date = period.fixing_date.unwrap_or(period.start_date);
-                let accrual_start_date =
-                    spec.spec.accrual_start_date.unwrap_or(spec.spec.issue_date);
                 if fixing_date < accrual_start_date || fixing_date > period.end_date {
                     return Err(CbContractError::InvalidChronology {
                         field: "floating coupon fixing date".into(),
                     });
                 }
-                let base_rate = if fixing_date < reference_date {
-                    if let Some(fixed) =
-                        historical_fixings.and_then(|table| table.rate_for(index, fixing_date))
-                    {
-                        fixed
-                    } else if allow_legacy_past_spot_clamp {
-                        let curve = forward_curve.ok_or_else(|| {
-                            CbContractError::UnsupportedClause(
-                                "floating coupon requires an explicit forward curve".into(),
-                            )
-                        })?;
-                        curve.rate_at(0.0)
-                    } else {
-                        return Err(CbContractError::UnsupportedClause(format!(
-                            "missing historical floating fixing for index {index} on {fixing_date}"
-                        )));
-                    }
-                } else if fixing_date == reference_date {
-                    if let Some(fixed) =
-                        historical_fixings.and_then(|table| table.rate_for(index, fixing_date))
-                    {
-                        fixed
-                    } else {
-                        let curve = forward_curve.ok_or_else(|| {
-                            CbContractError::UnsupportedClause(
-                                "floating coupon requires an explicit forward curve".into(),
-                            )
-                        })?;
-                        curve.rate_at(0.0)
-                    }
+                let base_rate = if fixing_date <= reference_date
+                    && let Some(rate) = rates
+                        .as_ref()
+                        .and_then(|table| table.get(&(index.as_str(), fixing_date)))
+                {
+                    *rate
+                } else if fixing_date < reference_date && !allow_legacy_past_spot_clamp {
+                    return Err(CbContractError::UnsupportedClause(format!(
+                        "missing historical floating fixing for index {index} on {fixing_date}"
+                    )));
                 } else {
                     let curve = forward_curve.ok_or_else(|| {
                         CbContractError::UnsupportedClause(
                             "floating coupon requires an explicit forward curve".into(),
                         )
                     })?;
-                    let fixing_time =
-                        day_counter.year_fraction(reference_date, fixing_date, None, None);
-                    curve.rate_at(fixing_time.max(0.0))
+                    let fixing_time = if fixing_date <= reference_date {
+                        0.0
+                    } else {
+                        day_counter
+                            .year_fraction(reference_date, fixing_date, None, None)
+                            .max(0.0)
+                    };
+                    curve.rate_at(fixing_time)
                 };
-                let rate = base_rate + *spread;
-                (
-                    Some(rate),
-                    Some(spec.spec.face_per_unit * rate * accrual_fraction),
-                )
+                base_rate + *spread
             }
         };
-        if rate.is_some_and(|value| !value.is_finite())
-            || amount.is_some_and(|value| !value.is_finite())
-        {
+        let amount = coupon_cash(spec.spec.face_per_unit, rate, accrual_fraction);
+        if !rate.is_finite() || !amount.is_finite() {
             return Err(CbContractError::InvalidNumber {
                 field: "resolved coupon".into(),
                 rule: "finite rate and amount".into(),
@@ -317,27 +311,28 @@ fn resolve_coupons_inner(
         let ex_coupon_date = if period.ex_coupon_days == 0 {
             None
         } else {
-            let mut date = payment_date;
-            let mut remaining = period.ex_coupon_days;
-            while remaining > 0 {
-                date = date.add_days(-1);
-                if calendar.is_business_day(date)? {
-                    remaining -= 1;
-                }
-            }
-            Some(date)
+            Some(calendar.shift_business_days(payment_date, -i64::from(period.ex_coupon_days))?)
         };
         coupons.push(ResolvedCoupon {
             accrual_start: period.start_date,
             accrual_end: period.end_date,
             payment_date,
             accrual_fraction,
-            rate,
-            amount,
+            rate: Some(rate),
+            amount: Some(amount),
             ex_coupon_date,
         });
     }
     Ok(coupons)
+}
+
+pub(crate) fn coupon_cash(principal: f64, rate: f64, fraction: f64) -> f64 {
+    let annual = principal * rate;
+    if annual.is_normal() || rate == 0. {
+        annual * fraction
+    } else {
+        (ql_ad::ScaledJetCoeff::from_f64(principal) * rate * fraction).to_f64()
+    }
 }
 
 pub fn accrued_interest(
@@ -422,17 +417,30 @@ pub fn exercise_accrued_amount(
     exercise_date: Date,
     face_per_unit: f64,
 ) -> f64 {
-    coupons
-        .iter()
-        .filter(|coupon| {
-            exercise_date > coupon.accrual_start
-                && exercise_date < coupon.payment_date
-                && coupon
-                    .ex_coupon_date
-                    .is_none_or(|ex_date| exercise_date < ex_date)
-        })
-        .map(|coupon| accrued_interest(coupon, exercise_date, face_per_unit).amount)
-        .sum()
+    coupon_accrual(coupons, exercise_date, face_per_unit).0
+}
+
+// An earned coupon awaiting payment may overlap the next accrual period.
+pub(crate) fn coupon_accrual(
+    coupons: &[ResolvedCoupon],
+    date: Date,
+    face_per_unit: f64,
+) -> (f64, f64) {
+    accruing_coupons(coupons, date).fold((0., 0.), |(cash, fraction), coupon| {
+        let accrued = accrued_interest(coupon, date, face_per_unit);
+        (cash + accrued.amount, fraction + accrued.fraction)
+    })
+}
+
+pub(crate) fn accruing_coupons(
+    coupons: &[ResolvedCoupon],
+    date: Date,
+) -> impl Iterator<Item = &ResolvedCoupon> {
+    coupons.iter().filter(move |coupon| {
+        date > coupon.accrual_start
+            && date < coupon.payment_date
+            && coupon.ex_coupon_date.is_none_or(|ex| date < ex)
+    })
 }
 
 pub fn clean_dirty_from_amount(

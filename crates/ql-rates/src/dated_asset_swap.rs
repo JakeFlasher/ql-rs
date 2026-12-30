@@ -7,9 +7,9 @@ use ql_curves::{
 };
 use ql_instruments::{
     BondIncomeDate, BondIncomeKind, BondIncomeSource, DatedFixedBond, DatedFixedBondError,
-    IborCoupon, IborCouponConvention, IborCouponError, IndexMarket,
+    DatedIborError, IborCoupon, IborCouponConvention, IborCouponError, IndexMarket,
+    OvernightConvention, OvernightCoupon, OvernightCouponError, resolve_ibor_leg,
 };
-use ql_instruments::{OvernightConvention, OvernightCoupon, OvernightCouponError};
 use ql_time::{BusinessDayConvention as Bdc, Date, DayCounter, Period, Schedule, TimeError};
 use std::{convert::Infallible, sync::Arc};
 use thiserror::Error;
@@ -182,7 +182,7 @@ mod claims;
 mod funding;
 mod net;
 use ProjectedAssetSwapError::Source;
-use claims::{BondClaims, entitled};
+use claims::BondClaims;
 use net::Amount;
 
 fn funding_schedule(
@@ -225,20 +225,24 @@ impl ProjectedAssetSwap {
             return Err(DatedAssetSwapError::InvalidTerms);
         }
         let (schedule, up, mat, end) = funding_schedule(float_schedule, t.break_date)?;
-        let refs = schedule.floating_coupon_reference_periods(t.float_tenor, Bdc::Following)?;
-        let mut floating = Vec::with_capacity(refs.len());
-        for (w, rr) in schedule.dates().windows(2).zip(refs) {
-            let pay = schedule.calendar.try_adjust(w[1], Bdc::Following)?;
-            floating.push(IborCoupon::resolve(
-                t.index.clone(),
-                w[0],
-                w[1],
-                pay,
-                t.float_clock.clone(),
-                Some(rr),
-                t.coupon_convention,
-            )?);
-        }
+        let floating = resolve_ibor_leg(
+            &schedule,
+            t.float_tenor,
+            &t.float_clock,
+            SwapPayment {
+                calendar: &schedule.calendar,
+                convention: Bdc::Following,
+                lag_business_days: 0,
+            },
+            t.index,
+            t.coupon_convention,
+        )
+        .map_err(|e| match e {
+            DatedIborError::Calendar(e) => DatedAssetSwapError::Dates(e),
+            DatedIborError::Coupon(e) => DatedAssetSwapError::Coupon(e),
+            DatedIborError::InvalidTerms => DatedAssetSwapError::InvalidTerms,
+            DatedIborError::InvalidValue => DatedAssetSwapError::InvalidValue,
+        })?;
         Ok(Self {
             side: t.side,
             basis: t.basis,
@@ -493,23 +497,26 @@ impl ProjectedAssetSwap {
         // rounds to zero. A binary rescaling does not alter the marked deal.
         if mark.face > 0. && !(mark.face / 100.).is_normal() {
             let unit = f64::from_bits(511_u64 << 52); // 2^-512
-            if mark.repay.times(T::from_f64(1. / unit)).finite()
-                && cash.clone().all(|p| {
-                    (p.amount / unit).all_lanes_finite() && (p.coupon_bps / unit).all_lanes_finite()
-                })
-            {
-                let wide = InvoiceMark {
-                    face: mark.face / unit,
-                    repay: mark.repay.times(T::from_f64(1. / unit)),
-                    ..mark
-                };
-                let scaled = cash.clone().map(|p| AssetSwapBondCash {
-                    amount: p.amount / unit,
-                    coupon_bps: p.coupon_bps / unit,
-                    ..p
-                });
-                match self.value_in_units(market, discount, discount_clock, dates, q, wide, scaled)
-                {
+            if ql_ad::TapeScope::probe(|| {
+                mark.repay.times(T::from_f64(1. / unit)).finite()
+                    && cash.clone().all(|p| {
+                        (p.amount / unit).all_lanes_finite()
+                            && (p.coupon_bps / unit).all_lanes_finite()
+                    })
+            }) {
+                match ql_ad::TapeScope::rollback_on_err(|| {
+                    let wide = InvoiceMark {
+                        face: mark.face / unit,
+                        repay: mark.repay.times(T::from_f64(1. / unit)),
+                        ..mark
+                    };
+                    let scaled = cash.clone().map(|p| AssetSwapBondCash {
+                        amount: p.amount / unit,
+                        coupon_bps: p.coupon_bps / unit,
+                        ..p
+                    });
+                    self.value_in_units(market, discount, discount_clock, dates, q, wide, scaled)
+                }) {
                     Ok(mut v) => {
                         v.npv = v.npv * unit;
                         v.bond_leg_npv = v.bond_leg_npv * unit;
@@ -588,7 +595,15 @@ impl ProjectedAssetSwap {
         };
         let per_100 = Amount::of(face).over(100.).lift();
         let face = of(T::from_f64(face));
-        let notional = if par { face } else { dirty_mark * per_100 };
+        let notional = if par {
+            face
+        } else if dirty.val() == 100. {
+            // A par invoice has exactly the contractual principal. Keep
+            // sub-ulp accrued income and active price differences separately.
+            face + (dirty_mark - of(T::from_f64(100.))) * per_100
+        } else {
+            dirty_mark * per_100
+        };
         if !notional.finite() || notional.value().val() <= 0. {
             return Err(InvalidValue.into());
         }
@@ -606,7 +621,7 @@ impl ProjectedAssetSwap {
         };
         let mut bond = Amount::zero();
         let mut bps = Amount::zero();
-        for p in cash.filter(|p| entitled(dates, p.payment_date, p.ex_coupon_date)) {
+        for p in cash.filter(|p| dates.entitled_coupon(p.payment_date, p.ex_coupon_date)) {
             let d = df(p.payment_date)?;
             bond = bond + of(p.amount).times(d);
             bps = bps + of(p.coupon_bps).times(d);
@@ -624,9 +639,12 @@ impl ProjectedAssetSwap {
         let funding = self
             .funding
             .project(market, dates, q.gearing, q.spread, &mut df)?;
-        let unit = of(end) + funding.coupon;
-        let price_factor = if par { of(up) } else { unit };
-        let dirty_slope = per_100 * price_factor;
+        let coupon_cash = funding.coupon_cash(notional, q.spread);
+        let dirty_slope = if par {
+            per_100.times(up)
+        } else {
+            per_100.times(end) + funding.coupon_cash(per_100, q.spread)
+        };
         let clean_slope = dirty_slope.times(scale);
         let upfront = if par && dates.entitled(self.upfront) {
             (dirty_mark - of(T::from_f64(100.))) * per_100.times(up)
@@ -634,10 +652,10 @@ impl ProjectedAssetSwap {
             Amount::zero()
         };
         let gross_bond = bond + repay.times(end);
-        let gross_float = notional * unit + upfront;
+        let gross_float = notional.times(end) + coupon_cash + upfront;
         let net_capital = (notional - repay).times(end) + upfront;
         let coupon_target = bond - net_capital;
-        let net = notional * funding.coupon - coupon_target;
+        let net = coupon_cash - coupon_target;
         let (npv, bond_leg_npv, floating_leg_npv) = (
             net.value() * sign,
             gross_bond.value() * (-sign),
@@ -645,11 +663,11 @@ impl ProjectedAssetSwap {
         );
         let (clean_price_slope, repayment_slope) = (clean_slope.value() * sign, end * (-sign));
         let bond_leg_bps = bps.value() * (-sign);
-        let floating_leg_bps = (notional * funding.bump).value() * sign;
+        let floating_leg_bps = funding.bps(notional).value() * sign;
         // Solve each affine parameter from its own intercept. Subtracting
         // NPV/slope from the trial quote can erase the entire fair value.
         let price_intercept = if par {
-            gross_bond + face * (of(up) - unit)
+            gross_bond + face * (of(up) - of(end)) - coupon_cash
         } else {
             gross_bond
         };

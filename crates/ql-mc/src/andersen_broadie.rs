@@ -1,7 +1,7 @@
 use crate::{
     AmcEngine, ExerciseBoundaryPolicy,
-    paths::{PayoffSum, intrinsic},
-    sample_moments::AntitheticStats,
+    paths::{gbm_drift, gbm_origin, gbm_step, intrinsic},
+    sample_moments::{AntitheticMean, AntitheticStats, OrderedSum},
 };
 use ql_ad::Real;
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,6 +18,9 @@ pub struct AndersenBroadieBounds<T: Real = f64> {
 impl AmcEngine {
     /// The outer sample uses `n_valuation_paths` (at least one). Each conditional
     /// expectation uses `n_inner` draws (at least two).
+    /// Time-zero exercise uses the calibration stream at current inputs.
+    /// Standard errors use the unclamped outer samples, accounting for
+    /// antithetic pairs and an optional final unpaired draw.
     #[allow(clippy::too_many_arguments)]
     pub fn andersen_broadie_primal_dual_bounds<T: Real>(
         &self,
@@ -35,40 +38,32 @@ impl AmcEngine {
         let steps = self.n_steps.max(1);
         let dt = expiry / T::from_f64(steps as f64);
         let sqrt_dt = dt.sqrt();
-        let drift_dt = (rate - div - vol * vol * 0.5) * dt;
+        let drift_dt = gbm_drift(rate, div, vol, dt);
         let vol_sqrt_dt = vol * sqrt_dt;
+        let origin = gbm_origin(spot, strike, drift_dt.val(), vol_sqrt_dt.val(), steps);
+        let shifted_strike = strike - origin;
         let disc_step = (-rate * dt).exp();
-        let mut lo = PayoffSum::new();
-        let mut hi = PayoffSum::new();
-        let midpoint = |x: T, y: T| {
-            if x.val() > f64::MAX - y.val() {
-                x * 0.5 + y * 0.5
-            } else {
-                (x + y) * 0.5
-            }
-        };
+        let mut lo = AntitheticMean::new(true);
+        let mut hi = AntitheticMean::new(true);
         let mut errors = [(); 2].map(|_| (AntitheticStats::new(true), true));
-        let mut pending = None;
         let inner_paths = n_inner.max(2);
-        let inv_inner = T::from_f64(1.0 / inner_paths as f64);
         // Keep the original stream IDs for grids up to 1024 dates.
         let stride = steps.max(1024) as u64;
-        let e_drift = drift_dt.exp();
         let rng = crate::PhiloxRng::new(self.seed.wrapping_add(2_000_000));
         let inner = crate::PhiloxRng::new(self.seed ^ 0x9e37_79b9_7f4a_7c15);
         let initial_ex = intrinsic(spot, strike, is_call);
         let exercise_at_zero =
-            initial_ex.val() > 0.0 && initial_ex.val() >= policy.in_sample_continuation;
+            self.exercise_now(policy, spot, strike, rate, div, vol, expiry, is_call);
         for p in 0..n {
-            let mut s = spot;
+            let mut s = spot - origin;
             let mut best = if exercise_at_zero {
                 initial_ex
             } else {
                 T::zero()
             };
             let mut exercised = exercise_at_zero;
-            let mut pi = T::zero();
-            let mut prev_s = spot;
+            let mut pi = OrderedSum::default();
+            let mut prev_s = s;
             // The dual supremum includes the initial exercise opportunity.  It
             // is accumulated raw; the lower-bound clamp is applied only to the
             // reported estimate below.
@@ -81,65 +76,48 @@ impl AmcEngine {
                 let pid = (p / 2) as u64;
                 let sign = if p % 2 == 0 { 1.0 } else { -1.0 };
                 let z = rng.normal4(pid, (k - 1) as u32)[0] * sign;
-                let u_outer = (vol_sqrt_dt * T::from_f64(z)).exp();
-                s *= e_drift * u_outer;
+                s = gbm_step(s, drift_dt + vol_sqrt_dt * z, origin);
                 disc *= disc_step;
-                let ex = intrinsic(s, strike, is_call);
+                let ex = intrinsic(s, shifted_strike, is_call);
                 let discounted = disc * ex;
                 // Exercise decisions are frozen to the supplied Longstaff--
                 // Schwartz policy while propagating generic `T` through the
                 // continuation polynomial in both outer and nested terms.
-                let eval_cont_ad = |sv: T| -> Option<T> {
-                    let c = policy.coeffs.get(k)?;
-                    if c.is_empty() {
-                        return None;
-                    }
-                    if strike.val().abs() <= 1e-14 {
-                        return Some(T::from_f64(c[0]));
-                    }
-                    let x = sv / strike - T::one();
-                    let mut b0 = T::one();
-                    let mut b1 = x;
-                    let mut value = T::from_f64(c[0]);
-                    if c.len() > 1 {
-                        value += b1 * c[1];
-                    }
-                    for &coeff in c.iter().skip(2) {
-                        let b2 = x * b1 * 2.0 - b0;
-                        value += b2 * coeff;
-                        b0 = b1;
-                        b1 = b2;
-                    }
-                    Some(value)
-                };
+                let eval_cont_ad = |sv: T| policy.continuation(k, sv + origin, strike);
                 let cont_ad = eval_cont_ad(s);
-                let mut cond = PayoffSum::new();
+                let mut cond = AntitheticMean::new(false);
                 for m in 0..inner_paths.div_ceil(2) {
                     let zi = inner.normal4((p as u64) * stride + k as u64, m as u32)[0];
-                    let u_inner = (vol_sqrt_dt * T::from_f64(zi)).exp();
+                    let shock = vol_sqrt_dt * zi;
                     for i in 0..(inner_paths - 2 * m).min(2) {
                         let step = if i == 0 {
-                            e_drift * u_inner
+                            drift_dt + shock
                         } else {
-                            e_drift / u_inner
+                            drift_dt - shock
                         };
-                        let sn = prev_s * step;
-                        let en = intrinsic(sn, strike, is_call);
+                        let sn = gbm_step(prev_s, step, origin);
+                        let en = intrinsic(sn, shifted_strike, is_call);
                         let vn = match eval_cont_ad(sn) {
                             Some(cn) => en.max_val(cn.max_val(T::zero())),
                             None => en,
                         };
-                        cond.add(disc * vn);
+                        cond.push(disc * vn);
                     }
                 }
-                let cond = cond.finish(|total| total * inv_inner);
+                let cond = cond
+                    .finish_with_reciprocal()
+                    .expect("at least two inner draws");
                 let v_outer = disc
                     * match cont_ad {
                         Some(c) => ex.max_val(c.max_val(T::zero())),
                         None => ex,
                     };
-                pi += v_outer - cond;
-                maxv = maxv.max_val(discounted - pi);
+                // Keep the conditional mean when the outer value cancels
+                // the exercise cashflow in the dual supremum.
+                pi.add_pair(v_outer, -cond);
+                let mut excess = pi;
+                excess.add(-discounted);
+                maxv = maxv.max_val(-excess.value());
                 prev_s = s;
                 if !exercised
                     && (k == steps
@@ -152,24 +130,17 @@ impl AmcEngine {
             for ((stats, valid), value) in errors.iter_mut().zip([best, maxv]) {
                 *valid &= stats.push(value.val()).is_ok();
             }
-            if let Some((prev_lo, prev_hi)) = pending.take() {
-                lo.add(midpoint(prev_lo, best));
-                hi.add(midpoint(prev_hi, maxv));
-            } else {
-                pending = Some((best, maxv));
-            }
+            lo.push(best);
+            hi.push(maxv);
         }
-        let mut weight = (n / 2) as f64;
-        if let Some((last_lo, last_hi)) = pending {
-            // A lone path needs no rescaling, which could round away tiny cash.
-            let tail = if n == 1 { 1.0 } else { 0.5 };
-            lo.add(last_lo * tail);
-            hi.add(last_hi * tail);
-            weight += tail;
-        }
-        let den = T::from_f64(weight);
-        let lo = lo.finish(|total| total / den);
-        let hi = hi.finish(|total| total / den).max_val(lo);
+        let lo = lo.finish().expect("at least one outer draw");
+        let hi = hi.finish().expect("at least one outer draw").max_val(lo);
+        let sum = lo + hi;
+        let point_estimate = if sum.all_lanes_finite() {
+            sum * 0.5
+        } else {
+            lo * 0.5 + hi * 0.5
+        };
         let gap = hi - lo;
         // Estimate sampling error from the unclamped primal observations.
         let [lo_se, hi_se] = errors.map(|(stats, valid)| match stats.finish() {
@@ -181,7 +152,7 @@ impl AmcEngine {
             lower_se: lo_se,
             upper_bound: hi,
             upper_se: hi_se,
-            point_estimate: midpoint(lo, hi),
+            point_estimate,
             duality_gap: gap,
             ci_95_low: lo.val() - 1.96 * lo_se,
             ci_95_high: hi.val() + 1.96 * hi_se,

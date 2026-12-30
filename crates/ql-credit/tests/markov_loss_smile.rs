@@ -913,16 +913,23 @@ fn test_04_multi_maturity_etl_surface_calibration_and_arbitrage_free_etl_bridge(
             "IFT dTheta[{row}]/dQ[0] mismatch: ift={ift_val:.8e} fd={fd_val:.8e}"
         );
     }
-    // Check jvp and vjp consistency with jacobian_dtheta_dq.
+    // The two LU factorizations pivot independently. Compare the shared
+    // entry at its own scale, then check every equation of both solves.
+    use nalgebra::DVector;
     let p_tot = dth_dq.nrows();
-    let mut q_tan = vec![0.0; p_tot];
-    q_tan[0] = 1.0;
-    let jvp = rep.ift_sensitivity.jvp(&q_tan);
-    let mut adj = vec![0.0; p_tot];
-    adj[0] = 1.0;
-    let vjp = rep.ift_sensitivity.vjp(&adj);
-    assert!((jvp[0] - dth_dq[(0, 0)]).abs() < 1e-13);
-    assert!((vjp[0] - dth_dq[(0, 0)]).abs() < 1e-13);
+    let mut unit = DVector::zeros(p_tot);
+    unit[0] = 1.0;
+    let ift = &rep.ift_sensitivity;
+    let jvp = DVector::from_vec(ift.jvp(unit.as_slice()));
+    let vjp = DVector::from_vec(ift.vjp(unit.as_slice()));
+    let reference = dth_dq[(0, 0)];
+    for actual in [jvp[0], vjp[0]] {
+        assert!((actual - reference).abs() <= 4.0 * f64::EPSILON * reference.abs());
+    }
+    // These calibration residuals have J_q = -I, so both right-hand sides are e_0.
+    let tol = p_tot as f64 * f64::EPSILON;
+    assert!((&ift.j_theta * jvp - &unit).amax() <= tol);
+    assert!((ift.j_theta.transpose() * vjp - &unit).amax() <= tol);
 }
 
 // ============================================================================
@@ -1974,6 +1981,57 @@ fn test_08_error_contracts_grid_caps_and_zero_tape_leaks() {
             Err(MarkovLossSmileError::GridCapExceeded(_))
         )
     });
+    let tranche = |maturity, accrual| {
+        price_markov_tranche_swaption(
+            &valid_model,
+            &MarkovTrancheSwaptionSpec {
+                side: MarkovOptionSide::Payer,
+                notional: TapeVar::one(),
+                attachment: TapeVar::zero(),
+                detachment: TapeVar::one(),
+                forward_convention: ForwardTrancheConvention::SpotAttachmentForwardWindow,
+                exercise_times: vec![1.0],
+                payment_times: vec![maturity],
+                accrual_fractions: vec![accrual],
+                strike_spread: k_tv,
+                strike_upfront_fraction: TapeVar::zero(),
+                settles_accrual: false,
+            },
+            &valid_disc,
+            &valid_cfg,
+        )
+    };
+    assert_zero_leak("unrepresentable forward tranche spread", &|| {
+        matches!(
+            tranche(2.0, 1e-320),
+            Err(MarkovLossSmileError::NonFiniteResult(_))
+        )
+    });
+    assert_zero_leak("unrepresentable CDX spread", &|| {
+        matches!(
+            price_markov_cdx_option_smile(
+                &valid_model,
+                &MarkovCdxOptionSmileSpec {
+                    expiry: 1.0,
+                    payment_times: vec![2.0],
+                    accrual_fractions: vec![1e-320],
+                    strikes: vec![k_tv],
+                    notional: TapeVar::one(),
+                    include_fep: false,
+                    settles_accrual: false,
+                },
+                &valid_disc,
+                &valid_cfg,
+            ),
+            Err(MarkovLossSmileError::NonFiniteResult(_))
+        )
+    });
+    assert_zero_leak("overflow after a valid first grid interval", &|| {
+        matches!(
+            tranche(1e26, 1.0),
+            Err(MarkovLossSmileError::GridCapExceeded(_))
+        )
+    });
 
     // 2. Invalid domain inputs (`InvalidInput`).
     assert_zero_leak("x_grid_points == 1 with sigma_X > 0", &|| {
@@ -2165,12 +2223,20 @@ fn test_09_cfl_frozen_grid_smile_calibration_and_repricing_parity() {
         settles_accrual: true,
     };
     let true_cfl = price_markov_cdx_option_smile(&true_model, &spec, &disc, &cfl_solver).unwrap();
-    let true_unref =
-        price_markov_cdx_option_smile(&true_model, &spec, &disc, &unrefined_solver).unwrap();
-    let cfl_gap = (true_cfl.points[1].payer_price - true_unref.points[1].payer_price).abs();
+    // Both unrefined grids now use positive internal transitions.
+    // Halving the payment step must reduce the price gap on this fixture.
+    let gap = |steps| {
+        let solver = MarkovLossSolverConfig {
+            time_steps_per_year: steps,
+            ..unrefined_solver.clone()
+        };
+        let price = price_markov_cdx_option_smile(&true_model, &spec, &disc, &solver).unwrap();
+        (true_cfl.points[1].payer_price - price.points[1].payer_price).abs()
+    };
+    let (semiannual, quarterly) = (gap(2), gap(4));
     assert!(
-        cfl_gap > 1e-4,
-        "expected CFL refinement to change option price materially, got gap={cfl_gap:.3e}"
+        semiannual > 1e-4 && quarterly > 0. && quarterly < semiannual,
+        "{semiannual:e} {quarterly:e}"
     );
 
     let quotes = vec![
@@ -2647,10 +2713,32 @@ fn test_11_spatial_c2_floor_primal_ad_parity_and_boundary_jump_derivative() {
     let hs = 1e-7_f64;
     let fd_dsig = (eval_f64(sig_s + hs, jmp_s) - eval_f64(sig_s - hs, jmp_s)) / (2.0 * hs);
     let fd_djmp = (eval_f64(sig_s, jmp_s + hs) - eval_f64(sig_s, jmp_s - hs)) / (2.0 * hs);
+    // The drift-aware grid has much smaller curvature. The price difference
+    // at 1e-7 approaches solver roundoff, so also difference gradients there.
+    let h2 = 2.5e-6;
     let fd_d2sig =
-        (eval_f64(sig_s + hs, jmp_s) - 2.0 * vs_f64 + eval_f64(sig_s - hs, jmp_s)) / (hs * hs);
+        (eval_f64(sig_s + h2, jmp_s) - 2.0 * vs_f64 + eval_f64(sig_s - h2, jmp_s)) / (h2 * h2);
     let fd_d2jmp =
-        (eval_f64(sig_s, jmp_s + hs) - 2.0 * vs_f64 + eval_f64(sig_s, jmp_s - hs)) / (hs * hs);
+        (eval_f64(sig_s, jmp_s + h2) - 2.0 * vs_f64 + eval_f64(sig_s, jmp_s - h2)) / (h2 * h2);
+    for (i, row) in vs_d2.d2.iter().enumerate() {
+        let gradient = |bump: f64| {
+            let mut bumped = m_small_d2.clone();
+            if i == 0 {
+                bumped.spread_factor.volatility += Dual2::from_value(bump);
+            } else {
+                bumped.spread_factor.default_jump += Dual2::from_value(bump);
+            }
+            solve_markov_loss_distribution(&bumped, 2., &solver)
+                .unwrap()
+                .expected_portfolio_loss
+                .d1
+        };
+        let (up, down) = (gradient(hs), gradient(-hs));
+        for (j, hessian) in row.iter().enumerate() {
+            let fd = (up[j] - down[j]) / (2. * hs);
+            assert!((hessian - fd).abs() < 1e-5 * fd.abs().max(1.));
+        }
+    }
     assert!(
         (vs_d2.d1[0] - fd_dsig).abs() < 1e-6 * fd_dsig.abs().max(1e-3),
         "C^2 floor d1[sigma] mismatch: ad={:.8e} fd={fd_dsig:.8e}",
@@ -2944,6 +3032,16 @@ fn test_13_bermudan_alignment_small_horizons_config_validation_and_mc_ou_decay()
     )
     .unwrap();
     assert!(berm.npv.is_finite() && berm.npv > 0.0);
+    for near in [1. - 5e-13, 1. + 5e-13] {
+        let snapped = price_markov_tranche_swaption(
+            &model,
+            &make_swaption(vec![0.5, near, 1.5], vec![1.0, 1.5, 2.0]),
+            &disc,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(snapped.npv, berm.npv);
+    }
 
     // 13B. Small horizons (1e-13) and nearest-knot selection (expiry = 5e-12 in (1e-12, 1e-11]).
     let snap_tiny = solve_markov_loss_distribution(&model, 1e-13, &cfg).unwrap();
@@ -3342,4 +3440,593 @@ fn test_14_mc_event_cap_and_close_knot_exact_grid_index_matching() {
             tr.npv
         );
     }
+}
+
+#[test]
+fn one_name_calibration_recovers_the_log_survival_hazard() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let base = MarkovLossBaseSpec {
+        pool_size: 1,
+        spread_factor: SpreadFactorParams::deterministic(),
+        downturn_lgd: DownturnLgdSpec::constant(J::from_f64(0.4)),
+    };
+    let target = MarkovEtlSliceTarget {
+        maturity: 1.,
+        detachments: vec![0.9],
+        base_expected_tranche_losses: vec![J::variable(Dual2::variable(0.1, 0))],
+        index_expected_loss: None,
+    };
+    let cfg = MarkovSliceCalibrationConfig {
+        solver: MarkovLossSolverConfig::pure_birth_1d(8),
+        ..Default::default()
+    };
+    let fit = calibrate_markov_local_contagion_slices(&base, &[target], &cfg).unwrap();
+    // At 60% LGD the 0–90% tranche bears the entire default loss.
+    // h = -log(1 - ETL / 0.6), up to the forward solver's time error.
+    let h = fit.calibrated_model.slices[0].rates_by_default_count[0];
+    assert!((h.v.val + (-0.1_f64 / 0.6).ln_1p()).abs() < 1e-12);
+    assert!((h.dv.val - 2.).abs() < 1e-11);
+    assert!((h.dv.d1[0] - 4.).abs() < 1e-9);
+    assert!((h.dv.d2[0][0] - 16.).abs() < 1e-7, "{h:?}");
+    assert!(fit.residuals[0].dv.d2[0][0].abs() < 1e-10);
+}
+
+#[test]
+fn overdetermined_smile_carries_the_inner_slice_curvature() {
+    fn solve<T: Real>(p: T) -> T {
+        let c = T::from_f64;
+        let mut model = MarkovLossSmileModel::homogeneous_binomial(6, c(0.03), c(0.40), 2.);
+        model.spread_factor = SpreadFactorParams {
+            mean_reversion: c(0.45),
+            volatility: c(0.40),
+            default_jump: c(0.05),
+            initial_factor: c(0.),
+            link: SpreadFactorLink::Exponential,
+        };
+        let slices = [MarkovEtlSliceTarget {
+            maturity: 2.,
+            detachments: vec![0.20],
+            base_expected_tranche_losses: vec![c(0.035)],
+            index_expected_loss: None,
+        }];
+        let cfg = MarkovSmileCalibrationConfig {
+            slice_cfg: MarkovSliceCalibrationConfig {
+                solver: MarkovLossSolverConfig {
+                    x_grid_points: 7,
+                    time_steps_per_year: 4,
+                    positivity_cfl_cap: None,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            calibrate_jump: false,
+            ..Default::default()
+        };
+        let discount = MarkovDiscountCurve::Flat { rate: c(0.02) };
+        let quotes = [(0.014, c(1.7)), (0.025, p)].map(|(k, y)| MarkovCdxOptionQuote {
+            side: MarkovOptionSide::Payer,
+            strike_spread: c(k),
+            target_price: y,
+            weight: c(1.),
+        });
+        let r = calibrate_markov_cdx_option_smile(
+            &model,
+            0.5,
+            &[1., 1.5, 2.],
+            &[],
+            c(100.),
+            true,
+            true,
+            &quotes,
+            &discount,
+            Some(&slices),
+            &cfg,
+        )
+        .unwrap();
+        // Two quotes for one parameter imply a nonzero residual. The second
+        // derivative of the optimum thus uses third derivatives of slice prices.
+        assert!(r.option_max_abs_error.val() > 0.01);
+        assert!(r.slice_max_abs_error.unwrap().val() < 1e-10);
+        r.calibrated_volatility
+    }
+
+    let p = 1.1;
+    let y = solve(Dual2::<1>::variable(p, 0));
+    let h = 2e-5;
+    let up = solve(Dual2::<1>::variable(p + h, 0));
+    let down = solve(Dual2::<1>::variable(p - h, 0));
+    assert!((y.d1[0] - (up.val - down.val) / (2. * h)).abs() < 2e-8);
+    assert!((y.d2[0][0] - (up.d1[0] - down.d1[0]) / (2. * h)).abs() < 2e-7);
+    let third = solve(ql_ad::Jet1::<Dual2<1>>::variable(Dual2::variable(p, 0)))
+        .dv
+        .d2[0][0];
+    assert!((third - (up.d2[0][0] - down.d2[0][0]) / (2. * h)).abs() < 2e-6);
+
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(p));
+    let v = solve(x);
+    let tape = guard.stop().unwrap();
+    let (price, grad, hess) = tape.value_grad_and_hessian(&v, &[x]);
+    assert!((price - y.val).abs() < 1e-12);
+    assert!((grad[0] - y.d1[0]).abs() < 1e-11);
+    assert!((hess[0][0] - y.d2[0][0]).abs() < 1e-10);
+}
+
+#[test]
+fn one_node_follows_the_deterministic_ou_clock() {
+    // One-name survival is exp(-0.2 * ∫ exp(beta * X0 * exp(-k t)) dt).
+    // Independent high-precision quadrature, differentiating under the integral.
+    let cfg = MarkovLossSolverConfig::pure_birth_1d(64);
+    for (x0, beta_x, k, p, dp, ddp) in [
+        (
+            1.,
+            1.,
+            1.,
+            0.3179443761319099,
+            -0.0639157683150345,
+            0.0493444103260325,
+        ),
+        (
+            -2.,
+            0.5,
+            1.,
+            0.10237812366036395,
+            0.02731800250468675,
+            -0.009752162059488503,
+        ),
+        (
+            1.,
+            1.,
+            0.,
+            0.4193785977026369,
+            -0.1578292607079331,
+            0.16753657313909417,
+        ),
+        (
+            -2.,
+            0.5,
+            1e-14,
+            0.07093436203460769,
+            0.03417841477062981,
+            -0.0012573536125946772,
+        ),
+        (
+            1.,
+            1.,
+            250.,
+            0.1821319976504373,
+            -3.449183999687053e-6,
+            2.757892579905179e-8,
+        ),
+    ] {
+        let c = Dual2::<1>::from_value;
+        let mut model = MarkovLossSmileModel::homogeneous_binomial(1, c(0.2), c(0.4), 1.);
+        model.spread_factor.initial_factor = c(x0);
+        model.spread_factor.link = SpreadFactorLink::ScaledExponential { beta_x };
+        model.spread_factor.mean_reversion = Dual2::variable(k, 0);
+        let snap = solve_markov_loss_distribution(&model, 1., &cfg).unwrap();
+        let q = snap.expected_default_count;
+        assert!((q.val - p).abs() < 5e-13, "{q:?}");
+        assert!((q.d1[0] - dp).abs() < 5e-13, "{q:?}");
+        assert!((q.d2[0][0] - ddp).abs() < 5e-13, "{q:?}");
+        assert!((snap.x_grid[0].val - x0 * (-k).exp()).abs() < 2e-15);
+        let terminal = evaluate_markov_backward_terminal(
+            &model,
+            &MarkovDiscountCurve::Flat { rate: c(0.) },
+            1.,
+            &[c(0.), c(1.)],
+            &cfg,
+        )
+        .unwrap();
+        assert!((terminal.value_at_zero.val - p).abs() < 5e-13);
+        assert!(terminal.tower_law_error.val < 1e-13);
+    }
+    let mut model = MarkovLossSmileModel::homogeneous_binomial(1, 0.2, 0.4, 1.);
+    model.spread_factor.initial_factor = 1.;
+    model.spread_factor.mean_reversion = 1.;
+    let snap = solve_markov_loss_distribution(&model, 1., &Default::default()).unwrap();
+    assert_eq!(
+        snap.x_grid.len(),
+        MarkovLossSolverConfig::default().x_grid_points
+    );
+    assert!((snap.expected_default_count - 0.3179443761319099).abs() < 0.01);
+    let mc = simulate_markov_loss_mc(
+        &model,
+        &MarkovMcConfig {
+            solver_cfg: cfg,
+            horizon: 1.,
+            num_paths: 10000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((mc.mean_default_count - 0.3179443761319099).abs() < 4. * mc.se_default_count);
+    assert!((mc.mean_spread_factor - (-1_f64).exp()).abs() < 2e-13);
+    assert_eq!(mc.se_spread_factor, 0.);
+}
+
+#[test]
+fn adjacent_markov_slices_keep_their_own_intensity() {
+    let cfg = MarkovLossSolverConfig::pure_birth_1d(12);
+    for (a, b) in [(0., 1e-16), (1., 1_f64.next_up()), (1., 1. + 5e-13)] {
+        let rate = 0.1 / (b - a);
+        let mut model = MarkovLossSmileModel::homogeneous_binomial(1, rate, 0.4, b);
+        if a > 0. {
+            model.slices.insert(
+                0,
+                LocalIntensitySlice {
+                    maturity: a,
+                    rates_by_default_count: vec![0.],
+                },
+            );
+        }
+        let snapshots = solve_markov_loss_distributions_at_times(&model, &[b, a], &cfg).unwrap();
+        assert_eq!(snapshots[1].expected_default_count, 0.);
+        let expected = -(-0.1_f64).exp_m1();
+        assert!((snapshots[0].expected_default_count - expected).abs() < 2e-10);
+        let mc = simulate_markov_loss_mc(
+            &model,
+            &MarkovMcConfig {
+                solver_cfg: cfg.clone(),
+                horizon: b,
+                num_paths: 5000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!((mc.mean_default_count - expected).abs() < 4. * mc.se_default_count);
+    }
+}
+
+#[test]
+fn markov_mc_keeps_ou_variance_and_rejects_nonfinite_rates() {
+    let mut m = MarkovLossSmileModel::homogeneous_binomial(1, 0., 0.4, 1.);
+    let mut cfg = MarkovMcConfig {
+        mode: MarkovMcMode::ContinuousJumpDiffusion {
+            time_steps_per_year: 1,
+        },
+        num_paths: 10000,
+        horizon: 1e-7,
+        ..Default::default()
+    };
+    m.spread_factor.mean_reversion = 1e-10;
+    m.spread_factor.volatility = 1.;
+    let mc = simulate_markov_loss_mc(&m, &cfg).unwrap();
+    assert!((mc.se_spread_factor / 1e-11_f64.sqrt() - 1.).abs() < 0.03);
+    m.spread_factor = SpreadFactorParams {
+        initial_factor: 1e308,
+        link: SpreadFactorLink::ScaledExponential { beta_x: 1e-308 },
+        ..SpreadFactorParams::deterministic()
+    };
+    let mc = simulate_markov_loss_mc(&m, &cfg).unwrap();
+    assert_eq!((mc.mean_spread_factor, mc.se_spread_factor), (1e308, 0.));
+    m.slices[0].rates_by_default_count[0] = f64::MAX;
+    for mode in [cfg.mode, MarkovMcMode::ExactCtmcGillespie] {
+        cfg.mode = mode;
+        cfg.solver_cfg = MarkovLossSolverConfig::pure_birth_1d(1);
+        assert!(matches!(
+            simulate_markov_loss_mc(&m, &cfg),
+            Err(MarkovLossSmileError::NonFiniteResult(_))
+        ));
+    }
+}
+
+#[test]
+fn saturated_markov_layer_keeps_its_width_and_detachment_tie() {
+    let c = Dual::<1>::from_value;
+    let m = MarkovLossSmileModel::homogeneous_binomial(1, c(0.2), c(0.4), 1.);
+    let s =
+        solve_markov_loss_distribution(&m, 1., &MarkovLossSolverConfig::pure_birth_1d(64)).unwrap();
+    let loss = s.cumulative_losses[1].val;
+    let p = s.default_count_pmf[1].val;
+    for d in [1e-18, loss.next_down(), loss, loss.next_up()] {
+        let etl = s.expected_tranche_loss(c(0.), Dual::variable(d, 0));
+        assert_eq!(etl.val, p * loss.min(d));
+        assert_eq!(etl.d[0], if d <= loss { p } else { 0. });
+    }
+}
+
+#[test]
+fn spread_iv_round_trips_small_positive_time_values() {
+    for side in [MarkovOptionSide::Payer, MarkovOptionSide::Receiver] {
+        let call = side == MarkovOptionSide::Payer;
+        for (f, t, sigma) in [(0.02, 1., 1e-13), (0.02, 1e-8, 100.), (1e-100, 1., 0.2)] {
+            let price = ql_vol::black76_price(f, f, sigma, t, 4., call);
+            let iv = invert_black_spread_implied_vol(side, f, f, 4., t, price).unwrap();
+            assert!((iv / sigma - 1.).abs() < 2e-13);
+        }
+        let p = Dual2::<1>::variable(1e-16, 0);
+        let z = Dual2::from_value(0.);
+        let iv =
+            invert_bachelier_spread_implied_vol(side, z, z, Dual2::from_value(4.), 1., p).unwrap();
+        let slope = std::f64::consts::TAU.sqrt() / 4.;
+        assert!((iv.val / p.val - slope).abs() < 2e-15);
+        assert!((iv.d1[0] - slope).abs() < 2e-15);
+        assert_eq!(iv.d2[0][0], 0.);
+        assert!(matches!(
+            invert_black_spread_implied_vol(side, 0.02, 0.02, 4., 1., 0.),
+            Err(MarkovLossSmileError::ArbitrageViolation(_))
+        ));
+        assert!(matches!(
+            invert_black_spread_implied_vol(side, 0.02, 0.02, 4., 1., 0.08),
+            Err(MarkovLossSmileError::ArbitrageViolation(_))
+        ));
+    }
+}
+
+#[test]
+fn scaled_markov_units_leave_cash_and_deterministic_state_representable() {
+    let mut m = MarkovLossSmileModel::homogeneous_binomial(1, 0., 0.4, 1.);
+    let cfg = MarkovLossSolverConfig::pure_birth_1d(8);
+    let price = |n| {
+        price_markov_cdo_tranche(
+            &m,
+            &MarkovCdoTrancheSpec {
+                side: ProtectionSide::Buyer,
+                notional: n,
+                attachment: 0.,
+                detachment: 0.05,
+                start_time: 0.,
+                forward_convention: ForwardTrancheConvention::SpotAttachmentForwardWindow,
+                payment_times: vec![1.],
+                accrual_fractions: vec![],
+                running_spread: 2.,
+                upfront_fraction: 2.,
+                settles_accrual: true,
+            },
+            &MarkovDiscountCurve::Flat { rate: 0. },
+            &cfg,
+        )
+        .unwrap()
+    };
+    let unit = price(1.);
+    let large = price(1e308);
+    assert!((large.npv / 1e308 - unit.npv).abs() < 2e-15);
+    assert!((large.scheduled_premium_pv / 1e308 - unit.scheduled_premium_pv).abs() < 2e-15);
+    assert!((large.upfront_pv / 1e308 - unit.upfront_pv).abs() < 2e-15);
+
+    m.spread_factor.initial_factor = 1e300;
+    m.spread_factor.link = SpreadFactorLink::ScaledExponential { beta_x: 1e-300 };
+    m.spread_factor.mean_reversion = 750.;
+    let expected = (1e300 * (-375_f64).exp()) * (-375_f64).exp();
+    let terminal = solve_markov_loss_distribution(&m, 1., &cfg).unwrap();
+    assert!((terminal.x_grid[0] / expected - 1.).abs() < 5e-15);
+    let c = Dual2::<1>::from_value;
+    let mut live = MarkovLossSmileModel::homogeneous_binomial(1, c(0.), c(0.4), 1.);
+    live.spread_factor.initial_factor = c(1e300);
+    live.spread_factor.link = m.spread_factor.link;
+    live.spread_factor.mean_reversion = Dual2::variable(750., 0);
+    let x = solve_markov_loss_distribution(&live, 1., &cfg)
+        .unwrap()
+        .x_grid[0];
+    assert!((x.d1[0] / expected + 1.).abs() < 5e-15);
+    assert!((x.d2[0][0] / expected - 1.).abs() < 5e-15);
+    for mode in [
+        MarkovMcMode::ExactCtmcGillespie,
+        MarkovMcMode::ContinuousJumpDiffusion {
+            time_steps_per_year: 1,
+        },
+    ] {
+        let v = simulate_markov_loss_mc(
+            &m,
+            &MarkovMcConfig {
+                solver_cfg: cfg.clone(),
+                mode,
+                horizon: 1.,
+                num_paths: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!((v.mean_spread_factor / expected - 1.).abs() < 5e-15);
+    }
+}
+
+#[test]
+fn forward_protection_survives_when_both_cumulative_losses_round_to_the_limit() {
+    // One surviving name in (1,1.1] pays 60% of face. The terminal
+    // balance is small enough that subtracting cumulative losses loses it.
+    let cfg = MarkovLossSolverConfig::pure_birth_1d(512);
+    for h in [30., 40.] {
+        let n = 1e20;
+        let model = MarkovLossSmileModel::homogeneous_binomial(1, h, 0.4, 1.1);
+        let disc = MarkovDiscountCurve::Flat { rate: 0. };
+        let index = price_markov_index_cds(
+            &model,
+            &MarkovIndexCdsSpec {
+                side: ProtectionSide::Buyer,
+                notional: n,
+                start_time: 1.,
+                payment_times: vec![1.1],
+                accrual_fractions: vec![0.1],
+                running_spread: 0.,
+                settles_accrual: false,
+            },
+            &disc,
+            &cfg,
+        )
+        .unwrap();
+        let protection = n * 0.6 * (-h).exp() * (-(-0.1 * h).exp_m1());
+        let premium = n * 0.1 * (-1.1 * h).exp();
+        let check = |x: f64, y: f64| assert!((x / y - 1.).abs() < 1e-9, "{x:e} {y:e}");
+        check(index.protection_leg_pv, protection);
+        check(index.risky_annuity, premium);
+        check(index.fair_spread, protection / premium);
+        let layer = price_markov_cdo_tranche(
+            &model,
+            &MarkovCdoTrancheSpec {
+                side: ProtectionSide::Buyer,
+                notional: n,
+                attachment: 0.,
+                detachment: 0.6,
+                start_time: 1.,
+                forward_convention: ForwardTrancheConvention::SpotAttachmentForwardWindow,
+                payment_times: vec![1.1],
+                accrual_fractions: vec![0.1],
+                running_spread: 0.,
+                upfront_fraction: 0.,
+                settles_accrual: false,
+            },
+            &disc,
+            &cfg,
+        )
+        .unwrap();
+        check(layer.protection_leg_pv, protection);
+        check(layer.risky_annuity, 0.6 * premium);
+        check(layer.expected_tranche_loss_at_maturity, protection / n);
+    }
+}
+
+#[test]
+fn coarse_loss_steps_retain_nonnegative_probabilities_and_duality() {
+    // At 125 names, one year and a 5% hazard the old signed sum had
+    // total mass one despite a default-count probability of -1.68%.
+    let cfg = MarkovLossSolverConfig::pure_birth_1d(1);
+    let pool = 125;
+    let rate = 0.05;
+    let mut model = MarkovLossSmileModel::homogeneous_binomial(pool, rate, 0.4, 1.);
+    let exact = exact_binomial_pmf(pool, rate, 1.);
+    let snap = solve_markov_loss_distribution(&model, 1., &cfg).unwrap();
+    assert!(snap.min_probability >= 0.);
+    assert!((snap.total_mass - 1.).abs() < 1e-14);
+    for (p, q) in snap.default_count_pmf.iter().zip(exact) {
+        assert!((p - q).abs() < 2e-14, "{p:e} vs {q:e}");
+    }
+    let area = snap.expected_base_tranche_loss(0.03);
+    assert!(
+        (area + snap.expected_tranche_loss(0.03, 1.) - snap.expected_portfolio_loss).abs() < 1e-15
+    );
+
+    // Check an uncapped 2D step with diffusion and nonzero jump splitting.
+    model.spread_factor.volatility = 0.2;
+    model.spread_factor.default_jump = 0.09;
+    model.spread_factor.mean_reversion = 0.5;
+    let disc = MarkovDiscountCurve::Flat { rate: 0.03 };
+    for integrator in [cfg.integrator, MarkovTimeIntegrator::LawsonSwayneDirk2] {
+        let cfg = MarkovLossSolverConfig {
+            x_grid_points: 7,
+            integrator,
+            ..cfg.clone()
+        };
+        let snap = solve_markov_loss_distribution(&model, 1., &cfg).unwrap();
+        assert!(snap.min_probability >= 0.);
+        assert!((snap.total_mass - 1.).abs() < 2e-13);
+        let payoff: Vec<_> = (0..snap.joint_probabilities.len())
+            .map(|i| (i % 31) as f64 / 31.)
+            .collect();
+        let backward = evaluate_markov_backward_terminal(&model, &disc, 1., &payoff, &cfg).unwrap();
+        assert!(backward.tower_law_error < 1e-13);
+    }
+}
+
+#[test]
+fn uniformized_loss_clock_preserves_zero_hazard_risk_and_step_boundaries() {
+    let c = Dual2::<1>::from_value;
+    let cfg = MarkovLossSolverConfig::pure_birth_1d(1);
+    for (t, r) in [
+        (1., 0.),
+        (1., 0.4),
+        (1., 1. - 1e-12),
+        (1., 1.),
+        (1., 1. + 1e-12),
+        (1e-308, 0.1),
+    ] {
+        let rate = Dual2::<1>::variable(r, 0);
+        let model = MarkovLossSmileModel::homogeneous_binomial(16, rate / t, c(0.4), t);
+        let snap = solve_markov_loss_distribution(&model, t, &cfg).unwrap();
+        let no_default = (-rate * 16.).exp();
+        let defaults = (c(1.) - (-rate).exp()) * 16.;
+        for (x, y) in [
+            (snap.default_count_pmf[0], no_default),
+            (snap.expected_default_count, defaults),
+            (snap.total_mass, c(1.)),
+        ] {
+            for (lhs, rhs) in [(x.val, y.val), (x.d1[0], y.d1[0]), (x.d2[0][0], y.d2[0][0])] {
+                assert!(
+                    (lhs - rhs).abs() < 1e-12 * rhs.abs().max(1.),
+                    "{t:e} {r:e} {lhs:e} vs {rhs:e}"
+                );
+            }
+        }
+        let mut payoff = vec![c(0.); 17];
+        payoff[0] = c(1.);
+        let back = evaluate_markov_backward_terminal(
+            &model,
+            &MarkovDiscountCurve::Flat { rate: c(0.) },
+            t,
+            &payoff,
+            &cfg,
+        )
+        .unwrap();
+        assert!((back.value_at_zero.d2[0][0] - no_default.d2[0][0]).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn excessive_markov_exit_rates_are_typed_and_restore_the_tape() {
+    let _guard = TapeScope::guard_with_capacity(2048);
+    let rate = TapeScope::with_active(|t| t.input(1e12));
+    let model = MarkovLossSmileModel::homogeneous_binomial(4, rate, TapeVar::from_f64(0.4), 1.);
+    let before = TapeScope::with_active(|t| t.len());
+    let mut cfg = MarkovLossSolverConfig::pure_birth_1d(1);
+    for integrator in [cfg.integrator, MarkovTimeIntegrator::LawsonSwayneDirk2] {
+        cfg.integrator = integrator;
+        assert!(matches!(
+            solve_markov_loss_distribution(&model, 1., &cfg),
+            Err(MarkovLossSmileError::GridCapExceeded(_))
+        ));
+        assert_eq!(before, TapeScope::with_active(|t| t.len()));
+    }
+}
+
+#[test]
+fn three_node_diffusion_does_not_depend_on_the_spread_units() {
+    // At zero drift and dx = sigma the two outer nodes each carry
+    // (1-exp(-1.5 t))/3, regardless of the scale of the spread axis.
+    let c = Dual2::<1>::from_value;
+    let vol = Dual2::<1>::variable(1., 0);
+    let expected = (c(1.) - (-vol * vol * 1.5).exp()) / 3.;
+    for dx in [1e-180, 1., 1e180] {
+        let mut m = MarkovLossSmileModel::homogeneous_binomial(1, c(0.), c(0.4), 1.);
+        m.spread_factor.volatility = vol * dx;
+        m.spread_factor.link = SpreadFactorLink::ScaledExponential { beta_x: 1e-180 };
+        let cfg = MarkovLossSolverConfig {
+            x_grid_points: 3,
+            x_bounds: Some((-dx, dx)),
+            ..MarkovLossSolverConfig::pure_birth_1d(1)
+        };
+        let p = solve_markov_loss_distribution(&m, 1., &cfg).unwrap();
+        for j in [0, 2] {
+            let error = p.joint_probabilities[j] - expected;
+            assert!(
+                error.val.abs() < 1e-14
+                    && error.d1[0].abs() < 1e-14
+                    && error.d2[0][0].abs() < 1e-13,
+                "{dx:e} {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stiff_default_steps_keep_subnormal_probabilities_nonnegative() {
+    // At 500 per year the DIRK stage enters the subnormal range.
+    // The true survival is still representable by the exponential solver.
+    let model = MarkovLossSmileModel::homogeneous_binomial(1, 500., 0.4, 1.);
+    let mut cfg = MarkovLossSolverConfig::pure_birth_1d(1);
+    let exact = (-500_f64).exp();
+    let result = solve_markov_loss_distribution(&model, 1., &cfg).unwrap();
+    assert!((result.default_count_pmf[0] / exact - 1.).abs() < 1e-12);
+    cfg.integrator = MarkovTimeIntegrator::LawsonSwayneDirk2;
+    let coarse = solve_markov_loss_distribution(&model, 1., &cfg).unwrap();
+    assert!(coarse.min_probability >= 0. && (coarse.total_mass - 1.).abs() < 1e-13);
+    let v = evaluate_markov_backward_terminal(
+        &model,
+        &MarkovDiscountCurve::Flat { rate: 0. },
+        1.,
+        &[1., 0.],
+        &cfg,
+    )
+    .unwrap();
+    assert!(v.value_at_zero >= 0. && v.tower_law_error < 1e-13);
 }

@@ -1,16 +1,133 @@
 use ql_ad::{Dual2, Real, TapeVar};
 use ql_curves::{
-    DepositInstrument, DiscountCurve, DiscountedIrsMultiHelper, FraInstrument,
-    GenericMultiCurveResidual, GlobalBootstrap, GlobalBootstrapOptions, IrsSwapInstrument,
-    MultiCurveHelper, MultiCurveJet2Evaluator, MultiCurveSystem, OisSwapInstrument,
-    SingleCurveMultiAdapter, TenorBasisMultiHelper, YieldTermStructure, ZeroSpreadedCurve,
-    fn_multicurve_helper,
+    BootstrapError, CalibratedMeetingJumpOisCurve, DepositInstrument, DiscountCurve,
+    DiscountedIrsMultiHelper, FraInstrument, GenericMultiCurveResidual, GlobalBootstrap,
+    GlobalBootstrapOptions, IrsSwapInstrument, MultiCurveHelper, MultiCurveJet2Evaluator,
+    MultiCurveSystem, OisSwapInstrument, SingleCurveMultiAdapter, TenorBasisMultiHelper,
+    YieldTermStructure, ZeroSpreadedCurve, fn_multicurve_helper,
 };
 use ql_time::{Date, DayCounter, Frequency, Period};
 use std::sync::Arc;
 
 fn ymd(y: i32, m: u8, d: u8) -> Date {
     Date::from_ymd(y, m, d).unwrap()
+}
+
+#[test]
+fn aligned_floating_coupons_telescope_across_day_counts() {
+    let start = ymd(2023, 1, 1);
+    let end = ymd(2024, 1, 1);
+    let df = Dual2::<1>::variable(0.95, 0);
+    let curve = DiscountCurve::new(start, vec![1.], vec![df]);
+    let swap = IrsSwapInstrument {
+        start,
+        end,
+        fixed_rate: 0.,
+        frequency: Frequency::Annual,
+        day_counter: DayCounter::Thirty360Euro,
+    };
+    let helper = DiscountedIrsMultiHelper::new(0, 0, swap)
+        .with_float_leg(Frequency::Semiannual, DayCounter::Act360)
+        .with_curve_day_counter(DayCounter::Act365Fixed);
+    let basis = TenorBasisMultiHelper::new(
+        0,
+        0,
+        0,
+        0,
+        start,
+        end,
+        Frequency::Quarterly,
+        Frequency::Semiannual,
+        0.,
+        DayCounter::Act365Fixed,
+    )
+    .with_leg_day_counters(DayCounter::Act360, DayCounter::Act365Fixed);
+
+    // Each aligned floating payment discounts to D(start) - D(end).
+    for difference in [
+        helper.par_rate(&curve, &curve) - (1. - df) / df,
+        basis.par_spread(&curve, &curve, &curve),
+    ] {
+        assert!(difference.val.abs() < 1e-14, "{difference:?}");
+        assert!(difference.d1[0].abs() < 1e-14);
+        assert!(difference.d2[0][0].abs() < 1e-14);
+    }
+
+    // A quoted spread still accrues on the second leg's own day count.
+    let leg_a = DiscountCurve::new(start, vec![1.], vec![0.94]);
+    let leg_b = DiscountCurve::new(start, vec![1.], vec![0.97]);
+    let bullet = TenorBasisMultiHelper {
+        freq_a: Frequency::Once,
+        freq_b: Frequency::Once,
+        day_counter_b: DayCounter::Act360,
+        ..basis
+    };
+    let expected = (1. / 0.94 - 1. / 0.97) * 360. / 365.;
+    assert!((bullet.par_spread(&leg_a, &leg_b, &leg_a) - expected).abs() < 1e-14);
+
+    // Missing bond reference periods still invalidate a floating accrual.
+    let invalid = helper.with_float_leg(Frequency::Semiannual, DayCounter::Act365FixedCanadian);
+    assert!(invalid.par_rate(&curve, &curve).val.is_nan());
+}
+
+#[test]
+fn meeting_jump_at_previous_maturity_preserves_its_discount() {
+    let r = 0.03_f64;
+    let (a, b) = (0.006, -0.002);
+    let p1 = (-r - 0.5 * a).exp();
+    let p2 = p1 * (-0.5 * (r + a + b)).exp();
+    let annuity = p1 + 0.5 * p2;
+    let quotes = [1. / p1 - 1., (1. - p2) / annuity];
+    let fit = |second| {
+        CalibratedMeetingJumpOisCurve::bootstrap_from_ois_swaps(
+            Date::EPOCH,
+            r,
+            &[0.5, second],
+            &[1., 1.5],
+            &quotes,
+        )
+    };
+    assert!(matches!(fit(0.99), Err(BootstrapError::InvalidInput)));
+    let calibrated = fit(1.).unwrap();
+    assert!((calibrated.curve.meeting_jumps[0] - a).abs() < 1e-14);
+    assert!((calibrated.curve.meeting_jumps[1] - b).abs() < 1e-14);
+    let risk = calibrated.sensitivity.jvp(&[0., 1.]);
+    assert!(risk[0].abs() < 1e-14);
+    assert!((risk[1] - annuity / (0.5 * p2 * (1. + 0.5 * quotes[1]))).abs() < 1e-13);
+}
+
+#[test]
+fn meeting_jump_short_coupon_retains_the_quote_and_its_sensitivity() {
+    let (r, q) = (0.03_f64, 0.04_f64);
+    for maturity in [1e-15, 1e-8, 0.25] {
+        let calibrated = CalibratedMeetingJumpOisCurve::bootstrap_from_ois_swaps(
+            Date::EPOCH,
+            r,
+            &[0.5 * maturity],
+            &[maturity],
+            &[q],
+        )
+        .unwrap();
+        let zero = (q * maturity).ln_1p() / maturity;
+        assert!((calibrated.curve.meeting_jumps[0] - 2. * (zero - r)).abs() < 1e-14);
+        assert!((calibrated.curve.zero_rate(maturity) - zero).abs() < 1e-14);
+        let risk = calibrated.sensitivity.jvp(&[1.])[0];
+        assert!((risk - 2. / (1. + q * maturity)).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn meeting_jump_can_bracket_a_long_annual_swap_without_overflow() {
+    let r = 0.03_f64;
+    let calibrated = CalibratedMeetingJumpOisCurve::bootstrap_from_ois_swaps(
+        Date::EPOCH,
+        r,
+        &[1.],
+        &[400.],
+        &[r.exp_m1()],
+    )
+    .unwrap();
+    assert!(calibrated.curve.meeting_jumps[0].abs() < 1e-14);
 }
 
 #[test]
@@ -118,10 +235,14 @@ fn cyclic_three_curve_ois_3m_6m_matches_cpp_quantlib_nodes_and_cross_jacobians()
         .copied()
         .map(|x| Dual2::<1>::variable(x, 0))
         .collect();
-    assert_eq!(
-        sys.split_ad_curves(&nodes).unwrap(),
-        sys.to_ad_curves(&nodes)
-    );
+    let split = sys.split_ad_curves(&nodes).unwrap();
+    let direct = sys.to_ad_curves(&nodes);
+    assert_eq!(split, direct);
+    for (a, b) in split.iter().zip(&direct) {
+        for (x, y) in a.discounts.iter().zip(&b.discounts) {
+            assert_eq!(x.into_parts(), y.into_parts());
+        }
+    }
 
     // The last two cases preserve individual curve widths but skip a node.
     for (len, offsets) in [
@@ -529,6 +650,46 @@ fn closed_three_curve_xccy_loop_and_live_quote_hessian_match_recalibration_fd() 
 }
 
 #[test]
+fn deposit_and_fra_helpers_require_a_live_ordered_accrual() {
+    use ql_curves::{SingleCurveHelper, bootstrap_piecewise_curve_helpers};
+    let reference = ymd(2025, 1, 31);
+    let end = reference.add_days(180);
+    for (start, maturity) in [
+        (reference.add_days(-1), end),
+        (end.add_days(1), end),
+        (end, end),
+        (reference, end),
+        (reference.add_days(10), end),
+    ] {
+        let dc = DayCounter::Act360IncludeLast;
+        let deposit = DepositInstrument::new(start, maturity, 0.05, dc.clone());
+        let fra = FraInstrument {
+            fixing_start: start,
+            fixing_end: maturity,
+            quote: 0.05,
+            day_counter: dc,
+        };
+        for helper in [&deposit as &dyn SingleCurveHelper, &fra] {
+            let single = bootstrap_piecewise_curve_helpers(reference, &[helper]);
+            let multi = MultiCurveSystem::from_helpers(
+                reference,
+                1,
+                &[SingleCurveMultiAdapter::from_ref(0, helper)],
+            );
+            if start < reference || start >= maturity {
+                assert!(single.is_err());
+                assert!(multi.is_err());
+            } else {
+                for curve in [&single.unwrap(), &multi.unwrap().curves[0]] {
+                    assert!((deposit.par_rate(curve) - deposit.quote).abs() < 1e-12);
+                    assert!((fra.par_rate(curve) - fra.quote).abs() < 1e-12);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn global_bootstrap_options_smoothness_weights_and_red_team_guards() {
     let today = ymd(2025, 1, 15);
     let dc = DayCounter::Act365Fixed;
@@ -558,6 +719,16 @@ fn global_bootstrap_options_smoothness_weights_and_red_team_guards() {
     let expected_rate = (0.01 * 0.01 + 0.81 * 0.02) / 0.82;
     let implied_rate = d1.par_rate(&sys_ls.curves[0]);
     assert!((implied_rate - expected_rate).abs() < 1e-12);
+    for scale in [1e-6, 1e8] {
+        let scaled = GlobalBootstrapOptions {
+            instrument_weights: vec![0.1 * scale, 0.9 * scale],
+            ..opts_ls.clone()
+        };
+        let sys =
+            MultiCurveSystem::from_helpers_with_options(today, 1, &[&a1, &a2], &scaled).unwrap();
+        assert!((d1.par_rate(&sys.curves[0]) - expected_rate).abs() < 1e-12);
+        assert!((sys.jacobian_dtheta_dq() - sys_ls.jacobian_dtheta_dq()).amax() < 1e-12);
+    }
     // Checked square IFT quote Hessian declines non-square fit cleanly
     assert!(sys_ls.try_value_par_dv01_and_gamma(|n| n[0]).is_err());
 
@@ -640,11 +811,160 @@ fn global_bootstrap_options_smoothness_weights_and_red_team_guards() {
 }
 
 #[test]
+fn overnight_rows_do_not_mask_a_long_ois_correction() {
+    let start = ymd(2026, 1, 2);
+    let end = start.add_months(360, false);
+    let dc = DayCounter::Act365Fixed;
+    let tau = dc.year_fraction(start, end, None, None);
+    let fit = |weight, rate, max_iterations| {
+        let deposit = |q| {
+            SingleCurveMultiAdapter::from_owned(
+                0,
+                DepositInstrument::new(start, start.add_days(1), q, dc.clone()),
+            )
+        };
+        let swap = OisSwapInstrument {
+            start,
+            end,
+            fixed_rate: rate,
+            frequency: Frequency::Once,
+            day_counter: dc.clone(),
+        };
+        let options = GlobalBootstrapOptions {
+            allow_least_squares: true,
+            instrument_weights: vec![1., 1., weight],
+            max_iterations,
+            ..Default::default()
+        };
+        MultiCurveSystem::from_helpers_with_options(
+            start,
+            1,
+            &[
+                deposit(0.0399),
+                deposit(0.0401),
+                SingleCurveMultiAdapter::from_owned(0, swap),
+            ],
+            &options,
+        )
+    };
+    // The first discount fits the two conflicting overnight observations.
+    // The independent bullet OIS must reprice exactly at any positive weight.
+    let q = 0.045;
+    let df = 1. / (1. + q * tau);
+    for w in [1., 0.01, 1e-8, 1e-156, 1e-240] {
+        let s = fit(w, q, 200).unwrap();
+        assert!((s.parameters[0] - 1. / (1. + 0.04 / 365.)).abs() < 1e-13);
+        assert!((s.parameters[1] - df).abs() < 1e-12);
+        let change = s.jvp(&[0., 0., 1.])[1];
+        assert!((change + tau * df * df).abs() < 1e-10);
+        let bump = |h| fit(w, q + h, 200).unwrap().parameters[1];
+        assert!((change - (bump(1e-6) - bump(-1e-6)) / 2e-6).abs() < 1e-7);
+    }
+    assert!(matches!(fit(0.01, q, 2), Err(BootstrapError::Solver(_))));
+}
+
+#[test]
+fn least_squares_checks_the_coupled_step_and_loss_curvature() {
+    let options = GlobalBootstrapOptions {
+        allow_least_squares: true,
+        ..Default::default()
+    };
+    // A flat gradient can hide a 3% movement in the nearly offsetting direction.
+    let rows = [(0, 0.), (1, 1e-5), (1, -1e-5)].map(|(i, f)| {
+        fn_multicurve_helper!(i, 1., -f * 0.03, |c, q| c[0].discounts[0] - 1.
+            + (c[1].discounts[0] - 1.) * (1. + f)
+            - q)
+    });
+    let s = MultiCurveSystem::from_helpers_with_options(Date::EPOCH, 2, &rows, &options).unwrap();
+    assert!((s.parameters[0] - 1.03).abs() < 1e-11);
+    assert!((s.parameters[1] - 0.97).abs() < 1e-11);
+}
+
+#[test]
+fn weighted_residual_curvature_survives_independent_curve_units() {
+    // The second curve minimizes (D−0.84375)² + (D²−0.5)² at D=0.75.
+    // Half the curvature is 3.375, including the nonzero pricing residual.
+    let rows = [
+        fn_multicurve_helper!(0, 1., 1., |c, q| c[0].discounts[0] - q),
+        fn_multicurve_helper!(1, 1., 0.84375, |c, q| c[1].discounts[0] - q),
+        fn_multicurve_helper!(1, 1., 0.5, |c, q| {
+            let d = c[1].discounts[0];
+            d * d - q
+        }),
+    ];
+    for w in [1., 1e-156, 1e-300] {
+        let options = GlobalBootstrapOptions {
+            allow_least_squares: true,
+            instrument_weights: vec![1., w, w],
+            ..Default::default()
+        };
+        let s =
+            MultiCurveSystem::from_helpers_with_options(Date::EPOCH, 2, &rows, &options).unwrap();
+        assert!((s.parameters[1] - 0.75).abs() < 1e-12);
+        let j = s.jacobian_dtheta_dq();
+        assert!((j[(1, 1)] - 1. / 3.375).abs() < 1e-12);
+        assert!((j[(1, 2)] - 1.5 / 3.375).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn a_stationary_loss_maximum_is_rejected_without_recording_trial_nodes() {
+    use ql_ad::TapeScope;
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|tx| tx.input(1.));
+    let mark = || TapeScope::with_active(|tx| (tx.len(), tx.mark()));
+    let before = mark();
+    for q in [-0.0004, 0.0004] {
+        let rows = [
+            fn_multicurve_helper!(0, 1., q, |c, z| {
+                let _ = TapeScope::with_active(|tx| tx.input(2.));
+                let d = c[0].discounts[0] - 1.;
+                d * d - z
+            }),
+            fn_multicurve_helper!(0, 1., 1., |c, z| c[0].discounts[0] - z),
+        ];
+        let options = GlobalBootstrapOptions {
+            allow_least_squares: true,
+            instrument_weights: vec![1., 0.01],
+            ..Default::default()
+        };
+        let fit = MultiCurveSystem::from_helpers_with_options(Date::EPOCH, 1, &rows, &options);
+        // At D=1 the gradient is zero and the second derivative is 0.01² − 2q.
+        if q > 0. {
+            assert!(matches!(fit, Err(BootstrapError::Solver(_))));
+        } else {
+            assert!((fit.unwrap().jvp(&[0., 1.])[0] - 1. / 9.).abs() < 1e-14);
+        }
+        assert_eq!(mark(), before);
+    }
+    let y = x * x;
+    assert_eq!(guard.stop().unwrap().gradient_from(y).gradient(x), 2.);
+}
+
+#[test]
+fn supplied_dual_residual_also_differentiates_the_market_quote() {
+    let helper = ql_curves::FnMultiCurveHelper::from_dual(
+        0,
+        1.,
+        0.01,
+        |cs, q| cs[0].discounts[0] - (1. - q * 1e-12),
+        |cs, q| cs[0].discounts[0] - (ql_ad::Dual::from_value(1.) - q * 1e-12),
+    );
+    let curve = DiscountCurve::new(Date(0), vec![1.], vec![1. - 1e-14]);
+    // Both numerical bumps of the quote round to the same discount.
+    assert_eq!(helper.quote_derivative(&[curve]), 1e-12);
+    let sys = MultiCurveSystem::from_helpers(Date(0), 1, &[helper]).unwrap();
+    let (_, dv) = sys.try_value_and_par_dv01(|n| n[0] * 1e12).unwrap();
+    assert!((dv[0] + 1.).abs() < 1e-14);
+    assert!(sys.try_value_par_dv01_and_gamma(|n| n[0]).is_err());
+}
+
+#[test]
 fn penalized_least_squares_jacobian_includes_penalty_and_residual_curvature() {
     let today = Date::from_ymd(2024, 1, 2).unwrap();
     let dc = DayCounter::Act365Fixed;
     let quotes = [0.030, 0.045, 0.035, 0.050];
-    let build = |q: [f64; 4]| {
+    let build_scaled = |q: [f64; 4], scale: f64| {
         let d1a = DepositInstrument::new(today, today.add_days(365), q[0], dc.clone());
         let d1b = DepositInstrument::new(today, today.add_days(365), q[1], dc.clone());
         let s2 = OisSwapInstrument {
@@ -667,14 +987,27 @@ fn penalized_least_squares_jacobian_includes_penalty_and_residual_curvature() {
         let h3 = SingleCurveMultiAdapter::from_ref(0, &s3);
         let opts = GlobalBootstrapOptions {
             allow_least_squares: true,
-            forward_smoothness_weight: 0.2,
+            instrument_weights: vec![scale; 4],
+            forward_smoothness_weight: 0.2 * scale * scale,
             ..GlobalBootstrapOptions::default()
         };
         MultiCurveSystem::from_helpers_with_options(today, 1, &[&h0, &h1, &h2, &h3], &opts).unwrap()
     };
 
+    let build = |q| build_scaled(q, 1.);
     let sys = build(quotes);
     let jac = sys.jacobian_dtheta_dq();
+    for scale in [1e-8, 1e8] {
+        let other = build_scaled(quotes, scale);
+        assert!(
+            other
+                .parameters
+                .iter()
+                .zip(&sys.parameters)
+                .all(|(a, b)| (a - b).abs() < 1e-12)
+        );
+        assert!((other.jacobian_dtheta_dq() - &jac).amax() < 1e-12);
+    }
     let h = 1e-5_f64;
     for col in 0..4 {
         let mut qp = quotes;
@@ -690,6 +1023,529 @@ fn penalized_least_squares_jacobian_includes_penalty_and_residual_curvature() {
                 "penalized IFT jac[({row},{col})]={} vs fd={fd}",
                 jac[(row, col)]
             );
+        }
+    }
+}
+
+#[test]
+fn scaled_residual_units_and_row_permutations_preserve_discount_and_live_quote_risk() {
+    // D0 + D1 = b0, D1 + D2 = b1, D2 + D0 = b2, with b_i = 2 - q_i².
+    for q in [[0.25, 0.5, -0.375], [-0.125, 0.25, 0.625]] {
+        let b = q.map(|x| 2. - x * x);
+        let x = std::array::from_fn::<_, 3, _>(|i| (b[i] - b[(i + 1) % 3] + b[(i + 2) % 3]) * 0.5);
+        let sign = |i: usize, j: usize| if j == (i + 1) % 3 { 1. } else { -1. };
+        for units in [
+            [1., 1., 1.],
+            [1e-210, -1e-210, 1e-210],
+            [-1e190, 1e-120, 1e-225],
+        ] {
+            for p in [
+                [0, 1, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [1, 0, 2],
+                [0, 2, 1],
+                [2, 1, 0],
+            ] {
+                let helpers = p.map(|i| {
+                    let k = units[i];
+                    fn_multicurve_helper!(i, 1., q[i], |c, z| {
+                        (c[i].discounts[0] + c[(i + 1) % 3].discounts[0] - 2. + z * z) * k
+                    })
+                });
+                let system = MultiCurveSystem::from_helpers(Date::EPOCH, 3, &helpers).unwrap();
+                for (d, v) in system.parameters.iter().zip(x) {
+                    assert!((d - v).abs() < 3e-14, "{units:?} {p:?} {d} vs {v}");
+                }
+                let jac = system.try_jacobian_dtheta_dq().unwrap();
+                let (value, gradient, hessian) = system
+                    .try_value_par_dv01_and_gamma_with_quotes(|d, v| {
+                        d[0] * d[1] + d[2] * v[0] + v[1] * v[2]
+                    })
+                    .unwrap();
+                assert!((value - (x[0] * x[1] + x[2] * q[p[0]] + q[p[1]] * q[p[2]])).abs() < 3e-14);
+                let j = |i, a| sign(i, p[a]) * q[p[a]];
+                for a in 0..3 {
+                    for i in 0..3 {
+                        assert!((jac[(i, a)] - j(i, a)).abs() < 3e-14);
+                    }
+                    let direct = [x[2], q[p[2]], q[p[1]]];
+                    let g = x[0] * j(1, a) + x[1] * j(0, a) + q[p[0]] * j(2, a) + direct[a];
+                    assert!((gradient[a] - g).abs() < 3e-14);
+                    for k in 0..3 {
+                        let mut h = j(0, a) * j(1, k) + j(0, k) * j(1, a);
+                        if a == k {
+                            h += x[0] * sign(1, p[a])
+                                + x[1] * sign(0, p[a])
+                                + q[p[0]] * sign(2, p[a]);
+                        }
+                        if a == 0 {
+                            h += j(2, k);
+                        }
+                        if k == 0 {
+                            h += j(2, a);
+                        }
+                        if a + k == 3 {
+                            h += 1.;
+                        }
+                        assert!((hessian[(a, k)] - h).abs() < 3e-14);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn distinct_adjacent_pillars_are_preserved_in_quote_order() {
+    for lo in [1e-15_f64, 1.] {
+        let hi = lo.next_up();
+        let helpers = [(hi, 0.875), (lo, 0.9375)]
+            .map(|(t, q)| fn_multicurve_helper!(0, t, q, |c, z| c[0].discount_factor(t) - z));
+        let sys = MultiCurveSystem::from_helpers(Date::EPOCH, 1, &helpers).unwrap();
+        assert_eq!(sys.curves[0].times, [lo, hi]);
+        assert_eq!(sys.jvp(&[1., 2.]), [2., 1.]);
+    }
+}
+
+#[test]
+fn multicurve_trials_and_retained_rows_discard_tape_work() {
+    use ql_ad::TapeScope;
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(1.));
+    let length = || TapeScope::with_active(|t| t.len());
+    let before = length();
+    for q in [0.94, -1.] {
+        let h = fn_multicurve_helper!(0, 1., q, |c, z| {
+            let _trial = TapeScope::with_active(|t| t.input(2.));
+            if z.val() < 0. {
+                return z * f64::NAN;
+            }
+            c[0].discounts[0] - z
+        });
+        let fit = MultiCurveSystem::from_helpers(Date::EPOCH, 1, &[h]);
+        assert_eq!(fit.is_ok(), q > 0.);
+        assert_eq!(length(), before);
+        if let Ok(sys) = fit {
+            sys.try_value_par_dv01_and_gamma(|d| d[0] * d[0]).unwrap();
+            assert_eq!(length(), before);
+        }
+    }
+    let y = x * x;
+    assert_eq!(guard.stop().unwrap().gradient_from(y).gradient(x), 2.);
+}
+
+#[test]
+fn finite_cross_gamma_survives_symmetrization() {
+    let helpers = [0, 1].map(|i| fn_multicurve_helper!(i, 1., 0.875, |c, z| c[i].discounts[0] - z));
+    let sys = MultiCurveSystem::from_helpers(Date::EPOCH, 2, &helpers).unwrap();
+    let pv = |d: &[TapeVar]| (d[0] - 0.875) * (d[1] - 0.875) * 1.25e308;
+    let cross = sys
+        .try_directional_quote_hessian(pv, &[1., 0.], &[0., 1.])
+        .unwrap();
+    assert_eq!(cross, 1.25e308);
+    let (_, _, h) = sys.try_value_par_dv01_and_gamma(pv).unwrap();
+    assert_eq!(h[(0, 1)], cross);
+    assert_eq!(h[(1, 0)], cross);
+}
+
+#[test]
+fn signed_contracted_residual_curvature_keeps_the_small_cash() {
+    // At q_0 = 0.5, d0=q0 and d_i=q_i + d0². The other quotes are held fixed.
+    let helpers = [0, 1, 2, 3].map(|i| {
+        fn_multicurve_helper!(i, 1., 0.5, |c, q| {
+            if i == 0 {
+                c[i].discounts[0] - q
+            } else {
+                c[i].discounts[0] - c[0].discounts[0] * c[0].discounts[0] - q
+            }
+        })
+    });
+    let sys = MultiCurveSystem::from_helpers(Date::EPOCH, 4, &helpers).unwrap();
+    let pv = |d: &[TapeVar]| (d[1] - 0.75) * 1e16 + (d[2] - 0.75) - (d[3] - 0.75) * 1e16;
+    let u = [1., 0., 0., 0.];
+    let cross = sys.try_directional_quote_hessian(pv, &u, &u).unwrap();
+    let (_, dv, h) = sys.try_value_par_dv01_and_gamma(pv).unwrap();
+    assert_eq!(cross, 2.);
+    assert_eq!(h[(0, 0)], cross);
+    assert_eq!(dv[0], 1.);
+}
+
+#[test]
+fn stale_global_curve_risk_never_uses_last_finite_quotes() {
+    let helpers = [0, 1].map(|i| fn_multicurve_helper!(i, 1., 0.875, |c, z| c[i].discounts[0] - z));
+    let mut sys = MultiCurveSystem::from_helpers(Date::EPOCH, 2, &helpers).unwrap();
+    sys.quotes[0] = 0.5;
+    let v = [1., 2.];
+    assert!(sys.try_value_and_par_dv01(|d| d[0]).is_err());
+    assert!(sys.jvp(&v).iter().all(|v| v.is_nan()));
+    assert!(sys.vjp(&v).iter().all(|v| v.is_nan()));
+    assert!(sys.jacobian_dtheta_dq().iter().all(|v| v.is_nan()));
+    assert!(
+        sys.value_and_par_dv01(|d| d[0])
+            .1
+            .iter()
+            .all(|v| v.is_nan())
+    );
+    sys.quotes[0] = 0.875;
+    assert!(sys.matches_snapshot());
+    assert_eq!(sys.jvp(&v), v);
+    assert_eq!(sys.vjp(&v), v);
+    let independent = sys.clone();
+    let jac = std::thread::scope(|scope| {
+        let first = scope.spawn(|| independent.try_jacobian_dtheta_dq().unwrap());
+        let block = sys.try_curve_cross_jacobian(1).unwrap();
+        let jac = first.join().unwrap();
+        assert_eq!(block, jac.rows(1, 1));
+        jac
+    });
+    assert_eq!(jac, sys.jacobian_dtheta_dq());
+    for x in [1., f64::NAN] {
+        sys.sensitivity.j_q[(0, 1)] = x;
+        assert!(sys.try_jacobian_dtheta_dq().is_err());
+        assert!(sys.jacobian_dtheta_dq().iter().all(|v| v.is_nan()));
+        assert!(sys.try_curve_cross_jacobian(1).is_err());
+        assert_eq!(jac, independent.try_jacobian_dtheta_dq().unwrap());
+        sys.sensitivity.j_q[(0, 1)] = 0.;
+        assert_eq!(jac, sys.try_jacobian_dtheta_dq().unwrap());
+    }
+}
+
+#[test]
+fn aligned_basis_keeps_small_gross_deposits_before_netting() {
+    use ql_curves::BasisSwapInstrument;
+    let start = ymd(2023, 1, 1);
+    let end = ymd(2023, 4, 1);
+    let dc = DayCounter::Act360;
+    let ca = DiscountCurve::new(start, vec![0.25], vec![1e80]);
+    let cb = DiscountCurve::new(start, vec![0.25], vec![2e80]);
+    let disc = DiscountCurve::new(start, vec![0.25], vec![0.25]);
+    let h = TenorBasisMultiHelper::new(
+        1,
+        0,
+        1,
+        2,
+        start,
+        end,
+        Frequency::Quarterly,
+        Frequency::Quarterly,
+        0.,
+        dc.clone(),
+    );
+    let direct = BasisSwapInstrument {
+        start,
+        end,
+        spread: 0.,
+        day_counter: dc,
+    }
+    .residual_two_curves(&ca, &cb, &disc);
+    assert_eq!(direct, 2e-80);
+    assert_eq!(h.par_spread(&ca, &cb, &disc), direct);
+}
+
+#[test]
+fn floating_swap_rows_keep_signed_cash_between_opposite_coupons() {
+    let start = ymd(2024, 12, 31);
+    let end = ymd(2027, 12, 31);
+    let dc = DayCounter::Act365Fixed;
+    let curve = |values| DiscountCurve::new(start, vec![1., 2., 3.], values);
+    let proj = curve(vec![0.5, 0.25, 0.5]);
+    let flat = curve(vec![1.; 3]);
+    let disc = curve(vec![0.25, 1e-18, 0.5]);
+    let swap = IrsSwapInstrument {
+        start,
+        end,
+        fixed_rate: 0.,
+        frequency: Frequency::Annual,
+        day_counter: dc.clone(),
+    };
+    let rate = swap.par_rate_with_discount(&proj, &disc);
+    let irs = DiscountedIrsMultiHelper::new(0, 2, swap)
+        .with_float_leg(Frequency::Annual, DayCounter::Act360);
+    let h = TenorBasisMultiHelper::new(
+        1,
+        0,
+        1,
+        2,
+        start,
+        end,
+        Frequency::Annual,
+        Frequency::Annual,
+        0.,
+        dc,
+    );
+    // Net coupons 1/4 + 1e-18 - 1/4, annuity 3/4 + 1e-18.
+    for value in [
+        rate,
+        irs.par_rate(&proj, &disc),
+        h.par_spread(&proj, &flat, &disc),
+    ] {
+        assert_eq!(value, 1e-18 / 0.75);
+    }
+}
+
+#[test]
+fn common_small_residual_units_preserve_weighted_fit_and_jacobian() {
+    for units in [1., 1e-25, 1e-210, 1e190] {
+        let helpers = [0.625, 0.875]
+            .map(|q| fn_multicurve_helper!(0, 1., q, |c, z| (c[0].discounts[0] - z) * units));
+        let options = GlobalBootstrapOptions {
+            allow_least_squares: true,
+            instrument_weights: vec![0.5, 1.],
+            ..Default::default()
+        };
+        let sys = MultiCurveSystem::from_helpers_with_options(Date::EPOCH, 1, &helpers, &options)
+            .unwrap();
+        let jac = sys.jacobian_dtheta_dq();
+        assert!(
+            (sys.parameters[0] - 0.825).abs() < 2e-12,
+            "{units} {:?}",
+            sys.parameters
+        );
+        assert!(
+            (jac[(0, 0)] - 0.2).abs() < 1e-13 && (jac[(0, 1)] - 0.8).abs() < 1e-13,
+            "{units} {jac:?}"
+        );
+    }
+}
+
+#[test]
+fn first_order_residual_curvature_respects_tight_positive_domains() {
+    use ql_curves::FnMultiCurveHelper;
+    // The stationary point of (x−0.9375)² + (x²−0.5x)² is x=0.75.
+    // Half the second derivative there is 2.375, including the residual term.
+    for scale in [1e-100_f64, 1., 1e100] {
+        let center = (0.75 * scale).ln().exp();
+        for width in [1e-2 * scale, 1e-7 * scale, 0.] {
+            let valid = move |d: f64| {
+                assert!(d > 0.);
+                (d - center).abs() <= width
+            };
+            let helpers = [
+                FnMultiCurveHelper::from_dual(
+                    0,
+                    1.,
+                    0.9375,
+                    move |c, q| c[0].discounts[0] / scale - q,
+                    move |c, q| c[0].discounts[0] / scale - q,
+                ),
+                FnMultiCurveHelper::from_dual(
+                    0,
+                    1.,
+                    0.5,
+                    move |c, q| {
+                        let d = c[0].discounts[0];
+                        if !valid(d) {
+                            return f64::NAN;
+                        }
+                        let x = d / scale;
+                        x * (x - q)
+                    },
+                    move |c, q| {
+                        let d = c[0].discounts[0];
+                        if !valid(d.val) {
+                            return q * f64::NAN;
+                        }
+                        let x = d / scale;
+                        x * (x - q)
+                    },
+                ),
+            ];
+            let opts = GlobalBootstrapOptions {
+                allow_least_squares: true,
+                initial_log_discounts: Some(vec![(0.75 * scale).ln()]),
+                ..Default::default()
+            };
+            let result =
+                MultiCurveSystem::from_helpers_with_options(Date::EPOCH, 1, &helpers, &opts);
+            if width == 0. {
+                assert!(matches!(result, Err(BootstrapError::Solver(_))));
+            } else {
+                let j = result.unwrap().jacobian_dtheta_dq();
+                assert!((j[(0, 0)] / scale - 1. / 2.375).abs() < 2e-8, "{j:?}");
+                assert!((j[(0, 1)] / scale - 0.9375 / 2.375).abs() < 2e-8);
+            }
+        }
+    }
+}
+
+#[test]
+fn quote_scaling_waits_for_the_holding_or_direction_before_rounding() {
+    let h = fn_multicurve_helper!(0, 1., 0., |c, q| (c[0].discounts[0] - 0.875) * 1e200
+        - q * 1e-200);
+    let s = MultiCurveSystem::from_helpers(Date::EPOCH, 1, &[h]).unwrap();
+    let expected = 1e-200;
+    let price = |x: &[TapeVar]| (x[0] - 0.875) * 1e200;
+    for v in [
+        s.vjp(&[1e200])[0],
+        s.jvp(&[1e200])[0],
+        s.try_value_and_par_dv01(price).unwrap().1[0],
+    ] {
+        assert!((v / expected - 1.).abs() < 1e-14, "{v}");
+    }
+}
+
+#[test]
+fn tiny_cross_curve_coupling_survives_an_extreme_hedge_and_quote_curvature() {
+    // At x=y=1, dx/dq1 is -1e-400. A 1e200 holding and both
+    // derivatives of y(q1) keep cash sensitivity within binary64.
+    let first = fn_multicurve_helper!(0, 1., 0., |c, q| (c[0].discounts[0] - 1. - q) * 1e100
+        + (c[1].discounts[0] - 1.) * 1e-300);
+    let second = fn_multicurve_helper!(1, 1., 0., |c, q| (c[1].discounts[0] - 1. - q - q * q)
+        * 1e100);
+    let sys = MultiCurveSystem::from_helpers(Date::EPOCH, 2, &[first, second]).unwrap();
+    let price = |x: &[TapeVar]| (x[0] - 1.) * 1e200;
+    let v = sys.vjp(&[1e200, 0.])[1];
+    let g = sys.try_value_and_par_dv01(price).unwrap().1[1];
+    let (_, dv, h) = sys.try_value_par_dv01_and_gamma(price).unwrap();
+    let d = sys
+        .try_directional_quote_hessian(price, &[0., 1.], &[0., 1.])
+        .unwrap();
+    for a in [v, g, dv[1], h[(1, 1)] / 2., d / 2.] {
+        assert!((a / 1e-200 + 1.).abs() < 1e-14, "{a}");
+    }
+}
+
+#[test]
+fn seasoned_irs_uses_the_remaining_index_period_without_settled_cash() {
+    use ql_curves::CalibrationHelper;
+    type J = Dual2<1>;
+    let start = ymd(2025, 8, 2);
+    let reset = ymd(2026, 2, 2);
+    let spot = reset.add_days(2);
+    let end = ymd(2026, 8, 2);
+    let dc = DayCounter::Act365Fixed;
+    let full = f64::from(end - reset);
+    let remaining = f64::from(end - spot);
+    let df = J::variable(0.96, 0);
+    let proj = DiscountCurve::new(spot, vec![remaining / 365.], vec![df]);
+    let disc = DiscountCurve::new(reset, vec![full / 365.], vec![J::from_value(0.97)]);
+    let swap = IrsSwapInstrument {
+        start,
+        end,
+        fixed_rate: 0.,
+        frequency: Frequency::Semiannual,
+        day_counter: dc.clone(),
+    };
+    let forward = (1. / df - 1.) * (365. / remaining);
+    // The first payment falls on the discount reference and is settled.
+    let helper = DiscountedIrsMultiHelper::new(0, 1, swap.clone());
+    let check = |actual: J, expected: J| {
+        let diff = actual - expected;
+        assert!(
+            diff.val.abs() < 1e-14 && diff.d1[0].abs() < 1e-13 && diff.d2[0][0].abs() < 1e-12,
+            "{actual:?} vs {expected:?}"
+        );
+    };
+    check(swap.par_rate_with_discount(&proj, &disc), forward);
+    check(swap.residual(&proj), forward);
+    check(helper.par_rate(&proj, &disc), forward);
+    // Inclusive ACT/360 distinguishes remaining index days from elapsed curve time.
+    let inclusive = helper.with_float_leg(Frequency::Semiannual, DayCounter::Act360IncludeLast);
+    let expected = (1. / df - 1.) * ((full + 1.) / (remaining + 1.)) / (full / 365.);
+    check(inclusive.par_rate(&proj, &disc), expected);
+
+    let implicit = DiscountedIrsMultiHelper::new(
+        0,
+        1,
+        IrsSwapInstrument {
+            day_counter: DayCounter::Act360IncludeLast,
+            ..swap
+        },
+    )
+    .with_curve_day_counter(dc.clone());
+    check(
+        implicit.par_rate(&proj, &disc),
+        (1. / df - 1.) * (360. / (remaining + 1.)),
+    );
+    let basis = ql_curves::BasisSwapInstrument {
+        start: reset,
+        end,
+        spread: 0.,
+        day_counter: dc,
+    };
+    check(basis.par_spread(&proj), forward);
+}
+
+#[test]
+fn delayed_tenor_basis_uses_each_legs_own_index_accrual() {
+    use ql_curves::BasisSwapInstrument;
+    let start = ymd(2023, 1, 1);
+    let end = ymd(2023, 4, 1);
+    let disc = DiscountCurve::new(start, vec![90. / 365.], vec![0.96]);
+    let first = DiscountCurve::new(start.add_days(2), vec![88. / 365.], vec![0.98]);
+    let second = DiscountCurve::new(start.add_days(5), vec![85. / 365.], vec![0.99]);
+    let expected = ((1. / 0.98 - 1.) * 91. / 89. - (1. / 0.99 - 1.) * 90. / 85.) * 4.;
+    for f in [Frequency::Quarterly, Frequency::Semiannual] {
+        let helper = TenorBasisMultiHelper::new(
+            0,
+            0,
+            1,
+            2,
+            start,
+            end,
+            Frequency::Quarterly,
+            f,
+            0.,
+            DayCounter::Act365Fixed,
+        )
+        .with_leg_day_counters(DayCounter::Act360IncludeLast, DayCounter::Act360);
+        let got = helper.par_spread(&first, &second, &disc);
+        assert!((got - expected).abs() < 2e-15, "{got} vs {expected}");
+    }
+    // A common clipping factor must preserve tiny differences in gross returns.
+    let a = DiscountCurve::new(start.add_days(2), vec![88. / 360.], vec![1e80]);
+    let b = DiscountCurve::new(start.add_days(2), vec![88. / 360.], vec![2e80]);
+    let swap = BasisSwapInstrument {
+        start,
+        end,
+        spread: 0.,
+        day_counter: DayCounter::Act360,
+    };
+    let got = swap.residual_two_curves(&a, &b, &disc);
+    assert!((got / (5e-81 * 360. / 88.) - 1.).abs() < 1e-14, "{got:e}");
+}
+
+#[test]
+fn unpaid_reset_must_extend_beyond_projection_and_settled_swaps_have_no_quote() {
+    let start = ymd(2026, 2, 2);
+    let end = start.add_days(2);
+    let curve = |reference| DiscountCurve::new(reference, vec![1.], vec![0.96]);
+    let swap = IrsSwapInstrument {
+        start,
+        end,
+        fixed_rate: 0.,
+        frequency: Frequency::Once,
+        day_counter: DayCounter::Act360,
+    };
+    let irs = DiscountedIrsMultiHelper::new(0, 1, swap.clone())
+        .with_curve_day_counter(DayCounter::Act365Fixed);
+    let basis = TenorBasisMultiHelper::new(
+        0,
+        0,
+        1,
+        1,
+        start,
+        end,
+        Frequency::Once,
+        Frequency::Once,
+        0.,
+        DayCounter::Act360,
+    );
+    for (p, d) in [(end, start), (end.add_days(1), start), (start, end)] {
+        let (p, d) = (curve(p), curve(d));
+        assert!(swap.par_rate_with_discount(&p, &d).is_nan());
+        assert!(irs.par_rate(&p, &d).is_nan());
+        assert!(basis.par_spread(&p, &d, &d).is_nan());
+        let direct = ql_curves::BasisSwapInstrument {
+            start,
+            end,
+            spread: 0.,
+            day_counter: DayCounter::Act360,
+        };
+        assert!(direct.residual_two_curves(&p, &d, &d).is_nan());
+        if p.reference_date() >= end {
+            assert!(direct.par_spread(&p).is_nan());
         }
     }
 }

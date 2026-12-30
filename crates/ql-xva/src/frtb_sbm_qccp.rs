@@ -1,4 +1,6 @@
-use ql_ad::{Real, ScaledJetCoeff};
+use crate::frtb::{NEGATIVE_CAPPED_SBM, negative_after_cap, perfect_offset_root};
+use ql_ad::Real;
+use ql_math::scaled_math::{frexp, scalbn};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -26,6 +28,17 @@ pub enum FrtbSbmRiskTypeV17 {
     Delta,
     Vega,
     Curvature,
+}
+
+impl FrtbSbmRiskTypeV17 {
+    /// Baseline for the scenario stress, including the MAR21.100–101 curvature square.
+    pub fn baseline_correlation<T: Real>(self, rho: T) -> T {
+        if self == Self::Curvature {
+            rho * rho
+        } else {
+            rho
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +88,7 @@ pub struct FrtbSbmSpecV17<T: Real = f64> {
 pub enum FrtbSbmKinkKindV17 {
     CurvaturePositivePartBoundary,
     CurvaturePsiBoundary,
+    /// Equal curvature charges. MAR21.5 selects the larger signed sum, then down on an exact tie.
     CurvatureScenarioTie,
     DeltaVegaFallbackBranch,
     RadicandFloorBoundary,
@@ -128,7 +142,10 @@ pub enum QccpSubAccountIdentityV17 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QccpClientProtectionV17 {
+    /// CRE54.14–15 eligible client exposure (2% risk weight).
     Protected,
+    /// CRE54.16 applies only if joint-default protection alone is missing (4%).
+    /// Other ineligible clients require bilateral treatment under CRE54.17.
     Unprotected,
 }
 
@@ -148,6 +165,9 @@ pub struct QccpDefaultFundV17<T: Real = f64> {
     pub ccp_own_prefunded: T,
 }
 
+/// Capital from externally supplied account EADs and member prefunding.
+/// The same EAD set feeds trade exposure and the hypothetical CCP charge.
+/// Callers handle netting, margin and CRE54.32 collateral splits upstream.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QccpSpecV17<T: Real = f64> {
     pub profile: QccpRegulatoryProfileV17,
@@ -164,6 +184,7 @@ pub struct QccpMemberChargeV17<T: Real = f64> {
     pub ead: T,
     pub trade_exposure_risk_weight: T,
     pub trade_exposure_capital: T,
+    /// Account share of the member charge, allocated by EAD (equal split for zero total EAD).
     pub default_fund_capital: T,
     pub k_cm: T,
     pub cap_applied: bool,
@@ -217,6 +238,9 @@ pub struct FrtbSbmQccpReportV17<T: Real = f64> {
     pub total_capital: T,
 }
 
+/// MAR21.6 stress weight on an already validated correlation. The high
+/// scenario caps at +100% only. Extending it to a custom baseline below
+/// −80% produces a weight below −1, unsuitable as a market correlation.
 #[inline]
 pub fn scenario_correlation_v17<T: Real>(rho: T, scenario: FrtbSbmScenarioV17) -> T {
     match scenario {
@@ -296,33 +320,20 @@ fn validate_corr_matrix<T: Real>(corr: &[T], n: usize) -> Result<(), FrtbSbmQccp
             ));
         }
         for j in 0..i {
-            if (corr[i * n + j].val() - corr[j * n + i].val()).abs() > 1e-12 {
+            if corr[i * n + j].val().abs() > 1.0
+                || corr[j * n + i].val().abs() > 1.0
+                || (corr[i * n + j].val() - corr[j * n + i].val()).abs() > 1e-12
+            {
                 return Err(FrtbSbmQccpErrorV17::InvalidCorrelation(
-                    "correlation matrix is not symmetric".into(),
+                    "correlation matrix must be symmetric with entries in [-1,1]".into(),
                 ));
             }
         }
     }
-    // A Cholesky test is deterministic and catches non-PSD matrices without
-    // imposing a dimension limit.  Tiny negative pivots are not PSD.
-    let mut l = vec![0.0; want];
-    for i in 0..n {
-        for j in 0..=i {
-            let mut x = corr[i * n + j].val();
-            for k in 0..j {
-                x -= l[i * n + k] * l[j * n + k];
-            }
-            if i == j {
-                if x < -1e-12 {
-                    return Err(FrtbSbmQccpErrorV17::InvalidCorrelation(
-                        "correlation matrix is not PSD".into(),
-                    ));
-                }
-                l[i * n + j] = x.max(0.0).sqrt();
-            } else if l[j * n + j] > 0.0 {
-                l[i * n + j] = x / l[j * n + j];
-            }
-        }
+    if !crate::frtb::correlation_psd(n, |i, j| corr[i * n + j].val(), 1e-12) {
+        return Err(FrtbSbmQccpErrorV17::InvalidCorrelation(
+            "correlation matrix is not PSD".into(),
+        ));
     }
     Ok(())
 }
@@ -415,202 +426,29 @@ pub fn power_two_scale(max_abs: f64) -> f64 {
     if max_abs == 0.0 {
         return 1.0;
     }
-    let e = max_abs.log2().floor().clamp(-1074.0, 1023.0) as i32;
-    let s = 2.0_f64.powi(e);
-    if s == 0.0 || !s.is_finite() {
-        max_abs
-    } else {
-        s
-    }
-}
-
-/// Exact power-of-two scaling handling subnormal inputs without reciprocal overflow/underflow.
-#[inline]
-fn sbm_scalbn(mut x: f64, mut exp: i32) -> f64 {
-    if exp > 1023 {
-        x *= f64::from_bits(2046_u64 << 52);
-        exp -= 1023;
-    } else if exp < -1022 {
-        x *= f64::from_bits(54_u64 << 52); // 2^-969
-        exp += 969;
-    }
-    x * f64::from_bits(((exp + 1023) as u64) << 52)
+    scalbn(1.0, frexp(max_abs).1 - 1)
 }
 
 #[inline]
 fn pair_index(n: usize, i: usize, j: usize) -> usize {
     i * n - i * (i + 1) / 2 + j - i - 1
 }
-fn pair_from_index(n: usize, k: usize) -> (usize, usize) {
-    if n < 2 {
-        return (0, 0);
-    }
-    let a = (2 * n - 1) as f64;
-    let mut i = ((a - (a * a - 8.0 * k as f64).max(0.0).sqrt()) * 0.5).floor() as usize;
-    i = i.min(n - 2);
-    while i + 1 < n - 1 && k >= (i + 1) * n - (i + 1) * (i + 2) / 2 {
-        i += 1;
-    }
-    let offset = i * n - i * (i + 1) / 2;
-    (i, i + 1 + k.saturating_sub(offset))
-}
-
-/// Lift `sqrt(sum d_i^2 + 2 sum c_ij p_i p_j)` directly on unscaled inputs using
-/// exponent-separated `ScaledJetCoeff` partials so tiny/huge scales never overflow AD lanes.
 fn mixed_root<T: Real>(
     diag: &[T],
     pair: &[T],
     coeff: &[T],
 ) -> Result<(T, f64), FrtbSbmQccpErrorV17> {
     let n = diag.len();
-    if n != pair.len() {
-        return Err(FrtbSbmQccpErrorV17::InvalidDimension(
-            "quadratic vectors differ".into(),
-        ));
-    }
-    if n == 0 {
-        return Ok((T::zero(), 0.0));
-    }
-    let max_abs = diag
-        .iter()
-        .chain(pair)
-        .map(|x| x.val().abs())
-        .fold(0.0_f64, f64::max);
-    if !max_abs.is_finite() {
-        return Err(FrtbSbmQccpErrorV17::NonFiniteInput(
-            "quadratic input".into(),
-        ));
-    }
-    if max_abs == 0.0 {
-        return Ok((T::zero(), 0.0));
-    }
-
-    let exp = ScaledJetCoeff::from_f64(max_abs).exp2 as i32;
-    let d_hat: Vec<f64> = diag.iter().map(|x| sbm_scalbn(x.val(), -exp)).collect();
-    let p_hat: Vec<f64> = pair.iter().map(|x| sbm_scalbn(x.val(), -exp)).collect();
-
-    let mut q_hat = 0.0_f64;
-    for &z in &d_hat {
-        q_hat += z * z;
-    }
-    let mut p_idx = 0;
-    for i in 0..n {
-        for j in (i + 1)..n {
-            q_hat += 2.0 * coeff[p_idx].val() * p_hat[i] * p_hat[j];
-            p_idx += 1;
-        }
-    }
-    if !q_hat.is_finite() {
-        return Err(FrtbSbmQccpErrorV17::Numerical(
-            "non-finite quadratic value".into(),
-        ));
-    }
-    if q_hat <= 0.0 {
-        return Ok((T::zero(), q_hat));
-    }
-
-    let r_hat = q_hat.sqrt();
-    let k0 = sbm_scalbn(r_hat, exp);
-    if !k0.is_finite() || k0 == 0.0 {
-        return Err(FrtbSbmQccpErrorV17::Numerical(
-            "non-finite quadratic root".into(),
-        ));
-    }
-
-    let coeff_active = coeff.iter().any(Real::has_nonzero_derivative_lanes);
-    if !coeff_active
-        && !diag.iter().any(Real::has_nonzero_derivative_lanes)
-        && !pair.iter().any(Real::has_nonzero_derivative_lanes)
-    {
-        return Ok((T::from_f64(k0), q_hat));
-    }
-
-    let extra = if coeff_active { coeff.len() } else { 0 };
-    let mut inputs = Vec::with_capacity(2 * n + extra);
-    inputs.extend_from_slice(diag);
-    inputs.extend_from_slice(pair);
-    if coeff_active {
-        inputs.extend_from_slice(coeff);
-    }
-
-    // Dimensionless scaled first derivatives k_hat[a] = (dQ_hat / d x_hat_a) / (2 * r_hat):
-    // - for a < 2*n: dK / d x_a = k_hat[a] (scale-invariant, exp2 shift = 0)
-    // - for a >= 2*n: dK / d c_k = 2^exp * k_hat[a] (exp2 shift = +exp)
-    let mut k_hat = vec![0.0_f64; 2 * n + extra];
-    for a in 0..n {
-        k_hat[a] = d_hat[a] / r_hat;
-    }
-    for i in 0..n {
-        let mut s = 0.0_f64;
-        for (j, &pj) in p_hat.iter().enumerate() {
-            if j != i {
-                let (lo, hi) = if i < j { (i, j) } else { (j, i) };
-                s += coeff[pair_index(n, lo, hi)].val() * pj;
-            }
-        }
-        k_hat[n + i] = s / r_hat;
-    }
-    if coeff_active {
-        for k in 0..coeff.len() {
-            let (i, j) = pair_from_index(n, k);
-            k_hat[2 * n + k] = (p_hat[i] * p_hat[j]) / r_hat;
-        }
-    }
-
-    let exp_i64 = i64::from(exp);
-    let grad = |a: usize| {
-        let c = ScaledJetCoeff::from_f64(k_hat[a]);
-        if a < 2 * n { c } else { c.scale_exp2(exp_i64) }
-    };
-    let hess = |a: usize, b: usize| {
-        if a < 2 * n && b < 2 * n {
-            let half_h = if a < n && b < n {
-                if a == b { 1.0 } else { 0.0 }
-            } else if a >= n && b >= n {
-                let i = a - n;
-                let j = b - n;
-                if i == j {
-                    0.0
-                } else {
-                    let (lo, hi) = if i < j { (i, j) } else { (j, i) };
-                    coeff[pair_index(n, lo, hi)].val()
-                }
-            } else {
-                0.0
-            };
-            ScaledJetCoeff::from_f64((half_h - k_hat[a] * k_hat[b]) / r_hat).scale_exp2(-exp_i64)
-        } else if a >= 2 * n && b >= 2 * n {
-            ScaledJetCoeff::from_f64(-(k_hat[a] * k_hat[b]) / r_hat).scale_exp2(exp_i64)
-        } else {
-            let (v_idx, c_idx) = if a < 2 * n {
-                (a, b - 2 * n)
-            } else {
-                (b, a - 2 * n)
-            };
-            let half_h = if v_idx >= n {
-                let i = v_idx - n;
-                let (u, v) = pair_from_index(n, c_idx);
-                if i == u {
-                    p_hat[v]
-                } else if i == v {
-                    p_hat[u]
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
-            ScaledJetCoeff::from_f64((half_h - k_hat[a] * k_hat[b]) / r_hat)
-        }
-    };
-
-    let out = T::lift_jet2_fn(&inputs, k0, grad, hess);
-    if !out.all_lanes_finite() {
-        return Err(FrtbSbmQccpErrorV17::Numerical(
-            "non-finite quadratic lanes".into(),
-        ));
-    }
-    Ok((out, q_hat))
+    debug_assert_eq!(pair.len(), n);
+    debug_assert_eq!(coeff.len(), n.saturating_mul(n.saturating_sub(1)) / 2);
+    crate::frtb::sbm_root(
+        n,
+        |i| (diag[i], pair[i]),
+        |i, j| coeff[pair_index(n, i, j)],
+        crate::frtb::SbmReduction::Scaled,
+        std::ptr::eq(diag, pair),
+    )
+    .map_err(|e| FrtbSbmQccpErrorV17::Numerical(e.to_string()))
 }
 
 fn scenario_corr<T: Real>(
@@ -619,8 +457,9 @@ fn scenario_corr<T: Real>(
     kinks: &mut Vec<FrtbSbmKinkV17>,
     class: Option<FrtbSbmRiskClassV17>,
     bucket: Option<u32>,
-    risk_type: Option<FrtbSbmRiskTypeV17>,
+    risk_type: FrtbSbmRiskTypeV17,
 ) -> T {
+    let rho = risk_type.baseline_correlation(rho);
     if scenario == FrtbSbmScenarioV17::Low && (2.0 * rho.val() - 1.0) == 0.75 * rho.val()
         || scenario == FrtbSbmScenarioV17::High && 1.25 * rho.val() == 1.0
     {
@@ -629,7 +468,7 @@ fn scenario_corr<T: Real>(
             Some(scenario),
             class,
             bucket,
-            risk_type,
+            Some(risk_type),
             None,
             FrtbSbmKinkKindV17::CorrelationScenarioBranch,
         );
@@ -638,6 +477,13 @@ fn scenario_corr<T: Real>(
 }
 
 fn within<T: Real>(vars: &[T], coeff: &[T]) -> Result<(T, f64), FrtbSbmQccpErrorV17> {
+    if let Some(root) = perfect_offset_root(vars, |i, j| {
+        let c = coeff[pair_index(vars.len(), i, j)];
+        c.val() == 1. && !c.has_nonzero_derivative_lanes()
+    }) {
+        // The caller only tests this second value for a zero boundary.
+        return Ok((root, root.val()));
+    }
     mixed_root(vars, vars, coeff)
 }
 
@@ -657,7 +503,7 @@ fn inter_for<T: Real>(
                 && ((c.left_bucket == left && c.right_bucket == right)
                     || (c.left_bucket == right && c.right_bucket == left))
         })
-        .map(|c| scenario_corr(c.rho, scenario, kinks, Some(class), None, Some(risk_type)))
+        .map(|c| scenario_corr(c.rho, scenario, kinks, Some(class), None, risk_type))
         .unwrap_or_else(T::zero)
 }
 
@@ -686,18 +532,14 @@ fn class_delta_vega<T: Real>(
         let mut coeff = Vec::with_capacity(n.saturating_mul(n.saturating_sub(1)) / 2);
         for i in 0..n {
             for j in (i + 1)..n {
-                let c = if n == 1 {
-                    T::one()
-                } else {
-                    scenario_corr(
-                        b.intra_bucket_corr[i * n + j],
-                        scenario,
-                        kinks,
-                        Some(class),
-                        Some(b.bucket_id),
-                        Some(risk_type),
-                    )
-                };
+                let c = scenario_corr(
+                    b.intra_bucket_corr[i * n + j],
+                    scenario,
+                    kinks,
+                    Some(class),
+                    Some(b.bucket_id),
+                    risk_type,
+                );
                 coeff.push(c);
             }
         }
@@ -714,7 +556,7 @@ fn class_delta_vega<T: Real>(
                 FrtbSbmKinkKindV17::RadicandFloorBoundary,
             );
         }
-        let s = ws.iter().copied().fold(T::zero(), |a, x| a + x);
+        let s = crate::sa_cva::net_sensitivities(ws.iter().copied());
         rows.push((b.bucket_id, kb, s));
     }
     if rows.is_empty() {
@@ -757,7 +599,13 @@ fn class_delta_vega<T: Real>(
                 *s
             });
         }
-        out = mixed_root(&diag, &clamped, &coeff)?.0;
+        let (capped, q) = mixed_root(&diag, &clamped, &coeff)?;
+        if negative_after_cap(q, diag.iter().map(|x| x.val())) {
+            return Err(FrtbSbmQccpErrorV17::InvalidCorrelation(
+                NEGATIVE_CAPPED_SBM.into(),
+            ));
+        }
+        out = capped;
     }
     Ok(out)
 }
@@ -770,7 +618,7 @@ fn class_curvature<T: Real>(
     kinks: &mut Vec<FrtbSbmKinkV17>,
     nondiff: &mut bool,
 ) -> Result<T, FrtbSbmQccpErrorV17> {
-    let mut rows: Vec<(u32, T, T, T)> = Vec::new();
+    let mut rows: Vec<(u32, T, T)> = Vec::new();
     for b in spec.buckets.iter().filter(|b| b.risk_class == class) {
         let mult = profile_multiplier(spec.profile, class);
         let mut up = Vec::with_capacity(b.delta_sensitivities.len());
@@ -800,18 +648,14 @@ fn class_curvature<T: Real>(
                 let mut coeff = Vec::with_capacity(n.saturating_mul(n.saturating_sub(1)) / 2);
                 for i in 0..n {
                     for j in (i + 1)..n {
-                        let rho = if n == 1 {
-                            T::one()
-                        } else {
-                            scenario_corr(
-                                b.intra_bucket_corr[i * n + j],
-                                scenario,
-                                kinks,
-                                Some(class),
-                                Some(b.bucket_id),
-                                Some(FrtbSbmRiskTypeV17::Curvature),
-                            )
-                        };
+                        let rho = scenario_corr(
+                            b.intra_bucket_corr[i * n + j],
+                            scenario,
+                            kinks,
+                            Some(class),
+                            Some(b.bucket_id),
+                            FrtbSbmRiskTypeV17::Curvature,
+                        );
                         let psi = psi_v17(xs[i], xs[j]);
                         if (xs[i].val() < 0.0 && xs[j].val() == 0.0)
                             || (xs[j].val() < 0.0 && xs[i].val() == 0.0)
@@ -827,7 +671,7 @@ fn class_curvature<T: Real>(
                                 FrtbSbmKinkKindV17::CurvaturePsiBoundary,
                             );
                         }
-                        coeff.push(rho * rho * psi);
+                        coeff.push(rho * psi);
                     }
                 }
                 let diag: Vec<T> = xs
@@ -838,13 +682,7 @@ fn class_curvature<T: Real>(
             };
         let (kup, _) = bucket_charge(&up, kinks)?;
         let (kdown, _) = bucket_charge(&down, kinks)?;
-        let sup = up.iter().copied().fold(T::zero(), |a, x| a + x);
-        let sdown = down.iter().copied().fold(T::zero(), |a, x| a + x);
-        let selected = if kup.val() > kdown.val() {
-            (kup, sup)
-        } else if kdown.val() > kup.val() {
-            (kdown, sdown)
-        } else {
+        if kup.val() == kdown.val() {
             *nondiff = true;
             push_kink(
                 kinks,
@@ -855,13 +693,9 @@ fn class_curvature<T: Real>(
                 None,
                 FrtbSbmKinkKindV17::CurvatureScenarioTie,
             );
-            if sup.val() > sdown.val() {
-                (kup, sup)
-            } else {
-                (kdown, sdown)
-            }
-        };
-        rows.push((b.bucket_id, selected.0, selected.1, selected.1));
+        }
+        let (k, s) = crate::frtb::select_curvature((kup, &up), (kdown, &down));
+        rows.push((b.bucket_id, k, s));
     }
     if rows.is_empty() {
         return Ok(T::zero());
@@ -895,7 +729,7 @@ fn class_curvature<T: Real>(
                     FrtbSbmKinkKindV17::CurvaturePsiBoundary,
                 );
             }
-            coeff.push(gamma * gamma * p);
+            coeff.push(gamma * p);
         }
     }
     let (out, qv) = mixed_root(&diag, &pair, &coeff)?;
@@ -1078,52 +912,6 @@ pub fn qccp_rw(profile: QccpRegulatoryProfileV17) -> f64 {
     }
 }
 
-#[inline]
-pub(crate) fn exact_quotient<T: Real>(num: T, den: T) -> T {
-    let a = num.val();
-    let b = den.val();
-    let val = a / b;
-    if !val.is_finite() || !a.is_finite() || !b.is_finite() || b == 0.0 {
-        return num / den;
-    }
-    if !num.has_nonzero_derivative_lanes() && !den.has_nonzero_derivative_lanes() {
-        return T::from_f64(val);
-    }
-    // Scale numerator and denominator by exact powers of two so 1/b_hat, 1/b_hat^2,
-    // and 1/b_hat^3 stay in [1, 8] with full 53-bit precision even when 1/b^3 would
-    // be IEEE-754 subnormal or overflow/underflow.
-    let exp_b = ScaledJetCoeff::from_f64(b).exp2 as i32;
-    let b_hat = sbm_scalbn(b, -exp_b);
-    let inv_b_hat = 1.0 / b_hat;
-    let inv_b2_hat = inv_b_hat * inv_b_hat;
-    let inv_b3_hat = inv_b2_hat * inv_b_hat;
-
-    let (exp_a, a_hat) = if a == 0.0 {
-        (0_i32, 0.0_f64)
-    } else {
-        let ea = ScaledJetCoeff::from_f64(a).exp2 as i32;
-        (ea, sbm_scalbn(a, -ea))
-    };
-
-    let eb = i64::from(exp_b);
-    let ea = i64::from(exp_a);
-    let g_num = ScaledJetCoeff::from_f64(inv_b_hat).scale_exp2(-eb);
-    let g_den = ScaledJetCoeff::from_f64(-a_hat * inv_b2_hat).scale_exp2(ea - 2 * eb);
-    let h_ab = ScaledJetCoeff::from_f64(-inv_b2_hat).scale_exp2(-2 * eb);
-    let h_bb = ScaledJetCoeff::from_f64(2.0 * a_hat * inv_b3_hat).scale_exp2(ea - 3 * eb);
-
-    T::lift_jet2_fn(
-        &[num, den],
-        val,
-        |idx| if idx == 0 { g_num } else { g_den },
-        |i, j| match (i, j) {
-            (0, 0) => ScaledJetCoeff::ZERO,
-            (0, 1) | (1, 0) => h_ab,
-            _ => h_bb,
-        },
-    )
-}
-
 #[inline(never)]
 pub fn try_compute_qccp_v17<T: Real>(
     spec: &QccpSpecV17<T>,
@@ -1205,17 +993,15 @@ fn try_compute_qccp_v17_inner<T: Real>(
     let ccp_pref = ccp.unwrap_or_else(T::zero);
     let df_cm = funds.values().copied().fold(T::zero(), |a, x| a + x);
     let denom = ccp_pref + df_cm;
-    if df_cm.val() > 0.0 && denom.val() <= 0.0 {
-        return Err(FrtbSbmQccpErrorV17::InvalidQccp(
-            "default-fund denominator is zero".into(),
+    if !denom.all_lanes_finite() {
+        return Err(FrtbSbmQccpErrorV17::Numerical(
+            "non-finite prefunded resources".into(),
         ));
     }
-    let total_ead = spec
-        .accounts
-        .iter()
-        .map(|a| a.ead)
-        .fold(T::zero(), |a, x| a + x);
-    let k_ccp = total_ead * (qccp_rw(spec.profile) * 0.08);
+    let k_ccp = crate::frtb::gross_charge(
+        spec.accounts.iter().map(|a| a.ead),
+        qccp_rw(spec.profile) * 0.08,
+    );
     let mut by_member: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, a) in spec.accounts.iter().enumerate() {
         by_member.entry(a.member_id.clone()).or_default().push(i);
@@ -1224,15 +1010,10 @@ fn try_compute_qccp_v17_inner<T: Real>(
     let mut q_non_diff = false;
     for (m, idxs) in &by_member {
         let df = funds[m];
-        let numerator = k_ccp * df;
-        let member_ead = idxs
-            .iter()
-            .map(|&i| spec.accounts[i].ead)
-            .fold(T::zero(), |a, x| a + x);
         let k_member = if denom.val() == 0.0 {
             T::zero()
         } else {
-            let ratio = exact_quotient(numerator, denom);
+            let ratio = ql_math::scaled_math::mul_ratio(k_ccp, df, denom);
             if !ratio.all_lanes_finite() {
                 return Err(FrtbSbmQccpErrorV17::Numerical(
                     "non-finite default-fund ratio".into(),
@@ -1248,14 +1029,22 @@ fn try_compute_qccp_v17_inner<T: Real>(
                 floor
             }
         };
+        let eads = idxs.iter().map(|&i| spec.accounts[i].ead);
+        let mut unit = 1.;
+        let mut member_ead = eads.clone().fold(T::zero(), |s, x| s + x);
+        if !member_ead.all_lanes_finite() {
+            unit = idxs.len().next_power_of_two() as f64;
+            member_ead = eads.fold(T::zero(), |s, x| s + x / unit);
+        }
         for &i in idxs {
-            let share = if member_ead.val() > 0.0 {
-                exact_quotient(spec.accounts[i].ead, member_ead)
-            } else {
+            df_alloc[i] = if member_ead.val() == 0. {
                 q_non_diff = true;
-                T::from_f64(1.0 / idxs.len() as f64)
+                k_member * (1.0 / idxs.len() as f64)
+            } else if idxs.len() == 1 {
+                k_member
+            } else {
+                ql_math::scaled_math::mul_ratio(k_member, spec.accounts[i].ead / unit, member_ead)
             };
-            df_alloc[i] = k_member * share;
         }
     }
     let mut charges = Vec::with_capacity(spec.accounts.len());

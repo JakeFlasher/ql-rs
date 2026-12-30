@@ -1,22 +1,23 @@
 //! Suspended-reset and ratio-triggered structured BMA / SIFMA municipal coupons
 //! (e.g. Fannie Mae Universal Debt Facility `31398ACB6` §8).
 
-use super::DatedSwapVariantError;
+use super::{DatedSwapVariantError, arithmetic_ois_bma::bma_average};
+use crate::overnight_coupon::scaled_cash;
 use crate::{IndexMarket, SwapValuationDates};
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff as Wide};
 use ql_curves::{
     BmaIndex, CashflowDiscount, FixingPolicy, IndexFixings, IndexObservation, RateIndex,
     RateIndexError, YieldTermStructure,
 };
-use ql_time::{BusinessDayConvention, Date, DayCounter, Period, TimeError, Weekday};
+use ql_time::{BusinessDayConvention, Date, DayCounter, Period, TimeError};
 use std::sync::Arc;
 
 /// Resolved contractual weekly reset calculation period on a [`DatedFrozenBmaCoupon`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrozenBmaReset {
-    /// Start of the weekly reset calculation period (`Thursday` adjusted `Following`, or coupon `start`).
+    /// Contractual Thursday adjusted Following, clipped to the coupon start.
     pub active_start: Date,
-    /// End of the weekly reset calculation period (next adjusted `Thursday`, capped at coupon `end`).
+    /// Next adjusted Thursday, clipped to the coupon end.
     pub active_end: Date,
     /// Calendar-day weight (`active_end - active_start`).
     pub days: i32,
@@ -45,12 +46,36 @@ pub struct BmaRatioTriggerTerms {
 }
 
 impl BmaRatioTriggerTerms {
+    fn validate_payoff(&self) -> Result<(), DatedSwapVariantError> {
+        if !self.max_bma_to_trigger_ratio.is_finite()
+            || self.max_bma_to_trigger_ratio < 0.
+            || !self.coupon_rate.is_finite()
+            || !self.fallback_rate.is_finite()
+            || self
+                .unconditional_trigger_cap
+                .is_some_and(|c| !c.is_finite())
+        {
+            return Err(DatedSwapVariantError::InvalidTerms);
+        }
+        Ok(())
+    }
+
     pub fn evaluate_annual_rate(
         &self,
         average_bma: f64,
         trigger_rate: f64,
     ) -> Result<f64, DatedSwapVariantError> {
-        if !average_bma.is_finite() || !trigger_rate.is_finite() {
+        self.evaluate_weighted(Wide::from_f64(average_bma), 1, trigger_rate)
+    }
+
+    fn evaluate_weighted(
+        &self,
+        weighted: Wide,
+        days: i32,
+        trigger_rate: f64,
+    ) -> Result<f64, DatedSwapVariantError> {
+        self.validate_payoff()?;
+        if !weighted.hi.is_finite() || !trigger_rate.is_finite() {
             return Err(DatedSwapVariantError::InvalidValue);
         }
         let triggered = if self
@@ -59,7 +84,10 @@ impl BmaRatioTriggerTerms {
         {
             true
         } else if trigger_rate > 0.0 {
-            average_bma <= self.max_bma_to_trigger_ratio * trigger_rate
+            // Compare in rate-days. A single reset can move the digital
+            // while the rounded average remains exactly at the barrier.
+            let barrier = self.max_bma_to_trigger_ratio * trigger_rate;
+            (weighted - Wide::from_f64(barrier) * f64::from(days)).hi <= 0.
         } else {
             return Err(DatedSwapVariantError::InvalidValue);
         };
@@ -152,14 +180,8 @@ impl DatedFrozenBmaCoupon {
                 }
             }
             FrozenBmaPayoff::RatioTriggered(terms) => {
-                if !terms.max_bma_to_trigger_ratio.is_finite()
-                    || terms.max_bma_to_trigger_ratio < 0.0
-                    || !terms.coupon_rate.is_finite()
-                    || !terms.fallback_rate.is_finite()
-                    || terms
-                        .unconditional_trigger_cap
-                        .is_some_and(|c| !c.is_finite())
-                {
+                terms.validate_payoff()?;
+                if terms.trigger_fixing_date > payment {
                     return Err(DatedSwapVariantError::InvalidTerms);
                 }
                 if !terms
@@ -189,79 +211,48 @@ impl DatedFrozenBmaCoupon {
             cutoff
         };
 
-        let back_to_thu = match start.weekday() {
-            Weekday::Thursday => 0,
-            Weekday::Friday => 1,
-            Weekday::Saturday => 2,
-            Weekday::Sunday => 3,
-            Weekday::Monday => 4,
-            Weekday::Tuesday => 5,
-            Weekday::Wednesday => 6,
-        };
-        let mut raw_thu = Date::from_days(
-            start
-                .days()
-                .checked_sub(back_to_thu + 7)
-                .ok_or(TimeError::OutOfRange)?,
-        );
-
-        let mut total_days = 0_i32;
-        let mut last_pre_fix: Option<Date> = None;
+        // Fannie Mae 31398ACB6 §8(d)(v),(vii): roll Wednesday and Thursday
+        // independently. A postponed determination can fall on the reset.
+        let total_days = end
+            .days()
+            .checked_sub(start.days())
+            .ok_or(TimeError::OutOfRange)?;
+        let following = |date| cal.try_adjust(date, BusinessDayConvention::Following);
+        // Serial day zero was Thursday.
+        let mut thursday =
+            start.try_add_period(Period::Days(-start.days().rem_euclid(7)), false)?;
+        while following(thursday)? > start {
+            thursday = thursday.try_add_period(Period::Weeks(-1), false)?;
+        }
+        let mut active_start = start;
+        let mut last_pre_fix = None;
         let mut resets = Vec::new();
-
-        while raw_thu < end {
-            let cur_thu = raw_thu;
-            let next_raw_thu =
-                Date::from_days(cur_thu.days().checked_add(7).ok_or(TimeError::OutOfRange)?);
-            raw_thu = next_raw_thu;
-
-            let r_start = cal.try_adjust(cur_thu, BusinessDayConvention::Following)?;
-            if r_start >= end {
-                break;
-            }
-            let r_end = cal.try_adjust(next_raw_thu, BusinessDayConvention::Following)?;
-            if r_end <= start {
+        while active_start < end {
+            let wednesday = thursday.try_add_period(Period::Days(-1), false)?;
+            thursday = thursday.try_add_period(Period::Weeks(1), false)?;
+            let active_end = following(thursday)?.min(end);
+            if active_end <= active_start {
                 continue;
             }
-            let active_start = r_start.max(start);
-            let active_end = r_end.min(end);
-            let span_days = active_end.days() - active_start.days();
-            if span_days <= 0 {
-                return Err(DatedSwapVariantError::InvalidTerms);
-            }
 
-            let raw_wed =
-                Date::from_days(cur_thu.days().checked_sub(1).ok_or(TimeError::OutOfRange)?);
-            let raw_fix = cal.try_adjust(raw_wed, BusinessDayConvention::Following)?;
-
-            let is_suspended = suspension_business_days > 0 && active_start >= suspension_start;
+            let raw_fixing_date = following(wednesday)?;
+            let is_suspended = active_start >= suspension_start;
             if !is_suspended {
-                last_pre_fix = Some(raw_fix);
+                last_pre_fix = Some(raw_fixing_date);
             }
-            let effective_fix = if is_suspended {
-                last_pre_fix.ok_or(DatedSwapVariantError::InvalidTerms)?
-            } else {
-                raw_fix
-            };
-            let observation = index.resolve(effective_fix)?;
+            let effective_fixing_date = last_pre_fix.ok_or(DatedSwapVariantError::InvalidTerms)?;
             resets.push(FrozenBmaReset {
                 active_start,
                 active_end,
-                days: span_days,
-                raw_fixing_date: raw_fix,
-                effective_fixing_date: effective_fix,
+                days: active_end - active_start,
+                raw_fixing_date,
+                effective_fixing_date,
                 is_suspended,
-                observation,
+                observation: index.resolve(effective_fixing_date)?,
             });
-            total_days += span_days;
+            active_start = active_end;
         }
-
-        let expected_days = end.days() - start.days();
         let last_pre_suspension_fixing = last_pre_fix.ok_or(DatedSwapVariantError::InvalidTerms)?;
-        if total_days != expected_days || resets.is_empty() {
-            return Err(DatedSwapVariantError::InvalidTerms);
-        }
-
         Ok(Self {
             index,
             start,
@@ -271,7 +262,7 @@ impl DatedFrozenBmaCoupon {
             coupon_dc,
             reference,
             accrual,
-            total_days: expected_days,
+            total_days,
             suspension_business_days,
             suspension_start,
             last_pre_suspension_fixing,
@@ -320,27 +311,14 @@ impl DatedFrozenBmaCoupon {
         &self,
         bma_market: &IndexMarket<'_, C>,
     ) -> Result<T, DatedSwapVariantError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            if self.index.as_rate_index() != bma_market.history.index() {
-                return Err(RateIndexError::WrongHistory.into());
-            }
-            let mut weighted_sum = T::zero();
-            for r in &self.resets {
-                let f = self.index.fixing(
-                    r.effective_fixing_date,
-                    bma_market.as_of,
-                    bma_market.policy,
-                    bma_market.history,
-                    bma_market.forward,
-                    bma_market.curve_clock,
-                )?;
-                weighted_sum += f * (r.days as f64);
-            }
-            let avg = weighted_sum / (self.total_days as f64);
-            avg.all_lanes_finite()
-                .then_some(avg)
-                .ok_or(DatedSwapVariantError::InvalidValue)
-        })
+        bma_average(
+            &self.index,
+            bma_market,
+            self.total_days,
+            self.resets
+                .iter()
+                .map(|r| (r.effective_fixing_date, r.days)),
+        )
     }
 
     /// Evaluate realized historical coupon rate and cash amount when all effective fixings
@@ -356,7 +334,7 @@ impl DatedFrozenBmaCoupon {
         if self.index.as_rate_index() != bma_history.index() {
             return Err(RateIndexError::WrongHistory.into());
         }
-        let mut weighted_sum = 0.0_f64;
+        let mut weighted_sum = Wide::ZERO;
         for r in &self.resets {
             let Some(h) = self.index.historical_fixing(
                 r.effective_fixing_date,
@@ -374,9 +352,9 @@ impl DatedFrozenBmaCoupon {
                     }
                 };
             };
-            weighted_sum += h * (r.days as f64);
+            weighted_sum = weighted_sum + Wide::from_f64(h) * f64::from(r.days);
         }
-        let average_bma_rate = weighted_sum / (self.total_days as f64);
+        let average_bma_rate = (weighted_sum / f64::from(self.total_days)).to_f64();
         let rate = match &self.payoff {
             FrozenBmaPayoff::Linear { gearing, spread } => gearing * average_bma_rate + spread,
             FrozenBmaPayoff::RatioTriggered(terms) => {
@@ -390,10 +368,10 @@ impl DatedFrozenBmaCoupon {
                 else {
                     return Err(DatedSwapVariantError::MissingJointLaw);
                 };
-                terms.evaluate_annual_rate(average_bma_rate, l)?
+                terms.evaluate_weighted(weighted_sum, self.total_days, l)?
             }
         };
-        let amount = rate * self.accrual * self.notional;
+        let amount = scaled_cash(rate, self.accrual, self.notional);
         if !average_bma_rate.is_finite() || !rate.is_finite() || !amount.is_finite() {
             return Err(DatedSwapVariantError::InvalidValue);
         }
@@ -424,7 +402,7 @@ impl DatedFrozenBmaCoupon {
             FrozenBmaPayoff::Linear { gearing, spread } => {
                 let average_bma_rate = self.frozen_average_rate(bma_market)?;
                 let rate = T::from_f64(*gearing).mul_add(average_bma_rate, T::from_f64(*spread));
-                let amount = rate * self.accrual * self.notional;
+                let amount = scaled_cash(rate, self.accrual, self.notional);
                 if !rate.all_lanes_finite() || !amount.all_lanes_finite() {
                     return Err(DatedSwapVariantError::InvalidValue);
                 }
@@ -489,7 +467,7 @@ impl DatedFrozenBmaCoupon {
             return Err(DatedSwapVariantError::InvalidValue);
         }
 
-        let mut known_weighted = 0.0_f64;
+        let mut known_weighted = Wide::ZERO;
         let mut unfixed_days = 0_i32;
         for r in &self.resets {
             if let Some(h) = self.index.historical_fixing(
@@ -498,7 +476,7 @@ impl DatedFrozenBmaCoupon {
                 bma_policy,
                 bma_history,
             )? {
-                known_weighted += h * (r.days as f64);
+                known_weighted = known_weighted + Wide::from_f64(h) * f64::from(r.days);
             } else {
                 unfixed_days += r.days;
             }
@@ -514,22 +492,25 @@ impl DatedFrozenBmaCoupon {
             }
         };
 
-        let mut exp_avg = 0.0_f64;
-        let mut exp_rate = 0.0_f64;
+        let mut exp_avg = Wide::ZERO;
+        let mut exp_rate = Wide::ZERO;
         for s in states {
-            let avg_bma = (known_weighted + (unfixed_days as f64) * s.unfixed_bma_rate)
-                / (self.total_days as f64);
+            let weighted =
+                known_weighted + Wide::from_f64(s.unfixed_bma_rate) * f64::from(unfixed_days);
+            let avg_bma = (weighted / f64::from(self.total_days)).to_f64();
             let trig = fixed_trigger.unwrap_or(s.trigger_rate);
             let rate = match &self.payoff {
                 FrozenBmaPayoff::Linear { gearing, spread } => gearing * avg_bma + spread,
                 FrozenBmaPayoff::RatioTriggered(terms) => {
-                    terms.evaluate_annual_rate(avg_bma, trig)?
+                    terms.evaluate_weighted(weighted, self.total_days, trig)?
                 }
             };
-            exp_avg += s.probability * avg_bma;
-            exp_rate += s.probability * rate;
+            exp_avg = exp_avg + Wide::from_f64(avg_bma) * s.probability;
+            exp_rate = exp_rate + Wide::from_f64(rate) * s.probability;
         }
-        let amount = exp_rate * self.accrual * self.notional;
+        let amount = (exp_rate * self.accrual * self.notional).to_f64();
+        let exp_avg = exp_avg.to_f64();
+        let exp_rate = exp_rate.to_f64();
         if !exp_avg.is_finite() || !exp_rate.is_finite() || !amount.is_finite() {
             return Err(DatedSwapVariantError::InvalidValue);
         }

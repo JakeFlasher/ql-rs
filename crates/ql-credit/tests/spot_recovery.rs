@@ -292,3 +292,50 @@ fn scaled_factor_dot_can_cancel_intermediate_overflow() {
         0.,
     );
 }
+
+#[test]
+fn thin_recovery_tail_keeps_the_shape_at_unit_loading() {
+    // At zero market factors the only severity shock is the recovery
+    // idiosyncratic normal. Its variance is exactly e²(3−2e).
+    let e = 0.5 * f64::EPSILON;
+    let sd = e * (3. - 2. * e).sqrt();
+    let loadings = [1f64.next_down(), 2f64.powi(-26).next_down()];
+    for shape in [1e-20, e, sd, 2. * sd] {
+        let law = GaussianSpotRecovery::new(&[0., 0.], &loadings, 0.5, shape).unwrap();
+        let mut previous = 1.;
+        for z in [-2., -1., 0., 1., 2.] {
+            let k = ql_math::norm_cdf(z);
+            let tail = law.conditional_loss_exceedance(1., &[0., 0.], k).unwrap();
+            near(tail, ql_math::norm_cdf(-shape * z / sd), 2e-15);
+            assert!(tail <= previous);
+            previous = tail;
+        }
+    }
+}
+
+#[test]
+fn shape_scales_large_market_factors_before_their_sum_overflows() {
+    let law = GaussianSpotRecovery::new(&[0., 0.], &[0.7, 0.7], 0.5, f64::MAX).unwrap();
+    for sign in [-1., 1.] {
+        let f = [sign * f64::MAX; 2];
+        let expected = ql_math::norm_cdf(sign * 1.4);
+        near(
+            law.conditional_spot_recovery(0.25, &f).unwrap(),
+            expected,
+            3e-16,
+        );
+        near(
+            law.conditional_expected_loss(1., &f).unwrap(),
+            1. - expected,
+            3e-16,
+        );
+        near(law.sample(&f, 0., 0.).unwrap().recovery(), expected, 3e-16);
+        for z in [1.2, 1.6] {
+            let k = ql_math::norm_cdf(-sign * z);
+            assert_eq!(
+                law.conditional_loss_exceedance(1., &f, k).unwrap(),
+                f64::from(sign * (z - 1.4) > 0.)
+            );
+        }
+    }
+}
